@@ -2,13 +2,15 @@
 """Fetch the macOS SDK's Kernel.framework headers from Apple's Command Line Tools package, after showing Apple's
 SDK license and getting the user's explicit acceptance, so our kexts build without a Mac (with anathema-kextld).
 
-usage: fetch_kernel_headers.py [--dest DIR] [--accept-license] [--license-only] [--list]
+usage: fetch_kernel_headers.py [--dest DIR] [--full] [--accept-license] [--license-only] [--list] [--payload FILE]
 
 Steps (all from swscan.apple.com / swcdn.apple.com, no login):
   1. the public software update catalog -> the newest "Command Line Tools" product with a CLTools_macOSNMOS_SDK.pkg
   2. its distribution file -> Apple's license (the MACOS SDK AND XCODE AGREEMENT), shown in $PAGER
   3. the user must type AGREE; anything else stops here and nothing else is downloaded
-  4. only then the SDK pkg's Payload (~70 MB) -> only MacOSX<ver>.sdk/.../Kernel.framework/Versions/A/Headers
+  4. only then the SDK pkg's Payload (~70 MB) -> only MacOSX<ver>.sdk/.../Kernel.framework/Versions/A/Headers,
+     or with --full the whole SDK (~1 GB: the frameworks' headers and .tbd stubs that userspace code such as the USB
+     installer app builds against with clang and ld64.lld)
 
 DIR (default $WORK/sdk, else ~/m27/sdk) gets MacOSX.sdk/System/Library/Frameworks/Kernel.framework/Headers (the
 SDK's own layout, so `portable/xcrun --show-sdk-path` can name DIR/MacOSX.sdk), SDK_VERSION and license/ (the license
@@ -89,12 +91,47 @@ def cpio_entries(data):
         i = body + filesize
 
 
+def extract_full(o, sdk, files, pid, resolve):
+    """the whole SDK into DEST/MacOSX.sdk; symlinks that stay inside it stay symlinks, ones that leave it are refused"""
+    root = os.path.join(o.dest, 'MacOSX.sdk')
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(root)
+    nfiles = nlinks = 0
+    for rel, (mode, body) in sorted(files.items()):
+        if '..' in rel.split('/'):
+            sys.exit(f'refusing path {rel}')
+        p = os.path.join(root, rel)
+        kind = mode & 0o170000
+        if kind == 0o040000:
+            os.makedirs(p, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        if kind == 0o120000:
+            target = body.decode()
+            if target.startswith('/') or os.path.normpath(os.path.join(os.path.dirname(rel), target)).startswith('..'):
+                sys.exit(f'refusing symlink {rel} -> {target} (leaves the SDK)')
+            os.symlink(target, p)
+            nlinks += 1
+        elif kind == 0o100000:
+            with open(p, 'wb') as f:
+                f.write(body)
+            os.chmod(p, 0o755 if mode & 0o111 else 0o644)
+            nfiles += 1
+    if not os.path.isdir(os.path.join(root, 'System/Library/Frameworks/Kernel.framework/Headers/IOKit')):
+        sys.exit(f'{sdk}: no Kernel.framework headers came out: the SDK layout changed')
+    with open(os.path.join(o.dest, 'SDK_VERSION'), 'w') as f:
+        f.write(f'{sdk}\n{pid}\nfull\n')
+    print(f'{sdk}: {nfiles} files, {nlinks} symlinks (whole SDK) -> {root}', file=sys.stderr)
+    print(root)
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     a.add_argument('--dest', default=os.path.join(os.environ.get('WORK') or os.path.expanduser('~/m27'), 'sdk'))
     a.add_argument('--accept-license', action='store_true')
     a.add_argument('--license-only', action='store_true')
     a.add_argument('--list', action='store_true', help='print the product found and stop')
+    a.add_argument('--full', action='store_true', help='keep the whole SDK, not only the kernel headers')
     a.add_argument('--payload', help='use this already downloaded Payload of the SDK pkg (after the license step)')
     o = a.parse_args()
     date, pid, pkg, dist = find_clt()
@@ -149,7 +186,7 @@ def main():
     sdks = {}
     for name, mode, body in cpio_entries(fetch_apple.pbzx(data)):
         m = SDK_FILE.search(name)
-        if m and (m.group(2).startswith(KHDR) or m.group(2).startswith('usr/include/')):
+        if m and (o.full or m.group(2).startswith(KHDR) or m.group(2).startswith('usr/include/')):
             sdks.setdefault(m.group(1), {})[m.group(2)] = (mode, body)
     sdks = {k: v for k, v in sdks.items() if any(r.startswith(KHDR) for r in v)}
     if not sdks:
@@ -168,6 +205,8 @@ def main():
             return None
         return resolve(nxt, depth + 1)
 
+    if o.full:
+        return extract_full(o, sdk, files, pid, resolve)
     fw = os.path.join(o.dest, 'MacOSX.sdk', 'System', 'Library', 'Frameworks', 'Kernel.framework')
     out = os.path.join(fw, 'Headers')
     shutil.rmtree(fw, ignore_errors=True)
