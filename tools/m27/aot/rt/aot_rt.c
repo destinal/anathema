@@ -90,7 +90,35 @@ static void aot_cons_write(const char *b, int n) {
 static char aot_note[320];
 static int aot_in_crash;
 
-/* Diagnostics go to stderr and, because launchd jobs often have none, are appended to
+/* Crash details are opt-in (boot-arg m27aot_crash_detail=1, or M27AOT_CRASH_DETAIL=1 in a process's environment;
+ * read once at start): symbol names, exception and abort text, __crash_info messages, registers and memory, and
+ * the /tmp/m27aot.log copy. Exception and abort text can hold paths and user data, so by default a crash prints
+ * only the process, the signal, the pc and backtrace addresses, and nothing is written to disk. */
+static int aot_crash_detail;
+int sysctlbyname(const char *, void *, size_t *, void *, size_t);
+static int aot_bootarg_on(const char *ba, const char *want) {
+    size_t n = strlen(want);
+    for (const char *p = ba; (p = strstr(p, want)); p += n)
+        if ((p == ba || p[-1] == ' ') && (p[n] == ' ' || !p[n])) return 1;
+    return 0;
+}
+static void aot_crash_detail_init(void) {
+    const char *e = getenv("M27AOT_CRASH_DETAIL");
+    if (e && e[0] == '1') { aot_crash_detail = 1; return; }
+    char ba[1024];
+    size_t n = sizeof ba - 1;
+    if (!sysctlbyname("kern.bootargs", ba, &n, NULL, 0)) {
+        ba[n < sizeof ba ? n : sizeof ba - 1] = 0;
+        aot_crash_detail = aot_bootarg_on(ba, "m27aot_crash_detail=1");
+    }
+}
+
+/* /tmp/m27aot.log, only with crash details on. /tmp is world-writable: never follow a link planted there */
+static int aot_log_open(void) {
+    return aot_crash_detail ? open("/tmp/m27aot.log", O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0666) : -1;
+}
+
+/* Diagnostics go to stderr and, with crash details on (launchd jobs often have no stderr), are appended to
  * /tmp/m27aot.log as well. */
 void aot_err(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void aot_err(const char *fmt, ...) {
@@ -116,7 +144,7 @@ void aot_err(const char *fmt, ...) {
             close(cfd);
         }
     }
-    int fd = open("/tmp/m27aot.log", O_WRONLY | O_APPEND | O_CREAT, 0666);
+    int fd = aot_log_open();
     if (fd >= 0) {
         char pre[64];
         int k = snprintf(pre, sizeof pre, "[%d] ", getpid());
@@ -126,8 +154,8 @@ void aot_err(const char *fmt, ...) {
     }
 }
 
-/* One frame for the console summary: lib:symbol+off, or i+<x86 image offset> inside this image (look it up
- * in the m27aot link map, AOT_MAPFILE). */
+/* One symbolized frame (crash details only; dladdr takes dyld's lock): lib:symbol+off, or i+<x86 image offset>
+ * inside this image (look it up in the m27aot link map, AOT_MAPFILE). */
 static int aot_frame_str(char *b, size_t cap, u64 a) {
     if (a >= IMG(0) && a < IMG(0) + 0x10000000ull)
         return snprintf(b, cap, "i+%llx", (unsigned long long)(a - IMG(0)));
@@ -140,21 +168,31 @@ static int aot_frame_str(char *b, size_t cap, u64 a) {
     return snprintf(b, cap, "%llx", (unsigned long long)a);
 }
 
-/* How many times a program of this name crashed before in this boot (one byte per crash in /tmp), so a
- * job launchd keeps respawning prints its details a few times, not forever. */
-static int aot_crash_seq(void) {
-    char p[160];
-    int k = snprintf(p, sizeof p, "/tmp/m27aot-crash.");
-    for (const char *q = aot_name; *q && k < (int)sizeof p - 1; q++)
-        p[k++] = (*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') || (*q >= '0' && *q <= '9') || *q == '.' || *q == '-' ? *q : '_';
-    p[k] = 0;
-    int fd = open(p, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
-    if (fd < 0) return 0;
-    char b[64];
-    int n = (int)read(fd, b, sizeof b);
-    write(fd, "x", 1);
-    close(fd);
-    return n > 0 ? n : 0;
+/* Async-signal-safe formatting for the default crash summary: no stdio, no malloc, no locks. */
+static u64 aot_dsc_lo, aot_dsc_hi; /* the shared cache, found at start: frames in it print as c+<offset> */
+static int aot_put_s(char *b, int k, int cap, const char *s) {
+    while (*s && k < cap - 1) b[k++] = *s++;
+    return k;
+}
+static int aot_put_hex(char *b, int k, int cap, u64 v) {
+    char t[16];
+    int n = 0;
+    do t[n++] = "0123456789abcdef"[v & 15]; while ((v >>= 4) && n < 16);
+    while (n && k < cap - 1) b[k++] = t[--n];
+    return k;
+}
+static int aot_put_dec(char *b, int k, int cap, u64 v) {
+    char t[20];
+    int n = 0;
+    do t[n++] = (char)('0' + v % 10); while ((v /= 10) && n < 20);
+    while (n && k < cap - 1) b[k++] = t[--n];
+    return k;
+}
+/* i+<offset> in this image (the m27aot link map), c+<offset> in the shared cache (its .map), else the address */
+static int aot_put_frame(char *b, int k, int cap, u64 a) {
+    if (a >= IMG(0) && a < IMG(0) + 0x10000000ull) return aot_put_hex(b, aot_put_s(b, k, cap, "i+"), cap, a - IMG(0));
+    if (a >= aot_dsc_lo && a < aot_dsc_hi) return aot_put_hex(b, aot_put_s(b, k, cap, "c+"), cap, a - aot_dsc_lo);
+    return aot_put_hex(b, k, cap, a);
 }
 
 /* snprintf's result is what it would have written: keep an offset inside the line */
@@ -212,27 +250,40 @@ static int aot_crash_exc(char *line, int cap) {
 }
 
 /* The compact report for the serial console (detail lines carry the pid: reports of processes that crash
- * together interleave): what died, where (frame-pointer chain), the arm call site,
- * the runtime's own diagnostic and every CrashReporter message (abort reason, assertion, uncaught
- * exception, Swift fatal error). The full dump still goes to stderr and /tmp/m27aot.log. */
+ * together interleave): what died and where (frame-pointer chain, arm call site). This part runs in the signal
+ * handler with whatever locks the crashed code held, so it is formatted by hand and written with write(2).
+ * With crash details on, the symbolized backtrace, the runtime's own diagnostic and every CrashReporter message
+ * (abort reason, assertion, uncaught exception, Swift fatal error) follow; the full dump goes to stderr and
+ * /tmp/m27aot.log. */
+static void aot_crash_line(const char *b, int n) {
+    aot_cons_write(b, n);
+    if (!aot_cons_is(2)) write(2, b, n);
+}
 static void aot_crash_console(int sig, siginfo_t *si, const u64 *fr, int nf) {
     char line[1400];
-    int seq = aot_crash_seq(), k;
-    char f0[200];
-    aot_frame_str(f0, sizeof f0, fr[0]);
+    int k = 0, cap = sizeof line - 1;
     cpu_t *c = pthread_getspecific(aot_key);
-    k = snprintf(line, sizeof line, "m27aot-crash[%s:%d uid %u #%d] %s(%d) pc %s addr %llx", aot_name, getpid(),
-                 getuid(), seq + 1, aot_signame(sig), sig, f0, (unsigned long long)(u64)si->si_addr);
+    k = aot_put_s(line, k, cap, "m27aot-crash[");
+    k = aot_put_s(line, k, cap, aot_name);
+    k = aot_put_dec(line, aot_put_s(line, k, cap, ":"), cap, (u64)getpid());
+    k = aot_put_dec(line, aot_put_s(line, k, cap, " uid "), cap, (u64)getuid());
+    k = aot_put_s(line, aot_put_s(line, k, cap, "] "), cap, aot_signame(sig));
+    k = aot_put_s(line, aot_put_dec(line, aot_put_s(line, k, cap, "("), cap, (u64)sig), cap, ") pc ");
+    k = aot_put_frame(line, k, cap, fr[0]);
+    k = aot_put_hex(line, aot_put_s(line, k, cap, " addr "), cap, (u64)si->si_addr);
     if (c && c->x[30] >= IMG(0) && c->x[30] < IMG(0) + 0x10000000ull)
-        k += snprintf(line + k, sizeof line - k, " arm-lr a+%llx", (unsigned long long)(c->x[30] - IMG(0)));
-    if (seq >= 3) k += snprintf(line + k, sizeof line - k, " (details only for the first 3)");
-    k = aot_clamp(k, sizeof line);
+        k = aot_put_hex(line, aot_put_s(line, k, cap, " arm-lr a+"), cap, c->x[30] - IMG(0));
     line[k++] = '\n';
-    aot_cons_write(line, k);
-    if (seq >= 3) return;
-    k = snprintf(line, sizeof line, "  [%d] bt", getpid());
-    for (int i = 1; i < nf && k < (int)sizeof line - 220; i++) {
-        k += snprintf(line + k, sizeof line - k, i == 1 ? " " : " < ");
+    aot_crash_line(line, k);
+    k = aot_put_dec(line, aot_put_s(line, 0, cap, "  ["), cap, (u64)getpid());
+    k = aot_put_s(line, k, cap, "] bt");
+    for (int i = 1; i < nf; i++) k = aot_put_frame(line, aot_put_s(line, k, cap, i == 1 ? " " : " < "), cap, fr[i]);
+    line[k++] = '\n';
+    aot_crash_line(line, k);
+    if (!aot_crash_detail) return;
+    k = snprintf(line, sizeof line, "  [%d] sym", getpid());
+    for (int i = 0; i < nf && k < (int)sizeof line - 220; i++) {
+        k += snprintf(line + k, sizeof line - k, i == 0 ? " " : " < ");
         k = aot_clamp(k + aot_frame_str(line + k, sizeof line - k - 2, fr[i]), sizeof line - 2);
     }
     line[k++] = '\n';
@@ -276,7 +327,7 @@ static void aot_crash(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_;
     u64 pc = uc->uc_mcontext->__ss.__rip;
     aot_in_crash = 1;
-    /* the report calls dladdr and objc: if a lock the crashed code held makes it hang, die anyway */
+    /* with details on, the report calls dladdr and objc: if a lock the crashed code held makes it hang, die anyway */
     alarm(10);
     /* backtrace() from the handler loses the faulting frame: name it and walk its rbp chain */
     u64 shi = (u64)pthread_get_stackaddr_np(pthread_self());
@@ -291,6 +342,10 @@ static void aot_crash(int sig, siginfo_t *si, void *uc_) {
             fr[nf++] = ((u64 *)bp)[1];
     }
     aot_crash_console(sig, si, fr, nf);
+    if (!aot_crash_detail) {
+        signal(sig, SIG_DFL);
+        return;
+    }
     aot_err("m27aot[%s]: signal %d at x86 pc %p (image+0x%llx) addr %p\n", aot_name, sig, (void *)pc,
             (unsigned long long)(pc - IMG(0)), si->si_addr);
     {
@@ -370,7 +425,7 @@ static void aot_crash(int sig, siginfo_t *si, void *uc_) {
     /* traps inside x86 libraries (xpc, dispatch, CF use ud2) need the call chain */
     void *bt[48];
     int n = backtrace(bt, 48);
-    int fd = open("/tmp/m27aot.log", O_WRONLY | O_APPEND | O_CREAT, 0666);
+    int fd = aot_log_open();
     if (fd >= 0) {
         backtrace_symbols_fd(bt, n, fd);
         for (int i = 0; i < n; i++) {
@@ -507,6 +562,13 @@ __attribute__((constructor)) static void aot_loadonly(void) {
 
 __attribute__((constructor)) static void aot_install_crash(void) {
     struct sigaction sa;
+    aot_crash_detail_init();
+    {
+        const void *(*range)(size_t *) = dlsym(RTLD_DEFAULT, "_dyld_get_shared_cache_range");
+        size_t len = 0;
+        const void *lo = range ? range(&len) : NULL;
+        if (lo) aot_dsc_lo = (u64)lo, aot_dsc_hi = (u64)lo + len;
+    }
     aot_cons_fd = aot_cons_open();
     aot_altstack_on();
     aot_prev_hook = pthread_introspection_hook_install(aot_thread_hook);
@@ -713,7 +775,7 @@ void aot_fatal_call(cpu_t *c, const char *name) {
     }
     void *bt[48];
     int n = backtrace(bt, 48);
-    int fd = open("/tmp/m27aot.log", O_WRONLY | O_APPEND | O_CREAT, 0666);
+    int fd = aot_log_open();
     if (fd >= 0) {
         for (int i = 0; i < n; i++) {
             u64 a = (u64)bt[i];
