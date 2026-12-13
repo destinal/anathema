@@ -291,30 +291,39 @@ static IOACPIPlatformDevice *makeNub(AnathemaPlatform *platform, ACPI_HANDLE han
     return nub;
 }
 
-static void walk(AnathemaPlatform *platform, ACPI_HANDLE parent, IORegistryEntry *parentEntry, unsigned depth) {
+static void walk(AnathemaPlatform *platform, ACPI_HANDLE parent, IORegistryEntry *parentEntry, IORegistryEntry *dtParent, unsigned depth) {
     ACPI_HANDLE child = NULL;
     while (depth < 16 && ACPI_SUCCESS(AcpiGetNextObject(ACPI_TYPE_ANY, parent, child, &child))) {
         ACPI_OBJECT_TYPE type;
         if (ACPI_FAILURE(AcpiGetType(child, &type))) continue;
-        if (type != ACPI_TYPE_DEVICE) { walk(platform, child, parentEntry, depth + 1); continue; }   // e.g. \_SB scope
+        if (type != ACPI_TYPE_DEVICE) { walk(platform, child, parentEntry, dtParent, depth + 1); continue; }   // e.g. \_SB scope
         UInt64 status = 0x0f;
         ACPI_OBJECT value;
         ACPI_BUFFER buffer = { sizeof(value), &value };
         if (ACPI_SUCCESS(AcpiEvaluateObjectTyped(child, (char *)"_STA", NULL, &buffer, ACPI_TYPE_INTEGER)))
             status = value.Integer.Value;
         if (!(status & (ACPI_STA_DEVICE_PRESENT | ACPI_STA_DEVICE_FUNCTIONING))) continue;
-        if (!(status & ACPI_STA_DEVICE_PRESENT)) { walk(platform, child, parentEntry, depth + 1); continue; }
+        if (!(status & ACPI_STA_DEVICE_PRESENT)) { walk(platform, child, parentEntry, dtParent, depth + 1); continue; }
         IOACPIPlatformDevice *nub = makeNub(platform, child);
         if (!nub) continue;
         nub->attachToParent(parentEntry, gIOACPIPlane);
+        // also in the device tree plane, as Apple's ACPI platform does (with \_SB left out, so PCI0@0 sits under the
+        // root): IOPCIFamily hangs the PCI devices under the root bridge's node in that plane, and without a parent
+        // there no IODeviceTree path resolves. diskarbitrationd builds every disk's bus path that way and refused
+        // to create any disk ("unable to create disk"), so diskutil and the Finder saw none and nothing mounted.
+        bool scope = !strcmp(nub->getName(), "_SB");
+        if (!scope && dtParent) nub->attachToParent(dtParent, gIODTPlane);
         if (nub->attach(platform)) nub->registerService();
-        walk(platform, child, nub, depth + 1);
+        walk(platform, child, nub, scope ? dtParent : nub, depth + 1);
         nub->release();
     }
 }
 
 void AnathemaPlatform::publishNamespace() {
-    walk(this, ACPI_ROOT_OBJECT, IORegistryEntry::getRegistryRoot(), 0);
+    IORegistryEntry *dtRoot = IORegistryEntry::fromPath("/", gIODTPlane);
+    if (!dtRoot) IOLog("AnathemaACPI: no device tree root, ACPI devices stay out of the IODeviceTree plane\n");
+    walk(this, ACPI_ROOT_OBJECT, IORegistryEntry::getRegistryRoot(), dtRoot, 0);
+    OSSafeReleaseNULL(dtRoot);
 }
 
 // ---- interrupts ----
