@@ -4,7 +4,10 @@
 #   usage: 70-stick-portable.sh                  build everything
 #          70-stick-portable.sh --set-uuid [UUID]  after step 80: set boot-uuid in the finished stick image
 #   inputs : KDK 26C5056a under $KDK_DIR (a path; where they come from is not this script's business),
-#            a PREBUILT AnathemaAccel.kext (ACCEL_KEXT=path to the .kext dir or a .tar.gz from
+#            our kexts (AnathemaACPIPlatform, AnathemaAccel, AnathemaUSBMap): built from source on macOS with Xcode,
+#            or on Linux with LLVM clang + anathema-kextld against the SDK's Kernel.framework headers
+#            (tools/m27/kext/fetch_kernel_headers.py puts them in $WORK/sdk; SDK=path overrides), else a PREBUILT
+#            AnathemaAccel.kext (ACCEL_KEXT=path to the .kext dir or a .tar.gz from
 #            kext/AnathemaAccel/package_prebuilt.sh; default $WORK/prebuilt/AnathemaAccel.kext[.tar.gz]),
 #            the loader: LOADER_EFI=path or $WORK/prebuilt/BOOTX64.EFI, else built with cargo (needs the
 #            x86_64-unknown-uefi rust target),
@@ -95,14 +98,30 @@ fi
 for f in "$REPO/tools/kcbuild.py" "$REPO/tools/kc-roots.txt" "$M27T/kpatch_csvalid.py" "$M27T/debian/xmark-273.bin" \
          "$ASSETS/xcp.bin" "$ASSETS/xcp2.bin" "$ASSETS/xcp3.bin"; do [ -f "$f" ] || die "missing repo file $f"; done
 
-# AnathemaAccel: prebuilt (our own code, built on a Mac by kext/AnathemaAccel/package_prebuilt.sh); on macOS with Xcode it can still be built
+# our kexts build from source with Xcode on macOS, or on Linux with kext/portable (LLVM clang + anathema-kextld)
+# once the SDK's kernel headers are in $SDK (kext/fetch_kernel_headers.py)
+KEXT_SDK=${SDK:-$WORK/sdk/MacOSX.sdk}
+if [ "$(uname)" = Darwin ] && command -v xcrun >/dev/null; then KEXT_BUILD=native
+elif [ -d "$KEXT_SDK/System/Library/Frameworks/Kernel.framework/Headers/IOKit" ]; then KEXT_BUILD=portable; need clang
+else KEXT_BUILD=; fi
+# kext_build NAME: build kext/NAME in a copy (the repo stays clean) and put NAME.kext in $S/ext_ana
+kext_build() {
+  local src=$S/${1}_src
+  rm -rf "$src"; cp -R "$M27T/kext/$1" "$src"
+  if [ "$KEXT_BUILD" = native ]; then (cd "$src" && bash ./build.sh) >"$S/${1}_build.log" 2>&1
+  else SDK=$KEXT_SDK bash "$M27T/kext/portable/build.sh" "$src" >"$S/${1}_build.log" 2>&1; fi ||
+    { grep -m10 -E 'error|anathema-kextld' "$S/${1}_build.log" >&2; die "$1 build failed (log: $S/${1}_build.log)"; }
+  cp -R "$src/$1.kext" "$S/ext_ana/"
+}
+
+# AnathemaAccel: built from source when we can (above), else prebuilt (kext/AnathemaAccel/package_prebuilt.sh on a Mac)
 ACCEL_SRC=${ACCEL_KEXT:-}
 if [ -z "$ACCEL_SRC" ]; then
   for c in "$WORK/prebuilt/AnathemaAccel.kext" "$WORK/prebuilt/AnathemaAccel.kext.tar.gz"; do [ -e "$c" ] && { ACCEL_SRC=$c; break; }; done
 fi
 if [ -z "$ACCEL_SRC" ]; then
-  if [ "$(uname)" = Darwin ] && command -v xcrun >/dev/null; then ACCEL_SRC=BUILD
-  else die "no prebuilt AnathemaAccel.kext: set ACCEL_KEXT=path (kext dir or .tar.gz from kext/AnathemaAccel/package_prebuilt.sh) or put it in $WORK/prebuilt/"; fi
+  if [ -n "$KEXT_BUILD" ]; then ACCEL_SRC=BUILD
+  else die "no kernel headers to build AnathemaAccel (run tools/m27/kext/fetch_kernel_headers.py) and no prebuilt one: set ACCEL_KEXT=path (kext dir or .tar.gz from kext/AnathemaAccel/package_prebuilt.sh) or put it in $WORK/prebuilt/"; fi
 elif [ ! -e "$ACCEL_SRC" ]; then die "ACCEL_KEXT $ACCEL_SRC does not exist"; fi
 
 # the loader: prebuilt EFI or cargo
@@ -115,6 +134,10 @@ else
   else [ -d "$(rustc --print sysroot 2>/dev/null)/lib/rustlib/x86_64-unknown-uefi" ] || die "no x86_64-unknown-uefi rust target (install rustup, or pass LOADER_EFI=prebuilt BOOTX64.EFI)"; fi
 fi
 mkdir -p "$S"
+if [ "$KEXT_BUILD" = portable ] && [ -z "${KEXTLD:-}" ]; then
+  need cargo; log "anathema-kextld"
+  (cd "$REPO" && cargo build -q --release -p anathema-kc --bin anathema-kextld) || die "anathema-kextld build failed"
+fi
 
 # ---- 1. xkernel: the 27.3 kernel with the CoreTrust/csvalid patch
 log "xkernel"
@@ -130,9 +153,7 @@ python3 -I "$P/gen_ahci_override.py" "$S/ext_ovr/AppleAHCIPort.kext" "$KDK273/Ex
 log "AnathemaAccel ($ACCEL_SRC)"
 rm -rf "$S/accel_src" "$S/ext_ana"; mkdir -p "$S/ext_ana"
 if [ "$ACCEL_SRC" = BUILD ]; then
-  cp -R "$M27T/kext/AnathemaAccel" "$S/accel_src"
-  (cd "$S/accel_src" && bash ./build.sh) >"$S/accel_build.log" 2>&1 || { tail -20 "$S/accel_build.log" >&2; die "AnathemaAccel build failed (log: $S/accel_build.log)"; }
-  cp -R "$S/accel_src/AnathemaAccel.kext" "$S/ext_ana/"
+  kext_build AnathemaAccel
 elif [ -d "$ACCEL_SRC" ]; then cp -R "$ACCEL_SRC" "$S/ext_ana/AnathemaAccel.kext"
 else tar -xzf "$ACCEL_SRC" -C "$S/ext_ana"; fi
 K=$S/ext_ana/AnathemaAccel.kext/Contents
@@ -140,16 +161,31 @@ K=$S/ext_ana/AnathemaAccel.kext/Contents
 [ "$(head -c4 "$K/MacOS/AnathemaAccel" | od -An -tx1 | tr -d ' \n')" = cffaedfe ] || die "AnathemaAccel binary is not an x86_64 Mach-O"
 grep -aq net.summyt.anathema.accel "$K/Info.plist" || die "Info.plist is not net.summyt.anathema.accel"
 # AnathemaUSBMap (the loader's USB port map, see kext/AnathemaUSBMap): USBMAP_KEXT=prebuilt .kext dir, else
-# $WORK/prebuilt/AnathemaUSBMap.kext, else built on macOS; without it the stick works with Apple's first-15-ports default
+# $WORK/prebuilt/AnathemaUSBMap.kext, else built (as above); without it the stick works with Apple's first-15-ports default
 USBMAP_ROOT=
 USBMAP_SRC=${USBMAP_KEXT:-}
 [ -n "$USBMAP_SRC" ] || { [ -d "$WORK/prebuilt/AnathemaUSBMap.kext" ] && USBMAP_SRC=$WORK/prebuilt/AnathemaUSBMap.kext; } || true
 if [ -n "$USBMAP_SRC" ]; then cp -R "$USBMAP_SRC" "$S/ext_ana/AnathemaUSBMap.kext"; USBMAP_ROOT=net.summyt.anathema.usbmap
-elif [ "$(uname)" = Darwin ] && command -v xcrun >/dev/null; then
-  rm -rf "$S/usbmap_src"; cp -R "$M27T/kext/AnathemaUSBMap" "$S/usbmap_src"
-  (cd "$S/usbmap_src" && bash ./build.sh) >"$S/usbmap_build.log" 2>&1 || { tail -20 "$S/usbmap_build.log" >&2; die "AnathemaUSBMap build failed (log: $S/usbmap_build.log)"; }
-  cp -R "$S/usbmap_src/AnathemaUSBMap.kext" "$S/ext_ana/"; USBMAP_ROOT=net.summyt.anathema.usbmap
-else log "no AnathemaUSBMap.kext (USBMAP_KEXT unset, not on macOS): USB keeps Apple's first 15 root ports"; fi
+elif [ -n "$KEXT_BUILD" ]; then log "AnathemaUSBMap ($KEXT_BUILD build)"; kext_build AnathemaUSBMap; USBMAP_ROOT=net.summyt.anathema.usbmap
+else log "no AnathemaUSBMap.kext (USBMAP_KEXT unset, no kernel headers): USB keeps Apple's first 15 root ports"; fi
+# the platform driver: 27.3 has no x86 AppleACPIPlatform/APIC/RTC, ours replaces them (kext/AnathemaACPIPlatform, with
+# Intel's ACPICA under its BSD licence, see THIRD_PARTY.md). Without it the kernel panics "Unable to find driver for
+# this platform", so it is required: ACPI_KEXT=prebuilt .kext dir, else built.
+ACPI_ROOTS="com.apple.iokit.IOACPIFamily net.summyt.anathema.acpi"
+if [ -n "${ACPI_KEXT:-}" ]; then cp -R "$ACPI_KEXT" "$S/ext_ana/AnathemaACPIPlatform.kext"
+elif [ -n "$KEXT_BUILD" ]; then log "AnathemaACPIPlatform ($KEXT_BUILD build)"; kext_build AnathemaACPIPlatform
+else die "AnathemaACPIPlatform needs the kernel headers (run tools/m27/kext/fetch_kernel_headers.py) or ACPI_KEXT=prebuilt .kext"; fi
+
+# M27_NET=1 (experimental, off by default; same set as 70-stick.sh): Apple's networking stack and its x86 Ethernet
+# drivers, IONetworkingFamily with the entitlement shim from gen_kext_overrides.py, and Anathema's own AnathemaGbE
+# (Intel 82574L, as QEMU's e1000e, and the I217/I218/I219 PCH LAN), built here with kextld.
+NET_ROOTS=; NET_OVR=
+if [ "${M27_NET:-0}" = 1 ]; then
+  [ -n "$KEXT_BUILD" ] || die "M27_NET=1 needs the kernel headers to build AnathemaGbE (tools/m27/kext/fetch_kernel_headers.py)"
+  log "AnathemaGbE ($KEXT_BUILD build)"; kext_build AnathemaGbE
+  NET_ROOTS="com.apple.iokit.IONetworkingFamily com.apple.driver.AppleEthernetRL com.apple.driver.usb.cdc.ecm com.apple.driver.usb.ethernet.asix com.apple.driver.AppleEthernetAquantiaAqtion com.apple.iokit.AppleBCM5701Ethernet com.apple.driver.AppleVirtIO net.summyt.anathema.gbe"
+  NET_OVR="--override com.apple.iokit.IONetworkingFamily=$S/ext_ovr/IONetworkingFamily.kext --undefer com.apple.driver.usb.cdc --undefer com.apple.driver.usb.cdc.ecm"
+fi
 
 # ---- 4. kext collection (+ the IONDRV timing patch)
 log "kcbuild (a few minutes)"
@@ -159,7 +195,7 @@ python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
   --override com.apple.filesystems.lifs="$O/lifs.kext" --override com.apple.iokit.CoreAnalyticsFamily="$O/CoreAnalyticsFamily.kext" \
   --override com.apple.iokit.IOHIDFamily="$O/IOHIDFamily.kext" --override com.apple.iokit.IOGraphicsFamily="$O/IOGraphicsFamily.kext" \
   --override com.apple.iokit.IOAcceleratorFamily2="$O/IOAcceleratorFamily2.kext" --override com.apple.AppleGPUWrangler="$O/AppleGPUWrangler.kext" \
-  --override com.apple.AppleGraphicsDeviceControl="$O/AppleGraphicsDeviceControl.kext" --override com.apple.driver.AppleAHCIPort="$O/AppleAHCIPort.kext" \
+  --override com.apple.AppleGraphicsDeviceControl="$O/AppleGraphicsDeviceControl.kext" --override com.apple.driver.AppleAHCIPort="$O/AppleAHCIPort.kext"  $NET_OVR \
   --strip com.apple.security.AppleImage4:AppleSecurityExtension --strip com.apple.kext.CoreTrust:AppleSecurityExtension \
   --drop-personality com.apple.iokit.IOUSBHostFamily:AppleUSBHostResourcesTypeC --drop-personality com.apple.iokit.IOUSBHostFamily:AppleUSBHostResourcesTypeCBPC \
   --drop-personality com.apple.driver.AppleBusPowerController:AppleBusPowerController \
@@ -168,7 +204,7 @@ python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
   --drop-lib com.apple.driver.AppleEFINVRAM --drop-lib com.apple.driver.AppleBusPowerController \
   --codeless com.apple.driver.AppleMobileFileIntegrity --base 0xffffff8002000000 --out "$S/xkc_raw.bin" \
   $(cat "$REPO/tools/kc-roots.txt") com.apple.iokit.IOSurface com.apple.iokit.IOAcceleratorFamily2 com.apple.AppleGPUWrangler \
-  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel $USBMAP_ROOT >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
+  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel $USBMAP_ROOT $ACPI_ROOTS $NET_ROOTS >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
 python3 -I - "$S/xkc_raw.bin" "$S/xkc.bin" <<'PY'
 import sys
 d = bytearray(open(sys.argv[1], 'rb').read())
