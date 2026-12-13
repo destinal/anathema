@@ -543,6 +543,39 @@ pub fn windowserver_env(t: &mut Tree) -> Result<()> {
 const NECP: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.anathema.necp</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/usr/sbin/sysctl</string>\n\t\t<string>-w</string>\n\t\t<string>net.necp.drop_management_level=0</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<false/>\n</dict>\n</plist>\n";
 const NETDETECT: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.anathema.netdetect</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/usr/sbin/networksetup</string>\n\t\t<string>-detectnewhardware</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>StartInterval</key>\n\t<integer>30</integer>\n</dict>\n</plist>\n";
 const FEATUREFLAGS: &str = "#!/bin/sh\n/usr/libexec/init_featureflags.tahoe \"$@\"\necho \"m27: init_featureflags exited $? (ignored)\" > /dev/console\nexit 0\n";
+const MENUBAR_FF: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>MenuBarQFA</key>\n\t<dict>\n\t\t<key>Enabled</key>\n\t\t<false/>\n\t</dict>\n\t<key>LiveActivitiesQFA</key>\n\t<dict>\n\t\t<key>Enabled</key>\n\t\t<false/>\n\t</dict>\n</dict>\n</plist>\n";
+pub const KSA: &str = "System/Library/CoreServices/KeyboardSetupAssistant.app";
+
+/// fix273mb, fix273ksa, fix273sa of apply.sh: what keeps the menu bar (apps' menus, clock, Control Center) from drawing.
+pub fn menu_bar(t: &mut Tree) -> Result<()> {
+    // With MenuBarQFA on, MenuBarAgent registers with _XRegisterMenuBarAgent and WindowServer drops every app's own
+    // menu bars, but the agent's own bar window never comes on screen here, so the bar stays blank. With both flags
+    // off WindowServer draws the apps' menu bars the classic way and MenuBarAgent is not started.
+    t.say("== fix273mb: legacy menu bar (MenuBar/MenuBarQFA and LiveActivitiesQFA off)");
+    for d in ["Library/Preferences/FeatureFlags", "Library/Preferences/FeatureFlags/Domain"] {
+        if !t.exists(d) {
+            t.mkdir(d)?;
+            t.set(d, None, None, Some(0o755)); // root's mkdir -p, not the host umask
+        }
+    }
+    t.put("Library/Preferences/FeatureFlags/Domain/MenuBar.plist", MENUBAR_FF.as_bytes(), 0o644)?;
+    // It opens for any keyboard macOS can't identify (QEMU's, most PC keyboards), takes the front without taking the
+    // activation and leaves the session with no active app: no menu bar. Moved aside, keyboards stay ANSI.
+    t.say("== fix273ksa: Keyboard Setup Assistant can't start");
+    if t.exists(KSA) {
+        t.rename(KSA, &format!("{KSA}.disabled-by-anathema"))?;
+        t.say(format!("moved {KSA} aside"));
+    }
+    // siriactionsd checks that its sandbox took effect and exits 1 when it didn't (always: the sandbox stand-in keeps
+    // no state). launchd respawns it and ControlCenter's main thread blocks in a synchronous VoiceShortcutClient call
+    // while building its main menu, so the clock and Control Center item never appear. Disabled, the lookup fails.
+    // fix273dd's Tahoe stand-ins (identityservicesd, sirittsd, AirPlayUIAgent, modelmanagerd, ...) are not here:
+    // this image has m27aot builds of the 27.3 binaries in their place.
+    t.say("== fix273sa: siriactionsd off for the user");
+    t.defaults_write("private/var/db/com.apple.xpc.launchd/disabled.501.plist", "com.apple.siriactionsd", Value::Bool(true), 0o644)?;
+    t.set("private/var/db/com.apple.xpc.launchd/disabled.501.plist", Some(0), Some(0), Some(0o644));
+    Ok(())
+}
 
 /// Everything of apply.sh after the dyld caches, in its order. `now` = creation time for the new user.
 pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
@@ -677,6 +710,7 @@ pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
     t.say("== networking");
     t.put("Library/LaunchDaemons/com.anathema.necp.plist", NECP.as_bytes(), 0o644)?;
     t.put("Library/LaunchDaemons/com.anathema.netdetect.plist", NETDETECT.as_bytes(), 0o644)?;
+    menu_bar(t)?;
     if pay("anathema-bootlog").is_file() {
         t.install(&pay("anathema-bootlog"), "usr/local/bin/anathema-bootlog", 0o755)?;
         t.install(&pay("com.anathema.bootlog.plist"), "Library/LaunchDaemons/com.anathema.bootlog.plist", 0o644)?;
@@ -957,6 +991,29 @@ mod tests {
         let Some(Value::Dict(e)) = v.get("EnvironmentVariables") else { panic!() };
         assert_eq!(e.len(), 5);
         assert!(v.get("Label").is_some());
+    }
+
+    #[test]
+    fn menu_bar_flags_ksa_and_siriactionsd() {
+        let tmp = Tmp::new("menubar");
+        let mut t = Tree::new(&tmp.0);
+        t.put(&format!("{KSA}/Contents/MacOS/KeyboardSetupAssistant"), b"x", 0o755).unwrap();
+        menu_bar(&mut t).unwrap();
+        let (ff, bin) = t.read_plist("Library/Preferences/FeatureFlags/Domain/MenuBar.plist").unwrap();
+        assert!(!bin);
+        for k in ["MenuBarQFA", "LiveActivitiesQFA"] {
+            assert!(matches!(ff.get(k).and_then(|d| d.get("Enabled")), Some(Value::Bool(false))), "{k}");
+        }
+        assert_eq!(t.mode_of("Library/Preferences/FeatureFlags/Domain/MenuBar.plist").unwrap(), 0o644);
+        assert_eq!(t.mode_of("Library/Preferences/FeatureFlags").unwrap(), 0o755);
+        assert!(!t.exists(KSA) && t.exists(&format!("{KSA}.disabled-by-anathema/Contents/MacOS/KeyboardSetupAssistant")));
+        assert_eq!(t.meta[&format!("{KSA}.disabled-by-anathema/Contents/MacOS/KeyboardSetupAssistant")]["mode"], 0o755);
+        let du = "private/var/db/com.apple.xpc.launchd/disabled.501.plist";
+        let (d, _) = t.read_plist(du).unwrap();
+        assert!(matches!(d.get("com.apple.siriactionsd"), Some(Value::Bool(true))));
+        assert_eq!((t.meta[du]["uid"].as_u64(), t.meta[du]["gid"].as_u64(), t.meta[du]["mode"].as_u64()), (Some(0), Some(0), Some(0o644)));
+        // a second pass (KSA already moved) changes nothing and doesn't fail
+        menu_bar(&mut t).unwrap();
     }
 
     #[test]
