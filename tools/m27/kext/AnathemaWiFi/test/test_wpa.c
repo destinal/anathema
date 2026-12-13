@@ -51,8 +51,8 @@ int main(void)
 		if (r) { printf("FAIL unwrap integrity\n"); fails++; }
 	}
 	/* PMK of a test network (printed, for the log) */
-	anx_wpa_pmk_from_passphrase(out, "anxtest", (const uint8_t *)"anxtest-pass", 12);
-	printf("info anxtest PMK ");
+	anx_wpa_pmk_from_passphrase(out, "anathema", (const uint8_t *)"anathema", 8);
+	printf("info anathema PMK ");
 	for (int i = 0; i < 32; i++) printf("%02x", out[i]);
 	printf("\n");
 
@@ -65,7 +65,7 @@ int main(void)
 		int ev;
 
 		memset(&w, 0, sizeof w);
-		anx_wpa_pmk_from_passphrase(w.pmk, "anxtest", (const uint8_t *)"anxtest-pass", 12);
+		anx_wpa_pmk_from_passphrase(w.pmk, "anathema", (const uint8_t *)"anathema", 8);
 		memcpy(w.spa, spa, 6);
 		for (int i = 0; i < 32; i++) { w.snonce[i] = 0x40 + i; anonce[i] = 0x90 - i; }
 		for (int i = 0; i < 16; i++) gtk[i] = 0xa0 + i;
