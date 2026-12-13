@@ -187,6 +187,26 @@ if [ "${M27_NET:-0}" = 1 ]; then
   NET_OVR="--override com.apple.iokit.IONetworkingFamily=$S/ext_ovr/IONetworkingFamily.kext --undefer com.apple.driver.usb.cdc --undefer com.apple.driver.usb.cdc.ecm"
 fi
 
+# M27_WIFI (experimental, needs M27_NET=1; tested only on an emulated AX200 in QEMU, no real card yet): an Intel Wi-Fi 6
+# AX200 driver, built here with kextld. Intel's firmware is embedded at build time and never committed: IWL_FW=path to
+# iwlwifi-cc-a0-77.ucode[.zst] (linux-firmware), default /usr/lib/firmware/. Pick one, both match the same card:
+#   native: AnxWiFi80211, a real macOS Wi-Fi interface (IO80211Family), so System Settings and the menu bar scan and join
+#   intel:  AnathemaWiFi, the same chip code behind a plain Ethernet interface; the network comes from boot-args
+#           (anxwifi_ssid=, anxwifi_psk=) or the net.anxwifi.* sysctls
+case ${M27_WIFI:-} in
+  "") ;;
+  native|intel)
+    [ "${M27_NET:-0}" = 1 ] || die "M27_WIFI needs M27_NET=1 (the Wi-Fi drivers sit on IONetworkingFamily)"
+    if [ "$M27_WIFI" = native ]; then
+      log "AnxWiFi80211 ($KEXT_BUILD build)"; ANX_INTEL_SRC=$M27T/kext/AnathemaWiFi kext_build AnxWiFi80211
+      NET_ROOTS="$NET_ROOTS com.apple.iokit.IOSkywalkFamily com.apple.driver.corecapture com.apple.iokit.IO80211Family net.summyt.anathema.io80211"
+    else
+      log "AnathemaWiFi ($KEXT_BUILD build)"; kext_build AnathemaWiFi
+      NET_ROOTS="$NET_ROOTS net.summyt.anathema.wifi"
+    fi ;;
+  *) die "M27_WIFI must be native or intel, not '$M27_WIFI'" ;;
+esac
+
 # ---- 4. kext collection (+ the IONDRV timing patch)
 log "kcbuild (a few minutes)"
 O=$S/ext_ovr
