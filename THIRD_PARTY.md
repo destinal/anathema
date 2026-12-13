@@ -13,3 +13,40 @@ Changes from the release: only `include/platform/acmacosx.h` is replaced, with a
 kernel. The compiler, tools, debugger, disassembler and `resources/rsdump.c` are not included.
 
 The binary built from it must be distributed with the notice and disclaimer in `acpica/LICENSE.BSD-3-Clause`.
+
+## Linux iwlwifi (Wi-Fi drivers)
+
+`tools/m27/kext/AnathemaWiFi/src/iwl/iwl_api.h` collects register offsets, command ids and firmware structure
+layouts for the AX200 (22000 family, `cc-a0` firmware) from Linux 7.3.8 `drivers/net/wireless/intel/iwlwifi`, and
+`src/iwl/IwlBackend.cpp` follows its PCIe transport and firmware start-up sequence, rewritten for IOKit. Only
+files marked `GPL-2.0 OR BSD-3-Clause` were used, under BSD-3-Clause; Intel's notices and the BSD terms are in
+`iwl_api.h`. Nothing GPL-only (mac80211, cfg80211, GPL-only parts of iwlmvm) was used.
+
+Copyright (C) 2005-2014, 2018-2025 Intel Corporation; (C) 2013-2015 Intel Mobile Communications GmbH;
+(C) 2016-2017 Intel Deutschland GmbH.
+
+Intel's firmware (`iwlwifi-cc-a0-77.ucode`, linux-firmware) is not in this repository. The build embeds it in the
+kext; a built kext or stick that is handed out must carry Intel's firmware licence (`LICENCE.iwlwifi_firmware`).
+
+## OpenBSD crypto and net80211 (Wi-Fi drivers)
+
+From OpenBSD src (revision fd468ffb9b9db155b7099c592c3b9cdec4838a11), each file with its own header kept:
+
+- `tools/m27/kext/AnathemaWiFi/src/crypto/`: `sys/crypto` `sha1.c`/`sha1.h` (public domain, Steve Reid),
+  `hmac.c`/`hmac.h` and `key_wrap.c`/`key_wrap.h` (ISC, Damien Bergamini), `aes.c`/`aes.h` (MIT-style, Thomas
+  Pornin; ISC, Mike Belopuhov), and `lib/libutil/pkcs5_pbkdf2.c` (ISC, Damien Bergamini). Symbols are renamed
+  with an `anx_` prefix (`obsd_compat.h`); otherwise unchanged.
+- `tools/m27/kext/AnathemaWiFi/src/wpa/wpa.c`: the PRF, PTK derivation, EAPOL-Key MIC, key data decryption and the
+  4-way and group key handshakes, ported from `sys/net80211` `ieee80211_crypto.c`, `ieee80211_pae_input.c` and
+  `ieee80211_pae_output.c` (ISC, Damien Bergamini).
+
+ISC: Permission to use, copy, modify, and distribute this software for any purpose with or without fee is hereby
+granted, provided that the above copyright notice and this permission notice appear in all copies. (The full text,
+with its disclaimer, is in each file.)
+
+## Wi-Fi interface tables (AnxWiFi80211/abi)
+
+`tools/m27/kext/AnxWiFi80211/abi/` holds facts about Apple's IO80211Family, IOSkywalkFamily and corecapture kexts
+of macOS 27.3 that a driver needs in order to interoperate with them: the exported method symbol names in each
+class's vtable, in slot order. They were written by a separate team as part of a clean-room process and contain
+no Apple code; see `tools/m27/kext/AnxWiFi80211/README.md`.
