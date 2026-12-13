@@ -20,7 +20,7 @@ Target: macOS 27.3 (26C5056a). ✅ works · 🟡 partly or slow · ❌ not worki
 | Audio | 🟡 | untested | untested |
 | Sleep and wake | 🟡 | untested | untested |
 | Graphics acceleration (Metal) | ❌ | untested | 🟡 |
-| Multi-core | ❌ | untested | ✅ |
+| Multi-core | 🟡 | untested | ✅ |
 | Wi-Fi | ➖ | ➖ | untested |
 | Zero Tahoe (macOS 26) kexts | ✅ | ❌ | ❌ |
 | Zero Tahoe userspace | ✅ | ❌ | ❌ |
@@ -47,6 +47,7 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 - Linux installer experiment (hub #580, #592). Boot 7 reached the desktop with a Mac-built runtime. Boot 8 with the SDK-free runtime stalled before login. The [installer branch](https://github.com/summythq/anathema/tree/3278b2a170e7afa8a0272833c212b701c7f0242b/crates/anathema-core) now requires a runtime manifest.
 - Performance: PerfPowerServices held the one vCPU at 100% from the desktop on (QEMU, 1 CPU; guest stack samples: PowerlogLiteOperators calling objc_msgSend and libSMC, and the kernel logged "caught burning CPU"). Its LaunchDaemon is now `.plist.off` in apply.sh and m27-apply: desktop CPU dropped to 10 to 15% after login settled, time to desktop unchanged (159 s vs 160 s). Root cause in its SMC loop still open.
 - m27aot: 16 private functions that take a 32-byte audit_token_t by value (TCC, sandbox, responsibility, IOHID, LaunchServices, NetworkExtension, MediaServices, ConfigurationProfiles, SpotlightIndex) had no bridge entry, so recompiled callers passed it the arm64 way (a pointer in a register) and every later argument landed one register off. Each signature was read from 27.3's x86_64 cache (token at 0x10(%rbp)). Seen in QEMU: mds crashed in TCCAccessCheckAuditToken, and with a network card launchd died in sandbox_check_network (pid 1, kernel panic); after the fix the same boot reaches the desktop with en0 up, and mds and AXVisualSupportAgent did not crash in the 90 s logged after it (other crashers remain).
+- Drivers: found why more than one CPU fails in QEMU. AnathemaACPIPlatform called initCPUInterruptController (which calls ml_set_max_cpus and wakes commpage_populate) before ml_processor_register, so the commpage recorded 1 logical CPU (read live with lldb: bytes 0x34-0x36 were 02 01 01). libdispatch sizes its per-CPU heap from that byte, so processes faulted past the heap on CPU 1 (kernelmanagerd in _dispatch_alloc_continuation_from_heap). Registering the CPUs first: commpage 02 02 02, no libdispatch faults, desktop reached with -smp 2 and -smp 4 (stick without cpus=1). Not done: one -smp 4 boot of three panicked with "IPI timeout, unresponsive CPU bitmap: 0x4" (a TLB shootdown CPU 2 never acknowledged, while in vm_fault from copyout); a race still under investigation, so the sticks keep cpus=1.
 
 ### 2026-12-12
 
