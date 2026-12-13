@@ -577,6 +577,19 @@ pub fn menu_bar(t: &mut Tree) -> Result<()> {
     Ok(())
 }
 
+/// fix273c: put init_featureflags behind an exit-0 wrapper. A second run must not move the wrapper itself to
+/// `.real`: it would then call itself forever at boot.
+pub fn featureflags_wrapper(t: &mut Tree) -> Result<()> {
+    const F: &str = "usr/libexec/init_featureflags";
+    if fs::read(t.p(F)).map(|b| b == FEATUREFLAGS.as_bytes()).unwrap_or(false) {
+        t.say("== fix273c: init_featureflags wrapper already in place");
+        return Ok(());
+    }
+    t.say("== fix273c: init_featureflags wrapper (run the 27.3 build, exit 0)");
+    t.rename(F, &format!("{F}.real"))?;
+    t.put(F, FEATUREFLAGS.as_bytes(), 0o755)
+}
+
 /// Everything of apply.sh after the dyld caches, in its order. `now` = creation time for the new user.
 pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
     let c = Creds::load(&cfg.payload.join("creds"))?;
@@ -684,9 +697,7 @@ pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
     }
     // after the aot builds, as guest/apply.sh does: the 27.3 init_featureflags (installed just above) still aborts in
     // CarbonCore FSNode_VolumeMounted and launchd panics on that boot task, so it runs behind an exit-0 wrapper
-    t.say("== fix273c: init_featureflags wrapper (run the 27.3 build, exit 0)");
-    t.rename("usr/libexec/init_featureflags", "usr/libexec/init_featureflags.real")?;
-    t.put("usr/libexec/init_featureflags", FEATUREFLAGS.as_bytes(), 0o755)?;
+    featureflags_wrapper(t)?;
     t.say("== fix273wn: wallpaper");
     let idx = format!("{home}/Library/Application Support/com.apple.wallpaper/Store/Index.plist");
     t.put(&idx, &fs::read(pay("Index.plist"))?, 0o644)?;
@@ -993,6 +1004,17 @@ mod tests {
         let Some(Value::Dict(e)) = v.get("EnvironmentVariables") else { panic!() };
         assert_eq!(e.len(), 5);
         assert!(v.get("Label").is_some());
+    }
+
+    #[test]
+    fn featureflags_wrapper_twice_keeps_the_real_binary() {
+        let tmp = Tmp::new("ffwrap");
+        let mut t = Tree::new(&tmp.0);
+        t.put("usr/libexec/init_featureflags", b"real", 0o755).unwrap();
+        featureflags_wrapper(&mut t).unwrap();
+        featureflags_wrapper(&mut t).unwrap();
+        assert_eq!(fs::read(t.p("usr/libexec/init_featureflags.real")).unwrap(), b"real");
+        assert_eq!(fs::read(t.p("usr/libexec/init_featureflags")).unwrap(), FEATUREFLAGS.as_bytes());
     }
 
     #[test]
