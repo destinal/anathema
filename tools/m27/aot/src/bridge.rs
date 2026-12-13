@@ -452,6 +452,7 @@ const NARROW_RET: &[(&str, char)] = &[
     ("_mthid_isPathCollection", 'B'), // 5 calls: 5 cbz, 0 cmp/tbz, 0 saved; x86 setne al
     ("_mthid_pathIsTouching", 'B'), // 1 calls: 1 cbz, 0 cmp/tbz, 0 saved; x86 sete al
     ("_mthid_pathWasRejected", 'B'), // 1 calls: 1 cbz, 0 cmp/tbz, 0 saved; x86 mov al, 0x1
+    ("_os_feature_enabled_impl", 'B'), // airportd, log, identityservicesd and ~93 more (identityservicesd deadlocked on a stale-true feature: dispatch_sync on its own queue); x86 setle al, rax upper = a pointer from an earlier call
     ("_os_trace_basesystem_storage_available", 'B'), // 1 calls: 1 cbz, 0 cmp/tbz, 0 saved; x86 mov al, byte ptr [mem]
     ("_os_trace_kic_mode", 'B'), // 1 calls: 1 cbz, 0 cmp/tbz, 0 saved; x86 mov al, byte ptr [mem]
     ("_os_trace_personas_in_oslog_enabled", 'B'), // 1 calls: 1 cbz, 0 cmp/tbz, 0 saved; x86 mov al, byte ptr [mem]
