@@ -38,6 +38,7 @@ Notes:
 
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
 
+- 2026-12-13 m27aot: 16 private functions that take a 32-byte audit_token_t by value (TCC, sandbox, responsibility, IOHID, LaunchServices, NetworkExtension, MediaServices, ConfigurationProfiles, SpotlightIndex) had no bridge entry, so recompiled callers passed it the arm64 way (a pointer in a register) and every later argument landed one register off. Each signature was read from 27.3's x86_64 cache (token at 0x10(%rbp)). Seen in QEMU: mds crashed in TCCAccessCheckAuditToken, and with a network card launchd died in sandbox_check_network (pid 1, kernel panic); after the fix the same boot reaches the desktop with en0 up, and mds and AXVisualSupportAgent did not crash in the 90 s logged after it (other crashers remain).
 - 2026-12-12 no-tahoe: the translated 27.3 launchd now runs as pid 1 and about 150 processes come up with all translations (WindowServer, loginwindow, logd, configd), and the login window appears. Fixed six m27aot bugs on the way: va_list and variadic bridges, comm page reads, sandbox_check, mach_vm_map int packing, GOT tracking at branch targets, lazy-load linkedit. Plus an xboot patch for the inlined lockdown-mode wait. Not at the desktop yet with the full set (securityd needs the 26C5056a cache exports checked). Main keeps the 20 verified builds, the full list is on agent/no-tahoe.
 ### 2026-12-12
 
