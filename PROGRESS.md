@@ -38,6 +38,7 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 
 ### 2026-12-13
 
+- Sandbox stand-in (`xcp3`) keeps per-process state: it records processes that sandboxed themselves or carry an embedded profile, answers `sandbox_check(pid, NULL)` from that, and returns a placeholder extension token and handle. This changes sandbox behaviour; nothing is enforced before or after. QEMU: sharingd went from 25 restarts in 5 minutes to none and wifip2pd stayed up for 32 minutes. siriactionsd still exits, since it tests real enforcement.
 - [Single-stick diagnostic logs](docs/boot-report.md#persistent-single-stick-logs) are opt-in for the r273 pipeline. Linux image creation and synthetic Windows recovery passed, including a torn save. Staging now checks the Mach-O header because `file` described the same Intel CI binary in different word orders. Opt-in and opt-out passed with the artifact. No physical USB write or boot test.
 - [Boot log comparison](docs/boot-report.md#compare-saved-boots-offline) now checks selected trial settings against an optional warm-reset report before showing its checkpoint. Seven synthetic tests passed and a Windows CLI check left all three input files unchanged. No hardware boot.
 - xboot called UEFI's framebuffer accessor in `BltOnly` mode, which triggers an assertion. It now skips the video handoff and [logs the active mode](docs/boot-report.md). The UEFI release built and 84 xboot host tests passed. No QEMU or hardware boot.
