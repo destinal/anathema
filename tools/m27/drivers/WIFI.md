@@ -3,6 +3,10 @@
 Audit of macOS 27.3 (26C5056a) and the state of Anathema's own driver. Made 2026-12-10.
 Nothing here has run on real Wi-Fi hardware.
 
+**2026-12-13:** stages 2 to 6 are done for the AX200 and work on an emulated card in QEMU (still no real
+hardware): `tools/m27/kext/AnathemaWiFi` (stage 5) and `tools/m27/kext/AnxWiFi80211` (stage 6). Their
+[README](../kext/AnxWiFi80211/README.md) has the build, the tests and the limits. The table below is the original plan.
+
 ## 1. Kernel side (27.3 Intel KDK)
 
 All of these have an x86_64 slice.
