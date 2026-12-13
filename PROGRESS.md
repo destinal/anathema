@@ -38,6 +38,7 @@ Notes:
 
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
 
+- 2026-12-13 perf: PerfPowerServices held the one vCPU at 100% from the desktop on (QEMU, 1 CPU; guest stack samples: PowerlogLiteOperators calling objc_msgSend and libSMC, and the kernel logged "caught burning CPU"). Its LaunchDaemon is now `.plist.off` in apply.sh and m27-apply: desktop CPU dropped to 10 to 15% after login settled, time to desktop unchanged (159 s vs 160 s). Root cause in its SMC loop still open.
 - 2026-12-12 no-tahoe: the translated 27.3 launchd now runs as pid 1 and about 150 processes come up with all translations (WindowServer, loginwindow, logd, configd), and the login window appears. Fixed six m27aot bugs on the way: va_list and variadic bridges, comm page reads, sandbox_check, mach_vm_map int packing, GOT tracking at branch targets, lazy-load linkedit. Plus an xboot patch for the inlined lockdown-mode wait. Not at the desktop yet with the full set (securityd needs the 26C5056a cache exports checked). Main keeps the 20 verified builds, the full list is on agent/no-tahoe.
 ### 2026-12-12
 
