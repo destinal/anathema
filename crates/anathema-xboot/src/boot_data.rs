@@ -248,6 +248,14 @@ pub fn init_boot_args(
     ba
 }
 
+/// GOP's frame_buffer() panics in BltOnly mode. Use the same zero base as a missing framebuffer.
+pub fn gop_framebuffer_base(blt_only: bool, read_base: impl FnOnce() -> u64) -> u64 {
+    if blt_only {
+        return 0;
+    }
+    read_base()
+}
+
 /// Writes UEFI GOP framebuffer parameters into `boot_args.Video` (64-bit base, at 1192) and, when the
 /// framebuffer is below 4 GiB, also into the legacy `VideoV1` (32-bit base, at 1048).
 /// PE_init_platform takes `Video` whenever its v_baseAddr (1240) is nonzero, else `VideoV1`.

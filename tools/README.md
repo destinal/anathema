@@ -10,6 +10,7 @@ The Rust build reads `tools/kc-roots.txt`, so these stay at the top of `tools/`.
 - `kc-roots.txt` — Root kext bundle IDs included in `xkc.bin`.
 - `kc_parity.sh` — Verifies that `anathema-kc` and `kcbuild.py` produce identical `xkc.bin` output.
 - `callgraph.py` — Lists kernel functions reachable from early boot roots, for loader checkpoints.
+- [`boot_compare.py`](../docs/boot-report.md#compare-saved-boots-offline) — Compares two saved xboot logs and checks an optional warm-reset report offline.
 - `mountpayload.sh` / `payload.plist` — Guest-side script and launchd plist that mount the payload partition.
 
 ## `xcp/`: loader stubs

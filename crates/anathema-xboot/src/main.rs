@@ -22,7 +22,7 @@ mod uefi_app {
         xsdt_block_len, xsdt_with_tables,
     };
     use anathema_xboot::boot_data::{
-        align_up, build_fake_system_table, finalize_boot_args_mmap, init_boot_args, pages,
+        align_up, build_fake_system_table, finalize_boot_args_mmap, gop_framebuffer_base, init_boot_args, pages,
         efi_memory_map_len, prepare_efi_memory_map, ring_text, set_boot_args_video, tsc_ratio_from_delta, bus_for_lapic, write_amfi_standin,
         without_serial_arg, write_identity_tables_and_gdt, write_runtime_stub, AMFI_GLOBAL_PA, AMFI_SYMS, DEFAULT_ARGS,
     };
@@ -1787,7 +1787,8 @@ mod uefi_app {
                 let info = gop.current_mode_info();
                 let (w, hgt) = info.resolution();
                 let stride = info.stride();
-                let fb = gop.frame_buffer().as_mut_ptr() as u64;
+                let blt_only = info.pixel_format() == uefi::proto::console::gop::PixelFormat::BltOnly;
+                let fb = gop_framebuffer_base(blt_only, || gop.frame_buffer().as_mut_ptr() as u64);
                 if set_boot_args_video(
                     &mut ba,
                     fb,
@@ -1811,6 +1812,9 @@ mod uefi_app {
                         stride,
                         fb
                     );
+                } else if blt_only {
+                    fb_note = alloc::format!("framebuffer: {}x{} BltOnly, no direct framebuffer for kernel", w, hgt);
+                    println!("{}", fb_note);
                 } else {
                     println!("framebuffer missing, not passed ({:#x})", fb);
                     fb_note = alloc::format!(

@@ -38,6 +38,8 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 
 ### 2026-12-13
 
+- [Boot log comparison](docs/boot-report.md#compare-saved-boots-offline) now checks selected trial settings against an optional warm-reset report before showing its checkpoint. Seven synthetic tests passed and a Windows CLI check left all three input files unchanged. No hardware boot.
+- xboot called UEFI's framebuffer accessor in `BltOnly` mode, which triggers an assertion. It now skips the video handoff and [logs the active mode](docs/boot-report.md). The UEFI release built and 84 xboot host tests passed. No QEMU or hardware boot.
 - [Warm-reset reports](docs/boot-report.md) used the next boot's framebuffer and arguments after one-time trials. xboot now records the previous handoff and selected options in the log header. The UEFI release built and 82 host tests passed, including simulated trial boots. No physical reset or QEMU boot tested.
 - The Mac and Linux shell pipelines now check only KDK 26C5056a for the target. A synthetic tree passed without a second kit and failed as expected for a missing or empty kernel and a missing extensions directory. Step 10 still expects the older installer. No boot test.
 - Windows setup and `anathema-esp` now request only the 26C5056a KDK. The linker already used it alone. All 50 setup and test-runner tests passed on Windows, including 21 kernel-file tests now covered by CI. No Apple downloads or boot test. The separate shell pipeline still has older input dependencies.
