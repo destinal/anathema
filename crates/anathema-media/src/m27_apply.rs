@@ -713,6 +713,10 @@ pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
     t.put("Library/LaunchDaemons/com.anathema.necp.plist", NECP.as_bytes(), 0o644)?;
     t.put("Library/LaunchDaemons/com.anathema.netdetect.plist", NETDETECT.as_bytes(), 0o644)?;
     menu_bar(t)?;
+    if pay("anathema-bootlog").is_file() {
+        t.install(&pay("anathema-bootlog"), "usr/local/bin/anathema-bootlog", 0o755)?;
+        t.install(&pay("com.anathema.bootlog.plist"), "Library/LaunchDaemons/com.anathema.bootlog.plist", 0o644)?;
+    }
     lock_dslocal(t)?;
     t.say("apply done");
     Ok(())

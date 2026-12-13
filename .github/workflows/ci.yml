@@ -50,6 +50,46 @@ jobs:
           toolchain: "1.99.1"
           targets: x86_64-unknown-uefi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --locked -p anathema-bootlog
+      - name: Check diagnostic image and interrupted saves
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v sgdisk || ! command -v sfdisk; then
+            sudo apt-get update && sudo apt-get install -y gdisk fdisk
+          fi
+          cargo build --locked -p anathema-bootlog
+          python3 -B tools/m27/r273/usb/test_bootlog.py target/debug/anathema-bootlog --with-sgdisk
+      - name: Build Windows log reader
+        if: runner.os == 'Windows'
+        run: cargo build --locked -p anathema-bootlog --release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Windows'
+        with:
+          name: windows-bootlog
+          if-no-files-found: error
+          path: target/release/anathema-bootlog.exe
+      - name: Build Intel boot logger
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo build --release --locked -p anathema-bootlog --target x86_64-apple-darwin
+          codesign -s - -f target/x86_64-apple-darwin/release/anathema-bootlog
+          export WORK="$RUNNER_TEMP/bootlog-staging"
+          . tools/m27/r273/pipeline/config.sh
+          mkdir -p "$WORK/prebuilt" "$WORK/payload"
+          cp target/x86_64-apple-darwin/release/anathema-bootlog "$WORK/prebuilt/"
+          M27_BOOTLOG=1 stage_bootlog "$WORK/payload"
+          cmp "$WORK/prebuilt/anathema-bootlog" "$WORK/payload/anathema-bootlog"
+          plutil -lint "$WORK/payload/com.anathema.bootlog.plist"
+          M27_BOOTLOG=0 stage_bootlog "$WORK/payload"
+          test ! -e "$WORK/payload/anathema-bootlog"
+          test ! -e "$WORK/payload/com.anathema.bootlog.plist"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS'
+        with:
+          name: intel-bootlog
+          if-no-files-found: error
+          path: target/x86_64-apple-darwin/release/anathema-bootlog
       - run: cargo test -p anathema-media
       - run: cargo test -p anathema-kc
       - run: cargo test -p anathema-xboot

@@ -203,6 +203,10 @@ say "== networking: NECP management drop off"
 # Measured on the M27_NET build (vmxnet3): before, no route to host for 127.0.0.1 and the gateway; after,
 # ping, tcp and http work. Harmless without an Ethernet driver.
 NP=$MP/Library/LaunchDaemons/com.anathema.necp.plist
+if [ -f "$W/anathema-bootlog" ]; then
+	inst "$W/anathema-bootlog" "$MP/usr/local/bin/anathema-bootlog" 755 root:wheel || exit 1
+	inst "$W/com.anathema.bootlog.plist" "$MP/Library/LaunchDaemons/com.anathema.bootlog.plist" 644 root:wheel || exit 1
+fi
 /bin/mkdir -p "$MP/Library/LaunchDaemons"
 /bin/cat > "$NP" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>

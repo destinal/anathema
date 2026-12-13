@@ -7,6 +7,7 @@
 # with mtools (no root, no loop mount); write anathema/xargs.txt with boot-uuid=<UUID>.
 # The volume UUID cannot be read from APFS on Linux: pass it (the pipeline records it in $WORK/target_uuid).
 # Needs: qemu-img sfdisk sgdisk python3 mkfs.vfat mtools (mmd mcopy mdir) md5sum
+# M27_BOOTLOG=1 adds the diagnostic partition to the new image. Enable it at payload step 50 too.
 set -euo pipefail
 
 ESP_GUID=C12A7328-F81F-11D2-BA4B-00A0C93EC93B
@@ -73,6 +74,10 @@ if [ -z "$ESP" ]; then
   say "created a ${ESP_MIN_MIB} MiB ESP"
 fi
 read -r SS START SECS <<<"$ESP"
+if [ "${M27_BOOTLOG:-0}" = 1 ]; then
+  say "adding the 64 MiB diagnostic partition to the output image"
+  python3 -I "$(dirname "$0")/add_bootlog.py" "$OUT"
+fi
 OFF=$((START * SS)); BYTES=$((SECS * SS))
 say "ESP: start sector $START, $SECS sectors ($((BYTES / 1048576)) MiB), byte offset $OFF"
 [ "$BYTES" -ge $((100 * 1048576)) ] || die "ESP is only $((BYTES / 1048576)) MiB, need >= 100 MiB"
