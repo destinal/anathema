@@ -28,8 +28,10 @@ against `abi/` (`tools/vtcheck.py`, needs `llvm-nm` and `llvm-objdump`).
 
 **Firmware.** Intel's `iwlwifi-cc-a0-77.ucode` is embedded in the kext at build time and is never committed. It is
 in linux-firmware (https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git, or a distribution's
-`linux-firmware` / `firmware-iwlwifi` package). Default: `/usr/lib/firmware/iwlwifi-cc-a0-77.ucode[.zst]`;
-`IWL_FW=path` overrides it. Intel's firmware licence (`LICENCE.iwlwifi_firmware` in linux-firmware) allows
+`linux-firmware` / `firmware-iwlwifi` package). The stick build (`70-stick-portable.sh`) downloads the pinned file
+and Intel's licence with `tools/m27/drivers/wifi/fetch_firmware.py` (hashes checked) and puts the licence next to
+the stick. A kext built directly with `build.sh` looks in `/usr/lib/firmware/iwlwifi-cc-a0-77.ucode[.zst]`.
+`IWL_FW=path` overrides both. Intel's firmware licence (`LICENCE.iwlwifi_firmware` in linux-firmware) allows
 redistribution in binary form; a built kext or stick that is handed out contains the firmware, so it must carry
 that licence.
 

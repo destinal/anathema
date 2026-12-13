@@ -188,8 +188,10 @@ if [ "${M27_NET:-0}" = 1 ]; then
 fi
 
 # M27_WIFI (experimental, needs M27_NET=1; tested only on an emulated AX200 in QEMU, no real card yet): an Intel Wi-Fi 6
-# AX200 driver, built here with kextld. Intel's firmware is embedded at build time and never committed: IWL_FW=path to
-# iwlwifi-cc-a0-77.ucode[.zst] (linux-firmware), default /usr/lib/firmware/. Pick one, both match the same card:
+# AX200 driver, built here with kextld. Intel's firmware is embedded at build time and never committed: unless IWL_FW
+# names a iwlwifi-cc-a0-77.ucode[.zst], drivers/wifi/fetch_firmware.py downloads the pinned linux-firmware file and
+# Intel's licence into $WORK/fw (hashes checked), so every stick carries the same firmware. The licence is copied next
+# to the stick: Intel requires it with anything that contains the firmware. Pick one, both match the same card:
 #   native: AnxWiFi80211, a real macOS Wi-Fi interface (IO80211Family), so System Settings and the menu bar scan and join
 #   intel:  AnathemaWiFi, the same chip code behind a plain Ethernet interface; the network comes from boot-args
 #           (anxwifi_ssid=, anxwifi_psk=) or the net.anxwifi.* sysctls
@@ -197,6 +199,16 @@ case ${M27_WIFI:-} in
   "") ;;
   native|intel)
     [ "${M27_NET:-0}" = 1 ] || die "M27_WIFI needs M27_NET=1 (the Wi-Fi drivers sit on IONetworkingFamily)"
+    if [ -z "${IWL_FW:-}" ]; then
+      log "Intel AX200 firmware (linux-firmware, pinned)"
+      python3 -I "$M27T/drivers/wifi/fetch_firmware.py" "$WORK/fw" >&2 || die "firmware download failed (or set IWL_FW=path to iwlwifi-cc-a0-77.ucode)"
+      IWL_FW=$WORK/fw/iwlwifi-cc-a0-77.ucode
+      cp "$WORK/fw/LICENCE.iwlwifi_firmware" "$S/LICENCE.iwlwifi_firmware"
+    else
+      [ -f "$IWL_FW" ] || die "IWL_FW=$IWL_FW: no such file"
+      log "Intel AX200 firmware from IWL_FW=$IWL_FW: hand the stick out only with Intel's LICENCE.iwlwifi_firmware"
+    fi
+    export IWL_FW
     if [ "$M27_WIFI" = native ]; then
       log "AnxWiFi80211 ($KEXT_BUILD build)"; ANX_INTEL_SRC=$M27T/kext/AnathemaWiFi kext_build AnxWiFi80211
       NET_ROOTS="$NET_ROOTS com.apple.iokit.IOSkywalkFamily com.apple.driver.corecapture com.apple.iokit.IO80211Family net.summyt.anathema.io80211"
