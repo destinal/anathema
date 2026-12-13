@@ -2,7 +2,7 @@
 # 70-stick.sh: build the boot stick (a 200 MiB FAT32 ESP image) for the 27.3 target on this Mac.
 #   inputs : KDK 26C5056a ($KDK_DIR), $WORK/target_uuid (written by an earlier step)
 #   outputs: $WORK/stick/{xkernel,xkc.bin,BOOTX64.EFI,xcp*.bin,xmark.bin,xargs.txt,xpatch-amd,stick.img}
-#   env    : M27_NET=1 adds Ethernet, M27_HDA=1 onboard HDA audio, M27_FB=1 the AnathemaFB framebuffer
+#   env    : M27_NET=1 adds Ethernet (M27_WIFI=native|intel adds the AX200 Wi-Fi driver), M27_HDA=1 onboard HDA audio, M27_FB=1 the AnathemaFB framebuffer
 #            (all experimental, see step 4)
 # Rerunnable: every product is rebuilt (the loader and AnathemaAccel builds are incremental).
 set -euo pipefail
@@ -124,25 +124,45 @@ if [ "${M27_FB:-0}" = 1 ]; then
   cp -R "$S/fb_src/AnathemaFB.kext" "$S/ext_ana/"
   FB_ROOTS=net.summyt.anathema.fb; FB_ARGS=" anfb=${M27_ANFB:-3}"
 fi
-# M27_WIFI=1 (experimental, off by default): AnathemaWiFi, our probe for Intel Wi-Fi cards (no networking yet, see
-# tools/m27/drivers/WIFI.md). M27_WIFI_FAMILY=1 also links 27.3's IO80211Family (and IOSkywalkFamily), which the
-# native Wi-Fi interface will subclass.
-if [ "${M27_WIFI:-0}" = 1 ]; then
-  log "AnathemaWiFi"
-  rm -rf "$S/wifi_src"
-  cp -R "$M27T/kext/AnathemaWiFi" "$S/wifi_src"
-  (cd "$S/wifi_src" && bash ./build.sh) >"$S/wifi_build.log" 2>&1 || { tail -20 "$S/wifi_build.log" >&2; die "AnathemaWiFi build failed (log: $S/wifi_build.log)"; }
-  cp -R "$S/wifi_src/AnathemaWiFi.kext" "$S/ext_ana/"
-  NET_ROOTS="$NET_ROOTS net.summyt.anathema.wifi"
-  if [ "${M27_WIFI_FAMILY:-0}" = 1 ]; then
-    NET_ROOTS="$NET_ROOTS com.apple.iokit.IO80211Family"
-    # pinned to the 27.3 KDK: the --ext order below would otherwise pick the Tahoe copies (no Tahoe rule)
-    for k in IO80211Family IOSkywalkFamily; do
-      NET_OVR="$NET_OVR --override com.apple.iokit.$k=$KDK273/Extensions/$k.kext"
-    done
-    NET_OVR="$NET_OVR --override com.apple.driver.corecapture=$KDK273/Extensions/corecapture.kext"
-  fi
-fi
+# M27_WIFI (experimental, needs M27_NET=1; tested only on an emulated AX200 in QEMU, no real card yet): an Intel Wi-Fi 6
+# AX200 driver, built from source. Intel's firmware is embedded at build time and never committed: unless IWL_FW names
+# a iwlwifi-cc-a0-77.ucode, drivers/wifi/fetch_firmware.py downloads the pinned linux-firmware file and Intel's licence
+# into $WORK/fw (hashes checked), and the licence is copied next to the stick (Intel requires it with the firmware).
+#   native: AnxWiFi80211, a real macOS Wi-Fi interface (IO80211Family), so System Settings scans and joins
+#   intel (or 1): AnathemaWiFi, the same chip code behind a plain Ethernet interface; the network comes from boot-args
+#           (anxwifi_ssid=, anxwifi_psk=) or the net.anxwifi.* sysctls
+case ${M27_WIFI:-0} in
+  0|"") ;;
+  native|intel|1)
+    [ "${M27_NET:-0}" = 1 ] || die "M27_WIFI needs M27_NET=1 (the Wi-Fi drivers sit on IONetworkingFamily)"
+    if [ -z "${IWL_FW:-}" ]; then
+      log "Intel AX200 firmware (linux-firmware, pinned)"
+      python3 -I "$M27T/drivers/wifi/fetch_firmware.py" "$WORK/fw" >&2 || die "firmware download failed (or set IWL_FW=path to iwlwifi-cc-a0-77.ucode)"
+      IWL_FW=$WORK/fw/iwlwifi-cc-a0-77.ucode
+      cp "$WORK/fw/LICENCE.iwlwifi_firmware" "$S/LICENCE.iwlwifi_firmware"
+    else
+      [ -f "$IWL_FW" ] || die "IWL_FW=$IWL_FW: no such file"
+      log "Intel AX200 firmware from IWL_FW=$IWL_FW: hand the stick out only with Intel's LICENCE.iwlwifi_firmware"
+    fi
+    export IWL_FW
+    if [ "$M27_WIFI" = native ]; then W=AnxWiFi80211; else W=AnathemaWiFi; fi
+    log "$W"
+    rm -rf "$S/wifi_src"; cp -R "$M27T/kext/$W" "$S/wifi_src"
+    (cd "$S/wifi_src" && ANX_INTEL_SRC=$M27T/kext/AnathemaWiFi bash ./build.sh) >"$S/wifi_build.log" 2>&1 ||
+      { tail -20 "$S/wifi_build.log" >&2; die "$W build failed (log: $S/wifi_build.log)"; }
+    cp -R "$S/wifi_src/$W.kext" "$S/ext_ana/"
+    if [ "$M27_WIFI" = native ]; then
+      NET_ROOTS="$NET_ROOTS com.apple.iokit.IOSkywalkFamily com.apple.driver.corecapture com.apple.iokit.IO80211Family net.summyt.anathema.io80211"
+      # pinned to the 27.3 KDK: the --ext order below would otherwise pick the Tahoe copies (no Tahoe rule)
+      for k in IO80211Family IOSkywalkFamily; do
+        NET_OVR="$NET_OVR --override com.apple.iokit.$k=$KDK273/Extensions/$k.kext"
+      done
+      NET_OVR="$NET_OVR --override com.apple.driver.corecapture=$KDK273/Extensions/corecapture.kext"
+    else
+      NET_ROOTS="$NET_ROOTS net.summyt.anathema.wifi"
+    fi ;;
+  *) die "M27_WIFI must be native or intel, not '$M27_WIFI'" ;;
+esac
 # M27_LAPTOP=1 (experimental, off by default): Anathema's own laptop drivers, built from source. PS/2 keyboard and
 # touchpad (kext/AnathemaPS2), and ACPI battery, AC, lid, backlight and embedded controller (kext/AnathemaPlatform).
 # Each stays unloaded on a machine without the hardware. Not run on a real laptop yet.
