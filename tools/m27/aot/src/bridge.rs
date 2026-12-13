@@ -161,6 +161,10 @@ const CSIGS: &[(&str, &str)] = &[
     // no "audit" in the name: launchd calls it when a network interface appears, and died (pid 1, so a
     // kernel panic) with its flags word taken for the sockaddr; x86 reads the token at 0x10(%rbp)
     ("sandbox_check_network", "iK^v^vi^v"),
+    // its siblings take the token first too: every arm64e body reads pid/pidversion at [x0,#20]/[x0,#28], every x86_64
+    // body at 20/28(16(%rbp)), and the rest arrive in x1.. / rdi.. in the same order (27.3, 26C5056a caches)
+    ("sandbox_check_finder_automation_for_path", "iK^ci"), ("sandbox_check_asr_parser", "iK^vI^v"),
+    ("sandbox_check_message_filter_string", "iK^v^vi^v"), ("sandbox_check_message_filter_integer", "iK^v^viI"),
     ("responsibility_get_attribution_for_audittoken", "^vKI"),
     ("IOHIDAccessCheckAuditToken", "CiK"), ("_LSCopyLSASNForAuditToken", "^viK"),
     ("MSVBundleIDForAuditToken", "@K"), ("NEUIDForAuditToken", "IK"), ("CP_GetPathForAuditToken", "@K"),
@@ -798,6 +802,18 @@ mod csig_db_tests {
         assert!(matches!(super::classify("_NodeCreateNewNodeQuery"), super::Kind::Csig(e) if e == want));
         let want = "^v^v^v^v^v^v{NodeClientContext=^v^v^v}";
         assert!(matches!(super::classify("_NodeCreateSemanticNodeQuery"), super::Kind::Csig(e) if e == want));
+    }
+    #[test]
+    fn sandbox_token_first() {
+        // 27.3's launchd builds the call as x0 = sp (its copy of the token), x1 = sandbox_checkattr_alloc's result,
+        // x2..x4 operation, type, sockaddr; the callee checks the sockaddr's family at [x4,#1] (arm64e) / 1(%rcx)
+        // (x86_64). With the token last, x86 dereferences the type word as the sockaddr and launchd (pid 1) faults.
+        let tok = "{audit_token_t=[8I]}";
+        for (n, rest) in [("sandbox_check_network", "^v^vi^v"), ("sandbox_check_finder_automation_for_path", "^ci"),
+            ("sandbox_check_asr_parser", "^vI^v"), ("sandbox_check_message_filter_string", "^v^vi^v"),
+            ("sandbox_check_message_filter_integer", "^v^viI")] {
+            assert_eq!(super::csig(n), Some(format!("i{tok}{rest}")), "{n}");
+        }
     }
     #[test]
     fn mach_vm_map() {
