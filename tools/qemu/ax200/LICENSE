@@ -1,0 +1,6 @@
+The files in this directory (tools/qemu/ax200) are licensed under the GNU General Public License, version 2 or
+(at your option) any later version, the same terms as QEMU, which they patch. They are not covered by the MIT
+licence of the rest of this repository. The full text of the GPL version 2 is in QEMU's COPYING file
+(https://gitlab.com/qemu-project/qemu/-/blob/master/COPYING).
+
+SPDX-License-Identifier: GPL-2.0-or-later

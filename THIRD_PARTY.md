@@ -50,3 +50,9 @@ with its disclaimer, is in each file.)
 of macOS 27.3 that a driver needs in order to interoperate with them: the exported method symbol names in each
 class's vtable, in slot order. They were written by a separate team as part of a clean-room process and contain
 no Apple code; see `tools/m27/kext/AnxWiFi80211/README.md`.
+
+## QEMU AX200 model (tools/qemu/ax200)
+
+`tools/qemu/ax200` holds a patch for QEMU v11.1.3 that adds an emulated Intel AX200 Wi-Fi card, and the script that
+applies it. Like QEMU, it is licensed under GPL-2.0-or-later (`tools/qemu/ax200/LICENSE`), not MIT. It is a test
+tool only: none of its code is used by the loader, the kexts or the installer.
