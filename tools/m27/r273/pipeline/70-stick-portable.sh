@@ -176,6 +176,17 @@ if [ -n "${ACPI_KEXT:-}" ]; then cp -R "$ACPI_KEXT" "$S/ext_ana/AnathemaACPIPlat
 elif [ -n "$KEXT_BUILD" ]; then log "AnathemaACPIPlatform ($KEXT_BUILD build)"; kext_build AnathemaACPIPlatform
 else die "AnathemaACPIPlatform needs the kernel headers (run tools/m27/kext/fetch_kernel_headers.py) or ACPI_KEXT=prebuilt .kext"; fi
 
+# M27_NET=1 (experimental, off by default; same set as 70-stick.sh): Apple's networking stack and its x86 Ethernet
+# drivers, IONetworkingFamily with the entitlement shim from gen_kext_overrides.py, and Anathema's own AnathemaGbE
+# (Intel 82574L, as QEMU's e1000e, and the I217/I218/I219 PCH LAN), built here with kextld.
+NET_ROOTS=; NET_OVR=
+if [ "${M27_NET:-0}" = 1 ]; then
+  [ -n "$KEXT_BUILD" ] || die "M27_NET=1 needs the kernel headers to build AnathemaGbE (tools/m27/kext/fetch_kernel_headers.py)"
+  log "AnathemaGbE ($KEXT_BUILD build)"; kext_build AnathemaGbE
+  NET_ROOTS="com.apple.iokit.IONetworkingFamily com.apple.driver.AppleEthernetRL com.apple.driver.usb.cdc.ecm com.apple.driver.usb.ethernet.asix com.apple.driver.AppleEthernetAquantiaAqtion com.apple.iokit.AppleBCM5701Ethernet com.apple.driver.AppleVirtIO net.summyt.anathema.gbe"
+  NET_OVR="--override com.apple.iokit.IONetworkingFamily=$S/ext_ovr/IONetworkingFamily.kext --undefer com.apple.driver.usb.cdc --undefer com.apple.driver.usb.cdc.ecm"
+fi
+
 # ---- 4. kext collection (+ the IONDRV timing patch)
 log "kcbuild (a few minutes)"
 O=$S/ext_ovr
@@ -184,7 +195,7 @@ python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
   --override com.apple.filesystems.lifs="$O/lifs.kext" --override com.apple.iokit.CoreAnalyticsFamily="$O/CoreAnalyticsFamily.kext" \
   --override com.apple.iokit.IOHIDFamily="$O/IOHIDFamily.kext" --override com.apple.iokit.IOGraphicsFamily="$O/IOGraphicsFamily.kext" \
   --override com.apple.iokit.IOAcceleratorFamily2="$O/IOAcceleratorFamily2.kext" --override com.apple.AppleGPUWrangler="$O/AppleGPUWrangler.kext" \
-  --override com.apple.AppleGraphicsDeviceControl="$O/AppleGraphicsDeviceControl.kext" --override com.apple.driver.AppleAHCIPort="$O/AppleAHCIPort.kext" \
+  --override com.apple.AppleGraphicsDeviceControl="$O/AppleGraphicsDeviceControl.kext" --override com.apple.driver.AppleAHCIPort="$O/AppleAHCIPort.kext"  $NET_OVR \
   --strip com.apple.security.AppleImage4:AppleSecurityExtension --strip com.apple.kext.CoreTrust:AppleSecurityExtension \
   --drop-personality com.apple.iokit.IOUSBHostFamily:AppleUSBHostResourcesTypeC --drop-personality com.apple.iokit.IOUSBHostFamily:AppleUSBHostResourcesTypeCBPC \
   --drop-personality com.apple.driver.AppleBusPowerController:AppleBusPowerController \
@@ -193,7 +204,7 @@ python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
   --drop-lib com.apple.driver.AppleEFINVRAM --drop-lib com.apple.driver.AppleBusPowerController \
   --codeless com.apple.driver.AppleMobileFileIntegrity --base 0xffffff8002000000 --out "$S/xkc_raw.bin" \
   $(cat "$REPO/tools/kc-roots.txt") com.apple.iokit.IOSurface com.apple.iokit.IOAcceleratorFamily2 com.apple.AppleGPUWrangler \
-  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel $USBMAP_ROOT $ACPI_ROOTS >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
+  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel $USBMAP_ROOT $ACPI_ROOTS $NET_ROOTS >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
 python3 -I - "$S/xkc_raw.bin" "$S/xkc.bin" <<'PY'
 import sys
 d = bytearray(open(sys.argv[1], 'rb').read())
