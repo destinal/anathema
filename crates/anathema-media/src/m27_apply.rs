@@ -542,7 +542,7 @@ pub fn windowserver_env(t: &mut Tree) -> Result<()> {
 
 const NECP: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.anathema.necp</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/usr/sbin/sysctl</string>\n\t\t<string>-w</string>\n\t\t<string>net.necp.drop_management_level=0</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<false/>\n</dict>\n</plist>\n";
 const NETDETECT: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.anathema.netdetect</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/usr/sbin/networksetup</string>\n\t\t<string>-detectnewhardware</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>StartInterval</key>\n\t<integer>30</integer>\n</dict>\n</plist>\n";
-const FEATUREFLAGS: &str = "#!/bin/sh\n/usr/libexec/init_featureflags.tahoe \"$@\"\necho \"m27: init_featureflags exited $? (ignored)\" > /dev/console\nexit 0\n";
+const FEATUREFLAGS: &str = "#!/bin/sh\n/usr/libexec/init_featureflags.real \"$@\"\necho \"m27: init_featureflags exited $? (ignored)\" > /dev/console\nexit 0\n";
 
 /// Everything of apply.sh after the dyld caches, in its order. `now` = creation time for the new user.
 pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
@@ -576,10 +576,8 @@ pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
             t.off(&f)?;
         }
     }
-    t.say("== fix21/61, fix74, fix88: stand-in binaries");
-    t.install(&pay("bin/WindowServer"), "System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer", 0o755)?;
-    t.install(&pay("bin/logind"), &format!("{CS}/logind"), 0o755)?;
-    t.install(&pay("bin/diskarbitrationd"), "usr/libexec/diskarbitrationd", 0o755)?;
+    // fix21/61, fix74, fix88 (Tahoe WindowServer, logind, diskarbitrationd) are gone: 50-payload no longer ships
+    // bin/, and m27aot builds of all three come in through aot/list.tsv below (aot_targets.txt NO_TAHOE 1-3)
     t.say("== fix37: password hash (ShadowHashData already in the record), fix89: kcpassword");
     t.put("private/etc/kcpassword", &c.kcpassword, 0o600)?;
     t.say("== fix39: CoreDisplay IOPresentment off");
@@ -633,11 +631,6 @@ pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
     t.defaults_write(&format!("{home}/Library/Preferences/com.apple.loginwindow.plist"), "MiniBuddyLaunch", Value::Bool(false), 0o600)?;
     t.defaults_write("Library/Preferences/com.apple.loginwindow.plist", "MiniBuddyLaunch", Value::Bool(false), 0o600)?;
     t.set("Library/Preferences/com.apple.loginwindow.plist", None, None, Some(0o600));
-    t.say("== fix273c: init_featureflags wrapper");
-    if t.exists("usr/libexec/init_featureflags") && !t.exists("usr/libexec/init_featureflags.tahoe") {
-        t.rename("usr/libexec/init_featureflags", "usr/libexec/init_featureflags.tahoe")?;
-    }
-    t.put("usr/libexec/init_featureflags", FEATUREFLAGS.as_bytes(), 0o755)?;
     t.say("== fix273h..wv: m27aot builds");
     t.mkdir("usr/local/aot")?;
     let app = pay("aot/MenuBarAgent.app");
@@ -652,6 +645,11 @@ pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
         let (r, f) = l.split_once('\t').with_context(|| format!("bad list.tsv line {l:?}"))?;
         t.install(&pay(&format!("aot/{f}")), r, 0o755)?;
     }
+    // after the aot builds, as guest/apply.sh does: the 27.3 init_featureflags (installed just above) still aborts in
+    // CarbonCore FSNode_VolumeMounted and launchd panics on that boot task, so it runs behind an exit-0 wrapper
+    t.say("== fix273c: init_featureflags wrapper (run the 27.3 build, exit 0)");
+    t.rename("usr/libexec/init_featureflags", "usr/libexec/init_featureflags.real")?;
+    t.put("usr/libexec/init_featureflags", FEATUREFLAGS.as_bytes(), 0o755)?;
     t.say("== fix273wn: wallpaper");
     let idx = format!("{home}/Library/Application Support/com.apple.wallpaper/Store/Index.plist");
     t.put(&idx, &fs::read(pay("Index.plist"))?, 0o644)?;
