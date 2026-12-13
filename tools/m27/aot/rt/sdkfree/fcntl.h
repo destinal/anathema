@@ -1,5 +1,5 @@
 /* Darwin open(2) flags: O_RDONLY 0 O_WRONLY 1 O_RDWR 2 O_APPEND 8 O_CREAT 0x200 O_NOCTTY 0x20000
- * O_CLOEXEC 0x1000000. */
+ * O_CLOEXEC 0x1000000; fcntl F_GETPATH 50 F_DUPFD_CLOEXEC 67. */
 #ifndef SDKFREE_FCNTL_H
 #define SDKFREE_FCNTL_H
 #ifdef __cplusplus
@@ -12,7 +12,10 @@ extern "C" {
 #define O_CREAT 0x0200
 #define O_NOCTTY 0x00020000
 #define O_CLOEXEC 0x01000000
+#define F_GETPATH 50
+#define F_DUPFD_CLOEXEC 67
 int open(const char *, int, ...);
+int fcntl(int, int, ...);
 #ifdef __cplusplus
 }
 #endif
