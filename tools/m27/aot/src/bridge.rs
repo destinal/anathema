@@ -148,6 +148,24 @@ const CSIGS: &[(&str, &str)] = &[
     ("audit_token_to_egid", "IK"), ("audit_token_to_ruid", "IK"), ("audit_token_to_rgid", "IK"),
     ("audit_token_to_pid", "iK"), ("audit_token_to_asid", "iK"), ("audit_token_to_pidversion", "iK"),
     ("SecTaskCreateWithAuditToken", "^v^vK"),
+    // Private SPI that gen_csig_db.py cannot see (no SDK header). Each one checked in 27.3's x86_64 cache:
+    // the token is read from 0x10(%rbp), the only stack argument. Without these, mds crashed in
+    // TCCAccessCheckAuditToken (objc_msgSend on a token word taken for the options dictionary).
+    ("TCCAccessCheckAuditToken", "C^vK^v"), ("TCCAccessPreflightWithAuditToken", "i^vK"),
+    ("TCCAccessResetForBundleIdWithAuditToken", "C^v^vK"),
+    ("TCCCreateDesignatedRequirementIdentityFromAuditTokenForService", "^vK^v^v^v"),
+    ("tcc_credential_create_for_process_with_audit_token", "^vK"),
+    ("tcc_authorization_check_audit_token_with_indirect_object", "^v^vK^v^v"),
+    ("sandbox_container_path_for_audit_token", "iK^v^v"),
+    ("sandbox_query_user_intent_for_process_with_audit_token", "iK^vI^v^v"),
+    // no "audit" in the name: launchd calls it when a network interface appears, and died (pid 1, so a
+    // kernel panic) with its flags word taken for the sockaddr; x86 reads the token at 0x10(%rbp)
+    ("sandbox_check_network", "iK^v^vi^v"),
+    ("responsibility_get_attribution_for_audittoken", "^vKI"),
+    ("IOHIDAccessCheckAuditToken", "CiK"), ("_LSCopyLSASNForAuditToken", "^viK"),
+    ("MSVBundleIDForAuditToken", "@K"), ("NEUIDForAuditToken", "IK"), ("CP_GetPathForAuditToken", "@K"),
+    // returns the 32-byte token: through x8 on arm64, a hidden rdi on x86_64 (as T and M above)
+    ("SIUserCtxGetAuditToken", "K^v"),
     // Swift explodes a uuid_t tuple into 16 UInt8 arguments: arm64 puts 8 in x0..x7 and packs the
     // other 8 into consecutive stack bytes, x86_64 gives 6 registers and 8-byte stack slots.
     // The 16-byte result is indirect: '>' passes arm x8 as the x86 swiftcc result register rax.
