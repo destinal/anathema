@@ -44,3 +44,16 @@ USB2 port never exist. Apple's driver ignores USBMap-style `ports` dictionaries 
   hardware it also saves the firmware's DSDT/SSDTs once to `\anathema\acpi\`.
 
 Build: `build.sh`. The 27.3 stick build (`r273/pipeline/70-stick.sh`) builds it into the collection.
+
+## Building on Linux
+
+Every `build.sh` here also runs on Linux, unchanged, through `portable/build.sh DIR`: it puts stand-ins for
+`clang`, `clang++` and `xcrun` first in PATH. Compiles go to LLVM clang with `-target x86_64-apple-macos` (for
+`-arch x86_64`), the `-Xlinker -kext` link goes to `anathema-kextld` (crates/anathema-kc/src/kextld.rs), and `xcrun
+--show-sdk-path` names the SDK that `fetch_kernel_headers.py` made (`$WORK/sdk/MacOSX.sdk`, or `SDK=`). That script
+shows Apple's SDK license and downloads nothing until you type AGREE; it keeps only Kernel.framework/Headers.
+
+anathema-kextld links what clang emits for kexts into the form kcbuild.py applies: everything inside the kext is
+resolved, imports are left as external UNSIGNED 64 (pointers, GOT slots) and BRANCH relocations, internal pointers as
+local rebases. Unwind sections are dropped, as in Apple's kexts. It writes no local symbols (kcbuild needs only the
+exports). `cargo test -p anathema-kc --test kextld` checks it against clang's output when clang is installed.
