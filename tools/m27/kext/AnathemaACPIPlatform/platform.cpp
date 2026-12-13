@@ -131,17 +131,24 @@ void AnathemaPlatform::startCPUs() {
         if (!ioapic->setUp(this, ioapicName, bootLapic)) IOLog("AnathemaACPI: I/O APIC setup failed\n");
     }
 
+    // Tell the kernel about every processor before initCPUInterruptController: that calls ml_set_max_cpus, which
+    // wakes commpage_populate, and it copies machine_info.logical_cpu_max (counted up by ml_processor_register)
+    // into the commpage once. Registered afterwards, the commpage said 1 logical CPU with -smp 2, so libdispatch
+    // gave every process a one-CPU magazine heap and it faulted past its end on CPU 1 (kernelmanagerd in
+    // _dispatch_alloc_continuation_from_heap, at heap base + 8 MiB).
+    for (UInt32 i = 0; i < ncpus; i++) {
+        processor_t_opaque ignored;
+        ml_processor_register(NULL, lapics[i], &ignored, i == 0, FALSE);
+    }
+    kprintf("AnathemaACPI: registered %u CPUs before ml_set_max_cpus\n", (unsigned)ncpus);
+
     cpuIC = new AnathemaCPUInterruptController;
     if (!cpuIC || !cpuIC->init() || cpuIC->initCPUInterruptController(ncpus) != kIOReturnSuccess || !cpuIC->attach(this))
         panic("AnathemaACPI: no CPU interrupt controller");
     cpuIC->table = dispatch;
     cpuIC->registerCPUInterruptController();
 
-    // tell the kernel about every processor first, then start them one at a time, boot CPU first
-    for (UInt32 i = 0; i < ncpus; i++) {
-        processor_t_opaque ignored;
-        ml_processor_register(NULL, lapics[i], &ignored, i == 0, FALSE);
-    }
+    // then start them one at a time, boot CPU first
     for (UInt32 i = 0; i < ncpus; i++) {
         IOPlatformDevice *nub = new IOPlatformDevice;
         AnathemaCPU *cpu = new AnathemaCPU;
