@@ -45,6 +45,7 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 - QEMU, one CPU, `full5` (hub #593–594, [build notes](https://github.com/summythq/anathema/blob/2460b14d6d2d32d1f767585e772bda568e7f1ffb/PROGRESS.md)). The Dock drew icons and WindowManager ran. System Settings stayed alive but its window was absent from the capture. The later `full6` bridge changes still need a boot test.
 - QEMU, `full4` ([driver investigation](https://github.com/summythq/anathema/blob/05e10424b56005ad8664b04f101681c031f9402e/docs/handoff/drivers.md), hub #588). Two and four vCPUs failed to reach the desktop. With four, all CPUs started before recompiled `launchd` crashed. The cause is still open.
 - Linux installer experiment (hub #580, #592). Boot 7 reached the desktop with a Mac-built runtime. Boot 8 with the SDK-free runtime stalled before login. The [installer branch](https://github.com/summythq/anathema/tree/3278b2a170e7afa8a0272833c212b701c7f0242b/crates/anathema-core) now requires a runtime manifest.
+- Performance: PerfPowerServices held the one vCPU at 100% from the desktop on (QEMU, 1 CPU; guest stack samples: PowerlogLiteOperators calling objc_msgSend and libSMC, and the kernel logged "caught burning CPU"). Its LaunchDaemon is now `.plist.off` in apply.sh and m27-apply: desktop CPU dropped to 10 to 15% after login settled, time to desktop unchanged (159 s vs 160 s). Root cause in its SMC loop still open.
 
 ### 2026-12-12
 
