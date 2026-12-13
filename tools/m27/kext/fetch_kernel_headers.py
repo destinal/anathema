@@ -26,6 +26,7 @@ import xar_member  # noqa: E402
 
 SDK_PKG = 'CLTools_macOSNMOS_SDK.pkg'
 SDK_FILE = re.compile(r'(?:^|/)SDKs/(MacOSX\d[\d.]*\.sdk)/(.+)$')
+MIN_SDK_MAJOR = 27  # the kexts are built for macOS 27; older headers are refused
 KHDR = 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers/'
 
 
@@ -192,6 +193,10 @@ def main():
     if not sdks:
         sys.exit(f'no Kernel.framework headers in {SDK_PKG}')
     sdk = max(sdks, key=lambda s: [int(x) for x in re.findall(r'\d+', s)])
+    # no Tahoe (macOS 26) or older inputs: the catalog's newest Command Line Tools must carry a macOS 27 SDK
+    major = int(re.search(r'MacOSX(\d+)', sdk).group(1))
+    if major < MIN_SDK_MAJOR:
+        sys.exit(f'{sdk}: this is not a macOS {MIN_SDK_MAJOR} SDK, so its kernel headers are not used (nothing was written)')
     files = sdks[sdk]
 
     def resolve(rel, depth=0):
