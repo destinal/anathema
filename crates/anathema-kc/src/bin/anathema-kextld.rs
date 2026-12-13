@@ -37,13 +37,16 @@ fn main() -> Result<()> {
         }
     }
     eprintln!(
-        "anathema-kextld: {out}: {} bytes, {} exports, {} imports, {} GOT slots, {} external and {} local relocations{}",
+        "anathema-kextld: {out}: {} bytes, {} exports, {} imports, {} locals, {} GOT slots ({} loads relaxed to lea), {} external and {} local relocations, {} duplicate strings merged{}",
         img.len(),
         r.exports.len(),
         r.imports.len(),
+        r.locals,
         r.got_slots,
+        r.got_relaxed,
         r.ext_relocs,
         r.local_relocs,
+        r.strings_merged,
         if r.lea_to_got > 0 { format!(", {} lea rewritten to GOT loads", r.lea_to_got) } else { String::new() }
     );
     Ok(())

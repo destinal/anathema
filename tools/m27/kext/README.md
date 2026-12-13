@@ -55,5 +55,9 @@ shows Apple's SDK license and downloads nothing until you type AGREE; it keeps o
 
 anathema-kextld links what clang emits for kexts into the form kcbuild.py applies: everything inside the kext is
 resolved, imports are left as external UNSIGNED 64 (pointers, GOT slots) and BRANCH relocations, internal pointers as
-local rebases. Unwind sections are dropped, as in Apple's kexts. It writes no local symbols (kcbuild needs only the
-exports). `cargo test -p anathema-kc --test kextld` checks it against clang's output when clang is installed.
+local rebases. Unwind sections are dropped, as in Apple's kexts. Like Apple's linker it merges identical C strings,
+turns GOT loads of symbols defined in the kext into `lea` (no slot), and keeps local symbols, so panic backtraces with
+keepsyms=1 name static functions. Compared with Mac-built copies of all six kexts (2026-12-13), exports, imports, GOT
+slots, external relocations and `__cstring` match, and every local symbol it writes is in the Mac build with the same
+type; the rest (code size, Apple clang's `.cold` splits) is the compiler. `cargo test -p anathema-kc --test kextld`
+checks it against clang's output when clang is installed.

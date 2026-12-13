@@ -7,6 +7,8 @@
 //! layout follows Apple's kexts: one image from address 0 (header included), 4 KiB pages, `__TEXT`, `__DATA`
 //! (with a `__got`), optional `__DATA_CONST`, then `__LINKEDIT` with the relocations and the symbol table.
 //! Unwind sections (`__compact_unwind`, `__eh_frame`) and debug sections are dropped, as in Apple's kexts.
+//! Like ld64 it also merges identical C strings across objects, turns a GOT load of a symbol defined in the kext into
+//! a `lea` (no slot), and keeps the local symbols (named in panic backtraces with keepsyms=1).
 
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -35,6 +37,7 @@ const N_WEAK_DEF: u16 = 0x80;
 
 const SECTION_TYPE: u32 = 0xff;
 const S_ZEROFILL: u32 = 0x1;
+const S_CSTRING_LITERALS: u32 = 0x2;
 const S_GB_ZEROFILL: u32 = 0xc;
 const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12;
 const S_ATTR_DEBUG: u32 = 0x0200_0000;
@@ -203,6 +206,12 @@ pub struct Report {
     pub local_relocs: usize,
     /// lea of an imported symbol rewritten to a load from its GOT slot
     pub lea_to_got: usize,
+    /// GOT loads of symbols defined in the kext rewritten to lea (no slot)
+    pub got_relaxed: usize,
+    /// local symbols in the symbol table (statics, private externs)
+    pub locals: usize,
+    /// duplicate C strings merged away
+    pub strings_merged: usize,
 }
 
 struct Global {
@@ -281,6 +290,21 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
             SymRef::Local(..) => false,
         }
     };
+    // defined in a section of the kext (so it moves with it): not an import, not N_ABS
+    let in_kext = |r: &SymRef| -> bool {
+        match r {
+            SymRef::Global(n) => commons.contains_key(n) || globals.get(n).is_some_and(|g| objs[g.obj].syms[g.sym].n_type & N_TYPE == N_SECT),
+            SymRef::Local(oi, si) => objs[*oi].syms[*si].n_type & N_TYPE == N_SECT,
+        }
+    };
+    // ld64's GOT relaxation: `movq sym@GOTPCREL(%rip), %reg` (REX.W 8b, mod 00 rm 101, addend 0) of a symbol in the
+    // kext becomes `leaq sym(%rip), %reg`, and needs no slot. Decided on the object's bytes, so both passes agree.
+    let relaxable = |o: &Obj, s: &InSect, raddr: usize, r: &SymRef| -> bool {
+        let at = s.offset as usize + raddr;
+        raddr >= 3
+            && in_kext(r)
+            && o.data.get(at - 3..at + 4).is_some_and(|b| b[0] & 0xfb == 0x48 && b[1] == 0x8b && b[2] & 0xc7 == 0x05 && b[3..7] == [0, 0, 0, 0])
+    };
 
     // ---- GOT slots: GOT/GOT_LOAD relocations, and `lea sym(%rip)` of an import (rewritten to a slot load)
     let mut got: Vec<SymRef> = Vec::new();
@@ -291,13 +315,15 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
                 continue;
             }
             for k in 0..s.nreloc as usize {
+                let raddr = u32le(&o.data, s.reloff as usize + 8 * k)? as usize;
                 let w = u32le(&o.data, s.reloff as usize + 8 * k + 4)?;
                 let (sym, ext, ty) = ((w & 0xff_ffff) as usize, (w >> 27) & 1 == 1, (w >> 28) as u8);
                 if !ext {
                     continue;
                 }
                 let r = symref(oi, sym);
-                let want = matches!(ty, R_GOT | R_GOT_LOAD) || (ty == R_SIGNED && is_import(&r));
+                let relax = ty == R_GOT_LOAD && relaxable(o, s, raddr, &r);
+                let want = (matches!(ty, R_GOT | R_GOT_LOAD) && !relax) || (ty == R_SIGNED && is_import(&r));
                 if want && !got_index.contains_key(&r) {
                     got_index.insert(r.clone(), got.len());
                     got.push(r);
@@ -309,6 +335,10 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
     // ---- output sections and segments
     let mut outs: Vec<OutSect> = Vec::new();
     let mut out_of: HashMap<(usize, usize), usize> = HashMap::new();
+    // merged C string sections: (object, section) -> [(input offset, length, offset in the output section)]
+    let mut merged: HashMap<(usize, usize), Vec<(u64, u64, u64)>> = HashMap::new();
+    let mut strings: HashMap<usize, HashMap<Vec<u8>, u64>> = HashMap::new();
+    let mut strings_merged = 0usize;
     let mut seg_names: Vec<String> = SEGMENT_ORDER.iter().map(|s| s.to_string()).collect();
     for (oi, o) in objs.iter().enumerate() {
         for (si, s) in o.sects.iter().enumerate() {
@@ -331,10 +361,37 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
             let os = &mut outs[idx];
             os.align = os.align.max(s.align);
             os.flags |= s.flags & !SECTION_TYPE & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS);
+            out_of.insert((oi, si), idx);
+            // C strings: each distinct string once per output section, as ld64 does (1-byte aligned, no relocations)
+            if s.flags & SECTION_TYPE == S_CSTRING_LITERALS && s.align == 0 && s.nreloc == 0 {
+                let body = o.data.get(s.offset as usize..(s.offset as u64 + s.size) as usize).with_context(|| format!("{}: {} out of range", o.path, s.name))?;
+                let seen = strings.entry(idx).or_default();
+                let mut map = Vec::new();
+                let mut start = 0usize;
+                while start < body.len() {
+                    let end = body[start..].iter().position(|&c| c == 0).map(|n| start + n + 1).unwrap_or(body.len());
+                    let text = body[start..end].to_vec();
+                    let out_off = match seen.get(&text) {
+                        Some(&off) => {
+                            strings_merged += 1;
+                            off
+                        }
+                        None => {
+                            let off = os.size;
+                            os.size += text.len() as u64;
+                            seen.insert(text, off);
+                            off
+                        }
+                    };
+                    map.push((start as u64, (end - start) as u64, out_off));
+                    start = end;
+                }
+                merged.insert((oi, si), map);
+                continue;
+            }
             let at = align(os.size, 1 << s.align);
             os.parts.push((oi, si, at));
             os.size = at + s.size;
-            out_of.insert((oi, si), idx);
         }
     }
     let common_sect = if commons.is_empty() {
@@ -410,11 +467,19 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
             ordinal.insert(i, n as u8);
         }
     }
-    let in_addr = |oi: usize, si: usize| -> Option<u64> {
+    // where offset `off` of input section `si` of object `oi` ends up (None: dropped, or not inside a merged string)
+    let addr_of = |oi: usize, si: usize, off: i64| -> Option<u64> {
         let oidx = *out_of.get(&(oi, si))?;
+        if let Some(map) = merged.get(&(oi, si)) {
+            let off = u64::try_from(off).ok()?;
+            let k = map.partition_point(|e| e.0 <= off).checked_sub(1)?;
+            let (start, len, out) = map[k];
+            return (off < start + len).then(|| outs[oidx].addr + out + off - start);
+        }
         let part = outs[oidx].parts.iter().find(|p| p.0 == oi && p.1 == si)?;
-        Some(outs[oidx].addr + part.2)
+        Some((outs[oidx].addr as i64 + part.2 as i64 + off) as u64)
     };
+    let in_addr = |oi: usize, si: usize| -> Option<u64> { addr_of(oi, si, 0) };
 
     // ---- imports (in first-use order) and target resolution
     let mut imports: Vec<String> = Vec::new();
@@ -441,8 +506,9 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
             N_ABS => Ok(Target::Abs(s.value)),
             N_SECT => {
                 let sec = s.n_sect as usize - 1;
-                let base = in_addr(oi, sec).with_context(|| format!("{}: symbol {} is in a dropped section", objs[oi].path, s.name))?;
-                Ok(Target::Here(base + s.value - objs[oi].sects[sec].addr))
+                let off = s.value as i64 - objs[oi].sects[sec].addr as i64;
+                let a = addr_of(oi, sec, off).with_context(|| format!("{}: symbol {} is in a dropped section", objs[oi].path, s.name))?;
+                Ok(Target::Here(a))
             }
             _ => bail!("{}: relocation to local undefined symbol {}", objs[oi].path, s.name),
         }
@@ -455,6 +521,14 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
             if !o.kept(si) || is_zerofill(s.flags) || s.size == 0 {
                 continue;
             }
+            if let Some(map) = merged.get(&(oi, si)) {
+                let base = outs[out_of[&(oi, si)]].addr as usize;
+                for &(start, len, out) in map {
+                    let src = &o.data[s.offset as usize + start as usize..][..len as usize];
+                    img[base + out as usize..][..len as usize].copy_from_slice(src);
+                }
+                continue;
+            }
             let at = in_addr(oi, si).unwrap() as usize;
             let src = o.data.get(s.offset as usize..s.offset as usize + s.size as usize).with_context(|| format!("{}: section {} out of range", o.path, s.name))?;
             img[at..at + s.size as usize].copy_from_slice(src);
@@ -463,11 +537,12 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
     let mut extrel: Vec<(u32, u32)> = Vec::new(); // (address, info)
     let mut locrel: Vec<u32> = Vec::new();
     let mut lea_to_got = 0usize;
+    let mut got_relaxed = 0usize;
     let got_addr = |i: usize| outs[got_sect.unwrap()].addr + 8 * i as u64;
     let ext_info = |sym: usize, ty: u8, len: u32, pcrel: bool| -> u32 { (sym as u32) | ((pcrel as u32) << 24) | (len << 25) | (1 << 27) | ((ty as u32) << 28) };
     for (oi, o) in objs.iter().enumerate() {
         for (si, s) in o.sects.iter().enumerate() {
-            if !o.kept(si) {
+            if !o.kept(si) || s.nreloc == 0 {
                 continue;
             }
             let base = in_addr(oi, si).unwrap();
@@ -503,9 +578,10 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
                         bail!("{}: section relocation to section {symn}", o.path);
                     }
                     let rs = symn - 1;
-                    let rbase = in_addr(oi, rs).with_context(|| format!("{}: relocation into dropped section {}", o.path, o.sects[rs].name))?;
                     let old = if pcrel { s.addr as i64 + raddr as i64 + 4 + embedded + bias } else { embedded };
-                    (Target::Here((rbase as i64 + old - o.sects[rs].addr as i64) as u64), 0)
+                    let a = addr_of(oi, rs, old - o.sects[rs].addr as i64)
+                        .with_context(|| format!("{}: relocation into {} at {old:#x}: dropped, or not inside one of its strings", o.path, o.sects[rs].name))?;
+                    (Target::Here(a), 0)
                 };
                 if ty == R_SUBTRACTOR {
                     if !ext {
@@ -566,6 +642,12 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
                         }
                         Target::Abs(_) => bail!("{}: pc-relative reference to an absolute symbol", o.path),
                     },
+                    R_GOT_LOAD if pcrel && len == 2 && relaxable(o, s, raddr as usize, r.as_ref().context("GOT relocation without a symbol")?) => {
+                        let Target::Here(a) = target else { bail!("{}: internal: relaxed GOT load of a symbol outside the kext", o.path) };
+                        img[at - 2] = 0x8d;
+                        write(&mut img, at, 2, a as i64 - (p as i64 + 4));
+                        got_relaxed += 1;
+                    }
                     R_GOT_LOAD | R_GOT if pcrel && len == 2 => {
                         let slot = got_addr(got_index[r.as_ref().context("GOT relocation without a symbol")?]);
                         write(&mut img, at, 2, slot as i64 + embedded - (p as i64 + 4));
@@ -611,10 +693,30 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
         exports.push((n.clone(), outs[common_sect.unwrap()].addr + off, ordinal[&common_sect.unwrap()], 0));
     }
     exports.sort_by(|a, b| a.0.cmp(&b.0));
-    // an import's symbol index comes after the exports
+    // local symbols, as ld64 keeps them: each object's statics (not the assembler's `l`/`L` temporaries) and the
+    // private externs, which become non-external (N_PEXT kept, "was a private external")
+    let mut locals: Vec<(String, u64, u8, u8)> = Vec::new(); // name, address, n_type, section ordinal
+    for (oi, o) in objs.iter().enumerate() {
+        for (si, sy) in o.syms.iter().enumerate() {
+            if sy.n_type & N_STAB != 0 || sy.n_type & N_TYPE != N_SECT || sy.name.is_empty() || sy.name.starts_with(['l', 'L']) {
+                continue;
+            }
+            let pext = sy.n_type & N_EXT != 0;
+            if pext && (sy.n_type & N_PEXT == 0 || globals.get(&sy.name).is_none_or(|g| (g.obj, g.sym) != (oi, si))) {
+                continue; // an export, or a weak copy that lost to another object's
+            }
+            let sec = sy.n_sect as usize - 1;
+            if !o.kept(sec) {
+                continue;
+            }
+            let Target::Here(a) = target_of(&SymRef::Local(oi, si), &mut imports)? else { continue };
+            locals.push((sy.name.clone(), a, if pext { N_SECT | N_PEXT } else { N_SECT }, ordinal[&out_of[&(oi, sec)]]));
+        }
+    }
+    // an import's symbol index comes after the locals and the exports
     for (_, info) in extrel.iter_mut() {
         let i = *info & 0xff_ffff;
-        *info = (*info & !0xff_ffff) | (i + exports.len() as u32);
+        *info = (*info & !0xff_ffff) | (i + (locals.len() + exports.len()) as u32);
     }
     extrel.sort_by_key(|e| e.0);
     locrel.sort();
@@ -649,6 +751,10 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
         le.extend_from_slice(&desc.to_le_bytes());
         le.extend_from_slice(&value.to_le_bytes());
     };
+    for (n, v, t, sect) in &locals {
+        let sx = add_str(n);
+        nlist(&mut le, sx, *t, *sect, 0, *v);
+    }
     for (n, v, sect, desc) in &exports {
         let t = if *sect == 0 { N_ABS | N_EXT } else { N_SECT | N_EXT };
         let sx = add_str(n);
@@ -663,7 +769,7 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
         strtab.push(0);
     }
     le.extend_from_slice(&strtab);
-    let nsyms = (exports.len() + imports.len()) as u32;
+    let nsyms = (locals.len() + exports.len() + imports.len()) as u32;
 
     // ---- header and load commands
     let mut h: Vec<u8> = Vec::new();
@@ -736,7 +842,8 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
     p32(&mut h, strtab.len() as u32);
     p32(&mut h, LC_DYSYMTAB);
     p32(&mut h, 80);
-    for v in [0, 0, 0, exports.len() as u32, exports.len() as u32, imports.len() as u32, 0, 0, 0, 0, 0, 0, 0, 0] {
+    let (nl, ne, ni) = (locals.len() as u32, exports.len() as u32, imports.len() as u32);
+    for v in [0, nl, nl, ne, nl + ne, ni, 0, 0, 0, 0, 0, 0, 0, 0] {
         p32(&mut h, v);
     }
     p32(&mut h, if extrel.is_empty() { 0 } else { extoff as u32 });
@@ -780,6 +887,9 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
         ext_relocs: extrel.len(),
         local_relocs: locrel.len(),
         lea_to_got,
+        got_relaxed,
+        locals: locals.len(),
+        strings_merged,
     };
     Ok((img, report))
 }

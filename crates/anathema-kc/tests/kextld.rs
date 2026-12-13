@@ -381,3 +381,109 @@ fn static_destructors_go_in_mod_term_func_and_atexit_is_refused() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+impl Loaded {
+    /// where the first `lea x(%rip), %reg` in the function at `func` points (image offset)
+    fn lea_target(&self, func: u64) -> u64 {
+        let f = func as usize;
+        let i = (f..f + 32)
+            .find(|&i| self.img[i] & 0xfb == 0x48 && self.img[i + 1] == 0x8d && self.img[i + 2] & 0xc7 == 0x05)
+            .unwrap_or_else(|| panic!("no rip-relative lea in the function at {func:#x}"));
+        self.rip(i + 3)
+    }
+}
+
+const LOCALS_C: &str = r#"
+extern int IOLog(const char *, ...);
+static __attribute__((noinline)) int helper(int x) { return IOLog("helper %d", x) + x; }
+__attribute__((visibility("hidden"))) int hidden_fn(int x) { return helper(x) * 2; }
+int visible(int x) { return hidden_fn(x); }
+"#;
+
+#[test]
+fn local_symbols_are_kept_for_panic_backtraces() {
+    let d = tmpdir("locals");
+    let Some(o) = clang(&d, "locals", LOCALS_C, false, &[]) else { return };
+    let (kext, r) = link_objects(vec![("locals.o".into(), o)]).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    let l = load(kext);
+    let dy = l.m.dysymtab.unwrap();
+    assert_eq!(dy[0], 0, "locals start the symbol table");
+    assert_eq!(dy[1] as usize, r.locals);
+    let locals: HashMap<String, (u8, u64)> =
+        (0..dy[1]).map(|i| l.m.sym_at(i).unwrap()).map(|s| (s.name, (s.n_type, s.value))).collect();
+    let text = l.sect("__TEXT", "__text");
+    // a static function: a plain local; a hidden one: local, marked "was a private extern" as ld64 does
+    let (t, helper) = locals["_helper"];
+    assert_eq!(t, 0x0e, "static helper is N_SECT");
+    assert!(helper >= text.0 && helper < text.0 + text.1, "helper's address is in __text");
+    assert_eq!(locals["_hidden_fn"].0, 0x1e, "hidden_fn is N_SECT|N_PEXT");
+    assert!(!locals.keys().any(|n| n.starts_with(['l', 'L'])), "assembler temporaries are not kept");
+    // exports and imports are unchanged, and external relocations still name the right import
+    assert!(l.m.exports().unwrap().iter().all(|e| e.0 != "_hidden_fn" && e.0 != "_helper"));
+    l.export("_visible");
+    assert!(l.imports.contains_key("_IOLog"), "BRANCH relocation's symbol index skips the locals");
+    // what kcbuild.py and link.rs look up still finds the definition
+    assert_eq!(l.m.find_sym("_visible").unwrap(), Some(l.export("_visible")));
+}
+
+const DATA_A_C: &str = r#"
+int kext_counter = 5;
+"#;
+const DATA_B_C: &str = r#"
+extern int kext_counter;      /* defined in the kext: the GOT load becomes a lea */
+extern int kernel_thing;      /* an import: keeps its GOT slot */
+int *counter_addr(void) { return &kext_counter; }
+int *kernel_addr(void) { return &kernel_thing; }
+"#;
+
+#[test]
+fn got_loads_of_kext_symbols_become_lea() {
+    let d = tmpdir("relax");
+    let Some(a) = clang(&d, "a", DATA_A_C, false, &[]) else { return };
+    let b = clang(&d, "b", DATA_B_C, false, &[]).unwrap();
+    let (kext, r) = link_objects(vec![("a.o".into(), a), ("b.o".into(), b)]).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(r.got_relaxed >= 1, "clang loads kext_counter through the GOT; it must be relaxed");
+    assert_eq!(r.got_slots, 1, "only the import keeps a slot");
+    let l = load(kext);
+    assert_eq!(l.lea_target(l.export("_counter_addr")), l.export("_kext_counter"));
+    // the import still goes through its slot, filled with the kernel's address by the external relocation
+    let f = l.export("_kernel_addr") as usize;
+    let i = (f..f + 32).find(|&i| l.img[i] & 0xfb == 0x48 && l.img[i + 1] == 0x8b && l.img[i + 2] & 0xc7 == 0x05).unwrap();
+    let slot = l.rip(i + 3);
+    assert_eq!(l.q(slot), l.imports["_kernel_thing"]);
+}
+
+const STR_A_C: &str = r#"
+const char *pa = "same text\n";
+const char *only_a = "only in a\n";
+const char *fa(void) { return "same text\n"; }
+"#;
+const STR_B_C: &str = r#"
+const char *pb = "same text\n";
+const char *pc = "xsame text\n" + 1;   /* points into the middle of a string */
+"#;
+
+#[test]
+fn identical_strings_are_merged_across_objects() {
+    let d = tmpdir("strings");
+    let Some(a) = clang(&d, "a", STR_A_C, false, &[]) else { return };
+    let b = clang(&d, "b", STR_B_C, false, &[]).unwrap();
+    let (kext, r) = link_objects(vec![("a.o".into(), a), ("b.o".into(), b)]).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(r.strings_merged, 1);
+    let l = load(kext);
+    let (addr, size) = l.sect("__TEXT", "__cstring");
+    let body = &l.img[addr as usize..(addr + size) as usize];
+    let strings: Vec<&[u8]> = body.split(|&c| c == 0).filter(|s| !s.is_empty()).collect();
+    assert_eq!(strings.iter().filter(|s| **s == b"same text\n").count(), 1, "one copy of the shared string");
+    // every reference lands on the right text: pointers (local relocations) and code (rip-relative lea)
+    let (pa, pb, pc) = (l.q(l.export("_pa")), l.q(l.export("_pb")), l.q(l.export("_pc")));
+    assert_eq!(pa, pb, "both objects' pointers share the merged copy");
+    assert_eq!(l.cstr(pa), "same text\n");
+    assert_eq!(l.cstr(l.q(l.export("_only_a"))), "only in a\n");
+    assert_eq!(l.cstr(pc), "same text\n");
+    assert_eq!(l.cstr(pc - 1), "xsame text\n", "an offset into a string keeps its offset");
+    assert_eq!(l.lea_target(l.export("_fa")) + LOAD, pa);
+}
