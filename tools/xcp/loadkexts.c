@@ -121,12 +121,16 @@ static int sbx_syscall(void *p, int call, u64 arg)
 	/* sharingd issues itself an extension for its mds cache, consumes it and gives up when the token is empty or the
 	 * handle 0. call 5 (sandbox_extension_issue_*) gets a token in its buffer at +0x20 (the sentinel string serves);
 	 * call 6 (sandbox_extension_consume: token, length, where the handle goes) gets handle 1. nothing is enforced,
-	 * so the access an extension would grant is already there */
+	 * so the access an extension would grant is already there.
+	 * the call 5 request has no length field: libsandbox (27.3) always passes a malloc(0x3ff0) buffer there, the
+	 * size the real kext writes its much longer tokens into, and our token is 31 bytes. copyout only reaches the
+	 * caller's own address space and fails on an address it can't write, which goes back as EFAULT (a NULL buffer
+	 * as EINVAL) so libsandbox reports the failure instead of using a buffer we never filled */
 	if (call == 5)
-		((int (*)(const void *, u64, u64))COPYOUT)(sentinel, a[4], sizeof sentinel);
+		return !a[4] ? 22 : ((int (*)(const void *, u64, u64))COPYOUT)(sentinel, a[4], sizeof sentinel) ? 14 : 0;
 	if (call == 6)
-		((int (*)(const void *, u64, u64))COPYOUT)(&one, a[2], 8);
-	if (call != 2 || a[2])
+		return !a[2] ? 22 : ((int (*)(const void *, u64, u64))COPYOUT)(&one, a[2], 8) ? 14 : 0;
+	if (a[2])
 		return 0;
 	void *q = ((void *(*)(int))PROC_FIND)((int)a[1]);
 	if (!q)
