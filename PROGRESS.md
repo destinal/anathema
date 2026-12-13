@@ -20,7 +20,7 @@ Target: macOS 27.3 (26C5056a). ✅ works · 🟡 partly or slow · ❌ not worki
 | Audio | 🟡 | untested | untested |
 | Sleep and wake | 🟡 | untested | untested |
 | Graphics acceleration (Metal) | ❌ | untested | 🟡 |
-| Multi-core | untested | untested | ✅ |
+| Multi-core | 🟡 | untested | ✅ |
 | Wi-Fi | ➖ | ➖ | untested |
 | Zero Tahoe (macOS 26) kexts | ✅ | ❌ | ❌ |
 | Zero Tahoe userspace | 🟡 | ❌ | ❌ |
@@ -38,6 +38,7 @@ Notes:
 
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
 
+- 2026-12-13 Drivers: found why more than one CPU fails in QEMU. AnathemaACPIPlatform called initCPUInterruptController (which calls ml_set_max_cpus and wakes commpage_populate) before ml_processor_register, so the commpage recorded 1 logical CPU (read live with lldb: bytes 0x34-0x36 were 02 01 01). libdispatch sizes its per-CPU heap from that byte, so processes faulted past the heap on CPU 1 (kernelmanagerd in _dispatch_alloc_continuation_from_heap). Registering the CPUs first: commpage 02 02 02, no libdispatch faults, desktop reached with -smp 2 and -smp 4 (stick without cpus=1). Not done: one -smp 4 boot of three panicked with "IPI timeout, unresponsive CPU bitmap: 0x4" (a TLB shootdown CPU 2 never acknowledged, while in vm_fault from copyout); a race still under investigation, so the sticks keep cpus=1.
 - 2026-12-12 no-tahoe: the translated 27.3 launchd now runs as pid 1 and about 150 processes come up with all translations (WindowServer, loginwindow, logd, configd), and the login window appears. Fixed six m27aot bugs on the way: va_list and variadic bridges, comm page reads, sandbox_check, mach_vm_map int packing, GOT tracking at branch targets, lazy-load linkedit. Plus an xboot patch for the inlined lockdown-mode wait. Not at the desktop yet with the full set (securityd needs the 26C5056a cache exports checked). Main keeps the 20 verified builds, the full list is on agent/no-tahoe.
 ### 2026-12-12
 
