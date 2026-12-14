@@ -173,6 +173,11 @@ const CSIGS: &[(&str, &str)] = &[
     ("MSVBundleIDForAuditToken", "@K"), ("NEUIDForAuditToken", "IK"), ("CP_GetPathForAuditToken", "@K"),
     // returns the 32-byte token: through x8 on arm64, a hidden rdi on x86_64 (as T and M above)
     ("SIUserCtxGetAuditToken", "K^v"),
+    // Private SpotlightIndex SPI (no header). Both take a 24-byte struct by value in the middle of their arguments:
+    // a pointer in a register on arm64 (mds: x6 for SIOpenIndex, x5 for SICreateNewIndex), a copy at 0x10(%rbp)
+    // on x86_64, with the arguments after it at 0x28, 0x30 and 0x38(%rbp) (27.3's x86_64 bodies read those).
+    // Passed as a pointer, mds died in _SIOpenIndex on a word of the caller's frame taken for one.
+    ("SIOpenIndex", "i^v^v^v^v^v^v{sidx=QQQ}^v^v^v"), ("SICreateNewIndex", "i^v^v^v^v^v{sidx=QQQ}^v^v^v"),
     // Swift explodes a uuid_t tuple into 16 UInt8 arguments: arm64 puts 8 in x0..x7 and packs the
     // other 8 into consecutive stack bytes, x86_64 gives 6 registers and 8-byte stack slots.
     // The 16-byte result is indirect: '>' passes arm x8 as the x86 swiftcc result register rax.
