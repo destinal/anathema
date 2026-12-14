@@ -28,7 +28,7 @@
 #include <sys/random.h>
 
 extern "C" {
-void anx_sysctl_register(const char *ssid, int anybody);
+int anx_sysctl_register(const char *ssid, int anybody);
 void anx_sysctl_unregister(void);
 int anx_ctl_status(char *buf, size_t len);
 int anx_ctl_scan_results(char *buf, size_t len);
@@ -287,8 +287,13 @@ bool AnathemaWiFi::start(IOService *provider)
 		if (anybody)
 			LOG("warning: anxwifi_ctl_anybody boot-arg: any local user can join and leave networks, power the card "
 			    "and change its MAC through net.anxwifi.*");
-		anx_sysctl_register(haveJoin ? (const char *)joinParams.ssid : nullptr, anybody);
-		sysctlUp = true;
+		if (anx_sysctl_register(haveJoin ? (const char *)joinParams.ssid : nullptr, anybody) == 0) {
+			sysctlUp = true;
+		} else {
+			/* the interface still works with the boot-arg network; only the run-time control is missing */
+			LOG("net.anxwifi.* not registered (no memory for its lock)");
+			gAnxCtl = nullptr;
+		}
 	}
 	/* join right away (configd brings the interface up later; DHCP starts once the link is active) */
 	if (haveJoin)
@@ -296,6 +301,8 @@ bool AnathemaWiFi::start(IOService *provider)
 	return true;
 
 fail:
+	/* IOKit calls no stop() after a failed start(), so run ours: each of its steps looks at what exists (it is
+	 * reached only after the base start, which is all its last step needs) */
 	stop(provider);
 	return false;
 }

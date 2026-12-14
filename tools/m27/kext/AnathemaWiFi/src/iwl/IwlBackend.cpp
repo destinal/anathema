@@ -37,6 +37,7 @@
 #include "iwl_api.h"
 #include "fw.h"
 #include "../wpa/wpa.h"
+#include "../wpa/ccmp_replay.h"
 
 extern "C" {
 extern const unsigned char anx_iwl_fw_blob[];
@@ -226,10 +227,27 @@ public:
 	uint16_t deauthReason = 0;
 	volatile uint64_t lastBeaconMs = 0;   /* the last beacon from the AP we are with */
 	uint64_t keyingSince = 0;             /* when the link entered kLinkKeying */
-	uint64_t lastPn[2] = {};    /* replay detection: unicast, group (lastGPn per group key index) */
-	uint64_t lastGPn[4] = {};
+	/* CCMP replay detection: the counters (per TID) of the pairwise key and of each group key index. The RX path
+	 * checks them and a key install resets them, on different threads, so both take pnLock (a spin lock: held for
+	 * a few instructions, with nothing called under it) */
+	IOSimpleLock *pnLock = nullptr;
+	struct anx_ccmp_replay rxPtk = {};
+	struct anx_ccmp_replay rxGtk[4] = {};
 
 	WiFiStats stats{};
+
+	/* Scratch buffers that are too big for a kernel stack. They belong to the object (a second card gets its own)
+	 * and each is used in one execution context only, which is why none has a lock:
+	 *  - rxPad and rxEth by the RX path. rxHandle() is called from interrupt() and pollTick() and nowhere else;
+	 *    those are the actions of irq and poller, both event sources of our own work loop wl, and IOKit runs an
+	 *    event source's action with the work loop's gate closed. So one RX pass at a time, in thread context
+	 *    (never the primary interrupt); rxHandle() checks inGate() and drops the pass if that is ever not so.
+	 *  - scanCmd by doScan(), which only the control thread runs (ctlLoop, directly or through doJoin); doScan()
+	 *    checks that. */
+	uint8_t rxPad[kRbSize];               /* an MPDU with the firmware's 2 pad bytes taken out */
+	uint8_t rxEth[2400];                  /* the Ethernet II frame built from a data MPDU */
+	iwl_scan_req_umac_v17 scanCmd;        /* ~1.7 KB */
+	bool rxGateWarned = false, scanThreadWarned = false;
 
 	/* helpers */
 	uint32_t rd(uint32_t r) const { return *(volatile uint32_t *)(regs + r); }
@@ -370,7 +388,8 @@ bool IwlBackend::attach()
 	cmdLock = IOLockAlloc();
 	evLock = IOLockAlloc();
 	txLock = IOSimpleLockAlloc();
-	if (!cmdLock || !evLock || !txLock)
+	pnLock = IOSimpleLockAlloc();
+	if (!cmdLock || !evLock || !txLock || !pnLock)
 		return false;
 
 	pci->setBusMasterEnable(true);
@@ -446,6 +465,7 @@ IwlBackend::~IwlBackend()
 	if (cmdLock) IOLockFree(cmdLock);
 	if (evLock) IOLockFree(evLock);
 	if (txLock) IOSimpleLockFree(txLock);
+	if (pnLock) IOSimpleLockFree(pnLock);
 }
 
 /* ---- PCIe transport ----------------------------------------------------------------------------------- */
@@ -571,6 +591,14 @@ void IwlBackend::rxHandle()
 {
 	if (!rxStatus.va)
 		return;
+	/* the scratch buffers below this (rxPad, rxEth) rely on the gate for exclusion: see their declaration */
+	if (!wl || !wl->inGate()) {
+		if (!rxGateWarned) {
+			rxGateWarned = true;
+			LOG("BUG: RX pass outside the work-loop gate: not run");
+		}
+		return;
+	}
 	__sync_synchronize();
 	uint32_t closed = ((iwl_rb_status *)rxStatus.va)->closed_rb_num & 0xfff;
 	uint32_t n = 0;
@@ -842,13 +870,12 @@ void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 	}
 	if (p[RX_MPDU_MAC_FLAGS2_OFF] & IWL_RX_MPDU_MFLG2_PAD) {
 		/* the firmware put 2 bytes after the MAC header: take them out (header lengths here are 24 or 26) */
-		static uint8_t tmp[4096];
 		uint32_t hl = ((f[0] & 0x0c) == 0x08 && (f[0] & 0x80)) ? 26 : 24;
-		if (mpduLen < hl + 2 || mpduLen > sizeof tmp)
+		if (mpduLen < hl + 2 || mpduLen > sizeof rxPad)
 			return;
-		memcpy(tmp, f, hl);
-		memcpy(tmp + hl, f + hl + 2, mpduLen - hl - 2);
-		f = tmp;
+		memcpy(rxPad, f, hl);
+		memcpy(rxPad + hl, f + hl + 2, mpduLen - hl - 2);
+		f = rxPad;
 		mpduLen -= 2;
 	}
 	switch (f[0] & 0x0c) {
@@ -973,7 +1000,7 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 /* a data frame from the AP: 802.11 header (+ CCMP header) + LLC/SNAP -> Ethernet II */
 void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 {
-	static uint8_t eth[2400];
+	uint8_t *const eth = rxEth;             /* gate-confined, like the rest of the RX path (see rxPad) */
 	uint16_t fc = le16(f);
 	bool qos = f[0] & 0x80;
 	/* QoS data adds the QoS control field, and with the order bit set the HT control field after it */
@@ -1004,15 +1031,16 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 			return;
 		}
 		const uint8_t *ch = f + hl;
-		uint64_t pn = (uint64_t)ch[0] | (uint64_t)ch[1] << 8 | (uint64_t)ch[4] << 16 | (uint64_t)ch[5] << 24 |
-		    (uint64_t)ch[6] << 32 | (uint64_t)ch[7] << 40;
-		/* one counter per key: a rekeyed group key starts again from its RSC */
-		uint64_t *last = (f[4] & 1) ? &lastGPn[ch[3] >> 6] : &lastPn[0];
-		if (pn <= *last) {
+		/* per key (a rekeyed group key starts again from its RSC) and, within a key, per TID: PNs of different
+		 * TIDs are not ordered among themselves, so one counter for all of them drops genuine frames */
+		struct anx_ccmp_replay *rc = (f[4] & 1) ? &rxGtk[ch[3] >> 6] : &rxPtk;
+		IOSimpleLockLock(pnLock);
+		int fresh = anx_ccmp_replay_check(rc, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(ch));
+		IOSimpleLockUnlock(pnLock);
+		if (!fresh) {
 			stats.rxDropped++;                      /* replayed */
 			return;
 		}
-		*last = pn;
 		hl += 8;
 	} else if (keysSet) {
 		/* the port is protected: only EAPOL may come in clear */
@@ -1024,7 +1052,7 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 	if (len < hl + 8 || f[hl] != 0xaa || f[hl + 1] != 0xaa || f[hl + 2] != 0x03)
 		return;
 	uint32_t payload = len - hl - 8;
-	if (14 + payload > sizeof eth)
+	if (14 + payload > sizeof rxEth)
 		return;
 	memcpy(eth, f + 4, 6);                                  /* DA = addr1 */
 	memcpy(eth + 6, f + 16, 6);                             /* SA = addr3 */
@@ -1356,7 +1384,15 @@ void IwlBackend::getCapabilities(WiFiCapabilities *c) const
 
 int IwlBackend::doScan(const WiFiScanRequest &q)
 {
-	static iwl_scan_req_umac_v17 s;     /* ~1.7 KB: not on the stack */
+	/* scanCmd has no lock: one scan at a time, built on the control thread only */
+	if (current_thread() != ctlThread) {
+		if (!scanThreadWarned) {
+			scanThreadWarned = true;
+			LOG("BUG: scan started off the control thread: refused");
+		}
+		return kWiFiErrBusy;
+	}
+	iwl_scan_req_umac_v17 &s = scanCmd;
 	uint64_t scanStart = nowMs();
 	bzero(&s, sizeof s);
 	scanUid = (scanUid + 1) & 0xff;
@@ -1565,11 +1601,14 @@ int IwlBackend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint3
 	memcpy(k.u.add.key, key, len > 32 ? 32 : len);
 	if (rsc)
 		memcpy(&k.u.add.rx_seq, rsc, 6);
+	/* a new key starts its packet numbers again, on every TID: a pairwise key (first, or a rekey) from 0, a
+	 * group key from the RSC the AP gave with it */
+	IOSimpleLockLock(pnLock);
 	if (pairwise)
-		lastPn[0] = 0;      /* a new key starts its packet numbers again (a pairwise rekey) */
+		anx_ccmp_replay_reset(&rxPtk, 0);
 	else
-		lastGPn[idx & 3] = rsc ? ((uint64_t)rsc[0] | (uint64_t)rsc[1] << 8 | (uint64_t)rsc[2] << 16 |
-		    (uint64_t)rsc[3] << 24 | (uint64_t)rsc[4] << 32 | (uint64_t)rsc[5] << 40) : 0;
+		anx_ccmp_replay_reset(&rxGtk[idx & 3], rsc ? anx_ccmp_pn_le(rsc) : 0);
+	IOSimpleLockUnlock(pnLock);
 	int r = sendCmd(WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD), 1, &k, sizeof k);
 	LOG("%s key %u installed in the firmware (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
 	return r;
@@ -1717,8 +1756,11 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	cur.r.ies = nullptr;
 	externalSupplicant = (p.flags & kJoinExternalSupplicant) != 0;
 	keysSet = false;
-	lastPn[0] = lastPn[1] = 0;
-	bzero(lastGPn, sizeof lastGPn);
+	IOSimpleLockLock(pnLock);
+	anx_ccmp_replay_reset(&rxPtk, 0);
+	for (auto &g : rxGtk)
+		anx_ccmp_replay_reset(&g, 0);
+	IOSimpleLockUnlock(pnLock);
 	if (p.security == kWiFiSecWPA2PSK && !externalSupplicant) {
 		memcpy(wpa.spa, mac, 6);
 		if (p.hasPMK) {

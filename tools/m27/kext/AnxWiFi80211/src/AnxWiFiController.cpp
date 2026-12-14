@@ -145,6 +145,21 @@ IO80211FaultReporter *AnxWiFiController::getFaultReporterFromDriver()
 	return faultWrapper;
 }
 
+/* A source is kept only once it is on the queue: teardown() takes a non-null pointer to mean "added". */
+template <class T> static bool addSource(IO80211WorkQueue *wq, T *&src)
+{
+	if (src && wq->addEventSource(src) == kIOReturnSuccess)
+		return true;
+	OSSafeReleaseNULL(src);
+	return false;
+}
+
+/*
+ * IOKit does not call stop() when start() returns false, so every failure below undoes what start() did so far.
+ * Up to and including a failed base start that is nothing: only references are held (the PCI device, the work
+ * queue, the CoreCapture objects), and free() drops those. After the base start it is teardown(), which stop()
+ * runs too and which goes by what is actually set up.
+ */
 bool AnxWiFiController::start(IOService *provider)
 {
 	ALOG("start (clean-room IO80211 front end)");
@@ -166,6 +181,7 @@ bool AnxWiFiController::start(IOService *provider)
 		ALOG("IO80211Controller::start failed");
 		return false;
 	}
+	baseStarted = true;
 	ALOG("IO80211Controller::start ok");
 	/* 06 §3.1 step 7: the pipe's start adds its notify timer to owner->getWorkLoop(), which must be the queue by now.
 	 * An unstarted data pipe page-faulted at corecapture + 0x8aaf on the first fault report (runs clean-r2/r3). */
@@ -191,10 +207,19 @@ bool AnxWiFiController::start(IOService *provider)
 	    OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnxWiFiController::testJoin));
 	lqmTimer = IOTimerEventSource::timerEventSource(this,
 	    OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnxWiFiController::lqmTick));
-	if (!evSource || !joinTimer || !repostTimer || !nameTimer || !testTimer || !lqmTimer ||
-	    wq->addEventSource(evSource) || wq->addEventSource(joinTimer) || wq->addEventSource(repostTimer) ||
-	    wq->addEventSource(nameTimer) || wq->addEventSource(testTimer) || wq->addEventSource(lqmTimer))
-		goto fail;
+	{
+		/* every one is tried, so that none is left created but not added */
+		bool ok = addSource(wq, evSource);
+		ok = addSource(wq, joinTimer) && ok;
+		ok = addSource(wq, repostTimer) && ok;
+		ok = addSource(wq, nameTimer) && ok;
+		ok = addSource(wq, testTimer) && ok;
+		ok = addSource(wq, lqmTimer) && ok;
+		if (!ok) {
+			ALOG("event source setup failed");
+			goto fail;
+		}
+	}
 	evSource->enable();
 
 	/* hardware: boot the firmware now, for the permanent MAC (05 §1 step 8) */
@@ -236,14 +261,14 @@ bool AnxWiFiController::start(IOService *provider)
 		ALOG("interface attach failed");
 		goto fail;
 	}
-	{
-		bool ok = attachInterface(iface, this);
-		ALOG("attachInterface -> %d", ok);
-	}
+	ifaceAttached = true;
+	ifaceInFamily = attachInterface(iface, this);
+	ALOG("attachInterface -> %d", ifaceInFamily);
 	if (!iface->startWith(this, caps.mac)) {
-		ALOG("interface start failed");
+		ALOG("interface start failed");                            /* it has undone its own part */
 		goto fail;
 	}
+	ifaceStarted = true;
 	registerService();                                             /* step 12: airportd launches */
 	{
 		postResetInterface();                                      /* step 13: 49 {1} */
@@ -261,24 +286,38 @@ bool AnxWiFiController::start(IOService *provider)
 	return true;
 
 fail:
-	ALOG("start failed");
-	if (be) {
-		be->powerOff();
-		delete be;
-		be = nullptr;
-	}
+	ALOG("start failed: undoing the setup");
+	teardown(provider);
 	return false;
 }
 
 void AnxWiFiController::stop(IOService *provider)
+{
+	teardown(provider);
+}
+
+/*
+ * Undo start(), whole (from stop()) or partial (from a failure inside start()): each step looks at what exists.
+ * The order is stop()'s as it has always run: the backend goes quiet first so that no callback reaches an
+ * interface that is going away, then the interface, the backend itself, the event sources its callbacks signal,
+ * the base class, the pipes.
+ */
+void AnxWiFiController::teardown(IOService *provider)
 {
 	if (be) {
 		be->disconnect(3);
 		be->powerOff();
 	}
 	if (iface) {
-		iface->stop(this);
-		detachInterface(iface, true);
+		if (ifaceStarted)
+			iface->stop(this);
+		if (ifaceInFamily || ifaceStarted)
+			detachInterface(iface, true);
+		/* attached to us but never started (its start failed, or start() failed before it): only the attach
+		 * is left to undo */
+		if (ifaceAttached && !ifaceStarted)
+			iface->detach(this);
+		ifaceAttached = ifaceInFamily = ifaceStarted = false;
 		OSSafeReleaseNULL(iface);
 	}
 	if (be) {
@@ -319,7 +358,10 @@ void AnxWiFiController::stop(IOService *provider)
 		wq->removeEventSource(evSource);
 		OSSafeReleaseNULL(evSource);
 	}
-	super::stop(provider);
+	if (baseStarted) {
+		super::stop(provider);
+		baseStarted = false;
+	}
 	if (pipesStarted) {
 		/* 06 §3.1: stop before release (free) */
 		anx_CCPipe_stopPipe(dataPipe);

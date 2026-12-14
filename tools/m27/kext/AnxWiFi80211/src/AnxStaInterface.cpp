@@ -20,6 +20,9 @@ bool AnxStaInterface::startWith(AnxWiFiController *c, const uint8_t m[6])
 	return start(c);
 }
 
+/* The controller starts us by hand and IOKit calls no stop() after a failed start(): once the base class has
+ * started, every failure below goes through our own stop(), which takes the queues off the work loop if they are
+ * on it and stops the base. What was allocated (pool, queues) is released in free(). */
 bool AnxStaInterface::start(IOService *provider)
 {
 	IOWorkLoop *wl = ctl ? (IOWorkLoop *)ctl->getWorkQueue() : nullptr;
@@ -44,12 +47,14 @@ bool AnxStaInterface::start(IOService *provider)
 	pool = anx_Pool_withName("AnxWiFiSkywalkPool", ctl, 1, &po);
 	if (!pool) {
 		ALOG("iface: packet pool creation failed");
+		stop(provider);
 		return false;
 	}
 	for (int i = 0; i < kNumTx; i++) {
 		txSub[i] = anx_TxSub_withPool(pool, 0x300, i, this, nullptr, &AnxStaInterface::txAction, nullptr, 0, kSvc[i]);
 		if (!txSub[i]) {
 			ALOG("iface: TX queue %d creation failed", i);
+			stop(provider);
 			return false;
 		}
 	}
@@ -57,6 +62,7 @@ bool AnxStaInterface::start(IOService *provider)
 	rxComp = anx_RxComp_withPool(pool, 0x800, kNumTx + 1, this, nullptr, nullptr, 0);
 	if (!txComp || !rxComp) {
 		ALOG("iface: completion queue creation failed");
+		stop(provider);
 		return false;
 	}
 	IOSkywalkPacketQueue *qs[kNumTx + 2];
@@ -86,9 +92,7 @@ bool AnxStaInterface::start(IOService *provider)
 	IOReturn r = anx_registerInfraEthernetInterface(this, ri, qs, kNumTx + 2, pool, pool);
 	ALOG("iface: registerInfraEthernetInterface -> 0x%x", r);
 	if (r != kIOReturnSuccess && r != 1) {
-		for (int i = 0; i < kNumTx + 2; i++)
-			wl->removeEventSource(qs[i]);
-		queuesOnLoop = false;
+		stop(provider);
 		return false;
 	}
 	registerService();                                            /* step 6 */
