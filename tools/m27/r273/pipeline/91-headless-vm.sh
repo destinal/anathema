@@ -48,13 +48,18 @@ STICK=$DEBDIR/$NAME.stick.img; TARGET=$DEBDIR/$NAME.target.qcow2
 
 alive() { [ -f "$RUN/$1.pid" ] && kill -0 "$(cat "$RUN/$1.pid")" 2>/dev/null; }
 
-qmp_quit() {
-	python3 -I - "$RUN/qmp.sock" <<'EOF'
+# qmp COMMAND: run one QMP command on $RUN/qmp.sock; prints query-status's status, nothing for others
+qmp() {
+	python3 -I - "$RUN/qmp.sock" "$1" <<'EOF'
 import json, socket, sys
 s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(sys.argv[1]); f = s.makefile('rw')
 f.readline()
-for c in ('qmp_capabilities', 'quit'):
-    f.write(json.dumps({'execute': c}) + '\n'); f.flush(); f.readline()
+for c in ('qmp_capabilities', sys.argv[2]):
+    f.write(json.dumps({'execute': c}) + '\n'); f.flush()
+    while True:
+        r = json.loads(f.readline())
+        if 'return' in r or 'error' in r: break
+if c == 'query-status': print(r.get('return', {}).get('status', ''))
 EOF
 }
 
@@ -62,7 +67,7 @@ stop() {
 	adb disconnect "$ADB" >/dev/null 2>&1 || true
 	if alive bridge; then kill "$(cat "$RUN/bridge.pid")"; fi
 	if alive qemu; then
-		qmp_quit 2>/dev/null || kill "$(cat "$RUN/qemu.pid")"
+		qmp quit 2>/dev/null || kill "$(cat "$RUN/qemu.pid")"
 		for _ in $(seq 20); do alive qemu || break; sleep 0.5; done
 		alive qemu && kill -9 "$(cat "$RUN/qemu.pid")"
 	fi
@@ -90,6 +95,10 @@ start() {
 	NETARGS=(-nic none)
 	[ "${NET:-0}" = 1 ] && NETARGS=(-netdev "user,id=n0${HOSTFWD:+,hostfwd=$HOSTFWD}" -device e1000e,netdev=n0)
 	EXTRA=()
+	# pvpanic: Apple's ApplePVPanic (in a headless stick) reports a kernel panic to QEMU, which then pauses the guest
+	# (PANIC_ACTION, see qemu -action help) and answers query-status with guest-panicked. events=1: the driver sends
+	# "crash loaded" instead whenever the device offers it (QEMU's default), and QEMU only logs that one.
+	[ "${PVPANIC:-1}" = 1 ] && EXTRA+=(-device pvpanic,events=1 -action "panic=${PANIC_ACTION:-pause}")
 	if [ "${VIRTIO:-0}" = 1 ]; then
 		if ss -ltn 2>/dev/null | grep -q "127.0.0.1:$ADB_TCP_PORT "; then die "127.0.0.1:$ADB_TCP_PORT is taken (ADB_TCP_PORT=...)"; fi
 		VSER_OPTS=${VSER_OPTS-}; TARGET_DEV=${TARGET_DEV:-virtio-blk-pci}
@@ -140,6 +149,7 @@ start() {
 	adb disconnect "$ADB" >/dev/null 2>&1 || true
 	while :; do
 		alive qemu || { tail -5 "$RUN/serial.log" >&2; die "QEMU exited (see $RUN/serial.log)"; }
+		[ "$(qmp query-status 2>/dev/null)" = guest-panicked ] && die "the guest panicked (pvpanic; QEMU is paused for a look, then 91-headless-vm.sh stop; $RUN/serial.log)"
 		grep -a -q 'panic(' "$RUN/serial.log" 2>/dev/null && { stop; die "the guest panicked (see $RUN/serial.log)"; }
 		if [ $(( $(date +%s) - T0 )) -ge "${WAIT:-300}" ]; then die "no adb after ${WAIT:-300} s (bridge: $RUN/bridge.log)"; fi
 		if grep -q 'connected: device::' "$RUN/bridge.log" 2>/dev/null; then
@@ -162,7 +172,8 @@ case "${1:-}" in
 	start) start ;;
 	stop) stop ;;
 	status)
-		if alive qemu; then echo "running: QEMU pid $(cat "$RUN/qemu.pid"), bridge $(alive bridge && echo up || echo DOWN) on $ADB"
+		if alive qemu && [ "$(qmp query-status 2>/dev/null)" = guest-panicked ]; then echo "guest PANICKED (QEMU pid $(cat "$RUN/qemu.pid") paused; $RUN/serial.log)"
+		elif alive qemu; then echo "running: QEMU pid $(cat "$RUN/qemu.pid"), bridge $(alive bridge && echo up || echo DOWN) on $ADB"
 		else echo "not running"; fi ;;
 	*) echo "usage: $0 start|stop|status" >&2; exit 2 ;;
 esac

@@ -241,10 +241,11 @@ esac
 # M27_HEADLESS=1 (opt-in, the target needs m27-headless too, see 81-install-host.sh): a line for a daemon next to
 # the kernel console on COM1: AppleVirtIO's console (27.3 KDK; QEMU's virtio-serial-pci with a virtconsole port,
 # /dev/cu.<the port's name> in the guest), which needs IOSerialFamily. The device has to be the legacy one without
-# MSI-X, see 91-headless-vm.sh.
+# MSI-X, see 91-headless-vm.sh. ApplePVPanic (QEMU's -device pvpanic, ACPI QEMU0001) tells QEMU when the kernel
+# panics, so a test run sees it as a QMP event instead of reading serial.log.
 HL_ROOTS=
 if [ "${M27_HEADLESS:-0}" = 1 ]; then
-  HL_ROOTS="com.apple.iokit.IOSerialFamily com.apple.driver.AppleVirtIO"
+  HL_ROOTS="com.apple.iokit.IOSerialFamily com.apple.driver.AppleVirtIO com.apple.driver.ApplePVPanic"
 fi
 log "kcbuild (a few minutes)"
 O=$S/ext_ovr
