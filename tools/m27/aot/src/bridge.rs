@@ -178,6 +178,18 @@ const CSIGS: &[(&str, &str)] = &[
     // on x86_64, with the arguments after it at 0x28, 0x30 and 0x38(%rbp) (27.3's x86_64 bodies read those).
     // Passed as a pointer, mds died in _SIOpenIndex on a word of the caller's frame taken for one.
     ("SIOpenIndex", "i^v^v^v^v^v^v{sidx=QQQ}^v^v^v"), ("SICreateNewIndex", "i^v^v^v^v^v{sidx=QQQ}^v^v^v"),
+    // SIUserCtxCreate(a, b, <1104-byte struct>, audit token, c, d, e, f, g, h, i, <byte>, j): mds passes the two
+    // structs by reference in x2 and x3; 27.3's x86_64 body reads them at 0x10(%rbp) and 0x460(%rbp) and the last
+    // five arguments from 0x480(%rbp) on. As pointers, mds died in objc_retain on a word of the token.
+    ("SIUserCtxCreate", "^v^v^v{sictx=[138Q]}K^v^v^v^v^v^v^vC^v"),
+    // MetadataUtilities' plist object (24 bytes: buffer, a second word, offset and type) by value. arm64 passes
+    // its address in a register and returns one through x8; x86_64 reads a copy at 0x10(%rbp) (type byte at
+    // 0x24(%rbp)) and returns through a hidden rdi. The names are mds's imports: Metadata.framework re-exports
+    // each as MetadataUtilities' _MDPlist... . As pointers, mds died in _MDPlistDataGetBytePtr.
+    ("MDPlistGetRootPlistObject", "{mdpo=QQQ}^v"), ("MDPlistArrayGetCount", "Q{mdpo=QQQ}"),
+    ("MDPlistArrayGetPlistObjectAtIndex", "{mdpo=QQQ}{mdpo=QQQ}q"), ("MDPlistDataGetBytePtr", "^v{mdpo=QQQ}^Q"),
+    ("MDPlistDictionaryGetPlistObjectForKey", "B{mdpo=QQQ}^vQ^v"), ("MDPlistGetPlistObjectType", "i{mdpo=QQQ}"),
+    ("MDPlistNumberGetIntValue", "q{mdpo=QQQ}"),
     // Swift explodes a uuid_t tuple into 16 UInt8 arguments: arm64 puts 8 in x0..x7 and packs the
     // other 8 into consecutive stack bytes, x86_64 gives 6 registers and 8-byte stack slots.
     // The 16-byte result is indirect: '>' passes arm x8 as the x86 swiftcc result register rax.
