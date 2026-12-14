@@ -71,17 +71,18 @@ start() {
 	cp "$OVMF_VARS" "$RUN/vars.fd"
 	NETARGS=(-nic none)
 	[ "${NET:-0}" = 1 ] && NETARGS=(-netdev "user,id=n0${HOSTFWD:+,hostfwd=$HOSTFWD}" -device e1000e,netdev=n0)
-	qemu-system-x86_64 -name "m27headless-$NAME" -machine q35,accel=kvm,sata=off -cpu "${CPU:-Haswell-noTSX,stepping=3}" \
-		-m "${MEM:-6G}" -smp "${SMP:-4}" -vga std -display none -daemonize -pidfile "$RUN/qemu.pid" \
+	# shellcheck disable=SC2086  # QEMU_EXTRA is a list of arguments
+	"${QEMU:-qemu-system-x86_64}" -name "m27headless-$NAME" -machine q35,accel=kvm,sata=off -cpu "${CPU:-Haswell-noTSX,stepping=3}" \
+		-m "${MEM:-6G}" -smp "${SMP:-4}" -vga std -display "${DISPLAY_MODE:-none}" -daemonize -pidfile "$RUN/qemu.pid" \
 		-qmp "unix:$RUN/qmp.sock,server=on,wait=off" -qmp "unix:$RUN/qmp-bridge.sock,server=on,wait=off" \
 		-serial "file:$RUN/serial.log" \
-		-device virtio-serial-pci,id=vser,disable-modern=on,disable-legacy=off,vectors=0 \
+		-device "virtio-serial-pci,id=vser${VSER_OPTS-,disable-modern=on,disable-legacy=off,vectors=0}" \
 		-chardev "socket,id=adb,path=$RUN/adb.sock,server=on,wait=off" -device virtconsole,bus=vser.0,chardev=adb,name=adb \
 		-drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" -drive "if=pflash,format=raw,file=$RUN/vars.fd" \
 		-device qemu-xhci,id=xhci \
 		-drive "file=$STICK,format=raw,if=none,id=stick,snapshot=on" -device usb-storage,bus=xhci.0,port=1,drive=stick,bootindex=0 \
-		-drive "file=$TARGET,format=qcow2,if=none,id=target,snapshot=on" -device nvme,serial=m27headless,drive=target \
-		"${NETARGS[@]}" 2> "$RUN/qemu.err" || { cat "$RUN/qemu.err" >&2; die "QEMU did not start"; }
+		-drive "file=$TARGET,format=qcow2,if=none,id=target,snapshot=${SNAPSHOT:-on}" -device "${TARGET_DEV:-nvme,serial=m27headless},drive=target" \
+		"${NETARGS[@]}" ${QEMU_EXTRA:-} 2> "$RUN/qemu.err" || { cat "$RUN/qemu.err" >&2; die "QEMU did not start"; }
 	T0=$(date +%s)
 	setsid nohup python3 -I "$BRIDGE" -p "$ADB_PORT" --qmp "unix:$RUN/qmp-bridge.sock" --probe-silent 5 \
 		"unix:$RUN/adb.sock" > "$RUN/bridge.log" 2>&1 < /dev/null &
