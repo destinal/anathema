@@ -102,7 +102,7 @@ Step 40 reads runtime objects from `AOT_RT_OBJS` (default `$WORK/prebuilt/rt`). 
 ./50-payload-portable.sh    # $WORK/payload.tar (6.7 GiB)                                   ~15 s
 ./60-target-portable.sh     # blank target qcow2 + the full install image                   ~15 s
 ../../kext/fetch_kernel_headers.py  # Apple's SDK license, then Kernel.framework headers -> $WORK/sdk  ~70 MB
-./70-stick-portable.sh      # builds our kexts, $WORK/stick/stick.img                        ~1 min
+M27_KEXT_LINUX=1 ./70-stick-portable.sh   # builds our kexts (opt-in), $WORK/stick/stick.img   ~1 min
 ```
 
 `fetch_kernel_headers.py` shows the license of Apple's Command Line Tools SDK (from its distribution file in Apple's
@@ -218,7 +218,9 @@ Copy-on-write filesystems (btrfs, xfs with reflink) need noticeably less.
 ## Limits
 
 - **Our kexts** build on Linux with the SDK's Kernel.framework headers (`tools/m27/kext/fetch_kernel_headers.py`,
-  under Apple's SDK license) and `anathema-kextld`. Only the kexts step 70 builds (ACPIPlatform, Accel, USBMap) are
+  under Apple's SDK license) and `anathema-kextld`, when step 70 is run with `M27_KEXT_LINUX=1`. That is opt-in: the
+  Linux builds are not yet shown equivalent to the Mac-built ones (`tools/m27/kext/README.md`), so without it step 70
+  wants Mac-built kexts (`ACPI_KEXT=`, `ACCEL_KEXT=`, `USBMAP_KEXT=`). Only the kexts step 70 builds (ACPIPlatform, Accel, USBMap) are
   wired up; the others' `build.sh` run the same way through `tools/m27/kext/portable/build.sh DIR`.
 - **Step 80** needs a Mac once for `ws_inst.img`, or a macOS VM of your own (above).
 - `xkc.bin` and `BOOTX64.EFI` differ from the Mac's build (directory order on non-APFS filesystems, PE timestamp;

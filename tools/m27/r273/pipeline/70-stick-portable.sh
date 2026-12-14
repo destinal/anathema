@@ -4,11 +4,12 @@
 #   usage: 70-stick-portable.sh                  build everything
 #          70-stick-portable.sh --set-uuid [UUID]  after step 80: set boot-uuid in the finished stick image
 #   inputs : KDK 26C5056a under $KDK_DIR (a path; where they come from is not this script's business),
-#            our kexts (AnathemaACPIPlatform, AnathemaAccel, AnathemaUSBMap): built from source on macOS with Xcode,
-#            or on Linux with LLVM clang + anathema-kextld against the SDK's Kernel.framework headers
-#            (tools/m27/kext/fetch_kernel_headers.py puts them in $WORK/sdk; SDK=path overrides), else a PREBUILT
-#            AnathemaAccel.kext (ACCEL_KEXT=path to the .kext dir or a .tar.gz from
-#            kext/AnathemaAccel/package_prebuilt.sh; default $WORK/prebuilt/AnathemaAccel.kext[.tar.gz]),
+#            our kexts (AnathemaACPIPlatform, AnathemaAccel, AnathemaUSBMap): built from source on macOS with Xcode.
+#            Off a Mac the default is Mac-built copies: ACPI_KEXT=, USBMAP_KEXT= (.kext dirs) and ACCEL_KEXT= (the
+#            .kext dir or a .tar.gz from kext/AnathemaAccel/package_prebuilt.sh; default
+#            $WORK/prebuilt/AnathemaAccel.kext[.tar.gz]). M27_KEXT_LINUX=1 opts in to building them here with LLVM
+#            clang + anathema-kextld against the SDK's Kernel.framework headers (tools/m27/kext/fetch_kernel_headers.py
+#            puts them in $WORK/sdk; SDK=path overrides); those builds are not yet shown equivalent to the Mac ones,
 #            the loader: LOADER_EFI=path or $WORK/prebuilt/BOOTX64.EFI, else built with cargo (needs the
 #            x86_64-unknown-uefi rust target),
 #            $WORK/target_uuid if it exists (else a placeholder: the stick is not bootable until --set-uuid)
@@ -102,8 +103,13 @@ for f in "$REPO/tools/kcbuild.py" "$REPO/tools/kc-roots.txt" "$M27T/kpatch_csval
 # once the SDK's kernel headers are in $SDK (kext/fetch_kernel_headers.py)
 KEXT_SDK=${SDK:-$WORK/sdk/MacOSX.sdk}
 if [ "$(uname)" = Darwin ] && command -v xcrun >/dev/null; then KEXT_BUILD=native
-elif [ -d "$KEXT_SDK/System/Library/Frameworks/Kernel.framework/Headers/IOKit" ]; then KEXT_BUILD=portable; need clang
+elif [ "${M27_KEXT_LINUX:-0}" = 1 ]; then
+  [ -d "$KEXT_SDK/System/Library/Frameworks/Kernel.framework/Headers/IOKit" ] || die "M27_KEXT_LINUX=1 needs the kernel headers in $KEXT_SDK (run tools/m27/kext/fetch_kernel_headers.py)"
+  KEXT_BUILD=portable; need clang
+  echo "warning: M27_KEXT_LINUX=1: our kexts are built here with LLVM clang + anathema-kextld. These builds are not yet shown equivalent to the Mac-built ones (tools/m27/kext/README.md has the comparison)" >&2
 else KEXT_BUILD=; fi
+# Mac-built kexts are the default off a Mac: the Linux build is opt-in until its output is shown equivalent
+KEXT_HOW="a Mac-built one, or M27_KEXT_LINUX=1 to build it here (needs tools/m27/kext/fetch_kernel_headers.py)"
 # kext_build NAME: build kext/NAME in a copy (the repo stays clean) and put NAME.kext in $S/ext_ana
 kext_build() {
   local src=$S/${1}_src
@@ -121,7 +127,7 @@ if [ -z "$ACCEL_SRC" ]; then
 fi
 if [ -z "$ACCEL_SRC" ]; then
   if [ -n "$KEXT_BUILD" ]; then ACCEL_SRC=BUILD
-  else die "no kernel headers to build AnathemaAccel (run tools/m27/kext/fetch_kernel_headers.py) and no prebuilt one: set ACCEL_KEXT=path (kext dir or .tar.gz from kext/AnathemaAccel/package_prebuilt.sh) or put it in $WORK/prebuilt/"; fi
+  else die "no AnathemaAccel.kext: $KEXT_HOW. For a Mac-built one set ACCEL_KEXT=path (kext dir or .tar.gz from kext/AnathemaAccel/package_prebuilt.sh) or put it in $WORK/prebuilt/"; fi
 elif [ ! -e "$ACCEL_SRC" ]; then die "ACCEL_KEXT $ACCEL_SRC does not exist"; fi
 
 # the loader: prebuilt EFI or cargo
@@ -167,21 +173,22 @@ USBMAP_SRC=${USBMAP_KEXT:-}
 [ -n "$USBMAP_SRC" ] || { [ -d "$WORK/prebuilt/AnathemaUSBMap.kext" ] && USBMAP_SRC=$WORK/prebuilt/AnathemaUSBMap.kext; } || true
 if [ -n "$USBMAP_SRC" ]; then cp -R "$USBMAP_SRC" "$S/ext_ana/AnathemaUSBMap.kext"; USBMAP_ROOT=net.summyt.anathema.usbmap
 elif [ -n "$KEXT_BUILD" ]; then log "AnathemaUSBMap ($KEXT_BUILD build)"; kext_build AnathemaUSBMap; USBMAP_ROOT=net.summyt.anathema.usbmap
-else log "no AnathemaUSBMap.kext (USBMAP_KEXT unset, no kernel headers): USB keeps Apple's first 15 root ports"; fi
+else log "no AnathemaUSBMap.kext (USBMAP_KEXT unset, M27_KEXT_LINUX not 1): USB keeps Apple's first 15 root ports"; fi
 # the platform driver: 27.3 has no x86 AppleACPIPlatform/APIC/RTC, ours replaces them (kext/AnathemaACPIPlatform, with
 # Intel's ACPICA under its BSD licence, see THIRD_PARTY.md). Without it the kernel panics "Unable to find driver for
 # this platform", so it is required: ACPI_KEXT=prebuilt .kext dir, else built.
 ACPI_ROOTS="com.apple.iokit.IOACPIFamily net.summyt.anathema.acpi"
 if [ -n "${ACPI_KEXT:-}" ]; then cp -R "$ACPI_KEXT" "$S/ext_ana/AnathemaACPIPlatform.kext"
 elif [ -n "$KEXT_BUILD" ]; then log "AnathemaACPIPlatform ($KEXT_BUILD build)"; kext_build AnathemaACPIPlatform
-else die "AnathemaACPIPlatform needs the kernel headers (run tools/m27/kext/fetch_kernel_headers.py) or ACPI_KEXT=prebuilt .kext"; fi
+else die "no AnathemaACPIPlatform.kext: ACPI_KEXT=path to $KEXT_HOW"; fi
 
 # M27_NET=1 (experimental, off by default; same set as 70-stick.sh): Apple's networking stack and its x86 Ethernet
 # drivers, IONetworkingFamily with the entitlement shim from gen_kext_overrides.py, and Anathema's own AnathemaGbE
 # (Intel 82574L, as QEMU's e1000e, and the I217/I218/I219 PCH LAN), built here with kextld.
 NET_ROOTS=; NET_OVR=
 if [ "${M27_NET:-0}" = 1 ]; then
-  [ -n "$KEXT_BUILD" ] || die "M27_NET=1 needs the kernel headers to build AnathemaGbE (tools/m27/kext/fetch_kernel_headers.py)"
+  [ -n "$KEXT_BUILD" ] || die "M27_NET=1 builds AnathemaGbE from source: on Linux that needs M27_KEXT_LINUX=1 (and tools/m27/kext/fetch_kernel_headers.py)"
+  echo "warning: M27_NET=1: when an interface comes up, launchd calls sandbox_check_network. The system disk needs the m27aot bridge entry for it (tools/m27/aot/src/bridge.rs); without it launchd crashes and the kernel panics" >&2
   log "AnathemaGbE ($KEXT_BUILD build)"; kext_build AnathemaGbE
   NET_ROOTS="com.apple.iokit.IONetworkingFamily com.apple.driver.AppleEthernetRL com.apple.driver.usb.cdc.ecm com.apple.driver.usb.ethernet.asix com.apple.driver.AppleEthernetAquantiaAqtion com.apple.iokit.AppleBCM5701Ethernet com.apple.driver.AppleVirtIO net.summyt.anathema.gbe"
   NET_OVR="--override com.apple.iokit.IONetworkingFamily=$S/ext_ovr/IONetworkingFamily.kext --undefer com.apple.driver.usb.cdc --undefer com.apple.driver.usb.cdc.ecm"
