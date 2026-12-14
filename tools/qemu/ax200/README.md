@@ -31,5 +31,5 @@ Device properties for driver tests, all off by default: `roam-ap` (a second `ana
 switches `aps-off` (bitmask), `tx-hold` and `ptk-rekey`. Details in [MODEL.md](MODEL.md).
 
 The guest needs Intel's firmware for the card (`iwlwifi-cc-a0-77.ucode`); our stick build fetches it with
-`tools/m27/drivers/wifi/fetch_firmware.py`. MODEL.md refers to a Linux test guest (`guest/run.sh`), which is not
-in this repository.
+`tools/m27/drivers/wifi/fetch_firmware.py`. MODEL.md reports checks made with a Linux test guest; that guest, its
+script and its logs are not in this repository.

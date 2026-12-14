@@ -1,9 +1,10 @@
 # The AX200 model: what it does and where it stands
 
-The device (`qemu/hw/net/iwl-ax200.c`, `iwl-ax200.h`) is an Intel Wi-Fi 6 AX200 (PCI 8086:2723) as the driver sees
-it: PCIe registers, the context-info boot, the RX and TX rings in host memory, host commands and notifications. It
-is not a radio and does not run Intel's firmware. It answers the way the firmware does, and the "air" is a pair of
-simulated access points (`anx_wifi_ap.c`):
+The device (`hw/net/iwl-ax200.c` and `iwl-ax200.h`, which `patches/0001-hw-net-intel-ax200-model.patch` adds to
+QEMU) is an Intel Wi-Fi 6 AX200 (PCI 8086:2723) as the driver sees it: PCIe registers, the context-info boot, the
+RX and TX rings in host memory, host commands and notifications. It is not a radio and does not run Intel's
+firmware. It answers the way the firmware does, and the "air" is a pair of simulated access points
+(`hw/net/anx_wifi_ap.c`, same patch):
 
 | name             | security              | channel | BSSID             |
 |------------------|-----------------------|---------|-------------------|
@@ -14,15 +15,18 @@ The password for `anathema` is `anathema`. The network behind both access points
 device (`-netdev user,id=wan -device iwl-ax200,netdev=wan`).
 
 The layouts follow what Linux 7.3.8's iwlwifi/iwlmvm reads and writes for `iwlwifi-cc-a0-77.ucode`. Struct versions
-come from that file's command-version TLV (`tools/ucode-info.py FILE --versions`). The driver is used only as a
-reference for behaviour and layouts. No code was taken from it.
+come from that file's command-version TLV (read with a small script of ours that is not in this repository). The
+driver is used only as a reference for behaviour and layouts. No code was taken from it.
 
 ## Stages
 
-All of these were checked by booting the Linux guest (`guest/run.sh TEST`). "Seen" means the lines quoted were in
-the guest console.
+All of these were checked by booting a Linux guest (Linux 7.3.8 iwlwifi, `wpa_supplicant`) on the model. **The
+guest image, the script that ran it and the logs of those runs are not in this repository**, so the results here
+cannot be reproduced from this tree alone: they record what was run and seen at the time. "Seen" means the lines
+quoted were in the guest console. The last column is the name the run had in that script, kept as a label for the
+proof section below.
 
-| # | stage | status | test |
+| # | stage | status | run |
 |---|-------|--------|------|
 | 1 | probe: registers, NIC handshake, MSI-X | works | `probe` |
 | 2 | context-info boot, ALIVE v6 | works | `probe` |
@@ -99,7 +103,7 @@ the guest console.
 * Packets from the netdev for the client's address or a group address are sent as data frames from the access
   point. They are protected on `anathema`. Packets from the client go out on the netdev once the port is open
   (open network: after association; WPA2: after the 4-way handshake).
-* `guest/run.sh` uses slirp:
+* The test guest's network was slirp (`-netdev user`):
   * DHCP hands out 10.0.2.15;
   * 10.0.2.2 answers ping and TFTP;
   * a `guestfwd` at 10.0.2.100:80 answers HTTP.
@@ -108,8 +112,9 @@ the guest console.
 
 ## Proof (what was run, what was seen)
 
-Every test was run with `MODEL_DEBUG=1 TIMEOUT=60 guest/run.sh TEST` and showed no `WARNING`, `Call Trace` or
-`BUG:` in the guest log.
+Every run had a 60-second limit and the model's debug output on (the device's `debug` property, which is where
+the "model log" lines below come from), and showed no `WARNING`, `Call Trace` or `BUG:` in the guest console. The
+lines below were copied from those consoles; the full logs were not kept in this repository.
 
 * `connect-open`:
   ```
