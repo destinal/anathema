@@ -203,6 +203,37 @@ supported`):
 CPU=Haswell-noTSX,stepping=3 SECS=900 ./90-boot.sh
 ```
 
+### Faster boots: the target on NVMe
+
+QEMU's q35 always has an AHCI controller with six ports. Apple's AHCI driver waits about 10 s on each empty port (two
+5 s link timeouts), so the root disk shows up about 45 s late. Turning the controller off and giving the target to
+QEMU's NVMe device (IONVMeFamily is in the collection) takes that away; the stick stays on USB:
+
+```
+-machine q35,sata=off ... -drive file=TARGET.qcow2,format=qcow2,if=none,id=target -device nvme,serial=m27,drive=target
+```
+
+Headless image at 1 CPU, QEMU start to launchd running jobs with root writable: 134 s on AHCI, 69 s on NVMe (root
+device found at 37 s instead of 69 s). virtio-blk does not work for the target: AppleVirtIO does not attach on x86
+here and the kernel waits for the root device forever.
+
+## Headless (`M27_HEADLESS=1`)
+
+Opt-in, for test machines. Set `M27_HEADLESS=1` for both `70-stick-portable.sh` and `81-install-host.sh`:
+
+- the target gets `anathema-media m27-headless`: `com.apple.WindowServer` and `com.apple.loginwindow` are disabled in
+  launchd's `disabled.plist` (nothing is removed; `launchctl enable system/LABEL` brings them back), and a job prints
+  `anathema-booted: Ns after kernel start, root rw yes, ttys: ...` on the serial console once launchd runs jobs;
+- the stick also links IOSerialFamily and Apple16X50Serial (for a PCI 16550, QEMU `-device pci-serial`), with an
+  override that only sets `OSBundleRequired` so the kernel matches it at boot. It loads, but in QEMU it does not yet
+  attach to the device: no `/dev/cu.*` appears;
+- with `ADBD=<nocry-adbd binary>` and `ADBD_ON=/dev/cu.X` or `ADDR:PORT`, the target runs nocry-adbd from launchd
+  (KeepAlive). **That is a root shell without authentication** for whoever reaches the line or port: use it only
+  on a test machine, and with tcp bind it to an address nobody else reaches (QEMU user networking with a `hostfwd`
+  on 127.0.0.1).
+
+`M27_CPUS=N` sets the stick's `cpus=` boot-arg (default 1); `M27_CPUS=0` leaves it out.
+
 ## Disk space
 
 | what | size |
