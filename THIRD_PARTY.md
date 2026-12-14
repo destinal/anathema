@@ -20,7 +20,9 @@ The binary built from it must be distributed with the notice and disclaimer in `
 layouts for the AX200 (22000 family, `cc-a0` firmware) from Linux 7.3.8 `drivers/net/wireless/intel/iwlwifi`, and
 `src/iwl/IwlBackend.cpp` follows its PCIe transport and firmware start-up sequence, rewritten for IOKit. Only
 files marked `GPL-2.0 OR BSD-3-Clause` were used, under BSD-3-Clause; Intel's notices and the BSD terms are in
-`iwl_api.h`. Nothing GPL-only (mac80211, cfg80211, GPL-only parts of iwlmvm) was used.
+`iwl_api.h`. No code from anything GPL-only (mac80211, cfg80211, GPL-only parts of iwlmvm) was used. One
+behaviour follows mac80211 as an idea, with our own code: on a pairwise rekey without extended key IDs, queued data
+is drained before the key changes (`IwlBackend::groupRekey`).
 
 The files the backend follows, each tagged `SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause` in Linux 7.3:
 `pcie/ctxt-info.c`, `pcie/gen1_2/trans.c`, `pcie/gen1_2/trans-gen2.c`, `pcie/gen1_2/rx.c`, `pcie/gen1_2/tx-gen2.c`,
