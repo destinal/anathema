@@ -2047,8 +2047,9 @@ void IwlBackend::groupRekey()
 	if (ev & ANX_WPA_EV_SEND)
 		sendEapol(out, outLen);
 	if (ev & ANX_WPA_EV_INSTALL_PTK) {
-		/* message 4 goes out under the old key: let the data queue drain before the key changes (what mac80211
-		 * does for a PTK0 rekey without extended key IDs), then remove the old key and add the new one */
+		/* message 4 goes out under the old key, and so do data frames already queued: let the data queue drain
+		 * before the key changes, or the AP drops them (it has switched keys), then remove the old key and add the
+		 * new one. Without extended key IDs both keys use id 0, so they cannot overlap. */
 		for (int i = 0; i < 100 && (dataWrite & (kDataQueueSize - 1)) != dataRead; i++)
 			IOSleep(2);
 		iwl_sec_key_cmd k;
