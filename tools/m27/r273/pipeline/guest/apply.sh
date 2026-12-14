@@ -97,6 +97,9 @@ say "== no SMC: PerfPowerServices spins"
 # with no SMC (seen in QEMU; PCs have none either) it loops in PowerlogLiteOperators/libSMC and holds a whole CPU at the desktop;
 # KeepAlive would relaunch it, so take it out. Costs the power and energy history in Settings.
 off $LD/com.apple.PerfPowerServices.plist
+say "== no Apple silicon hardware: its daemons"
+# 27 runs only on Apple silicon Macs; on a PC these crash, crash-loop or exit (see m27_apply.rs AS_HW_DAEMONS)
+for j in centaurid corerepaird iomfb_bics_daemon iomfb_fdr_loader appleh13camerad peakpowermanagerd; do off $LD/com.apple.$j.plist; done
 
 say "== fix7: mediaremoted/mediaremoteagent (the exception path crashes the kernel)"
 for d in $LD $LA; do for f in $d/com.apple.mediaremoted*.plist $d/com.apple.mediaremoteagent*.plist; do off "$f"; done; done

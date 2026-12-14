@@ -647,6 +647,9 @@ pub fn menu_bar(t: &mut Tree) -> Result<()> {
     Ok(())
 }
 
+/// launchd daemons of Apple silicon hardware a PC does not have (see apply), mirrored in guest/apply.sh.
+pub const AS_HW_DAEMONS: [&str; 6] = ["centaurid", "corerepaird", "iomfb_bics_daemon", "iomfb_fdr_loader", "appleh13camerad", "peakpowermanagerd"];
+
 const FEATUREFLAGS: &str = "#!/bin/sh\n/usr/libexec/init_featureflags.real \"$@\"\necho \"m27: init_featureflags exited $? (ignored)\" > /dev/console\nexit 0\n";
 
 /// fix273c: put init_featureflags behind an exit-0 wrapper. A second run must not move the wrapper itself to
@@ -693,6 +696,15 @@ pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
     // with no SMC (seen in QEMU; PCs have none either) it loops in PowerlogLiteOperators/libSMC and holds a whole CPU at the desktop;
     // KeepAlive would relaunch it, so take it out. Costs the power and energy history in Settings.
     t.off(&ld("com.apple.PerfPowerServices.plist"))?;
+    t.say("== no Apple silicon hardware: its daemons");
+    // 27 runs only on Apple silicon Macs, so these start unconditionally. On a PC the hardware they drive is not there:
+    // centaurid (Centauri wireless chip, CentauriController is missing from the x86 cache: calls through a null import,
+    // KeepAlive relaunches it forever), corerepaird (parts pairing, CoreRepairCore missing: same), the IOMFB display
+    // daemons (CFDataGetLength(NULL) on the absent IOMFB node, "Failed to connect to IOMFB"), the H13 ISP camera
+    // assistant (exit 78) and peakpowermanagerd (exit 1 every 30 min).
+    for j in AS_HW_DAEMONS {
+        t.off(&ld(&format!("com.apple.{j}.plist")))?;
+    }
     for d in [LD, LA] {
         for f in glob_dir(t, d, "com.apple.mediaremoted", ".plist").into_iter().chain(glob_dir(t, d, "com.apple.mediaremoteagent", ".plist")) {
             t.off(&f)?;
@@ -1099,6 +1111,14 @@ mod tests {
         assert_eq!((t.meta[du]["uid"].as_u64(), t.meta[du]["gid"].as_u64(), t.meta[du]["mode"].as_u64()), (Some(0), Some(0), Some(0o644)));
         // a second pass (KSA already moved) changes nothing and doesn't fail
         menu_bar(&mut t).unwrap();
+    }
+
+    #[test]
+    fn apple_silicon_daemons_match_apply_sh() {
+        let sh = include_str!("../../../tools/m27/r273/pipeline/guest/apply.sh");
+        let line = sh.lines().find(|l| l.contains("iomfb_bics_daemon") && l.starts_with("for j in")).expect("apply.sh loop");
+        let list: Vec<&str> = line["for j in ".len()..line.find("; do").unwrap()].split(' ').collect();
+        assert_eq!(list, AS_HW_DAEMONS);
     }
 
     #[test]
