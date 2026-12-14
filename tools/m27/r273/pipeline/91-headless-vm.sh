@@ -43,6 +43,8 @@
 #   it): with 512, a host-to-guest stream from a Linux socket with the default buffer stops at 256 KiB. A modern
 #   device, so the same QEMU as VIRTIO=1.
 # DESKTOP=1: a window (DISPLAY_MODE, default gtk) with a USB keyboard and tablet, for an image with the GUI on.
+#   INPUT=virtio: virtio-keyboard-pci and virtio-tablet-pci instead (Apple's AppleVirtIOInput); INPUT=virtio-mouse
+#   adds a relative virtio-mouse-pci too. Modern devices, so the same QEMU as VIRTIO=1.
 # ALLOW_OTHER_VMS=1: start although another QEMU runs (your own machine, not a shared test box).
 set -euo pipefail
 . "$(dirname "$0")/config.sh"
@@ -112,7 +114,12 @@ start() {
 	fi
 	if [ "${DESKTOP:-0}" = 1 ]; then
 		DISPLAY_MODE=${DISPLAY_MODE:-gtk}
-		EXTRA+=(-device usb-kbd,bus=xhci.0,port=3 -device usb-tablet,bus=xhci.0,port=4)
+		case "${INPUT:-usb}" in
+		usb) EXTRA+=(-device usb-kbd,bus=xhci.0,port=3 -device usb-tablet,bus=xhci.0,port=4) ;;
+		virtio) EXTRA+=(-device virtio-keyboard-pci,id=vkbd -device virtio-tablet-pci,id=vtab) ;;
+		virtio-mouse) EXTRA+=(-device virtio-keyboard-pci,id=vkbd -device virtio-tablet-pci,id=vtab -device virtio-mouse-pci,id=vmouse) ;;
+		*) die "INPUT must be usb, virtio or virtio-mouse, not '$INPUT'" ;;
+		esac
 	fi
 	if [ -n "${SHARE:-}" ]; then
 		[ -d "$SHARE" ] || die "SHARE=$SHARE is not a folder"
