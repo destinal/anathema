@@ -45,6 +45,11 @@
 # DESKTOP=1: a window (DISPLAY_MODE, default gtk) with a USB keyboard and tablet, for an image with the GUI on.
 #   INPUT=virtio: virtio-keyboard-pci and virtio-tablet-pci instead (Apple's AppleVirtIOInput); INPUT=virtio-mouse
 #   adds a relative virtio-mouse-pci too. Modern devices, so the same QEMU as VIRTIO=1.
+# GPU=virtio: a virtio-vga (GPU_OUTPUTS displays, default 1) instead of the standard VGA, for AnathemaFB's virtio-gpu
+#   backend (a stick with M27_FB=1). The firmware and the boot console still use its VGA side.
+#   GPU_RES=WxH: the size the displays start at (QEMU's virtio-gpu xres/yres; default 640x480 until a driver sets one).
+#   Blob resources are on (GPU_BLOB=0 turns them off): the host shows guest memory with no copy per frame. They
+#   need /dev/udmabuf (read/write for you) and put guest RAM in a memfd backend, as SHARE does.
 # ALLOW_OTHER_VMS=1: start although another QEMU runs (your own machine, not a shared test box).
 set -euo pipefail
 . "$(dirname "$0")/config.sh"
@@ -102,6 +107,16 @@ start() {
 	NETARGS=(-nic none)
 	[ "${NET:-0}" = 1 ] && NETARGS=(-netdev "user,id=n0${HOSTFWD:+,hostfwd=$HOSTFWD}" -device e1000e,netdev=n0)
 	EXTRA=()
+	case "${GPU:-std}" in
+	std) GPUARGS=(-vga std) ;;
+	virtio)
+		GPUARGS=(-vga none -device "virtio-vga,id=vgpu,max_outputs=${GPU_OUTPUTS:-1}${GPU_RES:+,xres=${GPU_RES%x*},yres=${GPU_RES#*x}}$([ "${GPU_BLOB:-1}" = 1 ] && echo ,blob=true)")
+		if [ "${GPU_BLOB:-1}" = 1 ]; then
+			[ -r /dev/udmabuf ] && [ -w /dev/udmabuf ] || die "GPU blob resources need read/write access to /dev/udmabuf (or GPU_BLOB=0)"
+			MEMFD=1
+		fi ;;
+	*) die "GPU must be std or virtio, not '$GPU'" ;;
+	esac
 	# pvpanic: Apple's ApplePVPanic (in a headless stick) reports a kernel panic to QEMU, which then pauses the guest
 	# (PANIC_ACTION, see qemu -action help) and answers query-status with guest-panicked. events=1: the driver sends
 	# "crash loaded" instead whenever the device offers it (QEMU's default), and QEMU only logs that one.
@@ -117,7 +132,8 @@ start() {
 		case "${INPUT:-usb}" in
 		usb) EXTRA+=(-device usb-kbd,bus=xhci.0,port=3 -device usb-tablet,bus=xhci.0,port=4) ;;
 		virtio) EXTRA+=(-device virtio-keyboard-pci,id=vkbd -device virtio-tablet-pci,id=vtab) ;;
-		virtio-mouse) EXTRA+=(-device virtio-keyboard-pci,id=vkbd -device virtio-tablet-pci,id=vtab -device virtio-mouse-pci,id=vmouse) ;;
+		# the mouse before the tablet: QEMU sends the host pointer to the device added last, and the tablet needs no grab
+		virtio-mouse) EXTRA+=(-device virtio-keyboard-pci,id=vkbd -device virtio-mouse-pci,id=vmouse -device virtio-tablet-pci,id=vtab) ;;
 		*) die "INPUT must be usb, virtio or virtio-mouse, not '$INPUT'" ;;
 		esac
 	fi
@@ -138,16 +154,23 @@ start() {
 		echo $! > "$RUN/virtiofsd.pid"
 		for _ in $(seq 20); do [ -S "$RUN/virtiofs.sock" ] && break; sleep 0.25; done
 		[ -S "$RUN/virtiofs.sock" ] || { cat "$RUN/virtiofsd.log" >&2; die "virtiofsd did not start"; }
-		EXTRA+=(-object "memory-backend-memfd,id=mem,size=${MEM:-6G},share=on" -machine memory-backend=mem
-			-chardev "socket,id=vfs,path=$RUN/virtiofs.sock" -device "vhost-user-fs-pci,chardev=vfs,tag=${SHARE_TAG:-host}")
+		MEMFD=1
+		EXTRA+=(-chardev "socket,id=vfs,path=$RUN/virtiofs.sock" -device "vhost-user-fs-pci,chardev=vfs,tag=${SHARE_TAG:-host}")
 	fi
+	# guest RAM in a shared memfd: vhost-user (SHARE) maps it, and virtio-gpu blobs reach it through udmabuf
+	[ "${MEMFD:-0}" = 1 ] && EXTRA+=(-object "memory-backend-memfd,id=mem,size=${MEM:-6G},share=on" -machine memory-backend=mem)
+	# VDAGENT=1: QEMU's built-in agent channel (a QEMU built with spice-protocol) as virtio-serial port
+	# com.redhat.spice.0 (/dev/cu.com.redhat.spice.0 in the guest), mouse included: the host pointer goes to
+	# tools/m27/vdagent/anathema-vdagent with the display it is over, so every display can be pointed at
+	[ "${VDAGENT:-0}" = 1 ] && EXTRA+=(-chardev qemu-vdagent,id=vda,mouse=on,clipboard=on
+		-device virtserialport,bus=vser.0,chardev=vda,name=com.redhat.spice.0)
 	if [ "${VSOCK:-0}" = 1 ]; then
 		[ -w /dev/vhost-vsock ] || die "no write access to /dev/vhost-vsock (modprobe vhost_vsock)"
 		EXTRA+=(-device "vhost-vsock-pci,guest-cid=${VSOCK_CID:-$ADB_PORT}")
 	fi
 	# shellcheck disable=SC2086  # QEMU_EXTRA is a list of arguments
 	"${QEMU:-qemu-system-x86_64}" -name "m27headless-$NAME" -machine q35,accel=kvm,sata=off -cpu "${CPU:-Haswell-noTSX,stepping=3}" \
-		-m "${MEM:-6G}" -smp "${SMP:-4}" -vga std -display "${DISPLAY_MODE:-none}" -daemonize -pidfile "$RUN/qemu.pid" \
+		-m "${MEM:-6G}" -smp "${SMP:-4}" "${GPUARGS[@]}" -display "${DISPLAY_MODE:-none}" -daemonize -pidfile "$RUN/qemu.pid" \
 		-qmp "unix:$RUN/qmp.sock,server=on,wait=off" -qmp "unix:$RUN/qmp-bridge.sock,server=on,wait=off" \
 		-serial "file:$RUN/serial.log" \
 		-device "virtio-serial-pci,id=vser${VSER_OPTS-,disable-modern=on,disable-legacy=off,vectors=0}" \
