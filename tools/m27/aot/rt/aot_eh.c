@@ -23,6 +23,7 @@
  * search is the Itanium C++ personality (libc++abi's scan_eh_tab) run on arm addresses; Objective-C uses the
  * same tables and the same type matching through the vtable of its type records. */
 #include "aot.h"
+#include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -41,7 +42,7 @@ struct _Unwind_Exception {
 };
 struct _Unwind_Context;
 enum { UA_SEARCH = 1, UA_CLEANUP = 2, UA_HANDLER_FRAME = 4, UA_FORCE = 8 };
-enum { URC_HANDLER_FOUND = 6, URC_INSTALL_CONTEXT = 7, URC_CONTINUE_UNWIND = 8 };
+enum { URC_FATAL_PHASE1 = 3, URC_HANDLER_FOUND = 6, URC_INSTALL_CONTEXT = 7, URC_CONTINUE_UNWIND = 8 };
 extern u64 _Unwind_GetGR(struct _Unwind_Context *, int);
 extern void _Unwind_SetGR(struct _Unwind_Context *, int, u64);
 extern void _Unwind_SetIP(struct _Unwind_Context *, u64);
@@ -516,14 +517,48 @@ static int eh_search(cpu_t *c, const xframe *f, struct _Unwind_Exception *ue) {
     return 0;
 }
 
+/* The x86 frames above this lifted code, searched before the unwinder gets to them, for one record it cannot
+ * survive. libdispatch's client callouts (_dispatch_client_callout and its variants, under every block and
+ * function libdispatch runs) carry ___dispatch_noexcept_personality, which answers _URC_FATAL_PHASE1_ERROR: an
+ * exception nothing below caught ends the process there. In 27.3's x86 shared cache the reference to it in their
+ * CIE was never linked (the field still holds its addend, 4), so the unwinder calls the CIE's own bytes as the
+ * personality and the process dies of SIGSEGV in _Unwind_RaiseException, without the uncaught-exception report.
+ * Nothing met this before lifted frames could be stepped over: the search used to stop at the first of them.
+ * So: do the unwinder's search from here up on a copy of its cursor, and give the callout's answer for a frame
+ * whose personality is not code in any image. Returns 1 for that, 0 to let the unwinder go on. */
+typedef struct { u64 start_ip, end_ip, lsda, handler, gp, flags; u32 format, unwind_info_size; u64 unwind_info, extra; } eh_proc;
+extern int unw_step(void *cursor);
+extern int unw_get_proc_info(void *cursor, eh_proc *);
+enum { EH_CURSOR_WORDS = 33 }; /* _LIBUNWIND_CURSOR_SIZE on x86_64: a cursor has no pointer into itself */
+static int eh_dead_end_above(u64 cls, struct _Unwind_Exception *ue, struct _Unwind_Context *ctx) {
+    u64 cur[EH_CURSOR_WORDS + 8];
+    memcpy(cur, ctx, EH_CURSOR_WORDS * 8);
+    for (int n = 0; n < 4096; n++) {
+        eh_proc pi;
+        Dl_info di;
+        if (unw_step(cur) <= 0 || unw_get_proc_info(cur, &pi) != 0) return 0;
+        if (!pi.handler) continue;
+        if (!dladdr((void *)(uintptr_t)pi.handler, &di)) {
+            TRACE("m27aot-eh[%s]: search: the frame of x86 %p has no usable personality (%p): the search ends there\n", aot_name,
+                  (void *)(uintptr_t)pi.start_ip, (void *)(uintptr_t)pi.handler);
+            return 1;
+        }
+        int r = ((int (*)(int, int, u64, struct _Unwind_Exception *, struct _Unwind_Context *))(uintptr_t)pi.handler)(
+            1, UA_SEARCH, cls, ue, (struct _Unwind_Context *)cur);
+        if (r == URC_HANDLER_FOUND) return 0;
+        if (r != URC_CONTINUE_UNWIND) return 1;
+    }
+    return 0;
+}
+
 static int eh_personality(int version, int actions, u64 cls, struct _Unwind_Exception *ue, struct _Unwind_Context *ctx) {
     (void)version;
-    (void)cls;
     /* a forced unwind (thread exit) is not for handlers; it leaves through aot_enter's caller as before */
     if (actions & UA_FORCE) return URC_CONTINUE_UNWIND;
     if (actions & UA_SEARCH) {
         const xframe *f = *(xframe **)(uintptr_t)(_Unwind_GetGR(ctx, 6) - 48);
-        return eh_search(aot_cpu(), f, ue) ? URC_HANDLER_FOUND : URC_CONTINUE_UNWIND;
+        if (eh_search(aot_cpu(), f, ue)) return URC_HANDLER_FOUND;
+        return eh_dead_end_above(cls, ue, ctx) ? URC_FATAL_PHASE1 : URC_CONTINUE_UNWIND;
     }
     /* The cleanup phase always comes back through the lifted frames, handler or not: they may have cleanups,
      * and the entry they return to puts the thread's arm state back before the unwind goes on. */

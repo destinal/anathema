@@ -7,6 +7,7 @@
 // Run:  m27aot eht -o eht.x86 --work w;  ./eht.x86 | cmp - tests/eh_test.expected
 //       ./eht.x86 uncaught   must end in libc++abi's "terminating due to uncaught exception of type std::runtime_error: boom"
 //       ./eht.x86 noexcept   must end in "terminating due to uncaught exception of type int"
+//       ./eht.x86 dispatch   must end in the same std::runtime_error report (SIGABRT, not SIGSEGV: see eh_dead_end_above)
 // M27AOT_EH_TRACE=1 makes the runtime log each frame the exception passes.
 #import <Foundation/Foundation.h>
 #include <cstdio>
@@ -105,6 +106,15 @@ int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc > 1 && !strcmp(argv[1], "uncaught")) {
     middle(2);
+    return 1;
+  }
+  if (argc > 1 && !strcmp(argv[1], "dispatch")) {
+    // libdispatch's client callout ends the search: no handler past it is ever reached
+    try {
+      dispatch_sync_f(dispatch_queue_create("eh", NULL), NULL, [](void *) { middle(2); });
+    } catch (...) {
+      printf("caught past libdispatch\n");
+    }
     return 1;
   }
   if (argc > 1 && !strcmp(argv[1], "noexcept")) {
