@@ -87,11 +87,18 @@ say "== fix2: daemon crashes are logged, not kernel panics"
 n=0; for p in $LD/*.plist; do /usr/bin/grep -q _PanicOnCrash "$p" && /usr/bin/plutil -remove _PanicOnCrash "$p" && n=$((n + 1)); done
 say "removed _PanicOnCrash from $n plists"
 
-say "== fix5/fix68: daemons that crash in QEMU and the crash reporters"
-for j in com.apple.AirPlayXPCHelper com.apple.ReportCrash.Root com.apple.analyticsd com.apple.audioanalyticsd \
-	com.apple.ecosystemanalyticsd com.apple.icloud.searchpartyd com.apple.mobileassetd com.apple.osanalytics.osanalyticshelper \
+say "== fix5/fix68: daemons that crash in QEMU (the crash reporters stay on, as in m27_apply.rs)"
+for j in com.apple.AirPlayXPCHelper com.apple.analyticsd com.apple.audioanalyticsd \
+	com.apple.ecosystemanalyticsd com.apple.icloud.searchpartyd com.apple.mobileassetd \
 	com.apple.security.cryptexd com.apple.watchdogd com.apple.wifianalyticsd; do off $LD/$j.plist; done
-for f in $LA/com.apple.ReportCrash*.plist; do off "$f"; done
+
+# m27_apply.rs system_fixes: what makes the desktop work without hand fixes
+H=$MP/System/Library/Audio/Plug-Ins/HAL/MacAudio.driver
+[ -d "$H" ] && { say "== MacAudio.driver aside (coreaudiod dies with it)"; /bin/rm -rf "$H.disabled-by-anathema"; /bin/mv "$H" "$H.disabled-by-anathema"; }
+say "== no lock screen at auto-login, boot-time fixes (anathema-bootfix)"
+/usr/bin/defaults write $MP/Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked -bool false
+inst $W/anathema-bootfix.sh $MP/usr/local/sbin/anathema-bootfix 755 0:0
+inst $W/com.anathema.bootfix.plist $MP/Library/LaunchDaemons/com.anathema.bootfix.plist 644 0:0
 
 say "== no SMC: PerfPowerServices spins"
 # with no SMC (seen in QEMU; PCs have none either) it loops in PowerlogLiteOperators/libSMC and holds a whole CPU at the desktop;

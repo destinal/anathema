@@ -616,6 +616,74 @@ pub fn headless(t: &mut Tree, adbd: Option<(&Path, &[String])>) -> Result<()> {
     Ok(())
 }
 
+/// What `m27-vm` builds: a QEMU test machine with or without the desktop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VmKind {
+    Headless,
+    Desktop,
+}
+
+/// The part of [`system_fixes`] that has to be done on the running system. launchd runs it at boot and again
+/// whenever loginwindow's preferences change. Every part checks first and does nothing when it is already done.
+pub const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
+
+pub const BOOTFIX_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.bootfix.plist");
+
+/// The crash reporter jobs apply used to turn off (fix5/fix68). They stay on now: with them a crashing daemon
+/// leaves a report in /Library/Logs/DiagnosticReports, and nothing went wrong with them on at 4 CPUs in QEMU.
+pub const VM_CRASH_JOBS: [&str; 3] = [
+    "System/Library/LaunchDaemons/com.apple.ReportCrash.Root.plist",
+    "System/Library/LaunchDaemons/com.apple.osanalytics.osanalyticshelper.plist",
+    "System/Library/LaunchAgents/com.apple.ReportCrash.plist",
+];
+/// coreaudiod only stayed up with this HAL plug-in out of the way (it is for Apple's own audio hardware).
+pub const VM_MACAUDIO: &str = "System/Library/Audio/Plug-Ins/HAL/MacAudio.driver";
+
+/// What every image gets from apply so the desktop works without hand fixes: coreaudiod stays up, auto-login does
+/// not land on the lock screen, and [`BOOTFIX_SH`] runs at boot (Data stand-in volume for Spotlight, the dyld cache
+/// link, no sleep). The crash reporter jobs are simply no longer turned off. No login keychain is shipped:
+/// loginwindow makes one with the account's password at the first login.
+pub fn system_fixes(t: &mut Tree) -> Result<()> {
+    if t.exists(VM_MACAUDIO) {
+        t.say("== MacAudio.driver aside (coreaudiod dies with it)");
+        t.rename(VM_MACAUDIO, &format!("{VM_MACAUDIO}.disabled-by-anathema"))?;
+    }
+    t.say("== no lock screen at auto-login, boot-time fixes (anathema-bootfix)");
+    t.defaults_write("Library/Preferences/com.apple.loginwindow.plist", "autoLoginUserScreenLocked", Value::Bool(false), 0o644)?;
+    t.put("usr/local/sbin/anathema-bootfix", BOOTFIX_SH.as_bytes(), 0o755)?;
+    t.put("Library/LaunchDaemons/com.anathema.bootfix.plist", BOOTFIX_PLIST.as_bytes(), 0o644)
+}
+
+/// `m27-vm`: a QEMU test machine, on a tree m27-apply has been over. Both kinds get the boot marker and nocry-adbd
+/// when given; `Headless` also turns the GUI jobs off and `Desktop` turns them back on (the tree may have been
+/// headless before). It repeats [`system_fixes`] and turns the crash reporter jobs on, for trees an older m27-apply
+/// made. Running it again, or with the other kind, is fine.
+pub fn vm(t: &mut Tree, kind: VmKind, adbd: Option<(&Path, &[String])>) -> Result<()> {
+    const DISABLED: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
+    t.say(format!("== vm: {kind:?}"));
+    t.put("Library/LaunchDaemons/com.anathema.bootmark.plist", BOOTMARK.as_bytes(), 0o644)?;
+    for j in HEADLESS_OFF {
+        if kind == VmKind::Headless || t.exists(DISABLED) {
+            t.defaults_write(DISABLED, j, Value::Bool(kind == VmKind::Headless), 0o644)?;
+        }
+    }
+    if let Some((bin, args)) = adbd {
+        t.say(format!("== vm: nocry-adbd job {:?} (unauthenticated root shell there)", args.join(" ")));
+        t.install(bin, "usr/local/sbin/nocry-adbd", 0o755)?;
+        t.put("Library/LaunchDaemons/com.anathema.nocry-adbd.plist", adbd_plist(args).as_bytes(), 0o644)?;
+    }
+    // a tree an older m27-apply has been over still has them off
+    for f in VM_CRASH_JOBS {
+        let off = format!("{f}.off");
+        if t.exists(&off) && !t.exists(f) {
+            t.rename(&off, f)?;
+            t.say(format!("on {f}"));
+        }
+    }
+    system_fixes(t)?;
+    Ok(())
+}
+
 /// fix273mb, fix273ksa, fix273sa of apply.sh: what keeps the menu bar (apps' menus, clock, Control Center) from drawing.
 pub fn menu_bar(t: &mut Tree) -> Result<()> {
     // With MenuBarQFA on, MenuBarAgent registers with _XRegisterMenuBarAgent and WindowServer drops every app's own
@@ -686,12 +754,11 @@ pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
     t.say("== fix2");
     remove_panic_on_crash(t)?;
     t.say("== fix5/fix68, fix7");
-    for j in ["AirPlayXPCHelper", "ReportCrash.Root", "analyticsd", "audioanalyticsd", "ecosystemanalyticsd", "icloud.searchpartyd", "mobileassetd", "osanalytics.osanalyticshelper", "security.cryptexd", "watchdogd", "wifianalyticsd"] {
+    // the crash reporters (ReportCrash, ReportCrash.Root, osanalyticshelper) used to be in this list: they stay on
+    for j in ["AirPlayXPCHelper", "analyticsd", "audioanalyticsd", "ecosystemanalyticsd", "icloud.searchpartyd", "mobileassetd", "security.cryptexd", "watchdogd", "wifianalyticsd"] {
         t.off(&ld(&format!("com.apple.{j}.plist")))?;
     }
-    for f in glob_dir(t, LA, "com.apple.ReportCrash", ".plist") {
-        t.off(&f)?;
-    }
+    system_fixes(t)?;
     t.say("== no SMC: PerfPowerServices spins");
     // with no SMC (seen in QEMU; PCs have none either) it loops in PowerlogLiteOperators/libSMC and holds a whole CPU at the desktop;
     // KeepAlive would relaunch it, so take it out. Costs the power and energy history in Settings.
@@ -1228,6 +1295,52 @@ mod tests {
         let mut d = crate::apfs_write::DirTree::new(&tmp.0, Some((0, 0)));
         d.load_overrides(&t.meta_json()).unwrap();
         assert_eq!(d.overrides["a"].gid, Some(7));
+    }
+
+    #[test]
+    fn vm_kinds_and_fixes() {
+        let tmp = Tmp::new("vm");
+        let r = tmp.0.join("root");
+        let bin = tmp.0.join("adbd.bin");
+        fs::write(&bin, b"\xcf\xfa\xed\xfe").unwrap();
+        for f in VM_CRASH_JOBS {
+            fs::create_dir_all(r.join(f).parent().unwrap()).unwrap();
+            fs::write(r.join(format!("{f}.off")), b"x").unwrap();
+        }
+        fs::create_dir_all(r.join(VM_MACAUDIO)).unwrap();
+        let mut t = Tree::new(&r);
+        // serial line and tcp together: adb over the VirtIO console and over Ethernet
+        let args = adbd_args("/dev/cu.adb,0.0.0.0:5555", false).unwrap();
+        assert_eq!(args[1..], ["--tty", "/dev/cu.adb", "--tcp", "0.0.0.0:5555"]);
+        let pl = |rel: &str| parse_any(&fs::read(r.join(rel)).unwrap()).unwrap().0;
+        const D: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
+        // a desktop on a fresh tree writes no disabled.plist at all
+        vm(&mut t, VmKind::Desktop, None).unwrap();
+        assert!(!r.join(D).exists());
+        vm(&mut t, VmKind::Headless, Some((&bin, &args))).unwrap();
+        for j in HEADLESS_OFF {
+            assert!(matches!(pl(D).get(j), Some(Value::Bool(true))), "{j}");
+        }
+        // and a desktop on a tree that was headless turns the GUI jobs back on; a second run changes nothing
+        for _ in 0..2 {
+            vm(&mut t, VmKind::Desktop, Some((&bin, &args))).unwrap();
+            for j in HEADLESS_OFF {
+                assert!(matches!(pl(D).get(j), Some(Value::Bool(false))), "{j}");
+            }
+            for f in VM_CRASH_JOBS {
+                assert!(r.join(f).exists() && !r.join(format!("{f}.off")).exists(), "{f}");
+            }
+            assert!(!r.join(VM_MACAUDIO).exists() && r.join(format!("{VM_MACAUDIO}.disabled-by-anathema")).is_dir());
+        }
+        assert!(matches!(pl("Library/Preferences/com.apple.loginwindow.plist").get("autoLoginUserScreenLocked"), Some(Value::Bool(false))));
+        let w = pl("Library/LaunchDaemons/com.anathema.bootfix.plist");
+        assert!(matches!(w.get("RunAtLoad"), Some(Value::Bool(true))));
+        let Some(Value::Array(wp)) = w.get("WatchPaths") else { panic!("no WatchPaths") };
+        assert!(matches!(&wp[0], Value::Str(s) if s == "/Library/Preferences/com.apple.loginwindow.plist"));
+        let sh = fs::read_to_string(r.join("usr/local/sbin/anathema-bootfix")).unwrap();
+        assert!(sh.starts_with("#!/bin/sh\n") && sh.contains("autoLoginUserScreenLocked") && sh.contains("/System/Volumes/Data"));
+        assert_eq!(t.mode_of("usr/local/sbin/anathema-bootfix").unwrap(), 0o755);
+        assert!(pl("Library/LaunchDaemons/com.anathema.nocry-adbd.plist").get("ProgramArguments").is_some());
     }
 
     #[test]
