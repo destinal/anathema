@@ -236,6 +236,19 @@ public:
 
 	WiFiStats stats{};
 
+	/* Scratch buffers that are too big for a kernel stack. They belong to the object (a second card gets its own)
+	 * and each is used in one execution context only, which is why none has a lock:
+	 *  - rxPad and rxEth by the RX path. rxHandle() is called from interrupt() and pollTick() and nowhere else;
+	 *    those are the actions of irq and poller, both event sources of our own work loop wl, and IOKit runs an
+	 *    event source's action with the work loop's gate closed. So one RX pass at a time, in thread context
+	 *    (never the primary interrupt); rxHandle() checks inGate() and drops the pass if that is ever not so.
+	 *  - scanCmd by doScan(), which only the control thread runs (ctlLoop, directly or through doJoin); doScan()
+	 *    checks that. */
+	uint8_t rxPad[kRbSize];               /* an MPDU with the firmware's 2 pad bytes taken out */
+	uint8_t rxEth[2400];                  /* the Ethernet II frame built from a data MPDU */
+	iwl_scan_req_umac_v17 scanCmd;        /* ~1.7 KB */
+	bool rxGateWarned = false, scanThreadWarned = false;
+
 	/* helpers */
 	uint32_t rd(uint32_t r) const { return *(volatile uint32_t *)(regs + r); }
 	void wr(uint32_t r, uint32_t v) { *(volatile uint32_t *)(regs + r) = v; }
@@ -578,6 +591,14 @@ void IwlBackend::rxHandle()
 {
 	if (!rxStatus.va)
 		return;
+	/* the scratch buffers below this (rxPad, rxEth) rely on the gate for exclusion: see their declaration */
+	if (!wl || !wl->inGate()) {
+		if (!rxGateWarned) {
+			rxGateWarned = true;
+			LOG("BUG: RX pass outside the work-loop gate: not run");
+		}
+		return;
+	}
 	__sync_synchronize();
 	uint32_t closed = ((iwl_rb_status *)rxStatus.va)->closed_rb_num & 0xfff;
 	uint32_t n = 0;
@@ -849,13 +870,12 @@ void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 	}
 	if (p[RX_MPDU_MAC_FLAGS2_OFF] & IWL_RX_MPDU_MFLG2_PAD) {
 		/* the firmware put 2 bytes after the MAC header: take them out (header lengths here are 24 or 26) */
-		static uint8_t tmp[4096];
 		uint32_t hl = ((f[0] & 0x0c) == 0x08 && (f[0] & 0x80)) ? 26 : 24;
-		if (mpduLen < hl + 2 || mpduLen > sizeof tmp)
+		if (mpduLen < hl + 2 || mpduLen > sizeof rxPad)
 			return;
-		memcpy(tmp, f, hl);
-		memcpy(tmp + hl, f + hl + 2, mpduLen - hl - 2);
-		f = tmp;
+		memcpy(rxPad, f, hl);
+		memcpy(rxPad + hl, f + hl + 2, mpduLen - hl - 2);
+		f = rxPad;
 		mpduLen -= 2;
 	}
 	switch (f[0] & 0x0c) {
@@ -980,7 +1000,7 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 /* a data frame from the AP: 802.11 header (+ CCMP header) + LLC/SNAP -> Ethernet II */
 void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 {
-	static uint8_t eth[2400];
+	uint8_t *const eth = rxEth;             /* gate-confined, like the rest of the RX path (see rxPad) */
 	uint16_t fc = le16(f);
 	bool qos = f[0] & 0x80;
 	/* QoS data adds the QoS control field, and with the order bit set the HT control field after it */
@@ -1032,7 +1052,7 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 	if (len < hl + 8 || f[hl] != 0xaa || f[hl + 1] != 0xaa || f[hl + 2] != 0x03)
 		return;
 	uint32_t payload = len - hl - 8;
-	if (14 + payload > sizeof eth)
+	if (14 + payload > sizeof rxEth)
 		return;
 	memcpy(eth, f + 4, 6);                                  /* DA = addr1 */
 	memcpy(eth + 6, f + 16, 6);                             /* SA = addr3 */
@@ -1364,7 +1384,15 @@ void IwlBackend::getCapabilities(WiFiCapabilities *c) const
 
 int IwlBackend::doScan(const WiFiScanRequest &q)
 {
-	static iwl_scan_req_umac_v17 s;     /* ~1.7 KB: not on the stack */
+	/* scanCmd has no lock: one scan at a time, built on the control thread only */
+	if (current_thread() != ctlThread) {
+		if (!scanThreadWarned) {
+			scanThreadWarned = true;
+			LOG("BUG: scan started off the control thread: refused");
+		}
+		return kWiFiErrBusy;
+	}
+	iwl_scan_req_umac_v17 &s = scanCmd;
 	uint64_t scanStart = nowMs();
 	bzero(&s, sizeof s);
 	scanUid = (scanUid + 1) & 0xff;
