@@ -26,8 +26,8 @@ The files the backend follows, each tagged `SPDX-License-Identifier: GPL-2.0 OR 
 `pcie/ctxt-info.c`, `pcie/gen1_2/trans.c`, `pcie/gen1_2/trans-gen2.c`, `pcie/gen1_2/rx.c`, `pcie/gen1_2/tx-gen2.c`,
 `iwl-trans.c`, `iwl-io.c`, `iwl-nvm-parse.c`, `fw/dump.c`, `mvm/fw.c`, `mvm/nvm.c`, `mvm/scan.c`,
 `mvm/time-event.c`, `mvm/rs-fw.c`, `mvm/mac-ctxt.c`, `mvm/tx.c` and `mvm/mac80211.c` (iwlmvm's own driver file, not
-the GPL-only mac80211 stack). The GPL-only `mvm/rs.c` was not used. OpenBSD's `iwx(4)` driver (ISC) was compared
-for the firmware set-up order (`iwx_init_hw`, `iwx_send_update_mcc_cmd`); no code was taken from it.
+the GPL-only mac80211 stack). The GPL-only `mvm/rs.c` was not used. OpenBSD's `iwx(4)` driver (ISC) is cited in
+comments for the firmware set-up order (`iwx_init_hw`, `iwx_send_update_mcc_cmd`).
 
 Copyright (C) 2005-2014, 2018-2025 Intel Corporation; (C) 2013-2015 Intel Mobile Communications GmbH;
 (C) 2016-2017 Intel Deutschland GmbH.
