@@ -22,6 +22,13 @@ layouts for the AX200 (22000 family, `cc-a0` firmware) from Linux 7.3.8 `drivers
 files marked `GPL-2.0 OR BSD-3-Clause` were used, under BSD-3-Clause; Intel's notices and the BSD terms are in
 `iwl_api.h`. Nothing GPL-only (mac80211, cfg80211, GPL-only parts of iwlmvm) was used.
 
+The files the backend follows, each tagged `SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause` in Linux 7.3:
+`pcie/ctxt-info.c`, `pcie/gen1_2/trans.c`, `pcie/gen1_2/trans-gen2.c`, `pcie/gen1_2/rx.c`, `pcie/gen1_2/tx-gen2.c`,
+`iwl-trans.c`, `iwl-io.c`, `iwl-nvm-parse.c`, `fw/dump.c`, `mvm/fw.c`, `mvm/nvm.c`, `mvm/scan.c`,
+`mvm/time-event.c`, `mvm/rs-fw.c`, `mvm/mac-ctxt.c`, `mvm/tx.c` and `mvm/mac80211.c` (iwlmvm's own driver file, not
+the GPL-only mac80211 stack). The GPL-only `mvm/rs.c` was not used. OpenBSD's `iwx(4)` driver (ISC) was compared
+for the firmware set-up order (`iwx_init_hw`, `iwx_send_update_mcc_cmd`); no code was taken from it.
+
 Copyright (C) 2005-2014, 2018-2025 Intel Corporation; (C) 2013-2015 Intel Mobile Communications GmbH;
 (C) 2016-2017 Intel Deutschland GmbH.
 
