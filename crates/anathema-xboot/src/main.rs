@@ -1330,7 +1330,8 @@ mod uefi_app {
         // coffee lake build once left out the two platform uuid patches of AMFI_STANDIN_PATCHES). read here, before
         // exit_boot_services, into a fixed array: the patch loop that uses it runs after boot services are gone.
         // default "none": with the entitlement shim in the collection the whole AMFI list boots the coffee lake test machine's
-        // recovery, and without the platform uuid pair opendirectoryd keeps failing its lookups
+        // recovery, and without the platform uuid pair opendirectoryd kept failing its lookups (that pair is gone: the
+        // platform kext's nvram registration now makes and publishes the uuid)
         let skip_text: String = fs
             .read(cstr16!("\\anathema\\xskip"))
             .ok()
@@ -2080,10 +2081,6 @@ mod uefi_app {
                     com1("anathema-xboot: tsc ratio site differs, not patched\n");
                 }
             }
-            // gIOPlatformUUIDAndSerialDone: on intel the platform uuid is only published once the nvram
-            // driver registers, and the security-extension step waits forever for it. until nvram has
-            // runtime services behind it, mark it done so the kernel moves on.
-            *((0x10_536e0u64) as *mut u8) = 1;
             if cp_blob.len() >= 0x100 {
                 install_commpage(&cp_blob);
             }
