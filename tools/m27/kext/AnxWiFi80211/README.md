@@ -24,7 +24,7 @@ Kernel.framework headers (`tools/m27/kext/fetch_kernel_headers.py`):
 
     bash tools/m27/kext/portable/build.sh tools/m27/kext/AnxWiFi80211
     bash tools/m27/kext/portable/build.sh tools/m27/kext/AnathemaWiFi
-    bash tools/m27/kext/AnathemaWiFi/test/run.sh          # host tests: WPA2 4-way handshake, firmware parser
+    bash tools/m27/kext/AnathemaWiFi/test/run.sh          # host tests: WPA2 4-way handshake, CCMP replay counters, firmware parser
 
 On a stick, step 70: `M27_NET=1 M27_WIFI=native` (AnxWiFi80211) or `M27_NET=1 M27_WIFI=intel` (AnathemaWiFi)
 with `M27_KEXT_LINUX=1 tools/m27/r273/pipeline/70-stick-portable.sh`. The native build also checks our vtables slot by slot
