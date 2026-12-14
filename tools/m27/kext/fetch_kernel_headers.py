@@ -197,6 +197,7 @@ def main():
     major = int(re.search(r'MacOSX(\d+)', sdk).group(1))
     if major < MIN_SDK_MAJOR:
         sys.exit(f'{sdk}: this is not a macOS {MIN_SDK_MAJOR} SDK, so its kernel headers are not used (nothing was written)')
+    print(f'SDK chosen: {sdk} (product {pid})', file=sys.stderr)
     files = sdks[sdk]
 
     def resolve(rel, depth=0):
