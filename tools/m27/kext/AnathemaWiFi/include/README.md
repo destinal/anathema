@@ -4,8 +4,9 @@ A *front end* is the macOS-facing driver (the IOService that matched the PCI dev
 stack). A *backend* drives one chip family. The Intel backend (`src/iwl/`) implements this interface for the
 AX200 (iwlwifi `cc-a0` firmware). Two front ends use it:
 
-* `AnathemaWiFi` (this directory): an IOEthernetController. The network to join comes from boot-args
-  (`anxwifi_ssid=...`, `anxwifi_psk=...`) or at run time from `net.anxwifi.*` sysctls. It shows up as a plain
+* `AnathemaWiFi` (this directory): an IOEthernetController, the bring-up and fallback front end. The network to
+  join comes from `net.anxwifi.*` sysctls at run time, or from boot-args (`anxwifi_ssid=...`, `anxwifi_psk=...`;
+  boot-args are plain text readable by every local user, so the password one is opt-in at your own risk). It shows up as a plain
   Ethernet interface (`en1`, or `en0` when it is the only NIC). With `anxwifi_extsup=1` it runs the WPA2
   handshake itself through the external-supplicant calls below. That is a working example of the
   `kJoinExternalSupplicant` flow, verified in a boot (QEMU, emulated AX200); see `eapolTick()` in

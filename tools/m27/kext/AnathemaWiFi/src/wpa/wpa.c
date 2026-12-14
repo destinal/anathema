@@ -82,6 +82,9 @@ void anx_wpa_prf(const uint8_t *key, size_t key_len, const uint8_t *label, size_
 		output += SHA1_DIGEST_LENGTH;
 		len -= SHA1_DIGEST_LENGTH;
 	}
+	/* key material: the HMAC state holds the PMK-derived pads, digest a slice of the PTK */
+	explicit_bzero(&ctx, sizeof ctx);
+	explicit_bzero(digest, sizeof digest);
 }
 
 /* Derive Pairwise Transient Key (PTK) (see 8.5.1.2), SHA1 AKMs only. */
@@ -215,7 +218,8 @@ static int parse_gtk(struct anx_wpa *w, const uint8_t *d, size_t n, const uint8_
 		if (d[0] == 0xdd && d[1] >= 6 + 5 && d[2] == 0x00 && d[3] == 0x0f && d[4] == 0xac && d[5] == 1) {
 			int klen = d[1] - 6;
 
-			if (klen > 32)
+			/* a CCMP group key is 16 bytes (32 for TKIP); anything shorter would be installed padded with zeros */
+			if (klen < 16 || klen > 32)
 				return -1;
 			w->gtk_idx = d[6] & 3;
 			w->gtk_len = klen;

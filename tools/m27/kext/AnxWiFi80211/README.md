@@ -6,12 +6,16 @@ one chip backend, and a stick carries one of them (both match the same card):
 | kext | bundle id | what macOS sees | how a network is chosen |
 |------|-----------|-----------------|-------------------------|
 | `AnxWiFi80211` (this directory) | `net.summyt.anathema.io80211` | a real Wi-Fi interface (IO80211Family): System Settings > Wi-Fi scans, lists networks, joins open and WPA2 networks; airportd runs the WPA2 handshake | the normal macOS UI (System Settings, `networksetup`) |
-| `../AnathemaWiFi` | `net.summyt.anathema.wifi` | a plain Ethernet interface (IOEthernetController); the driver runs WPA2 itself | boot-args `anxwifi_ssid=`, `anxwifi_psk=`, or at run time the `net.anxwifi.*` sysctls (`ssid`, `psk`, `scan`, `power`, `mac`) |
+| `../AnathemaWiFi` | `net.summyt.anathema.wifi` | a plain Ethernet interface (IOEthernetController); the driver runs WPA2 itself | at run time the `net.anxwifi.*` sysctls (`ssid`, `psk`, `scan`, `power`, `mac`; writes need root), or boot-args `anxwifi_ssid=`, `anxwifi_psk=` (plain text, see below) |
 
 `AnxWiFi80211` = the IO80211 front end (here) + the chip backend in `../AnathemaWiFi/src` (compiled from there,
 unchanged). `AnathemaWiFi` = the Ethernet front end + the same backend. The interface between them is
 `../AnathemaWiFi/include/wifi_backend.h` (its README explains the model). AnathemaWiFi continues the stage-1
 driver that was here before (card probe and firmware parser); `src/iwl/fw.c` is that parser.
+
+AnathemaWiFi is the bring-up and fallback driver: it needs nothing from IO80211Family or airportd, so it is the
+first thing to get working on a new card, the way to get online when the native interface doesn't come up, and the
+smallest example of a front end for anyone porting another chip to `wifi_backend.h`.
 
 ## Build and test
 
@@ -41,6 +45,20 @@ exits at start and airportd hangs waiting for it).
 
 Boot-args: `anx80211_backend=mock` runs the native front end on a fake chip (no card needed); `anxwifi_mac=random`
 gives AnathemaWiFi a random station address.
+
+### Boot-args that carry risk (both opt-in)
+
+Nothing below happens unless you set the boot-arg yourself; the driver logs one warning line at boot when either
+is set (never the password).
+
+- **`anxwifi_psk=PASSWORD` (AnathemaWiFi) and `anx80211_testjoin=SSID:PASSWORD` (AnxWiFi80211) put your Wi-Fi
+  password in plain text.** Boot-args are stored as plain text on the stick, and every local user can read them
+  (`sysctl kern.bootargs`). The safer ways: with AnathemaWiFi, give the password after boot with
+  `sudo sysctl -w net.anxwifi.psk=PASSWORD net.anxwifi.ssid=NAME` (it is write-only, and the driver wipes its
+  copy once the join is accepted); with AnxWiFi80211, join from System Settings.
+- **`anxwifi_ctl_anybody=1` (AnathemaWiFi) lets any local user** join and leave networks, power the card off and
+  on, and change its MAC address through `net.anxwifi.*`. Without it those writes need root. It is meant for
+  images where `sudo` can't be used.
 
 ## What was tested, and what was not
 

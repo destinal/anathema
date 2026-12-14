@@ -691,7 +691,9 @@ void AnxWiFiController::testJoin(IOTimerEventSource *)
 	}
 	int r = be->join(p);
 	ALOG("test hook: join \"%.*s\" (%s) -> %d", (int)sl, testJoinArg, colon ? "WPA2-PSK" : "open", r);
-	testJoinArg[0] = 0;
+	/* the backend has its own copy: drop the passphrase from the boot-arg buffer and this frame */
+	bzero(testJoinArg, sizeof testJoinArg);
+	bzero(p.passphrase, sizeof p.passphrase);
 	if (r)
 		return;
 	bzero(joinBssid, 6);
@@ -856,8 +858,13 @@ IOReturn AnxWiFiController::setPOWER(IO80211SkywalkInterface *, apple80211_power
 		radioOn = true;
 		iface->enableDatapath();   /* 04 §3.6 step 4: no-op unless en0 is already up */
 		postDriverAvailable(true);
-		if (PE_parse_boot_argn("anx80211_testjoin", testJoinArg, sizeof testJoinArg - 1))
+		if (PE_parse_boot_argn("anx80211_testjoin", testJoinArg, sizeof testJoinArg - 1)) {
+			if (strchr(testJoinArg, ':'))
+				ALOG("warning: the Wi-Fi password came from the anx80211_testjoin boot-arg, which is stored in plain "
+				     "text on the stick and readable by every local user; join from the Wi-Fi menu or networksetup "
+				     "instead");
 			testTimer->setTimeoutMS(5000);
+		}
 	}
 	iface->post(kEvPowerChanged, nullptr, 0);
 	/* 03 §1.0a: these are dropped silently if airportd's event pipe isn't open yet; say it again shortly */
