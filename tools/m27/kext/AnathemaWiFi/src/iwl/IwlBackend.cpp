@@ -37,6 +37,7 @@
 #include "iwl_api.h"
 #include "fw.h"
 #include "../wpa/wpa.h"
+#include "../wpa/ccmp_replay.h"
 
 extern "C" {
 extern const unsigned char anx_iwl_fw_blob[];
@@ -226,8 +227,12 @@ public:
 	uint16_t deauthReason = 0;
 	volatile uint64_t lastBeaconMs = 0;   /* the last beacon from the AP we are with */
 	uint64_t keyingSince = 0;             /* when the link entered kLinkKeying */
-	uint64_t lastPn[2] = {};    /* replay detection: unicast, group (lastGPn per group key index) */
-	uint64_t lastGPn[4] = {};
+	/* CCMP replay detection: the counters (per TID) of the pairwise key and of each group key index. The RX path
+	 * checks them and a key install resets them, on different threads, so both take pnLock (a spin lock: held for
+	 * a few instructions, with nothing called under it) */
+	IOSimpleLock *pnLock = nullptr;
+	struct anx_ccmp_replay rxPtk = {};
+	struct anx_ccmp_replay rxGtk[4] = {};
 
 	WiFiStats stats{};
 
@@ -370,7 +375,8 @@ bool IwlBackend::attach()
 	cmdLock = IOLockAlloc();
 	evLock = IOLockAlloc();
 	txLock = IOSimpleLockAlloc();
-	if (!cmdLock || !evLock || !txLock)
+	pnLock = IOSimpleLockAlloc();
+	if (!cmdLock || !evLock || !txLock || !pnLock)
 		return false;
 
 	pci->setBusMasterEnable(true);
@@ -446,6 +452,7 @@ IwlBackend::~IwlBackend()
 	if (cmdLock) IOLockFree(cmdLock);
 	if (evLock) IOLockFree(evLock);
 	if (txLock) IOSimpleLockFree(txLock);
+	if (pnLock) IOSimpleLockFree(pnLock);
 }
 
 /* ---- PCIe transport ----------------------------------------------------------------------------------- */
@@ -1004,15 +1011,16 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 			return;
 		}
 		const uint8_t *ch = f + hl;
-		uint64_t pn = (uint64_t)ch[0] | (uint64_t)ch[1] << 8 | (uint64_t)ch[4] << 16 | (uint64_t)ch[5] << 24 |
-		    (uint64_t)ch[6] << 32 | (uint64_t)ch[7] << 40;
-		/* one counter per key: a rekeyed group key starts again from its RSC */
-		uint64_t *last = (f[4] & 1) ? &lastGPn[ch[3] >> 6] : &lastPn[0];
-		if (pn <= *last) {
+		/* per key (a rekeyed group key starts again from its RSC) and, within a key, per TID: PNs of different
+		 * TIDs are not ordered among themselves, so one counter for all of them drops genuine frames */
+		struct anx_ccmp_replay *rc = (f[4] & 1) ? &rxGtk[ch[3] >> 6] : &rxPtk;
+		IOSimpleLockLock(pnLock);
+		int fresh = anx_ccmp_replay_check(rc, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(ch));
+		IOSimpleLockUnlock(pnLock);
+		if (!fresh) {
 			stats.rxDropped++;                      /* replayed */
 			return;
 		}
-		*last = pn;
 		hl += 8;
 	} else if (keysSet) {
 		/* the port is protected: only EAPOL may come in clear */
@@ -1565,11 +1573,14 @@ int IwlBackend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint3
 	memcpy(k.u.add.key, key, len > 32 ? 32 : len);
 	if (rsc)
 		memcpy(&k.u.add.rx_seq, rsc, 6);
+	/* a new key starts its packet numbers again, on every TID: a pairwise key (first, or a rekey) from 0, a
+	 * group key from the RSC the AP gave with it */
+	IOSimpleLockLock(pnLock);
 	if (pairwise)
-		lastPn[0] = 0;      /* a new key starts its packet numbers again (a pairwise rekey) */
+		anx_ccmp_replay_reset(&rxPtk, 0);
 	else
-		lastGPn[idx & 3] = rsc ? ((uint64_t)rsc[0] | (uint64_t)rsc[1] << 8 | (uint64_t)rsc[2] << 16 |
-		    (uint64_t)rsc[3] << 24 | (uint64_t)rsc[4] << 32 | (uint64_t)rsc[5] << 40) : 0;
+		anx_ccmp_replay_reset(&rxGtk[idx & 3], rsc ? anx_ccmp_pn_le(rsc) : 0);
+	IOSimpleLockUnlock(pnLock);
 	int r = sendCmd(WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD), 1, &k, sizeof k);
 	LOG("%s key %u installed in the firmware (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
 	return r;
@@ -1717,8 +1728,11 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	cur.r.ies = nullptr;
 	externalSupplicant = (p.flags & kJoinExternalSupplicant) != 0;
 	keysSet = false;
-	lastPn[0] = lastPn[1] = 0;
-	bzero(lastGPn, sizeof lastGPn);
+	IOSimpleLockLock(pnLock);
+	anx_ccmp_replay_reset(&rxPtk, 0);
+	for (auto &g : rxGtk)
+		anx_ccmp_replay_reset(&g, 0);
+	IOSimpleLockUnlock(pnLock);
 	if (p.security == kWiFiSecWPA2PSK && !externalSupplicant) {
 		memcpy(wpa.spa, mac, 6);
 		if (p.hasPMK) {
