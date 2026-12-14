@@ -27,6 +27,9 @@ python3 "$P/gen_wallpaper_index.py" "$D/Index.plist" >&2
 cp "$P/guest/apply.sh" "$D/apply.sh"
 cp "$P/guest/anathema-bootfix.sh" "$P/guest/com.anathema.bootfix.plist" "$D/"
 stage_bootlog "$D"
+if [ "${M27_BOOTLOG:-0}" = 1 ]; then
+	python3 -IB "$P/bootlog_tools.py" / --aot "$D/aot"
+fi
 if [ -n "${PAYLOAD_STREAM:-}" ]; then
 	# PAYLOAD_STREAM=1: no local copy of the tar (short of disk); it goes straight to the QEMU host, and
 	# payload.tar here is only a marker that 60-target.sh does not copy

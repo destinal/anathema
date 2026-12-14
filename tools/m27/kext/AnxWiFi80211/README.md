@@ -39,7 +39,7 @@ the stick. A kext built directly with `build.sh` looks in `/usr/lib/firmware/iwl
 redistribution in binary form; a built kext or stick that is handed out contains the firmware, so it must carry
 that licence.
 
-**The system disk needs** (all on `dev/netshadow`): the m27aot fix that makes `_os_feature_enabled_impl` return a
+**The system disk needs** (separate pull requests): the m27aot fix that makes `_os_feature_enabled_impl` return a
 bool (without it airportd keeps Wi-Fi off), and the sandbox stand-in with per-process state (without it wifip2pd
 exits at start and airportd hangs waiting for it).
 
