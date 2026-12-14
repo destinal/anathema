@@ -58,7 +58,8 @@ static void aot_key_init(void) { pthread_key_create(&aot_key, aot_free_cpu); }
  * /tmp/m27aot.log is created by whoever crashes first (often root, mode 0644), so the user agents and
  * daemons that crash later cannot append to it. /dev/console is created 0622 (anyone may write), but a
  * sandbox profile or loginwindow taking the console over at login can deny opening it later, so it is
- * opened once from a constructor, before main applies any sandbox, and kept. The descriptor is checked
+ * opened once from a constructor, before main applies any sandbox, and kept (opening it at the first crash
+ * instead would lose the report of every sandboxed daemon, the processes with no stderr). The descriptor is checked
  * before use: a daemon may close every descriptor it did not open, and the number may then name
  * another file. */
 static int aot_cons_fd = -1;
@@ -88,7 +89,7 @@ static void aot_cons_write(const char *b, int n) {
 /* the first fatal runtime diagnostic (unsupported instruction, brk, abort called from lifted code ...),
  * repeated in the console crash summary */
 static char aot_note[320];
-static int aot_in_crash;
+static volatile int aot_in_crash;
 
 /* Crash details are opt-in (boot-arg m27aot_crash_detail=1, or M27AOT_CRASH_DETAIL=1 in a process's environment;
  * read once at start): symbol names, exception and abort text, __crash_info messages, registers and memory, and
@@ -326,7 +327,10 @@ static void aot_crash_console(int sig, siginfo_t *si, const u64 *fr, int nf) {
 static void aot_crash(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_;
     u64 pc = uc->uc_mcontext->__ss.__rip;
-    aot_in_crash = 1;
+    /* SA_RESETHAND resets only the signal being handled: a second fault while reporting (SIGBUS inside a SIGSEGV
+     * report, or another thread crashing at the same time) would enter again and walk the same state. Only the
+     * first report runs; any later one ends the process. */
+    if (__atomic_exchange_n(&aot_in_crash, 1, __ATOMIC_SEQ_CST)) _exit(128 + sig);
     /* with details on, the report calls dladdr and objc: if a lock the crashed code held makes it hang, die anyway */
     alarm(10);
     /* backtrace() from the handler loses the faulting frame: name it and walk its rbp chain */
@@ -575,6 +579,14 @@ __attribute__((constructor)) static void aot_install_crash(void) {
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = aot_crash;
     sa.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;
+    /* a crash signal sent while a report is being written waits for it to finish (aot_crash's guard then ends the
+     * process); a fault inside the handler is still fatal, as a blocked synchronous fault always is */
+    sigemptyset(&sa.sa_mask);
+    sigaddset(&sa.sa_mask, SIGSEGV);
+    sigaddset(&sa.sa_mask, SIGBUS);
+    sigaddset(&sa.sa_mask, SIGILL);
+    sigaddset(&sa.sa_mask, SIGTRAP);
+    sigaddset(&sa.sa_mask, SIGABRT);
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);
