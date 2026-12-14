@@ -25,9 +25,18 @@
 # Settings: SMP (4), MEM (6G), CPU (Haswell-noTSX,stepping=3), ADB_PORT (6555; adb's emulator scan takes 5555-5585),
 #   NET=1 (QEMU user networking on an e1000e, HOSTFWD=tcp:127.0.0.1:H-:G forwards a port), RUN ($DEBDIR/$NAME-headless),
 #   WAIT (300 s for adb to answer), BRIDGE (the bridge script), OVMF_CODE / OVMF_VARS (as for debian/vm.sh).
+# VIRTIO=1: modern VirtIO all round instead of the above: the console as a modern device, the target on
+#   virtio-blk-pci, a virtio-net-pci on QEMU user networking and a virtio-sound-pci (AUDIODEV, default none; e.g.
+#   pipewire). It needs a QEMU with PCI capabilities linked in ascending order, which stock QEMU does not do (the
+#   first reason above): tools/qemu/ax200/build.sh builds one, pass it as QEMU=. The guest's adb tcp port 5555 (an
+#   image of 92-vm-images.sh listens there) is forwarded to 127.0.0.1:$ADB_TCP_PORT (ADB_PORT + 1): adb over
+#   Ethernet next to adb over the console.
+# DESKTOP=1: a window (DISPLAY_MODE, default gtk) with a USB keyboard and tablet, for an image with the GUI on.
+# ALLOW_OTHER_VMS=1: start although another QEMU runs (your own machine, not a shared test box).
 set -euo pipefail
 . "$(dirname "$0")/config.sh"
 RUN=${RUN:-$DEBDIR/$NAME-headless}; ADB_PORT=${ADB_PORT:-6555}; ADB=127.0.0.1:$ADB_PORT
+ADB_TCP_PORT=${ADB_TCP_PORT:-$((ADB_PORT + 1))}
 BRIDGE=${BRIDGE:-$M27T/adbd/adb-serial-bridge.py}
 STICK=$DEBDIR/$NAME.stick.img; TARGET=$DEBDIR/$NAME.target.qcow2
 
@@ -62,7 +71,9 @@ start() {
 	[ -f "$BRIDGE" ] || die "no bridge at $BRIDGE (BRIDGE=path/to/adb-serial-bridge.py)"
 	alive qemu && die "already running (91-headless-vm.sh stop)"
 	# one VM at a time on a shared machine; any path (a self-built qemu too)
-	if pgrep -f '^(\S*/)?qemu-system-x86_64 ' >/dev/null; then pgrep -af '^(\S*/)?qemu-system-x86_64 ' | cut -c1-120; die "another VM is running"; fi
+	if [ "${ALLOW_OTHER_VMS:-0}" != 1 ] && pgrep -f '^(\S*/)?qemu-system-x86_64 ' >/dev/null; then
+		pgrep -af '^(\S*/)?qemu-system-x86_64 ' | cut -c1-120; die "another VM is running (ALLOW_OTHER_VMS=1 on a machine of your own)"
+	fi
 	if ss -ltn 2>/dev/null | grep -q "127.0.0.1:$ADB_PORT "; then die "127.0.0.1:$ADB_PORT is taken (ADB_PORT=...)"; fi
 	OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}; OVMF_VARS=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
 	[ -f "$OVMF_CODE" ] || { OVMF_CODE=/usr/share/edk2/x64/OVMF_CODE.4m.fd; OVMF_VARS=/usr/share/edk2/x64/OVMF_VARS.4m.fd; }
@@ -71,6 +82,17 @@ start() {
 	cp "$OVMF_VARS" "$RUN/vars.fd"
 	NETARGS=(-nic none)
 	[ "${NET:-0}" = 1 ] && NETARGS=(-netdev "user,id=n0${HOSTFWD:+,hostfwd=$HOSTFWD}" -device e1000e,netdev=n0)
+	EXTRA=()
+	if [ "${VIRTIO:-0}" = 1 ]; then
+		if ss -ltn 2>/dev/null | grep -q "127.0.0.1:$ADB_TCP_PORT "; then die "127.0.0.1:$ADB_TCP_PORT is taken (ADB_TCP_PORT=...)"; fi
+		VSER_OPTS=${VSER_OPTS-}; TARGET_DEV=${TARGET_DEV:-virtio-blk-pci}
+		NETARGS=(-nic none -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$ADB_TCP_PORT-:5555${HOSTFWD:+,hostfwd=$HOSTFWD}" -device virtio-net-pci,netdev=n0)
+		EXTRA+=(-audiodev "${AUDIODEV:-none},id=a0" -device virtio-sound-pci,audiodev=a0)
+	fi
+	if [ "${DESKTOP:-0}" = 1 ]; then
+		DISPLAY_MODE=${DISPLAY_MODE:-gtk}
+		EXTRA+=(-device usb-kbd,bus=xhci.0,port=3 -device usb-tablet,bus=xhci.0,port=4)
+	fi
 	# shellcheck disable=SC2086  # QEMU_EXTRA is a list of arguments
 	"${QEMU:-qemu-system-x86_64}" -name "m27headless-$NAME" -machine q35,accel=kvm,sata=off -cpu "${CPU:-Haswell-noTSX,stepping=3}" \
 		-m "${MEM:-6G}" -smp "${SMP:-4}" -vga std -display "${DISPLAY_MODE:-none}" -daemonize -pidfile "$RUN/qemu.pid" \
@@ -82,7 +104,7 @@ start() {
 		-device qemu-xhci,id=xhci \
 		-drive "file=$STICK,format=raw,if=none,id=stick,snapshot=on" -device usb-storage,bus=xhci.0,port=1,drive=stick,bootindex=0 \
 		-drive "file=$TARGET,format=qcow2,if=none,id=target,snapshot=${SNAPSHOT:-on}" -device "${TARGET_DEV:-nvme,serial=m27headless},drive=target" \
-		"${NETARGS[@]}" ${QEMU_EXTRA:-} 2> "$RUN/qemu.err" || { cat "$RUN/qemu.err" >&2; die "QEMU did not start"; }
+		"${NETARGS[@]}" "${EXTRA[@]}" ${QEMU_EXTRA:-} 2> "$RUN/qemu.err" || { cat "$RUN/qemu.err" >&2; die "QEMU did not start"; }
 	T0=$(date +%s)
 	setsid nohup python3 -I "$BRIDGE" -p "$ADB_PORT" --qmp "unix:$RUN/qmp-bridge.sock" --probe-silent 5 \
 		"unix:$RUN/adb.sock" > "$RUN/bridge.log" 2>&1 < /dev/null &
@@ -100,6 +122,7 @@ start() {
 		sleep 2
 	done
 	log "up in $(( $(date +%s) - T0 )) s: adb -s $ADB shell"
+	[ "${VIRTIO:-0}" != 1 ] || log "adb over Ethernet, once the guest has its address: adb connect 127.0.0.1:$ADB_TCP_PORT"
 }
 
 case "${1:-}" in
