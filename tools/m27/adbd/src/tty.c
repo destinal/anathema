@@ -34,6 +34,16 @@
 #include <string.h>
 #include <termios.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <sys/ioctl.h>
+#include <sys/sysctl.h>
+/* IOKit/serial/ioss.h, which a cross compiler does not have: any speed, where the driver takes
+ * it.  It is forgotten at the next tcsetattr(), so it comes after it. */
+#ifndef IOSSIOSPEED
+#define IOSSIOSPEED _IOW('T', 2, speed_t)
+#endif
+#endif
 
 #define MAX_TTYS 4
 #define ANNOUNCE_SECONDS 2 /* between two unasked CNXN while no host has answered */
@@ -50,6 +60,11 @@ static struct tty {
 static int ntty;
 
 static const struct { long baud; speed_t speed; } speeds[] = {
+#ifdef __APPLE__
+    /* a speed_t is the number itself here, and termios.h names none above 230400 */
+    { 4000000, 4000000 }, { 3000000, 3000000 }, { 2000000, 2000000 }, { 1500000, 1500000 },
+    { 1000000, 1000000 }, { 921600, 921600 }, { 460800, 460800 },
+#endif
 #ifdef B4000000
     { 4000000, B4000000 },
 #endif
@@ -84,6 +99,77 @@ static const char *base_name(const char *path)
     return s ? s + 1 : path;
 }
 
+#ifdef __APPLE__
+/* The kernel's console must not get a second user.  Here that is /dev/console itself.  What
+ * Linux can tell and Darwin cannot: which device the kernel's own serial output is.  With
+ * serial= in the boot arguments the kernel writes to the first legacy UART (COM1) directly,
+ * past every driver, and nothing maps that to a name in /dev; that case is logged once and the
+ * choice of the line left to whoever starts the daemon. */
+static int is_console(const char *dev)
+{
+    static int warned;
+    char real[PATH_MAX], args[1024];
+    size_t len = sizeof(args) - 1;
+    const char *p;
+
+    if (!strcmp(realpath(dev, real) ? real : dev, "/dev/console"))
+        return 1;
+    if (!warned && sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0) {
+        args[len < sizeof(args) ? len : sizeof(args) - 1] = 0;
+        p = strstr(args, "serial=");
+        if (p && (p == args || p[-1] == ' ') && strtol(p + 7, NULL, 0) != 0) {
+            logmsg(LOG_ERR, "tty: the kernel has a serial console (boot argument %.16s, the first UART); "
+                            "%s must be another port, which is not checked here", p, dev);
+            warned = 1;
+        }
+    }
+    return 0;
+}
+
+/* has process `pid` the file `real` open? */
+static int has_open(pid_t pid, const char *real)
+{
+    static struct proc_fdinfo fds[1024];
+    int n = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, (int)sizeof(fds));
+
+    for (int i = 0; i < n / (int)sizeof(fds[0]); i++) {
+        struct vnode_fdinfowithpath v;
+        if (fds[i].proc_fdtype != PROX_FDTYPE_VNODE)
+            continue;
+        if (proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &v, (int)sizeof(v)) == (int)sizeof(v) &&
+            !strcmp(v.pvip.vip_path, real))
+            return 1;
+    }
+    return 0;
+}
+
+/* As on Linux (below): another process that has the line open, the daemon's parent apart.  Asked
+ * of libproc, which answers for every process only to root; otherwise a getty of another user
+ * goes unseen.  A line has two names here, /dev/cu.X and /dev/tty.X, and both are looked for. */
+static pid_t other_user(const char *dev)
+{
+    static pid_t pids[4096];
+    char real[PATH_MAX], twin[PATH_MAX] = "";
+    int n;
+
+    if (!realpath(dev, real))
+        return 0;
+    if (!strncmp(real, "/dev/cu.", 8))
+        snprintf(twin, sizeof(twin), "/dev/tty.%s", real + 8);
+    else if (!strncmp(real, "/dev/tty.", 9))
+        snprintf(twin, sizeof(twin), "/dev/cu.%s", real + 9);
+    n = proc_listallpids(pids, (int)sizeof(pids));
+    for (int i = 0; i < n && i < (int)(sizeof(pids) / sizeof(pids[0])); i++) {
+        pid_t pid = pids[i];
+        if (pid <= 0 || pid == getpid() || pid == getppid())
+            continue;
+        if (has_open(pid, real) || (twin[0] && has_open(pid, twin)))
+            return pid;
+    }
+    return 0;
+}
+
+#else
 /* is `name` (ttyS2) in a list of words like "tty0 ttyS2", or the X of a "console=X,115200"? */
 static int names_console(const char *text, const char *name, int cmdline)
 {
@@ -170,6 +256,8 @@ static pid_t other_user(const char *dev)
     return found;
 }
 
+#endif /* __APPLE__ */
+
 /* "DEV[,BAUD|max][,checksum]".  -1: not understood; -2: the line is the kernel's console. */
 int tty_add(const char *spec)
 {
@@ -217,6 +305,18 @@ int tty_wanted(void)
 static int set_speed(int fd, struct termios *tio, speed_t speed)
 {
     struct termios got;
+#ifdef __APPLE__
+    /* above what termios.h names, tcsetattr() answers EINVAL with most drivers: the line is set
+     * up at a speed it takes and the wanted one given by IOSSIOSPEED.  tcgetattr() need not show
+     * it afterwards, so the ioctl's answer is all there is to go by. */
+    if (speed > B230400) {
+        cfsetispeed(tio, B230400);
+        cfsetospeed(tio, B230400);
+        if (tcsetattr(fd, TCSANOW, tio) < 0)
+            return -1;
+        return ioctl(fd, IOSSIOSPEED, &speed) < 0 ? -1 : 0;
+    }
+#endif
     cfsetispeed(tio, speed);
     cfsetospeed(tio, speed);
     if (tcsetattr(fd, TCSANOW, tio) < 0 || tcgetattr(fd, &got) < 0)

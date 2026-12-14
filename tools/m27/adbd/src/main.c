@@ -24,7 +24,8 @@
 
 #define DEFAULT_FFS "/dev/usb-ffs/adb"
 
-struct config cfg = { .shell = "/bin/sh", .term = "xterm", .verbose = LOG_INFO };
+static const char default_shell[] = "/bin/sh";
+struct config cfg = { .shell = default_shell, .term = "xterm", .verbose = LOG_INFO };
 
 static struct conn *conns;
 static int sig_pipe[2] = { -1, -1 };
@@ -75,7 +76,11 @@ static void usage(FILE *f)
         "the user it runs as.  For recovery and development; never on a network you do not trust.\n"
         "\n"
         "usage: nocry-adbd [options]     at least one of --usb, --tcp, --listen-file and --tty\n"
+#ifdef ADBD_HAVE_USB
         "  --usb[=DIR]        serve USB through the FunctionFS mounted at DIR (" DEFAULT_FFS ")\n"
+#else
+        "  --usb[=DIR]        not available in this build (the USB transport is Linux's FunctionFS)\n"
+#endif
         "  --tcp ADDR:PORT    listen there, e.g. 127.0.0.1:5554, 0.0.0.0:5555, [::1]:5555;\n"
         "                     may be given several times.  Nothing listens unless asked.\n"
         "  --listen-file FILE more addresses to listen on, one ADDR:PORT a line, read at the start\n"
@@ -169,10 +174,18 @@ static int parse_args(int argc, char **argv)
     while ((o = getopt_long(argc, argv, "vqh", opts, NULL)) != -1) {
         switch (o) {
         case O_USB:
+#ifndef ADBD_HAVE_USB
+            fprintf(stderr, "nocry-adbd: --usb: not available in this build: the USB transport is Linux's FunctionFS\n");
+            return 2;
+#endif
             usb_use_dir(optarg ? optarg : DEFAULT_FFS);
             transports++;
             break;
         case O_USB_FDS:
+#ifndef ADBD_HAVE_USB
+            fprintf(stderr, "nocry-adbd: --usb-fds: not available in this build: the USB transport is Linux's FunctionFS\n");
+            return 2;
+#endif
             if (usb_use_fds(optarg) < 0) {
                 fprintf(stderr, "nocry-adbd: --usb-fds %s: three descriptor numbers are wanted\n", optarg);
                 return 2;
@@ -273,10 +286,23 @@ int main(int argc, char **argv)
     r = parse_args(argc, argv);
     if (r)
         return r;
+#ifdef __APPLE__
+    /* A half-built system may lack /bin/sh while it has another shell.  Only the default is
+     * replaced: what --shell names is taken as given. */
+    if (cfg.shell == default_shell && access(cfg.shell, X_OK) < 0) {
+        static const char *const others[] = { "/bin/zsh", "/bin/bash", "/bin/dash" };
+        for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++)
+            if (access(others[i], X_OK) == 0) {
+                fprintf(stderr, "nocry-adbd: %s cannot be run, using %s\n", cfg.shell, others[i]);
+                cfg.shell = others[i];
+                break;
+            }
+    }
+#endif
 
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
-        if (rl.rlim_cur > 4096) {
-            rl.rlim_cur = 4096;
+        if (rl.rlim_cur > ADBD_MAX_FDS) {
+            rl.rlim_cur = ADBD_MAX_FDS;
             setrlimit(RLIMIT_NOFILE, &rl);
         }
         max_fd = (int)rl.rlim_cur;
