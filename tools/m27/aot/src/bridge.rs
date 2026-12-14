@@ -542,6 +542,13 @@ pub fn classify(name: &str) -> Kind {
     if let Ok(i) = TAKES_VA_LIST.binary_search_by(|e| e.0.cmp(b)) {
         return Kind::TakesVaList(TAKES_VA_LIST[i].1);
     }
+    // the SDK's other va_list takers (gen_variadics.py); only one in a register can be rewritten in place
+    if let Ok(i) = crate::variadic_db::C_TAKES_VA_LIST.binary_search_by(|e| e.0.cmp(b)) {
+        let k = crate::variadic_db::C_TAKES_VA_LIST[i].1 as usize;
+        if k < 8 {
+            return Kind::TakesVaList(k);
+        }
+    }
     if let Ok(i) = crate::swiftpk_db::SWIFT_PK.binary_search_by(|e| e.0.cmp(b)) {
         return Kind::SwiftPk(crate::swiftpk_db::SWIFT_PK[i].1);
     }
@@ -928,6 +935,7 @@ mod va_tests {
     #[test]
     fn sorted() {
         assert!(TAKES_VA_LIST.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(crate::variadic_db::C_TAKES_VA_LIST.windows(2).all(|w| w[0].0 < w[1].0));
         assert!(crate::variadic_db::C_VARIADIC.windows(2).all(|w| w[0].0 < w[1].0));
     }
     #[test]
@@ -943,6 +951,11 @@ mod va_tests {
         assert!(matches!(classify("_sysmon_request_add_attributes"), Kind::VaInt(1)));
         // va_list consumers named with a leading underscore (launchd: __simple_vsnprintf(buf, n, fmt, ap))
         assert!(matches!(classify("__simple_vsnprintf"), Kind::TakesVaList(3)));
+        // from the SDK headers: dscl passes its own va_list to DirectoryService
+        assert!(matches!(classify("_dsBuildListFromStringsAllocV"), Kind::TakesVaList(3)));
+        assert!(matches!(classify("_xpc_string_create_with_format_and_arguments"), Kind::TakesVaList(1)));
+        // a va_list on the stack (vAEBuildAppleEvent's 11th argument) is not rewritten
+        assert!(!matches!(classify("_vAEBuildAppleEvent"), Kind::TakesVaList(_)));
         assert!(matches!(classify("__simple_vesprintf"), Kind::TakesVaList(3)));
         assert!(matches!(classify("__simple_vsprintf"), Kind::TakesVaList(2)));
         assert!(matches!(classify("__simple_vdprintf"), Kind::TakesVaList(2)));
