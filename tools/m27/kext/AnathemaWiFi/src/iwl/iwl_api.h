@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause */
+/* SPDX-License-Identifier: BSD-3-Clause */
 /*
  * Copyright (C) 2005-2014, 2018-2025 Intel Corporation
  * Copyright (C) 2013-2015 Intel Mobile Communications GmbH
@@ -6,9 +6,11 @@
  *
  * Anathema: register offsets, command ids and firmware structure layouts for the 22000-family (AX200, "cc-a0")
  * PCIe transport and the iwlwifi-cc-a0-77 firmware API, collected from Linux 7.3.8
- * drivers/net/wireless/intel/iwlwifi: iwl-csr.h, iwl-fh.h, iwl-prph.h, pcie/iwl-context-info.h, fw/api/{alive,
- * binding,cmdhdr,commands,config,datapath,mac,nvm-reg,phy-ctxt,rx,scan,sta,time-event,tx,txq}.h. Those files are
- * dual licensed GPL-2.0 OR BSD-3-Clause; Anathema uses them under BSD-3-Clause:
+ * drivers/net/wireless/intel/iwlwifi: iwl-csr.h, iwl-fh.h, iwl-prph.h, pcie/iwl-context-info.h, the pcie
+ * internal.h (the TFD layout) and fw/api/{alive,binding,cmdhdr,coex,commands,config,datapath,filter,mac,nvm-reg,
+ * phy-ctxt,power,rs,rx,scan,sta,system,time-event,tx,txq}.h, as the section comments below say. Those files
+ * carry "SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause" in Linux. Anathema elects BSD-3-Clause, which is what
+ * the SPDX line of this file names; this file is not offered under the GPL:
  *
  * Redistribution and use in source and binary forms, with or without modification, are permitted provided that
  * the following conditions are met:
