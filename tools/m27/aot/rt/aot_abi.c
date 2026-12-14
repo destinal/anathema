@@ -487,7 +487,12 @@ static void call_typed(cpu_t *c, u64 target, u64 stret_target, const asig *s) {
     f.r12 = c->x[21];
     f.r13 = c->x[20];
     f.r14 = c->x[22];
+    f.erec = c->erec;
     aot_xcall(&f);
+    if (__builtin_expect(f.exc != 0, 0)) {
+        c->exc = f.exc;
+        return;
+    }
     if (s->ret.kind == K_VOID) return;
     if (!mem) {
         u8 cls[2];
@@ -595,7 +600,12 @@ static void call_va(cpu_t *c, u64 target, u32 fixed, const char *kinds, int n) {
     f.stack = stk;
     f.target = target;
     f.rax = (u64)fp;
+    f.erec = c->erec;
     aot_xcall(&f);
+    if (__builtin_expect(f.exc != 0, 0)) {
+        c->exc = f.exc;
+        return;
+    }
     c->x[0] = f.orax;
     c->x[1] = f.ordx;
     c->v[0] = f.oxmm[0];
@@ -977,14 +987,22 @@ void aot_enter_typed_c(eframe *f) {
     c->x[22] = f->r14;
     c->sp = sp;
     c->x[30] = 0;
+    erec er = {c->erec, (u64)f->rsp - 8, save, save_v, save_sp};
+    c->erec = &er;
     te->fn(c, (u32)te->entry);
+    c->erec = er.prev;
+    /* an exception that no lifted frame took goes on in the x86 caller: aot_enter_typed resumes it */
+    f->exc = c->exc;
+    c->exc = 0;
     memset(f->oxmm, 0, sizeof f->oxmm);
     f->orax = c->x[0];
     f->ordx = c->x[1];
     f->or12 = c->x[21];
     f->or13 = c->x[20];
     f->or14 = c->x[22];
-    if (mem) {
+    if (f->exc) {
+        /* nothing was returned */
+    } else if (mem) {
         u8 fk;
         if (hfa(&s->ret, &fk)) arm_get_ret(c, &s->ret, (u8 *)sret, 0); /* HFA > 16 bytes: v0..v3 on arm, memory on x86 */
         f->orax = sret;

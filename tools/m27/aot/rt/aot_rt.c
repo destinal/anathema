@@ -52,7 +52,10 @@ static void aot_free_cpu(void *p) {
     free(c);
 }
 
-static void aot_key_init(void) { pthread_key_create(&aot_key, aot_free_cpu); }
+static void aot_key_init(void) {
+    pthread_key_create(&aot_key, aot_free_cpu);
+    aot_eh_init();
+}
 
 /* The serial console is the one place a crash report is always seen: launchd jobs have no stderr, and
  * /tmp/m27aot.log is created by whoever crashes first (often root, mode 0644), so the user agents and
@@ -653,8 +656,14 @@ void aot_enter_c(eframe *f) {
     c->sp = sp;
     c->x[30] = 0;
     c->depth++;
+    erec er = {c->erec, (u64)f->rsp - 8, save, save_v, save_sp};
+    c->erec = &er;
     f->fn(c, (u32)f->entry);
+    c->erec = er.prev;
     c->depth--;
+    /* an exception that no lifted frame took goes on in the x86 caller: aot_enter resumes it */
+    f->exc = c->exc;
+    c->exc = 0;
     f->orax = c->x[0];
     f->ordx = c->x[1];
     f->orcx = c->x[2];
@@ -879,7 +888,12 @@ static void xcall_words(cpu_t *c, u64 target, u64 *st, u64 n) {
     f.target = target;
     for (int i = 0; i < 8; i++)
         f.xmm[i] = c->v[i];
+    f.erec = c->erec;
     aot_xcall(&f);
+    if (__builtin_expect(f.exc != 0, 0)) {
+        c->exc = f.exc; /* the callee threw: nothing was returned, and x21 must stay as it is */
+        return;
+    }
     c->x[0] = f.orax;
     c->x[1] = f.ordx;
     c->x[2] = f.orcx;

@@ -384,6 +384,8 @@ impl<'a> Lifter<'a> {
     fn live_addrs(&self, u: &Unit) -> std::collections::HashSet<u64> {
         let ins_at = |x: &u64| self.p.insns.get(x);
         let mut work: Vec<u64> = u.entries.clone();
+        // landing pads are reached from the checks after calls (eh_check)
+        work.extend(u.labels.iter().copied().filter(|a| self.p.eh.pads.contains(a)));
         let unresolved = u.addrs.iter().any(|x| matches!(ins_at(x), Some((_, Insn::Br { .. }))) && !self.p.resolved.contains_key(x));
         if unresolved {
             let pads: Vec<u64> =
@@ -460,7 +462,7 @@ impl<'a> Lifter<'a> {
         // Never sret: operator new/delete, the TLV resolver, strlen (Finder false positives where x8
         // was set for some other consumer).
         let n = name.as_str();
-        if ["__Zdl", "__Zda", "__Znw", "__Zna"].iter().any(|p| n.starts_with(p)) || n == "__tlv_bootstrap" || n == "_strlen" {
+        if ["__Zdl", "__Zda", "__Znw", "__Zna"].iter().any(|p| n.starts_with(p)) || n == "__tlv_bootstrap" || n == "_strlen" || n == "__Unwind_Resume" {
             return false;
         }
         let cxx = n.starts_with("__Z");
@@ -540,8 +542,29 @@ impl<'a> Lifter<'a> {
     }
 
     fn import_call(&mut self, i: usize) -> String {
+        // The end of a cleanup: the exception goes on to the next frame. Lifted frames unwind by returning
+        // (rt/aot_eh.c), so park it again; the check after the call that got here does the rest.
+        if self.m.imports[i].name == "__Unwind_Resume" {
+            return "c->exc = c->x[0];".into();
+        }
         self.used_imports.insert(i);
         format!("B_{i}(c);")
+    }
+
+    /// What follows every call. An exception that reached lifted code is parked in c->exc, and the frames
+    /// between it and its handler return one by one: the runtime either finds a landing pad for this call
+    /// site (x0/x1 hold the exception and the selector, c->exc is clear again) or pops the arm frame.
+    fn eh_check(&self, u: usize, pc: u64) -> String {
+        let s = self.p.eh.site(pc);
+        let key = s.key.wrapping_sub(self.m.base);
+        match s.pad {
+            Some(lp) if self.p.unit_of.get(&lp) == Some(&u) => {
+                format!(" if (EXC) {{ if (aot_eh_unwind(c, 0x{key:x})) goto L_{lp:x}; return; }}")
+            }
+            // bit 0: this site has nothing to land on. For a range with one unwind rule the key is the
+            // range start, so the compiler can share the block between the calls of a function.
+            _ => format!(" if (EXC) {{ aot_eh_unwind(c, 0x{key:x} | 1); return; }}"),
+        }
     }
 
     pub fn lift_insn(&mut self, u: usize, pc: u64, word: u32, ins: &Insn) -> String {
@@ -883,7 +906,7 @@ impl<'a> Lifter<'a> {
                     Some(i) if self.sret_call(u, pc, i) => SRET_SHIFT,
                     _ => "",
                 };
-                format!("{shift}c->x[30] = {}; {}", self.img(pc + 4), self.call_to(t, pc))
+                format!("{shift}c->x[30] = {}; {}{}", self.img(pc + 4), self.call_to(t, pc), self.eh_check(u, pc))
             }
             Bcond { cond: cc, off } => {
                 let t = (pc as i64 + off) as u64;
@@ -920,7 +943,7 @@ impl<'a> Lifter<'a> {
                     _ if self.sret_indirect(u, pc) => format!("aot_icall_sret(c, t);"),
                     _ => format!("aot_icall(c, t);"),
                 };
-                format!("u64 t = {}; c->x[30] = {}; {}{call}{}", x(rn), self.img(pc + 4), self.fsave(), self.fload())
+                format!("u64 t = {}; c->x[30] = {}; {}{call}{}{}", x(rn), self.img(pc + 4), self.fsave(), self.fload(), self.eh_check(u, pc))
             }
             Ret { .. } => format!("{}return;", self.fsave()),
             Eret => self.unsup(pc, word, "eret"),
@@ -1735,6 +1758,7 @@ mod commpage_tests {
             resolved: Default::default(),
             tiny: vec![],
             data: vec![],
+            eh: Default::default(),
         }
     }
     fn at(words: &[u32], labels: &[u64], k: usize) -> Option<String> {
