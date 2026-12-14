@@ -151,7 +151,10 @@ const CSIGS: &[(&str, &str)] = &[
     // Private SPI that gen_csig_db.py cannot see (no SDK header). Each one checked in 27.3's x86_64 cache:
     // the token is read from 0x10(%rbp), the only stack argument. Without these, mds crashed in
     // TCCAccessCheckAuditToken (objc_msgSend on a token word taken for the options dictionary).
-    ("TCCAccessCheckAuditToken", "C^vK^v"), ("TCCAccessPreflightWithAuditToken", "i^vK"),
+    // TCCAccessPreflightWithAuditToken(service, token, options): callers pass all three (NetAuthSysAgent, syspolicyd and
+    // bluetoothd set x2 = NULL); 27.3's bodies read only the first two (arm64e: x0, x1; x86_64: rdi, 16(%rbp), and
+    // x2/rsi are overwritten unread), so the third is passed through as declared and ignored
+    ("TCCAccessCheckAuditToken", "C^vK^v"), ("TCCAccessPreflightWithAuditToken", "i^vK^v"),
     ("TCCAccessResetForBundleIdWithAuditToken", "C^v^vK"),
     ("TCCCreateDesignatedRequirementIdentityFromAuditTokenForService", "^vK^v^v^v"),
     ("tcc_credential_create_for_process_with_audit_token", "^vK"),
@@ -824,6 +827,7 @@ mod csig_db_tests {
             ("sandbox_check_message_filter_integer", "^v^viI")] {
             assert_eq!(super::csig(n), Some(format!("i{tok}{rest}")), "{n}");
         }
+        assert_eq!(super::csig("TCCAccessPreflightWithAuditToken"), Some(format!("i^v{tok}^v")));
     }
     #[test]
     fn mach_vm_map() {
