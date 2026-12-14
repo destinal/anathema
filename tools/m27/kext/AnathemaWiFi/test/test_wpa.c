@@ -116,6 +116,36 @@ int main(void)
 		ev = anx_wpa_input(&w, pkt, 139, reply, &rlen);
 		printf("%s replayed message 3 ignored\n", ev == ANX_WPA_EV_IGNORED ? "ok  " : "FAIL");
 		if (ev != ANX_WPA_EV_IGNORED) fails++;
+		/* group key handshake message 1 with a GTK KDE of klen bytes (replay counter rc): a 16-byte key is
+		 * installed, a short one is refused and leaves the installed key alone */
+		for (int round = 0; round < 2; round++) {
+			int klen = round ? 5 : 16;
+			uint8_t kd[32] = {0xdd, (uint8_t)(6 + klen), 0x00, 0x0f, 0xac, 1, 2, 0}, wrapped[40], d[20], ng[16];
+			aes_key_wrap_ctx c;
+			HMAC_SHA1_CTX h;
+			for (int i = 0; i < 16; i++) ng[i] = (uint8_t)(0x30 + i + round);
+			memcpy(kd + 8, ng, klen);
+			kd[8 + klen] = 0xdd;                    /* padding */
+			size_t kn = (8 + klen + 1 + 7) & ~7u;
+			aes_key_wrap_set_key(&c, ptk + 16, 16);
+			aes_key_wrap(&c, kd, kn / 8, wrapped);
+			memset(pkt, 0, sizeof pkt);
+			pkt[0] = 2; pkt[1] = 3; pkt[2] = 0; pkt[3] = (uint8_t)(95 + kn + 8); pkt[4] = 2; pkt[5] = 0x13; pkt[6] = 0x82;
+			pkt[8] = 16; pkt[16] = (uint8_t)(3 + round); pkt[98] = (uint8_t)(kn + 8); memcpy(pkt + 99, wrapped, kn + 8);
+			HMAC_SHA1_Init(&h, ptk, 16); HMAC_SHA1_Update(&h, pkt, 99 + kn + 8); HMAC_SHA1_Final(d, &h);
+			memcpy(pkt + 81, d, 16);
+			uint8_t before[32];
+			memcpy(before, w.gtk, sizeof before);
+			ev = anx_wpa_input(&w, pkt, 99 + kn + 8, reply, &rlen);
+			if (!round) {
+				ok = ev == (ANX_WPA_EV_SEND | ANX_WPA_EV_INSTALL_GTK) && !memcmp(w.gtk, ng, 16) && w.gtk_idx == 2;
+				printf("%s group rekey with a 16-byte GTK installed (ev 0x%x)\n", ok ? "ok  " : "FAIL", ev);
+			} else {
+				ok = ev == ANX_WPA_EV_IGNORED && !memcmp(w.gtk, before, sizeof before) && w.gtk_len == 16;
+				printf("%s group rekey with a 5-byte GTK refused (ev 0x%x)\n", ok ? "ok  " : "FAIL", ev);
+			}
+			if (!ok) fails++;
+		}
 	}
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;

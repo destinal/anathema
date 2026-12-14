@@ -230,6 +230,10 @@ bool AnathemaWiFi::start(IOService *provider)
 			if (PE_parse_boot_argn("anxwifi_psk", psk, sizeof psk - 1) && psk[0]) {
 				joinParams.security = kWiFiSecWPA2PSK;
 				strlcpy(joinParams.passphrase, psk, sizeof joinParams.passphrase);
+				/* the person chose this; say what it costs, never what it is */
+				LOG("warning: the Wi-Fi password came from the anxwifi_psk boot-arg, which is stored in plain text "
+				    "on the stick and readable by every local user (sysctl kern.bootargs); "
+				    "sudo sysctl -w net.anxwifi.psk=... after boot does not leave it there");
 			} else {
 				joinParams.security = kWiFiSecOpen;
 			}
@@ -242,6 +246,7 @@ bool AnathemaWiFi::start(IOService *provider)
 		} else {
 			LOG("no anxwifi_ssid boot-arg: not joining any network");
 		}
+		bzero(psk, sizeof psk);
 	}
 
 	media = OSDictionary::withCapacity(1);
@@ -280,7 +285,8 @@ bool AnathemaWiFi::start(IOService *provider)
 		if (!PE_parse_boot_argn("anxwifi_ctl_anybody", &anybody, sizeof anybody))
 			anybody = 0;
 		if (anybody)
-			LOG("net.anxwifi.* writable by any user (anxwifi_ctl_anybody boot-arg)");
+			LOG("warning: anxwifi_ctl_anybody boot-arg: any local user can join and leave networks, power the card "
+			    "and change its MAC through net.anxwifi.*");
 		anx_sysctl_register(haveJoin ? (const char *)joinParams.ssid : nullptr, anybody);
 		sysctlUp = true;
 	}
