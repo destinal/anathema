@@ -50,7 +50,13 @@ static const char sentinel[] __attribute__((section(".text"), aligned(1))) = "an
  * "did my sandbox take effect?" is no. this table remembers who entered one through sandbox_init (calls 0 and 1):
  * 8-byte keys pid << 40 | low 40 bits of the unique id, which the kernel never reuses, so a recycled pid misses and
  * an exec (same proc, same unique id) keeps it, as the real sandbox does. it lives in the zeroed sandbox reserve,
- * after the sysctl nodes and before the Quarantine conf (conf+0x1800) */
+ * after the sysctl nodes and before the Quarantine conf (conf+0x1800).
+ * two ways the answer differs from a real sandbox:
+ *  - "sandboxed" is only a record that sandbox_init was called: no profile is applied and every operation is still
+ *    allowed, so a process that reads "sandboxed" is not confined (the same holds for every process; only the
+ *    answer changed)
+ *  - a fork child has a new unique id and is not recorded, so it reads as unsandboxed, where the real sandbox
+ *    carries the parent's profile across fork; a child that checks itself and exits on "no" would stop here */
 #define SBX_TAB 0xc00
 #define SBX_SLOTS 384
 #define UID_MASK ((1ul << 40) - 1)
@@ -115,8 +121,8 @@ static int sbx_syscall(void *p, int call, u64 arg)
 	u64 a[7], one = 1;
 	if (call == 4)
 		return 22;
-	/* call 6 passes only 0x18 bytes, but they sit in libsandbox's stack frame, so the rest of the copy is readable */
-	if ((call != 2 && call != 5 && call != 6) || ((int (*)(u64, void *, u64))COPYIN)(arg, a, sizeof a))
+	/* calls 2 and 5 pass 0x38 bytes, call 6 only 0x18: copy in no more than was passed */
+	if ((call != 2 && call != 5 && call != 6) || ((int (*)(u64, void *, u64))COPYIN)(arg, a, call == 6 ? 0x18 : sizeof a))
 		return 0;
 	/* sharingd issues itself an extension for its mds cache, consumes it and gives up when the token is empty or the
 	 * handle 0. call 5 (sandbox_extension_issue_*) gets a token in its buffer at +0x20 (the sentinel string serves);
