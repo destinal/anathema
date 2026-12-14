@@ -751,7 +751,8 @@ void IwlBackend::handlePacket(const uint8_t *pkt, uint32_t len)
 	switch (WIDE_ID(group, cmd)) {
 	case WIDE_ID(LEGACY_GROUP, UCODE_ALIVE_NTFY):
 		if (plen >= 2 && le16(p) == IWL_ALIVE_STATUS_OK) {
-			LOG("firmware ALIVE (status 0x%04x, lmac %u.%u, umac %u.%u)", le16(p), le32(p + 4), le32(p + 8),
+			LOG("firmware ALIVE (status 0x%04x, lmac %u.%u, umac %u.%u)", le16(p), plen >= 12 ? le32(p + 4) : 0,
+			    plen >= 12 ? le32(p + 8) : 0,
 			    plen >= 108 ? le32(p + 4 + 2 * 48) : 0, plen >= 108 ? le32(p + 8 + 2 * 48) : 0);
 			/* iwl_alive_ntf v4+: status, flags, lmac_data[2] (48 bytes each: versions, timestamp, then
 			 * dbg_ptrs whose first word is error_event_table_ptr), umac_data (versions, error_info_addr) */
@@ -830,7 +831,9 @@ void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 	uint8_t chan = p[RX_MPDU_CHANNEL_OFF];
 	const uint8_t *f = p + IWL_RX_DESC_SIZE_V1;
 	uint32_t avail = len - IWL_RX_DESC_SIZE_V1;
-	if (mpduLen > avail || mpduLen < 10)
+	/* every frame handled below starts with a 24-byte header (management, data); shorter ones are control frames
+	 * or junk, and the data path reads addr2 and the header before its own length checks */
+	if (mpduLen > avail || mpduLen < 24)
 		return;
 	if ((status & (IWL_RX_MPDU_STATUS_CRC_OK | IWL_RX_MPDU_STATUS_OVERRUN_OK)) !=
 	    (IWL_RX_MPDU_STATUS_CRC_OK | IWL_RX_MPDU_STATUS_OVERRUN_OK)) {
@@ -972,7 +975,18 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 {
 	static uint8_t eth[2400];
 	uint16_t fc = le16(f);
-	uint32_t hl = (f[0] & 0x80) ? 26 : 24;
+	bool qos = f[0] & 0x80;
+	/* QoS data adds the QoS control field, and with the order bit set the HT control field after it */
+	uint32_t hl = qos ? ((fc & 0x8000) ? 30 : 26) : 24;
+	if (len < hl)
+		return;
+	/* neither fragments nor A-MSDUs are reassembled or split here (no HT is negotiated, so a conforming AP sends
+	 * neither): drop them instead of reading one as a single MSDU, the mix-up the 2021 fragmentation and
+	 * aggregation attacks rely on */
+	if ((fc & 0x0400) || (le16(f + 22) & 0x000f) || (qos && (f[24] & 0x80))) {
+		stats.rxDropped++;
+		return;
+	}
 	/* FromDS only, and only while associated. The AP sends message 1 of the 4-way handshake right after its
 	 * association response (the model: 20 ms), while we may still be telling the firmware about the
 	 * association (MAC context, station, TLC), so EAPOL is taken from then on. */

@@ -130,7 +130,10 @@ fi
 # into $WORK/fw (hashes checked), and the licence is copied next to the stick (Intel requires it with the firmware).
 #   native: AnxWiFi80211, a real macOS Wi-Fi interface (IO80211Family), so System Settings scans and joins
 #   intel (or 1): AnathemaWiFi, the same chip code behind a plain Ethernet interface; the network comes from boot-args
-#           (anxwifi_ssid=, anxwifi_psk=) or the net.anxwifi.* sysctls
+#           (anxwifi_ssid=, anxwifi_psk=) or the net.anxwifi.* sysctls. Boot-args are plain text on the stick and
+#           readable by every local user, so anxwifi_psk exposes the Wi-Fi password (sudo sysctl -w net.anxwifi.psk=...
+#           after boot does not); anxwifi_ctl_anybody=1 lets any local user join, leave, power and re-MAC the card.
+#           It is the bring-up and fallback driver.
 case ${M27_WIFI:-0} in
   0|"") ;;
   native|intel|1)

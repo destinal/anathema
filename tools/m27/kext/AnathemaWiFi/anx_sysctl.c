@@ -6,8 +6,10 @@
  *     sudo sysctl -w net.anxwifi.psk=PASS net.anxwifi.ssid=NAME     join (psk "-" for an open network)
  *     sudo sysctl -w net.anxwifi.ssid=-            leave the network and stop rejoining
  *     sudo sysctl -w net.anxwifi.power=0|1         power the card off (firmware stopped) or on (and rejoin)
- * Writes need root, unless the boot-arg anxwifi_ctl_anybody=1 lets any local user write (a test aid for images
- * where sudo cannot be used; it relaxes a permission check, so it is off by default). The passphrase is write-only.
+ * Writes need root, unless the boot-arg anxwifi_ctl_anybody=1 lets any local user write (for images where sudo
+ * cannot be used; it relaxes a permission check, so it is off by default, and the driver logs a warning when it is
+ * on). The passphrase is write-only (a read says only whether one is set), applies to the next join, and is wiped
+ * here once that join is accepted.
  * The oids carry CTLFLAG_ANYBODY so the handlers, not sysctl, make that decision.
  * This file is C because the sysctl declaration macros are; the controller is reached through the anx_ctl_* hooks.
  *
@@ -101,6 +103,8 @@ static int anx_sysctl_ssid(struct sysctl_oid *oidp, void *arg1, int arg2, struct
 		const char *psk = (anx_psk[0] && strcmp(anx_psk, "-") != 0) ? anx_psk : "";
 		if (anx_ctl_join(tmp, psk) != 0)
 			return EBUSY;
+		/* the controller keeps its own copy for rejoining */
+		bzero(anx_psk, sizeof anx_psk);
 		memcpy(anx_ssid, tmp, sizeof anx_ssid);
 	}
 	return SYSCTL_OUT(req, anx_ssid, strlen(anx_ssid) + 1);
