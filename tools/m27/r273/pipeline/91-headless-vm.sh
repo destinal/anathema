@@ -37,6 +37,11 @@
 #   the guest sees your files as uid 501, gid 20 (staff); xattrs are kept as user.macos.<name> on the host (Linux
 #   allows no other names, and none on symlinks, which cp then warns about). Guest RAM becomes a shared memfd,
 #   which vhost-user needs. vhost-user-fs-pci is a modern device, so this needs the same QEMU as VIRTIO=1.
+# VSOCK=1: a vhost-vsock-pci (Apple's AppleVirtIOSocket, in AppleVirtIO) with guest CID VSOCK_CID (default
+#   ADB_PORT; a CID has to be unique on the host): AF_VSOCK sockets between host and guest with no network, the
+#   host as CID 2. Needs /dev/vhost-vsock, and the guest's net.vsock.recvspace at 256 KiB (anathema-bootfix does
+#   it): with 512, a host-to-guest stream from a Linux socket with the default buffer stops at 256 KiB. A modern
+#   device, so the same QEMU as VIRTIO=1.
 # DESKTOP=1: a window (DISPLAY_MODE, default gtk) with a USB keyboard and tablet, for an image with the GUI on.
 # ALLOW_OTHER_VMS=1: start although another QEMU runs (your own machine, not a shared test box).
 set -euo pipefail
@@ -129,6 +134,10 @@ start() {
 		EXTRA+=(-object "memory-backend-memfd,id=mem,size=${MEM:-6G},share=on" -machine memory-backend=mem
 			-chardev "socket,id=vfs,path=$RUN/virtiofs.sock" -device "vhost-user-fs-pci,chardev=vfs,tag=${SHARE_TAG:-host}")
 	fi
+	if [ "${VSOCK:-0}" = 1 ]; then
+		[ -w /dev/vhost-vsock ] || die "no write access to /dev/vhost-vsock (modprobe vhost_vsock)"
+		EXTRA+=(-device "vhost-vsock-pci,guest-cid=${VSOCK_CID:-$ADB_PORT}")
+	fi
 	# shellcheck disable=SC2086  # QEMU_EXTRA is a list of arguments
 	"${QEMU:-qemu-system-x86_64}" -name "m27headless-$NAME" -machine q35,accel=kvm,sata=off -cpu "${CPU:-Haswell-noTSX,stepping=3}" \
 		-m "${MEM:-6G}" -smp "${SMP:-4}" -vga std -display "${DISPLAY_MODE:-none}" -daemonize -pidfile "$RUN/qemu.pid" \
@@ -165,6 +174,7 @@ start() {
 			log "$SHARE is at $SHARE_AT in the guest"
 		else log "mount_virtiofs failed (virtiofsd: $RUN/virtiofsd.log)"; fi
 	fi
+	[ "${VSOCK:-0}" != 1 ] || log "vsock: the guest is CID ${VSOCK_CID:-$ADB_PORT}, the host CID 2"
 	[ "${VIRTIO:-0}" != 1 ] || log "adb over Ethernet, once the guest has its address: adb connect 127.0.0.1:$ADB_TCP_PORT"
 }
 

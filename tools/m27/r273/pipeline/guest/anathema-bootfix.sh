@@ -15,6 +15,12 @@ P=/Library/Preferences/com.apple.loginwindow
 # 2. No display, disk or system sleep: sleep and wake are not supported yet, and the idle lock starts from them.
 pmset -a displaysleep 0 disksleep 0 sleep 0 >/dev/null 2>&1
 
+# 2b. vsock receive space 256 KiB instead of 512. xnu sends a receiver's credit update only once it has read to
+#     within one packet (64 KiB) of the space it advertised, while a Linux host sends no more than its own socket
+#     buffer, 256 KiB by default: with 512 a host-to-guest stream stopped at 256 KiB for good. Sockets made earlier
+#     in the boot keep 512.
+sysctl -w net.vsock.recvspace=262144 >/dev/null 2>&1
+
 # 3. dyld looks for the x86_64 shared cache where a real 27 keeps it and prints "open() failed due to 2" at every
 #    program start before it falls back to /System/Library/dyld.
 L=/System/Cryptexes/Rosetta/System/Library
