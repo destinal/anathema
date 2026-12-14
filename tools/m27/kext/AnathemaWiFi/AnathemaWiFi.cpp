@@ -301,6 +301,8 @@ bool AnathemaWiFi::start(IOService *provider)
 	return true;
 
 fail:
+	/* IOKit calls no stop() after a failed start(), so run ours: each of its steps looks at what exists (it is
+	 * reached only after the base start, which is all its last step needs) */
 	stop(provider);
 	return false;
 }
