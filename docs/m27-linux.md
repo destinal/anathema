@@ -224,21 +224,22 @@ Opt-in, for test machines. Set `M27_HEADLESS=1` for both `70-stick-portable.sh` 
 - the target gets `anathema-media m27-headless`: `com.apple.WindowServer` and `com.apple.loginwindow` are disabled in
   launchd's `disabled.plist` (nothing is removed; `launchctl enable system/LABEL` brings them back), and a job prints
   `anathema-booted: Ns after kernel start, root rw yes, ttys: ...` on the serial console once launchd runs jobs;
-- the stick also links IOSerialFamily and Apple16X50Serial (a PCI 16550: QEMU `-device pci-serial`, or a PCI
-  serial card), through an override (`gen_serial_override.py`) that sets `OSBundleRequired` so the kernel matches it
-  at boot and raises the driver's 2 KiB queues to 32 KiB. In QEMU it appears as `/dev/cu.pci-serial<PCI slot>`,
-  e.g. `/dev/cu.pci-serial5`; pin the slot with `-device pci-serial,addr=N` if the name has to stay put;
-- with `ADBD=<nocry-adbd binary>` and `ADBD_ON` (comma-separated: serial lines `/dev/cu.X`, one of which may be a
-  glob such as `/dev/cu.pci-serial*`, and addresses `ADDR:PORT`), the target runs nocry-adbd from launchd
+- the stick also links IOSerialFamily and AppleVirtIO, whose console driver publishes a VirtIO console port as
+  `/dev/cu.<port name>`: QEMU's `-device virtio-serial-pci,disable-modern=on,vectors=0` with
+  `-device virtconsole,chardev=...,name=adb` is `/dev/cu.adb`. Only that form of the device works on 27.3 (the
+  modern one hangs the driver's start and MSI-X panics on open; `91-headless-vm.sh` says why). Measured with adb
+  push and pull of 200 MB: about 29 MB/s into the guest and 19 MB/s out. A VM only: a PC has no VirtIO hardware;
+- with `ADBD=<nocry-adbd binary>` and `ADBD_ON` (comma-separated: lines `/dev/cu.X`, one of which may be a
+  glob such as `/dev/cu.usbserial*`, and addresses `ADDR:PORT`), the target runs nocry-adbd from launchd
   (KeepAlive). **That is a root shell without authentication** for whoever reaches the line or port: use it only
   on a test machine, and with tcp bind it to an address nobody else reaches (QEMU user networking with a `hostfwd`
   on 127.0.0.1).
 
-The recipe for a VM you adb into over serial, whatever its network does:
+The recipe for a VM you adb into over a VirtIO console, whatever its network does:
 
 ```
 M27_HEADLESS=1 ./70-stick-portable.sh
-M27_HEADLESS=1 ADBD=$WORK/adbd/nocry-adbd ADBD_ON='/dev/cu.pci-serial*' ./81-install-host.sh && ./82-disk-host.sh
+M27_HEADLESS=1 ADBD=$WORK/adbd/nocry-adbd ADBD_ON=/dev/cu.adb ./81-install-host.sh && ./82-disk-host.sh
 ./91-headless-vm.sh start      # returns once adb answers (about a minute)
 adb -s 127.0.0.1:6555 shell
 ./91-headless-vm.sh stop

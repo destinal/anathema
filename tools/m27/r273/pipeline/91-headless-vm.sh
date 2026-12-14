@@ -1,5 +1,5 @@
 #!/bin/bash
-# Step 91 (opt-in, Linux host): the headless VM, reached with adb over a serial line, so it answers whatever the
+# Step 91 (opt-in, Linux host): the headless VM, reached with adb over a VirtIO console, so it answers whatever the
 # network does (by default the VM has no network at all).
 #   91-headless-vm.sh start    boot $DEBDIR/$NAME.stick.img + $DEBDIR/$NAME.target.qcow2 in the background (the
 #                              target is snapshot=on: every start is a fresh boot) and return once adb answers
@@ -7,13 +7,20 @@
 #   91-headless-vm.sh status
 # Then: adb -s 127.0.0.1:$ADB_PORT shell (push, pull, ... as usual).
 #
-# The images come from the usual steps with M27_HEADLESS=1: 70-stick-portable.sh (the serial kexts) and
-# 81-install-host.sh + 82-disk-host.sh with ADBD=<nocry-adbd, from tools/m27/adbd/build.sh> ADBD_ON='/dev/cu.pci-serial*'
-# (the guest's launchd keeps nocry-adbd on the first PCI serial port).
+# The images come from the usual steps with M27_HEADLESS=1: 70-stick-portable.sh (IOSerialFamily and AppleVirtIO) and
+# 81-install-host.sh + 82-disk-host.sh with ADBD=<nocry-adbd, from tools/m27/adbd/build.sh> ADBD_ON=/dev/cu.adb
+# (the guest's launchd keeps nocry-adbd on that line).
 # QEMU: q35 with its SATA controller off and the target on NVMe (Apple's AHCI driver waits ~45 s on q35's empty
-# ports); QEMU's pci-serial, a PCI 16550 that is /dev/cu.pci-serial<slot> in the guest, on $RUN/adb.sock; COM1, the
-# kernel's console, into $RUN/serial.log. On the host, tools/m27/adbd/adb-serial-bridge.py holds $RUN/adb.sock and
-# serves it on 127.0.0.1:$ADB_PORT; it follows guest resets (QMP) and picks up a daemon still in a session.
+# ports); a virtio-serial-pci with one virtconsole port named adb, which Apple's AppleVirtIOConsole publishes as
+# /dev/cu.adb, on $RUN/adb.sock (about 29 MB/s in and 19 MB/s out with adb push and pull); COM1, the kernel's
+# console, into $RUN/serial.log. On the host, tools/m27/adbd/adb-serial-bridge.py holds $RUN/adb.sock and serves it
+# on 127.0.0.1:$ADB_PORT; it follows guest resets (QMP) and picks up a daemon still in a session.
+# The VirtIO device is the legacy one without MSI-X (disable-modern=on, vectors=0), for two reasons seen on 27.3:
+#   - a modern device's vendor capabilities are linked from the highest offset down, and AppleVirtIOPCITransport's
+#     walk over them (IOPCIDevice::extendedFindPCICapability, whose cache answers "the next one above" while its
+#     fallback follows the list) then goes round between two of them for ever: the transport never starts;
+#   - with MSI-X, AppleVirtIOConsole reads the legacy device configuration four bytes too early, takes 0 as the
+#     number of ports, allocates none, and the kernel panics in AppleVirtIORingBuffer::reset when the line is opened.
 # NO AUTHENTICATION: whoever reaches 127.0.0.1:$ADB_PORT or $RUN/adb.sock is root in the guest.
 # Settings: SMP (4), MEM (6G), CPU (Haswell-noTSX,stepping=3), ADB_PORT (6555; adb's emulator scan takes 5555-5585),
 #   NET=1 (QEMU user networking on an e1000e, HOSTFWD=tcp:127.0.0.1:H-:G forwards a port), RUN ($DEBDIR/$NAME-headless),
@@ -68,7 +75,8 @@ start() {
 		-m "${MEM:-6G}" -smp "${SMP:-4}" -vga std -display none -daemonize -pidfile "$RUN/qemu.pid" \
 		-qmp "unix:$RUN/qmp.sock,server=on,wait=off" -qmp "unix:$RUN/qmp-bridge.sock,server=on,wait=off" \
 		-serial "file:$RUN/serial.log" \
-		-chardev "socket,id=adb,path=$RUN/adb.sock,server=on,wait=off" -device pci-serial,chardev=adb \
+		-device virtio-serial-pci,id=vser,disable-modern=on,disable-legacy=off,vectors=0 \
+		-chardev "socket,id=adb,path=$RUN/adb.sock,server=on,wait=off" -device virtconsole,bus=vser.0,chardev=adb,name=adb \
 		-drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" -drive "if=pflash,format=raw,file=$RUN/vars.fd" \
 		-device qemu-xhci,id=xhci \
 		-drive "file=$STICK,format=raw,if=none,id=stick,snapshot=on" -device usb-storage,bus=xhci.0,port=1,drive=stick,bootindex=0 \

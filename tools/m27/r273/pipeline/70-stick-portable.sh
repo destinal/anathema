@@ -231,14 +231,13 @@ case ${M27_WIFI:-} in
 esac
 
 # ---- 4. kext collection (+ the IONDRV timing patch)
-# M27_HEADLESS=1 (opt-in, the target needs m27-headless too, see 81-install-host.sh): a serial line for a daemon next
-# to the kernel console on COM1: Apple16X50Serial (27.3 KDK, PCI class 0x0700 16550, QEMU -device pci-serial)
-# (AppleVirtIO's console never attaches on x86 here; the 16550 one needs gen_serial_override.py to match at boot)
-HL_ROOTS=; HL_OVR=
+# M27_HEADLESS=1 (opt-in, the target needs m27-headless too, see 81-install-host.sh): a line for a daemon next to
+# the kernel console on COM1: AppleVirtIO's console (27.3 KDK; QEMU's virtio-serial-pci with a virtconsole port,
+# /dev/cu.<the port's name> in the guest), which needs IOSerialFamily. The device has to be the legacy one without
+# MSI-X, see 91-headless-vm.sh.
+HL_ROOTS=
 if [ "${M27_HEADLESS:-0}" = 1 ]; then
-  python3 -I "$P/gen_serial_override.py" "$S/ext_ovr/Apple16X50Serial.kext" "$KDK273/Extensions/Apple16X50Serial.kext" >/dev/null
-  HL_ROOTS="com.apple.iokit.IOSerialFamily com.apple.driver.Apple16X50Serial"
-  HL_OVR="--override com.apple.driver.Apple16X50Serial=$S/ext_ovr/Apple16X50Serial.kext"
+  HL_ROOTS="com.apple.iokit.IOSerialFamily com.apple.driver.AppleVirtIO"
 fi
 log "kcbuild (a few minutes)"
 O=$S/ext_ovr
@@ -247,7 +246,7 @@ python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
   --override com.apple.iokit.CoreAnalyticsFamily="$O/CoreAnalyticsFamily.kext" \
   --override com.apple.iokit.IOHIDFamily="$O/IOHIDFamily.kext" --override com.apple.iokit.IOGraphicsFamily="$O/IOGraphicsFamily.kext" \
   --override com.apple.iokit.IOAcceleratorFamily2="$O/IOAcceleratorFamily2.kext" --override com.apple.AppleGPUWrangler="$O/AppleGPUWrangler.kext" \
-  --override com.apple.AppleGraphicsDeviceControl="$O/AppleGraphicsDeviceControl.kext" --override com.apple.driver.AppleAHCIPort="$O/AppleAHCIPort.kext"  $NET_OVR $HL_OVR \
+  --override com.apple.AppleGraphicsDeviceControl="$O/AppleGraphicsDeviceControl.kext" --override com.apple.driver.AppleAHCIPort="$O/AppleAHCIPort.kext"  $NET_OVR \
   --strip com.apple.security.AppleImage4:AppleSecurityExtension --strip com.apple.kext.CoreTrust:AppleSecurityExtension \
   --drop-personality com.apple.iokit.IOUSBHostFamily:AppleUSBHostResourcesTypeC --drop-personality com.apple.iokit.IOUSBHostFamily:AppleUSBHostResourcesTypeCBPC \
   --drop-personality com.apple.driver.AppleBusPowerController:AppleBusPowerController \

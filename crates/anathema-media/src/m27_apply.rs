@@ -558,8 +558,8 @@ pub const HEADLESS_OFF: &[&str] = &[
 pub const BOOTMARK: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.anathema.bootmark</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/bin/sh</string>\n\t\t<string>-c</string>\n\t\t<string>b=$(/usr/sbin/sysctl -n kern.boottime | /usr/bin/sed 's/^{ sec = \\([0-9]*\\).*/\\1/'); n=$(/bin/date +%s); w=no; /usr/bin/touch /private/var/db/.anathema-rw 2&gt;/dev/null &amp;&amp; w=yes; echo \"anathema-booted: $((n-b))s after kernel start, root rw ${w}, ttys: $(/bin/ls /dev/cu.* 2&gt;/dev/null | /usr/bin/tr '\\n' ' ')\" &gt; /dev/console</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n</dict>\n</plist>\n";
 
 /// How nocry-adbd is reached, as `ProgramArguments`: a comma-separated list of serial lines (`/dev/cu.X`, its
-/// `--tty`) and addresses (`ADDR:PORT`, its `--tcp`). One serial line may be a glob (`/dev/cu.pci-serial*`): the job
-/// then serves the first device that matches, whatever PCI slot the port is in. Every endpoint is an unauthenticated
+/// `--tty`) and addresses (`ADDR:PORT`, its `--tcp`). One serial line may be a glob (`/dev/cu.usbserial*`): the job
+/// then serves the first device that matches, whatever the port's suffix is. Every endpoint is an unauthenticated
 /// root shell for whoever reaches it.
 pub fn adbd_args(on: &str, verbose: bool) -> Result<Vec<String>> {
     const BIN: &str = "/usr/local/sbin/nocry-adbd";
@@ -1239,9 +1239,9 @@ mod tests {
         let args = adbd_args("/dev/cu.serial1", true).unwrap();
         assert_eq!(args[1..], ["--tty", "/dev/cu.serial1", "-v", "-v"]);
         assert_eq!(adbd_args("127.0.0.1:5555", false).unwrap()[1..], ["--tcp", "127.0.0.1:5555"]);
-        let g = adbd_args("/dev/cu.pci-serial*,0.0.0.0:5555", false).unwrap();
+        let g = adbd_args("/dev/cu.usbserial*,0.0.0.0:5555", false).unwrap();
         assert_eq!(g[..2], ["/bin/sh", "-c"]);
-        assert_eq!(g[2], "for d in /dev/cu.pci-serial*; do [ -e \"$d\" ] && exec /usr/local/sbin/nocry-adbd --tty \"$d\" --tcp 0.0.0.0:5555; done; sleep 10");
+        assert_eq!(g[2], "for d in /dev/cu.usbserial*; do [ -e \"$d\" ] && exec /usr/local/sbin/nocry-adbd --tty \"$d\" --tcp 0.0.0.0:5555; done; sleep 10");
         assert!(adbd_plist(&g).contains("&amp;&amp; exec"));
         assert!(adbd_args("/dev/a*,/dev/b*", false).is_err());
         assert!(adbd_args("cu.serial1", false).is_err());
