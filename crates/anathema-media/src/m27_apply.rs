@@ -650,8 +650,9 @@ pub fn system_fixes(t: &mut Tree) -> Result<()> {
     }
     t.say("== no lock screen at auto-login, boot-time fixes (anathema-bootfix)");
     t.defaults_write("Library/Preferences/com.apple.loginwindow.plist", "autoLoginUserScreenLocked", Value::Bool(false), 0o644)?;
-    t.put("usr/local/sbin/anathema-bootfix", BOOTFIX_SH.as_bytes(), 0o755)?;
-    t.put("Library/LaunchDaemons/com.anathema.bootfix.plist", BOOTFIX_PLIST.as_bytes(), 0o644)
+    // a Windows checkout of this repository may hold both files with CRLF line ends, and /bin/sh would not run that
+    t.put("usr/local/sbin/anathema-bootfix", BOOTFIX_SH.replace("\r\n", "\n").as_bytes(), 0o755)?;
+    t.put("Library/LaunchDaemons/com.anathema.bootfix.plist", BOOTFIX_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)
 }
 
 /// `m27-vm`: a QEMU test machine, on a tree m27-apply has been over. Both kinds get the boot marker and nocry-adbd
@@ -1339,6 +1340,7 @@ mod tests {
         assert!(matches!(&wp[0], Value::Str(s) if s == "/Library/Preferences/com.apple.loginwindow.plist"));
         let sh = fs::read_to_string(r.join("usr/local/sbin/anathema-bootfix")).unwrap();
         assert!(sh.starts_with("#!/bin/sh\n") && sh.contains("autoLoginUserScreenLocked") && sh.contains("/System/Volumes/Data"));
+        assert!(!sh.contains('\r'));
         assert_eq!(t.mode_of("usr/local/sbin/anathema-bootfix").unwrap(), 0o755);
         assert!(pl("Library/LaunchDaemons/com.anathema.nocry-adbd.plist").get("ProgramArguments").is_some());
     }
