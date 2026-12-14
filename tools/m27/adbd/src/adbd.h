@@ -9,6 +9,8 @@
 #include <sys/stat.h>
 #include <poll.h>
 
+#include "compat.h"
+
 #define ADBD_VERSION "0.2.0"
 
 /* ---- the transport protocol (protocol.txt) ---- */

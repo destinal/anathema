@@ -8,6 +8,8 @@
 #define _GNU_SOURCE
 #include "adbd.h"
 
+#ifdef ADBD_HAVE_USB
+
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -559,3 +561,24 @@ void usb_shutdown(void)
     stop_pump(&usb.pump_out);
     stop_pump(&usb.pump_in);
 }
+
+#else /* !ADBD_HAVE_USB: FunctionFS is Linux's; main.c refuses --usb, and the rest does nothing */
+
+void usb_use_dir(const char *dir) { (void)dir; }
+int usb_use_fds(const char *spec) { (void)spec; return -1; }
+int usb_wanted(void) { return 0; }
+int usb_pending(void) { return 0; }
+void usb_tick(void) {}
+void usb_prepare(struct pollset *ps) { (void)ps; }
+void usb_dispatch(struct pollset *ps) { (void)ps; }
+void usb_conn_gone(struct conn *c) { (void)c; }
+void usb_child_reaped(pid_t pid) { (void)pid; }
+void usb_shutdown(void) {}
+size_t usb_descriptors(uint8_t *out, size_t cap, int with_super_speed, int legacy_v1)
+{
+    (void)out; (void)cap; (void)with_super_speed; (void)legacy_v1;
+    return 0;
+}
+size_t usb_strings(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
+
+#endif

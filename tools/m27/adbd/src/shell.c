@@ -45,7 +45,7 @@ static void set_env(const char *term, int pty)
     const char *home = getenv("HOME");
 
     if (!home || !*home) {
-        home = (getuid() == 0 && access("/root", X_OK) == 0) ? "/root" : "/";
+        home = (getuid() == 0 && access(ADBD_ROOT_HOME, X_OK) == 0) ? ADBD_ROOT_HOME : "/";
         setenv("HOME", home, 1);
     }
     if (!getenv("PATH"))
@@ -82,34 +82,34 @@ static void exec_shell(const char *command, const char *term, int pty)
     _exit(127);
 }
 
-static int open_pty(char *slave, size_t len)
+/* Both ends of a terminal, opened before fork(): the child inherits the slave and the parent
+ * closes its own after the fork, so there is no time at which nobody has the slave open.  A BSD
+ * kernel (Darwin) answers a read on the master with the end of input during such a time, and
+ * takes no window size through the master before the slave was opened. */
+static int open_pty(int *slave_out)
 {
     struct winsize ws = { 24, 80, 0, 0 };
-    int m = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    char slave[128];
+    int m = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC), s = -1;
 
     if (m < 0)
         return -1;
-    if (grantpt(m) < 0 || unlockpt(m) < 0 || ptsname_r(m, slave, len) != 0) {
+    if (grantpt(m) < 0 || unlockpt(m) < 0 || ptsname_r(m, slave, sizeof(slave)) != 0 ||
+        (s = open(slave, O_RDWR | O_NOCTTY | O_CLOEXEC)) < 0) {
         int e = errno;
         close(m);
         errno = e;
         return -1;
     }
-    ioctl(m, TIOCSWINSZ, &ws);
+    ioctl(s, TIOCSWINSZ, &ws);
+    *slave_out = s;
     return m;
 }
 
 /* in the child: a session of its own with the pty as its terminal, so that Ctrl+C reaches what runs in it */
-static void become_pty_session(const char *slave)
+static void become_pty_session(int s)
 {
-    int s;
-
     setsid();
-    s = open(slave, O_RDWR);
-    if (s < 0) {
-        dprintf(2, "nocry-adbd: %s: %s\n", slave, strerror(errno));
-        _exit(126);
-    }
     ioctl(s, TIOCSCTTY, 0);
     dup2(s, 0);
     dup2(s, 1);
@@ -320,9 +320,8 @@ static void relay_run(struct relay *r)
 static void relay_main(int sock, const struct shell_request *q)
 {
     static struct relay r;
-    char slave[128];
     int in[2] = { -1, -1 }, out[2] = { -1, -1 }, err[2] = { -1, -1 };
-    int master = -1;
+    int master = -1, slave = -1;
 
     setsid();
     set_cloexec(sock);
@@ -330,7 +329,7 @@ static void relay_main(int sock, const struct shell_request *q)
     r.sock = sock;
     r.pty = q->pty;
     if (q->pty) {
-        master = open_pty(slave, sizeof(slave));
+        master = open_pty(&slave);
         if (master < 0) {
             logmsg(LOG_ERR, "no terminal for a shell: %s", strerror(errno));
             _exit(1);
@@ -356,6 +355,7 @@ static void relay_main(int sock, const struct shell_request *q)
         exec_shell(q->command, q->term, q->pty);
     }
     if (q->pty) {
+        close(slave);
         r.in_fd = r.out_fd = master;
         r.err_fd = -1;
     } else {
@@ -396,19 +396,20 @@ int shell_start(const struct shell_request *q, struct service *out)
         return 0;
     }
     if (q->pty) {
-        char slave[128];
-        int master = open_pty(slave, sizeof(slave));
+        int slave, master = open_pty(&slave);
         if (master < 0)
             return -1;
-        pid = fork_child(NULL, 0);
+        pid = fork_child(&slave, 1);
         if (pid < 0) {
             close(master);
+            close(slave);
             return -1;
         }
         if (pid == 0) {
             become_pty_session(slave);
             exec_shell(q->command, q->term, 1);
         }
+        close(slave);
         out->fd = master;
         return 0;
     }
