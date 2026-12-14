@@ -31,6 +31,12 @@
 #   first reason above): tools/qemu/ax200/build.sh builds one, pass it as QEMU=. The guest's adb tcp port 5555 (an
 #   image of 92-vm-images.sh listens there) is forwarded to 127.0.0.1:$ADB_TCP_PORT (ADB_PORT + 1): adb over
 #   Ethernet next to adb over the console.
+# SHARE=<host folder>: that folder in the guest over virtio-fs (Apple's AppleVirtIOFS, in AppleVirtIO, and the
+#   tree's own mount_virtiofs), mounted at SHARE_AT (/Volumes/host) once adb answers. virtiofsd (VIRTIOFSD, found
+#   in /usr/lib or /usr/libexec) runs as you, unprivileged: every file the guest makes is yours on the host, and
+#   the guest sees your files as uid 501, gid 20 (staff); xattrs are kept as user.macos.<name> on the host (Linux
+#   allows no other names, and none on symlinks, which cp then warns about). Guest RAM becomes a shared memfd,
+#   which vhost-user needs. vhost-user-fs-pci is a modern device, so this needs the same QEMU as VIRTIO=1.
 # DESKTOP=1: a window (DISPLAY_MODE, default gtk) with a USB keyboard and tablet, for an image with the GUI on.
 # ALLOW_OTHER_VMS=1: start although another QEMU runs (your own machine, not a shared test box).
 set -euo pipefail
@@ -60,7 +66,8 @@ stop() {
 		for _ in $(seq 20); do alive qemu || break; sleep 0.5; done
 		alive qemu && kill -9 "$(cat "$RUN/qemu.pid")"
 	fi
-	rm -f "$RUN/qemu.pid" "$RUN/bridge.pid"
+	if alive virtiofsd; then kill "$(cat "$RUN/virtiofsd.pid")"; fi
+	rm -f "$RUN/qemu.pid" "$RUN/bridge.pid" "$RUN/virtiofsd.pid"
 	log "headless VM stopped"
 }
 
@@ -93,6 +100,26 @@ start() {
 		DISPLAY_MODE=${DISPLAY_MODE:-gtk}
 		EXTRA+=(-device usb-kbd,bus=xhci.0,port=3 -device usb-tablet,bus=xhci.0,port=4)
 	fi
+	if [ -n "${SHARE:-}" ]; then
+		[ -d "$SHARE" ] || die "SHARE=$SHARE is not a folder"
+		if [ -z "${VIRTIOFSD:-}" ]; then
+			for VIRTIOFSD in "$(command -v virtiofsd || true)" /usr/lib/virtiofsd /usr/libexec/virtiofsd; do
+				[ -x "$VIRTIOFSD" ] && break
+			done
+		fi
+		[ -x "$VIRTIOFSD" ] || die "no virtiofsd (Debian and Arch: package virtiofsd; or VIRTIOFSD=...)"
+		# squash: virtiofsd cannot take other uids without privileges; map: Linux xattrs need a namespace
+		setsid nohup "$VIRTIOFSD" --socket-path="$RUN/virtiofs.sock" --shared-dir="$SHARE" --sandbox none --cache auto \
+			--xattr --xattrmap ':map::user.macos.:' \
+			--translate-uid "squash-guest:0:$(id -u):4294967295" --translate-gid "squash-guest:0:$(id -g):4294967295" \
+			--translate-uid squash-host:0:501:4294967295 --translate-gid squash-host:0:20:4294967295 \
+			> "$RUN/virtiofsd.log" 2>&1 < /dev/null &
+		echo $! > "$RUN/virtiofsd.pid"
+		for _ in $(seq 20); do [ -S "$RUN/virtiofs.sock" ] && break; sleep 0.25; done
+		[ -S "$RUN/virtiofs.sock" ] || { cat "$RUN/virtiofsd.log" >&2; die "virtiofsd did not start"; }
+		EXTRA+=(-object "memory-backend-memfd,id=mem,size=${MEM:-6G},share=on" -machine memory-backend=mem
+			-chardev "socket,id=vfs,path=$RUN/virtiofs.sock" -device "vhost-user-fs-pci,chardev=vfs,tag=${SHARE_TAG:-host}")
+	fi
 	# shellcheck disable=SC2086  # QEMU_EXTRA is a list of arguments
 	"${QEMU:-qemu-system-x86_64}" -name "m27headless-$NAME" -machine q35,accel=kvm,sata=off -cpu "${CPU:-Haswell-noTSX,stepping=3}" \
 		-m "${MEM:-6G}" -smp "${SMP:-4}" -vga std -display "${DISPLAY_MODE:-none}" -daemonize -pidfile "$RUN/qemu.pid" \
@@ -122,6 +149,12 @@ start() {
 		sleep 2
 	done
 	log "up in $(( $(date +%s) - T0 )) s: adb -s $ADB shell"
+	if [ -n "${SHARE:-}" ]; then
+		SHARE_AT=${SHARE_AT:-/Volumes/${SHARE_TAG:-host}}
+		if adb -s "$ADB" shell "mkdir -p '$SHARE_AT' && mount_virtiofs '${SHARE_TAG:-host}' '$SHARE_AT'"; then
+			log "$SHARE is at $SHARE_AT in the guest"
+		else log "mount_virtiofs failed (virtiofsd: $RUN/virtiofsd.log)"; fi
+	fi
 	[ "${VIRTIO:-0}" != 1 ] || log "adb over Ethernet, once the guest has its address: adb connect 127.0.0.1:$ADB_TCP_PORT"
 }
 
