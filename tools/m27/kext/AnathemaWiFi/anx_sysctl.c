@@ -13,6 +13,13 @@
  * The oids carry CTLFLAG_ANYBODY so the handlers, not sysctl, make that decision.
  * This file is C because the sysctl declaration macros are; the controller is reached through the anx_ctl_* hooks.
  *
+ * Concurrency: a handler runs on the thread of whichever process called sysctl(2), and the oids are
+ * CTLFLAG_LOCKED (we do the locking; the kernel's global sysctl mutex is not taken), so any two can run at once. The state they
+ * share is anx_psk and anx_ssid, guarded by anx_lock. The lock is a mutex and is held only to copy those two
+ * small buffers: never across a copy to or from user memory, and never across anx_ctl_join(), which waits for
+ * the controller's work loop and can take seconds while the card is powered on or off there. Text for status and
+ * scan is built in a buffer of the request's own.
+ *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
 #include <sys/types.h>
@@ -21,6 +28,8 @@
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <string.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 
 /* implemented in AnathemaWiFi.cpp */
 extern int anx_ctl_status(char *buf, size_t len);
@@ -32,21 +41,35 @@ extern int anx_ctl_powered(void);
 extern int anx_ctl_mac(char *buf, size_t len);
 extern int anx_ctl_set_mac(const char *text);
 
-static int anx_anybody;
+enum { ANX_OUT_LEN = 4096 };    /* status and scan text: too big for the stack, so allocated per request */
+
+static int anx_anybody;         /* set before the oids are registered, then only read */
+static IOLock *anx_lock;        /* guards anx_psk and anx_ssid; allocated before the oids exist, freed after */
 static char anx_psk[80];
+static char anx_ssid[40];
 
 static int anx_may_write(void)
 {
 	return anx_anybody || kauth_cred_issuser(kauth_cred_get());
 }
-static char anx_ssid[40];
-static char anx_out[4096];
+
+/* status or scan text to the caller, from a buffer no other request shares */
+static int anx_out_text(struct sysctl_req *req, int (*fill)(char *, size_t))
+{
+	char *out = IOMallocZero(ANX_OUT_LEN);
+	int e;
+	if (!out)
+		return ENOMEM;
+	fill(out, ANX_OUT_LEN);
+	e = SYSCTL_OUT(req, out, strnlen(out, ANX_OUT_LEN - 1) + 1);
+	IOFree(out, ANX_OUT_LEN);
+	return e;
+}
 
 static int anx_sysctl_status(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 	(void)oidp; (void)arg1; (void)arg2;
-	anx_ctl_status(anx_out, sizeof anx_out);
-	return SYSCTL_OUT(req, anx_out, strlen(anx_out) + 1);
+	return anx_out_text(req, anx_ctl_status);
 }
 
 static int anx_sysctl_scan(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -63,15 +86,18 @@ static int anx_sysctl_scan(struct sysctl_oid *oidp, void *arg1, int arg2, struct
 		if (anx_ctl_scan_start() != 0)
 			return EBUSY;
 	}
-	anx_ctl_scan_results(anx_out, sizeof anx_out);
-	return SYSCTL_OUT(req, anx_out, strlen(anx_out) + 1);
+	return anx_out_text(req, anx_ctl_scan_results);
 }
 
 static int anx_sysctl_psk(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 	(void)arg1; (void)arg2;
-	if (!req->newptr)
-		return SYSCTL_OUT(req, anx_psk[0] ? "(set)" : "", anx_psk[0] ? 6 : 1);
+	if (!req->newptr) {
+		IOLockLock(anx_lock);
+		int set = anx_psk[0] != 0;
+		IOLockUnlock(anx_lock);
+		return SYSCTL_OUT(req, set ? "(set)" : "", set ? 6 : 1);
+	}
 	if (!anx_may_write())
 		return EPERM;
 	if (req->newlen >= sizeof anx_psk)
@@ -81,7 +107,9 @@ static int anx_sysctl_psk(struct sysctl_oid *oidp, void *arg1, int arg2, struct 
 	int e = SYSCTL_IN(req, tmp, req->newlen);
 	if (e)
 		return e;
+	IOLockLock(anx_lock);
 	memcpy(anx_psk, tmp, sizeof anx_psk);
+	IOLockUnlock(anx_lock);
 	bzero(tmp, sizeof tmp);
 	(void)oidp;
 	return 0;
@@ -89,25 +117,40 @@ static int anx_sysctl_psk(struct sysctl_oid *oidp, void *arg1, int arg2, struct 
 
 static int anx_sysctl_ssid(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
+	char tmp[sizeof anx_ssid];
 	(void)oidp; (void)arg1; (void)arg2;
 	if (req->newptr) {
+		char psk[sizeof anx_psk];
 		if (!anx_may_write())
 			return EPERM;
 		if (req->newlen >= sizeof anx_ssid)
 			return EINVAL;
-		char tmp[sizeof anx_ssid];
 		bzero(tmp, sizeof tmp);
 		int e = SYSCTL_IN(req, tmp, req->newlen);
 		if (e)
 			return e;
-		const char *psk = (anx_psk[0] && strcmp(anx_psk, "-") != 0) ? anx_psk : "";
-		if (anx_ctl_join(tmp, psk) != 0)
+		/* the join runs on a snapshot of the passphrase, with the lock dropped: see the top of the file */
+		IOLockLock(anx_lock);
+		memcpy(psk, anx_psk, sizeof psk);
+		IOLockUnlock(anx_lock);
+		int r = anx_ctl_join(tmp, (psk[0] && strcmp(psk, "-") != 0) ? psk : "");
+		if (r == 0) {
+			IOLockLock(anx_lock);
+			/* the controller keeps its own copy for rejoining. A passphrase written while this join ran is not
+			 * the one it used: that one is for the next join and stays */
+			if (memcmp(anx_psk, psk, sizeof psk) == 0)
+				bzero(anx_psk, sizeof anx_psk);
+			memcpy(anx_ssid, tmp, sizeof anx_ssid);
+			IOLockUnlock(anx_lock);
+		}
+		bzero(psk, sizeof psk);
+		if (r != 0)
 			return EBUSY;
-		/* the controller keeps its own copy for rejoining */
-		bzero(anx_psk, sizeof anx_psk);
-		memcpy(anx_ssid, tmp, sizeof anx_ssid);
 	}
-	return SYSCTL_OUT(req, anx_ssid, strlen(anx_ssid) + 1);
+	IOLockLock(anx_lock);
+	memcpy(tmp, anx_ssid, sizeof tmp);
+	IOLockUnlock(anx_lock);
+	return SYSCTL_OUT(req, tmp, strnlen(tmp, sizeof tmp - 1) + 1);
 }
 
 static int anx_sysctl_power(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -158,8 +201,12 @@ SYSCTL_PROC(_net_anxwifi, OID_AUTO, mac, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_A
 SYSCTL_PROC(_net_anxwifi, OID_AUTO, ssid, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, anx_sysctl_ssid,
     "A", "network to join (\"-\": leave)");
 
-void anx_sysctl_register(const char *ssid, int anybody)
+/* 0, or ENOMEM with nothing registered. Called once, from the controller's start(). */
+int anx_sysctl_register(const char *ssid, int anybody)
 {
+	anx_lock = IOLockAlloc();
+	if (!anx_lock)
+		return ENOMEM;
 	anx_anybody = anybody;
 	if (ssid)
 		strlcpy(anx_ssid, ssid, sizeof anx_ssid);
@@ -170,6 +217,7 @@ void anx_sysctl_register(const char *ssid, int anybody)
 	sysctl_register_oid(&sysctl__net_anxwifi_ssid);
 	sysctl_register_oid(&sysctl__net_anxwifi_power);
 	sysctl_register_oid(&sysctl__net_anxwifi_mac);
+	return 0;
 }
 
 void anx_sysctl_unregister(void)
@@ -181,5 +229,9 @@ void anx_sysctl_unregister(void)
 	sysctl_unregister_oid(&sysctl__net_anxwifi_scan);
 	sysctl_unregister_oid(&sysctl__net_anxwifi_status);
 	sysctl_unregister_oid(&sysctl__net_anxwifi);
+	/* no handler can be entered from here on (the controller goes away next and relies on the same thing), so the
+	 * lock has no user left */
 	bzero(anx_psk, sizeof anx_psk);
+	IOLockFree(anx_lock);
+	anx_lock = NULL;
 }
