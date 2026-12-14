@@ -62,6 +62,7 @@ no Apple code; see `tools/m27/kext/AnxWiFi80211/README.md`.
 
 ## QEMU AX200 model (tools/qemu/ax200)
 
-`tools/qemu/ax200` holds a patch for QEMU v11.1.3 that adds an emulated Intel AX200 Wi-Fi card, and the script that
-applies it. Like QEMU, it is licensed under GPL-2.0-or-later (`tools/qemu/ax200/LICENSE`), not MIT. It is a test
+`tools/qemu/ax200` holds two patches for QEMU v11.1.4, one that adds an emulated Intel AX200 Wi-Fi card and one that
+links PCI capabilities in ascending order (for macOS and modern VirtIO), and the script that
+applies them. Like QEMU, it is licensed under GPL-2.0-or-later (`tools/qemu/ax200/LICENSE`), not MIT. It is a test
 tool only: none of its code is used by the loader, the kexts or the installer.

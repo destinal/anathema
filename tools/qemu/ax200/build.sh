@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds QEMU with an emulated Intel Wi-Fi 6 AX200 (8086:2723), for testing our Wi-Fi drivers without a real card.
+# Builds the QEMU we test with: an emulated Intel Wi-Fi 6 AX200 (8086:2723), for testing our Wi-Fi drivers without a
+# real card, and PCI capabilities linked in ascending order, which macOS needs to drive modern VirtIO devices.
 # It clones one pinned QEMU release and applies patches/*.patch to it; nothing of QEMU is kept in this repository.
 #
 # usage: build.sh [--clean]      result: $AX200_WORK/build/qemu-system-x86_64
@@ -9,7 +10,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${AX200_WORK:-$HOME/anathema-qemu}
-QEMU_TAG=v11.1.3
+QEMU_TAG=v11.1.4
 QEMU_URL=${QEMU_URL:-https://gitlab.com/qemu-project/qemu.git}
 [ "${1:-}" = --clean ] && rm -rf "$WORK/qemu" "$WORK/build"
 mkdir -p "$WORK"

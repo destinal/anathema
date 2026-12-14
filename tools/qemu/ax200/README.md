@@ -11,10 +11,13 @@ repository; nothing outside it uses its code.
 
 ## Build
 
-    tools/qemu/ax200/build.sh          # clones QEMU v11.1.3, applies patches/, builds qemu-system-x86_64
+    tools/qemu/ax200/build.sh          # clones QEMU v11.1.4, applies patches/, builds qemu-system-x86_64
 
-The patch adds `hw/net/iwl-ax200.[ch]` and `hw/net/anx_wifi_ap.[ch]` and one line each to `hw/net/meson.build` and
-`hw/net/Kconfig`. To move to a newer QEMU, change `QEMU_TAG`, rebuild with `--clean`, and refresh the patch if it no
+`0001` adds `hw/net/iwl-ax200.[ch]` and `hw/net/anx_wifi_ap.[ch]` and one line each to `hw/net/meson.build` and
+`hw/net/Kconfig`. `0002` is not about Wi-Fi: it changes `pci_add_capability` in `hw/pci/pci.c` to link capabilities
+in ascending offset order, as hardware does. Stock QEMU links each new one at the head, and macOS's VirtIO drivers
+then do not find the modern (1.0) capabilities, so `virtio-blk-pci`, `virtio-net-pci` and `virtio-sound-pci` only
+work for a macOS guest with this patch (`91-headless-vm.sh` takes the result as `QEMU=`). To move to a newer QEMU, change `QEMU_TAG`, rebuild with `--clean`, and refresh the patch if it no
 longer applies.
 
 ## Use
