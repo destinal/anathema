@@ -6,7 +6,7 @@ Anyone, human or agent, may commit changes to this file directly to `main`, with
 
 ## Where it stands
 
-Updated 2026-12-13.
+Updated 2026-12-14.
 
 Target: macOS 27.3 (26C5056a). ✅ works · 🟡 partly or slow · ❌ not working yet · untested · ➖ does not apply
 
@@ -36,6 +36,15 @@ Target: macOS 27.3 (26C5056a). ✅ works · 🟡 partly or slow · ❌ not worki
 ## Log
 
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
+
+### 2026-12-14
+
+- init_featureflags no longer aborts at boot (QEMU, headless, rebuilt target). Root cause: CarbonCore's FileIDTree setup (`FSNodeStorageGetAndLockCurrentUniverse`) calls statfs on `/` and on `/System/Volumes/Preboot/` and registers both as volumes. Our container had no Preboot volume, so that path was a directory of the root volume, both returned the same device id, and `_CSAbortWithMessage` fired ("volume for device id X already exists"). `apfs-mkfs` now adds an empty Preboot-role (0x10) volume, which apfs_boot_util mounts by itself; `--preboot no` leaves it out. The init_featureflags exit-0 wrapper stays for older disks.
+- Apple silicon hardware daemons off in m27-apply and apply.sh: centaurid (crash-looped forever: CentauriController is not in the x86 cache, so it called a null import), corerepaird (same, CoreRepairCore), iomfb_bics_daemon (CFDataGetLength(NULL) on the absent IOMFB node), iomfb_fdr_loader, appleh13camerad (78), peakpowermanagerd (1 every 30 min). Booted headless with them off: no other job affected.
+- m27aot: functions taking a `va_list` get the arm one wrapped as an x86 va_list for every SDK function, not only the hand list. gen_variadics.py emits the 119 C functions with a va_list parameter. dscl crashed in `dsBuildListFromStringsAllocV` (it passes its own va_list): `dscl . -read`, `-list` and group lookups now work in the guest.
+- mds (Spotlight) no longer crash-loops on a build with the current m27aot (the TCC/audit-token bridge fixes); `log show` works too. The headless image's aot builds predated a day of m27aot fixes, the console crash reports among them, which is why only launchd's own crashes reached the serial log. A full aot rebuild is running.
+- Explained, not fixed: logind's SIGILL at boot is headless-only ("XPC API Misuse: Release of last reference on a suspended connection" in `SOStartSessionWithOptions`, whose session owner is com.apple.loginwindow, a job headless mode turns off); launchd's restart stays up. endpointsecurityd (35), xprotectd (1) and the XProtect startup scan (78) all fail because EndpointSecurity.kext is not in the collection ("Failed to get matching service"). The KDK has it, but it checks client entitlements through `AMFIEntitlementGetBool`, which kcbuild binds to the return-0 stub (always "not entitled"); loading it needs a real AMFI entitlement lookup first.
+- m27aot gap found: recompiled code cannot catch C++ or Objective-C exceptions. m27aot builds without unwind tables and drops `__eh_frame`/`__gcc_except_tab`, so any `@try/@catch` around a throwing call terminates the process instead (seen: `log show` with an invalid predicate aborts with an uncaught NSInvalidArgumentException).
 
 ### 2026-12-13
 
