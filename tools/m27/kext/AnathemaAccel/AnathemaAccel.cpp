@@ -49,19 +49,28 @@ bool AnathemaAGDC::start(IOService *provider)
 	return ok;
 }
 
-// the framebuffer that IONDRVFramebuffer drives on the same PCI device
-static IOService *siblingFramebuffer(IOService *pci)
+// the framebuffers on the same PCI device (IONDRVFramebuffer's one, or AnathemaFB's, one per output on virtio-gpu),
+// ordered by their AnathemaFBHead property (output 0 has none)
+static uint32_t siblingFramebuffers(IOService *pci, IOService **out, uint32_t max)
 {
-	IOService *fb = nullptr;
+	uint32_t n = 0;
 	OSIterator *it = pci->getChildIterator(gIOServicePlane);
 	if (it) {
 		while (OSObject *o = it->getNextObject()) {
 			IOService *s = OSDynamicCast(IOService, o);
-			if (s && s->metaCast("IOFramebuffer")) { fb = s; break; }
+			if (s && s->metaCast("IOFramebuffer") && n < max) out[n++] = s;
 		}
 		it->release();
 	}
-	return fb;
+	auto headOf = [](IOService *s) -> uint32_t {
+		OSNumber *h = OSDynamicCast(OSNumber, s->getProperty("AnathemaFBHead"));
+		return h ? h->unsigned32BitValue() : 0;
+	};
+	for (uint32_t i = 1; i < n; i++)
+		for (uint32_t j = i; j > 0 && headOf(out[j]) < headOf(out[j - 1]); j--) {
+			IOService *t = out[j]; out[j] = out[j - 1]; out[j - 1] = t;
+		}
+	return n;
 }
 
 IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *in, unsigned long inSize,
@@ -83,13 +92,15 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 		return kIOReturnSuccess;
 	case 0x980: { // kAGDCGPUCapability: framebuffer count @0x30, then the framebuffers from @0x3c as IOService
 	              // pointers; AGDC turns them into registry IDs for user space (a registry ID here panics it)
-		IOService *fb = siblingFramebuffer(getProvider());
-		IOLog("anathema-agdc: gpu capability, framebuffer %s id 0x%llx\n", fb ? fb->getName() : "none",
-		      fb ? fb->getRegistryEntryID() : 0ULL);
-		if (!o || osz < 0x44 || !fb) return kIOReturnBadArgument;
+		IOService *fbs[8];
+		uint32_t n = siblingFramebuffers(getProvider(), fbs, 8);
+		if (o && n > 1 && osz < 0x3c + 8ul * n) n = (uint32_t)((osz - 0x3c) / 8);    // what fits in the reply
+		IOLog("anathema-agdc: gpu capability, %u framebuffer(s), first %s id 0x%llx\n", n,
+		      n ? fbs[0]->getName() : "none", n ? fbs[0]->getRegistryEntryID() : 0ULL);
+		if (!o || osz < 0x44 || !n) return kIOReturnBadArgument;
 		bzero(o, osz);
-		*(uint32_t *)(o + 0x30) = 1;
-		*(uint64_t *)(o + 0x3c) = (uint64_t)(uintptr_t)fb;
+		*(uint32_t *)(o + 0x30) = n;
+		for (uint32_t i = 0; i < n; i++) *(uint64_t *)(o + 0x3c + 8 * i) = (uint64_t)(uintptr_t)fbs[i];
 		return kIOReturnSuccess;
 	}
 	case 0x2001:

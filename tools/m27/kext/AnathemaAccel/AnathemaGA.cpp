@@ -317,9 +317,20 @@ struct AnaScanout {
 	uint8_t *base;
 	uint32_t width, height, rowBytes, depthBytes;
 };
-static AnaScanout gScanout;
+// one per framebuffer (AnathemaFB gives each virtio-gpu output its own), found by the framebuffer pointer
+static AnaScanout gScanouts[8];
+static IOFramebuffer *gScanoutFB[8];
+static AnaScanout *scanoutFor(IOFramebuffer *fb)
+{
+	for (int i = 0; i < 8; i++)
+		if (gScanoutFB[i] == fb) return &gScanouts[i];
+	for (int i = 0; i < 8; i++)
+		if (!gScanoutFB[i]) { gScanoutFB[i] = fb; return &gScanouts[i]; }
+	return nullptr;
+}
+static const OSSymbol *gFlushSym;   // "AnathemaFBFlush", made on first use (no guard variables in the kernel)
 
-static bool dp_mapVRAM(IOFramebuffer *fb)
+static bool dp_mapVRAM(IOFramebuffer *fb, AnaScanout *sc)
 {
 	IODisplayModeID mode = 0;
 	IOIndex depth = 0;
@@ -328,30 +339,30 @@ static bool dp_mapVRAM(IOFramebuffer *fb)
 	if (fb->getCurrentDisplayMode(&mode, &depth) != kIOReturnSuccess ||
 	    fb->getPixelInformation(mode, depth, kIOFBSystemAperture, &info) != kIOReturnSuccess)
 		return false;
-	if (info.activeWidth != gScanout.width || info.activeHeight != gScanout.height || info.bytesPerRow != gScanout.rowBytes) {
-		if (gScanout.vram) {
-			gScanout.vram->release();
-			gScanout.vram = nullptr;
+	if (info.activeWidth != sc->width || info.activeHeight != sc->height || info.bytesPerRow != sc->rowBytes) {
+		if (sc->vram) {
+			sc->vram->release();
+			sc->vram = nullptr;
 		}
 	}
-	if (!gScanout.vram) {
+	if (!sc->vram) {
 		IODeviceMemory *aperture = fb->getApertureRange(kIOFBSystemAperture);
 		if (!aperture)
 			return false;
-		gScanout.vram = aperture->map(kIOMapWriteCombineCache);
+		sc->vram = aperture->map(kIOMapWriteCombineCache);
 		aperture->release();
-		if (!gScanout.vram)
+		if (!sc->vram)
 			return false;
-		gScanout.base = (uint8_t *)gScanout.vram->getVirtualAddress();
-		gScanout.width = info.activeWidth;
-		gScanout.height = info.activeHeight;
-		gScanout.rowBytes = info.bytesPerRow;
-		gScanout.depthBytes = info.bitsPerPixel / 8;
-		IOLog("anathema-dp: scanout %ux%u, %u bytes/row, %u bpp, vram %p (%llu bytes)\n", gScanout.width,
-		      gScanout.height, gScanout.rowBytes, (unsigned)info.bitsPerPixel, gScanout.base,
-		      (unsigned long long)gScanout.vram->getLength());
+		sc->base = (uint8_t *)sc->vram->getVirtualAddress();
+		sc->width = info.activeWidth;
+		sc->height = info.activeHeight;
+		sc->rowBytes = info.bytesPerRow;
+		sc->depthBytes = info.bitsPerPixel / 8;
+		IOLog("anathema-dp: scanout %ux%u, %u bytes/row, %u bpp, vram %p (%llu bytes)\n", sc->width,
+		      sc->height, sc->rowBytes, (unsigned)info.bitsPerPixel, sc->base,
+		      (unsigned long long)sc->vram->getLength());
 	}
-	return gScanout.base != nullptr;
+	return sc->base != nullptr;
 }
 
 static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
@@ -365,7 +376,8 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 			IOLog("anathema-dp: transaction %d: fb %p surface %p, nothing to show\n", calls, fb, sfc);
 		return kIOReturnSuccess;
 	}
-	if (!dp_mapVRAM(fb)) {
+	AnaScanout *sc = scanoutFor(fb);
+	if (!sc || !dp_mapVRAM(fb, sc)) {
 		if (log)
 			IOLog("anathema-dp: transaction %d: no VRAM mapping\n", calls);
 		return kIOReturnSuccess;
@@ -382,16 +394,20 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 		return kIOReturnSuccess;
 	const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + off;
 	uint64_t srcLen = map->getLength();
-	uint32_t rows = h < gScanout.height ? h : gScanout.height;
-	uint32_t cols = (w < gScanout.width ? w : gScanout.width) * gScanout.depthBytes;
+	uint32_t rows = h < sc->height ? h : sc->height;
+	uint32_t cols = (w < sc->width ? w : sc->width) * sc->depthBytes;
 	if (cols > bpr)
 		cols = bpr;
 	for (uint32_t y = 0; y < rows; y++) {
 		if (off + (uint64_t)y * bpr + cols > srcLen)
 			break;
-		memcpy(gScanout.base + (size_t)y * gScanout.rowBytes, src + (size_t)y * bpr, cols);
+		memcpy(sc->base + (size_t)y * sc->rowBytes, src + (size_t)y * bpr, cols);
 	}
 	map->release();
+	// a framebuffer whose scanout lives in guest memory (AnathemaFB on virtio-gpu) pushes it to the host now;
+	// the others answer success or unsupported and nothing happens
+	if (!gFlushSym) gFlushSym = OSSymbol::withCStringNoCopy("AnathemaFBFlush");
+	if (gFlushSym) fb->callPlatformFunction(gFlushSym, false, nullptr, nullptr, nullptr, nullptr);
 	return kIOReturnSuccess;
 }
 static uintptr_t dp_isTransactionComplete(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t) { return 1; }

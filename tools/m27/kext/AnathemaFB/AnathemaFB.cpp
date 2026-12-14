@@ -8,6 +8,8 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <pexpert/pexpert.h>
 #include "hw.h"
 
@@ -39,11 +41,23 @@ void fbClearSurface(FBHW *h, uint64_t bytes)
 class AnathemaFB : public IOFramebuffer {
 	OSDeclareDefaultStructors(AnathemaFB)
 	FBHW hw;
+	// virtio-gpu: WindowServer draws straight into the aperture (no display-pipe transaction runs), and the host
+	// only sees guest memory that is transferred, so the frame goes to the host on this timer
+	IOWorkLoop *refreshLoop;
+	IOTimerEventSource *refreshTimer;
+	static void refresh(OSObject *owner, IOTimerEventSource *t);
+	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
+	// they sit with it the way the framebuffers of one GPU do
+	AnathemaFB *heads[16];
+	uint32_t headCount;
+	bool initHead(AnathemaFB *primary, uint32_t index);
+	void startHeads(IOService *provider);
 
 	uint32_t modeStride(uint32_t idx) const
 	{
 		if (idx == hw.curMode) return hw.stride;
 		uint32_t w = hw.modes[idx].srcW * 4;
+		if (hw.kind == kFBVirtio) return virtioStride(hw.modes[idx].srcW);
 		return hw.kind == kFBBochs ? w : (w + 63) & ~63u;
 	}
 	bool validMode(IODisplayModeID id) const { return id >= 1 && (uint32_t)id <= hw.modeCount; }
@@ -83,9 +97,12 @@ public:
 	IOReturn setCursorImage(void *cursorImage) override;
 	IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override;
 	bool isConsoleDevice() override;
+	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 };
 
 OSDefineMetaClassAndStructors(AnathemaFB, IOFramebuffer)
+
+static const uint32_t kRefreshMS = 33;   // virtio-gpu refresh, about 30 Hz
 
 IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 {
@@ -106,37 +123,101 @@ IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 		ok = bochsProbe(&hw);
 	} else if (vendor == 0x8086 && (hw.kind = intelKind(hw.deviceID)) != kFBNone) {
 		ok = intelProbe(&hw);
+	} else if (vendor == 0x1af4 && hw.deviceID == 0x1050) {
+		hw.kind = kFBVirtio;
+		ok = virtioProbe(&hw);
 	}
 	if (!ok) {
+		if (hw.kind == kFBVirtio) { virtioStop(&hw); virtioFree(&hw); }
 		FB_LOG("%04x:%04x left to IONDRV", vendor, hw.deviceID);
 		return nullptr;
 	}
 	return this;
 }
 
+bool AnathemaFB::initHead(AnathemaFB *primary, uint32_t index)
+{
+	bzero(&hw, sizeof(hw));
+	headCount = 0;
+	return virtioAttachHead(&hw, &primary->hw, index);
+}
+
+void AnathemaFB::startHeads(IOService *provider)
+{
+	uint32_t n = virtioScanouts(&hw);
+	for (uint32_t i = 1; i < n && headCount < 15; i++) {
+		AnathemaFB *fb = OSTypeAlloc(AnathemaFB);
+		if (!fb) break;
+		if (!fb->init() || !fb->initHead(this, i)) { fb->release(); continue; }
+		fb->setProperty("AnathemaFBHead", i, 32);
+		if (fb->attach(provider)) {
+			if (fb->start(provider)) heads[headCount++] = fb;    // the reference from OSTypeAlloc is kept
+			else { fb->detach(provider); fb->release(); }
+		} else {
+			fb->release();
+		}
+	}
+	FB_LOG("virtio: %u of %u outputs have a framebuffer", headCount + 1, n);
+}
+
 bool AnathemaFB::start(IOService *provider)
 {
-	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : intelStart(&hw);
+	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) : intelStart(&hw);
 	if (!ok) return false;
+	if (hw.kind == kFBVirtio && virtioScanouts(&hw) > 1) {
+		// the framebuffers of one GPU: IOGraphics groups them by this pair (as Apple's multi-head drivers set it)
+		setProperty("IOFBDependentID", hw.pci->getRegistryEntryID(), 64);
+		setProperty("IOFBDependentIndex", hw.head, 32);
+	}
 	if (!IOFramebuffer::start(provider)) {
 		FB_LOG("IOFramebuffer::start failed");
 		return false;
 	}
+	if (hw.kind == kFBVirtio) {
+		refreshLoop = IOWorkLoop::workLoop();
+		refreshTimer = IOTimerEventSource::timerEventSource(this, refresh);
+		if (refreshLoop && refreshTimer && refreshLoop->addEventSource(refreshTimer) == kIOReturnSuccess)
+			refreshTimer->setTimeoutMS(kRefreshMS);
+		else
+			FB_LOG("virtio: no refresh timer, the host will not see updates");
+	}
 	setProperty("AnathemaFBModes", hw.modeCount, 32);
+	if (hw.kind == kFBVirtio && hw.head == 0) startHeads(provider);
 	FB_LOG("started: %u modes, current %ux%u", hw.modeCount, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH);
 	return true;
 }
 
+void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
+{
+	AnathemaFB *fb = (AnathemaFB *)owner;
+	virtioRefresh(&fb->hw);
+	t->setTimeoutMS(kRefreshMS);
+}
+
 void AnathemaFB::stop(IOService *provider)
 {
-	if (hw.kind != kFBBochs) intelStop(&hw);
+	for (uint32_t i = 0; i < headCount; i++) {
+		heads[i]->stop(provider);
+		heads[i]->detach(provider);
+		heads[i]->release();
+	}
+	headCount = 0;
+	if (refreshTimer) {
+		refreshTimer->cancelTimeout();
+		if (refreshLoop) refreshLoop->removeEventSource(refreshTimer);
+	}
+	if (hw.kind == kFBVirtio) virtioStop(&hw);
+	else if (hw.kind != kFBBochs) intelStop(&hw);
 	IOFramebuffer::stop(provider);
 }
 
 void AnathemaFB::free()
 {
+	OSSafeReleaseNULL(refreshTimer);
+	OSSafeReleaseNULL(refreshLoop);
 	OSSafeReleaseNULL(hw.apertureMap);
 	OSSafeReleaseNULL(hw.mmioMap);
+	if (hw.kind == kFBVirtio) virtioFree(&hw);
 	IOFramebuffer::free();
 }
 
@@ -226,7 +307,8 @@ IOReturn AnathemaFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
 	if (!validMode(id) || depth != 0) return kIOReturnUnsupportedMode;
 	uint32_t idx = (uint32_t)id - 1;
 	if (idx == hw.curMode) return kIOReturnSuccess;
-	bool ok = hw.kind == kFBBochs ? bochsSetMode(&hw, idx) : intelSetMode(&hw, idx);
+	bool ok = hw.kind == kFBBochs ? bochsSetMode(&hw, idx) : hw.kind == kFBVirtio ? virtioSetMode(&hw, idx)
+	                                                      : intelSetMode(&hw, idx);
 	FB_LOG("mode %u (%ux%u) %s", (unsigned)id, hw.modes[idx].srcW, hw.modes[idx].srcH, ok ? "set" : "failed");
 	return ok ? kIOReturnSuccess : kIOReturnError;
 }
@@ -341,5 +423,24 @@ bool AnathemaFB::isConsoleDevice()
 	PE_Video v = {};
 	if (getPlatform()->getConsoleInfo(&v) != kIOReturnSuccess) return false;
 	uint64_t base = (uint64_t)v.v_baseAddr & ~1ULL;
+	if (hw.kind == kFBVirtio) return virtioOwnsConsole(&hw, base);
 	return base >= hw.apertureBase && base < hw.apertureBase + hw.apertureLen;
 }
+
+// "AnathemaFBFlush": the display pipe (AnathemaGA) has copied a frame into the aperture. Only virtio-gpu needs to
+// be told: the host sees guest memory only when it is transferred. Everything else is scanned out as it is.
+IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+	if (name && name->isEqualTo("AnathemaFBFlush")) {
+		if (hw.kind != kFBVirtio) return kIOReturnSuccess;
+		return virtioFlush(&hw) ? kIOReturnSuccess : kIOReturnError;
+	}
+	return IOFramebuffer::callPlatformFunction(name, wait, p1, p2, p3, p4);
+}
+
+// Apple's AppleVirtIOPCITransport matches every virtio PCI device and would set the GPU up as well. This claims the
+// virtio-gpu device in the default match category first (it has no virtio-gpu driver to offer anyway).
+class AnathemaVirtioHold : public IOService {
+	OSDeclareDefaultStructors(AnathemaVirtioHold)
+};
+OSDefineMetaClassAndStructors(AnathemaVirtioHold, IOService)
