@@ -1,0 +1,103 @@
+#!/bin/bash
+# Step 91 (opt-in, Linux host): the headless VM, reached with adb over a serial line, so it answers whatever the
+# network does (by default the VM has no network at all).
+#   91-headless-vm.sh start    boot $DEBDIR/$NAME.stick.img + $DEBDIR/$NAME.target.qcow2 in the background (the
+#                              target is snapshot=on: every start is a fresh boot) and return once adb answers
+#   91-headless-vm.sh stop     power it off and stop the bridge
+#   91-headless-vm.sh status
+# Then: adb -s 127.0.0.1:$ADB_PORT shell (push, pull, ... as usual).
+#
+# The images come from the usual steps with M27_HEADLESS=1: 70-stick-portable.sh (the serial kexts) and
+# 81-install-host.sh + 82-disk-host.sh with ADBD=<nocry-adbd, from tools/m27/adbd/build.sh> ADBD_ON='/dev/cu.pci-serial*'
+# (the guest's launchd keeps nocry-adbd on the first PCI serial port).
+# QEMU: q35 with its SATA controller off and the target on NVMe (Apple's AHCI driver waits ~45 s on q35's empty
+# ports); QEMU's pci-serial, a PCI 16550 that is /dev/cu.pci-serial<slot> in the guest, on $RUN/adb.sock; COM1, the
+# kernel's console, into $RUN/serial.log. On the host, tools/m27/adbd/adb-serial-bridge.py holds $RUN/adb.sock and
+# serves it on 127.0.0.1:$ADB_PORT; it follows guest resets (QMP) and picks up a daemon still in a session.
+# NO AUTHENTICATION: whoever reaches 127.0.0.1:$ADB_PORT or $RUN/adb.sock is root in the guest.
+# Settings: SMP (4), MEM (6G), CPU (Haswell-noTSX,stepping=3), ADB_PORT (6555; adb's emulator scan takes 5555-5585),
+#   NET=1 (QEMU user networking on an e1000e, HOSTFWD=tcp:127.0.0.1:H-:G forwards a port), RUN ($DEBDIR/$NAME-headless),
+#   WAIT (300 s for adb to answer), BRIDGE (the bridge script), OVMF_CODE / OVMF_VARS (as for debian/vm.sh).
+set -euo pipefail
+. "$(dirname "$0")/config.sh"
+RUN=${RUN:-$DEBDIR/$NAME-headless}; ADB_PORT=${ADB_PORT:-6555}; ADB=127.0.0.1:$ADB_PORT
+BRIDGE=${BRIDGE:-$M27T/adbd/adb-serial-bridge.py}
+STICK=$DEBDIR/$NAME.stick.img; TARGET=$DEBDIR/$NAME.target.qcow2
+
+alive() { [ -f "$RUN/$1.pid" ] && kill -0 "$(cat "$RUN/$1.pid")" 2>/dev/null; }
+
+qmp_quit() {
+	python3 -I - "$RUN/qmp.sock" <<'EOF'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(sys.argv[1]); f = s.makefile('rw')
+f.readline()
+for c in ('qmp_capabilities', 'quit'):
+    f.write(json.dumps({'execute': c}) + '\n'); f.flush(); f.readline()
+EOF
+}
+
+stop() {
+	adb disconnect "$ADB" >/dev/null 2>&1 || true
+	if alive bridge; then kill "$(cat "$RUN/bridge.pid")"; fi
+	if alive qemu; then
+		qmp_quit 2>/dev/null || kill "$(cat "$RUN/qemu.pid")"
+		for _ in $(seq 20); do alive qemu || break; sleep 0.5; done
+		alive qemu && kill -9 "$(cat "$RUN/qemu.pid")"
+	fi
+	rm -f "$RUN/qemu.pid" "$RUN/bridge.pid"
+	log "headless VM stopped"
+}
+
+start() {
+	command -v adb >/dev/null || die "adb is not installed (Debian: android-tools-adb, Arch: android-tools)"
+	[ -f "$STICK" ] || { [ -f "$WORK/stick/stick.img" ] && cp "$WORK/stick/stick.img" "$STICK"; } || die "no $STICK (70-stick-portable.sh with M27_HEADLESS=1)"
+	[ -f "$TARGET" ] || die "no $TARGET (81-install-host.sh + 82-disk-host.sh with M27_HEADLESS=1 ADBD=... ADBD_ON=...)"
+	[ -f "$BRIDGE" ] || die "no bridge at $BRIDGE (BRIDGE=path/to/adb-serial-bridge.py)"
+	alive qemu && die "already running (91-headless-vm.sh stop)"
+	# one VM at a time on a shared machine; any path (a self-built qemu too)
+	if pgrep -f '^(\S*/)?qemu-system-x86_64 ' >/dev/null; then pgrep -af '^(\S*/)?qemu-system-x86_64 ' | cut -c1-120; die "another VM is running"; fi
+	if ss -ltn 2>/dev/null | grep -q "127.0.0.1:$ADB_PORT "; then die "127.0.0.1:$ADB_PORT is taken (ADB_PORT=...)"; fi
+	OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}; OVMF_VARS=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
+	[ -f "$OVMF_CODE" ] || { OVMF_CODE=/usr/share/edk2/x64/OVMF_CODE.4m.fd; OVMF_VARS=/usr/share/edk2/x64/OVMF_VARS.4m.fd; }
+	[ -f "$OVMF_CODE" ] || die "no OVMF firmware (OVMF_CODE=..., OVMF_VARS=...)"
+	mkdir -p "$RUN"; rm -f "$RUN"/*.sock "$RUN/serial.log"
+	cp "$OVMF_VARS" "$RUN/vars.fd"
+	NETARGS=(-nic none)
+	[ "${NET:-0}" = 1 ] && NETARGS=(-netdev "user,id=n0${HOSTFWD:+,hostfwd=$HOSTFWD}" -device e1000e,netdev=n0)
+	qemu-system-x86_64 -name "m27headless-$NAME" -machine q35,accel=kvm,sata=off -cpu "${CPU:-Haswell-noTSX,stepping=3}" \
+		-m "${MEM:-6G}" -smp "${SMP:-4}" -vga std -display none -daemonize -pidfile "$RUN/qemu.pid" \
+		-qmp "unix:$RUN/qmp.sock,server=on,wait=off" -qmp "unix:$RUN/qmp-bridge.sock,server=on,wait=off" \
+		-serial "file:$RUN/serial.log" \
+		-chardev "socket,id=adb,path=$RUN/adb.sock,server=on,wait=off" -device pci-serial,chardev=adb \
+		-drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" -drive "if=pflash,format=raw,file=$RUN/vars.fd" \
+		-device qemu-xhci,id=xhci \
+		-drive "file=$STICK,format=raw,if=none,id=stick,snapshot=on" -device usb-storage,bus=xhci.0,port=1,drive=stick,bootindex=0 \
+		-drive "file=$TARGET,format=qcow2,if=none,id=target,snapshot=on" -device nvme,serial=m27headless,drive=target \
+		"${NETARGS[@]}" 2> "$RUN/qemu.err" || { cat "$RUN/qemu.err" >&2; die "QEMU did not start"; }
+	T0=$(date +%s)
+	setsid nohup python3 -I "$BRIDGE" -p "$ADB_PORT" --qmp "unix:$RUN/qmp-bridge.sock" --probe-silent 5 \
+		"unix:$RUN/adb.sock" > "$RUN/bridge.log" 2>&1 < /dev/null &
+	echo $! > "$RUN/bridge.pid"
+	log "booting (QEMU pid $(cat "$RUN/qemu.pid"), kernel console in $RUN/serial.log); waiting for adb on $ADB"
+	adb disconnect "$ADB" >/dev/null 2>&1 || true
+	while :; do
+		alive qemu || { tail -5 "$RUN/serial.log" >&2; die "QEMU exited (see $RUN/serial.log)"; }
+		grep -a -q 'panic(' "$RUN/serial.log" 2>/dev/null && { stop; die "the guest panicked (see $RUN/serial.log)"; }
+		if [ $(( $(date +%s) - T0 )) -ge "${WAIT:-300}" ]; then die "no adb after ${WAIT:-300} s (bridge: $RUN/bridge.log)"; fi
+		if grep -q 'connected: device::' "$RUN/bridge.log" 2>/dev/null; then
+			adb connect "$ADB" >/dev/null 2>&1 || true
+			timeout 20 adb -s "$ADB" shell true >/dev/null 2>&1 && break
+		fi
+		sleep 2
+	done
+	log "up in $(( $(date +%s) - T0 )) s: adb -s $ADB shell"
+}
+
+case "${1:-}" in
+	start) start ;;
+	stop) stop ;;
+	status)
+		if alive qemu; then echo "running: QEMU pid $(cat "$RUN/qemu.pid"), bridge $(alive bridge && echo up || echo DOWN) on $ADB"
+		else echo "not running"; fi ;;
+	*) echo "usage: $0 start|stop|status" >&2; exit 2 ;;
+esac

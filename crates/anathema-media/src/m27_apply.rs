@@ -557,27 +557,46 @@ pub const HEADLESS_OFF: &[&str] = &[
 /// with the seconds since the kernel started and the serial ttys there are (one of them is the daemon's line).
 pub const BOOTMARK: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.anathema.bootmark</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/bin/sh</string>\n\t\t<string>-c</string>\n\t\t<string>b=$(/usr/sbin/sysctl -n kern.boottime | /usr/bin/sed 's/^{ sec = \\([0-9]*\\).*/\\1/'); n=$(/bin/date +%s); w=no; /usr/bin/touch /private/var/db/.anathema-rw 2&gt;/dev/null &amp;&amp; w=yes; echo \"anathema-booted: $((n-b))s after kernel start, root rw ${w}, ttys: $(/bin/ls /dev/cu.* 2&gt;/dev/null | /usr/bin/tr '\\n' ' ')\" &gt; /dev/console</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n</dict>\n</plist>\n";
 
-/// How nocry-adbd is reached: a serial line (`/dev/cu.X`, its `--tty`) or an address (`ADDR:PORT`, its `--tcp`).
-/// Either way it is an unauthenticated root shell for whoever reaches it.
+/// How nocry-adbd is reached, as `ProgramArguments`: a comma-separated list of serial lines (`/dev/cu.X`, its
+/// `--tty`) and addresses (`ADDR:PORT`, its `--tcp`). One serial line may be a glob (`/dev/cu.pci-serial*`): the job
+/// then serves the first device that matches, whatever PCI slot the port is in. Every endpoint is an unauthenticated
+/// root shell for whoever reaches it.
 pub fn adbd_args(on: &str, verbose: bool) -> Result<Vec<String>> {
-    ensure!(!on.is_empty() && !on.contains(['<', '>', '&', ' ']), "bad adbd endpoint {on:?}");
-    let mut v = vec!["/usr/local/sbin/nocry-adbd".to_string()];
-    if on.starts_with("/dev/") {
-        v.push("--tty".into());
-    } else {
-        ensure!(on.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()), "adbd endpoint {on:?} is neither /dev/X nor ADDR:PORT");
-        v.push("--tcp".into());
+    const BIN: &str = "/usr/local/sbin/nocry-adbd";
+    let mut opts = Vec::new();
+    let mut glob = None;
+    for e in on.split(',') {
+        ensure!(!e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric() || "/._:-*[]".contains(c)), "bad adbd endpoint {e:?}");
+        if e.starts_with("/dev/") {
+            if e.contains(['*', '[']) {
+                ensure!(glob.replace(e).is_none(), "only one serial glob in {on:?}");
+                continue;
+            }
+            opts.extend(["--tty".to_string(), e.to_string()]);
+        } else {
+            ensure!(!e.contains(['*', '[']) && e.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()),
+                    "adbd endpoint {e:?} is neither /dev/X nor ADDR:PORT");
+            opts.extend(["--tcp".to_string(), e.to_string()]);
+        }
     }
-    v.push(on.into());
     if verbose {
-        v.extend(["-v".to_string(), "-v".to_string()]);
+        opts.extend(["-v".to_string(), "-v".to_string()]);
     }
-    Ok(v)
+    let Some(g) = glob else {
+        return Ok([vec![BIN.to_string()], opts].concat());
+    };
+    // no match yet: exit after a pause, and KeepAlive starts the job again
+    let script = format!("for d in {g}; do [ -e \"$d\" ] && exec {BIN} --tty \"$d\" {}; done; sleep 10", opts.join(" "));
+    Ok(vec!["/bin/sh".into(), "-c".into(), script])
+}
+
+fn xml_text(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 /// The nocry-adbd job, run by launchd at boot and restarted when it exits; its stderr goes to /var/log/nocry-adbd.log.
 pub fn adbd_plist(args: &[String]) -> String {
-    let a: String = args.iter().map(|x| format!("\t\t<string>{x}</string>\n")).collect();
+    let a: String = args.iter().map(|x| format!("\t\t<string>{}</string>\n", xml_text(x))).collect();
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.anathema.nocry-adbd</string>\n\t<key>ProgramArguments</key>\n\t<array>\n{a}\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<true/>\n\t<key>StandardErrorPath</key>\n\t<string>/private/var/log/nocry-adbd.log</string>\n</dict>\n</plist>\n")
 }
 
@@ -590,7 +609,7 @@ pub fn headless(t: &mut Tree, adbd: Option<(&Path, &[String])>) -> Result<()> {
     }
     t.put("Library/LaunchDaemons/com.anathema.bootmark.plist", BOOTMARK.as_bytes(), 0o644)?;
     if let Some((bin, args)) = adbd {
-        t.say(format!("== headless: nocry-adbd {} (unauthenticated root shell there)", args[1..].join(" ")));
+        t.say(format!("== headless: nocry-adbd job {:?} (unauthenticated root shell there)", args.join(" ")));
         t.install(bin, "usr/local/sbin/nocry-adbd", 0o755)?;
         t.put("Library/LaunchDaemons/com.anathema.nocry-adbd.plist", adbd_plist(args).as_bytes(), 0o644)?;
     }
@@ -1200,8 +1219,14 @@ mod tests {
         let args = adbd_args("/dev/cu.serial1", true).unwrap();
         assert_eq!(args[1..], ["--tty", "/dev/cu.serial1", "-v", "-v"]);
         assert_eq!(adbd_args("127.0.0.1:5555", false).unwrap()[1..], ["--tcp", "127.0.0.1:5555"]);
+        let g = adbd_args("/dev/cu.pci-serial*,0.0.0.0:5555", false).unwrap();
+        assert_eq!(g[..2], ["/bin/sh", "-c"]);
+        assert_eq!(g[2], "for d in /dev/cu.pci-serial*; do [ -e \"$d\" ] && exec /usr/local/sbin/nocry-adbd --tty \"$d\" --tcp 0.0.0.0:5555; done; sleep 10");
+        assert!(adbd_plist(&g).contains("&amp;&amp; exec"));
+        assert!(adbd_args("/dev/a*,/dev/b*", false).is_err());
         assert!(adbd_args("cu.serial1", false).is_err());
         assert!(adbd_args("/dev/x<y", false).is_err());
+        assert!(adbd_args("/dev/x;reboot", false).is_err());
         headless(&mut t, Some((&bin, &args))).unwrap();
         let r = tmp.0.join("root");
         let pl = |rel: &str| parse_any(&fs::read(r.join(rel)).unwrap()).unwrap().0;

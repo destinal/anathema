@@ -228,10 +228,27 @@ Opt-in, for test machines. Set `M27_HEADLESS=1` for both `70-stick-portable.sh` 
   serial card), through an override (`gen_serial_override.py`) that sets `OSBundleRequired` so the kernel matches it
   at boot and raises the driver's 2 KiB queues to 32 KiB. In QEMU it appears as `/dev/cu.pci-serial<PCI slot>`,
   e.g. `/dev/cu.pci-serial5`; pin the slot with `-device pci-serial,addr=N` if the name has to stay put;
-- with `ADBD=<nocry-adbd binary>` and `ADBD_ON=/dev/cu.X` or `ADDR:PORT`, the target runs nocry-adbd from launchd
+- with `ADBD=<nocry-adbd binary>` and `ADBD_ON` (comma-separated: serial lines `/dev/cu.X`, one of which may be a
+  glob such as `/dev/cu.pci-serial*`, and addresses `ADDR:PORT`), the target runs nocry-adbd from launchd
   (KeepAlive). **That is a root shell without authentication** for whoever reaches the line or port: use it only
   on a test machine, and with tcp bind it to an address nobody else reaches (QEMU user networking with a `hostfwd`
   on 127.0.0.1).
+
+The recipe for a VM you adb into over serial, whatever its network does:
+
+```
+M27_HEADLESS=1 ./70-stick-portable.sh
+M27_HEADLESS=1 ADBD=$WORK/adbd/nocry-adbd ADBD_ON='/dev/cu.pci-serial*' ./81-install-host.sh && ./82-disk-host.sh
+./91-headless-vm.sh start      # returns once adb answers (about a minute)
+adb -s 127.0.0.1:6555 shell
+./91-headless-vm.sh stop
+```
+
+`nocry-adbd` comes from `tools/m27/adbd/build.sh OUTDIR`, and the bridge `91-headless-vm.sh` runs on the host from
+`tools/m27/adbd/adb-serial-bridge.py` (`BRIDGE=` for another path). The VM has no network unless `NET=1`; every
+start is a fresh boot (the target is `snapshot=on`). Measured in QEMU on 4 CPUs: adb answers 56 s after QEMU starts,
+a 1 MiB push takes ~20 s and a pull ~9 s with matching SHA-256, and a restarted bridge is served again within a
+second.
 
 `M27_CPUS=N` sets the stick's `cpus=` boot-arg (default 1); `M27_CPUS=0` leaves it out.
 
