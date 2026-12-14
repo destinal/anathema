@@ -238,6 +238,14 @@ case ${M27_WIFI:-} in
 esac
 
 # ---- 4. kext collection (+ the IONDRV timing patch)
+# M27_HEADLESS=1 (opt-in, the target needs m27-headless too, see 81-install-host.sh): a line for a daemon next to
+# the kernel console on COM1: AppleVirtIO's console (27.3 KDK; QEMU's virtio-serial-pci with a virtconsole port,
+# /dev/cu.<the port's name> in the guest), which needs IOSerialFamily. The device has to be the legacy one without
+# MSI-X, see 91-headless-vm.sh.
+HL_ROOTS=
+if [ "${M27_HEADLESS:-0}" = 1 ]; then
+  HL_ROOTS="com.apple.iokit.IOSerialFamily com.apple.driver.AppleVirtIO"
+fi
 log "kcbuild (a few minutes)"
 O=$S/ext_ovr
 python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
@@ -254,7 +262,7 @@ python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
   --drop-lib com.apple.driver.AppleEFINVRAM --drop-lib com.apple.driver.AppleBusPowerController \
   --codeless com.apple.driver.AppleMobileFileIntegrity --base 0xffffff8002000000 --out "$S/xkc_raw.bin" \
   $(cat "$REPO/tools/kc-roots.txt") com.apple.iokit.IOSurface com.apple.iokit.IOAcceleratorFamily2 com.apple.AppleGPUWrangler \
-  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel $USBMAP_ROOT $AMFI_ROOT $ACPI_ROOTS $NET_ROOTS >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
+  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel $USBMAP_ROOT $AMFI_ROOT $ACPI_ROOTS $NET_ROOTS $HL_ROOTS ${M27_KC_EXTRA_ROOTS:-} >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
 python3 -I - "$S/xkc_raw.bin" "$S/xkc.bin" <<'PY'
 import sys
 d = bytearray(open(sys.argv[1], 'rb').read())
@@ -283,7 +291,9 @@ cp "$M27T/debian/xmark-273.bin" "$S/xmark.bin"
 # full m27aot crash reports (symbol names, exception text, registers) on the local console: on for these test sticks,
 # since whoever boots one wants them; M27_CRASH_DETAIL=0 leaves only the two-line summary. Nothing leaves the machine.
 CRASH_ARGS=" m27aot_crash_detail=1"; [ "${M27_CRASH_DETAIL:-1}" = 0 ] && CRASH_ARGS=""
-printf '%s' "-v keepsyms=1 debug=0x14e npci=0x3000 dart=0 cpus=1 kt_fixed_zones=200 kt_var_heaps=6 rd=uuid boot-uuid=${BOOT_UUID} ipc_control_port_options=0 serial=3 anxlog=1 dk=0x8001 anxcsrint=1${CRASH_ARGS}" >"$S/xargs.txt"
+# M27_CPUS: the cpus= boot-arg (default 1, the tested value); M27_CPUS=0 leaves it out so the kernel uses every CPU
+CPUS_ARG=" cpus=${M27_CPUS:-1}"; [ "${M27_CPUS:-1}" = 0 ] && CPUS_ARG=
+printf '%s' "-v keepsyms=1 debug=0x14e npci=0x3000 dart=0${CPUS_ARG} kt_fixed_zones=200 kt_var_heaps=6 rd=uuid boot-uuid=${BOOT_UUID} ipc_control_port_options=0 serial=3 anxlog=1 dk=0x8001 anxcsrint=1${CRASH_ARGS}" >"$S/xargs.txt"
 printf '1' >"$S/xpatch-amd"
 
 # ---- 9. the stick image: 200 MiB FAT32 superfloppy, written with mkfs.vfat + mtools (no mount, no root)

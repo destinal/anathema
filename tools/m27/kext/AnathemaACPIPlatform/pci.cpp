@@ -71,7 +71,7 @@ void anacpiConfigWrite(unsigned bus, unsigned dev, unsigned fn, unsigned reg, ui
 // IOPCIDevice::ioRead*/ioWrite*(offset, map) use offset + map->getVirtualAddress() as the port, so the map of an I/O
 // BAR has to report its first port as its address. A physical range (IODeviceMemory::withRange(0, 0x10000), what
 // this was) gives no such map: mapping a sub-range of it failed, mapDeviceMemoryWithRegister returned NULL for every
-// I/O BAR, and Apple16X50Serial never started on QEMU's pci-serial (I/O BAR 0). Here the map of ports [P, P+len)
+// I/O BAR, and a driver that needs one (a legacy VirtIO device: its registers are I/O BAR 0) never started. Here the map of ports [P, P+len)
 // is that of a kernel-task virtual range at P mapped into the kernel task, which xnu hands back as a static map at P
 // without touching the VM: only the address is used, as a port number.
 OSDefineMetaClassAndStructors(AnathemaIOSpace, IOGeneralMemoryDescriptor);

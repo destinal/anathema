@@ -558,8 +558,8 @@ pub const HEADLESS_OFF: &[&str] = &[
 pub const BOOTMARK: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.anathema.bootmark</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/bin/sh</string>\n\t\t<string>-c</string>\n\t\t<string>b=$(/usr/sbin/sysctl -n kern.boottime | /usr/bin/sed 's/^{ sec = \\([0-9]*\\).*/\\1/'); n=$(/bin/date +%s); w=no; /usr/bin/touch /private/var/db/.anathema-rw 2&gt;/dev/null &amp;&amp; w=yes; echo \"anathema-booted: $((n-b))s after kernel start, root rw ${w}, ttys: $(/bin/ls /dev/cu.* 2&gt;/dev/null | /usr/bin/tr '\\n' ' ')\" &gt; /dev/console</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n</dict>\n</plist>\n";
 
 /// How nocry-adbd is reached, as `ProgramArguments`: a comma-separated list of serial lines (`/dev/cu.X`, its
-/// `--tty`) and addresses (`ADDR:PORT`, its `--tcp`). One serial line may be a glob (`/dev/cu.pci-serial*`): the job
-/// then serves the first device that matches, whatever PCI slot the port is in. Every endpoint is an unauthenticated
+/// `--tty`) and addresses (`ADDR:PORT`, its `--tcp`). One serial line may be a glob (`/dev/cu.usbserial*`): the job
+/// then serves the first device that matches, whatever the port's suffix is. Every endpoint is an unauthenticated
 /// root shell for whoever reaches it.
 pub fn adbd_args(on: &str, verbose: bool) -> Result<Vec<String>> {
     const BIN: &str = "/usr/local/sbin/nocry-adbd";
@@ -616,12 +616,26 @@ pub fn headless(t: &mut Tree, adbd: Option<(&Path, &[String])>) -> Result<()> {
     Ok(())
 }
 
+/// What `m27-vm` builds: a QEMU test machine with or without the desktop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VmKind {
+    Headless,
+    Desktop,
+}
+
 /// The part of [`system_fixes`] that has to be done on the running system. launchd runs it at boot and again
 /// whenever loginwindow's preferences change. Every part checks first and does nothing when it is already done.
 pub const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
 
 pub const BOOTFIX_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.bootfix.plist");
 
+/// The crash reporter jobs apply used to turn off (fix5/fix68). They stay on now: with them a crashing daemon
+/// leaves a report in /Library/Logs/DiagnosticReports, and nothing went wrong with them on at 4 CPUs in QEMU.
+pub const VM_CRASH_JOBS: [&str; 3] = [
+    "System/Library/LaunchDaemons/com.apple.ReportCrash.Root.plist",
+    "System/Library/LaunchDaemons/com.apple.osanalytics.osanalyticshelper.plist",
+    "System/Library/LaunchAgents/com.apple.ReportCrash.plist",
+];
 /// coreaudiod only stayed up with this HAL plug-in out of the way (it is for Apple's own audio hardware).
 pub const VM_MACAUDIO: &str = "System/Library/Audio/Plug-Ins/HAL/MacAudio.driver";
 
@@ -639,6 +653,36 @@ pub fn system_fixes(t: &mut Tree) -> Result<()> {
     // a Windows checkout of this repository may hold both files with CRLF line ends, and /bin/sh would not run that
     t.put("usr/local/sbin/anathema-bootfix", BOOTFIX_SH.replace("\r\n", "\n").as_bytes(), 0o755)?;
     t.put("Library/LaunchDaemons/com.anathema.bootfix.plist", BOOTFIX_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)
+}
+
+/// `m27-vm`: a QEMU test machine, on a tree m27-apply has been over. Both kinds get the boot marker and nocry-adbd
+/// when given; `Headless` also turns the GUI jobs off and `Desktop` turns them back on (the tree may have been
+/// headless before). It repeats [`system_fixes`] and turns the crash reporter jobs on, for trees an older m27-apply
+/// made. Running it again, or with the other kind, is fine.
+pub fn vm(t: &mut Tree, kind: VmKind, adbd: Option<(&Path, &[String])>) -> Result<()> {
+    const DISABLED: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
+    t.say(format!("== vm: {kind:?}"));
+    t.put("Library/LaunchDaemons/com.anathema.bootmark.plist", BOOTMARK.as_bytes(), 0o644)?;
+    for j in HEADLESS_OFF {
+        if kind == VmKind::Headless || t.exists(DISABLED) {
+            t.defaults_write(DISABLED, j, Value::Bool(kind == VmKind::Headless), 0o644)?;
+        }
+    }
+    if let Some((bin, args)) = adbd {
+        t.say(format!("== vm: nocry-adbd job {:?} (unauthenticated root shell there)", args.join(" ")));
+        t.install(bin, "usr/local/sbin/nocry-adbd", 0o755)?;
+        t.put("Library/LaunchDaemons/com.anathema.nocry-adbd.plist", adbd_plist(args).as_bytes(), 0o644)?;
+    }
+    // a tree an older m27-apply has been over still has them off
+    for f in VM_CRASH_JOBS {
+        let off = format!("{f}.off");
+        if t.exists(&off) && !t.exists(f) {
+            t.rename(&off, f)?;
+            t.say(format!("on {f}"));
+        }
+    }
+    system_fixes(t)?;
+    Ok(())
 }
 
 /// fix273mb, fix273ksa, fix273sa of apply.sh: what keeps the menu bar (apps' menus, clock, Control Center) from drawing.
@@ -1255,15 +1299,38 @@ mod tests {
     }
 
     #[test]
-    fn system_fixes_twice() {
-        let tmp = Tmp::new("sysfix");
+    fn vm_kinds_and_fixes() {
+        let tmp = Tmp::new("vm");
         let r = tmp.0.join("root");
+        let bin = tmp.0.join("adbd.bin");
+        fs::write(&bin, b"\xcf\xfa\xed\xfe").unwrap();
+        for f in VM_CRASH_JOBS {
+            fs::create_dir_all(r.join(f).parent().unwrap()).unwrap();
+            fs::write(r.join(format!("{f}.off")), b"x").unwrap();
+        }
         fs::create_dir_all(r.join(VM_MACAUDIO)).unwrap();
         let mut t = Tree::new(&r);
+        // serial line and tcp together: adb over the VirtIO console and over Ethernet
+        let args = adbd_args("/dev/cu.adb,0.0.0.0:5555", false).unwrap();
+        assert_eq!(args[1..], ["--tty", "/dev/cu.adb", "--tcp", "0.0.0.0:5555"]);
         let pl = |rel: &str| parse_any(&fs::read(r.join(rel)).unwrap()).unwrap().0;
-        // a second run changes nothing
+        const D: &str = "private/var/db/com.apple.xpc.launchd/disabled.plist";
+        // a desktop on a fresh tree writes no disabled.plist at all
+        vm(&mut t, VmKind::Desktop, None).unwrap();
+        assert!(!r.join(D).exists());
+        vm(&mut t, VmKind::Headless, Some((&bin, &args))).unwrap();
+        for j in HEADLESS_OFF {
+            assert!(matches!(pl(D).get(j), Some(Value::Bool(true))), "{j}");
+        }
+        // and a desktop on a tree that was headless turns the GUI jobs back on; a second run changes nothing
         for _ in 0..2 {
-            system_fixes(&mut t).unwrap();
+            vm(&mut t, VmKind::Desktop, Some((&bin, &args))).unwrap();
+            for j in HEADLESS_OFF {
+                assert!(matches!(pl(D).get(j), Some(Value::Bool(false))), "{j}");
+            }
+            for f in VM_CRASH_JOBS {
+                assert!(r.join(f).exists() && !r.join(format!("{f}.off")).exists(), "{f}");
+            }
             assert!(!r.join(VM_MACAUDIO).exists() && r.join(format!("{VM_MACAUDIO}.disabled-by-anathema")).is_dir());
         }
         assert!(matches!(pl("Library/Preferences/com.apple.loginwindow.plist").get("autoLoginUserScreenLocked"), Some(Value::Bool(false))));
@@ -1275,6 +1342,7 @@ mod tests {
         assert!(sh.starts_with("#!/bin/sh\n") && sh.contains("autoLoginUserScreenLocked") && sh.contains("/System/Volumes/Data"));
         assert!(!sh.contains('\r'));
         assert_eq!(t.mode_of("usr/local/sbin/anathema-bootfix").unwrap(), 0o755);
+        assert!(pl("Library/LaunchDaemons/com.anathema.nocry-adbd.plist").get("ProgramArguments").is_some());
     }
 
     #[test]
@@ -1286,9 +1354,9 @@ mod tests {
         let args = adbd_args("/dev/cu.serial1", true).unwrap();
         assert_eq!(args[1..], ["--tty", "/dev/cu.serial1", "-v", "-v"]);
         assert_eq!(adbd_args("127.0.0.1:5555", false).unwrap()[1..], ["--tcp", "127.0.0.1:5555"]);
-        let g = adbd_args("/dev/cu.pci-serial*,0.0.0.0:5555", false).unwrap();
+        let g = adbd_args("/dev/cu.usbserial*,0.0.0.0:5555", false).unwrap();
         assert_eq!(g[..2], ["/bin/sh", "-c"]);
-        assert_eq!(g[2], "for d in /dev/cu.pci-serial*; do [ -e \"$d\" ] && exec /usr/local/sbin/nocry-adbd --tty \"$d\" --tcp 0.0.0.0:5555; done; sleep 10");
+        assert_eq!(g[2], "for d in /dev/cu.usbserial*; do [ -e \"$d\" ] && exec /usr/local/sbin/nocry-adbd --tty \"$d\" --tcp 0.0.0.0:5555; done; sleep 10");
         assert!(adbd_plist(&g).contains("&amp;&amp; exec"));
         assert!(adbd_args("/dev/a*,/dev/b*", false).is_err());
         assert!(adbd_args("cu.serial1", false).is_err());

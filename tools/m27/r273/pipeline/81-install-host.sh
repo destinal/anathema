@@ -24,6 +24,13 @@ dd if="$DEBDIR/$NAME.inst.img" bs=1M skip=1 ${MAIN_MB:+count="$MAIN_MB"} status=
 for t in overlay signed; do "$AM" m27-untar "$DEBDIR/$NAME.$t.tar" --out "$TREE" --meta "$META"; done
 log "apply (replaces guest/apply.sh)"
 "$AM" m27-apply "$TREE" --payload "$WORK/payload" --meta "$META" ${DONOR_DSLOCAL:+--donor-dslocal "$DONOR_DSLOCAL"}
+# M27_HEADLESS=1 (opt-in): no WindowServer/loginwindow and a boot marker on the serial console. With ADBD=binary
+# and ADBD_ON=/dev/cu.X (a serial line) or ADDR:PORT (tcp), nocry-adbd too: an unauthenticated root shell for whoever
+# reaches that line or port (ADBD_VERBOSE=1: -v -v into /var/log/nocry-adbd.log). Needs the M27_HEADLESS=1 stick too
+if [ "${M27_HEADLESS:-0}" = 1 ]; then
+  "$AM" m27-headless "$TREE" --meta "$META" ${ADBD:+--adbd "$ADBD" --adbd-on "${ADBD_ON:?ADBD needs ADBD_ON}"} \
+    ${ADBD_VERBOSE:+--adbd-verbose "$ADBD_VERBOSE"}
+fi
 UUID=$(python3 -c 'import uuid; print(str(uuid.uuid4()).upper())')
 log "mkfs: volume UUID $UUID"
 "$AM" apfs-mkfs "$DEBDIR/$NAME.container.img" --name M27 --uuid "$UUID" --from-dir "$TREE" --meta "$META"
