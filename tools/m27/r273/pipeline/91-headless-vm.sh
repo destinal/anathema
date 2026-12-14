@@ -28,7 +28,7 @@
 # VIRTIO=1: modern VirtIO all round instead of the above: the console as a modern device, the target on
 #   virtio-blk-pci, a virtio-net-pci on QEMU user networking and a virtio-sound-pci (AUDIODEV, default none; e.g.
 #   pipewire). It needs a QEMU with PCI capabilities linked in ascending order, which stock QEMU does not do (the
-#   first reason above): tools/qemu/ax200/build.sh builds one, pass it as QEMU=. The guest's adb tcp port 5555 (an
+#   first reason above): docs/qemu-patches.md says where to get one, pass it as QEMU=. The guest's adb tcp port 5555 (an
 #   image of 92-vm-images.sh listens there) is forwarded to 127.0.0.1:$ADB_TCP_PORT (ADB_PORT + 1): adb over
 #   Ethernet next to adb over the console.
 # DESKTOP=1: a window (DISPLAY_MODE, default gtk) with a USB keyboard and tablet, for an image with the GUI on.

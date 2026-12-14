@@ -19,7 +19,7 @@
 #            $WORK/stick/stick.img   the stick, built here when missing: 70-stick-portable.sh with M27_HEADLESS=1
 #                                    M27_NET=1 (serial + VirtIO kexts, Ethernet); REBUILD_STICK=1 builds it again
 #   outputs: the two files per kind above, and $DEBDIR/$NAME-<kind>.uuid; FORCE=1 replaces existing ones
-# Then, for example (VIRTIO=1 needs the QEMU of tools/qemu/ax200/build.sh, see 91-headless-vm.sh):
+# Then, for example (VIRTIO=1 needs a patched QEMU, see docs/qemu-patches.md and 91-headless-vm.sh):
 #   NAME=$NAME-desktop VIRTIO=1 DESKTOP=1 QEMU=~/anathema-qemu/build/qemu-system-x86_64 ./91-headless-vm.sh start
 set -euo pipefail
 . "$(dirname "$0")/config.sh"
