@@ -542,7 +542,6 @@ pub fn windowserver_env(t: &mut Tree) -> Result<()> {
 
 const NECP: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.anathema.necp</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/usr/sbin/sysctl</string>\n\t\t<string>-w</string>\n\t\t<string>net.necp.drop_management_level=0</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<false/>\n</dict>\n</plist>\n";
 const NETDETECT: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>com.anathema.netdetect</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>/usr/sbin/networksetup</string>\n\t\t<string>-detectnewhardware</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>StartInterval</key>\n\t<integer>30</integer>\n</dict>\n</plist>\n";
-const FEATUREFLAGS: &str = "#!/bin/sh\n/usr/libexec/init_featureflags.real \"$@\"\necho \"m27: init_featureflags exited $? (ignored)\" > /dev/console\nexit 0\n";
 const MENUBAR_FF: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>MenuBarQFA</key>\n\t<dict>\n\t\t<key>Enabled</key>\n\t\t<false/>\n\t</dict>\n\t<key>LiveActivitiesQFA</key>\n\t<dict>\n\t\t<key>Enabled</key>\n\t\t<false/>\n\t</dict>\n</dict>\n</plist>\n";
 pub const KSA: &str = "System/Library/CoreServices/KeyboardSetupAssistant.app";
 
@@ -576,6 +575,8 @@ pub fn menu_bar(t: &mut Tree) -> Result<()> {
     t.set("private/var/db/com.apple.xpc.launchd/disabled.501.plist", Some(0), Some(0), Some(0o644));
     Ok(())
 }
+
+const FEATUREFLAGS: &str = "#!/bin/sh\n/usr/libexec/init_featureflags.real \"$@\"\necho \"m27: init_featureflags exited $? (ignored)\" > /dev/console\nexit 0\n";
 
 /// fix273c: put init_featureflags behind an exit-0 wrapper. A second run must not move the wrapper itself to
 /// `.real`: it would then call itself forever at boot.
@@ -1007,17 +1008,6 @@ mod tests {
     }
 
     #[test]
-    fn featureflags_wrapper_twice_keeps_the_real_binary() {
-        let tmp = Tmp::new("ffwrap");
-        let mut t = Tree::new(&tmp.0);
-        t.put("usr/libexec/init_featureflags", b"real", 0o755).unwrap();
-        featureflags_wrapper(&mut t).unwrap();
-        featureflags_wrapper(&mut t).unwrap();
-        assert_eq!(fs::read(t.p("usr/libexec/init_featureflags.real")).unwrap(), b"real");
-        assert_eq!(fs::read(t.p("usr/libexec/init_featureflags")).unwrap(), FEATUREFLAGS.as_bytes());
-    }
-
-    #[test]
     fn menu_bar_flags_ksa_and_siriactionsd() {
         let tmp = Tmp::new("menubar");
         let mut t = Tree::new(&tmp.0);
@@ -1038,6 +1028,17 @@ mod tests {
         assert_eq!((t.meta[du]["uid"].as_u64(), t.meta[du]["gid"].as_u64(), t.meta[du]["mode"].as_u64()), (Some(0), Some(0), Some(0o644)));
         // a second pass (KSA already moved) changes nothing and doesn't fail
         menu_bar(&mut t).unwrap();
+    }
+
+    #[test]
+    fn featureflags_wrapper_twice_keeps_the_real_binary() {
+        let tmp = Tmp::new("ffwrap");
+        let mut t = Tree::new(&tmp.0);
+        t.put("usr/libexec/init_featureflags", b"real", 0o755).unwrap();
+        featureflags_wrapper(&mut t).unwrap();
+        featureflags_wrapper(&mut t).unwrap();
+        assert_eq!(fs::read(t.p("usr/libexec/init_featureflags.real")).unwrap(), b"real");
+        assert_eq!(fs::read(t.p("usr/libexec/init_featureflags")).unwrap(), FEATUREFLAGS.as_bytes());
     }
 
     #[test]
