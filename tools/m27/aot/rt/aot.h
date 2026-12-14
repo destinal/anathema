@@ -50,17 +50,19 @@ typedef struct cpu {
     u64 stack_lo, stack_hi;
     u64 depth;
     u64 nzcv; /* flags across unit boundaries: N<<3 | Z<<2 | C<<1 | V */
-    /* exceptions (aot_eh.c): the _Unwind_Exception now passing through lifted frames, and the x86 -> arm
-     * entries that are active on this thread, innermost first */
-    u64 exc;
+    /* exceptions (aot_eh.c): the x86 -> arm entries that are active on this thread, innermost first */
     struct erec *erec;
 } cpu_t;
 
-/* A lifted frame does not unwind natively: after every call it looks at c->exc and, if an exception is
- * parked there, lets aot_eh_unwind land on the call site's landing pad or pop the arm frame. */
-#define EXC __builtin_expect(c->exc != 0, 0)
+/* A lifted frame does not unwind natively: after every call it looks at CEXC(c) and, if an exception (an
+ * _Unwind_Exception) is parked there, lets aot_eh_unwind land on the call site's landing pad or pop the arm
+ * frame. The word sits just before the cpu_t (aot_cpu allocates CPU_PRE bytes in front): the check is in
+ * the code after every call, and at -8 it is three bytes shorter than a field past the registers. */
+#define CPU_PRE 64
+#define CEXC(c) (((u64 *)(c))[-1])
+#define EXC __builtin_expect(CEXC(c) != 0, 0)
 /* key: the call's address - image base (or its unwind range's start), bit 0 set when the site has no
- * landing pad. Returns 1 to land (x0, x1 = exception, selector; c->exc clear), 0 after popping the frame. */
+ * landing pad. Returns 1 to land (x0, x1 = exception, selector; CEXC clear), 0 after popping the frame. */
 int aot_eh_unwind(cpu_t *c, u64 key);
 void aot_eh_init(void);
 
@@ -189,7 +191,7 @@ typedef struct xframe {
     u64 orax, ordx, orcx, or8; /* 240 */
     u64 or12, or13, or14; /* 272 */
     u64 exc;         /* 296: set when the call ended in an exception instead of returning; the o* fields
-                      * are then not written. The caller parks it in c->exc and returns */
+                      * are then not written. The caller parks it in CEXC(c) and returns */
     v128 oxmm[4];    /* 304 */
 } xframe;
 void aot_xcall(xframe *f);

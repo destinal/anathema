@@ -1,7 +1,7 @@
 //! The arm64 binary's exception tables, as far as the lifter needs them: `__unwind_info` (address range ->
 //! compact encoding and LSDA) and the call-site tables of the LSDAs in `__gcc_except_tab`.
 //!
-//! Lifted code does not unwind natively. An exception that reaches it is parked in `c->exc`, and every call
+//! Lifted code does not unwind natively. An exception that reaches it is parked in `CEXC(c)`, and every call
 //! is followed by a check that hands a parked exception to the runtime (rt/aot_eh.c), which either lands on
 //! the call site's landing pad or pops the arm frame. The lifter therefore needs two things from here: which
 //! call sites have a landing pad (it becomes a label the check can jump to), and what to pass the runtime to

@@ -49,7 +49,7 @@ static void aot_free_cpu(void *p) {
     cpu_t *c = p;
     if (c->stack_lo)
         munmap((void *)c->stack_lo, c->stack_hi - c->stack_lo);
-    free(c);
+    free((u8 *)c - CPU_PRE);
 }
 
 static void aot_key_init(void) {
@@ -609,10 +609,10 @@ cpu_t *aot_cpu(void) {
     if (__builtin_expect(c != NULL, 1))
         return c;
     void *mem = NULL;
-    if (posix_memalign(&mem, 64, sizeof(cpu_t)) != 0)
+    if (posix_memalign(&mem, 64, CPU_PRE + sizeof(cpu_t)) != 0)
         abort();
-    c = mem;
-    memset(c, 0, sizeof *c);
+    memset(mem, 0, CPU_PRE + sizeof(cpu_t));
+    c = (cpu_t *)((u8 *)mem + CPU_PRE); /* CEXC(c) is the word before it */
     void *st = mmap(NULL, ARM_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (st == MAP_FAILED)
         abort();
@@ -662,8 +662,8 @@ void aot_enter_c(eframe *f) {
     c->erec = er.prev;
     c->depth--;
     /* an exception that no lifted frame took goes on in the x86 caller: aot_enter resumes it */
-    f->exc = c->exc;
-    c->exc = 0;
+    f->exc = CEXC(c);
+    CEXC(c) = 0;
     f->orax = c->x[0];
     f->ordx = c->x[1];
     f->orcx = c->x[2];
@@ -891,7 +891,7 @@ static void xcall_words(cpu_t *c, u64 target, u64 *st, u64 n) {
     f.erec = c->erec;
     aot_xcall(&f);
     if (__builtin_expect(f.exc != 0, 0)) {
-        c->exc = f.exc; /* the callee threw: nothing was returned, and x21 must stay as it is */
+        CEXC(c) = f.exc; /* the callee threw: nothing was returned, and x21 must stay as it is */
         return;
     }
     c->x[0] = f.orax;

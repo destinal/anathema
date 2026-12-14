@@ -8,8 +8,8 @@
  *     caller of the aot_enter this lifted code was entered through, so the unwinder steps over all the
  *     lifted frames in between at once. The personality answers for them: in the search phase it walks the
  *     arm frames by the arm binary's own tables and says whether one of them has a handler; in the cleanup
- *     phase it always takes the exception, makes aot_xcall return with it, and its caller parks it in c->exc.
- *   Lifted code looks at c->exc after every call (lift.rs eh_check) and calls aot_eh_unwind, which lands on
+ *     phase it always takes the exception, makes aot_xcall return with it, and its caller parks it in CEXC(c).
+ *   Lifted code looks at CEXC(c) after every call (lift.rs eh_check) and calls aot_eh_unwind, which lands on
  *     the landing pad of that call site if the arm LSDA has a cleanup or a matching handler there, and
  *     otherwise pops the arm frame so the lifted function can return to the next check.
  *   aot_enter (x86 -> arm) gets a plain unwind rule. When lifted code comes back to it with the exception
@@ -451,7 +451,7 @@ static void areg_load(areg *r, const cpu_t *c) {
 int aot_eh_unwind(cpu_t *c, u64 key) {
     u64 off = key & ~1ull, start, lsda;
     u32 enc;
-    struct _Unwind_Exception *ue = (struct _Unwind_Exception *)(uintptr_t)c->exc;
+    struct _Unwind_Exception *ue = (struct _Unwind_Exception *)(uintptr_t)CEXC(c);
     if (!eh_lookup(off, &start, &enc, &lsda)) eh_die("it reached a function with no unwind info", off);
     if (!(key & 1) && lsda) {
         eh_hit h;
@@ -469,7 +469,7 @@ int aot_eh_unwind(cpu_t *c, u64 key) {
                   (unsigned long long)off, (unsigned long long)h.pad, (long long)h.sel);
             c->x[0] = (u64)(uintptr_t)ue;
             c->x[1] = (u64)h.sel;
-            c->exc = 0;
+            CEXC(c) = 0;
             return 1;
         }
     }

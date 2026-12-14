@@ -490,7 +490,7 @@ static void call_typed(cpu_t *c, u64 target, u64 stret_target, const asig *s) {
     f.erec = c->erec;
     aot_xcall(&f);
     if (__builtin_expect(f.exc != 0, 0)) {
-        c->exc = f.exc;
+        CEXC(c) = f.exc;
         return;
     }
     if (s->ret.kind == K_VOID) return;
@@ -603,7 +603,7 @@ static void call_va(cpu_t *c, u64 target, u32 fixed, const char *kinds, int n) {
     f.erec = c->erec;
     aot_xcall(&f);
     if (__builtin_expect(f.exc != 0, 0)) {
-        c->exc = f.exc;
+        CEXC(c) = f.exc;
         return;
     }
     c->x[0] = f.orax;
@@ -992,8 +992,8 @@ void aot_enter_typed_c(eframe *f) {
     te->fn(c, (u32)te->entry);
     c->erec = er.prev;
     /* an exception that no lifted frame took goes on in the x86 caller: aot_enter_typed resumes it */
-    f->exc = c->exc;
-    c->exc = 0;
+    f->exc = CEXC(c);
+    CEXC(c) = 0;
     memset(f->oxmm, 0, sizeof f->oxmm);
     f->orax = c->x[0];
     f->ordx = c->x[1];
