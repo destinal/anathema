@@ -224,9 +224,10 @@ Opt-in, for test machines. Set `M27_HEADLESS=1` for both `70-stick-portable.sh` 
 - the target gets `anathema-media m27-headless`: `com.apple.WindowServer` and `com.apple.loginwindow` are disabled in
   launchd's `disabled.plist` (nothing is removed; `launchctl enable system/LABEL` brings them back), and a job prints
   `anathema-booted: Ns after kernel start, root rw yes, ttys: ...` on the serial console once launchd runs jobs;
-- the stick also links IOSerialFamily and Apple16X50Serial (for a PCI 16550, QEMU `-device pci-serial`), with an
-  override that only sets `OSBundleRequired` so the kernel matches it at boot. It loads, but in QEMU it does not yet
-  attach to the device: no `/dev/cu.*` appears;
+- the stick also links IOSerialFamily and Apple16X50Serial (a PCI 16550: QEMU `-device pci-serial`, or a PCI
+  serial card), through an override (`gen_serial_override.py`) that sets `OSBundleRequired` so the kernel matches it
+  at boot and raises the driver's 2 KiB queues to 32 KiB. In QEMU it appears as `/dev/cu.pci-serial<PCI slot>`,
+  e.g. `/dev/cu.pci-serial5`; pin the slot with `-device pci-serial,addr=N` if the name has to stay put;
 - with `ADBD=<nocry-adbd binary>` and `ADBD_ON=/dev/cu.X` or `ADDR:PORT`, the target runs nocry-adbd from launchd
   (KeepAlive). **That is a root shell without authentication** for whoever reaches the line or port: use it only
   on a test machine, and with tcp bind it to an address nobody else reaches (QEMU user networking with a `hostfwd`
