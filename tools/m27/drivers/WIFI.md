@@ -130,7 +130,7 @@ dongle does not avoid the transport work.
   user join, leave, power the card and change its MAC. All are opt-in, and the drivers log a warning when they are
   set (details: `tools/m27/kext/AnxWiFi80211/README.md`).
 - Stick: `M27_NET=1 M27_WIFI=native` (or `intel`; `1` still means `intel`) on `70-stick.sh` (Mac) or
-  `70-stick-portable.sh` (Linux). Both download the pinned firmware and Intel's licence with
+  `70-stick-portable.sh` (Linux, with `M27_KEXT_LINUX=1` to build the kexts there). Both download the pinned firmware and Intel's licence with
   `wifi/fetch_firmware.py` unless `IWL_FW` names a file, and put the licence next to the stick.
 - `tools/qemu/ax200` builds QEMU with an emulated AX200 for testing without a card.
 

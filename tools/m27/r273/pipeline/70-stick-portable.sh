@@ -205,6 +205,7 @@ fi
 #           readable by every local user, so anxwifi_psk exposes the Wi-Fi password (sudo sysctl -w net.anxwifi.psk=...
 #           after boot does not); anxwifi_ctl_anybody=1 lets any local user join, leave, power and re-MAC the card.
 #           It is the bring-up and fallback driver.
+[ "${M27_WIFI:-}" = 1 ] && M27_WIFI=intel   # as 70-stick.sh and the docs: 1 means intel
 case ${M27_WIFI:-} in
   "") ;;
   native|intel)

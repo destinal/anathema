@@ -27,7 +27,7 @@ Kernel.framework headers (`tools/m27/kext/fetch_kernel_headers.py`):
     bash tools/m27/kext/AnathemaWiFi/test/run.sh          # host tests: WPA2 4-way handshake, firmware parser
 
 On a stick, step 70: `M27_NET=1 M27_WIFI=native` (AnxWiFi80211) or `M27_NET=1 M27_WIFI=intel` (AnathemaWiFi)
-with `tools/m27/r273/pipeline/70-stick-portable.sh`. The native build also checks our vtables slot by slot
+with `M27_KEXT_LINUX=1 tools/m27/r273/pipeline/70-stick-portable.sh`. The native build also checks our vtables slot by slot
 against `abi/` (`tools/vtcheck.py`, needs `llvm-nm` and `llvm-objdump`).
 
 **Firmware.** Intel's `iwlwifi-cc-a0-77.ucode` is embedded in the kext at build time and is never committed. It is
