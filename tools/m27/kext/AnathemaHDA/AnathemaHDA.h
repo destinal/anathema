@@ -34,6 +34,7 @@ public:
 	bool initHardware(IOService *provider) override;
 	void stop(IOService *provider) override;
 	void free() override;
+	IOReturn performPowerStateChange(IOAudioDevicePowerState from, IOAudioDevicePowerState to, UInt32 *microseconds) override;
 
 	// codec access
 	bool command(UInt32 verb, UInt32 *resp);
@@ -55,6 +56,7 @@ public:
 	void setMute(bool m);
 
 private:
+	void setUpPCI();
 	bool resetController();
 	bool setupRings();
 	bool probeCodec(UInt8 cad);
@@ -113,9 +115,9 @@ public:
 	static IOReturn volumeChanged(OSObject *target, IOAudioControl *c, SInt32 oldV, SInt32 newV);
 	static IOReturn muteChanged(OSObject *target, IOAudioControl *c, SInt32 oldV, SInt32 newV);
 
-private:
 	void stopStream();
 
+private:
 	AnathemaHDADevice *hda = nullptr;
 	IOBufferMemoryDescriptor *bufMem = nullptr;	// the sample buffer the controller DMAs from
 	IOBufferMemoryDescriptor *bdlMem = nullptr;

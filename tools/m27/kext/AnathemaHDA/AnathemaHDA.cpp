@@ -75,7 +75,8 @@ static UInt16 ringSize(UInt8 reg, UInt8 *sel)
 
 bool AnathemaHDADevice::setupRings()
 {
-	ringMem = allocDMA(4096, &ringPhys);
+	if (!ringMem)	// kept over a system sleep
+		ringMem = allocDMA(4096, &ringPhys);
 	if (!ringMem)
 		return false;
 	corb = (volatile UInt32 *)ringMem->getBytesNoCopy();
@@ -336,6 +337,49 @@ void AnathemaHDADevice::setMute(bool m)
 
 // --- device -----------------------------------------------------------------
 
+void AnathemaHDADevice::setUpPCI()
+{
+	pci->setMemoryEnable(true);
+	pci->setBusMasterEnable(true);
+	if (pci->configRead16(kIOPCIConfigVendorID) == 0x8086) {
+		// as Linux's azx_init_pci: traffic class 0 and snooped DMA
+		pci->configWrite8(0x44, (UInt8)(pci->configRead8(0x44) & ~0x07));
+		pci->configWrite16(0x78, (UInt16)(pci->configRead16(0x78) & ~0x0800));
+	}
+}
+
+// System sleep takes the controller's and the codec's power. The family stops the engines before this and starts them
+// again after it, which programs the stream; the link, the rings and the codec are set up here. Idle and active are
+// the same to us.
+IOReturn AnathemaHDADevice::performPowerStateChange(IOAudioDevicePowerState from, IOAudioDevicePowerState to, UInt32 *)
+{
+	if (!regs || !engine || (from == kIOAudioDeviceSleep) == (to == kIOAudioDeviceSleep))
+		return kIOReturnSuccess;
+	if (to == kIOAudioDeviceSleep) {
+		engine->stopStream();
+		w32(INTCTL, 0);
+		w8(CORBCTL, 0);
+		w8(RIRBCTL, 0);
+		return kIOReturnSuccess;
+	}
+	setUpPCI();
+	bool ok = resetController();
+	w32(INTCTL, 0);
+	ok = ok && (r16(STATESTS) & (1u << cad)) && setupRings();
+	if (!ok) {
+		LOG("wake: the codec did not come back (GCTL %08x, STATESTS %04x)", r32(GCTL), r16(STATESTS));
+		return kIOReturnSuccess;	// an error here would hold up the machine's wake
+	}
+	verb12(afg, 0x705, 0x00);
+	IOSleep(10);
+	programPaths();
+	setVolume(volValue);
+	if (muted)
+		setMute(true);
+	LOG("wake: codec %u set up again", cad);
+	return kIOReturnSuccess;
+}
+
 bool AnathemaHDADevice::initHardware(IOService *provider)
 {
 	if (!IOAudioDevice::initHardware(provider))
@@ -344,13 +388,7 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 	if (!pci)
 		return false;
 	pci->retain();
-	pci->setMemoryEnable(true);
-	pci->setBusMasterEnable(true);
-	if (pci->configRead16(kIOPCIConfigVendorID) == 0x8086) {
-		// as Linux's azx_init_pci: traffic class 0 and snooped DMA
-		pci->configWrite8(0x44, (UInt8)(pci->configRead8(0x44) & ~0x07));
-		pci->configWrite16(0x78, (UInt16)(pci->configRead16(0x78) & ~0x0800));
-	}
+	setUpPCI();
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
 	if (!map)
 		return false;
