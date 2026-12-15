@@ -10,6 +10,14 @@ name = "m27aot"
 path = "src/main.rs"
 
 [dependencies]
+# the experimental Cranelift backend (--backend cranelift); Apache-2.0 WITH LLVM-exception
+cranelift-codegen = { version = "0.138", optional = true, default-features = false, features = ["std", "x86"] }
+cranelift-frontend = { version = "0.138", optional = true }
+cranelift-module = { version = "0.138", optional = true }
+cranelift-object = { version = "0.138", optional = true }
+
+[features]
+cranelift = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-module", "dep:cranelift-object"]
 
 [profile.release]
 debug = 1

@@ -1,0 +1,1999 @@
+//! Experimental backend (`--backend cranelift`): each lifting unit becomes Cranelift IR built straight from the arm64
+//! instruction, compiled to x86_64 in this process and written as one Mach-O object, instead of C text for clang.
+//!
+//! The contract with everything else is the C backend's: `U_<addr>(cpu_t *c, u32 e)` per unit, the register file in
+//! `c`, flags passed through `c->nzcv` by units that touch them, bridges `B_<i>(c)` for imports, the runtime's entry
+//! points, and the same exception check after every call (CEXC, aot_eh_unwind). Units use Cranelift's `tail` calling
+//! convention, which for these two arguments is the SysV one plus tail calls, so C units and these call each other
+//! freely. A unit with an instruction this backend does not lift yet goes to the C backend instead (per unit).
+//!
+//! Inside a unit, x0..x30, sp and NZCV live in SSA variables: loaded from `c` at entry and after each call, stored
+//! back (only those written and not known to be unchanged) before each call and exit. Vector registers stay in `c`.
+
+use crate::cfg::{Program, Resolved, Unit};
+use crate::decode::{Addr, AtomOp, BarKind, Ext, ExcKind, Insn, LogOp, Mode, Sh, SP, ZR};
+use crate::lift::Lifter;
+use crate::macho::Macho;
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::types::*;
+use cranelift_codegen::ir::{
+    self, AbiParam, AtomicRmwOp, Block, ExtFuncData, ExternalName, FuncRef, GlobalValue, GlobalValueData, InstBuilder,
+    MemFlagsData, Signature, Type, UserExternalName, UserFuncName, Value,
+};
+use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
+use cranelift_module::{DataId, FuncId, Linkage, Module, ModuleReloc};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+// cpu_t field offsets (rt/aot.h)
+const OFF_SP: i32 = 248;
+const OFF_V: i32 = 256;
+const OFF_FPCR: i32 = 768;
+const OFF_FPSR: i32 = 776;
+const OFF_TPIDR: i32 = 784;
+const OFF_EXCL_ADDR: i32 = 792;
+const OFF_EXCL_VAL: i32 = 800;
+const OFF_EXCL_VAL2: i32 = 808;
+const OFF_NZCV: i32 = 840;
+
+/// runtime functions lifted code calls (SysV): name, params, result
+const RT: &[(&str, &[Type], Option<Type>)] = &[
+    ("aot_icall", &[I64, I64], None),
+    ("aot_icall_sret", &[I64, I64], None),
+    ("aot_eh_unwind", &[I64, I64], Some(I32)),
+    ("aot_bad_branch", &[I64, I64, I64], None),
+    ("aot_fell", &[I64, I64], None),
+    ("aot_brk", &[I64, I64, I32], None),
+    ("aot_svc", &[I64], Some(I32)),
+    ("aot_tsd_base", &[], Some(I64)),
+    ("aot_cntvct", &[], Some(I64)),
+    ("aot_cntfrq", &[], Some(I64)),
+    ("aot_dczva", &[I64], None),
+    ("aot_crc32", &[I32, I64, I32, I32], Some(I32)),
+    ("aot_pacga", &[I64, I64], Some(I64)),
+    ("aot_vinterp", &[I64, I32], None),
+    ("aot_crypto", &[I64, I32, I32, I32, I32], None),
+    ("aot_unsup", &[I64, I64, I32, I64], None),
+];
+
+fn rt_index(name: &str) -> usize {
+    RT.iter().position(|r| r.0 == name).unwrap()
+}
+
+/// What the threads that build functions need to name other symbols.
+struct Names {
+    unit: Vec<FuncId>,
+    bridge: Vec<FuncId>,
+    rt: Vec<FuncId>,
+    img: DataId,
+    cp_zero: DataId,
+}
+
+pub struct Output {
+    pub obj: Vec<u8>,
+    /// units left to the C backend
+    pub fallback: Vec<usize>,
+    pub used_imports: BTreeSet<usize>,
+    /// instruction kind -> number of units that fell back because of it
+    pub why: HashMap<String, usize>,
+    pub insns_done: usize,
+    pub insns_fallback: usize,
+}
+
+fn isa() -> Result<OwnedTargetIsa, String> {
+    let mut f = settings::builder();
+    f.set("opt_level", "speed").map_err(|e| e.to_string())?;
+    f.set("is_pic", "true").map_err(|e| e.to_string())?;
+    f.set("enable_verifier", if std::env::var_os("M27AOT_CL_VERIFY").is_some() { "true" } else { "false" }).map_err(|e| e.to_string())?;
+    let flags = settings::Flags::new(f);
+    let mut b = cranelift_codegen::isa::lookup_by_name("x86_64-apple-darwin").map_err(|e| e.to_string())?;
+    // what clang's x86_64-apple-macos14.0 target assumes (and -mcx16)
+    for k in ["has_sse3", "has_ssse3", "has_sse41", "has_cmpxchg16b"] {
+        b.enable(k).map_err(|e| format!("{k}: {e}"))?;
+    }
+    b.finish(flags).map_err(|e| e.to_string())
+}
+
+fn unit_sig() -> Signature {
+    let mut s = Signature::new(CallConv::Tail);
+    s.params.push(AbiParam::new(I64));
+    s.params.push(AbiParam::new(I32));
+    s
+}
+
+fn sysv_sig(params: &[Type], ret: Option<Type>) -> Signature {
+    let mut s = Signature::new(CallConv::SystemV);
+    s.params.extend(params.iter().map(|&t| AbiParam::new(t)));
+    s.returns.extend(ret.map(AbiParam::new));
+    s
+}
+
+/// Build the object for every unit this backend can lift; the rest is returned as fallback.
+pub fn build(m: &Macho, p: &Program, jobs: usize) -> Result<Output, String> {
+    let isa = isa()?;
+    let builder = ObjectBuilder::new(isa.clone(), "m27aot-clif", cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?;
+    let mut module = ObjectModule::new(builder);
+    let usig = unit_sig();
+    let unit: Vec<FuncId> = p
+        .units
+        .iter()
+        .map(|u| module.declare_function(&format!("U_{:x}", u.entries[0]), Linkage::Export, &usig))
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let bsig = sysv_sig(&[I64], None);
+    let bridge: Vec<FuncId> = (0..m.imports.len())
+        .map(|i| module.declare_function(&format!("B_{i}"), Linkage::Import, &bsig))
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let rt: Vec<FuncId> = RT
+        .iter()
+        .map(|(n, ps, r)| module.declare_function(n, Linkage::Import, &sysv_sig(ps, *r)))
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let img = module.declare_data("__aot_img", Linkage::Import, false, false).map_err(|e| e.to_string())?;
+    let cp_zero = module.declare_data("aot_cp_zero", Linkage::Import, false, false).map_err(|e| e.to_string())?;
+    let names = Names { unit, bridge, rt, img, cp_zero };
+
+    // build and compile in parallel; define in the module (single-threaded) afterwards, in unit order
+    let next = AtomicUsize::new(0);
+    type Done = (usize, Result<(Vec<u8>, u32, Vec<ModuleReloc>), String>);
+    let results: Mutex<Vec<Done>> = Mutex::new(vec![]);
+    let used: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+    let verbose = std::env::var_os("M27AOT_CL_LOG").is_some();
+    std::thread::scope(|sc| {
+        for _ in 0..jobs.max(1) {
+            sc.spawn(|| {
+                let mut lf = Lifter::new(m, p);
+                let mut fbc = FunctionBuilderContext::new();
+                let mut ctx = cranelift_codegen::Context::new();
+                let mut mine = vec![];
+                loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= p.units.len() {
+                        break;
+                    }
+                    let u = &p.units[k];
+                    let r = lift_fn(&mut lf, &names, u, &mut fbc, isa.frontend_config()).and_then(|f| {
+                        ctx.clear();
+                        ctx.func = f;
+                        let code = ctx
+                            .compile(&*isa, &mut ControlPlane::default())
+                            .map_err(|e| format!("codegen: {:?}", e.inner))?;
+                        let bytes = code.code_buffer().to_vec();
+                        let align = code.buffer.min_alignment.max(16);
+                        let rs = code.buffer.relocs().to_vec();
+                        let relocs: Vec<ModuleReloc> = rs.iter().map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, names.unit[k])).collect();
+                        Ok((bytes, align, relocs))
+                    });
+                    if verbose {
+                        if let Err(e) = &r {
+                            eprintln!("m27aot-cl: U_{:x}: {e}", u.entries[0]);
+                        }
+                    }
+                    mine.push((k, r));
+                }
+                results.lock().unwrap().extend(mine);
+                used.lock().unwrap().extend(lf.used_imports.iter().copied());
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|r| r.0);
+    let mut out = Output {
+        obj: vec![],
+        fallback: vec![],
+        used_imports: used.into_inner().unwrap(),
+        why: HashMap::new(),
+        insns_done: 0,
+        insns_fallback: 0,
+    };
+    for (k, r) in results {
+        match r {
+            Ok((bytes, align, relocs)) => {
+                module.define_function_bytes(names.unit[k], align as u64, &bytes, &relocs).map_err(|e| e.to_string())?;
+                out.insns_done += p.units[k].addrs.len();
+            }
+            Err(e) => {
+                out.fallback.push(k);
+                out.insns_fallback += p.units[k].addrs.len();
+                let key = e.split(" at ").next().unwrap_or(&e).to_string();
+                *out.why.entry(key).or_default() += 1;
+            }
+        }
+    }
+    out.obj = module.finish().emit().map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Lifting state of one unit.
+struct Fx<'a, 'b, 'c> {
+    lf: &'a mut Lifter<'c>,
+    n: &'a Names,
+    u: &'a Unit,
+    b: FunctionBuilder<'b>,
+    c: Value,
+    /// x0..x30, sp
+    x: [Variable; 32],
+    /// N Z C V, each an i8 0/1
+    f: [Variable; 4],
+    fl: bool,
+    /// registers this unit may write: stored back before calls and exits
+    wmask: u64,
+    /// registers it did write (checked against wmask afterwards)
+    wrote: u64,
+    touched_flags: bool,
+    /// values that are exactly what c holds for that register (loaded and not changed): no store needed
+    clean: HashMap<Value, u8>,
+    labels: HashMap<u64, Block>,
+    /// the last flag-setting operation of the current block, for direct compares
+    lazy: Option<Lazy>,
+    funcs: HashMap<(u32, u32), FuncRef>,
+    img_gv: Option<GlobalValue>,
+    terminated: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Lazy {
+    Sub(Value, Value, Value),
+    Add(Value, Value, Value),
+    Logic(Value),
+}
+
+fn trusted() -> MemFlagsData {
+    MemFlagsData::trusted()
+}
+fn guest() -> MemFlagsData {
+    MemFlagsData::new()
+}
+
+type R<T> = Result<T, String>;
+
+fn lift_fn(lf: &mut Lifter, n: &Names, u: &Unit, fbc: &mut FunctionBuilderContext, fc: cranelift_codegen::isa::TargetFrontendConfig) -> R<ir::Function> {
+    // first try: what cfg says the unit writes, no flags. If the unit turned out to write more, or to use the
+    // flags, once more with that known (the C backend decides the flags the same way)
+    let mut wmask = 0u64;
+    for &a in &u.addrs {
+        let mut w = vec![];
+        crate::cfg::writes(&lf.p.insns[&a].1, &mut w);
+        for r in w {
+            if (r as usize) < 32 && r != ZR || r == SP {
+                wmask |= 1 << reg_slot(r);
+            }
+        }
+        if matches!(lf.p.insns[&a].1, Insn::Bl { .. } | Insn::Blr { .. }) {
+            wmask |= 1 << 30;
+        }
+    }
+    let mut fl = false;
+    for _ in 0..3 {
+        let (f, wrote, touched) = lift_once(lf, n, u, fbc, wmask, fl, fc)?;
+        if wrote & !wmask == 0 && (touched == fl) {
+            return Ok(f);
+        }
+        wmask |= wrote;
+        fl = touched;
+    }
+    Err("unstable register set".into())
+}
+
+fn reg_slot(r: u8) -> u32 {
+    if r == SP {
+        31
+    } else {
+        r as u32
+    }
+}
+
+fn lift_once(lf: &mut Lifter, n: &Names, u: &Unit, fbc: &mut FunctionBuilderContext, wmask: u64, fl: bool, fc: cranelift_codegen::isa::TargetFrontendConfig) -> R<(ir::Function, u64, bool)> {
+    let mut func = ir::Function::with_name_signature(UserFuncName::user(0, u.entries[0] as u32), unit_sig());
+    let b = FunctionBuilder::new(&mut func, fbc);
+    let unsup_before = (lf.unsup.clone(), lf.dead_unsup.clone());
+    let mut fx = Fx {
+        lf,
+        n,
+        u,
+        b,
+        c: Value::from_u32(0),
+        x: [Variable::from_u32(0); 32],
+        f: [Variable::from_u32(0); 4],
+        fl,
+        wmask,
+        wrote: 0,
+        touched_flags: false,
+        clean: HashMap::new(),
+        labels: HashMap::new(),
+        lazy: None,
+        funcs: HashMap::new(),
+        img_gv: None,
+        terminated: false,
+    };
+    let r = fx.body();
+    let (wrote, touched) = (fx.wrote, fx.touched_flags);
+    if r.is_err() {
+        fx.lf.unsup = unsup_before.0;
+        fx.lf.dead_unsup = unsup_before.1;
+        drop(fx);
+        // an abandoned builder leaves the context half used
+        *fbc = FunctionBuilderContext::new();
+        return Err(r.unwrap_err());
+    }
+    fx.b.seal_all_blocks();
+    fx.b.finalize(fc);
+    Ok((func, wrote, touched))
+}
+
+impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
+    // ---- symbols
+
+    fn fref(&mut self, ns: u32, idx: u32, sig: Signature) -> FuncRef {
+        if let Some(&f) = self.funcs.get(&(ns, idx)) {
+            return f;
+        }
+        let id = match ns {
+            0 => self.n.unit[idx as usize],
+            1 => self.n.bridge[idx as usize],
+            _ => self.n.rt[idx as usize],
+        };
+        let name = self.b.func.declare_imported_user_function(UserExternalName::new(0, id.as_u32()));
+        let sig = self.b.import_signature(sig);
+        let f = self.b.import_function(ExtFuncData { name: ExternalName::user(name), signature: sig, colocated: true, patchable: false });
+        self.funcs.insert((ns, idx), f);
+        f
+    }
+    fn unit_ref(&mut self, uid: usize) -> FuncRef {
+        self.fref(0, uid as u32, unit_sig())
+    }
+    fn rt(&mut self, name: &str, args: &[Value]) -> Option<Value> {
+        let k = rt_index(name);
+        let (_, ps, r) = RT[k];
+        let f = self.fref(2, k as u32, sysv_sig(ps, r));
+        let call = self.b.ins().call(f, args);
+        self.b.inst_results(call).first().copied()
+    }
+    fn data_addr(&mut self, id: DataId) -> Value {
+        let name = self.b.func.declare_imported_user_function(UserExternalName::new(1, id.as_u32()));
+        let gv = self.b.create_global_value(GlobalValueData::Symbol { name: ExternalName::user(name), offset: 0.into(), colocated: true, tls: false });
+        self.b.ins().symbol_value(I64, gv)
+    }
+    fn img(&mut self, addr: u64) -> Value {
+        let gv = match self.img_gv {
+            Some(g) => g,
+            None => {
+                let name = self.b.func.declare_imported_user_function(UserExternalName::new(1, self.n.img.as_u32()));
+                let g = self.b.create_global_value(GlobalValueData::Symbol { name: ExternalName::user(name), offset: 0.into(), colocated: true, tls: false });
+                self.img_gv = Some(g);
+                g
+            }
+        };
+        let base = self.b.ins().symbol_value(I64, gv);
+        let off = addr.wrapping_sub(self.lf.m.base) as i64;
+        if off == 0 {
+            base
+        } else {
+            self.b.ins().iadd_imm(base, off)
+        }
+    }
+
+    // ---- registers
+
+    fn iconst(&mut self, t: Type, v: i64) -> Value {
+        self.b.ins().iconst(t, v)
+    }
+    fn x(&mut self, r: u8) -> Value {
+        match r {
+            ZR => self.iconst(I64, 0),
+            _ => self.b.use_var(self.x[reg_slot(r) as usize]),
+        }
+    }
+    fn w(&mut self, r: u8) -> Value {
+        match r {
+            ZR => self.iconst(I32, 0),
+            _ => {
+                let v = self.x(r);
+                self.b.ins().ireduce(I32, v)
+            }
+        }
+    }
+    fn rv(&mut self, sf: bool, r: u8) -> Value {
+        if sf {
+            self.x(r)
+        } else {
+            self.w(r)
+        }
+    }
+    fn setx(&mut self, r: u8, v: Value) {
+        if r == ZR {
+            return;
+        }
+        let s = reg_slot(r);
+        self.wrote |= 1 << s;
+        self.b.def_var(self.x[s as usize], v);
+    }
+    fn setw(&mut self, r: u8, v: Value) {
+        let v = self.b.ins().uextend(I64, v);
+        self.setx(r, v)
+    }
+    fn setr(&mut self, sf: bool, r: u8, v: Value) {
+        if sf {
+            self.setx(r, v)
+        } else {
+            self.setw(r, v)
+        }
+    }
+    fn flag(&mut self, k: usize) -> Value {
+        self.touched_flags = true;
+        self.b.use_var(self.f[k])
+    }
+    fn set_flags(&mut self, nzcv: [Value; 4]) {
+        self.touched_flags = true;
+        for k in 0..4 {
+            self.b.def_var(self.f[k], nzcv[k]);
+        }
+    }
+    fn set_flags_imm(&mut self, nzcv: u8) {
+        let v: Vec<Value> = (0..4).map(|k| self.iconst(I8, ((nzcv >> (3 - k)) & 1) as i64)).collect();
+        self.set_flags([v[0], v[1], v[2], v[3]]);
+        self.lazy = None;
+    }
+
+    /// load every register from c (entry, after calls)
+    fn reload(&mut self) {
+        for s in 0..32u8 {
+            let off = if s == 31 { OFF_SP } else { s as i32 * 8 };
+            let v = self.b.ins().load(I64, trusted(), self.c, off);
+            self.clean.insert(v, s);
+            self.b.def_var(self.x[s as usize], v);
+        }
+        self.lazy = None;
+    }
+    fn fload(&mut self) {
+        if !self.fl {
+            return;
+        }
+        let f = self.b.ins().load(I64, trusted(), self.c, OFF_NZCV);
+        let mut v = [f; 4];
+        for k in 0..4 {
+            let s = self.b.ins().ushr_imm(f, (3 - k) as i64);
+            let s = self.b.ins().band_imm(s, 1);
+            v[k] = self.b.ins().ireduce(I8, s);
+        }
+        for k in 0..4 {
+            self.b.def_var(self.f[k], v[k]);
+        }
+        self.lazy = None;
+    }
+    fn fsave(&mut self) {
+        if !self.fl {
+            return;
+        }
+        let mut acc = self.iconst(I64, 0);
+        for k in 0..4 {
+            let v = self.b.use_var(self.f[k]);
+            let v = self.b.ins().uextend(I64, v);
+            let v = self.b.ins().ishl_imm(v, (3 - k) as i64);
+            acc = self.b.ins().bor(acc, v);
+        }
+        self.b.ins().store(trusted(), acc, self.c, OFF_NZCV);
+    }
+    /// store the written registers whose value c does not already hold
+    fn sync(&mut self) {
+        for s in 0..32u8 {
+            if self.wmask & (1 << s) == 0 {
+                continue;
+            }
+            let v = self.b.use_var(self.x[s as usize]);
+            if self.clean.get(&v) == Some(&s) {
+                continue;
+            }
+            let off = if s == 31 { OFF_SP } else { s as i32 * 8 };
+            self.b.ins().store(trusted(), v, self.c, off);
+        }
+    }
+
+    // ---- control flow helpers
+
+    fn label(&mut self, a: u64) -> Block {
+        *self.labels.entry(a).or_insert_with(|| self.b.create_block())
+    }
+    fn switch_to(&mut self, blk: Block) {
+        if !self.terminated {
+            self.b.ins().jump(blk, &[]);
+        }
+        self.b.switch_to_block(blk);
+        self.terminated = false;
+        self.lazy = None;
+    }
+    /// after an unconditional exit: a block nothing reaches, for whatever is emitted before the next label
+    fn dead(&mut self) {
+        let blk = self.b.create_block();
+        self.b.switch_to_block(blk);
+        self.terminated = false;
+        self.lazy = None;
+    }
+    fn ret(&mut self) {
+        self.b.ins().return_(&[]);
+        self.terminated = true;
+    }
+    fn exit_ret(&mut self) {
+        self.sync();
+        self.fsave();
+        self.ret();
+    }
+    /// a jump (not a call) to t
+    fn jump_to(&mut self, t: u64, pc: u64) {
+        if self.lf.p.unit_of.get(&t) == Some(&self.u.id) {
+            let blk = self.label(t);
+            self.b.ins().jump(blk, &[]);
+            self.terminated = true;
+            return;
+        }
+        if let Some(&(uu, e)) = self.lf.p.entry_of.get(&t) {
+            self.sync();
+            self.fsave();
+            let f = self.unit_ref(uu);
+            let ev = self.iconst(I32, e as i64);
+            self.b.ins().return_call(f, &[self.c, ev]);
+            self.terminated = true;
+            return;
+        }
+        self.sync();
+        let (a, b) = (self.iconst(I64, pc as i64), self.iconst(I64, t as i64));
+        self.rt("aot_bad_branch", &[self.c, a, b]);
+        self.ret();
+    }
+    /// conditional jump to t, else go on
+    fn branch_if(&mut self, cond: Value, t: u64, pc: u64) {
+        let next = self.b.create_block();
+        if self.lf.p.unit_of.get(&t) == Some(&self.u.id) {
+            let blk = self.label(t);
+            self.b.ins().brif(cond, blk, &[], next, &[]);
+        } else {
+            let away = self.b.create_block();
+            self.b.ins().brif(cond, away, &[], next, &[]);
+            self.b.switch_to_block(away);
+            self.jump_to(t, pc);
+        }
+        self.terminated = true;
+        self.switch_to(next);
+    }
+    fn eh_check(&mut self, pc: u64) {
+        let s = self.lf.p.eh.site(pc);
+        let key = s.key.wrapping_sub(self.lf.m.base);
+        let exc = self.b.ins().load(I64, trusted(), self.c, -8);
+        let cold = self.b.create_block();
+        let next = self.b.create_block();
+        self.b.ins().brif(exc, cold, &[], next, &[]);
+        self.b.set_cold_block(cold);
+        self.b.switch_to_block(cold);
+        match s.pad {
+            Some(lp) if self.lf.p.unit_of.get(&lp) == Some(&self.u.id) => {
+                let k = self.iconst(I64, key as i64);
+                let r = self.rt("aot_eh_unwind", &[self.c, k]).unwrap();
+                let land = self.b.create_block();
+                let back = self.b.create_block();
+                self.b.ins().brif(r, land, &[], back, &[]);
+                self.b.switch_to_block(back);
+                self.ret();
+                self.b.switch_to_block(land);
+                self.reload();
+                let blk = self.label(lp);
+                self.b.ins().jump(blk, &[]);
+            }
+            _ => {
+                let k = self.iconst(I64, (key | 1) as i64);
+                self.rt("aot_eh_unwind", &[self.c, k]);
+                self.ret();
+            }
+        }
+        self.b.switch_to_block(next);
+        self.terminated = false;
+        self.lazy = None;
+    }
+    /// call unit / bridge / runtime with everything synced, reload afterwards
+    fn call_unit(&mut self, t: u64, pc: u64) {
+        if let Some(&(uu, e)) = self.lf.p.entry_of.get(&t) {
+            self.sync();
+            self.fsave();
+            let f = self.unit_ref(uu);
+            let ev = self.iconst(I32, e as i64);
+            self.b.ins().call(f, &[self.c, ev]);
+            self.reload();
+            self.fload();
+        } else {
+            self.sync();
+            let (a, b) = (self.iconst(I64, pc as i64), self.iconst(I64, t as i64));
+            self.rt("aot_bad_branch", &[self.c, a, b]);
+            self.reload();
+        }
+    }
+    fn import_call(&mut self, i: usize) {
+        if self.lf.m.imports[i].name == "__Unwind_Resume" {
+            let x0 = self.x(0);
+            self.b.ins().store(trusted(), x0, self.c, -8);
+            return;
+        }
+        self.lf.used_imports.insert(i);
+        let f = self.fref(1, i as u32, sysv_sig(&[I64], None));
+        self.b.ins().call(f, &[self.c]);
+    }
+    fn sret_shift(&mut self) {
+        for k in (1..8u8).rev() {
+            let v = self.x(k - 1);
+            self.setx(k, v);
+        }
+        let v = self.x(8);
+        self.setx(0, v);
+    }
+
+    // ---- conditions and flags
+
+    fn not(&mut self, v: Value) -> Value {
+        self.b.ins().bxor_imm(v, 1)
+    }
+    fn cond(&mut self, cc: u8) -> Value {
+        if cc >= 14 {
+            return self.iconst(I8, 1);
+        }
+        if let Some(l) = self.lazy {
+            if let Some(v) = self.lazy_cond(l, cc) {
+                return v;
+            }
+        }
+        let base = cc & !1;
+        let v = match base {
+            0 => self.flag(1),
+            2 => self.flag(2),
+            4 => self.flag(0),
+            6 => self.flag(3),
+            8 => {
+                let c = self.flag(2);
+                let z = self.flag(1);
+                let nz = self.not(z);
+                self.b.ins().band(c, nz)
+            }
+            10 => {
+                let n = self.flag(0);
+                let v = self.flag(3);
+                self.b.ins().icmp(IntCC::Equal, n, v)
+            }
+            _ => {
+                let n = self.flag(0);
+                let v = self.flag(3);
+                let ge = self.b.ins().icmp(IntCC::Equal, n, v);
+                let z = self.flag(1);
+                let nz = self.not(z);
+                self.b.ins().band(ge, nz)
+            }
+        };
+        if cc & 1 == 1 {
+            self.not(v)
+        } else {
+            v
+        }
+    }
+    fn lazy_cond(&mut self, l: Lazy, cc: u8) -> Option<Value> {
+        self.touched_flags = true;
+        let ic = |cc: u8| -> Option<IntCC> {
+            Some(match cc {
+                0 => IntCC::Equal,
+                1 => IntCC::NotEqual,
+                2 => IntCC::UnsignedGreaterThanOrEqual,
+                3 => IntCC::UnsignedLessThan,
+                8 => IntCC::UnsignedGreaterThan,
+                9 => IntCC::UnsignedLessThanOrEqual,
+                10 => IntCC::SignedGreaterThanOrEqual,
+                11 => IntCC::SignedLessThan,
+                12 => IntCC::SignedGreaterThan,
+                13 => IntCC::SignedLessThanOrEqual,
+                _ => return None,
+            })
+        };
+        match l {
+            Lazy::Sub(a, b, r) => match cc {
+                4 | 5 => {
+                    let z = self.iconst(self.b.func.dfg.value_type(r), 0);
+                    Some(self.b.ins().icmp(if cc == 4 { IntCC::SignedLessThan } else { IntCC::SignedGreaterThanOrEqual }, r, z))
+                }
+                _ => ic(cc).map(|c| self.b.ins().icmp(c, a, b)),
+            },
+            Lazy::Add(_, _, r) => match cc {
+                0 | 1 | 4 | 5 => {
+                    let z = self.iconst(self.b.func.dfg.value_type(r), 0);
+                    let c = [IntCC::Equal, IntCC::NotEqual, IntCC::SignedLessThan, IntCC::SignedGreaterThanOrEqual][match cc {
+                        0 => 0,
+                        1 => 1,
+                        4 => 2,
+                        _ => 3,
+                    }];
+                    Some(self.b.ins().icmp(c, r, z))
+                }
+                _ => None,
+            },
+            Lazy::Logic(r) => {
+                let z = self.iconst(self.b.func.dfg.value_type(r), 0);
+                let c = match cc {
+                    0 => IntCC::Equal,
+                    1 => IntCC::NotEqual,
+                    4 | 11 => IntCC::SignedLessThan,
+                    5 | 10 => IntCC::SignedGreaterThanOrEqual,
+                    12 => IntCC::SignedGreaterThan,
+                    13 => IntCC::SignedLessThanOrEqual,
+                    2 | 6 | 8 => return Some(self.iconst(I8, 0)),
+                    _ => return Some(self.iconst(I8, 1)),
+                };
+                Some(self.b.ins().icmp(c, r, z))
+            }
+        }
+    }
+    fn nz_of(&mut self, r: Value) -> (Value, Value) {
+        let t = self.b.func.dfg.value_type(r);
+        let z0 = self.iconst(t, 0);
+        let n = self.b.ins().icmp(IntCC::SignedLessThan, r, z0);
+        let z = self.b.ins().icmp(IntCC::Equal, r, z0);
+        (n, z)
+    }
+    fn subs(&mut self, a: Value, b: Value) -> Value {
+        let r = self.b.ins().isub(a, b);
+        let (n, z) = self.nz_of(r);
+        let c = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, a, b);
+        let x1 = self.b.ins().bxor(a, b);
+        let x2 = self.b.ins().bxor(a, r);
+        let vv = self.b.ins().band(x1, x2);
+        let t = self.b.func.dfg.value_type(r);
+        let z0 = self.iconst(t, 0);
+        let v = self.b.ins().icmp(IntCC::SignedLessThan, vv, z0);
+        self.set_flags([n, z, c, v]);
+        self.lazy = Some(Lazy::Sub(a, b, r));
+        r
+    }
+    fn adds(&mut self, a: Value, b: Value) -> Value {
+        let r = self.b.ins().iadd(a, b);
+        let (n, z) = self.nz_of(r);
+        let c = self.b.ins().icmp(IntCC::UnsignedLessThan, r, a);
+        let x1 = self.b.ins().bxor(a, r);
+        let x2 = self.b.ins().bxor(b, r);
+        let vv = self.b.ins().band(x1, x2);
+        let t = self.b.func.dfg.value_type(r);
+        let z0 = self.iconst(t, 0);
+        let v = self.b.ins().icmp(IntCC::SignedLessThan, vv, z0);
+        self.set_flags([n, z, c, v]);
+        self.lazy = Some(Lazy::Add(a, b, r));
+        r
+    }
+    fn adcs(&mut self, a: Value, b: Value) -> Value {
+        let t = self.b.func.dfg.value_type(a);
+        let cin = self.flag(2);
+        let cin = self.b.ins().uextend(t, cin);
+        let s = self.b.ins().iadd(a, b);
+        let c1 = self.b.ins().icmp(IntCC::UnsignedLessThan, s, a);
+        let r = self.b.ins().iadd(s, cin);
+        let c2 = self.b.ins().icmp(IntCC::UnsignedLessThan, r, s);
+        let c = self.b.ins().bor(c1, c2);
+        let (n, z) = self.nz_of(r);
+        let x1 = self.b.ins().bxor(a, r);
+        let x2 = self.b.ins().bxor(b, r);
+        let vv = self.b.ins().band(x1, x2);
+        let z0 = self.iconst(t, 0);
+        let v = self.b.ins().icmp(IntCC::SignedLessThan, vv, z0);
+        self.set_flags([n, z, c, v]);
+        self.lazy = None;
+        r
+    }
+    fn logs(&mut self, r: Value) -> Value {
+        let (n, z) = self.nz_of(r);
+        let zero = self.iconst(I8, 0);
+        self.set_flags([n, z, zero, zero]);
+        self.lazy = Some(Lazy::Logic(r));
+        r
+    }
+
+    // ---- operands
+
+    fn shifted(&mut self, sf: bool, v: Value, sh: Sh, amt: u8) -> Value {
+        if amt == 0 {
+            return v;
+        }
+        let a = amt as i64;
+        match sh {
+            Sh::Lsl => self.b.ins().ishl_imm(v, a),
+            Sh::Lsr => self.b.ins().ushr_imm(v, a),
+            Sh::Asr => self.b.ins().sshr_imm(v, a),
+            Sh::Ror => {
+                let _ = sf;
+                self.b.ins().rotr_imm(v, a)
+            }
+        }
+    }
+    fn extended(&mut self, r: u8, e: Ext, amt: u8) -> Value {
+        let x = self.x(r);
+        let v = match e {
+            Ext::Uxtb | Ext::Uxth | Ext::Uxtw | Ext::Sxtb | Ext::Sxth | Ext::Sxtw => {
+                let t = match e {
+                    Ext::Uxtb | Ext::Sxtb => I8,
+                    Ext::Uxth | Ext::Sxth => I16,
+                    _ => I32,
+                };
+                let n = self.b.ins().ireduce(t, x);
+                if matches!(e, Ext::Uxtb | Ext::Uxth | Ext::Uxtw) {
+                    self.b.ins().uextend(I64, n)
+                } else {
+                    self.b.ins().sextend(I64, n)
+                }
+            }
+            Ext::Uxtx | Ext::Sxtx => x,
+        };
+        if amt == 0 {
+            v
+        } else {
+            self.b.ins().ishl_imm(v, amt as i64)
+        }
+    }
+    fn narrow(&mut self, sf: bool, v: Value) -> Value {
+        if sf {
+            v
+        } else {
+            self.b.ins().ireduce(I32, v)
+        }
+    }
+    /// (address, writeback)
+    fn mem_addr(&mut self, rn: u8, addr: Addr, pc: u64) -> (Value, Option<(u8, Value)>) {
+        match addr {
+            Addr::Imm { off, mode: Mode::Offset } => {
+                let b = self.x(rn);
+                (self.b.ins().iadd_imm(b, off), None)
+            }
+            Addr::Imm { off, mode: Mode::Pre } => {
+                let b = self.x(rn);
+                let a = self.b.ins().iadd_imm(b, off);
+                (a, Some((rn, a)))
+            }
+            Addr::Imm { off, mode: Mode::Post } => {
+                let a = self.x(rn);
+                let n = self.b.ins().iadd_imm(a, off);
+                (a, Some((rn, n)))
+            }
+            Addr::Reg { rm, ext, amt } => {
+                let b = self.x(rn);
+                let o = self.extended(rm, ext, amt);
+                (self.b.ins().iadd(b, o), None)
+            }
+            Addr::Lit { off } => (self.img((pc as i64 + off) as u64), None),
+        }
+    }
+    fn wb(&mut self, w: Option<(u8, Value)>) {
+        if let Some((r, v)) = w {
+            self.setx(r, v);
+        }
+    }
+    fn gload(&mut self, size: u8, sext: u8, a: Value) -> Value {
+        let f = guest();
+        match (size, sext) {
+            (3, _) => self.b.ins().load(I64, f, a, 0),
+            (0, 0) => self.b.ins().uload8(I64, f, a, 0),
+            (1, 0) => self.b.ins().uload16(I64, f, a, 0),
+            (2, 0) => self.b.ins().uload32(f, a, 0),
+            (0, 2) => self.b.ins().sload8(I64, f, a, 0),
+            (1, 2) => self.b.ins().sload16(I64, f, a, 0),
+            (2, _) => self.b.ins().sload32(f, a, 0),
+            (0, _) => {
+                let v = self.b.ins().sload8(I32, f, a, 0);
+                self.b.ins().uextend(I64, v)
+            }
+            _ => {
+                let v = self.b.ins().sload16(I32, f, a, 0);
+                self.b.ins().uextend(I64, v)
+            }
+        }
+    }
+    fn gstore(&mut self, size: u8, v: Value, a: Value, off: i32) {
+        let f = guest();
+        match size {
+            0 => {
+                self.b.ins().istore8(f, v, a, off);
+            }
+            1 => {
+                self.b.ins().istore16(f, v, a, off);
+            }
+            2 => {
+                self.b.ins().istore32(f, v, a, off);
+            }
+            _ => {
+                self.b.ins().store(f, v, a, off);
+            }
+        }
+    }
+    fn vaddr(&self, r: u8) -> i32 {
+        OFF_V + 16 * r as i32
+    }
+    /// c->v[r] = zero-extended value (i8..i64 or i128 or f32/f64)
+    fn vset(&mut self, r: u8, v: Value) {
+        let t = self.b.func.dfg.value_type(v);
+        let o = self.vaddr(r);
+        if t == I128 {
+            self.b.ins().store(trusted(), v, self.c, o);
+            return;
+        }
+        let z = self.iconst(I64, 0);
+        self.b.ins().store(trusted(), z, self.c, o + 8);
+        if t.bits() < 64 {
+            if t.is_float() {
+                self.b.ins().store(trusted(), z, self.c, o);
+            } else {
+                let v = self.b.ins().uextend(I64, v);
+                self.b.ins().store(trusted(), v, self.c, o);
+                return;
+            }
+        }
+        self.b.ins().store(trusted(), v, self.c, o);
+    }
+    fn vget(&mut self, r: u8, t: Type) -> Value {
+        let o = self.vaddr(r);
+        self.b.ins().load(t, trusted(), self.c, o)
+    }
+    fn ftype(&self, ftype: u8) -> R<Type> {
+        match ftype {
+            0 => Ok(F32),
+            1 => Ok(F64),
+            _ => Err("fp half".into()),
+        }
+    }
+    fn fcmp_flags(&mut self, a: Value, b: Value) {
+        let n = self.b.ins().fcmp(FloatCC::LessThan, a, b);
+        let z = self.b.ins().fcmp(FloatCC::Equal, a, b);
+        let c = self.not(n);
+        let v = self.b.ins().fcmp(FloatCC::Unordered, a, b);
+        self.set_flags([n, z, c, v]);
+        self.lazy = None;
+    }
+
+    // ---- the unit
+
+    fn body(&mut self) -> R<()> {
+        if crate::lift::probe_pcs().iter().any(|a| self.u.addrs.binary_search(a).is_ok()) {
+            return Err("probe".into());
+        }
+        self.lf.live = self.lf.live_addrs(self.u);
+        for s in 0..32 {
+            self.x[s] = self.b.declare_var(I64);
+        }
+        for k in 0..4 {
+            self.f[k] = self.b.declare_var(I8);
+        }
+        let entry = self.b.create_block();
+        self.b.append_block_params_for_function_params(entry);
+        self.b.switch_to_block(entry);
+        self.c = self.b.block_params(entry)[0];
+        let e = self.b.block_params(entry)[1];
+        self.reload();
+        let z = self.iconst(I8, 0);
+        for k in 0..4 {
+            self.b.def_var(self.f[k], z);
+        }
+        self.fload();
+        // blocks for every label, entry and in-unit branch target
+        let u = self.u;
+        for &a in u.labels.iter().chain(u.entries.iter()) {
+            self.label(a);
+        }
+        for &a in &u.addrs {
+            let t = match self.lf.p.insns[&a].1 {
+                Insn::B { off } | Insn::Bcond { off, .. } | Insn::Cbz { off, .. } | Insn::Tbz { off, .. } => Some((a as i64 + off) as u64),
+                _ => None,
+            };
+            if let Some(t) = t {
+                if self.lf.p.unit_of.get(&t) == Some(&u.id) {
+                    self.label(t);
+                }
+            }
+        }
+        if u.entries.len() > 1 {
+            let mut sw = Switch::new();
+            for (k, &s) in u.entries.iter().enumerate() {
+                let blk = self.label(s);
+                sw.set_entry(k as u128, blk);
+            }
+            let first = self.label(u.entries[0]);
+            sw.emit(&mut self.b, e, first);
+        } else {
+            let first = self.label(u.entries[0]);
+            self.b.ins().jump(first, &[]);
+        }
+        self.terminated = true;
+        self.dead();
+        let mut prev: Option<u64> = None;
+        for &a in &u.addrs {
+            if let Some(pv) = prev {
+                if pv + 4 != a && !self.terminated {
+                    self.fell(pv);
+                }
+            }
+            if let Some(&blk) = self.labels.get(&a) {
+                self.switch_to(blk);
+            }
+            let (word, ins) = self.lf.p.insns[&a];
+            self.insn(a, word, &ins).map_err(|e| format!("{e} at {a:x}"))?;
+            prev = Some(a);
+        }
+        if let Some(pv) = prev {
+            if !self.terminated {
+                self.fell(pv);
+            }
+        }
+        if !self.terminated {
+            self.ret();
+        }
+        Ok(())
+    }
+    fn fell(&mut self, pv: u64) {
+        self.sync();
+        let a = self.iconst(I64, pv as i64);
+        self.rt("aot_fell", &[self.c, a]);
+        self.ret();
+        self.dead();
+    }
+
+    fn insn(&mut self, pc: u64, word: u32, ins: &Insn) -> R<()> {
+        use Insn::*;
+        match *ins {
+            Adr { rd, imm } => {
+                let v = self.img((pc as i64 + imm) as u64);
+                self.setx(rd, v)
+            }
+            Adrp { rd, imm } => {
+                let v = self.img(((pc & !0xfff) as i64 + imm) as u64);
+                self.setx(rd, v)
+            }
+            AddSubImm { sf, sub, set, rd, rn, imm } => {
+                let a = self.rv(sf, rn);
+                let t = if sf { I64 } else { I32 };
+                let b = self.iconst(t, imm as i64);
+                let r = match (set, sub) {
+                    (true, true) => self.subs(a, b),
+                    (true, false) => self.adds(a, b),
+                    (false, true) => self.b.ins().isub(a, b),
+                    (false, false) => self.b.ins().iadd(a, b),
+                };
+                self.setr(sf, rd, r)
+            }
+            AddSubSh { sf, sub, set, rd, rn, rm, sh, amt } => {
+                let m = self.rv(sf, rm);
+                let b = self.shifted(sf, m, sh, amt);
+                let a = self.rv(sf, rn);
+                let r = match (set, sub) {
+                    (true, true) => self.subs(a, b),
+                    (true, false) => self.adds(a, b),
+                    (false, true) => self.b.ins().isub(a, b),
+                    (false, false) => self.b.ins().iadd(a, b),
+                };
+                self.setr(sf, rd, r)
+            }
+            AddSubExt { sf, sub, set, rd, rn, rm, ext, amt } => {
+                let b = self.extended(rm, ext, amt);
+                let b = self.narrow(sf, b);
+                let a = self.rv(sf, rn);
+                let r = match (set, sub) {
+                    (true, true) => self.subs(a, b),
+                    (true, false) => self.adds(a, b),
+                    (false, true) => self.b.ins().isub(a, b),
+                    (false, false) => self.b.ins().iadd(a, b),
+                };
+                self.setr(sf, rd, r)
+            }
+            AddSubC { sf, sub, set, rd, rn, rm } => {
+                let m = self.rv(sf, rm);
+                let b = if sub { self.b.ins().bnot(m) } else { m };
+                let a = self.rv(sf, rn);
+                let r = if set {
+                    self.adcs(a, b)
+                } else {
+                    let t = if sf { I64 } else { I32 };
+                    let c = self.flag(2);
+                    let c = self.b.ins().uextend(t, c);
+                    let s = self.b.ins().iadd(a, b);
+                    self.b.ins().iadd(s, c)
+                };
+                self.setr(sf, rd, r)
+            }
+            LogImm { sf, op, rd, rn, imm } => {
+                let a = self.rv(sf, rn);
+                let t = if sf { I64 } else { I32 };
+                let imm = if sf { imm as i64 } else { imm as u32 as i32 as i64 };
+                let k = self.iconst(t, imm);
+                let r = match op {
+                    LogOp::And => self.b.ins().band(a, k),
+                    LogOp::Orr => self.b.ins().bor(a, k),
+                    LogOp::Eor => self.b.ins().bxor(a, k),
+                    LogOp::Ands => {
+                        let r = self.b.ins().band(a, k);
+                        self.logs(r)
+                    }
+                };
+                self.setr(sf, rd, r)
+            }
+            LogSh { sf, op, inv, rd, rn, rm, sh, amt } => {
+                let m = self.rv(sf, rm);
+                let mut b = self.shifted(sf, m, sh, amt);
+                if inv {
+                    b = self.b.ins().bnot(b);
+                }
+                let a = self.rv(sf, rn);
+                let r = match op {
+                    LogOp::And => self.b.ins().band(a, b),
+                    LogOp::Orr => self.b.ins().bor(a, b),
+                    LogOp::Eor => self.b.ins().bxor(a, b),
+                    LogOp::Ands => {
+                        let r = self.b.ins().band(a, b);
+                        self.logs(r)
+                    }
+                };
+                self.setr(sf, rd, r)
+            }
+            MovW { sf, kind, rd, imm16, hw } => {
+                if sf && kind == 3 && hw == 0 {
+                    if let Some(a) = crate::lift::commpage_ref(self.lf.p, self.u.id, pc, rd, imm16) {
+                        let v = if a.contains("aot_cp_zero") {
+                            self.data_addr(self.n.cp_zero)
+                        } else {
+                            let n = u64::from_str_radix(a.trim_start_matches("0x").trim_end_matches("ull"), 16).map_err(|e| e.to_string())?;
+                            self.iconst(I64, n as i64)
+                        };
+                        self.setx(rd, v);
+                        return Ok(());
+                    }
+                }
+                let sh = hw as u32 * 16;
+                let v = (imm16 as u64) << sh;
+                let r = match kind {
+                    0 => self.iconst(I64, !v as i64),
+                    2 => self.iconst(I64, v as i64),
+                    _ => {
+                        let x = self.x(rd);
+                        let m = self.b.ins().band_imm(x, !(0xffffu64 << sh) as i64);
+                        self.b.ins().bor_imm(m, v as i64)
+                    }
+                };
+                let r = self.narrow(sf, r);
+                self.setr(sf, rd, r)
+            }
+            Bfm { sf, op, rd, rn, immr, imms } => self.bfm(sf, op, rd, rn, immr, imms),
+            Extr { sf, rd, rn, rm, lsb } => {
+                let r = if lsb == 0 {
+                    self.rv(sf, rm)
+                } else {
+                    let m = self.rv(sf, rm);
+                    let n = self.rv(sf, rn);
+                    let lo = self.b.ins().ushr_imm(m, lsb as i64);
+                    let hi = self.b.ins().ishl_imm(n, (if sf { 64 } else { 32 }) - lsb as i64);
+                    self.b.ins().bor(lo, hi)
+                };
+                self.setr(sf, rd, r)
+            }
+            ShV { sf, sh, rd, rn, rm } => {
+                // Cranelift's shifts take the amount modulo the width, as arm64 does
+                let a = self.rv(sf, rn);
+                let m = self.rv(sf, rm);
+                let r = match sh {
+                    Sh::Lsl => self.b.ins().ishl(a, m),
+                    Sh::Lsr => self.b.ins().ushr(a, m),
+                    Sh::Asr => self.b.ins().sshr(a, m),
+                    Sh::Ror => self.b.ins().rotr(a, m),
+                };
+                self.setr(sf, rd, r)
+            }
+            Madd { sf, sub, rd, rn, rm, ra } => {
+                let (n, m, a) = (self.rv(sf, rn), self.rv(sf, rm), self.rv(sf, ra));
+                let p = self.b.ins().imul(n, m);
+                let r = if sub { self.b.ins().isub(a, p) } else { self.b.ins().iadd(a, p) };
+                self.setr(sf, rd, r)
+            }
+            Mull { signed, sub, rd, rn, rm, ra } => {
+                let (n, m) = (self.w(rn), self.w(rm));
+                let (n, m) = if signed {
+                    (self.b.ins().sextend(I64, n), self.b.ins().sextend(I64, m))
+                } else {
+                    (self.b.ins().uextend(I64, n), self.b.ins().uextend(I64, m))
+                };
+                let p = self.b.ins().imul(n, m);
+                let a = self.x(ra);
+                let r = if sub { self.b.ins().isub(a, p) } else { self.b.ins().iadd(a, p) };
+                self.setx(rd, r)
+            }
+            Mulh { signed, rd, rn, rm } => {
+                let (n, m) = (self.x(rn), self.x(rm));
+                let r = if signed { self.b.ins().smulhi(n, m) } else { self.b.ins().umulhi(n, m) };
+                self.setx(rd, r)
+            }
+            Div { sf, signed, rd, rn, rm } => {
+                let t = if sf { I64 } else { I32 };
+                let (n, m) = (self.rv(sf, rn), self.rv(sf, rm));
+                let zero = self.iconst(t, 0);
+                let one = self.iconst(t, 1);
+                let is0 = self.b.ins().icmp(IntCC::Equal, m, zero);
+                let r = if signed {
+                    // x / 0 = 0, MIN / -1 = MIN (arm64); Cranelift traps on both
+                    let m1 = self.iconst(t, -1);
+                    let isn1 = self.b.ins().icmp(IntCC::Equal, m, m1);
+                    let bad = self.b.ins().bor(is0, isn1);
+                    let d = self.b.ins().select(bad, one, m);
+                    let q = self.b.ins().sdiv(n, d);
+                    let neg = self.b.ins().ineg(n);
+                    let q = self.b.ins().select(isn1, neg, q);
+                    self.b.ins().select(is0, zero, q)
+                } else {
+                    let d = self.b.ins().select(is0, one, m);
+                    let q = self.b.ins().udiv(n, d);
+                    self.b.ins().select(is0, zero, q)
+                };
+                self.setr(sf, rd, r)
+            }
+            Csel { sf, op, rd, rn, rm, cond: cc } => {
+                let m = self.rv(sf, rm);
+                let bv = match op {
+                    0 => m,
+                    1 => self.b.ins().iadd_imm(m, 1),
+                    2 => self.b.ins().bnot(m),
+                    _ => self.b.ins().ineg(m),
+                };
+                let n = self.rv(sf, rn);
+                let c = self.cond(cc);
+                let r = self.b.ins().select(c, n, bv);
+                self.setr(sf, rd, r)
+            }
+            Ccmp { sf, neg, imm, rn, rm, nzcv, cond: cc } => {
+                let c = self.cond(cc);
+                let t = if sf { I64 } else { I32 };
+                let bv = if imm { self.iconst(t, rm as i64) } else { self.rv(sf, rm) };
+                let a = self.rv(sf, rn);
+                if neg {
+                    self.adds(a, bv);
+                } else {
+                    self.subs(a, bv);
+                }
+                let mut f = [c; 4];
+                for k in 0..4 {
+                    let cur = self.b.use_var(self.f[k]);
+                    let i = self.iconst(I8, ((nzcv >> (3 - k)) & 1) as i64);
+                    f[k] = self.b.ins().select(c, cur, i);
+                }
+                self.set_flags(f);
+                self.lazy = None;
+            }
+            Clz { sf, rd, rn } => {
+                let v = self.rv(sf, rn);
+                let r = self.b.ins().clz(v);
+                self.setr(sf, rd, r)
+            }
+            Cls { sf, rd, rn } => {
+                let v = self.rv(sf, rn);
+                let r = self.b.ins().cls(v);
+                self.setr(sf, rd, r)
+            }
+            Rbit { sf, rd, rn } => {
+                let v = self.rv(sf, rn);
+                let r = self.b.ins().bitrev(v);
+                self.setr(sf, rd, r)
+            }
+            Rev { sf, rd, rn, sz } => {
+                let r = match (sz, sf) {
+                    (0, _) => {
+                        // bytes swapped within each halfword
+                        let v = self.rv(sf, rn);
+                        let k = if sf { 0x00ff00ff00ff00ffu64 as i64 } else { 0x00ff00ff };
+                        let lo = self.b.ins().band_imm(v, k);
+                        let lo = self.b.ins().ishl_imm(lo, 8);
+                        let hi = self.b.ins().ushr_imm(v, 8);
+                        let hi = self.b.ins().band_imm(hi, k);
+                        self.b.ins().bor(lo, hi)
+                    }
+                    (1, _) => {
+                        let v = self.x(rn);
+                        let s = self.b.ins().bswap(v);
+                        self.b.ins().rotl_imm(s, 32)
+                    }
+                    _ => {
+                        let v = self.rv(sf, rn);
+                        self.b.ins().bswap(v)
+                    }
+                };
+                self.setr(sf, rd, r)
+            }
+            Crc { c: castagnoli, sz, rd, rn, rm } => {
+                let (n, m) = (self.w(rn), self.x(rm));
+                let (s, k) = (self.iconst(I32, sz as i64), self.iconst(I32, castagnoli as i64));
+                let r = self.rt("aot_crc32", &[n, m, s, k]).unwrap();
+                self.setw(rd, r)
+            }
+            Ld { size, sext, rt, rn, addr } => {
+                if size > 3 {
+                    return Err("ld size".into());
+                }
+                let (a, wb) = self.mem_addr(rn, addr, pc);
+                let v = self.gload(size, sext, a);
+                self.wb(wb);
+                self.setx(rt, v)
+            }
+            St { size, rt, rn, addr } => {
+                if size > 3 {
+                    return Err("st size".into());
+                }
+                let (a, wb) = self.mem_addr(rn, addr, pc);
+                let v = self.x(rt);
+                self.gstore(size, v, a, 0);
+                self.wb(wb)
+            }
+            Ldp { sz, sx, rt, rt2, rn, off, mode } => {
+                let (a, wb) = self.mem_addr(rn, Addr::Imm { off, mode }, pc);
+                let n = 1i64 << sz;
+                let a2 = self.b.ins().iadd_imm(a, n);
+                let (v1, v2) = if sx {
+                    (self.gload(2, 2, a), self.gload(2, 2, a2))
+                } else {
+                    (self.gload(sz, 0, a), self.gload(sz, 0, a2))
+                };
+                self.wb(wb);
+                self.setx(rt, v1);
+                self.setx(rt2, v2)
+            }
+            Stp { sz, rt, rt2, rn, off, mode } => {
+                let (a, wb) = self.mem_addr(rn, Addr::Imm { off, mode }, pc);
+                let (v1, v2) = (self.x(rt), self.x(rt2));
+                self.gstore(sz, v1, a, 0);
+                self.gstore(sz, v2, a, 1 << sz);
+                self.wb(wb)
+            }
+            Ldex { size, rt, rt2, rn, pair } => {
+                let a = self.x(rn);
+                let f = guest();
+                self.b.ins().store(trusted(), a, self.c, OFF_EXCL_ADDR);
+                if pair && size == 3 {
+                    let v = self.b.ins().atomic_load(I128, f, a);
+                    let (lo, hi) = self.b.ins().isplit(v);
+                    self.b.ins().store(trusted(), lo, self.c, OFF_EXCL_VAL);
+                    self.b.ins().store(trusted(), hi, self.c, OFF_EXCL_VAL2);
+                    self.setx(rt, lo);
+                    self.setx(rt2, hi);
+                } else if pair {
+                    let v = self.b.ins().atomic_load(I64, f, a);
+                    self.b.ins().store(trusted(), v, self.c, OFF_EXCL_VAL);
+                    let lo = self.b.ins().ireduce(I32, v);
+                    self.setw(rt, lo);
+                    let hi = self.b.ins().ushr_imm(v, 32);
+                    self.setx(rt2, hi);
+                } else {
+                    let t = [I8, I16, I32, I64][size as usize];
+                    let v = self.b.ins().atomic_load(t, f, a);
+                    let v = if t == I64 { v } else { self.b.ins().uextend(I64, v) };
+                    self.b.ins().store(trusted(), v, self.c, OFF_EXCL_VAL);
+                    self.setx(rt, v);
+                }
+            }
+            Stex { size, rs, rt, rt2, rn, pair } => {
+                let a = self.x(rn);
+                let ea = self.b.ins().load(I64, trusted(), self.c, OFF_EXCL_ADDR);
+                let same = self.b.ins().icmp(IntCC::Equal, ea, a);
+                let try_ = self.b.create_block();
+                let join = self.b.create_block();
+                self.b.append_block_param(join, I8);
+                let zero = self.iconst(I8, 0);
+                self.b.ins().brif(same, try_, &[], join, &[zero.into()]);
+                self.b.switch_to_block(try_);
+                let f = guest();
+                let ok = if pair && size == 3 {
+                    let lo = self.b.ins().load(I64, trusted(), self.c, OFF_EXCL_VAL);
+                    let hi = self.b.ins().load(I64, trusted(), self.c, OFF_EXCL_VAL2);
+                    let exp = self.b.ins().iconcat(lo, hi);
+                    let (nl, nh) = (self.x(rt), self.x(rt2));
+                    let nv = self.b.ins().iconcat(nl, nh);
+                    let old = self.b.ins().atomic_cas(f, a, exp, nv);
+                    self.b.ins().icmp(IntCC::Equal, old, exp)
+                } else if pair {
+                    let exp = self.b.ins().load(I64, trusted(), self.c, OFF_EXCL_VAL);
+                    let (lo, hi) = (self.w(rt), self.w(rt2));
+                    let lo = self.b.ins().uextend(I64, lo);
+                    let hi = self.b.ins().uextend(I64, hi);
+                    let hi = self.b.ins().ishl_imm(hi, 32);
+                    let nv = self.b.ins().bor(hi, lo);
+                    let old = self.b.ins().atomic_cas(f, a, exp, nv);
+                    self.b.ins().icmp(IntCC::Equal, old, exp)
+                } else {
+                    let t = [I8, I16, I32, I64][size as usize];
+                    let exp = self.b.ins().load(t, trusted(), self.c, OFF_EXCL_VAL);
+                    let nv = self.x(rt);
+                    let nv = if t == I64 { nv } else { self.b.ins().ireduce(t, nv) };
+                    let old = self.b.ins().atomic_cas(f, a, exp, nv);
+                    self.b.ins().icmp(IntCC::Equal, old, exp)
+                };
+                self.b.ins().jump(join, &[ok.into()]);
+                self.b.switch_to_block(join);
+                let ok = self.b.block_params(join)[0];
+                let m1 = self.iconst(I64, -1);
+                self.b.ins().store(trusted(), m1, self.c, OFF_EXCL_ADDR);
+                let nok = self.not(ok);
+                let nok = self.b.ins().uextend(I32, nok);
+                self.setw(rs, nok);
+                self.lazy = None;
+            }
+            Ldar { size, rt, rn } => {
+                let t = [I8, I16, I32, I64][size as usize];
+                let a = self.x(rn);
+                let v = self.b.ins().atomic_load(t, guest(), a);
+                let v = if t == I64 { v } else { self.b.ins().uextend(I64, v) };
+                self.setx(rt, v)
+            }
+            Stlr { size, rt, rn } => {
+                let t = [I8, I16, I32, I64][size as usize];
+                let a = self.x(rn);
+                let v = self.x(rt);
+                let v = if t == I64 { v } else { self.b.ins().ireduce(t, v) };
+                self.b.ins().atomic_store(guest(), v, a);
+            }
+            Atomic { op, size, rs, rt, rn } => {
+                let t = [I8, I16, I32, I64][size as usize];
+                let a = self.x(rn);
+                let v = self.x(rs);
+                let v = if t == I64 { v } else { self.b.ins().ireduce(t, v) };
+                let (op, v) = match op {
+                    AtomOp::Add => (AtomicRmwOp::Add, v),
+                    AtomOp::Clr => (AtomicRmwOp::And, self.b.ins().bnot(v)),
+                    AtomOp::Eor => (AtomicRmwOp::Xor, v),
+                    AtomOp::Set => (AtomicRmwOp::Or, v),
+                    AtomOp::Swp => (AtomicRmwOp::Xchg, v),
+                    AtomOp::Smax => (AtomicRmwOp::Smax, v),
+                    AtomOp::Smin => (AtomicRmwOp::Smin, v),
+                    AtomOp::Umax => (AtomicRmwOp::Umax, v),
+                    AtomOp::Umin => (AtomicRmwOp::Umin, v),
+                };
+                let old = self.b.ins().atomic_rmw(t, guest(), op, a, v);
+                let old = if t == I64 { old } else { self.b.ins().uextend(I64, old) };
+                self.setx(rt, old)
+            }
+            Cas { size, rs, rt, rn } => {
+                let t = [I8, I16, I32, I64][size as usize];
+                let a = self.x(rn);
+                let (e, n) = (self.x(rs), self.x(rt));
+                let (e, n) = if t == I64 { (e, n) } else { (self.b.ins().ireduce(t, e), self.b.ins().ireduce(t, n)) };
+                let old = self.b.ins().atomic_cas(guest(), a, e, n);
+                let old = if t == I64 { old } else { self.b.ins().uextend(I64, old) };
+                self.setx(rs, old)
+            }
+            Casp { size, rs, rt, rn } => {
+                let a = self.x(rn);
+                if size == 3 {
+                    let (el, eh, nl, nh) = (self.x(rs), self.x(rs + 1), self.x(rt), self.x(rt + 1));
+                    let e = self.b.ins().iconcat(el, eh);
+                    let n = self.b.ins().iconcat(nl, nh);
+                    let old = self.b.ins().atomic_cas(guest(), a, e, n);
+                    let (lo, hi) = self.b.ins().isplit(old);
+                    self.setx(rs, lo);
+                    self.setx(rs + 1, hi);
+                } else {
+                    let pack = |s: &mut Self, l: u8, h: u8| {
+                        let (l, h) = (s.w(l), s.w(h));
+                        let l = s.b.ins().uextend(I64, l);
+                        let h = s.b.ins().uextend(I64, h);
+                        let h = s.b.ins().ishl_imm(h, 32);
+                        s.b.ins().bor(h, l)
+                    };
+                    let e = pack(self, rs, rs + 1);
+                    let n = pack(self, rt, rt + 1);
+                    let old = self.b.ins().atomic_cas(guest(), a, e, n);
+                    let lo = self.b.ins().ireduce(I32, old);
+                    self.setw(rs, lo);
+                    let hi = self.b.ins().ushr_imm(old, 32);
+                    self.setx(rs + 1, hi);
+                }
+            }
+            Prfm | Hint { .. } | Pac { zero: None } | MsrImm { .. } => {}
+            B { off } => {
+                self.jump_to((pc as i64 + off) as u64, pc);
+                self.dead();
+            }
+            Bl { off } => {
+                let t = (pc as i64 + off) as u64;
+                if let Some(i) = self.lf.stub_import(t) {
+                    if self.lf.sret_call(self.u.id, pc, i) {
+                        self.sret_shift();
+                    }
+                }
+                let lr = self.img(pc + 4);
+                self.setx(30, lr);
+                self.call_unit(t, pc);
+                self.eh_check(pc);
+            }
+            Bcond { cond: cc, off } => {
+                let c = self.cond(cc);
+                self.branch_if(c, (pc as i64 + off) as u64, pc);
+            }
+            Cbz { sf, nz, rt, off } => {
+                let v = self.rv(sf, rt);
+                let c = if nz { self.b.ins().icmp_imm(IntCC::NotEqual, v, 0) } else { self.b.ins().icmp_imm(IntCC::Equal, v, 0) };
+                let lz = self.lazy;
+                self.branch_if(c, (pc as i64 + off) as u64, pc);
+                let _ = lz;
+            }
+            Tbz { nz, rt, bit, off } => {
+                let v = self.x(rt);
+                let s = self.b.ins().band_imm(v, (1u64 << bit) as i64);
+                let c = if nz { self.b.ins().icmp_imm(IntCC::NotEqual, s, 0) } else { self.b.ins().icmp_imm(IntCC::Equal, s, 0) };
+                self.branch_if(c, (pc as i64 + off) as u64, pc);
+            }
+            Br { rn } => {
+                match self.lf.p.resolved.get(&pc).cloned() {
+                    Some(Resolved::Import(i)) => {
+                        self.sync();
+                        self.fsave();
+                        self.import_call(i);
+                        self.ret();
+                    }
+                    Some(Resolved::Table(ts)) => {
+                        let x = self.x(rn);
+                        let base = self.img(self.lf.m.base);
+                        let t = self.b.ins().isub(x, base);
+                        let mut sw = Switch::new();
+                        let mut seen = HashSet::new();
+                        for t in ts {
+                            if self.lf.p.unit_of.get(&t) == Some(&self.u.id) && seen.insert(t) {
+                                let blk = self.label(t);
+                                sw.set_entry((t - self.lf.m.base) as u128, blk);
+                            }
+                        }
+                        let other = self.b.create_block();
+                        sw.emit(&mut self.b, t, other);
+                        self.b.switch_to_block(other);
+                        self.sync();
+                        self.fsave();
+                        let x = self.x(rn);
+                        self.rt("aot_icall", &[self.c, x]);
+                        self.ret();
+                    }
+                    None => {
+                        let x = self.x(rn);
+                        self.sync();
+                        self.fsave();
+                        self.rt("aot_icall", &[self.c, x]);
+                        self.ret();
+                    }
+                }
+                self.dead();
+            }
+            Blr { rn } => {
+                let t = self.x(rn);
+                let lr = self.img(pc + 4);
+                self.setx(30, lr);
+                let res = self.lf.p.resolved.get(&pc).cloned();
+                let shift = match res {
+                    Some(Resolved::Import(i)) => self.lf.sret_call(self.u.id, pc, i),
+                    _ => false,
+                };
+                if shift {
+                    self.sret_shift();
+                }
+                self.sync();
+                self.fsave();
+                match res {
+                    Some(Resolved::Import(i)) => self.import_call(i),
+                    _ if self.lf.sret_indirect(self.u.id, pc) => {
+                        self.rt("aot_icall_sret", &[self.c, t]);
+                    }
+                    _ => {
+                        self.rt("aot_icall", &[self.c, t]);
+                    }
+                }
+                self.reload();
+                self.fload();
+                self.eh_check(pc);
+            }
+            Ret { .. } => {
+                self.exit_ret();
+                self.dead();
+            }
+            Pac { zero: Some(rd) } => {
+                let rn = ((word >> 5) & 31) as u8;
+                let rm = ((word >> 16) & 31) as u8;
+                let a = if rn == 31 { self.x(SP) } else { self.x(rn) };
+                let b = self.x(rm);
+                let r = self.rt("aot_pacga", &[a, b]).unwrap();
+                self.setx(rd, r)
+            }
+            Barrier { kind, .. } => match kind {
+                BarKind::Dmb | BarKind::Dsb => {
+                    self.b.ins().fence();
+                }
+                BarKind::Isb => {}
+                BarKind::Clrex => {
+                    let m1 = self.iconst(I64, -1);
+                    self.b.ins().store(trusted(), m1, self.c, OFF_EXCL_ADDR);
+                }
+            },
+            Mrs { rt, id } => self.mrs(pc, word, rt, id)?,
+            Msr { rt, id } => self.msr(pc, word, rt, id)?,
+            Sys { l, op1, crn, crm, op2, rt } => {
+                if !l && op1 == 3 && crn == 7 && crm == 4 && op2 == 1 {
+                    let a = self.x(rt);
+                    self.rt("aot_dczva", &[a]);
+                } else if !l && crn == 7 {
+                } else {
+                    self.unsup_call(pc, word, "sys");
+                }
+            }
+            Exc { kind, imm } => match kind {
+                ExcKind::Svc => {
+                    self.sync();
+                    let r = self.rt("aot_svc", &[self.c]).unwrap();
+                    self.reload();
+                    let c = self.b.ins().ireduce(I8, r);
+                    self.touched_flags = true;
+                    self.b.def_var(self.f[2], c);
+                    self.lazy = None;
+                }
+                ExcKind::Brk | ExcKind::Udf => {
+                    self.sync();
+                    let a = self.iconst(I64, pc as i64);
+                    let k = self.iconst(I32, if kind == ExcKind::Udf { 0x10000 | imm as i64 } else { imm as i64 });
+                    self.rt("aot_brk", &[self.c, a, k]);
+                    self.ret();
+                    self.dead();
+                }
+                _ => self.unsup_call(pc, word, "exc"),
+            },
+            Eret => self.unsup_call(pc, word, "eret"),
+            Unsup(name) => self.unsup_call(pc, word, name),
+            VInterp { word } => {
+                self.sync();
+                let w = self.iconst(I32, word as i64);
+                self.rt("aot_vinterp", &[self.c, w]);
+                self.reload();
+            }
+            Crypto { op, rd, rn, rm } => {
+                self.sync();
+                let a: Vec<Value> = [op, rd, rn, rm].iter().map(|&k| self.iconst(I32, k as i64)).collect();
+                self.rt("aot_crypto", &[self.c, a[0], a[1], a[2], a[3]]);
+                self.reload();
+            }
+            // ---- scalar FP and vector moves
+            VLd { size, rt, rn, addr } => {
+                let (a, wb) = self.mem_addr(rn, addr, pc);
+                let t = [I8, I16, I32, I64, I128][size as usize];
+                let v = self.b.ins().load(t, guest(), a, 0);
+                self.wb(wb);
+                self.vset(rt, v)
+            }
+            VSt { size, rt, rn, addr } => {
+                let (a, wb) = self.mem_addr(rn, addr, pc);
+                let t = [I8, I16, I32, I64, I128][size as usize];
+                let v = self.vget(rt, t);
+                self.b.ins().store(guest(), v, a, 0);
+                self.wb(wb)
+            }
+            VLdp { sz, rt, rt2, rn, off, mode } => {
+                let (a, wb) = self.mem_addr(rn, Addr::Imm { off, mode }, pc);
+                let t = [I8, I16, I32, I64, I128][sz as usize];
+                let v1 = self.b.ins().load(t, guest(), a, 0);
+                let v2 = self.b.ins().load(t, guest(), a, 1 << sz);
+                self.wb(wb);
+                self.vset(rt, v1);
+                self.vset(rt2, v2)
+            }
+            VStp { sz, rt, rt2, rn, off, mode } => {
+                let (a, wb) = self.mem_addr(rn, Addr::Imm { off, mode }, pc);
+                let t = [I8, I16, I32, I64, I128][sz as usize];
+                let (v1, v2) = (self.vget(rt, t), self.vget(rt2, t));
+                self.b.ins().store(guest(), v1, a, 0);
+                self.b.ins().store(guest(), v2, a, 1 << sz);
+                self.wb(wb)
+            }
+            Movi { q, rd, imm } => {
+                let o = self.vaddr(rd);
+                let v = self.iconst(I64, imm as i64);
+                self.b.ins().store(trusted(), v, self.c, o);
+                let hi = if q { v } else { self.iconst(I64, 0) };
+                self.b.ins().store(trusted(), hi, self.c, o + 8);
+            }
+            FmovI { ftype, rd, imm } => {
+                let v = match ftype {
+                    3 => self.iconst(I16, imm as u16 as i64),
+                    0 => self.iconst(I32, imm as u32 as i64),
+                    _ => self.iconst(I64, imm as i64),
+                };
+                self.vset(rd, v)
+            }
+            FmovR { ftype, rd, rn } => {
+                let t = match ftype {
+                    3 => I16,
+                    0 => I32,
+                    _ => I64,
+                };
+                let v = self.vget(rn, t);
+                self.vset(rd, v)
+            }
+            FmovToG { sf, ftype, top, rd, rn } => {
+                if ftype == 3 {
+                    let v = self.vget(rn, I16);
+                    let v = self.b.ins().uextend(I64, v);
+                    self.setx(rd, v)
+                } else if top {
+                    let o = self.vaddr(rn);
+                    let v = self.b.ins().load(I64, trusted(), self.c, o + 8);
+                    self.setx(rd, v)
+                } else if ftype == 0 || !sf {
+                    let v = self.vget(rn, I32);
+                    self.setw(rd, v)
+                } else {
+                    let v = self.vget(rn, I64);
+                    self.setx(rd, v)
+                }
+            }
+            FmovFromG { sf, ftype, top, rd, rn } => {
+                if ftype == 3 {
+                    let v = self.w(rn);
+                    let v = self.b.ins().ireduce(I16, v);
+                    self.vset(rd, v)
+                } else if top {
+                    let v = self.x(rn);
+                    let o = self.vaddr(rd);
+                    self.b.ins().store(trusted(), v, self.c, o + 8);
+                } else if ftype == 0 || !sf {
+                    let v = self.w(rn);
+                    self.vset(rd, v)
+                } else {
+                    let v = self.x(rn);
+                    self.vset(rd, v)
+                }
+            }
+            Fp1 { ftype, op, rd, rn } => {
+                let t = self.ftype(ftype)?;
+                let a = self.vget(rn, t);
+                let r = match op {
+                    1 => self.b.ins().fabs(a),
+                    2 => self.b.ins().fneg(a),
+                    3 => self.b.ins().sqrt(a),
+                    8 | 14 | 15 => self.b.ins().nearest(a),
+                    9 => self.b.ins().ceil(a),
+                    10 => self.b.ins().floor(a),
+                    11 => self.b.ins().trunc(a),
+                    _ => return Err("fp1 op".into()),
+                };
+                self.vset(rd, r)
+            }
+            Fp2 { ftype, op, rd, rn, rm } => {
+                let t = self.ftype(ftype)?;
+                let (a, b) = (self.vget(rn, t), self.vget(rm, t));
+                let r = match op {
+                    0 => self.b.ins().fmul(a, b),
+                    1 => self.b.ins().fdiv(a, b),
+                    2 => self.b.ins().fadd(a, b),
+                    3 => self.b.ins().fsub(a, b),
+                    4 => self.b.ins().fmax(a, b),
+                    5 => self.b.ins().fmin(a, b),
+                    8 => {
+                        let p = self.b.ins().fmul(a, b);
+                        self.b.ins().fneg(p)
+                    }
+                    _ => return Err("fp2 maxnm/minnm".into()),
+                };
+                self.vset(rd, r)
+            }
+            Fp3 { ftype, op, rd, rn, rm, ra } => {
+                let t = self.ftype(ftype)?;
+                let (a, b, acc) = (self.vget(rn, t), self.vget(rm, t), self.vget(ra, t));
+                let (a, acc) = match op {
+                    0 => (a, acc),
+                    1 => (self.b.ins().fneg(a), acc),
+                    2 => (self.b.ins().fneg(a), self.b.ins().fneg(acc)),
+                    _ => (a, self.b.ins().fneg(acc)),
+                };
+                let r = self.b.ins().fma(a, b, acc);
+                self.vset(rd, r)
+            }
+            Fcmp { ftype, rn, rm, zero, .. } => {
+                let t = self.ftype(ftype)?;
+                let a = self.vget(rn, t);
+                let b = if zero {
+                    if t == F32 {
+                        self.b.ins().f32const(0.0)
+                    } else {
+                        self.b.ins().f64const(0.0)
+                    }
+                } else {
+                    self.vget(rm, t)
+                };
+                self.fcmp_flags(a, b)
+            }
+            Fccmp { ftype, rn, rm, cond: cc, nzcv, .. } => {
+                let t = self.ftype(ftype)?;
+                let c = self.cond(cc);
+                let (a, b) = (self.vget(rn, t), self.vget(rm, t));
+                let old: Vec<Value> = (0..4).map(|k| self.b.use_var(self.f[k])).collect();
+                self.fcmp_flags(a, b);
+                for k in 0..4 {
+                    let cur = self.b.use_var(self.f[k]);
+                    let i = self.iconst(I8, ((nzcv >> (3 - k)) & 1) as i64);
+                    let v = self.b.ins().select(c, cur, i);
+                    self.b.def_var(self.f[k], v);
+                }
+                let _ = old;
+            }
+            Fcsel { ftype, rd, rn, rm, cond: cc } => {
+                let t = self.ftype(ftype)?;
+                let c = self.cond(cc);
+                let (a, b) = (self.vget(rn, t), self.vget(rm, t));
+                let r = self.b.ins().select(c, a, b);
+                self.vset(rd, r)
+            }
+            Fcvt { from, to, rd, rn } => {
+                let (ft, tt) = (self.ftype(from)?, self.ftype(to)?);
+                let a = self.vget(rn, ft);
+                let r = if ft == tt {
+                    a
+                } else if tt == F64 {
+                    self.b.ins().fpromote(F64, a)
+                } else {
+                    self.b.ins().fdemote(F32, a)
+                };
+                self.vset(rd, r)
+            }
+            CvtFI { sf, ftype, rd, rn, signed, mode, fbits } => {
+                let t = self.ftype(ftype)?;
+                let a = self.vget(rn, t);
+                // as the C backend: in double, scaled, rounded, then the saturating conversion
+                let mut d = if t == F32 { self.b.ins().fpromote(F64, a) } else { a };
+                if fbits != 0 {
+                    let k = self.b.ins().f64const((fbits as f64).exp2());
+                    d = self.b.ins().fmul(d, k);
+                }
+                d = match mode {
+                    0 => self.b.ins().nearest(d),
+                    1 => self.b.ins().ceil(d),
+                    2 => self.b.ins().floor(d),
+                    3 => d,
+                    _ => return Err("fcvt round away".into()),
+                };
+                let it = if sf { I64 } else { I32 };
+                let r = if signed { self.b.ins().fcvt_to_sint_sat(it, d) } else { self.b.ins().fcvt_to_uint_sat(it, d) };
+                self.setr(sf, rd, r)
+            }
+            CvtIF { sf, ftype, rd, rn, signed, fbits } => {
+                let t = self.ftype(ftype)?;
+                let v = self.rv(sf, rn);
+                let mut r = if signed { self.b.ins().fcvt_from_sint(t, v) } else { self.b.ins().fcvt_from_uint(t, v) };
+                if fbits != 0 {
+                    let k = if t == F32 { self.b.ins().f32const((fbits as f32).exp2()) } else { self.b.ins().f64const((fbits as f64).exp2()) };
+                    r = self.b.ins().fdiv(r, k);
+                }
+                self.vset(rd, r)
+            }
+            _ => return Err(format!("{}", kind_name(ins))),
+        }
+        Ok(())
+    }
+
+    fn unsup_call(&mut self, pc: u64, word: u32, what: &str) {
+        let _ = self.lf.unsup(pc, word, what);
+        self.sync();
+        let (a, w, z) = (self.iconst(I64, pc as i64), self.iconst(I32, word as i64), self.iconst(I64, 0));
+        self.rt("aot_unsup", &[self.c, a, w, z]);
+        self.reload();
+    }
+
+    fn bfm(&mut self, sf: bool, op: u8, rd: u8, rn: u8, immr: u8, imms: u8) {
+        let ds: u32 = if sf { 64 } else { 32 };
+        let (r, s) = (immr as u32, imms as u32);
+        let mask = |n: u32| -> u64 {
+            if n >= 64 {
+                !0
+            } else {
+                (1u64 << n) - 1
+            }
+        };
+        let src = self.rv(sf, rn);
+        let res = if op == 1 {
+            let (width, lsb_src, lsb_dst) = if s >= r { (s - r + 1, r, 0) } else { (s + 1, 0, ds - r) };
+            let m = mask(width) << lsb_dst;
+            let m = if sf { m as i64 } else { m as u32 as i32 as i64 };
+            let v = self.b.ins().ushr_imm(src, lsb_src as i64);
+            let v = self.b.ins().ishl_imm(v, lsb_dst as i64);
+            let v = self.b.ins().band_imm(v, m);
+            let d = self.rv(sf, rd);
+            let d = self.b.ins().band_imm(d, !m);
+            self.b.ins().bor(d, v)
+        } else {
+            let signed = op == 0;
+            if s >= r {
+                let width = s - r + 1;
+                if signed {
+                    let v = self.b.ins().ishl_imm(src, (ds - 1 - s) as i64);
+                    self.b.ins().sshr_imm(v, (ds - width) as i64)
+                } else {
+                    let v = self.b.ins().ushr_imm(src, r as i64);
+                    let m = mask(width);
+                    let m = if sf { m as i64 } else { m as u32 as i32 as i64 };
+                    self.b.ins().band_imm(v, m)
+                }
+            } else {
+                let width = s + 1;
+                let pos = ds - r;
+                if signed {
+                    let v = self.b.ins().ishl_imm(src, (ds - width) as i64);
+                    self.b.ins().sshr_imm(v, (r - s - 1) as i64)
+                } else {
+                    let m = mask(width);
+                    let m = if sf { m as i64 } else { m as u32 as i32 as i64 };
+                    let v = self.b.ins().band_imm(src, m);
+                    self.b.ins().ishl_imm(v, pos as i64)
+                }
+            }
+        };
+        self.setr(sf, rd, res)
+    }
+
+    fn sysreg(id: u16) -> (u16, u16, u16, u16, u16) {
+        let id = id as u32;
+        (((id >> 14) & 1) as u16 + 2, ((id >> 11) & 7) as u16, ((id >> 7) & 15) as u16, ((id >> 3) & 15) as u16, (id & 7) as u16)
+    }
+    fn mrs(&mut self, pc: u64, word: u32, rt: u8, id: u16) -> R<()> {
+        let v = match Self::sysreg(id) {
+            (3, 3, 13, 0, 3) => self.rt("aot_tsd_base", &[]).unwrap(),
+            (3, 3, 13, 0, 2) => self.b.ins().load(I64, trusted(), self.c, OFF_TPIDR),
+            (3, 3, 4, 4, 0) => self.b.ins().load(I64, trusted(), self.c, OFF_FPCR),
+            (3, 3, 4, 4, 1) => self.b.ins().load(I64, trusted(), self.c, OFF_FPSR),
+            (3, 3, 4, 2, 0) => {
+                let mut acc = self.iconst(I64, 0);
+                for k in 0..4 {
+                    let f = self.flag(k);
+                    let f = self.b.ins().uextend(I64, f);
+                    let f = self.b.ins().ishl_imm(f, 31 - k as i64);
+                    acc = self.b.ins().bor(acc, f);
+                }
+                acc
+            }
+            (3, 3, 14, 0, 1) | (3, 3, 14, 0, 2) | (3, 3, 14, 0, 6) | (3, 3, 14, 0, 5) => self.rt("aot_cntvct", &[]).unwrap(),
+            (3, 3, 14, 0, 0) => self.rt("aot_cntfrq", &[]).unwrap(),
+            (3, 3, 0, 0, 7) => self.iconst(I64, 4),
+            (3, 0, 0, 0, 5) => self.iconst(I64, 0),
+            (3, 0, 0, 0, 0) => self.iconst(I64, 0x610f0000),
+            _ => {
+                self.unsup_call(pc, word, "mrs");
+                return Ok(());
+            }
+        };
+        self.setx(rt, v);
+        Ok(())
+    }
+    fn msr(&mut self, pc: u64, word: u32, rt: u8, id: u16) -> R<()> {
+        let v = self.x(rt);
+        match Self::sysreg(id) {
+            (3, 3, 13, 0, 2) => {
+                self.b.ins().store(trusted(), v, self.c, OFF_TPIDR);
+            }
+            (3, 3, 4, 4, 0) => {
+                self.b.ins().store(trusted(), v, self.c, OFF_FPCR);
+            }
+            (3, 3, 4, 4, 1) => {
+                self.b.ins().store(trusted(), v, self.c, OFF_FPSR);
+            }
+            (3, 3, 4, 2, 0) => {
+                let mut f = [v; 4];
+                for k in 0..4 {
+                    let s = self.b.ins().ushr_imm(v, 31 - k as i64);
+                    let s = self.b.ins().band_imm(s, 1);
+                    f[k] = self.b.ins().ireduce(I8, s);
+                }
+                self.set_flags(f);
+                self.lazy = None;
+            }
+            _ => self.unsup_call(pc, word, "msr"),
+        }
+        Ok(())
+    }
+}
+
+/// the variant name of an instruction, for the fallback statistics
+fn kind_name(ins: &Insn) -> String {
+    let s = format!("{ins:?}");
+    s.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("?").to_string()
+}

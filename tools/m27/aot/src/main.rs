@@ -17,6 +17,8 @@
 
 mod bridge;
 mod callsites;
+#[cfg(feature = "cranelift")]
+mod clif;
 mod csig_db;
 mod swiftpk_db;
 mod cfg;
@@ -342,6 +344,7 @@ fn real_main() -> Result<(), String> {
     let mut ents = None;
     let mut jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut opt = "-O2".to_string();
+    let mut backend = "c".to_string();
     let mut portable = cfg!(not(target_os = "macos")) || std::env::var_os("M27AOT_PORTABLE").is_some();
     let (mut no_sign, mut rust_sign_flag, mut linker_signed) = (false, false, false);
     let mut sdkfree = cfg!(not(target_os = "macos")) || std::env::var_os("M27AOT_SDKFREE").is_some();
@@ -389,6 +392,10 @@ fn real_main() -> Result<(), String> {
             }
             "--ident" => {
                 ident_arg = Some(args[i + 1].clone());
+                i += 1
+            }
+            "--backend" => {
+                backend = args[i + 1].clone();
                 i += 1
             }
             "--opt" => {
@@ -475,6 +482,36 @@ fn real_main() -> Result<(), String> {
     }
     lf.noroom = plan.noroom.clone();
     lf.refs = refs;
+    // The Cranelift backend takes every unit it can; the rest goes through C as usual.
+    let mut c_units: Vec<usize> = (0..p.units.len()).collect();
+    let mut extra_objs: Vec<PathBuf> = vec![];
+    match backend.as_str() {
+        "c" => {}
+        #[cfg(feature = "cranelift")]
+        "cranelift" => {
+            let o = clif::build(&m, &p, jobs, &lf, &typed)?;
+            let mut why: Vec<_> = o.why.iter().collect();
+            why.sort_by(|a, b| b.1.cmp(a.1));
+            eprintln!(
+                "m27aot: cranelift: {} of {} units ({} of {} instructions), {} units to C; why: {:?}",
+                p.units.len() - o.fallback.len(),
+                p.units.len(),
+                o.insns_done,
+                o.insns_done + o.insns_fallback,
+                o.fallback.len(),
+                why.iter().take(12).collect::<Vec<_>>()
+            );
+            let f = work.join("clif.o");
+            std::fs::write(&f, &o.obj).map_err(|e| e.to_string())?;
+            extra_objs.push(f);
+            c_units = o.fallback;
+            lf.used_imports.extend(o.used_imports.iter().copied());
+            lf.hinted.extend(o.hinted.iter().copied());
+            tm.mark("cranelift");
+        }
+        b => return Err(format!("unknown backend {b} (this m27aot has: c{})", if cfg!(feature = "cranelift") { ", cranelift" } else { "" })),
+    }
+
     for u in &p.units {
         let _ = writeln!(decls, "void U_{:x}(cpu_t *restrict c, u32 e);", u.entries[0]);
     }
@@ -494,7 +531,7 @@ fn real_main() -> Result<(), String> {
         *fidx += 1;
         Ok(())
     };
-    for u in &p.units {
+    for u in c_units.iter().map(|&k| &p.units[k]) {
         lf.lift_unit(u, &mut chunk);
         nin += u.addrs.len();
         if nin > per_file * 40 {
@@ -694,7 +731,7 @@ fn real_main() -> Result<(), String> {
     let obj = if portable {
         // no Apple ld: merge the objects in memory (link::Obj::merge)
         let mut all = vec![];
-        for o in objs.iter().chain(rt_prebuilt.iter()) {
+        for o in objs.iter().chain(extra_objs.iter()).chain(rt_prebuilt.iter()) {
             all.push(link::Obj::parse(std::fs::read(o).map_err(|e| format!("{}: {e}", o.display()))?)?);
         }
         link::Obj::merge(all)?
