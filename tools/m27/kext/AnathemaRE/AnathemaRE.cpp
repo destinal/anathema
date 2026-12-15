@@ -19,6 +19,7 @@
 #include <IOKit/network/IOGatedOutputQueue.h>
 #include <IOKit/network/IONetworkMedium.h>
 #include <sys/kpi_mbuf.h>
+#include <net/kpi_interface.h>
 #include "re_var.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaRE: " fmt "\n", ##__VA_ARGS__)
@@ -61,7 +62,7 @@ public:
     /* called from the re(4) port through struct rl_softc */
     void input(const uint8_t *data, int len, int csum);
     void txDone();
-    void inputError() { if (stats) stats->inputErrors++; }
+    void inputError() { inErrors++; }
     void outputError(int collision) {
         if (!stats) return;
         if (collision) stats->collisions++;
@@ -85,7 +86,7 @@ private:
 
     DmaBlock txRing, rxRing, txBuf, rxBuf, statsBlock;
     uint8_t *rxAsm;
-    uint32_t queued;
+    uint32_t queued, inBytes, inErrors;   /* this interrupt's input, for the BSD counters */
     bool enabled;
     bool linkUp;
     enum re_media linkMedia;
@@ -120,13 +121,13 @@ static void cfgWrite16(void *ctx, int off, uint16_t v) { ((IOPCIDevice *)ctx)->c
 
 void AnathemaRE::input(const uint8_t *data, int len, int csum) {
     if (len < 14 || len > RE_MAX_FRAME) {
-        if (stats) stats->inputErrors++;
+        inErrors++;
         return;
     }
     mbuf_t m = allocatePacket(len);
     if (!m || mbuf_copyback(m, 0, len, data, MBUF_DONTWAIT) != 0) {
         if (m) freePacket(m);
-        if (stats) stats->inputErrors++;
+        inErrors++;
         return;
     }
     /* only IPv4's flags mean what IOKit's TCPIP family expects */
@@ -143,7 +144,7 @@ void AnathemaRE::input(const uint8_t *data, int len, int csum) {
     }
     netif->inputPacket(m, len, IONetworkInterface::kInputOptionQueuePacket);
     queued++;
-    if (stats) stats->inputPackets++;
+    inBytes += len;
 }
 
 void AnathemaRE::txDone() {
@@ -218,9 +219,13 @@ bool AnathemaRE::interruptFilter(IOFilterInterruptEventSource *) {
 
 void AnathemaRE::interrupt(IOInterruptEventSource *, int) {
     if (!enabled) return;
-    queued = 0;
+    queued = inBytes = inErrors = 0;
     re_intr(&sc);
     if (queued) netif->flushInputQueue();
+    if (stats) { stats->inputPackets += queued; stats->inputErrors += inErrors; }
+    /* IONetworkingFamily on 27 leaves the BSD input counters at 0 (netstat -I showed no Ipkts), so feed them here;
+     * output is counted by the stack itself */
+    if (queued || inErrors) ifnet_stat_increment_in(netif->getIfnet(), queued, inBytes, inErrors);
 }
 
 void AnathemaRE::tick(IOTimerEventSource *src) {
