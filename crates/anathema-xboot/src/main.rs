@@ -1790,7 +1790,14 @@ mod uefi_app {
                     t.push_str(if s3_regions.is_empty() { " none\n" } else { "\n" });
                     t
                 }
-                _ => alloc::format!("s3: no room for {} firmware ranges ({} pages), a wake may fail\n", ranges.len(), pages),
+                // nothing under the kernel: an S3 resume needs no help. Else it would start in what is left of the
+                // firmware and hang, so there is no sleep; the node takes the place of ours, which is larger
+                _ if ranges.is_empty() => String::from("s3: no block, and no firmware memory under the kernel\n"),
+                _ => {
+                    dt.truncate(s3_node_at);
+                    dt.extend(anathema_xboot::dt::sleep_disabled_node());
+                    alloc::format!("s3: no room for {} firmware ranges ({} pages): /defaults/sleep-disabled = 1\n", ranges.len(), pages)
+                }
             };
             print!("{}", s3_note);
         }

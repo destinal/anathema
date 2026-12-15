@@ -39,3 +39,9 @@ fn firmware_memory_under_the_kernel_is_found_joined_and_laid_out() {
     let at = node.windows(8).position(|w| w == 0x81_4000u64.to_le_bytes()).unwrap();
     assert_eq!(node[at + 8..at + 16], 0xee000u64.to_le_bytes());
 }
+
+#[test]
+fn sleep_disabled_fits_in_the_place_of_the_s3_node() {
+    use anathema_xboot::{dt::sleep_disabled_node, s3::s3_node};
+    assert!(sleep_disabled_node().len() <= s3_node(0, &[]).len());
+}

@@ -263,7 +263,11 @@ pub fn usb_map_node(controllers: &[(u32, Vec<MapPort>)]) -> Vec<u8> {
 /// after the others. IOPMrootDomain reads it with PE_get_default at boot complete and then refuses idle and demand
 /// sleep (kPMConfigPreventSystemSleep). The kernel's `test_sleep_in_vm` boot argument undoes it.
 pub fn add_sleep_disabled(dt: &mut Vec<u8>) {
-    add_child(dt, node(&[("name", b"defaults\0"), ("sleep-disabled", &1u32.to_le_bytes())], &[]));
+    add_child(dt, sleep_disabled_node());
+}
+
+pub fn sleep_disabled_node() -> Vec<u8> {
+    node(&[("name", b"defaults\0"), ("sleep-disabled", &1u32.to_le_bytes())], &[])
 }
 
 /// Appends a child to the root of a tree from `build_device_tree`.
