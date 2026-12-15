@@ -1304,12 +1304,503 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     let r = self.b.ins().smin(r, hi);
                     self.b.ins().ireduce(t, r)
                 }
+                IOp::Ushl | IOp::Sshl => {
+                    // the shift is the low byte of b, signed; out of range shifts give 0 (or the sign)
+                    let sh = self.b.ins().ireduce(I8, b);
+                    let sh = self.b.ins().sextend(I32, sh);
+                    let zero = self.iconst(t, 0);
+                    let nsh = self.b.ins().ineg(sh);
+                    let bwv = self.iconst(I32, bw as i64);
+                    let l = self.b.ins().ishl(a, sh);
+                    let lbig = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, sh, bwv);
+                    let l = self.b.ins().select(lbig, zero, l);
+                    let rbig = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, nsh, bwv);
+                    let r = if op == IOp::Ushl {
+                        let r = self.b.ins().ushr(a, nsh);
+                        self.b.ins().select(rbig, zero, r)
+                    } else {
+                        let m = self.iconst(I32, bw as i64 - 1);
+                        let n2 = self.b.ins().select(rbig, m, nsh);
+                        self.b.ins().sshr(a, n2)
+                    };
+                    let zi = self.iconst(I32, 0);
+                    let pos = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, sh, zi);
+                    self.b.ins().select(pos, l, r)
+                }
                 _ => return Err(format!("VInt {op:?}")),
             };
             out.push(v);
         }
         self.put_lanes(rd, &out);
         Ok(())
+    }
+
+    /// write lanes to c->v[rd] from byte `start`; the rest zero, or rd's old bytes when `keep`
+    fn put_lanes_ex(&mut self, rd: u8, vals: &[Value], start: i32, keep: bool) {
+        let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
+        let o = self.vaddr(rd);
+        for k in [0, 8] {
+            let v = if keep { self.b.ins().load(I64, trusted(), self.c, o + k) } else { self.iconst(I64, 0) };
+            self.b.ins().stack_store(I64, v, ss, k);
+        }
+        let mut off = start;
+        for &v in vals {
+            let w = self.b.func.dfg.value_type(v).bytes() as i32;
+            self.b.ins().stack_store(I64, v, ss, off);
+            off += w;
+        }
+        let lo = self.b.ins().stack_load(I64, I64, ss, 0);
+        let hi = self.b.ins().stack_load(I64, I64, ss, 8);
+        self.b.ins().store(trusted(), lo, self.c, o);
+        self.b.ins().store(trusted(), hi, self.c, o + 8);
+    }
+    fn ext(&mut self, v: Value, t: Type, signed: bool) -> Value {
+        if self.b.func.dfg.value_type(v) == t {
+            v
+        } else if signed {
+            self.b.ins().sextend(t, v)
+        } else {
+            self.b.ins().uextend(t, v)
+        }
+    }
+    fn narrow_to(&mut self, v: Value, t: Type) -> Value {
+        if self.b.func.dfg.value_type(v) == t {
+            v
+        } else {
+            self.b.ins().ireduce(t, v)
+        }
+    }
+    fn wb_reg(&mut self, rn: u8, a: Value, wb: Option<u8>, imm: i64) {
+        match wb {
+            None => {}
+            Some(31) => {
+                let n = self.b.ins().iadd_imm(a, imm);
+                self.setx(rn, n)
+            }
+            Some(rm) => {
+                let m = self.x(rm);
+                let n = self.b.ins().iadd(a, m);
+                self.setx(rn, n)
+            }
+        }
+    }
+    fn vecmore(&mut self, ins: &Insn) -> R<bool> {
+        use Insn::*;
+        let lt = |size: u8| [I8, I16, I32, I64][size as usize];
+        match *ins {
+            VShr { signed, rnd, acc, size, q, sh, rd, rn } => {
+                let n = (if q { 16u32 } else { 8 }) >> size;
+                let t = lt(size);
+                let wt = if size == 3 { I128 } else { I64 };
+                let mut out = vec![];
+                for i in 0..n {
+                    let a = self.lane(rn, size, i);
+                    let mut w = self.ext(a, wt, signed);
+                    if rnd {
+                        let one = if wt == I128 {
+                            let k = self.iconst(I64, 1);
+                            let k = self.b.ins().uextend(I128, k);
+                            self.b.ins().ishl_imm(k, sh as i64 - 1)
+                        } else {
+                            self.iconst(I64, 1i64 << (sh - 1))
+                        };
+                        w = self.b.ins().iadd(w, one);
+                    }
+                    let r = if signed { self.b.ins().sshr_imm(w, sh as i64) } else { self.b.ins().ushr_imm(w, sh as i64) };
+                    let mut r = self.narrow_to(r, t);
+                    if acc {
+                        let d = self.lane(rd, size, i);
+                        r = self.b.ins().iadd(d, r);
+                    }
+                    out.push(r);
+                }
+                self.put_lanes(rd, &out);
+            }
+            VShl { size, q, imm, rd, rn } => {
+                let n = (if q { 16u32 } else { 8 }) >> size;
+                let mut out = vec![];
+                for i in 0..n {
+                    let a = self.lane(rn, size, i);
+                    out.push(self.b.ins().ishl_imm(a, imm as i64));
+                }
+                self.put_lanes(rd, &out);
+            }
+            Xtn { hi, size, sh, rnd, rd, rn } => {
+                let n = 8u32 >> size;
+                let dt = lt(size);
+                let wt = if rnd && size == 2 { I128 } else { I64 };
+                let mut out = vec![];
+                for i in 0..n {
+                    let a = self.lane(rn, size + 1, i);
+                    let mut w = self.ext(a, wt, false);
+                    if rnd {
+                        let one = if wt == I128 {
+                            let k = self.iconst(I64, 1);
+                            let k = self.b.ins().uextend(I128, k);
+                            self.b.ins().ishl_imm(k, sh as i64 - 1)
+                        } else {
+                            self.iconst(I64, 1i64 << (sh - 1))
+                        };
+                        w = self.b.ins().iadd(w, one);
+                    }
+                    let r = if sh == 0 { w } else { self.b.ins().ushr_imm(w, sh as i64) };
+                    out.push(self.narrow_to(r, dt));
+                }
+                let start = if hi { 8 } else { 0 };
+                self.put_lanes_ex(rd, &out, start, hi);
+            }
+            VLong { op, u, hi, size, rd, rn, rm, idx } => {
+                let n = 8u32 >> size;
+                let base = if hi { n } else { 0 };
+                let bw = 8 << size;
+                let (nt, wt) = (lt(size), lt(size + 1));
+                let mut out = vec![];
+                if op == 4 || op == 6 {
+                    for i in 0..n {
+                        let a = self.lane(rn, size + 1, i);
+                        let b = self.lane(rm, size + 1, i);
+                        let (a, b) = (self.ext(a, I128, false), self.ext(b, I128, false));
+                        let mut r = if op == 4 { self.b.ins().iadd(a, b) } else { self.b.ins().isub(a, b) };
+                        if u {
+                            let k = self.iconst(I64, 1);
+                            let k = self.b.ins().uextend(I128, k);
+                            let k = self.b.ins().ishl_imm(k, bw as i64 - 1);
+                            r = self.b.ins().iadd(r, k);
+                        }
+                        let r = self.b.ins().ushr_imm(r, bw as i64);
+                        out.push(self.narrow_to(r, nt));
+                    }
+                    let start = if hi { 8 } else { 0 };
+                    self.put_lanes_ex(rd, &out, start, hi);
+                    return Ok(true);
+                }
+                for i in 0..n {
+                    let a = if op == 1 || op == 3 {
+                        self.lane(rn, size + 1, i)
+                    } else {
+                        let x = self.lane(rn, size, base + i);
+                        self.ext(x, wt, !u)
+                    };
+                    let b = {
+                        let x = if idx != 255 { self.lane(rm, size, idx as u32) } else { self.lane(rm, size, base + i) };
+                        self.ext(x, wt, !u)
+                    };
+                    let abd = |fx: &mut Self| {
+                        let gt = fx.b.ins().icmp(if u { IntCC::UnsignedGreaterThan } else { IntCC::SignedGreaterThan }, a, b);
+                        let d1 = fx.b.ins().isub(a, b);
+                        let d2 = fx.b.ins().isub(b, a);
+                        fx.b.ins().select(gt, d1, d2)
+                    };
+                    let r = match op {
+                        0 | 1 => self.b.ins().iadd(a, b),
+                        2 | 3 => self.b.ins().isub(a, b),
+                        5 => {
+                            let d = abd(self);
+                            let acc = self.lane(rd, size + 1, i);
+                            self.b.ins().iadd(acc, d)
+                        }
+                        7 => abd(self),
+                        8 | 10 => {
+                            let p = self.b.ins().imul(a, b);
+                            let acc = self.lane(rd, size + 1, i);
+                            if op == 8 {
+                                self.b.ins().iadd(acc, p)
+                            } else {
+                                self.b.ins().isub(acc, p)
+                            }
+                        }
+                        _ => self.b.ins().imul(a, b),
+                    };
+                    out.push(r);
+                }
+                self.put_lanes(rd, &out);
+            }
+            VPerm { op, size, q, rd, rn, rm } => {
+                let n = (if q { 16usize } else { 8 }) >> size;
+                let mut out = vec![];
+                for i in 0..n {
+                    let (reg, k) = match op {
+                        1 | 5 => {
+                            let o = (op == 5) as usize;
+                            if i < n / 2 {
+                                (rn, 2 * i + o)
+                            } else {
+                                (rm, 2 * (i - n / 2) + o)
+                            }
+                        }
+                        2 | 6 => {
+                            let o = (op == 6) as usize;
+                            (if i % 2 == 0 { rn } else { rm }, (i & !1) + o)
+                        }
+                        _ => {
+                            let base = if op == 7 { n / 2 } else { 0 };
+                            (if i % 2 == 0 { rn } else { rm }, base + i / 2)
+                        }
+                    };
+                    out.push(self.lane(reg, size, k as u32));
+                }
+                self.put_lanes(rd, &out);
+            }
+            Across { op, size, q, rd, rn } => {
+                let n = (if q { 16u32 } else { 8 }) >> size;
+                let t = lt(size);
+                if op == 5 || op == 6 {
+                    let wt = lt(size + 1);
+                    let mut acc = self.iconst(wt, 0);
+                    for i in 0..n {
+                        let x = self.lane(rn, size, i);
+                        let x = self.ext(x, wt, op == 5);
+                        acc = self.b.ins().iadd(acc, x);
+                    }
+                    self.vset(rd, acc);
+                    return Ok(true);
+                }
+                let mut acc = self.lane(rn, size, 0);
+                for i in 1..n {
+                    let x = self.lane(rn, size, i);
+                    acc = match op {
+                        0 => self.b.ins().umax(acc, x),
+                        1 => self.b.ins().umin(acc, x),
+                        2 => self.b.ins().smax(acc, x),
+                        3 => self.b.ins().smin(acc, x),
+                        _ => self.b.ins().iadd(acc, x),
+                    };
+                }
+                let _ = t;
+                self.vset(rd, acc);
+            }
+            FPair { op, sz, rd, rn } => {
+                let t = self.ftype(sz)?;
+                let _ = t;
+                let (a, b) = (self.flane(rn, sz, 0), self.flane(rn, sz, 1));
+                let r = match op {
+                    0 => self.b.ins().fadd(a, b),
+                    1 => self.fmaxnm(a, b, true),
+                    2 => self.fmaxnm(a, b, false),
+                    3 => self.b.ins().fmax(a, b),
+                    _ => self.b.ins().fmin(a, b),
+                };
+                self.vset(rd, r);
+            }
+            VMulE { op, size, q, rd, rn, rm, idx } => {
+                let n = (if q { 16u32 } else { 8 }) >> size;
+                let e = self.lane(rm, size, idx as u32);
+                let mut out = vec![];
+                for i in 0..n {
+                    let a = self.lane(rn, size, i);
+                    let p = self.b.ins().imul(a, e);
+                    out.push(match op {
+                        IOp::Mla => {
+                            let d = self.lane(rd, size, i);
+                            self.b.ins().iadd(d, p)
+                        }
+                        IOp::Mls => {
+                            let d = self.lane(rd, size, i);
+                            self.b.ins().isub(d, p)
+                        }
+                        _ => p,
+                    });
+                }
+                self.put_lanes(rd, &out);
+            }
+            VOrrI { q, bic, rd, imm } => {
+                let o = self.vaddr(rd);
+                for (k, on) in [(0, true), (8, q)] {
+                    if !on {
+                        let z = self.iconst(I64, 0);
+                        self.b.ins().store(trusted(), z, self.c, o + k);
+                        continue;
+                    }
+                    let d = self.b.ins().load(I64, trusted(), self.c, o + k);
+                    let r = if bic { self.b.ins().band_imm(d, !imm as i64) } else { self.b.ins().bor_imm(d, imm as i64) };
+                    self.b.ins().store(trusted(), r, self.c, o + k);
+                }
+            }
+            LdMul { store, selem, rpt, size, q, rt, rn, wb } => {
+                let eb = 1u32 << size;
+                let ne = (if q { 16u32 } else { 8 }) >> size;
+                let total = (selem as u32) * (rpt as u32) * (if q { 16 } else { 8 });
+                let a = self.x(rn);
+                let t = lt(size);
+                let mut regs: Vec<(u8, Vec<Value>)> = vec![];
+                for rr in 0..rpt as u32 {
+                    for s in 0..selem as u32 {
+                        let reg = (rt as u32 + rr + s) % 32;
+                        let mut vals = vec![];
+                        for e in 0..ne {
+                            let off = ((rr * ne + e) * selem as u32 * eb + s * eb) as i32;
+                            if store {
+                                let v = self.lane(reg as u8, size, e);
+                                self.b.ins().store(guest(), v, a, off);
+                            } else {
+                                vals.push(self.b.ins().load(t, guest(), a, off));
+                            }
+                        }
+                        if !store {
+                            regs.push((reg as u8, vals));
+                        }
+                    }
+                }
+                for (reg, vals) in regs {
+                    self.put_lanes(reg, &vals);
+                }
+                self.wb_reg(rn, a, wb, total as i64);
+            }
+            LdRep { selem, size, q, rt, rn, wb } => {
+                let eb = 1u32 << size;
+                let ne = (if q { 16u32 } else { 8 }) >> size;
+                let a = self.x(rn);
+                let t = lt(size);
+                let mut vals = vec![];
+                for s in 0..selem as u32 {
+                    vals.push(self.b.ins().load(t, guest(), a, (s * eb) as i32));
+                }
+                for s in 0..selem as u32 {
+                    let l = vec![vals[s as usize]; ne as usize];
+                    self.put_lanes(((rt as u32 + s) % 32) as u8, &l);
+                }
+                self.wb_reg(rn, a, wb, (selem as u32 * eb) as i64);
+            }
+            Tbl { q, len, tbx, rd, rn, rm } => {
+                let n = if q { 16u32 } else { 8 };
+                let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 64, 4));
+                for k in 0..len as u32 {
+                    let o = self.vaddr(((rn as u32 + k) % 32) as u8);
+                    for h in [0, 8] {
+                        let v = self.b.ins().load(I64, trusted(), self.c, o + h);
+                        self.b.ins().stack_store(I64, v, ss, (16 * k) as i32 + h);
+                    }
+                }
+                let base = self.b.ins().stack_addr(I64, ss, 0);
+                let lim = self.iconst(I8, 16 * len as i64);
+                let mut out = vec![];
+                for i in 0..n {
+                    let x = self.lane(rm, 0, i);
+                    let inr = self.b.ins().icmp(IntCC::UnsignedLessThan, x, lim);
+                    // keep the load inside the table even when the index is out of range
+                    let z = self.iconst(I8, 0);
+                    let xi = self.b.ins().select(inr, x, z);
+                    let xi = self.b.ins().uextend(I64, xi);
+                    let p = self.b.ins().iadd(base, xi);
+                    let v = self.b.ins().load(I8, trusted(), p, 0);
+                    let miss = if tbx { self.lane(rd, 0, i) } else { self.iconst(I8, 0) };
+                    out.push(self.b.ins().select(inr, v, miss));
+                }
+                self.put_lanes(rd, &out);
+            }
+            VPairI { op, size, q, rd, rn, rm } => {
+                let n = (if q { 16u32 } else { 8 }) >> size;
+                let h = n / 2;
+                let mut out = vec![];
+                for i in 0..n {
+                    let k = 2 * (i % h);
+                    let reg = if i < h { rn } else { rm };
+                    let x = self.lane(reg, size, k);
+                    let y = self.lane(reg, size, k + 1);
+                    out.push(match op {
+                        0 => self.b.ins().iadd(x, y),
+                        1 => self.b.ins().smax(x, y),
+                        2 => self.b.ins().umax(x, y),
+                        3 => self.b.ins().smin(x, y),
+                        _ => self.b.ins().umin(x, y),
+                    });
+                }
+                self.put_lanes(rd, &out);
+            }
+            AddLp { u, acc, size, q, rd, rn } => {
+                let n = (if q { 16u32 } else { 8 }) >> (size + 1);
+                let wt = lt(size + 1);
+                let mut out = vec![];
+                for i in 0..n {
+                    let a = self.lane(rn, size, 2 * i);
+                    let b = self.lane(rn, size, 2 * i + 1);
+                    let (a, b) = (self.ext(a, wt, !u), self.ext(b, wt, !u));
+                    let mut r = self.b.ins().iadd(a, b);
+                    if acc {
+                        let d = self.lane(rd, size + 1, i);
+                        r = self.b.ins().iadd(d, r);
+                    }
+                    out.push(r);
+                }
+                self.put_lanes(rd, &out);
+            }
+            Sha3 { op, rd, rn, rm, ra } => {
+                let mut out = vec![];
+                for k in 0..2 {
+                    let n = self.lane(rn, 3, k);
+                    let m = self.lane(rm, 3, k);
+                    out.push(match op {
+                        0 => {
+                            let a = self.lane(ra, 3, k);
+                            let x = self.b.ins().bxor(n, m);
+                            self.b.ins().bxor(x, a)
+                        }
+                        1 => {
+                            let a = self.lane(ra, 3, k);
+                            let x = self.b.ins().band_not(m, a);
+                            self.b.ins().bxor(n, x)
+                        }
+                        2 => {
+                            let r = self.b.ins().rotl_imm(m, 1);
+                            self.b.ins().bxor(n, r)
+                        }
+                        _ => {
+                            let x = self.b.ins().bxor(n, m);
+                            if ra == 0 {
+                                x
+                            } else {
+                                self.b.ins().rotr_imm(x, ra as i64)
+                            }
+                        }
+                    });
+                }
+                self.put_lanes(rd, &out);
+            }
+            Dot { u, q, rd, rn, rm, idx } => {
+                let n = if q { 4u32 } else { 2 };
+                let mut out = vec![];
+                for i in 0..n {
+                    let mut s = self.lane(rd, 2, i);
+                    for k in 0..4 {
+                        let j = if idx == 255 { i } else { idx as u32 };
+                        let a = self.lane(rn, 0, 4 * i + k);
+                        let b = self.lane(rm, 0, 4 * j + k);
+                        let (a, b) = (self.ext(a, I32, !u), self.ext(b, I32, !u));
+                        let p = self.b.ins().imul(a, b);
+                        s = self.b.ins().iadd(s, p);
+                    }
+                    out.push(s);
+                }
+                self.put_lanes(rd, &out);
+            }
+            AddpD { rd, rn } => {
+                let a = self.lane(rn, 3, 0);
+                let b = self.lane(rn, 3, 1);
+                let s = self.b.ins().iadd(a, b);
+                self.vset(rd, s);
+            }
+            Fcvtn { hi, rd, rn } => {
+                let a = self.flane(rn, 1, 0);
+                let b = self.flane(rn, 1, 1);
+                let a = self.b.ins().fdemote(F32, a);
+                let b = self.b.ins().fdemote(F32, b);
+                let a = self.b.ins().bitcast(I32, MemFlagsData::new(), a);
+                let b = self.b.ins().bitcast(I32, MemFlagsData::new(), b);
+                self.put_lanes_ex(rd, &[a, b], if hi { 8 } else { 0 }, hi);
+            }
+            Fcvtl { hi, rd, rn } => {
+                let k = if hi { 2 } else { 0 };
+                let a = self.flane(rn, 0, k);
+                let b = self.flane(rn, 0, k + 1);
+                let a = self.b.ins().fpromote(F64, a);
+                let b = self.b.ins().fpromote(F64, b);
+                let a = self.b.ins().bitcast(I64, MemFlagsData::new(), a);
+                let b = self.b.ins().bitcast(I64, MemFlagsData::new(), b);
+                self.put_lanes(rd, &[a, b]);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     // ---- the unit
@@ -2371,7 +2862,11 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             }
             VFp { op, sz, n, rd, rn, rm, idx } => self.vfp(op, sz, n, rd, rn, rm, idx)?,
             VInt { op, size, q, rd, rn, rm } => self.vint(op, size, q, rd, rn, rm)?,
-            _ => return Err(format!("{}", kind_name(ins))),
+            _ => {
+                if !self.vecmore(ins)? {
+                    return Err(format!("{}", kind_name(ins)));
+                }
+            }
         }
         Ok(())
     }
