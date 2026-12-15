@@ -6,7 +6,12 @@
 // Any probe failure (unknown chip, no running pipe, tiled plane) leaves the device to IONDRV.
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/IOPlatformExpert.h>
+typedef uint64_t IOPMDriverAssertionID;         // RootDomain.h in this SDK uses these without declaring them
+typedef uint64_t IOPMDriverAssertionType;
+typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -51,6 +56,11 @@ class AnathemaFB : public IOFramebuffer {
 	AnathemaFB *heads[16];
 	uint32_t headCount;
 	bool poweredOff;               // power state 0: system sleep (display sleep is state 1 and leaves the output on)
+	bool managed;                  // the family manages our power: from the first open (WindowServer) on
+	IONotifier *sleepWake;
+	static IOReturn systemPower(void *target, void *, UInt32 message, IOService *, void *, vm_size_t);
+	void hardwareSleep();
+	void hardwareWake();
 	bool initHead(AnathemaFB *primary, uint32_t index);
 	void startHeads(IOService *provider);
 
@@ -185,6 +195,7 @@ bool AnathemaFB::start(IOService *provider)
 	}
 	setProperty("AnathemaFBModes", hw.modeCount, 32);
 	if (hw.kind == kFBVirtio && hw.head == 0) startHeads(provider);
+	sleepWake = registerSleepWakeInterest(systemPower, this);
 	FB_LOG("started: %u modes, current %ux%u", hw.modeCount, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH);
 	return true;
 }
@@ -198,6 +209,7 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 
 void AnathemaFB::stop(IOService *provider)
 {
+	if (sleepWake) { sleepWake->remove(); sleepWake = nullptr; }
 	for (uint32_t i = 0; i < headCount; i++) {
 		heads[i]->stop(provider);
 		heads[i]->detach(provider);
@@ -234,6 +246,7 @@ IOReturn AnathemaFB::enableController()
 		{kIOPMPowerStateVersion1, 0x8010, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
 	};
 	registerPowerDriver(this, ps, 3);
+	managed = true;
 	temporaryPowerClampOn();
 	changePowerStateTo(1);
 	return kIOReturnSuccess;
@@ -352,6 +365,34 @@ IOReturn AnathemaFB::getAttribute(IOSelect attribute, uintptr_t *value)
 	return IOFramebuffer::getAttribute(attribute, value);
 }
 
+void AnathemaFB::hardwareSleep()
+{
+	if (poweredOff) return;
+	if (hw.kind == kFBVirtio) virtioSleep(&hw);
+	poweredOff = true;
+}
+
+void AnathemaFB::hardwareWake()
+{
+	if (!poweredOff) return;
+	// Intel: the firmware does not light the display on an S3 resume, and this driver only takes over a running pipe
+	// (no PLL or link training yet, see IGPU.md), so there the picture does not come back
+	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) : false;
+	poweredOff = false;
+	FB_LOG("wake: output %u, %ux%u %s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH, ok ? "set again" : "NOT restored");
+}
+
+// Before anything has opened the framebuffer (no WindowServer: a headless machine) the family does not manage its
+// power, and the kernel's console would stay dark after a sleep.
+IOReturn AnathemaFB::systemPower(void *target, void *, UInt32 message, IOService *, void *, vm_size_t)
+{
+	AnathemaFB *fb = (AnathemaFB *)target;
+	if (fb->managed) return kIOReturnUnsupported;
+	if (message == kIOMessageSystemWillSleep) fb->hardwareSleep();
+	else if (message == kIOMessageSystemHasPoweredOn) fb->hardwareWake();
+	return kIOReturnSuccess;        // acknowledged: nothing to wait for
+}
+
 // IOFramebuffer runs the power management and hands each new state (enableController's table) down here. State 0 is a
 // system sleep: the device loses its power, so the mode is set again on the way out of it.
 IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
@@ -361,17 +402,12 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 	if (off == poweredOff) return kIOReturnSuccess;
 	if (off) {
 		handleEvent(kIOFBNotifyWillSleep);
-		if (hw.kind == kFBVirtio) virtioSleep(&hw);
-		poweredOff = true;
+		hardwareSleep();
 		handleEvent(kIOFBNotifyDidSleep);
 		return kIOReturnSuccess;
 	}
 	handleEvent(kIOFBNotifyWillWake);
-	// Intel: the firmware does not light the display on an S3 resume, and this driver only takes over a running pipe
-	// (no PLL or link training yet, see IGPU.md), so there the picture does not come back
-	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) : false;
-	poweredOff = false;
-	FB_LOG("wake: output %u, %ux%u %s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH, ok ? "set again" : "NOT restored");
+	hardwareWake();
 	handleEvent(kIOFBNotifyDidWake, (void *)true);
 	return kIOReturnSuccess;
 }
