@@ -193,14 +193,14 @@ if [ "${M27_NET:-0}" = 1 ]; then
   NET_ROOTS="com.apple.iokit.IONetworkingFamily com.apple.driver.AppleEthernetRL com.apple.driver.usb.cdc.ecm com.apple.driver.usb.ethernet.asix com.apple.driver.AppleEthernetAquantiaAqtion com.apple.iokit.AppleBCM5701Ethernet com.apple.driver.AppleVirtIO net.summyt.anathema.gbe"
   NET_OVR="--override com.apple.iokit.IONetworkingFamily=$S/ext_ovr/IONetworkingFamily.kext --undefer com.apple.driver.usb.cdc --undefer com.apple.driver.usb.cdc.ecm"
 fi
-# M27_NET_BGE=1 (experimental, needs M27_NET=1; tested on QEMU's bcm57766 model): AnathemaBGE, our port of OpenBSD's
-# bge(4) for Broadcom's BCM57765 family (BCM57762 Thunderbolt adapters, BCM57765/57766 cards and boards), built here
-# with kextld. Apple's AppleBCM5701Ethernet (rooted by M27_NET) matches the same chips but cannot start on Anathema: it
-# needs an IOMapper (VT-d) for its DMA buffers. AnathemaBGE's IOProbeScore of 10000 wins the match.
-if [ "${M27_NET_BGE:-0}" = 1 ]; then
+# AnathemaBGE, our port of OpenBSD's bge(4) for the Broadcom BCM57765 family, built here with kextld. On every M27_NET=1
+# stick, in place of Apple's AppleBCM5701Ethernet: that one needs an IOMapper (VT-d), which this platform does not
+# have, and cannot start without it ("MyAllocIOBuffer - failed to get physical address"). M27_NET_BGE=0 puts Apple's
+# back, for testing it. Tested only on QEMU's bcm57766 model.
+if [ "${M27_NET_BGE:-${M27_NET:-0}}" = 1 ]; then
   [ "${M27_NET:-0}" = 1 ] || die "M27_NET_BGE needs M27_NET=1 (AnathemaBGE sits on IONetworkingFamily)"
   log "AnathemaBGE ($KEXT_BUILD build)"; kext_build AnathemaBGE
-  NET_ROOTS="$NET_ROOTS net.summyt.anathema.bge"
+  NET_ROOTS="${NET_ROOTS/ com.apple.iokit.AppleBCM5701Ethernet/} net.summyt.anathema.bge"
 fi
 
 # M27_WIFI (experimental, needs M27_NET=1; tested only on an emulated AX200 in QEMU, no real card yet): an Intel Wi-Fi 6
