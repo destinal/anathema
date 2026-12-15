@@ -11,7 +11,8 @@ An `IOEthernetController` for the igc family (I220-V, I221-V, I225-*, I226-*), p
 - What it does: one Tx and one Rx queue, MSI-X with one vector for the queue pair and link events (MSI, then the
   legacy line, if MSI-X cannot be had), frames copied through 2 KB DMA buffers, IPv4/TCP/UDP checksum offload both
   ways, 10/100/1000/2500 media with autonegotiation. Status (RS) is asked for on every 32nd frame and whenever the
-  ring runs low, to cut completion interrupts.
+  ring runs low, to cut completion interrupts. The Tx tail register (the doorbell, a trap to the hypervisor in a VM)
+  is written once per run of frames, from a work-loop event after the output queue lets go, or every 32 frames.
 - Left out: RSS and more queues, TSO, jumbo frames, VLAN tag offload, EEE (off, as OpenBSD's attach leaves it), PTP,
   DMA coalescing, Wake on LAN, sleep/wake.
 - IONetworkingFamily on 27 leaves the BSD input counters at 0 (`netstat -I` showed no Ipkts, for AnathemaGbE too);
