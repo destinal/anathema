@@ -4,6 +4,7 @@
 #include "regs.h"
 #include "pch_em.h"
 
+enum { kTxKickEvery = 32 };
 enum { kNumTx = 256, kNumRx = 256, kBufSize = 2048, kRingBytes = 4096, kMaxFrame = 1522, kMaxMulticast = 64 };
 
 /* in order: the PCH generations compare (82577/82578 on Ibex Peak, 82579 on Cougar/Panther Point, then I217/I219) */
@@ -450,6 +451,12 @@ struct GbeHardware {
     }
 
     void submit(TxDesc *tx, uint32_t &txTail, uint64_t addr, uint16_t len) {
+        queueTx(tx, txTail, addr, len);
+        kickTx(txTail);
+    }
+
+    /* a descriptor without the doorbell (TDT): the output path rings it once per run of frames */
+    void queueTx(TxDesc *tx, uint32_t &txTail, uint64_t addr, uint16_t len) {
         uint32_t i = txTail;
         tx[i].addr = addr;
         tx[i].length = len;
@@ -459,6 +466,9 @@ struct GbeHardware {
         tx[i].status = 0;
         tx[i].cmd = TXC_EOP | TXC_IFCS | TXC_RS;
         txTail = (i + 1) % kNumTx;
+    }
+
+    void kickTx(uint32_t txTail) {
         __sync_synchronize();
         wr(R_TDT, txTail);
     }

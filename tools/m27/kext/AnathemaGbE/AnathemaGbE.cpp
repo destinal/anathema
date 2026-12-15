@@ -68,6 +68,7 @@ public:
     IOReturn enable(IONetworkInterface *netif) override;
     IOReturn disable(IONetworkInterface *netif) override;
     UInt32 outputPacket(mbuf_t m, void *param) override;
+    void kickTx(IOInterruptEventSource *src, int count);
 
     IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
     IOReturn setHardwareAddress(const IOEthernetAddress *addr) override;
@@ -88,6 +89,8 @@ private:
     IOWorkLoop *workLoop;
     IOFilterInterruptEventSource *irq;
     IOTimerEventSource *timer;
+    IOInterruptEventSource *kick;
+    bool kickPending;
     IOEthernetInterface *netif;
     IOOutputQueue *queue;
     IONetworkStats *stats;
@@ -97,7 +100,7 @@ private:
     DmaBlock txRing, rxRing, txBuf, rxBuf;
     TxDesc *tx;
     RxDesc *rx;
-    uint32_t txHead, txTail, rxNext;
+    uint32_t txHead, txTail, txKicked, rxNext;
     bool rxDropping;
 
     IOEthernetAddress macAddr;
@@ -186,7 +189,7 @@ void AnathemaGbE::initRings() {
         rx[i].special = 0;
     }
     bzero(txRing.va, kRingBytes);
-    txHead = txTail = rxNext = 0;
+    txHead = txTail = txKicked = rxNext = 0;
     rxDropping = false;
 }
 
@@ -273,9 +276,29 @@ UInt32 AnathemaGbE::outputPacket(mbuf_t m, void *) {
     }
     freePacket(m);
 
-    hw.submit(tx, txTail, txBuf.pa + i * kBufSize, (uint16_t)len);
+    hw.queueTx(tx, txTail, txBuf.pa + i * kBufSize, (uint16_t)len);
+    /*
+     * The output queue gives no sign of where a run of frames ends, so the doorbell (TDT) is rung by a work-loop
+     * event that runs once the caller lets go of the work loop, for all frames queued until then; every TDT write
+     * is a trap to the hypervisor in a VM. A long run rings it every kTxKickEvery frames so the hardware is never idle.
+     */
+    if ((txTail - txKicked + kNumTx) % kNumTx >= kTxKickEvery) {
+        hw.kickTx(txTail);
+        txKicked = txTail;
+    } else if (!kickPending) {
+        kickPending = true;
+        kick->interruptOccurred(NULL, NULL, 0);
+    }
     if (stats) stats->outputPackets++;
     return kIOReturnOutputSuccess;
+}
+
+/* on the work loop, once whoever is handing us frames has let go of it */
+void AnathemaGbE::kickTx(IOInterruptEventSource *, int) {
+    kickPending = false;
+    if (!enabled || txKicked == txTail) return;
+    hw.kickTx(txTail);
+    txKicked = txTail;
 }
 
 void AnathemaGbE::receive() {
@@ -433,6 +456,9 @@ bool AnathemaGbE::start(IOService *provider) {
     timer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaGbE::tick));
     if (!timer || workLoop->addEventSource(timer) != kIOReturnSuccess) { LOG("cannot create the timer"); goto fail; }
+    kick = IOInterruptEventSource::interruptEventSource(this,
+        OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaGbE::kickTx));
+    if (!kick || workLoop->addEventSource(kick) != kIOReturnSuccess) { LOG("cannot create the doorbell source"); goto fail; }
 
     {
         media = OSDictionary::withCapacity(6);
@@ -480,6 +506,7 @@ void AnathemaGbE::stop(IOService *provider) {
     if (hw.regs && enabled) stopHardware();
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
+    if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
     if (pci) pci->close(this);
     super::stop(provider);
 }
