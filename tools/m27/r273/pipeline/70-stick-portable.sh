@@ -226,6 +226,13 @@ if [ "${M27_NET_AXEN:-0}" = 1 ]; then
   log "AnathemaAXEN ($KEXT_BUILD build)"; kext_build AnathemaAXEN
   NET_ROOTS="$NET_ROOTS net.summyt.anathema.axen"
 fi
+# M27_NET_IGC=1 (experimental, needs M27_NET=1; tested only on QEMU's emulated I226-V, no real card yet): AnathemaIGC,
+# a port of OpenBSD's igc(4) for the Intel I225/I226 2.5 gigabit controllers, built here with kextld
+if [ "${M27_NET_IGC:-0}" = 1 ]; then
+  [ "${M27_NET:-0}" = 1 ] || die "M27_NET_IGC needs M27_NET=1 (AnathemaIGC sits on IONetworkingFamily)"
+  log "AnathemaIGC ($KEXT_BUILD build)"; kext_build AnathemaIGC
+  NET_ROOTS="$NET_ROOTS net.summyt.anathema.igc"
+fi
 
 # M27_NET_URE=1 (experimental, needs M27_NET=1; tested on QEMU's usb-rtl8153 and usb-rtl8156 models only, no real
 # adapter yet): Realtek RTL8153 and RTL8156/8156B (2.5G) USB adapters through Apple's own drivers.
