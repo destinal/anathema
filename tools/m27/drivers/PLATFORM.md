@@ -125,8 +125,12 @@ by USB or network.
 Every driver has to set its device up again. Ethernet drivers register two power states and IONetworkingFamily then
 calls `disable()` and `enable()` around the sleep. AnathemaFB sets its mode again on QEMU's display and virtio-gpu, but
 **not on Intel graphics**: the firmware does not light the panel on an S3 resume and the driver has no PLL or link
-training. The same is true of any card that runs on the firmware's framebuffer (IONDRV): the machine wakes, the screen
-does not.
+training.
+
+So a desktop on a real PC does not enter S3 today. macOS refuses it while a display is open that says it cannot come
+back: IONDRV says so for the firmware's framebuffer (`pmset -g log`: "System sleep preventers: .Display_boot"), and
+AnathemaFB says so on Intel. For tests over the network, bit 4 of `anfb` (`anfb=17`) lets AnathemaFB's Intel machines
+sleep. A headless machine, where nothing opens the display, sleeps with any card.
 
 Most laptops since about 2020 have no S3, only S0 low-power idle (Modern Standby). The loader sees that no table names
 `_S3` and tells the kernel (`/defaults/sleep-disabled`), which then refuses every system sleep; the display still goes
