@@ -193,6 +193,15 @@ if [ "${M27_NET:-0}" = 1 ]; then
   NET_ROOTS="com.apple.iokit.IONetworkingFamily com.apple.driver.AppleEthernetRL com.apple.driver.usb.cdc.ecm com.apple.driver.usb.ethernet.asix com.apple.driver.AppleEthernetAquantiaAqtion com.apple.iokit.AppleBCM5701Ethernet com.apple.driver.AppleVirtIO net.summyt.anathema.gbe"
   NET_OVR="--override com.apple.iokit.IONetworkingFamily=$S/ext_ovr/IONetworkingFamily.kext --undefer com.apple.driver.usb.cdc --undefer com.apple.driver.usb.cdc.ecm"
 fi
+# M27_NET_ALC=1 (experimental, needs M27_NET=1; tested on QEMU's ar8171 model, an AR8171 that can also pose as an
+# AR8161 or Killer E2200/E2400/E2500): AnathemaALC, our port of FreeBSD's alc(4) for the Qualcomm Atheros AR816x/AR817x
+# and the Killer E2200/E2400/E2500, built here with kextld. It takes the place of the GPLv2 AtherosE2200Ethernet
+# (70-stick.sh M27_NET_3P), which this step never adds.
+if [ "${M27_NET_ALC:-0}" = 1 ]; then
+  [ "${M27_NET:-0}" = 1 ] || die "M27_NET_ALC needs M27_NET=1 (AnathemaALC sits on IONetworkingFamily)"
+  log "AnathemaALC ($KEXT_BUILD build)"; kext_build AnathemaALC
+  NET_ROOTS="$NET_ROOTS net.summyt.anathema.alc"
+fi
 
 # M27_WIFI (experimental, needs M27_NET=1; tested only on an emulated AX200 in QEMU, no real card yet): an Intel Wi-Fi 6
 # AX200 driver, built here with kextld. Intel's firmware is embedded at build time and never committed: unless IWL_FW
