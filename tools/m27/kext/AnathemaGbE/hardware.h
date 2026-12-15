@@ -6,15 +6,22 @@
 
 enum { kNumTx = 256, kNumRx = 256, kBufSize = 2048, kRingBytes = 4096, kMaxFrame = 1522, kMaxMulticast = 64 };
 
-enum Mac { kMac82540, kMac82574, kMacLPT, kMacSPT, kMacCNP };
+/* in order: the PCH generations compare (82577/82578 on Ibex Peak, 82579 on Cougar/Panther Point, then I217/I219) */
+enum Mac { kMac82540, kMac82574, kMacPCH, kMacPCH2, kMacLPT, kMacSPT, kMacCNP };
 
 struct GbeHardware {
     volatile uint8_t *regs;
     Mac mac;
     uint16_t devId;     /* PCI device ID, for the PCH parts without ULP */
     PchFlash nvm;       /* PCH: the GbE flash region's registers (nvm.base NULL: not mapped) */
+    uint8_t pciRev;     /* PCI revision ID (an 82577 workaround depends on it) */
+    PchPhy phy;         /* PCH: the PHY behind the MAC, from its ID */
+    uint32_t phyRev;
+    bool nvmK1;         /* PCH: NVM word 0x1B bit 0, K1 enabled by the platform */
 
     bool isPch() const { return mac != kMac82540 && mac != kMac82574; }
+    /* the GbE flash registers have a BAR of their own (BAR1) before Sunrise Point */
+    bool flashInBar1() const { return mac == kMacPCH || mac == kMacPCH2 || mac == kMacLPT; }
     uint32_t rr(uint32_t r) const { return *(volatile uint32_t *)(regs + r); }
     void wr(uint32_t r, uint32_t v) { *(volatile uint32_t *)(regs + r) = v; }
     void flush() { (void)rr(R_STATUS); }
@@ -146,6 +153,7 @@ struct GbeHardware {
                         (uint8_t)w[2], (uint8_t)(w[2] >> 8)};
         if ((a[0] & 1) || !(a[0] | a[1] | a[2] | a[3] | a[4] | a[5])) return false;
         for (unsigned i = 0; i < 6; i++) out[i] = a[i];
+        nvmK1 = (w[E1000_NVM_K1_CONFIG] & E1000_NVM_K1_ENABLE) != 0;
         return true;
     }
 
@@ -208,6 +216,10 @@ struct GbeHardware {
         IODelay(10);
         wr(R_CTRL, ctrl & ~CTRL_LANPHYPC_OVR);
         flush();
+        if (mac < kMacLPT) {   /* em_init_hw: the 82577/82578/82579 report nothing, wait 50 ms */
+            IOSleep(50);
+            return;
+        }
         if (!poll(R_CTRL_EXT, CTRL_EXT_LPCD, CTRL_EXT_LPCD, 100)) LOG("PHY power cycle did not report done");
         IOSleep(30);
     }
@@ -234,6 +246,7 @@ struct GbeHardware {
     /* Lynx Point LP and newer put an idle PHY into Ultra Low Power, where it ignores MDIO. I217-LM/V and I218-LM/V
      * (0x153a, 0x153b, 0x155a, 0x1559) have no ULP. With a management engine, ask it to wake the PHY; otherwise do it. */
     void exitUlp() {
+        if (mac < kMacLPT) return;   /* the 82577/82578/82579 have no ULP */
         if (devId == 0x153a || devId == 0x153b || devId == 0x155a || devId == 0x1559) return;
 
         if (rr(R_FWSM) & FWSM_FW_VALID) {
@@ -266,13 +279,42 @@ struct GbeHardware {
             toggleLanPhyPc();
             ok = phyId(&id);
         }
-        if (!ok) {
+        if (!ok && mac >= kMacLPT) {   /* before Lynx Point neither side can be forced to SMBus */
             unforceSmbus();
             ok = phyId(&id);
         }
         releaseSwflag();
         if (!ok) LOG("PHY does not answer on MDIO (FWSM 0x%08x CTRL_EXT 0x%08x)", rr(R_FWSM), rr(R_CTRL_EXT));
+        if (ok) {
+            phy = pchPhyType(id);
+            phyRev = id & ~PHY_REVISION_MASK;
+        }
         return ok;
+    }
+
+    /* the 82577/82578 and 82579 workarounds em(4) applies after every reset (pch_em.h). The PHY itself is not reset
+     * here (see resetMac), except the 82578's soft reset that em_init_hw does to clear a receive buffer stall. */
+    void pchPhyWorkarounds() {
+        if (mac != kMacPCH && mac != kMacPCH2) return;
+        if (!(rr(R_FWSM) & FWSM_RSPCIPHY)) return;   /* em_check_phy_reset_block: the ME owns the PHY */
+        if (!acquireSwflag()) return;
+        bool ok;
+        if (mac == kMacPCH2) {
+            ok = pchLvPhyWorkarounds(*this);
+        } else {
+            ok = pchHvPhyWorkarounds(*this, phy, phyRev, pciRev);
+            if (ok && phy == kPhy82578) {
+                /* the 82578 receive buffer stalls if wake-up is enabled in host and ME: reading BM_WUC clears the
+                 * host wake-up bit, then a PHY reset empties the buffer (em_init_hw, em_phy_reset) */
+                uint16_t v, bmcr;
+                pchWakeupRegRead(*this, BM_WUC, &v);
+                if (phyRead(MII_BMCR, &bmcr)) phyWrite(MII_BMCR, bmcr | BMCR_RESET);
+                IOSleep(10);
+                ok = pchHvPhyWorkarounds(*this, phy, phyRev, pciRev);
+            }
+        }
+        releaseSwflag();
+        if (!ok) LOG("PHY workarounds failed (PHY %08x)", (unsigned)phy);
     }
 
     void configurePch() {
@@ -284,9 +326,11 @@ struct GbeHardware {
         wr(R_TARC1, tarc1 & ~(1u << 28));   /* TCTL.MULR is set */
         /* IPv6 extension header parsing and NFS filtering can hang the receive unit (errata) */
         wr(R_RFCTL, rr(R_RFCTL) | RFCTL_NFSW_DIS | RFCTL_NFSR_DIS | RFCTL_IPV6_EX_DIS | RFCTL_NEW_IPV6_EXT_DIS);
-        /* packet buffer ECC */
-        wr(R_PBECCSTS, rr(R_PBECCSTS) | PBECCSTS_ECC_EN);
-        wr(R_CTRL, rr(R_CTRL) | CTRL_MEHE);
+        if (mac >= kMacLPT) {   /* packet buffer ECC, from Lynx Point on */
+            wr(R_PBECCSTS, rr(R_PBECCSTS) | PBECCSTS_ECC_EN);
+            wr(R_CTRL, rr(R_CTRL) | CTRL_MEHE);
+        }
+        if (mac == kMacPCH) wr(R_CRC_OFFSET, 0x65656565);   /* em_reset_hw: noise shows as CRC errors, not bad packets */
         if (mac == kMacSPT) {   /* Sunrise Point transmit hang: allow two outstanding requests, not three */
             wr(R_IOSFPC, rr(R_IOSFPC) | IOSFPC_SPT_HANG_FIX);
             wr(R_TARC0, (rr(R_TARC0) & ~TARC0_CB_MULTIQ_MASK) | TARC0_CB_MULTIQ_2REQ);
@@ -303,6 +347,10 @@ struct GbeHardware {
            ~(PHY_CTRL_D0A_LPLU | PHY_CTRL_NOND0A_LPLU | PHY_CTRL_NOND0A_GBE_DIS | PHY_CTRL_GBE_DIS));
         uint16_t v;
         if (!acquireSwflag()) return;
+        if (mac == kMacPCH && (rr(R_EXTCNF_CTRL) & E1000_EXTCNF_CTRL_OEM_WRITE_ENABLE)) {
+            releaseSwflag();   /* em_oem_bits_config_pchlan: the hardware writes the OEM bits from the NVM */
+            return;
+        }
         if (phyRead(HV_OEM_BITS, &v)) {
             v &= ~(HV_OEM_LPLU | HV_OEM_GBE_DIS);
             if (rr(R_FWSM) & FWSM_RSPCIPHY) v |= HV_OEM_RESTART_AN;   /* only when the ME is not blocking PHY resets */
@@ -331,10 +379,25 @@ struct GbeHardware {
         IODelay(20);
     }
 
+    /* on a link change: K1 and the per-generation link workarounds (em_check_for_link) */
+    void pchLinkChanged(bool up, uint32_t speed) {
+        if (!acquireSwflag()) return;
+        if (mac == kMacPCH) {
+            pchK1GigWorkaroundHv(*this, phy, up, nvmK1);
+            if (up && phy == kPhy82578) pchLinkStallWorkaroundHv(*this);
+        } else if (mac == kMacPCH2) {
+            if (up) pchK1WorkaroundLv(*this);
+        } else if (up) {
+            setK1(!(mac == kMacLPT && speed == 1000));
+        }
+        releaseSwflag();
+    }
+
     /* the PCH bring-up after a MAC reset */
     void startPch() {
         exitUlp();
         makePhyAccessible();
+        pchPhyWorkarounds();
         configurePch();
         clearLowPower();
     }

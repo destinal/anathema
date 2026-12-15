@@ -37,6 +37,7 @@
 #define R_EECD_AUTO_RD (1u << 9)
 #define R_PBA       0x01000
 #define R_PBECCSTS  0x0100C
+#define R_CRC_OFFSET 0x05F50  /* 82577/82578 (PCH) */
 #define R_FCRTL     0x02160
 #define R_FCRTH     0x02168
 #define R_RDBAL     0x02800
@@ -245,6 +246,7 @@
 #define MII_GTSR        0x0A
 
 #define BMCR_RESET      0x8000
+#define BMCR_LOOPBACK   0x4000
 #define BMCR_ANENABLE   0x1000
 #define BMCR_ANRESTART  0x0200
 #define BMSR_LSTATUS    0x0004

@@ -1,7 +1,9 @@
-/* AnathemaGbE: Anathema's own Ethernet driver for Intel's PCH-integrated gigabit LAN (I217/I218 on Lynx Point,
- * I219 on Sunrise/Cannon Point) and the 82540EM / 82574L (QEMU e1000 / e1000e). Written against Intel's public datasheets; the
+/* AnathemaGbE: Anathema's own Ethernet driver for Intel's PCH-integrated gigabit LAN (82577/82578 on Ibex Peak, 82579
+ * on Cougar/Panther Point, I217/I218 on Lynx Point, I219 on Sunrise/Cannon Point) and the 82540EM / 82574L (QEMU
+ * e1000 / e1000e). Written against Intel's public datasheets; the
  * PCH hardware workarounds follow the errata that Intel's open Linux driver documents (no code taken from it). The GbE
- * flash (NVM) reads and the Sunrise Point descriptor-ring flush are ported from OpenBSD's em(4): pch_em.h, BSD licence.
+ * flash (NVM) reads, the Sunrise Point descriptor-ring flush and the 82577/82578/82579 PHY workarounds are ported from
+ * OpenBSD's em(4): pch_em.h, BSD licence.
  *
  * Design: legacy descriptors, one TX and one RX ring, frames copied through preallocated contiguous DMA buffers
  * (no mbuf segment walking). The PHY is left as the firmware set it up and only autonegotiation is restarted, so the
@@ -28,6 +30,8 @@ struct DevId { uint16_t id; Mac mac; const char *name; };
 static const DevId kDevices[] = {
     {0x100e, kMac82540, "82540EM"},
     {0x10d3, kMac82574, "82574L"}, {0x10f6, kMac82574, "82574LA"},
+    {0x10ea, kMacPCH, "82577LM"}, {0x10eb, kMacPCH, "82577LC"}, {0x10ef, kMacPCH, "82578DM"}, {0x10f0, kMacPCH, "82578DC"},
+    {0x1502, kMacPCH2, "82579LM"}, {0x1503, kMacPCH2, "82579V"},
     {0x153a, kMacLPT, "I217-LM"}, {0x153b, kMacLPT, "I217-V"}, {0x155a, kMacLPT, "I218-LM"}, {0x1559, kMacLPT, "I218-V"},
     {0x15a0, kMacLPT, "I218-LM"}, {0x15a1, kMacLPT, "I218-V"}, {0x15a2, kMacLPT, "I218-LM"}, {0x15a3, kMacLPT, "I218-V"},
     {0x156f, kMacSPT, "I219-LM"}, {0x1570, kMacSPT, "I219-V"}, {0x15b7, kMacSPT, "I219-LM"}, {0x15b8, kMacSPT, "I219-V"},
@@ -226,14 +230,12 @@ void AnathemaGbE::checkLink() {
     linkFull = full;
 
     if (!up) {
+        if (hw.isPch()) hw.pchLinkChanged(false, 0);
         setLinkStatus(kIONetworkLinkValid);
         LOG("link down");
         return;
     }
-    if (hw.isPch() && hw.acquireSwflag()) {
-        hw.setK1(!(hw.mac == kMacLPT && speed == 1000));
-        hw.releaseSwflag();
-    }
+    if (hw.isPch()) hw.pchLinkChanged(true, speed);
     const IONetworkMedium *m = speed == 1000 ? medium1000 :
                                speed == 100 ? (full ? medium100f : medium100h) : (full ? medium10f : medium10h);
     setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, m, (uint64_t)speed * 1000000);
@@ -384,10 +386,12 @@ bool AnathemaGbE::start(IOService *provider) {
     if (!map) { LOG("cannot map BAR0"); goto fail; }
     hw.regs = (volatile uint8_t *)map->getVirtualAddress();
     hw.devId = dev;
+    hw.pciRev = pci->configRead8(kIOPCIConfigRevisionID);
+    hw.nvmK1 = true;
     if (hw.mac == kMacSPT || hw.mac == kMacCNP) {   /* GbE flash registers inside BAR0 */
         hw.nvm.base = hw.regs + E1000_SPT_FLASH_OFFSET;
         hw.nvm.spt = true;
-    } else if (hw.mac == kMacLPT) {                  /* ... or in BAR1 of their own */
+    } else if (hw.flashInBar1()) {                   /* ... or in BAR1 of their own */
         flashMap = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1);
         if (flashMap) hw.nvm.base = (volatile uint8_t *)flashMap->getVirtualAddress();
         else LOG("cannot map BAR1 (GbE flash registers)");

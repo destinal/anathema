@@ -71,6 +71,12 @@ extern "C" void test() {
     switch (id) {
     case 0x100e8086: kind = kMac82540; name = "82540EM"; break;
     case 0x10d38086: kind = kMac82574; name = "82574L"; break;
+    case 0x10ea8086: kind = kMacPCH; name = "82577LM"; break;
+    case 0x10eb8086: kind = kMacPCH; name = "82577LC"; break;
+    case 0x10ef8086: kind = kMacPCH; name = "82578DM"; break;
+    case 0x10f08086: kind = kMacPCH; name = "82578DC"; break;
+    case 0x15028086: kind = kMacPCH2; name = "82579LM"; break;
+    case 0x15038086: kind = kMacPCH2; name = "82579V"; break;
     case 0x153a8086: kind = kMacLPT; name = "I217-LM"; break;
     case 0x156f8086: kind = kMacSPT; name = "I219-LM SPT"; break;
     case 0x15bb8086: kind = kMacCNP; name = "I219-LM CNP"; break;
@@ -80,12 +86,12 @@ extern "C" void test() {
     CHECK(base && base != 0xfffffff0u);
     pci(4);
     asm volatile("outw %0,%1" :: "a"((uint16_t)6), "d"((uint16_t)0xcfc)); // memory + bus master
-    GbeHardware hw{(volatile uint8_t *)base, kind, (uint16_t)(id >> 16), {}};
+    GbeHardware hw{(volatile uint8_t *)base, kind, (uint16_t)(id >> 16), {}, (uint8_t)pci(8), kPhyI217, 0, true};
     print(name);
     if (kind == kMacSPT || kind == kMacCNP) {
         hw.nvm.base = hw.regs + E1000_SPT_FLASH_OFFSET;
         hw.nvm.spt = true;
-    } else if (kind == kMacLPT) {
+    } else if (hw.flashInBar1()) {
         hw.nvm.base = (volatile uint8_t *)(uintptr_t)(pci(0x14) & ~15u); // BAR1: GbE flash registers
         CHECK(hw.nvm.base);
     }
@@ -103,15 +109,28 @@ extern "C" void test() {
     if (hw.isPch()) {
         hw.startPch();
         uint32_t phy = 0;
-        CHECK(hw.phyId(&phy) && (phy & 0xFFFFFFF0u) == 0x015400A0u);
-        CHECK(!(hw.rr(R_CTRL_EXT) & CTRL_EXT_FORCE_SMBUS));
-        CHECK(!(hw.rr(R_FWSM) & FWSM_ULP_CFG_DONE));
+        CHECK(hw.phyId(&phy));
         uint16_t v = 0;
-        CHECK(hw.acquireSwflag());
-        CHECK(hw.phyRead(I218_ULP_CONFIG1, &v) && !(v & (ULP_STICKY | ULP_RESET_TO_SMBUS)));
-        CHECK(hw.phyRead(HV_SMB_CTRL, &v) && !(v & HV_SMB_FORCE));
-        hw.releaseSwflag();
-        print("PCH: ULP exit, PHY on MDIO, interconnect on PCIe OK");
+        if (kind >= kMacLPT) {
+            CHECK((phy & PHY_REVISION_MASK) == 0x015400A0u && hw.phy == kPhyI217);
+            CHECK(!(hw.rr(R_CTRL_EXT) & CTRL_EXT_FORCE_SMBUS));
+            CHECK(!(hw.rr(R_FWSM) & FWSM_ULP_CFG_DONE));
+            CHECK(hw.acquireSwflag());
+            CHECK(hw.phyRead(I218_ULP_CONFIG1, &v) && !(v & (ULP_STICKY | ULP_RESET_TO_SMBUS)));
+            CHECK(hw.phyRead(HV_SMB_CTRL, &v) && !(v & HV_SMB_FORCE));
+            hw.releaseSwflag();
+            print("PCH: ULP exit, PHY on MDIO, interconnect on PCIe OK");
+        } else {
+            const bool m78 = id == 0x10ef8086 || id == 0x10f08086;
+            CHECK(hw.phy == (kind == kMacPCH2 ? kPhy82579 : m78 ? kPhy82578 : kPhy82577));
+            CHECK((phy & PHY_REVISION_MASK) ==
+                  (kind == kMacPCH2 ? I82579_E_PHY_ID : m78 ? I82578_E_PHY_ID : I82577_E_PHY_ID));
+            CHECK(hw.nvmK1);
+            CHECK(hw.acquireSwflag());
+            CHECK(hw.phyRead(HV_KMRN_MODE_CTRL, &v) && (v & HV_KMRN_MDIO_SLOW));   // the workarounds ran
+            hw.releaseSwflag();
+            print("PCH/PCH2: PHY on MDIO, type from its ID, workarounds OK");
+        }
     }
 
     hw.wr(R_ICS, INT_LSC);
@@ -132,6 +151,7 @@ extern "C" void test() {
     hw.wr(R_RDT, kNumRx - 1);
     hw.setupLink(ANAR_10HD | ANAR_10FD | ANAR_100HD | ANAR_100FD, GTCR_1000FD);
     CHECK(hw.poll(R_STATUS, STATUS_LU, STATUS_LU, 3000));
+    if (hw.isPch()) hw.pchLinkChanged(true, 1000);
     IOSleep(1100); // QEMU e1000 delays receive after RCTL changes
     (void)hw.rr(R_ICR);
     print("link up");

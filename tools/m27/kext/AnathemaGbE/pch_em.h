@@ -36,11 +36,17 @@
  *     em_ich8_cycle_init, em_ich8_flash_cycle, em_read_ich8_data, em_read_ich8_data32,
  *     em_valid_nvm_bank_detect_ich8lan, em_read_eeprom_ich8, em_read_eeprom_spt, and the GbE flash geometry from
  *     em_init_eeprom_params (GFPREG on Lynx Point, STRAP from Sunrise Point on)
+ *     and for the 82577/82578 (PCH) and 82579 (PCH2): em_set_mdio_slow_mode_hv, em_hv_phy_workarounds_ich8lan,
+ *     em_lv_phy_workarounds_ich8lan, em_k1_gig_workaround_hv, em_k1_workaround_lv, em_link_stall_workaround_hv,
+ *     em_configure_k1_ich8lan (already in hardware.h as setK1), em_access_phy_wakeup_reg_bm (read only), the
+ *     LANPHYPC toggle of em_init_hw (50 ms, no LPCD before Lynx Point) and the 82578 receive-stall reset of em_init_hw
  *   $OpenBSD: if_em.c,v 1.389 2026/12/07 20:13:43 jan Exp $ (Copyright (c) 2001-2003, Intel Corporation, same terms)
  *     em_flush_tx_ring, em_flush_rx_ring, em_flush_desc_rings
  * Changes: C++ for the kext and the freestanding test, no shadow RAM (read only), the PCH generations reduced to the
  * two flash interfaces (16-bit registers in BAR1 before Sunrise Point, 32-bit registers at BAR0 + 0xE000 after),
- * the PCI config read of the descriptor ring status passed in by the caller.
+ * the PCI config read of the descriptor ring status passed in by the caller. The PHY workarounds are templates over
+ * the caller's register/MDIO object; em_k1_workaround_lv tests the HV_M_STATUS bits on HV_M_STATUS (register 26,
+ * as the bits are defined), where em(4) reads them from BM_CS_STATUS (register 17, the 82579's EMI data port).
  *
  * Why: on the PCH parts the MAC address and the LAN settings live in the GbE region of the platform's SPI flash, not
  * in an EEPROM; and an I219 whose descriptor rings are not empty when the MAC is reset can hang until a PCI reset. */
@@ -251,4 +257,182 @@ void pchFlushDescRings(Hw &hw, ReadHang readHang, TxDesc *tx, uint32_t &txTail, 
     hw.flush();
     IODelay(150);
     hw.wr(R_RCTL, rctl & ~RCTL_EN);
+}
+
+/* ---- 82577/82578 (PCH, Ibex Peak) and 82579 (PCH2, Cougar/Panther Point) PHYs */
+
+#define I82577_E_PHY_ID             0x01540050
+#define I82578_E_PHY_ID             0x004DD040
+#define I82579_E_PHY_ID             0x01540090
+#define PHY_REVISION_MASK           0xFFFFFFF0
+
+#define HV_KMRN_MODE_CTRL           PHY_REG(769, 16)
+#define HV_KMRN_MDIO_SLOW           0x0400
+#define BM_PORT_GEN_CFG             PHY_REG(769, 17)
+#define BM_WUC_HOST_WU_BIT          (1 << 4)
+#define HV_KMRN_FIFO_CTRLSTA        PHY_REG(770, 16)
+#define HV_KMRN_LINK_STALL          PHY_REG(770, 19)
+#define HV_MUX_DATA_CTRL            PHY_REG(776, 16)
+#define HV_MUX_DATA_CTRL_GEN_TO_MAC 0x0400
+#define HV_MUX_DATA_CTRL_FORCE_SPEED 0x0004
+#define BM_CS_STATUS                17      /* 82578, MDIO address 2 */
+#define BM_CS_STATUS_LINK_UP        0x0400
+#define BM_CS_STATUS_RESOLVED       0x0800
+#define BM_CS_STATUS_SPEED_MASK     0xC000
+#define BM_CS_STATUS_SPEED_1000     0x8000
+#define HV_M_STATUS                 26      /* 82577/82579, MDIO address 2 */
+#define HV_M_STATUS_AUTONEG_COMPLETE 0x1000
+#define HV_M_STATUS_SPEED_MASK      0x0300
+#define HV_M_STATUS_SPEED_1000      0x0200
+#define HV_M_STATUS_LINK_UP         0x0040
+#define I82579_EMI_ADDR             0x10
+#define I82579_EMI_DATA             0x11
+#define I82579_MSE_THRESHOLD        0x084F
+#define I82579_MSE_LINK_DOWN        0x2411
+#define E1000_NVM_K1_CONFIG         0x1B
+#define E1000_NVM_K1_ENABLE         0x1
+#define E1000_FEXTNVM4_BEACON_DURATION_MASK  0x7
+#define E1000_FEXTNVM4_BEACON_DURATION_8USEC 0x7
+#define E1000_FEXTNVM4_BEACON_DURATION_16USEC 0x3
+#define E1000_EXTCNF_CTRL_OEM_WRITE_ENABLE   0x00000008
+#define E1000_EXTCNF_CTRL_GATE_PHY_CFG       0x00000080
+
+enum PchPhy { kPhyI217, kPhy82577, kPhy82578, kPhy82579 };
+
+static inline PchPhy pchPhyType(uint32_t id) {
+    switch (id & PHY_REVISION_MASK) {
+    case I82577_E_PHY_ID: return kPhy82577;
+    case I82578_E_PHY_ID: return kPhy82578;
+    case I82579_E_PHY_ID: return kPhy82579;
+    default: return kPhyI217;
+    }
+}
+
+/* em_set_mdio_slow_mode_hv */
+template <class Hw> bool pchMdioSlowMode(Hw &hw) {
+    uint16_t data;
+    if (!hw.phyRead(HV_KMRN_MODE_CTRL, &data)) return false;
+    return hw.phyWrite(HV_KMRN_MODE_CTRL, data | HV_KMRN_MDIO_SLOW);
+}
+
+static const uint16_t kHanksvilleInit[][2] = {   /* EMI address, value */
+    {0x8823, 0x0018}, {0x8824, 0x0016}, {0x8825, 0x001A}, {0x888C, 0x0007}, {0x888D, 0x0007},
+    {0x888E, 0x0007}, {0x8827, 0x0001}, {0x8835, 0x0001}, {0x8834, 0x0001}, {0x8833, 0x0002},
+};
+
+/* em_hv_phy_workarounds_ich8lan (82577/82578), after every PHY reset. pciRev is the PCI revision ID. Caller holds
+ * SWFLAG; the 82578 soft reset of revision 1 is the BMCR reset em_phy_reset does for these PHYs. */
+template <class Hw> bool pchHvPhyWorkarounds(Hw &hw, PchPhy phy, uint32_t phyRev, uint8_t pciRev) {
+    if (!pchMdioSlowMode(hw)) return false;   /* before any other MDIO access */
+
+    if (pciRev == 2 && phy == kPhy82577 && (phyRev == 2 || phyRev == 3)) {
+        for (auto &w : kHanksvilleInit) {   /* Hanksville M PHY init for IEEE */
+            hw.phyWrite(0x10, w[0]);
+            hw.phyWrite(0x11, w[1]);
+        }
+    }
+    if ((phy == kPhy82577 && (phyRev == 1 || phyRev == 2)) || (phy == kPhy82578 && phyRev == 1)) {
+        if (!hw.phyWrite(PHY_REG(769, 25), 0x4431)) return false;      /* no early preamble */
+        if (!hw.phyWrite(HV_KMRN_FIFO_CTRLSTA, 0xA204)) return false;  /* preamble tuning for SSC */
+    }
+    if (phy == kPhy82578 && phyRev < 2) {
+        /* back to defaults: soft reset, then 0x3140 in the control register */
+        uint16_t bmcr;
+        if (hw.phyRead(MII_BMCR, &bmcr)) hw.phyWrite(MII_BMCR, bmcr | BMCR_RESET);
+        IOSleep(10);
+        if (!hw.phyWrite(MII_BMCR, 0x3140)) return false;
+    }
+    if (pciRev == 2 && phy == kPhy82577 && (phyRev == 2 || phyRev == 3)) {
+        /* OEM (GbE) not operating after reset: restart autonegotiation, twice */
+        if (!hw.phyWrite(PHY_REG(0, 25), 0x0400) || !hw.phyWrite(PHY_REG(0, 25), 0x0400)) return false;
+    }
+    if (!hw.mdicWrite(HV_PHY_ADDR_HI, HV_PAGE_SELECT, 0)) return false;   /* page 0 */
+
+    /* link disconnects on a busy hub in half duplex */
+    uint16_t data;
+    if (!hw.phyRead(BM_PORT_GEN_CFG, &data)) return false;
+    return hw.phyWrite(BM_PORT_GEN_CFG, data & 0x00FF);
+}
+
+/* em_lv_phy_workarounds_ich8lan (82579), after every PHY reset. Caller holds SWFLAG. */
+template <class Hw> bool pchLvPhyWorkarounds(Hw &hw) {
+    pchMdioSlowMode(hw);   /* before any other MDIO access */
+    /* MSE threshold higher, so the link stays up when noise is high; drop it after 5 times over */
+    return hw.phyWrite(I82579_EMI_ADDR, I82579_MSE_THRESHOLD) && hw.phyWrite(I82579_EMI_DATA, 0x0034) &&
+           hw.phyWrite(I82579_EMI_ADDR, I82579_MSE_LINK_DOWN) && hw.phyWrite(I82579_EMI_DATA, 0x0005);
+}
+
+/* em_k1_gig_workaround_hv (82577/82578): K1 off at 1 Gb/s, else as the NVM says; the link stall fix. nvmK1 is NVM
+ * word 0x1B bit 0. Caller holds SWFLAG; setK1 is em_configure_k1_ich8lan. */
+template <class Hw> bool pchK1GigWorkaroundHv(Hw &hw, PchPhy phy, bool link, bool nvmK1) {
+    bool k1 = nvmK1;
+    uint16_t data;
+    if (link) {
+        if (phy == kPhy82578) {
+            if (!hw.phyRead(BM_CS_STATUS, &data)) return false;
+            data &= BM_CS_STATUS_LINK_UP | BM_CS_STATUS_RESOLVED | BM_CS_STATUS_SPEED_MASK;
+            if (data == (BM_CS_STATUS_LINK_UP | BM_CS_STATUS_RESOLVED | BM_CS_STATUS_SPEED_1000)) k1 = false;
+        }
+        if (phy == kPhy82577) {
+            if (!hw.phyRead(HV_M_STATUS, &data)) return false;
+            data &= HV_M_STATUS_LINK_UP | HV_M_STATUS_AUTONEG_COMPLETE | HV_M_STATUS_SPEED_MASK;
+            if (data == (HV_M_STATUS_LINK_UP | HV_M_STATUS_AUTONEG_COMPLETE | HV_M_STATUS_SPEED_1000)) k1 = false;
+        }
+        if (!hw.phyWrite(HV_KMRN_LINK_STALL, 0x0100)) return false;   /* link stall fix, link up */
+    } else {
+        if (!hw.phyWrite(HV_KMRN_LINK_STALL, 0x4100)) return false;   /* ... link down */
+    }
+    hw.setK1(k1);
+    return true;
+}
+
+/* em_k1_workaround_lv (82579): the K1 beacon duration for the link speed. Caller holds SWFLAG. */
+template <class Hw> bool pchK1WorkaroundLv(Hw &hw) {
+    uint16_t data;
+    if (!hw.phyRead(HV_M_STATUS, &data)) return false;
+    if ((data & (HV_M_STATUS_LINK_UP | HV_M_STATUS_AUTONEG_COMPLETE)) ==
+        (HV_M_STATUS_LINK_UP | HV_M_STATUS_AUTONEG_COMPLETE)) {
+        uint32_t v = hw.rr(R_FEXTNVM4) & ~E1000_FEXTNVM4_BEACON_DURATION_MASK;
+        v |= (data & HV_M_STATUS_SPEED_1000) ? E1000_FEXTNVM4_BEACON_DURATION_8USEC
+                                              : E1000_FEXTNVM4_BEACON_DURATION_16USEC;
+        hw.wr(R_FEXTNVM4, v);
+    }
+    return true;
+}
+
+/* em_link_stall_workaround_hv (82578): once the PHY has a gigabit link, flush the packet buffer the link partner may
+ * have filled before the PHY saw the link. Sleeps 200 ms. Caller holds SWFLAG. */
+template <class Hw> bool pchLinkStallWorkaroundHv(Hw &hw) {
+    uint16_t data;
+    if (hw.phyRead(MII_BMCR, &data) && (data & BMCR_LOOPBACK)) return true;
+    if (!hw.phyRead(BM_CS_STATUS, &data)) return false;
+    data &= BM_CS_STATUS_LINK_UP | BM_CS_STATUS_RESOLVED | BM_CS_STATUS_SPEED_MASK;
+    if (data != (BM_CS_STATUS_LINK_UP | BM_CS_STATUS_RESOLVED | BM_CS_STATUS_SPEED_1000)) return true;
+    IOSleep(200);
+    if (!hw.phyWrite(HV_MUX_DATA_CTRL, HV_MUX_DATA_CTRL_GEN_TO_MAC | HV_MUX_DATA_CTRL_FORCE_SPEED)) return false;
+    return hw.phyWrite(HV_MUX_DATA_CTRL, HV_MUX_DATA_CTRL_GEN_TO_MAC);
+}
+
+#define BM_WUC_PAGE                 800
+#define BM_WUC_ENABLE_PAGE          769
+#define BM_WUC_ENABLE_REG           17
+#define BM_WUC_ENABLE_BIT           (1 << 2)
+#define BM_WUC_ADDRESS_OPCODE       0x11
+#define BM_WUC_DATA_OPCODE          0x12
+#define BM_WUC                      1       /* page 800 register 1: wake-up control */
+
+/* em_access_phy_wakeup_reg_bm, read: page 800 is reached through address/data opcodes once 769_17 bit 2 enables it.
+ * Clearing 769_17 bit 4 (host wake-up) on the way is part of the sequence. Caller holds SWFLAG. */
+template <class Hw> bool pchWakeupRegRead(Hw &hw, uint16_t reg, uint16_t *data) {
+    uint16_t enable;
+    hw.mdicWrite(HV_PHY_ADDR_HI, HV_PAGE_SELECT, BM_WUC_ENABLE_PAGE << HV_PAGE_SHIFT);
+    if (!hw.mdicRead(HV_PHY_ADDR_HI, BM_WUC_ENABLE_REG, &enable)) return false;
+    enable &= ~BM_WUC_HOST_WU_BIT;   /* first clear bit 4 to avoid a power state change */
+    if (!hw.mdicWrite(HV_PHY_ADDR_HI, BM_WUC_ENABLE_REG, enable)) return false;
+    if (!hw.mdicWrite(HV_PHY_ADDR_HI, BM_WUC_ENABLE_REG, enable | BM_WUC_ENABLE_BIT)) return false;
+    hw.mdicWrite(HV_PHY_ADDR_HI, HV_PAGE_SELECT, BM_WUC_PAGE << HV_PAGE_SHIFT);
+    if (!hw.mdicWrite(HV_PHY_ADDR_HI, BM_WUC_ADDRESS_OPCODE, reg)) return false;
+    if (!hw.mdicRead(HV_PHY_ADDR_HI, BM_WUC_DATA_OPCODE, data)) return false;
+    hw.mdicWrite(HV_PHY_ADDR_HI, HV_PAGE_SELECT, BM_WUC_ENABLE_PAGE << HV_PAGE_SHIFT);
+    return hw.mdicWrite(HV_PHY_ADDR_HI, BM_WUC_ENABLE_REG, enable);   /* restore 769_17 bit 2 */
 }
