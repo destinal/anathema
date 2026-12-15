@@ -103,7 +103,9 @@ bool AnathemaHDADevice::setupRings()
 	rirbRead = 0;
 	w16(RINTCNT, 0xFF);
 	w8(CORBCTL, 0x02);
-	w8(RIRBCTL, 0x02);
+	// with bit 0, a response sets the flag in RIRBSTS that command() clears, and only that starts the count to RINTCNT
+	// over: without it the controller stopped taking commands after 255 of them. INTCTL leaves the interrupt itself off.
+	w8(RIRBCTL, 0x03);
 	return true;
 }
 
