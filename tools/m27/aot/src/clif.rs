@@ -62,6 +62,10 @@ const RT: &[(&str, &[Type], Option<Type>)] = &[
     // Cranelift calls these itself for fma without FMA in the target, but through an absolute address
     ("fma", &[F64, F64, F64], Some(F64)),
     ("fmaf", &[F32, F32, F32], Some(F32)),
+    ("aot_x_frecpe", &[I64, I32], Some(I64)),
+    ("aot_x_frsqrte", &[I64, I32], Some(I64)),
+    ("aot_x_h2f", &[I32], Some(F64)),
+    ("aot_x_d2h", &[F64], Some(I32)),
 ];
 
 fn rt_index(name: &str) -> usize {
@@ -1053,10 +1057,10 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.b.ins().load(t, trusted(), self.c, o)
     }
     fn ftype(&self, ftype: u8) -> R<Type> {
+        // as the C backend's fpacc(): single for 0, the double lane otherwise (half forms that matter are special-cased)
         match ftype {
             0 => Ok(F32),
-            1 => Ok(F64),
-            _ => Err("fp half".into()),
+            _ => Ok(F64),
         }
     }
     fn fcmp_flags(&mut self, a: Value, b: Value) {
@@ -1222,7 +1226,43 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                         self.b.ins().fcvt_from_uint(ft, x)
                     }
                 }
-                _ => return Err("VFp estimate".into()),
+                FOp::Recpe | FOp::Rsqrte => {
+                    let x = self.lane(rn, if sz == 0 { 2 } else { 3 }, i);
+                    let x = self.ext(x, I64, false);
+                    let nb = self.iconst(I32, if sz == 0 { 32 } else { 64 });
+                    let r = self.rt(if op == FOp::Recpe { "aot_x_frecpe" } else { "aot_x_frsqrte" }, &[x, nb]).unwrap();
+                    self.narrow_to(r, it)
+                }
+                FOp::Recps | FOp::Rsqrts => {
+                    // 2 - a*b (FRECPS) or (3 - a*b) / 2 (FRSQRTS) in one rounding; inf * 0 gives 2 or 1.5
+                    let k = |fx: &mut Self, v: f64| if ft == F32 { fx.b.ins().f32const(v as f32) } else { fx.b.ins().f64const(v) };
+                    let (mut a2, mut b2) = (a, b);
+                    let c0 = if op == FOp::Recps { k(self, 2.0) } else { k(self, 1.5) };
+                    if op == FOp::Rsqrts {
+                        let aa = self.b.ins().fabs(a);
+                        let ab = self.b.ins().fabs(b);
+                        let ge = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, aa, ab);
+                        let h = k(self, 0.5);
+                        let ah = self.b.ins().fmul(a, h);
+                        let bh = self.b.ins().fmul(b, h);
+                        a2 = self.b.ins().select(ge, ah, a);
+                        b2 = self.b.ins().select(ge, b, bh);
+                    }
+                    let na = self.b.ins().fneg(a2);
+                    let r = self.fma(na, b2, c0);
+                    let inf = k(self, f64::INFINITY);
+                    let z = self.fzero(ft);
+                    let aa = self.b.ins().fabs(a);
+                    let ab = self.b.ins().fabs(b);
+                    let ai = self.b.ins().fcmp(FloatCC::Equal, aa, inf);
+                    let bi = self.b.ins().fcmp(FloatCC::Equal, ab, inf);
+                    let a0 = self.b.ins().fcmp(FloatCC::Equal, a, z);
+                    let b0 = self.b.ins().fcmp(FloatCC::Equal, b, z);
+                    let s1 = self.b.ins().band(ai, b0);
+                    let s2 = self.b.ins().band(a0, bi);
+                    let sp = self.b.ins().bor(s1, s2);
+                    self.b.ins().select(sp, c0, r)
+                }
             };
             out.push(v);
         }
@@ -1332,6 +1372,22 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     } else {
                         d
                     }
+                }
+                IOp::Uqadd | IOp::Uqsub | IOp::Sqadd | IOp::Sqsub if size == 3 => {
+                    let signed = matches!(op, IOp::Sqadd | IOp::Sqsub);
+                    let (x, y) = if signed { (self.b.ins().sextend(I128, a), self.b.ins().sextend(I128, b)) } else { (self.b.ins().uextend(I128, a), self.b.ins().uextend(I128, b)) };
+                    let r = if matches!(op, IOp::Uqadd | IOp::Sqadd) { self.b.ins().iadd(x, y) } else { self.b.ins().isub(x, y) };
+                    let (lo, hi): (i128, i128) = if signed { (i64::MIN as i128, i64::MAX as i128) } else { (0, u64::MAX as i128) };
+                    let mk = |fx: &mut Self, v: i128| {
+                        let l = fx.iconst(I64, v as i64);
+                        let h = fx.iconst(I64, (v >> 64) as i64);
+                        fx.b.ins().iconcat(l, h)
+                    };
+                    let lo = mk(self, lo);
+                    let hi = mk(self, hi);
+                    let r = self.b.ins().smax(r, lo);
+                    let r = self.b.ins().smin(r, hi);
+                    self.b.ins().ireduce(I64, r)
                 }
                 IOp::Uqadd | IOp::Uqsub | IOp::Sqadd | IOp::Sqsub if size < 3 => {
                     let signed = matches!(op, IOp::Sqadd | IOp::Sqsub);
@@ -2708,6 +2764,40 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 };
                 let r = self.fma(a, b, acc);
                 self.vset(rd, r)
+            }
+            Fcmp { ftype: 3, rn, rm, zero, .. } => {
+                let h = self.lane(rn, 1, 0);
+                let h = self.b.ins().uextend(I32, h);
+                let a = self.rt("aot_x_h2f", &[h]).unwrap();
+                let b = if zero {
+                    self.b.ins().f64const(0.0)
+                } else {
+                    let h = self.lane(rm, 1, 0);
+                    let h = self.b.ins().uextend(I32, h);
+                    self.rt("aot_x_h2f", &[h]).unwrap()
+                };
+                self.fcmp_flags(a, b)
+            }
+            Fcsel { ftype: 3, rd, rn, rm, cond: cc } => {
+                let c = self.cond(cc);
+                let (a, b) = (self.lane(rn, 1, 0), self.lane(rm, 1, 0));
+                let r = self.b.ins().select(c, a, b);
+                self.vset(rd, r)
+            }
+            Fcvt { from: 3, to, rd, rn } => {
+                let h = self.lane(rn, 1, 0);
+                let h = self.b.ins().uextend(I32, h);
+                let d = self.rt("aot_x_h2f", &[h]).unwrap();
+                let r = if to == 0 { self.b.ins().fdemote(F32, d) } else { d };
+                self.vset(rd, r)
+            }
+            Fcvt { from, to: 3, rd, rn } => {
+                let t = self.ftype(from)?;
+                let a = self.vget(rn, t);
+                let d = if t == F32 { self.b.ins().fpromote(F64, a) } else { a };
+                let h = self.rt("aot_x_d2h", &[d]).unwrap();
+                let h = self.b.ins().ireduce(I16, h);
+                self.vset(rd, h)
             }
             Fcmp { ftype, rn, rm, zero, .. } => {
                 let t = self.ftype(ftype)?;
