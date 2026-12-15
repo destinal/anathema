@@ -264,8 +264,10 @@ enum Lazy {
     Logic(Value),
 }
 
+/// cpu_t accesses: their own alias region (created first in every function, so index 0), which lets Cranelift
+/// forward a stored register to a later load across guest memory stores
 fn trusted() -> MemFlagsData {
-    MemFlagsData::trusted()
+    MemFlagsData::trusted().with_alias_region(Some(ir::AliasRegion::from_u32(0)))
 }
 fn guest() -> MemFlagsData {
     MemFlagsData::new()
@@ -311,6 +313,7 @@ fn reg_slot(r: u8) -> u32 {
 
 fn lift_once(lf: &mut Lifter, n: &Names, u: &Unit, fbc: &mut FunctionBuilderContext, wmask: u64, fl: bool, fc: cranelift_codegen::isa::TargetFrontendConfig) -> R<(ir::Function, u64, bool)> {
     let mut func = ir::Function::with_name_signature(UserFuncName::user(0, u.entries[0] as u32), unit_sig());
+    func.dfg.alias_regions.insert(ir::AliasRegionData { user_id: 1, description: "cpu".into() });
     let b = FunctionBuilder::new(&mut func, fbc);
     let unsup_before = (lf.unsup.clone(), lf.dead_unsup.clone());
     // SSA variables across the whole unit when it makes no calls (leaf loops stay in registers); with calls
@@ -1232,6 +1235,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         // the whole-vector forms Cranelift has
         let simd = match op {
             IOp::Add | IOp::Sub | IOp::Cmeq | IOp::Cmgt | IOp::Cmhi | IOp::Smax | IOp::Smin | IOp::Umax | IOp::Umin => size < 3 || matches!(op, IOp::Add | IOp::Sub | IOp::Cmeq | IOp::Cmgt),
+            IOp::Mul | IOp::Mla | IOp::Mls => size == 1 || size == 2,
             _ => false,
         };
         if simd {
@@ -1248,6 +1252,17 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 IOp::Smax => self.b.ins().smax(a, b),
                 IOp::Smin => self.b.ins().smin(a, b),
                 IOp::Umax => self.b.ins().umax(a, b),
+                IOp::Mul => self.b.ins().imul(a, b),
+                IOp::Mla | IOp::Mls => {
+                    let p = self.b.ins().imul(a, b);
+                    let od = self.vaddr(rd);
+                    let d = self.b.ins().load(vt, trusted(), self.c, od);
+                    if op == IOp::Mla {
+                        self.b.ins().iadd(d, p)
+                    } else {
+                        self.b.ins().isub(d, p)
+                    }
+                }
                 _ => self.b.ins().umin(a, b),
             };
             let od = self.vaddr(rd);
@@ -1413,6 +1428,18 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         use Insn::*;
         let lt = |size: u8| [I8, I16, I32, I64][size as usize];
         match *ins {
+            VShr { signed, rnd: false, acc, size, q, sh, rd, rn } if (sh as u32) < (8u32 << size) => {
+                let vt = Self::vty(size);
+                let (on, od) = (self.vaddr(rn), self.vaddr(rd));
+                let a = self.b.ins().load(vt, trusted(), self.c, on);
+                let mut r = if signed { self.b.ins().sshr_imm(a, sh as i64) } else { self.b.ins().ushr_imm(a, sh as i64) };
+                if acc {
+                    let d = self.b.ins().load(vt, trusted(), self.c, od);
+                    r = self.b.ins().iadd(d, r);
+                }
+                self.b.ins().store(trusted(), r, self.c, od);
+                self.hi0(q, rd);
+            }
             VShr { signed, rnd, acc, size, q, sh, rd, rn } => {
                 let n = (if q { 16u32 } else { 8 }) >> size;
                 let t = lt(size);
@@ -1440,6 +1467,14 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     out.push(r);
                 }
                 self.put_lanes(rd, &out);
+            }
+            VShl { size, q, imm, rd, rn } if (imm as u32) < (8u32 << size) => {
+                let vt = Self::vty(size);
+                let (on, od) = (self.vaddr(rn), self.vaddr(rd));
+                let a = self.b.ins().load(vt, trusted(), self.c, on);
+                let r = self.b.ins().ishl_imm(a, imm as i64);
+                self.b.ins().store(trusted(), r, self.c, od);
+                self.hi0(q, rd);
             }
             VShl { size, q, imm, rd, rn } => {
                 let n = (if q { 16u32 } else { 8 }) >> size;
