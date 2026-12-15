@@ -301,6 +301,32 @@ fn dump_info(what: &str, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+
+/// `M27AOT_TIMING=1`: wall and cpu seconds per stage (cpu of this process plus its waited children,
+/// from /proc/self/stat on Linux), printed as `m27aot-time:` lines.
+struct Timer { on: bool, t0: std::time::Instant, last: std::time::Instant, cpu: f64 }
+fn proc_cpu() -> f64 {
+    let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let rest = s.rsplit_once(')').map(|x| x.1).unwrap_or("");
+    let f: Vec<f64> = rest.split_whitespace().map(|x| x.parse().unwrap_or(0.0)).collect();
+    // fields after the comm: state=0, utime=11, stime=12, cutime=13, cstime=14 (clock ticks, 100/s)
+    if f.len() > 14 { (f[11] + f[12] + f[13] + f[14]) / 100.0 } else { 0.0 }
+}
+impl Timer {
+    fn new() -> Timer {
+        let n = std::time::Instant::now();
+        Timer { on: std::env::var_os("M27AOT_TIMING").is_some(), t0: n, last: n, cpu: proc_cpu() }
+    }
+    fn mark(&mut self, stage: &str) {
+        if !self.on { return; }
+        let n = std::time::Instant::now();
+        let c = proc_cpu();
+        eprintln!("m27aot-time: {stage} wall {:.3} cpu {:.2} total {:.3}", (n - self.last).as_secs_f64(), c - self.cpu, (n - self.t0).as_secs_f64());
+        self.last = n;
+        self.cpu = c;
+    }
+}
+
 fn main() {
     if let Err(e) = real_main() {
         eprintln!("m27aot: error: {e}");
@@ -389,8 +415,10 @@ fn real_main() -> Result<(), String> {
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let rtdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rt");
 
+    let mut tm = Timer::new();
     let data = std::fs::read(&input).map_err(|e| format!("{input}: {e}"))?;
     let m = macho::Macho::parse(data)?;
+    tm.mark("parse");
     eprintln!(
         "m27aot: {name}: {} segments, {} function starts, {} fixups, {} imports",
         m.segs.len(),
@@ -399,6 +427,7 @@ fn real_main() -> Result<(), String> {
         m.imports.len()
     );
     let p = cfg::Program::build(&m);
+    tm.mark("cfg");
     eprintln!(
         "m27aot: {} instructions, {} starts, {} units, {} resolved indirect, {} tiny",
         p.insns.len(),
@@ -474,6 +503,7 @@ fn real_main() -> Result<(), String> {
         }
     }
     flush(&mut chunk, &mut fidx, &mut files)?;
+    tm.mark("lift");
     if !lf.dead_unsup.is_empty() {
         eprintln!("m27aot: unreachable words that do not decode (data in __text): {:?}", lf.dead_unsup);
     }
@@ -628,6 +658,7 @@ fn real_main() -> Result<(), String> {
         }
     }
 
+    tm.mark("gen");
     // Compile in parallel.
     eprintln!("m27aot: compiling {} files with {jobs} jobs", files.len());
     let objs: Vec<PathBuf> = files.iter().map(|f| work.join(format!("{}.o", f.file_name().unwrap().to_string_lossy()))).collect();
@@ -644,12 +675,18 @@ fn real_main() -> Result<(), String> {
                     Some((cc, inc)) => cc_command(cc, &files[k], &objs[k], &opt, &inc_dir, &work, Some(inc)),
                     None => cc_command("clang", &files[k], &objs[k], &opt, &rtdir, &work, None),
                 };
+                let st = std::time::Instant::now();
                 if let Err(e) = run(&mut cmd) {
                     errs.lock().unwrap().push(e);
+                }
+                if tm.on {
+                    let sz = std::fs::metadata(&files[k]).map(|m| m.len()).unwrap_or(0);
+                    eprintln!("m27aot-cc: {} bytes {sz} start {:.3} wall {:.3}", files[k].file_name().unwrap().to_string_lossy(), (st - tm.t0).as_secs_f64(), st.elapsed().as_secs_f64());
                 }
             });
         }
     });
+    tm.mark("compile");
     let errs = errs.into_inner().unwrap();
     if !errs.is_empty() {
         return Err(errs.join("\n"));
@@ -667,9 +704,12 @@ fn real_main() -> Result<(), String> {
         link::Obj::parse(std::fs::read(&merged).map_err(|e| e.to_string())?)?
     };
 
+    tm.mark("merge");
     let out = link::link(link::LinkInput { m: &m, obj, patch, default_ord: -2, plan, nsites })?;
+    tm.mark("link");
     std::fs::write(&output, out).map_err(|e| e.to_string())?;
     set_executable(&output)?;
+    tm.mark("write");
     if no_sign {
         eprintln!("m27aot: wrote {output} (unsigned)");
         return Ok(());
@@ -677,6 +717,7 @@ fn real_main() -> Result<(), String> {
     if portable || rust_sign_flag {
         let like = codesign::read_identity(&m.data);
         rust_sign(&output, None, ents.as_deref(), Some(&like), linker_signed)?;
+        tm.mark("sign");
         eprintln!("m27aot: wrote {output}");
         return Ok(());
     }
