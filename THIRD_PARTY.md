@@ -59,3 +59,28 @@ with its disclaimer, is in each file.)
 of macOS 27.3 that a driver needs in order to interoperate with them: the exported method symbol names in each
 class's vtable, in slot order. They were written by a separate team as part of a clean-room process and contain
 no Apple code; see `tools/m27/kext/AnxWiFi80211/README.md`.
+
+## OpenBSD re(4) (AnathemaRE, Realtek RTL8111/8168 Ethernet)
+
+`tools/m27/kext/AnathemaRE/` is a port of OpenBSD's re(4) driver. Every file taken from OpenBSD keeps its
+original copyright and licence header and its `$OpenBSD$` revision line, followed by a note of what was changed:
+
+| File | From OpenBSD | Licence |
+| --- | --- | --- |
+| `re.cpp` | `sys/dev/ic/re.c` 1.224 | BSD 4-clause (Bill Paul) |
+| `rtl81x9reg.h` | `sys/dev/ic/rtl81x9reg.h` 1.105 | BSD 4-clause (Bill Paul) |
+| `rgephy.cpp` | `sys/dev/mii/rgephy.c` 1.43 | BSD 4-clause (Bill Paul); `mii_phy_reset()` BSD 2-clause (The NetBSD Foundation) |
+| `re_var.h` | the softc and flags of `rtl81x9reg.h` 1.105 | BSD 4-clause (Bill Paul); parts ISC (Peter Valchev) |
+| `re_pci.cpp` | `sys/dev/pci/if_re_pci.c` 1.59 | ISC (Peter Valchev) |
+| `re_mii.h` | `sys/dev/mii/mii.h` 1.14, `miivar.h` 1.38, `miidevs` 1.135, two values of `rgephyreg.h` 1.10 | BSD 2-clause (Manuel Bouyer; The NetBSD Foundation); the two rgephyreg.h values BSD 4-clause (Bill Paul) |
+
+`AnathemaRE.cpp`, `info.c`, `kmod_glue.c`, `build.sh` and `Info.plist` are Anathema's own.
+
+Bill Paul's licence has an advertising clause. As it requires, any advertising material that mentions features or use
+of this driver must display the following acknowledgement:
+
+> This product includes software developed by Bill Paul.
+
+Copyright (c) 1997, 1998-2003 Bill Paul <wpaul@windriver.com> (re.c); Copyright (c) 2003 Bill Paul
+<wpaul@windriver.com> (rgephy.c); Copyright (c) 1997, 1998 Bill Paul <wpaul@ctr.columbia.edu> (rtl81x9reg.h).
+All rights reserved.
