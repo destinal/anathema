@@ -193,6 +193,17 @@ if [ "${M27_NET:-0}" = 1 ]; then
   NET_ROOTS="com.apple.iokit.IONetworkingFamily com.apple.driver.AppleEthernetRL com.apple.driver.usb.cdc.ecm com.apple.driver.usb.ethernet.asix com.apple.driver.AppleEthernetAquantiaAqtion com.apple.iokit.AppleBCM5701Ethernet com.apple.driver.AppleVirtIO net.summyt.anathema.gbe"
   NET_OVR="--override com.apple.iokit.IONetworkingFamily=$S/ext_ovr/IONetworkingFamily.kext --undefer com.apple.driver.usb.cdc --undefer com.apple.driver.usb.cdc.ecm"
 fi
+# M27_NET_RGE=1 (experimental, needs M27_NET=1; tested only on QEMU's rtl8125 model): AnathemaRGE, a port of OpenBSD's
+# rge(4) for the Realtek RTL8125A/B/D. Realtek's MAC and PHY microcode is compiled in: kext/AnathemaRGE/fetch_firmware.py
+# downloads OpenBSD's rgemcode.h at a pinned revision (hash checked; RGE_MCODE=path for a local copy) when the kext is
+# built, and Realtek's notice is copied next to the stick. The RTL8125CP is left to Apple's AppleEthernetRL, which
+# M27_NET=1 already carries.
+if [ "${M27_NET_RGE:-0}" = 1 ]; then
+  [ "${M27_NET:-0}" = 1 ] || die "M27_NET_RGE=1 needs M27_NET=1 (AnathemaRGE sits on IONetworkingFamily)"
+  log "AnathemaRGE ($KEXT_BUILD build)"; kext_build AnathemaRGE
+  cp "$S/AnathemaRGE_src/rge-license" "$S/LICENCE.rge_firmware"
+  NET_ROOTS="$NET_ROOTS net.summyt.anathema.rge"
+fi
 
 # M27_WIFI (experimental, needs M27_NET=1; tested only on an emulated AX200 in QEMU, no real card yet): an Intel Wi-Fi 6
 # AX200 driver, built here with kextld. Intel's firmware is embedded at build time and never committed: unless IWL_FW
