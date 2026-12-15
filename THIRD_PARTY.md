@@ -219,6 +219,18 @@ ISC: Permission to use, copy, modify, and distribute this software for any purpo
 granted, provided that the above copyright notice and this permission notice appear in all copies. (The full text,
 with its disclaimer, is in `amdgpio.cpp`.)
 
+## OpenBSD igc(4) (AnathemaIGC, Intel I225/I226 Ethernet)
+
+From OpenBSD src, each file with its own header and `$OpenBSD$` revision kept (see
+`tools/m27/kext/AnathemaIGC/README.md`):
+
+- `tools/m27/kext/AnathemaIGC/igc/`: `sys/dev/pci` `igc_api`, `igc_base`, `igc_i225`, `igc_mac`, `igc_nvm`,
+  `igc_phy` (`.c`/`.h`), `igc_defines.h`, `igc_regs.h`, `igc_hw.h` (BSD-3-Clause, Intel Corp and Rubicon
+  Communications/Netgate) and `if_igc.h` (BSD-2-Clause, Nicole Graziano and Netgate). Includes made local; OS glue
+  changes marked.
+- `tools/m27/kext/AnathemaIGC/AnathemaIGC.cpp`: ported from `sys/dev/pci/if_igc.c` 1.33 (BSD-2-Clause, Nicole
+  Graziano and Netgate).
+
 ## Wi-Fi interface tables (AnxWiFi80211/abi)
 
 `tools/m27/kext/AnxWiFi80211/abi/` holds facts about Apple's IO80211Family, IOSkywalkFamily and corecapture kexts
