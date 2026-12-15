@@ -37,6 +37,8 @@ if [ ! -f "$WORK/stick/stick.img" ] || [ "${REBUILD_STICK:-}" = 1 ]; then
   M27_HEADLESS=1 M27_NET=1 "$P/70-stick-portable.sh"
 fi
 export MTOOLS_SKIP_CHECK=1
+# DEBDIR is where config.sh says the images go; a fresh WORK does not have it yet, and apfs-mkfs would fail
+mkdir -p "$DEBDIR"
 for K in $KINDS; do
   N=$NAME-$K; OUT=$DEBDIR/$N.target.qcow2
   [ -e "$OUT" ] && [ "${FORCE:-}" != 1 ] && die "$OUT exists (FORCE=1 to replace it)"
