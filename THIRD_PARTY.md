@@ -53,13 +53,13 @@ ISC: Permission to use, copy, modify, and distribute this software for any purpo
 granted, provided that the above copyright notice and this permission notice appear in all copies. (The full text,
 with its disclaimer, is in each file.)
 
-## OpenBSD ix(4) (AnathemaIX, Intel X540/X550 10 gigabit Ethernet)
+## OpenBSD ix(4) (AnathemaIX, Intel 82599/X520, X540 and X550 10 gigabit Ethernet)
 
 From OpenBSD src, each file with its own header and `$OpenBSD$` revision kept (see
 `tools/m27/kext/AnathemaIX/README.md`):
 
 - `tools/m27/kext/AnathemaIX/ix/`: `sys/dev/pci` `ixgbe.c` 1.29, `ixgbe.h` 1.39, `ixgbe_type.h` 1.42, `ixgbe_phy.c`
-  1.23, `ixgbe_x540.c` 1.13, `ixgbe_x550.c` 1.10 (BSD-3-Clause, Intel Corporation). Includes made local; OS glue
+  1.23, `ixgbe_x540.c` 1.13, `ixgbe_x550.c` 1.10, `ixgbe_82599.c` 1.19 (BSD-3-Clause, Intel Corporation). Includes made local; OS glue
   changes in `ixgbe.h` marked.
 - `tools/m27/kext/AnathemaIX/AnathemaIX.cpp`: ported from `sys/dev/pci/if_ix.c` 1.231 (BSD-3-Clause, Intel
   Corporation).

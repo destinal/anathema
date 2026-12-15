@@ -193,8 +193,8 @@ if [ "${M27_NET:-0}" = 1 ]; then
   NET_ROOTS="com.apple.iokit.IONetworkingFamily com.apple.driver.AppleEthernetRL com.apple.driver.usb.cdc.ecm com.apple.driver.usb.ethernet.asix com.apple.driver.AppleEthernetAquantiaAqtion com.apple.iokit.AppleBCM5701Ethernet com.apple.driver.AppleVirtIO net.summyt.anathema.gbe"
   NET_OVR="--override com.apple.iokit.IONetworkingFamily=$S/ext_ovr/IONetworkingFamily.kext --undefer com.apple.driver.usb.cdc --undefer com.apple.driver.usb.cdc.ecm"
 fi
-# M27_NET_IX=1 (experimental, needs M27_NET=1; tested only on QEMU's emulated X550/X540, no real card yet): AnathemaIX,
-# a port of OpenBSD's ix(4) for the Intel X540/X550 10 gigabit controllers, built here with kextld
+# M27_NET_IX=1 (experimental, needs M27_NET=1; tested only on QEMU's emulated X550/X540/82599, no real card yet): AnathemaIX,
+# a port of OpenBSD's ix(4) for the Intel 82599/X520, X540 and X550 10 gigabit controllers, built here with kextld
 if [ "${M27_NET_IX:-0}" = 1 ]; then
   [ "${M27_NET:-0}" = 1 ] || die "M27_NET_IX needs M27_NET=1 (AnathemaIX sits on IONetworkingFamily)"
   log "AnathemaIX ($KEXT_BUILD build)"; kext_build AnathemaIX
