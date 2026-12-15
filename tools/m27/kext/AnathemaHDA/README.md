@@ -10,8 +10,10 @@ Definition Audio controllers (PCI class 0403). It sits on 27's x86 `IOAudioFamil
 
 Build into the stick: `M27_HDA=1 ./70-stick.sh` (off by default).
 
+After a system sleep the controller, the rings and the codec are set up again, volume and mute included.
+
 Not done: input (microphone), jack detection (headphones don't mute the speakers), other sample rates,
-sleep/wake, and HDMI/DisplayPort audio (needs a graphics driver to power the display codec).
+and HDMI/DisplayPort audio (needs a graphics driver to power the display codec).
 
 QEMU test: `../../r273/hda/` holds a probe that `vm.sh inst` installs into a target, then boot with
 `M27_QEMU_EXTRA="-audiodev wav,id=a0,path=$PWD/out.wav -device intel-hda -device hda-duplex,audiodev=a0"`

@@ -19,7 +19,7 @@ third-party kexts, no new Tahoe binaries.
 | 3 | Embedded controller, battery, AC, lid (`AnathemaPlatform`) | every laptop | built |
 | 4 | I2C HID touchpad and keyboard (`AnathemaI2CHID`) | most laptop touchpads since about 2017 | built, host-tested only |
 | 5 | Backlight | every laptop | partial: firmware `_BCM` only, no slider |
-| 6 | Sleep and wake | every laptop | not done |
+| 6 | Sleep and wake (S3) | every laptop with S3 | works in QEMU; no display after the wake on Intel graphics |
 
 "Built" means it compiles and links into the kernel collection. What has booted is under "Testing".
 
@@ -106,9 +106,32 @@ are too. Many newer laptops have no working `_BCM` without a native driver.
 
 ### Sleep
 
-Not attempted. S3 needs every driver here and the graphics, USB, storage and network drivers to save and restore
-state, and most laptops since 2020 offer only S0 low-power idle, which needs processor power management that does
-not exist on these machines. Keep the machine awake (`pmset -a sleep 0`).
+ACPI S3 (suspend to RAM) works in QEMU: see `PROGRESS.md` for what was run. Nothing was tried on a real machine yet.
+
+How it goes, from the published xnu source (`iokit/Kernel/IOCPU.cpp`, `osfmk/i386/acpi.c`):
+
+- `IOCPUSleepKernel` calls our CPUs' `haltCPU()`. For the boot CPU that call is the sleep: `AnathemaACPIPlatform/sleep.cpp`
+  runs `_PTS`, arms the wake GPEs and the RTC alarm, saves the I/O APIC and calls the kernel's `acpi_sleep_kernel`.
+- On the way back it restores the I/O APIC and the interrupt links, runs `_WAK`, and sets the root domain's `Wake Type`
+  and `Wake Reason`. Without a type the kernel makes it a dark wake and leaves the display off.
+- **Firmware memory under the kernel.** The kernel loads at fixed addresses from 1 MiB up. Firmware that keeps its S3
+  resume code or data there (OVMF does, at 8 MiB; look for `s3:` in the loader's log on a real board) would find the
+  kernel in its place. The loader (`crates/anathema-xboot/src/s3.rs`) saves those pages and reserves a block for the
+  swap, and `sleep_low.cpp` puts them back right before S3 and the kernel's right after it, with paging off.
+
+Wake sources: power and sleep button, lid, PS/2 keyboard (their `_PRW` GPEs), RTC alarms from `pmset`. Not done: waking
+by USB or network.
+
+Every driver has to set its device up again. Ethernet drivers register two power states and IONetworkingFamily then
+calls `disable()` and `enable()` around the sleep. AnathemaFB sets its mode again on QEMU's display and virtio-gpu, but
+**not on Intel graphics**: the firmware does not light the panel on an S3 resume and the driver has no PLL or link
+training. The same is true of any card that runs on the firmware's framebuffer (IONDRV): the machine wakes, the screen
+does not.
+
+Most laptops since about 2020 have no S3, only S0 low-power idle (Modern Standby). The loader sees that no table names
+`_S3` and tells the kernel (`/defaults/sleep-disabled`), which then refuses every system sleep; the display still goes
+off. Real S0 idle would need processor power management (deep C-states on every core), the firmware's PEP `_DSM` and
+every device in D3.
 
 ## Building
 
