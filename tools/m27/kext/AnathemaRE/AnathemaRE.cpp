@@ -77,6 +77,9 @@ private:
     IOWorkLoop *workLoop;
     IOFilterInterruptEventSource *irq;
     IOTimerEventSource *timer;
+    IOInterruptEventSource *kick;
+    bool kickPending;
+    uint32_t txUnkicked;   /* frames on the ring since the last doorbell */
     IOEthernetInterface *netif;
     IOOutputQueue *queue;
     IONetworkStats *stats;
@@ -99,7 +102,10 @@ private:
     bool interruptFilter(IOFilterInterruptEventSource *src);
     void interrupt(IOInterruptEventSource *src, int count);
     void tick(IOTimerEventSource *src);
+    void kickTx(IOInterruptEventSource *src, int count);
 };
+
+enum { kTxKickEvery = 32 };
 
 #define super IOEthernetController
 OSDefineMetaClassAndStructors(AnathemaRE, IOEthernetController)
@@ -208,6 +214,14 @@ void AnathemaRE::updateStats() {
 }
 
 /* ---- interrupts and the timer, all on the work loop except the filter */
+
+/* on the work loop, after a run of frames from outputPacket */
+void AnathemaRE::kickTx(IOInterruptEventSource *, int) {
+    kickPending = false;
+    if (!enabled || !sc.sc_running || !txUnkicked) return;
+    re_txstart(&sc);
+    txUnkicked = 0;
+}
 
 bool AnathemaRE::interruptFilter(IOFilterInterruptEventSource *) {
     if (!sc.sc_running) return false;
@@ -322,6 +336,9 @@ bool AnathemaRE::start(IOService *provider) {
     timer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaRE::tick));
     if (!timer || workLoop->addEventSource(timer) != kIOReturnSuccess) { LOG("cannot create the timer"); goto fail; }
+    kick = IOInterruptEventSource::interruptEventSource(this,
+        OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaRE::kickTx));
+    if (!kick || workLoop->addEventSource(kick) != kIOReturnSuccess) { LOG("cannot create the doorbell source"); goto fail; }
 
     {
         media = OSDictionary::withCapacity(6);
@@ -374,6 +391,7 @@ void AnathemaRE::stop(IOService *provider) {
     }
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
+    if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
     if (pci) pci->close(this);
     super::stop(provider);
 }
@@ -453,7 +471,18 @@ UInt32 AnathemaRE::outputPacket(mbuf_t m, void *) {
     int used = re_encap(&sc, idx, (int)len, 0);
     sc.rl_txq_prodidx = (idx + used) % sc.rl_tx_desc_cnt;
     sc.sc_timer = 5;
-    re_txstart(&sc);
+    /*
+     * The output queue gives no sign of where a run of frames ends, so the doorbell (TxPoll) is rung by a work-loop
+     * event that runs once the caller lets go of the work loop, for all frames queued until then; every doorbell is
+     * a trap to the hypervisor in a VM. A long run rings it every kTxKickEvery frames so the chip is never idle.
+     */
+    if (++txUnkicked >= kTxKickEvery) {
+        re_txstart(&sc);
+        txUnkicked = 0;
+    } else if (!kickPending) {
+        kickPending = true;
+        kick->interruptOccurred(NULL, NULL, 0);
+    }
     if (stats) stats->outputPackets++;
     return kIOReturnOutputSuccess;
 }
