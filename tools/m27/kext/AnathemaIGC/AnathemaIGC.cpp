@@ -51,6 +51,7 @@
 #include <IOKit/network/IOGatedOutputQueue.h>
 #include <IOKit/network/IONetworkMedium.h>
 #include <sys/kpi_mbuf.h>
+#include <net/kpi_interface.h>
 
 extern "C" {
 #include "if_igc.h"
@@ -58,7 +59,8 @@ extern "C" {
 
 #define LOG(fmt, ...) IOLog("AnathemaIGC: " fmt "\n", ##__VA_ARGS__)
 
-enum { kNumTx = 256, kNumRx = 512, kBufSize = 2048, kMaxFrame = 1522, kTxDescPerPacket = 2 };
+enum { kNumTx = 256, kNumRx = 512, kBufSize = 2048, kMaxFrame = 1522, kTxDescPerPacket = 2,
+       kTxRsEvery = 32, kTxRsLowFree = 64 };
 
 struct DevId { uint16_t id; const char *name; };
 static const DevId kDevices[] = {
@@ -124,7 +126,8 @@ private:
     union igc_adv_tx_desc *tx;
     union igc_adv_rx_desc *rx;
     int16_t txEop[kNumTx];   /* per first descriptor of a frame: its last descriptor, else -1 */
-    uint32_t txProd, txCons, rxNext;
+    bool txRs[kNumTx];       /* per first descriptor of a frame: its last descriptor asks for status (RS) */
+    uint32_t txProd, txCons, txSinceRs, rxNext;
     bool rxDropping;
 
     uint8_t mta[ETHER_ADDR_LEN * MAX_NUM_MULTICAST_ADDRESSES];
@@ -375,8 +378,8 @@ void AnathemaIGC::hwInit() {
 
     /* igc_setup_transmit_ring */
     bzero(txRing.va, kNumTx * sizeof(union igc_adv_tx_desc));
-    for (uint32_t i = 0; i < kNumTx; i++) txEop[i] = -1;
-    txProd = txCons = 0;
+    for (uint32_t i = 0; i < kNumTx; i++) { txEop[i] = -1; txRs[i] = false; }
+    txProd = txCons = txSinceRs = 0;
     initTransmitUnit();
 
     /* igc_setup_receive_ring and igc_rxfill: every descriptor gets its own fixed buffer */
@@ -488,11 +491,21 @@ UInt32 AnathemaIGC::outputPacket(mbuf_t m, void *) {
         prod = (prod + 1) % kNumTx;
     }
 
+    /*
+     * The frame is already copied out, so a finished descriptor only matters for ring space: ask for status (and so
+     * a completion interrupt) on every kTxRsEvery-th frame, and on every frame once the ring runs low, which also
+     * guarantees a completion interrupt to restart a stalled queue. OpenBSD sets RS on every frame.
+     */
+    uint32_t used = (prod - first + kNumTx) % kNumTx + 1;
+    bool rs = ++txSinceRs >= kTxRsEvery || txFree() < kTxRsLowFree + used;
+    if (rs) txSinceRs = 0;
+
     union igc_adv_tx_desc *d = &tx[prod];
     d->read.buffer_addr = txBuf.pa + (uint64_t)first * kBufSize;
-    d->read.cmd_type_len = cmd | (uint32_t)len | IGC_ADVTXD_DCMD_EOP | IGC_ADVTXD_DCMD_RS;
+    d->read.cmd_type_len = cmd | (uint32_t)len | IGC_ADVTXD_DCMD_EOP | (rs ? IGC_ADVTXD_DCMD_RS : 0);
     d->read.olinfo_status = olinfo;
 
+    txRs[first] = rs;
     txEop[first] = (int16_t)prod;
     txProd = (prod + 1) % kNumTx;
     __sync_synchronize();
@@ -501,20 +514,30 @@ UInt32 AnathemaIGC::outputPacket(mbuf_t m, void *) {
     return kIOReturnOutputSuccess;
 }
 
-/* igc_txeof */
+/* igc_txeof, for status on some frames only: the hardware finishes descriptors in order, so a done RS frame means
+ * every frame before it is done as well */
 void AnathemaIGC::txeof() {
-    while (txCons != txProd) {
-        int16_t last = txEop[txCons];
+    uint32_t c = txCons, done = txCons;
+    while (c != txProd) {
+        int16_t last = txEop[c];
         if (last < 0) break;
-        if (!(tx[last].wb.status & IGC_TXD_STAT_DD)) break;
+        if (txRs[c]) {
+            if (!(tx[last].wb.status & IGC_TXD_STAT_DD)) break;
+            done = (uint32_t)(last + 1) % kNumTx;
+        }
+        c = (uint32_t)(last + 1) % kNumTx;
+    }
+    while (txCons != done) {
+        int16_t last = txEop[txCons];
         txEop[txCons] = -1;
+        txRs[txCons] = false;
         txCons = (uint32_t)(last + 1) % kNumTx;
     }
 }
 
 /* igc_rxeof and igc_rx_checksum */
 void AnathemaIGC::rxeof() {
-    uint32_t done = 0, last = 0, queued = 0;
+    uint32_t done = 0, last = 0, queued = 0, bytes = 0, errs = 0;
     while (done < kNumRx) {
         union igc_adv_rx_desc *d = &rx[rxNext];
         uint32_t staterr = d->wb.upper.status_error;
@@ -526,9 +549,9 @@ void AnathemaIGC::rxeof() {
 
         if (rxDropping || !eop) {   /* a frame over several buffers is longer than we accept */
             rxDropping = !eop;
-            if (stats) stats->inputErrors++;
+            errs++;
         } else if ((staterr & IGC_RXDEXT_STATERR_RXE) || len < 14 || len > kMaxFrame) {
-            if (stats) stats->inputErrors++;
+            errs++;
         } else {
             mbuf_t m = allocatePacket(len);
             if (m && mbuf_copyback(m, 0, len, data, MBUF_DONTWAIT) == 0) {
@@ -550,10 +573,10 @@ void AnathemaIGC::rxeof() {
                 }
                 netif->inputPacket(m, len, IONetworkInterface::kInputOptionQueuePacket);
                 queued++;
-                if (stats) stats->inputPackets++;
+                bytes += len;
             } else {
                 if (m) freePacket(m);
-                if (stats) stats->inputErrors++;
+                errs++;
             }
         }
         /* the write-back overwrote the buffer address: give the descriptor back in read format */
@@ -568,6 +591,10 @@ void AnathemaIGC::rxeof() {
         IGC_WRITE_REG(&hw, IGC_RDT(0), last);
     }
     if (queued) netif->flushInputQueue();
+    if (stats) { stats->inputPackets += queued; stats->inputErrors += errs; }
+    /* IONetworkingFamily on 27 leaves the BSD input counters at 0 (netstat -I shows no Ipkts, for AnathemaGbE as
+     * well), so count received frames there ourselves */
+    if (queued || errs) ifnet_stat_increment_in(netif->getIfnet(), queued, bytes, errs);
 }
 
 bool AnathemaIGC::interruptFilter(IOFilterInterruptEventSource *) {
