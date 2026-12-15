@@ -18,7 +18,7 @@ Target: macOS 27.3 (26C5056a). ✅ works · 🟡 partly or slow · ❌ not worki
 | USB keyboard and mouse | ✅ | ✅ | ✅ |
 | Ethernet and internet | ✅ | untested | ✅ |
 | Audio | 🟡 | untested | untested |
-| Sleep and wake | 🟡 | untested | untested |
+| Sleep and wake | ✅ with AnathemaFB | untested | untested |
 | Graphics acceleration (Metal) | ❌ | untested | 🟡 |
 | Multi-core | 🟡 | untested | ✅ |
 | Wi-Fi (Intel AX200) | 🟡 emulated card | ➖ | untested |

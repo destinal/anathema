@@ -134,7 +134,8 @@ sleep. A headless machine, where nothing opens the display, sleeps with any card
 
 Most laptops since about 2020 have no S3, only S0 low-power idle (Modern Standby). AnathemaACPIPlatform tells macOS
 (`IOPMSetSleepSupported`), which then goes as far as its dark state and stays there: display and sound off, the
-processors, the disk and the network on. It looks like sleep and uses nearly as much power as being awake. Real S0 idle
+processors, the disk and the network on. A key brings a desktop back
+(tried in QEMU). It looks like sleep and uses nearly as much power as being awake. Real S0 idle
 would need processor power management (deep C-states on every core), the firmware's PEP `_DSM` and every device in D3.
 
 `\anathema\xnosleep` on the stick makes the kernel refuse any system sleep (`/defaults/sleep-disabled`).
