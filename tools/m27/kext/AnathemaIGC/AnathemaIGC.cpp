@@ -60,7 +60,7 @@ extern "C" {
 #define LOG(fmt, ...) IOLog("AnathemaIGC: " fmt "\n", ##__VA_ARGS__)
 
 enum { kNumTx = 256, kNumRx = 512, kBufSize = 2048, kMaxFrame = 1522, kTxDescPerPacket = 2,
-       kTxRsEvery = 32, kTxRsLowFree = 64 };
+       kTxRsEvery = 32, kTxRsLowFree = 64, kTxKickEvery = 32 };
 
 struct DevId { uint16_t id; const char *name; };
 static const DevId kDevices[] = {
@@ -116,6 +116,9 @@ private:
     IOWorkLoop *workLoop;
     IOFilterInterruptEventSource *irq;
     IOTimerEventSource *timer;
+    IOInterruptEventSource *kick;
+    bool kickPending;
+    uint32_t txUnkicked;   /* frames on the ring since the last doorbell */
     IOEthernetInterface *netif;
     IOOutputQueue *queue;
     IONetworkStats *stats;
@@ -158,6 +161,7 @@ private:
     uint32_t txFree() const { return (txCons + kNumTx - txProd - 1) % kNumTx; }
     bool txContext(const uint8_t *frame, size_t len, UInt32 demand, uint32_t *cmd, uint32_t *olinfo, uint32_t slot);
     void txeof();
+    void kickTx(IOInterruptEventSource *src, int count);
     void rxeof();
     bool interruptFilter(IOFilterInterruptEventSource *src);
     void interrupt(IOInterruptEventSource *src, int count);
@@ -379,7 +383,7 @@ void AnathemaIGC::hwInit() {
     /* igc_setup_transmit_ring */
     bzero(txRing.va, kNumTx * sizeof(union igc_adv_tx_desc));
     for (uint32_t i = 0; i < kNumTx; i++) { txEop[i] = -1; txRs[i] = false; }
-    txProd = txCons = txSinceRs = 0;
+    txProd = txCons = txSinceRs = txUnkicked = 0;
     initTransmitUnit();
 
     /* igc_setup_receive_ring and igc_rxfill: every descriptor gets its own fixed buffer */
@@ -508,10 +512,30 @@ UInt32 AnathemaIGC::outputPacket(mbuf_t m, void *) {
     txRs[first] = rs;
     txEop[first] = (int16_t)prod;
     txProd = (prod + 1) % kNumTx;
-    __sync_synchronize();
-    IGC_WRITE_REG(&hw, IGC_TDT(0), txProd);
+    /*
+     * The output queue gives no sign of where a run of frames ends, so the doorbell (TDT) is rung by a work-loop
+     * event that runs once the caller lets go of the work loop, for all frames queued until then; every TDT write
+     * is a trap to the hypervisor in a VM. A long run rings it every kTxKickEvery frames so the hardware is never idle.
+     */
+    if (++txUnkicked >= kTxKickEvery) {
+        __sync_synchronize();
+        IGC_WRITE_REG(&hw, IGC_TDT(0), txProd);
+        txUnkicked = 0;
+    } else if (!kickPending) {
+        kickPending = true;
+        kick->interruptOccurred(NULL, NULL, 0);
+    }
     if (stats) stats->outputPackets++;
     return kIOReturnOutputSuccess;
+}
+
+/* on the work loop, after a run of frames from outputPacket */
+void AnathemaIGC::kickTx(IOInterruptEventSource *, int) {
+    kickPending = false;
+    if (!enabled || !txUnkicked) return;
+    __sync_synchronize();
+    IGC_WRITE_REG(&hw, IGC_TDT(0), txProd);
+    txUnkicked = 0;
 }
 
 /* igc_txeof, for status on some frames only: the hardware finishes descriptors in order, so a done RS frame means
@@ -734,6 +758,9 @@ bool AnathemaIGC::start(IOService *provider) {
     timer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaIGC::tick));
     if (!timer || workLoop->addEventSource(timer) != kIOReturnSuccess) { LOG("cannot create the timer"); goto fail; }
+    kick = IOInterruptEventSource::interruptEventSource(this,
+        OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaIGC::kickTx));
+    if (!kick || workLoop->addEventSource(kick) != kIOReturnSuccess) { LOG("cannot create the doorbell source"); goto fail; }
 
     {
         media = OSDictionary::withCapacity(7);
@@ -791,6 +818,7 @@ void AnathemaIGC::stop(IOService *provider) {
     }
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
+    if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
     if (pci) pci->close(this);
     hw.hw_addr = NULL;
     super::stop(provider);
