@@ -442,9 +442,16 @@ bool AnathemaGbE::start(IOService *provider) {
     hw.writeRar0(macAddr.bytes);
 
     {
+        /*
+         * Plain MSI only. The 82574 also has MSI-X, and with MSI-X enabled it reports receive and transmit as the
+         * per-queue causes (RXQ0/TXQ0) routed through IVAR, which this driver does not program: received frames then
+         * raised no interrupt and traffic crawled along on the one-second timer (seen with QEMU's e1000e: a 32 MB
+         * download stalled at 18 MB, ping 900 ms). So ask for MSI and skip any MSI-X vector.
+         */
         int index = 0, type = 0, msiIndex = -1;
+        pci->configureInterrupts(kIOInterruptTypePCIMessaged, 1, 1);
         for (; pci->getInterruptType(index, &type) == kIOReturnSuccess; index++)
-            if (type & kIOInterruptTypePCIMessaged) { msiIndex = index; break; }
+            if ((type & kIOInterruptTypePCIMessaged) && !(type & kIOInterruptTypePCIMessagedX)) { msiIndex = index; break; }
         msi = msiIndex >= 0;
         irq = IOFilterInterruptEventSource::filterInterruptEventSource(this,
             OSMemberFunctionCast(IOInterruptEventAction, this, &AnathemaGbE::interrupt),
