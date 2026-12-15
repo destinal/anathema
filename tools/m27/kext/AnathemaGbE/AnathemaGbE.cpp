@@ -21,6 +21,7 @@
 #include <IOKit/network/IOGatedOutputQueue.h>
 #include <IOKit/network/IONetworkMedium.h>
 #include <sys/kpi_mbuf.h>
+#include <net/kpi_interface.h>
 
 #define LOG(fmt, ...) IOLog("AnathemaGbE: " fmt "\n", ##__VA_ARGS__)
 
@@ -278,7 +279,7 @@ UInt32 AnathemaGbE::outputPacket(mbuf_t m, void *) {
 }
 
 void AnathemaGbE::receive() {
-    uint32_t done = 0, last = 0, queued = 0;
+    uint32_t done = 0, last = 0, queued = 0, bytes = 0, errs = 0;
     while (done < kNumRx && (rx[rxNext].status & RXS_DD)) {
         __sync_synchronize();
         RxDesc &d = rx[rxNext];
@@ -290,7 +291,7 @@ void AnathemaGbE::receive() {
         if (rxDropping || !eop) {   /* a frame spread over several buffers is bigger than we accept */
             rxDropping = !eop;
         } else if ((errors & RXE_FRAME) || len < 14 || len > kMaxFrame) {
-            if (stats) stats->inputErrors++;
+            errs++;
         } else {
             mbuf_t m = allocatePacket(len);
             if (m && mbuf_copyback(m, 0, len, data, MBUF_DONTWAIT) == 0) {
@@ -310,10 +311,10 @@ void AnathemaGbE::receive() {
                 }
                 netif->inputPacket(m, len, IONetworkInterface::kInputOptionQueuePacket);
                 queued++;
-                if (stats) stats->inputPackets++;
+                bytes += len;
             } else {
                 if (m) freePacket(m);
-                if (stats) stats->inputErrors++;
+                errs++;
             }
         }
         d.status = 0;
@@ -326,6 +327,10 @@ void AnathemaGbE::receive() {
         wr(R_RDT, last);
     }
     if (queued) netif->flushInputQueue();
+    if (stats) { stats->inputPackets += queued; stats->inputErrors += errs; }
+    /* IONetworkingFamily on 27 leaves the BSD input counters at 0 (netstat -I showed no Ipkts), so feed them here;
+     * output is counted by the stack itself, so nothing is added for it */
+    if (queued || errs) ifnet_stat_increment_in(netif->getIfnet(), queued, bytes, errs);
 }
 
 bool AnathemaGbE::interruptFilter(IOFilterInterruptEventSource *) {
