@@ -336,6 +336,32 @@ fn run(args: Vec<String>) -> Result<()> {
                 std::fs::write(mp, t.meta_json())?;
             }
         }
+        "m27-vm" => {
+            // a QEMU test machine (tools/m27/r273/pipeline/92-vm-images.sh), after m27-apply: see m27_apply::vm
+            use anathema_media::m27_apply as m;
+            let root = a.pos.first().context("usage: m27-vm <tree> --kind headless|desktop [--meta meta.json] [--adbd BIN --adbd-on /dev/cu.X,ADDR:PORT [--adbd-verbose 1]]")?;
+            let kind = match a.opt("kind") {
+                Some("headless") => m::VmKind::Headless,
+                Some("desktop") => m::VmKind::Desktop,
+                k => anyhow::bail!("--kind headless|desktop, not {k:?}"),
+            };
+            let mut t = m::Tree::new(Path::new(root));
+            if let Some(mp) = a.opt("meta") {
+                if Path::new(mp).exists() {
+                    t.load_meta(&std::fs::read_to_string(mp)?)?;
+                }
+            }
+            let args = match (a.opt("adbd"), a.opt("adbd-on")) {
+                (Some(_), Some(on)) => Some(m::adbd_args(on, a.opt("adbd-verbose") == Some("1"))?),
+                (None, None) => None,
+                _ => anyhow::bail!("--adbd and --adbd-on go together"),
+            };
+            let adbd = a.opt("adbd").zip(args.as_deref()).map(|(b, v)| (Path::new(b), v));
+            m::vm(&mut t, kind, adbd)?;
+            if let Some(mp) = a.opt("meta") {
+                std::fs::write(mp, t.meta_json())?;
+            }
+        }
         "apfs-mkfs" => {
             use anathema_media::apfs_write as w;
             let out = a.pos.first().context("usage: apfs-mkfs <out.img> [--blocks N] [--name M27] [--uuid U] [--preboot no] [--demo | --from-dir DIR [--owner U:G|keep] [--meta meta.json]]")?;
