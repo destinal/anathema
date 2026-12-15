@@ -41,7 +41,17 @@ fn firmware_memory_under_the_kernel_is_found_joined_and_laid_out() {
 }
 
 #[test]
-fn sleep_disabled_fits_in_the_place_of_the_s3_node() {
-    use anathema_xboot::{dt::sleep_disabled_node, s3::s3_node};
-    assert!(sleep_disabled_node().len() <= s3_node(0, &[]).len());
+fn the_s3_node_can_give_way_to_sleep_disabled() {
+    use anathema_xboot::{dt::*, s3::s3_node};
+    let mut dt = build_device_tree(&[0u8; 64], &[0u8; 16], &[], None, 100_000_000, &[]);
+    let mut plain = dt.clone();
+    let at = dt.len();
+    add_child(&mut dt, s3_node(0, &[]));
+    let room = dt.len();
+    drop_last_child(&mut dt, at);
+    assert_eq!(dt, plain);
+    add_sleep_disabled(&mut dt);
+    add_sleep_disabled(&mut plain);
+    assert_eq!(dt, plain);
+    assert!(dt.len() <= room);
 }
