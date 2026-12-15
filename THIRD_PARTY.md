@@ -355,3 +355,12 @@ Pyun YongHyeon (atphy.c, atphyreg.h). All rights reserved.
 A binary built from it must reproduce the copyright notice, the two conditions and the disclaimer (in the headers of
 `AnathemaALC.cpp` and `alc/if_alcreg.h`) in its documentation. No code from Linux's alx or from the GPL
 AtherosE2200Ethernet was used.
+## Cranelift (m27aot's experimental backend)
+
+`tools/m27/aot` can be built with the cargo feature `cranelift` (off by default). It then links Cranelift 0.138
+(`cranelift-codegen`, `cranelift-frontend`, `cranelift-module`, `cranelift-object`, from the Bytecode Alliance's
+wasmtime repository, https://github.com/bytecodealliance/wasmtime) and their dependencies (`regalloc2`, `object`,
+`gimli`, `target-lexicon` and others), fetched by cargo from crates.io; no source is copied into this repository.
+Cranelift is licensed Apache-2.0 WITH LLVM-exception. An m27aot binary built with the feature must carry the
+Apache-2.0 licence text and the crates' NOTICE files where they have one; the LLVM exception removes the
+attribution requirement for the x86 code it generates.
