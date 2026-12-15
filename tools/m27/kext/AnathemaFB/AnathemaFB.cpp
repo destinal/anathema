@@ -50,6 +50,7 @@ class AnathemaFB : public IOFramebuffer {
 	// they sit with it the way the framebuffers of one GPU do
 	AnathemaFB *heads[16];
 	uint32_t headCount;
+	bool poweredOff;               // power state 0: system sleep (display sleep is state 1 and leaves the output on)
 	bool initHead(AnathemaFB *primary, uint32_t index);
 	void startHeads(IOService *provider);
 
@@ -90,6 +91,7 @@ public:
 	IOItemCount getConnectionCount() override { return 1; }
 	IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override;
 	IOReturn getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value) override;
+	IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
 	IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value) override;
 	bool hasDDCConnect(IOIndex index) override { return hw.edidLen != 0; }
 	IOReturn getDDCBlock(IOIndex index, UInt32 block, IOSelect type, IOOptionBits options, UInt8 *data,
@@ -348,6 +350,30 @@ IOReturn AnathemaFB::getAttribute(IOSelect attribute, uintptr_t *value)
 		return kIOReturnSuccess;
 	}
 	return IOFramebuffer::getAttribute(attribute, value);
+}
+
+// IOFramebuffer runs the power management and hands each new state (enableController's table) down here. State 0 is a
+// system sleep: the device loses its power, so the mode is set again on the way out of it.
+IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
+{
+	if (attribute != kIOPowerAttribute) return IOFramebuffer::setAttribute(attribute, value);
+	bool off = value == 0;
+	if (off == poweredOff) return kIOReturnSuccess;
+	if (off) {
+		handleEvent(kIOFBNotifyWillSleep);
+		if (hw.kind == kFBVirtio) virtioSleep(&hw);
+		poweredOff = true;
+		handleEvent(kIOFBNotifyDidSleep);
+		return kIOReturnSuccess;
+	}
+	handleEvent(kIOFBNotifyWillWake);
+	// Intel: the firmware does not light the display on an S3 resume, and this driver only takes over a running pipe
+	// (no PLL or link training yet, see IGPU.md), so there the picture does not come back
+	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) : false;
+	poweredOff = false;
+	FB_LOG("wake: output %u, %ux%u %s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH, ok ? "set again" : "NOT restored");
+	handleEvent(kIOFBNotifyDidWake, (void *)true);
+	return kIOReturnSuccess;
 }
 
 IOReturn AnathemaFB::getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value)

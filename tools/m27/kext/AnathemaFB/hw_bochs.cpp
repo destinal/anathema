@@ -92,3 +92,10 @@ bool bochsSetMode(FBHW *h, uint32_t idx)
 	h->curMode = idx;
 	return true;
 }
+
+// after S3: the registers are gone and nothing has run the firmware's display driver
+bool bochsWake(FBHW *h)
+{
+	h->pci->setMemoryEnable(true);
+	return bochsSetMode(h, h->curMode);
+}

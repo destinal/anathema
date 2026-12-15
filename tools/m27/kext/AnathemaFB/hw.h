@@ -97,6 +97,7 @@ void addStdModes(FBHW *h, const FBMode &native, bool scaledOnly, uint32_t maxW, 
 bool bochsProbe(FBHW *h);
 bool bochsStart(FBHW *h);
 bool bochsSetMode(FBHW *h, uint32_t idx);
+bool bochsWake(FBHW *h);
 
 // hw_virtio.cpp
 bool virtioProbe(FBHW *h);
@@ -109,6 +110,8 @@ bool virtioFlush(FBHW *h);
 bool virtioRefresh(FBHW *h);
 bool virtioOwnsConsole(FBHW *h, uint64_t consoleBase);
 void virtioStop(FBHW *h);
+void virtioSleep(FBHW *h);
+bool virtioWake(FBHW *h);
 void virtioFree(FBHW *h);
 
 // hw_intel.cpp

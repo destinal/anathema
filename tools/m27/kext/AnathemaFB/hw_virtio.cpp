@@ -89,6 +89,8 @@ struct VGPU {
 	IOLock *lock;                    // one command at a time
 	volatile SInt32 nextRes;
 	uint32_t refs;                   // framebuffers sharing this device
+	bool asleep;                     // S3: the device is off until the first output wakes it
+	IOLock *wakeLock;
 	DisplayOne display[16];
 };
 
@@ -176,8 +178,11 @@ static bool setupControlQueue(VGPU *g)
 	g->qsize = QSIZE;
 	w16(g, C_QSIZE, g->qsize);
 	// one page: descriptors at 0, the driver (avail) ring after them, the device (used) ring at 2048
-	g->qmem = dmaAlloc(4096, &g->qva, &g->qpa);
+	if (!g->qmem) g->qmem = dmaAlloc(4096, &g->qva, &g->qpa);     // kept over a system sleep
 	if (!g->qmem) return false;
+	bzero(g->qva, 4096);
+	g->availIdx = g->usedIdx = 0;
+	g->slotBusy = 0;
 	w64(g, C_QDESC, g->qpa);
 	w64(g, C_QDRV, g->qpa + 16u * g->qsize);
 	w64(g, C_QDEV, g->qpa + USED_OFF);
@@ -306,19 +311,9 @@ static bool headAlloc(FBHW *h, uint32_t index)
 	return v->modeLock != nullptr;
 }
 
-// output 0: sets the device up (reset, features, control queue, display info)
-bool virtioProbe(FBHW *h)
+// reset, features and the control queue
+static bool bringUp(VGPU *g)
 {
-	VGPU *g = IONew(VGPU, 1);
-	if (!g) return false;
-	bzero(g, sizeof *g);
-	g->pci = h->pci;
-	g->refs = 1;
-	h->virt = g;
-	if (!headAlloc(h, 0)) return false;
-	h->pci->setMemoryEnable(true);
-	h->pci->setBusMasterEnable(true);
-	if (!findCaps(g)) { FB_LOG("virtio: no common/notify/device capability"); return false; }
 	w8(g, C_STATUS, 0);
 	for (int i = 0; i < 1000 && c8(g, C_STATUS); i++) IODelay(10);
 	w8(g, C_STATUS, ST_ACK);
@@ -332,19 +327,39 @@ bool virtioProbe(FBHW *h)
 	w32(g, C_GFSEL, 1); w32(g, C_GF, 1);                      // VIRTIO_F_VERSION_1
 	w8(g, C_STATUS, ST_ACK | ST_DRIVER | ST_FEATURES_OK);
 	if (!(c8(g, C_STATUS) & ST_FEATURES_OK)) { FB_LOG("virtio: features refused"); return false; }
+	if (!setupControlQueue(g)) { FB_LOG("virtio: no control queue"); return false; }
+	w8(g, C_STATUS, ST_ACK | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK);
+	return true;
+}
+
+// output 0: sets the device up (reset, features, control queue, display info)
+bool virtioProbe(FBHW *h)
+{
+	VGPU *g = IONew(VGPU, 1);
+	if (!g) return false;
+	bzero(g, sizeof *g);
+	g->pci = h->pci;
+	g->refs = 1;
+	h->virt = g;
+	if (!headAlloc(h, 0)) return false;
+	h->pci->setMemoryEnable(true);
+	h->pci->setBusMasterEnable(true);
+	if (!findCaps(g)) { FB_LOG("virtio: no common/notify/device capability"); return false; }
+	if (!bringUp(g)) return false;
 	g->scanouts = *(volatile uint32_t *)(g->devcfg + 8);
 	if (g->scanouts > MAX_HEADS) g->scanouts = MAX_HEADS;
-	if (!setupControlQueue(g)) { FB_LOG("virtio: no control queue"); return false; }
 	g->cmem = dmaAlloc(4096, &g->cva, &g->cpa);
 	g->amem = dmaAlloc(round_page(ASYNC_SLOTS * (SLOT_REQ + SLOT_RESP)), &g->ava, &g->apa);
 	g->lock = IOLockAlloc();
-	if (!g->cmem || !g->amem || !g->lock) return false;
-	w8(g, C_STATUS, ST_ACK | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK);
+	g->wakeLock = IOLockAlloc();
+	if (!g->cmem || !g->amem || !g->lock || !g->wakeLock) return false;
 	if (!displayInfo(g)) return false;
 	FB_LOG("virtio: %u scanouts, edid %d, blob %d, scanout 0 %ux%u (%s)", g->scanouts, g->edid, g->blob,
 	       g->display[0].r.w, g->display[0].r.h, g->display[0].enabled ? "enabled" : "disabled");
 	return true;
 }
+
+static bool setMode(FBHW *h, uint32_t idx, bool clear);
 
 uint32_t virtioScanouts(FBHW *h)
 {
@@ -393,6 +408,17 @@ static void readEdid(FBHW *h)
 	IODelete(r, RespEdid, 1);
 }
 
+// one resource over the output's framebuffer memory, for every mode (where the device has blobs)
+static void createBlob(VGPU *g, VHead *v)
+{
+	v->blobRes = v->res = 0;
+	if (!g->blob) return;
+	ReqCreateBlob b = {};
+	b.h = hdr(RES_CREATE_BLOB); b.id = newResourceId(g);
+	b.blobMem = BLOB_MEM_GUEST; b.nr = 1; b.size = v->fbLen; b.addr = v->fbpa; b.len = (uint32_t)v->fbLen;
+	if (command(g, &b, sizeof b, sizeof(Hdr), OK_NODATA, "create blob")) v->blobRes = v->res = b.id;
+}
+
 // modes, framebuffer memory and (blob) the output's resource, then the first mode on the scanout
 bool virtioStart(FBHW *h)
 {
@@ -425,12 +451,7 @@ bool virtioStart(FBHW *h)
 	h->apertureLen = h->surfMax = v->fbLen;
 	h->surfOffset = 0;
 	h->stride = virtioStride(h->native.srcW);
-	if (g->blob) {
-		ReqCreateBlob b = {};
-		b.h = hdr(RES_CREATE_BLOB); b.id = newResourceId(g);
-		b.blobMem = BLOB_MEM_GUEST; b.nr = 1; b.size = v->fbLen; b.addr = v->fbpa; b.len = (uint32_t)v->fbLen;
-		if (command(g, &b, sizeof b, sizeof(Hdr), OK_NODATA, "create blob")) v->blobRes = v->res = b.id;
-	}
+	createBlob(g, v);
 	h->modeCount = 0;
 	h->modes[h->modeCount++] = h->native;
 	for (uint32_t i = 0; i < n && h->modeCount < FB_MAX_MODES; i++) {
@@ -450,7 +471,9 @@ bool virtioStart(FBHW *h)
 // Blob: the same blob, scanned out at the new size and row length. 2D: a new resource of the padded width backed by
 // the framebuffer memory goes on the scanout first, then the old one is released (the refresh takes the resource
 // id under the mode lock, so it never flushes a released resource).
-bool virtioSetMode(FBHW *h, uint32_t idx)
+bool virtioSetMode(FBHW *h, uint32_t idx) { return setMode(h, idx, true); }
+
+static bool setMode(FBHW *h, uint32_t idx, bool clear)
 {
 	VGPU *g = (VGPU *)h->virt;
 	VHead *v = headOf(h);
@@ -460,7 +483,7 @@ bool virtioSetMode(FBHW *h, uint32_t idx)
 	if (bytes > v->fbLen) return false;
 	IOLockLock(v->modeLock);
 	bool ok = false;
-	bzero(v->fbva, (size_t)bytes);
+	if (clear) bzero(v->fbva, (size_t)bytes);
 	if (v->blobRes) {
 		ReqScanoutBlob s = {};
 		s.h = hdr(SET_SCANOUT_BLOB); s.r.w = m.srcW; s.r.h = m.srcH; s.scanout = v->index; s.id = v->blobRes;
@@ -531,7 +554,7 @@ bool virtioRefresh(FBHW *h)
 {
 	VGPU *g = (VGPU *)h->virt;
 	VHead *v = headOf(h);
-	if (!g || !v || !v->res) return false;
+	if (!g || !v || !v->res || g->asleep) return false;
 	if (!IOLockTryLock(v->modeLock)) return true;            // a mode change is running: the next tick shows it
 	uint32_t res = v->res, mh = v->modeH, stride = v->stride;
 	bool full = v->fullNext || !v->shadow;
@@ -583,6 +606,40 @@ void virtioStop(FBHW *h)
 	}
 }
 
+// S3, each output in turn: nothing is sent from here on
+void virtioSleep(FBHW *h)
+{
+	VGPU *g = (VGPU *)h->virt;
+	VHead *v = headOf(h);
+	if (!g || !v) return;
+	IOLockLock(g->wakeLock);
+	g->asleep = true;
+	IOLockUnlock(g->wakeLock);
+	IOLockLock(v->modeLock);                                 // a refresh that had begun is through
+	IOLockUnlock(v->modeLock);
+}
+
+// The host has forgotten everything: the first output to wake sets the device up, each one makes its resource again.
+// The picture is still in our memory and goes out whole.
+bool virtioWake(FBHW *h)
+{
+	VGPU *g = (VGPU *)h->virt;
+	VHead *v = headOf(h);
+	if (!g || !v) return false;
+	IOLockLock(g->wakeLock);
+	bool ok = true;
+	if (g->asleep) {
+		g->pci->setMemoryEnable(true);
+		g->pci->setBusMasterEnable(true);
+		ok = bringUp(g);
+		g->asleep = !ok;
+	}
+	IOLockUnlock(g->wakeLock);
+	if (!ok) return false;
+	createBlob(g, v);
+	return setMode(h, h->curMode, false);
+}
+
 void virtioFree(FBHW *h)
 {
 	VGPU *g = (VGPU *)h->virt;
@@ -602,5 +659,6 @@ void virtioFree(FBHW *h)
 	dmaFree(g->cmem);
 	dmaFree(g->amem);
 	if (g->lock) IOLockFree(g->lock);
+	if (g->wakeLock) IOLockFree(g->wakeLock);
 	IODelete(g, VGPU, 1);
 }
