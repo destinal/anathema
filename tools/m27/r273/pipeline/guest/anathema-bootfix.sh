@@ -12,8 +12,11 @@ P=/Library/Preferences/com.apple.loginwindow
 # the rest once per boot
 [ -e /var/run/anathema-bootfix.done ] && exit 0
 
-# 2. No display, disk or system sleep: sleep and wake are not supported yet, and the idle lock starts from them.
+# 2. No display, disk or system sleep by itself: the idle lock starts from them. Asked for (pmset sleepnow, the menu)
+#    system sleep works where the drivers do. The kernel refuses it until it is told that the system has booted, which
+#    loginwindow does; a headless machine has none.
 pmset -a displaysleep 0 disksleep 0 sleep 0 >/dev/null 2>&1
+launchctl print system/com.apple.loginwindow >/dev/null 2>&1 || pmset boot >/dev/null 2>&1
 
 # 2b. vsock receive space 256 KiB instead of 512. xnu sends a receiver's credit update only once it has read to
 #     within one packet (64 KiB) of the space it advertised, while a Linux host sends no more than its own socket
