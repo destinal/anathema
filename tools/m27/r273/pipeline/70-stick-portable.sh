@@ -200,6 +200,14 @@ if [ "${M27_NET:-0}" = 1 ]; then
   NET_ROOTS="com.apple.iokit.IONetworkingFamily com.apple.driver.AppleEthernetRL com.apple.driver.usb.cdc.ecm com.apple.driver.usb.ethernet.asix com.apple.driver.AppleEthernetAquantiaAqtion com.apple.iokit.AppleBCM5701Ethernet com.apple.driver.AppleVirtIO net.summyt.anathema.gbe"
   NET_OVR="--override com.apple.iokit.IONetworkingFamily=$S/ext_ovr/IONetworkingFamily.kext --undefer com.apple.driver.usb.cdc --undefer com.apple.driver.usb.cdc.ecm"
 fi
+# M27_NET_MSK=1 (experimental, needs M27_NET=1; tested on QEMU's yukon model, an 88E8057): AnathemaMSK, our port of
+# OpenBSD's msk(4) for Marvell Yukon-2 gigabit Ethernet (88E8057/8056/8055/8053/8040/8036 and the rest of the family),
+# built here with kextld.
+if [ "${M27_NET_MSK:-0}" = 1 ]; then
+  [ "${M27_NET:-0}" = 1 ] || die "M27_NET_MSK needs M27_NET=1 (AnathemaMSK sits on IONetworkingFamily)"
+  log "AnathemaMSK ($KEXT_BUILD build)"; kext_build AnathemaMSK
+  NET_ROOTS="$NET_ROOTS net.summyt.anathema.msk"
+fi
 
 # M27_WIFI (experimental, needs M27_NET=1; tested only on an emulated AX200 in QEMU, no real card yet): an Intel Wi-Fi 6
 # AX200 driver, built here with kextld. Intel's firmware is embedded at build time and never committed: unless IWL_FW

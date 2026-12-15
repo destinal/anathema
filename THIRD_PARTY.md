@@ -59,3 +59,28 @@ with its disclaimer, is in each file.)
 of macOS 27.3 that a driver needs in order to interoperate with them: the exported method symbol names in each
 class's vtable, in slot order. They were written by a separate team as part of a clean-room process and contain
 no Apple code; see `tools/m27/kext/AnxWiFi80211/README.md`.
+
+## OpenBSD msk(4) (AnathemaMSK, Marvell Yukon-2 Ethernet)
+
+`tools/m27/kext/AnathemaMSK/` is a port of OpenBSD's msk(4) driver and the eephy(4) PHY driver it uses. Every file
+taken from OpenBSD keeps its original copyright and licence header and its `$OpenBSD$` revision line; the three
+headers are carried unchanged, and the ported files say what was changed:
+
+| File | From OpenBSD | Licence |
+| --- | --- | --- |
+| `if_skreg.h` | `sys/dev/pci/if_skreg.h` 1.65, unchanged | BSD 4-clause (Bill Paul); ISC (Nathan L. Binkert) |
+| `mii.h` | `sys/dev/mii/mii.h` 1.14, unchanged | BSD 2-clause (Manuel Bouyer) |
+| `eephyreg.h` | `sys/dev/mii/eephyreg.h` 1.11, unchanged | BSD 2-clause (Traakan Software); BSD 3-clause (Intel) |
+| `msk.cpp` | `sys/dev/pci/if_msk.c` 1.145 | BSD 4-clause (Bill Paul); ISC (Nathan L. Binkert) |
+| `msk_var.h` | `sys/dev/pci/if_mskvar.h` 1.16, constants of `miivar.h` 1.38 and `miidevs.h` 1.139 | BSD 2-clause (The NetBSD Foundation); BSD 4-clause (Bill Paul); ISC (Nathan L. Binkert) |
+| `eephy.cpp` | `sys/dev/mii/eephy.c` 1.66; parts of `mii_physubr.c` 1.46 and `mii.c` 1.24 | BSD 2-clause (Traakan Software); BSD 2-clause (The NetBSD Foundation) |
+
+`AnathemaMSK.cpp`, `info.c`, `kmod_glue.c`, `build.sh` and `Info.plist` are Anathema's own.
+
+Bill Paul's licence has an advertising clause. As it requires, any advertising material that mentions features or use
+of this driver must display the following acknowledgement:
+
+> This product includes software developed by Bill Paul.
+
+Copyright (c) 1997, 1998, 1999, 2000 Bill Paul <wpaul@ctr.columbia.edu> (if_msk.c, if_skreg.h, if_mskvar.h).
+All rights reserved.
