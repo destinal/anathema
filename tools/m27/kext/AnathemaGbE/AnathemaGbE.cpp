@@ -1,6 +1,7 @@
 /* AnathemaGbE: Anathema's own Ethernet driver for Intel's PCH-integrated gigabit LAN (I217/I218 on Lynx Point,
  * I219 on Sunrise/Cannon Point) and the 82540EM / 82574L (QEMU e1000 / e1000e). Written against Intel's public datasheets; the
- * PCH hardware workarounds follow the errata that Intel's open Linux driver documents (no code taken from it).
+ * PCH hardware workarounds follow the errata that Intel's open Linux driver documents (no code taken from it). The GbE
+ * flash (NVM) reads and the Sunrise Point descriptor-ring flush are ported from OpenBSD's em(4): pch_em.h, BSD licence.
  *
  * Design: legacy descriptors, one TX and one RX ring, frames copied through preallocated contiguous DMA buffers
  * (no mbuf segment walking). The PHY is left as the firmware set it up and only autonegotiation is restarted, so the
@@ -75,7 +76,7 @@ public:
 
 private:
     IOPCIDevice *pci;
-    IOMemoryMap *map;
+    IOMemoryMap *map, *flashMap;
     GbeHardware hw;
     const char *model;
 
@@ -111,17 +112,7 @@ private:
     bool allocDma(DmaBlock &b, size_t bytes);
     void freeDma(DmaBlock &b);
 
-    bool phyId(uint32_t *id);
-    void kmrnWrite(uint32_t off, uint16_t val);
-    uint16_t kmrnRead(uint32_t off);
-
-    void toggleLanPhyPc();
-    void unforceSmbus();
-    void exitUlp();
-    void makePhyAccessible();
-    void configurePch();
-    void clearLowPower();
-    void setK1(bool on);
+    void flushDescRings();
     void writeFilters();
     void initRings();
     void startHardware();
@@ -164,149 +155,14 @@ void AnathemaGbE::freeDma(DmaBlock &b) {
     b.va = NULL;
 }
 
-/* ---- PHY access. On the PCH parts the management engine shares the MDIO bus, so software takes SWFLAG first. */
-
-bool AnathemaGbE::phyId(uint32_t *id) {
-    uint16_t a = 0, b = 0;
-    if (!hw.phyRead(MII_PHYID1, &a) || !hw.phyRead(MII_PHYID2, &b) || a == 0 || a == 0xFFFF) return false;
-    *id = ((uint32_t)a << 16) | b;
-    return true;
-}
-
-void AnathemaGbE::kmrnWrite(uint32_t off, uint16_t val) {
-    wr(R_KUMCTRLSTA, (off << KUM_OFFSET_SHIFT) | val);
-    flush();
-    IODelay(2);
-}
-
-uint16_t AnathemaGbE::kmrnRead(uint32_t off) {
-    wr(R_KUMCTRLSTA, (off << KUM_OFFSET_SHIFT) | KUM_REN);
-    flush();
-    IODelay(2);
-    return (uint16_t)rr(R_KUMCTRLSTA);
-}
-
-/* power cycle the PCH PHY through the LANPHYPC pin */
-void AnathemaGbE::toggleLanPhyPc() {
-    uint32_t v = rr(R_FEXTNVM3);
-    wr(R_FEXTNVM3, (v & ~FEXTNVM3_PHY_CFG_CNT_MASK) | FEXTNVM3_PHY_CFG_CNT_50MS);
-    uint32_t ctrl = rr(R_CTRL);
-    wr(R_CTRL, (ctrl | CTRL_LANPHYPC_OVR) & ~CTRL_LANPHYPC_VAL);
-    flush();
-    IODelay(10);
-    wr(R_CTRL, ctrl & ~CTRL_LANPHYPC_OVR);
-    flush();
-    if (!hw.poll(R_CTRL_EXT, CTRL_EXT_LPCD, CTRL_EXT_LPCD, 100)) LOG("PHY power cycle did not report done");
-    IOSleep(30);
-}
-
-/* put the PHY <-> MAC link back on PCIe (it falls back to SMBus when the link is powered down). Caller holds SWFLAG */
-void AnathemaGbE::unforceSmbus() {
-    uint16_t v;
-    wr(R_CTRL_EXT, rr(R_CTRL_EXT) | CTRL_EXT_FORCE_SMBUS);   /* reach the PHY over SMBus to clear its own bit */
-    flush();
-    IOSleep(50);
-    if (hw.phyRead(HV_SMB_CTRL, &v)) hw.phyWrite(HV_SMB_CTRL, v & ~HV_SMB_FORCE);
-    wr(R_CTRL_EXT, rr(R_CTRL_EXT) & ~CTRL_EXT_FORCE_SMBUS);
-    flush();
-}
-
-/* Lynx Point LP and newer put an idle PHY into Ultra Low Power, where it ignores MDIO. I217-LM/V and I218-LM/V
- * (0x153a, 0x153b, 0x155a, 0x1559) have no ULP. With a management engine, ask it to wake the PHY; otherwise do it. */
-void AnathemaGbE::exitUlp() {
-    uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
-    if (dev == 0x153a || dev == 0x153b || dev == 0x155a || dev == 0x1559) return;
-
-    if (rr(R_FWSM) & FWSM_FW_VALID) {
-        wr(R_H2ME, (rr(R_H2ME) & ~H2ME_ULP) | H2ME_ENFORCE);
-        if (!hw.poll(R_FWSM, FWSM_ULP_CFG_DONE, 0, 300)) LOG("ME did not leave ULP");
-        wr(R_H2ME, rr(R_H2ME) & ~H2ME_ENFORCE);
-        return;
-    }
-    if (!hw.acquireSwflag()) return;
-    toggleLanPhyPc();
-    unforceSmbus();
-    uint16_t v;
-    if (hw.phyRead(HV_PM_CTRL, &v)) hw.phyWrite(HV_PM_CTRL, v | HV_PM_CTRL_K1_ENABLE);
-    if (hw.phyRead(I218_ULP_CONFIG1, &v)) {
-        v &= ~(ULP_IND | ULP_STICKY | ULP_RESET_TO_SMBUS | ULP_WOL_HOST | ULP_INBAND_EXIT | ULP_EN_ULP_LANPHYPC |
-               ULP_DIS_CLR_STICKY | ULP_DIS_SMB_PERST);
-        hw.phyWrite(I218_ULP_CONFIG1, v);
-        hw.phyWrite(I218_ULP_CONFIG1, v | ULP_START);   /* commit */
-    }
-    wr(R_FEXTNVM7, rr(R_FEXTNVM7) & ~FEXTNVM7_DIS_SMB_PERST);
-    hw.releaseSwflag();
-}
-
-/* the firmware normally leaves the PHY reachable; recover if it did not */
-void AnathemaGbE::makePhyAccessible() {
-    uint32_t id;
-    if (!hw.acquireSwflag()) return;
-    bool ok = phyId(&id);
-    if (!ok && !(rr(R_FWSM) & FWSM_FW_VALID)) {   /* with an ME present, power cycling the PHY is the ME's job */
-        toggleLanPhyPc();
-        ok = phyId(&id);
-    }
-    if (!ok) {
-        unforceSmbus();
-        ok = phyId(&id);
-    }
-    hw.releaseSwflag();
-    if (!ok) LOG("PHY does not answer on MDIO (FWSM 0x%08x CTRL_EXT 0x%08x)", rr(R_FWSM), rr(R_CTRL_EXT));
-}
-
-void AnathemaGbE::configurePch() {
-    wr(R_CTRL_EXT, rr(R_CTRL_EXT) | CTRL_EXT_BIT22);
-    wr(R_TXDCTL0, rr(R_TXDCTL0) | TXDCTL_BIT22);
-    wr(R_TXDCTL1, rr(R_TXDCTL1) | TXDCTL_BIT22);
-    wr(R_TARC0, rr(R_TARC0) | (1u << 23) | (1u << 24) | (1u << 26) | (1u << 27));
-    uint32_t tarc1 = rr(R_TARC1) | (1u << 24) | (1u << 26) | (1u << 30);
-    wr(R_TARC1, tarc1 & ~(1u << 28));   /* TCTL.MULR is set */
-    /* IPv6 extension header parsing and NFS filtering can hang the receive unit (errata) */
-    wr(R_RFCTL, rr(R_RFCTL) | RFCTL_NFSW_DIS | RFCTL_NFSR_DIS | RFCTL_IPV6_EX_DIS | RFCTL_NEW_IPV6_EXT_DIS);
-    /* packet buffer ECC */
-    wr(R_PBECCSTS, rr(R_PBECCSTS) | PBECCSTS_ECC_EN);
-    wr(R_CTRL, rr(R_CTRL) | CTRL_MEHE);
-    if (hw.mac == kMacSPT) {   /* Sunrise Point transmit hang: allow two outstanding requests, not three */
-        wr(R_IOSFPC, rr(R_IOSFPC) | IOSFPC_SPT_HANG_FIX);
-        wr(R_TARC0, (rr(R_TARC0) & ~TARC0_CB_MULTIQ_MASK) | TARC0_CB_MULTIQ_2REQ);
-        wr(R_FEXTNVM11, rr(R_FEXTNVM11) | FEXTNVM11_DIS_MULR_FIX);
-    }
-    /* longest Kumeran in-band timeouts */
-    kmrnWrite(KUM_TIMEOUTS, 0xFFFF);
-    kmrnWrite(KUM_INBAND_PARAM, kmrnRead(KUM_INBAND_PARAM) | 0x3F);
-}
-
-/* LPLU and "gigabit disable" are set by firmware for sleep states: clear them so we negotiate full speed */
-void AnathemaGbE::clearLowPower() {
-    wr(R_PHY_CTRL, rr(R_PHY_CTRL) &
-       ~(PHY_CTRL_D0A_LPLU | PHY_CTRL_NOND0A_LPLU | PHY_CTRL_NOND0A_GBE_DIS | PHY_CTRL_GBE_DIS));
-    uint16_t v;
-    if (!hw.acquireSwflag()) return;
-    if (hw.phyRead(HV_OEM_BITS, &v)) {
-        v &= ~(HV_OEM_LPLU | HV_OEM_GBE_DIS);
-        if (rr(R_FWSM) & FWSM_RSPCIPHY) v |= HV_OEM_RESTART_AN;   /* only when the ME is not blocking PHY resets */
-        hw.phyWrite(HV_OEM_BITS, v);
-        IOSleep(10);
-    }
-    hw.releaseSwflag();
-}
-
-/* K1 is the Kumeran link's power saving state. On Lynx Point it drops packets at gigabit, so keep it off there.
- * The new setting is latched by briefly forcing the MAC speed. Caller holds SWFLAG. */
-void AnathemaGbE::setK1(bool on) {
-    uint16_t v = kmrnRead(KUM_K1_CONFIG);
-    kmrnWrite(KUM_K1_CONFIG, on ? (v | KUM_K1_ENABLE) : (v & ~KUM_K1_ENABLE));
-    IODelay(20);
-    uint32_t ctrl = rr(R_CTRL), ext = rr(R_CTRL_EXT);
-    wr(R_CTRL, (ctrl & ~CTRL_SPD_MASK) | CTRL_FRCSPD);
-    wr(R_CTRL_EXT, ext | CTRL_EXT_SPD_BYPS);
-    flush();
-    IODelay(20);
-    wr(R_CTRL, ctrl);
-    wr(R_CTRL_EXT, ext);
-    flush();
-    IODelay(20);
+/* Sunrise Point and later: empty the descriptor rings before a MAC reset, or the MAC can hang (OpenBSD em(4)'s
+ * em_flush_desc_rings, ported in pch_em.h). The data of the dummy descriptor is the ring itself. */
+void AnathemaGbE::flushDescRings() {
+    if (hw.mac != kMacSPT && hw.mac != kMacCNP) return;
+    if (!tx) return;
+    IOPCIDevice *dev = pci;
+    pchFlushDescRings(hw, [dev]() { return dev->configRead16(PCICFG_DESC_RING_STATUS); }, tx, txTail, kNumTx,
+                      txRing.pa);
 }
 
 void AnathemaGbE::writeFilters() {
@@ -330,14 +186,10 @@ void AnathemaGbE::initRings() {
 }
 
 void AnathemaGbE::startHardware() {
+    flushDescRings();
     hw.resetMac();
     if (hw.mac != kMac82540) wr(R_CTRL_EXT, rr(R_CTRL_EXT) | CTRL_EXT_DRV_LOAD);
-    if (hw.isPch()) {
-        exitUlp();
-        makePhyAccessible();
-        configurePch();
-        clearLowPower();
-    }
+    if (hw.isPch()) hw.startPch();
     hw.writeRar0(macAddr.bytes);
     for (uint32_t r = R_CRCERRS; r < R_STATS_END; r += 4) (void)rr(r);   /* clear on read */
 
@@ -354,6 +206,7 @@ void AnathemaGbE::startHardware() {
 void AnathemaGbE::stopHardware() {
     enabled = false;
     hw.disableInterrupts();
+    flushDescRings();
     hw.resetMac();
     if (hw.mac != kMac82540) wr(R_CTRL_EXT, rr(R_CTRL_EXT) & ~CTRL_EXT_DRV_LOAD);
     linkUp = false;
@@ -378,7 +231,7 @@ void AnathemaGbE::checkLink() {
         return;
     }
     if (hw.isPch() && hw.acquireSwflag()) {
-        setK1(!(hw.mac == kMacLPT && speed == 1000));
+        hw.setK1(!(hw.mac == kMacLPT && speed == 1000));
         hw.releaseSwflag();
     }
     const IONetworkMedium *m = speed == 1000 ? medium1000 :
@@ -530,6 +383,15 @@ bool AnathemaGbE::start(IOService *provider) {
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
     hw.regs = (volatile uint8_t *)map->getVirtualAddress();
+    hw.devId = dev;
+    if (hw.mac == kMacSPT || hw.mac == kMacCNP) {   /* GbE flash registers inside BAR0 */
+        hw.nvm.base = hw.regs + E1000_SPT_FLASH_OFFSET;
+        hw.nvm.spt = true;
+    } else if (hw.mac == kMacLPT) {                  /* ... or in BAR1 of their own */
+        flashMap = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1);
+        if (flashMap) hw.nvm.base = (volatile uint8_t *)flashMap->getVirtualAddress();
+        else LOG("cannot map BAR1 (GbE flash registers)");
+    }
 
     mtaRegs = hw.isPch() ? 32 : 128;
     advertise = ANAR_10HD | ANAR_10FD | ANAR_100HD | ANAR_100FD;
@@ -619,6 +481,7 @@ void AnathemaGbE::free() {
     freeDma(txBuf);
     freeDma(rxBuf);
     OSSafeReleaseNULL(media);
+    OSSafeReleaseNULL(flashMap);
     OSSafeReleaseNULL(map);
     OSSafeReleaseNULL(workLoop);
     OSSafeReleaseNULL(pci);

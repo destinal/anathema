@@ -45,15 +45,16 @@ static void IOSleep(unsigned ms) {
 
 static uint32_t pci(unsigned offset) {
     uint32_t val;
-    asm volatile("outl %0,%1" :: "a"(0x80002000u | offset), "d"((uint16_t)0xcf8)); // 00:04.0
+    asm volatile("outl %0,%1" :: "a"(0x80002000u | (offset & ~3u)), "d"((uint16_t)0xcf8)); // 00:04.0
     asm volatile("inl %1,%0" : "=a"(val) : "d"((uint16_t)0xcfc));
-    return val;
+    return val >> ((offset & 3) * 8);
 }
 
 alignas(4096) static TxDesc tx[kNumTx];
 alignas(4096) static RxDesc rx[kNumRx];
 alignas(4096) static uint8_t buffers[kNumRx][kBufSize];
 static uint32_t mta[128];
+alignas(16) static uint8_t junk[512];
 static const uint8_t mac[] = {0x52, 0x54, 0, 0x12, 0x34, 0x56};
 static uint8_t request[60] = {
     255,255,255,255,255,255, 0x52,0x54,0,0x12,0x34,0x56, 8,6,
@@ -65,13 +66,29 @@ static bool intx() { return (pci(4) & (1u << 19)) != 0; } // PCI Status.Interrup
 
 extern "C" void test() {
     uint32_t id = pci(0);
-    CHECK(id == 0x100e8086 || id == 0x10d38086);
+    Mac kind;
+    const char *name;
+    switch (id) {
+    case 0x100e8086: kind = kMac82540; name = "82540EM"; break;
+    case 0x10d38086: kind = kMac82574; name = "82574L"; break;
+    case 0x153a8086: kind = kMacLPT; name = "I217-LM"; break;
+    case 0x156f8086: kind = kMacSPT; name = "I219-LM SPT"; break;
+    case 0x15bb8086: kind = kMacCNP; name = "I219-LM CNP"; break;
+    default: finish("FAIL unknown NIC", 1);
+    }
     uint32_t base = pci(0x10) & ~15u;
     CHECK(base && base != 0xfffffff0u);
     pci(4);
     asm volatile("outw %0,%1" :: "a"((uint16_t)6), "d"((uint16_t)0xcfc)); // memory + bus master
-    GbeHardware hw{(volatile uint8_t *)base, id == 0x100e8086 ? kMac82540 : kMac82574};
-    print(hw.mac == kMac82540 ? "82540EM" : "82574L");
+    GbeHardware hw{(volatile uint8_t *)base, kind, (uint16_t)(id >> 16), {}};
+    print(name);
+    if (kind == kMacSPT || kind == kMacCNP) {
+        hw.nvm.base = hw.regs + E1000_SPT_FLASH_OFFSET;
+        hw.nvm.spt = true;
+    } else if (kind == kMacLPT) {
+        hw.nvm.base = (volatile uint8_t *)(uintptr_t)(pci(0x14) & ~15u); // BAR1: GbE flash registers
+        CHECK(hw.nvm.base);
+    }
     hw.resetMac();
     uint8_t addr[6];
     CHECK(hw.readMac(addr));
@@ -80,7 +97,22 @@ extern "C" void test() {
     CHECK(hw.readMac(addr));
     for (unsigned i = 0; i < 6; ++i) CHECK(addr[i] == mac[i]);
     hw.writeRar0(addr);
-    print("MAC and EEPROM OK");
+    print(hw.isPch() ? "MAC from the GbE flash region OK" : "MAC and EEPROM OK");
+
+    const uint32_t mtaRegs = hw.isPch() ? 32 : 128;
+    if (hw.isPch()) {
+        hw.startPch();
+        uint32_t phy = 0;
+        CHECK(hw.phyId(&phy) && (phy & 0xFFFFFFF0u) == 0x015400A0u);
+        CHECK(!(hw.rr(R_CTRL_EXT) & CTRL_EXT_FORCE_SMBUS));
+        CHECK(!(hw.rr(R_FWSM) & FWSM_ULP_CFG_DONE));
+        uint16_t v = 0;
+        CHECK(hw.acquireSwflag());
+        CHECK(hw.phyRead(I218_ULP_CONFIG1, &v) && !(v & (ULP_STICKY | ULP_RESET_TO_SMBUS)));
+        CHECK(hw.phyRead(HV_SMB_CTRL, &v) && !(v & HV_SMB_FORCE));
+        hw.releaseSwflag();
+        print("PCH: ULP exit, PHY on MDIO, interconnect on PCIe OK");
+    }
 
     hw.wr(R_ICS, INT_LSC);
     CHECK(!intx());
@@ -96,7 +128,7 @@ extern "C" void test() {
 
     for (unsigned i = 0; i < kNumRx; ++i) rx[i].addr = (uintptr_t)buffers[i];
     hw.programRings((uintptr_t)tx, (uintptr_t)rx);
-    hw.writeFilters(mta, 128, false, false, true);
+    hw.writeFilters(mta, mtaRegs, false, false, true);
     hw.wr(R_RDT, kNumRx - 1);
     hw.setupLink(ANAR_10HD | ANAR_10FD | ANAR_100HD | ANAR_100FD, GTCR_1000FD);
     CHECK(hw.poll(R_STATUS, STATUS_LU, STATUS_LU, 3000));
@@ -125,5 +157,17 @@ extern "C" void test() {
         hw.wr(R_RDT, r);
     }
     hw.disableInterrupts();
+    if (kind == kMacSPT || kind == kMacCNP) {
+        auto hang = [] { return (uint16_t)pci(PCICFG_DESC_RING_STATUS); };
+        if (hang() & FLUSH_DESC_REQUIRED) {   // only with the model's x-flush-required test aid
+            pchFlushDescRings(hw, hang, tx, tail, kNumTx, (uintptr_t)junk);
+            // the flush descriptor has no RS bit, so no write-back: the head moving past it shows it was taken
+            for (unsigned i = 0; i < 100 && hw.rr(R_TDH) != tail; ++i) IOSleep(1);
+            CHECK(hw.rr(R_TDH) == tail);
+            CHECK(!(hang() & FLUSH_DESC_REQUIRED));
+            print("descriptor ring flush OK");
+        }
+    }
+    hw.resetMac();
     finish("PASS 260 ARP replies, TX/RX wrapped", 0x10);
 }

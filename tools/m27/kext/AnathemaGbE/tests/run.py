@@ -34,7 +34,9 @@ def build(directory):
 
 
 def run(elf, nic, model):
-    if sys.platform.startswith("linux") and subprocess.run(["pgrep", "-f", "^qemu-system"]).returncode != 1:
+    # the Debian test box has one QEMU slot; GBE_TEST_SHARED_HOST=1 on a host where VMs may run side by side
+    if (sys.platform.startswith("linux") and not os.getenv("GBE_TEST_SHARED_HOST")
+            and subprocess.run(["pgrep", "-f", "^qemu-system"]).returncode != 1):
         raise SystemExit("QEMU slot unavailable")
     result = subprocess.run([
         os.getenv("QEMU", "qemu-system-x86_64"), "-machine", "pc,accel=tcg", "-nodefaults",
@@ -59,3 +61,13 @@ if __name__ == "__main__":
             raise SystemExit("missing Multiboot header in first 8 KiB")
         run(guest, "e1000", "82540EM")
         run(guest, "e1000e", "82574L")
+        # the PCH LAN, on Anthem's QEMU (hw/net/i219.c); stock QEMU has no model of it
+        devices = subprocess.run([os.getenv("QEMU", "qemu-system-x86_64"), "-device", "help"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+        if '"i219"' in devices:
+            run(guest, "i219,x-flush-required=on", "I219-LM CNP")
+            run(guest, "i219,me=off,ulp=on", "I219-LM CNP")
+            run(guest, "i219,ulp=on", "I219-LM CNP")
+            run(guest, "i219,device-id=0x156f,x-flush-required=on", "I219-LM SPT")
+            run(guest, "i219,device-id=0x153a", "I217-LM")
+            run(guest, "i219,device-id=0x153a,me=off", "I217-LM")

@@ -182,6 +182,7 @@
 #define TXDCTL_GRAN        (1u << 24)
 #define TXDCTL_BIT22       (1u << 22)   /* datasheet: must be 1 */
 #define TXDCTL_COUNT_DESC  (1u << 22)
+#define RXDCTL_THRESH_UNIT_DESC (1u << 24)
 
 /* RXCSUM */
 #define RXCSUM_IPOFL       (1u << 8)
@@ -214,7 +215,7 @@
 
 /* FEXTNVM3 / 4 / 6 / 7 / 11 */
 #define FEXTNVM3_PHY_CFG_CNT_MASK  (3u << 26)
-#define FEXTNVM3_PHY_CFG_CNT_50MS  (1u << 26)
+#define FEXTNVM3_PHY_CFG_CNT_50MS  (2u << 26)   /* 0x08000000; 1u << 26 is the 20 ms setting */
 #define FEXTNVM4_BEACON_MASK   0x7u
 #define FEXTNVM4_BEACON_8US    0x7u
 #define FEXTNVM6_REQ_PLL_CLK   (1u << 8)
@@ -263,7 +264,7 @@
 #define HV_PHY_ADDR     2         /* pages below 768 */
 #define HV_PHY_ADDR_HI  1         /* pages 768 and up */
 #define HV_PAGE_BASE_HI 768
-#define HV_OEM_BITS     PHY_REG(0, 25)
+#define HV_OEM_BITS     PHY_REG(768, 25)   /* port control page: PHY address 1, not the copper registers at 2 */
 #define HV_OEM_LPLU     0x0004    /* low power link up: negotiate the slowest speed */
 #define HV_OEM_GBE_DIS  0x0040
 #define HV_OEM_RESTART_AN 0x0400

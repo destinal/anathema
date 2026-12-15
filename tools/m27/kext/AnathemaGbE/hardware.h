@@ -2,6 +2,7 @@
  * The includer provides IODelay, IOSleep and LOG. */
 #pragma once
 #include "regs.h"
+#include "pch_em.h"
 
 enum { kNumTx = 256, kNumRx = 256, kBufSize = 2048, kRingBytes = 4096, kMaxFrame = 1522, kMaxMulticast = 64 };
 
@@ -10,6 +11,8 @@ enum Mac { kMac82540, kMac82574, kMacLPT, kMacSPT, kMacCNP };
 struct GbeHardware {
     volatile uint8_t *regs;
     Mac mac;
+    uint16_t devId;     /* PCI device ID, for the PCH parts without ULP */
+    PchFlash nvm;       /* PCH: the GbE flash region's registers (nvm.base NULL: not mapped) */
 
     bool isPch() const { return mac != kMac82540 && mac != kMac82574; }
     uint32_t rr(uint32_t r) const { return *(volatile uint32_t *)(regs + r); }
@@ -69,7 +72,7 @@ struct GbeHardware {
         if (isPch()) {
             addr = page >= HV_PAGE_BASE_HI ? HV_PHY_ADDR_HI : HV_PHY_ADDR;
             if (page == HV_PAGE_BASE_HI) page = 0;
-            if (off > 0xF && !mdicWrite(HV_PHY_ADDR_HI, HV_PAGE_SELECT, (uint16_t)(page << HV_PAGE_SHIFT))) return false;
+            if (off > 0xF && !mdicWrite(addr, HV_PAGE_SELECT, (uint16_t)(page << HV_PAGE_SHIFT))) return false;
         }
         return mdicRead(addr, off, val);
     }
@@ -79,7 +82,7 @@ struct GbeHardware {
         if (isPch()) {
             addr = page >= HV_PAGE_BASE_HI ? HV_PHY_ADDR_HI : HV_PHY_ADDR;
             if (page == HV_PAGE_BASE_HI) page = 0;
-            if (off > 0xF && !mdicWrite(HV_PHY_ADDR_HI, HV_PAGE_SELECT, (uint16_t)(page << HV_PAGE_SHIFT))) return false;
+            if (off > 0xF && !mdicWrite(addr, HV_PAGE_SELECT, (uint16_t)(page << HV_PAGE_SHIFT))) return false;
         }
         return mdicWrite(addr, off, val);
     }
@@ -126,8 +129,32 @@ struct GbeHardware {
         if (mac != kMac82540) releaseSwflag();
     }
 
+    /* PCH: the permanent address is words 0-2 of the GbE region in the platform flash, valid when words 0-0x3F
+     * sum to 0xBABA. Takes SWFLAG: the management engine reads the same flash. */
+    bool readNvmMac(uint8_t *out) {
+        if (!nvm.base) return false;
+        uint16_t w[EEPROM_CHECKSUM_REG + 1];
+        if (!acquireSwflag()) return false;
+        nvm.init(rr(E1000_STRAP));
+        bool ok = nvm.readWords(0, EEPROM_CHECKSUM_REG + 1, w);
+        releaseSwflag();
+        if (!ok) { LOG("cannot read the GbE flash region"); return false; }
+        uint16_t sum = 0;
+        for (uint32_t i = 0; i <= EEPROM_CHECKSUM_REG; i++) sum = (uint16_t)(sum + w[i]);
+        if (sum != EEPROM_SUM) { LOG("GbE flash region checksum 0x%04x, not 0xBABA", sum); return false; }
+        uint8_t a[6] = {(uint8_t)w[0], (uint8_t)(w[0] >> 8), (uint8_t)w[1], (uint8_t)(w[1] >> 8),
+                        (uint8_t)w[2], (uint8_t)(w[2] >> 8)};
+        if ((a[0] & 1) || !(a[0] | a[1] | a[2] | a[3] | a[4] | a[5])) return false;
+        for (unsigned i = 0; i < 6; i++) out[i] = a[i];
+        return true;
+    }
+
     /* the hardware loads receive address 0 from the NVM at reset */
     bool readMac(uint8_t *out) {
+        if (isPch()) {
+            if (readNvmMac(out)) return true;
+            LOG("no MAC address in the GbE flash region, using receive address 0");
+        }
         uint32_t lo = rr(R_RAL0), hi = rr(R_RAH0);
         uint8_t a[6] = {(uint8_t)lo, (uint8_t)(lo >> 8), (uint8_t)(lo >> 16), (uint8_t)(lo >> 24),
                         (uint8_t)hi, (uint8_t)(hi >> 8)};
@@ -147,6 +174,169 @@ struct GbeHardware {
         if (!valid) return false;
         for (unsigned i = 0; i < 6; i++) out[i] = a[i];
         return true;
+    }
+
+    /* ---- PCH (I217/I218/I219) */
+
+    bool phyId(uint32_t *id) {
+        uint16_t a = 0, b = 0;
+        if (!phyRead(MII_PHYID1, &a) || !phyRead(MII_PHYID2, &b) || a == 0 || a == 0xFFFF) return false;
+        *id = ((uint32_t)a << 16) | b;
+        return true;
+    }
+
+    void kmrnWrite(uint32_t off, uint16_t val) {
+        wr(R_KUMCTRLSTA, (off << KUM_OFFSET_SHIFT) | val);
+        flush();
+        IODelay(2);
+    }
+
+    uint16_t kmrnRead(uint32_t off) {
+        wr(R_KUMCTRLSTA, (off << KUM_OFFSET_SHIFT) | KUM_REN);
+        flush();
+        IODelay(2);
+        return (uint16_t)rr(R_KUMCTRLSTA);
+    }
+
+    /* power cycle the PCH PHY through the LANPHYPC pin */
+    void toggleLanPhyPc() {
+        uint32_t v = rr(R_FEXTNVM3);
+        wr(R_FEXTNVM3, (v & ~FEXTNVM3_PHY_CFG_CNT_MASK) | FEXTNVM3_PHY_CFG_CNT_50MS);
+        uint32_t ctrl = rr(R_CTRL);
+        wr(R_CTRL, (ctrl | CTRL_LANPHYPC_OVR) & ~CTRL_LANPHYPC_VAL);
+        flush();
+        IODelay(10);
+        wr(R_CTRL, ctrl & ~CTRL_LANPHYPC_OVR);
+        flush();
+        if (!poll(R_CTRL_EXT, CTRL_EXT_LPCD, CTRL_EXT_LPCD, 100)) LOG("PHY power cycle did not report done");
+        IOSleep(30);
+    }
+
+    /* put the PHY <-> MAC link back on PCIe (it falls back to SMBus when the link is powered down). Caller holds SWFLAG.
+     * The PHY only answers when the MAC uses the same mode: try PCIe first (a PHY that was just power cycled is there),
+     * then SMBus, as em(4)'s em_disable_ulp_lpt_lp does. Forcing the MAC to SMBus first left a PCIe-mode PHY
+     * unreachable for this step. */
+    void unforceSmbus() {
+        uint16_t v;
+        bool ok = phyRead(HV_SMB_CTRL, &v);
+        if (!ok) {
+            wr(R_CTRL_EXT, rr(R_CTRL_EXT) | CTRL_EXT_FORCE_SMBUS);   /* reach the PHY over SMBus */
+            flush();
+            IOSleep(50);
+            ok = phyRead(HV_SMB_CTRL, &v);
+        }
+        if (ok) phyWrite(HV_SMB_CTRL, v & ~HV_SMB_FORCE);
+        else LOG("PHY does not answer on PCIe or SMBus");
+        wr(R_CTRL_EXT, rr(R_CTRL_EXT) & ~CTRL_EXT_FORCE_SMBUS);
+        flush();
+    }
+
+    /* Lynx Point LP and newer put an idle PHY into Ultra Low Power, where it ignores MDIO. I217-LM/V and I218-LM/V
+     * (0x153a, 0x153b, 0x155a, 0x1559) have no ULP. With a management engine, ask it to wake the PHY; otherwise do it. */
+    void exitUlp() {
+        if (devId == 0x153a || devId == 0x153b || devId == 0x155a || devId == 0x1559) return;
+
+        if (rr(R_FWSM) & FWSM_FW_VALID) {
+            wr(R_H2ME, (rr(R_H2ME) & ~H2ME_ULP) | H2ME_ENFORCE);
+            if (!poll(R_FWSM, FWSM_ULP_CFG_DONE, 0, 300)) LOG("ME did not leave ULP");
+            wr(R_H2ME, rr(R_H2ME) & ~H2ME_ENFORCE);
+            return;
+        }
+        if (!acquireSwflag()) return;
+        toggleLanPhyPc();
+        unforceSmbus();
+        uint16_t v;
+        if (phyRead(HV_PM_CTRL, &v)) phyWrite(HV_PM_CTRL, v | HV_PM_CTRL_K1_ENABLE);
+        if (phyRead(I218_ULP_CONFIG1, &v)) {
+            v &= ~(ULP_IND | ULP_STICKY | ULP_RESET_TO_SMBUS | ULP_WOL_HOST | ULP_INBAND_EXIT | ULP_EN_ULP_LANPHYPC |
+                   ULP_DIS_CLR_STICKY | ULP_DIS_SMB_PERST);
+            phyWrite(I218_ULP_CONFIG1, v);
+            phyWrite(I218_ULP_CONFIG1, v | ULP_START);   /* commit */
+        }
+        wr(R_FEXTNVM7, rr(R_FEXTNVM7) & ~FEXTNVM7_DIS_SMB_PERST);
+        releaseSwflag();
+    }
+
+    /* the firmware normally leaves the PHY reachable; recover if it did not */
+    bool makePhyAccessible() {
+        uint32_t id = 0;
+        if (!acquireSwflag()) return false;
+        bool ok = phyId(&id);
+        if (!ok && !(rr(R_FWSM) & FWSM_FW_VALID)) {   /* with an ME present, power cycling the PHY is the ME's job */
+            toggleLanPhyPc();
+            ok = phyId(&id);
+        }
+        if (!ok) {
+            unforceSmbus();
+            ok = phyId(&id);
+        }
+        releaseSwflag();
+        if (!ok) LOG("PHY does not answer on MDIO (FWSM 0x%08x CTRL_EXT 0x%08x)", rr(R_FWSM), rr(R_CTRL_EXT));
+        return ok;
+    }
+
+    void configurePch() {
+        wr(R_CTRL_EXT, rr(R_CTRL_EXT) | CTRL_EXT_BIT22);
+        wr(R_TXDCTL0, rr(R_TXDCTL0) | TXDCTL_BIT22);
+        wr(R_TXDCTL1, rr(R_TXDCTL1) | TXDCTL_BIT22);
+        wr(R_TARC0, rr(R_TARC0) | (1u << 23) | (1u << 24) | (1u << 26) | (1u << 27));
+        uint32_t tarc1 = rr(R_TARC1) | (1u << 24) | (1u << 26) | (1u << 30);
+        wr(R_TARC1, tarc1 & ~(1u << 28));   /* TCTL.MULR is set */
+        /* IPv6 extension header parsing and NFS filtering can hang the receive unit (errata) */
+        wr(R_RFCTL, rr(R_RFCTL) | RFCTL_NFSW_DIS | RFCTL_NFSR_DIS | RFCTL_IPV6_EX_DIS | RFCTL_NEW_IPV6_EXT_DIS);
+        /* packet buffer ECC */
+        wr(R_PBECCSTS, rr(R_PBECCSTS) | PBECCSTS_ECC_EN);
+        wr(R_CTRL, rr(R_CTRL) | CTRL_MEHE);
+        if (mac == kMacSPT) {   /* Sunrise Point transmit hang: allow two outstanding requests, not three */
+            wr(R_IOSFPC, rr(R_IOSFPC) | IOSFPC_SPT_HANG_FIX);
+            wr(R_TARC0, (rr(R_TARC0) & ~TARC0_CB_MULTIQ_MASK) | TARC0_CB_MULTIQ_2REQ);
+            wr(R_FEXTNVM11, rr(R_FEXTNVM11) | FEXTNVM11_DIS_MULR_FIX);
+        }
+        /* longest Kumeran in-band timeouts */
+        kmrnWrite(KUM_TIMEOUTS, 0xFFFF);
+        kmrnWrite(KUM_INBAND_PARAM, kmrnRead(KUM_INBAND_PARAM) | 0x3F);
+    }
+
+    /* LPLU and "gigabit disable" are set by firmware for sleep states: clear them so we negotiate full speed */
+    void clearLowPower() {
+        wr(R_PHY_CTRL, rr(R_PHY_CTRL) &
+           ~(PHY_CTRL_D0A_LPLU | PHY_CTRL_NOND0A_LPLU | PHY_CTRL_NOND0A_GBE_DIS | PHY_CTRL_GBE_DIS));
+        uint16_t v;
+        if (!acquireSwflag()) return;
+        if (phyRead(HV_OEM_BITS, &v)) {
+            v &= ~(HV_OEM_LPLU | HV_OEM_GBE_DIS);
+            if (rr(R_FWSM) & FWSM_RSPCIPHY) v |= HV_OEM_RESTART_AN;   /* only when the ME is not blocking PHY resets */
+            phyWrite(HV_OEM_BITS, v);
+            IOSleep(10);
+        } else {
+            LOG("cannot read the PHY's OEM bits");
+        }
+        releaseSwflag();
+    }
+
+    /* K1 is the Kumeran link's power saving state. On Lynx Point it drops packets at gigabit, so keep it off there.
+     * The new setting is latched by briefly forcing the MAC speed. Caller holds SWFLAG. */
+    void setK1(bool on) {
+        uint16_t v = kmrnRead(KUM_K1_CONFIG);
+        kmrnWrite(KUM_K1_CONFIG, on ? (v | KUM_K1_ENABLE) : (v & ~KUM_K1_ENABLE));
+        IODelay(20);
+        uint32_t ctrl = rr(R_CTRL), ext = rr(R_CTRL_EXT);
+        wr(R_CTRL, (ctrl & ~CTRL_SPD_MASK) | CTRL_FRCSPD);
+        wr(R_CTRL_EXT, ext | CTRL_EXT_SPD_BYPS);
+        flush();
+        IODelay(20);
+        wr(R_CTRL, ctrl);
+        wr(R_CTRL_EXT, ext);
+        flush();
+        IODelay(20);
+    }
+
+    /* the PCH bring-up after a MAC reset */
+    void startPch() {
+        exitUlp();
+        makePhyAccessible();
+        configurePch();
+        clearLowPower();
     }
 
     void writeRar0(const uint8_t *a) {
