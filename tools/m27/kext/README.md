@@ -45,6 +45,12 @@ USB2 port never exist. Apple's driver ignores USBMap-style `ports` dictionaries 
 
 Build: `build.sh`. The 27.3 stick build (`r273/pipeline/70-stick.sh`) builds it into the collection.
 
+# AnathemaIX: Intel X540/X550 10 gigabit Ethernet
+
+A port of OpenBSD's ix(4): one queue pair, MSI-X (a queue vector and a link vector), checksum offload,
+10G/5G/2.5G/1G/100M media. Built by the 27.3 stick with `M27_NET_IX=1` (with `M27_NET=1`); tested on QEMU's emulated
+X550-T and X540-T2 only. See `AnathemaIX/README.md`.
+
 ## Building on Linux
 
 Every `build.sh` here also runs on Linux, unchanged, through `portable/build.sh DIR`: it puts stand-ins for
