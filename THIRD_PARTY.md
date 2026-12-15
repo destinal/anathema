@@ -53,6 +53,17 @@ ISC: Permission to use, copy, modify, and distribute this software for any purpo
 granted, provided that the above copyright notice and this permission notice appear in all copies. (The full text,
 with its disclaimer, is in each file.)
 
+## OpenBSD em(4) (AnathemaEM, Intel I210/I211 Ethernet)
+
+From OpenBSD src, each file with its own header and `$OpenBSD$` revision kept (see
+`tools/m27/kext/AnathemaEM/README.md`):
+
+- `tools/m27/kext/AnathemaEM/em/`: `sys/dev/pci` `if_em_hw.c`, `if_em_hw.h`, `if_em_osdep.h` (BSD-3-Clause, Intel
+  Corp), `if_em_soc.h` (ISC, Dariusz Swiderski) and a cut-down `if_em.h` (BSD-3-Clause, Intel Corp). Includes made
+  local; OS glue changes marked. `sys/dev/mii/rgephyreg.h` (BSD-4-Clause) is not carried: the RTL8211 register numbers
+  the shared code names are defined in `if_em.h`.
+- `tools/m27/kext/AnathemaEM/AnathemaEM.cpp`: ported from `sys/dev/pci/if_em.c` 1.389 (BSD-3-Clause, Intel Corp).
+
 ## Wi-Fi interface tables (AnxWiFi80211/abi)
 
 `tools/m27/kext/AnxWiFi80211/abi/` holds facts about Apple's IO80211Family, IOSkywalkFamily and corecapture kexts
