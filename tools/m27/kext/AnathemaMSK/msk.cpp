@@ -1056,6 +1056,14 @@ void
 msk_tick(struct sk_if_softc *sc_if)
 {
 	eephy_service(sc_if, MII_TICK);
+	/*
+	 * OpenBSD learns about a lost link from mii_phy_auto_timeout() and
+	 * from ifconfig polling the media (msk_ifmedia_sts); nothing polls on
+	 * macOS, so the tick does both: the pending autonegotiation is over and
+	 * the status is read.
+	 */
+	sc_if->sk_mii.mii_flags &= ~MIIF_DOINGAUTO;
+	eephy_service(sc_if, MII_POLLSTAT);
 }
 
 static void

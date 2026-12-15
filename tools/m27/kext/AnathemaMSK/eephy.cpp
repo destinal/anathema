@@ -503,8 +503,9 @@ mii_phy_auto(struct sk_if_softc *sc_if, int waitfor)
 
 	/*
 	 * Just let it finish asynchronously; the next tick looks at the
-	 * result (mii_phy_auto_timeout clears MIIF_DOINGAUTO after 500 ms).
+	 * result (msk_tick does what mii_phy_auto_timeout did after 500 ms).
 	 */
+	sc->mii_flags |= MIIF_DOINGAUTO;
 	return (EJUSTRETURN);
 }
 
