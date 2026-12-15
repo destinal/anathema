@@ -132,10 +132,12 @@ back: IONDRV says so for the firmware's framebuffer (`pmset -g log`: "System sle
 AnathemaFB says so on Intel. For tests over the network, bit 4 of `anfb` (`anfb=17`) lets AnathemaFB's Intel machines
 sleep. A headless machine, where nothing opens the display, sleeps with any card.
 
-Most laptops since about 2020 have no S3, only S0 low-power idle (Modern Standby). The loader sees that no table names
-`_S3` and tells the kernel (`/defaults/sleep-disabled`), which then refuses every system sleep; the display still goes
-off. Real S0 idle would need processor power management (deep C-states on every core), the firmware's PEP `_DSM` and
-every device in D3.
+Most laptops since about 2020 have no S3, only S0 low-power idle (Modern Standby). AnathemaACPIPlatform tells macOS
+(`IOPMSetSleepSupported`), which then goes as far as its dark state and stays there: display and sound off, the
+processors, the disk and the network on. It looks like sleep and uses nearly as much power as being awake. Real S0 idle
+would need processor power management (deep C-states on every core), the firmware's PEP `_DSM` and every device in D3.
+
+`\anathema\xnosleep` on the stick makes the kernel refuse any system sleep (`/defaults/sleep-disabled`).
 
 ## Building
 
