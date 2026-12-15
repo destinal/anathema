@@ -233,6 +233,15 @@ if [ "${M27_NET_IGC:-0}" = 1 ]; then
   log "AnathemaIGC ($KEXT_BUILD build)"; kext_build AnathemaIGC
   NET_ROOTS="$NET_ROOTS net.summyt.anathema.igc"
 fi
+# M27_NET_RE=1 (experimental, needs M27_NET=1; tested on QEMU's rtl8168 model, an RTL8168F): AnathemaRE, our port of
+# OpenBSD's re(4) for Realtek RTL8111/8168 (and the RTL8169/810x parts re(4) drives), built here with kextld. It takes
+# the place of the GPLv2 RealtekRTL8111 (70-stick.sh M27_NET_3P), which this step never adds; if a collection ever has
+# both, AnathemaRE's IOProbeScore of 10000 wins the match.
+if [ "${M27_NET_RE:-0}" = 1 ]; then
+  [ "${M27_NET:-0}" = 1 ] || die "M27_NET_RE needs M27_NET=1 (AnathemaRE sits on IONetworkingFamily)"
+  log "AnathemaRE ($KEXT_BUILD build)"; kext_build AnathemaRE
+  NET_ROOTS="$NET_ROOTS net.summyt.anathema.re"
+fi
 
 # M27_NET_URE=1 (experimental, needs M27_NET=1; tested on QEMU's usb-rtl8153 and usb-rtl8156 models only, no real
 # adapter yet): Realtek RTL8153 and RTL8156/8156B (2.5G) USB adapters through Apple's own drivers.
