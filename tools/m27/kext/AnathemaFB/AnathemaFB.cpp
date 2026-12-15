@@ -3,6 +3,7 @@
 //   anfb=1  take over (Intel: firmware mode + EDID + hardware cursor)
 //   anfb=3  also offer scaled resolutions
 //   +4      no hardware cursor
+//   +16     Intel: let the machine sleep although the display does not come back after it (for tests over the network)
 // Any probe failure (unknown chip, no running pipe, tiled plane) leaves the device to IONDRV.
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -240,12 +241,20 @@ IOReturn AnathemaFB::enableController()
 	// IOFramebuffer leaves power management to the subclass (IONDRVFramebuffer::initForPM does this): without a
 	// registered power driver the framebuffer and the AppleDisplay under it stay at power state 0, so no display
 	// comes online. It runs from enableController, as in IONDRVFramebuffer: the family's shared state does not exist before the first open. The three states are IONDRVSupport's table for a boot display: off, doze, usable and on.
-	static IOPMPowerState ps[3] = {
-		{kIOPMPowerStateVersion1, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-		{kIOPMPowerStateVersion1, 0x10, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
-		{kIOPMPowerStateVersion1, 0x8010, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+	// Its flag kIOPMPreventSystemSleep (the kernel then names us under "System sleep preventers") is for a display that
+	// does not come back after a sleep, which is Intel's here: there only bit 4 of anfb lets the machine sleep.
+	static IOPMPowerState canSleep[3] = {
+		{kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+		{kIOPMPowerStateVersion1, 0, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+		{kIOPMPowerStateVersion1, kIOPMDeviceUsable, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
 	};
-	registerPowerDriver(this, ps, 3);
+	static IOPMPowerState keepsAwake[3] = {
+		{kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+		{kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+		{kIOPMPowerStateVersion1, kIOPMDeviceUsable | kIOPMPreventSystemSleep, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+	};
+	bool restores = hw.kind == kFBBochs || hw.kind == kFBVirtio || (hw.flags & kANFBSleep);
+	registerPowerDriver(this, restores ? canSleep : keepsAwake, 3);
 	managed = true;
 	temporaryPowerClampOn();
 	changePowerStateTo(1);
