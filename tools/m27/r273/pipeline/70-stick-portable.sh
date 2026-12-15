@@ -193,6 +193,14 @@ if [ "${M27_NET:-0}" = 1 ]; then
   NET_ROOTS="com.apple.iokit.IONetworkingFamily com.apple.driver.AppleEthernetRL com.apple.driver.usb.cdc.ecm com.apple.driver.usb.ethernet.asix com.apple.driver.AppleEthernetAquantiaAqtion com.apple.iokit.AppleBCM5701Ethernet com.apple.driver.AppleVirtIO net.summyt.anathema.gbe"
   NET_OVR="--override com.apple.iokit.IONetworkingFamily=$S/ext_ovr/IONetworkingFamily.kext --undefer com.apple.driver.usb.cdc --undefer com.apple.driver.usb.cdc.ecm"
 fi
+# M27_NET_AQ=1 (needs M27_NET=1): AnathemaAQ, an Aquantia Atlantic driver (AQC100/107/108/109/111/112) ported from
+# OpenBSD's aq(4), built here with kextld. It outbids Apple's AppleEthernetAquantiaAqtion, which M27_NET roots but which
+# needs an IOMapper (VT-d) that this platform does not have (see the kext's README). Tested only on QEMU's model.
+if [ "${M27_NET_AQ:-0}" = 1 ]; then
+  [ "${M27_NET:-0}" = 1 ] || die "M27_NET_AQ needs M27_NET=1 (AnathemaAQ sits on IONetworkingFamily)"
+  log "AnathemaAQ ($KEXT_BUILD build)"; kext_build AnathemaAQ
+  NET_ROOTS="$NET_ROOTS net.summyt.anathema.aq"
+fi
 
 # M27_WIFI (experimental, needs M27_NET=1; tested only on an emulated AX200 in QEMU, no real card yet): an Intel Wi-Fi 6
 # AX200 driver, built here with kextld. Intel's firmware is embedded at build time and never committed: unless IWL_FW
