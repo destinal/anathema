@@ -488,7 +488,7 @@ fn real_main() -> Result<(), String> {
     match backend.as_str() {
         "c" => {}
         #[cfg(feature = "cranelift")]
-        "cranelift" => {
+        "cranelift" | "cranelift-stats" => {
             let o = clif::build(&m, &p, jobs, &lf, &typed)?;
             let mut why: Vec<_> = o.why.iter().collect();
             why.sort_by(|a, b| b.1.cmp(a.1));
@@ -501,6 +501,11 @@ fn real_main() -> Result<(), String> {
                 o.fallback.len(),
                 why.iter().take(12).collect::<Vec<_>>()
             );
+            if backend == "cranelift-stats" {
+                tm.mark("cranelift");
+                eprintln!("m27aot: cranelift-stats: object {} bytes", o.obj.len());
+                return Ok(());
+            }
             let f = work.join("clif.o");
             std::fs::write(&f, &o.obj).map_err(|e| e.to_string())?;
             extra_objs.push(f);

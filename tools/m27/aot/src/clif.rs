@@ -11,7 +11,7 @@
 //! back (only those written and not known to be unchanged) before each call and exit. Vector registers stay in `c`.
 
 use crate::cfg::{Program, Resolved, Unit};
-use crate::decode::{Addr, AtomOp, BarKind, Ext, ExcKind, Insn, LogOp, Mode, Sh, SP, ZR};
+use crate::decode::{Addr, AtomOp, BarKind, Ext, ExcKind, FOp, IOp, Insn, LogOp, Mode, Sh, SP, ZR};
 use crate::lift::Lifter;
 use crate::macho::Macho;
 use cranelift_codegen::control::ControlPlane;
@@ -19,7 +19,7 @@ use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types::*;
 use cranelift_codegen::ir::{
     self, AbiParam, AtomicRmwOp, Block, ExtFuncData, ExternalName, FuncRef, GlobalValue, GlobalValueData, InstBuilder,
-    MemFlagsData, Signature, Type, UserExternalName, UserFuncName, Value,
+    MemFlagsData, Signature, StackSlotData, StackSlotKind, Type, UserExternalName, UserFuncName, Value,
 };
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
@@ -59,6 +59,9 @@ const RT: &[(&str, &[Type], Option<Type>)] = &[
     ("aot_vinterp", &[I64, I32], None),
     ("aot_crypto", &[I64, I32, I32, I32, I32], None),
     ("aot_unsup", &[I64, I64, I32, I64], None),
+    // Cranelift calls these itself for fma without FMA in the target, but through an absolute address
+    ("fma", &[F64, F64, F64], Some(F64)),
+    ("fmaf", &[F32, F32, F32], Some(F32)),
 ];
 
 fn rt_index(name: &str) -> usize {
@@ -88,7 +91,10 @@ pub struct Output {
 fn isa() -> Result<OwnedTargetIsa, String> {
     let mut f = settings::builder();
     f.set("opt_level", "speed").map_err(|e| e.to_string())?;
-    f.set("is_pic", "true").map_err(|e| e.to_string())?;
+    // not PIC: Cranelift then reaches colocated symbols rip-relative instead of through the GOT
+    f.set("is_pic", "false").map_err(|e| e.to_string())?;
+    // Cranelift's x64 tail calls need a frame pointer in the function that makes them
+    f.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
     f.set("enable_verifier", if std::env::var_os("M27AOT_CL_VERIFY").is_some() { "true" } else { "false" }).map_err(|e| e.to_string())?;
     let flags = settings::Flags::new(f);
     let mut b = cranelift_codegen::isa::lookup_by_name("x86_64-apple-darwin").map_err(|e| e.to_string())?;
@@ -158,7 +164,8 @@ pub fn build(m: &Macho, p: &Program, jobs: usize) -> Result<Output, String> {
                         break;
                     }
                     let u = &p.units[k];
-                    let r = lift_fn(&mut lf, &names, u, &mut fbc, isa.frontend_config()).and_then(|f| {
+                    // a panic inside Cranelift costs one unit (it goes to C), not the run
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lift_fn(&mut lf, &names, u, &mut fbc, isa.frontend_config()).and_then(|f| {
                         ctx.clear();
                         ctx.func = f;
                         let code = ctx
@@ -169,6 +176,11 @@ pub fn build(m: &Macho, p: &Program, jobs: usize) -> Result<Output, String> {
                         let rs = code.buffer.relocs().to_vec();
                         let relocs: Vec<ModuleReloc> = rs.iter().map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, names.unit[k])).collect();
                         Ok((bytes, align, relocs))
+                    })))
+                    .unwrap_or_else(|_| {
+                        fbc = FunctionBuilderContext::new();
+                        ctx = cranelift_codegen::Context::new();
+                        Err("panic".into())
                     });
                     if verbose {
                         if let Err(e) = &r {
@@ -230,6 +242,10 @@ struct Fx<'a, 'b, 'c> {
     /// values that are exactly what c holds for that register (loaded and not changed): no store needed
     clean: HashMap<Value, u8>,
     labels: HashMap<u64, Block>,
+    /// EBB mode (default): register values cached in the current extended block, and which of them are unstored
+    ebb: bool,
+    cache: [Option<Value>; 32],
+    dirty: u32,
     /// the last flag-setting operation of the current block, for direct compares
     lazy: Option<Lazy>,
     funcs: HashMap<(u32, u32), FuncRef>,
@@ -293,6 +309,15 @@ fn lift_once(lf: &mut Lifter, n: &Names, u: &Unit, fbc: &mut FunctionBuilderCont
     let mut func = ir::Function::with_name_signature(UserFuncName::user(0, u.entries[0] as u32), unit_sig());
     let b = FunctionBuilder::new(&mut func, fbc);
     let unsup_before = (lf.unsup.clone(), lf.dead_unsup.clone());
+    // SSA variables across the whole unit when it makes no calls (leaf loops stay in registers); with calls
+    // the reloads after each call would meet in phis and spill, so registers live in c between extended blocks
+    let ebb = match std::env::var("M27AOT_CL_MODE").as_deref() {
+        Ok("ssa") => false,
+        Ok("ebb") => true,
+        _ => u.addrs.iter().any(|a| {
+            matches!(lf.p.insns[a].1, Insn::Bl { .. } | Insn::Blr { .. } | Insn::Exc { .. } | Insn::VInterp { .. } | Insn::Crypto { .. })
+        }),
+    };
     let mut fx = Fx {
         lf,
         n,
@@ -307,6 +332,11 @@ fn lift_once(lf: &mut Lifter, n: &Names, u: &Unit, fbc: &mut FunctionBuilderCont
         touched_flags: false,
         clean: HashMap::new(),
         labels: HashMap::new(),
+        // SSA variables across the whole unit when it makes no calls (leaf loops stay in registers); with calls
+        // the reloads after each call would meet in phis and spill, so registers live in c between extended blocks
+        ebb,
+        cache: [None; 32],
+        dirty: 0,
         lazy: None,
         funcs: HashMap::new(),
         img_gv: None,
@@ -355,6 +385,10 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let call = self.b.ins().call(f, args);
         self.b.inst_results(call).first().copied()
     }
+    fn fma(&mut self, a: Value, b: Value, c: Value) -> Value {
+        let f = if self.b.func.dfg.value_type(a) == F32 { "fmaf" } else { "fma" };
+        self.rt(f, &[a, b, c]).unwrap()
+    }
     fn data_addr(&mut self, id: DataId) -> Value {
         let name = self.b.func.declare_imported_user_function(UserExternalName::new(1, id.as_u32()));
         let gv = self.b.create_global_value(GlobalValueData::Symbol { name: ExternalName::user(name), offset: 0.into(), colocated: true, tls: false });
@@ -387,6 +421,16 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     fn x(&mut self, r: u8) -> Value {
         match r {
             ZR => self.iconst(I64, 0),
+            _ if self.ebb => {
+                let s = reg_slot(r) as usize;
+                if let Some(v) = self.cache[s] {
+                    return v;
+                }
+                let off = if s == 31 { OFF_SP } else { s as i32 * 8 };
+                let v = self.b.ins().load(I64, trusted(), self.c, off);
+                self.cache[s] = Some(v);
+                v
+            }
             _ => self.b.use_var(self.x[reg_slot(r) as usize]),
         }
     }
@@ -412,6 +456,11 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         }
         let s = reg_slot(r);
         self.wrote |= 1 << s;
+        if self.ebb {
+            self.cache[s as usize] = Some(v);
+            self.dirty |= 1 << s;
+            return;
+        }
         self.b.def_var(self.x[s as usize], v);
     }
     fn setw(&mut self, r: u8, v: Value) {
@@ -443,6 +492,12 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
 
     /// load every register from c (entry, after calls)
     fn reload(&mut self) {
+        self.lazy = None;
+        if self.ebb {
+            debug_assert!(self.dirty == 0);
+            self.cache = [None; 32];
+            return;
+        }
         for s in 0..32u8 {
             let off = if s == 31 { OFF_SP } else { s as i32 * 8 };
             let v = self.b.ins().load(I64, trusted(), self.c, off);
@@ -482,6 +537,16 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     }
     /// store the written registers whose value c does not already hold
     fn sync(&mut self) {
+        if self.ebb {
+            for s in 0..32u8 {
+                if self.dirty & (1 << s) != 0 {
+                    let off = if s == 31 { OFF_SP } else { s as i32 * 8 };
+                    self.b.ins().store(trusted(), self.cache[s as usize].unwrap(), self.c, off);
+                }
+            }
+            self.dirty = 0;
+            return;
+        }
         for s in 0..32u8 {
             if self.wmask & (1 << s) == 0 {
                 continue;
@@ -500,11 +565,26 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     fn label(&mut self, a: u64) -> Block {
         *self.labels.entry(a).or_insert_with(|| self.b.create_block())
     }
+    /// before a jump to a block other predecessors also reach: registers back to c (EBB mode)
+    fn edge(&mut self) {
+        if self.ebb {
+            self.sync();
+        }
+    }
+    /// a block entered from more than one place, or from nowhere: nothing cached
+    fn fresh(&mut self) {
+        if self.ebb {
+            self.dirty = 0;
+            self.cache = [None; 32];
+        }
+    }
     fn switch_to(&mut self, blk: Block) {
         if !self.terminated {
+            self.edge();
             self.b.ins().jump(blk, &[]);
         }
         self.b.switch_to_block(blk);
+        self.fresh();
         self.terminated = false;
         self.lazy = None;
     }
@@ -512,6 +592,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     fn dead(&mut self) {
         let blk = self.b.create_block();
         self.b.switch_to_block(blk);
+        self.fresh();
         self.terminated = false;
         self.lazy = None;
     }
@@ -527,6 +608,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     /// a jump (not a call) to t
     fn jump_to(&mut self, t: u64, pc: u64) {
         if self.lf.p.unit_of.get(&t) == Some(&self.u.id) {
+            self.edge();
             let blk = self.label(t);
             self.b.ins().jump(blk, &[]);
             self.terminated = true;
@@ -548,6 +630,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     }
     /// conditional jump to t, else go on
     fn branch_if(&mut self, cond: Value, t: u64, pc: u64) {
+        self.edge();
         let next = self.b.create_block();
         if self.lf.p.unit_of.get(&t) == Some(&self.u.id) {
             let blk = self.label(t);
@@ -555,11 +638,15 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         } else {
             let away = self.b.create_block();
             self.b.ins().brif(cond, away, &[], next, &[]);
+            let keep = self.cache;
             self.b.switch_to_block(away);
             self.jump_to(t, pc);
+            self.cache = keep;
         }
-        self.terminated = true;
-        self.switch_to(next);
+        // the fall-through block has this one as its only predecessor: what is cached stays valid
+        self.b.switch_to_block(next);
+        self.terminated = false;
+        self.lazy = None;
     }
     fn eh_check(&mut self, pc: u64) {
         let s = self.lf.p.eh.site(pc);
@@ -569,6 +656,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let next = self.b.create_block();
         self.b.ins().brif(exc, cold, &[], next, &[]);
         self.b.set_cold_block(cold);
+        let keep = self.cache;
         self.b.switch_to_block(cold);
         match s.pad {
             Some(lp) if self.lf.p.unit_of.get(&lp) == Some(&self.u.id) => {
@@ -591,6 +679,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             }
         }
         self.b.switch_to_block(next);
+        self.cache = keep;
         self.terminated = false;
         self.lazy = None;
     }
@@ -949,6 +1038,278 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let v = self.b.ins().fcmp(FloatCC::Unordered, a, b);
         self.set_flags([n, z, c, v]);
         self.lazy = None;
+    }
+
+    // ---- vector registers (they stay in c; lane operations are loads and stores of lanes)
+
+    fn lane_off(&self, r: u8, size: u8, i: u32) -> i32 {
+        self.vaddr(r) + ((i << size) as i32)
+    }
+    fn lane(&mut self, r: u8, size: u8, i: u32) -> Value {
+        let t = [I8, I16, I32, I64][size as usize];
+        let o = self.lane_off(r, size, i);
+        self.b.ins().load(t, trusted(), self.c, o)
+    }
+    fn flane(&mut self, r: u8, sz: u8, i: u32) -> Value {
+        let t = if sz == 0 { F32 } else { F64 };
+        let o = self.vaddr(r) + (i as i32) * (if sz == 0 { 4 } else { 8 });
+        self.b.ins().load(t, trusted(), self.c, o)
+    }
+    /// write lanes computed beforehand to c->v[rd], the rest of the register zero
+    fn put_lanes(&mut self, rd: u8, vals: &[Value]) {
+        let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
+        let z = self.iconst(I64, 0);
+        self.b.ins().stack_store(I64, z, ss, 0);
+        self.b.ins().stack_store(I64, z, ss, 8);
+        let mut off = 0;
+        for &v in vals {
+            let w = self.b.func.dfg.value_type(v).bytes() as i32;
+            self.b.ins().stack_store(I64, v, ss, off);
+            off += w;
+        }
+        let o = self.vaddr(rd);
+        let lo = self.b.ins().stack_load(I64, I64, ss, 0);
+        let hi = self.b.ins().stack_load(I64, I64, ss, 8);
+        self.b.ins().store(trusted(), lo, self.c, o);
+        self.b.ins().store(trusted(), hi, self.c, o + 8);
+    }
+    fn hi0(&mut self, q: bool, rd: u8) {
+        if !q {
+            let z = self.iconst(I64, 0);
+            let o = self.vaddr(rd);
+            self.b.ins().store(trusted(), z, self.c, o + 8);
+        }
+    }
+    fn vty(size: u8) -> Type {
+        [I8X16, I16X8, I32X4, I64X2][size as usize]
+    }
+    fn mask_of(&mut self, c: Value, t: Type) -> Value {
+        // a 0/1 compare result to all ones or zero in a lane of type t
+        let v = self.b.ins().uextend(t, c);
+        self.b.ins().ineg(v)
+    }
+    fn mask_of8(&mut self, c: Value, t: Type) -> Value {
+        if t == I8 {
+            self.b.ins().ineg(c)
+        } else {
+            self.mask_of(c, t)
+        }
+    }
+    fn fzero(&mut self, t: Type) -> Value {
+        if t == F32 {
+            self.b.ins().f32const(0.0)
+        } else {
+            self.b.ins().f64const(0.0)
+        }
+    }
+    /// arm64 FMAXNM / FMINNM: a NaN operand gives the other one
+    fn fmaxnm(&mut self, a: Value, b: Value, max: bool) -> Value {
+        let m = if max { self.b.ins().fmax(a, b) } else { self.b.ins().fmin(a, b) };
+        let bn = self.b.ins().fcmp(FloatCC::Unordered, b, b);
+        let r = self.b.ins().select(bn, a, m);
+        let an = self.b.ins().fcmp(FloatCC::Unordered, a, a);
+        self.b.ins().select(an, b, r)
+    }
+    /// round to nearest, ties away from zero (FRINTA, FCVTA*)
+    fn round_away(&mut self, a: Value) -> Value {
+        let t = self.b.func.dfg.value_type(a);
+        let tr = self.b.ins().trunc(a);
+        let d = self.b.ins().fsub(a, tr);
+        let d = self.b.ins().fabs(d);
+        let half = if t == F32 { self.b.ins().f32const(0.5) } else { self.b.ins().f64const(0.5) };
+        let one = if t == F32 { self.b.ins().f32const(1.0) } else { self.b.ins().f64const(1.0) };
+        let one = self.b.ins().fcopysign(one, a);
+        let up = self.b.ins().fadd(tr, one);
+        let ge = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, d, half);
+        self.b.ins().select(ge, up, tr)
+    }
+    fn vfp(&mut self, op: FOp, sz: u8, n: u8, rd: u8, rn: u8, rm: u8, idx: u8) -> R<()> {
+        let ft = if sz == 0 { F32 } else { F64 };
+        let it = if sz == 0 { I32 } else { I64 };
+        let mut out = vec![];
+        for i in 0..n as u32 {
+            let a = self.flane(rn, sz, i);
+            let b = if idx == 255 { self.flane(rm, sz, i) } else { self.flane(rm, sz, idx as u32) };
+            let int_lane = |fx: &mut Self, c: Value| fx.mask_of(c, it);
+            let v = match op {
+                FOp::Add => self.b.ins().fadd(a, b),
+                FOp::Sub => self.b.ins().fsub(a, b),
+                FOp::Mul => self.b.ins().fmul(a, b),
+                FOp::Div => self.b.ins().fdiv(a, b),
+                FOp::Mla | FOp::Mls => {
+                    let acc = self.flane(rd, sz, i);
+                    let a = if op == FOp::Mls { self.b.ins().fneg(a) } else { a };
+                    self.fma(a, b, acc)
+                }
+                FOp::Max => self.b.ins().fmax(a, b),
+                FOp::Min => self.b.ins().fmin(a, b),
+                FOp::Maxnm => self.fmaxnm(a, b, true),
+                FOp::Minnm => self.fmaxnm(a, b, false),
+                FOp::Abd => {
+                    let d = self.b.ins().fsub(a, b);
+                    self.b.ins().fabs(d)
+                }
+                FOp::Abs => self.b.ins().fabs(a),
+                FOp::Neg => self.b.ins().fneg(a),
+                FOp::FrintN | FOp::FrintX => self.b.ins().nearest(a),
+                FOp::FrintP => self.b.ins().ceil(a),
+                FOp::FrintM => self.b.ins().floor(a),
+                FOp::FrintZ => self.b.ins().trunc(a),
+                FOp::FrintA => self.round_away(a),
+                FOp::Sqrt => self.b.ins().sqrt(a),
+                FOp::Eq | FOp::Gt | FOp::Ge => {
+                    let cc = match op {
+                        FOp::Eq => FloatCC::Equal,
+                        FOp::Gt => FloatCC::GreaterThan,
+                        _ => FloatCC::GreaterThanOrEqual,
+                    };
+                    let c = self.b.ins().fcmp(cc, a, b);
+                    int_lane(self, c)
+                }
+                FOp::Eqz | FOp::Gtz | FOp::Gez | FOp::Ltz | FOp::Lez => {
+                    let z = self.fzero(ft);
+                    let cc = match op {
+                        FOp::Eqz => FloatCC::Equal,
+                        FOp::Gtz => FloatCC::GreaterThan,
+                        FOp::Gez => FloatCC::GreaterThanOrEqual,
+                        FOp::Ltz => FloatCC::LessThan,
+                        _ => FloatCC::LessThanOrEqual,
+                    };
+                    let c = self.b.ins().fcmp(cc, a, z);
+                    int_lane(self, c)
+                }
+                FOp::Cvtzs | FOp::Cvtzu => {
+                    let d = if ft == F32 { self.b.ins().fpromote(F64, a) } else { a };
+                    if op == FOp::Cvtzs {
+                        self.b.ins().fcvt_to_sint_sat(it, d)
+                    } else {
+                        self.b.ins().fcvt_to_uint_sat(it, d)
+                    }
+                }
+                FOp::Scvtf | FOp::Ucvtf => {
+                    let x = self.lane(rn, if sz == 0 { 2 } else { 3 }, i);
+                    if op == FOp::Scvtf {
+                        self.b.ins().fcvt_from_sint(ft, x)
+                    } else {
+                        self.b.ins().fcvt_from_uint(ft, x)
+                    }
+                }
+                _ => return Err("VFp estimate".into()),
+            };
+            out.push(v);
+        }
+        self.put_lanes(rd, &out);
+        Ok(())
+    }
+    fn vint(&mut self, op: IOp, size: u8, q: bool, rd: u8, rn: u8, rm: u8) -> R<()> {
+        let t = [I8, I16, I32, I64][size as usize];
+        let n = (if q { 16 } else { 8 }) >> size;
+        // the whole-vector forms Cranelift has
+        let simd = match op {
+            IOp::Add | IOp::Sub | IOp::Cmeq | IOp::Cmgt | IOp::Cmhi | IOp::Smax | IOp::Smin | IOp::Umax | IOp::Umin => size < 3 || matches!(op, IOp::Add | IOp::Sub | IOp::Cmeq | IOp::Cmgt),
+            _ => false,
+        };
+        if simd {
+            let vt = Self::vty(size);
+            let (oa, ob) = (self.vaddr(rn), self.vaddr(rm));
+            let a = self.b.ins().load(vt, trusted(), self.c, oa);
+            let b = self.b.ins().load(vt, trusted(), self.c, ob);
+            let r = match op {
+                IOp::Add => self.b.ins().iadd(a, b),
+                IOp::Sub => self.b.ins().isub(a, b),
+                IOp::Cmeq => self.b.ins().icmp(IntCC::Equal, a, b),
+                IOp::Cmgt => self.b.ins().icmp(IntCC::SignedGreaterThan, a, b),
+                IOp::Cmhi => self.b.ins().icmp(IntCC::UnsignedGreaterThan, a, b),
+                IOp::Smax => self.b.ins().smax(a, b),
+                IOp::Smin => self.b.ins().smin(a, b),
+                IOp::Umax => self.b.ins().umax(a, b),
+                _ => self.b.ins().umin(a, b),
+            };
+            let od = self.vaddr(rd);
+            self.b.ins().store(trusted(), r, self.c, od);
+            self.hi0(q, rd);
+            return Ok(());
+        }
+        let bw = 8 << size;
+        let mut out = vec![];
+        for i in 0..n as u32 {
+            let a = self.lane(rn, size, i);
+            let b = self.lane(rm, size, i);
+            let cmp = |fx: &mut Self, cc: IntCC, x: Value, y: Value| {
+                let c = fx.b.ins().icmp(cc, x, y);
+                fx.mask_of8(c, t)
+            };
+            let v = match op {
+                IOp::Cmeq => cmp(self, IntCC::Equal, a, b),
+                IOp::Cmtst => {
+                    let x = self.b.ins().band(a, b);
+                    let z = self.iconst(t, 0);
+                    cmp(self, IntCC::NotEqual, x, z)
+                }
+                IOp::Cmgt => cmp(self, IntCC::SignedGreaterThan, a, b),
+                IOp::Cmge => cmp(self, IntCC::SignedGreaterThanOrEqual, a, b),
+                IOp::Cmhi => cmp(self, IntCC::UnsignedGreaterThan, a, b),
+                IOp::Cmhs => cmp(self, IntCC::UnsignedGreaterThanOrEqual, a, b),
+                IOp::Eqz | IOp::Gtz | IOp::Gez | IOp::Ltz | IOp::Lez => {
+                    let z = self.iconst(t, 0);
+                    let cc = match op {
+                        IOp::Eqz => IntCC::Equal,
+                        IOp::Gtz => IntCC::SignedGreaterThan,
+                        IOp::Gez => IntCC::SignedGreaterThanOrEqual,
+                        IOp::Ltz => IntCC::SignedLessThan,
+                        _ => IntCC::SignedLessThanOrEqual,
+                    };
+                    cmp(self, cc, a, z)
+                }
+                IOp::Neg => self.b.ins().ineg(a),
+                IOp::Abs => self.b.ins().iabs(a),
+                IOp::Not => self.b.ins().bnot(a),
+                IOp::Mul => self.b.ins().imul(a, b),
+                IOp::Add => self.b.ins().iadd(a, b),
+                IOp::Sub => self.b.ins().isub(a, b),
+                IOp::Cnt => self.b.ins().popcnt(a),
+                IOp::Smax => self.b.ins().smax(a, b),
+                IOp::Umax => self.b.ins().umax(a, b),
+                IOp::Smin => self.b.ins().smin(a, b),
+                IOp::Umin => self.b.ins().umin(a, b),
+                IOp::Mla | IOp::Mls => {
+                    let d = self.lane(rd, size, i);
+                    let p = self.b.ins().imul(a, b);
+                    if op == IOp::Mla {
+                        self.b.ins().iadd(d, p)
+                    } else {
+                        self.b.ins().isub(d, p)
+                    }
+                }
+                IOp::Sabd | IOp::Uabd | IOp::Saba | IOp::Uaba => {
+                    let gt = self.b.ins().icmp(if matches!(op, IOp::Sabd | IOp::Saba) { IntCC::SignedGreaterThan } else { IntCC::UnsignedGreaterThan }, a, b);
+                    let d1 = self.b.ins().isub(a, b);
+                    let d2 = self.b.ins().isub(b, a);
+                    let d = self.b.ins().select(gt, d1, d2);
+                    if matches!(op, IOp::Saba | IOp::Uaba) {
+                        let acc = self.lane(rd, size, i);
+                        self.b.ins().iadd(acc, d)
+                    } else {
+                        d
+                    }
+                }
+                IOp::Uqadd | IOp::Uqsub | IOp::Sqadd | IOp::Sqsub if size < 3 => {
+                    let signed = matches!(op, IOp::Sqadd | IOp::Sqsub);
+                    let (x, y) = if signed { (self.b.ins().sextend(I64, a), self.b.ins().sextend(I64, b)) } else { (self.b.ins().uextend(I64, a), self.b.ins().uextend(I64, b)) };
+                    let r = if matches!(op, IOp::Uqadd | IOp::Sqadd) { self.b.ins().iadd(x, y) } else { self.b.ins().isub(x, y) };
+                    let (lo, hi) = if signed { (-(1i64 << (bw - 1)), (1i64 << (bw - 1)) - 1) } else { (0, (1i64 << bw) - 1) };
+                    let lo = self.iconst(I64, lo);
+                    let hi = self.iconst(I64, hi);
+                    let r = self.b.ins().smax(r, lo);
+                    let r = self.b.ins().smin(r, hi);
+                    self.b.ins().ireduce(t, r)
+                }
+                _ => return Err(format!("VInt {op:?}")),
+            };
+            out.push(v);
+        }
+        self.put_lanes(rd, &out);
+        Ok(())
     }
 
     // ---- the unit
@@ -1380,6 +1741,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 let join = self.b.create_block();
                 self.b.append_block_param(join, I8);
                 let zero = self.iconst(I8, 0);
+                let keep = self.cache;
                 self.b.ins().brif(same, try_, &[], join, &[zero.into()]);
                 self.b.switch_to_block(try_);
                 let f = guest();
@@ -1410,6 +1772,8 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 };
                 self.b.ins().jump(join, &[ok.into()]);
                 self.b.switch_to_block(join);
+                // what try_ loaded does not dominate the join
+                self.cache = keep;
                 let ok = self.b.block_params(join)[0];
                 let m1 = self.iconst(I64, -1);
                 self.b.ins().store(trusted(), m1, self.c, OFF_EXCL_ADDR);
@@ -1534,6 +1898,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                         let x = self.x(rn);
                         let base = self.img(self.lf.m.base);
                         let t = self.b.ins().isub(x, base);
+                        self.edge();
                         let mut sw = Switch::new();
                         let mut seen = HashSet::new();
                         for t in ts {
@@ -1756,6 +2121,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     9 => self.b.ins().ceil(a),
                     10 => self.b.ins().floor(a),
                     11 => self.b.ins().trunc(a),
+                    12 => self.round_away(a),
                     _ => return Err("fp1 op".into()),
                 };
                 self.vset(rd, r)
@@ -1774,7 +2140,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                         let p = self.b.ins().fmul(a, b);
                         self.b.ins().fneg(p)
                     }
-                    _ => return Err("fp2 maxnm/minnm".into()),
+                    6 => self.fmaxnm(a, b, true),
+                    7 => self.fmaxnm(a, b, false),
+                    _ => return Err("fp2 op".into()),
                 };
                 self.vset(rd, r)
             }
@@ -1787,7 +2155,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     2 => (self.b.ins().fneg(a), self.b.ins().fneg(acc)),
                     _ => (a, self.b.ins().fneg(acc)),
                 };
-                let r = self.b.ins().fma(a, b, acc);
+                let r = self.fma(a, b, acc);
                 self.vset(rd, r)
             }
             Fcmp { ftype, rn, rm, zero, .. } => {
@@ -1851,7 +2219,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     1 => self.b.ins().ceil(d),
                     2 => self.b.ins().floor(d),
                     3 => d,
-                    _ => return Err("fcvt round away".into()),
+                    _ => self.round_away(d),
                 };
                 let it = if sf { I64 } else { I32 };
                 let r = if signed { self.b.ins().fcvt_to_sint_sat(it, d) } else { self.b.ins().fcvt_to_uint_sat(it, d) };
@@ -1867,6 +2235,142 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 }
                 self.vset(rd, r)
             }
+            VLog { op, q, rd, rn, rm } => {
+                let (on, om, od) = (self.vaddr(rn), self.vaddr(rm), self.vaddr(rd));
+                let n = self.b.ins().load(I64X2, trusted(), self.c, on);
+                let m = self.b.ins().load(I64X2, trusted(), self.c, om);
+                let r = match op {
+                    0 => self.b.ins().band(n, m),
+                    1 => self.b.ins().band_not(n, m),
+                    2 => self.b.ins().bor(n, m),
+                    3 => {
+                        let nm = self.b.ins().bnot(m);
+                        self.b.ins().bor(n, nm)
+                    }
+                    4 => self.b.ins().bxor(n, m),
+                    _ => {
+                        let d = self.b.ins().load(I64X2, trusted(), self.c, od);
+                        match op {
+                            5 => self.b.ins().bitselect(d, n, m),
+                            6 => self.b.ins().bitselect(m, n, d),
+                            _ => self.b.ins().bitselect(m, d, n),
+                        }
+                    }
+                };
+                self.b.ins().store(trusted(), r, self.c, od);
+                self.hi0(q, rd);
+            }
+            VArith { sub, size, q, rd, rn, rm } => {
+                let vt = Self::vty(size);
+                let (on, om, od) = (self.vaddr(rn), self.vaddr(rm), self.vaddr(rd));
+                let n = self.b.ins().load(vt, trusted(), self.c, on);
+                let m = self.b.ins().load(vt, trusted(), self.c, om);
+                let r = if sub { self.b.ins().isub(n, m) } else { self.b.ins().iadd(n, m) };
+                self.b.ins().store(trusted(), r, self.c, od);
+                self.hi0(q, rd);
+            }
+            VDupG { q, size, rd, rn } => {
+                let t = [I8, I16, I32, I64][size as usize];
+                let x = self.x(rn);
+                let x = if t == I64 { x } else { self.b.ins().ireduce(t, x) };
+                let v = self.b.ins().splat(Self::vty(size), x);
+                let od = self.vaddr(rd);
+                self.b.ins().store(trusted(), v, self.c, od);
+                self.hi0(q, rd);
+            }
+            VDupE { q, size, idx, rd, rn } => {
+                let e = self.lane(rn, size, idx as u32);
+                let v = self.b.ins().splat(Self::vty(size), e);
+                let od = self.vaddr(rd);
+                self.b.ins().store(trusted(), v, self.c, od);
+                self.hi0(q, rd);
+            }
+            DupS { size, idx, rd, rn } => {
+                let e = self.lane(rn, size, idx as u32);
+                self.vset(rd, e)
+            }
+            InsE { size, di, si, rd, rn } => {
+                let e = self.lane(rn, size, si as u32);
+                let o = self.lane_off(rd, size, di as u32);
+                self.b.ins().store(trusted(), e, self.c, o);
+            }
+            InsG { size, idx, rd, rn } => {
+                let t = [I8, I16, I32, I64][size as usize];
+                let x = self.x(rn);
+                let x = if t == I64 { x } else { self.b.ins().ireduce(t, x) };
+                let o = self.lane_off(rd, size, idx as u32);
+                self.b.ins().store(trusted(), x, self.c, o);
+            }
+            Umov { sf, size, idx, rd, rn, signed } => {
+                let e = self.lane(rn, size, idx as u32);
+                let wt = if sf { I64 } else { I32 };
+                let r = if self.b.func.dfg.value_type(e) == wt {
+                    e
+                } else if signed {
+                    self.b.ins().sextend(wt, e)
+                } else {
+                    self.b.ins().uextend(wt, e)
+                };
+                self.setr(sf, rd, r)
+            }
+            VExt { q, imm, rd, rn, rm } => {
+                let nb = if q { 16u32 } else { 8 };
+                let mut out = vec![];
+                for i in 0..nb {
+                    let k = imm as u32 + i;
+                    let (reg, k) = if k < nb { (rn, k) } else { (rm, k - nb) };
+                    out.push(self.lane(reg, 0, k));
+                }
+                self.put_lanes(rd, &out);
+            }
+            VRev { cbytes, size, q, rd, rn } => {
+                let n = (if q { 16u32 } else { 8 }) >> size;
+                let per = (cbytes as u32) >> size;
+                let mut out = vec![];
+                for i in 0..n {
+                    let k = i % per;
+                    out.push(self.lane(rn, size, i - k + per - 1 - k));
+                }
+                self.put_lanes(rd, &out);
+            }
+            Shll { signed, hi, size, sh, rd, rn } => {
+                let n = 8u32 >> size;
+                let base = if hi { n } else { 0 };
+                let wt = [I16, I32, I64][size as usize];
+                let mut out = vec![];
+                for i in 0..n {
+                    let e = self.lane(rn, size, base + i);
+                    let w = if signed { self.b.ins().sextend(wt, e) } else { self.b.ins().uextend(wt, e) };
+                    out.push(if sh == 0 { w } else { self.b.ins().ishl_imm(w, sh as i64) });
+                }
+                self.put_lanes(rd, &out);
+            }
+            LdLane { store, size, idx, rt, rn, wb } => {
+                let a = self.x(rn);
+                let o = self.lane_off(rt, size, idx as u32);
+                let t = [I8, I16, I32, I64][size as usize];
+                if store {
+                    let e = self.b.ins().load(t, trusted(), self.c, o);
+                    self.b.ins().store(guest(), e, a, 0);
+                } else {
+                    let e = self.b.ins().load(t, guest(), a, 0);
+                    self.b.ins().store(trusted(), e, self.c, o);
+                }
+                match wb {
+                    None => {}
+                    Some(31) => {
+                        let n = self.b.ins().iadd_imm(a, 1i64 << size);
+                        self.setx(rn, n)
+                    }
+                    Some(rm) => {
+                        let m = self.x(rm);
+                        let n = self.b.ins().iadd(a, m);
+                        self.setx(rn, n)
+                    }
+                }
+            }
+            VFp { op, sz, n, rd, rn, rm, idx } => self.vfp(op, sz, n, rd, rn, rm, idx)?,
+            VInt { op, size, q, rd, rn, rm } => self.vint(op, size, q, rd, rn, rm)?,
             _ => return Err(format!("{}", kind_name(ins))),
         }
         Ok(())
