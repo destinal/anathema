@@ -247,6 +247,25 @@ case ${M27_WIFI:-} in
   *) die "M27_WIFI must be native or intel, not '$M27_WIFI'" ;;
 esac
 
+# M27_LAPTOP=1 (experimental, off by default; as in 70-stick.sh): Anathema's own laptop drivers. PS/2 keyboard and
+# touchpad (kext/AnathemaPS2), ACPI battery, AC, lid, backlight and embedded controller (kext/AnathemaPlatform) and HID
+# over I2C touchpads (kext/AnathemaI2CHID). Each stays unloaded, or finds nothing to do, without the hardware.
+LAPTOP_ROOTS=
+if [ "${M27_LAPTOP:-0}" = 1 ]; then
+  [ -n "$KEXT_BUILD" ] || die "M27_LAPTOP=1 builds its drivers from source: on Linux that needs M27_KEXT_LINUX=1 (and tools/m27/kext/fetch_kernel_headers.py)"
+  for k in AnathemaPS2 AnathemaPlatform AnathemaI2CHID; do log "$k ($KEXT_BUILD build)"; kext_build $k; done
+  LAPTOP_ROOTS="net.summyt.anathema.ps2 net.summyt.anathema.platform net.summyt.anathema.i2chid"
+fi
+
+# M27_HDA=1 (experimental, off by default; as in 70-stick.sh): onboard audio through Anathema's own HDA driver
+# (kext/AnathemaHDA). 27 ships no AppleHDA. IOAudioFamily comes from the 27.3 KDK, through gen_kext_overrides.py.
+if [ "${M27_HDA:-0}" = 1 ]; then
+  [ -n "$KEXT_BUILD" ] || die "M27_HDA=1 builds AnathemaHDA from source: on Linux that needs M27_KEXT_LINUX=1 (and tools/m27/kext/fetch_kernel_headers.py)"
+  log "AnathemaHDA ($KEXT_BUILD build)"; kext_build AnathemaHDA
+  NET_ROOTS="$NET_ROOTS net.summyt.anathema.hda"
+  NET_OVR="$NET_OVR --override com.apple.iokit.IOAudioFamily=$S/ext_ovr/IOAudioFamily.kext"
+fi
+
 # ---- 4. kext collection (+ the IONDRV timing patch)
 # M27_HEADLESS=1 (opt-in, the target needs m27-headless too, see 81-install-host.sh): a line for a daemon next to
 # the kernel console on COM1: AppleVirtIO's console (27.3 KDK; QEMU's virtio-serial-pci with a virtconsole port,
@@ -276,7 +295,7 @@ python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
   --drop-lib com.apple.driver.AppleEFINVRAM --drop-lib com.apple.driver.AppleBusPowerController \
   --codeless com.apple.driver.AppleMobileFileIntegrity --base 0xffffff8002000000 --out "$S/xkc_raw.bin" \
   $(cat "$REPO/tools/kc-roots.txt") com.apple.iokit.IOSurface com.apple.iokit.IOAcceleratorFamily2 com.apple.AppleGPUWrangler \
-  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel $USBMAP_ROOT $AMFI_ROOT $ACPI_ROOTS $NET_ROOTS $HL_ROOTS $FB_ROOTS ${M27_KC_EXTRA_ROOTS:-} >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
+  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel $USBMAP_ROOT $AMFI_ROOT $ACPI_ROOTS $NET_ROOTS $HL_ROOTS $FB_ROOTS $LAPTOP_ROOTS ${M27_KC_EXTRA_ROOTS:-} >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
 python3 -I - "$S/xkc_raw.bin" "$S/xkc.bin" <<'PY'
 import sys
 d = bytearray(open(sys.argv[1], 'rb').read())
