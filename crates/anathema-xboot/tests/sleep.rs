@@ -16,3 +16,26 @@ fn s3_is_found_in_any_aml_table_but_not_in_a_header() {
     assert!(aml_names_s3(&[&dsdt, &ssdt]));
     assert!(!aml_names_s3(&[&dsdt[..20]]));
 }
+
+#[test]
+fn firmware_memory_under_the_kernel_is_found_joined_and_laid_out() {
+    use anathema_xboot::s3::*;
+    // OVMF's, in no order: (type, start, pages). 7 is free memory, 10 ACPI NVS, 0 reserved, 6 runtime data
+    let map = [(7, 0x10_0000, 0x700), (10, 0x81_4000, 0xec), (10, 0x80_0000, 8), (7, 0x80_8000, 3), (10, 0x80_b000, 1), (0, 0x90_0000, 2), (6, 0x7ee0_0000, 16)];
+    let ranges = firmware_ranges(map.iter().copied(), 0x10_0000, 0x608_0000);
+    assert_eq!(ranges, [(0x80_0000, 0x8000), (0x80_b000, 0x1000), (0x81_4000, 0xee000)]);
+    // cut at the edges of the load area
+    assert_eq!(firmware_ranges([(10, 0, 0x200)].into_iter(), 0x10_0000, 0x18_0000), [(0x10_0000, 0x8_0000)]);
+
+    assert_eq!(block_pages(&ranges), HEAD_PAGES + 2 * (8 + 1 + 0xee));
+    let l = layout(0x7000_0000, &ranges);
+    assert_eq!(l[0], Region { pa: 0x80_0000, len: 0x8000, firmware: 0x7000_8000, kernel: 0x7001_0000 });
+    assert_eq!(l[1].firmware, 0x7001_8000);
+    assert_eq!(l[2].kernel + l[2].len, 0x7000_0000 + block_pages(&ranges) * 4096);
+
+    // filling the node in must not move anything behind it
+    let node = s3_node(0x7000_0000, &l);
+    assert_eq!(node.len(), s3_node(0, &[]).len());
+    let at = node.windows(8).position(|w| w == 0x81_4000u64.to_le_bytes()).unwrap();
+    assert_eq!(node[at + 8..at + 16], 0xee000u64.to_le_bytes());
+}

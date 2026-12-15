@@ -1701,6 +1701,12 @@ mod uefi_app {
         if force_nosleep || s3 == Some(false) {
             anathema_xboot::dt::add_sleep_disabled(&mut dt);
         }
+        // filled in once the load area is known, which depends on the size of this tree (see s3.rs)
+        let want_s3 = !force_nosleep && s3 != Some(false);
+        let s3_node_at = dt.len();
+        if want_s3 {
+            anathema_xboot::dt::add_child(&mut dt, anathema_xboot::s3::s3_node(0, &[]));
+        }
         let boot_args_pa = base;
         let dt_pa = base + 0x1000;
         let mmap_pa = align_up(dt_pa + dt.len() as u64, 0x1000);
@@ -1755,6 +1761,38 @@ mod uefi_app {
             if k_lo < ksize_end && k_hi > kaddr {
                 return fail("the kext buffer overlaps the load area");
             }
+        }
+
+        // what the firmware owns under the load area, kept for S3: saved after ExitBootServices, below
+        let mut s3_regions: Vec<anathema_xboot::s3::Region> = Vec::new();
+        let mut s3_note = String::from("s3: not offered\n");
+        if want_s3 {
+            use anathema_xboot::s3;
+            let ranges = match boot::memory_map(MemoryType::LOADER_DATA) {
+                Ok(mm) => s3::firmware_ranges(mm.entries().map(|e| (e.ty.0, e.phys_start, e.page_count)), kaddr, ksize_end),
+                Err(_) => Vec::new(),
+            };
+            let pages = s3::block_pages(&ranges) as usize;
+            s3_note = match boot::allocate_pages(AllocateType::MaxAddress(0xffff_ffff), MemoryType::RESERVED, pages) {
+                Ok(p) if p.as_ptr() as u64 >= ksize_end && ranges.len() <= s3::MAX_REGIONS => {
+                    let block = p.as_ptr() as u64;
+                    unsafe {
+                        core::ptr::write_bytes(p.as_ptr(), 0, pages * 4096);
+                        write_identity_tables_and_gdt(core::slice::from_raw_parts_mut(p.as_ptr(), 7 * 4096), block);
+                    }
+                    s3_regions = s3::layout(block, &ranges);
+                    dt.truncate(s3_node_at);
+                    dt.extend(s3::s3_node(block, &s3_regions));
+                    let mut t = alloc::format!("s3: block {:#x}, {} pages; firmware memory under the kernel:", block, pages);
+                    for r in &s3_regions {
+                        let _ = write!(t, " {:#x}+{:#x}", r.pa, r.len);
+                    }
+                    t.push_str(if s3_regions.is_empty() { " none\n" } else { "\n" });
+                    t
+                }
+                _ => alloc::format!("s3: no room for {} firmware ranges ({} pages), a wake may fail\n", ranges.len(), pages),
+            };
+            print!("{}", s3_note);
         }
 
         // identity map of the first 4 GB with 2 MB pages, plus a small GDT, both below 4 GB
@@ -1988,6 +2026,7 @@ mod uefi_app {
             }
         }
         hw.push_str(&sleep_note);
+        hw.push_str(&s3_note);
         if let Ok(mm) = boot::memory_map(MemoryType::LOADER_DATA) {
             hw.push_str(&alloc::format!("memory map entries: {}\n", mm.entries().count()));
             for e in mm.entries() {
@@ -2124,6 +2163,9 @@ mod uefi_app {
             paint_band(16, 0x0000_00ff); // blue: boot services left, cr0.wp off
         }
 
+        for r in s3_regions.iter() {
+            unsafe { core::ptr::copy_nonoverlapping(r.pa as *const u8, r.firmware as *mut u8, r.len as usize) };
+        }
         unsafe {
             for s in kern.segs.iter() {
                 let dst = s.pa as *mut u8;
