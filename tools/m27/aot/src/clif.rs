@@ -242,6 +242,10 @@ struct Fx<'a, 'b, 'c> {
     /// values that are exactly what c holds for that register (loaded and not changed): no store needed
     clean: HashMap<Value, u8>,
     labels: HashMap<u64, Block>,
+    /// one shared block per unwind key for call sites without a landing pad here
+    unwind_blocks: HashMap<u64, Block>,
+    /// the flag values the last FLOAD produced: c->nzcv still holds them while they are current
+    fclean: Option<[Value; 4]>,
     /// EBB mode (default): register values cached in the current extended block, and which of them are unstored
     ebb: bool,
     cache: [Option<Value>; 32],
@@ -332,6 +336,8 @@ fn lift_once(lf: &mut Lifter, n: &Names, u: &Unit, fbc: &mut FunctionBuilderCont
         touched_flags: false,
         clean: HashMap::new(),
         labels: HashMap::new(),
+        unwind_blocks: HashMap::new(),
+        fclean: None,
         // SSA variables across the whole unit when it makes no calls (leaf loops stay in registers); with calls
         // the reloads after each call would meet in phis and spill, so registers live in c between extended blocks
         ebb,
@@ -520,11 +526,17 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         for k in 0..4 {
             self.b.def_var(self.f[k], v[k]);
         }
+        self.fclean = Some(v);
         self.lazy = None;
     }
     fn fsave(&mut self) {
         if !self.fl {
             return;
+        }
+        if let Some(v) = self.fclean {
+            if (0..4).all(|k| self.b.use_var(self.f[k]) == v[k]) {
+                return;
+            }
         }
         let mut acc = self.iconst(I64, 0);
         for k in 0..4 {
@@ -652,14 +664,14 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let s = self.lf.p.eh.site(pc);
         let key = s.key.wrapping_sub(self.lf.m.base);
         let exc = self.b.ins().load(I64, trusted(), self.c, -8);
-        let cold = self.b.create_block();
         let next = self.b.create_block();
-        self.b.ins().brif(exc, cold, &[], next, &[]);
-        self.b.set_cold_block(cold);
         let keep = self.cache;
-        self.b.switch_to_block(cold);
         match s.pad {
             Some(lp) if self.lf.p.unit_of.get(&lp) == Some(&self.u.id) => {
+                let cold = self.b.create_block();
+                self.b.ins().brif(exc, cold, &[], next, &[]);
+                self.b.set_cold_block(cold);
+                self.b.switch_to_block(cold);
                 let k = self.iconst(I64, key as i64);
                 let r = self.rt("aot_eh_unwind", &[self.c, k]).unwrap();
                 let land = self.b.create_block();
@@ -673,9 +685,22 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 self.b.ins().jump(blk, &[]);
             }
             _ => {
-                let k = self.iconst(I64, (key | 1) as i64);
-                self.rt("aot_eh_unwind", &[self.c, k]);
-                self.ret();
+                // every call site with this key shares one block (the C backend's compiler merges them too)
+                match self.unwind_blocks.get(&key) {
+                    Some(&blk) => {
+                        self.b.ins().brif(exc, blk, &[], next, &[]);
+                    }
+                    None => {
+                        let blk = self.b.create_block();
+                        self.unwind_blocks.insert(key, blk);
+                        self.b.ins().brif(exc, blk, &[], next, &[]);
+                        self.b.set_cold_block(blk);
+                        self.b.switch_to_block(blk);
+                        let k = self.iconst(I64, (key | 1) as i64);
+                        self.rt("aot_eh_unwind", &[self.c, k]);
+                        self.ret();
+                    }
+                }
             }
         }
         self.b.switch_to_block(next);
