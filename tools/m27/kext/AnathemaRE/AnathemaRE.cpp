@@ -247,7 +247,10 @@ void AnathemaRE::tick(IOTimerEventSource *src) {
     re_tick(&sc);
     /* OpenBSD's if_timer: the stack counts it down once a second and calls re_watchdog at zero */
     if (sc.sc_timer > 0 && --sc.sc_timer == 0) {
-        LOG("watchdog timeout");
+        unsigned int c = sc.rl_txq_considx;
+        LOG("watchdog timeout: tx prod %u cons %u (cmdstat %08x), %u frames since the doorbell%s, isr %04x imr %04x",
+            sc.rl_txq_prodidx, c, OSSwapLittleToHostInt32(sc.rl_tx_list[sc.rl_txq_descidx[c]].rl_cmdstat), txUnkicked,
+            kickPending ? " (pending)" : "", CSR_READ_2(&sc, RL_ISR), CSR_READ_2(&sc, RL_IMR));
         if (stats) stats->outputErrors++;
         re_init(&sc);
     }
