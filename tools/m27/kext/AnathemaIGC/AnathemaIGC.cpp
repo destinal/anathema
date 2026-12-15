@@ -96,6 +96,8 @@ public:
 
     IOReturn enable(IONetworkInterface *netif) override;
     IOReturn disable(IONetworkInterface *netif) override;
+    IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
+    IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
     IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
@@ -136,7 +138,7 @@ private:
 
     uint8_t mta[ETHER_ADDR_LEN * MAX_NUM_MULTICAST_ADDRESSES];
     uint32_t mcCount;
-    bool enabled, promisc, allMulti;
+    bool enabled, promisc, allMulti, asleep;
     IntrMode intrMode;
     int intrIndex;
     volatile uint32_t pendingIcr;
@@ -864,6 +866,31 @@ IOReturn AnathemaIGC::disable(IONetworkInterface *) {
     linkActive = false;
     setLinkStatus(kIONetworkLinkValid);
     return kIOReturnSuccess;
+}
+
+/*
+ * System sleep (S3) takes the chip's power. With power states registered the family calls disable() before that and
+ * enable() after it, for an interface that is up, and enable() sets the whole chip up from nothing. Without them it
+ * does neither: the driver would go on with a chip that has forgotten its rings.
+ */
+IOReturn AnathemaIGC::registerWithPolicyMaker(IOService *policyMaker) {
+    static IOPMPowerState states[2] = {
+        {kIOPMPowerStateVersion1, 0, 0, 0},
+        {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+    };
+    return policyMaker->registerPowerDriver(this, states, 2);
+}
+
+IOReturn AnathemaIGC::setPowerState(unsigned long state, IOService *) {
+    if (state && pci && asleep) {
+        pci->setMemoryEnable(true);
+        pci->setBusMasterEnable(true);
+        LOG("awake");
+    } else if (!state && !asleep) {
+        LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
+    }
+    asleep = state == 0;
+    return IOPMAckImplied;
 }
 
 IOReturn AnathemaIGC::getHardwareAddress(IOEthernetAddress *addr) {
