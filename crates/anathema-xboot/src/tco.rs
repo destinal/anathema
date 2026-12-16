@@ -146,7 +146,7 @@ pub fn probe(hw: &mut dyn Hw) -> alloc::string::String {
         id & 0xffff,
         id >> 16,
         tco,
-        if cnt & TCO_TMR_HLT == 0 { "RUNNING" } else { "halted" },
+        if cnt & TCO_TMR_HLT == 0 { "TMR_HLT clear (counts once software reloads it)" } else { "halted" },
         tmr & 0x3ff,
         total_deciseconds(tmr & 0x3ff) / 10,
         (gcs & GCS_NO_REBOOT != 0) as u8,

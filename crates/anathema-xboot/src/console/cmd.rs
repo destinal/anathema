@@ -312,6 +312,9 @@ impl XbState {
         if let Some(d) = &self.tco_done {
             let _ = writeln!(s, "tco: {}", d);
         }
+        if self.report_mode.is_none() {
+            s.push_str("(the stick's xreport, xwatchdog and watchdog files are read after this stop: until then this shows the console's own settings)\n");
+        }
         let _ = writeln!(s, "previous run: the kernel timer {}", if self.prev_watchdog_fired { "FIRED (its panic is in the report)" } else { "did not fire" });
         s
     }
