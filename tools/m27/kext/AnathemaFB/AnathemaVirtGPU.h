@@ -57,6 +57,8 @@ enum {
 	ANVGPU_PARAM_STRANDED = 0x106,         /* fenced requests of closed contexts the device never returned */
 	ANVGPU_PARAM_SCREEN_FLUSHES = 0x107,   /* desktop updates sent to the host so far (all outputs; measurements) */
 	ANVGPU_PARAM_SCANOUT_FLUSHES = 0x108,  /* direct-scanout frames flushed so far */
+	ANVGPU_PARAM_SCANOUT_SHOWN = 0x109,    /* 1: the host's display is known to show direct scanout (boot-arg
+	                                          anfb_scanout=1, from the VM's launcher); 0: unknown, don't by default */
 };
 
 /* capset ids (VIRTIO 1.2 5.7.6.7) */

@@ -1,5 +1,6 @@
 // anvgpu-stat: the screen side of AnathemaFB's virtio-gpu, for measurements. MIT.
 //   anvgpu-stat                 one line: desktop flushes and direct-scanout flushes sent to the host (totals)
+//   anvgpu-stat shown           1 when the host's display is known to show direct scanout (anfb_scanout=1), else 0
 //   anvgpu-stat rate SECONDS    the same per second over that many seconds
 //   build: clang -target x86_64-apple-macos13 -isysroot SDK -fuse-ld=lld -I../kext/AnathemaFB anvgpu-stat.c \
 //          -framework IOKit -framework CoreFoundation -o anvgpu-stat
@@ -18,6 +19,10 @@ int main(int argc, char **argv)
 {
 	io_connect_t c;
 	if (anvgpu_open(&c)) { fprintf(stderr, "anvgpu-stat: no AnathemaVirtGPU\n"); return 1; }
+	if (argc == 2 && !strcmp(argv[1], "shown")) {
+		printf("%llu\n", (unsigned long long)anvgpu_getparam(c, ANVGPU_PARAM_SCANOUT_SHOWN));
+		return 0;
+	}
 	uint64_t a[2], b[2];
 	sample(c, a);
 	if (argc == 3 && !strcmp(argv[1], "rate")) {

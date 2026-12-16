@@ -22,6 +22,7 @@
 #include "virtio_gpu.h"
 #include "AnathemaVirtGPU.h"
 #include <IOKit/IOUserClient.h>
+#include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include <kern/task_ref.h>
 #include <mach/mach_time.h>
@@ -632,6 +633,11 @@ void vg3dPublish(IOService *fb, VGPU *g)
 	s->setProperty("hostmem", g->shmLen, 64);
 	s->setProperty("context-init", g->ctxInit);
 	s->setProperty("interrupts", g->irqMode == VGPU_IRQ_MSI ? "MSI-X" : g->irqMode == VGPU_IRQ_INTX ? "INTx" : "polled");
+	// Whether the host shows a blob put on the scanout depends on the host's display (QEMU's egl-headless showed
+	// Venus blobs black; Anthem's own window shows them): only the VM's launcher knows, and says so per run.
+	uint32_t shown = 0;
+	g->scanoutShown = PE_parse_boot_argn("anfb_scanout", &shown, sizeof shown) && shown == 1;
+	s->setProperty("AnathemaScanoutShown", g->scanoutShown);
 	g->service = s;
 	s->registerService();
 	FB_LOG("virtgpu: 3D published: capsets %s, host-visible %llu MiB, context init %d", ids, g->shmLen >> 20, g->ctxInit);
@@ -840,6 +846,7 @@ IOReturn AnathemaVirtGPUUserClient::getParam(uint64_t p, uint64_t *v)
 		break;
 	case ANVGPU_PARAM_SCREEN_FLUSHES: *v = g->screenFlushes; break;
 	case ANVGPU_PARAM_SCANOUT_FLUSHES: *v = g->scanoutFlushes; break;
+	case ANVGPU_PARAM_SCANOUT_SHOWN: *v = g->scanoutShown; break;
 	default: return kIOReturnBadArgument;
 	}
 	return kIOReturnSuccess;

@@ -113,7 +113,8 @@ That check relaxes no macOS security check.
 Zero-copy display (below) relaxes the fix's own rule. A held-back range used to stay held back until reboot. Now it
 returns to the free list once the kernel has counted the object's references exactly three times, at least 100 ms
 apart. The count is taken from before any task mapped the blob, so a reference kept from an earlier mapping is never
-counted as the blob's own. It may also go to later blobs of the same connection. xnu reports one reference less while
+counted as the blob's own. This is a tightening: the earlier count, re-measured at each mapping, did not leak in the
+same test either. It may also go to later blobs of the same connection. xnu reports one reference less while
 paging is in progress. In xnu's source, everything that holds paging also holds a reference of its own for that time,
 and a device pager's object is never a shadow, so the undercount cannot hide a reference that keeps a mapping. The
 `hammer` case (faults, msync, copies and wiring on a kept mapping for 8 s) and the `again` case (unmap and map again
@@ -124,7 +125,12 @@ That buffer is wrapped as an IOSurface (`IOSurfaceAddress`), so WindowServer com
 copy per frame. This is the default; `MESA_WSI_METAL_ZERO_COPY=0` restores the copy. A full-screen window can go to
 the display directly with `MESA_WSI_METAL_SCANOUT=1` (ANVGPU_SCANOUT: console user only, one owner per output, back
 to the framebuffer on release, close, destroy, a mode change, or when the desktop changes while the client has not
-presented for 500 ms). Direct scanout is off by default for now. The device takes Venus device-memory blobs (linear
+presented for 500 ms). Direct scanout is on by default only where the host's display is known to show it: the VM's
+launcher says so per run (Anthem adds `-fw_cfg name=opt/anthem/scanout,string=1` for its own native window, the loader
+turns that into the boot-arg `anfb_scanout=1`, AnathemaFB publishes it as `ANVGPU_PARAM_SCANOUT_SHOWN` and the ioreg
+property `AnathemaScanoutShown`, and Mesa's WSI follows it). `MESA_WSI_METAL_SCANOUT=0/1` overrides it either way.
+Elsewhere (screen=vnc, other loaders, real hardware) full-screen windows stay on zero copy. Before this rule existed,
+direct scanout was off by default. The device takes Venus device-memory blobs (linear
 XR24 dma-bufs). QEMU's egl-headless display shows them black, because NVIDIA's EGL cannot sample a linear dma-buf as
 a 2D texture. Anthem's own window (`screen=native`: QEMU's D-Bus display, with stage 1's QEMU and window fixes) shows
 them, sampled as an external texture with no host copy.
@@ -152,6 +158,25 @@ AnathemaFB sends to the host each second (`anvgpu-stat`), and the frames the win
 | copy, FIFO | 56–68 | 0–11 | about 20–25/s |
 | zero copy, FIFO | 42–62 | 16–18 | about 20–25/s |
 | direct scanout, FIFO | 75 | 50–75 | 60/s |
+
+**Hardware cursor.** AnathemaFB puts the pointer on virtio-gpu's cursor plane (the cursor queue, a 64x64 ARGB
+resource, VIRTIO 1.2 5.7.6.6 and 5.7.6.10), so WindowServer no longer draws it into the framebuffer. IOFramebuffer
+hands over the image and the moves while it holds a spin lock. So the image is staged there, and a thread call uploads
+it and points the cursor at it. Moves are queued without waiting. `anfb` bit 4 keeps the software cursor, and dmesg
+says which cursor is used. Seen on Anthem's native window (host load 33-50), with the pointer going round a circle at
+60 Hz (QMP absolute events):
+
+| | WindowServer CPU, idle | moving | frames to the host while moving |
+|---|---|---|---|
+| hardware cursor | 21% | 35% | 0.1/s (the pointer never touches the framebuffer) |
+| software cursor | 26% | 65% | 1.6/s (the pointer reached the screen 1.6 times a second) |
+
+Anthem's window got the guest's pointer pictures with the hot spots AppKit reports: arrow 5,5 and I-beam 12,11. Not
+yet right or not yet checked:
+- Of the crosshair, pointing hand, resize and closed-hand cursors, none reached the host in the first test.
+- With the hardware cursor, QEMU's screendump and VNC grabs have no pointer. VNC viewers need the cursor
+  pseudo-encoding, which is untested here.
+- Retina (2x) cursors are untested.
 
 A composited window does worse still. A 1280x720 vktri at 72–75 app fps reaches the host 0–5 times a second, and the
 window shows 2–5 frames a second. WindowServer's software compositing sets that rate, not the app or the copy.

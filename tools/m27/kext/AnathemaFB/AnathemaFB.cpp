@@ -52,6 +52,10 @@ class AnathemaFB : public IOFramebuffer {
 	IOWorkLoop *refreshLoop;
 	IOTimerEventSource *refreshTimer;
 	static void refresh(OSObject *owner, IOTimerEventSource *t);
+	uint32_t *cursorTmp;           // virtio: the converted cursor image (IOFramebuffer calls in holding a spin lock,
+	                               // so nothing is allocated there)
+	struct CursorLog { uint32_t frame, w, h, hx, hy; bool ok; } curLog[8];
+	volatile uint32_t curLogN, curLogDone;
 	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
 	// they sit with it the way the framebuffers of one GPU do
 	AnathemaFB *heads[16];
@@ -176,6 +180,10 @@ void AnathemaFB::startHeads(IOService *provider)
 bool AnathemaFB::start(IOService *provider)
 {
 	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) : intelStart(&hw);
+	if (ok && hw.kind == kFBVirtio && hw.hwCursor) {
+		cursorTmp = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
+		if (!cursorTmp) hw.hwCursor = false;
+	}
 	if (!ok) return false;
 	if (hw.kind == kFBVirtio && virtioScanouts(&hw) > 1) {
 		// the framebuffers of one GPU: IOGraphics groups them by this pair (as Apple's multi-head drivers set it)
@@ -206,6 +214,12 @@ bool AnathemaFB::start(IOService *provider)
 void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 {
 	AnathemaFB *fb = (AnathemaFB *)owner;
+	while (fb->curLogDone != fb->curLogN) {
+		const CursorLog &l = fb->curLog[fb->curLogDone % 8];
+		FB_LOG("virtio: output %u: cursor image %u: %ux%u, hot spot %u,%u: %s", fb->hw.head, l.frame, l.w, l.h, l.hx,
+		       l.hy, l.ok ? "cursor plane" : "refused (IOFramebuffer draws it)");
+		fb->curLogDone++;
+	}
 	virtioRefresh(&fb->hw);
 	t->setTimeoutMS(kRefreshMS);
 }
@@ -233,6 +247,7 @@ void AnathemaFB::free()
 {
 	OSSafeReleaseNULL(refreshTimer);
 	OSSafeReleaseNULL(refreshLoop);
+	if (cursorTmp) IODelete(cursorTmp, uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
 	OSSafeReleaseNULL(hw.apertureMap);
 	OSSafeReleaseNULL(hw.mmioMap);
 	if (hw.kind == kFBVirtio) virtioFree(&hw);
@@ -460,7 +475,7 @@ IOReturn AnathemaFB::getDDCBlock(IOIndex, UInt32 block, IOSelect, IOOptionBits, 
 IOReturn AnathemaFB::setCursorImage(void *cursorImage)
 {
 	if (!hw.hwCursor) return kIOReturnUnsupported;
-	uint32_t *tmp = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
+	uint32_t *tmp = hw.kind == kFBVirtio ? cursorTmp : IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
 	if (!tmp) return kIOReturnNoMemory;
 	bzero(tmp, FB_CURSOR_DIM * FB_CURSOR_DIM * 4);
 	IOHardwareCursorDescriptor desc = {};
@@ -479,16 +494,27 @@ IOReturn AnathemaFB::setCursorImage(void *cursorImage)
 				for (int x = FB_CURSOR_DIM - 1; x >= 0; x--)
 					tmp[y * FB_CURSOR_DIM + x] = (uint32_t)x < w ? tmp[y * w + x] : 0;
 			}
-		ok = intelCursorImage(&hw, tmp);
+		ok = hw.kind == kFBVirtio ? virtioCursorImage(&hw, tmp, info.cursorHotSpotX, info.cursorHotSpotY)
+		                          : intelCursorImage(&hw, tmp);
 	}
-	IODelete(tmp, uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
+	// which pointer images go to the cursor plane and which IOFramebuffer has to draw itself: noted here (a spin
+	// lock is held: no logging) and logged by the refresh timer, the first 64
+	if (hw.kind == kFBVirtio && curLogN - curLogDone < 8 && curLogN < 64) {
+		CursorLog &l = curLog[curLogN % 8];
+		l = {(uint32_t)(uintptr_t)cursorImage, info.cursorWidth, info.cursorHeight, info.cursorHotSpotX,
+		     info.cursorHotSpotY, ok};
+		__sync_synchronize();
+		curLogN++;
+	}
+	if (tmp != cursorTmp) IODelete(tmp, uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
 	return ok ? kIOReturnSuccess : kIOReturnUnsupported;
 }
 
 IOReturn AnathemaFB::setCursorState(SInt32 x, SInt32 y, bool visible)
 {
 	if (!hw.hwCursor) return kIOReturnUnsupported;
-	intelCursorState(&hw, x, y, visible);
+	if (hw.kind == kFBVirtio) virtioCursorState(&hw, x, y, visible);
+	else intelCursorState(&hw, x, y, visible);
 	return kIOReturnSuccess;
 }
 

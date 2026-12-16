@@ -109,6 +109,8 @@ uint32_t virtioStride(uint32_t width);
 bool virtioFlush(FBHW *h);
 bool virtioRefresh(FBHW *h);
 bool virtioOwnsConsole(FBHW *h, uint64_t consoleBase);
+bool virtioCursorImage(FBHW *h, const uint32_t *argb64x64, uint32_t hotX, uint32_t hotY);   // spin-lock safe
+void virtioCursorState(FBHW *h, int32_t x, int32_t y, bool visible);                     // spin-lock safe
 void virtioStop(FBHW *h);
 void virtioSleep(FBHW *h);
 bool virtioWake(FBHW *h);

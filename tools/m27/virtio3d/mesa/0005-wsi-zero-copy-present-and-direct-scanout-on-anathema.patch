@@ -1,5 +1,5 @@
 diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
-index f2127d0..6bca732 100644
+index f2127d0..c9d9080 100644
 --- a/src/virtio/vulkan/vn_wsi.c
 +++ b/src/virtio/vulkan/vn_wsi.c
 @@ -14,6 +14,7 @@
@@ -10,7 +10,7 @@ index f2127d0..6bca732 100644
  #include "vn_image.h"
  #include "vn_instance.h"
  #include "vn_physical_device.h"
-@@ -128,6 +129,23 @@ vn_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
+@@ -128,6 +129,25 @@ vn_wsi_proc_addr(VkPhysicalDevice physicalDevice, const char *pName)
        &physical_dev->instance->base.vk, pName);
  }
  
@@ -19,6 +19,8 @@ index f2127d0..6bca732 100644
 +VkResult
 +vn_renderer_anathema_scanout(struct vn_renderer *renderer, struct vn_renderer_bo *bo, uint32_t width,
 +                             uint32_t height, uint32_t stride);
++bool
++vn_renderer_anathema_scanout_shown(struct vn_renderer *renderer);
 +
 +static VkResult
 +vn_wsi_scanout_memory(VkDevice device, VkDeviceMemory memory, uint32_t width, uint32_t height, uint32_t stride)
@@ -34,7 +36,7 @@ index f2127d0..6bca732 100644
  VkResult
  vn_wsi_init(struct vn_physical_device *physical_dev)
  {
-@@ -187,6 +205,20 @@ vn_wsi_init(struct vn_physical_device *physical_dev)
+@@ -187,6 +207,22 @@ vn_wsi_init(struct vn_physical_device *physical_dev)
        return result;
  
     physical_dev->wsi_device.supports_scanout = false;
@@ -51,6 +53,8 @@ index f2127d0..6bca732 100644
 +   physical_dev->wsi_device.optimalBufferCopyRowPitchAlignment =
 +      MAX2(physical_dev->wsi_device.optimalBufferCopyRowPitchAlignment, 64);
 +   physical_dev->wsi_device.scanout_memory = vn_wsi_scanout_memory;
++   physical_dev->wsi_device.scanout_by_default =
++      vn_renderer_anathema_scanout_shown(physical_dev->instance->renderer);
 +#endif
     physical_dev->wsi_device.supports_modifiers =
        physical_dev->base.vk.supported_extensions.EXT_image_drm_format_modifier;
@@ -72,10 +76,10 @@ index f40f078..2dd0bd8 100644
     return wsi_select_memory_type(wsi, req_props, 0 /* deny_props */, type_bits);
  }
 diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
-index cfb921d..7434b51 100644
+index cfb921d..898de2b 100644
 --- a/src/vulkan/wsi/wsi_common.h
 +++ b/src/vulkan/wsi/wsi_common.h
-@@ -168,6 +168,15 @@ struct wsi_device {
+@@ -168,6 +168,18 @@ struct wsi_device {
     /* Set to true if the implementation is ok with linear WSI images. */
     bool wants_linear;
  
@@ -87,12 +91,15 @@ index cfb921d..7434b51 100644
 +   bool cpu_blit_device_local;
 +   VkResult (*scanout_memory)(VkDevice device, VkDeviceMemory memory, uint32_t width, uint32_t height,
 +                              uint32_t stride);
++   /* the host's display is known to show what scanout_memory puts on the display: full-screen windows use it by
++    * default (MESA_WSI_METAL_SCANOUT=0/1 overrides) */
++   bool scanout_by_default;
 +
     /* Whether present_wait functionality is enabled on the device.
      * In this case, we have to create an extra timeline semaphore
      * to be able to synchronize with the WSI present semaphore being unsignalled.
 diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
-index f476fb7..e6b6646 100644
+index f476fb7..b181982 100644
 --- a/src/vulkan/wsi/wsi_common_metal.c
 +++ b/src/vulkan/wsi/wsi_common_metal.c
 @@ -9,6 +9,7 @@
@@ -162,7 +169,7 @@ index f476fb7..e6b6646 100644
 +      bool direct = false;
 +      const int64_t s0 = os_time_get_nano();
 +      if (wsi->scanout_memory && image->base.blit.memory != VK_NULL_HANDLE &&
-+          wsi_metal_layer_ios_fullscreen(chain->ios))
++          wsi_metal_layer_ios_fullscreen(chain->ios, wsi->scanout_by_default))
 +         direct = wsi->scanout_memory(wsi_chain->device, image->base.blit.memory, chain->extent.width,
 +                                      chain->extent.height, image->base.row_pitches[0]) == VK_SUCCESS;
 +      if (!direct && chain->ios_direct)
@@ -210,7 +217,7 @@ index f476fb7..e6b6646 100644
        chain->blit_context = wsi_create_metal_layer_blit_context();
     }
 diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
-index 6c6ac65..1d2bf81 100644
+index 6c6ac65..827d6ca 100644
 --- a/src/vulkan/wsi/wsi_common_metal_layer.h
 +++ b/src/vulkan/wsi/wsi_common_metal_layer.h
 @@ -72,6 +72,10 @@ wsi_metal_layer_remove_queue_resident(const CAMetalLayer *metal_layer,
@@ -245,7 +252,7 @@ index 6c6ac65..1d2bf81 100644
 +/* the layer fills the first display, its window is in front and the swapchain is the display's size: the frame may
 + * go to the display directly (decided on the main thread, so it can lag one present behind) */
 +bool
-+wsi_metal_layer_ios_fullscreen(struct wsi_metal_layer_ios *ios);
++wsi_metal_layer_ios_fullscreen(struct wsi_metal_layer_ios *ios, bool by_default);
 +
 +/* FIFO: waits for the next display refresh after the last present */
 +void
@@ -262,7 +269,7 @@ index 6c6ac65..1d2bf81 100644
  const CAMetalLayer *
  wsi_metal_layer_from_view(const void *view);
 diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
-index 3c3e9e7..99316fb 100644
+index 3c3e9e7..5af1a1f 100644
 --- a/src/vulkan/wsi/wsi_common_metal_layer.m
 +++ b/src/vulkan/wsi/wsi_common_metal_layer.m
 @@ -25,6 +25,14 @@
@@ -337,7 +344,7 @@ index 3c3e9e7..99316fb 100644
        pthread_mutex_init(&ios->mutex, NULL);
        pthread_cond_init(&ios->cond, NULL);
        if (CVDisplayLinkCreateWithActiveCGDisplays(&ios->link) == kCVReturnSuccess) {
-@@ -555,42 +583,136 @@ wsi_metal_layer_ios_destroy(struct wsi_metal_layer_ios *ios)
+@@ -555,42 +583,138 @@ wsi_metal_layer_ios_destroy(struct wsi_metal_layer_ios *ios)
        if (ios->surfaces[i])
           CFRelease(ios->surfaces[i]);
     }
@@ -468,13 +475,17 @@ index 3c3e9e7..99316fb 100644
 -      for (uint32_t y = 0; y < ios->height; y++)
 -         memcpy(dst + y * dst_pitch, src + (size_t)y * row_pitch, row);
 +bool
-+wsi_metal_layer_ios_fullscreen(struct wsi_metal_layer_ios *ios)
++wsi_metal_layer_ios_fullscreen(struct wsi_metal_layer_ios *ios, bool by_default)
 +{
-+   /* work in progress, off by default (MESA_WSI_METAL_SCANOUT=1): the device takes the buffer, but the host's
-+    * egl-headless display showed it black */
++   /* where the driver says the host's display shows it (QEMU's egl-headless showed it black; Anthem's own window
++    * shows it); MESA_WSI_METAL_SCANOUT=0/1 decides instead */
 +   static int on = -1;
-+   if (on < 0)
-+      on = getenv("MESA_WSI_METAL_SCANOUT") && atoi(getenv("MESA_WSI_METAL_SCANOUT"));
++   if (on < 0) {
++      const char *env = getenv("MESA_WSI_METAL_SCANOUT");
++      on = env ? atoi(env) != 0 : by_default;
+    }
+-   IOSurfaceUnlock(surface, 0, NULL);
+-   const uint64_t t1 = ios_now_ns();
 +   if (!on)
 +      return false;
 +   /* AppKit is asked at most every 100 ms, not every frame: going full screen or leaving it shows within that */
@@ -487,9 +498,7 @@ index 3c3e9e7..99316fb 100644
 +   } else if (!ios->checking) {
 +      ios->checking = true;
 +      dispatch_async(dispatch_get_main_queue(), ^{ ios_check_fullscreen(ios); });
-    }
--   IOSurfaceUnlock(surface, 0, NULL);
--   const uint64_t t1 = ios_now_ns();
++   }
 +   return ios->fullscreen;
 +}
  
@@ -500,7 +509,7 @@ index 3c3e9e7..99316fb 100644
     if (fifo && ios->link) {
        /* the next refresh after the last present (a display that stops refreshing costs 100 ms, not a hang) */
        pthread_mutex_lock(&ios->mutex);
-@@ -615,22 +737,68 @@ wsi_metal_layer_ios_present(struct wsi_metal_layer_ios *ios, const void *buffer,
+@@ -615,22 +739,68 @@ wsi_metal_layer_ios_present(struct wsi_metal_layer_ios *ios, const void *buffer,
        }
        ios->last_ns = now;
     }

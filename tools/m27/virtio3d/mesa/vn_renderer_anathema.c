@@ -675,3 +675,15 @@ vn_renderer_anathema_scanout(struct vn_renderer *renderer, struct vn_renderer_bo
       return VK_ERROR_FEATURE_NOT_PRESENT;
    return anvgpu_scanout(gpu->conn, &s) == KERN_SUCCESS ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT;
 }
+
+/* whether the host's display is known to show direct scanout (the VM's launcher says so per run: AnathemaFB's
+ * SCANOUT_SHOWN); the Metal WSI then puts full-screen windows on the display by default */
+bool
+vn_renderer_anathema_scanout_shown(struct vn_renderer *renderer);   /* (called from vn_wsi.c) */
+
+bool
+vn_renderer_anathema_scanout_shown(struct vn_renderer *renderer)
+{
+   struct anvgpu *gpu = (struct anvgpu *)renderer;
+   return gpu && anvgpu_getparam(gpu->conn, ANVGPU_PARAM_SCANOUT_SHOWN) == 1;
+}

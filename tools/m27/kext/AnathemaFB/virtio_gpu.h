@@ -16,6 +16,7 @@ enum : uint32_t {
 	SET_SCANOUT_BLOB = 0x010d,
 	CTX_CREATE = 0x0200, CTX_DESTROY = 0x0201, CTX_ATTACH = 0x0202, CTX_DETACH = 0x0203, SUBMIT_3D = 0x0207,
 	RES_MAP_BLOB = 0x0208, RES_UNMAP_BLOB = 0x0209,
+	UPDATE_CURSOR = 0x0300, MOVE_CURSOR = 0x0301,
 	OK_NODATA = 0x1100, OK_DISPLAY_INFO = 0x1101, OK_CAPSET_INFO = 0x1102, OK_CAPSET = 0x1103, OK_EDID = 0x1104,
 	OK_MAP_INFO = 0x1106,
 	ERR_UNSPEC = 0x1200,
@@ -91,6 +92,17 @@ struct VGPU {
 	void *service;                   // the AnathemaVirtGPU nub, when published
 	// what the screen side does (ANVGPU_PARAM_*_FLUSHES): desktop refreshes sent to the host, direct-scanout flushes
 	volatile uint64_t screenFlushes, scanoutFlushes;
+	// the cursor queue (5.7.6.10): a few fixed request slots, no interrupt, reaped as it goes; under cursorLock (a
+	// spin lock: IOFramebuffer moves the cursor holding its own spin lock)
+	IOBufferMemoryDescriptor *cqmem;
+	uint8_t *cqva;
+	uint64_t cqpa;
+	uint16_t cqSize, cqSlots, cqAvail, cqUsed, cqNotifyOff, cqNext;
+	uint32_t cqBusy;                 // slots the device has not answered yet
+	bool cqOK;
+	IOSimpleLock *cursorLock;
+	bool scanoutShown;               // the host's display shows direct-scanout blobs (boot-arg anfb_scanout=1, which
+	                                 // the loader sets from Anthem's fw_cfg entry opt/anthem/scanout)
 };
 
 // the queue (hw_virtio.cpp). A request page: the request, an indirect descriptor table (long requests), the response.

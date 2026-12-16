@@ -30,6 +30,7 @@
 #include "virtio_gpu.h"
 #include <kern/clock.h>
 #include <mach/mach_time.h>
+#include <kern/thread_call.h>
 
 using namespace vgpu;
 
@@ -42,7 +43,7 @@ enum {
 	C_QDEV = 0x30,
 };
 enum { ST_ACK = 1, ST_DRIVER = 2, ST_DRIVER_OK = 4, ST_FEATURES_OK = 8 };
-enum { FMT_B8G8R8X8 = 2 };     // the byte order of IOFramebuffer's 32-bit direct pixels (xRGB, little-endian)
+enum { FMT_B8G8R8A8 = 1, FMT_B8G8R8X8 = 2 };     // IOFramebuffer's 32-bit pixels (little-endian ARGB, xRGB)
 enum { QMAX = 256 };
 enum { D_NEXT = 1, D_WRITE = 2, D_INDIRECT = 4 };
 enum { F_INDIRECT_DESC = 28 };
@@ -67,6 +68,8 @@ struct ReqCreateBlob {
 struct ReqScanoutBlob {
 	Hdr h; Rect r; uint32_t scanout, id, width, height, format, pad, strides[4], offsets[4];
 } __attribute__((packed));
+struct ReqCursor { Hdr h; uint32_t scanout, x, y, pad, id, hotX, hotY, pad2; } __attribute__((packed));
+enum { CURSOR_DIM = 64, CQ_SLOTS = 16, CQ_REQ = 2048, CQ_RESP = 3072 };   // cursor queue page layout
 } // namespace
 
 struct VHead {
@@ -86,6 +89,21 @@ struct VHead {
 	uint64_t shownAt;                // when it was last flushed (mach_absolute_time)
 	VScanout taken[16];              // what the device accepted for this output since the last mode change or release
 	uint32_t takenNext;
+	// hardware cursor (5.7.6.6): a 64x64 ARGB resource the device draws over the scanout. IOFramebuffer hands the
+	// image and the moves over while holding a spin lock, so the image only lands in `stage` there; a thread call
+	// uploads it (control queue, waited for) and points the cursor at it. Under g->cursorLock: stage..visible.
+	uint32_t *stage;                 // the image IOFramebuffer gave last (64x64)
+	uint32_t stageHotX, stageHotY;
+	bool stagePending;               // stage has not reached the device yet
+	uint32_t hotX, hotY;             // of the image the device has
+	int32_t curX, curY;              // the image's top left, as IOFramebuffer gives it
+	bool visible, shownOnDevice;     // what IOFramebuffer wants; whether the device shows a cursor now
+	uint32_t cursorRes;              // the device's resource (0: none yet, or the device was reset)
+	IOBufferMemoryDescriptor *cursorMem;
+	uint8_t *cursorVa;
+	uint64_t cursorPa;
+	thread_call_t cursorCall;
+	VGPU *g;
 };
 
 static uint8_t c8(VGPU *g, int o) { return *(volatile uint8_t *)(g->common + o); }
@@ -228,6 +246,87 @@ static bool setupControlQueue(VGPU *g)
 	w16(g, C_QMSIX, 0xffff);
 	g->notifyOff = c16(g, C_QNOFF);
 	w16(g, C_QEN, 1);
+	return true;
+}
+
+// The cursor queue (1): one page holds descriptors, rings and CQ_SLOTS request/response pairs; slot i always uses
+// descriptors 2i (request) and 2i+1 (response). No interrupt: answers are reaped when the next request goes in. Not
+// having one only costs the hardware cursor.
+static bool setupCursorQueue(VGPU *g)
+{
+	g->cqOK = false;
+	w16(g, C_QSEL, 1);
+	uint16_t n = c16(g, C_QSIZE);
+	if (n < 4) return false;
+	uint16_t q = n < 2 * CQ_SLOTS ? n : 2 * CQ_SLOTS;
+	while (q & (q - 1)) q &= (uint16_t)(q - 1);
+	if (g->cqmem && q != g->cqSize) return false;
+	g->cqSize = q;
+	g->cqSlots = (uint16_t)(q / 2);
+	w16(g, C_QSIZE, q);
+	if (!g->cqmem) g->cqmem = vgDmaAlloc(PAGE_SIZE, &g->cqva, &g->cqpa);
+	if (!g->cqmem) return false;
+	if (!g->cursorLock) g->cursorLock = IOSimpleLockAlloc();
+	if (!g->cursorLock) return false;
+	bzero(g->cqva, PAGE_SIZE);
+	Desc *d = (Desc *)g->cqva;
+	for (uint16_t i = 0; i < g->cqSlots; i++) {
+		d[2 * i].addr = g->cqpa + CQ_REQ + i * 64u;
+		d[2 * i].len = sizeof(ReqCursor);
+		d[2 * i].flags = D_NEXT;
+		d[2 * i].next = (uint16_t)(2 * i + 1);
+		d[2 * i + 1].addr = g->cqpa + CQ_RESP + i * 32u;
+		d[2 * i + 1].len = sizeof(Hdr);
+		d[2 * i + 1].flags = D_WRITE;
+	}
+	g->cqAvail = g->cqUsed = g->cqNext = 0;
+	g->cqBusy = 0;
+	uint32_t availOff = 16u * q, usedOff = (availOff + 6 + 2u * q + 3) & ~3u;
+	w64(g, C_QDESC, g->cqpa);
+	w64(g, C_QDRV, g->cqpa + availOff);
+	w64(g, C_QDEV, g->cqpa + usedOff);
+	w16(g, C_QMSIX, 0xffff);
+	g->cqNotifyOff = c16(g, C_QNOFF);
+	w16(g, C_QEN, 1);
+	g->cqOK = true;
+	return true;
+}
+
+// one cursor command, not waited for; false when the queue is full (the device has not caught up) or missing.
+// Under g->cursorLock.
+static bool cursorPost(VGPU *g, uint32_t type, uint32_t scanout, int32_t x, int32_t y, uint32_t res, uint32_t hotX,
+                       uint32_t hotY)
+{
+	if (!g->cqOK || g->asleep) return false;
+	uint16_t q = g->cqSize;
+	uint32_t availOff = 16u * q, usedOff = (availOff + 6 + 2u * q + 3) & ~3u;
+	volatile uint16_t *a = (volatile uint16_t *)(g->cqva + availOff);
+	volatile uint16_t *u = (volatile uint16_t *)(g->cqva + usedOff);
+	volatile uint32_t *ur = (volatile uint32_t *)(g->cqva + usedOff + 4);
+	while (g->cqUsed != u[1]) {
+		__sync_synchronize();
+		uint32_t id = ur[2 * (g->cqUsed % q)];
+		g->cqUsed++;
+		if (id / 2 < g->cqSlots) g->cqBusy &= ~(1u << (id / 2));
+	}
+	uint16_t slot = (uint16_t)(g->cqNext % g->cqSlots);
+	if (g->cqBusy & (1u << slot)) return false;
+	g->cqNext++;
+	ReqCursor *r = (ReqCursor *)(g->cqva + CQ_REQ + slot * 64u);
+	bzero(r, sizeof *r);
+	r->h.type = type;
+	r->scanout = scanout;
+	r->x = (uint32_t)x;
+	r->y = (uint32_t)y;
+	r->id = res;
+	r->hotX = hotX;
+	r->hotY = hotY;
+	g->cqBusy |= 1u << slot;
+	a[2 + g->cqAvail % q] = (uint16_t)(2 * slot);
+	__sync_synchronize();
+	a[1] = ++g->cqAvail;
+	__sync_synchronize();
+	*(volatile uint16_t *)(g->notify + (uint32_t)g->cqNotifyOff * g->notifyMul) = 1;
 	return true;
 }
 
@@ -525,6 +624,7 @@ static void syntheticTiming(FBMode &m, uint32_t w, uint32_t h)
 uint32_t virtioStride(uint32_t width) { return (width * 4 + 255) & ~255u; }
 
 static VHead *headOf(FBHW *h) { return (VHead *)h->vhead; }
+static void cursorUpload(thread_call_param_t p0, thread_call_param_t);
 
 static bool headAlloc(FBHW *h, uint32_t index)
 {
@@ -563,6 +663,7 @@ static bool bringUp(VGPU *g, bool want3d)
 	w8(g, C_STATUS, ST_ACK | ST_DRIVER | ST_FEATURES_OK);
 	if (!(c8(g, C_STATUS) & ST_FEATURES_OK)) { FB_LOG("virtio: features refused"); return false; }
 	if (!setupControlQueue(g)) { FB_LOG("virtio: no control queue"); return false; }
+	if (!setupCursorQueue(g)) FB_LOG("virtio: no cursor queue: software cursor");
 	w8(g, C_STATUS, ST_ACK | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK);
 	return true;
 }
@@ -715,6 +816,22 @@ bool virtioStart(FBHW *h)
 	if (!virtioSetMode(h, 0)) return false;
 	FB_LOG("virtio: output %u: EDID %u bytes, %u modes, %s, framebuffer %llu KiB at 0x%llx", v->index, h->edidLen,
 	       h->modeCount, v->blobRes ? "blob" : "2D", v->fbLen >> 10, (unsigned long long)v->fbpa);
+	// the pointer on the device's cursor plane, so WindowServer stops drawing it into the framebuffer (and every
+	// pointer move stops being a framebuffer update); anfb bit 4 keeps the software cursor
+	v->g = g;
+	h->hwCursor = false;
+	const char *why = "anfb bit 4";
+	if (!(h->flags & kANFBNoCursor)) {
+		why = "no cursor queue";
+		if (g->cqOK) {
+			why = "no memory";
+			v->stage = (uint32_t *)IOMalloc(CURSOR_DIM * CURSOR_DIM * 4);
+			v->cursorCall = thread_call_allocate(cursorUpload, v);
+			h->hwCursor = v->stage && v->cursorCall;
+		}
+	}
+	if (h->hwCursor) FB_LOG("virtio: output %u: hardware cursor (cursor queue, %u slots)", v->index, g->cqSlots);
+	else FB_LOG("virtio: output %u: software cursor (%s)", v->index, why);
 	return true;
 }
 
@@ -944,6 +1061,92 @@ void vgScanoutRelease(VGPU *g, uint32_t index, uint32_t res)
 	refreshHead(g, v);
 }
 
+// ---- hardware cursor ----------------------------------------------------------------------------------------------
+
+// where the device should draw it: the pointer's spot and the image's hot spot (the image's top left is the first
+// minus the second); a hidden cursor is an update to resource 0. Under g->cursorLock.
+static void cursorShow(VGPU *g, VHead *v, bool image)
+{
+	if (!v->cursorRes) return;
+	if (!v->visible) {
+		if (v->shownOnDevice && cursorPost(g, UPDATE_CURSOR, v->index, 0, 0, 0, 0, 0)) v->shownOnDevice = false;
+		return;
+	}
+	int32_t x = v->curX + (int32_t)v->hotX, y = v->curY + (int32_t)v->hotY;
+	if (image || !v->shownOnDevice) {
+		if (cursorPost(g, UPDATE_CURSOR, v->index, x, y, v->cursorRes, v->hotX, v->hotY)) v->shownOnDevice = true;
+	} else {
+		cursorPost(g, MOVE_CURSOR, v->index, x, y, 0, 0, 0);
+	}
+}
+
+// thread call: the staged image to the device (resource made on first use and after a reset), then shown
+static void cursorUpload(thread_call_param_t p0, thread_call_param_t)
+{
+	VHead *v = (VHead *)p0;
+	VGPU *g = v->g;
+	if (!g || g->asleep) return;
+	if (!v->cursorMem) v->cursorMem = vgDmaAlloc(CURSOR_DIM * CURSOR_DIM * 4, &v->cursorVa, &v->cursorPa);
+	if (!v->cursorMem) return;
+	if (!v->cursorRes) {
+		uint32_t id = vgNewResourceId(g);
+		ReqCreate2D c = {};
+		c.h = vgHdr(RES_CREATE_2D); c.id = id; c.format = FMT_B8G8R8A8; c.width = CURSOR_DIM; c.height = CURSOR_DIM;
+		if (!command(g, &c, sizeof c, sizeof(Hdr), OK_NODATA, "create cursor resource")) return;
+		ReqAttach a = {};
+		a.h = vgHdr(RES_ATTACH); a.id = id; a.nr = 1; a.addr = v->cursorPa; a.len = CURSOR_DIM * CURSOR_DIM * 4;
+		if (!command(g, &a, sizeof a, sizeof(Hdr), OK_NODATA, "attach cursor backing")) return;
+		IOSimpleLockLock(g->cursorLock);
+		v->cursorRes = id;
+		v->shownOnDevice = false;
+		IOSimpleLockUnlock(g->cursorLock);
+	}
+	uint32_t hx, hy;
+	IOSimpleLockLock(g->cursorLock);
+	memcpy(v->cursorVa, v->stage, CURSOR_DIM * CURSOR_DIM * 4);
+	hx = v->stageHotX;
+	hy = v->stageHotY;
+	v->stagePending = false;
+	IOSimpleLockUnlock(g->cursorLock);
+	// the spec wants the image in the resource, processed, before the cursor uses it: the transfer is waited for
+	ReqXfer x = {};
+	x.h = vgHdr(XFER_TO_HOST_2D); x.r.w = CURSOR_DIM; x.r.h = CURSOR_DIM; x.id = v->cursorRes;
+	if (!command(g, &x, sizeof x, sizeof(Hdr), OK_NODATA, "cursor image")) return;
+	IOSimpleLockLock(g->cursorLock);
+	v->hotX = hx;
+	v->hotY = hy;
+	cursorShow(g, v, true);
+	IOSimpleLockUnlock(g->cursorLock);
+}
+
+bool virtioCursorImage(FBHW *h, const uint32_t *argb, uint32_t hotX, uint32_t hotY)
+{
+	VGPU *g = (VGPU *)h->virt;
+	VHead *v = headOf(h);
+	if (!g || !v || !v->stage || !v->cursorCall || !g->cqOK || hotX >= CURSOR_DIM || hotY >= CURSOR_DIM) return false;
+	IOSimpleLockLock(g->cursorLock);
+	memcpy(v->stage, argb, CURSOR_DIM * CURSOR_DIM * 4);
+	v->stageHotX = hotX;
+	v->stageHotY = hotY;
+	v->stagePending = true;
+	IOSimpleLockUnlock(g->cursorLock);
+	thread_call_enter(v->cursorCall);
+	return true;
+}
+
+void virtioCursorState(FBHW *h, int32_t x, int32_t y, bool visible)
+{
+	VGPU *g = (VGPU *)h->virt;
+	VHead *v = headOf(h);
+	if (!g || !v || !g->cursorLock) return;
+	IOSimpleLockLock(g->cursorLock);
+	v->curX = x;
+	v->curY = y;
+	v->visible = visible;
+	cursorShow(g, v, false);
+	IOSimpleLockUnlock(g->cursorLock);
+}
+
 // the BAR the firmware console draws into: virtio-vga's VGA memory (BAR0) on output 0; virtio-gpu-pci has none
 bool virtioOwnsConsole(FBHW *h, uint64_t consoleBase)
 {
@@ -1010,6 +1213,16 @@ bool virtioWake(FBHW *h)
 	IOLockUnlock(g->wakeLock);
 	if (!ok) return false;
 	createBlob(g, v);
+	// the device forgot the cursor resource too: the image goes up again
+	if (g->cursorLock && v->stage) {
+		IOSimpleLockLock(g->cursorLock);
+		bool had = v->cursorRes != 0 || v->stagePending;
+		v->cursorRes = 0;
+		v->shownOnDevice = false;
+		if (had) v->stagePending = true;
+		IOSimpleLockUnlock(g->cursorLock);
+		if (had && v->cursorCall) thread_call_enter(v->cursorCall);
+	}
 	return setMode(h, h->curMode, false);
 }
 
@@ -1019,6 +1232,12 @@ void virtioFree(FBHW *h)
 	VHead *v = headOf(h);
 	if (v) {
 		if (g && v->index < 16 && g->heads[v->index] == v) g->heads[v->index] = nullptr;
+		if (v->cursorCall) {
+			thread_call_cancel_wait(v->cursorCall);
+			thread_call_free(v->cursorCall);
+		}
+		if (v->stage) IOFree(v->stage, CURSOR_DIM * CURSOR_DIM * 4);
+		vgDmaFree(v->cursorMem);
 		vgDmaFree(v->fbmem);
 		if (v->shadow) IOFreePageable(v->shadow, (vm_size_t)v->shadowLen);
 		if (v->modeLock) IOLockFree(v->modeLock);
@@ -1042,6 +1261,8 @@ void virtioFree(FBHW *h)
 	if (g->inflight) IODelete(g->inflight, VReq *, QMAX);
 	if (g->holes) IODelete(g->holes, VGPU::Hole, VGPU_MAX_HOLES);
 	vgDmaFree(g->qmem);
+	vgDmaFree(g->cqmem);
+	if (g->cursorLock) IOSimpleLockFree(g->cursorLock);
 	if (g->lock) IOLockFree(g->lock);
 	if (g->wakeLock) IOLockFree(g->wakeLock);
 	IODelete(g, VGPU, 1);
