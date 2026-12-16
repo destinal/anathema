@@ -184,6 +184,13 @@ def main(lab, token, keep):
     meta["unpack_rc"] = unpack(f, x)
     app = find_app(x, c["app"])
     if not app:
+        # some releases wrap the app once more (Gearboy: a zip holding Gearboy.app.zip): one more level
+        inner = [os.path.join(d, f) for d, _, fs in os.walk(x) for f in fs
+                 if f.lower().endswith((".zip", ".dmg", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2"))]
+        for i, f in enumerate(inner[:3]):
+            unpack(f, os.path.join(x, f"inner-{i}"))
+        app = find_app(x, c["app"])
+    if not app:
         meta["kind"] = "no-app"
         json.dump(meta, open(os.path.join(out, "meta.json"), "w"), indent=1)
         print(f"{token}: no .app in the download"); return 1
