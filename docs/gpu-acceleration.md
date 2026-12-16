@@ -171,15 +171,22 @@ says which cursor is used. Seen on Anthem's native window (host load 33-50), wit
 | hardware cursor | 21% | 35% | 0.1/s (the pointer never touches the framebuffer) |
 | software cursor | 26% | 65% | 1.6/s (the pointer reached the screen 1.6 times a second) |
 
-Anthem's window got the guest's pointer pictures with the hot spots AppKit reports: arrow 5,5 and I-beam 12,11. Not
-yet right or not yet checked:
-- Of the crosshair, pointing hand, resize and closed-hand cursors, none reached the host in the first test.
+Anthem's window gets each pointer picture once, with the hot spot AppKit reports: arrow 5,5, I-beam 12,11, crosshair
+11,11, pointing hand 12,8, resize 15,12 and 12,14, closed hand 15,16. The pointer also shows over a direct-scanout
+full-screen app (seen by stage 1). Details found black-box:
+- QEMU's display reads resource 0 in MOVE_CURSOR as "hidden", although the spec says the field is ignored. Moves
+  carry the resource and hot spot.
+- IOFramebuffer goes round up to 30 cursor frames holding the same picture, and hides and shows the cursor around each
+  switch. An identical picture is not uploaded again, and a hide undone within 30 ms never reaches the device.
+  Before that, the I-beam was defined about 100 times in a few seconds; now once.
+- IOFramebuffer is told the plane takes cursors up to 256x256. When it gets a refusal for size, it drew nothing at all
+  here. A larger image (Retina, an enlarged pointer) keeps its size and is cut to the 64x64 around its hot spot (a 96x96
+  test cursor arrived with hot spot 8,8). Any other refusal hides the plane.
+
+Not yet checked:
 - With the hardware cursor, QEMU's screendump and VNC grabs have no pointer. VNC viewers need the cursor
-  pseudo-encoding, which is untested here.
-- Retina (2x) cursors are untested. The cursor plane is 64x64 (the spec fixes that size). A larger image, such as a 2x
-  arrow (56x80 pixels) or a pointer enlarged in Accessibility, is refused, and IOFramebuffer then draws the pointer
-  itself (software, at the right size). It is not scaled down, which would get the size wrong. `cursorshapes`
-  includes a 96x96 cursor to check that fallback.
+  pseudo-encoding (stage 1 is adding it to Anthem's VNC server; QEMU's own is untested here).
+- Retina mode itself is untested.
 
 A composited window does worse still. A 1280x720 vktri at 72–75 app fps reaches the host 0–5 times a second, and the
 window shows 2–5 frames a second. WindowServer's software compositing sets that rate, not the app or the copy.

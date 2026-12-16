@@ -98,11 +98,13 @@ struct VHead {
 	uint32_t hotX, hotY;             // of the image the device has
 	int32_t curX, curY;              // the image's top left, as IOFramebuffer gives it
 	bool visible, shownOnDevice;     // what IOFramebuffer wants; whether the device shows a cursor now
+	bool refused;                    // the last image was refused: the plane stays hidden until one is taken
 	uint32_t cursorRes;              // the device's resource (0: none yet, or the device was reset)
 	IOBufferMemoryDescriptor *cursorMem;
 	uint8_t *cursorVa;
 	uint64_t cursorPa;
 	thread_call_t cursorCall;
+	thread_call_t hideCall;          // a hide that waits a moment (see cursorShow)
 	VGPU *g;
 };
 
@@ -625,6 +627,7 @@ uint32_t virtioStride(uint32_t width) { return (width * 4 + 255) & ~255u; }
 
 static VHead *headOf(FBHW *h) { return (VHead *)h->vhead; }
 static void cursorUpload(thread_call_param_t p0, thread_call_param_t);
+static void cursorHideLater(thread_call_param_t p0, thread_call_param_t);
 
 static bool headAlloc(FBHW *h, uint32_t index)
 {
@@ -827,7 +830,8 @@ bool virtioStart(FBHW *h)
 			why = "no memory";
 			v->stage = (uint32_t *)IOMalloc(CURSOR_DIM * CURSOR_DIM * 4);
 			v->cursorCall = thread_call_allocate(cursorUpload, v);
-			h->hwCursor = v->stage && v->cursorCall;
+			v->hideCall = thread_call_allocate(cursorHideLater, v);
+			h->hwCursor = v->stage && v->cursorCall && v->hideCall;
 		}
 	}
 	if (h->hwCursor) FB_LOG("virtio: output %u: hardware cursor (cursor queue, %u slots)", v->index, g->cqSlots);
@@ -1068,8 +1072,18 @@ void vgScanoutRelease(VGPU *g, uint32_t index, uint32_t res)
 static void cursorShow(VGPU *g, VHead *v, bool image)
 {
 	if (!v->cursorRes) return;
-	if (!v->visible) {
+	if (v->refused) {
 		if (v->shownOnDevice && cursorPost(g, UPDATE_CURSOR, v->index, 0, 0, 0, 0, 0)) v->shownOnDevice = false;
+		return;
+	}
+	if (!v->visible) {
+		// IOFramebuffer hides and shows the cursor around every switch between its cursor frames (some cursors
+		// go round 30 frames, 25 times a second): a hide that is undone within 30 ms never reaches the device
+		if (v->shownOnDevice && v->hideCall) {
+			uint64_t deadline;
+			clock_interval_to_deadline(30, kMillisecondScale, &deadline);
+			thread_call_enter_delayed(v->hideCall, deadline);
+		}
 		return;
 	}
 	int32_t x = v->curX + (int32_t)v->hotX, y = v->curY + (int32_t)v->hotY;
@@ -1121,12 +1135,35 @@ static void cursorUpload(thread_call_param_t p0, thread_call_param_t)
 	IOSimpleLockUnlock(g->cursorLock);
 }
 
+static void cursorHideLater(thread_call_param_t p0, thread_call_param_t)
+{
+	VHead *v = (VHead *)p0;
+	VGPU *g = v->g;
+	if (!g || !g->cursorLock) return;
+	IOSimpleLockLock(g->cursorLock);
+	if (!v->visible && v->shownOnDevice && cursorPost(g, UPDATE_CURSOR, v->index, 0, 0, 0, 0, 0))
+		v->shownOnDevice = false;
+	IOSimpleLockUnlock(g->cursorLock);
+}
+
 bool virtioCursorImage(FBHW *h, const uint32_t *argb, uint32_t hotX, uint32_t hotY)
 {
 	VGPU *g = (VGPU *)h->virt;
 	VHead *v = headOf(h);
 	if (!g || !v || !v->stage || !v->cursorCall || !g->cqOK || hotX >= CURSOR_DIM || hotY >= CURSOR_DIM) return false;
 	IOSimpleLockLock(g->cursorLock);
+	v->refused = false;
+	// IOFramebuffer hands the same picture over again whenever it switches between its cursor frames: that one is
+	// on the device already, only shown again
+	bool same = v->stagePending ? hotX == v->stageHotX && hotY == v->stageHotY &&
+	                                  !memcmp(v->stage, argb, CURSOR_DIM * CURSOR_DIM * 4)
+	                            : v->cursorRes && v->cursorVa && hotX == v->hotX && hotY == v->hotY &&
+	                                  !memcmp(v->cursorVa, argb, CURSOR_DIM * CURSOR_DIM * 4);
+	if (same) {
+		if (!v->stagePending) cursorShow(g, v, false);
+		IOSimpleLockUnlock(g->cursorLock);
+		return true;
+	}
 	memcpy(v->stage, argb, CURSOR_DIM * CURSOR_DIM * 4);
 	v->stageHotX = hotX;
 	v->stageHotY = hotY;
@@ -1134,6 +1171,17 @@ bool virtioCursorImage(FBHW *h, const uint32_t *argb, uint32_t hotX, uint32_t ho
 	IOSimpleLockUnlock(g->cursorLock);
 	thread_call_enter(v->cursorCall);
 	return true;
+}
+
+void virtioCursorHide(FBHW *h)
+{
+	VGPU *g = (VGPU *)h->virt;
+	VHead *v = headOf(h);
+	if (!g || !v || !g->cursorLock) return;
+	IOSimpleLockLock(g->cursorLock);
+	v->refused = true;
+	cursorShow(g, v, false);
+	IOSimpleLockUnlock(g->cursorLock);
 }
 
 void virtioCursorState(FBHW *h, int32_t x, int32_t y, bool visible)
@@ -1237,6 +1285,10 @@ void virtioFree(FBHW *h)
 		if (v->cursorCall) {
 			thread_call_cancel_wait(v->cursorCall);
 			thread_call_free(v->cursorCall);
+		}
+		if (v->hideCall) {
+			thread_call_cancel_wait(v->hideCall);
+			thread_call_free(v->hideCall);
 		}
 		if (v->stage) IOFree(v->stage, CURSOR_DIM * CURSOR_DIM * 4);
 		vgDmaFree(v->cursorMem);

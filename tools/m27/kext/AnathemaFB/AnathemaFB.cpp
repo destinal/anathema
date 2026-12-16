@@ -52,9 +52,10 @@ class AnathemaFB : public IOFramebuffer {
 	IOWorkLoop *refreshLoop;
 	IOTimerEventSource *refreshTimer;
 	static void refresh(OSObject *owner, IOTimerEventSource *t);
-	uint32_t *cursorTmp;           // virtio: the converted cursor image (IOFramebuffer calls in holding a spin lock,
-	                               // so nothing is allocated there)
-	struct CursorLog { uint32_t frame, w, h, hx, hy; bool ok; } curLog[8];
+	uint32_t *cursorTmp;           // virtio: the converted cursor image, up to kIOFBMaxCursorWidth square, and the
+	uint32_t *cursorPlane;         // 64x64 the plane gets (IOFramebuffer calls in holding a spin lock: no allocation)
+	bool virtioCursorImage(void *cursorImage, IOHardwareCursorInfo *info);
+	struct CursorLog { uint32_t frame, w, h, hx, hy; bool ok; } curLog[8], curLogLast;
 	volatile uint32_t curLogN, curLogDone;
 	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
 	// they sit with it the way the framebuffers of one GPU do
@@ -181,8 +182,9 @@ bool AnathemaFB::start(IOService *provider)
 {
 	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) : intelStart(&hw);
 	if (ok && hw.kind == kFBVirtio && hw.hwCursor) {
-		cursorTmp = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
-		if (!cursorTmp) hw.hwCursor = false;
+		cursorTmp = IONew(uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
+		cursorPlane = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
+		if (!cursorTmp || !cursorPlane) hw.hwCursor = false;
 	}
 	if (!ok) return false;
 	if (hw.kind == kFBVirtio && virtioScanouts(&hw) > 1) {
@@ -217,7 +219,7 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 	while (fb->curLogDone != fb->curLogN) {
 		const CursorLog &l = fb->curLog[fb->curLogDone % 8];
 		FB_LOG("virtio: output %u: cursor image %u: %ux%u, hot spot %u,%u: %s", fb->hw.head, l.frame, l.w, l.h, l.hx,
-		       l.hy, l.ok ? "cursor plane" : "refused (IOFramebuffer draws it)");
+		       l.hy, l.ok ? "cursor plane" : "refused (plane hidden)");
 		fb->curLogDone++;
 	}
 	virtioRefresh(&fb->hw);
@@ -247,7 +249,8 @@ void AnathemaFB::free()
 {
 	OSSafeReleaseNULL(refreshTimer);
 	OSSafeReleaseNULL(refreshLoop);
-	if (cursorTmp) IODelete(cursorTmp, uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
+	if (cursorTmp) IODelete(cursorTmp, uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
+	if (cursorPlane) IODelete(cursorPlane, uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
 	OSSafeReleaseNULL(hw.apertureMap);
 	OSSafeReleaseNULL(hw.mmioMap);
 	if (hw.kind == kFBVirtio) virtioFree(&hw);
@@ -472,10 +475,61 @@ IOReturn AnathemaFB::getDDCBlock(IOIndex, UInt32 block, IOSelect, IOOptionBits, 
 	return kIOReturnSuccess;
 }
 
+// virtio: the plane is 64x64, but IOFramebuffer is told the largest cursor it has (kIOFBMaxCursorWidth), so it never
+// falls back for size: what it does instead of a refused hardware cursor (here: drew nothing at all, and the plane kept
+// the previous picture) is worse than a cursor cut to the plane. A bigger image (Retina, an enlarged pointer) keeps its
+// size and is cut to the 64x64 around its hot spot, which keeps the tip.
+bool AnathemaFB::virtioCursorImage(void *cursorImage, IOHardwareCursorInfo *info)
+{
+	const uint32_t D = FB_CURSOR_DIM, MAX = kIOFBMaxCursorWidth;
+	bzero(cursorTmp, MAX * MAX * 4);
+	IOHardwareCursorDescriptor desc = {};
+	desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
+	desc.width = desc.height = MAX;
+	desc.bitDepth = 32;
+	info->majorVersion = kHardwareCursorInfoMajorVersion;
+	info->hardwareCursorData = (UInt8 *)cursorTmp;
+	if (!convertCursorImage(cursorImage, &desc, info)) return false;
+	uint32_t w = info->cursorWidth, h = info->cursorHeight, hx = info->cursorHotSpotX, hy = info->cursorHotSpotY;
+	if (!w || !h || w > MAX || h > MAX || hx >= w || hy >= h) return false;
+	uint32_t ox = 0, oy = 0;
+	if (w > D) ox = hx > 8 ? (hx - 8 < w - D ? hx - 8 : w - D) : 0;
+	if (h > D) oy = hy > 8 ? (hy - 8 < h - D ? hy - 8 : h - D) : 0;
+	bzero(cursorPlane, D * D * 4);
+	for (uint32_t y = 0; y < D && oy + y < h; y++)
+		for (uint32_t x = 0; x < D && ox + x < w; x++) cursorPlane[y * D + x] = cursorTmp[(oy + y) * w + ox + x];
+	return ::virtioCursorImage(&hw, cursorPlane, hx - ox, hy - oy);
+}
+
 IOReturn AnathemaFB::setCursorImage(void *cursorImage)
 {
 	if (!hw.hwCursor) return kIOReturnUnsupported;
-	uint32_t *tmp = hw.kind == kFBVirtio ? cursorTmp : IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
+	if (hw.kind == kFBVirtio) {
+		IOHardwareCursorInfo info = {};
+		bool ok = virtioCursorImage(cursorImage, &info);
+		// IOFramebuffer's first call is a probe that is meant to fail. Any other failure: the plane must not keep
+		// showing the previous picture while IOFramebuffer handles the cursor some other way.
+		if (!ok) virtioCursorHide(&hw);
+		// noted here (a spin lock is held: no logging), logged by the refresh timer, the first 64. A refused image
+		// has no converted size: the one IOFramebuffer holds is logged instead.
+		// only a picture different from the last one logged (IOFramebuffer goes round its cursor frames with the
+		// same one in each)
+		uint32_t frame = (uint32_t)(uintptr_t)cursorImage;
+		CursorLog l = {frame, info.cursorWidth, info.cursorHeight, info.cursorHotSpotX, info.cursorHotSpotY, ok};
+		if (!ok && priv)
+			l = {frame, (uint32_t)priv->cursorSize[0 != frame].width, (uint32_t)priv->cursorSize[0 != frame].height,
+			     (uint32_t)priv->hotSpot[0 != frame].x, (uint32_t)priv->hotSpot[0 != frame].y, ok};
+		bool fresh = l.w != curLogLast.w || l.h != curLogLast.h || l.hx != curLogLast.hx || l.hy != curLogLast.hy ||
+		             l.ok != curLogLast.ok;
+		if (fresh && curLogN - curLogDone < 8 && curLogN < 64) {
+			curLog[curLogN % 8] = l;
+			curLogLast = l;
+			__sync_synchronize();
+			curLogN++;
+		}
+		return ok ? kIOReturnSuccess : kIOReturnUnsupported;
+	}
+	uint32_t *tmp = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
 	if (!tmp) return kIOReturnNoMemory;
 	bzero(tmp, FB_CURSOR_DIM * FB_CURSOR_DIM * 4);
 	IOHardwareCursorDescriptor desc = {};
@@ -494,19 +548,9 @@ IOReturn AnathemaFB::setCursorImage(void *cursorImage)
 				for (int x = FB_CURSOR_DIM - 1; x >= 0; x--)
 					tmp[y * FB_CURSOR_DIM + x] = (uint32_t)x < w ? tmp[y * w + x] : 0;
 			}
-		ok = hw.kind == kFBVirtio ? virtioCursorImage(&hw, tmp, info.cursorHotSpotX, info.cursorHotSpotY)
-		                          : intelCursorImage(&hw, tmp);
+		ok = intelCursorImage(&hw, tmp);
 	}
-	// which pointer images go to the cursor plane and which IOFramebuffer has to draw itself: noted here (a spin
-	// lock is held: no logging) and logged by the refresh timer, the first 64
-	if (hw.kind == kFBVirtio && curLogN - curLogDone < 8 && curLogN < 64) {
-		CursorLog &l = curLog[curLogN % 8];
-		l = {(uint32_t)(uintptr_t)cursorImage, info.cursorWidth, info.cursorHeight, info.cursorHotSpotX,
-		     info.cursorHotSpotY, ok};
-		__sync_synchronize();
-		curLogN++;
-	}
-	if (tmp != cursorTmp) IODelete(tmp, uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
+	IODelete(tmp, uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
 	return ok ? kIOReturnSuccess : kIOReturnUnsupported;
 }
 
