@@ -37,6 +37,10 @@ Target: macOS 27.3, the final release (26C62). The QEMU column was re-booted on 
 
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
 
+### 2026-12-15 (native-core on 26C62)
+
+- anathema-core on 26C62 (branch native-core-26c62): importcheck looked for the Rosetta cryptex's x86 caches only in System/x86Support, which 26C62 does not ship, so `build` stopped at the aot step; it now falls back to System/Library/dyld (4036096b). The container is sized from the writer's block estimate + 2 GiB and System/x86Support stays out (07c7d21e, 79ff6a92): 26C62 needs a 29.94 GB container, the stick 30.15 GB, under the 30.5 GB of the smallest 32 GB stick. Seen in QEMU (Anthem): the 26C62 stick from the entry lists (pack store) boots to the desktop with autologin, and again after a restart.
+
 ### 2026-12-15
 
 - 2026-12-15 26C62: Anathema now targets the final macOS 27.3 (build 26C62) instead of the release candidate. A build from 27 alone on Linux (steps 05, 10 with `TAHOE=none`, 20, 30, 40, 50, 81, 82, 70) booted to the desktop in QEMU with 4 CPUs and the e1000e stick: kernel `xnu-13432.61.2~6`, Finder, Dock and menu bar clock. There is no 26C62 KDK; the 26C60 KDK carries the same kernel (its `kernel.release.t6030` is byte-identical to the one on a 26C62 Mac), and the pins are set once in `pipeline/builds.conf` and `kdk/pin.rs`. Every kernel and loader patch is re-derived and tied to a symbol and offset (`tools/m27/r273/PORT-26C62.md`, test `patches_vs_kernel`), the dyld cache patches are found by symbol, and #119 to #123 and #125 are included. Found on the way: the dmg reader loaded one raw 18 GB chunk into memory (killed on a 15 GB box), now read in place.
