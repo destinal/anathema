@@ -159,8 +159,9 @@ struct AnaSlot {
 		return NO;
 	}
 	ana_args a{};
+	uint64_t zero = _vk->zeroAddr();
 	for (int i = 0; i < ANA_MAX_BUFFERS; i++) {
-		a.buffer_addr[i] = _slots[i].addr;
+		a.buffer_addr[i] = _slots[i].addr ? _slots[i].addr : zero; // length stays 0: reads give 0, writes are dropped
 		a.buffer_len[i] = _slots[i].len;
 	}
 	a.grid[0] = (uint32_t)grid.width; a.grid[1] = (uint32_t)grid.height; a.grid[2] = (uint32_t)grid.depth;

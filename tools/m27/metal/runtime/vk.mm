@@ -249,6 +249,15 @@ bool AnaVk::init(std::string &why)
 	return true;
 }
 
+uint64_t AnaVk::zeroAddr()
+{
+	std::call_once(zeroOnce, [this] {
+		if (alloc(65536, true, zeroPage) && zeroPage.map)
+			memset(zeroPage.map, 0, 65536);
+	});
+	return zeroPage.addr;
+}
+
 bool AnaVk::alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why)
 {
 	out = AnaAlloc();

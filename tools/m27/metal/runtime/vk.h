@@ -53,6 +53,11 @@ public:
 
 	bool alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why = nullptr);
 	void free(AnaAlloc &a);
+	// a zeroed, never written 64 KiB buffer: the address of unbound buffer slots, so that no access through them
+	// reaches address 0 even when a driver runs a load the bounds check skips (lavapipe did, RT-1-20)
+	uint64_t zeroAddr();
+	std::once_flag zeroOnce;
+	AnaAlloc zeroPage;
 	std::atomic<uint64_t> allocated{0};
 	std::atomic<uint64_t> heapUsed[VK_MAX_MEMORY_HEAPS] = {};
 
