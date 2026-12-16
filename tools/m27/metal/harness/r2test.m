@@ -911,6 +911,35 @@ static void textureCases(void)
 		result("tex-half", ok && rOK && wOK, @"read %04x %04x %04x %04x write %04x %04x %04x %04x", o[0], o[1], o[2], o[3], back[0], back[1], back[2],
 		       back[3]);
 	}
+	// heaps: resources from a heap, its accounting, a texture from it used by a kernel
+	{
+		MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+		hd.size = 4 << 20;
+		hd.storageMode = MTLStorageModePrivate;
+		id<MTLHeap> h = [dev newHeapWithDescriptor:hd];
+		id<MTLBuffer> b = [h newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+		NSUInteger u1 = h.usedSize;
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+		td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+		td.storageMode = MTLStorageModePrivate;
+		id<MTLTexture> t = [h newTextureWithDescriptor:td];
+		BOOL ok = h && b && t && u1 >= 4096 && h.usedSize > u1 && [h maxAvailableSizeWithAlignment:256] <= hd.size - h.usedSize;
+		ok = ok && runKernel(kernelNamed(@"k_write"), MTLSizeMake(16, 16, 1), @[t], @[], @[]);
+		uint8_t px[4] = {0};
+		if (t) {
+			id<MTLBuffer> rb = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+			[bl copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(3, 5, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:rb
+			  destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
+			[bl endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			memcpy(px, rb.contents, 4);
+		}
+		ok = ok && px[0] == 3 && px[1] == 5;
+		result("heap", ok, @"heap 4 MiB: used %lu after a buffer, %lu after a texture; texel (3,5) = %d %d", (unsigned long)u1, (unsigned long)h.usedSize, px[0], px[1]);
+	}
 	// linear textures over buffers: read one, write another, the buffers see the texels
 	{
 		id<MTLBuffer> rb = [dev newBufferWithLength:16 * 32 options:MTLResourceStorageModeShared];

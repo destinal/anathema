@@ -14,6 +14,8 @@
 @interface MTLTargetDeviceArchitecture : NSObject
 @end
 
+id<MTLHeap> anaNewHeap(AnaDevice *d, MTLHeapDescriptor *desc);
+
 @implementation AnaDevice {
 	AnaVk *_vk;
 	io_connect_t _port;
@@ -165,7 +167,19 @@
 {
 	return (MTLSizeAndAlign){(length + 255) & ~(NSUInteger)255, 256}; // R4.3.9
 }
-- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc { return (MTLSizeAndAlign){0, 256}; }
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc
+{
+	// an estimate for heap budgeting: all levels, layers and samples of the texture, tightly packed
+	const AnaFormat *f = anaFormat(desc.pixelFormat);
+	uint64_t bytes = 0, w = desc.width, h = desc.height, dpt = desc.depth;
+	for (NSUInteger l = 0; f && l < desc.mipmapLevelCount; l++) {
+		uint64_t bw = (std::max<uint64_t>(1, w >> l) + f->blockW - 1) / f->blockW, bh = (std::max<uint64_t>(1, h >> l) + f->blockH - 1) / f->blockH;
+		bytes += bw * bh * std::max<uint64_t>(1, dpt >> l) * f->bytes;
+	}
+	bool cube = desc.textureType == MTLTextureTypeCube || desc.textureType == MTLTextureTypeCubeArray;
+	bytes *= desc.arrayLength * (cube ? 6 : 1) * std::max<NSUInteger>(1, desc.sampleCount);
+	return (MTLSizeAndAlign){(NSUInteger)((bytes + 65535) & ~65535ull), 65536};
+}
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)f { return 256; }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)f { return 256; }
 
@@ -326,7 +340,7 @@
 	return [[AnaTexture alloc] initWithDevice:self descriptor:d surface:s plane:p];
 }
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d { return [[AnaSamplerState alloc] initWithDevice:self descriptor:d]; }
-- (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d { anaLog("heaps are T3"); return nil; }
+- (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d { return anaNewHeap(self, d); }
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)d
 {
 	return [[AnaDepthStencilState alloc] initWithDevice:self descriptor:d];
@@ -365,3 +379,89 @@
 	});
 }
 @end
+
+// ---- heaps (R4.3.x): accounting only. Each resource is its own allocation (no sub-allocation, no aliasing: a
+// placement heap's offsets are recorded but resources never share memory) ----
+@interface AnaHeap : AnaObject <MTLHeap>
+@end
+@implementation AnaHeap {
+	MTLHeapDescriptor *_desc;
+	std::atomic<uint64_t> _used;
+}
+- (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLHeapDescriptor *)desc
+{
+	if (!(self = [super initWithDevice:d]))
+		return nil;
+	_desc = [desc copy];
+	_used = 0;
+	return self;
+}
+- (id<MTLDevice>)device { return self.anaDevice; }
+- (MTLStorageMode)storageMode { return _desc.storageMode; }
+- (MTLCPUCacheMode)cpuCacheMode { return _desc.cpuCacheMode; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return _desc.hazardTrackingMode; }
+- (MTLResourceOptions)resourceOptions
+{
+	return ((NSUInteger)_desc.storageMode << MTLResourceStorageModeShift) | ((NSUInteger)_desc.cpuCacheMode << MTLResourceCPUCacheModeShift) |
+	       ((NSUInteger)_desc.hazardTrackingMode << MTLResourceHazardTrackingModeShift);
+}
+- (NSUInteger)size { return _desc.size; }
+- (NSUInteger)usedSize { return (NSUInteger)_used.load(); }
+- (NSUInteger)currentAllocatedSize { return _desc.size; }
+- (MTLHeapType)type { return _desc.type; }
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
+{
+	uint64_t u = _used.load();
+	return u >= _desc.size ? 0 : (NSUInteger)((_desc.size - u) & ~(uint64_t)(std::max<NSUInteger>(alignment, 1) - 1));
+}
+- (MTLResourceOptions)optionsFor:(MTLResourceOptions)o
+{
+	// resources take the heap's storage mode (Metal requires them to match)
+	return (o & ~(MTLResourceOptions)MTLResourceStorageModeMask) | ((NSUInteger)_desc.storageMode << MTLResourceStorageModeShift);
+}
+- (BOOL)take:(uint64_t)n
+{
+	uint64_t u = _used.load();
+	do {
+		if (u + n > _desc.size)
+			return NO;
+	} while (!_used.compare_exchange_weak(u, u + n));
+	return YES;
+}
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+{
+	MTLSizeAndAlign sa = [self.anaDevice heapBufferSizeAndAlignWithLength:length options:options];
+	if (_desc.type != MTLHeapTypePlacement && ![self take:sa.size])
+		return nil;
+	return [self.anaDevice newBufferWithLength:length options:[self optionsFor:options]];
+}
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset
+{
+	if (offset + length > _desc.size)
+		return nil;
+	return [self.anaDevice newBufferWithLength:length options:[self optionsFor:options]];
+}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d
+{
+	MTLSizeAndAlign sa = [self.anaDevice heapTextureSizeAndAlignWithDescriptor:d];
+	if (_desc.type != MTLHeapTypePlacement && ![self take:sa.size])
+		return nil;
+	MTLTextureDescriptor *x = [d copy];
+	x.storageMode = _desc.storageMode;
+	return [self.anaDevice newTextureWithDescriptor:x];
+}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset
+{
+	MTLTextureDescriptor *x = [d copy];
+	x.storageMode = _desc.storageMode;
+	return [self.anaDevice newTextureWithDescriptor:x];
+}
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
+@end
+
+id<MTLHeap> anaNewHeap(AnaDevice *d, MTLHeapDescriptor *desc)
+{
+	if (!desc.size)
+		return nil;
+	return [[AnaHeap alloc] initWithDevice:d descriptor:desc];
+}
