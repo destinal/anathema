@@ -1009,6 +1009,8 @@ impl<'a> Lifter<'a> {
                 };
                 format!("u64 t = {}; c->x[30] = {}; {}{call}{}{}", x(rn), self.img(pc + 4), self.fsave(), self.fload(), self.eh_check(u, pc))
             }
+            // Go programs: `ret xN`, N != 30, is a jump to xN that keeps x30 (Go's tail calls; clif.rs has more)
+            Ret { rn } if rn != 30 && self.p.go => format!("{}aot_icall(c, {}); return;", self.fsave(), x(rn)),
             Ret { .. } => format!("{}return;", self.fsave()),
             Eret => self.unsup(pc, word, "eret"),
             Hint { .. } => String::new(),
@@ -1989,6 +1991,22 @@ mod eh_tests {
             out.contains("if (e == AOT_RESUME) { switch (CJMP(c) - IMG(0)) { case 0x1004: goto L_100001004; case 0x1008: goto L_100001008; } aot_bad_resume(c); return; }"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn ret_through_another_register_is_a_tail_call() {
+        // `ret x1` (0xd65f0020) jumps to x1 and keeps x30: Go's wrapper for a method of an embedded interface. As a
+        // plain return it skipped the method (irbis-zen: the caller read its own x2 as the method's error result)
+        // (a pending jump when x1 is a return site). Other programs keep a return: dav1d's asm returns with `ret x15`.
+        let m = macho();
+        let mut p = prog(0x5400_0001);
+        let pc = BASE + 0x1000 + 4 * 2;
+        p.insns.insert(pc, (0xd65f_0020, decode(0xd65f_0020)));
+        assert_eq!(lift(&p, &m, 2), "return;");
+        p.go = true;
+        assert_eq!(lift(&p, &m, 2), "aot_icall(c, c->x[1]); return;");
+        p.insns.insert(pc, (0xd65f_03c0, decode(0xd65f_03c0)));
+        assert_eq!(lift(&p, &m, 2), "return;");
     }
 
     #[test]

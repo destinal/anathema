@@ -9,6 +9,9 @@
 //  3: a signal handler's locals are on the signal stack
 //  4: goexit: a goroutine's function returns to goexit + 4, which is goexit's `bl goexit1` (Go's newproc1 sets that lr
 //     for every goroutine), neither a function start nor a return site
+//  5: `ret x1`: a jump to x1 that keeps x30, the tail call of Go's wrapper for a method of an embedded interface
+//     (irbis-zen: webview.(*requestFinalizer).URL). Lifted as a plain return it skipped the method: the caller got
+//     its own x2 back as the error word, and fmt crashed printing that "error".
 // Build: clang -target arm64-apple-macos14 -O1 tests/go_resume_test.c -o grt (Linux: -isysroot $SDK -fuse-ld=lld);
 //   recompile with each backend, run; the output has to match tests/go_resume_test.expected.
 #include <signal.h>
@@ -50,6 +53,13 @@ __asm__(".text\n.p2align 2\n"
         // goexit as Go's: a nop, then the call a returning goroutine function lands on
         ".globl _t_goexit\n_t_goexit: nop\n bl _t_exit1\n brk #1\n"
         // a goroutine's first function, entered with lr = goexit + 4 (newproc1, gostartcall)
+        // long t_m(long x): 3x, and x2 = 0 (the error word of a Go (T, error) result)
+        ".globl _t_m\n_t_m: add x0, x0, x0, lsl #1\n mov x2, #0\n ret\n"
+        // the wrapper: the method from the "itab" in x1, then `ret x1` into it
+        ".globl _t_wrap\n_t_wrap: ldr x1, [x1]\n ret x1\n"
+        // long t_call5(long x, void *itab): calls the wrapper with x2 = 99; x0 + x2 after it (3x when the method ran)
+        ".globl _t_call5\n_t_call5: stp x29, x30, [sp, #-16]!\n mov x29, sp\n mov x2, #99\n"
+        " adrp x9, _t_wrap@PAGE\n add x9, x9, _t_wrap@PAGEOFF\n blr x9\n add x0, x0, x2\n ldp x29, x30, [sp], #16\n ret\n"
         ".globl _t_spawn\n_t_spawn: adrp x30, _t_goexit@PAGE\n add x30, x30, _t_goexit@PAGEOFF\n add x30, x30, #4\n b _g3_body\n");
 
 static gobuf g1, g2;
@@ -79,6 +89,8 @@ __attribute__((noinline)) static long t_run(void) {
 
 static gobuf gm, g3, gx;
 void t_spawn(void);
+long t_m(long x);
+long t_call5(long x, void *itab);
 void g3_body(void) { trace[nt++] = 31; }  // returns: to goexit + 4
 void t_exit1(void) {
   trace[nt++] = 32;
@@ -124,5 +136,7 @@ int main(void) {
   printf("4 %ld:", n);
   for (int i = 0; i < nt; i++) printf(" %ld", trace[i]);
   printf("\n");
+  void *itab[1] = {(void *)t_m};
+  printf("5 %ld\n", t_call5(7, itab));
   return 0;
 }

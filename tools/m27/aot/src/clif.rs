@@ -2915,6 +2915,17 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 self.fload();
                 self.eh_check(pc);
             }
+            // Go programs: `ret xN` with N != 30 jumps to xN and leaves x30 alone. Go makes tail calls with it (method
+            // wrappers for an embedded interface: `ldp x1, x0, [x0]; ldr x1, [x1, #m]; ret x1`); to a return site it is
+            // a pending jump that the caller's frame takes. Elsewhere it stays a return: hand-written asm (dav1d) keeps
+            // its own return address in x15 and returns with `ret x15`.
+            Ret { rn } if rn != 30 && self.lf.p.go => {
+                let x = self.x(rn);
+                self.sync();
+                self.fsave();
+                self.tail_rt("aot_icall", &[self.c, x]);
+                self.dead();
+            }
             Ret { .. } => {
                 self.exit_ret();
                 self.dead();
