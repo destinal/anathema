@@ -622,6 +622,28 @@ static void t2Cases(void)
 		BOOL ok = p && r[0] == 512 && r[1] == 0 && r[2] != 0 && r[3] == 0xeeeeeeeeeeeeeeeeull;
 		result("visibility", ok, @"counting %llu (want 512), clipped %llu (want 0), boolean %llu (want non-zero), untouched %llx", r[0], r[1], r[2], r[3]);
 	}
+	// R4.7.46: a pipeline with two colour formats drawn into a pass with only the first attachment (output 1 dropped)
+	{
+		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA8Unorm, 4, 4, NO, rtu);
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = [t2Lib newFunctionWithName:@"v_pos"];
+		d.fragmentFunction = [t2Lib newFunctionWithName:@"f_red"];
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+		d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
+		NSError *pe = nil;
+		id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d error:&pe];
+		static const float v[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
+		uint8_t c[4] = {0};
+		if (p) {
+			t2Pass(rt, black, nil, ^(id<MTLRenderCommandEncoder> en) {
+				[en setRenderPipelineState:p];
+				[en setVertexBytes:v length:sizeof v atIndex:0];
+				[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			});
+			px8(rt, 1, 1, c);
+		}
+		result("R4.7.46", p && c[0] == 255 && c[3] == 255, @"two-target pipeline in a one-attachment pass: (%d,%d,%d,%d) want red", c[0], c[1], c[2], c[3]);
+	}
 	// framebuffer fetch ([[color(0)]] input): the second and third draws read what the previous one wrote
 	{
 		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA8Unorm, 8, 8, NO, rtu);

@@ -440,13 +440,20 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
 	VkPipelineColorBlendAttachmentState blends[8];
 	VkFormat formats[8];
-	for (uint32_t i = 0; i < _targetCount; i++) {
-		blends[i] = _targets[i].blend;
-		const AnaFormat *f = anaFormat(_targets[i].format);
-		formats[i] = f ? f->vk : VK_FORMAT_UNDEFINED;
+	// the pass's formats (R4.7.46): outputs to attachments the pass lacks, or holds in another format, are dropped
+	uint32_t ncolor = 0;
+	for (uint32_t i = 0; i < 8; i++)
+		if (key.color[i]) ncolor = i + 1;
+	for (uint32_t i = 0; i < ncolor; i++) {
+		const AnaFormat *f = i < _targetCount ? anaFormat(_targets[i].format) : nullptr;
+		formats[i] = (VkFormat)key.color[i];
+		if (f && f->vk == formats[i])
+			blends[i] = _targets[i].blend;
+		else
+			blends[i] = VkPipelineColorBlendAttachmentState{}; // writes nothing
 	}
 	VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-	cb.attachmentCount = _targetCount;
+	cb.attachmentCount = ncolor;
 	cb.pAttachments = blends;
 	static const VkDynamicState dyn[] = {
 		VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
@@ -463,11 +470,10 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	dsi.dynamicStateCount = (uint32_t)dynv.size();
 	dsi.pDynamicStates = dynv.data();
 	VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-	rci.colorAttachmentCount = _targetCount;
+	rci.colorAttachmentCount = ncolor;
 	rci.pColorAttachmentFormats = formats;
-	const AnaFormat *df = anaFormat(_depthFormat), *sf = anaFormat(_stencilFormat);
-	rci.depthAttachmentFormat = df && df->depth ? df->vk : VK_FORMAT_UNDEFINED;
-	rci.stencilAttachmentFormat = sf && sf->stencil ? sf->vk : VK_FORMAT_UNDEFINED;
+	rci.depthAttachmentFormat = (VkFormat)key.depth;
+	rci.stencilAttachmentFormat = (VkFormat)key.stencil;
 	VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rci};
 	gp.stageCount = nst;
 	gp.pStages = st;
@@ -538,6 +544,7 @@ struct AnaStage {
 	BOOL _dirty, _hasDepth, _hasStencil;
 	NSMutableArray<AnaTexture *> *_written; // attachments and resolve targets: IOSurface write-back at the end
 	VkImageView _colorViews[8];             // the pass's colour attachments, for framebuffer fetch (set 1)
+	AnaRenderVariantKey _passKey;           // its attachment formats
 	VkDescriptorSet _fetchSet;
 	// visibility results (occlusion queries): one query per setVisibilityResultMode span, summed per offset at completion
 	AnaBuffer *_visBuf;
@@ -581,6 +588,7 @@ struct AnaStage {
 		dims(t, c.level);
 		a.imageView = [t attachmentView:(uint32_t)c.level layer:(uint32_t)(t.textureType == MTLTextureType3D ? c.depthPlane : c.slice)];
 		_colorViews[i] = a.imageView;
+		_passKey.color[i] = (int)t.format->vk;
 		a.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		a.loadOp = loadOp(c.loadAction);
 		// Unknown and DontCare are kept as Store: always an outcome Metal allows (R4.7.38)
@@ -621,6 +629,7 @@ struct AnaStage {
 		depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 		depth.clearValue.depthStencil.depth = (float)da.clearDepth;
 		_hasDepth = YES;
+		_passKey.depth = (int)dt.format->vk;
 	}
 	if (stt && stt.format->stencil) {
 		MTLRenderPassStencilAttachmentDescriptor *sa = d.stencilAttachment;
@@ -632,6 +641,7 @@ struct AnaStage {
 		stencil.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 		stencil.clearValue.depthStencil.stencil = sa.clearStencil;
 		_hasStencil = YES;
+		_passKey.stencil = (int)stt.format->vk;
 		if (dt && dt != stt && dt.format->stencil)
 			anaLog("render pass: separate depth and stencil textures (R4.8.7): using each one's own aspect");
 	}
@@ -982,7 +992,7 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 		anaLog("draw %s", _ended ? "after endEncoding" : "without a pipeline state");
 		return NO;
 	}
-	AnaRenderVariantKey key;
+	AnaRenderVariantKey key = _passKey;
 	key.topologyClass = prim == MTLPrimitiveTypePoint ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
 	                  : (prim == MTLPrimitiveTypeLine || prim == MTLPrimitiveTypeLineStrip) ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
 	                                                                                        : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;

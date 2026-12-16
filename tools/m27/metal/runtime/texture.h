@@ -5,6 +5,7 @@
 #import "formats.h"
 #include <IOSurface/IOSurfaceRef.h>
 #include <map>
+#include <array>
 #include <tuple>
 
 // the Vulkan image of a texture and of all its views
@@ -67,9 +68,14 @@ struct AnaRenderVariantKey {
 	int topologyClass = 3;      // VkPrimitiveTopology of the class (point list, line list, triangle list)
 	int fill = 0;               // MTLTriangleFillMode
 	int depthClamp = 0;         // MTLDepthClipMode
+	// the pass's attachment formats (VkFormat; 0 = none): Vulkan needs the pipeline's to match them, Metal draws a state
+	// whose formats name attachments the pass lacks with those outputs dropped (R4.7.46)
+	std::array<int, 8> color{};
+	int depth = 0, stencil = 0;
 	bool operator<(const AnaRenderVariantKey &o) const
 	{
-		return std::tie(topologyClass, fill, depthClamp) < std::tie(o.topologyClass, o.fill, o.depthClamp);
+		return std::tie(topologyClass, fill, depthClamp, color, depth, stencil) <
+		       std::tie(o.topologyClass, o.fill, o.depthClamp, o.color, o.depth, o.stencil);
 	}
 };
 
