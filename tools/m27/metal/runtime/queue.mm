@@ -167,36 +167,42 @@ struct AnaSlot {
 		a.const_addr = _pipe.constData->a.addr;
 		[_cb keepObject:_pipe];
 	}
-	VkBuffer argsBuf = VK_NULL_HANDLE;
-	uint64_t argsOff = 0;
-	uint64_t argsAddr = [_cb upload:&a length:sizeof a buffer:&argsBuf offset:&argsOff];
-	if (!argsAddr)
-		return NO;
 	VkCommandBuffer cb = [_cb vkcb];
+	if (p != _bound) {
+		_vk->vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+		_bound = p;
+	}
 	if (ind) {
+		VkBuffer argsBuf = VK_NULL_HANDLE;
+		uint64_t argsOff = 0;
+		uint64_t argsAddr = [_cb upload:&a length:sizeof a buffer:&argsBuf offset:&argsOff];
+		if (!argsAddr)
+			return NO;
 		// the indirect group counts also go into the argument block, for the grid builtins
 		[_cb keepBuffer:ind];
 		VkBufferCopy c{indOff, argsOff + ANA_ARGS_OFF_TGCOUNT, 12};
 		_vk->vkCmdCopyBuffer(cb, ind.mem->a.buf, argsBuf, 1, &c);
 		fullBarrier(_vk, cb);
-	}
-	if (p != _bound) {
-		_vk->vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
-		_bound = p;
-	}
-	_vk->vkCmdPushConstants(cb, _vk->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, &argsAddr);
-	if (ind)
+		_vk->vkCmdPushConstants(cb, _vk->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, &argsAddr);
 		_vk->vkCmdDispatchIndirect(cb, ind.mem->a.buf, indOff);
-	else {
-		// counts past the device limit are split, with the group base in the argument block (R4.7.12)
+	} else {
+		// counts past the device's limit run as several dispatches, each with its group base in its argument
+		// block (R4.7.12; lavapipe allows 65535 groups per axis: a 16 MiB histogram needs 65536)
 		const uint32_t *mx = _vk->props.limits.maxComputeWorkGroupCount;
-		if (groups.width > mx[0] || groups.height > mx[1] || groups.depth > mx[2]) {
-			anaLog("dispatch of %lux%lux%lu groups past the device limit", (unsigned long)groups.width,
-			       (unsigned long)groups.height, (unsigned long)groups.depth);
-			return NO;
-		}
-		if (groups.width && groups.height && groups.depth)
-			_vk->vkCmdDispatch(cb, (uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth);
+		uint64_t n[3] = {groups.width, groups.height, groups.depth};
+		for (uint64_t z = 0; z < n[2]; z += mx[2])
+			for (uint64_t y = 0; y < n[1]; y += mx[1])
+				for (uint64_t x = 0; x < n[0]; x += mx[0]) {
+					a.tg_base[0] = (uint32_t)x;
+					a.tg_base[1] = (uint32_t)y;
+					a.tg_base[2] = (uint32_t)z;
+					uint64_t argsAddr = [_cb upload:&a length:sizeof a];
+					if (!argsAddr)
+						return NO;
+					_vk->vkCmdPushConstants(cb, _vk->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, &argsAddr);
+					_vk->vkCmdDispatch(cb, (uint32_t)std::min<uint64_t>(mx[0], n[0] - x), (uint32_t)std::min<uint64_t>(mx[1], n[1] - y),
+					                   (uint32_t)std::min<uint64_t>(mx[2], n[2] - z));
+				}
 	}
 	if (_type == MTLDispatchTypeSerial)
 		fullBarrier(_vk, cb); // Serial: each dispatch sees the previous one's writes (R4.7.10)
