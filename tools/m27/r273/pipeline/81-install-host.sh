@@ -7,7 +7,10 @@
 # unless KEEP_TREE=1.
 # M27_AUTOLOGIN=1 (default 0) passes --autologin to m27-apply: test builds only, the payload (step 50) needs it too.
 #   inputs : $DEBDIR/$NAME.inst.img (main tar at MiB 1), $DEBDIR/$NAME.{overlay,signed}.tar, $WORK/payload (50-payload)
-#   outputs: $WORK/tree273 (+ .meta.json), $DEBDIR/$NAME.container.img (sparse raw APFS container), $WORK/target_uuid
+#   outputs: $WORK/tree273 (+ .meta.json), $DEBDIR/$NAME.container.img (sparse raw APFS container), $WORK/target_uuid,
+#            $WORK/trustcache.bin (+ trustcache.tsv, the per-slice report): the cdhashes of the m27aot builds and of the
+#            Apple x86_64 binaries shipped unchanged, for AnathemaAMFI (step 70 compiles it in). It RELAXES A SECURITY
+#            CHECK: those binaries pass `anchor apple` (tools/m27/kext/README.md). M27_TRUST_CACHE=0 writes none.
 # The GPT wrap and the qcow2 conversion are step 82.
 set -euo pipefail
 . "$(dirname "$0")/config.sh"
@@ -17,6 +20,7 @@ TREE=${TREE:-$WORK/tree273}; META=$TREE.meta.json
 [ -d "$WORK/payload" ] || die "run 50-payload.sh first ($WORK/payload)"
 [ -e "$TREE" ] && [ "${FORCE:-}" != 1 ] && die "$TREE exists (FORCE=1 to replace it)"
 rm -rf "$TREE" "$META"; mkdir -p "$TREE"
+rm -f "$WORK/trustcache.bin" "$WORK/trustcache.tsv"   # a list always belongs to the volume made below
 # $NAME.main.mb exists once assemble_inst.sh (60) ran; without it read to the end of the image (m27-untar stops at the tar end)
 MAIN_MB=$(cat "$DEBDIR/$NAME.main.mb" 2>/dev/null || true)
 log "untar main (${MAIN_MB:-all} MiB), overlay, signed"
@@ -29,6 +33,12 @@ AUTOLOGIN=; [ "$M27_AUTOLOGIN" = 1 ] && AUTOLOGIN=1
 if [ -n "$AUTOLOGIN" ]; then log "apply (replaces guest/apply.sh), AUTOLOGIN on: test build"; else log "apply (replaces guest/apply.sh), autologin off: the login window"; fi
 "$AM" m27-apply "$TREE" --payload "$WORK/payload" --meta "$META" ${AUTOLOGIN:+--autologin} ${DONOR_DSLOCAL:+--donor-dslocal "$DONOR_DSLOCAL"}
 UUID=$(python3 -c 'import uuid; print(str(uuid.uuid4()).upper())')
+# the trust cache: from the finished tree, so it lists exactly what the volume holds, and stamped with its UUID
+if [ "${M27_TRUST_CACHE:-1}" = 1 ]; then
+	log "trust cache (m27aot builds and unchanged Apple x86_64 binaries)"
+	nice -n 10 "$AM" m27-trust-cache "$TREE" --uuid "$UUID" --aot-list "$WORK/payload/aot/list.tsv" \
+		--out "$WORK/trustcache.bin" --report "$WORK/trustcache.tsv" --jobs 4 >&2 || die "trust cache failed"
+else log "no trust cache (M27_TRUST_CACHE=0): anchor apple fails for every m27aot build"; fi
 log "mkfs: volume UUID $UUID"
 "$AM" apfs-mkfs "$DEBDIR/$NAME.container.img" --name M27 --uuid "$UUID" --from-dir "$TREE" --meta "$META"
 echo "$UUID" > "$WORK/target_uuid"
