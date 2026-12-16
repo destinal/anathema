@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cwchar>
 #include <dlfcn.h>
+#include <exception>
 #include <filesystem>
 #include <locale>
 #include <system_error>
@@ -386,10 +387,17 @@ static void aot_fs_error_dtor(void *p) { ((filesystem_error *)p)->~filesystem_er
 
 // An exception the dylib threw at aot_cxx_try: its filesystem_error becomes ours, anything else goes on as it is.
 [[noreturn]] AOT_EH static void aot_rethrow(void *ue) {
-  void *x = aot_cxa_begin_catch(ue);
+  aot_cxa_begin_catch(ue);
   static void *fs_ti = aot_libcxx("_ZTINSt3__14__fs10filesystem16filesystem_errorE");
   if (aot_cxa_current_exception_type() != fs_ti)
     aot_cxa_rethrow();
+  // the thrown object: not __cxa_begin_catch's answer, which is the pointer a C++ personality adjusted for its handler
+  // in the search phase (aot_cxx_try_pers sets none: null)
+  void *x;
+  {
+    exception_ptr ep = current_exception();
+    x = *(void **)&ep;
+  }
   const system_error &theirs = *(const system_error *)x;
   const char *st = *(const char *const *)((const char *)x + sizeof(system_error)); // their _Storage: p1, p2, what
   filesystem_error *e = new (aot_cxa_allocate_exception(sizeof(filesystem_error)))
@@ -400,7 +408,7 @@ static void aot_fs_error_dtor(void *p) { ((filesystem_error *)p)->~filesystem_er
   aot_cxa_end_catch();
   aot_cxa_throw(e, (void *)&typeid(filesystem_error), aot_fs_error_dtor);
 }
-static_assert(sizeof(system_error) == 32 && sizeof(filesystem_error) == 48, "filesystem_error layout");
+static_assert(sizeof(system_error) == 32 && sizeof(filesystem_error) == 48 && sizeof(exception_ptr) == 8, "layouts");
 
 AOT_EH static aot_u64 aot_call(void *fn, aot_u64 a0, aot_u64 a1 = 0, aot_u64 a2 = 0, aot_u64 a3 = 0, aot_u64 a4 = 0,
                                aot_u64 a5 = 0, aot_u64 *hi = nullptr) {
