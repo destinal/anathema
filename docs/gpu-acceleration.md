@@ -36,6 +36,7 @@ written once.
 | Stage | What | State |
 |---|---|---|
 | 1 | QEMU + virglrenderer with Venus; proven with a Linux guest | **Done**, seen working |
+| 1b | Anthem's window shows the guest from the graphics card (QEMU's D-Bus display, dma-bufs, direct scanout) | **Done**, seen working; Anthem PR and anthem-qemu#12 not merged yet |
 | 2 | virtio-gpu 3D in AnathemaFB, behind a user client | **Done**, seen working; clean-room reviewed, host-visible mapping leak fixed |
 | 3 | Mesa's Venus Vulkan driver in macOS | **Done**, seen working |
 | 3b | Vulkan window surfaces (`VK_EXT_metal_surface`, `VK_MVK_macos_surface`, swapchain) | **Done**, seen working (one CPU copy per frame) |
@@ -360,6 +361,16 @@ settings:
 
 `anthem screenshot` asks QEMU's screendump first and falls back to a VNC grab for 3D displays on QEMU builds without
 the screendump patch.
+
+**The window** (Anthem branch `agent/native-display`, with destinal/anthem-qemu#12): `screen=native`, the default,
+puts every machine on QEMU's D-Bus display. With `gpu=virtio-3d` (`gl=on`) the window imports the guest's scanout
+as a dma-buf and draws it as a texture, with no copy through the processor; the guest's own full-screen buffers
+(direct scanout) are drawn as external textures, since NVIDIA cannot read a linear dma-buf as a 2D one. The run then
+serves the VNC sockets itself, and Anthem's QEMU passes `opt/anthem/scanout=1` in fw_cfg so that the guest knows the
+host shows direct scanout. `gpu=std` and `gpu=virtio` use the display without GL, with QEMU's VNC beside it.
+Measured: a full-screen vktri at 73-77 fps reaches the window as 52 page flips a second, drawn at 0.2 ms each;
+over egl-headless and VNC the same run drew 6 frames a second and held the guest to 7. Details in Anthem's
+`docs/gpu-3d.md` ("The screen").
 
 **Vulkan with no manual step** (Anthem branch `agent/vulkan-in-image`, Anathema `agent/virtio-gpu-3d`):
 
