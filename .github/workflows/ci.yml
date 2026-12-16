@@ -68,14 +68,7 @@ jobs:
           key: ${{ matrix.features }}
       - name: cargo test
         working-directory: tools/m27/aot
-        run: |
-          if [ "${{ matrix.features }}" = cranelift ]; then
-            # the backend's cargo feature arrives with #211; before that there is nothing more to test
-            grep -q '^cranelift = ' Cargo.toml || { echo "no cranelift feature on this branch"; exit 0; }
-            cargo test --release --features cranelift
-          else
-            cargo test --release
-          fi
+        run: cargo test --release ${{ matrix.features == 'cranelift' && '--features cranelift' || '' }}
 
   test:
     name: Host tests (${{ matrix.os }})
