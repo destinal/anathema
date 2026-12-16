@@ -28,7 +28,7 @@ for t in "$@"; do
 	case $kind in arm64-only|universal-thinned) ;; *) log "$t: $kind, not run"; rm -rf "$LAB/apps/$t"; continue ;; esac
 	for mode in $( [ "$MODE" = both ] && echo "host guest" || echo "$MODE"); do
 		if [ "$mode" = host ]; then
-			python3 -I "$H/translate_host.py" "$LAB" "$t" --jobs "$JOBS" --nice "$NICE" 2>&1 | tee -a "$LAB/batch.log"
+			python3 -I "$H/translate_host.py" "$LAB" "$t" --jobs "$JOBS" --nice "$NICE" --m27aot "${M27AOT:-$LAB/bin/m27aot}" 2>&1 | tee -a "$LAB/batch.log"
 			main_ok=$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['main_ok'])" "$LAB/out/$t/translate.json")
 			[ "$main_ok" = True ] || { log "$t: main executable did not translate"; continue; }
 			# the x86 proof before anything goes to the guest: no developer x86 code may be run

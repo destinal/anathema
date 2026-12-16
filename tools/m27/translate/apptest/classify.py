@@ -130,6 +130,7 @@ def classify(lab, token, run_name):
     tr = load(os.path.join(d, "translate.json")) if run_name == "run" else None
     if tr:
         r["translate_secs"] = tr.get("secs")
+        r["m27aot"] = os.path.basename(os.path.dirname(tr.get("m27aot") or ""))  # which build (bin, bin-fix, ...)
         bad = [f for f in tr["files"] if f["rc"] != 0]
         traps = defaultdict(int)
         for f in tr["files"]:
@@ -361,7 +362,7 @@ def main(lab, run_name):
         json.dump(r, open(os.path.join(d, f"result{'' if run_name == 'run' else '-guest'}.json"), "w"), indent=1)
         rows.append(r)
     suffix = "" if run_name == "run" else "-guest"
-    cols = ["token", "name", "version", "licence", "size", "kind", "uses", "machos", "translated", "translate_secs",
+    cols = ["token", "name", "version", "licence", "size", "kind", "uses", "machos", "translated", "translate_secs", "m27aot",
             "translate_failed_files", "traps", "outcome", "symptom", "tcc_requests", "verify_host", "verify_guest", "arm64_left", "exit", "spawned", "usage_keys", "void_runs", "prompts", "status_unplaced_60", "alive", "windows_60", "status_items_60", "signature",
             "other_crashes", "url", "sha256", "detail"]
     with open(os.path.join(lab, f"results{suffix}.csv"), "w", newline="") as f:
