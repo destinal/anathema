@@ -42,8 +42,9 @@ launch)
 	: > "$res/app.out"; : > "$res/app.err"; /bin/chmod 666 "$res/app.out" "$res/app.err"
 	/bin/ps -axo comm= | /usr/bin/sort -u > "$res/procs.before"
 	/bin/date '+%Y-%m-%d %H:%M:%S' > "$res/launch.time"
-	# crash details: the runtime's symbolized backtrace, exception and abort message on the console
-	asuser /usr/bin/open --env M27AOT_CRASH_DETAIL=1 --stdout "$res/app.out" --stderr "$res/app.err" "$app" > "$res/open.txt" 2>&1
+	# crash details: the runtime's symbolized backtrace, exception and abort message on the console; Rust panics
+	# with a backtrace; every Objective-C exception thrown is named on stderr (logging only, no change in behaviour)
+	asuser /usr/bin/open --env M27AOT_CRASH_DETAIL=1 --env RUST_BACKTRACE=1 --env OBJC_PRINT_EXCEPTIONS=YES --stdout "$res/app.out" --stderr "$res/app.err" "$app" > "$res/open.txt" 2>&1
 	echo "open rc=$? $(/bin/cat "$res/open.txt" | /usr/bin/head -c 600)"; /bin/cat "$res/launch.time" ;;
 probe)
 	app=$1 exe=$2 res=$3 tag=$4; p=$(pids "$app" "$exe" | /usr/bin/tr '\n' ' ')
