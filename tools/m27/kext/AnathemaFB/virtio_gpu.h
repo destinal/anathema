@@ -89,6 +89,8 @@ struct VGPU {
 	uint64_t quarantined;            // bytes of the region held back (VKept): a task may still map them
 	VKept *kept;                     // those ranges (virtgpu3d.cpp)
 	void *service;                   // the AnathemaVirtGPU nub, when published
+	// what the screen side does (ANVGPU_PARAM_*_FLUSHES): desktop refreshes sent to the host, direct-scanout flushes
+	volatile uint64_t screenFlushes, scanoutFlushes;
 };
 
 // the queue (hw_virtio.cpp). A request page: the request, an indirect descriptor table (long requests), the response.

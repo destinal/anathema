@@ -123,8 +123,10 @@ That buffer is wrapped as an IOSurface (`IOSurfaceAddress`), so WindowServer com
 copy per frame. This is the default; `MESA_WSI_METAL_ZERO_COPY=0` restores the copy. A full-screen window can go to
 the display directly with `MESA_WSI_METAL_SCANOUT=1` (ANVGPU_SCANOUT: console user only, one owner per output, back
 to the framebuffer on release, close, destroy, a mode change, or when the desktop changes while the client has not
-presented for 500 ms). Direct scanout is off by default: the device takes Venus device-memory blobs, but QEMU's
-egl-headless display shows them black.
+presented for 500 ms). Direct scanout is off by default for now. The device takes Venus device-memory blobs (linear
+XR24 dma-bufs). QEMU's egl-headless display shows them black, because NVIDIA's EGL cannot sample a linear dma-buf as
+a 2D texture. Anthem's own window (`screen=native`: QEMU's D-Bus display, with stage 1's QEMU and window fixes) shows
+them, sampled as an external texture with no host copy.
 
 Seen in a 27.3 desktop guest (4 vCPU, NVIDIA card, vktri cube, host loaded), first the copy path, then zero copy:
 
@@ -137,6 +139,21 @@ Seen in a 27.3 desktop guest (4 vCPU, NVIDIA card, vktri cube, host loaded), fir
 
 WindowServer composites on the CPU. While any window animates it uses about 170–200% CPU (2 of the 4 vCPUs), with
 the copy path or zero copy and at 75 or 534 fps alike. With direct scanout it uses about 0%.
+
+What reaches the screen is a different matter from the app's frame rate. Measured on Anthem's window: the frames
+AnathemaFB sends to the host each second (`anvgpu-stat`), and the frames the window draws. Two runs, host load 28:
+
+| full screen 1920x1080 | app fps | frames to the host per second | Anthem's window draws |
+|---|---|---|---|
+| copy, IMMEDIATE | 91–113 | 10–25 | about 20–25/s |
+| zero copy, IMMEDIATE | 71–91 | 19–20 | about 20–25/s |
+| direct scanout, IMMEDIATE | 204–285 | 133–254 | 60/s (the host monitor's rate) |
+| copy, FIFO | 56–68 | 0–11 | about 20–25/s |
+| zero copy, FIFO | 42–62 | 16–18 | about 20–25/s |
+| direct scanout, FIFO | 75 | 50–75 | 60/s |
+
+A composited window does worse still. A 1280x720 vktri at 72–75 app fps reaches the host 0–5 times a second, and the
+window shows 2–5 frames a second. WindowServer's software compositing sets that rate, not the app or the copy.
 
 ## Stage 3: Vulkan in macOS
 

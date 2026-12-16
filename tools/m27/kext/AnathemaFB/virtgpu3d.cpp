@@ -838,6 +838,8 @@ IOReturn AnathemaVirtGPUUserClient::getParam(uint64_t p, uint64_t *v)
 		*v = g->strandedChains;
 		IOLockUnlock(g->lock);
 		break;
+	case ANVGPU_PARAM_SCREEN_FLUSHES: *v = g->screenFlushes; break;
+	case ANVGPU_PARAM_SCANOUT_FLUSHES: *v = g->scanoutFlushes; break;
 	default: return kIOReturnBadArgument;
 	}
 	return kIOReturnSuccess;

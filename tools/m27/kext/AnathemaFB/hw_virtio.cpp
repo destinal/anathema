@@ -861,7 +861,10 @@ static bool refreshHead(VGPU *g, VHead *v)
 		y0 = 0;
 		y1 = mh;
 	}
-	if (ok && y0 != ~0u) ok = sendRows(g, v, res, y0, y1);
+	if (ok && y0 != ~0u) {
+		ok = sendRows(g, v, res, y0, y1);
+		if (ok) OSIncrementAtomic64((volatile SInt64 *)&g->screenFlushes);
+	}
 	IOLockUnlock(v->modeLock);
 	return ok;
 }
@@ -919,6 +922,7 @@ IOReturn vgScanoutShow(VGPU *g, uint32_t index, const VScanout &s)
 		ReqFlush f = {};
 		f.h = vgHdr(RES_FLUSH); f.r.w = s.width; f.r.h = s.height; f.id = s.res;
 		if (!submit(g, &f, sizeof f)) rc = kIOReturnNotResponding;
+		else OSIncrementAtomic64((volatile SInt64 *)&g->scanoutFlushes);
 		v->shownAt = mach_absolute_time();
 	}
 	IOLockUnlock(v->modeLock);

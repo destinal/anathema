@@ -55,6 +55,8 @@ enum {
 	ANVGPU_PARAM_INTERRUPTS = 0x104,       /* interrupts taken by the device so far (tests) */
 	ANVGPU_PARAM_QUARANTINED = 0x105,      /* bytes of the host-visible region never reused: a task may still map them */
 	ANVGPU_PARAM_STRANDED = 0x106,         /* fenced requests of closed contexts the device never returned */
+	ANVGPU_PARAM_SCREEN_FLUSHES = 0x107,   /* desktop updates sent to the host so far (all outputs; measurements) */
+	ANVGPU_PARAM_SCANOUT_FLUSHES = 0x108,  /* direct-scanout frames flushed so far */
 };
 
 /* capset ids (VIRTIO 1.2 5.7.6.7) */
