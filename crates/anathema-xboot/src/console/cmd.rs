@@ -156,7 +156,8 @@ pub struct XbState {
     pub on: Vec<u64>,
     pub usb_map: Option<String>,
     pub dt: Option<Vec<u8>>,
-    pub boot_args: Option<Vec<u8>>,
+    /// The boot_args page the loader prepares (0 before the ready stop).
+    pub boot_args_addr: u64,
     pub prev_log: Vec<u8>,
     pub report: Option<Vec<u8>>,
     pub boot_log: Option<String>,
@@ -195,7 +196,7 @@ impl XbState {
             on: Vec::new(),
             usb_map: None,
             dt: None,
-            boot_args: None,
+            boot_args_addr: 0,
             prev_log: Vec::new(),
             report: None,
             boot_log: None,
@@ -509,10 +510,7 @@ impl Dispatcher {
                 }
                 ok(m.call(a[0], [a[1], a[2], a[3], a[4], a[5]]))
             }
-            P_GET_BOOTARGS => {
-                let ba = m.xb().boot_args.as_ref().map_or(0, |b| b.as_ptr() as u64);
-                ok(ba)
-            }
+            P_GET_BOOTARGS => ok(m.xb().boot_args_addr),
             P_GET_BASE => ok(m.image_base()),
             P_SET_BAUD => {
                 if !super::config::baud_ok(a[0] as u32) || a[0] > u32::MAX as u64 || a[1] > 1024 {

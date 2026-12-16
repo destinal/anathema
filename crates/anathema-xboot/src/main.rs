@@ -31,10 +31,68 @@ mod uefi_app {
             let st = unsafe { st.as_ref() };
             !st.boot_services.is_null() && !st.stdout.is_null()
         });
-        let sent = usable && uefi::system::with_stdout(|o| core::fmt::Write::write_str(o, s).is_ok());
+        let sent = !xcon::screen_failed() && usable && uefi::system::with_stdout(|o| core::fmt::Write::write_str(o, s).is_ok());
+        // with \anathema\xconsole the text also goes to the console's log and serial channels (COM1 among them)
+        if xcon::enabled() {
+            xcon::log(s);
+            if xcon::has_com1() {
+                return;
+            }
+        }
         if !sent {
             com1(s);
         }
+    }
+
+    mod xcon;
+    use anathema_xboot::console::cmd::{PatchRow, Stage};
+
+    /// The loader's built-in kernel patches as the console lists them, with whether each list applies on this boot.
+    fn patch_rows(have_kext: bool, csr: bool, amd: bool, is_amd: bool) -> Vec<PatchRow> {
+        let lists: [(&'static str, &'static [Patch], bool); 7] = [
+            ("early-vm", EARLY_VM_PATCHES, true),
+            ("amfi-standin", AMFI_STANDIN_PATCHES, true),
+            ("csr-internal", CSR_INTERNAL_PATCHES, csr),
+            ("kextd-busy", KEXTD_BUSY_PATCHES, true),
+            ("work-interval", WORK_INTERVAL_PATCHES, true),
+            ("nokext", NOKEXT_PATCHES, !have_kext),
+            ("amd", AMD_PATCHES, amd),
+        ];
+        let mut v = Vec::new();
+        for (name, list, on) in lists {
+            for p in list {
+                // on an intel cpu only the msr patches of the amd list are used (see the patch loop)
+                let used = on && (name != "amd" || is_amd || p.why.contains("msr") || p.why.contains("xcpm"));
+                v.push(PatchRow { va: p.va, list: name, why: p.why, used });
+            }
+        }
+        v
+    }
+
+    /// \anathema\xskip with the console's changes, in the fixed array the patch loop reads after boot services end.
+    fn console_skip(skip_vas: &mut [u64; 32], skip_n: &mut usize) {
+        let Some(eff) = xcon::with_state(|xb| xb.effective_skip(xb.xskip.as_deref().unwrap_or(&[]))) else { return };
+        if eff.len() > skip_vas.len() {
+            println!("xconsole: more than {} patches off, the rest stay on", skip_vas.len());
+        }
+        *skip_n = eff.len().min(skip_vas.len());
+        skip_vas[..*skip_n].copy_from_slice(&eff[..*skip_n]);
+    }
+
+    /// The report about the previous run as the console serves it: where the log area is, then report.txt.
+    fn console_report(r: &str, preliminary: bool) -> Vec<u8> {
+        let mut s = String::new();
+        if preliminary {
+            s.push_str("(preliminary, made at the start stop: checkpoint and reset hook names come at the ready stop)\n");
+        }
+        let _ = writeln!(
+            s,
+            "log area at {:#x} (physical): header {:#x} bytes, kernel log ring at {:#x} ({} bytes), panic buffer at {:#x} ({} bytes), kprintf ring at {:#x} ({} bytes)\n",
+            LOG_AREA_PA, LOG_HDR_LEN, LOG_AREA_PA + LOG_HDR_LEN, LOG_RING_LEN, LOG_AREA_PA + LOG_HDR_LEN + LOG_RING_LEN, LOG_PANIC_LEN,
+            LOG_AREA_PA + LOG_HDR_LEN + LOG_RING_LEN + LOG_PANIC_LEN, LOG_SERIAL_LEN
+        );
+        s.push_str(r);
+        s.into_bytes()
     }
 
     use alloc::string::String;
@@ -1181,6 +1239,12 @@ mod uefi_app {
             Err(_) => return fail("cannot open the boot file system"),
         };
         let mut fs = FileSystem::new(fs_proto);
+        // \anathema\xconsole: the remote console (nothing happens without the file)
+        let prev_fired = prev.as_ref().is_some_and(|p| {
+            let m = &WATCHDOG_MSG[..WATCHDOG_MSG.len() - 1];
+            p.panic.windows(m.len()).any(|w| w == m)
+        });
+        let console = xcon::init(&mut fs, &prev_log, prev_fired);
         // Stay on the filesystem that loaded us. The UEFI filesystem writer flushes
         // each checkpoint. Never switch to a raw disk or write after ExitBootServices.
         let paths = [
@@ -1251,6 +1315,14 @@ mod uefi_app {
         if !poweroff_note.is_empty() {
             println!("{}", poweroff_note.trim_end());
         }
+        if console {
+            let is_amd = core::arch::x86_64::__cpuid(0).ebx == 0x6874_7541;
+            let report = prev.as_ref().map(|p| console_report(&build_report(p, &[], &[], &[]), true));
+            let _ = xcon::stop(Stage::Start, &mut fs, |xb| {
+                xb.report = report;
+                xb.patches = patch_rows(true, false, is_amd, is_amd);
+            });
+        }
         checkpoint!("reading kernel");
         let kernel_file: Vec<u8> = match fs.read(cstr16!("\\anathema\\xkernel")) {
             Ok(d) => d,
@@ -1282,10 +1354,28 @@ mod uefi_app {
         #[allow(unused_unsafe)]
         let hypervisor = unsafe { core::arch::x86_64::__cpuid(1) }.ecx & (1 << 31) != 0;
         let args = with_vm_lock_timeout(&args, hypervisor);
+        // a command line set at the console's start stop replaces it as it is
+        let mut args = match xcon::with_state(|xb| {
+            if xb.args_dirty {
+                xb.args_dirty = false;
+                xb.args.clone()
+            } else {
+                xb.args = Some(args.clone());
+                None
+            }
+        })
+        .flatten()
+        {
+            Some(a) => {
+                println!("xconsole: command line from the console: {}", a);
+                a
+            }
+            None => args,
+        };
         if hypervisor {
             println!("hypervisor: kernel lock and tlb shootdown timeouts at the kernel's own vm value (slto_us)");
         }
-        let want_csr_internal = args.split_whitespace().any(|a| a == "anxcsrint=1");
+        let mut want_csr_internal = args.split_whitespace().any(|a| a == "anxcsrint=1");
         // \anathema\xwatchdog: panic this many seconds after the kernel starts, for runs that stall without one
         // \anathema\xwatchdog-try: the same, but only on a test boot, so an unattended test that hangs still ends in a
         // panic, a report and a reset back to the stable files. Both need \anathema\xreport (the log area hooks).
@@ -1295,6 +1385,18 @@ mod uefi_app {
             .or_else(|| if test_boot { fs.read(cstr16!("\\anathema\\xwatchdog-try")).ok() } else { None })
             .and_then(|b| core::str::from_utf8(&b).ok().and_then(|t| t.trim().parse().ok()))
             .filter(|&n: &u64| (10..=7200).contains(&n));
+        let watchdog_secs = xcon::with_state(|xb| {
+            if xb.wdt_dirty {
+                xb.wdt_dirty = false;
+                Some(xb.wdt_secs)
+            } else {
+                xb.wdt_secs = watchdog_secs;
+                xb.wdt_source = if watchdog_secs.is_some() { "the stick (xwatchdog or xwatchdog-try)" } else { "none" };
+                None
+            }
+        })
+        .flatten()
+        .unwrap_or(watchdog_secs);
         let want_tsc_patch = fs.read(cstr16!("\\anathema\\xpatch-tsc")).is_ok();
         // \anathema\xpat-wc: PAT entry 6 write-combining in the amd "fix PAT" patches (framebuffer no longer uncached)
         let want_pat_wc = fs.read(cstr16!("\\anathema\\xpat-wc")).is_ok();
@@ -1419,6 +1521,18 @@ mod uefi_app {
             }
         }
         println!("patches left out ({}): {}", skip_n, skip_text.trim());
+        if console {
+            let rows = patch_rows(have_kext, want_csr_internal, want_amd_patch, is_amd);
+            let xskip = skip_vas[..skip_n].to_vec();
+            xcon::with_state(|xb| {
+                xb.patches = rows;
+                xb.xskip = Some(xskip);
+            });
+            console_skip(&mut skip_vas, &mut skip_n);
+            if xcon::with_state(|xb| !xb.off.is_empty() || !xb.on.is_empty()) == Some(true) {
+                println!("xconsole: patches left out with the console's changes: {:x?}", &skip_vas[..skip_n]);
+            }
+        }
         checkpoint!("kernel parsed: {} segments; patches left out: {}", kern.segs.len(), skip_n);
         // bisect aid without screen or serial: \anathema\xstop holds whitespace-separated tokens.
         //   <va>    `jmp $` at that kernel VA (hex): machine hangs = it got that far, powers off = died before
@@ -1476,7 +1590,12 @@ mod uefi_app {
         }
         // report mode: reset hooks on the panic exits (ids 1.., before any xstop R tokens) and checkpoints on the boot
         // path, both found by symbol name; everything is prepared here because nothing may allocate after exit
-        let report_mode = fs.read(cstr16!("\\anathema\\xreport")).is_ok();
+        let report_file = fs.read(cstr16!("\\anathema\\xreport")).is_ok();
+        let report_mode = xcon::with_state(|xb| {
+            xb.report_mode = Some(report_file);
+            xb.report_set.unwrap_or(report_file)
+        })
+        .unwrap_or(report_file);
         let file_bytes = |pa: u64, n: usize| -> Option<&[u8]> {
             let s = kern.segs.iter().find(|s| pa >= s.pa && pa + n as u64 <= s.pa + s.fsize.min(s.vmsize))?;
             let o = (s.off + pa - s.pa) as usize;
@@ -1532,7 +1651,9 @@ mod uefi_app {
             println!("report mode: {} checkpoints, {} panic reset hooks", cp_sites.len(), report_hook_names.len());
         }
         // a watchdog the checkpoint at _lapic_interrupt did not take in (no xreport, symbol or room) never fires
-        let watchdog_secs = watchdog_secs.filter(|_| watchdog_hooked && cp_sites.iter().any(|c| CHECKPOINTS[c.0] == "_lapic_interrupt"));
+        let mut watchdog_secs = watchdog_secs.filter(|_| watchdog_hooked && cp_sites.iter().any(|c| CHECKPOINTS[c.0] == "_lapic_interrupt"));
+        let watchdog_in = watchdog_hooked && cp_sites.iter().any(|c| CHECKPOINTS[c.0] == "_lapic_interrupt");
+        xcon::with_state(|xb| xb.wdt_hooked = Some(watchdog_in));
         let watchdog_note = match (watchdog_secs, watchdog_hooked) {
             (Some(s), _) => alloc::format!("watchdog: panic {} s after the kernel starts\n", s),
             (None, true) => String::from("watchdog: NOT armed, the _lapic_interrupt checkpoint was not installed\n"),
@@ -1657,6 +1778,11 @@ mod uefi_app {
             println!("usb map: no MCFG, skipped");
             usb_log.push(String::from("usb map: no MCFG, skipped"));
         }
+        if console {
+            let mut t = usb_log.join("\n");
+            t.push('\n');
+            xcon::with_state(|xb| xb.usb_map = Some(t));
+        }
         let usb_extra: Vec<Vec<u8>> = if usb_maps.is_empty() { Vec::new() } else { alloc::vec![usb_map_node(&usb_maps)] };
         let acpi_note = add_file_acpi_tables(&mut fs);
         let display_dp = gop_display_path();
@@ -1705,6 +1831,7 @@ mod uefi_app {
         if force_nosleep || s3 == Some(false) {
             anathema_xboot::dt::add_sleep_disabled(&mut dt);
         }
+        xcon::with_state(|xb| xb.dt = Some(dt.clone()));
         let boot_args_pa = base;
         let dt_pa = base + 0x1000;
         let mmap_pa = align_up(dt_pa + dt.len() as u64, 0x1000);
@@ -1808,6 +1935,7 @@ mod uefi_app {
         );
 
         let mut fb_note = String::from("framebuffer: no graphics output protocol found");
+        let mut video: Option<(u64, u32, u32, u32)> = None;
         checkpoint!("memory layout ready; querying graphics");
         let mut gop_note = String::new();
         // uefi framebuffer -> boot_args.Video so the kernel's console draws on the real screen
@@ -1859,6 +1987,7 @@ mod uefi_app {
                 let stride = info.stride();
                 let blt_only = info.pixel_format() == uefi::proto::console::gop::PixelFormat::BltOnly;
                 let fb = gop_framebuffer_base(blt_only, || gop.frame_buffer().as_mut_ptr() as u64);
+                video = Some((fb, stride as u32, w as u32, hgt as u32));
                 if set_boot_args_video(
                     &mut ba,
                     fb,
@@ -2005,10 +2134,11 @@ mod uefi_app {
             }
         }
         hw.push_str(poweroff_note);
-        let context = boot_context(&ba, trial_args, trial_kc);
+        let mut context = boot_context(&ba, trial_args, trial_kc);
         checkpoint!("{}; before USB handoff", fb_note);
         if let Some(p) = prev.as_ref() {
             let report = build_report(p, &cp_status, &extra_names, &reset_names);
+            xcon::with_state(|xb| xb.report = Some(console_report(&report, false)));
             match fs.write(cstr16!("\\anathema\\report.txt"), report.as_bytes()) {
                 Ok(()) => println!("report about the previous run: \\anathema\\report.txt ({} bytes)", report.len()),
                 Err(e) => println!("could not save \\anathema\\report.txt: {:?}", e),
@@ -2038,9 +2168,16 @@ mod uefi_app {
             hw.push_str("usb handoff: no MCFG, skipped\n");
         }
         // opt-in hardware watchdog: a hung boot resets the machine, and so does a good one after the set time
-        match fs.read(cstr16!("\\anathema\\watchdog")) {
-            Ok(content) => {
-                let secs = tco::parse_secs(&content);
+        let tco_file = fs.read(cstr16!("\\anathema\\watchdog")).ok().map(|c| tco::parse_secs(&c));
+        // the console can replace the marker for this boot; while it will stop at the ready stop, arming waits until
+        // after it, so the timer does not run out under the operator
+        let (tco_secs, tco_later) = xcon::with_state(|xb| {
+            xb.tco_file = tco_file;
+            (xb.tco_set.unwrap_or(tco_file), xcon::stops_at_ready())
+        })
+        .unwrap_or((tco_file, false));
+        match tco_secs {
+            Some(secs) if !tco_later => {
                 let mut note = |s: &str| {
                     println!("{}", s);
                     com1(s);
@@ -2049,11 +2186,13 @@ mod uefi_app {
                     hw.push('\n');
                 };
                 note(&alloc::format!("watchdog: marker found, {} s", secs));
-                if !tco::arm(&mut LpcHw, secs, &mut note) {
+                let armed = tco::arm(&mut LpcHw, secs, &mut note);
+                if !armed {
                     note("watchdog: not armed");
                 }
+                xcon::with_state(|xb| xb.tco_done = Some(if armed { alloc::format!("armed by the loader for {} s", secs) } else { String::from("arming refused (see the log)") }));
             }
-            Err(_) => {}
+            _ => {}
         }
         hw.push_str(&acpi_note);
         hw.push_str(&nosmt_note);
@@ -2075,6 +2214,46 @@ mod uefi_app {
             let _ = fs.write(cstr16!("\\anathema\\boot-try.log"), blog.as_bytes());
         }
         checkpoint!("USB handoff stage complete; leaving boot services next");
+        if console {
+            let uuid = boot_uuid_arg(&args).map(String::from);
+            let (ba_addr, blog_copy) = (ba.as_ptr() as u64, blog.clone());
+            let _ = xcon::stop(Stage::Ready, &mut fs, |xb| {
+                xb.uuid_fixed = Some(uuid);
+                xb.boot_args_addr = ba_addr;
+                xb.boot_log = Some(blog_copy);
+            });
+            // what the operator changed at the ready stop
+            let mut notes = String::new();
+            if let Some(new) = xcon::with_state(|xb| if xb.args_dirty { xb.args_dirty = false; xb.args.clone() } else { None }).flatten() {
+                args = new;
+                ba = init_boot_args(&args, dt_pa, dt.len() as u32, kaddr, (ksize_end - kaddr) as u32, KBASE + kc_pa, est_pa);
+                if let Some((fb, stride, w, h)) = video {
+                    let _ = set_boot_args_video(&mut ba, fb, stride, w, h, args.split_whitespace().any(|a| a == "-v"));
+                }
+                context = boot_context(&ba, trial_args, trial_kc);
+                want_csr_internal = args.split_whitespace().any(|a| a == "anxcsrint=1");
+                let _ = writeln!(notes, "xconsole: command line changed at the ready stop: {}", args);
+            }
+            console_skip(&mut skip_vas, &mut skip_n);
+            let _ = writeln!(notes, "xconsole: patches left out: {:x?}", &skip_vas[..skip_n]);
+            if let Some(w) = xcon::with_state(|xb| if xb.wdt_dirty { xb.wdt_dirty = false; Some(xb.wdt_secs) } else { None }).flatten() {
+                watchdog_secs = w.filter(|_| watchdog_in);
+                let _ = writeln!(notes, "xconsole: kernel timer: {:?} s", watchdog_secs);
+            }
+            // the tco the stop held back, unless the operator already armed or stopped it there
+            if let Some((Some(secs), false)) = xcon::with_state(|xb| (xb.tco_set.unwrap_or(xb.tco_file), xb.tco_done.is_some())) {
+                let armed = tco::arm(&mut LpcHw, secs, &mut |s| {
+                    notes.push_str(s);
+                    notes.push('\n');
+                });
+                xcon::with_state(|xb| xb.tco_done = Some(alloc::format!("{} after the ready stop", if armed { "armed" } else { "arming refused" })));
+            }
+            print!("{}", notes);
+            let mut b2 = blog.clone().into_bytes();
+            b2.extend_from_slice(notes.as_bytes());
+            let _ = fs.write(cstr16!("\\anathema\\boot.log"), &b2);
+        }
+        xcon::finish();
         drop(early);
         println!("leaving boot services (pausing 4 s)");
         if !args.split_whitespace().any(|arg| arg == "-v") {
