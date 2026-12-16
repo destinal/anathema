@@ -1,6 +1,6 @@
 //! m27aot: ahead-of-time recompiler from arm64/arm64e Mach-O executables to native x86_64.
 //!
-//! usage: m27aot <input> -o <output> [--work DIR] [--entitlements FILE] [--jobs N] [--keep]
+//! usage: m27aot <input> -o <output> [--name NAME] [--work DIR] [--entitlements FILE] [--jobs N] [--keep]
 //!
 //! Portable mode (default off macOS, or --portable / M27AOT_PORTABLE=1) needs no Apple tools: the
 //! runtime objects come prebuilt from `m27aot --build-rt DIR` (run once on macOS; --rt-objs DIR or
@@ -447,6 +447,7 @@ fn real_main() -> Result<(), String> {
     let mut input = None;
     let mut output = None;
     let mut work = None;
+    let mut prog_name: Option<String> = None;
     let mut ents = None;
     let mut jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut opt = "-O2".to_string();
@@ -467,6 +468,10 @@ fn real_main() -> Result<(), String> {
             }
             "--work" => {
                 work = Some(args[i + 1].clone());
+                i += 1
+            }
+            "--name" => {
+                prog_name = Some(args[i + 1].clone());
                 i += 1
             }
             "--entitlements" => {
@@ -548,7 +553,9 @@ fn real_main() -> Result<(), String> {
         r.input = input.clone();
         r.output = output.clone();
     });
-    let name = Path::new(&input).file_name().unwrap().to_string_lossy().into_owned();
+    // the program's own name (logs, /usr/local/aot/watch.NAME): the input file's, unless the input is stored under
+    // another name (a content blob on a Windows build host)
+    let name = prog_name.unwrap_or_else(|| Path::new(&input).file_name().unwrap().to_string_lossy().into_owned());
     let work = PathBuf::from(work.unwrap_or_else(|| format!("work/{name}")));
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let rtdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rt");
