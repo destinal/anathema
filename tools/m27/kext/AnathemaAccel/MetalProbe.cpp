@@ -5,7 +5,11 @@
 // principal class?). Every user client open and every call on it is logged and answered with an error, and each
 // distinct call shape is counted in the service's "ProbeCalls" property, so `ioreg` shows them without the log.
 // Root may change MetalPluginName/MetalPluginClassName at run time through setProperties, to switch variants
-// without a reboot.
+// without a reboot. ProbeAnswer = "zero" (root, setProperties) makes the user clients of processes named
+// ProbeAnswerProcess (default mtlprobe) answer every call with success and zero-filled outputs, and shared memory
+// with a zeroed 64 KiB buffer, so the next call a client makes after each one can be seen; "error" (the default)
+// refuses everything.
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -30,6 +34,7 @@ public:
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
 	IOReturn setProperties(OSObject *properties) override;
 	void record(const char *what);
+	bool answersZero(const char *proc);
 };
 
 OSDefineMetaClassAndStructors(AnathemaMetalProbe, IOAccelerator)
@@ -160,7 +165,7 @@ IOReturn AnathemaMetalProbe::setProperties(OSObject *properties)
 		IOLog("anathema-mprobe: setProperties from %s refused (not root)\n", name);
 		return kIOReturnNotPrivileged;
 	}
-	static const char *const keys[] = {"MetalPluginName", "MetalPluginClassName"};
+	static const char *const keys[] = {"MetalPluginName", "MetalPluginClassName", "ProbeAnswer", "ProbeAnswerProcess"};
 	bool any = false;
 	for (const char *k : keys) {
 		OSObject *v = d->getObject(k);
@@ -179,7 +184,16 @@ IOReturn AnathemaMetalProbe::setProperties(OSObject *properties)
 	return any ? kIOReturnSuccess : kIOReturnUnsupported;
 }
 
-// ---- the user client: logs everything, refuses everything ------------------------------------------------
+bool AnathemaMetalProbe::answersZero(const char *proc)
+{
+	OSString *mode = OSDynamicCast(OSString, getProperty("ProbeAnswer"));
+	if (!mode || !mode->isEqualTo("zero"))
+		return false;
+	OSString *who = OSDynamicCast(OSString, getProperty("ProbeAnswerProcess"));
+	return who ? who->isEqualTo(proc) : !strncmp(proc, "mtlprobe", 8);
+}
+
+// ---- the user client: logs everything, refuses everything (or answers zeros, see ProbeAnswer) ------------------------------------------------
 
 void AnathemaMetalProbeUC::note(const char *fmt, ...)
 {
@@ -241,19 +255,41 @@ IOReturn AnathemaMetalProbeUC::externalMethod(uint32_t selector, IOExternalMetho
 		      a->scalarInputCount > 0 ? a->scalarInput[0] : 0ULL, a->scalarInputCount > 1 ? a->scalarInput[1] : 0ULL,
 		      a->scalarInputCount > 2 ? a->scalarInput[2] : 0ULL, a->scalarInputCount > 3 ? a->scalarInput[3] : 0ULL, hex);
 	}
-	return kIOReturnUnsupported;
+	if (!owner || !owner->answersZero(proc))
+		return kIOReturnUnsupported;
+	for (uint32_t i = 0; i < a->scalarOutputCount; i++)
+		a->scalarOutput[i] = 0;
+	if (a->structureOutput && a->structureOutputSize)
+		bzero(a->structureOutput, a->structureOutputSize);
+	if (a->structureOutputDescriptor) {
+		static const uint8_t zeros[256] = {};
+		for (uint64_t off = 0; off < a->structureOutputDescriptorSize; off += sizeof zeros)
+			a->structureOutputDescriptor->writeBytes(off, zeros,
+			    a->structureOutputDescriptorSize - off < sizeof zeros ? a->structureOutputDescriptorSize - off : sizeof zeros);
+	}
+	return kIOReturnSuccess;
 }
 
-IOReturn AnathemaMetalProbeUC::clientMemoryForType(UInt32 type, IOOptionBits *, IOMemoryDescriptor **)
+IOReturn AnathemaMetalProbeUC::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
 	note("memory type %u", (unsigned)type);
-	return kIOReturnUnsupported;
+	if (!owner || !owner->answersZero(proc) || !memory)
+		return kIOReturnUnsupported;
+	IOBufferMemoryDescriptor *b =
+	    IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared, 64 * 1024, page_size);
+	if (!b)
+		return kIOReturnNoMemory;
+	bzero(b->getBytesNoCopy(), 64 * 1024);
+	if (options)
+		*options = 0;
+	*memory = b;	// the caller releases it when the mapping goes
+	return kIOReturnSuccess;
 }
 
 IOReturn AnathemaMetalProbeUC::registerNotificationPort(mach_port_t, UInt32 type, io_user_reference_t refCon)
 {
 	note("notify type %u ref %llx", (unsigned)type, (unsigned long long)refCon);
-	return kIOReturnUnsupported;
+	return owner && owner->answersZero(proc) ? kIOReturnSuccess : kIOReturnUnsupported;
 }
 
 IOReturn AnathemaMetalProbeUC::registerNotificationPort(mach_port_t, UInt32 type, UInt32 refCon)
