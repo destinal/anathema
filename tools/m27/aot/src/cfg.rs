@@ -325,6 +325,7 @@ impl Program {
         let starts: Vec<u64> = self.starts.iter().copied().collect();
         let mut res: HashMap<u64, Resolved> = HashMap::new();
         let mut tabs: Vec<(u64, u64)> = vec![];
+        let calls = self.calls();
         let mut joins: BTreeSet<u64> = BTreeSet::new();
         for (&a, (_, ins)) in &self.insns {
             if let Insn::B { off } | Insn::Bcond { off, .. } | Insn::Cbz { off, .. } | Insn::Tbz { off, .. } = *ins {
@@ -351,7 +352,7 @@ impl Program {
             let mut same: DefVals = HashMap::new();
             for round in 0.. {
                 let mut passed = std::collections::HashSet::new();
-                let (r, t, vals, retry) = self.scan_range(m, s, e, &joins, &known, &stops, &mut passed, &same);
+                let (r, t, vals, retry) = self.scan_range(m, s, e, &joins, &known, &stops, &mut passed, &same, &calls);
                 same = vals;
                 let n = stops.len();
                 stops.extend(t.iter().map(|&(tab, _)| tab));
@@ -364,6 +365,10 @@ impl Program {
                             known.insert(a, ts.clone());
                         }
                     }
+                }
+                // a dispatch still unresolved: once more with this scan's values, which joins may recover
+                if round == 0 && !again && self.insns.range(s..e).any(|(&a, _)| self.table_dispatch(a) && !r.contains_key(&a)) {
+                    again = true;
                 }
                 if !again || round == 8 {
                     res.extend(r);
@@ -391,6 +396,7 @@ impl Program {
         stops: &BTreeSet<u64>,
         passed: &mut std::collections::HashSet<u64>,
         same: &DefVals,
+        calls: &Calls,
     ) -> (HashMap<u64, Resolved>, Vec<(u64, u64)>, DefVals, bool) {
         let mut res: HashMap<u64, Resolved> = HashMap::new();
         let mut tabs: Vec<(u64, u64)> = vec![];
@@ -403,13 +409,27 @@ impl Program {
         let mut defs = vec![];
         for (&a, (_, ins)) in self.insns.range(s..e) {
             defs.clear();
-            defs_of(ins, &mut defs);
+            defs_of(a, ins, calls, &mut defs);
             for &d in &defs {
                 wrote[d as usize].push(a);
             }
         }
         let mut lastdef: [Option<u64>; 33] = [None; 33];
         let mut bad: HashMap<(usize, u64), std::collections::HashSet<u64>> = HashMap::new();
+        // the table bases of the range's dispatches (`ldrb/ldrh/ldrsw ..., [base, index]` just before a `br`): the only
+        // registers a join tries to recover (trying every register at every join tripled the scan's time)
+        let mut want = 0u64;
+        if !same.is_empty() {
+            for (&a, _) in self.insns.range(s..e) {
+                if self.table_dispatch(a) {
+                    for (_, (_, i)) in self.insns.range(a.saturating_sub(16)..a) {
+                        if let Insn::Ld { rn, addr: Addr::Reg { .. }, .. } = *i {
+                            want |= 1 << rn;
+                        }
+                    }
+                }
+            }
+        }
         let mut vals: DefVals = HashMap::new();
         // writes taken to give a value (write, register, value), and registers lost at a join (register, D, value)
         let mut assumed: Vec<(u64, u8, V)> = vec![];
@@ -433,7 +453,7 @@ impl Program {
                                 }
                                 let mut seeds = vec![s];
                                 seeds.extend(wrote[k].iter().filter(|w| !avoid.contains(w)).map(|&w| w + 4));
-                                self.reach_avoiding(&seeds, s, e, &avoid, known, passed)
+                                self.reach_avoiding(&seeds, s, e, &avoid, known, passed, calls)
                             });
                             let ok = !set.contains(&a);
                             if !ok {
@@ -443,12 +463,56 @@ impl Program {
                         });
                     if !keep {
                         r[k] = V::Unk;
+                        if want >> k & 1 == 0 {
+                            continue;
+                        }
+                        // The path into the join this walk came along lost it, but every path may still bring one
+                        // constant: neohtop sets a table base, jumps to the loop's dispatch, and the code in between
+                        // in address order (the walk's path) starts from somewhere else. A write that gave a constant
+                        // in the previous scan, and the writes that gave the same, reach the join on every path: take it.
+                        let mut cands: Vec<(u64, u64)> = wrote[k]
+                            .iter()
+                            .filter_map(|&w| match same.get(&(w, k as u8)) {
+                                Some(&V::Const(c)) => Some((c, w)),
+                                _ => None,
+                            })
+                            .collect();
+                        cands.sort();
+                        cands.dedup_by_key(|x| x.0);
+                        for (c, w0) in cands {
+                            let set = bad.entry((k, w0 | 1 << 63)).or_insert_with(|| {
+                                let avoid: Vec<u64> = wrote[k].iter().copied().filter(|&w| same.get(&(w, k as u8)) == Some(&V::Const(c))).collect();
+                                let mut seeds = vec![s];
+                                seeds.extend(wrote[k].iter().filter(|w| !avoid.contains(w)).map(|&w| w + 4));
+                                self.reach_avoiding(&seeds, s, e, &avoid, known, passed, calls)
+                            });
+                            // and that value gets there at all (not a place no path reaches, case 0 of the
+                            // dispatch itself, or what a later write to the same register changes)
+                            let flows = (!set.contains(&a))
+                                && bad
+                                    .entry((k, w0 | 1 << 62))
+                                    .or_insert_with(|| {
+                                        let (giving, others): (Vec<u64>, Vec<u64>) = wrote[k].iter().partition(|&&w| same.get(&(w, k as u8)) == Some(&V::Const(c)));
+                                        let from: Vec<u64> = giving.iter().map(|&w| w + 4).collect();
+                                        self.reach_avoiding(&from, s, e, &others, known, passed, calls)
+                                    })
+                                    .contains(&a);
+                            if flows {
+                                for &w in &wrote[k] {
+                                    if same.get(&(w, k as u8)) == Some(&V::Const(c)) {
+                                        assumed.push((w, k as u8, V::Const(c)));
+                                    }
+                                }
+                                r[k] = V::Const(c);
+                                break;
+                            }
+                        }
                     }
                 }
             }
-            prev = Some((a, !matches!(ins, Insn::B { .. } | Insn::Br { .. } | Insn::Ret { .. } | Insn::Eret)));
+            prev = Some((a, !matches!(ins, Insn::B { .. } | Insn::Br { .. } | Insn::Ret { .. } | Insn::Eret) && !calls.noret.contains(&a)));
             defs.clear();
-            defs_of(ins, &mut defs);
+            defs_of(a, ins, calls, &mut defs);
             for &d in &defs {
                 lastdef[d as usize] = Some(a);
             }
@@ -538,12 +602,22 @@ impl Program {
                         r[30] = V::Unk;
                     }
                 }
-                Insn::Bl { .. } => {
-                    for k in 0..19 {
-                        r[k] = V::Unk;
+                Insn::Bl { .. } => match calls.clobbers.get(&a) {
+                    Some(&mask) => {
+                        for k in 0..31 {
+                            if mask >> k & 1 != 0 {
+                                r[k] = V::Unk;
+                            }
+                        }
+                        r[30] = V::Unk;
                     }
-                    r[30] = V::Unk;
-                }
+                    None => {
+                        for k in 0..19 {
+                            r[k] = V::Unk;
+                        }
+                        r[30] = V::Unk;
+                    }
+                },
                 _ => {
                     // Any other instruction that writes a GPR kills it.
                     let mut defs = vec![];
@@ -581,6 +655,7 @@ impl Program {
         avoid: &[u64],
         known: &HashMap<u64, Vec<u64>>,
         passed: &mut std::collections::HashSet<u64>,
+        calls: &Calls,
     ) -> std::collections::HashSet<u64> {
         let mut seen = std::collections::HashSet::new();
         let mut todo = from.to_vec();
@@ -604,6 +679,7 @@ impl Program {
                     }
                 }
                 Insn::Ret { .. } | Insn::Eret => {}
+                Insn::Bl { .. } if calls.noret.contains(&a) => {}
                 _ => todo.push(a + 4),
             }
         }
@@ -790,15 +866,124 @@ enum V {
 /// The value each write (address, register) left, from one scan of resolve_indirect.
 type DefVals = HashMap<(u64, u8), V>;
 
+impl Program {
+    fn calls(&self) -> Calls {
+        let mut c = Calls::default();
+        let mut never: HashMap<u64, bool> = HashMap::new();
+        let mut defs = vec![];
+        for (&a, (_, ins)) in &self.insns {
+            let Insn::Bl { off } = *ins else { continue };
+            let t = (a as i64 + off) as u64;
+            if !self.insns.contains_key(&t) {
+                continue;
+            }
+            if self.never_returns(t, 0, &mut never) {
+                c.noret.insert(a);
+                continue;
+            }
+            // up to 32 instructions that fall through to a `ret`: their writes
+            let mut mask = 0u32;
+            let mut x = t;
+            let ok = loop {
+                if x >= t + 32 * 4 {
+                    break false;
+                }
+                let Some((_, i)) = self.insns.get(&x) else { break false };
+                match i {
+                    Insn::Ret { .. } => break true,
+                    Insn::B { .. } | Insn::Bcond { .. } | Insn::Cbz { .. } | Insn::Tbz { .. } | Insn::Br { .. } | Insn::Bl { .. } | Insn::Blr { .. } | Insn::Exc { .. } | Insn::Eret | Insn::Unsup(_) => break false,
+                    _ => {}
+                }
+                defs.clear();
+                writes(i, &mut defs);
+                for &d in &defs {
+                    if d < 31 {
+                        mask |= 1 << d;
+                    }
+                }
+                x += 4;
+            };
+            if ok {
+                c.clobbers.insert(a, mask);
+            }
+        }
+        c
+    }
+
+    /// True if no path of the function at `f` returns: no `ret`, `br` or jump out of its range, and its last
+    /// instruction does not fall into the next function (a trap, a jump back, or a call to such a function).
+    fn never_returns(&self, f: u64, depth: u32, memo: &mut HashMap<u64, bool>) -> bool {
+        if let Some(&v) = memo.get(&f) {
+            return v;
+        }
+        if depth > 8 || !self.starts.contains(&f) {
+            return false;
+        }
+        memo.insert(f, false); // a cycle counts as returning
+        let e = self.range_end(f);
+        let mut last = None;
+        for (&a, (_, ins)) in self.insns.range(f..e) {
+            match *ins {
+                Insn::Ret { .. } | Insn::Br { .. } | Insn::Eret => return false,
+                Insn::B { off } | Insn::Bcond { off, .. } | Insn::Cbz { off, .. } | Insn::Tbz { off, .. } => {
+                    let t = (a as i64 + off) as u64;
+                    if t < f || t >= e {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            last = Some((a, ins));
+        }
+        let Some((a, ins)) = last else { return false };
+        // nothing after the last instruction belongs to the function
+        if a + 4 != e && self.insns.range(a + 4..e).next().is_some() {
+            return false;
+        }
+        let v = match *ins {
+            Insn::B { .. } => true,
+            Insn::Exc { kind: crate::decode::ExcKind::Udf | crate::decode::ExcKind::Brk, .. } => true,
+            Insn::Bl { off } => self.never_returns((a as i64 + off) as u64, depth + 1, memo),
+            _ => false,
+        };
+        memo.insert(f, v);
+        v
+    }
+}
+
 /// General registers an instruction writes (approximate; used only to kill tracked values).
 /// The general registers an instruction may change, calls and system calls included (x0..x18 and x30).
-fn defs_of(ins: &Insn, out: &mut Vec<u8>) {
+fn defs_of(a: u64, ins: &Insn, calls: &Calls, out: &mut Vec<u8>) {
     writes(ins, out);
+    if let Insn::Bl { .. } = ins {
+        if calls.noret.contains(&a) {
+            // nothing after it runs: its writes reach nothing
+            out.clear();
+            return;
+        }
+        if let Some(&mask) = calls.clobbers.get(&a) {
+            out.extend((0..31u8).filter(|&k| mask >> k & 1 != 0));
+            out.push(30);
+            out.retain(|&d| d != ZR);
+            return;
+        }
+    }
     if matches!(ins, Insn::Bl { .. } | Insn::Blr { .. } | Insn::Exc { .. }) {
         out.extend(0..19u8);
         out.push(30);
     }
     out.retain(|&d| d != ZR);
+}
+
+/// What resolve_indirect knows about the image's direct calls to its own functions, by call address. `clobbers`: the
+/// registers a short callee that only falls through to its `ret` may write (LLVM's outlined helpers, which the caller
+/// counts on to keep the rest: Chiri keeps a table target in x12 across `bl OUTLINED_FUNCTION`). `noret`: calls to
+/// a function no path of which returns (a Rust panic wrapper: the next instruction is only reached by jumps; neohtop
+/// has one between a table base and its loop).
+#[derive(Default)]
+struct Calls {
+    clobbers: HashMap<u64, u32>,
+    noret: std::collections::HashSet<u64>,
 }
 
 pub fn writes(ins: &Insn, out: &mut Vec<u8>) {
@@ -1155,6 +1340,58 @@ pub(crate) mod tests {
         match p.resolved.get(&(CODE + 24)) {
             Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 28, CODE + 48]),
             other => panic!("br x9 not resolved to the table: {:?}", other.is_some()),
+        }
+    }
+
+    /// A program with code at CODE, these function starts and a jump table (`table`) at 0x100004100.
+    fn with_table(code: &[u32], starts: &[u64], table: &[u8]) -> Program {
+        let mut m = image(code);
+        m.func_starts = starts.to_vec();
+        m.data[0x4100..0x4100 + table.len()].copy_from_slice(table);
+        m.segs[1].sects.push(Sect {
+            seg: "__DATA_CONST".into(),
+            name: "__const".into(),
+            addr: 0x1_0000_4100,
+            size: table.len() as u64,
+            offset: 0x4100,
+            align: 0,
+            flags: 0,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+        });
+        Program::build(&m)
+    }
+
+    #[test]
+    fn table_base_jumped_over_to_the_dispatch_and_a_call_that_never_returns() {
+        // neohtop: the base is set and the code jumps to the dispatch; the code in between (in address order) is
+        // entered from elsewhere and ends in a call to a panic wrapper that never returns.
+        //   0: cbz x0, 4  1: adrp x1  2: add x1, x1, #0x100  3: b 6  4: bl 12  5: nop (case 0)
+        //   6: ldrb w4, [x1, x2]  7: adr x3, 5  8: add x3, x3, x4, lsl #2  9: br x3  10: ret  11: ret  12: udf (panic)
+        const NOP: u32 = 0xd503_201f;
+        let code = [cbz_x0(4), 0x9000_0021, 0x9104_0021, b(3), 0x9400_0008, NOP, 0x3862_6824, 0x10ff_ffc3, 0x8b04_0863, 0xd61f_0060, RET, RET, 0];
+        let p = with_table(&code, &[CODE, CODE + 48], &[0, 1]);
+        match p.resolved.get(&(CODE + 36)) {
+            Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 20, CODE + 24]),
+            other => panic!("br x3 not resolved: {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn table_target_kept_across_a_call_to_an_outlined_helper() {
+        // Chiri: the target is computed, then `bl OUTLINED_FUNCTION` (it writes w24 only), then `br x12`.
+        //   0: adrp x11  1: add x11, x11, #0x100  2: adr x12, 2  3: ldrsw x13, [x11, x10, lsl #2]  4: add x12, x12, x13
+        //   5: bl 9  6: br x12  7: ret  8: ret      9: mov w24, #1  10: ret
+        let code = [0x9000_002b, 0x9104_016b, 0x1000_000c, 0xb8aa_796d, 0x8b0d_018c, 0x9400_0004, 0xd61f_0180, RET, RET, 0x5280_0038, RET];
+        let mut table = vec![];
+        for off in [20i32, 24] {
+            table.extend(off.to_le_bytes());
+        }
+        let p = with_table(&code, &[CODE, CODE + 36], &table);
+        match p.resolved.get(&(CODE + 24)) {
+            Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 28, CODE + 32]),
+            other => panic!("br x12 not resolved: {:?}", other.is_some()),
         }
     }
 
