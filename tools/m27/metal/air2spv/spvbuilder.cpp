@@ -163,6 +163,18 @@ Id SpvBuilder::tPtr(spv::StorageClass sc, Id pointee)
 	               spv::OpTypePointer);
 }
 
+Id SpvBuilder::tImage(Id sampledType, spv::Dim dim, unsigned depth, bool arrayed, bool ms, unsigned sampled)
+{
+	std::string k = "img" + std::to_string(sampledType) + ":" + std::to_string((int)dim) + ":" + std::to_string(depth) + ":" +
+	                std::to_string(arrayed) + ":" + std::to_string(ms) + ":" + std::to_string(sampled);
+	return typeKey(k, {sampledType, (uint32_t)dim, depth, arrayed ? 1u : 0u, ms ? 1u : 0u, sampled, (uint32_t)spv::ImageFormatUnknown},
+	               spv::OpTypeImage);
+}
+
+Id SpvBuilder::tSampler() { return typeKey("sampler", {}, spv::OpTypeSampler); }
+
+Id SpvBuilder::tSampledImage(Id image) { return typeKey("si" + std::to_string(image), {image}, spv::OpTypeSampledImage); }
+
 Id SpvBuilder::tFn(Id ret, const std::vector<Id> &params)
 {
 	std::string k = "fn" + std::to_string(ret) + "(";

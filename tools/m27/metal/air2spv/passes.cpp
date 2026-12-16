@@ -276,7 +276,10 @@ void Translator::scan()
 		if (globals.count(&g))
 			ordered.push_back(&g);
 	uint32_t constBytes = 0;
+	collectSamplerStates(); // constexpr samplers are handles, not data (textures.cpp)
 	for (GlobalVariable *g : ordered) {
+		if (constSamplerIdx.count(g))
+			continue;
 		unsigned as = g->getAddressSpace();
 		uint64_t size = DL.getTypeAllocSize(g->getValueType());
 		uint32_t al = std::max<uint32_t>(4, (uint32_t)g->getAlign().valueOrOne().value());

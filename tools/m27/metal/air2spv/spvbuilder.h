@@ -40,6 +40,10 @@ public:
 	Id tStruct(const std::vector<Id> &members, const std::string &key = "");
 	Id tPtr(spv::StorageClass sc, Id pointee);
 	Id tFn(Id ret, const std::vector<Id> &params);
+	// images: depth 0/1, sampled 1 (sampled image) or 2 (storage image), format Unknown
+	Id tImage(Id sampledType, spv::Dim dim, unsigned depth, bool arrayed, bool ms, unsigned sampled);
+	Id tSampler();
+	Id tSampledImage(Id image);
 	bool isFloatType(Id t) const;
 	unsigned scalarWidth(Id t) const; // 0 if not an int/float scalar or vector of them
 

@@ -84,6 +84,19 @@ public:
 	Id fromIface(Id v, llvm::Type *t, Id ifType);     // and back
 	Id bufferArg(unsigned i);                          // a buffer argument's address (kernel and graphics)
 
+	// textures.cpp: textures and samplers (03 §10, §11)
+	Id resourceArg(const ArgRole &r, llvm::Type *t); // 0 if r is not a texture or sampler argument
+	Id textureCall(llvm::CallInst *ci, const std::string &name); // air.*_texture_* / *_depth_*; 0 = not one of those
+	bool isTextureCall(const std::string &name);
+	Id constSampler(const llvm::GlobalVariable *g); // the spec-constant handle of a constexpr sampler, 0 if g is not one
+	void collectSamplerStates(); // !air.sampler_states -> constSamplerIdx, KernelInfo::constSamplers (scan)
+	std::map<const llvm::GlobalVariable *, uint32_t> constSamplerIdx;
+	std::map<std::string, Id> imageVars; // bindless array variables by image type
+	Id samplerVar = 0;
+	Id imageArray(Id imageType, unsigned binding, const std::string &key);
+	Id loadImage(Id handle, bool storage, Id imageType, const std::string &key, bool nonUniform);
+	Id loadSampler(Id handle, uint32_t variant, bool nonUniform);
+
 	// cfg.cpp
 	void emitBlocks();
 

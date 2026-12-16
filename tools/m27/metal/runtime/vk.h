@@ -2,6 +2,7 @@
 // vk.h: the process's one Vulkan device (spec 04 §4.1): loader and driver loading, the device and its single
 // queue, buffer memory with device addresses, the timeline that orders every submission, one-shot submissions.
 #pragma once
+#include <map>
 #define VK_NO_PROTOTYPES 1
 #include <vulkan/vulkan.h>
 #include <atomic>
@@ -50,7 +51,15 @@ public:
 	VkPhysicalDeviceFeatures features{};       // the core features enabled
 	bool rendering = false, bindless = false;
 	// bindless textures and samplers: set 0, binding 0 sampled images, 1 storage images, 2 samplers
-	static constexpr uint32_t kMaxSampled = 16384, kMaxStorage = 4096, kMaxSamplers = 2048;
+	// samplers: groups of ANA_SAMPLER_VARIANTS (abi.h); slot 0 of the image arrays is a null descriptor, sampler group 0
+	// the default sampler (unbound slots read 0)
+	static constexpr uint32_t kMaxSampled = 16384, kMaxStorage = 4096, kMaxSamplers = 6 * 2048;
+	bool nullDescriptor = false, robustImage = false;
+	// VkSamplers by create info, shared by every sampler state that needs the same one (Vulkan devices may allow as
+	// few as 4000); kept for the device's life
+	VkSampler sampler(const VkSamplerCreateInfo &ci);
+	std::mutex samplerLock;
+	std::map<std::vector<uint8_t>, VkSampler> samplers;
 	uint32_t maxSampled = 0, maxStorage = 0, maxSamplers = 0;
 	VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
 	VkDescriptorSet descSet = VK_NULL_HANDLE;

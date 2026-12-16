@@ -33,7 +33,7 @@ struct AnaImage {
 - (uint32_t)baseLevel;
 - (uint32_t)baseLayer;
 - (VkImageView)attachmentView:(uint32_t)level layer:(uint32_t)layer;
-- (uint32_t)sampledSlot; // bindless indices (UINT32_MAX: none)
+- (uint32_t)sampledSlot; // bindless indices (0: none, the null descriptor)
 - (uint32_t)storageSlot;
 - (BOOL)hasSurface;
 - (void)setAnaFramebufferOnly:(BOOL)f;
@@ -45,6 +45,8 @@ struct AnaImage {
 - (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLSamplerDescriptor *)desc;
 - (uint32_t)slot;
 @end
+
+NSArray *anaConstSamplers(AnaDevice *d, const air2spv::KernelInfo &info, std::vector<uint32_t> &slots); // render.mm
 
 @interface AnaDepthStencilState : AnaObject <MTLDepthStencilState>
 - (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLDepthStencilDescriptor *)desc;

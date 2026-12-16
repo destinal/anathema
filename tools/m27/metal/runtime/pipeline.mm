@@ -3,6 +3,7 @@
 // (PROBE.md §2); air2spv translates it once per pipeline state; Vulkan pipelines are made per threadgroup size and
 // threadgroup memory lengths (specialization constants, air2spv/abi.h) and cached.
 #import "runtime.h"
+#import "texture.h"
 #include <map>
 
 @interface NSObject (AnaFunctionSPI)
@@ -35,6 +36,8 @@ air2spv::Options anaTranslatorOptions(AnaVk *vk)
 	opt.int16 = vk->int16;
 	opt.storage8 = vk->storage8;
 	opt.storage16 = vk->storage16;
+	opt.minLod = vk->features.shaderResourceMinLod;
+	opt.gatherExtended = vk->features.shaderImageGatherExtended;
 	return opt;
 }
 
@@ -61,6 +64,8 @@ static std::vector<uint8_t> bytesOf(id bc)
 	NSUInteger _maxThreads;
 	std::mutex _lock;
 	std::map<std::vector<uint32_t>, VkPipeline> _variants;
+	NSArray *_samplers; // constexpr samplers
+	std::vector<uint32_t> _samplerSlots;
 }
 
 - (instancetype)initWithDevice:(AnaDevice *)d function:(id<MTLFunction>)fn descriptor:(MTLComputePipelineDescriptor *)desc
@@ -79,14 +84,7 @@ static std::vector<uint8_t> bytesOf(id bc)
 		if (error) *error = anaError(MTLLibraryErrorDomain, MTLLibraryErrorInternal, @"function '%@' carries no AIR", fn.name);
 		return nil;
 	}
-	air2spv::Options opt;
-	opt.subgroupSize = vk->subgroup.subgroupSize;
-	opt.float16 = vk->float16;
-	opt.int8 = vk->int8;
-	opt.float64 = vk->float64;
-	opt.int16 = vk->int16;
-	opt.storage8 = vk->storage8;
-	opt.storage16 = vk->storage16;
+	air2spv::Options opt = anaTranslatorOptions(vk);
 	std::vector<uint32_t> spv;
 	std::string err;
 	_entry = fn.name.UTF8String;
@@ -94,6 +92,10 @@ static std::vector<uint8_t> bytesOf(id bc)
 	if (!air2spv::translate(air.data(), air.size(), _entry, opt, spv, _info, err)) {
 		// Metal's normal failure path, naming what is unsupported (spec 03 §1.3)
 		if (error) *error = anaError(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, @"%@: %s", fn.name, err.c_str());
+		return nil;
+	}
+	if (!(_samplers = anaConstSamplers(d, _info, _samplerSlots))) {
+		if (error) *error = anaError(MTLLibraryErrorDomain, MTLLibraryErrorInternal, @"%@: constexpr samplers", fn.name);
 		return nil;
 	}
 	VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -197,6 +199,10 @@ static std::vector<uint8_t> bytesOf(id bc)
 	if (_info.simdEmulated) {
 		ents.push_back({ANA_SPEC_SIMD_SCRATCH, (uint32_t)data.size() * 4, 4});
 		data.push_back(scratch);
+	}
+	for (uint32_t k = 0; k < _samplerSlots.size(); k++) {
+		ents.push_back({ANA_SPEC_CONST_SAMPLER + k, (uint32_t)data.size() * 4, 4});
+		data.push_back(_samplerSlots[k]);
 	}
 	VkSpecializationInfo spec{(uint32_t)ents.size(), ents.data(), data.size() * 4, data.data()};
 	VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};

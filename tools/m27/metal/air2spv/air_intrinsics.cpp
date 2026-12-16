@@ -87,6 +87,8 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 	auto sel = [&](Id c, Id x, Id y) { return b.op(spv::OpSelect, ty(), {c, x, y}); };
 	auto bt = [&] { return mapType(boolsLike(t)); };
 
+	if (isTextureCall(full))
+		return textureCall(ci, full); // textures.cpp
 	// name: air.<op>[.<s|u>][.<suffix>...]; "fast_" (and "precise_") prefixes name precision variants
 	std::string n = full.substr(4);
 	std::string op = n.substr(0, n.find('.'));

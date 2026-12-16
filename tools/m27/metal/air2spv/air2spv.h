@@ -25,6 +25,33 @@ struct ThreadgroupArg {
 
 enum class Stage { Kernel, Vertex, Fragment };
 
+// [[texture(n)]] arguments (spec 02 §7.3): access 0 sample, 1 read, 2 write, 3 read_write
+struct TextureArg {
+	uint32_t index = 0, count = 1;
+	uint32_t access = 0;
+	bool unused = false;
+	std::string typeName, argName;
+};
+
+struct SamplerArg {
+	uint32_t index = 0;
+	std::string argName;
+};
+
+// a constexpr sampler of the function (spec 02 §7.7), decoded into Metal's runtime enumerations so the runtime can
+// make it exactly like an MTLSamplerDescriptor. Pixel coordinates are handled in the shader (03 §11.3): the
+// runtime always makes these normalized.
+struct ConstSampler {
+	uint32_t sAddress = 0, tAddress = 0, rAddress = 0; // MTLSamplerAddressMode
+	uint32_t minFilter = 0, magFilter = 0, mipFilter = 0; // MTLSamplerMinMagFilter, MTLSamplerMipFilter
+	bool pixelCoordinates = false;
+	uint32_t compare = 0;      // MTLCompareFunction (Never when none)
+	uint32_t maxAnisotropy = 1;
+	float lodMin = 0, lodMax = 0, lodBias = 0;
+	uint32_t borderColor = 0;  // MTLSamplerBorderColor
+	uint32_t reduction = 0;    // MTLSamplerReductionMode
+};
+
 // a 32-bit-component interface value: vertex input, varying, render target
 struct IfaceVar {
 	uint32_t location = 0; // vertex input: [[attribute(n)]]; varying: assigned by the vertex function; target: n
@@ -44,6 +71,11 @@ struct KernelInfo {
 	bool writesDepth = false, writesPointSize = false, usesDiscard = false;
 	std::vector<BufferArg> buffers;
 	std::vector<ThreadgroupArg> threadgroupArgs;
+	std::vector<TextureArg> textures;
+	std::vector<SamplerArg> samplers;
+	// constexpr samplers: the runtime makes each one and passes its bindless sampler index as the specialization
+	// constant ANA_SPEC_CONST_SAMPLER + its position here
+	std::vector<ConstSampler> constSamplers;
 	uint32_t staticThreadgroupBytes = 0; // the kernel's own threadgroup variables
 	uint32_t maxTotalThreadsPerThreadgroup = 0;   // [[max_total_threads_per_threadgroup]], 0 = none
 	uint32_t requiredThreadsPerThreadgroup[3] = {0, 0, 0};
@@ -61,7 +93,9 @@ struct Options {
 	bool storage8 = true, storage16 = true;         // 8/16-bit storage access (PhysicalStorageBuffer)
 	bool boundsChecks = true;          // range-check accesses through bound buffer arguments (spec 03 §3.8)
 	bool validate = false;             // the CLI runs spirv-val itself; the runtime may set this
-	bool infNanPreserve = true;        // shaderSignedZeroInfNanPreserveFloat32/16 (VK_KHR_shader_float_controls)
+	bool infNanPreserve = true;
+	bool minLod = false;               // shaderResourceMinLod: min_lod_clamp on samples
+	bool gatherExtended = false;       // shaderImageGatherExtended: non-constant gather offsets        // shaderSignedZeroInfNanPreserveFloat32/16 (VK_KHR_shader_float_controls)
 	// fragment functions: the vertex function's outputs (KernelInfo::varyings of the vertex translation); inputs
 	// are matched by key, a missing key is a link error (spec 03 §14.4)
 	std::vector<IfaceVar> link;

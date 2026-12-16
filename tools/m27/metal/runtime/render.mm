@@ -25,7 +25,6 @@ static VkSamplerAddressMode addressMode(MTLSamplerAddressMode m, bool &border)
 }
 
 @implementation AnaSamplerState {
-	VkSampler _sampler;
 	uint32_t _slot;
 }
 - (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLSamplerDescriptor *)desc
@@ -46,10 +45,11 @@ static VkSamplerAddressMode addressMode(MTLSamplerAddressMode m, bool &border)
 	si.borderColor = desc.borderColor == MTLSamplerBorderColorOpaqueWhite ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
 	               : desc.borderColor == MTLSamplerBorderColorOpaqueBlack ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
 	                                                                      : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+	if (desc.sAddressMode == MTLSamplerAddressModeClampToZero || desc.tAddressMode == MTLSamplerAddressModeClampToZero ||
+	    desc.rAddressMode == MTLSamplerAddressModeClampToZero)
+		si.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
 	si.anisotropyEnable = desc.maxAnisotropy > 1 && vk->features.samplerAnisotropy;
 	si.maxAnisotropy = std::min<float>((float)desc.maxAnisotropy, vk->props.limits.maxSamplerAnisotropy);
-	si.compareEnable = desc.compareFunction != MTLCompareFunctionNever;
-	si.compareOp = (VkCompareOp)desc.compareFunction;
 	si.minLod = desc.lodMinClamp;
 	si.maxLod = desc.lodMaxClamp >= FLT_MAX ? VK_LOD_CLAMP_NONE : desc.lodMaxClamp;
 	if (desc.mipFilter == MTLSamplerMipFilterNotMipmapped) {
@@ -61,24 +61,76 @@ static VkSamplerAddressMode addressMode(MTLSamplerAddressMode m, bool &border)
 		si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
 		si.minLod = si.maxLod = 0;
 		si.anisotropyEnable = VK_FALSE;
-		si.compareEnable = VK_FALSE;
 	}
-	if (vk->vkCreateSampler(vk->dev, &si, nullptr, &_sampler) != VK_SUCCESS)
-		return nil;
+	// the variants the shaders pick from (abi.h, 03 §10.6): plain, compare, integer; then the same without LOD clamps
+	VkSampler v[ANA_SAMPLER_VARIANTS];
+	for (uint32_t i = 0; i < ANA_SAMPLER_VARIANTS; i++) {
+		VkSamplerCreateInfo x = si;
+		uint32_t kind = i % ANA_SAMPLER_UNCLAMPED;
+		if (kind == ANA_SAMPLER_COMPARE && !x.unnormalizedCoordinates) {
+			x.compareEnable = VK_TRUE;
+			x.compareOp = (VkCompareOp)desc.compareFunction; // same numbering ([MTLDepthStencil.h])
+		}
+		if (kind == ANA_SAMPLER_INTEGER) { // integer formats: no filtering, integer border colours
+			x.magFilter = x.minFilter = VK_FILTER_NEAREST;
+			x.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+			x.anisotropyEnable = VK_FALSE;
+			x.borderColor = x.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE ? VK_BORDER_COLOR_INT_OPAQUE_WHITE
+			              : x.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK ? VK_BORDER_COLOR_INT_OPAQUE_BLACK
+			                                                                    : VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
+		}
+		if (i >= ANA_SAMPLER_UNCLAMPED && desc.mipFilter != MTLSamplerMipFilterNotMipmapped && !x.unnormalizedCoordinates) {
+			x.minLod = 0;
+			x.maxLod = VK_LOD_CLAMP_NONE;
+		}
+		v[i] = vk->sampler(x);
+		if (!v[i])
+			return nil;
+	}
 	_slot = vk->takeSlot(2);
-	vk->writeSlot(2, _slot, VK_NULL_HANDLE, _sampler);
+	if (_slot == UINT32_MAX) {
+		anaLog("out of sampler descriptors");
+		return nil;
+	}
+	for (uint32_t i = 0; i < ANA_SAMPLER_VARIANTS; i++)
+		vk->writeSlot(2, _slot + i, VK_NULL_HANDLE, v[i]);
 	return self;
 }
 - (void)dealloc
 {
-	AnaVk *vk = AnaVk::get();
-	vk->giveSlot(2, _slot);
-	if (_sampler) vk->vkDestroySampler(vk->dev, _sampler, nullptr);
+	AnaVk::get()->giveSlot(2, _slot); // the VkSamplers stay in the device's cache
 }
 - (uint32_t)slot { return _slot; }
 - (id<MTLDevice>)device { return self.anaDevice; }
 - (MTLResourceID)gpuResourceID { MTLResourceID r; r._impl = _slot; return r; }
 @end
+
+// the constexpr samplers of a translated function, as sampler states (the pipeline keeps them) and their slots
+NSArray *anaConstSamplers(AnaDevice *d, const air2spv::KernelInfo &info, std::vector<uint32_t> &slots)
+{
+	NSMutableArray *a = [NSMutableArray array];
+	for (const air2spv::ConstSampler &c : info.constSamplers) {
+		MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+		sd.sAddressMode = (MTLSamplerAddressMode)c.sAddress;
+		sd.tAddressMode = (MTLSamplerAddressMode)c.tAddress;
+		sd.rAddressMode = (MTLSamplerAddressMode)c.rAddress;
+		sd.minFilter = (MTLSamplerMinMagFilter)c.minFilter;
+		sd.magFilter = (MTLSamplerMinMagFilter)c.magFilter;
+		sd.mipFilter = (MTLSamplerMipFilter)c.mipFilter;
+		sd.normalizedCoordinates = YES; // pixel coordinates are divided in the shader (03 §11.3)
+		sd.compareFunction = (MTLCompareFunction)c.compare;
+		sd.maxAnisotropy = c.maxAnisotropy;
+		sd.lodMinClamp = c.lodMin;
+		sd.lodMaxClamp = c.lodMax >= 65504.0f ? FLT_MAX : c.lodMax;
+		sd.borderColor = (MTLSamplerBorderColor)c.borderColor;
+		AnaSamplerState *s = [[AnaSamplerState alloc] initWithDevice:d descriptor:sd];
+		if (!s)
+			return nil;
+		[a addObject:s];
+		slots.push_back(s.slot);
+	}
+	return a;
+}
 
 // ---- depth-stencil states ----
 
@@ -117,6 +169,8 @@ struct AnaColorTarget {
 @implementation AnaRenderPipeline {
 	air2spv::KernelInfo _vsInfo, _fsInfo;
 	AnaMemRef _vsConst, _fsConst;
+	NSArray *_vsSamplers, *_fsSamplers; // constexpr samplers, kept alive with the pipeline
+	std::vector<uint32_t> _vsSamplerSlots, _fsSamplerSlots;
 	VkShaderModule _vs, _fs;
 	std::string _vsName, _fsName;
 	AnaColorTarget _targets[8];
@@ -177,6 +231,8 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 		return fail([NSString stringWithFormat:@"%@: %s", vf.name, air.empty() ? "no AIR" : err.c_str()]);
 	_vs = makeModule(vk, spv);
 	_vsConst = constUpload(vk, _vsInfo.constantData);
+	if (!(_vsSamplers = anaConstSamplers(d, _vsInfo, _vsSamplerSlots)))
+		return fail(@"constexpr samplers of the vertex function");
 	_rasterizes = desc.rasterizationEnabled && !_vsInfo.returnsVoid && ff;
 	if (ff && _rasterizes) {
 		opt.link = _vsInfo.varyings; // fragment inputs take the vertex outputs' locations (03 §14.4)
@@ -190,6 +246,8 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 		}
 		_fs = makeModule(vk, spv);
 		_fsConst = constUpload(vk, _fsInfo.constantData);
+		if (!(_fsSamplers = anaConstSamplers(d, _fsInfo, _fsSamplerSlots)))
+			return fail(@"constexpr samplers of the fragment function");
 	}
 	_targetCount = 0;
 	for (uint32_t i = 0; i < 8; i++) {
@@ -289,14 +347,22 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 		return it->second;
 	AnaVk *vk = self.anaDevice.vk;
 	VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
+	// constexpr samplers: their bindless indices (abi.h ANA_SPEC_CONST_SAMPLER)
+	std::vector<VkSpecializationMapEntry> vsEnts, fsEnts;
+	for (uint32_t k = 0; k < _vsSamplerSlots.size(); k++) vsEnts.push_back({ANA_SPEC_CONST_SAMPLER + k, 4 * k, 4});
+	for (uint32_t k = 0; k < _fsSamplerSlots.size(); k++) fsEnts.push_back({ANA_SPEC_CONST_SAMPLER + k, 4 * k, 4});
+	VkSpecializationInfo vsSpec{(uint32_t)vsEnts.size(), vsEnts.data(), 4 * _vsSamplerSlots.size(), _vsSamplerSlots.data()};
+	VkSpecializationInfo fsSpec{(uint32_t)fsEnts.size(), fsEnts.data(), 4 * _fsSamplerSlots.size(), _fsSamplerSlots.data()};
 	st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
 	st[0].module = _vs;
 	st[0].pName = _vsName.c_str();
+	st[0].pSpecializationInfo = vsEnts.empty() ? nullptr : &vsSpec;
 	uint32_t nst = 1;
 	if (_fs) {
 		st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
 		st[1].module = _fs;
 		st[1].pName = _fsName.c_str();
+		st[1].pSpecializationInfo = fsEnts.empty() ? nullptr : &fsSpec;
 		nst = 2;
 	}
 	VkPipelineVertexInputStateCreateInfo vin{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -382,9 +448,9 @@ struct AnaStage {
 	uint32_t samplers[ANA_MAX_SAMPLERS];
 	AnaStage()
 	{
-		for (auto &t : textures) t = UINT32_MAX;
-		for (auto &t : storage) t = UINT32_MAX;
-		for (auto &s : samplers) s = UINT32_MAX;
+		for (auto &t : textures) t = 0; // the null descriptors and the default sampler (abi.h)
+		for (auto &t : storage) t = 0;
+		for (auto &s : samplers) s = 0;
 	}
 };
 
@@ -577,18 +643,21 @@ struct AnaStage {
 {
 	if (i >= ANA_MAX_TEXTURES) return;
 	AnaTexture *x = (AnaTexture *)t;
-	_stage[s].textures[i] = x ? x.sampledSlot : UINT32_MAX;
-	_stage[s].storage[i] = x ? x.storageSlot : UINT32_MAX;
+	_stage[s].textures[i] = x ? x.sampledSlot : 0;
+	_stage[s].storage[i] = x ? x.storageSlot : 0;
 	if (x) {
 		[_cb keepObject:x];
-		if (x.hasSurface)
+		if (x.hasSurface) {
 			[_cb useTexture:x];
+			if (x.usage & MTLTextureUsageShaderWrite)
+				[_cb wroteTexture:x]; // shader writes reach the surface at completion
+		}
 	}
 }
 - (void)bind:(int)s sampler:(id<MTLSamplerState>)st index:(NSUInteger)i
 {
 	if (i >= ANA_MAX_SAMPLERS) return;
-	_stage[s].samplers[i] = st ? ((AnaSamplerState *)st).slot : UINT32_MAX;
+	_stage[s].samplers[i] = st ? ((AnaSamplerState *)st).slot : 0;
 	if (st) [_cb keepObject:st];
 }
 

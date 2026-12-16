@@ -44,8 +44,9 @@ struct AnaSlot {
 	AnaComputePipeline *_pipe;
 	AnaSlot _slots[ANA_MAX_BUFFERS];
 	uint32_t _tgmem[ANA_MAX_TG_ARGS];
+	uint32_t _tex[ANA_MAX_TEXTURES], _texStorage[ANA_MAX_TEXTURES], _smp[ANA_MAX_SAMPLERS]; // bindless indices (0: none)
 	VkPipeline _bound;
-	BOOL _ended;
+	BOOL _ended, _setBound;
 }
 
 - (instancetype)initWithCommandBuffer:(AnaCommandBuffer *)cb dispatchType:(MTLDispatchType)t
@@ -60,6 +61,44 @@ struct AnaSlot {
 }
 
 - (MTLDispatchType)dispatchType { return _type; }
+- (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i
+{
+	if (i >= ANA_MAX_TEXTURES) return;
+	AnaTexture *x = (AnaTexture *)t;
+	_tex[i] = x ? x.sampledSlot : 0;
+	_texStorage[i] = x ? x.storageSlot : 0;
+	if (x) {
+		[_cb keepObject:x];
+		if (x.hasSurface) {
+			[_cb useTexture:x];
+			if (x.usage & MTLTextureUsageShaderWrite)
+				[_cb wroteTexture:x];
+		}
+	}
+}
+- (void)setTextures:(const id<MTLTexture> __unsafe_unretained *)t withRange:(NSRange)r
+{
+	for (NSUInteger k = 0; k < r.length; k++) [self setTexture:t[k] atIndex:r.location + k];
+}
+- (void)setSamplerState:(id<MTLSamplerState>)st atIndex:(NSUInteger)i
+{
+	if (i >= ANA_MAX_SAMPLERS) return;
+	_smp[i] = st ? ((AnaSamplerState *)st).slot : 0;
+	if (st) [_cb keepObject:st];
+}
+- (void)setSamplerState:(id<MTLSamplerState>)st lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i
+{
+	[self setSamplerState:st atIndex:i]; // TODO: per-binding LOD clamps (03 §11.1)
+}
+- (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)st withRange:(NSRange)r
+{
+	for (NSUInteger k = 0; k < r.length; k++) [self setSamplerState:st[k] atIndex:r.location + k];
+}
+- (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)st lodMinClamps:(const float *)a lodMaxClamps:(const float *)b
+               withRange:(NSRange)r
+{
+	[self setSamplerStates:st withRange:r];
+}
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state
 {
 	_pipe = (AnaComputePipeline *)state;
@@ -134,6 +173,9 @@ struct AnaSlot {
 	a.tg_size[0] = (uint32_t)tg.width; a.tg_size[1] = (uint32_t)tg.height; a.tg_size[2] = (uint32_t)tg.depth;
 	a.tg_count[0] = (uint32_t)groups.width; a.tg_count[1] = (uint32_t)groups.height; a.tg_count[2] = (uint32_t)groups.depth;
 	a.flags = (nu ? ANA_ARGS_NONUNIFORM : 0) | (ind ? ANA_ARGS_GRID_FROM_COUNT : 0);
+	memcpy(a.texture, _tex, sizeof _tex);
+	memcpy(a.texture_storage, _texStorage, sizeof _texStorage);
+	memcpy(a.sampler, _smp, sizeof _smp);
 	if (_pipe.constData) {
 		a.const_addr = _pipe.constData->a.addr;
 		[_cb keepObject:_pipe];
@@ -142,6 +184,10 @@ struct AnaSlot {
 	if (p != _bound) {
 		_vk->vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
 		_bound = p;
+	}
+	if (!_setBound && _vk->descSet) {
+		_vk->vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, _vk->layout, 0, 1, &_vk->descSet, 0, nullptr);
+		_setBound = YES;
 	}
 	if (ind) {
 		VkBuffer argsBuf = VK_NULL_HANDLE;
@@ -307,6 +353,139 @@ struct AnaSlot {
 	edge(lo, std::min(alo, hi));
 	edge(std::max(ahi, alo), hi);
 	fullBarrier(_vk, cb);
+}
+// ---- texture copies (R4.7.2x): Metal slices are array layers (cube faces count), 3D textures use origin.z ----
+static VkImageSubresourceLayers subres(AnaTexture *t, NSUInteger slice, NSUInteger level, VkImageAspectFlags aspects)
+{
+	bool is3D = t.textureType == MTLTextureType3D;
+	return {aspects, (uint32_t)(t.baseLevel + level), (uint32_t)(t.baseLayer + (is3D ? 0 : slice)), 1};
+}
+static VkImageAspectFlags copyAspects(AnaTexture *t, MTLBlitOption o)
+{
+	VkImageAspectFlags a = t.img->aspects;
+	if (a == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) // buffer copies take one aspect
+		a = (o & MTLBlitOptionStencilFromDepthStencil) || t.pixelFormat == MTLPixelFormatX32_Stencil8 ? VK_IMAGE_ASPECT_STENCIL_BIT
+		                                                                                                : VK_IMAGE_ASPECT_DEPTH_BIT;
+	return a;
+}
+- (void)useTex:(AnaTexture *)t written:(BOOL)w
+{
+	[_cb keepObject:t];
+	if (t.hasSurface) {
+		[_cb useTexture:t];
+		if (w) [_cb wroteTexture:t];
+	}
+}
+- (void)bufferImage:(AnaBuffer *)b offset:(NSUInteger)off bpr:(NSUInteger)bpr bpi:(NSUInteger)bpi texture:(AnaTexture *)t slice:(NSUInteger)slice
+              level:(NSUInteger)level origin:(MTLOrigin)o size:(MTLSize)sz options:(MTLBlitOption)opt toImage:(BOOL)up
+{
+	if (!b || !t || !sz.width || !sz.height || !sz.depth) return;
+	const AnaFormat *f = t.format;
+	VkImageAspectFlags asp = copyAspects(t, opt);
+	uint32_t texelBytes = asp == VK_IMAGE_ASPECT_STENCIL_BIT ? 1 : asp == VK_IMAGE_ASPECT_DEPTH_BIT && f->stencil ? 4 : f->bytes;
+	[_cb keepBuffer:b];
+	[self useTex:t written:up];
+	bool is3D = t.textureType == MTLTextureType3D;
+	NSUInteger layers = is3D ? 1 : sz.depth; // 2D copies with depth > 1 are invalid in Metal; treat as one
+	VkBufferImageCopy c{};
+	c.bufferOffset = off;
+	c.bufferRowLength = bpr ? (uint32_t)(bpr / texelBytes * f->blockW) : 0;
+	c.bufferImageHeight = bpr && bpi ? (uint32_t)(bpi / bpr * f->blockH) : 0;
+	c.imageSubresource = subres(t, slice, level, asp);
+	c.imageSubresource.layerCount = (uint32_t)layers;
+	c.imageOffset = {(int32_t)o.x, (int32_t)o.y, (int32_t)(is3D ? o.z : 0)};
+	c.imageExtent = {(uint32_t)sz.width, (uint32_t)sz.height, (uint32_t)(is3D ? sz.depth : 1)};
+	VkCommandBuffer cb = [_cb vkcb];
+	if (up)
+		_vk->vkCmdCopyBufferToImage(cb, b.mem->a.buf, t.img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+	else
+		_vk->vkCmdCopyImageToBuffer(cb, t.img->image, VK_IMAGE_LAYOUT_GENERAL, b.mem->a.buf, 1, &c);
+	fullBarrier(_vk, cb);
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi
+            sourceSize:(MTLSize)sz toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
+     destinationOrigin:(MTLOrigin)o options:(MTLBlitOption)opt
+{
+	[self bufferImage:(AnaBuffer *)src offset:so bpr:bpr bpi:bpi texture:(AnaTexture *)dst slice:ds level:dl origin:o size:sz options:opt toImage:YES];
+}
+- (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi
+            sourceSize:(MTLSize)sz toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl
+     destinationOrigin:(MTLOrigin)o
+{
+	[self bufferImage:(AnaBuffer *)src offset:so bpr:bpr bpi:bpi texture:(AnaTexture *)dst slice:ds level:dl origin:o size:sz options:0 toImage:YES];
+}
+- (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)sz
+               toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)d destinationBytesPerRow:(NSUInteger)bpr
+destinationBytesPerImage:(NSUInteger)bpi options:(MTLBlitOption)opt
+{
+	[self bufferImage:(AnaBuffer *)dst offset:d bpr:bpr bpi:bpi texture:(AnaTexture *)src slice:ss level:sl origin:o size:sz options:opt toImage:NO];
+}
+- (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)o sourceSize:(MTLSize)sz
+               toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)d destinationBytesPerRow:(NSUInteger)bpr
+destinationBytesPerImage:(NSUInteger)bpi
+{
+	[self bufferImage:(AnaBuffer *)dst offset:d bpr:bpr bpi:bpi texture:(AnaTexture *)src slice:ss level:sl origin:o size:sz options:0 toImage:NO];
+}
+- (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl sourceOrigin:(MTLOrigin)so sourceSize:(MTLSize)sz
+              toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dorg
+{
+	AnaTexture *s = (AnaTexture *)src, *t = (AnaTexture *)dst;
+	if (!s || !t || !sz.width || !sz.height || !sz.depth) return;
+	[self useTex:s written:NO];
+	[self useTex:t written:YES];
+	VkImageCopy c{};
+	VkImageAspectFlags asp = s.img->aspects & t.img->aspects;
+	c.srcSubresource = subres(s, ss, sl, asp);
+	c.dstSubresource = subres(t, ds, dl, asp);
+	bool s3 = s.textureType == MTLTextureType3D, t3 = t.textureType == MTLTextureType3D;
+	c.srcOffset = {(int32_t)so.x, (int32_t)so.y, (int32_t)(s3 ? so.z : 0)};
+	c.dstOffset = {(int32_t)dorg.x, (int32_t)dorg.y, (int32_t)(t3 ? dorg.z : 0)};
+	c.extent = {(uint32_t)sz.width, (uint32_t)sz.height, (uint32_t)(s3 || t3 ? sz.depth : 1)};
+	_vk->vkCmdCopyImage([_cb vkcb], s.img->image, VK_IMAGE_LAYOUT_GENERAL, t.img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+	fullBarrier(_vk, [_cb vkcb]);
+}
+- (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)ss sourceLevel:(NSUInteger)sl toTexture:(id<MTLTexture>)dst
+       destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl sliceCount:(NSUInteger)n levelCount:(NSUInteger)lc
+{
+	AnaTexture *s = (AnaTexture *)src, *t = (AnaTexture *)dst;
+	if (!s || !t) return;
+	bool s3 = s.textureType == MTLTextureType3D;
+	for (NSUInteger l = 0; l < lc; l++) {
+		MTLSize sz = MTLSizeMake(MAX(1, s.width >> (sl + l)), MAX(1, s.height >> (sl + l)), s3 ? MAX(1, s.depth >> (sl + l)) : 1);
+		for (NSUInteger k = 0; k < (s3 ? 1 : n); k++)
+			[self copyFromTexture:src sourceSlice:ss + k sourceLevel:sl + l sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:sz toTexture:dst
+			     destinationSlice:ds + k destinationLevel:dl + l destinationOrigin:MTLOriginMake(0, 0, 0)];
+	}
+}
+- (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst
+{
+	AnaTexture *s = (AnaTexture *)src, *t = (AnaTexture *)dst;
+	if (!s || !t) return;
+	NSUInteger slices = s.textureType == MTLTextureType3D ? 1 : s.arrayLength * (s.textureType == MTLTextureTypeCube || s.textureType == MTLTextureTypeCubeArray ? 6 : 1);
+	[self copyFromTexture:src sourceSlice:0 sourceLevel:0 toTexture:dst destinationSlice:0 destinationLevel:0 sliceCount:slices
+	           levelCount:MIN(s.mipmapLevelCount, t.mipmapLevelCount)];
+}
+// mipmaps: each level from the one above with a linear blit (R4.7.2x; Metal leaves the filter to the GPU)
+- (void)generateMipmapsForTexture:(id<MTLTexture>)tex
+{
+	AnaTexture *t = (AnaTexture *)tex;
+	if (!t || t.mipmapLevelCount < 2) return;
+	[self useTex:t written:YES];
+	VkCommandBuffer cb = [_cb vkcb];
+	bool is3D = t.textureType == MTLTextureType3D;
+	uint32_t layers = is3D ? 1 : (uint32_t)(t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1));
+	VkFormatProperties fp{};
+	_vk->vkGetPhysicalDeviceFormatProperties(_vk->phys, t.format->vk, &fp);
+	VkFilter filter = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+	for (uint32_t l = 1; l < t.mipmapLevelCount; l++) {
+		VkImageBlit b{};
+		b.srcSubresource = {t.img->aspects, t.baseLevel + l - 1, t.baseLayer, layers};
+		b.dstSubresource = {t.img->aspects, t.baseLevel + l, t.baseLayer, layers};
+		b.srcOffsets[1] = {(int32_t)MAX(1, t.width >> (l - 1)), (int32_t)MAX(1, t.height >> (l - 1)), is3D ? (int32_t)MAX(1, t.depth >> (l - 1)) : 1};
+		b.dstOffsets[1] = {(int32_t)MAX(1, t.width >> l), (int32_t)MAX(1, t.height >> l), is3D ? (int32_t)MAX(1, t.depth >> l) : 1};
+		_vk->vkCmdBlitImage(cb, t.img->image, VK_IMAGE_LAYOUT_GENERAL, t.img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, filter);
+		fullBarrier(_vk, cb);
+	}
 }
 - (void)synchronizeResource:(id<MTLResource>)r {}
 - (void)synchronizeTexture:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteger)l {}

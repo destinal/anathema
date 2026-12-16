@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "vk.h"
+#include "../air2spv/abi.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -147,7 +148,19 @@ bool AnaVk::init(std::string &why)
 	maxBuffer = m4.maxBufferSize;
 	driverName = drv.driverName;
 
-	VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+	// robustness2: null descriptors for unbound textures (03 §10.4) and Metal's out-of-bounds texel reads (§10.3)
+	VkPhysicalDeviceRobustness2FeaturesEXT fr2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+	bool hasRobust2 = false;
+	{
+		uint32_t ne = 0;
+		vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, nullptr);
+		std::vector<VkExtensionProperties> ex(ne);
+		vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, ex.data());
+		for (auto &e : ex)
+			if (!strcmp(e.extensionName, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME))
+				hasRobust2 = true;
+	}
+	VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, hasRobust2 ? &fr2 : nullptr};
 	VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
 	VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
 	VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
@@ -157,7 +170,10 @@ bool AnaVk::init(std::string &why)
 		why = std::string(props.deviceName) + " lacks bufferDeviceAddress, shaderInt64, vulkanMemoryModel or timelineSemaphore";
 		return false;
 	}
-	VkPhysicalDeviceVulkan13Features e13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+	VkPhysicalDeviceRobustness2FeaturesEXT er2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+	er2.nullDescriptor = nullDescriptor = fr2.nullDescriptor;
+	er2.robustImageAccess2 = robustImage = fr2.robustImageAccess2;
+	VkPhysicalDeviceVulkan13Features e13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, hasRobust2 ? &er2 : nullptr};
 	e13.shaderZeroInitializeWorkgroupMemory = zeroInitWorkgroup = f13.shaderZeroInitializeWorkgroupMemory;
 	e13.subgroupSizeControl = subgroupSizeControl = f13.subgroupSizeControl;
 	e13.computeFullSubgroups = fullSubgroups = f13.computeFullSubgroups;
@@ -186,6 +202,9 @@ bool AnaVk::init(std::string &why)
 	e12.descriptorBindingStorageImageUpdateAfterBind = f12.descriptorBindingStorageImageUpdateAfterBind;
 	e12.descriptorBindingUpdateUnusedWhilePending = f12.descriptorBindingUpdateUnusedWhilePending;
 	e12.samplerMirrorClampToEdge = f12.samplerMirrorClampToEdge;
+	// handles that are not straight from an argument may differ per invocation (air2spv textures.cpp)
+	e12.shaderSampledImageArrayNonUniformIndexing = f12.shaderSampledImageArrayNonUniformIndexing;
+	e12.shaderStorageImageArrayNonUniformIndexing = f12.shaderStorageImageArrayNonUniformIndexing;
 	bindless = f12.runtimeDescriptorArray && f12.descriptorBindingPartiallyBound && f12.descriptorBindingSampledImageUpdateAfterBind &&
 	           f12.descriptorBindingStorageImageUpdateAfterBind && f12.descriptorBindingUpdateUnusedWhilePending;
 	VkPhysicalDeviceVulkan11Features e11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &e12};
@@ -249,6 +268,9 @@ bool AnaVk::init(std::string &why)
 	qci.queueCount = 1;
 	qci.pQueuePriorities = &prio;
 	VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e2};
+	const char *devExts[] = {VK_EXT_ROBUSTNESS_2_EXTENSION_NAME};
+	dci.enabledExtensionCount = hasRobust2 ? 1 : 0;
+	dci.ppEnabledExtensionNames = devExts;
 	dci.queueCreateInfoCount = 1;
 	dci.pQueueCreateInfos = &qci;
 	r = vkCreateDevice(phys, &dci, nullptr, &dev);
@@ -320,6 +342,23 @@ bool AnaVk::init(std::string &why)
 			dai.pSetLayouts = &dsl;
 			if (vkAllocateDescriptorSets(dev, &dai, &descSet) == VK_SUCCESS)
 				setLayout = dsl;
+			// reserved entries: image slot 0 (null descriptors), sampler group 0 (the default sampler, 03 §11.4)
+			slotNext[0] = slotNext[1] = 1;
+			if (nullDescriptor) {
+				writeSlot(0, 0, VK_NULL_HANDLE, VK_NULL_HANDLE);
+				writeSlot(1, 0, VK_NULL_HANDLE, VK_NULL_HANDLE);
+			} else
+				anaLog("no nullDescriptor: unbound textures are undefined");
+			VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+			si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+			si.maxLod = VK_LOD_CLAMP_NONE;
+			VkSampler ds = sampler(si);
+			for (uint32_t v = 0; v < ANA_SAMPLER_VARIANTS; v++) {
+				si.compareEnable = v % ANA_SAMPLER_UNCLAMPED == ANA_SAMPLER_COMPARE;
+				si.compareOp = VK_COMPARE_OP_NEVER;
+				writeSlot(2, v, VK_NULL_HANDLE, si.compareEnable ? sampler(si) : ds);
+			}
+			slotNext[2] = ANA_SAMPLER_VARIANTS;
 		}
 	}
 	if (!setLayout)
@@ -529,14 +568,17 @@ uint32_t AnaVk::takeSlot(int kind)
 		return s;
 	}
 	uint32_t limit = kind == 0 ? maxSampled : kind == 1 ? maxStorage : maxSamplers;
-	if (slotNext[kind] >= limit)
+	uint32_t n = kind == 2 ? ANA_SAMPLER_VARIANTS : 1; // a sampler takes its group of variants
+	if (slotNext[kind] + n > limit)
 		return UINT32_MAX;
-	return slotNext[kind]++;
+	uint32_t s = slotNext[kind];
+	slotNext[kind] += n;
+	return s;
 }
 
 void AnaVk::giveSlot(int kind, uint32_t s)
 {
-	if (s == UINT32_MAX)
+	if (s == UINT32_MAX || s == 0)
 		return;
 	std::lock_guard<std::mutex> g(slotLock);
 	slotFree[kind].push_back(s);
@@ -556,4 +598,25 @@ void AnaVk::writeSlot(int kind, uint32_t slot, VkImageView view, VkSampler sampl
 	w.pImageInfo = &ii;
 	std::lock_guard<std::mutex> g(slotLock); // update-after-bind writes must not race each other
 	vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
+}
+
+VkSampler AnaVk::sampler(const VkSamplerCreateInfo &ci)
+{
+	VkSamplerCreateInfo k = ci;
+	k.pNext = nullptr; // no chained structures are used
+	std::vector<uint8_t> key;
+	auto put = [&](const void *p, size_t n) { key.insert(key.end(), (const uint8_t *)p, (const uint8_t *)p + n); };
+	put(&k.flags, 4); put(&k.magFilter, 4); put(&k.minFilter, 4); put(&k.mipmapMode, 4); put(&k.addressModeU, 4);
+	put(&k.addressModeV, 4); put(&k.addressModeW, 4); put(&k.mipLodBias, 4); put(&k.anisotropyEnable, 4);
+	put(&k.maxAnisotropy, 4); put(&k.compareEnable, 4); put(&k.compareOp, 4); put(&k.minLod, 4); put(&k.maxLod, 4);
+	put(&k.borderColor, 4); put(&k.unnormalizedCoordinates, 4);
+	std::lock_guard<std::mutex> g(samplerLock);
+	auto it = samplers.find(key);
+	if (it != samplers.end())
+		return it->second;
+	VkSampler s = VK_NULL_HANDLE;
+	if (vkCreateSampler(dev, &k, nullptr, &s) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	samplers[key] = s;
+	return s;
 }

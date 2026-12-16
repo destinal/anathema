@@ -316,7 +316,7 @@ static VkComponentSwizzle swz(MTLTextureSwizzle s)
 {
 	std::lock_guard<std::mutex> g(_viewLock);
 	if (_sampledSlot != UINT32_MAX || !(_img->usage & VK_IMAGE_USAGE_SAMPLED_BIT))
-		return _sampledSlot;
+		return _sampledSlot == UINT32_MAX ? 0 : _sampledSlot;
 	AnaVk *vk = self.anaDevice.vk;
 	VkComponentMapping cm{swz(_swizzle.red), swz(_swizzle.green), swz(_swizzle.blue), swz(_swizzle.alpha)};
 	VkImageAspectFlags asp = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -333,14 +333,14 @@ static VkComponentSwizzle swz(MTLTextureSwizzle s)
 		_sampledSlot = vk->takeSlot(0);
 		vk->writeSlot(0, _sampledSlot, _sampledView, VK_NULL_HANDLE);
 	}
-	return _sampledSlot;
+	return _sampledSlot == UINT32_MAX ? 0 : _sampledSlot;
 }
 
 - (uint32_t)storageSlot
 {
 	std::lock_guard<std::mutex> g(_viewLock);
 	if (_storageSlot != UINT32_MAX || !(_img->usage & VK_IMAGE_USAGE_STORAGE_BIT))
-		return _storageSlot;
+		return _storageSlot == UINT32_MAX ? 0 : _storageSlot;
 	AnaVk *vk = self.anaDevice.vk;
 	VkImageViewType vt = viewTypeOf(_type);
 	if (vt == VK_IMAGE_VIEW_TYPE_CUBE || vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
@@ -351,7 +351,7 @@ static VkComponentSwizzle swz(MTLTextureSwizzle s)
 		_storageSlot = vk->takeSlot(1);
 		vk->writeSlot(1, _storageSlot, _storageView, VK_NULL_HANDLE);
 	}
-	return _storageSlot;
+	return _storageSlot == UINT32_MAX ? 0 : _storageSlot;
 }
 
 // ---- MTLResource / MTLTexture properties ----

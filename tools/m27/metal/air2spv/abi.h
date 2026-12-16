@@ -36,7 +36,7 @@ struct ana_args {
 	uint8_t zeros[64];     // out-of-range loads through bound buffers read here (always zero)
 	uint8_t sink[64];      // out-of-range stores through bound buffers land here (never read)
 	// textures and samplers (T2): indices into the bindless arrays of set 0 (sampled images, binding 0; storage
-	// images, binding 1; samplers, binding 2); UINT32_MAX = nothing bound
+	// images, binding 1; samplers, binding 2); 0 = nothing bound (see the handles below)
 	uint32_t texture[ANA_MAX_TEXTURES];         // [[texture(n)]]: the sampled-image index
 	uint32_t texture_storage[ANA_MAX_TEXTURES]; // [[texture(n)]]: the storage-image index (write/read_write access)
 	uint32_t sampler[ANA_MAX_SAMPLERS];         // [[sampler(n)]]
@@ -71,6 +71,18 @@ struct ana_args {
 #define ANA_SPEC_REQ_Y 6
 #define ANA_SPEC_REQ_Z 7
 #define ANA_SPEC_TG_ARG_OFF 16   // + n: byte offset of the region of [[threadgroup(n)]] (n < 31)
+#define ANA_SPEC_CONST_SAMPLER 64 // + k: bindless index (group base) of KernelInfo::constSamplers[k]
+
+// Textures in shaders are 64-bit handles: the sampled-image index in the low word, the storage-image index in the
+// high word (ana_args.texture / texture_storage). Index 0 of both arrays is a null descriptor: unbound slots and
+// views a texture does not have are 0, so every access to them is harmless (03 §10.4).
+// Samplers are the base index of a group of ANA_SAMPLER_VARIANTS consecutive VkSamplers made from one Metal sampler
+// (03 §10.6): the shader adds the variant it needs. Group 0 is the default sampler (nearest, clamp to edge; 03 §11.4).
+#define ANA_SAMPLER_VARIANTS 6
+#define ANA_SAMPLER_PLAIN 0     // the client's sampler, compare disabled
+#define ANA_SAMPLER_COMPARE 1   // with the client's compare function
+#define ANA_SAMPLER_INTEGER 2   // nearest filters, integer border colour (integer textures)
+#define ANA_SAMPLER_UNCLAMPED 3 // + one of the above: without the LOD clamps (explicit-LOD samples ignore them in Metal)
 
 #ifdef __cplusplus
 static_assert(sizeof(ana_args) == ANA_ARGS_SIZE, "ana_args layout");

@@ -172,7 +172,7 @@ void Translator::emitStageInputs()
 			interface.push_back(var);
 			Id raw = resize(b, b.op(spv::OpLoad, srcType, {var}), src->comps, mine.comps, comp, myType);
 			v = fromIface(raw, t, myType);
-		} else
+		} else if (!(v = resourceArg(r, t)))
 			throw Unsupported(std::string(stage == Stage::Vertex ? "vertex" : "fragment") + " function argument role '" + r.role + "'");
 		vals[a] = v;
 	}

@@ -240,8 +240,11 @@ Id Translator::constant(Constant *c)
 			parts.push_back(constant(cast<Constant>(c->getOperand(i))));
 		return b.cComposite(mapType(t), parts);
 	}
-	if (auto *g = dyn_cast<GlobalVariable>(c))
+	if (auto *g = dyn_cast<GlobalVariable>(c)) {
+		if (Id h = constSampler(g))
+			return h;
 		return globalAddress(g);
+	}
 	throw Unsupported("constant " + std::string(c->getValueName() ? c->getName().str() : "expression"));
 }
 
@@ -537,7 +540,7 @@ void Translator::emitBuiltins()
 			v = fitScalarBuiltin(b.op(spv::OpShiftRightLogical, tU32, {lindex, b.cU32(2)}), t);
 		else if (r.role == "air.quadgroups_per_threadgroup")
 			v = fitScalarBuiltin(b.op(spv::OpShiftRightLogical, tU32, {b.op(spv::OpIAdd, tU32, {tgThreads, b.cU32(3)}), b.cU32(2)}), t);
-		else
+		else if (!(v = resourceArg(r, t)))
 			throw Unsupported("kernel argument role '" + r.role + "'");
 		vals[a] = v;
 	}
