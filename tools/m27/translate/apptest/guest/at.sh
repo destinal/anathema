@@ -96,6 +96,8 @@ prep)
 	/usr/bin/pmset -a displaysleep 0 sleep 0 disksleep 0 > /dev/null 2>&1
 	asuser /usr/bin/defaults -currentHost write com.apple.screensaver idleTime -int 0
 	asuser /usr/bin/defaults write com.apple.screensaver askForPassword -int 0
+	# no "quit unexpectedly" dialog over the next app's screenshots (the .ips reports are still written)
+	asuser /usr/bin/defaults write com.apple.CrashReporter DialogType none
 	echo "prep done" ;;
 activate)
 	# an app that does not answer Apple events would hold osascript for minutes: give it 4 s
@@ -161,6 +163,8 @@ clean)
 	/usr/bin/killall -u "$UN" cfprefsd 2>/dev/null
 	# apps a test may have brought up (Cmd+, with another app in front opens their settings)
 	/usr/bin/killall "System Settings" Terminal TextEdit 2>/dev/null
+	# dialogs left from this app (its crash dialog, a prompt): launchd starts UserNotificationCenter again on demand
+	/usr/bin/killall UserNotificationCenter 2>/dev/null
 	echo "cleaned $app" ;;
 *) echo "usage: at.sh install|launch|probe|quit|logs|clean ..." >&2; exit 2 ;;
 esac
