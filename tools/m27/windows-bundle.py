@@ -3,13 +3,14 @@
 
 The installer runs anathema-core.exe directly, no WSL. The bundle holds:
   anathema-beta1/anathema-core.exe          cargo build --locked --release -p anathema-core --target x86_64-pc-windows-msvc
-  anathema-beta1/assets/m27aot.exe          the same for tools/m27/aot
+  anathema-beta1/assets/m27aot.exe          the same for tools/m27/aot, with --features cranelift (the core's default
+                                            backend; it checks `m27aot --backends` before a build)
   anathema-beta1/assets/clang/              clang.exe, its own headers and LLVM's license, from LLVM's official
                                             release archive (pinned below by version and SHA-256)
   anathema-beta1/assets/rt, *.kext, BOOTX64.EFI
                                             taken unchanged from the Linux bundle of the same commit: they are
                                             Mach-O and UEFI files, the same on every host
-Only clang.exe is taken from LLVM: m27aot's generated C needs the compiler and its own headers, nothing else
+Only clang.exe is taken from LLVM: m27aot's glue (and the C backend's code) needs the compiler and its own headers, nothing else
 (objects are merged in memory, there is no linker step).
 
 The tarball is reproducible (sorted names, fixed times and owners, gzip without a time stamp), so two runs on the
