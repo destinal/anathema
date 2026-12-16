@@ -56,6 +56,8 @@ class AnathemaFB : public IOFramebuffer {
 	uint32_t *cursorPlane;         // 64x64 the plane gets (IOFramebuffer calls in holding a spin lock: no allocation)
 	bool virtioCursorImage(void *cursorImage, IOHardwareCursorInfo *info);
 	struct CursorLog { uint32_t frame, w, h, hx, hy; bool ok; } curLog[8], curLogLast;
+	bool wsaaTaken;                // WindowServer's accelerated/unaccelerated state ('wsrv') is accepted (anametal set)
+	uint32_t wsaa;                 // the last state accepted (kIOWSAA_*, with kIOWSAA_Transactional)
 	volatile uint32_t curLogN, curLogDone;
 	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
 	// they sit with it the way the framebuffers of one GPU do
@@ -181,6 +183,8 @@ void AnathemaFB::startHeads(IOService *provider)
 bool AnathemaFB::start(IOService *provider)
 {
 	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) : intelStart(&hw);
+	uint32_t anametal = 0;
+	wsaaTaken = PE_parse_boot_argn("anametal", &anametal, sizeof anametal) && anametal;
 	if (ok && hw.kind == kFBVirtio && hw.hwCursor) {
 		cursorTmp = IONew(uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
 		cursorPlane = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
@@ -427,6 +431,24 @@ IOReturn AnathemaFB::systemPower(void *target, void *, UInt32 message, IOService
 // system sleep: the device loses its power, so the mode is set again on the way out of it.
 IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 {
+	if (attribute == kIOWindowServerActiveAttribute) {
+		// WindowServer says whether it draws this display with the CPU (unaccelerated) or the GPU (accelerated, frames
+		// flipped in by the accelerator's display pipe), and when it moves between the two. IOFramebuffer keeps the
+		// state only when the driver accepts it; its own answer is "unsupported", which left WindowServer on the
+		// CPU path. Accepted where the Metal layer is set up (anametal); the frame still reaches the host the same
+		// way in both: the display pipe copies it into this framebuffer, which the refresh sends on.
+		static const char *const names[] = {"unaccelerated", "accelerated", "from accelerated", "to accelerated",
+		                                    "sleep", "driver open"};
+		uint32_t v = (uint32_t)value, st = v & kIOWSAA_StateMask;
+		bool take = wsaaTaken && st <= kIOWSAA_Sleep;
+		FB_LOG("output %u: WindowServer %s%s (wsrv 0x%x, was 0x%x): %s", hw.head, st <= 5 ? names[st] : "?",
+		       (v & kIOWSAA_Transactional) ? ", transactional" : "", v, wsaa,
+		       take ? "accepted" : "left to IOFramebuffer (anametal=0)");
+		if (!take) return IOFramebuffer::setAttribute(attribute, value);
+		wsaa = v;
+		setProperty("AnathemaWSAA", (unsigned long long)v, 32);
+		return kIOReturnSuccess;
+	}
 	if (attribute != kIOPowerAttribute) return IOFramebuffer::setAttribute(attribute, value);
 	bool off = value == 0;
 	if (off == poweredOff) return kIOReturnSuccess;
