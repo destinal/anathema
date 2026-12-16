@@ -1123,6 +1123,33 @@ static inline int tlv_call(cpu_t *c, u64 target) {
     return d >= aot_tlv_sect[0] && d < aot_tlv_sect[1] && target == *(const u64 *)c->x[0];
 }
 
+/* A message send through a pointer to objc_msgSend or objc_msgSendSuper2 (the Rust `objc` crate's
+ * objc_exception::try calls the function it was handed: `ldr x8, [x8]; ...; blr x8`). Taken as a plain C call, a method
+ * returning a struct in memory on x86_64 (an NSRect) got self in rdi where x86 objc_msgSend_stret wants the result
+ * pointer (GitLight: SIGSEGV at 0 in NSViewGetVisibleRect). aot_msgsend types it by the method as a direct call is. */
+void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2);
+static int msgsend_call(cpu_t *c, u64 target) {
+    static struct { const char *name, *stret; int super2; u64 fn, st; } s[] = {
+        { "objc_msgSend", "objc_msgSend_stret", 0, 0, 0 },
+        { "objc_msgSendSuper2", "objc_msgSendSuper2_stret", 1, 0, 0 },
+    };
+    static int ready;
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) {
+        /* racing threads find the same addresses */
+        for (unsigned i = 0; i < sizeof s / sizeof s[0]; i++) {
+            s[i].fn = (u64)dlsym(RTLD_DEFAULT, s[i].name);
+            s[i].st = (u64)dlsym(RTLD_DEFAULT, s[i].stret);
+        }
+        __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
+    }
+    for (unsigned i = 0; i < sizeof s / sizeof s[0]; i++)
+        if (target == s[i].fn && target) {
+            aot_msgsend(c, target, s[i].st, s[i].super2);
+            return 1;
+        }
+    return 0;
+}
+
 void aot_icall(cpu_t *c, u64 target) {
     u64 off = target - IMG(0);
     if (off >= aot_code_lo && off < aot_code_hi) {
@@ -1149,6 +1176,7 @@ void aot_icall(cpu_t *c, u64 target) {
         fn(c, entry);
         return;
     }
+    if (msgsend_call(c, target)) return;
     if (aot_regarg_call(c, target)) return;
     int sw;
     csig_cache *cc = icsig_for(target, &sw);
@@ -1171,6 +1199,7 @@ void aot_icall_sret(cpu_t *c, u64 target) {
         aot_icall(c, target);
         return;
     }
+    if (msgsend_call(c, target)) return;
     void (*fn)(cpu_t *, u32);
     u32 entry;
     if (aot_stub_fn(target, &fn, &entry)) { /* a function of this image that has no room for a jump */
