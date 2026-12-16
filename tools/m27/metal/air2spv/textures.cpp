@@ -109,21 +109,31 @@ Id Translator::resourceArg(const ArgRole &r, Type *t)
 	};
 	auto str = [&](const char *k) { return r.has(k) ? mdString(r.keys.at(k)[0]) : std::string(); };
 	if (r.role == "air.texture") {
-		if (!t->isPointerTy())
-			throw Unsupported("texture arrays as arguments (" + str("air.arg_type_name") + ")");
 		TextureArg ta;
 		ta.index = num("air.location_index", 0);
 		ta.count = num("air.location_index", 1);
-		if (ta.count != 1 || ta.index >= ANA_MAX_TEXTURES)
+		auto *at = dyn_cast<ArrayType>(t);
+		// array<texture*, N> [[texture(n)]]: N consecutive slots, passed as an array of handles (T-AIR-54)
+		if (!(t->isPointerTy() && ta.count == 1) && !(at && at->getElementType()->isPointerTy() && at->getNumElements() == ta.count))
+			throw Unsupported("texture argument of type " + typeName(t) + " (" + str("air.arg_type_name") + ")");
+		if (ta.index + ta.count > ANA_MAX_TEXTURES)
 			throw Unsupported("texture argument [[texture(" + std::to_string(ta.index) + ")]] x" + std::to_string(ta.count));
 		ta.access = r.has("air.read") ? 1 : r.has("air.write") ? 2 : r.has("air.read_write") ? 3 : 0;
 		ta.unused = r.has("air.arg_unused");
 		ta.typeName = str("air.arg_type_name");
 		ta.argName = str("air.arg_name");
 		info.textures.push_back(ta);
-		Id s = b.op(spv::OpUConvert, tU64, {argsU32(ANA_ARGS_OFF_TEXTURE + 4 * ta.index)});
-		Id st = b.op(spv::OpUConvert, tU64, {argsU32(ANA_ARGS_OFF_TEXSTORAGE + 4 * ta.index)});
-		return b.op(spv::OpBitwiseOr, tU64, {s, b.op(spv::OpShiftLeftLogical, tU64, {st, b.cU64(32)})});
+		auto handle = [&](uint32_t slot) {
+			Id s = b.op(spv::OpUConvert, tU64, {argsU32(ANA_ARGS_OFF_TEXTURE + 4 * slot)});
+			Id st = b.op(spv::OpUConvert, tU64, {argsU32(ANA_ARGS_OFF_TEXSTORAGE + 4 * slot)});
+			return b.op(spv::OpBitwiseOr, tU64, {s, b.op(spv::OpShiftLeftLogical, tU64, {st, b.cU64(32)})});
+		};
+		if (!at)
+			return handle(ta.index);
+		std::vector<uint32_t> hs;
+		for (uint32_t k = 0; k < ta.count; k++)
+			hs.push_back(handle(ta.index + k));
+		return b.op(spv::OpCompositeConstruct, mapType(t), hs);
 	}
 	if (r.role == "air.sampler") {
 		SamplerArg sa;
@@ -673,7 +683,8 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 	} else if (!tn.grad) {
 		lodModeV = A(i++);
 		lodV = A(i++);
-		minLodV = A(i++);
+		if (nargs - i == 2) // AIR 2.1 and older have no min-LOD-clamp operand (T-AIR-76)
+			minLodV = A(i++);
 	}
 	(void)A(i++); // access
 	if (i != nargs)

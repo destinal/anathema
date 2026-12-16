@@ -57,6 +57,8 @@ static NSString *const kTexSource = @"#include <metal_stdlib>\n"
 	"kernel void k_tbuf(texture_buffer<float, access::read> r [[texture(0)]], texture_buffer<float, access::write> w [[texture(1)]],\n"
 	"                   device float4 *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
 	"  out[i] = r.read(i); w.write(r.read(i) * 2.0, i); if (i == 0) out[8] = float4(float(r.get_width()), float(w.get_width()), 0, 0); }\n"
+	"kernel void k_tarr(array<texture2d<float>, 3> ts [[texture(0)]], device float *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+	"  out[i] = ts[i].read(uint2(0)).r; }\n"
 	"struct QOut { float4 pos [[position]]; float2 uv; };\n"
 	"vertex QOut quad_vs(uint vid [[vertex_id]]) { float2 p = float2((vid << 1) & 2, vid & 2); QOut o;\n"
 	"  o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); o.uv = float2(p.x, 1.0 - p.y); return o; }\n"
@@ -908,6 +910,21 @@ static void textureCases(void)
 		BOOL rOK = !memcmp(o, hv + 4, 8), wOK = back[0] == 0x3400 && back[1] == 0x3800 && back[2] == 0x3a00 && back[3] == 0x3c00;
 		result("tex-half", ok && rOK && wOK, @"read %04x %04x %04x %04x write %04x %04x %04x %04x", o[0], o[1], o[2], o[3], back[0], back[1], back[2],
 		       back[3]);
+	}
+	// texture arrays as arguments, indexed per thread (T-AIR-54, non-uniform handles)
+	{
+		NSMutableArray *ts = [NSMutableArray array];
+		for (int k = 0; k < 3; k++) {
+			id<MTLTexture> t = tex2d(MTLPixelFormatRGBA8Unorm, 1, 1, NO, MTLTextureUsageShaderRead);
+			uint8_t px[4] = {(uint8_t)(50 * (k + 1)), 0, 0, 255};
+			[t replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:px bytesPerRow:4];
+			[ts addObject:t];
+		}
+		id<MTLBuffer> out = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+		BOOL ok = runKernel(kernelNamed(@"k_tarr"), MTLSizeMake(3, 1, 1), ts, @[], @[out]);
+		const float *o = out.contents;
+		ok = ok && fabsf(o[0] * 255 - 50) < 0.01f && fabsf(o[1] * 255 - 100) < 0.01f && fabsf(o[2] * 255 - 150) < 0.01f;
+		result("tex-array-arg", ok, @"array<texture2d, 3>[i]: %.0f %.0f %.0f (want 50 100 150)", o[0] * 255, o[1] * 255, o[2] * 255);
 	}
 	// texture buffers over MTLBuffers (03 §10.9): read, write, width
 	{
