@@ -327,7 +327,54 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 		throw Unsupported("AIR intrinsic " + full);
 	Type *ft = t;
 	auto x = [&] { return arg(0); };
+	bool own = ft->getScalarType()->isFloatTy() && precise; // our own sequences where drivers miss MSL Table 8.1
+	auto F = [&](double v) { return fconst(*this, ft, v); };
+	auto mul = [&](Id a, Id c) { return fop(spv::OpFMul, ty(), {a, c}); };
+	auto add = [&](Id a, Id c) { return fop(spv::OpFAdd, ty(), {a, c}); };
+	auto fma3 = [&](Id a, Id c, Id d) { return glsl(Fma, {a, c, d}); };
+	auto lt = [&](Id a, Id c) { return b.op(spv::OpFOrdLessThan, bt(), {a, c}); };
+	auto gt = [&](Id a, Id c) { return b.op(spv::OpFOrdGreaterThan, bt(), {a, c}); };
+	// atan of a value, single-precision minimax after a reduction to |t| <= tan(pi/8) (lavapipe's atan: 331 ULP)
+	auto ownAtan = [&](Id v) {
+		Id a = glsl(FAbs, {v});
+		Id big = gt(a, F(2.414213562373095)), mid = gt(a, F(0.4142135623730950));
+		Id t = sel(big, fop(spv::OpFDiv, ty(), {F(-1.0), a}), sel(mid, fop(spv::OpFDiv, ty(), {fop(spv::OpFSub, ty(), {a, F(1.0)}), add(a, F(1.0))}), a));
+		Id base = sel(big, F(M_PI_2), sel(mid, F(M_PI_4), F(0.0)));
+		Id z = mul(t, t);
+		Id p = fma3(fma3(fma3(F(8.05374449538e-2), z, F(-1.38776856032e-1)), z, F(1.99777106478e-1)), z, F(-3.33329491539e-1));
+		Id r = add(base, fma3(mul(p, z), t, t));
+		return sel(lt(v, F(0.0)), b.op(spv::OpFNegate, ty(), {r}), r);
+	};
+	// e^v (lavapipe's exp: 5 ULP): v = n ln2 + r, polynomial in r, scaled by 2^n built in the exponent bits
+	auto ownExp = [&](Id v) {
+		Type *ity = IntegerType::get(ft->getContext(), 32);
+		if (auto *vt = dyn_cast<FixedVectorType>(ft)) ity = FixedVectorType::get(ity, vt->getNumElements());
+		Id I = mapType(ity);
+		Id vc = glsl(NClamp, {v, F(-103.0), F(88.8)});
+		Id n = glsl(RoundEven, {mul(vc, F(1.4426950408889634))});
+		Id r = fma3(n, F(-0.693359375), vc);
+		r = fma3(n, F(2.12194440e-4), r);
+		Id p = fma3(fma3(fma3(fma3(fma3(F(1.9875691500e-4), r, F(1.3981999507e-3)), r, F(8.3334519073e-3)), r, F(4.1665795894e-2)), r, F(1.6666665459e-1)), r, F(5.0000001201e-1));
+		Id e = add(fma3(mul(p, r), r, r), F(1.0));
+		// 2^n in two exact factors (n down to -150 for denormal results)
+		Id ni = b.op(spv::OpConvertFToS, I, {n});
+		Id n1 = b.op(spv::OpShiftRightArithmetic, I, {ni, iconst(*this, ity, 1)});
+		Id n2 = b.op(spv::OpISub, I, {ni, n1});
+		auto p2 = [&](Id k) { return b.op(spv::OpBitcast, ty(), {b.op(spv::OpShiftLeftLogical, I, {b.op(spv::OpIAdd, I, {k, iconst(*this, ity, 127)}), iconst(*this, ity, 23)})}); };
+		Id res = mul(mul(e, p2(n1)), p2(n2));
+		res = sel(gt(v, F(88.72283)), F(INFINITY), res);
+		res = sel(lt(v, F(-103.97)), F(0.0), res);
+		return sel(b.op(spv::OpIsNan, bt(), {v}), v, res);
+	};
 	if (op == "fabs" || op == "abs") return glsl(FAbs, {x()});
+	if (op == "sqrt" && own) {
+		// correctly rounded (Table 8.1): one correction step from the residual (NVIDIA's sqrt was 1 ULP off)
+		Id xv = x(), r = glsl(Sqrt, {xv});
+		Id res = fma3(b.op(spv::OpFNegate, ty(), {r}), r, xv);
+		Id c = fma3(res, fop(spv::OpFDiv, ty(), {F(0.5), r}), r);
+		Id ok = b.op(spv::OpLogicalAnd, bt(), {gt(xv, F(0.0)), lt(xv, F(INFINITY))});
+		return sel(ok, c, r);
+	}
 	if (op == "sqrt") return glsl(Sqrt, {x()});
 	if (op == "rsqrt") return glsl(InverseSqrt, {x()});
 	if (op == "floor") return glsl(Floor, {x()});
@@ -344,21 +391,88 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 	if (op == "fract") // below 1.0 always: fract(-1e-10) is the largest float below 1 (03-T1-20)
 		return glsl(FMin, {b.op(spv::OpFSub, ty(), {x(), glsl(Floor, {x()})}), fconst(*this, ft, std::nextafter(1.0f, 0.0f))});
 	if (op == "sign") return glsl(FSign, {x()});
+	if ((op == "sin" || op == "cos" || op == "tan") && ft->getScalarType()->isFloatTy() && precise) {
+		// NVIDIA's sin/cos are off by up to thousands of ULP (MSL allows 4): octant reduction with pi/4 in three
+		// parts (Cody-Waite) and the classic single-precision minimax polynomials; |x| > 8192 keeps the driver's
+		Type *ity = IntegerType::get(ft->getContext(), 32);
+		if (auto *vt = dyn_cast<FixedVectorType>(ft)) ity = FixedVectorType::get(ity, vt->getNumElements());
+		Id I = mapType(ity), xv = x();
+		Id ax = glsl(FAbs, {xv});
+		Id j = b.op(spv::OpConvertFToS, I, {fop(spv::OpFMul, ty(), {ax, fconst(*this, ft, 4.0 / M_PI)})});
+		j = b.op(spv::OpIAdd, I, {j, b.op(spv::OpBitwiseAnd, I, {j, iconst(*this, ity, 1)})}); // odd octants round up
+		Id y = b.op(spv::OpConvertSToF, ty(), {j});
+		j = b.op(spv::OpBitwiseAnd, I, {j, iconst(*this, ity, 7)});
+		Id z = glsl(Fma, {y, fconst(*this, ft, -0.78515625), ax});
+		z = glsl(Fma, {y, fconst(*this, ft, -2.4187564849853515625e-4), z});
+		z = glsl(Fma, {y, fconst(*this, ft, -3.77489497744594108e-8), z});
+		Id zz = fop(spv::OpFMul, ty(), {z, z});
+		Id sp = glsl(Fma, {glsl(Fma, {fconst(*this, ft, -1.9515295891e-4), zz, fconst(*this, ft, 8.3321608736e-3)}), zz, fconst(*this, ft, -1.6666654611e-1)});
+		Id sinz = glsl(Fma, {fop(spv::OpFMul, ty(), {sp, zz}), z, z});
+		Id cp = glsl(Fma, {glsl(Fma, {fconst(*this, ft, 2.443315711809948e-5), zz, fconst(*this, ft, -1.388731625493765e-3)}), zz, fconst(*this, ft, 4.166664568298827e-2)});
+		Id cosz = glsl(Fma, {fop(spv::OpFMul, ty(), {cp, zz}), zz, glsl(Fma, {zz, fconst(*this, ft, -0.5), fconst(*this, ft, 1.0)})});
+		Id ib = mapType(boolsLike(ity));
+		auto jIs = [&](int v) { return b.op(spv::OpIEqual, ib, {j, iconst(*this, ity, (uint64_t)v)}); };
+		auto bor = [&](Id a, Id c) { return b.op(spv::OpLogicalOr, ib, {a, c}); };
+		Id j12 = bor(bor(jIs(1), jIs(2)), bor(jIs(5), jIs(6))); // the octants where the other polynomial applies
+		Id ssin = sel(j12, cosz, sinz), scos = sel(j12, sinz, cosz);
+		// signs: sin flips in octants 4-7 and for negative x; cos flips in octants 2-5
+		Id hi = b.op(spv::OpSGreaterThan, ib, {j, iconst(*this, ity, 3)});
+		Id sinNeg = b.op(spv::OpLogicalNotEqual, ib, {hi, b.op(spv::OpFOrdLessThan, bt(), {xv, fconst(*this, ft, 0.0)})});
+		Id cosNeg = b.op(spv::OpLogicalAnd, ib, {b.op(spv::OpSGreaterThan, ib, {j, iconst(*this, ity, 1)}), b.op(spv::OpSLessThan, ib, {j, iconst(*this, ity, 6)})});
+		Id sinv = sel(sinNeg, b.op(spv::OpFNegate, ty(), {ssin}), ssin);
+		Id cosv = sel(cosNeg, b.op(spv::OpFNegate, ty(), {scos}), scos);
+		Id r = op == "sin" ? sinv : op == "cos" ? cosv : fop(spv::OpFDiv, ty(), {sinv, cosv});
+		Id driver = glsl(op == "sin" ? Sin : op == "cos" ? Cos : Tan, {xv});
+		return sel(b.op(spv::OpFOrdLessThanEqual, bt(), {ax, fconst(*this, ft, 8192.0)}), r, driver);
+	}
 	if (op == "sin") return glsl(Sin, {x()});
 	if (op == "cos") return glsl(Cos, {x()});
 	if (op == "tan") return glsl(Tan, {x()});
+	if (own && (op == "asin" || op == "acos")) {
+		// asin x = atan(x / sqrt((1 - x)(1 + x))); acos x = pi/2 - asin x, the latter through atan2 for accuracy near 1
+		Id xv = x();
+		Id c = glsl(Sqrt, {mul(fop(spv::OpFSub, ty(), {F(1.0), xv}), add(F(1.0), xv))});
+		Id r;
+		if (op == "asin")
+			r = sel(b.op(spv::OpFOrdEqual, bt(), {c, F(0.0)}), mul(F(M_PI_2), glsl(FSign, {xv})), ownAtan(fop(spv::OpFDiv, ty(), {xv, c})));
+		else {
+			Id at = ownAtan(fop(spv::OpFDiv, ty(), {c, xv})); // acos = atan2(c, x)
+			r = sel(lt(xv, F(0.0)), add(at, F(M_PI)), sel(b.op(spv::OpFOrdEqual, bt(), {xv, F(0.0)}), F(M_PI_2), at));
+		}
+		return sel(gt(glsl(FAbs, {xv}), F(1.0)), F(NAN), r);
+	}
+	if (own && op == "atan") return ownAtan(x());
 	if (op == "asin") return glsl(Asin, {x()});
 	if (op == "acos") return glsl(Acos, {x()});
 	if (op == "atan") return glsl(Atan, {x()});
 	if (op == "sinh") return glsl(Sinh, {x()});
 	if (op == "cosh") return glsl(Cosh, {x()});
+	if (own && op == "tanh") {
+		// lavapipe's tanh: 510 ULP. Small |x|: odd polynomial; else 1 - 2 / (e^2|x| + 1)
+		Id xv = x(), a = glsl(FAbs, {xv}), z = mul(xv, xv);
+		Id p = fma3(fma3(fma3(fma3(F(-5.70498872745e-3), z, F(2.06390887954e-2)), z, F(-5.37397155531e-2)), z, F(1.33314422036e-1)), z, F(-3.33332819422e-1));
+		Id small = fma3(mul(p, z), xv, xv);
+		Id large = fop(spv::OpFSub, ty(), {F(1.0), fop(spv::OpFDiv, ty(), {F(2.0), add(ownExp(mul(a, F(2.0))), F(1.0))})});
+		large = sel(lt(xv, F(0.0)), b.op(spv::OpFNegate, ty(), {large}), large);
+		return sel(gt(a, F(0.625)), large, small);
+	}
 	if (op == "tanh") return glsl(Tanh, {x()});
 	if (op == "asinh") return glsl(Asinh, {x()});
 	if (op == "acosh") return glsl(Acosh, {x()});
 	if (op == "atanh") return glsl(Atanh, {x()});
 	if (op == "atan2") {
 		// atan2(±0, x) pinned by C99 Annex F (03-T1-20): ±π for x < 0 or x = -0, else ±0; lavapipe gave 3π/4
-		Id y = arg(0), xx = arg(1), r = glsl(Atan2, {y, xx});
+		Id y = arg(0), xx = arg(1), r;
+		if (own) { // atan(y / x) placed in its quadrant (lavapipe's atan2: 331 ULP)
+			Id at = ownAtan(fop(spv::OpFDiv, ty(), {y, xx}));
+			Id negx = lt(xx, F(0.0));
+			Id piSigned = sel(lt(y, F(0.0)), F(-M_PI), F(M_PI));
+			r = sel(negx, add(at, piSigned), at);
+			// x = 0: +-pi/2; both infinite: the driver's answer
+			r = sel(b.op(spv::OpFOrdEqual, bt(), {xx, F(0.0)}), mul(F(M_PI_2), glsl(FSign, {y})), r);
+			r = sel(b.op(spv::OpLogicalAnd, bt(), {b.op(spv::OpIsInf, bt(), {xx}), b.op(spv::OpIsInf, bt(), {y})}), glsl(Atan2, {y, xx}), r);
+		} else
+			r = glsl(Atan2, {y, xx});
 		Type *ity = IntegerType::get(ft->getContext(), ft->getScalarSizeInBits());
 		if (auto *vt = dyn_cast<FixedVectorType>(ft)) ity = FixedVectorType::get(ity, vt->getNumElements());
 		Id I = mapType(ity);
@@ -371,6 +485,15 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 		};
 		Id special = sel(signX, withSignOfY(fconst(*this, ft, M_PI)), withSignOfY(fconst(*this, ft, 0.0)));
 		return sel(zeroY, special, r);
+	}
+	if (own && op == "exp") return ownExp(x());
+	if (own && op == "exp10") {
+		// e^(x ln10) with the product's rounding error carried: x ln10 = hi + lo, e^hi (1 + lo)
+		Id xv = x(), hi = mul(xv, F(2.302585092994046));
+		Id lo = fma3(xv, F(2.302585092994046), b.op(spv::OpFNegate, ty(), {hi}));
+		lo = fma3(xv, F(-8.7660917e-8), lo);
+		Id e = ownExp(hi);
+		return fma3(e, lo, e);
 	}
 	if (op == "exp") return glsl(Exp, {x()});
 	if (op == "exp2") return glsl(Exp2, {x()});
@@ -424,7 +547,21 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 			r = fop(spv::OpFSub, ty(), {fconst(*this, ft, 0.5), glsl(FAbs, {r})});
 		Id sg = glsl(FSign, {r});
 		Id folded = sel(b.op(spv::OpFOrdGreaterThan, bt(), {glsl(FAbs, {r}), fconst(*this, ft, 0.5)}), fop(spv::OpFSub, ty(), {sg, r}), r);
-		return glsl(Sin, {fop(spv::OpFMul, ty(), {folded, fconst(*this, ft, M_PI)})});
+		Id a = fop(spv::OpFMul, ty(), {folded, fconst(*this, ft, M_PI)}); // |a| <= pi/2
+		if (!ft->getScalarType()->isFloatTy() || !precise)
+			return glsl(Sin, {a});
+		// the minimax polynomials directly (no reduction needed): sin for |a| <= pi/4, cos(pi/2 - |a|) above
+		auto F2 = [&](double v) { return fconst(*this, ft, v); };
+		Id aa = glsl(FAbs, {a});
+		Id useCos = b.op(spv::OpFOrdGreaterThan, bt(), {aa, F2(M_PI_4)});
+		Id z = sel(useCos, fop(spv::OpFSub, ty(), {F2(M_PI_2), aa}), aa);
+		Id zz = fop(spv::OpFMul, ty(), {z, z});
+		Id sp = glsl(Fma, {glsl(Fma, {F2(-1.9515295891e-4), zz, F2(8.3321608736e-3)}), zz, F2(-1.6666654611e-1)});
+		Id sinz = glsl(Fma, {fop(spv::OpFMul, ty(), {sp, zz}), z, z});
+		Id cp = glsl(Fma, {glsl(Fma, {F2(2.443315711809948e-5), zz, F2(-1.388731625493765e-3)}), zz, F2(4.166664568298827e-2)});
+		Id cosz = glsl(Fma, {fop(spv::OpFMul, ty(), {cp, zz}), zz, glsl(Fma, {zz, F2(-0.5), F2(1.0)})});
+		Id m = sel(useCos, cosz, sinz);
+		return sel(b.op(spv::OpFOrdLessThan, bt(), {a, F2(0.0)}), b.op(spv::OpFNegate, ty(), {m}), m);
 	}
 	if (op == "tanpi") return glsl(Tan, {b.op(spv::OpFMul, ty(), {x(), fconst(*this, ft, M_PI)})});
 	if (op == "pow" || op == "powr") {
