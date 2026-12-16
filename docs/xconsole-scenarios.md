@@ -253,10 +253,10 @@ $ anthem wait xc adb --timeout 300
 adb: "xc" answers on 127.0.0.1:6561 (after 11 s)
 ```
 
-The screen at that moment (runs/s3-screen-at-ready.png) shows the firmware's lines and the loader's first three, then
+A screenshot at that moment shows the firmware's lines and the loader's first three, then
 nothing: every later line failed on the screen. COM1 got them all the same (the loader falls back to COM1 when the
-screen fails), the console kept the whole log (`log`), the adapter got it after the wake, and the boot went on to the
-desktop. Before the wake the adapter got nothing.
+screen fails), the console kept the whole log (`log`), the adapter got it once woken, and the boot went on to the
+desktop.
 
 ## Listening never gets in the way
 
