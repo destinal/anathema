@@ -19,6 +19,7 @@
 
 id<MTLHeap> anaNewHeap(AnaDevice *d, MTLHeapDescriptor *desc);
 static void anaTraceInherited(Class cls);
+static void anaPatchGOTs(void);
 
 @implementation AnaDevice {
 	AnaVk *_vk;
@@ -34,8 +35,10 @@ static void anaTraceInherited(Class cls);
 {
 	NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
 	const char *e = getenv("ANATHEMA_METAL_TRACE");
-	if ((e && !strcmp(e, "1")) || [pl[@"TraceInherited"] boolValue])
+	if ((e && !strcmp(e, "1")) || [pl[@"TraceInherited"] boolValue]) {
 		anaTraceInherited(self);
+		anaPatchGOTs();
+	}
 	for (const char *n : {"MTLDevice", "MTLDeviceSPI"})
 		if (Protocol *p = objc_getProtocol(n))
 			class_addProtocol(self, p);
@@ -64,6 +67,71 @@ static void anaTraceInherited(Class cls);
 		return;
 	}
 	anaForwardZero(self, inv);
+}
+
+// ---- tracing Metal's device lookups (with TraceInherited): the GOT entries of the loaded frameworks that point at
+// MTLCopyDeviceForRegistryID / MTLCreateSystemDefaultDevice / MTLCopyAllDevices are redirected to wrappers that log
+// the call and its result. Our dylib loads during the first lookup, so that one is not seen.
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
+#include <dlfcn.h>
+#include <mach/mach.h>
+static id (*gOrigCopyForReg)(uint64_t);
+static id (*gOrigDefault)(void);
+static NSArray *(*gOrigCopyAll)(void);
+static id anaCopyForReg(uint64_t r)
+{
+	id d = gOrigCopyForReg(r);
+	anaLog("MTLCopyDeviceForRegistryID(0x%llx) -> %s %p (registry 0x%llx) in %s, from %p", r, d ? object_getClassName(d) : "nil", d,
+	       d ? [(id<MTLDevice>)d registryID] : 0ULL, getprogname(), __builtin_return_address(0));
+	return d;
+}
+static id anaDefault(void)
+{
+	id d = gOrigDefault();
+	anaLog("MTLCreateSystemDefaultDevice() -> %s %p in %s", d ? object_getClassName(d) : "nil", d, getprogname());
+	return d;
+}
+static NSArray *anaCopyAll(void)
+{
+	NSArray *a = gOrigCopyAll();
+	anaLog("MTLCopyAllDevices() -> %lu devices in %s", (unsigned long)a.count, getprogname());
+	return a;
+}
+static void anaPatchGOTs(void)
+{
+	void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOLOAD | RTLD_LAZY);
+	if (!metal)
+		return;
+	struct { const char *name; void **orig; void *wrap; } fns[] = {
+		{"MTLCopyDeviceForRegistryID", (void **)&gOrigCopyForReg, (void *)anaCopyForReg},
+		{"MTLCreateSystemDefaultDevice", (void **)&gOrigDefault, (void *)anaDefault},
+		{"MTLCopyAllDevices", (void **)&gOrigCopyAll, (void *)anaCopyAll}};
+	for (auto &f : fns)
+		*f.orig = dlsym(metal, f.name);
+	unsigned patched = 0;
+	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+		const char *path = _dyld_get_image_name(i);
+		if (!path || (!strstr(path, "CoreDisplay") && !strstr(path, "SkyLight") && !strstr(path, "QuartzCore")))
+			continue;
+		const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
+		for (const char *seg : {"__DATA_CONST", "__DATA", "__AUTH_CONST"})
+			for (const char *sect : {"__got", "__la_symbol_ptr", "__auth_got"}) {
+				unsigned long size = 0;
+				void **p = (void **)getsectiondata(h, seg, sect, &size);
+				if (!p)
+					continue;
+				for (unsigned long k = 0; k < size / sizeof(void *); k++)
+					for (auto &f : fns)
+						if (*f.orig && p[k] == *f.orig) {
+							vm_address_t page = (vm_address_t)&p[k] & ~(vm_address_t)(vm_page_size - 1);
+							vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+							p[k] = f.wrap;
+							patched++;
+						}
+			}
+	}
+	anaLog("Metal lookup tracing: %u GOT entries redirected in %s", patched, getprogname());
 }
 
 // Tracing (plist key TraceInherited = YES in /Library/Preferences/net.summyt.anathema.metal.plist, or
@@ -137,7 +205,12 @@ static void anaTraceInherited(Class cls)
 
 // ---- what Metal's registration asks (PROBE.md §1, §3) ----
 - (void)_setAcceleratorService:(id)service { _accelService = service; }
-- (io_connect_t)acceleratorPort { return _port; }
+- (io_connect_t)acceleratorPort
+{
+	static std::once_flag once;
+	std::call_once(once, [&] { anaLog("acceleratorPort asked: %u (0x%x) in %s", _port, _port, getprogname()); });
+	return _port;
+}
 - (uint64_t)featureProfile { return 0; }
 - (uint64_t)registryID { return _registryID; }
 - (NSString *)name { return _name; }
