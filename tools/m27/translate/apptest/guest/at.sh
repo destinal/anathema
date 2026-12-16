@@ -98,6 +98,19 @@ prep)
 	/usr/bin/pmset -a displaysleep 0 sleep 0 disksleep 0 > /dev/null 2>&1
 	asuser /usr/bin/defaults -currentHost write com.apple.screensaver idleTime -int 0
 	asuser /usr/bin/defaults write com.apple.screensaver askForPassword -int 0
+	# TEST MACHINE ONLY: the window lister (osascript, wins.js) may read window titles, which need Screen Recording;
+	# a title such as "System Permission Needed" then tells a stopped app (works once tccd can attribute, #230)
+	/usr/bin/sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "insert or replace into access (service,client,client_type,auth_value,auth_reason,auth_version,flags) values ('kTCCServiceScreenCapture','/usr/bin/osascript',1,2,4,1,0)" 2>/dev/null
+	# TEST MACHINE ONLY: the user's TCC database, made from the system one's schema when it is missing (this image
+	# has none, so per-user grants such as Automation had nowhere to go)
+	UDB="$HOMEU/Library/Application Support/com.apple.TCC/TCC.db"
+	if [ ! -f "$UDB" ]; then
+		/bin/mkdir -p "$(/usr/bin/dirname "$UDB")"
+		/usr/bin/sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" .schema | /usr/bin/sqlite3 "$UDB"
+		/usr/bin/sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "select * from admin" | /usr/bin/awk -F'|' '{printf "insert or replace into admin values (\x27%s\x27,%s);\n", $1, $2}' | /usr/bin/sqlite3 "$UDB"
+		/usr/sbin/chown -R "$UN":staff "$(/usr/bin/dirname "$UDB")"; /bin/chmod 700 "$(/usr/bin/dirname "$UDB")"
+		/usr/bin/killall tccd 2>/dev/null; echo "made the user's TCC.db"
+	fi
 	# no "quit unexpectedly" dialog over the next app's screenshots (the .ips reports are still written)
 	asuser /usr/bin/defaults write com.apple.CrashReporter DialogType none
 	echo "prep done" ;;
