@@ -3643,6 +3643,11 @@ pub fn bridges(
             Kind::Tlv => Box::new(|b, _| {
                 b.call("aot_tlv", &[I64], None, &[b.c]);
             }),
+            Kind::SslCipher(how) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                let h = b.k32(how as i64);
+                b.call("aot_ssl_cipher", &[I64, I64, I32], None, &[b.c, t, h]);
+            }),
             Kind::RegArg(r) => {
                 g.valist.push((i, format!("_{}", r.func)));
                 let f = gl::valist_fn(i);
