@@ -312,6 +312,27 @@ def classify(lab, token, run_name):
     return r
 
 
+def known_cause(lab, token, run_name, r):
+    """LAB/known-causes.tsv: `regex<TAB>cause`, kept by hand as root causes are found. A failure whose signature,
+    detail or console lines match gets that cause as its signature, so different symptoms of one bug group together
+    (the raw signature stays in `symptom`)"""
+    src = os.path.join(lab, "known-causes.tsv")
+    if not os.path.exists(src):
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "known-causes.tsv")
+    rules = [l.split("\t", 1) for l in text(src).splitlines()
+             if "\t" in l and not l.startswith("#")]
+    if not rules or r["outcome"] in ("runs", "runs-menubar", "one-shot", "skip", "not-run"):
+        return r
+    d = os.path.join(lab, "out", token, run_name)
+    hay = "\n".join([r.get("signature", ""), r.get("detail", ""), text(os.path.join(d, "serial.txt")),
+                     text(os.path.join(d, "app.err")), text(os.path.join(d, "unified-errors.txt"))])
+    for rx, cause in rules:
+        if re.search(rx, hay):
+            r["symptom"], r["signature"] = r["signature"], cause.strip()
+            break
+    return r
+
+
 def with_tcc(lab, token, run_name, r):
     """an app that asked tccd for a privacy permission is blocked by the kernel's Quarantine stand-in until #230
     (tccd never learns who asks, so no grant takes): needs-tcc, with what was seen kept in the detail"""
@@ -329,12 +350,13 @@ def main(lab, run_name):
     for d in sorted(glob.glob(os.path.join(lab, "out", "*"))):
         if not os.path.isfile(os.path.join(d, "meta.json")):
             continue
-        r = with_tcc(lab, os.path.basename(d), run_name, classify(lab, os.path.basename(d), run_name))
+        t = os.path.basename(d)
+        r = known_cause(lab, t, run_name, with_tcc(lab, t, run_name, classify(lab, t, run_name)))
         json.dump(r, open(os.path.join(d, f"result{'' if run_name == 'run' else '-guest'}.json"), "w"), indent=1)
         rows.append(r)
     suffix = "" if run_name == "run" else "-guest"
     cols = ["token", "name", "version", "licence", "size", "kind", "uses", "machos", "translated", "translate_secs",
-            "translate_failed_files", "traps", "outcome", "tcc_requests", "verify_host", "verify_guest", "arm64_left", "exit", "spawned", "usage_keys", "void_runs", "prompts", "status_unplaced_60", "alive", "windows_60", "status_items_60", "signature",
+            "translate_failed_files", "traps", "outcome", "symptom", "tcc_requests", "verify_host", "verify_guest", "arm64_left", "exit", "spawned", "usage_keys", "void_runs", "prompts", "status_unplaced_60", "alive", "windows_60", "status_items_60", "signature",
             "other_crashes", "url", "sha256", "detail"]
     with open(os.path.join(lab, f"results{suffix}.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, cols, extrasaction="ignore")
