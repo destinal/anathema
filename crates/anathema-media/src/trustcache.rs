@@ -23,7 +23,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use sha1::Digest;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const MAGIC: &[u8; 4] = b"ANTC";
 pub const VERSION: u32 = 1;
@@ -383,20 +383,21 @@ fn is_macho_magic(m: &[u8]) -> bool {
     matches!(m, [0xcf, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe] | [0xca, 0xfe, 0xba, 0xbf])
 }
 
-/// Every regular file under `root` (symlinks are not followed), relative, sorted.
+/// Every regular file under `root` (symlinks are not followed), relative with '/' on every host, sorted.
 fn walk(root: &Path) -> Result<Vec<String>> {
     let mut out = vec![];
-    let mut st = vec![PathBuf::new()];
+    let mut st = vec![String::new()];
     while let Some(rel) = st.pop() {
         let dir = root.join(&rel);
         for e in std::fs::read_dir(&dir).with_context(|| format!("{}", dir.display()))? {
             let e = e?;
             let ft = e.file_type()?;
-            let r = rel.join(e.file_name());
+            let name = e.file_name().to_string_lossy().into_owned();
+            let r = if rel.is_empty() { name } else { format!("{rel}/{name}") };
             if ft.is_dir() {
                 st.push(r);
             } else if ft.is_file() {
-                out.push(r.to_string_lossy().into_owned());
+                out.push(r);
             }
         }
     }

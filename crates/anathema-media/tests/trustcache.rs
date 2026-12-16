@@ -190,6 +190,7 @@ fn sample() -> (Tree, Tree, Vec<(u8, [u8; 20])>, Vec<(u8, [u8; 20])>) {
     o.put("usr/bin/impostor", &macho(0xb4, apple("com.apple.other")).0);
     let (lnk, lnk_ids) = macho(0xa5, sig("com.apple.test"));
     std::fs::create_dir_all(o.0.join("usr/bin")).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink("../../usr/libexec/weakened", o.0.join("usr/bin/linked")).unwrap();
     // the helper's path has an ad-hoc file in the source tree, not an Apple-signed one
     o.put("usr/local/bin/anathema-bootlog", &macho(0xb5, Some(ADHOC)).0);
@@ -218,6 +219,7 @@ fn sample() -> (Tree, Tree, Vec<(u8, [u8; 20])>, Vec<(u8, [u8; 20])>) {
     t.put("usr/lib/libfat.dylib", &fat(&[(0x0100_000c, &arm), (0x0100_0007, &fat_x86)]));
     t.put("usr/share/java/Klass.class", &[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0x34, 1, 2, 3]);
     t.put("System/Library/dyld/dyld_shared_cache_x86_64", b"dyld_v1  x86_64\0rest");
+    #[cfg(unix)]
     std::os::unix::fs::symlink("../lib/dyld", t.0.join("usr/bin/dyld-link")).unwrap();
     let want = [aot_ids, dyld_ids, sec_ids, fat_ids, weak_ids, ros_ids, tpl_ids].concat();
     let not = [helper_ids, tp_ids, changed_ids, imp_ids, lnk_ids].concat();
