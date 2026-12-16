@@ -210,6 +210,40 @@ fn set_executable(path: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
+mod resign_tests {
+    use crate::codesign::{self, tests as cs};
+
+    /// `--sign FILE` (no input to take them from) keeps the requirements set and platform byte FILE already has
+    #[test]
+    fn sign_in_place_keeps_the_designated_requirement_and_platform() {
+        let dr = cs::apple_dr();
+        let signed = codesign::sign(cs::tiny_macho(), &cs::opts(Some(&dr), 27)).unwrap();
+        let p = std::env::temp_dir().join(format!("m27aot-resign-{}", std::process::id()));
+        std::fs::write(&p, &signed).unwrap();
+        super::rust_sign(p.to_str().unwrap(), "x", Some("com.apple.airport.airportd".into()), None, None, false).unwrap();
+        let id = codesign::read_identity(&std::fs::read(&p).unwrap());
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(id.reqs.as_deref(), Some(&dr[..]));
+        assert_eq!(id.platform, 27);
+        assert_eq!(id.ident.as_deref(), Some("com.apple.airport.airportd"));
+    }
+
+    /// a translation takes them from the input (`like`), not from whatever the output file had
+    #[test]
+    fn translation_takes_them_from_the_input() {
+        let dr = cs::apple_dr();
+        let input = codesign::sign(cs::tiny_macho(), &cs::opts(Some(&dr), 27)).unwrap();
+        let like = codesign::read_identity(&input);
+        let p = std::env::temp_dir().join(format!("m27aot-like-{}", std::process::id()));
+        std::fs::write(&p, cs::tiny_macho()).unwrap();
+        super::rust_sign(p.to_str().unwrap(), "x", None, None, Some(&like), false).unwrap();
+        let id = codesign::read_identity(&std::fs::read(&p).unwrap());
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!((id.reqs.as_deref(), id.platform), (Some(&dr[..]), 27));
+    }
+}
+
+#[cfg(test)]
 mod set_executable_tests {
     #[test]
     fn output_mode() {
@@ -226,12 +260,22 @@ mod set_executable_tests {
     }
 }
 
-/// Sign `path` with the built-in signer. `like` supplies identifier and entitlements to keep.
 /// Sign `path` with the built-in signer (ad hoc, no team id). `like` supplies identifier and entitlements to keep:
 /// the input's entitlements are carried over unless `ents` (a file) overrides them; the identifier is `ident`, else the
 /// input's, else `fallback` (the output's file name; for unsigned inputs only).
+/// The requirements set and the CodeDirectory platform byte always come from the original: `like` when there is one,
+/// else the signature `path` already has (`--sign` re-signs a file in place, e.g. importcheck's weakened builds, which
+/// then keep what their first signature carried).
 fn rust_sign(path: &str, fallback: &str, ident: Option<String>, ents: Option<&str>, like: Option<&codesign::Identity>, linker_signed: bool) -> Result<(), String> {
     let buf = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let own;
+    let orig = match like {
+        Some(l) => l,
+        None => {
+            own = codesign::read_identity(&buf);
+            &own
+        }
+    };
     let ents_bytes = match ents {
         Some(f) => Some(std::fs::read(f).map_err(|e| format!("{f}: {e}"))?),
         None => like.and_then(|l| l.ents_xml.as_ref()).filter(|x| x.len() > 8).map(|x| x[8..].to_vec()),
@@ -244,7 +288,8 @@ fn rust_sign(path: &str, fallback: &str, ident: Option<String>, ents: Option<&st
     let ident = ident
         .or_else(|| like.and_then(|l| l.ident.clone()))
         .unwrap_or_else(|| fallback.to_string());
-    let out = codesign::sign(buf, &codesign::SignOpts { ident: &ident, ents: ents_bytes.as_deref(), ents_der: der, linker_signed })?;
+    let opts = codesign::SignOpts { ident: &ident, ents: ents_bytes.as_deref(), ents_der: der, linker_signed, reqs: orig.reqs.as_deref(), platform: orig.platform };
+    let out = codesign::sign(buf, &opts)?;
     std::fs::write(path, out).map_err(|e| format!("{path}: {e}"))
 }
 
