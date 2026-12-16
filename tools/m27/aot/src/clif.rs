@@ -179,6 +179,10 @@ pub fn build(m: &Macho, p: &Program, jobs: usize, proto: &Lifter, typed: &(dyn F
                         break;
                     }
                     let u = &p.units[k];
+                    let step = (p.units.len() / 100).max(1);
+                    if k % step == 0 && crate::PROGRESS.load(Ordering::Relaxed) {
+                        eprintln!("progress {k}/{}", p.units.len());
+                    }
                     // a panic inside Cranelift costs one unit (it goes to C), not the run
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lift_fn(&mut lf, &names, u, &mut fbc, isa.frontend_config()).and_then(|f| {
                         ctx.clear();

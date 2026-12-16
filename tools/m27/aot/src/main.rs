@@ -227,11 +227,14 @@ mod set_executable_tests {
 }
 
 /// Sign `path` with the built-in signer. `like` supplies identifier and entitlements to keep.
-fn rust_sign(path: &str, ident: Option<String>, ents: Option<&str>, like: Option<&codesign::Identity>, linker_signed: bool) -> Result<(), String> {
+/// Sign `path` with the built-in signer (ad hoc, no team id). `like` supplies identifier and entitlements to keep:
+/// the input's entitlements are carried over unless `ents` (a file) overrides them; the identifier is `ident`, else the
+/// input's, else `fallback` (the output's file name; for unsigned inputs only).
+fn rust_sign(path: &str, fallback: &str, ident: Option<String>, ents: Option<&str>, like: Option<&codesign::Identity>, linker_signed: bool) -> Result<(), String> {
     let buf = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let ents_bytes = match ents {
         Some(f) => Some(std::fs::read(f).map_err(|e| format!("{f}: {e}"))?),
-        None => None,
+        None => like.and_then(|l| l.ents_xml.as_ref()).filter(|x| x.len() > 8).map(|x| x[8..].to_vec()),
     };
     // the input's DER blob is reused when its XML blob is the very file given
     let der = match (like, &ents_bytes) {
@@ -240,9 +243,34 @@ fn rust_sign(path: &str, ident: Option<String>, ents: Option<&str>, like: Option
     };
     let ident = ident
         .or_else(|| like.and_then(|l| l.ident.clone()))
-        .unwrap_or_else(|| Path::new(path).file_name().unwrap().to_string_lossy().into_owned());
+        .unwrap_or_else(|| fallback.to_string());
     let out = codesign::sign(buf, &codesign::SignOpts { ident: &ident, ents: ents_bytes.as_deref(), ents_der: der, linker_signed })?;
     std::fs::write(path, out).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Move the finished output from --work to -o: a rename, or across file systems a copy to a temporary name beside -o and
+/// a rename, so -o is never seen half written.
+fn finish_output(tmp: &Path, output: &str) -> Result<(), String> {
+    if std::fs::rename(tmp, output).is_ok() {
+        return Ok(());
+    }
+    let part = format!("{output}.m27aot-part-{}", std::process::id());
+    let r = std::fs::copy(tmp, &part).map_err(|e| format!("{part}: {e}")).and_then(|_| std::fs::rename(&part, output).map_err(|e| format!("{output}: {e}")));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    let _ = std::fs::remove_file(tmp);
+    r
+}
+
+fn report_stamp() -> String {
+    REPORT.lock().unwrap().as_ref().map(|r| r.rt_stamp.clone()).unwrap_or_default()
+}
+
+/// `--stamp`: the contents of `__ANATHEMA,__xlate`, which says the file is an m27aot translation and of what
+fn xlate_stamp(backend: &str, input: &[u8], rt: &str) -> Vec<u8> {
+    let h = codesign::sha256_hex(input);
+    format!("m27aot {} backend={backend} rt={rt} input-sha256={h}\n\0", env!("CARGO_PKG_VERSION")).into_bytes()
 }
 
 /// `--dump-ents` / `--dump-ident` / `--arch` FILE: what 40-aot-portable.sh needs from `codesign -d` and `lipo -archs`.
@@ -331,10 +359,86 @@ impl Timer {
     }
 }
 
+/// Exit codes of a translation: 0 the output is complete; 2 the input is not something m27aot translates (not arm64,
+/// encrypted, an odd file type); 3 the translation failed; 4 out of memory or disk. Other modes exit 1 on error.
+static EXIT_CLASS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+/// What `--report FILE` writes (JSON), filled in as the run goes
+#[derive(Default)]
+struct Report {
+    backend: String,
+    input: String,
+    output: String,
+    units: usize,
+    units_to_c: usize,
+    instructions: usize,
+    unsupported: Vec<(String, usize)>,
+    rt_stamp: String,
+}
+static REPORT: std::sync::Mutex<Option<Report>> = std::sync::Mutex::new(None);
+/// `--progress`: `progress done/total` lines on stderr while units are compiled
+pub static PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn report_set(f: impl FnOnce(&mut Report)) {
+    let mut r = REPORT.lock().unwrap();
+    f(r.get_or_insert_with(Report::default));
+}
+
+fn json_str(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn write_report(path: &str, code: i32, message: Option<&str>) {
+    let r = REPORT.lock().unwrap();
+    let d = Report::default();
+    let r = r.as_ref().unwrap_or(&d);
+    let uns: Vec<String> = r.unsupported.iter().map(|(k, n)| format!("{}: {n}", json_str(k))).collect();
+    let txt = format!(
+        "{{\"ok\": {}, \"exit_code\": {code}, \"backend\": {}, \"input\": {}, \"output\": {}, \"units\": {}, \"units_to_c\": {}, \"instructions\": {}, \"unsupported_as_traps\": {{{}}}, \"rt_stamp\": {}, \"message\": {}}}\n",
+        code == 0,
+        json_str(&r.backend),
+        json_str(&r.input),
+        json_str(&r.output),
+        r.units,
+        r.units_to_c,
+        r.instructions,
+        uns.join(", "),
+        json_str(&r.rt_stamp),
+        message.map(json_str).unwrap_or_else(|| "null".into())
+    );
+    let _ = std::fs::write(path, txt);
+}
+
 fn main() {
-    if let Err(e) = real_main() {
-        eprintln!("m27aot: error: {e}");
-        std::process::exit(1);
+    let args: Vec<String> = std::env::args().collect();
+    let report = args.iter().position(|a| a == "--report").and_then(|i| args.get(i + 1).cloned());
+    match real_main() {
+        Ok(()) => {
+            if let Some(f) = report {
+                write_report(&f, 0, None);
+            }
+        }
+        Err(e) => {
+            eprintln!("m27aot: error: {e}");
+            let l = e.to_lowercase();
+            let mut code = EXIT_CLASS.load(std::sync::atomic::Ordering::SeqCst);
+            if code != 1 && (l.contains("no space left") || l.contains("os error 28") || l.contains("cannot allocate memory") || l.contains("out of memory") || l.contains("disk quota")) {
+                code = 4;
+            }
+            if let Some(f) = report {
+                write_report(&f, code, Some(&e));
+            }
+            std::process::exit(code);
+        }
     }
 }
 
@@ -352,6 +456,7 @@ fn real_main() -> Result<(), String> {
     let (mut no_sign, mut rust_sign_flag, mut linker_signed) = (false, false, false);
     let mut sdkfree = cfg!(not(target_os = "macos")) || std::env::var_os("M27AOT_SDKFREE").is_some();
     let mut dump: Option<(String, String)> = None;
+    let mut stamp = false;
     let (mut rt_objs, mut build_rt_dir, mut sign_only, mut ident_arg) = (None, None, None, None);
     let mut i = 1;
     while i < args.len() {
@@ -393,6 +498,9 @@ fn real_main() -> Result<(), String> {
                 sign_only = Some(args[i + 1].clone());
                 i += 1
             }
+            "--report" => i += 1,
+            "--progress" => PROGRESS.store(true, std::sync::atomic::Ordering::SeqCst),
+            "--stamp" => stamp = true,
             "--ident" => {
                 ident_arg = Some(args[i + 1].clone());
                 i += 1
@@ -416,10 +524,22 @@ fn real_main() -> Result<(), String> {
         return build_rt(&d, &opt, jobs, sdkfree);
     }
     if let Some(f) = sign_only {
-        return rust_sign(&f, ident_arg, ents.as_deref(), None, linker_signed);
+        let fallback = Path::new(&f).file_name().unwrap().to_string_lossy().into_owned();
+        return rust_sign(&f, &fallback, ident_arg, ents.as_deref(), None, linker_signed);
+    }
+    // the Cranelift backend needs no Apple tools: on macOS too it merges, links and signs by itself (a translation
+    // inside the guest, where there is no Xcode)
+    if backend.starts_with("cranelift") {
+        portable = true;
     }
     let input = input.ok_or("no input")?;
     let output = output.ok_or("no -o")?;
+    EXIT_CLASS.store(3, std::sync::atomic::Ordering::SeqCst);
+    report_set(|r| {
+        r.backend = backend.clone();
+        r.input = input.clone();
+        r.output = output.clone();
+    });
     let name = Path::new(&input).file_name().unwrap().to_string_lossy().into_owned();
     let work = PathBuf::from(work.unwrap_or_else(|| format!("work/{name}")));
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
@@ -427,7 +547,15 @@ fn real_main() -> Result<(), String> {
 
     let mut tm = Timer::new();
     let data = std::fs::read(&input).map_err(|e| format!("{input}: {e}"))?;
-    let m = macho::Macho::parse(data)?;
+    // an input m27aot cannot take (not arm64, encrypted, an odd file type) exits 2, not 3
+    let m = macho::Macho::parse(data).map_err(|e| {
+        EXIT_CLASS.store(2, std::sync::atomic::Ordering::SeqCst);
+        e
+    })?;
+    if m.encrypted {
+        EXIT_CLASS.store(2, std::sync::atomic::Ordering::SeqCst);
+        return Err(format!("{input}: encrypted (LC_ENCRYPTION_INFO_64 with cryptid set)"));
+    }
     tm.mark("parse");
     eprintln!(
         "m27aot: {name}: {} segments, {} function starts, {} fixups, {} imports",
@@ -554,6 +682,16 @@ fn real_main() -> Result<(), String> {
     }
     if !lf.unsup.is_empty() {
         eprintln!("m27aot: unsupported instruction kinds (lifted as traps): {:?}", lf.unsup);
+    }
+    {
+        let (nunits, nc, ninsns) = (p.units.len(), c_units.len(), p.insns.len());
+        let uns: Vec<(String, usize)> = lf.unsup.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        report_set(|r| {
+            r.units = nunits;
+            r.units_to_c = nc;
+            r.instructions = ninsns;
+            r.unsupported = uns;
+        });
     }
     // bridges
     let imps: Vec<(usize, String)> = lf.used_imports.iter().map(|&i| (i, m.imports[i].name.clone())).collect();
@@ -695,7 +833,16 @@ fn real_main() -> Result<(), String> {
     };
     let mut rt_prebuilt: Vec<PathBuf> = vec![];
     if portable {
-        let dir = PathBuf::from(rt_objs.or_else(|| std::env::var("M27AOT_RT_OBJS").ok()).unwrap_or_else(|| rtdir.join("prebuilt").to_string_lossy().into_owned()));
+        // --rt-objs, else M27AOT_RT_OBJS, else rt/ beside this program (an installed m27aot), else the source tree's prebuilt/
+        let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("rt"))).filter(|d| d.join("aot_rt.c.o").is_file());
+        let dir = PathBuf::from(
+            rt_objs
+                .or_else(|| std::env::var("M27AOT_RT_OBJS").ok())
+                .or_else(|| beside.map(|d| d.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| rtdir.join("prebuilt").to_string_lossy().into_owned()),
+        );
+        let stamp_txt = std::fs::read_to_string(dir.join("rt.stamp")).unwrap_or_default();
+        report_set(|r| r.rt_stamp = stamp_txt.trim().to_string());
         inc_dir = resolve_inc_dir(Some(&dir), &rtdir)?;
         for f in RT_FILES {
             if f == "aot_cxx.cpp" && !need_cxx {
@@ -814,22 +961,30 @@ fn real_main() -> Result<(), String> {
     };
 
     tm.mark("merge");
-    let out = link::link(link::LinkInput { m: &m, obj, patch, default_ord: -2, plan, nsites })?;
+    let stamp = if stamp { Some(xlate_stamp(&backend, &m.data, &report_stamp())) } else { None };
+    let out = link::link(link::LinkInput { m: &m, obj, patch, default_ord: -2, plan, nsites, stamp })?;
     tm.mark("link");
-    std::fs::write(&output, out).map_err(|e| e.to_string())?;
-    set_executable(&output)?;
+    // never a partial -o: the whole output is made and signed in --work, then renamed into place
+    let out_name = Path::new(&output).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.clone());
+    let tmp = work.join(format!("{out_name}.m27aot-out"));
+    let tmp_s = tmp.to_string_lossy().into_owned();
+    std::fs::write(&tmp, out).map_err(|e| format!("{tmp_s}: {e}"))?;
+    set_executable(&tmp_s)?;
     tm.mark("write");
     if no_sign {
+        finish_output(&tmp, &output)?;
         eprintln!("m27aot: wrote {output} (unsigned)");
         return Ok(());
     }
     if portable || rust_sign_flag {
         let like = codesign::read_identity(&m.data);
-        rust_sign(&output, None, ents.as_deref(), Some(&like), linker_signed)?;
+        rust_sign(&tmp_s, &out_name, ident_arg, ents.as_deref(), Some(&like), linker_signed)?;
         tm.mark("sign");
+        finish_output(&tmp, &output)?;
         eprintln!("m27aot: wrote {output}");
         return Ok(());
     }
+    finish_output(&tmp, &output)?;
     // keep the input's signing identifier (launchd, TCC and WindowServer key on it)
     let ident = Command::new("codesign")
         .args(["-dv", &input])
