@@ -82,6 +82,8 @@ struct VHead {
 	uint8_t *shadow;                 // what the host was last shown (stride * modeH bytes)
 	uint64_t shadowLen;
 	bool fullNext;                   // the next refresh sends the whole frame (after a mode change)
+	VScanout shown;                  // direct scanout: a client's blob on the scanout instead (res 0: none)
+	uint64_t shownAt;                // when it was last flushed (mach_absolute_time)
 };
 
 static uint8_t c8(VGPU *g, int o) { return *(volatile uint8_t *)(g->common + o); }
@@ -531,6 +533,8 @@ static bool headAlloc(FBHW *h, uint32_t index)
 	v->modeLock = IOLockAlloc();
 	h->vhead = v;
 	h->head = index;
+	VGPU *g = (VGPU *)h->virt;
+	if (g && index < 16) g->heads[index] = v;
 	return v->modeLock != nullptr;
 }
 
@@ -727,6 +731,7 @@ static bool setMode(FBHW *h, uint32_t idx, bool clear)
 	if (bytes > v->fbLen) return false;
 	IOLockLock(v->modeLock);
 	bool ok = false;
+	v->shown.res = 0;                                        // a client's direct scanout ends with a mode change
 	if (clear) bzero(v->fbva, (size_t)bytes);
 	if (v->blobRes) {
 		ReqScanoutBlob s = {};
@@ -803,10 +808,16 @@ bool virtioFlush(FBHW *h)
 }
 
 // the refresh timer: the bands of rows that differ from the shadow go to the host as one span (none when idle)
+static bool ownScanout(VGPU *g, VHead *v);
+static bool refreshHead(VGPU *g, VHead *v);
+
 bool virtioRefresh(FBHW *h)
 {
-	VGPU *g = (VGPU *)h->virt;
-	VHead *v = headOf(h);
+	return refreshHead((VGPU *)h->virt, headOf(h));
+}
+
+static bool refreshHead(VGPU *g, VHead *v)
+{
 	if (!g || !v || !v->res || g->asleep) return false;
 	if (!IOLockTryLock(v->modeLock)) return true;            // a mode change is running: the next tick shows it
 	uint32_t res = v->res, mh = v->modeH, stride = v->stride;
@@ -829,9 +840,87 @@ bool virtioRefresh(FBHW *h)
 		}
 	}
 	bool ok = true;
-	if (y0 != ~0u) ok = sendRows(g, v, res, y0, y1);
+	if (v->shown.res) {
+		// A client's blob is on the scanout: the desktop's changes stay in the shadow. If the desktop changes while
+		// the client has not presented for half a second (it stopped, hung, or left full screen without saying so),
+		// the output goes back to the framebuffer, whole.
+		uint64_t idle = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - v->shownAt, &idle);
+		if (y0 == ~0u || idle < 500000000ull) {
+			IOLockUnlock(v->modeLock);
+			return true;
+		}
+		FB_LOG("virtio: output %u: direct scanout of resource %u idle while the desktop changed: back to the "
+		       "framebuffer", v->index, v->shown.res);
+		v->shown.res = 0;
+		ok = ownScanout(g, v);
+		y0 = 0;
+		y1 = mh;
+	}
+	if (ok && y0 != ~0u) ok = sendRows(g, v, res, y0, y1);
 	IOLockUnlock(v->modeLock);
 	return ok;
+}
+
+// The output's own resource on its scanout again (after a client's direct scanout), for the current mode. Under the
+// mode lock.
+static bool ownScanout(VGPU *g, VHead *v)
+{
+	if (v->blobRes) {
+		ReqScanoutBlob s = {};
+		s.h = vgHdr(SET_SCANOUT_BLOB); s.r.w = v->modeW; s.r.h = v->modeH; s.scanout = v->index; s.id = v->blobRes;
+		s.width = v->modeW; s.height = v->modeH; s.format = FMT_B8G8R8X8; s.strides[0] = v->stride;
+		return command(g, &s, sizeof s, sizeof(Hdr), OK_NODATA, "set scanout blob");
+	}
+	ReqScanout s = {};
+	s.h = vgHdr(SET_SCANOUT); s.r.w = v->modeW; s.r.h = v->modeH; s.scanout = v->index; s.id = v->res;
+	return command(g, &s, sizeof s, sizeof(Hdr), OK_NODATA, "set scanout");
+}
+
+IOReturn vgScanoutShow(VGPU *g, uint32_t index, const VScanout &s)
+{
+	VHead *v = index < 16 ? g->heads[index] : nullptr;
+	if (!v || !s.res) return kIOReturnBadArgument;
+	if (g->asleep) return kIOReturnNotReady;
+	IOLockLock(v->modeLock);
+	IOReturn rc = kIOReturnSuccess;
+	if (memcmp(&v->shown, &s, sizeof s)) {
+		ReqScanoutBlob b = {};
+		b.h = vgHdr(SET_SCANOUT_BLOB); b.r.w = s.width; b.r.h = s.height; b.scanout = index; b.id = s.res;
+		b.width = s.width; b.height = s.height; b.format = s.format; b.strides[0] = s.stride; b.offsets[0] = s.offset;
+		uint32_t got = 0;
+		if (vgCommand(g, &b, sizeof b, sizeof(Hdr), OK_NODATA, "set scanout blob (client)", nullptr, nullptr, 0, &got)) {
+			v->shown = s;
+		} else {
+			// refused: the output keeps (or gets back) its own resource
+			if (v->shown.res) ownScanout(g, v);
+			v->shown.res = 0;
+			v->fullNext = true;
+			rc = got ? kIOReturnUnsupported : kIOReturnNotResponding;
+		}
+	}
+	if (!rc) {
+		ReqFlush f = {};
+		f.h = vgHdr(RES_FLUSH); f.r.w = s.width; f.r.h = s.height; f.id = s.res;
+		if (!submit(g, &f, sizeof f)) rc = kIOReturnNotResponding;
+		v->shownAt = mach_absolute_time();
+	}
+	IOLockUnlock(v->modeLock);
+	return rc;
+}
+
+void vgScanoutRelease(VGPU *g, uint32_t index, uint32_t res)
+{
+	VHead *v = index < 16 ? g->heads[index] : nullptr;
+	if (!v) return;
+	IOLockLock(v->modeLock);
+	if (v->shown.res && v->shown.res == res) {
+		v->shown.res = 0;
+		if (!g->asleep) ownScanout(g, v);
+		v->fullNext = true;
+	}
+	IOLockUnlock(v->modeLock);
+	refreshHead(g, v);
 }
 
 // the BAR the firmware console draws into: virtio-vga's VGA memory (BAR0) on output 0; virtio-gpu-pci has none
@@ -908,6 +997,7 @@ void virtioFree(FBHW *h)
 	VGPU *g = (VGPU *)h->virt;
 	VHead *v = headOf(h);
 	if (v) {
+		if (g && v->index < 16 && g->heads[v->index] == v) g->heads[v->index] = nullptr;
 		vgDmaFree(v->fbmem);
 		if (v->shadow) IOFreePageable(v->shadow, (vm_size_t)v->shadowLen);
 		if (v->modeLock) IOLockFree(v->modeLock);

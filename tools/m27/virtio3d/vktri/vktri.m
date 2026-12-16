@@ -9,6 +9,8 @@
 //   --seconds 0: run until the windows are closed (or the process is stopped)
 //   --still: the triangle does not turn (for a screenshot); --resize: window 1 is resized at 2 s and 4 s;
 //   --minimize: window 1 is minimized at 3 s and brought back at 5 s.
+//   --fullscreen: one borderless window over the whole first display (above the menu bar), as games do; where the
+//   driver can, its frames then go to the display directly (Anathema's direct scanout)
 // Prints each window's frame rate every second and a summary at the end.
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -22,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/resource.h>
 
 static const uint32_t vert_spv[] = {
 #include "tri_vert.inc"
@@ -42,6 +45,7 @@ static const uint32_t cube_frag_spv[] = {
 #define INFLIGHT 2
 
 static int nwin = 1, seconds = 10, W = 640, H = 480, still = 0, use_mvk = 0, do_resize = 0, do_minimize = 0, cube = 0;
+static int fullscreen = 0;
 static char device_name[256];
 static int title_every = 2;     // VKTRI_TITLE_EVERY=N: the title's frame rate every N seconds (0: never)
 #define DEPTH_FORMAT VK_FORMAT_D32_SFLOAT
@@ -54,6 +58,14 @@ static double now(void)
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return t.tv_sec + t.tv_nsec * 1e-9;
 }
+
+// a borderless window (--fullscreen) takes the keyboard like a game's
+@interface KeyWindow : NSWindow
+@end
+@implementation KeyWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+@end
 
 @interface TriView : NSView
 @end
@@ -430,6 +442,8 @@ static void *render(void *arg)
 	init_vulkan();
 	printf("vktri: Vulkan set up in %.2f s\n", now() - ti);
 	double start = now(), last = start;
+	struct rusage ru0;
+	getrusage(RUSAGE_SELF, &ru0);
 	for (int i = 0; i < nwin; i++) wins[i].t0 = start;
 	while (!quit) {
 		double t = now();
@@ -461,7 +475,14 @@ static void *render(void *arg)
 		if (seconds > 0 && t - start >= seconds) break;
 	}
 	double el = now() - start;
+	struct rusage ru1;
+	getrusage(RUSAGE_SELF, &ru1);
 	vkDeviceWaitIdle(dev);
+	double cpu = (ru1.ru_utime.tv_sec - ru0.ru_utime.tv_sec) + (ru1.ru_stime.tv_sec - ru0.ru_stime.tv_sec) +
+	             ((ru1.ru_utime.tv_usec - ru0.ru_utime.tv_usec) + (ru1.ru_stime.tv_usec - ru0.ru_stime.tv_usec)) * 1e-6;
+	unsigned long long all = 0;
+	for (int i = 0; i < nwin; i++) all += wins[i].total;
+	printf("vktri: process CPU %.2f s in %.1f s: %.3f ms per frame\n", cpu, el, all ? cpu * 1e3 / all : 0.0);
 	for (int i = 0; i < nwin; i++)
 		printf("vktri: window %d: %llu frames in %.1f s, %.1f fps on average, swapchain made %llu times, %llu suboptimal presents\n",
 		       i + 1, (unsigned long long)wins[i].total, el, wins[i].total / el, (unsigned long long)wins[i].recreated,
@@ -486,11 +507,13 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--cube")) cube = 1;
 		else if (!strcmp(argv[i], "--resize")) do_resize = 1;
 		else if (!strcmp(argv[i], "--minimize")) do_minimize = 1;
-		else { fprintf(stderr, "usage: vktri [--windows N] [--seconds S] [--size WxH] [--present fifo|immediate] [--mvk] [--still] [--resize] [--minimize] [--cube]\n"); return 2; }
+		else if (!strcmp(argv[i], "--fullscreen")) fullscreen = 1;
+		else { fprintf(stderr, "usage: vktri [--windows N] [--seconds S] [--size WxH] [--present fifo|immediate] [--mvk] [--still] [--resize] [--minimize] [--cube] [--fullscreen]\n"); return 2; }
 	}
 	if (getenv("VKTRI_TITLE_EVERY")) title_every = atoi(getenv("VKTRI_TITLE_EVERY"));
 	if (nwin < 1) nwin = 1;
 	if (nwin > MAXW) nwin = MAXW;
+	if (fullscreen) nwin = 1;
 	@autoreleasepool {
 		[NSApplication sharedApplication];
 		[NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -500,9 +523,15 @@ int main(int argc, char **argv)
 		(void)activity;
 		for (int i = 0; i < nwin; i++) {
 			NSRect r = NSMakeRect(120 + i * (W + 40), 160, W, H);
-			NSWindow *nw = [[NSWindow alloc] initWithContentRect:r
-			    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
-			    backing:NSBackingStoreBuffered defer:NO];
+			NSUInteger style = NSWindowStyleMaskTitled | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable;
+			if (fullscreen) {
+				r = [NSScreen screens][0].frame;
+				W = (int)r.size.width;
+				H = (int)r.size.height;
+				style = NSWindowStyleMaskBorderless;
+			}
+			NSWindow *nw = [[KeyWindow alloc] initWithContentRect:r styleMask:style backing:NSBackingStoreBuffered defer:NO];
+			if (fullscreen) nw.level = NSMainMenuWindowLevel + 1;
 			nw.title = [NSString stringWithFormat:@"vktri %d", i + 1];
 			nw.releasedWhenClosed = NO;
 			NSView *v = use_mvk ? [[NSView alloc] initWithFrame:NSMakeRect(0, 0, W, H)] : [[TriView alloc] initWithFrame:NSMakeRect(0, 0, W, H)];

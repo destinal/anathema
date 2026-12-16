@@ -9,6 +9,7 @@
 //   unmap     vm_remap() and the original mapping deallocated by the task itself, then the blob is destroyed
 //   guest     the remap case with guest blobs (guest pages the kernel frees after the device lets go of them)
 // (fork with VM_INHERIT_SHARE gives the child no usable pages of an IOKit device mapping: it faults; that counts as clean)
+//   reclaim   afterwards (every case has let go of its pages by then): what was held back is free again
 //   recycle   no tricks: 64 rounds of a 256 MiB blob made, mapped, written and destroyed (16 GiB through a 4 GiB
 //             region), then a client killed while holding 16 mapped blobs; the region must still be whole afterwards
 // Prints one line per check and "anvgpu-remap-test: PASS" at the end. MIT.
@@ -222,6 +223,23 @@ static void inheritCase(void)
 	CHECK(r == 'y', "inherit: the child's pages never show another client's blob");
 }
 
+// what was held back comes back once nothing maps it: every case above let go of its pages at its end
+static void reclaimCase(void)
+{
+	io_connect_t c;
+	if (venus(&c)) { CHECK(0, "reclaim: client"); return; }
+	uint64_t before = anvgpu_getparam(c, ANVGPU_PARAM_QUARANTINED), after = before;
+	for (int i = 0; i < 10 && after; i++) {
+		usleep(150000);
+		uint32_t h;
+		volatile uint32_t *m;
+		if (!hostBlob(c, BLOB, &h, &m)) anvgpu_resource_destroy(c, h);      // a map lets the kernel look again
+		after = anvgpu_getparam(c, ANVGPU_PARAM_QUARANTINED);
+	}
+	CHECK(after == 0, "reclaim: held-back ranges free again once nothing maps them (%llu -> %llu bytes)", before, after);
+	IOServiceClose(c);
+}
+
 static void recycleCase(void)
 {
 	io_connect_t c;
@@ -276,6 +294,7 @@ int main(int argc, char **argv)
 		blobMem = ANVGPU_BLOB_MEM_HOST3D;
 	}
 	if (!only || !strcmp(only, "inherit")) inheritCase();
+	if (!only || !strcmp(only, "reclaim")) reclaimCase();
 	if (!only || !strcmp(only, "recycle")) recycleCase();
 	printf("anvgpu-remap-test: %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;

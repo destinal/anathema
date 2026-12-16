@@ -34,6 +34,8 @@ struct MemEntry { uint64_t addr; uint32_t len, pad; } __attribute__((packed));
 
 struct VReq;
 struct VCtx;
+struct VHead;
+struct VKept;
 
 enum { VGPU_MAX_CAPSETS = 16, VGPU_MAX_HOLES = 1024 };
 enum { VGPU_IRQ_POLL = 0, VGPU_IRQ_INTX = 1, VGPU_IRQ_MSI = 2 };
@@ -71,6 +73,8 @@ struct VGPU {
 	bool asleep;                     // S3: the device is off until the first output wakes it
 	IOLock *wakeLock;
 	struct DisplayOne { vgpu::Rect r; uint32_t enabled, flags; } __attribute__((packed)) display[16];
+	VHead *heads[16];                // the outputs that have a framebuffer, by scanout index
+	void *scanoutOwner[16];          // the 3D connection showing its own blob on that output (direct scanout)
 
 	// 3D
 	uint32_t numCapsets;
@@ -82,7 +86,8 @@ struct VGPU {
 	volatile SInt32 nextCtx;
 	struct Hole { uint64_t off, len; } *holes;   // free parts of the host-visible region, sorted, merged
 	uint32_t holeCount;
-	uint64_t quarantined;            // bytes of the region never handed out again (a task may still map them)
+	uint64_t quarantined;            // bytes of the region held back (VKept): a task may still map them
+	VKept *kept;                     // those ranges (virtgpu3d.cpp)
 	void *service;                   // the AnathemaVirtGPU nub, when published
 };
 
@@ -158,6 +163,13 @@ vgpu::Hdr vgHdr(uint32_t type, uint32_t ctx = 0);
 uint32_t vgNewResourceId(VGPU *g);
 IOBufferMemoryDescriptor *vgDmaAlloc(uint64_t len, uint8_t **va, uint64_t *pa);
 void vgDmaFree(IOBufferMemoryDescriptor *&m);
+
+// direct scanout (hw_virtio.cpp): an output shows a 3D client's blob resource instead of its framebuffer. show
+// sets the scanout when anything changed and flushes; release gives the output back to its framebuffer (if res is
+// still what it shows). Both take the output's mode lock and wait for their commands.
+struct VScanout { uint32_t res, width, height, format, stride, offset; };
+IOReturn vgScanoutShow(VGPU *g, uint32_t index, const VScanout &s);
+void vgScanoutRelease(VGPU *g, uint32_t index, uint32_t res);
 
 // the 3D side (virtgpu3d.cpp)
 void vg3dDeviceUp(VGPU *g);                                               // capsets, after every bring-up

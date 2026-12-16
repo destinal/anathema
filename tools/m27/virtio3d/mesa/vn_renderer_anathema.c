@@ -649,3 +649,29 @@ vn_renderer_create_anathema(struct vn_instance *instance,
 
    return VK_SUCCESS;
 }
+
+/* Direct scanout (the Metal WSI on macOS, wsi_device.scanout_memory): the bo's blob becomes what display output 0
+ * shows, rows of `stride` bytes from offset 0; no bo gives the output back. Any failure (not the console user, another
+ * client holds the output, the device refuses this blob) leaves the caller on its composited path. */
+VkResult
+vn_renderer_anathema_scanout(struct vn_renderer *renderer, struct vn_renderer_bo *_bo, uint32_t width,
+                             uint32_t height, uint32_t stride);   /* (called from vn_wsi.c) */
+
+VkResult
+vn_renderer_anathema_scanout(struct vn_renderer *renderer, struct vn_renderer_bo *_bo, uint32_t width,
+                             uint32_t height, uint32_t stride)
+{
+   struct anvgpu *gpu = (struct anvgpu *)renderer;
+   const struct anvgpu_scanout s = {
+      .handle = _bo ? ((struct anvgpu_bo *)_bo)->handle : 0,
+      .output = 0,
+      .width = width,
+      .height = height,
+      .format = ANVGPU_FORMAT_B8G8R8X8,
+      .stride = stride,
+      .offset = 0,
+   };
+   if (_bo && !s.handle)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   return anvgpu_scanout(gpu->conn, &s) == KERN_SUCCESS ? VK_SUCCESS : VK_ERROR_FEATURE_NOT_PRESENT;
+}

@@ -35,6 +35,7 @@ enum {
 	ANVGPU_SYNC_QUERY = 13,        /* struct in: uint32_t handles[n]  struct out: uint64_t values[n] */
 	ANVGPU_SYNC_RESET = 14,        /* struct in: uint32_t handles[n]: back to 0 */
 	ANVGPU_SYNC_WAIT = 15,         /* struct in: anvgpu_sync_wait + anvgpu_sync_point[n]  out: index of a signalled one */
+	ANVGPU_SCANOUT = 16,           /* struct in: anvgpu_scanout: show a blob on a display output, or give it back */
 	ANVGPU_SELECTOR_COUNT
 };
 
@@ -112,6 +113,22 @@ struct anvgpu_execbuffer {
 };
 
 #define ANVGPU_WAIT_NOWAIT 1
+
+/* ANVGPU_SCANOUT: direct scanout. A blob of this connection (in practice a linear image in a HOST3D blob, e.g. a
+ * full-screen swapchain's) becomes what a display output shows, with no copy and no compositing; each call also
+ * flushes it, so a client calls it once per frame. handle 0 gives the output back to the desktop's framebuffer (so
+ * do closing the connection, destroying the blob, a mode change, and the desktop changing while the client has not
+ * presented for half a second). Only the console user's tasks may, one connection per output at a time
+ * (kIOReturnExclusiveAccess otherwise); kIOReturnUnsupported: the device refuses to scan this blob out. */
+enum { ANVGPU_FORMAT_B8G8R8A8 = 1, ANVGPU_FORMAT_B8G8R8X8 = 2 };   /* virtio-gpu formats (VIRTIO 1.2 5.7.6.8) */
+struct anvgpu_scanout {
+	uint32_t handle;               /* a blob of this connection; 0: give the output back */
+	uint32_t output;               /* display output (virtio-gpu scanout index) */
+	uint32_t width, height;        /* pixels shown */
+	uint32_t format;               /* ANVGPU_FORMAT_* */
+	uint32_t stride;               /* bytes per row in the blob */
+	uint64_t offset;               /* bytes into the blob of the first pixel */
+};
 
 #define ANVGPU_SYNC_WAIT_ALL 1
 struct anvgpu_sync_wait {
@@ -238,6 +255,11 @@ static inline kern_return_t anvgpu_sync_query(io_connect_t c, const uint32_t *h,
 static inline kern_return_t anvgpu_sync_reset(io_connect_t c, const uint32_t *h, uint32_t n)
 {
 	return IOConnectCallMethod(c, ANVGPU_SYNC_RESET, NULL, 0, h, n * sizeof *h, NULL, NULL, NULL, NULL);
+}
+
+static inline kern_return_t anvgpu_scanout(io_connect_t c, const struct anvgpu_scanout *s)
+{
+	return IOConnectCallMethod(c, ANVGPU_SCANOUT, NULL, 0, s, sizeof *s, NULL, NULL, NULL, NULL);
 }
 
 /* kIOReturnSuccess: done (*first: a signalled entry); kIOReturnTimeout: not within the time */

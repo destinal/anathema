@@ -240,7 +240,12 @@ static IOBufferMemoryDescriptor *cmdFromUser(task_t task, uint64_t addr, uint32_
 //      reports one less while a fault is being resolved on the object; with the mapping without access that can only
 //      be a fault through a reference we did not count, so the count is read three times, apart, and must be exact
 //      every time (a task would have to keep exactly one extra reference faulting at each of those instants).
-// A range that fails any of this is never handed out again (quarantined, counted, logged), until reboot.
+// A range that fails any of this is held back ("kept"). It may go to later host blobs of the same connection (whatever
+// kept the old mapping got it from that task, so it can only see that task's own memory again: this is how a
+// swapchain whose buffers WindowServer composites as IOSurfaces gets them back after a resize; the old objects stay
+// attached to the range), and it returns to the free list once every object it has had has no references but ours
+// again: the same exact count, at three checks at least 100 ms apart (reclaimKept), so a reference kept in another
+// task holds it back for as long as it exists. A range whose count is unknown stays kept until reboot.
 // A connection's teardown runs before its task's address space is torn down when the task dies holding the only send
 // right (the no-senders notification is synchronous in ipc_space_terminate, which task_terminate_internal calls before
 // vm_map_terminate), so a client that just dies still has its mappings checked. Ones that are already gone (the task
@@ -349,6 +354,151 @@ static bool mappingPrivate(task_t task, IOMemoryMap *m, IOMemoryDescriptor *md, 
 	}
 	probe->release();
 	return ok;
+}
+
+// ---- kept ranges -------------------------------------------------------------------------------------------------
+
+struct VKept {
+	VKept *next;
+	VKept *older;                    // the range's earlier blobs (reused by their connection), still waited for
+	IOMemoryDescriptor *md;          // the old blob's descriptor: its VM object is what may still be mapped somewhere
+	uint64_t off, len;               // the range of the region
+	int want;                        // the object's references when nothing but ours has it (with a probe; <= 0: never)
+	void *owner;                     // the connection whose later blobs may use it (null once it closed)
+	uint32_t clean;                  // checks in a row that found exactly `want`
+	uint64_t checkedAt;              // mach_absolute_time of the last check
+};
+
+static void keptFree(VKept *k)
+{
+	while (k) {
+		VKept *o = k->older;
+		OSSafeReleaseNULL(k->md);
+		IODelete(k, VKept, 1);
+		k = o;
+	}
+}
+
+// A blob's range goes on the kept list (from destroyRes), with what was waited for on it before (older). Takes md.
+static void keepRange(VGPU *g, IOMemoryDescriptor *md, uint64_t off, uint64_t len, int want, void *owner,
+                      VKept *older)
+{
+	VKept *k = IONew(VKept, 1);
+	if (!k) {
+		// nothing to hold it with: the range is lost until reboot, which is safe
+		OSSafeReleaseNULL(md);
+		keptFree(older);
+		return;
+	}
+	bzero(k, sizeof *k);
+	k->md = md;
+	k->older = older;
+	k->off = off;
+	k->len = len;
+	k->want = want;
+	k->owner = owner;
+	IOLockLock(g->lock);
+	k->next = g->kept;
+	g->kept = k;
+	g->quarantined += len;
+	IOLockUnlock(g->lock);
+}
+
+// A kept range of this connection's for a new blob of `len` bytes (whole, not much bigger), taken off the list: the
+// new blob carries it, and its range waits for these older objects too when the blob goes. null when there is none.
+static VKept *takeKept(VGPU *g, void *owner, uint64_t len)
+{
+	VKept *got = nullptr;
+	IOLockLock(g->lock);
+	for (VKept **p = &g->kept; *p; p = &(*p)->next) {
+		VKept *k = *p;
+		if (k->owner != owner || k->len < len || k->len > 2 * len) continue;
+		g->quarantined -= k->len;
+		*p = k->next;
+		k->next = nullptr;
+		got = k;
+		break;
+	}
+	IOLockUnlock(g->lock);
+	return got;
+}
+
+// one check of one object: exactly the references it has when nobody but us holds it, three reads apart
+static bool keptExact(VKept *k)
+{
+	if (k->want <= 0) return false;
+	unsigned id = 0;
+	int refs = 0;
+	IOMemoryMap *p = probeMap(k->md, &id, &refs);
+	if (!p) return false;
+	bool exact = refs == k->want;
+	for (int i = 0; exact && i < 2; i++) {
+		IODelay(20);
+		exact = probeRefs(p) == k->want;
+	}
+	p->release();
+	return exact;
+}
+
+// The kept ranges whose objects nobody but us references any more go back to the free list (see above). Checks each
+// range at most every 100 ms; a range returns after three exact checks in a row of every object it has had.
+static void reclaimKept(VGPU *g)
+{
+	IOLockLock(g->lock);
+	VKept *list = g->kept;
+	g->kept = nullptr;
+	IOLockUnlock(g->lock);
+	uint64_t now = mach_absolute_time(), gap;
+	nanoseconds_to_absolutetime(100000000ull, &gap);
+	VKept *keep = nullptr, *done = nullptr;
+	while (VKept *k = list) {
+		list = k->next;
+		if (now - k->checkedAt >= gap) {
+			k->checkedAt = now;
+			k->clean = keptExact(k) ? k->clean + 1 : 0;
+			// older objects of the range that are let go of are dropped from the chain
+			for (VKept **o = &k->older; *o;) {
+				VKept *ok = *o;
+				ok->clean = keptExact(ok) ? ok->clean + 1 : 0;
+				if (ok->clean >= 3) {
+					*o = ok->older;
+					ok->older = nullptr;
+					keptFree(ok);
+				} else {
+					o = &ok->older;
+				}
+			}
+		}
+		if (k->clean >= 3 && !k->older) { k->next = done; done = k; }
+		else { k->next = keep; keep = k; }
+	}
+	IOLockLock(g->lock);
+	while (VKept *k = keep) {
+		keep = k->next;
+		k->next = g->kept;
+		g->kept = k;
+	}
+	for (VKept *k = done; k; k = k->next) {
+		g->quarantined -= k->len;
+		holeFree(g, k->off, k->len);
+	}
+	IOLockUnlock(g->lock);
+	while (VKept *k = done) {
+		done = k->next;
+		FB_LOG("virtgpu: %llu KiB of the host-visible region at 0x%llx are free again (no mapping of them is left)",
+		       k->len >> 10, k->off);
+		k->next = nullptr;
+		keptFree(k);
+	}
+}
+
+// a connection closed: its kept ranges wait for their references to go like everyone's
+static void disownKept(VGPU *g, void *owner)
+{
+	IOLockLock(g->lock);
+	for (VKept *k = g->kept; k; k = k->next)
+		if (k->owner == owner) k->owner = nullptr;
+	IOLockUnlock(g->lock);
 }
 
 // ---- the service ------------------------------------------------------------------------------------------------
@@ -524,6 +674,8 @@ struct ResEntry {
 	IOMemoryDescriptor *hostMd;      // mapped host blob: the host-visible pages
 	IOMemoryMap *map;                // the mapping in the client's task
 	uint64_t shmOff;                 // where in the host-visible region (valid when hostMd)
+	uint64_t rangeLen;               // host blob: the range of the region it holds (span, or a kept range reused whole)
+	VKept *inherited;                // host blob on a kept range of this connection's: what that range still waits for
 	int refsAtMap;                   // host blob: its object's references just after map was made (0: unknown)
 	bool kept;                       // host blob: a mapping of it may have outlived its release: never reuse the range
 };
@@ -543,12 +695,17 @@ class AnathemaVirtGPUUserClient : public IOUserClient {
 	uint64_t guestBytes;
 	uint32_t active;                 // calls in progress
 	volatile bool closing;
+	bool consoleUser;                // the task is the console user's: it may take a display output (direct scanout)
+	int32_t scanOutput;              // the output showing one of this connection's blobs (-1: none)
+	uint32_t scanHandle;             // which blob
 
 	ResEntry *resGet(uint32_t h) { return h && h <= resCap ? res[h - 1] : nullptr; }
 	VSync *syncGet(uint32_t h) { return h && h <= syncCap ? syncs[h - 1] : nullptr; }
 	template <typename T> bool grow(T **&arr, uint32_t &cap, uint32_t max);
 	void releaseMap(ResEntry *e);
 	void destroyRes(ResEntry *e);
+	void scanoutRelease();
+	IOReturn scanout(const anvgpu_scanout *s);
 	void teardown();
 	bool ctxAlive() { return ctx && ctx->gen == g->generation && !ctx->lost; }
 
@@ -604,6 +761,9 @@ bool AnathemaVirtGPUUserClient::initWithTask(task_t owningTask, void *securityID
 	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
 	task = owningTask;
 	if (task) task_reference(task);    // its map is looked at when host blob mappings go (mappingPrivate)
+	// the screen is the console user's: only their tasks may put a blob on it (as only they can show windows)
+	consoleUser = owningTask && clientHasPrivilege(owningTask, kIOClientPrivilegeLocalUser) == kIOReturnSuccess;
+	scanOutput = -1;
 	lock = IOLockAlloc();
 	return lock != nullptr;
 }
@@ -898,7 +1058,7 @@ void AnathemaVirtGPUUserClient::releaseMap(ResEntry *e)
 		if (!mappingPrivate(task, e->map, e->hostMd, e->refsAtMap, &why)) {
 			e->kept = true;
 			FB_LOG("virtgpu: resource %u: its mapping may be kept by the task (%s): %llu KiB of the host-visible region "
-			       "at 0x%llx are never reused", e->res->id, why, e->span >> 10, e->shmOff);
+			       "at 0x%llx are held back", e->res->id, why, e->rangeLen >> 10, e->shmOff);
 		}
 	}
 	OSSafeReleaseNULL(e->map);
@@ -920,11 +1080,28 @@ void AnathemaVirtGPUUserClient::destroyRes(ResEntry *e)
 			u.id = e->res->id;
 			unmapped = vgCommand(g, &u, sizeof u, sizeof(Hdr), OK_NODATA, "unmap blob");
 		}
+		if (e->kept || e->inherited) {
+			// its object (or an older one on the range) may still be mapped somewhere: the range waits (keepRange
+			// takes the descriptor and the older ones)
+			keepRange(g, e->hostMd, e->shmOff, e->rangeLen, e->refsAtMap > 0 ? e->refsAtMap : 0,
+			          closing ? nullptr : this, e->inherited);
+			e->hostMd = nullptr;
+			e->inherited = nullptr;
+		} else {
+			IOLockLock(g->lock);
+			if (unmapped) holeFree(g, e->shmOff, e->rangeLen);
+			IOLockUnlock(g->lock);
+			OSSafeReleaseNULL(e->hostMd);
+		}
+	}
+	if (e->inherited) {
+		// mapped on a kept range but never got as far as a descriptor: the range keeps waiting as it was
 		IOLockLock(g->lock);
-		if (e->kept) g->quarantined += e->span;
-		else if (unmapped) holeFree(g, e->shmOff, e->span);
+		e->inherited->next = g->kept;
+		g->kept = e->inherited;
+		g->quarantined += e->inherited->len;
 		IOLockUnlock(g->lock);
-		OSSafeReleaseNULL(e->hostMd);
+		e->inherited = nullptr;
 	}
 	if (live) {
 		ReqResource r = {};
@@ -973,9 +1150,18 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 	} else {
 		if (!e->hostMd) {
 			if (!g->shmLen || !ctxAlive()) { IOLockUnlock(lock); return kIOReturnUnsupported; }
-			IOLockLock(g->lock);
-			uint64_t off = holeAlloc(g, e->span);
-			IOLockUnlock(g->lock);
+			// a range this connection got held back first (a resized swapchain's), then the free list
+			uint64_t rangeLen = e->span, off = ~0ull;
+			VKept *reuse = takeKept(g, this, e->span);
+			if (reuse) {
+				off = reuse->off;
+				rangeLen = reuse->len;
+			} else {
+				reclaimKept(g);
+				IOLockLock(g->lock);
+				off = holeAlloc(g, e->span);
+				IOLockUnlock(g->lock);
+			}
 			if (off == ~0ull) { IOLockUnlock(lock); return kIOReturnNoResources; }
 			ReqMapBlob m = {};
 			m.h = vgHdr(RES_MAP_BLOB, ctx->id);
@@ -983,14 +1169,25 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 			m.offset = off;
 			RespMapInfo mi = {};
 			if (!vgCommand(g, &m, sizeof m, sizeof mi, OK_MAP_INFO, "map blob", &mi)) {
-				IOLockLock(g->lock);
-				holeFree(g, off, e->span);
-				IOLockUnlock(g->lock);
+				if (reuse) {
+					// back on the list as it was
+					IOLockLock(g->lock);
+					reuse->next = g->kept;
+					g->kept = reuse;
+					g->quarantined += reuse->len;
+					IOLockUnlock(g->lock);
+				} else {
+					IOLockLock(g->lock);
+					holeFree(g, off, rangeLen);
+					IOLockUnlock(g->lock);
+				}
 				IOLockUnlock(lock);
 				return kIOReturnIOError;
 			}
+			e->inherited = reuse;
 			e->hostMd = IOMemoryDescriptor::withPhysicalAddress(g->shmPhys + off, e->span, kIODirectionInOut);
 			e->shmOff = off;
+			e->rangeLen = rangeLen;
 			if (!e->hostMd) { IOLockUnlock(lock); return kIOReturnNoMemory; }      // unmapped on destroy
 			uint32_t cache = mi.mapInfo & MAP_CACHE_MASK;
 			e->hostMd->setTag(cache);
@@ -1182,6 +1379,7 @@ IOReturn AnathemaVirtGPUUserClient::resDestroy(uint32_t h)
 {
 	IOLockLock(lock);
 	ResEntry *e = resGet(h);
+	if (e && scanOutput >= 0 && scanHandle == h) scanoutRelease();      // the output goes back first
 	if (e) res[h - 1] = nullptr;
 	IOLockUnlock(lock);
 	if (!e) return kIOReturnBadArgument;
@@ -1305,6 +1503,62 @@ IOReturn AnathemaVirtGPUUserClient::syncWait(const anvgpu_sync_wait *w, const an
 	return rc;
 }
 
+// direct scanout: the output this connection holds goes back to the desktop's framebuffer. Under the table lock.
+void AnathemaVirtGPUUserClient::scanoutRelease()
+{
+	if (scanOutput < 0) return;
+	ResEntry *e = resGet(scanHandle);
+	if (e && e->gen == g->generation) vgScanoutRelease(g, (uint32_t)scanOutput, e->res->id);
+	IOLockLock(g->lock);
+	if (g->scanoutOwner[scanOutput] == this) g->scanoutOwner[scanOutput] = nullptr;
+	IOLockUnlock(g->lock);
+	scanOutput = -1;
+	scanHandle = 0;
+}
+
+IOReturn AnathemaVirtGPUUserClient::scanout(const anvgpu_scanout *s)
+{
+	IOLockLock(lock);
+	IOReturn rc = kIOReturnSuccess;
+	if (!s->handle) {
+		if (scanOutput >= 0 && (uint32_t)scanOutput == s->output) scanoutRelease();
+		IOLockUnlock(lock);
+		return kIOReturnSuccess;
+	}
+	ResEntry *e = resGet(s->handle);
+	uint64_t row = (uint64_t)s->width * 4;
+	if (!consoleUser) rc = kIOReturnNotPrivileged;
+	else if (!e || s->output >= 16 || s->output >= g->scanouts) rc = kIOReturnBadArgument;
+	else if (s->format != ANVGPU_FORMAT_B8G8R8A8 && s->format != ANVGPU_FORMAT_B8G8R8X8) rc = kIOReturnBadArgument;
+	else if (!s->width || !s->height || s->width > 16384 || s->height > 16384 || s->stride < row || (s->stride & 3) ||
+	         s->offset > e->size || (uint64_t)s->stride * (s->height - 1) + row > e->size - s->offset)
+		rc = kIOReturnBadArgument;
+	else if (e->gen != g->generation) rc = kIOReturnNotResponding;
+	if (!rc) {
+		IOLockLock(g->lock);
+		void *owner = g->scanoutOwner[s->output];
+		if (owner && owner != this) rc = kIOReturnExclusiveAccess;
+		else g->scanoutOwner[s->output] = this;
+		IOLockUnlock(g->lock);
+	}
+	if (!rc && scanOutput >= 0 && (uint32_t)scanOutput != s->output) scanoutRelease();      // one output at a time
+	if (!rc) {
+		VScanout v = {e->res->id, s->width, s->height, s->format, s->stride, (uint32_t)s->offset};
+		if (s->offset > 0xffffffffull) rc = kIOReturnBadArgument;
+		else rc = vgScanoutShow(g, s->output, v);
+		if (!rc) {
+			scanOutput = (int32_t)s->output;
+			scanHandle = s->handle;
+		} else {
+			IOLockLock(g->lock);
+			if (g->scanoutOwner[s->output] == this && scanOutput != (int32_t)s->output) g->scanoutOwner[s->output] = nullptr;
+			IOLockUnlock(g->lock);
+		}
+	}
+	IOLockUnlock(lock);
+	return rc;
+}
+
 IOReturn AnathemaVirtGPUUserClient::dispatch(uint32_t sel, IOExternalMethodArguments *a)
 {
 	const uint64_t *in = a->scalarInput;
@@ -1375,6 +1629,9 @@ IOReturn AnathemaVirtGPUUserClient::dispatch(uint32_t sel, IOExternalMethodArgum
 		out[0] = 0;
 		return syncWait(w, (const anvgpu_sync_point *)(w + 1), &out[0]);
 	}
+	case ANVGPU_SCANOUT:
+		if (sinLen != sizeof(anvgpu_scanout)) return kIOReturnBadArgument;
+		return scanout((const anvgpu_scanout *)sin);
 	default:
 		return kIOReturnBadArgument;
 	}
@@ -1406,6 +1663,7 @@ void AnathemaVirtGPUUserClient::teardown()
 	IOLockWakeup(g->lock, &g->event, false);           // waiters see closing and leave
 	IOLockUnlock(g->lock);
 	while (active) IOLockSleep(lock, &active, THREAD_UNINT);
+	scanoutRelease();
 	IOLockUnlock(lock);
 	for (uint32_t i = 0; i < resCap; i++) {
 		if (!res[i]) continue;
@@ -1413,6 +1671,8 @@ void AnathemaVirtGPUUserClient::teardown()
 		res[i] = nullptr;
 		destroyRes(e);
 	}
+	disownKept(g, this);
+	reclaimKept(g);
 	IOLockLock(g->lock);
 	for (uint32_t i = 0; i < syncCap; i++) {
 		if (syncs[i]) syncUnref(syncs[i]);
