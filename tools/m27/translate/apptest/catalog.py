@@ -18,8 +18,8 @@ API = "https://formulae.brew.sh/api/cask.json"
 GH = re.compile(r"https://github\.com/([^/]+)/([^/]+)/releases/download/")
 ARCHIVES = (".zip", ".dmg", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tar.xz", ".txz")
 # words that mean the app brings a driver, a kernel/system/network extension or a VPN: not for this test
-EXCLUDE = re.compile(r"\b(kext|kernel extension|system extension|network extension|driver|vpn|virtual (audio|camera|"
-                     r"display|machine)|hypervisor|virtuali[sz]ation|fuse)\b", re.I)
+EXCLUDE = re.compile(r"\b(kext|kernel extension|system extension|network extension|driver|virtual (audio|camera|"
+                     r"display|machine)|hypervisor|virtuali[sz]ation|fuse|wireguard)\b|vpn", re.I)  # vpn: also OpenVPN
 # licences that allow running a modified (recompiled) copy for testing
 OPEN = {"MIT", "BSD-2-Clause", "BSD-3-Clause", "Apache-2.0", "GPL-2.0", "GPL-3.0", "AGPL-3.0", "LGPL-2.1",
         "LGPL-3.0", "MPL-2.0", "ISC", "Unlicense", "0BSD", "Zlib", "WTFPL", "CC0-1.0", "BSL-1.0", "EPL-2.0",
