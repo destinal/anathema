@@ -525,6 +525,7 @@ impl Program {
         };
         let mut out = vec![];
         let esz = 1u64 << lg;
+        let fend = self.range_end(fstart);
         let mut a = tab;
         // A table never spans more than 64k entries; stop at the first entry that does not
         // land on an instruction near this function.
@@ -553,8 +554,10 @@ impl Program {
             // a target inside the table read so far means we already ran past its end
             if !self.insns.contains_key(&t)
                 || (t >= tab && t < a + esz)
-                || t < fstart.saturating_sub(0x10_0000)
-                || t > fstart + 0x40_0000
+                // the cases are in the function: reading on past the table's end otherwise found "targets" in the next
+                // functions, which joined thousands of them into one unit (KeyEcho: 702k instructions in one, 12 GB)
+                || t < fstart
+                || t >= fend
             {
                 break;
             }
@@ -886,6 +889,37 @@ pub(crate) mod tests {
             Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 28, CODE + 32]),
             other => panic!("br x8 not resolved to the table: {:?}", other.is_some()),
         }
+    }
+
+    #[test]
+    fn jump_table_cases_stay_in_their_function() {
+        // A table with no bound before it (an enum's tag) is read until an entry fails; the bytes after it made targets
+        // in the next function, and the two (in KeyEcho thousands) became one unit.
+        //   A: 0: adrp x8, table page  1: add x8, x8, #0x100  2: ldrb w9, [x8, x1]  3: adr x10, 6
+        //      4: add x10, x10, x9, lsl #2  5: br x10  6: ret  7: ret      B: 8: ret  9: ret
+        let code = [0x9000_0028, 0x9104_0108, 0x3861_6909, 0x1000_006a, 0x8b09_094a, 0xd61f_0140, RET, RET, RET, RET];
+        let mut m = image(&code);
+        m.func_starts.push(CODE + 32);
+        let table = 0x1_0000_4100u64;
+        m.data[0x4100..0x4104].copy_from_slice(&[0, 1, 2, 3]);
+        m.segs[1].sects.push(Sect {
+            seg: "__DATA_CONST".into(),
+            name: "__const".into(),
+            addr: table,
+            size: 4,
+            offset: 0x4100,
+            align: 0,
+            flags: 0,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+        });
+        let p = Program::build(&m);
+        match p.resolved.get(&(CODE + 20)) {
+            Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 24, CODE + 28]),
+            other => panic!("br x10 not resolved to the table: {:?}", other.is_some()),
+        }
+        assert_ne!(p.unit_of[&CODE], p.unit_of[&(CODE + 32)]);
     }
 
     const BR_X8: u32 = 0xd61f_0100;
