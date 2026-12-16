@@ -236,10 +236,17 @@ static IOBufferMemoryDescriptor *cmdFromUser(task_t task, uint64_t addr, uint32_
 //      descriptor), contiguous, and not shared: xnu marks an entry is_shared whenever a remap or a memory entry is
 //      extracted from it and never clears the mark;
 //   3. the object holds no more references than those entries plus ours (as counted when the mapping was made):
-//      this catches a memory entry made before the original entry was replaced by a mapping of that entry. The VM
-//      reports one less while a fault is being resolved on the object; with the mapping without access that can only
-//      be a fault through a reference we did not count, so the count is read three times, apart, and must be exact
-//      every time (a task would have to keep exactly one extra reference faulting at each of those instants).
+//      this catches a memory entry made before the original entry was replaced by a mapping of that entry.
+//      The VM reports one less while paging is in progress on the object (vm_map_region_top_walk). Read in
+//      xnu-12377.121.6: whatever holds paging on an object while the object is unlocked also holds a reference of
+//      its own for that time (vm_fault_internal and vm_fault_wire_fast take both under one lock and end the paging
+//      first; msync, vm_object_copy_slowly, vm_map_create_upl and the apple-protect, dyld and shared-region pagers
+//      reference the object first), except a fault walking down a shadow chain, and a device pager's object is
+//      never a shadow (copy strategy none and true_share: any copy of it is a real copy); pageout and the
+//      compressor only touch pageable pages, a UPL holds activity, not paging. So the one less only cancels such a
+//      short-lived reference: the count can read high (the range just waits) but cannot hide one that keeps a
+//      mapping. Since 27.3's kernel is newer than that source, the count is still read several times, at uneven
+//      gaps, and must be exact every time (anvgpu-remap-test's hammer case tries to make it read low).
 // A range that fails any of this is held back ("kept"). It may go to later host blobs of the same connection (whatever
 // kept the old mapping got it from that task, so it can only see that task's own memory again: this is how a
 // swapchain whose buffers WindowServer composites as IOSurfaces gets them back after a resize; the old objects stay
@@ -290,8 +297,9 @@ static int probeRefs(IOMemoryMap *p)
 	return t.ref_count;
 }
 
-// right after a host blob was mapped into a task: the object's references with that one mapping (0: unknown)
-static int refsWithOneMapping(IOMemoryDescriptor *md)
+// the object's references now, without the probe (0: unknown). Taken once for a new host blob before any task maps it
+// (nobody else can reach the object then, so nothing can make it read high), and again after each mapping is made.
+static int refsNow(IOMemoryDescriptor *md)
 {
 	unsigned id = 0;
 	int refs = 0;
@@ -423,7 +431,8 @@ static VKept *takeKept(VGPU *g, void *owner, uint64_t len)
 	return got;
 }
 
-// one check of one object: exactly the references it has when nobody but us holds it, three reads apart
+// one check of one object: exactly the references it has when nobody but us holds it, at six reads 10-220 us apart
+// (uneven, so work timed against the checks cannot line up with all of them; see "what a client may keep")
 static bool keptExact(VKept *k)
 {
 	if (k->want <= 0) return false;
@@ -432,8 +441,8 @@ static bool keptExact(VKept *k)
 	IOMemoryMap *p = probeMap(k->md, &id, &refs);
 	if (!p) return false;
 	bool exact = refs == k->want;
-	for (int i = 0; exact && i < 2; i++) {
-		IODelay(20);
+	for (int i = 0; exact && i < 5; i++) {
+		IODelay(10 + (uint32_t)((mach_absolute_time() >> 3) & 0x7f) + 20 * i);
 		exact = probeRefs(p) == k->want;
 	}
 	p->release();
@@ -676,7 +685,8 @@ struct ResEntry {
 	uint64_t shmOff;                 // where in the host-visible region (valid when hostMd)
 	uint64_t rangeLen;               // host blob: the range of the region it holds (span, or a kept range reused whole)
 	VKept *inherited;                // host blob on a kept range of this connection's: what that range still waits for
-	int refsAtMap;                   // host blob: its object's references just after map was made (0: unknown)
+	int refsBase;                    // host blob: its object's references before any task mapped it (0: unknown)
+	int refsAtMap;                   // host blob: its object's references with the client's one mapping (0: unknown)
 	bool kept;                       // host blob: a mapping of it may have outlived its release: never reuse the range
 };
 
@@ -1191,12 +1201,24 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 			if (!e->hostMd) { IOLockUnlock(lock); return kIOReturnNoMemory; }      // unmapped on destroy
 			uint32_t cache = mi.mapInfo & MAP_CACHE_MASK;
 			e->hostMd->setTag(cache);
+			e->refsBase = refsNow(e->hostMd);
 		}
 		uint32_t cache = (uint32_t)e->hostMd->getTag();
 		IOOptionBits opt = kIOMapAnywhere | (cache == MAP_CACHE_WC ? kIOMapWriteCombineCache :
 		                                     cache == MAP_CACHE_UNCACHED ? kIOMapInhibitCache : kIOMapCopybackCache);
 		e->map = e->hostMd->createMappingInTask(task, 0, opt);
-		if (e->map) e->refsAtMap = refsWithOneMapping(e->hostMd);
+		// What the mapping should add is one reference. Counted from the base, not just measured now: a blob mapped
+		// again after a mapping of it was kept (unmap, map) would otherwise count the kept reference as its own, and
+		// its range could come back while that is still mapped; and another thread's short-lived reference (msync
+		// on where the mapping lands) could make a measurement read high. The lower of the two: reading low only
+		// ever holds a range back.
+		if (e->map) {
+			int now = refsNow(e->hostMd);
+			e->refsAtMap = e->refsBase > 0 && now > 0 ? (now < e->refsBase + 1 ? now : e->refsBase + 1) : 0;
+			if (e->refsAtMap && now != e->refsBase + 1)
+				FB_LOG("virtgpu: resource %u: %d references after mapping, %d expected", e->res->id, now,
+				       e->refsBase + 1);
+		}
 	}
 	if (!e->map) rc = kIOReturnVMError;
 	else { *addr = e->map->getAddress(); *size = e->span; }

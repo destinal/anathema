@@ -9,6 +9,12 @@
 //   unmap     vm_remap() and the original mapping deallocated by the task itself, then the blob is destroyed
 //   guest     the remap case with guest blobs (guest pages the kernel frees after the device lets go of them)
 // (fork with VM_INHERIT_SHARE gives the child no usable pages of an IOKit device mapping: it faults; that counts as clean)
+//   hammer    one vm_remap kept (exactly one reference the kernel did not count) while threads keep paging work going
+//             on it (faults after mprotect, msync, mach_vm_read, mlock) and another client maps blobs so the kernel
+//             keeps checking: the region's count must never read low enough to free the range (it would be reclaimed
+//             and handed out while still mapped here)
+//   again     the same, but the blob is unmapped and mapped again (through the user client) after the vm_remap and
+//             before it is destroyed: the kept reference must not be counted as the new mapping's own
 //   reclaim   afterwards (every case has let go of its pages by then): what was held back is free again
 //   recycle   no tricks: 64 rounds of a 256 MiB blob made, mapped, written and destroyed (16 GiB through a 4 GiB
 //             region), then a client killed while holding 16 mapped blobs; the region must still be whole afterwards
@@ -25,6 +31,7 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <setjmp.h>
+#include <pthread.h>
 #include <unistd.h>
 
 static int fails;
@@ -223,6 +230,87 @@ static void inheritCase(void)
 	CHECK(r == 'y', "inherit: the child's pages never show another client's blob");
 }
 
+// paging work on the one kept mapping, as long as hammerOn
+static volatile int hammerOn;
+static volatile uint32_t *hammerAt;
+static volatile uint64_t hammerRounds;
+static void *hammer(void *arg)
+{
+	// threads 0-2 fault on their own quarter (only they touch it, so taking access away never hits another thread);
+	// 3 and 5 msync and copy, 4 wires: all on the last quarter, which nobody makes inaccessible
+	int me = (int)(intptr_t)arg;
+	const uint32_t Q = BLOB / 4;
+	volatile uint32_t *r = hammerAt, *mine = (volatile uint32_t *)((volatile char *)r + (me < 3 ? me : 3) * Q);
+	uint64_t n = 0;
+	while (hammerOn) {
+		if (me < 3) {
+			mprotect((void *)mine, Q, PROT_NONE);
+			mprotect((void *)mine, Q, PROT_READ | PROT_WRITE);
+			for (uint32_t i = 0; i < Q / 4; i += 1024) (void)mine[i];
+		} else if (me == 4) {
+			mlock((void *)mine, 64 << 10);
+			munlock((void *)mine, 64 << 10);
+		} else {
+			msync((void *)mine, Q, MS_SYNC);
+			vm_offset_t data = 0;
+			mach_msg_type_number_t cnt = 0;
+			if (!mach_vm_read(mach_task_self(), (mach_vm_address_t)(uintptr_t)mine, 64 << 10, &data, &cnt))
+				mach_vm_deallocate(mach_task_self(), data, cnt);
+		}
+		n++;
+	}
+	__sync_fetch_and_add(&hammerRounds, n);
+	return NULL;
+}
+
+static void hammerCase(int again)
+{
+	const char *how = again ? "again" : "hammer";
+	io_connect_t c, c2;
+	uint32_t h;
+	volatile uint32_t *m;
+	if (venus(&c) || venus(&c2) || hostBlob(c, BLOB, &h, &m)) { CHECK(0, "hammer: clients with a mapped host blob"); return; }
+	for (uint32_t i = 0; i < BLOB / 4; i++) m[i] = OWN;
+	mach_vm_address_t r = 0;
+	vm_prot_t cur, max;
+	kern_return_t kr = mach_vm_remap(mach_task_self(), &r, BLOB, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+	                                 (mach_vm_address_t)(uintptr_t)m, FALSE, &cur, &max, VM_INHERIT_NONE);
+	CHECK(kr == 0, "%s: vm_remap of the mapping (0x%x)", how, kr);
+	if (kr) return;
+	if (again) {
+		volatile uint32_t *m2 = NULL;
+		CHECK(anvgpu_unmap(c, h) == 0 && (m2 = anvgpu_map(c, h, NULL)) != NULL && m2[0] == OWN,
+		      "again: the blob unmapped and mapped again, same pages");
+	}
+	uint64_t q0 = anvgpu_getparam(c2, ANVGPU_PARAM_QUARANTINED);
+	CHECK(anvgpu_resource_destroy(c, h) == 0, "%s: blob destroyed", how);
+	uint64_t q1 = anvgpu_getparam(c2, ANVGPU_PARAM_QUARANTINED), low = q1;
+	CHECK(q1 >= q0 + BLOB, "%s: its range held back (%llu -> %llu bytes)", how, q0, q1);
+	hammerAt = (volatile uint32_t *)r;
+	hammerOn = 1;
+	pthread_t t[6];
+	for (int i = 0; i < 6; i++) pthread_create(&t[i], NULL, hammer, (void *)(intptr_t)i);
+	// the kernel looks at held-back ranges when a blob is mapped, at most every 100 ms: about 80 looks in 8 s
+	for (int i = 0; i < 80; i++) {
+		usleep(100000);
+		uint32_t h2;
+		volatile uint32_t *m2;
+		if (!hostBlob(c2, BLOB, &h2, &m2)) anvgpu_resource_destroy(c2, h2);
+		uint64_t q = anvgpu_getparam(c2, ANVGPU_PARAM_QUARANTINED);
+		if (q < low) low = q;
+	}
+	hammerOn = 0;
+	for (int i = 0; i < 6; i++) pthread_join(t[i], NULL);
+	printf("     %s: %llu rounds of paging work; held back %llu bytes before, %llu at the lowest\n", how,
+	       (unsigned long long)hammerRounds, (unsigned long long)q1, (unsigned long long)low);
+	hammerRounds = 0;
+	CHECK(low + q0 >= q1, "%s: the range stayed held back while it was mapped", how);
+	CHECK(clean((volatile uint32_t *)r, how), "%s: the kept pages never show another client's blob", how);
+	mach_vm_deallocate(mach_task_self(), r, BLOB);
+	IOServiceClose(c2);
+	IOServiceClose(c);
+}
+
 // what was held back comes back once nothing maps it: every case above let go of its pages at its end
 static void reclaimCase(void)
 {
@@ -284,6 +372,9 @@ int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	const char *only = argc > 1 ? argv[1] : NULL;
+	// first, so what earlier cases held back (and may get back meanwhile) does not blur its count
+	if (!only || !strcmp(only, "hammer")) hammerCase(0);
+	if (!only || !strcmp(only, "again")) hammerCase(1);
 	if (!only || !strcmp(only, "remap")) remapCase(0);
 	if (!only || !strcmp(only, "unmap")) remapCase(1);
 	if (!only || !strcmp(only, "entry")) entryCase();

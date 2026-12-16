@@ -92,10 +92,18 @@ index cfb921d..7434b51 100644
      * In this case, we have to create an extra timeline semaphore
      * to be able to synchronize with the WSI present semaphore being unsignalled.
 diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
-index f476fb7..b66e817 100644
+index f476fb7..e6b6646 100644
 --- a/src/vulkan/wsi/wsi_common_metal.c
 +++ b/src/vulkan/wsi/wsi_common_metal.c
-@@ -389,6 +389,8 @@ struct wsi_metal_swapchain {
+@@ -9,6 +9,7 @@
+ #include "vk_util.h"
+ 
+ #include "util/cnd_monotonic.h"
++#include "util/os_time.h"
+ #include "util/timespec.h"
+ #include "util/u_vector.h"
+ 
+@@ -389,6 +390,8 @@ struct wsi_metal_swapchain {
     /* no Metal device: frames go out as IOSurfaces (wsi_metal_layer_ios_mode) */
     struct wsi_metal_layer_ios *ios;
     bool ios_fifo;
@@ -104,7 +112,7 @@ index f476fb7..b66e817 100644
  
     struct wsi_metal_image images[0];
  };
-@@ -623,7 +625,30 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+@@ -623,7 +626,30 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
  
     /* IOSurface presents copy the frame out before they return: every image is free again by then */
     if (chain->ios) {
@@ -136,7 +144,7 @@ index f476fb7..b66e817 100644
        return VK_SUCCESS;
     }
  
-@@ -734,10 +759,23 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+@@ -734,10 +760,24 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
  
     if (chain->ios) {
        /* (a software device's chain already waited for the blit to the CPU buffer) */
@@ -152,6 +160,7 @@ index f476fb7..b66e817 100644
 +      /* a full-screen window in front: the buffer goes to the display itself, no compositing (and back to the
 +       * layer as soon as that stops being so, or the driver cannot) */
 +      bool direct = false;
++      const int64_t s0 = os_time_get_nano();
 +      if (wsi->scanout_memory && image->base.blit.memory != VK_NULL_HANDLE &&
 +          wsi_metal_layer_ios_fullscreen(chain->ios))
 +         direct = wsi->scanout_memory(wsi_chain->device, image->base.blit.memory, chain->extent.width,
@@ -160,11 +169,11 @@ index f476fb7..b66e817 100644
 +         wsi->scanout_memory(wsi_chain->device, VK_NULL_HANDLE, 0, 0, 0);
 +      chain->ios_direct = direct;
 +      wsi_metal_layer_ios_present(chain->ios, image_index, image->base.cpu_map, image->base.row_pitches[0],
-+                                  direct);
++                                  direct, (uint64_t)(os_time_get_nano() - s0));
        if (present_id && wsi_chain->present_wait_enabled) {
           wsi_metal_retain_present_info(chain->present_info);
           wsi_metal_present_complete(chain->present_info, present_id);
-@@ -894,6 +932,10 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+@@ -894,6 +934,10 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
     struct wsi_metal_swapchain *chain =
        (struct wsi_metal_swapchain *)wsi_chain;
  
@@ -175,7 +184,7 @@ index f476fb7..b66e817 100644
     for (uint32_t i = 0; i < chain->base.image_count; i++) {
        struct wsi_metal_image *image = &chain->images[i];
        if (image->drawable) {
-@@ -938,7 +980,9 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+@@ -938,7 +982,9 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
  
     assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
  
@@ -186,7 +195,7 @@ index f476fb7..b66e817 100644
     const bool opaque_composition =
        pCreateInfo->compositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     const bool immediate_mode =
-@@ -1042,6 +1086,13 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+@@ -1042,6 +1088,13 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
           result = VK_ERROR_OUT_OF_HOST_MEMORY;
           goto fail_init_images_all;
        }
@@ -201,7 +210,7 @@ index f476fb7..b66e817 100644
        chain->blit_context = wsi_create_metal_layer_blit_context();
     }
 diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
-index 6c6ac65..b5efbe7 100644
+index 6c6ac65..d1a7b84 100644
 --- a/src/vulkan/wsi/wsi_common_metal_layer.h
 +++ b/src/vulkan/wsi/wsi_common_metal_layer.h
 @@ -72,6 +72,10 @@ wsi_metal_layer_remove_queue_resident(const CAMetalLayer *metal_layer,
@@ -243,17 +252,17 @@ index 6c6ac65..b5efbe7 100644
 +wsi_metal_layer_ios_pace(struct wsi_metal_layer_ios *ios, bool fifo);
 +
 +/* image `index` becomes the layer's contents (its own surface, or a copy into one); direct: it is on the display
-+ * already, nothing to composite */
++ * already, nothing to composite (scanout_ns: what putting it there took, for the statistics) */
  void
 -wsi_metal_layer_ios_present(struct wsi_metal_layer_ios *ios, const void *buffer, uint32_t row_pitch,
 -                            bool fifo);
 +wsi_metal_layer_ios_present(struct wsi_metal_layer_ios *ios, uint32_t index, const void *buffer,
-+                            uint32_t row_pitch, bool direct);
++                            uint32_t row_pitch, bool direct, uint64_t scanout_ns);
  
  const CAMetalLayer *
  wsi_metal_layer_from_view(const void *view);
 diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
-index 3c3e9e7..920d20c 100644
+index 3c3e9e7..64410fc 100644
 --- a/src/vulkan/wsi/wsi_common_metal_layer.m
 +++ b/src/vulkan/wsi/wsi_common_metal_layer.m
 @@ -25,6 +25,14 @@
@@ -293,7 +302,7 @@ index 3c3e9e7..920d20c 100644
  
  struct wsi_metal_layer_ios {
     CAMetalLayer *layer;
-@@ -447,6 +463,14 @@ struct wsi_metal_layer_ios {
+@@ -447,6 +463,15 @@ struct wsi_metal_layer_ios {
     uint32_t width, height;
     uint64_t period_ns, last_ns;
  
@@ -303,21 +312,22 @@ index 3c3e9e7..920d20c 100644
 +
 +   /* direct scanout: whether the layer is full screen and in front, as last seen on the main thread */
 +   _Atomic bool fullscreen, checking;
++   uint64_t checked_ns;             /* when the full-screen check was last asked for */
 +   bool was_direct;
 +
     /* FIFO: one present per display refresh, counted by a display link. Sleeping to the next refresh is not an
      * option here: in the macOS guests this was written for, a sleep of 16 ms lasts about 80. */
     CVDisplayLinkRef link;
-@@ -456,7 +480,7 @@ struct wsi_metal_layer_ios {
+@@ -456,7 +481,7 @@ struct wsi_metal_layer_ios {
  
     /* MESA_WSI_METAL_IOSURFACE_STATS=1: time spent per stage, printed every 300 presents */
     bool stats;
 -   uint64_t n, copy_ns, wait_ns, commit_ns;
-+   uint64_t n, copy_ns, wait_ns, commit_ns, direct_n, zero_n;
++   uint64_t n, copy_ns, wait_ns, commit_ns, direct_n, zero_n, scan_ns;
  };
  
  static CVReturn
-@@ -507,6 +531,8 @@ wsi_metal_layer_ios_create(const CAMetalLayer *metal_layer, uint32_t width, uint
+@@ -507,6 +532,8 @@ wsi_metal_layer_ios_create(const CAMetalLayer *metal_layer, uint32_t width, uint
           hz = 60;
        ios->period_ns = (uint64_t)(1e9 / hz);
        ios->stats = getenv("MESA_WSI_METAL_IOSURFACE_STATS") != NULL;
@@ -326,7 +336,7 @@ index 3c3e9e7..920d20c 100644
        pthread_mutex_init(&ios->mutex, NULL);
        pthread_cond_init(&ios->cond, NULL);
        if (CVDisplayLinkCreateWithActiveCGDisplays(&ios->link) == kCVReturnSuccess) {
-@@ -555,42 +581,131 @@ wsi_metal_layer_ios_destroy(struct wsi_metal_layer_ios *ios)
+@@ -555,42 +582,136 @@ wsi_metal_layer_ios_destroy(struct wsi_metal_layer_ios *ios)
        if (ios->surfaces[i])
           CFRelease(ios->surfaces[i]);
     }
@@ -466,6 +476,11 @@ index 3c3e9e7..920d20c 100644
 +      on = getenv("MESA_WSI_METAL_SCANOUT") && atoi(getenv("MESA_WSI_METAL_SCANOUT"));
 +   if (!on)
 +      return false;
++   /* AppKit is asked at most every 100 ms, not every frame: going full screen or leaving it shows within that */
++   const uint64_t now = ios_now_ns();
++   if (now - ios->checked_ns < 100000000ull)
++      return ios->fullscreen;
++   ios->checked_ns = now;
 +   if ([NSThread isMainThread]) {
 +      ios_check_fullscreen(ios);
 +   } else if (!ios->checking) {
@@ -484,7 +499,7 @@ index 3c3e9e7..920d20c 100644
     if (fifo && ios->link) {
        /* the next refresh after the last present (a display that stops refreshing costs 100 ms, not a hang) */
        pthread_mutex_lock(&ios->mutex);
-@@ -615,22 +730,67 @@ wsi_metal_layer_ios_present(struct wsi_metal_layer_ios *ios, const void *buffer,
+@@ -615,22 +736,68 @@ wsi_metal_layer_ios_present(struct wsi_metal_layer_ios *ios, const void *buffer,
        }
        ios->last_ns = now;
     }
@@ -496,7 +511,7 @@ index 3c3e9e7..920d20c 100644
 + * already; the layer is left alone. */
 +void
 +wsi_metal_layer_ios_present(struct wsi_metal_layer_ios *ios, uint32_t index, const void *buffer,
-+                            uint32_t row_pitch, bool direct)
++                            uint32_t row_pitch, bool direct, uint64_t scanout_ns)
 +{
 +   const uint64_t t0 = ios_now_ns();
 +   IOSurfaceRef surface = index < WSI_IOS_MAX_IMAGES ? ios->wrapped[index] : NULL;
@@ -550,16 +565,17 @@ index 3c3e9e7..920d20c 100644
 -         ios->wait_ns += t2 - t1;
 -         ios->commit_ns += ios_now_ns() - t2;
 +         ios->commit_ns += ios_now_ns() - t1;
++         ios->scan_ns += scanout_ns;
           if (++ios->n == 300) {
 -            fprintf(stderr, "wsi iosurface %ux%u: copy %.3f ms, vsync wait %.3f ms, commit %.3f ms per present\n",
 -                    ios->width, ios->height, ios->copy_ns / 300e6, ios->wait_ns / 300e6, ios->commit_ns / 300e6);
 -            ios->n = ios->copy_ns = ios->wait_ns = ios->commit_ns = 0;
 +            fprintf(stderr, "wsi iosurface %ux%u: %llu direct, %llu zero-copy, %llu copied; copy %.3f ms, vsync wait "
-+                    "%.3f ms, commit %.3f ms per present\n", ios->width, ios->height,
++                    "%.3f ms, commit %.3f ms, scanout %.3f ms per present\n", ios->width, ios->height,
 +                    (unsigned long long)ios->direct_n, (unsigned long long)ios->zero_n,
 +                    (unsigned long long)(300 - ios->direct_n - ios->zero_n), ios->copy_ns / 300e6,
-+                    ios->wait_ns / 300e6, ios->commit_ns / 300e6);
-+            ios->n = ios->copy_ns = ios->wait_ns = ios->commit_ns = ios->direct_n = ios->zero_n = 0;
++                    ios->wait_ns / 300e6, ios->commit_ns / 300e6, ios->scan_ns / 300e6);
++            ios->n = ios->copy_ns = ios->wait_ns = ios->commit_ns = ios->direct_n = ios->zero_n = ios->scan_ns = 0;
           }
        }
     }

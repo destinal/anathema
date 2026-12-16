@@ -84,6 +84,8 @@ struct VHead {
 	bool fullNext;                   // the next refresh sends the whole frame (after a mode change)
 	VScanout shown;                  // direct scanout: a client's blob on the scanout instead (res 0: none)
 	uint64_t shownAt;                // when it was last flushed (mach_absolute_time)
+	VScanout taken[16];              // what the device accepted for this output since the last mode change or release
+	uint32_t takenNext;
 };
 
 static uint8_t c8(VGPU *g, int o) { return *(volatile uint8_t *)(g->common + o); }
@@ -732,6 +734,7 @@ static bool setMode(FBHW *h, uint32_t idx, bool clear)
 	IOLockLock(v->modeLock);
 	bool ok = false;
 	v->shown.res = 0;                                        // a client's direct scanout ends with a mode change
+	bzero(v->taken, sizeof v->taken);
 	if (clear) bzero(v->fbva, (size_t)bytes);
 	if (v->blobRes) {
 		ReqScanoutBlob s = {};
@@ -853,6 +856,7 @@ static bool refreshHead(VGPU *g, VHead *v)
 		FB_LOG("virtio: output %u: direct scanout of resource %u idle while the desktop changed: back to the "
 		       "framebuffer", v->index, v->shown.res);
 		v->shown.res = 0;
+		bzero(v->taken, sizeof v->taken);
 		ok = ownScanout(g, v);
 		y0 = 0;
 		y1 = mh;
@@ -888,9 +892,21 @@ IOReturn vgScanoutShow(VGPU *g, uint32_t index, const VScanout &s)
 		ReqScanoutBlob b = {};
 		b.h = vgHdr(SET_SCANOUT_BLOB); b.r.w = s.width; b.r.h = s.height; b.scanout = index; b.id = s.res;
 		b.width = s.width; b.height = s.height; b.format = s.format; b.strides[0] = s.stride; b.offsets[0] = s.offset;
+		// A swapchain turns over a few buffers, so the scanout changes every frame, and waiting for the device's
+		// answer each time held the client for a round trip to the host per frame. A setting the device has taken
+		// before for this output (same resource, size, format and layout, no mode change or release since) is only
+		// queued, like the flush after it; the first use of each is still waited for, so a refusal is still seen.
+		bool known = false;
+		// (16: as many buffers as a swapchain may turn over; with fewer slots than buffers every one would miss)
+		for (uint32_t i = 0; i < 16 && !known; i++) known = !memcmp(&v->taken[i], &s, sizeof s);
 		uint32_t got = 0;
-		if (vgCommand(g, &b, sizeof b, sizeof(Hdr), OK_NODATA, "set scanout blob (client)", nullptr, nullptr, 0, &got)) {
+		if (known) {
+			if (submit(g, &b, sizeof b)) v->shown = s;
+			else rc = kIOReturnNotResponding;
+		} else if (vgCommand(g, &b, sizeof b, sizeof(Hdr), OK_NODATA, "set scanout blob (client)", nullptr, nullptr, 0,
+		                     &got)) {
 			v->shown = s;
+			v->taken[v->takenNext++ % 16] = s;
 		} else {
 			// refused: the output keeps (or gets back) its own resource
 			if (v->shown.res) ownScanout(g, v);
@@ -916,6 +932,7 @@ void vgScanoutRelease(VGPU *g, uint32_t index, uint32_t res)
 	IOLockLock(v->modeLock);
 	if (v->shown.res && v->shown.res == res) {
 		v->shown.res = 0;
+		bzero(v->taken, sizeof v->taken);
 		if (!g->asleep) ownScanout(g, v);
 		v->fullNext = true;
 	}
