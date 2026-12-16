@@ -452,8 +452,11 @@ void Translator::emitBuiltins()
 			if (as == 3) {
 				auto it = tgArgOff.find(slot);
 				v = it->second;
-			} else
+			} else {
 				v = argsU64(ANA_ARGS_OFF_ADDR + 8 * slot);
+				if (opt.boundsChecks)
+					slotBaseLen[slot] = {v, b.op(spv::OpUConvert, tU64, {argsU32(ANA_ARGS_OFF_LEN + 4 * slot)})};
+			}
 		} else if (r.role == "air.thread_position_in_grid")
 			v = fitBuiltin(gpos, t);
 		else if (r.role == "air.thread_position_in_threadgroup")

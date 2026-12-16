@@ -137,6 +137,14 @@ public:
 	uint32_t privBytes = 0, privWords = 0;
 	Id privVar = 0;
 	std::map<const llvm::AllocaInst *, uint32_t> allocaOff;
+	// bounds checks (03 §3.8): accesses whose pointer provably derives from buffer argument `slot` are checked
+	// against [base, base + len) and redirected to the argument block's zeros/sink when outside
+	std::map<uint32_t, std::pair<Id, Id>> slotBaseLen; // slot -> (u64 base, u64 length)
+	std::map<const llvm::Value *, int> slotCache;
+	int slotOf(const llvm::Value *ptr);
+	int curSlot = -1; // provenance of the access being emitted (-1: unchecked)
+	Id checked(Id addr, uint64_t size, bool isStore);
+	Id inRange(Id addr, uint64_t size);
 };
 
 template <class Fn> void Translator::guarded(Fn body)

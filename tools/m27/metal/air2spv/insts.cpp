@@ -8,6 +8,7 @@
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Operator.h>
 #include <cmath>
+#include "abi.h"
 
 using namespace llvm;
 
@@ -161,6 +162,75 @@ void Translator::storeWords(Type *t, unsigned as, Id off, Id v)
 		throw Unsupported("memory access of " + typeName(t));
 }
 
+// the bound buffer argument a pointer comes from, through GEPs, casts, selects and phis that all agree
+int Translator::slotOf(const Value *p)
+{
+	auto it = slotCache.find(p);
+	if (it != slotCache.end())
+		return it->second;
+	slotCache[p] = -2; // in progress (phi cycles)
+	int r = -1;
+	if (auto *a = dyn_cast<Argument>(p)) {
+		const ArgRole &role = roles[a->getArgNo()];
+		if ((role.role == "air.buffer" || role.role == "air.indirect_buffer") && role.has("air.location_index")) {
+			auto *c = dyn_cast<ConstantAsMetadata>(role.keys.at("air.location_index")[0]);
+			uint32_t slot = c ? (uint32_t)cast<ConstantInt>(c->getValue())->getZExtValue() : ~0u;
+			if (slotBaseLen.count(slot))
+				r = (int)slot;
+		}
+	} else if (auto *g = dyn_cast<GEPOperator>(p))
+		r = slotOf(g->getPointerOperand());
+	else if (auto *c = dyn_cast<CastInst>(p)) {
+		if (c->getOpcode() == Instruction::BitCast || c->getOpcode() == Instruction::AddrSpaceCast)
+			r = slotOf(c->getOperand(0));
+	} else if (auto *ce = dyn_cast<ConstantExpr>(p)) {
+		if (ce->getOpcode() == Instruction::BitCast || ce->getOpcode() == Instruction::AddrSpaceCast)
+			r = slotOf(ce->getOperand(0));
+	} else if (auto *sl = dyn_cast<SelectInst>(p)) {
+		int x = slotOf(sl->getTrueValue()), y = slotOf(sl->getFalseValue());
+		r = x == y || y == -2 ? x : x == -2 ? y : -1;
+	} else if (auto *phi = dyn_cast<PHINode>(p)) {
+		r = -2;
+		for (Value *in : phi->incoming_values()) {
+			int x = slotOf(in);
+			if (x == -2) continue;
+			if (r == -2) r = x;
+			else if (r != x) { r = -1; break; }
+		}
+		if (r == -2) r = -1;
+	}
+	slotCache[p] = r;
+	return r;
+}
+
+// whether `size` bytes at addr lie inside the buffer the access comes from (0: unchecked). Wrap-free:
+// len >= size && off <= len - size (03 §3.8)
+Id Translator::inRange(Id addr, uint64_t size)
+{
+	if (curSlot < 0 || !slotBaseLen.count((uint32_t)curSlot))
+		return 0;
+	auto bl = slotBaseLen.at((uint32_t)curSlot);
+	Id off = b.op(spv::OpISub, tU64, {addr, bl.first});
+	Id fits = b.op(spv::OpUGreaterThanEqual, tBool, {bl.second, b.cU64(size)});
+	Id inside = b.op(spv::OpULessThanEqual, tBool, {off, b.op(spv::OpISub, tU64, {bl.second, b.cU64(size)})});
+	return b.op(spv::OpLogicalAnd, tBool, {fits, inside});
+}
+
+// atomics: an address that is safe to access `size` bytes at: itself when inside its buffer, else the argument
+// block's zero (loads) or sink (stores) area
+Id Translator::checked(Id addr, uint64_t size, bool isStore)
+{
+	if (curSlot < 0 || !slotBaseLen.count((uint32_t)curSlot) || size > 64)
+		return addr;
+	auto bl = slotBaseLen.at((uint32_t)curSlot);
+	Id off = b.op(spv::OpISub, tU64, {addr, bl.first});
+	Id fits = b.op(spv::OpUGreaterThanEqual, tBool, {bl.second, b.cU64(size)});
+	Id inside = b.op(spv::OpULessThanEqual, tBool, {off, b.op(spv::OpISub, tU64, {bl.second, b.cU64(size)})});
+	Id ok = b.op(spv::OpLogicalAnd, tBool, {fits, inside});
+	Id safe = b.op(spv::OpIAdd, tU64, {argsAddr, b.cU64(isStore ? ANA_ARGS_OFF_SINK : ANA_ARGS_OFF_ZEROS)});
+	return b.op(spv::OpSelect, tU64, {ok, addr, safe});
+}
+
 // device/constant memory: typed PhysicalStorageBuffer access at the address; aggregates are split
 Id Translator::load(Type *t, unsigned as, Id addr, uint64_t align)
 {
@@ -194,8 +264,25 @@ Id Translator::load(Type *t, unsigned as, Id addr, uint64_t align)
 	if (es == 8) b.capability(spv::CapabilityStorageBuffer8BitAccess);
 	if (es == 16) b.capability(spv::CapabilityStorageBuffer16BitAccess);
 	Id ty = mapType(t);
-	Id p = b.op(spv::OpConvertUToPtr, b.tPtr(spv::StorageClassPhysicalStorageBuffer, ty), {addr});
-	return b.op(spv::OpLoad, ty, {p, spv::MemoryAccessAlignedMask, (uint32_t)std::max<uint64_t>(1, align)});
+	Id ok = inRange(addr, DL.getTypeStoreSize(t));
+	auto doLoad = [&] {
+		Id p = b.op(spv::OpConvertUToPtr, b.tPtr(spv::StorageClassPhysicalStorageBuffer, ty), {addr});
+		return b.op(spv::OpLoad, ty, {p, spv::MemoryAccessAlignedMask, (uint32_t)std::max<uint64_t>(1, align)});
+	};
+	if (!ok)
+		return doLoad();
+	// a branch, not a select on the address: a selected address kept lavapipe from vectorizing the access (9x
+	// slower vector add); out of range reads 0
+	Id doIt = b.newId(), after = b.newId(), before = curLabel;
+	b.opNoResult(spv::OpSelectionMerge, {after, spv::SelectionControlMaskNone});
+	b.opNoResult(spv::OpBranchConditional, {ok, doIt, after});
+	b.label(doIt);
+	curLabel = doIt;
+	Id v = doLoad();
+	b.opNoResult(spv::OpBranch, {after});
+	b.label(after);
+	curLabel = after;
+	return b.op(spv::OpPhi, ty, {v, doIt, b.cNull(ty), before});
 }
 
 void Translator::store(Type *t, unsigned as, Id addr, Id v, uint64_t align)
@@ -238,8 +325,23 @@ void Translator::store(Type *t, unsigned as, Id addr, Id v, uint64_t align)
 	if (es == 8) b.capability(spv::CapabilityStorageBuffer8BitAccess);
 	if (es == 16) b.capability(spv::CapabilityStorageBuffer16BitAccess);
 	Id ty = mapType(t);
+	Id ok = inRange(addr, DL.getTypeStoreSize(t));
+	Id doIt = 0, after = 0;
+	if (ok) { // out of range: dropped
+		doIt = b.newId();
+		after = b.newId();
+		b.opNoResult(spv::OpSelectionMerge, {after, spv::SelectionControlMaskNone});
+		b.opNoResult(spv::OpBranchConditional, {ok, doIt, after});
+		b.label(doIt);
+		curLabel = doIt;
+	}
 	Id p = b.op(spv::OpConvertUToPtr, b.tPtr(spv::StorageClassPhysicalStorageBuffer, ty), {addr});
 	b.opNoResult(spv::OpStore, {p, v, spv::MemoryAccessAlignedMask, (uint32_t)std::max<uint64_t>(1, align)});
+	if (ok) {
+		b.opNoResult(spv::OpBranch, {after});
+		b.label(after);
+		curLabel = after;
+	}
 }
 
 // ---- address arithmetic ------------------------------------------------------------------------------------
@@ -631,7 +733,10 @@ Id Translator::instruction(Instruction *in)
 			throw Unsupported("LLVM atomic load (use air.atomic)");
 		unsigned as = l->getPointerAddressSpace();
 		Id addr = value(l->getPointerOperand());
-		return load(t, as, addr, l->getAlign().value());
+		curSlot = wide(as) ? slotOf(l->getPointerOperand()) : -1;
+		Id r = load(t, as, addr, l->getAlign().value());
+		curSlot = -1;
+		return r;
 	}
 	case Instruction::Store: {
 		auto *s = llvm::cast<StoreInst>(in);
@@ -641,6 +746,8 @@ Id Translator::instruction(Instruction *in)
 		Id addr = value(s->getPointerOperand()), v = value(s->getValueOperand());
 		Type *vt = s->getValueOperand()->getType();
 		uint64_t al = s->getAlign().value();
+		int slot = wide(as) ? slotOf(s->getPointerOperand()) : -1;
+		struct SlotScope { int &c; SlotScope(int &x, int v) : c(x) { c = v; } ~SlotScope() { c = -1; } } scope(curSlot, slot);
 		if (as == 0) // thread memory is private: no grid guard needed
 			store(vt, as, addr, v, al);
 		else

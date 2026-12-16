@@ -116,13 +116,19 @@ Id Translator::call(CallInst *ci)
 			};
 			// memmove of overlapping ranges: load everything first
 			std::vector<Id> loaded;
-			if (src)
+			if (src) {
+				curSlot = wide(sas) ? slotOf(ci->getArgOperand(1)) : -1;
 				for (uint64_t o = 0; o < nbytes; o += step)
 					loaded.push_back(load(ut, sas, off(src, sas, o), MinAlign(sal, o)));
+				curSlot = -1;
+			}
+			int dslot = wide(das) ? slotOf(ci->getArgOperand(0)) : -1;
 			auto doStores = [&] {
 				size_t k = 0;
+				curSlot = dslot;
 				for (uint64_t o = 0; o < nbytes; o += step)
 					store(ut, das, off(dst, das, o), src ? loaded[k++] : fill, MinAlign(dal, o));
+				curSlot = -1;
 			};
 			if (das == 0) doStores(); else guarded(doStores);
 			return 0;

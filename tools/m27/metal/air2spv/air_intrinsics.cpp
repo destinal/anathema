@@ -150,7 +150,10 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 			ptr = wordPtr(3, b.op(spv::OpShiftRightLogical, tU32, {arg(0), b.cU32(2)}));
 			if (isFloat) throw Unsupported("float atomics on threadgroup memory");
 		} else if (wide(as)) {
-			ptr = b.op(spv::OpConvertUToPtr, b.tPtr(spv::StorageClassPhysicalStorageBuffer, st), {arg(0)});
+			curSlot = slotOf(pv);
+			Id a = checked(arg(0), w / 8, aop != "load");
+			curSlot = -1;
+			ptr = b.op(spv::OpConvertUToPtr, b.tPtr(spv::StorageClassPhysicalStorageBuffer, st), {a});
 		} else
 			throw Unsupported("atomic on thread memory");
 		Id scope = b.cU32(local ? spv::ScopeWorkgroup : spv::ScopeQueueFamily);

@@ -43,6 +43,7 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
 		else if (!strcmp(argv[i], "-i") && i + 1 < argc) info = argv[++i];
 		else if (!strcmp(argv[i], "--subgroup") && i + 1 < argc) opt.subgroupSize = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--no-bounds")) opt.boundsChecks = false;
 	}
 	std::vector<uint32_t> spv;
 	air2spv::KernelInfo ki;

@@ -30,6 +30,8 @@ struct ana_args {
 	uint32_t pad1;
 	uint64_t const_addr;   // device address of the pipeline's program-scope constant data (0 if none)
 	uint64_t pad2;
+	uint8_t zeros[64];     // out-of-range loads through bound buffers read here (always zero)
+	uint8_t sink[64];      // out-of-range stores through bound buffers land here (never read)
 };
 #define ANA_ARGS_NONUNIFORM 1u // dispatchThreads: out-of-grid invocations must do nothing observable
 #define ANA_ARGS_GRID_FROM_COUNT 2u // indirect dispatch: grid = tg_count * tg_size (tg_count copied from the indirect buffer)
@@ -42,7 +44,9 @@ struct ana_args {
 #define ANA_ARGS_OFF_FLAGS 412
 #define ANA_ARGS_OFF_TGBASE 416
 #define ANA_ARGS_OFF_CONST 432
-#define ANA_ARGS_SIZE 448
+#define ANA_ARGS_OFF_ZEROS 448
+#define ANA_ARGS_OFF_SINK 512
+#define ANA_ARGS_SIZE 576
 
 // specialization constant ids
 #define ANA_SPEC_TG_X 0
@@ -61,4 +65,5 @@ static_assert(__builtin_offsetof(ana_args, tg_count) == ANA_ARGS_OFF_TGCOUNT, "a
 static_assert(__builtin_offsetof(ana_args, flags) == ANA_ARGS_OFF_FLAGS, "ana_args layout");
 static_assert(__builtin_offsetof(ana_args, tg_base) == ANA_ARGS_OFF_TGBASE, "ana_args layout");
 static_assert(__builtin_offsetof(ana_args, const_addr) == ANA_ARGS_OFF_CONST, "ana_args layout");
+static_assert(__builtin_offsetof(ana_args, zeros) == ANA_ARGS_OFF_ZEROS, "ana_args layout");
 #endif

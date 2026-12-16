@@ -292,3 +292,8 @@ def mixed(x):
 lin = rng.integers(-5, 70, 256).astype(np.int32)
 case("ctl_loops_mixed", "control.metal", "loops_mixed", ("threads", 256, 1, 1), (64, 1, 1),
      [inp(0, lin), out(1, np.array([mixed(int(v)) for v in lin], np.int32), "i32")])
+
+# ---- 03-T1-30 out of range through a bound buffer: reads 0, the write lands nowhere ----
+case("t1_30_oob", "pointers.metal", "oob_bound", ("threads", 1, 1, 1), (1, 1, 1),
+     [inout(0, np.array([1, 2, 3, 4], np.uint32), np.array([1, 2, 3, 4], np.uint32), "u32"),
+      inout(1, np.array([0xdeadbeef], np.uint32), np.array([0], np.uint32), "u32")])
