@@ -43,7 +43,7 @@ public:
 	VkPhysicalDeviceMemoryProperties memProps{};
 	VkPhysicalDeviceSubgroupProperties subgroup{};
 	uint32_t minSubgroup = 0, maxSubgroup = 0;
-	bool float16 = false, int8 = false, int16 = false, storage8 = false, storage16 = false;
+	bool float64 = false, float16 = false, int8 = false, int16 = false, storage8 = false, storage16 = false;
 	bool zeroInitWorkgroup = false, subgroupSizeControl = false, fullSubgroups = false;
 	uint64_t maxBuffer = 0, heapBytes = 0;
 	VkPipelineLayout layout = VK_NULL_HANDLE; // one push constant of 8 bytes, no descriptor sets (air2spv/abi.h)

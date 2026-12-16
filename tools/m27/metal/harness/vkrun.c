@@ -156,6 +156,7 @@ int main(int argc, char **argv)
 	VkPhysicalDeviceFeatures2 e2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &e11};
 	e2.features.shaderInt64 = 1;
 	e2.features.shaderInt16 = f2.features.shaderInt16;
+	e2.features.shaderFloat64 = f2.features.shaderFloat64;
 	float prio = 1;
 	VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
 	uint32_t qfn = 8;

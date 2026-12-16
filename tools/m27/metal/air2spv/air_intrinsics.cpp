@@ -376,6 +376,18 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 		return sel(ok, c, r);
 	}
 	if (op == "sqrt") return glsl(Sqrt, {x()});
+	if (op == "rsqrt" && own && opt.float64) {
+		// correctly rounded (Table 8.1; drivers' inversesqrt is 1 ULP off): 1 / sqrt in double, then one rounding
+		// (MSL has no double: the type is made here, not from the module)
+		Id D = b.tFloat(64), one = b.cFloatBits(D, 0x3ff0000000000000ull);
+		if (auto *vt = dyn_cast<FixedVectorType>(ft)) {
+			D = b.tVec(D, vt->getNumElements());
+			one = b.cComposite(D, std::vector<Id>(vt->getNumElements(), one));
+		}
+		Id xd = b.op(spv::OpFConvert, D, {x()});
+		Id r = fop(spv::OpFDiv, D, {one, b.op(spv::OpExtInst, D, {b.glsl450(), 31 /* Sqrt */, xd})});
+		return b.op(spv::OpFConvert, ty(), {r});
+	}
 	if (op == "rsqrt") return glsl(InverseSqrt, {x()});
 	if (op == "floor") return glsl(Floor, {x()});
 	if (op == "ceil") return glsl(Ceil, {x()});

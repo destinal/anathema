@@ -173,6 +173,7 @@ bool AnaVk::init(std::string &why)
 	e11.storageBuffer16BitAccess = storage16 = f11.storageBuffer16BitAccess;
 	e11.uniformAndStorageBuffer16BitAccess = f11.uniformAndStorageBuffer16BitAccess;
 	VkPhysicalDeviceFeatures2 e2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &e11};
+	e2.features.shaderFloat64 = float64 = f2.features.shaderFloat64;
 	e2.features.shaderInt64 = 1;
 	e2.features.shaderInt16 = int16 = f2.features.shaderInt16;
 

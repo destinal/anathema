@@ -39,11 +39,13 @@ int main(int argc, char **argv)
 	}
 	std::string kernel = argv[2], out, info;
 	air2spv::Options opt;
+	opt.float64 = true; // the host test devices have shaderFloat64; --no-float64 for those without
 	for (int i = 3; i < argc; i++) {
 		if (!strcmp(argv[i], "-o") && i + 1 < argc) out = argv[++i];
 		else if (!strcmp(argv[i], "-i") && i + 1 < argc) info = argv[++i];
 		else if (!strcmp(argv[i], "--subgroup") && i + 1 < argc) opt.subgroupSize = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--no-bounds")) opt.boundsChecks = false;
+		else if (!strcmp(argv[i], "--no-float64")) opt.float64 = false;
 	}
 	std::vector<uint32_t> spv;
 	air2spv::KernelInfo ki;

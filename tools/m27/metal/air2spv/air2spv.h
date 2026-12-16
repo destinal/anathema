@@ -39,6 +39,7 @@ struct KernelInfo {
 struct Options {
 	uint32_t subgroupSize = 32;        // the Vulkan device's subgroup size (SIMD-groups are always 32 wide)
 	bool float16 = true, int8 = true, int16 = true; // shaderFloat16, shaderInt8, shaderInt16
+	bool float64 = false; // shaderFloat64: correctly rounded rsqrt (MSL Table 8.1) through double precision
 	bool storage8 = true, storage16 = true;         // 8/16-bit storage access (PhysicalStorageBuffer)
 	bool boundsChecks = true;          // range-check accesses through bound buffer arguments (spec 03 §3.8)
 	bool validate = false;             // the CLI runs spirv-val itself; the runtime may set this

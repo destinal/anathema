@@ -54,6 +54,7 @@ static std::vector<uint8_t> bytesOf(id bc)
 	opt.subgroupSize = vk->subgroup.subgroupSize;
 	opt.float16 = vk->float16;
 	opt.int8 = vk->int8;
+	opt.float64 = vk->float64;
 	opt.int16 = vk->int16;
 	opt.storage8 = vk->storage8;
 	opt.storage16 = vk->storage16;
