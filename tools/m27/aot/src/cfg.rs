@@ -922,7 +922,7 @@ impl Program {
                     passed.insert(a);
                     match known.get(&a) {
                         Some(ts) => todo.extend(ts),
-                        None if self.table_dispatch(a) => {}
+                        None if self.table_dispatch(a) || self.tail_call(a) => {}
                         None => return self.insns.range(s..e).map(|(&a, _)| a).collect(),
                     }
                 }
@@ -932,6 +932,28 @@ impl Program {
             }
         }
         seen
+    }
+
+    /// True if the `br` at `a` leaves the function: a tail call, after the epilogue put the caller's return address back
+    /// in x30 (`ldp x29, x30, [sp], #16; br x6`, glide's toml on_scalar calling its callback). A computed goto inside the
+    /// function does not restore x30 first. Only the straight-line code just before the `br` is looked at.
+    fn tail_call(&self, a: u64) -> bool {
+        for (_, (_, i)) in self.insns.range(a.saturating_sub(32)..a).rev() {
+            match *i {
+                Insn::Ldp { rt, rt2, rn: SP, .. } if rt == 30 || rt2 == 30 => return true,
+                Insn::Ld { rt: 30, rn: SP, .. } => return true,
+                Insn::B { .. } | Insn::Br { .. } | Insn::Ret { .. } | Insn::Eret | Insn::Bl { .. } | Insn::Blr { .. } => return false,
+                Insn::Bcond { .. } | Insn::Cbz { .. } | Insn::Tbz { .. } => return false,
+                _ => {
+                    let mut w = vec![];
+                    writes(i, &mut w);
+                    if w.contains(&30) {
+                        return false;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// True if the `br` at `a` dispatches through a jump table: a register-indexed load of a byte, halfword or word entry
@@ -1715,6 +1737,33 @@ pub(crate) mod tests {
             Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 28, CODE + 44]),
             other => panic!("br x9 not resolved: {:?}", other.is_some()),
         }
+    }
+
+    #[test]
+    fn a_tail_call_through_a_register_leaves_the_function() {
+        // A tail call to a callback (`ldp x29, x30, [sp], #16; br x6`) that the start reaches without passing a load
+        // made before a loop: taken for a jump that may go anywhere in the function, it made the loaded register
+        // unknown at the loop head. glide's toml on_scalar lost a table base that way (a case "is not a known function
+        // start"); GitLight's hyper code loses the TLV thunk it keeps in x21 and calls in the loop (35 calls).
+        //    0: stp x29, x30, [sp, #-16]!  1: mov x29, sp  2: cbz x0, 6  3: mov x0, x2  4: ldp x29, x30, [sp], #16
+        //    5: br x6  6: adrp x21, GOT page  7: ldr x21, [x21, #0x10]  8: blr x21  9: cbnz x0, 8
+        //   10: ldp x29, x30, [sp], #16  11: ret
+        let code = [
+            0xa9bf_7bfd,
+            0x9100_03fd,
+            cbz_x0(4),
+            0xaa02_03e0,
+            0xa8c1_7bfd,
+            0xd61f_00c0,
+            0x9000_0035,
+            0xf940_0ab5,
+            0xd63f_02a0,
+            cbnz_x0(-1),
+            0xa8c1_7bfd,
+            RET,
+        ];
+        let p = Program::build(&image(&code));
+        assert!(matches!(p.resolved.get(&(CODE + 32)), Some(Resolved::Import(0))), "blr x21 not resolved to the import");
     }
 
     const BR_X8: u32 = 0xd61f_0100;
