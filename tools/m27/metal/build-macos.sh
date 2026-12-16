@@ -5,7 +5,8 @@
 #   out/mtltest (the test runner), out/airgen (fixture generator), out/vkrun (the native Vulkan baseline)
 # Inputs (environment):
 #   SDK            macOS SDK (default ~/m27/sdk/MacOSX.sdk, the full one: tools/m27 fetches it)
-#   LLVM_MACOS     LLVM 23 built for x86_64-apple-macos (lavapipe/build-lavapipe.sh; its llvm-config)
+#   LLVM_MACOS     static LLVM 23 for x86_64-apple-macos: the llvm/ folder tools/m27/virtio3d/build-vulkan.sh makes
+#                  (branch agent/virtio-gpu-3d; it has the components below)
 #   SPIRV_HEADERS  SPIRV-Headers include dir; VULKAN_HEADERS Vulkan-Headers include dir
 #   OUT            output folder (default ./out-macos); ONLY=compile stops after compiling (no LLVM needed)
 set -euo pipefail
