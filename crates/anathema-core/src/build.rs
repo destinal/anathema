@@ -14,6 +14,8 @@ pub struct Ctx {
     pub out: PathBuf,
     pub assets: PathBuf,
     pub jobs: usize,
+    /// m27aot's backend (`--aot-backend`, root::BACKENDS)
+    pub aot_backend: String,
 }
 
 struct Steps {
@@ -93,7 +95,11 @@ pub fn run(a: &Args) -> Result<()> {
             Some(j) => j.parse().context("--jobs")?,
             None => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
         },
+        aot_backend: a.opt("aot-backend").unwrap_or(root::BACKENDS[0]).to_string(),
     };
+    if !root::BACKENDS.contains(&ctx.aot_backend.as_str()) {
+        return fail("args", format!("--aot-backend is {}", root::BACKENDS.join(" or ")), "");
+    }
     let aot_mode = a.opt("aot").unwrap_or("all").to_string();
     if !["all", "minimal", "none"].contains(&aot_mode.as_str()) {
         return fail("args", "--aot is all, minimal or none", "");
@@ -139,6 +145,7 @@ pub fn run(a: &Args) -> Result<()> {
         need(ctx.assets.join(executable("m27aot")), "the m27aot recompiler")?;
         need(ctx.assets.join("rt/aot_rt.c.o"), "m27aot's runtime objects, built on macOS (tools/m27/rt-manifest.sh)")?;
         crate::rt::verify(&ctx.assets.join("rt"), a.flag("allow-dev-rt"))?;
+        root::check_backend(&ctx.assets.join(executable("m27aot")), &ctx.aot_backend)?;
     }
     std::fs::create_dir_all(ctx.out.join(".done"))?;
     ev::log_to(&ctx.out.join("build.log"));
@@ -175,7 +182,7 @@ pub fn run(a: &Args) -> Result<()> {
     // AOT_REV: bumped when importcheck's output changes for the same inputs (2: re-signing keeps the identifier and
     // the entitlements; before, every weakened build lost them)
     const AOT_REV: u32 = 2;
-    let aot_params = format!("r{AOT_REV} {aot_mode} {} {} {:?}", fingerprint(&ctx.assets.join(executable("m27aot"))), fingerprint(&ctx.assets.join("rt")), aot_from);
+    let aot_params = format!("r{AOT_REV} {aot_mode} {} {} {} {:?}", ctx.aot_backend, fingerprint(&ctx.assets.join(executable("m27aot"))), fingerprint(&ctx.assets.join("rt")), aot_from);
     steps.run("aot", "Recompiling Apple's arm64 programs for this PC", &aot_params, || root::aot(&ctx, &aot_mode, aot_from.as_deref(), &aot_dir))?;
 
     let tree = ctx.out.join("tree");

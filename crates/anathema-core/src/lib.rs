@@ -28,7 +28,7 @@ const USAGE: &str = "usage: anathema-core <command>
   check
   disks
   fetch --accept-license [--cache DIR]
-  build --cache DIR --out DIR --password-stdin [--assets DIR] [--source PKG|URL] [--aot all|minimal|none] [--aot-from DIR] [--jobs N] [--size BYTES] [--user NAME] [--test-autologin] [--allow-dev-rt]
+  build --cache DIR --out DIR --password-stdin [--assets DIR] [--source PKG|URL] [--aot all|minimal|none] [--aot-backend cranelift|c] [--aot-from DIR] [--jobs N] [--size BYTES] [--user NAME] [--test-autologin] [--allow-dev-rt]
   write-stick --disk ID --confirm ID --out DIR [--allow-fixed]
   report [--out DIR] [--esp MOUNTPOINT] [--zip FILE]
 disk ids come from `disks`; image:PATH writes a stick image file instead of a disk";
@@ -195,6 +195,8 @@ pub struct BuildOptions {
     pub source: Option<String>,
     /// `all`, `minimal` or `none`; `all` when unset.
     pub aot: Option<String>,
+    /// m27aot's backend, `cranelift` (the default) or `c` (the earlier one, every unit through clang).
+    pub aot_backend: Option<String>,
     pub aot_from: Option<PathBuf>,
     pub jobs: Option<usize>,
     pub size: Option<u64>,
@@ -214,6 +216,7 @@ impl BuildOptions {
             assets: None,
             source: None,
             aot: None,
+            aot_backend: None,
             aot_from: None,
             jobs: None,
             size: None,
@@ -239,6 +242,9 @@ pub fn build(o: &BuildOptions) -> Result<()> {
     }
     if let Some(v) = &o.aot {
         a.set("aot", v.clone());
+    }
+    if let Some(v) = &o.aot_backend {
+        a.set("aot-backend", v.clone());
     }
     if let Some(v) = &o.aot_from {
         a.set("aot-from", v.display().to_string());
