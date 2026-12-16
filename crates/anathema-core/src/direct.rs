@@ -8,7 +8,7 @@
 //! owners, modes, flags, contents, hard links and inode order. Times differ only where the host path stamps the
 //! build time (folders, links and files made during the build), and there one build time is used.
 
-use crate::root::{layers, slice_of, Slice, MOUNT_POINTS};
+use crate::root::{layers, require_safari, slice_of, Slice, MOUNT_POINTS, SAFARI};
 use anathema_media::apfs_tree_write::{Data as AData, Ent, Ino, Kind, Tree as ATree};
 use anathema_rootapply::tree::join;
 use anathema_rootapply::{Data, Fixed, MemFs, Meta, Node, Tree};
@@ -128,6 +128,7 @@ pub fn assemble(inputs: &Path, aot_dir: &Path, carry: bool) -> Result<(MemFs, Ha
         }
         base.insert(key, Meta { uid: e.uid, gid: e.gid, mode: e.mode & 0o7777, flags });
     }
+    require_safari(matches!(m.node(&format!("/{SAFARI}")), Some(Node::File(_))))?;
     crate::ev::log(format!("root: {} recompiled, {} dropped, {} thinned, {} copied, {} implied folders", st.recompiled, st.dropped, st.thinned, st.copied, st.implied));
     Ok((m, base, st))
 }
@@ -355,6 +356,11 @@ mod tests {
             l("/etc", "private/etc"),
             l("/tmp", "private/tmp"),
             l("/System/Library/up", "../../usr/bin/plain"),
+            // as on the installer: the cryptex's mount point is a link, and Safari a link into it
+            d("/System/Cryptexes"),
+            l("/System/Cryptexes/App", "../../System/Volumes/Preboot/Cryptexes/App"),
+            d("/System/Library/Templates/Data/Applications"),
+            l("/System/Library/Templates/Data/Applications/Safari.app", "../System/Cryptexes/App/System/Applications/Safari.app"),
         ];
         let mut deep = String::from("/usr/share/deep");
         v.push(d(&deep));
@@ -364,6 +370,21 @@ mod tests {
         }
         v.push(f(&format!("{deep}/far.txt"), b"far away"));
         v
+    }
+
+    fn app_rows() -> Vec<(String, char, u32, u32, u32, Vec<u8>)> {
+        let d = |p: &str| (p.to_string(), 'd', 0o755, 0, 0, vec![]);
+        vec![
+            d("/System"),
+            d("/System/Applications"),
+            d("/System/Applications/Safari.app"),
+            d("/System/Applications/Safari.app/Contents"),
+            d("/System/Applications/Safari.app/Contents/MacOS"),
+            ("/System/Applications/Safari.app/Contents/MacOS/Safari".into(), 'f', 0o755, 0, 0, fat()),
+            d("/usr"),
+            d("/usr/libexec"),
+            ("/usr/libexec/SafariArmOnly".into(), 'f', 0o755, 0, 0, vec![0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0, 0, 1, 0, 0, 0, 0]),
+        ]
     }
 
     fn rosetta_rows() -> Vec<(String, char, u32, u32, u32, Vec<u8>)> {
@@ -451,6 +472,7 @@ mod tests {
     fn inputs(dir: &Path, store: Store) -> (PathBuf, PathBuf) {
         let inp = dir.join("inputs");
         write_part(&inp, "system", &system_rows(), store);
+        write_part(&inp, "cryptex-app", &app_rows(), store);
         write_part(&inp, "cryptex-rosetta", &rosetta_rows(), store);
         let aot = dir.join("aot");
         std::fs::create_dir_all(&aot).unwrap();
@@ -568,6 +590,12 @@ mod tests {
         assert!(b.contains_key("/usr/share/ttk::button.ntcl") && b.contains_key("/usr/share/hash.") && b.contains_key("/usr/share/CON"));
         assert!(b.keys().any(|k| k.len() > 300));
         assert!(b.contains_key("/System/Library/Rosetta") && !b.contains_key("/System/Library/dyld/aot_shared_cache.0"));
+        // the App cryptex is under its mount point, thinned; what has no x86_64 code and no build is left out
+        assert!(b["/System/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari"].0.starts_with("f 16 "));
+        assert!(b.contains_key("/System/Cryptexes/App/usr/libexec"));
+        assert!(!b.contains_key("/System/Cryptexes/App/usr/libexec/SafariArmOnly"));
+        assert!(!b.contains_key("/usr/libexec/SafariArmOnly"));
+        assert!(b.contains_key("/Applications/Safari.app"));
         // the stock caches' second copy stays out of the volume (both paths)
         assert!(!b.keys().any(|k| k.starts_with("/System/x86Support")));
 
@@ -654,6 +682,9 @@ mod tests {
         want("/System/Library/Fonts/\u{30d2}\u{30e9}\u{30ae}\u{30ce}.ttc", "f nfc");
         want("/var", "l private/var");
         want("/System/Library/up", "l ../../usr/bin/plain");
+        want("/System/Cryptexes/App", "d");
+        want("/System/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari", "f x86_64 slice!!!!");
+        want("/Applications/Safari.app", "l ../System/Cryptexes/App/System/Applications/Safari.app");
         want("/usr/bin/plainlink", "f plain n2");
         want("/usr/bin/fat", "f x86_64 slice!!!!");
         want("/usr/bin/armonly", "f x86 build");
@@ -675,6 +706,20 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Without Safari's program neither path gives a system.
+    #[test]
+    fn a_system_without_safari_fails_the_build() {
+        let d = tmp("nosafari");
+        let (inp, aot) = inputs(&d, Store::Blobs);
+        let rows: Vec<_> = app_rows().into_iter().filter(|r| !r.0.ends_with("/MacOS/Safari")).collect();
+        write_part(&inp, "cryptex-app", &rows, Store::Blobs);
+        let check = |e: anyhow::Error| assert!(format!("{e:#}").contains("has no Safari"), "{e:#}");
+        check(build(&inp, &aot, &payload(&d, &aot), &fixed(), T_BUILD, false).map(|_| ()).unwrap_err());
+        #[cfg(unix)]
+        check(crate::root::assemble(&inp, &aot, &d.join("tree"), &d.join("base.jsonl")).unwrap_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 
