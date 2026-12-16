@@ -813,6 +813,9 @@ fn real_main() -> Result<(), String> {
         "__attribute__((visibility(\"hidden\"))) const u64 aot_eh_sect[4] = {{ 0x{:x}, 0x{:x}, 0x{:x}, 0x{:x} }};",
         uw.0, uw.1, fr.0, fr.1
     );
+    // the thread-local variable descriptors, for aot_icall (rt/aot_rt.c): {{offset from the image base, end}}
+    let tlv = m.tlv_descriptors();
+    let _ = writeln!(ft, "__attribute__((visibility(\"hidden\"))) const u64 aot_tlv_sect[2] = {{ 0x{:x}, 0x{:x} }};", tlv[0], tlv[1]);
     let _ = writeln!(ft, "typedef struct {{ const char *sel; u8 fixed, fmt, kind; }} varsel;");
     let _ = writeln!(ft, "__attribute__((visibility(\"hidden\"))) const varsel aot_variadic_sel[] = {{");
     let vsel = objc_variadic_table();
@@ -911,6 +914,7 @@ fn real_main() -> Result<(), String> {
             code_hi: hi,
             name: &name,
             eh_sect: [uw.0, uw.1, fr.0, fr.1],
+            tlv_sect: m.tlv_descriptors(),
             variadic_sel: vsel.clone(),
             targets: vec![],
             generic: vec![],
