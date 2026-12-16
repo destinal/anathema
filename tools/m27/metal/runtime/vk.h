@@ -75,6 +75,13 @@ public:
 	std::string driverName;
 
 	bool alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why = nullptr);
+	// command buffers' upload blocks (argument blocks, setBytes): kUploadBlock host-visible bytes, recycled, because
+	// an allocation per command buffer costs several driver round trips on Venus
+	static constexpr uint64_t kUploadBlock = 64 * 1024;
+	bool takeUpload(AnaAlloc &out);
+	void giveUpload(AnaAlloc &a);
+	std::mutex uploadLock;
+	std::vector<AnaAlloc> uploadPool;
 	void free(AnaAlloc &a);
 	// a zeroed, never written 64 KiB buffer: the address of unbound buffer slots, so that no access through them
 	// reaches address 0 even when a driver runs a load the bounds check skips (lavapipe did, RT-1-20)

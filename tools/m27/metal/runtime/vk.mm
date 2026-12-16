@@ -653,3 +653,29 @@ void AnaVk::writeTexelSlot(int kind, uint32_t slot, VkBufferView view)
 	std::lock_guard<std::mutex> g(slotLock);
 	vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
 }
+
+bool AnaVk::takeUpload(AnaAlloc &out)
+{
+	{
+		std::lock_guard<std::mutex> g(uploadLock);
+		if (!uploadPool.empty()) {
+			out = uploadPool.back();
+			uploadPool.pop_back();
+			return true;
+		}
+	}
+	return alloc(kUploadBlock, true, out);
+}
+
+void AnaVk::giveUpload(AnaAlloc &a)
+{
+	if (a.size == kUploadBlock) {
+		std::lock_guard<std::mutex> g(uploadLock);
+		if (uploadPool.size() < 64) { // up to 4 MiB kept
+			uploadPool.push_back(a);
+			a = AnaAlloc();
+			return;
+		}
+	}
+	free(a);
+}

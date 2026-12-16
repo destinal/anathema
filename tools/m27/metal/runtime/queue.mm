@@ -574,7 +574,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	if (_slotHeld) // never committed: its place in the queue's count is free again
 		[_queue releaseSlot];
 	for (auto &u : _uploads)
-		_vk->free(u);
+		_vk->giveUpload(u);
 	if (_pool)
 		_vk->givePool(_pool);
 }
@@ -666,7 +666,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	size_t at = (_uploadUsed + 255) & ~(size_t)255;
 	if (_uploads.empty() || at + n > _uploads.back().size) {
 		AnaAlloc a;
-		if (!_vk->alloc(std::max<size_t>(n, 64 * 1024), true, a)) {
+		if (!(n <= AnaVk::kUploadBlock ? _vk->takeUpload(a) : _vk->alloc(n, true, a))) {
 			anaLog("upload of %zu bytes: out of memory", n);
 			return 0;
 		}
