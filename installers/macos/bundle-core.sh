@@ -30,6 +30,11 @@ for c in "${cores[@]}"; do [ -f "$c" ] || { echo "missing core: $c" >&2; exit 1;
 for f in BOOTX64.EFI m27aot rt/rt.manifest; do [ -e "$assets/$f" ] || { echo "assets is missing $f" >&2; exit 1; }; done
 compgen -G "$assets/Anathema*.kext" > /dev/null || { echo "assets has no Anathema*.kext" >&2; exit 1; }
 need_x86 "$assets/m27aot"
+# beta1: the core translates with m27aot's Cranelift backend (clang glue, vector registers in memory), so the m27aot
+# must be a `cargo build --release --features cranelift` build; the core checks it too (m27aot --backends), but only
+# on the user's machine. (Not run here: written on Linux, untested on a Mac.)
+backends=$("$assets/m27aot" --backends 2>/dev/null || arch -x86_64 "$assets/m27aot" --backends 2>/dev/null || true)
+grep -qx cranelift <<< "$backends" || { echo "$assets/m27aot has no cranelift backend (cargo build --release --features cranelift in tools/m27/aot)" >&2; exit 1; }
 
 rm -rf "$stage"
 mkdir -p "$stage"
