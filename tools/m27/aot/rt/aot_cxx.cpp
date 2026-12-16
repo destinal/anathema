@@ -41,7 +41,7 @@ namespace std {
 inline namespace __1 {
 
 template class basic_string<char>;
-template class basic_string<wchar_t>;
+template class basic_string<wchar_t>; // laid out the same way (wxWidgets' wxString is a std::wstring)
 template class basic_stringbuf<char>;
 template class basic_istringstream<char>;
 template class basic_ostringstream<char>;
