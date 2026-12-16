@@ -906,6 +906,24 @@ static void textureCases(void)
 		ok = ok && !bad && o[32] == 8 && o[33] == 8;
 		result("tex-buffer", ok, @"texture_buffer RGBA32Float x8: %d values wrong, widths %.0f %.0f (textures %d %d)", bad, o[32], o[33], r != nil, w != nil);
 	}
+	// render pipeline reflection: the fragment function's texture and sampler bindings
+	{
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = [texLib newFunctionWithName:@"quad_vs"];
+		d.fragmentFunction = [texLib newFunctionWithName:@"quad_fs"];
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+		MTLAutoreleasedRenderPipelineReflection refl = nil;
+		NSError *re = nil;
+		id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionBindingInfo reflection:&refl error:&re];
+		NSString *got = @"";
+		BOOL tex = NO, smp = NO;
+		for (id<MTLBinding> b in refl.fragmentBindings) {
+			got = [got stringByAppendingFormat:@"%@:%lu:%lu ", b.name, (unsigned long)b.type, (unsigned long)b.index];
+			if (b.type == MTLBindingTypeTexture && b.index == 0 && ((id<MTLTextureBinding>)b).textureType == MTLTextureType2D) tex = YES;
+			if (b.type == MTLBindingTypeSampler && b.index == 0) smp = YES;
+		}
+		result("reflection", p && refl && tex && smp, @"fragment bindings: %@(vertex %lu)", got, (unsigned long)refl.vertexBindings.count);
+	}
 	// fragment sampling: implicit LOD (minified quad picks level 2), level(1), bias(1) (03 §10.6)
 	{
 		id<MTLTexture> t = tex2d(MTLPixelFormatRGBA8Unorm, 64, 64, YES, MTLTextureUsageShaderRead);

@@ -57,6 +57,7 @@ using AnaMemRef = std::shared_ptr<AnaMem>;
 @end
 
 MTLComputePipelineReflection *anaComputeReflection(const air2spv::KernelInfo &info);
+MTLRenderPipelineReflection *anaRenderReflection(const air2spv::KernelInfo &vs, const air2spv::KernelInfo *fs);
 std::vector<uint8_t> anaFunctionAIR(id<MTLFunction> fn); // -[MTLFunction bitcodeData] (PROBE.md §2)
 air2spv::Options anaTranslatorOptions(AnaVk *vk);
 NSMethodSignature *anaForwardSignature(SEL s); // object.mm: the unimplemented-selector safety net

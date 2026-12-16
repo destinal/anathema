@@ -23,7 +23,7 @@ static MTLDataType dataTypeOf(const std::string &n)
 	return MTLDataTypeStruct;
 }
 
-@interface AnaBinding : NSObject <MTLBufferBinding, MTLThreadgroupBinding>
+@interface AnaBinding : NSObject <MTLBufferBinding, MTLThreadgroupBinding, MTLTextureBinding>
 @property(nonatomic, copy) NSString *name;
 @property(nonatomic) MTLBindingType type;
 @property(nonatomic) MTLBindingAccess access;
@@ -33,6 +33,10 @@ static MTLDataType dataTypeOf(const std::string &n)
 @property(nonatomic) NSUInteger bufferAlignment, bufferDataSize;
 @property(nonatomic) MTLDataType bufferDataType;
 @property(nonatomic) NSUInteger threadgroupMemoryAlignment, threadgroupMemoryDataSize;
+@property(nonatomic) MTLTextureType textureType;
+@property(nonatomic) MTLDataType textureDataType;
+@property(nonatomic, getter=isDepthTexture) BOOL depthTexture;
+@property(nonatomic) NSUInteger arrayLength;
 @end
 @implementation AnaBinding
 - (MTLStructType *)bufferStructType { return nil; }   // member layouts: not derived yet
@@ -45,7 +49,18 @@ static MTLDataType dataTypeOf(const std::string &n)
 @end
 @implementation AnaArgument
 - (NSString *)name { return _b.name; }
-- (MTLArgumentType)type { return _b.type == MTLBindingTypeThreadgroupMemory ? MTLArgumentTypeThreadgroupMemory : MTLArgumentTypeBuffer; }
+- (MTLArgumentType)type
+{
+	switch (_b.type) {
+	case MTLBindingTypeThreadgroupMemory: return MTLArgumentTypeThreadgroupMemory;
+	case MTLBindingTypeTexture: return MTLArgumentTypeTexture;
+	case MTLBindingTypeSampler: return MTLArgumentTypeSampler;
+	default: return MTLArgumentTypeBuffer;
+	}
+}
+- (MTLTextureType)textureType { return _b.textureType; }
+- (MTLDataType)textureDataType { return _b.textureDataType; }
+- (BOOL)isDepthTexture { return _b.depthTexture; }
 - (MTLBindingAccess)access { return _b.access; }
 - (NSUInteger)index { return _b.index; }
 - (BOOL)isActive { return _b.used; }
@@ -56,29 +71,68 @@ static MTLDataType dataTypeOf(const std::string &n)
 - (MTLPointerType *)bufferPointerType { return nil; }
 - (NSUInteger)threadgroupMemoryAlignment { return _b.threadgroupMemoryAlignment; }
 - (NSUInteger)threadgroupMemoryDataSize { return _b.threadgroupMemoryDataSize; }
-- (NSUInteger)arrayLength { return 1; }
+- (NSUInteger)arrayLength { return _b.arrayLength ? _b.arrayLength : 1; }
 @end
+
+static NSArray *argumentsOf(NSArray *bindings);
 
 @interface AnaComputeReflection : MTLComputePipelineReflection
 @property(nonatomic, strong) NSArray<id<MTLBinding>> *anaBindings;
 @end
 @implementation AnaComputeReflection
 - (NSArray<id<MTLBinding>> *)bindings { return _anaBindings; }
-- (NSArray<MTLArgument *> *)arguments
-{
-	NSMutableArray *a = [NSMutableArray array];
-	for (AnaBinding *b in _anaBindings) {
-		AnaArgument *x = [AnaArgument alloc];
-		x.b = b;
-		[a addObject:x];
-	}
-	return a;
-}
+- (NSArray<MTLArgument *> *)arguments { return argumentsOf(_anaBindings); }
 @end
 
-MTLComputePipelineReflection *anaComputeReflection(const air2spv::KernelInfo &info)
+// the texture type and data type from the MSL type name ("texture2d<float, sample>", "depth2d<float>", ...)
+static void textureKind(const std::string &n, AnaBinding *b)
+{
+	struct { const char *p; MTLTextureType t; } kinds[] = {
+		{"texture1d_array", MTLTextureType1DArray}, {"texture1d", MTLTextureType1D}, {"texture2d_ms_array", MTLTextureType2DMultisampleArray},
+		{"texture2d_ms", MTLTextureType2DMultisample}, {"texture2d_array", MTLTextureType2DArray}, {"texture2d", MTLTextureType2D},
+		{"texture3d", MTLTextureType3D}, {"texturecube_array", MTLTextureTypeCubeArray}, {"texturecube", MTLTextureTypeCube},
+		{"texture_buffer", MTLTextureTypeTextureBuffer}, {"depth2d_ms_array", MTLTextureType2DMultisampleArray},
+		{"depth2d_ms", MTLTextureType2DMultisample}, {"depth2d_array", MTLTextureType2DArray}, {"depth2d", MTLTextureType2D},
+		{"depthcube_array", MTLTextureTypeCubeArray}, {"depthcube", MTLTextureTypeCube}};
+	b.textureType = MTLTextureType2D;
+	for (auto &k : kinds)
+		if (n.rfind(k.p, 0) == 0) {
+			b.textureType = k.t;
+			break;
+		}
+	b.depthTexture = n.rfind("depth", 0) == 0;
+	size_t lt = n.find('<');
+	std::string e = lt == std::string::npos ? "float" : n.substr(lt + 1, n.find_first_of(",>", lt) - lt - 1);
+	b.textureDataType = e == "half" ? MTLDataTypeHalf : e == "int" ? MTLDataTypeInt : e == "uint" ? MTLDataTypeUInt : e == "short" ? MTLDataTypeShort
+	                  : e == "ushort" ? MTLDataTypeUShort : e == "ulong" ? MTLDataTypeULong : MTLDataTypeFloat;
+}
+
+// buffers, threadgroup memory, textures and samplers of one function, sorted by type and index
+static NSArray *bindingsOf(const air2spv::KernelInfo &info)
 {
 	NSMutableArray *list = [NSMutableArray array];
+	for (auto &ta : info.textures) {
+		AnaBinding *b = [AnaBinding new];
+		b.name = @(ta.argName.c_str());
+		b.type = MTLBindingTypeTexture;
+		b.access = ta.access == 2 ? MTLBindingAccessWriteOnly : ta.access == 3 ? MTLBindingAccessReadWrite : MTLBindingAccessReadOnly;
+		b.index = ta.index;
+		b.used = !ta.unused;
+		b.argument = YES;
+		b.arrayLength = ta.count;
+		textureKind(ta.typeName, b);
+		[list addObject:b];
+	}
+	for (auto &sa : info.samplers) {
+		AnaBinding *b = [AnaBinding new];
+		b.name = @(sa.argName.c_str());
+		b.type = MTLBindingTypeSampler;
+		b.access = MTLBindingAccessReadOnly;
+		b.index = sa.index;
+		b.used = YES;
+		b.argument = YES;
+		[list addObject:b];
+	}
 	for (auto &ba : info.buffers) {
 		AnaBinding *b = [AnaBinding new];
 		b.name = @(ba.argName.c_str());
@@ -108,7 +162,45 @@ MTLComputePipelineReflection *anaComputeReflection(const air2spv::KernelInfo &in
 		if (x.type != y.type) return x.type < y.type ? NSOrderedAscending : NSOrderedDescending;
 		return x.index < y.index ? NSOrderedAscending : x.index > y.index ? NSOrderedDescending : NSOrderedSame;
 	}];
+	return list;
+}
+
+static NSArray *argumentsOf(NSArray *bindings)
+{
+	NSMutableArray *a = [NSMutableArray array];
+	for (AnaBinding *b in bindings) {
+		AnaArgument *x = [AnaArgument alloc];
+		x.b = b;
+		[a addObject:x];
+	}
+	return a;
+}
+
+MTLComputePipelineReflection *anaComputeReflection(const air2spv::KernelInfo &info)
+{
 	AnaComputeReflection *r = [AnaComputeReflection alloc];
-	r.anaBindings = list;
+	r.anaBindings = bindingsOf(info);
+	return r;
+}
+
+@interface AnaRenderReflection : MTLRenderPipelineReflection
+@property(nonatomic, strong) NSArray<id<MTLBinding>> *vb, *fb;
+@end
+@implementation AnaRenderReflection
+- (NSArray<id<MTLBinding>> *)vertexBindings { return _vb; }
+- (NSArray<id<MTLBinding>> *)fragmentBindings { return _fb; }
+- (NSArray<id<MTLBinding>> *)tileBindings { return @[]; }
+- (NSArray<id<MTLBinding>> *)objectBindings { return @[]; }
+- (NSArray<id<MTLBinding>> *)meshBindings { return @[]; }
+- (NSArray<MTLArgument *> *)vertexArguments { return argumentsOf(_vb); }
+- (NSArray<MTLArgument *> *)fragmentArguments { return argumentsOf(_fb); }
+- (NSArray<MTLArgument *> *)tileArguments { return @[]; }
+@end
+
+MTLRenderPipelineReflection *anaRenderReflection(const air2spv::KernelInfo &vs, const air2spv::KernelInfo *fs)
+{
+	AnaRenderReflection *r = [AnaRenderReflection alloc];
+	r.vb = bindingsOf(vs);
+	r.fb = fs ? bindingsOf(*fs) : @[];
 	return r;
 }

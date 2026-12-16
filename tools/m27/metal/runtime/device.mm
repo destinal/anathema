@@ -338,8 +338,13 @@
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)error
 {
-	if (r) *r = nil; // render pipeline reflection: later
-	return [[AnaRenderPipeline alloc] initWithDevice:self descriptor:d error:error];
+	if (r) *r = nil;
+	AnaRenderPipeline *p = [[AnaRenderPipeline alloc] initWithDevice:self descriptor:d error:error];
+	if (p && r && (o & ~(MTLPipelineOption)MTLPipelineOptionFailOnBinaryArchiveMiss)) { // reflection from the AIR metadata
+		air2spv::KernelInfo vs = p.vsInfo, fs = p.fsInfo;
+		*r = anaRenderReflection(vs, p.rasterizes ? &fs : nullptr);
+	}
+	return p;
 }
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)h
 {
@@ -354,8 +359,9 @@
 {
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		NSError *e = nil;
-		id p = [self newRenderPipelineStateWithDescriptor:d error:&e];
-		h(p, nil, e);
+		MTLAutoreleasedRenderPipelineReflection r = nil;
+		id p = [self newRenderPipelineStateWithDescriptor:d options:o reflection:&r error:&e];
+		h(p, r, e);
 	});
 }
 @end
