@@ -134,6 +134,21 @@ mod uefi_app {
     use uefi::prelude::*;
     use uefi::cstr16;
 
+    /// The volume this loader was loaded from, like `boot::get_image_file_system`, but not opened exclusively: a
+    /// loader build that the console loads and starts (load-and-start) opens the same volume while this one waits.
+    fn image_file_system() -> uefi::Result<boot::ScopedProtocol<uefi::proto::media::fs::SimpleFileSystem>> {
+        use uefi::proto::device_path::DevicePath;
+        use uefi::proto::loaded_image::LoadedImage;
+        use uefi::proto::media::fs::SimpleFileSystem;
+        let me = boot::image_handle();
+        let params = |handle| boot::OpenProtocolParams { handle, agent: me, controller: None };
+        let li = unsafe { boot::open_protocol::<LoadedImage>(params(me), boot::OpenProtocolAttributes::GetProtocol)? };
+        let dev = li.device().ok_or(uefi::Error::new(Status::UNSUPPORTED, ()))?;
+        let dp = unsafe { boot::open_protocol::<DevicePath>(params(dev), boot::OpenProtocolAttributes::GetProtocol)? };
+        let h = boot::locate_device_path::<SimpleFileSystem>(&mut &*dp)?;
+        unsafe { boot::open_protocol::<SimpleFileSystem>(params(h), boot::OpenProtocolAttributes::GetProtocol) }
+    }
+
     #[target_feature(enable = "rdrand")]
     unsafe fn rdrand64() -> u64 {
         let mut v = 0u64;
@@ -1235,7 +1250,7 @@ mod uefi_app {
         let prev_log = prev.as_ref().map(|p| p.raw_log()).unwrap_or_default();
         println!("previous kernel log: {} bytes", prev_log.len());
 
-        let fs_proto = match boot::get_image_file_system(boot::image_handle()) {
+        let fs_proto = match image_file_system() {
             Ok(p) => p,
             Err(_) => return fail("cannot open the boot file system"),
         };

@@ -372,11 +372,23 @@ pub fn log(s: &str) {
     };
     c.xb.push_log(s.as_bytes());
     for ch in c.chans.iter_mut() {
-        if ch.awake && ch.usage & 1 != 0 && !matches!(ch.port, Port::Screen) {
+        if gets_log(ch) {
             ch.send_text(s);
         }
     }
     listen(c, false);
+}
+
+/// A channel a client woke gets the log; COM1 only once the firmware's terminal is off it (until then the terminal
+/// copies the screen there itself).
+fn gets_log(ch: &Chan) -> bool {
+    ch.awake
+        && ch.usage & 1 != 0
+        && match ch.port {
+            Port::Screen => false,
+            Port::Com1 => COM1_LOG.load(SeqCst),
+            Port::Usb(_) => true,
+        }
 }
 
 /// One look at every channel for the wake sequence, without waiting. USB adapters at most every 20 ms (a quiet
@@ -1187,7 +1199,7 @@ fn send_log_line(c: &mut Con, s: &str) {
     screen_write(&line);
     c.xb.push_log(line.as_bytes());
     for ch in c.chans.iter_mut() {
-        if ch.awake && ch.usage & 1 != 0 && !matches!(ch.port, Port::Screen) {
+        if gets_log(ch) {
             ch.send_text(&line);
         }
     }
