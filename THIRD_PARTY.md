@@ -277,6 +277,7 @@ of this driver must display the following acknowledgement:
 > This product includes software developed by Bill Paul.
 
 Copyright (c) 1997, 1998, 1999, 2000 Bill Paul <wpaul@ctr.columbia.edu> (if_msk.c, if_skreg.h, if_mskvar.h).
+All rights reserved.
 
 Copyright (c) 1997, 1998-2003 Bill Paul <wpaul@windriver.com> (re.c); Copyright (c) 2003 Bill Paul
 <wpaul@windriver.com> (rgephy.c); Copyright (c) 1997, 1998 Bill Paul <wpaul@ctr.columbia.edu> (rtl81x9reg.h).
