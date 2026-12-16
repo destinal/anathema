@@ -504,6 +504,12 @@ struct AnaStage {
 	NSMutableArray<AnaTexture *> *_written; // attachments and resolve targets: IOSurface write-back at the end
 	VkImageView _colorViews[8];             // the pass's colour attachments, for framebuffer fetch (set 1)
 	VkDescriptorSet _fetchSet;
+	// visibility results (occlusion queries): one query per setVisibilityResultMode span, summed per offset at completion
+	AnaBuffer *_visBuf;
+	VkQueryPool _qpool;
+	uint32_t _qcount;
+	BOOL _qactive;
+	std::vector<std::pair<NSUInteger, uint32_t>> _queries; // (offset, query)
 }
 
 - (instancetype)initWithCommandBuffer:(AnaCommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)d
@@ -513,6 +519,8 @@ struct AnaStage {
 	_cb = cb;
 	_vk = self.anaDevice.vk;
 	_written = [NSMutableArray array];
+	_visBuf = (AnaBuffer *)d.visibilityResultBuffer;
+	if (_visBuf) [cb keepBuffer:_visBuf];
 	// attachments (R4.8.1-R4.8.7)
 	VkRenderingAttachmentInfo colors[8];
 	uint32_t ncolor = 0;
@@ -758,7 +766,29 @@ struct AnaStage {
 }
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)m offset:(NSUInteger)o
 {
-	if (m != MTLVisibilityResultModeDisabled) anaLog("visibility results are not implemented yet");
+	if (_qactive) {
+		_vk->vkCmdEndQuery(_vkcb, _qpool, _queries.back().second);
+		_qactive = NO;
+	}
+	if (m == MTLVisibilityResultModeDisabled || !_visBuf || o + 8 > _visBuf.length)
+		return;
+	static const uint32_t kQueries = 1024;
+	if (!_qpool) {
+		VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+		qi.queryType = VK_QUERY_TYPE_OCCLUSION;
+		qi.queryCount = kQueries;
+		if (_vk->vkCreateQueryPool(_vk->dev, &qi, nullptr, &_qpool) != VK_SUCCESS)
+			return;
+		_vk->vkResetQueryPool(_vk->dev, _qpool, 0, kQueries); // hostQueryReset: the pass has begun already
+	}
+	if (_qcount >= kQueries) {
+		anaLog("visibility results: more than %u spans in one encoder", kQueries);
+		return;
+	}
+	uint32_t q = _qcount++;
+	_queries.push_back({o, q});
+	_vk->vkCmdBeginQuery(_vkcb, _qpool, q, m == MTLVisibilityResultModeCounting && _vk->features.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+	_qactive = YES;
 }
 - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i {} // decided at begin (R4.7.38)
 - (void)setDepthStoreAction:(MTLStoreAction)a {}
@@ -1012,9 +1042,44 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 	if (_ended)
 		return;
 	_ended = YES;
+	if (_qactive) {
+		_vk->vkCmdEndQuery(_vkcb, _qpool, _queries.back().second);
+		_qactive = NO;
+	}
 	_vk->vkCmdEndRendering(_vkcb);
 	_cb.inRenderPass = NO;
 	fullBarrier(_vk, _vkcb);
+	if (_qpool) {
+		// results: every query into host memory, then summed per offset into the visibility buffer at completion
+		// (Metal writes the buffer at the end of the pass; values of one offset accumulate within the pass)
+		VkBuffer qb;
+		uint64_t qoff = 0;
+		std::vector<uint64_t> zero(_qcount, 0);
+		uint64_t qaddr = [_cb upload:zero.data() length:zero.size() * 8 buffer:&qb offset:&qoff];
+		AnaVk *vk = _vk;
+		VkQueryPool pool = _qpool;
+		if (qaddr) {
+			_vk->vkCmdCopyQueryPoolResults(_vkcb, pool, 0, _qcount, qb, qoff, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+			fullBarrier(_vk, _vkcb, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+		}
+		AnaBuffer *vb = _visBuf;
+		auto queries = _queries;
+		uint32_t n = _qcount;
+		// the upload block is host memory of this command buffer: read it before it is recycled
+		const uint64_t *res = qaddr ? (const uint64_t *)[_cb uploadPointerFor:qaddr] : nullptr;
+		[_cb onComplete:^{
+			uint8_t *dst = (uint8_t *)vb.contents;
+			if (res && dst) {
+				std::map<NSUInteger, uint64_t> sum;
+				for (auto &q : queries) sum[q.first] = 0;
+				for (auto &q : queries) if (q.second < n) sum[q.first] += res[q.second];
+				for (auto &s : sum) memcpy(dst + s.first, &s.second, 8);
+			} else if (!dst)
+				anaLog("visibility results into a buffer without CPU access are not done");
+			vk->vkDestroyQueryPool(vk->dev, pool, nullptr);
+		}];
+		_qpool = VK_NULL_HANDLE;
+	}
 	for (AnaTexture *t in _written)
 		[_cb wroteTexture:t];
 	[_cb encoderEnded];

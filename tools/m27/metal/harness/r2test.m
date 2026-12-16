@@ -536,6 +536,43 @@ static void t2Cases(void)
 		}
 		result("03-T2-22", p && c[0] == 0.5f && c[1] == 0.5f && c[2] == 0.5f && c[3] == 1, @"(%g, %g, %g, %g) want (0.5, 0.5, 0.5, 1)", c[0], c[1], c[2], c[3]);
 	}
+	// visibility results: a covering triangle counted, a clipped one not, Boolean mode, two spans on one offset accumulate
+	{
+		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA8Unorm, 16, 16, NO, rtu);
+		id<MTLRenderPipelineState> p = t2Pipe(@"v_pos", @"f_red", MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid);
+		id<MTLBuffer> vis = [dev newBufferWithLength:32 options:MTLResourceStorageModeShared];
+		memset(vis.contents, 0xee, 32);
+		static const float on[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};      // covers all 256 pixels
+		static const float off[12] = {-1, -1, 2, 1, 3, -1, 2, 1, -1, 3, 2, 1};     // z = 2: clipped away
+		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		rp.colorAttachments[0].texture = rt;
+		rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+		rp.visibilityResultBuffer = vis;
+		if (p) {
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+			[en setRenderPipelineState:p];
+			[en setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+			[en setVertexBytes:on length:sizeof on atIndex:0];
+			[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[en setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8];
+			[en setVertexBytes:off length:sizeof off atIndex:0];
+			[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[en setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:16];
+			[en setVertexBytes:on length:sizeof on atIndex:0];
+			[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[en setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0]; // accumulates into offset 0
+			[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[en setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+			[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[en endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+		}
+		const uint64_t *r = vis.contents;
+		BOOL ok = p && r[0] == 512 && r[1] == 0 && r[2] != 0 && r[3] == 0xeeeeeeeeeeeeeeeeull;
+		result("visibility", ok, @"counting %llu (want 512), clipped %llu (want 0), boolean %llu (want non-zero), untouched %llx", r[0], r[1], r[2], r[3]);
+	}
 	// framebuffer fetch ([[color(0)]] input): the second and third draws read what the previous one wrote
 	{
 		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA8Unorm, 8, 8, NO, rtu);

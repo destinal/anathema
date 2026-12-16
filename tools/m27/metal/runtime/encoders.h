@@ -24,6 +24,7 @@ struct AnaSegment {
 - (VkCommandBuffer)vkcb;
 - (uint64_t)upload:(const void *)data length:(size_t)n;
 - (uint64_t)upload:(const void *)data length:(size_t)n buffer:(VkBuffer *)vb offset:(uint64_t *)off;
+- (void *)uploadPointerFor:(uint64_t)addr; // the CPU address of upload memory (valid until the command buffer goes)
 - (void)keepBuffer:(AnaBuffer *)b;
 - (void)keepObject:(id)o;
 - (void)encoderEnded;

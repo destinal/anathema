@@ -661,6 +661,14 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	[self keepObject:t];
 }
 
+- (void *)uploadPointerFor:(uint64_t)addr
+{
+	for (auto &u : _uploads)
+		if (addr >= u.addr && addr < u.addr + u.size)
+			return (uint8_t *)u.map + (addr - u.addr);
+	return nullptr;
+}
+
 - (uint64_t)upload:(const void *)data length:(size_t)n buffer:(VkBuffer *)vb offset:(uint64_t *)off
 {
 	size_t at = (_uploadUsed + 255) & ~(size_t)255;
