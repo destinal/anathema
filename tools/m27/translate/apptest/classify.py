@@ -15,8 +15,9 @@ Outcomes (first that applies):
   exited          ran, then left without a crash
   hung            alive at 60 s, no window or status item, and spinning (cpu time ~ wall time)
   no-ui           alive at 60 s, no window or status item, idle (a background app, or stuck waiting)
-  needs-tcc       asked tccd for a privacy permission: blocked until #230 (the kernel's Quarantine stand-in left
-                  tccd without the requester's audit token), whatever else was seen (kept in the detail)
+  needs-tcc       stopped working because of a privacy permission: its own words say one is missing (or it left
+                  after a denied request); blocked until #230 (the kernel's Quarantine stand-in left tccd without
+                  the requester's audit token). Asking tccd alone is only a note (tcc_requests)
   runs            alive at 60 s with a window or a menu bar status item (a window after a second `open` counts)
   runs-menubar    alive, its status item exists but is not placed (known issue D6: no MenuBarAgent on these
                   images), no window: not a translation failure
@@ -340,15 +341,50 @@ def known_cause(lab, token, run_name, r):
     return r
 
 
+# what an app says when a privacy permission stops it (its own log lines or stderr)
+TCC_STOP = re.compile(r"InputMonitoringDenied|needs (Input Monitoring|Accessibility|Screen Recording|Full Disk Access)|"
+                      r"AXIsProcessTrusted|not trusted|System Permission Needed|accessibility (permission|access)|"
+                      r"screen recording permission|kTCCService\w+.*(denied|not allowed)", re.I)
+
+
 def with_tcc(lab, token, run_name, r):
-    """an app that asked tccd for a privacy permission is blocked by the kernel's Quarantine stand-in until #230
-    (tccd never learns who asks, so no grant takes): needs-tcc, with what was seen kept in the detail"""
-    t = text(os.path.join(lab, "out", token, run_name, "tcc-requests.txt"))
+    """asking tccd is noted, not an outcome: needs-tcc only when the app visibly stopped because of TCC (its own
+    words say a permission is missing, or it left right after asking). Until #230 every request fails, so such an
+    app is blocked by #230"""
+    d = os.path.join(lab, "out", token, run_name)
+    t = text(os.path.join(d, "tcc-requests.txt"))
     n = sum(1 for l in t.splitlines() if "REQUEST:" in l)
     r["tcc_requests"] = n
-    if n and r["outcome"] in ("runs", "runs-menubar", "no-ui", "hung", "exited", "one-shot"):
-        r["detail"] = f"asked tccd {n} times; seen: {r['outcome']}: {r['detail']}"
+    if not n:
+        return r
+    # tccd keeps the service name private: the app's declared usage keys say what it may ask for
+    keys = r.get("usage_keys") or ""
+    note = f"asked TCC {n}x" + (f" (declares {keys})" if keys else "")
+    said = [l for l in (text(os.path.join(d, "app.err")) + "\n" + text(os.path.join(d, "unified-errors.txt"))).splitlines()
+            if TCC_STOP.search(l)]
+    # a crash stays a crash (it is the translator's or the app's own failure); TCC is then a note
+    stopped = bool(said) and r["outcome"] in ("runs", "runs-menubar", "no-ui", "hung", "exited", "one-shot")
+    if r["outcome"] in ("exited", "one-shot") and n and not said:
+        stopped = False  # left after asking, but nothing says the permission was why: keep what was seen
+    if stopped:
+        r["detail"] = f"{note}; stopped by TCC: {said[0].strip()[-160:]}; seen: {r['outcome']}: {r['detail']}"
+        r["seen_outcome"] = r["outcome"]
         r.update(outcome="needs-tcc", signature="needs TCC (blocked by #230)")
+    else:
+        r["detail"] = (r.get("detail") or "") + f"; {note}"
+    return r
+
+
+def override(lab, token, r):
+    """LAB/overrides.tsv: `token<TAB>outcome<TAB>reason`, kept by hand for what the logs cannot show (an app whose only
+    window says a permission is missing: window titles need Screen Recording, which #230 blocks too)"""
+    for l in text(os.path.join(lab, "overrides.tsv")).splitlines():
+        f = l.split("\t")
+        if len(f) >= 3 and f[0] == token and not l.startswith("#"):
+            r["seen_outcome"], r["outcome"] = r["outcome"], f[1]
+            if f[1] == "needs-tcc":
+                r["signature"] = "needs TCC (blocked by #230)"
+            r["detail"] = f"{f[2]} (set by hand from the screenshots); seen: {r['seen_outcome']}: {r['detail']}"
     return r
 
 
@@ -358,7 +394,7 @@ def main(lab, run_name):
         if not os.path.isfile(os.path.join(d, "meta.json")):
             continue
         t = os.path.basename(d)
-        r = known_cause(lab, t, run_name, with_tcc(lab, t, run_name, classify(lab, t, run_name)))
+        r = override(lab, t, known_cause(lab, t, run_name, with_tcc(lab, t, run_name, classify(lab, t, run_name))))
         json.dump(r, open(os.path.join(d, f"result{'' if run_name == 'run' else '-guest'}.json"), "w"), indent=1)
         rows.append(r)
     suffix = "" if run_name == "run" else "-guest"
