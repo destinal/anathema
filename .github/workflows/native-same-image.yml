@@ -22,6 +22,8 @@ concurrency:
 
 env:
   LLVM: "23.1.5"
+  # the three images are compared byte for byte: never let a runner's processor decide what is compiled
+  M27AOT_X86_FMA: "0"
 
 jobs:
   # what every side is given, built once: the runtime objects, kexts and loader
