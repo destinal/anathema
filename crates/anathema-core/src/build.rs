@@ -228,7 +228,7 @@ pub fn run(a: &Args) -> Result<()> {
     let compress = !a.flag("no-compress");
     let deterministic = a.flag("deterministic");
     // "auto3": sized from the writer's block estimate + HEADROOM
-    steps.run("apfs", "Writing the macOS volume", size_arg.as_deref().unwrap_or(if compress { "auto3 compress" } else { "auto3" }), || {
+    steps.run("apfs", "Writing the macOS volume", size_arg.as_deref().unwrap_or(if compress { "auto3 compress-lzvn8" } else { "auto3" }), || {
         // a stale value must never describe a new image
         let _ = std::fs::remove_file(ctx.out.join("apfs.used"));
         let m = apfs_tree::parse_manifest(&std::fs::read_to_string(&manifest)?)?;
@@ -239,10 +239,8 @@ pub fn run(a: &Args) -> Result<()> {
             let t0 = std::time::Instant::now();
             let st = anathema_media::compress::compress(&mut t, &spill, ctx.jobs)?;
             ev::log(format!(
-                "compressed {} files ({} inline, {} in resource forks; {} left as they were): {:.2} GB of blocks -> {:.2} GB, {:.0} s",
+                "compressed {} files (LZVN, type 8; {} left as they were): {:.2} GB of blocks -> {:.2} GB, {:.0} s",
                 st.files,
-                st.inline,
-                st.forks,
                 st.kept,
                 (st.blocks_before * 4096) as f64 / 1e9,
                 (st.blocks_after * 4096) as f64 / 1e9,
