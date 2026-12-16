@@ -15,6 +15,28 @@ fn main() {}
 
 #[cfg(target_os = "uefi")]
 mod uefi_app {
+    // Console output that cannot panic: uefi's print!/println! panic when ConOut's OutputString fails, and some firmware
+    // consoles do (a Zenbook died mid-line on an acpi message, a Dell somewhere after the acpi dump). A failed write is
+    // dropped and the text goes to the serial port instead.
+    macro_rules! print {
+        ($($a:tt)*) => { con_write(&alloc::format!($($a)*)) };
+    }
+    macro_rules! println {
+        () => { con_write("\n") };
+        ($($a:tt)*) => {{ con_write(&alloc::format!($($a)*)); con_write("\n"); }};
+    }
+
+    fn con_write(s: &str) {
+        let usable = uefi::table::system_table_raw().is_some_and(|st| {
+            let st = unsafe { st.as_ref() };
+            !st.boot_services.is_null() && !st.stdout.is_null()
+        });
+        let sent = usable && uefi::system::with_stdout(|o| core::fmt::Write::write_str(o, s).is_ok());
+        if !sent {
+            com1(s);
+        }
+    }
+
     use alloc::string::String;
     use alloc::vec::Vec;
     use anathema_xboot::acpi::{
@@ -55,7 +77,7 @@ mod uefi_app {
     use uefi::fs::FileSystem;
     use uefi::mem::memory_map::MemoryMap;
     use uefi::prelude::*;
-    use uefi::{cstr16, print, println};
+    use uefi::cstr16;
 
     #[target_feature(enable = "rdrand")]
     unsafe fn rdrand64() -> u64 {
