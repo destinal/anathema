@@ -583,6 +583,15 @@ AOT_OP_U64(__file_size, "11__file_sizeERKNS1_4pathEPNS_10error_codeE")
 AOT_OP_U64(__hard_link_count, "17__hard_link_countERKNS1_4pathEPNS_10error_codeE")
 AOT_OP_U64(__remove_all, "12__remove_allERKNS1_4pathEPNS_10error_codeE")
 
+// Apple's arm64 passes the 128-bit time in x1:x2 like x86_64's rsi:rdx (no even register pair, unlike AAPCS64
+// elsewhere): the generic bridge's order is right
+AOT_EH void __last_write_time(const path &p, file_time_type t, error_code *ec) {
+  AOT_FN(AOT_FSN("17__last_write_timeERKNS1_4pathENS_6chrono10time_pointINS1_16_FilesystemClockENS5_8durationInNS_5ratioILl1ELl1000000000EEEEEEEPNS_10error_codeE"));
+  AOT_B(p);
+  unsigned __int128 v = (unsigned __int128)t.time_since_epoch().count();
+  aot_call(f, (aot_u64)&bp, (aot_u64)v, (aot_u64)(v >> 64), (aot_u64)ec);
+  aot_ec(ec);
+}
 AOT_EH file_time_type __last_write_time(const path &p, error_code *ec) {
   AOT_FN(AOT_FSN("17__last_write_timeERKNS1_4pathEPNS_10error_codeE"));
   AOT_B(p);
@@ -639,10 +648,8 @@ AOT_EH void __permissions(const path &p, perms m, perm_options o, error_code *ec
 } // namespace __1
 } // namespace std
 
-// These are defined under their mangled names with the arm caller's registers spelled out:
-//  - a bool result is the whole of rax here (arm64 callers expect it extended to 32 bits; x86 code sets only al)
-//  - last_write_time(p, t, ec): arm64 passes the 128-bit time in an even register pair (x2, x3; x1 is unused), the
-//    generic bridge hands x0-x4 to rdi, rsi, rdx, rcx, r8; x86 takes it in rsi, rdx
+// The bool ones are defined under their mangled names returning the whole of rax (arm64 callers expect the result
+// extended to 32 bits; x86 code sets only al).
 using namespace std::__fs::filesystem;
 using std::aot_borrow;
 using std::aot_libcxx;
@@ -681,14 +688,6 @@ aot_u64 aot_fs_copy_file(const path &p, const path &q, unsigned o, error_code *e
   aot_u64 r = (unsigned char)aot_call(f, (aot_u64)&bp, (aot_u64)&bq, (unsigned short)o, (aot_u64)ec);
   std::aot_ec(ec);
   return r;
-}
-#define AOT_LWT_SET AOT_FSN("17__last_write_timeERKNS1_4pathENS_6chrono10time_pointINS1_16_FilesystemClockENS5_8durationInNS_5ratioILl1ELl1000000000EEEEEEEPNS_10error_codeE")
-extern "C" AOT_EH void aot_fs_set_write_time(const path &p, aot_u64, aot_u64 lo, aot_u64 hi, error_code *ec) __asm__("_" AOT_LWT_SET);
-void aot_fs_set_write_time(const path &p, aot_u64, aot_u64 lo, aot_u64 hi, error_code *ec) {
-  AOT_FN(AOT_LWT_SET);
-  AOT_B(p);
-  aot_call(f, (aot_u64)&bp, lo, hi, (aot_u64)ec);
-  std::aot_ec(ec);
 }
 
 namespace std {
