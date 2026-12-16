@@ -253,6 +253,23 @@ int main(int argc, char **argv)
 				result("stagein", NO, @"texture %d pipeline %d", t != nil, p != nil);
 		}
 
+		if (want(only, @"surfperf")) { // frames into a 1280x800 IOSurface texture, each waited for (T2-G4 without CoreAnimation)
+			NSDictionary *props = @{(id)kIOSurfaceWidth: @1280, (id)kIOSurfaceHeight: @800, (id)kIOSurfaceBytesPerElement: @4,
+			                        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')};
+			IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+			MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:1280 height:800 mipmapped:NO];
+			td.usage = MTLTextureUsageRenderTarget;
+			id<MTLTexture> t = [dev newTextureWithDescriptor:td iosurface:s plane:0];
+			id<MTLRenderPipelineState> p = pipeline(@"tri_vs", @"tri_fs", MTLPixelFormatBGRA8Unorm, nil, 1, MTLPixelFormatInvalid);
+			int n = frames < 100 ? frames : 100;
+			CFTimeInterval t0 = CACurrentMediaTime();
+			for (int f = 0; f < n; f++)
+				drawTri(t, MTLClearColorMake(0, 0, 0, 1), p);
+			double ms = (CACurrentMediaTime() - t0) / n * 1e3;
+			printf("time %d frames 1280x800 IOSurface: %.2f ms per frame\n", n, ms);
+			CFRelease(s);
+		}
+
 		if (want(only, @"perf")) { // per pass: clear + one triangle, 64x64, many passes in one command buffer; compare with vkdraw -n
 			MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
 			td.usage = MTLTextureUsageRenderTarget;

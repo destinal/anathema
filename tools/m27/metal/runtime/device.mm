@@ -303,6 +303,11 @@
 		       IOSurfaceGetHeightOfPlane(s, p), IOSurfaceGetBytesPerElementOfPlane(s, p));
 		return nil;
 	}
+	static std::atomic<int> made{0};
+	int n = ++made;
+	if (n <= 8 || (n & (n - 1)) == 0) // the first few and then every power of two: a pool that keeps making them is visible
+		anaLog("IOSurface texture #%d: %lux%lu format %lu, surface id %u", n, (unsigned long)d.width, (unsigned long)d.height,
+		       (unsigned long)d.pixelFormat, IOSurfaceGetID(s));
 	return [[AnaTexture alloc] initWithDevice:self descriptor:d surface:s plane:p];
 }
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d { return [[AnaSamplerState alloc] initWithDevice:self descriptor:d]; }

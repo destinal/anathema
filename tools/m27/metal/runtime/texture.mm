@@ -550,14 +550,21 @@ static VkComponentSwizzle swz(MTLTextureSwizzle s)
 	vk->vkCmdCopyImageToBuffer(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, im->readback.buf, 1, &c);
 	return ^{
 		std::lock_guard<std::mutex> g(keep->surfaceLock);
+		uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		IOSurfaceLock(keep->surface, 0, nullptr);
+		uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(keep->surface, keep->plane);
 		size_t pitch = IOSurfaceGetBytesPerRowOfPlane(keep->surface, keep->plane);
 		if (base)
 			for (uint32_t y = 0; y < h; y++)
 				memcpy(base + y * pitch, (const uint8_t *)keep->readback.map + y * row, row);
+		uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		IOSurfaceUnlock(keep->surface, 0, nullptr);
+		uint64_t t3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		keep->lastSeed = IOSurfaceGetSeed(keep->surface); // our own write: no upload next time
+		static std::atomic<int> n{0};
+		if ((++n & 63) == 1)
+			anaLog("IOSurface write-back %ux%u: lock %.2f ms, copy %.2f ms, unlock %.2f ms", w, h, (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6);
 	};
 }
 

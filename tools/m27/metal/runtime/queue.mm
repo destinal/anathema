@@ -379,11 +379,17 @@ struct AnaSlot {
 	_slotHeld = YES;
 	_needSegment = YES;
 	_kStart = hostTime();
+	long live = ++gLiveCommandBuffers, made = ++gMadeCommandBuffers;
+	if ((made & 255) == 0) // a leak of command buffers (and what they keep) shows here
+		anaLog("command buffers: %ld made, %ld alive", made, live);
 	return self;
 }
 
+static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
+
 - (void)dealloc
 {
+	--gLiveCommandBuffers;
 	if (_slotHeld) // never committed: its place in the queue's count is free again
 		[_queue releaseSlot];
 	for (auto &u : _uploads)
