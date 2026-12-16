@@ -42,7 +42,7 @@ def main():
             continue
         if name == "shell":
             print(f"$ {args['cmd']}")
-            r = subprocess.run(args["cmd"], shell=True, capture_output=True, text=True)
+            r = subprocess.run(args["cmd"], shell=True, capture_output=True, text=True, errors="replace")
             print((r.stdout + r.stderr).rstrip() + "\n")
             continue
         t0 = time.time()

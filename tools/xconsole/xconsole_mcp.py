@@ -202,7 +202,7 @@ TOOLS = {
     "set_args": (t_set_args, "Replace the kernel command line for this boot only (the stick is not changed).",
                  S(line=STR("the whole command line"), append=STR("or: words to add to the current one"))),
     "patch": (t_patch, "Turn one of the loader's kernel patches on or off for this boot; returns the patch list.",
-              S(index=NUM("number in the patch list", True), on={"type": "boolean", "req": True})),
+              S(index=NUM("number in the patch list, or the patch's kernel address", True), on={"type": "boolean", "req": True})),
     "load_image": (t_load_image, "Upload a local EFI image (a new anathema-xboot build) and start it in place of this one.",
                    S(local_file=STR("the .efi file", True))),
     "cont": (t_cont, "Go on to the next stop and wait for it.", S(timeout=NUM("seconds, default 300"))),

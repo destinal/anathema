@@ -189,9 +189,14 @@ class UartInterface:
             self.tty(s)
 
     def reply(self, cmd, timeout=None):
-        """The next reply of type `cmd`; text between packets goes to unkhandler, REQ_BOOT messages are kept."""
+        """The next reply of type `cmd`; text between packets goes to unkhandler, REQ_BOOT messages are kept.
+        `timeout` bounds the whole wait (a line busy with log text must not keep it waiting for ever)."""
+        deadline = time.time() + (self.timeout if timeout is None else timeout)
         reply = b""
         while True:
+            if time.time() > deadline:
+                raise ConsoleError("timeout: no reply")
+            timeout = max(0.05, deadline - time.time())
             if not reply or reply[-1] != 255:
                 reply = self.readfull(1, timeout)
                 if reply != b"\xff":
@@ -423,7 +428,11 @@ class XConsole:
         return self.data(P_X_PATCHES).decode()
 
     def patch(self, index, on):
-        self.call(P_X_PATCH_SET, index, 1 if on else 0)
+        """`index` in the patch list, or the patch's kernel address."""
+        if index >= 0xFFFFFF8000000000:
+            self.call(P_X_PATCH_SET, (1 << 64) - 1, 1 if on else 0, index)
+        else:
+            self.call(P_X_PATCH_SET, index, 1 if on else 0)
 
     def log(self, offset=0):
         d = self.data(P_X_LOG, offset)

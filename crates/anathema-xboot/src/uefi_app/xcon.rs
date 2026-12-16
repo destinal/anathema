@@ -1111,6 +1111,13 @@ fn session(c: &mut Con, fs: &mut FileSystem) -> Flow {
             last_rx = rdtsc();
         }
         let b = pending.pop_front().unwrap();
+        // a client that lost track (or a new one) sends the wake sequence again: tell it where the loader is
+        if c.chans[ai].matcher.feed(b) && !c.chans[ai].framer.collecting() {
+            c.line.clear();
+            c.chans[ai].send(&wake::ack());
+            c.chans[ai].send(&Reply::boot(proto::START_BOOT, c.xb.stage as u32, 0).encode());
+            continue;
+        }
         let fed = c.chans[ai].framer.feed(b);
         let after = match fed {
             // a packet does not change the mode: typed commands and packets can follow each other
@@ -1349,7 +1356,13 @@ fn act(c: &mut Con, fs: &mut FileSystem, ai: usize, a: After) -> Option<Flow> {
 fn start_image(data: &[u8]) -> String {
     use uefi::proto::loaded_image::LoadedImage;
     let me = boot::image_handle();
-    let (dev, path) = match boot::open_protocol_exclusive::<LoadedImage>(me) {
+    let get = |h: Handle| unsafe {
+        boot::open_protocol::<LoadedImage>(
+            boot::OpenProtocolParams { handle: h, agent: me, controller: None },
+            boot::OpenProtocolAttributes::GetProtocol,
+        )
+    };
+    let (dev, path) = match get(me) {
         Ok(li) => (li.device(), li.file_path().map(|p| p as *const _ as *const u8)),
         Err(_) => (None, None),
     };
@@ -1358,26 +1371,28 @@ fn start_image(data: &[u8]) -> String {
         Err(e) => return alloc::format!("xconsole: LoadImage failed: {:?}", e.status()),
     };
     // a buffer has no device: give it ours, so it finds \anathema on the same volume
-    if let Ok(mut li) = boot::open_protocol_exclusive::<LoadedImage>(h) {
-        #[repr(C)]
-        struct Raw {
-            revision: u32,
-            parent: *mut u8,
-            system_table: *mut u8,
-            device: *mut u8,
-            file_path: *const u8,
-        }
-        let raw = &mut *li as *mut LoadedImage as *mut Raw;
-        unsafe {
-            if let Some(d) = dev {
+    let given = match (get(h), dev) {
+        (Ok(mut li), Some(d)) => {
+            #[repr(C)]
+            struct Raw {
+                revision: u32,
+                parent: *mut u8,
+                system_table: *mut u8,
+                device: *mut u8,
+                file_path: *const u8,
+            }
+            let raw = &mut *li as *mut LoadedImage as *mut Raw;
+            unsafe {
                 (*raw).device = d.as_ptr() as *mut u8;
+                if let Some(p) = path {
+                    (*raw).file_path = p;
+                }
             }
-            if let Some(p) = path {
-                (*raw).file_path = p;
-            }
+            true
         }
-    }
-    com1("xconsole: starting the uploaded image\n");
+        _ => false,
+    };
+    com1(if given { "xconsole: starting the uploaded image on this boot volume\n" } else { "xconsole: starting the uploaded image (no boot volume handed over)\n" });
     // the new loader brings its own console up; ours is quiet until it returns
     ON.store(false, SeqCst);
     let r = boot::start_image(h);

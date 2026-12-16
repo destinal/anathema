@@ -23,7 +23,7 @@ numbers: 0x1f is hex, 31 decimal. Every write is noted in boot.log (write=0 in \
   vars | var GUID NAME       UEFI variables
   ls [PATH] | cat PATH | hd PATH   files on the boot volume
   args | args NEW LINE...    the kernel command line, or a new one for this boot
-  patches | patch N on|off   the loader's kernel patches, on or off for this boot
+  patches | patch N|VA on|off   the loader's kernel patches, on or off for this boot
   usbmap | dt | bootlog      what the loader prepared (at the ready stop)
   log [N] | prevlog [N] | report   this run's log, the previous kernel run's log, report.txt (last N lines)
   watchdog                   the kernel timer and the TCO watchdog, and whether the timer fired last run
@@ -427,7 +427,9 @@ pub fn run_line(d: &mut Dispatcher, m: &mut dyn Machine, line: &str, out: &mut d
         }
         "patch" => match (n(1), t.get(2).copied()) {
             (Some(i), Some(v @ ("on" | "off"))) => {
-                if call(d, m, P_X_PATCH_SET, &[i, (v == "on") as u64]).is_some() {
+                // a number in the list, or the patch's kernel address
+                let a = if i >= 0xffff_ff80_0000_0000 { [u64::MAX, (v == "on") as u64, i] } else { [i, (v == "on") as u64, 0] };
+                if call(d, m, P_X_PATCH_SET, &a).is_some() {
                     let _ = writeln!(s, "patch {} {} for this boot", i, v);
                 }
             }

@@ -132,7 +132,7 @@ memmap                     the UEFI memory map
 vars | var GUID NAME       UEFI variables
 ls [PATH] | cat PATH | hd PATH   files on the boot volume
 args | args NEW LINE...    the kernel command line, or a new one for this boot
-patches | patch N on|off   the loader's kernel patches, on or off for this boot
+patches | patch N|VA on|off   the loader's kernel patches, on or off for this boot
 usbmap | dt | bootlog      what the loader prepared (at the ready stop)
 log [N] | prevlog [N] | report   this run's log, the previous kernel run's log, report.txt (last N lines)
 watchdog                   the kernel timer and the TCO watchdog, and whether the timer fired last run
