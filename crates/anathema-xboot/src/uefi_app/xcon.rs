@@ -1113,8 +1113,8 @@ fn session(c: &mut Con, fs: &mut FileSystem) -> Flow {
         let b = pending.pop_front().unwrap();
         let fed = c.chans[ai].framer.feed(b);
         let after = match fed {
+            // a packet does not change the mode: typed commands and packets can follow each other
             Fed::Started => {
-                c.mode = Mode::Proxy;
                 c.line.clear();
                 None
             }

@@ -80,3 +80,29 @@ with its disclaimer, is in each file.)
 of macOS 27.3 that a driver needs in order to interoperate with them: the exported method symbol names in each
 class's vtable, in slot order. They were written by a separate team as part of a clean-room process and contain
 no Apple code; see `tools/m27/kext/AnxWiFi80211/README.md`.
+
+## m1n1 1.9.9 (the loader's remote console)
+
+The remote console of `crates/anathema-xboot` speaks m1n1's uartproxy protocol so m1n1's own proxy clients work
+with it. `crates/anathema-xboot/src/console/proto.rs` (the packet layout, its constants and the checksum) and the
+opcode numbers and argument order in `src/console/cmd.rs` follow m1n1 1.9.9 `src/uartproxy.c`, `src/uartproxy.h`,
+`src/proxy.c` and `src/proxy.h`; `tools/xconsole/xconsole.py`'s `UartInterface` follows `proxyclient/m1n1/proxy.py`
+of the same release. Those files carry `SPDX-License-Identifier: MIT`; release 1.9.9 is the last before m1n1's
+relicensing, and nothing was taken from its GPL-only files or from any later release.
+
+MIT License
+
+Copyright The Asahi Linux Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

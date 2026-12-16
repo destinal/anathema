@@ -759,6 +759,10 @@ fn xboot_state_args_and_patches() {
     let info = run(&mut d, &mut m, P_X_INFO, &[]).1;
     assert_eq!((info & 0xff, info >> 8 & 1, info >> 16 & 0xff, info >> 32), (X_VERSION, 0, 1, 64));
     assert_eq!(d.run(&mut m, P_X_BOOT, [1, 0, 0, 0, 0, 0]).after, After::Continue);
+    assert_eq!(d.run(&mut m, P_X_BOOT, [1, 0, 0, 0, 0, 0]).retval, 1, "at start there is a ready stop to come");
+    m.xb().stage = Stage::Ready;
+    assert_eq!(d.run(&mut m, P_X_BOOT, [1, 0, 0, 0, 0, 0]).retval, 0, "after ready the loader boots");
+    m.xb().stage = Stage::Start;
     assert_eq!(d.run(&mut m, P_X_BOOT, [0; 6]).after, After::Boot);
     assert_eq!(d.run(&mut m, P_EXIT, [0; 6]).after, After::Boot);
     assert_eq!(d.run(&mut m, P_REBOOT, [0; 6]).after, After::Reboot);

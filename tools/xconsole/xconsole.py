@@ -503,7 +503,8 @@ class XConsole:
         self.call(P_X_LOAD_IMAGE, p, len(data))
 
     def cont(self):
-        self.call(P_X_BOOT, 1)
+        """Goes on; True when the loader will stop again (at `ready`), False when it boots."""
+        return self.call(P_X_BOOT, 1) == 1
 
     def boot(self):
         self.call(P_X_BOOT, 0)
@@ -621,8 +622,10 @@ def run(xc, c, a):
         xc.load_image(open(rest[0], "rb").read())
         print("image started")
     elif w == "cont":
-        xc.cont()
-        print(f"stopped at: {xc.wait_stop()}")
+        if xc.cont():
+            print(f"stopped at: {xc.wait_stop()}")
+        else:
+            print("no stop after this one: booting")
     elif w == "boot":
         xc.boot()
     elif w == "reboot":

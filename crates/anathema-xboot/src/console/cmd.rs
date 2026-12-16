@@ -953,7 +953,11 @@ impl Dispatcher {
                     }
                 }
             }
-            P_X_BOOT => Outcome { status: S_OK, retval: 0, after: if a[0] == 1 { After::Continue } else { After::Boot } },
+            P_X_BOOT => {
+                // (1 = go on to the next stop, 0 = boot) -> 1 when there is a next stop to wait for
+                let more = a[0] == 1 && m.xb().stage == Stage::Start;
+                Outcome { status: S_OK, retval: more as u64, after: if a[0] == 1 { After::Continue } else { After::Boot } }
+            }
             P_X_LOAD_IMAGE => {
                 if !self.write_ok {
                     return err(S_DENIED);
