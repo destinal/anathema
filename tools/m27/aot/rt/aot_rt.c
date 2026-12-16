@@ -38,7 +38,7 @@ extern const char aot_name[] __attribute__((visibility("hidden")));
 
 void aot_enter_c(eframe *f);
 u64 aot_svc_raw(u64 nr, u64 *args, u64 *carry);
-void aot_go_enter(cpu_t *c, u64 *lo, u64 *hi);
+int aot_go_enter(cpu_t *c, u64 *lo, u64 *hi);
 u64 aot_gs_read(u64 slot);
 
 #define ARM_STACK (8ull << 20)
@@ -731,7 +731,7 @@ void aot_enter_c(eframe *f) {
     for (int i = 0; i < 8; i++)
         c->v[i] = f->xmm[i];
     u64 glo = 0, ghi = 0, go = aot_is_go();
-    if (go) aot_go_enter(c, &glo, &ghi);
+    if (go && aot_go_enter(c, &glo, &ghi)) goto done; /* a fault handled by the runtime */
     u64 top = (u64)pthread_get_stackaddr_np(pthread_self());
     u64 nw = readable_words((u64)&f->rsp[3], top - pthread_get_stacksize_np(pthread_self()), top);
     u64 sp = (c->sp - 128) & ~15ull;
@@ -754,6 +754,7 @@ void aot_enter_c(eframe *f) {
         c->stack_lo = glo;
         c->stack_hi = ghi;
     }
+done:
     /* an exception that no lifted frame took goes on in the x86 caller: aot_enter resumes it */
     f->exc = CEXC(c);
     CEXC(c) = 0;
@@ -1461,20 +1462,37 @@ static void go_env(cpu_t *c) {
  * with sigaltstack and SA_ONSTACK) runs its arm handler there too. Go's sigtrampgo checks that its sp is on that
  * stack and throws "non-Go code set up signal handler without SA_ONSTACK flag" otherwise. The arm frames take the lower
  * half of it (x86 frames grow down from where the kernel put them, near the top), and the stack bounds follow for the
- * time of the call. *lo, *hi: the bounds to restore after (0 when unchanged). Also GODEBUG for main. */
-void aot_go_enter(cpu_t *c, u64 *lo, u64 *hi) {
+ * time of the call. *lo, *hi: the bounds to restore after (0 when unchanged). Also GODEBUG for main.
+ * A fault of translated code (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP not sent by kill) is not given to Go's handler:
+ * it would read the x86 signal context as an arm one, find no pc of its own and hang in a traceback of garbage (Zen:
+ * "SIGSEGV ... PC=0x0", then 99% CPU). The runtime's crash report names the arm caller and the process ends; a Go
+ * panic for a nil dereference cannot be made from a translated context anyway. Returns 1 when the entry is done. */
+int aot_go_enter(cpu_t *c, u64 *lo, u64 *hi) {
     *lo = *hi = 0;
     go_env(c);
     stack_t ss;
     u64 here = (u64)__builtin_frame_address(0);
-    if (sigaltstack(NULL, &ss) || !(ss.ss_flags & SS_ONSTACK)) return;
+    if (sigaltstack(NULL, &ss) || !(ss.ss_flags & SS_ONSTACK)) return 0;
     u64 b = (u64)ss.ss_sp, e = b + ss.ss_size;
-    if (here < b || here >= e || (c->sp >= b && c->sp < e)) return; /* not on it, or the arm frames already are */
+    if (here < b || here >= e) return 0; /* not a signal handler's entry */
+    int sig = (int)c->x[0];
+    siginfo_t *si = (siginfo_t *)c->x[1];
+    if ((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == 8 /* SIGFPE */ || sig == SIGTRAP) && si && c->x[2] &&
+        si->si_code != 0x10001 /* SI_USER */) {
+        if (sig == SIGILL) aot_sigill(sig, si, (void *)c->x[2]); /* an entry without room goes on; else a crash */
+        else {
+            signal(sig, SIG_DFL);
+            aot_crash(sig, si, (void *)c->x[2]);
+        }
+        return 1;
+    }
+    if (c->sp >= b && c->sp < e) return 0; /* the arm frames already are on it */
     *lo = c->stack_lo;
     *hi = c->stack_hi;
     c->stack_lo = b;
     c->stack_hi = b + ss.ss_size / 2;
     c->sp = (c->stack_hi - 64) & ~15ull;
+    return 0;
 }
 
 void aot_go_leave(cpu_t *c) {
