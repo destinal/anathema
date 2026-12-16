@@ -53,6 +53,8 @@ def norm(s):
     s = re.sub(r"0x[0-9a-f]+", "0x?", s)
     s = re.sub(r"\b[0-9a-f]{8,}\b", "?", s)
     s = re.sub(r"\[([^\]:]+):\d+[^\]]*\]", r"[\1]", s)
+    s = re.sub(r"\(\d+\)", "(?)", s)
+    s = re.sub(r"\(\d+\)", "(?)", s)
     return re.sub(r"\s+", " ", s).strip()
 
 
@@ -229,12 +231,22 @@ def classify(lab, token, run_name):
             sig_parts.append(mine[0]["signal"] or mine[0]["type"] or "crash")
         if rt_msgs:
             sig_parts.append(rt_msgs[0].split("]: ", 1)[-1][:120])
+        # what the app or the frameworks said on the way down: an AppKit/Foundation assertion, an uncaught exception,
+        # a Rust panic or Swift fatal error. It names the cause far better than abort's frames do
+        said = (err + "\n" + text(os.path.join(rd, "unified-errors.txt"))).splitlines()
+        why = next((re.sub(r".*?(\*\*\* Assertion failure in .*)", r"\1", l) for l in said if "*** Assertion failure in" in l), None) \
+            or next((l for l in said if re.search(r"Terminating app due to uncaught exception|Rust cannot catch foreign|"
+                                                  r"panicked at|Fatal error:|EXCEPTIONS: throwing", l)), None) \
+            or next((l.split(": ", 1)[-1] for l in detail_lines if " msg " in l and "abort() called" not in l), None)
         if mine:
-            sig_parts.append(mine[0]["first_frame"])
-            if mine[0]["asi"]:
+            if mine[0]["first_frame"] and not mine[0]["first_frame"].startswith("? "):
+                sig_parts.append(mine[0]["first_frame"])
+            if mine[0]["asi"] and not why:
                 sig_parts.append(norm(mine[0]["asi"])[:120])
-        elif detail_lines:
+        elif detail_lines and not why:
             sig_parts.append(norm(detail_lines[0])[:140])
+        if why:
+            sig_parts.append(norm(re.sub(r"^\S+ \S+ +\w+ +\S+\[[^\]]*\] (\[[^\]]*\] )?", "", why))[:140])
         r.update(outcome="crash", signature=" | ".join(sig_parts),
                  detail=" / ".join(([crash_lines[0]] if crash_lines else []) + rt_msgs[:2] + detail_lines[:3] +
                                    ([" < ".join(mine[0]["top"][:5])] if mine else []))[:900])
