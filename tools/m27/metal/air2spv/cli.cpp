@@ -46,6 +46,18 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--subgroup") && i + 1 < argc) opt.subgroupSize = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--no-bounds")) opt.boundsChecks = false;
 		else if (!strcmp(argv[i], "--no-float64")) opt.float64 = false;
+		else if (!strcmp(argv[i], "--vs") && i + 2 < argc) { // fragment: link against this vertex function
+			std::ifstream vin(argv[i + 1], std::ios::binary);
+			std::vector<char> vd((std::istreambuf_iterator<char>(vin)), {});
+			std::vector<uint32_t> vspv;
+			air2spv::KernelInfo vki;
+			if (!air2spv::translate(vd.data(), vd.size(), argv[i + 2], opt, vspv, vki, err)) {
+				fprintf(stderr, "air2spv: vertex %s: %s\n", argv[i + 2], err.c_str());
+				return 1;
+			}
+			opt.link = vki.varyings;
+			i += 2;
+		}
 	}
 	std::vector<uint32_t> spv;
 	air2spv::KernelInfo ki;
@@ -70,7 +82,18 @@ int main(int argc, char **argv)
 		for (size_t i = 0; i < ki.threadgroupArgs.size(); i++)
 			j << (i ? "," : "") << "{\"index\":" << ki.threadgroupArgs[i].index << ",\"align\":" << ki.threadgroupArgs[i].typeAlign << "}";
 		j << "],\"static_tg\":" << ki.staticThreadgroupBytes << ",\"const_bytes\":" << ki.constantData.size()
-		  << ",\"barrier\":" << ki.usesBarrier << ",\"simd\":" << ki.usesSimdgroup << ",\"simd_emulated\":" << ki.simdEmulated << "}\n";
+		  << ",\"barrier\":" << ki.usesBarrier << ",\"simd\":" << ki.usesSimdgroup << ",\"simd_emulated\":" << ki.simdEmulated;
+		auto list = [&](const char *name, const std::vector<air2spv::IfaceVar> &v) {
+			j << ",\"" << name << "\":[";
+			for (size_t i = 0; i < v.size(); i++)
+				j << (i ? "," : "") << "{\"location\":" << v[i].location << ",\"comps\":" << v[i].comps << ",\"kind\":\"" << v[i].kind
+				  << "\",\"key\":\"" << esc(v[i].key) << "\"}";
+			j << "]";
+		};
+		list("vertex_inputs", ki.vertexInputs);
+		list("varyings", ki.varyings);
+		list("render_targets", ki.renderTargets);
+		j << ",\"stage\":" << (int)ki.stage << ",\"depth\":" << ki.writesDepth << ",\"discard\":" << ki.usesDiscard << "}\n";
 		std::ofstream o(info);
 		o << j.str();
 		if (!ki.constantData.empty()) {

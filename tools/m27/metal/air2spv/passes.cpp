@@ -51,8 +51,13 @@ static void unifyReturns(Function &F)
 	if (rets.size() < 2)
 		return;
 	BasicBlock *exit = BasicBlock::Create(F.getContext(), "ana.return", &F);
-	ReturnInst::Create(F.getContext(), nullptr, exit);
+	PHINode *phi = nullptr;
+	if (!F.getReturnType()->isVoidTy()) // vertex and fragment functions return their outputs
+		phi = PHINode::Create(F.getReturnType(), (unsigned)rets.size(), "ana.retval", exit);
+	ReturnInst::Create(F.getContext(), phi, exit);
 	for (ReturnInst *r : rets) {
+		if (phi)
+			phi->addIncoming(r->getReturnValue(), r->getParent());
 		BranchInst::Create(exit, r->getParent());
 		r->eraseFromParent();
 	}

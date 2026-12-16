@@ -23,8 +23,25 @@ struct ThreadgroupArg {
 	std::string typeName, argName;
 };
 
+enum class Stage { Kernel, Vertex, Fragment };
+
+// a 32-bit-component interface value: vertex input, varying, render target
+struct IfaceVar {
+	uint32_t location = 0; // vertex input: [[attribute(n)]]; varying: assigned by the vertex function; target: n
+	uint32_t comps = 4;
+	char kind = 'f'; // 'f' float, 'i' int, 'u' uint
+	std::string key; // varyings: user(...) / generated(...) name, the link key (spec 03 §14.4)
+	uint32_t index = 0; // render targets: dual-source index
+};
+
 struct KernelInfo {
 	std::string name;
+	Stage stage = Stage::Kernel;
+	std::vector<IfaceVar> vertexInputs;  // vertex: stage_in attributes
+	std::vector<IfaceVar> varyings;      // vertex: outputs; fragment: inputs (with the vertex's locations)
+	std::vector<IfaceVar> renderTargets; // fragment: [[color(n)]] outputs
+	bool returnsVoid = false;            // vertex function without outputs: no rasterization
+	bool writesDepth = false, writesPointSize = false, usesDiscard = false;
 	std::vector<BufferArg> buffers;
 	std::vector<ThreadgroupArg> threadgroupArgs;
 	uint32_t staticThreadgroupBytes = 0; // the kernel's own threadgroup variables
@@ -45,7 +62,13 @@ struct Options {
 	bool boundsChecks = true;          // range-check accesses through bound buffer arguments (spec 03 §3.8)
 	bool validate = false;             // the CLI runs spirv-val itself; the runtime may set this
 	bool infNanPreserve = true;        // shaderSignedZeroInfNanPreserveFloat32/16 (VK_KHR_shader_float_controls)
+	// fragment functions: the vertex function's outputs (KernelInfo::varyings of the vertex translation); inputs
+	// are matched by key, a missing key is a link error (spec 03 §14.4)
+	std::vector<IfaceVar> link;
 };
+
+// the stage of a function (kernel, vertex, fragment); false if the module does not declare it as an entry
+bool functionStage(const void *bitcode, size_t size, const std::string &name, Stage &stage, std::string &error);
 
 // the entry points of a module (kernels only at T1)
 bool listKernels(const void *bitcode, size_t size, std::vector<std::string> &names, std::string &error);

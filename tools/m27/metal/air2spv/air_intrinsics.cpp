@@ -97,6 +97,31 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 	(void)fast;
 	bool sgn = rest.rfind("s.", 0) == 0, uns = rest.rfind("u.", 0) == 0;
 
+	// ---- fragment functions (03 §16.3, §16.4) ----
+	if (op == "discard_fragment") {
+		if (stage != Stage::Fragment)
+			throw Unsupported("discard_fragment outside a fragment function");
+		// demote: the invocation stays a helper for derivatives, with no further side effects
+		b.extension("SPV_EXT_demote_to_helper_invocation");
+		b.capability(spv::CapabilityDemoteToHelperInvocation);
+		info.usesDiscard = true;
+		b.opNoResult(spv::OpDemoteToHelperInvocation, {});
+		return 0;
+	}
+	if (op == "dfdx" || op == "dfdy" || op == "fwidth") {
+		if (stage != Stage::Fragment)
+			throw Unsupported("derivatives outside a fragment function");
+		spv::Op o = op == "dfdx" ? spv::OpDPdx : op == "dfdy" ? spv::OpDPdy : spv::OpFwidth;
+		Type *s = t->getScalarType();
+		if (s->isHalfTy()) { // derivatives are 32-bit only in Vulkan
+			unsigned n = isa<FixedVectorType>(t) ? cast<FixedVectorType>(t)->getNumElements() : 1;
+			Id f32 = n == 1 ? b.tFloat(32) : b.tVec(b.tFloat(32), n);
+			Id w = b.op(spv::OpFConvert, f32, {arg(0)});
+			return b.op(spv::OpFConvert, ty(), {b.op(o, f32, {w})});
+		}
+		return b.op(o, ty(), {arg(0)});
+	}
+
 	// ---- barriers and fences (02 §9.1; 03 §4) ----
 	if (op == "wg") { // air.wg.barrier(mem_flags, order, scope)
 		int64_t flags = constArg(ci, 0);

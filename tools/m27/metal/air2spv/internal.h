@@ -31,6 +31,7 @@ struct Unsupported : std::runtime_error {
 
 struct ArgRole;
 std::string mdString(const llvm::Metadata *m);
+ArgRole parseArgNode(const llvm::MDNode *n, unsigned first);
 std::string typeName(llvm::Type *t);
 std::unique_ptr<llvm::Module> loadModule(llvm::LLVMContext &ctx, const void *data, size_t size);
 
@@ -63,6 +64,25 @@ public:
 	void prepare();
 	void scan();
 	Id globalAddress(llvm::GlobalVariable *g);
+
+	// graphics.cpp: vertex and fragment interfaces
+	Stage stage = Stage::Kernel;
+	bool earlyTests = false;
+	struct Output {
+		ArgRole r;
+		Id var = 0;       // the Output variable
+		Id varType = 0;   // its type (32-bit components)
+		llvm::Type *t = nullptr; // the LLVM type of the returned member, once known
+	};
+	std::vector<Output> outputs;
+	void parseOutputs(const llvm::MDNode *list);
+	void emitStageInputs();
+	void emitReturn(llvm::Value *v);
+	void stageModes();
+	Id ifaceType(llvm::Type *t, IfaceVar &iv);       // 32-bit-component type for an interface value
+	Id toIface(Id v, llvm::Type *t, Id ifType);       // a value of type t into an interface type
+	Id fromIface(Id v, llvm::Type *t, Id ifType);     // and back
+	Id bufferArg(unsigned i);                          // a buffer argument's address (kernel and graphics)
 
 	// cfg.cpp
 	void emitBlocks();

@@ -97,17 +97,27 @@ static const std::map<std::string, int> kArgKeys = {
 	{"air.address_space", 1}, {"air.buffer_size", 1}, {"air.arg_type_size", 1}, {"air.arg_type_align_size", 1},
 	{"air.struct_type_info", 1}, {"air.arg_type_name", 1}, {"air.arg_name", 1}, {"air.arg_unused", 0},
 	{"air.location_count", 1},
+	// vertex and fragment interfaces (spec 02 §7.2)
+	{"air.center", 0}, {"air.centroid", 0}, {"air.perspective", 0}, {"air.no_perspective", 0}, {"air.flat", 0},
+	{"air.depth_qualifier", 1}, {"air.invariant", 0},
 };
 
-static ArgRole parseArgNode(const MDNode *n)
+ArgRole parseArgNode(const MDNode *n, unsigned first)
 {
 	ArgRole r;
-	unsigned i = 1;
+	unsigned i = first;
 	if (i < n->getNumOperands() && mdString(n->getOperand(i)) == "air.function_constant")
 		throw Unsupported("function-constant-predicated arguments (T3)");
 	r.role = mdString(n->getOperand(i++));
 	if (r.role.empty())
 		throw Unsupported("malformed AIR argument node: no role");
+	// roles with operands of their own before the keys: the link key of a varying, the render target's index
+	int lead = (r.role == "air.vertex_output" || r.role == "air.fragment_input") ? 1 : r.role == "air.render_target" ? 2 : 0;
+	for (int j = 0; j < lead; j++) {
+		if (i >= n->getNumOperands())
+			throw Unsupported("malformed AIR: " + r.role + " lacks operands");
+		r.keys["@"].push_back(n->getOperand(i++));
+	}
 	while (i < n->getNumOperands()) {
 		std::string k = mdString(n->getOperand(i++));
 		auto it = kArgKeys.find(k);
@@ -199,6 +209,12 @@ std::string typeName(Type *t)
 Id Translator::constant(Constant *c)
 {
 	Type *t = c->getType();
+	// LLVM's vector splats of one ConstantInt/ConstantFP (`splat (i32 1)`): a composite of the scalar
+	if (auto *vt = dyn_cast<FixedVectorType>(t))
+		if (isa<ConstantInt>(c) || isa<ConstantFP>(c)) {
+			Id s = constant(c->getSplatValue());
+			return b.cComposite(mapType(t), std::vector<Id>(vt->getNumElements(), s));
+		}
 	if (auto *ci = dyn_cast<ConstantInt>(c)) {
 		if (t->isIntegerTy(1))
 			return b.cBool(ci->isOne());
@@ -251,19 +267,26 @@ Id Translator::value(Value *v)
 
 void Translator::run(std::vector<uint32_t> &out)
 {
-	NamedMDNode *kernels = M.getNamedMetadata("air.kernel");
 	MDNode *entry = nullptr;
-	if (kernels)
-		for (MDNode *n : kernels->operands())
-			if (n->getNumOperands() >= 3 && cast<ValueAsMetadata>(n->getOperand(0))->getValue() == &F)
-				entry = n;
+	for (auto [md, st] : {std::pair{"air.kernel", Stage::Kernel}, {"air.vertex", Stage::Vertex}, {"air.fragment", Stage::Fragment}})
+		if (NamedMDNode *list = M.getNamedMetadata(md))
+			for (MDNode *n : list->operands())
+				if (n->getNumOperands() >= 3 && n->getOperand(0) && cast<ValueAsMetadata>(n->getOperand(0))->getValue() == &F) {
+					entry = n;
+					stage = st;
+				}
 	if (!entry)
-		throw Unsupported("'" + F.getName().str() + "' is not a kernel (vertex/fragment functions are T2)");
+		throw Unsupported("'" + F.getName().str() + "' is not a kernel, vertex or fragment function");
 	info.name = F.getName().str();
+	info.stage = stage;
+	if (stage != Stage::Kernel)
+		parseOutputs(cast<MDNode>(entry->getOperand(1)));
 	for (unsigned i = 3; i < entry->getNumOperands(); i++) {
 		auto *attr = dyn_cast<MDNode>(entry->getOperand(i));
 		std::string k = attr ? mdString(attr->getOperand(0)) : mdString(entry->getOperand(i));
-		if (k == "air.max_work_group_size")
+		if (k == "air.early_fragment_tests" && stage == Stage::Fragment)
+			earlyTests = true;
+		else if (k == "air.max_work_group_size")
 			info.maxTotalThreadsPerThreadgroup = (uint32_t)mdInt(attr->getOperand(1));
 		else if (k == "air.work_group_size")
 			for (int j = 0; j < 3; j++)
@@ -278,7 +301,7 @@ void Translator::run(std::vector<uint32_t> &out)
 		auto *n = cast<MDNode>(inputs->getOperand(i));
 		if (mdInt(n->getOperand(0)) != (int64_t)i)
 			throw Unsupported("malformed AIR: argument node order");
-		roles.push_back(parseArgNode(n));
+		roles.push_back(parseArgNode(n, 1));
 	}
 
 	// fast math: the compile options say whether IEEE semantics are required (03 §9)
@@ -307,14 +330,20 @@ void Translator::setupModule()
 	tBool = b.tBool();
 	tV3 = b.tVec(tU32, 3);
 
-	// push constant: the argument block's address
-	Id pc = b.tStruct({tU64}, "ana_push");
+	// push constant: the argument blocks' addresses (kernel and vertex: the first, fragment: the second)
+	Id pc = b.tStruct({tU64, tU64}, "ana_push");
 	b.decorate(pc, spv::DecorationBlock);
 	b.memberDecorate(pc, 0, spv::DecorationOffset, {0});
+	b.memberDecorate(pc, 1, spv::DecorationOffset, {8});
 	pushVar = b.variable(b.tPtr(spv::StorageClassPushConstant, pc), spv::StorageClassPushConstant);
 	b.name(pushVar, "ana_push");
 	interface.push_back(pushVar);
 
+	if (stage != Stage::Kernel) {
+		fnId = b.newId();
+		b.name(fnId, F.getName().str());
+		return;
+	}
 	// threadgroup size: spec constants 0..2, also the dispatch's workgroup size
 	Id sx = b.cSpec(tU32, 1, ANA_SPEC_TG_X), sy = b.cSpec(tU32, 1, ANA_SPEC_TG_Y), sz = b.cSpec(tU32, 1, ANA_SPEC_TG_Z);
 	wgSize = b.cSpecComposite(tV3, {sx, sy, sz});
@@ -408,8 +437,14 @@ Id Translator::fitScalarBuiltin(Id u32, Type *t)
 
 void Translator::emitBuiltins()
 {
-	Id pcp = b.op(spv::OpAccessChain, b.tPtr(spv::StorageClassPushConstant, tU64), {pushVar, b.cU32(0)});
+	Id pcp = b.op(spv::OpAccessChain, b.tPtr(spv::StorageClassPushConstant, tU64), {pushVar, b.cU32(stage == Stage::Fragment ? 1 : 0)});
 	argsAddr = b.op(spv::OpLoad, tU64, {pcp});
+	if (stage != Stage::Kernel) {
+		constAddr = argsU64(ANA_ARGS_OFF_CONST);
+		inactive = b.cBool(false);
+		emitStageInputs(); // graphics.cpp
+		return;
+	}
 	Id local = b.op(spv::OpLoad, tV3, {inLocalId}); // replaced below by the index-derived position
 	Id group = b.op(spv::OpLoad, tV3, {inGroupId});
 	Id lindex = b.op(spv::OpLoad, tU32, {inLocalIndex});
@@ -525,7 +560,10 @@ void Translator::emitFunction()
 	for (BasicBlock &bb : F)
 		labels[&bb] = b.newId();
 	Id entryLabel = labels[&F.getEntryBlock()];
-	if (!info.usesBarrier && !info.usesSimdgroup) {
+	if (stage != Stage::Kernel) {
+		b.opNoResult(spv::OpBranch, {entryLabel});
+		predicate = false;
+	} else if (!info.usesBarrier && !info.usesSimdgroup) {
 		// nothing for out-of-grid invocations to take part in: leave at once
 		Id ret = b.newId();
 		b.opNoResult(spv::OpSelectionMerge, {entryLabel, spv::SelectionControlMaskNone});
@@ -546,7 +584,10 @@ void Translator::emitFunction()
 		}
 	}
 	b.endFunction();
-	b.entryPoint(spv::ExecutionModelGLCompute, fnId, F.getName().str(), interface);
+	b.entryPoint(stage == Stage::Vertex ? spv::ExecutionModelVertex : stage == Stage::Fragment ? spv::ExecutionModelFragment
+	                                                                     : spv::ExecutionModelGLCompute,
+	             fnId, F.getName().str(), interface);
+	stageModes(); // graphics.cpp
 	if (precise && opt.infNanPreserve) {
 		// NaN and infinities must survive (x - x of inf is NaN): float controls (03 §9)
 		b.capability(spv::CapabilitySignedZeroInfNanPreserve);
@@ -557,6 +598,28 @@ void Translator::emitFunction()
 }
 
 // ---- translation entry point --------------------------------------------------------------------------------
+
+bool functionStage(const void *bitcode, size_t size, const std::string &name, Stage &stage, std::string &error)
+{
+	try {
+		LLVMContext ctx;
+		auto m = loadModule(ctx, bitcode, size);
+		for (auto [md, st] : {std::pair{"air.kernel", Stage::Kernel}, {"air.vertex", Stage::Vertex}, {"air.fragment", Stage::Fragment}})
+			if (NamedMDNode *list = m->getNamedMetadata(md))
+				for (MDNode *n : list->operands())
+					if (n->getNumOperands() && n->getOperand(0))
+						if (auto *f = dyn_cast<Function>(cast<ValueAsMetadata>(n->getOperand(0))->getValue()))
+							if (f->getName() == name) {
+								stage = st;
+								return true;
+							}
+		error = "no entry function named '" + name + "'";
+		return false;
+	} catch (const Unsupported &u) {
+		error = u.what();
+		return false;
+	}
+}
 
 bool translate(const void *bitcode, size_t size, const std::string &entry, const Options &opt,
                std::vector<uint32_t> &spirv, KernelInfo &info, std::string &error)

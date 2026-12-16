@@ -59,8 +59,10 @@ void Translator::emitBlocks()
 		exitLabel[bb] = curLabel;
 		Loop *L = LI.getLoopFor(bb);
 		if (isa<ReturnInst>(term)) {
-			if (cast<ReturnInst>(term)->getReturnValue())
+			if (stage == Stage::Kernel && cast<ReturnInst>(term)->getReturnValue())
 				throw Unsupported("a kernel that returns a value");
+			if (stage != Stage::Kernel)
+				emitReturn(cast<ReturnInst>(term)->getReturnValue()); // graphics.cpp
 			b.opNoResult(spv::OpReturn, {});
 		} else if (isa<UnreachableInst>(term)) {
 			b.opNoResult(spv::OpUnreachable, {});
