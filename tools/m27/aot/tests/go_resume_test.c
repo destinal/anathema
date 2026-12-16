@@ -12,6 +12,8 @@
 //  5: `ret x1`: a jump to x1 that keeps x30, the tail call of Go's wrapper for a method of an embedded interface
 //     (irbis-zen: webview.(*requestFinalizer).URL). Lifted as a plain return it skipped the method: the caller got
 //     its own x2 back as the error word, and fmt crashed printing that "error".
+// main has a stack canary (the itab array of case 5, -fstack-protector-strong is the default): a frame pointer or
+// frame that some case leaves wrong ends the program in __stack_chk_fail instead of exit 0.
 // Build: clang -target arm64-apple-macos14 -O1 tests/go_resume_test.c -o grt (Linux: -isysroot $SDK -fuse-ld=lld);
 //   recompile with each backend, run; the output has to match tests/go_resume_test.expected.
 #include <signal.h>
@@ -22,7 +24,7 @@
 // what makes this a Go program to m27aot (Program::go, the runtime's aot_is_go)
 __attribute__((used, section("__DATA,__go_buildinfo"))) const char buildinfo[32] = "\xff Go buildinf:";
 
-typedef struct { long pc, sp, lr, ctxt; } gobuf;
+typedef struct { long pc, sp, lr, ctxt, bp; } gobuf;
 int need = 1;
 gobuf gb;
 long t_f(long x);
@@ -42,11 +44,13 @@ __asm__(".text\n.p2align 2\n"
         "Lstart: adrp x9, _need@PAGE\n ldr w10, [x9, _need@PAGEOFF]\n cbnz w10, Lmore\n"
         " stp x29, x30, [sp, #-16]!\n mov x29, sp\n add x0, x0, x0\n bl _t_leaf\n ldp x29, x30, [sp], #16\n ret\n"
         "Lmore: mov x3, x30\n bl _t_morestack\n b Lstart\n"
-        // saves the caller's return site, sp, lr and x0, then runs newstack on its frame
+        // saves the caller's return site, sp, lr, x0 and fp, then runs newstack on its frame
         "_t_morestack: adrp x9, _gb@PAGE\n add x9, x9, _gb@PAGEOFF\n str x30, [x9]\n mov x10, sp\n str x10, [x9, #8]\n"
-        " str x3, [x9, #16]\n str x0, [x9, #24]\n stp x29, x30, [sp, #-16]!\n mov x29, sp\n bl _t_newstack\n brk #1\n"
-        // void t_gogo(gobuf *g): sp, lr, x0 from it, then a branch to its pc
-        ".globl _t_gogo\n_t_gogo: ldr x1, [x0, #8]\n mov sp, x1\n ldr x30, [x0, #16]\n ldr x1, [x0]\n ldr x0, [x0, #24]\n br x1\n"
+        " str x3, [x9, #16]\n str x0, [x9, #24]\n str x29, [x9, #32]\n stp x29, x30, [sp, #-16]!\n mov x29, sp\n bl _t_newstack\n brk #1\n"
+        // void t_gogo(gobuf *g): sp, lr, fp, x0 from it, then a branch to its pc. Go's gogo restores fp (gobuf.bp) too;
+        // without it t_f's epilogue gave main t_morestack's fp, and main's stack canary was read from the wrong frame
+        ".globl _t_gogo\n_t_gogo: ldr x1, [x0, #8]\n mov sp, x1\n ldr x30, [x0, #16]\n ldr x29, [x0, #32]\n ldr x1, [x0]\n"
+        " ldr x0, [x0, #24]\n br x1\n"
         // void t_swap(gobuf *save, gobuf *to): save the caller's return site, sp and fp; go on where `to` was saved
         ".globl _t_swap\n_t_swap: str x30, [x0]\n mov x9, sp\n str x9, [x0, #8]\n str x29, [x0, #16]\n"
         " ldr x9, [x1, #8]\n mov sp, x9\n ldr x29, [x1, #16]\n ldr x9, [x1]\n mov x0, #0\n br x9\n"
