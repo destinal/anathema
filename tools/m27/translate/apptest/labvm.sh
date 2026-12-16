@@ -36,7 +36,10 @@ up() {
 renice0() { # ananicy-cpp gives qemu-system-x86 nice 9 (Heavy_CPU); starved vcpus trip the kernel's 70 ms lock spin limit
 	local q
 	for q in $(pgrep -f "^${ANTHEM_QEMU:-qemu-system-x86_64} -name anthem: $M "); do
-		for t in /proc/$q/task/*; do renice -n 0 -p "${t##*/}" >/dev/null 2>&1 || true; done
+		# lowering a nice value someone else raised needs privilege: sudo without a prompt, if allowed
+		for t in /proc/$q/task/*; do
+			renice -n 0 -p "${t##*/}" >/dev/null 2>&1 || sudo -n renice -n 0 -p "${t##*/}" >/dev/null 2>&1 || true
+		done
 	done
 }
 

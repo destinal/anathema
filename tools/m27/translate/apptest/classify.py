@@ -13,7 +13,9 @@ Outcomes (first that applies):
   exited          ran, then left without a crash
   hung            alive at 60 s, no window or status item, and spinning (cpu time ~ wall time)
   no-ui           alive at 60 s, no window or status item, idle (a background app, or stuck waiting)
-  runs            alive at 60 s with a window or a menu bar status item
+  runs            alive at 60 s with a window or a menu bar status item (a window after a second `open` counts)
+  runs-menubar    alive, its status item exists but is not placed (known issue D6: no MenuBarAgent on these
+                  images), no window: not a translation failure
 A failure signature groups identical failures across apps; hex addresses and pids are normalised away.
 """
 import csv, glob, json, os, re, sys
@@ -85,11 +87,18 @@ def probes(run_dir):
         t = text(p)
         pids = (re.search(r"^pids (.*)$", t, re.M) or [None, ""])[1].split()
         ps = [l.split()[1:] for l in t.splitlines() if l.startswith("ps ")]
-        wins = [l.split("\t") for l in t.splitlines() if l.startswith("win ")]
+        # win: pid owner layer title WxH onscreen x y (older probes lack the last three: taken as on screen)
+        wins = [(l.split("\t") + ["1", "?", "?"])[:8] for l in t.splitlines() if l.startswith("win ")]
+        on = lambda w: w[5] == "1"
+        placed = lambda w: on(w) and (w[6], w[7]) != ("0", "0")
         out[tag] = {"pids": pids, "ps": ps,
-                    "windows": sum(1 for w in wins if len(w) > 2 and w[2] == "0"),
-                    "status_items": sum(1 for w in wins if len(w) > 2 and w[2] == "25"),
-                    "other_windows": sum(1 for w in wins if len(w) > 2 and w[2] not in ("0", "25"))}
+                    "windows": sum(1 for w in wins if w[2] == "0" and on(w)),
+                    "status_items": sum(1 for w in wins if w[2] == "25" and placed(w)),
+                    # D6: no MenuBarAgent on these images, so a status item exists but is never placed
+                    "status_unplaced": sum(1 for w in wins if w[2] == "25" and not placed(w)),
+                    "alerts": sum(1 for w in wins if w[2] == "8" and on(w)),
+                    "prompts": sum(1 for l in t.splitlines() if l.startswith("prompt ")),
+                    "other_windows": sum(1 for w in wins if w[2] not in ("0", "25", "8"))}
     return out
 
 
@@ -134,6 +143,9 @@ def classify(lab, token, run_name):
         reps = [load(p, {}) for p in glob.glob(os.path.join(gt, "logs", "*.json"))]
         r["translate_failed_files"] = sum(1 for x in reps if not x.get("ok"))
     rd = os.path.join(d, run_name)
+    voids = sorted(glob.glob(rd + "-void-*"))
+    if voids:  # earlier runs that the guest's panic/reboot voided (kept by batch.sh): noted in the row
+        r["void_runs"] = len(voids)
     run = load(os.path.join(rd, "run.json"))
     if not run:
         r.update(outcome="not-run", detail="translated, not run yet")
@@ -160,7 +172,18 @@ def classify(lab, token, run_name):
     r["status_items_60"] = (pr.get(60) or {}).get("status_items", 0)
     alive = {t: bool(p["pids"]) for t, p in pr.items()}
     r["alive"] = "/".join("y" if alive.get(t) else "n" for t in (15, 30, 60))
-    r["other_crashes"] = ";".join(sorted({f"{x['proc']}:{x['signal']}" for x in others}))
+    # system processes that crashed during the run (listed by at.sh, not copied): context, not the app's fault
+    other = re.findall(r"^other (.+?)-\d{4}-\d\d-\d\d-[\d.]+\.ips$", text(os.path.join(rd, "reports.new")), re.M)
+    r["other_crashes"] = ";".join(sorted({f"{x['proc']}:{x['signal']}" for x in others} | set(other)))
+    job = text(os.path.join(rd, "launchd-job.txt"))
+    ended = re.findall(r"exited due to (.+?), ran for (\d+)ms", job)
+    spawned = "Successfully spawned" in job
+    if ended:
+        r["exit"] = f"{ended[0][0]} after {ended[0][1]} ms"
+    if not mine and not crash_lines and ended and ended[0][0].startswith("SIG"):
+        r.update(outcome="crash", signature=f"{norm(ended[0][0])[:80]} (no crash report)",
+                 detail=f"launchd: exited due to {ended[0][0]}, ran for {ended[0][1]} ms; " + err.strip()[-300:])
+        return r
     if mine or crash_lines:
         sig_parts = []
         if crash_lines:
@@ -180,6 +203,11 @@ def classify(lab, token, run_name):
                  detail=" / ".join(([crash_lines[0]] if crash_lines else []) + rt_msgs[:2] + detail_lines[:3] +
                                    ([" < ".join(mine[0]["top"][:5])] if mine else []))[:900])
         return r
+    if not any(alive.values()) and spawned and ended and ended[0][0].startswith("exit("):
+        # started and left by itself before the first probe (a helper that does its job and quits, or a refusal)
+        r.update(outcome="exited", signature=f"exited at once: {ended[0][0]}",
+                 detail=f"launchd: exited due to {ended[0][0]}, ran for {ended[0][1]} ms; " + err.strip()[-200:])
+        return r
     if not any(alive.values()):
         open_txt = run.get("launch", "")
         sysl = text(os.path.join(rd, "unified-system.txt"))
@@ -192,11 +220,22 @@ def classify(lab, token, run_name):
                  detail=(why or open_txt)[:400])
         return r
     if not alive.get(60):
-        r.update(outcome="exited", signature="exited without a crash", detail=err.strip()[-300:])
+        r.update(outcome="exited", signature="exited without a crash" + (f": {ended[0][0]}" if ended else ""),
+                 detail=(r.get("exit", "") + "; " + err.strip()[-300:]).strip("; "))
         return r
     p60 = pr[60]
-    if p60["windows"] or p60["status_items"]:
-        r.update(outcome="runs", detail=f"{p60['windows']} windows, {p60['status_items']} status items at 60 s")
+    p35 = pr.get(35) or {}
+    r["prompts"] = len(run.get("prompts") or [])
+    r["status_unplaced_60"] = p60["status_unplaced"]
+    note = (f"; {r['prompts']} permission prompt(s) dismissed" if r["prompts"] else "") + \
+        (f"; {len(voids)} earlier run(s) void (guest panic)" if voids else "")
+    if p60["windows"] or p60["status_items"] or p35.get("windows"):
+        r.update(outcome="runs", detail=f"{p60['windows']} windows, {p60['status_items']} status items at 60 s"
+                 + (f", {p35['windows']} after a second open" if p35.get("windows") else "") + note)
+        return r
+    if p60["status_unplaced"] or p35.get("status_unplaced"):
+        r.update(outcome="runs-menubar",
+                 detail=f"menu-bar app; status item not placed (D6: no MenuBarAgent on this image){note}")
         return r
     spin = False
     try:
@@ -222,14 +261,14 @@ def main(lab, run_name):
         rows.append(r)
     suffix = "" if run_name == "run" else "-guest"
     cols = ["token", "name", "version", "licence", "size", "kind", "uses", "machos", "translated", "translate_secs",
-            "translate_failed_files", "traps", "outcome", "alive", "windows_60", "status_items_60", "signature",
+            "translate_failed_files", "traps", "outcome", "exit", "void_runs", "prompts", "status_unplaced_60", "alive", "windows_60", "status_items_60", "signature",
             "other_crashes", "url", "sha256", "detail"]
     with open(os.path.join(lab, f"results{suffix}.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, cols, extrasaction="ignore")
         w.writeheader(); w.writerows(rows)
     groups = defaultdict(list)
     for r in rows:
-        if r["outcome"] not in ("runs", "skip", "not-run") and r["signature"]:
+        if r["outcome"] not in ("runs", "runs-menubar", "skip", "not-run") and r["signature"]:
             groups[(r["outcome"], r["signature"])].append(r["token"])
     counts = defaultdict(int)
     for r in rows:
@@ -248,7 +287,8 @@ def main(lab, run_name):
         md.append(f"| {r['name']} ({r['token']}) | {r['version']} | {r['licence']} | "
                   f"{(r['size'] or 0) / 1e6:.1f} | {r['kind']} | {r['uses']} | {r['outcome']} | {r.get('alive', '')} | "
                   f"{r.get('windows_60', '')}/{r.get('status_items_60', '')} | "
-                  f"{(r['signature'] or r['detail'] or '').replace('|', '/')[:140]} |")
+                  f"{(r['signature'] or r['detail'] or '').replace('|', '/')[:140]}"
+                  f"{' (+%d void run, guest panic)' % r['void_runs'] if r.get('void_runs') and r['signature'] else ''} |")
     for n in sorted(glob.glob(os.path.join(lab, "notes*.md"))):  # hand-written analysis (infrastructure, blockers)
         md += ["", text(n).rstrip()]
     open(os.path.join(lab, f"results{suffix}.md"), "w").write("\n".join(md) + "\n")

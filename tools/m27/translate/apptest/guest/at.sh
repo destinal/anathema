@@ -7,8 +7,10 @@
 #   at.sh launch APP EXE RES              note the crash reports there are, `open` it in the user's session with
 #                                          stdout/stderr to RES/app.out|err; prints the launch time
 #   at.sh probe APP EXE RES TAG           pids of the executable (state, cpu time, rss) + the windows they own
+#   at.sh reopen APP                      open it again (a windowless app usually shows a window then)
 #   at.sh quit APP EXE BUNDLEID RES       ask the app to quit, then SIGKILL what is left; new crash reports to RES
-#   at.sh logs EXE SINCE RES              unified log errors and faults of that process since SINCE
+#   at.sh logs EXE SINCE RES [BUNDLEID]   unified log errors and faults of that process since SINCE, and how its
+#                                          launchd job ended
 #   at.sh clean APP BUNDLEID NAME         the app, its preferences, containers, caches and saved state
 set -u
 U=$(/usr/bin/stat -f %u /dev/console)
@@ -41,9 +43,15 @@ probe)
 	{
 		echo "tag $tag"; echo "pids $p"
 		for i in $p; do /bin/ps -o pid=,stat=,time=,rss=,%cpu= -p "$i"; done | /usr/bin/sed 's/^/ps /'
-		asuser /usr/bin/osascript -l JavaScript "$HERE/wins.js" 2>/dev/null | /usr/bin/awk -F'\t' -v p=" $p " 'index(p, " " $1 " ") {print "win " $0}'
+		# the app's windows (on screen or not), and permission/alert prompts of the system's agents on screen
+		asuser /usr/bin/osascript -l JavaScript "$HERE/wins.js" 2>/dev/null | /usr/bin/awk -F'\t' -v p=" $p " '
+			index(p, " " $1 " ") {print "win " $0; next}
+			$6 == 1 && $2 ~ /^(UserNotificationCenter|universalAccessAuthWarn|CoreServicesUIAgent|SecurityAgent|tccd|coreautha)$/ {print "prompt " $0}'
 	} > "$res/probe-$tag.txt" 2>&1
 	/bin/cat "$res/probe-$tag.txt" ;;
+reopen)
+	# a second open: an app without a window usually shows its main or settings window (applicationShouldHandleReopen)
+	asuser /usr/bin/open "$1" 2>&1; echo "reopen rc=$?" ;;
 quit)
 	app=$1 exe=$2 bid=$3 res=$4
 	[ -n "$(pids "$app" "$exe")" ] && asuser /usr/bin/osascript -e "tell application id \"$bid\" to quit" > /dev/null 2>&1 &
@@ -53,17 +61,28 @@ quit)
 	# helpers the app started from its bundle go too
 	/bin/ps -axo pid=,comm= | /usr/bin/awk -v t="$app/" 'index($0, t) {print $1}' | /usr/bin/xargs /bin/kill -9 2>/dev/null
 	/bin/sleep 3; reports > "$res/reports.after"
+	# the app's own reports (any process from its bundle) are copied; system processes' new reports only listed
+	procs=$(/usr/bin/find "$app/Contents" -path '*/MacOS/*' -type f -perm -u+x 2>/dev/null | /usr/bin/sed 's|.*/||' | /usr/bin/sort -u)
 	/usr/bin/comm -13 "$res/reports.before" "$res/reports.after" | while read -r r; do
-		for d in $DR; do [ -f "$d/$r" ] && /bin/cp "$d/$r" "$res/"; done; echo "report $r"
-	done ;;
+		p=$(echo "$r" | /usr/bin/sed -E 's/-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9.]+\.ips$//')
+		if echo "$procs" | /usr/bin/grep -qxF "$p"; then
+			for d in $DR; do [ -f "$d/$r" ] && /bin/cp "$d/$r" "$res/"; done; echo "report $r"
+		else echo "other $r"; fi
+	done | /usr/bin/tee "$res/reports.new" ;;
 logs)
 	exe=$1 since=$2 res=$3
+	set -- "$@" ""
 	/usr/bin/log show --start "$since" --style compact \
 		--predicate "process == \"$exe\" AND (messageType == error OR messageType == fault)" 2>&1 |
 		/usr/bin/tail -n 400 | /usr/bin/cut -c1-400 > "$res/unified-errors.txt"
 	/usr/bin/log show --start "$since" --style compact \
 		--predicate "eventMessage CONTAINS[c] \"$exe\" AND (process == \"kernel\" OR process == \"amfid\" OR process == \"syspolicyd\" OR process == \"launchd\" OR process == \"runningboardd\")" 2>&1 |
 		/usr/bin/tail -n 200 | /usr/bin/cut -c1-400 > "$res/unified-system.txt"
+	# how the app's launchd job ended ("exited due to exit(0), ran for 89ms", "... SIGSEGV ..."); the job's label is
+	# application.<bundle id>.<numbers>
+	[ -n "${4:-}" ] && /usr/bin/log show --start "$since" --style compact \
+		--predicate "process == \"launchd\" AND (eventMessage CONTAINS \"exited due to\" OR eventMessage CONTAINS \"spawned\")" 2>&1 |
+		/usr/bin/grep -iF "application.$4." | /usr/bin/tail -n 20 | /usr/bin/cut -c1-400 > "$res/launchd-job.txt"
 	echo "logs: $(/usr/bin/wc -l < "$res/unified-errors.txt") app lines, $(/usr/bin/wc -l < "$res/unified-system.txt") system lines" ;;
 clean)
 	app=$1 bid=$2 name=$3; L=$HOMEU/Library
@@ -75,6 +94,8 @@ clean)
 	fi
 	[ -n "$name" ] && /bin/rm -rf "$L/Application Support/$name" "$L/Caches/$name" "$L/Logs/$name"
 	/usr/bin/killall -u "$UN" cfprefsd 2>/dev/null
+	# apps a test may have brought up (Cmd+, with another app in front opens their settings)
+	/usr/bin/killall "System Settings" Terminal TextEdit 2>/dev/null
 	echo "cleaned $app" ;;
 *) echo "usage: at.sh install|launch|probe|quit|logs|clean ..." >&2; exit 2 ;;
 esac

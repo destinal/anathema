@@ -10,7 +10,8 @@ guest mode: LAB/apps/TOKEN/thin/X.app goes to the guest untranslated; the in-gue
             --once, from PR #197, with the macOS build of m27aot in --kit) translates it there, and its outputs are
             put in place as the kit's run.sh does. Its reports land in LAB/out/TOKEN/guest-translate/.
 Then, as the logged-in user: install, `open`, probes at 15/30/60 s (pids, state, cpu time, the windows the app owns),
-Cmd+, after the 30 s probe, a screenshot at each probe, quit (then SIGKILL), new crash reports (user and system),
+Cmd+, after the 30 s probe (a second `open` first when no window is up), permission prompts recorded and
+dismissed with Escape (the default "Don't Allow"), a screenshot at each probe, quit (then SIGKILL), new crash reports (user and system),
 unified-log errors of the process, the m27aot lines of the serial console since launch, clean up.
 Everything goes to LAB/out/TOKEN/run[-guest]/; run.json says what was seen.
 """
@@ -150,7 +151,23 @@ def main(a):
     run["launch"] = vm.adb(f"{at} launch {q(gapp)} {q(exe)} {gres}")[1]
     since = (run["launch"].splitlines() or [""])[-1].strip()
     t0 = time.time()
-    probes = {}
+    probes, prompts = {}, []
+
+    def visible_window(txt):  # an ordinary window of the app, on screen
+        return any(l.split("\t")[2:3] == ["0"] and (l.split("\t") + ["1"])[5] == "1"
+                   for l in txt.splitlines() if l.startswith("win "))
+
+    def dismiss_prompts(tag, txt):
+        # permission prompts (local network, accessibility, ...) and alerts: recorded, a screenshot, then Escape,
+        # which picks the default "Don't Allow" / cancel; none of the apps tested so far need one to start
+        found = [l for l in txt.splitlines() if l.startswith("prompt ") or
+                 (l.startswith("win ") and l.split("\t")[2:3] == ["8"] and (l.split("\t") + ["1"])[5] == "1")]
+        if found:
+            prompts.append({"at": tag, "windows": found})
+            vm.shot(os.path.join(res, f"s{tag}-prompt.jpg"))
+            vm.key("esc")
+            time.sleep(2)
+
     for tag in (15, 30, 60):
         if tag > watch:
             break
@@ -158,13 +175,21 @@ def main(a):
         vm.key("shift")  # wakes the display for the screenshot; harmless to the app
         probes[tag] = vm.adb(f"{at} probe {q(gapp)} {q(exe)} {gres} {tag}")[1]
         vm.shot(os.path.join(res, f"s{tag}.jpg"))
+        dismiss_prompts(tag, probes[tag])
         if tag == 30:
+            if not visible_window(probes[tag]) and re.search(r"^pids \d", probes[tag], re.M):
+                # no window yet: open it again (menu-bar apps usually show their settings), then look again
+                run["reopen"] = vm.adb(f"{at} reopen {q(gapp)}")[1]
+                time.sleep(5)
+                probes[35] = vm.adb(f"{at} probe {q(gapp)} {q(exe)} {gres} 35")[1]
+                vm.shot(os.path.join(res, "s35-reopen.jpg"))
+                dismiss_prompts(35, probes[35])
             vm.key("meta_l", "comma")
             time.sleep(4)
             vm.shot(os.path.join(res, "s30-settings.jpg"))
-    run["probes"] = probes
+    run["probes"], run["prompts"] = probes, prompts
     run["quit"] = vm.adb(f"{at} quit {q(gapp)} {q(exe)} {q(bid)} {gres}")[1]
-    run["logs"] = vm.adb(f"{at} logs {q(exe)} {q(since)} {gres}", t=300)[1]
+    run["logs"] = vm.adb(f"{at} logs {q(exe)} {q(since)} {gres} {q(bid)}", t=300)[1]
     vm.pull(gres, res)
     inner = os.path.join(res, token)
     if os.path.isdir(inner):

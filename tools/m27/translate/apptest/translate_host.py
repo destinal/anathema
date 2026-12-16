@@ -48,7 +48,7 @@ def main(a):
             cmd += ["--ident", name]
         # memory cap in its own scope: a runaway translation must not push the owner's desktop into swap
         wrap = ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={mem}G", "-p", "MemorySwapMax=0",
-                "nice", "-n", "19", "timeout", str(tmo)]
+                "nice", "-n", "10", "timeout", str(tmo)]
         t0 = time.time()
         with open(log, "w") as lf:
             lf.write(" ".join(cmd) + "\n")
