@@ -134,6 +134,13 @@ def classify(lab, token, run_name):
         r["traps"] = ";".join(f"{k}={v}" for k, v in sorted(traps.items()))
         r["translate_failed_files"] = len(bad)
         main = tr["files"][0] if tr["files"] else None
+        if main and main["rc"] in (124, 137, 143, -9, -15):
+            # SIGKILL: the kernel's OOM killer at the scope's memory cap (translate_host's --mem); 124 or SIGTERM: the
+            # time limit (or stopped at it by hand)
+            why = "out of memory (scope memory cap)" if main["rc"] in (137, -9) else "timeout (time limit)"
+            r.update(outcome="translate-fail", signature=f"translate {why}",
+                     detail=f"stopped after {main['secs']} s: " + " / ".join(main.get("tail") or [])[-300:])
+            return r
         if main and main["rc"] != 0:
             rep = main.get("report") or {}
             msg = rep.get("message") or " / ".join(main.get("tail") or [])

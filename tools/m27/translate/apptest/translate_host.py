@@ -23,7 +23,7 @@ def opt(a, n, d, k=str):
 def main(a):
     lab, token = a[0], a[1]
     m27 = opt(a, "--m27aot", os.path.join(lab, "bin", "m27aot"))
-    tmo, mem, jobs = opt(a, "--timeout", 3600, int), opt(a, "--mem", 12, int), opt(a, "--jobs", 4, int)
+    tmo, mem, jobs = opt(a, "--timeout", 900, int), opt(a, "--mem", 8, int), opt(a, "--jobs", 4, int)
     nice = opt(a, "--nice", 15, int)
     out = os.path.join(lab, "out", token)
     meta = json.load(open(os.path.join(out, "meta.json")))
