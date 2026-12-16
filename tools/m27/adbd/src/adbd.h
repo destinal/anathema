@@ -110,6 +110,10 @@ struct conn {
     int origin; /* the TCP listener it came in through */
     char name[64];
     int online;
+    int need_auth;      /* tcp with --auth-keys: no CNXN answer before a signature verifies */
+    int auth_fails;
+    uint32_t auth_version, auth_payload; /* the host's CNXN, answered once it is let in */
+    uint8_t auth_token[20]; /* AUTH_TOKEN_LEN */
     uint32_t version, max_payload;
     uint8_t hdr[MSG_HEADER];
     size_t hdr_got;
@@ -259,5 +263,40 @@ int child_alive(pid_t pid);
  * every descriptor above 2 is closed, except the ones in keep[] */
 pid_t fork_child(const int *keep, int nkeep);
 extern int max_fd;
+
+
+/* ---- authentication (auth.c): adb's RSA keys, for TCP hosts with --auth-keys ---- */
+
+#define AUTH_TOKEN_LEN 20
+#define ADB_AUTH_TOKEN 1
+#define ADB_AUTH_SIGNATURE 2
+#define ADB_AUTH_RSAPUBLICKEY 3
+#define RSA_WORDS 64
+#define RSA_BYTES (RSA_WORDS * 4)
+struct rsa_key {
+    uint32_t n0inv;
+    uint32_t n[RSA_WORDS]; /* least significant word first */
+    uint32_t rr[RSA_WORDS];
+    uint32_t e;
+    char comment[64];
+};
+size_t auth_b64_decode(const char *in, size_t inlen, uint8_t *out, size_t cap, int *ok);
+int auth_parse_key(const char *line, size_t len, struct rsa_key *k);
+int auth_verify(const struct rsa_key *k, const uint8_t token[AUTH_TOKEN_LEN], const uint8_t *sig, size_t siglen);
+void auth_use_file(const char *path);
+int auth_wanted(void);
+int auth_key_count(void);
+void auth_reload(void);
+int auth_check(const uint8_t token[AUTH_TOKEN_LEN], const uint8_t *sig, size_t siglen);
+const char *auth_key_comment(int i);
+int auth_new_token(uint8_t token[AUTH_TOKEN_LEN]);
+
+/* ---- addresses (announce.c): say where the daemon can be reached, on stderr and the console ---- */
+
+void announce_use(const char *console_path);
+int announce_wanted(void);
+void announce_tick(void);
+int tcp_first_port(void);
+int tcp_public(void);
 
 #endif

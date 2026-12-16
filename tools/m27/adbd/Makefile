@@ -19,7 +19,7 @@ O ?= .
 WARN = -std=c11 -Wall -Wextra -Wshadow -Wstrict-prototypes -Wmissing-prototypes
 
 S := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
-LIB = $(S)src/compat.c $(S)src/conn.c $(S)src/packet.c $(S)src/services.c $(S)src/shell.c $(S)src/sync.c $(S)src/tcp.c $(S)src/tty.c $(S)src/usb.c $(S)src/util.c
+LIB = $(S)src/announce.c $(S)src/auth.c $(S)src/compat.c $(S)src/conn.c $(S)src/packet.c $(S)src/services.c $(S)src/shell.c $(S)src/sync.c $(S)src/tcp.c $(S)src/tty.c $(S)src/usb.c $(S)src/util.c
 SRC = $(S)src/main.c $(LIB)
 HDR = $(S)src/adbd.h $(S)src/compat.h
 DEFS = $(if $(DEFAULT_ARGS),-DDEFAULT_ARGS='"$(DEFAULT_ARGS)"')
