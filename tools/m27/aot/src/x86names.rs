@@ -3,13 +3,20 @@
 //! always matches the x86_64 suffixed one: 64-bit inode stat/dirent/fts structs and the
 //! 10.5+ select/daemon semantics. Binding the plain x86_64 name would hand arm code the
 //! legacy struct layouts (st_flags at the wrong offset, 32-bit d_ino ...).
-//! Exports checked against the x86_64 libsystem_c/kernel of the 27 caches.
+//! Exports checked against the x86_64 libsystem_c/kernel of the 27 caches. libapr's calls with an apr_finfo_t
+//! (whose inode is an ino_t) have the same split (the SDK's libapr-1.tbd: the six `$INODE64` exports).
 
 const ALIASES: &[(&str, &str)] = &[
     ("___opendir2", "___opendir2$INODE64"),
     ("__readdir_unlocked", "__readdir_unlocked$INODE64"),
     ("__seekdir", "__seekdir$INODE64"),
     ("_alphasort", "_alphasort$INODE64"),
+    ("_apr_dir_open", "_apr_dir_open$INODE64"),
+    ("_apr_dir_read", "_apr_dir_read$INODE64"),
+    ("_apr_dir_rewind", "_apr_dir_rewind$INODE64"),
+    ("_apr_file_info_get", "_apr_file_info_get$INODE64"),
+    ("_apr_file_info_get_locked", "_apr_file_info_get_locked$INODE64"),
+    ("_apr_stat", "_apr_stat$INODE64"),
     ("_daemon", "_daemon$1050"),
     ("_fdopendir", "_fdopendir$INODE64"),
     ("_fdscandir", "_fdscandir$INODE64"),
@@ -70,5 +77,6 @@ mod tests {
         assert!(super::ALIASES.windows(2).all(|w| w[0].0 < w[1].0));
         assert_eq!(super::x86_name("_stat"), "_stat$INODE64");
         assert_eq!(super::x86_name("_open"), "_open");
+        assert_eq!(super::x86_name("_apr_stat"), "_apr_stat$INODE64");
     }
 }
