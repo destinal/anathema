@@ -1076,7 +1076,9 @@ static void cursorShow(VGPU *g, VHead *v, bool image)
 	if (image || !v->shownOnDevice) {
 		if (cursorPost(g, UPDATE_CURSOR, v->index, x, y, v->cursorRes, v->hotX, v->hotY)) v->shownOnDevice = true;
 	} else {
-		cursorPost(g, MOVE_CURSOR, v->index, x, y, 0, 0, 0);
+		// the spec says a move's other fields are ignored, but QEMU's display (seen black-box from Anthem's window)
+		// takes resource 0 in a move as "hidden": a move names the resource and hot spot too
+		cursorPost(g, MOVE_CURSOR, v->index, x, y, v->cursorRes, v->hotX, v->hotY);
 	}
 }
 

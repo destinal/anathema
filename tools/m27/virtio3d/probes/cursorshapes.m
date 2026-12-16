@@ -1,7 +1,7 @@
 // cursorshapes: a window over the first display that sets a different system cursor every second (arrow, I-beam,
 // crosshair, pointing hand, resize left/right, resize up/down, closed hand), so the hardware cursor's shapes and hot
 // spots can be checked from the host. Prints each one's size and hot spot as AppKit has it. MIT.
-//   cursorshapes [SECONDS]   (default 10; run in the GUI session)
+//   cursorshapes [SECONDS [PERIOD]]   (default 10 s, a new cursor every PERIOD s, default 1; in the GUI session)
 //   build: clang -target x86_64-apple-macos13 -isysroot SDK -fuse-ld=lld -fobjc-arc cursorshapes.m -framework AppKit \
 //          -o cursorshapes
 #import <AppKit/AppKit.h>
@@ -17,7 +17,7 @@
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
-		double seconds = argc > 1 ? atof(argv[1]) : 10;
+		double seconds = argc > 1 ? atof(argv[1]) : 10, period = argc > 2 ? atof(argv[2]) : 1;
 		NSApplication *app = NSApplication.sharedApplication;
 		app.activationPolicy = NSApplicationActivationPolicyRegular;
 		NSRect frame = NSScreen.screens[0].frame;
@@ -35,7 +35,7 @@ int main(int argc, char **argv)
 		                     NSCursor.closedHandCursor];
 		__block NSUInteger i = 0;
 		CGFloat scale = w.backingScaleFactor;
-		[NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+		[NSTimer scheduledTimerWithTimeInterval:period repeats:YES block:^(NSTimer *t) {
 			NSCursor *c = cursors[i % cursors.count];
 			v.cursor = c;
 			[w invalidateCursorRectsForView:v];
