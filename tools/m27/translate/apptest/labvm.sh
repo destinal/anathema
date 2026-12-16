@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# labvm.sh up|down|reset|ready MACHINE: the app-test machine, under a slot of the shared VM slot script.
+#
+# The machine is an Anthem desktop machine made from a --test-vm --test-autologin build (adb as root, the user
+# logged in). Its stick runs with snapshot=on, so `down` throws away everything the apps did: `reset` is a down
+# and an up. QEMU runs at nice 0 (the host is someone's desktop; the guest must still get its time slices).
+#
+# env: ANTHEM_WORK (the machine's work folder), ANTHEM_QEMU, VMSLOT (path to vmslot.sh), SLOT_CARD (who holds it)
+set -euo pipefail
+: "${ANTHEM_WORK:?set ANTHEM_WORK}" "${VMSLOT:?set VMSLOT to the vm slot script}"
+CARD=${SLOT_CARD:-arm64-apptest}
+M=${2:?usage: labvm.sh up|down|reset|ready MACHINE}
+SF=$ANTHEM_WORK/slot.$M
+
+ready() { # adb answers and the user's desktop (Dock, Finder) runs
+	anthem wait "$M" adb --timeout 900 >/dev/null || return 1
+	local s=$(date +%s)
+	while [ $(( $(date +%s) - s )) -lt 600 ]; do
+		p=$(timeout 60 anthem adb "$M" 'ps -axo comm' 2>/dev/null || true)
+		if echo "$p" | grep -q '/Dock$' && echo "$p" | grep -q '/Finder$'; then return 0; fi
+		sleep 10
+	done
+	return 1
+}
+
+up() {
+	S=$(timeout 1800 "$VMSLOT" take "$CARD") || { echo "no vm slot" >&2; exit 1; }
+	anthem start "$M" >/dev/null || { "$VMSLOT" release "$S"; exit 1; }
+	"$VMSLOT" bind "$S" anthem "$ANTHEM_WORK" "$M"; echo "$S" > "$SF"
+	sleep 3
+	Q=$(pgrep -f "^${ANTHEM_QEMU:-qemu-system-x86_64} -name anthem: $M " | head -1 || true)
+	if [ -n "$Q" ]; then for t in /proc/$Q/task/*; do renice -n 0 -p "${t##*/}" >/dev/null 2>&1 || true; done; fi
+	t0=$(date +%s)
+	if ready; then echo "$M up in $S (qemu $Q), desktop after $(( $(date +%s) - t0 )) s"; else echo "$M: no desktop" >&2; exit 1; fi
+}
+
+down() {
+	anthem stop "$M" >/dev/null 2>&1 || true
+	anthem wait "$M" off --timeout 120 >/dev/null 2>&1 || true
+	if [ -f "$SF" ]; then "$VMSLOT" release "$(cat "$SF")"; rm -f "$SF"; fi
+	echo "$M down"
+}
+
+case $1 in
+up) up ;;
+down) down ;;
+reset) down; up ;;
+ready) ready && echo ready ;;
+*) echo "usage: labvm.sh up|down|reset|ready MACHINE" >&2; exit 2 ;;
+esac

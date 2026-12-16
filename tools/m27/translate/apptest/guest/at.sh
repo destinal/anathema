@@ -1,0 +1,80 @@
+#!/bin/sh
+# In-guest half of the app test (root, through adb, in a --test-vm machine whose user is logged in).
+# One phase per call; the host drives the timing (screenshots and keys go through QEMU, not through the guest).
+#
+#   at.sh install SRC.app DIR             copy into DIR (/Applications; big apps on the scratch volume) with ditto,
+#                                          root:wheel, no quarantine. APP below is the installed path
+#   at.sh launch APP EXE RES              note the crash reports there are, `open` it in the user's session with
+#                                          stdout/stderr to RES/app.out|err; prints the launch time
+#   at.sh probe APP EXE RES TAG           pids of the executable (state, cpu time, rss) + the windows they own
+#   at.sh quit APP EXE BUNDLEID RES       ask the app to quit, then SIGKILL what is left; new crash reports to RES
+#   at.sh logs EXE SINCE RES              unified log errors and faults of that process since SINCE
+#   at.sh clean APP BUNDLEID NAME         the app, its preferences, containers, caches and saved state
+set -u
+U=$(/usr/bin/stat -f %u /dev/console)
+UN=$(/usr/bin/id -un "$U")
+HOMEU=$(/usr/bin/dscl . -read /Users/"$UN" NFSHomeDirectory | /usr/bin/awk '{print $2}')
+HERE=$(cd "$(/usr/bin/dirname "$0")" && pwd -P)
+DR="$HOMEU/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports"
+asuser() { /bin/launchctl asuser "$U" /usr/bin/sudo -u "$UN" "$@"; }
+pids() { # APP EXE: pids of the bundle's main executable
+	/bin/ps -axo pid=,comm= | /usr/bin/awk -v t="$1/Contents/MacOS/$2" 'index($0, t) && substr($0, length($0) - length(t) + 1) == t {print $1}'
+}
+reports() { /bin/ls $DR 2>/dev/null | /usr/bin/grep '\.ips$' | /usr/bin/sort; }
+
+cmd=$1; shift
+case $cmd in
+install)
+	src=$1; app=$2/$(/usr/bin/basename "$src"); /bin/mkdir -p "$2"
+	/bin/rm -rf "$app" && /usr/bin/ditto "$src" "$app" && /usr/sbin/chown -R root:wheel "$app" &&
+		/usr/bin/xattr -cr "$app" && echo "installed $app ($(/usr/bin/du -sk "$app" | /usr/bin/cut -f1) KB)" ;;
+launch)
+	app=$1 exe=$2 res=$3
+	/bin/mkdir -p "$res"; reports > "$res/reports.before"
+	: > "$res/app.out"; : > "$res/app.err"; /bin/chmod 666 "$res/app.out" "$res/app.err"
+	/bin/date '+%Y-%m-%d %H:%M:%S' > "$res/launch.time"
+	# crash details: the runtime's symbolized backtrace, exception and abort message on the console
+	asuser /usr/bin/open --env M27AOT_CRASH_DETAIL=1 --stdout "$res/app.out" --stderr "$res/app.err" "$app" > "$res/open.txt" 2>&1
+	echo "open rc=$? $(/bin/cat "$res/open.txt" | /usr/bin/head -c 600)"; /bin/cat "$res/launch.time" ;;
+probe)
+	app=$1 exe=$2 res=$3 tag=$4; p=$(pids "$app" "$exe" | /usr/bin/tr '\n' ' ')
+	{
+		echo "tag $tag"; echo "pids $p"
+		for i in $p; do /bin/ps -o pid=,stat=,time=,rss=,%cpu= -p "$i"; done | /usr/bin/sed 's/^/ps /'
+		asuser /usr/bin/osascript -l JavaScript "$HERE/wins.js" 2>/dev/null | /usr/bin/awk -F'\t' -v p=" $p " 'index(p, " " $1 " ") {print "win " $0}'
+	} > "$res/probe-$tag.txt" 2>&1
+	/bin/cat "$res/probe-$tag.txt" ;;
+quit)
+	app=$1 exe=$2 bid=$3 res=$4
+	[ -n "$(pids "$app" "$exe")" ] && asuser /usr/bin/osascript -e "tell application id \"$bid\" to quit" > /dev/null 2>&1 &
+	n=0; while [ $n -lt 10 ] && [ -n "$(pids "$app" "$exe")" ]; do /bin/sleep 1; n=$((n + 1)); done
+	left=$(pids "$app" "$exe"); [ -n "$left" ] && /bin/kill -9 $left
+	echo "quit after ${n}s, killed: ${left:-none}" | /usr/bin/tee "$res/quit.txt"
+	# helpers the app started from its bundle go too
+	/bin/ps -axo pid=,comm= | /usr/bin/awk -v t="$app/" 'index($0, t) {print $1}' | /usr/bin/xargs /bin/kill -9 2>/dev/null
+	/bin/sleep 3; reports > "$res/reports.after"
+	/usr/bin/comm -13 "$res/reports.before" "$res/reports.after" | while read -r r; do
+		for d in $DR; do [ -f "$d/$r" ] && /bin/cp "$d/$r" "$res/"; done; echo "report $r"
+	done ;;
+logs)
+	exe=$1 since=$2 res=$3
+	/usr/bin/log show --start "$since" --style compact \
+		--predicate "process == \"$exe\" AND (messageType == error OR messageType == fault)" 2>&1 |
+		/usr/bin/tail -n 400 | /usr/bin/cut -c1-400 > "$res/unified-errors.txt"
+	/usr/bin/log show --start "$since" --style compact \
+		--predicate "eventMessage CONTAINS[c] \"$exe\" AND (process == \"kernel\" OR process == \"amfid\" OR process == \"syspolicyd\" OR process == \"launchd\" OR process == \"runningboardd\")" 2>&1 |
+		/usr/bin/tail -n 200 | /usr/bin/cut -c1-400 > "$res/unified-system.txt"
+	echo "logs: $(/usr/bin/wc -l < "$res/unified-errors.txt") app lines, $(/usr/bin/wc -l < "$res/unified-system.txt") system lines" ;;
+clean)
+	app=$1 bid=$2 name=$3; L=$HOMEU/Library
+	/bin/rm -rf "$app"
+	if [ -n "$bid" ]; then
+		asuser /usr/bin/defaults delete "$bid" > /dev/null 2>&1
+		/bin/rm -rf "$L/Preferences/$bid.plist" "$L/Containers/$bid" "$L/Caches/$bid" "$L/HTTPStorages/$bid" \
+			"$L/WebKit/$bid" "$L/Saved Application State/$bid.savedState" "$L/Application Scripts/$bid" "$L/Logs/$bid"
+	fi
+	[ -n "$name" ] && /bin/rm -rf "$L/Application Support/$name" "$L/Caches/$name" "$L/Logs/$name"
+	/usr/bin/killall -u "$UN" cfprefsd 2>/dev/null
+	echo "cleaned $app" ;;
+*) echo "usage: at.sh install|launch|probe|quit|logs|clean ..." >&2; exit 2 ;;
+esac
