@@ -364,3 +364,10 @@ wasmtime repository, https://github.com/bytecodealliance/wasmtime) and their dep
 Cranelift is licensed Apache-2.0 WITH LLVM-exception. An m27aot binary built with the feature must carry the
 Apache-2.0 licence text and the crates' NOTICE files where they have one; the LLVM exception removes the
 attribution requirement for the x86 code it generates.
+
+## QEMU AX200 model (tools/qemu/ax200)
+
+`tools/qemu/ax200` holds two patches for QEMU v11.1.4, one that adds an emulated Intel AX200 Wi-Fi card and one that
+links PCI capabilities in ascending order (for macOS and modern VirtIO), and the script that
+applies them. Like QEMU, it is licensed under GPL-2.0-or-later (`tools/qemu/ax200/LICENSE`), not MIT. It is a test
+tool only: none of its code is used by the loader, the kexts or the installer.
