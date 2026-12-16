@@ -45,8 +45,25 @@ u64 aot_gs_read(u64 slot);
 static pthread_key_t aot_key;
 static pthread_once_t aot_once = PTHREAD_ONCE_INIT;
 
+/* setjmp records (see aot_setjmp_c) */
+typedef struct sjrec {
+    u64 env;
+    u64 regs[8]; /* aot_setjmp's: rbx rbp r12 r13 r14 r15 rsp rip */
+    u8 *frame;
+    u64 fsize, fcap;
+} sjrec;
+typedef struct sjtab {
+    sjrec *r;
+    u32 n, cap;
+} sjtab;
+
 static void aot_free_cpu(void *p) {
     cpu_t *c = p;
+    if (c->sjtab) {
+        for (u32 i = 0; i < c->sjtab->n; i++) free(c->sjtab->r[i].frame);
+        free(c->sjtab->r);
+        free(c->sjtab);
+    }
     if (c->stack_lo)
         munmap((void *)c->stack_lo, c->stack_hi - c->stack_lo);
     free((u8 *)c - CPU_PRE);
@@ -715,6 +732,106 @@ void aot_enter_c(eframe *f) {
     for (int i = 0; i < 8; i++)
         c->v[8 + i].d[0] = save_v[i];
     c->sp = save_sp;
+}
+
+/* ---- setjmp / longjmp for lifted code ----
+ * aot_setjmp (aot_x86.s) captures the lifted function that called setjmp: its callee-saved registers, rsp, the
+ * return address, and here a copy of its x86 frame, whose spill slots hold what that function keeps across the call
+ * (the compiler that made it did not know the call returns twice). The arm side goes into the arm jmp_buf, 192
+ * bytes, 24 words, which is exactly what it needs: the magic, the signal mask, x19..x29, sp, d8..d15, and the
+ * exception-entry chain and depth, which a longjmp out of a callback (through an x86 qsort, a signal handler)
+ * must take back. The x86 part is in a per-thread table keyed by the jmp_buf's address. longjmp puts both back
+ * and returns from the setjmp call again. A jmp_buf filled by another image's setjmp is not found: fatal. */
+#define SJ_MAGIC 0x31706d6a73373233ull
+enum { SJ_MASK, SJ_PLAIN, SJ_SIG }; /* setjmp/longjmp, _setjmp/_longjmp, sigsetjmp/siglongjmp */
+void aot_sjmp_resume(const u64 *regs) __attribute__((noreturn));
+
+static sjrec *sj_find(sjtab *t, u64 env) {
+    for (u32 i = t->n; i-- > 0;)
+        if (t->r[i].env == env) return &t->r[i];
+    return NULL;
+}
+
+void aot_setjmp_c(cpu_t *c, u32 how, const u64 *regs) {
+    u64 *jb = (u64 *)c->x[0], rsp = regs[6], rbp = regs[1];
+    sjtab *t = c->sjtab;
+    if (!t && !(t = c->sjtab = calloc(1, sizeof *t))) aot_die();
+    sjrec *r = sj_find(t, (u64)jb);
+    if (!r) {
+        /* a record whose frame was deeper on this stack than this one belongs to a function that has returned */
+        u64 top = (u64)pthread_get_stackaddr_np(pthread_self()), bot = top - pthread_get_stacksize_np(pthread_self());
+        u32 k = 0;
+        for (u32 i = 0; i < t->n; i++) {
+            u64 s = t->r[i].regs[6];
+            if (s < rsp && s >= bot && s < top) free(t->r[i].frame);
+            else t->r[k++] = t->r[i];
+        }
+        t->n = k;
+        if (t->n == t->cap) {
+            u32 cap = t->cap ? t->cap * 2 : 16;
+            sjrec *nr = realloc(t->r, cap * sizeof *nr);
+            if (!nr) aot_die();
+            t->r = nr;
+            t->cap = cap;
+        }
+        r = &t->r[t->n++];
+        *r = (sjrec){.env = (u64)jb};
+    }
+    memcpy(r->regs, regs, sizeof r->regs);
+    /* the lifted frame is [rsp, rbp): it keeps a frame pointer */
+    u64 fs = rbp > rsp && rbp - rsp <= (1u << 20) ? rbp - rsp : 0;
+    if (fs > r->fcap) {
+        u8 *f = realloc(r->frame, fs);
+        if (!f) aot_die();
+        r->frame = f;
+        r->fcap = fs;
+    }
+    memcpy(r->frame, (void *)rsp, fs);
+    r->fsize = fs;
+
+    u64 fl = 0;
+    if (how == SJ_MASK || (how == SJ_SIG && (int)c->x[1])) {
+        sigset_t m;
+        pthread_sigmask(SIG_BLOCK, NULL, &m);
+        fl = 1 | (u64)m << 32;
+    }
+    jb[0] = SJ_MAGIC;
+    jb[1] = fl;
+    for (int i = 0; i < 11; i++) jb[2 + i] = c->x[19 + i];
+    jb[13] = c->sp;
+    for (int i = 0; i < 8; i++) jb[14 + i] = c->v[8 + i].d[0];
+    jb[22] = (u64)c->erec;
+    jb[23] = c->depth;
+    c->x[0] = 0;
+}
+
+void aot_longjmp(cpu_t *c, u32 how) __attribute__((noreturn));
+void aot_longjmp(cpu_t *c, u32 how) {
+    u64 *jb = (u64 *)c->x[0];
+    u32 val = (u32)c->x[1];
+    sjrec *r = c->sjtab ? sj_find(c->sjtab, (u64)jb) : NULL;
+    u64 here = (u64)__builtin_frame_address(0);
+    if (!r || jb[0] != SJ_MAGIC || r->regs[6] <= here + 16) {
+        aot_err("m27aot[%s]: longjmp to %p, which no setjmp of this image filled (or its function returned)\n", aot_name,
+                (void *)jb);
+        aot_die();
+    }
+    for (int i = 0; i < 11; i++) c->x[19 + i] = jb[2 + i];
+    c->sp = jb[13];
+    for (int i = 0; i < 8; i++) {
+        c->v[8 + i].d[0] = jb[14 + i];
+        c->v[8 + i].d[1] = 0;
+    }
+    c->erec = (erec *)jb[22];
+    c->depth = jb[23];
+    if (how != SJ_PLAIN && (jb[1] & 1)) {
+        sigset_t m = (sigset_t)(jb[1] >> 32);
+        pthread_sigmask(SIG_SETMASK, &m, NULL);
+    }
+    c->x[0] = val ? val : 1;
+    CEXC(c) = 0;
+    memcpy((void *)r->regs[6], r->frame, r->fsize);
+    aot_sjmp_resume(r->regs);
 }
 
 /* arm -> x86 with no signature knowledge: integer/pointer args in x0..x7 and the arm

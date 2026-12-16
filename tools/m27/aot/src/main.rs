@@ -914,6 +914,7 @@ fn real_main() -> Result<(), String> {
             variadic_sel: vsel.clone(),
             targets: vec![],
             generic: vec![],
+            setjmp: vec![],
             stret: vec![],
             fatal: vec![],
             csig: vec![],

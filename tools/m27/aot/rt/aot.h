@@ -52,6 +52,8 @@ typedef struct cpu {
     u64 nzcv; /* flags across unit boundaries: N<<3 | Z<<2 | C<<1 | V */
     /* exceptions (aot_eh.c): the x86 -> arm entries that are active on this thread, innermost first */
     struct erec *erec;
+    /* setjmp (aot_rt.c): the x86 side of this thread's jmp_bufs */
+    struct sjtab *sjtab;
 } cpu_t;
 
 /* A lifted frame does not unwind natively: after every call it looks at CEXC(c) and, if an exception (an
