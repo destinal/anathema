@@ -158,6 +158,15 @@ const CSIGS: &[(&str, &str)] = &[
     ("TCCAccessResetForBundleIdWithAuditToken", "C^v^vK"),
     ("TCCCreateDesignatedRequirementIdentityFromAuditTokenForService", "^vK^v^v^v"),
     ("tcc_credential_create_for_process_with_audit_token", "^vK"),
+    // from the bundle branch (aiyan's 9d77d5b3, 80723061, 3617d1d1), names main had no entry for; where both had one,
+    // main's is kept (main #119 checked the token position in both caches).
+    // SkyLight (WindowManager, ControlCenter): the transaction setters take their matrix or rect by value, a memory-class
+    // copy on the x86_64 stack but a pointer (CGAffineTransform, CATransform3D) or d0..d3 (CGRect) on arm64.
+    ("SLSTransactionSetWindowTransform", "v^viiiA"), ("SLSTransactionSetSpaceTransform", "v^vqiA"),
+    ("SLSTransactionSetWindowTransform3D", "v^viT"), ("SLSTransactionSetWindowLockedBoundsAtPlace", "v^viiR"),
+    // found by find_byvalue.py: x0/x1 point at the two tokens on arm64; launchd calls the proc_* pair
+    ("proc_signal_delegate", "iKKi"), ("proc_terminate_delegate", "iKK^v"), ("CAColorMatrixConcat", "MMM"),
+    ("CPCopyBundleIdentifierAndTeamFromAuditToken", "C^v^vK"), ("TCCCreateIndirectObjectIdentityFromAuditToken", "^vK"),
     ("tcc_authorization_check_audit_token_with_indirect_object", "^v^vK^v^v"),
     ("sandbox_container_path_for_audit_token", "iK^v^v"),
     ("sandbox_query_user_intent_for_process_with_audit_token", "iK^vI^v^v"),
@@ -1086,3 +1095,25 @@ mod va_tests {
         assert!(c.contains("aot_call_csig_va(c, (u64)t_0, &cs_0, 3)"), "{c}");
     }
 }
+
+#[cfg(test)]
+mod bundle_csig_tests {
+    use super::*;
+    /// the entries taken over from the bundle branch resolve to typed calls with their by-value aggregates
+    #[test]
+    fn bundle_entries_resolve() {
+        let k = "{audit_token_t=[8I]}";
+        for (n, pre) in [("SLSTransactionSetWindowTransform", "v^viii{CGAffineTransform="), ("SLSTransactionSetSpaceTransform", "v^vqi{CGAffineTransform="),
+                         ("SLSTransactionSetWindowTransform3D", "v^vi{CATransform3D="), ("SLSTransactionSetWindowLockedBoundsAtPlace", "v^vii")] {
+            assert!(csig(n).unwrap().starts_with(pre), "{n}: {:?}", csig(n));
+        }
+        assert_eq!(csig("proc_signal_delegate").unwrap(), format!("i{k}{k}i"));
+        assert_eq!(csig("proc_terminate_delegate").unwrap(), format!("i{k}{k}^v"));
+        assert!(csig("CAColorMatrixConcat").unwrap().starts_with("{CAColorMatrix="));
+        assert_eq!(csig("CPCopyBundleIdentifierAndTeamFromAuditToken").unwrap(), format!("C^v^v{k}"));
+        assert_eq!(csig("TCCCreateIndirectObjectIdentityFromAuditToken").unwrap(), format!("^v{k}"));
+        // main's entries win where both branches had one: the token first for the sandbox checks
+        assert!(csig("sandbox_check_network").unwrap().starts_with(&format!("i{k}")));
+    }
+}
+
