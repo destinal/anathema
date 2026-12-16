@@ -120,24 +120,36 @@ pub fn callee(p: &Program, a: u64) -> Option<usize> {
 }
 
 /// Calls to imports that some value of x8 reaches which nothing else reads on any path. A local function that gets such
-/// a value may pass it on without touching it, so its entry counts as one more place that sets x8.
+/// a value may pass it on without touching it, so its entry counts as one more place that sets x8, but only once every
+/// direct call of it does: its bridges serve all its callers, and a function that some caller calls with x8 dead
+/// (KeyEcho's 0x10021dcf4, a Rust allocation helper with 30 callers, one reached by a dead stack address) does not take
+/// x8 at all. Its first import calls (malloc) then went through the struct-return bridge, which handed malloc x8.
 fn sret_sites(p: &Program, takes_x8: &dyn Fn(usize) -> bool) -> Vec<u64> {
     let mut out = vec![];
     let mut entries: BTreeSet<u64> = BTreeSet::new();
     let mut from: Vec<u64> = vec![];
-    for (&def, (_, ins)) in &p.insns {
+    // the direct calls (bl, b) of each local function
+    let mut callers: HashMap<u64, usize> = HashMap::new();
+    for (&a, (_, ins)) in &p.insns {
+        let kept = |r: u8| (19..=28).contains(&r);
         // an address in the frame, or one kept over calls (a loaded x8 that nothing reads is a dead load: Finder,
         // before strlen and objc_release)
-        let kept = |r: u8| (19..=28).contains(&r);
         let addr = match *ins {
             Insn::AddSubImm { sf: true, set: false, rd: 8, rn, .. } => rn == SP || rn == 29 || kept(rn),
             Insn::LogSh { sf: true, op: LogOp::Orr, inv: false, rd: 8, rn: ZR, rm, amt: 0, .. } => kept(rm),
             _ => false,
         };
         if addr {
-            from.push(def + 4);
+            from.push(a + 4);
+        }
+        if let Insn::Bl { off } | Insn::B { off } = *ins {
+            let t = (a as i64 + off) as u64;
+            if p.entry_of.contains_key(&t) && p.stub_import(t).is_none() {
+                *callers.entry(t).or_default() += 1;
+            }
         }
     }
+    let mut passing: HashMap<u64, BTreeSet<u64>> = HashMap::new();
     while let Some(start) = from.pop() {
         for a in x8_dies_at(p, start).unwrap_or_default() {
             match callee(p, a) {
@@ -146,7 +158,12 @@ fn sret_sites(p: &Program, takes_x8: &dyn Fn(usize) -> bool) -> Vec<u64> {
                 None => {
                     if let Insn::Bl { off } | Insn::B { off } = p.insns[&a].1 {
                         let t = (a as i64 + off) as u64;
-                        if p.entry_of.contains_key(&t) && entries.insert(t) {
+                        if !p.entry_of.contains_key(&t) {
+                            continue;
+                        }
+                        let ps = passing.entry(t).or_default();
+                        ps.insert(a);
+                        if ps.len() >= callers.get(&t).copied().unwrap_or(0) && entries.insert(t) {
                             from.push(t);
                         }
                     }
@@ -154,6 +171,8 @@ fn sret_sites(p: &Program, takes_x8: &dyn Fn(usize) -> bool) -> Vec<u64> {
             }
         }
     }
+    out.sort_unstable();
+    out.dedup();
     out
 }
 
@@ -447,6 +466,11 @@ mod tests {
         assert_eq!(hints(&[&PROLOGUE, &[ADD_X8_SP8, bl, RET, ADRP_X9, LDR_X9, BLR_X9, RET]]), vec![(8, SRET)]);
         // a stub is the import itself
         assert_eq!(hints(&[&PROLOGUE, &[ADD_X8_SP8, bl, RET, ADRP_X9, LDR_X9, BR_X9]]), vec![(4, SRET)]);
+        // f has another caller that leaves x8 alone: f does not take it (KeyEcho: malloc got x8 for its size)
+        let (bl3, bl2) = (0x9400_0003, 0x9400_0002);
+        assert_eq!(hints(&[&PROLOGUE, &[ADD_X8_SP8, bl3, bl2, RET, ADRP_X9, LDR_X9, BLR_X9, RET]]), vec![]);
+        // both callers pass a buffer
+        assert_eq!(hints(&[&PROLOGUE, &[ADD_X8_SP8, 0x9400_0004, ADD_X8_SP8, bl, RET, ADRP_X9, LDR_X9, BLR_X9, RET]]), vec![(10, SRET)]);
     }
 
     #[test]
