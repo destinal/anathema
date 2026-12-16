@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: MIT
+// abi.h: the contract between translated kernels (air2spv) and the runtime that dispatches them.
+//
+// Binding scheme (spec 02 §10): every Metal pointer is a 64-bit device address (VK buffer device address), so a
+// kernel needs no descriptors for buffers. One push constant, the device address of a per-dispatch argument block
+// in a host-visible ring, reaches everything else. Threadgroup memory is one Workgroup word array whose length and
+// the offsets of [[threadgroup(n)]] regions are specialization constants; the threadgroup size is the WorkgroupSize
+// spec-constant composite. Pipelines are cached per (threadgroup size, threadgroup lengths).
+#pragma once
+#include <stdint.h>
+
+#define ANA_MAX_BUFFERS 31
+#define ANA_MAX_TG_ARGS 31
+
+// push constant block, offset 0
+struct ana_push {
+	uint64_t args; // device address of struct ana_args
+};
+
+// per-dispatch arguments, 16-byte aligned, read by the kernel through PhysicalStorageBuffer
+struct ana_args {
+	uint64_t buffer_addr[ANA_MAX_BUFFERS]; // gpuAddress + bind offset (0 = unbound)
+	uint32_t buffer_len[ANA_MAX_BUFFERS];  // bytes from the bind offset to the buffer's end (bounds checks)
+	uint32_t pad0;
+	uint32_t grid[3];      // threads per grid (Metal's), whole workgroups for dispatchThreadgroups
+	uint32_t tg_size[3];   // requested threads per threadgroup (Metal's)
+	uint32_t tg_count[3];  // threadgroups per grid (Metal's)
+	uint32_t flags;        // ANA_ARGS_*
+	uint32_t tg_base[3];   // threadgroup offset of this (split) dispatch
+	uint32_t pad1;
+	uint64_t const_addr;   // device address of the pipeline's program-scope constant data (0 if none)
+	uint64_t pad2;
+};
+#define ANA_ARGS_NONUNIFORM 1u // dispatchThreads: out-of-grid invocations must do nothing observable
+
+#define ANA_ARGS_OFF_ADDR 0
+#define ANA_ARGS_OFF_LEN 248
+#define ANA_ARGS_OFF_GRID 376
+#define ANA_ARGS_OFF_TGSIZE 388
+#define ANA_ARGS_OFF_TGCOUNT 400
+#define ANA_ARGS_OFF_FLAGS 412
+#define ANA_ARGS_OFF_TGBASE 416
+#define ANA_ARGS_OFF_CONST 432
+#define ANA_ARGS_SIZE 448
+
+// specialization constant ids
+#define ANA_SPEC_TG_X 0
+#define ANA_SPEC_TG_Y 1
+#define ANA_SPEC_TG_Z 2
+#define ANA_SPEC_TG_WORDS 3      // total Workgroup words (static variables + every [[threadgroup(n)]] region)
+#define ANA_SPEC_TG_ARG_OFF 16   // + n: byte offset of the region of [[threadgroup(n)]] (n < 31)
+
+#ifdef __cplusplus
+static_assert(sizeof(ana_args) == ANA_ARGS_SIZE, "ana_args layout");
+static_assert(__builtin_offsetof(ana_args, buffer_len) == ANA_ARGS_OFF_LEN, "ana_args layout");
+static_assert(__builtin_offsetof(ana_args, grid) == ANA_ARGS_OFF_GRID, "ana_args layout");
+static_assert(__builtin_offsetof(ana_args, tg_size) == ANA_ARGS_OFF_TGSIZE, "ana_args layout");
+static_assert(__builtin_offsetof(ana_args, tg_count) == ANA_ARGS_OFF_TGCOUNT, "ana_args layout");
+static_assert(__builtin_offsetof(ana_args, flags) == ANA_ARGS_OFF_FLAGS, "ana_args layout");
+static_assert(__builtin_offsetof(ana_args, tg_base) == ANA_ARGS_OFF_TGBASE, "ana_args layout");
+static_assert(__builtin_offsetof(ana_args, const_addr) == ANA_ARGS_OFF_CONST, "ana_args layout");
+#endif
