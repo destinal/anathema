@@ -7,7 +7,7 @@
 #   needs: clang/lld (LLVM 17+), llvm-ar, meson >= 1.4, ninja, cmake, python3 with mako and yaml, glslc, curl
 #   output: $OUT/pkg (a tree to unpack at / in the guest) and $OUT/anathema-venus-macos-x86_64.tar.gz:
 #     /Library/Anathema/Vulkan/lib/libvulkan_virtio.dylib, libvulkan.1.dylib (+ links)
-#     /Library/Anathema/Vulkan/bin/{vulkaninfo,vktest,anvgpu-test}
+#     /Library/Anathema/Vulkan/bin/{vulkaninfo,vktest,vktri,anvgpu-test}
 #     /Library/Anathema/Vulkan/icd.d/anathema_venus_icd.x86_64.json
 #     /usr/local/share/vulkan/icd.d/anathema_venus_icd.x86_64.json and /usr/local/lib/libvulkan{,.1}.dylib (links)
 set -euo pipefail
@@ -109,7 +109,7 @@ cmake --install "$B/hdr-build" >>"$B/headers.log"
 log "Mesa $MESA: Venus with the Anathema backend"
 rm -rf "$B/mesa"
 (cd "$S/mesa-$MESA" && meson setup "$B/mesa" --cross-file "$B/darwin-x86_64.ini" --buildtype=release --prefix=$PREFIX \
-	-Dvulkan-drivers=virtio -Dgallium-drivers= -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+	-Dvulkan-drivers=virtio -Dgallium-drivers= -Dplatforms=macos -Dglx=disabled -Degl=disabled -Dgbm=disabled \
 	-Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dzstd=disabled -Dxmlconfig=disabled \
 	-Dvalgrind=disabled -Dlibunwind=disabled -Dbuild-tests=false -Dvideo-codecs= -Dspirv-tools=disabled \
 	-Dvulkan-layers= -Dtools=) >"$B/mesa-setup.log" 2>&1 || { tail -20 "$B/mesa-setup.log"; die "mesa setup failed"; }
@@ -131,13 +131,19 @@ cmake -S "$S/Vulkan-Tools-$VK" -B "$B/tools" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$B
 	-DCMAKE_PREFIX_PATH="$B/hdr;$B/stage$PREFIX" >"$B/tools.log" 2>&1
 nice ninja -C "$B/tools" -j"$JOBS" vulkaninfo >>"$B/tools.log" 2>&1 || { tail -20 "$B/tools.log"; die "vulkaninfo build failed"; }
 
-log "vktest, anvgpu-test"
+log "vktest, vktri, anvgpu-test"
 mkdir -p "$B/vktest"
 for s in saxpy.comp flops.comp tri.vert tri.frag; do
 	glslc -O --target-env=vulkan1.1 -mfmt=num "$here/vktest/$s" -o "$B/vktest/$(echo $s | tr . _).inc"
 done
 clang $T -fuse-ld=lld -O2 -I"$B/hdr/include" -I"$B/vktest" "$here/vktest/vktest.c" -L"$B/stage$PREFIX/lib" -lvulkan \
 	-Wl,-rpath,$PREFIX/lib -o "$B/vktest/vktest"
+mkdir -p "$B/vktri"
+for s in tri.vert tri.frag; do
+	glslc -O --target-env=vulkan1.1 -mfmt=num "$here/vktri/$s" -o "$B/vktri/$(echo $s | tr . _).inc"
+done
+clang $T -fuse-ld=lld -O2 -fobjc-arc -I"$B/hdr/include" -I"$B/vktri" "$here/vktri/vktri.m" -L"$B/stage$PREFIX/lib" -lvulkan \
+	-Wl,-rpath,$PREFIX/lib -framework AppKit -framework QuartzCore -o "$B/vktri/vktri"
 clang $T -fuse-ld=lld -O2 -Wall -I"$repo/tools/m27/kext/AnathemaFB" "$here/anvgpu-test.c" -framework IOKit \
 	-framework CoreFoundation -o "$B/anvgpu-test"
 
@@ -151,7 +157,7 @@ cp "$B/mesa/src/virtio/vulkan/virtio_icd.x86_64.json" "$P$PREFIX/icd.d/anathema_
 cp "$B/mesa/src/virtio/vulkan/virtio_icd.x86_64.json" "$P/usr/local/share/vulkan/icd.d/anathema_venus_icd.x86_64.json"
 ln -s $PREFIX/lib/libvulkan.1.dylib "$P/usr/local/lib/libvulkan.1.dylib"
 ln -s $PREFIX/lib/libvulkan.1.dylib "$P/usr/local/lib/libvulkan.dylib"
-cp "$B/tools/vulkaninfo/vulkaninfo" "$B/vktest/vktest" "$B/anvgpu-test" "$P$PREFIX/bin/"
+cp "$B/tools/vulkaninfo/vulkaninfo" "$B/vktest/vktest" "$B/vktri/vktri" "$B/anvgpu-test" "$P$PREFIX/bin/"
 tar -C "$P" -czf "$OUT/anathema-venus-macos-x86_64.tar.gz" .
 log "done: $OUT/anathema-venus-macos-x86_64.tar.gz (unpack at / in the guest as root)"
 find "$P" -type f -o -type l | sed "s|^$P||" | sort

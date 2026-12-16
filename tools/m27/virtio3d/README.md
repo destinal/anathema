@@ -10,8 +10,9 @@ Vulkan driver. Metal on top of that is a separate, later step; nothing here touc
 | The user client's interface (selectors, structures, inline wrappers) | `tools/m27/kext/AnathemaFB/AnathemaVirtGPU.h` | MIT |
 | Venus backend for that user client | `mesa/vn_renderer_anathema.c` | MIT (follows Mesa's `vn_renderer_virtgpu.c`) |
 | Patch to Mesa 26.3.1 (59 lines) | `mesa/0001-venus-anathema-backend-for-macos.patch` | MIT |
+| Patch: window surfaces without Metal (Mesa's Metal WSI presents through IOSurfaces; Venus WSI on macOS) | `mesa/0002-wsi-metal-surface-without-metal.patch` | MIT |
 | Build of Mesa, the Khronos loader and vulkaninfo on Linux | `build-venus.sh` | MIT (fetches Mesa: MIT; loader, tools, headers: Apache-2.0) |
-| Tests | `anvgpu-test.c` (the user client), `vktest/` (Vulkan: compute, offscreen render with a checksum, transfers) | MIT |
+| Tests | `anvgpu-test.c` (the user client), `vktest/` (Vulkan: compute, offscreen render with a checksum, transfers), `vktri/` (a spinning triangle in windows: resize, minimize, several windows, MVK) | MIT |
 
 ## Host side
 
@@ -63,7 +64,7 @@ cross-builds with LLVM (clang, ld64.lld) against the SDK (`SDK=`, default `${WOR
 `$OUT/anathema-venus-macos-x86_64.tar.gz`, unpacked at `/` in the guest:
 
     /Library/Anathema/Vulkan/lib/{libvulkan_virtio.dylib, libvulkan.1.dylib}
-    /Library/Anathema/Vulkan/bin/{vulkaninfo, vktest, anvgpu-test}
+    /Library/Anathema/Vulkan/bin/{vulkaninfo, vktest, vktri, anvgpu-test}
     /usr/local/share/vulkan/icd.d/anathema_venus_icd.x86_64.json, /usr/local/lib/libvulkan{,.1}.dylib (links)
 
 The Mesa patch: on Darwin, build `vn_renderer_anathema.c` instead of vtest (which needs Linux sockets), link IOKit,
@@ -71,7 +72,16 @@ leave the weak entrypoints nothing implements unresolved (`-undefined dynamic_lo
 and dead-strip; `vn_renderer_create` uses the Anathema backend on Apple; VK_EXT_map_memory_placed and
 VK_EXT_physical_device_drm are not offered there. vulkaninfo is built without its Metal surface (AppKit).
 
-Not offered yet: a window system (no swapchain), external memory and semaphores (dma-buf, sync files).
+**Window surfaces** (patch 0002): `VK_EXT_metal_surface`, `VK_MVK_macos_surface` and `VK_KHR_swapchain`. These
+guests have no Metal device, so CAMetalLayer gives no drawables: each frame is blitted on the GPU to a host-visible
+buffer, copied once by the CPU into one of the swapchain's IOSurfaces and set as the layer's contents, which
+WindowServer composites. FIFO is paced by a CVDisplayLink, one present per refresh. Formats: BGRA8 (UNORM, SRGB).
+Venus presents synchronously on macOS (no async present thread). `MESA_WSI_METAL_IOSURFACE_STATS=1` prints the
+time each present spends copying, waiting and committing; `MESA_WSI_METAL_IOSURFACE=0/1` forces the mode.
+Measured, `docs/gpu-acceleration.md` stage 3b: 72 fps FIFO on a 75 Hz display, 875 fps IMMEDIATE at 640×480, 285 at
+1920×927.
+
+Not offered yet: external memory and semaphores (dma-buf, sync files), HDR and 10-bit swapchain formats.
 
 ## Tests
 
@@ -80,3 +90,6 @@ Not offered yet: a window system (no swapchain), external memory and semaphores 
     vktest compute           SAXPY checked on the CPU, FMA throughput
     vktest render out.ppm    offscreen render: fnv64 196310e4a2128b5c on NVIDIA (same as the host), frame rates
     vktest xfer              mapped-memory and GPU copy speeds
+    vktri [--windows N] [--resize] [--minimize] [--mvk] [--present fifo|immediate] [--size WxH] [--still]
+                             a spinning triangle in windows (run in the user's GUI session:
+                             launchctl asuser 501 sudo -u USER /Library/Anathema/Vulkan/bin/vktri)
