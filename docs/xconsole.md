@@ -54,6 +54,15 @@ write=0            refuse every write in a session
 fail_screen=1      test only: act as if every write to the firmware's screen console failed
 ```
 
+## Security
+
+The console has no password. Whoever can send bytes to COM1 or plug a USB serial adapter into the machine while the
+loader runs can stop the boot and take it over: read and write memory, read and write files on the stick, change the
+kernel's command line and patches, start another EFI program. That is the same reach as someone at the keyboard with
+the stick in their hand, but over a cable. On a machine where that matters, put `off` in `\anathema\xconsole` (no
+listening at all) or `write=0` (look, but change nothing). The console ends when boot services end; it is not
+reachable from macOS.
+
 ## Writes, and what is noted
 
 Reads are always allowed. Writes are allowed in a session unless the file says `write=0`: memory, I/O ports, MSRs,
