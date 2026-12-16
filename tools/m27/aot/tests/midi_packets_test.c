@@ -67,7 +67,8 @@ static void readproc(const MIDIPacketList *pl, void *refcon, void *src) {
 
 static void result(const char *what, sink *s) {
   long timedout = dispatch_semaphore_wait(s->done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
-  if (timedout) printf("%s: nothing arrived\n", what);
+  if (timedout && !s->n) printf("%s: nothing arrived\n", what);
+  else if (timedout) printf("%s: only %d bytes arrived, %s so far\n", what, s->n, !memcmp(s->b, want, s->n < nwant ? s->n : nwant) ? "same bytes" : "WRONG bytes");
   else printf("%s: %d bytes, %s\n", what, s->n, s->n == nwant && !memcmp(s->b, want, nwant) ? "same bytes" : "WRONG bytes");
 }
 
