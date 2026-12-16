@@ -200,7 +200,7 @@ void Translator::emitStageInputs()
 				raw = b.op(spv::OpVectorShuffle, ift, sh);
 			}
 			v = fromIface(raw, t, ift);
-		} else if (!(v = resourceArg(r, t)))
+		} else if (!(v = resourceArg(r, t, a)))
 			throw Unsupported(std::string(stage == Stage::Vertex ? "vertex" : "fragment") + " function argument role '" + r.role + "'");
 		vals[a] = v;
 	}

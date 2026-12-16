@@ -85,7 +85,7 @@ public:
 	Id bufferArg(unsigned i);                          // a buffer argument's address (kernel and graphics)
 
 	// textures.cpp: textures and samplers (03 §10, §11)
-	Id resourceArg(const ArgRole &r, llvm::Type *t); // 0 if r is not a texture or sampler argument
+	Id resourceArg(const ArgRole &r, llvm::Type *t, llvm::Argument *a = nullptr); // 0 if not a texture or sampler
 	Id textureCall(llvm::CallInst *ci, const std::string &name); // air.*_texture_* / *_depth_*; 0 = not one of those
 	bool isTextureCall(const std::string &name);
 	Id constSampler(const llvm::GlobalVariable *g); // the spec-constant handle of a constexpr sampler, 0 if g is not one
@@ -171,6 +171,7 @@ public:
 	uint32_t privBytes = 0, privWords = 0;
 	Id privVar = 0;
 	std::map<const llvm::AllocaInst *, uint32_t> allocaOff;
+	std::map<const llvm::Argument *, uint32_t> byvalOff; // byval texture arrays: their copy in thread memory
 	// bounds checks (03 §3.8): accesses whose pointer provably derives from buffer argument `slot` are checked
 	// against [base, base + len) and redirected to the argument block's zeros/sink when outside
 	std::map<uint32_t, std::pair<Id, Id>> slotBaseLen; // slot -> (u64 base, u64 length)

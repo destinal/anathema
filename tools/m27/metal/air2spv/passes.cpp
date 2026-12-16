@@ -186,6 +186,15 @@ static void serialize(const DataLayout &DL, Constant *c, uint8_t *out)
 
 void Translator::scan()
 {
+	// texture arrays passed byval (a thread pointer to [N x ptr addrspace(1)]): their handles live in thread memory
+	for (unsigned i = 0; i < F.arg_size(); i++)
+		if (roles[i].role == "air.texture" && F.getArg(i)->getType()->isPointerTy() &&
+		    F.getArg(i)->getType()->getPointerAddressSpace() == 0 && F.getArg(i)->hasByValAttr()) {
+			uint64_t n = DL.getTypeAllocSize(F.getArg(i)->getParamByValType());
+			privBytes = (privBytes + 7) & ~7u;
+			byvalOff[F.getArg(i)] = privBytes;
+			privBytes += (uint32_t)n;
+		}
 	for (unsigned i = 0; i < F.arg_size(); i++) {
 		const ArgRole &r = roles[i];
 		if (r.role != "air.buffer" && r.role != "air.indirect_buffer")

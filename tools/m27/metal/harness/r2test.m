@@ -86,13 +86,13 @@ static NSString *const kT2Source = @"#include <metal_stdlib>\n"
 	"fragment float2 f_pad() { return float2(0.25, 0.5); }\n"
 	"fragment half4 f_half() { return half4(float4(1.0 + 3.0 / 4096.0)); }\n"
 	"fragment float4 f_depthcolor(texture2d<float> t [[texture(0)]]) { return t.read(uint2(0, 0)); }\n"
-	"struct SI { float v [[attribute(0)]]; };\n"
-	"vertex VId v_step(SI in [[stage_in]], uint iid [[instance_id]], uint vid [[vertex_id]], device float *out [[buffer(1)]]) {\n"
-	"  out[(iid % 8) * 4 + vid % 4] = in.v; VId o; o.pos = float4(2, 2, 0, 1); o.size = 1; return o; }\n"
 	"fragment float4 f_fetch(float4 dst [[color(0)]]) { return float4(dst.r * 0.5, dst.g + 0.5, dst.b, 1.0); }\n"
 	"struct VId { float4 pos [[position]]; float size [[point_size]]; };\n"
 	"vertex VId v_vid(uint vid [[vertex_id]], uint bv [[base_vertex]], device uint *out [[buffer(0)]]) {\n"
 	"  out[vid % 8] = vid; out[8 + vid % 8] = bv; VId o; o.pos = float4(2, 2, 0, 1); o.size = 1; return o; }\n"
+	"struct SI { float v [[attribute(0)]]; };\n"
+	"vertex VId v_step(SI in [[stage_in]], uint iid [[instance_id]], uint vid [[vertex_id]], device float *out [[buffer(1)]]) {\n"
+	"  out[(iid % 8) * 4 + vid % 4] = in.v; VId o; o.pos = float4(2, 2, 0, 1); o.size = 1; return o; }\n"
 	"kernel void k_cmp(depth2d<float> d [[texture(0)]], sampler s [[sampler(0)]], device float *out [[buffer(0)]]) {\n"
 	"  out[0] = d.sample_compare(s, float2(0.5), 0.25, level(0)); float4 g = d.gather(s, float2(0.5));\n"
 	"  out[1] = g.x; out[2] = g.y; out[3] = g.z; out[4] = g.w; }\n";
@@ -665,7 +665,7 @@ static void t2Cases(void)
 			px8(rt, 3, 3, c);
 		}
 		// red 255 -> 128 -> 64; green 0 -> 128 -> 255
-		BOOL ok = pr && pf && abs(c[0] - 64) <= 1 && c[1] == 255 && c[2] == 0;
+		BOOL ok = pr && pf && abs(c[0] - 64) <= 1 && c[1] >= 254 && c[2] == 0; // 0.5 ties: NVIDIA rounds down (03 §16.5)
 		result("fetch", ok, @"framebuffer fetch twice: (%d,%d,%d,%d) want (64,255,0,255)", c[0], c[1], c[2], c[3]);
 	}
 	// 03-T2-24: vertex_id and base_vertex for an indexed draw with base vertex 100 and a draw from vertex 5

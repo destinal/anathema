@@ -98,7 +98,7 @@ bool Translator::isTextureCall(const std::string &name)
 
 // ---- arguments and constexpr samplers ----
 
-Id Translator::resourceArg(const ArgRole &r, Type *t)
+Id Translator::resourceArg(const ArgRole &r, Type *t, Argument *arg)
 {
 	auto num = [&](const char *k, unsigned i) -> uint32_t {
 		auto *c = dyn_cast_or_null<ConstantAsMetadata>(r.keys.at(k)[i]);
@@ -113,8 +113,9 @@ Id Translator::resourceArg(const ArgRole &r, Type *t)
 		ta.index = num("air.location_index", 0);
 		ta.count = num("air.location_index", 1);
 		auto *at = dyn_cast<ArrayType>(t);
-		// array<texture*, N> [[texture(n)]]: N consecutive slots, passed as an array of handles (T-AIR-54)
-		if (!(t->isPointerTy() && ta.count == 1) && !(at && at->getElementType()->isPointerTy() && at->getNumElements() == ta.count))
+		bool byval = arg && byvalOff.count(arg);
+		// array<texture*, N> [[texture(n)]]: N consecutive slots, passed as an array of handles or byval (T-AIR-54)
+		if (!(t->isPointerTy() && ta.count == 1 && !byval) && !(at && at->getElementType()->isPointerTy() && at->getNumElements() == ta.count) && !byval)
 			throw Unsupported("texture argument of type " + typeName(t) + " (" + str("air.arg_type_name") + ")");
 		if (ta.index + ta.count > ANA_MAX_TEXTURES)
 			throw Unsupported("texture argument [[texture(" + std::to_string(ta.index) + ")]] x" + std::to_string(ta.count));
@@ -128,6 +129,13 @@ Id Translator::resourceArg(const ArgRole &r, Type *t)
 			Id st = b.op(spv::OpUConvert, tU64, {argsU32(ANA_ARGS_OFF_TEXSTORAGE + 4 * slot)});
 			return b.op(spv::OpBitwiseOr, tU64, {s, b.op(spv::OpShiftLeftLogical, tU64, {st, b.cU64(32)})});
 		};
+		if (byval) { // the handles into thread memory; the argument is their address
+			uint32_t off = byvalOff.at(arg);
+			Type *pt = PointerType::get(M.getContext(), 1);
+			for (uint32_t k = 0; k < ta.count; k++)
+				store(pt, 0, b.cU32(off + 8 * k), handle(ta.index + k), 8);
+			return b.cU32(off);
+		}
 		if (!at)
 			return handle(ta.index);
 		std::vector<uint32_t> hs;

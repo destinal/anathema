@@ -543,7 +543,7 @@ void Translator::emitBuiltins()
 			v = fitScalarBuiltin(b.op(spv::OpShiftRightLogical, tU32, {lindex, b.cU32(2)}), t);
 		else if (r.role == "air.quadgroups_per_threadgroup")
 			v = fitScalarBuiltin(b.op(spv::OpShiftRightLogical, tU32, {b.op(spv::OpIAdd, tU32, {tgThreads, b.cU32(3)}), b.cU32(2)}), t);
-		else if (!(v = resourceArg(r, t)))
+		else if (!(v = resourceArg(r, t, a)))
 			throw Unsupported("kernel argument role '" + r.role + "'");
 		vals[a] = v;
 	}
