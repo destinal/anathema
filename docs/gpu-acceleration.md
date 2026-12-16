@@ -176,7 +176,10 @@ yet right or not yet checked:
 - Of the crosshair, pointing hand, resize and closed-hand cursors, none reached the host in the first test.
 - With the hardware cursor, QEMU's screendump and VNC grabs have no pointer. VNC viewers need the cursor
   pseudo-encoding, which is untested here.
-- Retina (2x) cursors are untested.
+- Retina (2x) cursors are untested. The cursor plane is 64x64 (the spec fixes that size). A larger image, such as a 2x
+  arrow (56x80 pixels) or a pointer enlarged in Accessibility, is refused, and IOFramebuffer then draws the pointer
+  itself (software, at the right size). It is not scaled down, which would get the size wrong. `cursorshapes`
+  includes a 96x96 cursor to check that fallback.
 
 A composited window does worse still. A 1280x720 vktri at 72–75 app fps reaches the host 0–5 times a second, and the
 window shows 2–5 frames a second. WindowServer's software compositing sets that rate, not the app or the copy.

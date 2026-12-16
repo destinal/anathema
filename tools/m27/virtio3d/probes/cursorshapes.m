@@ -1,5 +1,6 @@
 // cursorshapes: a window over the first display that sets a different system cursor every second (arrow, I-beam,
-// crosshair, pointing hand, resize left/right, resize up/down, closed hand), so the hardware cursor's shapes and hot
+// crosshair, pointing hand, resize left/right, resize up/down, closed hand, and a 96x96 one bigger than the 64x64
+// cursor plane, as a Retina or enlarged pointer is), so the hardware cursor's shapes and hot
 // spots can be checked from the host. Prints each one's size and hot spot as AppKit has it. MIT.
 //   cursorshapes [SECONDS [PERIOD]]   (default 10 s, a new cursor every PERIOD s, default 1; in the GUI session)
 //   build: clang -target x86_64-apple-macos13 -isysroot SDK -fuse-ld=lld -fobjc-arc cursorshapes.m -framework AppKit \
@@ -28,11 +29,20 @@ int main(int argc, char **argv)
 		w.level = NSMainMenuWindowLevel + 1;
 		[w makeKeyAndOrderFront:nil];
 		[app activateIgnoringOtherApps:YES];
+		NSImage *bigImage = [NSImage imageWithSize:NSMakeSize(96, 96) flipped:NO drawingHandler:^BOOL(NSRect r) {
+			[NSColor.redColor setFill];
+			NSRectFill(NSMakeRect(0, 0, 96, 96));
+			[NSColor.blackColor setFill];
+			NSRectFill(NSMakeRect(44, 0, 8, 96));
+			NSRectFill(NSMakeRect(0, 44, 96, 8));
+			return YES;
+		}];
+		NSCursor *big = [[NSCursor alloc] initWithImage:bigImage hotSpot:NSMakePoint(48, 48)];
 		NSArray *names = @[@"arrow", @"IBeam", @"crosshair", @"pointingHand", @"resizeLeftRight", @"resizeUpDown",
-		                   @"closedHand"];
+		                   @"closedHand", @"big96"];
 		NSArray *cursors = @[NSCursor.arrowCursor, NSCursor.IBeamCursor, NSCursor.crosshairCursor,
 		                     NSCursor.pointingHandCursor, NSCursor.resizeLeftRightCursor, NSCursor.resizeUpDownCursor,
-		                     NSCursor.closedHandCursor];
+		                     NSCursor.closedHandCursor, big];
 		__block NSUInteger i = 0;
 		CGFloat scale = w.backingScaleFactor;
 		[NSTimer scheduledTimerWithTimeInterval:period repeats:YES block:^(NSTimer *t) {
