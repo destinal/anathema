@@ -505,6 +505,14 @@ fn real_main() -> Result<(), String> {
                 ident_arg = Some(args[i + 1].clone());
                 i += 1
             }
+            // the backends this build has, one a line: callers check for cranelift before hours of work
+            "--backends" => {
+                println!("c");
+                if cfg!(feature = "cranelift") {
+                    println!("cranelift");
+                }
+                return Ok(());
+            }
             "--backend" => {
                 backend = args[i + 1].clone();
                 i += 1
