@@ -18,6 +18,8 @@ extern "C" {
 #define SA_RESETHAND 0x0004
 #define SA_SIGINFO 0x0040
 #define SS_DISABLE 0x0004
+#define SIG_BLOCK 1
+#define SIG_SETMASK 3
 #define SIG_DFL ((void (*)(int))0)
 typedef unsigned int sigset_t;
 /* as Darwin's <signal.h> defines them: one bit per signal, signal n at bit n-1 */
@@ -50,6 +52,7 @@ typedef struct { void *ss_sp; size_t ss_size; int ss_flags; } stack_t;
 int sigaction(int, const struct sigaction *, struct sigaction *);
 int sigaltstack(const stack_t *, stack_t *);
 void (*signal(int, void (*)(int)))(int);
+int pthread_sigmask(int, const sigset_t *, sigset_t *);
 #ifdef __cplusplus
 }
 #endif

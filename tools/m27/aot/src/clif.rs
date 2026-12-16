@@ -3619,7 +3619,7 @@ pub fn bridges(
         if std::env::var_os("M27AOT_CL_BRIDGE_LOG").is_some() {
             eprintln!("m27aot-bridge: B_{i} {name} {}", format!("{kind:?}").split(['(', ' ', '{']).next().unwrap_or(""));
         }
-        if !matches!(kind, Kind::Generic | Kind::Chkstk | Kind::Tlv | Kind::RegArg(_) | Kind::VaList(..)) {
+        if !matches!(kind, Kind::Generic | Kind::Chkstk | Kind::Tlv | Kind::RegArg(_) | Kind::VaList(..) | Kind::SetJmp(_) | Kind::LongJmp(_)) {
             targets.insert((i, x.clone()));
         }
         let mut body: Box<dyn FnMut(&mut Br, &[Value])> = match kind {
@@ -3627,6 +3627,14 @@ pub fn bridges(
                 g.generic.push((i, x.clone()));
                 continue;
             }
+            Kind::SetJmp(how) => {
+                g.setjmp.push((i, how));
+                continue;
+            }
+            Kind::LongJmp(how) => Box::new(move |b, _| {
+                let h = b.k32(how as i64);
+                b.call("aot_longjmp", &[I64, I32], None, &[b.c, h]);
+            }),
             Kind::Fatal => {
                 g.fatal.push((i, x.clone()));
                 let n = gl::fatal_name(i);
@@ -3874,6 +3882,7 @@ mod string_bridge_tests {
             variadic_sel: vec![],
             targets: vec![],
             generic: vec![],
+            setjmp: vec![],
             stret: vec![],
             fatal: vec![],
             csig: vec![],
