@@ -153,6 +153,15 @@ def main(a):
     vm.push(os.path.join(os.path.dirname(os.path.abspath(__file__)), "guest", "at.sh"), f"{G}/at.sh")
     vm.push(os.path.join(os.path.dirname(os.path.abspath(__file__)), "guest", "wins.js"), f"{G}/wins.js")
     vm.adb(f"rm -rf {gres} {G}/in; mkdir -p {gres} {G}/in")
+    # a locked screen (after a pause, or a screen saver) would hide the app and swallow every key: unlock it with
+    # the test user's password (GUEST_PASSWORD; the build's --password-stdin value)
+    if "locked" in vm.adb(f"sh {G}/at.sh locked")[1].split() and os.environ.get("GUEST_PASSWORD"):
+        vm.key("shift"); time.sleep(1)
+        for ch in os.environ["GUEST_PASSWORD"]:
+            vm.key(ch if ch.isalnum() else {"-": "minus", ".": "dot", "_": "minus"}.get(ch, ch))
+        vm.key("ret"); time.sleep(4)
+        run["unlocked"] = vm.adb(f"sh {G}/at.sh locked")[1].strip()
+    vm.adb(f"sh {G}/at.sh prep")
     if mode == "host":
         tar = os.path.join(lab, "tmp", token + ".tar")
         tar_app(os.path.join(lab, "apps", token, "test", app), tar)
@@ -267,6 +276,8 @@ def main(a):
         open(os.path.join(res, "serial-panic.txt"), "w").write(ser[max(0, ser.find("Debugger called")):][:20000])
     open(os.path.join(res, "serial.txt"), "w").write("\n".join(keep[-400:]) + "\n")
     run["clean"] = vm.adb(f"{at} clean {q(gapp)} {q(bid)} {q(os.path.splitext(app)[0])}; rm -rf {gres} {G}/in {G}/gm")[1]
+    # Cmd+, that reached Finder leaves Finder Settings open (Finder restores it after a restart): close it
+    vm.adb(f"{at} activate com.apple.finder"); time.sleep(1); vm.key("meta_l", "w")
     run["health_after"] = health(vm)
     run["ended"] = int(time.time())
     json.dump(run, open(os.path.join(res, "run.json"), "w"), indent=1)

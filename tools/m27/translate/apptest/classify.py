@@ -198,7 +198,10 @@ def classify(lab, token, run_name):
     spawned = "Successfully spawned" in job
     if ended:
         r["exit"] = f"{ended[0][0]} after {ended[0][1]} ms"
-    if not mine and not crash_lines and ended and ended[0][0].startswith("SIG"):
+    # a signal exit counts only when the app died by itself before the 60 s probe: the quit step's SIGKILL
+    # ("sent by kill") of an app that would not quit is ours
+    if not mine and not crash_lines and ended and ended[0][0].startswith("SIG") and not alive.get(60) \
+            and "sent by kill" not in ended[0][0]:
         r.update(outcome="crash", signature=f"{norm(ended[0][0])[:80]} (no crash report)",
                  detail=f"launchd: exited due to {ended[0][0]}, ran for {ended[0][1]} ms; " + err.strip()[-300:])
         return r

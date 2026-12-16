@@ -11,6 +11,7 @@
 #                                          (and Automation of System Events/Finder) for the bundle id
 #   at.sh tccrows BUNDLEID                the TCC rows for the bundle id
 #   at.sh machos APP                      every file with Mach-O magic: path, first bytes, sha256 (the x86 proof)
+#   at.sh locked | prep                    is the screen locked; no display sleep, screen saver or lock
 #   at.sh reopen APP                      open it again (a windowless app usually shows a window then)
 #   at.sh quit APP EXE BUNDLEID RES       ask the app to quit, then SIGKILL what is left; new crash reports to RES
 #   at.sh logs EXE SINCE RES [BUNDLEID]   unified log errors and faults of that process since SINCE, and how its
@@ -85,6 +86,15 @@ machos)
 			printf '%s\t%s\t%s\n' "${f#$1/}" "$h" "$(/usr/bin/openssl dgst -sha256 -r "$f" | /usr/bin/cut -d' ' -f1)" ;;
 		esac
 	done ;;
+locked)
+	# is the user's screen locked (screen saver / display sleep lock)? An app behind the lock screen gets no input
+	asuser /usr/bin/osascript -l JavaScript -e 'ObjC.import("CoreGraphics"); var d = ObjC.castRefToObject($.CGSessionCopyCurrentDictionary()); var v = d.objectForKey("CGSSessionScreenIsLocked"); v.isNil() ? "unlocked" : (ObjC.unwrap(v) ? "locked" : "unlocked")' 2>&1 ;;
+prep)
+	# a test machine left alone must not lock or sleep: no display sleep, no screen saver, no password after it
+	/usr/bin/pmset -a displaysleep 0 sleep 0 disksleep 0 > /dev/null 2>&1
+	asuser /usr/bin/defaults -currentHost write com.apple.screensaver idleTime -int 0
+	asuser /usr/bin/defaults write com.apple.screensaver askForPassword -int 0
+	echo "prep done" ;;
 activate)
 	asuser /usr/bin/osascript -e "tell application id \"$1\" to activate" > /dev/null 2>&1; echo "activate rc=$?" ;;
 reopen)
@@ -140,8 +150,6 @@ clean)
 	/usr/bin/killall -u "$UN" cfprefsd 2>/dev/null
 	# apps a test may have brought up (Cmd+, with another app in front opens their settings)
 	/usr/bin/killall "System Settings" Terminal TextEdit 2>/dev/null
-	# Cmd+, that reached Finder leaves its Settings window: Finder starts again without it
-	/usr/bin/killall Finder 2>/dev/null
 	echo "cleaned $app" ;;
 *) echo "usage: at.sh install|launch|probe|quit|logs|clean ..." >&2; exit 2 ;;
 esac
