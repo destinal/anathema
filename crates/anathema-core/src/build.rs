@@ -79,13 +79,18 @@ fn fingerprint(p: &Path) -> String {
 /// Free space the live system gets in its volume (caches, logs, the account's first files).
 pub(crate) const HEADROOM: u64 = 2 << 30;
 
-/// The APFS container: the blocks the writer will use (its own estimate of data and metadata, plus 2 % for what
-/// the estimate leaves out) and HEADROOM. It used to be the host tree's bytes per name + 10 % + 3 GiB, at least
+/// The APFS container: the blocks the writer will use (its own estimate of data and metadata, which ran 2 % above
+/// what it used on 26C5056a) and HEADROOM. It used to be the host tree's bytes per name + 10 % + 3 GiB, at least
 /// 28 GiB: 35.9 GiB for 26C5056a, which no 32 GB stick holds.
 pub(crate) fn container_size(t: &apfs_tree_write::Tree) -> u64 {
     let est = apfs_tree_write::estimate_blocks(t) * 4096;
-    (est + est / 50 + HEADROOM).div_ceil(1 << 20) << 20
+    (est + HEADROOM).div_ceil(1 << 20) << 20
 }
+
+/// The smallest stick the front ends offer (CONTRACT.md: a "32 GB" stick, >= 30.5 GB) and what the stick layout
+/// takes besides the container (1 MiB, the 200 MiB ESP, 1 MiB at the end).
+pub(crate) const SMALLEST_STICK: u64 = 30_500_000_000;
+pub(crate) const STICK_OVERHEAD: u64 = 202 << 20;
 
 fn executable(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
@@ -283,8 +288,8 @@ pub fn run(a: &Args) -> Result<()> {
     let apfs = ctx.out.join("apfs.img");
     let uuid_file = ctx.out.join("volume-uuid");
     let size_arg = a.opt("size").map(str::to_string);
-    // "auto2": sized from the writer's block estimate + HEADROOM
-    steps.run("apfs", "Writing the macOS volume", size_arg.as_deref().unwrap_or("auto2"), || {
+    // "auto3": sized from the writer's block estimate + HEADROOM
+    steps.run("apfs", "Writing the macOS volume", size_arg.as_deref().unwrap_or("auto3"), || {
         let t = if from_entries {
             let now = if deterministic { TEST_TIME_NS } else { now_ns() };
             let (t, _) = direct::build(&inputs, &aot_dir, &pay, &fixed, now, carry)?;
@@ -315,6 +320,9 @@ pub fn run(a: &Args) -> Result<()> {
         };
         let part = apfs.with_extension("img.part");
         let r = apfs_tree_write::write(&t, &part, &opts)?;
+        if size + STICK_OVERHEAD > SMALLEST_STICK {
+            ev::warn(format!("the stick needs {:.2} GB: more than the {:.1} GB of the smallest 32 GB stick", (size + STICK_OVERHEAD) as f64 / 1e9, SMALLEST_STICK as f64 / 1e9));
+        }
         std::fs::rename(&part, &apfs)?;
         std::fs::write(&uuid_file, apfs_tree_write::fmt_uuid(&vol_uuid).to_uppercase())?;
         ev::log(format!(
