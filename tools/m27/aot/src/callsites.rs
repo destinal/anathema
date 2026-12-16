@@ -151,7 +151,7 @@ fn sret_sites(p: &Program, takes_x8: &dyn Fn(usize) -> bool) -> Vec<u64> {
     }
     let mut passing: HashMap<u64, BTreeSet<u64>> = HashMap::new();
     while let Some(start) = from.pop() {
-        for a in x8_dies_at(p, start).unwrap_or_default() {
+        for a in x8_dies_at(p, start, true).unwrap_or_default() {
             match callee(p, a) {
                 Some(i) if takes_x8(i) => {}
                 Some(_) => out.push(a),
@@ -176,8 +176,11 @@ fn sret_sites(p: &Program, takes_x8: &dyn Fn(usize) -> bool) -> Vec<u64> {
     out
 }
 
-/// The calls that the value of x8 at `start` reaches, unless something reads it first.
-fn x8_dies_at(p: &Program, start: u64) -> Option<Vec<u64>> {
+/// The calls that the value of x8 at `start` reaches, unless something reads it first. `look`: a local callee that reads
+/// x8 before anything else counts as a read (an outlined helper takes registers as they are: KeyEcho's `cmp x8, x10`
+/// one made a length in x8 look like linkat's result address).
+fn x8_dies_at(p: &Program, start: u64, look: bool) -> Option<Vec<u64>> {
+    let reads_it = |t: u64| look && p.stub_import(t).is_none() && p.insns.contains_key(&t) && x8_dies_at(p, t, false).is_none();
     let unit = p.unit_of.get(&start)?;
     let (mut work, mut seen, mut calls) = (vec![start], BTreeSet::new(), vec![]);
     while let Some(a) = work.pop() {
@@ -194,7 +197,14 @@ fn x8_dies_at(p: &Program, start: u64) -> Option<Vec<u64>> {
             return None;
         }
         match *ins {
-            Insn::Bl { .. } | Insn::Blr { .. } => {
+            Insn::Bl { off } => {
+                if reads_it((a as i64 + off) as u64) {
+                    return None;
+                }
+                calls.push(a);
+                continue;
+            }
+            Insn::Blr { .. } => {
                 calls.push(a);
                 continue;
             }
@@ -202,6 +212,8 @@ fn x8_dies_at(p: &Program, start: u64) -> Option<Vec<u64>> {
                 let t = (a as i64 + off) as u64;
                 if p.unit_of.get(&t) == Some(unit) && !p.entry_of.contains_key(&t) {
                     work.push(t);
+                } else if reads_it(t) {
+                    return None;
                 } else {
                     calls.push(a); // a tail call
                 }
@@ -457,6 +469,13 @@ mod tests {
         assert_eq!(hints(&[&PROLOGUE, &[ADD_X8_SP8, cbz, ADRP_X9, LDR_X9, BLR_X9, RET, LDR_X1_X8, RET]]), vec![]);
         // set before a branch, the call after it
         assert_eq!(hints(&[&PROLOGUE, &[ADD_X8_SP8, cbz, ADRP_X9, LDR_X9, BLR_X9, RET, 0xd280_0008, RET]]), vec![(7, SRET)]);
+        // the other path hands x8 to a local helper that reads it (an outlined `cmp x8, x10`): not an address
+        let (cbz4, bl7, cmp_x8_x10) = (0xb400_0080, 0x9400_0007, 0xeb0a_011f);
+        let code = [ADD_X8_SP8, cbz4, bl7, RET, RET, ADRP_X9, LDR_X9, BLR_X9, RET, cmp_x8_x10, RET];
+        assert_eq!(hints(&[&PROLOGUE, &code]), vec![]);
+        // a helper that leaves x8 alone changes nothing
+        let code = [ADD_X8_SP8, cbz4, bl7, RET, RET, ADRP_X9, LDR_X9, BLR_X9, RET, RET, RET];
+        assert_eq!(hints(&[&PROLOGUE, &code]), vec![(10, SRET)]);
     }
 
     #[test]
