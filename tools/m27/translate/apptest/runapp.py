@@ -47,6 +47,17 @@ class VM:
         k = [{"type": "qcode", "data": x} for x in keys]
         subprocess.run(["anthem", "qmp", self.m, "send-key", json.dumps({"keys": k})], capture_output=True)
 
+    def click(self, x, y, w=1280, h=800):
+        """a left click at screen point x, y (the usb-tablet's absolute axes run 0..32767)"""
+        ev = lambda *e: subprocess.run(["anthem", "qmp", self.m, "input-send-event", json.dumps({"events": list(e)})],
+                                       capture_output=True)
+        ev({"type": "abs", "data": {"axis": "x", "value": int(x * 32767 / w)}},
+           {"type": "abs", "data": {"axis": "y", "value": int(y * 32767 / h)}})
+        time.sleep(0.3)
+        ev({"type": "btn", "data": {"down": True, "button": "left"}})
+        time.sleep(0.1)
+        ev({"type": "btn", "data": {"down": False, "button": "left"}})
+
     def shot(self, path):
         ppm = path + ".ppm"
         if subprocess.run(["anthem", "screenshot", self.m, ppm], capture_output=True).returncode == 0:
@@ -73,6 +84,14 @@ class VM:
             return json.loads(r.stdout).get("state")
         except ValueError:
             return "unknown"
+
+
+def load_verify():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("verify", os.path.join(os.path.dirname(os.path.abspath(__file__)), "verify.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
 
 
 def tar_app(src_app, tar):
@@ -113,7 +132,8 @@ def guest_translate(vm, lab, token, meta, kit, out):
     # put the ready outputs in place, as the kit's run.sh does
     rc2, inst = vm.adb(
         f"cd {gm} && awk -F'\\t' '$5==\"ready\"{{print $1\"\\t\"$6}}' state/manifest.tsv | "
-        f"while IFS=\"$(printf '\\t')\" read -r f o; do cp \"$o\" \"$f\" && echo \"installed $f\"; done")
+        f"while IFS=\"$(printf '\\t')\" read -r f o; do cp \"$o\" \"$f\" && "
+        f"echo \"installed $f $(openssl dgst -sha256 -r \"$o\" | cut -d' ' -f1)\"; done")
     open(os.path.join(d, "install.txt"), "w").write(inst)
     json.dump({"rc": rc, "secs": secs}, open(os.path.join(d, "summary.json"), "w"))
     return f"{gm}/Apps/{app}"
@@ -147,6 +167,28 @@ def main(a):
     q = lambda s: "'" + s.replace("'", "'\\''") + "'"
     at = f"sh {G}/at.sh"
     run["install"] = vm.adb(f"{at} install {q(src)} {dest}")[1]
+    # the x86 proof in the guest, on the installed bundle: every Mach-O is m27aot's output, none is the developer's
+    vf = load_verify()
+    if mode == "host":
+        expected = vf.expected_host(lab, token)
+    else:
+        inst = open(os.path.join(out, "guest-translate", "install.txt")).read()
+        expected = set(re.findall(r"^installed .* ([0-9a-f]{64})$", inst, re.M))
+    ox = os.path.join(out, "orig-x86.json")
+    if not os.path.exists(ox):
+        json.dump(sorted(vf.x86_slices(os.path.join(lab, "apps", token, "orig", app))), open(ox, "w"))
+    orig_x86 = set(json.load(open(ox)))
+    listing = vm.adb(f"{at} machos {q(gapp)}", t=900)[1]
+    valid, proof = vf.judge(vf.parse_guest_list(listing), expected, orig_x86)
+    json.dump({"valid": valid, "files": proof, "expected_outputs": len(expected)},
+              open(os.path.join(res, "verify-guest.json"), "w"), indent=1)
+    run["verify_guest"] = valid
+    if not valid:
+        # never run the developer's own x86 code: stop here, the test is invalid
+        run["clean"] = vm.adb(f"{at} clean {q(gapp)} {q(bid)} {q(os.path.splitext(app)[0])}; rm -rf {gres} {G}/in {G}/gm")[1]
+        json.dump(run, open(os.path.join(res, "run.json"), "w"), indent=1)
+        print(f"{token}: INVALID TEST, x86 code not from m27aot in the installed bundle; not launched")
+        return 4
     # what the app says it may ask for (Info.plist usage descriptions); the test machine grants the common privacy
     # permissions up front (TEST ONLY), so an app is seen doing its job instead of waiting at a prompt
     try:
@@ -175,8 +217,16 @@ def main(a):
         if found:
             prompts.append({"at": tag, "windows": found})
             vm.shot(os.path.join(res, f"s{tag}-prompt.jpg"))
+            # Escape reaches a prompt only in the active app: activate the app first
+            vm.adb(f"{at} activate {q(bid)}")
             vm.key("esc")
             time.sleep(2)
+            for l in found:
+                f = l.split("\t")
+                # the local network prompt (410x436 with its shadow) ignores Escape: click its "Don't Allow"
+                if len(f) >= 8 and f[4] == "410x436" and f[5] == "1":
+                    vm.click(int(f[6]) + 145, int(f[7]) + 285)
+                    time.sleep(2)
 
     for tag in (15, 30, 60):
         if tag > watch:

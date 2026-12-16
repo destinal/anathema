@@ -11,7 +11,7 @@ listed in meta.json's to_translate is translated in place there.
 Per file: LAB/out/TOKEN/translate/NN.report.json (m27aot's own report) and NN.log (its stderr); the summary goes
 to LAB/out/TOKEN/translate.json. One failed file does not stop the others (the daemon does the same).
 """
-import json, os, shutil, subprocess, sys, time
+import hashlib, json, os, shutil, subprocess, sys, time
 
 EXIT = {0: "ok", 2: "unsupported", 3: "failed", 4: "resources"}
 
@@ -65,6 +65,9 @@ def main(a):
         if rc == 0 and os.path.exists(tmp):
             os.chmod(tmp, os.stat(f).st_mode & 0o7777)
             os.replace(tmp, f)
+            # what m27aot wrote, for verify.py: only files with a recorded hash may be x86 code in the test
+            with open(f, "rb") as fh:
+                r["out_sha256"] = hashlib.sha256(fh.read()).hexdigest()
         else:
             if os.path.exists(tmp):
                 os.remove(tmp)

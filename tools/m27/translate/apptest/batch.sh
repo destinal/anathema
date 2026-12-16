@@ -6,6 +6,8 @@
 # The machine must be up (labvm.sh up). It is reset every RESET_EVERY apps and after a void run (the guest
 # panicked or rebooted); a void run is tried once more after the reset. Downloads go one at a time with a pause.
 # Each app's download, unpacked copy and translation are deleted after its run unless it is in KEEP.
+# Before a host-translated app goes to the guest, verify.py proves it holds no x86 code m27aot did not write;
+# runapp.py checks the installed bundle again in the guest. An app that fails is never launched.
 set -uo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
 : "${LAB:?}" "${M:?}" "${ANTHEM_WORK:?}" "${VMSLOT:?}"
@@ -29,6 +31,9 @@ for t in "$@"; do
 			python3 -I "$H/translate_host.py" "$LAB" "$t" --jobs "$JOBS" 2>&1 | tee -a "$LAB/batch.log"
 			main_ok=$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['main_ok'])" "$LAB/out/$t/translate.json")
 			[ "$main_ok" = True ] || { log "$t: main executable did not translate"; continue; }
+			# the x86 proof before anything goes to the guest: no developer x86 code may be run
+			python3 -I "$H/verify.py" "$LAB" "$t" 2>&1 | tee -a "$LAB/batch.log"
+			[ "${PIPESTATUS[0]}" = 0 ] || { log "$t: invalid test (x86 code not from m27aot), not run"; continue; }
 		fi
 		for try in 1 2; do
 			bash "$H/labvm.sh" nice "$M"
@@ -36,6 +41,8 @@ for t in "$@"; do
 			rc=${PIPESTATUS[0]}
 			ws_ok=$(timeout 60 anthem adb "$M" 'ps -axo comm | grep -c "/WindowServer$"' 2>/dev/null | tail -1)
 			if [ "$rc" = 3 ] || [ "${ws_ok:-0}" = 0 ]; then
+				rd=$LAB/out/$t/run; [ "$mode" = guest ] && rd=$LAB/out/$t/run-guest
+				[ -d "$rd" ] && mv "$rd" "$rd-void-$(date +%H%M%S)"
 				log "$t: void run (guest panic/reboot or no WindowServer), resetting"; bash "$H/labvm.sh" reset "$M" | tee -a "$LAB/batch.log"; n=0
 				continue
 			fi

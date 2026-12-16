@@ -6,11 +6,12 @@ usage: classify.py LAB [--run run|run-guest]     every LAB/out/TOKEN -> LAB/out/
 
 Outcomes (first that applies):
   skip            nothing to test: no .app in the download, no Mach-O, x86_64 only
+  invalid-x86     the x86 proof failed (verify.py): x86 code not written by m27aot is in the bundle; never launched
   translate-fail  m27aot failed on the main executable (exit 2 unsupported/encrypted, 3 failed, 4 resources)
   void            the guest panicked or rebooted during the run (the run says nothing about the app; rerun it)
   launch-fail     never seen running and no crash: open's error, dyld, code signing, ...
   crash           a crash report or an m27aot-crash line for the app's process
-  one-shot        ran and exited with status 0 before the first probe, no crash (a helper such as cd to)
+  one-shot        ran and exited with status 0 before the first probe (15 s), no crash (a helper such as cd to)
   exited          ran, then left without a crash
   hung            alive at 60 s, no window or status item, and spinning (cpu time ~ wall time)
   no-ui           alive at 60 s, no window or status item, idle (a background app, or stuck waiting)
@@ -152,6 +153,20 @@ def classify(lab, token, run_name):
     if not run:
         r.update(outcome="not-run", detail="translated, not run yet")
         return r
+    # the x86 proof: host side before the push, guest side after install; any FAIL voids the test
+    for name, path in (("host", os.path.join(d, "verify-host.json")), ("guest", os.path.join(rd, "verify-guest.json"))):
+        v = load(path)
+        if v is None:
+            if name == "guest" or run_name == "run":
+                r[f"verify_{name}"] = "missing"
+            continue
+        r[f"verify_{name}"] = "ok" if v["valid"] else "FAIL"
+        r["arm64_left"] = sum(1 for f in v["files"] if f["verdict"].startswith("arm64-left"))
+        if not v["valid"]:
+            bad = [f"{f['path']}: {f['verdict']}" for f in v["files"] if f["verdict"].startswith("FAIL")]
+            r.update(outcome="invalid-x86", signature="invalid test: untranslated x86 code present",
+                     detail=f"{name}: " + "; ".join(bad)[:600])
+            return r
     exe = os.path.basename(meta.get("exe", ""))
     r["usage_keys"] = ",".join(k.replace("UsageDescription", "") for k in run.get("usage_keys") or [])
     ser = text(os.path.join(rd, "serial.txt"))
@@ -206,18 +221,23 @@ def classify(lab, token, run_name):
                  detail=" / ".join(([crash_lines[0]] if crash_lines else []) + rt_msgs[:2] + detail_lines[:3] +
                                    ([" < ".join(mine[0]["top"][:5])] if mine else []))[:900])
         return r
-    new_apps = sorted({l.split("/")[-1] for p in pr.values() for l in p.get("new", [])})
+    own = "/" + meta["app"] + "/"
+    new_apps = sorted({l.split("/")[-1] for p in pr.values() for l in p.get("new", []) if own not in l})
     if new_apps:
         r["spawned"] = ",".join(new_apps)
+    said = [l.strip() for l in (err + "\n" + text(os.path.join(rd, "unified-errors.txt"))).splitlines()
+            if l.strip() and not l.startswith("Timestamp")]
     if not any(alive.values()) and spawned and ended and ended[0][0] == "exit(0)":
-        # started, did its thing and left with status 0 before the first probe, no crash: a one-shot helper
+        # started, left with status 0 before the first probe, no crash: ran and exited (one-shot). What it said
+        # last tells a helper that did its job from an app that gave up (e.g. a missing dependency)
         r.update(outcome="one-shot", signature="",
                  detail=f"ran and exited (one-shot): exit(0) after {ended[0][1]} ms"
-                 + (f"; brought up {r['spawned']}" if new_apps else ""))
+                 + (f"; brought up {r['spawned']}" if new_apps else "; no other app came up")
+                 + (f"; last said: {' / '.join(said[-2:])[-240:]}" if said else ""))
         return r
     if not any(alive.values()) and spawned and ended and ended[0][0].startswith("exit("):
-        r.update(outcome="exited", signature=f"exited at once: {ended[0][0]}",
-                 detail=f"launchd: exited due to {ended[0][0]}, ran for {ended[0][1]} ms; " + err.strip()[-200:])
+        r.update(outcome="exited", signature=f"exited by itself: {ended[0][0]}",
+                 detail=f"launchd: exited due to {ended[0][0]}, ran for {ended[0][1]} ms; " + " / ".join(said[-2:])[-300:])
         return r
     if not any(alive.values()):
         open_txt = run.get("launch", "")
@@ -272,7 +292,7 @@ def main(lab, run_name):
         rows.append(r)
     suffix = "" if run_name == "run" else "-guest"
     cols = ["token", "name", "version", "licence", "size", "kind", "uses", "machos", "translated", "translate_secs",
-            "translate_failed_files", "traps", "outcome", "exit", "spawned", "usage_keys", "void_runs", "prompts", "status_unplaced_60", "alive", "windows_60", "status_items_60", "signature",
+            "translate_failed_files", "traps", "outcome", "verify_host", "verify_guest", "arm64_left", "exit", "spawned", "usage_keys", "void_runs", "prompts", "status_unplaced_60", "alive", "windows_60", "status_items_60", "signature",
             "other_crashes", "url", "sha256", "detail"]
     with open(os.path.join(lab, f"results{suffix}.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, cols, extrasaction="ignore")
@@ -287,6 +307,11 @@ def main(lab, run_name):
     md = [f"# arm64 app translation test: results{suffix}", "",
           "Apps translated from arm64 to x86_64 with m27aot (Cranelift backend) and run in a 26C62 test machine.",
           "Generated by tools/m27/translate/apptest/classify.py; per-app logs, reports and screenshots in out/TOKEN/.",
+          "", "x86 proof: every file with Mach-O magic in each bundle is checked on the host before the push and in the "
+          "guest after install: it must be thin x86_64 with a sha256 m27aot's output had at translation, and equal to "
+          "no x86 slice of the original download (verify.py). A failure makes the app `invalid-x86` and it is not "
+          "launched. Columns verify_host/verify_guest; arm64_left counts arm64 files m27aot did not translate "
+          "(they cannot run on x86_64).",
           "", "Test machine only: privacy permissions (Accessibility, Input Monitoring, Screen Recording, Automation of "
           "System Events/Finder) are granted to each app's bundle id through the TCC database before it starts, a "
           "deliberate relaxation so apps are seen doing their job. Never on tester images. Other prompts (local "

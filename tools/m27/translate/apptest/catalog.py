@@ -7,7 +7,9 @@ mentions kernel or system extensions, drivers or VPNs. Sizes come from one HEAD 
 with a pause), licences from the GitHub API (only repositories with an SPDX licence are kept for testing).
 
 usage: catalog.py build LAB [--heads N] [--licences N]   refresh LAB/catalog.json (cached requests are reused)
-       catalog.py next LAB N [--min-mb X] [--max-mb Y]   the next N untested apps, smallest first, one token per line
+       catalog.py next LAB N [--min-mb X] [--max-mb Y] [--arm-first]
+                                                 the next N untested apps, smallest first (--arm-first: apps with a
+                                                 separate arm64 download first), one token per line
 """
 import json, os, re, subprocess, sys, time, urllib.request
 
@@ -147,8 +149,10 @@ def build(lab, max_heads, max_lic):
           f"(open licence), {len(heads)} heads cached, {len(lics)} licences cached")
 
 
-def nxt(lab, n, lo, hi):
+def nxt(lab, n, lo, hi, arm_first=False):
     cat = load(os.path.join(lab, "catalog.json"), [])
+    if arm_first:  # a separate arm64 download is usually an arm64-only build: the case the translator exists for
+        cat.sort(key=lambda c: (not c["per_arch_download"], c["size"] or 1 << 62))
     done = set(os.listdir(os.path.join(lab, "out"))) if os.path.isdir(os.path.join(lab, "out")) else set()
     k = 0
     for c in cat:
@@ -167,6 +171,6 @@ if __name__ == "__main__":
     if len(a) >= 2 and a[0] == "build":
         build(a[1], opt(a, "--heads", 10 ** 6, int), opt(a, "--licences", 10 ** 6, int))
     elif len(a) >= 3 and a[0] == "next":
-        nxt(a[1], int(a[2]), opt(a, "--min-mb", 0.0, float), opt(a, "--max-mb", 1e9, float))
+        nxt(a[1], int(a[2]), opt(a, "--min-mb", 0.0, float), opt(a, "--max-mb", 1e9, float), "--arm-first" in a)
     else:
         print(__doc__, file=sys.stderr); sys.exit(2)

@@ -10,6 +10,7 @@
 #   at.sh grant BUNDLEID                  TEST ONLY: allow Accessibility, Input Monitoring, PostEvent, Screen Recording
 #                                          (and Automation of System Events/Finder) for the bundle id
 #   at.sh tccrows BUNDLEID                the TCC rows for the bundle id
+#   at.sh machos APP                      every file with Mach-O magic: path, first bytes, sha256 (the x86 proof)
 #   at.sh reopen APP                      open it again (a windowless app usually shows a window then)
 #   at.sh quit APP EXE BUNDLEID RES       ask the app to quit, then SIGKILL what is left; new crash reports to RES
 #   at.sh logs EXE SINCE RES [BUNDLEID]   unified log errors and faults of that process since SINCE, and how its
@@ -75,6 +76,17 @@ tccrows)
 	for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOMEU/Library/Application Support/com.apple.TCC/TCC.db"; do
 		[ -f "$db" ] && /usr/bin/sqlite3 -separator ' ' "$db" "select 'tcc', service, auth_value, auth_reason, indirect_object_identifier, last_modified from access where client='$bid'"
 	done ;;
+machos)
+	# every regular file of the installed bundle whose first bytes are Mach-O or fat magic: path, first 128 bytes
+	# (hex, for the architectures), sha256. Links are not followed: what they point at is listed where it lives.
+	/usr/bin/find "$1" -type f | while IFS= read -r f; do
+		h=$(/usr/bin/head -c 128 "$f" | /usr/bin/od -An -tx1 | /usr/bin/tr -d ' \n')
+		case $h in cffaedfe*|cefaedfe*|cafebabe*|cafebabf*|feedfacf*|feedface*)
+			printf '%s\t%s\t%s\n' "${f#$1/}" "$h" "$(/usr/bin/openssl dgst -sha256 -r "$f" | /usr/bin/cut -d' ' -f1)" ;;
+		esac
+	done ;;
+activate)
+	asuser /usr/bin/osascript -e "tell application id \"$1\" to activate" > /dev/null 2>&1; echo "activate rc=$?" ;;
 reopen)
 	# a second open: an app without a window usually shows its main or settings window (applicationShouldHandleReopen)
 	asuser /usr/bin/open "$1" 2>&1; echo "reopen rc=$?" ;;
@@ -128,6 +140,8 @@ clean)
 	/usr/bin/killall -u "$UN" cfprefsd 2>/dev/null
 	# apps a test may have brought up (Cmd+, with another app in front opens their settings)
 	/usr/bin/killall "System Settings" Terminal TextEdit 2>/dev/null
+	# Cmd+, that reached Finder leaves its Settings window: Finder starts again without it
+	/usr/bin/killall Finder 2>/dev/null
 	echo "cleaned $app" ;;
 *) echo "usage: at.sh install|launch|probe|quit|logs|clean ..." >&2; exit 2 ;;
 esac
