@@ -207,12 +207,10 @@ static void anaTraceInherited(Class cls)
 {
 	BOOL yes = NO;
 	switch ((NSInteger)family) {
-	case 2002: /* Mac2 */
+	case 2001: case 2002: /* Mac1 (implied by Mac2), Mac2 */
 	case 3001: case 3002: case 3003: /* Common1..3 */
+	case 5001: /* Metal3 (owner decision: the layer claims Mac2 + Metal3) */
 		yes = YES;
-		break;
-	case 5001: /* Metal3 */
-		yes = getenv("ANATHEMA_METAL_CLAIM_METAL3") != nullptr;
 		break;
 	default:
 		yes = NO;
@@ -226,7 +224,8 @@ static void anaTraceInherited(Class cls)
 	}
 	return yes;
 }
-- (BOOL)supportsFeatureSet:(MTLFeatureSet)fs { return NO; }
+// the macOS feature sets a Mac2-family GPU has (macOS_GPUFamily1_v1..v4, macOS_GPUFamily2_v1); older code asks these
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)fs { return (NSInteger)fs >= 10000 && (NSInteger)fs <= 10005; }
 
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
