@@ -326,6 +326,17 @@ impl Program {
         let mut res: HashMap<u64, Resolved> = HashMap::new();
         let mut tabs: Vec<(u64, u64)> = vec![];
         let calls = self.calls();
+        // branch targets jumped to from another range: where the optimistic pass knows nothing on entry
+        let mut external: BTreeSet<u64> = BTreeSet::new();
+        for (&a, (_, ins)) in &self.insns {
+            if let Insn::B { off } | Insn::Bcond { off, .. } | Insn::Cbz { off, .. } | Insn::Tbz { off, .. } = *ins {
+                let t = (a as i64 + off) as u64;
+                let rs = self.starts.range(..=a).next_back().copied().unwrap_or(0);
+                if t < rs || t >= self.range_end(rs) {
+                    external.insert(t);
+                }
+            }
+        }
         let mut joins: BTreeSet<u64> = BTreeSet::new();
         for (&a, (_, ins)) in &self.insns {
             if let Insn::B { off } | Insn::Bcond { off, .. } | Insn::Cbz { off, .. } | Insn::Tbz { off, .. } = *ins {
@@ -371,6 +382,18 @@ impl Program {
                     again = true;
                 }
                 if !again || round == 8 {
+                    // dispatches still unresolved: the optimistic pass (table bases kept in other registers and
+                    // copied back, which the walk above never sees as one value)
+                    let mut r = r;
+                    let mut t = t;
+                    if self.insns.range(s..e).any(|(&a, _)| self.table_dispatch(a) && !r.contains_key(&a)) {
+                        let mut tables: HashMap<u64, Vec<u64>> = r.iter().filter_map(|(&a, v)| if let Resolved::Table(ts) = v { Some((a, ts.clone())) } else { None }).collect();
+                        let stops2: BTreeSet<u64> = stops.iter().copied().chain(t.iter().map(|&(tab, _)| tab)).collect();
+                        for (a, ts, tab, end) in self.optimistic_tables(m, s, e, &mut tables, &stops2, &calls, &external) {
+                            r.insert(a, Resolved::Table(ts));
+                            t.push((tab, end));
+                        }
+                    }
                     res.extend(r);
                     tabs.extend(t);
                     break;
@@ -516,70 +539,7 @@ impl Program {
             for &d in &defs {
                 lastdef[d as usize] = Some(a);
             }
-            let mut set = |r: &mut [V; 33], n: u8, v: V| {
-                if n != ZR {
-                    r[n as usize] = v
-                }
-            };
             match *ins {
-                Insn::Adrp { rd, imm } => set(&mut r, rd, V::Const(((a & !0xfff) as i64 + imm) as u64)),
-                Insn::Adr { rd, imm } => set(&mut r, rd, V::Const((a as i64 + imm) as u64)),
-                Insn::AddSubImm { sf: true, sub: false, set: false, rd, rn, imm } => {
-                    let v = match get(&r, rn) {
-                        V::Const(c) => V::Const(c.wrapping_add(imm as u64)),
-                        _ => V::Unk,
-                    };
-                    set(&mut r, rd, v)
-                }
-                Insn::LogSh { sf: true, op: crate::decode::LogOp::Orr, inv: false, rd, rn: ZR, rm, amt: 0, .. } => {
-                    let v = get(&r, rm);
-                    set(&mut r, rd, v)
-                }
-                Insn::Ld { size: 3, sext: 0, rt, rn, addr: Addr::Imm { off, mode: Mode::Offset } } if rn != SP => {
-                    let v = match get(&r, rn) {
-                        V::Const(c) => {
-                            let slot = (c as i64 + off) as u64;
-                            match m.fixups.get(&slot) {
-                                Some(Fixup::Bind { import, addend: 0 }) => V::Got(*import),
-                                _ => V::Unk,
-                            }
-                        }
-                        _ => V::Unk,
-                    };
-                    set(&mut r, rt, v)
-                }
-                // `nop; ldr x16, slot; br x16`: what the linker makes of adrp + ldr when the slot is near
-                Insn::Ld { size: 3, sext: 0, rt, addr: Addr::Lit { off }, .. } => {
-                    let v = match m.fixups.get(&((a as i64 + off) as u64)) {
-                        Some(Fixup::Bind { import, addend: 0 }) => V::Got(*import),
-                        _ => V::Unk,
-                    };
-                    set(&mut r, rt, v)
-                }
-                Insn::Ld { size, sext, rt, rn, addr: Addr::Reg { rm: _, ext: _, amt } } if size <= 2 && amt == size => {
-                    let v = match get(&r, rn) {
-                        V::Const(c) => V::Ent { tab: c, lg: size, signed: sext != 0 },
-                        _ => V::Unk,
-                    };
-                    set(&mut r, rt, v)
-                }
-                Insn::AddSubSh { sf: true, sub: false, set: false, rd, rn, rm, sh: crate::decode::Sh::Lsl, amt } => {
-                    let v = match (get(&r, rn), get(&r, rm)) {
-                        (V::Const(b), V::Ent { tab, lg, signed }) => V::Tgt { base: b, tab, lg, signed, sh: amt },
-                        (V::Ent { tab, lg, signed }, V::Const(b)) if amt == 0 => V::Tgt { base: b, tab, lg, signed, sh: 0 },
-                        _ => V::Unk,
-                    };
-                    set(&mut r, rd, v)
-                }
-                Insn::AddSubExt { sf: true, sub: false, set: false, rd, rn, rm, ext, amt } => {
-                    let v = match (get(&r, rn), get(&r, rm), ext) {
-                        (V::Const(b), V::Ent { tab, lg, signed }, crate::decode::Ext::Sxtw | crate::decode::Ext::Uxtx | crate::decode::Ext::Sxtx) => {
-                            V::Tgt { base: b, tab, lg, signed: signed || ext == crate::decode::Ext::Sxtw, sh: amt }
-                        }
-                        _ => V::Unk,
-                    };
-                    set(&mut r, rd, v)
-                }
                 Insn::Br { rn } | Insn::Blr { rn } => {
                     match get(&r, rn) {
                         V::Got(i) => {
@@ -602,32 +562,7 @@ impl Program {
                         r[30] = V::Unk;
                     }
                 }
-                Insn::Bl { .. } => match calls.clobbers.get(&a) {
-                    Some(&mask) => {
-                        for k in 0..31 {
-                            if mask >> k & 1 != 0 {
-                                r[k] = V::Unk;
-                            }
-                        }
-                        r[30] = V::Unk;
-                    }
-                    None => {
-                        for k in 0..19 {
-                            r[k] = V::Unk;
-                        }
-                        r[30] = V::Unk;
-                    }
-                },
-                _ => {
-                    // Any other instruction that writes a GPR kills it.
-                    let mut defs = vec![];
-                    writes(ins, &mut defs);
-                    for d in defs {
-                        if d != ZR {
-                            r[d as usize] = V::Unk;
-                        }
-                    }
-                }
+                _ => self.transfer(m, a, ins, &mut r, calls),
             }
             for &d in &defs {
                 if r[d as usize] != V::Unk {
@@ -642,6 +577,296 @@ impl Program {
                 wrote[k].iter().any(|&w| w != d && vals.get(&(w, k as u8)) == Some(&v) && same.get(&(w, k as u8)) != Some(&v))
             });
         (res, tabs, vals, retry)
+    }
+
+    /// Tables the scan above left unresolved in [s, e), found by optimistic constant propagation over the range's
+    /// branches: every instruction starts unknown-yet (not visited), values meet at joins (equal or unknown), and the
+    /// loop runs to a fixpoint, so a value that goes round a loop through copies stays known if nothing else reaches.
+    /// Chiri keeps a table base in x27 and parks it in x21 inside the loop (`mov x21, x27 ... mov x27, x21`), KeyEcho
+    /// in x17 and x28: the walk above loses those at the loop head. Entries (the start, jumps from other ranges,
+    /// landing pads) start with nothing known; a call that never returns has no successor, other calls clobber what
+    /// `calls` says. A dispatch whose index is bounded (`and #mask`, `ubfx`, a byte or halfword load, or `cmp #n` with
+    /// `b.hi` before it) reads no more entries than that. Returns (br, cases, table start, table end).
+    #[allow(clippy::too_many_arguments)]
+    fn optimistic_tables(
+        &self,
+        m: &Macho,
+        s: u64,
+        e: u64,
+        tables: &mut HashMap<u64, Vec<u64>>,
+        stops: &BTreeSet<u64>,
+        calls: &Calls,
+        external: &BTreeSet<u64>,
+    ) -> Vec<(u64, Vec<u64>, u64, u64)> {
+        // entries: the start, branch targets from outside the range, landing pads
+        let mut entries: BTreeSet<u64> = external.range(s..e).copied().collect();
+        entries.insert(s);
+        for &p in self.eh.pads.range(s..e) {
+            entries.insert(p);
+        }
+        let dispatches: Vec<(u64, u8)> = self
+            .insns
+            .range(s..e)
+            .filter_map(|(&a, (_, ins))| match *ins {
+                Insn::Br { rn } if self.table_dispatch(a) => Some((a, rn)),
+                _ => None,
+            })
+            .collect();
+        // the base registers of the dispatches' register-indexed loads
+        let base_regs: BTreeSet<u8> = dispatches
+            .iter()
+            .flat_map(|&(a, _)| self.insns.range(a.saturating_sub(16)..a).filter_map(|(_, (_, i))| match *i {
+                Insn::Ld { rn, addr: Addr::Reg { .. }, .. } if rn != SP && rn != ZR => Some(rn),
+                _ => None,
+            }))
+            .collect();
+        // The cases each dispatch is taken to have while propagating: none at first; then, for every dispatch whose
+        // target the propagation knows, its table read ending at any other table base the range loads and at the
+        // index's bound (a table the scan above read on into the next one gave cases inside other code: paths that do
+        // not exist, along which every value is lost), and for the others what the scan above found. Rounds go on until
+        // the tables read are the ones the edges came from.
+        let mut edges: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut last: Option<HashMap<u64, (u64, Vec<u64>, u64)>> = None;
+        for _ in 0..8 {
+            let mut st: HashMap<u64, [V; 33]> = HashMap::new();
+            let mut work: Vec<u64> = vec![];
+            for &x in &entries {
+                st.insert(x, [V::Unk; 33]);
+                work.push(x);
+            }
+            let succ = |a: u64, ins: &Insn| -> Vec<u64> {
+                let mut v = vec![];
+                match *ins {
+                    Insn::B { off } => v.push((a as i64 + off) as u64),
+                    Insn::Bcond { off, .. } | Insn::Cbz { off, .. } | Insn::Tbz { off, .. } => {
+                        v.push((a as i64 + off) as u64);
+                        v.push(a + 4);
+                    }
+                    Insn::Br { .. } => v.extend(edges.get(&a).cloned().unwrap_or_default()),
+                    Insn::Ret { .. } | Insn::Eret => {}
+                    Insn::Exc { kind: crate::decode::ExcKind::Udf | crate::decode::ExcKind::Brk, .. } => {}
+                    Insn::Bl { .. } if calls.noret.contains(&a) => {}
+                    _ => v.push(a + 4),
+                }
+                v.retain(|&t| t >= s && t < e && self.insns.contains_key(&t));
+                v
+            };
+            let mut steps = 0usize;
+            while let Some(a) = work.pop() {
+                steps += 1;
+                if steps > 50 * (e - s) as usize + 10_000 {
+                    return vec![]; // no fixpoint in sight: give up on this range
+                }
+                let Some((_, ins)) = self.insns.get(&a) else { continue };
+                let mut r = st[&a];
+                match *ins {
+                    Insn::Br { .. } => {}
+                    Insn::Blr { .. } => {
+                        for k in 0..19 {
+                            r[k] = V::Unk;
+                        }
+                        r[30] = V::Unk;
+                    }
+                    _ => self.transfer(m, a, ins, &mut r, calls),
+                }
+                for t in succ(a, ins) {
+                    match st.get_mut(&t) {
+                        None => {
+                            st.insert(t, r);
+                            work.push(t);
+                        }
+                        Some(old) => {
+                            let mut changed = false;
+                            for k in 0..33 {
+                                if old[k] != r[k] && old[k] != V::Unk {
+                                    old[k] = V::Unk;
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                work.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+            // where tables begin: every constant a dispatch's base register holds anywhere in the range (Chiri's second
+            // base is set before its dispatch is reached at all), and the bases of the targets the propagation knows
+            let mut bases: BTreeSet<u64> = stops.clone();
+            for r in st.values() {
+                for &k in &base_regs {
+                    if let V::Const(c) = r[k as usize] {
+                        bases.insert(c);
+                    }
+                }
+            }
+            for &(a, rn) in &dispatches {
+                if let Some(V::Tgt { tab, .. }) = st.get(&a).map(|r| if rn == ZR { V::Unk } else { r[rn as usize] }) {
+                    bases.insert(tab);
+                }
+            }
+            let mut now: HashMap<u64, (u64, Vec<u64>, u64)> = HashMap::new();
+            for &(a, rn) in &dispatches {
+                let Some(V::Tgt { base, tab, lg, signed, sh }) = st.get(&a).map(|r| if rn == ZR { V::Unk } else { r[rn as usize] }) else { continue };
+                let mut stop = bases.range(tab + 1..).next().copied().unwrap_or(u64::MAX);
+                if let Some(n) = self.index_bound(a) {
+                    stop = stop.min(tab + (n << lg));
+                }
+                let ts = self.read_table(m, base, tab, lg, signed, sh, s, stop);
+                if !ts.is_empty() {
+                    now.insert(a, (tab, ts.clone(), tab + ((ts.len() as u64) << lg)));
+                }
+            }
+            if last.as_ref() == Some(&now) {
+                // a fixpoint: the cases it found hold with every edge they make. Report the dispatches the scan
+                // above left unresolved.
+                let mut out = vec![];
+                for (a, (tab, ts, end)) in now {
+                    if !tables.contains_key(&a) {
+                        tables.insert(a, ts.clone());
+                        out.push((a, ts, tab, end));
+                    }
+                }
+                out.sort();
+                return out;
+            }
+            // the next round: these cases, and what the scan above found where the propagation knows nothing
+            edges = tables.iter().filter(|(a, _)| !now.contains_key(a)).map(|(a, t)| (*a, t.clone())).collect();
+            for (a, (_, ts, _)) in &now {
+                edges.insert(*a, ts.clone());
+            }
+            last = Some(now);
+        }
+        vec![]
+    }
+
+    /// The number of entries the index of the table dispatch `br` at `a` can select, when the code bounds it just before:
+    /// `and wI, wX, #(2^k - 1)`, `ubfx`/`uxtb`/`uxth`, a byte or halfword load, or `cmp wI, #n` with a `b.hi` (n + 1) or
+    /// `b.hs` (n) shortly before the dispatch.
+    fn index_bound(&self, a: u64) -> Option<u64> {
+        let back: Vec<(u64, &Insn)> = self.insns.range(a.saturating_sub(64)..a).rev().map(|(&x, (_, i))| (x, i)).collect();
+        let idx = back.iter().find_map(|(_, i)| match **i {
+            Insn::Ld { addr: Addr::Reg { rm, .. }, .. } => Some(rm),
+            _ => None,
+        })?;
+        for &(x, i) in &back {
+            match *i {
+                Insn::LogImm { op: crate::decode::LogOp::And, rd, imm, .. } if rd == idx && imm != 0 && (imm & (imm + 1)) == 0 => return Some(imm + 1),
+                Insn::Bfm { op: 2, rd, immr: 0, imms, .. } if rd == idx => return Some(1u64 << (imms as u64 + 1).min(32)),
+                Insn::Ld { size, rt, .. } if rt == idx && size <= 1 => return Some(1u64 << (8 << size)),
+                Insn::Bcond { cond, .. } if cond == 8 || cond == 2 => {
+                    // b.hi / b.hs: the compare before it
+                    if let Some((_, Insn::AddSubImm { sub: true, set: true, rd: ZR, rn, imm, .. })) = self.insns.get(&(x - 4)).map(|(w, i)| (w, i)) {
+                        if *rn == idx {
+                            return Some(if cond == 8 { *imm as u64 + 1 } else { *imm as u64 });
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut d = vec![];
+            writes(i, &mut d);
+            if d.contains(&idx) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// One instruction's effect on the scan's register values (all but `br`/`blr`, which resolve).
+    fn transfer(&self, m: &Macho, a: u64, ins: &Insn, r: &mut [V; 33], calls: &Calls) {
+        let get = |r: &[V; 33], n: u8| if n == ZR { V::Const(0) } else { r[n as usize] };
+        let set = |r: &mut [V; 33], n: u8, v: V| {
+            if n != ZR {
+                r[n as usize] = v
+            }
+        };
+        match *ins {
+            Insn::Adrp { rd, imm } => set(r, rd, V::Const(((a & !0xfff) as i64 + imm) as u64)),
+            Insn::Adr { rd, imm } => set(r, rd, V::Const((a as i64 + imm) as u64)),
+            Insn::AddSubImm { sf: true, sub: false, set: false, rd, rn, imm } => {
+                let v = match get(r, rn) {
+                    V::Const(c) => V::Const(c.wrapping_add(imm as u64)),
+                    _ => V::Unk,
+                };
+                set(r, rd, v)
+            }
+            Insn::LogSh { sf: true, op: crate::decode::LogOp::Orr, inv: false, rd, rn: ZR, rm, amt: 0, .. } => {
+                let v = get(r, rm);
+                set(r, rd, v)
+            }
+            Insn::Ld { size: 3, sext: 0, rt, rn, addr: Addr::Imm { off, mode: Mode::Offset } } if rn != SP => {
+                let v = match get(r, rn) {
+                    V::Const(c) => {
+                        let slot = (c as i64 + off) as u64;
+                        match m.fixups.get(&slot) {
+                            Some(Fixup::Bind { import, addend: 0 }) => V::Got(*import),
+                            _ => V::Unk,
+                        }
+                    }
+                    _ => V::Unk,
+                };
+                set(r, rt, v)
+            }
+            // `nop; ldr x16, slot; br x16`: what the linker makes of adrp + ldr when the slot is near
+            Insn::Ld { size: 3, sext: 0, rt, addr: Addr::Lit { off }, .. } => {
+                let v = match m.fixups.get(&((a as i64 + off) as u64)) {
+                    Some(Fixup::Bind { import, addend: 0 }) => V::Got(*import),
+                    _ => V::Unk,
+                };
+                set(r, rt, v)
+            }
+            Insn::Ld { size, sext, rt, rn, addr: Addr::Reg { rm: _, ext: _, amt } } if size <= 2 && amt == size => {
+                let v = match get(r, rn) {
+                    V::Const(c) => V::Ent { tab: c, lg: size, signed: sext != 0 },
+                    _ => V::Unk,
+                };
+                set(r, rt, v)
+            }
+            Insn::AddSubSh { sf: true, sub: false, set: false, rd, rn, rm, sh: crate::decode::Sh::Lsl, amt } => {
+                let v = match (get(r, rn), get(r, rm)) {
+                    (V::Const(b), V::Ent { tab, lg, signed }) => V::Tgt { base: b, tab, lg, signed, sh: amt },
+                    (V::Ent { tab, lg, signed }, V::Const(b)) if amt == 0 => V::Tgt { base: b, tab, lg, signed, sh: 0 },
+                    _ => V::Unk,
+                };
+                set(r, rd, v)
+            }
+            Insn::AddSubExt { sf: true, sub: false, set: false, rd, rn, rm, ext, amt } => {
+                let v = match (get(r, rn), get(r, rm), ext) {
+                    (V::Const(b), V::Ent { tab, lg, signed }, crate::decode::Ext::Sxtw | crate::decode::Ext::Uxtx | crate::decode::Ext::Sxtx) => {
+                        V::Tgt { base: b, tab, lg, signed: signed || ext == crate::decode::Ext::Sxtw, sh: amt }
+                    }
+                    _ => V::Unk,
+                };
+                set(r, rd, v)
+            }
+            Insn::Bl { .. } => match calls.clobbers.get(&a) {
+                Some(&mask) => {
+                    for k in 0..31 {
+                        if mask >> k & 1 != 0 {
+                            r[k] = V::Unk;
+                        }
+                    }
+                    r[30] = V::Unk;
+                }
+                None => {
+                    for k in 0..19 {
+                        r[k] = V::Unk;
+                    }
+                    r[30] = V::Unk;
+                }
+            },
+            _ => {
+                // Any other instruction that writes a GPR kills it.
+                let mut defs = vec![];
+                writes(ins, &mut defs);
+                for d in defs {
+                    if d != ZR {
+                        r[d as usize] = V::Unk;
+                    }
+                }
+            }
+                }
     }
 
     /// The instructions of [s, e) reachable from `from` without passing one of `avoid`. A jump table in `known` goes to its cases; a
@@ -1392,6 +1617,22 @@ pub(crate) mod tests {
         match p.resolved.get(&(CODE + 24)) {
             Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 28, CODE + 32]),
             other => panic!("br x12 not resolved: {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn table_base_parked_in_another_register_round_the_loop() {
+        // Chiri and KeyEcho: the base is kept in a callee-saved register, parked in another one and restored in the
+        // loop (`mov x21, x27; ldr x27, [sp]; mov x27, x21`); the index is masked (`and #1`: two entries, the third
+        // byte of the table is something else).
+        //   0: adrp x27  1: add x27, x27, #0x100  2: and x8, x8, #1  3: adr x9, 7  4: ldrb w10, [x27, x8]
+        //   5: add x9, x9, x10, lsl #2  6: br x9  7: mov x21, x27  8: ldr x27, [sp]  9: mov x27, x21  10: cbnz x0, 2
+        //   11: ret
+        let code = [0x9000_003b, 0x9104_037b, 0x9240_0108, 0x1000_0089, 0x3868_6b6a, 0x8b0a_0929, 0xd61f_0120, 0xaa1b_03f5, 0xf940_03fb, 0xaa15_03fb, cbnz_x0(-8), RET];
+        let p = with_table(&code, &[CODE], &[0, 4, 1]);
+        match p.resolved.get(&(CODE + 24)) {
+            Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 28, CODE + 44]),
+            other => panic!("br x9 not resolved: {:?}", other.is_some()),
         }
     }
 
