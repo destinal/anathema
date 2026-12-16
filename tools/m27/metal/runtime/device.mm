@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: MIT
+// device.mm: the layer's MTLDevice, a subclass of Metal's _MTLDevice (PROBE.md §8). Libraries, functions and MSL
+// compiles stay with _MTLDevice and Apple's compiler service; this class answers identity, limits and features
+// (spec 04 §4.2) and makes buffers, queues, pipelines and synchronization objects.
+#import "runtime.h"
+#import <IOKit/IOKitLib.h>
+#import <objc/runtime.h>
+#include <mach/mach_time.h>
+#include <sys/sysctl.h>
+#include <algorithm>
+#include <set>
+
+@interface MTLTargetDeviceArchitecture : NSObject
+@end
+
+@implementation AnaDevice {
+	AnaVk *_vk;
+	io_connect_t _port;
+	id _accelService;
+	uint64_t _registryID;
+	NSString *_name;
+}
+
+// Metal asserts conformsToProtocol:MTLDevice (and IOGPU's base MTLDeviceSPI) on registration; Apple's device
+// classes declare both, _MTLDevice itself does not (PROBE.md §5)
++ (void)load
+{
+	for (const char *n : {"MTLDevice", "MTLDeviceSPI"})
+		if (Protocol *p = objc_getProtocol(n))
+			class_addProtocol(self, p);
+}
+
+- (instancetype)initWithAcceleratorPort:(io_connect_t)port
+{
+	// _MTLDevice's -init runs first in every case: its -dealloc expects it
+	if (!(self = [super init]))
+		return nil;
+	std::string why;
+	AnaVk *vk = AnaVk::get(&why);
+	if (!vk) {
+		anaLog("no device: %s", why.c_str());
+		return nil;
+	}
+	_vk = vk;
+	_port = port;
+	IORegistryEntryGetRegistryEntryID(port, &_registryID);
+	// the driver's name, never the host GPU's (spec 04 §4.2: no vendor names that make clients refuse the device)
+	_name = [NSString stringWithFormat:@"Anathema Metal (Vulkan: %s)", vk->driverName.c_str()];
+	anaLog("device %s, registry id 0x%llx, Vulkan device %s", _name.UTF8String, _registryID, vk->props.deviceName);
+	return self;
+}
+
+- (AnaVk *)vk { return _vk; }
+
+// ---- what Metal's registration asks (PROBE.md §1, §3) ----
+- (void)_setAcceleratorService:(id)service { _accelService = service; }
+- (io_connect_t)acceleratorPort { return _port; }
+- (uint64_t)featureProfile { return 0; }
+- (uint64_t)registryID { return _registryID; }
+- (NSString *)name { return _name; }
+- (NSString *)vendorName { return @"Anathema"; }
+- (NSString *)familyName { return @"Vulkan"; }
+- (NSString *)productName { return @(_vk->driverName.c_str()); }
+
+// ---- identity, limits, features (spec 04 §4.2) ----
+- (MTLSize)maxThreadsPerThreadgroup
+{
+	const VkPhysicalDeviceLimits &l = _vk->props.limits;
+	return MTLSizeMake(std::min(1024u, l.maxComputeWorkGroupSize[0]), std::min(1024u, l.maxComputeWorkGroupSize[1]),
+	                   std::min(1024u, l.maxComputeWorkGroupSize[2]));
+}
+- (NSUInteger)maxThreadgroupMemoryLength { return std::min(32768u, _vk->props.limits.maxComputeSharedMemorySize) & ~15u; }
+- (NSUInteger)maxBufferLength
+{
+	uint64_t m = _vk->maxBuffer ? _vk->maxBuffer : (1ull << 31);
+	return (NSUInteger)std::min<uint64_t>(m, _vk->heapBytes ? _vk->heapBytes / 2 : m);
+}
+- (uint64_t)recommendedMaxWorkingSetSize
+{
+	if (_vk->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+		uint64_t mem = 0;
+		size_t len = sizeof mem;
+		sysctlbyname("hw.memsize", &mem, &len, nullptr, 0);
+		return mem / 4 * 3;
+	}
+	return _vk->heapBytes;
+}
+- (NSUInteger)currentAllocatedSize { return (NSUInteger)_vk->allocated.load(); }
+- (BOOL)hasUnifiedMemory
+{
+	return _vk->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU || _vk->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+}
+- (BOOL)isLowPower { return NO; }
+- (BOOL)isHeadless { return NO; }
+- (BOOL)isRemovable { return NO; }
+- (MTLDeviceLocation)location { return MTLDeviceLocationBuiltIn; }
+- (NSUInteger)locationNumber { return 0; }
+- (uint64_t)maxTransferRate { return 0; }
+- (uint64_t)peerGroupID { return 0; }
+- (uint32_t)peerIndex { return 0; }
+- (uint32_t)peerCount { return 0; }
+- (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
+- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; } // tier 2 needs argument buffers (T3)
+- (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; } // textures are T2
+- (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1; }
+- (BOOL)supportsRaytracing { return NO; }
+- (BOOL)supportsFunctionPointers { return NO; }
+- (BOOL)supportsDynamicLibraries { return NO; }
+- (BOOL)supports32BitFloatFiltering { return NO; }
+- (BOOL)supports32BitMSAA { return NO; }
+- (BOOL)supportsBCTextureCompression { return NO; }
+- (BOOL)areProgrammableSamplePositionsSupported { return NO; }
+- (BOOL)areRasterOrderGroupsSupported { return NO; }
+- (BOOL)supportsShaderBarycentricCoordinates { return NO; }
+- (NSUInteger)maxArgumentBufferSamplerCount { return 0; }
+- (BOOL)shouldMaximizeConcurrentCompilation { return NO; }
+- (void)setShouldMaximizeConcurrentCompilation:(BOOL)v {}
+- (NSUInteger)maximumConcurrentCompilationTaskCount { return 1; }
+
+// GPU families (spec 04 §4.2.1, owner's decision: Mac2 + Metal3). Metal3 is only promised once T2 is complete
+// (R4.2.2); ANATHEMA_METAL_CLAIM_METAL3=1 claims it now, for clients that refuse a device without it. Every
+// question is logged with its caller once, to learn what 27 clients ask (R4.2.3).
+- (BOOL)supportsFamily:(MTLGPUFamily)family
+{
+	BOOL yes = NO;
+	switch ((NSInteger)family) {
+	case 2002: /* Mac2 */
+	case 3001: case 3002: case 3003: /* Common1..3 */
+		yes = YES;
+		break;
+	case 5001: /* Metal3 */
+		yes = getenv("ANATHEMA_METAL_CLAIM_METAL3") != nullptr;
+		break;
+	default:
+		yes = NO;
+	}
+	static std::mutex lock;
+	static std::set<NSInteger> seen;
+	{
+		std::lock_guard<std::mutex> g(lock);
+		if (seen.insert((NSInteger)family).second)
+			anaLog("supportsFamily:%ld -> %s", (long)family, yes ? "YES" : "NO");
+	}
+	return yes;
+}
+- (BOOL)supportsFeatureSet:(MTLFeatureSet)fs { return NO; }
+
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+{
+	return (MTLSizeAndAlign){(length + 255) & ~(NSUInteger)255, 256}; // R4.3.9
+}
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc { return (MTLSizeAndAlign){0, 256}; }
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)f { return 256; }
+- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)f { return 256; }
+
+- (void)sampleTimestamps:(MTLTimestamp *)cpu gpuTimestamp:(MTLTimestamp *)gpu
+{
+	// GPU times are host times at observed points (R4.6.32: no timestamp queries on lavapipe)
+	uint64_t t = mach_absolute_time();
+	if (cpu) *cpu = t;
+	if (gpu) *gpu = t;
+}
+
+- (id)targetDeviceArchitecture
+{
+	// binary-archive code checks the class (spec 05 §5.3); AIR is the only "binary" this device takes
+	Class c = objc_getClass("MTLTargetDeviceArchitecture");
+	return c ? [[c alloc] init] : nil;
+}
+
+// ---- objects ----
+- (id<MTLCommandQueue>)newCommandQueue { return [[AnaCommandQueue alloc] initWithDevice:self maxCommandBufferCount:64]; }
+- (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)n
+{
+	return [[AnaCommandQueue alloc] initWithDevice:self maxCommandBufferCount:n ? n : 64];
+}
+- (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)d
+{
+	return [[AnaCommandQueue alloc] initWithDevice:self maxCommandBufferCount:d.maxCommandBufferCount ? d.maxCommandBufferCount : 64];
+}
+
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+{
+	return [[AnaBuffer alloc] initWithDevice:self length:length options:options bytes:nullptr noCopy:nullptr deallocator:nil];
+}
+- (id<MTLBuffer>)newBufferWithBytes:(const void *)p length:(NSUInteger)length options:(MTLResourceOptions)options
+{
+	return [[AnaBuffer alloc] initWithDevice:self length:length options:options bytes:p noCopy:nullptr deallocator:nil];
+}
+- (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)p length:(NSUInteger)length options:(MTLResourceOptions)options
+                              deallocator:(void (^)(void *, NSUInteger))dealloc
+{
+	return [[AnaBuffer alloc] initWithDevice:self length:length options:options bytes:nullptr noCopy:p deallocator:dealloc];
+}
+
+- (id<MTLFence>)newFence { return [[AnaFence alloc] initWithDevice:self]; }
+- (id<MTLEvent>)newEvent { return [[AnaSharedEvent alloc] initWithDevice:self]; }
+- (id<MTLSharedEvent>)newSharedEvent { return [[AnaSharedEvent alloc] initWithDevice:self]; }
+
+// ---- compute pipelines: every form ends in one place ----
+- (id<MTLComputePipelineState>)anaPipeline:(MTLComputePipelineDescriptor *)desc options:(MTLPipelineOption)options
+                                reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error
+{
+	if (reflection)
+		*reflection = nil; // reflection objects: next step (spec 04 R4.9.3)
+	id<MTLFunction> fn = desc.computeFunction;
+	if (!fn) {
+		if (error) *error = anaError(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, @"no compute function");
+		return nil;
+	}
+	return [[AnaComputePipeline alloc] initWithDevice:self function:fn descriptor:desc error:error];
+}
+- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)error
+{
+	MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
+	d.computeFunction = fn;
+	return [self anaPipeline:d options:MTLPipelineOptionNone reflection:nil error:error];
+}
+- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn options:(MTLPipelineOption)o
+                                                         reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)error
+{
+	MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
+	d.computeFunction = fn;
+	return [self anaPipeline:d options:o reflection:r error:error];
+}
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
+                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)error
+{
+	return [self anaPipeline:d options:o reflection:r error:error];
+}
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error
+{
+	return [self anaPipeline:d options:MTLPipelineOptionNone reflection:nil error:error];
+}
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)fn completionHandler:(MTLNewComputePipelineStateCompletionHandler)h
+{
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		NSError *e = nil;
+		id p = [self newComputePipelineStateWithFunction:fn error:&e];
+		h(p, e);
+	});
+}
+- (void)newComputePipelineStateWithFunction:(id<MTLFunction>)fn options:(MTLPipelineOption)o
+                          completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)h
+{
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		NSError *e = nil;
+		id p = [self newComputePipelineStateWithFunction:fn options:o reflection:nil error:&e];
+		h(p, nil, e);
+	});
+}
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
+                            completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)h
+{
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		NSError *e = nil;
+		id p = [self anaPipeline:d options:o reflection:nil error:&e];
+		h(p, nil, e);
+	});
+}
+
+// ---- not in T1: fail cleanly (nil, logged once by the caller-visible log) ----
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d { anaLog("textures are T2"); return nil; }
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)p { anaLog("textures are T2"); return nil; }
+- (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d { anaLog("samplers are T2"); return nil; }
+- (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d { anaLog("heaps are T3"); return nil; }
+- (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)d { anaLog("depth-stencil states are T2"); return nil; }
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error
+{
+	if (error) *error = anaError(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, @"render pipelines are T2");
+	return nil;
+}
+@end

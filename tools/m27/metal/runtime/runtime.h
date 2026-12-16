@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: MIT
+// runtime.h: Metal objects on Vulkan (spec 04), T1: device, buffers, command queues and buffers, compute and blit
+// encoders, compute pipelines, fences and events. Objective-C++ with ARC.
+#pragma once
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <memory>
+#include <mutex>
+#include <vector>
+#include "../air2spv/abi.h"
+#include "../air2spv/air2spv.h"
+#include "vk.h"
+
+// Metal.framework's private device base class (PROBE.md: Metal accepts only its subclasses)
+@interface _MTLDevice : NSObject <MTLDevice>
+@end
+
+// a Vulkan buffer that lives until its last user (a buffer object or an in-flight command buffer) lets go
+struct AnaMem {
+	AnaAlloc a;
+	explicit AnaMem(const AnaAlloc &x) : a(x) {}
+	~AnaMem() { AnaVk::get()->free(a); }
+};
+using AnaMemRef = std::shared_ptr<AnaMem>;
+
+@class AnaDevice;
+
+// base of every object: label, device, and a safety net for selectors the layer does not implement yet:
+// they are logged once and answered with zero/nil instead of raising (spec 04 R4.14.6)
+@interface AnaObject : NSObject
+@property(nonatomic, copy) NSString *label;
+@property(nonatomic, readonly, weak) AnaDevice *anaDevice;
+- (instancetype)initWithDevice:(AnaDevice *)device;
+@end
+
+@interface AnaDevice : _MTLDevice <MTLDevice>
+@property(nonatomic, readonly) AnaVk *vk;
+- (instancetype)initWithAcceleratorPort:(io_connect_t)port;
+@end
+
+@interface AnaBuffer : AnaObject <MTLBuffer>
+@property(nonatomic, readonly) AnaMemRef mem;
+@property(nonatomic, readonly) NSUInteger length;
+@property(nonatomic, readonly) MTLResourceOptions resourceOptions;
+@property(nonatomic, readonly) void *clientBytes; // newBufferWithBytesNoCopy: the client's pages (copied in/out)
+- (instancetype)initWithDevice:(AnaDevice *)d length:(NSUInteger)len options:(MTLResourceOptions)opt bytes:(const void *)bytes
+                         noCopy:(void *)noCopy deallocator:(void (^)(void *, NSUInteger))dealloc;
+@end
+
+@interface AnaComputePipeline : AnaObject <MTLComputePipelineState>
+- (instancetype)initWithDevice:(AnaDevice *)d function:(id<MTLFunction>)fn descriptor:(MTLComputePipelineDescriptor *)desc
+                         error:(NSError **)error;
+@property(nonatomic, readonly) air2spv::KernelInfo info;
+@property(nonatomic, readonly) AnaMemRef constData;
+// the Vulkan pipeline for a threadgroup size and threadgroup memory lengths (cached; created on first use)
+- (VkPipeline)variantForSize:(MTLSize)tg tgmem:(const uint32_t *)lengths error:(NSString **)err;
+@end
+
+@interface AnaCommandQueue : AnaObject <MTLCommandQueue>
+- (instancetype)initWithDevice:(AnaDevice *)d maxCommandBufferCount:(NSUInteger)n;
+@end
+
+@interface AnaFence : AnaObject <MTLFence>
+@end
+
+@interface AnaSharedEvent : AnaObject <MTLSharedEvent>
+- (void)raiseTo:(uint64_t)value; // a GPU or CPU signal: the value never decreases (R4.10.22)
+- (BOOL)waitFor:(uint64_t)value timeoutMS:(uint64_t)ms;
+@end
+
+NSError *anaError(NSString *domain, NSInteger code, NSString *fmt, ...) NS_FORMAT_FUNCTION(3, 4);

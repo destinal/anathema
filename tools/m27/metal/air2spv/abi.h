@@ -32,6 +32,7 @@ struct ana_args {
 	uint64_t pad2;
 };
 #define ANA_ARGS_NONUNIFORM 1u // dispatchThreads: out-of-grid invocations must do nothing observable
+#define ANA_ARGS_GRID_FROM_COUNT 2u // indirect dispatch: grid = tg_count * tg_size (tg_count copied from the indirect buffer)
 
 #define ANA_ARGS_OFF_ADDR 0
 #define ANA_ARGS_OFF_LEN 248

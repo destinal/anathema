@@ -1,0 +1,65 @@
+#!/bin/bash
+# build-macos.sh: the Metal layer for x86_64 macOS, cross-built on Linux with LLVM clang and ld64.lld.
+#   out/AnathemaMetal.bundle (the gate) with Contents/Frameworks/libanametal.dylib (translator + LLVM's bitcode reader
+#   and the passes it uses, statically, + the Vulkan runtime; Vulkan itself is loaded at run time),
+#   out/mtltest (the test runner), out/airgen (fixture generator), out/vkrun (the native Vulkan baseline)
+# Inputs (environment):
+#   SDK            macOS SDK (default ~/m27/sdk/MacOSX.sdk, the full one: tools/m27 fetches it)
+#   LLVM_MACOS     LLVM 23 built for x86_64-apple-macos (lavapipe/build-lavapipe.sh; its llvm-config)
+#   SPIRV_HEADERS  SPIRV-Headers include dir; VULKAN_HEADERS Vulkan-Headers include dir
+#   OUT            output folder (default ./out-macos); ONLY=compile stops after compiling (no LLVM needed)
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+SDK=${SDK:-$HOME/m27/sdk/MacOSX.sdk}
+OUT=${OUT:-$here/out-macos}
+: "${SPIRV_HEADERS:?}" "${VULKAN_HEADERS:?}"
+mkdir -p "$OUT/obj"
+T="-target x86_64-apple-macos15 -isysroot $SDK"
+CXXF="$T -O2 -g0 -std=c++17 -fexceptions -fvisibility=hidden -Wall -Wno-unused-variable -Wno-unused-function -Wno-protocol \
+ -Wno-objc-protocol-property-synthesis -Wno-deprecated-declarations -I$SPIRV_HEADERS -I$VULKAN_HEADERS -I$OUT"
+glslc --target-env=vulkan1.3 -O -mfmt=num "$here/runtime/fillbytes.comp" -o "$OUT/fill.num"
+{ echo "static const uint32_t kFillBytes[] = {"; cat "$OUT/fill.num"; echo "};"; } >"$OUT/fillbytes.inc"
+LLVMF=""
+if [ -z "${ONLY:-}" ]; then
+	: "${LLVM_MACOS:?LLVM_MACOS=<llvm prefix for macos>}"
+	LLVMF=$("$LLVM_MACOS/bin/llvm-config" --cxxflags | sed 's/-fno-exceptions//; s/-std=c++[0-9]*//')
+else
+	LLVMF="-I${LLVM_INC:?LLVM_INC=<a folder with only llvm/ and llvm-c/ headers>}" # compile check only
+fi
+objs=()
+for s in spvbuilder translate passes cfg insts intrinsics; do
+	clang++ $CXXF $LLVMF -c "$here/air2spv/$s.cpp" -o "$OUT/obj/$s.o" &
+	objs+=("$OUT/obj/$s.o")
+	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n
+done
+for s in vk object device buffer pipeline queue sync; do
+	clang++ -x objective-c++ -fobjc-arc $CXXF -c "$here/runtime/$s.mm" -o "$OUT/obj/$s.o" &
+	objs+=("$OUT/obj/$s.o")
+	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n
+done
+clang $T -O2 -fobjc-arc -Wall -c "$here/runtime/gate.m" -o "$OUT/obj/gate.o"
+wait
+[ -n "${ONLY:-}" ] && { echo "compiled"; exit 0; }
+LD="ld64.lld -arch x86_64 -platform_version macos 13.0 27.2 -syslibroot $SDK -adhoc_codesign -dead_strip"
+B=$OUT/AnathemaMetal.bundle/Contents
+rm -rf "$OUT/AnathemaMetal.bundle" && mkdir -p "$B/MacOS" "$B/Frameworks"
+cp "$here/runtime/Info.plist" "$B/"
+$LD -bundle -o "$B/MacOS/AnathemaMetal" "$OUT/obj/gate.o" -framework Foundation -framework Metal -framework IOKit -lobjc -lSystem
+LLVMLIBS=$("$LLVM_MACOS/bin/llvm-config" --link-static --libs bitreader core passes transformutils scalaropts ipo analysis support)
+LLVMSYS=$("$LLVM_MACOS/bin/llvm-config" --link-static --system-libs | sed 's/-lz//; s/-lzstd//; s/-lxml2//')
+: >"$OUT/exports.txt" # nothing exported: the ObjC classes register through their metadata; LLVM stays private
+$LD -dylib -install_name @rpath/libanametal.dylib -exported_symbols_list "$OUT/exports.txt" -o "$B/Frameworks/libanametal.dylib" "${objs[@]}" \
+	-L"$("$LLVM_MACOS/bin/llvm-config" --libdir)" $LLVMLIBS $LLVMSYS \
+	-framework Foundation -framework Metal -framework IOKit -lobjc -lc++ -lSystem
+# the test programs: mtltest (Metal API), airgen (fixtures), vkrun (native Vulkan baseline, against the loader)
+for p in mtltest; do
+	clang $T -O2 -fobjc-arc -c "$here/harness/$p.m" -o "$OUT/obj/$p.o"
+	$LD -execute -o "$OUT/$p" "$OUT/obj/$p.o" -framework Foundation -framework Metal -lobjc -lSystem
+done
+clang $T -O2 -fobjc-arc -c "$here/fixtures/airgen.m" -o "$OUT/obj/airgen.o"
+$LD -execute -o "$OUT/airgen" "$OUT/obj/airgen.o" -framework Foundation -framework Metal -lobjc -lSystem
+if [ -n "${VULKAN_LOADER_DIR:-}" ]; then
+	clang $T -O2 -I"$VULKAN_HEADERS" -c "$here/harness/vkrun.c" -o "$OUT/obj/vkrun.o"
+	$LD -execute -o "$OUT/vkrun" "$OUT/obj/vkrun.o" -L"$VULKAN_LOADER_DIR" -lvulkan -rpath /Library/Anathema/Vulkan/lib -lSystem
+fi
+echo "built $OUT/AnathemaMetal.bundle ($(du -sh "$B/Frameworks/libanametal.dylib" | cut -f1) runtime)"

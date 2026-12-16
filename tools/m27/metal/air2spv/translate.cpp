@@ -395,10 +395,12 @@ void Translator::emitBuiltins()
 	Id local = b.op(spv::OpLoad, tV3, {inLocalId});
 	Id group = b.op(spv::OpLoad, tV3, {inGroupId});
 	Id lindex = b.op(spv::OpLoad, tU32, {inLocalIndex});
-	Id grid = argsV3(ANA_ARGS_OFF_GRID);
 	Id tgsize = argsV3(ANA_ARGS_OFF_TGSIZE);
 	Id tgcount = argsV3(ANA_ARGS_OFF_TGCOUNT);
 	Id flags = argsU32(ANA_ARGS_OFF_FLAGS);
+	Id fromCount = b.op(spv::OpINotEqual, tBool, {b.op(spv::OpBitwiseAnd, tU32, {flags, b.cU32(ANA_ARGS_GRID_FROM_COUNT)}), b.cU32(0)});
+	Id grid = b.op(spv::OpSelect, tV3, {b.op(spv::OpCompositeConstruct, b.tVec(tBool, 3), {fromCount, fromCount, fromCount}),
+		b.op(spv::OpIMul, tV3, {tgcount, tgsize}), argsV3(ANA_ARGS_OFF_GRID)});
 	Id tgpos = b.op(spv::OpIAdd, tV3, {group, argsV3(ANA_ARGS_OFF_TGBASE)});
 	Id gpos = b.op(spv::OpIAdd, tV3, {b.op(spv::OpIMul, tV3, {tgpos, tgsize}), local});
 	constAddr = argsU64(ANA_ARGS_OFF_CONST);

@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MIT
+// vk.h: the process's one Vulkan device (spec 04 §4.1): loader and driver loading, the device and its single
+// queue, buffer memory with device addresses, the timeline that orders every submission, one-shot submissions.
+#pragma once
+#define VK_NO_PROTOTYPES 1
+#include <vulkan/vulkan.h>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <vector>
+#include "vkfuncs.h"
+
+struct AnaAlloc {
+	VkBuffer buf = VK_NULL_HANDLE;
+	VkDeviceMemory mem = VK_NULL_HANDLE;
+	void *map = nullptr;
+	VkDeviceAddress addr = 0;
+	uint64_t size = 0;
+	bool host = false;
+};
+
+class AnaVk {
+public:
+	// the process's device; nullptr with a reason when Vulkan or a usable device is missing
+	static AnaVk *get(std::string *why = nullptr);
+
+#define ANA_DECL(f) PFN_##f f = nullptr;
+	ANA_VK_INSTANCE_FUNCS(ANA_DECL)
+	ANA_VK_DEVICE_FUNCS(ANA_DECL)
+#undef ANA_DECL
+
+	VkInstance instance = VK_NULL_HANDLE;
+	VkPhysicalDevice phys = VK_NULL_HANDLE;
+	VkDevice dev = VK_NULL_HANDLE;
+	VkQueue queue = VK_NULL_HANDLE;
+	uint32_t queueFamily = 0;
+	VkPhysicalDeviceProperties props{};
+	VkPhysicalDeviceMemoryProperties memProps{};
+	VkPhysicalDeviceSubgroupProperties subgroup{};
+	uint32_t minSubgroup = 0, maxSubgroup = 0;
+	bool float16 = false, int8 = false, int16 = false, storage8 = false, storage16 = false;
+	bool zeroInitWorkgroup = false, subgroupSizeControl = false, fullSubgroups = false;
+	uint64_t maxBuffer = 0, heapBytes = 0;
+	VkPipelineLayout layout = VK_NULL_HANDLE; // one push constant of 8 bytes, no descriptor sets (air2spv/abi.h)
+	VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+	int memShared = -1, memPrivate = -1;
+	std::string driverName;
+
+	bool alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why = nullptr);
+	void free(AnaAlloc &a);
+	std::atomic<uint64_t> allocated{0};
+
+	// submissions: every one signals the next value of the device timeline; completion = value reached
+	uint64_t submit(VkCommandBuffer cb); // 0 on failure (device lost)
+	bool wait(uint64_t value, uint64_t timeoutNs = UINT64_MAX);
+	uint64_t completed();
+	std::mutex submitLock;
+	bool lost = false;
+
+	// command buffers come from pools that are recycled whole after their work completed
+	VkCommandPool takePool();
+	void givePool(VkCommandPool p);
+	// runs `rec` in a command buffer and waits for it (zeroing Private memory, small copies)
+	bool immediate(const std::function<void(VkCommandBuffer)> &rec);
+
+private:
+	bool init(std::string &why);
+	void *loader = nullptr;
+	VkSemaphore timeline = VK_NULL_HANDLE;
+	uint64_t timelineNext = 0;
+	std::mutex poolLock;
+	std::vector<VkCommandPool> pools;
+};
+
+void anaLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

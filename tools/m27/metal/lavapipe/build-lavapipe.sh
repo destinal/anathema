@@ -5,7 +5,7 @@
 # versions and checked; nothing of theirs is committed.
 #   usage: build-lavapipe.sh                    everything, into $LVP (default ${WORK:-~/m27}/lavapipe)
 #   SDK=path   the macOS SDK (default ${WORK:-~/m27}/sdk/MacOSX.sdk; tools/m27/kext/fetch_kernel_headers.py)
-#   FORCE_LLVM=1  rebuild LLVM even if $LVP/out/llvm is complete (it is the slow part, ~30-40 min at -j8)
+#   FORCE_LLVM=1  rebuild LLVM even if $LVP/out/llvm is complete (the slow part: ~7 min at -j8 on a 20-thread host)
 #   needs: clang/lld/llvm-ar/llvm-tblgen 23.1.5 and the host libLLVM 23 (the version must match LLVM below: the host
 #     tblgen generates the target's tables and the host libLLVM runs the target's llvm-config), meson >= 1.4, ninja,
 #     cmake, python3 with mako and yaml, curl
@@ -16,24 +16,32 @@
 #       /Library/Anathema/Vulkan/lib/libvulkan_lvp.dylib, libvulkan.1.dylib (+ links)
 #       /Library/Anathema/Vulkan/bin/vulkaninfo
 #       /Library/Anathema/Vulkan/icd.d/anathema_lvp_icd.x86_64.json
-#     The ICD is deliberately not put in /usr/local/share/vulkan/icd.d (Venus lives there); select it with
-#     VK_DRIVER_FILES=/Library/Anathema/Vulkan/icd.d/anathema_lvp_icd.x86_64.json.
+#     The ICD is deliberately not put in /usr/local/share/vulkan/icd.d (Venus lives there). In the guest:
+#       VK_DRIVER_FILES=/Library/Anathema/Vulkan/icd.d/anathema_lvp_icd.x86_64.json \
+#       DYLD_LIBRARY_PATH=/Library/Anathema/Vulkan/lib /Library/Anathema/Vulkan/bin/vulkaninfo --summary
+#     (vulkaninfo dlopens libvulkan.dylib; the Venus package's /usr/local/lib links also work.)
 #
 # Linking LLVM into another macOS x86_64 library (the Metal layer needs BitReader, Core, Support):
-#   CXXFLAGS: -target x86_64-apple-macos13 -isysroot $SDK -std=c++17 -I$LVP/out/llvm/include
-#             (or: $LVP/out/llvm/bin/llvm-config --cxxflags)
-#   LDFLAGS:  -L$LVP/out/llvm/lib $($LVP/out/llvm/bin/llvm-config --libs --link-static bitreader core support)
-#             $($LVP/out/llvm/bin/llvm-config --system-libs --link-static) -lc++
-#   That is: -lLLVMBitReader -lLLVMCore -lLLVMRemarks -lLLVMBitstreamReader -lLLVMBinaryFormat -lLLVMTargetParser
-#            -lLLVMSupport -lLLVMDemangle -lm  (llvm-config prints the order for any other set of components).
-#   LLVM is built with RTTI and without exceptions, assertions off. If the same process also loads libvulkan_lvp
-#   (which has its own private copy of LLVM, all hidden), the two copies do not see each other: that is fine as long
-#   as no LLVM object crosses between them. Keep LLVM's symbols hidden in your dylib too (-fvisibility=hidden and an
-#   exported symbols list), or the two copies' cl::opt registries can collide in a flat namespace lookup.
+#   CXXFLAGS: -target x86_64-apple-macos13 -isysroot $SDK $($LVP/out/llvm/bin/llvm-config --cxxflags)
+#             (= -I$LVP/out/llvm/include -std=c++17 -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS
+#                -D__STDC_LIMIT_MACROS -fno-exceptions)
+#   LDFLAGS:  $(llvm-config --ldflags) $(llvm-config --libs --link-static bitreader core support)
+#             $(llvm-config --system-libs --link-static), linked with clang++ (which adds -lc++), that is:
+#             -L$LVP/out/llvm/lib -lLLVMBitReader -lLLVMCore -lLLVMRemarks -lLLVMBinaryFormat -lLLVMTargetParser
+#             -lLLVMBitstreamReader -lLLVMSupport -lLLVMDemangle -lm
+#   LLVM is built with RTTI, without exceptions, assertions off. lavapipe exports only its vk_icd* entry points, so
+#   its own copy of LLVM is invisible to other images. Do the same in the Metal layer (-Wl,-exported_symbols_list
+#   and -Wl,-dead_strip): otherwise its LLVM's weak C++ definitions are exported and dyld coalesces them with any
+#   other image that exports the same ones.
 #
-# The JIT on macOS: llvmpipe uses MCJIT with SectionMemoryManager (mmap RW, then mprotect RX). x86_64 macOS allows that
-# for processes without the hardened runtime; a hardened client would need com.apple.security.cs.allow-jit, and
-# then MAP_JIT memory, which this LLVM does not request.
+# The JIT on macOS: llvmpipe runs MCJIT with SectionMemoryManager, and LLVM's Unix Memory.inc maps the code RW and
+# then mprotects it RX, without MAP_JIT. x86_64 macOS allows that for any process without the hardened runtime; a
+# hardened client needs com.apple.security.cs.allow-unsigned-executable-memory (allow-jit alone is not enough,
+# since the pages are not MAP_JIT).
+#
+# Mesa needs one patch here (0001-*.patch): on darwin the ICD exported all of the static LLVM (Mach-O has no
+# version scripts), so it gets an exported symbols list with the three vk_icd* entry points, plus -dead_strip.
+# The dylib keeps its local symbols (~10 MB of the ~67 MB) so crash logs in the guest are readable.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 W=${WORK:-$HOME/m27}

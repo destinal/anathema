@@ -2,7 +2,7 @@
 // vkrun: runs one translated kernel (air2spv output) on a Vulkan device with the inputs of a test manifest
 // (manifest.h) and the binding contract of air2spv/abi.h, then compares the outputs. Used on Linux (host lavapipe,
 // NVIDIA) and in the macOS guest (lavapipe, Venus) as the "native Vulkan" baseline for timings.
-//   vkrun [-d DEVICE] [-n ITERATIONS] [-s STATIC_TG_BYTES] [-c CONSTFILE] MANIFEST KERNEL.spv
+//   vkrun [-d DEVICE] [-n ITERATIONS] [-s STATIC_TG_BYTES] [-c CONSTFILE] [-e ENTRY] MANIFEST KERNEL.spv
 // Exit status 0 when every output matches. Prints "PASS"/"FAIL", and with -n the time per dispatch.
 #include <vulkan/vulkan.h>
 #include <stdio.h>
@@ -70,7 +70,7 @@ static double now(void)
 
 int main(int argc, char **argv)
 {
-	const char *want = NULL, *constfile = NULL;
+	const char *want = NULL, *constfile = NULL, *entry = NULL;
 	int iters = 0;
 	uint32_t staticTg = 0;
 	int ai = 1;
@@ -79,6 +79,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[ai], "-n")) iters = atoi(argv[++ai]);
 		else if (!strcmp(argv[ai], "-s")) staticTg = (uint32_t)atoi(argv[++ai]);
 		else if (!strcmp(argv[ai], "-c")) constfile = argv[++ai];
+		else if (!strcmp(argv[ai], "-e")) entry = argv[++ai];
 	}
 	if (argc - ai < 2) {
 		fprintf(stderr, "usage: vkrun [-d DEVICE] [-n N] [-s STATIC_TG] [-c CONST] MANIFEST KERNEL.spv\n");
@@ -239,7 +240,7 @@ int main(int argc, char **argv)
 	cpi.stage = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
 	cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 	cpi.stage.module = sm;
-	cpi.stage.pName = m.kernel;
+	cpi.stage.pName = entry ? entry : m.kernel;
 	cpi.stage.pSpecializationInfo = &spec;
 	cpi.layout = pl;
 	VkPipeline pipe;

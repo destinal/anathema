@@ -1,4 +1,5 @@
-// AnathemaMetalProbe: a device-less IOAccelerator that names a Metal plugin bundle, to learn at run time what
+// AnathemaMetalProbe: a device-less IOAccelerator that names a Metal plugin bundle (boot-arg anametal=1: the Metal
+// layer, tools/m27/metal), or the probe bundle used to learn at run time what
 // Metal.framework and IOGPU.framework ask of the kernel side (clean-room T1 task "stub device probe", U2/U3).
 // Off unless the boot-arg anaprobe=N is set: 1 names AnathemaProbeDeviceA (an NSObject device), 2 names
 // AnathemaProbeDeviceB (an IOGPUMetalDevice subclass), 3 names no class (does Metal fall back to the bundle's
@@ -74,16 +75,24 @@ static const char *probeClassFor(uint32_t mode)
 
 bool AnathemaMetalProbe::start(IOService *provider)
 {
-	uint32_t mode = 0;
-	if (!PE_parse_boot_argn("anaprobe", &mode, sizeof mode) || mode == 0)
+	// anametal=1: the Metal layer (AnathemaMetal.bundle, still opt-in per process, see its gate.m);
+	// anaprobe=N: the probe bundle. Neither: no Metal accelerator at all (the default).
+	uint32_t mode = 0, metal = 0;
+	PE_parse_boot_argn("anametal", &metal, sizeof metal);
+	if ((!PE_parse_boot_argn("anaprobe", &mode, sizeof mode) || mode == 0) && !metal)
 		return false;
 	if (!IOAccelerator::start(provider))
 		return false;
 	lock = IOLockAlloc();
 	calls = OSDictionary::withCapacity(64);
-	setProperty("MetalPluginName", "AnathemaMetalProbe");
-	if (const char *cls = probeClassFor(mode))
-		setProperty("MetalPluginClassName", cls);
+	if (metal) {
+		setProperty("MetalPluginName", "AnathemaMetal");
+		setProperty("MetalPluginClassName", "AnathemaMetalDevice");
+	} else {
+		setProperty("MetalPluginName", "AnathemaMetalProbe");
+		if (const char *cls = probeClassFor(mode))
+			setProperty("MetalPluginClassName", cls);
+	}
 	// what Apple's accelerators and the 27.3 compatibility registry show; values are placeholders
 	OSDictionary *stats = OSDictionary::withCapacity(2);
 	if (stats) {
