@@ -22,6 +22,7 @@
 id<MTLHeap> anaNewHeap(AnaDevice *d, MTLHeapDescriptor *desc);
 static void anaTraceInherited(Class cls);
 static void anaPatchGOTs(void);
+static BOOL gTraceIdentity;
 
 @implementation AnaDevice {
 	AnaVk *_vk;
@@ -38,6 +39,7 @@ static void anaPatchGOTs(void);
 	NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
 	const char *e = getenv("ANATHEMA_METAL_TRACE");
 	if ((e && !strcmp(e, "1")) || [pl[@"TraceInherited"] boolValue]) {
+		gTraceIdentity = YES;
 		anaTraceInherited(self);
 		anaPatchGOTs();
 	}
@@ -214,6 +216,48 @@ static void anaIdentityLog(id self, const char *what, uint64_t value)
 			return;
 	}
 	anaLog("identity: -[AnaDevice %p %s] = %llu (0x%llx) in %s, from %s", (__bridge void *)self, what, value, value, getprogname(), callers.c_str());
+}
+
+// type and capability questions asked of the device (CoreDisplay may reject it on one of these): logged once per
+// question and caller, when tracing (TraceInherited)
+static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
+{
+	if (!gTraceIdentity)
+		return;
+	static std::mutex lock;
+	static std::set<std::string> seen;
+	std::string callers = anaCallers();
+	std::string key = std::string(what) + " " + arg + " " + callers;
+	{
+		std::lock_guard<std::mutex> g(lock);
+		if (!seen.insert(key).second)
+			return;
+	}
+	anaLog("question: -[AnaDevice %s %s] = %s in %s, from %s", what, arg, answer ? "YES" : "NO", getprogname(), callers.c_str());
+}
+- (BOOL)respondsToSelector:(SEL)s
+{
+	BOOL r = [super respondsToSelector:s];
+	anaQuestion(self, "respondsToSelector:", sel_getName(s), r);
+	return r;
+}
+- (BOOL)conformsToProtocol:(Protocol *)p
+{
+	BOOL r = [super conformsToProtocol:p];
+	anaQuestion(self, "conformsToProtocol:", p ? protocol_getName(p) : "nil", r);
+	return r;
+}
+- (BOOL)isKindOfClass:(Class)c
+{
+	BOOL r = [super isKindOfClass:c];
+	anaQuestion(self, "isKindOfClass:", c ? class_getName(c) : "nil", r);
+	return r;
+}
+- (BOOL)isMemberOfClass:(Class)c
+{
+	BOOL r = [super isMemberOfClass:c];
+	anaQuestion(self, "isMemberOfClass:", c ? class_getName(c) : "nil", r);
+	return r;
 }
 
 - (instancetype)initWithAcceleratorPort:(io_connect_t)port
