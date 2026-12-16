@@ -23,7 +23,8 @@ UN=$(/usr/bin/id -un "$U")
 HOMEU=$(/usr/bin/dscl . -read /Users/"$UN" NFSHomeDirectory | /usr/bin/awk '{print $2}')
 HERE=$(cd "$(/usr/bin/dirname "$0")" && pwd -P)
 DR="$HOMEU/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports"
-asuser() { /bin/launchctl asuser "$U" /usr/bin/sudo -u "$UN" "$@"; }
+# -H: the user's HOME. Without it sudo keeps root's (/var/root), and `open` hands that environment on to the app
+asuser() { /bin/launchctl asuser "$U" /usr/bin/sudo -H -u "$UN" "$@"; }
 pids() { # APP EXE: pids of the bundle's main executable
 	/bin/ps -axo pid=,comm= | /usr/bin/awk -v t="$1/Contents/MacOS/$2" 'index($0, t) && substr($0, length($0) - length(t) + 1) == t {print $1}'
 }
@@ -96,7 +97,10 @@ prep)
 	asuser /usr/bin/defaults write com.apple.screensaver askForPassword -int 0
 	echo "prep done" ;;
 activate)
-	asuser /usr/bin/osascript -e "tell application id \"$1\" to activate" > /dev/null 2>&1; echo "activate rc=$?" ;;
+	# an app that does not answer Apple events would hold osascript for minutes: give it 4 s
+	asuser /usr/bin/osascript -e "tell application id \"$1\" to activate" > /dev/null 2>&1 &
+	k=$!; n=0; while [ $n -lt 4 ] && /bin/kill -0 $k 2>/dev/null; do /bin/sleep 1; n=$((n + 1)); done
+	/bin/kill $k 2>/dev/null && echo "activate: no answer in 4 s" || echo "activate done" ;;
 reopen)
 	# a second open: an app without a window usually shows its main or settings window (applicationShouldHandleReopen)
 	asuser /usr/bin/open "$1" 2>&1; echo "reopen rc=$?" ;;
@@ -131,7 +135,13 @@ logs)
 	[ -n "${4:-}" ] && /usr/bin/log show --start "$since" --style compact \
 		--predicate "process == \"launchd\" AND (eventMessage CONTAINS \"exited due to\" OR eventMessage CONTAINS \"spawned\")" 2>&1 |
 		/usr/bin/grep -iF "application.$4." | /usr/bin/tail -n 20 | /usr/bin/cut -c1-400 > "$res/launchd-job.txt"
-	echo "logs: $(/usr/bin/wc -l < "$res/unified-errors.txt") app lines, $(/usr/bin/wc -l < "$res/unified-system.txt") system lines" ;;
+	# the app's requests to tccd (privacy permissions): tccd logs the sender's pid, the service name stays private
+	pl=$( { /bin/cat "$res"/probe-*.txt 2>/dev/null | /usr/bin/sed -n 's/^pids //p'; /usr/bin/sed -n 's/.* \[\([0-9]*\)\]:\].*/\1/p' "$res/launchd-job.txt" 2>/dev/null; } | /usr/bin/tr ' ' '\n' | /usr/bin/grep -E '^[0-9]+$' | /usr/bin/sort -u | /usr/bin/tr '\n' '|' | /usr/bin/sed 's/|$//')
+	if [ -n "$pl" ]; then
+		/usr/bin/log show --start "$since" --style compact --predicate 'process == "tccd" AND eventMessage CONTAINS "REQUEST:"' 2>&1 |
+			/usr/bin/grep -E "sender_pid=($pl)," | /usr/bin/cut -c1-300 > "$res/tcc-requests.txt"
+	fi
+	echo "logs: $(/usr/bin/wc -l < "$res/unified-errors.txt") app lines, $(/usr/bin/wc -l < "$res/unified-system.txt") system lines, $(/bin/cat "$res/tcc-requests.txt" 2>/dev/null | /usr/bin/wc -l) tcc requests" ;;
 clean)
 	app=$1 bid=$2 name=$3; L=$HOMEU/Library
 	if [ -n "$bid" ]; then

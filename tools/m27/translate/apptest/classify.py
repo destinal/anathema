@@ -15,6 +15,8 @@ Outcomes (first that applies):
   exited          ran, then left without a crash
   hung            alive at 60 s, no window or status item, and spinning (cpu time ~ wall time)
   no-ui           alive at 60 s, no window or status item, idle (a background app, or stuck waiting)
+  needs-tcc       asked tccd for a privacy permission: blocked until #230 (the kernel's Quarantine stand-in left
+                  tccd without the requester's audit token), whatever else was seen (kept in the detail)
   runs            alive at 60 s with a window or a menu bar status item (a window after a second `open` counts)
   runs-menubar    alive, its status item exists but is not placed (known issue D6: no MenuBarAgent on these
                   images), no window: not a translation failure
@@ -298,17 +300,29 @@ def classify(lab, token, run_name):
     return r
 
 
+def with_tcc(lab, token, run_name, r):
+    """an app that asked tccd for a privacy permission is blocked by the kernel's Quarantine stand-in until #230
+    (tccd never learns who asks, so no grant takes): needs-tcc, with what was seen kept in the detail"""
+    t = text(os.path.join(lab, "out", token, run_name, "tcc-requests.txt"))
+    n = sum(1 for l in t.splitlines() if "REQUEST:" in l)
+    r["tcc_requests"] = n
+    if n and r["outcome"] in ("runs", "runs-menubar", "no-ui", "hung", "exited", "one-shot"):
+        r["detail"] = f"asked tccd {n} times; seen: {r['outcome']}: {r['detail']}"
+        r.update(outcome="needs-tcc", signature="needs TCC (blocked by #230)")
+    return r
+
+
 def main(lab, run_name):
     rows = []
     for d in sorted(glob.glob(os.path.join(lab, "out", "*"))):
         if not os.path.isfile(os.path.join(d, "meta.json")):
             continue
-        r = classify(lab, os.path.basename(d), run_name)
+        r = with_tcc(lab, os.path.basename(d), run_name, classify(lab, os.path.basename(d), run_name))
         json.dump(r, open(os.path.join(d, f"result{'' if run_name == 'run' else '-guest'}.json"), "w"), indent=1)
         rows.append(r)
     suffix = "" if run_name == "run" else "-guest"
     cols = ["token", "name", "version", "licence", "size", "kind", "uses", "machos", "translated", "translate_secs",
-            "translate_failed_files", "traps", "outcome", "verify_host", "verify_guest", "arm64_left", "exit", "spawned", "usage_keys", "void_runs", "prompts", "status_unplaced_60", "alive", "windows_60", "status_items_60", "signature",
+            "translate_failed_files", "traps", "outcome", "tcc_requests", "verify_host", "verify_guest", "arm64_left", "exit", "spawned", "usage_keys", "void_runs", "prompts", "status_unplaced_60", "alive", "windows_60", "status_items_60", "signature",
             "other_crashes", "url", "sha256", "detail"]
     with open(os.path.join(lab, f"results{suffix}.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, cols, extrasaction="ignore")
