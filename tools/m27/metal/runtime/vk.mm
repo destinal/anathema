@@ -150,7 +150,8 @@ bool AnaVk::init(std::string &why)
 
 	// robustness2: null descriptors for unbound textures (03 §10.4) and Metal's out-of-bounds texel reads (§10.3)
 	VkPhysicalDeviceRobustness2FeaturesEXT fr2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
-	bool hasRobust2 = false;
+	bool hasRobust2 = false, hasLocalRead = false;
+	VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR flr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
 	{
 		uint32_t ne = 0;
 		vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, nullptr);
@@ -159,8 +160,11 @@ bool AnaVk::init(std::string &why)
 		for (auto &e : ex)
 			if (!strcmp(e.extensionName, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME))
 				hasRobust2 = true;
+			else if (!strcmp(e.extensionName, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME))
+				hasLocalRead = true;
 	}
-	VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, hasRobust2 ? &fr2 : nullptr};
+	flr.pNext = hasRobust2 ? &fr2 : nullptr;
+	VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, hasLocalRead ? (void *)&flr : hasRobust2 ? (void *)&fr2 : nullptr};
 	VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
 	VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
 	VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
@@ -175,7 +179,10 @@ bool AnaVk::init(std::string &why)
 	er2.robustImageAccess2 = robustImage = fr2.robustImageAccess2;
 	// texture buffers: out-of-bounds texel reads give 0 and writes are dropped (03 §10.9); needs robustBufferAccess
 	er2.robustBufferAccess2 = fr2.robustBufferAccess2 && f2.features.robustBufferAccess;
-	VkPhysicalDeviceVulkan13Features e13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, hasRobust2 ? &er2 : nullptr};
+	VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR elr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
+	elr.dynamicRenderingLocalRead = localRead = hasLocalRead && flr.dynamicRenderingLocalRead;
+	elr.pNext = hasRobust2 ? &er2 : nullptr;
+	VkPhysicalDeviceVulkan13Features e13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, localRead ? (void *)&elr : hasRobust2 ? (void *)&er2 : nullptr};
 	e13.shaderZeroInitializeWorkgroupMemory = zeroInitWorkgroup = f13.shaderZeroInitializeWorkgroupMemory;
 	e13.subgroupSizeControl = subgroupSizeControl = f13.subgroupSizeControl;
 	e13.computeFullSubgroups = fullSubgroups = f13.computeFullSubgroups;
@@ -276,8 +283,11 @@ bool AnaVk::init(std::string &why)
 	qci.queueCount = 1;
 	qci.pQueuePriorities = &prio;
 	VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e2};
-	const char *devExts[] = {VK_EXT_ROBUSTNESS_2_EXTENSION_NAME};
-	dci.enabledExtensionCount = hasRobust2 ? 1 : 0;
+	const char *devExts[2];
+	uint32_t nde = 0;
+	if (hasRobust2) devExts[nde++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+	if (localRead) devExts[nde++] = VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
+	dci.enabledExtensionCount = nde;
 	dci.ppEnabledExtensionNames = devExts;
 	dci.queueCreateInfoCount = 1;
 	dci.pQueueCreateInfos = &qci;
@@ -382,8 +392,31 @@ bool AnaVk::init(std::string &why)
 		anaLog("no bindless descriptor set (descriptor indexing missing): textures and samplers are unavailable");
 	VkPushConstantRange pcr{VK_SHADER_STAGE_ALL, 0, 16};
 	VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-	pli.setLayoutCount = setLayout ? 1 : 0;
-	pli.pSetLayouts = &setLayout;
+	// set 1: input attachments for framebuffer fetch (only with local read; pipelines without fetch never bind it)
+	if (setLayout && localRead) {
+		VkDescriptorSetLayoutBinding fb[8];
+		for (uint32_t i = 0; i < 8; i++) fb[i] = {i, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+		VkDescriptorBindingFlags ff[8];
+		for (auto &f : ff) f = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+		VkDescriptorSetLayoutBindingFlagsCreateInfo ffi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+		ffi.bindingCount = 8;
+		ffi.pBindingFlags = ff;
+		VkDescriptorSetLayoutCreateInfo fli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &ffi};
+		fli.bindingCount = 8;
+		fli.pBindings = fb;
+		if (vkCreateDescriptorSetLayout(dev, &fli, nullptr, &fetchLayout) == VK_SUCCESS) {
+			VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 8 * 1024};
+			VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+			dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+			dpi.maxSets = 1024;
+			dpi.poolSizeCount = 1;
+			dpi.pPoolSizes = &ps;
+			vkCreateDescriptorPool(dev, &dpi, nullptr, &fetchPool);
+		}
+	}
+	VkDescriptorSetLayout sets[2] = {setLayout, fetchLayout};
+	pli.setLayoutCount = setLayout ? (fetchLayout ? 2 : 1) : 0;
+	pli.pSetLayouts = sets;
 	pli.pushConstantRangeCount = 1;
 	pli.pPushConstantRanges = &pcr;
 	vkCreatePipelineLayout(dev, &pli, nullptr, &layout);
@@ -678,4 +711,27 @@ void AnaVk::giveUpload(AnaAlloc &a)
 		}
 	}
 	free(a);
+}
+
+VkDescriptorSet AnaVk::takeFetchSet()
+{
+	if (!fetchPool)
+		return VK_NULL_HANDLE;
+	std::lock_guard<std::mutex> g(fetchLock);
+	VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+	dai.descriptorPool = fetchPool;
+	dai.descriptorSetCount = 1;
+	dai.pSetLayouts = &fetchLayout;
+	VkDescriptorSet s = VK_NULL_HANDLE;
+	if (vkAllocateDescriptorSets(dev, &dai, &s) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	return s;
+}
+
+void AnaVk::giveFetchSet(VkDescriptorSet s)
+{
+	if (!s)
+		return;
+	std::lock_guard<std::mutex> g(fetchLock);
+	vkFreeDescriptorSets(dev, fetchPool, 1, &s);
 }

@@ -84,6 +84,7 @@ static NSString *const kT2Source = @"#include <metal_stdlib>\n"
 	"fragment float2 f_pad() { return float2(0.25, 0.5); }\n"
 	"fragment half4 f_half() { return half4(float4(1.0 + 3.0 / 4096.0)); }\n"
 	"fragment float4 f_depthcolor(texture2d<float> t [[texture(0)]]) { return t.read(uint2(0, 0)); }\n"
+	"fragment float4 f_fetch(float4 dst [[color(0)]]) { return float4(dst.r * 0.5, dst.g + 0.5, dst.b, 1.0); }\n"
 	"struct VId { float4 pos [[position]]; float size [[point_size]]; };\n"
 	"vertex VId v_vid(uint vid [[vertex_id]], uint bv [[base_vertex]], device uint *out [[buffer(0)]]) {\n"
 	"  out[vid % 8] = vid; out[8 + vid % 8] = bv; VId o; o.pos = float4(2, 2, 0, 1); o.size = 1; return o; }\n"
@@ -534,6 +535,28 @@ static void t2Cases(void)
 			[rt getBytes:c bytesPerRow:64 fromRegion:MTLRegionMake2D(1, 1, 1, 1) mipmapLevel:0];
 		}
 		result("03-T2-22", p && c[0] == 0.5f && c[1] == 0.5f && c[2] == 0.5f && c[3] == 1, @"(%g, %g, %g, %g) want (0.5, 0.5, 0.5, 1)", c[0], c[1], c[2], c[3]);
+	}
+	// framebuffer fetch ([[color(0)]] input): the second and third draws read what the previous one wrote
+	{
+		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA8Unorm, 8, 8, NO, rtu);
+		id<MTLRenderPipelineState> pr = t2Pipe(@"v_pos", @"f_red", MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid);
+		id<MTLRenderPipelineState> pf = t2Pipe(@"v_pos", @"f_fetch", MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid);
+		static const float v[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
+		uint8_t c[4] = {0};
+		if (pr && pf) {
+			t2Pass(rt, black, nil, ^(id<MTLRenderCommandEncoder> en) {
+				[en setVertexBytes:v length:sizeof v atIndex:0];
+				[en setRenderPipelineState:pr];
+				[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+				[en setRenderPipelineState:pf];
+				[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+				[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			});
+			px8(rt, 3, 3, c);
+		}
+		// red 255 -> 128 -> 64; green 0 -> 128 -> 255
+		BOOL ok = pr && pf && abs(c[0] - 64) <= 1 && c[1] == 255 && c[2] == 0;
+		result("fetch", ok, @"framebuffer fetch twice: (%d,%d,%d,%d) want (64,255,0,255)", c[0], c[1], c[2], c[3]);
 	}
 	// 03-T2-24: vertex_id and base_vertex for an indexed draw with base vertex 100 and a draw from vertex 5
 	{

@@ -55,6 +55,13 @@ public:
 	// the default sampler (unbound slots read 0)
 	static constexpr uint32_t kMaxSampled = 16384, kMaxStorage = 4096, kMaxSamplers = 6 * 2048;
 	bool nullDescriptor = false, robustImage = false;
+	// framebuffer fetch: VK_KHR_dynamic_rendering_local_read; set 1 = 8 input attachments (colour attachment n at binding n)
+	bool localRead = false;
+	VkDescriptorSetLayout fetchLayout = VK_NULL_HANDLE;
+	VkDescriptorPool fetchPool = VK_NULL_HANDLE;
+	std::mutex fetchLock;
+	VkDescriptorSet takeFetchSet(); // VK_NULL_HANDLE when none left
+	void giveFetchSet(VkDescriptorSet s);
 	// VkSamplers by create info, shared by every sampler state that needs the same one (Vulkan devices may allow as
 	// few as 4000); kept for the device's life
 	VkSampler sampler(const VkSamplerCreateInfo &ci);

@@ -141,7 +141,7 @@ static VkComponentSwizzle swz(MTLTextureSwizzle s)
 		if ((_fmt->depth || _fmt->stencil) && (ff & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
 			u |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 		else if (!_fmt->depth && !_fmt->stencil && (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
-			u |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+			u |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (vk->localRead ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0); // framebuffer fetch
 	}
 	if ((_usage & MTLTextureUsageShaderWrite) && !(u & VK_IMAGE_USAGE_STORAGE_BIT))
 		anaLog("newTexture: pixel format %lu has no shader writes on this device", (unsigned long)_pf);
@@ -306,7 +306,8 @@ static VkComponentSwizzle swz(MTLTextureSwizzle s)
 	VkImageAspectFlags asp = _fmt->depth || _fmt->stencil ? _img->aspects : VK_IMAGE_ASPECT_COLOR_BIT;
 	VkImageView v = [self makeView:VK_IMAGE_VIEW_TYPE_2D format:_fmt->vk aspects:asp levels:(uint32_t)_baseLevel + level count:1
 	                        layers:(uint32_t)_baseLayer + layer count:1 mapping:{} usage:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-	                                                                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT];
+	                                                                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+	                                                                     VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT];
 	_attachViews[key] = v;
 	return v;
 }

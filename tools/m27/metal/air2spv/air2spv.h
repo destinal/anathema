@@ -69,6 +69,7 @@ struct KernelInfo {
 	std::vector<IfaceVar> renderTargets; // fragment: [[color(n)]] outputs
 	bool returnsVoid = false;            // vertex function without outputs: no rasterization
 	bool writesDepth = false, writesPointSize = false, usesDiscard = false;
+	uint32_t fetchedTargets = 0;         // fragment: [[color(n)]] read by the function (bit n): set 1 input attachments
 	std::vector<BufferArg> buffers;
 	std::vector<ThreadgroupArg> threadgroupArgs;
 	std::vector<TextureArg> textures;

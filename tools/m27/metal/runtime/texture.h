@@ -78,6 +78,7 @@ struct AnaRenderVariantKey {
 - (VkPipeline)variant:(const AnaRenderVariantKey &)key;
 @property(nonatomic, readonly) air2spv::KernelInfo vsInfo, fsInfo;
 @property(nonatomic, readonly) AnaMemRef vsConst, fsConst;
+- (uint32_t)fetchedTargets; // [[color(n)]] the fragment function reads (bit n)
 // the Metal buffer indices the pipeline's vertex input reads (Vulkan binding = Metal index)
 @property(nonatomic, readonly) std::vector<uint32_t> vertexBindings;
 @property(nonatomic, readonly) MTLPixelFormat depthFormat, stencilFormat;

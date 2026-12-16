@@ -172,6 +172,34 @@ void Translator::emitStageInputs()
 			interface.push_back(var);
 			Id raw = resize(b, b.op(spv::OpLoad, srcType, {var}), src->comps, mine.comps, comp, myType);
 			v = fromIface(raw, t, myType);
+		} else if (stage == Stage::Fragment && r.role == "air.render_target") {
+			// framebuffer fetch: [[color(n)]] read by the fragment function (programmable blending). An input attachment
+			// (set 1, binding n, InputAttachmentIndex n) the runtime binds to the pass's colour attachment n, read with
+			// dynamic rendering local read (VK_KHR_dynamic_rendering_local_read)
+			uint32_t loc = (uint32_t)mdNum(r.keys.at("@")[0]);
+			if (loc >= 8)
+				throw Unsupported("framebuffer fetch of [[color(" + std::to_string(loc) + ")]]");
+			IfaceVar iv;
+			Id ift = ifaceType(t, iv);
+			Id comp = iv.kind == 'f' ? b.tFloat(32) : tU32;
+			Id img = b.tImage(comp, spv::DimSubpassData, 0, false, false, 2);
+			Id var = b.variable(b.tPtr(spv::StorageClassUniformConstant, img), spv::StorageClassUniformConstant);
+			b.decorate(var, spv::DecorationDescriptorSet, {1});
+			b.decorate(var, spv::DecorationBinding, {loc});
+			b.decorate(var, spv::DecorationInputAttachmentIndex, {loc});
+			b.capability(spv::CapabilityInputAttachment);
+			interface.push_back(var);
+			info.fetchedTargets |= 1u << loc;
+			Id px = b.op(spv::OpImageRead, b.tVec(comp, 4), {b.op(spv::OpLoad, img, {var}), b.cComposite(b.tVec(b.tInt(32, true), 2), {b.cInt(b.tInt(32, true), 0), b.cInt(b.tInt(32, true), 0)})});
+			Id raw = px;
+			if (iv.comps == 1)
+				raw = b.op(spv::OpCompositeExtract, comp, {px, 0});
+			else if (iv.comps < 4) {
+				std::vector<uint32_t> sh{px, px};
+				for (unsigned k = 0; k < iv.comps; k++) sh.push_back(k);
+				raw = b.op(spv::OpVectorShuffle, ift, sh);
+			}
+			v = fromIface(raw, t, ift);
 		} else if (!(v = resourceArg(r, t)))
 			throw Unsupported(std::string(stage == Stage::Vertex ? "vertex" : "fragment") + " function argument role '" + r.role + "'");
 		vals[a] = v;

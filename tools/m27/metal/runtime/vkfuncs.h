@@ -31,4 +31,4 @@
 	X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdCopyImage) X(vkCmdBlitImage)                 \
 	X(vkCmdResolveImage) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage)                             \
 	X(vkCreateDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkAllocateDescriptorSets)                    \
-	X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets)
+	X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) X(vkFreeDescriptorSets) X(vkCmdPipelineBarrier2)

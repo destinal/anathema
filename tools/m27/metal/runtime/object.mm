@@ -67,6 +67,21 @@ void anaForwardZero(id self, NSInvocation *inv)
 	}
 }
 
+// diagnostics: in a process that loaded the layer, name the receiver class and selector of every unrecognized
+// selector before NSObject raises (crash reports redact the selector; WindowServer died in MPS this way)
+static IMP gOrigDNRS;
+static void anaDoesNotRecognize(id self, SEL _cmd, SEL s)
+{
+	anaLog("unrecognized selector: -[%s %s] in %s", class_getName(object_getClass(self)), sel_getName(s), getprogname());
+	((void (*)(id, SEL, SEL))gOrigDNRS)(self, _cmd, s);
+}
+__attribute__((constructor)) static void anaHookUnrecognized(void)
+{
+	Method m = class_getInstanceMethod([NSObject class], @selector(doesNotRecognizeSelector:));
+	if (m)
+		gOrigDNRS = method_setImplementation(m, (IMP)anaDoesNotRecognize);
+}
+
 @implementation AnaObject {
 	__weak AnaDevice *_dev;
 }

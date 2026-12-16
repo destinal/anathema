@@ -346,6 +346,7 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 
 - (air2spv::KernelInfo)vsInfo { return _vsInfo; }
 - (air2spv::KernelInfo)fsInfo { return _fsInfo; }
+- (uint32_t)fetchedTargets { return _fsInfo.fetchedTargets; }
 - (AnaMemRef)vsConst { return _vsConst; }
 - (AnaMemRef)fsConst { return _fsConst; }
 - (std::vector<uint32_t>)vertexBindings { return _vertexBindings; }
@@ -501,6 +502,8 @@ struct AnaStage {
 	float _blend[4];
 	BOOL _dirty, _hasDepth, _hasStencil;
 	NSMutableArray<AnaTexture *> *_written; // attachments and resolve targets: IOSurface write-back at the end
+	VkImageView _colorViews[8];             // the pass's colour attachments, for framebuffer fetch (set 1)
+	VkDescriptorSet _fetchSet;
 }
 
 - (instancetype)initWithCommandBuffer:(AnaCommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)d
@@ -534,6 +537,7 @@ struct AnaStage {
 			[cb useTexture:t];
 		dims(t, c.level);
 		a.imageView = [t attachmentView:(uint32_t)c.level layer:(uint32_t)(t.textureType == MTLTextureType3D ? c.depthPlane : c.slice)];
+		_colorViews[i] = a.imageView;
 		a.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		a.loadOp = loadOp(c.loadAction);
 		// Unknown and DontCare are kept as Store: always an outcome Metal allows (R4.7.38)
@@ -838,6 +842,56 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 	return [_cb upload:&a length:sizeof a];
 }
 
+// framebuffer fetch (fragment functions reading [[color(n)]]): the pass's colour attachments as input attachments
+// (set 1) and, before each such draw, a by-region barrier so the draw sees what earlier draws wrote (dynamic rendering
+// local read). Overlapping primitives within one draw are not ordered (Apple GPUs are raster-ordered; Vulkan would need
+// fragment shader interlock): an accepted difference for now.
+- (BOOL)prepareFetch
+{
+	if (!_vk->localRead || !_vk->fetchLayout) {
+		anaLog("framebuffer fetch without VK_KHR_dynamic_rendering_local_read: draw skipped");
+		return NO;
+	}
+	if (!_fetchSet) {
+		_fetchSet = _vk->takeFetchSet();
+		if (!_fetchSet) {
+			anaLog("framebuffer fetch: out of descriptor sets");
+			return NO;
+		}
+		VkDescriptorSet set = _fetchSet;
+		AnaVk *vk = _vk;
+		[_cb onComplete:^{ vk->giveFetchSet(set); }];
+		VkDescriptorImageInfo ii[8];
+		VkWriteDescriptorSet w[8];
+		uint32_t n = 0;
+		for (uint32_t i = 0; i < 8; i++) {
+			if (!_colorViews[i])
+				continue;
+			ii[n] = {VK_NULL_HANDLE, _colorViews[i], VK_IMAGE_LAYOUT_GENERAL};
+			w[n] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+			w[n].dstSet = set;
+			w[n].dstBinding = i;
+			w[n].descriptorCount = 1;
+			w[n].descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+			w[n].pImageInfo = &ii[n];
+			n++;
+		}
+		_vk->vkUpdateDescriptorSets(_vk->dev, n, w, 0, nullptr);
+	}
+	_vk->vkCmdBindDescriptorSets(_vkcb, VK_PIPELINE_BIND_POINT_GRAPHICS, _vk->layout, 1, 1, &_fetchSet, 0, nullptr);
+	VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+	mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+	mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+	mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+	mb.dstAccessMask = VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
+	VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+	di.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+	di.memoryBarrierCount = 1;
+	di.pMemoryBarriers = &mb;
+	_vk->vkCmdPipelineBarrier2(_vkcb, &di);
+	return YES;
+}
+
 - (BOOL)prepareDraw:(MTLPrimitiveType)prim
 {
 	if (_ended || !_pipe) {
@@ -859,6 +913,8 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 		_bound = p;
 	}
 	[self flushState:prim];
+	if (_pipe.fetchedTargets && ![self prepareFetch])
+		return NO;
 	uint64_t pc[2] = {[self argsFor:0 constData:_pipe.vsConst], [self argsFor:1 constData:_pipe.fsConst]};
 	if (!pc[0] || !pc[1])
 		return NO;
