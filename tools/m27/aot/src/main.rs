@@ -532,6 +532,13 @@ fn real_main() -> Result<(), String> {
     if backend.starts_with("cranelift") {
         portable = true;
     }
+    // M27AOT_CL_VMEM=1 was a Cranelift mode with vector registers kept in cpu_t. It made wrong code (call-free units
+    // wrote the vector registers they had on entry back over the ones they had stored), and programs built with it drew
+    // nothing (the beta1 gate's black desktop). It is gone; a recipe that still sets it fails here instead of quietly
+    // getting the other mode.
+    if std::env::var_os("M27AOT_CL_VMEM").is_some() {
+        return Err("VMEM mode was removed: it drew nothing (stale vector writes); unset M27AOT_CL_VMEM".into());
+    }
     let input = input.ok_or("no input")?;
     let output = output.ok_or("no -o")?;
     EXIT_CLASS.store(3, std::sync::atomic::Ordering::SeqCst);
