@@ -723,10 +723,19 @@ void aot_enter_c(eframe *f) {
     f->or14 = c->x[22];
     for (int i = 0; i < 4; i++)
         f->oxmm[i] = c->v[i];
-    for (int i = 0; i < 12; i++)
-        c->x[19 + i] = save[i];
-    for (int i = 0; i < 8; i++)
-        c->v[8 + i].d[0] = save_v[i];
+    /* The arm callee keeps x19, x23..x29 and d8..d15 itself (AAPCS64, Swift's conventions too) when it returns normally.
+     * x20..x22 are Swift's self, error and async-context registers, which a callee may change, and an exception that
+     * unwound to here left the callee's registers as they were: those are put back, as is lr (scratch for the callee). */
+    c->x[20] = save[1];
+    c->x[21] = save[2];
+    c->x[22] = save[3];
+    c->x[30] = save[11];
+    if (__builtin_expect(f->exc != 0, 0)) {
+        for (int i = 0; i < 12; i++)
+            c->x[19 + i] = save[i];
+        for (int i = 0; i < 8; i++)
+            c->v[8 + i].d[0] = save_v[i];
+    }
     c->sp = save_sp;
 }
 
