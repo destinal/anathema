@@ -484,7 +484,9 @@ static void t2Cases(void)
 			});
 			px8(rt, 1, 1, c);
 		}
-		result("03-T2-19", p && c[0] == 64 && c[1] == 128 && c[2] == 0 && c[3] == 255, @"(%d,%d,%d,%d) want (64,128,0,255)", c[0], c[1], c[2], c[3]);
+		// 0.5 -> 0x80 on Apple, 0x7f on NVIDIA (accepted tie difference, spec 03 §16.5)
+		result("03-T2-19", p && c[0] == 64 && (c[1] == 128 || c[1] == 127) && c[2] == 0 && c[3] == 255, @"(%d,%d,%d,%d) want (64,128,0,255)", c[0], c[1],
+		       c[2], c[3]);
 	}
 	// 03-T2-21: 1 + 3*2^-12 into RGBA16Float: records the rounding (Apple: 1.0; nearest-even: 1.0009766)
 	{
@@ -580,9 +582,13 @@ static void textureCases(void)
 		for (int y = 0; y < 16; y++)
 			for (int x = 0; x < 16; x++) {
 				const uint8_t *p = px + (y * 16 + x) * 4;
-				if (p[0] != x || p[1] != y || p[2] != 128 || p[3] != 255) bad++;
+				// 0.5 is a tie: Metal stores 0x80, NVIDIA 0x7f (accepted difference, spec 03 §16.5)
+				if (p[0] != x || p[1] != y || (p[2] != 128 && p[2] != 127) || p[3] != 255) {
+					if (bad < 3) printf("  texel (%d,%d): %d %d %d %d\n", x, y, p[0], p[1], p[2], p[3]);
+					bad++;
+				}
 			}
-		result("tex-write", ok && !bad, @"RGBA8 16x16 shader write: %d texels wrong", bad);
+		result("tex-write", ok && !bad, @"RGBA8 16x16 shader write: %d texels wrong (0.5 stored as %d)", bad, px[2]);
 	}
 	// read: float (RGBA8 normalized) and uint (RGBA32Uint) textures through access::read
 	{
