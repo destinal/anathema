@@ -1,5 +1,5 @@
 diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
-index f2127d0..ae06b41 100644
+index f2127d0..6bca732 100644
 --- a/src/virtio/vulkan/vn_wsi.c
 +++ b/src/virtio/vulkan/vn_wsi.c
 @@ -14,6 +14,7 @@
@@ -42,10 +42,10 @@ index f2127d0..ae06b41 100644
 +   /* macOS guests (Anathema): WindowServer reads the blit buffers (zero-copy IOSurfaces) with the CPU, and a
 +    * full-screen swapchain's buffer can go to the display directly */
 +   /* MESA_ANATHEMA_BLIT=coherent|vram: other memory for the blit buffers (tests) */
-+   /* (cached blit memory goes with zero copy, which is still work in progress: off by default) */
++   /* (cached blit memory goes with zero copy, the default; MESA_WSI_METAL_ZERO_COPY=0 turns both off) */
 +   const char *blit = getenv("MESA_ANATHEMA_BLIT");
 +   const char *zc = getenv("MESA_WSI_METAL_ZERO_COPY");
-+   physical_dev->wsi_device.cpu_blit_cached = blit ? !strcmp(blit, "cached") : (zc && atoi(zc));
++   physical_dev->wsi_device.cpu_blit_cached = blit ? !strcmp(blit, "cached") : (!zc || atoi(zc));
 +   physical_dev->wsi_device.cpu_blit_device_local = blit && !strcmp(blit, "vram");
 +   /* IOSurfaces want rows in 64-byte steps (zero copy wraps the blit buffers as they are) */
 +   physical_dev->wsi_device.optimalBufferCopyRowPitchAlignment =
@@ -210,14 +210,14 @@ index f476fb7..e6b6646 100644
        chain->blit_context = wsi_create_metal_layer_blit_context();
     }
 diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
-index 6c6ac65..d1a7b84 100644
+index 6c6ac65..1d2bf81 100644
 --- a/src/vulkan/wsi/wsi_common_metal_layer.h
 +++ b/src/vulkan/wsi/wsi_common_metal_layer.h
 @@ -72,6 +72,10 @@ wsi_metal_layer_remove_queue_resident(const CAMetalLayer *metal_layer,
  bool
  wsi_metal_layer_ios_mode(void);
  
-+/* zero-copy presents (each image's buffer is an IOSurface itself): work in progress, MESA_WSI_METAL_ZERO_COPY=1 */
++/* zero-copy presents (each image's buffer is an IOSurface itself): the default; MESA_WSI_METAL_ZERO_COPY=0: a copy */
 +bool
 +wsi_metal_layer_ios_zero_copy(void);
 +
@@ -262,7 +262,7 @@ index 6c6ac65..d1a7b84 100644
  const CAMetalLayer *
  wsi_metal_layer_from_view(const void *view);
 diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
-index 3c3e9e7..64410fc 100644
+index 3c3e9e7..99316fb 100644
 --- a/src/vulkan/wsi/wsi_common_metal_layer.m
 +++ b/src/vulkan/wsi/wsi_common_metal_layer.m
 @@ -25,6 +25,14 @@
@@ -280,21 +280,22 @@ index 3c3e9e7..64410fc 100644
  @end
  
  #include <stdlib.h>
-@@ -418,6 +426,13 @@ wsi_metal_layer_remove_queue_resident(const CAMetalLayer *metal_layer,
+@@ -418,6 +426,14 @@ wsi_metal_layer_remove_queue_resident(const CAMetalLayer *metal_layer,
  
  /* ---- presenting through IOSurfaces, for systems without a Metal device ---- */
  
 +bool
 +wsi_metal_layer_ios_zero_copy(void)
 +{
++   /* on unless MESA_WSI_METAL_ZERO_COPY=0 (the copy path, for comparisons) */
 +   const char *env = getenv("MESA_WSI_METAL_ZERO_COPY");
-+   return wsi_metal_layer_ios_mode() && env && atoi(env);
++   return wsi_metal_layer_ios_mode() && (!env || atoi(env));
 +}
 +
  bool
  wsi_metal_layer_ios_mode(void)
  {
-@@ -439,6 +454,7 @@ wsi_metal_layer_ios_mode(void)
+@@ -439,6 +455,7 @@ wsi_metal_layer_ios_mode(void)
  }
  
  #define WSI_IOS_MAX_SURFACES 8
@@ -302,7 +303,7 @@ index 3c3e9e7..64410fc 100644
  
  struct wsi_metal_layer_ios {
     CAMetalLayer *layer;
-@@ -447,6 +463,15 @@ struct wsi_metal_layer_ios {
+@@ -447,6 +464,15 @@ struct wsi_metal_layer_ios {
     uint32_t width, height;
     uint64_t period_ns, last_ns;
  
@@ -318,7 +319,7 @@ index 3c3e9e7..64410fc 100644
     /* FIFO: one present per display refresh, counted by a display link. Sleeping to the next refresh is not an
      * option here: in the macOS guests this was written for, a sleep of 16 ms lasts about 80. */
     CVDisplayLinkRef link;
-@@ -456,7 +481,7 @@ struct wsi_metal_layer_ios {
+@@ -456,7 +482,7 @@ struct wsi_metal_layer_ios {
  
     /* MESA_WSI_METAL_IOSURFACE_STATS=1: time spent per stage, printed every 300 presents */
     bool stats;
@@ -327,16 +328,16 @@ index 3c3e9e7..64410fc 100644
  };
  
  static CVReturn
-@@ -507,6 +532,8 @@ wsi_metal_layer_ios_create(const CAMetalLayer *metal_layer, uint32_t width, uint
+@@ -507,6 +533,8 @@ wsi_metal_layer_ios_create(const CAMetalLayer *metal_layer, uint32_t width, uint
           hz = 60;
        ios->period_ns = (uint64_t)(1e9 / hz);
        ios->stats = getenv("MESA_WSI_METAL_IOSURFACE_STATS") != NULL;
-+      /* work in progress, off by default: MESA_WSI_METAL_ZERO_COPY=1 */
++      /* zero copy unless MESA_WSI_METAL_ZERO_COPY=0 */
 +      ios->copy_only = !wsi_metal_layer_ios_zero_copy();
        pthread_mutex_init(&ios->mutex, NULL);
        pthread_cond_init(&ios->cond, NULL);
        if (CVDisplayLinkCreateWithActiveCGDisplays(&ios->link) == kCVReturnSuccess) {
-@@ -555,42 +582,136 @@ wsi_metal_layer_ios_destroy(struct wsi_metal_layer_ios *ios)
+@@ -555,42 +583,136 @@ wsi_metal_layer_ios_destroy(struct wsi_metal_layer_ios *ios)
        if (ios->surfaces[i])
           CFRelease(ios->surfaces[i]);
     }
@@ -499,7 +500,7 @@ index 3c3e9e7..64410fc 100644
     if (fifo && ios->link) {
        /* the next refresh after the last present (a display that stops refreshing costs 100 ms, not a hang) */
        pthread_mutex_lock(&ios->mutex);
-@@ -615,22 +736,68 @@ wsi_metal_layer_ios_present(struct wsi_metal_layer_ios *ios, const void *buffer,
+@@ -615,22 +737,68 @@ wsi_metal_layer_ios_present(struct wsi_metal_layer_ios *ios, const void *buffer,
        }
        ios->last_ns = now;
     }

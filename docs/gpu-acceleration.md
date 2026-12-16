@@ -106,8 +106,37 @@ blobs are device memory mapped into the client, and xnu cannot take those pages 
 them or makes a memory entry of them; before the fix such a task could read and write another client's blob once the
 offsets were reused. Now a blob's range of the host-visible region is reused only after the kernel has checked, as
 the mapping goes, that the task kept no reference to it (access removed for good, no shared map entry, the object's
-reference count exact); a range that fails is never reused. `anvgpu-remap-test` shows the leak before and none after.
-No macOS security check is relaxed by this work.
+reference count exact); a range that fails is held back. `anvgpu-remap-test` shows the leak before and none after.
+That check relaxes no macOS security check.
+
+Zero-copy display (below) relaxes the fix's own rule. A held-back range used to stay held back until reboot. Now it
+returns to the free list once the kernel has counted the object's references exactly three times, at least 100 ms
+apart. The count is taken from before any task mapped the blob, so a reference kept from an earlier mapping is never
+counted as the blob's own. It may also go to later blobs of the same connection. xnu reports one reference less while
+paging is in progress. In xnu's source, everything that holds paging also holds a reference of its own for that time,
+and a device pager's object is never a shadow, so the undercount cannot hide a reference that keeps a mapping. The
+`hammer` case (faults, msync, copies and wiring on a kept mapping for 8 s) and the `again` case (unmap and map again
+after a vm_remap) check this.
+
+**Zero-copy display.** In a macOS window, a Venus swapchain image is copied by the GPU into a host-visible buffer.
+That buffer is wrapped as an IOSurface (`IOSurfaceAddress`), so WindowServer composites the buffer itself, with no CPU
+copy per frame. This is the default; `MESA_WSI_METAL_ZERO_COPY=0` restores the copy. A full-screen window can go to
+the display directly with `MESA_WSI_METAL_SCANOUT=1` (ANVGPU_SCANOUT: console user only, one owner per output, back
+to the framebuffer on release, close, destroy, a mode change, or when the desktop changes while the client has not
+presented for 500 ms). Direct scanout is off by default: the device takes Venus device-memory blobs, but QEMU's
+egl-headless display shows them black.
+
+Seen in a 27.3 desktop guest (4 vCPU, NVIDIA card, vktri cube, host loaded), first the copy path, then zero copy:
+
+| | fps | app CPU per frame |
+|---|---|---|
+| windowed 1280x720, IMMEDIATE | 289 → 534 | 1.83 → 0.67 ms |
+| windowed 1280x720, FIFO | 75 → 74 | 2.12 → 1.19 ms |
+| full screen 1920x1080, IMMEDIATE | 59 → 44 (direct scanout: 99) | 7.6 → 2.6 ms |
+| full screen 1920x1080, FIFO | 61 → 41 (direct scanout: 74) | 6.7 → 3.5 ms |
+
+WindowServer composites on the CPU. While any window animates it uses about 170–200% CPU (2 of the 4 vCPUs), with
+the copy path or zero copy and at 75 or 534 fps alike. With direct scanout it uses about 0%.
 
 ## Stage 3: Vulkan in macOS
 
