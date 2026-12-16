@@ -1519,10 +1519,12 @@ void aot_brk(cpu_t *c, u64 pc, u32 imm) {
 }
 
 /* arm64 Darwin svc #0x80: x16 = number (negative = mach trap), carry set on error. */
+int aot_jit_svc(cpu_t *c, i64 n, u64 *carry);
 u32 aot_svc(cpu_t *c) {
     i64 n = (i64)c->x[16];
     u64 nr = n < 0 ? (0x1000000ull | (u64)(-n)) : (0x2000000ull | (u64)n);
     u64 carry = 0;
+    if (aot_jit_svc(c, n, &carry)) return (u32)carry;
     u64 r = aot_svc_raw(nr, &c->x[0], &carry);
     c->x[0] = r;
     return (u32)carry;

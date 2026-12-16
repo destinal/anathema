@@ -5,6 +5,7 @@
 #include "aot.h"
 void aot_err(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #include <dlfcn.h>
+#include <errno.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
@@ -1158,4 +1159,100 @@ u64 aot_xstr_ret(u64 s) {
     u64 r = (u64)aot_xret[k].a;
     __atomic_clear(&aot_xret_lock, __ATOMIC_RELEASE);
     return r;
+}
+
+/* ---- memory that translated code would execute ----
+ * Translated code cannot run arm64 instructions it makes at run time: a branch into them executes the bytes as x86. So
+ * a translated process gets no executable memory of its own making, and a JIT (PCRE2's sljit, LuaJIT, V8, Mono) takes
+ * its interpreter path, as it does where the system refuses JIT memory. aot_jit_ok is the one place this is decided; a
+ * run-time translator for JIT regions would answer here instead. Only calls from translated code come through here:
+ * the runtime's own mmap and the x86 libraries' (JavaScriptCore's JIT, for one) are not affected. */
+static int aot_jit_ok(const char *what) {
+    static int said;
+    if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) aot_err("m27aot: JIT denied (%s)\n", what);
+    return 0;
+}
+
+static int jit_entitlement(u64 name) {
+    static const char *(*getptr)(u64, u32);
+    static int (*getcs)(u64, char *, long, u32);
+    if (!getptr) {
+        getcs = rt_sym("CFStringGetCString");
+        getptr = rt_sym("CFStringGetCStringPtr");
+    }
+    char tmp[128];
+    const char *s = name && getptr ? getptr(name, 0x08000100) : NULL;
+    if (!s && name && getcs && getcs(name, tmp, sizeof tmp, 0x08000100)) s = tmp;
+    return s && (!strcmp(s, "com.apple.security.cs.allow-jit") || !strcmp(s, "com.apple.security.cs.allow-unsigned-executable-memory") ||
+                 !strcmp(s, "dynamic-codesigning"));
+}
+
+/* how: 0 mmap (prot x2, flags x3), 1 mprotect (prot x2), 2 vm_protect / mach_vm_protect (new protection x4),
+ * 3 pthread_jit_write_protect_supported_np, 4 SecTaskCopyValueForEntitlement (name x1). */
+void aot_jit_call(cpu_t *c, u64 target, u32 how) {
+    enum { PROT_EXEC_ = 4, MAP_JIT_ = 0x800, VM_PROT_EXECUTE_ = 4, KERN_PROTECTION_FAILURE_ = 2 };
+    if (!aot_is_entry(target)) switch (how) {
+        case 0:
+            if (((c->x[3] & MAP_JIT_) || (c->x[2] & PROT_EXEC_)) && !aot_jit_ok(c->x[3] & MAP_JIT_ ? "mmap MAP_JIT" : "mmap PROT_EXEC")) {
+                errno = c->x[3] & MAP_JIT_ ? EPERM : EACCES;
+                c->x[0] = ~0ull; /* MAP_FAILED */
+                return;
+            }
+            break;
+        case 1:
+            if ((c->x[2] & PROT_EXEC_) && !aot_jit_ok("mprotect PROT_EXEC")) {
+                errno = EACCES;
+                c->x[0] = (u32)-1;
+                return;
+            }
+            break;
+        case 2:
+            if ((c->x[4] & VM_PROT_EXECUTE_) && !aot_jit_ok("vm_protect VM_PROT_EXECUTE")) {
+                c->x[0] = KERN_PROTECTION_FAILURE_;
+                return;
+            }
+            break;
+        case 3:
+            if (!aot_jit_ok("pthread_jit_write_protect_supported_np")) {
+                c->x[0] = 0;
+                return;
+            }
+            break;
+        case 4:
+            if (jit_entitlement(c->x[1]) && !aot_jit_ok("SecTaskCopyValueForEntitlement")) {
+                c->x[0] = 0; /* not entitled */
+                return;
+            }
+            break;
+        }
+    aot_call_generic(c, target);
+}
+
+/* The same for the raw system calls (svc), as Go and static binaries make them: 1 to refuse (x0 = the errno or
+ * kern_return_t, carry set for a BSD call), 0 to let it go. */
+int aot_jit_svc(cpu_t *c, i64 n, u64 *carry) {
+    switch (n) {
+    case 197: /* mmap */
+        if (((c->x[3] & 0x800) || (c->x[2] & 4)) && !aot_jit_ok("mmap syscall")) {
+            c->x[0] = c->x[3] & 0x800 ? EPERM : EACCES;
+            *carry = 1;
+            return 1;
+        }
+        return 0;
+    case 74: /* mprotect */
+        if ((c->x[2] & 4) && !aot_jit_ok("mprotect syscall")) {
+            c->x[0] = EACCES;
+            *carry = 1;
+            return 1;
+        }
+        return 0;
+    case -14: /* _kernelrpc_mach_vm_protect_trap */
+        if ((c->x[4] & 4) && !aot_jit_ok("mach_vm_protect trap")) {
+            c->x[0] = 2;
+            *carry = 0;
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
 }
