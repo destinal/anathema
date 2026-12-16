@@ -342,15 +342,21 @@ impl Program {
             // and read on into the second, the first got a case at every instruction of the second's loop, a path to
             // it that skips its base. Tables are only added to `known` and stops only grow (tables only get shorter),
             // so this ends.
+            // A base can also be written again with the same value on the way back to the loop head (switchhosts: x20
+            // is reused in the cases and set to the table again by adrp/add before the loop goes round): a write that
+            // gave the same value in the previous scan (`same`) counts as D does. The scan runs again when one did not
+            // give that value after all, or when a register was lost at a join while another write gave its value.
             let mut known: HashMap<u64, Vec<u64>> = HashMap::new();
             let mut stops: BTreeSet<u64> = BTreeSet::new();
+            let mut same: DefVals = HashMap::new();
             for round in 0.. {
                 let mut passed = std::collections::HashSet::new();
-                let (r, t) = self.scan_range(m, s, e, &joins, &known, &stops, &mut passed);
+                let (r, t, vals, retry) = self.scan_range(m, s, e, &joins, &known, &stops, &mut passed, &same);
+                same = vals;
                 let n = stops.len();
                 stops.extend(t.iter().map(|&(tab, _)| tab));
                 // a table read past a stop found after it
-                let mut again = stops.len() != n && t.iter().any(|&(tab, end)| stops.range(tab + 1..end).next().is_some());
+                let mut again = retry || (stops.len() != n && t.iter().any(|&(tab, end)| stops.range(tab + 1..end).next().is_some()));
                 for (&a, v) in &r {
                     if let Resolved::Table(ts) = v {
                         if known.get(&a) != Some(ts) {
@@ -373,7 +379,8 @@ impl Program {
 
     /// One scan of [s, e) for resolve_indirect. `known`: jump tables of the range (br address -> targets) whose cases
     /// the paths into a join follow; `stops`: where tables of the range begin (no table reads past one). `passed` gets
-    /// the `br`s a path into a join went through.
+    /// the `br`s a path into a join went through. `same`: the values the writes left in the previous scan. Returns
+    /// the resolved branches, the tables, the values the writes left in this scan, and whether to scan again.
     fn scan_range(
         &self,
         m: &Macho,
@@ -383,18 +390,8 @@ impl Program {
         known: &HashMap<u64, Vec<u64>>,
         stops: &BTreeSet<u64>,
         passed: &mut std::collections::HashSet<u64>,
-    ) -> (HashMap<u64, Resolved>, Vec<(u64, u64)>) {
-        #[derive(Clone, Copy, PartialEq)]
-        enum V {
-            Unk,
-            Const(u64),
-            /// value loaded from a bound GOT slot
-            Got(usize),
-            /// table entry: table base, entry size log2, signed
-            Ent { tab: u64, lg: u8, signed: bool },
-            /// base + (entry << sh)
-            Tgt { base: u64, tab: u64, lg: u8, signed: bool, sh: u8 },
-        }
+        same: &DefVals,
+    ) -> (HashMap<u64, Resolved>, Vec<(u64, u64)>, DefVals, bool) {
         let mut res: HashMap<u64, Resolved> = HashMap::new();
         let mut tabs: Vec<(u64, u64)> = vec![];
         // At a join a register keeps its value if the write that gave it (D) reaches the join on every path: no path
@@ -413,20 +410,36 @@ impl Program {
         }
         let mut lastdef: [Option<u64>; 33] = [None; 33];
         let mut bad: HashMap<(usize, u64), std::collections::HashSet<u64>> = HashMap::new();
+        let mut vals: DefVals = HashMap::new();
+        // writes taken to give a value (write, register, value), and registers lost at a join (register, D, value)
+        let mut assumed: Vec<(u64, u8, V)> = vec![];
+        let mut lost: Vec<(usize, u64, V)> = vec![];
         let mut r = [V::Unk; 33];
         let get = |r: &[V; 33], n: u8| if n == ZR { V::Const(0) } else { r[n as usize] };
         let mut prev: Option<(u64, bool)> = None; // previous instruction: address, falls through
         for (&a, (_, ins)) in self.insns.range(s..e) {
             if joins.contains(&a) || prev.map_or(false, |(p, falls)| !falls || p + 4 != a) {
                 for k in 0..33 {
-                    let keep = r[k] != V::Unk
+                    let v = r[k];
+                    let keep = v != V::Unk
                         && lastdef[k].map_or(false, |d| {
                             let set = bad.entry((k, d)).or_insert_with(|| {
+                                let mut avoid = vec![d];
+                                for &w in &wrote[k] {
+                                    if w != d && same.get(&(w, k as u8)) == Some(&v) {
+                                        avoid.push(w);
+                                        assumed.push((w, k as u8, v));
+                                    }
+                                }
                                 let mut seeds = vec![s];
-                                seeds.extend(wrote[k].iter().filter(|&&w| w != d).map(|&w| w + 4));
-                                self.reach_avoiding(&seeds, s, e, d, known, passed)
+                                seeds.extend(wrote[k].iter().filter(|w| !avoid.contains(w)).map(|&w| w + 4));
+                                self.reach_avoiding(&seeds, s, e, &avoid, known, passed)
                             });
-                            !set.contains(&a)
+                            let ok = !set.contains(&a);
+                            if !ok {
+                                lost.push((k, d, v));
+                            }
+                            ok
                         });
                     if !keep {
                         r[k] = V::Unk;
@@ -542,11 +555,22 @@ impl Program {
                     }
                 }
             }
+            for &d in &defs {
+                if r[d as usize] != V::Unk {
+                    vals.insert((a, d), r[d as usize]);
+                }
+            }
         }
-        (res, tabs)
+        // again if a write taken to give a value gave another, or if a lost register's value is one another write gave
+        // (and that write was not taken into account yet)
+        let retry = assumed.iter().any(|&(w, k, v)| vals.get(&(w, k)) != Some(&v))
+            || lost.iter().any(|&(k, d, v)| {
+                wrote[k].iter().any(|&w| w != d && vals.get(&(w, k as u8)) == Some(&v) && same.get(&(w, k as u8)) != Some(&v))
+            });
+        (res, tabs, vals, retry)
     }
 
-    /// The instructions of [s, e) reachable from `from` without passing w. A jump table in `known` goes to its cases; a
+    /// The instructions of [s, e) reachable from `from` without passing one of `avoid`. A jump table in `known` goes to its cases; a
     /// table dispatch not resolved (yet) is taken to go nowhere: if it stays unresolved, running it stops the program
     /// anyway ("not a known function start"). Any other indirect jump may go anywhere (all of them are returned).
     fn reach_avoiding(
@@ -554,14 +578,14 @@ impl Program {
         from: &[u64],
         s: u64,
         e: u64,
-        w: u64,
+        avoid: &[u64],
         known: &HashMap<u64, Vec<u64>>,
         passed: &mut std::collections::HashSet<u64>,
     ) -> std::collections::HashSet<u64> {
         let mut seen = std::collections::HashSet::new();
         let mut todo = from.to_vec();
         while let Some(a) = todo.pop() {
-            if a == w || a < s || a >= e || !seen.insert(a) {
+            if avoid.contains(&a) || a < s || a >= e || !seen.insert(a) {
                 continue;
             }
             let Some((_, ins)) = self.insns.get(&a) else { continue };
@@ -749,6 +773,22 @@ impl Program {
         plain
     }
 }
+
+/// A value resolve_indirect tracks in a register.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum V {
+    Unk,
+    Const(u64),
+    /// value loaded from a bound GOT slot
+    Got(usize),
+    /// table entry: table base, entry size log2, signed
+    Ent { tab: u64, lg: u8, signed: bool },
+    /// base + (entry << sh)
+    Tgt { base: u64, tab: u64, lg: u8, signed: bool, sh: u8 },
+}
+
+/// The value each write (address, register) left, from one scan of resolve_indirect.
+type DefVals = HashMap<(u64, u8), V>;
 
 /// General registers an instruction writes (approximate; used only to kill tracked values).
 /// The general registers an instruction may change, calls and system calls included (x0..x18 and x30).
@@ -1070,6 +1110,51 @@ pub(crate) mod tests {
                 Some(Resolved::Table(t)) => assert_eq!(t, &cases.map(at).to_vec(), "br at {br}"),
                 other => panic!("br at {br} not resolved to its table: {:?}", other.is_some()),
             }
+        }
+    }
+
+    #[test]
+    fn table_base_set_again_with_the_same_value_stays_known() {
+        // switchhosts: the loop's cases reuse the base register (x20) and set it to the table again (adrp/add) before
+        // going round; with only the first write counted, x20 was unknown at the loop head and the case at run time
+        // "is not a known function start".
+        //    0: adrp x20, table  1: add x20, x20, #0x100  2: ldrb w8, [x19]  3: adr x9, 7
+        //    4: ldrh w10, [x20, x8, lsl #1]  5: add x9, x9, x10, lsl #2  6: br x9
+        //    7: ldr x20, [x22, #0x10]  8: cbz x20, 12  9: adrp x20, table  10: add x20, x20, #0x100  11: b 2  12: ret
+        // table = [0, 5]: 7, 12
+        let code = [
+            0x9000_0034,
+            0x9104_0294,
+            0x3940_0268,
+            0x1000_0089,
+            0x7868_7a8a,
+            0x8b0a_0929,
+            0xd61f_0120,
+            0xf940_0ad4,
+            0xb400_0094,
+            0x9000_0034,
+            0x9104_0294,
+            b(-9),
+            RET,
+        ];
+        let mut m = image(&code);
+        m.data[0x4100..0x4104].copy_from_slice(&[0, 0, 5, 0]);
+        m.segs[1].sects.push(Sect {
+            seg: "__DATA_CONST".into(),
+            name: "__const".into(),
+            addr: 0x1_0000_4100,
+            size: 4,
+            offset: 0x4100,
+            align: 1,
+            flags: 0,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+        });
+        let p = Program::build(&m);
+        match p.resolved.get(&(CODE + 24)) {
+            Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 28, CODE + 48]),
+            other => panic!("br x9 not resolved to the table: {:?}", other.is_some()),
         }
     }
 
