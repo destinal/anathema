@@ -1,0 +1,163 @@
+// virtio-gpu device state shared by the 2D framebuffer side (hw_virtio.cpp) and the 3D side (virtgpu3d.cpp).
+// Written from the OASIS VIRTIO 1.2 specification: 4.1 (PCI transport), 2.7 (split virtqueues), 5.7 (GPU device).
+// No GPL code.
+#pragma once
+#include "hw.h"
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOFilterInterruptEventSource.h>
+
+namespace vgpu {
+// command and response types (5.7.6.7)
+enum : uint32_t {
+	GET_DISPLAY_INFO = 0x0100, RES_CREATE_2D = 0x0101, RES_UNREF = 0x0102, SET_SCANOUT = 0x0103,
+	RES_FLUSH = 0x0104, XFER_TO_HOST_2D = 0x0105, RES_ATTACH = 0x0106, RES_DETACH = 0x0107,
+	GET_CAPSET_INFO = 0x0108, GET_CAPSET = 0x0109, GET_EDID = 0x010a, RES_CREATE_BLOB = 0x010c,
+	SET_SCANOUT_BLOB = 0x010d,
+	CTX_CREATE = 0x0200, CTX_DESTROY = 0x0201, CTX_ATTACH = 0x0202, CTX_DETACH = 0x0203, SUBMIT_3D = 0x0207,
+	RES_MAP_BLOB = 0x0208, RES_UNMAP_BLOB = 0x0209,
+	OK_NODATA = 0x1100, OK_DISPLAY_INFO = 0x1101, OK_CAPSET_INFO = 0x1102, OK_CAPSET = 0x1103, OK_EDID = 0x1104,
+	OK_MAP_INFO = 0x1106,
+	ERR_UNSPEC = 0x1200,
+};
+enum { FLAG_FENCE = 1, FLAG_RING_IDX = 2 };
+// device features (5.7.3)
+enum { F_VIRGL = 0, F_EDID = 1, F_BLOB = 3, F_CONTEXT_INIT = 4 };
+enum { BLOB_MEM_GUEST = 1, BLOB_MEM_HOST3D = 2, BLOB_MEM_HOST3D_GUEST = 3 };
+enum { MAP_CACHE_MASK = 0x0f, MAP_CACHE_NONE = 0, MAP_CACHE_CACHED = 1, MAP_CACHE_UNCACHED = 2, MAP_CACHE_WC = 3 };
+enum { SHM_HOST_VISIBLE = 1 };
+
+struct Hdr { uint32_t type, flags; uint64_t fence; uint32_t ctx; uint8_t ring, pad[3]; } __attribute__((packed));
+struct Rect { uint32_t x, y, w, h; } __attribute__((packed));
+struct MemEntry { uint64_t addr; uint32_t len, pad; } __attribute__((packed));
+} // namespace vgpu
+
+struct VReq;
+struct VCtx;
+
+enum { VGPU_MAX_CAPSETS = 16, VGPU_MAX_HOLES = 1024 };
+enum { VGPU_IRQ_POLL = 0, VGPU_IRQ_INTX = 1, VGPU_IRQ_MSI = 2 };
+
+struct VGPU {
+	IOPCIDevice *pci;
+	IOMemoryMap *bar[6];
+	volatile uint8_t *common, *notify, *devcfg, *isr;
+	uint32_t notifyMul;
+	uint16_t notifyOff;
+	bool edid, blob, virgl, ctxInit, indirect;
+	uint32_t scanouts;
+
+	// the control queue: descriptors at 0, the driver ring after them, the device ring on the next page boundary
+	IOBufferMemoryDescriptor *qmem;
+	uint8_t *qva;
+	uint64_t qpa;
+	uint16_t qsize, availIdx, usedIdx, freeHead, numFree;
+	uint32_t availOff, usedOff;
+	VReq **inflight;                 // by the head descriptor of each chain on the queue
+	VReq *freeReqs;                  // request pages ready for use
+	uint32_t reqCount;               // request pages allocated (each one page)
+	IOLock *lock;                    // the queue, the request pool, contexts, fences, sync values, the hostmem map
+	uint32_t event;                  // its address: what waiters sleep on (anything completed, descriptors freed)
+	uint32_t generation;             // bumped each time the device is set up again (S3): older contexts are gone
+
+	// interrupts: the used ring is reaped by the interrupt's action; waiters also poll on a short deadline
+	IOWorkLoop *wl;
+	IOFilterInterruptEventSource *irq;
+	int irqMode;
+	uint64_t irqCount;
+
+	volatile SInt32 nextRes;
+	uint32_t refs;                   // framebuffers sharing this device
+	bool asleep;                     // S3: the device is off until the first output wakes it
+	IOLock *wakeLock;
+	struct DisplayOne { vgpu::Rect r; uint32_t enabled, flags; } __attribute__((packed)) display[16];
+
+	// 3D
+	uint32_t numCapsets;
+	struct { uint32_t id, maxVer, maxSize; } capsets[VGPU_MAX_CAPSETS];
+	uint64_t shmPhys, shmLen;        // the host-visible region (shared memory id 1), 0 when there is none
+	uint64_t nextFence;
+	uint32_t fenceChains;            // chains on the queue for fenced submissions (FENCE_MAX_CHAINS)
+	uint32_t strandedChains;         // of those, ones whose context is gone (the host never answers them)
+	volatile SInt32 nextCtx;
+	struct Hole { uint64_t off, len; } *holes;   // free parts of the host-visible region, sorted, merged
+	uint32_t holeCount;
+	void *service;                   // the AnathemaVirtGPU nub, when published
+};
+
+// the queue (hw_virtio.cpp). A request page: the request, an indirect descriptor table (long requests), the response.
+enum { REQ_INLINE = 768, IND_OFF = 768, IND_MAX = 80, RESP_OFF = 2048, RESP_MAX = 2048 };
+// fenced 3D submissions may hold this many chains at once (the rest of the queue stays for the display and control),
+// and one context this many: the host keeps a fence's chain until its timeline reaches it, which for a ring the
+// context never bound to a queue is never (nothing on the host releases those, not even destroying the context)
+enum { FENCE_MAX_CHAINS = 192, FENCE_MAX_PER_CTX = 64 };
+enum { K_SYNC = 0, K_ASYNC = 1, K_FENCE = 2 };
+
+struct VFence {
+	VCtx *ctx;
+	uint32_t ring;
+	uint64_t id;
+	uint32_t nsig;
+	struct VSync **sig;
+	uint64_t *val;
+	struct VRes **busy;              // resources whose last fence this is (released here)
+	uint32_t nbusy;
+};
+
+struct VReq {
+	VReq *nextFree;
+	IOBufferMemoryDescriptor *mem;   // one page: the request at 0 (up to REQ_INLINE bytes), the response at RESP_OFF
+	uint8_t *va;
+	uint64_t pa;
+	uint32_t reqLen, respLen;
+	IOBufferMemoryDescriptor *extra; // more device-readable data after the request (command streams, memory entries)
+	uint64_t extraLen;
+	uint8_t kind;
+	bool done;
+	uint16_t ndesc;                  // ring descriptors the chain took
+	uint32_t respType;
+	VFence *fence;
+};
+
+struct VCtx {
+	uint32_t id, refs, gen;
+	uint32_t pending;                // fenced submissions on the queue
+	bool lost, destroyed;
+	uint64_t ringDone[64];
+	uint64_t fencesDone, errors;
+};
+
+struct VSync {
+	uint32_t refs;
+	uint64_t value;
+};
+
+struct VRes {
+	uint32_t refs;                   // the handle, and each fence that keeps it busy
+	uint32_t id;                     // device resource id
+	uint32_t ring;
+	uint64_t busyFence;              // the last fence whose submission named it (0: idle)
+	VCtx *busyCtx;
+};
+
+// queue primitives, under g->lock unless said
+VReq *vgReqGet(VGPU *g);                                                  // waits for a free page
+void vgReqPut(VGPU *g, VReq *r);
+bool vgPost(VGPU *g, VReq *r);                                            // waits for free descriptors
+bool vgWait(VGPU *g, VReq *r, uint32_t ms);                               // false: timed out (r is then orphaned)
+void vgReap(VGPU *g);
+// one command, waited for (takes the lock itself); the response is copied to out (respLen bytes)
+bool vgCommand(VGPU *g, const void *req, uint32_t reqLen, uint32_t respLen, uint32_t want, const char *what,
+               void *out = nullptr, IOBufferMemoryDescriptor *extra = nullptr, uint64_t extraLen = 0,
+               uint32_t *gotType = nullptr);
+vgpu::Hdr vgHdr(uint32_t type, uint32_t ctx = 0);
+uint32_t vgNewResourceId(VGPU *g);
+IOBufferMemoryDescriptor *vgDmaAlloc(uint64_t len, uint8_t **va, uint64_t *pa);
+void vgDmaFree(IOBufferMemoryDescriptor *&m);
+
+// the 3D side (virtgpu3d.cpp)
+void vg3dDeviceUp(VGPU *g);                                               // capsets, after every bring-up
+void vg3dComplete(VGPU *g, VReq *r);                                      // a fenced request is done (under lock)
+void vg3dPublish(IOService *fb, VGPU *g);                                 // the user-visible service
+void vg3dUnpublish(VGPU *g);
+void vg3dDeviceLost(VGPU *g);                                             // S3: every context is gone

@@ -17,7 +17,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <pexpert/pexpert.h>
-#include "hw.h"
+#include "virtio_gpu.h"
 
 bool fbMapBar(FBHW *h, uint32_t barReg, IOMemoryMap **map, volatile uint8_t **va, IOPhysicalAddress *pa, uint64_t *len)
 {
@@ -196,6 +196,8 @@ bool AnathemaFB::start(IOService *provider)
 	}
 	setProperty("AnathemaFBModes", hw.modeCount, 32);
 	if (hw.kind == kFBVirtio && hw.head == 0) startHeads(provider);
+	// virtio-gpu with 3D: the service Vulkan (Mesa's Venus) opens, under output 0
+	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
 	sleepWake = registerSleepWakeInterest(systemPower, this);
 	FB_LOG("started: %u modes, current %ux%u", hw.modeCount, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH);
 	return true;
@@ -221,6 +223,7 @@ void AnathemaFB::stop(IOService *provider)
 		refreshTimer->cancelTimeout();
 		if (refreshLoop) refreshLoop->removeEventSource(refreshTimer);
 	}
+	if (hw.kind == kFBVirtio && hw.head == 0 && hw.virt) vg3dUnpublish((VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio) virtioStop(&hw);
 	else if (hw.kind != kFBBochs) intelStop(&hw);
 	IOFramebuffer::stop(provider);

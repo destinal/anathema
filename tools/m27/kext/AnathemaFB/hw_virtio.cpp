@@ -1,60 +1,57 @@
-// virtio-gpu backend (QEMU -device virtio-vga or virtio-gpu-pci, 1af4:1050), 2D only, one framebuffer per output.
-// It exists so a VM gets what the firmware framebuffer cannot give: mode changes, more than one display, and later
-// display-change events (the guest follows the host window size).
+// virtio-gpu backend (QEMU -device virtio-vga or virtio-gpu-pci, 1af4:1050; their -gl variants for 3D), one
+// framebuffer per output. It exists so a VM gets what the firmware framebuffer cannot give: mode changes, more than one
+// display, and later display-change events (the guest follows the host window size). The 3D side (contexts, blobs,
+// fences, the user client Mesa's Venus driver talks to) is in virtgpu3d.cpp and shares the device and its queue.
 // Written from the OASIS VIRTIO 1.2 specification: 4.1 (PCI transport), 2.7 (split virtqueues), 5.7 (GPU device).
 // No GPL code.
 //
-// Two levels of state. VGPU is the device: register windows, the control queue, the command lock; the framebuffer
-// on output 0 sets it up and every framebuffer shares it (reference counted). VHead is one output (scanout): its
-// framebuffer memory (guest RAM, one physically contiguous block that IOFramebuffer hands out as the aperture), the
-// host resource on it, and a lock held through a mode change.
+// Two levels of state. VGPU (virtio_gpu.h) is the device: register windows, the control queue, the request pool, the
+// lock; the framebuffer on output 0 sets it up and every framebuffer shares it (reference counted). VHead is one
+// output (scanout): its framebuffer memory (guest RAM, one physically contiguous block that IOFramebuffer hands out as
+// the aperture), the host resource on it, and a lock held through a mode change.
 //
 // With blob resources (VIRTIO_GPU_F_RESOURCE_BLOB; QEMU: virtio-vga,blob=true, guest RAM in a memfd backend and
 // /dev/udmabuf on the host) the host scans out of guest memory directly: one blob per output over its framebuffer,
-// a mode change is one SET_SCANOUT_BLOB with the row length, and a refresh is a flush with no copy. Without them,
-// each mode is a 2D resource backed by the same memory, and every refresh copies the frame to the host first.
+// a mode change is one SET_SCANOUT_BLOB with the row length, and a refresh is a flush with no copy. Without them (or
+// when the host cannot scan a guest blob out, as QEMU's virgl device), each mode is a 2D resource backed by the same
+// memory, and every refresh copies the frame to the host first.
 //
 // The host only sees what is flushed. WindowServer writes straight into the aperture (no display-pipe transaction
 // runs), so AnathemaFB refreshes on a timer: each output keeps a shadow of what the host was last shown, compares
 // the framebuffer with it in bands of rows, and flushes only the rows that changed (nothing at all when idle). The
 // display pipe (AnathemaGA) also calls "AnathemaFBFlush" after a frame it copies in.
 //
-// Commands. Flushes (and 2D transfers) are queued without waiting: the queue has ASYNC_SLOTS request/response
-// slots, reclaimed from the used ring as later submissions come by. Setup and mode changes wait for their own
-// command, reaping whatever else completes meanwhile. Nothing spins a vCPU on a refresh.
-#include "hw.h"
-#include <IOKit/IOLocks.h>
+// The queue. Every request is one page from a pool (the request at its start, the response after REQ_INLINE) plus,
+// for long requests (3D command streams, memory entries), more device-readable memory chained after it. Chains take
+// descriptors from a free list; a request waits for descriptors when the queue is full. Completions are reaped from
+// the used ring by whoever looks first: the interrupt's action (when the 3D side has set one up), or a waiter, which
+// sleeps on a short deadline as well, so a lost interrupt costs time, never a hang. Flushes and 2D transfers are
+// queued without waiting; setup and mode changes wait for their own command. Nothing spins a vCPU on a refresh.
+#include "virtio_gpu.h"
+#include <kern/clock.h>
+#include <mach/mach_time.h>
+
+using namespace vgpu;
 
 namespace {
-enum { CAP_COMMON = 1, CAP_NOTIFY = 2, CAP_ISR = 3, CAP_DEVICE = 4 };
+enum { CAP_COMMON = 1, CAP_NOTIFY = 2, CAP_ISR = 3, CAP_DEVICE = 4, CAP_SHM = 8 };
 // virtio_pci_common_cfg
 enum {
-	C_DFSEL = 0x00, C_DF = 0x04, C_GFSEL = 0x08, C_GF = 0x0c, C_NUMQ = 0x12, C_STATUS = 0x14,
+	C_DFSEL = 0x00, C_DF = 0x04, C_GFSEL = 0x08, C_GF = 0x0c, C_MSIX = 0x10, C_NUMQ = 0x12, C_STATUS = 0x14,
 	C_QSEL = 0x16, C_QSIZE = 0x18, C_QMSIX = 0x1a, C_QEN = 0x1c, C_QNOFF = 0x1e, C_QDESC = 0x20, C_QDRV = 0x28,
 	C_QDEV = 0x30,
 };
 enum { ST_ACK = 1, ST_DRIVER = 2, ST_DRIVER_OK = 4, ST_FEATURES_OK = 8 };
-enum : uint32_t {
-	GET_DISPLAY_INFO = 0x0100, RES_CREATE_2D = 0x0101, RES_UNREF = 0x0102, SET_SCANOUT = 0x0103,
-	RES_FLUSH = 0x0104, XFER_TO_HOST_2D = 0x0105, RES_ATTACH = 0x0106, RES_DETACH = 0x0107, GET_EDID = 0x010a,
-	RES_CREATE_BLOB = 0x010c, SET_SCANOUT_BLOB = 0x010d,
-	OK_NODATA = 0x1100, OK_DISPLAY_INFO = 0x1101, OK_EDID = 0x1104,
-};
 enum { FMT_B8G8R8X8 = 2 };     // the byte order of IOFramebuffer's 32-bit direct pixels (xRGB, little-endian)
-enum { F_EDID = 1, F_BLOB = 3 };   // device feature bits
-enum { BLOB_MEM_GUEST = 1 };
-enum { QSIZE = 64, USED_OFF = 2048 };
-enum { REQ = 0, RESP = 2048 }; // offsets in the command page (the synchronous command: descriptors 0 and 1)
-enum { ASYNC_SLOTS = 31, SLOT_REQ = 96, SLOT_RESP = 32 };   // async slot i (1..31): descriptors 2i, 2i+1
-static const uint32_t ALL_SLOTS = 0xfffffffeu;               // bits 1..31 (1u << 32 is undefined, and clang made it a trap)
+enum { QMAX = 256 };
+enum { D_NEXT = 1, D_WRITE = 2, D_INDIRECT = 4 };
+enum { F_INDIRECT_DESC = 28 };
 enum { BAND = 16 };            // rows compared (and flushed) together
 enum { MAX_HEADS = 16 };
+enum { POOL_MAX = 512 };       // request pages (2 MiB): the queue holds at most QMAX chains anyway
 
-struct Hdr { uint32_t type, flags; uint64_t fence; uint32_t ctx; uint8_t ring, pad[3]; } __attribute__((packed));
-struct Rect { uint32_t x, y, w, h; } __attribute__((packed));
 struct Desc { uint64_t addr; uint32_t len; uint16_t flags, next; } __attribute__((packed));
-struct DisplayOne { Rect r; uint32_t enabled, flags; } __attribute__((packed));
-struct RespDisplayInfo { Hdr h; DisplayOne pm[16]; } __attribute__((packed));
+struct RespDisplayInfo { Hdr h; VGPU::DisplayOne pm[16]; } __attribute__((packed));
 struct ReqCreate2D { Hdr h; uint32_t id, format, width, height; } __attribute__((packed));
 struct ReqAttach { Hdr h; uint32_t id, nr; uint64_t addr; uint32_t len, pad; } __attribute__((packed));
 struct ReqResource { Hdr h; uint32_t id, pad; } __attribute__((packed));
@@ -71,28 +68,6 @@ struct ReqScanoutBlob {
 	Hdr h; Rect r; uint32_t scanout, id, width, height, format, pad, strides[4], offsets[4];
 } __attribute__((packed));
 } // namespace
-
-struct VGPU {
-	IOPCIDevice *pci;
-	IOMemoryMap *bar[6];
-	volatile uint8_t *common, *notify, *devcfg;
-	uint32_t notifyMul;
-	uint16_t notifyOff;
-	bool edid, blob;
-	uint32_t scanouts;
-	IOBufferMemoryDescriptor *qmem, *cmem, *amem;
-	uint8_t *qva, *cva, *ava;
-	uint64_t qpa, cpa, apa;
-	uint32_t slotBusy;               // bit i: async slot i is on the queue
-	bool syncDone;
-	uint16_t qsize, availIdx, usedIdx;
-	IOLock *lock;                    // one command at a time
-	volatile SInt32 nextRes;
-	uint32_t refs;                   // framebuffers sharing this device
-	bool asleep;                     // S3: the device is off until the first output wakes it
-	IOLock *wakeLock;
-	DisplayOne display[16];
-};
 
 struct VHead {
 	uint32_t index;                  // the scanout
@@ -117,7 +92,7 @@ static void w16(VGPU *g, int o, uint16_t v) { *(volatile uint16_t *)(g->common +
 static void w32(VGPU *g, int o, uint32_t v) { *(volatile uint32_t *)(g->common + o) = v; }
 static void w64(VGPU *g, int o, uint64_t v) { w32(g, o, (uint32_t)v); w32(g, o + 4, (uint32_t)(v >> 32)); }
 
-static IOBufferMemoryDescriptor *dmaAlloc(uint64_t len, uint8_t **va, uint64_t *pa)
+IOBufferMemoryDescriptor *vgDmaAlloc(uint64_t len, uint8_t **va, uint64_t *pa)
 {
 	IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 	    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, (vm_size_t)len, 0x000FFFFFFFFFF000ULL);
@@ -129,7 +104,7 @@ static IOBufferMemoryDescriptor *dmaAlloc(uint64_t len, uint8_t **va, uint64_t *
 	return m;
 }
 
-static void dmaFree(IOBufferMemoryDescriptor *&m)
+void vgDmaFree(IOBufferMemoryDescriptor *&m)
 {
 	if (!m) return;
 	m->complete();
@@ -149,8 +124,32 @@ static bool mapCap(VGPU *g, uint8_t bar, uint32_t off, volatile uint8_t **out)
 	return true;
 }
 
+// A BAR's physical range. The PCI family records a 64-bit BAR above 4 GiB (the host-visible region: QEMU's hostmem,
+// 0x8_0000_0000 and 4 GiB under OVMF) with its upper halves as the address and size (seen: "0x8, 4 bytes" for 32 GiB,
+// 4 GiB), so getDeviceMemoryWithRegister has nothing for it. The firmware's assignment stands (the family does not
+// move it, QEMU's "info pci" shows the same address while macOS runs), so then the BAR registers are the truth and
+// the capability's own length bounds the use (the BAR is not sized again: that would mean writing to it).
+static bool barRange(VGPU *g, uint8_t bar, uint64_t *base, uint64_t *len)
+{
+	*base = *len = 0;
+	if (IODeviceMemory *b = g->pci->getDeviceMemoryWithRegister((UInt8)(kIOPCIConfigBaseAddress0 + bar * 4))) {
+		*base = b->getPhysicalAddress();
+		*len = b->getLength();
+		return true;
+	}
+	uint32_t lo = g->pci->configRead32((UInt8)(kIOPCIConfigBaseAddress0 + bar * 4));
+	if ((lo & 1) || (lo & 6) != 4 || bar >= 5) return false;            // only a 64-bit memory BAR gets here
+	uint64_t addr = (lo & ~0xfull) | (uint64_t)g->pci->configRead32((UInt8)(kIOPCIConfigBaseAddress0 + bar * 4 + 4)) << 32;
+	if (addr < (1ull << 32) || !(g->pci->configRead16(kIOPCIConfigCommand) & kIOPCICommandMemorySpace)) return false;
+	FB_LOG("virtio: BAR %u: 64-bit at 0x%llx, from its registers (the PCI family has no range for it)", bar, addr);
+	*base = addr;
+	*len = ~0ull;
+	return true;
+}
+
 // the vendor capabilities (ID 0x09) name the BAR and offset of each register window; walked by hand from the
-// capability pointer, in whatever order the device links them
+// capability pointer, in whatever order the device links them. The shared memory one (type 8, 64-bit offset and
+// length) is the host-visible region 3D blobs are mapped into; it is never mapped into the kernel.
 static bool findCaps(VGPU *g)
 {
 	uint8_t p = g->pci->configRead8(0x34) & 0xfc;
@@ -161,118 +160,341 @@ static bool findCaps(VGPU *g)
 			uint32_t off = g->pci->configRead32(p + 8);
 			if (type == CAP_COMMON && !g->common) mapCap(g, bar, off, &g->common);
 			else if (type == CAP_DEVICE && !g->devcfg) mapCap(g, bar, off, &g->devcfg);
+			else if (type == CAP_ISR && !g->isr) mapCap(g, bar, off, &g->isr);
 			else if (type == CAP_NOTIFY && !g->notify && mapCap(g, bar, off, &g->notify))
 				g->notifyMul = g->pci->configRead32(p + 16);
+			else if (type == CAP_SHM && g->pci->configRead8(p + 5) == SHM_HOST_VISIBLE && bar <= 5 && !g->shmLen) {
+				uint64_t o = off | ((uint64_t)g->pci->configRead32(p + 16) << 32);
+				uint64_t len = g->pci->configRead32(p + 12) | ((uint64_t)g->pci->configRead32(p + 20) << 32);
+				uint64_t base = 0, blen = 0;
+				if (barRange(g, bar, &base, &blen) && len && o + len <= blen) {
+					g->shmPhys = base + o;
+					g->shmLen = len;
+				} else {
+					FB_LOG("virtio: host-visible region (BAR %u, 0x%llx bytes at 0x%llx) is not inside its BAR (%s)", bar,
+					       len, o, blen ? "too small" : "not assigned");
+				}
+			}
 		}
 		p = next & 0xfc;
 	}
 	return g->common && g->notify && g->devcfg;
 }
 
+// ---- the queue -------------------------------------------------------------------------------------------------
+
+static Desc *descs(VGPU *g) { return (Desc *)g->qva; }
+static volatile uint16_t *avail(VGPU *g) { return (volatile uint16_t *)(g->qva + g->availOff); }
+static volatile uint16_t *usedIdx(VGPU *g) { return (volatile uint16_t *)(g->qva + g->usedOff + 2); }
+static volatile uint32_t *usedRing(VGPU *g) { return (volatile uint32_t *)(g->qva + g->usedOff + 4); }
+
+static void resetQueueState(VGPU *g)
+{
+	bzero(g->qva, (size_t)g->qmem->getLength());
+	Desc *d = descs(g);
+	for (uint16_t i = 0; i < g->qsize; i++) d[i].next = (uint16_t)(i + 1);
+	g->freeHead = 0;
+	g->numFree = g->qsize;
+	g->availIdx = g->usedIdx = 0;
+}
+
 static bool setupControlQueue(VGPU *g)
 {
 	w16(g, C_QSEL, 0);
 	uint16_t n = c16(g, C_QSIZE);
-	if (!n) return false;
-	if (n < QSIZE) return false;                // descriptors 0..63: the sync chain and 31 async ones
-	g->qsize = QSIZE;
+	if (n < 16) return false;
+	uint16_t q = n < QMAX ? n : QMAX;
+	while (q & (q - 1)) q &= (uint16_t)(q - 1);     // a power of two (split queues)
+	if (g->qmem && q != g->qsize) return false;    // kept over a sleep, sized for the first one
+	g->qsize = q;
 	w16(g, C_QSIZE, g->qsize);
-	// one page: descriptors at 0, the driver (avail) ring after them, the device (used) ring at 2048
-	if (!g->qmem) g->qmem = dmaAlloc(4096, &g->qva, &g->qpa);     // kept over a system sleep
+	g->availOff = 16u * q;
+	g->usedOff = (uint32_t)round_page(g->availOff + 6 + 2u * q);
+	uint64_t len = round_page(g->usedOff + 6 + 8u * q);
+	if (!g->qmem) g->qmem = vgDmaAlloc(len, &g->qva, &g->qpa);      // kept over a system sleep
 	if (!g->qmem) return false;
-	bzero(g->qva, 4096);
-	g->availIdx = g->usedIdx = 0;
-	g->slotBusy = 0;
+	if (!g->inflight) g->inflight = IONew(VReq *, QMAX);
+	if (!g->inflight) return false;
+	bzero(g->inflight, sizeof(VReq *) * QMAX);
+	resetQueueState(g);
 	w64(g, C_QDESC, g->qpa);
-	w64(g, C_QDRV, g->qpa + 16u * g->qsize);
-	w64(g, C_QDEV, g->qpa + USED_OFF);
+	w64(g, C_QDRV, g->qpa + g->availOff);
+	w64(g, C_QDEV, g->qpa + g->usedOff);
 	w16(g, C_QMSIX, 0xffff);
 	g->notifyOff = c16(g, C_QNOFF);
 	w16(g, C_QEN, 1);
 	return true;
 }
 
-// the used ring: the synchronous chain (head 0) sets syncDone, an async chain frees its slot. Under g->lock.
-static void reap(VGPU *g)
+vgpu::Hdr vgHdr(uint32_t type, uint32_t ctx)
 {
-	volatile uint16_t *usedIdx = (volatile uint16_t *)(g->qva + USED_OFF + 2);
-	volatile uint32_t *ring = (volatile uint32_t *)(g->qva + USED_OFF + 4);
-	while (g->usedIdx != *usedIdx) {
-		uint32_t id = ring[2 * (g->usedIdx % g->qsize)];
-		if (id == 0) g->syncDone = true;
-		else if (id / 2 <= ASYNC_SLOTS) g->slotBusy &= ~(1u << (id / 2));
-		g->usedIdx++;
+	Hdr h = {};
+	h.type = type;
+	h.ctx = ctx;
+	return h;
+}
+
+uint32_t vgNewResourceId(VGPU *g) { return (uint32_t)OSIncrementAtomic(&g->nextRes) + 1; }
+
+static void sleepShort(VGPU *g, uint32_t us)
+{
+	uint64_t dl;
+	clock_interval_to_deadline(us, kMicrosecondScale, &dl);
+	IOLockSleepDeadline(g->lock, &g->event, dl, THREAD_UNINT);
+}
+
+VReq *vgReqGet(VGPU *g)
+{
+	for (;;) {
+		if (VReq *r = g->freeReqs) {
+			g->freeReqs = r->nextFree;
+			r->nextFree = nullptr;
+			r->done = false;
+			r->respType = 0;
+			r->kind = K_SYNC;
+			r->extra = nullptr;
+			r->extraLen = 0;
+			r->fence = nullptr;
+			r->reqLen = r->respLen = 0;
+			return r;
+		}
+		if (g->reqCount < POOL_MAX) {
+			VReq *r = IONew(VReq, 1);
+			if (r) {
+				bzero(r, sizeof *r);
+				r->mem = vgDmaAlloc(PAGE_SIZE, &r->va, &r->pa);
+				if (r->mem) {
+					g->reqCount++;
+					r->nextFree = g->freeReqs;
+					g->freeReqs = r;
+					continue;
+				}
+				IODelete(r, VReq, 1);
+			}
+		}
+		vgReap(g);
+		if (!g->freeReqs) sleepShort(g, 1000);
 	}
 }
 
-static void post(VGPU *g, uint16_t head)
+void vgReqPut(VGPU *g, VReq *r)
 {
-	volatile uint16_t *avail = (volatile uint16_t *)(g->qva + 16u * g->qsize);
-	avail[2 + g->availIdx % g->qsize] = head;
-	__sync_synchronize();
-	avail[1] = ++g->availIdx;
-	__sync_synchronize();
-	*(volatile uint16_t *)(g->notify + (uint32_t)g->notifyOff * g->notifyMul) = 0;
+	OSSafeReleaseNULL(r->extra);
+	r->fence = nullptr;
+	r->nextFree = g->freeReqs;
+	g->freeReqs = r;
+	IOLockWakeup(g->lock, &g->event, false);
 }
 
-// one request, one response, waited for: descriptors 0 and 1 and the command page. The response is copied out to
-// `out` under the lock (every output shares the command page).
-static bool command(VGPU *g, const void *req, uint32_t reqLen, uint32_t respLen, uint32_t want, const char *what,
-                    void *out = nullptr)
+// the extra memory's physical runs (merged where they touch); count only when d is null
+static uint32_t extraRuns(VReq *r, Desc *d, uint16_t *ids)
 {
+	uint32_t n = 0;
+	uint64_t off = 0, runPa = 0, runLen = 0;
+	while (off < r->extraLen) {
+		IOByteCount len = 0;
+		uint64_t pa = r->extra->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
+		if (!pa || !len) return ~0u;
+		if (len > r->extraLen - off) len = (IOByteCount)(r->extraLen - off);
+		if (runLen && runPa + runLen == pa && runLen + len <= 0x80000000ull) {
+			runLen += len;
+		} else {
+			if (runLen) {
+				if (d) { d[ids[n]].addr = runPa; d[ids[n]].len = (uint32_t)runLen; }
+				n++;
+			}
+			runPa = pa;
+			runLen = len;
+		}
+		off += len;
+	}
+	if (runLen) {
+		if (d) { d[ids[n]].addr = runPa; d[ids[n]].len = (uint32_t)runLen; }
+		n++;
+	}
+	return n;
+}
+
+// A request and its response take two descriptors; a long one (more device-readable runs after the request) goes in
+// an indirect table in its own page where the device offers that, so every request holds at most two descriptors of
+// the queue. Waits for free descriptors when the queue is full.
+bool vgPost(VGPU *g, VReq *r)
+{
+	uint32_t runs = r->extra ? extraRuns(r, nullptr, nullptr) : 0;
+	uint32_t total = runs + 2;
+	bool ind = g->indirect && runs;
+	if (runs == ~0u || (ind ? total > IND_MAX : total > g->qsize)) {
+		FB_LOG("virtio: a request of %llu bytes needs %u descriptors, more than the queue takes", r->extraLen, total);
+		return false;
+	}
+	uint32_t need = ind ? 1 : total;
+	uint32_t gen = g->generation;
+	while (g->numFree < need) {
+		vgReap(g);
+		if (g->numFree >= need) break;
+		sleepShort(g, 1000);
+		if (gen != g->generation || g->asleep) return false;
+	}
+	Desc *d = descs(g);
+	uint16_t ids[QMAX];
+	for (uint32_t i = 0; i < need; i++) {
+		ids[i] = g->freeHead;
+		g->freeHead = d[g->freeHead].next;
+	}
+	g->numFree = (uint16_t)(g->numFree - need);
+	r->ndesc = (uint16_t)need;
+	Desc *chain = d;
+	uint16_t tids[IND_MAX];
+	uint16_t *cid = ids;
+	if (ind) {
+		// the chain lives in the request page; the queue's one descriptor points at it
+		chain = (Desc *)(r->va + IND_OFF);
+		for (uint32_t i = 0; i < total; i++) tids[i] = (uint16_t)i;
+		cid = tids;
+		d[ids[0]].addr = r->pa + IND_OFF;
+		d[ids[0]].len = total * (uint32_t)sizeof(Desc);
+		d[ids[0]].flags = D_INDIRECT;
+		d[ids[0]].next = 0;
+	}
+	chain[cid[0]].addr = r->pa;
+	chain[cid[0]].len = r->reqLen;
+	if (runs) extraRuns(r, chain, cid + 1);
+	chain[cid[total - 1]].addr = r->pa + RESP_OFF;
+	chain[cid[total - 1]].len = r->respLen;
+	for (uint32_t i = 0; i < total; i++) {
+		bool last = i == total - 1;
+		chain[cid[i]].flags = (uint16_t)(last ? D_WRITE : D_NEXT);
+		chain[cid[i]].next = last ? 0 : cid[i + 1];
+	}
+	g->inflight[ids[0]] = r;
+	if (r->kind == K_FENCE) g->fenceChains++;
+	volatile uint16_t *a = avail(g);
+	a[2 + g->availIdx % g->qsize] = ids[0];
+	__sync_synchronize();
+	a[1] = ++g->availIdx;
+	__sync_synchronize();
+	*(volatile uint16_t *)(g->notify + (uint32_t)g->notifyOff * g->notifyMul) = 0;
+	return true;
+}
+
+static void complete(VGPU *g, VReq *r)
+{
+	if (r->kind == K_FENCE) {
+		vg3dComplete(g, r);
+		vgReqPut(g, r);
+	} else if (r->kind == K_ASYNC) {
+		vgReqPut(g, r);
+	} else {
+		r->done = true;
+	}
+}
+
+void vgReap(VGPU *g)
+{
+	if (!g->qva) return;
+	bool any = false;
+	Desc *d = descs(g);
+	while (g->usedIdx != *usedIdx(g)) {
+		__sync_synchronize();
+		uint32_t id = usedRing(g)[2 * (g->usedIdx % g->qsize)];
+		g->usedIdx++;
+		if (id >= g->qsize || !g->inflight[id]) continue;
+		VReq *r = g->inflight[id];
+		g->inflight[id] = nullptr;
+		uint16_t i = (uint16_t)id, n = 1;
+		while ((d[i].flags & D_NEXT) && n < g->qsize) { i = d[i].next; n++; }
+		d[i].next = g->freeHead;
+		g->freeHead = (uint16_t)id;
+		g->numFree = (uint16_t)(g->numFree + n);
+		r->respType = ((Hdr *)(r->va + RESP_OFF))->type;
+		complete(g, r);
+		any = true;
+	}
+	if (any) IOLockWakeup(g->lock, &g->event, false);
+}
+
+bool vgWait(VGPU *g, VReq *r, uint32_t ms)
+{
+	uint64_t end;
+	clock_interval_to_deadline(ms, kMillisecondScale, &end);
+	while (!r->done) {
+		vgReap(g);
+		if (r->done) break;
+		if (mach_absolute_time() >= end) {
+			r->kind = K_ASYNC;           // orphaned: reaped and freed whenever the device answers
+			return false;
+		}
+		sleepShort(g, g->irqMode == VGPU_IRQ_POLL ? 50 : 2000);
+	}
+	return true;
+}
+
+// The device forgot everything (reset for S3, or never answered): every chain on the queue is finished here, as if
+// it failed. Waiters see respType 0, fences complete (their contexts are marked lost by the 3D side).
+static void abandonAll(VGPU *g)
+{
+	if (!g->inflight) return;
+	for (uint32_t i = 0; i < QMAX; i++) {
+		VReq *r = g->inflight[i];
+		if (!r) continue;
+		g->inflight[i] = nullptr;
+		r->respType = 0;
+		complete(g, r);
+	}
+	IOLockWakeup(g->lock, &g->event, false);
+}
+
+bool vgCommand(VGPU *g, const void *req, uint32_t reqLen, uint32_t respLen, uint32_t want, const char *what,
+               void *out, IOBufferMemoryDescriptor *extra, uint64_t extraLen, uint32_t *gotType)
+{
+	if (reqLen > REQ_INLINE || respLen > RESP_MAX) return false;
 	IOLockLock(g->lock);
-	memcpy(g->cva + REQ, req, reqLen);
-	bzero(g->cva + RESP, respLen);
-	Desc *d = (Desc *)g->qva;
-	d[0].addr = g->cpa + REQ;  d[0].len = reqLen;  d[0].flags = 1; d[0].next = 1;   // NEXT
-	d[1].addr = g->cpa + RESP; d[1].len = respLen; d[1].flags = 2; d[1].next = 0;   // WRITE
-	g->syncDone = false;
-	post(g, 0);
-	uint32_t spins = 0;
-	for (reap(g); !g->syncDone && spins++ < 400000; reap(g)) IODelay(5);      // up to 2 s
-	bool done = g->syncDone;
-	uint32_t type = ((Hdr *)(g->cva + RESP))->type;
-	if (done && type == want && out) memcpy(out, g->cva + RESP, respLen);
+	VReq *r = vgReqGet(g);
+	memcpy(r->va, req, reqLen);
+	bzero(r->va + RESP_OFF, respLen);
+	r->reqLen = reqLen;
+	r->respLen = respLen;
+	if (extra) { extra->retain(); r->extra = extra; r->extraLen = extraLen; }
+	bool posted = vgPost(g, r), done = posted && vgWait(g, r, 2000);
+	uint32_t type = done ? r->respType : 0;
+	if (done && type == want && out) memcpy(out, r->va + RESP_OFF, respLen);
+	if (done || !posted) vgReqPut(g, r);
 	IOLockUnlock(g->lock);
+	if (gotType) *gotType = type;
 	if (!done || type != want) {
-		FB_LOG("virtio: %s %s (response 0x%x)", what, done ? "refused" : "timed out", type);
+		FB_LOG("virtio: %s %s (response 0x%x)", what, done ? "refused" : posted ? "timed out" : "not queued", type);
 		return false;
 	}
 	return true;
 }
 
 // queued and not waited for (flush, transfer). A response is still required by the device; nobody reads it.
-// When every slot is in flight the request waits for one (the host is behind, so a refresh can wait too).
 static bool submit(VGPU *g, const void *req, uint32_t reqLen)
 {
-	if (reqLen > SLOT_REQ) return false;
+	if (reqLen > REQ_INLINE) return false;
 	IOLockLock(g->lock);
-	reap(g);
-	uint32_t spins = 0;
-	while (g->slotBusy == ALL_SLOTS && spins++ < 200000) { IODelay(5); reap(g); }
-	uint32_t slot = 0;
-	for (uint32_t i = 1; i <= ASYNC_SLOTS; i++)
-		if (!(g->slotBusy & (1u << i))) { slot = i; break; }
-	if (!slot) { IOLockUnlock(g->lock); FB_LOG("virtio: queue stuck"); return false; }
-	uint64_t off = (uint64_t)(slot - 1) * (SLOT_REQ + SLOT_RESP);
-	memcpy(g->ava + off, req, reqLen);
-	Desc *d = (Desc *)g->qva;
-	d[2 * slot].addr = g->apa + off;            d[2 * slot].len = reqLen;
-	d[2 * slot].flags = 1;                      d[2 * slot].next = (uint16_t)(2 * slot + 1);
-	d[2 * slot + 1].addr = g->apa + off + SLOT_REQ; d[2 * slot + 1].len = SLOT_RESP;
-	d[2 * slot + 1].flags = 2;                  d[2 * slot + 1].next = 0;
-	g->slotBusy |= 1u << slot;
-	post(g, (uint16_t)(2 * slot));
+	vgReap(g);
+	VReq *r = vgReqGet(g);
+	memcpy(r->va, req, reqLen);
+	r->reqLen = reqLen;
+	r->respLen = sizeof(Hdr);
+	r->kind = K_ASYNC;
+	bool ok = vgPost(g, r);
+	if (!ok) vgReqPut(g, r);
 	IOLockUnlock(g->lock);
-	return true;
+	if (!ok) FB_LOG("virtio: queue stuck");
+	return ok;
 }
 
-static Hdr hdr(uint32_t type) { Hdr h = {}; h.type = type; return h; }
-static uint32_t newResourceId(VGPU *g) { return (uint32_t)OSIncrementAtomic(&g->nextRes) + 1; }
+static bool command(VGPU *g, const void *req, uint32_t reqLen, uint32_t respLen, uint32_t want, const char *what,
+                    void *out = nullptr)
+{
+	return vgCommand(g, req, reqLen, respLen, want, what, out);
+}
 
 static bool displayInfo(VGPU *g)
 {
-	Hdr rq = hdr(GET_DISPLAY_INFO);
+	Hdr rq = vgHdr(GET_DISPLAY_INFO);
 	RespDisplayInfo *r = IONew(RespDisplayInfo, 1);
 	if (!r) return false;
 	bool ok = command(g, &rq, sizeof rq, sizeof(RespDisplayInfo), OK_DISPLAY_INFO, "display info", r);
@@ -311,8 +533,8 @@ static bool headAlloc(FBHW *h, uint32_t index)
 	return v->modeLock != nullptr;
 }
 
-// reset, features and the control queue
-static bool bringUp(VGPU *g)
+// reset, features and the control queue. 3D (VIRGL, CONTEXT_INIT) is taken where offered unless anfb has bit 32.
+static bool bringUp(VGPU *g, bool want3d)
 {
 	w8(g, C_STATUS, 0);
 	for (int i = 0; i < 1000 && c8(g, C_STATUS); i++) IODelay(10);
@@ -323,13 +545,33 @@ static bool bringUp(VGPU *g)
 	if (!(f1 & 1)) { FB_LOG("virtio: not a virtio 1.0 device (features %08x:%08x)", f1, f0); return false; }
 	g->edid = f0 & (1u << F_EDID);
 	g->blob = f0 & (1u << F_BLOB);
-	w32(g, C_GFSEL, 0); w32(g, C_GF, (g->edid ? (1u << F_EDID) : 0) | (g->blob ? (1u << F_BLOB) : 0));
+	g->virgl = want3d && (f0 & (1u << F_VIRGL));
+	g->indirect = f0 & (1u << F_INDIRECT_DESC);
+	g->ctxInit = g->virgl && (f0 & (1u << F_CONTEXT_INIT));
+	uint32_t take = (g->edid ? (1u << F_EDID) : 0) | (g->blob ? (1u << F_BLOB) : 0) |
+	                (g->virgl ? (1u << F_VIRGL) : 0) | (g->ctxInit ? (1u << F_CONTEXT_INIT) : 0) |
+	                (g->indirect ? (1u << F_INDIRECT_DESC) : 0);
+	w32(g, C_GFSEL, 0); w32(g, C_GF, take);
 	w32(g, C_GFSEL, 1); w32(g, C_GF, 1);                      // VIRTIO_F_VERSION_1
 	w8(g, C_STATUS, ST_ACK | ST_DRIVER | ST_FEATURES_OK);
 	if (!(c8(g, C_STATUS) & ST_FEATURES_OK)) { FB_LOG("virtio: features refused"); return false; }
 	if (!setupControlQueue(g)) { FB_LOG("virtio: no control queue"); return false; }
 	w8(g, C_STATUS, ST_ACK | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK);
 	return true;
+}
+
+// the interrupt (3D side, which sets it up): the queue's vector, or none (INTx, or polling)
+void vgSetQueueVector(VGPU *g, uint16_t vector)
+{
+	w16(g, C_MSIX, 0xffff);
+	w16(g, C_QSEL, 0);
+	w16(g, C_QMSIX, vector);
+}
+
+uint16_t vgQueueVector(VGPU *g)
+{
+	w16(g, C_QSEL, 0);
+	return c16(g, C_QMSIX);
 }
 
 // output 0: sets the device up (reset, features, control queue, display info)
@@ -344,18 +586,19 @@ bool virtioProbe(FBHW *h)
 	if (!headAlloc(h, 0)) return false;
 	h->pci->setMemoryEnable(true);
 	h->pci->setBusMasterEnable(true);
-	if (!findCaps(g)) { FB_LOG("virtio: no common/notify/device capability"); return false; }
-	if (!bringUp(g)) return false;
-	g->scanouts = *(volatile uint32_t *)(g->devcfg + 8);
-	if (g->scanouts > MAX_HEADS) g->scanouts = MAX_HEADS;
-	g->cmem = dmaAlloc(4096, &g->cva, &g->cpa);
-	g->amem = dmaAlloc(round_page(ASYNC_SLOTS * (SLOT_REQ + SLOT_RESP)), &g->ava, &g->apa);
 	g->lock = IOLockAlloc();
 	g->wakeLock = IOLockAlloc();
-	if (!g->cmem || !g->amem || !g->lock || !g->wakeLock) return false;
+	if (!g->lock || !g->wakeLock) return false;
+	if (!findCaps(g)) { FB_LOG("virtio: no common/notify/device capability"); return false; }
+	if (!bringUp(g, !(h->flags & kANFBNo3D))) return false;
+	g->scanouts = *(volatile uint32_t *)(g->devcfg + 8);
+	if (g->scanouts > MAX_HEADS) g->scanouts = MAX_HEADS;
 	if (!displayInfo(g)) return false;
-	FB_LOG("virtio: %u scanouts, edid %d, blob %d, scanout 0 %ux%u (%s)", g->scanouts, g->edid, g->blob,
-	       g->display[0].r.w, g->display[0].r.h, g->display[0].enabled ? "enabled" : "disabled");
+	if (g->virgl) vg3dDeviceUp(g);
+	FB_LOG("virtio: %u scanouts, edid %d, blob %d, virgl %d, context init %d, %u capsets, host-visible %llu MiB, "
+	       "queue %u%s, scanout 0 %ux%u (%s)", g->scanouts, g->edid, g->blob, g->virgl, g->ctxInit, g->numCapsets,
+	       g->shmLen >> 20, g->qsize, g->indirect ? " (indirect)" : "", g->display[0].r.w, g->display[0].r.h,
+	       g->display[0].enabled ? "enabled" : "disabled");
 	return true;
 }
 
@@ -389,7 +632,7 @@ static void readEdid(FBHW *h)
 	h->edidLen = 0;
 	if (!g->edid) return;
 	ReqEdid rq = {};
-	rq.h = hdr(GET_EDID);
+	rq.h = vgHdr(GET_EDID);
 	rq.scanout = h->head;
 	RespEdid *r = IONew(RespEdid, 1);
 	if (!r) return;
@@ -414,7 +657,7 @@ static void createBlob(VGPU *g, VHead *v)
 	v->blobRes = v->res = 0;
 	if (!g->blob) return;
 	ReqCreateBlob b = {};
-	b.h = hdr(RES_CREATE_BLOB); b.id = newResourceId(g);
+	b.h = vgHdr(RES_CREATE_BLOB); b.id = vgNewResourceId(g);
 	b.blobMem = BLOB_MEM_GUEST; b.nr = 1; b.size = v->fbLen; b.addr = v->fbpa; b.len = (uint32_t)v->fbLen;
 	if (command(g, &b, sizeof b, sizeof(Hdr), OK_NODATA, "create blob")) v->blobRes = v->res = b.id;
 }
@@ -439,7 +682,7 @@ bool virtioStart(FBHW *h)
 	// the framebuffer: as large as the default mode, which is also the largest one offered (a VM window shows a
 	// bigger mode scaled down; WindowServer picked 3840x2160 when it was offered)
 	uint64_t len = round_page((uint64_t)virtioStride(h->native.srcW) * h->native.srcH);
-	v->fbmem = dmaAlloc(len, &v->fbva, &v->fbpa);
+	v->fbmem = vgDmaAlloc(len, &v->fbva, &v->fbpa);
 	if (!v->fbmem) {
 		FB_LOG("virtio: output %u: no contiguous framebuffer memory (%llu KiB)", v->index, len >> 10);
 		return false;
@@ -486,29 +729,38 @@ static bool setMode(FBHW *h, uint32_t idx, bool clear)
 	if (clear) bzero(v->fbva, (size_t)bytes);
 	if (v->blobRes) {
 		ReqScanoutBlob s = {};
-		s.h = hdr(SET_SCANOUT_BLOB); s.r.w = m.srcW; s.r.h = m.srcH; s.scanout = v->index; s.id = v->blobRes;
+		s.h = vgHdr(SET_SCANOUT_BLOB); s.r.w = m.srcW; s.r.h = m.srcH; s.scanout = v->index; s.id = v->blobRes;
 		s.width = m.srcW; s.height = m.srcH; s.format = FMT_B8G8R8X8; s.strides[0] = stride;
 		if ((ok = command(g, &s, sizeof s, sizeof(Hdr), OK_NODATA, "set scanout blob"))) {
 			v->resW = m.srcW;
 			v->resH = m.srcH;
+		} else {
+			// the host cannot scan this blob out (QEMU's virgl device wants a dma-buf it cannot make from guest
+			// pages): from here on the output is a 2D resource over the same memory
+			ReqResource r = {};
+			r.h = vgHdr(RES_UNREF); r.id = v->blobRes;
+			command(g, &r, sizeof r, sizeof(Hdr), OK_NODATA, "unref blob");
+			FB_LOG("virtio: output %u: no blob scanout, 2D resources from now on", v->index);
+			v->blobRes = v->res = 0;
 		}
-	} else do {
-		uint32_t id = newResourceId(g), old = v->res;
+	}
+	if (!v->blobRes) do {
+		uint32_t id = vgNewResourceId(g), old = v->res;
 		ReqCreate2D c = {};
-		c.h = hdr(RES_CREATE_2D); c.id = id; c.format = FMT_B8G8R8X8; c.width = stride / 4; c.height = m.srcH;
+		c.h = vgHdr(RES_CREATE_2D); c.id = id; c.format = FMT_B8G8R8X8; c.width = stride / 4; c.height = m.srcH;
 		if (!command(g, &c, sizeof c, sizeof(Hdr), OK_NODATA, "create resource")) break;
 		ReqAttach a = {};
-		a.h = hdr(RES_ATTACH); a.id = id; a.nr = 1; a.addr = v->fbpa; a.len = (uint32_t)round_page(bytes);
+		a.h = vgHdr(RES_ATTACH); a.id = id; a.nr = 1; a.addr = v->fbpa; a.len = (uint32_t)round_page(bytes);
 		if (!command(g, &a, sizeof a, sizeof(Hdr), OK_NODATA, "attach backing")) break;
 		ReqScanout s = {};
-		s.h = hdr(SET_SCANOUT); s.r.w = m.srcW; s.r.h = m.srcH; s.scanout = v->index; s.id = id;
+		s.h = vgHdr(SET_SCANOUT); s.r.w = m.srcW; s.r.h = m.srcH; s.scanout = v->index; s.id = id;
 		if (!command(g, &s, sizeof s, sizeof(Hdr), OK_NODATA, "set scanout")) break;
 		v->res = id; v->resW = stride / 4; v->resH = m.srcH;
 		if (old) {
 			ReqResource r = {};
-			r.h = hdr(RES_DETACH); r.id = old;
+			r.h = vgHdr(RES_DETACH); r.id = old;
 			command(g, &r, sizeof r, sizeof(Hdr), OK_NODATA, "detach backing");
-			r.h = hdr(RES_UNREF);
+			r.h = vgHdr(RES_UNREF);
 			command(g, &r, sizeof r, sizeof(Hdr), OK_NODATA, "unref resource");
 		}
 		ok = true;
@@ -529,12 +781,12 @@ static bool sendRows(VGPU *g, VHead *v, uint32_t res, uint32_t y0, uint32_t y1)
 {
 	if (!v->blobRes) {
 		ReqXfer x = {};
-		x.h = hdr(XFER_TO_HOST_2D); x.r.y = y0; x.r.w = v->modeW; x.r.h = y1 - y0;
+		x.h = vgHdr(XFER_TO_HOST_2D); x.r.y = y0; x.r.w = v->modeW; x.r.h = y1 - y0;
 		x.offset = (uint64_t)y0 * v->stride; x.id = res;
 		if (!submit(g, &x, sizeof x)) return false;
 	}
 	ReqFlush f = {};
-	f.h = hdr(RES_FLUSH); f.r.y = y0; f.r.w = v->modeW; f.r.h = y1 - y0; f.id = res;
+	f.h = vgHdr(RES_FLUSH); f.r.y = y0; f.r.w = v->modeW; f.r.h = y1 - y0; f.id = res;
 	return submit(g, &f, sizeof f);
 }
 
@@ -599,9 +851,13 @@ void virtioStop(FBHW *h)
 	if (!g || !g->common) return;
 	if (h->head == 0) {
 		w8(g, C_STATUS, 0);
+		IOLockLock(g->lock);
+		abandonAll(g);
+		g->generation++;
+		IOLockUnlock(g->lock);
 	} else if (v) {
 		ReqScanout s = {};
-		s.h = hdr(SET_SCANOUT); s.scanout = v->index; s.id = 0;
+		s.h = vgHdr(SET_SCANOUT); s.scanout = v->index; s.id = 0;
 		command(g, &s, sizeof s, sizeof(Hdr), OK_NODATA, "disable scanout");
 	}
 }
@@ -631,7 +887,13 @@ bool virtioWake(FBHW *h)
 	if (g->asleep) {
 		g->pci->setMemoryEnable(true);
 		g->pci->setBusMasterEnable(true);
-		ok = bringUp(g);
+		IOLockLock(g->lock);
+		abandonAll(g);
+		g->generation++;
+		vg3dDeviceLost(g);
+		IOLockUnlock(g->lock);
+		ok = bringUp(g, g->virgl);
+		if (ok && g->virgl) vg3dDeviceUp(g);
 		g->asleep = !ok;
 	}
 	IOLockUnlock(g->wakeLock);
@@ -645,7 +907,7 @@ void virtioFree(FBHW *h)
 	VGPU *g = (VGPU *)h->virt;
 	VHead *v = headOf(h);
 	if (v) {
-		dmaFree(v->fbmem);
+		vgDmaFree(v->fbmem);
 		if (v->shadow) IOFreePageable(v->shadow, (vm_size_t)v->shadowLen);
 		if (v->modeLock) IOLockFree(v->modeLock);
 		IODelete(v, VHead, 1);
@@ -655,9 +917,19 @@ void virtioFree(FBHW *h)
 	h->virt = nullptr;
 	if (--g->refs) return;
 	for (int i = 0; i < 6; i++) OSSafeReleaseNULL(g->bar[i]);
-	dmaFree(g->qmem);
-	dmaFree(g->cmem);
-	dmaFree(g->amem);
+	if (g->lock) {
+		IOLockLock(g->lock);
+		abandonAll(g);
+		while (VReq *r = g->freeReqs) {
+			g->freeReqs = r->nextFree;
+			vgDmaFree(r->mem);
+			IODelete(r, VReq, 1);
+		}
+		IOLockUnlock(g->lock);
+	}
+	if (g->inflight) IODelete(g->inflight, VReq *, QMAX);
+	if (g->holes) IODelete(g->holes, VGPU::Hole, VGPU_MAX_HOLES);
+	vgDmaFree(g->qmem);
 	if (g->lock) IOLockFree(g->lock);
 	if (g->wakeLock) IOLockFree(g->wakeLock);
 	IODelete(g, VGPU, 1);
