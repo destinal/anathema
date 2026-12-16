@@ -591,6 +591,12 @@ fn real_main() -> Result<(), String> {
     }
     let p = cfg::Program::build(&m);
     tm.mark("cfg");
+    if p.go {
+        eprintln!(
+            "m27aot: a Go program: {} return sites can be resumed (saved pcs, goroutine switches), GODEBUG=asyncpreemptoff=1 unless set",
+            p.resume.iter().map(Vec::len).sum::<usize>()
+        );
+    }
     eprintln!(
         "m27aot: {} instructions, {} starts, {} units, {} resolved indirect, {} tiny",
         p.insns.len(),
