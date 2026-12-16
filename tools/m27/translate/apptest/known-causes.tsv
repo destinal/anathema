@@ -9,3 +9,4 @@ nanov2_guard_corruption_detected|free list is damaged	heap corruption (malloc ca
 filesystem_error8_Storage|filesystem.*path	m27aot bridge: std::filesystem::path (std::string layout) not converted for x86 libc++
 runtime/cgo: bad stack bounds	m27aot runtime: Go cgo stack-bounds check sees the native pthread stack, not the arm stack
 jit_machine_stack_exec	arm64 code JIT-generated at run time (PCRE2 JIT) cannot run translated
+non-Go code set up signal handler without SA_ONSTACK	m27aot runtime: Go needs SA_ONSTACK handlers and branches to return sites (gogo/morestack)
