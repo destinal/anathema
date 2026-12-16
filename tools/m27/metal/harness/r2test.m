@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // r2test: T2 rendering cases through the public Metal API (spec 06: tier gates T2-G1/G2, shader cases 03-T2-xx),
 // each compared with a CPU reference. One PASS/FAIL line per case.
-//   r2test [-n FRAMES] [CASE...]      cases: tri, g1, stagein, tex (T2-G3 textures and samplers), surfperf, perf
+//   r2test [-n FRAMES] [CASE...]      cases: tri, g1, stagein, tex (T2-G3 textures and samplers), t2 (03-T2-xx), surfperf, perf
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurface.h>
@@ -59,6 +59,33 @@ static NSString *const kTexSource = @"#include <metal_stdlib>\n"
 	"fragment float4 quad_fs(QOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, in.uv); }\n"
 	"fragment float4 quad_level_fs(QOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, in.uv, level(1)); }\n"
 	"fragment float4 quad_bias_fs(QOut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, in.uv, bias(1)); }\n";
+
+// 03-T2 conformance cases (spec 06-tests/03)
+static NSString *const kT2Source = @"#include <metal_stdlib>\n"
+	"using namespace metal;\n"
+	"struct P { float4 pos [[position]]; };\n"
+	"struct PF { float4 pos [[position]]; bool ff [[front_facing]]; };\n"
+	"vertex P v_pos(uint vid [[vertex_id]], const device float4 *p [[buffer(0)]]) { P o; o.pos = p[vid]; return o; }\n"
+	"fragment float4 f_red() { return float4(1, 0, 0, 1); }\n"
+	"fragment float4 f_ff(P in [[stage_in]], bool ff [[front_facing]]) { return float4(1, ff ? 1 : 0, 0, 1); }\n"
+	"fragment float4 f_const(constant float4 &c [[buffer(0)]]) { return c; }\n"
+	"fragment float4 f_position(P in [[stage_in]]) { return in.pos; }\n"
+	"struct Pt { float4 pos [[position]]; float size [[point_size]]; };\n"
+	"vertex Pt v_point(constant float4 &p [[buffer(0)]]) { Pt o; o.pos = p; o.size = 9; return o; }\n"
+	"vertex P v_point1(constant float4 &p [[buffer(0)]]) { P o; o.pos = p; return o; }\n"
+	"fragment float4 f_pointcoord(float2 pc [[point_coord]]) { return float4(pc, 0, 1); }\n"
+	"fragment float4 f_discard(P in [[stage_in]], device atomic_uint *count [[buffer(0)]]) {\n"
+	"  if (in.pos.x < 32) discard_fragment(); atomic_fetch_add_explicit(count, 1, memory_order_relaxed);\n"
+	"  return float4(dfdx(in.pos.x), 0, 0, 1); }\n"
+	"fragment float2 f_pad() { return float2(0.25, 0.5); }\n"
+	"fragment half4 f_half() { return half4(float4(1.0 + 3.0 / 4096.0)); }\n"
+	"fragment float4 f_depthcolor(texture2d<float> t [[texture(0)]]) { return t.read(uint2(0, 0)); }\n"
+	"struct VId { float4 pos [[position]]; float size [[point_size]]; };\n"
+	"vertex VId v_vid(uint vid [[vertex_id]], uint bv [[base_vertex]], device uint *out [[buffer(0)]]) {\n"
+	"  out[vid % 8] = vid; out[8 + vid % 8] = bv; VId o; o.pos = float4(2, 2, 0, 1); o.size = 1; return o; }\n"
+	"kernel void k_cmp(depth2d<float> d [[texture(0)]], sampler s [[sampler(0)]], device float *out [[buffer(0)]]) {\n"
+	"  out[0] = d.sample_compare(s, float2(0.5), 0.25, level(0)); float4 g = d.gather(s, float2(0.5));\n"
+	"  out[1] = g.x; out[2] = g.y; out[3] = g.z; out[4] = g.w; }\n";
 
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> queue;
@@ -242,6 +269,291 @@ static void fillLevels(id<MTLTexture> t, const uint8_t (*colours)[4])
 		uint8_t *p = d.mutableBytes;
 		for (NSUInteger i = 0; i < w * h; i++) memcpy(p + 4 * i, colours[l], 4);
 		[t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:l withBytes:p bytesPerRow:w * 4];
+	}
+}
+
+static id<MTLLibrary> t2Lib;
+static id<MTLRenderPipelineState> t2Pipe(NSString *vs, NSString *fs, MTLPixelFormat f, MTLPixelFormat depth)
+{
+	id<MTLLibrary> keep = lib;
+	lib = t2Lib;
+	id<MTLRenderPipelineState> p = pipeline(vs, fs, f, nil, 1, depth);
+	lib = keep;
+	return p;
+}
+// one render pass into `rt` (cleared to `cc`), `draw` encodes the draws
+static void t2Pass(id<MTLTexture> rt, MTLClearColor cc, id<MTLTexture> depth, void (^draw)(id<MTLRenderCommandEncoder>))
+{
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = rt;
+	rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+	rp.colorAttachments[0].clearColor = cc;
+	if (depth) {
+		rp.depthAttachment.texture = depth;
+		rp.depthAttachment.loadAction = MTLLoadActionClear;
+		rp.depthAttachment.clearDepth = 1.0;
+		rp.depthAttachment.storeAction = MTLStoreActionStore;
+	}
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+	draw(e);
+	[e endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	if (cb.status != MTLCommandBufferStatusCompleted) printf("  command buffer status %ld\n", (long)cb.status);
+}
+static void px8(id<MTLTexture> t, int x, int y, uint8_t out[4])
+{
+	[t getBytes:out bytesPerRow:4 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0];
+}
+
+static void t2Cases(void)
+{
+	NSError *e = nil;
+	t2Lib = [dev newLibraryWithSource:kT2Source options:[MTLCompileOptions new] error:&e];
+	if (!t2Lib) {
+		result("t2", NO, @"library: %@", e);
+		return;
+	}
+	MTLTextureUsage rtu = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	MTLClearColor black = MTLClearColorMake(0, 0, 0, 0);
+	// 03-T2-01/02/16: the top-left triangle, culling with the default winding (clockwise on screen = front)
+	{
+		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA8Unorm, 64, 64, NO, rtu);
+		id<MTLRenderPipelineState> p = t2Pipe(@"v_pos", @"f_ff", MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid);
+		static const float v[12] = {-1, 1, 0, 1, 1, 1, 0, 1, -1, -1, 0, 1};
+		uint8_t a[4], b[4], c[4], d[4];
+		int res[3][4];
+		static const MTLWinding wind[3] = {MTLWindingClockwise, MTLWindingCounterClockwise, MTLWindingClockwise};
+		static const MTLCullMode cull[3] = {MTLCullModeBack, MTLCullModeBack, MTLCullModeFront};
+		for (int k = 0; k < 3 && p; k++) {
+			t2Pass(rt, black, nil, ^(id<MTLRenderCommandEncoder> en) {
+				[en setRenderPipelineState:p];
+				[en setVertexBytes:v length:sizeof v atIndex:0];
+				[en setCullMode:cull[k]];
+				[en setFrontFacingWinding:wind[k]];
+				[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			});
+			px8(rt, 2, 2, a); px8(rt, 2, 58, b); px8(rt, 58, 2, c); px8(rt, 61, 61, d);
+			res[k][0] = a[0]; res[k][1] = a[1]; res[k][2] = b[0] && c[0] && !d[0]; res[k][3] = 0;
+		}
+		// default: drawn, front facing; CCW front: back face culled; cull front with CW front: culled
+		BOOL ok = p && res[0][0] == 255 && res[0][1] == 255 && res[0][2] && res[1][0] == 0 && res[2][0] == 0;
+		result("03-T2-02", ok, @"cw/back: drawn %d front_facing %d corners %d; ccw/back drawn %d; cw/front drawn %d", res[0][0] == 255, res[0][1] == 255,
+		       res[0][2], res[1][0] == 255, res[2][0] == 255);
+	}
+	// 03-T2-03: depth range and clipping (z -0.1, 0.5, 1.1; Less; cleared to 1), then depth clamp
+	{
+		MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:16 height:16 mipmapped:NO];
+		dd.usage = MTLTextureUsageRenderTarget;
+		dd.storageMode = MTLStorageModePrivate;
+		id<MTLTexture> depth = [dev newTextureWithDescriptor:dd];
+		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA8Unorm, 16, 16, NO, rtu);
+		id<MTLRenderPipelineState> p = t2Pipe(@"v_pos", @"f_const", MTLPixelFormatRGBA8Unorm, MTLPixelFormatDepth32Float);
+		MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+		dsd.depthCompareFunction = MTLCompareFunctionLess;
+		dsd.depthWriteEnabled = YES;
+		id<MTLDepthStencilState> ds = [dev newDepthStencilStateWithDescriptor:dsd];
+		static const float zs[3] = {-0.1f, 0.5f, 1.1f};
+		static const float cols[3][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}};
+		uint8_t got[2][4];
+		for (int clamp = 0; clamp < 2 && p; clamp++) {
+			t2Pass(rt, black, depth, ^(id<MTLRenderCommandEncoder> en) {
+				[en setRenderPipelineState:p];
+				[en setDepthStencilState:ds];
+				if (clamp) [en setDepthClipMode:MTLDepthClipModeClamp];
+				for (int q = 2; q >= 0; q--) { // far to near does not matter with Less; draw 1.1, 0.5, -0.1
+					float z = zs[q];
+					float v[24] = {-1, -1, z, 1, 1, -1, z, 1, -1, 1, z, 1, 1, -1, z, 1, 1, 1, z, 1, -1, 1, z, 1};
+					[en setVertexBytes:v length:sizeof v atIndex:0];
+					[en setFragmentBytes:cols[q] length:16 atIndex:0];
+					[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+				}
+			});
+			px8(rt, 8, 8, got[clamp]);
+		}
+		BOOL ok = p && got[0][1] == 255 && got[0][0] == 0 && got[1][0] == 255;
+		result("03-T2-03", ok, @"clip: (%d,%d,%d) want green; clamp: (%d,%d,%d) want red", got[0][0], got[0][1], got[0][2], got[1][0], got[1][1], got[1][2]);
+	}
+	// 03-T2-04: [[position]] = (x+0.5, y+0.5, z, 1/w) for a quad with w = 2
+	{
+		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA32Float, 8, 8, NO, rtu);
+		id<MTLRenderPipelineState> p = t2Pipe(@"v_pos", @"f_position", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid);
+		static const float v[24] = {-2, -2, 1, 2, 2, -2, 1, 2, -2, 2, 1, 2, 2, -2, 1, 2, 2, 2, 1, 2, -2, 2, 1, 2}; // z/w = 0.5
+		BOOL ok = p != nil;
+		float px[4] = {0};
+		if (p) {
+			t2Pass(rt, black, nil, ^(id<MTLRenderCommandEncoder> en) {
+				[en setRenderPipelineState:p];
+				[en setVertexBytes:v length:sizeof v atIndex:0];
+				[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+			});
+			[rt getBytes:px bytesPerRow:16 fromRegion:MTLRegionMake2D(3, 5, 1, 1) mipmapLevel:0];
+			ok = px[0] == 3.5f && px[1] == 5.5f && fabsf(px[2] - 0.5f) <= 6e-8f && px[3] == 0.5f;
+		}
+		result("03-T2-04", ok, @"pixel (3,5): %g %g %g %g want 3.5 5.5 0.5 0.5", px[0], px[1], px[2], px[3]);
+	}
+	// 03-T2-07: point size 9 and point_coord; then a 1-pixel point without point_size
+	{
+		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA32Float, 64, 64, NO, rtu);
+		id<MTLRenderPipelineState> p = t2Pipe(@"v_point", @"f_pointcoord", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid);
+		static const float c[4] = {31.5f / 32 - 1, 1 - 31.5f / 32, 0, 1};
+		float tl[4] = {0}, br[4] = {0}, out[4] = {0};
+		if (p) {
+			t2Pass(rt, black, nil, ^(id<MTLRenderCommandEncoder> en) {
+				[en setRenderPipelineState:p];
+				[en setVertexBytes:c length:16 atIndex:0];
+				[en drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:1];
+			});
+			[rt getBytes:tl bytesPerRow:16 fromRegion:MTLRegionMake2D(27, 27, 1, 1) mipmapLevel:0];
+			[rt getBytes:br bytesPerRow:16 fromRegion:MTLRegionMake2D(35, 35, 1, 1) mipmapLevel:0];
+			[rt getBytes:out bytesPerRow:16 fromRegion:MTLRegionMake2D(36, 36, 1, 1) mipmapLevel:0];
+		}
+		float tol = 1.0f / 1024;
+		BOOL ok = p && fabsf(tl[0] - 1.0f / 18) <= tol && fabsf(tl[1] - 1.0f / 18) <= tol && fabsf(br[0] - 17.0f / 18) <= tol &&
+		          fabsf(br[1] - 17.0f / 18) <= tol && out[3] == 0;
+		result("03-T2-07", ok, @"9x9 point: top-left (%.4f,%.4f) bottom-right (%.4f,%.4f) want 0.0556/0.9444; outside alpha %.0f", tl[0], tl[1], br[0], br[1], out[3]);
+	}
+	// 03-T2-13: sample_compare (Less, linear, reference 0.25) and gather order on a 2x2 depth texture
+	{
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:2 height:2 mipmapped:NO];
+		td.usage = MTLTextureUsageShaderRead;
+		td.storageMode = MTLStorageModePrivate;
+		id<MTLTexture> d = [dev newTextureWithDescriptor:td];
+		float dv[4] = {0.1f, 0.2f, 0.3f, 0.4f};
+		id<MTLBuffer> src = [dev newBufferWithBytes:dv length:16 options:MTLResourceStorageModeShared];
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+		[bl copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:8 sourceBytesPerImage:16 sourceSize:MTLSizeMake(2, 2, 1) toTexture:d
+		  destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+		[bl endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		id<MTLSamplerState> s = samplerWith(MTLSamplerMinMagFilterLinear, MTLSamplerMipFilterNotMipmapped, MTLSamplerAddressModeClampToEdge, MTLCompareFunctionLess, 0);
+		id<MTLBuffer> out = [dev newBufferWithLength:32 options:MTLResourceStorageModeShared];
+		id<MTLLibrary> keep = texLib;
+		texLib = t2Lib;
+		BOOL ok = runKernel(kernelNamed(@"k_cmp"), MTLSizeMake(1, 1, 1), @[d], @[s], @[out]);
+		texLib = keep;
+		const float *o = out.contents;
+		ok = ok && o[0] == 0.5f && o[1] == 0.3f && o[2] == 0.4f && o[3] == 0.2f && o[4] == 0.1f;
+		result("03-T2-13", ok, @"compare %g (want 0.5), gather %g %g %g %g (want 0.3 0.4 0.2 0.1)", o[0], o[1], o[2], o[3], o[4]);
+	}
+	// 03-T2-17: discard, derivatives of helpers, side effects only of kept fragments
+	{
+		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA32Float, 64, 4, NO, rtu);
+		id<MTLRenderPipelineState> p = t2Pipe(@"v_pos", @"f_discard", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid);
+		id<MTLBuffer> count = [dev newBufferWithLength:4 options:MTLResourceStorageModeShared];
+		*(uint32_t *)count.contents = 0;
+		static const float v[24] = {-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, -1, 0, 1, 1, 1, 0, 1, -1, 1, 0, 1};
+		float px[64 * 4 * 4] = {0};
+		if (p) {
+			t2Pass(rt, black, nil, ^(id<MTLRenderCommandEncoder> en) {
+				[en setRenderPipelineState:p];
+				[en setVertexBytes:v length:sizeof v atIndex:0];
+				[en setFragmentBuffer:count offset:0 atIndex:0];
+				[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+			});
+			[rt getBytes:px bytesPerRow:64 * 16 fromRegion:MTLRegionMake2D(0, 0, 64, 4) mipmapLevel:0];
+		}
+		int written = 0, wrongDeriv = 0;
+		for (int y = 0; y < 4; y++)
+			for (int x = 0; x < 64; x++) {
+				const float *q = px + (y * 64 + x) * 4;
+				if (q[3] != 0) { written++; if (x < 32) wrongDeriv += 100; else if (q[0] != 1.0f) wrongDeriv++; }
+			}
+		uint32_t n = *(uint32_t *)count.contents;
+		BOOL ok = p && written == 128 && !wrongDeriv && n == 128;
+		result("03-T2-17", ok, @"written %d (want 128), derivative errors %d, counter %u (want 128)", written, wrongDeriv, n);
+	}
+	// 03-T2-19: float2 into RGBA8: (64, 128, 0, 255) pending Apple's B and A
+	{
+		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA8Unorm, 4, 4, NO, rtu);
+		id<MTLRenderPipelineState> p = t2Pipe(@"v_pos", @"f_pad", MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid);
+		static const float v[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
+		uint8_t c[4] = {0};
+		if (p) {
+			t2Pass(rt, MTLClearColorMake(1, 1, 1, 1), nil, ^(id<MTLRenderCommandEncoder> en) {
+				[en setRenderPipelineState:p];
+				[en setVertexBytes:v length:sizeof v atIndex:0];
+				[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			});
+			px8(rt, 1, 1, c);
+		}
+		result("03-T2-19", p && c[0] == 64 && c[1] == 128 && c[2] == 0 && c[3] == 255, @"(%d,%d,%d,%d) want (64,128,0,255)", c[0], c[1], c[2], c[3]);
+	}
+	// 03-T2-21: 1 + 3*2^-12 into RGBA16Float: records the rounding (Apple: 1.0; nearest-even: 1.0009766)
+	{
+		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA16Float, 4, 4, NO, rtu);
+		id<MTLRenderPipelineState> p = t2Pipe(@"v_pos", @"f_half", MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid);
+		static const float v[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
+		uint16_t h[4] = {0};
+		if (p) {
+			t2Pass(rt, black, nil, ^(id<MTLRenderCommandEncoder> en) {
+				[en setRenderPipelineState:p];
+				[en setVertexBytes:v length:sizeof v atIndex:0];
+				[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			});
+			[rt getBytes:h bytesPerRow:8 fromRegion:MTLRegionMake2D(1, 1, 1, 1) mipmapLevel:0];
+		}
+		result("03-T2-21", p && (h[0] == 0x3c00 || h[0] == 0x3c01), @"stored %04x (%s; spec 16.5 accepts both)", h[0],
+		       h[0] == 0x3c00 ? "1.0, Apple's" : h[0] == 0x3c01 ? "1.0009766, nearest-even" : "unexpected");
+	}
+	// 03-T2-22: Depth32Float through texture2d<float>: (d, d, d, 1) wanted (10.11), (d, 0, 0, 1) recorded otherwise
+	{
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:1 height:1 mipmapped:NO];
+		td.usage = MTLTextureUsageShaderRead;
+		td.storageMode = MTLStorageModePrivate;
+		id<MTLTexture> d = [dev newTextureWithDescriptor:td];
+		float half = 0.5f;
+		id<MTLBuffer> src = [dev newBufferWithBytes:&half length:4 options:MTLResourceStorageModeShared];
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+		[bl copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:4 sourceBytesPerImage:4 sourceSize:MTLSizeMake(1, 1, 1) toTexture:d
+		  destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+		[bl endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA32Float, 4, 4, NO, rtu);
+		id<MTLRenderPipelineState> p = t2Pipe(@"v_pos", @"f_depthcolor", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid);
+		static const float v[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
+		float c[4] = {0};
+		if (p) {
+			t2Pass(rt, black, nil, ^(id<MTLRenderCommandEncoder> en) {
+				[en setRenderPipelineState:p];
+				[en setVertexBytes:v length:sizeof v atIndex:0];
+				[en setFragmentTexture:d atIndex:0];
+				[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			});
+			[rt getBytes:c bytesPerRow:64 fromRegion:MTLRegionMake2D(1, 1, 1, 1) mipmapLevel:0];
+		}
+		result("03-T2-22", p && c[0] == 0.5f && c[1] == 0.5f && c[2] == 0.5f && c[3] == 1, @"(%g, %g, %g, %g) want (0.5, 0.5, 0.5, 1)", c[0], c[1], c[2], c[3]);
+	}
+	// 03-T2-24: vertex_id and base_vertex for an indexed draw with base vertex 100 and a draw from vertex 5
+	{
+		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA8Unorm, 4, 4, NO, rtu);
+		id<MTLRenderPipelineState> p = t2Pipe(@"v_vid", @"f_red", MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid);
+		id<MTLBuffer> out = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+		uint16_t idx[3] = {0, 1, 2};
+		id<MTLBuffer> ib = [dev newBufferWithBytes:idx length:6 options:MTLResourceStorageModeShared];
+		uint32_t a[16] = {0}, b[16] = {0};
+		for (int k = 0; k < 2 && p; k++) {
+			memset(out.contents, 0xff, 64);
+			t2Pass(rt, black, nil, ^(id<MTLRenderCommandEncoder> en) {
+				[en setRenderPipelineState:p];
+				[en setVertexBuffer:out offset:0 atIndex:0];
+				if (k == 0)
+					[en drawIndexedPrimitives:MTLPrimitiveTypePoint indexCount:3 indexType:MTLIndexTypeUInt16 indexBuffer:ib indexBufferOffset:0
+					            instanceCount:1 baseVertex:100 baseInstance:0];
+				else
+					[en drawPrimitives:MTLPrimitiveTypePoint vertexStart:5 vertexCount:3];
+			});
+			memcpy(k ? b : a, out.contents, 64);
+		}
+		// vid % 8 slots: 100..102 -> 4,5,6; 5..7 -> 5,6,7
+		BOOL ok = p && a[4] == 100 && a[5] == 101 && a[6] == 102 && a[12] == 100 && b[5] == 5 && b[6] == 6 && b[7] == 7;
+		result("03-T2-24", ok, @"indexed: vid %u %u %u base %u; from 5: vid %u %u %u base %u (base unverified for non-indexed)", a[4], a[5], a[6], a[12],
+		       b[5], b[6], b[7], b[13]);
 	}
 }
 
@@ -598,6 +910,8 @@ int main(int argc, char **argv)
 
 		if (want(only, @"tex"))
 			textureCases();
+		if (want(only, @"t2"))
+			t2Cases();
 
 		if (want(only, @"surfperf")) { // frames into a 1280x800 IOSurface texture, each waited for (T2-G4 without CoreAnimation)
 			NSDictionary *props = @{(id)kIOSurfaceWidth: @1280, (id)kIOSurfaceHeight: @800, (id)kIOSurfaceBytesPerElement: @4,

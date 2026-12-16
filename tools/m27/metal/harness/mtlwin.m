@@ -49,7 +49,14 @@ static atomic_int gPresented, gTimeouts, gDone, gErrors;
 	const float col[9] = {1, 0.2f, 0.2f, 0.2f, 1, 0.2f, 0.2f, 0.4f, 1};
 	CFTimeInterval t0 = CACurrentMediaTime(), lastTitle = t0;
 	int frame = 0, sinceTitle = 0;
-	double waitNext = 0;
+	double waitNext = 0, waitSince = 0;
+	// MTLWIN_TRACE=SECONDS: a line per interval with the frame rate, the nextDrawable wait and how many distinct
+	// surfaces/textures CoreAnimation handed out so far (does its drawable pool grow?)
+	double traceEvery = getenv("MTLWIN_TRACE") ? atof(getenv("MTLWIN_TRACE")) : 0;
+	if (getenv("MTLWIN_TRACE") && traceEvery <= 0) traceEvery = 2;
+	NSMutableSet *surfaces = [NSMutableSet set], *textures = [NSMutableSet set];
+	CFTimeInterval lastTrace = t0;
+	int sinceTrace = 0;
 	id<MTLCommandBuffer> last = nil;
 	for (;;) {
 		double el = CACurrentMediaTime() - t0;
@@ -59,6 +66,11 @@ static atomic_int gPresented, gTimeouts, gDone, gErrors;
 			CFTimeInterval w0 = CACurrentMediaTime();
 			id<CAMetalDrawable> d = [_layer nextDrawable];
 			waitNext += CACurrentMediaTime() - w0;
+			waitSince += CACurrentMediaTime() - w0;
+			if (traceEvery > 0 && d) {
+				[surfaces addObject:@(IOSurfaceGetID(d.texture.iosurface))];
+				[textures addObject:[NSValue valueWithPointer:(__bridge void *)d.texture]];
+			}
 			if (!d) {
 				atomic_fetch_add(&gTimeouts, 1);
 				continue;
@@ -129,12 +141,21 @@ static atomic_int gPresented, gTimeouts, gDone, gErrors;
 			last = cb;
 			frame++;
 			sinceTitle++;
+			sinceTrace++;
 		}
 		CFTimeInterval now = CACurrentMediaTime();
+		if (traceEvery > 0 && now - lastTrace >= traceEvery) {
+			printf("  t %.2f s: %.1f fps, nextDrawable %.1f ms/frame, %lu surfaces, %lu textures so far\n", now - t0, sinceTrace / (now - lastTrace),
+			       sinceTrace ? waitSince / sinceTrace * 1e3 : 0, (unsigned long)surfaces.count, (unsigned long)textures.count);
+			fflush(stdout);
+			lastTrace = now;
+			sinceTrace = 0;
+			waitSince = 0;
+		}
 		if (now - lastTitle >= 2) {
 			double fps = sinceTitle / (now - lastTitle);
 			NSString *title = [NSString stringWithFormat:@"mtlwin %d: %.1f fps (%@)", _index, fps, dev.name];
-			if (getenv("MTLWIN_TRACE")) {
+			if (getenv("MTLWIN_TRACE_WINDOW")) {
 				__block NSWindowOcclusionState occ = 0;
 				__block BOOL active = NO, key = NO;
 				NSWindow *ww = _window;
@@ -147,7 +168,8 @@ static atomic_int gPresented, gTimeouts, gDone, gErrors;
 				fflush(stdout);
 			}
 			NSWindow *w = _window;
-			dispatch_async(dispatch_get_main_queue(), ^{ w.title = title; });
+			if (!getenv("MTLWIN_NOTITLE"))
+				dispatch_async(dispatch_get_main_queue(), ^{ w.title = title; });
 			lastTitle = now;
 			sinceTitle = 0;
 		}
