@@ -275,6 +275,9 @@ fn base(name: &str) -> &str {
 pub enum Kind {
     Generic,
     VaList(usize, &'static str),
+    /// a VaList whose twin is a printf or scanf (flavor: see FMT_FAMILY): called by the runtime, which reads the
+    /// format for a %L (long double), whose size differs on x86_64
+    VaFmtVia(usize, &'static str, u8),
     VaInt(usize),
     /// fixed count, format register, objc string format
     VaFmt(usize, usize, u8),
@@ -291,6 +294,9 @@ pub enum Kind {
     /// takes a va_list as argument k: the arm va_list is a pointer to 8-byte stack slots, the x86
     /// one a struct; wrap the arm pointer as the overflow area of an x86 va_list
     TakesVaList(usize),
+    /// a printf or scanf (flavor: see FMT_FAMILY) that takes a va_list as argument k, the format as k-1: as
+    /// TakesVaList, but a %L (long double) has a different size on x86_64, which the runtime converts
+    VaListFmt(usize, u8),
     /// returns an integer narrower than 32 bits (@encode B c C s S): x86 leaves the rest of eax
     /// undefined, arm64 callers expect it extended to 32 bits
     RetExt(char),
@@ -387,6 +393,77 @@ const TAKES_VA_LIST: &[(&str, usize)] = &[
     ("vwarnx", 1),
     ("vwprintf", 1),
 ];
+
+/// printf and scanf calls whose format the runtime reads (aot_call_fmt, aot_call_valist): the flavor (0 C, 1 CFString,
+/// 4 C scanf, 5 wide printf, 6 wide scanf; rt/aot_abi.c's F_*). The format is the last fixed argument, the one before
+/// the va_list. Here are the va_list takers and the variadics whose format the SDK headers do not mark.
+const FMT_FAMILY: &[(&str, u8)] = &[
+    ("CFStringAppendFormatAndArguments", 1),
+    ("CFStringCreateWithFormatAndArguments", 1),
+    ("NSLogv", 1),
+    ("__vsnprintf_chk", 0),
+    ("__vsprintf_chk", 0),
+    ("asl_vlog", 0),
+    ("fscanf", 4),
+    ("fscanf_l", 4),
+    ("fwprintf", 5),
+    ("fwprintf_l", 5),
+    ("fwscanf", 6),
+    ("fwscanf_l", 6),
+    ("scanf", 4),
+    ("scanf_l", 4),
+    ("sscanf", 4),
+    ("sscanf_l", 4),
+    ("swprintf", 5),
+    ("swprintf_l", 5),
+    ("swscanf", 6),
+    ("swscanf_l", 6),
+    ("vasprintf", 0),
+    ("vasprintf_l", 0),
+    ("vdprintf", 0),
+    ("vdprintf_l", 0),
+    ("verr", 0),
+    ("verrc", 0),
+    ("verrx", 0),
+    ("vfprintf", 0),
+    ("vfprintf_l", 0),
+    ("vfscanf", 4),
+    ("vfscanf_l", 4),
+    ("vfwprintf", 5),
+    ("vfwprintf_l", 5),
+    ("vfwscanf", 6),
+    ("vfwscanf_l", 6),
+    ("vprintf", 0),
+    ("vprintf_l", 0),
+    ("vscanf", 4),
+    ("vscanf_l", 4),
+    ("vsnprintf", 0),
+    ("vsnprintf_l", 0),
+    ("vsprintf", 0),
+    ("vsprintf_l", 0),
+    ("vsscanf", 4),
+    ("vsscanf_l", 4),
+    ("vswprintf", 5),
+    ("vswprintf_l", 5),
+    ("vswscanf", 6),
+    ("vswscanf_l", 6),
+    ("vsyslog", 0),
+    ("vwarn", 0),
+    ("vwarnc", 0),
+    ("vwarnx", 0),
+    ("vwprintf", 5),
+    ("vwprintf_l", 5),
+    ("vwscanf", 6),
+    ("vwscanf_l", 6),
+    ("wprintf", 5),
+    ("wprintf_l", 5),
+    ("wscanf", 6),
+    ("wscanf_l", 6),
+];
+
+fn fmt_family(b: &str) -> Option<u8> {
+    FMT_FAMILY.binary_search_by(|e| e.0.cmp(b)).ok().map(|i| FMT_FAMILY[i].1)
+}
 
 /// Swift runtime C entry points that return `bool` (not in the SDK headers; from the runtime's own
 /// HeapObject.h, Casting.h, RuntimeFunctions.def).
@@ -629,15 +706,16 @@ pub fn classify(name: &str) -> Kind {
     if crate::itanium::returns_this(name) {
         return Kind::ReturnsThis;
     }
-    if let Ok(i) = TAKES_VA_LIST.binary_search_by(|e| e.0.cmp(b)) {
-        return Kind::TakesVaList(TAKES_VA_LIST[i].1);
-    }
     // the SDK's other va_list takers (gen_variadics.py); only one in a register can be rewritten in place
-    if let Ok(i) = crate::variadic_db::C_TAKES_VA_LIST.binary_search_by(|e| e.0.cmp(b)) {
-        let k = crate::variadic_db::C_TAKES_VA_LIST[i].1 as usize;
-        if k < 8 {
-            return Kind::TakesVaList(k);
-        }
+    let k = TAKES_VA_LIST.binary_search_by(|e| e.0.cmp(b)).ok().map(|i| TAKES_VA_LIST[i].1).or_else(|| {
+        let db = crate::variadic_db::C_TAKES_VA_LIST;
+        db.binary_search_by(|e| e.0.cmp(b)).ok().map(|i| db[i].1 as usize).filter(|&k| k < 8)
+    });
+    if let Some(k) = k {
+        return match fmt_family(b) {
+            Some(flavor) if k > 0 => Kind::VaListFmt(k, flavor),
+            _ => Kind::TakesVaList(k),
+        };
     }
     if let Ok(i) = crate::swiftpk_db::SWIFT_PK.binary_search_by(|e| e.0.cmp(b)) {
         return Kind::SwiftPk(crate::swiftpk_db::SWIFT_PK[i].1);
@@ -656,7 +734,10 @@ pub fn classify(name: &str) -> Kind {
     }
     if let Some(&(_, n, v)) = VA_LIST.iter().find(|e| e.0 == b) {
         if !v.is_empty() {
-            return Kind::VaList(n, v);
+            return match fmt_family(v) {
+                Some(flavor) if n > 0 => Kind::VaFmtVia(n, v, flavor),
+                _ => Kind::VaList(n, v),
+            };
         }
     }
     if let Some(&(_, n)) = VA_INT.iter().find(|e| e.0 == b) {
@@ -671,6 +752,9 @@ pub fn classify(name: &str) -> Kind {
             // db kind 2 = CFString format (1), 3 = CoreUtils (2), 4 = XPC (3), else a C format (0)
             let flavor = match k { 2 => 1, 3 => 2, 4 => 3, _ => 0 };
             return Kind::VaFmt(n as usize, f as usize - 1, flavor);
+        }
+        if let Some(flavor) = fmt_family(b).filter(|_| n > 0) {
+            return Kind::VaFmt(n as usize, n as usize - 1, flavor);
         }
         return Kind::VaInt(n as usize);
     }
@@ -780,7 +864,7 @@ pub(crate) fn icsig_entries() -> Vec<(&'static str, String)> {
 pub fn emit(imports: &[(usize, String)]) -> (String, String) {
     let mut s = String::from("\t.intel_syntax noprefix\n\t.text\n");
     let mut c = String::from(
-        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_tlv(cpu_t *c);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
+        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_valist(cpu_t *c, u64 target, u32 k, u32 flavor);\nvoid aot_call_vafmt(cpu_t *c, u64 fn, u32 n, u32 flavor);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_tlv(cpu_t *c);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
     );
     for (i, name) in imports {
         let kind = classify(name);
@@ -824,6 +908,9 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
                     "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_va va = {{ 48, 304, (void *)c->x[{k}], 0 }}; c->x[{k}] = (u64)&va; aot_call_generic(c, (u64)t_{i}); }}",
                     quote(name)
                 );
+            }
+            Kind::VaListFmt(k, flavor) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_call_valist(c, (u64)t_{i}, {k}, {flavor}); }}", quote(name));
             }
             Kind::RetExt(e) => {
                 let ext = match e {
@@ -882,6 +969,9 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
                     quote(name),
                     dbl as u8
                 );
+            }
+            Kind::VaFmtVia(n, v, flavor) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char vf_{i}[] __asm__(\"_{v}\"); aot_call_vafmt(c, (u64)vf_{i}, {n}, {flavor}); }}");
             }
             Kind::VaList(n, v) => {
                 let params: Vec<String> = (0..n).map(|_| "u64".to_string()).collect();
@@ -1144,6 +1234,20 @@ mod va_tests {
         assert!(matches!(classify("__simple_vesprintf"), Kind::TakesVaList(3)));
         assert!(matches!(classify("__simple_vsprintf"), Kind::TakesVaList(2)));
         assert!(matches!(classify("__simple_vdprintf"), Kind::TakesVaList(2)));
+        // printf and scanf with a va_list or an unmarked format: the runtime reads the format (%L)
+        assert!(matches!(classify("_vsnprintf"), Kind::VaListFmt(3, 0)));
+        assert!(matches!(classify("_vsscanf_l"), Kind::VaListFmt(3, 4)));
+        assert!(matches!(classify("_NSLogv"), Kind::VaListFmt(1, 1)));
+        assert!(matches!(classify("_vwprintf"), Kind::VaListFmt(1, 5)));
+        assert!(matches!(classify("_sscanf"), Kind::VaFmtVia(2, "vsscanf", 4)));
+        assert!(matches!(classify("_printf"), Kind::VaFmtVia(1, "vprintf", 0)));
+        assert!(matches!(classify("_NSLog"), Kind::VaFmtVia(1, "NSLogv", 1)));
+        assert!(matches!(classify("_msgtracer_log_with_keys"), Kind::VaList(2, _)));
+        assert!(matches!(classify("_sscanf_l"), Kind::VaFmt(3, 2, 4)));
+        assert!(matches!(classify("_swprintf_l"), Kind::VaFmt(4, 3, 5)));
+        assert!(matches!(classify("_wscanf"), Kind::VaFmt(1, 0, 6)));
+        assert!(matches!(classify("_wprintf"), Kind::VaFmtVia(1, "vwprintf", 5)));
+        assert!(FMT_FAMILY.windows(2).all(|w| w[0].0 < w[1].0));
         assert!(matches!(classify("___ICAccessibilityStringForVariables"), Kind::VaInt(2)));
         assert!(matches!(classify("__PKEnumValueToString"), Kind::VaInt(3)));
         assert!(matches!(classify("_CFLogTest"), Kind::VaFmt(2, 1, 1)));

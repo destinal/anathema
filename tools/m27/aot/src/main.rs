@@ -837,7 +837,9 @@ fn real_main() -> Result<(), String> {
     let need_cxx = m.imports.iter().any(|i| {
         let n = &i.name;
         n.starts_with("__ZNSt3__1") || n.starts_with("__ZNKSt3__1") || n.starts_with("__ZTVNSt3__1") || n.starts_with("__ZTTNSt3__1")
-    } && ["basic_string", "stringbuf", "stringstream", "to_string", "getline", "_category", "filesystem", "6locale4name"].iter().any(|k| i.name.contains(k)));
+    } && (["basic_string", "stringbuf", "stringstream", "to_string", "getline", "_category", "filesystem", "6locale4name"].iter().any(|k| i.name.contains(k))
+        // the stream operators for long double (a double on arm64)
+        || i.name.ends_with("lsEe") || i.name.ends_with("rsERe")));
     if need_cxx && !portable {
         files.push(rtdir.join("aot_cxx.cpp"));
     }
