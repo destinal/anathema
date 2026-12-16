@@ -692,10 +692,12 @@ fn string_conv(sig: &crate::itanium::StrSig, i: usize) -> (String, String) {
     (pre, post)
 }
 
-/// libc++ functions that return std::string by value (the ones rt/aot_cxx.cpp defines)
+/// libc++ functions that return std::string by value (the ones rt/aot_cxx.cpp defines), or another class in memory
+/// (libcxx.rs: std::filesystem::path, file_status ...)
 pub fn returns_string(name: &str) -> bool {
     const SB: &str = "IcNS_11char_traitsIcEENS_9allocatorIcEEE3strEv";
-    name.starts_with("__ZNSt3__19to_stringE")
+    crate::libcxx::returns_class(name)
+        || name.starts_with("__ZNSt3__19to_stringE")
         || name.starts_with("__ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EE")
         || (name.starts_with("__ZNKSt3__1") && name.ends_with(SB))
 }
