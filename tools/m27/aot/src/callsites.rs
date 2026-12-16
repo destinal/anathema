@@ -144,13 +144,13 @@ fn sret_sites(p: &Program, takes_x8: &dyn Fn(usize) -> bool) -> Vec<u64> {
     let mut callers: HashMap<u64, usize> = HashMap::new();
     for (&a, (_, ins)) in &p.insns {
         let kept = |r: u8| (19..=28).contains(&r);
-        // an address in the frame, or one kept over calls, or one reloaded from the frame (a function passing its own
-        // result address on: libbotan's `ldr x8, [sp, #0x30]; bl promise<void>::get_future`). Other loads stay out:
-        // a loaded x8 that nothing reads can be a dead load (Finder, before strlen and objc_release).
+        // an address in the frame, or one kept over calls. Loads stay out: a loaded x8 that nothing reads can be a dead
+        // load (Finder, before strlen and objc_release), even one from the frame (UniversalControl's call of
+        // CFPasteboardGetDataFlags, which returns a scalar). A call that passes a reloaded result address on is covered
+        // when another call of the same import shows it (scan).
         let addr = match *ins {
             Insn::AddSubImm { sf: true, set: false, rd: 8, rn, .. } => rn == SP || rn == 29 || kept(rn),
             Insn::LogSh { sf: true, op: LogOp::Orr, inv: false, rd: 8, rn: ZR, rm, amt: 0, .. } => kept(rm),
-            Insn::Ld { size: 3, sext: 0, rt: 8, rn, addr: Addr::Imm { mode: Mode::Offset, .. } } => rn == SP || rn == 29,
             _ => false,
         };
         if addr {
@@ -555,11 +555,11 @@ mod tests {
         // libbotan: promise<void>::get_future after `add x8, sp, #8` once, and after a reload of the function's own
         // result address (or with x8 not touched at all) elsewhere: all three calls return through x8
         let (ldr_x8_sp16, ldr_x8_x19) = (0xf940_0be8, 0xf940_0a68);
-        assert_eq!(hints(&[&PROLOGUE, &[ldr_x8_sp16, ADRP_X9, LDR_X9, BLR_X9, RET]]), vec![(6, SRET)]);
-        // a load from anywhere else is not taken as an address
+        // a load alone is not taken as an address, from the frame or from anywhere else
+        assert_eq!(hints(&[&PROLOGUE, &[ldr_x8_sp16, ADRP_X9, LDR_X9, BLR_X9, RET]]), vec![]);
         assert_eq!(hints(&[&PROLOGUE, &[ldr_x8_x19, ADRP_X9, LDR_X9, BLR_X9, RET]]), vec![]);
         // one call shows it, the other call of the same import follows
-        let code = [ldr_x8_x19, ADRP_X9, LDR_X9, BLR_X9, ADD_X8_SP8, ADRP_X9, LDR_X9, BLR_X9, RET];
+        let code = [ldr_x8_sp16, ADRP_X9, LDR_X9, BLR_X9, ADD_X8_SP8, ADRP_X9, LDR_X9, BLR_X9, RET];
         assert_eq!(hints(&[&PROLOGUE, &code]), vec![(6, SRET), (10, SRET)]);
     }
 
