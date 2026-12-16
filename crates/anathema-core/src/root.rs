@@ -250,9 +250,15 @@ fn flat(rel: &str) -> String {
     rel.replace(['/', ' '], "_")
 }
 
-/// m27aot's backends, the default first. Cranelift lifts every unit itself; `c` is the earlier backend (every unit
-/// as C through clang), kept to go back to.
+/// m27aot's backends, the default first. Cranelift lifts every unit itself (with the settings in `one`); `c` is the
+/// earlier backend (every unit as C through clang), kept to go back to.
 pub const BACKENDS: [&str; 2] = ["cranelift", "c"];
+
+/// beta1: Cranelift for program code; clang glue; vector registers in memory.
+/// The glue (entry stubs, tables, bridges) goes through clang: a system whose glue Cranelift wrote itself (m27aot's
+/// default when no unit falls back to C) crashed launchd at boot (2026-12-16). Vector registers are written to cpu_t
+/// at once (M27AOT_CL_VMEM, m27aot 199b1bfa or later), not kept in registers.
+pub const CRANELIFT_ENV: [(&str, &str); 2] = [("M27AOT_CL_CGLUE", "1"), ("M27AOT_CL_VMEM", "1")];
 
 /// The m27aot in the assets has `backend` (`m27aot --backends`); a build without the cranelift feature would only
 /// fail at its first program.
@@ -293,6 +299,9 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
         let mut h = Sha256::new();
         h.update(crate::fetch::BUILD);
         h.update(ctx.aot_backend.as_bytes());
+        if ctx.aot_backend == "cranelift" {
+            h.update(format!("{CRANELIFT_ENV:?}"));
+        }
         h.update(fs::read(&tool).unwrap_or_default());
         for f in crate::rt::FILES {
             h.update(fs::read(rt.join(f)).unwrap_or_default());
@@ -393,9 +402,7 @@ fn one(tool: &Path, rt: &Path, backend: &str, rel: &str, src: &Path, out: &Path,
     cmd.arg(src).arg("-o").arg(&tmp).arg("--work").arg(&work).arg("--jobs").arg(jobs.to_string()).arg("--portable").arg("--rt-objs").arg(rt);
     cmd.arg("--backend").arg(backend);
     if backend == "cranelift" {
-        // the glue (entry stubs, tables, bridges) still through clang: a system whose glue Cranelift wrote itself
-        // (m27aot's default when no unit falls back to C) crashed launchd at boot (2026-12-16, run62ncl)
-        cmd.env("M27AOT_CL_CGLUE", "1");
+        cmd.envs(CRANELIFT_ENV);
     }
     if !ents.is_empty() {
         let f = out.join(format!("{name}.ents"));
