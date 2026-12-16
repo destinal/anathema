@@ -271,6 +271,29 @@ fn base(name: &str) -> &str {
     n.split('$').next().unwrap_or(n)
 }
 
+/// Which message send an import is. All three take their arguments as a method does, in x0..x7 and v0..v7 (none is
+/// variadic at the machine level, whatever the prototype's `...` says), and the supers take an `objc_super *` in x0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatch {
+    /// objc_msgSend
+    Plain = 0,
+    /// objc_msgSendSuper2 (what clang and Swift emit): the lookup starts at the superclass of objc_super's class
+    Super2 = 1,
+    /// objc_msgSendSuper (objc2's `msg_send![super(..)]`, Rust Tauri apps): the lookup starts at objc_super's class
+    Super = 2,
+}
+
+impl Dispatch {
+    /// The x86_64 variant that returns a struct in memory (arm64 has none: x8 carries the address).
+    pub fn stret(self) -> &'static str {
+        match self {
+            Dispatch::Plain => "_objc_msgSend_stret",
+            Dispatch::Super2 => "_objc_msgSendSuper2_stret",
+            Dispatch::Super => "_objc_msgSendSuper_stret",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Kind {
     Generic,
@@ -280,7 +303,7 @@ pub enum Kind {
     VaFmt(usize, usize, u8),
     /// fixed count, doubles: NULL-key-terminated key/value pairs, the values integers/pointers or doubles
     VaPairs(usize, bool),
-    MsgSend { super2: bool },
+    MsgSend(Dispatch),
     /// typed C call with this ObjC-style encoding (return first)
     Csig(String),
     /// typed variadic C call: the encoding as above, the fixed argument count; the variadic slots are
@@ -607,8 +630,9 @@ pub fn returns_string(name: &str) -> bool {
 pub fn classify(name: &str) -> Kind {
     let b = base(name);
     match b {
-        "objc_msgSend" => return Kind::MsgSend { super2: false },
-        "objc_msgSendSuper2" => return Kind::MsgSend { super2: true },
+        "objc_msgSend" => return Kind::MsgSend(Dispatch::Plain),
+        "objc_msgSendSuper2" => return Kind::MsgSend(Dispatch::Super2),
+        "objc_msgSendSuper" => return Kind::MsgSend(Dispatch::Super),
         _ => {}
     }
     if b == "__chkstk_darwin" {
@@ -780,7 +804,7 @@ pub(crate) fn icsig_entries() -> Vec<(&'static str, String)> {
 pub fn emit(imports: &[(usize, String)]) -> (String, String) {
     let mut s = String::from("\t.intel_syntax noprefix\n\t.text\n");
     let mut c = String::from(
-        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_tlv(cpu_t *c);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
+        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_tlv(cpu_t *c);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
     );
     for (i, name) in imports {
         let kind = classify(name);
@@ -809,13 +833,13 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
                     quote(name)
                 );
             }
-            Kind::MsgSend { super2 } => {
-                let st = if super2 { "_objc_msgSendSuper2_stret" } else { "_objc_msgSend_stret" };
+            Kind::MsgSend(send) => {
+                let st = send.stret();
                 let _ = writeln!(
                     c,
                     "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); extern char s_{i}[] __asm__(\"{st}\"); aot_msgsend(c, (u64)t_{i}, (u64)s_{i}, {}); }}",
                     quote(name),
-                    super2 as u8
+                    send as u8
                 );
             }
             Kind::TakesVaList(k) => {
@@ -1159,6 +1183,21 @@ mod va_tests {
         assert!(enc.starts_with("i{audit_token_t=[8I]}^ci^v"), "{enc}");
         let c = emit(&[(0, "_sandbox_check_by_audit_token".into())]).1;
         assert!(c.contains("aot_call_csig_va(c, (u64)t_0, &cs_0, 3)"), "{c}");
+    }
+    #[test]
+    fn message_sends_keep_their_registers() {
+        // objc2's msg_send![super(this), initWithTitle:action:keyEquivalent:] calls plain objc_msgSendSuper with the
+        // arguments in x2..x4; as a VaInt bridge they were read from the stack and AppKit asserted "aString != nil"
+        assert!(matches!(classify("_objc_msgSend"), Kind::MsgSend(Dispatch::Plain)));
+        assert!(matches!(classify("_objc_msgSendSuper2"), Kind::MsgSend(Dispatch::Super2)));
+        assert!(matches!(classify("_objc_msgSendSuper"), Kind::MsgSend(Dispatch::Super)));
+        let c = emit(&[(0, "_objc_msgSendSuper".into())]).1;
+        assert!(c.contains("__asm__(\"_objc_msgSendSuper_stret\"); aot_msgsend(c, (u64)t_0, (u64)s_0, 2)"), "{c}");
+        // the rest of the family (x86-only stret/fpret variants, forwarders) passes registers through as they are
+        for n in ["_objc_msgSend_stret", "_objc_msgSendSuper_stret", "_objc_msgSendSuper2_stret", "_objc_msgSend_fpret", "_objc_msgSend_fp2ret", "__objc_msgForward"] {
+            assert!(matches!(classify(n), Kind::Generic), "{n}");
+        }
+        assert!(!crate::variadic_db::C_VARIADIC.iter().any(|e| e.0.trim_start_matches('_').starts_with("objc_msg")));
     }
 }
 

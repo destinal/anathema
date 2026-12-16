@@ -800,8 +800,10 @@ static void ret_ext(cpu_t *c, const aty *t) {
     else if (t->size == 2) c->x[0] = t->sgn ? (u64)(u32)(i32)(i16)c->x[0] : (u64)(u16)c->x[0];
 }
 
-/* objc_msgSend / objc_msgSendSuper2 from lifted code. */
-void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2) {
+/* objc_msgSend (sup 0), objc_msgSendSuper2 (1) and objc_msgSendSuper (2) from lifted code. The supers get an
+ * objc_super * in x0; objc_msgSendSuper2's class is the caller's own (the lookup starts at its superclass),
+ * objc_msgSendSuper's is where the lookup starts. */
+void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup) {
     static u64 (*getclass)(u64);
     static u64 (*superclass)(u64);
     if (!getclass) {
@@ -809,10 +811,10 @@ void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2) {
         superclass = rt_sym("class_getSuperclass");
     }
     u64 self, cls;
-    if (super2) {
+    if (sup) {
         objc_super_s *s = (objc_super_s *)c->x[0];
         self = s ? s->receiver : 0;
-        cls = s ? superclass(s->cls) : 0;
+        cls = !s ? 0 : sup == 1 ? superclass(s->cls) : s->cls;
     } else {
         self = c->x[0];
         cls = self ? getclass(self) : 0;
@@ -865,14 +867,14 @@ void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2) {
         static const char *(*selname)(u64);
         static const char *(*clsname)(u64);
         if (!selname) { selname = rt_sym("sel_getName"); clsname = rt_sym("class_getName"); }
-        dprintf(2, "[aot] %s[%s %s] kind=%d lr=+0x%llx\n", super2 ? "super " : "", clsname(cls), selname(c->x[1]), own ? (blk ? -2 : -1) : p->kind,
+        dprintf(2, "[aot] %s[%s %s] kind=%d lr=+0x%llx\n", sup ? "super " : "", clsname(cls), selname(c->x[1]), own ? (blk ? -2 : -1) : p->kind,
                 (unsigned long long)(c->x[30] - IMG(0)));
     }
     if (own) {
         if (blk) {
             c->x[1] = self;
             c->x[0] = blk;
-        } else if (super2) c->x[0] = self;
+        } else if (sup) c->x[0] = self;
         own_fn(c, own_entry);
         return;
     }
