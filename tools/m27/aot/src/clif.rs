@@ -269,6 +269,13 @@ struct Fx<'a, 'b, 'c> {
     /// EBB mode (default): register values cached in the current extended block, and which of them are unstored
     ebb: bool,
     cache: [Option<Value>; 32],
+    /// vector registers: whole 128-bit values (I8X16), cached like x in EBB mode, SSA variables otherwise
+    vcache: [Option<Value>; 32],
+    vdirty: u32,
+    vv: [Variable; 32],
+    vclean: HashMap<Value, u8>,
+    /// M27AOT_CL_VMEM=1: vector registers stay in cpu_t (every access a load or store), as before the cache
+    vmem: bool,
     dirty: u32,
     /// the last flag-setting operation of the current block, for direct compares
     lazy: Option<Lazy>,
@@ -365,6 +372,11 @@ fn lift_once(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilder
         // the reloads after each call would meet in phis and spill, so registers live in c between extended blocks
         ebb,
         cache: [None; 32],
+        vcache: [None; 32],
+        vdirty: 0,
+        vv: [Variable::from_u32(0); 32],
+        vclean: HashMap::new(),
+        vmem: std::env::var_os("M27AOT_CL_VMEM").is_some(),
         dirty: 0,
         lazy: None,
         funcs: HashMap::new(),
@@ -390,7 +402,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     // ---- symbols
 
     fn fref(&mut self, ns: u32, idx: u32, sig: Signature) -> FuncRef {
-        if let Some(&f) = self.funcs.get(&(ns, idx)) {
+        // a tail-call view of a SysV function is keyed apart (its signature says `tail`)
+        let key = (ns + if sig.call_conv == CallConv::Tail && ns != 0 { 10 } else { 0 }, idx);
+        if let Some(&f) = self.funcs.get(&key) {
             return f;
         }
         let id = match ns {
@@ -401,8 +415,48 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let name = self.b.func.declare_imported_user_function(UserExternalName::new(0, id.as_u32()));
         let sig = self.b.import_signature(sig);
         let f = self.b.import_function(ExtFuncData { name: ExternalName::user(name), signature: sig, colocated: true, patchable: false });
-        self.funcs.insert((ns, idx), f);
+        self.funcs.insert(key, f);
         f
+    }
+    /// `return f(args)` for a SysV function of integer arguments only, as clang's sibling call: with no stack
+    /// arguments the `tail` convention is the same registers, and the native stack does not grow with each hop (a chain
+    /// of `br xN` through aot_icall, or a tail call to an import, can run for ever)
+    fn tail_sig(n: usize) -> Signature {
+        let mut s = Signature::new(CallConv::Tail);
+        s.params.extend((0..n).map(|_| AbiParam::new(I64)));
+        s
+    }
+    fn tail_rt(&mut self, name: &str, args: &[Value]) {
+        let k = rt_index(name);
+        let f = self.fref(2, k as u32, Self::tail_sig(args.len()));
+        self.b.ins().return_call(f, args);
+        self.terminated = true;
+    }
+    fn tail_bridge(&mut self, i: usize) {
+        if self.lf.m.imports[i].name == "__Unwind_Resume" {
+            self.import_call(i);
+            self.ret();
+            return;
+        }
+        self.lf.used_imports.insert(i);
+        let f = self.fref(1, i as u32, Self::tail_sig(1));
+        self.b.ins().return_call(f, &[self.c]);
+        self.terminated = true;
+    }
+    fn tail_named(&mut self, name: &str) {
+        let id = self.n.module.lock().unwrap().declare_function(name, Linkage::Import, &sysv_sig(&[I64], None)).unwrap();
+        let f = match self.funcs.get(&(13, id.as_u32())) {
+            Some(&f) => f,
+            None => {
+                let uname = self.b.func.declare_imported_user_function(UserExternalName::new(0, id.as_u32()));
+                let sig = self.b.import_signature(Self::tail_sig(1));
+                let f = self.b.import_function(ExtFuncData { name: ExternalName::user(uname), signature: sig, colocated: true, patchable: false });
+                self.funcs.insert((13, id.as_u32()), f);
+                f
+            }
+        };
+        self.b.ins().return_call(f, &[self.c]);
+        self.terminated = true;
     }
     /// a symbol declared while lifting (named in the module under its lock), called or addressed colocated
     fn named_ref(&mut self, name: &str, sig: Signature) -> FuncRef {
@@ -487,7 +541,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     return v;
                 }
                 let off = if s == 31 { OFF_SP } else { s as i32 * 8 };
-                let v = self.b.ins().load(I64, trusted(), self.c, off);
+                let v = self.cld(I64, off);
                 self.cache[s] = Some(v);
                 v
             }
@@ -554,9 +608,15 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     fn reload(&mut self) {
         self.lazy = None;
         if self.ebb {
-            debug_assert!(self.dirty == 0);
+            debug_assert!(self.dirty == 0 && self.vdirty == 0);
             self.cache = [None; 32];
+            self.vcache = [None; 32];
             return;
+        }
+        for r in 0..32u8 {
+            let v = self.b.ins().load(I8X16, trusted(), self.c, OFF_V + 16 * r as i32);
+            self.vclean.insert(v, r);
+            self.b.def_var(self.vv[r as usize], v);
         }
         for s in 0..32u8 {
             let off = if s == 31 { OFF_SP } else { s as i32 * 8 };
@@ -570,7 +630,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         if !self.fl {
             return;
         }
-        let f = self.b.ins().load(I64, trusted(), self.c, OFF_NZCV);
+        let f = self.cld(I64, OFF_NZCV);
         let mut v = [f; 4];
         for k in 0..4 {
             let s = self.b.ins().ushr_imm(f, (3 - k) as i64);
@@ -599,7 +659,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             let v = self.b.ins().ishl_imm(v, (3 - k) as i64);
             acc = self.b.ins().bor(acc, v);
         }
-        self.b.ins().store(trusted(), acc, self.c, OFF_NZCV);
+        self.cst(acc, OFF_NZCV);
     }
     /// store the written registers whose value c does not already hold
     fn sync(&mut self) {
@@ -609,9 +669,19 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     let off = if s == 31 { OFF_SP } else { s as i32 * 8 };
                     self.b.ins().store(trusted(), self.cache[s as usize].unwrap(), self.c, off);
                 }
+                if self.vdirty & (1 << s) != 0 {
+                    self.b.ins().store(trusted(), self.vcache[s as usize].unwrap(), self.c, OFF_V + 16 * s as i32);
+                }
             }
             self.dirty = 0;
+            self.vdirty = 0;
             return;
+        }
+        for r in 0..32u8 {
+            let v = self.b.use_var(self.vv[r as usize]);
+            if self.vclean.get(&v) != Some(&r) {
+                self.b.ins().store(trusted(), v, self.c, OFF_V + 16 * r as i32);
+            }
         }
         for s in 0..32u8 {
             if self.wmask & (1 << s) == 0 {
@@ -642,6 +712,8 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         if self.ebb {
             self.dirty = 0;
             self.cache = [None; 32];
+            self.vdirty = 0;
+            self.vcache = [None; 32];
         }
     }
     fn switch_to(&mut self, blk: Block) {
@@ -704,10 +776,10 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         } else {
             let away = self.b.create_block();
             self.b.ins().brif(cond, away, &[], next, &[]);
-            let keep = self.cache;
+            let keep = (self.cache, self.vcache);
             self.b.switch_to_block(away);
             self.jump_to(t, pc);
-            self.cache = keep;
+            (self.cache, self.vcache) = keep;
         }
         // the fall-through block has this one as its only predecessor: what is cached stays valid
         self.b.switch_to_block(next);
@@ -717,9 +789,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     fn eh_check(&mut self, pc: u64) {
         let s = self.lf.p.eh.site(pc);
         let key = s.key.wrapping_sub(self.lf.m.base);
-        let exc = self.b.ins().load(I64, trusted(), self.c, -8);
+        let exc = self.cld(I64, -8);
         let next = self.b.create_block();
-        let keep = self.cache;
+        let keep = (self.cache, self.vcache);
         match s.pad {
             Some(lp) if self.lf.p.unit_of.get(&lp) == Some(&self.u.id) => {
                 let cold = self.b.create_block();
@@ -758,7 +830,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             }
         }
         self.b.switch_to_block(next);
-        self.cache = keep;
+        (self.cache, self.vcache) = keep;
         self.terminated = false;
         self.lazy = None;
     }
@@ -782,7 +854,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     fn import_call(&mut self, i: usize) {
         if self.lf.m.imports[i].name == "__Unwind_Resume" {
             let x0 = self.x(0);
-            self.b.ins().store(trusted(), x0, self.c, -8);
+            self.cst(x0, -8);
             return;
         }
         self.lf.used_imports.insert(i);
@@ -1067,33 +1139,108 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             }
         }
     }
+    fn cast(&mut self, t: Type, v: Value) -> Value {
+        if self.b.func.dfg.value_type(v) == t {
+            return v;
+        }
+        self.b.ins().bitcast(t, MemFlagsData::new().with_endianness(ir::Endianness::Little), v)
+    }
+    fn vfull(&mut self, r: u8) -> Value {
+        if !self.ebb {
+            return self.b.use_var(self.vv[r as usize]);
+        }
+        if let Some(v) = self.vcache[r as usize] {
+            return v;
+        }
+        let v = self.b.ins().load(I8X16, trusted(), self.c, OFF_V + 16 * r as i32);
+        self.vcache[r as usize] = Some(v);
+        v
+    }
+    fn vput(&mut self, r: u8, v: Value) {
+        let v = self.cast(I8X16, v);
+        if !self.ebb {
+            self.b.def_var(self.vv[r as usize], v);
+            return;
+        }
+        self.vcache[r as usize] = Some(v);
+        self.vdirty |= 1 << r;
+    }
+    /// a load from cpu_t at `off`: a vector register's bytes come from its cached value
+    fn cld(&mut self, t: Type, off: i32) -> Value {
+        if self.vmem || !(OFF_V..OFF_V + 512).contains(&off) {
+            return self.b.ins().load(t, trusted(), self.c, off);
+        }
+        let (r, sub) = (((off - OFF_V) / 16) as u8, (off - OFF_V) % 16);
+        let f = self.vfull(r);
+        if t == I128 {
+            let d = self.cast(I64X2, f);
+            let lo = self.b.ins().extractlane(d, 0);
+            let hi = self.b.ins().extractlane(d, 1);
+            return self.b.ins().iconcat(lo, hi);
+        }
+        if t.bits() == 128 {
+            return self.cast(t, f);
+        }
+        let lv = t.by(128 / t.bits()).unwrap();
+        let bytes = t.bytes() as i32;
+        assert!(sub % bytes == 0);
+        let v = self.cast(lv, f);
+        self.b.ins().extractlane(v, (sub / bytes) as u8)
+    }
+    /// a store into cpu_t at `off` (vector registers: into the cached value)
+    fn cst(&mut self, v: Value, off: i32) {
+        if self.vmem || !(OFF_V..OFF_V + 512).contains(&off) {
+            self.b.ins().store(trusted(), v, self.c, off);
+            return;
+        }
+        let (r, sub) = (((off - OFF_V) / 16) as u8, (off - OFF_V) % 16);
+        let t = self.b.func.dfg.value_type(v);
+        if t == I128 {
+            let (lo, hi) = self.b.ins().isplit(v);
+            let z = self.b.ins().iconst(I64, 0);
+            let d = self.b.ins().splat(I64X2, z);
+            let d = self.b.ins().insertlane(d, lo, 0);
+            let d = self.b.ins().insertlane(d, hi, 1);
+            self.vput(r, d);
+            return;
+        }
+        if t.bits() == 128 {
+            self.vput(r, v);
+            return;
+        }
+        let lv = t.by(128 / t.bits()).unwrap();
+        let bytes = t.bytes() as i32;
+        assert!(sub % bytes == 0);
+        let f = self.vfull(r);
+        let f = self.cast(lv, f);
+        let f = self.b.ins().insertlane(f, v, (sub / bytes) as u8);
+        self.vput(r, f);
+    }
     fn vaddr(&self, r: u8) -> i32 {
         OFF_V + 16 * r as i32
     }
     /// c->v[r] = zero-extended value (i8..i64 or i128 or f32/f64)
     fn vset(&mut self, r: u8, v: Value) {
         let t = self.b.func.dfg.value_type(v);
-        let o = self.vaddr(r);
         if t == I128 {
-            self.b.ins().store(trusted(), v, self.c, o);
+            let o = self.vaddr(r);
+            self.cst(v, o);
             return;
         }
-        let z = self.iconst(I64, 0);
-        self.b.ins().store(trusted(), z, self.c, o + 8);
-        if t.bits() < 64 {
-            if t.is_float() {
-                self.b.ins().store(trusted(), z, self.c, o);
-            } else {
-                let v = self.b.ins().uextend(I64, v);
-                self.b.ins().store(trusted(), v, self.c, o);
-                return;
+        let full = match t {
+            F32 => self.b.ins().scalar_to_vector(F32X4, v),
+            F64 => self.b.ins().scalar_to_vector(F64X2, v),
+            I64 => self.b.ins().scalar_to_vector(I64X2, v),
+            _ => {
+                let w = self.b.ins().uextend(I64, v);
+                self.b.ins().scalar_to_vector(I64X2, w)
             }
-        }
-        self.b.ins().store(trusted(), v, self.c, o);
+        };
+        self.vput(r, full);
     }
     fn vget(&mut self, r: u8, t: Type) -> Value {
         let o = self.vaddr(r);
-        self.b.ins().load(t, trusted(), self.c, o)
+        self.cld(t, o)
     }
     fn ftype(&self, ftype: u8) -> R<Type> {
         // as the C backend's fpacc(): single for 0, the double lane otherwise (half forms that matter are special-cased)
@@ -1119,12 +1266,12 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     fn lane(&mut self, r: u8, size: u8, i: u32) -> Value {
         let t = [I8, I16, I32, I64][size as usize];
         let o = self.lane_off(r, size, i);
-        self.b.ins().load(t, trusted(), self.c, o)
+        self.cld(t, o)
     }
     fn flane(&mut self, r: u8, sz: u8, i: u32) -> Value {
         let t = if sz == 0 { F32 } else { F64 };
         let o = self.vaddr(r) + (i as i32) * (if sz == 0 { 4 } else { 8 });
-        self.b.ins().load(t, trusted(), self.c, o)
+        self.cld(t, o)
     }
     /// write lanes computed beforehand to c->v[rd], the rest of the register zero
     fn put_lanes(&mut self, rd: u8, vals: &[Value]) {
@@ -1141,14 +1288,14 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let o = self.vaddr(rd);
         let lo = self.b.ins().stack_load(I64, I64, ss, 0);
         let hi = self.b.ins().stack_load(I64, I64, ss, 8);
-        self.b.ins().store(trusted(), lo, self.c, o);
-        self.b.ins().store(trusted(), hi, self.c, o + 8);
+        self.cst(lo, o);
+        self.cst(hi, o + 8);
     }
     fn hi0(&mut self, q: bool, rd: u8) {
         if !q {
             let z = self.iconst(I64, 0);
             let o = self.vaddr(rd);
-            self.b.ins().store(trusted(), z, self.c, o + 8);
+            self.cst(z, o + 8);
         }
     }
     fn vty(size: u8) -> Type {
@@ -1320,8 +1467,8 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         if simd {
             let vt = Self::vty(size);
             let (oa, ob) = (self.vaddr(rn), self.vaddr(rm));
-            let a = self.b.ins().load(vt, trusted(), self.c, oa);
-            let b = self.b.ins().load(vt, trusted(), self.c, ob);
+            let a = self.cld(vt, oa);
+            let b = self.cld(vt, ob);
             let r = match op {
                 IOp::Add => self.b.ins().iadd(a, b),
                 IOp::Sub => self.b.ins().isub(a, b),
@@ -1335,7 +1482,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 IOp::Mla | IOp::Mls => {
                     let p = self.b.ins().imul(a, b);
                     let od = self.vaddr(rd);
-                    let d = self.b.ins().load(vt, trusted(), self.c, od);
+                    let d = self.cld(vt, od);
                     if op == IOp::Mla {
                         self.b.ins().iadd(d, p)
                     } else {
@@ -1345,7 +1492,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 _ => self.b.ins().umin(a, b),
             };
             let od = self.vaddr(rd);
-            self.b.ins().store(trusted(), r, self.c, od);
+            self.cst(r, od);
             self.hi0(q, rd);
             return Ok(());
         }
@@ -1475,7 +1622,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
         let o = self.vaddr(rd);
         for k in [0, 8] {
-            let v = if keep { self.b.ins().load(I64, trusted(), self.c, o + k) } else { self.iconst(I64, 0) };
+            let v = if keep { self.cld(I64, o + k) } else { self.iconst(I64, 0) };
             self.b.ins().stack_store(I64, v, ss, k);
         }
         let mut off = start;
@@ -1486,8 +1633,8 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         }
         let lo = self.b.ins().stack_load(I64, I64, ss, 0);
         let hi = self.b.ins().stack_load(I64, I64, ss, 8);
-        self.b.ins().store(trusted(), lo, self.c, o);
-        self.b.ins().store(trusted(), hi, self.c, o + 8);
+        self.cst(lo, o);
+        self.cst(hi, o + 8);
     }
     fn ext(&mut self, v: Value, t: Type, signed: bool) -> Value {
         if self.b.func.dfg.value_type(v) == t {
@@ -1526,13 +1673,13 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             VShr { signed, rnd: false, acc, size, q, sh, rd, rn } if (sh as u32) < (8u32 << size) => {
                 let vt = Self::vty(size);
                 let (on, od) = (self.vaddr(rn), self.vaddr(rd));
-                let a = self.b.ins().load(vt, trusted(), self.c, on);
+                let a = self.cld(vt, on);
                 let mut r = if signed { self.b.ins().sshr_imm(a, sh as i64) } else { self.b.ins().ushr_imm(a, sh as i64) };
                 if acc {
-                    let d = self.b.ins().load(vt, trusted(), self.c, od);
+                    let d = self.cld(vt, od);
                     r = self.b.ins().iadd(d, r);
                 }
-                self.b.ins().store(trusted(), r, self.c, od);
+                self.cst(r, od);
                 self.hi0(q, rd);
             }
             VShr { signed, rnd, acc, size, q, sh, rd, rn } => {
@@ -1566,9 +1713,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             VShl { size, q, imm, rd, rn } if (imm as u32) < (8u32 << size) => {
                 let vt = Self::vty(size);
                 let (on, od) = (self.vaddr(rn), self.vaddr(rd));
-                let a = self.b.ins().load(vt, trusted(), self.c, on);
+                let a = self.cld(vt, on);
                 let r = self.b.ins().ishl_imm(a, imm as i64);
-                self.b.ins().store(trusted(), r, self.c, od);
+                self.cst(r, od);
                 self.hi0(q, rd);
             }
             VShl { size, q, imm, rd, rn } => {
@@ -1763,12 +1910,12 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 for (k, on) in [(0, true), (8, q)] {
                     if !on {
                         let z = self.iconst(I64, 0);
-                        self.b.ins().store(trusted(), z, self.c, o + k);
+                        self.cst(z, o + k);
                         continue;
                     }
-                    let d = self.b.ins().load(I64, trusted(), self.c, o + k);
+                    let d = self.cld(I64, o + k);
                     let r = if bic { self.b.ins().band_imm(d, !imm as i64) } else { self.b.ins().bor_imm(d, imm as i64) };
-                    self.b.ins().store(trusted(), r, self.c, o + k);
+                    self.cst(r, o + k);
                 }
             }
             LdMul { store, selem, rpt, size, q, rt, rn, wb } => {
@@ -1822,7 +1969,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 for k in 0..len as u32 {
                     let o = self.vaddr(((rn as u32 + k) % 32) as u8);
                     for h in [0, 8] {
-                        let v = self.b.ins().load(I64, trusted(), self.c, o + h);
+                        let v = self.cld(I64, o + h);
                         self.b.ins().stack_store(I64, v, ss, (16 * k) as i32 + h);
                     }
                 }
@@ -1965,6 +2112,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             return Err("probe".into());
         }
         self.lf.live = self.lf.live_addrs(self.u);
+        for s in 0..32 {
+            self.vv[s] = self.b.declare_var(I8X16);
+        }
         for s in 0..32 {
             self.x[s] = self.b.declare_var(I64);
         }
@@ -2363,17 +2513,17 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             Ldex { size, rt, rt2, rn, pair } => {
                 let a = self.x(rn);
                 let f = guest();
-                self.b.ins().store(trusted(), a, self.c, OFF_EXCL_ADDR);
+                self.cst(a, OFF_EXCL_ADDR);
                 if pair && size == 3 {
                     let v = self.b.ins().atomic_load(I128, f, a);
                     let (lo, hi) = self.b.ins().isplit(v);
-                    self.b.ins().store(trusted(), lo, self.c, OFF_EXCL_VAL);
-                    self.b.ins().store(trusted(), hi, self.c, OFF_EXCL_VAL2);
+                    self.cst(lo, OFF_EXCL_VAL);
+                    self.cst(hi, OFF_EXCL_VAL2);
                     self.setx(rt, lo);
                     self.setx(rt2, hi);
                 } else if pair {
                     let v = self.b.ins().atomic_load(I64, f, a);
-                    self.b.ins().store(trusted(), v, self.c, OFF_EXCL_VAL);
+                    self.cst(v, OFF_EXCL_VAL);
                     let lo = self.b.ins().ireduce(I32, v);
                     self.setw(rt, lo);
                     let hi = self.b.ins().ushr_imm(v, 32);
@@ -2382,32 +2532,32 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     let t = [I8, I16, I32, I64][size as usize];
                     let v = self.b.ins().atomic_load(t, f, a);
                     let v = if t == I64 { v } else { self.b.ins().uextend(I64, v) };
-                    self.b.ins().store(trusted(), v, self.c, OFF_EXCL_VAL);
+                    self.cst(v, OFF_EXCL_VAL);
                     self.setx(rt, v);
                 }
             }
             Stex { size, rs, rt, rt2, rn, pair } => {
                 let a = self.x(rn);
-                let ea = self.b.ins().load(I64, trusted(), self.c, OFF_EXCL_ADDR);
+                let ea = self.cld(I64, OFF_EXCL_ADDR);
                 let same = self.b.ins().icmp(IntCC::Equal, ea, a);
                 let try_ = self.b.create_block();
                 let join = self.b.create_block();
                 self.b.append_block_param(join, I8);
                 let zero = self.iconst(I8, 0);
-                let keep = self.cache;
+                let keep = (self.cache, self.vcache);
                 self.b.ins().brif(same, try_, &[], join, &[zero.into()]);
                 self.b.switch_to_block(try_);
                 let f = guest();
                 let ok = if pair && size == 3 {
-                    let lo = self.b.ins().load(I64, trusted(), self.c, OFF_EXCL_VAL);
-                    let hi = self.b.ins().load(I64, trusted(), self.c, OFF_EXCL_VAL2);
+                    let lo = self.cld(I64, OFF_EXCL_VAL);
+                    let hi = self.cld(I64, OFF_EXCL_VAL2);
                     let exp = self.b.ins().iconcat(lo, hi);
                     let (nl, nh) = (self.x(rt), self.x(rt2));
                     let nv = self.b.ins().iconcat(nl, nh);
                     let old = self.b.ins().atomic_cas(f, a, exp, nv);
                     self.b.ins().icmp(IntCC::Equal, old, exp)
                 } else if pair {
-                    let exp = self.b.ins().load(I64, trusted(), self.c, OFF_EXCL_VAL);
+                    let exp = self.cld(I64, OFF_EXCL_VAL);
                     let (lo, hi) = (self.w(rt), self.w(rt2));
                     let lo = self.b.ins().uextend(I64, lo);
                     let hi = self.b.ins().uextend(I64, hi);
@@ -2417,7 +2567,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     self.b.ins().icmp(IntCC::Equal, old, exp)
                 } else {
                     let t = [I8, I16, I32, I64][size as usize];
-                    let exp = self.b.ins().load(t, trusted(), self.c, OFF_EXCL_VAL);
+                    let exp = self.cld(t, OFF_EXCL_VAL);
                     let nv = self.x(rt);
                     let nv = if t == I64 { nv } else { self.b.ins().ireduce(t, nv) };
                     let old = self.b.ins().atomic_cas(f, a, exp, nv);
@@ -2426,10 +2576,10 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 self.b.ins().jump(join, &[ok.into()]);
                 self.b.switch_to_block(join);
                 // what try_ loaded does not dominate the join
-                self.cache = keep;
+                (self.cache, self.vcache) = keep;
                 let ok = self.b.block_params(join)[0];
                 let m1 = self.iconst(I64, -1);
-                self.b.ins().store(trusted(), m1, self.c, OFF_EXCL_ADDR);
+                self.cst(m1, OFF_EXCL_ADDR);
                 let nok = self.not(ok);
                 let nok = self.b.ins().uextend(I32, nok);
                 self.setw(rs, nok);
@@ -2514,8 +2664,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     Some(b) => {
                         self.sync();
                         self.fsave();
-                        self.call_bridge_named(&b);
-                        self.ret();
+                        self.tail_named(&b);
                     }
                     None => self.jump_to(t, pc),
                 }
@@ -2560,8 +2709,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     Some(Resolved::Import(i)) => {
                         self.sync();
                         self.fsave();
-                        self.import_call(i);
-                        self.ret();
+                        self.tail_bridge(i);
                     }
                     Some(Resolved::Table(ts)) => {
                         let x = self.x(rn);
@@ -2582,15 +2730,13 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                         self.sync();
                         self.fsave();
                         let x = self.x(rn);
-                        self.rt("aot_icall", &[self.c, x]);
-                        self.ret();
+                        self.tail_rt("aot_icall", &[self.c, x]);
                     }
                     None => {
                         let x = self.x(rn);
                         self.sync();
                         self.fsave();
-                        self.rt("aot_icall", &[self.c, x]);
-                        self.ret();
+                        self.tail_rt("aot_icall", &[self.c, x]);
                     }
                 }
                 self.dead();
@@ -2640,7 +2786,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 BarKind::Isb => {}
                 BarKind::Clrex => {
                     let m1 = self.iconst(I64, -1);
-                    self.b.ins().store(trusted(), m1, self.c, OFF_EXCL_ADDR);
+                    self.cst(m1, OFF_EXCL_ADDR);
                 }
             },
             Mrs { rt, id } => self.mrs(pc, word, rt, id)?,
@@ -2723,9 +2869,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             Movi { q, rd, imm } => {
                 let o = self.vaddr(rd);
                 let v = self.iconst(I64, imm as i64);
-                self.b.ins().store(trusted(), v, self.c, o);
+                self.cst(v, o);
                 let hi = if q { v } else { self.iconst(I64, 0) };
-                self.b.ins().store(trusted(), hi, self.c, o + 8);
+                self.cst(hi, o + 8);
             }
             FmovI { ftype, rd, imm } => {
                 let v = match ftype {
@@ -2751,7 +2897,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     self.setx(rd, v)
                 } else if top {
                     let o = self.vaddr(rn);
-                    let v = self.b.ins().load(I64, trusted(), self.c, o + 8);
+                    let v = self.cld(I64, o + 8);
                     self.setx(rd, v)
                 } else if ftype == 0 || !sf {
                     let v = self.vget(rn, I32);
@@ -2769,7 +2915,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 } else if top {
                     let v = self.x(rn);
                     let o = self.vaddr(rd);
-                    self.b.ins().store(trusted(), v, self.c, o + 8);
+                    self.cst(v, o + 8);
                 } else if ftype == 0 || !sf {
                     let v = self.w(rn);
                     self.vset(rd, v)
@@ -2953,8 +3099,8 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             }
             VLog { op, q, rd, rn, rm } => {
                 let (on, om, od) = (self.vaddr(rn), self.vaddr(rm), self.vaddr(rd));
-                let n = self.b.ins().load(I64X2, trusted(), self.c, on);
-                let m = self.b.ins().load(I64X2, trusted(), self.c, om);
+                let n = self.cld(I64X2, on);
+                let m = self.cld(I64X2, om);
                 let r = match op {
                     0 => self.b.ins().band(n, m),
                     1 => self.b.ins().band_not(n, m),
@@ -2965,7 +3111,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     }
                     4 => self.b.ins().bxor(n, m),
                     _ => {
-                        let d = self.b.ins().load(I64X2, trusted(), self.c, od);
+                        let d = self.cld(I64X2, od);
                         match op {
                             5 => self.b.ins().bitselect(d, n, m),
                             6 => self.b.ins().bitselect(m, n, d),
@@ -2973,16 +3119,16 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                         }
                     }
                 };
-                self.b.ins().store(trusted(), r, self.c, od);
+                self.cst(r, od);
                 self.hi0(q, rd);
             }
             VArith { sub, size, q, rd, rn, rm } => {
                 let vt = Self::vty(size);
                 let (on, om, od) = (self.vaddr(rn), self.vaddr(rm), self.vaddr(rd));
-                let n = self.b.ins().load(vt, trusted(), self.c, on);
-                let m = self.b.ins().load(vt, trusted(), self.c, om);
+                let n = self.cld(vt, on);
+                let m = self.cld(vt, om);
                 let r = if sub { self.b.ins().isub(n, m) } else { self.b.ins().iadd(n, m) };
-                self.b.ins().store(trusted(), r, self.c, od);
+                self.cst(r, od);
                 self.hi0(q, rd);
             }
             VDupG { q, size, rd, rn } => {
@@ -2991,14 +3137,14 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 let x = if t == I64 { x } else { self.b.ins().ireduce(t, x) };
                 let v = self.b.ins().splat(Self::vty(size), x);
                 let od = self.vaddr(rd);
-                self.b.ins().store(trusted(), v, self.c, od);
+                self.cst(v, od);
                 self.hi0(q, rd);
             }
             VDupE { q, size, idx, rd, rn } => {
                 let e = self.lane(rn, size, idx as u32);
                 let v = self.b.ins().splat(Self::vty(size), e);
                 let od = self.vaddr(rd);
-                self.b.ins().store(trusted(), v, self.c, od);
+                self.cst(v, od);
                 self.hi0(q, rd);
             }
             DupS { size, idx, rd, rn } => {
@@ -3008,14 +3154,14 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             InsE { size, di, si, rd, rn } => {
                 let e = self.lane(rn, size, si as u32);
                 let o = self.lane_off(rd, size, di as u32);
-                self.b.ins().store(trusted(), e, self.c, o);
+                self.cst(e, o);
             }
             InsG { size, idx, rd, rn } => {
                 let t = [I8, I16, I32, I64][size as usize];
                 let x = self.x(rn);
                 let x = if t == I64 { x } else { self.b.ins().ireduce(t, x) };
                 let o = self.lane_off(rd, size, idx as u32);
-                self.b.ins().store(trusted(), x, self.c, o);
+                self.cst(x, o);
             }
             Umov { sf, size, idx, rd, rn, signed } => {
                 let e = self.lane(rn, size, idx as u32);
@@ -3068,11 +3214,11 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     let o = self.lane_off(((rt as u32 + k) % 32) as u8, size, idx as u32);
                     let ga: i32 = (k << size) as i32;
                     if store {
-                        let e = self.b.ins().load(t, trusted(), self.c, o);
+                        let e = self.cld(t, o);
                         self.b.ins().store(guest(), e, a, ga);
                     } else {
                         let e = self.b.ins().load(t, guest(), a, ga);
-                        self.b.ins().store(trusted(), e, self.c, o);
+                        self.cst(e, o);
                     }
                 }
                 match wb {
@@ -3165,9 +3311,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     fn mrs(&mut self, pc: u64, word: u32, rt: u8, id: u16) -> R<()> {
         let v = match Self::sysreg(id) {
             (3, 3, 13, 0, 3) => self.rt("aot_tsd_base", &[]).unwrap(),
-            (3, 3, 13, 0, 2) => self.b.ins().load(I64, trusted(), self.c, OFF_TPIDR),
-            (3, 3, 4, 4, 0) => self.b.ins().load(I64, trusted(), self.c, OFF_FPCR),
-            (3, 3, 4, 4, 1) => self.b.ins().load(I64, trusted(), self.c, OFF_FPSR),
+            (3, 3, 13, 0, 2) => self.cld(I64, OFF_TPIDR),
+            (3, 3, 4, 4, 0) => self.cld(I64, OFF_FPCR),
+            (3, 3, 4, 4, 1) => self.cld(I64, OFF_FPSR),
             (3, 3, 4, 2, 0) => {
                 let mut acc = self.iconst(I64, 0);
                 for k in 0..4 {
@@ -3195,13 +3341,13 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let v = self.x(rt);
         match Self::sysreg(id) {
             (3, 3, 13, 0, 2) => {
-                self.b.ins().store(trusted(), v, self.c, OFF_TPIDR);
+                self.cst(v, OFF_TPIDR);
             }
             (3, 3, 4, 4, 0) => {
-                self.b.ins().store(trusted(), v, self.c, OFF_FPCR);
+                self.cst(v, OFF_FPCR);
             }
             (3, 3, 4, 4, 1) => {
-                self.b.ins().store(trusted(), v, self.c, OFF_FPSR);
+                self.cst(v, OFF_FPSR);
             }
             (3, 3, 4, 2, 0) => {
                 let mut f = [v; 4];

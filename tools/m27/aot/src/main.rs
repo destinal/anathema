@@ -719,7 +719,10 @@ fn real_main() -> Result<(), String> {
     // text above (which stays written, for comparison). M27AOT_CL_CGLUE=1 keeps clang for the glue.
     #[cfg(feature = "cranelift")]
     if backend == "cranelift" && c_units.is_empty() && std::env::var_os("M27AOT_CL_CGLUE").is_none() {
+        // M27AOT_CL_GLUE=N: only these parts here (1 entries, 2 tables, 4 bridges), the rest from the C glue
+        let parts: u8 = std::env::var("M27AOT_CL_GLUE").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
         let mut g = glue::In {
+            parts,
             base: m.base,
             entries: starts
                 .iter()
@@ -746,14 +749,18 @@ fn real_main() -> Result<(), String> {
             regarg: vec![],
             icsig: bridge::icsig_entries(),
         };
-        let bo = clif::bridges(&imps, &hinted, &all_names, &mut g)?;
+        let bo = if parts & 4 != 0 { Some(clif::bridges(&imps, &hinted, &all_names, &mut g)?) } else { None };
         let go = glue::emit(&g)?;
-        for (f, b) in [("bridges.o", &bo), ("glue.o", &go)] {
+        for (f, b) in [("bridges.o", bo.as_ref()), ("glue.o", Some(&go))] {
+            let Some(b) = b else { continue };
             let f = work.join(f);
             std::fs::write(&f, b).map_err(|e| e.to_string())?;
             extra_objs.push(f);
         }
-        files.clear();
+        files.retain(|f| {
+            let n = f.file_name().unwrap().to_string_lossy();
+            (n == "entries.s" && parts & 1 == 0) || (n == "ftab.c" && parts & 2 == 0) || ((n == "vbridges.c" || n == "bridges.s") && parts & 4 == 0)
+        });
         eprintln!("m27aot: glue made without a C compiler ({} bridges, {} generic)", imps.len() + hinted.len() - g.generic.len(), g.generic.len());
     }
     if let (Some(e), false) = (&cc_missing, files.is_empty()) {

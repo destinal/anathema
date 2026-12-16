@@ -47,6 +47,8 @@ pub struct Entry {
 }
 
 pub struct In<'a> {
+    /// which parts this object makes (1 entries, 2 tables, 4 bridges); the others come from the C glue
+    pub parts: u8,
     pub base: u64,
     pub entries: Vec<Entry>,
     /// entries without room for a jump (their stub stands in for them)
@@ -129,8 +131,11 @@ impl W {
     }
     fn reloc(&mut self, sec: SectionId, off: u64, target: &str, r_type: u8, pcrel: bool, len: u8) {
         let symbol = self.sym(target);
+        // the object crate takes ELF-style addends (S + A - P) and stores A + 4 as Mach-O's implicit one for a 32-bit
+        // pc-relative field: -4 leaves the field 0, which is what the assembler writes for these
+        let addend = if pcrel { -4 } else { 0 };
         self.o
-            .add_relocation(sec, Relocation { offset: off, symbol, addend: 0, flags: RelocationFlags::MachO { r_type: object::macho::RelocationType(r_type), r_pcrel: pcrel, r_length: len } })
+            .add_relocation(sec, Relocation { offset: off, symbol, addend, flags: RelocationFlags::MachO { r_type: object::macho::RelocationType(r_type), r_pcrel: pcrel, r_length: len } })
             .unwrap();
     }
 }
@@ -172,9 +177,10 @@ pub fn emit(g: &In) -> Result<Vec<u8>, String> {
     // ---- __text: entry stubs between aot_stubs_lo and aot_stubs_hi, then the asm bridges
     let mut t: Vec<u8> = vec![];
     let mut trel: Vec<(u64, String, u8)> = vec![];
-    let mut tsyms: Vec<(String, u64)> = vec![("_aot_stubs_lo".into(), 0)];
+    let (pe, pt, pb) = (g.parts & 1 != 0, g.parts & 2 != 0, g.parts & 4 != 0);
+    let mut tsyms: Vec<(String, u64)> = if pe { vec![("_aot_stubs_lo".into(), 0)] } else { vec![] };
     let mut stub_off: HashMap<u64, u64> = HashMap::new();
-    for e in &g.entries {
+    for e in g.entries.iter().filter(|_| pe) {
         align(&mut t, 8, 0x90);
         stub_off.insert(e.start, t.len() as u64);
         tsyms.push((format!("_E_{:x}", e.start), t.len() as u64));
@@ -199,7 +205,7 @@ pub fn emit(g: &In) -> Result<Vec<u8>, String> {
     let mut d: Vec<u8> = vec![];
     let mut drel: Vec<(u64, String)> = vec![];
     let mut dsyms: Vec<(String, u64)> = vec![];
-    for e in g.entries.iter().filter(|e| e.typed.is_some()) {
+    for e in g.entries.iter().filter(|e| pe && e.typed.is_some()) {
         align(&mut d, 8, 0);
         let te = format!("_TE_{:x}", e.start);
         dsyms.push((te.clone(), d.len() as u64));
@@ -220,8 +226,11 @@ pub fn emit(g: &In) -> Result<Vec<u8>, String> {
         trel.push((t.len() as u64, "_aot_enter_typed".into(), R_BRANCH));
         t.extend_from_slice(&[0; 4]);
     }
-    tsyms.push(("_aot_stubs_hi".into(), t.len() as u64));
+    if pe {
+        tsyms.push(("_aot_stubs_hi".into(), t.len() as u64));
+    }
     // register-argument stand-ins: never run, only their addresses count
+    let regarg_names: std::collections::HashSet<&str> = g.regarg.iter().map(|r| r.0.as_str()).collect();
     for (name, _) in &g.regarg {
         align(&mut t, 16, 0x90);
         tsyms.push((name.clone(), t.len() as u64));
@@ -242,6 +251,7 @@ pub fn emit(g: &In) -> Result<Vec<u8>, String> {
     // ---- __TEXT,__const: the entries without room (image offset, stub - aot_stubs_lo), aot_name
     let mut c: Vec<u8> = vec![];
     let mut csyms: Vec<(String, u64)> = vec![];
+    if pe {
     csyms.push(("_aot_noroom".into(), 0));
     for s in &g.noroom {
         let typed = g.entries.iter().any(|e| e.start == *s && e.typed.is_some());
@@ -252,6 +262,7 @@ pub fn emit(g: &In) -> Result<Vec<u8>, String> {
     c.extend_from_slice(&[0; 8]);
     csyms.push(("_aot_nnoroom".into(), c.len() as u64));
     c.extend_from_slice(&(g.noroom.len() as u32).to_le_bytes());
+    }
     align(&mut c, 8, 0);
     let mut put_u64 = |c: &mut Vec<u8>, csyms: &mut Vec<(String, u64)>, n: &str, v: &[u64]| {
         align(c, 8, 0);
@@ -260,6 +271,7 @@ pub fn emit(g: &In) -> Result<Vec<u8>, String> {
             c.extend_from_slice(&x.to_le_bytes());
         }
     };
+    if pt {
     put_u64(&mut c, &mut csyms, "_aot_nftab", &[g.entries.len() as u64]);
     put_u64(&mut c, &mut csyms, "_aot_code_lo", &[g.code_lo]);
     put_u64(&mut c, &mut csyms, "_aot_code_hi", &[g.code_hi]);
@@ -268,7 +280,9 @@ pub fn emit(g: &In) -> Result<Vec<u8>, String> {
     csyms.push(("_aot_name".into(), c.len() as u64));
     c.extend_from_slice(g.name.as_bytes());
     c.push(0);
+    }
     align(&mut c, 4, 0);
+    if pb {
     csyms.push(("_aot_nicsig".into(), c.len() as u64));
     c.extend_from_slice(&(g.icsig.len() as u32).to_le_bytes());
     // Swift packed-argument tables (u16 triples)
@@ -281,27 +295,32 @@ pub fn emit(g: &In) -> Result<Vec<u8>, String> {
             }
         }
     }
+    }
 
     // ---- __DATA,__const: the function table, the variadic selectors, icsig names, the import slots
     let mut dc: Vec<u8> = vec![];
     let mut dcrel: Vec<(u64, String)> = vec![];
-    let mut dcsyms: Vec<(String, u64)> = vec![("_aot_ftab".into(), 0)];
-    for e in &g.entries {
+    let mut dcsyms: Vec<(String, u64)> = if pt { vec![("_aot_ftab".into(), 0)] } else { vec![] };
+    for e in g.entries.iter().filter(|_| pt) {
         dc.extend_from_slice(&(e.start - g.base).to_le_bytes());
         dcrel.push((dc.len() as u64, format!("_U_{:x}", e.first)));
         dc.extend_from_slice(&[0; 8]);
         dc.extend_from_slice(&(e.word & 0xffff_ffff).to_le_bytes());
     }
     align(&mut dc, 8, 0);
-    dcsyms.push(("_aot_variadic_sel".into(), dc.len() as u64));
-    for (sel, n, f, k) in &g.variadic_sel {
+    if pt {
+        dcsyms.push(("_aot_variadic_sel".into(), dc.len() as u64));
+    }
+    for (sel, n, f, k) in g.variadic_sel.iter().filter(|_| pt) {
         let s = string(sel, &mut cs, &mut cstr_syms);
         dcrel.push((dc.len() as u64, s));
         dc.extend_from_slice(&[0; 8]);
         dc.extend_from_slice(&[*n, *f, *k, 0, 0, 0, 0, 0]);
     }
-    dcsyms.push(("_aot_icsig_names".into(), dc.len() as u64));
-    for (n, _) in &g.icsig {
+    if pb {
+        dcsyms.push(("_aot_icsig_names".into(), dc.len() as u64));
+    }
+    for (n, _) in g.icsig.iter().filter(|_| pb) {
         let s = string(n, &mut cs, &mut cstr_syms);
         dcrel.push((dc.len() as u64, s));
         dc.extend_from_slice(&[0; 8]);
@@ -341,8 +360,10 @@ pub fn emit(g: &In) -> Result<Vec<u8>, String> {
         d.extend_from_slice(&[0; 16]);
     }
     align(&mut d, 8, 0);
-    dsyms.push(("_aot_icsig_cc".into(), d.len() as u64));
-    for (_, e) in &g.icsig {
+    if pb {
+        dsyms.push(("_aot_icsig_cc".into(), d.len() as u64));
+    }
+    for (_, e) in g.icsig.iter().filter(|_| pb) {
         let s = string(e, &mut cs, &mut cstr_syms);
         drel.push((d.len() as u64, s));
         d.extend_from_slice(&[0; 16]);
@@ -362,7 +383,8 @@ pub fn emit(g: &In) -> Result<Vec<u8>, String> {
     }
     let hidden = SymbolScope::Linkage;
     for (n, off) in &tsyms {
-        w.def(n, text, toff + off, SymbolKind::Text, if n.starts_with("_E_") || n.starts_with("_T_") || n.starts_with("_B_") || n.starts_with("_aot_stubs") { SymbolScope::Dynamic } else { hidden });
+        let global = n.starts_with("_E_") || n.starts_with("_T_") || n.starts_with("_B_") || n.starts_with("_aot_stubs") || regarg_names.contains(n.as_str());
+        w.def(n, text, toff + off, SymbolKind::Text, if global { SymbolScope::Dynamic } else { hidden });
     }
     for (n, off) in &csyms {
         w.def(n, cnst, coff + off, SymbolKind::Data, hidden);
