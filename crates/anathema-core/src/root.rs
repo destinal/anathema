@@ -125,7 +125,9 @@ pub(crate) fn layers(inputs: &Path) -> Result<BTreeMap<String, Entry>> {
         let wanted = matches!(top, "System" | "usr" | "bin" | "sbin") || matches!(p, "etc" | "tmp" | "var" | ".file");
         (wanted && !skipped(p)).then(|| p.to_string())
     })?;
-    read_part(&rosetta, &mut out, |p| (!p.starts_with("System/Library/dyld/aot_shared_cache")).then(|| p.to_string()))?;
+    // x86Support holds the cryptex's stock x86 caches a second time (3.3 GB): the volume runs the patched ones in
+    // System/Library/dyld, and importcheck reads these from the inputs, not from the volume
+    read_part(&rosetta, &mut out, |p| (!p.starts_with("System/Library/dyld/aot_shared_cache") && p != "System/x86Support" && !p.starts_with("System/x86Support/")).then(|| p.to_string()))?;
     Ok(out)
 }
 

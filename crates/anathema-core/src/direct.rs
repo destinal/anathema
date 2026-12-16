@@ -374,6 +374,8 @@ mod tests {
             ("/System/Library/dyld/dyld_shared_cache_x86_64".into(), 'f', 0o755, 0, 0, b"stock cache".to_vec()),
             ("/System/Library/dyld/aot_shared_cache.0".into(), 'f', 0o755, 0, 0, b"aot".to_vec()),
             ("/System/Library/Rosetta".into(), 'f', 0o755, 0, 80, b"rosetta only".to_vec()),
+            ("/System/x86Support".into(), 'd', 0o755, 0, 0, vec![]),
+            ("/System/x86Support/stock cache".into(), 'f', 0o755, 0, 0, b"stock".to_vec()),
         ]
     }
 
@@ -566,6 +568,8 @@ mod tests {
         assert!(b.contains_key("/usr/share/ttk::button.ntcl") && b.contains_key("/usr/share/hash.") && b.contains_key("/usr/share/CON"));
         assert!(b.keys().any(|k| k.len() > 300));
         assert!(b.contains_key("/System/Library/Rosetta") && !b.contains_key("/System/Library/dyld/aot_shared_cache.0"));
+        // the stock caches' second copy stays out of the volume (both paths)
+        assert!(!b.keys().any(|k| k.starts_with("/System/x86Support")));
 
         // byte for byte, once the host tree's build-time stamps are the build's
         for (o, n) in old.inodes.iter_mut().zip(&new.inodes) {
