@@ -1108,6 +1108,21 @@ static csig_cache *icsig_for(u64 target, int *swift) {
     return k ? &aot_icsig_cc[k - 1] : NULL;
 }
 
+/* {offset from the image base, end} of this image's thread-local variable descriptors (__thread_vars) */
+extern const u64 aot_tlv_sect[2] __attribute__((visibility("hidden")));
+
+/* A call to a thread-local variable's getter: x0 is one of this image's descriptors and the target is the thunk dyld
+ * put in it (x86 tlv_get_addr). Darwin's convention for it keeps every register but x0, and callers rely on that:
+ * LLVM's machine outliner turns `ldr x9, [x0]; blr x9` into `bl fragment` with the fragment `ldr x9, [x0]; br x9`,
+ * which the lifter cannot tell from any other call through a pointer, and the caller reads x1 after it (KeyEcho).
+ * The generic x86 call would write rdx, rcx, r8 and r12 back into x1, x2, x3 and x21. Checked here, at run time, so
+ * every shape gets it: whichever register the outliner picks, a fragment shared by many callers, a tail call or a
+ * call. The inline `ldr x8, [desc]; blr x8` bound to __tlv_bootstrap goes to aot_tlv through its bridge. */
+static inline int tlv_call(cpu_t *c, u64 target) {
+    u64 d = c->x[0] - IMG(0);
+    return d >= aot_tlv_sect[0] && d < aot_tlv_sect[1] && target == *(const u64 *)c->x[0];
+}
+
 void aot_icall(cpu_t *c, u64 target) {
     u64 off = target - IMG(0);
     if (off >= aot_code_lo && off < aot_code_hi) {
@@ -1123,6 +1138,10 @@ void aot_icall(cpu_t *c, u64 target) {
     if (target == 0) {
         aot_err("m27aot[%s]: call through NULL, lr=arm+0x%llx\n", aot_name, (unsigned long long)(c->x[30] - IMG(0)));
         aot_die();
+    }
+    if (tlv_call(c, target)) {
+        aot_tlv(c);
+        return;
     }
     void (*fn)(cpu_t *, u32);
     u32 entry;
@@ -1148,7 +1167,7 @@ void aot_icall(cpu_t *c, u64 target) {
  * with a known C signature is marshalled by it instead (aot_call_csig does its own x8 handling). */
 void aot_icall_sret(cpu_t *c, u64 target) {
     u64 off = target - IMG(0);
-    if ((off >= aot_code_lo && off < aot_code_hi) || target == 0) {
+    if ((off >= aot_code_lo && off < aot_code_hi) || target == 0 || tlv_call(c, target)) {
         aot_icall(c, target);
         return;
     }
