@@ -36,7 +36,7 @@ written once.
 | Stage | What | State |
 |---|---|---|
 | 1 | QEMU + virglrenderer with Venus; proven with a Linux guest | **Done**, seen working |
-| 2 | virtio-gpu 3D in AnathemaFB, behind a user client | **Done**, seen working; clean-room review and a security fix in progress |
+| 2 | virtio-gpu 3D in AnathemaFB, behind a user client | **Done**, seen working; clean-room reviewed, host-visible mapping leak fixed |
 | 3 | Mesa's Venus Vulkan driver in macOS | **Done**, seen working |
 | 3b | Vulkan window surfaces (`VK_EXT_metal_surface`, `VK_MVK_macos_surface`, swapchain) | **Done**, seen working (one CPU copy per frame) |
 | 4a | Clean-room specification of a Metal-on-Vulkan layer | **Done** (kept outside the repo, see "Clean room") |
@@ -91,16 +91,21 @@ refused, clients killed while holding mappings and fences cleaned up.
 
 Device facts found on the way:
 
-- macOS mis-records a 4 GiB 64-bit BAR placed above 4 GiB (it shows up as "0x8, 4 bytes"), so
+- macOS mis-records a 4 GiB 64-bit BAR placed above 4 GiB (only its upper half shows up, as "0x8, 4 bytes"), so
   `getDeviceMemoryWithRegister` returns nothing; AnathemaFB reads that BAR from the device's registers. This is likely
   to matter for any device with a large 64-bit BAR, real GPUs included.
 - QEMU's 3D device refuses scanouts of guest-memory blobs; the framebuffer uses 2D resources there.
-- A fence on a ring with no Vulkan queue behind it never returns, and is kept after its context is destroyed; fences
-  are capped (64 per context, 192 in all) so a client cannot starve the display's queue.
+- A fence on a ring with no Vulkan queue behind it makes the host drop the whole context: every later fence of that
+  context never returns, even after the context is destroyed; fences are capped (64 per context, 192 in all) so a
+  client cannot starve the display's queue.
 
-**Security notes.** Any local user can open the 3D user client, as any user can open a render node on Linux. A known
-gap is being fixed: a task that `vm_remap`s a blob mapping keeps those pages after the blob is destroyed, and the
-host-visible offsets can be reused for another client's blob. No macOS security check is relaxed by this work.
+**Security notes.** Any local user can open the 3D user client, as any user can open a render node on Linux. Host
+blobs are device memory mapped into the client, and xnu cannot take those pages back from a task that `vm_remap`s
+them or makes a memory entry of them; before the fix such a task could read and write another client's blob once the
+offsets were reused. Now a blob's range of the host-visible region is reused only after the kernel has checked, as
+the mapping goes, that the task kept no reference to it (access removed for good, no shared map entry, the object's
+reference count exact); a range that fails is never reused. `anvgpu-remap-test` shows the leak before and none after.
+No macOS security check is relaxed by this work.
 
 ## Stage 3: Vulkan in macOS
 

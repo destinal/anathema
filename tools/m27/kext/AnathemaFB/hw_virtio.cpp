@@ -124,10 +124,11 @@ static bool mapCap(VGPU *g, uint8_t bar, uint32_t off, volatile uint8_t **out)
 	return true;
 }
 
-// A BAR's physical range. The PCI family records a 64-bit BAR above 4 GiB (the host-visible region: QEMU's hostmem,
-// 0x8_0000_0000 and 4 GiB under OVMF) with its upper halves as the address and size (seen: "0x8, 4 bytes" for 32 GiB,
-// 4 GiB), so getDeviceMemoryWithRegister has nothing for it. The firmware's assignment stands (the family does not
-// move it, QEMU's "info pci" shows the same address while macOS runs), so then the BAR registers are the truth and
+// A BAR's physical range. The PCI family has no range for a 64-bit BAR above 4 GiB (the host-visible region: 4 GiB at
+// 0x8_0000_0000 under OVMF, as QEMU's "info pci" shows): the device's "assigned-addresses" has no entry for its
+// register (0x20) but one for the register of its upper half (0x24, address 0x8, size 4), and IODeviceMemory has
+// nothing of it, so getDeviceMemoryWithRegister has nothing for it. The firmware's assignment stands (the family
+// does not move it: "info pci" shows the same address while macOS runs), so then the BAR registers are the truth and
 // the capability's own length bounds the use (the BAR is not sized again: that would mean writing to it).
 static bool barRange(VGPU *g, uint8_t bar, uint64_t *base, uint64_t *len)
 {
@@ -735,8 +736,8 @@ static bool setMode(FBHW *h, uint32_t idx, bool clear)
 			v->resW = m.srcW;
 			v->resH = m.srcH;
 		} else {
-			// the host cannot scan this blob out (QEMU's virgl device wants a dma-buf it cannot make from guest
-			// pages): from here on the output is a 2D resource over the same memory
+			// the device refuses to scan this blob out (seen: virtio-vga-gl answers ERR_UNSPEC where virtio-vga
+			// takes the same request): from here on the output is a 2D resource over the same memory
 			ReqResource r = {};
 			r.h = vgHdr(RES_UNREF); r.id = v->blobRes;
 			command(g, &r, sizeof r, sizeof(Hdr), OK_NODATA, "unref blob");

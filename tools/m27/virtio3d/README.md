@@ -45,17 +45,27 @@ its own blob handles and sync objects, all torn down when it closes or its task 
 
 Findings that shaped it:
 
-- macOS records the 64-bit region BAR above 4 GiB with its upper halves as address and size, so
-  `getDeviceMemoryWithRegister` has nothing for it; the BAR registers are read instead (the firmware's assignment
-  stands).
-- QEMU's virgl device refuses SET_SCANOUT_BLOB for guest blobs (it wants a dma-buf); the framebuffer then falls back
-  to 2D resources on that device. Plain `virtio-vga` keeps blob scanouts.
-- A fence on a ring no VkQueue is bound to never comes back, and nothing on the host frees it (not even destroying
-  the context). The fence limits keep a careless client from eating the queue; such chains are counted as stranded.
+- macOS has no range for the 64-bit region BAR above 4 GiB: "assigned-addresses" lacks its register (0x20) and has
+  a bogus entry for its upper half (0x24: address 0x8, size 4), so `getDeviceMemoryWithRegister` has nothing for it;
+  the BAR registers are read instead (the firmware's assignment stands, `info pci` shows the same address).
+- `virtio-vga-gl` answers SET_SCANOUT_BLOB for a guest blob with ERR_UNSPEC where plain `virtio-vga,blob=true` takes
+  it; the framebuffer then falls back to 2D resources on that device.
+- A fence on a ring no Venus queue is bound to makes the host's renderer drop the context ("invalid ring_idx",
+  "failed to dispatch context op"): that fence comes back after a stall, but every later fenced request of the
+  context stays on the queue, also after CTX_DESTROY (`anvgpu-ring-test`). The fence limits keep a careless client
+  from eating the queue; such chains are counted as stranded (`ANVGPU_PARAM_STRANDED`).
 
-**Security notes.** Any local user can open the user client (as any user can open a render node on Linux). A task
-that `vm_remap`s a blob mapping keeps those pages after the blob is destroyed, and the region's offsets are reused by
-later blobs: macOS gives a kext no hook for remapped device memory. Nothing is relaxed in macOS' own checks.
+**Security notes.** Any local user can open the user client (as any user can open a render node on Linux). Host
+blobs are device memory mapped into the client, and xnu cannot take device pages back from a task that made its own
+reference to them (`vm_remap`, a memory entry). So a blob's range of the host-visible region is reused only after the
+kernel has checked, as the client's mapping goes, that no such reference exists: the mapping loses all access for
+good, every map entry over it must still be the blob's object and never shared (xnu marks an entry shared when a
+remap or memory entry is made from it), and the object's reference count must be what the mapping alone explains.
+A range that fails is never reused (`ANVGPU_PARAM_QUARANTINED` counts it). `anvgpu-remap-test` tries remap, memory
+entries (also swapped in place), unmapping, fork inheritance and guest blobs against a second client's secret: before
+the fix a remapped page read and changed the other client's blob, after it none does, and ordinary use (16 GiB of
+blobs through the 4 GiB region, killed clients) loses nothing. Left open: a wiring (UPL) another driver keeps on a
+user range of device memory is invisible to the check. Nothing is relaxed in macOS' own checks.
 
 ## Userspace
 
@@ -86,6 +96,9 @@ Not offered yet: external memory and semaphores (dma-buf, sync files), HDR and 1
 ## Tests
 
     anvgpu-test              user client: capsets, context, blobs, fences, latency, hostile cases, killed clients
+    anvgpu-remap-test        a task keeping blob pages after the blob is gone must never see another client's blob
+    anvgpu-ring-test [r ms]  a fence on ring r (default 5, no queue behind it) and then one on ring 0, waited for
+                             (these two are not in the tarball: build them as each file's header says)
     vulkaninfo --summary     "Virtio-GPU Venus (<host GPU>)"
     vktest compute           SAXPY checked on the CPU, FMA throughput
     vktest render out.ppm    offscreen render: fnv64 196310e4a2128b5c on NVIDIA (same as the host), frame rates

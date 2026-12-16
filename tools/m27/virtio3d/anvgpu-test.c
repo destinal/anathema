@@ -137,7 +137,8 @@ int main(int argc, char **argv)
 	CHECK(bigok, "eight 64 MiB host blobs made, mapped, touched and destroyed");
 
 	// fences: empty command streams on ring 0, Venus' CPU timeline (a ring above 0 needs a VkQueue bound to it on the
-	// host, which only a Venus command stream makes; a fence on an unbound ring never comes back)
+	// host, which only a Venus command stream makes; a fence on an unbound ring makes the host drop the context:
+	// anvgpu-ring-test)
 	uint32_t s0 = 0, s1 = 0;
 	CHECK(anvgpu_sync_create(c, 0, &s0) == 0 && anvgpu_sync_create(c, 5, &s1) == 0, "sync objects %u, %u", s0, s1);
 	uint64_t v[2];
