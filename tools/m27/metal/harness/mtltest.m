@@ -51,6 +51,15 @@ static int runCase(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, i
 	for (int i = 0; i < m.nbuf; i++)
 		if (!(m.buf[i].mode & MF_BYTES))
 			bufs[i] = [dev newBufferWithBytes:m.buf[i].data length:m.buf[i].size options:MTLResourceStorageModeShared];
+	for (int k = 0; k < m.nptr; k++) { // pointers in memory: gpuAddress values
+		id<MTLBuffer> d = nil, sb = nil;
+		for (int i = 0; i < m.nbuf; i++) {
+			if (m.buf[i].slot == m.ptrs[k].dst && bufs[i]) d = bufs[i];
+			if (m.buf[i].slot == m.ptrs[k].src && bufs[i]) sb = bufs[i];
+		}
+		uint64_t a64 = sb.gpuAddress + m.ptrs[k].srcoff;
+		memcpy((uint8_t *)d.contents + m.ptrs[k].dstoff, &a64, 8);
+	}
 	MTLSize grid = MTLSizeMake(m.grid[0], m.grid[1], m.grid[2]), tg = MTLSizeMake(m.tg[0], m.tg[1], m.tg[2]);
 	id<MTLCommandBuffer> cb = [q commandBuffer];
 	id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];

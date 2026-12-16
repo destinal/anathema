@@ -16,6 +16,8 @@ for c in CASES:
     os.makedirs(d, exist_ok=True)
     shutil.copy(os.path.join(here, "..", "fixtures", "msl", c["msl"]), d)
     lines = [f"kernel {c['kernel']}", f"msl {c['msl']}", "%s %d %d %d" % c["dispatch"], "tg %d %d %d" % c["tg"]]
+    for p in c["ptrs"]:
+        lines.append("ptr %d %d %d %d" % p)
     for slot, n in sorted(c["tgmem"].items()):
         lines.append(f"tgmem {slot} {n}")
     for bf in c["buffers"]:

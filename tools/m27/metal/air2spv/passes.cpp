@@ -183,7 +183,7 @@ void Translator::scan()
 {
 	for (unsigned i = 0; i < F.arg_size(); i++) {
 		const ArgRole &r = roles[i];
-		if (r.role != "air.buffer")
+		if (r.role != "air.buffer" && r.role != "air.indirect_buffer")
 			continue;
 		auto *pt = dyn_cast<PointerType>(F.getArg(i)->getType());
 		if (!pt)

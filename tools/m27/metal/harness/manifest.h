@@ -11,11 +11,15 @@
 //   buffer SLOT inout FILE EXPECT KIND TOL  input that is also compared
 //   bytes SLOT FILE                   setBytes data
 //   tgmem SLOT BYTES                  setThreadgroupMemoryLength:atIndex:
+//   ptr DST DSTOFF SRC SRCOFF         before the dispatch: write the GPU address of buffer SRC + SRCOFF (8 bytes) into
+//                                     buffer DST at byte DSTOFF (pointers in memory, 03-T1-29)
+// KIND f32r compares floats with a relative tolerance: |got - want| <= TOL * max(1, |want|)
 #pragma once
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 enum { MF_IN = 1, MF_OUT = 2, MF_BYTES = 4 };
 
@@ -35,6 +39,8 @@ struct manifest {
 	struct mf_buffer buf[40];
 	int nbuf;
 	uint32_t tgmem[31];
+	struct { int dst, src; unsigned long dstoff, srcoff; } ptrs[16];
+	int nptr;
 };
 
 static uint8_t *mf_read(const char *dir, const char *name, size_t *size)
@@ -76,7 +82,10 @@ static int mf_load(struct manifest *m, const char *path)
 			m->threads = !strcmp(a, "threads");
 			sscanf(line, "%*s %u %u %u", &m->grid[0], &m->grid[1], &m->grid[2]);
 		} else if (!strcmp(a, "tg")) sscanf(line, "%*s %u %u %u", &m->tg[0], &m->tg[1], &m->tg[2]);
-		else if (!strcmp(a, "tgmem")) {
+		else if (!strcmp(a, "ptr") && m->nptr < 16) {
+			sscanf(line, "%*s %d %lu %d %lu", &m->ptrs[m->nptr].dst, &m->ptrs[m->nptr].dstoff, &m->ptrs[m->nptr].src, &m->ptrs[m->nptr].srcoff);
+			m->nptr++;
+		} else if (!strcmp(a, "tgmem")) {
 			unsigned n = 0;
 			sscanf(line, "%*s %d %u", &slot, &n);
 			if (slot >= 0 && slot < 31) m->tgmem[slot] = n;
@@ -139,6 +148,7 @@ static long mf_compare(const struct mf_buffer *bf, const uint8_t *got, const cha
 		int ok;
 		double x = 0, y = 0;
 		if (!strcmp(k, "f32")) { float a, b; memcpy(&a, got + i, 4); memcpy(&b, bf->want + i, 4); x = a; y = b; ok = mf_feq(x, y, bf->tol); }
+		else if (!strcmp(k, "f32r")) { float a, b; memcpy(&a, got + i, 4); memcpy(&b, bf->want + i, 4); x = a; y = b; ok = mf_feq(x, y, bf->tol * (fabs(y) > 1 ? fabs(y) : 1)); }
 		else if (!strcmp(k, "f16")) { uint16_t a, b; memcpy(&a, got + i, 2); memcpy(&b, bf->want + i, 2); x = mf_half(a); y = mf_half(b); ok = mf_feq(x, y, bf->tol); }
 		else if (!strcmp(k, "i32")) { int32_t a, b; memcpy(&a, got + i, 4); memcpy(&b, bf->want + i, 4); x = a; y = b; ok = mf_feq(x, y, bf->tol); }
 		else if (!strcmp(k, "i64") || !strcmp(k, "u64")) { uint64_t a, b; memcpy(&a, got + i, 8); memcpy(&b, bf->want + i, 8); x = (double)a; y = (double)b; ok = a == b; }

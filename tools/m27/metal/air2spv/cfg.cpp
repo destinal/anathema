@@ -25,6 +25,9 @@ void Translator::emitBlocks()
 		Id lab = labels.at(bb);
 		b.label(lab);
 		curLabel = lab;
+		Loop *HL = LI.getLoopFor(bb);
+		bool isHeader = HL && HL->getHeader() == bb;
+		bool merged = false;
 		for (Instruction &in : *bb) {
 			if (auto *phi = dyn_cast<PHINode>(&in)) {
 				Id id = b.newId();
@@ -32,6 +35,19 @@ void Translator::emitBlocks()
 				vals[phi] = id;
 				phis.push_back({phi, at});
 				continue;
+			}
+			if (isHeader && !merged) {
+				// the loop header block holds only phis and the loop merge; the header's code follows in a block
+				// of its own, so that splitting it (grid guards) never moves OpLoopMerge away from the back edge
+				BasicBlock *exit = HL->getUniqueExitBlock(), *latch = HL->getLoopLatch();
+				if (!exit || !latch)
+					throw Unsupported("a loop with several exits or latches after structurization");
+				Id body = b.newId();
+				b.opNoResult(spv::OpLoopMerge, {labels.at(exit), labels.at(latch), spv::LoopControlMaskNone});
+				b.opNoResult(spv::OpBranch, {body});
+				b.label(body);
+				curLabel = body;
+				merged = true;
 			}
 			if (in.isTerminator())
 				break;
@@ -42,12 +58,6 @@ void Translator::emitBlocks()
 		Instruction *term = bb->getTerminator();
 		exitLabel[bb] = curLabel;
 		Loop *L = LI.getLoopFor(bb);
-		if (L && L->getHeader() == bb) {
-			BasicBlock *exit = L->getUniqueExitBlock(), *latch = L->getLoopLatch();
-			if (!exit || !latch)
-				throw Unsupported("a loop with several exits or latches after structurization");
-			b.opNoResult(spv::OpLoopMerge, {labels.at(exit), labels.at(latch), spv::LoopControlMaskNone});
-		}
 		if (isa<ReturnInst>(term)) {
 			if (cast<ReturnInst>(term)->getReturnValue())
 				throw Unsupported("a kernel that returns a value");
@@ -59,9 +69,8 @@ void Translator::emitBlocks()
 				b.opNoResult(spv::OpBranch, {labels.at(br->getSuccessor(0))});
 			} else {
 				BasicBlock *t = br->getSuccessor(0), *f = br->getSuccessor(1);
-				bool header = L && L->getHeader() == bb;
 				bool backEdge = L && L->getLoopLatch() == bb;
-				if (!header && !backEdge) {
+				if (!backEdge) {
 					// break and continue edges of the innermost loop need no construct of their own
 					auto leaves = [&](BasicBlock *s) { return L && (!L->contains(s) || s == L->getLoopLatch()); };
 					BasicBlock *merge = nullptr;
@@ -69,7 +78,22 @@ void Translator::emitBlocks()
 						merge = f;
 					else if (leaves(f) && !leaves(t))
 						merge = t;
-					else if (!leaves(t) && !leaves(f)) {
+					else if (leaves(t) && leaves(f) && t != f) {
+						// break or continue: a selection construct may not merge at the continue target, so the
+						// break goes through a block of its own inside a selection whose merge block continues
+						BasicBlock *brk = L->contains(t) ? f : t, *cont = L->contains(t) ? t : f;
+						Id lb = b.newId(), m = b.newId();
+						b.opNoResult(spv::OpSelectionMerge, {m, spv::SelectionControlMaskNone});
+						Id cond = value(br->getCondition());
+						b.opNoResult(spv::OpBranchConditional, {cond, brk == t ? lb : m, brk == t ? m : lb});
+						b.label(lb);
+						b.opNoResult(spv::OpBranch, {labels.at(brk)});
+						b.label(m);
+						b.opNoResult(spv::OpBranch, {labels.at(cont)});
+						edgeLabel[{bb, brk}] = lb;
+						edgeLabel[{bb, cont}] = m;
+						continue;
+					} else if (!leaves(t) && !leaves(f)) {
 						auto *n = PDT.getNode(bb)->getIDom();
 						merge = n ? n->getBlock() : nullptr;
 						if (!merge || (L && (!L->contains(merge) || merge == L->getLoopLatch())))

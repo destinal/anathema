@@ -188,6 +188,16 @@ int main(int argc, char **argv)
 		a->buffer_addr[bf->slot] = bufs[i].addr;
 		a->buffer_len[bf->slot] = (uint32_t)bf->size;
 	}
+	for (int k = 0; k < m.nptr; k++) { // pointers in memory: buffer addresses known only now
+		int di = -1, si = -1;
+		for (int i = 0; i < m.nbuf; i++) {
+			if (m.buf[i].slot == m.ptrs[k].dst && !(m.buf[i].mode & MF_BYTES)) di = i;
+			if (m.buf[i].slot == m.ptrs[k].src && !(m.buf[i].mode & MF_BYTES)) si = i;
+		}
+		if (di < 0 || si < 0) { fprintf(stderr, "vkrun: ptr line names a missing buffer\n"); return 2; }
+		uint64_t a64 = bufs[si].addr + m.ptrs[k].srcoff;
+		memcpy((uint8_t *)bufs[di].map + m.ptrs[k].dstoff, &a64, 8);
+	}
 	struct buf cbuf = {0};
 	if (constfile) {
 		size_t cs = 0;
@@ -210,7 +220,14 @@ int main(int argc, char **argv)
 	uint32_t specData[3 + 1 + 31], tgTotal = staticTg;
 	VkSpecializationMapEntry ents[3 + 1 + 31];
 	int ne = 0;
-	for (int i = 0; i < 3; i++) { specData[ne] = m.tg[i]; ents[ne] = (VkSpecializationMapEntry){ANA_SPEC_TG_X + i, ne * 4, 4}; ne++; }
+	// a threadgroup deeper than the device allows per axis runs flat (the kernel derives its position from the index)
+	uint32_t wg[3] = {m.tg[0], m.tg[1], m.tg[2]};
+	if (wg[0] > props.limits.maxComputeWorkGroupSize[0] || wg[1] > props.limits.maxComputeWorkGroupSize[1] ||
+	    wg[2] > props.limits.maxComputeWorkGroupSize[2]) {
+		wg[0] = wg[0] * wg[1] * wg[2];
+		wg[1] = wg[2] = 1;
+	}
+	for (int i = 0; i < 3; i++) { specData[ne] = wg[i]; ents[ne] = (VkSpecializationMapEntry){ANA_SPEC_TG_X + i, ne * 4, 4}; ne++; }
 	int tgEnt = ne++;
 	for (int s = 0; s < 31; s++)
 		if (m.tgmem[s]) {

@@ -135,17 +135,17 @@ static std::vector<uint8_t> bytesOf(id bc)
 		                 (unsigned long)tg.height, (unsigned long)tg.depth, (unsigned long)_maxThreads];
 		return VK_NULL_HANDLE;
 	}
+	// a threadgroup deeper than the device's per-axis limits runs as a flat one: the kernel derives its position
+	// from the linear index and the requested shape in the argument block (spec 03 §7.2)
 	const VkPhysicalDeviceLimits &l = vk->props.limits;
-	if (tg.width > l.maxComputeWorkGroupSize[0] || tg.height > l.maxComputeWorkGroupSize[1] || tg.depth > l.maxComputeWorkGroupSize[2]) {
-		// deep threadgroups need the flattened variant (spec 03 §7.2): next step
-		if (err) *err = @"threadgroup shape past the Vulkan device's per-axis limits";
-		return VK_NULL_HANDLE;
-	}
+	MTLSize wg = tg;
+	if (tg.width > l.maxComputeWorkGroupSize[0] || tg.height > l.maxComputeWorkGroupSize[1] || tg.depth > l.maxComputeWorkGroupSize[2])
+		wg = MTLSizeMake(threads, 1, 1);
 	std::lock_guard<std::mutex> g(_lock);
 	auto it = _variants.find(key);
 	if (it != _variants.end())
 		return it->second;
-	std::vector<uint32_t> data{(uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth, total ? total / 4 : 1};
+	std::vector<uint32_t> data{(uint32_t)wg.width, (uint32_t)wg.height, (uint32_t)wg.depth, total ? total / 4 : 1};
 	std::vector<VkSpecializationMapEntry> ents{{ANA_SPEC_TG_X, 0, 4}, {ANA_SPEC_TG_Y, 4, 4}, {ANA_SPEC_TG_Z, 8, 4}, {ANA_SPEC_TG_WORDS, 12, 4}};
 	for (auto &o : offs) {
 		ents.push_back({ANA_SPEC_TG_ARG_OFF + o.first, (uint32_t)data.size() * 4, 4});

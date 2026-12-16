@@ -15,6 +15,33 @@ namespace air2spv {
 
 static bool isBoolish(Type *t) { return t->getScalarType()->isIntegerTy(1); }
 
+// integers of a width SPIR-V has no type for (i3, i24...): carried zero-extended in 32 or 64 bits
+static bool isOdd(Type *t)
+{
+	if (!t->getScalarType()->isIntegerTy()) return false;
+	unsigned w = t->getScalarSizeInBits();
+	return w != 1 && w != 8 && w != 16 && w != 32 && w != 64;
+}
+static unsigned carrier(unsigned w) { return w <= 8 ? (w == 8 ? 8 : 32) : w <= 16 ? (w == 16 ? 16 : 32) : w <= 32 ? 32 : 64; }
+
+Id Translator::maskOdd(Id v, Type *t)
+{
+	unsigned w = t->getScalarSizeInBits();
+	Id m = b.cInt(b.tInt(carrier(w)), (1ull << w) - 1);
+	if (auto *vt = dyn_cast<FixedVectorType>(t))
+		m = b.cComposite(mapType(t), std::vector<Id>(vt->getNumElements(), m));
+	return b.op(spv::OpBitwiseAnd, mapType(t), {v, m});
+}
+
+Id Translator::sextOdd(Id v, Type *t)
+{
+	unsigned w = t->getScalarSizeInBits(), c = carrier(w);
+	Id sh = b.cInt(b.tInt(c), c - w);
+	if (auto *vt = dyn_cast<FixedVectorType>(t))
+		sh = b.cComposite(mapType(t), std::vector<Id>(vt->getNumElements(), sh));
+	return b.op(spv::OpShiftRightArithmetic, mapType(t), {b.op(spv::OpShiftLeftLogical, mapType(t), {v, sh}), sh});
+}
+
 // ---- memory ------------------------------------------------------------------------------------------------
 
 Id Translator::wordPtr(unsigned as, Id idx)
@@ -282,9 +309,14 @@ Id Translator::convertInt(Id v, Type *from, Type *to, bool sign)
 		}
 		return b.op(spv::OpINotEqual, mapType(to), {b.op(spv::OpBitwiseAnd, mapType(from), {v, one}), zero});
 	}
-	if (from->getScalarSizeInBits() == to->getScalarSizeInBits())
-		return v;
-	return b.op(sign ? spv::OpSConvert : spv::OpUConvert, mapType(to), {v});
+	if (sign && isOdd(from))
+		v = sextOdd(v, from);
+	unsigned fw = b.scalarWidth(mapType(from->getScalarType())), tw = b.scalarWidth(mapType(to->getScalarType()));
+	if (fw != tw)
+		v = b.op(sign ? spv::OpSConvert : spv::OpUConvert, mapType(to), {v});
+	if (isOdd(to) && to->getScalarSizeInBits() < from->getScalarSizeInBits())
+		v = maskOdd(v, to);
+	return v;
 }
 
 Id Translator::castInst(CastInst *c, Id src)
@@ -333,11 +365,15 @@ Id Translator::castInst(CastInst *c, Id src)
 		Id mx = b.cInt(mapType(to->getScalarType()), maxv);
 		if (auto *vt = dyn_cast<FixedVectorType>(to))
 			mx = b.cComposite(ty, std::vector<Id>(vt->getNumElements(), mx));
-		return b.op(spv::OpSelect, ty, {big, mx, r});
+		r = b.op(spv::OpSelect, ty, {big, mx, r});
+		// NaN -> 0
+		return b.op(spv::OpSelect, ty, {b.op(spv::OpIsNan, mapType(CmpInst::makeCmpResultType(from)), {src}), b.cNull(ty), r});
 	}
 	case Instruction::UIToFP:
 	case Instruction::SIToFP: {
 		bool sg = c->getOpcode() == Instruction::SIToFP;
+		if (sg && isOdd(from))
+			src = sextOdd(src, from);
 		if (isBoolish(from)) {
 			Type *i32 = Type::getInt32Ty(c->getContext());
 			if (auto *vt = dyn_cast<FixedVectorType>(from))
@@ -411,6 +447,69 @@ static spv::Op fcmpOp(CmpInst::Predicate p)
 	}
 }
 
+Id Translator::fop(spv::Op o, Id type, std::vector<uint32_t> ops)
+{
+	Id r = b.op(o, type, ops);
+	if (precise)
+		b.decorate(r, spv::DecorationNoContraction);
+	return r;
+}
+
+Id Translator::binaryInt(unsigned opc, Type *t, Id x, Id y)
+{
+	Id ty = mapType(t);
+		switch (opc) {
+	case Instruction::Add: return b.op(spv::OpIAdd, ty, {x, y});
+	case Instruction::Sub: return b.op(spv::OpISub, ty, {x, y});
+	case Instruction::Mul: return b.op(spv::OpIMul, ty, {x, y});
+	case Instruction::Shl: return b.op(spv::OpShiftLeftLogical, ty, {x, y});
+	case Instruction::LShr: return b.op(spv::OpShiftRightLogical, ty, {x, y});
+	case Instruction::AShr: return b.op(spv::OpShiftRightArithmetic, ty, {x, y});
+	case Instruction::And: return b.op(spv::OpBitwiseAnd, ty, {x, y});
+	case Instruction::Or: return b.op(spv::OpBitwiseOr, ty, {x, y});
+	case Instruction::Xor: return b.op(spv::OpBitwiseXor, ty, {x, y});
+	default: break;
+	}
+	// division: a zero divisor (and INT_MIN / -1) would trap on a CPU device (lavapipe runs in the client
+	// process); Metal leaves the result undefined, so divide by 1 instead (spec 07 R6)
+	Type *st = t->getScalarType();
+	Id zero = b.cNull(ty), one = b.cInt(mapType(st), 1);
+	if (auto *vt = dyn_cast<FixedVectorType>(t))
+		one = b.cComposite(ty, std::vector<Id>(vt->getNumElements(), one));
+	Id bt = mapType(CmpInst::makeCmpResultType(t));
+	Id bad = b.op(spv::OpIEqual, bt, {y, zero});
+	bool sdiv = opc == Instruction::SDiv || opc == Instruction::SRem;
+	if (sdiv) {
+		Id m1 = b.cInt(mapType(st), ~0ull);
+		if (auto *vt = dyn_cast<FixedVectorType>(t))
+			m1 = b.cComposite(ty, std::vector<Id>(vt->getNumElements(), m1));
+		bad = b.op(spv::OpLogicalOr, bt, {bad, b.op(spv::OpIEqual, bt, {y, m1})});
+	}
+	Id ys = b.op(spv::OpSelect, ty, {bad, one, y});
+	switch (opc) {
+	case Instruction::UDiv: return b.op(spv::OpUDiv, ty, {x, ys});
+	case Instruction::URem: return b.op(spv::OpUMod, ty, {x, ys});
+	case Instruction::SDiv: {
+		// x / -1 = -x (wrapping); x / 0 left as x / 1
+		Id q = b.op(spv::OpSDiv, ty, {x, ys});
+		Id m1 = b.cInt(mapType(st), ~0ull);
+		if (auto *vt = dyn_cast<FixedVectorType>(t))
+			m1 = b.cComposite(ty, std::vector<Id>(vt->getNumElements(), m1));
+		Id isM1 = b.op(spv::OpIEqual, bt, {y, m1});
+		return b.op(spv::OpSelect, ty, {isM1, b.op(spv::OpSNegate, ty, {x}), q});
+	}
+	default: { // SRem: sign of the dividend (C, LLVM); x % -1 = 0
+		// as x - (x / y) * y: OpSRem gave the divisor's sign on NVIDIA (03-T1-17, -7 % 2)
+		Id r = b.op(spv::OpISub, ty, {x, b.op(spv::OpIMul, ty, {b.op(spv::OpSDiv, ty, {x, ys}), ys})});
+		Id m1 = b.cInt(mapType(st), ~0ull);
+		if (auto *vt = dyn_cast<FixedVectorType>(t))
+			m1 = b.cComposite(ty, std::vector<Id>(vt->getNumElements(), m1));
+		return b.op(spv::OpSelect, ty, {b.op(spv::OpIEqual, bt, {y, m1}), zero, r});
+	}
+	}
+	
+}
+
 Id Translator::instruction(Instruction *in)
 {
 	Type *t = in->getType();
@@ -420,6 +519,17 @@ Id Translator::instruction(Instruction *in)
 	case Instruction::And: case Instruction::Or: case Instruction::Xor:
 	case Instruction::UDiv: case Instruction::SDiv: case Instruction::URem: case Instruction::SRem: {
 		Id x = value(in->getOperand(0)), y = value(in->getOperand(1)), ty = mapType(t);
+		if (isOdd(t)) {
+			unsigned opc = in->getOpcode();
+			bool sgnOp = opc == Instruction::SDiv || opc == Instruction::SRem || opc == Instruction::AShr;
+			if (sgnOp) {
+				x = sextOdd(x, t);
+				if (opc != Instruction::AShr) y = sextOdd(y, t);
+			}
+			// computed in the carrier width, then cut back to the odd width
+			Id r = binaryInt(opc, t, x, y);
+			return maskOdd(r, t);
+		}
 		if (isBoolish(t)) {
 			switch (in->getOpcode()) {
 			case Instruction::And: case Instruction::Mul: return b.op(spv::OpLogicalAnd, ty, {x, y});
@@ -428,59 +538,32 @@ Id Translator::instruction(Instruction *in)
 			default: throw Unsupported(std::string("i1 ") + in->getOpcodeName());
 			}
 		}
-		switch (in->getOpcode()) {
-		case Instruction::Add: return b.op(spv::OpIAdd, ty, {x, y});
-		case Instruction::Sub: return b.op(spv::OpISub, ty, {x, y});
-		case Instruction::Mul: return b.op(spv::OpIMul, ty, {x, y});
-		case Instruction::Shl: return b.op(spv::OpShiftLeftLogical, ty, {x, y});
-		case Instruction::LShr: return b.op(spv::OpShiftRightLogical, ty, {x, y});
-		case Instruction::AShr: return b.op(spv::OpShiftRightArithmetic, ty, {x, y});
-		case Instruction::And: return b.op(spv::OpBitwiseAnd, ty, {x, y});
-		case Instruction::Or: return b.op(spv::OpBitwiseOr, ty, {x, y});
-		case Instruction::Xor: return b.op(spv::OpBitwiseXor, ty, {x, y});
-		default: break;
-		}
-		// division: a zero divisor (and INT_MIN / -1) would trap on a CPU device (lavapipe runs in the client
-		// process); Metal leaves the result undefined, so divide by 1 instead (spec 07 R6)
-		Type *st = t->getScalarType();
-		Id zero = b.cNull(ty), one = b.cInt(mapType(st), 1);
-		if (auto *vt = dyn_cast<FixedVectorType>(t))
-			one = b.cComposite(ty, std::vector<Id>(vt->getNumElements(), one));
-		Id bt = mapType(CmpInst::makeCmpResultType(t));
-		Id bad = b.op(spv::OpIEqual, bt, {y, zero});
-		bool sdiv = in->getOpcode() == Instruction::SDiv || in->getOpcode() == Instruction::SRem;
-		if (sdiv) {
-			Id m1 = b.cInt(mapType(st), ~0ull);
-			if (auto *vt = dyn_cast<FixedVectorType>(t))
-				m1 = b.cComposite(ty, std::vector<Id>(vt->getNumElements(), m1));
-			bad = b.op(spv::OpLogicalOr, bt, {bad, b.op(spv::OpIEqual, bt, {y, m1})});
-		}
-		Id ys = b.op(spv::OpSelect, ty, {bad, one, y});
-		switch (in->getOpcode()) {
-		case Instruction::UDiv: return b.op(spv::OpUDiv, ty, {x, ys});
-		case Instruction::URem: return b.op(spv::OpUMod, ty, {x, ys});
-		case Instruction::SDiv: {
-			// x / -1 = -x (wrapping); x / 0 left as x / 1
-			Id q = b.op(spv::OpSDiv, ty, {x, ys});
-			Id m1 = b.cInt(mapType(st), ~0ull);
-			if (auto *vt = dyn_cast<FixedVectorType>(t))
-				m1 = b.cComposite(ty, std::vector<Id>(vt->getNumElements(), m1));
-			Id isM1 = b.op(spv::OpIEqual, bt, {y, m1});
-			return b.op(spv::OpSelect, ty, {isM1, b.op(spv::OpSNegate, ty, {x}), q});
-		}
-		default: { // SRem: sign of the dividend (C, LLVM); x % -1 = 0
-			Id r = b.op(spv::OpSRem, ty, {x, ys});
-			Id m1 = b.cInt(mapType(st), ~0ull);
-			if (auto *vt = dyn_cast<FixedVectorType>(t))
-				m1 = b.cComposite(ty, std::vector<Id>(vt->getNumElements(), m1));
-			return b.op(spv::OpSelect, ty, {b.op(spv::OpIEqual, bt, {y, m1}), zero, r});
-		}
-		}
+		return binaryInt(in->getOpcode(), t, x, y);
 	}
-	case Instruction::FAdd: return b.op(spv::OpFAdd, mapType(t), {value(in->getOperand(0)), value(in->getOperand(1))});
-	case Instruction::FSub: return b.op(spv::OpFSub, mapType(t), {value(in->getOperand(0)), value(in->getOperand(1))});
-	case Instruction::FMul: return b.op(spv::OpFMul, mapType(t), {value(in->getOperand(0)), value(in->getOperand(1))});
-	case Instruction::FDiv: return b.op(spv::OpFDiv, mapType(t), {value(in->getOperand(0)), value(in->getOperand(1))});
+	case Instruction::FAdd: return fop(spv::OpFAdd, mapType(t), {value(in->getOperand(0)), value(in->getOperand(1))});
+	case Instruction::FSub: return fop(spv::OpFSub, mapType(t), {value(in->getOperand(0)), value(in->getOperand(1))});
+	case Instruction::FMul: return fop(spv::OpFMul, mapType(t), {value(in->getOperand(0)), value(in->getOperand(1))});
+	case Instruction::FDiv: {
+		Id x = value(in->getOperand(0)), y = value(in->getOperand(1)), ty = mapType(t);
+		if (!precise || !t->getScalarType()->isFloatTy())
+			return fop(spv::OpFDiv, ty, {x, y});
+		// correctly rounded for every divisor: a GPU's division may go through a reciprocal that underflows for
+		// |y| > 2^126 (seen on NVIDIA: 1e30 / 2^127 gave 0); scale both by 1/4 there (03 §9.2, 03-T1-18)
+		Type *st = t->getScalarType();
+		auto fc = [&](float v) {
+			Id c = b.cFloatBits(mapType(st), APFloat(v).bitcastToAPInt().getZExtValue());
+			if (auto *vt = dyn_cast<FixedVectorType>(t)) return b.cComposite(ty, std::vector<Id>(vt->getNumElements(), c));
+			return c;
+		};
+		Id big = b.op(spv::OpFOrdGreaterThan, mapType(CmpInst::makeCmpResultType(t)),
+		              {b.op(spv::OpExtInst, ty, {b.glsl450(), 4 /* FAbs */, y}), fc(8.5070592e37f /* 2^126 */)});
+		Id xs = fop(spv::OpFMul, ty, {x, fc(0.25f)}), ys = fop(spv::OpFMul, ty, {y, fc(0.25f)});
+		Id q = fop(spv::OpFDiv, ty, {b.op(spv::OpSelect, ty, {big, xs, x}), b.op(spv::OpSelect, ty, {big, ys, y})});
+		// 0/0 is NaN (03-T1-22); lavapipe folded it to 0
+		Id bt = mapType(CmpInst::makeCmpResultType(t));
+		Id zz = b.op(spv::OpLogicalAnd, bt, {b.op(spv::OpFOrdEqual, bt, {x, fc(0.0f)}), b.op(spv::OpFOrdEqual, bt, {y, fc(0.0f)})});
+		return b.op(spv::OpSelect, ty, {zz, fc(__builtin_nanf("")), q});
+	}
 	case Instruction::FRem: return b.op(spv::OpFRem, mapType(t), {value(in->getOperand(0)), value(in->getOperand(1))});
 	case Instruction::FNeg: return b.op(spv::OpFNegate, mapType(t), {value(in->getOperand(0))});
 	case Instruction::ICmp: {
@@ -500,6 +583,10 @@ Id Translator::instruction(Instruction *in)
 				std::swap(x, y);
 			CmpInst::Predicate p = c->isSigned() ? ICmpInst::getUnsignedPredicate(c->getPredicate()) : c->getPredicate();
 			return b.op(icmpOp(p), mapType(t), {x, y});
+		}
+		if (isOdd(ot) && c->isSigned()) {
+			x = sextOdd(x, ot);
+			y = sextOdd(y, ot);
 		}
 		return b.op(icmpOp(c->getPredicate()), mapType(t), {x, y});
 	}

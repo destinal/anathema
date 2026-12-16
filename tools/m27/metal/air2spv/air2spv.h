@@ -40,6 +40,7 @@ struct Options {
 	bool storage8 = true, storage16 = true;         // 8/16-bit storage access (PhysicalStorageBuffer)
 	bool boundsChecks = true;          // range-check accesses through bound buffer arguments (spec 03 §3.8)
 	bool validate = false;             // the CLI runs spirv-val itself; the runtime may set this
+	bool infNanPreserve = true;        // shaderSignedZeroInfNanPreserveFloat32/16 (VK_KHR_shader_float_controls)
 };
 
 // the entry points of a module (kernels only at T1)

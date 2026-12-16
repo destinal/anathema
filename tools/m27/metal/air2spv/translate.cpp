@@ -142,14 +142,17 @@ Id Translator::mapType(Type *t)
 		id = b.tBool();
 	else if (t->isIntegerTy()) {
 		unsigned w = t->getIntegerBitWidth();
-		if (w != 8 && w != 16 && w != 32 && w != 64)
+		if (w > 64)
 			throw Unsupported("integer width " + std::to_string(w));
+		if (w != 8 && w != 16 && w != 32 && w != 64)
+			w = w < 32 ? 32 : 64; // odd widths (i3 induction variables...) live zero-extended in a wider carrier
 		if ((w == 8 && !opt.int8) || (w == 16 && !opt.int16))
 			throw Unsupported("8/16-bit integer arithmetic without shaderInt8/Int16");
 		id = b.tInt(w);
 	} else if (t->isHalfTy()) {
 		if (!opt.float16)
 			throw Unsupported("half without shaderFloat16");
+		usesHalf = true;
 		id = b.tFloat(16);
 	} else if (t->isFloatTy())
 		id = b.tFloat(32);
@@ -278,6 +281,12 @@ void Translator::run(std::vector<uint32_t> &out)
 		roles.push_back(parseArgNode(n));
 	}
 
+	// fast math: the compile options say whether IEEE semantics are required (03 §9)
+	precise = false;
+	if (NamedMDNode *co = M.getNamedMetadata("air.compile_options"))
+		for (MDNode *n : co->operands())
+			if (n->getNumOperands() && mdString(n->getOperand(0)) == "air.compile.fast_math_disable")
+				precise = true;
 	prepare();      // inlining, SROA, CFG structurization (passes.cpp)
 	scan();         // features used, allocas, threadgroup globals
 
@@ -392,15 +401,26 @@ void Translator::emitBuiltins()
 {
 	Id pcp = b.op(spv::OpAccessChain, b.tPtr(spv::StorageClassPushConstant, tU64), {pushVar, b.cU32(0)});
 	argsAddr = b.op(spv::OpLoad, tU64, {pcp});
-	Id local = b.op(spv::OpLoad, tV3, {inLocalId});
+	Id local = b.op(spv::OpLoad, tV3, {inLocalId}); // replaced below by the index-derived position
 	Id group = b.op(spv::OpLoad, tV3, {inGroupId});
 	Id lindex = b.op(spv::OpLoad, tU32, {inLocalIndex});
+	laneCache = b.op(spv::OpBitwiseAnd, tU32, {lindex, b.cU32(31)});
 	Id tgsize = argsV3(ANA_ARGS_OFF_TGSIZE);
 	Id tgcount = argsV3(ANA_ARGS_OFF_TGCOUNT);
 	Id flags = argsU32(ANA_ARGS_OFF_FLAGS);
 	Id fromCount = b.op(spv::OpINotEqual, tBool, {b.op(spv::OpBitwiseAnd, tU32, {flags, b.cU32(ANA_ARGS_GRID_FROM_COUNT)}), b.cU32(0)});
 	Id grid = b.op(spv::OpSelect, tV3, {b.op(spv::OpCompositeConstruct, b.tVec(tBool, 3), {fromCount, fromCount, fromCount}),
 		b.op(spv::OpIMul, tV3, {tgcount, tgsize}), argsV3(ANA_ARGS_OFF_GRID)});
+	// the position in the threadgroup from the linear index: the runtime may launch a threadgroup deeper than the
+	// device's per-axis limits as a flat one (03 §7.2), and then only the index is right
+	{
+		Id X = b.op(spv::OpCompositeExtract, tU32, {tgsize, 0}), Y = b.op(spv::OpCompositeExtract, tU32, {tgsize, 1});
+		Id lx = b.op(spv::OpUMod, tU32, {lindex, X});
+		Id rest = b.op(spv::OpUDiv, tU32, {lindex, X});
+		Id ly = b.op(spv::OpUMod, tU32, {rest, Y});
+		Id lz = b.op(spv::OpUDiv, tU32, {rest, Y});
+		local = b.op(spv::OpCompositeConstruct, tV3, {lx, ly, lz});
+	}
 	Id tgpos = b.op(spv::OpIAdd, tV3, {group, argsV3(ANA_ARGS_OFF_TGBASE)});
 	Id gpos = b.op(spv::OpIAdd, tV3, {b.op(spv::OpIMul, tV3, {tgpos, tgsize}), local});
 	constAddr = argsU64(ANA_ARGS_OFF_CONST);
@@ -421,7 +441,7 @@ void Translator::emitBuiltins()
 		const ArgRole &r = roles[i];
 		Type *t = a->getType();
 		Id v = 0;
-		if (r.role == "air.buffer") {
+		if (r.role == "air.buffer" || r.role == "air.indirect_buffer") {
 			unsigned as = r.has("air.address_space") ? (unsigned)mdInt(r.keys.at("air.address_space")[0])
 			                                         : cast<PointerType>(t)->getAddressSpace();
 			uint32_t slot = (uint32_t)mdInt(r.keys.at("air.location_index")[0]);
@@ -453,8 +473,14 @@ void Translator::emitBuiltins()
 			v = fitScalarBuiltin(b.op(spv::OpShiftRightLogical, tU32, {lindex, b.cU32(5)}), t);
 		else if (r.role == "air.threads_per_simdgroup" || r.role == "air.thread_execution_width")
 			v = fitScalarBuiltin(b.cU32(32), t);
-		else if (r.role == "air.simdgroups_per_threadgroup" || r.role == "air.dispatch_simdgroups_per_threadgroup")
+		else if (r.role == "air.dispatch_simdgroups_per_threadgroup")
 			v = fitScalarBuiltin(b.op(spv::OpShiftRightLogical, tU32, {b.op(spv::OpIAdd, tU32, {tgThreads, b.cU32(31)}), b.cU32(5)}), t);
+		else if (r.role == "air.simdgroups_per_threadgroup") {
+			// of this (possibly partial) threadgroup
+			Id n = b.op(spv::OpIMul, tU32, {b.op(spv::OpIMul, tU32, {b.op(spv::OpCompositeExtract, tU32, {tgThis, 0}),
+				b.op(spv::OpCompositeExtract, tU32, {tgThis, 1})}), b.op(spv::OpCompositeExtract, tU32, {tgThis, 2})});
+			v = fitScalarBuiltin(b.op(spv::OpShiftRightLogical, tU32, {b.op(spv::OpIAdd, tU32, {n, b.cU32(31)}), b.cU32(5)}), t);
+		}
 		else if (r.role == "air.thread_index_in_quadgroup")
 			v = fitScalarBuiltin(b.op(spv::OpBitwiseAnd, tU32, {lindex, b.cU32(3)}), t);
 		else if (r.role == "air.quadgroup_index_in_threadgroup")
@@ -500,11 +526,19 @@ void Translator::emitFunction()
 	for (auto &p : phis) {
 		for (unsigned i = 0; i < p.phi->getNumIncomingValues(); i++) {
 			b.patch(p.at, 2 * i, value(p.phi->getIncomingValue(i)));
-			b.patch(p.at, 2 * i + 1, exitLabel.at(p.phi->getIncomingBlock(i)));
+			auto e = edgeLabel.find({p.phi->getIncomingBlock(i), p.phi->getParent()});
+			b.patch(p.at, 2 * i + 1, e != edgeLabel.end() ? e->second : exitLabel.at(p.phi->getIncomingBlock(i)));
 		}
 	}
 	b.endFunction();
 	b.entryPoint(spv::ExecutionModelGLCompute, fnId, F.getName().str(), interface);
+	if (precise && opt.infNanPreserve) {
+		// NaN and infinities must survive (x - x of inf is NaN): float controls (03 §9)
+		b.capability(spv::CapabilitySignedZeroInfNanPreserve);
+		b.executionMode(fnId, spv::ExecutionModeSignedZeroInfNanPreserve, {32});
+		if (usesHalf)
+			b.executionMode(fnId, spv::ExecutionModeSignedZeroInfNanPreserve, {16});
+	}
 }
 
 // ---- translation entry point --------------------------------------------------------------------------------

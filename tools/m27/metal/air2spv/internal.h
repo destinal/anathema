@@ -78,11 +78,19 @@ public:
 	Id castInst(llvm::CastInst *c, Id src);
 	Id convertInt(Id v, llvm::Type *from, llvm::Type *to, bool sign);
 	Id boolToInt(Id v, llvm::Type *t);
+	Id binaryInt(unsigned opcode, llvm::Type *t, Id x, Id y);
+	Id maskOdd(Id v, llvm::Type *t);
+	Id sextOdd(Id v, llvm::Type *t);
 	// runs `body` only for invocations that are in the grid (stores and atomics after a non-uniform dispatch)
 	template <class Fn> void guarded(Fn body);
 
-	// intrinsics.cpp
+	// intrinsics.cpp, air_intrinsics.cpp, simd.cpp
 	Id call(llvm::CallInst *ci);
+	Id airCall(llvm::CallInst *ci, const std::string &name);
+	Id simdCall(llvm::CallInst *ci, const std::string &name, const std::string &op, const std::string &rest);
+	Id simdEmulated(llvm::CallInst *ci, const std::string &name, const std::string &op, const std::string &rest);
+	Id laneId();
+	Id laneCache = 0; // thread_index_in_simdgroup, computed in the entry block
 
 	llvm::Module &M;
 	llvm::Function &F;
@@ -94,6 +102,7 @@ public:
 
 	std::map<const llvm::Value *, Id> vals;
 	std::map<const llvm::BasicBlock *, Id> labels, exitLabel;
+	std::map<std::pair<const llvm::BasicBlock *, const llvm::BasicBlock *>, Id> edgeLabel; // (from, to) -> the SPIR-V predecessor
 	std::map<llvm::Type *, Id> typeIds;
 	struct PendingPhi {
 		llvm::PHINode *phi;
@@ -107,6 +116,9 @@ public:
 	Id argsAddr = 0, constAddr = 0, inactive = 0;
 	Id curLabel = 0; // the SPIR-V block being written (an LLVM block may become several)
 	bool predicate = false;
+	bool usesHalf = false;
+	bool precise = true; // !air.compile_options has air.compile.fast_math_disable: IEEE results, no contraction
+	Id fop(spv::Op o, Id type, std::vector<uint32_t> ops); // a float op, marked NoContraction when precise
 
 	// threadgroup memory: one Workgroup u32 array (static globals first, then [[threadgroup(n)]] regions)
 	bool needTg = false;

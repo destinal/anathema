@@ -47,7 +47,12 @@ Id Translator::call(CallInst *ci)
 		case Intrinsic::experimental_noalias_scope_decl: case Intrinsic::dbg_declare: case Intrinsic::dbg_value:
 		case Intrinsic::dbg_label: case Intrinsic::donothing: case Intrinsic::sideeffect:
 			return 0;
-		case Intrinsic::fmuladd: case Intrinsic::fma: return ext(Fma, {arg(0), arg(1), arg(2)});
+		case Intrinsic::fma: return ext(Fma, {arg(0), arg(1), arg(2)});
+		case Intrinsic::fmuladd:
+			// "fused or not": with fast math off, not (T1-G1 SAXPY is compared bit for bit without fusion)
+			if (precise)
+				return fop(spv::OpFAdd, mapType(t), {fop(spv::OpFMul, mapType(t), {arg(0), arg(1)}), arg(2)});
+			return ext(Fma, {arg(0), arg(1), arg(2)});
 		case Intrinsic::fabs: return ext(FAbs, {arg(0)});
 		case Intrinsic::sqrt: return ext(Sqrt, {arg(0)});
 		case Intrinsic::floor: return ext(Floor, {arg(0)});
@@ -129,7 +134,7 @@ Id Translator::call(CallInst *ci)
 
 	if (n.rfind("air.", 0) != 0)
 		throw Unsupported("call to undefined function '" + n + "'");
-	throw Unsupported("AIR intrinsic " + n);
+	return airCall(ci, n);
 }
 
 } // namespace air2spv
