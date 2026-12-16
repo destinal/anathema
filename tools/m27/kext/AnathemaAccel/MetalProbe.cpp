@@ -75,7 +75,8 @@ static const char *probeClassFor(uint32_t mode)
 
 bool AnathemaMetalProbe::start(IOService *provider)
 {
-	// anametal=1: the Metal layer (AnathemaMetal.bundle, still opt-in per process, see its gate.m);
+	// anametal=1: the Metal layer (AnathemaMetal.bundle, opt-in per process, see its gate.m); anametal=2: the same
+	// without the UI gate (lite profile only);
 	// anaprobe=N: the probe bundle. Neither: no Metal accelerator at all (the default).
 	uint32_t mode = 0, metal = 0;
 	PE_parse_boot_argn("anametal", &metal, sizeof metal);

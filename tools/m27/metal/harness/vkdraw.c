@@ -2,7 +2,8 @@
 // vkdraw: draws the T2 triangle (render.metal tri_vs/tri_fs translated by air2spv, or the native GLSL of
 // tests/native) into a 64x64 RGBA8 target with the conventions of spec 03 §15 (negative-height viewport), reads it
 // back and compares every pixel away from the edges with the exact interpolation of Metal's triangle.
-//   vkdraw [-d DEVICE] [-n ITERATIONS] [-e ENTRY_VS ENTRY_FS] VS.spv FS.spv
+//   vkdraw [-d DEVICE] [-n ITERATIONS] [-e ENTRY_VS ENTRY_FS] [-t SIZE] VS.spv FS.spv
+//   (-t: native texture-sampling baseline: tests/native/texquad.vert/.frag, linear sampling of a SIZE^2 RGBA8 texture)
 #include <vulkan/vulkan.h>
 #include <math.h>
 #include <stdio.h>
@@ -11,8 +12,8 @@
 #include <time.h>
 
 #define CK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { fprintf(stderr, "vkdraw: %s = %d (line %d)\n", #x, r_, __LINE__); exit(3); } } while (0)
-#define W 64
-#define H 64
+static int W = 64, H = 64;
+static int texSize; // -t SIZE: textured full-screen pass (texquad.vert/.frag), SIZE x SIZE texture and target
 
 static VkDevice dev;
 static VkPhysicalDeviceMemoryProperties mp;
@@ -84,6 +85,7 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[ai], "-d")) want = argv[++ai];
 		else if (!strcmp(argv[ai], "-n")) iters = atoi(argv[++ai]);
 		else if (!strcmp(argv[ai], "-e")) { evs = argv[++ai]; efs = argv[++ai]; }
+		else if (!strcmp(argv[ai], "-t")) { texSize = atoi(argv[++ai]); W = H = texSize; }
 	}
 	if (argc - ai < 2) { fprintf(stderr, "usage: vkdraw [-d DEVICE] [-n N] [-e VS FS] VS.spv FS.spv\n"); return 2; }
 
@@ -148,7 +150,7 @@ int main(int argc, char **argv)
 	vkGetImageMemoryRequirements(dev, img, &req);
 	VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
 	mai.allocationSize = req.size;
-	mai.memoryTypeIndex = memType(req.memoryTypeBits, 0);
+	mai.memoryTypeIndex = memType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 	VkDeviceMemory imem;
 	CK(vkAllocateMemory(dev, &mai, NULL, &imem));
 	CK(vkBindImageMemory(dev, img, imem, 0));
@@ -177,6 +179,61 @@ int main(int argc, char **argv)
 	VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
 	pli.pushConstantRangeCount = 1;
 	pli.pPushConstantRanges = &pr;
+	// -t: a SIZE^2 RGBA8 texture (a gradient written through a buffer copy) and a linear sampler, set 0 binding 0
+	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+	VkDescriptorSet dset = VK_NULL_HANDLE;
+	VkImage timg = VK_NULL_HANDLE;
+	struct buf tsrc = {0};
+	if (texSize) {
+		VkImageCreateInfo ti = ii;
+		ti.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+		CK(vkCreateImage(dev, &ti, NULL, &timg));
+		VkMemoryRequirements tr;
+		vkGetImageMemoryRequirements(dev, timg, &tr);
+		VkMemoryAllocateInfo tai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+		tai.allocationSize = tr.size;
+		tai.memoryTypeIndex = memType(tr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		VkDeviceMemory tmem;
+		CK(vkAllocateMemory(dev, &tai, NULL, &tmem));
+		CK(vkBindImageMemory(dev, timg, tmem, 0));
+		VkImageViewCreateInfo tvi = vi;
+		tvi.image = timg;
+		VkImageView tview;
+		CK(vkCreateImageView(dev, &tvi, NULL, &tview));
+		tsrc = mkbuf((size_t)W * H * 4);
+		for (int i = 0; i < W * H; i++) ((uint32_t *)tsrc.map)[i] = 0xff000000u | ((i % W) * 255 / W) | (((i / W) * 255 / H) << 8);
+		VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+		sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+		sci.maxLod = VK_LOD_CLAMP_NONE;
+		VkSampler smp;
+		CK(vkCreateSampler(dev, &sci, NULL, &smp));
+		VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+		VkDescriptorSetLayoutCreateInfo dli = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+		dli.bindingCount = 1;
+		dli.pBindings = &b;
+		CK(vkCreateDescriptorSetLayout(dev, &dli, NULL, &dsl));
+		VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+		VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+		dpi.maxSets = 1;
+		dpi.poolSizeCount = 1;
+		dpi.pPoolSizes = &ps;
+		VkDescriptorPool dp;
+		CK(vkCreateDescriptorPool(dev, &dpi, NULL, &dp));
+		VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+		dai.descriptorPool = dp;
+		dai.descriptorSetCount = 1;
+		dai.pSetLayouts = &dsl;
+		CK(vkAllocateDescriptorSets(dev, &dai, &dset));
+		VkDescriptorImageInfo dii = {smp, tview, VK_IMAGE_LAYOUT_GENERAL};
+		VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+		w.dstSet = dset;
+		w.descriptorCount = 1;
+		w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		w.pImageInfo = &dii;
+		vkUpdateDescriptorSets(dev, 1, &w, 0, NULL);
+		pli.setLayoutCount = 1;
+		pli.pSetLayouts = &dsl;
+	}
 	VkPipelineLayout layout;
 	CK(vkCreatePipelineLayout(dev, &pli, NULL, &layout));
 	VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
@@ -244,6 +301,19 @@ int main(int argc, char **argv)
 	di.imageMemoryBarrierCount = 1;
 	di.pImageMemoryBarriers = &ib;
 	vkCmdPipelineBarrier2(c, &di);
+	if (texSize) { // the texture: GENERAL, filled from the buffer
+		VkImageMemoryBarrier2 tb = ib;
+		tb.image = timg;
+		VkDependencyInfo tdi = di;
+		tdi.pImageMemoryBarriers = &tb;
+		vkCmdPipelineBarrier2(c, &tdi);
+		VkBufferImageCopy tc = {0};
+		tc.imageSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		tc.imageExtent = (VkExtent3D){W, H, 1};
+		vkCmdCopyBufferToImage(c, tsrc.b, timg, VK_IMAGE_LAYOUT_GENERAL, 1, &tc);
+		tb.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+		vkCmdPipelineBarrier2(c, &tdi);
+	}
 	ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
 	for (int r = 0; r < reps; r++) {
 		VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -264,6 +334,8 @@ int main(int argc, char **argv)
 		VkRect2D sc = {{0, 0}, {W, H}};
 		vkCmdSetScissor(c, 0, 1, &sc);
 		vkCmdPushConstants(c, layout, pr.stageFlags, 0, 16, pc);
+		if (dset)
+			vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &dset, 0, NULL);
 		vkCmdDraw(c, 3, 1, 0, 0);
 		vkCmdEndRendering(c);
 		vkCmdPipelineBarrier2(c, &di);
@@ -281,6 +353,14 @@ int main(int argc, char **argv)
 	CK(vkQueueWaitIdle(q));
 	double t = now() - t0;
 
+	if (texSize) { // timing run: the centre pixel must hold the gradient's middle
+		const uint8_t *cp = (const uint8_t *)out.map + 4 * ((H / 2) * W + W / 2);
+		int ok = abs(cp[0] - 127) <= 2 && abs(cp[1] - 127) <= 2 && cp[3] == 255;
+		printf("%s textured pass %dx%d on %s: centre %d %d %d %d\n", ok ? "PASS" : "FAIL", W, H, props.deviceName, cp[0], cp[1], cp[2], cp[3]);
+		if (iters)
+			printf("time %d draws+passes: %.3f us per pass\n", iters, t / iters * 1e6);
+		return ok ? 0 : 1;
+	}
 	// expected: Metal NDC -> window: x = (nx + 1) / 2 W, y = (1 - ny) / 2 H; linear interpolation (w = 1)
 	float wx[3], wy[3];
 	for (int i = 0; i < 3; i++) { wx[i] = (pos[2 * i] + 1) / 2 * W; wy[i] = (1 - pos[2 * i + 1]) / 2 * H; }

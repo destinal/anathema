@@ -946,6 +946,44 @@ int main(int argc, char **argv)
 		if (want(only, @"t2"))
 			t2Cases();
 
+		if (want(only, @"texperf")) { // per pass: a 1024^2 target filled by one linear sample per pixel (compare: vkdraw -t 1024)
+			NSError *te = nil;
+			if (!texLib) texLib = [dev newLibraryWithSource:kTexSource options:[MTLCompileOptions new] error:&te];
+			const int S = 1024;
+			id<MTLTexture> t = tex2d(MTLPixelFormatRGBA8Unorm, S, S, NO, MTLTextureUsageShaderRead);
+			NSMutableData *d = [NSMutableData dataWithLength:S * S * 4];
+			uint32_t *g = d.mutableBytes;
+			for (int i = 0; i < S * S; i++) g[i] = 0xff000000u | ((i % S) * 255 / S) | (((i / S) * 255 / S) << 8);
+			[t replaceRegion:MTLRegionMake2D(0, 0, S, S) mipmapLevel:0 withBytes:g bytesPerRow:S * 4];
+			id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA8Unorm, S, S, NO, MTLTextureUsageRenderTarget);
+			id<MTLSamplerState> s = samplerWith(MTLSamplerMinMagFilterLinear, MTLSamplerMipFilterNotMipmapped, MTLSamplerAddressModeClampToEdge,
+			                                    MTLCompareFunctionNever, 0);
+			id<MTLLibrary> keep = lib;
+			lib = texLib;
+			id<MTLRenderPipelineState> p = pipeline(@"quad_vs", @"quad_fs", MTLPixelFormatRGBA8Unorm, nil, 1, MTLPixelFormatInvalid);
+			lib = keep;
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			for (int f = 0; f < frames && p; f++) {
+				MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+				rp.colorAttachments[0].texture = rt;
+				rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+				id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+				[en setRenderPipelineState:p];
+				[en setFragmentTexture:t atIndex:0];
+				[en setFragmentSamplerState:s atIndex:0];
+				[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+				[en endEncoding];
+			}
+			CFTimeInterval t0 = CACurrentMediaTime();
+			[cb commit];
+			[cb waitUntilCompleted];
+			double us = (CACurrentMediaTime() - t0) / frames * 1e6;
+			uint8_t c[4];
+			[rt getBytes:c bytesPerRow:4 fromRegion:MTLRegionMake2D(S / 2, S / 2, 1, 1) mipmapLevel:0];
+			result("texperf", p && abs(c[0] - 127) <= 2 && abs(c[1] - 127) <= 2, @"centre %d %d %d %d", c[0], c[1], c[2], c[3]);
+			printf("time %d textured passes %dx%d: %.3f us per pass\n", frames, S, S, us);
+		}
+
 		if (want(only, @"surfperf")) { // frames into a 1280x800 IOSurface texture, each waited for (T2-G4 without CoreAnimation)
 			NSDictionary *props = @{(id)kIOSurfaceWidth: @1280, (id)kIOSurfaceHeight: @800, (id)kIOSurfaceBytesPerElement: @4,
 			                        (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')};

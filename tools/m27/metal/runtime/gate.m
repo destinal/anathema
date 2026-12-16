@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
 // gate.m: AnathemaMetal.bundle's only code. Metal loads this bundle into every process that asks for a device once
-// the kernel publishes our accelerator (boot-arg anametal=1). Until rendering exists (T2) the device must stay
-// invisible to the desktop's processes, so a process gets it only when it opts in: ANATHEMA_METAL=1 in its
-// environment, or its name in /Library/Preferences/net.summyt.anathema.metal.plist (array "Processes"); UI processes
-// never get it. Opted-in processes load the real implementation (Contents/Frameworks/libanametal.dylib: the
-// translator, LLVM's bitcode reader, the Vulkan runtime); everyone else stays as light as before.
+// the kernel publishes our accelerator (boot-arg anametal=1 or 2). Who gets the device:
+//   anametal=1 (normal builds, the "UI gate"): only processes that opt in: ANATHEMA_METAL=1 in their environment, or
+//     their name in /Library/Preferences/net.summyt.anathema.metal.plist (array "Processes"); the desktop's own
+//     processes (kNever) never get it, whatever they say.
+//   anametal=2 (the lite profile only, owner decision 2026-12-16): every process, WindowServer and UI apps included,
+//     except those named in the same plist's array "Never" or started with ANATHEMA_METAL=0 (to bisect crashes
+//     without a new stick).
+// Processes that get it load the real implementation (Contents/Frameworks/libanametal.dylib: the translator, LLVM's
+// bitcode reader, the Vulkan runtime); everyone else stays as light as before.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <dlfcn.h>
@@ -12,6 +16,8 @@
 #include <string.h>
 #include <IOKit/IOKitLib.h>
 #include <objc/message.h>
+#include <sys/sysctl.h>
+#include <stdlib.h>
 
 @interface _MTLDevice : NSObject <MTLDevice>
 @end
@@ -32,20 +38,49 @@ static const char *const kNever[] = {"WindowServer", "loginwindow", "SecurityAge
 	"UserNotificationCenter", "CoreServicesUIAgent", "Spotlight", "TextInputMenuAgent", "screencaptureui",
 	"AXVisualSupportAgent", "talagentd", "chronod", "WindowManager", NULL};
 
+// the value of the boot-arg anametal (0 when absent)
+static int bootMode(void)
+{
+	static int mode = -1;
+	if (mode >= 0)
+		return mode;
+	char args[1024] = {0};
+	size_t n = sizeof args - 1;
+	mode = 0;
+	if (sysctlbyname("kern.bootargs", args, &n, NULL, 0) == 0)
+		for (char *t = strtok(args, " "); t; t = strtok(NULL, " "))
+			if (!strncmp(t, "anametal=", 9))
+				mode = atoi(t + 9);
+	return mode;
+}
+
 static BOOL optedIn(const char **why)
 {
 	const char *me = getprogname();
+	const char *e = getenv("ANATHEMA_METAL");
+	NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
+	if (bootMode() == 2) { // lite: no UI gate
+		NSArray *never = [d[@"Never"] isKindOfClass:[NSArray class]] ? d[@"Never"] : nil;
+		if ([never containsObject:@(me)]) {
+			*why = "anametal=2, listed under Never in net.summyt.anathema.metal.plist";
+			return NO;
+		}
+		if (e && !strcmp(e, "0")) {
+			*why = "anametal=2, ANATHEMA_METAL=0";
+			return NO;
+		}
+		*why = "anametal=2 (no UI gate)";
+		return YES;
+	}
 	for (int i = 0; kNever[i]; i++)
 		if (!strcmp(me, kNever[i])) {
 			*why = "desktop process";
 			return NO;
 		}
-	const char *e = getenv("ANATHEMA_METAL");
 	if (e && !strcmp(e, "1")) {
 		*why = "ANATHEMA_METAL=1";
 		return YES;
 	}
-	NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
 	NSArray *procs = [d[@"Processes"] isKindOfClass:[NSArray class]] ? d[@"Processes"] : nil;
 	if ([procs containsObject:@(me)]) {
 		*why = "listed in net.summyt.anathema.metal.plist";
