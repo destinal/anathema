@@ -4,7 +4,7 @@
 --work, a temporary -o renamed on success, --ident <file name> only for an unsigned input (a signed one keeps its
 identifier and entitlements).
 
-usage: translate_host.py LAB TOKEN [--m27aot PATH] [--timeout SECS] [--mem GB] [--jobs N]
+usage: translate_host.py LAB TOKEN [--m27aot PATH] [--timeout SECS] [--mem GB] [--jobs N] [--nice N]
 
 LAB/apps/TOKEN/thin/X.app (prepare.py) is copied (reflink) to LAB/apps/TOKEN/test/X.app and every arm64 file
 listed in meta.json's to_translate is translated in place there.
@@ -24,6 +24,7 @@ def main(a):
     lab, token = a[0], a[1]
     m27 = opt(a, "--m27aot", os.path.join(lab, "bin", "m27aot"))
     tmo, mem, jobs = opt(a, "--timeout", 3600, int), opt(a, "--mem", 12, int), opt(a, "--jobs", 4, int)
+    nice = opt(a, "--nice", 15, int)
     out = os.path.join(lab, "out", token)
     meta = json.load(open(os.path.join(out, "meta.json")))
     app = os.path.join(lab, "apps", token, "test", meta["app"])
@@ -48,7 +49,7 @@ def main(a):
             cmd += ["--ident", name]
         # memory cap in its own scope: a runaway translation must not push the owner's desktop into swap
         wrap = ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={mem}G", "-p", "MemorySwapMax=0",
-                "nice", "-n", "10", "timeout", str(tmo)]
+                "nice", "-n", str(nice), "timeout", str(tmo)]
         t0 = time.time()
         with open(log, "w") as lf:
             lf.write(" ".join(cmd) + "\n")
