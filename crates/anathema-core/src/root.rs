@@ -352,13 +352,21 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
 /// host as before; a blob store through its entry list.
 pub(crate) fn check_inputs(inputs: &Path, store: anathema_media::m27::Store) -> Result<(Vec<Vec<(String, Loc)>>, Vec<crate::importcheck::Layer>)> {
     use crate::importcheck::{cache_files, Layer};
-    const CACHE_DIR: &str = "System/x86Support/System/Library/dyld";
+    // 26C5056a's cryptex has the stock caches in System/x86Support; 26C62 ships no x86Support and has them in
+    // System/Library/dyld: the first that has dyld_shared_cache_x86_64
+    const CACHE_DIRS: [&str; 2] = ["System/x86Support/System/Library/dyld", "System/Library/dyld"];
+    let has_main = |v: &Vec<(String, Loc)>| v.iter().any(|(n, _)| n == "dyld_shared_cache_x86_64");
     Ok(match store {
-        anathema_media::m27::Store::Tree => (vec![cache_files(&inputs.join("cryptex-rosetta").join(CACHE_DIR))], vec![Layer::Dir(inputs.join("system"))]),
+        anathema_media::m27::Store::Tree => {
+            let sets: Vec<_> = CACHE_DIRS.iter().map(|d| cache_files(&inputs.join("cryptex-rosetta").join(d))).collect();
+            let set = sets.into_iter().find(|v| has_main(v)).unwrap_or_default();
+            (vec![set], vec![Layer::Dir(inputs.join("system"))])
+        }
         anathema_media::m27::Store::Blobs | anathema_media::m27::Store::Packs => {
             let rosetta = Part::load(inputs, "cryptex-rosetta")?;
             let system = Part::load(inputs, "system")?;
-            (vec![rosetta.files_in(CACHE_DIR)], vec![Layer::Part(std::sync::Arc::new(system))])
+            let set = CACHE_DIRS.iter().map(|d| rosetta.files_in(d)).find(|v| has_main(v)).unwrap_or_default();
+            (vec![set], vec![Layer::Part(std::sync::Arc::new(system))])
         }
     })
 }
