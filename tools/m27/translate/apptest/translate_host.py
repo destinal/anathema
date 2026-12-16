@@ -20,6 +20,35 @@ def opt(a, n, d, k=str):
     return k(a[a.index(n) + 1]) if n in a else d
 
 
+def profile(f, out, lab):
+    """the m27aot process translating `f`: 5 s of `perf record` (no call graph), its top symbols to `out`"""
+    try:
+        pid = None
+        for p in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                argv = open(f"/proc/{p}/cmdline", "rb").read().split(b"\0")
+            except OSError:
+                continue
+            if len(argv) > 1 and argv[0].endswith(b"/m27aot") and argv[1] == os.fsencode(f):
+                pid = p
+                break
+        if not pid:
+            return
+        data = os.path.join(lab, "tmp", "translate.perf")
+        subprocess.run(["perf", "record", "-F", "199", "-p", pid, "-o", data, "--", "sleep", "5"],
+                       capture_output=True, timeout=60)
+        rep = subprocess.run(["perf", "report", "-i", data, "--stdio", "--sort", "symbol"], capture_output=True,
+                             text=True, timeout=120).stdout
+        top = [l.rstrip()[:220] for l in rep.splitlines() if l.strip() and not l.startswith("#")][:12]
+        rss = open(f"/proc/{pid}/status").read().split("VmRSS:")[1].split("\n")[0].strip()
+        with open(out, "w") as o:
+            o.write(f"rss {rss}\n" + "\n".join(top) + "\n")
+        os.remove(data)
+    except Exception as e:  # diagnostics only: never fail the translation over it
+        with open(out, "w") as o:
+            o.write(f"profile failed: {e}\n")
+
+
 def main(a):
     lab, token = a[0], a[1]
     m27 = opt(a, "--m27aot", os.path.join(lab, "bin", "m27aot"))
@@ -54,7 +83,15 @@ def main(a):
         with open(log, "w") as lf:
             lf.write(" ".join(cmd) + "\n")
             lf.flush()
-            rc = subprocess.run(wrap + cmd + ["--jobs", str(jobs)], stdout=lf, stderr=subprocess.STDOUT, env=env).returncode
+            pr = subprocess.Popen(wrap + cmd + ["--jobs", str(jobs)], stdout=lf, stderr=subprocess.STDOUT, env=env)
+            profiled = False
+            while pr.poll() is None:
+                time.sleep(2)
+                if not profiled and time.time() - t0 > 150:
+                    # a slow translation: which pass is it in? 5 s of perf, the hottest symbols beside the log
+                    profiled = True
+                    profile(f, os.path.join(td, f"{i:02d}.perf.txt"), lab)
+            rc = pr.returncode
         secs = round(time.time() - t0, 1)
         shutil.rmtree(work, ignore_errors=True)
         r = {"file": rel, "rc": rc, "result": EXIT.get(rc, "timeout" if rc == 124 else "killed" if rc in (137, -9)
