@@ -23,7 +23,9 @@ at its next safe point:
 | `start` | right after the loader came up, before it reads the kernel | everything: command line (also boot-uuid), patches, report mode, kernel timer, TCO |
 | `ready` | everything prepared (command line, device tree, patches, USB map, report.txt), boot services end next | command line (boot-uuid stays: the device tree has it), patches, kernel timer (if spliced in), TCO |
 
-A wake sequence that arrives between the two stops stops the loader at `ready`. The loader looks at its input
+A wake sequence that arrives between the two stops stops the loader at `ready`. The `start` stop comes a moment
+after the loader starts, and the firmware swallows what arrives before that (its boot menu reads keys), so to be sure
+to stop at `start` put `wait=N` or `wait=forever` in the file. The loader looks at its input
 whenever it prints a line and through the whole 4-second pause before boot services end, so a client that keeps
 sending the sequence always gets the `ready` stop at the latest. Once a session is open the loader answers each stop
 with a `REQ_BOOT` message whose code is the stop (1 `start`, 2 `ready`). `cont` goes on to the next stop, `boot`
