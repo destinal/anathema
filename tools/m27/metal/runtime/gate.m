@@ -12,6 +12,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <os/log.h>
 #include <string.h>
 #include <IOKit/IOKitLib.h>
@@ -98,6 +99,20 @@ static BOOL optedIn(const char **why)
 // would deallocate this one, and _MTLDevice's -dealloc expects its -init to have run.)
 + (id)allocWithZone:(NSZone *)zone
 {
+	// every instantiation is logged with its callers: CoreDisplay may ask for a device of its own
+	{
+		void *bt[10];
+		int n = backtrace(bt, 10);
+		char callers[400] = "";
+		for (int i = 1; i < n && strlen(callers) < 300; i++) {
+			Dl_info di;
+			if (!dladdr(bt[i], &di) || !di.dli_fname) continue;
+			const char *img = strrchr(di.dli_fname, '/');
+			snprintf(callers + strlen(callers), sizeof callers - strlen(callers), "%s!%s < ", img ? img + 1 : di.dli_fname,
+			         di.dli_sname ? di.dli_sname : "?");
+		}
+		os_log(gateLog(), "allocWithZone in %{public}s from %{public}s", getprogname(), callers);
+	}
 	const char *why = "";
 	if (!optedIn(&why)) {
 		os_log(gateLog(), "no Metal device for %{public}s: %{public}s", getprogname(), why);

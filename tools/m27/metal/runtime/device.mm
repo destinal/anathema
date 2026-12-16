@@ -7,6 +7,8 @@
 #import <IOKit/IOKitLib.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <execinfo.h>
+#include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <sys/sysctl.h>
 #include <algorithm>
@@ -73,6 +75,7 @@ static void anaPatchGOTs(void);
 // MTLCopyDeviceForRegistryID / MTLCreateSystemDefaultDevice / MTLCopyAllDevices are redirected to wrappers that log
 // the call and its result. Our dylib loads during the first lookup, so that one is not seen.
 #include <mach-o/dyld.h>
+#include <execinfo.h>
 #include <mach-o/getsect.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -181,8 +184,41 @@ static void anaTraceInherited(Class cls)
 	anaLog("tracing %u inherited MTLDevice/MTLDeviceSPI methods in %s", hooked, getprogname());
 }
 
+// who called (the first frames outside Metal.framework and this layer), for the identity log below
+static std::string anaCallers()
+{
+	void *bt[12];
+	int n = backtrace(bt, 12);
+	std::string r;
+	for (int i = 2; i < n && r.size() < 200; i++) {
+		Dl_info di;
+		if (!dladdr(bt[i], &di) || !di.dli_fname)
+			continue;
+		const char *img = strrchr(di.dli_fname, '/');
+		img = img ? img + 1 : di.dli_fname;
+		r += std::string(img) + "!" + (di.dli_sname ? di.dli_sname : "?") + " < ";
+	}
+	return r;
+}
+// identity calls Metal and CoreDisplay make on a device: logged once per (selector, instance, caller)
+static void anaIdentityLog(id self, const char *what, uint64_t value)
+{
+	static std::mutex lock;
+	static std::set<std::string> seen;
+	std::string callers = anaCallers();
+	char key[64];
+	snprintf(key, sizeof key, "%p %s ", (__bridge void *)self, what);
+	{
+		std::lock_guard<std::mutex> g(lock);
+		if (!seen.insert(key + callers).second)
+			return;
+	}
+	anaLog("identity: -[AnaDevice %p %s] = %llu (0x%llx) in %s, from %s", (__bridge void *)self, what, value, value, getprogname(), callers.c_str());
+}
+
 - (instancetype)initWithAcceleratorPort:(io_connect_t)port
 {
+	anaIdentityLog(self, "initWithAcceleratorPort:", port);
 	// _MTLDevice's -init runs first in every case: its -dealloc expects it
 	if (!(self = [super init]))
 		return nil;
@@ -204,15 +240,22 @@ static void anaTraceInherited(Class cls)
 - (AnaVk *)vk { return _vk; }
 
 // ---- what Metal's registration asks (PROBE.md §1, §3) ----
-- (void)_setAcceleratorService:(id)service { _accelService = service; }
+- (void)_setAcceleratorService:(id)service
+{
+	anaIdentityLog(self, "_setAcceleratorService:", (uint64_t)(uintptr_t)(__bridge void *)service);
+	_accelService = service;
+}
 - (io_connect_t)acceleratorPort
 {
-	static std::once_flag once;
-	std::call_once(once, [&] { anaLog("acceleratorPort asked: %u (0x%x) in %s", _port, _port, getprogname()); });
+	anaIdentityLog(self, "acceleratorPort", _port);
 	return _port;
 }
 - (uint64_t)featureProfile { return 0; }
-- (uint64_t)registryID { return _registryID; }
+- (uint64_t)registryID
+{
+	anaIdentityLog(self, "registryID", _registryID);
+	return _registryID;
+}
 - (NSString *)name { return _name; }
 - (NSString *)vendorName { return @"Anathema"; }
 - (NSString *)familyName { return @"Vulkan"; }
