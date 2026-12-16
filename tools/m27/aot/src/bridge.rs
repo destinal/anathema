@@ -682,12 +682,7 @@ fn c_str(s: &str) -> String {
 /// The C text of the runtime signature table for indirect calls (aot_icall looks the callee up by
 /// its dladdr symbol name): every name `csig()` knows, sorted in strcmp byte order.
 fn icsig_table() -> String {
-    let mut m: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
-    for &(n, _) in CSIGS.iter().chain(crate::csig_db::CSIG_DB.iter()) {
-        if let Some(e) = csig(n) {
-            m.entry(n).or_insert(e); // csig() already prefers CSIGS; the first insert is that one
-        }
-    }
+    let m = icsig_entries();
     let mut names = String::from("const char *const aot_icsig_names[] = {\n");
     let mut ccs = String::from("csig_cache aot_icsig_cc[] = {\n");
     for (n, e) in &m {
@@ -697,6 +692,17 @@ fn icsig_table() -> String {
     names.push_str("};\n");
     ccs.push_str("};\n");
     format!("{names}{ccs}const unsigned aot_nicsig = {};\n", m.len())
+}
+
+/// (name, encoding) for that table, in strcmp byte order (also the Cranelift glue's source).
+pub(crate) fn icsig_entries() -> Vec<(&'static str, String)> {
+    let mut m: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+    for &(n, _) in CSIGS.iter().chain(crate::csig_db::CSIG_DB.iter()) {
+        if let Some(e) = csig(n) {
+            m.entry(n).or_insert(e); // csig() already prefers CSIGS; the first insert is that one
+        }
+    }
+    m.into_iter().collect()
 }
 
 /// Emit (asm, c) for the given (index, symbol) imports.

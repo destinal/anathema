@@ -19,6 +19,8 @@ mod bridge;
 mod callsites;
 #[cfg(feature = "cranelift")]
 mod clif;
+#[cfg(feature = "cranelift")]
+mod glue;
 mod csig_db;
 mod swiftpk_db;
 mod cfg;
@@ -676,7 +678,20 @@ fn real_main() -> Result<(), String> {
         files.push(rtdir.join("aot_cxx.cpp"));
     }
     let mut inc_dir = rtdir.clone();
-    let portable_cc = if portable { Some(find_cc()?) } else { None };
+    // a missing compiler only matters if something is left to compile (the Cranelift backend needs none)
+    let mut cc_missing = None;
+    let portable_cc = if portable {
+        match find_cc() {
+            Ok(c) => Some(c),
+            Err(e) if backend == "cranelift" => {
+                cc_missing = Some(e);
+                None
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
     let mut rt_prebuilt: Vec<PathBuf> = vec![];
     if portable {
         let dir = PathBuf::from(rt_objs.or_else(|| std::env::var("M27AOT_RT_OBJS").ok()).unwrap_or_else(|| rtdir.join("prebuilt").to_string_lossy().into_owned()));
@@ -700,6 +715,50 @@ fn real_main() -> Result<(), String> {
         }
     }
 
+    // The Cranelift backend with every unit lifted needs no C compiler: the glue is made here instead of the C and asm
+    // text above (which stays written, for comparison). M27AOT_CL_CGLUE=1 keeps clang for the glue.
+    #[cfg(feature = "cranelift")]
+    if backend == "cranelift" && c_units.is_empty() && std::env::var_os("M27AOT_CL_CGLUE").is_none() {
+        let mut g = glue::In {
+            base: m.base,
+            entries: starts
+                .iter()
+                .map(|&(s, u, e)| glue::Entry {
+                    start: s,
+                    first: p.units[u].entries[0],
+                    word: e as u64 | (p.returns_plainly(&m.imports, s) as u64) << 32,
+                    typed: if typed(&s) { Some(mtypes[&s].clone()) } else { None },
+                })
+                .collect(),
+            noroom: plan.noroom.iter().copied().collect(),
+            code_lo: lo,
+            code_hi: hi,
+            name: &name,
+            eh_sect: [uw.0, uw.1, fr.0, fr.1],
+            variadic_sel: vsel.clone(),
+            targets: vec![],
+            generic: vec![],
+            stret: vec![],
+            fatal: vec![],
+            csig: vec![],
+            swiftpk: vec![],
+            valist: vec![],
+            regarg: vec![],
+            icsig: bridge::icsig_entries(),
+        };
+        let bo = clif::bridges(&imps, &hinted, &all_names, &mut g)?;
+        let go = glue::emit(&g)?;
+        for (f, b) in [("bridges.o", &bo), ("glue.o", &go)] {
+            let f = work.join(f);
+            std::fs::write(&f, b).map_err(|e| e.to_string())?;
+            extra_objs.push(f);
+        }
+        files.clear();
+        eprintln!("m27aot: glue made without a C compiler ({} bridges, {} generic)", imps.len() + hinted.len() - g.generic.len(), g.generic.len());
+    }
+    if let (Some(e), false) = (&cc_missing, files.is_empty()) {
+        return Err(e.clone());
+    }
     tm.mark("gen");
     // Compile in parallel.
     eprintln!("m27aot: compiling {} files with {jobs} jobs", files.len());

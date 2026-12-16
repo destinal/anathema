@@ -3224,3 +3224,353 @@ fn kind_name(ins: &Insn) -> String {
     let s = format!("{ins:?}");
     s.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("?").to_string()
 }
+
+// ---- bridges (what bridge.rs writes into vbridges.c), as Cranelift functions
+
+/// A helper for building one bridge: c (the cpu_t pointer) and calls into the runtime and through the glue's slots.
+struct Br<'b> {
+    b: FunctionBuilder<'b>,
+    c: Value,
+    module: &'b mut ObjectModule,
+}
+
+impl Br<'_> {
+    fn func(&mut self, name: &str, params: &[Type], ret: Option<Type>) -> FuncRef {
+        let id = self.module.declare_function(name, Linkage::Import, &sysv_sig(params, ret)).unwrap();
+        let n = self.b.func.declare_imported_user_function(UserExternalName::new(0, id.as_u32()));
+        let sig = self.b.import_signature(sysv_sig(params, ret));
+        self.b.import_function(ExtFuncData { name: ExternalName::user(n), signature: sig, colocated: true, patchable: false })
+    }
+    fn call(&mut self, name: &str, params: &[Type], ret: Option<Type>, args: &[Value]) -> Option<Value> {
+        let f = self.func(name, params, ret);
+        let call = self.b.ins().call(f, args);
+        self.b.inst_results(call).first().copied()
+    }
+    /// the address of a data symbol of the glue
+    fn data(&mut self, name: &str) -> Value {
+        let id = self.module.declare_data(name, Linkage::Import, false, false).unwrap();
+        let n = self.b.func.declare_imported_user_function(UserExternalName::new(1, id.as_u32()));
+        let gv = self.b.create_global_value(GlobalValueData::Symbol { name: ExternalName::user(n), offset: 0.into(), colocated: true, tls: false });
+        self.b.ins().symbol_value(I64, gv)
+    }
+    /// the address stored in a glue slot (an import's, bound at load time)
+    fn slot(&mut self, name: &str) -> Value {
+        let a = self.data(name);
+        self.b.ins().load(I64, MemFlagsData::trusted(), a, 0)
+    }
+    fn x(&mut self, k: usize) -> Value {
+        self.b.ins().load(I64, MemFlagsData::trusted(), self.c, (k * 8) as i32)
+    }
+    fn setx(&mut self, k: usize, v: Value) {
+        self.b.ins().store(MemFlagsData::trusted(), v, self.c, (k * 8) as i32);
+    }
+    fn k32(&mut self, v: i64) -> Value {
+        self.b.ins().iconst(I32, v)
+    }
+    fn generic(&mut self, t: Value) {
+        self.call("aot_call_generic", &[I64, I64], None, &[self.c, t]);
+    }
+    /// x86's va_list {gp_offset = 48, fp_offset = 304 (both exhausted), overflow area, reg save area = 0} on this frame
+    fn va(&mut self, overflow: Value) -> Value {
+        let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 24, 3));
+        let a = self.b.ins().stack_addr(I64, ss, 0);
+        let (gp, fp, z) = (self.k32(48), self.k32(304), self.b.ins().iconst(I64, 0));
+        self.b.ins().store(MemFlagsData::trusted(), gp, a, 0);
+        self.b.ins().store(MemFlagsData::trusted(), fp, a, 4);
+        self.b.ins().store(MemFlagsData::trusted(), overflow, a, 8);
+        self.b.ins().store(MemFlagsData::trusted(), z, a, 16);
+        a
+    }
+    /// x86 takes a by-value result's address as the first argument; arm in x8
+    fn sret_shift(&mut self) {
+        for k in (1..8).rev() {
+            let v = self.x(k - 1);
+            self.setx(k, v);
+        }
+        let v = self.x(8);
+        self.setx(0, v);
+    }
+    fn if_then(&mut self, cond: Value, body: &mut dyn FnMut(&mut Self)) {
+        let (then, next) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(cond, then, &[], next, &[]);
+        self.b.switch_to_block(then);
+        body(self);
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(next);
+    }
+}
+
+/// Define a SysV function `name` with params/ret, whose body `f` builds.
+fn define_fn(
+    module: &mut ObjectModule,
+    ctx: &mut cranelift_codegen::Context,
+    fbc: &mut FunctionBuilderContext,
+    isa: &OwnedTargetIsa,
+    name: &str,
+    params: &[Type],
+    ret: Option<Type>,
+    f: &mut dyn FnMut(&mut Br, &[Value]),
+) -> Result<(), String> {
+    let sig = sysv_sig(params, ret);
+    let id = module.declare_function(name, Linkage::Export, &sig).map_err(|e| e.to_string())?;
+    ctx.clear();
+    ctx.func = ir::Function::with_name_signature(UserFuncName::user(0, id.as_u32()), sig);
+    {
+        let mut b = FunctionBuilder::new(&mut ctx.func, fbc);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let ps: Vec<Value> = b.block_params(entry).to_vec();
+        let mut br = Br { c: ps[0], b, module };
+        f(&mut br, &ps);
+        if ret.is_none() {
+            br.b.ins().return_(&[]);
+        }
+        br.b.seal_all_blocks();
+        br.b.finalize(isa.frontend_config());
+    }
+    module.define_function(id, ctx).map_err(|e| format!("{name}: {e:?}"))?;
+    Ok(())
+}
+
+/// The bridges of `imps` (lifted code calls them), the hinted ones, and aot_regarg_call over every import name, as one
+/// object; fills in what the glue object must provide for them (slots, strings, caches, generic asm bridges).
+pub fn bridges(
+    imps: &[(usize, String)],
+    hinted: &[(usize, String, crate::bridge::Extra)],
+    all_names: &[&str],
+    g: &mut crate::glue::In,
+) -> Result<Vec<u8>, String> {
+    use crate::bridge::{classify, Kind};
+    use crate::glue as gl;
+    let isa = isa()?;
+    let builder = ObjectBuilder::new(isa.clone(), "m27aot-bridges", cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?;
+    let mut module = ObjectModule::new(builder);
+    let mut ctx = cranelift_codegen::Context::new();
+    let mut fbc = FunctionBuilderContext::new();
+    let mut targets: BTreeSet<(usize, String)> = BTreeSet::new();
+    let c1 = [I64];
+    for (i, name) in imps {
+        let i = *i;
+        let x = crate::x86names::x86_name(name);
+        let bname = format!("B_{i}");
+        let ts = gl::target_slot(i);
+        let kind = classify(name);
+        if !matches!(kind, Kind::Generic | Kind::Chkstk | Kind::Tlv | Kind::RegArg(_) | Kind::VaList(..)) {
+            targets.insert((i, x.clone()));
+        }
+        let mut body: Box<dyn FnMut(&mut Br, &[Value])> = match kind {
+            Kind::Generic => {
+                g.generic.push((i, x.clone()));
+                continue;
+            }
+            Kind::Fatal => {
+                g.fatal.push((i, x.clone()));
+                let n = gl::fatal_name(i);
+                Box::new(move |b, _| {
+                    let s = b.data(&n);
+                    b.call("aot_fatal_call", &[I64, I64], None, &[b.c, s]);
+                    let t = b.slot(&ts);
+                    b.generic(t);
+                })
+            }
+            Kind::Chkstk => Box::new(|b, _| {
+                b.call("aot_chkstk", &[I64], None, &[b.c]);
+            }),
+            Kind::Tlv => Box::new(|b, _| {
+                b.call("aot_tlv", &[I64], None, &[b.c]);
+            }),
+            Kind::RegArg(r) => {
+                g.valist.push((i, format!("_{}", r.func)));
+                let f = gl::valist_fn(i);
+                Box::new(move |b, _| {
+                    let p = b.slot(&f);
+                    let a = b.x(r.reg);
+                    let mut sig = sysv_sig(&[I64], if r.ret { Some(I64) } else { None });
+                    sig.call_conv = CallConv::SystemV;
+                    let sr = b.b.import_signature(sig);
+                    let call = b.b.ins().call_indirect(sr, p, &[a]);
+                    if r.ret {
+                        let v = b.b.inst_results(call)[0];
+                        b.setx(0, v);
+                    }
+                })
+            }
+            Kind::MsgSend { super2 } => {
+                let st = if super2 { "_objc_msgSendSuper2_stret" } else { "_objc_msgSend_stret" };
+                g.stret.push((i, st.to_string()));
+                let ss = gl::stret_slot(i);
+                Box::new(move |b, _| {
+                    let t = b.slot(&ts);
+                    let s = b.slot(&ss);
+                    let k = b.k32(super2 as i64);
+                    b.call("aot_msgsend", &[I64, I64, I64, I32], None, &[b.c, t, s, k]);
+                })
+            }
+            Kind::TakesVaList(k) => Box::new(move |b, _| {
+                let ov = b.x(k);
+                let va = b.va(ov);
+                b.setx(k, va);
+                let t = b.slot(&ts);
+                b.generic(t);
+            }),
+            Kind::RetExt(e) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                b.generic(t);
+                let x0 = b.x(0);
+                let v = match e {
+                    'c' | 's' => {
+                        let n = b.b.ins().ireduce(if e == 'c' { I8 } else { I16 }, x0);
+                        let w = b.b.ins().sextend(I32, n);
+                        b.b.ins().uextend(I64, w)
+                    }
+                    'S' => {
+                        let n = b.b.ins().ireduce(I16, x0);
+                        b.b.ins().uextend(I64, n)
+                    }
+                    _ => {
+                        let n = b.b.ins().ireduce(I8, x0);
+                        b.b.ins().uextend(I64, n)
+                    }
+                };
+                b.setx(0, v);
+            }),
+            Kind::SwiftPk(pk) => {
+                g.swiftpk.push((i, pk));
+                let p = gl::swift_pk(i);
+                let n = pk.len() as i64;
+                Box::new(move |b, _| {
+                    let t = b.slot(&ts);
+                    let a = b.data(&p);
+                    let k = b.k32(n);
+                    b.call("aot_call_swiftpk", &[I64, I64, I64, I32], None, &[b.c, t, a, k]);
+                })
+            }
+            Kind::SretX8 => Box::new(move |b, _| {
+                b.sret_shift();
+                let t = b.slot(&ts);
+                b.generic(t);
+            }),
+            Kind::ReturnsThis => Box::new(move |b, _| {
+                let me = b.x(0);
+                let t = b.slot(&ts);
+                b.generic(t);
+                let exc = b.b.ins().load(I64, MemFlagsData::trusted(), b.c, -8);
+                let none = b.b.ins().icmp_imm(IntCC::Equal, exc, 0);
+                b.if_then(none, &mut |b| b.setx(0, me));
+            }),
+            Kind::VaFmt(n, f, flavor) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                let (a, f2, fl) = (b.k32(n as i64), b.k32(f as i64), b.k32(flavor as i64));
+                b.call("aot_call_fmt", &[I64, I64, I32, I32, I32], None, &[b.c, t, a, f2, fl]);
+            }),
+            Kind::VaPairs(n, dbl) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                let (a, d) = (b.k32(n as i64), b.k32(dbl as i64));
+                b.call("aot_call_pairs", &[I64, I64, I32, I32], None, &[b.c, t, a, d]);
+            }),
+            Kind::VaList(n, v) => {
+                g.valist.push((i, format!("_{v}")));
+                let f = gl::valist_fn(i);
+                Box::new(move |b, _| {
+                    let p = b.slot(&f);
+                    let sp = b.b.ins().load(I64, MemFlagsData::trusted(), b.c, 248);
+                    let va = b.va(sp);
+                    let mut args: Vec<Value> = (0..n).map(|k| b.x(k)).collect();
+                    args.push(va);
+                    let ps = vec![I64; n + 1];
+                    let sr = b.b.import_signature(sysv_sig(&ps, Some(I64)));
+                    let call = b.b.ins().call_indirect(sr, p, &args);
+                    let r = b.b.inst_results(call)[0];
+                    b.setx(0, r);
+                })
+            }
+            Kind::Csig(enc) => {
+                g.csig.push((i, enc));
+                let cs = gl::csig_cache(i);
+                Box::new(move |b, _| {
+                    let t = b.slot(&ts);
+                    let a = b.data(&cs);
+                    b.call("aot_call_csig", &[I64, I64, I64], None, &[b.c, t, a]);
+                })
+            }
+            Kind::CsigVa(enc, n) => {
+                g.csig.push((i, enc));
+                let cs = gl::csig_cache(i);
+                Box::new(move |b, _| {
+                    let t = b.slot(&ts);
+                    let a = b.data(&cs);
+                    let k = b.k32(n as i64);
+                    b.call("aot_call_csig_va", &[I64, I64, I64, I32], None, &[b.c, t, a, k]);
+                })
+            }
+            Kind::VaInt(n) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                let k = b.k32(n as i64);
+                b.call("aot_call_vaint", &[I64, I64, I32], None, &[b.c, t, k]);
+            }),
+        };
+        define_fn(&mut module, &mut ctx, &mut fbc, &isa, &bname, &c1, None, &mut *body)?;
+    }
+    // hinted: a va_list argument and/or a result in memory, for x86 callees only (bridge.rs emit_hinted)
+    for (i, name, x) in hinted {
+        let i = *i;
+        targets.insert((i, crate::x86names::x86_name(name)));
+        let ts = gl::target_slot(i);
+        let this = crate::itanium::returns_this(name);
+        let x = *x;
+        define_fn(&mut module, &mut ctx, &mut fbc, &isa, &x.bridge(i), &c1, None, &mut |b, _| {
+            let t = b.slot(&ts);
+            let entry = b.call("aot_is_entry", &[I64], Some(I32), &[t]).unwrap();
+            let x86 = b.b.ins().icmp_imm(IntCC::Equal, entry, 0);
+            if let Some(k) = x.va_list {
+                let k = k as usize;
+                let ov = b.x(k);
+                let va = b.va(ov);
+                b.if_then(x86, &mut |b| b.setx(k, va));
+            }
+            let me = b.x(0);
+            if x.sret {
+                b.if_then(x86, &mut |b| b.sret_shift());
+            }
+            b.generic(t);
+            if this {
+                let exc = b.b.ins().load(I64, MemFlagsData::trusted(), b.c, -8);
+                let none = b.b.ins().icmp_imm(IntCC::Equal, exc, 0);
+                b.if_then(none, &mut |b| b.setx(0, me));
+            }
+        })?;
+    }
+    // aot_regarg_call(c, target): the register-argument entry points among all imports
+    let found: std::collections::BTreeMap<&str, crate::bridge::RegArg> =
+        all_names.iter().filter_map(|&n| crate::bridge::reg_arg(n).map(|r| (n, r))).collect();
+    let found: Vec<(String, crate::bridge::RegArg)> = found.into_iter().map(|(n, r)| (n.to_string(), r)).collect();
+    for (n, r) in &found {
+        g.regarg.push((n.clone(), format!("_{}", r.func)));
+    }
+    define_fn(&mut module, &mut ctx, &mut fbc, &isa, "aot_regarg_call", &[I64, I64], Some(I32), &mut |b, ps| {
+        let target = ps[1];
+        for (k, (_, r)) in found.iter().enumerate() {
+            let a = b.slot(&gl::regarg_name(k));
+            let hit = b.b.ins().icmp(IntCC::Equal, target, a);
+            let (then, next) = (b.b.create_block(), b.b.create_block());
+            b.b.ins().brif(hit, then, &[], next, &[]);
+            b.b.switch_to_block(then);
+            let p = b.slot(&gl::regarg_fn(k));
+            let arg = b.x(r.reg);
+            let sr = b.b.import_signature(sysv_sig(&[I64], if r.ret { Some(I64) } else { None }));
+            let call = b.b.ins().call_indirect(sr, p, &[arg]);
+            if r.ret {
+                let v = b.b.inst_results(call)[0];
+                b.setx(0, v);
+            }
+            let one = b.k32(1);
+            b.b.ins().return_(&[one]);
+            b.b.switch_to_block(next);
+        }
+        let z = b.k32(0);
+        b.b.ins().return_(&[z]);
+    })?;
+    g.targets.extend(targets);
+    module.finish().emit().map_err(|e| e.to_string())
+}
