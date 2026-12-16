@@ -142,6 +142,12 @@ def classify(lab, token, run_name):
             # SIGKILL: the kernel's OOM killer at the scope's memory cap (translate_host's --mem); 124 or SIGTERM: the
             # time limit (or stopped at it by hand)
             why = "out of memory (scope memory cap)" if main["rc"] in (137, -9) else "timeout (time limit)"
+            # the automatic profile of a slow translation (translate_host.py): the hottest named symbol
+            pf = text(os.path.join(d, "translate", "00.perf.txt"))
+            hot = next((re.sub(r"\s+-\s+-.*", "", l.split("[.] ", 1)[1]).strip()[:120] for l in pf.splitlines()
+                        if "[.] " in l and not re.search(r"\[\.\] 0x[0-9a-f]+\s", l)), None)
+            if hot:
+                main = dict(main, tail=(main.get("tail") or []) + [f"perf: {hot}"])
             r.update(outcome="translate-fail", signature=f"translate {why}",
                      detail=f"stopped after {main['secs']} s: " + " / ".join(main.get("tail") or [])[-300:])
             return r
