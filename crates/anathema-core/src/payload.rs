@@ -30,7 +30,7 @@ macro_rules! patch {
 
 /// 27.3 26C62 (cache 2faf0e8b-2109-3e8d-a587-e0885e369d8f): the file offsets gen_cache.py's symbol lookup gives for its
 /// sites, with the same expected bytes (tools/m27/r273/PORT-26C62.md). A new build needs new offsets here.
-const PATCHES: [Patch; 13] = [
+const PATCHES: [Patch; 14] = [
     patch!("", 127225696, [0x80, 0x3d, 0x16], [0x31, 0xc0, 0xc3], "fix40 CoreDisplay UseIOPresentment() -> false"),
     patch!("", 127452752, [0x80, 0xb8, 0x4c, 0x01, 0x00, 0x00, 0x01, 0x74, 0x0a], [0x80, 0xb8, 0x4c, 0x01, 0x00, 0x00, 0x01, 0x90, 0x90], "fix42 MetalDevice assert"),
     patch!("", 96375315, [0xe8, 0xc0, 0x30, 0xfa, 0xff, 0x41, 0x80, 0x7c, 0x24, 0x34, 0x01], [0x0f, 0x1f, 0x44, 0x00, 0x00, 0x41, 0x80, 0x7c, 0x24, 0x34, 0x01], "fix43 SkyLight display-state header decode"),
@@ -44,6 +44,10 @@ const PATCHES: [Patch; 13] = [
     patch!("", 133768188, [0x85, 0xc0, 0x75, 0x10], [0x85, 0xc0, 0xeb, 0x10], "fix273y libxpc _xpc_objc_main sandbox_check trap skipped"),
     patch!("", 99429317, [0x84, 0xc0, 0x74, 0x2e], [0x84, 0xc0, 0xeb, 0x2e], "fix273cs SkyLight XSecureCursorPositionTakeAssertion refused"),
     patch!("", 144140761, [0x9b, 0x04, 0x00, 0x00, 0x00], [0x1b, 0x48, 0x1b, 0xbc, 0xfa], "unwind273 libdispatch CIE personality -> ___objc_personality_v0"),
+    // corespotlightd crash-loops on 26C62 around the compiledRankingFactsConfiguration send (aiyan's #199, checked
+    // against the real 26C62 cache): `call r15` becomes `xor eax, eax; nop`, so the send yields nil; the store after
+    // it is left as it was
+    patch!(".02", 8369072, [0x41, 0xff, 0xd7, 0x48, 0x89, 0x83, 0x70, 0x01, 0x00, 0x00], [0x31, 0xc0, 0x90, 0x48, 0x89, 0x83, 0x70, 0x01, 0x00, 0x00], "fix273sq SpotlightDaemon compiledRankingFactsConfiguration send -> nil"),
 ];
 
 fn caches() -> Vec<String> {
@@ -446,5 +450,26 @@ mod tests {
         assert_eq!(base64(b"ab"), "YWI=");
         assert_eq!(base64(b"abc"), "YWJj");
         assert!(wallpaper_index().unwrap().starts_with(b"bplist00"));
+    }
+
+    /// fix273sq (aiyan's #199) is in the table, on the .02 file, the same length both ways, and changes only the call.
+    #[test]
+    fn fix273sq_is_well_formed() {
+        let p = PATCHES.iter().find(|p| p.what.starts_with("fix273sq")).expect("fix273sq in the table");
+        assert_eq!((p.file, p.at), (".02", 8369072));
+        assert_eq!(p.old.len(), p.new.len());
+        assert_eq!(p.old, [0x41, 0xff, 0xd7, 0x48, 0x89, 0x83, 0x70, 0x01, 0x00, 0x00]);
+        assert_eq!(p.new, [0x31, 0xc0, 0x90, 0x48, 0x89, 0x83, 0x70, 0x01, 0x00, 0x00]);
+        assert_eq!(p.old[3..], p.new[3..], "only the call instruction changes");
+        // every patch: same length, really a change, no two on overlapping bytes of the same file
+        for a in &PATCHES {
+            assert_eq!(a.old.len(), a.new.len(), "{}", a.what);
+            assert_ne!(a.old, a.new, "{}", a.what);
+            for b in &PATCHES {
+                if !std::ptr::eq(a, b) && a.file == b.file {
+                    assert!(a.at + a.old.len() as u64 <= b.at || b.at + b.old.len() as u64 <= a.at, "{} overlaps {}", a.what, b.what);
+                }
+            }
+        }
     }
 }
