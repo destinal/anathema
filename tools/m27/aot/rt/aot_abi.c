@@ -1148,3 +1148,59 @@ u64 aot_xstr_ret(u64 s) {
     __atomic_clear(&aot_xret_lock, __ATOMIC_RELEASE);
     return r;
 }
+
+/* SSLCipherSuite is uint16_t on arm64 macOS and uint32_t on x86_64 (Security/CipherSuite.h). The SecureTransport calls
+ * that pass arrays of it, or a pointer to one, get a buffer of the x86_64 width and the values copied over (KeyEcho
+ * callocs SSLGetNumberEnabledCiphers x 2 bytes, and SSLGetEnabledCiphers wrote 4-byte entries into it: a damaged heap).
+ *   how 0: SSLGetEnabledCiphers / SSLGetSupportedCiphers (ctx, SSLCipherSuite *out, size_t *n in/out)
+ *   how 1: SSLSetEnabledCiphers (ctx, const SSLCipherSuite *in, size_t n)
+ *   how 2: SSLGetNegotiatedCipher (ctx, SSLCipherSuite *out)
+ * A callee that was recompiled too (aot_is_entry) is arm code and gets the arguments as they are. */
+void aot_ssl_cipher(cpu_t *c, u64 target, u32 how) {
+    if (aot_is_entry(target)) {
+        aot_call_generic(c, target);
+        return;
+    }
+    if (how == 0) {
+        uint16_t *arm = (uint16_t *)c->x[1];
+        size_t *np = (size_t *)c->x[2];
+        size_t cap = np ? *np : 0;
+        uint32_t *w = arm && cap ? calloc(cap, sizeof *w) : NULL;
+        if (arm && cap && !w) {
+            c->x[0] = (u64)(int64_t)-108; /* memFullErr */
+            return;
+        }
+        if (w)
+            c->x[1] = (u64)w;
+        aot_call_generic(c, target);
+        if (w) {
+            size_t n = *np < cap ? *np : cap;
+            if (!CEXC(c))
+                for (size_t i = 0; i < n; i++)
+                    arm[i] = (uint16_t)w[i];
+            free(w);
+        }
+    } else if (how == 1) {
+        const uint16_t *arm = (const uint16_t *)c->x[1];
+        size_t n = c->x[2];
+        uint32_t *w = arm && n ? calloc(n, sizeof *w) : NULL;
+        if (arm && n && !w) {
+            c->x[0] = (u64)(int64_t)-108;
+            return;
+        }
+        for (size_t i = 0; w && i < n; i++)
+            w[i] = arm[i];
+        if (w)
+            c->x[1] = (u64)w;
+        aot_call_generic(c, target);
+        free(w);
+    } else {
+        uint16_t *arm = (uint16_t *)c->x[1];
+        uint32_t v = 0;
+        if (arm)
+            c->x[1] = (u64)&v;
+        aot_call_generic(c, target);
+        if (arm && !CEXC(c))
+            *arm = (uint16_t)v;
+    }
+}
