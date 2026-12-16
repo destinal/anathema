@@ -3,6 +3,7 @@
 #import "runtime.h"
 #import <objc/runtime.h>
 #include <map>
+#include <atomic>
 #include <set>
 #include <string>
 
@@ -94,6 +95,18 @@ __attribute__((constructor)) static void anaHookUnrecognized(void)
 }
 
 - (AnaDevice *)anaDevice { return _dev; }
+- (uint64_t)globalTraceObjectID // SPI: an id unique to the object (capture/trace tools and MPS ask for it)
+{
+	static std::atomic<uint64_t> next{1};
+	@synchronized(self) {
+		NSNumber *n = objc_getAssociatedObject(self, @selector(globalTraceObjectID));
+		if (!n) {
+			n = @(next++);
+			objc_setAssociatedObject(self, @selector(globalTraceObjectID), n, OBJC_ASSOCIATION_RETAIN);
+		}
+		return n.unsignedLongLongValue;
+	}
+}
 - (id<MTLDevice>)device { return _dev; }
 
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)s

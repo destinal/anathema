@@ -510,6 +510,7 @@ destinationBytesPerImage:(NSUInteger)bpi
 // ---- command buffer --------------------------------------------------------------------------------------
 
 @implementation AnaCommandBuffer {
+	NSMutableDictionary *_userDictionary;
 	AnaCommandQueue *_queue;
 	AnaVk *_vk;
 	BOOL _retained;
@@ -957,6 +958,20 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	dispatch_group_leave(_completedDone);
 	_slotHeld = NO;
 	[_queue releaseSlot];
+}
+
+// SPI WindowServer/MPS use: a per-command-buffer dictionary, and commit that returns once the work is submitted
+- (NSMutableDictionary *)userDictionary
+{
+	@synchronized(self) {
+		if (!_userDictionary) _userDictionary = [NSMutableDictionary dictionary];
+		return _userDictionary;
+	}
+}
+- (void)commitAndWaitUntilSubmitted
+{
+	[self commit];
+	[self waitUntilScheduled];
 }
 
 - (void)waitUntilScheduled
