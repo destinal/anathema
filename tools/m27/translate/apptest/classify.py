@@ -146,6 +146,12 @@ def classify(lab, token, run_name):
         reps = [load(p, {}) for p in glob.glob(os.path.join(gt, "logs", "*.json"))]
         r["translate_failed_files"] = sum(1 for x in reps if not x.get("ok"))
     rd = os.path.join(d, run_name)
+    vh = load(os.path.join(d, "verify-host.json"))
+    if run_name == "run" and vh and not vh["valid"] and not os.path.exists(os.path.join(rd, "run.json")):
+        bad = [f"{f['path']}: {f['verdict']}" for f in vh["files"] if f["verdict"].startswith("FAIL")]
+        r.update(outcome="invalid-x86", signature="invalid test: untranslated x86 code present", verify_host="FAIL",
+                 detail="host: " + "; ".join(bad)[:600])
+        return r
     voids = sorted(glob.glob(rd + "-void-*"))
     if voids:  # earlier runs that the guest's panic/reboot voided (kept by batch.sh): noted in the row
         r["void_runs"] = len(voids)

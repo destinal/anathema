@@ -213,7 +213,10 @@ def main(lab, token, keep):
     shutil.rmtree(os.path.dirname(test), ignore_errors=True); os.makedirs(os.path.dirname(test))
     run("cp", "-a", "--reflink=auto", orig, test)
     thinned = 0
-    if meta["kind"] == "universal-thinned":
+    # every Mach-O with an arm64 slice is thinned and translated, also in an arm64-only app: its bundled universal
+    # frameworks (often Sparkle) would otherwise run the developer's own x86_64 code (the daemon leaves such files
+    # native by design; this test must not run them)
+    if meta["kind"] in ("universal-thinned", "arm64-only"):
         for mm in machos:
             arm = [a for a in mm["archs"] if a.startswith("arm64")]
             if len(mm["archs"]) > 1 and arm:
@@ -221,9 +224,7 @@ def main(lab, token, keep):
                 run("llvm-lipo", p, "-thin", "arm64" if "arm64" in arm else arm[0], "-output", p + ".thin")
                 os.chmod(p + ".thin", os.stat(p).st_mode & 0o7777); os.replace(p + ".thin", p); thinned += 1
     meta["thinned_files"] = thinned
-    to_translate = [mm["path"] for mm in machos
-                    if any(a.startswith("arm64") for a in mm["archs"]) and
-                    (meta["kind"] == "universal-thinned" or "x86_64" not in mm["archs"])]
+    to_translate = [mm["path"] for mm in machos if any(a.startswith("arm64") for a in mm["archs"])]
     meta["to_translate"] = to_translate
     json.dump(meta, open(os.path.join(out, "meta.json"), "w"), indent=1)
     print(f"{token}: {meta['kind']}, {len(machos)} Mach-O, {len(to_translate)} to translate, uses {meta['uses']}")
