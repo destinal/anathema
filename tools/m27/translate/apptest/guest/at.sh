@@ -25,8 +25,10 @@ HERE=$(cd "$(/usr/bin/dirname "$0")" && pwd -P)
 DR="$HOMEU/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports"
 # -H: the user's HOME. Without it sudo keeps root's (/var/root), and `open` hands that environment on to the app
 asuser() { /bin/launchctl asuser "$U" /usr/bin/sudo -H -u "$UN" "$@"; }
-pids() { # APP EXE: pids of the bundle's main executable
-	/bin/ps -axo pid=,comm= | /usr/bin/awk -v t="$1/Contents/MacOS/$2" 'index($0, t) && substr($0, length($0) - length(t) + 1) == t {print $1}'
+pids() { # APP EXE: pids of the bundle's main executable (also started by a launcher script as `./EXE`, as Gearboy's
+	# run.sh does after a cd into Contents/MacOS)
+	/bin/ps -axo pid=,comm= | /usr/bin/awk -v t="$1/Contents/MacOS/$2" -v r="./$2" '
+		(index($0, t) && substr($0, length($0) - length(t) + 1) == t) || $2 == r {print $1}'
 }
 reports() { /bin/ls $DR 2>/dev/null | /usr/bin/grep '\.ips$' | /usr/bin/sort; }
 
