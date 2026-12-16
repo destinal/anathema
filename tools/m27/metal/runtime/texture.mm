@@ -51,6 +51,9 @@ static VkComponentSwizzle swz(MTLTextureSwizzle s)
 	}
 }
 
+static std::mutex gSurfaceImagesLock;
+static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInteger, NSUInteger>, std::weak_ptr<AnaImage>> gSurfaceImages;
+
 @implementation AnaTexture {
 	std::shared_ptr<AnaImage> _img;
 	MTLTextureType _type;
@@ -146,6 +149,19 @@ static VkComponentSwizzle swz(MTLTextureSwizzle s)
 	if ((_usage & MTLTextureUsageShaderWrite) && !(u & VK_IMAGE_USAGE_STORAGE_BIT))
 		anaLog("newTexture: pixel format %lu has no shader writes on this device", (unsigned long)_pf);
 	img->usage = u;
+	// an IOSurface wrapped again (CoreAnimation and WindowServer make a new texture per use) shares the image the
+	// earlier texture made: no new VkImage, no clear-and-wait, and the surface's seed is tracked once
+	std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInteger, NSUInteger> skey;
+	if (surf) {
+		skey = {IOSurfaceGetID(surf), (uint32_t)plane, (int)_fmt->vk, (uint32_t)u, _width, _height, _levels};
+		std::lock_guard<std::mutex> g(gSurfaceImagesLock);
+		auto it = gSurfaceImages.find(skey);
+		if (it != gSurfaceImages.end())
+			if (auto shared = it->second.lock()) {
+				_img = shared;
+				return self;
+			}
+	}
 	VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
 	VkImageFormatListCreateInfo fl{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
 	VkFormat list[2] = {_fmt->vk, VK_FORMAT_UNDEFINED};
@@ -227,6 +243,12 @@ static VkComponentSwizzle swz(MTLTextureSwizzle s)
 		vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 	});
 	_img = img;
+	if (surf) {
+		std::lock_guard<std::mutex> g(gSurfaceImagesLock);
+		for (auto it = gSurfaceImages.begin(); it != gSurfaceImages.end();) // drop the dead ones as we go
+			it = it->second.expired() ? gSurfaceImages.erase(it) : std::next(it);
+		gSurfaceImages[skey] = img;
+	}
 	return self;
 }
 
