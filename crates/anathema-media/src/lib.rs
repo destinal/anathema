@@ -20,3 +20,4 @@ pub mod plist_io;
 pub mod readat;
 pub mod zip;
 pub mod tahoe;
+pub mod trustcache;

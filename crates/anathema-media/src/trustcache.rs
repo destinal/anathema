@@ -1,0 +1,519 @@
+//! The build-time trust cache: the cdhashes of the programs this build put on the system volume, for AnathemaAMFI
+//! to answer AMFI call 95 ("is this cdhash in a trust cache?") with, so that `anchor apple` requirements pass for
+//! exactly these binaries (clean-room spec 04-design.md, owner decisions D1 and D6).
+//!
+//! What goes in (D1): every x86_64 slice m27aot produced (the paths of the payload's aot/list.tsv), and every x86_64
+//! slice Apple ships that we install unchanged (Apple's CMS signature, page hashes still matching). Nothing else:
+//! our own helpers, unsigned files and Apple binaries we changed and re-signed stay out.
+//!
+//! File format (ours, little-endian; mirrors the published v1 trust cache entry):
+//!   header  32 bytes: "ANTC", version u32 = 1, build UUID (16 bytes, RFC 4122 byte order: the hex digits of the
+//!           text form in order), entry count u32, reserved u32 = 0
+//!   entries count x 22 bytes: cdhash (20), hash type (1: 1 SHA-1, 2 SHA-256, 3 SHA-256 truncated, 4 SHA-384),
+//!           flags (1: bit 0 m27aot output, bit 1 Apple original shipped unchanged, bit 2 do not mark platform at
+//!           exec); sorted ascending by cdhash bytes, no duplicates
+//!   trailer SHA-256 of everything before it (a corruption check, not a signature)
+//! The same bytes are compiled into AnathemaAMFI (tools/m27/kext/AnathemaAMFI/trustcache.c reads them).
+
+use anyhow::{bail, ensure, Context, Result};
+use sha1::Digest;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+pub const MAGIC: &[u8; 4] = b"ANTC";
+pub const VERSION: u32 = 1;
+pub const HEADER_LEN: usize = 32;
+pub const ENTRY_LEN: usize = 22;
+pub const TRAILER_LEN: usize = 32;
+/// more than any system volume has Mach-O slices; the kext refuses bigger tables too
+pub const MAX_ENTRIES: usize = 1 << 20;
+
+pub const FLAG_M27AOT: u8 = 1;
+pub const FLAG_APPLE: u8 = 2;
+pub const FLAG_NO_PLATFORM: u8 = 4;
+
+pub const HASH_SHA1: u8 = 1;
+pub const HASH_SHA256: u8 = 2;
+pub const HASH_SHA256_TRUNCATED: u8 = 3;
+pub const HASH_SHA384: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Entry {
+    pub cdhash: [u8; 20],
+    pub hash_type: u8,
+    pub flags: u8,
+}
+
+/// "11111111-2222-3333-4444-555555555555" -> its 16 bytes in text order
+pub fn parse_uuid(s: &str) -> Result<[u8; 16]> {
+    let h: String = s.trim().chars().filter(|&c| c != '-').collect();
+    ensure!(h.len() == 32 && s.trim().len() == 36 && h.chars().all(|c| c.is_ascii_hexdigit()), "not a uuid: {s:?}");
+    let mut u = [0u8; 16];
+    for (i, b) in u.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16)?;
+    }
+    Ok(u)
+}
+
+pub fn uuid_text(u: &[u8; 16]) -> String {
+    let h = crate::hash::hex(u).to_uppercase();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// The file for these entries: sorted, the flags of a cdhash seen more than once (the same binary at two paths)
+/// merged. Two hash types for one cdhash would be a 160-bit collision: refused.
+pub fn encode(uuid: &[u8; 16], entries: &[Entry]) -> Result<Vec<u8>> {
+    let mut by: BTreeMap<[u8; 20], Entry> = BTreeMap::new();
+    for e in entries {
+        ensure!((HASH_SHA1..=HASH_SHA384).contains(&e.hash_type), "hash type {} unknown", e.hash_type);
+        match by.get_mut(&e.cdhash) {
+            Some(old) => {
+                ensure!(old.hash_type == e.hash_type, "cdhash {} listed with hash types {} and {}", crate::hash::hex(&e.cdhash), old.hash_type, e.hash_type);
+                old.flags |= e.flags;
+            }
+            None => {
+                by.insert(e.cdhash, *e);
+            }
+        }
+    }
+    ensure!(by.len() <= MAX_ENTRIES, "{} entries, more than {MAX_ENTRIES}", by.len());
+    let mut out = Vec::with_capacity(HEADER_LEN + by.len() * ENTRY_LEN + TRAILER_LEN);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(uuid);
+    out.extend_from_slice(&(by.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for e in by.values() {
+        out.extend_from_slice(&e.cdhash);
+        out.push(e.hash_type);
+        out.push(e.flags);
+    }
+    let t = sha2::Sha256::digest(&out);
+    out.extend_from_slice(&t);
+    Ok(out)
+}
+
+/// Read a file back with every check the kext makes (fail closed: any error means no table at all).
+pub fn decode(b: &[u8]) -> Result<([u8; 16], Vec<Entry>)> {
+    ensure!(b.len() >= HEADER_LEN + TRAILER_LEN, "too short ({} bytes)", b.len());
+    ensure!(&b[0..4] == MAGIC, "bad magic");
+    let le = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    ensure!(le(4) == VERSION, "version {} (want {VERSION})", le(4));
+    let n = le(24) as usize;
+    ensure!(le(28) == 0, "reserved field is not 0");
+    ensure!(n <= MAX_ENTRIES, "{n} entries, more than {MAX_ENTRIES}");
+    ensure!(b.len() == HEADER_LEN + n * ENTRY_LEN + TRAILER_LEN, "size {} does not fit {n} entries", b.len());
+    let body = &b[..b.len() - TRAILER_LEN];
+    ensure!(sha2::Sha256::digest(body)[..] == b[body.len()..], "trailer checksum does not match");
+    let uuid: [u8; 16] = b[8..24].try_into().unwrap();
+    let mut v: Vec<Entry> = Vec::with_capacity(n);
+    for i in 0..n {
+        let e = &b[HEADER_LEN + i * ENTRY_LEN..][..ENTRY_LEN];
+        let ent = Entry { cdhash: e[..20].try_into().unwrap(), hash_type: e[20], flags: e[21] };
+        if let Some(p) = v.last() {
+            ensure!(p.cdhash < ent.cdhash, "entries not sorted or duplicated at {i}");
+        }
+        v.push(ent);
+    }
+    Ok((uuid, v))
+}
+
+// ------------------------------------------------------------------------------------------------ Mach-O signatures
+
+const CPU_X86_64: u32 = 0x0100_0007;
+const LC_CODE_SIGNATURE: u32 = 0x1d;
+const CS_ADHOC: u32 = 0x2;
+
+fn be32(b: &[u8], o: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(b.get(o..o.checked_add(4)?)?.try_into().ok()?))
+}
+fn le32(b: &[u8], o: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(o..o.checked_add(4)?)?.try_into().ok()?))
+}
+
+/// The x86_64 slices of a thin or fat Mach-O (empty for anything else).
+pub fn x86_64_slices(d: &[u8]) -> Vec<&[u8]> {
+    match be32(d, 0) {
+        Some(m @ (0xcafe_babe | 0xcafe_babf)) => {
+            let n = be32(d, 4).unwrap_or(0) as usize;
+            // a Java class file starts with the same magic; its "count" is a class file version (>= 45)
+            if n == 0 || n > 16 {
+                return vec![];
+            }
+            let wide = m == 0xcafe_babf;
+            let esz = if wide { 32 } else { 20 };
+            (0..n)
+                .filter_map(|i| {
+                    let e = 8 + i * esz;
+                    let ct = be32(d, e)?;
+                    let (off, size) = if wide {
+                        (u64::from_be_bytes(d.get(e + 8..e + 16)?.try_into().ok()?) as usize, u64::from_be_bytes(d.get(e + 16..e + 24)?.try_into().ok()?) as usize)
+                    } else {
+                        (be32(d, e + 8)? as usize, be32(d, e + 12)? as usize)
+                    };
+                    let s = d.get(off..off.checked_add(size)?)?;
+                    (ct == CPU_X86_64 && le32(s, 0) == Some(0xfeed_facf)).then_some(s)
+                })
+                .collect()
+        }
+        _ if le32(d, 0) == Some(0xfeed_facf) && le32(d, 4) == Some(CPU_X86_64) => vec![d],
+        _ => vec![],
+    }
+}
+
+/// One CodeDirectory of a signature.
+#[derive(Clone, Debug)]
+pub struct CodeDir {
+    pub hash_type: u8,
+    /// the first 20 bytes of the hash of the CodeDirectory blob as stored (magic included)
+    pub cdhash: [u8; 20],
+    pub flags: u32,
+    pub platform: u8,
+    /// every code page hash matches the slice's bytes
+    pub pages_ok: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SigInfo {
+    pub cds: Vec<CodeDir>,
+    /// a CMS blob with content (ad-hoc signatures have an empty one or none)
+    pub cms: bool,
+    /// the CMS carries the macOS Software Signing marker OID of Apple's leaf certificates (1.2.840.113635.100.6.22)
+    pub apple_cms: bool,
+    /// a CodeDirectory we could not read (unknown hash type, bad offsets)
+    pub unreadable: bool,
+}
+
+impl SigInfo {
+    pub fn adhoc(&self) -> bool {
+        self.cds.iter().any(|c| c.flags & CS_ADHOC != 0)
+    }
+    pub fn verified(&self) -> bool {
+        !self.unreadable && !self.cds.is_empty() && self.cds.iter().all(|c| c.pages_ok)
+    }
+}
+
+fn digest(t: u8, data: &[u8]) -> Option<Vec<u8>> {
+    Some(match t {
+        HASH_SHA1 => sha1::Sha1::digest(data).to_vec(),
+        HASH_SHA256 | HASH_SHA256_TRUNCATED => sha2::Sha256::digest(data).to_vec(),
+        HASH_SHA384 => sha2::Sha384::digest(data).to_vec(),
+        _ => return None,
+    })
+}
+
+/// DER of OID 1.2.840.113635.100.6.22 (tag, length, content)
+fn apple_software_signing_oid() -> Vec<u8> {
+    let mut c = vec![40 + 2];
+    for arc in [840u32, 113635, 100, 6, 22] {
+        let mut b = vec![(arc & 0x7f) as u8];
+        let mut v = arc >> 7;
+        while v > 0 {
+            b.push(0x80 | (v & 0x7f) as u8);
+            v >>= 7;
+        }
+        b.reverse();
+        c.extend(b);
+    }
+    let mut o = vec![0x06, c.len() as u8];
+    o.extend(c);
+    o
+}
+
+fn code_dir(slice: &[u8], cd: &[u8]) -> Option<CodeDir> {
+    let hash_off = be32(cd, 16)? as usize;
+    let ncode = be32(cd, 28)? as usize;
+    let mut limit = be32(cd, 32)? as usize;
+    let (hsize, htype, platform, pshift) = (*cd.get(36)? as usize, *cd.get(37)?, *cd.get(38)?, *cd.get(39)?);
+    if be32(cd, 8)? >= 0x20300 {
+        // codeLimit64 is for files past 4 GiB; none of ours are, and we do not guess at its rules
+        if cd.get(56..64)?.iter().any(|&x| x != 0) {
+            limit = usize::MAX;
+        }
+    }
+    let full = digest(htype, cd)?;
+    let cdhash: [u8; 20] = full.get(..20)?.try_into().ok()?;
+    let page = if pshift == 0 { usize::MAX } else { 1usize.checked_shl(pshift as u32)? };
+    let pages_ok = (|| {
+        if limit > slice.len() || hsize == 0 || hsize > full.len() {
+            return None;
+        }
+        let want = if limit == 0 { 0 } else if page == usize::MAX { 1 } else { limit.div_ceil(page) };
+        if want != ncode || hash_off.checked_add(ncode.checked_mul(hsize)?)? > cd.len() {
+            return None;
+        }
+        for i in 0..ncode {
+            let st = i.checked_mul(page).unwrap_or(0);
+            let en = if page == usize::MAX { limit } else { (st + page).min(limit) };
+            let h = digest(htype, &slice[st..en])?;
+            if h[..hsize] != cd[hash_off + i * hsize..hash_off + (i + 1) * hsize] {
+                return None;
+            }
+        }
+        Some(())
+    })()
+    .is_some();
+    Some(CodeDir { hash_type: htype, cdhash, flags: be32(cd, 12)?, platform, pages_ok })
+}
+
+/// The embedded signature of one thin slice: None when it has no LC_CODE_SIGNATURE (or one we cannot read).
+pub fn signature(slice: &[u8]) -> Option<SigInfo> {
+    let ncmds = le32(slice, 16)? as usize;
+    let mut off = 32usize;
+    let mut sig = None;
+    for _ in 0..ncmds {
+        let (cmd, sz) = (le32(slice, off)?, le32(slice, off + 4)? as usize);
+        if cmd == LC_CODE_SIGNATURE {
+            let (o, n) = (le32(slice, off + 8)? as usize, le32(slice, off + 12)? as usize);
+            sig = Some(slice.get(o..o.checked_add(n)?)?);
+        }
+        if sz < 8 {
+            return None;
+        }
+        off = off.checked_add(sz)?;
+    }
+    let sb = sig?;
+    if be32(sb, 0)? != 0xfade_0cc0 {
+        return None;
+    }
+    let mut info = SigInfo::default();
+    let oid = apple_software_signing_oid();
+    for i in 0..be32(sb, 8)? as usize {
+        let (t, o) = (be32(sb, 12 + 8 * i)?, be32(sb, 16 + 8 * i)? as usize);
+        let (m, l) = (be32(sb, o)?, be32(sb, o + 4)? as usize);
+        let blob = sb.get(o..o.checked_add(l)?)?;
+        match (t, m) {
+            // the CodeDirectory and its alternates (0x1000..0x1004)
+            (0 | 0x1000..=0x1004, 0xfade_0c02) => match code_dir(slice, blob) {
+                Some(c) => info.cds.push(c),
+                None => info.unreadable = true,
+            },
+            (0x10000, 0xfade_0b01) if l > 8 => {
+                info.cms = true;
+                info.apple_cms = blob.windows(oid.len()).any(|w| w == oid);
+            }
+            _ => {}
+        }
+    }
+    Some(info)
+}
+
+// ------------------------------------------------------------------------------------------------ the build list
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Class {
+    M27aot,
+    Apple,
+    Out(&'static str),
+}
+
+/// What one slice is, by D1. `aot` says the path is one m27aot built (the payload's list.tsv).
+pub fn classify(aot: bool, sig: Option<&SigInfo>) -> Class {
+    let Some(s) = sig else { return Class::Out("unsigned") };
+    if !s.verified() {
+        return Class::Out("signature does not match the file");
+    }
+    if aot {
+        return if s.adhoc() && !s.cms { Class::M27aot } else { Class::Out("m27aot path but not our ad-hoc signature") };
+    }
+    if s.adhoc() {
+        // our helpers, and Apple programs we changed and re-signed (importcheck's weakened imports)
+        return Class::Out("ad hoc, not an m27aot output");
+    }
+    if s.cms && s.apple_cms {
+        Class::Apple
+    } else {
+        Class::Out("signed, but not by Apple")
+    }
+}
+
+/// One row of the report.
+#[derive(Debug)]
+pub struct Row {
+    pub path: String,
+    pub slice: usize,
+    pub class: Class,
+    pub cds: Vec<CodeDir>,
+}
+
+fn is_macho_magic(m: &[u8]) -> bool {
+    matches!(m, [0xcf, 0xfa, 0xed, 0xfe] | [0xca, 0xfe, 0xba, 0xbe] | [0xca, 0xfe, 0xba, 0xbf])
+}
+
+/// Every regular file under `root` (symlinks are not followed), relative, sorted.
+fn walk(root: &Path) -> Result<Vec<String>> {
+    let mut out = vec![];
+    let mut st = vec![PathBuf::new()];
+    while let Some(rel) = st.pop() {
+        let dir = root.join(&rel);
+        for e in std::fs::read_dir(&dir).with_context(|| format!("{}", dir.display()))? {
+            let e = e?;
+            let ft = e.file_type()?;
+            let r = rel.join(e.file_name());
+            if ft.is_dir() {
+                st.push(r);
+            } else if ft.is_file() {
+                out.push(r.to_string_lossy().into_owned());
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn scan_file(root: &Path, rel: &str, aot: bool) -> Result<Vec<Row>> {
+    use std::io::Read;
+    let p = root.join(rel);
+    let mut f = std::fs::File::open(&p).with_context(|| format!("{}", p.display()))?;
+    let mut m = [0u8; 4];
+    if f.read(&mut m)? < 4 || !is_macho_magic(&m) {
+        return Ok(vec![]);
+    }
+    let d = std::fs::read(&p).with_context(|| format!("{}", p.display()))?;
+    Ok(x86_64_slices(&d)
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let sig = signature(s);
+            Row { path: rel.to_string(), slice: i, class: classify(aot, sig.as_ref()), cds: sig.map(|s| s.cds).unwrap_or_default() }
+        })
+        .collect())
+}
+
+/// The trust cache of a finished system tree, and the per-slice report. `aot_paths` are the tree-relative paths
+/// m27aot built. Every one of them must be in the tree and come out as an m27aot slice, and dyld must be listed:
+/// anything else means the build is not what this list claims, so it is an error, not a quiet omission.
+/// Each CodeDirectory of a listed slice contributes its cdhash (a signature with SHA-1 and SHA-256 directories has
+/// two), so the answer does not depend on which directory a caller ranks first.
+pub fn build(root: &Path, aot_paths: &BTreeSet<String>, jobs: usize) -> Result<(Vec<Entry>, Vec<Row>)> {
+    let files = walk(root)?;
+    let have: BTreeSet<&str> = files.iter().map(String::as_str).collect();
+    let missing: Vec<&String> = aot_paths.iter().filter(|p| !have.contains(p.as_str())).collect();
+    ensure!(missing.is_empty(), "m27aot outputs missing from the tree: {missing:?}");
+    let jobs = jobs.max(1);
+    let mut rows: Vec<Row> = vec![];
+    let results: Vec<Result<Vec<Row>>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..jobs)
+            .map(|k| {
+                let files = &files;
+                sc.spawn(move || files.iter().skip(k).step_by(jobs).map(|r| scan_file(root, r, aot_paths.contains(r))).collect::<Vec<_>>())
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    for r in results {
+        rows.extend(r?);
+    }
+    rows.sort_by(|a, b| (&a.path, a.slice).cmp(&(&b.path, b.slice)));
+    let mut bad = vec![];
+    for p in aot_paths {
+        let got: Vec<&Row> = rows.iter().filter(|r| &r.path == p).collect();
+        if got.is_empty() || got.iter().any(|r| r.class != Class::M27aot) {
+            bad.push(format!("{p}: {:?}", got.iter().map(|r| &r.class).collect::<Vec<_>>()));
+        }
+    }
+    ensure!(bad.is_empty(), "m27aot outputs that do not verify as ours: {bad:?}");
+    if have.contains("usr/lib/dyld") && !rows.iter().any(|r| r.path == "usr/lib/dyld" && r.class == Class::Apple) {
+        bail!("usr/lib/dyld is in the tree but not an unchanged Apple binary: it must be listed (D1)");
+    }
+    let mut entries = vec![];
+    for r in &rows {
+        let flags = match r.class {
+            Class::M27aot => FLAG_M27AOT,
+            Class::Apple => FLAG_APPLE,
+            Class::Out(_) => continue,
+        };
+        for cd in &r.cds {
+            entries.push(Entry { cdhash: cd.cdhash, hash_type: cd.hash_type, flags });
+        }
+    }
+    Ok((entries, rows))
+}
+
+/// The tree-relative paths of the payload's aot/list.tsv (first column).
+pub fn read_aot_list(text: &str) -> Result<BTreeSet<String>> {
+    let mut s = BTreeSet::new();
+    for l in text.lines().filter(|l| !l.trim().is_empty()) {
+        let (r, _) = l.split_once('\t').with_context(|| format!("bad list.tsv line {l:?}"))?;
+        ensure!(!r.starts_with('/') && !r.split('/').any(|c| c == ".." || c.is_empty()), "bad path in list.tsv: {r:?}");
+        s.insert(r.to_string());
+    }
+    Ok(s)
+}
+
+/// path, slice, class, then hash type:cdhash for each CodeDirectory
+pub fn report(rows: &[Row]) -> String {
+    let mut o = String::new();
+    for r in rows {
+        let class = match r.class {
+            Class::M27aot => "m27aot".to_string(),
+            Class::Apple => "apple".to_string(),
+            Class::Out(why) => format!("out: {why}"),
+        };
+        let cds: Vec<String> = r.cds.iter().map(|c| format!("{}:{}", c.hash_type, crate::hash::hex(&c.cdhash))).collect();
+        o.push_str(&format!("{}\t{}\t{}\t{}\n", r.path, r.slice, class, cds.join(",")));
+    }
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid_round_trip_and_rejects() {
+        let u = parse_uuid("0123abcd-4567-89ef-0011-223344556677").unwrap();
+        assert_eq!(u[0], 0x01);
+        assert_eq!(u[15], 0x77);
+        assert_eq!(uuid_text(&u), "0123ABCD-4567-89EF-0011-223344556677");
+        assert!(parse_uuid("0123abcd456789ef0011223344556677").is_err());
+        assert!(parse_uuid("0123abcd-4567-89ef-0011-22334455667g").is_err());
+    }
+
+    #[test]
+    fn oid_bytes() {
+        assert_eq!(apple_software_signing_oid(), [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x06, 0x16]);
+    }
+
+    fn e(b: u8, t: u8, f: u8) -> Entry {
+        let mut h = [b; 20];
+        h[19] = b.wrapping_mul(7);
+        Entry { cdhash: h, hash_type: t, flags: f }
+    }
+
+    #[test]
+    fn encode_sorts_merges_and_decodes() {
+        let u = [9u8; 16];
+        let f = encode(&u, &[e(3, 2, 1), e(1, 2, 2), e(3, 2, 2), e(2, 1, 2)]).unwrap();
+        assert_eq!(f.len(), HEADER_LEN + 3 * ENTRY_LEN + TRAILER_LEN);
+        let (u2, v) = decode(&f).unwrap();
+        assert_eq!(u2, u);
+        assert_eq!(v, vec![e(1, 2, 2), e(2, 1, 2), e(3, 2, 3)]);
+        // deterministic: same input in another order, same bytes
+        assert_eq!(f, encode(&u, &[e(2, 1, 2), e(3, 2, 2), e(1, 2, 2), e(3, 2, 1)]).unwrap());
+        assert!(encode(&u, &[e(1, 2, 0), e(1, 1, 0)]).is_err());
+    }
+
+    #[test]
+    fn decode_fails_closed() {
+        let good = encode(&[1; 16], &[e(1, 2, 1), e(2, 2, 1)]).unwrap();
+        assert!(decode(&good).is_ok());
+        for i in 0..good.len() {
+            let mut b = good.clone();
+            b[i] ^= 0x40;
+            assert!(decode(&b).is_err(), "byte {i} flipped was accepted");
+        }
+        assert!(decode(&good[..good.len() - 1]).is_err());
+        // unsorted body with a correct trailer
+        let mut b = good[..good.len() - TRAILER_LEN].to_vec();
+        let (x, y) = (HEADER_LEN, HEADER_LEN + ENTRY_LEN);
+        let first = b[x..y].to_vec();
+        b.copy_within(y..y + ENTRY_LEN, x);
+        b[y..y + ENTRY_LEN].copy_from_slice(&first);
+        let t = sha2::Sha256::digest(&b);
+        b.extend_from_slice(&t);
+        assert!(decode(&b).unwrap_err().to_string().contains("sorted"));
+        // the empty table is a valid table
+        assert_eq!(decode(&encode(&[0; 16], &[]).unwrap()).unwrap().1.len(), 0);
+    }
+}
