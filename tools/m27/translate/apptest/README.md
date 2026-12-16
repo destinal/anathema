@@ -44,4 +44,10 @@ Environment for `batch.sh`/`runapp.py`/`labvm.sh`: `LAB`, `M` (machine), `ANTHEM
   about the app.
 - Crash details from the m27aot runtime (symbolized backtrace, exception, abort message) are switched on per app
   with `open --env M27AOT_CRASH_DETAIL=1`.
+- **Test machine only:** before each app starts, `at.sh grant` allows Accessibility, Input Monitoring, PostEvent,
+  Screen Recording and Automation (System Events, Finder) for its bundle id in the TCC databases; the rows are
+  removed after the run. This is a deliberate relaxation of a privacy check for testing and must never reach
+  tester images. Other prompts (local network, ...) are recorded and dismissed with the default (Escape).
+- Menu bar status items are not placed on current images (known issue D6: no MenuBarAgent); an app whose only UI is
+  such an item is `runs-menubar`, not a failure. Apps that exit 0 at once with no crash are `one-shot`.
 - Mac App Store apps are not used: they are FairPlay encrypted and need an Apple ID.

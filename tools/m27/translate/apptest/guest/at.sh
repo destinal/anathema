@@ -7,11 +7,14 @@
 #   at.sh launch APP EXE RES              note the crash reports there are, `open` it in the user's session with
 #                                          stdout/stderr to RES/app.out|err; prints the launch time
 #   at.sh probe APP EXE RES TAG           pids of the executable (state, cpu time, rss) + the windows they own
+#   at.sh grant BUNDLEID                  TEST ONLY: allow Accessibility, Input Monitoring, PostEvent, Screen Recording
+#                                          (and Automation of System Events/Finder) for the bundle id
+#   at.sh tccrows BUNDLEID                the TCC rows for the bundle id
 #   at.sh reopen APP                      open it again (a windowless app usually shows a window then)
 #   at.sh quit APP EXE BUNDLEID RES       ask the app to quit, then SIGKILL what is left; new crash reports to RES
 #   at.sh logs EXE SINCE RES [BUNDLEID]   unified log errors and faults of that process since SINCE, and how its
 #                                          launchd job ended
-#   at.sh clean APP BUNDLEID NAME         the app, its preferences, containers, caches and saved state
+#   at.sh clean APP BUNDLEID NAME         the app, its preferences, containers, caches, saved state and TCC rows
 set -u
 U=$(/usr/bin/stat -f %u /dev/console)
 UN=$(/usr/bin/id -un "$U")
@@ -34,6 +37,7 @@ launch)
 	app=$1 exe=$2 res=$3
 	/bin/mkdir -p "$res"; reports > "$res/reports.before"
 	: > "$res/app.out"; : > "$res/app.err"; /bin/chmod 666 "$res/app.out" "$res/app.err"
+	/bin/ps -axo comm= | /usr/bin/sort -u > "$res/procs.before"
 	/bin/date '+%Y-%m-%d %H:%M:%S' > "$res/launch.time"
 	# crash details: the runtime's symbolized backtrace, exception and abort message on the console
 	asuser /usr/bin/open --env M27AOT_CRASH_DETAIL=1 --stdout "$res/app.out" --stderr "$res/app.err" "$app" > "$res/open.txt" 2>&1
@@ -43,12 +47,34 @@ probe)
 	{
 		echo "tag $tag"; echo "pids $p"
 		for i in $p; do /bin/ps -o pid=,stat=,time=,rss=,%cpu= -p "$i"; done | /usr/bin/sed 's/^/ps /'
+		# apps that were not running at launch (a one-shot helper's effect, e.g. Terminal for cd to)
+		/bin/ps -axo comm= | /usr/bin/sort -u | /usr/bin/comm -13 "$res/procs.before" - | /usr/bin/grep '\.app/Contents/MacOS/' | /usr/bin/sed 's/^/new /'
 		# the app's windows (on screen or not), and permission/alert prompts of the system's agents on screen
 		asuser /usr/bin/osascript -l JavaScript "$HERE/wins.js" 2>/dev/null | /usr/bin/awk -F'\t' -v p=" $p " '
 			index(p, " " $1 " ") {print "win " $0; next}
 			$6 == 1 && $2 ~ /^(UserNotificationCenter|universalAccessAuthWarn|CoreServicesUIAgent|SecurityAgent|tccd|coreautha)$/ {print "prompt " $0}'
 	} > "$res/probe-$tag.txt" 2>&1
 	/bin/cat "$res/probe-$tag.txt" ;;
+grant)
+	# TEST MACHINE ONLY (a deliberate relaxation, never on tester images): the privacy permissions apps commonly ask
+	# for, granted to the bundle id up front so the app is tested doing its job. Rows as the 27 schema wants them:
+	# client_type 0 (bundle id), auth_value 2 (allowed), auth_reason 4 (system set), csreq NULL.
+	bid=$1; SDB="/Library/Application Support/com.apple.TCC/TCC.db"; UDB="$HOMEU/Library/Application Support/com.apple.TCC/TCC.db"
+	for sv in kTCCServiceAccessibility kTCCServiceListenEvent kTCCServicePostEvent kTCCServiceScreenCapture; do
+		/usr/bin/sqlite3 "$SDB" "insert or replace into access (service,client,client_type,auth_value,auth_reason,auth_version,flags) values ('$sv','$bid',0,2,4,1,0)" && echo "granted $sv"
+	done
+	if [ -f "$UDB" ]; then
+		for o in com.apple.systemevents com.apple.finder; do
+			/usr/bin/sqlite3 "$UDB" "insert or replace into access (service,client,client_type,auth_value,auth_reason,auth_version,indirect_object_identifier_type,indirect_object_identifier,flags) values ('kTCCServiceAppleEvents','$bid',0,2,4,1,0,'$o',0)" && echo "granted kTCCServiceAppleEvents $o"
+		done
+	fi
+	/usr/bin/killall tccd 2>/dev/null; /bin/sleep 1 ;;
+tccrows)
+	# what tccd holds for the app after the run (rows it added itself mean the app asked for that service)
+	bid=$1
+	for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOMEU/Library/Application Support/com.apple.TCC/TCC.db"; do
+		[ -f "$db" ] && /usr/bin/sqlite3 -separator ' ' "$db" "select 'tcc', service, auth_value, auth_reason, indirect_object_identifier, last_modified from access where client='$bid'"
+	done ;;
 reopen)
 	# a second open: an app without a window usually shows its main or settings window (applicationShouldHandleReopen)
 	asuser /usr/bin/open "$1" 2>&1; echo "reopen rc=$?" ;;
@@ -86,6 +112,12 @@ logs)
 	echo "logs: $(/usr/bin/wc -l < "$res/unified-errors.txt") app lines, $(/usr/bin/wc -l < "$res/unified-system.txt") system lines" ;;
 clean)
 	app=$1 bid=$2 name=$3; L=$HOMEU/Library
+	if [ -n "$bid" ]; then
+		for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$L/Application Support/com.apple.TCC/TCC.db"; do
+			[ -f "$db" ] && /usr/bin/sqlite3 "$db" "delete from access where client='$bid'"
+		done
+		/usr/bin/killall tccd 2>/dev/null
+	fi
 	/bin/rm -rf "$app"
 	if [ -n "$bid" ]; then
 		asuser /usr/bin/defaults delete "$bid" > /dev/null 2>&1

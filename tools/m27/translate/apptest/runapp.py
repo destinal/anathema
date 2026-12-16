@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run one prepared (and, in host mode, translated) app in the test machine and collect what happened.
 
-usage: runapp.py LAB TOKEN [--mode host|guest] [--watch SECS] [--kit DIR]
+usage: runapp.py LAB TOKEN [--mode host|guest] [--watch SECS] [--kit DIR] [--no-grant]
 
 env: M (the Anthem machine), ANTHEM_WORK. The machine must be up with its desktop (labvm.sh up).
 
@@ -147,6 +147,16 @@ def main(a):
     q = lambda s: "'" + s.replace("'", "'\\''") + "'"
     at = f"sh {G}/at.sh"
     run["install"] = vm.adb(f"{at} install {q(src)} {dest}")[1]
+    # what the app says it may ask for (Info.plist usage descriptions); the test machine grants the common privacy
+    # permissions up front (TEST ONLY), so an app is seen doing its job instead of waiting at a prompt
+    try:
+        import plistlib
+        with open(os.path.join(lab, "apps", token, "thin", app, "Contents", "Info.plist"), "rb") as f:
+            run["usage_keys"] = sorted(k for k in plistlib.load(f) if k.endswith("UsageDescription"))
+    except Exception:
+        run["usage_keys"] = []
+    if bid and "--no-grant" not in a:
+        run["granted"] = vm.adb(f"{at} grant {q(bid)}")[1]
     off = vm.serial_size()
     run["launch"] = vm.adb(f"{at} launch {q(gapp)} {q(exe)} {gres}")[1]
     since = (run["launch"].splitlines() or [""])[-1].strip()
@@ -189,6 +199,7 @@ def main(a):
             vm.shot(os.path.join(res, "s30-settings.jpg"))
     run["probes"], run["prompts"] = probes, prompts
     run["quit"] = vm.adb(f"{at} quit {q(gapp)} {q(exe)} {q(bid)} {gres}")[1]
+    run["tcc_after"] = vm.adb(f"{at} tccrows {q(bid)}")[1] if bid else ""
     run["logs"] = vm.adb(f"{at} logs {q(exe)} {q(since)} {gres} {q(bid)}", t=300)[1]
     vm.pull(gres, res)
     inner = os.path.join(res, token)
