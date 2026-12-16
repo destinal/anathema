@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# labvm.sh up|down|reset|ready MACHINE: the app-test machine, under a slot of the shared VM slot script.
+# labvm.sh up|down|reset|ready|nice MACHINE: the app-test machine, under a slot of the shared VM slot script.
 #
 # The machine is an Anthem desktop machine made from a --test-vm --test-autologin build (adb as root, the user
 # logged in). Its stick runs with snapshot=on, so `down` throws away everything the apps did: `reset` is a down
@@ -28,10 +28,16 @@ up() {
 	anthem start "$M" >/dev/null || { "$VMSLOT" release "$S"; exit 1; }
 	"$VMSLOT" bind "$S" anthem "$ANTHEM_WORK" "$M"; echo "$S" > "$SF"
 	sleep 3
-	Q=$(pgrep -f "^${ANTHEM_QEMU:-qemu-system-x86_64} -name anthem: $M " | head -1 || true)
-	if [ -n "$Q" ]; then for t in /proc/$Q/task/*; do renice -n 0 -p "${t##*/}" >/dev/null 2>&1 || true; done; fi
+	renice0
 	t0=$(date +%s)
-	if ready; then echo "$M up in $S (qemu $Q), desktop after $(( $(date +%s) - t0 )) s"; else echo "$M: no desktop" >&2; exit 1; fi
+	if ready; then renice0; echo "$M up in $S, desktop after $(( $(date +%s) - t0 )) s"; else echo "$M: no desktop" >&2; exit 1; fi
+}
+
+renice0() { # ananicy-cpp gives qemu-system-x86 nice 9 (Heavy_CPU); starved vcpus trip the kernel's 70 ms lock spin limit
+	local q
+	for q in $(pgrep -f "^${ANTHEM_QEMU:-qemu-system-x86_64} -name anthem: $M "); do
+		for t in /proc/$q/task/*; do renice -n 0 -p "${t##*/}" >/dev/null 2>&1 || true; done
+	done
 }
 
 down() {
@@ -46,5 +52,6 @@ up) up ;;
 down) down ;;
 reset) down; up ;;
 ready) ready && echo ready ;;
+nice) renice0 ;;
 *) echo "usage: labvm.sh up|down|reset|ready MACHINE" >&2; exit 2 ;;
 esac

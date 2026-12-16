@@ -31,6 +31,7 @@ for t in "$@"; do
 			[ "$main_ok" = True ] || { log "$t: main executable did not translate"; continue; }
 		fi
 		for try in 1 2; do
+			bash "$H/labvm.sh" nice "$M"
 			python3 -I "$H/runapp.py" "$LAB" "$t" --mode "$mode" 2>&1 | tee -a "$LAB/batch.log"
 			rc=${PIPESTATUS[0]}
 			ws_ok=$(timeout 60 anthem adb "$M" 'ps -axo comm | grep -c "/WindowServer$"' 2>/dev/null | tail -1)

@@ -151,9 +151,10 @@ def classify(lab, token, run_name):
     mine = [x for x in ips if x["proc"] and (x["proc"] == exe or x["proc"] == os.path.splitext(meta["app"])[0])]
     others = [x for x in ips if x not in mine]
     err = text(os.path.join(rd, "app.err")) + "\n" + text(os.path.join(rd, "app.out"))
-    crash_lines = [l for l in (ser + "\n" + err).splitlines() if l.startswith(f"m27aot-crash[{exe}:")]
-    rt_msgs = sorted({norm(l) for l in err.splitlines() + ser.splitlines()
-                      if l.startswith(f"m27aot[{exe}]") and "signal" not in l})
+    # console lines of different processes can interleave: find the markers anywhere in a line
+    crash_lines = [l[l.find("m27aot-crash["):] for l in (ser + "\n" + err).splitlines() if f"m27aot-crash[{exe}:" in l]
+    rt_msgs = sorted({norm(l[l.find(f"m27aot[{exe}]"):]) for l in err.splitlines() + ser.splitlines()
+                      if f"m27aot[{exe}]" in l and "]: signal " not in l})
     detail_lines = [l.strip() for l in ser.splitlines() if re.match(r"\s*\[\d+\] (sym|exception|note|msg) ", l)]
     r["windows_60"] = (pr.get(60) or {}).get("windows", 0)
     r["status_items_60"] = (pr.get(60) or {}).get("status_items", 0)
@@ -248,6 +249,8 @@ def main(lab, run_name):
                   f"{(r['size'] or 0) / 1e6:.1f} | {r['kind']} | {r['uses']} | {r['outcome']} | {r.get('alive', '')} | "
                   f"{r.get('windows_60', '')}/{r.get('status_items_60', '')} | "
                   f"{(r['signature'] or r['detail'] or '').replace('|', '/')[:140]} |")
+    for n in sorted(glob.glob(os.path.join(lab, "notes*.md"))):  # hand-written analysis (infrastructure, blockers)
+        md += ["", text(n).rstrip()]
     open(os.path.join(lab, f"results{suffix}.md"), "w").write("\n".join(md) + "\n")
     print(f"{len(rows)} apps: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
 
