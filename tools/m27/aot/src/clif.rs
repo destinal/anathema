@@ -3619,7 +3619,7 @@ pub fn bridges(
         if std::env::var_os("M27AOT_CL_BRIDGE_LOG").is_some() {
             eprintln!("m27aot-bridge: B_{i} {name} {}", format!("{kind:?}").split(['(', ' ', '{']).next().unwrap_or(""));
         }
-        if !matches!(kind, Kind::Generic | Kind::Chkstk | Kind::Tlv | Kind::RegArg(_) | Kind::VaList(..)) {
+        if !matches!(kind, Kind::Generic | Kind::Chkstk | Kind::Tlv | Kind::RegArg(_) | Kind::VaList(..) | Kind::VaFmtVia(..)) {
             targets.insert((i, x.clone()));
         }
         let mut body: Box<dyn FnMut(&mut Br, &[Value])> = match kind {
@@ -3681,6 +3681,11 @@ pub fn bridges(
                 b.setx(k, va);
                 let t = b.slot(&ts);
                 b.generic(t);
+            }),
+            Kind::VaListFmt(k, flavor) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                let (kk, fl) = (b.k32(k as i64), b.k32(flavor as i64));
+                b.call("aot_call_valist", &[I64, I64, I32, I32], None, &[b.c, t, kk, fl]);
             }),
             Kind::RetExt(e) => Box::new(move |b, _| {
                 let t = b.slot(&ts);
@@ -3751,6 +3756,15 @@ pub fn bridges(
                 let (a, d) = (b.k32(n as i64), b.k32(dbl as i64));
                 b.call("aot_call_pairs", &[I64, I64, I32, I32], None, &[b.c, t, a, d]);
             }),
+            Kind::VaFmtVia(n, v, flavor) => {
+                g.valist.push((i, format!("_{v}")));
+                let f = gl::valist_fn(i);
+                Box::new(move |b, _| {
+                    let p = b.slot(&f);
+                    let (nn, fl) = (b.k32(n as i64), b.k32(flavor as i64));
+                    b.call("aot_call_vafmt", &[I64, I64, I32, I32], None, &[b.c, p, nn, fl]);
+                })
+            }
             Kind::VaList(n, v) => {
                 g.valist.push((i, format!("_{v}")));
                 let f = gl::valist_fn(i);

@@ -56,7 +56,6 @@ AOT_TO_STRING(long long, "%lld")
 AOT_TO_STRING(unsigned long long, "%llu")
 AOT_TO_STRING(float, "%f")
 AOT_TO_STRING(double, "%f")
-AOT_TO_STRING(long double, "%Lf")
 
 template <class R, class F> static R aot_sto(const string &s, size_t *idx, F f) {
   const char *p = s.c_str();
@@ -88,9 +87,6 @@ float stof(const string &s, size_t *i) {
 }
 double stod(const string &s, size_t *i) {
   return aot_sto<double>(s, i, [](const char *p, char **e) { return strtod(p, e); });
-}
-long double stold(const string &s, size_t *i) {
-  return aot_sto<long double>(s, i, [](const char *p, char **e) { return strtold(p, e); });
 }
 
 // --- strings the dylib builds: convert its (x86) layout to ours ---
@@ -215,3 +211,22 @@ logic_error::logic_error(const string &s) : logic_error(s.c_str()) {}
 runtime_error::runtime_error(const string &s) : runtime_error(s.c_str()) {}
 
 } // namespace std
+
+// long double is a double on arm64 and the x87 type on x86_64: arm code passes (d0) and wants back (d0, or 8 bytes
+// through a pointer) a double where x86_64 libc++'s long double members use the x87 value, on the stack, in st0, or
+// 10 bytes through the pointer. These take the double under the long double names; what arm64 libc++ computes
+// with its long double, which is that double, is the double version's result.
+std::string aot_to_string_ld(double v) __asm__("__ZNSt3__19to_stringEe");
+std::string aot_to_string_ld(double v) { return std::to_string(v); }
+
+double aot_stold(const std::string &s, size_t *i) __asm__("__ZNSt3__15stoldERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPm");
+double aot_stold(const std::string &s, size_t *i) { return std::stod(s, i); }
+
+std::ostream &aot_put_ld(std::ostream *os, double v) __asm__("__ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEe");
+std::ostream &aot_put_ld(std::ostream *os, double v) { return *os << v; }
+std::wostream &aot_wput_ld(std::wostream *os, double v) __asm__("__ZNSt3__113basic_ostreamIwNS_11char_traitsIwEEElsEe");
+std::wostream &aot_wput_ld(std::wostream *os, double v) { return *os << v; }
+std::istream &aot_get_ld(std::istream *is, double *v) __asm__("__ZNSt3__113basic_istreamIcNS_11char_traitsIcEEErsERe");
+std::istream &aot_get_ld(std::istream *is, double *v) { return *is >> *v; }
+std::wistream &aot_wget_ld(std::wistream *is, double *v) __asm__("__ZNSt3__113basic_istreamIwNS_11char_traitsIwEEErsERe");
+std::wistream &aot_wget_ld(std::wistream *is, double *v) { return *is >> *v; }

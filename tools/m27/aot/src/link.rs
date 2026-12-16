@@ -419,7 +419,7 @@ pub fn link(li: LinkInput) -> Result<Vec<u8>, String> {
     let imp_key = |name: &str, addend: i64| -> ImpKey {
         let (ord, weak) = orig_imp
             .get(name)
-            .or_else(|| orig_imp.get(crate::x86names::arm_name(name)))
+            .or_else(|| crate::x86names::arm_names(name).find_map(|a| orig_imp.get(a)))
             .copied()
             .unwrap_or((li.default_ord, false));
         ImpKey { name: name.to_string(), ord, weak, addend }
