@@ -7,3 +7,4 @@ NSViewGetVisibleRect.*-\[NSView visibleRect\]|try_objc_execute_closure	m27aot ru
 command not found: nvim	app needs Neovim installed (a front end for nvim); not the translator
 nanov2_guard_corruption_detected|free list is damaged	heap corruption (malloc caught it later; trace with libgmalloc to find the writer: see notes-blockers 12b/14)
 filesystem_error8_Storage|filesystem.*path	m27aot bridge: std::filesystem::path (std::string layout) not converted for x86 libc++
+runtime/cgo: bad stack bounds	m27aot runtime: Go cgo stack-bounds check sees the native pthread stack, not the arm stack
