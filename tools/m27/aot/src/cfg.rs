@@ -326,6 +326,27 @@ impl Program {
         let mut res: HashMap<u64, Resolved> = HashMap::new();
         let mut tabs: Vec<(u64, u64)> = vec![];
         let calls = self.calls();
+        // addresses the code forms with `adrp xN; add xN, xN, #k` anywhere in the image: where the optimistic pass takes a
+        // table to end at the latest (Chiri's tables lie back to back in __const, one per function, and one with no
+        // bound read on into the next gave cases that do not exist)
+        let mut formed: BTreeSet<u64> = BTreeSet::new();
+        {
+            let mut prev: Option<(u64, u8, u64)> = None;
+            for (&a, (_, ins)) in &self.insns {
+                match *ins {
+                    Insn::Adrp { rd, imm } => prev = Some((a, rd, ((a & !0xfff) as i64 + imm) as u64)),
+                    Insn::AddSubImm { sf: true, sub: false, set: false, rd, rn, imm } => {
+                        if let Some((p, r, page)) = prev {
+                            if p + 4 == a && rn == r && rd == r {
+                                formed.insert(page.wrapping_add(imm as u64));
+                            }
+                        }
+                        prev = None;
+                    }
+                    _ => prev = None,
+                }
+            }
+        }
         // branch targets jumped to from another range: where the optimistic pass knows nothing on entry
         let mut external: BTreeSet<u64> = BTreeSet::new();
         for (&a, (_, ins)) in &self.insns {
@@ -389,7 +410,7 @@ impl Program {
                     if self.insns.range(s..e).any(|(&a, _)| self.table_dispatch(a) && !r.contains_key(&a)) {
                         let mut tables: HashMap<u64, Vec<u64>> = r.iter().filter_map(|(&a, v)| if let Resolved::Table(ts) = v { Some((a, ts.clone())) } else { None }).collect();
                         let stops2: BTreeSet<u64> = stops.iter().copied().chain(t.iter().map(|&(tab, _)| tab)).collect();
-                        for (a, ts, tab, end) in self.optimistic_tables(m, s, e, &mut tables, &stops2, &calls, &external) {
+                        for (a, ts, tab, end) in self.optimistic_tables(m, s, e, &mut tables, &stops2, &calls, &external, &formed) {
                             r.insert(a, Resolved::Table(ts));
                             t.push((tab, end));
                         }
@@ -597,6 +618,7 @@ impl Program {
         stops: &BTreeSet<u64>,
         calls: &Calls,
         external: &BTreeSet<u64>,
+        formed: &BTreeSet<u64>,
     ) -> Vec<(u64, Vec<u64>, u64, u64)> {
         // entries: the start, branch targets from outside the range, landing pads
         let mut entries: BTreeSet<u64> = external.range(s..e).copied().collect();
@@ -709,6 +731,7 @@ impl Program {
             for &(a, rn) in &dispatches {
                 let Some(V::Tgt { base, tab, lg, signed, sh }) = st.get(&a).map(|r| if rn == ZR { V::Unk } else { r[rn as usize] }) else { continue };
                 let mut stop = bases.range(tab + 1..).next().copied().unwrap_or(u64::MAX);
+                stop = stop.min(formed.range(tab + 1..).next().copied().unwrap_or(u64::MAX));
                 if let Some(n) = self.index_bound(a) {
                     stop = stop.min(tab + (n << lg));
                 }
@@ -1617,6 +1640,27 @@ pub(crate) mod tests {
         match p.resolved.get(&(CODE + 24)) {
             Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 28, CODE + 32]),
             other => panic!("br x12 not resolved: {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn unbounded_table_ends_where_the_code_forms_the_next_address() {
+        // Chiri: the index is a u32 loaded after a call, with no bound; the byte table (base in x23, set before the
+        // loop) lies right before another function's table. Read on into that one, a case went to code that writes x23
+        // and jumps to the loop head, and the base was never known.
+        //   A:  0: adrp x23  1: add x23, x23, #0x100  2: nop (loop head, case 0)  3: cbz x0, 10  4: bl 13
+        //       5: ldr w8, [x0]  6: adr x9, 2  7: ldrb w10, [x23, x8]  8: add x9, x9, x10, lsl #2  9: br x9  10: ret
+        //      11: ldr x23, [sp]  12: b 2
+        //   B: 13: ret      C: 14: adrp x1  15: add x1, x1, #0x102 (the next table)  16: ret
+        const NOP: u32 = 0xd503_201f;
+        let code = [
+            0x9000_0037, 0x9104_02f7, NOP, cbz_x0(7), 0x9400_0009, 0xb940_0008, 0x10ff_ff89, 0x3868_6aea, 0x8b0a_0929, 0xd61f_0120, RET,
+            0xf940_03f7, b(-10), RET, 0x9000_0021, 0x9104_0821, RET,
+        ];
+        let p = with_table(&code, &[CODE, CODE + 52, CODE + 56], &[0, 1, 9]);
+        match p.resolved.get(&(CODE + 36)) {
+            Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 8, CODE + 12]),
+            other => panic!("br x9 not resolved: {:?}", other.is_some()),
         }
     }
 
