@@ -3,7 +3,8 @@
 //! exactly these binaries (clean-room spec 04-design.md, owner decisions D1, D6 and Q1).
 //!
 //! What goes in, each slice by the cdhash it has in the finished tree:
-//!   - every x86_64 slice m27aot produced (the paths of the payload's aot/list.tsv; ad hoc, pages verify),
+//!   - every x86_64 slice m27aot produced: recognised by its cdhash, which must be one of the payload's aot outputs
+//!     (aot/list.tsv and its files; ad hoc, pages verify), wherever the install step put it,
 //!   - every x86_64 slice Apple ships that we install unchanged (Apple's CMS signature, page hashes still matching),
 //!   - every x86_64 slice of an Apple binary our build patched and re-signed ad hoc (importcheck's weakened imports,
 //!     m27-apply's patches, ...): the source tree (`orig_root`, the extracted 27.3 system) has an Apple-signed original
@@ -343,7 +344,7 @@ pub enum Original<'a> {
     Apple(&'a str),
 }
 
-/// What one slice is, by D1 and Q1. `aot` says the path is one m27aot built (the payload's list.tsv); `orig` is what
+/// What one slice is, by D1 and Q1. `aot` says the slice's cdhash is one of the payload's m27aot outputs; `orig` is what
 /// the source tree has at the same path (looked at only for ad-hoc slices that are not m27aot's).
 pub fn classify(aot: bool, sig: Option<&SigInfo>, orig: Original) -> Class {
     let Some(s) = sig else { return Class::Out("unsigned") };
@@ -432,7 +433,37 @@ pub fn apple_original(orig_root: &Path, rel: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
-fn scan_file(root: &Path, rel: &str, aot: bool, orig_root: Option<&Path>) -> Result<Vec<Row>> {
+/// The payload's m27aot outputs: the tree paths aot/list.tsv installs them at, and the cdhashes of their slices.
+#[derive(Default)]
+pub struct Aot {
+    pub paths: BTreeSet<String>,
+    /// every CodeDirectory's cdhash of every x86_64 slice -> the payload file
+    pub hashes: BTreeMap<[u8; 20], String>,
+}
+
+/// Read aot/list.tsv and the outputs beside it. Each must be an ad-hoc signed x86_64 Mach-O whose pages verify.
+pub fn read_aot(list_tsv: &Path) -> Result<Aot> {
+    let text = std::fs::read_to_string(list_tsv).with_context(|| format!("{}", list_tsv.display()))?;
+    let dir = list_tsv.parent().unwrap_or(Path::new("."));
+    let mut aot = Aot { paths: read_aot_list(&text)?, ..Default::default() };
+    for l in text.lines().filter(|l| !l.trim().is_empty()) {
+        let (_, f) = l.split_once('\t').unwrap();
+        ensure!(!f.is_empty() && !f.contains('/'), "bad file name in list.tsv: {f:?}");
+        let d = std::fs::read(dir.join(f)).with_context(|| format!("m27aot output {f}"))?;
+        let sl = x86_64_slices(&d);
+        ensure!(!sl.is_empty(), "m27aot output {f} has no x86_64 slice");
+        for s in sl {
+            let sig = signature(s).with_context(|| format!("m27aot output {f} is not signed"))?;
+            ensure!(sig.verified() && sig.adhoc() && !sig.cms, "m27aot output {f} is not an intact ad-hoc signature");
+            for cd in sig.cds {
+                aot.hashes.insert(cd.cdhash, f.to_string());
+            }
+        }
+    }
+    Ok(aot)
+}
+
+fn scan_file(root: &Path, rel: &str, aot: &Aot, orig_root: Option<&Path>) -> Result<Vec<Row>> {
     use std::io::Read;
     let p = root.join(rel);
     let mut f = std::fs::File::open(&p).with_context(|| format!("{}", p.display()))?;
@@ -445,6 +476,7 @@ fn scan_file(root: &Path, rel: &str, aot: bool, orig_root: Option<&Path>) -> Res
     let mut rows = vec![];
     for (i, s) in x86_64_slices(&d).into_iter().enumerate() {
         let sig = signature(s);
+        let aot = sig.as_ref().is_some_and(|s| s.cds.iter().any(|c| aot.hashes.contains_key(&c.cdhash)));
         let needs = !aot && sig.as_ref().is_some_and(|s| s.verified() && s.adhoc());
         let o = match (needs, orig_root) {
             (true, Some(r)) => {
@@ -464,25 +496,24 @@ fn scan_file(root: &Path, rel: &str, aot: bool, orig_root: Option<&Path>) -> Res
     Ok(rows)
 }
 
-/// The trust cache of a finished system tree, and the per-slice report. `aot_paths` are the tree-relative paths
-/// m27aot built; `orig_root` is the source tree (the extracted 27.3 system) that patched Apple binaries are compared
-/// with. Every m27aot path must be in the tree and come out as an m27aot slice, and dyld must be listed:
-/// anything else means the build is not what this list claims, so it is an error, not a quiet omission.
+/// The trust cache of a finished system tree, and the per-slice report. `aot` is the payload's m27aot outputs, found
+/// in the tree by cdhash wherever the install step put them (m27-apply moves some aside, e.g. KeyboardSetupAssistant,
+/// and puts a wrapper script at others, e.g. init_featureflags); `orig_root` is the source tree (the extracted 27.3
+/// system) that patched Apple binaries are compared with. A Mach-O at an m27aot path that is not that output, or
+/// a dyld that is not listed, means the build is not what this list claims: an error, not a quiet omission.
 /// Each CodeDirectory of a listed slice contributes its cdhash (a signature with SHA-1 and SHA-256 directories has
 /// two), so the answer does not depend on which directory a caller ranks first (Security.framework and the kernel rank
 /// them differently: spec 05-answers Q2).
-pub fn build(root: &Path, aot_paths: &BTreeSet<String>, orig_root: Option<&Path>, jobs: usize) -> Result<(Vec<Entry>, Vec<Row>)> {
+pub fn build(root: &Path, aot: &Aot, orig_root: Option<&Path>, jobs: usize) -> Result<(Vec<Entry>, Vec<Row>)> {
     let files = walk(root)?;
     let have: BTreeSet<&str> = files.iter().map(String::as_str).collect();
-    let missing: Vec<&String> = aot_paths.iter().filter(|p| !have.contains(p.as_str())).collect();
-    ensure!(missing.is_empty(), "m27aot outputs missing from the tree: {missing:?}");
     let jobs = jobs.max(1);
     let mut rows: Vec<Row> = vec![];
     let results: Vec<Result<Vec<Row>>> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..jobs)
             .map(|k| {
                 let files = &files;
-                sc.spawn(move || files.iter().skip(k).step_by(jobs).map(|r| scan_file(root, r, aot_paths.contains(r), orig_root)).collect::<Vec<_>>())
+                sc.spawn(move || files.iter().skip(k).step_by(jobs).map(|r| scan_file(root, r, aot, orig_root)).collect::<Vec<_>>())
             })
             .collect();
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
@@ -490,14 +521,27 @@ pub fn build(root: &Path, aot_paths: &BTreeSet<String>, orig_root: Option<&Path>
     for r in results {
         rows.extend(r?);
     }
-    rows.sort_by(|a, b| (&a.path, a.slice).cmp(&(&b.path, b.slice)));
     let mut bad = vec![];
-    for p in aot_paths {
+    let mut notes = vec![];
+    for p in &aot.paths {
         let got: Vec<&Row> = rows.iter().filter(|r| &r.path == p).collect();
-        if got.is_empty() || got.iter().any(|r| r.class != Class::M27aot) {
+        if !have.contains(p.as_str()) {
+            notes.push((p.clone(), "m27aot path not in the tree (moved or removed by the install step)"));
+        } else if got.is_empty() {
+            notes.push((p.clone(), "m27aot path holds no Mach-O (replaced by the install step)"));
+        } else if got.iter().any(|r| r.class != Class::M27aot) {
             bad.push(format!("{p}: {:?}", got.iter().map(|r| &r.class).collect::<Vec<_>>()));
         }
     }
+    let seen: BTreeSet<&[u8; 20]> = rows.iter().filter(|r| r.class == Class::M27aot).flat_map(|r| r.cds.iter().map(|c| &c.cdhash)).collect();
+    let unseen: BTreeSet<&String> = aot.hashes.iter().filter(|(h, _)| !seen.contains(h)).map(|(_, f)| f).collect();
+    for f in unseen {
+        notes.push((format!("(payload) {f}"), "m27aot output not found in the tree"));
+    }
+    for (p, why) in notes {
+        rows.push(Row { path: p, slice: 0, class: Class::Out(why), cds: vec![] });
+    }
+    rows.sort_by(|a, b| (&a.path, a.slice).cmp(&(&b.path, b.slice)));
     ensure!(bad.is_empty(), "m27aot outputs that do not verify as ours: {bad:?}");
     if have.contains("usr/lib/dyld") && !rows.iter().any(|r| r.path == "usr/lib/dyld" && matches!(r.class, Class::Apple | Class::ApplePatched)) {
         bail!("usr/lib/dyld is in the tree but not an Apple binary we can list: it must be listed (D1)");

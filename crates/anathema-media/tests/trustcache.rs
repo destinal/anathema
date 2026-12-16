@@ -169,9 +169,32 @@ fn class_of<'a>(rows: &'a [tc::Row], p: &str) -> Vec<&'a Class> {
     rows.iter().filter(|r| r.path == p).map(|r| &r.class).collect()
 }
 
-/// A tree with one of everything, and the source tree it was built from; returns (tree, source tree, the cdhashes
-/// that must be listed, ones that must not)
-fn sample() -> (Tree, Tree, Vec<(u8, [u8; 20])>, Vec<(u8, [u8; 20])>) {
+/// A payload aot/ folder: list.tsv (tree path, file) and the files; read back as the generator reads it
+fn payload(outputs: &[(&str, &[u8])]) -> (Tree, tc::Aot) {
+    let p = Tree::new("payload");
+    let mut list = String::new();
+    for (i, (rel, bytes)) in outputs.iter().enumerate() {
+        let f = format!("out{i}.x86");
+        p.put(&f, bytes);
+        list.push_str(&format!("{rel}\t{f}\n"));
+    }
+    p.put("list.tsv", list.as_bytes());
+    let aot = tc::read_aot(&p.0.join("list.tsv")).unwrap();
+    (p, aot)
+}
+
+struct Sample {
+    t: Tree,
+    o: Tree,
+    _p: Tree,
+    aot: tc::Aot,
+    want: Vec<(u8, [u8; 20])>,
+    not: Vec<(u8, [u8; 20])>,
+}
+
+/// A tree with one of everything, the source tree it was built from and the payload's m27aot outputs, with the
+/// cdhashes that must be listed and the ones that must not
+fn sample() -> Sample {
     let t = Tree::new("sample");
     let o = Tree::new("orig");
     std::fs::create_dir_all(o.0.join("System/Library/CoreServices")).unwrap();
@@ -200,6 +223,17 @@ fn sample() -> (Tree, Tree, Vec<(u8, [u8; 20])>, Vec<(u8, [u8; 20])>) {
     t.put("usr/bin/impostor", &imp);
     t.put("usr/bin/linked", &lnk);
     let (aot, aot_ids) = macho(0x11, Some(ADHOC));
+    // m27aot outputs the install step moved aside, and replaced by a wrapper script that runs it from another path
+    let (ksa, ksa_ids) = macho(0x12, sig("com.apple.KeyboardSetupAssistant"));
+    let (ff, ff_ids) = macho(0x13, sig("com.apple.init_featureflags"));
+    t.put("System/Library/CoreServices/KSA.app.disabled-by-anathema/Contents/MacOS/KSA", &ksa);
+    t.put("usr/libexec/init_featureflags", b"#!/bin/sh\n/usr/libexec/init_featureflags.real; exit 0\n");
+    t.put("usr/libexec/init_featureflags.real", &ff);
+    let (p, aot_set) = payload(&[
+        ("usr/libexec/airportd", &aot),
+        ("System/Library/CoreServices/KSA.app/Contents/MacOS/KSA", &ksa),
+        ("usr/libexec/init_featureflags", &ff),
+    ]);
     let (dyld, dyld_ids) = macho(0x22, Some(APPLE));
     let (securityd, sec_ids) = macho(0x33, Some(Sig { sha1_too: true, ..APPLE }));
     let (helper, helper_ids) = macho(0x44, Some(ADHOC));
@@ -221,16 +255,21 @@ fn sample() -> (Tree, Tree, Vec<(u8, [u8; 20])>, Vec<(u8, [u8; 20])>) {
     t.put("System/Library/dyld/dyld_shared_cache_x86_64", b"dyld_v1  x86_64\0rest");
     #[cfg(unix)]
     std::os::unix::fs::symlink("../lib/dyld", t.0.join("usr/bin/dyld-link")).unwrap();
-    let want = [aot_ids, dyld_ids, sec_ids, fat_ids, weak_ids, ros_ids, tpl_ids].concat();
+    let want = [aot_ids, ksa_ids, ff_ids, dyld_ids, sec_ids, fat_ids, weak_ids, ros_ids, tpl_ids].concat();
     let not = [helper_ids, tp_ids, changed_ids, imp_ids, lnk_ids].concat();
-    (t, o, want, not)
+    Sample { t, o, _p: p, aot: aot_set, want, not }
 }
 
 #[test]
 fn the_list_has_exactly_ours_and_apples_unchanged() {
-    let (t, o, want, not) = sample();
-    let (entries, rows) = tc::build(&t.0, &set(&["usr/libexec/airportd"]), Some(&o.0), 3).unwrap();
+    let Sample { t, o, aot, want, not, .. } = sample();
+    let (entries, rows) = tc::build(&t.0, &aot, Some(&o.0), 3).unwrap();
     assert_eq!(class_of(&rows, "usr/libexec/airportd"), [&Class::M27aot]);
+    // found by cdhash where the install step put them; their listed paths are reported
+    assert_eq!(class_of(&rows, "System/Library/CoreServices/KSA.app.disabled-by-anathema/Contents/MacOS/KSA"), [&Class::M27aot]);
+    assert_eq!(class_of(&rows, "usr/libexec/init_featureflags.real"), [&Class::M27aot]);
+    assert_eq!(class_of(&rows, "System/Library/CoreServices/KSA.app/Contents/MacOS/KSA"), [&Class::Out("m27aot path not in the tree (moved or removed by the install step)")]);
+    assert_eq!(class_of(&rows, "usr/libexec/init_featureflags"), [&Class::Out("m27aot path holds no Mach-O (replaced by the install step)")]);
     assert_eq!(class_of(&rows, "usr/lib/dyld"), [&Class::Apple]);
     assert_eq!(class_of(&rows, "usr/sbin/securityd"), [&Class::Apple]);
     assert_eq!(class_of(&rows, "usr/lib/libfat.dylib"), [&Class::Apple], "only the x86_64 slice of a fat file");
@@ -254,48 +293,55 @@ fn the_list_has_exactly_ours_and_apples_unchanged() {
         assert!(!got.contains(h), "listed {}", anathema_media::hash::hex(h));
     }
     // securityd's SHA-1 directory is listed too, with its own hash type
-    assert_eq!(entries.len(), 8);
+    assert_eq!(entries.len(), 10);
     assert!(entries.iter().any(|e| e.hash_type == tc::HASH_SHA1 && e.flags == tc::FLAG_APPLE));
-    assert_eq!(entries.iter().filter(|e| e.flags == tc::FLAG_M27AOT).count(), 1);
+    assert_eq!(entries.iter().filter(|e| e.flags == tc::FLAG_M27AOT).count(), 3);
     assert_eq!(entries.iter().filter(|e| e.flags == tc::FLAG_APPLE_PATCHED).count(), 3);
 
     // deterministic: another run (other thread count) gives the same file
     let u = tc::parse_uuid("01234567-89AB-CDEF-0123-456789ABCDEF").unwrap();
     let a = tc::encode(&u, &entries).unwrap();
-    let (e2, _) = tc::build(&t.0, &set(&["usr/libexec/airportd"]), Some(&o.0), 1).unwrap();
+    let (e2, _) = tc::build(&t.0, &aot, Some(&o.0), 1).unwrap();
     assert_eq!(a, tc::encode(&u, &e2).unwrap());
     let rep = tc::report(&rows);
     assert!(rep.lines().any(|l| l.starts_with("usr/libexec/airportd\t0\tm27aot\t2:")), "{rep}");
     assert!(rep.lines().any(|l| l.starts_with("usr/libexec/weakened\t0\tapple-patched\t2:")), "{rep}");
 
     // without a source tree nothing ad hoc but m27aot's is listed
-    let (e3, rows) = tc::build(&t.0, &set(&["usr/libexec/airportd"]), None, 2).unwrap();
+    let (e3, rows) = tc::build(&t.0, &aot, None, 2).unwrap();
     assert_eq!(class_of(&rows, "usr/libexec/weakened"), [&Class::Out("ad hoc, not an m27aot output (no source tree to compare)")]);
-    assert_eq!(e3.len(), 5);
+    assert_eq!(e3.len(), 7);
 }
 
 #[test]
 fn inconsistent_builds_are_errors() {
-    let (t, o, _, _) = sample();
+    let Sample { t, o, aot: good, .. } = sample();
     let o = Some(o.0.as_path());
-    // an m27aot output the payload lists but the tree does not have
-    let e = tc::build(&t.0, &set(&["usr/libexec/airportd", "usr/libexec/gone"]), o, 2).unwrap_err().to_string();
-    assert!(e.contains("missing from the tree"), "{e}");
-    // a path claimed as m27aot's that carries an Apple signature (the install step put the wrong file there)
-    let e = tc::build(&t.0, &set(&["usr/sbin/securityd"]), o, 2).unwrap_err().to_string();
+    // an m27aot output that is nowhere in the tree: reported, not an error
+    let (gone, _) = macho(0x14, Some(ADHOC));
+    let (_p1, aot) = payload(&[("usr/libexec/airportd", &macho(0x11, Some(ADHOC)).0), ("usr/libexec/gone", &gone)]);
+    let (_, rows) = tc::build(&t.0, &aot, o, 2).unwrap();
+    assert_eq!(class_of(&rows, "(payload) out1.x86"), [&Class::Out("m27aot output not found in the tree")]);
+    // a path the payload installs an m27aot output at holds another Mach-O (here Apple's securityd)
+    let (_p2, aot) = payload(&[("usr/sbin/securityd", &gone)]);
+    let e = tc::build(&t.0, &aot, o, 2).unwrap_err().to_string();
     assert!(e.contains("do not verify as ours"), "{e}");
-    // an m27aot output changed after signing
-    let (mut aot, _) = macho(0x11, Some(ADHOC));
-    aot[0x1000] ^= 0xff;
-    t.put("usr/libexec/airportd", &aot);
-    let e = tc::build(&t.0, &set(&["usr/libexec/airportd"]), o, 2).unwrap_err().to_string();
+    // an m27aot output changed after the payload was made: not the payload's cdhash any more
+    let (mut changed, _) = macho(0x11, Some(ADHOC));
+    changed[0x1000] ^= 0xff;
+    t.put("usr/libexec/airportd", &changed);
+    let e = tc::build(&t.0, &good, o, 2).unwrap_err().to_string();
     assert!(e.contains("do not verify as ours"), "{e}");
     // dyld present but not Apple's unchanged binary
-    let (aot, _) = macho(0x11, Some(ADHOC));
-    t.put("usr/libexec/airportd", &aot);
+    t.put("usr/libexec/airportd", &macho(0x11, Some(ADHOC)).0);
     t.put("usr/lib/dyld", &macho(0x22, Some(ADHOC)).0);
-    let e = tc::build(&t.0, &set(&["usr/libexec/airportd"]), o, 2).unwrap_err().to_string();
+    let e = tc::build(&t.0, &good, o, 2).unwrap_err().to_string();
     assert!(e.contains("dyld"), "{e}");
+    // a payload output that is not an intact ad-hoc signature is refused when the payload is read
+    let p = Tree::new("badpayload");
+    p.put("a.x86", &macho(0x22, Some(APPLE)).0);
+    p.put("list.tsv", b"usr/x\ta.x86\n");
+    assert!(tc::read_aot(&p.0.join("list.tsv")).is_err());
 }
 
 #[test]
@@ -318,8 +364,8 @@ fn the_kext_reader_accepts_our_file() {
         eprintln!("no C compiler, skipping the kext reader check");
         return;
     };
-    let (t, o, want, not) = sample();
-    let (entries, _) = tc::build(&t.0, &set(&["usr/libexec/airportd"]), Some(&o.0), 2).unwrap();
+    let Sample { t, o, aot, want, not, .. } = sample();
+    let (entries, _) = tc::build(&t.0, &aot, Some(&o.0), 2).unwrap();
     let file = tc::encode(&tc::parse_uuid("01234567-89AB-CDEF-0123-456789ABCDEF").unwrap(), &entries).unwrap();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("anx-tc-kext-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -340,7 +386,7 @@ fn the_kext_reader_accepts_our_file() {
     let out = std::process::Command::new(&bin).arg(&f).args(&args).output().unwrap();
     let so = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{so}{}", String::from_utf8_lossy(&out.stderr));
-    assert!(so.contains("ok, 8 entries, uuid 0123456789abcdef0123456789abcdef"), "{so}");
+    assert!(so.contains("ok, 10 entries, uuid 0123456789abcdef0123456789abcdef"), "{so}");
     // and a flipped byte is refused (fail closed)
     let mut bad = file.clone();
     bad[40] ^= 1;

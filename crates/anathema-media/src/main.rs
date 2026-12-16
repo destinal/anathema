@@ -337,7 +337,7 @@ fn run(args: Vec<String>) -> Result<()> {
             let usage = "usage: m27-trust-cache <tree> --uuid UUID --aot-list list.tsv --orig-root DIR --out FILE [--report FILE] [--jobs N]";
             let root = a.pos.first().context(usage)?;
             let uuid = tc::parse_uuid(a.opt("uuid").context(usage)?)?;
-            let aot = tc::read_aot_list(&std::fs::read_to_string(a.opt("aot-list").context(usage)?)?)?;
+            let aot = tc::read_aot(Path::new(a.opt("aot-list").context(usage)?))?;
             let out = a.opt("out").context(usage)?;
             let jobs = a.opt("jobs").map(str::parse).transpose()?.unwrap_or(4);
             // the extracted 27.3 system: patched Apple binaries are listed only when it has their original
