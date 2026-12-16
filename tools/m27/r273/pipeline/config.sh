@@ -33,11 +33,15 @@ die() { log "ERROR: $*"; exit 1; }
 case $M27_AUTOLOGIN in 0|1) ;; *) die "M27_AUTOLOGIN=$M27_AUTOLOGIN (0 or 1)";; esac
 export M27_AUTOLOGIN
 
-# m27aot's backend: AOT_BACKEND=cranelift (default; m27aot built with the cargo feature cranelift) or c (every unit as
-# C through clang, the earlier backend). AOT_GLUE=clang (default) keeps clang for the glue Cranelift's units need
-# (entry stubs, tables, bridges: M27AOT_CL_CGLUE=1): a system whose glue Cranelift wrote itself (AOT_GLUE=cranelift,
-# m27aot's own default) crashed launchd at boot (26C62, 2026-12-16). clang >= 17 is needed either way.
-: "${AOT_BACKEND:=cranelift}" "${AOT_GLUE:=clang}"
+# m27aot, as beta1 builds it: Cranelift for program code, clang for the glue, vector registers in memory.
+#   AOT_BACKEND=cranelift (default; m27aot built with the cargo feature cranelift) or c (every unit as C through clang,
+#     the earlier backend).
+#   AOT_GLUE=clang (default) keeps clang for the glue Cranelift's units need (entry stubs, tables, bridges:
+#     M27AOT_CL_CGLUE=1): a system whose glue Cranelift wrote itself (AOT_GLUE=cranelift, m27aot's own default) crashed
+#     launchd at boot (26C62, 2026-12-16). clang >= 17 is needed either way.
+#   AOT_VREGS=memory (default) writes vector registers to cpu_t at once (M27AOT_CL_VMEM=1, m27aot >= 199b1bfa);
+#     registers keeps them in Cranelift values (m27aot's own default; not in beta1).
+: "${AOT_BACKEND:=cranelift}" "${AOT_GLUE:=clang}" "${AOT_VREGS:=memory}"
 case $AOT_BACKEND in
 	cranelift) : "${AOT_FEATURES=cranelift}" ;;
 	c) : "${AOT_FEATURES=}" ;;
@@ -48,7 +52,12 @@ case $AOT_GLUE in
 	cranelift) unset M27AOT_CL_CGLUE ;;
 	*) die "AOT_GLUE=$AOT_GLUE (clang or cranelift)" ;;
 esac
-export AOT_BACKEND AOT_GLUE AOT_FEATURES
+case $AOT_VREGS in
+	memory) export M27AOT_CL_VMEM=1 ;;
+	registers) unset M27AOT_CL_VMEM ;;
+	*) die "AOT_VREGS=$AOT_VREGS (memory or registers)" ;;
+esac
+export AOT_BACKEND AOT_GLUE AOT_VREGS AOT_FEATURES
 # m27aot_build: m27aot from $AOT_DIR into $WORK/aot-target with $AOT_FEATURES (every step builds it the same way, so
 # one step's build is never replaced by another's without the feature); prints its path
 m27aot_build() {

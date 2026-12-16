@@ -4,7 +4,8 @@
 # MenuBarAgent bundle resources), but no codesign, lipo, ld or Mac /System:
 #   - the arm64e inputs come from SRC_ROOT, an extracted 27.3 system tree laid out like / on a Mac
 #     ($SRC_ROOT/System/Library/CoreServices/Dock.app/...). Default $WORK/root27.
-#   - m27aot runs with --portable and --backend $AOT_BACKEND (config.sh: Cranelift, glue through clang): Cranelift (or,
+#   - m27aot runs with --portable and --backend $AOT_BACKEND (config.sh: Cranelift, glue through clang, vector registers
+#     in memory): Cranelift (or,
 #     with AOT_BACKEND=c, clang) compiles the lifted code without an SDK, the runtime objects are the
 #     prebuilt ones in $AOT_RT_OBJS (default $WORK/prebuilt/rt; made once by `m27aot --build-rt DIR`, on macOS or with
 #     --sdkfree on Linux, see aot/rt/sdkfree/README), the objects are merged and signed by m27aot itself.
@@ -29,11 +30,11 @@ fi
 [ -x "$AOT" ] || die "no m27aot at $AOT"
 aot_backend_check "$AOT"
 # outputs of another backend or glue are not up to date, whatever their times say
-if [ "$(cat "$O/.backend" 2>/dev/null)" != "$AOT_BACKEND $AOT_GLUE" ]; then
+if [ "$(cat "$O/.backend" 2>/dev/null)" != "$AOT_BACKEND $AOT_GLUE $AOT_VREGS" ]; then
 	rm -f "$O"/*.x86
-	echo "$AOT_BACKEND $AOT_GLUE" > "$O/.backend"
+	echo "$AOT_BACKEND $AOT_GLUE $AOT_VREGS" > "$O/.backend"
 fi
-log "aot: backend $AOT_BACKEND, glue $AOT_GLUE"
+log "aot: backend $AOT_BACKEND, glue $AOT_GLUE, vector registers in $AOT_VREGS"
 CS=System/Library/CoreServices
 # the targets: aot_targets.txt (shared with build_root.py, which puts no Tahoe stand-in at these paths)
 TARGETS=(); while IFS= read -r l; do case $l in ''|'#'*) ;; *) TARGETS+=("$l");; esac; done < "$P/aot_targets.txt"

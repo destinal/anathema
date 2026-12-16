@@ -18,9 +18,9 @@ if [ "$AOT_BACKEND" = cranelift ]; then
 	[ -f "$AOT_RT_OBJS/rt.stamp" ] || "$AOT" --build-rt "$AOT_RT_OBJS" > "$O/build-rt.log" 2>&1 || { tail -20 "$O/build-rt.log"; die "m27aot --build-rt failed"; }
 	B+=(--rt-objs "$AOT_RT_OBJS")
 fi
-if [ "$(cat "$O/.backend" 2>/dev/null)" != "$AOT_BACKEND $AOT_GLUE" ]; then
+if [ "$(cat "$O/.backend" 2>/dev/null)" != "$AOT_BACKEND $AOT_GLUE $AOT_VREGS" ]; then
 	rm -f "$O"/*.x86
-	echo "$AOT_BACKEND $AOT_GLUE" > "$O/.backend"
+	echo "$AOT_BACKEND $AOT_GLUE $AOT_VREGS" > "$O/.backend"
 fi
 CS=System/Library/CoreServices
 # the targets: aot_targets.txt (shared with build_root.py, which puts no Tahoe stand-in at these paths)
