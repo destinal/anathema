@@ -54,12 +54,11 @@ for t in "$@"; do
 	[ "$MODE" = host ] || python3 -I "$H/classify.py" "$LAB" --run run-guest > /dev/null
 	outcome=$(python3 -I -c "import json,sys; print(json.load(open(sys.argv[1]))['outcome'])" "$LAB/out/$t/result.json" 2>/dev/null)
 	log "$t: $(python3 -I -c "import json,sys; r=json.load(open(sys.argv[1])); print(r['outcome'], '|', r['signature'][:150])" "$LAB/out/$t/result.json" 2>/dev/null)"
-	# a few small failing apps keep their untranslated (thinned) copy for reproduction; translations can be redone
-	kept=$(ls -d "$LAB"/apps/*/thin 2>/dev/null | wc -l)
+	# the untranslated (thinned) copy stays for reruns with later m27aot builds, whatever the outcome (an app that
+	# runs now is still a regression test), up to KEEP_MAX_MB per app; translations can be redone from it
 	sz=$(du -sm "$LAB/apps/$t/thin" 2>/dev/null | cut -f1)
 	case " ${KEEP:-} " in *" $t "*) keep=1 ;; *) keep=0 ;; esac
-	if [ "$keep" = 0 ] && [ "$kept" -le "${KEEP_MAX:-12}" ] && [ "${sz:-999}" -lt 60 ] &&
-		case $outcome in crash|launch-fail|hung|exited|translate-fail) true ;; *) false ;; esac; then keep=1; fi
+	if [ "$keep" = 0 ] && [ "${sz:-999999}" -lt "${KEEP_MAX_MB:-60}" ]; then keep=1; fi
 	rm -rf "$LAB/dl/$t" "$LAB/apps/$t/test" "$LAB/apps/$t/orig"
 	if [ "$keep" = 1 ]; then log "$t: thinned copy kept in apps/$t/thin"; else rm -rf "$LAB/apps/$t"; fi
 	if [ "$n" -ge "$RESET_EVERY" ]; then log "reset after $n apps"; bash "$H/labvm.sh" reset "$M" | tee -a "$LAB/batch.log"; n=0; fi
