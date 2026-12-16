@@ -150,7 +150,8 @@ bool AnaVk::init(std::string &why)
 
 	// robustness2: null descriptors for unbound textures (03 §10.4) and Metal's out-of-bounds texel reads (§10.3)
 	VkPhysicalDeviceRobustness2FeaturesEXT fr2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
-	bool hasRobust2 = false, hasLocalRead = false;
+	bool hasRobust2 = false, hasLocalRead = false, hasDivisor = false;
+	VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR fdv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR};
 	VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR flr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
 	{
 		uint32_t ne = 0;
@@ -162,9 +163,12 @@ bool AnaVk::init(std::string &why)
 				hasRobust2 = true;
 			else if (!strcmp(e.extensionName, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME))
 				hasLocalRead = true;
+			else if (!strcmp(e.extensionName, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME))
+				hasDivisor = true;
 	}
-	flr.pNext = hasRobust2 ? &fr2 : nullptr;
-	VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, hasLocalRead ? (void *)&flr : hasRobust2 ? (void *)&fr2 : nullptr};
+	fdv.pNext = hasRobust2 ? &fr2 : nullptr;
+	flr.pNext = hasDivisor ? (void *)&fdv : hasRobust2 ? (void *)&fr2 : nullptr;
+	VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, hasLocalRead ? (void *)&flr : hasDivisor ? (void *)&fdv : hasRobust2 ? (void *)&fr2 : nullptr};
 	VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
 	VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
 	VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
@@ -181,8 +185,12 @@ bool AnaVk::init(std::string &why)
 	er2.robustBufferAccess2 = fr2.robustBufferAccess2 && f2.features.robustBufferAccess;
 	VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR elr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
 	elr.dynamicRenderingLocalRead = localRead = hasLocalRead && flr.dynamicRenderingLocalRead;
-	elr.pNext = hasRobust2 ? &er2 : nullptr;
-	VkPhysicalDeviceVulkan13Features e13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, localRead ? (void *)&elr : hasRobust2 ? (void *)&er2 : nullptr};
+	VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR edv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR};
+	edv.vertexAttributeInstanceRateDivisor = divisor = hasDivisor && fdv.vertexAttributeInstanceRateDivisor;
+	edv.pNext = hasRobust2 ? &er2 : nullptr;
+	elr.pNext = divisor ? (void *)&edv : hasRobust2 ? (void *)&er2 : nullptr;
+	VkPhysicalDeviceVulkan13Features e13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+	                                     localRead ? (void *)&elr : divisor ? (void *)&edv : hasRobust2 ? (void *)&er2 : nullptr};
 	e13.shaderZeroInitializeWorkgroupMemory = zeroInitWorkgroup = f13.shaderZeroInitializeWorkgroupMemory;
 	e13.subgroupSizeControl = subgroupSizeControl = f13.subgroupSizeControl;
 	e13.computeFullSubgroups = fullSubgroups = f13.computeFullSubgroups;
@@ -283,10 +291,11 @@ bool AnaVk::init(std::string &why)
 	qci.queueCount = 1;
 	qci.pQueuePriorities = &prio;
 	VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e2};
-	const char *devExts[2];
+	const char *devExts[3];
 	uint32_t nde = 0;
 	if (hasRobust2) devExts[nde++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
 	if (localRead) devExts[nde++] = VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
+	if (divisor) devExts[nde++] = VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
 	dci.enabledExtensionCount = nde;
 	dci.ppEnabledExtensionNames = devExts;
 	dci.queueCreateInfoCount = 1;

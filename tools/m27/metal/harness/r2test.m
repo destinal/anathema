@@ -84,6 +84,9 @@ static NSString *const kT2Source = @"#include <metal_stdlib>\n"
 	"fragment float2 f_pad() { return float2(0.25, 0.5); }\n"
 	"fragment half4 f_half() { return half4(float4(1.0 + 3.0 / 4096.0)); }\n"
 	"fragment float4 f_depthcolor(texture2d<float> t [[texture(0)]]) { return t.read(uint2(0, 0)); }\n"
+	"struct SI { float v [[attribute(0)]]; };\n"
+	"vertex VId v_step(SI in [[stage_in]], uint iid [[instance_id]], uint vid [[vertex_id]], device float *out [[buffer(1)]]) {\n"
+	"  out[(iid % 8) * 4 + vid % 4] = in.v; VId o; o.pos = float4(2, 2, 0, 1); o.size = 1; return o; }\n"
 	"fragment float4 f_fetch(float4 dst [[color(0)]]) { return float4(dst.r * 0.5, dst.g + 0.5, dst.b, 1.0); }\n"
 	"struct VId { float4 pos [[position]]; float size [[point_size]]; };\n"
 	"vertex VId v_vid(uint vid [[vertex_id]], uint bv [[base_vertex]], device uint *out [[buffer(0)]]) {\n"
@@ -535,6 +538,52 @@ static void t2Cases(void)
 			[rt getBytes:c bytesPerRow:64 fromRegion:MTLRegionMake2D(1, 1, 1, 1) mipmapLevel:0];
 		}
 		result("03-T2-22", p && c[0] == 0.5f && c[1] == 0.5f && c[2] == 0.5f && c[3] == 1, @"(%g, %g, %g, %g) want (0.5, 0.5, 0.5, 1)", c[0], c[1], c[2], c[3]);
+	}
+	// vertex step functions: rate 2 with base instance 2 (03-T2-14), constant with base instance 3 (03-T2-15),
+	// dynamic strides (setVertexBuffer:offset:attributeStride:)
+	{
+		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA8Unorm, 4, 4, NO, rtu);
+		id<MTLBuffer> out = [dev newBufferWithLength:4 * 32 options:MTLResourceStorageModeShared];
+		float vals[8] = {10, 11, 12, 13, 14, 15, 16, 17};
+		id<MTLBuffer> vb = [dev newBufferWithBytes:vals length:sizeof vals options:MTLResourceStorageModeShared];
+		float r14[4] = {0}, r15[4] = {0}, rdyn[3] = {0};
+		for (int k = 0; k < 3; k++) {
+			MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+			vd.attributes[0].format = MTLVertexFormatFloat;
+			vd.attributes[0].bufferIndex = 0;
+			vd.layouts[0].stride = k == 2 ? MTLBufferLayoutStrideDynamic : 4;
+			vd.layouts[0].stepFunction = k == 0 ? MTLVertexStepFunctionPerInstance : k == 1 ? MTLVertexStepFunctionConstant : MTLVertexStepFunctionPerVertex;
+			vd.layouts[0].stepRate = k == 0 ? 2 : k == 1 ? 0 : 1;
+			id<MTLLibrary> keep = lib;
+			lib = t2Lib;
+			id<MTLRenderPipelineState> p = pipeline(@"v_step", @"f_red", MTLPixelFormatRGBA8Unorm, vd, 1, MTLPixelFormatInvalid);
+			lib = keep;
+			if (!p) continue;
+			memset(out.contents, 0, 4 * 32);
+			t2Pass(rt, black, nil, ^(id<MTLRenderCommandEncoder> en) {
+				[en setRenderPipelineState:p];
+				[en setVertexBuffer:out offset:0 atIndex:1];
+				if (k == 2)
+					[en setVertexBuffer:vb offset:0 attributeStride:8 atIndex:0];
+				else
+					[en setVertexBuffer:vb offset:0 atIndex:0];
+				if (k == 2)
+					[en drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:3];
+				else
+					[en drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:1 instanceCount:4 baseInstance:k == 0 ? 2 : 3];
+			});
+			const float *o = out.contents;
+			for (int i = 0; i < 4; i++) {
+				if (k == 0) r14[i] = o[((2 + i) % 8) * 4];
+				if (k == 1) r15[i] = o[((3 + i) % 8) * 4];
+			}
+			if (k == 2) for (int v = 0; v < 3; v++) rdyn[v] = o[v];
+		}
+		BOOL ok14 = (r14[0] == 12 && r14[1] == 12 && r14[2] == 13 && r14[3] == 13) || (r14[0] == 11 && r14[1] == 11 && r14[2] == 12 && r14[3] == 12);
+		result("03-T2-14", ok14, @"step rate 2, base instance 2: %g %g %g %g (candidates 12 12 13 13 / 11 11 12 12; Apple pending)", r14[0], r14[1], r14[2], r14[3]);
+		result("03-T2-15", r15[0] == 10 && r15[1] == 10 && r15[2] == 10 && r15[3] == 10, @"constant step, base instance 3: %g %g %g %g (want the first element)",
+		       r15[0], r15[1], r15[2], r15[3]);
+		result("dynstride", rdyn[0] == 10 && rdyn[1] == 12 && rdyn[2] == 14, @"attributeStride 8: %g %g %g (want 10 12 14)", rdyn[0], rdyn[1], rdyn[2]);
 	}
 	// visibility results: a covering triangle counted, a clipped one not, Boolean mode, two spans on one offset accumulate
 	{

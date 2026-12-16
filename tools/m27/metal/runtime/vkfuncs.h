@@ -26,7 +26,7 @@
 	X(vkCmdSetPrimitiveTopology) X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable)                     \
 	X(vkCmdSetDepthCompareOp) X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) X(vkCmdSetStencilCompareMask) \
 	X(vkCmdSetStencilWriteMask) X(vkCmdSetStencilReference) X(vkCmdSetDepthBias) X(vkCmdSetDepthBiasEnable) \
-	X(vkCmdSetBlendConstants) X(vkCmdSetPrimitiveRestartEnable) X(vkCmdBindVertexBuffers)                  \
+	X(vkCmdSetBlendConstants) X(vkCmdSetPrimitiveRestartEnable) X(vkCmdBindVertexBuffers) X(vkCmdBindVertexBuffers2)                  \
 	X(vkCmdBindIndexBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) \
 	X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdCopyImage) X(vkCmdBlitImage)                 \
 	X(vkCmdResolveImage) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage)                             \

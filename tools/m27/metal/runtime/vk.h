@@ -57,6 +57,7 @@ public:
 	bool nullDescriptor = false, robustImage = false;
 	// framebuffer fetch: VK_KHR_dynamic_rendering_local_read; set 1 = 8 input attachments (colour attachment n at binding n)
 	bool localRead = false;
+	bool divisor = false; // VK_KHR/EXT_vertex_attribute_divisor: per-instance step rates above 1
 	VkDescriptorSetLayout fetchLayout = VK_NULL_HANDLE;
 	VkDescriptorPool fetchPool = VK_NULL_HANDLE;
 	std::mutex fetchLock;

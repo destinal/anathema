@@ -202,6 +202,9 @@ struct AnaColorTarget {
 	BOOL _alphaToCoverage, _alphaToOne, _rasterizes;
 	std::vector<VkVertexInputAttributeDescription> _attrs;
 	std::vector<VkVertexInputBindingDescription> _bindings;
+	std::vector<VkVertexInputBindingDivisorDescriptionKHR> _divisors; // per-instance step rates above 1
+	BOOL _dynStrides;                                                // a layout with MTLBufferLayoutStrideDynamic
+	std::set<uint32_t> _dynStrideSet;                                // those bindings
 	std::vector<uint32_t> _vertexBindings;
 	std::mutex _lock;
 	std::map<AnaRenderVariantKey, VkPipeline> _variants;
@@ -320,16 +323,30 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	}
 	for (uint32_t bi : used) {
 		MTLVertexBufferLayoutDescriptor *l = vd.layouts[bi];
-		if (l.stride == MTLBufferLayoutStrideDynamic)
-			return fail(@"dynamic vertex buffer strides");
+		uint32_t stride = (uint32_t)l.stride;
+		bool dynStride = l.stride == MTLBufferLayoutStrideDynamic; // set per binding with setVertexBuffer:offset:attributeStride:
+		if (dynStride)
+			stride = 0;
 		VkVertexInputRate rate = VK_VERTEX_INPUT_RATE_VERTEX;
 		if (l.stepFunction == MTLVertexStepFunctionPerInstance) {
-			if (l.stepRate != 1)
-				return fail(@"per-instance step rate other than 1");
 			rate = VK_VERTEX_INPUT_RATE_INSTANCE;
+			if (l.stepRate == 0)
+				return fail(@"per-instance step rate 0");
+			if (l.stepRate != 1) {
+				if (!vk->divisor)
+					return fail(@"per-instance step rate above 1 without VK_KHR_vertex_attribute_divisor");
+				_divisors.push_back({bi, (uint32_t)l.stepRate});
+			}
+		} else if (l.stepFunction == MTLVertexStepFunctionConstant) {
+			stride = 0; // every vertex and instance reads the element at the buffer offset (03-T2-15)
+			dynStride = false;
 		} else if (l.stepFunction != MTLVertexStepFunctionPerVertex)
 			return fail([NSString stringWithFormat:@"vertex step function %lu", (unsigned long)l.stepFunction]);
-		_bindings.push_back({bi, (uint32_t)l.stride, rate});
+		if (dynStride) {
+			_dynStrides = YES;
+			_dynStrideSet.insert(bi);
+		}
+		_bindings.push_back({bi, stride, rate});
 		_vertexBindings.push_back(bi);
 	}
 	return self;
@@ -347,6 +364,14 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 - (air2spv::KernelInfo)vsInfo { return _vsInfo; }
 - (air2spv::KernelInfo)fsInfo { return _fsInfo; }
 - (uint32_t)fetchedTargets { return _fsInfo.fetchedTargets; }
+- (BOOL)dynamicStrides { return _dynStrides; }
+- (uint32_t)staticStrideOf:(uint32_t)binding // UINT32_MAX: dynamic
+{
+	for (auto &b : _bindings)
+		if (b.binding == binding)
+			return _dynStrideSet.count(binding) ? UINT32_MAX : b.stride;
+	return 0;
+}
 - (AnaMemRef)vsConst { return _vsConst; }
 - (AnaMemRef)fsConst { return _fsConst; }
 - (std::vector<uint32_t>)vertexBindings { return _vertexBindings; }
@@ -393,6 +418,12 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	vin.pVertexBindingDescriptions = _bindings.data();
 	vin.vertexAttributeDescriptionCount = (uint32_t)_attrs.size();
 	vin.pVertexAttributeDescriptions = _attrs.data();
+	VkPipelineVertexInputDivisorStateCreateInfoKHR div{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_KHR};
+	if (!_divisors.empty()) {
+		div.vertexBindingDivisorCount = (uint32_t)_divisors.size();
+		div.pVertexBindingDivisors = _divisors.data();
+		vin.pNext = &div;
+	}
 	VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
 	ia.topology = (VkPrimitiveTopology)key.topologyClass;
 	VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -425,9 +456,12 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 		VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
 		VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
 	};
+	std::vector<VkDynamicState> dynv(dyn, dyn + sizeof dyn / sizeof dyn[0]);
+	if (_dynStrides)
+		dynv.push_back(VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE);
 	VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-	dsi.dynamicStateCount = sizeof dyn / sizeof dyn[0];
-	dsi.pDynamicStates = dyn;
+	dsi.dynamicStateCount = (uint32_t)dynv.size();
+	dsi.pDynamicStates = dynv.data();
 	VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
 	rci.colorAttachmentCount = _targetCount;
 	rci.pColorAttachmentFormats = formats;
@@ -463,6 +497,7 @@ struct AnaBinding {
 	uint32_t len = 0;
 	VkBuffer vkbuf = VK_NULL_HANDLE; // for vertex input
 	uint64_t vkoff = 0;
+	uint32_t stride = 0; // setVertexBuffer:offset:attributeStride: (dynamic-stride layouts)
 };
 
 struct AnaStage {
@@ -697,7 +732,26 @@ struct AnaStage {
 
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self bind:0 buffer:b offset:o index:i]; }
 - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self bind:1 buffer:b offset:o index:i]; }
-- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o attributeStride:(NSUInteger)s atIndex:(NSUInteger)i { [self bind:0 buffer:b offset:o index:i]; }
+- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o attributeStride:(NSUInteger)s atIndex:(NSUInteger)i
+{
+	[self bind:0 buffer:b offset:o index:i];
+	if (i < ANA_MAX_BUFFERS) _stage[0].buffers[i].stride = (uint32_t)s;
+}
+- (void)setVertexBufferOffset:(NSUInteger)o attributeStride:(NSUInteger)s atIndex:(NSUInteger)i
+{
+	[self setVertexBufferOffset:o atIndex:i];
+	if (i < ANA_MAX_BUFFERS) _stage[0].buffers[i].stride = (uint32_t)s;
+}
+- (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained *)b offsets:(const NSUInteger *)o attributeStrides:(const NSUInteger *)s
+                withRange:(NSRange)r
+{
+	for (NSUInteger k = 0; k < r.length; k++) [self setVertexBuffer:b[k] offset:o[k] attributeStride:s[k] atIndex:r.location + k];
+}
+- (void)setVertexBytes:(const void *)p length:(NSUInteger)n attributeStride:(NSUInteger)s atIndex:(NSUInteger)i
+{
+	[self bind:0 bytes:p length:n index:i];
+	if (i < ANA_MAX_BUFFERS) _stage[0].buffers[i].stride = (uint32_t)s;
+}
 - (void)setVertexBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i
 {
 	if (i < ANA_MAX_BUFFERS && _stage[0].buffers[i].buf) [self bind:0 buffer:_stage[0].buffers[i].buf offset:o index:i];
@@ -957,7 +1011,11 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 			anaLog("draw: vertex buffer %u is not bound", bi);
 			return NO;
 		}
-		_vk->vkCmdBindVertexBuffers(cb, bi, 1, &vb, &off);
+		if (_pipe.dynamicStrides) { // every binding's stride comes from here then
+			VkDeviceSize stride = [_pipe staticStrideOf:bi] == UINT32_MAX ? x.stride : [_pipe staticStrideOf:bi];
+			_vk->vkCmdBindVertexBuffers2(cb, bi, 1, &vb, &off, nullptr, &stride);
+		} else
+			_vk->vkCmdBindVertexBuffers(cb, bi, 1, &vb, &off);
 	}
 	return YES;
 }
