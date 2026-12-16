@@ -278,8 +278,6 @@ struct Fx<'a, 'b, 'c> {
     vdirty: u32,
     vv: [Variable; 32],
     vclean: HashMap<Value, u8>,
-    /// M27AOT_CL_VMEM=1: vector registers stay in cpu_t (every access a load or store), as before the cache
-    vmem: bool,
     dirty: u32,
     /// the last flag-setting operation of the current block, for direct compares
     lazy: Option<Lazy>,
@@ -380,7 +378,6 @@ fn lift_once(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilder
         vdirty: 0,
         vv: [Variable::from_u32(0); 32],
         vclean: HashMap::new(),
-        vmem: std::env::var_os("M27AOT_CL_VMEM").is_some(),
         dirty: 0,
         lazy: None,
         funcs: HashMap::new(),
@@ -1150,9 +1147,6 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.b.ins().bitcast(t, MemFlagsData::new().with_endianness(ir::Endianness::Little), v)
     }
     fn vfull(&mut self, r: u8) -> Value {
-        if self.vmem {
-            return self.b.ins().load(I8X16, trusted(), self.c, OFF_V + 16 * r as i32);
-        }
         if !self.ebb {
             return self.b.use_var(self.vv[r as usize]);
         }
@@ -1165,11 +1159,6 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     }
     fn vput(&mut self, r: u8, v: Value) {
         let v = self.cast(I8X16, v);
-        if self.vmem {
-            // M27AOT_CL_VMEM: every write goes to cpu_t at once, so the uncached loads of cld see it
-            self.b.ins().store(trusted(), v, self.c, OFF_V + 16 * r as i32);
-            return;
-        }
         if !self.ebb {
             self.b.def_var(self.vv[r as usize], v);
             return;
@@ -1179,7 +1168,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     }
     /// a load from cpu_t at `off`: a vector register's bytes come from its cached value
     fn cld(&mut self, t: Type, off: i32) -> Value {
-        if self.vmem || !(OFF_V..OFF_V + 512).contains(&off) {
+        if !(OFF_V..OFF_V + 512).contains(&off) {
             return self.b.ins().load(t, trusted(), self.c, off);
         }
         let (r, sub) = (((off - OFF_V) / 16) as u8, (off - OFF_V) % 16);
@@ -1201,7 +1190,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     }
     /// a store into cpu_t at `off` (vector registers: into the cached value)
     fn cst(&mut self, v: Value, off: i32) {
-        if self.vmem || !(OFF_V..OFF_V + 512).contains(&off) {
+        if !(OFF_V..OFF_V + 512).contains(&off) {
             self.b.ins().store(trusted(), v, self.c, off);
             return;
         }
