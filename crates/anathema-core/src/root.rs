@@ -253,6 +253,13 @@ pub(crate) fn flat(rel: &str) -> String {
 /// Builds every listed arm64-only binary with m27aot, several at a time. OUT/list.tsv names the ones that built;
 /// a build that already exists is kept, so an interrupted step resumes.
 /// `from` holds results of an earlier m27aot run (the same flat `<path>.x86` names), used instead of recompiling.
+/// Whether m27aot may use FMA3 (its M27AOT_X86_FMA switch). Only an explicit "1" from whoever runs the core turns it on:
+/// an image can be built on one machine and booted on another. The core sets the variable for every m27aot run, so
+/// nothing else decides it, and writes what the image needs to the boot partition (kc::esp).
+pub(crate) fn x86_fma() -> bool {
+    std::env::var_os("M27AOT_X86_FMA").is_some_and(|v| v == "1")
+}
+
 pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()> {
     fs::create_dir_all(out)?;
     let all = layers(&ctx.out.join("inputs"))?;
@@ -274,6 +281,10 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         h.update(crate::fetch::BUILD);
+        // only when on: the key of a build without it does not change
+        if x86_fma() {
+            h.update(b"x86-fma");
+        }
         h.update(fs::read(&tool).unwrap_or_default());
         for f in crate::rt::FILES {
             h.update(fs::read(rt.join(f)).unwrap_or_default());
@@ -402,6 +413,7 @@ fn one_from(tool: &Path, rt: &Path, clang: Option<&Path>, rel: &str, src: &Path,
     let _ = fs::remove_dir_all(&work);
     let ents = Command::new(tool).arg("--dump-ents").arg(src).output()?.stdout;
     let mut cmd = Command::new(tool);
+    cmd.env("M27AOT_X86_FMA", if x86_fma() { "1" } else { "0" });
     cmd.arg(src).arg("-o").arg(&tmp).arg("--work").arg(&work).arg("--jobs").arg(jobs.to_string()).arg("--portable").arg("--rt-objs").arg(rt);
     // the program's name goes into the build (its logs, its watch file): never a blob's number
     cmd.arg("--name").arg(rel.rsplit('/').next().unwrap_or(rel));
