@@ -322,17 +322,6 @@ impl Program {
     /// loads kIOMasterPortDefault's GOT slot into x8, branches over a block, and the
     /// branch-only block it skipped calls through a different x8: it resolved to the data import).
     fn resolve_indirect(&mut self, m: &Macho) {
-        #[derive(Clone, Copy, PartialEq)]
-        enum V {
-            Unk,
-            Const(u64),
-            /// value loaded from a bound GOT slot
-            Got(usize),
-            /// table entry: table base, entry size log2, signed
-            Ent { tab: u64, lg: u8, signed: bool },
-            /// base + (entry << sh)
-            Tgt { base: u64, tab: u64, lg: u8, signed: bool, sh: u8 },
-        }
         let starts: Vec<u64> = self.starts.iter().copied().collect();
         let mut res: HashMap<u64, Resolved> = HashMap::new();
         let mut tabs: Vec<(u64, u64)> = vec![];
@@ -344,149 +333,36 @@ impl Program {
         }
         for &s in &starts {
             let e = self.range_end(s);
-            // At a join a register keeps its value if the write that gave it (D) reaches the join on every path: no path
-            // from the start or from another write of the register gets there without passing D. A table base loaded
-            // before a loop and used in it (Maccy's Sauce: `adrp/add x19, table` before the loop, `ldrb w9, [x19, x23];
-            // adr; add; br` inside) stays known; registers the epilogue restores are written again later, so "last
-            // write in the function" is not enough.
-            let mut wrote: [Vec<u64>; 33] = std::array::from_fn(|_| vec![]);
-            let mut defs = vec![];
-            for (&a, (_, ins)) in self.insns.range(s..e) {
-                defs.clear();
-                defs_of(ins, &mut defs);
-                for &d in &defs {
-                    wrote[d as usize].push(a);
-                }
-            }
-            let mut lastdef: [Option<u64>; 33] = [None; 33];
-            let mut bad: HashMap<(usize, u64), std::collections::HashSet<u64>> = HashMap::new();
-            let mut r = [V::Unk; 33];
-            let get = |r: &[V; 33], n: u8| if n == ZR { V::Const(0) } else { r[n as usize] };
-            let mut prev: Option<(u64, bool)> = None; // previous instruction: address, falls through
-            for (&a, (_, ins)) in self.insns.range(s..e) {
-                if joins.contains(&a) || prev.map_or(false, |(p, falls)| !falls || p + 4 != a) {
-                    for k in 0..33 {
-                        let keep = r[k] != V::Unk
-                            && lastdef[k].map_or(false, |d| {
-                                let set = bad.entry((k, d)).or_insert_with(|| {
-                                    let mut seeds = vec![s];
-                                    seeds.extend(wrote[k].iter().filter(|&&w| w != d).map(|&w| w + 4));
-                                    self.reach_avoiding(&seeds, s, e, d)
-                                });
-                                !set.contains(&a)
-                            });
-                        if !keep {
-                            r[k] = V::Unk;
+            // Which paths reach a join depends on where the range's jump tables go, and those are what the scan finds.
+            // The first scan assumes a table dispatch it has not resolved yet goes nowhere; the scan runs again,
+            // following the tables it found, while a `br` some path went through resolves to other cases than that
+            // path took. Look: the `br` of one table is reachable from the start without passing the other's base, so
+            // with "an indirect branch may go anywhere" neither base stayed known.
+            // A table also ends where another table of the range begins (`stops`): Look's two tables lie back to back,
+            // and read on into the second, the first got a case at every instruction of the second's loop, a path to
+            // it that skips its base. Tables are only added to `known` and stops only grow (tables only get shorter),
+            // so this ends.
+            let mut known: HashMap<u64, Vec<u64>> = HashMap::new();
+            let mut stops: BTreeSet<u64> = BTreeSet::new();
+            for round in 0.. {
+                let mut passed = std::collections::HashSet::new();
+                let (r, t) = self.scan_range(m, s, e, &joins, &known, &stops, &mut passed);
+                let n = stops.len();
+                stops.extend(t.iter().map(|&(tab, _)| tab));
+                // a table read past a stop found after it
+                let mut again = stops.len() != n && t.iter().any(|&(tab, end)| stops.range(tab + 1..end).next().is_some());
+                for (&a, v) in &r {
+                    if let Resolved::Table(ts) = v {
+                        if known.get(&a) != Some(ts) {
+                            again |= passed.contains(&a);
+                            known.insert(a, ts.clone());
                         }
                     }
                 }
-                prev = Some((a, !matches!(ins, Insn::B { .. } | Insn::Br { .. } | Insn::Ret { .. } | Insn::Eret)));
-                defs.clear();
-                defs_of(ins, &mut defs);
-                for &d in &defs {
-                    lastdef[d as usize] = Some(a);
-                }
-                let mut set = |r: &mut [V; 33], n: u8, v: V| {
-                    if n != ZR {
-                        r[n as usize] = v
-                    }
-                };
-                match *ins {
-                    Insn::Adrp { rd, imm } => set(&mut r, rd, V::Const(((a & !0xfff) as i64 + imm) as u64)),
-                    Insn::Adr { rd, imm } => set(&mut r, rd, V::Const((a as i64 + imm) as u64)),
-                    Insn::AddSubImm { sf: true, sub: false, set: false, rd, rn, imm } => {
-                        let v = match get(&r, rn) {
-                            V::Const(c) => V::Const(c.wrapping_add(imm as u64)),
-                            _ => V::Unk,
-                        };
-                        set(&mut r, rd, v)
-                    }
-                    Insn::LogSh { sf: true, op: crate::decode::LogOp::Orr, inv: false, rd, rn: ZR, rm, amt: 0, .. } => {
-                        let v = get(&r, rm);
-                        set(&mut r, rd, v)
-                    }
-                    Insn::Ld { size: 3, sext: 0, rt, rn, addr: Addr::Imm { off, mode: Mode::Offset } } if rn != SP => {
-                        let v = match get(&r, rn) {
-                            V::Const(c) => {
-                                let slot = (c as i64 + off) as u64;
-                                match m.fixups.get(&slot) {
-                                    Some(Fixup::Bind { import, addend: 0 }) => V::Got(*import),
-                                    _ => V::Unk,
-                                }
-                            }
-                            _ => V::Unk,
-                        };
-                        set(&mut r, rt, v)
-                    }
-                    // `nop; ldr x16, slot; br x16`: what the linker makes of adrp + ldr when the slot is near
-                    Insn::Ld { size: 3, sext: 0, rt, addr: Addr::Lit { off }, .. } => {
-                        let v = match m.fixups.get(&((a as i64 + off) as u64)) {
-                            Some(Fixup::Bind { import, addend: 0 }) => V::Got(*import),
-                            _ => V::Unk,
-                        };
-                        set(&mut r, rt, v)
-                    }
-                    Insn::Ld { size, sext, rt, rn, addr: Addr::Reg { rm: _, ext: _, amt } } if size <= 2 && amt == size => {
-                        let v = match get(&r, rn) {
-                            V::Const(c) => V::Ent { tab: c, lg: size, signed: sext != 0 },
-                            _ => V::Unk,
-                        };
-                        set(&mut r, rt, v)
-                    }
-                    Insn::AddSubSh { sf: true, sub: false, set: false, rd, rn, rm, sh: crate::decode::Sh::Lsl, amt } => {
-                        let v = match (get(&r, rn), get(&r, rm)) {
-                            (V::Const(b), V::Ent { tab, lg, signed }) => V::Tgt { base: b, tab, lg, signed, sh: amt },
-                            (V::Ent { tab, lg, signed }, V::Const(b)) if amt == 0 => V::Tgt { base: b, tab, lg, signed, sh: 0 },
-                            _ => V::Unk,
-                        };
-                        set(&mut r, rd, v)
-                    }
-                    Insn::AddSubExt { sf: true, sub: false, set: false, rd, rn, rm, ext, amt } => {
-                        let v = match (get(&r, rn), get(&r, rm), ext) {
-                            (V::Const(b), V::Ent { tab, lg, signed }, crate::decode::Ext::Sxtw | crate::decode::Ext::Uxtx | crate::decode::Ext::Sxtx) => {
-                                V::Tgt { base: b, tab, lg, signed: signed || ext == crate::decode::Ext::Sxtw, sh: amt }
-                            }
-                            _ => V::Unk,
-                        };
-                        set(&mut r, rd, v)
-                    }
-                    Insn::Br { rn } | Insn::Blr { rn } => {
-                        match get(&r, rn) {
-                            V::Got(i) => {
-                                res.insert(a, Resolved::Import(i));
-                            }
-                            V::Tgt { base, tab, lg, signed, sh } if matches!(ins, Insn::Br { .. }) => {
-                                let ts = self.read_table(m, base, tab, lg, signed, sh, s);
-                                if !ts.is_empty() {
-                                    tabs.push((tab, tab + ((ts.len() as u64) << lg)));
-                                    res.insert(a, Resolved::Table(ts));
-                                }
-                            }
-                            _ => {}
-                        }
-                        if let Insn::Blr { .. } = ins {
-                            for k in 0..19 {
-                                r[k] = V::Unk;
-                            }
-                            r[30] = V::Unk;
-                        }
-                    }
-                    Insn::Bl { .. } => {
-                        for k in 0..19 {
-                            r[k] = V::Unk;
-                        }
-                        r[30] = V::Unk;
-                    }
-                    _ => {
-                        // Any other instruction that writes a GPR kills it.
-                        let mut defs = vec![];
-                        writes(ins, &mut defs);
-                        for d in defs {
-                            if d != ZR {
-                                r[d as usize] = V::Unk;
-                            }
-                        }
-                    }
+                if !again || round == 8 {
+                    res.extend(r);
+                    tabs.extend(t);
+                    break;
                 }
             }
         }
@@ -495,8 +371,193 @@ impl Program {
         self.data.sort();
     }
 
-    /// The instructions of [s, e) reachable from `from` without passing w (all of them if an indirect jump is reachable).
-    fn reach_avoiding(&self, from: &[u64], s: u64, e: u64, w: u64) -> std::collections::HashSet<u64> {
+    /// One scan of [s, e) for resolve_indirect. `known`: jump tables of the range (br address -> targets) whose cases
+    /// the paths into a join follow; `stops`: where tables of the range begin (no table reads past one). `passed` gets
+    /// the `br`s a path into a join went through.
+    fn scan_range(
+        &self,
+        m: &Macho,
+        s: u64,
+        e: u64,
+        joins: &BTreeSet<u64>,
+        known: &HashMap<u64, Vec<u64>>,
+        stops: &BTreeSet<u64>,
+        passed: &mut std::collections::HashSet<u64>,
+    ) -> (HashMap<u64, Resolved>, Vec<(u64, u64)>) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum V {
+            Unk,
+            Const(u64),
+            /// value loaded from a bound GOT slot
+            Got(usize),
+            /// table entry: table base, entry size log2, signed
+            Ent { tab: u64, lg: u8, signed: bool },
+            /// base + (entry << sh)
+            Tgt { base: u64, tab: u64, lg: u8, signed: bool, sh: u8 },
+        }
+        let mut res: HashMap<u64, Resolved> = HashMap::new();
+        let mut tabs: Vec<(u64, u64)> = vec![];
+        // At a join a register keeps its value if the write that gave it (D) reaches the join on every path: no path
+        // from the start or from another write of the register gets there without passing D. A table base loaded
+        // before a loop and used in it (Maccy's Sauce: `adrp/add x19, table` before the loop, `ldrb w9, [x19, x23];
+        // adr; add; br` inside) stays known; registers the epilogue restores are written again later, so "last
+        // write in the function" is not enough.
+        let mut wrote: [Vec<u64>; 33] = std::array::from_fn(|_| vec![]);
+        let mut defs = vec![];
+        for (&a, (_, ins)) in self.insns.range(s..e) {
+            defs.clear();
+            defs_of(ins, &mut defs);
+            for &d in &defs {
+                wrote[d as usize].push(a);
+            }
+        }
+        let mut lastdef: [Option<u64>; 33] = [None; 33];
+        let mut bad: HashMap<(usize, u64), std::collections::HashSet<u64>> = HashMap::new();
+        let mut r = [V::Unk; 33];
+        let get = |r: &[V; 33], n: u8| if n == ZR { V::Const(0) } else { r[n as usize] };
+        let mut prev: Option<(u64, bool)> = None; // previous instruction: address, falls through
+        for (&a, (_, ins)) in self.insns.range(s..e) {
+            if joins.contains(&a) || prev.map_or(false, |(p, falls)| !falls || p + 4 != a) {
+                for k in 0..33 {
+                    let keep = r[k] != V::Unk
+                        && lastdef[k].map_or(false, |d| {
+                            let set = bad.entry((k, d)).or_insert_with(|| {
+                                let mut seeds = vec![s];
+                                seeds.extend(wrote[k].iter().filter(|&&w| w != d).map(|&w| w + 4));
+                                self.reach_avoiding(&seeds, s, e, d, known, passed)
+                            });
+                            !set.contains(&a)
+                        });
+                    if !keep {
+                        r[k] = V::Unk;
+                    }
+                }
+            }
+            prev = Some((a, !matches!(ins, Insn::B { .. } | Insn::Br { .. } | Insn::Ret { .. } | Insn::Eret)));
+            defs.clear();
+            defs_of(ins, &mut defs);
+            for &d in &defs {
+                lastdef[d as usize] = Some(a);
+            }
+            let mut set = |r: &mut [V; 33], n: u8, v: V| {
+                if n != ZR {
+                    r[n as usize] = v
+                }
+            };
+            match *ins {
+                Insn::Adrp { rd, imm } => set(&mut r, rd, V::Const(((a & !0xfff) as i64 + imm) as u64)),
+                Insn::Adr { rd, imm } => set(&mut r, rd, V::Const((a as i64 + imm) as u64)),
+                Insn::AddSubImm { sf: true, sub: false, set: false, rd, rn, imm } => {
+                    let v = match get(&r, rn) {
+                        V::Const(c) => V::Const(c.wrapping_add(imm as u64)),
+                        _ => V::Unk,
+                    };
+                    set(&mut r, rd, v)
+                }
+                Insn::LogSh { sf: true, op: crate::decode::LogOp::Orr, inv: false, rd, rn: ZR, rm, amt: 0, .. } => {
+                    let v = get(&r, rm);
+                    set(&mut r, rd, v)
+                }
+                Insn::Ld { size: 3, sext: 0, rt, rn, addr: Addr::Imm { off, mode: Mode::Offset } } if rn != SP => {
+                    let v = match get(&r, rn) {
+                        V::Const(c) => {
+                            let slot = (c as i64 + off) as u64;
+                            match m.fixups.get(&slot) {
+                                Some(Fixup::Bind { import, addend: 0 }) => V::Got(*import),
+                                _ => V::Unk,
+                            }
+                        }
+                        _ => V::Unk,
+                    };
+                    set(&mut r, rt, v)
+                }
+                // `nop; ldr x16, slot; br x16`: what the linker makes of adrp + ldr when the slot is near
+                Insn::Ld { size: 3, sext: 0, rt, addr: Addr::Lit { off }, .. } => {
+                    let v = match m.fixups.get(&((a as i64 + off) as u64)) {
+                        Some(Fixup::Bind { import, addend: 0 }) => V::Got(*import),
+                        _ => V::Unk,
+                    };
+                    set(&mut r, rt, v)
+                }
+                Insn::Ld { size, sext, rt, rn, addr: Addr::Reg { rm: _, ext: _, amt } } if size <= 2 && amt == size => {
+                    let v = match get(&r, rn) {
+                        V::Const(c) => V::Ent { tab: c, lg: size, signed: sext != 0 },
+                        _ => V::Unk,
+                    };
+                    set(&mut r, rt, v)
+                }
+                Insn::AddSubSh { sf: true, sub: false, set: false, rd, rn, rm, sh: crate::decode::Sh::Lsl, amt } => {
+                    let v = match (get(&r, rn), get(&r, rm)) {
+                        (V::Const(b), V::Ent { tab, lg, signed }) => V::Tgt { base: b, tab, lg, signed, sh: amt },
+                        (V::Ent { tab, lg, signed }, V::Const(b)) if amt == 0 => V::Tgt { base: b, tab, lg, signed, sh: 0 },
+                        _ => V::Unk,
+                    };
+                    set(&mut r, rd, v)
+                }
+                Insn::AddSubExt { sf: true, sub: false, set: false, rd, rn, rm, ext, amt } => {
+                    let v = match (get(&r, rn), get(&r, rm), ext) {
+                        (V::Const(b), V::Ent { tab, lg, signed }, crate::decode::Ext::Sxtw | crate::decode::Ext::Uxtx | crate::decode::Ext::Sxtx) => {
+                            V::Tgt { base: b, tab, lg, signed: signed || ext == crate::decode::Ext::Sxtw, sh: amt }
+                        }
+                        _ => V::Unk,
+                    };
+                    set(&mut r, rd, v)
+                }
+                Insn::Br { rn } | Insn::Blr { rn } => {
+                    match get(&r, rn) {
+                        V::Got(i) => {
+                            res.insert(a, Resolved::Import(i));
+                        }
+                        V::Tgt { base, tab, lg, signed, sh } if matches!(ins, Insn::Br { .. }) => {
+                            let stop = stops.range(tab + 1..).next().copied().unwrap_or(u64::MAX);
+                            let ts = self.read_table(m, base, tab, lg, signed, sh, s, stop);
+                            if !ts.is_empty() {
+                                tabs.push((tab, tab + ((ts.len() as u64) << lg)));
+                                res.insert(a, Resolved::Table(ts));
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Insn::Blr { .. } = ins {
+                        for k in 0..19 {
+                            r[k] = V::Unk;
+                        }
+                        r[30] = V::Unk;
+                    }
+                }
+                Insn::Bl { .. } => {
+                    for k in 0..19 {
+                        r[k] = V::Unk;
+                    }
+                    r[30] = V::Unk;
+                }
+                _ => {
+                    // Any other instruction that writes a GPR kills it.
+                    let mut defs = vec![];
+                    writes(ins, &mut defs);
+                    for d in defs {
+                        if d != ZR {
+                            r[d as usize] = V::Unk;
+                        }
+                    }
+                }
+            }
+        }
+        (res, tabs)
+    }
+
+    /// The instructions of [s, e) reachable from `from` without passing w. A jump table in `known` goes to its cases; a
+    /// table dispatch not resolved (yet) is taken to go nowhere: if it stays unresolved, running it stops the program
+    /// anyway ("not a known function start"). Any other indirect jump may go anywhere (all of them are returned).
+    fn reach_avoiding(
+        &self,
+        from: &[u64],
+        s: u64,
+        e: u64,
+        w: u64,
+        known: &HashMap<u64, Vec<u64>>,
+        passed: &mut std::collections::HashSet<u64>,
+    ) -> std::collections::HashSet<u64> {
         let mut seen = std::collections::HashSet::new();
         let mut todo = from.to_vec();
         while let Some(a) = todo.pop() {
@@ -510,7 +571,14 @@ impl Program {
                     todo.push((a as i64 + off) as u64);
                     todo.push(a + 4);
                 }
-                Insn::Br { .. } => return self.insns.range(s..e).map(|(&a, _)| a).collect(),
+                Insn::Br { .. } => {
+                    passed.insert(a);
+                    match known.get(&a) {
+                        Some(ts) => todo.extend(ts),
+                        None if self.table_dispatch(a) => {}
+                        None => return self.insns.range(s..e).map(|(&a, _)| a).collect(),
+                    }
+                }
                 Insn::Ret { .. } | Insn::Eret => {}
                 _ => todo.push(a + 4),
             }
@@ -518,7 +586,20 @@ impl Program {
         seen
     }
 
-    fn read_table(&self, m: &Macho, base: u64, tab: u64, lg: u8, signed: bool, sh: u8, fstart: u64) -> Vec<u64> {
+    /// True if the `br` at `a` dispatches through a jump table: a register-indexed load of a byte, halfword or word entry
+    /// (`ldrb`/`ldrh`/`ldrsw ..., [base, index, lsl #n]`) and an add of it to a base come just before it.
+    fn table_dispatch(&self, a: u64) -> bool {
+        let Some((_, Insn::Br { rn })) = self.insns.get(&a) else { return false };
+        let back: Vec<&Insn> = self.insns.range(a.saturating_sub(16)..a).rev().map(|(_, (_, i))| i).collect();
+        let adds = back.iter().any(|i| match **i {
+            Insn::AddSubSh { sub: false, set: false, rd, .. } | Insn::AddSubExt { sub: false, set: false, rd, .. } => rd == *rn,
+            _ => false,
+        });
+        adds && back.iter().any(|i| matches!(**i, Insn::Ld { size, addr: Addr::Reg { .. }, .. } if size <= 2))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_table(&self, m: &Macho, base: u64, tab: u64, lg: u8, signed: bool, sh: u8, fstart: u64, stop: u64) -> Vec<u64> {
         let sect = match m.sect_at(tab) {
             Some(s) => s.clone(),
             None => return vec![],
@@ -530,7 +611,7 @@ impl Program {
         // A table never spans more than 64k entries; stop at the first entry that does not
         // land on an instruction near this function.
         // A table also ends at the next function start after it.
-        let end = self.starts.range(tab + 1..).next().copied().unwrap_or(u64::MAX).min(sect.addr + sect.size);
+        let end = self.starts.range(tab + 1..).next().copied().unwrap_or(u64::MAX).min(sect.addr + sect.size).min(stop);
         while a + esz <= end && out.len() < 65536 {
             let off = match m.off_of(a) {
                 Some(o) => o,
@@ -920,6 +1001,76 @@ pub(crate) mod tests {
             other => panic!("br x10 not resolved to the table: {:?}", other.is_some()),
         }
         assert_ne!(p.unit_of[&CODE], p.unit_of[&(CODE + 32)]);
+    }
+
+    #[test]
+    fn two_loops_with_back_to_back_tables_both_resolve() {
+        // Look (a parser's switch over a byte, inlined into two versions of one loop). Neither table resolved, and at
+        // run time a case "is not a known function start".
+        // Loop 1 keeps its table base in x19 across a call. The start reaches loop 2's `br x10` without passing
+        // x19's load, and that `br` counted as a jump that may go anywhere, so x19 was unknown at loop 1's head.
+        // Loop 2's base is in x8, set before a branch into the loop, whose head comes right after the table's `adr`
+        // base (a case). The call in loop 1 writes x8 and reaches loop 1's `br x9`; and table 1, read on into table 2
+        // (they lie back to back), gets a case at loop 2's first instruction: a path that skips x8's load.
+        //    0: cbz x0, 12      1: adrp x19, tables      2: add x19, x19, #0x100
+        //    3: bl 23           4: adr x9, 8             5: ldrh w10, [x19, x8, lsl #1]  6: add x9, x9, x10, lsl #2
+        //    7: br x9           8: cbnz x0, 3            9: ret                          10, 11: nop
+        //   12: adrp x8, tables 13: add x8, x8, #0x104   14: b 16
+        //   15: cbz x0, 21     16: adr x10, 15          17: ldrh w11, [x8, x9, lsl #1]  18: add x10, x10, x11, lsl #2
+        //   19: br x10         20: nop                  21: ret                         22: b 15
+        //   23: ret (the callee)
+        // table 1 (x19) = [0, 1]: 8, 9; table 2 (x8) = [0, 7]: 15, 22 (read from table 1's base: 8, 15)
+        const NOP: u32 = 0xd503_201f;
+        let code = [
+            cbz_x0(12),
+            0x9000_0033,
+            0x9104_0273,
+            0x9400_0014,
+            0x1000_0089,
+            0x7868_7a6a,
+            0x8b0a_0929,
+            0xd61f_0120,
+            cbnz_x0(-5),
+            RET,
+            NOP,
+            NOP,
+            0x9000_0028,
+            0x9104_1108,
+            b(2),
+            cbz_x0(6),
+            0x10ff_ffea,
+            0x7869_790b,
+            0x8b0b_094a,
+            0xd61f_0140,
+            NOP,
+            RET,
+            b(-7),
+            RET,
+        ];
+        let mut m = image(&code);
+        for (k, v) in [0u8, 0, 1, 0, 0, 0, 7, 0].into_iter().enumerate() {
+            m.data[0x4100 + k] = v;
+        }
+        m.segs[1].sects.push(Sect {
+            seg: "__DATA_CONST".into(),
+            name: "__const".into(),
+            addr: 0x1_0000_4100,
+            size: 8,
+            offset: 0x4100,
+            align: 1,
+            flags: 0,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+        });
+        let p = Program::build(&m);
+        let at = |i: u64| CODE + 4 * i;
+        for (br, cases) in [(7, [8, 9]), (19, [15, 22])] {
+            match p.resolved.get(&at(br)) {
+                Some(Resolved::Table(t)) => assert_eq!(t, &cases.map(at).to_vec(), "br at {br}"),
+                other => panic!("br at {br} not resolved to its table: {:?}", other.is_some()),
+            }
+        }
     }
 
     const BR_X8: u32 = 0xd61f_0100;
