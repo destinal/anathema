@@ -14,8 +14,17 @@ aot_backend_check "$AOT"
 # objects, built here once with the real SDK. (Not run on a Mac yet: no Mac in the Linux-only test setup.)
 B=(--backend "$AOT_BACKEND")
 if [ "$AOT_BACKEND" = cranelift ]; then
-	: "${AOT_RT_OBJS:=$WORK/prebuilt/rt}"
-	[ -f "$AOT_RT_OBJS/rt.stamp" ] || "$AOT" --build-rt "$AOT_RT_OBJS" > "$O/build-rt.log" 2>&1 || { tail -20 "$O/build-rt.log"; die "m27aot --build-rt failed"; }
+	# our own copy ($WORK/prebuilt/rt) is rebuilt whenever it is not from this m27aot's rt sources (an older one lacks
+	# the helpers Cranelift's code calls); objects named with AOT_RT_OBJS are the caller's: refused, never replaced
+	if [ -z "${AOT_RT_OBJS:-}" ]; then
+		AOT_RT_OBJS=$WORK/prebuilt/rt
+		if ! aot_rt_check "$AOT" "$AOT_RT_OBJS" > /dev/null; then
+			log "building the runtime objects ($AOT_RT_OBJS)"
+			rm -rf "$AOT_RT_OBJS"
+			"$AOT" --build-rt "$AOT_RT_OBJS" > "$O/build-rt.log" 2>&1 || { tail -20 "$O/build-rt.log"; die "m27aot --build-rt failed"; }
+		fi
+	fi
+	why=$(aot_rt_check "$AOT" "$AOT_RT_OBJS") || die "the runtime objects in $AOT_RT_OBJS are not from this m27aot's sources ($why): rebuild them with $AOT --build-rt $AOT_RT_OBJS"
 	B+=(--rt-objs "$AOT_RT_OBJS")
 fi
 if [ "$(cat "$O/.backend" 2>/dev/null)" != "$AOT_BACKEND $AOT_GLUE $AOT_VREGS" ]; then

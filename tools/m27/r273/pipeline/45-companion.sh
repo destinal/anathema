@@ -28,6 +28,7 @@ fi
 AOT=${M27AOT:-$WORK/aot-target/release/m27aot}
 [ -x "$AOT" ] || die "no m27aot at $AOT (run 40-aot-portable.sh first or set M27AOT)"
 aot_backend_check "$AOT"
+why=$(aot_rt_check "$AOT" "$AOT_RT_OBJS") || die "the runtime objects in $AOT_RT_OBJS are not from this m27aot's sources ($why): rebuild them with $AOT --build-rt $AOT_RT_OBJS"
 O=$WORK/companion-aot; rm -rf "$O"; mkdir -p "$O"
 cp -R "$COMPANION_APP" "$O/Anathema.app"
 rm -rf "$O/Anathema.app/Contents/_CodeSignature"

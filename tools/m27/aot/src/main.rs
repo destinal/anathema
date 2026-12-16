@@ -506,6 +506,16 @@ fn real_main() -> Result<(), String> {
                 ident_arg = Some(args[i + 1].clone());
                 i += 1
             }
+            // the stamp of the rt sources this build was made from (rt.stamp of a --build-rt of them): callers refuse
+            // prebuilt runtime objects of other sources, which can lack helpers the generated code calls
+            "--rt-stamp" => {
+                let rtdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rt");
+                if !rtdir.join("aot_rt.c").is_file() {
+                    return Err(format!("no rt sources at {} (an installed m27aot: compare rt.stamp with its build)", rtdir.display()));
+                }
+                println!("{}", rt_stamp(&rtdir));
+                return Ok(());
+            }
             // the backends this build has, one a line: callers check for cranelift before hours of work
             "--backends" => {
                 println!("c");

@@ -66,6 +66,16 @@ m27aot_build() {
 	( cd "$AOT_DIR" && CARGO_TARGET_DIR=$WORK/aot-target cargo build --release -q ${AOT_FEATURES:+--features "$AOT_FEATURES"} ) >&2
 	echo "$WORK/aot-target/release/m27aot"
 }
+# aot_rt_check M27AOT RT_OBJS: the prebuilt runtime objects were built from this m27aot's own rt sources (rt.stamp ==
+# m27aot --rt-stamp). Objects of older sources lack helpers newer code calls (Cranelift's aot_x_frecpe, aot_x_h2f, ...),
+# which only shows as a failed link or a trap much later. Prints the two stamps when they differ; an m27aot without
+# its sources (or from before --rt-stamp) cannot say, and is let through with a warning.
+aot_rt_check() {
+	local want have
+	want=$("$1" --rt-stamp 2>/dev/null) || { log "warning: $1 does not know its runtime sources; $2 not checked"; return 0; }
+	have=$(tr -d '[:space:]' < "$2/rt.stamp" 2>/dev/null || true)
+	[ "$have" = "$want" ] || { echo "rt.stamp ${have:-missing}, m27aot's sources $want"; return 1; }
+}
 # aot_backend_check M27AOT: it has $AOT_BACKEND (m27aot --backends; one from before that switch answers nothing)
 aot_backend_check() {
 	"$1" --backends 2>/dev/null | grep -qx "$AOT_BACKEND" \

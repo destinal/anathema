@@ -29,6 +29,7 @@ else
 fi
 [ -x "$AOT" ] || die "no m27aot at $AOT"
 aot_backend_check "$AOT"
+why=$(aot_rt_check "$AOT" "$AOT_RT_OBJS") || die "the runtime objects in $AOT_RT_OBJS are not from this m27aot's sources ($why): rebuild them with $AOT --build-rt $AOT_RT_OBJS (macOS with the SDK; --sdkfree on Linux, see $AOT_DIR/rt/sdkfree/README)"
 # outputs of another backend or glue are not up to date, whatever their times say
 if [ "$(cat "$O/.backend" 2>/dev/null)" != "$AOT_BACKEND $AOT_GLUE $AOT_VREGS" ]; then
 	rm -f "$O"/*.x86
