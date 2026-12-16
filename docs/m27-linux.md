@@ -96,6 +96,12 @@ Then, in every shell: `export WORK=/data/m27` (the steps find `config.local.sh` 
 
 Step 40 reads runtime objects from `AOT_RT_OBJS` (default `$WORK/prebuilt/rt`). Use objects built with the macOS SDK. [40-aot-portable.sh](../tools/m27/r273/pipeline/40-aot-portable.sh) checks for the object files. The separate installer branch also verifies a runtime manifest.
 
+m27aot runs with the Cranelift backend (`AOT_BACKEND=cranelift`, the default since the beta; the steps build m27aot
+with `--features cranelift`, or check that `$M27AOT --backends` lists it). The glue Cranelift's units need (entry
+stubs, tables, bridges) still goes through clang (`AOT_GLUE=clang`, which sets `M27AOT_CL_CGLUE=1`): a system whose
+glue Cranelift wrote itself crashed launchd at boot. `AOT_BACKEND=c` goes back to the C backend (every unit through
+clang). Outputs of another backend are rebuilt (`$WORK/aot/.backend`).
+
 ```
 ./40-aot-portable.sh        # recompile the paths in aot_targets.txt
 ./50-payload-portable.sh    # $WORK/payload.tar (6.7 GiB)                                   ~15 s

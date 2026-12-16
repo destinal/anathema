@@ -4,7 +4,8 @@
 # MenuBarAgent bundle resources), but no codesign, lipo, ld or Mac /System:
 #   - the arm64e inputs come from SRC_ROOT, an extracted 27.3 system tree laid out like / on a Mac
 #     ($SRC_ROOT/System/Library/CoreServices/Dock.app/...). Default $WORK/root27.
-#   - m27aot runs with --portable: clang compiles the lifted code without an SDK, the runtime objects are the
+#   - m27aot runs with --portable and --backend $AOT_BACKEND (config.sh: Cranelift, glue through clang): Cranelift (or,
+#     with AOT_BACKEND=c, clang) compiles the lifted code without an SDK, the runtime objects are the
 #     prebuilt ones in $AOT_RT_OBJS (default $WORK/prebuilt/rt; made once by `m27aot --build-rt DIR`, on macOS or with
 #     --sdkfree on Linux, see aot/rt/sdkfree/README), the objects are merged and signed by m27aot itself.
 #   - entitlements and identifier are read by m27aot from the input's signature (--dump-ents, --dump-ident), and the
@@ -23,12 +24,16 @@ done
 if [ -n "${M27AOT:-}" ]; then
 	AOT=$M27AOT
 else
-	command -v cargo > /dev/null || die "set M27AOT to a built m27aot, or install cargo (rustup, rustc >= 1.75)"
-	log "building m27aot ($AOT_DIR)"
-	( cd "$AOT_DIR" && CARGO_TARGET_DIR=$WORK/aot-target cargo build --release -q )
-	AOT=$WORK/aot-target/release/m27aot
+	AOT=$(m27aot_build)
 fi
 [ -x "$AOT" ] || die "no m27aot at $AOT"
+aot_backend_check "$AOT"
+# outputs of another backend or glue are not up to date, whatever their times say
+if [ "$(cat "$O/.backend" 2>/dev/null)" != "$AOT_BACKEND $AOT_GLUE" ]; then
+	rm -f "$O"/*.x86
+	echo "$AOT_BACKEND $AOT_GLUE" > "$O/.backend"
+fi
+log "aot: backend $AOT_BACKEND, glue $AOT_GLUE"
 CS=System/Library/CoreServices
 # the targets: aot_targets.txt (shared with build_root.py, which puts no Tahoe stand-in at these paths)
 TARGETS=(); while IFS= read -r l; do case $l in ''|'#'*) ;; *) TARGETS+=("$l");; esac; done < "$P/aot_targets.txt"
@@ -44,7 +49,7 @@ for rel in "${TARGETS[@]}"; do
 		"$AOT" --dump-ents "$src" > "$O/$n.ents" 2>/dev/null || true
 		E=(); [ -s "$O/$n.ents" ] && E=(--entitlements "$O/$n.ents")
 		rm -rf "$O/$n.work"
-		"$AOT" "$src" -o "$O/$n.x86.tmp" --work "$O/$n.work" --jobs "$AJOBS" --portable --rt-objs "$AOT_RT_OBJS" ${E[@]+"${E[@]}"} > "$O/$n.log" 2>&1 \
+		"$AOT" "$src" -o "$O/$n.x86.tmp" --work "$O/$n.work" --jobs "$AJOBS" --portable --backend "$AOT_BACKEND" --rt-objs "$AOT_RT_OBJS" ${E[@]+"${E[@]}"} > "$O/$n.log" 2>&1 \
 			|| { tail -20 "$O/$n.log"; die "m27aot failed for $n (log $O/$n.log)"; }
 		mv -f "$O/$n.x86.tmp" "$O/$n.x86"
 		rm -rf "$O/$n.work"

@@ -3,7 +3,8 @@
 #   input : COMPANION_APP, the arm64 bundle apps/companion/make-app.sh builds (Contents/MacOS/Anathema plus the
 #           anathema-update-helper it embeds). Default $WORK/companion/Anathema.app. Our own code, no Apple binaries.
 #   output: $DEBDIR/$NAME.companion.tar with root owners and modes:
-#             Applications/Anathema.app            both executables translated by m27aot (x86_64), signed ad hoc
+#             Applications/Anathema.app            both executables translated by m27aot (x86_64, --backend $AOT_BACKEND),
+#                                                  signed ad hoc
 #             Library/Anathema/install.json        what this image is (the dashboard reads it, the updater rewrites it)
 #             Library/Anathema/Updates/requests/   the updater's launchd spool, writable by admins (root:admin 0773)
 #             Library/Logs/Anathema/
@@ -26,6 +27,7 @@ fi
 [ -x "$COMPANION_APP/Contents/MacOS/anathema-update-helper" ] || die "$COMPANION_APP has no anathema-update-helper (make-app.sh without --no-helper)"
 AOT=${M27AOT:-$WORK/aot-target/release/m27aot}
 [ -x "$AOT" ] || die "no m27aot at $AOT (run 40-aot-portable.sh first or set M27AOT)"
+aot_backend_check "$AOT"
 O=$WORK/companion-aot; rm -rf "$O"; mkdir -p "$O"
 cp -R "$COMPANION_APP" "$O/Anathema.app"
 rm -rf "$O/Anathema.app/Contents/_CodeSignature"
@@ -35,7 +37,7 @@ for exe in Anathema anathema-update-helper; do
 	"$AOT" --dump-ents "$src" > "$O/$exe.ents" 2>/dev/null || true
 	E=(); [ -s "$O/$exe.ents" ] && E=(--entitlements "$O/$exe.ents")
 	log "aot $exe"
-	"$AOT" "$src" -o "$O/$exe.x86" --work "$O/$exe.work" --jobs "$JOBS" --portable --rt-objs "$AOT_RT_OBJS" ${E[@]+"${E[@]}"} > "$O/$exe.log" 2>&1 \
+	"$AOT" "$src" -o "$O/$exe.x86" --work "$O/$exe.work" --jobs "$JOBS" --portable --backend "$AOT_BACKEND" --rt-objs "$AOT_RT_OBJS" ${E[@]+"${E[@]}"} > "$O/$exe.log" 2>&1 \
 		|| { tail -20 "$O/$exe.log"; die "m27aot failed for $exe (log $O/$exe.log)"; }
 	[ "$("$AOT" --arch "$O/$exe.x86")" = x86_64 ] || die "$exe.x86 is not thin x86_64"
 	rm -rf "$O/$exe.work"

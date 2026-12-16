@@ -8,9 +8,20 @@
 set -euo pipefail
 . "$(dirname "$0")/config.sh"
 O=$WORK/aot; mkdir -p "$O"
-log "building m27aot ($AOT_DIR)"
-( cd "$AOT_DIR" && CARGO_TARGET_DIR=$WORK/aot-target cargo build --release -q )
-AOT=$WORK/aot-target/release/m27aot
+AOT=$(m27aot_build)
+aot_backend_check "$AOT"
+# Cranelift merges, links and signs by itself (portable mode, no Apple tools): it takes the runtime as prebuilt
+# objects, built here once with the real SDK. (Not run on a Mac yet: no Mac in the Linux-only test setup.)
+B=(--backend "$AOT_BACKEND")
+if [ "$AOT_BACKEND" = cranelift ]; then
+	: "${AOT_RT_OBJS:=$WORK/prebuilt/rt}"
+	[ -f "$AOT_RT_OBJS/rt.stamp" ] || "$AOT" --build-rt "$AOT_RT_OBJS" > "$O/build-rt.log" 2>&1 || { tail -20 "$O/build-rt.log"; die "m27aot --build-rt failed"; }
+	B+=(--rt-objs "$AOT_RT_OBJS")
+fi
+if [ "$(cat "$O/.backend" 2>/dev/null)" != "$AOT_BACKEND $AOT_GLUE" ]; then
+	rm -f "$O"/*.x86
+	echo "$AOT_BACKEND $AOT_GLUE" > "$O/.backend"
+fi
 CS=System/Library/CoreServices
 # the targets: aot_targets.txt (shared with build_root.py, which puts no Tahoe stand-in at these paths)
 TARGETS=(); while IFS= read -r l; do case $l in ''|'#'*) ;; *) TARGETS+=("$l");; esac; done < "$P/aot_targets.txt"
@@ -26,7 +37,7 @@ for rel in "${TARGETS[@]}"; do
 		codesign -d --entitlements - --xml "$src" > "$O/$n.ents" 2>/dev/null || true
 		E=(); [ -s "$O/$n.ents" ] && E=(--entitlements "$O/$n.ents")
 		rm -rf "$O/$n.work"
-		"$AOT" "$src" -o "$O/$n.x86.tmp" --work "$O/$n.work" --jobs "$JOBS" ${E[@]+"${E[@]}"} > "$O/$n.log" 2>&1 \
+		"$AOT" "$src" -o "$O/$n.x86.tmp" --work "$O/$n.work" --jobs "$JOBS" "${B[@]}" ${E[@]+"${E[@]}"} > "$O/$n.log" 2>&1 \
 			|| { tail -20 "$O/$n.log"; die "m27aot failed for $n (log $O/$n.log)"; }
 		mv -f "$O/$n.x86.tmp" "$O/$n.x86"
 		rm -rf "$O/$n.work"

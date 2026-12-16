@@ -33,6 +33,36 @@ die() { log "ERROR: $*"; exit 1; }
 case $M27_AUTOLOGIN in 0|1) ;; *) die "M27_AUTOLOGIN=$M27_AUTOLOGIN (0 or 1)";; esac
 export M27_AUTOLOGIN
 
+# m27aot's backend: AOT_BACKEND=cranelift (default; m27aot built with the cargo feature cranelift) or c (every unit as
+# C through clang, the earlier backend). AOT_GLUE=clang (default) keeps clang for the glue Cranelift's units need
+# (entry stubs, tables, bridges: M27AOT_CL_CGLUE=1): a system whose glue Cranelift wrote itself (AOT_GLUE=cranelift,
+# m27aot's own default) crashed launchd at boot (26C62, 2026-12-16). clang >= 17 is needed either way.
+: "${AOT_BACKEND:=cranelift}" "${AOT_GLUE:=clang}"
+case $AOT_BACKEND in
+	cranelift) : "${AOT_FEATURES=cranelift}" ;;
+	c) : "${AOT_FEATURES=}" ;;
+	*) die "AOT_BACKEND=$AOT_BACKEND (cranelift or c)" ;;
+esac
+case $AOT_GLUE in
+	clang) export M27AOT_CL_CGLUE=1 ;;
+	cranelift) unset M27AOT_CL_CGLUE ;;
+	*) die "AOT_GLUE=$AOT_GLUE (clang or cranelift)" ;;
+esac
+export AOT_BACKEND AOT_GLUE AOT_FEATURES
+# m27aot_build: m27aot from $AOT_DIR into $WORK/aot-target with $AOT_FEATURES (every step builds it the same way, so
+# one step's build is never replaced by another's without the feature); prints its path
+m27aot_build() {
+	command -v cargo > /dev/null || die "set M27AOT to a built m27aot, or install cargo (rustup, rustc >= 1.75)"
+	log "building m27aot ($AOT_DIR${AOT_FEATURES:+, features $AOT_FEATURES})"
+	( cd "$AOT_DIR" && CARGO_TARGET_DIR=$WORK/aot-target cargo build --release -q ${AOT_FEATURES:+--features "$AOT_FEATURES"} ) >&2
+	echo "$WORK/aot-target/release/m27aot"
+}
+# aot_backend_check M27AOT: it has $AOT_BACKEND (m27aot --backends; one from before that switch answers nothing)
+aot_backend_check() {
+	"$1" --backends 2>/dev/null | grep -qx "$AOT_BACKEND" \
+		|| die "$1 has no $AOT_BACKEND backend (build it with: cargo build --release --features cranelift; or AOT_BACKEND=c)"
+}
+
 # A missing line in aot_targets.txt can also mean that 27.3 already has an Intel slice.
 bootlog_targets() {
 	local extras rel
