@@ -633,22 +633,16 @@ void aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl) {
     c->x[0] = (u8)c->x[0];
 }
 
-/* fixed: number of leading integer arguments in x0.. (including self/_cmd for messages);
- * fmtreg: index of the format argument; objc_fmt: 1 the format is an NSString/CFString, 2 a CoreUtils C format,
- * 3 an XPC one. */
-void aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt) {
-    char kinds[64];
-    const char *fs = (const char *)c->x[fmtreg];
+/* The argument kinds a format string asks for, 0 if there is none. objc_fmt: 0 a C format, 1 an NSString/CFString,
+ * 2 a CoreUtils C format, 3 an XPC one. kinds holds 64. */
+static int fmt_args(const char *fs, u32 objc_fmt, char *kinds) {
     char tmp[4096];
     if (objc_fmt == 1 && fs) {
-        /* Lazy init shared by all threads: publish the dependent pointer first, the flag last (release/acquire). */
         static const char *(*getptr)(const void *, u32);
         static int (*getcs)(const void *, char *, long, u32);
-        static int cf_ready;
-        if (!__atomic_load_n(&cf_ready, __ATOMIC_ACQUIRE)) {
+        if (!getptr) {
             getptr = rt_sym("CFStringGetCStringPtr");
             getcs = rt_sym("CFStringGetCString");
-            __atomic_store_n(&cf_ready, 1, __ATOMIC_RELEASE);
         }
         const char *p = getptr ? getptr(fs, 0x08000100) : NULL;
         if (!p && getcs && getcs(fs, tmp, sizeof tmp, 0x08000100)) p = tmp;
@@ -660,6 +654,14 @@ void aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt) {
     /* CoreUtils extensions can take several arguments each (%H: pointer, length, limit). Extra trailing integer
      * words are harmless, missing ones are not. */
     for (int i = 0; cu && fs && i < 8; i++) kinds[n++] = 'i';
+    return n;
+}
+
+/* fixed: number of leading integer arguments in x0.. (including self/_cmd for messages);
+ * fmtreg: index of the format argument; objc_fmt: see fmt_args. */
+void aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt) {
+    char kinds[64];
+    int n = fmt_args((const char *)c->x[fmtreg], objc_fmt, kinds);
     call_va(c, target, fixed, kinds, n);
 }
 
@@ -674,45 +676,7 @@ typedef struct tentry {
     asig *sig;
 } tentry;
 
-/* If imp is arm code of this image, its lifted function and entry number. A lifted function's IMP is its arm
- * entry (patched to jump to its stub), or, for an entry too small to patch, the stub itself:
- * `lea r11, [rip + U]; mov r10d, entry; jmp aot_enter`, or for a typed entry (see main.rs)
- * `lea r11, [rip + TE]; jmp aot_enter_typed`. */
-extern void aot_enter(void);
-extern void aot_enter_typed(void);
-static int own_imp(u64 imp, void (**fn)(cpu_t *, u32), u32 *entry) {
-    if (!imp) return 0;
-    if (aot_find_fn(imp, fn, entry)) return 1;
-    const u8 *p = (const u8 *)imp;
-    if (p[0] == 0xe9) { /* an arm entry patched to jump to its stub */
-        i32 d;
-        memcpy(&d, p + 1, 4);
-        p += 5 + d;
-    }
-    if (p[0] != 0x4c || p[1] != 0x8d || p[2] != 0x1d) return 0;
-    i32 d1, d2;
-    memcpy(&d1, p + 3, 4);
-    if (p[7] == 0xe9) {
-        memcpy(&d2, p + 8, 4);
-        if (p + 12 + d2 != (const u8 *)aot_enter_typed) return 0;
-        const tentry *te = (const tentry *)(p + 7 + d1);
-        *fn = te->fn;
-        *entry = (u32)te->entry;
-        return 1;
-    }
-    if (p[7] == 0x41 && p[8] == 0xba && p[13] == 0xe9) {
-        u32 e;
-        memcpy(&e, p + 9, 4);
-        memcpy(&d2, p + 14, 4);
-        if (p + 18 + d2 != (const u8 *)aot_enter) return 0;
-        *fn = (void (*)(cpu_t *, u32))(p + 7 + d1);
-        *entry = e;
-        return 1;
-    }
-    return 0;
-}
-
-enum { P_GENERIC, P_TYPED, P_VAINT, P_VAFMT, P_VACFMT, P_RETEXT, P_TAKESVA };
+enum { P_GENERIC, P_TYPED, P_VAINT, P_VAFMT, P_VACFMT, P_RETEXT, P_TAKESVA, P_MAYFMT };
 typedef struct plan {
     u64 cls, sel;
     int kind;
@@ -741,6 +705,27 @@ static const varsel *find_varsel(const char *name) {
         if (r < 0) lo = mid + 1; else hi = mid;
     }
     return NULL;
+}
+
+/* A method no table knows whose selector ends in "format:" and whose last argument is an object or a C string may take
+ * variadic arguments for it: @encode does not say (storeuid: -[SSLogManager logLevel:inFunction:inFile:atLine:
+ * withFormat:]). Whether this call has any shows in the format itself, see P_MAYFMT. Only for integer and pointer
+ * arguments that all travel in registers on arm64, which puts the variadic ones at the top of the arm stack. */
+static void maybe_fmt(plan *p, const char *sel, const char *enc) {
+    size_t n = strlen(sel);
+    if (n < 7 || strcmp(sel + n - 6, "ormat:") || (sel[n - 7] != 'f' && sel[n - 7] != 'F')) return;
+    const asig *s = &p->sig;
+    if (s->nargs < 3 || s->nargs > 8) return;
+    const char *q = skip_digits(parse_type(enc, &(aty){0})), *last = q;
+    for (int i = 0; i < s->nargs; i++) {
+        if (s->args[i].kind != K_INT) return;
+        last = skip_quals(q);
+        q = skip_digits(parse_type(q, &(aty){0}));
+    }
+    if (*last != '*' && (*last != '@' || last[1] == '?')) return;
+    p->kind = P_MAYFMT;
+    p->a = s->nargs;
+    p->b = *last == '@';
 }
 
 static plan *make_plan(u64 cls, u64 sel) {
@@ -788,6 +773,7 @@ static plan *make_plan(u64 cls, u64 sel) {
             if (getenv("M27AOT_PLANLOG")) aot_err("m27aot: packed plan %s %s\n", sn ? sn : "?", enc);
         }
         else if (p->sig.ret.kind == K_INT && p->sig.ret.size < 4) p->kind = P_RETEXT;
+        if (simple && sn && p->kind != P_TYPED) maybe_fmt(p, sn, enc);
     }
     return p;
 }
@@ -814,14 +800,11 @@ static void ret_ext(cpu_t *c, const aty *t) {
 
 /* objc_msgSend / objc_msgSendSuper2 from lifted code. */
 void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2) {
-    /* Lazy init shared by all threads: both pointers are written before the flag is released. */
     static u64 (*getclass)(u64);
     static u64 (*superclass)(u64);
-    static int cls_ready;
-    if (!__atomic_load_n(&cls_ready, __ATOMIC_ACQUIRE)) {
+    if (!getclass) {
         getclass = rt_sym("object_getClass");
         superclass = rt_sym("class_getSuperclass");
-        __atomic_store_n(&cls_ready, 1, __ATOMIC_RELEASE);
     }
     u64 self, cls;
     if (super2) {
@@ -848,12 +831,8 @@ void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2) {
      * class_replaceMethod can change what the selector means. */
     static u64 (*getimp)(u64, u64);
     static u64 (*getblock)(u64);
-    static int imp_ready;
-    if (!__atomic_load_n(&imp_ready, __ATOMIC_ACQUIRE)) {
-        getimp = rt_sym("class_getMethodImplementation");
-        getblock = rt_sym("imp_getBlock");
-        __atomic_store_n(&imp_ready, 1, __ATOMIC_RELEASE);
-    }
+    if (!getimp) getimp = rt_sym("class_getMethodImplementation");
+    if (!getblock) getblock = rt_sym("imp_getBlock");
     void (*own_fn)(cpu_t *, u32) = NULL;
     u32 own_entry = 0;
     u64 blk = 0;
@@ -866,10 +845,10 @@ void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2) {
     int own = 0;
     if (getimp) {
         u64 imp = getimp(cls, c->x[1]);
-        own = own_imp(imp, &own_fn, &own_entry);
+        own = aot_find_fn(imp, &own_fn, &own_entry);
         if (!own && imp && getblock) {
             u64 b = getblock(imp); /* NULL for an IMP that is not a block trampoline */
-            if (b && own_imp(*(u64 *)(b + 16) /* Block_layout.invoke */, &own_fn, &own_entry)) {
+            if (b && aot_find_fn(*(u64 *)(b + 16) /* Block_layout.invoke */, &own_fn, &own_entry)) {
                 own = 1;
                 blk = b;
             }
@@ -909,6 +888,24 @@ void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2) {
     case P_VAINT: {
         extern void aot_call_vaint(cpu_t * c, u64 target, u32 nfixed);
         aot_call_vaint(c, target, (u32)p->a);
+        return;
+    }
+    case P_MAYFMT: {
+        /* the format may also be an NSNumberFormatter's, an AVAudioFormat or the like: only a string with conversions
+         * in it makes this a variadic call, and then the extra arguments do no harm to a method that ignores them */
+        static u64 (*iskind)(u64, u64);
+        static u64 nsstring;
+        if (!__atomic_load_n(&nsstring, __ATOMIC_ACQUIRE)) {
+            u64 (*getcls)(const char *) = rt_sym("objc_getClass");
+            __atomic_store_n(&iskind, rt_sym("objc_opt_isKindOfClass"), __ATOMIC_RELAXED);
+            __atomic_store_n(&nsstring, getcls ? getcls("NSString") : 0, __ATOMIC_RELEASE);
+        }
+        u64 f = c->x[p->a - 1];
+        char kinds[64];
+        int n = f && (!p->b || (nsstring && (u8)iskind(f, nsstring))) ? fmt_args((const char *)f, (u32)p->b, kinds) : 0;
+        if (n) call_va(c, target, (u32)p->a, kinds, n);
+        else aot_call_generic(c, target);
+        ret_ext(c, &p->sig.ret);
         return;
     }
     case P_VAFMT:
