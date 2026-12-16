@@ -7,6 +7,8 @@
 //  2: two contexts switching on two stacks: a branch to a return site whose frames are gone, and a `ret` to a pc whose
 //     frame is gone (t_run returns into main after main itself was unwound)
 //  3: a signal handler's locals are on the signal stack
+//  4: goexit: a goroutine's function returns to goexit + 4, which is goexit's `bl goexit1` (Go's newproc1 sets that lr
+//     for every goroutine), neither a function start nor a return site
 // Build: clang -target arm64-apple-macos14 -O1 tests/go_resume_test.c -o grt (Linux: -isysroot $SDK -fuse-ld=lld);
 //   recompile with each backend, run; the output has to match tests/go_resume_test.expected.
 #include <signal.h>
@@ -44,7 +46,11 @@ __asm__(".text\n.p2align 2\n"
         ".globl _t_gogo\n_t_gogo: ldr x1, [x0, #8]\n mov sp, x1\n ldr x30, [x0, #16]\n ldr x1, [x0]\n ldr x0, [x0, #24]\n br x1\n"
         // void t_swap(gobuf *save, gobuf *to): save the caller's return site, sp and fp; go on where `to` was saved
         ".globl _t_swap\n_t_swap: str x30, [x0]\n mov x9, sp\n str x9, [x0, #8]\n str x29, [x0, #16]\n"
-        " ldr x9, [x1, #8]\n mov sp, x9\n ldr x29, [x1, #16]\n ldr x9, [x1]\n mov x0, #0\n br x9\n");
+        " ldr x9, [x1, #8]\n mov sp, x9\n ldr x29, [x1, #16]\n ldr x9, [x1]\n mov x0, #0\n br x9\n"
+        // goexit as Go's: a nop, then the call a returning goroutine function lands on
+        ".globl _t_goexit\n_t_goexit: nop\n bl _t_exit1\n brk #1\n"
+        // a goroutine's first function, entered with lr = goexit + 4 (newproc1, gostartcall)
+        ".globl _t_spawn\n_t_spawn: adrp x30, _t_goexit@PAGE\n add x30, x30, _t_goexit@PAGEOFF\n add x30, x30, #4\n b _g3_body\n");
 
 static gobuf g1, g2;
 static long trace[8];
@@ -71,6 +77,26 @@ __attribute__((noinline)) static long t_run(void) {
   return nt;
 }
 
+static gobuf gm, g3, gx;
+void t_spawn(void);
+void g3_body(void) { trace[nt++] = 31; }  // returns: to goexit + 4
+void t_exit1(void) {
+  trace[nt++] = 32;
+  t_swap(&gx, &gm);  // "schedule": back to t_run2, whose frames are gone
+  abort();
+}
+
+__attribute__((noinline)) static long t_run2(void) {
+  static char stack[64 << 10] __attribute__((aligned(16)));
+  nt = 0;
+  g3.pc = (long)t_spawn;
+  g3.sp = (long)(stack + sizeof stack);
+  trace[nt++] = 30;
+  t_swap(&gm, &g3);
+  trace[nt++] = 33;
+  return nt;
+}
+
 static char altstack[64 << 10];
 static volatile int on_alt = -1;
 static void handler(int sig) {
@@ -94,5 +120,9 @@ int main(void) {
   sigaction(SIGUSR1, &sa, NULL);
   raise(SIGUSR1);
   printf("3 %d\n", on_alt);
+  n = t_run2();
+  printf("4 %ld:", n);
+  for (int i = 0; i < nt; i++) printf(" %ld", trace[i]);
+  printf("\n");
   return 0;
 }
