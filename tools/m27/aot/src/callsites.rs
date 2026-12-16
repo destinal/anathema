@@ -78,8 +78,20 @@ pub fn named_for_va_list(name: &str) -> bool {
 /// argument (`objc_release_x8`).
 pub fn scan(p: &Program, takes_x8: &dyn Fn(usize) -> bool) -> HashMap<u64, Hint> {
     let mut out: HashMap<u64, Hint> = HashMap::new();
-    for pc in sret_sites(p, takes_x8) {
+    let sites = sret_sites(p, takes_x8);
+    // An import returns its result in memory at every call or none: one call that shows it makes them all struct-return
+    // calls, whatever the others do with x8 before (libbotan: get_future after `add x8, sp` once, after a reload
+    // twice, where x86 get_future wrote its future to the wrong place: "Argon2 error: ... no associated state").
+    let shown: BTreeSet<usize> = sites.iter().filter_map(|&a| callee(p, a)).collect();
+    for pc in sites {
         out.entry(pc).or_default().sret = true;
+    }
+    for &a in p.insns.keys() {
+        if let Some(i) = callee(p, a).filter(|i| shown.contains(i)) {
+            if matches!(p.insns[&a].1, Insn::Bl { .. } | Insn::Blr { .. } | Insn::B { .. }) && !takes_x8(i) {
+                out.entry(a).or_default().sret = true;
+            }
+        }
     }
     for u in &p.units {
         for (pc, r) in va_list_sites(p, u) {
@@ -132,11 +144,13 @@ fn sret_sites(p: &Program, takes_x8: &dyn Fn(usize) -> bool) -> Vec<u64> {
     let mut callers: HashMap<u64, usize> = HashMap::new();
     for (&a, (_, ins)) in &p.insns {
         let kept = |r: u8| (19..=28).contains(&r);
-        // an address in the frame, or one kept over calls (a loaded x8 that nothing reads is a dead load: Finder,
-        // before strlen and objc_release)
+        // an address in the frame, or one kept over calls, or one reloaded from the frame (a function passing its own
+        // result address on: libbotan's `ldr x8, [sp, #0x30]; bl promise<void>::get_future`). Other loads stay out:
+        // a loaded x8 that nothing reads can be a dead load (Finder, before strlen and objc_release).
         let addr = match *ins {
             Insn::AddSubImm { sf: true, set: false, rd: 8, rn, .. } => rn == SP || rn == 29 || kept(rn),
             Insn::LogSh { sf: true, op: LogOp::Orr, inv: false, rd: 8, rn: ZR, rm, amt: 0, .. } => kept(rm),
+            Insn::Ld { size: 3, sext: 0, rt: 8, rn, addr: Addr::Imm { mode: Mode::Offset, .. } } => rn == SP || rn == 29,
             _ => false,
         };
         if addr {
@@ -534,6 +548,19 @@ mod tests {
         let code = [ADD_X8_SP8, cbz4, bl7, cmp_x8_x10, RET, ADRP_X9, LDR_X9, BLR_X9, RET, mov_x8_0, RET];
         assert_eq!(hints(&[&PROLOGUE, &code]), vec![(10, SRET)]);
 
+    }
+
+    #[test]
+    fn every_call_of_an_import_shown_to_return_in_memory() {
+        // libbotan: promise<void>::get_future after `add x8, sp, #8` once, and after a reload of the function's own
+        // result address (or with x8 not touched at all) elsewhere: all three calls return through x8
+        let (ldr_x8_sp16, ldr_x8_x19) = (0xf940_0be8, 0xf940_0a68);
+        assert_eq!(hints(&[&PROLOGUE, &[ldr_x8_sp16, ADRP_X9, LDR_X9, BLR_X9, RET]]), vec![(6, SRET)]);
+        // a load from anywhere else is not taken as an address
+        assert_eq!(hints(&[&PROLOGUE, &[ldr_x8_x19, ADRP_X9, LDR_X9, BLR_X9, RET]]), vec![]);
+        // one call shows it, the other call of the same import follows
+        let code = [ldr_x8_x19, ADRP_X9, LDR_X9, BLR_X9, ADD_X8_SP8, ADRP_X9, LDR_X9, BLR_X9, RET];
+        assert_eq!(hints(&[&PROLOGUE, &code]), vec![(6, SRET), (10, SRET)]);
     }
 
     #[test]
