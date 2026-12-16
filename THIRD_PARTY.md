@@ -170,6 +170,24 @@ Copyright (c) 2013 Yojiro UO), its header kept at the top of the file; the IOKit
 `axen_hw.h` restates the register values axen uses in Anathema's words: OpenBSD's `if_axenreg.h` carries a copyright
 line but no licence grant, so no text was taken from it.
 
+## OpenBSD uslcom(4) (AnathemaUSBConsole, CP210x set-up)
+
+`tools/m27/kext/AnathemaUSBConsole/usbser_proto.h` issues the CP210x set-up requests OpenBSD's
+`sys/dev/usb/uslcom.c` revision 1.45 issues (ISC, Copyright (c) 2006 Jonathan Gray): the request codes, values,
+order and the SET_FLOW words. The code is Anathema's own. The ISC notice:
+
+> Permission to use, copy, modify, and distribute this software for any purpose with or without fee is hereby
+> granted, provided that the above copyright notice and this permission notice appear in all copies.
+>
+> THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL
+> IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+> INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN
+> AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+> PERFORMANCE OF THIS SOFTWARE.
+
+The FTDI requests are FTDI's own protocol values (also listed in OpenBSD's `uftdireg.h`), and the baud divisor
+follows FTDI's application note AN232B-05. No code was taken from OpenBSD's uftdi(4) or from Linux.
+
 ## OpenBSD em(4) (AnathemaEM, Intel gigabit Ethernet)
 
 From OpenBSD src, each file with its own header and `$OpenBSD$` revision kept (see
