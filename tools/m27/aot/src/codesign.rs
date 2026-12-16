@@ -8,6 +8,9 @@
 //! signature (the arm64e input's). The last two are carried over (owner decisions D3/D4 of the trust-cache work):
 //! with Apple's designated requirement (`identifier "x" and anchor apple`) in our signature, keychain ACLs and TCC
 //! records made for our build survive a rebuild, and `platform N` requirements see the original's platform (27).
+//! Of the requirements set only the designated requirement (type 3) is kept, in a set of its own; other types (host,
+//! guest, library, plugin) are reported, not copied: nothing could satisfy them for our ad-hoc code (spec 05 Q4).
+//! It is copied only when the caller asks (main.rs: builds with a trust cache).
 
 use crate::macho::{rd32, rd64, LC_CODE_SIGNATURE, LC_SEGMENT_64};
 
@@ -91,8 +94,11 @@ pub struct Identity {
     pub ents_xml: Option<Vec<u8>>,
     /// the whole DER entitlements blob
     pub ents_der: Option<Vec<u8>>,
-    /// the whole requirements set (special slot 2, magic and length included), when it is well formed
+    /// a requirements set (magic and length included) holding only the original's designated requirement, when the
+    /// original's set is well formed and has one
     pub reqs: Option<Vec<u8>>,
+    /// the other requirement types the original's set had (not copied)
+    pub other_req_types: Vec<u32>,
     /// the CodeDirectory's platform byte (27 on 27.3's system binaries, 0 elsewhere)
     pub platform: u8,
 }
@@ -147,7 +153,11 @@ fn parse_superblob(sb: &[u8], id: &mut Identity) {
                     }
                 }
             }
-            (2, MAGIC_REQS) if reqs_ok(blob) => id.reqs = Some(blob.to_vec()),
+            (2, MAGIC_REQS) if reqs_ok(blob) => {
+                let (dr, others) = designated_only(blob);
+                id.reqs = dr;
+                id.other_req_types = others;
+            }
             (5, MAGIC_ENTS) => id.ents_xml = Some(blob.to_vec()),
             (7, MAGIC_DER) => id.ents_der = Some(blob.to_vec()),
             _ => {}
@@ -163,6 +173,35 @@ fn reqs_ok(b: &[u8]) -> bool {
         return false;
     }
     (0..n as usize).all(|i| be32(b, 16 + 8 * i).is_some_and(|o| o as usize >= 12 + 8 * n as usize && (o as usize) + 8 <= b.len()))
+}
+
+const MAGIC_REQ: u32 = 0xfade_0c00;
+const REQ_DESIGNATED: u32 = 3;
+
+/// A requirements set with only `set`'s designated requirement (None if it has none, or that entry is not a
+/// requirement blob that fits), and the types of the entries left out.
+fn designated_only(set: &[u8]) -> (Option<Vec<u8>>, Vec<u32>) {
+    let n = be32(set, 8).unwrap_or(0) as usize;
+    let (mut dr, mut others) = (None, vec![]);
+    for i in 0..n {
+        let (Some(t), Some(o)) = (be32(set, 12 + 8 * i), be32(set, 16 + 8 * i)) else { continue };
+        if t != REQ_DESIGNATED {
+            others.push(t);
+            continue;
+        }
+        let o = o as usize;
+        if let (Some(MAGIC_REQ), Some(l)) = (be32(set, o), be32(set, o + 4)) {
+            if let Some(req) = set.get(o..o + l as usize).filter(|r| r.len() >= 12) {
+                let mut body = vec![];
+                body.extend_from_slice(&1u32.to_be_bytes());
+                body.extend_from_slice(&REQ_DESIGNATED.to_be_bytes());
+                body.extend_from_slice(&20u32.to_be_bytes());
+                body.extend_from_slice(req);
+                dr = Some(blob(MAGIC_REQS, &body));
+            }
+        }
+    }
+    (dr, others)
 }
 
 // ---------------------------------------------------------------- entitlements: XML plist -> DER
@@ -406,7 +445,7 @@ pub struct SignOpts<'a> {
     pub ents_der: Option<&'a [u8]>,
     /// ld64-style "linker-signed" signature: flags 0x20002, CodeDirectory only, no special slots
     pub linker_signed: bool,
-    /// requirements set to embed (a whole blob, as `Identity::reqs`); None = the empty set
+    /// requirements set to embed (a whole blob, as `Identity::reqs`: only a designated requirement); None = the empty set
     pub reqs: Option<&'a [u8]>,
     /// CodeDirectory platform byte (0 = not a platform binary's signature)
     pub platform: u8,
@@ -660,7 +699,12 @@ pub(crate) mod tests {
         let cd = &sb[cdo..];
         let (hash_off, nspecial) = (be32(cd, 16).unwrap() as usize, be32(cd, 24).unwrap() as usize);
         let slots = (1..=nspecial).map(|k| cd[hash_off - 32 * k..hash_off - 32 * (k - 1)].try_into().unwrap()).collect();
-        (slots, id.reqs.unwrap_or_default(), cd[38])
+        let _ = id;
+        // slot 2 as stored (the superblob's second index entry is the requirements set)
+        assert_eq!(be32(sb, 20), Some(2));
+        let ro = be32(sb, 24).unwrap() as usize;
+        let reqs = sb[ro..ro + be32(sb, ro + 4).unwrap() as usize].to_vec();
+        (slots, reqs, cd[38])
     }
 
     // `identifier "com.apple.airport.airportd" and anchor apple` as a requirements set with one DR (type 3): the
@@ -720,6 +764,31 @@ pub(crate) mod tests {
         assert!(!reqs_ok(&short));
         let out = sign(tiny_macho(), &opts(Some(&bad), 27)).unwrap();
         assert_eq!(parts(&out).1, blob(MAGIC_REQS, &[0, 0, 0, 0]));
+    }
+
+    /// a set with a library requirement (type 4) before the DR: only the DR is kept, the other type is reported
+    #[test]
+    fn only_the_designated_requirement_is_kept() {
+        let dr = apple_dr();
+        let req = &dr[20..]; // the DR's requirement blob
+        let lib = [0xfa, 0xde, 0x0c, 0x00, 0, 0, 0, 16, 0, 0, 0, 1, 0, 0, 0, 1]; // `always`
+        let mut set = MAGIC_REQS.to_be_bytes().to_vec();
+        set.extend_from_slice(&((28 + lib.len() + req.len()) as u32).to_be_bytes());
+        set.extend_from_slice(&2u32.to_be_bytes());
+        for (t, o) in [(4u32, 28u32), (3, 28 + lib.len() as u32)] {
+            set.extend_from_slice(&t.to_be_bytes());
+            set.extend_from_slice(&o.to_be_bytes());
+        }
+        set.extend_from_slice(&lib);
+        set.extend_from_slice(req);
+        assert!(reqs_ok(&set));
+        assert_eq!(designated_only(&set), (Some(dr.clone()), vec![4]));
+        // read from a signature that carries the whole set
+        let signed = sign(tiny_macho(), &opts(Some(&set), 27)).unwrap();
+        let id = read_identity(&signed);
+        assert_eq!((id.reqs, id.other_req_types), (Some(dr), vec![4]));
+        // no DR at all: nothing to copy
+        assert_eq!(designated_only(&blob(MAGIC_REQS, &[0, 0, 0, 0])), (None, vec![]));
     }
 
     #[test]
