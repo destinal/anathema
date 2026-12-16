@@ -1411,3 +1411,156 @@ void aot_ssl_cipher(cpu_t *c, u64 target, u32 how) {
             *arm = (uint16_t)v;
     }
 }
+
+/* ---- CoreMIDI packet lists ----
+ * MIDIPacket ({u64 timeStamp; u16 length; u8 data[]}, pack(4): 10 bytes before the data) is the same on both, but in a
+ * MIDIPacketList the next packet starts right after the data on x86_64 and at the next 4-byte boundary on arm64
+ * (MIDIPacketNext rounds the address up). A list arm code built and walks has the arm spacing, one x86 CoreMIDI
+ * builds or reads has the packed one. MIDIEventList (UMP, 32-bit words) is the same on both. */
+static u16 midi_len(const u8 *p) { u16 n; memcpy(&n, p + 8, 2); return n; }
+static u32 midi_num(const u8 *l) { u32 n; memcpy(&n, l, 4); return n; }
+static const u8 *midi_next(const u8 *p, int arm) {
+    const u8 *e = p + 10 + midi_len(p);
+    return arm ? (const u8 *)(((u64)e + 3) & ~(u64)3) : e;
+}
+
+/* A copy of list `l` (arm spacing if from_arm, else packed) with the other spacing, malloc'd (4-byte aligned). */
+static u8 *midi_copy(const u8 *l, int from_arm) {
+    u32 n = midi_num(l);
+    size_t sz = 4;
+    const u8 *p = l + 4;
+    for (u32 i = 0; i < n; i++, p = midi_next(p, from_arm)) sz += 10 + midi_len(p) + 3;
+    u8 *out = malloc(sz + 4);
+    if (!out) return NULL;
+    memcpy(out, l, 4);
+    u8 *q = out + 4;
+    p = l + 4;
+    for (u32 i = 0; i < n; i++) {
+        size_t k = 10 + midi_len(p);
+        memcpy(q, p, k);
+        q = (u8 *)midi_next(q, !from_arm);
+        p = midi_next(p, from_arm);
+    }
+    return out;
+}
+
+/* MIDIPacketListAdd on an arm-spaced list: x86's adds to a packed list. It is given a packed copy of just the current
+ * packet (or none in an empty list); what it did to that copy (data added to the packet, or packets after it) is
+ * written back from cur on with the arm spacing, if the list has room for it that way. */
+static void midi_add(cpu_t *c, u64 target) {
+    u8 *list = (u8 *)c->x[0], *cur = (u8 *)c->x[2];
+    u64 size = c->x[1], n = c->x[4];
+    u32 num = midi_num(list), one = num ? 1 : 0;
+    size_t cl = num ? 10 + midi_len(cur) : 0, cap = 4 + cl + 2 * (10 + n) + 256;
+    u8 *x = calloc(1, cap);
+    c->x[0] = 0;
+    if (!x) return;
+    memcpy(x, &one, 4);
+    memcpy(x + 4, cur, cl);
+    u8 *(*add)(u8 *, u64, u8 *, u64, u64, const u8 *) = (u8 * (*)(u8 *, u64, u8 *, u64, u64, const u8 *)) target;
+    const u8 *r = add(x, cap, x + 4, c->x[3], n, (const u8 *)c->x[5]);
+    u32 got = r ? midi_num(x) : 0;
+    if (r && got >= one && got <= 64) {
+        u8 *at[64], *ret = NULL;
+        const u8 *src[64], *p = x + 4;
+        int fits = 1;
+        for (u32 k = 0; k < got; k++, p = midi_next(p, 0)) {
+            src[k] = p;
+            at[k] = k ? (u8 *)(((u64)(at[k - 1] + 10 + midi_len(src[k - 1])) + 3) & ~(u64)3) : cur;
+            if (p == r) ret = at[k];
+            if (at[k] + 10 + midi_len(p) > list + size) fits = 0;
+        }
+        if (fits && ret) {
+            for (u32 k = 0; k < got; k++) memmove(at[k], src[k], 10 + midi_len(src[k]));
+            num += got - one;
+            memcpy(list, &num, 4);
+            c->x[0] = (u64)ret;
+        }
+    }
+    free(x);
+}
+
+/* A MIDIReadProc or MIDIReadBlock of arm code gets the list x86 CoreMIDI made: hand it an arm-spaced copy. */
+typedef struct midiwrap {
+    void (*proc)(const void *, void *, void *);
+    void *refcon;
+} midiwrap;
+
+static void midi_read(const void *list, void *w, void *src) {
+    midiwrap *m = w;
+    u8 *a = list ? midi_copy(list, 0) : NULL;
+    m->proc(a ? a : list, m->refcon, src);
+    free(a);
+}
+
+struct midi_bdesc {
+    unsigned long reserved, size;
+};
+typedef struct midiblk {
+    void *isa;
+    int flags, reserved;
+    void (*invoke)(struct midiblk *, const void *, void *);
+    const struct midi_bdesc *desc;
+    u64 arm; /* the arm block (a heap copy) */
+} midiblk;
+extern void *_NSConcreteGlobalBlock[32];
+void *_Block_copy(const void *);
+static const struct midi_bdesc midiblk_desc = {0, sizeof(midiblk)};
+
+static void midiblk_invoke(midiblk *b, const void *list, void *src) {
+    u8 *a = list ? midi_copy(list, 0) : NULL;
+    void (*inv)(u64, const void *, void *) = *(void (**)(u64, const void *, void *))(b->arm + 16); /* Block_layout.invoke */
+    inv(b->arm, a ? a : list, src);
+    free(a);
+}
+
+/* how: 0 MIDISend (list in x2), 1 MIDIReceived (x1), 2 MIDIPacketListAdd, 3 MIDIInputPortCreate and
+ * 4 MIDIDestinationCreate (read proc x2, refcon x3), 5 MIDIInputPortCreateWithBlock and 6 MIDIDestinationCreateWithBlock
+ * (read block x3). A CoreMIDI that was translated too is arm code: nothing to convert. */
+void aot_midi(cpu_t *c, u64 target, u32 how) {
+    if (aot_is_entry(target)) {
+        aot_call_generic(c, target);
+        return;
+    }
+    switch (how) {
+    case 0:
+    case 1: {
+        u32 k = how == 0 ? 2 : 1;
+        u8 *x = c->x[k] ? midi_copy((const u8 *)c->x[k], 1) : NULL;
+        if (x) c->x[k] = (u64)x;
+        aot_call_generic(c, target);
+        free(x);
+        return;
+    }
+    case 2:
+        midi_add(c, target);
+        return;
+    case 3:
+    case 4:
+        if (c->x[2]) {
+            midiwrap *m = malloc(sizeof *m); /* lives as long as the port, which is the life of the client */
+            if (m) {
+                m->proc = (void (*)(const void *, void *, void *))c->x[2];
+                m->refcon = (void *)c->x[3];
+                c->x[2] = (u64)midi_read;
+                c->x[3] = (u64)m;
+            }
+        }
+        aot_call_generic(c, target);
+        return;
+    default:
+        if (c->x[3]) {
+            midiblk *b = calloc(1, sizeof *b);
+            if (b) {
+                b->isa = _NSConcreteGlobalBlock;
+                b->flags = 1 << 28; /* BLOCK_IS_GLOBAL: copies and releases leave it be */
+                b->invoke = midiblk_invoke;
+                b->desc = &midiblk_desc;
+                b->arm = (u64)_Block_copy((const void *)c->x[3]);
+                c->x[3] = (u64)b;
+            }
+        }
+        aot_call_generic(c, target);
+        return;
+    }
+}

@@ -294,6 +294,9 @@ pub enum Kind {
     CsigVa(String, usize),
     /// process-ending call: log the arm caller and a backtrace first, then call it
     Fatal,
+    /// CoreMIDI calls that pass a MIDIPacketList or take a read proc or block for one (see MIDI): the packets of a
+    /// list are 4-byte aligned on arm64 and packed on x86_64 (rt/aot_abi.c aot_midi)
+    Midi(u8),
     /// takes a va_list as argument k: the arm va_list is a pointer to 8-byte stack slots, the x86
     /// one a struct; wrap the arm pointer as the overflow area of an x86 va_list
     TakesVaList(usize),
@@ -697,8 +700,22 @@ pub fn returns_string(name: &str) -> bool {
         || (name.starts_with("__ZNKSt3__1") && name.ends_with(SB))
 }
 
+/// CoreMIDI calls whose MIDIPacketList spacing differs (aot_midi's `how`)
+const MIDI: &[(&str, u8)] = &[
+    ("MIDIDestinationCreate", 4),
+    ("MIDIDestinationCreateWithBlock", 6),
+    ("MIDIInputPortCreate", 3),
+    ("MIDIInputPortCreateWithBlock", 5),
+    ("MIDIPacketListAdd", 2),
+    ("MIDIReceived", 1),
+    ("MIDISend", 0),
+];
+
 pub fn classify(name: &str) -> Kind {
     let b = base(name);
+    if let Some(&(_, how)) = MIDI.iter().find(|e| e.0 == b) {
+        return Kind::Midi(how);
+    }
     match b {
         "objc_msgSend" => return Kind::MsgSend { super2: false },
         "objc_msgSendSuper2" => return Kind::MsgSend { super2: true },
@@ -883,7 +900,7 @@ pub(crate) fn icsig_entries() -> Vec<(&'static str, String)> {
 pub fn emit(imports: &[(usize, String)]) -> (String, String) {
     let mut s = String::from("\t.intel_syntax noprefix\n\t.text\n");
     let mut c = String::from(
-        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_valist(cpu_t *c, u64 target, u32 k, u32 flavor);\nvoid aot_call_vafmt(cpu_t *c, u64 fn, u32 n, u32 flavor);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_tlv(cpu_t *c);\nvoid aot_ssl_cipher(cpu_t *c, u64 target, u32 how);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
+        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_valist(cpu_t *c, u64 target, u32 k, u32 flavor);\nvoid aot_call_vafmt(cpu_t *c, u64 fn, u32 n, u32 flavor);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_midi(cpu_t *c, u64 target, u32 how);\nvoid aot_tlv(cpu_t *c);\nvoid aot_ssl_cipher(cpu_t *c, u64 target, u32 how);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
     );
     for (i, name) in imports {
         let kind = classify(name);
@@ -933,6 +950,9 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
             }
             Kind::VaListFmt(k, flavor) => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_call_valist(c, (u64)t_{i}, {k}, {flavor}); }}", quote(name));
+            }
+            Kind::Midi(how) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_midi(c, (u64)t_{i}, {how}); }}", quote(name));
             }
             Kind::RetExt(e) => {
                 let ext = match e {
@@ -1270,6 +1290,12 @@ mod va_tests {
         assert!(matches!(classify("_wscanf"), Kind::VaFmt(1, 0, 6)));
         assert!(matches!(classify("_wprintf"), Kind::VaFmtVia(1, "vwprintf", 5)));
         assert!(FMT_FAMILY.windows(2).all(|w| w[0].0 < w[1].0));
+        // CoreMIDI packet lists: arm64 spaces the packets out to 4 bytes
+        assert!(matches!(classify("_MIDISend"), Kind::Midi(0)));
+        assert!(matches!(classify("_MIDIPacketListAdd"), Kind::Midi(2)));
+        assert!(matches!(classify("_MIDIInputPortCreateWithBlock"), Kind::Midi(5)));
+        assert!(matches!(classify("_MIDISendEventList"), Kind::Generic));
+        assert!(MIDI.windows(2).all(|w| w[0].0 < w[1].0));
         assert!(matches!(classify("___ICAccessibilityStringForVariables"), Kind::VaInt(2)));
         assert!(matches!(classify("__PKEnumValueToString"), Kind::VaInt(3)));
         assert!(matches!(classify("_CFLogTest"), Kind::VaFmt(2, 1, 1)));

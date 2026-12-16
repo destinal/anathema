@@ -3687,6 +3687,11 @@ pub fn bridges(
                 let (kk, fl) = (b.k32(k as i64), b.k32(flavor as i64));
                 b.call("aot_call_valist", &[I64, I64, I32, I32], None, &[b.c, t, kk, fl]);
             }),
+            Kind::Midi(how) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                let h = b.k32(how as i64);
+                b.call("aot_midi", &[I64, I64, I32], None, &[b.c, t, h]);
+            }),
             Kind::RetExt(e) => Box::new(move |b, _| {
                 let t = b.slot(&ts);
                 b.generic(t);
