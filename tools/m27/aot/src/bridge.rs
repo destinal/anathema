@@ -213,6 +213,15 @@ const CSIGS: &[(&str, &str)] = &[
     // Lifted code reaches these through dlsym pointers (MenuBarAgent): see the icsig table below.
     ("CAContentIntersectorGetTopLevelRect", "R^v"),
     ("CAContentIntersectorIntersectsLayer", "C^vR^vf"),
+    // SkyLight, and CoreGraphics' CGS names for the same calls, with geometry by value (d0..d3 / a pointer to the
+    // transform on arm64, a copy on the x86_64 stack; a returned CGRect through a hidden rdi). Signatures from public
+    // users: AltTab calls SLSWindowIteratorGetBounds through a dlsym'd @convention(c) pointer (untyped, the iterator
+    // landed in the result register and SkyLight aborted in iterator_seek; AltTab issue #5819 is the same bug on Intel
+    // Macs); yabai declares the display lookups and SLSSetWindowTransform (src/misc/extern.h).
+    ("SLSWindowIteratorGetBounds", "R^v"),
+    ("SLSCopyBestManagedDisplayForRect", "^viR"), ("CGSCopyBestManagedDisplayForRect", "^viR"),
+    ("SLSCopyBestManagedDisplayForPoint", "^viP"), ("CGSCopyBestManagedDisplayForPoint", "^viP"),
+    ("SLSSetWindowTransform", "iiIA"), ("CGSSetWindowTransform", "iiIA"),
     // DesktopServicesPriv (Finder: Cmd+N, "New Finder Window"): NodeCreateNewNodeQuery(name, attrs, int, array,
     // compare fn, NodeClientContext). The 24-byte context is by reference on arm64 (x5) but a by-value copy on the
     // x86_64 stack, which the generic bridge fills with x6, x7 and [sp] (stale pointers: a call through garbage).
@@ -1348,6 +1357,33 @@ mod bundle_csig_tests {
         assert_eq!(csig("TCCCreateIndirectObjectIdentityFromAuditToken").unwrap(), format!("^v{k}"));
         // main's entries win where both branches had one: the token first for the sandbox checks
         assert!(csig("sandbox_check_network").unwrap().starts_with(&format!("i{k}")));
+    }
+}
+
+#[cfg(test)]
+mod skylight_csig_tests {
+    use super::*;
+    /// private SkyLight calls with geometry by value are typed, for direct imports and for dlsym'd pointers (icsig)
+    #[test]
+    fn skylight_geometry() {
+        let a = "{CGAffineTransform=dddddd}";
+        for (n, e) in [
+            ("SLSWindowIteratorGetBounds", format!("{RECT}^v")),
+            ("SLSCopyBestManagedDisplayForRect", format!("^vi{RECT}")),
+            ("CGSCopyBestManagedDisplayForRect", format!("^vi{RECT}")),
+            ("SLSCopyBestManagedDisplayForPoint", format!("^vi{PT}")),
+            ("CGSCopyBestManagedDisplayForPoint", format!("^vi{PT}")),
+            ("SLSSetWindowTransform", format!("iiI{a}")),
+            ("CGSSetWindowTransform", format!("iiI{a}")),
+        ] {
+            assert_eq!(csig(n).as_deref(), Some(e.as_str()), "{n}");
+            assert!(matches!(classify(&format!("_{n}")), Kind::Csig(ref c) if *c == e), "{n}");
+            let ic = icsig_entries();
+            assert!(ic.iter().any(|(m, c)| *m == n && *c == e), "{n} not in the indirect-call table");
+        }
+        // the table is searched in strcmp order at run time
+        let ic = icsig_entries();
+        assert!(ic.windows(2).all(|w| w[0].0.as_bytes() < w[1].0.as_bytes()));
     }
 }
 
