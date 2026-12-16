@@ -5,3 +5,4 @@ pc i\+9f56f1 addr ffffffffffffffff	m27aot runtime: TLV access through an outline
 could not load resource bundle: from /Applications/Petdex.app	app bug (upstream crafter-station/petdex#854): SwiftPM executable-target Bundle.module ignores Contents/Resources
 NSViewGetVisibleRect.*-\[NSView visibleRect\]|try_objc_execute_closure	m27aot runtime: objc_msgSend through a function pointer skips the message-send bridge (struct return)
 command not found: nvim	app needs Neovim installed (a front end for nvim); not the translator
+nanov2_guard_corruption_detected|free list is damaged	heap corruption (KeyEcho: SSLCipherSuite u16 on arm64 vs u32 on x86, SSLGetEnabledCiphers overflow; check other cases with a trace)
