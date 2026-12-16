@@ -1065,18 +1065,26 @@ fn installer(src: &str, out: &Path, work: &Path, opts: &ExtractOpts, parts: &[St
     std::fs::create_dir_all(out)?;
     for (part, member) in wanted {
         let e = z.find(member).ok_or_else(|| anyhow!("{member}: not in {zname}"))?.clone();
-        ensure!(e.method == 0, "{member} is compressed in the zip (method {}), expected stored", e.method);
-        let patch = OwnedSection { inner: zip_file.clone(), start: z.data_offset(&e)?, size: e.csize };
+        // RIDIFF10 is read at random offsets: a stored member is read in place, a deflated one (cryptex-app) is
+        // inflated into the work directory first
+        let patch = if e.method == 0 {
+            OwnedSection { inner: zip_file.clone(), start: z.data_offset(&e)?, size: e.csize }
+        } else {
+            let file = work.join(format!("{part}.patch"));
+            materialize(&file, |w| z.copy_to(&e, w, &mut |_| {}).map(|_| ()))?;
+            let inner = file_source(&file)?;
+            OwnedSection { size: inner.len(), inner, start: 0 }
+        };
         let img = work.join(format!("{part}.img"));
         let t = std::time::Instant::now();
         let mut forks: Option<std::rc::Rc<crate::ridiff::ForkData>> = None;
         // A complete image from an earlier run is as good as the skeleton and the patch.
         let c = if opts.full_images || done_marker(&img).exists() && img.exists() {
-            full_image(&patch, &img, part, member, e.csize)?;
+            full_image(&patch, &img, part, member, patch.size)?;
             open_container(file_source(&img)?)?
         } else {
-            let fd = std::rc::Rc::new(crate::ridiff::ForkData::open(Box::new(OwnedSection { inner: zip_file.clone(), start: patch.start, size: patch.size }), 0).with_context(|| format!("reading {member}"))?);
-            let skel = skeleton_image(&patch, &fd, work, part, member, e.csize)?;
+            let fd = std::rc::Rc::new(crate::ridiff::ForkData::open(Box::new(OwnedSection { inner: patch.inner.clone(), start: patch.start, size: patch.size }), 0).with_context(|| format!("reading {member}"))?);
+            let skel = skeleton_image(&patch, &fd, work, part, member, patch.size)?;
             let mut c = open_container(file_source(&skel)?)?;
             c.set_external_forks(Box::new(fd.clone()));
             forks = Some(fd);
