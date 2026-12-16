@@ -47,9 +47,11 @@ const OVERRIDES: [&str; 6] = [
 ];
 /// Prebuilt kexts the assets may carry. Each one found is linked into the collection with its bundle id as a root; a stick
 /// for hardware that needs none of them just leaves them out. (asset folder, bundle id)
-pub const OPTIONAL_KEXTS: [(&str, &str); 4] = [
+pub const OPTIONAL_KEXTS: [(&str, &str); 5] = [
     ("AnathemaUSBMap.kext", "net.summyt.anathema.usbmap"),
     ("AnathemaGbE.kext", "net.summyt.anathema.gbe"),
+    // OpenBSD em(4): the Intel gigabit chips, AnathemaGbE's too (#175)
+    ("AnathemaEM.kext", "net.summyt.anathema.em"),
     ("AnathemaHDA.kext", "net.summyt.anathema.hda"),
     ("AnathemaFB.kext", "net.summyt.anathema.fb"),
 ];
@@ -258,7 +260,7 @@ pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
     for (k, _) in &have {
         copy_dir(&ctx.assets.join(k), &accel.join(k))?;
     }
-    let net = have.iter().any(|(_, id)| id.ends_with(".gbe"));
+    let net = have.iter().any(|(_, id)| id.ends_with(".gbe") || id.ends_with(".em"));
     let mut shim: Vec<&str> = Vec::new();
     if net {
         shim.push("com.apple.iokit.IONetworkingFamily");
