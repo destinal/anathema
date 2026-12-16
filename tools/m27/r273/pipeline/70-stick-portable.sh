@@ -193,6 +193,9 @@ else die "no AnathemaACPIPlatform.kext: ACPI_KEXT=path to $KEXT_HOW"; fi
 # drivers, IONetworkingFamily with the entitlement shim from gen_kext_overrides.py, and Anathema's own AnathemaGbE
 # (Intel 82574L, as QEMU's e1000e, and the I217/I218/I219 PCH LAN), built here with kextld.
 NET_ROOTS=; NET_OVR=
+# M27_VULKAN (venus or all, see 92-vm-images.sh): Venus reaches virtio-gpu 3D through AnathemaFB, so the stick
+# gets it (M27_FB=1, anfb=1 unless M27_ANFB says otherwise); lavapipe alone needs nothing on the stick
+case "${M27_VULKAN:-}" in venus|all) M27_FB=1; M27_ANFB=${M27_ANFB:-1} ;; esac
 # M27_FB=1 (experimental, off by default; as in 70-stick.sh): AnathemaFB, our own IOFramebuffer for Intel Gen7.5/Gen9
 # display engines and QEMU's stdvga, plus boot-arg anfb=$M27_ANFB (default 5 here: take over, no scaled modes, no
 # cursor, the first step of tools/m27/drivers/IGPU.md). Without anfb the kext stays out of the way and IONDRV keeps the
