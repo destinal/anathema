@@ -39,6 +39,8 @@ written once.
 | 2 | virtio-gpu 3D in AnathemaFB, behind a user client | **Done**, seen working; clean-room reviewed, host-visible mapping leak fixed |
 | 3 | Mesa's Venus Vulkan driver in macOS | **Done**, seen working |
 | 3b | Vulkan window surfaces (`VK_EXT_metal_surface`, `VK_MVK_macos_surface`, swapchain) | **Done**, seen working (one CPU copy per frame) |
+| 3c | lavapipe: Vulkan on the processor, any machine (no virtio-gpu 3D needed) | **Done**, seen working |
+| 3d | Vulkan in the system disks (`M27_VULKAN`), set up by Anthem with no manual step | **Done**, seen working |
 | 4a | Clean-room specification of a Metal-on-Vulkan layer | **Done** (kept outside the repo, see "Clean room") |
 | 4b | Probe: what Metal.framework needs from a third-party device | **Done**, seen in a 27.3 VM |
 | 4c | Metal T1: compute | In progress |
@@ -110,7 +112,7 @@ No macOS security check is relaxed by this work.
 ## Stage 3: Vulkan in macOS
 
 Mesa 26.3.1's Venus driver gets a backend for the user client (`vn_renderer_anathema.c`, MIT) and a 59-line patch;
-`build-venus.sh` cross-builds Mesa, the Khronos loader and `vulkaninfo` on Linux from pinned, checksummed sources in
+`build-vulkan.sh` (then called `build-venus.sh`) cross-builds Mesa, the Khronos loader and `vulkaninfo` on Linux from pinned, checksummed sources in
 about 70 seconds. Nothing of Mesa or the loader is committed. The result installs under `/Library/Anathema/Vulkan`,
 with the ICD manifest in `/usr/local/share/vulkan/icd.d`; no Apple file is touched.
 
@@ -153,7 +155,7 @@ The path a frame takes, and its copies:
    host as for any other drawing.
 
 FIFO gives one present per display refresh, paced by a CVDisplayLink (sleeping to the next refresh is useless here:
-see the timer finding below). IMMEDIATE presents as fast as frames come. Venus presents synchronously on macOS: its
+see the timer note below). IMMEDIATE presents as fast as frames come. Venus presents synchronously on macOS: its
 async present thread cost a thread round trip per frame (170 fps against 900 at 640×480 in a first measurement).
 
 Seen on the desktop image (Anthem, 2 vCPUs, 75 Hz display), with `vktri`, a spinning triangle of ours:
@@ -180,14 +182,52 @@ Where the time goes in IMMEDIATE at 640×480: about 1.1 ms per frame, 0.8 ms of 
 At 1920×927 the copy is 1.2 ms of 3.5. A swapchain on Venus is not a "software" WSI device here (that path waits for
 each blit with Venus' polling fence wait and ran at about half these rates).
 
-**Timer finding (affects everything in these guests):** sleeps longer than a millisecond or two last 3–5 times as long
-as asked. `usleep(5 ms)` takes 19 ms, `usleep(16 ms)` takes 79 ms and `usleep(50 ms)` takes 168 ms, at default and at
-user-interactive QoS. `dispatch_after` is late too. CVDisplayLink keeps exact time (75.0 ticks a second).
+**Timer note (corrected):** sleeps of a few milliseconds or more came back 3–5 times late in these runs (`usleep(16 ms)`:
+79 ms). The cause was not the guest's timers but how the tests were started: over adb, whose launchd plist lacked
+`ProcessType`, so everything it started (`launchctl asuser` too) ran clamped at utility priority with coalesced timers
+(fixed on `agent/guest-timers`). CVDisplayLink kept exact time either way. **The stage 3 and 3b numbers above come from
+such clamped runs**: Venus' GPU-bound numbers matched the host, so they hardly moved; the frame rates of window
+presents may be somewhat higher unclamped. Stage 3c's numbers were taken unclamped.
 
 **Fewer copies, later.** The CPU copy (step 3) goes away if Venus can blit straight into the IOSurface's pages. That
 needs two things: the kernel making a guest blob from a task's own pages (an IOSurface), and Venus importing it
 (`VK_EXT_external_memory_host`). Another route avoids step 4: a blob the host scans out directly, through WindowServer
 compositing on the GPU (stage 5).
+
+## Stage 3c: lavapipe, Vulkan on the processor
+
+Mesa's lavapipe (Vulkan on llvmpipe's JIT, MIT) with a static LLVM 23.1.5 (only the libraries Mesa needs, ~7 minutes
+to build), in the same package as Venus: one Mesa build with both drivers (`build-vulkan.sh`, `DRIVERS="venus
+lavapipe"`), sharing the window surfaces of stage 3b. The LLVM steps and one Mesa patch (export only the ICD's entry
+points on darwin) come from the Metal layer's build: there is one lavapipe build for both.
+
+Both drivers' manifests are installed, and the loader offers whichever finds its device: in a VM without virtio-gpu 3D
+Venus finds no `AnathemaVirtGPU` and is skipped quietly, leaving `llvmpipe (LLVM 23.1.5, 256 bits)`. With both, the
+macOS loader lists them in no particular order (it sorts drivers on Linux only), and the CPU came first. Mesa's
+device-select layer (an implicit layer, with a 4-line patch: no libdrm on macOS) puts the GPU first. To choose:
+`VK_DRIVER_FILES=/Library/Anathema/Vulkan/icd.d/anathema_lvp_icd.x86_64.json` (or `_venus_`) gives one driver only,
+`MESA_VK_DEVICE_SELECT=10005:0` puts lavapipe first, `NODEVICE_SELECT=1` turns the layer off.
+
+Seen in a macOS 27.3 VM with `gpu=std` (2 vCPUs, desktop, host busy at load 16–28):
+
+| | Host lavapipe (20 threads) | Linux guest lavapipe (4 vCPUs) | macOS guest lavapipe (2 vCPUs) |
+|---|---|---|---|
+| Render checksum (1024×768) | 3d86f6857c6093e8 | 3d86f6857c6093e8 | **3d86f6857c6093e8** |
+| SAXPY 16M floats, incl. submit | 14–22 ms | 107 ms | 39–65 ms, exact |
+| FMA (GFLOPS) | 118–139 | 33–36 | 3.6 |
+| Render, one submit per frame (fps) | 233 | 64 | 26 |
+| vktri, 640×480 window, IMMEDIATE (fps) | | | 1,207 |
+
+The FIFO rate follows the display: 30 Hz on the firmware framebuffer of `gpu=std` (CVDisplayLink says so), so 30 fps
+in each of two windows. The FMA rate is low for two cores and not looked into yet.
+
+**The JIT and code signing.** llvmpipe maps its code writable, then executable (LLVM's SectionMemoryManager), without
+`MAP_JIT`. On macOS that is allowed for any process without the hardened runtime; a hardened app needs
+`com.apple.security.cs.allow-unsigned-executable-memory` (`allow-jit` covers only `MAP_JIT` pages). In these guests it
+ran in all four cases tried (ad hoc signed, hardened runtime with no entitlement, with `allow-jit`, with
+`allow-unsigned-executable-memory`): Anathema's kernel collection carries Apple's AMFI without its code (`--codeless`),
+and AMFI is what enforces those rules. That is how Anathema is today, not something this work relaxed; on a system
+with AMFI, a hardened app without that entitlement would fail to run lavapipe's shaders.
 
 ## Stage 4: Metal
 
@@ -273,10 +313,24 @@ settings:
   card's and never lavapipe). `anthem doctor` shows what a machine would get.
 
 `anthem screenshot` asks QEMU's screendump first and falls back to a VNC grab for 3D displays on QEMU builds without
-the screendump patch. A macOS guest needs a stick built from the virtio-gpu 3D branch (`M27_FB=1`, `anfb=1`) and the
-Vulkan package unpacked at `/`. Example:
+the screendump patch.
+
+**Vulkan with no manual step** (Anthem branch `agent/vulkan-in-image`, Anathema `agent/virtio-gpu-3d`):
+
+- Anathema's step 92 (the VM images) takes `M27_VULKAN=venus|lavapipe|all`: it builds the package with
+  `build-vulkan.sh` (or takes `VULKAN_PKG`) and puts it in every image, root-owned, under `/Library/Anathema/Vulkan`
+  and `/usr/local/{lib,share/vulkan}`. Step 70 turns on AnathemaFB (`M27_FB=1`, `anfb=1`) when `M27_VULKAN` has Venus.
+- Anthem's `setup` passes `M27_VULKAN=all` to that step where this computer can build both drivers (lavapipe needs
+  the host's LLVM to be the version `build-vulkan.sh` pins; otherwise `venus`, or nothing, with a line saying why), and
+  a `gpu=virtio-3d` machine's stick gets `M27_VULKAN=venus`. `anthem engine` shows `vulkan` among what a checkout can do.
+- System disks made before this have no Vulkan in them: `anthem setup run images` makes them again (machines that are
+  overlays of the old disks then need making again too).
+
+Example (seen working with a desktop disk made by step 92 exactly as `setup`'s images step runs it, given to
+`anthem create` as `disk=`; the owner's own system disks were not made again, since machines are overlays of them):
 
     anthem create mymac system=desktop gpu=virtio-3d gpu_vulkan=nvidia
+    anthem start mymac        # vulkaninfo, vktest and vktri work in the guest at once
 
 ## Real PCs
 

@@ -11,7 +11,8 @@ Vulkan driver. Metal on top of that is a separate, later step; nothing here touc
 | Venus backend for that user client | `mesa/vn_renderer_anathema.c` | MIT (follows Mesa's `vn_renderer_virtgpu.c`) |
 | Patch to Mesa 26.3.1 (59 lines) | `mesa/0001-venus-anathema-backend-for-macos.patch` | MIT |
 | Patch: window surfaces without Metal (Mesa's Metal WSI presents through IOSurfaces; Venus WSI on macOS) | `mesa/0002-wsi-metal-surface-without-metal.patch` | MIT |
-| Build of Mesa, the Khronos loader and vulkaninfo on Linux | `build-venus.sh` | MIT (fetches Mesa: MIT; loader, tools, headers: Apache-2.0) |
+| Build of Mesa (Venus and lavapipe), LLVM for lavapipe, the Khronos loader and vulkaninfo on Linux | `build-vulkan.sh` | MIT (fetches Mesa: MIT; LLVM: Apache-2.0 WITH LLVM-exception; loader, tools, headers: Apache-2.0) |
+| Patches: ICD exports on darwin (from the Metal layer's lavapipe build), device-select layer without libdrm | `mesa/0003-*`, `mesa/0004-*` | MIT |
 | Tests | `anvgpu-test.c` (the user client), `vktest/` (Vulkan: compute, offscreen render with a checksum, transfers), `vktri/` (a spinning triangle in windows: resize, minimize, several windows, MVK) | MIT |
 
 ## Host side
@@ -69,13 +70,22 @@ user range of device memory is invisible to the check. Nothing is relaxed in mac
 
 ## Userspace
 
-`build-venus.sh` fetches Mesa 26.3.1, Vulkan-Headers/Loader/Tools 1.4.363 (sha256 pinned), applies the patch, and
+`build-vulkan.sh` fetches Mesa 26.3.1, LLVM 23.1.5 (for lavapipe), Vulkan-Headers/Loader/Tools 1.4.363 (sha256
+pinned), applies the patches, and
 cross-builds with LLVM (clang, ld64.lld) against the SDK (`SDK=`, default `${WORK:-~/m27}/sdk/MacOSX.sdk`). Output:
-`$OUT/anathema-venus-macos-x86_64.tar.gz`, unpacked at `/` in the guest:
+`$OUT/anathema-vulkan-macos-x86_64.tar.gz` (`DRIVERS="venus lavapipe"` by default), unpacked at `/` in the guest:
 
-    /Library/Anathema/Vulkan/lib/{libvulkan_virtio.dylib, libvulkan.1.dylib}
+    /Library/Anathema/Vulkan/lib/{libvulkan_virtio.dylib, libvulkan_lvp.dylib, libVkLayer_MESA_device_select.dylib,
+                                  libvulkan.1.dylib}
     /Library/Anathema/Vulkan/bin/{vulkaninfo, vktest, vktri, anvgpu-test}
-    /usr/local/share/vulkan/icd.d/anathema_venus_icd.x86_64.json, /usr/local/lib/libvulkan{,.1}.dylib (links)
+    /usr/local/share/vulkan/icd.d/anathema_{venus,lvp}_icd.x86_64.json,
+    /usr/local/share/vulkan/implicit_layer.d/VkLayer_MESA_device_select.json (lists a GPU before the CPU),
+    /usr/local/lib/libvulkan{,.1}.dylib (links)
+
+In images: Anathema's step 92 with `M27_VULKAN=venus|lavapipe|all` puts the package in every VM image (root-owned);
+Anthem's setup passes it. lavapipe (`docs/gpu-acceleration.md`, stage 3c) needs no virtio-gpu 3D; its JIT maps code
+writable then executable (no `MAP_JIT`): a hardened-runtime app needs `allow-unsigned-executable-memory` on a system
+that enforces it.
 
 The Mesa patch: on Darwin, build `vn_renderer_anathema.c` instead of vtest (which needs Linux sockets), link IOKit,
 leave the weak entrypoints nothing implements unresolved (`-undefined dynamic_lookup`, as Mesa's KosmicKrisp does)
