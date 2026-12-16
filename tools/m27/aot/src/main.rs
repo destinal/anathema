@@ -457,6 +457,7 @@ fn real_main() -> Result<(), String> {
     let mut sdkfree = cfg!(not(target_os = "macos")) || std::env::var_os("M27AOT_SDKFREE").is_some();
     let mut dump: Option<(String, String)> = None;
     let mut stamp = false;
+    let mut name_arg: Option<String> = None;
     let (mut rt_objs, mut build_rt_dir, mut sign_only, mut ident_arg) = (None, None, None, None);
     let mut i = 1;
     while i < args.len() {
@@ -509,11 +510,22 @@ fn real_main() -> Result<(), String> {
                 backend = args[i + 1].clone();
                 i += 1
             }
+            // the program's name for logs and the runtime's messages (anathema-core passes it: its inputs are blobs)
+            "--name" => {
+                name_arg = Some(args[i + 1].clone());
+                i += 1
+            }
             "--opt" => {
                 opt = args[i + 1].clone();
                 i += 1
             }
-            a => input = Some(a.to_string()),
+            a if a.starts_with('-') && a.len() > 1 => return Err(format!("unknown option {a}")),
+            a => {
+                if let Some(first) = &input {
+                    return Err(format!("two inputs: {first} and {a}"));
+                }
+                input = Some(a.to_string())
+            }
         }
         i += 1;
     }
@@ -540,7 +552,7 @@ fn real_main() -> Result<(), String> {
         r.input = input.clone();
         r.output = output.clone();
     });
-    let name = Path::new(&input).file_name().unwrap().to_string_lossy().into_owned();
+    let name = name_arg.unwrap_or_else(|| Path::new(&input).file_name().unwrap().to_string_lossy().into_owned());
     let work = PathBuf::from(work.unwrap_or_else(|| format!("work/{name}")));
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let rtdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rt");
