@@ -29,6 +29,7 @@ mod decode;
 mod eh;
 mod entries;
 mod itanium;
+mod libcxx;
 mod lift;
 mod link;
 mod macho;
@@ -837,7 +838,10 @@ fn real_main() -> Result<(), String> {
     let need_cxx = m.imports.iter().any(|i| {
         let n = &i.name;
         n.starts_with("__ZNSt3__1") || n.starts_with("__ZNKSt3__1") || n.starts_with("__ZTVNSt3__1") || n.starts_with("__ZTTNSt3__1")
-    } && ["basic_string", "stringbuf", "stringstream", "to_string", "getline", "_category", "filesystem", "6locale4name"].iter().any(|k| i.name.contains(k)));
+    } && [
+        "basic_string", "stringbuf", "stringstream", "to_string", "to_wstring", "getline", "_category", "filesystem", "6locale4name",
+        "system_error", "7messageEv", "8ios_base7failureC",
+    ].iter().any(|k| i.name.contains(k)));
     if need_cxx && !portable {
         files.push(rtdir.join("aot_cxx.cpp"));
     }
