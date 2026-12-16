@@ -52,6 +52,8 @@ enum {
 	ANVGPU_PARAM_IRQ_MODE = 0x102,         /* 0 polled, 1 INTx, 2 MSI/MSI-X */
 	ANVGPU_PARAM_FENCES_DONE = 0x103,      /* fences completed on this connection (tests) */
 	ANVGPU_PARAM_INTERRUPTS = 0x104,       /* interrupts taken by the device so far (tests) */
+	ANVGPU_PARAM_QUARANTINED = 0x105,      /* bytes of the host-visible region never reused: a task may still map them */
+	ANVGPU_PARAM_STRANDED = 0x106,         /* fenced requests of closed contexts the device never returned */
 };
 
 /* capset ids (VIRTIO 1.2 5.7.6.7) */

@@ -78,18 +78,22 @@ struct VGPU {
 	uint64_t shmPhys, shmLen;        // the host-visible region (shared memory id 1), 0 when there is none
 	uint64_t nextFence;
 	uint32_t fenceChains;            // chains on the queue for fenced submissions (FENCE_MAX_CHAINS)
-	uint32_t strandedChains;         // of those, ones whose context is gone (the host never answers them)
+	uint32_t strandedChains;         // of those, ones whose context is closed (the host may never answer them)
 	volatile SInt32 nextCtx;
 	struct Hole { uint64_t off, len; } *holes;   // free parts of the host-visible region, sorted, merged
 	uint32_t holeCount;
+	uint64_t quarantined;            // bytes of the region never handed out again (a task may still map them)
 	void *service;                   // the AnathemaVirtGPU nub, when published
 };
 
 // the queue (hw_virtio.cpp). A request page: the request, an indirect descriptor table (long requests), the response.
 enum { REQ_INLINE = 768, IND_OFF = 768, IND_MAX = 80, RESP_OFF = 2048, RESP_MAX = 2048 };
-// fenced 3D submissions may hold this many chains at once (the rest of the queue stays for the display and control),
-// and one context this many: the host keeps a fence's chain until its timeline reaches it, which for a ring the
-// context never bound to a queue is never (nothing on the host releases those, not even destroying the context)
+// Fenced 3D submissions may hold this many chains at once (the rest of the queue stays for the display and control),
+// and one context this many. A fenced request comes back only when its timeline reaches it (VIRTIO 1.2 5.7.6.7), and
+// some never do: a fence on a ring no Venus queue was bound to makes the host's renderer drop the whole context
+// (virglrenderer's vkr_context_submit_fence refuses the ring, the render server's context loop ends), and from then
+// on every fenced request of that context stays on the queue, also after CTX_DESTROY (anvgpu-ring-test: the first
+// connection's request was still out when the second connection closed). Such chains are counted, never reused.
 enum { FENCE_MAX_CHAINS = 192, FENCE_MAX_PER_CTX = 64 };
 enum { K_SYNC = 0, K_ASYNC = 1, K_FENCE = 2 };
 

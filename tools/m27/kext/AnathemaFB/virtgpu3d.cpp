@@ -16,14 +16,19 @@
 // connection's resources, syncs and context are torn down when it closes or its task dies, and a context is only
 // destroyed on the host after its fences came back (or 5 s passed: then it is destroyed anyway and its fences are
 // left to complete, or never, without touching the connection's memory).
-// Known limit: the client gets the host-visible pages of its blobs mapped. A task that vm_remap()s that mapping keeps
-// the pages after the blob is destroyed, and the region's offsets are reused by later blobs (its own or another
-// client's). Linux ties the mapping's lifetime to the object; macOS gives a kext no hook for remapped device memory.
+// The client gets the host-visible pages of its host blobs mapped (device memory). xnu cannot take device pages back
+// from a task that made its own reference to them (vm_remap, a memory entry), so a range of the host-visible region
+// goes to another blob only after the kernel has seen that no such reference exists ("what a client may keep", below).
 #include "virtio_gpu.h"
 #include "AnathemaVirtGPU.h"
 #include <IOKit/IOUserClient.h>
 #include <kern/clock.h>
+#include <kern/task_ref.h>
 #include <mach/mach_time.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_map.h>
+
+extern "C" vm_map_t get_task_map(task_t);     // com.apple.kpi.unsupported, like vm_protect and mach_vm_region
 
 using namespace vgpu;
 
@@ -129,10 +134,11 @@ void vg3dDeviceUp(VGPU *g)
 		g->numCapsets++;
 		FB_LOG("virtgpu: capset %u: id %u, max version %u, max size %u", i, rs.id, rs.maxVer, rs.maxSize);
 	}
+	// The map of the region is made once and kept over later bring-ups (S3): the host forgets its mappings, but
+	// clients may still have older blobs' pages mapped, and those ranges stay taken until the blobs are destroyed.
 	IOLockLock(g->lock);
-	if (!g->holes) g->holes = IONew(VGPU::Hole, VGPU_MAX_HOLES);
-	if (g->holes) holesReset(g);
-	else g->shmLen = 0;
+	if (!g->holes && (g->holes = IONew(VGPU::Hole, VGPU_MAX_HOLES))) holesReset(g);
+	if (!g->holes) g->shmLen = 0;
 	IOLockUnlock(g->lock);
 	if (g->irqMode == VGPU_IRQ_MSI) vgSetQueueVector(g, 0);
 }
@@ -211,6 +217,138 @@ static IOBufferMemoryDescriptor *cmdFromUser(task_t task, uint64_t addr, uint32_
 		return nullptr;
 	}
 	return b;
+}
+
+// ---- what a client may keep of the host-visible region ---------------------------------------------------------
+//
+// A host blob is mapped into the client's task straight from the host-visible region: device memory, behind a VM
+// object of IOKit's device pager. A task can give that object references of its own: vm_remap() of the mapping,
+// mach_make_memory_entry() of it (and whatever is mapped from that entry, in this task or another one it is sent to).
+// Those keep the pages mapped after our IOMemoryMap is gone (IOKit unmaps only its own range, and the pmap keeps no
+// reverse map of device pages, so nothing in xnu can take them back). If the range were then given to another blob,
+// the task would read and write another client's memory (anvgpu-remap-test showed exactly that).
+//
+// So a range goes back to the free list only after the kernel has seen, as the client's mapping goes, that no such
+// reference exists (xnu source: vm_map_remap_extract, vm_map_entry_update_is_shared, vm_map_region_top_walk):
+//   1. the mapping's maximum protection becomes none (vm_protect): anything made from it from then on can never
+//      read or write it (a remap or memory entry inherits at most that);
+//   2. every map entry over the mapping is still our object (the object id of a kernel probe mapping of the same
+//      descriptor), contiguous, and not shared: xnu marks an entry is_shared whenever a remap or a memory entry is
+//      extracted from it and never clears the mark;
+//   3. the object holds no more references than those entries plus ours (as counted when the mapping was made):
+//      this catches a memory entry made before the original entry was replaced by a mapping of that entry. The VM
+//      reports one less while a fault is being resolved on the object; with the mapping without access that can only
+//      be a fault through a reference we did not count, so the count is read three times, apart, and must be exact
+//      every time (a task would have to keep exactly one extra reference faulting at each of those instants).
+// A range that fails any of this is never handed out again (quarantined, counted, logged), until reboot.
+// A connection's teardown runs before its task's address space is torn down when the task dies holding the only send
+// right (the no-senders notification is synchronous in ipc_space_terminate, which task_terminate_internal calls before
+// vm_map_terminate), so a client that just dies still has its mappings checked. Ones that are already gone (the task
+// unmapped them itself, exec'd, or shared its connection with another task that outlived it) fail the check.
+
+static bool regionAt(vm_map_t map, mach_vm_address_t at, vm_region_flavor_t flavor, void *info,
+                     mach_msg_type_number_t count, mach_vm_address_t *start, mach_vm_size_t *size)
+{
+	mach_vm_address_t a = at;
+	mach_vm_size_t sz = 0;
+	mach_port_t name = MACH_PORT_NULL;
+	if (mach_vm_region(map, &a, &sz, flavor, (vm_region_info_t)info, &count, &name) != KERN_SUCCESS) return false;
+	if (start) *start = a;
+	if (size) *size = sz;
+	return true;
+}
+
+// one page of the descriptor mapped into the kernel: its region names the descriptor's VM object and counts its refs.
+// Default cache mode: any other one is written into the object and would change the client's mapping too (IOKit's
+// memoryReferenceMap sets it on the named entry; seen as write-combined mapped memory turning uncached, 2x slower).
+static IOMemoryMap *probeMap(IOMemoryDescriptor *md, unsigned *objId, int *refs)
+{
+	IOMemoryMap *p = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly, 0, PAGE_SIZE);
+	if (!p) return nullptr;
+	vm_region_top_info_data_t t = {};
+	if (!regionAt(get_task_map(kernel_task), p->getAddress(), VM_REGION_TOP_INFO, &t, VM_REGION_TOP_INFO_COUNT, nullptr,
+	              nullptr)) {
+		p->release();
+		return nullptr;
+	}
+	*objId = t.obj_id;
+	*refs = t.ref_count;
+	return p;
+}
+
+static int probeRefs(IOMemoryMap *p)
+{
+	vm_region_top_info_data_t t = {};
+	if (!regionAt(get_task_map(kernel_task), p->getAddress(), VM_REGION_TOP_INFO, &t, VM_REGION_TOP_INFO_COUNT, nullptr,
+	              nullptr))
+		return -1;
+	return t.ref_count;
+}
+
+// right after a host blob was mapped into a task: the object's references with that one mapping (0: unknown)
+static int refsWithOneMapping(IOMemoryDescriptor *md)
+{
+	unsigned id = 0;
+	int refs = 0;
+	IOMemoryMap *p = probeMap(md, &id, &refs);
+	if (!p) return 0;
+	p->release();
+	return refs - 1;                   // without the probe
+}
+
+// The client's mapping m of md is about to be released: true when nothing of it can outlive the release (see above).
+// It is left without access either way.
+static bool mappingPrivate(task_t task, IOMemoryMap *m, IOMemoryDescriptor *md, int refsAtMap, const char **why)
+{
+	vm_map_t map = task ? get_task_map(task) : nullptr;
+	mach_vm_address_t addr = m->getAddress(), end = addr + m->getLength();
+	*why = "no reference count from map time";
+	if (refsAtMap <= 0) return false;
+	*why = "mapping is gone";
+	if (!map || vm_protect(map, (vm_address_t)addr, (vm_size_t)(end - addr), TRUE, VM_PROT_NONE) != KERN_SUCCESS)
+		return false;
+	unsigned obj = 0;
+	int refs = 0;
+	*why = "no probe";
+	IOMemoryMap *probe = probeMap(md, &obj, &refs);
+	if (!probe) return false;
+	bool ok = true;
+	int entries = 0;
+	for (mach_vm_address_t a = addr; ok && a < end; entries++) {
+		vm_region_basic_info_data_64_t b = {};
+		vm_region_top_info_data_t t = {};
+		mach_vm_address_t start = 0;
+		mach_vm_size_t size = 0;
+		if (!regionAt(map, a, VM_REGION_BASIC_INFO_64, &b, VM_REGION_BASIC_INFO_COUNT_64, &start, &size) || start != a ||
+		    !size) {
+			*why = "hole in the mapping";
+			ok = false;
+		} else if (b.shared) {
+			*why = "shared (remapped or made into a memory entry)";
+			ok = false;
+		} else if (b.max_protection != VM_PROT_NONE) {
+			*why = "protection not lowered";
+			ok = false;
+		} else if (!regionAt(map, a, VM_REGION_TOP_INFO, &t, VM_REGION_TOP_INFO_COUNT, nullptr, nullptr) ||
+		           t.obj_id != obj) {
+			*why = "another object in the mapping's place";
+			ok = false;
+		}
+		a = start + size;
+	}
+	// the mapping's entries, the descriptor's own reference and the probe: any other reference is someone's copy
+	int want = refsAtMap - 1 + entries + 1;
+	for (int i = 0; ok && i < 3; i++) {
+		if (i) IODelay(20);
+		int now = probeRefs(probe);
+		if (now != want) {
+			*why = now > want ? "more references than the mapping's" : "reference count unreadable";
+			FB_LOG("virtgpu: host blob mapping: %d references to its object, %d expected", now, want);
+			ok = false;
+		}
+	}
+	probe->release();
+	return ok;
 }
 
 // ---- the service ------------------------------------------------------------------------------------------------
@@ -386,6 +524,8 @@ struct ResEntry {
 	IOMemoryDescriptor *hostMd;      // mapped host blob: the host-visible pages
 	IOMemoryMap *map;                // the mapping in the client's task
 	uint64_t shmOff;                 // where in the host-visible region (valid when hostMd)
+	int refsAtMap;                   // host blob: its object's references just after map was made (0: unknown)
+	bool kept;                       // host blob: a mapping of it may have outlived its release: never reuse the range
 };
 
 class AnathemaVirtGPUUserClient : public IOUserClient {
@@ -407,6 +547,7 @@ class AnathemaVirtGPUUserClient : public IOUserClient {
 	ResEntry *resGet(uint32_t h) { return h && h <= resCap ? res[h - 1] : nullptr; }
 	VSync *syncGet(uint32_t h) { return h && h <= syncCap ? syncs[h - 1] : nullptr; }
 	template <typename T> bool grow(T **&arr, uint32_t &cap, uint32_t max);
+	void releaseMap(ResEntry *e);
 	void destroyRes(ResEntry *e);
 	void teardown();
 	bool ctxAlive() { return ctx && ctx->gen == g->generation && !ctx->lost; }
@@ -462,6 +603,7 @@ bool AnathemaVirtGPUUserClient::initWithTask(task_t owningTask, void *securityID
 {
 	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
 	task = owningTask;
+	if (task) task_reference(task);    // its map is looked at when host blob mappings go (mappingPrivate)
 	lock = IOLockAlloc();
 	return lock != nullptr;
 }
@@ -516,6 +658,16 @@ IOReturn AnathemaVirtGPUUserClient::getParam(uint64_t p, uint64_t *v)
 		IOLockUnlock(g->lock);
 		break;
 	case ANVGPU_PARAM_INTERRUPTS: *v = g->irqCount; break;
+	case ANVGPU_PARAM_QUARANTINED:
+		IOLockLock(g->lock);
+		*v = g->quarantined;
+		IOLockUnlock(g->lock);
+		break;
+	case ANVGPU_PARAM_STRANDED:
+		IOLockLock(g->lock);
+		*v = g->strandedChains;
+		IOLockUnlock(g->lock);
+		break;
 	default: return kIOReturnBadArgument;
 	}
 	return kIOReturnSuccess;
@@ -736,22 +888,42 @@ fail:
 	return rc;
 }
 
+// The client's mapping goes. A host blob's mapping is checked first (mappingPrivate): if it may have been kept, the
+// blob's range of the host-visible region is never handed out again.
+void AnathemaVirtGPUUserClient::releaseMap(ResEntry *e)
+{
+	if (!e->map) return;
+	if (e->hostMd && !e->kept) {
+		const char *why = "";
+		if (!mappingPrivate(task, e->map, e->hostMd, e->refsAtMap, &why)) {
+			e->kept = true;
+			FB_LOG("virtgpu: resource %u: its mapping may be kept by the task (%s): %llu KiB of the host-visible region "
+			       "at 0x%llx are never reused", e->res->id, why, e->span >> 10, e->shmOff);
+		}
+	}
+	OSSafeReleaseNULL(e->map);
+}
+
 // the host side of a blob goes away after the client's view of it: user mapping, host-visible mapping, the context's
 // attachment, the resource; guest pages are freed only once the device has let go of them
 void AnathemaVirtGPUUserClient::destroyRes(ResEntry *e)
 {
 	bool live = e->gen == g->generation;
-	OSSafeReleaseNULL(e->map);
+	releaseMap(e);
 	if (e->hostMd) {
+		// the host's mapping goes first (an older generation's is gone with the device's reset); the range is free
+		// again unless a task may still have it mapped
+		bool unmapped = !live;
 		if (live) {
 			ReqResource u = {};
 			u.h = vgHdr(RES_UNMAP_BLOB, ctx ? ctx->id : 0);
 			u.id = e->res->id;
-			bool ok = vgCommand(g, &u, sizeof u, sizeof(Hdr), OK_NODATA, "unmap blob");
-			IOLockLock(g->lock);
-			if (ok && e->gen == g->generation) holeFree(g, e->shmOff, e->span);
-			IOLockUnlock(g->lock);
+			unmapped = vgCommand(g, &u, sizeof u, sizeof(Hdr), OK_NODATA, "unmap blob");
 		}
+		IOLockLock(g->lock);
+		if (e->kept) g->quarantined += e->span;
+		else if (unmapped) holeFree(g, e->shmOff, e->span);
+		IOLockUnlock(g->lock);
 		OSSafeReleaseNULL(e->hostMd);
 	}
 	if (live) {
@@ -827,6 +999,7 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 		IOOptionBits opt = kIOMapAnywhere | (cache == MAP_CACHE_WC ? kIOMapWriteCombineCache :
 		                                     cache == MAP_CACHE_UNCACHED ? kIOMapInhibitCache : kIOMapCopybackCache);
 		e->map = e->hostMd->createMappingInTask(task, 0, opt);
+		if (e->map) e->refsAtMap = refsWithOneMapping(e->hostMd);
 	}
 	if (!e->map) rc = kIOReturnVMError;
 	else { *addr = e->map->getAddress(); *size = e->span; }
@@ -838,7 +1011,7 @@ IOReturn AnathemaVirtGPUUserClient::unmapRes(uint32_t h)
 {
 	IOLockLock(lock);
 	ResEntry *e = resGet(h);
-	if (e) OSSafeReleaseNULL(e->map);
+	if (e) releaseMap(e);
 	IOLockUnlock(lock);
 	return e ? kIOReturnSuccess : kIOReturnBadArgument;
 }
@@ -1249,7 +1422,7 @@ void AnathemaVirtGPUUserClient::teardown()
 		volatile bool never = false;
 		IOReturn rc = waitUntil(g, 5000000000ull, &never, [&] { return ctx->pending == 0; });
 		if (rc) {
-			// the host keeps those chains for ever (a ring without a queue, a hung GPU): counted, never reused
+			// the device may never return them (a context the host dropped, a hung GPU): counted, never reused
 			ctx->destroyed = true;
 			g->strandedChains += ctx->pending;
 			FB_LOG("virtgpu: context %u: %u fences still out at close, %u chains stranded in all", ctx->id,
@@ -1284,5 +1457,6 @@ void AnathemaVirtGPUUserClient::free()
 	if (res) IODelete(res, ResEntry *, resCap);
 	if (syncs) IODelete(syncs, VSync *, syncCap);
 	if (lock) IOLockFree(lock);
+	if (task) task_deallocate(task);
 	IOUserClient::free();
 }
