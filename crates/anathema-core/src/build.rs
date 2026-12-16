@@ -288,8 +288,10 @@ pub fn run(a: &Args) -> Result<()> {
     let apfs = ctx.out.join("apfs.img");
     let uuid_file = ctx.out.join("volume-uuid");
     let size_arg = a.opt("size").map(str::to_string);
+    // --compress: files decmpfs-compressed (zlib) as Apple's own volume has them (anathema_media::compress)
+    let compress = a.flag("compress");
     // "auto3": sized from the writer's block estimate + HEADROOM
-    steps.run("apfs", "Writing the macOS volume", size_arg.as_deref().unwrap_or("auto3"), || {
+    steps.run("apfs", "Writing the macOS volume", size_arg.as_deref().unwrap_or(if compress { "auto3 compress" } else { "auto3" }), || {
         let t = if from_entries {
             let now = if deterministic { TEST_TIME_NS } else { now_ns() };
             let (t, _) = direct::build(&inputs, &aot_dir, &pay, &fixed, now, carry)?;
@@ -301,6 +303,22 @@ pub fn run(a: &Args) -> Result<()> {
             ev::log(format!("{} inodes ({} with ownership from the installer)", t.inodes.len(), stats.from_manifest));
             t
         };
+        let mut t = t;
+        let spill = ctx.out.join("compress.spill");
+        if compress {
+            let t0 = std::time::Instant::now();
+            let st = anathema_media::compress::compress(&mut t, &spill, ctx.jobs)?;
+            ev::log(format!(
+                "compressed {} files ({} inline, {} in resource forks; {} left as they were): {:.2} GB of blocks -> {:.2} GB, {:.0} s",
+                st.files,
+                st.inline,
+                st.forks,
+                st.kept,
+                (st.blocks_before * 4096) as f64 / 1e9,
+                (st.blocks_after * 4096) as f64 / 1e9,
+                t0.elapsed().as_secs_f64()
+            ));
+        }
         let size = match &size_arg {
             Some(s) => s.parse::<u64>().context("--size is a number of bytes")?,
             None => container_size(&t),
@@ -324,6 +342,8 @@ pub fn run(a: &Args) -> Result<()> {
             ev::warn(format!("the stick needs {:.2} GB: more than the {:.1} GB of the smallest 32 GB stick", (size + STICK_OVERHEAD) as f64 / 1e9, SMALLEST_STICK as f64 / 1e9));
         }
         std::fs::rename(&part, &apfs)?;
+        // the volume holds the compressed resource forks now
+        let _ = std::fs::remove_file(&spill);
         std::fs::write(&uuid_file, apfs_tree_write::fmt_uuid(&vol_uuid).to_uppercase())?;
         ev::log(format!(
             "{} files, {:.1} GB, container {:.2} GB of which {:.2} GB used ({:.2} GB free; estimate {:.2} GB)",
