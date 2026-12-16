@@ -119,6 +119,26 @@ pub fn scan(p: &Program, takes_x8: &dyn Fn(usize) -> bool) -> HashMap<u64, Hint>
     out
 }
 
+/// M27AOT_SRET_LOG: why each call site got the struct-return hint, as (call address, import, reason), sorted.
+pub fn sret_reasons(p: &Program, takes_x8: &dyn Fn(usize) -> bool) -> Vec<(u64, usize, String)> {
+    let mut why = Some(vec![]);
+    let sites = sret_sites_why(p, takes_x8, &mut why);
+    let mut out: Vec<(u64, usize, String)> = why.unwrap().into_iter().filter_map(|(a, r)| callee(p, a).map(|i| (a, i, r))).collect();
+    let direct: BTreeSet<u64> = sites.iter().copied().collect();
+    let hints = scan(p, takes_x8);
+    for (&a, h) in &hints {
+        if h.sret && !direct.contains(&a) {
+            if let Some(i) = callee(p, a) {
+                let r = if matches!(p.insns[&a].1, Insn::B { .. }) { "a tail call whose import's other calls all have the hint" } else { "another call of the same import has the hint (consensus)" };
+                out.push((a, i, r.to_string()));
+            }
+        }
+    }
+    out.sort();
+    out.dedup_by(|x, y| x.0 == y.0);
+    out
+}
+
 /// The import the instruction at `a` calls or jumps to.
 pub fn callee(p: &Program, a: u64) -> Option<usize> {
     match p.insns.get(&a)?.1 {
@@ -137,6 +157,12 @@ pub fn callee(p: &Program, a: u64) -> Option<usize> {
 /// (KeyEcho's 0x10021dcf4, a Rust allocation helper with 30 callers, one reached by a dead stack address) does not take
 /// x8 at all. Its first import calls (malloc) then went through the struct-return bridge, which handed malloc x8.
 fn sret_sites(p: &Program, takes_x8: &dyn Fn(usize) -> bool) -> Vec<u64> {
+    sret_sites_why(p, takes_x8, &mut None)
+}
+
+/// sret_sites, and with `why` each site's reason: the x8 definition (or the local function entry it was passed into)
+/// and whether the way went past an outlined helper that keeps x8
+fn sret_sites_why(p: &Program, takes_x8: &dyn Fn(usize) -> bool, why: &mut Option<Vec<(u64, String)>>) -> Vec<u64> {
     let mut out = vec![];
     let mut entries: BTreeSet<u64> = BTreeSet::new();
     let mut from: Vec<u64> = vec![];
@@ -165,10 +191,16 @@ fn sret_sites(p: &Program, takes_x8: &dyn Fn(usize) -> bool) -> Vec<u64> {
     }
     let mut passing: HashMap<u64, BTreeSet<u64>> = HashMap::new();
     while let Some(start) = from.pop() {
-        for a in x8_dies_at(p, start, true).unwrap_or_default() {
+        for (a, via) in x8_dies_at_via(p, start, true).unwrap_or_default() {
             match callee(p, a) {
                 Some(i) if takes_x8(i) => {}
-                Some(_) => out.push(a),
+                Some(_) => {
+                    out.push(a);
+                    if let Some(w) = why.as_mut() {
+                        let from = if entries.contains(&start) { format!("x8 passed into the local function {start:#x}") } else { format!("x8 set at {:#x}", start - 4) };
+                        w.push((a, format!("{from}{}", if via { ", past an outlined helper that keeps x8" } else { "" })));
+                    }
+                }
                 None => {
                     if let Insn::Bl { off } | Insn::B { off } = p.insns[&a].1 {
                         let t = (a as i64 + off) as u64;
@@ -246,10 +278,15 @@ fn callee_x8(p: &Program, t: u64) -> X8 {
 
 /// The calls that the value of x8 at `start` reaches, unless something reads it first, a local callee included (`look`).
 fn x8_dies_at(p: &Program, start: u64, look: bool) -> Option<Vec<u64>> {
+    x8_dies_at_via(p, start, look).map(|v| v.into_iter().map(|(a, _)| a).collect())
+}
+
+/// x8_dies_at, each call with whether the way there went past an outlined helper that keeps x8 (for M27AOT_SRET_LOG)
+fn x8_dies_at_via(p: &Program, start: u64, look: bool) -> Option<Vec<(u64, bool)>> {
     let local = |t: u64| if look && p.stub_import(t).is_none() && p.insns.contains_key(&t) { callee_x8(p, t) } else { X8::Ends };
     let unit = p.unit_of.get(&start)?;
-    let (mut work, mut seen, mut calls) = (vec![start], BTreeSet::new(), vec![]);
-    while let Some(a) = work.pop() {
+    let (mut work, mut seen, mut calls) = (vec![(start, false)], BTreeSet::new(), vec![]);
+    while let Some((a, via)) = work.pop() {
         if p.unit_of.get(&a) != Some(unit) || !seen.insert(a) {
             continue;
         }
@@ -266,41 +303,41 @@ fn x8_dies_at(p: &Program, start: u64, look: bool) -> Option<Vec<u64>> {
             Insn::Bl { off } => {
                 match local((a as i64 + off) as u64) {
                     X8::Reads => return None,
-                    X8::Keeps => work.push(a + 4),
-                    X8::Ends => calls.push(a),
+                    X8::Keeps => work.push((a + 4, true)),
+                    X8::Ends => calls.push((a, via)),
                 }
                 continue;
             }
             Insn::Blr { .. } => {
-                calls.push(a);
+                calls.push((a, via));
                 continue;
             }
             Insn::B { off } => {
                 let t = (a as i64 + off) as u64;
                 if p.unit_of.get(&t) == Some(unit) && !p.entry_of.contains_key(&t) {
-                    work.push(t);
+                    work.push((t, via));
                 } else if local(t) == X8::Reads {
                     return None;
                 } else {
-                    calls.push(a); // a tail call
+                    calls.push((a, via)); // a tail call
                 }
                 continue;
             }
             Insn::Br { .. } => {
                 match p.resolved.get(&a) {
-                    Some(Resolved::Table(ts)) => work.extend(ts),
-                    _ => calls.push(a),
+                    Some(Resolved::Table(ts)) => work.extend(ts.iter().map(|&t| (t, via))),
+                    _ => calls.push((a, via)),
                 }
                 continue;
             }
-            Insn::Bcond { off, .. } | Insn::Cbz { off, .. } | Insn::Tbz { off, .. } => work.push((a as i64 + off) as u64),
+            Insn::Bcond { off, .. } | Insn::Cbz { off, .. } | Insn::Tbz { off, .. } => work.push(((a as i64 + off) as u64, via)),
             Insn::Ret { .. } | Insn::Eret | Insn::Exc { .. } => continue,
             _ => {}
         }
         let mut w = vec![];
         writes(ins, &mut w);
         if !w.contains(&8) {
-            work.push(a + 4);
+            work.push((a + 4, via));
         }
     }
     Some(calls)
