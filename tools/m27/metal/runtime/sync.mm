@@ -4,8 +4,33 @@
 // queue's submission thread and raise them when the work before the signal completes.
 #import "runtime.h"
 #include <condition_variable>
+#include <set>
 
-@implementation AnaFence
+// fences record the command buffer that last updated them; a waiting command buffer is submitted only after it
+static std::mutex gFenceLock;
+static std::condition_variable gFenceCv;
+static std::set<uint64_t> gSubmitted;
+
+@implementation AnaFence {
+	std::atomic<uint64_t> _last;
+}
+- (void)noteUpdate:(uint64_t)ticket { _last = ticket; }
+- (uint64_t)lastUpdate { return _last.load(); }
+- (BOOL)waitSubmitted:(uint64_t)ticket timeoutMS:(uint64_t)ms
+{
+	std::unique_lock<std::mutex> g(gFenceLock);
+	return gFenceCv.wait_for(g, std::chrono::milliseconds(ms), [&] { return gSubmitted.count(ticket) > 0; });
+}
++ (void)submitted:(uint64_t)ticket
+{
+	{
+		std::lock_guard<std::mutex> g(gFenceLock);
+		gSubmitted.insert(ticket);
+		if (gSubmitted.size() > 100000) // old tickets: every waiter for them is long done
+			gSubmitted.erase(gSubmitted.begin(), std::next(gSubmitted.begin(), 50000));
+	}
+	gFenceCv.notify_all();
+}
 @end
 
 struct AnaListener {

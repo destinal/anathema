@@ -375,11 +375,57 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 	if (op == "exp") return glsl(Exp, {x()});
 	if (op == "exp2") return glsl(Exp2, {x()});
 	if (op == "exp10") return glsl(Exp2, {b.op(spv::OpFMul, ty(), {x(), fconst(*this, ft, std::log2(10.0))})});
+	if ((op == "log" || op == "log2" || op == "log10") && ft->getScalarType()->isFloatTy() && precise) {
+		// drivers' log2 loses hundreds of ULP near 1 (NVIDIA 305, lavapipe 364; MSL allows 3): x = m * 2^e with m in
+		// [sqrt(1/2), sqrt(2)), log(m) = 2 atanh(s) with s = (m - 1) / (m + 1), a short odd series (|s| <= 0.1716)
+		Type *ity = IntegerType::get(ft->getContext(), 32);
+		if (auto *vt = dyn_cast<FixedVectorType>(ft)) ity = FixedVectorType::get(ity, vt->getNumElements());
+		Id I = mapType(ity), xv = x();
+		Id bits = b.op(spv::OpBitcast, I, {xv});
+		// normal inputs only here; zero, negative, inf, NaN and denormals keep the driver's answer below
+		Id e = b.op(spv::OpISub, I, {b.op(spv::OpShiftRightLogical, I, {bits, iconst(*this, ity, 23)}), iconst(*this, ity, 127)});
+		Id mbits = b.op(spv::OpBitwiseOr, I, {b.op(spv::OpBitwiseAnd, I, {bits, iconst(*this, ity, 0x007fffff)}), iconst(*this, ity, 0x3f800000)});
+		Id m = b.op(spv::OpBitcast, ty(), {mbits}); // [1, 2)
+		Id big = b.op(spv::OpFOrdGreaterThan, bt(), {m, fconst(*this, ft, 1.41421356)});
+		m = sel(big, fop(spv::OpFMul, ty(), {m, fconst(*this, ft, 0.5)}), m);
+		e = b.op(spv::OpSelect, I, {big, b.op(spv::OpIAdd, I, {e, iconst(*this, ity, 1)}), e});
+		Id f = fop(spv::OpFSub, ty(), {m, fconst(*this, ft, 1.0)});
+		Id sv = fop(spv::OpFDiv, ty(), {f, fop(spv::OpFAdd, ty(), {m, fconst(*this, ft, 1.0)})});
+		Id s2 = fop(spv::OpFMul, ty(), {sv, sv});
+		// 2 atanh(s) = 2s + 2s^3/3 + 2s^5/5 + ... ; Horner in s^2
+		Id poly = fconst(*this, ft, 2.0 / 13);
+		for (double c : {2.0 / 11, 2.0 / 9, 2.0 / 7, 2.0 / 5, 2.0 / 3})
+			poly = glsl(Fma, {poly, s2, fconst(*this, ft, c)});
+		// log(m) = 2s + s * s2 * poly
+		Id lnm = glsl(Fma, {fop(spv::OpFMul, ty(), {sv, s2}), poly, fop(spv::OpFMul, ty(), {sv, fconst(*this, ft, 2.0)})});
+		Id ef = b.op(spv::OpConvertSToF, ty(), {e});
+		Id r;
+		if (op == "log")
+			r = glsl(Fma, {ef, fconst(*this, ft, 0.693145751953125), glsl(Fma, {ef, fconst(*this, ft, 1.428606765330187e-06), lnm})});
+		else if (op == "log2")
+			r = fop(spv::OpFAdd, ty(), {ef, fop(spv::OpFMul, ty(), {lnm, fconst(*this, ft, 1.4426950408889634)})});
+		else
+			r = glsl(Fma, {ef, fconst(*this, ft, 0.30102999566398120), fop(spv::OpFMul, ty(), {lnm, fconst(*this, ft, 0.43429448190325182)})});
+		Id driver = op == "log" ? glsl(Log, {xv}) : op == "log2" ? glsl(Log2, {xv}) : fop(spv::OpFMul, ty(), {glsl(Log2, {xv}), fconst(*this, ft, std::log10(2.0))});
+		Id normal = b.op(spv::OpLogicalAnd, bt(), {b.op(spv::OpFOrdGreaterThanEqual, bt(), {xv, fconst(*this, ft, 1.17549435e-38)}),
+		                                         b.op(spv::OpFOrdLessThan, bt(), {xv, fconst(*this, ft, 3.4028234e38)})});
+		return sel(normal, r, driver);
+	}
 	if (op == "log") return glsl(Log, {x()});
 	if (op == "log2") return glsl(Log2, {x()});
 	if (op == "log10") return b.op(spv::OpFMul, ty(), {glsl(Log2, {x()}), fconst(*this, ft, std::log10(2.0))});
-	if (op == "sinpi") return glsl(Sin, {b.op(spv::OpFMul, ty(), {x(), fconst(*this, ft, M_PI)})});
-	if (op == "cospi") return glsl(Cos, {b.op(spv::OpFMul, ty(), {x(), fconst(*this, ft, M_PI)})});
+	if (op == "sinpi" || op == "cospi") {
+		// exact reduction first: r = x - 2 round(x / 2) in [-1, 1], then into [-1/2, 1/2] by symmetry, so integer
+		// and half-integer inputs give exact zeros (sin(pi * x) of a large x was off by whole periods)
+		Id xv = x();
+		Id half = fop(spv::OpFMul, ty(), {xv, fconst(*this, ft, 0.5)});
+		Id r = fop(spv::OpFSub, ty(), {xv, fop(spv::OpFMul, ty(), {glsl(RoundEven, {half}), fconst(*this, ft, 2.0)})});
+		if (op == "cospi") // cos(pi r) = sin(pi (1/2 - |r|))
+			r = fop(spv::OpFSub, ty(), {fconst(*this, ft, 0.5), glsl(FAbs, {r})});
+		Id sg = glsl(FSign, {r});
+		Id folded = sel(b.op(spv::OpFOrdGreaterThan, bt(), {glsl(FAbs, {r}), fconst(*this, ft, 0.5)}), fop(spv::OpFSub, ty(), {sg, r}), r);
+		return glsl(Sin, {fop(spv::OpFMul, ty(), {folded, fconst(*this, ft, M_PI)})});
+	}
 	if (op == "tanpi") return glsl(Tan, {b.op(spv::OpFMul, ty(), {x(), fconst(*this, ft, M_PI)})});
 	if (op == "pow" || op == "powr") {
 		// C99 Annex F pinned cases (03-T1-20): pow(1, y) = 1 and pow(x, 0) = 1 even for NaN; negative x: NaN

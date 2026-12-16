@@ -40,7 +40,7 @@ done
 clang $T -O2 -fobjc-arc -Wall -c "$here/runtime/gate.m" -o "$OUT/obj/gate.o"
 wait
 [ -n "${ONLY:-}" ] && { echo "compiled"; exit 0; }
-LD="ld64.lld -arch x86_64 -platform_version macos 13.0 27.2 -syslibroot $SDK -adhoc_codesign -dead_strip"
+LD="ld64.lld -arch x86_64 -platform_version macos 15.0 27.2 -syslibroot $SDK -adhoc_codesign -dead_strip"
 B=$OUT/AnathemaMetal.bundle/Contents
 rm -rf "$OUT/AnathemaMetal.bundle" && mkdir -p "$B/MacOS" "$B/Frameworks"
 cp "$here/runtime/Info.plist" "$B/"
@@ -56,6 +56,8 @@ for p in mtltest; do
 	clang $T -O2 -fobjc-arc -c "$here/harness/$p.m" -o "$OUT/obj/$p.o"
 	$LD -execute -o "$OUT/$p" "$OUT/obj/$p.o" -framework Foundation -framework Metal -lobjc -lSystem
 done
+clang $T -O2 -fobjc-arc -Wall -c "$here/harness/rttest.m" -o "$OUT/obj/rttest.o"
+$LD -execute -o "$OUT/rttest" "$OUT/obj/rttest.o" -framework Foundation -framework Metal -framework QuartzCore -lobjc -lSystem
 clang $T -O2 -fobjc-arc -c "$here/fixtures/airgen.m" -o "$OUT/obj/airgen.o"
 $LD -execute -o "$OUT/airgen" "$OUT/obj/airgen.o" -framework Foundation -framework Metal -lobjc -lSystem
 if [ -n "${VULKAN_LOADER_DIR:-}" ]; then

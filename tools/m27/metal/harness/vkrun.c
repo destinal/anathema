@@ -71,7 +71,7 @@ static double now(void)
 
 int main(int argc, char **argv)
 {
-	const char *want = NULL, *constfile = NULL, *entry = NULL;
+	const char *want = NULL, *constfile = NULL, *entry = NULL, *dump = NULL;
 	int iters = 0, simdScratch = 0;
 	uint32_t staticTg = 0;
 	int ai = 1;
@@ -82,6 +82,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[ai], "-c")) constfile = argv[++ai];
 		else if (!strcmp(argv[ai], "-e")) entry = argv[++ai];
 		else if (!strcmp(argv[ai], "-S")) simdScratch = 1;
+		else if (!strcmp(argv[ai], "-o")) dump = argv[++ai];
 	}
 	if (argc - ai < 2) {
 		fprintf(stderr, "usage: vkrun [-d DEVICE] [-n N] [-s STATIC_TG] [-c CONST] MANIFEST KERNEL.spv\n");
@@ -306,6 +307,14 @@ int main(int argc, char **argv)
 		if (m.buf[i].mode & MF_OUT)
 			bad += mf_compare(&m.buf[i], bufs[i].map, m.kernel);
 	printf("%s %s on %s\n", bad ? "FAIL" : "PASS", m.kernel, props.deviceName);
+	if (dump) // the outputs, slot order, for analysis (ULP errors)
+		for (int i = 0; i < m.nbuf; i++)
+			if (m.buf[i].mode & MF_OUT) {
+				char path[1100];
+				snprintf(path, sizeof path, "%s.%d", dump, m.buf[i].slot);
+				FILE *f = fopen(path, "wb");
+				if (f) { fwrite(bufs[i].map, 1, m.buf[i].size, f); fclose(f); }
+			}
 	if (iters > 0) {
 		// steady state: one command buffer with N dispatches, barriers between them
 		CK(vkResetFences(dev, 1, &fence));

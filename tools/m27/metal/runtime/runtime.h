@@ -61,6 +61,10 @@ using AnaMemRef = std::shared_ptr<AnaMem>;
 @end
 
 @interface AnaFence : AnaObject <MTLFence>
+- (void)noteUpdate:(uint64_t)ticket;
+- (uint64_t)lastUpdate;
+- (BOOL)waitSubmitted:(uint64_t)ticket timeoutMS:(uint64_t)ms;
++ (void)submitted:(uint64_t)ticket;
 @end
 
 @interface AnaSharedEvent : AnaObject <MTLSharedEvent>

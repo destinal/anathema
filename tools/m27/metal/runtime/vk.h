@@ -20,6 +20,8 @@ struct AnaAlloc {
 	VkDeviceAddress addr = 0;
 	uint64_t size = 0;
 	bool host = false;
+	uint32_t heap = 0;
+	uint64_t charged = 0;
 };
 
 class AnaVk {
@@ -52,6 +54,7 @@ public:
 	bool alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why = nullptr);
 	void free(AnaAlloc &a);
 	std::atomic<uint64_t> allocated{0};
+	std::atomic<uint64_t> heapUsed[VK_MAX_MEMORY_HEAPS] = {};
 
 	// submissions: every one signals the next value of the device timeline; completion = value reached
 	uint64_t submit(VkCommandBuffer cb); // 0 on failure (device lost)

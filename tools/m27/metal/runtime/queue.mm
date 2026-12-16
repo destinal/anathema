@@ -10,6 +10,7 @@
 // run on a queue of their own so they can call back into Metal (R4.6.23).
 #import "runtime.h"
 #include <mach/mach_time.h>
+#include <condition_variable>
 #include <map>
 
 #include "fillbytes.inc" // the SPIR-V of fillbytes.comp (glslc), for byte fills Vulkan cannot do
@@ -20,7 +21,7 @@
 - (void)committed:(AnaCommandBuffer *)cb;
 - (uint64_t)enqueueSeq;
 @property(nonatomic, readonly) dispatch_queue_t schedQ, doneQ;
-@property(nonatomic, readonly) dispatch_semaphore_t inflight;
+- (void)releaseSlot;
 @end
 
 struct AnaSegment {
@@ -37,8 +38,11 @@ struct AnaSegment {
 - (void)keepBuffer:(AnaBuffer *)b;
 - (void)keepObject:(id)o;
 - (void)encoderEnded;
+- (void)fenceUpdated:(AnaFence *)f;
+- (void)fenceWaited:(AnaFence *)f;
 - (void)submitOnQueue; // runs on the queue's submission queue
 @property(nonatomic) uint64_t seq;
+@property(nonatomic, readonly) uint64_t anaFenceTicket; // process-wide, identifies this command buffer for fences
 @end
 
 static void fullBarrier(AnaVk *vk, VkCommandBuffer cb, VkPipelineStageFlags dst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -228,8 +232,10 @@ struct AnaSlot {
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope { fullBarrier(_vk, [_cb vkcb]); }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained *)r count:(NSUInteger)n { fullBarrier(_vk, [_cb vkcb]); }
-- (void)updateFence:(id<MTLFence>)f { [_cb keepObject:f]; } // one queue + barriers at every encoder end (R4.10.10)
-- (void)waitForFence:(id<MTLFence>)f { [_cb keepObject:f]; }
+// one queue + barriers at every encoder end order everything once both are submitted (R4.10.10); across queues
+// a wait must not be submitted before the update it waits for (R4.10.11)
+- (void)updateFence:(id<MTLFence>)f { [_cb fenceUpdated:(AnaFence *)f]; }
+- (void)waitForFence:(id<MTLFence>)f { [_cb fenceWaited:(AnaFence *)f]; }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u
 {
 	if ([(NSObject *)r isKindOfClass:[AnaBuffer class]]) [_cb keepBuffer:(AnaBuffer *)r];
@@ -339,8 +345,8 @@ struct AnaSlot {
 - (void)synchronizeTexture:(id<MTLTexture>)t slice:(NSUInteger)s level:(NSUInteger)l {}
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)t {}
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)t {}
-- (void)updateFence:(id<MTLFence>)f { [_cb keepObject:f]; }
-- (void)waitForFence:(id<MTLFence>)f { [_cb keepObject:f]; }
+- (void)updateFence:(id<MTLFence>)f { [_cb fenceUpdated:(AnaFence *)f]; }
+- (void)waitForFence:(id<MTLFence>)f { [_cb fenceWaited:(AnaFence *)f]; }
 - (void)insertDebugSignpost:(NSString *)s {}
 - (void)pushDebugGroup:(NSString *)s {}
 - (void)popDebugGroup {}
@@ -373,7 +379,8 @@ struct AnaSlot {
 	NSMutableArray *_scheduledHandlers, *_completedHandlers;
 	std::mutex _hlock;
 	dispatch_group_t _scheduledDone, _completedDone;
-	BOOL _encoderOpen, _enqueued;
+	BOOL _encoderOpen, _enqueued, _slotHeld;
+	std::vector<std::pair<AnaFence *, uint64_t>> _fenceWaits;
 	double _kStart, _kEnd, _gStart, _gEnd;
 }
 
@@ -386,6 +393,8 @@ struct AnaSlot {
 	_retained = retained;
 	_errorOptions = eo;
 	_status = MTLCommandBufferStatusNotEnqueued;
+	static std::atomic<uint64_t> tickets{0};
+	_anaFenceTicket = ++tickets;
 	_objects = [NSMutableArray array];
 	_noCopy = [NSMutableSet set];
 	_scheduledHandlers = [NSMutableArray array];
@@ -395,6 +404,7 @@ struct AnaSlot {
 	dispatch_group_enter(_scheduledDone);
 	dispatch_group_enter(_completedDone);
 	_pool = _vk->takePool();
+	_slotHeld = YES;
 	_needSegment = YES;
 	_kStart = hostTime();
 	return self;
@@ -402,6 +412,8 @@ struct AnaSlot {
 
 - (void)dealloc
 {
+	if (_slotHeld) // never committed: its place in the queue's count is free again
+		[_queue releaseSlot];
 	for (auto &u : _uploads)
 		_vk->free(u);
 	if (_pool)
@@ -484,6 +496,19 @@ struct AnaSlot {
 	if (o && _retained) [_objects addObject:o];
 }
 - (void)encoderEnded { _encoderOpen = NO; }
+
+- (void)fenceUpdated:(AnaFence *)f
+{
+	[self keepObject:f];
+	[f noteUpdate:self.anaFenceTicket];
+}
+- (void)fenceWaited:(AnaFence *)f
+{
+	[self keepObject:f];
+	uint64_t t = f.lastUpdate;
+	if (t && t != self.anaFenceTicket)
+		_fenceWaits.push_back({f, t});
+}
 
 - (BOOL)canEncode:(const char *)what
 {
@@ -594,9 +619,13 @@ struct AnaSlot {
 // on the queue's submission queue, in enqueue order
 - (void)submitOnQueue
 {
+	for (auto &w : _fenceWaits) // the fence's updater, maybe on another queue, goes to the GPU first
+		if (![w.first waitSubmitted:w.second timeoutMS:10000])
+			anaLog("waitForFence: the update was not submitted within 10 s; going on");
 	for (AnaBuffer *b in _noCopy) // the client's pages go in at commit (R4.3.10)
 		memcpy(b.mem->a.map, b.clientBytes, b.length);
 	bool failed = false;
+	bool first = true;
 	for (auto &s : _segs) {
 		for (auto &w : s.waitsBefore)
 			[w.first waitFor:w.second timeoutMS:UINT64_MAX]; // host-side wait (R4.10.21)
@@ -605,7 +634,13 @@ struct AnaSlot {
 			failed = true;
 			break;
 		}
+		if (first) {
+			[AnaFence submitted:self.anaFenceTicket];
+			first = false;
+		}
 	}
+	if (first)
+		[AnaFence submitted:self.anaFenceTicket];
 	_gStart = hostTime();
 	{
 		std::lock_guard<std::mutex> g(_hlock);
@@ -656,12 +691,13 @@ struct AnaSlot {
 		done = [_completedHandlers copy];
 		[_completedHandlers removeAllObjects];
 	}
-	_keep.clear();
-	[_objects removeAllObjects];
 	for (MTLCommandBufferHandler h in done)
 		h(self);
+	_keep.clear();
+	[_objects removeAllObjects]; // retained objects live until completion, handlers included (R4.6.3)
 	dispatch_group_leave(_completedDone);
-	dispatch_semaphore_signal(_queue.inflight);
+	_slotHeld = NO;
+	[_queue releaseSlot];
 }
 
 - (void)waitUntilScheduled
@@ -686,7 +722,9 @@ struct AnaSlot {
 
 @implementation AnaCommandQueue {
 	dispatch_queue_t _submitQ, _schedQ, _doneQ;
-	dispatch_semaphore_t _inflight;
+	std::mutex _slotLock;
+	std::condition_variable _slotCv;
+	NSUInteger _slotsFree;
 	std::mutex _lock;
 	uint64_t _nextSeq, _nextSubmit;
 	std::map<uint64_t, AnaCommandBuffer *> _ready;
@@ -698,14 +736,21 @@ struct AnaSlot {
 		_submitQ = dispatch_queue_create("net.summyt.anathema.metal.submit", DISPATCH_QUEUE_SERIAL);
 		_schedQ = dispatch_queue_create("net.summyt.anathema.metal.scheduled", DISPATCH_QUEUE_SERIAL);
 		_doneQ = dispatch_queue_create("net.summyt.anathema.metal.completed", DISPATCH_QUEUE_SERIAL);
-		_inflight = dispatch_semaphore_create((long)n);
+		_slotsFree = n;
 	}
 	return self;
 }
 
 - (dispatch_queue_t)schedQ { return _schedQ; }
 - (dispatch_queue_t)doneQ { return _doneQ; }
-- (dispatch_semaphore_t)inflight { return _inflight; }
+- (void)releaseSlot
+{
+	{
+		std::lock_guard<std::mutex> g(_slotLock);
+		_slotsFree++;
+	}
+	_slotCv.notify_one();
+}
 - (uint64_t)enqueueSeq
 {
 	std::lock_guard<std::mutex> g(_lock);
@@ -738,7 +783,11 @@ struct AnaSlot {
 
 - (id<MTLCommandBuffer>)newBuffer:(BOOL)retained errorOptions:(MTLCommandBufferErrorOption)eo
 {
-	dispatch_semaphore_wait(_inflight, DISPATCH_TIME_FOREVER); // back-pressure (R4.6.1)
+	{ // back-pressure (R4.6.1): wait while n command buffers of this queue exist and have not completed
+		std::unique_lock<std::mutex> g(_slotLock);
+		_slotCv.wait(g, [&] { return _slotsFree > 0; });
+		_slotsFree--;
+	}
 	return [[AnaCommandBuffer alloc] initWithQueue:self retained:retained errorOptions:eo];
 }
 - (id<MTLCommandBuffer>)commandBuffer { return [self newBuffer:YES errorOptions:MTLCommandBufferErrorOptionNone]; }

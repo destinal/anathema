@@ -271,6 +271,18 @@ bool AnaVk::alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why)
 			if ((req.memoryTypeBits & (1u << i)) && (!host || (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))
 				type = (int)i;
 	}
+	if (type >= 0) {
+		// a budget of 3/4 of the heap: past it nil, as Metal does on out of memory; Venus aborted inside the driver
+		// when the host ran out (RT-1-42)
+		uint32_t heap = memProps.memoryTypes[type].heapIndex;
+		uint64_t budget = memProps.memoryHeaps[heap].size / 4 * 3;
+		if (heapUsed[heap] + req.size > budget) {
+			vkDestroyBuffer(dev, out.buf, nullptr);
+			out.buf = VK_NULL_HANDLE;
+			if (why) *why = "out of memory (heap budget)";
+			return false;
+		}
+	}
 	VkMemoryAllocateFlagsInfo fl{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
 	fl.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
 	VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fl};
@@ -294,6 +306,9 @@ bool AnaVk::alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why)
 	if (out.addr & 15) // Metal's alignment for every buffer base (R4.3.8); Vulkan gives at least the requirement's
 		anaLog("buffer address %llx is not 16-byte aligned", (unsigned long long)out.addr);
 	allocated += req.size;
+	heapUsed[memProps.memoryTypes[type].heapIndex] += req.size;
+	out.heap = memProps.memoryTypes[type].heapIndex;
+	out.charged = req.size;
 	return true;
 }
 
@@ -302,7 +317,8 @@ void AnaVk::free(AnaAlloc &a)
 	if (a.buf) vkDestroyBuffer(dev, a.buf, nullptr);
 	if (a.mem) {
 		vkFreeMemory(dev, a.mem, nullptr);
-		allocated -= a.size;
+		allocated -= a.charged;
+		heapUsed[a.heap] -= a.charged;
 	}
 	a = AnaAlloc();
 }

@@ -22,9 +22,13 @@ kernel void dyn_tgmem(threadgroup float *a [[threadgroup(0)]], threadgroup uint 
         out2[0] = a[15];
 }
 
-kernel void tg_zero(device uint *out [[buffer(0)]], uint i [[thread_index_in_threadgroup]])
+// (a plain read of memory never written is removed by the compiler: the store below keeps it, never taken)
+kernel void tg_zero(device uint *out [[buffer(0)]], constant uint &never [[buffer(1)]], uint i [[thread_index_in_threadgroup]])
 {
     threadgroup uint t[1024];
+    if (i == never)
+        t[i] = 5;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     out[i] = t[i];
 }
 

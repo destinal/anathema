@@ -102,7 +102,7 @@ case("t1_05_dyn_tgmem", "tgmem.metal", "dyn_tgmem", ("groups", 1, 1, 1), (1024, 
      [out(0, ((1023 - np.arange(1024)) * 3).astype(np.uint32), "u32"), out(1, np.array([7.0], np.float32), "f32")],
      tgmem={0: 64, 1: 4096})
 case("t1_06_tg_zero", "tgmem.metal", "tg_zero", ("groups", 1, 1, 1), (1024, 1, 1),
-     [out(0, np.zeros(1024, np.uint32), "u32")])
+     [inout(0, np.full(1024, 0xffffffff, np.uint32), np.zeros(1024, np.uint32), "u32"), setbytes(1, np.array([0xffffffff], np.uint32))])
 gid = np.arange(1000)
 lid = gid % 256
 tptg = np.where(gid >= 768, 232, 256)
@@ -240,7 +240,7 @@ xm = np.linspace(-3, 3, 4096).astype(np.float32)
 X = xm.astype(np.float64)
 with np.errstate(all="ignore"):
     um = np.stack([np.sin(X), np.cos(X), np.tan(X), np.exp(X), np.exp2(X), np.log(np.abs(X)), np.log2(np.abs(X)), np.sqrt(np.abs(X)),
-                   1 / np.sqrt(np.abs(X)), np.arctan2(X, 0.5), np.sin(np.pi * X), np.cos(np.pi * X), np.abs(X) ** 1.5, np.tanh(X),
+                   1 / np.sqrt(np.abs(X)), np.arctan2(X, 0.5), np.sin(np.pi * (X - 2 * np.round(X / 2))), np.cos(np.pi * (X - 2 * np.round(X / 2))), np.abs(X) ** 1.5, np.tanh(X),
                    np.arcsin(np.clip(X, -1, 1)), 10 ** X], axis=1).astype(np.float32)
 case("t1_19_math", "math.metal", "unary_math", ("threads", 4096, 1, 1), (256, 1, 1), [inp(0, xm), out(1, um.reshape(-1), "f32r", 2e-5)],
      note="relative 2e-5 is a smoke bound; MSL Table 8.1 per function is the real bound")
