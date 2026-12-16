@@ -346,7 +346,8 @@ fn real_main() -> Result<(), String> {
     let mut ents = None;
     let mut jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut opt = "-O2".to_string();
-    let mut backend = "c".to_string();
+    // M27AOT_BACKEND=cranelift picks the backend for callers that cannot pass --backend (anathema-core)
+    let mut backend = std::env::var("M27AOT_BACKEND").unwrap_or_else(|_| "c".to_string());
     let mut portable = cfg!(not(target_os = "macos")) || std::env::var_os("M27AOT_PORTABLE").is_some();
     let (mut no_sign, mut rust_sign_flag, mut linker_signed) = (false, false, false);
     let mut sdkfree = cfg!(not(target_os = "macos")) || std::env::var_os("M27AOT_SDKFREE").is_some();

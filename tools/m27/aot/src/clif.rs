@@ -1146,6 +1146,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.b.ins().bitcast(t, MemFlagsData::new().with_endianness(ir::Endianness::Little), v)
     }
     fn vfull(&mut self, r: u8) -> Value {
+        if self.vmem {
+            return self.b.ins().load(I8X16, trusted(), self.c, OFF_V + 16 * r as i32);
+        }
         if !self.ebb {
             return self.b.use_var(self.vv[r as usize]);
         }
@@ -1158,6 +1161,11 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     }
     fn vput(&mut self, r: u8, v: Value) {
         let v = self.cast(I8X16, v);
+        if self.vmem {
+            // M27AOT_CL_VMEM: every write goes to cpu_t at once, so the uncached loads of cld see it
+            self.b.ins().store(trusted(), v, self.c, OFF_V + 16 * r as i32);
+            return;
+        }
         if !self.ebb {
             self.b.def_var(self.vv[r as usize], v);
             return;
@@ -3502,6 +3510,9 @@ pub fn bridges(
         let bname = format!("B_{i}");
         let ts = gl::target_slot(i);
         let kind = classify(name);
+        if std::env::var_os("M27AOT_CL_BRIDGE_LOG").is_some() {
+            eprintln!("m27aot-bridge: B_{i} {name} {}", format!("{kind:?}").split(['(', ' ', '{']).next().unwrap_or(""));
+        }
         if !matches!(kind, Kind::Generic | Kind::Chkstk | Kind::Tlv | Kind::RegArg(_) | Kind::VaList(..)) {
             targets.insert((i, x.clone()));
         }

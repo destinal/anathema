@@ -262,6 +262,7 @@ fn base(name: &str) -> &str {
     n.split('$').next().unwrap_or(n)
 }
 
+#[derive(Debug)]
 pub enum Kind {
     Generic,
     VaList(usize, &'static str),
