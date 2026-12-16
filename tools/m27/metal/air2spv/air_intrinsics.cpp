@@ -3,6 +3,7 @@
 // emitted fast_ names for our sources even with fast math off, so both get the precise implementation where it
 // costs little), integer, conversions, atomics, barriers, SIMD-group and quad-group operations.
 #include "internal.h"
+#include <map>
 
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
@@ -89,6 +90,63 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 
 	if (isTextureCall(full))
 		return textureCall(ci, full); // textures.cpp
+	// pack/unpack of normalized integers (MSL §6.15): air.unpack.unorm4x8[_srgb].v4f32 / .v4f16, air.pack.snorm2x16.v2f32, ...
+	if (full.rfind("air.unpack.", 0) == 0 || full.rfind("air.pack.", 0) == 0) {
+		bool unpack = full[4] == 'u';
+		std::string rest = full.substr(unpack ? 11 : 9);
+		std::string kind = rest.substr(0, rest.find('.'));
+		bool srgb = kind.size() > 5 && kind.compare(kind.size() - 5, 5, "_srgb") == 0;
+		if (srgb) kind = kind.substr(0, kind.size() - 5);
+		static const std::map<std::string, std::pair<uint32_t, uint32_t>> ops = {
+			// GLSL.std.450 (pack, unpack) and component count
+			{"snorm4x8", {54, 63}}, {"unorm4x8", {55, 64}}, {"snorm2x16", {56, 60}}, {"unorm2x16", {57, 61}}};
+		auto it = ops.find(kind);
+		if (it == ops.end() || (srgb && kind != "unorm4x8"))
+			throw Unsupported("AIR intrinsic " + full);
+		unsigned n = kind[5] == '4' ? 4 : 2;
+		Id f32 = b.tFloat(32), vf = b.tVec(f32, n);
+		auto srgbMap = [&](Id v, bool toLinear) { // rgb only; alpha stays linear
+			Id c[4];
+			for (unsigned k = 0; k < 4; k++) c[k] = b.op(spv::OpCompositeExtract, f32, {v, k});
+			for (unsigned k = 0; k < 3; k++) {
+				Id x = c[k];
+				Id lo, hi, cond;
+				if (toLinear) {
+					lo = fop(spv::OpFDiv, f32, {x, b.cFloatBits(f32, 0x414eb852)}); // 12.92
+					Id t = fop(spv::OpFDiv, f32, {fop(spv::OpFAdd, f32, {x, b.cFloatBits(f32, 0x3d6147ae)}), b.cFloatBits(f32, 0x3f870a3d)}); // (x+0.055)/1.055
+					hi = b.op(spv::OpExtInst, f32, {b.glsl450(), 26 /* Pow */, t, b.cFloatBits(f32, 0x4019999a)}); // 2.4
+					cond = b.op(spv::OpFOrdLessThanEqual, tBool, {x, b.cFloatBits(f32, 0x3d25aee6)}); // 0.04045
+				} else {
+					lo = fop(spv::OpFMul, f32, {x, b.cFloatBits(f32, 0x414eb852)});
+					Id p = b.op(spv::OpExtInst, f32, {b.glsl450(), 26, x, b.cFloatBits(f32, 0x3ed55555)}); // 1/2.4
+					hi = fop(spv::OpFSub, f32, {fop(spv::OpFMul, f32, {p, b.cFloatBits(f32, 0x3f870a3d)}), b.cFloatBits(f32, 0x3d6147ae)});
+					cond = b.op(spv::OpFOrdLessThanEqual, tBool, {x, b.cFloatBits(f32, 0x3b4d2e1c)}); // 0.0031308
+				}
+				c[k] = b.op(spv::OpSelect, f32, {cond, lo, hi});
+			}
+			return b.op(spv::OpCompositeConstruct, vf, {c[0], c[1], c[2], c[3]});
+		};
+		if (unpack) {
+			Id r = b.op(spv::OpExtInst, vf, {b.glsl450(), it->second.second, value(ci->getArgOperand(0))});
+			if (srgb) r = srgbMap(r, true);
+			return t->getScalarType()->isHalfTy() ? b.op(spv::OpFConvert, mapType(t), {r}) : r;
+		}
+		Value *x = ci->getArgOperand(0);
+		Id v = value(x);
+		if (x->getType()->getScalarType()->isHalfTy()) v = b.op(spv::OpFConvert, vf, {v});
+		if (srgb) v = srgbMap(v, false);
+		return b.op(spv::OpExtInst, tU32, {b.glsl450(), it->second.first, v});
+	}
+	// any/all of a boolean vector (air.any.v4i1); a scalar is itself
+	if (full.rfind("air.any.", 0) == 0 || full.rfind("air.all.", 0) == 0) {
+		Value *x = ci->getArgOperand(0);
+		Id v = value(x);
+		if (!x->getType()->getScalarType()->isIntegerTy(1))
+			throw Unsupported("AIR intrinsic " + full + " on non-boolean");
+		if (!isa<FixedVectorType>(x->getType()))
+			return v;
+		return b.op(full[4] == 'a' && full[5] == 'n' ? spv::OpAny : spv::OpAll, tBool, {v});
+	}
 	// name: air.<op>[.<s|u>][.<suffix>...]; "fast_" (and "precise_") prefixes name precision variants
 	std::string n = full.substr(4);
 	std::string op = n.substr(0, n.find('.'));

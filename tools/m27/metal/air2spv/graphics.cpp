@@ -217,7 +217,7 @@ void Translator::emitStageInputs()
 		} else if (stage == Stage::Fragment && role == "air.render_target") {
 			IfaceVar iv;
 			iv.location = (uint32_t)mdNum(o.r.keys.at("@")[0]);
-			iv.index = (uint32_t)mdNum(o.r.keys.at("@")[1]);
+			iv.index = o.r.keys.at("@").size() > 1 ? (uint32_t)mdNum(o.r.keys.at("@")[1]) : 0;
 			ifaceType(o.t, iv);
 			if (o.t->getScalarType()->isIntegerTy() && o.t->getScalarType()->getIntegerBitWidth() < 32)
 				iv.kind = 'u';

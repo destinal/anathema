@@ -31,6 +31,14 @@
 			class_addProtocol(self, p);
 }
 
+// selectors of MTLDeviceSPI and friends the layer does not implement (WindowServer asks for many): zero/nil, logged
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)s
+{
+	NSMethodSignature *sig = [super methodSignatureForSelector:s];
+	return sig ? sig : anaForwardSignature(s);
+}
+- (void)forwardInvocation:(NSInvocation *)inv { anaForwardZero(self, inv); }
+
 - (instancetype)initWithAcceleratorPort:(io_connect_t)port
 {
 	// _MTLDevice's -init runs first in every case: its -dealloc expects it

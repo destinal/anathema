@@ -116,6 +116,9 @@ ArgRole parseArgNode(const MDNode *n, unsigned first)
 	for (int j = 0; j < lead; j++) {
 		if (i >= n->getNumOperands())
 			throw Unsupported("malformed AIR: " + r.role + " lacks operands");
+		// a render target's second index (dual-source blending) may be absent: indices are integers, keys strings
+		if (j > 0 && r.role == "air.render_target" && isa<MDString>(n->getOperand(i)))
+			break;
 		r.keys["@"].push_back(n->getOperand(i++));
 	}
 	while (i < n->getNumOperands()) {
@@ -287,7 +290,7 @@ void Translator::run(std::vector<uint32_t> &out)
 	for (unsigned i = 3; i < entry->getNumOperands(); i++) {
 		auto *attr = dyn_cast<MDNode>(entry->getOperand(i));
 		std::string k = attr ? mdString(attr->getOperand(0)) : mdString(entry->getOperand(i));
-		if (k == "air.early_fragment_tests" && stage == Stage::Fragment)
+		if ((k == "air.early_fragment_tests" || k == "early_fragment_tests") && stage == Stage::Fragment)
 			earlyTests = true;
 		else if (k == "air.max_work_group_size")
 			info.maxTotalThreadsPerThreadgroup = (uint32_t)mdInt(attr->getOperand(1));

@@ -42,6 +42,31 @@ static const char *protoTypes(SEL s)
 	return types.empty() ? nullptr : cache[s].c_str();
 }
 
+// the safety net for selectors the layer does not implement (also used by AnaDevice, whose base is Metal's _MTLDevice):
+// the signature from the MTL* protocols, and a zero/nil answer logged once per class and selector
+NSMethodSignature *anaForwardSignature(SEL s)
+{
+	const char *t = protoTypes(s);
+	return [NSMethodSignature signatureWithObjCTypes:t ? t : "@@:"];
+}
+
+void anaForwardZero(id self, NSInvocation *inv)
+{
+	static std::mutex lock;
+	static std::set<std::string> seen;
+	std::string key = std::string(class_getName(object_getClass(self))) + " " + sel_getName(inv.selector);
+	{
+		std::lock_guard<std::mutex> g(lock);
+		if (seen.insert(key).second)
+			anaLog("not implemented: -[%s] (answered with zero) in %s", key.c_str(), getprogname());
+	}
+	NSUInteger n = inv.methodSignature.methodReturnLength;
+	if (n) {
+		std::vector<uint8_t> z(n, 0);
+		[inv setReturnValue:z.data()];
+	}
+}
+
 @implementation AnaObject {
 	__weak AnaDevice *_dev;
 }
@@ -59,28 +84,8 @@ static const char *protoTypes(SEL s)
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)s
 {
 	NSMethodSignature *sig = [super methodSignatureForSelector:s];
-	if (sig)
-		return sig;
-	const char *t = protoTypes(s);
-	if (t)
-		return [NSMethodSignature signatureWithObjCTypes:t];
-	return [NSMethodSignature signatureWithObjCTypes:"@@:"];
+	return sig ? sig : anaForwardSignature(s);
 }
 
-- (void)forwardInvocation:(NSInvocation *)inv
-{
-	static std::mutex lock;
-	static std::set<std::string> seen;
-	std::string key = std::string(class_getName(object_getClass(self))) + " " + sel_getName(inv.selector);
-	{
-		std::lock_guard<std::mutex> g(lock);
-		if (seen.insert(key).second)
-			anaLog("not implemented: -[%s] (answered with zero)", key.c_str());
-	}
-	NSUInteger n = inv.methodSignature.methodReturnLength;
-	if (n) {
-		std::vector<uint8_t> z(n, 0);
-		[inv setReturnValue:z.data()];
-	}
-}
+- (void)forwardInvocation:(NSInvocation *)inv { anaForwardZero(self, inv); }
 @end
