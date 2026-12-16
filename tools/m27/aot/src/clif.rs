@@ -1332,23 +1332,95 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let o = self.vaddr(r) + (i as i32) * (if sz == 0 { 4 } else { 8 });
         self.cld(t, o)
     }
-    /// write lanes computed beforehand to c->v[rd], the rest of the register zero
+    /// write lanes computed beforehand to c->v[rd], the rest of the register zero. The lanes go into a zero vector of
+    /// their type (they were stored to a stack slot one at a time and read back, which made nbody's FP slow).
     fn put_lanes(&mut self, rd: u8, vals: &[Value]) {
-        let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
-        let z = self.iconst(I64, 0);
-        self.b.ins().stack_store(I64, z, ss, 0);
-        self.b.ins().stack_store(I64, z, ss, 8);
-        let mut off = 0;
-        for &v in vals {
-            let w = self.b.func.dfg.value_type(v).bytes() as i32;
-            self.b.ins().stack_store(I64, v, ss, off);
-            off += w;
+        let Some(&v0) = vals.first() else {
+            let z = self.iconst(I64, 0);
+            let z = self.b.ins().splat(I64X2, z);
+            self.vput(rd, z);
+            return;
+        };
+        let t = self.b.func.dfg.value_type(v0);
+        if vals.iter().any(|&v| self.b.func.dfg.value_type(v) != t) || vals.len() as u32 * t.bytes() > 16 {
+            // lanes of different widths: one after another through a stack slot
+            let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
+            let z = self.iconst(I64, 0);
+            self.b.ins().stack_store(I64, z, ss, 0);
+            self.b.ins().stack_store(I64, z, ss, 8);
+            let mut off = 0;
+            for &v in vals {
+                let w = self.b.func.dfg.value_type(v).bytes() as i32;
+                self.b.ins().stack_store(I64, v, ss, off);
+                off += w;
+            }
+            let lo = self.b.ins().stack_load(I64, I64, ss, 0);
+            let hi = self.b.ins().stack_load(I64, I64, ss, 8);
+            let o = self.vaddr(rd);
+            self.cst(lo, o);
+            self.cst(hi, o + 8);
+            return;
         }
-        let o = self.vaddr(rd);
-        let lo = self.b.ins().stack_load(I64, I64, ss, 0);
-        let hi = self.b.ins().stack_load(I64, I64, ss, 8);
-        self.cst(lo, o);
-        self.cst(hi, o + 8);
+        let vt = t.by(16 / t.bytes()).unwrap();
+        let z = self.iconst(I64, 0);
+        let z = self.b.ins().splat(I64X2, z);
+        let mut v = self.cast(vt, z);
+        for (k, &x) in vals.iter().enumerate() {
+            v = self.b.ins().insertlane(v, x, k as u8);
+        }
+        self.vput(rd, v);
+    }
+    /// The whole-vector form of a vector FP operation, where Cranelift has one with the same result as the arm64
+    /// instruction in every lane. `None`: the lane-by-lane form.
+    fn vfp_whole(&mut self, op: FOp, sz: u8, n: u8, rd: u8, rn: u8, rm: u8, idx: u8) -> Option<()> {
+        let bytes = n as u32 * if sz == 0 { 4 } else { 8 };
+        if n < 2 || !(bytes == 8 || bytes == 16) {
+            return None;
+        }
+        let vt = if sz == 0 { F32X4 } else { F64X2 };
+        // (FMAX/FMIN stay lane by lane: the vector forms give another NaN than arm64 for fmax v, v, v with a NaN lane)
+        let binary = matches!(op, FOp::Add | FOp::Sub | FOp::Mul | FOp::Div | FOp::Eq | FOp::Gt | FOp::Ge);
+        let unary = matches!(op, FOp::Abs | FOp::Neg | FOp::Sqrt | FOp::FrintP | FOp::FrintM | FOp::FrintZ | FOp::FrintN);
+        if !binary && !unary {
+            return None;
+        }
+        let a = self.vfull(rn);
+        let a = self.cast(vt, a);
+        let b = if !binary {
+            a
+        } else if idx == 255 {
+            let b = self.vfull(rm);
+            self.cast(vt, b)
+        } else {
+            let b = self.vfull(rm);
+            let b = self.cast(vt, b);
+            let e = self.b.ins().extractlane(b, idx);
+            self.b.ins().splat(vt, e)
+        };
+        let i = self.b.ins();
+        let r = match op {
+            FOp::Add => i.fadd(a, b),
+            FOp::Sub => i.fsub(a, b),
+            FOp::Mul => i.fmul(a, b),
+            FOp::Div => i.fdiv(a, b),
+            FOp::Eq => i.fcmp(FloatCC::Equal, a, b),
+            FOp::Gt => i.fcmp(FloatCC::GreaterThan, a, b),
+            FOp::Ge => i.fcmp(FloatCC::GreaterThanOrEqual, a, b),
+            FOp::Abs => i.fabs(a),
+            FOp::Neg => i.fneg(a),
+            FOp::Sqrt => i.sqrt(a),
+            FOp::FrintP => i.ceil(a),
+            FOp::FrintM => i.floor(a),
+            FOp::FrintZ => i.trunc(a),
+            _ => i.nearest(a),
+        };
+        let mut r = self.cast(I64X2, r);
+        if bytes == 8 {
+            let z = self.iconst(I64, 0);
+            r = self.b.ins().insertlane(r, z, 1);
+        }
+        self.vput(rd, r);
+        Some(())
     }
     fn hi0(&mut self, q: bool, rd: u8) {
         if !q {
@@ -1401,6 +1473,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.b.ins().select(ge, up, tr)
     }
     fn vfp(&mut self, op: FOp, sz: u8, n: u8, rd: u8, rn: u8, rm: u8, idx: u8) -> R<()> {
+        if self.vfp_whole(op, sz, n, rd, rn, rm, idx).is_some() {
+            return Ok(());
+        }
         let ft = if sz == 0 { F32 } else { F64 };
         let it = if sz == 0 { I32 } else { I64 };
         let mut out = vec![];
