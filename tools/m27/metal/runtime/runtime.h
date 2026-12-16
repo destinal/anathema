@@ -56,6 +56,8 @@ using AnaMemRef = std::shared_ptr<AnaMem>;
 - (VkPipeline)variantForSize:(MTLSize)tg tgmem:(const uint32_t *)lengths error:(NSString **)err;
 @end
 
+MTLComputePipelineReflection *anaComputeReflection(const air2spv::KernelInfo &info);
+
 @interface AnaCommandQueue : AnaObject <MTLCommandQueue>
 - (instancetype)initWithDevice:(AnaDevice *)d maxCommandBufferCount:(NSUInteger)n;
 @end
@@ -70,6 +72,13 @@ using AnaMemRef = std::shared_ptr<AnaMem>;
 @interface AnaSharedEvent : AnaObject <MTLSharedEvent>
 - (void)raiseTo:(uint64_t)value; // a GPU or CPU signal: the value never decreases (R4.10.22)
 - (BOOL)waitFor:(uint64_t)value timeoutMS:(uint64_t)ms;
+// an event of another process, from its handle's shared-memory name (R4.10.25); nil if it cannot be opened
+- (instancetype)initWithDevice:(AnaDevice *)d sharedName:(NSString *)name;
+@end
+
+// MTLSharedEventHandle of our events: carries the name of the shared memory that holds the value
+@interface AnaSharedEventHandle : MTLSharedEventHandle
+@property(nonatomic, copy) NSString *anaName, *anaLabel;
 @end
 
 NSError *anaError(NSString *domain, NSInteger code, NSString *fmt, ...) NS_FORMAT_FUNCTION(3, 4);

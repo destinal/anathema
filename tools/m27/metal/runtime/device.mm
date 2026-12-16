@@ -196,19 +196,33 @@
 - (id<MTLFence>)newFence { return [[AnaFence alloc] initWithDevice:self]; }
 - (id<MTLEvent>)newEvent { return [[AnaSharedEvent alloc] initWithDevice:self]; }
 - (id<MTLSharedEvent>)newSharedEvent { return [[AnaSharedEvent alloc] initWithDevice:self]; }
+- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)h
+{
+	if (![h isKindOfClass:[AnaSharedEventHandle class]]) { // another device's handle means nothing here (R4.1.6)
+		anaLog("newSharedEventWithHandle: not a handle of this layer (%s)", object_getClassName(h));
+		return nil;
+	}
+	AnaSharedEvent *e = [[AnaSharedEvent alloc] initWithDevice:self sharedName:((AnaSharedEventHandle *)h).anaName];
+	if (e) e.label = h.label;
+	return e;
+}
 
 // ---- compute pipelines: every form ends in one place ----
 - (id<MTLComputePipelineState>)anaPipeline:(MTLComputePipelineDescriptor *)desc options:(MTLPipelineOption)options
                                 reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error
 {
 	if (reflection)
-		*reflection = nil; // reflection objects: next step (spec 04 R4.9.3)
+		*reflection = nil;
 	id<MTLFunction> fn = desc.computeFunction;
 	if (!fn) {
 		if (error) *error = anaError(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, @"no compute function");
 		return nil;
 	}
-	return [[AnaComputePipeline alloc] initWithDevice:self function:fn descriptor:desc error:error];
+	AnaComputePipeline *p = [[AnaComputePipeline alloc] initWithDevice:self function:fn descriptor:desc error:error];
+	// any reflection flag (unknown bits too) gives reflection built from the AIR metadata (R4.9.3)
+	if (p && reflection && (options & ~(MTLPipelineOption)MTLPipelineOptionFailOnBinaryArchiveMiss))
+		*reflection = anaComputeReflection(p.info);
+	return p;
 }
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)error
 {
@@ -245,8 +259,9 @@
 {
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		NSError *e = nil;
-		id p = [self newComputePipelineStateWithFunction:fn options:o reflection:nil error:&e];
-		h(p, nil, e);
+		MTLComputePipelineReflection *r = nil;
+		id p = [self newComputePipelineStateWithFunction:fn options:o reflection:&r error:&e];
+		h(p, r, e);
 	});
 }
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
@@ -254,8 +269,9 @@
 {
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		NSError *e = nil;
-		id p = [self anaPipeline:d options:o reflection:nil error:&e];
-		h(p, nil, e);
+		MTLComputePipelineReflection *r = nil;
+		id p = [self anaPipeline:d options:o reflection:&r error:&e];
+		h(p, r, e);
 	});
 }
 

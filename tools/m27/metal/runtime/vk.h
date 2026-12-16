@@ -66,7 +66,8 @@ public:
 	bool wait(uint64_t value, uint64_t timeoutNs = UINT64_MAX);
 	uint64_t completed();
 	std::mutex submitLock;
-	bool lost = false;
+	std::atomic<bool> lost{false};
+	uint64_t watchdogNs = 0; // a command buffer segment not done by then ends with Timeout (R4.14.3)
 
 	// command buffers come from pools that are recycled whole after their work completed
 	VkCommandPool takePool();

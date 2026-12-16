@@ -18,7 +18,8 @@ struct BufferArg {
 
 struct ThreadgroupArg {
 	uint32_t index = 0; // [[threadgroup(n)]]
-	uint32_t typeAlign = 0;
+	uint32_t typeAlign = 0, typeSize = 0;
+	bool unused = false;
 	std::string typeName, argName;
 };
 

@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: MIT
 // rttest: the runtime conformance cases of spec 06-tests/04 (RT-1-xx) through the public Metal API, on the system
-// default device. Prints one PASS/FAIL line per case with what was observed. Not covered here: RT-1-40 (two
-// processes), RT-1-41 (needs a test-only device-loss build), RT-1-43 (exits the process).
+// default device. Prints one PASS/FAIL line per case with what was observed. RT-1-40, 41 and 43 run child processes
+// of this binary (--child...). RT-1-41 uses the layer's test hooks (ANATHEMA_METAL_TEST_LOSE, a command buffer label
+// that reports device loss; ANATHEMA_METAL_WATCHDOG_MS) instead of faulting a real GPU. 56 is T-AIR-56 (reflection).
 //   rttest [CASE-NUMBER...]
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <stdatomic.h>
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 
 static NSString *const kSource = @"#include <metal_stdlib>\n"
 	"using namespace metal;\n"
@@ -32,6 +38,9 @@ static NSString *const kSource = @"#include <metal_stdlib>\n"
 	"kernel void inc(device uint *p [[buffer(0)]], uint gid [[thread_position_in_grid]]) { p[gid] += 1; }\n"
 	"kernel void tg_initial(device uint *out [[buffer(0)]], device const uint *never [[buffer(1)]], uint l [[thread_index_in_threadgroup]]) {\n"
 	"  threadgroup uint t[256]; if (l == never[0]) t[l] = 5; threadgroup_barrier(mem_flags::mem_threadgroup); out[l] = t[l]; }\n"
+	"kernel void refl(device float *out [[buffer(0)]], device const float *unused_in [[buffer(1)]], constant uint &n [[buffer(2)]],\n"
+	"  threadgroup float *tg [[threadgroup(0)]], uint i [[thread_position_in_grid]], uint l [[thread_index_in_threadgroup]]) {\n"
+	"  tg[l] = float(n); threadgroup_barrier(mem_flags::mem_threadgroup); out[i] = tg[l ^ 1]; }\n"
 	"kernel void read_addr(device const ulong *addrs [[buffer(0)]], device uint *out [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
 	"  out[i] = *(device const uint *)addrs[i]; }\n";
 
@@ -115,6 +124,161 @@ static void calibrate(void)
 	}
 }
 
+// runs this binary with ARGS and extra environment; its stdout; *status: wait status, -1 if killed after the timeout
+static NSString *child(NSArray<NSString *> *args, NSDictionary<NSString *, NSString *> *env, double timeout, int *status, double *secs)
+{
+	char path[4096];
+	uint32_t n = sizeof path;
+	_NSGetExecutablePath(path, &n);
+	int fds[2];
+	pipe(fds);
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_adddup2(&fa, fds[1], 1);
+	posix_spawn_file_actions_addclose(&fa, fds[0]);
+	NSMutableArray *av = [NSMutableArray arrayWithObject:@(path)];
+	[av addObjectsFromArray:args];
+	char *cargv[16];
+	for (NSUInteger i = 0; i < av.count && i < 15; i++) cargv[i] = (char *)[av[i] UTF8String];
+	cargv[MIN(av.count, 15)] = NULL;
+	NSMutableArray *ev = [NSMutableArray array];
+	for (char **e = *_NSGetEnviron(); *e; e++) [ev addObject:@(*e)];
+	for (NSString *k in env) [ev addObject:[NSString stringWithFormat:@"%@=%@", k, env[k]]];
+	char **cenv = calloc(ev.count + 1, sizeof(char *));
+	for (NSUInteger i = 0; i < ev.count; i++) cenv[i] = (char *)[ev[i] UTF8String];
+	pid_t pid;
+	CFTimeInterval t0 = CACurrentMediaTime();
+	int r = posix_spawn(&pid, path, &fa, NULL, cargv, cenv);
+	close(fds[1]);
+	free(cenv);
+	if (r) { close(fds[0]); *status = -2; return @""; }
+	NSMutableData *out = [NSMutableData data];
+	fcntl(fds[0], F_SETFL, O_NONBLOCK);
+	*status = -1;
+	for (;;) {
+		char b[4096];
+		ssize_t k;
+		while ((k = read(fds[0], b, sizeof b)) > 0) [out appendBytes:b length:k];
+		int st;
+		if (waitpid(pid, &st, WNOHANG) == pid) {
+			*status = st;
+			while ((k = read(fds[0], b, sizeof b)) > 0) [out appendBytes:b length:k];
+			break;
+		}
+		if (CACurrentMediaTime() - t0 > timeout) {
+			kill(pid, SIGKILL);
+			waitpid(pid, &st, 0);
+			break;
+		}
+		usleep(5000);
+	}
+	*secs = CACurrentMediaTime() - t0;
+	close(fds[0]);
+	return [[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding];
+}
+
+static NSUInteger crashReports(void)
+{
+	NSUInteger c = 0;
+	for (NSString *dir in @[@"/Library/Logs/DiagnosticReports", [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/DiagnosticReports"]])
+		for (NSString *f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil])
+			if ([f hasPrefix:@"rttest"]) c++;
+	return c;
+}
+
+static BOOL mul3ok(void)
+{
+	id<MTLBuffer> o = buf(4096);
+	id<MTLCommandBuffer> cb = run1(@"mul3", @[o], MTLSizeMake(1024, 1, 1), MTLSizeMake(64, 1, 1), YES);
+	for (uint32_t i = 0; i < 1024; i++) if (((uint32_t *)o.contents)[i] != i * 3) return NO;
+	return cb.status == MTLCommandBufferStatusCompleted;
+}
+
+// the child halves of RT-1-40/41/43; their exit status is the verdict, their stdout what they saw
+static int childMain(int argc, char **argv)
+{
+	NSString *mode = @(argv[1]);
+	if ([mode isEqualToString:@"--child40"]) { // B: decode the handle, GPU-wait for 1, then work
+		NSMutableData *d = [NSMutableData data];
+		const char *hex = argv[2];
+		for (size_t i = 0; hex[i] && hex[i + 1]; i += 2) { unsigned v; sscanf(hex + i, "%2x", &v); uint8_t c = v; [d appendBytes:&c length:1]; }
+		NSError *e = nil;
+		MTLSharedEventHandle *h = [NSKeyedUnarchiver unarchivedObjectOfClass:[MTLSharedEventHandle class] fromData:d error:&e];
+		id<MTLSharedEvent> ev = h ? [dev newSharedEventWithHandle:h] : nil;
+		if (!ev) { printf("child: no event from the handle (%s)\n", e.description.UTF8String); return 2; }
+		printf("child: event value %llu at start\n", ev.signaledValue);
+		fflush(stdout);
+		id<MTLBuffer> o = buf(4096);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		[cb encodeWaitForEvent:ev value:1];
+		id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+		[en setComputePipelineState:pso(@"mul3")];
+		[en setBuffer:o offset:0 atIndex:0];
+		[en dispatchThreads:MTLSizeMake(1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+		[en endEncoding];
+		CFTimeInterval t0 = CACurrentMediaTime();
+		[cb commit];
+		[cb waitUntilCompleted];
+		double ms = (CACurrentMediaTime() - t0) * 1000;
+		BOOL right = YES;
+		for (uint32_t i = 0; i < 1024; i++) if (((uint32_t *)o.contents)[i] != i * 3) right = NO;
+		printf("child: completed after %.0f ms, status %ld, results %s, value %llu\n", ms, (long)cb.status, right ? "right" : "wrong", ev.signaledValue);
+		return cb.status == MTLCommandBufferStatusCompleted && right && ev.signaledValue == 1 && ms > 300 ? 0 : 1;
+	}
+	if ([mode isEqualToString:@"--child41"]) { // device loss through the layer's test hook
+		BOOL before = mul3ok();
+		__block BOOL handler = NO;
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		cb.label = @"lose";
+		[cb addCompletedHandler:^(id<MTLCommandBuffer> c) { handler = YES; }];
+		id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+		[en setComputePipelineState:pso(@"mul3")];
+		[en setBuffer:buf(4096) offset:0 atIndex:0];
+		[en dispatchThreads:MTLSizeMake(1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+		[en endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		id<MTLCommandBuffer> later = [queue commandBuffer];
+		[later commit];
+		[later waitUntilCompleted];
+		printf("child: before %d; lost: status %ld code %ld handler %d; later: status %ld\n", before, (long)cb.status, (long)cb.error.code,
+		       handler, (long)later.status);
+		return before && cb.status == MTLCommandBufferStatusError && cb.error.code == MTLCommandBufferErrorInternal && handler &&
+		               later.status == MTLCommandBufferStatusError ? 0 : 1;
+	}
+	if ([mode isEqualToString:@"--child41w"]) { // the watchdog (ANATHEMA_METAL_WATCHDOG_MS from the parent)
+		uint32_t iters = (uint32_t)strtoul(argv[2], NULL, 10);
+		__block BOOL handler = NO;
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		[cb addCompletedHandler:^(id<MTLCommandBuffer> c) { handler = YES; }];
+		encodeBusy(cb, buf(64), iters);
+		CFTimeInterval t0 = CACurrentMediaTime();
+		[cb commit];
+		[cb waitUntilCompleted];
+		double ms = (CACurrentMediaTime() - t0) * 1000;
+		id<MTLCommandBuffer> later = [queue commandBuffer];
+		[later commit];
+		[later waitUntilCompleted];
+		printf("child: watchdog after %.0f ms: status %ld code %ld handler %d; later: status %ld\n", ms, (long)cb.status,
+		       (long)cb.error.code, handler, (long)later.status);
+		return cb.status == MTLCommandBufferStatusError && cb.error.code == MTLCommandBufferErrorTimeout && handler &&
+		               later.status == MTLCommandBufferStatusError ? 0 : 1;
+	}
+	if ([mode isEqualToString:@"--child43"]) { // ~2 s of GPU work in flight, then exit at once
+		uint32_t iters = (uint32_t)strtoul(argv[2], NULL, 10);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		encodeBusy(cb, buf(64), iters);
+		[cb commit];
+		printf("child: committed, exiting\n");
+		fflush(stdout);
+		exit(0);
+	}
+	if ([mode isEqualToString:@"--child43b"]) // the next process
+		return mul3ok() ? 0 : 1;
+	printf("unknown child mode %s\n", argv[1]);
+	return 3;
+}
+
 static BOOL want(NSSet *only, int n) { return !only.count || [only containsObject:@(n)]; }
 
 int main(int argc, char **argv)
@@ -130,6 +294,8 @@ int main(int argc, char **argv)
 		co.mathMode = MTLMathModeSafe;
 		lib = [dev newLibraryWithSource:kSource options:co error:&e];
 		if (!lib) { printf("FAIL library: %s\n", e.description.UTF8String); return 100; }
+		if (argc > 1 && !strncmp(argv[1], "--child", 7))
+			return childMain(argc, argv);
 		printf("device %s\n", dev.name.UTF8String);
 
 		if (want(only, 1)) {
@@ -800,6 +966,73 @@ int main(int argc, char **argv)
 				if (sa.size != ((lens[i] + 255) & ~(NSUInteger)255) || sa.align != 256) ok = NO;
 			}
 			result(44, ok, @"round up to 256, align 256");
+		}
+		if (want(only, 40)) {
+			id<MTLSharedEvent> ev = [dev newSharedEvent];
+			MTLSharedEventHandle *h = [ev newSharedEventHandle];
+			NSError *e = nil;
+			NSData *d = h ? [NSKeyedArchiver archivedDataWithRootObject:h requiringSecureCoding:YES error:&e] : nil;
+			NSMutableString *hex = [NSMutableString string];
+			for (NSUInteger i = 0; i < d.length; i++) [hex appendFormat:@"%02x", ((const uint8_t *)d.bytes)[i]];
+			__block int st = 0;
+			__block double secs = 0;
+			__block NSString *out = nil;
+			dispatch_semaphore_t done = dispatch_semaphore_create(0);
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				out = child(@[@"--child40", hex], @{}, 30, &st, &secs);
+				dispatch_semaphore_signal(done);
+			});
+			usleep(1500 * 1000); // B is waiting on the GPU by now (its startup included)
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			[cb encodeSignalEvent:ev value:1];
+			[cb commit];
+			[cb waitUntilCompleted];
+			dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+			BOOL ok = h && d && WIFEXITED(st) && WEXITSTATUS(st) == 0 && ev.signaledValue == 1;
+			result(40, ok, @"handle %d (%lu bytes NSSecureCoding; pipe, not XPC), A's value %llu; B: %@", h != nil, (unsigned long)d.length,
+			       ev.signaledValue, [out stringByReplacingOccurrencesOfString:@"\n" withString:@" | "]);
+		}
+		if (want(only, 41)) {
+			int st = 0, st2 = 0;
+			double secs = 0, secs2 = 0;
+			NSString *o1 = child(@[@"--child41"], @{@"ANATHEMA_METAL_TEST_LOSE": @"lose"}, 20, &st, &secs);
+			NSString *o2 = child(@[@"--child41w", [NSString stringWithFormat:@"%u", busyIters * 40]], @{@"ANATHEMA_METAL_WATCHDOG_MS": @"500"}, 20, &st2, &secs2);
+			BOOL ok = WIFEXITED(st) && !WEXITSTATUS(st) && secs < 10 && WIFEXITED(st2) && !WEXITSTATUS(st2) && secs2 < 10;
+			result(41, ok, @"loss (test hook): %.1f s, %@; watchdog 500 ms on a ~2 s kernel: %.1f s, %@", secs,
+			       [o1 stringByReplacingOccurrencesOfString:@"\n" withString:@" "], secs2, [o2 stringByReplacingOccurrencesOfString:@"\n" withString:@" "]);
+		}
+		if (want(only, 43)) {
+			NSUInteger before = crashReports();
+			int st = 0, st2 = 0;
+			double secs = 0, secs2 = 0;
+			NSString *o1 = child(@[@"--child43", [NSString stringWithFormat:@"%u", busyIters * 40]], @{}, 30, &st, &secs);
+			sleep(3); // crash reports are written after the fact
+			NSUInteger after = crashReports();
+			(void)child(@[@"--child43b"], @{}, 30, &st2, &secs2);
+			BOOL ok = WIFEXITED(st) && !WEXITSTATUS(st) && secs < 5 && after == before && WIFEXITED(st2) && !WEXITSTATUS(st2);
+			result(43, ok, @"exit with ~2 s in flight: %s after %.2f s (%@), crash reports %lu -> %lu; next process %s",
+			       WIFEXITED(st) ? "exited" : "killed/signalled", secs, [o1 stringByReplacingOccurrencesOfString:@"\n" withString:@" "],
+			       (unsigned long)before, (unsigned long)after, WIFEXITED(st2) && !WEXITSTATUS(st2) ? "works" : "FAILS");
+		}
+		if (want(only, 56)) { // T-AIR-56: reflection from the AIR metadata, air.arg_unused -> isUsed NO
+			MTLComputePipelineReflection *r = nil;
+			NSError *e = nil;
+			id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"refl"]
+			                                                                  options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo
+			                                                               reflection:&r error:&e];
+			NSMutableString *s = [NSMutableString string];
+			BOOL b0 = NO, b1 = NO, b2 = NO, t0 = NO;
+			for (id<MTLBinding> b in r.bindings) {
+				[s appendFormat:@"%@(type %ld idx %lu used %d access %ld) ", b.name, (long)b.type, (unsigned long)b.index, b.used, (long)b.access];
+				if (b.type == MTLBindingTypeBuffer && b.index == 0 && b.used) b0 = YES;
+				if (b.type == MTLBindingTypeBuffer && b.index == 1 && !b.used) b1 = YES;
+				if (b.type == MTLBindingTypeBuffer && b.index == 2 && b.used && b.access == MTLBindingAccessReadOnly &&
+				    [(id<MTLBufferBinding>)b bufferDataType] == MTLDataTypeUInt && [(id<MTLBufferBinding>)b bufferDataSize] == 4) b2 = YES;
+				if (b.type == MTLBindingTypeThreadgroupMemory && b.index == 0) t0 = YES;
+			}
+			BOOL ok = p && b0 && b1 && b2 && t0;
+			printf("%s T-AIR-56 %s\n", ok ? "PASS" : "FAIL", s.UTF8String);
+			if (ok) passes++; else fails++;
 		}
 		printf("%d passed, %d failed\n", passes, fails);
 		return fails;

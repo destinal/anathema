@@ -42,6 +42,13 @@ AnaVk *AnaVk::get(std::string *why)
 
 bool AnaVk::init(std::string &why)
 {
+	{
+		// Metal's own GPU watchdog is a few seconds; 10 s leaves long kernels room (spec 06 RT-1-41: <= 10 s).
+		// ANATHEMA_METAL_WATCHDOG_MS=0 turns it off
+		const char *w = getenv("ANATHEMA_METAL_WATCHDOG_MS");
+		uint64_t ms = w ? strtoull(w, nullptr, 10) : 10000;
+		watchdogNs = ms ? ms * 1000000ull : UINT64_MAX;
+	}
 	for (const char *p : kLoaders)
 		if ((loader = dlopen(p, RTLD_NOW | RTLD_LOCAL)))
 			break;
@@ -360,6 +367,8 @@ uint64_t AnaVk::submit(VkCommandBuffer cb)
 
 bool AnaVk::wait(uint64_t value, uint64_t timeoutNs)
 {
+	if (lost)
+		return false;
 	VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
 	wi.semaphoreCount = 1;
 	wi.pSemaphores = &timeline;

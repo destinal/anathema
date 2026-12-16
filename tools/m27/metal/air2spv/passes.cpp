@@ -202,6 +202,8 @@ void Translator::scan()
 			ThreadgroupArg ta;
 			ta.index = slot;
 			ta.typeAlign = num("air.arg_type_align_size");
+			ta.typeSize = num("air.arg_type_size");
+			ta.unused = r.has("air.arg_unused");
 			ta.typeName = str("air.arg_type_name");
 			ta.argName = str("air.arg_name");
 			info.threadgroupArgs.push_back(ta);

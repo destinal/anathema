@@ -627,6 +627,13 @@ struct AnaSlot {
 		memcpy(b.mem->a.map, b.clientBytes, b.length);
 	bool failed = false;
 	bool first = true;
+	// test hook for RT-1-41 (device loss surfacing) without faulting a real GPU: a command buffer labelled as
+	// ANATHEMA_METAL_TEST_LOSE says reports the device lost at its submission
+	static const char *loseLabel = getenv("ANATHEMA_METAL_TEST_LOSE");
+	if (loseLabel && self.label && !strcmp(self.label.UTF8String, loseLabel)) {
+		anaLog("test hook: command buffer '%s' reports the device lost", loseLabel);
+		_vk->lost = true;
+	}
 	for (auto &s : _segs) {
 		for (auto &w : s.waitsBefore)
 			[w.first waitFor:w.second timeoutMS:UINT64_MAX]; // host-side wait (R4.10.21)
@@ -665,10 +672,18 @@ struct AnaSlot {
 // on the queue's completion queue, in commit order
 - (void)complete:(bool)failed
 {
+	bool timedOut = false;
 	for (auto &s : _segs) {
 		if (failed || !s.value)
 			break;
-		if (!_vk->wait(s.value)) {
+		if (!_vk->wait(s.value, _vk->watchdogNs)) {
+			if (!_vk->lost) {
+				// GPU work we cannot cancel: the device is treated as lost from here (R4.14.2/3)
+				anaLog("watchdog: a command buffer took longer than %llu ms; the device is now unusable",
+				       (unsigned long long)(_vk->watchdogNs / 1000000));
+				timedOut = true;
+				_vk->lost = true;
+			}
 			failed = true;
 			break;
 		}
@@ -677,7 +692,8 @@ struct AnaSlot {
 	}
 	_gEnd = hostTime();
 	if (failed || _vk->lost) {
-		_error = anaError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorInternal, @"the Vulkan device was lost or the submission failed");
+		_error = timedOut ? anaError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorTimeout, @"the command buffer did not complete in time")
+		                  : anaError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorInternal, @"the Vulkan device was lost or the submission failed");
 		for (auto &s : _segs) // waiters on its events must not hang (R4.14.2)
 			for (auto &sig : s.signalsAfter)
 				[sig.first raiseTo:sig.second];

@@ -33,7 +33,7 @@ for s in spvbuilder translate passes cfg insts intrinsics air_intrinsics simd; d
 	objs+=("$OUT/obj/$s.o")
 	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n
 done
-for s in vk object device buffer pipeline queue sync; do
+for s in vk object device buffer pipeline queue sync reflection; do
 	clang++ -x objective-c++ -fobjc-arc $CXXF -c "$here/runtime/$s.mm" -o "$OUT/obj/$s.o" &
 	objs+=("$OUT/obj/$s.o")
 	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n

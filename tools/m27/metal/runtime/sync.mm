@@ -5,6 +5,12 @@
 #import "runtime.h"
 #include <condition_variable>
 #include <set>
+#include <fcntl.h>
+#include <memory>
+#include <os/os_sync_wait_on_address.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
 
 // fences record the command buffer that last updated them; a waiting command buffer is submitted only after it
 static std::mutex gFenceLock;
@@ -39,29 +45,136 @@ struct AnaListener {
 	MTLSharedEventNotificationBlock block;
 };
 
+// Cross-process shared events (R4.10.25): the value lives in a page of POSIX shared memory both processes map;
+// waits use the kernel's shared address waits, so a raise in one process wakes waiters (host waits of command
+// buffers, waitUntilSignaledValue, listener watchers) in every process. GPU signals are host updates at completion
+// of the signalling segment, as in one process. The page is the creator's (shm_unlink at its dealloc); 0600: the
+// same user only (a client and a daemon of another user is T3).
+struct AnaShm {
+	std::atomic<uint64_t> *v = nullptr;
+	std::string name;
+	bool owner = false;
+	std::atomic<bool> alive{true};
+	~AnaShm()
+	{
+		if (v) munmap((void *)v, 4096);
+		if (owner) shm_unlink(name.c_str());
+	}
+};
+
+static std::shared_ptr<AnaShm> shmOpen(const std::string &name, bool create, uint64_t initial)
+{
+	int fd = shm_open(name.c_str(), create ? (O_RDWR | O_CREAT | O_EXCL) : O_RDWR, 0600);
+	if (fd < 0)
+		return nullptr;
+	if (create && ftruncate(fd, 4096) != 0) {
+		close(fd);
+		shm_unlink(name.c_str());
+		return nullptr;
+	}
+	void *p = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	close(fd);
+	if (p == MAP_FAILED) {
+		if (create) shm_unlink(name.c_str());
+		return nullptr;
+	}
+	auto s = std::make_shared<AnaShm>();
+	s->v = (std::atomic<uint64_t> *)p;
+	s->name = name;
+	s->owner = create;
+	if (create)
+		s->v->store(initial);
+	return s;
+}
+
+// waits until *v != seen or the timeout (ns); false on timeout
+static bool shmWaitChange(std::atomic<uint64_t> *v, uint64_t seen, uint64_t ns)
+{
+	if (v->load() != seen)
+		return true;
+	int r = ns == UINT64_MAX ? os_sync_wait_on_address(v, seen, 8, OS_SYNC_WAIT_ON_ADDRESS_SHARED)
+	                         : os_sync_wait_on_address_with_timeout(v, seen, 8, OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+	                                                                OS_CLOCK_MACH_ABSOLUTE_TIME, ns);
+	return r >= 0 || errno != ETIMEDOUT;
+}
+
+@implementation AnaSharedEventHandle
++ (BOOL)supportsSecureCoding { return YES; }
+- (NSString *)label { return _anaLabel; }
+- (void)encodeWithCoder:(NSCoder *)c
+{
+	[c encodeObject:_anaName forKey:@"net.summyt.anathema.shm"];
+	if (_anaLabel) [c encodeObject:_anaLabel forKey:@"net.summyt.anathema.label"];
+}
+- (instancetype)initWithCoder:(NSCoder *)c
+{
+	if (!(self = [super init])) return nil;
+	_anaName = [c decodeObjectOfClass:[NSString class] forKey:@"net.summyt.anathema.shm"];
+	_anaLabel = [c decodeObjectOfClass:[NSString class] forKey:@"net.summyt.anathema.label"];
+	return _anaName ? self : nil;
+}
+@end
+
 @implementation AnaSharedEvent {
 	std::mutex _m;
 	std::condition_variable _cv;
 	uint64_t _value;
 	std::vector<AnaListener> _listeners;
+	std::shared_ptr<AnaShm> _shm;
 }
+
+- (instancetype)initWithDevice:(AnaDevice *)d sharedName:(NSString *)name
+{
+	if (!(self = [super initWithDevice:d])) return nil;
+	_shm = shmOpen(name.UTF8String, false, 0);
+	if (!_shm) {
+		anaLog("newSharedEventWithHandle: cannot open %s: %s", name.UTF8String, strerror(errno));
+		return nil;
+	}
+	[self startWatcher];
+	return self;
+}
+
+- (void)dealloc
+{
+	if (_shm) _shm->alive = false;
+}
+
+// another process's raises reach this process's listeners and condition-variable waiters through this thread
+- (void)startWatcher
+{
+	std::shared_ptr<AnaShm> s = _shm;
+	__weak AnaSharedEvent *weakSelf = self;
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		uint64_t seen = s->v->load();
+		while (s->alive) {
+			shmWaitChange(s->v, seen, 200 * 1000000ull);
+			uint64_t now = s->v->load();
+			if (now == seen)
+				continue;
+			seen = now;
+			AnaSharedEvent *me = weakSelf;
+			if (!me)
+				break;
+			[me fireUpTo:now];
+		}
+	});
+}
+
+- (uint64_t)current { return _shm ? _shm->v->load() : _value; } // under _m
 
 - (uint64_t)signaledValue
 {
 	std::lock_guard<std::mutex> g(_m);
-	return _value;
+	return [self current];
 }
-
 - (void)setSignaledValue:(uint64_t)v { [self raiseTo:v]; } // a lower value is ignored (R4.10.23)
 
-- (void)raiseTo:(uint64_t)v
+- (void)fireUpTo:(uint64_t)v
 {
 	std::vector<AnaListener> fire;
 	{
 		std::lock_guard<std::mutex> g(_m);
-		if (v <= _value)
-			return;
-		_value = v;
 		for (auto it = _listeners.begin(); it != _listeners.end();) {
 			if (it->value <= v) {
 				fire.push_back(*it);
@@ -77,16 +190,59 @@ struct AnaListener {
 	}
 }
 
-- (BOOL)waitFor:(uint64_t)value timeoutMS:(uint64_t)ms
+- (void)raiseTo:(uint64_t)v
 {
-	std::unique_lock<std::mutex> g(_m);
-	if (ms == UINT64_MAX) {
-		_cv.wait(g, [&] { return _value >= value; });
-		return YES;
+	{
+		std::lock_guard<std::mutex> g(_m);
+		if (_shm) {
+			uint64_t cur = _shm->v->load();
+			do {
+				if (v <= cur)
+					return;
+			} while (!_shm->v->compare_exchange_weak(cur, v));
+			os_sync_wake_by_address_all(_shm->v, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+		} else {
+			if (v <= _value)
+				return;
+			_value = v;
+		}
 	}
-	return _cv.wait_for(g, std::chrono::milliseconds(ms), [&] { return _value >= value; });
+	[self fireUpTo:v];
 }
 
+- (BOOL)waitFor:(uint64_t)value timeoutMS:(uint64_t)ms
+{
+	std::shared_ptr<AnaShm> s;
+	{
+		std::unique_lock<std::mutex> g(_m);
+		s = _shm;
+		if (!s) {
+			if (ms == UINT64_MAX) {
+				_cv.wait(g, [&] { return _value >= value || _shm; });
+				if (!_shm) return YES;
+				s = _shm; // became shared while waiting: go on below
+			} else {
+				bool ok = _cv.wait_for(g, std::chrono::milliseconds(ms), [&] { return _value >= value || _shm; });
+				if (!_shm) return ok;
+				s = _shm;
+			}
+		}
+	}
+	uint64_t deadline = ms == UINT64_MAX ? UINT64_MAX : clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + ms * 1000000ull;
+	for (;;) {
+		uint64_t now = s->v->load();
+		if (now >= value)
+			return YES;
+		uint64_t ns = UINT64_MAX;
+		if (deadline != UINT64_MAX) {
+			uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+			if (t >= deadline)
+				return NO;
+			ns = deadline - t;
+		}
+		shmWaitChange(s->v, now, ns);
+	}
+}
 - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)ms { return [self waitFor:value timeoutMS:ms]; }
 
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block
@@ -95,7 +251,7 @@ struct AnaListener {
 	uint64_t now;
 	{
 		std::lock_guard<std::mutex> g(_m);
-		now = _value;
+		now = [self current];
 		if (now < value) {
 			_listeners.push_back({value, q, [block copy]});
 			return;
@@ -106,8 +262,23 @@ struct AnaListener {
 
 - (MTLSharedEventHandle *)newSharedEventHandle
 {
-	// cross-process shared events need state in kernel-shared memory (R4.10.25): not in this step
-	anaLog("newSharedEventHandle: cross-process shared events are not implemented yet");
-	return nil;
+	std::lock_guard<std::mutex> g(_m);
+	if (!_shm) {
+		for (int tries = 0; tries < 8 && !_shm; tries++) {
+			char name[32]; // PSHMNAMLEN is 31
+			snprintf(name, sizeof name, "/anam.%d.%08x", getpid(), arc4random());
+			_shm = shmOpen(name, true, _value);
+		}
+		if (!_shm) {
+			anaLog("newSharedEventHandle: shared memory: %s", strerror(errno));
+			return nil;
+		}
+		[self startWatcher];
+	}
+	AnaSharedEventHandle *h = [AnaSharedEventHandle alloc];
+	h = [h init];
+	h.anaName = @(_shm->name.c_str());
+	h.anaLabel = self.label;
+	return h;
 }
 @end
