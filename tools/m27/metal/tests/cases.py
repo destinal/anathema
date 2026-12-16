@@ -135,10 +135,19 @@ for py in range(8):
 case("t1_10_builtins", "builtins.metal", "builtins", ("groups", 3, 2, 1), (4, 4, 1), [out(0, b10.reshape(-1), "u32")])
 
 # ---- 03-T1-11..14 SIMD and quad ----
+def butterfly(v):
+    v = v.astype(np.float32).copy()
+    m = 16
+    while m:
+        v = np.array([np.float32(v[k] + v[k ^ m]) for k in range(32)], np.float32)
+        m >>= 1
+    return v
 v11 = np.where(np.arange(32) == 0, 1.0e8, 1.0).astype(np.float32)
 case("t1_11_simd_sum", "simd.metal", "simdsum_det", ("groups", 1, 1, 1), (32, 1, 1),
-     [inp(0, v11), out(1, np.full(32, np.float32(1.0e8) + np.float32(31.0), np.float32), "f32", 16.0)],
-     note="the summation order is the device's; the value is only bounded")
+     [inp(0, v11), out(1, butterfly(v11), "f32", 0.0)],
+     note="the layer sums in a fixed butterfly order on every device, so the bits are the same everywhere")
+v11b = ((np.arange(32) + 1) * np.float32(0.1)).astype(np.float32)
+case("t1_11_simd_sum_b", "simd.metal", "simdsum_det", ("groups", 1, 1, 1), (32, 1, 1), [inp(0, v11b), out(1, butterfly(v11b), "f32", 0.0)])
 perm = np.zeros((64, 9), np.uint32)
 for gidx in range(64):
     l = gidx % 32

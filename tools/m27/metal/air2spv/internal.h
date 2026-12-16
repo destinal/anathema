@@ -91,6 +91,7 @@ public:
 	Id simdEmulated(llvm::CallInst *ci, const std::string &name, const std::string &op, const std::string &rest);
 	Id laneId();
 	Id laneCache = 0; // thread_index_in_simdgroup, computed in the entry block
+	Id tgThreadsThis = 0; // threads in this (possibly partial) threadgroup
 
 	llvm::Module &M;
 	llvm::Function &F;
@@ -123,7 +124,11 @@ public:
 	// threadgroup memory: one Workgroup u32 array (static globals first, then [[threadgroup(n)]] regions)
 	bool needTg = false;
 	uint32_t staticTgBytes = 0;
-	Id tgVar = 0, tgWords = 0;
+	Id tgVar = 0, tgWords = 0, simdScratch = 0;
+	Id emuExchange(Id bits, Id srcLane); // emulated SIMD-groups: lane srcLane's 32-bit value
+	void emuStore(Id bits);
+	Id emuLoad(Id lane);
+	void emuBarrier();
 	std::map<uint32_t, Id> tgArgOff;                    // [[threadgroup(n)]] -> spec constant byte offset
 	std::map<const llvm::GlobalVariable *, uint32_t> tgGlobalOff;
 	// program-scope constants: uploaded bytes, addressed through ana_args.const_addr

@@ -31,6 +31,8 @@ struct KernelInfo {
 	uint32_t requiredThreadsPerThreadgroup[3] = {0, 0, 0};
 	std::vector<uint8_t> constantData; // program-scope constant bytes to upload (ana_args.const_addr)
 	bool usesBarrier = false, usesSimdgroup = false, usesAtomics = false;
+	bool simdEmulated = false; // SIMD-groups emulated in threadgroup memory: the runtime reserves one word per thread
+	                           // after everything else and passes its word index (ANA_SPEC_SIMD_SCRATCH)
 	std::vector<std::string> notes; // known small differences, logged once per pipeline
 };
 

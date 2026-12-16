@@ -123,13 +123,19 @@ static std::vector<uint8_t> bytesOf(id bc)
 		total += lengths[ta.index];
 		key.push_back(lengths[ta.index]);
 	}
+	uint64_t threads = tg.width * tg.height * tg.depth;
+	uint32_t scratch = 0;
+	if (_info.simdEmulated) { // one word per thread after everything else (air2spv simd.cpp)
+		total = (total + 15) & ~15u;
+		scratch = total / 4;
+		total += 4 * (uint32_t)threads;
+	}
 	total = (total + 63) & ~63u;
 	AnaVk *vk = self.anaDevice.vk;
 	if (total > vk->props.limits.maxComputeSharedMemorySize) {
 		if (err) *err = [NSString stringWithFormat:@"%u bytes of threadgroup memory", total];
 		return VK_NULL_HANDLE;
 	}
-	uint64_t threads = tg.width * tg.height * tg.depth;
 	if (!threads || threads > _maxThreads) {
 		if (err) *err = [NSString stringWithFormat:@"threadgroup %lux%lux%lu over the pipeline's %lu", (unsigned long)tg.width,
 		                 (unsigned long)tg.height, (unsigned long)tg.depth, (unsigned long)_maxThreads];
@@ -150,6 +156,10 @@ static std::vector<uint8_t> bytesOf(id bc)
 	for (auto &o : offs) {
 		ents.push_back({ANA_SPEC_TG_ARG_OFF + o.first, (uint32_t)data.size() * 4, 4});
 		data.push_back(o.second);
+	}
+	if (_info.simdEmulated) {
+		ents.push_back({ANA_SPEC_SIMD_SCRATCH, (uint32_t)data.size() * 4, 4});
+		data.push_back(scratch);
 	}
 	VkSpecializationInfo spec{(uint32_t)ents.size(), ents.data(), data.size() * 4, data.data()};
 	VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};

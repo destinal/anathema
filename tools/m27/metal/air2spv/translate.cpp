@@ -340,6 +340,8 @@ void Translator::setupModule()
 		interface.push_back(tgVar);
 		for (auto &ta : info.threadgroupArgs)
 			tgArgOff[ta.index] = b.cSpec(tU32, 0, ANA_SPEC_TG_ARG_OFF + ta.index);
+		if (info.simdEmulated)
+			simdScratch = b.cSpec(tU32, 0, ANA_SPEC_SIMD_SCRATCH);
 	}
 	fnId = b.newId();
 	b.name(fnId, F.getName().str());
@@ -433,6 +435,8 @@ void Translator::emitBuiltins()
 	Id rem = b.op(spv::OpISub, tV3, {grid, b.op(spv::OpIMul, tV3, {tgpos, tgsize})});
 	Id partial = b.op(spv::OpExtInst, tV3, {b.glsl450(), 38 /* UMin */, tgsize, rem});
 	Id tgThis = b.op(spv::OpSelect, tV3, {b.op(spv::OpCompositeConstruct, b.tVec(tBool, 3), {nonuni, nonuni, nonuni}), partial, tgsize});
+	tgThreadsThis = b.op(spv::OpIMul, tU32, {b.op(spv::OpIMul, tU32, {b.op(spv::OpCompositeExtract, tU32, {tgThis, 0}),
+		b.op(spv::OpCompositeExtract, tU32, {tgThis, 1})}), b.op(spv::OpCompositeExtract, tU32, {tgThis, 2})});
 	Id tgThreads = b.op(spv::OpIMul, tU32, {b.op(spv::OpIMul, tU32, {b.op(spv::OpCompositeExtract, tU32, {tgsize, 0}),
 		b.op(spv::OpCompositeExtract, tU32, {tgsize, 1})}), b.op(spv::OpCompositeExtract, tU32, {tgsize, 2})});
 

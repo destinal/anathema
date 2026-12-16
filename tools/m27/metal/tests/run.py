@@ -30,6 +30,8 @@ for name in sorted(os.listdir(cases)):
         continue
     ki = json.load(open(info))
     cmd = [vkrun, "-d", device, "-s", str(ki["static_tg"])]
+    if ki.get("simd_emulated"):
+        cmd += ["-S"]
     if ki["const_bytes"]:
         cmd += ["-c", info + ".const"]
     try:

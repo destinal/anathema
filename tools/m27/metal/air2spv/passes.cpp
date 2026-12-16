@@ -290,6 +290,10 @@ void Translator::scan()
 			throw Unsupported("program-scope variable '" + g->getName().str() + "' in address space " + std::to_string(as));
 	}
 	info.staticThreadgroupBytes = staticTgBytes;
+	if (info.usesSimdgroup && opt.subgroupSize != 32) {
+		info.simdEmulated = true;
+		needTg = true;
+	}
 }
 
 Id Translator::globalAddress(GlobalVariable *g)

@@ -49,6 +49,7 @@ struct ana_args {
 #define ANA_SPEC_TG_Y 1
 #define ANA_SPEC_TG_Z 2
 #define ANA_SPEC_TG_WORDS 3      // total Workgroup words (static variables + every [[threadgroup(n)]] region)
+#define ANA_SPEC_SIMD_SCRATCH 4  // word index of the SIMD-group emulation scratch (one word per thread), when used
 #define ANA_SPEC_TG_ARG_OFF 16   // + n: byte offset of the region of [[threadgroup(n)]] (n < 31)
 
 #ifdef __cplusplus

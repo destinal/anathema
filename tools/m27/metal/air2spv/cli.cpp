@@ -67,7 +67,7 @@ int main(int argc, char **argv)
 		for (size_t i = 0; i < ki.threadgroupArgs.size(); i++)
 			j << (i ? "," : "") << "{\"index\":" << ki.threadgroupArgs[i].index << ",\"align\":" << ki.threadgroupArgs[i].typeAlign << "}";
 		j << "],\"static_tg\":" << ki.staticThreadgroupBytes << ",\"const_bytes\":" << ki.constantData.size()
-		  << ",\"barrier\":" << ki.usesBarrier << ",\"simd\":" << ki.usesSimdgroup << "}\n";
+		  << ",\"barrier\":" << ki.usesBarrier << ",\"simd\":" << ki.usesSimdgroup << ",\"simd_emulated\":" << ki.simdEmulated << "}\n";
 		std::ofstream o(info);
 		o << j.str();
 		if (!ki.constantData.empty()) {

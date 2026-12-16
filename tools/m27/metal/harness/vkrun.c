@@ -2,7 +2,8 @@
 // vkrun: runs one translated kernel (air2spv output) on a Vulkan device with the inputs of a test manifest
 // (manifest.h) and the binding contract of air2spv/abi.h, then compares the outputs. Used on Linux (host lavapipe,
 // NVIDIA) and in the macOS guest (lavapipe, Venus) as the "native Vulkan" baseline for timings.
-//   vkrun [-d DEVICE] [-n ITERATIONS] [-s STATIC_TG_BYTES] [-c CONSTFILE] [-e ENTRY] MANIFEST KERNEL.spv
+//   vkrun [-d DEVICE] [-n ITERATIONS] [-s STATIC_TG_BYTES] [-c CONSTFILE] [-e ENTRY] [-S] MANIFEST KERNEL.spv
+//   (-S: the kernel emulates SIMD-groups, reserve its scratch)
 // Exit status 0 when every output matches. Prints "PASS"/"FAIL", and with -n the time per dispatch.
 #include <vulkan/vulkan.h>
 #include <stdio.h>
@@ -71,7 +72,7 @@ static double now(void)
 int main(int argc, char **argv)
 {
 	const char *want = NULL, *constfile = NULL, *entry = NULL;
-	int iters = 0;
+	int iters = 0, simdScratch = 0;
 	uint32_t staticTg = 0;
 	int ai = 1;
 	for (; ai < argc && argv[ai][0] == '-'; ai++) {
@@ -80,6 +81,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[ai], "-s")) staticTg = (uint32_t)atoi(argv[++ai]);
 		else if (!strcmp(argv[ai], "-c")) constfile = argv[++ai];
 		else if (!strcmp(argv[ai], "-e")) entry = argv[++ai];
+		else if (!strcmp(argv[ai], "-S")) simdScratch = 1;
 	}
 	if (argc - ai < 2) {
 		fprintf(stderr, "usage: vkrun [-d DEVICE] [-n N] [-s STATIC_TG] [-c CONST] MANIFEST KERNEL.spv\n");
@@ -217,8 +219,8 @@ int main(int argc, char **argv)
 	a->flags = m.threads ? ANA_ARGS_NONUNIFORM : 0;
 
 	// threadgroup memory: the kernel's own, then each [[threadgroup(n)]] region 16-byte aligned (spec 03 §5.1)
-	uint32_t specData[3 + 1 + 31], tgTotal = staticTg;
-	VkSpecializationMapEntry ents[3 + 1 + 31];
+	uint32_t specData[3 + 2 + 31], tgTotal = staticTg;
+	VkSpecializationMapEntry ents[3 + 2 + 31];
 	int ne = 0;
 	// a threadgroup deeper than the device allows per axis runs flat (the kernel derives its position from the index)
 	uint32_t wg[3] = {m.tg[0], m.tg[1], m.tg[2]};
@@ -237,6 +239,13 @@ int main(int argc, char **argv)
 			ne++;
 			tgTotal += m.tgmem[s];
 		}
+	if (simdScratch) { // SIMD-group emulation: one word per thread after everything else
+		tgTotal = (tgTotal + 15) & ~15u;
+		specData[ne] = tgTotal / 4;
+		ents[ne] = (VkSpecializationMapEntry){ANA_SPEC_SIMD_SCRATCH, ne * 4, 4};
+		ne++;
+		tgTotal += 4 * m.tg[0] * m.tg[1] * m.tg[2];
+	}
 	tgTotal = (tgTotal + 63) & ~63u;
 	specData[tgEnt] = tgTotal ? tgTotal / 4 : 1;
 	ents[tgEnt] = (VkSpecializationMapEntry){ANA_SPEC_TG_WORDS, tgEnt * 4, 4};
