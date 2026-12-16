@@ -165,6 +165,8 @@ clean)
 	/usr/bin/killall "System Settings" Terminal TextEdit 2>/dev/null
 	# dialogs left from this app (its crash dialog, a prompt): launchd starts UserNotificationCenter again on demand
 	/usr/bin/killall UserNotificationCenter 2>/dev/null
+	# an app that ran git (or another developer tool stub) brings up the Command Line Tools installer offer
+	/usr/bin/killall "Install Command Line Developer Tools" 2>/dev/null
 	echo "cleaned $app" ;;
 *) echo "usage: at.sh install|launch|probe|quit|logs|clean ..." >&2; exit 2 ;;
 esac
