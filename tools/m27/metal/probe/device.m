@@ -85,13 +85,14 @@ static const char *protocolTypes(SEL s, BOOL instance, const char **fromProto)
 	return types;
 }
 
-// a guess for a selector no protocol knows: object arguments, object result
+// a guess for a selector no protocol knows: word-sized arguments shown as numbers (an argument guessed to be an
+// object and described as one crashed the logger: it was a mach port), object result
 static NSMethodSignature *guessedSignature(SEL s)
 {
 	const char *name = sel_getName(s);
 	char t[64] = "@@:";
 	for (const char *p = name; *p && strlen(t) < sizeof t - 2; p++)
-		if (*p == ':') strcat(t, "@");
+		if (*p == ':') strcat(t, "Q");
 	return [NSMethodSignature signatureWithObjCTypes:t];
 }
 
@@ -235,7 +236,7 @@ static NSMethodSignature *probeSignature(id self, SEL s, BOOL instance, NSMethod
 	if (types) {
 		@try { return [NSMethodSignature signatureWithObjCTypes:types]; } @catch (id e) {}
 	}
-	plog("%*sNOTYPE %c%s: no protocol has it, guessing object arguments", gDepth * 2, "", instance ? '-' : '+', sel_getName(s));
+	plog("%*sNOTYPE %c%s: no protocol has it, guessing word arguments", gDepth * 2, "", instance ? '-' : '+', sel_getName(s));
 	return guessedSignature(s);
 }
 
@@ -622,6 +623,9 @@ HOOKED_DEVICE(AnathemaProbeDeviceC, "C")
 	plog("AL +isSubclassOfClass %s -> %d (claimed)", class_getName(c), r);
 	return r;
 }
+// what MTLAddDevice needs to keep the device (a zero answer drops it)
+- (BOOL)_registerInterestNotification { return YES; }
+- (id)initWithAcceleratorPort:(unsigned)port { return [self init]; }
 @end
 
 // ---- variant D: C with the answers a T1 device would give ----------------------------------------------
@@ -679,5 +683,49 @@ HOOKED_DEVICE(AnathemaProbeDeviceC, "C")
 	MTLComputePipelineDescriptor *d = [[MTLComputePipelineDescriptor new] autorelease];
 	d.computeFunction = fn;
 	return [self newComputePipelineStateWithDescriptor:d error:error];
+}
+@end
+
+// ---- variant B2: B with IOGPU's own queue and buffer classes, to see what they ask of the kernel ----------
+// IOGPUMetalDevice leaves queues and resources to the vendor subclass (newCommandQueueWithDescriptor: and
+// newCommandQueueWithMaxCommandBufferCount: of the base classes call each other). B2 makes them with IOGPU's base
+// object classes and zero-filled vendor argument blocks; the IOKit logger then shows the kernel calls they make.
+
+@interface AnathemaProbeDeviceB2 : AnathemaProbeDeviceB
+@end
+
+static size_t pointeeSize(Class c, SEL s, unsigned argIndex)
+{
+	Method m = class_getInstanceMethod(c, s);
+	if (!m) return 0;
+	char t[1024];
+	method_getArgumentType(m, argIndex, t, sizeof t);
+	if (t[0] != '^') return 0;
+	NSUInteger size = 0;
+	@try { NSGetSizeAndAlignment(t + 1, &size, NULL); } @catch (id e) { return 0; }
+	return size;
+}
+
+@implementation AnathemaProbeDeviceB2
+- (id)newCommandQueueWithDescriptor:(id)desc
+{
+	Class q = objc_getClass("IOGPUMetalCommandQueue");
+	id r = ((id(*)(id, SEL, id, id))objc_msgSend)([q alloc], sel_registerName("initWithDevice:descriptor:"), self, desc);
+	plog("B2 -newCommandQueueWithDescriptor: -> %s %p", r ? class_getName(object_getClass(r)) : "nil", r);
+	return r;
+}
+- (id)newBufferWithLength:(NSUInteger)len options:(NSUInteger)opts
+{
+	Class b = objc_getClass("IOGPUMetalBuffer");
+	SEL s = sel_registerName("initWithDevice:pointer:length:options:sysMemSize:gpuAddress:args:argsSize:deallocator:");
+	size_t argsSize = pointeeSize(b, s, 8);	// self, _cmd, device, pointer, length, options, sysMemSize, gpuAddress, args
+	void *args = calloc(1, argsSize ? argsSize : 256);
+	plog("B2 -newBufferWithLength: %lu options 0x%lx: IOGPUMetalBuffer with a zeroed %zu-byte IOGPUNewResourceArgs",
+	     (unsigned long)len, (unsigned long)opts, argsSize);
+	id r = ((id(*)(id, SEL, id, void *, uint64_t, uint64_t, uint64_t, uint64_t, void *, uint32_t, id))objc_msgSend)(
+	    [b alloc], s, self, NULL, len, opts, len, 0, args, (uint32_t)argsSize, nil);
+	free(args);
+	plog("B2 -newBufferWithLength: -> %s %p", r ? class_getName(object_getClass(r)) : "nil", r);
+	return r;
 }
 @end

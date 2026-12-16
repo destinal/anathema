@@ -8,6 +8,7 @@
 //   mtlprobe dumpclass NAME... the same for named classes or protocols, to stdout
 //   mtlprobe setclass NAME     sets MetalPluginClassName on the AnathemaMetalProbe service (root; "" removes it)
 //   mtlprobe setplugin NAME    sets MetalPluginName the same way
+//   mtlprobe setprop KEY VAL   ProbeAnswer (error|zero) and ProbeAnswerProcess the same way
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOKit/IOKitLib.h>
@@ -301,6 +302,8 @@ int main(int argc, char **argv)
 		}
 		if (argc > 2 && !strcmp(argv[1], "setclass"))
 			return setProbe("MetalPluginClassName", argv[2]);
+		if (argc > 3 && !strcmp(argv[1], "setprop"))
+			return setProbe(argv[2], argv[3]);
 		if (argc > 2 && !strcmp(argv[1], "setplugin"))
 			return setProbe("MetalPluginName", argv[2]);
 		NSString *lib = nil;
