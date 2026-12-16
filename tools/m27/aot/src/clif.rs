@@ -3664,14 +3664,13 @@ pub fn bridges(
                     }
                 })
             }
-            Kind::MsgSend { super2 } => {
-                let st = if super2 { "_objc_msgSendSuper2_stret" } else { "_objc_msgSend_stret" };
-                g.stret.push((i, st.to_string()));
+            Kind::MsgSend(send) => {
+                g.stret.push((i, send.stret().to_string()));
                 let ss = gl::stret_slot(i);
                 Box::new(move |b, _| {
                     let t = b.slot(&ts);
                     let s = b.slot(&ss);
-                    let k = b.k32(super2 as i64);
+                    let k = b.k32(send as i64);
                     b.call("aot_msgsend", &[I64, I64, I64, I32], None, &[b.c, t, s, k]);
                 })
             }

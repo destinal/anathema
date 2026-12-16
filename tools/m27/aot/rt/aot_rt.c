@@ -1123,15 +1123,16 @@ static inline int tlv_call(cpu_t *c, u64 target) {
     return d >= aot_tlv_sect[0] && d < aot_tlv_sect[1] && target == *(const u64 *)c->x[0];
 }
 
-/* A message send through a pointer to objc_msgSend or objc_msgSendSuper2 (the Rust `objc` crate's
+/* A message send through a pointer to objc_msgSend, objc_msgSendSuper2 or objc_msgSendSuper (the Rust `objc` crate's
  * objc_exception::try calls the function it was handed: `ldr x8, [x8]; ...; blr x8`). Taken as a plain C call, a method
  * returning a struct in memory on x86_64 (an NSRect) got self in rdi where x86 objc_msgSend_stret wants the result
  * pointer (GitLight: SIGSEGV at 0 in NSViewGetVisibleRect). aot_msgsend types it by the method as a direct call is. */
-void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2);
+void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);
 static int msgsend_call(cpu_t *c, u64 target) {
-    static struct { const char *name, *stret; int super2; u64 fn, st; } s[] = {
+    static struct { const char *name, *stret; int sup; u64 fn, st; } s[] = {
         { "objc_msgSend", "objc_msgSend_stret", 0, 0, 0 },
         { "objc_msgSendSuper2", "objc_msgSendSuper2_stret", 1, 0, 0 },
+        { "objc_msgSendSuper", "objc_msgSendSuper_stret", 2, 0, 0 },
     };
     static int ready;
     if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) {
@@ -1144,7 +1145,7 @@ static int msgsend_call(cpu_t *c, u64 target) {
     }
     for (unsigned i = 0; i < sizeof s / sizeof s[0]; i++)
         if (target == s[i].fn && target) {
-            aot_msgsend(c, target, s[i].st, s[i].super2);
+            aot_msgsend(c, target, s[i].st, s[i].sup);
             return 1;
         }
     return 0;
