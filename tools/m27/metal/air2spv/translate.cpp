@@ -319,6 +319,13 @@ void Translator::setupModule()
 	Id sx = b.cSpec(tU32, 1, ANA_SPEC_TG_X), sy = b.cSpec(tU32, 1, ANA_SPEC_TG_Y), sz = b.cSpec(tU32, 1, ANA_SPEC_TG_Z);
 	wgSize = b.cSpecComposite(tV3, {sx, sy, sz});
 	b.decorate(wgSize, spv::DecorationBuiltIn, {spv::BuiltInWorkgroupSize});
+	{
+		Id rx = b.cSpec(tU32, 0, ANA_SPEC_REQ_X), ry = b.cSpec(tU32, 0, ANA_SPEC_REQ_Y), rz = b.cSpec(tU32, 0, ANA_SPEC_REQ_Z);
+		flatSpec = b.cSpecOp(tBool, spv::OpINotEqual, {rx, b.cU32(0)});
+		tgShape = b.cSpecComposite(tV3, {b.cSpecOp(tU32, spv::OpSelect, {flatSpec, rx, sx}),
+		                                 b.cSpecOp(tU32, spv::OpSelect, {flatSpec, ry, sy}),
+		                                 b.cSpecOp(tU32, spv::OpSelect, {flatSpec, rz, sz})});
+	}
 
 	auto input = [&](spv::BuiltIn bi, Id type, const char *nm) {
 		Id v = b.variable(b.tPtr(spv::StorageClassInput, type), spv::StorageClassInput);
@@ -407,7 +414,7 @@ void Translator::emitBuiltins()
 	Id group = b.op(spv::OpLoad, tV3, {inGroupId});
 	Id lindex = b.op(spv::OpLoad, tU32, {inLocalIndex});
 	laneCache = b.op(spv::OpBitwiseAnd, tU32, {lindex, b.cU32(31)});
-	Id tgsize = argsV3(ANA_ARGS_OFF_TGSIZE);
+	Id tgsize = tgShape;
 	Id tgcount = argsV3(ANA_ARGS_OFF_TGCOUNT);
 	Id flags = argsU32(ANA_ARGS_OFF_FLAGS);
 	Id fromCount = b.op(spv::OpINotEqual, tBool, {b.op(spv::OpBitwiseAnd, tU32, {flags, b.cU32(ANA_ARGS_GRID_FROM_COUNT)}), b.cU32(0)});
@@ -421,7 +428,8 @@ void Translator::emitBuiltins()
 		Id rest = b.op(spv::OpUDiv, tU32, {lindex, X});
 		Id ly = b.op(spv::OpUMod, tU32, {rest, Y});
 		Id lz = b.op(spv::OpUDiv, tU32, {rest, Y});
-		local = b.op(spv::OpCompositeConstruct, tV3, {lx, ly, lz});
+		Id derived = b.op(spv::OpCompositeConstruct, tV3, {lx, ly, lz});
+		local = b.op(spv::OpSelect, tV3, {b.op(spv::OpCompositeConstruct, b.tVec(tBool, 3), {flatSpec, flatSpec, flatSpec}), derived, local});
 	}
 	Id tgpos = b.op(spv::OpIAdd, tV3, {group, argsV3(ANA_ARGS_OFF_TGBASE)});
 	Id gpos = b.op(spv::OpIAdd, tV3, {b.op(spv::OpIMul, tV3, {tgpos, tgsize}), local});

@@ -157,6 +157,13 @@ static std::vector<uint8_t> bytesOf(id bc)
 		ents.push_back({ANA_SPEC_TG_ARG_OFF + o.first, (uint32_t)data.size() * 4, 4});
 		data.push_back(o.second);
 	}
+	if (wg.width != tg.width || wg.height != tg.height || wg.depth != tg.depth) {
+		uint32_t req[3] = {(uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth};
+		for (int i = 0; i < 3; i++) {
+			ents.push_back({(uint32_t)(ANA_SPEC_REQ_X + i), (uint32_t)data.size() * 4, 4});
+			data.push_back(req[i]);
+		}
+	}
 	if (_info.simdEmulated) {
 		ents.push_back({ANA_SPEC_SIMD_SCRATCH, (uint32_t)data.size() * 4, 4});
 		data.push_back(scratch);

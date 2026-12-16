@@ -113,6 +113,7 @@ public:
 	std::vector<Id> interface;
 
 	Id tU32 = 0, tU64 = 0, tBool = 0, tV3 = 0;
+	Id flatSpec = 0, tgShape = 0; // see ANA_SPEC_REQ_X in abi.h
 	Id fnId = 0, pushVar = 0, wgSize = 0, inLocalId = 0, inGroupId = 0, inLocalIndex = 0;
 	Id argsAddr = 0, constAddr = 0, inactive = 0;
 	Id curLabel = 0; // the SPIR-V block being written (an LLVM block may become several)

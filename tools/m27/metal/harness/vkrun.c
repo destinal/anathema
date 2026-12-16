@@ -220,8 +220,8 @@ int main(int argc, char **argv)
 	a->flags = m.threads ? ANA_ARGS_NONUNIFORM : 0;
 
 	// threadgroup memory: the kernel's own, then each [[threadgroup(n)]] region 16-byte aligned (spec 03 §5.1)
-	uint32_t specData[3 + 2 + 31], tgTotal = staticTg;
-	VkSpecializationMapEntry ents[3 + 2 + 31];
+	uint32_t specData[3 + 2 + 31 + 3], tgTotal = staticTg;
+	VkSpecializationMapEntry ents[3 + 2 + 31 + 3];
 	int ne = 0;
 	// a threadgroup deeper than the device allows per axis runs flat (the kernel derives its position from the index)
 	uint32_t wg[3] = {m.tg[0], m.tg[1], m.tg[2]};
@@ -229,6 +229,7 @@ int main(int argc, char **argv)
 	    wg[2] > props.limits.maxComputeWorkGroupSize[2]) {
 		wg[0] = wg[0] * wg[1] * wg[2];
 		wg[1] = wg[2] = 1;
+		for (int i = 0; i < 3; i++) { specData[ne] = m.tg[i]; ents[ne] = (VkSpecializationMapEntry){ANA_SPEC_REQ_X + i, ne * 4, 4}; ne++; }
 	}
 	for (int i = 0; i < 3; i++) { specData[ne] = wg[i]; ents[ne] = (VkSpecializationMapEntry){ANA_SPEC_TG_X + i, ne * 4, 4}; ne++; }
 	int tgEnt = ne++;

@@ -54,6 +54,11 @@ struct ana_args {
 #define ANA_SPEC_TG_Z 2
 #define ANA_SPEC_TG_WORDS 3      // total Workgroup words (static variables + every [[threadgroup(n)]] region)
 #define ANA_SPEC_SIMD_SCRATCH 4  // word index of the SIMD-group emulation scratch (one word per thread), when used
+// the requested threadgroup shape when it runs flat (0: not flat, the shape is the WorkgroupSize). Shapes are spec
+// constants, not argument-block values, so drivers divide by constants (lavapipe scalarizes vector division: 4x)
+#define ANA_SPEC_REQ_X 5
+#define ANA_SPEC_REQ_Y 6
+#define ANA_SPEC_REQ_Z 7
 #define ANA_SPEC_TG_ARG_OFF 16   // + n: byte offset of the region of [[threadgroup(n)]] (n < 31)
 
 #ifdef __cplusplus
