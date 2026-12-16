@@ -595,7 +595,7 @@ fn real_main() -> Result<(), String> {
     tm.mark("cfg");
     if p.go {
         eprintln!(
-            "m27aot: a Go program: {} return sites can be resumed (saved pcs, goroutine switches), GODEBUG=asyncpreemptoff=1 unless set",
+            "m27aot: a Go program: {} pcs can be resumed (calls and their return sites: saved pcs, goroutine switches), GODEBUG=asyncpreemptoff=1 unless set",
             p.resume.iter().map(Vec::len).sum::<usize>()
         );
     }
