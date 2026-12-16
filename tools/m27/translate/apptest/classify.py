@@ -258,7 +258,7 @@ def classify(lab, token, run_name):
     p35 = pr.get(35) or {}
     r["prompts"] = len(run.get("prompts") or [])
     r["status_unplaced_60"] = p60["status_unplaced"]
-    note = (f"; {r['prompts']} permission prompt(s) dismissed" if r["prompts"] else "") + \
+    note = (f"; {r['prompts']} permission prompt(s) seen (Escape sent)" if r["prompts"] else "") + \
         (f"; {len(voids)} earlier run(s) void (guest panic)" if voids else "")
     if p60["windows"] or p60["status_items"] or p35.get("windows"):
         r.update(outcome="runs", detail=f"{p60['windows']} windows, {p60['status_items']} status items at 60 s"
