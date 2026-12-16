@@ -75,11 +75,15 @@ fn fingerprint(p: &Path) -> String {
     }
 }
 
-/// The APFS container: big enough for the root and for macOS to run in, small enough for a 32 GB stick.
-pub(crate) fn container_size(tree_bytes: u64) -> u64 {
-    const FITS_32GB: u64 = 28 << 30;
-    let need = tree_bytes + tree_bytes / 10 + (3 << 30);
-    (FITS_32GB.max(need)).div_ceil(1 << 20) << 20
+/// Free space the live system gets in its volume (caches, logs, the account's first files).
+pub(crate) const HEADROOM: u64 = 2 << 30;
+
+/// The APFS container: the blocks the writer will use (its own estimate of data and metadata, plus 2 % for what
+/// the estimate leaves out) and HEADROOM. It used to be the host tree's bytes per name + 10 % + 3 GiB, at least
+/// 28 GiB: 35.9 GiB for 26C5056a, which no 32 GB stick holds.
+pub(crate) fn container_size(t: &apfs_tree_write::Tree) -> u64 {
+    let est = apfs_tree_write::estimate_blocks(t) * 4096;
+    (est + est / 50 + HEADROOM).div_ceil(1 << 20) << 20
 }
 
 fn executable(name: &str) -> String {
@@ -239,7 +243,9 @@ pub fn run(a: &Args) -> Result<()> {
     if carry && !from_entries {
         return fail("args", "--carry-meta needs --image-from entries", "");
     }
-    let root_params = format!("{account_stamp} {} {deterministic}{}{}", if from_entries { "entries" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
+    // ROOT_REV 2: System/x86Support is left out of the volume
+    const ROOT_REV: u32 = 2;
+    let root_params = format!("r{ROOT_REV} {account_stamp} {} {deterministic}{}{}", if from_entries { "entries" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
     if ctx.test_vm && !ctx.assets.join("nocry-adbd").is_file() {
         return fail("assets", "--test-vm needs assets/nocry-adbd (tools/m27/adbd)", "");
     }
@@ -274,21 +280,22 @@ pub fn run(a: &Args) -> Result<()> {
     let apfs = ctx.out.join("apfs.img");
     let uuid_file = ctx.out.join("volume-uuid");
     let size_arg = a.opt("size").map(str::to_string);
-    steps.run("apfs", "Writing the macOS volume", size_arg.as_deref().unwrap_or("auto"), || {
-        let (t, bytes) = if from_entries {
+    // "auto2": sized from the writer's block estimate + HEADROOM
+    steps.run("apfs", "Writing the macOS volume", size_arg.as_deref().unwrap_or("auto2"), || {
+        let t = if from_entries {
             let now = if deterministic { TEST_TIME_NS } else { now_ns() };
-            let (t, bytes) = direct::build(&inputs, &aot_dir, &pay, &fixed, now, carry)?;
+            let (t, _) = direct::build(&inputs, &aot_dir, &pay, &fixed, now, carry)?;
             ev::log(format!("{} inodes, straight from the entry lists", t.inodes.len()));
-            (t, bytes)
+            t
         } else {
             let m = apfs_tree::parse_manifest(&std::fs::read_to_string(&manifest)?)?;
             let (t, stats) = apfs_tree::load(&tree, &m)?;
             ev::log(format!("{} inodes ({} with ownership from the installer)", t.inodes.len(), stats.from_manifest));
-            (t, dir_bytes(&tree)?)
+            t
         };
         let size = match &size_arg {
             Some(s) => s.parse::<u64>().context("--size is a number of bytes")?,
-            None => container_size(bytes),
+            None => container_size(&t),
         };
         let vol_uuid = if deterministic { TEST_VOL_UUID } else { apfs_tree_write::random_uuid(source_id.as_bytes()) };
         let opts = apfs_tree_write::Opts {
@@ -305,7 +312,15 @@ pub fn run(a: &Args) -> Result<()> {
         let r = apfs_tree_write::write(&t, &part, &opts)?;
         std::fs::rename(&part, &apfs)?;
         std::fs::write(&uuid_file, apfs_tree_write::fmt_uuid(&vol_uuid).to_uppercase())?;
-        ev::log(format!("{} files, {:.1} GB, container {} GiB", r.files, r.data_bytes as f64 / 1e9, size >> 30));
+        ev::log(format!(
+            "{} files, {:.1} GB, container {:.2} GB of which {:.2} GB used ({:.2} GB free; estimate {:.2} GB)",
+            r.files,
+            r.data_bytes as f64 / 1e9,
+            size as f64 / 1e9,
+            (r.used_blocks * 4096) as f64 / 1e9,
+            size.saturating_sub(r.used_blocks * 4096) as f64 / 1e9,
+            (apfs_tree_write::estimate_blocks(&t) * 4096) as f64 / 1e9
+        ));
         Ok(())
     })?;
 

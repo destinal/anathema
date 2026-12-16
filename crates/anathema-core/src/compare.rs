@@ -159,7 +159,10 @@ pub fn run(a: &Args) -> Result<()> {
     }
     if let Some(dir) = a.path("images") {
         if r.problems.is_empty() {
-            images(&dir, old, new, crate::build::container_size(new_bytes), a.flag("keep"))?;
+            {
+                let size = crate::build::container_size(&new);
+                images(&dir, old, new, size, a.flag("keep"))?;
+            }
         } else {
             ev::warn("images not compared: the trees differ".to_string());
         }
