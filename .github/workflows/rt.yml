@@ -8,6 +8,9 @@ on:
     paths: ["tools/m27/aot/**", "tools/m27/rt-manifest.sh"]
   workflow_dispatch:
 
+env:
+  M27AOT_X86_FMA: "0"
+
 jobs:
   rt:
     runs-on: macos-latest
