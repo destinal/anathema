@@ -213,8 +213,10 @@ fn x8_dies_at(p: &Program, start: u64) -> Option<Vec<u64>> {
 struct Frame {
     r: [Option<i64>; 33],
     slots: BTreeMap<i64, i64>,
-    /// frame addresses handed to a callee or stored: calls may change the slots from there up
-    out: BTreeSet<i64>,
+    /// the lowest frame address handed to a callee or stored: calls may change the slots from there up. (Only the
+    /// lowest one is ever used; keeping them all made the analysis clone, compare and merge sets at every branch:
+    /// 645 s and 12 GB on an 821k-instruction app.)
+    out: Option<i64>,
 }
 
 impl Frame {
@@ -225,7 +227,12 @@ impl Frame {
             }
         }
         self.slots.retain(|k, v| o.slots.get(k) == Some(v));
-        self.out.extend(&o.out);
+        self.hand_out(o.out);
+    }
+    fn hand_out(&mut self, vs: impl IntoIterator<Item = i64>) {
+        for v in vs {
+            self.out = Some(self.out.map_or(v, |o| o.min(v)));
+        }
     }
 }
 
@@ -239,7 +246,7 @@ fn va_list_sites(p: &Program, u: &Unit) -> Vec<(u64, u8)> {
     }
     let mut at: HashMap<u64, Frame> = HashMap::new();
     for &e in &u.entries {
-        let mut f = Frame { r: [None; 33], slots: BTreeMap::new(), out: BTreeSet::new() };
+        let mut f = Frame { r: [None; 33], slots: BTreeMap::new(), out: None };
         f.r[SP as usize] = Some(0);
         at.insert(e, f);
     }
@@ -267,10 +274,10 @@ fn va_list_sites(p: &Program, u: &Unit) -> Vec<(u64, u8)> {
                         }
                     }
                     let args: Vec<i64> = f.r[..9].iter().flatten().copied().collect();
-                    f.out.extend(args);
+                    f.hand_out(args);
                     f.r[..19].fill(None);
                     f.r[30] = None;
-                    if let Some(&lo) = f.out.first() {
+                    if let Some(lo) = f.out {
                         f.slots.retain(|&s, _| s < lo); // the callee may have moved a va_list on
                     }
                 }
@@ -333,7 +340,8 @@ fn step(ins: &Insn, f: &mut Frame) {
         Insn::LogSh { sf: true, op: LogOp::Orr, inv: false, rd, rn: ZR, rm, amt: 0, .. } => set.push((rd, get(f, rm))),
         Insn::St { size: 3, rt, rn, addr: Addr::Imm { off, mode } } => {
             if let Some(s) = base(f, rn, off, mode) {
-                f.out.extend(get(f, rt));
+                let v = get(f, rt);
+                f.hand_out(v);
                 match get(f, rt) {
                     Some(v) => f.slots.insert(s, v),
                     None => f.slots.remove(&s),
@@ -344,7 +352,8 @@ fn step(ins: &Insn, f: &mut Frame) {
         Insn::Stp { sz: 3, rt, rt2, rn, off, mode } => {
             if let Some(s) = base(f, rn, off, mode) {
                 for (k, r) in [(0, rt), (8, rt2)] {
-                    f.out.extend(get(f, r));
+                    let v = get(f, r);
+                    f.hand_out(v);
                     match get(f, r) {
                         Some(v) => f.slots.insert(s + k, v),
                         None => f.slots.remove(&(s + k)),
