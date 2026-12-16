@@ -101,11 +101,23 @@
 - (void)removeAllDebugMarkers {}
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)o bytesPerRow:(NSUInteger)b
 {
-	if (d.textureType != MTLTextureTypeTextureBuffer) {
-		anaLog("linear 2D textures over buffers are not done (only texture buffers)");
+	if (d.textureType == MTLTextureTypeTextureBuffer)
+		return [[AnaBufferTexture alloc] initWithDevice:self.anaDevice buffer:self offset:o bytesPerRow:b descriptor:d];
+	const AnaFormat *f = anaFormat(d.pixelFormat);
+	if (d.textureType != MTLTextureType2D || !f || f->depth || f->stencil || d.mipmapLevelCount != 1 || !b || b % f->bytes ||
+	    o + b * (d.height - 1) + d.width * f->bytes > self.length) {
+		anaLog("linear texture over a buffer: unsupported layout (type %lu format %lu bpr %lu)", (unsigned long)d.textureType,
+		       (unsigned long)d.pixelFormat, (unsigned long)b);
 		return nil;
 	}
-	return [[AnaBufferTexture alloc] initWithDevice:self.anaDevice buffer:self offset:o bytesPerRow:b descriptor:d];
+	AnaTexture *t = [[AnaTexture alloc] initWithDevice:self.anaDevice descriptor:d surface:nullptr plane:0];
+	[t setLinearBuffer:self offset:o bytesPerRow:b];
+	return t;
+}
+- (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)o bytesPerRow:(NSUInteger)b
+                                   bytesPerImage:(NSUInteger)bpi
+{
+	return [self newTextureWithDescriptor:d offset:o bytesPerRow:b];
 }
 - (id<MTLBuffer>)newRemoteBufferViewForDevice:(id<MTLDevice>)d { return nil; }
 - (id<MTLBuffer>)remoteStorageBuffer { return nil; }

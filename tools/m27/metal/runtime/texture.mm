@@ -70,6 +70,8 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 	std::mutex _viewLock;
 	std::map<std::pair<uint32_t, uint32_t>, VkImageView> _attachViews; // (level, layer) -> single-subresource view
 	BOOL _framebufferOnly;
+	AnaBuffer *_linearBuf; // linear texture over a buffer
+	NSUInteger _linearOff, _linearBpr;
 }
 
 - (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLTextureDescriptor *)desc surface:(IOSurfaceRef)surf plane:(NSUInteger)plane
@@ -510,12 +512,33 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 }
 
 // ---- IOSurface contents (R4.11.3) ----
-- (BOOL)hasSurface { return _img->surface != nullptr; }
+- (BOOL)hasSurface { return _img->surface != nullptr || _linearBuf != nil; }
+- (void)setLinearBuffer:(AnaBuffer *)b offset:(NSUInteger)off bytesPerRow:(NSUInteger)bpr
+{
+	_linearBuf = b;
+	_linearOff = off;
+	_linearBpr = bpr;
+}
 
 // before a command buffer uses the texture: the surface's CPU contents into the image if they changed
-- (void)uploadSurfaceIn:(VkCommandBuffer)cb staging:(uint64_t (^)(const void *, size_t, VkBuffer *, uint64_t *))upload
+- (VkBufferImageCopy)linearCopy
+{
+	VkBufferImageCopy c{};
+	c.bufferOffset = _linearOff;
+	c.bufferRowLength = (uint32_t)(_linearBpr / _fmt->bytes * _fmt->blockW);
+	c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, (uint32_t)_baseLevel, (uint32_t)_baseLayer, 1};
+	c.imageExtent = {(uint32_t)_width, (uint32_t)_height, 1};
+	return c;
+}
+
+- (void)uploadSurfaceIn:(VkCommandBuffer)cb staging:(uint8_t *(^)(size_t, VkBuffer *, uint64_t *))upload
 {
 	AnaImage *im = _img.get();
+	if (_linearBuf) { // the buffer's bytes may have changed by CPU or GPU: copy them every time (GPU to GPU)
+		VkBufferImageCopy c = [self linearCopy];
+		self.anaDevice.vk->vkCmdCopyBufferToImage(cb, _linearBuf.mem->a.buf, im->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+		return;
+	}
 	if (!im->surface)
 		return;
 	std::lock_guard<std::mutex> g(im->surfaceLock);
@@ -532,14 +555,20 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 		im->lastSeed = seed;
 		return;
 	}
-	std::vector<uint8_t> tight(row * h);
-	for (uint32_t y = 0; y < h; y++)
-		memcpy(tight.data() + y * row, base + y * pitch, row);
-	IOSurfaceUnlock(im->surface, kIOSurfaceLockReadOnly, nullptr);
+	// straight from the surface into the command buffer's upload memory (one CPU copy)
 	VkBuffer vb;
 	uint64_t off;
-	if (!upload(tight.data(), tight.size(), &vb, &off))
+	uint8_t *dst = upload(row * h, &vb, &off);
+	if (!dst) {
+		IOSurfaceUnlock(im->surface, kIOSurfaceLockReadOnly, nullptr);
 		return;
+	}
+	if (pitch == row)
+		memcpy(dst, base, row * h);
+	else
+		for (uint32_t y = 0; y < h; y++)
+			memcpy(dst + y * row, base + y * pitch, row);
+	IOSurfaceUnlock(im->surface, kIOSurfaceLockReadOnly, nullptr);
 	AnaVk *vk = self.anaDevice.vk;
 	VkBufferImageCopy c{};
 	c.bufferOffset = off;
@@ -555,6 +584,11 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 {
 	std::shared_ptr<AnaImage> keep = _img;
 	AnaImage *im = keep.get();
+	if (_linearBuf) { // back into the buffer's bytes, on the GPU
+		VkBufferImageCopy c = [self linearCopy];
+		self.anaDevice.vk->vkCmdCopyImageToBuffer(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, _linearBuf.mem->a.buf, 1, &c);
+		return nil;
+	}
 	if (!im->surface)
 		return nil;
 	AnaVk *vk = self.anaDevice.vk;

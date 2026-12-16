@@ -646,8 +646,9 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		fullBarrier(_vk, _prologue);
 	}
 	__unsafe_unretained AnaCommandBuffer *me = self;
-	[t uploadSurfaceIn:_prologue staging:^uint64_t(const void *p, size_t n, VkBuffer *vb, uint64_t *off) {
-		return [me upload:p length:n buffer:vb offset:off];
+	[t uploadSurfaceIn:_prologue staging:^uint8_t *(size_t n, VkBuffer *vb, uint64_t *off) {
+		uint64_t a = [me upload:nullptr length:n buffer:vb offset:off];
+		return a ? (uint8_t *)[me uploadPointerFor:a] : nullptr;
 	}];
 }
 
@@ -682,7 +683,8 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		_uploads.push_back(a);
 		at = 0;
 	}
-	memcpy((uint8_t *)_uploads.back().map + at, data, n);
+	if (data) // nullptr: reserved, the caller writes (uploadPointerFor:)
+		memcpy((uint8_t *)_uploads.back().map + at, data, n);
 	_uploadUsed = at + n;
 	if (vb) *vb = _uploads.back().buf;
 	if (off) *off = at;

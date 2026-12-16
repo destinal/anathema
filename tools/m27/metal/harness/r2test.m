@@ -911,6 +911,34 @@ static void textureCases(void)
 		result("tex-half", ok && rOK && wOK, @"read %04x %04x %04x %04x write %04x %04x %04x %04x", o[0], o[1], o[2], o[3], back[0], back[1], back[2],
 		       back[3]);
 	}
+	// linear textures over buffers: read one, write another, the buffers see the texels
+	{
+		id<MTLBuffer> rb = [dev newBufferWithLength:16 * 32 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> wb = [dev newBufferWithLength:16 * 32 options:MTLResourceStorageModeShared];
+		uint8_t *rp = rb.contents;
+		for (int i = 0; i < 16 * 32; i++) rp[i] = (uint8_t)(i * 3);
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+		td.usage = MTLTextureUsageShaderRead;
+		td.storageMode = MTLStorageModeShared;
+		id<MTLTexture> r = [rb newTextureWithDescriptor:td offset:0 bytesPerRow:128]; // pitch 128 > 64 bytes of texels
+		td.usage = MTLTextureUsageShaderWrite;
+		id<MTLTexture> w = [wb newTextureWithDescriptor:td offset:0 bytesPerRow:128];
+		id<MTLBuffer> out = [dev newBufferWithLength:16 * 16 * 16 options:MTLResourceStorageModeShared];
+		BOOL ok = r && w && runKernel(kernelNamed(@"k_read"), MTLSizeMake(16, 16, 1), @[r], @[], @[out]);
+		ok = ok && runKernel(kernelNamed(@"k_write"), MTLSizeMake(16, 16, 1), @[w], @[], @[]);
+		const float *o = out.contents;
+		const uint8_t *wp = wb.contents;
+		int bad = 0;
+		for (int y = 0; y < 16; y++)
+			for (int x = 0; x < 16; x++)
+				for (int c = 0; c < 4; c++) {
+					if (fabsf(o[(y * 16 + x) * 4 + c] - rp[y * 128 + x * 4 + c] / 255.0f) > 1e-6f) bad++;
+					uint8_t want = c == 0 ? x : c == 1 ? y : c == 2 ? 128 : 255;
+					uint8_t got = wp[y * 128 + x * 4 + c];
+					if (got != want && !(c == 2 && got == 127)) bad++;
+				}
+		result("tex-linear", ok && !bad, @"textures over buffers (pitch 128): %d of 2048 values wrong (textures %d %d)", bad, r != nil, w != nil);
+	}
 	// texture arrays as arguments, indexed per thread (T-AIR-54, non-uniform handles)
 	{
 		NSMutableArray *ts = [NSMutableArray array];

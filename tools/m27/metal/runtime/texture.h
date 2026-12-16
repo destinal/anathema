@@ -38,7 +38,11 @@ struct AnaImage {
 - (uint32_t)storageSlot;
 - (BOOL)hasSurface;
 - (void)setAnaFramebufferOnly:(BOOL)f;
-- (void)uploadSurfaceIn:(VkCommandBuffer)cb staging:(uint64_t (^)(const void *, size_t, VkBuffer *, uint64_t *))upload;
+// staging: reserves n bytes of the command buffer's upload memory, returns their CPU address (and buffer/offset)
+- (void)uploadSurfaceIn:(VkCommandBuffer)cb staging:(uint8_t *(^)(size_t, VkBuffer *, uint64_t *))upload;
+// a 2D texture over an MTLBuffer's bytes (newTextureWithDescriptor:offset:bytesPerRow:): an image of its own, filled
+// from the buffer before each command buffer that uses it and copied back after one that writes it (hasSurface)
+- (void)setLinearBuffer:(AnaBuffer *)b offset:(NSUInteger)off bytesPerRow:(NSUInteger)bpr;
 - (dispatch_block_t)readbackSurfaceIn:(VkCommandBuffer)cb;
 @end
 
