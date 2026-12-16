@@ -1246,6 +1246,12 @@ u64 aot_pacga(u64 a, u64 b) {
  * copy up to and including the first zero word (never past the arm stack, at most VAINT_MAXW words). */
 #define VAINT_MAXW 1024
 void aot_call_vaint(cpu_t *c, u64 target, u32 nfixed) {
+    /* a callee that was translated too (a library the app brings, translated beside it) is arm code: it reads the
+     * variadic part from the arm stack, where the caller left it */
+    if (aot_is_entry(target)) {
+        aot_call_generic(c, target);
+        return;
+    }
     u64 sp = c->sp;
     for (u32 i = nfixed; i < 8; i++)
         c->x[i] = M64(sp + 8 * (i - nfixed));
