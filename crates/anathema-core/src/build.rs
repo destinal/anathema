@@ -240,7 +240,7 @@ pub fn run(a: &Args) -> Result<()> {
     // AOT_REV: bumped when importcheck's output changes for the same inputs (2: re-signing keeps the identifier and
     // the entitlements; before, every weakened build lost them)
     const AOT_REV: u32 = 2;
-    let aot_params = format!("r{AOT_REV} {aot_mode} {} {:?} {} {} {:?}", ctx.aot_backend, root::CRANELIFT_ENV, fingerprint(&ctx.assets.join(executable("m27aot"))), fingerprint(&ctx.assets.join("rt")), aot_from);
+    let aot_params = format!("r{AOT_REV} {aot_mode} {} {:?} {:?} {} {} {:?}", ctx.aot_backend, root::CRANELIFT_ENV, root::AOT_ENV_REMOVED, fingerprint(&ctx.assets.join(executable("m27aot"))), fingerprint(&ctx.assets.join("rt")), aot_from);
     steps.run("aot", "Recompiling Apple's arm64 programs for this PC", &aot_params, || root::aot(&ctx, &aot_mode, aot_from.as_deref(), &aot_dir))?;
 
     let tree = ctx.out.join("tree");

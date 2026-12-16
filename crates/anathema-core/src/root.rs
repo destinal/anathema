@@ -248,11 +248,13 @@ pub(crate) fn flat(rel: &str) -> String {
 /// earlier backend (every unit as C through clang), kept to go back to.
 pub const BACKENDS: [&str; 2] = ["cranelift", "c"];
 
-/// beta1: Cranelift for program code; clang glue; vector registers in memory.
+/// Cranelift for program code, clang glue, m27aot's default vector mode.
 /// The glue (entry stubs, tables, bridges) goes through clang: a system whose glue Cranelift wrote itself (m27aot's
-/// default when no unit falls back to C) crashed launchd at boot (2026-12-16). Vector registers are written to cpu_t
-/// at once (M27AOT_CL_VMEM, m27aot 199b1bfa or later), not kept in registers.
-pub const CRANELIFT_ENV: [(&str, &str); 2] = [("M27AOT_CL_CGLUE", "1"), ("M27AOT_CL_VMEM", "1")];
+/// default when no unit falls back to C) crashed launchd at boot (2026-12-16).
+pub const CRANELIFT_ENV: [(&str, &str); 1] = [("M27AOT_CL_CGLUE", "1")];
+/// Never passed on from the caller's environment: with M27AOT_CL_VMEM (vector registers written to cpu_t at once) the
+/// Dock ran but was never drawn (2026-12-16), and m27aot refuses it.
+pub const AOT_ENV_REMOVED: [&str; 1] = ["M27AOT_CL_VMEM"];
 
 /// The m27aot in the assets has `backend` (`m27aot --backends`); a build without the cranelift feature would only
 /// fail at its first program.
@@ -429,6 +431,9 @@ fn one_from(tool: &Path, rt: &Path, clang: Option<&Path>, backend: &str, rel: &s
     // the program's name goes into the build (its logs, its watch file): never a blob's number
     cmd.arg("--name").arg(rel.rsplit('/').next().unwrap_or(rel));
     cmd.arg("--backend").arg(backend);
+    for k in AOT_ENV_REMOVED {
+        cmd.env_remove(k);
+    }
     if backend == "cranelift" {
         cmd.envs(CRANELIFT_ENV);
     }
@@ -615,6 +620,28 @@ mod tests {
         fs::write(&tool, "#!/bin/sh\nexit 1\n").unwrap();
         let e = check_backend(&tool, "cranelift").unwrap_err();
         assert_eq!(e.downcast_ref::<crate::Fail>().unwrap().code, "assets");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cranelift_env_is_clang_glue_without_vmem() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("anathema-aotenv-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let (tool, env_out, src) = (d.join("m27aot"), d.join("env.txt"), d.join("prog"));
+        // records its arguments and environment for the translation and fails it (nothing to check after)
+        fs::write(&tool, format!("#!/bin/sh\ncase \" $* \" in *\" -o \"*) {{ echo \"$*\"; env; }} > '{}'; exit 1;; esac\n", env_out.display())).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&src, b"x").unwrap();
+        // an inherited M27AOT_CL_VMEM must not reach m27aot
+        std::env::set_var("M27AOT_CL_VMEM", "1");
+        assert!(one(&tool, &d, "cranelift", "usr/bin/prog", &src, &d, 1).is_err());
+        std::env::remove_var("M27AOT_CL_VMEM");
+        let got = fs::read_to_string(&env_out).unwrap();
+        assert!(got.lines().next().unwrap().contains("--backend cranelift"));
+        assert!(got.lines().any(|l| l == "M27AOT_CL_CGLUE=1"));
+        assert!(!got.contains("M27AOT_CL_VMEM"));
         let _ = fs::remove_dir_all(&d);
     }
 }
