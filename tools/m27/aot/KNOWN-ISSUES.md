@@ -45,6 +45,25 @@ requests and the hub.
 
 C2 to C4 may turn out not to be m27aot's fault. Finder's freeze after login was not: the loader refused an entitlement.
 
+### Types that differ between arm64 and x86_64
+
+A public type whose width or layout differs between the two (the SDK's `TARGET_CPU_ARM64` / `__arm64__` conditionals, `#pragma pack` on x86 only, `long double`) goes through a bridge unchanged unless the bridge converts it, and fails silently. From a read of the 27.3 SDK's headers and their struct layouts compiled for both (2026-12-16); none of these has been seen in a translated program yet unless it says so.
+
+| Id | What differs | Who calls it | State |
+|---|---|---|---|
+| E1 | `SSLCipherSuite`: uint16_t on arm64, uint32_t on x86_64 (Security/CipherSuite.h). SSLGetEnabledCiphers/SSLGetSupportedCiphers write 4-byte entries into an array sized for 2-byte ones | KeyEcho (a damaged heap at TLS setup) | converting bridge (aot_ssl_cipher), with SSLSetEnabledCiphers and SSLGetNegotiatedCipher; by value it needs nothing |
+| E2 | libapr's `apr_finfo_t` holds an `ino_t`: x86_64's plain `apr_stat`, `apr_dir_open/read/rewind`, `apr_file_info_get(_locked)` use the 32-bit one, their `$INODE64` exports the arm64 layout | anything using /usr/lib/libapr-1 (httpd) | x86names: the six bind their `$INODE64` exports |
+| E3 | `long double`: an 8-byte double in d0 on arm64, an 80-bit x87 value in memory/st(0) on x86_64. libm's `*l` and `c*l` functions, `strtold`/`wcstold`(`_l`), `%Lf` in printf/scanf formats, `xdr_quadruple`, libc++'s `stold` and `to_string(long double)` (rt/aot_cxx.cpp defines them with x86 `long double`) | ports from Linux and C++ code more than Mac-native code; `scanf("%Lf")`, `modfl`, `istream >> long double` store 16 bytes into 8 | open: convert in the bridges (a signature pass keeping `long double`), `%L` in the format conversion, fix the aot_cxx shims |
+| E4 | `MIDIPacketList`: arm64 aligns each `MIDIPacket` to 4 bytes, x86_64 packs them back to back (`MIDIPacketNext`) | MIDI apps on the packet-list API: every packet after the first misread when a length is not a multiple of 4 (3-byte note on/off) | open: repack at MIDIReadProc callbacks, MIDISend, MIDIReceived, MIDIPacketListAdd |
+| E5 | signal contexts: `mcontext` is 816 bytes of arm registers vs 712 of x86 ones; SA_SIGINFO handlers get the x86 one | crash reporters (register dumps), runtimes that read or rewrite pc/sp in a handler (Go: not checked) | open: a sigaction wrapper that builds an arm64 mcontext from cpu_t and writes it back |
+| E6 | thread-state flavors: 6 is ARM_THREAD_STATE64 on arm64, x86_EXCEPTION_STATE64 on x86_64; the kernel returns x86 registers either way | profilers, thread samplers, debuggers | open (with E5) |
+| E7 | GSS-API and MIT krb5/CCAPI structs under `#pragma pack(2)` on x86_64 only: `gss_OID_desc` 16 vs 12 bytes, OID sets, channel bindings, iov arrays; about 45 krb5 structs | Kerberos clients (OpenSSH GSSAPI, curl Negotiate) with OIDs they build themselves | open: marshal at the gss_*/krb5_* calls if Kerberos sites matter |
+| E8 | `fenv.h`: different `FE_*` bit values and rounding modes, `fenv_t` contents | `fesetround` other than nearest silently fails, exception flags read wrong | open: remap and keep cpu_t's FPCR/FPSR in step with MXCSR |
+| E9 | `setjmp`/`longjmp` (a different question: not a width): an x86 `setjmp` saves x86 registers, not the arm state in cpu_t | libpng/libjpeg error paths, Lua, Tcl, Ruby | open: not handled anywhere; not tried at run time |
+| E10 | smaller ones: libffi's `FFI_DEFAULT_ABI` (1 vs 2) and closure sizes (only code calling /usr/lib/libffi directly); `task_power_info_v2` (104 vs 96 bytes) and `TASK_BASIC_INFO_64` = 18 on arm64; IOKit `IOByteCount` 8 vs 4 bytes in deprecated pointer APIs; `BOOL` is 1 byte on both but not normalized to 0/1 from x86 code; TEC plug-in structs; arm64-only Hypervisor/VZMac calls that bind to x86 functions of the same name | rare | notes only |
+
+Same on both (checked): `CGFloat`, `NSInteger`, `CFIndex`, `Boolean`, `wchar_t`, `pthread_*_t`, `os_unfair_lock`, `ucontext_t` itself, `unw_context_t`, `MIDIPacket`, `struct stat`/`dirent`/`statfs` (x86names maps them to `$INODE64`), `va_list` (converted).
+
 ### Can't be solved by translating
 
 | Id | What |
