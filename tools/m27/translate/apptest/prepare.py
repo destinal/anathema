@@ -203,9 +203,16 @@ def main(lab, token, keep):
     info, exe = main_exe(orig)
     machos = inventory(orig)
     m = next((m for m in machos if m["path"] == exe), None)
+    if not m:
+        # the bundle's executable is a launcher script (Gearboy: run.sh execs Contents/MacOS/gearboy): the app is the
+        # Mach-O beside it, which is what runs and what crash lines name
+        cand = [x for x in machos if x["role"] == "macos" and x["type"] == "execute"]
+        if len(cand) == 1:
+            meta["launcher"], exe, m = exe, cand[0]["path"], cand[0]
     meta.update(app=os.path.basename(orig), exe=exe, bundle_id=info.get("CFBundleIdentifier"),
                 app_version=info.get("CFBundleShortVersionString"), min_os=info.get("LSMinimumSystemVersion"),
                 ui_element=bool(info.get("LSUIElement")), machos=machos)
+    meta["exe"] = exe
     if not m:
         meta["kind"] = "no-macho"
     elif "x86_64" not in m["archs"]:
