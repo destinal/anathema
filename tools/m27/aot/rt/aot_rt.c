@@ -1141,7 +1141,8 @@ void aot_icall(cpu_t *c, u64 target) {
 }
 
 /* aot_icall for a call site that set x8 to a stack buffer just before (see Lifter::sret_indirect).
- * Arm callees of this image read x8 themselves. An x86 C/C++ callee returning a struct in memory
+ * Arm callees, of this image or of another translated one (KeePassXC: QtGui calling a QtWidgets virtual that returns a
+ * QStringList), read x8 themselves. An x86 C/C++ callee returning a struct in memory
  * takes the buffer as a hidden first argument instead, so shift x0..x6 up and put x8 in x0. Swift
  * callees keep the indirect result in rax (x8 -> rax in the bridge), so they are left alone. A callee
  * with a known C signature is marshalled by it instead (aot_call_csig does its own x8 handling). */
@@ -1164,7 +1165,8 @@ void aot_icall_sret(cpu_t *c, u64 target) {
         aot_call_csig(c, target, cc);
         return;
     }
-    if (!sw) {
+    /* a function of another translated image is arm code too: it reads x8 itself, through aot_enter (rax) */
+    if (!sw && !aot_is_entry(target)) {
         for (int k = 7; k > 0; k--) c->x[k] = c->x[k - 1];
         c->x[0] = c->x[8];
     }

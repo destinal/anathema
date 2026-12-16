@@ -1135,6 +1135,11 @@ void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2) {
 /* Typed C call with a static encoding (from the generated tables). */
 typedef struct csig_cache { const char *enc; asig *sig; } csig_cache;
 void aot_call_csig(cpu_t *c, u64 target, csig_cache *cc) {
+    /* the signature describes the x86_64 convention; a callee that was translated too takes the arm registers as they are */
+    if (aot_is_entry(target)) {
+        aot_call_generic(c, target);
+        return;
+    }
     asig *s = __atomic_load_n(&cc->sig, __ATOMIC_ACQUIRE);
     if (!s) {
         s = calloc(1, sizeof *s);
