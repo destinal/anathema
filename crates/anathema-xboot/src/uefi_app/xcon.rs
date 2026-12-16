@@ -1,6 +1,7 @@
 // The UEFI half of the remote console (see src/console/ for the protocol and commands): the channels (the screen,
-// COM1, USB serial adapters through EFI_USB_IO_PROTOCOL), guarded hardware access and the stops where the loader
-// waits for the operator. Everything is off unless \anathema\xconsole exists.
+// COM1, USB serial adapters through EFI_USB_IO_PROTOCOL), guarded hardware access and the safe points where the loader
+// stops for an operator. The console listens all the time (unless \anathema\xconsole says `off`), never waits and
+// never stops a boot unless the wake sequence arrives; USB adapters get nothing at all until they woke the loader.
 
 use super::{acpi_find, acpi_rsdp, acpi_xsdt_tables, com1, LpcHw};
 use alloc::boxed::Box;
@@ -12,6 +13,7 @@ use anathema_xboot::console::config::Config;
 use anathema_xboot::console::human::{self, Key, LineEdit};
 use anathema_xboot::console::proto::{self, Fed, Framer, Reply, Request};
 use anathema_xboot::console::usbser::{self, Ident, Kind};
+use anathema_xboot::console::wake::{self, Matcher};
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
@@ -30,7 +32,8 @@ unsafe impl<T> Sync for Racy<T> {}
 static CON: Racy<Option<Box<Con>>> = Racy(UnsafeCell::new(None));
 static ON: AtomicBool = AtomicBool::new(false);
 static FAIL_SCREEN: AtomicBool = AtomicBool::new(false);
-static HAS_COM1: AtomicBool = AtomicBool::new(false);
+/// COM1 woke the loader: the firmware's terminal is gone from it, so the console sends it the whole log.
+static COM1_LOG: AtomicBool = AtomicBool::new(false);
 /// Text printed while a stop holds the console state; it is logged when the stop gives it back.
 static STASH: Racy<Vec<u8>> = Racy(UnsafeCell::new(Vec::new()));
 
@@ -50,7 +53,7 @@ fn put(c: Box<Con>) {
     }
 }
 
-/// The console is configured (the flag file exists).
+/// The console listens (no `off` in \anathema\xconsole).
 pub fn enabled() -> bool {
     ON.load(SeqCst)
 }
@@ -60,9 +63,9 @@ pub fn screen_failed() -> bool {
     FAIL_SCREEN.load(SeqCst)
 }
 
-/// COM1 is one of the console's channels (so the screen fallback must not write it a second time).
-pub fn has_com1() -> bool {
-    HAS_COM1.load(SeqCst)
+/// The console sends COM1 the whole log (COM1 woke it), so the loader's own COM1 lines would come twice.
+pub fn com1_has_log() -> bool {
+    COM1_LOG.load(SeqCst)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,9 +76,9 @@ enum Mode {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Flow {
-    /// No operator: boot without stopping again.
+    /// Nobody woke the loader (or the session ended with `boot`): no more stops.
     Detached,
-    /// The operator said `cont`: stop again at the next stop.
+    /// The operator said `cont`: stop again at the next safe point.
     Next,
     /// The operator said `boot`: no more stops.
     Boot,
@@ -84,6 +87,7 @@ pub enum Flow {
 struct Con {
     cfg: Config,
     chans: Vec<Chan>,
+    /// The channel that woke the loader, waiting for the next safe point or in a session.
     active: Option<usize>,
     mode: Mode,
     flow: Flow,
@@ -92,8 +96,12 @@ struct Con {
     line: LineEdit,
     tsc_hz: u64,
     last_scan: u64,
+    last_usb_poll: u64,
     allocs: Vec<(u64, u64, usize)>, // (handed out, page base, pages)
     usb_seen: Vec<Handle>,
+    /// The firmware runs a terminal on COM1: what arrives there mostly comes in as key presses.
+    fw_com1_term: bool,
+    audit_flushed: usize,
 }
 
 // ---------------------------------------------------------------- channels
@@ -125,6 +133,9 @@ struct Chan {
     errors: u32,
     prev_ff: bool,
     baud: u32,
+    /// Our client woke the loader on this channel: it may now be written to (USB adapters never before).
+    awake: bool,
+    matcher: Matcher,
 }
 
 fn rdtsc() -> u64 {
@@ -173,7 +184,20 @@ fn usb_control(io: &mut UsbIo, c: &usbser::Ctl) -> bool {
 
 impl Chan {
     fn new(id: u64, name: String, port: Port, baud: u32) -> Chan {
-        Chan { id, name, port, usage: 3, framer: Framer::new(), rx: VecDeque::new(), dead: false, errors: 0, prev_ff: false, baud }
+        Chan {
+            id,
+            name,
+            port,
+            usage: 3,
+            framer: Framer::new(),
+            rx: VecDeque::new(),
+            dead: false,
+            errors: 0,
+            prev_ff: false,
+            baud,
+            awake: false,
+            matcher: Matcher::default(),
+        }
     }
 
     /// Whatever arrived, into `rx`. Never waits longer than a few milliseconds.
@@ -337,7 +361,7 @@ fn screen_write(s: &str) {
     }
 }
 
-/// Text the loader printed: into the log and out to every serial channel that takes the log.
+/// Text the loader printed: into the log, out to the channels a client woke, and a look at the input.
 pub fn log(s: &str) {
     if !enabled() {
         return;
@@ -348,57 +372,89 @@ pub fn log(s: &str) {
     };
     c.xb.push_log(s.as_bytes());
     for ch in c.chans.iter_mut() {
-        if ch.usage & 1 != 0 && !matches!(ch.port, Port::Screen) {
+        if ch.awake && ch.usage & 1 != 0 && !matches!(ch.port, Port::Screen) {
             ch.send_text(s);
         }
     }
+    listen(c, false);
+}
+
+/// One look at every channel for the wake sequence, without waiting. USB adapters at most every 20 ms (a quiet
+/// adapter costs a short bulk-in timeout). `com1_raised`: COM1 is read with the firmware's timers held off, so its
+/// terminal does not take the bytes first.
+fn listen(c: &mut Con, com1_raised: bool) {
+    if c.active.is_some() {
+        return;
+    }
+    let now = rdtsc();
+    let usb_due = now - c.last_usb_poll > c.tsc_hz / 50;
+    if usb_due {
+        c.last_usb_poll = now;
+        if c.cfg.usb && now - c.last_scan > c.tsc_hz {
+            let mut notes = Vec::new();
+            scan_usb(c, &mut notes);
+            for n in notes {
+                c.xb.push_log(n.as_bytes());
+                c.xb.push_log(b"\n");
+                screen_write(&n);
+                screen_write("\n");
+            }
+        }
+    }
+    let com1 = c.chans.iter().position(|ch| matches!(ch.port, Port::Com1));
+    for i in 0..c.chans.len() {
+        let ch = &mut c.chans[i];
+        if ch.dead || ch.usage & 2 == 0 {
+            continue;
+        }
+        match ch.port {
+            Port::Usb(_) if !usb_due => continue,
+            Port::Com1 if com1_raised => {
+                let _tpl = unsafe { boot::raise_tpl(boot::Tpl::NOTIFY) };
+                let t0 = rdtsc();
+                while rdtsc() - t0 < c.tsc_hz / 200 {
+                    ch.poll();
+                }
+            }
+            _ => ch.poll(),
+        }
+        let bytes: Vec<u8> = c.chans[i].rx.drain(..).collect();
+        // key presses from the firmware's COM1 terminal belong to COM1's matcher
+        let target = if matches!(c.chans[i].port, Port::Screen) && c.fw_com1_term { com1.unwrap_or(i) } else { i };
+        if c.chans[target].matcher.feed_all(&bytes) {
+            woken(c, target);
+            return;
+        }
+    }
+}
+
+/// The wake sequence arrived on channel `i`: answer at once (the client stops repeating it) and stop at the next
+/// safe point.
+fn woken(c: &mut Con, i: usize) {
+    c.active = Some(i);
+    c.mode = Mode::Proxy;
+    let ch = &mut c.chans[i];
+    if let Port::Usb(u) = &ch.port {
+        let (h, kind) = (u.handle, u.kind);
+        if let Some(mut io) = usb_open(h) {
+            for r in usbser::wake_requests(&kind) {
+                let _ = usb_control(&mut io, &r);
+            }
+        }
+    }
+    ch.awake = true;
+    ch.framer.reset();
+    if matches!(ch.port, Port::Screen) {
+        screen_write("\nxboot: awake, stopping at the next safe point\n");
+    } else {
+        ch.send(&wake::ack());
+    }
+    let line = alloc::format!("xconsole: woken on {}, stopping at the next safe point\n", ch.name);
+    c.xb.push_log(line.as_bytes());
+    screen_write(&line);
 }
 
 // ---------------------------------------------------------------- set-up
-
-/// USB host controllers the firmware has not started (fast boot) are connected, so adapters on them enumerate.
-fn connect_usb_controllers() -> usize {
-    use uefi::proto::device_path::DevicePath;
-    let Ok(handles) = boot::locate_handle_buffer(boot::SearchType::ByProtocol(&DevicePath::GUID)) else { return 0 };
-    let Some((ecam, first, last)) = acpi_find(b"MCFG").and_then(anathema_xboot::xhci::mcfg_segment0) else { return 0 };
-    let mut n = 0;
-    for &h in handles.iter() {
-        let params = boot::OpenProtocolParams { handle: h, agent: boot::image_handle(), controller: None };
-        let Ok(dp) = (unsafe { boot::open_protocol::<DevicePath>(params, boot::OpenProtocolAttributes::GetProtocol) }) else {
-            continue;
-        };
-        // PciRoot(0)/Pci(d,f)/Pci(d,f)...: follow the bridges' secondary bus numbers
-        let mut bus = first as u64;
-        let mut bdf = None;
-        let mut only_pci = true;
-        for node in dp.node_iter() {
-            let (t, s) = (node.device_type().0, node.sub_type().0);
-            let data = node.data();
-            if t == 2 && s == 1 {
-                continue; // ACPI (the root)
-            }
-            if t == 1 && s == 1 && data.len() >= 2 {
-                if let Some((b, d, f)) = bdf {
-                    let cfg = ecam + ((b as u64 - first as u64) << 20 | (d as u64) << 15 | (f as u64) << 12);
-                    bus = unsafe { core::ptr::read_volatile((cfg + 0x18) as *const u32) } as u64 >> 8 & 0xff;
-                }
-                bdf = Some((bus as u8, data[1], data[0]));
-                continue;
-            }
-            only_pci = false;
-        }
-        let Some((b, d, f)) = bdf.filter(|_| only_pci) else { continue };
-        if b < first || b > last || d >= 32 || f >= 8 {
-            continue;
-        }
-        let cfg = ecam + ((b as u64 - first as u64) << 20 | (d as u64) << 15 | (f as u64) << 12);
-        let class = unsafe { core::ptr::read_volatile((cfg + 8) as *const u32) } >> 16;
-        if class == 0x0c03 && boot::connect_controller(h, &[], None, true).is_ok() {
-            n += 1;
-        }
-    }
-    n
-}
 
 /// The firmware's own terminal on COM1 reads the port too and would take the console's input: take it away.
 fn release_firmware_com1() -> usize {
@@ -432,35 +488,47 @@ fn com1_present() -> bool {
     })
 }
 
-fn acpi_lists_pnp0501() -> bool {
-    // EISAID("PNP0501") as an AML DWordConst
-    super::aml_tables().is_some_and(|t| t.iter().any(|a| a.windows(5).any(|w| w == [0x0c, 0x41, 0xd0, 0x05, 0x01])))
+/// A firmware terminal sits on COM1 (a SerialIo handle for ACPI PNP0501 UID 0).
+fn firmware_com1_terminal() -> bool {
+    use uefi::proto::console::serial::Serial;
+    use uefi::proto::device_path::DevicePath;
+    let Ok(handles) = boot::locate_handle_buffer(boot::SearchType::ByProtocol(&Serial::GUID)) else { return false };
+    handles.iter().any(|&h| {
+        let params = boot::OpenProtocolParams { handle: h, agent: boot::image_handle(), controller: None };
+        let Ok(dp) = (unsafe { boot::open_protocol::<DevicePath>(params, boot::OpenProtocolAttributes::GetProtocol) }) else {
+            return false;
+        };
+        dp.node_iter().any(|node| {
+            let d = node.data();
+            node.device_type().0 == 2 && node.sub_type().0 == 1 && d.len() >= 8 && d[..8] == [0xd0, 0x41, 0x01, 0x05, 0, 0, 0, 0]
+        })
+    })
 }
 
-/// Reads \anathema\xconsole and brings up the channels. Without the file nothing at all happens.
+/// Brings up the listening channels (\anathema\xconsole may say `off`, or change them). Nothing is written to any
+/// channel here: COM1 keeps getting just what the loader always sent it, USB adapters are only read.
 pub fn init(fs: &mut FileSystem, prev_log: &[u8], prev_watchdog_fired: bool) -> bool {
-    let Ok(text) = fs.read(cstr16!("\\anathema\\xconsole")) else { return false };
-    let cfg = Config::parse(&text);
+    let (cfg, from_file) = match fs.read(cstr16!("\\anathema\\xconsole")) {
+        Ok(t) => (Config::parse(&t), true),
+        Err(_) => (Config::default(), false),
+    };
+    if cfg.off {
+        return false;
+    }
     FAIL_SCREEN.store(cfg.fail_screen, SeqCst);
     let t0 = rdtsc();
-    boot::stall(core::time::Duration::from_micros(20_000));
-    let tsc_hz = (rdtsc() - t0) * 50;
+    boot::stall(core::time::Duration::from_micros(10_000));
+    let tsc_hz = (rdtsc() - t0) * 100;
     let mut notes: Vec<String> = cfg.notes.clone();
     let mut chans = alloc::vec![Chan::new(2, String::from("screen"), Port::Screen, 0)];
-    if cfg.com1 {
-        let released = release_firmware_com1();
-        if com1_present() {
+    let mut fw_com1_term = false;
+    if cfg.com1 && com1_present() {
+        // the loader set COM1 to 115200 8N1 at its start; another rate only when the file asks for it
+        if cfg.baud != 115_200 {
             com1_set_baud(cfg.baud);
-            chans.push(Chan::new(0, String::from("com1 (16550 at 0x3f8)"), Port::Com1, cfg.baud));
-            HAS_COM1.store(true, SeqCst);
-            notes.push(alloc::format!(
-                "xconsole: com1 found{}{}",
-                if acpi_lists_pnp0501() { ", ACPI lists PNP0501" } else { "" },
-                if released > 0 { ", taken from the firmware's terminal" } else { "" }
-            ));
-        } else {
-            notes.push(String::from("xconsole: no 16550 at 0x3f8"));
         }
+        fw_com1_term = firmware_com1_terminal();
+        chans.push(Chan::new(0, String::from("com1"), Port::Com1, cfg.baud));
     }
     let mut xb = XbState::new(cfg.describe());
     xb.prev_log = prev_log.to_vec();
@@ -476,29 +544,32 @@ pub fn init(fs: &mut FileSystem, prev_log: &[u8], prev_watchdog_fired: bool) -> 
         cfg,
         chans,
         active: None,
-        mode: Mode::Human,
+        mode: Mode::Proxy,
         flow: Flow::Detached,
         xb,
         line: LineEdit::default(),
         tsc_hz,
         last_scan: 0,
+        last_usb_poll: 0,
         allocs: Vec::new(),
         usb_seen: Vec::new(),
+        fw_com1_term,
+        audit_flushed: 0,
     });
     unsafe { *CON.0.get() = Some(c) };
     ON.store(true, SeqCst);
     let c = con().unwrap();
     if c.cfg.usb {
-        let n = connect_usb_controllers();
-        if n > 0 {
-            notes.push(alloc::format!("xconsole: connected {} usb controller(s)", n));
-        }
         scan_usb(c, &mut notes);
     }
-    notes.push(alloc::format!("xconsole: on ({}), guard {}", c.cfg.describe(), if guard_ok() { "on" } else { "NOT available" }));
-    for ch in &c.chans {
-        notes.push(alloc::format!("xconsole: channel {}", ch.describe().trim_end()));
-    }
+    let names: Vec<&str> = c.chans.iter().map(|ch| ch.name.as_str()).collect();
+    let line = alloc::format!(
+        "xconsole: listening on {}{}{}",
+        names.join(", "),
+        if from_file { alloc::format!(" ({})", c.cfg.describe()) } else { String::new() },
+        if guard_ok() { "" } else { "; fault guard NOT available" }
+    );
+    notes.push(line);
     for n in notes {
         super::con_write(&n);
         super::con_write("\n");
@@ -550,13 +621,13 @@ fn scan_usb(c: &mut Con, notes: &mut Vec<String>) {
             notes.push(alloc::format!("xconsole: {}: more than 8 adapters, skipped", name));
             continue;
         };
-        if !usbser::init_requests(&kind, c.cfg.baud).iter().all(|r| usb_control(&mut io, r)) {
+        if !usbser::listen_requests(&kind, c.cfg.baud).iter().all(|r| usb_control(&mut io, r)) {
             notes.push(alloc::format!("xconsole: {}: set-up requests failed, skipped", name));
             continue;
         }
         drop(io);
         let ch = Chan::new(id, name, Port::Usb(UsbPort { handle: h, kind, ep_in, ep_out, mps }), c.cfg.baud);
-        notes.push(alloc::format!("xconsole: channel {}", ch.describe().trim_end()));
+        notes.push(alloc::format!("xconsole: listening on {}", ch.name));
         c.chans.push(ch);
     }
 }
@@ -1007,24 +1078,19 @@ impl Machine for Hw<'_> {
 
 const MEM_MAX: u64 = 256 << 20;
 
-/// What a session does with one byte of the console channel. Returns Some when the session ends.
-fn session(c: &mut Con, fs: &mut FileSystem, first: Option<Vec<u8>>) -> Flow {
+/// Commands from the channel that woke the loader until it says `cont` or `boot`.
+fn session(c: &mut Con, fs: &mut FileSystem) -> Flow {
     let Some(ai) = c.active else { return Flow::Detached };
-    let mut pending: VecDeque<u8> = first.map(VecDeque::from).unwrap_or_default();
+    begin(c, ai);
+    let mut pending: VecDeque<u8> = VecDeque::new();
     let mut last_rx = rdtsc();
     loop {
         if c.chans[ai].dead {
-            // the operator's adapter went away: wait for a wake on any channel again
+            // the operator's adapter went away: the loader stays stopped until a client wakes it again
             c.active = None;
-            match wait_wake(c, None) {
-                Some((i, bytes)) => {
-                    return {
-                        c.active = Some(i);
-                        session(c, fs, Some(bytes))
-                    };
-                }
-                None => return Flow::Boot,
-            }
+            flush_audit(c, fs);
+            wait(c, None);
+            return session(c, fs);
         }
         if pending.is_empty() {
             c.chans[ai].poll();
@@ -1114,7 +1180,7 @@ fn send_log_line(c: &mut Con, s: &str) {
     screen_write(&line);
     c.xb.push_log(line.as_bytes());
     for ch in c.chans.iter_mut() {
-        if ch.usage & 1 != 0 && !matches!(ch.port, Port::Screen) {
+        if ch.awake && ch.usage & 1 != 0 && !matches!(ch.port, Port::Screen) {
             ch.send_text(&line);
         }
     }
@@ -1226,6 +1292,12 @@ fn packet(c: &mut Con, fs: &mut FileSystem, ai: usize, req: &Request) -> After {
                 if hw.copy_out(addr, &data) { proto::ST_OK } else { proto::ST_XFRERR }
             };
             c.chans[ai].send(&Reply::mem(req.kind, st, sum).encode());
+            let how = match st {
+                proto::ST_OK => "done",
+                proto::ST_INVAL => "denied (write=0)",
+                _ => "failed",
+            };
+            c.disp.audit.push(alloc::format!("xconsole write: memwrite {} bytes at {:#x}: {}", size, addr, how));
             After::Stay
         }
         _ => {
@@ -1242,6 +1314,7 @@ fn act(c: &mut Con, fs: &mut FileSystem, ai: usize, a: After) -> Option<Flow> {
         After::Continue => Some(Flow::Next),
         After::Boot => Some(Flow::Boot),
         After::Reboot => {
+            flush_audit(c, fs);
             c.chans[ai].send_text("xconsole: restarting\n");
             boot::stall(core::time::Duration::from_micros(100_000));
             uefi::runtime::reset(uefi::runtime::ResetType::COLD, uefi::Status::SUCCESS, None);
@@ -1263,6 +1336,7 @@ fn act(c: &mut Con, fs: &mut FileSystem, ai: usize, a: After) -> Option<Flow> {
                 c.chans[ai].send_text("xconsole: image not readable\n");
                 return None;
             }
+            flush_audit(c, fs);
             let msg = start_image(&data);
             send_log_line(c, &msg);
             None
@@ -1311,116 +1385,121 @@ fn start_image(data: &[u8]) -> String {
     alloc::format!("xconsole: the uploaded image returned: {:?}", r.map_err(|e| e.status()))
 }
 
-/// Polls every channel until one gets the wake key (Enter) or a protocol packet. `secs` None: no time limit.
-fn wait_wake(c: &mut Con, secs: Option<u32>) -> Option<(usize, Vec<u8>)> {
+/// Listens until a client wakes the loader or `secs` pass (None: no limit). COM1 is read with the firmware's
+/// timers held off in short slices, so a firmware terminal on it does not take the wake sequence first.
+fn wait(c: &mut Con, secs: Option<u32>) {
     let t0 = rdtsc();
-    let mut last_tick = 0;
-    loop {
+    while c.active.is_none() {
         if let Some(s) = secs {
-            let el = (rdtsc() - t0) / c.tsc_hz.max(1);
-            if el >= s as u64 {
-                return None;
-            }
-            if el != last_tick {
-                last_tick = el;
+            if rdtsc() - t0 >= s as u64 * c.tsc_hz {
+                return;
             }
         }
-        if c.cfg.usb && rdtsc() - c.last_scan > c.tsc_hz / 2 {
-            let mut notes = Vec::new();
-            scan_usb(c, &mut notes);
-            for n in notes {
-                send_log_line(c, &n);
-            }
-        }
-        for i in 0..c.chans.len() {
-            if c.chans[i].dead || c.chans[i].usage & 2 == 0 {
-                continue;
-            }
-            c.chans[i].poll();
-            while let Some(b) = c.chans[i].rx.pop_front() {
-                match c.chans[i].framer.feed(b) {
-                    Fed::Started => {
-                        // hand the magic back so the session's framer sees the whole packet
-                        let mut first = alloc::vec![0xff, 0x55, 0xaa, b];
-                        c.chans[i].framer.reset();
-                        first.extend(c.chans[i].rx.drain(..));
-                        c.mode = Mode::Proxy;
-                        return Some((i, first));
-                    }
-                    _ if b == b'\r' || b == b'\n' => {
-                        c.chans[i].framer.reset();
-                        c.mode = Mode::Human;
-                        c.chans[i].rx.clear();
-                        return Some((i, Vec::new()));
-                    }
-                    _ => {}
-                }
-            }
-        }
+        listen(c, true);
     }
 }
 
-fn banner(c: &mut Con, ai: usize) {
-    let s = alloc::format!(
-        "\nanathema-xboot console on {} at the {} stop (write {}). help lists the commands; cont goes on, boot boots.\n",
+/// The start of a session on channel `ai`: COM1 is taken from the firmware's terminal (so input reaches only the
+/// console), and the client learns where the loader stopped.
+fn begin(c: &mut Con, ai: usize) {
+    if matches!(c.chans[ai].port, Port::Com1) && !COM1_LOG.load(SeqCst) {
+        release_firmware_com1();
+        COM1_LOG.store(true, SeqCst);
+    }
+    c.chans[ai].awake = true;
+    let stage = c.xb.stage as u32;
+    let text = alloc::format!(
+        "\nxboot console on {} at the {} stop (writes {}). Enter for typed commands (help lists them); cont goes on, boot boots.\n",
         c.chans[ai].name,
         c.xb.stage_name(),
-        if c.disp.write_ok { "allowed" } else { "not allowed" }
+        if c.disp.write_ok { "allowed, each noted in boot.log" } else { "refused: write=0" }
     );
-    c.chans[ai].send_text(&s);
-    c.chans[ai].send_text(human::PROMPT);
+    let ch = &mut c.chans[ai];
+    if matches!(ch.port, Port::Screen) {
+        c.mode = Mode::Human;
+        screen_write(&text);
+        screen_write(human::PROMPT);
+        return;
+    }
+    ch.send_text(&text);
+    // a client waiting with wait_boot sees the loader stop here
+    ch.send(&Reply::boot(proto::START_BOOT, stage, 0).encode());
+    if c.mode == Mode::Human {
+        ch.send_text(human::PROMPT);
+    }
 }
 
-/// A stop. `update` brings the shared state up to date first. Returns what the operator chose.
+/// Writes the session's audit lines that are not in boot.log yet (the loader's own boot.log later repeats them all).
+fn flush_audit(c: &mut Con, fs: &mut FileSystem) {
+    if c.audit_flushed >= c.disp.audit.len() {
+        return;
+    }
+    let mut blog = fs.read(cstr16!("\\anathema\\boot.log")).unwrap_or_default();
+    for l in &c.disp.audit[c.audit_flushed..] {
+        blog.extend_from_slice(l.as_bytes());
+        blog.push(b'\n');
+    }
+    let _ = fs.write(cstr16!("\\anathema\\boot.log"), &blog);
+    c.audit_flushed = c.disp.audit.len();
+}
+
+/// Every write a session made, one line each, for boot.log.
+pub fn audit_text() -> String {
+    let mut s = String::new();
+    if let Some(c) = con() {
+        for l in &c.disp.audit {
+            s.push_str(l);
+            s.push('\n');
+        }
+    }
+    s
+}
+
+/// A safe point. `update` brings the shared state up to date first. At the start the file's wait= applies; a session
+/// runs when a client woke the loader (now or earlier). Returns what the operator chose.
 pub fn stop(stage: Stage, fs: &mut FileSystem, update: impl FnOnce(&mut XbState)) -> Flow {
     let Some(mut c) = take() else { return Flow::Detached };
     c.xb.stage = stage;
     update(&mut c.xb);
-    let flow = match (stage, c.flow) {
-        (Stage::Start, _) => {
-            let secs = c.cfg.wait_s;
-            let note = alloc::format!(
-                "xconsole: waiting {} s for Enter or a proxy packet on: {}",
-                secs,
-                c.chans.iter().filter(|ch| !ch.dead).map(|ch| ch.name.as_str()).collect::<Vec<_>>().join(", ")
-            );
-            send_log_line(&mut c, &note);
-            match wait_wake(&mut c, Some(secs)) {
-                Some((i, first)) => {
-                    c.active = Some(i);
-                    let name = c.chans[i].name.clone();
-                    send_log_line(&mut c, &alloc::format!("xconsole: attached on {}", name));
-                    if c.mode == Mode::Human {
-                        banner(&mut c, i);
-                    }
-                    session(&mut c, fs, Some(first))
-                }
-                None => {
-                    send_log_line(&mut c, "xconsole: nobody attached, booting");
-                    Flow::Detached
-                }
-            }
-        }
-        (Stage::Ready, Flow::Next) => {
-            let i = c.active.unwrap_or(0);
-            if c.mode == Mode::Human {
-                banner(&mut c, i);
-            } else {
-                // a proxy client waiting with wait_boot sees the loader stop here
-                let r = Reply::boot(proto::START_BOOT, Stage::Ready as u32, 0).encode();
-                c.chans[i].send(&r);
-            }
-            session(&mut c, fs, None)
-        }
-        (_, f) => f,
-    };
-    c.flow = flow;
-    if matches!(flow, Flow::Next | Flow::Boot) {
+    if stage == Stage::Start && c.active.is_none() && c.cfg.wait_s != Some(0) {
+        let note = alloc::format!(
+            "xconsole: waiting {} for the wake sequence on: {}",
+            c.cfg.wait_s.map_or(String::from("until a client wakes the loader"), |s| alloc::format!("{} s", s)),
+            c.chans.iter().filter(|ch| !ch.dead).map(|ch| ch.name.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        send_log_line(&mut c, &note);
+        let secs = c.cfg.wait_s;
+        wait(&mut c, secs);
+    }
+    let flow = if c.active.is_some() { session(&mut c, fs) } else { c.flow };
+    if c.active.is_some() {
+        flush_audit(&mut c, fs);
         let s = if flow == Flow::Next { "xconsole: going on to the next stop" } else { "xconsole: booting" };
         send_log_line(&mut c, s);
+        // `boot`: the session is over (a new wake sequence makes a new one); `cont`: it goes on at the next stop
+        if flow != Flow::Next {
+            c.active = None;
+        }
     }
+    c.flow = flow;
     put(c);
     flow
+}
+
+/// The loader's pause before boot services end, listening the whole time. Returns early when a client woke it.
+pub fn idle(us: u64) {
+    let Some(c) = con() else {
+        boot::stall(core::time::Duration::from_micros(us));
+        return;
+    };
+    let t0 = rdtsc();
+    let end = us * (c.tsc_hz / 1_000_000).max(1);
+    while rdtsc() - t0 < end {
+        if c.active.is_some() {
+            return;
+        }
+        listen(c, true);
+    }
 }
 
 /// Reads the shared state without a stop.
@@ -1428,16 +1507,21 @@ pub fn with_state<R>(f: impl FnOnce(&mut XbState) -> R) -> Option<R> {
     con().map(|c| f(&mut c.xb))
 }
 
-/// The last words before boot services end: after this only COM1 works (the loader's own lines).
+/// The last words before boot services end: after this only COM1 works (the loader's own lines, as always).
 pub fn finish() {
     if !enabled() {
         return;
     }
-    log("xconsole: boot services end now; the console closes\n");
+    if let Some(c) = con() {
+        if c.chans.iter().any(|ch| ch.awake) {
+            send_log_line(c, "xconsole: boot services end now; the console closes");
+        }
+    }
     ON.store(false, SeqCst);
+    COM1_LOG.store(false, SeqCst);
 }
 
 /// The operator asked to stop again before boot services end.
 pub fn stops_at_ready() -> bool {
-    con().is_some_and(|c| c.flow == Flow::Next)
+    con().is_some_and(|c| c.flow == Flow::Next && c.active.is_some())
 }

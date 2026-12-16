@@ -96,7 +96,7 @@ pub const X_VERSION: u64 = 1;
 pub const S_OK: i64 = 0;
 /// Unknown, or an m1n1 command this x86 loader does not have (ARM, Apple, hypervisor).
 pub const S_BADCMD: i64 = -1;
-/// A write without `write=1` in \anathema\xconsole.
+/// A write while \anathema\xconsole says `write=0`.
 pub const S_DENIED: i64 = -16;
 /// The access faulted (a #GP or #PF caught by the console), or the address is not mapped.
 pub const S_FAULT: i64 = -17;
@@ -111,7 +111,7 @@ pub fn status_name(s: i64) -> &'static str {
     match s {
         S_OK => "ok",
         S_BADCMD => "unsupported command",
-        S_DENIED => "denied (needs write=1 in \\anathema\\xconsole)",
+        S_DENIED => "denied (\\anathema\\xconsole has write=0)",
         S_FAULT => "fault (address not accessible)",
         S_INVAL => "invalid argument",
         S_FAILED => "firmware call failed",
@@ -432,6 +432,8 @@ pub struct Dispatcher {
     pub write_ok: bool,
     scratch: Vec<(u64, u64)>,
     pub result: Vec<u8>,
+    /// One line per write or change the host asked for (what, where, how much, and how it went), for boot.log.
+    pub audit: Vec<String>,
 }
 
 pub struct Outcome {
@@ -458,10 +460,10 @@ pub fn sig_u32(sig: &[u8; 4]) -> u64 {
 
 impl Dispatcher {
     pub fn new(write_ok: bool) -> Dispatcher {
-        Dispatcher { write_ok, scratch: Vec::new(), result: Vec::new() }
+        Dispatcher { write_ok, scratch: Vec::new(), result: Vec::new(), audit: Vec::new() }
     }
 
-    /// The host may write here: everything with write=1, else only its own scratch buffers.
+    /// The host may write here: everything unless the file says write=0, else only its own scratch buffers.
     pub fn may_write(&self, addr: u64, len: u64) -> bool {
         self.write_ok
             || self.scratch.iter().any(|&(a, n)| addr >= a && addr.checked_add(len).is_some_and(|e| e <= a + n))
@@ -501,6 +503,16 @@ impl Dispatcher {
     }
 
     pub fn run(&mut self, m: &mut dyn Machine, op: u64, a: [u64; 6]) -> Outcome {
+        let what = write_note(m, op, &a);
+        let o = self.exec(m, op, a);
+        if let Some(w) = what {
+            let how = if o.status == S_OK { String::from("done") } else { String::from(status_name(o.status)) };
+            self.audit.push(alloc::format!("xconsole write: {}: {}", w, how));
+        }
+        o
+    }
+
+    fn exec(&mut self, m: &mut dyn Machine, op: u64, a: [u64; 6]) -> Outcome {
         match op {
             P_NOP => ok(0),
             P_EXIT => Outcome { status: S_OK, retval: a[0], after: After::Boot },
@@ -884,6 +896,9 @@ impl Dispatcher {
             }
             P_X_WDT_SET => {
                 // (seconds, 0 = off) for the kernel-spliced timer of this boot
+                if !self.write_ok {
+                    return err(S_DENIED);
+                }
                 let secs = a[0];
                 if secs != 0 && !(10..=7200).contains(&secs) {
                     return err(S_INVAL);
@@ -900,6 +915,9 @@ impl Dispatcher {
             }
             P_X_REPORT_MODE => {
                 // (on) report mode for this boot; only before the loader prepared the kernel hooks
+                if !self.write_ok {
+                    return err(S_DENIED);
+                }
                 let xb = m.xb();
                 if xb.stage != Stage::Start {
                     return err(S_NOTYET);
@@ -981,6 +999,45 @@ impl Dispatcher {
         };
         r.map_or(err(S_FAULT), ok)
     }
+}
+
+/// What a write-class command changes, for the audit; None for reads.
+fn write_note(m: &mut dyn Machine, op: u64, a: &[u64; 6]) -> Option<String> {
+    let path = |m: &mut dyn Machine, p: u64, n: u64| {
+        if n > 4096 {
+            return String::from("?");
+        }
+        let mut v = alloc::vec![0u8; n as usize];
+        if m.copy_in(p, &mut v) { String::from_utf8_lossy(&v).into_owned() } else { String::from("?") }
+    };
+    Some(match op {
+        P_CALL => alloc::format!("call {:#x} ({:#x}, {:#x}, {:#x}, {:#x}, {:#x})", a[0], a[1], a[2], a[3], a[4], a[5]),
+        P_WRITE64..=P_WRITEREAD8 if (op - P_WRITE64) / 4 != 1 => {
+            let i = op - P_WRITE64;
+            let kind = ["write", "read", "set", "clear", "mask", "writeread"][(i / 4) as usize];
+            alloc::format!("{} {} bytes at {:#x} value {:#x}", kind, WIDTHS[(i % 4) as usize], a[0], a[1])
+        }
+        P_MEMCPY64..=P_MEMSET8 => {
+            let i = op - P_MEMCPY64;
+            if i < 4 { alloc::format!("memcpy {} bytes to {:#x} from {:#x}", a[2], a[0], a[1]) } else { alloc::format!("memset {} bytes at {:#x} to {:#x}", a[2], a[0], a[1]) }
+        }
+        P_GZDEC => alloc::format!("gzip output to {:#x} (at most {} bytes)", a[2], a[3]),
+        P_IODEV_READ => alloc::format!("iodev {} input into {:#x} (at most {} bytes)", a[0], a[1], a[2]),
+        P_X_OUT8..=P_X_OUT32 => alloc::format!("port {:#x} out {} bytes value {:#x}", a[0], [1, 2, 4][(op - P_X_OUT8) as usize], a[1]),
+        P_X_WRMSR => alloc::format!("msr {:#x} value {:#x}", a[0], a[1]),
+        P_X_PCI_WRITE => alloc::format!("pci {:x}:{:02x}.{} offset {:#x} {} bytes value {:#x}", a[0] >> 8 & 0xff, a[0] >> 3 & 0x1f, a[0] & 7, a[1], a[2], a[3]),
+        P_X_FILE_WRITE => alloc::format!("file {} ({} bytes)", path(m, a[0], a[1]), a[3]),
+        P_X_FILE_DELETE => alloc::format!("delete file {}", path(m, a[0], a[1])),
+        P_X_VAR_WRITE => alloc::format!("uefi variable {} ({} bytes)", path(m, a[1], a[2]), a[5]),
+        P_X_LOAD_IMAGE => alloc::format!("load and start an image of {} bytes from {:#x}", a[1], a[0]),
+        P_X_ARGS_SET => alloc::format!("command line for this boot: {}", path(m, a[0], a[1])),
+        P_X_PATCH_SET => alloc::format!("patch {} {} for this boot", if a[0] == u64::MAX { alloc::format!("at {:#x}", a[2]) } else { alloc::format!("{}", a[0]) }, if a[1] != 0 { "on" } else { "off" }),
+        P_X_WDT_SET => alloc::format!("kernel timer for this boot: {} s (0 = off)", a[0]),
+        P_X_REPORT_MODE => alloc::format!("report mode for this boot: {}", a[0] != 0),
+        P_X_TCO_SET => alloc::format!("tco watchdog: {}", if a[0] == 0 { String::from("off") } else { alloc::format!("{} s", a[1]) }),
+        P_SET_BAUD => alloc::format!("line speed {} baud", a[0]),
+        _ => return None,
+    })
 }
 
 /// (MSI vectors the function can request, MSI-X table size), 0 where it has no such capability.

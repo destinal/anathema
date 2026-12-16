@@ -3,6 +3,7 @@ use anathema_xboot::console::config::Config;
 use anathema_xboot::console::human::{self, hexdump, parse_bdf, parse_num, Key, LineEdit};
 use anathema_xboot::console::proto::*;
 use anathema_xboot::console::usbser::*;
+use anathema_xboot::console::wake::*;
 use std::collections::HashMap;
 
 // ---------- framing ----------
@@ -124,17 +125,109 @@ fn framer_every_split_point() {
 
 #[test]
 fn config_defaults_and_overrides() {
-    let c = Config::parse(b"");
-    assert_eq!((c.com1, c.usb, c.baud, c.wait_s, c.write), (true, true, 115200, 5, false));
-    let c = Config::parse(b"# test\nchannel=usb baud=9600\r\nwait=0\nWRITE=1\n");
-    assert_eq!((c.com1, c.usb, c.baud, c.wait_s, c.write), (false, true, 9600, 0, true));
+    // no file: listening, no wait, writes allowed
+    let c = Config::default();
+    assert_eq!((c.off, c.com1, c.usb, c.baud, c.wait_s, c.write), (false, true, true, 115200, Some(0), true));
+    assert_eq!(Config::parse(b""), c);
+    let c = Config::parse(b"# test\nchannel=usb baud=9600\r\nwait=20\nWRITE=0\n");
+    assert_eq!((c.com1, c.usb, c.baud, c.wait_s, c.write), (false, true, 9600, Some(20), false));
     assert!(c.notes.is_empty());
+    assert_eq!(Config::parse(b"wait=forever").wait_s, None);
+    assert!(Config::parse(b"off").off);
+    assert!(Config::parse(b"  OFF # no console\n").off);
+    assert!(Config::parse(b"console=0").off);
     let c = Config::parse(b"channel=com1,usb baud=12 wait=9999 frob=1 lonely");
-    assert_eq!((c.com1, c.usb, c.baud, c.wait_s), (true, true, 115200, 5));
+    assert_eq!((c.com1, c.usb, c.baud, c.wait_s), (true, true, 115200, Some(0)));
     assert_eq!(c.notes.len(), 4);
     let c = Config::parse(b"channel=com1");
     assert_eq!((c.com1, c.usb), (true, false));
-    assert_eq!(Config::parse(b"fail_screen=1").fail_screen, true);
+    assert!(Config::parse(b"fail_screen=1").fail_screen);
+    assert_eq!(Config::parse(b"wait=forever write=0").describe(), "channel=com1,usb baud=115200 wait=forever write=0");
+}
+
+// ---------- wake sequence ----------
+
+fn naive_hits(stream: &[u8]) -> usize {
+    stream.windows(WAKE.len()).filter(|w| *w == &WAKE[..]).count()
+}
+
+fn matcher_hits(stream: &[u8]) -> usize {
+    let mut m = Matcher::default();
+    stream.iter().filter(|&&b| m.feed(b)).count()
+}
+
+#[test]
+fn wake_sequence_found_in_any_surroundings() {
+    let mut s = b"~~xboot-wake~".to_vec();
+    s.extend_from_slice(WAKE);
+    s.extend_from_slice(b"~xboot");
+    s.extend_from_slice(WAKE);
+    s.extend_from_slice(WAKE);
+    assert_eq!(matcher_hits(&s), 3);
+    assert_eq!(naive_hits(&s), 3);
+    // split anywhere between two feeds
+    for cut in 0..WAKE.len() {
+        let mut m = Matcher::default();
+        assert!(!m.feed_all(&WAKE[..cut]));
+        assert!(m.feed_all(&WAKE[cut..]), "cut {}", cut);
+    }
+    // the answer carries a REQ_BOOT message a client can find
+    let a = ack();
+    let at = a.windows(4).position(|w| w == [0xff, 0x55, 0xaa, 0x04]).unwrap();
+    let r = Reply::decode(a[at..at + 36].try_into().unwrap()).unwrap();
+    assert_eq!(u32::from_le_bytes(r.body[4..8].try_into().unwrap()), CODE_WOKEN);
+}
+
+/// xorshift, so the noise tests are the same on every run
+fn noise(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+#[test]
+fn noise_and_other_devices_never_wake() {
+    // random line noise, 16 MiB
+    let n = noise(16 << 20, 0x9e3779b97f4a7c15);
+    assert_eq!(matcher_hits(&n), 0);
+    // random printable text (a floating line at the wrong baud often looks like this)
+    let t: Vec<u8> = noise(4 << 20, 7).iter().map(|b| 0x20 + b % 95).collect();
+    assert_eq!(matcher_hits(&t), 0);
+    // a Microsoft serial mouse moving: 3-byte packets with bit 6 set on the first
+    let mut mouse = Vec::new();
+    for (i, d) in noise(300_000, 3).chunks(2).enumerate() {
+        mouse.extend_from_slice(&[0x40 | (i as u8 & 0x3f), d[0] & 0x3f, d.get(1).copied().unwrap_or(0) & 0x3f]);
+    }
+    assert_eq!(matcher_hits(&mouse), 0);
+    // a 3D printer and an Arduino talking on their own
+    let printer = b"ok T:210.0 /210.0 B:60.0 /60.0 @:64 B@:0\necho:busy: processing\nok\nwait\n// action:pause\n";
+    let arduino = b"sensor=512 ~ temp=21.5C ~ xboot? wake? no\r\n";
+    let mut talk = Vec::new();
+    for _ in 0..20000 {
+        talk.extend_from_slice(printer);
+        talk.extend_from_slice(arduino);
+    }
+    assert_eq!(matcher_hits(&talk), 0);
+    // almost the sequence: every single-byte change of it, back to back
+    let mut near = Vec::new();
+    for i in 0..WAKE.len() {
+        let mut w = WAKE.to_vec();
+        w[i] ^= 0x01;
+        near.extend_from_slice(&w);
+    }
+    assert_eq!(matcher_hits(&near), 0);
+    // and the matcher agrees with a plain search on noise with the sequence planted
+    let mut planted = noise(100_000, 11);
+    planted.splice(5000..5000, WAKE.iter().copied());
+    planted.splice(70_000..70_000, WAKE.iter().copied());
+    assert_eq!(matcher_hits(&planted), naive_hits(&planted));
+    assert_eq!(matcher_hits(&planted), 2);
 }
 
 // ---------- usb serial ----------
@@ -186,24 +279,49 @@ fn identify_adapters_from_recorded_descriptors() {
 }
 
 #[test]
-fn init_sequences() {
-    let ftdi = init_requests(&Kind::Ftdi { h_clock: false, port: 0, multi: false }, 115200);
+fn listen_then_wake_sequences() {
+    // listening touches no modem line and sends nothing: a device at the other end notices nothing
+    // the requests that move DTR/RTS (or reset the chip) on each kind
+    let modem_of = |k: &Kind, c: &Ctl| match k {
+        Kind::Ftdi { .. } => matches!((c.request_type, c.request), (0x40, 0) | (0x40, 1)),
+        Kind::Cp210x { .. } => matches!((c.request_type, c.request), (0x41, 0x07) | (0x41, 0x13)),
+        Kind::Ch34x => matches!((c.request_type, c.request), (0x40, 0xa4)),
+        Kind::Pl2303 { .. } | Kind::CdcAcm { .. } => matches!((c.request_type, c.request), (0x21, 0x22)),
+    };
+    for k in [
+        Kind::Ftdi { h_clock: false, port: 0, multi: false },
+        Kind::Ftdi { h_clock: true, port: 1, multi: true },
+        Kind::Cp210x { iface: 0 },
+        Kind::Ch34x,
+        Kind::Pl2303 { hxn: false },
+        Kind::Pl2303 { hxn: true },
+        Kind::CdcAcm { comm: 0 },
+    ] {
+        let l = listen_requests(&k, 115200);
+        assert!(!l.is_empty());
+        assert!(!l.iter().any(|c| modem_of(&k, c)), "{:?} listens with a modem-line request", k);
+        let w = wake_requests(&k);
+        assert_eq!(w.len(), 1);
+        assert!(modem_of(&k, &w[0]));
+    }
+    let ftdi = listen_requests(&Kind::Ftdi { h_clock: false, port: 0, multi: false }, 115200);
     let t: Vec<(u8, u8, u16, u16)> = ftdi.iter().map(|c| (c.request_type, c.request, c.value, c.index)).collect();
-    assert_eq!(t, vec![(0x40, 0, 0, 0), (0x40, 2, 0, 0), (0x40, 4, 8, 0), (0x40, 3, 0x1a, 0), (0x40, 1, 0x0303, 0), (0x40, 9, 2, 0)]);
-    let cp = init_requests(&Kind::Cp210x { iface: 0 }, 115200);
+    assert_eq!(t, vec![(0x40, 2, 0, 0), (0x40, 4, 8, 0), (0x40, 3, 0x1a, 0), (0x40, 9, 2, 0)]);
+    assert_eq!(wake_requests(&Kind::Ftdi { h_clock: false, port: 0, multi: false })[0].value, 0x0303);
+    let cp = listen_requests(&Kind::Cp210x { iface: 0 }, 115200);
     assert_eq!(cp[0].request, 0x00);
     assert_eq!((cp[2].request_type, cp[2].request, &cp[2].data[..]), (0x41, 0x1e, &115200u32.to_le_bytes()[..]));
-    let acm = init_requests(&Kind::CdcAcm { comm: 2 }, 115200);
+    let acm = listen_requests(&Kind::CdcAcm { comm: 2 }, 115200);
     assert_eq!((acm[0].request_type, acm[0].request, acm[0].index), (0x21, 0x20, 2));
     assert_eq!(acm[0].data, vec![0x00, 0xc2, 0x01, 0x00, 0, 0, 8]);
-    assert_eq!((acm[1].request, acm[1].value), (0x22, 3));
-    let ch = init_requests(&Kind::Ch34x, 115200);
+    assert_eq!((wake_requests(&Kind::CdcAcm { comm: 2 })[0].index, wake_requests(&Kind::CdcAcm { comm: 2 })[0].value), (2, 3));
+    let ch = listen_requests(&Kind::Ch34x, 115200);
     assert_eq!(ch[0].data_in, 2);
     assert!(ch.iter().any(|c| c.request == 0x9a && c.value == 0x1312 && c.index == 0xcc83));
-    let pl = init_requests(&Kind::Pl2303 { hxn: false }, 115200);
-    assert_eq!(pl.len(), 13);
+    let pl = listen_requests(&Kind::Pl2303 { hxn: false }, 115200);
+    assert_eq!(pl.len(), 12);
     assert_eq!(pl[11].request, 0x20);
-    assert_eq!(init_requests(&Kind::Pl2303 { hxn: true }, 115200).len(), 2);
+    assert_eq!(listen_requests(&Kind::Pl2303 { hxn: true }, 115200).len(), 1);
 }
 
 #[test]
@@ -693,7 +811,7 @@ fn typed_commands() {
     let (out, _) = typed(&mut d, &mut m, "md 0x1ff0 0x40");
     assert!(out.contains("fault at or after 0x2000"), "{}", out);
     let (out, _) = typed(&mut d, &mut m, "mw32 0x1000 5");
-    assert!(out.contains("denied"));
+    assert!(out.contains("denied") && out.contains("write=0"));
     let (out, _) = typed(&mut d, &mut m, "mr16 0x1002");
     assert_eq!(out, "0x1002: 0x0302\n");
     let (out, _) = typed(&mut d, &mut m, "cpuid 1");
@@ -733,15 +851,15 @@ fn watchdog_commands() {
     let (out, _) = typed(&mut d, &mut m, "watchdog");
     assert!(out.contains("report mode: off") && out.contains("kernel timer: off") && out.contains("tco: off"), "{}", out);
     assert!(out.contains("did not fire") && out.contains("lpc 8086:2918"));
+    assert_eq!(run(&mut d, &mut m, P_X_WDT_SET, &[60]).0, S_DENIED, "write=0 refuses watchdog changes");
+    let mut d = Dispatcher::new(true);
     assert_eq!(run(&mut d, &mut m, P_X_WDT_SET, &[5]).0, S_INVAL);
     assert_eq!(run(&mut d, &mut m, P_X_WDT_SET, &[60]).0, S_OK);
     assert_eq!(run(&mut d, &mut m, P_X_REPORT_MODE, &[1]).0, S_OK);
     let xb = m.xb();
     assert_eq!((xb.wdt_secs, xb.wdt_dirty, xb.report_on()), (Some(60), true, Some(true)));
     assert!(xb.watchdog_text().contains("60 s, spliced in when the loader prepares"));
-    // the tco needs write=1; at start it is only remembered
-    assert_eq!(run(&mut d, &mut m, P_X_TCO_SET, &[1, 120]).0, S_DENIED);
-    let mut d = Dispatcher::new(true);
+    // at start the tco setting is only remembered
     assert_eq!(run(&mut d, &mut m, P_X_TCO_SET, &[1, 5]).0, S_OK);
     assert_eq!(m.xb().tco_set, Some(Some(60)), "clamped to the 60 s minimum");
     assert!(m.tco_hw.is_empty());
@@ -758,4 +876,29 @@ fn watchdog_commands() {
     m.xb().prev_watchdog_fired = true;
     assert_eq!(run(&mut d, &mut m, P_X_REPORT, &[]).0, S_OK);
     assert!(String::from_utf8_lossy(&d.result).starts_with("watchdog: the kernel timer (\\anathema\\xwatchdog) FIRED"));
+}
+
+#[test]
+fn every_write_is_audited() {
+    let mut m = Mock::new();
+    let mut d = Dispatcher::new(true);
+    run(&mut d, &mut m, P_WRITE64 + 1, &[0x1100, 0xabcd]);
+    run(&mut d, &mut m, P_READ64, &[0x1100]);
+    run(&mut d, &mut m, P_X_OUT8, &[0x80, 0x12]);
+    run(&mut d, &mut m, P_X_WRMSR, &[0x1b, 5]);
+    run(&mut d, &mut m, P_MEMSET64 + 3, &[0x1800, 0, 32]);
+    run(&mut d, &mut m, P_WRITE64, &[0x9000_0000, 1]);
+    let p = "\\anathema\\x";
+    run(&mut d, &mut m, P_X_FILE_WRITE, &[p.as_ptr() as u64, p.len() as u64, 0x1000, 3]);
+    assert_eq!(d.audit, vec![
+        "xconsole write: write 4 bytes at 0x1100 value 0xabcd: done",
+        "xconsole write: port 0x80 out 1 bytes value 0x12: done",
+        "xconsole write: msr 0x1b value 0x5: done",
+        "xconsole write: memset 32 bytes at 0x1800 to 0x0: done",
+        "xconsole write: write 8 bytes at 0x90000000 value 0x1: fault (address not accessible)",
+        "xconsole write: file \\anathema\\x (3 bytes): done",
+    ]);
+    let mut d = Dispatcher::new(false);
+    run(&mut d, &mut m, P_X_OUT8, &[0x80, 0x12]);
+    assert_eq!(d.audit, vec!["xconsole write: port 0x80 out 1 bytes value 0x12: denied (\\anathema\\xconsole has write=0)"]);
 }

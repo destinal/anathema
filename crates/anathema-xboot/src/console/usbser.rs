@@ -167,17 +167,17 @@ pub fn baud_requests(kind: &Kind, baud: u32) -> Vec<Ctl> {
     }
 }
 
-/// Everything from a freshly enumerated adapter to a usable 8N1 line with DTR and RTS on.
-pub fn init_requests(kind: &Kind, baud: u32) -> Vec<Ctl> {
+/// What makes a freshly enumerated adapter receive at `baud`, 8N1, without changing anything the device at the other
+/// end can notice: no modem lines (DTR resets an Arduino), no data. Until a client wakes the loader on it, an adapter
+/// is only listened to.
+pub fn listen_requests(kind: &Kind, baud: u32) -> Vec<Ctl> {
     let mut v = Vec::new();
     match *kind {
         Kind::Ftdi { port, .. } => {
             let p = port as u16;
-            v.push(out(VENDOR_DEV_OUT, 0, 0, p, &[])); // SIO_RESET
             v.push(out(VENDOR_DEV_OUT, 2, 0, p, &[])); // SET_FLOW_CTRL: none
             v.push(out(VENDOR_DEV_OUT, 4, 0x0008, p, &[])); // SET_DATA: 8 bits, no parity, 1 stop
             v.extend(baud_requests(kind, baud));
-            v.push(out(VENDOR_DEV_OUT, 1, 0x0303, p, &[])); // SET_MODEM_CTRL: DTR and RTS on
             v.push(out(VENDOR_DEV_OUT, 9, 2, p, &[])); // SET_LATENCY_TIMER: 2 ms, so input comes quickly
         }
         Kind::Cp210x { iface } => {
@@ -185,14 +185,12 @@ pub fn init_requests(kind: &Kind, baud: u32) -> Vec<Ctl> {
             v.push(out(VENDOR_IF_OUT, 0x00, 1, i, &[])); // IFC_ENABLE
             v.push(out(VENDOR_IF_OUT, 0x03, 0x0800, i, &[])); // SET_LINE_CTL: 8 bits, no parity, 1 stop
             v.extend(baud_requests(kind, baud));
-            v.push(out(VENDOR_IF_OUT, 0x07, 0x0303, i, &[])); // SET_MHS: DTR and RTS on
         }
         Kind::Ch34x => {
             v.push(inp(VENDOR_DEV_IN, 0x5f, 0, 0, 2)); // chip version
             v.push(out(VENDOR_DEV_OUT, 0xa1, 0, 0, &[])); // serial init
             v.extend(baud_requests(kind, baud));
             v.push(out(VENDOR_DEV_OUT, 0x9a, 0x2518, 0x00c3, &[])); // LCR: receiver and transmitter on, 8N1
-            v.push(out(VENDOR_DEV_OUT, 0xa4, !(0x20u16 | 0x40) & 0xff, 0, &[])); // modem control (active low): DTR, RTS
         }
         Kind::Pl2303 { hxn } => {
             if !hxn {
@@ -214,14 +212,22 @@ pub fn init_requests(kind: &Kind, baud: u32) -> Vec<Ctl> {
                 }
             }
             v.extend(baud_requests(kind, baud));
-            v.push(out(CLASS_IF_OUT, 0x22, 0x0003, 0, &[])); // SET_CONTROL_LINE_STATE: DTR and RTS
         }
-        Kind::CdcAcm { comm } => {
-            v.extend(baud_requests(kind, baud));
-            v.push(out(CLASS_IF_OUT, 0x22, 0x0003, comm as u16, &[]));
-        }
+        Kind::CdcAcm { .. } => v.extend(baud_requests(kind, baud)),
     }
     v
+}
+
+/// Once our client woke the loader on this adapter: DTR and RTS on, as a terminal program does.
+pub fn wake_requests(kind: &Kind) -> Vec<Ctl> {
+    match *kind {
+        Kind::Ftdi { port, .. } => alloc::vec![out(VENDOR_DEV_OUT, 1, 0x0303, port as u16, &[])], // SET_MODEM_CTRL
+        Kind::Cp210x { iface } => alloc::vec![out(VENDOR_IF_OUT, 0x07, 0x0303, iface as u16, &[])], // SET_MHS
+        // modem control, active low: DTR (bit 5) and RTS (bit 6)
+        Kind::Ch34x => alloc::vec![out(VENDOR_DEV_OUT, 0xa4, !(0x20u16 | 0x40) & 0xff, 0, &[])],
+        Kind::Pl2303 { .. } => alloc::vec![out(CLASS_IF_OUT, 0x22, 0x0003, 0, &[])], // SET_CONTROL_LINE_STATE
+        Kind::CdcAcm { comm } => alloc::vec![out(CLASS_IF_OUT, 0x22, 0x0003, comm as u16, &[])],
+    }
 }
 
 /// The received characters in one bulk-in transfer: FTDI chips start every max-packet chunk with two status bytes

@@ -8,3 +8,4 @@ pub mod gz;
 pub mod human;
 pub mod proto;
 pub mod usbser;
+pub mod wake;

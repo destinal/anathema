@@ -1,11 +1,14 @@
-//! `\anathema\xconsole`: its presence turns the console on, its content can change the defaults.
+//! `\anathema\xconsole`: optional. Without it the console listens on COM1 and the USB serial adapters while the
+//! loader works, never waits and never stops a boot unless the wake sequence arrives. The file only overrides:
 //!
 //! ```text
 //! # comments start with #; keys are case-insensitive, one per line or separated by spaces
+//! off                no listening at all (the loader behaves as it did before the console)
+//! wait=5             stop at the start and wait this many seconds for the wake sequence (0..600)
+//! wait=forever       stop at the start until a client wakes the loader
 //! channel=all        all (default), com1, usb, or a list: com1,usb
 //! baud=115200        line speed of COM1 and the USB serial adapters
-//! wait=5             seconds to wait at the start for the wake key or a protocol packet (0..600)
-//! write=1            allow memory/port/MSR/PCI writes, calls, file writes and loading an image (default 0)
+//! write=0            refuse writes (memory, ports, MSRs, PCI, calls, files, images, watchdogs) in a session
 //! fail_screen=1      test only: treat every write to the firmware's screen console as failed
 //! ```
 //! Unknown keys and bad values are reported and otherwise ignored.
@@ -15,10 +18,12 @@ use alloc::vec::Vec;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
+    pub off: bool,
     pub com1: bool,
     pub usb: bool,
     pub baud: u32,
-    pub wait_s: u32,
+    /// Seconds to wait at the start; None: until woken.
+    pub wait_s: Option<u32>,
     pub write: bool,
     pub fail_screen: bool,
     /// What could not be understood, for the log.
@@ -27,7 +32,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { com1: true, usb: true, baud: 115_200, wait_s: 5, write: false, fail_screen: false, notes: Vec::new() }
+        Config { off: false, com1: true, usb: true, baud: 115_200, wait_s: Some(0), write: true, fail_screen: false, notes: Vec::new() }
     }
 }
 
@@ -51,6 +56,10 @@ impl Config {
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or("");
             for tok in line.split_whitespace() {
+                if tok.eq_ignore_ascii_case("off") {
+                    c.off = true;
+                    continue;
+                }
                 let Some((k, v)) = tok.split_once('=') else {
                     c.notes.push(alloc::format!("xconsole: `{}` is not key=value, ignored", tok));
                     continue;
@@ -79,15 +88,22 @@ impl Config {
                         }
                         _ => false,
                     },
-                    "wait" => match v.trim_end_matches('s').parse::<u32>() {
-                        Ok(w) if w <= 600 => {
-                            c.wait_s = w;
+                    "wait" => match v.as_str() {
+                        "forever" | "always" => {
+                            c.wait_s = None;
                             true
                         }
-                        _ => false,
+                        _ => match v.trim_end_matches('s').parse::<u32>() {
+                            Ok(w) if w <= 600 => {
+                                c.wait_s = Some(w);
+                                true
+                            }
+                            _ => false,
+                        },
                     },
                     "write" => yes(&v).map(|w| c.write = w).is_some(),
                     "fail_screen" => yes(&v).map(|w| c.fail_screen = w).is_some(),
+                    "console" => yes(&v).map(|w| c.off = !w).is_some(),
                     _ => false,
                 };
                 if !ok {
@@ -99,17 +115,19 @@ impl Config {
     }
 
     pub fn describe(&self) -> String {
+        if self.off {
+            return String::from("off");
+        }
         let ch = match (self.com1, self.usb) {
             (true, true) => "com1,usb",
             (true, false) => "com1",
             _ => "usb",
         };
-        alloc::format!(
-            "channel={} baud={} wait={} write={}",
-            ch,
-            self.baud,
-            self.wait_s,
-            self.write as u8,
-        ) + if self.fail_screen { " fail_screen=1" } else { "" }
+        let wait = match self.wait_s {
+            None => String::from("forever"),
+            Some(n) => alloc::format!("{}", n),
+        };
+        alloc::format!("channel={} baud={} wait={} write={}", ch, self.baud, wait, self.write as u8)
+            + if self.fail_screen { " fail_screen=1" } else { "" }
     }
 }

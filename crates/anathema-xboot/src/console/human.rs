@@ -9,7 +9,7 @@ use core::fmt::Write;
 pub const PROMPT: &str = "xboot> ";
 
 pub const HELP: &str = "\
-numbers: 0x1f is hex, 31 decimal. Writes need write=1 in \\anathema\\xconsole.
+numbers: 0x1f is hex, 31 decimal. Every write is noted in boot.log (write=0 in \\anathema\\xconsole refuses them).
   state                      where the loader is, its command line, channels
   md ADDR [LEN]              hex dump of memory (default 0x100 bytes)
   mr8|mr16|mr32|mr64 ADDR    read one value       mw8|mw16|mw32|mw64 ADDR VAL   write one
@@ -29,7 +29,7 @@ numbers: 0x1f is hex, 31 decimal. Writes need write=1 in \\anathema\\xconsole.
   watchdog                   the kernel timer and the TCO watchdog, and whether the timer fired last run
   watchdog kernel SECS|off   the kernel-spliced timer for this boot (needs report mode)
   watchdog report on|off     report mode for this boot (at the start stop)
-  watchdog tco SECS|off      the Intel TCO watchdog for this boot (write=1)
+  watchdog tco SECS|off      the Intel TCO watchdog for this boot
   baud N                     change the line speed of this channel
   cont | boot | reboot       go on to the next stop / boot without stopping / restart
 ";

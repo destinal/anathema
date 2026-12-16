@@ -32,12 +32,9 @@ mod uefi_app {
             !st.boot_services.is_null() && !st.stdout.is_null()
         });
         let sent = !xcon::screen_failed() && usable && uefi::system::with_stdout(|o| core::fmt::Write::write_str(o, s).is_ok());
-        // with \anathema\xconsole the text also goes to the console's log and serial channels (COM1 among them)
+        // the console keeps a log of it, sends it to the channels a client woke, and looks for the wake sequence
         if xcon::enabled() {
             xcon::log(s);
-            if xcon::has_com1() {
-                return;
-            }
         }
         if !sent {
             com1(s);
@@ -969,6 +966,10 @@ mod uefi_app {
     }
 
     fn com1(s: &str) {
+        // a client woke the loader on COM1: the console sends it the whole log, these lines are in it
+        if xcon::com1_has_log() {
+            return;
+        }
         for b in s.bytes() {
             if b == b'\n' {
                 com1_byte(b'\r');
@@ -2208,12 +2209,27 @@ mod uefi_app {
             "anathema-xboot boot log\nprevious boot trail: {}\nprevious kernel log: {} bytes\ncommand line: {}\n{}\n{}\npatches left out: {}\nkernel entry {:#x}\nstops (pa, J/R/P/A): {:x?} stage L{}\n{}leaving boot services next\n",
             prev_trail, prev_log.len(), args, fb_note, alloc::format!("{}\nkext collection: {}\n{}", dp_note, kc_name, igpu_note), skip_text.trim(), kern.entry_pa, stops, stop_stage, hw
         );
+        let blog = blog + &xcon::audit_text();
         let _ = fs.write(cstr16!("\\anathema\\boot.log"), blog.as_bytes());
         // the next (stable) boot overwrites boot.log; this copy keeps what the test boot did
         if test_boot {
             let _ = fs.write(cstr16!("\\anathema\\boot-try.log"), blog.as_bytes());
         }
         checkpoint!("USB handoff stage complete; leaving boot services next");
+        drop(early);
+        println!("leaving boot services (pausing 4 s)");
+        if !args.split_whitespace().any(|arg| arg == "-v") {
+            if let Ok(mask) = fs.read(cstr16!("\\anathema\\xlogo.raw")) {
+                if show_boot_graphic(&mask) {
+                    // Suppress only drawing markers. Keep the kernel's Video
+                    // description and serial diagnostics intact.
+                    unsafe { FB_BASE = 0; }
+                    com1("anathema-xboot: custom boot graphic displayed\n");
+                }
+            }
+        }
+        // the console listens through the pause; a client that woke the loader gets the ready stop right after it
+        xcon::idle(4_000_000);
         if console {
             let uuid = boot_uuid_arg(&args).map(String::from);
             let (ba_addr, blog_copy) = (ba.as_ptr() as u64, blog.clone());
@@ -2249,24 +2265,14 @@ mod uefi_app {
                 xcon::with_state(|xb| xb.tco_done = Some(alloc::format!("{} after the ready stop", if armed { "armed" } else { "arming refused" })));
             }
             print!("{}", notes);
-            let mut b2 = blog.clone().into_bytes();
+            // boot.log again: the loader's lines, what the ready stop changed, and every write of every session
+            let base = blog.strip_suffix(xcon::audit_text().as_str()).map(String::from).unwrap_or_else(|| blog.clone());
+            let mut b2 = base.into_bytes();
             b2.extend_from_slice(notes.as_bytes());
+            b2.extend_from_slice(xcon::audit_text().as_bytes());
             let _ = fs.write(cstr16!("\\anathema\\boot.log"), &b2);
         }
         xcon::finish();
-        drop(early);
-        println!("leaving boot services (pausing 4 s)");
-        if !args.split_whitespace().any(|arg| arg == "-v") {
-            if let Ok(mask) = fs.read(cstr16!("\\anathema\\xlogo.raw")) {
-                if show_boot_graphic(&mask) {
-                    // Suppress only drawing markers. Keep the kernel's Video
-                    // description and serial diagnostics intact.
-                    unsafe { FB_BASE = 0; }
-                    com1("anathema-xboot: custom boot graphic displayed\n");
-                }
-            }
-        }
-        boot::stall(core::time::Duration::from_micros(4_000_000));
         com1("anathema-xboot: exiting boot services\n");
 
         // nothing may allocate after exit_boot_services
