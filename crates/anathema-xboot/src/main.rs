@@ -2245,7 +2245,7 @@ mod uefi_app {
         }
         // the console listens through the pause; a client that woke the loader gets the ready stop right after it
         xcon::idle(4_000_000);
-        if console {
+        if console && (xcon::stops_at_ready() || xcon::is_woken()) {
             let uuid = boot_uuid_arg(&args).map(String::from);
             let (ba_addr, blog_copy) = (ba.as_ptr() as u64, blog.clone());
             let _ = xcon::stop(Stage::Ready, &mut fs, |xb| {
@@ -2253,7 +2253,7 @@ mod uefi_app {
                 xb.boot_args_addr = ba_addr;
                 xb.boot_log = Some(blog_copy);
             });
-            // what the operator changed at the ready stop
+            // what the operator changed at the ready stop (nothing to do when nobody stopped the loader there)
             let mut notes = String::new();
             if let Some(new) = xcon::with_state(|xb| if xb.args_dirty { xb.args_dirty = false; xb.args.clone() } else { None }).flatten() {
                 args = new;

@@ -1483,9 +1483,9 @@ pub fn audit_text() -> String {
 }
 
 /// A safe point. `update` brings the shared state up to date first. At the start the file's wait= applies; a session
-/// runs when a client woke the loader (now or earlier). Returns what the operator chose.
-pub fn stop(stage: Stage, fs: &mut FileSystem, update: impl FnOnce(&mut XbState)) -> Flow {
-    let Some(mut c) = take() else { return Flow::Detached };
+/// runs when a client woke the loader (now or earlier). Returns what the operator chose, None when no session ran.
+pub fn stop(stage: Stage, fs: &mut FileSystem, update: impl FnOnce(&mut XbState)) -> Option<Flow> {
+    let Some(mut c) = take() else { return None };
     c.xb.stage = stage;
     update(&mut c.xb);
     if stage == Stage::Start && c.active.is_none() && c.cfg.wait_s != Some(0) {
@@ -1498,8 +1498,9 @@ pub fn stop(stage: Stage, fs: &mut FileSystem, update: impl FnOnce(&mut XbState)
         let secs = c.cfg.wait_s;
         wait(&mut c, secs);
     }
-    let flow = if c.active.is_some() { session(&mut c, fs) } else { c.flow };
-    if c.active.is_some() {
+    let ran = c.active.is_some();
+    let flow = if ran { session(&mut c, fs) } else { c.flow };
+    if ran {
         flush_audit(&mut c, fs);
         let s = if flow == Flow::Next { "xconsole: going on to the next stop" } else { "xconsole: booting" };
         send_log_line(&mut c, s);
@@ -1510,7 +1511,7 @@ pub fn stop(stage: Stage, fs: &mut FileSystem, update: impl FnOnce(&mut XbState)
     }
     c.flow = flow;
     put(c);
-    flow
+    ran.then_some(flow)
 }
 
 /// The loader's pause before boot services end, listening the whole time. Returns early when a client woke it.
@@ -1551,4 +1552,9 @@ pub fn finish() {
 /// The operator asked to stop again before boot services end.
 pub fn stops_at_ready() -> bool {
     con().is_some_and(|c| c.flow == Flow::Next && c.active.is_some())
+}
+
+/// A client woke the loader and waits for the next safe point.
+pub fn is_woken() -> bool {
+    con().is_some_and(|c| c.active.is_some())
 }
