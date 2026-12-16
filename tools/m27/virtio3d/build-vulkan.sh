@@ -244,7 +244,7 @@ done
 clang $T -fuse-ld=lld -O2 -I"$B/hdr/include" -I"$B/vktest" "$here/vktest/vktest.c" -L"$B/stage$PREFIX/lib" -lvulkan \
 	-Wl,-rpath,$PREFIX/lib -o "$B/vktest/vktest"
 mkdir -p "$B/vktri"
-for s in tri.vert tri.frag; do
+for s in tri.vert tri.frag cube.vert cube.frag; do
 	glslc -O --target-env=vulkan1.1 -mfmt=num "$here/vktri/$s" -o "$B/vktri/$(echo $s | tr . _).inc"
 done
 clang $T -fuse-ld=lld -O2 -fobjc-arc -I"$B/hdr/include" -I"$B/vktri" "$here/vktri/vktri.m" -L"$B/stage$PREFIX/lib" -lvulkan \

@@ -3,7 +3,10 @@
 // driver: a correct picture, frame rates, resizing (the swapchain is made again when the size changes), a minimized
 // window, several windows at once. MIT.
 //   vktri [--windows N] [--seconds S] [--size WxH] [--present fifo|immediate] [--mvk] [--still]
-//         [--resize] [--minimize]
+//         [--resize] [--minimize] [--cube]
+//   --cube: a turning cube (lit faces, a checker pattern, a depth buffer) instead of the triangle; every window's
+//   title shows its frame rate and the device
+//   --seconds 0: run until the windows are closed (or the process is stopped)
 //   --still: the triangle does not turn (for a screenshot); --resize: window 1 is resized at 2 s and 4 s;
 //   --minimize: window 1 is minimized at 3 s and brought back at 5 s.
 // Prints each window's frame rate every second and a summary at the end.
@@ -26,13 +29,22 @@ static const uint32_t vert_spv[] = {
 static const uint32_t frag_spv[] = {
 #include "tri_frag.inc"
 };
+static const uint32_t cube_vert_spv[] = {
+#include "cube_vert.inc"
+};
+static const uint32_t cube_frag_spv[] = {
+#include "cube_frag.inc"
+};
 
 #define CK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { fprintf(stderr, "vktri: %s = %d (line %d)\n", #x, r_, __LINE__); exit(1); } } while (0)
 #define MAXW 4
 #define MAXI 8
 #define INFLIGHT 2
 
-static int nwin = 1, seconds = 10, W = 640, H = 480, still = 0, use_mvk = 0, do_resize = 0, do_minimize = 0;
+static int nwin = 1, seconds = 10, W = 640, H = 480, still = 0, use_mvk = 0, do_resize = 0, do_minimize = 0, cube = 0;
+static char device_name[256];
+static int title_every = 2;     // VKTRI_TITLE_EVERY=N: the title's frame rate every N seconds (0: never)
+#define DEPTH_FORMAT VK_FORMAT_D32_SFLOAT
 static VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
 static atomic_int quit;
 
@@ -66,6 +78,9 @@ struct win {
 	VkImage img[MAXI];
 	VkImageView view_[MAXI];
 	VkFramebuffer fb[MAXI];
+	VkImage depth[MAXI];
+	VkDeviceMemory depth_mem[MAXI];
+	VkImageView depth_view[MAXI];
 	VkSemaphore done[MAXI];
 	VkCommandBuffer cb[INFLIGHT];
 	VkFence fence[INFLIGHT];
@@ -91,6 +106,9 @@ static void destroy_chain_parts(struct win *w)
 {
 	for (uint32_t i = 0; i < w->nimg; i++) {
 		vkDestroyFramebuffer(dev, w->fb[i], NULL);
+		vkDestroyImageView(dev, w->depth_view[i], NULL);
+		vkDestroyImage(dev, w->depth[i], NULL);
+		vkFreeMemory(dev, w->depth_mem[i], NULL);
 		vkDestroyImageView(dev, w->view_[i], NULL);
 		vkDestroySemaphore(dev, w->done[i], NULL);
 	}
@@ -129,9 +147,32 @@ static bool make_chain(struct win *w)
 			.format = w->format, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
 		};
 		CK(vkCreateImageView(dev, &vi, NULL, &w->view_[i]));
+		// a depth buffer per image (only the cube tests depth; the triangle's render pass has it too)
+		VkImageCreateInfo di = {
+			.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = DEPTH_FORMAT,
+			.extent = {e.width, e.height, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+			.tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+		};
+		CK(vkCreateImage(dev, &di, NULL, &w->depth[i]));
+		VkMemoryRequirements mr;
+		vkGetImageMemoryRequirements(dev, w->depth[i], &mr);
+		VkPhysicalDeviceMemoryProperties mp;
+		vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+		uint32_t mt = 0;
+		for (uint32_t m = 0; m < mp.memoryTypeCount; m++)
+			if ((mr.memoryTypeBits & (1u << m)) && (mp.memoryTypes[m].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { mt = m; break; }
+		VkMemoryAllocateInfo ma = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mt};
+		CK(vkAllocateMemory(dev, &ma, NULL, &w->depth_mem[i]));
+		CK(vkBindImageMemory(dev, w->depth[i], w->depth_mem[i], 0));
+		VkImageViewCreateInfo dv = {
+			.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = w->depth[i], .viewType = VK_IMAGE_VIEW_TYPE_2D,
+			.format = DEPTH_FORMAT, .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1},
+		};
+		CK(vkCreateImageView(dev, &dv, NULL, &w->depth_view[i]));
+		VkImageView att[2] = {w->view_[i], w->depth_view[i]};
 		VkFramebufferCreateInfo fi = {
-			.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = 1,
-			.pAttachments = &w->view_[i], .width = e.width, .height = e.height, .layers = 1,
+			.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = 2,
+			.pAttachments = att, .width = e.width, .height = e.height, .layers = 1,
 		};
 		CK(vkCreateFramebuffer(dev, &fi, NULL, &w->fb[i]));
 		VkSemaphoreCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
@@ -164,6 +205,7 @@ static void init_vulkan(void)
 	if (!n) { fprintf(stderr, "vktri: no Vulkan device\n"); exit(1); }
 	VkPhysicalDeviceProperties props;
 	vkGetPhysicalDeviceProperties(pd, &props);
+	snprintf(device_name, sizeof device_name, "%s", props.deviceName);
 	printf("vktri: device %s, %s surfaces\n", props.deviceName, use_mvk ? "VK_MVK_macos_surface" : "VK_EXT_metal_surface");
 
 	for (int i = 0; i < nwin; i++) {
@@ -209,28 +251,43 @@ static void init_vulkan(void)
 		.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
 		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
 	};
+	VkAttachmentDescription ads[2] = {ad, {
+		.format = DEPTH_FORMAT, .samples = VK_SAMPLE_COUNT_1_BIT, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+		.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+		.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+		.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+	}};
 	VkAttachmentReference ar = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-	VkSubpassDescription sd = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &ar};
+	VkAttachmentReference dr = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+	VkSubpassDescription sd = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &ar,
+	                           .pDepthStencilAttachment = &dr};
 	VkSubpassDependency dep = {
 		.srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
-		.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-		.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+		.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+		.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+		.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
 	};
-	VkRenderPassCreateInfo rc = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ad,
+	VkRenderPassCreateInfo rc = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 2, .pAttachments = ads,
 	                             .subpassCount = 1, .pSubpasses = &sd, .dependencyCount = 1, .pDependencies = &dep};
 	CK(vkCreateRenderPass(dev, &rc, NULL, &rp));
 
-	VkPushConstantRange pr = {VK_SHADER_STAGE_VERTEX_BIT, 0, 8};
+	VkPushConstantRange pr = {VK_SHADER_STAGE_VERTEX_BIT, 0, 128};
 	VkPipelineLayoutCreateInfo lc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
 	CK(vkCreatePipelineLayout(dev, &lc, NULL, &pl));
 	VkPipelineShaderStageCreateInfo st[2] = {
-		{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = shader(vert_spv, sizeof vert_spv), .pName = "main"},
-		{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = shader(frag_spv, sizeof frag_spv), .pName = "main"},
+		{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
+		 .module = cube ? shader(cube_vert_spv, sizeof cube_vert_spv) : shader(vert_spv, sizeof vert_spv), .pName = "main"},
+		{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+		 .module = cube ? shader(cube_frag_spv, sizeof cube_frag_spv) : shader(frag_spv, sizeof frag_spv), .pName = "main"},
 	};
 	VkPipelineVertexInputStateCreateInfo vin = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
 	VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
 	VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
 	VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1};
+	VkPipelineDepthStencilStateCreateInfo dss = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = (VkBool32)cube,
+		.depthWriteEnable = (VkBool32)cube, .depthCompareOp = VK_COMPARE_OP_LESS,
+	};
 	VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
 	VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 0xf};
 	VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &cba};
@@ -239,7 +296,7 @@ static void init_vulkan(void)
 	VkGraphicsPipelineCreateInfo gp = {
 		.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2, .pStages = st, .pVertexInputState = &vin,
 		.pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms,
-		.pColorBlendState = &cb, .pDynamicState = &dy, .layout = pl, .renderPass = rp,
+		.pColorBlendState = &cb, .pDynamicState = &dy, .layout = pl, .renderPass = rp, .pDepthStencilState = &dss,
 	};
 	CK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gp, NULL, &pipe_));
 
@@ -261,6 +318,32 @@ static void init_vulkan(void)
 	}
 }
 
+// column-major 4x4 matrices for GLSL: model = rotations about y and x; mvp = perspective * translate(0,0,-2.6) * model
+// (Vulkan's clip space: y down, depth 0..1)
+static void mul(const float *a, const float *b, float *o)
+{
+	for (int c = 0; c < 4; c++)
+		for (int r = 0; r < 4; r++) {
+			float s = 0;
+			for (int k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+			o[c * 4 + r] = s;
+		}
+}
+
+static void cube_matrices(double t, float aspect, float *mvp, float *model)
+{
+	float ay = (float)(t * 0.9), ax = (float)(t * 0.55);
+	float ry[16] = {cosf(ay), 0, -sinf(ay), 0, 0, 1, 0, 0, sinf(ay), 0, cosf(ay), 0, 0, 0, 0, 1};
+	float rx[16] = {1, 0, 0, 0, 0, cosf(ax), sinf(ax), 0, 0, -sinf(ax), cosf(ax), 0, 0, 0, 0, 1};
+	mul(rx, ry, model);
+	float view[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -2.6f, 1};
+	float f = 1.0f / tanf(0.5f * 0.9f), zn = 0.1f, zf = 20.0f;
+	float proj[16] = {f / aspect, 0, 0, 0, 0, -f, 0, 0, 0, 0, zf / (zn - zf), -1, 0, 0, zn * zf / (zn - zf), 0};
+	float vm[16];
+	mul(view, model, vm);
+	mul(proj, vm, mvp);
+}
+
 // one frame into window w; false when it has nothing to draw into right now
 static bool frame(struct win *w, double t)
 {
@@ -279,18 +362,25 @@ static bool frame(struct win *w, double t)
 	VkCommandBuffer cb = w->cb[k];
 	VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
 	CK(vkBeginCommandBuffer(cb, &bi));
-	VkClearValue clear = {.color = {{0.05f, 0.07f, 0.15f, 1}}};
+	VkClearValue clear[2] = {{.color = {{0.05f, 0.07f, 0.15f, 1}}}, {.depthStencil = {1, 0}}};
 	VkRenderPassBeginInfo rb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = w->fb[idx],
-	                            .renderArea = {{0, 0}, w->extent}, .clearValueCount = 1, .pClearValues = &clear};
+	                            .renderArea = {{0, 0}, w->extent}, .clearValueCount = 2, .pClearValues = clear};
 	vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
 	VkViewport v = {0, 0, (float)w->extent.width, (float)w->extent.height, 0, 1};
 	VkRect2D sc = {{0, 0}, w->extent};
 	vkCmdSetViewport(cb, 0, 1, &v);
 	vkCmdSetScissor(cb, 0, 1, &sc);
 	vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_);
-	float pcv[2] = {still ? 0.0f : (float)fmod(t * 1.5 + (w - wins) * 0.7, 2 * M_PI), (float)w->extent.width / w->extent.height};
-	vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 8, pcv);
-	vkCmdDraw(cb, 3, 1, 0, 0);
+	if (cube) {
+		float m[32];
+		cube_matrices(still ? 0.6 : t + (w - wins) * 1.3, (float)w->extent.width / w->extent.height, m, m + 16);
+		vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 128, m);
+		vkCmdDraw(cb, 36, 1, 0, 0);
+	} else {
+		float pcv[2] = {still ? 0.0f : (float)fmod(t * 1.5 + (w - wins) * 0.7, 2 * M_PI), (float)w->extent.width / w->extent.height};
+		vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 8, pcv);
+		vkCmdDraw(cb, 3, 1, 0, 0);
+	}
 	vkCmdEndRenderPass(cb);
 	CK(vkEndCommandBuffer(cb));
 	VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -356,6 +446,11 @@ static void *render(void *arg)
 				       wins[i].extent.width, wins[i].extent.height, wins[i].nswin.miniaturized ? " (minimized)" : "",
 				       wins[i].frames / (t - last), wins[i].t_fence * 1e3 / f, wins[i].t_acquire * 1e3 / f,
 				       wins[i].t_present * 1e3 / f);
+				NSString *title = [NSString stringWithFormat:@"vktri %d: %.0f fps, %ux%u, %s", i + 1, wins[i].frames / (t - last),
+				                                             wins[i].extent.width, wins[i].extent.height, device_name];
+				NSWindow *nw = wins[i].nswin;
+				if (title_every && (int)(t - start) % title_every == 0)
+					dispatch_async(dispatch_get_main_queue(), ^{ nw.title = title; });
 				wins[i].frames = 0;
 				wins[i].t_fence = wins[i].t_acquire = wins[i].t_present = 0;
 			}
@@ -363,7 +458,7 @@ static void *render(void *arg)
 			fflush(stdout);
 			last = t;
 		}
-		if (t - start >= seconds) break;
+		if (seconds > 0 && t - start >= seconds) break;
 	}
 	double el = now() - start;
 	vkDeviceWaitIdle(dev);
@@ -388,15 +483,21 @@ int main(int argc, char **argv)
 			mode = !strcmp(argv[i], "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
 		} else if (!strcmp(argv[i], "--mvk")) use_mvk = 1;
 		else if (!strcmp(argv[i], "--still")) still = 1;
+		else if (!strcmp(argv[i], "--cube")) cube = 1;
 		else if (!strcmp(argv[i], "--resize")) do_resize = 1;
 		else if (!strcmp(argv[i], "--minimize")) do_minimize = 1;
-		else { fprintf(stderr, "usage: vktri [--windows N] [--seconds S] [--size WxH] [--present fifo|immediate] [--mvk] [--still] [--resize] [--minimize]\n"); return 2; }
+		else { fprintf(stderr, "usage: vktri [--windows N] [--seconds S] [--size WxH] [--present fifo|immediate] [--mvk] [--still] [--resize] [--minimize] [--cube]\n"); return 2; }
 	}
+	if (getenv("VKTRI_TITLE_EVERY")) title_every = atoi(getenv("VKTRI_TITLE_EVERY"));
 	if (nwin < 1) nwin = 1;
 	if (nwin > MAXW) nwin = MAXW;
 	@autoreleasepool {
 		[NSApplication sharedApplication];
 		[NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+		// a renderer, like a game: no App Nap (which throttles a program that is not in front to a frame a second)
+		id activity = [[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
+		                                                             reason:@"vktri renders continuously"];
+		(void)activity;
 		for (int i = 0; i < nwin; i++) {
 			NSRect r = NSMakeRect(120 + i * (W + 40), 160, W, H);
 			NSWindow *nw = [[NSWindow alloc] initWithContentRect:r
