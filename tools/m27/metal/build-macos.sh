@@ -33,7 +33,7 @@ for s in spvbuilder translate passes cfg insts intrinsics air_intrinsics simd gr
 	objs+=("$OUT/obj/$s.o")
 	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n
 done
-for s in vk object device buffer pipeline queue sync reflection; do
+for s in vk object device buffer pipeline queue sync reflection formats texture render; do
 	clang++ -x objective-c++ -fobjc-arc $CXXF -c "$here/runtime/$s.mm" -o "$OUT/obj/$s.o" &
 	objs+=("$OUT/obj/$s.o")
 	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n
@@ -51,7 +51,7 @@ LLVMSYS=$("$LLVM_MACOS/bin/llvm-config" --link-static --system-libs | sed 's/-lz
 : >"$OUT/exports.txt" # nothing exported: the ObjC classes register through their metadata; LLVM stays private
 $LD -dylib -install_name @rpath/libanametal.dylib -exported_symbols_list "$OUT/exports.txt" -o "$B/Frameworks/libanametal.dylib" "${objs[@]}" \
 	-L"$("$LLVM_MACOS/bin/llvm-config" --libdir)" $LLVMLIBS $LLVMSYS \
-	-framework Foundation -framework Metal -framework IOKit -lobjc -lc++ -lSystem
+	-framework Foundation -framework Metal -framework IOKit -framework IOSurface -lobjc -lc++ -lSystem
 # the test programs: mtltest (Metal API), airgen (fixtures), vkrun (native Vulkan baseline, against the loader)
 for p in mtltest; do
 	clang $T -O2 -fobjc-arc -c "$here/harness/$p.m" -o "$OUT/obj/$p.o"
@@ -59,10 +59,14 @@ for p in mtltest; do
 done
 clang $T -O2 -fobjc-arc -Wall -c "$here/harness/rttest.m" -o "$OUT/obj/rttest.o"
 $LD -execute -o "$OUT/rttest" "$OUT/obj/rttest.o" -framework Foundation -framework Metal -framework QuartzCore -lobjc -lSystem
+clang $T -O2 -fobjc-arc -Wall -c "$here/harness/r2test.m" -o "$OUT/obj/r2test.o"
+$LD -execute -o "$OUT/r2test" "$OUT/obj/r2test.o" -framework Foundation -framework Metal -framework QuartzCore -framework IOSurface -lobjc -lSystem
 clang $T -O2 -fobjc-arc -c "$here/fixtures/airgen.m" -o "$OUT/obj/airgen.o"
 $LD -execute -o "$OUT/airgen" "$OUT/obj/airgen.o" -framework Foundation -framework Metal -lobjc -lSystem
 if [ -n "${VULKAN_LOADER_DIR:-}" ]; then
 	clang $T -O2 -I"$VULKAN_HEADERS" -c "$here/harness/vkrun.c" -o "$OUT/obj/vkrun.o"
 	$LD -execute -o "$OUT/vkrun" "$OUT/obj/vkrun.o" -L"$VULKAN_LOADER_DIR" -lvulkan -rpath /Library/Anathema/Vulkan/lib -lSystem
+	clang $T -O2 -I"$VULKAN_HEADERS" -c "$here/harness/vkdraw.c" -o "$OUT/obj/vkdraw.o"
+	$LD -execute -o "$OUT/vkdraw" "$OUT/obj/vkdraw.o" -L"$VULKAN_LOADER_DIR" -lvulkan -rpath /Library/Anathema/Vulkan/lib -lSystem
 fi
 echo "built $OUT/AnathemaMetal.bundle ($(du -sh "$B/Frameworks/libanametal.dylib" | cut -f1) runtime)"

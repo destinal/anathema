@@ -9,6 +9,35 @@
 - (id)bitcodeData; // MTLFunctionSPI
 @end
 
+std::vector<uint8_t> anaFunctionAIR(id<MTLFunction> fn)
+{
+	id bc = [(NSObject *)fn respondsToSelector:@selector(bitcodeData)] ? [(NSObject *)fn bitcodeData] : nil;
+	__block std::vector<uint8_t> v;
+	if ([bc isKindOfClass:[NSData class]]) {
+		NSData *d = bc;
+		v.assign((const uint8_t *)d.bytes, (const uint8_t *)d.bytes + d.length);
+	} else if (bc) {
+		dispatch_data_apply((dispatch_data_t)bc, ^bool(dispatch_data_t r, size_t off, const void *buf, size_t size) {
+			v.insert(v.end(), (const uint8_t *)buf, (const uint8_t *)buf + size);
+			return true;
+		});
+	}
+	return v;
+}
+
+air2spv::Options anaTranslatorOptions(AnaVk *vk)
+{
+	air2spv::Options opt;
+	opt.subgroupSize = vk->subgroup.subgroupSize;
+	opt.float16 = vk->float16;
+	opt.int8 = vk->int8;
+	opt.float64 = vk->float64;
+	opt.int16 = vk->int16;
+	opt.storage8 = vk->storage8;
+	opt.storage16 = vk->storage16;
+	return opt;
+}
+
 static std::vector<uint8_t> bytesOf(id bc)
 {
 	__block std::vector<uint8_t> v;

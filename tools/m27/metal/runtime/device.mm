@@ -3,6 +3,7 @@
 // compiles stay with _MTLDevice and Apple's compiler service; this class answers identity, limits and features
 // (spec 04 §4.2) and makes buffers, queues, pipelines and synchronization objects.
 #import "runtime.h"
+#import "texture.h"
 #import <IOKit/IOKitLib.h>
 #import <objc/runtime.h>
 #include <mach/mach_time.h>
@@ -101,8 +102,15 @@
 - (uint32_t)peerCount { return 0; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; } // tier 2 needs argument buffers (T3)
-- (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; } // textures are T2
-- (BOOL)supportsTextureSampleCount:(NSUInteger)n { return n == 1; }
+- (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; } // read_write textures: later
+// what the device can really render with (spec 01 §1.2: a browser needs the honest answer)
+- (BOOL)supportsTextureSampleCount:(NSUInteger)n
+{
+	if (n == 1) return YES;
+	if (n > 64 || (n & (n - 1))) return NO;
+	const VkPhysicalDeviceLimits &l = _vk->props.limits;
+	return (l.framebufferColorSampleCounts & l.framebufferDepthSampleCounts & n) != 0;
+}
 - (BOOL)supportsRaytracing { return NO; }
 - (BOOL)supportsFunctionPointers { return NO; }
 - (BOOL)supportsDynamicLibraries { return NO; }
@@ -276,14 +284,58 @@
 }
 
 // ---- not in T1: fail cleanly (nil, logged once by the caller-visible log) ----
-- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d { anaLog("textures are T2"); return nil; }
-- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)p { anaLog("textures are T2"); return nil; }
-- (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d { anaLog("samplers are T2"); return nil; }
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d
+{
+	if (d.storageMode == MTLStorageModeMemoryless)
+		anaLog("memoryless texture: allocated as Private");
+	return [[AnaTexture alloc] initWithDevice:self descriptor:d surface:nullptr plane:0];
+}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)p
+{
+	if (!s)
+		return nil;
+	// the surface's size and element size must match (R4.11.5)
+	const AnaFormat *f = anaFormat(d.pixelFormat);
+	if (!f || IOSurfaceGetWidthOfPlane(s, p) < d.width || IOSurfaceGetHeightOfPlane(s, p) < d.height ||
+	    (IOSurfaceGetBytesPerElementOfPlane(s, p) && IOSurfaceGetBytesPerElementOfPlane(s, p) != f->bytes)) {
+		anaLog("newTextureWithDescriptor:iosurface: %lux%lu format %lu does not fit the surface (%zux%zu, %zu bytes per element)",
+		       (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, IOSurfaceGetWidthOfPlane(s, p),
+		       IOSurfaceGetHeightOfPlane(s, p), IOSurfaceGetBytesPerElementOfPlane(s, p));
+		return nil;
+	}
+	return [[AnaTexture alloc] initWithDevice:self descriptor:d surface:s plane:p];
+}
+- (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d { return [[AnaSamplerState alloc] initWithDevice:self descriptor:d]; }
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)d { anaLog("heaps are T3"); return nil; }
-- (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)d { anaLog("depth-stencil states are T2"); return nil; }
+- (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)d
+{
+	return [[AnaDepthStencilState alloc] initWithDevice:self descriptor:d];
+}
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error
 {
-	if (error) *error = anaError(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, @"render pipelines are T2");
-	return nil;
+	return [[AnaRenderPipeline alloc] initWithDevice:self descriptor:d error:error];
+}
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
+                                                        reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)error
+{
+	if (r) *r = nil; // render pipeline reflection: later
+	return [[AnaRenderPipeline alloc] initWithDevice:self descriptor:d error:error];
+}
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)h
+{
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		NSError *e = nil;
+		id p = [self newRenderPipelineStateWithDescriptor:d error:&e];
+		h(p, e);
+	});
+}
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
+                           completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)h
+{
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		NSError *e = nil;
+		id p = [self newRenderPipelineStateWithDescriptor:d error:&e];
+		h(p, nil, e);
+	});
 }
 @end

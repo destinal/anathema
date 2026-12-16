@@ -15,42 +15,8 @@
 
 #include "fillbytes.inc" // the SPIR-V of fillbytes.comp (glslc), for byte fills Vulkan cannot do
 
-@class AnaCommandBuffer;
-
-@interface AnaCommandQueue ()
-- (void)committed:(AnaCommandBuffer *)cb;
-- (uint64_t)enqueueSeq;
-@property(nonatomic, readonly) dispatch_queue_t schedQ, doneQ;
-- (void)releaseSlot;
-@end
-
-struct AnaSegment {
-	VkCommandBuffer cb = VK_NULL_HANDLE;
-	std::vector<std::pair<AnaSharedEvent *, uint64_t>> waitsBefore, signalsAfter;
-	uint64_t value = 0;
-};
-
-@interface AnaCommandBuffer : AnaObject <MTLCommandBuffer>
-- (instancetype)initWithQueue:(AnaCommandQueue *)q retained:(BOOL)retained errorOptions:(MTLCommandBufferErrorOption)eo;
-- (VkCommandBuffer)vkcb;
-- (uint64_t)upload:(const void *)data length:(size_t)n;
-- (uint64_t)upload:(const void *)data length:(size_t)n buffer:(VkBuffer *)vb offset:(uint64_t *)off;
-- (void)keepBuffer:(AnaBuffer *)b;
-- (void)keepObject:(id)o;
-- (void)encoderEnded;
-- (void)fenceUpdated:(AnaFence *)f;
-- (void)fenceWaited:(AnaFence *)f;
-- (void)submitOnQueue; // runs on the queue's submission queue
-@property(nonatomic) uint64_t seq;
-@property(nonatomic, readonly) uint64_t anaFenceTicket; // process-wide, identifies this command buffer for fences
-@end
-
-static void fullBarrier(AnaVk *vk, VkCommandBuffer cb, VkPipelineStageFlags dst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                        VkAccessFlags dstAccess = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)
-{
-	VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, dstAccess};
-	vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst, 0, 1, &mb, 0, nullptr, 0, nullptr);
-}
+#import "encoders.h"
+#import "texture.h"
 
 static double hostTime()
 {
@@ -188,7 +154,7 @@ struct AnaSlot {
 		VkBufferCopy c{indOff, argsOff + ANA_ARGS_OFF_TGCOUNT, 12};
 		_vk->vkCmdCopyBuffer(cb, ind.mem->a.buf, argsBuf, 1, &c);
 		fullBarrier(_vk, cb);
-		_vk->vkCmdPushConstants(cb, _vk->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, &argsAddr);
+		_vk->vkCmdPushConstants(cb, _vk->layout, VK_SHADER_STAGE_ALL, 0, 8, &argsAddr);
 		_vk->vkCmdDispatchIndirect(cb, ind.mem->a.buf, indOff);
 	} else {
 		// counts past the device's limit run as several dispatches, each with its group base in its argument
@@ -204,7 +170,7 @@ struct AnaSlot {
 					uint64_t argsAddr = [_cb upload:&a length:sizeof a];
 					if (!argsAddr)
 						return NO;
-					_vk->vkCmdPushConstants(cb, _vk->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, &argsAddr);
+					_vk->vkCmdPushConstants(cb, _vk->layout, VK_SHADER_STAGE_ALL, 0, 8, &argsAddr);
 					_vk->vkCmdDispatch(cb, (uint32_t)std::min<uint64_t>(mx[0], n[0] - x), (uint32_t)std::min<uint64_t>(mx[1], n[1] - y),
 					                   (uint32_t)std::min<uint64_t>(mx[2], n[2] - z));
 				}
@@ -383,7 +349,12 @@ struct AnaSlot {
 	BOOL _encoderOpen, _enqueued, _slotHeld;
 	std::vector<std::pair<AnaFence *, uint64_t>> _fenceWaits;
 	double _kStart, _kEnd, _gStart, _gEnd;
+	VkCommandBuffer _prologue; // IOSurface uploads, before the first segment (R4.11.3)
+	NSMutableArray<dispatch_block_t> *_onComplete;
+	NSMutableSet *_writtenSurfaces;
+	BOOL _inRenderPass;
 }
+@synthesize inRenderPass = _inRenderPass;
 
 - (instancetype)initWithQueue:(AnaCommandQueue *)q retained:(BOOL)retained errorOptions:(MTLCommandBufferErrorOption)eo
 {
@@ -464,6 +435,44 @@ struct AnaSlot {
 }
 
 - (uint64_t)upload:(const void *)data length:(size_t)n { return [self upload:data length:n buffer:nullptr offset:nullptr]; }
+
+- (void)onComplete:(dispatch_block_t)block
+{
+	if (!_onComplete) _onComplete = [NSMutableArray array];
+	[_onComplete addObject:block];
+}
+
+- (void)useTexture:(AnaTexture *)t
+{
+	if (!t.hasSurface)
+		return;
+	[self keepObject:t];
+	if (!_prologue) {
+		VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+		ai.commandPool = _pool;
+		ai.commandBufferCount = 1;
+		_vk->vkAllocateCommandBuffers(_vk->dev, &ai, &_prologue);
+		VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		_vk->vkBeginCommandBuffer(_prologue, &bi);
+		fullBarrier(_vk, _prologue);
+	}
+	__unsafe_unretained AnaCommandBuffer *me = self;
+	[t uploadSurfaceIn:_prologue staging:^uint64_t(const void *p, size_t n, VkBuffer *vb, uint64_t *off) {
+		return [me upload:p length:n buffer:vb offset:off];
+	}];
+}
+
+- (void)wroteTexture:(AnaTexture *)t
+{
+	if (!t.hasSurface)
+		return;
+	if (!_writtenSurfaces) _writtenSurfaces = [NSMutableSet set];
+	if ([_writtenSurfaces containsObject:t])
+		return; // one read-back per texture, at the end of the last encoder (below) would do; keep it simple
+	[_writtenSurfaces addObject:t];
+	[self keepObject:t];
+}
 
 - (uint64_t)upload:(const void *)data length:(size_t)n buffer:(VkBuffer *)vb offset:(uint64_t *)off
 {
@@ -546,8 +555,29 @@ struct AnaSlot {
 - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d { return [self blitCommandEncoder]; }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d
 {
-	anaLog("render encoders are T2");
-	return nil;
+	if (![self canEncode:"renderCommandEncoder"]) return nil;
+	id<MTLRenderCommandEncoder> e = anaRenderEncoder(self, d);
+	if (e)
+		_encoderOpen = YES;
+	return e;
+}
+
+// CoreAnimation reads the drawable's surface when it is presented: present after completion (our write-back has
+// run by then), not at scheduling (R4.12.1)
+- (void)presentDrawable:(id<MTLDrawable>)drawable
+{
+	if (!drawable) return;
+	[self addCompletedHandler:^(id<MTLCommandBuffer> cb) { [drawable present]; }];
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)t
+{
+	if (!drawable) return;
+	[self addCompletedHandler:^(id<MTLCommandBuffer> cb) { [drawable presentAtTime:t]; }];
+}
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)d
+{
+	if (!drawable) return;
+	[self addCompletedHandler:^(id<MTLCommandBuffer> cb) { [drawable presentAfterMinimumDuration:d]; }];
 }
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d { return nil; }
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder { return nil; }
@@ -611,6 +641,18 @@ struct AnaSlot {
 	if (_encoderOpen)
 		anaLog("commit with an open encoder");
 	[self enqueue];
+	if (_writtenSurfaces.count) {
+		VkCommandBuffer cb = [self vkcb];
+		fullBarrier(_vk, cb);
+		for (AnaTexture *t in _writtenSurfaces) {
+			dispatch_block_t back = [t readbackSurfaceIn:cb];
+			if (back) [self onComplete:back];
+		}
+	}
+	if (_prologue) {
+		fullBarrier(_vk, _prologue);
+		_vk->vkEndCommandBuffer(_prologue);
+	}
 	[self endSegment];
 	_kEnd = hostTime();
 	_status = MTLCommandBufferStatusCommitted;
@@ -627,6 +669,8 @@ struct AnaSlot {
 		memcpy(b.mem->a.map, b.clientBytes, b.length);
 	bool failed = false;
 	bool first = true;
+	if (_prologue && !_vk->submit(_prologue)) // IOSurface uploads, ordered before the segments by the queue
+		failed = true;
 	// test hook for RT-1-41 (device loss surfacing) without faulting a real GPU: a command buffer labelled as
 	// ANATHEMA_METAL_TEST_LOSE says reports the device lost at its submission
 	static const char *loseLabel = getenv("ANATHEMA_METAL_TEST_LOSE");
@@ -700,6 +744,9 @@ struct AnaSlot {
 	}
 	for (AnaBuffer *b in _noCopy)
 		memcpy(b.clientBytes, b.mem->a.map, b.length);
+	if (!failed)
+		for (dispatch_block_t blk in _onComplete) // IOSurface write-back before anyone is told (R4.11.3)
+			blk();
 	dispatch_group_wait(_scheduledDone, DISPATCH_TIME_FOREVER); // scheduled handlers first (R4.6.21)
 	NSArray *done;
 	{

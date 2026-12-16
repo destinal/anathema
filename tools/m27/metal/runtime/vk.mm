@@ -163,6 +163,9 @@ bool AnaVk::init(std::string &why)
 	e13.computeFullSubgroups = fullSubgroups = f13.computeFullSubgroups;
 	e13.maintenance4 = f13.maintenance4;
 	e13.synchronization2 = f13.synchronization2;
+	// T2: one dynamic rendering per render encoder, demote for discard_fragment (spec 04 §4.13)
+	e13.dynamicRendering = rendering = f13.dynamicRendering;
+	e13.shaderDemoteToHelperInvocation = f13.shaderDemoteToHelperInvocation;
 	VkPhysicalDeviceVulkan12Features e12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &e13};
 	e12.bufferDeviceAddress = 1;
 	e12.vulkanMemoryModel = 1;
@@ -176,13 +179,50 @@ bool AnaVk::init(std::string &why)
 	e12.shaderSharedInt64Atomics = f12.shaderSharedInt64Atomics;
 	e12.scalarBlockLayout = f12.scalarBlockLayout;
 	e12.hostQueryReset = f12.hostQueryReset;
+	// textures and samplers are one bindless descriptor set (indices in the argument blocks)
+	e12.runtimeDescriptorArray = f12.runtimeDescriptorArray;
+	e12.descriptorBindingPartiallyBound = f12.descriptorBindingPartiallyBound;
+	e12.descriptorBindingSampledImageUpdateAfterBind = f12.descriptorBindingSampledImageUpdateAfterBind;
+	e12.descriptorBindingStorageImageUpdateAfterBind = f12.descriptorBindingStorageImageUpdateAfterBind;
+	e12.descriptorBindingUpdateUnusedWhilePending = f12.descriptorBindingUpdateUnusedWhilePending;
+	e12.samplerMirrorClampToEdge = f12.samplerMirrorClampToEdge;
+	bindless = f12.runtimeDescriptorArray && f12.descriptorBindingPartiallyBound && f12.descriptorBindingSampledImageUpdateAfterBind &&
+	           f12.descriptorBindingStorageImageUpdateAfterBind && f12.descriptorBindingUpdateUnusedWhilePending;
 	VkPhysicalDeviceVulkan11Features e11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &e12};
 	e11.storageBuffer16BitAccess = storage16 = f11.storageBuffer16BitAccess;
 	e11.uniformAndStorageBuffer16BitAccess = f11.uniformAndStorageBuffer16BitAccess;
+	e11.shaderDrawParameters = f11.shaderDrawParameters;
 	VkPhysicalDeviceFeatures2 e2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &e11};
 	e2.features.shaderFloat64 = float64 = f2.features.shaderFloat64;
 	e2.features.shaderInt64 = 1;
 	e2.features.shaderInt16 = int16 = f2.features.shaderInt16;
+	{ // the T2 render features, as far as the device has them (R4.13)
+		const VkPhysicalDeviceFeatures &h = f2.features;
+		VkPhysicalDeviceFeatures &e = e2.features;
+		e.independentBlend = h.independentBlend;
+		e.dualSrcBlend = h.dualSrcBlend;
+		e.depthClamp = h.depthClamp;
+		e.depthBiasClamp = h.depthBiasClamp;
+		e.fillModeNonSolid = h.fillModeNonSolid;
+		e.largePoints = h.largePoints;
+		e.multiViewport = h.multiViewport;
+		e.sampleRateShading = h.sampleRateShading;
+		e.samplerAnisotropy = h.samplerAnisotropy;
+		e.imageCubeArray = h.imageCubeArray;
+		e.fragmentStoresAndAtomics = h.fragmentStoresAndAtomics;
+		e.vertexPipelineStoresAndAtomics = h.vertexPipelineStoresAndAtomics;
+		e.shaderClipDistance = h.shaderClipDistance;
+		e.drawIndirectFirstInstance = h.drawIndirectFirstInstance;
+		e.fullDrawIndexUint32 = h.fullDrawIndexUint32;
+		e.shaderStorageImageWriteWithoutFormat = h.shaderStorageImageWriteWithoutFormat;
+		e.shaderStorageImageReadWithoutFormat = h.shaderStorageImageReadWithoutFormat;
+		e.shaderImageGatherExtended = h.shaderImageGatherExtended;
+		e.textureCompressionBC = h.textureCompressionBC;
+		e.occlusionQueryPrecise = h.occlusionQueryPrecise;
+		e.alphaToOne = h.alphaToOne;
+		e.shaderResourceMinLod = h.shaderResourceMinLod;
+		features = e;
+	}
 
 	uint32_t nq = 0;
 	vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, nullptr);
@@ -240,8 +280,54 @@ bool AnaVk::init(std::string &why)
 	if (memPrivate < 0)
 		memPrivate = memShared;
 
-	VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+	// one layout for every pipeline: 16 bytes of push constants (the argument blocks of the vertex/kernel and the
+	// fragment stage) and, set 0, the bindless arrays of sampled images, storage images and samplers
+	if (bindless) {
+		const VkPhysicalDeviceLimits &l = props.limits;
+		maxSampled = std::min<uint32_t>(kMaxSampled, l.maxPerStageDescriptorSampledImages);
+		maxStorage = std::min<uint32_t>(kMaxStorage, l.maxPerStageDescriptorStorageImages);
+		maxSamplers = std::min<uint32_t>(kMaxSamplers, l.maxPerStageDescriptorSamplers);
+		VkDescriptorSetLayoutBinding bd[3] = {
+			{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, maxSampled, VK_SHADER_STAGE_ALL, nullptr},
+			{1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, maxStorage, VK_SHADER_STAGE_ALL, nullptr},
+			{2, VK_DESCRIPTOR_TYPE_SAMPLER, maxSamplers, VK_SHADER_STAGE_ALL, nullptr},
+		};
+		VkDescriptorBindingFlags bf[3];
+		for (auto &f : bf)
+			f = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+			    VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+		VkDescriptorSetLayoutBindingFlagsCreateInfo bfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+		bfi.bindingCount = 3;
+		bfi.pBindingFlags = bf;
+		VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &bfi};
+		dli.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+		dli.bindingCount = 3;
+		dli.pBindings = bd;
+		VkDescriptorSetLayout dsl;
+		if (vkCreateDescriptorSetLayout(dev, &dli, nullptr, &dsl) == VK_SUCCESS) {
+			VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, maxSampled}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, maxStorage},
+			                              {VK_DESCRIPTOR_TYPE_SAMPLER, maxSamplers}};
+			VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+			dpi.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+			dpi.maxSets = 1;
+			dpi.poolSizeCount = 3;
+			dpi.pPoolSizes = ps;
+			VkDescriptorPool dp;
+			vkCreateDescriptorPool(dev, &dpi, nullptr, &dp);
+			VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+			dai.descriptorPool = dp;
+			dai.descriptorSetCount = 1;
+			dai.pSetLayouts = &dsl;
+			if (vkAllocateDescriptorSets(dev, &dai, &descSet) == VK_SUCCESS)
+				setLayout = dsl;
+		}
+	}
+	if (!setLayout)
+		anaLog("no bindless descriptor set (descriptor indexing missing): textures and samplers are unavailable");
+	VkPushConstantRange pcr{VK_SHADER_STAGE_ALL, 0, 16};
 	VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+	pli.setLayoutCount = setLayout ? 1 : 0;
+	pli.pSetLayouts = &setLayout;
 	pli.pushConstantRangeCount = 1;
 	pli.pPushConstantRanges = &pcr;
 	vkCreatePipelineLayout(dev, &pli, nullptr, &layout);
@@ -274,7 +360,8 @@ bool AnaVk::alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why)
 	VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
 	bi.size = (out.size + 15) & ~15ull;
 	bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-	           VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+	           VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+	           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT; // any MTLBuffer may feed vertex input
 	if (vkCreateBuffer(dev, &bi, nullptr, &out.buf) != VK_SUCCESS) {
 		if (why) *why = "vkCreateBuffer";
 		return false;
@@ -428,4 +515,45 @@ bool AnaVk::immediate(const std::function<void(VkCommandBuffer)> &rec)
 	bool ok = v && wait(v);
 	givePool(pool);
 	return ok;
+}
+
+// ---- bindless descriptor slots ----
+
+uint32_t AnaVk::takeSlot(int kind)
+{
+	std::lock_guard<std::mutex> g(slotLock);
+	auto &freeList = slotFree[kind];
+	if (!freeList.empty()) {
+		uint32_t s = freeList.back();
+		freeList.pop_back();
+		return s;
+	}
+	uint32_t limit = kind == 0 ? maxSampled : kind == 1 ? maxStorage : maxSamplers;
+	if (slotNext[kind] >= limit)
+		return UINT32_MAX;
+	return slotNext[kind]++;
+}
+
+void AnaVk::giveSlot(int kind, uint32_t s)
+{
+	if (s == UINT32_MAX)
+		return;
+	std::lock_guard<std::mutex> g(slotLock);
+	slotFree[kind].push_back(s);
+}
+
+void AnaVk::writeSlot(int kind, uint32_t slot, VkImageView view, VkSampler sampler)
+{
+	if (!descSet || slot == UINT32_MAX)
+		return;
+	VkDescriptorImageInfo ii{sampler, view, VK_IMAGE_LAYOUT_GENERAL};
+	VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+	w.dstSet = descSet;
+	w.dstBinding = (uint32_t)kind;
+	w.dstArrayElement = slot;
+	w.descriptorCount = 1;
+	w.descriptorType = kind == 0 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : kind == 1 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
+	w.pImageInfo = &ii;
+	std::lock_guard<std::mutex> g(slotLock); // update-after-bind writes must not race each other
+	vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
 }

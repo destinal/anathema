@@ -57,6 +57,8 @@ using AnaMemRef = std::shared_ptr<AnaMem>;
 @end
 
 MTLComputePipelineReflection *anaComputeReflection(const air2spv::KernelInfo &info);
+std::vector<uint8_t> anaFunctionAIR(id<MTLFunction> fn); // -[MTLFunction bitcodeData] (PROBE.md §2)
+air2spv::Options anaTranslatorOptions(AnaVk *vk);
 
 @interface AnaCommandQueue : AnaObject <MTLCommandQueue>
 - (instancetype)initWithDevice:(AnaDevice *)d maxCommandBufferCount:(NSUInteger)n;

@@ -46,7 +46,17 @@ public:
 	bool float64 = false, float16 = false, int8 = false, int16 = false, storage8 = false, storage16 = false;
 	bool zeroInitWorkgroup = false, subgroupSizeControl = false, fullSubgroups = false;
 	uint64_t maxBuffer = 0, heapBytes = 0;
-	VkPipelineLayout layout = VK_NULL_HANDLE; // one push constant of 8 bytes, no descriptor sets (air2spv/abi.h)
+	VkPipelineLayout layout = VK_NULL_HANDLE; // 16 bytes of push constants + the bindless set (air2spv/abi.h)
+	VkPhysicalDeviceFeatures features{};       // the core features enabled
+	bool rendering = false, bindless = false;
+	// bindless textures and samplers: set 0, binding 0 sampled images, 1 storage images, 2 samplers
+	static constexpr uint32_t kMaxSampled = 16384, kMaxStorage = 4096, kMaxSamplers = 2048;
+	uint32_t maxSampled = 0, maxStorage = 0, maxSamplers = 0;
+	VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+	VkDescriptorSet descSet = VK_NULL_HANDLE;
+	uint32_t takeSlot(int kind); // kind 0 sampled, 1 storage, 2 sampler; UINT32_MAX when full
+	void giveSlot(int kind, uint32_t slot);
+	void writeSlot(int kind, uint32_t slot, VkImageView view, VkSampler sampler);
 	VkPipelineCache pipelineCache = VK_NULL_HANDLE;
 	int memShared = -1, memPrivate = -1;
 	std::string driverName;
@@ -82,6 +92,9 @@ private:
 	uint64_t timelineNext = 0;
 	std::mutex poolLock;
 	std::vector<VkCommandPool> pools;
+	std::mutex slotLock;
+	std::vector<uint32_t> slotFree[3];
+	uint32_t slotNext[3] = {0, 0, 0};
 };
 
 void anaLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

@@ -11,10 +11,13 @@
 
 #define ANA_MAX_BUFFERS 31
 #define ANA_MAX_TG_ARGS 31
+#define ANA_MAX_TEXTURES 128
+#define ANA_MAX_SAMPLERS 16
 
-// push constant block, offset 0
+// push constant block: kernels and vertex functions read `args`, fragment functions `fragment_args`
 struct ana_push {
-	uint64_t args; // device address of struct ana_args
+	uint64_t args;          // device address of struct ana_args
+	uint64_t fragment_args; // render pipelines: the fragment stage's
 };
 
 // per-dispatch arguments, 16-byte aligned, read by the kernel through PhysicalStorageBuffer
@@ -32,6 +35,11 @@ struct ana_args {
 	uint64_t pad2;
 	uint8_t zeros[64];     // out-of-range loads through bound buffers read here (always zero)
 	uint8_t sink[64];      // out-of-range stores through bound buffers land here (never read)
+	// textures and samplers (T2): indices into the bindless arrays of set 0 (sampled images, binding 0; storage
+	// images, binding 1; samplers, binding 2); UINT32_MAX = nothing bound
+	uint32_t texture[ANA_MAX_TEXTURES];         // [[texture(n)]]: the sampled-image index
+	uint32_t texture_storage[ANA_MAX_TEXTURES]; // [[texture(n)]]: the storage-image index (write/read_write access)
+	uint32_t sampler[ANA_MAX_SAMPLERS];         // [[sampler(n)]]
 };
 #define ANA_ARGS_NONUNIFORM 1u // dispatchThreads: out-of-grid invocations must do nothing observable
 #define ANA_ARGS_GRID_FROM_COUNT 2u // indirect dispatch: grid = tg_count * tg_size (tg_count copied from the indirect buffer)
@@ -46,7 +54,10 @@ struct ana_args {
 #define ANA_ARGS_OFF_CONST 432
 #define ANA_ARGS_OFF_ZEROS 448
 #define ANA_ARGS_OFF_SINK 512
-#define ANA_ARGS_SIZE 576
+#define ANA_ARGS_OFF_TEXTURE 576
+#define ANA_ARGS_OFF_TEXSTORAGE 1088
+#define ANA_ARGS_OFF_SAMPLER 1600
+#define ANA_ARGS_SIZE 1664
 
 // specialization constant ids
 #define ANA_SPEC_TG_X 0
@@ -71,4 +82,7 @@ static_assert(__builtin_offsetof(ana_args, flags) == ANA_ARGS_OFF_FLAGS, "ana_ar
 static_assert(__builtin_offsetof(ana_args, tg_base) == ANA_ARGS_OFF_TGBASE, "ana_args layout");
 static_assert(__builtin_offsetof(ana_args, const_addr) == ANA_ARGS_OFF_CONST, "ana_args layout");
 static_assert(__builtin_offsetof(ana_args, zeros) == ANA_ARGS_OFF_ZEROS, "ana_args layout");
+static_assert(__builtin_offsetof(ana_args, texture) == ANA_ARGS_OFF_TEXTURE, "ana_args layout");
+static_assert(__builtin_offsetof(ana_args, texture_storage) == ANA_ARGS_OFF_TEXSTORAGE, "ana_args layout");
+static_assert(__builtin_offsetof(ana_args, sampler) == ANA_ARGS_OFF_SAMPLER, "ana_args layout");
 #endif

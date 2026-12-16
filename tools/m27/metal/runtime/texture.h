@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: MIT
+// texture.h: textures (texture.mm), samplers, depth-stencil states and render pipelines (render.mm)
+#pragma once
+#import "runtime.h"
+#import "formats.h"
+#include <IOSurface/IOSurfaceRef.h>
+#include <map>
+#include <tuple>
+
+// the Vulkan image of a texture and of all its views
+struct AnaImage {
+	VkImage image = VK_NULL_HANDLE;
+	VkDeviceMemory mem = VK_NULL_HANDLE;
+	VkFormat vkFormat = VK_FORMAT_UNDEFINED;
+	const AnaFormat *fmt = nullptr;
+	VkImageAspectFlags aspects = 0;
+	VkImageUsageFlags usage = 0;
+	VkExtent3D extent{};
+	uint32_t levels = 1, layers = 1, samples = 1;
+	uint64_t bytes = 0;
+	// IOSurface textures
+	IOSurfaceRef surface = nullptr;
+	uint32_t plane = 0, lastSeed = 0;
+	AnaAlloc readback;
+	std::mutex surfaceLock;
+	~AnaImage();
+};
+
+@interface AnaTexture : AnaObject <MTLTexture>
+- (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLTextureDescriptor *)desc surface:(IOSurfaceRef)surf plane:(NSUInteger)plane;
+- (std::shared_ptr<AnaImage>)img;
+- (const AnaFormat *)format;
+- (uint32_t)baseLevel;
+- (uint32_t)baseLayer;
+- (VkImageView)attachmentView:(uint32_t)level layer:(uint32_t)layer;
+- (uint32_t)sampledSlot; // bindless indices (UINT32_MAX: none)
+- (uint32_t)storageSlot;
+- (BOOL)hasSurface;
+- (void)setAnaFramebufferOnly:(BOOL)f;
+- (void)uploadSurfaceIn:(VkCommandBuffer)cb staging:(uint64_t (^)(const void *, size_t, VkBuffer *, uint64_t *))upload;
+- (dispatch_block_t)readbackSurfaceIn:(VkCommandBuffer)cb;
+@end
+
+@interface AnaSamplerState : AnaObject <MTLSamplerState>
+- (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLSamplerDescriptor *)desc;
+- (uint32_t)slot;
+@end
+
+@interface AnaDepthStencilState : AnaObject <MTLDepthStencilState>
+- (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLDepthStencilDescriptor *)desc;
+@property(nonatomic, readonly) BOOL depthWrite;
+@property(nonatomic, readonly) MTLCompareFunction depthCompare;
+@property(nonatomic, readonly) MTLStencilDescriptor *front, *back; // nil: stencil off on that side
+@end
+
+struct AnaRenderVariantKey {
+	int topologyClass = 3;      // VkPrimitiveTopology of the class (point list, line list, triangle list)
+	int fill = 0;               // MTLTriangleFillMode
+	int depthClamp = 0;         // MTLDepthClipMode
+	bool operator<(const AnaRenderVariantKey &o) const
+	{
+		return std::tie(topologyClass, fill, depthClamp) < std::tie(o.topologyClass, o.fill, o.depthClamp);
+	}
+};
+
+@interface AnaRenderPipeline : AnaObject <MTLRenderPipelineState>
+- (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLRenderPipelineDescriptor *)desc error:(NSError **)error;
+- (VkPipeline)variant:(const AnaRenderVariantKey &)key;
+@property(nonatomic, readonly) air2spv::KernelInfo vsInfo, fsInfo;
+@property(nonatomic, readonly) AnaMemRef vsConst, fsConst;
+// the Metal buffer indices the pipeline's vertex input reads (Vulkan binding = Metal index)
+@property(nonatomic, readonly) std::vector<uint32_t> vertexBindings;
+@property(nonatomic, readonly) MTLPixelFormat depthFormat, stencilFormat;
+@property(nonatomic, readonly) BOOL rasterizes;
+@end

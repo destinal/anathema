@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: MIT
+// texture.mm: MTLTexture on a VkImage (spec 04 §4.4, §4.11). Every image lives in VK_IMAGE_LAYOUT_GENERAL from its
+// creation on, so encoders never track layouts (barriers at encoder boundaries order the accesses). Views share
+// the image. IOSurface textures (CAMetalLayer drawables, T2-G1) are a device image plus the surface: the CPU
+// contents go up before the first use after they changed (seed), and the image comes back into the surface when a
+// command buffer that wrote it completes, before its completed handlers (R4.11.3; no host-pointer import on Venus).
+#import "texture.h"
+#import "encoders.h"
+#include <algorithm>
+
+AnaImage::~AnaImage()
+{
+	AnaVk *vk = AnaVk::get();
+	if (image) vk->vkDestroyImage(vk->dev, image, nullptr);
+	if (mem) vk->vkFreeMemory(vk->dev, mem, nullptr);
+	if (readback.buf) vk->free(readback);
+	if (surface) CFRelease(surface);
+}
+
+static VkImageViewType viewTypeOf(MTLTextureType t)
+{
+	switch (t) {
+	case MTLTextureType1D: return VK_IMAGE_VIEW_TYPE_1D;
+	case MTLTextureType1DArray: return VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+	case MTLTextureType2DArray:
+	case MTLTextureType2DMultisampleArray: return VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+	case MTLTextureTypeCube: return VK_IMAGE_VIEW_TYPE_CUBE;
+	case MTLTextureTypeCubeArray: return VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+	case MTLTextureType3D: return VK_IMAGE_VIEW_TYPE_3D;
+	default: return VK_IMAGE_VIEW_TYPE_2D;
+	}
+}
+
+static VkImageAspectFlags aspectsOf(const AnaFormat *f)
+{
+	VkImageAspectFlags a = 0;
+	if (f->depth) a |= VK_IMAGE_ASPECT_DEPTH_BIT;
+	if (f->stencil) a |= VK_IMAGE_ASPECT_STENCIL_BIT;
+	return a ? a : VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+static VkComponentSwizzle swz(MTLTextureSwizzle s)
+{
+	switch (s) {
+	case MTLTextureSwizzleZero: return VK_COMPONENT_SWIZZLE_ZERO;
+	case MTLTextureSwizzleOne: return VK_COMPONENT_SWIZZLE_ONE;
+	case MTLTextureSwizzleRed: return VK_COMPONENT_SWIZZLE_R;
+	case MTLTextureSwizzleGreen: return VK_COMPONENT_SWIZZLE_G;
+	case MTLTextureSwizzleBlue: return VK_COMPONENT_SWIZZLE_B;
+	default: return VK_COMPONENT_SWIZZLE_A;
+	}
+}
+
+@implementation AnaTexture {
+	std::shared_ptr<AnaImage> _img;
+	MTLTextureType _type;
+	MTLPixelFormat _pf;
+	const AnaFormat *_fmt;
+	NSUInteger _width, _height, _depth, _levels, _arrayLength, _samples;
+	NSUInteger _baseLevel, _baseLayer, _layers; // the view's part of the image (layers: cube faces counted)
+	MTLTextureUsage _usage;
+	MTLResourceOptions _options;
+	MTLTextureSwizzleChannels _swizzle;
+	AnaTexture *_parent;
+	VkImageView _sampledView, _storageView;
+	uint32_t _sampledSlot, _storageSlot;
+	std::mutex _viewLock;
+	std::map<std::pair<uint32_t, uint32_t>, VkImageView> _attachViews; // (level, layer) -> single-subresource view
+	BOOL _framebufferOnly;
+}
+
+- (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLTextureDescriptor *)desc surface:(IOSurfaceRef)surf plane:(NSUInteger)plane
+{
+	if (!(self = [super initWithDevice:d]))
+		return nil;
+	AnaVk *vk = d.vk;
+	_type = desc.textureType;
+	_pf = desc.pixelFormat;
+	_fmt = anaFormat(_pf);
+	if (!_fmt) {
+		anaLog("newTexture: pixel format %lu is not supported (%s)", (unsigned long)_pf, getprogname());
+		return nil;
+	}
+	_width = desc.width;
+	_height = desc.height;
+	_depth = desc.depth;
+	_levels = desc.mipmapLevelCount;
+	_arrayLength = desc.arrayLength;
+	_samples = desc.sampleCount;
+	_usage = desc.usage;
+	_swizzle = desc.swizzle;
+	_options = desc.resourceOptions;
+	_sampledSlot = _storageSlot = UINT32_MAX;
+	// refuse where Metal refuses (R4.4.2)
+	if (!_width || !_height || !_depth || !_levels || !_arrayLength || _arrayLength > 2048 || !_samples) {
+		anaLog("newTexture: invalid extent/levels/array length");
+		return nil;
+	}
+	NSUInteger maxDim = MAX(_width, MAX(_height, _type == MTLTextureType3D ? _depth : 1));
+	NSUInteger maxLevels = 1;
+	while (maxDim >> maxLevels) maxLevels++;
+	if (_levels > maxLevels) {
+		anaLog("newTexture: %lu levels for %lu texels", (unsigned long)_levels, (unsigned long)maxDim);
+		return nil;
+	}
+	if ((_type == MTLTextureTypeCube || _type == MTLTextureTypeCubeArray) && _width != _height) {
+		anaLog("newTexture: cube not square");
+		return nil;
+	}
+	auto img = std::make_shared<AnaImage>();
+	img->fmt = _fmt;
+	img->vkFormat = _fmt->vk;
+	img->aspects = aspectsOf(_fmt);
+	bool cube = _type == MTLTextureTypeCube || _type == MTLTextureTypeCubeArray;
+	uint32_t layers = (uint32_t)(_type == MTLTextureType3D ? 1 : _arrayLength * (cube ? 6 : 1));
+	if (_type == MTLTextureType1D || _type == MTLTextureType2D || _type == MTLTextureType2DMultisample || _type == MTLTextureType3D)
+		layers = cube ? 6 : 1;
+	img->layers = layers;
+	img->levels = (uint32_t)_levels;
+	img->samples = (uint32_t)_samples;
+	img->extent = {(uint32_t)_width, (uint32_t)_height, (uint32_t)(_type == MTLTextureType3D ? _depth : 1)};
+	_baseLevel = 0;
+	_baseLayer = 0;
+	_layers = layers;
+
+	VkFormatProperties fp{};
+	vk->vkGetPhysicalDeviceFormatProperties(vk->phys, _fmt->vk, &fp);
+	VkFormatFeatureFlags ff = fp.optimalTilingFeatures;
+	if (!ff) {
+		anaLog("newTexture: %s cannot hold pixel format %lu", vk->props.deviceName, (unsigned long)_pf);
+		return nil;
+	}
+	// usage (R4.4.3): Unknown = everything the format allows; transfers always
+	VkImageUsageFlags u = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	bool wantAll = _usage == MTLTextureUsageUnknown;
+	if ((wantAll || (_usage & MTLTextureUsageShaderRead)) && (ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+		u |= VK_IMAGE_USAGE_SAMPLED_BIT;
+	if ((wantAll || (_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic))) && (ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && _samples == 1)
+		u |= VK_IMAGE_USAGE_STORAGE_BIT;
+	if (wantAll || (_usage & MTLTextureUsageRenderTarget)) {
+		if ((_fmt->depth || _fmt->stencil) && (ff & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
+			u |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+		else if (!_fmt->depth && !_fmt->stencil && (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
+			u |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	}
+	if ((_usage & MTLTextureUsageShaderWrite) && !(u & VK_IMAGE_USAGE_STORAGE_BIT))
+		anaLog("newTexture: pixel format %lu has no shader writes on this device", (unsigned long)_pf);
+	img->usage = u;
+	VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+	VkImageFormatListCreateInfo fl{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+	VkFormat list[2] = {_fmt->vk, VK_FORMAT_UNDEFINED};
+	if (_usage & MTLTextureUsagePixelFormatView)
+		ii.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+	else if (_fmt->sibling != MTLPixelFormatInvalid && anaFormat(_fmt->sibling)) {
+		// sRGB <-> linear views are allowed without PixelFormatView (R4.4.4)
+		list[1] = anaFormat(_fmt->sibling)->vk;
+		fl.viewFormatCount = 2;
+		fl.pViewFormats = list;
+		ii.pNext = &fl;
+		ii.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+	}
+	if (cube)
+		ii.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+	if (_type == MTLTextureType3D && (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+		ii.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT; // a slice of a 3D texture as a render target
+	ii.imageType = _type == MTLTextureType3D ? VK_IMAGE_TYPE_3D
+	             : (_type == MTLTextureType1D || _type == MTLTextureType1DArray) ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D;
+	ii.format = _fmt->vk;
+	ii.extent = img->extent;
+	ii.mipLevels = img->levels;
+	ii.arrayLayers = layers;
+	ii.samples = (VkSampleCountFlagBits)_samples;
+	ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ii.usage = u;
+	ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (vk->vkCreateImage(vk->dev, &ii, nullptr, &img->image) != VK_SUCCESS) {
+		anaLog("newTexture: vkCreateImage failed (%lux%lux%lu format %lu, %lu samples)", (unsigned long)_width, (unsigned long)_height,
+		       (unsigned long)_depth, (unsigned long)_pf, (unsigned long)_samples);
+		return nil;
+	}
+	VkMemoryRequirements req;
+	vk->vkGetImageMemoryRequirements(vk->dev, img->image, &req);
+	int type = -1;
+	for (uint32_t i = 0; i < vk->memProps.memoryTypeCount; i++)
+		if ((req.memoryTypeBits & (1u << i)) && (vk->memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+			type = (int)i;
+			break;
+		}
+	for (uint32_t i = 0; type < 0 && i < vk->memProps.memoryTypeCount; i++)
+		if (req.memoryTypeBits & (1u << i))
+			type = (int)i;
+	VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	mai.allocationSize = req.size;
+	mai.memoryTypeIndex = (uint32_t)type;
+	if (vk->vkAllocateMemory(vk->dev, &mai, nullptr, &img->mem) != VK_SUCCESS) {
+		anaLog("newTexture: out of memory (%llu bytes)", (unsigned long long)req.size);
+		return nil;
+	}
+	vk->vkBindImageMemory(vk->dev, img->image, img->mem, 0);
+	img->bytes = req.size;
+	if (surf) {
+		img->surface = (IOSurfaceRef)CFRetain(surf);
+		img->plane = (uint32_t)plane;
+		img->lastSeed = UINT32_MAX; // the surface's contents go up at the first use
+	}
+	VkImage image = img->image;
+	VkImageAspectFlags asp = img->aspects;
+	// one layout for the image's whole life; new textures read as zero (deterministic, like new buffers)
+	vk->immediate([&](VkCommandBuffer cb) {
+		VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+		b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image = image;
+		b.subresourceRange = {asp, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+		vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+		VkImageSubresourceRange r{asp, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+		if (asp & VK_IMAGE_ASPECT_COLOR_BIT) {
+			VkClearColorValue z{};
+			vk->vkCmdClearColorImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r);
+		} else {
+			VkClearDepthStencilValue z{};
+			vk->vkCmdClearDepthStencilImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r);
+		}
+		VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+		vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+	});
+	_img = img;
+	return self;
+}
+
+- (instancetype)initViewOf:(AnaTexture *)parent format:(MTLPixelFormat)pf type:(MTLTextureType)type levels:(NSRange)levels
+                    slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)sw
+{
+	if (!(self = [super initWithDevice:parent.anaDevice]))
+		return nil;
+	_fmt = anaFormat(pf);
+	if (!_fmt) {
+		anaLog("newTextureView: pixel format %lu is not supported", (unsigned long)pf);
+		return nil;
+	}
+	_img = parent->_img;
+	_parent = parent;
+	_type = type;
+	_pf = pf;
+	_baseLevel = parent->_baseLevel + levels.location;
+	_levels = levels.length;
+	bool cube = type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray;
+	_baseLayer = parent->_baseLayer + slices.location * (parent->_type == MTLTextureTypeCube || parent->_type == MTLTextureTypeCubeArray ? 1 : 1);
+	_layers = slices.length;
+	_arrayLength = cube ? std::max<NSUInteger>(1, slices.length / 6) : slices.length;
+	_width = std::max<NSUInteger>(1, parent->_width >> levels.location);
+	_height = std::max<NSUInteger>(1, parent->_height >> levels.location);
+	_depth = std::max<NSUInteger>(1, parent->_depth >> levels.location);
+	_samples = parent->_samples;
+	_usage = parent->_usage;
+	_options = parent->_options;
+	_swizzle = sw;
+	_sampledSlot = _storageSlot = UINT32_MAX;
+	return self;
+}
+
+- (void)dealloc
+{
+	AnaVk *vk = AnaVk::get();
+	vk->giveSlot(0, _sampledSlot);
+	vk->giveSlot(1, _storageSlot);
+	if (_sampledView) vk->vkDestroyImageView(vk->dev, _sampledView, nullptr);
+	if (_storageView) vk->vkDestroyImageView(vk->dev, _storageView, nullptr);
+	for (auto &v : _attachViews)
+		vk->vkDestroyImageView(vk->dev, v.second, nullptr);
+}
+
+- (std::shared_ptr<AnaImage>)img { return _img; }
+- (const AnaFormat *)format { return _fmt; }
+- (uint32_t)baseLevel { return (uint32_t)_baseLevel; }
+- (uint32_t)baseLayer { return (uint32_t)_baseLayer; }
+
+- (VkImageView)makeView:(VkImageViewType)vt format:(VkFormat)f aspects:(VkImageAspectFlags)asp levels:(uint32_t)l0 count:(uint32_t)nl
+                 layers:(uint32_t)s0 count:(uint32_t)ns mapping:(VkComponentMapping)cm usage:(VkImageUsageFlags)usage
+{
+	AnaVk *vk = self.anaDevice.vk;
+	VkImageViewUsageCreateInfo uci{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+	uci.usage = usage & _img->usage;
+	VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &uci};
+	vi.image = _img->image;
+	vi.viewType = vt;
+	vi.format = f;
+	vi.components = cm;
+	vi.subresourceRange = {asp, l0, nl, s0, ns};
+	VkImageView v = VK_NULL_HANDLE;
+	if (vk->vkCreateImageView(vk->dev, &vi, nullptr, &v) != VK_SUCCESS)
+		anaLog("vkCreateImageView failed (format %d, type %d)", f, vt);
+	return v;
+}
+
+// a single level and layer, for render attachments and resolves
+- (VkImageView)attachmentView:(uint32_t)level layer:(uint32_t)layer
+{
+	std::lock_guard<std::mutex> g(_viewLock);
+	auto key = std::make_pair(level, layer);
+	auto it = _attachViews.find(key);
+	if (it != _attachViews.end())
+		return it->second;
+	VkImageAspectFlags asp = _fmt->depth || _fmt->stencil ? _img->aspects : VK_IMAGE_ASPECT_COLOR_BIT;
+	VkImageView v = [self makeView:VK_IMAGE_VIEW_TYPE_2D format:_fmt->vk aspects:asp levels:(uint32_t)_baseLevel + level count:1
+	                        layers:(uint32_t)_baseLayer + layer count:1 mapping:{} usage:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+	                                                                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT];
+	_attachViews[key] = v;
+	return v;
+}
+
+// the bindless index of the sampled view (swizzle applied; depth reads (d, d, d, 1), R4.4.11)
+- (uint32_t)sampledSlot
+{
+	std::lock_guard<std::mutex> g(_viewLock);
+	if (_sampledSlot != UINT32_MAX || !(_img->usage & VK_IMAGE_USAGE_SAMPLED_BIT))
+		return _sampledSlot;
+	AnaVk *vk = self.anaDevice.vk;
+	VkComponentMapping cm{swz(_swizzle.red), swz(_swizzle.green), swz(_swizzle.blue), swz(_swizzle.alpha)};
+	VkImageAspectFlags asp = VK_IMAGE_ASPECT_COLOR_BIT;
+	if (_fmt->depth || _fmt->stencil) {
+		asp = _fmt->depth && _pf != MTLPixelFormatX32_Stencil8 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
+		auto through = [&](VkComponentSwizzle s) { // the client's swizzle over (d, d, d, 1)
+			return s == VK_COMPONENT_SWIZZLE_ZERO || s == VK_COMPONENT_SWIZZLE_ONE ? s : s == VK_COMPONENT_SWIZZLE_A ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_R;
+		};
+		cm = {through(cm.r), through(cm.g), through(cm.b), through(cm.a)};
+	}
+	_sampledView = [self makeView:viewTypeOf(_type) format:_fmt->vk aspects:asp levels:(uint32_t)_baseLevel count:(uint32_t)_levels
+	                       layers:(uint32_t)_baseLayer count:(uint32_t)_layers mapping:cm usage:VK_IMAGE_USAGE_SAMPLED_BIT];
+	if (_sampledView) {
+		_sampledSlot = vk->takeSlot(0);
+		vk->writeSlot(0, _sampledSlot, _sampledView, VK_NULL_HANDLE);
+	}
+	return _sampledSlot;
+}
+
+- (uint32_t)storageSlot
+{
+	std::lock_guard<std::mutex> g(_viewLock);
+	if (_storageSlot != UINT32_MAX || !(_img->usage & VK_IMAGE_USAGE_STORAGE_BIT))
+		return _storageSlot;
+	AnaVk *vk = self.anaDevice.vk;
+	VkImageViewType vt = viewTypeOf(_type);
+	if (vt == VK_IMAGE_VIEW_TYPE_CUBE || vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+		vt = VK_IMAGE_VIEW_TYPE_2D_ARRAY; // cube writes go through a 2D-array view (03 §10.7)
+	_storageView = [self makeView:vt format:_fmt->vk aspects:VK_IMAGE_ASPECT_COLOR_BIT levels:(uint32_t)_baseLevel count:1
+	                       layers:(uint32_t)_baseLayer count:(uint32_t)_layers mapping:{} usage:VK_IMAGE_USAGE_STORAGE_BIT];
+	if (_storageView) {
+		_storageSlot = vk->takeSlot(1);
+		vk->writeSlot(1, _storageSlot, _storageView, VK_NULL_HANDLE);
+	}
+	return _storageSlot;
+}
+
+// ---- MTLResource / MTLTexture properties ----
+- (id<MTLDevice>)device { return self.anaDevice; }
+- (MTLTextureType)textureType { return _type; }
+- (MTLPixelFormat)pixelFormat { return _pf; }
+- (NSUInteger)width { return _width; }
+- (NSUInteger)height { return _height; }
+- (NSUInteger)depth { return _depth; }
+- (NSUInteger)mipmapLevelCount { return _levels; }
+- (NSUInteger)sampleCount { return _samples; }
+- (NSUInteger)arrayLength { return _arrayLength; }
+- (MTLTextureUsage)usage { return _usage; }
+- (BOOL)isShareable { return NO; }
+- (BOOL)isFramebufferOnly { return _framebufferOnly; }
+- (void)setAnaFramebufferOnly:(BOOL)f { _framebufferOnly = f; }
+- (NSUInteger)firstMipmapInTail { return 0; }
+- (NSUInteger)tailSizeInBytes { return 0; }
+- (BOOL)isSparse { return NO; }
+- (BOOL)allowGPUOptimizedContents { return YES; }
+- (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
+- (MTLResourceID)gpuResourceID { MTLResourceID r; r._impl = ((uint64_t)self.sampledSlot << 32) | self.storageSlot; return r; }
+- (id<MTLTexture>)rootResource { return _parent ? (id<MTLTexture>)_parent.rootResource : self; }
+- (id<MTLTexture>)parentTexture { return _parent; }
+- (NSUInteger)parentRelativeLevel { return _parent ? _baseLevel - _parent->_baseLevel : 0; }
+- (NSUInteger)parentRelativeSlice { return _parent ? _baseLayer - _parent->_baseLayer : 0; }
+- (id<MTLBuffer>)buffer { return nil; }
+- (NSUInteger)bufferOffset { return 0; }
+- (NSUInteger)bufferBytesPerRow { return 0; }
+- (IOSurfaceRef)iosurface { return _img->surface; }
+- (NSUInteger)iosurfacePlane { return _img->plane; }
+- (MTLTextureSwizzleChannels)swizzle { return _swizzle; }
+- (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)((_options & MTLResourceCPUCacheModeMask) >> MTLResourceCPUCacheModeShift); }
+- (MTLStorageMode)storageMode { return (MTLStorageMode)((_options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift); }
+- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
+- (MTLResourceOptions)resourceOptions { return _options; }
+- (id<MTLHeap>)heap { return nil; }
+- (NSUInteger)heapOffset { return 0; }
+- (NSUInteger)allocatedSize { return (NSUInteger)_img->bytes; }
+- (void)makeAliasable {}
+- (BOOL)isAliasable { return NO; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
+
+// ---- views ----
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pf
+{
+	return [[AnaTexture alloc] initViewOf:self format:pf type:_type levels:NSMakeRange(0, _levels) slices:NSMakeRange(0, _layers) swizzle:_swizzle];
+}
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pf textureType:(MTLTextureType)t levels:(NSRange)l slices:(NSRange)s
+{
+	bool cube = t == MTLTextureTypeCube || t == MTLTextureTypeCubeArray;
+	bool parentCube = _type == MTLTextureTypeCube || _type == MTLTextureTypeCubeArray;
+	// slices count cube faces when either side is a cube (a cube's slices are its faces)
+	(void)cube;
+	(void)parentCube;
+	return [[AnaTexture alloc] initViewOf:self format:pf type:t levels:l slices:s swizzle:_swizzle];
+}
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pf textureType:(MTLTextureType)t levels:(NSRange)l slices:(NSRange)s
+                                        swizzle:(MTLTextureSwizzleChannels)sw
+{
+	return [[AnaTexture alloc] initViewOf:self format:pf type:t levels:l slices:s swizzle:sw];
+}
+- (id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)d
+{
+	return [[AnaTexture alloc] initViewOf:self format:d.pixelFormat type:d.textureType levels:d.levelRange slices:d.sliceRange swizzle:d.swizzle];
+}
+
+// ---- CPU access (R4.4.6): through a staging buffer, synchronously ----
+- (BOOL)copyRegion:(MTLRegion)region level:(NSUInteger)level slice:(NSUInteger)slice bytes:(void *)bytes
+       bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi toImage:(BOOL)up
+{
+	AnaVk *vk = self.anaDevice.vk;
+	NSUInteger tb = _fmt->bytes;
+	NSUInteger rowBytes = region.size.width * tb;
+	NSUInteger tight = rowBytes * region.size.height * region.size.depth;
+	if (!tight)
+		return YES;
+	if (!bpi)
+		bpi = bpr * region.size.height;
+	AnaAlloc st;
+	if (!vk->alloc(tight, true, st)) {
+		anaLog("texture copy: no staging memory");
+		return NO;
+	}
+	if (up)
+		for (NSUInteger z = 0; z < region.size.depth; z++)
+			for (NSUInteger y = 0; y < region.size.height; y++)
+				memcpy((uint8_t *)st.map + (z * region.size.height + y) * rowBytes, (const uint8_t *)bytes + z * bpi + y * bpr, rowBytes);
+	VkBufferImageCopy c{};
+	VkImageAspectFlags asp = _img->aspects;
+	if (asp == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+		asp = _pf == MTLPixelFormatX32_Stencil8 ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+	bool is3D = _type == MTLTextureType3D;
+	c.imageSubresource = {asp, (uint32_t)(_baseLevel + level), (uint32_t)(_baseLayer + (is3D ? 0 : slice)), 1};
+	c.imageOffset = {(int32_t)region.origin.x, (int32_t)region.origin.y, (int32_t)(is3D ? region.origin.z : 0)};
+	c.imageExtent = {(uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)(is3D ? region.size.depth : 1)};
+	VkImage image = _img->image;
+	VkBuffer sb = st.buf;
+	bool ok = vk->immediate([&](VkCommandBuffer cb) {
+		if (up)
+			vk->vkCmdCopyBufferToImage(cb, sb, image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+		else
+			vk->vkCmdCopyImageToBuffer(cb, image, VK_IMAGE_LAYOUT_GENERAL, sb, 1, &c);
+		VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT};
+		vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+		                         nullptr, 0, nullptr);
+	});
+	if (ok && !up)
+		for (NSUInteger z = 0; z < region.size.depth; z++)
+			for (NSUInteger y = 0; y < region.size.height; y++)
+				memcpy((uint8_t *)bytes + z * bpi + y * bpr, (const uint8_t *)st.map + (z * region.size.height + y) * rowBytes, rowBytes);
+	vk->free(st);
+	return ok;
+}
+
+- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes
+          bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi
+{
+	[self copyRegion:region level:level slice:slice bytes:(void *)bytes bytesPerRow:bpr bytesPerImage:bpi toImage:YES];
+}
+- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr
+{
+	[self copyRegion:region level:level slice:0 bytes:(void *)bytes bytesPerRow:bpr bytesPerImage:0 toImage:YES];
+}
+- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi fromRegion:(MTLRegion)region
+     mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
+{
+	[self copyRegion:region level:level slice:slice bytes:bytes bytesPerRow:bpr bytesPerImage:bpi toImage:NO];
+}
+- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bpr fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
+{
+	[self copyRegion:region level:level slice:0 bytes:bytes bytesPerRow:bpr bytesPerImage:0 toImage:NO];
+}
+
+// ---- IOSurface contents (R4.11.3) ----
+- (BOOL)hasSurface { return _img->surface != nullptr; }
+
+// before a command buffer uses the texture: the surface's CPU contents into the image if they changed
+- (void)uploadSurfaceIn:(VkCommandBuffer)cb staging:(uint64_t (^)(const void *, size_t, VkBuffer *, uint64_t *))upload
+{
+	AnaImage *im = _img.get();
+	if (!im->surface)
+		return;
+	std::lock_guard<std::mutex> g(im->surfaceLock);
+	uint32_t seed = IOSurfaceGetSeed(im->surface);
+	if (seed == im->lastSeed)
+		return;
+	IOSurfaceLock(im->surface, kIOSurfaceLockReadOnly, nullptr);
+	const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(im->surface, im->plane);
+	size_t pitch = IOSurfaceGetBytesPerRowOfPlane(im->surface, im->plane);
+	uint32_t w = im->extent.width, h = im->extent.height;
+	size_t row = (size_t)w * im->fmt->bytes;
+	if (!base) { // protected surfaces read as NULL (R4.11.4): nothing to upload
+		IOSurfaceUnlock(im->surface, kIOSurfaceLockReadOnly, nullptr);
+		im->lastSeed = seed;
+		return;
+	}
+	std::vector<uint8_t> tight(row * h);
+	for (uint32_t y = 0; y < h; y++)
+		memcpy(tight.data() + y * row, base + y * pitch, row);
+	IOSurfaceUnlock(im->surface, kIOSurfaceLockReadOnly, nullptr);
+	VkBuffer vb;
+	uint64_t off;
+	if (!upload(tight.data(), tight.size(), &vb, &off))
+		return;
+	AnaVk *vk = self.anaDevice.vk;
+	VkBufferImageCopy c{};
+	c.bufferOffset = off;
+	c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+	c.imageExtent = {w, h, 1};
+	vk->vkCmdCopyBufferToImage(cb, vb, im->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+	im->lastSeed = seed;
+}
+
+// after a command buffer wrote the texture: the image into the readback buffer (recorded in cb); returns the block
+// that copies it into the surface when the command buffer has completed
+- (dispatch_block_t)readbackSurfaceIn:(VkCommandBuffer)cb
+{
+	std::shared_ptr<AnaImage> keep = _img;
+	AnaImage *im = keep.get();
+	if (!im->surface)
+		return nil;
+	AnaVk *vk = self.anaDevice.vk;
+	uint32_t w = im->extent.width, h = im->extent.height;
+	size_t row = (size_t)w * im->fmt->bytes;
+	{
+		std::lock_guard<std::mutex> g(im->surfaceLock);
+		if (!im->readback.buf && !vk->alloc(row * h, true, im->readback)) {
+			anaLog("IOSurface texture: no readback memory");
+			return nil;
+		}
+	}
+	VkBufferImageCopy c{};
+	c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+	c.imageExtent = {w, h, 1};
+	vk->vkCmdCopyImageToBuffer(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, im->readback.buf, 1, &c);
+	return ^{
+		std::lock_guard<std::mutex> g(keep->surfaceLock);
+		IOSurfaceLock(keep->surface, 0, nullptr);
+		uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(keep->surface, keep->plane);
+		size_t pitch = IOSurfaceGetBytesPerRowOfPlane(keep->surface, keep->plane);
+		if (base)
+			for (uint32_t y = 0; y < h; y++)
+				memcpy(base + y * pitch, (const uint8_t *)keep->readback.map + y * row, row);
+		IOSurfaceUnlock(keep->surface, 0, nullptr);
+		keep->lastSeed = IOSurfaceGetSeed(keep->surface); // our own write: no upload next time
+	};
+}
+
+@end
