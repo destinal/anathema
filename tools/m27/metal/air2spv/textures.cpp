@@ -488,8 +488,47 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 		if (withSampler) i++;
 		if (tn.depth) i++; // depth word
 		Id coord = u32of(A(i++));
-		if (tn.cube)
-			throw Unsupported("read() of a cube texture (needs a 2D-array view, 03 §10.7)");
+		if (tn.cube) {
+			// no fetch from cube images: sample the texel's centre direction at that level with a nearest sampler
+			// (the default sampler group), which returns exactly that texel (03 §10.7)
+			Id face = u32of(A(i++));
+			Id cubeIdx = tn.arrayed ? u32of(A(i++)) : 0;
+			Value *lodV = A(i++);
+			int64_t access = constInt(A(i++));
+			if (i != nargs || access == 3)
+				throw Unsupported(access == 3 ? "read_write cube textures" : "unexpected operand layout of " + name);
+			char k = classOf(texelT);
+			b.capability(spv::CapabilityImageQuery);
+			Id it = imageType(k, 0, false, tn.dim, tn.arrayed);
+			Id img = loadImage(tex, false, it, keyOf(it), nu);
+			Id lod = u32of(lodV);
+			Id v2u = b.tVec(tU32, 2), v2f = b.tVec(f32, 2);
+			Id sz = b.op(spv::OpImageQuerySizeLod, tn.arrayed ? b.tVec(tU32, 3) : v2u, {img, lod});
+			if (tn.arrayed)
+				sz = b.op(spv::OpVectorShuffle, v2u, {sz, sz, 0, 1});
+			Id half = b.cFloatBits(f32, 0x3f000000), one = b.cFloatBits(f32, 0x3f800000), two = b.cFloatBits(f32, 0x40000000);
+			Id st = b.op(spv::OpFAdd, v2f, {b.op(spv::OpConvertUToF, v2f, {coord}), b.cComposite(v2f, {half, half})});
+			st = b.op(spv::OpFDiv, v2f, {st, b.op(spv::OpConvertUToF, v2f, {sz})});
+			st = b.op(spv::OpFSub, v2f, {b.op(spv::OpFMul, v2f, {st, b.cComposite(v2f, {two, two})}), b.cComposite(v2f, {one, one})});
+			Id S = b.op(spv::OpCompositeExtract, f32, {st, 0}), T = b.op(spv::OpCompositeExtract, f32, {st, 1});
+			Id nS = b.op(spv::OpFNegate, f32, {S}), nT = b.op(spv::OpFNegate, f32, {T}), nOne = b.op(spv::OpFNegate, f32, {one});
+			Id v3 = b.tVec(f32, 3);
+			// +X (1,-t,-s), -X (-1,-t,s), +Y (s,1,t), -Y (s,-1,-t), +Z (s,-t,1), -Z (-s,-t,-1)
+			Id dirs[6] = {b.op(spv::OpCompositeConstruct, v3, {one, nT, nS}), b.op(spv::OpCompositeConstruct, v3, {nOne, nT, S}),
+			              b.op(spv::OpCompositeConstruct, v3, {S, one, T}), b.op(spv::OpCompositeConstruct, v3, {S, nOne, nT}),
+			              b.op(spv::OpCompositeConstruct, v3, {S, nT, one}), b.op(spv::OpCompositeConstruct, v3, {nS, nT, nOne})};
+			Id dir = dirs[5];
+			for (int f = 4; f >= 0; f--)
+				dir = b.op(spv::OpSelect, v3, {b.op(spv::OpIEqual, tBool, {face, b.cU32((uint32_t)f)}), dirs[f], dir});
+			if (tn.arrayed)
+				dir = append(dir, 3, b.op(spv::OpConvertUToF, f32, {cubeIdx}), f32);
+			Id si = b.op(spv::OpSampledImage, b.tSampledImage(it),
+			             {img, loadSampler(b.cU64(0), ANA_SAMPLER_UNCLAMPED + (k == 'f' ? ANA_SAMPLER_PLAIN : ANA_SAMPLER_INTEGER), false)});
+			if (nu) b.decorate(si, spv::DecorationNonUniform);
+			Id rType = b.tVec(compType(k), 4);
+			Id r = b.op(spv::OpImageSampleExplicitLod, rType, {si, dir, spv::ImageOperandsLodMask, b.op(spv::OpConvertUToF, f32, {lod})});
+			return finish(r, k, rType);
+		}
 		Id layer = tn.arrayed ? u32of(A(i++)) : 0;
 		// the offset of the current form: 2D/3D, not multisampled; the layout tells by its length
 		Value *offV = nullptr;

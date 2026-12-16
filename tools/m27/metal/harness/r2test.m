@@ -50,7 +50,8 @@ static NSString *const kTexSource = @"#include <metal_stdlib>\n"
 	"kernel void k_array(texture2d_array<float> a [[texture(0)]], texture3d<float> v [[texture(1)]], texturecube<float> c [[texture(2)]],\n"
 	"                    sampler s [[sampler(0)]], device float4 *out [[buffer(0)]]) {\n"
 	"  out[0] = a.sample(s, float2(0.5), 1, level(0)); out[1] = a.read(uint2(0), 2); out[2] = v.sample(s, float3(0.5, 0.5, 0.75), level(0));\n"
-	"  out[3] = v.read(uint3(0, 0, 1)); out[4] = c.sample(s, float3(1, 0, 0), level(0)); out[5] = c.sample(s, float3(0, 0, -1), level(0)); }\n"
+	"  out[3] = v.read(uint3(0, 0, 1)); out[4] = c.sample(s, float3(1, 0, 0), level(0)); out[5] = c.sample(s, float3(0, 0, -1), level(0));\n"
+	"  out[6] = c.read(uint2(1, 2), 3); }\n"
 	"kernel void k_half(texture2d<half, access::read> t [[texture(0)]], texture2d<half, access::write> w [[texture(1)]], device half4 *out [[buffer(0)]]) {\n"
 	"  out[0] = t.read(uint2(1, 0)); w.write(half4(0.25h, 0.5h, 0.75h, 1.0h), uint2(0)); }\n"
 	"struct QOut { float4 pos [[position]]; float2 uv; };\n"
@@ -739,15 +740,19 @@ static void textureCases(void)
 			if (s < 2) [v replaceRegion:MTLRegionMake3D(0, 0, s, 4, 4, 1) mipmapLevel:0 slice:0 withBytes:px bytesPerRow:16 bytesPerImage:64];
 			[c replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 slice:s withBytes:px bytesPerRow:16 bytesPerImage:64];
 		}
-		id<MTLBuffer> out = [dev newBufferWithLength:6 * 16 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> out = [dev newBufferWithLength:7 * 16 options:MTLResourceStorageModeShared];
 		id<MTLSamplerState> nearest = samplerWith(MTLSamplerMinMagFilterNearest, MTLSamplerMipFilterNotMipmapped, MTLSamplerAddressModeClampToEdge, MTLCompareFunctionNever, 0);
+		// face 3 texel (1,2) gets its own green value, to check the read lands on that texel
+		uint8_t mark[4] = {130, 77, 0, 255};
+		[c replaceRegion:MTLRegionMake2D(1, 2, 1, 1) mipmapLevel:0 slice:3 withBytes:mark bytesPerRow:4 bytesPerImage:4];
 		BOOL ok = runKernel(kernelNamed(@"k_array"), MTLSizeMake(1, 1, 1), @[a, v, c], @[nearest], @[out]);
 		const float *o = out.contents;
-		float want[6] = {50, 90, 50, 50, 10, 210}; // slice 1, slice 2, z 0.75 -> slice 1, z 1, +X face 0, -Z face 5
+		float want[7] = {50, 90, 50, 50, 10, 210, 130}; // slice 1, slice 2, z 0.75 -> slice 1, z 1, +X face 0, -Z face 5, face 3 read
 		int bad = 0;
-		for (int i = 0; i < 6; i++) if (fabsf(o[4 * i] * 255 - want[i]) > 0.01f) bad++;
-		result("tex-dims", ok && !bad, @"2D array sample/read %.0f %.0f, 3D sample/read %.0f %.0f, cube +X %.0f -Z %.0f", o[0] * 255, o[4] * 255,
-		       o[8] * 255, o[12] * 255, o[16] * 255, o[20] * 255);
+		for (int i = 0; i < 7; i++) if (fabsf(o[4 * i] * 255 - want[i]) > 0.01f) bad++;
+		if (fabsf(o[25] * 255 - 77) > 0.01f) bad++;
+		result("tex-dims", ok && !bad, @"2D array sample/read %.0f %.0f, 3D sample/read %.0f %.0f, cube +X %.0f -Z %.0f read(face 3) %.0f/%.0f", o[0] * 255,
+		       o[4] * 255, o[8] * 255, o[12] * 255, o[16] * 255, o[20] * 255, o[24] * 255, o[25] * 255);
 	}
 	// half texels: read and write through texture2d<half>
 	{
