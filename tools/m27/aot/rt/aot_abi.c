@@ -1007,6 +1007,7 @@ void aot_enter_typed_c(eframe *f) {
     erec er = {c->erec, (u64)f->rsp - 8, save, save_v, save_sp};
     c->erec = &er;
     te->fn(c, (u32)te->entry);
+    if (aot_is_go()) aot_go_leave(c);
     c->erec = er.prev;
     /* an exception that no lifted frame took goes on in the x86 caller: aot_enter_typed resumes it */
     f->exc = CEXC(c);

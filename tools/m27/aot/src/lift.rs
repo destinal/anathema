@@ -364,6 +364,14 @@ impl<'a> Lifter<'a> {
             }
             let _ = writeln!(out, " }}");
         }
+        // Go: entry AOT_RESUME continues at the return site in CJMP(c) (the runtime's dispatch of a branch to it)
+        if let Some(rs) = self.p.resume.get(u.id).filter(|r| !r.is_empty()) {
+            let _ = write!(out, "  if (e == AOT_RESUME) {{ switch (CJMP(c) - IMG(0)) {{");
+            for &a in rs {
+                let _ = write!(out, " case 0x{:x}: goto L_{a:x};", a - self.m.base);
+            }
+            let _ = writeln!(out, " }} aot_bad_resume(c); return; }}");
+        }
         let mut prev: Option<u64> = None;
         for &a in &u.addrs {
             if let Some(pv) = prev {
@@ -587,6 +595,9 @@ impl<'a> Lifter<'a> {
     /// between it and its handler return one by one: the runtime either finds a landing pad for this call
     /// site (x0/x1 hold the exception and the selector, CEXC(c) is clear again) or pops the arm frame.
     fn eh_check(&self, u: usize, pc: u64) -> String {
+        if self.p.go {
+            return self.go_check(u, pc);
+        }
         let s = self.p.eh.site(pc);
         let key = s.key.wrapping_sub(self.m.base);
         match s.pad {
@@ -596,6 +607,23 @@ impl<'a> Lifter<'a> {
             // bit 0: this site has nothing to land on. For a range with one unwind rule the key is the
             // range start, so the compiler can share the block between the calls of a function.
             _ => format!(" if (EXC) {{ aot_eh_unwind(c, 0x{key:x} | 1); return; }}"),
+        }
+    }
+
+    /// What follows every call in a Go program: the exception check, a pending jump (CEXC tag AOT_JUMP, set by a
+    /// branch to a pc that is not a function start, typically a return site saved in a gobuf) and a return to some
+    /// other place than this return site (x30 is the pc `ret` went to). aot_go_after: 1 to land on the pad, 2 to go on
+    /// here (the jump's target is this return site), 0 to return (to the caller, which checks the same). The key is
+    /// always the call itself: the runtime compares its return site.
+    fn go_check(&self, u: usize, pc: u64) -> String {
+        let s = self.p.eh.site(pc);
+        let key = pc.wrapping_sub(self.m.base);
+        let ret = self.img(pc + 4);
+        match s.pad {
+            Some(lp) if self.p.unit_of.get(&lp) == Some(&u) => format!(
+                " if (EXC || c->x[30] != {ret}) {{ int r = aot_go_after(c, 0x{key:x}, {ret}); if (r == 1) goto L_{lp:x}; if (!r) return; }}"
+            ),
+            _ => format!(" if (EXC || c->x[30] != {ret}) {{ if (!aot_go_after(c, 0x{key:x} | 1, {ret})) return; }}"),
         }
     }
 
@@ -1806,6 +1834,8 @@ mod commpage_tests {
             tiny: vec![],
             data: vec![],
             eh: Default::default(),
+            go: false,
+            resume: vec![],
         }
     }
     fn at(words: &[u32], labels: &[u64], k: usize) -> Option<String> {
@@ -1909,6 +1939,8 @@ mod eh_tests {
             tiny: vec![],
             data: vec![],
             eh,
+            go: false,
+            resume: vec![],
         }
     }
 
@@ -1932,6 +1964,31 @@ mod eh_tests {
         // a DWARF rule depends on the pc, so the call names itself
         let p = prog(0x0300_0040);
         assert_eq!(lift(&p, &m, 1), "c->x[30] = IMG(0x1008); U_100001010(c, 0); if (EXC) { aot_eh_unwind(c, 0x1004 | 1); return; }");
+    }
+
+    #[test]
+    fn go_programs_check_for_pending_jumps_and_other_returns() {
+        // a Go program: after every call also a pending jump (CEXC = AOT_JUMP) and a `ret` to another pc than this
+        // return site go to the runtime, which says whether to land, go on here or return; the key is the call
+        let m = macho();
+        let mut p = prog(0x5400_0001);
+        p.go = true;
+        assert_eq!(
+            lift(&p, &m, 0),
+            "c->x[30] = IMG(0x1004); U_100001010(c, 0); if (EXC || c->x[30] != IMG(0x1004)) { int r = aot_go_after(c, 0x1000, IMG(0x1004)); if (r == 1) goto L_10000100c; if (!r) return; }"
+        );
+        assert_eq!(
+            lift(&p, &m, 1),
+            "c->x[30] = IMG(0x1008); U_100001010(c, 0); if (EXC || c->x[30] != IMG(0x1008)) { if (!aot_go_after(c, 0x1004 | 1, IMG(0x1008))) return; }"
+        );
+        // the unit can be entered at its calls' return sites (AOT_RESUME, the site in CJMP)
+        p.resume = vec![vec![BASE + 0x1004, BASE + 0x1008], vec![]];
+        let mut out = String::new();
+        Lifter::new(&m, &p).lift_unit(&p.units[0], &mut out);
+        assert!(
+            out.contains("if (e == AOT_RESUME) { switch (CJMP(c) - IMG(0)) { case 0x1004: goto L_100001004; case 0x1008: goto L_100001008; } aot_bad_resume(c); return; }"),
+            "{out}"
+        );
     }
 
     #[test]
