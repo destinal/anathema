@@ -34,7 +34,19 @@ const USAGE: &str = "usage: anathema-core <command>
   build --cache DIR --out DIR --password-stdin [--assets DIR] [--source PKG|URL] [--aot all|minimal|none] [--aot-backend cranelift|c] [--aot-from DIR] [--jobs N] [--size BYTES] [--user NAME] [--test-autologin] [--allow-dev-rt]
   write-stick --disk ID --confirm ID --out DIR [--allow-fixed]
   report [--out DIR] [--esp MOUNTPOINT] [--zip FILE]
+  licenses                the third party notices (ship them as LICENSES/THIRD_PARTY.txt with this program)
 disk ids come from `disks`; image:PATH writes a stick image file instead of a disk";
+
+/// The notices that have to go with a copy of this program and its bundle: THIRD_PARTY.md, the licence text the
+/// ACPI kext's code asks for, and those of the Rust crates compiled into our programs (tools/notices/crates.py). A bundle's LICENSES/THIRD_PARTY.txt is this (`anathema-core licenses`).
+pub fn third_party_notices() -> String {
+    format!(
+        "{}\n## ACPICA licence (AnathemaACPIPlatform.kext)\n\n{}\n{}",
+        include_str!("../../../THIRD_PARTY.md"),
+        include_str!("../../../tools/m27/kext/AnathemaACPIPlatform/acpica/LICENSE.BSD-3-Clause"),
+        include_str!("../../../THIRD_PARTY_CRATES.txt")
+    )
+}
 
 /// A failure with a code the front end can act on.
 #[derive(Debug)]
@@ -131,6 +143,11 @@ fn run(argv: &[String]) -> Result<i32> {
 /// The command line program: runs `argv` (without the program name), prints the events, a final `done` or `error`
 /// event, and returns the exit code.
 pub fn run_cli(argv: &[String]) -> i32 {
+    // plain text, no events: its output is saved as a file
+    if argv.first().is_some_and(|c| c == "licenses") {
+        print!("{}", third_party_notices());
+        return 0;
+    }
     match run(argv) {
         Ok(0) => {
             ev::emit(json!({"event": "done"}));
@@ -336,4 +353,15 @@ pub fn report(o: &ReportOptions) -> Result<()> {
         }
     }
     report::run(&a)
+}
+
+#[cfg(test)]
+mod notices_tests {
+    #[test]
+    fn the_shipped_notices_carry_the_licence_texts() {
+        let n = super::third_party_notices();
+        assert!(n.contains("Intel Corp") && n.contains("Redistributions in binary form"));
+        assert!(n.contains("## The Rust standard library") && n.contains("The Rust Project Developers"));
+        assert!(n.contains("## Rust crates compiled into") && n.contains("- sha2 ") && n.contains("Apache License"));
+    }
 }
