@@ -52,9 +52,11 @@ static void aot_free_cpu(void *p) {
     free((u8 *)c - CPU_PRE);
 }
 
+static int aot_key_ready;
 static void aot_key_init(void) {
     pthread_key_create(&aot_key, aot_free_cpu);
     aot_eh_init();
+    __atomic_store_n(&aot_key_ready, 1, __ATOMIC_RELEASE);
 }
 
 /* The serial console is the one place a crash report is always seen: launchd jobs have no stderr, and
@@ -662,9 +664,20 @@ cpu_t *aot_cpu(void) {
     return c;
 }
 
+/* aot_cpu on the way into lifted code, which every callback from x86 code takes: the thread's cpu_t straight from its
+ * TSD slot (what pthread_getspecific reads, %gs:key*8 on x86_64) once the key exists, without pthread_once's call */
+static inline cpu_t *aot_cpu_fast(void) {
+    if (__builtin_expect(__atomic_load_n(&aot_key_ready, __ATOMIC_ACQUIRE), 1)) {
+        cpu_t *c;
+        __asm__("movq %%gs:(,%1,8), %0" : "=r"(c) : "r"((u64)aot_key));
+        if (__builtin_expect(c != NULL, 1)) return c;
+    }
+    return aot_cpu();
+}
+
 /* x86 -> arm. Called from aot_enter with the caller's registers in f. */
 void aot_enter_c(eframe *f) {
-    cpu_t *c = aot_cpu();
+    cpu_t *c = aot_cpu_fast();
     u64 save[12];
     for (int i = 0; i < 12; i++)
         save[i] = c->x[19 + i];

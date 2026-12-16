@@ -265,6 +265,11 @@ struct Fx<'a, 'b, 'c> {
     wmask: u64,
     /// registers it did write (checked against wmask afterwards)
     wrote: u64,
+    /// SSA mode: the vector registers loaded at entry (and after calls) and stored at exits, and the ones this lift used
+    vread: u32,
+    vwrite: u32,
+    vread_seen: u32,
+    vwrite_seen: u32,
     touched_flags: bool,
     /// values that are exactly what c holds for that register (loaded and not changed): no store needed
     clean: HashMap<Value, u8>,
@@ -329,13 +334,19 @@ fn lift_fn(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilderCo
         }
     }
     let mut fl = false;
-    for _ in 0..3 {
-        let (f, wrote, touched) = lift_once(lf, n, u, fbc, wmask, fl, fc)?;
-        if wrote & !wmask == 0 && (touched == fl) {
+    // vector registers (SSA mode): the ones the unit reads (loaded at entry) and writes (stored at exits), found the same
+    // way. All 32 were loaded and stored at every entry and exit, which made a small callback (a qsort comparator)
+    // move half a kilobyte through memory per call.
+    let (mut vread, mut vwrite) = (0u32, 0u32);
+    for _ in 0..4 {
+        let (f, wrote, touched, vr, vw) = lift_once(lf, n, u, fbc, wmask, fl, vread, vwrite, fc)?;
+        if wrote & !wmask == 0 && touched == fl && vr & !vread == 0 && vw & !vwrite == 0 {
             return Ok(f);
         }
         wmask |= wrote;
         fl = touched;
+        vread |= vr;
+        vwrite |= vw;
     }
     Err("unstable register set".into())
 }
@@ -348,7 +359,18 @@ fn reg_slot(r: u8) -> u32 {
     }
 }
 
-fn lift_once(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilderContext, wmask: u64, fl: bool, fc: cranelift_codegen::isa::TargetFrontendConfig) -> R<(ir::Function, u64, bool)> {
+#[allow(clippy::too_many_arguments)]
+fn lift_once(
+    lf: &mut Lifter,
+    n: &Names<'_>,
+    u: &Unit,
+    fbc: &mut FunctionBuilderContext,
+    wmask: u64,
+    fl: bool,
+    vread: u32,
+    vwrite: u32,
+    fc: cranelift_codegen::isa::TargetFrontendConfig,
+) -> R<(ir::Function, u64, bool, u32, u32)> {
     let mut func = ir::Function::with_name_signature(UserFuncName::user(0, u.entries[0] as u32), unit_sig());
     func.dfg.alias_regions.insert(ir::AliasRegionData { user_id: 1, description: "cpu".into() });
     let b = FunctionBuilder::new(&mut func, fbc);
@@ -374,6 +396,10 @@ fn lift_once(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilder
         fl,
         wmask,
         wrote: 0,
+        vread,
+        vwrite,
+        vread_seen: 0,
+        vwrite_seen: 0,
         touched_flags: false,
         clean: HashMap::new(),
         labels: HashMap::new(),
@@ -397,7 +423,7 @@ fn lift_once(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilder
         terminated: false,
     };
     let r = fx.body();
-    let (wrote, touched) = (fx.wrote, fx.touched_flags);
+    let (wrote, touched, vr, vw) = (fx.wrote, fx.touched_flags, fx.vread_seen, fx.vwrite_seen);
     if r.is_err() {
         fx.lf.unsup = unsup_before.0;
         fx.lf.dead_unsup = unsup_before.1;
@@ -419,7 +445,7 @@ fn lift_once(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilder
     }
     fx.b.seal_all_blocks();
     fx.b.finalize(fc);
-    Ok((func, wrote, touched))
+    Ok((func, wrote, touched, vr, vw))
 }
 
 impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
@@ -651,6 +677,10 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             return;
         }
         for r in 0..32u8 {
+            // a register written on some paths only is stored at every exit: it needs its value from c on the others
+            if (self.vread | self.vwrite) & (1 << r) == 0 {
+                continue;
+            }
             let v = self.b.ins().load(I8X16, trusted(), self.c, OFF_V + 16 * r as i32);
             self.vclean.insert(v, r);
             self.b.def_var(self.vv[r as usize], v);
@@ -717,6 +747,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             return;
         }
         for r in 0..32u8 {
+            if self.vwrite & (1 << r) == 0 {
+                continue;
+            }
             let v = self.b.use_var(self.vv[r as usize]);
             if self.vclean.get(&v) != Some(&r) {
                 self.b.ins().store(trusted(), v, self.c, OFF_V + 16 * r as i32);
@@ -1206,6 +1239,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     }
     fn vfull(&mut self, r: u8) -> Value {
         if !self.ebb {
+            self.vread_seen |= 1 << r;
             return self.b.use_var(self.vv[r as usize]);
         }
         if let Some(v) = self.vcache[r as usize] {
@@ -1218,6 +1252,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     fn vput(&mut self, r: u8, v: Value) {
         let v = self.cast(I8X16, v);
         if !self.ebb {
+            self.vwrite_seen |= 1 << r;
             self.b.def_var(self.vv[r as usize], v);
             return;
         }
