@@ -6,7 +6,7 @@ export SRC_ROOT
 need_sign() {
 	if [ -z "${M27AOT:-}" ]; then
 		M27AOT=$WORK/aot-target/release/m27aot
-		[ -x "$M27AOT" ] || { log "building m27aot ($AOT_DIR)"; ( cd "$AOT_DIR" && CARGO_TARGET_DIR=$WORK/aot-target cargo build --release -q ); }
+		[ -x "$M27AOT" ] || M27AOT=$(m27aot_build)
 	fi
 	[ -x "$M27AOT" ] || die "no m27aot at $M27AOT"
 	export M27AOT PATH="$P/portable/bin:$PATH"

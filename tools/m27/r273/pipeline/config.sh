@@ -33,6 +33,51 @@ die() { log "ERROR: $*"; exit 1; }
 case $M27_AUTOLOGIN in 0|1) ;; *) die "M27_AUTOLOGIN=$M27_AUTOLOGIN (0 or 1)";; esac
 export M27_AUTOLOGIN
 
+# m27aot: Cranelift for program code, clang for the glue, m27aot's default vector mode.
+#   AOT_BACKEND=cranelift (default; m27aot built with the cargo feature cranelift) or c (every unit as C through clang,
+#     the earlier backend).
+#   AOT_GLUE=clang (default) keeps clang for the glue Cranelift's units need (entry stubs, tables, bridges:
+#     M27AOT_CL_CGLUE=1): a system whose glue Cranelift wrote itself (AOT_GLUE=cranelift, m27aot's own default) crashed
+#     launchd at boot (26C62, 2026-12-16). clang >= 17 is needed either way.
+#   M27AOT_CL_VMEM (vector registers written to cpu_t at once) is never passed on: with it the Dock ran but was never
+#     drawn (26C62, 2026-12-16), and m27aot refuses it.
+: "${AOT_BACKEND:=cranelift}" "${AOT_GLUE:=clang}"
+unset M27AOT_CL_VMEM
+case $AOT_BACKEND in
+	cranelift) : "${AOT_FEATURES=cranelift}" ;;
+	c) : "${AOT_FEATURES=}" ;;
+	*) die "AOT_BACKEND=$AOT_BACKEND (cranelift or c)" ;;
+esac
+case $AOT_GLUE in
+	clang) export M27AOT_CL_CGLUE=1 ;;
+	cranelift) unset M27AOT_CL_CGLUE ;;
+	*) die "AOT_GLUE=$AOT_GLUE (clang or cranelift)" ;;
+esac
+export AOT_BACKEND AOT_GLUE AOT_FEATURES
+# m27aot_build: m27aot from $AOT_DIR into $WORK/aot-target with $AOT_FEATURES (every step builds it the same way, so
+# one step's build is never replaced by another's without the feature); prints its path
+m27aot_build() {
+	command -v cargo > /dev/null || die "set M27AOT to a built m27aot, or install cargo (rustup, rustc >= 1.75)"
+	log "building m27aot ($AOT_DIR${AOT_FEATURES:+, features $AOT_FEATURES})"
+	( cd "$AOT_DIR" && CARGO_TARGET_DIR=$WORK/aot-target cargo build --release -q ${AOT_FEATURES:+--features "$AOT_FEATURES"} ) >&2
+	echo "$WORK/aot-target/release/m27aot"
+}
+# aot_rt_check M27AOT RT_OBJS: the prebuilt runtime objects were built from this m27aot's own rt sources (rt.stamp ==
+# m27aot --rt-stamp). Objects of older sources lack helpers newer code calls (Cranelift's aot_x_frecpe, aot_x_h2f, ...),
+# which only shows as a failed link or a trap much later. Prints the two stamps when they differ; an m27aot without
+# its sources (or from before --rt-stamp) cannot say, and is let through with a warning.
+aot_rt_check() {
+	local want have
+	want=$("$1" --rt-stamp 2>/dev/null) || { log "warning: $1 does not know its runtime sources; $2 not checked"; return 0; }
+	have=$(tr -d '[:space:]' < "$2/rt.stamp" 2>/dev/null || true)
+	[ "$have" = "$want" ] || { echo "rt.stamp ${have:-missing}, m27aot's sources $want"; return 1; }
+}
+# aot_backend_check M27AOT: it has $AOT_BACKEND (m27aot --backends; one from before that switch answers nothing)
+aot_backend_check() {
+	"$1" --backends 2>/dev/null | grep -qx "$AOT_BACKEND" \
+		|| die "$1 has no $AOT_BACKEND backend (build it with: cargo build --release --features cranelift; or AOT_BACKEND=c)"
+}
+
 # A missing line in aot_targets.txt can also mean that 27.3 already has an Intel slice.
 bootlog_targets() {
 	local extras rel
