@@ -18,6 +18,12 @@ pub struct Ctx {
     pub aot_backend: String,
 }
 
+/// `--deterministic`: the volume and container UUIDs and the image's own time stamps (as native-core's build.rs).
+const TEST_TIME_NS: u64 = 1_796_594_400_000_000_000;
+const TEST_VOL_UUID: [u8; 16] = [0x4e, 0x41, 0x54, 0x49, 0x56, 0x45, 0x40, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 1];
+const TEST_NX_UUID: [u8; 16] = [0x4e, 0x41, 0x54, 0x49, 0x56, 0x45, 0x40, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 2];
+const TEST_PREBOOT_UUID: [u8; 16] = [0x4e, 0x41, 0x54, 0x49, 0x56, 0x45, 0x40, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 3];
+
 struct Steps {
     done: PathBuf,
     key: String,
@@ -217,28 +223,50 @@ pub fn run(a: &Args) -> Result<()> {
     let apfs = ctx.out.join("apfs.img");
     let uuid_file = ctx.out.join("volume-uuid");
     let size_arg = a.opt("size").map(str::to_string);
+    // files decmpfs-compressed (zlib) as Apple's own volume has them (anathema_media::compress); --no-compress writes
+    // them plain. The Cranelift translations alone would not fit the smallest 32 GB stick otherwise
+    let compress = !a.flag("no-compress");
+    let deterministic = a.flag("deterministic");
     // "auto3": sized from the writer's block estimate + HEADROOM
-    steps.run("apfs", "Writing the macOS volume", size_arg.as_deref().unwrap_or("auto3"), || {
+    steps.run("apfs", "Writing the macOS volume", size_arg.as_deref().unwrap_or(if compress { "auto3 compress" } else { "auto3" }), || {
         // a stale value must never describe a new image
         let _ = std::fs::remove_file(ctx.out.join("apfs.used"));
         let m = apfs_tree::parse_manifest(&std::fs::read_to_string(&manifest)?)?;
-        let (t, stats) = apfs_tree::load(&tree, &m)?;
+        let (mut t, stats) = apfs_tree::load(&tree, &m)?;
         ev::log(format!("{} inodes ({} with ownership from the installer)", t.inodes.len(), stats.from_manifest));
+        let spill = ctx.out.join("compress.spill");
+        if compress {
+            let t0 = std::time::Instant::now();
+            let st = anathema_media::compress::compress(&mut t, &spill, ctx.jobs)?;
+            ev::log(format!(
+                "compressed {} files ({} inline, {} in resource forks; {} left as they were): {:.2} GB of blocks -> {:.2} GB, {:.0} s",
+                st.files,
+                st.inline,
+                st.forks,
+                st.kept,
+                (st.blocks_before * 4096) as f64 / 1e9,
+                (st.blocks_after * 4096) as f64 / 1e9,
+                t0.elapsed().as_secs_f64()
+            ));
+        }
         let size = match &size_arg {
             Some(s) => s.parse::<u64>().context("--size is a number of bytes")?,
             None => container_size(&t),
         };
-        let vol_uuid = apfs_tree_write::random_uuid(source_id.as_bytes());
+        // --deterministic (tests): the image step's own random and clock values are fixed, so writing the same tree
+        // twice gives the same bytes (the account's values come from the root step and are not fixed here)
+        let vol_uuid = if deterministic { TEST_VOL_UUID } else { apfs_tree_write::random_uuid(source_id.as_bytes()) };
         let opts = apfs_tree_write::Opts {
             size: Some(size),
             vol_uuid,
-            nx_uuid: apfs_tree_write::random_uuid(&vol_uuid),
+            nx_uuid: if deterministic { TEST_NX_UUID } else { apfs_tree_write::random_uuid(&vol_uuid) },
             volname: "M27".into(),
             case_sensitive: false,
             role: 0,
             // every Mac has one; without it init_featureflags aborts at boot
-            preboot: Some(apfs_tree_write::random_uuid(b"preboot")),
+            preboot: Some(if deterministic { TEST_PREBOOT_UUID } else { apfs_tree_write::random_uuid(b"preboot") }),
             gpt: false,
+            time: deterministic.then_some(TEST_TIME_NS),
         };
         let part = apfs.with_extension("img.part");
         let r = apfs_tree_write::write(&t, &part, &opts)?;
@@ -251,6 +279,8 @@ pub fn run(a: &Args) -> Result<()> {
         let used_part = ctx.out.join("apfs.used.part");
         std::fs::write(&used_part, format!("{}\n", r.used_blocks * 4096 + r.part_offset))?;
         std::fs::rename(&used_part, &used)?;
+        // the volume holds the compressed resource forks now
+        let _ = std::fs::remove_file(&spill);
         std::fs::write(&uuid_file, apfs_tree_write::fmt_uuid(&vol_uuid).to_uppercase())?;
         ev::log(format!(
             "{} files, {:.1} GB, container {:.2} GB of which {:.2} GB used ({:.2} GB free; estimate {:.2} GB)",
@@ -306,6 +336,7 @@ mod tests {
             role: 0,
             preboot: Some([3; 16]),
             gpt: false,
+            time: None,
         };
         let r = apfs_tree_write::write(&t, &d.join("apfs.img"), &opts).unwrap();
         let est = apfs_tree_write::estimate_blocks(&t);
