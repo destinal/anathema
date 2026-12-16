@@ -57,6 +57,19 @@
 			<key>IOProviderClass</key>
 			<string>IOPCIDevice</string>
 		</dict>
+		<key>AnathemaMetalProbe</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.accel</string>
+			<key>IOClass</key>
+			<string>AnathemaMetalProbe</string>
+			<key>IOMatchCategory</key>
+			<string>IOAccelerator</string>
+			<key>IOProviderClass</key>
+			<string>IOResources</string>
+			<key>IOUserClientEntitlements</key>
+			<false/>
+		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>
@@ -72,6 +85,8 @@
 		<string>1.0</string>
 		<key>com.apple.iokit.IOPCIFamily</key>
 		<string>2.0</string>
+		<key>com.apple.kpi.bsd</key>
+		<string>9.0</string>
 		<key>com.apple.kpi.iokit</key>
 		<string>9.0</string>
 		<key>com.apple.kpi.libkern</key>
