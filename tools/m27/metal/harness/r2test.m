@@ -942,10 +942,10 @@ static void textureCases(void)
 	}
 	// linear textures over buffers: read one, write another, the buffers see the texels
 	{
-		id<MTLBuffer> rb = [dev newBufferWithLength:16 * 32 options:MTLResourceStorageModeShared];
-		id<MTLBuffer> wb = [dev newBufferWithLength:16 * 32 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> rb = [dev newBufferWithLength:16 * 128 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> wb = [dev newBufferWithLength:16 * 128 options:MTLResourceStorageModeShared];
 		uint8_t *rp = rb.contents;
-		for (int i = 0; i < 16 * 32; i++) rp[i] = (uint8_t)(i * 3);
+		for (int i = 0; i < 16 * 128; i++) rp[i] = (uint8_t)(i * 3);
 		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
 		td.usage = MTLTextureUsageShaderRead;
 		td.storageMode = MTLStorageModeShared;
