@@ -1612,6 +1612,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn table_base_hoisted_out_of_the_loop_and_set_again_after_a_call() {
+        // PCRE2's find_minlength: the base is set by adr once, before the loop (hoisted), and set again by the same adr
+        // after a case's call, which clobbers it; another case goes round without touching it. Main had the dispatch
+        // unresolved (nj-test: "indirect branch ... is not a known function start"); #238's same-value rule resolves it.
+        //   0: adr x15, table  1: ldrb w8, [x19]  2: cmp w8, #1  3: b.hi 12  4: adr x9, 8
+        //   5: ldrh w10, [x15, x8, lsl #1]  6: add x9, x9, x10, lsl #2  7: br x9
+        //   8: bl 13  9: adr x15, table  10: b 1  11: b 1  12: ret  13: ret (another function)
+        // table = [0, 3]: 8, 11
+        let adr = |rd: u32, at: u64, to: u64| {
+            let imm = to as i64 - (CODE + 4 * at) as i64;
+            0x1000_0000 | ((imm as u32 & 3) << 29) | ((((imm >> 2) as u32) & 0x7_ffff) << 5) | rd
+        };
+        let table = 0x1_0000_4100;
+        let code = [
+            adr(15, 0, table),
+            0x3940_0268,
+            0x7100_051f,
+            0x5400_0128,
+            adr(9, 4, CODE + 32),
+            0x7868_79ea,
+            0x8b0a_0929,
+            0xd61f_0120,
+            0x9400_0005,
+            adr(15, 9, table),
+            b(-9),
+            b(-10),
+            RET,
+            RET,
+        ];
+        let p = with_table(&code, &[CODE, CODE + 52], &[0, 0, 3, 0]);
+        match p.resolved.get(&(CODE + 28)) {
+            Some(Resolved::Table(t)) => assert_eq!(t, &vec![CODE + 32, CODE + 44]),
+            other => panic!("br x9 not resolved to the table: {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
     fn table_base_jumped_over_to_the_dispatch_and_a_call_that_never_returns() {
         // neohtop: the base is set and the code jumps to the dispatch; the code in between (in address order) is
         // entered from elsewhere and ends in a call to a panic wrapper that never returns.
