@@ -250,9 +250,6 @@ pub(crate) fn flat(rel: &str) -> String {
     rel.replace(['/', ' '], "_")
 }
 
-/// Builds every listed arm64-only binary with m27aot, several at a time. OUT/list.tsv names the ones that built;
-/// a build that already exists is kept, so an interrupted step resumes.
-/// `from` holds results of an earlier m27aot run (the same flat `<path>.x86` names), used instead of recompiling.
 /// Whether m27aot may use FMA3 (its M27AOT_X86_FMA switch). Only an explicit "1" from whoever runs the core turns it on:
 /// an image can be built on one machine and booted on another. The core sets the variable for every m27aot run, so
 /// nothing else decides it, and writes what the image needs to the boot partition (kc::esp).
@@ -260,6 +257,9 @@ pub(crate) fn x86_fma() -> bool {
     std::env::var_os("M27AOT_X86_FMA").is_some_and(|v| v == "1")
 }
 
+/// Builds every listed arm64-only binary with m27aot, several at a time. OUT/list.tsv names the ones that built;
+/// a build that already exists is kept, so an interrupted step resumes.
+/// `from` holds results of an earlier m27aot run (the same flat `<path>.x86` names), used instead of recompiling.
 pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()> {
     fs::create_dir_all(out)?;
     let all = layers(&ctx.out.join("inputs"))?;
