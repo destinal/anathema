@@ -265,6 +265,12 @@ impl<'a> Lifter<'a> {
 
     /// The C value of an address `adr`/`add` computes at `pc`, when entries.rs decided it: the stub of an entry that has
     /// no room for a jump, or the plain arm address of a sum on top of one.
+    /// What code_ref decided at `pc`: the arm address, and whether it is an entry without room (its stub stands for it).
+    pub(crate) fn code_target(&self, pc: u64) -> Option<(u64, bool)> {
+        let t = *self.refs.sites.get(&pc)?;
+        Some((t, self.noroom.contains(&t)))
+    }
+
     fn code_ref(&self, pc: u64) -> Option<String> {
         let t = *self.refs.sites.get(&pc)?;
         Some(if self.noroom.contains(&t) { format!("(u64)S_{t:x}") } else { self.img(t) })
@@ -547,6 +553,11 @@ impl<'a> Lifter<'a> {
     /// The bridge for the call at `pc` when its import is one the generic bridge would handle and the call site shows that
     /// this is not enough.
     fn hinted_call(&mut self, u: usize, pc: u64, i: usize) -> Option<String> {
+        self.hinted_bridge(u, pc, i).map(|b| format!("{b}(c);"))
+    }
+
+    /// The name of that bridge (both backends).
+    pub(crate) fn hinted_bridge(&mut self, u: usize, pc: u64, i: usize) -> Option<String> {
         let name = &self.m.imports[i].name;
         let h = self.hints.get(&pc).copied().unwrap_or_default();
         let plain = matches!(crate::bridge::classify(name), crate::bridge::Kind::Generic);
@@ -559,7 +570,7 @@ impl<'a> Lifter<'a> {
         }
         self.used_imports.insert(i);
         self.hinted.insert((i, x));
-        Some(format!("{}(c);", x.bridge(i)))
+        Some(x.bridge(i))
     }
 
     fn import_call(&mut self, i: usize) -> String {

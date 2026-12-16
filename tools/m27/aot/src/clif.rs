@@ -73,7 +73,10 @@ fn rt_index(name: &str) -> usize {
 }
 
 /// What the threads that build functions need to name other symbols.
-struct Names {
+struct Names<'m> {
+    /// for symbols only known while lifting (hinted bridges, entry stubs): declared under the lock
+    module: &'m Mutex<ObjectModule>,
+    typed: &'m (dyn Fn(&u64) -> bool + Sync),
     unit: Vec<FuncId>,
     bridge: Vec<FuncId>,
     rt: Vec<FuncId>,
@@ -86,6 +89,8 @@ pub struct Output {
     /// units left to the C backend
     pub fallback: Vec<usize>,
     pub used_imports: BTreeSet<usize>,
+    /// bridges for call sites with hints (lift.rs hinted_bridge), emitted by the C side as today
+    pub hinted: BTreeSet<(usize, crate::bridge::Extra)>,
     /// instruction kind -> number of units that fell back because of it
     pub why: HashMap<String, usize>,
     pub insns_done: usize,
@@ -124,7 +129,8 @@ fn sysv_sig(params: &[Type], ret: Option<Type>) -> Signature {
 }
 
 /// Build the object for every unit this backend can lift; the rest is returned as fallback.
-pub fn build(m: &Macho, p: &Program, jobs: usize) -> Result<Output, String> {
+/// `proto`: the C lifter as main.rs configured it (call-site hints, entries without room); each thread lifts with a copy.
+pub fn build(m: &Macho, p: &Program, jobs: usize, proto: &Lifter, typed: &(dyn Fn(&u64) -> bool + Sync)) -> Result<Output, String> {
     let isa = isa()?;
     let builder = ObjectBuilder::new(isa.clone(), "m27aot-clif", cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?;
     let mut module = ObjectModule::new(builder);
@@ -147,18 +153,23 @@ pub fn build(m: &Macho, p: &Program, jobs: usize) -> Result<Output, String> {
         .map_err(|e| e.to_string())?;
     let img = module.declare_data("__aot_img", Linkage::Import, false, false).map_err(|e| e.to_string())?;
     let cp_zero = module.declare_data("aot_cp_zero", Linkage::Import, false, false).map_err(|e| e.to_string())?;
-    let names = Names { unit, bridge, rt, img, cp_zero };
+    let module = Mutex::new(module);
+    let names = Names { module: &module, typed, unit, bridge, rt, img, cp_zero };
 
     // build and compile in parallel; define in the module (single-threaded) afterwards, in unit order
     let next = AtomicUsize::new(0);
     type Done = (usize, Result<(Vec<u8>, u32, Vec<ModuleReloc>), String>);
     let results: Mutex<Vec<Done>> = Mutex::new(vec![]);
     let used: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+    let hinted: Mutex<BTreeSet<(usize, crate::bridge::Extra)>> = Mutex::new(BTreeSet::new());
     let verbose = std::env::var_os("M27AOT_CL_LOG").is_some();
     std::thread::scope(|sc| {
         for _ in 0..jobs.max(1) {
             sc.spawn(|| {
                 let mut lf = Lifter::new(m, p);
+                lf.hints = proto.hints.clone();
+                lf.noroom = proto.noroom.clone();
+                lf.refs = proto.refs.clone();
                 let mut fbc = FunctionBuilderContext::new();
                 let mut ctx = cranelift_codegen::Context::new();
                 let mut mine = vec![];
@@ -195,15 +206,20 @@ pub fn build(m: &Macho, p: &Program, jobs: usize) -> Result<Output, String> {
                 }
                 results.lock().unwrap().extend(mine);
                 used.lock().unwrap().extend(lf.used_imports.iter().copied());
+                hinted.lock().unwrap().extend(lf.hinted.iter().copied());
             });
         }
     });
+    let unit_ids = names.unit.clone();
+    drop(names);
+    let mut module = module.into_inner().unwrap();
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|r| r.0);
     let mut out = Output {
         obj: vec![],
         fallback: vec![],
         used_imports: used.into_inner().unwrap(),
+        hinted: hinted.into_inner().unwrap(),
         why: HashMap::new(),
         insns_done: 0,
         insns_fallback: 0,
@@ -211,7 +227,7 @@ pub fn build(m: &Macho, p: &Program, jobs: usize) -> Result<Output, String> {
     for (k, r) in results {
         match r {
             Ok((bytes, align, relocs)) => {
-                module.define_function_bytes(names.unit[k], align as u64, &bytes, &relocs).map_err(|e| e.to_string())?;
+                module.define_function_bytes(unit_ids[k], align as u64, &bytes, &relocs).map_err(|e| e.to_string())?;
                 out.insns_done += p.units[k].addrs.len();
             }
             Err(e) => {
@@ -229,7 +245,7 @@ pub fn build(m: &Macho, p: &Program, jobs: usize) -> Result<Output, String> {
 /// Lifting state of one unit.
 struct Fx<'a, 'b, 'c> {
     lf: &'a mut Lifter<'c>,
-    n: &'a Names,
+    n: &'a Names<'a>,
     u: &'a Unit,
     b: FunctionBuilder<'b>,
     c: Value,
@@ -279,7 +295,7 @@ fn guest() -> MemFlagsData {
 
 type R<T> = Result<T, String>;
 
-fn lift_fn(lf: &mut Lifter, n: &Names, u: &Unit, fbc: &mut FunctionBuilderContext, fc: cranelift_codegen::isa::TargetFrontendConfig) -> R<ir::Function> {
+fn lift_fn(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilderContext, fc: cranelift_codegen::isa::TargetFrontendConfig) -> R<ir::Function> {
     // first try: what cfg says the unit writes, no flags. If the unit turned out to write more, or to use the
     // flags, once more with that known (the C backend decides the flags the same way)
     let mut wmask = 0u64;
@@ -315,7 +331,7 @@ fn reg_slot(r: u8) -> u32 {
     }
 }
 
-fn lift_once(lf: &mut Lifter, n: &Names, u: &Unit, fbc: &mut FunctionBuilderContext, wmask: u64, fl: bool, fc: cranelift_codegen::isa::TargetFrontendConfig) -> R<(ir::Function, u64, bool)> {
+fn lift_once(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilderContext, wmask: u64, fl: bool, fc: cranelift_codegen::isa::TargetFrontendConfig) -> R<(ir::Function, u64, bool)> {
     let mut func = ir::Function::with_name_signature(UserFuncName::user(0, u.entries[0] as u32), unit_sig());
     func.dfg.alias_regions.insert(ir::AliasRegionData { user_id: 1, description: "cpu".into() });
     let b = FunctionBuilder::new(&mut func, fbc);
@@ -387,6 +403,37 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let f = self.b.import_function(ExtFuncData { name: ExternalName::user(name), signature: sig, colocated: true, patchable: false });
         self.funcs.insert((ns, idx), f);
         f
+    }
+    /// a symbol declared while lifting (named in the module under its lock), called or addressed colocated
+    fn named_ref(&mut self, name: &str, sig: Signature) -> FuncRef {
+        let id = self.n.module.lock().unwrap().declare_function(name, Linkage::Import, &sig).unwrap();
+        if let Some(&f) = self.funcs.get(&(3, id.as_u32())) {
+            return f;
+        }
+        let uname = self.b.func.declare_imported_user_function(UserExternalName::new(0, id.as_u32()));
+        let sig = self.b.import_signature(sig);
+        let f = self.b.import_function(ExtFuncData { name: ExternalName::user(uname), signature: sig, colocated: true, patchable: false });
+        self.funcs.insert((3, id.as_u32()), f);
+        f
+    }
+    fn call_bridge_named(&mut self, name: &str) {
+        let f = self.named_ref(name, sysv_sig(&[I64], None));
+        self.b.ins().call(f, &[self.c]);
+    }
+    /// lift.rs code_ref: the stub of an entry without room for a jump (E_/T_), or the arm address
+    fn code_ref(&mut self, pc: u64) -> Option<Value> {
+        let (t, noroom) = self.lf.code_target(pc)?;
+        if !noroom {
+            return Some(self.img(t));
+        }
+        let k = if (self.n.typed)(&t) { 'T' } else { 'E' };
+        let f = self.named_ref(&format!("{k}_{t:x}"), sysv_sig(&[], None));
+        Some(self.b.ins().func_addr(I64, f))
+    }
+    fn h2f(&mut self, r: u8) -> Value {
+        let h = self.lane(r, 1, 0);
+        let h = self.b.ins().uextend(I32, h);
+        self.rt("aot_x_h2f", &[h]).unwrap()
     }
     fn unit_ref(&mut self, uid: usize) -> FuncRef {
         self.fref(0, uid as u32, unit_sig())
@@ -741,14 +788,6 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.lf.used_imports.insert(i);
         let f = self.fref(1, i as u32, sysv_sig(&[I64], None));
         self.b.ins().call(f, &[self.c]);
-    }
-    fn sret_shift(&mut self) {
-        for k in (1..8u8).rev() {
-            let v = self.x(k - 1);
-            self.setx(k, v);
-        }
-        let v = self.x(8);
-        self.setx(0, v);
     }
 
     // ---- conditions and flags
@@ -2009,11 +2048,18 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         use Insn::*;
         match *ins {
             Adr { rd, imm } => {
-                let v = self.img((pc as i64 + imm) as u64);
+                let v = match self.code_ref(pc) {
+                    Some(v) => v,
+                    None => self.img((pc as i64 + imm) as u64),
+                };
                 self.setx(rd, v)
             }
             Adrp { rd, imm } => {
                 let v = self.img(((pc & !0xfff) as i64 + imm) as u64);
+                self.setx(rd, v)
+            }
+            AddSubImm { set: false, rd, .. } if self.lf.code_target(pc).is_some() => {
+                let v = self.code_ref(pc).unwrap();
                 self.setx(rd, v)
             }
             AddSubImm { sf, sub, set, rd, rn, imm } => {
@@ -2461,19 +2507,35 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             }
             Prfm | Hint { .. } | Pac { zero: None } | MsrImm { .. } => {}
             B { off } => {
-                self.jump_to((pc as i64 + off) as u64, pc);
+                let t = (pc as i64 + off) as u64;
+                let uid = self.u.id;
+                let hinted = self.lf.p.stub_import(t).filter(|_| self.lf.hints.contains_key(&pc)).and_then(|i| self.lf.hinted_bridge(uid, pc, i));
+                match hinted {
+                    Some(b) => {
+                        self.sync();
+                        self.fsave();
+                        self.call_bridge_named(&b);
+                        self.ret();
+                    }
+                    None => self.jump_to(t, pc),
+                }
                 self.dead();
             }
             Bl { off } => {
                 let t = (pc as i64 + off) as u64;
-                if let Some(i) = self.lf.stub_import(t) {
-                    if self.lf.sret_call(self.u.id, pc, i) {
-                        self.sret_shift();
-                    }
-                }
                 let lr = self.img(pc + 4);
                 self.setx(30, lr);
-                self.call_unit(t, pc);
+                let uid = self.u.id;
+                match self.lf.p.stub_import(t).and_then(|i| self.lf.hinted_bridge(uid, pc, i)) {
+                    Some(b) => {
+                        self.sync();
+                        self.fsave();
+                        self.call_bridge_named(&b);
+                        self.reload();
+                        self.fload();
+                    }
+                    None => self.call_unit(t, pc),
+                }
                 self.eh_check(pc);
             }
             Bcond { cond: cc, off } => {
@@ -2538,16 +2600,15 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 let lr = self.img(pc + 4);
                 self.setx(30, lr);
                 let res = self.lf.p.resolved.get(&pc).cloned();
-                let shift = match res {
-                    Some(Resolved::Import(i)) => self.lf.sret_call(self.u.id, pc, i),
-                    _ => false,
+                let uid = self.u.id;
+                let hinted = match res {
+                    Some(Resolved::Import(i)) => self.lf.hinted_bridge(uid, pc, i),
+                    _ => None,
                 };
-                if shift {
-                    self.sret_shift();
-                }
                 self.sync();
                 self.fsave();
                 match res {
+                    Some(Resolved::Import(_)) if hinted.is_some() => self.call_bridge_named(hinted.as_deref().unwrap()),
                     Some(Resolved::Import(i)) => self.import_call(i),
                     _ if self.lf.sret_indirect(self.u.id, pc) => {
                         self.rt("aot_icall_sret", &[self.c, t]);
@@ -2816,7 +2877,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             Fccmp { ftype, rn, rm, cond: cc, nzcv, .. } => {
                 let t = self.ftype(ftype)?;
                 let c = self.cond(cc);
-                let (a, b) = (self.vget(rn, t), self.vget(rm, t));
+                let (a, b) = if ftype == 3 { (self.h2f(rn), self.h2f(rm)) } else { (self.vget(rn, t), self.vget(rm, t)) };
                 let old: Vec<Value> = (0..4).map(|k| self.b.use_var(self.f[k])).collect();
                 self.fcmp_flags(a, b);
                 for k in 0..4 {
@@ -2848,9 +2909,13 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             }
             CvtFI { sf, ftype, rd, rn, signed, mode, fbits } => {
                 let t = self.ftype(ftype)?;
-                let a = self.vget(rn, t);
                 // as the C backend: in double, scaled, rounded, then the saturating conversion
-                let mut d = if t == F32 { self.b.ins().fpromote(F64, a) } else { a };
+                let mut d = if ftype == 3 {
+                    self.h2f(rn)
+                } else {
+                    let a = self.vget(rn, t);
+                    if t == F32 { self.b.ins().fpromote(F64, a) } else { a }
+                };
                 if fbits != 0 {
                     let k = self.b.ins().f64const((fbits as f64).exp2());
                     d = self.b.ins().fmul(d, k);
@@ -2865,6 +2930,16 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 let it = if sf { I64 } else { I32 };
                 let r = if signed { self.b.ins().fcvt_to_sint_sat(it, d) } else { self.b.ins().fcvt_to_uint_sat(it, d) };
                 self.setr(sf, rd, r)
+            }
+            CvtIF { sf, ftype: 3, rd, rn, signed, fbits } => {
+                // through double, as the C backend
+                let v = self.rv(sf, rn);
+                let mut d = if signed { self.b.ins().fcvt_from_sint(F64, v) } else { self.b.ins().fcvt_from_uint(F64, v) };
+                let k = self.b.ins().f64const((fbits as f64).exp2());
+                d = self.b.ins().fdiv(d, k);
+                let h = self.rt("aot_x_d2h", &[d]).unwrap();
+                let h = self.b.ins().ireduce(I16, h);
+                self.vset(rd, h)
             }
             CvtIF { sf, ftype, rd, rn, signed, fbits } => {
                 let t = self.ftype(ftype)?;
@@ -2986,21 +3061,24 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 }
                 self.put_lanes(rd, &out);
             }
-            LdLane { store, size, idx, rt, rn, wb } => {
+            LdLane { store, selem, size, idx, rt, rn, wb } => {
                 let a = self.x(rn);
-                let o = self.lane_off(rt, size, idx as u32);
                 let t = [I8, I16, I32, I64][size as usize];
-                if store {
-                    let e = self.b.ins().load(t, trusted(), self.c, o);
-                    self.b.ins().store(guest(), e, a, 0);
-                } else {
-                    let e = self.b.ins().load(t, guest(), a, 0);
-                    self.b.ins().store(trusted(), e, self.c, o);
+                for k in 0..selem as u32 {
+                    let o = self.lane_off(((rt as u32 + k) % 32) as u8, size, idx as u32);
+                    let ga: i32 = (k << size) as i32;
+                    if store {
+                        let e = self.b.ins().load(t, trusted(), self.c, o);
+                        self.b.ins().store(guest(), e, a, ga);
+                    } else {
+                        let e = self.b.ins().load(t, guest(), a, ga);
+                        self.b.ins().store(trusted(), e, self.c, o);
+                    }
                 }
                 match wb {
                     None => {}
                     Some(31) => {
-                        let n = self.b.ins().iadd_imm(a, 1i64 << size);
+                        let n = self.b.ins().iadd_imm(a, (selem as i64) << size);
                         self.setx(rn, n)
                     }
                     Some(rm) => {
