@@ -636,7 +636,7 @@ mod tests {
         fs::write(&src, b"x").unwrap();
         // an inherited M27AOT_CL_VMEM must not reach m27aot
         std::env::set_var("M27AOT_CL_VMEM", "1");
-        assert!(one(&tool, &d, "cranelift", "usr/bin/prog", &src, &d, 1).is_err());
+        assert!(one_from(&tool, &d, None, "cranelift", "usr/bin/prog", &src, &d, 1, "usr_bin_prog", &d.join("prog.x86")).is_err());
         std::env::remove_var("M27AOT_CL_VMEM");
         let got = fs::read_to_string(&env_out).unwrap();
         assert!(got.lines().next().unwrap().contains("--backend cranelift"));

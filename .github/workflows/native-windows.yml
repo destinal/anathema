@@ -135,8 +135,8 @@ jobs:
           T=$(cygpath -m "$RUNNER_TEMP" 2>/dev/null || echo "$RUNNER_TEMP")  # D:/a/_temp on windows: msys tools and windows exes both take it
           exe=; [ "${{ matrix.host }}" = windows ] && exe=.exe
           export M27AOT_CC="$T/llvm/bin/clang$exe"
-          # beta1, as the core runs it: cranelift for program code, clang glue, vector registers in memory
-          export M27AOT_CL_CGLUE=1 M27AOT_CL_VMEM=1
+          # as the core runs it: cranelift for program code, clang glue, m27aot's default vector mode
+          export M27AOT_CL_CGLUE=1; unset M27AOT_CL_VMEM
           aot="tools/m27/aot/target/release/m27aot$exe"
           mkdir -p out
           for p in "$T"/in/progs/*; do
