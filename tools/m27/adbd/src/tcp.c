@@ -242,7 +242,8 @@ static void accept_one(struct listener *l)
         return;
     }
     c->origin = l->id;
-    logmsg(LOG_DEBUG, "%s: accepted on %s", name, l->spec);
+    c->need_auth = auth_wanted();
+    logmsg(auth_wanted() ? LOG_INFO : LOG_DEBUG, "%s: accepted on %s%s", name, l->spec, auth_wanted() ? ", key required" : "");
     conn_register(c);
 }
 
@@ -261,4 +262,34 @@ void tcp_dispatch(struct pollset *ps)
         }
         l->pi = -1;
     }
+}
+
+/* the port of the first listener that is bound, for the address announcement; 0 when none */
+int tcp_first_port(void)
+{
+    for (int i = 0; i < MAX_LISTENERS; i++) {
+        const struct listener *l = &listeners[i];
+        if (!l->used)
+            continue;
+        if (l->addr.ss_family == AF_INET)
+            return ntohs(((const struct sockaddr_in *)&l->addr)->sin_port);
+        if (l->addr.ss_family == AF_INET6)
+            return ntohs(((const struct sockaddr_in6 *)&l->addr)->sin6_port);
+    }
+    return 0;
+}
+
+/* 1 when a listener is on an address other machines can reach (not loopback) */
+int tcp_public(void)
+{
+    for (int i = 0; i < MAX_LISTENERS; i++) {
+        const struct listener *l = &listeners[i];
+        if (!l->used)
+            continue;
+        if (l->addr.ss_family == AF_INET && (ntohl(((const struct sockaddr_in *)&l->addr)->sin_addr.s_addr) >> 24) != 127)
+            return 1;
+        if (l->addr.ss_family == AF_INET6 && !IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)&l->addr)->sin6_addr))
+            return 1;
+    }
+    return 0;
 }

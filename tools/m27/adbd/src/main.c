@@ -3,6 +3,7 @@
  * This file: its options and the main loop.
  *
  *   nocry-adbd [--usb[=DIR]] [--tcp ADDR:PORT]... [--listen-file FILE] [--tty DEV[,OPTIONS]]...
+ *              [--auth-keys FILE] [--announce[=DEV]]
  *              [--shell PATH] [--reboot-cmd CMD] [--prop NAME=VALUE]... [--term NAME] [-v] [-q]
  *
  * At least one of --usb, --tcp, --listen-file and --tty; --help says what each is.  It stays in the
@@ -94,6 +95,11 @@ static void usage(FILE *f)
         "                     cable can lose bytes).  Never the kernel's console or a line a getty\n"
         "                     has: those are refused (the daemon's parent may hold the line open,\n"
         "                     to keep it open across restarts).  May be given several times.\n"
+        "  --auth-keys FILE   TCP hosts must sign in with one of the adb RSA public keys in FILE (the\n"
+        "                     adb_keys format: base64 key and a comment per line; `adb keygen` makes\n"
+        "                     a pair).  Serial and USB lines stay as they are.  SIGHUP reads it again.\n"
+        "  --announce[=DEV]   say on stderr and on DEV (/dev/console) which addresses the TCP port is\n"
+        "                     reachable at, at the start and whenever they change\n"
         "  --shell PATH       the shell for shell: and exec: (/bin/sh)\n"
         "  --reboot-cmd CMD   what 'adb reboot [TARGET]' runs: sh -c CMD with TARGET as $1.\n"
         "                     Without it reboot: answers that there is none.\n"
@@ -132,12 +138,14 @@ static int valid_prop(const char *p)
 
 static int parse_args(int argc, char **argv)
 {
-    enum { O_USB = 256, O_TCP, O_LISTEN_FILE, O_SHELL, O_REBOOT, O_PROP, O_TERM, O_VERSION, O_HELP, O_USB_FDS, O_TTY };
+    enum { O_USB = 256, O_TCP, O_LISTEN_FILE, O_SHELL, O_REBOOT, O_PROP, O_TERM, O_VERSION, O_HELP, O_USB_FDS, O_TTY, O_AUTH, O_ANNOUNCE };
     static const struct option opts[] = {
         { "usb", optional_argument, 0, O_USB },
         { "tcp", required_argument, 0, O_TCP },
         { "listen-file", required_argument, 0, O_LISTEN_FILE },
         { "tty", required_argument, 0, O_TTY },
+        { "auth-keys", required_argument, 0, O_AUTH },
+        { "announce", optional_argument, 0, O_ANNOUNCE },
         { "shell", required_argument, 0, O_SHELL },
         { "reboot-cmd", required_argument, 0, O_REBOOT },
         { "prop", required_argument, 0, O_PROP },
@@ -213,6 +221,12 @@ static int parse_args(int argc, char **argv)
                 return 2;
             }
             transports++;
+            break;
+        case O_AUTH:
+            auth_use_file(optarg);
+            break;
+        case O_ANNOUNCE:
+            announce_use(optarg ? optarg : "/dev/console");
             break;
         case O_SHELL:
             cfg.shell = optarg;
@@ -321,13 +335,20 @@ int main(int argc, char **argv)
     sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     tcp_reload();
+    auth_reload();
 
-    logmsg(LOG_INFO, "version " ADBD_VERSION ", no authentication, shell %s", cfg.shell);
+    if (auth_wanted())
+        logmsg(LOG_INFO, "version " ADBD_VERSION ", tcp hosts need one of %d key(s), serial and usb lines none, shell %s", auth_key_count(), cfg.shell);
+    else
+        logmsg(LOG_INFO, "version " ADBD_VERSION ", no authentication, shell %s", cfg.shell);
+    if (!auth_wanted() && tcp_public())
+        logmsg(LOG_ERR, "warning: a tcp port listens beyond this machine WITHOUT authentication: anyone who reaches it is %s here (--auth-keys)", getuid() == 0 ? "root" : "this user");
     for (;;) {
         struct conn *c, **pc;
         int n = 0, need = 16, sig_pi, timeout;
 
         tcp_tick();
+        announce_tick();
         usb_tick();
         tty_tick();
         for (c = conns; c; c = c->next)
@@ -345,7 +366,7 @@ int main(int argc, char **argv)
         sig_pi = ps_add(&ps, sig_pipe[0], POLLIN);
         tcp_prepare(&ps);
         usb_prepare(&ps);
-        timeout = tcp_pending() || usb_pending() || tty_pending() ? 1000 : -1;
+        timeout = tcp_pending() || usb_pending() || tty_pending() ? 1000 : announce_wanted() ? 5000 : -1;
         for (c = conns; c; c = c->next)
             if (conn_prepare(c, &ps))
                 timeout = 1000;
@@ -367,6 +388,7 @@ int main(int argc, char **argv)
         if (reload_signal) {
             reload_signal = 0;
             tcp_reload();
+            auth_reload();
         }
         tcp_dispatch(&ps);
         usb_dispatch(&ps);

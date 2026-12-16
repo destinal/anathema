@@ -126,25 +126,84 @@ static size_t banner_for(uint32_t version, char *banner, size_t cap)
     return n;
 }
 
+/* --auth-keys: a fresh token for the host to sign; at most this many wrong signatures per connection */
+#define AUTH_MAX_FAILS 8
+
+static void send_token(struct conn *c)
+{
+    if (auth_new_token(c->auth_token) < 0) {
+        c->dead = 1;
+        return;
+    }
+    conn_send(c, A_AUTH, ADB_AUTH_TOKEN, 0, c->auth_token, AUTH_TOKEN_LEN);
+}
+
+static void cnxn_accept(struct conn *c, uint32_t version, uint32_t payload);
+
 static void handle_cnxn(struct conn *c)
 {
     const struct amessage *m = &c->msg;
-    char banner[sizeof(cfg.banner) + 2];
-    size_t n;
-
-    uint32_t ours = c->force_checksum ? A_VERSION_MIN : A_VERSION;
 
     if (m->arg0 < A_VERSION_MIN || m->arg1 < MAX_PAYLOAD_V1) {
         logmsg(LOG_ERR, "%s: CNXN with version %#x, payload %u: not served", c->name, m->arg0, m->arg1);
         c->dead = 1;
         return;
     }
+    if (c->need_auth) {
+        /* nothing is served before a signature verifies; a host that starts over signs again */
+        if (c->online)
+            close_all_streams(c);
+        c->online = 0;
+        c->auth_version = m->arg0;
+        c->auth_payload = m->arg1;
+        logmsg(LOG_DEBUG, "%s: CNXN, asking for a signature", c->name);
+        send_token(c);
+        return;
+    }
+    cnxn_accept(c, m->arg0, m->arg1);
+}
+
+static void handle_auth(struct conn *c)
+{
+    const struct amessage *m = &c->msg;
+    int k;
+
+    if (!c->need_auth || c->online || !c->auth_version)
+        return; /* not asked for: ignored */
+    if (m->arg0 == ADB_AUTH_SIGNATURE) {
+        k = auth_check(c->auth_token, c->payload, m->data_length);
+        if (k >= 0) {
+            logmsg(LOG_INFO, "%s: key '%s' accepted", c->name, auth_key_comment(k));
+            c->need_auth = 0;
+            cnxn_accept(c, c->auth_version, c->auth_payload);
+            return;
+        }
+        if (++c->auth_fails >= AUTH_MAX_FAILS) {
+            logmsg(LOG_ERR, "%s: %d signatures did not verify: closed", c->name, c->auth_fails);
+            c->dead = 1;
+            return;
+        }
+        send_token(c); /* the host tries its next key */
+    } else if (m->arg0 == ADB_AUTH_RSAPUBLICKEY) {
+        /* adb offers its key when none of its signatures was taken: there is nobody here to say yes to it */
+        logmsg(LOG_ERR, "%s: refused: its key is not in the keys file (%.*s)", c->name,
+               (int)(m->data_length > 80 ? 80 : m->data_length), m->data_length ? (const char *)c->payload : "");
+        c->dead = 1;
+    }
+}
+
+static void cnxn_accept(struct conn *c, uint32_t version, uint32_t payload)
+{
+    char banner[sizeof(cfg.banner) + 2];
+    size_t n;
+    uint32_t ours = c->force_checksum ? A_VERSION_MIN : A_VERSION;
+
     if (c->is_tty)
         conn_reset(c); /* a host on a serial line starts over like this, with or without a session */
     else if (c->online)
         close_all_streams(c); /* the host started over */
-    c->version = m->arg0 < ours ? m->arg0 : ours;
-    c->max_payload = m->arg1 < MAX_PAYLOAD ? m->arg1 : MAX_PAYLOAD;
+    c->version = version < ours ? version : ours;
+    c->max_payload = payload < MAX_PAYLOAD ? payload : MAX_PAYLOAD;
     if (c->is_tty && c->max_payload > MAX_PAYLOAD_TTY)
         c->max_payload = MAX_PAYLOAD_TTY;
     c->online = 1;
@@ -249,6 +308,10 @@ static void handle_message(struct conn *c)
     logmsg(LOG_TRACE, "%s: < %s %u %u [%u]", c->name, cmd_name(m->command), m->arg0, m->arg1, m->data_length);
     if (m->command == A_CNXN) {
         handle_cnxn(c);
+        return;
+    }
+    if (m->command == A_AUTH) {
+        handle_auth(c);
         return;
     }
     if (!c->online)
