@@ -728,10 +728,15 @@ pub struct ExtractOpts {
     pub full_images: bool,
 }
 
-const PARTS: [(&str, &str); 3] = [("system", "OS"), ("cryptex-os", "Cryptex1,SystemOS"), ("cryptex-rosetta", "Cryptex1,RosettaOS")];
+const PARTS: [(&str, &str); 4] = [
+    ("system", "OS"),
+    ("cryptex-os", "Cryptex1,SystemOS"),
+    ("cryptex-app", "Cryptex1,AppOS"),
+    ("cryptex-rosetta", "Cryptex1,RosettaOS"),
+];
 
 fn component(part: &str) -> Result<&'static str> {
-    PARTS.iter().find(|(p, _)| *p == part).map(|(_, c)| *c).ok_or_else(|| anyhow!("unknown part {part:?}, expected system, cryptex-os or cryptex-rosetta"))
+    PARTS.iter().find(|(p, _)| *p == part).map(|(_, c)| *c).ok_or_else(|| anyhow!("unknown part {part:?}, expected system, cryptex-os, cryptex-app or cryptex-rosetta"))
 }
 
 /// The path the most identities agree on (first seen wins a tie), with every candidate and its count.
@@ -1026,6 +1031,7 @@ fn skeleton_image(patch: &OwnedSection, fd: &crate::ridiff::ForkData, work: &Pat
 
 const INSTALLER_CRYPTEX: &[(&str, &str)] = &[
     ("cryptex-os", "AssetData/payloadv2/image_patches/cryptex-system-arm64e"),
+    ("cryptex-app", "AssetData/payloadv2/image_patches/cryptex-app"),
     ("cryptex-rosetta", "AssetData/payloadv2/image_patches/cryptex-system-rosetta"),
 ];
 
@@ -1112,7 +1118,7 @@ pub fn extract(src: &str, out: &Path, opts: &ExtractOpts) -> Result<()> {
     let mut build = None;
     let mut version = None;
     let image_part = || -> Result<String> {
-        let p = opts.part_as.clone().ok_or_else(|| anyhow!("this is a single image: say which part it is with --as system|cryptex-os|cryptex-rosetta"))?;
+        let p = opts.part_as.clone().ok_or_else(|| anyhow!("this is a single image: say which part it is with --as system|cryptex-os|cryptex-app|cryptex-rosetta"))?;
         component(&p)?;
         Ok(p)
     };
