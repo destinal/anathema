@@ -1,17 +1,22 @@
 //! The build-time trust cache: the cdhashes of the programs this build put on the system volume, for AnathemaAMFI
 //! to answer AMFI call 95 ("is this cdhash in a trust cache?") with, so that `anchor apple` requirements pass for
-//! exactly these binaries (clean-room spec 04-design.md, owner decisions D1 and D6).
+//! exactly these binaries (clean-room spec 04-design.md, owner decisions D1, D6 and Q1).
 //!
-//! What goes in (D1): every x86_64 slice m27aot produced (the paths of the payload's aot/list.tsv), and every x86_64
-//! slice Apple ships that we install unchanged (Apple's CMS signature, page hashes still matching). Nothing else:
-//! our own helpers, unsigned files and Apple binaries we changed and re-signed stay out.
+//! What goes in, each slice by the cdhash it has in the finished tree:
+//!   - every x86_64 slice m27aot produced (the paths of the payload's aot/list.tsv; ad hoc, pages verify),
+//!   - every x86_64 slice Apple ships that we install unchanged (Apple's CMS signature, page hashes still matching),
+//!   - every x86_64 slice of an Apple binary our build patched and re-signed ad hoc (importcheck's weakened imports,
+//!     m27-apply's patches, ...): the source tree (`orig_root`, the extracted 27.3 system) has an Apple-signed original
+//!     at the same path, under the same signing identifier (owner decision Q1).
+//! Nothing else: our own helpers (no Apple original at their path), unsigned files and third-party code stay out.
 //!
 //! File format (ours, little-endian; mirrors the published v1 trust cache entry):
 //!   header  32 bytes: "ANTC", version u32 = 1, build UUID (16 bytes, RFC 4122 byte order: the hex digits of the
 //!           text form in order), entry count u32, reserved u32 = 0
-//!   entries count x 22 bytes: cdhash (20), hash type (1: 1 SHA-1, 2 SHA-256, 3 SHA-256 truncated, 4 SHA-384),
+//!   entries count x 22 bytes: cdhash (20), hash type (1: 1 SHA-1, 2 SHA-256, 3 SHA-256 truncated, 4 SHA-384,
+//!           5 SHA-512),
 //!           flags (1: bit 0 m27aot output, bit 1 Apple original shipped unchanged, bit 2 do not mark platform at
-//!           exec); sorted ascending by cdhash bytes, no duplicates
+//!           exec, bit 3 Apple binary our build patched and re-signed); sorted ascending by cdhash, no duplicates
 //!   trailer SHA-256 of everything before it (a corruption check, not a signature)
 //! The same bytes are compiled into AnathemaAMFI (tools/m27/kext/AnathemaAMFI/trustcache.c reads them).
 
@@ -31,11 +36,15 @@ pub const MAX_ENTRIES: usize = 1 << 20;
 pub const FLAG_M27AOT: u8 = 1;
 pub const FLAG_APPLE: u8 = 2;
 pub const FLAG_NO_PLATFORM: u8 = 4;
+pub const FLAG_APPLE_PATCHED: u8 = 8;
 
 pub const HASH_SHA1: u8 = 1;
 pub const HASH_SHA256: u8 = 2;
 pub const HASH_SHA256_TRUNCATED: u8 = 3;
 pub const HASH_SHA384: u8 = 4;
+/// 27.3's Security.framework ranks it first, the kernel does not use it (spec 05-answers Q2); listed so the userland
+/// answer is right for any Apple signature that has one
+pub const HASH_SHA512: u8 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Entry {
@@ -65,7 +74,7 @@ pub fn uuid_text(u: &[u8; 16]) -> String {
 pub fn encode(uuid: &[u8; 16], entries: &[Entry]) -> Result<Vec<u8>> {
     let mut by: BTreeMap<[u8; 20], Entry> = BTreeMap::new();
     for e in entries {
-        ensure!((HASH_SHA1..=HASH_SHA384).contains(&e.hash_type), "hash type {} unknown", e.hash_type);
+        ensure!((HASH_SHA1..=HASH_SHA512).contains(&e.hash_type), "hash type {} unknown", e.hash_type);
         match by.get_mut(&e.cdhash) {
             Some(old) => {
                 ensure!(old.hash_type == e.hash_type, "cdhash {} listed with hash types {} and {}", crate::hash::hex(&e.cdhash), old.hash_type, e.hash_type);
@@ -133,6 +142,12 @@ fn le32(b: &[u8], o: usize) -> Option<u32> {
 
 /// The x86_64 slices of a thin or fat Mach-O (empty for anything else).
 pub fn x86_64_slices(d: &[u8]) -> Vec<&[u8]> {
+    slices(d, Some(CPU_X86_64))
+}
+
+/// The 64-bit slices of a thin or fat Mach-O, of one cputype or (None) of any.
+pub fn slices(d: &[u8], cpu: Option<u32>) -> Vec<&[u8]> {
+    let want = |ct: u32| cpu.is_none_or(|c| c == ct);
     match be32(d, 0) {
         Some(m @ (0xcafe_babe | 0xcafe_babf)) => {
             let n = be32(d, 4).unwrap_or(0) as usize;
@@ -152,11 +167,11 @@ pub fn x86_64_slices(d: &[u8]) -> Vec<&[u8]> {
                         (be32(d, e + 8)? as usize, be32(d, e + 12)? as usize)
                     };
                     let s = d.get(off..off.checked_add(size)?)?;
-                    (ct == CPU_X86_64 && le32(s, 0) == Some(0xfeed_facf)).then_some(s)
+                    (want(ct) && le32(s, 0) == Some(0xfeed_facf)).then_some(s)
                 })
                 .collect()
         }
-        _ if le32(d, 0) == Some(0xfeed_facf) && le32(d, 4) == Some(CPU_X86_64) => vec![d],
+        _ if le32(d, 0) == Some(0xfeed_facf) && le32(d, 4).is_some_and(want) => vec![d],
         _ => vec![],
     }
 }
@@ -169,6 +184,8 @@ pub struct CodeDir {
     pub cdhash: [u8; 20],
     pub flags: u32,
     pub platform: u8,
+    /// the signing identifier
+    pub ident: String,
     /// every code page hash matches the slice's bytes
     pub pages_ok: bool,
 }
@@ -185,6 +202,9 @@ pub struct SigInfo {
 }
 
 impl SigInfo {
+    pub fn ident(&self) -> Option<&str> {
+        self.cds.first().map(|c| c.ident.as_str())
+    }
     pub fn adhoc(&self) -> bool {
         self.cds.iter().any(|c| c.flags & CS_ADHOC != 0)
     }
@@ -198,6 +218,7 @@ fn digest(t: u8, data: &[u8]) -> Option<Vec<u8>> {
         HASH_SHA1 => sha1::Sha1::digest(data).to_vec(),
         HASH_SHA256 | HASH_SHA256_TRUNCATED => sha2::Sha256::digest(data).to_vec(),
         HASH_SHA384 => sha2::Sha384::digest(data).to_vec(),
+        HASH_SHA512 => sha2::Sha512::digest(data).to_vec(),
         _ => return None,
     })
 }
@@ -253,7 +274,10 @@ fn code_dir(slice: &[u8], cd: &[u8]) -> Option<CodeDir> {
         Some(())
     })()
     .is_some();
-    Some(CodeDir { hash_type: htype, cdhash, flags: be32(cd, 12)?, platform, pages_ok })
+    let io = be32(cd, 20)? as usize;
+    let id = cd.get(io..)?;
+    let ident = String::from_utf8_lossy(&id[..id.iter().position(|&c| c == 0)?]).into_owned();
+    Some(CodeDir { hash_type: htype, cdhash, flags: be32(cd, 12)?, platform, ident, pages_ok })
 }
 
 /// The embedded signature of one thin slice: None when it has no LC_CODE_SIGNATURE (or one we cannot read).
@@ -304,11 +328,24 @@ pub fn signature(slice: &[u8]) -> Option<SigInfo> {
 pub enum Class {
     M27aot,
     Apple,
+    ApplePatched,
     Out(&'static str),
 }
 
-/// What one slice is, by D1. `aot` says the path is one m27aot built (the payload's list.tsv).
-pub fn classify(aot: bool, sig: Option<&SigInfo>) -> Class {
+/// What Apple's original at a patched path says about it.
+#[derive(Clone, Copy, Debug)]
+pub enum Original<'a> {
+    /// no source tree to compare with
+    Unknown,
+    /// nothing Apple-signed at that path in the source tree
+    None,
+    /// an Apple-signed original with this signing identifier
+    Apple(&'a str),
+}
+
+/// What one slice is, by D1 and Q1. `aot` says the path is one m27aot built (the payload's list.tsv); `orig` is what
+/// the source tree has at the same path (looked at only for ad-hoc slices that are not m27aot's).
+pub fn classify(aot: bool, sig: Option<&SigInfo>, orig: Original) -> Class {
     let Some(s) = sig else { return Class::Out("unsigned") };
     if !s.verified() {
         return Class::Out("signature does not match the file");
@@ -317,8 +354,14 @@ pub fn classify(aot: bool, sig: Option<&SigInfo>) -> Class {
         return if s.adhoc() && !s.cms { Class::M27aot } else { Class::Out("m27aot path but not our ad-hoc signature") };
     }
     if s.adhoc() {
-        // our helpers, and Apple programs we changed and re-signed (importcheck's weakened imports)
-        return Class::Out("ad hoc, not an m27aot output");
+        // an Apple program our build changed and re-signed keeps the original's identifier; our helpers have no
+        // Apple original at their path
+        return match orig {
+            Original::Apple(id) if Some(id) == s.ident() => Class::ApplePatched,
+            Original::Apple(_) => Class::Out("ad hoc, its Apple original has another identifier"),
+            Original::None => Class::Out("ad hoc, no Apple original at this path (our own)"),
+            Original::Unknown => Class::Out("ad hoc, not an m27aot output (no source tree to compare)"),
+        };
     }
     if s.cms && s.apple_cms {
         Class::Apple
@@ -361,7 +404,34 @@ fn walk(root: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn scan_file(root: &Path, rel: &str, aot: bool) -> Result<Vec<Row>> {
+/// Where build_root.py takes a path of the finished tree from, latest layer first: the Rosetta cryptex, the system,
+/// the Data template.
+const ORIGINAL_LAYERS: [&str; 3] = ["System/Volumes/Preboot/Cryptexes/Rosetta/", "", "System/Library/Templates/Data/"];
+
+/// The signing identifier of an Apple-signed original of `rel` in the source tree (any architecture; regular files
+/// only, so a symlink in the source tree never leads outside it).
+pub fn apple_original(orig_root: &Path, rel: &str) -> Result<Option<String>> {
+    for layer in ORIGINAL_LAYERS {
+        let p = orig_root.join(format!("{layer}{rel}"));
+        let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
+        if !md.is_file() {
+            continue;
+        }
+        let d = std::fs::read(&p).with_context(|| format!("{}", p.display()))?;
+        for s in slices(&d, None) {
+            if let Some(sig) = signature(s) {
+                if sig.apple_cms && !sig.adhoc() {
+                    if let Some(id) = sig.ident() {
+                        return Ok(Some(id.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn scan_file(root: &Path, rel: &str, aot: bool, orig_root: Option<&Path>) -> Result<Vec<Row>> {
     use std::io::Read;
     let p = root.join(rel);
     let mut f = std::fs::File::open(&p).with_context(|| format!("{}", p.display()))?;
@@ -370,22 +440,37 @@ fn scan_file(root: &Path, rel: &str, aot: bool) -> Result<Vec<Row>> {
         return Ok(vec![]);
     }
     let d = std::fs::read(&p).with_context(|| format!("{}", p.display()))?;
-    Ok(x86_64_slices(&d)
-        .into_iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let sig = signature(s);
-            Row { path: rel.to_string(), slice: i, class: classify(aot, sig.as_ref()), cds: sig.map(|s| s.cds).unwrap_or_default() }
-        })
-        .collect())
+    let mut orig: Option<Option<String>> = None; // read once per file, and only when a slice needs it
+    let mut rows = vec![];
+    for (i, s) in x86_64_slices(&d).into_iter().enumerate() {
+        let sig = signature(s);
+        let needs = !aot && sig.as_ref().is_some_and(|s| s.verified() && s.adhoc());
+        let o = match (needs, orig_root) {
+            (true, Some(r)) => {
+                if orig.is_none() {
+                    orig = Some(apple_original(r, rel)?);
+                }
+                match orig.as_ref().unwrap() {
+                    Some(id) => Original::Apple(id),
+                    None => Original::None,
+                }
+            }
+            _ => Original::Unknown,
+        };
+        let class = classify(aot, sig.as_ref(), o);
+        rows.push(Row { path: rel.to_string(), slice: i, class, cds: sig.map(|s| s.cds).unwrap_or_default() });
+    }
+    Ok(rows)
 }
 
 /// The trust cache of a finished system tree, and the per-slice report. `aot_paths` are the tree-relative paths
-/// m27aot built. Every one of them must be in the tree and come out as an m27aot slice, and dyld must be listed:
+/// m27aot built; `orig_root` is the source tree (the extracted 27.3 system) that patched Apple binaries are compared
+/// with. Every m27aot path must be in the tree and come out as an m27aot slice, and dyld must be listed:
 /// anything else means the build is not what this list claims, so it is an error, not a quiet omission.
 /// Each CodeDirectory of a listed slice contributes its cdhash (a signature with SHA-1 and SHA-256 directories has
-/// two), so the answer does not depend on which directory a caller ranks first.
-pub fn build(root: &Path, aot_paths: &BTreeSet<String>, jobs: usize) -> Result<(Vec<Entry>, Vec<Row>)> {
+/// two), so the answer does not depend on which directory a caller ranks first (Security.framework and the kernel rank
+/// them differently: spec 05-answers Q2).
+pub fn build(root: &Path, aot_paths: &BTreeSet<String>, orig_root: Option<&Path>, jobs: usize) -> Result<(Vec<Entry>, Vec<Row>)> {
     let files = walk(root)?;
     let have: BTreeSet<&str> = files.iter().map(String::as_str).collect();
     let missing: Vec<&String> = aot_paths.iter().filter(|p| !have.contains(p.as_str())).collect();
@@ -396,7 +481,7 @@ pub fn build(root: &Path, aot_paths: &BTreeSet<String>, jobs: usize) -> Result<(
         let hs: Vec<_> = (0..jobs)
             .map(|k| {
                 let files = &files;
-                sc.spawn(move || files.iter().skip(k).step_by(jobs).map(|r| scan_file(root, r, aot_paths.contains(r))).collect::<Vec<_>>())
+                sc.spawn(move || files.iter().skip(k).step_by(jobs).map(|r| scan_file(root, r, aot_paths.contains(r), orig_root)).collect::<Vec<_>>())
             })
             .collect();
         hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
@@ -413,14 +498,15 @@ pub fn build(root: &Path, aot_paths: &BTreeSet<String>, jobs: usize) -> Result<(
         }
     }
     ensure!(bad.is_empty(), "m27aot outputs that do not verify as ours: {bad:?}");
-    if have.contains("usr/lib/dyld") && !rows.iter().any(|r| r.path == "usr/lib/dyld" && r.class == Class::Apple) {
-        bail!("usr/lib/dyld is in the tree but not an unchanged Apple binary: it must be listed (D1)");
+    if have.contains("usr/lib/dyld") && !rows.iter().any(|r| r.path == "usr/lib/dyld" && matches!(r.class, Class::Apple | Class::ApplePatched)) {
+        bail!("usr/lib/dyld is in the tree but not an Apple binary we can list: it must be listed (D1)");
     }
     let mut entries = vec![];
     for r in &rows {
         let flags = match r.class {
             Class::M27aot => FLAG_M27AOT,
             Class::Apple => FLAG_APPLE,
+            Class::ApplePatched => FLAG_APPLE_PATCHED,
             Class::Out(_) => continue,
         };
         for cd in &r.cds {
@@ -448,6 +534,7 @@ pub fn report(rows: &[Row]) -> String {
         let class = match r.class {
             Class::M27aot => "m27aot".to_string(),
             Class::Apple => "apple".to_string(),
+            Class::ApplePatched => "apple-patched".to_string(),
             Class::Out(why) => format!("out: {why}"),
         };
         let cds: Vec<String> = r.cds.iter().map(|c| format!("{}:{}", c.hash_type, crate::hash::hex(&c.cdhash))).collect();
@@ -492,6 +579,8 @@ mod tests {
         // deterministic: same input in another order, same bytes
         assert_eq!(f, encode(&u, &[e(2, 1, 2), e(3, 2, 2), e(1, 2, 2), e(3, 2, 1)]).unwrap());
         assert!(encode(&u, &[e(1, 2, 0), e(1, 1, 0)]).is_err());
+        assert!(encode(&u, &[e(9, HASH_SHA512, 1)]).is_ok());
+        assert!(encode(&u, &[e(9, 6, 1)]).is_err());
     }
 
     #[test]

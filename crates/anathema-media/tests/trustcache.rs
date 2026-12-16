@@ -18,18 +18,19 @@ struct Sig {
     cms: Option<bool>,
     /// add a SHA-1 alternate CodeDirectory as well (older Apple signatures carry both)
     sha1_too: bool,
+    ident: &'static str,
 }
-const ADHOC: Sig = Sig { adhoc: true, cms: None, sha1_too: false };
-const APPLE: Sig = Sig { adhoc: false, cms: Some(true), sha1_too: false };
+const ADHOC: Sig = Sig { adhoc: true, cms: None, sha1_too: false, ident: "com.apple.test" };
+const APPLE: Sig = Sig { adhoc: false, cms: Some(true), sha1_too: false, ident: "com.apple.test" };
 
 fn be(v: &mut Vec<u8>, x: u32) {
     v.extend_from_slice(&x.to_be_bytes());
 }
 
-fn code_dir(code: &[u8], ht: u8, flags: u32) -> Vec<u8> {
+fn code_dir(code: &[u8], ht: u8, flags: u32, ident: &str) -> Vec<u8> {
     let hs = if ht == 1 { 20 } else { 32 };
     let h = |d: &[u8]| -> Vec<u8> { if ht == 1 { sha1::Sha1::digest(d).to_vec() } else { sha2::Sha256::digest(d).to_vec() } };
-    let ident = b"com.apple.test\0";
+    let ident = [ident.as_bytes(), b"\0"].concat();
     let ncode = code.len().div_ceil(PAGE);
     let hash_off = 88 + ident.len();
     let mut cd = vec![];
@@ -44,7 +45,7 @@ fn code_dir(code: &[u8], ht: u8, flags: u32) -> Vec<u8> {
     be(&mut cd, code.len() as u32);
     cd.extend_from_slice(&[hs as u8, ht, 27, 12]);
     cd.resize(88, 0);
-    cd.extend_from_slice(ident);
+    cd.extend_from_slice(&ident);
     for p in code.chunks(PAGE) {
         cd.extend(h(p));
     }
@@ -73,11 +74,11 @@ fn macho(fill: u8, s: Option<Sig>) -> (Vec<u8>, Vec<(u8, [u8; 20])>) {
 
 /// sign `img` (load command already in place, data_off = img.len())
 fn macho_with(img: &[u8], s: Sig) -> (Vec<u8>, Vec<(u8, [u8; 20])>) {
-    let cd = code_dir(img, 2, if s.adhoc { 2 } else { 0 });
+    let cd = code_dir(img, 2, if s.adhoc { 2 } else { 0 }, s.ident);
     let mut blobs: Vec<(u32, Vec<u8>)> = vec![(0, cd.clone())];
     let mut ids = vec![(2u8, sha2::Sha256::digest(&cd)[..20].try_into().unwrap())];
     if s.sha1_too {
-        let cd1 = code_dir(img, 1, if s.adhoc { 2 } else { 0 });
+        let cd1 = code_dir(img, 1, if s.adhoc { 2 } else { 0 }, s.ident);
         ids.push((1, sha1::Sha1::digest(&cd1)[..20].try_into().unwrap()));
         blobs.push((0x1000, cd1));
     }
@@ -168,14 +169,40 @@ fn class_of<'a>(rows: &'a [tc::Row], p: &str) -> Vec<&'a Class> {
     rows.iter().filter(|r| r.path == p).map(|r| &r.class).collect()
 }
 
-/// A tree with one of everything; returns (tree, the cdhashes that must be listed, ones that must not)
-fn sample() -> (Tree, Vec<(u8, [u8; 20])>, Vec<(u8, [u8; 20])>) {
+/// A tree with one of everything, and the source tree it was built from; returns (tree, source tree, the cdhashes
+/// that must be listed, ones that must not)
+fn sample() -> (Tree, Tree, Vec<(u8, [u8; 20])>, Vec<(u8, [u8; 20])>) {
     let t = Tree::new("sample");
+    let o = Tree::new("orig");
+    std::fs::create_dir_all(o.0.join("System/Library/CoreServices")).unwrap();
+    let sig = |ident| Some(Sig { ident, ..ADHOC });
+    let apple = |ident| Some(Sig { ident, ..APPLE });
+    // Apple binaries our build patched and re-signed ad hoc under the original's identifier, with the original in each
+    // layer build_root.py reads (system as an arm64e slice in a fat file, Rosetta cryptex, Data template)
+    let (weak, weak_ids) = macho(0xa1, sig("com.apple.weakened"));
+    o.put("usr/libexec/weakened", &fat(&[(0x0100_000c, &macho(0xb1, apple("com.apple.weakened")).0)]));
+    let (ros, ros_ids) = macho(0xa2, sig("com.apple.ros"));
+    o.put("System/Volumes/Preboot/Cryptexes/Rosetta/usr/lib/libros.dylib", &macho(0xb2, apple("com.apple.ros")).0);
+    let (tpl, tpl_ids) = macho(0xa3, sig("com.apple.tpl"));
+    o.put("System/Library/Templates/Data/Library/Apple/tpl", &macho(0xb3, apple("com.apple.tpl")).0);
+    // an ad-hoc file at a path whose original has another identifier, and one whose "original" is only a symlink
+    let (imp, imp_ids) = macho(0xa4, sig("com.apple.impostor"));
+    o.put("usr/bin/impostor", &macho(0xb4, apple("com.apple.other")).0);
+    let (lnk, lnk_ids) = macho(0xa5, sig("com.apple.test"));
+    std::fs::create_dir_all(o.0.join("usr/bin")).unwrap();
+    std::os::unix::fs::symlink("../../usr/libexec/weakened", o.0.join("usr/bin/linked")).unwrap();
+    // the helper's path has an ad-hoc file in the source tree, not an Apple-signed one
+    o.put("usr/local/bin/anathema-bootlog", &macho(0xb5, Some(ADHOC)).0);
+    t.put("usr/libexec/weakened", &weak);
+    t.put("usr/lib/libros.dylib", &ros);
+    t.put("Library/Apple/tpl", &tpl);
+    t.put("usr/bin/impostor", &imp);
+    t.put("usr/bin/linked", &lnk);
     let (aot, aot_ids) = macho(0x11, Some(ADHOC));
     let (dyld, dyld_ids) = macho(0x22, Some(APPLE));
     let (securityd, sec_ids) = macho(0x33, Some(Sig { sha1_too: true, ..APPLE }));
     let (helper, helper_ids) = macho(0x44, Some(ADHOC));
-    let (thirdparty, tp_ids) = macho(0x55, Some(Sig { adhoc: false, cms: Some(false), sha1_too: false }));
+    let (thirdparty, tp_ids) = macho(0x55, Some(Sig { cms: Some(false), ..APPLE }));
     let (mut changed, changed_ids) = macho(0x66, Some(APPLE));
     changed[0x2000] ^= 1; // a patched page under Apple's signature
     let (unsigned, _) = macho(0x77, None);
@@ -192,20 +219,25 @@ fn sample() -> (Tree, Vec<(u8, [u8; 20])>, Vec<(u8, [u8; 20])>) {
     t.put("usr/share/java/Klass.class", &[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 0x34, 1, 2, 3]);
     t.put("System/Library/dyld/dyld_shared_cache_x86_64", b"dyld_v1  x86_64\0rest");
     std::os::unix::fs::symlink("../lib/dyld", t.0.join("usr/bin/dyld-link")).unwrap();
-    let want = [aot_ids, dyld_ids, sec_ids, fat_ids].concat();
-    let not = [helper_ids, tp_ids, changed_ids].concat();
-    (t, want, not)
+    let want = [aot_ids, dyld_ids, sec_ids, fat_ids, weak_ids, ros_ids, tpl_ids].concat();
+    let not = [helper_ids, tp_ids, changed_ids, imp_ids, lnk_ids].concat();
+    (t, o, want, not)
 }
 
 #[test]
 fn the_list_has_exactly_ours_and_apples_unchanged() {
-    let (t, want, not) = sample();
-    let (entries, rows) = tc::build(&t.0, &set(&["usr/libexec/airportd"]), 3).unwrap();
+    let (t, o, want, not) = sample();
+    let (entries, rows) = tc::build(&t.0, &set(&["usr/libexec/airportd"]), Some(&o.0), 3).unwrap();
     assert_eq!(class_of(&rows, "usr/libexec/airportd"), [&Class::M27aot]);
     assert_eq!(class_of(&rows, "usr/lib/dyld"), [&Class::Apple]);
     assert_eq!(class_of(&rows, "usr/sbin/securityd"), [&Class::Apple]);
     assert_eq!(class_of(&rows, "usr/lib/libfat.dylib"), [&Class::Apple], "only the x86_64 slice of a fat file");
-    assert_eq!(class_of(&rows, "usr/local/bin/anathema-bootlog"), [&Class::Out("ad hoc, not an m27aot output")]);
+    for p in ["usr/libexec/weakened", "usr/lib/libros.dylib", "Library/Apple/tpl"] {
+        assert_eq!(class_of(&rows, p), [&Class::ApplePatched], "{p}");
+    }
+    assert_eq!(class_of(&rows, "usr/local/bin/anathema-bootlog"), [&Class::Out("ad hoc, no Apple original at this path (our own)")]);
+    assert_eq!(class_of(&rows, "usr/bin/linked"), [&Class::Out("ad hoc, no Apple original at this path (our own)")]);
+    assert_eq!(class_of(&rows, "usr/bin/impostor"), [&Class::Out("ad hoc, its Apple original has another identifier")]);
     assert_eq!(class_of(&rows, "Applications/Third.app/Contents/MacOS/Third"), [&Class::Out("signed, but not by Apple")]);
     assert_eq!(class_of(&rows, "usr/lib/libchanged.dylib"), [&Class::Out("signature does not match the file")]);
     assert_eq!(class_of(&rows, "usr/bin/unsigned"), [&Class::Out("unsigned")]);
@@ -220,39 +252,47 @@ fn the_list_has_exactly_ours_and_apples_unchanged() {
         assert!(!got.contains(h), "listed {}", anathema_media::hash::hex(h));
     }
     // securityd's SHA-1 directory is listed too, with its own hash type
-    assert_eq!(entries.len(), 5);
+    assert_eq!(entries.len(), 8);
     assert!(entries.iter().any(|e| e.hash_type == tc::HASH_SHA1 && e.flags == tc::FLAG_APPLE));
-    assert!(entries.iter().any(|e| e.flags == tc::FLAG_M27AOT));
+    assert_eq!(entries.iter().filter(|e| e.flags == tc::FLAG_M27AOT).count(), 1);
+    assert_eq!(entries.iter().filter(|e| e.flags == tc::FLAG_APPLE_PATCHED).count(), 3);
 
     // deterministic: another run (other thread count) gives the same file
     let u = tc::parse_uuid("01234567-89AB-CDEF-0123-456789ABCDEF").unwrap();
     let a = tc::encode(&u, &entries).unwrap();
-    let (e2, _) = tc::build(&t.0, &set(&["usr/libexec/airportd"]), 1).unwrap();
+    let (e2, _) = tc::build(&t.0, &set(&["usr/libexec/airportd"]), Some(&o.0), 1).unwrap();
     assert_eq!(a, tc::encode(&u, &e2).unwrap());
     let rep = tc::report(&rows);
     assert!(rep.lines().any(|l| l.starts_with("usr/libexec/airportd\t0\tm27aot\t2:")), "{rep}");
+    assert!(rep.lines().any(|l| l.starts_with("usr/libexec/weakened\t0\tapple-patched\t2:")), "{rep}");
+
+    // without a source tree nothing ad hoc but m27aot's is listed
+    let (e3, rows) = tc::build(&t.0, &set(&["usr/libexec/airportd"]), None, 2).unwrap();
+    assert_eq!(class_of(&rows, "usr/libexec/weakened"), [&Class::Out("ad hoc, not an m27aot output (no source tree to compare)")]);
+    assert_eq!(e3.len(), 5);
 }
 
 #[test]
 fn inconsistent_builds_are_errors() {
-    let (t, _, _) = sample();
+    let (t, o, _, _) = sample();
+    let o = Some(o.0.as_path());
     // an m27aot output the payload lists but the tree does not have
-    let e = tc::build(&t.0, &set(&["usr/libexec/airportd", "usr/libexec/gone"]), 2).unwrap_err().to_string();
+    let e = tc::build(&t.0, &set(&["usr/libexec/airportd", "usr/libexec/gone"]), o, 2).unwrap_err().to_string();
     assert!(e.contains("missing from the tree"), "{e}");
     // a path claimed as m27aot's that carries an Apple signature (the install step put the wrong file there)
-    let e = tc::build(&t.0, &set(&["usr/sbin/securityd"]), 2).unwrap_err().to_string();
+    let e = tc::build(&t.0, &set(&["usr/sbin/securityd"]), o, 2).unwrap_err().to_string();
     assert!(e.contains("do not verify as ours"), "{e}");
     // an m27aot output changed after signing
     let (mut aot, _) = macho(0x11, Some(ADHOC));
     aot[0x1000] ^= 0xff;
     t.put("usr/libexec/airportd", &aot);
-    let e = tc::build(&t.0, &set(&["usr/libexec/airportd"]), 2).unwrap_err().to_string();
+    let e = tc::build(&t.0, &set(&["usr/libexec/airportd"]), o, 2).unwrap_err().to_string();
     assert!(e.contains("do not verify as ours"), "{e}");
     // dyld present but not Apple's unchanged binary
     let (aot, _) = macho(0x11, Some(ADHOC));
     t.put("usr/libexec/airportd", &aot);
     t.put("usr/lib/dyld", &macho(0x22, Some(ADHOC)).0);
-    let e = tc::build(&t.0, &set(&["usr/libexec/airportd"]), 2).unwrap_err().to_string();
+    let e = tc::build(&t.0, &set(&["usr/libexec/airportd"]), o, 2).unwrap_err().to_string();
     assert!(e.contains("dyld"), "{e}");
 }
 
@@ -276,8 +316,8 @@ fn the_kext_reader_accepts_our_file() {
         eprintln!("no C compiler, skipping the kext reader check");
         return;
     };
-    let (t, want, not) = sample();
-    let (entries, _) = tc::build(&t.0, &set(&["usr/libexec/airportd"]), 2).unwrap();
+    let (t, o, want, not) = sample();
+    let (entries, _) = tc::build(&t.0, &set(&["usr/libexec/airportd"]), Some(&o.0), 2).unwrap();
     let file = tc::encode(&tc::parse_uuid("01234567-89AB-CDEF-0123-456789ABCDEF").unwrap(), &entries).unwrap();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("anx-tc-kext-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -298,7 +338,7 @@ fn the_kext_reader_accepts_our_file() {
     let out = std::process::Command::new(&bin).arg(&f).args(&args).output().unwrap();
     let so = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{so}{}", String::from_utf8_lossy(&out.stderr));
-    assert!(so.contains("ok, 5 entries, uuid 0123456789abcdef0123456789abcdef"), "{so}");
+    assert!(so.contains("ok, 8 entries, uuid 0123456789abcdef0123456789abcdef"), "{so}");
     // and a flipped byte is refused (fail closed)
     let mut bad = file.clone();
     bad[40] ^= 1;
