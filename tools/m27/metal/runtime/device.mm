@@ -72,38 +72,45 @@ static void anaTraceInherited(Class cls);
 // beyond the layer. Struct returns over 16 bytes are left alone (NSInvocation and x86_64 disagree on some).
 static void anaTraceInherited(Class cls)
 {
-	unsigned own = 0;
-	std::set<std::string> mine;
-	Method *m = class_copyMethodList(cls, &own);
-	for (unsigned i = 0; i < own; i++) mine.insert(sel_getName(method_getName(m[i])));
-	free(m);
-	static const std::set<std::string> skip = {"dealloc", ".cxx_destruct", "retain", "release", "autorelease", "retainCount",
-		"methodSignatureForSelector:", "forwardInvocation:", "respondsToSelector:", "conformsToProtocol:", "isKindOfClass:",
-		"class", "init", "description", "debugDescription", "hash", "isEqual:", "_tryRetain", "_isDeallocating", "allowsWeakReference",
-		"retainWeakReference", "zone", "self"};
+	// only the MTLDevice/MTLDeviceSPI protocol methods AnaDevice inherits instead of implementing: hooking anything
+	// else of _MTLDevice (allocation, NSObject plumbing, private helpers) broke instantiation in WindowServer
+	std::set<std::string> done;
 	unsigned hooked = 0;
-	for (Class c = class_getSuperclass(cls); c && c != [NSObject class]; c = class_getSuperclass(c)) {
-		unsigned n = 0;
-		Method *ms = class_copyMethodList(c, &n);
-		for (unsigned i = 0; i < n; i++) {
-			SEL s = method_getName(ms[i]);
-			std::string name = sel_getName(s);
-			if (mine.count(name) || skip.count(name) || name.rfind("_", 0) == 0 && name.find("dealloc") != std::string::npos)
-				continue;
-			mine.insert(name);
-			const char *types = method_getTypeEncoding(ms[i]);
-			NSMethodSignature *sig = nil;
-			@try { sig = [NSMethodSignature signatureWithObjCTypes:types]; } @catch (id e) {}
-			if (!sig || (sig.methodReturnType[0] == '{' && sig.methodReturnLength > 16))
-				continue;
-			SEL alias = sel_registerName(("anaTraced_" + name).c_str());
-			class_addMethod(cls, alias, method_getImplementation(class_getInstanceMethod(class_getSuperclass(cls), s)), types);
-			class_addMethod(cls, s, (IMP)_objc_msgForward, types);
-			hooked++;
+	for (const char *pn : {"MTLDevice", "MTLDeviceSPI"}) {
+		Protocol *p = objc_getProtocol(pn);
+		if (!p)
+			continue;
+		for (int req = 1; req >= 0; req--) {
+			unsigned n = 0;
+			objc_method_description *ds = protocol_copyMethodDescriptionList(p, req, YES, &n);
+			for (unsigned i = 0; i < n; i++) {
+				SEL s = ds[i].name;
+				std::string name = sel_getName(s);
+				if (done.count(name) || name[0] == '_' || name[0] == '.')
+					continue;
+				done.insert(name);
+				Method own = nullptr;
+				unsigned mc = 0;
+				Method *ms = class_copyMethodList(cls, &mc);
+				for (unsigned k = 0; k < mc && !own; k++)
+					if (method_getName(ms[k]) == s) own = ms[k];
+				free(ms);
+				Method inherited = class_getInstanceMethod(class_getSuperclass(cls), s);
+				if (own || !inherited)
+					continue;
+				const char *types = method_getTypeEncoding(inherited);
+				NSMethodSignature *sig = nil;
+				@try { sig = [NSMethodSignature signatureWithObjCTypes:types]; } @catch (id e) {}
+				if (!sig || (sig.methodReturnType[0] == '{' && sig.methodReturnLength > 16))
+					continue;
+				class_addMethod(cls, sel_registerName(("anaTraced_" + name).c_str()), method_getImplementation(inherited), types);
+				class_addMethod(cls, s, (IMP)_objc_msgForward, types);
+				hooked++;
+			}
+			free(ds);
 		}
-		free(ms);
 	}
-	anaLog("tracing %u inherited _MTLDevice methods in %s", hooked, getprogname());
+	anaLog("tracing %u inherited MTLDevice/MTLDeviceSPI methods in %s", hooked, getprogname());
 }
 
 - (instancetype)initWithAcceleratorPort:(io_connect_t)port
@@ -225,6 +232,17 @@ static void anaTraceInherited(Class cls)
 	return yes;
 }
 // the macOS feature sets a Mac2-family GPU has (macOS_GPUFamily1_v1..v4, macOS_GPUFamily2_v1); older code asks these
+// SPI WindowServer/CoreDisplay read: priority bands, and the texture size limits (Mac2-class values, 16K 2D)
+- (BOOL)supportPriorityBand { return YES; }
+- (NSUInteger)maxTextureWidth1D { return 16384; }
+- (NSUInteger)maxTextureWidth2D { return 16384; }
+- (NSUInteger)maxTextureHeight2D { return 16384; }
+- (NSUInteger)maxTextureWidth3D { return 2048; }
+- (NSUInteger)maxTextureHeight3D { return 2048; }
+- (NSUInteger)maxTextureDepth3D { return 2048; }
+- (NSUInteger)maxTextureDimensionCube { return 16384; }
+- (NSUInteger)maxTextureLayers { return 2048; }
+- (NSUInteger)maxTextureBufferWidth { return 1u << 28; }
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)fs { return (NSInteger)fs >= 10000 && (NSInteger)fs <= 10005; }
 
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options
