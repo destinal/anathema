@@ -5,7 +5,7 @@ use crate::kdk::{hfs::Hfs, udif::Udif, xar::Xar};
 use crate::readat::{FileAt, ReadAt};
 use crate::tahoe::OwnedSection;
 use crate::{aea, apfs, hash, http, manifest, plist, zip};
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use sha2::Digest;
 use std::collections::HashMap;
 use std::io::Write;
