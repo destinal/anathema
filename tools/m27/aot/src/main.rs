@@ -263,6 +263,50 @@ fn finish_output(tmp: &Path, output: &str) -> Result<(), String> {
     r
 }
 
+/// A Qt plugin (a section named qtmetadata) goes out as a fat file: the translated x86_64 slice, which dyld loads, and
+/// the input's arm64 slice as it was. QtCore was built for arm64 and its plugin loader reads the plugin file itself,
+/// takes the slice of its own architecture and checks the metadata there before it loads the plugin; with only an
+/// x86_64 slice it rejects every plugin ("not a valid Mach-O binary (wrong architecture)") and finds no platform plugin.
+/// The arm64 slice is never mapped as code. None of Qt's code is involved, so any Qt version works this way.
+pub fn qt_plugin(m: &macho::Macho) -> bool {
+    m.segs.iter().any(|s| s.sects.iter().any(|x| x.name == "qtmetadata"))
+}
+
+/// The fat file of the x86_64 image `x86` and the arm64 image `arm` (both thin), slices 16 KB aligned, x86_64 first.
+pub fn fat_with_arm64(x86: &[u8], arm: &[u8]) -> Result<Vec<u8>, String> {
+    const ALIGN: usize = 1 << 14;
+    let up = |n: usize| (n + ALIGN - 1) & !(ALIGN - 1);
+    let rd = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    if x86.len() < 12 || arm.len() < 12 || rd(x86, 0) != 0xfeedfacf || rd(arm, 0) != 0xfeedfacf || rd(x86, 4) != 0x0100_0007 || rd(arm, 4) != 0x0100_000c {
+        return Err("fat output: not a thin x86_64 and a thin arm64 image".into());
+    }
+    let (xo, ao) = (ALIGN, up(ALIGN + x86.len()));
+    if ao + arm.len() > u32::MAX as usize {
+        return Err("fat output: past 4 GB".into());
+    }
+    let mut out = vec![0u8; ao + arm.len()];
+    out[0..8].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2]);
+    for (k, (img, off)) in [(x86, xo), (arm, ao)].into_iter().enumerate() {
+        let e = 8 + k * 20;
+        out[e..e + 4].copy_from_slice(&rd(img, 4).to_be_bytes());
+        out[e + 4..e + 8].copy_from_slice(&rd(img, 8).to_be_bytes());
+        out[e + 8..e + 12].copy_from_slice(&(off as u32).to_be_bytes());
+        out[e + 12..e + 16].copy_from_slice(&(img.len() as u32).to_be_bytes());
+        out[e + 16..e + 20].copy_from_slice(&14u32.to_be_bytes());
+        out[off..off + img.len()].copy_from_slice(img);
+    }
+    Ok(out)
+}
+
+/// The signed thin output at `path` becomes the fat file with the input's arm64 slice (see qt_plugin).
+fn add_arm64_slice(path: &str, arm: &[u8]) -> Result<(), String> {
+    let x86 = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let fat = fat_with_arm64(&x86, arm)?;
+    std::fs::write(path, fat).map_err(|e| format!("{path}: {e}"))?;
+    eprintln!("m27aot: a Qt plugin: the input's arm64 slice is kept beside the x86_64 one (Qt checks its metadata there)");
+    Ok(())
+}
+
 fn report_stamp() -> String {
     REPORT.lock().unwrap().as_ref().map(|r| r.rt_stamp.clone()).unwrap_or_default()
 }
@@ -1014,6 +1058,9 @@ fn real_main() -> Result<(), String> {
         let like = codesign::read_identity(&m.data);
         rust_sign(&tmp_s, &out_name, ident_arg, ents.as_deref(), Some(&like), linker_signed)?;
         tm.mark("sign");
+        if qt_plugin(&m) {
+            add_arm64_slice(&tmp_s, &m.data)?;
+        }
         finish_output(&tmp, &output)?;
         eprintln!("m27aot: wrote {output}");
         return Ok(());
@@ -1039,6 +1086,9 @@ fn real_main() -> Result<(), String> {
     }
     cs.arg(&output);
     run(&mut cs)?;
+    if qt_plugin(&m) {
+        add_arm64_slice(&output, &m.data)?;
+    }
     eprintln!("m27aot: wrote {output}");
     Ok(())
 }
@@ -1049,6 +1099,31 @@ fn objc_variadic_table() -> Vec<(&'static str, u8, u8, u8)> {
     v.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     v.dedup_by(|a, b| a.0 == b.0);
     v
+}
+
+#[cfg(test)]
+mod qt_fat_tests {
+    #[test]
+    fn fat_file_of_the_two_slices() {
+        let img = |ct: u32, st: u32, n: usize| {
+            let mut v = vec![0u8; n];
+            v[0..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+            v[4..8].copy_from_slice(&ct.to_le_bytes());
+            v[8..12].copy_from_slice(&st.to_le_bytes());
+            v[n - 1] = 0x5a;
+            v
+        };
+        let (x, a) = (img(0x0100_0007, 3, 20000), img(0x0100_000c, 0, 5000));
+        let f = super::fat_with_arm64(&x, &a).unwrap();
+        let be = |o: usize| u32::from_be_bytes(f[o..o + 4].try_into().unwrap());
+        assert_eq!((be(0), be(4)), (0xcafebabe, 2));
+        assert_eq!((be(8), be(12), be(16), be(20), be(24)), (0x0100_0007, 3, 0x4000, 20000, 14));
+        assert_eq!((be(28), be(32), be(36), be(40), be(44)), (0x0100_000c, 0, 0xc000, 5000, 14));
+        assert_eq!(&f[0x4000..0x4000 + 20000], &x[..]);
+        assert_eq!(&f[0xc000..], &a[..]);
+        // slices the wrong way round are refused
+        assert!(super::fat_with_arm64(&a, &x).is_err());
+    }
 }
 
 #[cfg(test)]
