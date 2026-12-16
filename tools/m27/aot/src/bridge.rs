@@ -296,6 +296,9 @@ pub enum Kind {
     SetJmp(u8),
     /// longjmp (0), _longjmp (1), siglongjmp (2) to a SetJmp's jmp_buf (rt/aot_rt.c aot_longjmp)
     LongJmp(u8),
+    /// pthread_get_stackaddr_np (0), pthread_get_stacksize_np (1): of its own thread, translated code is told the
+    /// bounds of the arm stack it runs on (rt/aot_rt.c aot_pthread_stack)
+    PthreadStack(u8),
     /// takes a va_list as argument k: the arm va_list is a pointer to 8-byte stack slots, the x86
     /// one a struct; wrap the arm pointer as the overflow area of an x86 va_list
     TakesVaList(usize),
@@ -631,6 +634,11 @@ pub fn classify(name: &str) -> Kind {
         "siglongjmp" => return Kind::LongJmp(2),
         _ => {}
     }
+    match b {
+        "pthread_get_stackaddr_np" => return Kind::PthreadStack(0),
+        "pthread_get_stacksize_np" => return Kind::PthreadStack(1),
+        _ => {}
+    }
     if name == "__tlv_bootstrap" {
         return Kind::Tlv;
     }
@@ -797,7 +805,7 @@ pub(crate) fn icsig_entries() -> Vec<(&'static str, String)> {
 pub fn emit(imports: &[(usize, String)]) -> (String, String) {
     let mut s = String::from("\t.intel_syntax noprefix\n\t.text\n");
     let mut c = String::from(
-        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_longjmp(cpu_t *c, u32 how) __attribute__((noreturn));\nvoid aot_tlv(cpu_t *c);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
+        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int super2);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_longjmp(cpu_t *c, u32 how) __attribute__((noreturn));\nvoid aot_pthread_stack(cpu_t *c, u64 target, u32 how);\nvoid aot_tlv(cpu_t *c);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
     );
     for (i, name) in imports {
         let kind = classify(name);
@@ -847,6 +855,9 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
                     "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_va va = {{ 48, 304, (void *)c->x[{k}], 0 }}; c->x[{k}] = (u64)&va; aot_call_generic(c, (u64)t_{i}); }}",
                     quote(name)
                 );
+            }
+            Kind::PthreadStack(how) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_pthread_stack(c, (u64)t_{i}, {how}); }}", quote(name));
             }
             Kind::RetExt(e) => {
                 let ext = match e {
@@ -1176,6 +1187,9 @@ mod va_tests {
         let (s, c) = emit(&[(3, "_setjmp".into()), (4, "_longjmp".into())]);
         assert!(s.contains("_B_3:\n\tmov esi, 0\n\tjmp _aot_setjmp"), "{s}");
         assert!(c.contains("void B_4(cpu_t *c) { aot_longjmp(c, 0); }"), "{c}");
+        // a thread's own stack bounds: the arm stack's
+        assert!(matches!(classify("_pthread_get_stackaddr_np"), Kind::PthreadStack(0)));
+        assert!(matches!(classify("_pthread_get_stacksize_np"), Kind::PthreadStack(1)));
         assert!(matches!(classify("___ICAccessibilityStringForVariables"), Kind::VaInt(2)));
         assert!(matches!(classify("__PKEnumValueToString"), Kind::VaInt(3)));
         assert!(matches!(classify("_CFLogTest"), Kind::VaFmt(2, 1, 1)));

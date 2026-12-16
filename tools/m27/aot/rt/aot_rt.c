@@ -694,6 +694,20 @@ static u64 readable_words(u64 p, u64 lo, u64 hi) {
     return n < XSTACK_MIN ? XSTACK_MIN : n > XSTACK_MAX ? XSTACK_MAX : n;
 }
 
+/* pthread_get_stackaddr_np / pthread_get_stacksize_np asked by translated code about its own thread: the stack that
+ * code runs on is this thread's arm stack (aot_cpu), not the pthread stack. Go's cgo runtime checks that its g0 stack
+ * lies inside these bounds (irbis-zen: "runtime/cgo: bad stack bounds"), and Rust derives its guard page from them.
+ * The arm stack's lowest page is its guard, which pthread does not count either. Another thread is answered by
+ * pthread: its arm stack, if it has one, belongs to code this call does not run on. how: 0 stackaddr (the top),
+ * 1 stacksize. */
+void aot_pthread_stack(cpu_t *c, u64 target, u32 how) {
+    if (!aot_is_entry(target) && c->x[0] == (u64)pthread_self()) {
+        c->x[0] = how ? c->stack_hi - c->stack_lo - 4096 : c->stack_hi;
+        return;
+    }
+    aot_call_generic(c, target);
+}
+
 /* x86 -> arm. Called from aot_enter with the caller's registers in f. */
 void aot_enter_c(eframe *f) {
     cpu_t *c = aot_cpu();
