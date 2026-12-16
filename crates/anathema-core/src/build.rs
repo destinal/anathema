@@ -27,16 +27,23 @@ pub struct Ctx {
     pub aot_backend: String,
 }
 
-/// `--deterministic`: the login account's generated uid, its creation time, the build's own time stamp and the
-/// volume and container UUIDs.
+/// Every build records this instead of the clock (a file that still has Apple's own mtime keeps it).
+pub(crate) const BUILD_TIME_NS: u64 = 1_796_594_400_000_000_000;
+/// `--deterministic` (tests): the login account's generated uid and the volume and container UUIDs are these
+/// instead of the ones derived from the account.
 pub(crate) const TEST_USER_UUID: &str = "A1B2C3D4-0000-4000-8000-000000000001";
-pub(crate) const TEST_TIME_NS: u64 = 1_796_594_400_000_000_000;
 pub(crate) const TEST_VOL_UUID: [u8; 16] = [0x4e, 0x41, 0x54, 0x49, 0x56, 0x45, 0x40, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 1];
 pub(crate) const TEST_NX_UUID: [u8; 16] = [0x4e, 0x41, 0x54, 0x49, 0x56, 0x45, 0x40, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 2];
 pub(crate) const TEST_PREBOOT_UUID: [u8; 16] = [0x4e, 0x41, 0x54, 0x49, 0x56, 0x45, 0x40, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 3];
 
-fn now_ns() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+/// An identifier that is the same every time this account builds this macOS, and different for another account
+/// (the account stamp covers the password's random salt, kept in OUT/creds).
+fn derived_uuid(account_stamp: &str, what: &str) -> [u8; 16] {
+    let mut u = [0u8; 16];
+    u.copy_from_slice(&Sha256::digest(format!("anathema {what} {} {account_stamp}", fetch::BUILD))[..16]);
+    u[6] = (u[6] & 0x0f) | 0x40;
+    u[8] = (u[8] & 0x3f) | 0x80;
+    u
 }
 
 struct Steps {
@@ -98,6 +105,28 @@ pub(crate) const STICK_OVERHEAD: u64 = 202 << 20;
 
 fn executable(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// The volume's tree from the host tree. Never a time read off the host, with or without --deterministic.
+fn host_tree(tree: &Path, manifest: &str) -> Result<(apfs_tree_write::Tree, apfs_tree::LoadStats)> {
+    apfs_tree::load_pinned(tree, &apfs_tree::parse_manifest(manifest)?, Some(BUILD_TIME_NS))
+}
+
+/// The volume's identifiers and times: derived from the account and build, or the fixed test ones.
+fn volume_opts(account_stamp: &str, deterministic: bool, size: u64) -> apfs_tree_write::Opts {
+    let id = |what: &str, test: [u8; 16]| if deterministic { test } else { derived_uuid(account_stamp, what) };
+    apfs_tree_write::Opts {
+        size: Some(size),
+        vol_uuid: id("volume", TEST_VOL_UUID),
+        nx_uuid: id("container", TEST_NX_UUID),
+        volname: "M27".into(),
+        case_sensitive: false,
+        role: 0,
+        // every Mac has one; without it init_featureflags aborts at boot
+        preboot: Some(id("preboot", TEST_PREBOOT_UUID)),
+        gpt: false,
+        time: Some(BUILD_TIME_NS),
+    }
 }
 
 pub fn run(a: &Args) -> Result<()> {
@@ -231,6 +260,7 @@ pub fn run(a: &Args) -> Result<()> {
             plan: false,
             filter: Vec::new(),
             store: ctx.store,
+            full_images: false,
         };
         m27::extract(&source, &inputs, &opts)
     })?;
@@ -246,13 +276,12 @@ pub fn run(a: &Args) -> Result<()> {
     let tree = ctx.out.join("tree");
     let manifest = ctx.out.join("manifest.jsonl");
     let pay = ctx.out.join("payload");
-    // --deterministic (tests): the values a build draws at random or from the clock are fixed, so two builds of the
-    // same inputs can be compared byte for byte
+    // nothing from the clock or the random generator goes into the image, so the same inputs, account and OUT
+    // directory give the same bytes; --deterministic (tests) also takes the account out of the identifiers
     let deterministic = a.flag("deterministic");
-    let fixed = if deterministic {
-        anathema_rootapply::Fixed { uuid: Some(TEST_USER_UUID.into()), now: Some(TEST_TIME_NS as f64 / 1e9) }
-    } else {
-        anathema_rootapply::Fixed::default()
+    let fixed = anathema_rootapply::Fixed {
+        uuid: Some(if deterministic { TEST_USER_UUID.into() } else { apfs_tree_write::fmt_uuid(&derived_uuid(&account_stamp, "user")).to_uppercase() }),
+        now: Some(BUILD_TIME_NS as f64 / 1e9),
     };
     let from_entries = ctx.image_from_entries;
     // opt-in: the installer's BSD flags and xattrs on the volume (only the entry-list path can carry them)
@@ -260,8 +289,8 @@ pub fn run(a: &Args) -> Result<()> {
     if carry && !from_entries {
         return fail("args", "--carry-meta needs --image-from entries", "");
     }
-    // ROOT_REV 2: System/x86Support is left out of the volume
-    const ROOT_REV: u32 = 2;
+    // ROOT_REV 2: System/x86Support is left out of the volume; 3: no clock or random values
+    const ROOT_REV: u32 = 3;
     let root_params = format!("r{ROOT_REV} {account_stamp} {} {deterministic}{}{}", if from_entries { "entries" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
     if ctx.test_vm && !ctx.assets.join("nocry-adbd").is_file() {
         return fail("assets", "--test-vm needs assets/nocry-adbd (tools/m27/adbd)", "");
@@ -297,16 +326,16 @@ pub fn run(a: &Args) -> Result<()> {
     let apfs = ctx.out.join("apfs.img");
     let uuid_file = ctx.out.join("volume-uuid");
     let size_arg = a.opt("size").map(str::to_string);
-    // "auto3": sized from the writer's block estimate + HEADROOM
-    steps.run("apfs", "Writing the macOS volume", size_arg.as_deref().unwrap_or("auto3"), || {
+    // "auto4": sized from the writer's block estimate + HEADROOM; no clock or random values
+    steps.run("apfs", "Writing the macOS volume", size_arg.as_deref().unwrap_or("auto4"), || {
+        // a stale value must never describe a new image
+        let _ = std::fs::remove_file(ctx.out.join("apfs.used"));
         let t = if from_entries {
-            let now = if deterministic { TEST_TIME_NS } else { now_ns() };
-            let (t, _) = direct::build(&inputs, &aot_dir, &pay, &fixed, now, carry)?;
+            let (t, _) = direct::build(&inputs, &aot_dir, &pay, &fixed, BUILD_TIME_NS, carry)?;
             ev::log(format!("{} inodes, straight from the entry lists", t.inodes.len()));
             t
         } else {
-            let m = apfs_tree::parse_manifest(&std::fs::read_to_string(&manifest)?)?;
-            let (t, stats) = apfs_tree::load(&tree, &m)?;
+            let (t, stats) = host_tree(&tree, &std::fs::read_to_string(&manifest)?)?;
             ev::log(format!("{} inodes ({} with ownership from the installer)", t.inodes.len(), stats.from_manifest));
             t
         };
@@ -314,25 +343,19 @@ pub fn run(a: &Args) -> Result<()> {
             Some(s) => s.parse::<u64>().context("--size is a number of bytes")?,
             None => container_size(&t),
         };
-        let vol_uuid = if deterministic { TEST_VOL_UUID } else { apfs_tree_write::random_uuid(source_id.as_bytes()) };
-        let opts = apfs_tree_write::Opts {
-            size: Some(size),
-            vol_uuid,
-            nx_uuid: if deterministic { TEST_NX_UUID } else { apfs_tree_write::random_uuid(&vol_uuid) },
-            volname: "M27".into(),
-            case_sensitive: false,
-            role: 0,
-            // every Mac has one; without it init_featureflags aborts at boot
-            preboot: Some(if deterministic { TEST_PREBOOT_UUID } else { apfs_tree_write::random_uuid(b"preboot") }),
-            gpt: false,
-            time: deterministic.then_some(TEST_TIME_NS),
-        };
+        let opts = volume_opts(&account_stamp, deterministic, size);
+        let vol_uuid = opts.vol_uuid;
         let part = apfs.with_extension("img.part");
         let r = apfs_tree_write::write(&t, &part, &opts)?;
         if size + STICK_OVERHEAD > SMALLEST_STICK {
             ev::warn(format!("the stick needs {:.2} GB: more than the {:.1} GB of the smallest 32 GB stick", (size + STICK_OVERHEAD) as f64 / 1e9, SMALLEST_STICK as f64 / 1e9));
         }
         std::fs::rename(&part, &apfs)?;
+        // the writer allocates linearly: everything from here to the end of the container is free space
+        let used = ctx.out.join("apfs.used");
+        let used_part = ctx.out.join("apfs.used.part");
+        std::fs::write(&used_part, format!("{}\n", r.used_blocks * 4096 + r.part_offset))?;
+        std::fs::rename(&used_part, &used)?;
         std::fs::write(&uuid_file, apfs_tree_write::fmt_uuid(&vol_uuid).to_uppercase())?;
         ev::log(format!(
             "{} files, {:.1} GB, container {:.2} GB of which {:.2} GB used ({:.2} GB free; estimate {:.2} GB)",
@@ -409,5 +432,27 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
         println!("estimate {est} blocks, used {} blocks, container {} blocks", r.used_blocks, size / 4096);
         assert!(r.used_blocks * 4096 < size - HEADROOM / 2);
+    }
+
+    /// A default build (no --deterministic): the host tree written twice gives the same bytes, though its files were
+    /// made and read at different times.
+    #[test]
+    fn a_default_build_writes_the_host_tree_the_same_twice() {
+        let d = std::env::temp_dir().join(format!("anathema-twice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("tree/usr/bin")).unwrap();
+        std::fs::write(d.join("tree/usr/bin/made-by-the-build"), b"x").unwrap();
+        let write = |img: &str| {
+            let (t, _) = host_tree(&d.join("tree"), "").unwrap();
+            apfs_tree_write::write(&t, &d.join(img), &volume_opts("account", false, container_size(&t))).unwrap();
+            std::fs::read(d.join(img)).unwrap()
+        };
+        let first = write("first.img");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(100);
+        std::fs::File::options().write(true).open(d.join("tree/usr/bin/made-by-the-build")).unwrap()
+            .set_times(std::fs::FileTimes::new().set_accessed(later).set_modified(later)).unwrap();
+        let second = write("second.img");
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(first == second, "two default writes differ");
     }
 }

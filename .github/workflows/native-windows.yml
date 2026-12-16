@@ -6,10 +6,10 @@ name: native windows core
 on:
   push:
     branches: [agent/native-core-26c62]
-    paths: ["crates/**", "tools/m27/aot/**", "tools/m27/windows-bundle.py", "Cargo.lock", ".cargo/**", ".github/workflows/native-windows.yml"]
+    paths: ["crates/**", "tools/**", ".gitattributes", "tools/m27/windows-bundle.py", "Cargo.lock", ".cargo/**", ".github/workflows/native-windows.yml"]
   pull_request:
-    branches: [main, claude/bundle-26c62]
-    paths: ["crates/anathema-core/**", "crates/anathema-media/**", "crates/anathema-rootapply/**", "tools/m27/aot/**", ".github/workflows/native-windows.yml"]
+    branches: [main, claude/bundle-26c62, agent/native-core-26c62]
+    paths: ["crates/anathema-core/**", "crates/anathema-media/**", "crates/**", "tools/**", ".gitattributes", ".github/workflows/native-windows.yml"]
   workflow_dispatch:
 
 permissions:
@@ -53,6 +53,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: No CR bytes in embedded files
+        shell: bash
+        run: python tools/m27/ci/embedded-eol.py
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.1"
