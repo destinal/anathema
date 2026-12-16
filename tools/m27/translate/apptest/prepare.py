@@ -126,7 +126,8 @@ def main_exe(app):
     import plistlib
     try:
         with open(os.path.join(app, "Contents/Info.plist"), "rb") as f:
-            info = plistlib.load(f)
+            # some apps ship an XML plist with leading whitespace (Lite XL), which plistlib refuses
+            info = plistlib.loads(f.read().lstrip())
     except Exception:
         info = {}
     return info, "Contents/MacOS/" + str(info.get("CFBundleExecutable") or os.path.basename(app)[:-4])
