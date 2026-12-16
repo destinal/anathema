@@ -23,6 +23,8 @@ pub struct Ctx {
     /// `--test-vm` (test machines only): the headless kexts, the boot marker and nocry-adbd, an unauthenticated
     /// root shell (assets/nocry-adbd)
     pub test_vm: bool,
+    /// m27aot's backend (`--aot-backend`, root::BACKENDS)
+    pub aot_backend: String,
 }
 
 /// `--deterministic`: the login account's generated uid, its creation time, the build's own time stamp and the
@@ -132,7 +134,11 @@ pub fn run(a: &Args) -> Result<()> {
         },
         clang: None,
         test_vm: a.flag("test-vm"),
+        aot_backend: a.opt("aot-backend").unwrap_or(root::BACKENDS[0]).to_string(),
     };
+    if !root::BACKENDS.contains(&ctx.aot_backend.as_str()) {
+        return fail("args", format!("--aot-backend is {}", root::BACKENDS.join(" or ")), "");
+    }
     let mut ctx = ctx;
     ctx.clang = a.path("clang").or_else(|| Some(ctx.assets.join("clang").join("bin").join(executable("clang"))).filter(|p| p.is_file()));
     let aot_mode = a.opt("aot").unwrap_or("all").to_string();
@@ -189,6 +195,7 @@ pub fn run(a: &Args) -> Result<()> {
             None if cfg!(windows) => return fail("assets", "the bundled clang is missing (assets/clang/bin/clang.exe)", "reinstall the installer"),
             None => {}
         }
+        root::check_backend(&ctx.assets.join(executable("m27aot")), &ctx.aot_backend)?;
     }
     std::fs::create_dir_all(ctx.out.join(".done"))?;
     ev::log_to(&ctx.out.join("build.log"));
@@ -233,7 +240,7 @@ pub fn run(a: &Args) -> Result<()> {
     // AOT_REV: bumped when importcheck's output changes for the same inputs (2: re-signing keeps the identifier and
     // the entitlements; before, every weakened build lost them)
     const AOT_REV: u32 = 2;
-    let aot_params = format!("r{AOT_REV} {aot_mode} {} {} {:?}", fingerprint(&ctx.assets.join(executable("m27aot"))), fingerprint(&ctx.assets.join("rt")), aot_from);
+    let aot_params = format!("r{AOT_REV} {aot_mode} {} {:?} {} {} {:?}", ctx.aot_backend, root::CRANELIFT_ENV, fingerprint(&ctx.assets.join(executable("m27aot"))), fingerprint(&ctx.assets.join("rt")), aot_from);
     steps.run("aot", "Recompiling Apple's arm64 programs for this PC", &aot_params, || root::aot(&ctx, &aot_mode, aot_from.as_deref(), &aot_dir))?;
 
     let tree = ctx.out.join("tree");
