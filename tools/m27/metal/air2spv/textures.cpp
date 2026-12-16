@@ -28,7 +28,7 @@ struct TexName {
 	bool i16 = false;   // 16-bit integer coordinates
 	char sign = 0;      // 's' / 'u' for integer texels
 	spv::Dim dim = spv::Dim2D;
-	bool arrayed = false, ms = false, cube = false;
+	bool arrayed = false, ms = false, cube = false, buffer = false;
 	unsigned coords = 2; // components of the coordinate (without the array layer)
 };
 
@@ -67,7 +67,7 @@ bool parseTexName(const std::string &full, TexName &tn)
 	else if (dim == "3d") { tn.dim = spv::Dim3D; tn.coords = 3; }
 	else if (dim == "cube") { tn.dim = spv::DimCube; tn.coords = 3; tn.cube = true; }
 	else if (dim == "cube_array") { tn.dim = spv::DimCube; tn.coords = 3; tn.cube = true; tn.arrayed = true; }
-	else if (dim == "buffer_1d") throw Unsupported("texture buffers (" + full + ")");
+	else if (dim == "buffer_1d") { tn.dim = spv::DimBuffer; tn.coords = 1; tn.buffer = true; }
 	else throw Unsupported("texture dimension '" + dim + "' (" + full + ")");
 	while (dot != std::string::npos) {
 		size_t next = n.find('.', dot + 1);
@@ -235,22 +235,24 @@ Id Translator::imageArray(Id imageType, unsigned binding, const std::string &key
 	Id v = b.variable(b.tPtr(spv::StorageClassUniformConstant, arr), spv::StorageClassUniformConstant);
 	b.decorate(v, spv::DecorationDescriptorSet, {0});
 	b.decorate(v, spv::DecorationBinding, {binding});
-	b.name(v, binding == 0 ? "ana_sampled" : "ana_storage");
+	b.name(v, binding == 0 ? "ana_sampled" : binding == 1 ? "ana_storage" : binding == 3 ? "ana_texel" : "ana_storage_texel");
 	interface.push_back(v);
 	imageVars[key] = v;
 	return v;
 }
 
-Id Translator::loadImage(Id handle, bool storage, Id imageType, const std::string &key, bool nonUniform)
+Id Translator::loadImage(Id handle, bool storage, Id imageType, const std::string &key, bool nonUniform, bool texelBuffer)
 {
-	Id var = imageArray(imageType, storage ? 1 : 0, key);
+	// texture buffers: bindings 3 (uniform texel buffers) and 4 (storage texel buffers)
+	Id var = imageArray(imageType, (texelBuffer ? 3 : 0) + (storage ? 1 : 0), key);
 	Id h = storage ? b.op(spv::OpShiftRightLogical, tU64, {handle, b.cU64(32)}) : handle;
 	Id idx = b.op(spv::OpUConvert, tU32, {h});
 	Id ptr = b.op(spv::OpAccessChain, b.tPtr(spv::StorageClassUniformConstant, imageType), {var, idx});
 	Id img = b.op(spv::OpLoad, imageType, {ptr});
 	if (nonUniform) {
 		b.capability(spv::CapabilityShaderNonUniform);
-		b.capability(storage ? spv::CapabilityStorageImageArrayNonUniformIndexing : spv::CapabilitySampledImageArrayNonUniformIndexing);
+		b.capability(texelBuffer ? (storage ? spv::CapabilityStorageTexelBufferArrayNonUniformIndexing : spv::CapabilityUniformTexelBufferArrayNonUniformIndexing)
+		             : storage ? spv::CapabilityStorageImageArrayNonUniformIndexing : spv::CapabilitySampledImageArrayNonUniformIndexing);
 		for (Id x : {idx, ptr, img})
 			b.decorate(x, spv::DecorationNonUniform);
 	}
@@ -354,6 +356,8 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 	auto imageType = [&](char k, unsigned depthFlag, bool storage, spv::Dim dim, bool arrayed) {
 		if (dim == spv::Dim1D)
 			b.capability(storage ? spv::CapabilityImage1D : spv::CapabilitySampled1D);
+		if (dim == spv::DimBuffer)
+			b.capability(storage ? spv::CapabilityImageBuffer : spv::CapabilitySampledBuffer);
 		if (dim == spv::DimCube && arrayed && !storage)
 			b.capability(spv::CapabilitySampledCubeArray);
 		if (storage && tn.ms)
@@ -385,6 +389,67 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 			return b.op(spv::OpCompositeConstruct, mapType(rt), {texel, b.cInt(mapType(s->getElementType(1)), 1)});
 		return texel;
 	};
+
+	// ---- texture buffers (03 §10.9): fetch / read / write by index, width
+	if (tn.buffer) {
+		auto img = [&](char k, bool storage) {
+			Id it = imageType(k, 0, storage, spv::DimBuffer, false);
+			return std::make_pair(it, loadImage(tex, storage, it, keyOf(it) + "t", nu, true));
+		};
+		if (tn.op == "get_width") {
+			b.capability(spv::CapabilityImageQuery);
+			Id hasU = b.op(spv::OpINotEqual, tBool, {b.op(spv::OpUConvert, tU32, {tex}), b.cU32(0)});
+			Id w = b.op(spv::OpSelect, tU32, {hasU, b.op(spv::OpImageQuerySize, tU32, {img('f', false).second}),
+			                                  b.op(spv::OpImageQuerySize, tU32, {img('f', true).second})});
+			return ci->getType()->isIntegerTy(16) ? b.op(spv::OpUConvert, mapType(ci->getType()), {w}) : w;
+		}
+		if (tn.op == "read") {
+			unsigned i = 1;
+			if (nargs > 1 && A(1)->getType()->isPointerTy()) i++; // sampler
+			Id coord = u32of(A(i++));
+			int64_t access = constInt(A(i++));
+			if (i != nargs)
+				throw Unsupported("unexpected operand layout of " + name);
+			char k = classOf(texelT);
+			Id rType = b.tVec(compType(k), 4);
+			Id r;
+			if (access == 3) {
+				b.capability(spv::CapabilityStorageImageReadWithoutFormat);
+				r = b.op(spv::OpImageRead, rType, {img(k, true).second, coord});
+			} else
+				r = b.op(spv::OpImageFetch, rType, {img(k, false).second, coord});
+			return finish(r, k, rType);
+		}
+		if (tn.op == "write") {
+			Id coord = u32of(A(1));
+			Value *texelV = A(2);
+			(void)A(3);
+			if (nargs != 4)
+				throw Unsupported("unexpected operand layout of " + name);
+			texelT = texelV->getType();
+			char k = classOf(texelT);
+			Id texel = value(texelV);
+			Type *st = texelT->getScalarType();
+			if (k == 'f') {
+				if (st->isHalfTy()) texel = b.op(spv::OpFConvert, v4f, {texel});
+			} else if (st->getIntegerBitWidth() != 32)
+				texel = b.op(k == 's' ? spv::OpSConvert : spv::OpUConvert, b.tVec(b.tInt(32, k == 's'), 4), {texel});
+			else if (k == 's')
+				texel = b.op(spv::OpBitcast, b.tVec(b.tInt(32, true), 4), {texel});
+			b.capability(spv::CapabilityStorageImageWriteWithoutFormat);
+			guarded([&] { b.opNoResult(spv::OpImageWrite, {img(k, true).second, coord, texel}); });
+			return 0;
+		}
+		if (tn.op == "is_null") {
+			Id z = b.op(spv::OpIEqual, tBool, {tex, b.cU64(0)});
+			return ci->getType()->isIntegerTy(1) ? z : boolToInt(z, ci->getType());
+		}
+		if (tn.op == "fence") {
+			b.opNoResult(spv::OpMemoryBarrier, {b.cU32(spv::ScopeDevice), b.cU32(spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsImageMemoryMask)});
+			return 0;
+		}
+		throw Unsupported("texture buffer operation " + name);
+	}
 
 	// ---- size queries (03 §10.5)
 	if (tn.op.rfind("get_", 0) == 0) {

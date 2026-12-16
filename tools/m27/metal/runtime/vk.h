@@ -61,9 +61,13 @@ public:
 	std::mutex samplerLock;
 	std::map<std::vector<uint8_t>, VkSampler> samplers;
 	uint32_t maxSampled = 0, maxStorage = 0, maxSamplers = 0;
+	// texture buffers: binding 3 uniform texel buffers, 4 storage texel buffers (kinds 3 and 4; 0 = none)
+	static constexpr uint32_t kMaxTexelBuffers = 4096;
+	uint32_t maxTexel = 0;
+	void writeTexelSlot(int kind, uint32_t slot, VkBufferView view);
 	VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
 	VkDescriptorSet descSet = VK_NULL_HANDLE;
-	uint32_t takeSlot(int kind); // kind 0 sampled, 1 storage, 2 sampler; UINT32_MAX when full
+	uint32_t takeSlot(int kind); // kind 0 sampled, 1 storage, 2 sampler, 3/4 texel buffers; UINT32_MAX when full
 	void giveSlot(int kind, uint32_t slot);
 	void writeSlot(int kind, uint32_t slot, VkImageView view, VkSampler sampler);
 	VkPipelineCache pipelineCache = VK_NULL_HANDLE;
@@ -102,8 +106,8 @@ private:
 	std::mutex poolLock;
 	std::vector<VkCommandPool> pools;
 	std::mutex slotLock;
-	std::vector<uint32_t> slotFree[3];
-	uint32_t slotNext[3] = {0, 0, 0};
+	std::vector<uint32_t> slotFree[5];
+	uint32_t slotNext[5] = {0, 0, 0, 0, 0};
 };
 
 void anaLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

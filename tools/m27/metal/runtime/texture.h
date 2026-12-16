@@ -41,6 +41,13 @@ struct AnaImage {
 - (dispatch_block_t)readbackSurfaceIn:(VkCommandBuffer)cb;
 @end
 
+// a texture buffer (MTLTextureTypeTextureBuffer): a VkBufferView over an MTLBuffer's memory, read through binding 3
+// (uniform texel buffers) and written through binding 4 (storage texel buffers) of the bindless set (03 §10.9)
+@interface AnaBufferTexture : AnaTexture
+- (instancetype)initWithDevice:(AnaDevice *)d buffer:(AnaBuffer *)b offset:(NSUInteger)off bytesPerRow:(NSUInteger)bpr
+                    descriptor:(MTLTextureDescriptor *)desc;
+@end
+
 @interface AnaSamplerState : AnaObject <MTLSamplerState>
 - (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLSamplerDescriptor *)desc;
 - (uint32_t)slot;

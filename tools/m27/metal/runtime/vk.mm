@@ -173,6 +173,8 @@ bool AnaVk::init(std::string &why)
 	VkPhysicalDeviceRobustness2FeaturesEXT er2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
 	er2.nullDescriptor = nullDescriptor = fr2.nullDescriptor;
 	er2.robustImageAccess2 = robustImage = fr2.robustImageAccess2;
+	// texture buffers: out-of-bounds texel reads give 0 and writes are dropped (03 §10.9); needs robustBufferAccess
+	er2.robustBufferAccess2 = fr2.robustBufferAccess2 && f2.features.robustBufferAccess;
 	VkPhysicalDeviceVulkan13Features e13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, hasRobust2 ? &er2 : nullptr};
 	e13.shaderZeroInitializeWorkgroupMemory = zeroInitWorkgroup = f13.shaderZeroInitializeWorkgroupMemory;
 	e13.subgroupSizeControl = subgroupSizeControl = f13.subgroupSizeControl;
@@ -207,6 +209,11 @@ bool AnaVk::init(std::string &why)
 	e12.shaderStorageImageArrayNonUniformIndexing = f12.shaderStorageImageArrayNonUniformIndexing;
 	bindless = f12.runtimeDescriptorArray && f12.descriptorBindingPartiallyBound && f12.descriptorBindingSampledImageUpdateAfterBind &&
 	           f12.descriptorBindingStorageImageUpdateAfterBind && f12.descriptorBindingUpdateUnusedWhilePending;
+	bool texelBindless = f12.descriptorBindingUniformTexelBufferUpdateAfterBind && f12.descriptorBindingStorageTexelBufferUpdateAfterBind;
+	e12.descriptorBindingUniformTexelBufferUpdateAfterBind = f12.descriptorBindingUniformTexelBufferUpdateAfterBind;
+	e12.descriptorBindingStorageTexelBufferUpdateAfterBind = f12.descriptorBindingStorageTexelBufferUpdateAfterBind;
+	e12.shaderUniformTexelBufferArrayNonUniformIndexing = f12.shaderUniformTexelBufferArrayNonUniformIndexing;
+	e12.shaderStorageTexelBufferArrayNonUniformIndexing = f12.shaderStorageTexelBufferArrayNonUniformIndexing;
 	VkPhysicalDeviceVulkan11Features e11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &e12};
 	e11.storageBuffer16BitAccess = storage16 = f11.storageBuffer16BitAccess;
 	e11.uniformAndStorageBuffer16BitAccess = f11.uniformAndStorageBuffer16BitAccess;
@@ -240,6 +247,7 @@ bool AnaVk::init(std::string &why)
 		e.occlusionQueryPrecise = h.occlusionQueryPrecise;
 		e.alphaToOne = h.alphaToOne;
 		e.shaderResourceMinLod = h.shaderResourceMinLod;
+		e.robustBufferAccess = fr2.robustBufferAccess2 && h.robustBufferAccess;
 		features = e;
 	}
 
@@ -309,30 +317,35 @@ bool AnaVk::init(std::string &why)
 		maxSampled = std::min<uint32_t>(kMaxSampled, l.maxPerStageDescriptorSampledImages);
 		maxStorage = std::min<uint32_t>(kMaxStorage, l.maxPerStageDescriptorStorageImages);
 		maxSamplers = std::min<uint32_t>(kMaxSamplers, l.maxPerStageDescriptorSamplers);
-		VkDescriptorSetLayoutBinding bd[3] = {
+		maxTexel = texelBindless ? kMaxTexelBuffers : 0;
+		uint32_t nb = maxTexel ? 5 : 3;
+		VkDescriptorSetLayoutBinding bd[5] = {
 			{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, maxSampled, VK_SHADER_STAGE_ALL, nullptr},
 			{1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, maxStorage, VK_SHADER_STAGE_ALL, nullptr},
 			{2, VK_DESCRIPTOR_TYPE_SAMPLER, maxSamplers, VK_SHADER_STAGE_ALL, nullptr},
+			{3, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, maxTexel, VK_SHADER_STAGE_ALL, nullptr},
+			{4, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, maxTexel, VK_SHADER_STAGE_ALL, nullptr},
 		};
-		VkDescriptorBindingFlags bf[3];
+		VkDescriptorBindingFlags bf[5];
 		for (auto &f : bf)
 			f = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
 			    VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
 		VkDescriptorSetLayoutBindingFlagsCreateInfo bfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-		bfi.bindingCount = 3;
+		bfi.bindingCount = nb;
 		bfi.pBindingFlags = bf;
 		VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &bfi};
 		dli.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
-		dli.bindingCount = 3;
+		dli.bindingCount = nb;
 		dli.pBindings = bd;
 		VkDescriptorSetLayout dsl;
 		if (vkCreateDescriptorSetLayout(dev, &dli, nullptr, &dsl) == VK_SUCCESS) {
-			VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, maxSampled}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, maxStorage},
-			                              {VK_DESCRIPTOR_TYPE_SAMPLER, maxSamplers}};
+			VkDescriptorPoolSize ps[5] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, maxSampled}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, maxStorage},
+			                              {VK_DESCRIPTOR_TYPE_SAMPLER, maxSamplers}, {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, maxTexel},
+			                              {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, maxTexel}};
 			VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
 			dpi.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
 			dpi.maxSets = 1;
-			dpi.poolSizeCount = 3;
+			dpi.poolSizeCount = nb;
 			dpi.pPoolSizes = ps;
 			VkDescriptorPool dp;
 			vkCreateDescriptorPool(dev, &dpi, nullptr, &dp);
@@ -343,10 +356,14 @@ bool AnaVk::init(std::string &why)
 			if (vkAllocateDescriptorSets(dev, &dai, &descSet) == VK_SUCCESS)
 				setLayout = dsl;
 			// reserved entries: image slot 0 (null descriptors), sampler group 0 (the default sampler, 03 §11.4)
-			slotNext[0] = slotNext[1] = 1;
+			slotNext[0] = slotNext[1] = slotNext[3] = slotNext[4] = 1;
 			if (nullDescriptor) {
 				writeSlot(0, 0, VK_NULL_HANDLE, VK_NULL_HANDLE);
 				writeSlot(1, 0, VK_NULL_HANDLE, VK_NULL_HANDLE);
+				if (maxTexel) {
+					writeTexelSlot(3, 0, VK_NULL_HANDLE);
+					writeTexelSlot(4, 0, VK_NULL_HANDLE);
+				}
 			} else
 				anaLog("no nullDescriptor: unbound textures are undefined");
 			VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -400,7 +417,8 @@ bool AnaVk::alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why)
 	bi.size = (out.size + 15) & ~15ull;
 	bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
 	           VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-	           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT; // any MTLBuffer may feed vertex input
+	           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | // any MTLBuffer may feed vertex input
+	           VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT; // or back a texture buffer
 	if (vkCreateBuffer(dev, &bi, nullptr, &out.buf) != VK_SUCCESS) {
 		if (why) *why = "vkCreateBuffer";
 		return false;
@@ -567,7 +585,7 @@ uint32_t AnaVk::takeSlot(int kind)
 		freeList.pop_back();
 		return s;
 	}
-	uint32_t limit = kind == 0 ? maxSampled : kind == 1 ? maxStorage : maxSamplers;
+	uint32_t limit = kind == 0 ? maxSampled : kind == 1 ? maxStorage : kind == 2 ? maxSamplers : maxTexel;
 	uint32_t n = kind == 2 ? ANA_SAMPLER_VARIANTS : 1; // a sampler takes its group of variants
 	if (slotNext[kind] + n > limit)
 		return UINT32_MAX;
@@ -619,4 +637,19 @@ VkSampler AnaVk::sampler(const VkSamplerCreateInfo &ci)
 		return VK_NULL_HANDLE;
 	samplers[key] = s;
 	return s;
+}
+
+void AnaVk::writeTexelSlot(int kind, uint32_t slot, VkBufferView view)
+{
+	if (!descSet || !maxTexel || slot == UINT32_MAX)
+		return;
+	VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+	w.dstSet = descSet;
+	w.dstBinding = (uint32_t)kind;
+	w.dstArrayElement = slot;
+	w.descriptorCount = 1;
+	w.descriptorType = kind == 3 ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+	w.pTexelBufferView = &view;
+	std::lock_guard<std::mutex> g(slotLock);
+	vkUpdateDescriptorSets(dev, 1, &w, 0, nullptr);
 }

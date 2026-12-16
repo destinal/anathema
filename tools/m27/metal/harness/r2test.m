@@ -54,6 +54,9 @@ static NSString *const kTexSource = @"#include <metal_stdlib>\n"
 	"  out[6] = c.read(uint2(1, 2), 3); }\n"
 	"kernel void k_half(texture2d<half, access::read> t [[texture(0)]], texture2d<half, access::write> w [[texture(1)]], device half4 *out [[buffer(0)]]) {\n"
 	"  out[0] = t.read(uint2(1, 0)); w.write(half4(0.25h, 0.5h, 0.75h, 1.0h), uint2(0)); }\n"
+	"kernel void k_tbuf(texture_buffer<float, access::read> r [[texture(0)]], texture_buffer<float, access::write> w [[texture(1)]],\n"
+	"                   device float4 *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+	"  out[i] = r.read(i); w.write(r.read(i) * 2.0, i); if (i == 0) out[8] = float4(float(r.get_width()), float(w.get_width()), 0, 0); }\n"
 	"struct QOut { float4 pos [[position]]; float2 uv; };\n"
 	"vertex QOut quad_vs(uint vid [[vertex_id]]) { float2 p = float2((vid << 1) & 2, vid & 2); QOut o;\n"
 	"  o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); o.uv = float2(p.x, 1.0 - p.y); return o; }\n"
@@ -768,6 +771,25 @@ static void textureCases(void)
 		BOOL rOK = !memcmp(o, hv + 4, 8), wOK = back[0] == 0x3400 && back[1] == 0x3800 && back[2] == 0x3a00 && back[3] == 0x3c00;
 		result("tex-half", ok && rOK && wOK, @"read %04x %04x %04x %04x write %04x %04x %04x %04x", o[0], o[1], o[2], o[3], back[0], back[1], back[2],
 		       back[3]);
+	}
+	// texture buffers over MTLBuffers (03 §10.9): read, write, width
+	{
+		id<MTLBuffer> rb = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> wb = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		float *rv = rb.contents;
+		for (int i = 0; i < 32; i++) rv[i] = i * 0.25f;
+		MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:8
+		                                                                       resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead];
+		id<MTLTexture> r = [rb newTextureWithDescriptor:td offset:0 bytesPerRow:128];
+		td.usage = MTLTextureUsageShaderWrite;
+		id<MTLTexture> w = [wb newTextureWithDescriptor:td offset:0 bytesPerRow:128];
+		id<MTLBuffer> out = [dev newBufferWithLength:9 * 16 options:MTLResourceStorageModeShared];
+		BOOL ok = r && w && runKernel(kernelNamed(@"k_tbuf"), MTLSizeMake(8, 1, 1), @[r, w], @[], @[out]);
+		const float *o = out.contents, *wv = wb.contents;
+		int bad = 0;
+		for (int i = 0; i < 32; i++) if (o[i] != i * 0.25f || wv[i] != i * 0.5f) bad++;
+		ok = ok && !bad && o[32] == 8 && o[33] == 8;
+		result("tex-buffer", ok, @"texture_buffer RGBA32Float x8: %d values wrong, widths %.0f %.0f (textures %d %d)", bad, o[32], o[33], r != nil, w != nil);
 	}
 	// fragment sampling: implicit LOD (minified quad picks level 2), level(1), bias(1) (03 §10.6)
 	{

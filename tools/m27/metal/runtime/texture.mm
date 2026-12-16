@@ -569,3 +569,102 @@ static VkComponentSwizzle swz(MTLTextureSwizzle s)
 }
 
 @end
+
+// ---- texture buffers ----
+@implementation AnaBufferTexture {
+	AnaBuffer *_buffer;
+	NSUInteger _offset, _bpr, _w;
+	MTLPixelFormat _fmtB;
+	const AnaFormat *_fB;
+	MTLTextureUsage _u;
+	MTLResourceOptions _opt;
+	VkBufferView _view;
+	uint32_t _uSlot, _sSlot;
+}
+- (instancetype)initWithDevice:(AnaDevice *)d buffer:(AnaBuffer *)b offset:(NSUInteger)off bytesPerRow:(NSUInteger)bpr
+                    descriptor:(MTLTextureDescriptor *)desc
+{
+	if (!(self = [super initWithDevice:d]))
+		return nil;
+	AnaVk *vk = d.vk;
+	_fB = anaFormat(desc.pixelFormat);
+	if (!b || !_fB || _fB->blockW != 1 || _fB->depth || _fB->stencil || !vk->maxTexel) {
+		anaLog("texture buffer: format %lu or texel buffers unsupported", (unsigned long)desc.pixelFormat);
+		return nil;
+	}
+	_buffer = b;
+	_offset = off;
+	_bpr = bpr;
+	_w = desc.width;
+	_fmtB = desc.pixelFormat;
+	_u = desc.usage;
+	_opt = desc.resourceOptions;
+	uint64_t range = (uint64_t)_w * _fB->bytes;
+	if (off + range > b.length || off % 16) { // Metal's minimum texture buffer alignment here is 16 or more
+		anaLog("texture buffer: %lu texels at offset %lu do not fit a %lu-byte buffer", (unsigned long)_w, (unsigned long)off, (unsigned long)b.length);
+		return nil;
+	}
+	VkFormatProperties fp{};
+	vk->vkGetPhysicalDeviceFormatProperties(vk->phys, _fB->vk, &fp);
+	bool canRead = fp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+	bool canWrite = fp.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+	if (!canRead && !canWrite) {
+		anaLog("texture buffer: %s has no texel buffers of format %lu (03 §10.9 conversion path not done)", vk->props.deviceName,
+		       (unsigned long)desc.pixelFormat);
+		return nil;
+	}
+	VkBufferViewCreateInfo bvi{VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO};
+	bvi.buffer = b.mem->a.buf;
+	bvi.format = _fB->vk;
+	bvi.offset = off;
+	bvi.range = range;
+	if (vk->vkCreateBufferView(vk->dev, &bvi, nullptr, &_view) != VK_SUCCESS)
+		return nil;
+	if (canRead) {
+		_uSlot = vk->takeSlot(3);
+		vk->writeTexelSlot(3, _uSlot, _view);
+	}
+	if (canWrite && (_u & MTLTextureUsageShaderWrite)) {
+		_sSlot = vk->takeSlot(4);
+		vk->writeTexelSlot(4, _sSlot, _view);
+	}
+	return self;
+}
+- (void)dealloc
+{
+	AnaVk *vk = AnaVk::get();
+	if (_uSlot && _uSlot != UINT32_MAX) vk->giveSlot(3, _uSlot);
+	if (_sSlot && _sSlot != UINT32_MAX) vk->giveSlot(4, _sSlot);
+	if (_view) vk->vkDestroyBufferView(vk->dev, _view, nullptr);
+}
+- (uint32_t)sampledSlot { return _uSlot == UINT32_MAX ? 0 : _uSlot; }
+- (uint32_t)storageSlot { return _sSlot == UINT32_MAX ? 0 : _sSlot; }
+- (BOOL)hasSurface { return NO; }
+- (MTLTextureType)textureType { return MTLTextureTypeTextureBuffer; }
+- (MTLPixelFormat)pixelFormat { return _fmtB; }
+- (const AnaFormat *)format { return _fB; }
+- (NSUInteger)width { return _w; }
+- (NSUInteger)height { return 1; }
+- (NSUInteger)depth { return 1; }
+- (NSUInteger)mipmapLevelCount { return 1; }
+- (NSUInteger)arrayLength { return 1; }
+- (NSUInteger)sampleCount { return 1; }
+- (MTLTextureUsage)usage { return _u; }
+- (id<MTLBuffer>)buffer { return _buffer; }
+- (NSUInteger)bufferOffset { return _offset; }
+- (NSUInteger)bufferBytesPerRow { return _bpr; }
+- (MTLResourceOptions)resourceOptions { return _opt; }
+- (NSUInteger)allocatedSize { return _w * _fB->bytes; }
+- (MTLResourceID)gpuResourceID { MTLResourceID r; r._impl = ((uint64_t)self.storageSlot << 32) | self.sampledSlot; return r; }
+// CPU access goes straight to the buffer's bytes
+- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr
+{
+	if (region.origin.x + region.size.width <= _w && _buffer.contents)
+		memcpy((uint8_t *)_buffer.contents + _offset + region.origin.x * _fB->bytes, bytes, region.size.width * _fB->bytes);
+}
+- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bpr fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
+{
+	if (region.origin.x + region.size.width <= _w && _buffer.contents)
+		memcpy(bytes, (const uint8_t *)_buffer.contents + _offset + region.origin.x * _fB->bytes, region.size.width * _fB->bytes);
+}
+@end

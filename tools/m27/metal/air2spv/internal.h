@@ -94,7 +94,7 @@ public:
 	std::map<std::string, Id> imageVars; // bindless array variables by image type
 	Id samplerVar = 0;
 	Id imageArray(Id imageType, unsigned binding, const std::string &key);
-	Id loadImage(Id handle, bool storage, Id imageType, const std::string &key, bool nonUniform);
+	Id loadImage(Id handle, bool storage, Id imageType, const std::string &key, bool nonUniform, bool texelBuffer = false);
 	Id loadSampler(Id handle, uint32_t variant, bool nonUniform);
 
 	// cfg.cpp

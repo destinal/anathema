@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // buffer.mm: MTLBuffer on a Vulkan buffer with a device address (spec 04 §4.3).
 #import "runtime.h"
+#import "texture.h"
 
 @implementation AnaBuffer {
 	AnaMemRef _mem;
@@ -100,8 +101,11 @@
 - (void)removeAllDebugMarkers {}
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)o bytesPerRow:(NSUInteger)b
 {
-	anaLog("buffer textures are T2");
-	return nil;
+	if (d.textureType != MTLTextureTypeTextureBuffer) {
+		anaLog("linear 2D textures over buffers are not done (only texture buffers)");
+		return nil;
+	}
+	return [[AnaBufferTexture alloc] initWithDevice:self.anaDevice buffer:self offset:o bytesPerRow:b descriptor:d];
 }
 - (id<MTLBuffer>)newRemoteBufferViewForDevice:(id<MTLDevice>)d { return nil; }
 - (id<MTLBuffer>)remoteStorageBuffer { return nil; }

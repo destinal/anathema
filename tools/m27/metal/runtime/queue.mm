@@ -381,7 +381,7 @@ static VkImageAspectFlags copyAspects(AnaTexture *t, MTLBlitOption o)
 - (void)bufferImage:(AnaBuffer *)b offset:(NSUInteger)off bpr:(NSUInteger)bpr bpi:(NSUInteger)bpi texture:(AnaTexture *)t slice:(NSUInteger)slice
               level:(NSUInteger)level origin:(MTLOrigin)o size:(MTLSize)sz options:(MTLBlitOption)opt toImage:(BOOL)up
 {
-	if (!b || !t || !sz.width || !sz.height || !sz.depth) return;
+	if (!b || !t || !t.img || !sz.width || !sz.height || !sz.depth) return; // (texture buffers: through their MTLBuffer)
 	const AnaFormat *f = t.format;
 	VkImageAspectFlags asp = copyAspects(t, opt);
 	uint32_t texelBytes = asp == VK_IMAGE_ASPECT_STENCIL_BIT ? 1 : asp == VK_IMAGE_ASPECT_DEPTH_BIT && f->stencil ? 4 : f->bytes;
@@ -432,7 +432,7 @@ destinationBytesPerImage:(NSUInteger)bpi
               toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dorg
 {
 	AnaTexture *s = (AnaTexture *)src, *t = (AnaTexture *)dst;
-	if (!s || !t || !sz.width || !sz.height || !sz.depth) return;
+	if (!s || !t || !s.img || !t.img || !sz.width || !sz.height || !sz.depth) return;
 	[self useTex:s written:NO];
 	[self useTex:t written:YES];
 	VkImageCopy c{};
@@ -471,7 +471,7 @@ destinationBytesPerImage:(NSUInteger)bpi
 - (void)generateMipmapsForTexture:(id<MTLTexture>)tex
 {
 	AnaTexture *t = (AnaTexture *)tex;
-	if (!t || t.mipmapLevelCount < 2) return;
+	if (!t || !t.img || t.mipmapLevelCount < 2) return;
 	[self useTex:t written:YES];
 	VkCommandBuffer cb = [_cb vkcb];
 	bool is3D = t.textureType == MTLTextureType3D;

@@ -288,6 +288,13 @@
 {
 	if (d.storageMode == MTLStorageModeMemoryless)
 		anaLog("memoryless texture: allocated as Private");
+	if (d.textureType == MTLTextureTypeTextureBuffer) { // its own buffer
+		const AnaFormat *f = anaFormat(d.pixelFormat);
+		if (!f) return nil;
+		AnaBuffer *b = [[AnaBuffer alloc] initWithDevice:self length:MAX(16, d.width * f->bytes) options:d.resourceOptions bytes:nullptr
+		                                         noCopy:nullptr deallocator:nil];
+		return b ? [[AnaBufferTexture alloc] initWithDevice:self buffer:b offset:0 bytesPerRow:d.width * f->bytes descriptor:d] : nil;
+	}
 	return [[AnaTexture alloc] initWithDevice:self descriptor:d surface:nullptr plane:0];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)p
