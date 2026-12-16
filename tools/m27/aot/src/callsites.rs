@@ -176,11 +176,63 @@ fn sret_sites(p: &Program, takes_x8: &dyn Fn(usize) -> bool) -> Vec<u64> {
     out
 }
 
-/// The calls that the value of x8 at `start` reaches, unless something reads it first. `look`: a local callee that reads
-/// x8 before anything else counts as a read (an outlined helper takes registers as they are: KeyEcho's `cmp x8, x10`
-/// one made a length in x8 look like linkat's result address).
+#[derive(PartialEq)]
+enum X8 {
+    Reads,
+    Keeps,
+    Ends,
+}
+
+/// What the local function at `t` does with x8. Outlined helpers do not follow the calling convention: one may read
+/// x8 as it is (KeyEcho's `cmp x8, x10`), or leave it alone, so that it lives on past the `bl`.
+fn callee_x8(p: &Program, t: u64) -> X8 {
+    let Some(unit) = p.unit_of.get(&t) else { return X8::Ends };
+    let (mut work, mut seen, mut keeps) = (vec![t], BTreeSet::new(), true);
+    while let Some(a) = work.pop() {
+        if p.unit_of.get(&a) != Some(unit) || !seen.insert(a) {
+            continue;
+        }
+        if seen.len() > 64 {
+            return X8::Ends;
+        }
+        let (word, ins) = &p.insns[&a];
+        let mut r = vec![];
+        reads(*word, ins, &mut r);
+        if r.contains(&8) {
+            return X8::Reads;
+        }
+        match *ins {
+            Insn::Ret { .. } => continue,
+            Insn::Bl { .. } | Insn::Blr { .. } | Insn::Br { .. } | Insn::Eret | Insn::Exc { .. } => {
+                keeps = false;
+                continue;
+            }
+            Insn::B { off } => {
+                let n = (a as i64 + off) as u64;
+                if p.unit_of.get(&n) == Some(unit) && !p.entry_of.contains_key(&n) {
+                    work.push(n);
+                } else {
+                    keeps = false;
+                }
+                continue;
+            }
+            Insn::Bcond { off, .. } | Insn::Cbz { off, .. } | Insn::Tbz { off, .. } => work.push((a as i64 + off) as u64),
+            _ => {}
+        }
+        let mut w = vec![];
+        writes(ins, &mut w);
+        if w.contains(&8) {
+            keeps = false;
+        } else {
+            work.push(a + 4);
+        }
+    }
+    if keeps { X8::Keeps } else { X8::Ends }
+}
+
+/// The calls that the value of x8 at `start` reaches, unless something reads it first, a local callee included (`look`).
 fn x8_dies_at(p: &Program, start: u64, look: bool) -> Option<Vec<u64>> {
-    let reads_it = |t: u64| look && p.stub_import(t).is_none() && p.insns.contains_key(&t) && x8_dies_at(p, t, false).is_none();
+    let local = |t: u64| if look && p.stub_import(t).is_none() && p.insns.contains_key(&t) { callee_x8(p, t) } else { X8::Ends };
     let unit = p.unit_of.get(&start)?;
     let (mut work, mut seen, mut calls) = (vec![start], BTreeSet::new(), vec![]);
     while let Some(a) = work.pop() {
@@ -198,10 +250,11 @@ fn x8_dies_at(p: &Program, start: u64, look: bool) -> Option<Vec<u64>> {
         }
         match *ins {
             Insn::Bl { off } => {
-                if reads_it((a as i64 + off) as u64) {
-                    return None;
+                match local((a as i64 + off) as u64) {
+                    X8::Reads => return None,
+                    X8::Keeps => work.push(a + 4),
+                    X8::Ends => calls.push(a),
                 }
-                calls.push(a);
                 continue;
             }
             Insn::Blr { .. } => {
@@ -212,7 +265,7 @@ fn x8_dies_at(p: &Program, start: u64, look: bool) -> Option<Vec<u64>> {
                 let t = (a as i64 + off) as u64;
                 if p.unit_of.get(&t) == Some(unit) && !p.entry_of.contains_key(&t) {
                     work.push(t);
-                } else if reads_it(t) {
+                } else if local(t) == X8::Reads {
                     return None;
                 } else {
                     calls.push(a); // a tail call
@@ -473,9 +526,14 @@ mod tests {
         let (cbz4, bl7, cmp_x8_x10) = (0xb400_0080, 0x9400_0007, 0xeb0a_011f);
         let code = [ADD_X8_SP8, cbz4, bl7, RET, RET, ADRP_X9, LDR_X9, BLR_X9, RET, cmp_x8_x10, RET];
         assert_eq!(hints(&[&PROLOGUE, &code]), vec![]);
-        // a helper that leaves x8 alone changes nothing
-        let code = [ADD_X8_SP8, cbz4, bl7, RET, RET, ADRP_X9, LDR_X9, BLR_X9, RET, RET, RET];
+        // a helper that leaves x8 alone keeps it alive past the bl, and what follows reads it (KeyEcho before linkat)
+        let code = [ADD_X8_SP8, cbz4, bl7, cmp_x8_x10, RET, ADRP_X9, LDR_X9, BLR_X9, RET, RET, RET];
+        assert_eq!(hints(&[&PROLOGUE, &code]), vec![]);
+        // a helper that writes x8 ends it like any call
+        let mov_x8_0 = 0xd280_0008;
+        let code = [ADD_X8_SP8, cbz4, bl7, cmp_x8_x10, RET, ADRP_X9, LDR_X9, BLR_X9, RET, mov_x8_0, RET];
         assert_eq!(hints(&[&PROLOGUE, &code]), vec![(10, SRET)]);
+
     }
 
     #[test]
