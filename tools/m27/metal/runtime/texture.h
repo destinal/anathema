@@ -44,6 +44,7 @@ struct AnaImage {
 @interface AnaSamplerState : AnaObject <MTLSamplerState>
 - (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLSamplerDescriptor *)desc;
 - (uint32_t)slot;
+- (uint32_t)slotWithLodMin:(float)lo max:(float)hi; // per-binding LOD clamps (setSamplerState:lodMinClamp:lodMaxClamp:)
 @end
 
 NSArray *anaConstSamplers(AnaDevice *d, const air2spv::KernelInfo &info, std::vector<uint32_t> &slots); // render.mm

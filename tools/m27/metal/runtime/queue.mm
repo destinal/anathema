@@ -88,7 +88,8 @@ struct AnaSlot {
 }
 - (void)setSamplerState:(id<MTLSamplerState>)st lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i
 {
-	[self setSamplerState:st atIndex:i]; // TODO: per-binding LOD clamps (03 §11.1)
+	[self setSamplerState:st atIndex:i];
+	if (st && i < ANA_MAX_SAMPLERS) _smp[i] = [(AnaSamplerState *)st slotWithLodMin:a max:b];
 }
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)st withRange:(NSRange)r
 {
@@ -97,7 +98,8 @@ struct AnaSlot {
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)st lodMinClamps:(const float *)a lodMaxClamps:(const float *)b
                withRange:(NSRange)r
 {
-	[self setSamplerStates:st withRange:r];
+	for (NSUInteger k = 0; k < r.length; k++)
+		[self setSamplerState:st[k] lodMinClamp:a[k] lodMaxClamp:b[k] atIndex:r.location + k];
 }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state
 {

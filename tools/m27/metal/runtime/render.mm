@@ -26,6 +26,8 @@ static VkSamplerAddressMode addressMode(MTLSamplerAddressMode m, bool &border)
 
 @implementation AnaSamplerState {
 	uint32_t _slot;
+	MTLSamplerDescriptor *_desc;
+	NSMutableDictionary *_clamped; // per-binding LOD clamps: sampler states with those clamps, by (min, max)
 }
 - (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLSamplerDescriptor *)desc
 {
@@ -33,6 +35,7 @@ static VkSamplerAddressMode addressMode(MTLSamplerAddressMode m, bool &border)
 		return nil;
 	AnaVk *vk = d.vk;
 	self.label = desc.label;
+	_desc = [desc copy];
 	VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
 	si.magFilter = desc.magFilter == MTLSamplerMinMagFilterLinear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
 	si.minFilter = desc.minFilter == MTLSamplerMinMagFilterLinear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
@@ -101,6 +104,25 @@ static VkSamplerAddressMode addressMode(MTLSamplerAddressMode m, bool &border)
 	AnaVk::get()->giveSlot(2, _slot); // the VkSamplers stay in the device's cache
 }
 - (uint32_t)slot { return _slot; }
+- (uint32_t)slotWithLodMin:(float)lo max:(float)hi
+{
+	if (lo == _desc.lodMinClamp && hi == _desc.lodMaxClamp)
+		return _slot;
+	@synchronized(self) {
+		if (!_clamped) _clamped = [NSMutableDictionary dictionary];
+		NSArray *key = @[@(lo), @(hi)];
+		AnaSamplerState *s = _clamped[key];
+		if (!s) {
+			MTLSamplerDescriptor *d = [_desc copy];
+			d.lodMinClamp = lo;
+			d.lodMaxClamp = hi;
+			s = [[AnaSamplerState alloc] initWithDevice:self.anaDevice descriptor:d];
+			if (!s) return _slot;
+			_clamped[key] = s;
+		}
+		return s.slot;
+	}
+}
 - (id<MTLDevice>)device { return self.anaDevice; }
 - (MTLResourceID)gpuResourceID { MTLResourceID r; r._impl = _slot; return r; }
 @end
@@ -694,8 +716,16 @@ struct AnaStage {
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { [self bind:0 sampler:s index:i]; }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i { [self bind:1 sampler:s index:i]; }
-- (void)setVertexSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i { [self bind:0 sampler:s index:i]; }
-- (void)setFragmentSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i { [self bind:1 sampler:s index:i]; }
+- (void)setVertexSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i
+{
+	[self bind:0 sampler:s index:i];
+	if (s && i < ANA_MAX_SAMPLERS) _stage[0].samplers[i] = [(AnaSamplerState *)s slotWithLodMin:a max:b];
+}
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i
+{
+	[self bind:1 sampler:s index:i];
+	if (s && i < ANA_MAX_SAMPLERS) _stage[1].samplers[i] = [(AnaSamplerState *)s slotWithLodMin:a max:b];
+}
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)s withRange:(NSRange)r
 {
 	for (NSUInteger k = 0; k < r.length; k++) [self bind:0 sampler:s[k] index:r.location + k];
