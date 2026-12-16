@@ -30,6 +30,12 @@ pids() { # APP EXE: pids of the bundle's main executable (also started by a laun
 	/bin/ps -axo pid=,comm= | /usr/bin/awk -v t="$1/Contents/MacOS/$2" -v r="./$2" '
 		(index($0, t) && substr($0, length($0) - length(t) + 1) == t) || $2 == r {print $1}'
 }
+# the user's TCC database: on 27 the per-user tccd keeps it in a data container
+# (/private/var/containers/Data/ProtectedSystem/<uuid>/Data/Library/Application Support/com.apple.TCC/TCC.db), not in
+# ~/Library; it exists once that tccd has started
+userdb() {
+	/usr/bin/find /private/var/containers/Data/ProtectedSystem -maxdepth 7 -path '*/Library/Application Support/com.apple.TCC/TCC.db' -user "$UN" 2>/dev/null | /usr/bin/head -1
+}
 reports() { /bin/ls $DR 2>/dev/null | /usr/bin/grep '\.ips$' | /usr/bin/sort; }
 
 cmd=$1; shift
@@ -65,11 +71,11 @@ grant)
 	# TEST MACHINE ONLY (a deliberate relaxation, never on tester images): the privacy permissions apps commonly ask
 	# for, granted to the bundle id up front so the app is tested doing its job. Rows as the 27 schema wants them:
 	# client_type 0 (bundle id), auth_value 2 (allowed), auth_reason 4 (system set), csreq NULL.
-	bid=$1; SDB="/Library/Application Support/com.apple.TCC/TCC.db"; UDB="$HOMEU/Library/Application Support/com.apple.TCC/TCC.db"
+	bid=$1; SDB="/Library/Application Support/com.apple.TCC/TCC.db"; UDB=$(userdb)
 	for sv in kTCCServiceAccessibility kTCCServiceListenEvent kTCCServicePostEvent kTCCServiceScreenCapture; do
 		/usr/bin/sqlite3 "$SDB" "insert or replace into access (service,client,client_type,auth_value,auth_reason,auth_version,flags) values ('$sv','$bid',0,2,4,1,0)" && echo "granted $sv"
 	done
-	if [ -f "$UDB" ]; then
+	if [ -n "$UDB" ] && [ -f "$UDB" ]; then
 		for o in com.apple.systemevents com.apple.finder; do
 			/usr/bin/sqlite3 "$UDB" "insert or replace into access (service,client,client_type,auth_value,auth_reason,auth_version,indirect_object_identifier_type,indirect_object_identifier,flags) values ('kTCCServiceAppleEvents','$bid',0,2,4,1,0,'$o',0)" && echo "granted kTCCServiceAppleEvents $o"
 		done
@@ -78,8 +84,8 @@ grant)
 tccrows)
 	# what tccd holds for the app after the run (rows it added itself mean the app asked for that service)
 	bid=$1
-	for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOMEU/Library/Application Support/com.apple.TCC/TCC.db"; do
-		[ -f "$db" ] && /usr/bin/sqlite3 -separator ' ' "$db" "select 'tcc', service, auth_value, auth_reason, indirect_object_identifier, last_modified from access where client='$bid'"
+	for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$(userdb)"; do
+		[ -n "$db" ] && [ -f "$db" ] && /usr/bin/sqlite3 -separator ' ' "$db" "select 'tcc', service, auth_value, auth_reason, indirect_object_identifier, last_modified from access where client='$bid'"
 	done ;;
 machos)
 	# every regular file of the installed bundle whose first bytes are Mach-O or fat magic: path, first 128 bytes
@@ -101,16 +107,6 @@ prep)
 	# TEST MACHINE ONLY: the window lister (osascript, wins.js) may read window titles, which need Screen Recording;
 	# a title such as "System Permission Needed" then tells a stopped app (works once tccd can attribute, #230)
 	/usr/bin/sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "insert or replace into access (service,client,client_type,auth_value,auth_reason,auth_version,flags) values ('kTCCServiceScreenCapture','/usr/bin/osascript',1,2,4,1,0)" 2>/dev/null
-	# TEST MACHINE ONLY: the user's TCC database, made from the system one's schema when it is missing (this image
-	# has none, so per-user grants such as Automation had nowhere to go)
-	UDB="$HOMEU/Library/Application Support/com.apple.TCC/TCC.db"
-	if [ ! -f "$UDB" ]; then
-		/bin/mkdir -p "$(/usr/bin/dirname "$UDB")"
-		/usr/bin/sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" .schema | /usr/bin/sqlite3 "$UDB"
-		/usr/bin/sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "select * from admin" | /usr/bin/awk -F'|' '{printf "insert or replace into admin values (\x27%s\x27,%s);\n", $1, $2}' | /usr/bin/sqlite3 "$UDB"
-		/usr/sbin/chown -R "$UN":staff "$(/usr/bin/dirname "$UDB")"; /bin/chmod 700 "$(/usr/bin/dirname "$UDB")"
-		/usr/bin/killall tccd 2>/dev/null; echo "made the user's TCC.db"
-	fi
 	# no "quit unexpectedly" dialog over the next app's screenshots (the .ips reports are still written)
 	asuser /usr/bin/defaults write com.apple.CrashReporter DialogType none
 	echo "prep done" ;;
@@ -163,8 +159,8 @@ logs)
 clean)
 	app=$1 bid=$2 name=$3; L=$HOMEU/Library
 	if [ -n "$bid" ]; then
-		for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$L/Application Support/com.apple.TCC/TCC.db"; do
-			[ -f "$db" ] && /usr/bin/sqlite3 "$db" "delete from access where client='$bid'"
+		for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$(userdb)"; do
+			[ -n "$db" ] && [ -f "$db" ] && /usr/bin/sqlite3 "$db" "delete from access where client='$bid'"
 		done
 		/usr/bin/killall tccd 2>/dev/null
 	fi
