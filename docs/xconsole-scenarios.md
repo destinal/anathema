@@ -132,6 +132,141 @@ desktop: `kern.osversion: 26C5056a` through adb.
 What this does not show: a reset that clears RAM (most real firmware leaves RAM alone on a warm reset, some
 memory-test on every start), or a hang where no reset hook runs (example 2).
 
+## 2. A hang without a panic
+
+Goal: a boot that stalls (no panic, nothing resets the machine), and what can be recovered after a reset. The stall:
+a `boot-uuid` that names no volume, so the kernel waits for its root device for ever. Again `wait=forever` on the
+stick, and nothing else; report mode stays off.
+
+```
+>>> wake {"timeout": 180}   (1.3 s)
+the loader stopped at: start
+
+>>> set_args {"line": "-v keepsyms=1 … rd=uuid boot-uuid=00000000-0000-0000-0000-00000000DEAD … slto_us=32000000"}
+command line for this boot: -v keepsyms=1 … boot-uuid=00000000-0000-0000-0000-00000000DEAD …
+
+>>> boot {}
+```
+
+COM1 shows `Still waiting for root device` after a minute; the machine is alive but goes nowhere. The reset button
+(`anthem qmp xc system_reset`: a warm reset, RAM kept), and the next start stops at `start`:
+
+```
+>>> read_text {"what": "report"}
+watchdog: the kernel timer did not fire in the previous run
+…
+## How the previous run ended
+No reset hook ran. The machine reset itself (often a triple fault: a fault while the
+kernel could not handle faults yet), or it hung and was switched off.
+No checkpoint was entered.
+…
+## Kernel log, last 80 lines
+…
+[    2.144245]: [PCIe:0 2144245117 ns] [childPublished()] child QEMU QEMU HARDDISK Media(0x1000001f6) published
+[    2.146598]: [PCIe:0 2146597674 ns] [childPublished()] child IOMediaBSDClient(0x1000001f7) published
+[   12.652462]: anathema-dp: vbl tick 600: enable 0 notifies 0 txint 0
+[   60.423047]: Still waiting for root device
+[   71.651000]: anathema-dp: vbl tick 3600: enable 0 notifies 0 txint 0
+
+>>> command {"line": "md 0x6000000 0x20"}
+0000000006000000  41 4e 58 4c 4f 47 30 31  84 1a 00 00 00 00 00 00  |ANXLOG01........|
+0000000006000010  00 00 00 00 00 00 00 00  00 00 00 00 00 00 00 00  |................|    (reset hook id 0: none ran)
+```
+
+What the console recovered: the kernel log up to the moment of the reset (the disk was found at 2.1 s, then nothing
+but "Still waiting for root device" and the display driver's timer), the kprintf lines, and that no reset hook ran,
+so it was a hang, not a panic. Without report mode there are no checkpoints. Then `boot` without changes: the
+desktop came up (adb answered after 15 s).
+
+## The watchdog: arm it, stall, see that it fired
+
+The same stall, with the kernel timer armed from the console for this boot (60 s) and report mode on, nothing on
+the stick but `wait=forever`:
+
+```
+>>> command {"line": "watchdog report on"}
+report mode for this boot: on
+>>> command {"line": "watchdog kernel 60"}
+kernel timer for this boot: 60 s
+>>> set_args {"line": "… boot-uuid=00000000-0000-0000-0000-00000000DEAD …"}
+>>> command {"line": "watchdog"}
+report mode: on (set by the console)
+kernel timer: 60 s, spliced in when the loader prepares the kernel (from the console)
+tco: off
+previous run: the kernel timer did not fire
+tco hardware: lpc 8086:2918, tco at 0x660: …
+>>> boot {}
+```
+
+60 s after the kernel started, while it waited for its root device, the timer panicked it (`panic(cpu 2 caller
+0xffffff8006001bde): anathema watchdog: \anathema\xwatchdog ran out` on COM1), the reset hook restarted the machine by
+itself (this machine had `on_panic=none` by then, so QEMU did not hold it), and the next start:
+
+```
+>>> command {"line": "watchdog"}
+…
+previous run: the kernel timer FIRED (its panic is in the report)
+
+>>> read_text {"what": "report"}
+watchdog: the kernel timer (\anathema\xwatchdog) FIRED in the previous run
+…
+## How the previous run ended
+Reset hook 4 ran: unknown (the kernel panicked or halted; see the panic text).
+Last checkpoint entered: _IOCPURunPlatformPanicActions
+…
+## Panic text
+panic(cpu 2 caller 0xffffff8006001bde): anathema watchdog: \anathema\xwatchdog ran out
+Panicked task 0xffffff9cf4f1e970: 98 threads: pid 0: kernel_task
+…
+0xffffff8cf4e40f20 : 0xffffff80002b0332 mach_kernel : _processor_idle + 0x102
+```
+
+The Intel TCO watchdog (`watchdog tco SECS|off`) was not exercised this way: QEMU's ICH9 has one, the console reads
+it (the `tco hardware` line), but no run armed it.
+
+## 3. The firmware's screen output fails
+
+`fail_screen=1` in `\anathema\xconsole` makes the loader treat every write to the firmware's screen console as
+failed (a test switch for the Zenbook and Dell cases, where ConOut's OutputString returned errors). The client sits on
+the QEMU FTDI adapter this time:
+
+```
+>>> connect {"device": ".../usbser.sock"}
+>>> wake {"timeout": 180}   (2.3 s)
+the loader stopped at: ready
+
+>>> state {}
+stop: ready
+console: channel=com1,usb baud=115200 wait=0 write=1 fail_screen=1
+…
+* 4 usb ftdi 0403:6001 if 0 115200 baud usage 3
+
+>>> command {"line": "log 12"}
+usb map 00:03.0: no change
+…
+boot data: args 0x14aa000, tree 0x14ab000 (2900 bytes), map 0x14ac000, end 0x14bf000
+…
+leaving boot services (pausing 4 s)
+
+>>> boot {}
+$ anthem wait xc adb --timeout 300
+adb: "xc" answers on 127.0.0.1:6561 (after 11 s)
+```
+
+The screen at that moment (runs/s3-screen-at-ready.png) shows the firmware's lines and the loader's first three, then
+nothing: every later line failed on the screen. COM1 got them all the same (the loader falls back to COM1 when the
+screen fails), the console kept the whole log (`log`), the adapter got it after the wake, and the boot went on to the
+desktop. Before the wake the adapter got nothing.
+
+## Listening never gets in the way
+
+- `tools/xconsole/tests/qemu_listen.py noise`: during a whole loader phase, 44 KB of line noise, serial-mouse
+  packets, 3D-printer and Arduino chatter and near misses of the wake sequence on COM1 and on the FTDI adapter:
+  the hand-over to the kernel was reached, nothing woke the loader, the adapter received 0 bytes. PASS.
+- `compare_logs.py`: the loader's output from banner to the jump into the kernel, upstream main (b2e6c1d) against
+  this branch, addresses and measured rates masked. With `off` in `\anathema\xconsole`: identical (83 lines each).
+  Without the file (listening, nobody waking it): one line more, `xconsole: listening on screen, com1`.
+
 ## 4. Fix and retry without rewriting the stick
 
 ### 4a. A boot argument and a patch, for one boot
