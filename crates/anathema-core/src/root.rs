@@ -377,14 +377,21 @@ fn one(tool: &Path, rt: &Path, clang: Option<&Path>, rel: &str, src: &Loc, out: 
     if bin.exists() {
         return Ok(());
     }
-    // m27aot reads a file: a program in a pack is copied out for it, and removed again after
-    let copied = src.is_part().then(|| out.join(format!("{name}.in")));
-    if let Some(c) = &copied {
-        src.copy_to(c)?;
+    // m27aot takes the program's name from its input file's name (its logs, its watch file): a program stored
+    // under another name (a slice of a pack, a numbered blob) is put under its own name for it, and removed after
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    let own_name = !src.is_part() && src.path.file_name().is_some_and(|n| n == base);
+    let staged = (!own_name).then(|| out.join(format!("{name}.in")).join(base));
+    if let Some(c) = &staged {
+        let _ = fs::remove_dir_all(c.parent().expect("staging folder"));
+        fs::create_dir_all(c.parent().expect("staging folder"))?;
+        if src.is_part() || fs::hard_link(&src.path, c).is_err() {
+            src.copy_to(c)?;
+        }
     }
-    let r = one_from(tool, rt, clang, rel, copied.as_deref().unwrap_or(&src.path), out, jobs, &name, &bin);
-    if let Some(c) = &copied {
-        let _ = fs::remove_file(c);
+    let r = one_from(tool, rt, clang, rel, staged.as_deref().unwrap_or(&src.path), out, jobs, &name, &bin);
+    if let Some(c) = &staged {
+        let _ = fs::remove_dir_all(c.parent().expect("staging folder"));
     }
     r
 }
@@ -397,8 +404,6 @@ fn one_from(tool: &Path, rt: &Path, clang: Option<&Path>, rel: &str, src: &Path,
     let ents = Command::new(tool).arg("--dump-ents").arg(src).output()?.stdout;
     let mut cmd = Command::new(tool);
     cmd.arg(src).arg("-o").arg(&tmp).arg("--work").arg(&work).arg("--jobs").arg(jobs.to_string()).arg("--portable").arg("--rt-objs").arg(rt);
-    // the program's name goes into the build (its logs, its watch file): never a blob's number
-    cmd.arg("--name").arg(rel.rsplit('/').next().unwrap_or(rel));
     if let Some(c) = clang {
         // the bundled compiler, by path (m27aot takes it from M27AOT_CC before looking on PATH)
         cmd.env("M27AOT_CC", c);
