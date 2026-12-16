@@ -184,16 +184,23 @@ impl Program {
         p
     }
 
-    /// Go: the return site of every call (bl, blr) whose next instruction is in the same unit becomes a label the
-    /// unit can be entered at (the runtime's resume entry).
+    /// Go: every call (bl, blr) and its return site become labels the unit can be entered at (the runtime's resume
+    /// entry). Go saves return sites (gobuf.pc of morestack, mcall, a goroutine's last call) and also pcs of calls
+    /// themselves: every goroutine starts with lr = goexit + 4, the `bl goexit1` after goexit's nop (newproc1), and a
+    /// recovered panic goes on at its function's `bl deferreturn`.
     fn resume_sites(&mut self) {
         let mut resume = vec![vec![]; self.units.len()];
         for u in 0..self.units.len() {
             for &a in &self.units[u].addrs {
-                if matches!(self.insns[&a].1, Insn::Bl { .. } | Insn::Blr { .. }) && self.unit_of.get(&(a + 4)) == Some(&u) {
-                    resume[u].push(a + 4);
+                if matches!(self.insns[&a].1, Insn::Bl { .. } | Insn::Blr { .. }) {
+                    resume[u].push(a);
+                    if self.unit_of.get(&(a + 4)) == Some(&u) {
+                        resume[u].push(a + 4);
+                    }
                 }
             }
+            resume[u].sort();
+            resume[u].dedup();
             self.units[u].labels.extend(resume[u].iter().copied());
         }
         self.resume = resume;
@@ -941,7 +948,7 @@ pub(crate) mod tests {
         let p = Program::build(&m);
         assert!(p.go);
         let u = p.unit_of[&CODE];
-        assert_eq!(p.resume[u], vec![CODE + 4]);
+        assert_eq!(p.resume[u], vec![CODE, CODE + 4]);
         assert!(p.units[u].labels.contains(&(CODE + 4)));
     }
 
