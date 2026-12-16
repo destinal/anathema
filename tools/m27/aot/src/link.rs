@@ -1165,6 +1165,7 @@ mod lazy_load_tests {
             indirect: vec![],
             undef_names: vec![],
             exports_trie: None,
+            encrypted: false,
             base: 0x1_0000_0000,
         };
         (m, vec![0u8; 0xc000])

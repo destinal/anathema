@@ -1880,6 +1880,7 @@ mod eh_tests {
             indirect: vec![],
             undef_names: vec![],
             exports_trie: None,
+            encrypted: false,
             base: BASE,
         }
     }
