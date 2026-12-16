@@ -356,7 +356,7 @@ fn run(args: Vec<String>) -> Result<()> {
         "m27-vm" => {
             // a QEMU test machine (tools/m27/r273/pipeline/92-vm-images.sh), after m27-apply: see m27_apply::vm
             use anathema_media::m27_apply as m;
-            let root = a.pos.first().context("usage: m27-vm <tree> --kind headless|desktop [--meta meta.json] [--adbd BIN --adbd-on /dev/cu.X,ADDR:PORT [--adbd-verbose 1]]")?;
+            let root = a.pos.first().context("usage: m27-vm <tree> --kind headless|desktop [--meta meta.json] [--adbd BIN --adbd-on /dev/cu.X,ADDR:PORT [--adbd-verbose 1]] [--profile LIST [--profile-uid 501]]")?;
             let kind = match a.opt("kind") {
                 Some("headless") => m::VmKind::Headless,
                 Some("desktop") => m::VmKind::Desktop,
@@ -375,6 +375,12 @@ fn run(args: Vec<String>) -> Result<()> {
             };
             let adbd = a.opt("adbd").zip(args.as_deref()).map(|(b, v)| (Path::new(b), v));
             m::vm(&mut t, kind, adbd)?;
+            // opt-in profiles (tools/m27/r273/lite): launchd jobs off and preferences, from one list file
+            if let Some(lp) = a.opt("profile") {
+                let items = m::parse_profile(&std::fs::read_to_string(lp).with_context(|| format!("reading {lp}"))?)?;
+                let uid = a.opt("profile-uid").map(str::parse::<u32>).transpose()?.unwrap_or(501);
+                m::profile(&mut t, &items, uid)?;
+            }
             if let Some(mp) = a.opt("meta") {
                 std::fs::write(mp, t.meta_json())?;
             }

@@ -728,6 +728,115 @@ pub fn vm(t: &mut Tree, kind: VmKind, adbd: Option<(&Path, &[String])>) -> Resul
     Ok(())
 }
 
+// ------------------------------------------------------------------------------------------------ profiles
+/// One line of a profile list (tools/m27/r273/lite/lite.list; the format is in its header).
+#[derive(Clone, Debug)]
+pub enum ProfileItem {
+    /// a launchd job off: `system` = the system domain (disabled.plist), else the user's (disabled.<uid>.plist)
+    Off { system: bool, label: String },
+    /// a preference: `system` = /Library/Preferences/DOMAIN.plist, else the user's ~/Library/Preferences
+    Pref { system: bool, domain: String, key: String, val: Value },
+}
+
+fn profile_name_ok(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with("..") && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// Parse a profile list. Everything after `#` is a comment; empty lines are skipped.
+pub fn parse_profile(text: &str) -> Result<Vec<ProfileItem>> {
+    let mut out = vec![];
+    for (n, line) in text.lines().enumerate() {
+        let f: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
+        if f.is_empty() {
+            continue;
+        }
+        let at = || format!("profile line {}: {line:?}", n + 1);
+        let system = match f.get(1) {
+            Some(&"system") => true,
+            Some(&"user") => false,
+            _ => bail!("{}: the second field is system or user", at()),
+        };
+        match (f[0], f.len()) {
+            ("off", 3) => {
+                ensure!(profile_name_ok(f[2]), "{}: bad label", at());
+                out.push(ProfileItem::Off { system, label: f[2].into() });
+            }
+            ("pref", 6) => {
+                ensure!(profile_name_ok(f[2]) && profile_name_ok(f[3]), "{}: bad domain or key", at());
+                let val = match f[4] {
+                    "bool" => Value::Bool(match f[5] {
+                        "true" | "1" | "yes" => true,
+                        "false" | "0" | "no" => false,
+                        v => bail!("{}: bool {v:?}", at()),
+                    }),
+                    "int" => Value::Int(f[5].parse().with_context(at)?),
+                    "float" => Value::Real(f[5].parse().with_context(at)?),
+                    "string" => Value::Str(f[5].into()),
+                    t => bail!("{}: type {t:?} (bool, int, float, string)", at()),
+                };
+                out.push(ProfileItem::Pref { system, domain: f[2].into(), key: f[3].into(), val });
+            }
+            _ => bail!("{}: off system|user LABEL, or pref system|user DOMAIN KEY TYPE VALUE", at()),
+        }
+    }
+    Ok(out)
+}
+
+/// The home folder (tree-relative) of the account with this uid: the `Users/NAME` whose meta owner is `uid`.
+fn home_of(t: &Tree, uid: u32) -> Result<String> {
+    let mut homes: Vec<String> = fs::read_dir(t.p("Users"))
+        .context("no Users folder in the tree")?
+        .filter_map(|e| e.ok())
+        .map(|e| format!("Users/{}", e.file_name().to_string_lossy()))
+        .filter(|h| t.meta.get(h).and_then(|o| o.get("uid")).and_then(|u| u.as_u64()) == Some(uid as u64))
+        .collect();
+    homes.sort();
+    match homes.len() {
+        1 => Ok(homes.remove(0)),
+        0 => bail!("no home folder in Users/ belongs to uid {uid}"),
+        _ => bail!("several home folders belong to uid {uid}: {homes:?}"),
+    }
+}
+
+/// `m27-vm --profile`: switch the list's jobs off in launchd's override files and write its preferences. Nothing is
+/// removed: `launchctl enable` brings a job back. The user's preference files get the user as owner (uid:20, 0600).
+pub fn profile(t: &mut Tree, items: &[ProfileItem], uid: u32) -> Result<()> {
+    const D: &str = "private/var/db/com.apple.xpc.launchd";
+    let user_disabled = format!("{D}/disabled.{uid}.plist");
+    let home = if items.iter().any(|i| matches!(i, ProfileItem::Pref { system: false, .. })) { Some(home_of(t, uid)?) } else { None };
+    let (mut jobs, mut prefs) = (0, 0);
+    for i in items {
+        match i {
+            ProfileItem::Off { system, label } => {
+                let f = if *system { format!("{D}/disabled.plist") } else { user_disabled.clone() };
+                t.defaults_write(&f, label, Value::Bool(true), 0o644)?;
+                t.set(&f, Some(0), Some(0), None);
+                jobs += 1;
+            }
+            ProfileItem::Pref { system: true, domain, key, val } => {
+                t.defaults_write(&format!("Library/Preferences/{domain}.plist"), key, val.clone(), 0o644)?;
+                prefs += 1;
+            }
+            ProfileItem::Pref { system: false, domain, key, val } => {
+                let h = home.as_deref().expect("home looked up above");
+                for d in ["Library", "Library/Preferences"] {
+                    let rel = format!("{h}/{d}");
+                    if !t.exists(&rel) {
+                        t.mkdir(&rel)?;
+                        t.set(&rel, Some(uid), Some(20), Some(0o700));
+                    }
+                }
+                let f = format!("{h}/Library/Preferences/{domain}.plist");
+                t.defaults_write(&f, key, val.clone(), 0o600)?;
+                t.set(&f, Some(uid), Some(20), None);
+                prefs += 1;
+            }
+        }
+    }
+    t.say(format!("== profile: {jobs} launchd jobs off, {prefs} preferences (uid {uid})"));
+    Ok(())
+}
+
 /// fix273mb, fix273ksa, fix273sa of apply.sh: what keeps the menu bar (apps' menus, clock, Control Center) from drawing.
 pub fn menu_bar(t: &mut Tree) -> Result<()> {
     // With MenuBarQFA on, MenuBarAgent registers with _XRegisterMenuBarAgent and WindowServer drops every app's own
@@ -1544,5 +1653,39 @@ mod tests {
         assert!(matches!(p.get("ProcessType"), Some(Value::Str(s)) if s == "Interactive"));
         assert_eq!(fs::read(r.join("usr/local/sbin/nocry-adbd")).unwrap(), b"\xcf\xfa\xed\xfe");
         assert!(pl("Library/LaunchDaemons/com.anathema.bootmark.plist").get("RunAtLoad").is_some());
+    }
+
+    #[test]
+    fn lite_profile_list_parses_and_applies() {
+        // the shipped list must parse; every job line names a plain label
+        let list = include_str!("../../../tools/m27/r273/lite/lite.list");
+        let items = parse_profile(list).unwrap();
+        assert!(items.iter().filter(|i| matches!(i, ProfileItem::Off { .. })).count() > 100);
+        assert!(items.iter().any(|i| matches!(i, ProfileItem::Off { system: true, label } if label == "com.apple.metadata.mds")));
+        // the GUI itself must never be in it
+        for keep in ["com.apple.WindowServer", "com.apple.loginwindow", "com.apple.Dock.agent", "com.apple.Finder", "com.apple.nocry-adbd"] {
+            assert!(!items.iter().any(|i| matches!(i, ProfileItem::Off { label, .. } if label == keep)), "{keep} in lite.list");
+        }
+        let tmp = Tmp::new("profile");
+        let mut t = Tree::new(&tmp.0);
+        t.mkdir("Users/anathema").unwrap();
+        t.set("Users/anathema", Some(501), Some(20), Some(0o755));
+        t.mkdir("Users/Shared").unwrap();
+        let small = "off system com.apple.metadata.mds # x | y\noff user com.apple.Siri.agent\n\n# c\n\
+                     pref user com.apple.dock launchanim bool false\npref system com.apple.test n int 3 # z\n";
+        profile(&mut t, &parse_profile(small).unwrap(), 501).unwrap();
+        let d = t.read_plist("private/var/db/com.apple.xpc.launchd/disabled.plist").unwrap().0;
+        assert!(matches!(d.get("com.apple.metadata.mds"), Some(Value::Bool(true))));
+        let u = t.read_plist("private/var/db/com.apple.xpc.launchd/disabled.501.plist").unwrap().0;
+        assert!(matches!(u.get("com.apple.Siri.agent"), Some(Value::Bool(true))));
+        let f = "Users/anathema/Library/Preferences/com.apple.dock.plist";
+        assert!(matches!(t.read_plist(f).unwrap().0.get("launchanim"), Some(Value::Bool(false))));
+        assert_eq!(t.meta[f]["uid"], 501);
+        assert_eq!(t.meta[f]["mode"], 0o600);
+        assert_eq!(t.meta["Users/anathema/Library/Preferences"]["uid"], 501);
+        assert!(matches!(t.read_plist("Library/Preferences/com.apple.test.plist").unwrap().0.get("n"), Some(Value::Int(3))));
+        for bad in ["off sys x", "off system", "pref user d k bool maybe", "pref user d k list 1", "off system ../x", "frob system x"] {
+            assert!(parse_profile(bad).is_err(), "{bad} parsed");
+        }
     }
 }

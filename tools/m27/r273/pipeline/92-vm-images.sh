@@ -19,6 +19,10 @@
 #            $WORK/stick/stick.img   the stick, built here when missing: 70-stick-portable.sh with M27_HEADLESS=1
 #                                    M27_NET=1 (serial + VirtIO kexts, Ethernet); REBUILD_STICK=1 builds it again
 #   outputs: the two files per kind above, and $DEBDIR/$NAME-<kind>.uuid; FORCE=1 replaces existing ones
+#   M27_PROFILE=lite (opt-in, test images only; never a release): the lite profile of ../lite/lite.list on top: about
+#                    200 launchd jobs off (Siri/AI, Spotlight, iCloud, telemetry, Continuity, widgets, crash
+#                    reporting, and SECURITY daemons: XProtect, Endpoint Security, the firewall, smart cards, ...)
+#                    and cheaper WindowServer settings; outputs are named $NAME-<kind>-lite. See docs/lite-profile.md
 # Then, for example (VIRTIO=1 needs the QEMU of tools/qemu/ax200/build.sh, see 91-headless-vm.sh):
 #   NAME=$NAME-desktop VIRTIO=1 DESKTOP=1 QEMU=~/anathema-qemu/build/qemu-system-x86_64 ./91-headless-vm.sh start
 set -euo pipefail
@@ -32,19 +36,26 @@ ADBD=${ADBD:-$WORK/adbd/nocry-adbd}; ADBD_ON=${ADBD_ON:-/dev/cu.adb,0.0.0.0:5555
 [ -d "$TREE/System" ] && [ -f "$META" ] || die "no tree at $TREE with $META (81-install-host.sh with KEEP_TREE=1; TREE=, META=)"
 [ -f "$ADBD" ] || die "no nocry-adbd at $ADBD (tools/m27/adbd/build.sh, or ADBD=path)"
 [ -z "${AOT_OVERLAY:-}" ] || [ -f "$AOT_OVERLAY" ] || die "AOT_OVERLAY=$AOT_OVERLAY: no such file"
+PROFILE_ARGS=(); SUFFIX=
+case "${M27_PROFILE:-}" in
+  "") ;;
+  lite) PROFILE_ARGS=(--profile "$P/../lite/lite.list"); SUFFIX=-lite
+        log "M27_PROFILE=lite: about 200 launchd jobs off, security daemons among them (docs/lite-profile.md); test images only" ;;
+  *) die "M27_PROFILE=$M27_PROFILE: only lite is known" ;;
+esac
 if [ ! -f "$WORK/stick/stick.img" ] || [ "${REBUILD_STICK:-}" = 1 ]; then
   log "stick (70-stick-portable.sh, M27_HEADLESS=1 M27_NET=1)"
   M27_HEADLESS=1 M27_NET=1 "$P/70-stick-portable.sh"
 fi
 export MTOOLS_SKIP_CHECK=1
 for K in $KINDS; do
-  N=$NAME-$K; OUT=$DEBDIR/$N.target.qcow2
+  N=$NAME-$K$SUFFIX; OUT=$DEBDIR/$N.target.qcow2
   [ -e "$OUT" ] && [ "${FORCE:-}" != 1 ] && die "$OUT exists (FORCE=1 to replace it)"
   T=$WORK/vm-$K.tree; rm -rf "$T" "$T.meta.json"
   log "$K: copy of the tree"
   cp -a --reflink=auto "$TREE" "$T"; cp "$META" "$T.meta.json"
   if [ -n "${AOT_OVERLAY:-}" ]; then log "$K: rebuilt binaries from $AOT_OVERLAY"; tar -xf "$AOT_OVERLAY" -C "$T" --no-same-owner; fi
-  "$AM" m27-vm "$T" --kind "$K" --meta "$T.meta.json" --adbd "$ADBD" --adbd-on "$ADBD_ON"
+  "$AM" m27-vm "$T" --kind "$K" --meta "$T.meta.json" --adbd "$ADBD" --adbd-on "$ADBD_ON" ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"}
   UUID=$(python3 -c 'import uuid; print(str(uuid.uuid4()).upper())')
   log "$K: mkfs, volume UUID $UUID"
   rm -f "$DEBDIR/$N.container.img"

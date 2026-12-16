@@ -1,0 +1,260 @@
+# The lite profile: launchd jobs switched off and preferences set, for a minimal desktop (netbook / tablet class).
+# Opt-in only, never the default, never in a release image: M27_PROFILE=lite in 92-vm-images.sh, or lite-apply.sh in
+# a running guest. docs/lite-profile.md explains every entry, the numbers and what breaks.
+#
+# Lines:
+#   off system LABEL                  launchd job of the system domain off (disabled.plist)
+#   off user LABEL                    agent of the user's domains off (gui/501 and user/501: disabled.501.plist)
+#   pref system|user DOMAIN KEY TYPE VALUE
+#                                     a preference: system = /Library/Preferences/DOMAIN.plist, user = the user's
+#                                     ~/Library/Preferences/DOMAIN.plist (DOMAIN .GlobalPreferences = NSGlobalDomain).
+#                                     TYPE bool|int|float|string
+# After '#': [group] what it is | what breaks without it. A job switched off is not removed: `launchctl enable
+# system/LABEL` (or gui/501/LABEL) and a restart bring it back.
+#
+# Kept on purpose (not listed): launchd's core (logd, notifyd, cfprefsd, distnoted, configd, opendirectoryd,
+# diskarbitrationd, fseventsd, runningboardd, launchservicesd/lsd, coreservicesd, securityd, trustd, tccd, sandboxd,
+# amfid, authd, coreauthd, keybagd, secd, pboard, pkd, containermanagerd, iconservices, fontd, WindowServer,
+# loginwindow, Dock, Finder, SystemUIServer, ControlCenter, WallpaperAgent, usernoted, coreaudiod, mDNSResponder,
+# airportd and the Wi-Fi agents (a netbook needs Wi-Fi), powerd, timed, dasd, UserEventAgent, ...).
+
+# --- Apple Intelligence, Siri, dictation and on-device models (owner-approved)
+off system com.apple.aned                          # [ai] Apple Neural Engine daemon | nothing: a PC has no ANE
+off system com.apple.aneuserd                      # [ai] ANE user-side helper | nothing (no ANE)
+off system com.apple.modelcatalogd                 # [ai] catalogue of on-device models | Apple Intelligence
+off system com.apple.modelmanagerd                 # [ai] loads on-device models; crashes once a minute here | Apple Intelligence
+off system com.apple.corespeechd_system            # [ai] "Hey Siri"/speech, system side | Siri voice trigger, dictation
+off system com.apple.attentionawarenessd           # [ai] face/attention detection | attention-aware dimming (no camera)
+off user com.apple.Siri.agent                      # [ai] Siri | Siri
+off user com.apple.assistantd                      # [ai] Siri back end | Siri, dictation
+off user com.apple.assistant_cdmd                  # [ai] Siri/assistant model data | Siri
+off user com.apple.campo                           # [ai] "Siri AI" agent | Siri, Apple Intelligence
+off user com.apple.siriknowledged                  # [ai] Siri knowledge | Siri suggestions
+off user com.apple.sirittsd                        # [ai] Siri text to speech | Siri voices (Spoken Content keeps AVSpeech)
+off user com.apple.siriinferenced                  # [ai] Siri inference | Siri
+off user com.apple.siriappintentsd                 # [ai] Siri app intents | Siri app actions
+off user com.apple.siriusergroundingd              # [ai] Siri grounding | Siri
+off user com.apple.SiriTTSTrainingAgent            # [ai] personal voice training | Personal Voice
+off user com.apple.GenerativeFunctions.agentstored # [ai] generative agents store | Apple Intelligence
+off user com.apple.generativeexperiencesd          # [ai] Writing Tools, Image Playground | those features
+off user com.apple.intelligencecontextd            # [ai] Apple Intelligence context | Apple Intelligence
+off user com.apple.intelligenceflowd               # [ai] Apple Intelligence flows | Apple Intelligence
+off user com.apple.intelligencetasksd              # [ai] Apple Intelligence tasks | Apple Intelligence
+off user com.apple.intelligentroutingd             # [ai] model routing | Apple Intelligence
+off user com.apple.privatecloudcomputed            # [ai] Private Cloud Compute client | Apple Intelligence in the cloud
+off user com.apple.ModelCatalogAgent               # [ai] model catalogue, user side | Apple Intelligence
+off user com.apple.knowledge-agent                 # [ai] knowledge store agent | Siri/Spotlight suggestions
+off user com.apple.knowledgeconstructiond          # [ai] knowledge graph builder | suggestions
+off user com.apple.textunderstandingd              # [ai] text understanding (data detectors' ML side) | smart suggestions in Mail/Messages
+off user com.apple.corespeechd                     # [ai] speech, user side | dictation, Siri voice trigger
+off user com.apple.speechmaintenanced              # [ai] speech model upkeep | dictation models
+off user com.apple.suggestd                        # [ai] Siri Suggestions (mail, contacts, events) | suggested contacts/events
+off user com.apple.ContextStoreAgent               # [ai] context store agent | proactive suggestions
+off system com.apple.contextstored                 # [ai] context store, system side | proactive suggestions
+off user com.apple.duetexpertd                     # [ai] Duet "expert" predictions | app/contact predictions
+off user com.apple.linkd                           # [ai] App Intents indexer | Shortcuts actions list, Siri app actions
+off user com.apple.siriactionsd                    # [ai] Siri actions (already off in every image, fix273sa) | Shortcuts automation
+off system com.apple.ospredictiond                 # [ai] OS predictions | app launch predictions
+
+# --- Spotlight and indexing (owner-approved)
+off system com.apple.metadata.mds                  # [spotlight] Spotlight indexer: 65% of a CPU for the first 10 min | Spotlight, Finder search, mdfind, Recents
+off system com.apple.metadata.mds.scan             # [spotlight] mdsync scanner | as above
+off user com.apple.corespotlightd                  # [spotlight] Core Spotlight (apps' indexes) | in-app search indexes
+off user com.apple.corespotlightservice            # [spotlight] Core Spotlight service | as above
+off user com.apple.managedcorespotlightd           # [spotlight] managed Core Spotlight | as above
+off user com.apple.metadata.mdbulkimport           # [spotlight] bulk importer | as above
+off user com.apple.spotlightknowledged             # [spotlight] Spotlight knowledge | Spotlight suggestions
+off user com.apple.spotlightknowledged.importer    # [spotlight] its importer | as above
+off user com.apple.spotlightknowledged.updater     # [spotlight] its updater | as above
+off user com.apple.Spotlight                       # [spotlight] the Spotlight menu/panel (Cmd-Space) | Cmd-Space search
+off user com.apple.hybridsearchd                   # [spotlight] semantic search | Spotlight semantic search
+off user com.apple.parsecd                         # [spotlight] Spotlight/Safari web suggestions (network) | Siri Suggestions in Spotlight/Safari
+off system com.apple.diagnosticextensions.osx.spotlight.helper # [spotlight] Spotlight diagnostics | nothing user-visible
+
+# --- iCloud, accounts sync, push, App Store, telemetry (owner-approved)
+off system com.apple.cloudd                        # [cloud] CloudKit, system | iCloud
+off user com.apple.cloudd                          # [cloud] CloudKit | iCloud, iCloud Drive, sync in apps
+off user com.apple.bird                            # [cloud] iCloud Drive (respawns 9x in 10 min) | iCloud Drive
+off system com.apple.apsd                          # [cloud] Apple Push Notification service | push for iCloud/Messages/FaceTime/apps
+off user com.apple.syncdefaultsd                   # [cloud] iCloud key-value store | settings sync
+off user com.apple.amsaccountsd                    # [cloud] App Store/Media accounts | App Store, Music sign-in
+off user com.apple.amsengagementd                  # [cloud] App Store engagement (marketing): 2.5% CPU idle | nothing needed
+off user com.apple.appleaccountd                   # [cloud] Apple Account | Apple Account sign-in
+off user com.apple.akd                             # [cloud] AuthKit (Apple ID auth) | Apple ID sign-in
+off user com.apple.cdpd                            # [cloud] iCloud Keychain/CDP | iCloud Keychain
+off user com.apple.SecureBackupDaemon              # [cloud] iCloud Keychain escrow | iCloud Keychain recovery
+off user com.apple.CallHistorySyncHelper           # [cloud] call history sync | call history on other devices
+off user com.apple.cmfsyncagent                    # [cloud] Communication Safety/filters sync | filter sync
+off user com.apple.biomesyncd                      # [cloud] Biome sync | cross-device suggestions
+off user com.apple.itunescloudd                    # [cloud] Music/TV cloud library | Music/TV library sync
+off user com.apple.replicatord                     # [cloud] widget/data replication | iPhone widgets on Mac
+off user com.apple.appplaceholdersyncd             # [cloud] app placeholders sync | nothing needed
+off system com.apple.icloud.findmydeviced          # [cloud] Find My Mac | Find My
+off system com.apple.findmymacd                    # [cloud] Find My Mac | Find My
+off user com.apple.icloud.findmydeviced.findmydevice-user-agent # [cloud] Find My user agent | Find My
+off user com.apple.findmy.findmylocateagent        # [cloud] Find My locate | Find My
+off user com.apple.icloud.searchpartyuseragent     # [cloud] Find My network (crashes 10x in 10 min here) | Find My network
+off user com.apple.familycircled                   # [cloud] Family Sharing | Family Sharing
+off user com.apple.askpermissiond                  # [cloud] Ask to Buy | Ask to Buy
+off user com.apple.StatusKitAgent                  # [cloud] Focus status sharing | Focus status in Messages
+off user com.apple.identityservicesd               # [cloud] IDS (Messages/FaceTime identity), 24 MB | Messages, FaceTime, Handoff
+off user com.apple.imagent                         # [cloud] Messages agent | Messages
+off user com.apple.imcore.imtransferagent          # [cloud] Messages transfers | Messages attachments
+off user com.apple.sociallayerd                    # [cloud] Shared with You | Shared with You
+off user com.apple.swtransparencyd                 # [cloud] software transparency logs | nothing needed
+off user com.apple.transparencyd                   # [cloud] key transparency | iMessage key verification
+off user com.apple.followupd                       # [cloud] Apple ID follow-ups (Settings badges) | those badges
+off user com.apple.storekitagent                   # [cloud] StoreKit | in-app purchases
+off user com.apple.appstoreagent                   # [cloud] App Store agent | App Store, app updates
+off system com.apple.appstored                     # [cloud] App Store daemon | App Store, app updates
+off user com.apple.networkserviceproxy             # [cloud] iCloud Private Relay | Private Relay
+off user com.apple.MENotificationService           # [cloud] Mail extension notifications | Mail extensions
+off user com.apple.calaccessd                      # [cloud] Calendar access for apps | Calendar app and apps reading calendars
+off user com.apple.remindd                         # [cloud] Reminders store | Reminders app
+off user com.apple.homed                           # [cloud] HomeKit | Home app
+off user com.apple.mobiletimerd                    # [cloud] alarms/timers | Clock app
+off user com.apple.photolibraryd                   # [cloud] Photos library | Photos app, photo pickers
+off user com.apple.amp.mediasharingd               # [cloud] media sharing (Home Sharing) | Home Sharing
+off user com.apple.AMPDeviceDiscoveryAgent         # [cloud] iPhone/iPad discovery for Finder sync | device sync in Finder
+off user com.apple.stickersd                       # [cloud] stickers | stickers in Messages
+off system com.apple.cloudtelemetryd               # [telemetry] cloud telemetry | nothing needed
+off user com.apple.analyticsagent                  # [telemetry] analytics agent | nothing needed
+off system com.apple.SubmitDiagInfo                # [telemetry] sends diagnostics | nothing needed
+off system com.apple.triald.system                 # [telemetry] Trial (A/B experiments), system | nothing needed
+off user com.apple.triald                          # [telemetry] Trial, user | nothing needed
+off system com.apple.powerexperienced              # [telemetry] power experience | battery usage insights
+off system com.apple.systemstats.analysis          # [telemetry] system stats analysis | nothing needed
+off user com.apple.diagnostics_agent               # [telemetry] diagnostics agent | nothing needed
+
+# --- Continuity, nearby devices, media analysis (owner-approved)
+off user com.apple.sharingd                        # [continuity] AirDrop, Handoff, sharing (crashes 3x) | AirDrop, Handoff, Share menu services
+off user com.apple.rapportd                        # [continuity] nearby device link (crashes 2x) | Continuity, Universal Control
+off user com.apple.BTServer.cloudpairing           # [continuity] audioaccessoryd (AirPods pairing sync) | AirPods switching
+off user com.apple.AirPlayReceiverLaunchAgent      # [continuity] AirPlay receiver | AirPlay to this Mac
+off user com.apple.AirPlayUIAgent                  # [continuity] AirPlay UI | AirPlay menu
+off user com.apple.cmio.ContinuityCaptureAgent     # [continuity] Continuity Camera | iPhone as webcam
+off user com.apple.coreservices.useractivityd      # [continuity] Handoff activities | Handoff
+off system com.apple.nearbyd                       # [continuity] nearby interaction (UWB) | nothing (no UWB)
+off system com.apple.wifip2pd                      # [continuity] Wi-Fi peer to peer (AirDrop) | AirDrop
+off system com.apple.usbmuxd                       # [continuity] iPhone over USB | iPhone sync/tethering over USB
+off user com.apple.mobilerepaird                   # [continuity] device repair | nothing needed
+off user com.apple.ThreadCommissionerService       # [continuity] Thread network commissioning | Matter/Thread
+off user com.apple.icdd                            # [media] Image Capture devices (crashes 2x) | Image Capture, scanners/cameras
+off user com.apple.photoanalysisd                  # [media] photo analysis | Photos people/scenes
+off user com.apple.mediaanalysisd                  # [media] media analysis (Live Text in images, visual lookup) | Live Text, Visual Look Up
+off user com.apple.routined                        # [media] significant locations (respawns 11x) | location-based suggestions
+off system com.apple.nfcd                          # [media] NFC | nothing (no NFC)
+off system com.apple.seld                          # [media] secure element (Apple Pay) | Apple Pay
+off user com.apple.videoconference.camera          # [media] avconferenced (FaceTime media) | FaceTime
+off user com.apple.telephonyutilities.callservicesd # [media] phone calls via iPhone | calls
+off user com.apple.CommCenter                      # [media] cellular | nothing (no modem)
+
+# --- widgets, notifications UI, Stage Manager, Screen Time, device management
+off user com.apple.chronod                         # [widgets] widget host: 15 widget extensions, ~200 MB | desktop and Notification Center widgets
+off user com.apple.notificationcenterui.agent      # [widgets] Notification Center UI (crashes 3x, respawns 13x) | notification banners and the Notification Center panel
+off user com.apple.liveactivitiesd                 # [widgets] Live Activities | Live Activities
+off user com.apple.ScreenTimeAgent                 # [mgmt] Screen Time | Screen Time
+off user com.apple.ScreenTimeSettingsAgent         # [mgmt] Screen Time settings | Screen Time pane
+off user com.apple.ManagedSettingsAgent            # [mgmt] managed settings (Screen Time limits) | Screen Time limits
+off user com.apple.parentalcontrols.check          # [mgmt] parental controls check | parental controls
+off user com.apple.dmd                             # [mgmt] device management | MDM
+off user com.apple.mdmclient.agent                 # [mgmt] MDM client | MDM enrolment
+off system com.apple.mdmclient.daemon              # [mgmt] MDM client, system | MDM enrolment
+off system com.apple.devicemanagementclient.managedeventsd # [mgmt] managed events | MDM
+off user com.apple.devicemanagementclient.ManagedAppsAgent # [mgmt] managed apps | MDM apps
+off user com.apple.DeviceConfigurationAgent        # [mgmt] device configuration | MDM
+off system com.apple.deviceconfigurationd          # [mgmt] device configuration | MDM
+off user com.apple.assessmentagent                 # [mgmt] Automatic Assessment Configuration (exam mode) | exam apps
+
+# --- software update, assets, accessories
+off system com.apple.mobile.softwareupdated        # [update] software update | macOS updates (none exist for Anathema anyway)
+off user com.apple.SoftwareUpdateNotificationManager # [update] update notifications (0.9% CPU idle) | update badges
+off system com.apple.suhelperd                     # [update] update helper | as above
+off system com.apple.UpdateSettings                # [update] update settings tool | as above
+off system com.apple.uarpassetmanagerd             # [update] accessory firmware assets | AirPods/accessory updates
+off system com.apple.uarpd                         # [update] accessory firmware updates | as above
+off system com.apple.accessoryupdaterd             # [update] accessory updater | as above
+off user com.apple.MTLAssetUpgraderD               # [update] Metal shader asset upgrade | nothing needed
+
+# --- crash reporting and diagnostics (cheaper crash loops)
+off system com.apple.ReportCrash.Root              # [diag] crash reports, root | crash reports (.ips) of daemons
+off user com.apple.ReportCrash                     # [diag] crash reports, user | crash reports of apps
+off system com.apple.osanalytics.osanalyticshelper # [diag] analytics helper for reports | as above
+off system com.apple.coresymbolicationd            # [diag] symbolication for reports: 5% CPU idle | symbolicated reports
+off system com.apple.spindump                      # [diag] hang reports | spindump, hang reports
+off user com.apple.spindump_agent                  # [diag] its agent | as above
+off system com.apple.CrashReporterSupportHelper    # [diag] crash reporter helper | as above
+off system com.apple.ReportMemoryException         # [diag] memory exception reports | as above
+off system com.apple.corecaptured                  # [diag] Wi-Fi/BT capture for diagnostics | nothing needed
+off system com.apple.symptomsd                     # [diag] network symptoms/analytics | network usage stats
+off system com.apple.aslmanager                    # [diag] old ASL log rotation | nothing (logd keeps the log)
+
+# --- security daemons (relaxes security checks: listed in the commit and PROGRESS.md)
+off system com.apple.security.xprotectd            # [security] XProtect malware scanning (respawns 60x in 10 min) | malware detection
+off system com.apple.XProtect.daemon.scan.startup  # [security] XProtect scan at boot | malware scan
+off user com.apple.XProtect.agent.scan.startup     # [security] XProtect scan at login | malware scan
+off system com.apple.endpointsecurity.endpointsecurityd # [security] Endpoint Security (respawns 15x) | ES clients (third-party security tools)
+off system com.apple.alf                           # [security] application firewall | the firewall
+off user com.apple.frauddefensed                   # [security] fraud defence | nothing needed
+off system com.apple.ValidUpdater                  # [security] certificate validity updates | revocation data updates
+off user com.apple.swcd                            # [security] shared web credentials | password AutoFill associated domains
+off system com.apple.AppSSODaemon                  # [security] enterprise single sign-on | Kerberos SSO
+off user com.apple.AppSSOAgent                     # [security] its agent | as above
+off system com.apple.GSSCred                       # [security] Kerberos credentials | Kerberos
+off system com.apple.Kerberos.digest-service       # [security] Kerberos digest | Kerberos
+off system com.apple.ctkd                          # [security] smart cards (system) | smart cards
+off user com.apple.ctkd                            # [security] smart cards (user) | smart cards
+off user com.apple.CryptoTokenKit.ahp.agent        # [security] smart card agent | smart cards
+off system com.apple.ifdreader                     # [security] smart card readers | smart cards
+
+# --- other things a netbook does not need
+off system com.apple.backupd                       # [misc] Time Machine | backups
+off system com.apple.backupd-helper                # [misc] Time Machine scheduler | backups
+off system com.apple.GameController.gamecontrollerd # [misc] game controllers | game controllers
+off user com.apple.GameController.gamecontrolleragentd # [misc] its agent | as above
+off system com.apple.gamepolicyd                   # [misc] Game Mode policy | Game Mode
+off system org.cups.cupsd                          # [misc] printing | printing
+off system com.apple.netbiosd                      # [misc] NetBIOS names | Windows network names
+off system com.apple.msrpc.netlogon                # [misc] SMB domain logon | Active Directory/SMB domains
+off system com.apple.smb.preferences               # [misc] SMB server preferences | file sharing server
+off system com.apple.cmio.registerassistantservice # [misc] camera plug-ins | cameras
+off system com.apple.cmio.uvcassistantextension   # [misc] USB cameras | USB webcams
+off system com.apple.cmio.videodriverkithostextension # [misc] camera driver host | cameras
+off user com.apple.replayd                         # [misc] screen recording service | screen recording (Cmd-Shift-5 video)
+off user com.apple.FolderActionsDispatcher         # [misc] Folder Actions | Folder Actions
+off user com.apple.localizationswitcherd           # [misc] per-app language switching | per-app languages
+off user com.apple.milod                           # [misc] Wi-Fi/location ML | nothing needed
+off user com.apple.accessibility.heard             # [misc] hearing devices | hearing aids
+off user com.apple.accessibility.axassetsd         # [misc] accessibility asset downloads | new voices
+off user com.apple.universalaccessAuthWarn         # [misc] accessibility permission warnings | that warning
+off system com.apple.corebrightnessd               # [misc] Night Shift/auto brightness | Night Shift
+off system com.apple.PowerUIAgent                  # [misc] battery UI (optimised charging) | battery health UI
+off system com.apple.wallpaper.export              # [misc] wallpaper export for lock screen | lock screen picture
+off system com.apple.remoted                       # [misc] remote device services | device debugging
+off system com.apple.installcoordinationd          # [misc] App Store install coordination | App Store installs
+off system com.apple.SafeEjectGPUStartupDaemon     # [misc] eGPU | eGPUs
+off user com.apple.SafeEjectGPUAgent               # [misc] eGPU | eGPUs
+off user com.apple.cache_delete                    # [misc] purgeable space bookkeeping (deleted) | "purgeable" space reclaim
+off system com.anathema.netdetect                  # [misc] ours: networksetup every 30 s for new network cards | a card plugged in later needs a restart
+
+# --- WindowServer load: fewer effects and animations (software compositing pays for each)
+pref user com.apple.universalaccess reduceTransparency bool true     # [ui] no translucent menu bar, Dock, sidebars | translucency
+pref user com.apple.universalaccess reduceMotion bool true           # [ui] cross-fades instead of motion | motion effects
+pref user com.apple.universalaccess increaseContrast bool true       # [ui] flat contrasting borders | the soft look
+pref user .GlobalPreferences NSAutomaticWindowAnimationsEnabled bool false # [ui] no window open/close animations | those animations
+pref user .GlobalPreferences NSWindowResizeTime float 0.001          # [ui] instant sheet/resize animations | those animations
+pref user .GlobalPreferences NSScrollAnimationEnabled bool false     # [ui] no smooth scrolling | smooth scrolling
+pref user .GlobalPreferences NSUseAnimatedFocusRing bool false       # [ui] no animated focus ring | that animation
+pref user .GlobalPreferences QLPanelAnimationDuration float 0        # [ui] Quick Look opens at once | that animation
+pref user .GlobalPreferences AppleReduceDesktopTinting bool true     # [ui] no wallpaper tinting of windows | tinting
+pref user com.apple.dock autohide bool false                         # [ui] Dock always shown (no slide animation) | autohide
+pref user com.apple.dock launchanim bool false                       # [ui] no bouncing icons | bounce
+pref user com.apple.dock mineffect string scale                      # [ui] cheapest minimize effect | genie
+pref user com.apple.dock magnification bool false                    # [ui] no Dock magnification | magnification
+pref user com.apple.dock expose-animation-duration float 0.1         # [ui] Mission Control at once | that animation
+pref user com.apple.dock show-recents bool false                     # [ui] no recent apps in the Dock | recents
+pref user com.apple.finder DisableAllAnimations bool true            # [ui] no Finder animations | those animations
+pref user com.apple.WindowManager GloballyEnabled bool false         # [ui] Stage Manager off | Stage Manager
+pref user com.apple.WindowManager StandardHideWidgets bool true      # [ui] no widgets on the desktop | desktop widgets
+pref user com.apple.WindowManager StageManagerHideWidgets bool true  # [ui] no widgets in Stage Manager | widgets
+pref user com.apple.WindowManager EnableStandardClickToShowDesktop bool false # [ui] clicking the wallpaper does not slide windows away | that gesture
