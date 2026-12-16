@@ -9,6 +9,7 @@
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <pexpert/pexpert.h>
 #include "RuntimeVT.h"
 
 #define FAMILY_VT(sym, mangled) extern "C" const void *const sym[] asm(mangled);
@@ -77,6 +78,40 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 		// GPUWrangler pairs a GPU with its accelerator through IOAccelIndex on a registered IOAccelerator
 		if (!((IOService *)self)->getProperty("IOAccelIndex"))
 			((IOService *)self)->setProperty("IOAccelIndex", (unsigned long long)0, 32);
+		// WindowServer composites with Metal only on a display's own accelerator: GPUWrangler pairs the display with
+		// this one, so the Metal device (the Metal layer's plugin, which works through Vulkan and only takes this
+		// accelerator's registry ID) is named here. Only with the boot-arg anametal non-zero; else nothing changes.
+		uint32_t anametal = 0;
+		if (PE_parse_boot_argn("anametal", &anametal, sizeof anametal) && anametal) {
+			IOService *ga = (IOService *)self;
+			ga->setProperty("MetalPluginName", "AnathemaMetal");
+			ga->setProperty("MetalPluginClassName", "AnathemaMetalDevice");
+			// the memory figures display accelerators carry: the virtio-gpu host-visible region where there is one
+			// (AnathemaVirtGPU's "hostmem"), else 1 GiB as the Metal layer's probe says
+			uint64_t vram = 1ull << 30;
+			if (IOService *v = IOService::copyMatchingService(IOService::serviceMatching("AnathemaVirtGPU"))) {
+				if (OSNumber *n = OSDynamicCast(OSNumber, v->getProperty("hostmem")))
+					if (n->unsigned64BitValue()) vram = n->unsigned64BitValue();
+				v->release();
+			}
+			ga->setProperty("VRAM,totalMB", vram >> 20, 32);
+			// the family keeps its own PerformanceStatistics: the two VRAM figures are added to what is there
+			OSDictionary *old = OSDynamicCast(OSDictionary, ga->getProperty("PerformanceStatistics"));
+			OSDictionary *stats = old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(2);
+			if (stats) {
+				OSNumber *used = OSNumber::withNumber(0ull, 64), *avail = OSNumber::withNumber(vram, 64);
+				if (used && avail) {
+					stats->setObject("vramUsedBytes", used);
+					stats->setObject("vramFreeBytes", avail);
+					ga->setProperty("PerformanceStatistics", stats);
+				}
+				OSSafeReleaseNULL(used);
+				OSSafeReleaseNULL(avail);
+				stats->release();
+			}
+			IOLog("anathema-ga: anametal=%u: Metal plugin AnathemaMetal (AnathemaMetalDevice) on this accelerator, %llu MiB\n",
+			      anametal, vram >> 20);
+		}
 		((IOService *)self)->registerService();
 	}
 	return ok;
