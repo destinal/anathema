@@ -677,6 +677,12 @@ static void call_va(cpu_t *c, u64 target, u32 fixed, const char *kinds, int n) {
 /* XPC dictionary fillers (IMInsert...ToXPCDictionary, APSInsert...): (dict, key, value, key, value, ..., NULL).
  * A value may be nil or 0, so only a key ends the list. dbl: the values are read as double. They return BOOL. */
 void aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl) {
+    /* a callee that was translated too (a library the app brings, translated beside it) is arm code: it reads the
+     * variadic part from the arm stack, where the caller left it */
+    if (aot_is_entry(target)) {
+        aot_call_generic(c, target);
+        return;
+    }
     char kinds[VA_MAX];
     int n = 0;
     const u64 *va = (const u64 *)c->sp;
@@ -770,6 +776,12 @@ void aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);
 /* fixed: number of leading integer arguments in x0.. (including self/_cmd for messages);
  * fmtreg: index of the format argument; objc_fmt: see fmt_args. */
 void aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt) {
+    /* a callee that was translated too (a library the app brings, translated beside it) is arm code: it reads the
+     * variadic part from the arm stack, where the caller left it */
+    if (aot_is_entry(target)) {
+        aot_call_generic(c, target);
+        return;
+    }
     char kinds[64];
     int n = fmt_args((const char *)c->x[fmtreg], objc_fmt, kinds);
     if (objc_fmt == F_SCANF || objc_fmt == F_WSCANF) {
