@@ -27,6 +27,10 @@ class AnathemaMetalProbe : public IOAccelerator {
 	OSDeclareDefaultStructors(AnathemaMetalProbe)
 	IOLock *lock = nullptr;
 	OSDictionary *calls = nullptr;
+	IONotifier *gaNotifier = nullptr;
+	uint32_t probeMode = 0;
+	static bool gaPublished(void *target, void *ref, IOService *ga, IONotifier *n);
+	void yieldToDisplayAccelerator(IOService *ga);
 public:
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
@@ -82,11 +86,29 @@ bool AnathemaMetalProbe::start(IOService *provider)
 	PE_parse_boot_argn("anametal", &metal, sizeof metal);
 	if ((!PE_parse_boot_argn("anaprobe", &mode, sizeof mode) || mode == 0) && !metal)
 		return false;
+	if (metal && !mode) { // an AnathemaGA already naming the plugin: the Metal device is there (see below)
+		bool there = false;
+		if (OSIterator *it = getMatchingServices(serviceMatching("AnathemaGA"))) {
+			while (IOService *ga = OSDynamicCast(IOService, it->getNextObject())) {
+				OSString *p = OSDynamicCast(OSString, ga->getProperty("MetalPluginName"));
+				there = there || (p && p->isEqualTo("AnathemaMetal"));
+			}
+			it->release();
+		}
+		if (there) {
+			IOLog("anathema-mprobe: AnathemaGA names the Metal plugin: no device-less accelerator\n");
+			return false;
+		}
+	}
 	if (!IOAccelerator::start(provider))
 		return false;
 	lock = IOLockAlloc();
 	calls = OSDictionary::withCapacity(64);
+	probeMode = mode;
 	if (metal) {
+		// WindowServer pairs a display with the IOAccelerator under the display's own PCI device (GPUWrangler); when
+		// that accelerator (AnathemaGA, virtio-gpu) names the Metal plugin itself, the Metal device belongs there and
+		// this device-less one steps aside. Without an AnathemaGA (gpu=std, lavapipe) the plugin stays here.
 		setProperty("MetalPluginName", "AnathemaMetal");
 		setProperty("MetalPluginClassName", "AnathemaMetalDevice");
 	} else {
@@ -108,12 +130,37 @@ bool AnathemaMetalProbe::start(IOService *provider)
 	IOLog("anathema-mprobe: start (mode %u, class %s), registry id 0x%llx\n", mode, probeClassFor(mode) ?: "(none)",
 	      getRegistryEntryID());
 	registerService();
+	if (metal && !mode) // an AnathemaGA published later takes over
+		gaNotifier = addMatchingNotification(gIOPublishNotification, serviceMatching("AnathemaGA"), gaPublished, this, nullptr, 0);
 	return true;
 }
 
 void AnathemaMetalProbe::stop(IOService *provider)
 {
+	if (gaNotifier) {
+		gaNotifier->remove();
+		gaNotifier = nullptr;
+	}
 	IOAccelerator::stop(provider);
+}
+
+bool AnathemaMetalProbe::gaPublished(void *target, void *, IOService *ga, IONotifier *)
+{
+	((AnathemaMetalProbe *)target)->yieldToDisplayAccelerator(ga);
+	return true;
+}
+
+void AnathemaMetalProbe::yieldToDisplayAccelerator(IOService *ga)
+{
+	OSString *plugin = OSDynamicCast(OSString, ga->getProperty("MetalPluginName"));
+	if (!plugin || !plugin->isEqualTo("AnathemaMetal"))
+		return;
+	IOLog("anathema-mprobe: %s (registry id 0x%llx) names the Metal plugin: this accelerator leaves\n",
+	      ga->getName(), ga->getRegistryEntryID());
+	removeProperty("MetalPluginName");
+	removeProperty("MetalPluginClassName");
+	setProperty("MetalPluginOn", ga->getName());
+	terminate(); // no second (display-less) GPU in WindowServer's list
 }
 
 // one line per distinct call shape, with a count: the registry shows what was asked even when the log is gone

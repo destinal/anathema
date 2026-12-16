@@ -345,6 +345,12 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 	AnaVk *vk = self.anaDevice.vk;
 	VkComponentMapping cm{swz(_swizzle.red), swz(_swizzle.green), swz(_swizzle.blue), swz(_swizzle.alpha)};
 	VkImageAspectFlags asp = VK_IMAGE_ASPECT_COLOR_BIT;
+	if (_pf == MTLPixelFormatA8Unorm) { // stored as R8: reads give (0, 0, 0, r), under the client's swizzle
+		auto through = [&](VkComponentSwizzle s) {
+			return s == VK_COMPONENT_SWIZZLE_ZERO || s == VK_COMPONENT_SWIZZLE_ONE ? s : s == VK_COMPONENT_SWIZZLE_A ? VK_COMPONENT_SWIZZLE_R : VK_COMPONENT_SWIZZLE_ZERO;
+		};
+		cm = {through(cm.r), through(cm.g), through(cm.b), through(cm.a)};
+	}
 	if (_fmt->depth || _fmt->stencil) {
 		asp = _fmt->depth && _pf != MTLPixelFormatX32_Stencil8 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
 		auto through = [&](VkComponentSwizzle s) { // the client's swizzle over (d, d, d, 1)

@@ -261,6 +261,9 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	_rasterizes = desc.rasterizationEnabled && !_vsInfo.returnsVoid && ff;
 	if (ff && _rasterizes) {
 		opt.link = _vsInfo.varyings; // fragment inputs take the vertex outputs' locations (03 §14.4)
+		for (uint32_t i = 0; i < 8; i++) // A8Unorm attachments are R8 images
+			if (desc.colorAttachments[i].pixelFormat == MTLPixelFormatA8Unorm)
+				opt.alphaTargets |= 1u << i;
 		air = anaFunctionAIR(ff);
 		_fsName = ff.name.UTF8String;
 		if (air.empty() || !air2spv::translate(air.data(), air.size(), _fsName, opt, spv, _fsInfo, err)) {

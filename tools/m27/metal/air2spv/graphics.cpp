@@ -300,6 +300,10 @@ void Translator::emitReturn(Value *rv)
 			for (unsigned i = 0; i < 4; i++)
 				parts.push_back(i < iv.comps ? (iv.comps == 1 ? w : b.op(spv::OpCompositeExtract, comp, {w, i}))
 				                             : (i == 3 ? (iv.kind == 'f' ? b.cFloatBits(comp, 0x3f800000) : b.cInt(comp, 1)) : b.cNull(comp)));
+			// targets stored without their alpha channel's own place (A8Unorm kept as R8): alpha into every channel
+			uint32_t loc = (uint32_t)mdNum(o.r.keys.at("@")[0]);
+			if (loc < 32 && (opt.alphaTargets >> loc & 1))
+				parts = {parts[3], parts[3], parts[3], parts[3]};
 			outV = b.op(spv::OpCompositeConstruct, o.varType, parts);
 		} else
 			outV = toIface(v, o.t, o.varType);

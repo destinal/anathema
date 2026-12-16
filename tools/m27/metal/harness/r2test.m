@@ -624,6 +624,39 @@ static void t2Cases(void)
 		BOOL ok = p && r[0] == 512 && r[1] == 0 && r[2] != 0 && r[3] == 0xeeeeeeeeeeeeeeeeull;
 		result("visibility", ok, @"counting %llu (want 512), clipped %llu (want 0), boolean %llu (want non-zero), untouched %llx", r[0], r[1], r[2], r[3]);
 	}
+	// A8Unorm (stored as R8): sampled reads give (0,0,0,a); rendering stores the output's alpha
+	{
+		id<MTLTexture> a8 = tex2d(MTLPixelFormatA8Unorm, 4, 4, NO, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+		uint8_t src[16];
+		for (int i = 0; i < 16; i++) src[i] = (uint8_t)(i * 16);
+		src[0] = 200;
+		[a8 replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:src bytesPerRow:4];
+		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA32Float, 4, 4, NO, rtu);
+		id<MTLRenderPipelineState> pr = t2Pipe(@"v_pos", @"f_depthcolor", MTLPixelFormatRGBA32Float, MTLPixelFormatInvalid);
+		id<MTLRenderPipelineState> pw = t2Pipe(@"v_pos", @"f_const", MTLPixelFormatA8Unorm, MTLPixelFormatInvalid);
+		static const float v[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
+		static const float col[4] = {0.2f, 0.4f, 0.6f, 0.75f};
+		float r[4] = {0};
+		uint8_t w = 0;
+		if (pr && pw) {
+			t2Pass(rt, black, nil, ^(id<MTLRenderCommandEncoder> en) {
+				[en setRenderPipelineState:pr];
+				[en setVertexBytes:v length:sizeof v atIndex:0];
+				[en setFragmentTexture:a8 atIndex:0];
+				[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			});
+			[rt getBytes:r bytesPerRow:64 fromRegion:MTLRegionMake2D(1, 1, 1, 1) mipmapLevel:0]; // f_depthcolor reads texel (0,0)
+			t2Pass(a8, black, nil, ^(id<MTLRenderCommandEncoder> en) {
+				[en setRenderPipelineState:pw];
+				[en setVertexBytes:v length:sizeof v atIndex:0];
+				[en setFragmentBytes:col length:16 atIndex:0];
+				[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			});
+			[a8 getBytes:&w bytesPerRow:4 fromRegion:MTLRegionMake2D(2, 2, 1, 1) mipmapLevel:0];
+		}
+		BOOL ok = pr && pw && r[0] == 0 && r[1] == 0 && r[2] == 0 && fabsf(r[3] - 200 / 255.0f) < 1e-6f && (w == 191 || w == 192);
+		result("a8unorm", ok, @"read (%g,%g,%g,%g) want (0,0,0,0.784); write alpha 0.75 -> %d (want 191/192)", r[0], r[1], r[2], r[3], w);
+	}
 	// R4.7.46: a pipeline with two colour formats drawn into a pass with only the first attachment (output 1 dropped)
 	{
 		id<MTLTexture> rt = tex2d(MTLPixelFormatRGBA8Unorm, 4, 4, NO, rtu);

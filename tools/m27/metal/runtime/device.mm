@@ -6,15 +6,19 @@
 #import "texture.h"
 #import <IOKit/IOKitLib.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #include <mach/mach_time.h>
 #include <sys/sysctl.h>
 #include <algorithm>
+#include <string>
+#include <mutex>
 #include <set>
 
 @interface MTLTargetDeviceArchitecture : NSObject
 @end
 
 id<MTLHeap> anaNewHeap(AnaDevice *d, MTLHeapDescriptor *desc);
+static void anaTraceInherited(Class cls);
 
 @implementation AnaDevice {
 	AnaVk *_vk;
@@ -28,6 +32,10 @@ id<MTLHeap> anaNewHeap(AnaDevice *d, MTLHeapDescriptor *desc);
 // classes declare both, _MTLDevice itself does not (PROBE.md §5)
 + (void)load
 {
+	NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
+	const char *e = getenv("ANATHEMA_METAL_TRACE");
+	if ((e && !strcmp(e, "1")) || [pl[@"TraceInherited"] boolValue])
+		anaTraceInherited(self);
 	for (const char *n : {"MTLDevice", "MTLDeviceSPI"})
 		if (Protocol *p = objc_getProtocol(n))
 			class_addProtocol(self, p);
@@ -39,7 +47,64 @@ id<MTLHeap> anaNewHeap(AnaDevice *d, MTLHeapDescriptor *desc);
 	NSMethodSignature *sig = [super methodSignatureForSelector:s];
 	return sig ? sig : anaForwardSignature(s);
 }
-- (void)forwardInvocation:(NSInvocation *)inv { anaForwardZero(self, inv); }
+- (void)forwardInvocation:(NSInvocation *)inv
+{
+	// traced inherited method (anaTraceInherited): log it once, then run _MTLDevice's own implementation
+	SEL alias = sel_registerName((std::string("anaTraced_") + sel_getName(inv.selector)).c_str());
+	if (class_getInstanceMethod(object_getClass(self), alias)) {
+		static std::mutex lock;
+		static std::set<std::string> seen;
+		{
+			std::lock_guard<std::mutex> g(lock);
+			if (seen.insert(sel_getName(inv.selector)).second)
+				anaLog("inherited call: -[_MTLDevice %s] in %s", sel_getName(inv.selector), getprogname());
+		}
+		inv.selector = alias;
+		[inv invokeWithTarget:self];
+		return;
+	}
+	anaForwardZero(self, inv);
+}
+
+// Tracing (plist key TraceInherited = YES in /Library/Preferences/net.summyt.anathema.metal.plist, or
+// ANATHEMA_METAL_TRACE=1): every method AnaDevice inherits from _MTLDevice instead of implementing goes through
+// forwardInvocation once, so the log names what a client (WindowServer, paired with its display) asks of the device
+// beyond the layer. Struct returns over 16 bytes are left alone (NSInvocation and x86_64 disagree on some).
+static void anaTraceInherited(Class cls)
+{
+	unsigned own = 0;
+	std::set<std::string> mine;
+	Method *m = class_copyMethodList(cls, &own);
+	for (unsigned i = 0; i < own; i++) mine.insert(sel_getName(method_getName(m[i])));
+	free(m);
+	static const std::set<std::string> skip = {"dealloc", ".cxx_destruct", "retain", "release", "autorelease", "retainCount",
+		"methodSignatureForSelector:", "forwardInvocation:", "respondsToSelector:", "conformsToProtocol:", "isKindOfClass:",
+		"class", "init", "description", "debugDescription", "hash", "isEqual:", "_tryRetain", "_isDeallocating", "allowsWeakReference",
+		"retainWeakReference", "zone", "self"};
+	unsigned hooked = 0;
+	for (Class c = class_getSuperclass(cls); c && c != [NSObject class]; c = class_getSuperclass(c)) {
+		unsigned n = 0;
+		Method *ms = class_copyMethodList(c, &n);
+		for (unsigned i = 0; i < n; i++) {
+			SEL s = method_getName(ms[i]);
+			std::string name = sel_getName(s);
+			if (mine.count(name) || skip.count(name) || name.rfind("_", 0) == 0 && name.find("dealloc") != std::string::npos)
+				continue;
+			mine.insert(name);
+			const char *types = method_getTypeEncoding(ms[i]);
+			NSMethodSignature *sig = nil;
+			@try { sig = [NSMethodSignature signatureWithObjCTypes:types]; } @catch (id e) {}
+			if (!sig || (sig.methodReturnType[0] == '{' && sig.methodReturnLength > 16))
+				continue;
+			SEL alias = sel_registerName(("anaTraced_" + name).c_str());
+			class_addMethod(cls, alias, method_getImplementation(class_getInstanceMethod(class_getSuperclass(cls), s)), types);
+			class_addMethod(cls, s, (IMP)_objc_msgForward, types);
+			hooked++;
+		}
+		free(ms);
+	}
+	anaLog("tracing %u inherited _MTLDevice methods in %s", hooked, getprogname());
+}
 
 - (instancetype)initWithAcceleratorPort:(io_connect_t)port
 {

@@ -96,7 +96,8 @@ struct Options {
 	bool validate = false;             // the CLI runs spirv-val itself; the runtime may set this
 	bool infNanPreserve = true;
 	bool minLod = false;               // shaderResourceMinLod: min_lod_clamp on samples
-	bool gatherExtended = false;       // shaderImageGatherExtended: non-constant gather offsets        // shaderSignedZeroInfNanPreserveFloat32/16 (VK_KHR_shader_float_controls)
+	bool gatherExtended = false;       // shaderImageGatherExtended: non-constant gather offsets
+	uint32_t alphaTargets = 0;         // fragment: [[color(n)]] (bit n) whose attachment keeps only alpha in its red channel        // shaderSignedZeroInfNanPreserveFloat32/16 (VK_KHR_shader_float_controls)
 	// fragment functions: the vertex function's outputs (KernelInfo::varyings of the vertex translation); inputs
 	// are matched by key, a missing key is a link error (spec 03 §14.4)
 	std::vector<IfaceVar> link;

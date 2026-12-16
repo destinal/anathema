@@ -5,6 +5,7 @@
 
 #define F(m, v, b, k, ...) {MTLPixelFormat##m, VK_FORMAT_##v, b, 1, 1, k, __VA_ARGS__}
 static const AnaFormat kFormats[] = {
+	F(A8Unorm, R8_UNORM, 1, 'f', false, false, false, true), // stored as R8: alpha swizzle on reads, .aaaa on writes
 	F(R8Unorm, R8_UNORM, 1, 'f', false, false, false, false, MTLPixelFormatR8Unorm_sRGB),
 	F(R8Unorm_sRGB, R8_SRGB, 1, 'f', false, false, true, false, MTLPixelFormatR8Unorm),
 	F(R8Snorm, R8_SNORM, 1, 'f', false, false, false, false),
