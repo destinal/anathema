@@ -8,9 +8,11 @@
 # M27_AUTOLOGIN=1 (default 0) passes --autologin to m27-apply: test builds only, the payload (step 50) needs it too.
 #   inputs : $DEBDIR/$NAME.inst.img (main tar at MiB 1), $DEBDIR/$NAME.{overlay,signed}.tar, $WORK/payload (50-payload)
 #   outputs: $WORK/tree273 (+ .meta.json), $DEBDIR/$NAME.container.img (sparse raw APFS container), $WORK/target_uuid,
-#            $WORK/trustcache.bin (+ trustcache.tsv, the per-slice report): the cdhashes of the m27aot builds and of the
-#            Apple x86_64 binaries shipped unchanged, for AnathemaAMFI (step 70 compiles it in). It RELAXES A SECURITY
-#            CHECK: those binaries pass `anchor apple` (tools/m27/kext/README.md). M27_TRUST_CACHE=0 writes none.
+#            $WORK/trustcache.bin (+ trustcache.tsv, the per-slice report): the cdhashes of the m27aot builds, of the
+#            Apple x86_64 binaries shipped unchanged and of the Apple binaries the build patched and re-signed (compared
+#            with their originals in SRC_ROOT, default $WORK/root27), for AnathemaAMFI (step 70 compiles it in). It
+#            RELAXES A SECURITY CHECK: those binaries pass `anchor apple` (tools/m27/kext/README.md). M27_TRUST_CACHE=0
+#            writes none.
 # The GPT wrap and the qcow2 conversion are step 82.
 set -euo pipefail
 . "$(dirname "$0")/config.sh"
@@ -34,9 +36,11 @@ if [ -n "$AUTOLOGIN" ]; then log "apply (replaces guest/apply.sh), AUTOLOGIN on:
 "$AM" m27-apply "$TREE" --payload "$WORK/payload" --meta "$META" ${AUTOLOGIN:+--autologin} ${DONOR_DSLOCAL:+--donor-dslocal "$DONOR_DSLOCAL"}
 UUID=$(python3 -c 'import uuid; print(str(uuid.uuid4()).upper())')
 # the trust cache: from the finished tree, so it lists exactly what the volume holds, and stamped with its UUID
-if [ "${M27_TRUST_CACHE:-1}" = 1 ]; then
-	log "trust cache (m27aot builds and unchanged Apple x86_64 binaries)"
-	nice -n 10 "$AM" m27-trust-cache "$TREE" --uuid "$UUID" --aot-list "$WORK/payload/aot/list.tsv" \
+if [ "$M27_TRUST_CACHE" = 1 ]; then
+	SRC_ROOT=${SRC_ROOT:-$WORK/root27}
+	[ -d "$SRC_ROOT/System/Library/CoreServices" ] || die "the trust cache compares patched Apple binaries with SRC_ROOT=$SRC_ROOT, which is not an extracted 27.3 system (or M27_TRUST_CACHE=0)"
+	log "trust cache (m27aot builds, Apple x86_64 binaries unchanged or patched by this build)"
+	nice -n 10 "$AM" m27-trust-cache "$TREE" --uuid "$UUID" --aot-list "$WORK/payload/aot/list.tsv" --orig-root "$SRC_ROOT" \
 		--out "$WORK/trustcache.bin" --report "$WORK/trustcache.tsv" --jobs 4 >&2 || die "trust cache failed"
 else log "no trust cache (M27_TRUST_CACHE=0): anchor apple fails for every m27aot build"; fi
 log "mkfs: volume UUID $UUID"
