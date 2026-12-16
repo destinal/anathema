@@ -26,7 +26,7 @@ static double ms(uint64_t t)
 struct venus_capset {   // the leading fields of virglrenderer's virgl_renderer_capset_venus
 	uint32_t wire_format_version, vk_xml_version, vk_ext_command_serialization_spec_version,
 	    vk_mesa_venus_protocol_spec_version, supports_blob_id_0;
-	uint32_t vk_extension_mask1[16];
+	uint32_t vk_extension_mask1[32];
 	uint32_t allow_vk_wait_syncs, supports_multiple_timelines, use_guest_vram;
 };
 
