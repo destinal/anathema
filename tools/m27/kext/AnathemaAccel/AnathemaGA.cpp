@@ -503,11 +503,27 @@ static bool dp_mapVRAM(IOFramebuffer *fb, AnaScanout *sc)
 		}
 	}
 	if (!sc->vram) {
-		IODeviceMemory *aperture = fb->getApertureRange(kIOFBSystemAperture);
-		if (!aperture)
-			return false;
-		sc->vram = aperture->map(kIOMapWriteCombineCache);
-		aperture->release();
+		// AnathemaFB on virtio-gpu scans out ordinary guest pages: a cached mapping of them copies faster than the
+		// write-combining aperture mapping (boot-arg anapipewc=1 keeps the aperture, for comparison). Other
+		// framebuffers: the aperture, write-combining.
+		static const OSSymbol *memSym;
+		uint32_t wc = 0;
+		PE_parse_boot_argn("anapipewc", &wc, sizeof wc);
+		if (!memSym) memSym = OSSymbol::withCStringNoCopy("AnathemaFBScanoutMemory");
+		IOMemoryDescriptor *pages = nullptr;
+		bool cached = false;
+		if (!wc && memSym && fb->callPlatformFunction(memSym, false, &pages, nullptr, nullptr, nullptr) == kIOReturnSuccess && pages) {
+			sc->vram = pages->map();
+			cached = sc->vram != nullptr;
+			pages->release();
+		}
+		if (!sc->vram) {
+			IODeviceMemory *aperture = fb->getApertureRange(kIOFBSystemAperture);
+			if (!aperture)
+				return false;
+			sc->vram = aperture->map(kIOMapWriteCombineCache);
+			aperture->release();
+		}
 		if (!sc->vram)
 			return false;
 		sc->base = (uint8_t *)sc->vram->getVirtualAddress();
@@ -515,8 +531,8 @@ static bool dp_mapVRAM(IOFramebuffer *fb, AnaScanout *sc)
 		sc->height = info.activeHeight;
 		sc->rowBytes = info.bytesPerRow;
 		sc->depthBytes = info.bitsPerPixel / 8;
-		IOLog("anathema-dp: scanout %ux%u, %u bytes/row, %u bpp, vram %p (%llu bytes)\n", sc->width,
-		      sc->height, sc->rowBytes, (unsigned)info.bitsPerPixel, sc->base,
+		IOLog("anathema-dp: scanout %ux%u, %u bytes/row, %u bpp, %s %p (%llu bytes)\n", sc->width,
+		      sc->height, sc->rowBytes, (unsigned)info.bitsPerPixel, cached ? "framebuffer pages (cached)" : "aperture (write-combining)", sc->base,
 		      (unsigned long long)sc->vram->getLength());
 	}
 	return sc->base != nullptr;

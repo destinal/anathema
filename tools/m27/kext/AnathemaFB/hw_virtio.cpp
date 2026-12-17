@@ -87,6 +87,8 @@ struct VHead {
 	bool fullNext;                   // the next refresh sends the whole frame (after a mode change)
 	uint64_t pipeAt;                 // the display pipe's last frame (mach_absolute_time), for the outside-writer check
 	uint32_t outsideWrites;          // refresh ticks that found the framebuffer changed while the pipe was presenting
+	bool shadowStale;                // the pipe sent frames without updating the shadow
+	uint32_t pipeSample;             // a sample of the pipe's last frame (64 pixels), for the outside-writer check
 	VScanout shown;                  // direct scanout: a client's blob on the scanout instead (res 0: none)
 	uint64_t shownAt;                // when it was last flushed (mach_absolute_time)
 	VScanout taken[16];              // what the device accepted for this output since the last mode change or release
@@ -933,15 +935,34 @@ static bool sendRows(VGPU *g, VHead *v, uint32_t res, uint32_t y0, uint32_t y1)
 }
 
 // the whole output: the display pipe calls it after a frame it copied in
+static uint32_t frameSample(const uint8_t *fb, uint32_t stride, uint32_t w, uint32_t h)
+{
+	uint32_t sum = 0;
+	for (uint32_t gy = 0; gy < 8; gy++)
+		for (uint32_t gx = 0; gx < 8; gx++)
+			sum = sum * 31 + *(const uint32_t *)(fb + (size_t)(h * (2 * gy + 1) / 16) * stride + (size_t)(w * (2 * gx + 1) / 16) * 4);
+	return sum;
+}
+
+// the whole output: the display pipe calls it after a frame it copied in. The pipe changed the whole frame, so
+// there is nothing to compare and the shadow is not kept up to date (an 8 MB copy a frame at 1080p); the refresh
+// timer stays out of the way while the pipe presents and catches up once it stops (shadowStale).
 bool virtioFlush(FBHW *h)
 {
+	VGPU *g = (VGPU *)h->virt;
 	VHead *v = headOf(h);
-	if (!v) return false;
+	if (!g || !v || !v->res || g->asleep) return false;
 	IOLockLock(v->modeLock);
-	v->fullNext = true;
-	v->pipeAt = mach_absolute_time();
+	bool ok = true;
+	if (!v->shown.res && v->modeH) {
+		v->pipeAt = mach_absolute_time();
+		v->shadowStale = true;
+		v->pipeSample = frameSample(v->fbva, v->stride, v->modeW, v->modeH);
+		ok = sendRows(g, v, v->res, 0, v->modeH);
+		if (ok) OSIncrementAtomic64((volatile SInt64 *)&g->screenFlushes);
+	}
 	IOLockUnlock(v->modeLock);
-	return virtioRefresh(h);
+	return ok;
 }
 
 // the refresh timer: the bands of rows that differ from the shadow go to the host as one span (none when idle)
@@ -958,6 +979,24 @@ static bool refreshHead(VGPU *g, VHead *v)
 	if (!g || !v || !v->res || g->asleep) return false;
 	if (!IOLockTryLock(v->modeLock)) return true;            // a mode change is running: the next tick shows it
 	uint32_t res = v->res, mh = v->modeH, stride = v->stride;
+	if (v->shadowStale && mh && stride) {
+		uint64_t since = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - v->pipeAt, &since);
+		if (since < 1000000000ull) {
+			// the pipe presents: it sends every frame whole. Whatever else writes the framebuffer in between is
+			// not shown (the host only sees transfers), but say so: two writers alternate on screen otherwise.
+			if (frameSample(v->fbva, stride, v->modeW, mh) != v->pipeSample) {
+				uint32_t n = ++v->outsideWrites;
+				if (n <= 5 || (n & (n - 1)) == 0)
+					FB_LOG("virtio: output %u: framebuffer changed outside the display pipe (%u times so far)",
+					       v->index, n);
+			}
+			IOLockUnlock(v->modeLock);
+			return true;
+		}
+		v->shadowStale = false;
+		v->fullNext = true;
+	}
 	bool full = v->fullNext || !v->shadow;
 	v->fullNext = false;
 	uint32_t y0 = ~0u, y1 = 0;
@@ -974,19 +1013,6 @@ static bool refreshHead(VGPU *g, VHead *v)
 				if (y0 == ~0u) y0 = y;
 				y1 = y + rows;
 			}
-		}
-	}
-	// While the display pipe presents (a frame in the last second), every frame reaches the framebuffer through it
-	// and is sent whole (fullNext). A change the refresh tick finds on its own was written by someone else: the
-	// window server drawing into the framebuffer mapping, or the console. Two writers alternate on screen.
-	if (!full && y0 != ~0u && v->pipeAt) {
-		uint64_t since = 0;
-		absolutetime_to_nanoseconds(mach_absolute_time() - v->pipeAt, &since);
-		if (since < 1000000000ull) {
-			uint32_t n = ++v->outsideWrites;
-			if (n <= 5 || (n & (n - 1)) == 0)
-				FB_LOG("virtio: output %u: framebuffer rows %u-%u changed outside the display pipe (%u times so far)",
-				       v->index, y0, y1, n);
 		}
 	}
 	bool ok = true;
