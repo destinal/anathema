@@ -880,6 +880,14 @@ impl Applier {
             self.t.write_bytes("/Library/Anathema/anathema-update-helper", &bytes, 0o755, 0, Some(0))?;
         }
         self.t.write_bytes("/Library/Anathema/install.json", info.as_bytes(), 0o644, 0, Some(0))?;
+        // the helper compares app updates against this, not the Info.plist in /Applications, which admins can edit
+        let plist_path = app.join("Contents/Info.plist");
+        let version = pl::load(&fs::read(&plist_path).with_context(|| format!("reading {}", plist_path.display()))?)
+            .ok()
+            .and_then(|(v, _)| v.as_dictionary()?.get("CFBundleShortVersionString")?.as_string().map(str::to_string));
+        if let Some(version) = version {
+            self.t.write_bytes("/Library/Anathema/app-version", format!("{version}\n").as_bytes(), 0o600, 0, Some(0))?;
+        }
         self.t.write_bytes("/Library/LaunchDaemons/net.summyt.anathema.updater.plist", UPDATER_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
         say("installed Applications/Anathema.app, install.json and the updater daemon");
         Ok(())
