@@ -5,7 +5,7 @@ name: runtime objects
 on:
   push:
     branches: [main]
-    paths: ["tools/m27/aot/**", "tools/m27/rt-manifest.sh"]
+    paths: ["tools/m27/aot/**", "tools/m27/rt-manifest.sh", "tools/m27/r273/usb/app/**"]
   workflow_dispatch:
 
 jobs:
@@ -20,4 +20,12 @@ jobs:
         with:
           name: m27aot-rt-${{ github.sha }}
           path: ${{ runner.temp }}/rt
+          if-no-files-found: error
+      # the other asset only macOS can build: goes into assets/ next to rt/
+      - name: Build the on-stick disk installer
+        run: tools/m27/r273/usb/app/build.sh "$RUNNER_TEMP/app"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m27installer-app-${{ github.sha }}
+          path: ${{ runner.temp }}/app
           if-no-files-found: error

@@ -81,7 +81,7 @@ pub fn run(a: &Args) -> Result<()> {
     let old_bytes = crate::build::dir_bytes(&tree_dir)?;
     ev::step("new", "Building the tree from the entry lists");
     let pay = out.join("payload-direct");
-    payload::make(&inputs, &aot, &pay, &out.join("creds"))?;
+    payload::make(&inputs, &aot, &pay, &out.join("creds"), &crate::build::assets_dir(a)?.join(crate::build::INSTALLER_APP))?;
     // the account's generated uid and creation time as the host tree has them (fixed with --deterministic, drawn
     // otherwise): the direct tree gets the same, so a build made without --deterministic compares too
     let fixed = account_of(&tree_dir, &out.join("creds"))?;

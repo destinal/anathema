@@ -24,7 +24,7 @@ env:
   LLVM: "23.1.5"
 
 jobs:
-  # what every side is given, built once: the runtime objects, kexts and loader
+  # what every side is given, built once: the runtime objects, kexts, loader and disk installer
   inputs:
     runs-on: macos-latest
     steps:
@@ -33,7 +33,7 @@ jobs:
         with:
           toolchain: "1.99.1"
           targets: x86_64-unknown-uefi
-      - name: Runtime objects, kexts and loader
+      - name: Runtime objects, kexts, loader and disk installer
         run: |
           in="$RUNNER_TEMP/in"
           tools/m27/rt-manifest.sh "$in/rt" && cp tools/m27/aot/rt/aot.h "$in/rt/"
@@ -43,6 +43,7 @@ jobs:
           done
           cargo build --locked --release -p anathema-xboot --target x86_64-unknown-uefi
           cp target/x86_64-unknown-uefi/release/anathema-xboot.efi "$in/BOOTX64.EFI"
+          bash tools/m27/r273/usb/app/build.sh "$in"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: same-image-inputs

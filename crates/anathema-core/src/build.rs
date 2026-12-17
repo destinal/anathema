@@ -68,6 +68,17 @@ impl Steps {
     }
 }
 
+/// The folder of files the installer ships: `--assets`, else `assets` next to the program.
+pub(crate) fn assets_dir(a: &Args) -> Result<PathBuf> {
+    Ok(match a.path("assets") {
+        Some(p) => p,
+        None => std::env::current_exe()?.parent().context("no program folder")?.join("assets"),
+    })
+}
+
+/// The on-stick disk installer, in the assets folder (tools/m27/r273/usb/app/build.sh, on a Mac).
+pub(crate) const INSTALLER_APP: &str = "M27Installer.app";
+
 /// Size, and sha256 for the small asset files, so that a replaced loader or kext rebuilds what uses it.
 fn fingerprint(p: &Path) -> String {
     let Ok(m) = p.metadata() else { return "missing".into() };
@@ -131,10 +142,7 @@ pub fn run(a: &Args) -> Result<()> {
     if !cfg!(unix) && (a.opt("store") == Some("tree") || a.opt("image-from") == Some("tree")) {
         return fail("platform", "a tree store and an image from a tree need symbolic links and Unix file modes", "leave --store and --image-from at their defaults");
     }
-    let assets = match a.path("assets") {
-        Some(p) => p,
-        None => std::env::current_exe()?.parent().context("no program folder")?.join("assets"),
-    };
+    let assets = assets_dir(a)?;
     let ctx = Ctx {
         cache: PathBuf::from(a.need("cache")?),
         out: PathBuf::from(a.need("out")?),
@@ -209,6 +217,8 @@ pub fn run(a: &Args) -> Result<()> {
     need(ctx.assets.join("AnathemaAccel.kext/Contents/Info.plist"), "the prebuilt AnathemaAccel.kext")?;
     need(ctx.assets.join("AnathemaACPIPlatform.kext/Contents/Info.plist"), "the prebuilt AnathemaACPIPlatform.kext (the platform driver)")?;
     need(ctx.assets.join("AnathemaAMFI.kext/Contents/Info.plist"), "the prebuilt AnathemaAMFI.kext (without it third-party apps do not start)")?;
+    let installer = ctx.assets.join(INSTALLER_APP);
+    need(installer.join("Contents/MacOS/M27Installer"), "the on-stick disk installer, built on macOS (tools/m27/r273/usb/app/build.sh)")?;
     if aot_mode != "none" {
         need(ctx.assets.join(executable("m27aot")), "the m27aot recompiler")?;
         need(ctx.assets.join("rt/aot_rt.c.o"), "m27aot's runtime objects, built on macOS (tools/m27/rt-manifest.sh)")?;
@@ -286,9 +296,10 @@ pub fn run(a: &Args) -> Result<()> {
     if carry && !from_entries {
         return fail("args", "--carry-meta needs --image-from entries", "");
     }
-    // ROOT_REV 2: System/x86Support is left out of the volume; 3: no clock or random values
-    const ROOT_REV: u32 = 3;
-    let root_params = format!("r{ROOT_REV} {account_stamp} {} {deterministic}{}{}", if from_entries { "entries" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
+    // ROOT_REV 2: System/x86Support is left out of the volume; 3: no clock or random values; 4: the disk installer
+    const ROOT_REV: u32 = 4;
+    let installer_stamp = format!("{} {:x}", fingerprint(&installer), Sha256::digest(anathema_rootapply::INSTALLER_SCRIPTS.concat()));
+    let root_params = format!("r{ROOT_REV} {account_stamp} {} {deterministic} {installer_stamp}{}{}", if from_entries { "entries" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
     if ctx.test_vm && !ctx.assets.join("nocry-adbd").is_file() {
         return fail("assets", "--test-vm needs assets/nocry-adbd (tools/m27/adbd)", "");
     }
@@ -297,7 +308,7 @@ pub fn run(a: &Args) -> Result<()> {
         let _ = std::fs::remove_file(&manifest);
         if from_entries {
             // the root is put together in memory when the volume is written; only the payload goes to disk
-            payload::make(&inputs, &aot_dir, &pay, &account)?;
+            payload::make(&inputs, &aot_dir, &pay, &account, &installer)?;
             if ctx.test_vm {
                 payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
             }
@@ -305,7 +316,7 @@ pub fn run(a: &Args) -> Result<()> {
         }
         let base = ctx.out.join("base.jsonl");
         root::assemble(&inputs, &aot_dir, &tree, &base)?;
-        payload::make(&inputs, &aot_dir, &pay, &account)?;
+        payload::make(&inputs, &aot_dir, &pay, &account, &installer)?;
         if ctx.test_vm {
             payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
         }

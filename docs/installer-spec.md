@@ -41,7 +41,7 @@ Progress events: `step` (id, title), `progress` (done, total, unit), `log` (leve
    pick the boot device, and what to send if it fails (`report`).
 
 The install onto the PC's internal disk happens later, from the booted stick (the r273 USB installer app), not
-in these front ends.
+in these front ends. `build` puts that app on every stick, from `assets/M27Installer.app`.
 
 ## Rules
 

@@ -326,7 +326,22 @@ pub fn test_vm(out: &Path, adbd: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn make(inputs: &Path, aot_dir: &Path, out: &Path, account: &Path) -> Result<()> {
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for e in fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
+        let e = e?;
+        let dst = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_dir(&e.path(), &dst)?;
+        } else {
+            fs::copy(e.path(), &dst).with_context(|| format!("copying {}", e.path().display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// `app` is the on-stick disk installer (assets/M27Installer.app); every payload carries it.
+pub fn make(inputs: &Path, aot_dir: &Path, out: &Path, account: &Path, app: &Path) -> Result<()> {
     let _ = fs::remove_dir_all(out);
     fs::create_dir_all(out)?;
     fs::create_dir_all(out.join("creds"))?;
@@ -335,6 +350,8 @@ pub fn make(inputs: &Path, aot_dir: &Path, out: &Path, account: &Path) -> Result
             fs::copy(account.join(name), out.join("creds").join(name))?;
         }
     }
+    // before anything read from Apple's files: the test runs `make` this far without them
+    copy_dir(app, &out.join("installer/M27Installer.app"))?;
     // by the entry list, so a blob store works too; symlinks are followed inside the cryptex
     let rosetta = crate::inputs::Part::load(inputs, "cryptex-rosetta")?;
     for rel in caches() {
@@ -392,13 +409,13 @@ mod tests {
             assert!(!fs::read_to_string(account.join("shd.b64")).unwrap().is_empty());
             assert_eq!(account.join("kcpassword").exists(), autologin);
 
-            // what `make` does with the account, and the rest of the payload root-apply reads
-            fs::create_dir_all(pay.join("creds")).unwrap();
-            for name in ["user", "shd.b64", "kcpassword"] {
-                if account.join(name).exists() {
-                    fs::copy(account.join(name), pay.join("creds").join(name)).unwrap();
-                }
-            }
+            // `make` copies the account and the installer app, then stops for want of Apple's files; the rest of the
+            // payload root-apply reads is made up here
+            let app = work.join("M27Installer.app");
+            fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+            fs::write(app.join("Contents/MacOS/M27Installer"), b"program").unwrap();
+            fs::write(app.join("Contents/Info.plist"), b"info").unwrap();
+            assert!(make(&work.join("no-inputs"), &work, &pay, &account, &app).is_err());
             fs::create_dir_all(pay.join("aot/MenuBarAgent.app/Contents")).unwrap();
             fs::write(pay.join("aot/MenuBarAgent.app/Contents/Info.plist"), b"info").unwrap();
             fs::write(pay.join("aot/list.tsv"), b"").unwrap();
@@ -415,6 +432,8 @@ mod tests {
             let manifest = work.join(format!("apply-{autologin}.jsonl"));
             let args: Vec<String> = [tree.display().to_string(), pay.display().to_string(), "--manifest".into(), manifest.display().to_string()].into();
             anathema_rootapply::run(&args).unwrap();
+            assert!(tree.join("usr/local/m27/M27Installer.app/Contents/MacOS/M27Installer").is_file());
+            assert!(tree.join("usr/local/m27/installer-mode").is_file());
 
             // the record carries the PBKDF2 blob of exactly this password and salt
             let rec = Value::from_file(tree.join("private/var/db/dslocal/nodes/Default/users/mallory.plist")).unwrap();

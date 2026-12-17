@@ -472,6 +472,9 @@ mod tests {
         w("aot/list.tsv", &std::fs::read(aot.join("list.tsv")).unwrap());
         w("aot/usr_bin_armonly.x86", b"x86 build");
         w("Index.plist", b"bplist00");
+        // written 0644, as a Windows host would: the volume's modes do not come from here
+        w("installer/M27Installer.app/Contents/MacOS/M27Installer", b"installer program");
+        w("installer/M27Installer.app/Contents/Info.plist", b"installer info");
         p
     }
 
@@ -663,6 +666,23 @@ mod tests {
         want("/System/Library/LaunchDaemons/com.apple.bluetoothd.plist.off", "f ");
         want("/private/var/db/dslocal/nodes/Default/users/anathema.plist", "f ");
         assert!(back.keys().any(|k| k.ends_with("/far.txt") && k.len() > 300));
+        // the on-stick disk installer, all root:wheel
+        for p in ["", "/M27Installer.app", "/M27Installer.app/Contents", "/M27Installer.app/Contents/MacOS"] {
+            assert_eq!(back[&format!("/usr/local/m27{p}")], "d 0:0 755", "{p}");
+        }
+        assert_eq!(back["/usr/local/m27/M27Installer.app/Contents/MacOS/M27Installer"], "f installer program n1 0:0 755");
+        assert_eq!(back["/usr/local/m27/M27Installer.app/Contents/Info.plist"], "f installer info n1 0:0 644");
+        assert_eq!(back["/usr/local/m27/installer-mode"], "f  n1 0:0 644");
+        for (p, src, mode) in [
+            ("/usr/local/m27/install-to-disk.sh", "install-to-disk.sh", "755"),
+            ("/usr/local/m27/m27-installer-agent.sh", "m27-installer-agent.sh", "755"),
+            ("/Library/LaunchDaemons/m27.installer.plist", "m27.installer.plist", "644"),
+        ] {
+            let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/m27/r273/usb/agent").join(src)).unwrap();
+            assert_eq!(back[p], format!("f {} n1 0:0 {mode}", text.replace("\r\n", "\n")), "{p}");
+        }
+        let du = &back["/private/var/db/com.apple.xpc.launchd/disabled.501.plist"];
+        assert!(du.contains("com.apple.DiskArbitrationAgent") && du.ends_with(" 0:0 644"), "{du}");
         // nothing named by Apple was written on the host: only the blobs and our own files
         let mut stack = vec![inp.clone()];
         while let Some(x) = stack.pop() {

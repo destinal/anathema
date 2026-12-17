@@ -19,6 +19,13 @@ const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/an
 const BOOTFIX_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.bootfix.plist");
 const FEATUREFLAGS: &str = "#!/bin/sh\n/usr/libexec/init_featureflags.real \"$@\"\necho \"m27: init_featureflags exited $? (ignored)\" > /dev/console\nexit 0\n";
 
+// the on-stick disk installer (the app comes with the payload), as tools/m27/r273/usb/fix-usb/pay/apply.sh installs it
+const INSTALL_SH: &str = include_str!("../../../tools/m27/r273/usb/agent/install-to-disk.sh");
+const AGENT_SH: &str = include_str!("../../../tools/m27/r273/usb/agent/m27-installer-agent.sh");
+const AGENT_PLIST: &str = include_str!("../../../tools/m27/r273/usb/agent/m27.installer.plist");
+/// The embedded installer files, for build stamps.
+pub const INSTALLER_SCRIPTS: [&str; 3] = [INSTALL_SH, AGENT_SH, AGENT_PLIST];
+
 const USAGE: &str = "usage: root-apply <TREE> <PAYLOAD> --manifest OUT.jsonl [--base-manifest BASE.jsonl] [--dslocal-src DIR] [--move-cache]";
 
 #[cfg(unix)]
@@ -722,6 +729,31 @@ impl Applier {
         }
         self.t.chown(du, 0, 0);
         self.t.chmod(du, 0o644);
+
+        let app = pay.join("installer/M27Installer.app");
+        if app.is_dir() {
+            say("== on-stick disk installer");
+            let m = "/usr/local/m27";
+            self.t.mkdir_p(m)?;
+            let mut files = Vec::new();
+            files_under(&app, "", &mut files)?;
+            for r in files {
+                // not the source's mode: a Windows host has none
+                let mode = if r.starts_with("Contents/MacOS/") { 0o755 } else { 0o644 };
+                self.t.place(&format!("{m}/M27Installer.app/{r}"), mode, 0, Some(0), Content::Copy(app.join(&r)))?;
+            }
+            for (name, text) in [("install-to-disk.sh", INSTALL_SH), ("m27-installer-agent.sh", AGENT_SH)] {
+                self.t.write_bytes(&format!("{m}/{name}"), text.replace("\r\n", "\n").as_bytes(), 0o755, 0, Some(0))?;
+            }
+            self.t.write_bytes("/Library/LaunchDaemons/m27.installer.plist", AGENT_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
+            self.t.write_bytes(&format!("{m}/installer-mode"), b"", 0o644, 0, Some(0))?;
+            self.t.chown_r(m, 0, 0);
+            self.t.chmod(m, 0o755);
+            // the blank target disk must not raise "not readable" behind the installer; install-to-disk.sh
+            // takes this key out of the installed copy
+            self.defaults(dub, "com.apple.DiskArbitrationAgent", Value::Boolean(true))?;
+            say(&format!("installed {}/M27Installer.app and its agent", rel(m)));
+        }
 
         // --test-vm (test machines only): the boot marker and nocry-adbd, an UNAUTHENTICATED root shell on the VirtIO
         // console and a TCP port, as the engine's m27-vm does
