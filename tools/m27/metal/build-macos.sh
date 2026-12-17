@@ -65,6 +65,8 @@ clang $T -O2 -fobjc-arc -Wall -c "$here/harness/mtlwin.m" -o "$OUT/obj/mtlwin.o"
 $LD -execute -o "$OUT/mtlwin" "$OUT/obj/mtlwin.o" -framework Foundation -framework AppKit -framework Metal -framework QuartzCore -framework IOSurface -framework CoreGraphics -lobjc -lSystem
 clang $T -O2 -fobjc-arc -Wall -c "$here/harness/mtldevs.m" -o "$OUT/obj/mtldevs.o"
 $LD -execute -o "$OUT/mtldevs" "$OUT/obj/mtldevs.o" -framework Foundation -framework Metal -lobjc -lSystem
+clang $T -O2 -fobjc-arc -Wall -c "$here/harness/sevtest.m" -o "$OUT/obj/sevtest.o"
+$LD -execute -o "$OUT/sevtest" "$OUT/obj/sevtest.o" -framework Foundation -framework Metal -framework QuartzCore -lobjc -lSystem
 clang $T -O2 -fobjc-arc -c "$here/fixtures/airgen.m" -o "$OUT/obj/airgen.o"
 $LD -execute -o "$OUT/airgen" "$OUT/obj/airgen.o" -framework Foundation -framework Metal -lobjc -lSystem
 if [ -n "${VULKAN_LOADER_DIR:-}" ]; then

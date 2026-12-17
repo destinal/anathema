@@ -492,7 +492,7 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 		anaLog("newSharedEventWithHandle: not a handle of this layer (%s)", object_getClassName(h));
 		return nil;
 	}
-	AnaSharedEvent *e = [[AnaSharedEvent alloc] initWithDevice:self sharedName:((AnaSharedEventHandle *)h).anaName];
+	AnaSharedEvent *e = [[AnaSharedEvent alloc] initWithDevice:self handle:(AnaSharedEventHandle *)h];
 	if (e) e.label = h.label;
 	return e;
 }
