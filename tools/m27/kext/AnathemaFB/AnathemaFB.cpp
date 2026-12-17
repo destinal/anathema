@@ -298,8 +298,17 @@ IODeviceMemory *AnathemaFB::getVRAMRange()
 	return vramRange(hw.surfMax);
 }
 
+// What CoreDisplay asks about the mode while it sets up the display pipe ("Invalid end point size", spec 14): only
+// with anametal (wsaaTaken), only the first few calls of each kind.
+#define MODE_QUERY_LOG(kind, fmt, ...)                                                             \
+	do {                                                                                           \
+		static int n_;                                                                             \
+		if (wsaaTaken && n_++ < 6) FB_LOG("output %u: %s: " fmt, hw.head, kind, ##__VA_ARGS__);    \
+	} while (0)
+
 IOReturn AnathemaFB::getDisplayModes(IODisplayModeID *ids)
 {
+	MODE_QUERY_LOG("getDisplayModes", "%u modes", hw.modeCount);
 	for (uint32_t i = 0; i < hw.modeCount; i++) ids[i] = (IODisplayModeID)(i + 1);
 	return kIOReturnSuccess;
 }
@@ -314,6 +323,8 @@ IOReturn AnathemaFB::getInformationForDisplayMode(IODisplayModeID id, IODisplayM
 	info->refreshRate = (IOFixed1616)(((uint64_t)m.refreshMilliHz() << 16) / 1000);
 	info->maxDepthIndex = 0;
 	info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (id == 1 ? kDisplayModeDefaultFlag : 0);
+	MODE_QUERY_LOG("getInformationForDisplayMode", "mode %d: %ux%u, refresh 0x%x, flags 0x%x", (int)id,
+	               info->nominalWidth, info->nominalHeight, (unsigned)info->refreshRate, (unsigned)info->flags);
 	return kIOReturnSuccess;
 }
 
@@ -335,6 +346,9 @@ IOReturn AnathemaFB::getPixelInformation(IODisplayModeID id, IOIndex depth, IOPi
 	strlcpy(info->pixelFormat, IO32BitDirectPixels, sizeof(info->pixelFormat));
 	info->activeWidth = m.srcW;
 	info->activeHeight = m.srcH;
+	MODE_QUERY_LOG("getPixelInformation", "mode %d: active %ux%u, %u bytes/row, %u bytes/plane, %u bpp, '%s'", (int)id,
+	               (unsigned)info->activeWidth, (unsigned)info->activeHeight, (unsigned)info->bytesPerRow,
+	               (unsigned)info->bytesPerPlane, (unsigned)info->bitsPerPixel, info->pixelFormat);
 	return kIOReturnSuccess;
 }
 
@@ -342,6 +356,8 @@ IOReturn AnathemaFB::getCurrentDisplayMode(IODisplayModeID *id, IOIndex *depth)
 {
 	if (id) *id = (IODisplayModeID)(hw.curMode + 1);
 	if (depth) *depth = 0;
+	MODE_QUERY_LOG("getCurrentDisplayMode", "mode %u (%ux%u), depth 0", hw.curMode + 1, hw.modes[hw.curMode].srcW,
+	               hw.modes[hw.curMode].srcH);
 	return kIOReturnSuccess;
 }
 
@@ -388,6 +404,12 @@ IOReturn AnathemaFB::getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInf
 		d.verticalScaled = m.srcH;
 		info->flags |= kIOScalingInfoValid;
 	}
+	MODE_QUERY_LOG("getTimingInfoForDisplayMode", "mode %d: flags 0x%x, timing id %u, %llu Hz clock, h %u+%u (sync %u/%u), "
+	               "v %u+%u (sync %u/%u), scaled %ux%u", (int)id, (unsigned)info->flags, (unsigned)info->appleTimingID,
+	               (unsigned long long)d.pixelClock, (unsigned)d.horizontalActive, (unsigned)d.horizontalBlanking,
+	               (unsigned)d.horizontalSyncOffset, (unsigned)d.horizontalSyncPulseWidth, (unsigned)d.verticalActive,
+	               (unsigned)d.verticalBlanking, (unsigned)d.verticalSyncOffset, (unsigned)d.verticalSyncPulseWidth,
+	               (unsigned)d.horizontalScaled, (unsigned)d.verticalScaled);
 	return kIOReturnSuccess;
 }
 
@@ -397,7 +419,13 @@ IOReturn AnathemaFB::getAttribute(IOSelect attribute, uintptr_t *value)
 		if (value) *value = hw.hwCursor;
 		return kIOReturnSuccess;
 	}
-	return IOFramebuffer::getAttribute(attribute, value);
+	IOReturn r = IOFramebuffer::getAttribute(attribute, value);
+	static int n;
+	if (wsaaTaken && n++ < 24)
+		FB_LOG("output %u: getAttribute('%c%c%c%c') -> 0x%x, value 0x%lx", hw.head, (char)(attribute >> 24),
+		       (char)(attribute >> 16), (char)(attribute >> 8), (char)attribute, r,
+		       (r == kIOReturnSuccess && value) ? (unsigned long)*value : 0ul);
+	return r;
 }
 
 void AnathemaFB::hardwareSleep()
@@ -477,8 +505,15 @@ IOReturn AnathemaFB::getAttributeForConnection(IOIndex index, IOSelect attribute
 		return kIOReturnSuccess;
 	case kConnectionSupportsHLDDCSense:
 		return hw.edidLen ? kIOReturnSuccess : kIOReturnUnsupported;
-	default:
-		return IOFramebuffer::getAttributeForConnection(index, attribute, value);
+	default: {
+		IOReturn r = IOFramebuffer::getAttributeForConnection(index, attribute, value);
+		static int n;
+		if (wsaaTaken && n++ < 24)
+			FB_LOG("output %u: getAttributeForConnection(%d, '%c%c%c%c') -> 0x%x, value 0x%lx", hw.head, (int)index,
+			       (char)(attribute >> 24), (char)(attribute >> 16), (char)(attribute >> 8), (char)attribute, r,
+			       (r == kIOReturnSuccess && value) ? (unsigned long)*value : 0ul);
+		return r;
+	}
 	}
 }
 

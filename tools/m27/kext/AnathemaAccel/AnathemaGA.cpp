@@ -284,16 +284,28 @@ ANA_STUB(ga_newGLContext, "newGLContext", 0)
 ANA_STUB(ga_newCLContext, "newCLContext", 0)
 ANA_STUB(ga_new2DContext, "new2DContext", 0)
 ANA_STUB(ga_newVideoContext, "newVideoContext", 0)
+// resource type for an IOSurface (slot 288): with display pipes on, always 0x80 "system memory only". The family's
+// own answer for WindowServer's surfaces is 0xC0, whose 0x40 bit asks for a video-memory copy (slot 333, we have no
+// VRAM) and fails the surface's first transaction with "no deviceCache" (gpu-cleanroom specs 12/13). With 0x80 the
+// resource's only memory is the surface's own pages. Pipes off: the family's answer, as before.
+typedef uintptr_t (*ga_rtype_fn)(void *, void *);
+static uintptr_t ga_resourceTypeForIOSurface(void *self, uintptr_t surface, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+{
+	if (!gPipes) return ((ga_rtype_fn)gaVT.family[2 + 288])(self, (void *)surface);
+	static int calls;
+	if (calls++ < 3) IOLog("anathema-ga: resourceTypeForIOSurface -> 0x80 (system memory only)\n");
+	return 0x80;
+}
 ANA_STUB(ga_newVidMemory, "newVidMemory", 0)
 
 void AnathemaGA::installVT()
 {
-	static const int slots[] = {239, 289, 329, 184, 271, 273, 307, 310, 312, 313, 314, 320, 324, 325, 326, 327, 328, 332, 333, 334, 337};
+	static const int slots[] = {239, 289, 329, 184, 271, 273, 307, 310, 312, 313, 314, 320, 324, 325, 326, 327, 328, 332, 333, 334, 337, 288};
 	static void *const fns[] = {(void *)ga_newUserClient, (void *)ga_createDisplayPipe, (void *)ga_newDisplayPipe, (void *)ga_start, (void *)ga_getStampMemory, (void *)ga_new<AnaEventMachine>,
 		(void *)ga_newTask, (void *)ga_populateAccelConfig, (void *)ga_configureDevice, (void *)ga_teardownDevice,
 		(void *)ga_newTask, (void *)ga_new<AnaDisplayMachine>, (void *)ga_newGLContext, (void *)ga_newCLContext,
 		(void *)ga_new<AnaSurface>, (void *)ga_new2DContext, (void *)ga_newVideoContext, (void *)ga_new<AnaSysMemory>,
-		(void *)ga_newVidMemory, (void *)ga_new<AnaResource>, (void *)ga_new<AnaMemoryMap>};
+		(void *)ga_newVidMemory, (void *)ga_new<AnaResource>, (void *)ga_new<AnaMemoryMap>, (void *)ga_resourceTypeForIOSurface};
 	anaInstallVT(this, gaVT, slots, fns, sizeof(slots) / sizeof(slots[0]));
 }
 ANA_DEFINE_CLASS(AnathemaGA, IOGraphicsAccelerator2)
@@ -399,6 +411,8 @@ static uintptr_t rs_levelOffset(void *, uintptr_t level, uintptr_t face, uintptr
 }
 static uintptr_t rs_cacheBytes(void *, uintptr_t a, uintptr_t b, uintptr_t, uintptr_t, uintptr_t)
 {
+	static int calls;
+	if (calls++ < 3) IOLog("anathema-ga: rs.slot62(%lx, %lx)\n", a, b);
 	if (a)
 		*(uint64_t *)a = 0;
 	if (b)
