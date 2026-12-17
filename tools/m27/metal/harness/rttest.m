@@ -261,8 +261,18 @@ static int childMain(int argc, char **argv)
 		[later waitUntilCompleted];
 		printf("child: watchdog after %.0f ms: status %ld code %ld handler %d; later: status %ld\n", ms, (long)cb.status,
 		       (long)cb.error.code, handler, (long)later.status);
+		// a timeout ends that command buffer only: work after the slow one gets through, and its results are right
+		id<MTLBuffer> out = buf(4096);
+		id<MTLCommandBuffer> work = [queue commandBuffer];
+		id<MTLBlitCommandEncoder> be = [work blitCommandEncoder];
+		[be fillBuffer:out range:NSMakeRange(0, 4096) value:0x5a];
+		[be endEncoding];
+		[work commit];
+		[work waitUntilCompleted];
+		const uint8_t *o = out.contents;
+		printf("child: work after it: status %ld, byte %02x\n", (long)work.status, o[4095]);
 		return cb.status == MTLCommandBufferStatusError && cb.error.code == MTLCommandBufferErrorTimeout && handler &&
-		               later.status == MTLCommandBufferStatusError ? 0 : 1;
+		               work.status == MTLCommandBufferStatusCompleted && o[0] == 0x5a && o[4095] == 0x5a ? 0 : 1;
 	}
 	if ([mode isEqualToString:@"--child43"]) { // ~2 s of GPU work in flight, then exit at once
 		uint32_t iters = (uint32_t)strtoul(argv[2], NULL, 10);

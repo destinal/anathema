@@ -88,6 +88,8 @@ public:
 	VkDescriptorSet descSet = VK_NULL_HANDLE;
 	uint32_t takeSlot(int kind); // kind 0 sampled, 1 storage, 2 sampler, 3/4 texel buffers; UINT32_MAX when full
 	void giveSlot(int kind, uint32_t slot);
+	// sampler groups kept for constexpr samplers, placed by their contents (render.mm): the first ones after group 0
+	uint32_t fixedSamplerGroups = 0;
 	void writeSlot(int kind, uint32_t slot, VkImageView view, VkSampler sampler, VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL);
 	VkPipelineCache pipelineCache = VK_NULL_HANDLE;
 	// Pipelines are compiled on threads of their own, the caller waits. On Venus a thread that also records or submits
@@ -134,6 +136,13 @@ public:
 	uint64_t submit(VkCommandBuffer cb); // 0 on failure (device lost)
 	bool wait(uint64_t value, uint64_t timeoutNs = UINT64_MAX);
 	uint64_t completed();
+	// waits for a submission: Done; Lost (the driver said so); Stuck: the whole timeline made no progress for limitNs.
+	// Work still moving, even other queues' ahead of it, is never Stuck.
+	enum class Waited { Done, Lost, Stuck };
+	Waited waitProgress(uint64_t value, uint64_t limitNs);
+	// debug: hold the timeline up for a while before the next submission (a submission that waits for a CPU signal
+	// `seconds` later), as a very slow command buffer would, without occupying the GPU
+	void testStall(double seconds);
 	std::mutex submitLock;
 	std::atomic<bool> lost{false};
 	uint64_t watchdogNs = 0; // a command buffer segment not done by then ends with Timeout (R4.14.3)

@@ -32,6 +32,10 @@ static VkSamplerAddressMode addressMode(MTLSamplerAddressMode m, bool &border)
 }
 - (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLSamplerDescriptor *)desc
 {
+	return [self initWithDevice:d descriptor:desc slot:UINT32_MAX];
+}
+- (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLSamplerDescriptor *)desc slot:(uint32_t)fixed // UINT32_MAX: any
+{
 	if (!(self = [super initWithDevice:d]))
 		return nil;
 	AnaVk *vk = d.vk;
@@ -91,7 +95,7 @@ static VkSamplerAddressMode addressMode(MTLSamplerAddressMode m, bool &border)
 		if (!v[i])
 			return nil;
 	}
-	_slot = vk->takeSlot(2);
+	_slot = fixed != UINT32_MAX ? fixed : vk->takeSlot(2);
 	if (_slot == UINT32_MAX) {
 		anaLog("out of sampler descriptors");
 		return nil;
@@ -131,8 +135,33 @@ static VkSamplerAddressMode addressMode(MTLSamplerAddressMode m, bool &border)
 // the constexpr samplers of a translated function, as sampler states (the pipeline keeps them) and their slots
 NSArray *anaConstSamplers(AnaDevice *d, const air2spv::KernelInfo &info, std::vector<uint32_t> &slots)
 {
+	// A constexpr sampler's slot is a specialization constant, so it is part of the compiled pipeline's key: it must be
+	// the same in every run or the pipeline cache misses (CoreAnimation's generic shader: 15 s again at every boot).
+	// So the slot comes from the sampler's contents, and one state per contents lives as long as the process.
+	struct Known { std::string key; AnaSamplerState *state; };
+	static std::mutex m;
+	static std::map<uint32_t, Known> known; // by group
 	NSMutableArray *a = [NSMutableArray array];
 	for (const air2spv::ConstSampler &c : info.constSamplers) {
+		char key[256];
+		snprintf(key, sizeof key, "%u %u %u %u %u %u %u %u %a %a %a %u %u", c.sAddress, c.tAddress, c.rAddress, c.minFilter, c.magFilter,
+		         c.mipFilter, c.compare, c.maxAnisotropy, c.lodMin, c.lodMax, c.lodBias, c.borderColor, c.reduction);
+		uint32_t groups = d.vk->fixedSamplerGroups, hash = 2166136261u, slot = UINT32_MAX, group = 0;
+		for (const char *p = key; *p; p++) hash = (hash ^ (uint8_t)*p) * 16777619u;
+		std::lock_guard<std::mutex> g(m);
+		AnaSamplerState *have = nil;
+		for (uint32_t i = 0; i < groups && !have && !group; i++) {
+			uint32_t at = 1 + (hash + i) % groups;
+			auto it = known.find(at);
+			if (it == known.end()) group = at;
+			else if (it->second.key == key) have = it->second.state;
+		}
+		if (have) {
+			[a addObject:have];
+			slots.push_back(have.slot);
+			continue;
+		}
+		if (group) slot = group * ANA_SAMPLER_VARIANTS; // none left: an ordinary slot
 		MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
 		sd.sAddressMode = (MTLSamplerAddressMode)c.sAddress;
 		sd.tAddressMode = (MTLSamplerAddressMode)c.tAddress;
@@ -146,7 +175,8 @@ NSArray *anaConstSamplers(AnaDevice *d, const air2spv::KernelInfo &info, std::ve
 		sd.lodMinClamp = c.lodMin;
 		sd.lodMaxClamp = c.lodMax >= 65504.0f ? FLT_MAX : c.lodMax;
 		sd.borderColor = (MTLSamplerBorderColor)c.borderColor;
-		AnaSamplerState *s = [[AnaSamplerState alloc] initWithDevice:d descriptor:sd];
+		AnaSamplerState *s = [[AnaSamplerState alloc] initWithDevice:d descriptor:sd slot:slot];
+		if (s && group) known[group] = {key, s};
 		if (!s)
 			return nil;
 		[a addObject:s];

@@ -9,6 +9,7 @@
 // host waits for events) and a serial completion queue (completion in commit order, R4.6.22); scheduled handlers
 // run on a queue of their own so they can call back into Metal (R4.6.23).
 #import "runtime.h"
+#include <thread>
 #include <mach/mach_time.h>
 #include <condition_variable>
 #include <map>
@@ -959,6 +960,25 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		anaLog("test hook: command buffer '%s' reports the device lost", loseLabel);
 		_vk->lost = true;
 	}
+	// the same for a slow GPU: a command buffer label in ANATHEMA_METAL_TEST_STALL=<label>:<seconds>; or in any process, WindowServer too, the
+	// plist's TestStallAfter = <n> (the n-th command buffer that writes a surface) and TestStallSeconds
+	static const std::pair<std::string, double> stallLabel = [] {
+		std::string e = getenv("ANATHEMA_METAL_TEST_STALL") ?: "";
+		size_t c = e.rfind(':');
+		return c == std::string::npos ? std::make_pair(std::string(), 0.0) : std::make_pair(e.substr(0, c), atof(e.c_str() + c + 1));
+	}();
+	static const std::pair<long, double> stallPlist = [] {
+		NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
+		id p = pl[@"TestStallProcess"], a = pl[@"TestStallAfter"], s = pl[@"TestStallSeconds"];
+		bool mine = [p isKindOfClass:[NSString class]] && !strcmp([p UTF8String], getprogname());
+		return mine && [a isKindOfClass:[NSNumber class]] && [s isKindOfClass:[NSNumber class]] ? std::make_pair([a longValue], [s doubleValue])
+		                                                                                           : std::make_pair(0L, 0.0);
+	}();
+	static std::atomic<long> surfaceWriters{0};
+	if (stallLabel.second > 0 && self.label && stallLabel.first == self.label.UTF8String)
+		_vk->testStall(stallLabel.second);
+	else if (stallPlist.first && _writtenSurfaces.count && ++surfaceWriters == stallPlist.first)
+		_vk->testStall(stallPlist.second);
 	for (auto &s : _segs) {
 		for (auto &w : s.waitsBefore)
 			[w.first waitFor:w.second timeoutMS:UINT64_MAX]; // host-side wait (R4.10.21)
@@ -1011,16 +1031,21 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 - (void)complete:(bool)failed
 {
 	bool timedOut = false;
+	// The watchdog (R4.14.3) ends this command buffer alone: the GPU may only be slow, and what comes after it works
+	// again once it is through (before, one 10 s stall in WindowServer cost the display for good). A frame for an
+	// IOSurface gets longer: until it is there the client keeps showing the last one, which beats an empty one.
+	uint64_t limit = _vk->watchdogNs;
+	if (_deferScheduled && limit < UINT64_MAX / 6)
+		limit *= 6;
 	for (auto &s : _segs) {
 		if (failed || !s.value)
 			break;
-		if (!_vk->wait(s.value, _vk->watchdogNs)) {
-			if (!_vk->lost) {
-				// GPU work we cannot cancel: the device is treated as lost from here (R4.14.2/3)
-				anaLog("watchdog: a command buffer took longer than %llu ms; the device is now unusable",
-				       (unsigned long long)(_vk->watchdogNs / 1000000));
+		AnaVk::Waited w = _vk->waitProgress(s.value, limit);
+		if (w != AnaVk::Waited::Done) {
+			if (w == AnaVk::Waited::Stuck) {
+				anaLog("watchdog: no GPU progress for %llu ms: this command buffer ends with a timeout, its memory is kept until the GPU is done",
+				       (unsigned long long)(limit / 1000000));
 				timedOut = true;
-				_vk->lost = true;
 			}
 			failed = true;
 			break;
@@ -1029,6 +1054,14 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 			[sig.first raiseTo:sig.second];
 	}
 	_gEnd = hostTime();
+	{ // the slowest command buffer of the process so far, with where its time went
+		static std::atomic<uint32_t> slowest{100};
+		uint32_t ms = (uint32_t)((_gEnd - _kEnd) * 1000), was = slowest;
+		while (ms > was && !slowest.compare_exchange_weak(was, ms)) {}
+		if (ms > was)
+			anaLog("slowest command buffer so far: %u ms from commit to done (encoding %.0f ms, until submitted %.0f ms, then %.0f ms%s)", ms,
+			       (_kEnd - _kStart) * 1000, (_gStart - _kEnd) * 1000, (_gEnd - _gStart) * 1000, _vk->compiling ? ", compiles running" : "");
+	}
 	if (failed || _vk->lost) {
 		_error = timedOut ? anaError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorTimeout, @"the command buffer did not complete in time")
 		                  : anaError(MTLCommandBufferErrorDomain, MTLCommandBufferErrorInternal, @"the Vulkan device was lost or the submission failed");
@@ -1062,8 +1095,19 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	dispatch_async(_queue.handlerQ, ^{
 		for (MTLCommandBufferHandler h in done)
 			h(self);
-		self->_keep.clear();
-		[self->_objects removeAllObjects]; // retained objects live until completion, handlers included (R4.6.3)
+		if (timedOut) { // the GPU still uses all of it: let go (and recycle the pool, in dealloc) when it is through
+			uint64_t last = 0;
+			for (auto &s : self->_segs) last = std::max(last, s.value);
+			std::thread([self, last] {
+				while (self->_vk->waitProgress(last, 60ull * 1000000000) == AnaVk::Waited::Stuck) {}
+				anaLog("watchdog: the timed-out command buffer's work is over (%s)", self->_vk->lost ? "device lost" : "it finished late");
+				self->_keep.clear();
+				[self->_objects removeAllObjects];
+			}).detach();
+		} else {
+			self->_keep.clear();
+			[self->_objects removeAllObjects]; // retained objects live until completion, handlers included (R4.6.3)
+		}
 		dispatch_group_leave(self->_completedDone);
 		self->_slotHeld = NO;
 		[self->_queue releaseSlot];

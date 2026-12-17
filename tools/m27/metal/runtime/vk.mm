@@ -2,6 +2,7 @@
 #include "vk.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <chrono>
+#include <CommonCrypto/CommonDigest.h>
 #include <condition_variable>
 #include <deque>
 #include <errno.h>
@@ -460,7 +461,8 @@ bool AnaVk::init(std::string &why)
 				si.compareOp = VK_COMPARE_OP_NEVER;
 				writeSlot(2, v, VK_NULL_HANDLE, si.compareEnable ? sampler(si) : ds);
 			}
-			slotNext[2] = ANA_SAMPLER_VARIANTS;
+			fixedSamplerGroups = std::min<uint32_t>(512, maxSamplers / ANA_SAMPLER_VARIANTS / 4);
+			slotNext[2] = ANA_SAMPLER_VARIANTS * (1 + fixedSamplerGroups);
 		}
 	}
 	if (!setLayout)
@@ -508,6 +510,16 @@ bool AnaVk::init(std::string &why)
 
 // ---- pipeline compilation ----
 
+// The cache file: <the user's cache folder, confstr(_CS_DARWIN_USER_CACHE_DIR)>/net.summyt.anathema.metal/
+// <process>-<pipelineCacheUUID>.vkcache, mode 0600 in a folder of mode 0700. Only that user (and root) can write it, and
+// only the process's own name is read: WindowServer's is _windowserver's. Missing, foreign or damaged = an empty cache.
+struct AnaCacheHeader {
+	char magic[8];
+	uint64_t size;
+	unsigned char sha256[CC_SHA256_DIGEST_LENGTH];
+};
+static const char kCacheMagic[8] = {'a', 'n', 'a', 'v', 'k', 'p', 'c', '1'};
+
 static std::string pipelineCachePath(AnaVk *vk)
 {
 	char dir[1024];
@@ -537,6 +549,23 @@ void AnaVk::loadPipelineCache()
 		if (read(fd, data.data(), data.size()) != (ssize_t)data.size()) data.clear();
 	}
 	if (fd >= 0) close(fd);
+	// the driver only checks its own header: a damaged or cut-off file must not get that far
+	if (!data.empty()) {
+		AnaCacheHeader h;
+		memcpy(&h, data.data(), std::min(sizeof h, data.size()));
+		unsigned char d[CC_SHA256_DIGEST_LENGTH];
+		bool ok = data.size() > sizeof h && !memcmp(h.magic, kCacheMagic, sizeof h.magic) && h.size == data.size() - sizeof h;
+		if (ok) {
+			CC_SHA256(data.data() + sizeof h, (CC_LONG)h.size, d);
+			ok = !memcmp(d, h.sha256, sizeof d);
+		}
+		if (ok)
+			data.erase(data.begin(), data.begin() + sizeof h);
+		else {
+			anaLog("pipeline cache ignored: not ours, cut off or damaged (%s)", path.c_str());
+			data.clear();
+		}
+	}
 	VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
 	ci.initialDataSize = data.size();
 	ci.pInitialData = data.empty() ? nullptr : data.data();
@@ -559,13 +588,19 @@ void AnaVk::savePipelineCache()
 	std::vector<char> data(n);
 	if (vkGetPipelineCacheData(dev, pipelineCache, &n, data.data()) != VK_SUCCESS)
 		return;
+	static std::mutex one; // compiler threads may finish together
+	std::lock_guard<std::mutex> g(one);
 	std::string tmp = path + "." + std::to_string(getpid());
 	int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (fd < 0) {
 		anaLog("pipeline cache not saved: %s: %s", tmp.c_str(), strerror(errno));
 		return;
 	}
-	bool ok = write(fd, data.data(), n) == (ssize_t)n;
+	AnaCacheHeader h;
+	memcpy(h.magic, kCacheMagic, sizeof h.magic);
+	h.size = n;
+	CC_SHA256(data.data(), (CC_LONG)n, h.sha256);
+	bool ok = write(fd, &h, sizeof h) == (ssize_t)sizeof h && write(fd, data.data(), n) == (ssize_t)n;
 	close(fd);
 	if (!ok || rename(tmp.c_str(), path.c_str()))
 		unlink(tmp.c_str());
@@ -615,13 +650,16 @@ VkResult AnaVk::compile(const std::function<VkResult()> &create, const char *nam
 			std::unique_lock<std::mutex> l(c->m);
 			for (;;) {
 				c->idle++;
-				bool got = c->work.wait_for(l, std::chrono::seconds(3), [] { return !c->q.empty(); });
+				bool got = c->work.wait_for(l, std::chrono::seconds(1), [] { return !c->q.empty(); });
 				c->idle--;
 				if (got) {
 					auto job = std::move(c->q.front());
 					c->q.pop_front();
 					l.unlock();
+					uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 					job();
+					if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 > 1000000000ull)
+						savePipelineCache(); // worth keeping even if the process ends right after
 					l.lock();
 				} else if (c->dirty) { // quiet for a while: keep what was compiled for the next run
 					c->dirty = false;
@@ -911,6 +949,59 @@ bool AnaVk::wait(uint64_t value, uint64_t timeoutNs)
 	if (r == VK_ERROR_DEVICE_LOST)
 		lost = true;
 	return r == VK_SUCCESS;
+}
+
+AnaVk::Waited AnaVk::waitProgress(uint64_t value, uint64_t limitNs)
+{
+	uint64_t seen = completed(), since = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	for (;;) {
+		if (wait(value, std::min<uint64_t>(limitNs, 1000000000ull)))
+			return Waited::Done;
+		if (lost)
+			return Waited::Lost;
+		uint64_t c = completed(), now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		if (c != seen) {
+			seen = c;
+			since = now;
+		} else {
+			// not yet its turn (an earlier submission is still running): it is not the slow one, so it gets longer
+			uint64_t lim = c + 1 >= value || limitNs > UINT64_MAX / 6 ? limitNs : limitNs * 6;
+			if (now - since >= lim)
+				return Waited::Stuck;
+		}
+	}
+}
+
+void AnaVk::testStall(double seconds)
+{
+	VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+	st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+	VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &st};
+	VkSemaphore sem = VK_NULL_HANDLE; // not destroyed: a test
+	if (vkCreateSemaphore(dev, &sci, nullptr, &sem) != VK_SUCCESS)
+		return;
+	uint64_t one = 1;
+	VkTimelineSemaphoreSubmitInfo ts{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+	ts.waitSemaphoreValueCount = 1;
+	ts.pWaitSemaphoreValues = &one;
+	VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+	VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, &ts};
+	si.waitSemaphoreCount = 1;
+	si.pWaitSemaphores = &sem;
+	si.pWaitDstStageMask = &stage;
+	{
+		std::lock_guard<std::mutex> g(submitLock);
+		vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+	}
+	anaLog("test hook: the GPU queue is held up for %.1f s", seconds);
+	std::thread([this, sem, seconds] {
+		usleep((useconds_t)(seconds * 1e6));
+		VkSemaphoreSignalInfo sg{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+		sg.semaphore = sem;
+		sg.value = 1;
+		vkSignalSemaphore(dev, &sg);
+		anaLog("test hook: the GPU queue goes on");
+	}).detach();
 }
 
 uint64_t AnaVk::completed()
