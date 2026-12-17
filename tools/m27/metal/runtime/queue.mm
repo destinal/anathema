@@ -1114,8 +1114,13 @@ bool anaDumpWanted(AnaTexture *t)
 		if (const char *e = getenv("ANATHEMA_METAL_DUMP")) v = @(e);
 		return [v isKindOfClass:[NSArray class]] ? (NSArray *)v : [v isKindOfClass:[NSString class]] ? @[v] : @[];
 	}();
+	static NSArray *skip = [] { // DumpSkip: sizes left out of "all" (the menu bar's strips)
+		NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
+		return [pl[@"DumpSkip"] isKindOfClass:[NSArray class]] ? (NSArray *)pl[@"DumpSkip"] : @[];
+	}();
 	if (!t || !want.count) return false;
-	if ([want containsObject:@"all"]) return true;
+	if ([want containsObject:@"all"])
+		return ![skip containsObject:[NSString stringWithFormat:@"%lux%lu", (unsigned long)t.width, (unsigned long)t.height]];
 	return [want containsObject:[NSString stringWithFormat:@"%lux%lu", (unsigned long)t.width, (unsigned long)t.height]];
 }
 

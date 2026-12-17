@@ -674,6 +674,19 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 		IOSurfaceUnlock(keep->surface, 0, nullptr);
 		uint64_t t3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		keep->lastSeed = IOSurfaceGetSeed(keep->surface); // our own write: no upload next time
+		if (keep->scanout.buf && base) { // display surfaces: is there a picture in the pages we just wrote? (vs the pipe's view)
+			static std::atomic<int> k{0};
+			if ((++k & 15) == 1) {
+				int lit = 0;
+				for (int i = 0; i < 64; i++) {
+					uint32_t x = (uint32_t)((i % 8) * w / 8 + w / 16), y = (uint32_t)((i / 8) * h / 8 + h / 16);
+					const uint8_t *px = base + y * pitch + x * 4;
+					lit += (px[0] | px[1] | px[2]) != 0;
+				}
+				anaLog("write-back of display surface %u: %s (%d of 64 samples not black)", IOSurfaceGetID(keep->surface),
+				       lit ? "picture" : "black", lit);
+			}
+		}
 		static std::atomic<int> n{0};
 		if ((++n & 63) == 1)
 			anaLog("IOSurface write-back %ux%u: lock %.2f ms, copy %.2f ms, unlock %.2f ms", w, h, (t1 - t0) / 1e6, (t2 - t1) / 1e6, (t3 - t2) / 1e6);
