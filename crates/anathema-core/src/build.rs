@@ -289,6 +289,8 @@ pub fn run(a: &Args) -> Result<()> {
     // the entitlements; before, every weakened build lost them)
     const AOT_REV: u32 = 2;
     let aot_params = format!("r{AOT_REV} {aot_mode} {} {} {} {:?}", fingerprint(&ctx.assets.join(executable("m27aot"))), fingerprint(&ctx.assets.join("rt")), fingerprint(&companion), aot_from);
+    let fma = if root::x86_fma() { " x86-fma" } else { "" };
+    let aot_params = format!("{aot_params}{fma}");
     steps.run("aot", "Recompiling Apple's arm64 programs for this PC", &aot_params, || root::aot(&ctx, &aot_mode, aot_from.as_deref(), &aot_dir))?;
 
     let tree = ctx.out.join("tree");
@@ -399,6 +401,7 @@ pub fn run(a: &Args) -> Result<()> {
     // the volume uuid is part of the boot arguments, so a new apfs volume needs a new esp
     let vol_uuid_now = std::fs::read_to_string(&uuid_file).unwrap_or_default();
     let esp_params = format!("{} {} {} {}", fingerprint(&ctx.assets.join("BOOTX64.EFI")), fingerprint(&ctx.assets.join("anfb")), fingerprint(&ctx.assets.join("AnathemaFB.kext")), vol_uuid_now.trim());
+    let esp_params = format!("{esp_params}{fma}");
     steps.run("esp", "Laying out the boot partition", &esp_params, || {
         let _ = std::fs::remove_dir_all(&esp);
         let uuid = std::fs::read_to_string(&uuid_file)?;
