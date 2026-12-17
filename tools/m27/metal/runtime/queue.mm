@@ -630,11 +630,8 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	[_onComplete addObject:block];
 }
 
-- (void)useTexture:(AnaTexture *)t
+- (VkCommandBuffer)prologueCb
 {
-	if (!t.hasSurface)
-		return;
-	[self keepObject:t];
 	if (!_prologue) {
 		VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
 		ai.commandPool = _pool;
@@ -645,6 +642,15 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		_vk->vkBeginCommandBuffer(_prologue, &bi);
 		fullBarrier(_vk, _prologue);
 	}
+	return _prologue;
+}
+
+- (void)useTexture:(AnaTexture *)t
+{
+	if (!t.hasSurface)
+		return;
+	[self keepObject:t];
+	[self prologueCb];
 	__unsafe_unretained AnaCommandBuffer *me = self;
 	[t uploadSurfaceIn:_prologue staging:^uint8_t *(size_t n, VkBuffer *vb, uint64_t *off) {
 		uint64_t a = [me upload:nullptr length:n buffer:vb offset:off];
@@ -693,6 +699,8 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 
 - (void)keepBuffer:(AnaBuffer *)b
 {
+	if ([b takeNeedsZero]) // a new Private buffer: zero before any segment of this command buffer (R4.3.6)
+		_vk->vkCmdFillBuffer([self prologueCb], b.mem->a.buf, 0, VK_WHOLE_SIZE, 0);
 	_keep.push_back(b.mem); // the Vulkan memory lives until completion, even unretained (R4.6.2)
 	if (b.clientBytes)
 		[_noCopy addObject:b];

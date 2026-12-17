@@ -39,6 +39,9 @@ using AnaMemRef = std::shared_ptr<AnaMem>;
 @end
 
 @interface AnaBuffer : AnaObject <MTLBuffer>
+// a new Private buffer is zeroed by the first command buffer that uses it (in its prologue), not with a wait at
+// creation; YES once, to the caller that must record the fill
+- (BOOL)takeNeedsZero;
 @property(nonatomic, readonly) AnaMemRef mem;
 @property(nonatomic, readonly) NSUInteger length;
 @property(nonatomic, readonly) MTLResourceOptions resourceOptions;
@@ -74,16 +77,18 @@ void anaForwardZero(id self, NSInvocation *inv);
 + (void)submitted:(uint64_t)ticket;
 @end
 
+@class AnaSharedEventHandle;
 @interface AnaSharedEvent : AnaObject <MTLSharedEvent>
 - (void)raiseTo:(uint64_t)value; // a GPU or CPU signal: the value never decreases (R4.10.22)
 - (BOOL)waitFor:(uint64_t)value timeoutMS:(uint64_t)ms;
 // an event of another process, from its handle's shared-memory name (R4.10.25); nil if it cannot be opened
-- (instancetype)initWithDevice:(AnaDevice *)d sharedName:(NSString *)name;
+- (instancetype)initWithDevice:(AnaDevice *)d handle:(AnaSharedEventHandle *)h;
 @end
 
 // MTLSharedEventHandle of our events: carries the name of the shared memory that holds the value
 @interface AnaSharedEventHandle : MTLSharedEventHandle
-@property(nonatomic, copy) NSString *anaName, *anaLabel;
+@property(nonatomic, copy) NSString *anaName, *anaLabel; // anaName: the shm page (fallback); else the kernel token
+@property(nonatomic) uint64_t anaTokenLo, anaTokenHi;
 @end
 
 NSError *anaError(NSString *domain, NSInteger code, NSString *fmt, ...) NS_FORMAT_FUNCTION(3, 4);

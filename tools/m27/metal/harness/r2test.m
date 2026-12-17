@@ -1138,8 +1138,32 @@ static void allocPerfCases(int n)
 	[cb waitUntilCompleted];
 	const uint8_t *pa = a.contents, *pb = b.contents;
 	BOOL apart = pa[0] == 0x77 && pa[255] == 0x77 && pb[0] == 0x11 && pb[255] == 0x11;
-	result("allocperf", ok && apart, @"zeroed and written %d, neighbours apart %d (gpu addresses %llx %llx)", ok, apart,
-	       (unsigned long long)a.gpuAddress, (unsigned long long)b.gpuAddress);
+	// Private buffers are zeroed on the queue without a wait: a new one in the range of a dirty released one, and
+	// one released before its zeroing ran, must both be harmless
+	BOOL pzero = YES;
+	id<MTLBuffer> out = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+	for (int round = 0; round < 8 && pzero; round++) {
+		id<MTLBuffer> dirty = [dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+		id<MTLCommandBuffer> c1 = [queue commandBuffer];
+		id<MTLBlitCommandEncoder> e1 = [c1 blitCommandEncoder];
+		[e1 fillBuffer:dirty range:NSMakeRange(0, 4096) value:0xa5];
+		[e1 endEncoding];
+		[c1 commit];
+		[c1 waitUntilCompleted];
+		dirty = nil;
+		for (int k = 0; k < 4; k++) (void)[dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate]; // made and dropped at once
+		id<MTLBuffer> fresh = [dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+		id<MTLCommandBuffer> c2 = [queue commandBuffer];
+		id<MTLBlitCommandEncoder> e2 = [c2 blitCommandEncoder];
+		[e2 copyFromBuffer:fresh sourceOffset:0 toBuffer:out destinationOffset:0 size:4096];
+		[e2 endEncoding];
+		[c2 commit];
+		[c2 waitUntilCompleted];
+		const uint8_t *po = out.contents;
+		for (int k = 0; k < 4096; k++) pzero = pzero && po[k] == 0;
+	}
+	result("allocperf", ok && apart && pzero, @"zeroed and written %d, neighbours apart %d, private zero after reuse %d (gpu addresses %llx %llx)",
+	       ok, apart, pzero, (unsigned long long)a.gpuAddress, (unsigned long long)b.gpuAddress);
 }
 
 // queuespi: the command-queue SPI CoreDisplay and WindowServer call on a new queue (gpu-cleanroom spec 03 step 1);

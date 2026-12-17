@@ -2,6 +2,7 @@
 // buffer.mm: MTLBuffer on a Vulkan buffer with a device address (spec 04 §4.3).
 #import "runtime.h"
 #import "texture.h"
+#include <atomic>
 
 @implementation AnaBuffer {
 	AnaMemRef _mem;
@@ -10,6 +11,7 @@
 	MTLPurgeableState _purgeable;
 	void *_client;
 	void (^_dealloc)(void *, NSUInteger);
+	std::atomic<bool> _needsZero;
 }
 
 - (instancetype)initWithDevice:(AnaDevice *)d length:(NSUInteger)len options:(MTLResourceOptions)opt bytes:(const void *)bytes
@@ -50,7 +52,9 @@
 	} else {
 		VkBuffer vb = a.buf;
 		AnaVk *vk = d.vk;
-		vk->immediate([&](VkCommandBuffer cb) { vk->vkCmdFillBuffer(cb, vb, 0, VK_WHOLE_SIZE, 0); });
+		// zeroed by the first command buffer that uses it (R4.3.6; a fill and a wait here cost a host round trip per
+		// buffer on Venus); with initial bytes the copy below covers it all
+		_needsZero = !bytes;
 		if (bytes) { // Private with initial bytes: no CPU pointer, so through a staging buffer
 			AnaAlloc st;
 			if (vk->alloc(len, true, st)) {
@@ -76,7 +80,20 @@
 - (void *)clientBytes { return _client; }
 - (NSUInteger)length { return _length; }
 - (void *)contents { return _client ? _client : _mem->a.map; }
-- (uint64_t)gpuAddress { return _mem->a.addr; }
+- (BOOL)takeNeedsZero { return _needsZero.exchange(false); }
+// uses the encoders do not see (argument buffers, textures over the buffer): zeroed now
+- (void)zeroNow
+{
+	if (![self takeNeedsZero]) return;
+	AnaVk *vk = self.anaDevice.vk;
+	VkBuffer vb = _mem->a.buf;
+	vk->immediate([&](VkCommandBuffer cb) { vk->vkCmdFillBuffer(cb, vb, 0, VK_WHOLE_SIZE, 0); });
+}
+- (uint64_t)gpuAddress
+{
+	if (_needsZero) [self zeroNow];
+	return _mem->a.addr;
+}
 - (MTLResourceOptions)resourceOptions { return _options; }
 - (MTLStorageMode)storageMode { return (MTLStorageMode)((_options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift); }
 - (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)(_options & MTLResourceCPUCacheModeMask); }
@@ -101,6 +118,7 @@
 - (void)removeAllDebugMarkers {}
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)o bytesPerRow:(NSUInteger)b
 {
+	[self zeroNow];
 	if (d.textureType == MTLTextureTypeTextureBuffer)
 		return [[AnaBufferTexture alloc] initWithDevice:self.anaDevice buffer:self offset:o bytesPerRow:b descriptor:d];
 	const AnaFormat *f = anaFormat(d.pixelFormat);
