@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // r2test: T2 rendering cases through the public Metal API (spec 06: tier gates T2-G1/G2, shader cases 03-T2-xx),
 // each compared with a CPU reference. One PASS/FAIL line per case.
-//   r2test [-n FRAMES] [CASE...]      cases: tri, g1, stagein, tex (T2-G3 textures and samplers), t2 (03-T2-xx), surfperf, perf
+//   r2test [-n FRAMES] [CASE...]      cases: tri, g1, stagein, tex (T2-G3 textures and samplers), t2 (03-T2-xx), surfperf, perf,
+//                                     cdlib (CoreDisplay's own metallib, what its MetalDevice builds: gpu-cleanroom spec 01/03)
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurface.h>
@@ -1090,6 +1091,128 @@ static void textureCases(void)
 	}
 }
 
+// cdlib: CoreDisplay's MetalDevice loads its framework's default.metallib and specialises ViewportToNDC, TextureCopy and
+// ColorFill with function constants, then builds pipelines for BGR10A2Unorm (format 94) first (gpu-cleanroom spec 01 §2,
+// 03 step 1). Black box through the public API only: names, constants and arguments come from Metal's own reflection;
+// every constant combination is specialised, and one draw per pipeline runs into an IOSurface with dummy arguments
+// (the result's colours are not known, only that the command buffer completes without an error).
+static id cdConst(MTLDataType t, int v, void *buf)
+{
+	switch (t) {
+	case MTLDataTypeBool: *(uint8_t *)buf = v != 0; break;
+	case MTLDataTypeFloat: *(float *)buf = v; break;
+	case MTLDataTypeHalf: *(uint16_t *)buf = v ? 0x3c00 : 0; break;
+	default: memset(buf, 0, 16); *(int32_t *)buf = v; break;
+	}
+	return nil;
+}
+
+static void cdlibCases(void)
+{
+	NSString *path = @"/System/Library/Frameworks/CoreDisplay.framework/Versions/A/Resources/default.metallib";
+	NSError *e = nil;
+	id<MTLLibrary> l = [dev newLibraryWithURL:[NSURL fileURLWithPath:path] error:&e];
+	result("cdlib-load", l != nil, @"%lu functions%s%s", (unsigned long)l.functionNames.count, e ? ": " : "", e ? e.localizedDescription.UTF8String : "");
+	if (!l) return;
+	// every specialisation is kept: our layer translates when a pipeline is made, so each one gets a pipeline and a draw
+	NSMutableDictionary<NSString *, NSMutableArray<id<MTLFunction>> *> *vs = [NSMutableDictionary dictionary], *fs = [NSMutableDictionary dictionary];
+	for (NSString *n in [l.functionNames sortedArrayUsingSelector:@selector(compare:)]) {
+		id<MTLFunction> f = [l newFunctionWithName:n];
+		NSDictionary<NSString *, MTLFunctionConstant *> *cs = f.functionConstantsDictionary;
+		NSMutableString *desc = [NSMutableString string];
+		NSArray<MTLFunctionConstant *> *list = [cs.allValues sortedArrayUsingComparator:^(MTLFunctionConstant *a, MTLFunctionConstant *b) {
+			return [@(a.index) compare:@(b.index)];
+		}];
+		for (MTLFunctionConstant *c in list) [desc appendFormat:@" %@[%lu] type %lu%s", c.name, (unsigned long)c.index, (unsigned long)c.type, c.required ? " required" : ""];
+		printf("cdlib %s: type %lu, %lu constants%s\n", n.UTF8String, (unsigned long)f.functionType, (unsigned long)list.count, desc.UTF8String);
+		// integer constants may be bit masks: per constant 0, each of the low 8 bits alone, 0xff and all ones (at most 2
+		// constants combined that way, then every 0/1 combination, at most 64 variants)
+		static const uint32_t masks[] = {0, 1, 2, 4, 8, 0x10, 0x20, 0x40, 0x80, 0xff, 0xffffffffu};
+		const NSUInteger nm = sizeof masks / sizeof *masks;
+		BOOL ints = list.count && list.count <= 2;
+		for (MTLFunctionConstant *c in list) ints = ints && c.type != MTLDataTypeBool && c.type != MTLDataTypeFloat && c.type != MTLDataTypeHalf;
+		NSUInteger combos = ints ? (list.count == 1 ? nm : nm * nm) : list.count > 6 ? 64 : 1u << list.count, ok = 0;
+		NSMutableArray<id<MTLFunction>> *all = [NSMutableArray array];
+		NSString *err = nil;
+		for (NSUInteger m = 0; m < combos; m++) {
+			MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+			uint8_t buf[16];
+			for (NSUInteger i = 0; i < list.count; i++) {
+				if (ints) { memset(buf, 0, sizeof buf); *(uint32_t *)buf = masks[i ? m / nm : m % nm]; }
+				else cdConst(list[i].type, (m >> i) & 1, buf);
+				[cv setConstantValue:buf type:list[i].type atIndex:list[i].index];
+			}
+			NSError *fe = nil;
+			id<MTLFunction> g = [l newFunctionWithName:n constantValues:cv error:&fe];
+			if (g) { ok++; [all addObject:g]; }
+			else if (!err) err = fe.localizedDescription;
+		}
+		result([NSString stringWithFormat:@"cdlib-fn-%@", n].UTF8String, ok == combos, @"%lu of %lu specialisations%s%@", (unsigned long)ok,
+		       (unsigned long)combos, err ? ": " : "", err ?: @"");
+		if (f.functionType == MTLFunctionTypeVertex) vs[n] = all;
+		else if (f.functionType == MTLFunctionTypeFragment) fs[n] = all;
+	}
+	NSDictionary *props = @{(id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @64, (id)kIOSurfaceBytesPerElement: @4,
+	                        (id)kIOSurfacePixelFormat: @((uint32_t)'l10r')};
+	IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGR10A2Unorm width:64 height:64 mipmapped:NO];
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	id<MTLTexture> rt = s ? [dev newTextureWithDescriptor:td iosurface:s plane:0] : nil;
+	MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+	id<MTLTexture> src = [dev newTextureWithDescriptor:sd];
+	for (NSString *vn in vs) for (NSString *fn in fs) {
+		NSUInteger good = 0, total = 0;
+		NSString *firstErr = nil;
+		NSMutableString *args = [NSMutableString string];
+		CFTimeInterval t0 = CACurrentMediaTime();
+		for (id<MTLFunction> vf in vs[vn]) for (id<MTLFunction> ff in fs[fn]) {
+			total++;
+			MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+			d.vertexFunction = vf;
+			d.fragmentFunction = ff;
+			d.colorAttachments[0].pixelFormat = MTLPixelFormatBGR10A2Unorm;
+			NSError *pe = nil;
+			MTLAutoreleasedRenderPipelineReflection refl = nil;
+			id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionArgumentInfo reflection:&refl error:&pe];
+			if (!p) { if (!firstErr) firstErr = [NSString stringWithFormat:@"pipeline %lu: %@", (unsigned long)total, pe.localizedDescription]; continue; }
+			MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+			rp.colorAttachments[0].texture = rt;
+			rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+			[en setRenderPipelineState:p];
+			static uint8_t zero[4096];
+			for (int stage = 0; stage < 2; stage++)
+				for (MTLArgument *a in stage ? refl.fragmentArguments : refl.vertexArguments) {
+					if (!a.active) continue;
+					if (total == 1)
+						[args appendFormat:@" %s:%@[%lu]%s", stage ? "fs" : "vs", a.name, (unsigned long)a.index,
+						       a.type == MTLArgumentTypeBuffer ? [NSString stringWithFormat:@"buf%lu", (unsigned long)a.bufferDataSize].UTF8String :
+						       a.type == MTLArgumentTypeTexture ? "tex" : a.type == MTLArgumentTypeSampler ? "smp" : "?"];
+					if (a.type == MTLArgumentTypeBuffer) {
+						NSUInteger n = MIN(MAX(a.bufferDataSize, 16u), sizeof zero);
+						if (stage) [en setFragmentBytes:zero length:n atIndex:a.index];
+						else [en setVertexBytes:zero length:n atIndex:a.index];
+					} else if (a.type == MTLArgumentTypeTexture) {
+						if (stage) [en setFragmentTexture:src atIndex:a.index];
+						else [en setVertexTexture:src atIndex:a.index];
+					}
+				}
+			[en drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+			[en endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			if (cb.status == MTLCommandBufferStatusCompleted) good++;
+			else if (!firstErr) firstErr = [NSString stringWithFormat:@"draw %lu: status %lu %@", (unsigned long)total, (unsigned long)cb.status,
+			                                cb.error.localizedDescription ?: @""];
+		}
+		NSString *name = [NSString stringWithFormat:@"cdlib-%@+%@", vn, fn];
+		result(name.UTF8String, good == total, @"%lu of %lu BGR10A2 pipelines drawn into an IOSurface (%.1f ms each)%s%@; arguments%@",
+		       (unsigned long)good, (unsigned long)total, (CACurrentMediaTime() - t0) * 1e3 / MAX(total, 1u), firstErr ? ": " : "", firstErr ?: @"", args);
+	}
+	if (s) CFRelease(s);
+}
+
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
@@ -1201,6 +1324,8 @@ int main(int argc, char **argv)
 			textureCases();
 		if (want(only, @"t2"))
 			t2Cases();
+		if ([only containsObject:@"cdlib"]) // Apple's library: only on request
+			cdlibCases();
 
 		if (want(only, @"texperf")) { // per pass: a 1024^2 target filled by one linear sample per pixel (compare: vkdraw -t 1024)
 			NSError *te = nil;
