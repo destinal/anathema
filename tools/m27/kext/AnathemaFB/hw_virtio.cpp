@@ -609,11 +609,22 @@ static bool displayInfo(VGPU *g)
 	return ok;
 }
 
+// Every virtio-gpu mode is a 60 Hz timing: the output is a window or a screen on the host, nearly always a 60 Hz
+// monitor, and the guest paces frames by the refresh it reports (AnathemaGA's VBL follows it, so does the AGDC
+// endpoint). The host's EDID can prefer another rate (QEMU's said 75 Hz for 1920x1080), which on a 60 Hz host
+// gives uneven frames; only its sizes are taken. 1920x1080 is the CEA-861 1080p60 timing (VIC 16).
 static void syntheticTiming(FBMode &m, uint32_t w, uint32_t h)
 {
 	m = FBMode{};
 	m.srcW = m.hActive = (uint16_t)w;
 	m.srcH = m.vActive = (uint16_t)h;
+	if (w == 1920 && h == 1080) {
+		m.hBlank = 280; m.hSyncOff = 88; m.hSyncW = 44;
+		m.vBlank = 45; m.vSyncOff = 4; m.vSyncW = 5;
+		m.hSyncPos = m.vSyncPos = 1;
+		m.pclkKHz = 148500;
+		return;
+	}
 	m.hBlank = (uint16_t)(w / 5); m.hSyncOff = (uint16_t)(w / 40); m.hSyncW = (uint16_t)(w / 20);
 	m.vBlank = (uint16_t)(h / 25 + 3); m.vSyncOff = 3; m.vSyncW = 5;
 	m.pclkKHz = (uint32_t)((uint64_t)(w + m.hBlank) * (h + m.vBlank) * 60 / 1000);
@@ -786,7 +797,7 @@ bool virtioStart(FBHW *h)
 	// 1024x768 means "not chosen yet" and the default is 1920x1080. The window then grows to the mode the guest sets.
 	// (Following the window as it changes needs the display-change event: not handled yet.)
 	if (pref.srcW && pref.srcH && pref.srcW * pref.srcH >= 1024u * 768 && pref.srcW <= 3840 && pref.srcH <= 2160)
-		h->native = pref;
+		syntheticTiming(h->native, pref.srcW, pref.srcH);
 	else
 		syntheticTiming(h->native, 1920, 1080);
 	h->native.preferred = 1;
@@ -811,8 +822,7 @@ bool virtioStart(FBHW *h)
 	for (uint32_t i = 0; i < n && h->modeCount < FB_MAX_MODES; i++) {
 		if (em[i].srcW == h->native.srcW && em[i].srcH == h->native.srcH) continue;
 		if (em[i].srcW > h->native.srcW || em[i].srcH > h->native.srcH) continue;
-		em[i].preferred = 0;
-		h->modes[h->modeCount++] = em[i];
+		syntheticTiming(h->modes[h->modeCount++], em[i].srcW, em[i].srcH);
 	}
 	addStdModes(h, h->native, false, h->native.srcW, h->native.srcH, h->surfMax);
 	h->curMode = (uint32_t)-1;

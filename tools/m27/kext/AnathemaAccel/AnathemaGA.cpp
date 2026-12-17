@@ -640,6 +640,31 @@ static IOTimerEventSource *gVBLTimer;
 static void *gVBLPipe;
 static uint64_t gVBLTicks;
 #define DP_FIELD(p, off, type) (*(volatile type *)((uint8_t *)(p) + (off)))
+// The software VBL runs at the current mode's refresh (pixel clock / (htotal x vtotal)), the same rate the
+// framebuffer and the AGDC endpoint (0x921) report, so CoreDisplay's frame pacing matches the VBLs it gets.
+// 60 Hz when the framebuffer has no usable timing.
+static uint64_t gVBLPeriodNS = 16666667, gVBLNext;
+static uint64_t vblPeriodNS(IOFramebuffer *fb)
+{
+	IODisplayModeID mode = 0;
+	IOIndex depth = 0;
+	IOTimingInformation t;
+	bzero(&t, sizeof t);
+	uint64_t ns = 16666667;
+	if (fb && fb->getCurrentDisplayMode(&mode, &depth) == kIOReturnSuccess &&
+	    fb->getTimingInfoForDisplayMode(mode, &t) == kIOReturnSuccess && (t.flags & kIODetailedTimingValid)) {
+		const IODetailedTimingInformationV2 &d = t.detailedInfo.v2;
+		uint64_t total = (uint64_t)(d.horizontalActive + d.horizontalBlanking) * (d.verticalActive + d.verticalBlanking);
+		if (d.pixelClock && total) {
+			uint64_t p = total * 1000000000ull / d.pixelClock;
+			if (p >= 4000000 && p <= 50000000) ns = p;    // 20..250 Hz, else keep 60
+		}
+	}
+	if (ns != gVBLPeriodNS)
+		IOLog("anathema-dp: software vbl at %llu.%03llu Hz (mode %d)\n", 1000000000000ull / ns / 1000,
+		      1000000000000ull / ns % 1000, (int)mode);
+	return ns;
+}
 static void dp_vblTick(OSObject *, IOTimerEventSource *t)
 {
 	void *pipe = gVBLPipe;
@@ -650,7 +675,14 @@ static void dp_vblTick(OSObject *, IOTimerEventSource *t)
 			IOLog("anathema-dp: vbl tick %llu: enable %d notifies %d txint %d\n", gVBLTicks,
 			      DP_FIELD(pipe, 0x2a8, int), DP_FIELD(pipe, 0x2a0, int), DP_FIELD(pipe, 0x281, uint8_t));
 	}
-	t->setTimeoutUS(16667);
+	// the next tick on a fixed grid (relative timeouts drift by the handler's latency every frame); after a stall,
+	// start the grid again from now instead of firing a burst of late ticks
+	if (gVBLTicks % 60 == 0) gVBLPeriodNS = vblPeriodNS(pipe ? fam_pipe_getFramebuffer(pipe) : nullptr);
+	uint64_t now = mach_absolute_time(), period;
+	nanoseconds_to_absolutetime(gVBLPeriodNS, &period);
+	gVBLNext += period;
+	if (gVBLNext <= now) gVBLNext = now + period;
+	t->wakeAtTime(gVBLNext);
 }
 // 0 Hz: IONDRV's boot-display mode has no timing, so its getInformationForDisplayMode reports a refresh rate of
 // 0 and WindowServer's display mode is 1280x800 at 0 Hz. Give the framebuffer object a copy of its vtable whose
@@ -758,8 +790,12 @@ static uintptr_t dp_init(void *self, uintptr_t accel, uintptr_t dm, uintptr_t fb
 		gVBLTimer = gVBLLoop ? IOTimerEventSource::timerEventSource((OSObject *)self, dp_vblTick) : nullptr;
 		if (gVBLTimer && gVBLLoop->addEventSource(gVBLTimer) == kIOReturnSuccess) {
 			gVBLPipe = self;
-			gVBLTimer->setTimeoutUS(16667);
-			IOLog("anathema-dp: software vbl at 60 Hz\n");
+			gVBLPeriodNS = vblPeriodNS((IOFramebuffer *)fb);
+			IOLog("anathema-dp: software vbl started, %llu ns a frame\n", gVBLPeriodNS);
+			uint64_t period;
+			nanoseconds_to_absolutetime(gVBLPeriodNS, &period);
+			gVBLNext = mach_absolute_time() + period;
+			gVBLTimer->wakeAtTime(gVBLNext);
 		} else
 			IOLog("anathema-dp: no vbl timer\n");
 	}
