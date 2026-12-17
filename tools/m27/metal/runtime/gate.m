@@ -7,6 +7,9 @@
 //   anametal=2 (the lite profile only, owner decision 2026-12-16): every process, WindowServer and UI apps included,
 //     except those named in the same plist's array "Never" or started with ANATHEMA_METAL=0 (to bisect crashes
 //     without a new stick).
+//   WindowServer, in both modes: only when the GPU display path is on (gpuDisplayPath below), since 2026-12-16 (owner
+//     decision). With a device but a software-composited display it draws window contents beside their frames, with
+//     solid black boxes for shadows; without one it is fully in software and draws them right. Apps are not affected.
 // Processes that get it load the real implementation (Contents/Frameworks/libanametal.dylib: the translator, LLVM's
 // bitcode reader, the Vulkan runtime); everyone else stays as light as before.
 #import <Foundation/Foundation.h>
@@ -34,7 +37,7 @@ static os_log_t gateLog(void)
 }
 
 // the desktop's own Metal users: no device for them before T2, whatever the opt-in says
-static const char *const kNever[] = {"WindowServer", "loginwindow", "SecurityAgent", "Dock", "SystemUIServer",
+static const char *const kNever[] = {"loginwindow", "SecurityAgent", "Dock", "SystemUIServer",
 	"ControlCenter", "NotificationCenter", "Finder", "WallpaperAgent", "coreautha", "universalaccessd",
 	"UserNotificationCenter", "CoreServicesUIAgent", "Spotlight", "TextInputMenuAgent", "screencaptureui",
 	"AXVisualSupportAgent", "talagentd", "chronod", "WindowManager", NULL};
@@ -55,9 +58,55 @@ static int bootMode(void)
 	return mode;
 }
 
+// Is the GPU display path really on? WindowServer composites the display with Metal only when both hold:
+//   - display pipes: AnathemaGA leaves IOAccelDisplayPipeCapabilities in the registry only where it makes pipes
+//     (virtio-gpu, anametal >= 1, anaiop >= 1), so this is what the kernel decided, not what a boot-arg asked for;
+//   - IOPresentment: CoreDisplay's preferences useIOP and useIOP_onIG are on unless set to NO (gpu-cleanroom spec 02, 05;
+//     fix39 sets both to NO). The file is read directly, like ours: cfprefsd may not answer this early.
+// Not seen here: a shared cache with fix40's patch, which turns IOPresentment off in code; such images carry fix39 too.
+static BOOL gpuDisplayPath(const char **why)
+{
+	static BOOL on;
+	static const char *reason;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		BOOL pipes = NO;
+		io_service_t ga = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AnathemaGA"));
+		if (ga) {
+			CFTypeRef c = IORegistryEntryCreateCFProperty(ga, CFSTR("IOAccelDisplayPipeCapabilities"), NULL, 0);
+			if (c) {
+				id sup = CFGetTypeID(c) == CFDictionaryGetTypeID() ? ((__bridge NSDictionary *)c)[@"DisplayPipeSupported"] : nil;
+				pipes = [sup respondsToSelector:@selector(boolValue)] && [sup boolValue];
+				CFRelease(c);
+			}
+			IOObjectRelease(ga);
+		}
+		if (!pipes) {
+			reason = ga ? "GPU display path off: AnathemaGA has no display pipes" : "GPU display path off: no AnathemaGA";
+			return;
+		}
+		NSDictionary *cd = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/com.apple.CoreDisplay.plist"];
+		for (NSString *k in @[@"useIOP", @"useIOP_onIG"]) {
+			id v = cd[k];
+			if (v && [v respondsToSelector:@selector(boolValue)] && ![v boolValue]) {
+				reason = [k isEqualToString:@"useIOP"] ? "GPU display path off: useIOP=NO in com.apple.CoreDisplay"
+				                                       : "GPU display path off: useIOP_onIG=NO in com.apple.CoreDisplay";
+				return;
+			}
+		}
+		on = YES;
+		reason = "GPU display path on: display pipes present, IOPresentment not turned off";
+	});
+	*why = reason;
+	return on;
+}
+
 static BOOL optedIn(const char **why)
 {
 	const char *me = getprogname();
+	BOOL ws = !strcmp(me, "WindowServer");
+	if (ws && !gpuDisplayPath(why))
+		return NO;
 	const char *e = getenv("ANATHEMA_METAL");
 	NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
 	if (bootMode() == 2) { // lite: no UI gate
@@ -70,9 +119,11 @@ static BOOL optedIn(const char **why)
 			*why = "anametal=2, ANATHEMA_METAL=0";
 			return NO;
 		}
-		*why = "anametal=2 (no UI gate)";
+		if (!ws) *why = "anametal=2 (no UI gate)"; // WindowServer: gpuDisplayPath's reason
 		return YES;
 	}
+	if (ws)
+		return YES; // the display is composited on the GPU: it needs the device whatever the UI gate says
 	for (int i = 0; kNever[i]; i++)
 		if (!strcmp(me, kNever[i])) {
 			*why = "desktop process";

@@ -7,6 +7,12 @@
 // whether a buffer, an OPTIMAL and a LINEAR 1920x1080 B8G8R8A8 image (colour attachment + sampled) can be bound and
 // written by the GPU; dma-buf import capabilities; timings: clear of an optimal image, and its copy into an imported
 // buffer vs into a device-local buffer.
+#ifdef __linux__
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <linux/udmabuf.h>
+#include <sys/ioctl.h>
+#endif
 #include <vulkan/vulkan.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -99,6 +105,159 @@ static int firstType(uint32_t bits)
 		if (bits >> i & 1) return (int)i;
 	return -1;
 }
+
+// the DRM format modifiers of B8G8R8A8 that can be colour attachments, LINEAR (0) in particular
+static void listModifiers(void)
+{
+	VkDrmFormatModifierPropertiesListEXT ml = {VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT};
+	VkFormatProperties2 fp = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &ml};
+	vkGetPhysicalDeviceFormatProperties2(phys, VK_FORMAT_B8G8R8A8_UNORM, &fp);
+	VkDrmFormatModifierPropertiesEXT m[64];
+	if (ml.drmFormatModifierCount > 64) ml.drmFormatModifierCount = 64;
+	ml.pDrmFormatModifierProperties = m;
+	vkGetPhysicalDeviceFormatProperties2(phys, VK_FORMAT_B8G8R8A8_UNORM, &fp);
+	printf("B8G8R8A8: %u DRM modifiers\n", ml.drmFormatModifierCount);
+	for (uint32_t i = 0; i < ml.drmFormatModifierCount; i++)
+		if (m[i].drmFormatModifier == 0)
+			printf("  LINEAR modifier: features 0x%x: colour attachment %d, blend %d, sampled %d\n", m[i].drmFormatModifierTilingFeatures,
+			       !!(m[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT),
+			       !!(m[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT),
+			       !!(m[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT));
+}
+
+#ifdef __linux__
+// guest pages as QEMU hands them to the host: a udmabuf over memfd pages in shuffled order (a guest surface's pages are
+// not contiguous), imported as a dma-buf. kind 0 buffer, 1 optimal image, 2 linear image, 3 LINEAR-modifier image
+static void probeUdmabuf(int kind, int shuffled)
+{
+	static const char *const kinds[] = {"buffer", "optimal image", "linear image", "LINEAR-modifier image"};
+	const size_t pg = 4096, sz = ((size_t)W * H * 4 + 0xffff) & ~(size_t)0xffff;
+	const uint32_t np = (uint32_t)(sz / pg);
+	printf("udmabuf (%s pages) as %s:\n", shuffled ? "shuffled 4 KiB" : "contiguous-offset", kinds[kind]);
+	int mfd = memfd_create("extprobe", MFD_ALLOW_SEALING), uf = open("/dev/udmabuf", O_RDWR);
+	if (mfd < 0 || uf < 0 || ftruncate(mfd, (off_t)sz) || fcntl(mfd, F_ADD_SEALS, F_SEAL_SHRINK)) { perror("  memfd/udmabuf"); return; }
+	uint8_t *pages = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+	memset(pages, 0x11, sz);
+	uint32_t *at = malloc(np * sizeof *at); // dma-buf page i is memfd page at[i]
+	for (uint32_t i = 0; i < np; i++) at[i] = i;
+	srand(1);
+	for (uint32_t i = np - 1; shuffled && i; i--) { uint32_t j = (uint32_t)rand() % (i + 1), t = at[i]; at[i] = at[j]; at[j] = t; }
+	struct udmabuf_create_list *l = calloc(1, sizeof *l + np * sizeof l->list[0]);
+	l->flags = UDMABUF_FLAGS_CLOEXEC;
+	l->count = shuffled ? np : 1;
+	for (uint32_t i = 0; i < l->count; i++) {
+		l->list[i].memfd = (uint32_t)mfd;
+		l->list[i].offset = (uint64_t)at[i] * pg;
+		l->list[i].size = shuffled ? pg : sz;
+	}
+	int fd = ioctl(uf, UDMABUF_CREATE_LIST, l);
+	close(uf);
+	if (fd < 0) { perror("  UDMABUF_CREATE_LIST"); return; }
+	PFN_vkGetMemoryFdPropertiesKHR getFd = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(dev, "vkGetMemoryFdPropertiesKHR");
+	VkMemoryFdPropertiesKHR mf = {VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+	VkResult r = getFd(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &mf);
+	printf("  fd properties %d, memory types 0x%x\n", r, mf.memoryTypeBits);
+	VkBuffer buf = VK_NULL_HANDLE;
+	VkImage img = VK_NULL_HANDLE;
+	VkMemoryRequirements req;
+	VkExternalMemoryImageCreateInfo xi = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+	xi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+	VkSubresourceLayout pl = {0, 0, W * 4, 0, 0};
+	VkImageDrmFormatModifierExplicitCreateInfoEXT mx = {VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, NULL, 0, 1, &pl};
+	size_t pitch = W * 4;
+	if (kind == 0) {
+		VkExternalMemoryBufferCreateInfo xb = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+		VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &xb};
+		bi.size = (size_t)W * H * 4;
+		bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		r = vkCreateBuffer(dev, &bi, NULL, &buf);
+		if (!r) vkGetBufferMemoryRequirements(dev, buf, &req);
+	} else {
+		VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &xi};
+		ii.imageType = VK_IMAGE_TYPE_2D;
+		ii.format = VK_FORMAT_B8G8R8A8_UNORM;
+		ii.extent = (VkExtent3D){W, H, 1};
+		ii.mipLevels = ii.arrayLayers = 1;
+		ii.samples = VK_SAMPLE_COUNT_1_BIT;
+		ii.tiling = kind == 1 ? VK_IMAGE_TILING_OPTIMAL : kind == 2 ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+		if (kind == 3) xi.pNext = &mx;
+		ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+		r = vkCreateImage(dev, &ii, NULL, &img);
+		if (!r) vkGetImageMemoryRequirements(dev, img, &req);
+		if (!r && kind == 2) {
+			VkImageSubresource sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+			VkSubresourceLayout sl;
+			vkGetImageSubresourceLayout(dev, img, &sr, &sl);
+			pitch = sl.rowPitch;
+		}
+	}
+	if (r) { printf("  create: %d -> NOT possible\n", r); return; }
+	uint32_t both = req.memoryTypeBits & mf.memoryTypeBits;
+	printf("  needs %llu bytes, types 0x%x -> usable 0x%x\n", (unsigned long long)req.size, req.memoryTypeBits, both);
+	if (!both || req.size > sz) { printf("  -> NOT possible: %s\n", both ? "needs more memory than the surface has" : "no memory type both allow"); return; }
+	VkMemoryDedicatedAllocateInfo da = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, img, buf};
+	VkImportMemoryFdInfoKHR im = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, &da, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dup(fd)};
+	VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &im, sz, (uint32_t)firstType(both)};
+	VkDeviceMemory mem;
+	double t0 = now();
+	r = vkAllocateMemory(dev, &ai, NULL, &mem);
+	printf("  import into type %d (%s): %d, %.2f ms\n", firstType(both), typeFlags((uint32_t)firstType(both)), r, (now() - t0) * 1e3);
+	if (r) { printf("  -> NOT possible\n"); return; }
+	r = kind ? vkBindImageMemory(dev, img, mem, 0) : vkBindBufferMemory(dev, buf, mem, 0);
+	VkCommandBuffer cb = begin();
+	const uint32_t red = 0xffff0000u, blue = 0xff0000ffu; // BGRA words: red everywhere, then a blue rectangle (100,200 600x300)
+	VkImageView view = VK_NULL_HANDLE;
+	if (kind) {
+		toGeneral(cb, img);
+		barrier(cb);
+		VkImageViewCreateInfo vci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+		vci.image = img;
+		vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		vci.format = VK_FORMAT_B8G8R8A8_UNORM;
+		vci.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+		vkCreateImageView(dev, &vci, NULL, &view);
+		VkRenderingAttachmentInfo a = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+		a.imageView = view;
+		a.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		a.clearValue.color = (VkClearColorValue){.float32 = {1, 0, 0, 1}};
+		VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
+		ri.renderArea.extent = (VkExtent2D){W, H};
+		ri.layerCount = 1;
+		ri.colorAttachmentCount = 1;
+		ri.pColorAttachments = &a;
+		((PFN_vkCmdBeginRendering)vkGetDeviceProcAddr(dev, "vkCmdBeginRendering"))(cb, &ri);
+		VkClearAttachment ca = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {.color = {.float32 = {0, 0, 1, 1}}}};
+		VkClearRect cr = {{{100, 200}, {600, 300}}, 0, 1};
+		vkCmdClearAttachments(cb, 1, &ca, 1, &cr);
+		((PFN_vkCmdEndRendering)vkGetDeviceProcAddr(dev, "vkCmdEndRendering"))(cb);
+	} else
+		vkCmdFillBuffer(cb, buf, 0, VK_WHOLE_SIZE, red);
+	barrier(cb);
+	double t = endWait(cb);
+	// read the pages through the CPU's own mapping, undoing the shuffle
+	long bad = 0;
+	for (uint32_t y = 0; y < H; y++)
+		for (uint32_t x = 0; x < W; x++) {
+			size_t o = y * pitch + x * 4;
+			uint32_t v = *(uint32_t *)(pages + (size_t)at[o / pg] * pg + o % pg);
+			int in = kind && x >= 100 && x < 700 && y >= 200 && y < 500;
+			bad += v != (in ? blue : red);
+		}
+	printf("  bind %d, GPU %s %.2f ms; CPU sees %ld of %d pixels wrong in the pages (pitch %zu) -> %s\n", r, kind ? "render pass" : "fill", t * 1e3, bad, W * H,
+	       pitch, bad ? kind == 1 ? "works only as an opaque tiled image" : "WRONG" : "OK");
+	if (view) vkDestroyImageView(dev, view, NULL);
+	if (img) vkDestroyImage(dev, img, NULL);
+	if (buf) vkDestroyBuffer(dev, buf, NULL);
+	vkFreeMemory(dev, mem, NULL);
+	close(fd);
+	munmap(pages, sz);
+	close(mfd);
+	free(l);
+	free(at);
+}
+#endif
 
 // an image of the display surface's shape bound to imported host memory: allowed? written right by a clear?
 static void probeHostImage(VkImageTiling tiling, uint32_t hostBits, size_t align)
@@ -238,16 +397,19 @@ int main(int argc, char **argv)
 	       hasDma, hasFd, hasMod);
 	for (uint32_t i = 0; i < mp.memoryTypeCount; i++) printf("  memory type %u heap %u: %s\n", i, mp.memoryTypes[i].heapIndex, typeFlags(i));
 
-	const char *dext[4];
+	const char *dext[5];
 	uint32_t nd = 0;
 	if (hasHost) dext[nd++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
 	if (hasDma) dext[nd++] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
 	if (hasFd) dext[nd++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+	if (hasMod) dext[nd++] = VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME;
 	float prio = 1;
 	VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
 	qci.queueCount = 1;
 	qci.pQueuePriorities = &prio;
-	VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+	VkPhysicalDeviceVulkan13Features e13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+	e13.dynamicRendering = 1;
+	VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e13};
 	dci.queueCreateInfoCount = 1;
 	dci.pQueueCreateInfos = &qci;
 	dci.enabledExtensionCount = nd;
@@ -282,6 +444,13 @@ int main(int argc, char **argv)
 			       ep.externalMemoryProperties.externalMemoryFeatures);
 		}
 	}
+
+	if (hasMod) listModifiers();
+#ifdef __linux__
+	if (hasDma && hasFd)
+		for (int k = 0; k < 4; k++)
+			if (k < 3 || hasMod) probeUdmabuf(k, 1);
+#endif
 
 	if (!hasHost) { printf("no VK_EXT_external_memory_host: host-pointer import not possible here\n"); return 0; }
 	getHostProps = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(dev, "vkGetMemoryHostPointerPropertiesEXT");
