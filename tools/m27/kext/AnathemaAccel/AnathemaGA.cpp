@@ -10,6 +10,8 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <pexpert/pexpert.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include "RuntimeVT.h"
 
 #define FAMILY_VT(sym, mangled) extern "C" const void *const sym[] asm(mangled);
@@ -68,6 +70,9 @@ ANA_SUBCLASS(AnaDisplayPipe, IOAccelDisplayPipe)
 static AnaVT gaVT = {vt_IOGraphicsAccelerator2, 351};
 typedef bool (*start_fn)(void *, IOService *);
 
+static bool gAnametal;            // boot-arg anametal non-zero: the display path WindowServer composites through
+static IOService *gGA;             // the accelerator (one per PCI device)
+
 static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
 {
 	IOLog("anathema-ga: start on %s\n", ((IOService *)provider)->getName());
@@ -84,6 +89,13 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 		uint32_t anametal = 0;
 		if (PE_parse_boot_argn("anametal", &anametal, sizeof anametal) && anametal) {
 			IOService *ga = (IOService *)self;
+			gAnametal = true;
+			gGA = ga;
+			// what Metal and CoreDisplay read on an accelerator (spec 03, step 6): a revision number (>= 2 adds a
+			// capability bit), and none of the marks that make Metal skip a device
+			if (!ga->getProperty("IOAccelRevision")) ga->setProperty("IOAccelRevision", 2ull, 32);
+			ga->removeProperty("Removable");
+			ga->removeProperty("SafeEjectRequested");
 			ga->setProperty("MetalPluginName", "AnathemaMetal");
 			ga->setProperty("MetalPluginClassName", "AnathemaMetalDevice");
 			// the memory figures display accelerators carry: the virtio-gpu host-visible region where there is one
@@ -155,7 +167,15 @@ typedef void *(*ga_ndp_fn)(void *);
 static uintptr_t ga_createDisplayPipe(void *self, uintptr_t fb, uintptr_t index, uintptr_t, uintptr_t, uintptr_t)
 {
 	void *pipe = ((ga_cdp_fn)gaVT.family[2 + 289])(self, (void *)fb, (unsigned int)index);
-	IOLog("anathema-ga: createDisplayPipe(%s, %lu) -> %p\n", fb ? ((IOService *)fb)->getName() : "null", index, pipe);
+	IOService *f = (IOService *)fb;
+	IOLog("anathema-ga: createDisplayPipe(%s, %lu) -> %p, framebuffer %s id 0x%llx\n", f ? f->getName() : "null", index,
+	      pipe, f ? f->getMetaClass()->getClassName() : "-", f ? f->getRegistryEntryID() : 0);
+	// CoreDisplay finds a display's pipe by the framebuffer's registry entry ID (spec 03, step 3): named on the
+	// pipe so the pairing can be checked from ioreg
+	if (gAnametal && pipe && f) {
+		((IOService *)pipe)->setProperty("AnathemaPipeFramebufferID", f->getRegistryEntryID(), 64);
+		((IOService *)pipe)->setProperty("AnathemaPipeFramebufferClass", f->getMetaClass()->getClassName());
+	}
 	return (uintptr_t)pipe;
 }
 static uintptr_t ga_newDisplayPipe(void *self, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
@@ -172,6 +192,28 @@ static uintptr_t ga_newUserClient(void *self, uintptr_t task, uintptr_t sec, uin
 	if (calls++ < 40 || r)
 		IOLog("anathema-ga: newUserClient(type %lu) -> 0x%x %s\n", type, r,
 		      (!r && handler && *(IOUserClient **)handler) ? (*(IOUserClient **)handler)->getMetaClass()->getClassName() : "");
+	// opens per type and outcome, for the display-path checks (spec 03, step 5): "type N" = opened, "type N
+	// refused" = an error, in the property AnathemaGAClientOpens
+	if (gAnametal && type < 64) {
+		static uint32_t opened[64], refused[64];
+		(r ? refused : opened)[type]++;
+		OSDictionary *d = OSDictionary::withCapacity(8);
+		if (d) {
+			for (int t = 0; t < 64; t++) {
+				char key[24];
+				if (opened[t]) {
+					snprintf(key, sizeof key, "type %d", t);
+					if (OSNumber *n = OSNumber::withNumber(opened[t], 32)) { d->setObject(key, n); n->release(); }
+				}
+				if (refused[t]) {
+					snprintf(key, sizeof key, "type %d refused", t);
+					if (OSNumber *n = OSNumber::withNumber(refused[t], 32)) { d->setObject(key, n); n->release(); }
+				}
+			}
+			((IOService *)self)->setProperty("AnathemaGAClientOpens", d);
+			d->release();
+		}
+	}
 	return r;
 }
 // IOAccelConfig lives in the accelerator at +0xc88 (defaults from initializeConfigStructure). Byte 0x47 gates
@@ -430,15 +472,52 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + off;
 	uint64_t srcLen = map->getLength();
 	uint32_t rows = h < sc->height ? h : sc->height;
-	uint32_t cols = (w < sc->width ? w : sc->width) * sc->depthBytes;
-	if (cols > bpr)
-		cols = bpr;
+	uint32_t px = w < sc->width ? w : sc->width;
+	// the surface's pixels as the framebuffer's 32-bit xRGB: 8-bit BGRA copies as it is; 10-bit ARGB2101010
+	// ('l10r', 'w30r': CoreDisplay's BGR10A2 surfaces) keeps the top 8 bits of each channel; anything else (half
+	// float 'RGhA', 8- or 16-bit formats) is not shown rather than shown wrong
+	const uint32_t fmt = sfc_getPixelFormat(sfc), spp = w ? bpr / w : 0;
+	const bool ten = fmt == 'l10r' || fmt == 'w30r';
+	const bool ok = sc->depthBytes == 4 && spp >= 4 && (ten || fmt == 'BGRA' || fmt == 0 || spp == 4);
+	if (!ok) {
+		static uint32_t lastBad;
+		if (fmt != lastBad) {
+			lastBad = fmt;
+			IOLog("anathema-dp: surface format %08x (%u bytes/pixel) is not shown on this %u-byte framebuffer\n",
+			      fmt, spp, sc->depthBytes);
+		}
+		map->release();
+		return kIOReturnSuccess;
+	}
 	for (uint32_t y = 0; y < rows; y++) {
-		if (off + (uint64_t)y * bpr + cols > srcLen)
+		if (off + (uint64_t)y * bpr + (uint64_t)px * 4 > srcLen)
 			break;
-		memcpy(sc->base + (size_t)y * sc->rowBytes, src + (size_t)y * bpr, cols);
+		uint8_t *dst = sc->base + (size_t)y * sc->rowBytes;
+		const uint8_t *line = src + (size_t)y * bpr;
+		if (!ten) {
+			memcpy(dst, line, (size_t)px * 4);
+			continue;
+		}
+		const uint32_t *s32 = (const uint32_t *)line;
+		uint32_t *d32 = (uint32_t *)dst;
+		for (uint32_t x = 0; x < px; x++) {
+			uint32_t v = s32[x];
+			d32[x] = 0xff000000u | (((v >> 22) & 0xff) << 16) | (((v >> 12) & 0xff) << 8) | ((v >> 2) & 0xff);
+		}
 	}
 	map->release();
+	// transactions per second as a property of the pipe (the display path's screen rate)
+	if (gAnametal) {
+		static uint64_t windowStart, count;
+		uint64_t now = mach_absolute_time(), ns = 0;
+		count++;
+		absolutetime_to_nanoseconds(now - windowStart, &ns);
+		if (ns >= 1000000000ull) {
+			((IOService *)self)->setProperty("AnathemaPipeTransactionsPerSecond", count * 1000000000ull / ns, 32);
+			windowStart = now;
+			count = 0;
+		}
+	}
 	// a framebuffer whose scanout lives in guest memory (AnathemaFB on virtio-gpu) pushes it to the host now;
 	// the others answer success or unsupported and nothing happens
 	if (!gFlushSym) gFlushSym = OSSymbol::withCStringNoCopy("AnathemaFBFlush");
