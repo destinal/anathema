@@ -12,8 +12,11 @@ Every patch site is checked against its expected original bytes first; any misma
 
 M27_GPU_ACCEL=1 (opt-in GPU builds: virtio-3d + anametal) leaves out the patches tagged GPU_OFF, i.e. fix40, so
 CoreDisplay may use IOPresentment again (IOSurface display surfaces, the only way SkyLight keeps CompositorMetal for a
-display; gpu-cleanroom spec 02/03 step 3). Rebuilding from an earlier payload cache that has such a patch puts the
-original bytes back (checked like every other site).
+display; gpu-cleanroom spec 02/03 step 3), and applies GPU_ON (CoreDisplay's vendor classifier: an IOFramebuffer
+class it doesn't know, i.e. AnathemaFB, counts as Intel graphics instead of "unknown", the only vendor that keeps
+both IOPresentment and WSAA on and still gets display-pipe info; spec 05 section 3). Every GPU_ON site is checked with
+its surrounding bytes too. Either way, a site that an earlier payload cache has in the other state is put back,
+so one source cache serves both kinds of build.
 
 Re-signing (the x86_64 kernel rejects the Rosetta caches' 16 KiB pages): tools/m27/resign_cache.py computes a 4 KiB
 code directory over the patched file; the new superblob is written at codeSignatureOffset (overwriting, the file grows
@@ -50,6 +53,12 @@ PATCHES = [
 
 GPU_ACCEL = os.environ.get('M27_GPU_ACCEL', '0') == '1'
 GPU_OFF = {'fix40 CoreDisplay UseIOPresentment() -> false'}
+# (file, offset, old hex, new hex, what, context hex with the site as '..') -- applied only with M27_GPU_ACCEL=1.
+# 26C62: GetGPUVendorForFramebufferService's site is at 128084084 (same context).
+GPU_ON = [
+    (MAIN, 128108660, '01', '02', 'gpu1 CoreDisplay GetGPUVendorForFramebufferService unknown -> IG',
+     '4883f8ff0f94c0b9..00000041bf08000000440f44f9'),
+]
 
 
 def main():
@@ -60,6 +69,21 @@ def main():
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copyfile(src, dst + '.tmp')
         with open(dst + '.tmp', 'r+b') as f:
+            for prel, off, old, new, what, ctx in GPU_ON:
+                if prel != rel:
+                    continue
+                pre = ctx.index('..') // 2
+                f.seek(off - pre)
+                have = f.read(len(ctx) // 2 - 1 + len(old) // 2).hex()
+                site = have[pre * 2:pre * 2 + len(old)]
+                if have[:pre * 2] + '..' + have[pre * 2 + len(old):] != ctx or site not in (old, new):
+                    sys.exit(f'{rel}+{off}: context {have} does not match {ctx} ({what}); host cache is not 27.3 26C5056a')
+                want = new if GPU_ACCEL else old
+                if site != want:
+                    f.seek(off)
+                    f.write(bytes.fromhex(want))
+                print(f'{"patched" if GPU_ACCEL else "left out"} {rel}+{off} {site}->{want} {what}'
+                      f'{" (restored)" if site != want and not GPU_ACCEL else ""} (M27_GPU_ACCEL={int(GPU_ACCEL)})')
             for prel, off, old, new, what in PATCHES:
                 if prel != rel:
                     continue
