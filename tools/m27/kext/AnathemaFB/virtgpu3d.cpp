@@ -961,6 +961,7 @@ IOReturn AnathemaVirtGPUUserClient::getParam(uint64_t p, uint64_t *v)
 	case ANVGPU_PARAM_SCANOUT_SHOWN: *v = g->scanoutShown; break;
 	case ANVGPU_PARAM_SYNC_SHARE: *v = 1; break;
 	case ANVGPU_PARAM_SURFACE_BIND: *v = 1; break;
+	case ANVGPU_PARAM_PIPE_FLIPS: *v = g->pipeFlip > 0 || (g->pipeFlip < 0 && g->scanoutShown); break;
 	default: return kIOReturnBadArgument;
 	}
 	return kIOReturnSuccess;

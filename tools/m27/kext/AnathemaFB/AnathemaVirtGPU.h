@@ -63,6 +63,9 @@ enum {
 	ANVGPU_PARAM_SCANOUT_FLUSHES = 0x108,  /* direct-scanout frames flushed so far */
 	ANVGPU_PARAM_SYNC_SHARE = 0x10a,       /* 1: ANVGPU_SYNC_EXPORT / ANVGPU_SYNC_IMPORT exist */
 	ANVGPU_PARAM_SURFACE_BIND = 0x10b,     /* 1: ANVGPU_SURFACE_BIND / ANVGPU_SURFACE_UNBIND exist */
+	ANVGPU_PARAM_PIPE_FLIPS = 0x10c,       /* 1: the display pipe scans bound surfaces out on this boot (the host shows
+	                                          blob scanouts, or boot-arg anapipeflip=1); 0: every frame is copied from
+	                                          the IOSurface's own pages, so they must hold the picture */
 	ANVGPU_PARAM_SCANOUT_SHOWN = 0x109,    /* 1: the host's display is known to show direct scanout (boot-arg
 	                                          anfb_scanout=1, from the VM's launcher); 0: unknown, don't by default */
 };

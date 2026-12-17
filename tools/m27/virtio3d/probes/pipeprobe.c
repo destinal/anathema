@@ -208,8 +208,8 @@ int main(int argc, char **argv)
 		                                 (uint32_t)IOSurfaceGetBytesPerRow(s[0]), ANVGPU_FORMAT_B8G8R8X8, (uint32_t)w,
 		                                 (uint32_t)h};
 		kern_return_t kr = anvgpu_surface_bind(gVG, &bd);
-		printf("4b. surface bind without the entitlement: 0x%x (want 0x%x), param %llu\n", kr, kIOReturnNotPermitted,
-		       (unsigned long long)anvgpu_getparam(gVG, ANVGPU_PARAM_SURFACE_BIND));
+		printf("4b. surface bind without the entitlement: 0x%x (want 0x%x), param %llu, flips %llu\n", kr, kIOReturnNotPermitted,
+		       (unsigned long long)anvgpu_getparam(gVG, ANVGPU_PARAM_SURFACE_BIND), (unsigned long long)anvgpu_getparam(gVG, ANVGPU_PARAM_PIPE_FLIPS));
 	}
 	if (!s[0] || !s[1]) { printf("pipeprobe: no IOSurfaces\n"); return 1; }
 	double total = 0, worst = 0;
