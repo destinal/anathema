@@ -32,6 +32,8 @@
 #   image of 92-vm-images.sh listens there) is forwarded to 127.0.0.1:$ADB_TCP_PORT (ADB_PORT + 1): adb over
 #   Ethernet next to adb over the console.
 # DESKTOP=1: a window (DISPLAY_MODE, default gtk) with a USB keyboard and tablet, for an image with the GUI on.
+#   INPUT=virtio: virtio-keyboard-pci and virtio-tablet-pci instead (Apple's AppleVirtIOInput); INPUT=virtio-mouse
+#   adds a relative virtio-mouse-pci too. Modern devices, so the same QEMU as VIRTIO=1.
 # ALLOW_OTHER_VMS=1: start although another QEMU runs (your own machine, not a shared test box).
 set -euo pipefail
 . "$(dirname "$0")/config.sh"
@@ -91,7 +93,12 @@ start() {
 	fi
 	if [ "${DESKTOP:-0}" = 1 ]; then
 		DISPLAY_MODE=${DISPLAY_MODE:-gtk}
-		EXTRA+=(-device usb-kbd,bus=xhci.0,port=3 -device usb-tablet,bus=xhci.0,port=4)
+		case "${INPUT:-usb}" in
+		usb) EXTRA+=(-device usb-kbd,bus=xhci.0,port=3 -device usb-tablet,bus=xhci.0,port=4) ;;
+		virtio) EXTRA+=(-device virtio-keyboard-pci,id=vkbd -device virtio-tablet-pci,id=vtab) ;;
+		virtio-mouse) EXTRA+=(-device virtio-keyboard-pci,id=vkbd -device virtio-tablet-pci,id=vtab -device virtio-mouse-pci,id=vmouse) ;;
+		*) die "INPUT must be usb, virtio or virtio-mouse, not '$INPUT'" ;;
+		esac
 	fi
 	# shellcheck disable=SC2086  # QEMU_EXTRA is a list of arguments
 	"${QEMU:-qemu-system-x86_64}" -name "m27headless-$NAME" -machine q35,accel=kvm,sata=off -cpu "${CPU:-Haswell-noTSX,stepping=3}" \
