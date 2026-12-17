@@ -175,6 +175,17 @@ static uintptr_t ga_createDisplayPipe(void *self, uintptr_t fb, uintptr_t index,
 	if (gAnametal && pipe && f) {
 		((IOService *)pipe)->setProperty("AnathemaPipeFramebufferID", f->getRegistryEntryID(), 64);
 		((IOService *)pipe)->setProperty("AnathemaPipeFramebufferClass", f->getMetaClass()->getClassName());
+		// the pipes are not in the registry: the accelerator lists the framebuffers it made pipes for
+		IOService *ga = (IOService *)self;
+		OSArray *old = OSDynamicCast(OSArray, ga->getProperty("AnathemaDisplayPipeFramebuffers"));
+		OSArray *ids = old ? OSArray::withArray(old) : OSArray::withCapacity(1);
+		OSNumber *id = OSNumber::withNumber(f->getRegistryEntryID(), 64);
+		if (ids && id) {
+			ids->setObject(id);
+			ga->setProperty("AnathemaDisplayPipeFramebuffers", ids);
+		}
+		OSSafeReleaseNULL(id);
+		OSSafeReleaseNULL(ids);
 	}
 	return (uintptr_t)pipe;
 }
