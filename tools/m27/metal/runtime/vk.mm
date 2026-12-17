@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "vk.h"
 #include "../air2spv/abi.h"
+#include <algorithm>
 #include <cstdarg>
+#include <map>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -167,6 +169,8 @@ bool AnaVk::init(std::string &why)
 				hasLocalRead = true;
 			else if (!strcmp(e.extensionName, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME))
 				hasDivisor = true;
+			else if (!strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
+				memoryBudget = true;
 			else if (!strcmp(e.extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME))
 				prioExt = VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME;
 			else if (!strcmp(e.extensionName, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) && !prioExt)
@@ -326,6 +330,7 @@ bool AnaVk::init(std::string &why)
 		r = vkCreateDevice(phys, &dci, nullptr, &dev);
 	}
 	if (r == VK_SUCCESS && qci.pNext) globalPriority = gp.globalPriority;
+	anaLog("memory budget query: %s", memoryBudget ? "VK_EXT_memory_budget" : "none (heap size only)");
 	anaLog("queue global priority: %s (%s)", qci.pNext ? (gp.globalPriority == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR ? "high" : "low") : "default",
 	       prioExt ? prioExt : "no global priority extension");
 	if (r != VK_SUCCESS) {
@@ -477,6 +482,93 @@ uint64_t AnaVk::zeroAddr()
 	return zeroPage.addr;
 }
 
+struct AnaBlock {
+	VkDeviceMemory mem = VK_NULL_HANDLE;
+	void *map = nullptr;
+	uint32_t type = 0;
+	uint64_t used = 0;
+	std::map<uint64_t, uint64_t> holes; // offset -> size, coalesced
+};
+
+bool AnaVk::subAlloc(uint32_t type, const VkMemoryRequirements &req, bool host, AnaAlloc &out)
+{
+	// Metal's 16-byte base alignment (R4.3.8) and the buffer's own requirement
+	uint64_t align = req.alignment > 16 ? req.alignment : 16, size = (req.size + 15) & ~15ull;
+	std::lock_guard<std::mutex> g(blockLock);
+	for (int pass = 0; pass < 2; pass++) {
+		for (AnaBlock *b : blocks[type])
+			for (auto it = b->holes.begin(); it != b->holes.end(); ++it) {
+				uint64_t off = (it->first + align - 1) & ~(align - 1), end = it->first + it->second;
+				if (off + size > end) continue;
+				uint64_t hoff = it->first;
+				b->holes.erase(it);
+				if (off > hoff) b->holes[hoff] = off - hoff;
+				if (end > off + size) b->holes[off + size] = end - (off + size);
+				b->used += size;
+				out.block = b;
+				out.blockOff = off;
+				out.mem = b->mem;
+				out.map = b->map ? (uint8_t *)b->map + off : nullptr;
+				out.charged = size;
+				return true;
+			}
+		if (pass) break;
+		// a new block: allocated and (host) mapped once for its life
+		VkMemoryAllocateFlagsInfo fl{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+		fl.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+		VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &fl};
+		ai.allocationSize = kBlock;
+		ai.memoryTypeIndex = type;
+		auto *b = new AnaBlock();
+		b->type = type;
+		if (vkAllocateMemory(dev, &ai, nullptr, &b->mem) != VK_SUCCESS) {
+			delete b;
+			return false;
+		}
+		if (host && vkMapMemory(dev, b->mem, 0, VK_WHOLE_SIZE, 0, &b->map) != VK_SUCCESS) {
+			vkFreeMemory(dev, b->mem, nullptr);
+			delete b;
+			return false;
+		}
+		b->holes[0] = kBlock;
+		blocks[type].push_back(b);
+		blockCount++;
+	}
+	return false;
+}
+
+void AnaVk::subFree(AnaAlloc &a)
+{
+	std::lock_guard<std::mutex> g(blockLock);
+	AnaBlock *b = a.block;
+	uint64_t off = a.blockOff, size = a.charged;
+	// coalesce with the holes either side
+	auto next = b->holes.lower_bound(off);
+	if (next != b->holes.end() && next->first == off + size) {
+		size += next->second;
+		next = b->holes.erase(next);
+	}
+	if (next != b->holes.begin()) {
+		auto prev = std::prev(next);
+		if (prev->first + prev->second == off) {
+			off = prev->first;
+			size += prev->second;
+			b->holes.erase(prev);
+		}
+	}
+	b->holes[off] = size;
+	b->used -= a.charged;
+	// an empty block goes back to the driver unless it is the type's last one (kept for the next small buffer)
+	auto &v = blocks[b->type];
+	if (!b->used && v.size() > 1) {
+		v.erase(std::find(v.begin(), v.end(), b));
+		if (b->map) vkUnmapMemory(dev, b->mem);
+		vkFreeMemory(dev, b->mem, nullptr);
+		delete b;
+		blockCount--;
+	}
+}
+
 bool AnaVk::alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why)
 {
 	out = AnaAlloc();
@@ -506,12 +598,33 @@ bool AnaVk::alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why)
 		// when the host ran out (RT-1-42)
 		uint32_t heap = memProps.memoryTypes[type].heapIndex;
 		uint64_t budget = memProps.memoryHeaps[heap].size / 4 * 3;
-		if (heapUsed[heap] + req.size > budget) {
+		bool over = heapUsed[heap] + req.size > budget;
+		if (!over && memoryBudget && req.size >= (64ull << 20)) { // one query (a round trip on Venus) per big one
+			VkPhysicalDeviceMemoryBudgetPropertiesEXT mb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+			VkPhysicalDeviceMemoryProperties2 mp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &mb};
+			vkGetPhysicalDeviceMemoryProperties2(phys, &mp);
+			// keep 1/16 of the budget free for the driver and everyone else
+			uint64_t left = mb.heapBudget[heap] > mb.heapUsage[heap] ? mb.heapBudget[heap] - mb.heapUsage[heap] : 0;
+			over = req.size + mb.heapBudget[heap] / 16 > left;
+			if (over) anaLog("alloc %llu MiB: the driver's budget has %llu MiB left of %llu", (unsigned long long)(req.size >> 20),
+			                 (unsigned long long)(left >> 20), (unsigned long long)(mb.heapBudget[heap] >> 20));
+		}
+		if (over) {
 			vkDestroyBuffer(dev, out.buf, nullptr);
 			out.buf = VK_NULL_HANDLE;
 			if (why) *why = "out of memory (heap budget)";
 			return false;
 		}
+	}
+	if (type >= 0 && req.size <= kSubMax && !getenv("ANATHEMA_METAL_NO_SUBALLOC") && subAlloc((uint32_t)type, req, host, out)) {
+		vkBindBufferMemory(dev, out.buf, out.mem, out.blockOff);
+		VkBufferDeviceAddressInfo da{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+		da.buffer = out.buf;
+		out.addr = vkGetBufferDeviceAddress(dev, &da);
+		allocated += out.charged;
+		out.heap = memProps.memoryTypes[type].heapIndex;
+		heapUsed[out.heap] += out.charged;
+		return true;
 	}
 	VkMemoryAllocateFlagsInfo fl{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
 	fl.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
@@ -545,7 +658,11 @@ bool AnaVk::alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why)
 void AnaVk::free(AnaAlloc &a)
 {
 	if (a.buf) vkDestroyBuffer(dev, a.buf, nullptr);
-	if (a.mem) {
+	if (a.block) {
+		allocated -= a.charged;
+		heapUsed[a.heap] -= a.charged;
+		subFree(a);
+	} else if (a.mem) {
 		vkFreeMemory(dev, a.mem, nullptr);
 		allocated -= a.charged;
 		heapUsed[a.heap] -= a.charged;

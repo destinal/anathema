@@ -2,6 +2,7 @@
 // r2test: T2 rendering cases through the public Metal API (spec 06: tier gates T2-G1/G2, shader cases 03-T2-xx),
 // each compared with a CPU reference. One PASS/FAIL line per case.
 //   r2test [-n FRAMES] [CASE...]      cases: tri, g1, stagein, tex (T2-G3 textures and samplers), t2 (03-T2-xx), surfperf, perf,
+//                                     allocperf (newBuffer/release time by size and storage mode),
 //                                     queuespi (setCompletionQueue:/setSubmissionQueue:/setGPUPriority:, SPI CoreDisplay uses),
 //                                     cdlib (CoreDisplay's own metallib, what its MetalDevice builds: gpu-cleanroom spec 01/03)
 #import <Foundation/Foundation.h>
@@ -1093,6 +1094,54 @@ static void textureCases(void)
 	}
 }
 
+// allocperf: what one MTLBuffer costs to make and to free, by size and storage mode (WindowServer and CoreAnimation
+// make many small ones); also checks each new buffer reads as zero and keeps what is written into it
+static void allocPerfCases(int n)
+{
+	const NSUInteger sizes[] = {256, 4096, 65536, 1u << 20};
+	const MTLResourceOptions modes[] = {MTLResourceStorageModeShared, MTLResourceStorageModePrivate};
+	BOOL ok = YES;
+	for (int m = 0; m < 2; m++)
+		for (NSUInteger si = 0; si < sizeof sizes / sizeof *sizes; si++) {
+			NSUInteger len = sizes[si];
+			int count = len >= (1u << 20) ? MIN(n, 64) : n;
+			NSMutableArray *keep = [NSMutableArray arrayWithCapacity:count];
+			CFTimeInterval t0 = CACurrentMediaTime();
+			for (int i = 0; i < count; i++) {
+				id<MTLBuffer> b = [dev newBufferWithLength:len options:modes[m]];
+				if (!b) { ok = NO; break; }
+				[keep addObject:b];
+			}
+			CFTimeInterval t1 = CACurrentMediaTime();
+			if (m == 0)
+				for (id<MTLBuffer> b in keep) { // zero on arrival, then a pattern that must not leak into neighbours
+					const uint8_t *p = b.contents;
+					for (NSUInteger k = 0; k < len; k += 61) ok = ok && p[k] == 0;
+					memset(b.contents, 0xa5, len);
+				}
+			NSUInteger kept = keep.count;
+			CFTimeInterval t2 = CACurrentMediaTime();
+			[keep removeAllObjects];
+			CFTimeInterval t3 = CACurrentMediaTime();
+			printf("alloc %s %7lu B: %4lu buffers, new %.1f us, release %.1f us each\n", m ? "private" : "shared ", (unsigned long)len,
+			       (unsigned long)kept, (t1 - t0) * 1e6 / MAX(kept, 1u), (t3 - t2) * 1e6 / MAX(kept, 1u));
+		}
+	// sub-allocated neighbours: a GPU fill of one buffer must not touch the next
+	id<MTLBuffer> a = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> b = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+	memset(b.contents, 0x11, 256);
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+	[bl fillBuffer:a range:NSMakeRange(0, 256) value:0x77];
+	[bl endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	const uint8_t *pa = a.contents, *pb = b.contents;
+	BOOL apart = pa[0] == 0x77 && pa[255] == 0x77 && pb[0] == 0x11 && pb[255] == 0x11;
+	result("allocperf", ok && apart, @"zeroed and written %d, neighbours apart %d (gpu addresses %llx %llx)", ok, apart,
+	       (unsigned long long)a.gpuAddress, (unsigned long long)b.gpuAddress);
+}
+
 // queuespi: the command-queue SPI CoreDisplay and WindowServer call on a new queue (gpu-cleanroom spec 03 step 1);
 // signatures from the runtime's protocol descriptions (results/runtime-dump.txt): v@:@, v@:@, c@:Q, Q@:
 static void queueSpiCases(void)
@@ -1380,6 +1429,8 @@ int main(int argc, char **argv)
 			textureCases();
 		if (want(only, @"t2"))
 			t2Cases();
+		if ([only containsObject:@"allocperf"]) // a measurement: only on request
+			allocPerfCases(frames);
 		if (want(only, @"queuespi"))
 			queueSpiCases();
 		if ([only containsObject:@"cdlib"]) // Apple's library: only on request

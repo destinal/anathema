@@ -14,7 +14,10 @@
 #include <vector>
 #include "vkfuncs.h"
 
+struct AnaBlock;
 struct AnaAlloc {
+	AnaBlock *block = nullptr; // sub-allocated: mem is the block's, at blockOff (never freed by itself)
+	uint64_t blockOff = 0;
 	VkBuffer buf = VK_NULL_HANDLE;
 	VkDeviceMemory mem = VK_NULL_HANDLE;
 	void *map = nullptr;
@@ -61,6 +64,9 @@ public:
 	// the queue's global priority (VK_KHR/EXT_global_priority), one per process: WindowServer asks for high, so its
 	// composition is not queued behind apps' work on the host GPU; 0 = the driver's default (medium)
 	VkQueueGlobalPriorityKHR globalPriority = (VkQueueGlobalPriorityKHR)0;
+	// VK_EXT_memory_budget: big allocations are also checked against what the driver says is left (on Venus the
+	// host's, which other VMs share); without it the host can run out first and Venus aborts in vn_relax (RT-1-42)
+	bool memoryBudget = false;
 	VkDescriptorSetLayout fetchLayout = VK_NULL_HANDLE;
 	VkDescriptorPool fetchPool = VK_NULL_HANDLE;
 	std::mutex fetchLock;
@@ -86,6 +92,15 @@ public:
 	std::string driverName;
 
 	bool alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why = nullptr);
+	// small buffers share 8 MiB blocks of device memory (one vkAllocateMemory + one map per block instead of per
+	// buffer: on Venus each is a host round trip, host-visible ones a blob as well; spec 04 B5). Each buffer keeps
+	// its own VkBuffer bound at its offset, so its device address and offset-0 uses are unchanged.
+	static constexpr uint64_t kBlock = 8ull << 20, kSubMax = 256 * 1024;
+	std::mutex blockLock;
+	std::vector<AnaBlock *> blocks[VK_MAX_MEMORY_TYPES];
+	bool subAlloc(uint32_t type, const VkMemoryRequirements &req, bool host, AnaAlloc &out);
+	void subFree(AnaAlloc &a);
+	uint64_t blockCount = 0; // under blockLock (tests, logs)
 	// command buffers' upload blocks (argument blocks, setBytes): kUploadBlock host-visible bytes, recycled, because
 	// an allocation per command buffer costs several driver round trips on Venus
 	static constexpr uint64_t kUploadBlock = 64 * 1024;

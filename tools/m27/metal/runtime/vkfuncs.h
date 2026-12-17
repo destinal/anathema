@@ -3,7 +3,7 @@
 // Vulkan loader is installed; then the device simply does not appear).
 #define ANA_VK_INSTANCE_FUNCS(X)                                                                                \
 	X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties)                    \
-	X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceMemoryProperties) \
+	X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceMemoryProperties2) \
 	X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkCreateDevice) X(vkGetDeviceProcAddr)                    \
 	X(vkEnumerateDeviceExtensionProperties) X(vkGetPhysicalDeviceFormatProperties)                           \
 	X(vkGetPhysicalDeviceImageFormatProperties)
