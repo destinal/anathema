@@ -114,10 +114,10 @@ const char *anaTexDesc(id obj)
 	static NSMapTable *ids = [NSMapTable weakToStrongObjectsMapTable];
 	static std::mutex m;
 	static uint64_t next = 0;
-	static thread_local char buf[4][160];
+	static thread_local char buf[4][256];
 	static thread_local int which = 0;
 	char *b = buf[which = (which + 1) & 3];
-	if (!obj) { snprintf(b, 160, "nil"); return b; }
+	if (!obj) { snprintf(b, 256, "nil"); return b; }
 	id<MTLTexture> t = (id<MTLTexture>)obj;
 	uint64_t num;
 	{
@@ -127,9 +127,16 @@ const char *anaTexDesc(id obj)
 		num = v.unsignedLongLongValue;
 	}
 	IOSurfaceRef s = t.iosurface;
-	snprintf(b, 160, "#%llu %lux%lu fmt %lu type %lu usage %lu storage %lu%s%s", (unsigned long long)num, (unsigned long)t.width,
+	NSString *name = t.label;
+	if (s && !name.length) { // the surface's own name ("Flattened copy (wid = ...)", a window's title...)
+		CFTypeRef v = IOSurfaceCopyValue(s, kIOSurfaceName);
+		if (v && CFGetTypeID(v) == CFStringGetTypeID()) name = [(__bridge NSString *)v copy];
+		if (v) CFRelease(v);
+	}
+	snprintf(b, 256, "#%llu %lux%lu fmt %lu type %lu usage %lu storage %lu%s%s%s%.90s%s", (unsigned long long)num, (unsigned long)t.width,
 	         (unsigned long)t.height, (unsigned long)t.pixelFormat, (unsigned long)t.textureType, (unsigned long)t.usage,
-	         (unsigned long)t.storageMode, s ? " iosurface " : "", s ? [NSString stringWithFormat:@"%u", IOSurfaceGetID(s)].UTF8String : "");
+	         (unsigned long)t.storageMode, s ? " iosurface " : "", s ? [NSString stringWithFormat:@"%u", IOSurfaceGetID(s)].UTF8String : "",
+	         name.length ? " '" : "", name.UTF8String ?: "", name.length ? "'" : "");
 	return b;
 }
 
