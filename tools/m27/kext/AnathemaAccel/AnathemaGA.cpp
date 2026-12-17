@@ -419,9 +419,21 @@ ANA_DEFINE_CLASS(AnaResource, IOAccelResource2)
 
 // ---- memory map: no GPU page tables ----------------------------------------------------------------
 static AnaVT mmVT = {vt_IOAccelMemoryMap, 58};
-ANA_STUB(mm_commit, "mm.commitIntoGPUPageTable", 0)
-ANA_STUB(mm_release, "mm.releaseFromGPUPageTable", 0)
-ANA_STUB(mm_update, "mm.updateGPUPageTable", 0)
+// GPU page tables: we have none, so a mapping is "committed" as it is (gpu-cleanroom spec 11: the family reads 0 as
+// failure and then cannot wire the display pipe's framebuffer resource). With display pipes on only; the other
+// builds keep the old answers.
+#define MM_HOOK(fn, label)                                                                         \
+	static uintptr_t fn(void *, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t, uintptr_t)       \
+	{                                                                                              \
+		static int calls;                                                                          \
+		uintptr_t r = gPipes ? 1 : 0;                                                              \
+		if (calls++ < 6)                                                                           \
+			IOLog("anathema-ga: %s(%lx, %lx, %lx) -> %lu\n", label, a, b, c, r);                  \
+		return r;                                                                                  \
+	}
+MM_HOOK(mm_commit, "mm.commitIntoGPUPageTable")
+MM_HOOK(mm_release, "mm.releaseFromGPUPageTable")
+MM_HOOK(mm_update, "mm.updateGPUPageTable")
 void AnaMemoryMap::installVT()
 {
 	static const int slots[] = {46, 47, 48};
