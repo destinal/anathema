@@ -864,7 +864,7 @@ impl Applier {
             ("/Library/LaunchDaemons", 0, 0o755),
             ("/Library/Anathema", 0, 0o755),
             ("/Library/Anathema/Updates", 0, 0o755),
-            ("/Library/Anathema/Updates/requests", 80, 0o773),
+            ("/Library/Anathema/Updates/requests", 80, 0o1770),
             ("/Library/Logs", 0, 0o755),
             ("/Library/Logs/Anathema", 0, 0o755),
         ] {

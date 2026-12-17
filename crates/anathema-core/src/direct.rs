@@ -696,7 +696,7 @@ mod tests {
         for p in ["/Library", "/Library/LaunchDaemons", "/Library/Anathema", "/Library/Anathema/Updates", "/Library/Logs", "/Library/Logs/Anathema"] {
             assert_eq!(back[p], "d 0:0 755", "{p}");
         }
-        assert_eq!(back["/Library/Anathema/Updates/requests"], "d 0:80 773");
+        assert_eq!(back["/Library/Anathema/Updates/requests"], "d 0:80 1770");
         for p in ["", "/Contents", "/Contents/MacOS", "/Contents/Resources"] {
             assert_eq!(back[&format!("/Applications/Anathema.app{p}")], "d 0:0 755", "{p}");
         }
