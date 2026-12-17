@@ -165,7 +165,7 @@ bool AnaVk::init(std::string &why)
 
 	// robustness2: null descriptors for unbound textures (03 §10.4) and Metal's out-of-bounds texel reads (§10.3)
 	VkPhysicalDeviceRobustness2FeaturesEXT fr2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
-	bool hasRobust2 = false, hasLocalRead = false, hasDivisor = false;
+	bool hasRobust2 = false, hasLocalRead = false, hasDivisor = false, hasLoopLayout = false, hasLoopState = false;
 	const char *prioExt = nullptr;
 	VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR fdv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR};
 	VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR flr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
@@ -181,6 +181,10 @@ bool AnaVk::init(std::string &why)
 				hasLocalRead = true;
 			else if (!strcmp(e.extensionName, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME))
 				hasDivisor = true;
+			else if (!strcmp(e.extensionName, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME))
+				hasLoopLayout = true;
+			else if (!strcmp(e.extensionName, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME))
+				hasLoopState = true;
 			else if (!strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
 				memoryBudget = true;
 			else if (!strcmp(e.extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME))
@@ -193,7 +197,9 @@ bool AnaVk::init(std::string &why)
 	VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, hasLocalRead ? (void *)&flr : hasDivisor ? (void *)&fdv : hasRobust2 ? (void *)&fr2 : nullptr};
 	VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
 	VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
-	VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
+	VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT fll{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT, &f11};
+	VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT fls{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT, &fll};
+	VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, hasLoopLayout && hasLoopState ? (void *)&fls : (void *)&f11};
 	vkGetPhysicalDeviceFeatures2(phys, &f2);
 	// the T1 floor (spec 04 §4.13)
 	if (!f12.bufferDeviceAddress || !f2.features.shaderInt64 || !f12.vulkanMemoryModel || !f12.timelineSemaphore) {
@@ -255,7 +261,10 @@ bool AnaVk::init(std::string &why)
 	e11.storageBuffer16BitAccess = storage16 = f11.storageBuffer16BitAccess;
 	e11.uniformAndStorageBuffer16BitAccess = f11.uniformAndStorageBuffer16BitAccess;
 	e11.shaderDrawParameters = f11.shaderDrawParameters;
-	VkPhysicalDeviceFeatures2 e2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &e11};
+	feedbackLoop = fll.attachmentFeedbackLoopLayout && fls.attachmentFeedbackLoopDynamicState && !getenv("ANATHEMA_METAL_NO_FEEDBACK_LOOP");
+	VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT ell{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT, &e11, VK_TRUE};
+	VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT els{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT, &ell, VK_TRUE};
+	VkPhysicalDeviceFeatures2 e2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, feedbackLoop ? (void *)&els : (void *)&e11};
 	e2.features.shaderFloat64 = float64 = f2.features.shaderFloat64;
 	e2.features.shaderInt64 = 1;
 	e2.features.shaderInt16 = int16 = f2.features.shaderInt16;
@@ -323,10 +332,14 @@ bool AnaVk::init(std::string &why)
 		if (prioExt && gp.globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR) qci.pNext = &gp;
 	}
 	VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e2};
-	const char *devExts[4];
+	const char *devExts[6];
 	uint32_t nde = 0;
 	if (hasRobust2) devExts[nde++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
 	if (localRead) devExts[nde++] = VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
+	if (feedbackLoop) {
+		devExts[nde++] = VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME;
+		devExts[nde++] = VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME;
+	}
 	if (divisor) devExts[nde++] = VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
 	dci.enabledExtensionCount = nde;
 	dci.ppEnabledExtensionNames = devExts;
@@ -840,11 +853,11 @@ void AnaVk::giveSlot(int kind, uint32_t s)
 	slotFree[kind].push_back(s);
 }
 
-void AnaVk::writeSlot(int kind, uint32_t slot, VkImageView view, VkSampler sampler)
+void AnaVk::writeSlot(int kind, uint32_t slot, VkImageView view, VkSampler sampler, VkImageLayout layout)
 {
 	if (!descSet || slot == UINT32_MAX)
 		return;
-	VkDescriptorImageInfo ii{sampler, view, VK_IMAGE_LAYOUT_GENERAL};
+	VkDescriptorImageInfo ii{sampler, view, layout};
 	VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
 	w.dstSet = descSet;
 	w.dstBinding = (uint32_t)kind;

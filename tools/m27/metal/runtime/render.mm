@@ -226,6 +226,7 @@ struct AnaColorTarget {
 	BOOL _dynStrides;                                                // a layout with MTLBufferLayoutStrideDynamic
 	std::set<uint32_t> _dynStrideSet;                                // those bindings
 	std::vector<uint32_t> _vertexBindings;
+	std::vector<uint32_t> _sampledIdx[2];
 	std::mutex _lock;
 	std::map<AnaRenderVariantKey, VkPipeline> _variants;
 }
@@ -298,6 +299,9 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 		if (!(_fsSamplers = anaConstSamplers(d, _fsInfo, _fsSamplerSlots)))
 			return fail(@"constexpr samplers of the fragment function");
 	}
+	for (int s = 0; s < 2; s++)
+		for (auto &t : (s ? _fsInfo : _vsInfo).textures)
+			for (uint32_t k = 0; !t.unused && k < t.count && t.index + k < ANA_MAX_TEXTURES; k++) _sampledIdx[s].push_back(t.index + k);
 	_targetCount = 0;
 	for (uint32_t i = 0; i < 8; i++) {
 		MTLRenderPipelineColorAttachmentDescriptor *c = desc.colorAttachments[i];
@@ -393,6 +397,7 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	return [NSString stringWithFormat:@"[%s %d/%d %d/%d op %d/%d m%x]", b.blendEnable ? "b" : "-", b.srcColorBlendFactor, b.dstColorBlendFactor,
 	                                  b.srcAlphaBlendFactor, b.dstAlphaBlendFactor, b.colorBlendOp, b.alphaBlendOp, b.colorWriteMask];
 }
+- (const std::vector<uint32_t> &)sampledIndices:(int)stage { return _sampledIdx[stage]; }
 - (uint32_t)fetchedTargets { return _fsInfo.fetchedTargets; }
 - (BOOL)dynamicStrides { return _dynStrides; }
 - (uint32_t)staticStrideOf:(uint32_t)binding // UINT32_MAX: dynamic
@@ -494,6 +499,8 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 		VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
 	};
 	std::vector<VkDynamicState> dynv(dyn, dyn + sizeof dyn / sizeof dyn[0]);
+	if (vk->feedbackLoop)
+		dynv.push_back(VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT);
 	if (_dynStrides)
 		dynv.push_back(VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE);
 	VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
@@ -540,8 +547,10 @@ struct AnaStage {
 	AnaBinding buffers[ANA_MAX_BUFFERS];
 	uint32_t textures[ANA_MAX_TEXTURES], storage[ANA_MAX_TEXTURES];
 	uint32_t samplers[ANA_MAX_SAMPLERS];
+	__unsafe_unretained AnaTexture *texObj[ANA_MAX_TEXTURES]; // kept alive by the command buffer
 	AnaStage()
 	{
+		for (auto &t : texObj) t = nil;
 		for (auto &t : textures) t = 0; // the null descriptors and the default sampler (abi.h)
 		for (auto &t : storage) t = 0;
 		for (auto &s : samplers) s = 0;
@@ -579,11 +588,19 @@ struct AnaStage {
 	VkImageView _colorViews[8];             // the pass's colour attachments, for framebuffer fetch (set 1)
 	AnaRenderVariantKey _passKey;           // its attachment formats
 	VkDescriptorSet _fetchSet;
+	// the open rendering, to end and begin it again in the middle of the pass (splitPass)
+	VkRenderingInfo _ri;
+	VkRenderingAttachmentInfo _riColors[8], _riDepth, _riStencil;
+	std::shared_ptr<AnaImage> _colorImgs[8];
+	BOOL _loop;         // the pass samples a colour target: targets in the feedback-loop layout from here on
+	BOOL _needBarrier;  // textureBarrier since the last split: the next draw that samples a target must see earlier draws
+	BOOL _loopReported;
 	// visibility results (occlusion queries): one query per setVisibilityResultMode span, summed per offset at completion
 	AnaBuffer *_visBuf;
 	VkQueryPool _qpool;
 	uint32_t _qcount;
 	BOOL _qactive;
+	MTLVisibilityResultMode _visMode;
 	std::vector<std::pair<NSUInteger, uint32_t>> _queries; // (offset, query)
 }
 
@@ -623,6 +640,7 @@ struct AnaStage {
 		dims(t, c.level);
 		a.imageView = [t attachmentView:(uint32_t)c.level layer:(uint32_t)(t.textureType == MTLTextureType3D ? c.depthPlane : c.slice)];
 		_colorViews[i] = a.imageView;
+		_colorImgs[i] = t.img;
 		_passKey.color[i] = (int)t.format->vk;
 		a.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		a.loadOp = loadOp(c.loadAction);
@@ -713,6 +731,14 @@ struct AnaStage {
 	ri.pStencilAttachment = _hasStencil ? &stencil : nullptr;
 	_vk->vkCmdBeginRendering(_vkcb, &ri);
 	cb.inRenderPass = YES;
+	_ri = ri;
+	for (uint32_t i = 0; i < 8; i++) _riColors[i] = colors[i];
+	_riDepth = depth;
+	_riStencil = stencil;
+	_ri.pColorAttachments = _riColors;
+	if (_ri.pDepthAttachment) _ri.pDepthAttachment = &_riDepth;
+	if (_ri.pStencilAttachment) _ri.pStencilAttachment = &_riStencil;
+	if (_vk->feedbackLoop) _vk->vkCmdSetAttachmentFeedbackLoopEnableEXT(_vkcb, 0);
 	if (_vk->descSet)
 		_vk->vkCmdBindDescriptorSets(_vkcb, VK_PIPELINE_BIND_POINT_GRAPHICS, _vk->layout, 0, 1, &_vk->descSet, 0, nullptr);
 	if (dt) [_written addObject:dt];
@@ -770,6 +796,7 @@ struct AnaStage {
 	AnaTexture *x = (AnaTexture *)t;
 	_stage[s].textures[i] = x ? x.sampledSlot : 0;
 	_stage[s].storage[i] = x ? x.storageSlot : 0;
+	_stage[s].texObj[i] = x;
 	if (x) {
 		[_cb keepObject:x];
 		if (x.hasSurface) {
@@ -895,6 +922,7 @@ struct AnaStage {
 		anaLog("visibility results: more than %u spans in one encoder", kQueries);
 		return;
 	}
+	_visMode = m;
 	uint32_t q = _qcount++;
 	_queries.push_back({o, q});
 	_vk->vkCmdBeginQuery(_vkcb, _qpool, q, m == MTLVisibilityResultModeCounting && _vk->features.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
@@ -972,7 +1000,7 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 		a.buffer_len[i] = _stage[s].buffers[i].len;
 	}
 	for (int i = 0; i < ANA_MAX_TEXTURES; i++) {
-		a.texture[i] = _stage[s].textures[i];
+		a.texture[i] = _loop && _stage[s].texObj[i] && [self isTarget:_stage[s].texObj[i]] ? _stage[s].texObj[i].loopSlot : _stage[s].textures[i];
 		a.texture_storage[i] = _stage[s].storage[i];
 	}
 	for (int i = 0; i < ANA_MAX_SAMPLERS; i++)
@@ -1032,6 +1060,87 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 	return YES;
 }
 
+// ---- passes that sample their own colour target ----
+// CoreAnimation does this for its destination-reading blend modes and glass on GPUs without programmable blending,
+// with textureBarrier between overlapping draws. The target goes into the feedback-loop layout at the first such draw;
+// a barrier splits the rendering, since a barrier inside it only orders reads of the same pixel and glass reads others.
+- (BOOL)isTarget:(AnaTexture *)t
+{
+	std::shared_ptr<AnaImage> im = t.img;
+	if (!im) return NO;
+	for (uint32_t i = 0; i < _ri.colorAttachmentCount; i++)
+		if (_colorImgs[i] == im) return YES;
+	return NO;
+}
+
+- (void)loopLayout:(BOOL)on
+{
+	if (!_vk->feedbackLoop) return;
+	VkImageMemoryBarrier b[8];
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < _ri.colorAttachmentCount; i++) {
+		AnaImage *im = _colorImgs[i].get();
+		if (!im || !(im->usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)) continue;
+		_riColors[i].imageLayout = on ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT : VK_IMAGE_LAYOUT_GENERAL;
+		bool seen = false;
+		for (uint32_t k = 0; k < i; k++) seen |= _colorImgs[k].get() == im;
+		if (seen) continue;
+		b[n] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+		b[n].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		b[n].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		b[n].oldLayout = on ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+		b[n].newLayout = on ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT : VK_IMAGE_LAYOUT_GENERAL;
+		b[n].srcQueueFamilyIndex = b[n].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b[n].image = im->image;
+		b[n].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+		n++;
+	}
+	if (n)
+		_vk->vkCmdPipelineBarrier(_vkcb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, n, b);
+}
+
+- (void)splitPass:(BOOL)loop
+{
+	BOOL q = _qactive; // a query lives inside one rendering: the rest counts in another one for the same offset
+	NSUInteger qoff = 0;
+	if (q) {
+		qoff = _queries.back().first;
+		_vk->vkCmdEndQuery(_vkcb, _qpool, _queries.back().second);
+		_qactive = NO;
+	}
+	_vk->vkCmdEndRendering(_vkcb);
+	fullBarrier(_vk, _vkcb);
+	if (loop && !_loop) {
+		[self loopLayout:YES];
+		_loop = YES;
+		if (_vk->feedbackLoop) _vk->vkCmdSetAttachmentFeedbackLoopEnableEXT(_vkcb, VK_IMAGE_ASPECT_COLOR_BIT);
+	}
+	for (auto &a : _riColors) a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	_riDepth.loadOp = _riStencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	_vk->vkCmdBeginRendering(_vkcb, &_ri);
+	if (q) [self setVisibilityResultMode:_visMode offset:qoff];
+	_needBarrier = NO;
+}
+
+// before a draw: does its pipeline sample a colour target of this pass?
+- (void)prepareLoop
+{
+	bool samples = false;
+	for (int s = 0; s < 2 && !samples; s++)
+		for (uint32_t i : [_pipe sampledIndices:s])
+			if (_stage[s].texObj[i] && [self isTarget:_stage[s].texObj[i]]) {
+				samples = true;
+				break;
+			}
+	if (!samples || (_loop && !_needBarrier))
+		return;
+	if (_pipe.fetchedTargets && !_loopReported) {
+		_loopReported = YES;
+		anaLog("a draw both fetches and samples its colour target (%s)", _pipe.fsInfo.name.c_str());
+	}
+	[self splitPass:YES];
+}
+
 - (BOOL)prepareDraw:(MTLPrimitiveType)prim
 {
 	if (_ended || !_pipe) {
@@ -1047,6 +1156,7 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 	VkPipeline p = [_pipe variant:key];
 	if (!p)
 		return NO;
+	[self prepareLoop];
 	VkCommandBuffer cb = _vkcb;
 	if (p != _bound) {
 		_vk->vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
@@ -1127,8 +1237,15 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 }
 
 // ---- synchronization and the rest ----
-- (void)textureBarrier {} // draws after the pass reads: one pass, ordered by rasterization; attachments are not sampled at T2
-- (void)memoryBarrierWithScope:(MTLBarrierScope)s afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {}
+- (void)textureBarrier
+{
+	if (gTraceRes) anaTraceRes("textureBarrier");
+	_needBarrier = YES; // at the next draw that samples a target (prepareLoop)
+}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)s afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b
+{
+	if (s & MTLBarrierScopeRenderTargets) [self textureBarrier];
+}
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained *)r count:(NSUInteger)n afterStages:(MTLRenderStages)a
                       beforeStages:(MTLRenderStages)b {}
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)s { [_cb fenceUpdated:(AnaFence *)f]; }
@@ -1163,6 +1280,7 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 	_vk->vkCmdEndRendering(_vkcb);
 	_cb.inRenderPass = NO;
 	fullBarrier(_vk, _vkcb);
+	if (_loop) [self loopLayout:NO];
 	if (_dumpTarget) [_cb dumpTexture:_dumpTarget tag:_dumpPipes ?: @""];
 	for (AnaTexture *t in _dumpSampled)
 		[_cb dumpTexture:t tag:@" (sampled by this pass)"];

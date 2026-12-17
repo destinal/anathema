@@ -40,6 +40,7 @@ struct AnaImage {
 - (VkImageView)attachmentView:(uint32_t)level layer:(uint32_t)layer;
 - (uint32_t)sampledSlot; // bindless indices (0: none, the null descriptor)
 - (uint32_t)storageSlot;
+- (uint32_t)loopSlot; // sampledSlot's view for a pass that also renders to the image (feedback loop layout)
 - (BOOL)hasSurface;
 - (void)setAnaFramebufferOnly:(BOOL)f;
 // staging: reserves n bytes of the command buffer's upload memory, returns their CPU address (and buffer/offset)
@@ -92,6 +93,7 @@ struct AnaRenderVariantKey {
 - (VkPipeline)variant:(const AnaRenderVariantKey &)key;
 @property(nonatomic, readonly) air2spv::KernelInfo vsInfo, fsInfo;
 @property(nonatomic, readonly) AnaMemRef vsConst, fsConst;
+- (const std::vector<uint32_t> &)sampledIndices:(int)stage; // the texture indices the vertex (0) / fragment (1) function has
 - (uint32_t)fetchedTargets; // [[color(n)]] the fragment function reads (bit n)
 - (BOOL)dynamicStrides;      // vertex layouts with MTLBufferLayoutStrideDynamic: strides bound per draw
 - (uint32_t)staticStrideOf:(uint32_t)binding; // UINT32_MAX for a dynamic one

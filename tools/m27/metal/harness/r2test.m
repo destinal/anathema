@@ -3,6 +3,7 @@
 // each compared with a CPU reference. One PASS/FAIL line per case.
 //   r2test [-n FRAMES] [CASE...]      cases: tri, g1, stagein, tex (T2-G3 textures and samplers), t2 (03-T2-xx), surfperf, perf,
 //                                     fconst (function constants: types, index vs name, defined(), guarded paths),
+//                                     selfread (passes sampling their own colour target, with textureBarrier),
 //                                     mpsint (MPSImageIntegral, which WindowServer runs for window shadows, vs the CPU),
 //                                     allocperf (newBuffer/release time by size and storage mode),
 //                                     queuespi (setCompletionQueue:/setSubmissionQueue:/setGPUPriority:, SPI CoreDisplay uses),
@@ -1171,6 +1172,92 @@ static void fconstCases(void)
 	result("fconst", ok, @"got %d %d %d %d, want 255 120 200 191 (bool, int+named, uint, float/half)", px[0], px[1], px[2], px[3]);
 }
 
+// selfread: passes that sample their own colour target, as CoreAnimation's blend modes and glass do on GPUs without
+// programmable blending (Tcim/Tmua/Tmpc... pipelines bind the target as texture 0), ordered with textureBarrier.
+// Without feedback-loop usage on the image NVIDIA reads stale tiles along the edge between a quad's two triangles.
+static NSString *const kSelfSource = @"#include <metal_stdlib>\n"
+	"using namespace metal;\n"
+	"struct VO { float4 p [[position]]; };\n"
+	"vertex VO self_vs(uint v [[vertex_id]], constant float4 &r [[buffer(0)]]) { VO o;\n"
+	"  float2 q = float2((v & 1) ? r.z : r.x, (v & 2) ? r.w : r.y); o.p = float4(q, 0, 1); return o; }\n"
+	"fragment float4 self_init(VO in [[stage_in]]) { uint2 c = uint2(in.p.xy);\n"
+	"  return float4(c.x & 255, c.y & 255, (c.x ^ c.y) & 255, 255) / 255.0; }\n"
+	"fragment float4 self_read(VO in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+	"  float4 d = t.read(uint2(in.p.xy)); return float4(1.0 - d.rgb, 1); }\n"
+	"fragment float4 self_sample(VO in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+	"  constexpr sampler s(coord::pixel, filter::linear); float4 d = t.sample(s, in.p.xy); return float4(1.0 - d.rgb, 1); }\n"
+	"fragment float4 self_shift(VO in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n" // what an earlier draw wrote elsewhere
+	"  float4 d = t.read(uint2(in.p.xy) - uint2(300, 0)); return float4(1.0 - d.rgb, 1); }\n";
+
+static void selfReadCases(void)
+{
+	enum { W = 1200, H = 800, N = 60 };
+	NSError *e = nil;
+	id<MTLLibrary> l = [dev newLibraryWithSource:kSelfSource options:nil error:&e];
+	if (!l) { result("selfread", NO, @"library: %@", e.localizedDescription); return; }
+	id<MTLRenderPipelineState> p[4];
+	NSString *fn[4] = {@"self_init", @"self_read", @"self_sample", @"self_shift"};
+	for (int i = 0; i < 4; i++) {
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = [l newFunctionWithName:@"self_vs"];
+		d.fragmentFunction = [l newFunctionWithName:fn[i]];
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+		if (!(p[i] = [dev newRenderPipelineStateWithDescriptor:d error:&e])) { result("selfread", NO, @"pipeline: %@", e.localizedDescription); return; }
+	}
+	for (int mode = 1; mode <= 3; mode++) {
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+		td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		td.storageMode = MTLStorageModePrivate;
+		id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+		uint32_t *ref = malloc(W * H * 4);
+		for (int y = 0; y < H; y++)
+			for (int x = 0; x < W; x++) ref[y * W + x] = 0xff000000u | (x & 255) << 16 | (y & 255) << 8 | ((x ^ y) & 255);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		rp.colorAttachments[0].texture = t;
+		rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+		id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+		float full[4] = {-1, -1, 1, 1};
+		[en setRenderPipelineState:p[0]];
+		[en setVertexBytes:full length:16 atIndex:0];
+		[en drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+		[en setRenderPipelineState:p[mode]];
+		[en setFragmentTexture:t atIndex:0];
+		srand(mode);
+		for (int k = 0; k < N; k++) {
+			int w = 8 + rand() % 290, h = 8 + rand() % 500, x0 = 300 + rand() % (W - 300 - w), y0 = rand() % (H - h);
+			float r[4] = {2.0f * x0 / W - 1, 1 - 2.0f * y0 / H, 2.0f * (x0 + w) / W - 1, 1 - 2.0f * (y0 + h) / H};
+			[en textureBarrier];
+			[en setVertexBytes:r length:16 atIndex:0];
+			[en drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+			int sh = mode == 3 ? 300 : 0; // w < 300: the source never overlaps the rectangle
+			for (int y = y0; y < y0 + h; y++)
+				for (int x = x0; x < x0 + w; x++) ref[y * W + x] = ref[y * W + x - sh] ^ 0xffffffu;
+		}
+		[en endEncoding];
+		id<MTLBuffer> out = [dev newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
+		id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+		[b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toBuffer:out
+		  destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4];
+		[b endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		const uint32_t *px = out.contents;
+		int bad = 0, bx = -1, by = -1;
+		for (int i = 0; i < W * H; i++)
+			for (int s = 0; s < 32; s += 8)
+				if (abs((int)(px[i] >> s & 255) - (int)(ref[i] >> s & 255)) > (mode == 2 ? 1 : 0)) {
+					if (!bad++) { bx = i % W; by = i / W; }
+					break;
+				}
+		const char *names[4] = {0, "selfread-read", "selfread-sample", "selfread-shift"};
+		result(names[mode], bad == 0 && cb.status == MTLCommandBufferStatusCompleted, @"%d of %d pixels wrong after %d self-reading quads%@", bad, W * H, N,
+		       bad ? [NSString stringWithFormat:@", first at %d,%d", bx, by] : @"");
+		free(ref);
+	}
+}
+
 // mpsint: MPSImageIntegral (public API) on our device against a CPU summed-area table. WindowServer's only compute work
 // on the layer is MPSImage's sum_rgba_rows/sum_rgba_columns (window shadows); black opaque shadows pointed here.
 static void mpsIntCases(void)
@@ -1611,6 +1698,8 @@ int main(int argc, char **argv)
 			t2Cases();
 		if (want(only, @"fconst"))
 			fconstCases();
+		if (want(only, @"selfread"))
+			selfReadCases();
 		if ([only containsObject:@"mpsint"]) // Apple's MPS kernels: only on request
 			mpsIntCases();
 		if ([only containsObject:@"allocperf"]) // a measurement: only on request

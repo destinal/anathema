@@ -69,6 +69,7 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 	AnaTexture *_parent;
 	VkImageView _sampledView, _storageView;
 	uint32_t _sampledSlot, _storageSlot;
+	uint32_t _loopSlot; // 0: not made yet
 	std::mutex _viewLock;
 	std::map<std::pair<uint32_t, uint32_t>, VkImageView> _attachViews; // (level, layer) -> single-subresource view
 	BOOL _framebufferOnly;
@@ -154,6 +155,9 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 		else if (!_fmt->depth && !_fmt->stencil && (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
 			u |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (vk->localRead ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0); // framebuffer fetch
 	}
+	// a pass may sample its own target (R4.8: with textureBarrier); without this usage NVIDIA reads stale tiles
+	if (vk->feedbackLoop && (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && (u & VK_IMAGE_USAGE_SAMPLED_BIT))
+		u |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
 	if ((_usage & MTLTextureUsageShaderWrite) && !(u & VK_IMAGE_USAGE_STORAGE_BIT))
 		anaLog("newTexture: pixel format %lu has no shader writes on this device", (unsigned long)_pf);
 	img->usage = u;
@@ -305,6 +309,7 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 	AnaVk *vk = AnaVk::get();
 	vk->giveSlot(0, _sampledSlot);
 	vk->giveSlot(1, _storageSlot);
+	vk->giveSlot(0, _loopSlot);
 	if (_sampledView) vk->vkDestroyImageView(vk->dev, _sampledView, nullptr);
 	if (_storageView) vk->vkDestroyImageView(vk->dev, _storageView, nullptr);
 	for (auto &v : _attachViews)
@@ -346,7 +351,8 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 	VkImageView v = [self makeView:VK_IMAGE_VIEW_TYPE_2D format:_fmt->vk aspects:asp levels:(uint32_t)_baseLevel + level count:1
 	                        layers:(uint32_t)_baseLayer + layer count:1 mapping:{} usage:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
 	                                                                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-	                                                                     VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT];
+	                                                                     VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+	                                                                     VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT];
 	_attachViews[key] = v;
 	return v;
 }
@@ -380,6 +386,22 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 		vk->writeSlot(0, _sampledSlot, _sampledView, VK_NULL_HANDLE);
 	}
 	return _sampledSlot == UINT32_MAX ? 0 : _sampledSlot;
+}
+
+- (uint32_t)loopSlot
+{
+	uint32_t plain = self.sampledSlot;
+	if (!plain || !(_img->usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT))
+		return plain;
+	std::lock_guard<std::mutex> g(_viewLock);
+	if (!_loopSlot) {
+		AnaVk *vk = self.anaDevice.vk;
+		uint32_t s = vk->takeSlot(0);
+		if (s == UINT32_MAX) return plain;
+		vk->writeSlot(0, s, _sampledView, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT);
+		_loopSlot = s;
+	}
+	return _loopSlot;
 }
 
 - (uint32_t)storageSlot

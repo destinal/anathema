@@ -60,6 +60,8 @@ public:
 	bool nullDescriptor = false, robustImage = false;
 	// framebuffer fetch: VK_KHR_dynamic_rendering_local_read; set 1 = 8 input attachments (colour attachment n at binding n)
 	bool localRead = false;
+	// passes that sample their own colour target (VK_EXT_attachment_feedback_loop_layout + _dynamic_state)
+	bool feedbackLoop = false;
 	bool divisor = false; // VK_KHR/EXT_vertex_attribute_divisor: per-instance step rates above 1
 	// the queue's global priority (VK_KHR/EXT_global_priority), one per process: WindowServer asks for high, so its
 	// composition is not queued behind apps' work on the host GPU; 0 = the driver's default (medium)
@@ -86,7 +88,7 @@ public:
 	VkDescriptorSet descSet = VK_NULL_HANDLE;
 	uint32_t takeSlot(int kind); // kind 0 sampled, 1 storage, 2 sampler, 3/4 texel buffers; UINT32_MAX when full
 	void giveSlot(int kind, uint32_t slot);
-	void writeSlot(int kind, uint32_t slot, VkImageView view, VkSampler sampler);
+	void writeSlot(int kind, uint32_t slot, VkImageView view, VkSampler sampler, VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL);
 	VkPipelineCache pipelineCache = VK_NULL_HANDLE;
 	int memShared = -1, memPrivate = -1;
 	std::string driverName;
