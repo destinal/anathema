@@ -114,10 +114,15 @@ for d in $LD $LA; do for f in $d/com.apple.mediaremoted*.plist $d/com.apple.medi
 say "== fix37"
 fix37
 
-say "== fix39: CoreDisplay IOPresentment off (can't map the IONDRV framebuffer)"
 P=$MP/Library/Preferences/com.apple.CoreDisplay
+if [ -e $W/gpu-accel ]; then
+	# M27_GPU_ACCEL=1 (virtio-3d + anametal): IOPresentment stays on, like gen_cache.py leaving out fix40
+	say "== fix39 left out (M27_GPU_ACCEL=1): CoreDisplay IOPresentment on"
+else
+say "== fix39: CoreDisplay IOPresentment off (can't map the IONDRV framebuffer)"
 /usr/bin/defaults write $P useIOP -bool NO; /usr/bin/defaults write $P useIOP_onIG -bool NO
 /bin/chmod 644 $P.plist; /usr/sbin/chown root:wheel $P.plist
+fi
 
 say "== fix56: no .AppleSetupDone, no /System/Installation (WindowServer lets windows order in before login)"
 /bin/rmdir $MP/System/Installation 2>/dev/null && say "removed System/Installation"

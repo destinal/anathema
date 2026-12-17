@@ -15,7 +15,8 @@ fi
 rm -rf "${D:?}/creds"; mkdir -p "$D/creds"
 cp "$WORK/credentials/user" "$WORK/credentials/shd.b64" "$WORK/credentials/kcpassword" "$D/creds/"
 log "payload: dyld caches"
-[ -f "$D/cache/.done" ] || { rm -rf "${D:?}/cache"; python3 "$P/gen_cache.py" "$D/cache" "$SRC_ROOT/System/Volumes/Preboot/Cryptexes/Rosetta" >&2; : > "$D/cache/.done"; }
+# .done holds the M27_GPU_ACCEL the cache was made for (empty: an older build, made without it)
+{ [ -f "$D/cache/.done" ] && [ "$(sed 's/^$/gpu=0/' "$D/cache/.done")" = "gpu=${M27_GPU_ACCEL:-0}" ]; } || { rm -rf "${D:?}/cache"; python3 "$P/gen_cache.py" "$D/cache" "$SRC_ROOT/System/Volumes/Preboot/Cryptexes/Rosetta" >&2; echo "gpu=${M27_GPU_ACCEL:-0}" > "$D/cache/.done"; }
 rm -rf "${D:?}/bin"  # no Tahoe stand-ins any more: every binary comes from m27aot (../NO_TAHOE.md)
 log "payload: aot builds"
 rm -rf "${D:?}/aot"; mkdir -p "$D/aot"
@@ -23,6 +24,7 @@ cut -f2 "$WORK/aot/list.tsv" | while read -r f; do cp "$WORK/aot/$f" "$D/aot/"; 
 cp "$WORK/aot/list.tsv" "$D/aot/"; cp -R "$WORK/aot/MenuBarAgent.app" "$D/aot/"
 python3 "$P/gen_wallpaper_index.py" "$D/Index.plist" >&2
 cp "$P/guest/apply.sh" "$D/apply.sh"
+if [ "${M27_GPU_ACCEL:-0}" = 1 ]; then : > "$D/gpu-accel"; else rm -f "$D/gpu-accel"; fi  # apply.sh: no fix39
 cp "$P/guest/anathema-bootfix.sh" "$P/guest/com.anathema.bootfix.plist" "$D/"
 stage_bootlog "$D"
 if [ "${M27_BOOTLOG:-0}" = 1 ]; then

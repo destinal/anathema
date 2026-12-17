@@ -10,6 +10,11 @@ Writes OUTDIR/<rel> for every cache file in CACHES (rel = path on the target), r
 Every patch site is checked against its expected original bytes first; any mismatch (a host that isn't 27.3
 26C5056a) stops the build, since the offsets are build specific (re-port with tools/m27/cacheport.py).
 
+M27_GPU_ACCEL=1 (opt-in GPU builds: virtio-3d + anametal) leaves out the patches tagged GPU_OFF, i.e. fix40, so
+CoreDisplay may use IOPresentment again (IOSurface display surfaces, the only way SkyLight keeps CompositorMetal for a
+display; gpu-cleanroom spec 02/03 step 3). Rebuilding from an earlier payload cache that has such a patch puts the
+original bytes back (checked like every other site).
+
 Re-signing (the x86_64 kernel rejects the Rosetta caches' 16 KiB pages): tools/m27/resign_cache.py computes a 4 KiB
 code directory over the patched file; the new superblob is written at codeSignatureOffset (overwriting, the file grows
 if it is bigger, exactly like the fix passes' `dd conv=notrunc`) and its size at header offset 0x30.
@@ -27,7 +32,7 @@ CACHES = [MAIN] + [f'{MAIN}.0{i}' for i in range(1, 7)] + [
 
 # (file, offset, old hex, new hex, what) -- 27.3 26C5056a, INSTALLER_INVENTORY.md section 3 / tools/m27/cache273.md
 PATCHES = [
-    (MAIN, 127250272, '803d16', '31c0c3', 'fix40 CoreDisplay UseIOPresentment() -> false'),
+    (MAIN, 127250272, '803d16', '31c0c3', 'fix40 CoreDisplay UseIOPresentment() -> false'),  # GPU_OFF
     (MAIN, 127477335, '740a', '9090', 'fix42 MetalDevice assert'),
     (MAIN, 96363027, 'e8c030faff', '0f1f440000', 'fix43 SkyLight display-state header decode'),
     (MAIN, 96365144, '05', '7f', 'fix45 mode gate'),
@@ -43,6 +48,10 @@ PATCHES = [
 ]
 
 
+GPU_ACCEL = os.environ.get('M27_GPU_ACCEL', '0') == '1'
+GPU_OFF = {'fix40 CoreDisplay UseIOPresentment() -> false'}
+
+
 def main():
     out = sys.argv[1]
     root = sys.argv[2] if len(sys.argv) > 2 else '/System/Volumes/Preboot/Cryptexes/Rosetta'
@@ -56,6 +65,16 @@ def main():
                     continue
                 f.seek(off)
                 have = f.read(len(old) // 2).hex()
+                if GPU_ACCEL and what in GPU_OFF:
+                    if have == new:  # from an earlier payload cache that has it: restore the original bytes
+                        f.seek(off)
+                        f.write(bytes.fromhex(old))
+                        print(f'restored {rel}+{off} {new}->{old} {what} (M27_GPU_ACCEL=1)')
+                    elif have == old:
+                        print(f'left out {rel}+{off} {what} (M27_GPU_ACCEL=1)')
+                    else:
+                        sys.exit(f'{rel}+{off}: expected {old} or {new}, found {have} ({what})')
+                    continue
                 if have == new:
                     # rebuilding from an earlier payload cache (the host may have moved past 26C5056a): already there
                     print(f'already {rel}+{off} {what}')
