@@ -3,6 +3,7 @@
 #include "../air2spv/abi.h"
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <os/log.h>
@@ -151,6 +152,7 @@ bool AnaVk::init(std::string &why)
 	// robustness2: null descriptors for unbound textures (03 §10.4) and Metal's out-of-bounds texel reads (§10.3)
 	VkPhysicalDeviceRobustness2FeaturesEXT fr2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
 	bool hasRobust2 = false, hasLocalRead = false, hasDivisor = false;
+	const char *prioExt = nullptr;
 	VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR fdv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR};
 	VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR flr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
 	{
@@ -165,6 +167,10 @@ bool AnaVk::init(std::string &why)
 				hasLocalRead = true;
 			else if (!strcmp(e.extensionName, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME))
 				hasDivisor = true;
+			else if (!strcmp(e.extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME))
+				prioExt = VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME;
+			else if (!strcmp(e.extensionName, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) && !prioExt)
+				prioExt = VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME;
 	}
 	fdv.pNext = hasRobust2 ? &fr2 : nullptr;
 	flr.pNext = hasDivisor ? (void *)&fdv : hasRobust2 ? (void *)&fr2 : nullptr;
@@ -290,17 +296,38 @@ bool AnaVk::init(std::string &why)
 	qci.queueFamilyIndex = queueFamily;
 	qci.queueCount = 1;
 	qci.pQueuePriorities = &prio;
+	// high priority for the compositor (setGPUPriority: can only be recorded: Vulkan fixes it per queue at creation);
+	// ANATHEMA_METAL_PRIORITY=high|medium|low overrides, for tests
+	VkDeviceQueueGlobalPriorityCreateInfoKHR gp{VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR};
+	{
+		const char *env = getenv("ANATHEMA_METAL_PRIORITY");
+		gp.globalPriority = env ? (!strcmp(env, "high") ? VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR : !strcmp(env, "low") ? VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR
+		                                                                                     : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR)
+		                        : !strcmp(getprogname(), "WindowServer") ? VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+		if (prioExt && gp.globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR) qci.pNext = &gp;
+	}
 	VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e2};
-	const char *devExts[3];
+	const char *devExts[4];
 	uint32_t nde = 0;
 	if (hasRobust2) devExts[nde++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
 	if (localRead) devExts[nde++] = VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
 	if (divisor) devExts[nde++] = VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
 	dci.enabledExtensionCount = nde;
 	dci.ppEnabledExtensionNames = devExts;
+	if (qci.pNext) devExts[nde++] = prioExt;
 	dci.queueCreateInfoCount = 1;
 	dci.pQueueCreateInfos = &qci;
 	r = vkCreateDevice(phys, &dci, nullptr, &dev);
+	if (qci.pNext && (r == VK_ERROR_NOT_PERMITTED_KHR || r == VK_ERROR_INITIALIZATION_FAILED)) {
+		// a host that refuses the priority (it may need privileges there): the default queue rather than none
+		anaLog("queue priority %d refused by the driver (%d): default priority", (int)gp.globalPriority, (int)r);
+		qci.pNext = nullptr;
+		dci.enabledExtensionCount = --nde;
+		r = vkCreateDevice(phys, &dci, nullptr, &dev);
+	}
+	if (r == VK_SUCCESS && qci.pNext) globalPriority = gp.globalPriority;
+	anaLog("queue global priority: %s (%s)", qci.pNext ? (gp.globalPriority == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR ? "high" : "low") : "default",
+	       prioExt ? prioExt : "no global priority extension");
 	if (r != VK_SUCCESS) {
 		why = "vkCreateDevice failed (" + std::to_string(r) + ")";
 		return false;

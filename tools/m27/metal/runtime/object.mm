@@ -85,6 +85,7 @@ __attribute__((constructor)) static void anaHookUnrecognized(void)
 
 @implementation AnaObject {
 	__weak AnaDevice *_dev;
+	int _responsibleProcess;
 }
 
 - (instancetype)initWithDevice:(AnaDevice *)device
@@ -95,6 +96,10 @@ __attribute__((constructor)) static void anaHookUnrecognized(void)
 }
 
 - (AnaDevice *)anaDevice { return _dev; }
+// SPI WindowServer sets on resources it makes for clients (memory accounting) and reads back; no protected content here
+- (void)setResponsibleProcess:(int)pid { _responsibleProcess = pid; }
+- (int)responsibleProcess { return _responsibleProcess; }
+- (uint64_t)protectionOptions { return 0; }
 - (uint64_t)globalTraceObjectID // SPI: an id unique to the object (capture/trace tools and MPS ask for it)
 {
 	static std::atomic<uint64_t> next{1};

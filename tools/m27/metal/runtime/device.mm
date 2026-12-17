@@ -352,6 +352,8 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isHeadless { return NO; }
 - (BOOL)isRemovable { return NO; }
+// WindowServer and ControlCenter ask; no multiview/amplification in the translator, so only the trivial count
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
 - (MTLDeviceLocation)location { return MTLDeviceLocationBuiltIn; }
 - (NSUInteger)locationNumber { return 0; }
 - (uint64_t)maxTransferRate { return 0; }

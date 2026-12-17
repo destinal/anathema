@@ -9,7 +9,10 @@
 @interface AnaCommandQueue ()
 - (void)committed:(AnaCommandBuffer *)cb;
 - (uint64_t)enqueueSeq;
-@property(nonatomic, readonly) dispatch_queue_t schedQ, doneQ;
+// schedQ: scheduled handlers; doneQ: waits for the GPU, in commit order; handlerQ: completed handlers, in commit order.
+// schedQ and handlerQ run on the client's completion queue when it set one (setCompletionQueue:, SPI), doneQ never
+// does, so a client's serial queue is not held while the GPU works
+@property(nonatomic, readonly) dispatch_queue_t schedQ, doneQ, handlerQ;
 - (void)releaseSlot;
 @end
 

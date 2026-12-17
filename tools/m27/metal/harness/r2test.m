@@ -2,11 +2,13 @@
 // r2test: T2 rendering cases through the public Metal API (spec 06: tier gates T2-G1/G2, shader cases 03-T2-xx),
 // each compared with a CPU reference. One PASS/FAIL line per case.
 //   r2test [-n FRAMES] [CASE...]      cases: tri, g1, stagein, tex (T2-G3 textures and samplers), t2 (03-T2-xx), surfperf, perf,
+//                                     queuespi (setCompletionQueue:/setSubmissionQueue:/setGPUPriority:, SPI CoreDisplay uses),
 //                                     cdlib (CoreDisplay's own metallib, what its MetalDevice builds: gpu-cleanroom spec 01/03)
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/message.h>
 #include <math.h>
 
 static NSString *const kSource = @"#include <metal_stdlib>\n"
@@ -1091,6 +1093,60 @@ static void textureCases(void)
 	}
 }
 
+// queuespi: the command-queue SPI CoreDisplay and WindowServer call on a new queue (gpu-cleanroom spec 03 step 1);
+// signatures from the runtime's protocol descriptions (results/runtime-dump.txt): v@:@, v@:@, c@:Q, Q@:
+static void queueSpiCases(void)
+{
+	id<MTLCommandQueue> q = [dev newCommandQueue];
+	static char key;
+	dispatch_queue_t cq = dispatch_queue_create("r2test.completion", DISPATCH_QUEUE_SERIAL);
+	dispatch_queue_t sq = dispatch_queue_create("r2test.submission", DISPATCH_QUEUE_SERIAL);
+	dispatch_queue_set_specific(cq, &key, (void *)1, NULL);
+	SEL sc = NSSelectorFromString(@"setCompletionQueue:"), ss = NSSelectorFromString(@"setSubmissionQueue:");
+	SEL sp = NSSelectorFromString(@"setGPUPriority:"), gp = NSSelectorFromString(@"getGPUPriority");
+	BOOL has = [q respondsToSelector:sc] && [q respondsToSelector:ss] && [q respondsToSelector:sp] && [q respondsToSelector:gp];
+	if (!has) { result("queuespi", NO, @"selectors missing"); return; }
+	((void (*)(id, SEL, id))objc_msgSend)(q, sc, cq);
+	((void (*)(id, SEL, id))objc_msgSend)(q, ss, sq);
+	BOOL set = ((BOOL (*)(id, SEL, NSUInteger))objc_msgSend)(q, sp, 3);
+	NSUInteger got = ((NSUInteger (*)(id, SEL))objc_msgSend)(q, gp);
+	enum { N = 20 };
+	static int order[N];
+	__block int n = 0;
+	__block BOOL onQueue = YES;
+	NSMutableArray *cbs = [NSMutableArray array];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+	td.usage = MTLTextureUsageRenderTarget;
+	id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+	for (int i = 0; i < N; i++) {
+		id<MTLCommandBuffer> cb = [q commandBuffer];
+		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		rp.colorAttachments[0].texture = t;
+		rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+		[[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+		[cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+			if (!dispatch_get_specific(&key)) onQueue = NO;
+			usleep(1000);
+			order[n++] = i;
+		}];
+		[cb commit];
+		[cbs addObject:cb];
+	}
+	[cbs.lastObject waitUntilCompleted];
+	int seen = n; // every handler before waitUntilCompleted returned (R4.6.22), in commit order
+	BOOL inOrder = seen == N;
+	for (int i = 0; i < seen; i++) inOrder = inOrder && order[i] == i;
+	// commitAndWaitUntilSubmitted (CoreDisplay's call) with the submission queue set
+	id<MTLCommandBuffer> cb = [q commandBuffer];
+	SEL cw = NSSelectorFromString(@"commitAndWaitUntilSubmitted");
+	((void (*)(id, SEL))objc_msgSend)(cb, cw);
+	BOOL scheduled = cb.status >= MTLCommandBufferStatusScheduled;
+	[cb waitUntilCompleted];
+	result("queuespi", onQueue && inOrder && set && got == 3 && scheduled && cb.status == MTLCommandBufferStatusCompleted,
+	       @"handlers on the completion queue %d, %d of %d before waitUntilCompleted in order %d; priority set %d read %lu; "
+	       "commitAndWaitUntilSubmitted scheduled %d", onQueue, seen, N, inOrder, set, (unsigned long)got, scheduled);
+}
+
 // cdlib: CoreDisplay's MetalDevice loads its framework's default.metallib and specialises ViewportToNDC, TextureCopy and
 // ColorFill with function constants, then builds pipelines for BGR10A2Unorm (format 94) first (gpu-cleanroom spec 01 §2,
 // 03 step 1). Black box through the public API only: names, constants and arguments come from Metal's own reflection;
@@ -1324,6 +1380,8 @@ int main(int argc, char **argv)
 			textureCases();
 		if (want(only, @"t2"))
 			t2Cases();
+		if (want(only, @"queuespi"))
+			queueSpiCases();
 		if ([only containsObject:@"cdlib"]) // Apple's library: only on request
 			cdlibCases();
 

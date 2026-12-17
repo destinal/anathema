@@ -816,7 +816,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 {
 	std::lock_guard<std::mutex> g(_hlock);
 	if (_status.load() >= MTLCommandBufferStatusCompleted) {
-		dispatch_async(_queue.doneQ, ^{ block(self); });
+		dispatch_async(_queue.handlerQ, ^{ block(self); });
 		return;
 	}
 	[_completedHandlers addObject:[block copy]];
@@ -953,13 +953,16 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		done = [_completedHandlers copy];
 		[_completedHandlers removeAllObjects];
 	}
-	for (MTLCommandBufferHandler h in done)
-		h(self);
-	_keep.clear();
-	[_objects removeAllObjects]; // retained objects live until completion, handlers included (R4.6.3)
-	dispatch_group_leave(_completedDone);
-	_slotHeld = NO;
-	[_queue releaseSlot];
+	// the handlers on their own serial queue: the next command buffer's GPU wait can start meanwhile
+	dispatch_async(_queue.handlerQ, ^{
+		for (MTLCommandBufferHandler h in done)
+			h(self);
+		self->_keep.clear();
+		[self->_objects removeAllObjects]; // retained objects live until completion, handlers included (R4.6.3)
+		dispatch_group_leave(self->_completedDone);
+		self->_slotHeld = NO;
+		[self->_queue releaseSlot];
+	});
 }
 
 // SPI WindowServer/MPS use: a per-command-buffer dictionary, and commit that returns once the work is submitted
@@ -997,7 +1000,8 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 // ---- command queue ---------------------------------------------------------------------------------------
 
 @implementation AnaCommandQueue {
-	dispatch_queue_t _submitQ, _schedQ, _doneQ;
+	dispatch_queue_t _submitQ, _schedQ, _doneQ, _handlerQ;
+	std::atomic<NSUInteger> _gpuPriority, _backgroundPriority;
 	std::mutex _slotLock;
 	std::condition_variable _slotCv;
 	NSUInteger _slotsFree;
@@ -1012,6 +1016,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		_submitQ = dispatch_queue_create("net.summyt.anathema.metal.submit", DISPATCH_QUEUE_SERIAL);
 		_schedQ = dispatch_queue_create("net.summyt.anathema.metal.scheduled", DISPATCH_QUEUE_SERIAL);
 		_doneQ = dispatch_queue_create("net.summyt.anathema.metal.completed", DISPATCH_QUEUE_SERIAL);
+		_handlerQ = dispatch_queue_create("net.summyt.anathema.metal.handlers", DISPATCH_QUEUE_SERIAL);
 		_slotsFree = n;
 	}
 	return self;
@@ -1019,6 +1024,32 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 
 - (dispatch_queue_t)schedQ { return _schedQ; }
 - (dispatch_queue_t)doneQ { return _doneQ; }
+- (dispatch_queue_t)handlerQ { return _handlerQ; }
+
+// SPI CoreDisplay and WindowServer call right after newCommandQueue (gpu-cleanroom spec 03 step 1, 04 B4). Our serial
+// queues keep the order; the client's queues only decide where (and at which QoS) they run.
+- (void)setCompletionQueue:(dispatch_queue_t)q
+{
+	dispatch_queue_t t = q ?: dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+	dispatch_set_target_queue(_schedQ, t);
+	dispatch_set_target_queue(_handlerQ, t);
+}
+- (void)setSubmissionQueue:(dispatch_queue_t)q { dispatch_set_target_queue(_submitQ, q ?: dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0)); }
+// Vulkan fixes a queue's priority when the device is made (vk.mm: WindowServer's is high), so these are recorded and
+// answered back; YES = accepted
+- (BOOL)setGPUPriority:(NSUInteger)p
+{
+	_gpuPriority = p;
+	static std::once_flag once;
+	std::call_once(once, [&] { anaLog("setGPUPriority:%lu in %s (recorded; the Vulkan queue priority is per process)", (unsigned long)p, getprogname()); });
+	return YES;
+}
+- (BOOL)setGPUPriority:(NSUInteger)p offset:(uint16_t)o { return [self setGPUPriority:p]; }
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)p { _backgroundPriority = p; return YES; }
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)p offset:(uint16_t)o { _backgroundPriority = p; return YES; }
+- (BOOL)_setGPUPriority:(NSUInteger)p backgroundPriority:(NSUInteger)b { _backgroundPriority = b; return [self setGPUPriority:p]; }
+- (NSUInteger)getGPUPriority { return _gpuPriority; }
+- (NSUInteger)getBackgroundGPUPriority { return _backgroundPriority; }
 - (void)releaseSlot
 {
 	{
