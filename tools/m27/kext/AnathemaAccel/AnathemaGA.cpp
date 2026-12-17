@@ -32,6 +32,9 @@ extern "C" IOFramebuffer *fam_pipe_getFramebuffer(const void *pipe) asm("__ZNK18
 extern "C" IOReturn ndrv_getInformationForDisplayMode(void *fb, IODisplayModeID mode, IODisplayModeInformation *info)
     asm("__ZN17IONDRVFramebuffer28getInformationForDisplayModeEiP24IODisplayModeInformation");
 extern "C" void fam_pipe_signalVBLInterrupt(void *pipe, void *ref) asm("__ZN18IOAccelDisplayPipe18signalVBLInterruptEPv");
+// the family's memory object over any memory descriptor (gpu-cleanroom spec 09, section 2)
+extern "C" void *fam_sysmem_withMemoryDescriptor(void *accel, void *resource, IOMemoryDescriptor *md)
+    asm("__ZN16IOAccelSysMemory20withMemoryDescriptorEP22IOGraphicsAccelerator2P16IOAccelResource2P18IOMemoryDescriptor");
 extern "C" void *fam_tx_getPlaneIOSurface(const void *tx, unsigned plane, unsigned index)
     asm("__ZNK30IOAccelDisplayPipeTransaction217getPlaneIOSurfaceEjj");
 // IOSurface (IOSurface.kext) accessors
@@ -72,6 +75,11 @@ static AnaVT gaVT = {vt_IOGraphicsAccelerator2, 351};
 typedef bool (*start_fn)(void *, IOService *);
 
 static bool gAnametal;            // boot-arg anametal non-zero: the display path WindowServer composites through
+// Display pipes (and IOAccelDisplayPipeCapabilities, and type-4 clients) only for virtio-gpu with anametal >= 1 and
+// anaiop >= 1. A pipe makes CoreDisplay keep IOPresentment on and present through it; until our pipe really
+// scans out, that froze std VGA displays with IOPresentment on (Metal team, std-iop A-E). Without a pipe CoreDisplay
+// says "no display pipes are present" and goes back to the framebuffer by itself.
+static bool gPipes;
 static IOService *gGA;             // the accelerator (one per PCI device)
 
 static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
@@ -88,10 +96,15 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 		IOLog("anathema-ga: anametal=%u on PCI %08x (not virtio-gpu): no accelerator here\n", anametal, pciID);
 		return false;
 	}
+	uint32_t anaiop = 0;
+	gPipes = metal && pciID == 0x10501af4 && PE_parse_boot_argn("anaiop", &anaiop, sizeof anaiop) && anaiop;
+	IOLog("anathema-ga: display pipes %s (PCI %08x, anametal %u, anaiop %u)\n", gPipes ? "on" : "off", pciID,
+	      anametal, anaiop);
 	bool ok = ((start_fn)gaVT.family[2 + 184])(self, (IOService *)provider);
 	IOLog("anathema-ga: IOGraphicsAccelerator2::start -> %d, IOAccelIndex %s\n", ok,
 	      ((IOService *)self)->getProperty("IOAccelIndex") ? "set" : "missing");
 	if (ok) {
+		if (!gPipes) ((IOService *)self)->removeProperty("IOAccelDisplayPipeCapabilities");
 		// GPUWrangler pairs a GPU with its accelerator through IOAccelIndex on a registered IOAccelerator
 		if (!((IOService *)self)->getProperty("IOAccelIndex"))
 			((IOService *)self)->setProperty("IOAccelIndex", (unsigned long long)0, 32);
@@ -246,7 +259,7 @@ static uintptr_t ga_populateAccelConfig(void *self, uintptr_t config, uintptr_t,
 	IOLog("anathema-ga: populateAccelConfig(config at self+0x%lx)\n", (unsigned long)(c - (uint8_t *)self));
 	*(uint32_t *)(c + 0x38) = 0x200000;
 	c[0x45] = 0;
-	c[0x47] = 1;
+	c[0x47] = gPipes ? 1 : 0;      // display-pipe user clients (type 4) only where there are pipes
 	*(uint64_t *)(c + 0x48) = 0xf;
 	return 0;
 }
@@ -326,6 +339,10 @@ static uintptr_t dm_foundFramebuffer(void *self, uintptr_t fb, uintptr_t, uintpt
 {
 	IOLog("anathema-ga: dm.found_framebuffer(%s) pipes %d\n", fb ? ((IOService *)fb)->getName() : "null",
 	      *(int *)((char *)self + 0x108));
+	if (!gPipes) {
+		IOLog("anathema-ga: no display pipe for %s (pipes off)\n", fb ? ((IOService *)fb)->getName() : "null");
+		return true;
+	}
 	bool ok = ((dm_found_fn)dmVT.family[2 + 283])(self, (void *)fb);
 	IOLog("anathema-ga: dm.found_framebuffer -> %d\n", ok);
 	return ok;
@@ -635,6 +652,28 @@ static void fb_install60Hz(IOFramebuffer *fb)
 	IOLog("anathema-fb: %s slot %d: refresh 0 now reads as 60 Hz\n", fb->getMetaClass()->getClassName(), slot);
 }
 
+// The pipe is active (transactions accepted) once the family has a memory object for its framebuffer resource:
+// slot 267, initFramebufferResource(index, resource), must return a NEW IOAccelMemory (the family takes the
+// reference and releases it itself) covering the current scan-out (spec 09). Ours: the family's IOAccelSysMemory
+// over the framebuffer's aperture (on virtio-gpu, AnathemaFB's framebuffer in guest memory, which the pipe copies
+// plane 0 into). The accelerator's system-memory factory (slot 332) already makes AnaSysMemory objects.
+static uintptr_t dp_initFramebufferResource(void *self, uintptr_t index, uintptr_t resource, uintptr_t, uintptr_t, uintptr_t)
+{
+	IOFramebuffer *fb = fam_pipe_getFramebuffer(self);
+	IOMemoryDescriptor *md = fb ? (IOMemoryDescriptor *)fb->getApertureRange(kIOFBSystemAperture) : nullptr;
+	void *mem = (md && gGA) ? fam_sysmem_withMemoryDescriptor(gGA, (void *)resource, md) : nullptr;
+	IOLog("anathema-dp: initFramebufferResource(%lu, %p): aperture %llu bytes -> memory %p\n", index, (void *)resource,
+	      md ? (unsigned long long)md->getLength() : 0, mem);
+	OSSafeReleaseNULL(md);         // the memory object keeps its own reference
+	return (uintptr_t)mem;
+}
+// the family has already released the memory object (spec 09): nothing of ours to drop
+static uintptr_t dp_destroyFramebufferResource(void *, uintptr_t index, uintptr_t resource, uintptr_t, uintptr_t, uintptr_t)
+{
+	IOLog("anathema-dp: destroyFramebufferResource(%lu, %p)\n", index, (void *)resource);
+	return 0;
+}
+
 // with anametal: a second after the pipe exists, the framebuffer announces its current mode (see AnathemaFB's
 // "AnathemaFBAnnounceMode"), so the accelerator is enabled and the pipe active without waiting for a mode set
 static thread_call_t gAnnounce;
@@ -699,14 +738,13 @@ DP_LOGGED(dp_disableTxInt, 274, "disableTransactionInterrupt")
 
 void AnaDisplayPipe::installVT()
 {
-	static const int slots[] = {277, 278, 276, 279, 283, 266, 271, 272, 273, 274};
+	static const int slots[] = {277, 278, 276, 279, 283, 266, 271, 272, 273, 274, 267, 268};
 	static void *const fns[] = {(void *)dp_performTransaction, (void *)dp_isTransactionComplete,
 		(void *)dp_validateTransaction, (void *)dp_submitTransaction, (void *)dp_beginTransaction, (void *)dp_init,
-		(void *)dp_enableVBL, (void *)dp_disableVBL, (void *)dp_enableTxInt, (void *)dp_disableTxInt};
-	// initFramebufferResource is not overridden yet: slot 267 (its place by spec 07's vtable order) with the
-	// aperture returned panicked in the family's resource prepare (getPhysicalSegment): its exact slot and the
-	// memory object it wants are to be confirmed (spec 08 question)
-	anaInstallVT(this, dpVT, slots, fns, 10);
+		(void *)dp_enableVBL, (void *)dp_disableVBL, (void *)dp_enableTxInt, (void *)dp_disableTxInt,
+		(void *)dp_initFramebufferResource, (void *)dp_destroyFramebufferResource};
+	// the framebuffer resource hooks (spec 09) only where pipes are on (virtio-gpu, anametal, anaiop)
+	anaInstallVT(this, dpVT, slots, fns, gPipes ? 12 : 10);
 	IOLog("anathema-dp: AnaDisplayPipe %p\n", this);
 }
 ANA_DEFINE_CLASS(AnaDisplayPipe, IOAccelDisplayPipe)
