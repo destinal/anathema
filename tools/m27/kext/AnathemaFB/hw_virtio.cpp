@@ -28,6 +28,7 @@
 // sleeps on a short deadline as well, so a lost interrupt costs time, never a hang. Flushes and 2D transfers are
 // queued without waiting; setup and mode changes wait for their own command. Nothing spins a vCPU on a refresh.
 #include "virtio_gpu.h"
+#include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <kern/thread_call.h>
@@ -672,6 +673,11 @@ static bool bringUp(VGPU *g, bool want3d)
 	if (!(f1 & 1)) { FB_LOG("virtio: not a virtio 1.0 device (features %08x:%08x)", f1, f0); return false; }
 	g->edid = f0 & (1u << F_EDID);
 	g->blob = f0 & (1u << F_BLOB);
+	// whether the host's display shows blob scanouts (the VM's launcher says so: anfb_scanout=1), and whether the
+	// display pipe flips (anapipeflip overrides): read here, on plain 2D devices too (no 3D service there)
+	uint32_t shown = 0, flip = 0;
+	g->scanoutShown = PE_parse_boot_argn("anfb_scanout", &shown, sizeof shown) && shown == 1;
+	g->pipeFlip = PE_parse_boot_argn("anapipeflip", &flip, sizeof flip) ? (flip ? 1 : 0) : -1;
 	g->virgl = want3d && (f0 & (1u << F_VIRGL));
 	g->indirect = f0 & (1u << F_INDIRECT_DESC);
 	g->ctxInit = g->virgl && (f0 & (1u << F_CONTEXT_INIT));
@@ -995,9 +1001,10 @@ static bool refreshHead(VGPU *g, VHead *v)
 		uint64_t since = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time() - v->pipeAt, &since);
 		if (since < 1000000000ull) {
-			// the pipe presents: it sends every frame whole. Whatever else writes the framebuffer in between is
+			// the pipe presents: it sends every frame whole. (A change within 40 ms of its last frame may be its own
+			// next copy in progress: only one older than that is counted.) Whatever else writes the framebuffer in between is
 			// not shown (the host only sees transfers), but say so: two writers alternate on screen otherwise.
-			if (frameSample(v->fbva, stride, v->modeW, mh) != v->pipeSample) {
+			if (since > 40000000ull && frameSample(v->fbva, stride, v->modeW, mh) != v->pipeSample) {
 				uint32_t n = ++v->outsideWrites;
 				if (n <= 5 || (n & (n - 1)) == 0)
 					FB_LOG("virtio: output %u: framebuffer changed outside the display pipe (%u times so far)",
@@ -1146,14 +1153,19 @@ IOReturn vgPipeShow(VGPU *g, uint32_t index, const VPipeFrame &f)
 	s.height = f.h;
 	s.format = FMT_B8G8R8X8;
 	s.stride = f.stride;
-	bool refused = false;
-	if (!g->scanoutOwner[index] && f.w == v->modeW && f.h == v->modeH && vgPipeLookup(g, f, &s)) {
+	bool refused = false, guestBlob = false;
+	bool fits = !g->scanoutOwner[index] && f.w == v->modeW && f.h == v->modeH;
+	bool found = fits && vgPipeLookup(g, f, &s);
+	if (fits && !found) found = guestBlob = vgSurfaceBlob(g, f, &s);     // the surface's own pages, in place
+	if (found) {
 		for (uint32_t i = 0; i < 4; i++) refused |= v->pipeRefused[i] == s.res;
 		if (!refused) {
 			rc = scanoutSet(g, v, index, s);
 			if (rc == kIOReturnSuccess) {
 				v->pipeShown = true;
 				v->pipeAt = mach_absolute_time();
+			} else if (rc == kIOReturnUnsupported && guestBlob) {
+				vgSurfaceBlobRefused(g, s.res);
 			} else if (rc == kIOReturnUnsupported) {
 				v->pipeRefused[v->pipeRefusedNext++ % 4] = s.res;
 				FB_LOG("virtio: output %u: the device does not scan out resource %u: the display pipe copies it",

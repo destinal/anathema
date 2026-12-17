@@ -582,7 +582,8 @@ static uint64_t gSubmitAt, gTxCount, gSumQ, gSumMap, gSumCopy, gSumFlush, gWinSt
 // over a blob's mapping in the host-visible region) is scanned out as the blob by AnathemaFB; nothing is copied.
 // Anything else returns false and is copied. Same layout as AnathemaFB's VPipeFrame (virtio_gpu.h).
 static void dp_summary(uint64_t t3);
-struct DPFrame { uint64_t pa, need; uint32_t sid, w, h, stride, format; OSObject *surface; };
+struct DPFrame { uint64_t pa, need; uint32_t sid, w, h, stride, format; OSObject *surface; IOMemoryDescriptor *md;
+                 uint64_t mdOffset; };
 static const OSSymbol *gShowSym, *gHVSym, *gReleaseSym;
 static uint64_t gHVBase, gHVLen;
 static bool gHVAsked;
@@ -601,7 +602,7 @@ static bool dp_flip(IOFramebuffer *fb, AnaScanout *sc, void *sfc, IOMemoryDescri
 			gHVBase = gHVLen = 0;
 	}
 	if (!w || !h) return false;
-	DPFrame f = {0, (uint64_t)bpr * (h - 1) + (uint64_t)w * 4, sfc_getSurfaceID(sfc), w, h, bpr, 0, (OSObject *)sfc};
+	DPFrame f = {0, (uint64_t)bpr * (h - 1) + (uint64_t)w * 4, sfc_getSurfaceID(sfc), w, h, bpr, 0, (OSObject *)sfc, md, off};
 	// where the surface's pages are: only worth walking when they start in the host-visible region
 	if (gHVLen && md->prepare() == kIOReturnSuccess) {
 		IOByteCount seg = 0;
@@ -625,7 +626,7 @@ static bool dp_flip(IOFramebuffer *fb, AnaScanout *sc, void *sfc, IOMemoryDescri
 	if (logged < 8 || (r == kIOReturnSuccess) != (gFlips > 0)) {
 		logged++;
 		IOLog("anathema-dp: surface %u: %s (pages %s the host-visible region) -> 0x%x\n", f.sid,
-		      r == kIOReturnSuccess ? "scanned out as its blob" : "copied", f.pa ? "in" : "not in", r);
+		      r == kIOReturnSuccess ? "scanned out in place" : "copied", f.pa ? "in" : "not in", r);
 	}
 	if (r != kIOReturnSuccess) return false;
 	gFlips++;

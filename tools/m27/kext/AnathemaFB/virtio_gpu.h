@@ -114,7 +114,11 @@ struct VGPU {
 	    *binds;                      // IOSurface -> blob (ANVGPU_SURFACE_BIND, under lock)
 	uint32_t bindN;
 	uint64_t guestWired;             // guest blob pages wired for the device (under lock)
+	struct VSurfBlob { OSObject *surface; IOMemoryDescriptor *md; uint32_t res; uint64_t len, used; } surfBlobs[8];
+	                                 // the display pipe's IOSurfaces as guest blobs (under lock; vgSurfaceBlob)
+	bool guestScanoutOff;            // the device refused to scan out a guest blob: the pipe copies
 };
+enum { SURF_BLOBS = 8 };
 
 // the queue (hw_virtio.cpp). A request page: the request, an indirect descriptor table (long requests), the response.
 enum { REQ_INLINE = 768, IND_OFF = 768, IND_MAX = 80, RESP_OFF = 2048, RESP_MAX = 2048 };
@@ -201,7 +205,10 @@ void vgScanoutRelease(VGPU *g, uint32_t index, uint32_t res);
 // the display pipe (AnathemaGA) showing a plane-0 IOSurface whose pixels are a blob: by its binding (sid, surface) or
 // by where its pages are (pa, contiguous for need bytes). vgPipeLookup (virtgpu3d.cpp) fills res and offset of s,
 // under g->lock, called with the output's mode lock held.
-struct VPipeFrame { uint64_t pa, need; uint32_t sid, w, h, stride, format; OSObject *surface; };
+struct VPipeFrame { uint64_t pa, need; uint32_t sid, w, h, stride, format; OSObject *surface;
+                    IOMemoryDescriptor *md; uint64_t mdOffset; };   // md: the surface's pages, mdOffset: its base offset
+bool vgSurfaceBlob(VGPU *g, const VPipeFrame &f, VScanout *s);           // the surface's pages as a guest blob
+void vgSurfaceBlobRefused(VGPU *g, uint32_t res);
 bool vgPipeLookup(VGPU *g, const VPipeFrame &f, VScanout *s);
 IOReturn vgPipeShow(VGPU *g, uint32_t index, const VPipeFrame &f);
 void vgPipeRelease(VGPU *g, uint32_t index);

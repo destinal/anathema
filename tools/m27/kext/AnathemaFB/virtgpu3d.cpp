@@ -159,6 +159,141 @@ bool vgPipeLookup(VGPU *g, const VPipeFrame &f, VScanout *s)
 	return found;
 }
 
+// The display pipe's own GUEST blobs: a plane-0 IOSurface's pages (its memory descriptor, already wired by the
+// accelerator family) as a blob the output can scan out in place. Up to SURF_BLOBS surfaces, each retained (keyed by
+// the object, so a reused surface id never matches) with its pages wired again for the blob's life; the least
+// recently shown one goes when a new one needs room: RESOURCE_UNREF first, unwired once the device has answered.
+static IOBufferMemoryDescriptor *devBuffer(uint64_t len);
+static void surfBlobFree(VGPU *g, VGPU::VSurfBlob &b)
+{
+	ReqResource r = {};
+	r.h = vgHdr(RES_UNREF);
+	r.id = b.res;
+	if (vgCommand(g, &r, sizeof r, sizeof(Hdr), OK_NODATA, "unref surface blob")) {
+		b.md->complete();
+		IOLockLock(g->lock);
+		g->guestWired -= b.len;
+		IOLockUnlock(g->lock);
+	} else
+		FB_LOG("virtgpu: surface blob %u: pages kept, the device did not let go of them", b.res);
+	b.md->release();
+	b.surface->release();
+	b = {};
+}
+
+bool vgSurfaceBlob(VGPU *g, const VPipeFrame &f, VScanout *s)
+{
+	if (!g->blob || g->guestScanoutOff || !f.md || !f.surface) return false;
+	uint64_t now = mach_absolute_time();
+	IOLockLock(g->lock);
+	for (uint32_t i = 0; i < SURF_BLOBS; i++)
+		if (g->surfBlobs[i].surface == f.surface && g->surfBlobs[i].md == f.md) {
+			g->surfBlobs[i].used = now;
+			s->res = g->surfBlobs[i].res;
+			s->offset = f.mdOffset;
+			IOLockUnlock(g->lock);
+			return true;
+		}
+	IOLockUnlock(g->lock);
+	uint64_t len = round_page(f.md->getLength());
+	if (!len || len > (256ull << 20) || f.mdOffset + f.need > len) return false;
+	// room: a free slot, else the least recently used (not what any output shows: never the newest)
+	uint32_t slot = SURF_BLOBS;
+	VGPU::VSurfBlob old = {};
+	IOLockLock(g->lock);
+	for (uint32_t i = 0; i < SURF_BLOBS && slot == SURF_BLOBS; i++)
+		if (!g->surfBlobs[i].surface) slot = i;
+	if (slot == SURF_BLOBS) {
+		slot = 0;
+		for (uint32_t i = 1; i < SURF_BLOBS; i++)
+			if (g->surfBlobs[i].used < g->surfBlobs[slot].used) slot = i;
+		old = g->surfBlobs[slot];
+		g->surfBlobs[slot] = {};
+	}
+	bool room = g->guestWired + len <= max_mem / 4;
+	if (room) g->guestWired += len;
+	IOLockUnlock(g->lock);
+	if (old.surface) surfBlobFree(g, old);
+	if (!room) return false;
+	VGPU::VSurfBlob b = {};
+	b.md = f.md;
+	b.len = len;
+	bool prepared = f.md->prepare(kIODirectionOut) == kIOReturnSuccess, ok = prepared;
+	IOBufferMemoryDescriptor *entries = nullptr;
+	uint32_t runs = 0;
+	for (int pass = 0; ok && pass < 2; pass++) {
+		MemEntry *m = pass ? (MemEntry *)entries->getBytesNoCopy() : nullptr;
+		uint64_t off = 0, rp = 0, rl = 0;
+		runs = 0;
+		while (off < len) {
+			IOByteCount sl = 0;
+			uint64_t pa = f.md->getPhysicalSegment(off, &sl, kIOMemoryMapperNone);
+			if (!pa || !sl) break;
+			if (sl > len - off) sl = (IOByteCount)(len - off);
+			if (rl && rp + rl == pa && rl + sl < 0x80000000ull) rl += sl;
+			else {
+				if (rl) { if (m) m[runs] = {rp, (uint32_t)rl, 0}; runs++; }
+				rp = pa; rl = sl;
+			}
+			off += sl;
+		}
+		if (rl) { if (m) m[runs] = {rp, (uint32_t)rl, 0}; runs++; }
+		if (off < len) ok = false;                          // a hole: not all of it is wired memory
+		if (ok && !pass) {
+			entries = devBuffer((uint64_t)runs * sizeof(MemEntry));
+			ok = entries && entries->prepare() == kIOReturnSuccess;
+			if (!ok) OSSafeReleaseNULL(entries);
+		}
+	}
+	if (ok) {
+		b.res = vgNewResourceId(g);
+		ReqBlob rq = {};
+		rq.h = vgHdr(RES_CREATE_BLOB);
+		rq.id = b.res;
+		rq.blobMem = ANVGPU_BLOB_MEM_GUEST;
+		rq.nr = runs;
+		rq.size = len;
+		ok = vgCommand(g, &rq, sizeof rq, sizeof(Hdr), OK_NODATA, "create surface blob", nullptr, entries,
+		               (uint64_t)runs * sizeof(MemEntry));
+	}
+	if (entries) { entries->complete(); entries->release(); }
+	if (!ok) {
+		// (a blob the device refused to create holds nothing: the pages can be unwired)
+		IOLockLock(g->lock);
+		g->guestWired -= len;
+		IOLockUnlock(g->lock);
+		if (prepared) f.md->complete();
+		return false;
+	}
+	f.md->retain();
+	f.surface->retain();
+	b.surface = f.surface;
+	b.used = now;
+	IOLockLock(g->lock);
+	g->surfBlobs[slot] = b;
+	IOLockUnlock(g->lock);
+	static int logged;
+	if (logged++ < 8)
+		FB_LOG("virtgpu: display pipe: surface pages as guest blob %u (%llu KiB in %u runs)", b.res, len >> 10, runs);
+	s->res = b.res;
+	s->offset = f.mdOffset;
+	return true;
+}
+
+// the device would not scan out a surface blob (virtio-vga-gl answers 0x1200 to guest blobs): no more for this boot
+void vgSurfaceBlobRefused(VGPU *g, uint32_t res)
+{
+	VGPU::VSurfBlob b = {};
+	IOLockLock(g->lock);
+	bool first = !g->guestScanoutOff;
+	g->guestScanoutOff = true;
+	for (uint32_t i = 0; i < SURF_BLOBS; i++)
+		if (g->surfBlobs[i].res == res) { b = g->surfBlobs[i]; g->surfBlobs[i] = {}; }
+	IOLockUnlock(g->lock);
+	if (first) FB_LOG("virtgpu: the device does not scan out guest blobs: the display pipe copies from now on");
+	if (b.surface) surfBlobFree(g, b);
+}
+
 static void resUnref(VRes *r)
 {
 	if (r && !--r->refs) IODelete(r, VRes, 1);
@@ -237,18 +372,24 @@ void vg3dDeviceUp(VGPU *g)
 	if (g->irqMode == VGPU_IRQ_MSI) vgSetQueueVector(g, 0);
 }
 
+// (called with g->lock held, by the wake path)
 void vg3dDeviceLost(VGPU *g)
 {
 	FB_LOG("virtgpu: the device was set up again: every 3D context is gone");
-	OSObject *pinned[MAX_BINDS];
-	uint32_t n = 0;
-	IOLockLock(g->lock);
 	g->blobAtN = 0;
 	for (uint32_t i = 0; i < g->bindN; i++)
-		if (g->binds[i].surface) pinned[n++] = g->binds[i].surface;
+		if (g->binds[i].surface) g->binds[i].surface->release();
 	g->bindN = 0;
-	IOLockUnlock(g->lock);
-	for (uint32_t i = 0; i < n; i++) pinned[i]->release();
+	// the display pipe's surface blobs went with the device: their pages are free to unwire (no RESOURCE_UNREF)
+	for (uint32_t i = 0; i < SURF_BLOBS; i++) {
+		VGPU::VSurfBlob &b = g->surfBlobs[i];
+		if (!b.surface) continue;
+		b.md->complete();
+		g->guestWired -= b.len;
+		b.md->release();
+		b.surface->release();
+		b = {};
+	}
 }
 
 // a fenced submission came back (or was abandoned): its ring has reached the fence, its syncs go up to their values,
@@ -737,11 +878,7 @@ void vg3dPublish(IOService *fb, VGPU *g)
 	s->setProperty("interrupts", g->irqMode == VGPU_IRQ_MSI ? "MSI-X" : g->irqMode == VGPU_IRQ_INTX ? "INTx" : "polled");
 	// Whether the host shows a blob put on the scanout depends on the host's display (QEMU's egl-headless showed
 	// Venus blobs black; Anthem's own window shows them): only the VM's launcher knows, and says so per run.
-	uint32_t shown = 0;
-	g->scanoutShown = PE_parse_boot_argn("anfb_scanout", &shown, sizeof shown) && shown == 1;
 	s->setProperty("AnathemaScanoutShown", g->scanoutShown);
-	uint32_t flip = 0;
-	g->pipeFlip = PE_parse_boot_argn("anapipeflip", &flip, sizeof flip) ? (flip ? 1 : 0) : -1;
 	if (!g->blobAt) g->blobAt = IONew(VGPU::VBlobAt, MAX_BLOBS_AT);
 	if (!g->binds) g->binds = IONew(VGPU::VBind, MAX_BINDS);
 	g->service = s;
