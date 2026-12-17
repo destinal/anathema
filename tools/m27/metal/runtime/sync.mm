@@ -76,6 +76,54 @@ static io_connect_t ksyncConn()
 	return conn;
 }
 
+// ---- display surfaces bound for scanout (ANVGPU_SURFACE_BIND, zero-copy present) ----
+// Agreed with stage 2 except the by-address form (proposed 2026-12-16, pending): the kernel finds the host3d blob
+// from the address of its mapping in this task, so the layer needs no handle of Mesa's connection.
+enum { ANVGPU_SURFACE_BIND = 19, ANVGPU_SURFACE_UNBIND = 20, ANVGPU_PARAM_SURFACE_BIND = 0x10b };
+struct anvgpu_surface_bind {
+	uint32_t iosurface_id;
+	uint32_t flags;
+	uint64_t address; // inside a mapped host3d blob of this task
+	uint32_t stride;
+	uint32_t format;  // ANVGPU_FORMAT_B8G8R8A8
+	uint32_t width, height;
+};
+
+static io_connect_t bindConn()
+{
+	static io_connect_t conn;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		io_connect_t c = 0;
+		if (anvgpu_open(&c) != KERN_SUCCESS) return;
+		if (anvgpu_getparam(c, ANVGPU_PARAM_SURFACE_BIND) != 1) {
+			anaLog("display surfaces: the kernel has no ANVGPU_SURFACE_BIND (copy path only)");
+			IOServiceClose(c);
+			return;
+		}
+		conn = c;
+	});
+	return conn;
+}
+
+bool anaSurfaceBind(uint32_t sid, const void *address, uint32_t stride, uint32_t w, uint32_t h)
+{
+	io_connect_t c = bindConn();
+	if (!c) return false;
+	struct anvgpu_surface_bind b = {sid, 0, (uint64_t)(uintptr_t)address, stride, ANVGPU_FORMAT_B8G8R8A8, w, h};
+	kern_return_t kr = IOConnectCallStructMethod(c, ANVGPU_SURFACE_BIND, &b, sizeof b, nullptr, nullptr);
+	if (kr != KERN_SUCCESS) anaLog("display surface %u: bind refused (0x%x)", sid, kr);
+	return kr == KERN_SUCCESS;
+}
+
+void anaSurfaceUnbind(uint32_t sid)
+{
+	io_connect_t c = bindConn();
+	if (!c) return;
+	uint64_t in = sid;
+	IOConnectCallScalarMethod(c, ANVGPU_SURFACE_UNBIND, &in, 1, nullptr, nullptr);
+}
+
 struct AnaShm {
 	std::atomic<uint64_t> *v = nullptr;
 	std::string name;

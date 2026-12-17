@@ -655,6 +655,46 @@ bool AnaVk::alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why)
 	return true;
 }
 
+bool AnaVk::allocScanout(uint64_t size, AnaAlloc &out, bool *deviceLocal)
+{
+	out = AnaAlloc();
+	out.size = size;
+	out.host = true;
+	VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+	bi.size = size;
+	bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+	if (vkCreateBuffer(dev, &bi, nullptr, &out.buf) != VK_SUCCESS) return false;
+	VkMemoryRequirements req;
+	vkGetBufferMemoryRequirements(dev, out.buf, &req);
+	int type = -1;
+	for (int pass = 0; pass < 2 && type < 0; pass++)
+		for (uint32_t i = 0; i < memProps.memoryTypeCount && type < 0; i++) {
+			VkMemoryPropertyFlags f = memProps.memoryTypes[i].propertyFlags;
+			if ((req.memoryTypeBits >> i & 1) && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
+			    (pass || (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)))
+				type = (int)i;
+		}
+	VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	ai.allocationSize = req.size;
+	ai.memoryTypeIndex = (uint32_t)type;
+	if (type < 0 || vkAllocateMemory(dev, &ai, nullptr, &out.mem) != VK_SUCCESS) {
+		vkDestroyBuffer(dev, out.buf, nullptr);
+		out = AnaAlloc();
+		return false;
+	}
+	vkBindBufferMemory(dev, out.buf, out.mem, 0);
+	if (vkMapMemory(dev, out.mem, 0, VK_WHOLE_SIZE, 0, &out.map) != VK_SUCCESS) {
+		free(out);
+		return false;
+	}
+	*deviceLocal = memProps.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	out.heap = memProps.memoryTypes[type].heapIndex;
+	out.charged = req.size;
+	allocated += req.size;
+	heapUsed[out.heap] += req.size;
+	return true;
+}
+
 void AnaVk::free(AnaAlloc &a)
 {
 	if (a.buf) vkDestroyBuffer(dev, a.buf, nullptr);

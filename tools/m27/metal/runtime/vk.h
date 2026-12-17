@@ -92,6 +92,9 @@ public:
 	std::string driverName;
 
 	bool alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why = nullptr);
+	// a buffer of its own in device-local + host-visible memory when the device has it (else host-visible), mapped:
+	// the linear copy of a display surface that the display pipe can scan out (zero-copy present, ANVGPU_SURFACE_BIND)
+	bool allocScanout(uint64_t size, AnaAlloc &out, bool *deviceLocal);
 	// small buffers share 8 MiB blocks of device memory (one vkAllocateMemory + one map per block instead of per
 	// buffer: on Venus each is a host round trip, host-visible ones a blob as well; spec 04 B5). Each buffer keeps
 	// its own VkBuffer bound at its offset, so its device address and offset-0 uses are unchanged.

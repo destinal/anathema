@@ -95,6 +95,9 @@ NSError *anaError(NSString *domain, NSInteger code, NSString *fmt, ...) NS_FORMA
 // resource tracing (plist key TraceResources or ANATHEMA_METAL_TRACE_RES=1): texture creation, binds, dispatches,
 // blits and CPU reads/writes, to see what a system client (WindowServer) does with the layer; the first 400 events
 // (or the number given instead of 1), then every power of two
+// AnathemaVirtGPU display-surface binding (sync.mm): true if the kernel took it
+bool anaSurfaceBind(uint32_t surfaceID, const void *address, uint32_t stride, uint32_t w, uint32_t h);
+void anaSurfaceUnbind(uint32_t surfaceID);
 extern bool gTraceRes;
 void anaTraceRes(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 const char *anaTexDesc(id t); // "#n 64x64 fmt 80 usage 3 shared iosurface 12" (a per-texture number)

@@ -24,6 +24,10 @@ struct AnaImage {
 	uint32_t plane = 0, lastSeed = 0;
 	AnaAlloc readback;
 	std::mutex surfaceLock;
+	// display surfaces (zero-copy present): a linear copy in scanout-able memory, filled on the GPU after each command
+	// buffer that renders the surface, and bound to the IOSurface ID in the kernel (ANVGPU_SURFACE_BIND)
+	AnaAlloc scanout;
+	bool scanoutTried = false, bound = false;
 	~AnaImage();
 };
 

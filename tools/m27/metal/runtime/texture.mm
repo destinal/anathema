@@ -14,6 +14,8 @@ AnaImage::~AnaImage()
 	if (image) vk->vkDestroyImage(vk->dev, image, nullptr);
 	if (mem) vk->vkFreeMemory(vk->dev, mem, nullptr);
 	if (readback.buf) vk->free(readback);
+	if (bound && surface) anaSurfaceUnbind(IOSurfaceGetID(surface));
+	if (scanout.buf) vk->free(scanout);
 	if (surface) CFRelease(surface);
 }
 
@@ -593,6 +595,21 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 	im->lastSeed = seed;
 }
 
+// a surface the display pipe may show: WindowServer's (or any process with ANATHEMA_METAL_SCANOUT_ALL=1), plane 0, 32-bit
+// BGRA rendered by the GPU, at least 1024x600 (the kernel flips only when the size equals the output mode's)
+- (BOOL)scanoutCandidate
+{
+	// Venus only: its memory is host3d blobs a virtio-gpu scanout can show; elsewhere the copy is pure cost
+	static int mode = getenv("ANATHEMA_METAL_NO_SCANOUT") || self.anaDevice.vk->driverName.find("venus") == std::string::npos ? 0
+	                  : getenv("ANATHEMA_METAL_SCANOUT_ALL")                                                          ? 2
+	                  : !strcmp(getprogname(), "WindowServer")                                                        ? 1
+	                                                                                                                  : 0;
+	AnaImage *im = _img.get();
+	return mode && im && im->surface && im->plane == 0 && im->levels == 1 && im->layers == 1 && im->samples == 1 &&
+	       (im->vkFormat == VK_FORMAT_B8G8R8A8_UNORM || im->vkFormat == VK_FORMAT_B8G8R8A8_SRGB) &&
+	       (im->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && im->extent.width >= 1024 && im->extent.height >= 600;
+}
+
 // after a command buffer wrote the texture: the image into the readback buffer (recorded in cb); returns the block
 // that copies it into the surface when the command buffer has completed
 - (dispatch_block_t)readbackSurfaceIn:(VkCommandBuffer)cb
@@ -620,7 +637,30 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 	c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 	c.imageExtent = {w, h, 1};
 	vk->vkCmdCopyImageToBuffer(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, im->readback.buf, 1, &c);
+	// a display surface: the same frame into its scanout copy, on the GPU (VRAM to VRAM), for the display pipe
+	if ([self scanoutCandidate]) {
+		std::lock_guard<std::mutex> g(im->surfaceLock);
+		if (!im->scanoutTried) {
+			im->scanoutTried = true;
+			bool local = false;
+			if (vk->allocScanout(row * h, im->scanout, &local)) {
+				uint32_t sid = IOSurfaceGetID(im->surface);
+				im->bound = anaSurfaceBind(sid, im->scanout.map, (uint32_t)row, w, h);
+				anaLog("display surface %u %ux%u: scanout copy in %s memory, stride %zu, bound %d", sid, w, h,
+				       local ? "device-local" : "host", row, im->bound);
+			} else
+				anaLog("display surface %ux%u: no scanout memory", w, h);
+		}
+		if (im->scanout.buf)
+			vk->vkCmdCopyImageToBuffer(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, im->scanout.buf, 1, &c);
+	}
+	static bool check = getenv("ANATHEMA_METAL_SCANOUT_CHECK");
 	return ^{
+		if (check && keep->scanout.map) { // debug: the scanout copy must equal the frame
+			size_t bad = 0;
+			for (size_t i = 0; i < row * h; i++) bad += ((const uint8_t *)keep->scanout.map)[i] != ((const uint8_t *)keep->readback.map)[i];
+			anaLog("scanout check %ux%u: %zu bytes differ", w, h, bad);
+		}
 		std::lock_guard<std::mutex> g(keep->surfaceLock);
 		uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		IOSurfaceLock(keep->surface, 0, nullptr);

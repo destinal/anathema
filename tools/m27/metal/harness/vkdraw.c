@@ -77,6 +77,98 @@ static double now(void)
 	return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
+// -L: can a LINEAR B8G8R8A8 colour-attachment image (a display surface) live in host-visible memory that the CPU
+// maps (zero-copy scanout plan, ANVGPU_SURFACE_BIND)? Prints the memory types allowed, the row pitch, and whether a
+// GPU clear is visible through the mapping.
+static int linearProbe;
+static int runLinearProbe(VkPhysicalDevice phys, VkDevice dev, VkQueue q)
+{
+	VkFormatProperties fp;
+	vkGetPhysicalDeviceFormatProperties(phys, VK_FORMAT_B8G8R8A8_UNORM, &fp);
+	printf("B8G8R8A8 linear features 0x%x (colour attachment %d, sampled %d, blend %d)\n", fp.linearTilingFeatures,
+	       !!(fp.linearTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT), !!(fp.linearTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT),
+	       !!(fp.linearTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT));
+	VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+	ii.imageType = VK_IMAGE_TYPE_2D;
+	ii.format = VK_FORMAT_B8G8R8A8_UNORM;
+	ii.extent = (VkExtent3D){1920, 1080, 1};
+	ii.mipLevels = ii.arrayLayers = 1;
+	ii.samples = VK_SAMPLE_COUNT_1_BIT;
+	ii.tiling = VK_IMAGE_TILING_LINEAR;
+	ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	VkImage img;
+	VkResult r = vkCreateImage(dev, &ii, NULL, &img);
+	printf("vkCreateImage linear 1920x1080: %d\n", r);
+	if (r) return 1;
+	VkMemoryRequirements req;
+	vkGetImageMemoryRequirements(dev, img, &req);
+	VkImageSubresource sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
+	VkSubresourceLayout lay;
+	vkGetImageSubresourceLayout(dev, img, &sr, &lay);
+	printf("size %llu align %llu types 0x%x; row pitch %llu offset %llu\n", (unsigned long long)req.size, (unsigned long long)req.alignment,
+	       req.memoryTypeBits, (unsigned long long)lay.rowPitch, (unsigned long long)lay.offset);
+	int pick = -1;
+	for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+		VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+		printf("  type %u heap %u flags 0x%x%s%s%s%s\n", i, mp.memoryTypes[i].heapIndex, f, (req.memoryTypeBits >> i) & 1 ? " ALLOWED" : "",
+		       f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? " device-local" : "", f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ? " host-visible" : "",
+		       f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT ? " cached" : "");
+		if (((req.memoryTypeBits >> i) & 1) && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && (pick < 0 || (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)))
+			pick = (int)i;
+	}
+	if (pick < 0) { printf("no host-visible type for the linear image\n"); return 1; }
+	VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	ai.allocationSize = req.size;
+	ai.memoryTypeIndex = (uint32_t)pick;
+	VkDeviceMemory mem;
+	r = vkAllocateMemory(dev, &ai, NULL, &mem);
+	printf("allocate type %d: %d\n", pick, r);
+	if (r) return 1;
+	vkBindImageMemory(dev, img, mem, 0);
+	void *p = NULL;
+	r = vkMapMemory(dev, mem, 0, VK_WHOLE_SIZE, 0, &p);
+	printf("map: %d at %p\n", r, p);
+	if (r) return 1;
+	memset(p, 0x11, req.size);
+	VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+	VkCommandPool pool;
+	vkCreateCommandPool(dev, &pci, NULL, &pool);
+	VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+	VkCommandBuffer cb;
+	vkAllocateCommandBuffers(dev, &cai, &cb);
+	VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	vkBeginCommandBuffer(cb, &bi);
+	VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+	b.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+	b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	b.oldLayout = VK_IMAGE_LAYOUT_PREINITIALIZED == ii.initialLayout ? VK_IMAGE_LAYOUT_PREINITIALIZED : VK_IMAGE_LAYOUT_UNDEFINED;
+	b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+	b.image = img;
+	b.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+	vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+	VkClearColorValue c = {.float32 = {0.0f, 0.5f, 1.0f, 1.0f}}; // B8G8R8A8: r=0 g=0.5 b=1 -> bytes ff 80 00 ff
+	vkCmdClearColorImage(cb, img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &b.subresourceRange);
+	b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	b.oldLayout = b.newLayout;
+	vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+	vkEndCommandBuffer(cb);
+	VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+	si.commandBufferCount = 1;
+	si.pCommandBuffers = &cb;
+	vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE);
+	vkQueueWaitIdle(q);
+	if (!(mp.memoryTypes[pick].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+		VkMappedMemoryRange mr = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, NULL, mem, 0, VK_WHOLE_SIZE};
+		vkInvalidateMappedMemoryRanges(dev, 1, &mr);
+	}
+	const uint8_t *px = (const uint8_t *)p + lay.offset;
+	const uint8_t *last = px + lay.rowPitch * 1079 + 1919 * 4;
+	printf("first pixel %02x %02x %02x %02x, last %02x %02x %02x %02x (want ff 80 00 ff)\n", px[0], px[1], px[2], px[3], last[0], last[1],
+	       last[2], last[3]);
+	return !(px[0] == 0xff && px[2] == 0 && last[0] == 0xff && last[2] == 0);
+}
+
 int main(int argc, char **argv)
 {
 	const char *want = NULL, *evs = "tri_vs", *efs = "tri_fs";
@@ -86,8 +178,9 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[ai], "-n")) iters = atoi(argv[++ai]);
 		else if (!strcmp(argv[ai], "-e")) { evs = argv[++ai]; efs = argv[++ai]; }
 		else if (!strcmp(argv[ai], "-t")) { texSize = atoi(argv[++ai]); W = H = texSize; }
+		else if (!strcmp(argv[ai], "-L")) linearProbe = 1;
 	}
-	if (argc - ai < 2) { fprintf(stderr, "usage: vkdraw [-d DEVICE] [-n N] [-e VS FS] VS.spv FS.spv\n"); return 2; }
+	if (!linearProbe && argc - ai < 2) { fprintf(stderr, "usage: vkdraw [-d DEVICE] [-n N] [-e VS FS] [-t SIZE] VS.spv FS.spv | vkdraw -L\n"); return 2; }
 
 	VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
 	app.apiVersion = VK_API_VERSION_1_3;
@@ -135,6 +228,7 @@ int main(int argc, char **argv)
 	CK(vkCreateDevice(phys, &dci, NULL, &dev));
 	VkQueue q;
 	vkGetDeviceQueue(dev, 0, 0, &q);
+	if (linearProbe) return runLinearProbe(phys, dev, q);
 
 	// the target: optimal-tiling RGBA8, kept in GENERAL (as the Metal layer does)
 	VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
