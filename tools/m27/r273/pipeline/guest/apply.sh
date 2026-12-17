@@ -115,10 +115,14 @@ say "== fix37"
 fix37
 
 P=$MP/Library/Preferences/com.apple.CoreDisplay
-if [ -e $W/gpu-accel ]; then
-	# M27_GPU_ACCEL=1 (virtio-3d + anametal): IOPresentment stays on, like gen_cache.py leaving out fix40
-	say "== fix39 left out (M27_GPU_ACCEL=1): CoreDisplay IOPresentment on"
+if [ -e $W/gpu-iop ]; then
+	# M27_GPU_ACCEL=1 M27_GPU_IOP=1: IOPresentment on (gen_cache.py left fix40 out). Only for machines whose display pipe
+	# presents: with IOP on, std VGA (AnathemaFB or IONDRVFramebuffer) stays frozen on the boot text, because AnathemaGA
+	# makes a display pipe for every framebuffer and nothing reaches the screen through it yet (results std-iop-A/B/D)
+	say "== fix39 left out (M27_GPU_IOP=1): CoreDisplay IOPresentment on"
 else
+# also in M27_GPU_ACCEL=1 builds: fix40 is out there, so these preferences alone keep IOPresentment off, and deleting
+# them (defaults delete ... useIOP / useIOP_onIG) turns it on for a test
 say "== fix39: CoreDisplay IOPresentment off (can't map the IONDRV framebuffer)"
 /usr/bin/defaults write $P useIOP -bool NO; /usr/bin/defaults write $P useIOP_onIG -bool NO
 /bin/chmod 644 $P.plist; /usr/sbin/chown root:wheel $P.plist

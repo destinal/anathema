@@ -16,7 +16,8 @@ display; gpu-cleanroom spec 02/03 step 3), and applies GPU_ON (CoreDisplay's ven
 class it doesn't know, i.e. AnathemaFB, counts as Intel graphics instead of "unknown", the only vendor that keeps
 both IOPresentment and WSAA on and still gets display-pipe info; spec 05 section 3). Every GPU_ON site is checked with
 its surrounding bytes too. Either way, a site that an earlier payload cache has in the other state is put back,
-so one source cache serves both kinds of build.
+so one source cache serves both kinds of build. IOPresentment itself stays off through fix39's preferences
+unless M27_GPU_IOP=1 too (guest/apply.sh): with IOP on, std VGA does not show the desktop yet.
 
 Re-signing (the x86_64 kernel rejects the Rosetta caches' 16 KiB pages): tools/m27/resign_cache.py computes a 4 KiB
 code directory over the patched file; the new superblob is written at codeSignatureOffset (overwriting, the file grows
