@@ -469,7 +469,15 @@ mod tests {
         w("creds/user", b"anathema\n");
         w("creds/shd.b64", b"YWJj");
         w("cache/System/Library/dyld/dyld_shared_cache_x86_64", b"patched cache");
-        w("aot/list.tsv", &std::fs::read(aot.join("list.tsv")).unwrap());
+        let mut list = std::fs::read(aot.join("list.tsv")).unwrap();
+        for name in crate::build::COMPANION_PROGRAMS {
+            list.extend(format!("Applications/Anathema.app/Contents/MacOS/{name}\t{name}.x86\n").bytes());
+            w(&format!("aot/{name}.x86"), format!("x86 {name}").as_bytes());
+        }
+        w("aot/list.tsv", &list);
+        w("companion/Anathema.app/Contents/Info.plist", b"companion info");
+        w("companion/Anathema.app/Contents/Resources/bundle.json", b"bundle");
+        w("companion/build", b"0123abcd");
         w("aot/usr_bin_armonly.x86", b"x86 build");
         w("Index.plist", b"bplist00");
         // written 0644, as a Windows host would: the volume's modes do not come from here
@@ -683,6 +691,24 @@ mod tests {
         }
         let du = &back["/private/var/db/com.apple.xpc.launchd/disabled.501.plist"];
         assert!(du.contains("com.apple.DiskArbitrationAgent") && du.ends_with(" 0:0 644"), "{du}");
+        // the companion app, install.json and the update helper's job, as pipeline/45-companion.sh lays them out
+        assert_eq!(back["/Applications"], "d 0:80 775");
+        for p in ["/Library", "/Library/LaunchDaemons", "/Library/Anathema", "/Library/Anathema/Updates", "/Library/Logs", "/Library/Logs/Anathema"] {
+            assert_eq!(back[p], "d 0:0 755", "{p}");
+        }
+        assert_eq!(back["/Library/Anathema/Updates/requests"], "d 0:80 773");
+        for p in ["", "/Contents", "/Contents/MacOS", "/Contents/Resources"] {
+            assert_eq!(back[&format!("/Applications/Anathema.app{p}")], "d 0:0 755", "{p}");
+        }
+        for name in crate::build::COMPANION_PROGRAMS {
+            assert_eq!(back[&format!("/Applications/Anathema.app/Contents/MacOS/{name}")], format!("f x86 {name} n1 0:0 755"));
+        }
+        assert_eq!(back["/Applications/Anathema.app/Contents/Info.plist"], "f companion info n1 0:0 644");
+        assert_eq!(back["/Applications/Anathema.app/Contents/Resources/bundle.json"], "f bundle n1 0:0 644");
+        let info = "{\n  \"format\": 1,\n  \"system\": \"0.1.0\",\n  \"build\": \"0123abcd\",\n  \"built\": \"2026-12-06\",\n  \"components\": {\n    \"loader\": \"0.1.0\",\n    \"kexts\": \"0.1.0\",\n    \"kernel\": \"27.3\"\n  },\n  \"previous\": null,\n  \"updated\": null\n}\n";
+        assert_eq!(back["/Library/Anathema/install.json"], format!("f {info} n1 0:0 644"));
+        let daemon = &back["/Library/LaunchDaemons/net.summyt.anathema.updater.plist"];
+        assert!(daemon.contains("<string>/Applications/Anathema.app/Contents/MacOS/anathema-update-helper</string>") && daemon.ends_with(" 0:0 644"), "{daemon}");
         // nothing named by Apple was written on the host: only the blobs and our own files
         let mut stack = vec![inp.clone()];
         while let Some(x) = stack.pop() {

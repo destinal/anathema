@@ -79,6 +79,11 @@ pub(crate) fn assets_dir(a: &Args) -> Result<PathBuf> {
 /// The on-stick disk installer, in the assets folder (tools/m27/r273/usb/app/build.sh, on a Mac).
 pub(crate) const INSTALLER_APP: &str = "M27Installer.app";
 
+/// The companion app every system ships, in the assets folder: apps/companion/make-app.sh's arm64 bundle with its
+/// update helper, built on a Mac. The aot step translates its programs.
+pub(crate) const COMPANION_APP: &str = "Anathema.app";
+pub(crate) const COMPANION_PROGRAMS: [&str; 2] = ["Anathema", "anathema-update-helper"];
+
 /// Size, and sha256 for the small asset files, so that a replaced loader or kext rebuilds what uses it.
 fn fingerprint(p: &Path) -> String {
     let Ok(m) = p.metadata() else { return "missing".into() };
@@ -219,6 +224,12 @@ pub fn run(a: &Args) -> Result<()> {
     need(ctx.assets.join("AnathemaAMFI.kext/Contents/Info.plist"), "the prebuilt AnathemaAMFI.kext (without it third-party apps do not start)")?;
     let installer = ctx.assets.join(INSTALLER_APP);
     need(installer.join("Contents/MacOS/M27Installer"), "the on-stick disk installer, built on macOS (tools/m27/r273/usb/app/build.sh)")?;
+    let companion = ctx.assets.join(COMPANION_APP);
+    let companion_hint = "the companion app with its update helper, built on macOS (apps/companion/make-app.sh)";
+    need(companion.join("Contents/Info.plist"), companion_hint)?;
+    for name in COMPANION_PROGRAMS {
+        need(companion.join("Contents/MacOS").join(name), companion_hint)?;
+    }
     if aot_mode != "none" {
         need(ctx.assets.join(executable("m27aot")), "the m27aot recompiler")?;
         need(ctx.assets.join("rt/aot_rt.c.o"), "m27aot's runtime objects, built on macOS (tools/m27/rt-manifest.sh)")?;
@@ -277,7 +288,7 @@ pub fn run(a: &Args) -> Result<()> {
     // AOT_REV: bumped when importcheck's output changes for the same inputs (2: re-signing keeps the identifier and
     // the entitlements; before, every weakened build lost them)
     const AOT_REV: u32 = 2;
-    let aot_params = format!("r{AOT_REV} {aot_mode} {} {} {:?}", fingerprint(&ctx.assets.join(executable("m27aot"))), fingerprint(&ctx.assets.join("rt")), aot_from);
+    let aot_params = format!("r{AOT_REV} {aot_mode} {} {} {} {:?}", fingerprint(&ctx.assets.join(executable("m27aot"))), fingerprint(&ctx.assets.join("rt")), fingerprint(&companion), aot_from);
     steps.run("aot", "Recompiling Apple's arm64 programs for this PC", &aot_params, || root::aot(&ctx, &aot_mode, aot_from.as_deref(), &aot_dir))?;
 
     let tree = ctx.out.join("tree");
@@ -296,10 +307,12 @@ pub fn run(a: &Args) -> Result<()> {
     if carry && !from_entries {
         return fail("args", "--carry-meta needs --image-from entries", "");
     }
-    // ROOT_REV 2: System/x86Support is left out of the volume; 3: no clock or random values; 4: the disk installer
-    const ROOT_REV: u32 = 4;
+    // ROOT_REV 2: System/x86Support is left out of the volume; 3: no clock or random values; 4: the disk installer; 5: the companion app
+    const ROOT_REV: u32 = 5;
     let installer_stamp = format!("{} {:x}", fingerprint(&installer), Sha256::digest(anathema_rootapply::INSTALLER_SCRIPTS.concat()));
-    let root_params = format!("r{ROOT_REV} {account_stamp} {} {deterministic} {installer_stamp}{}{}", if from_entries { "entries" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
+    let companion_build = crate::rt::commit(&ctx.assets.join("rt"));
+    let companion_stamp = format!("{} {companion_build}", fingerprint(&companion));
+    let root_params = format!("r{ROOT_REV} {account_stamp} {} {deterministic} {installer_stamp} {companion_stamp}{}{}", if from_entries { "entries" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
     if ctx.test_vm && !ctx.assets.join("nocry-adbd").is_file() {
         return fail("assets", "--test-vm needs assets/nocry-adbd (tools/m27/adbd)", "");
     }
@@ -308,7 +321,7 @@ pub fn run(a: &Args) -> Result<()> {
         let _ = std::fs::remove_file(&manifest);
         if from_entries {
             // the root is put together in memory when the volume is written; only the payload goes to disk
-            payload::make(&inputs, &aot_dir, &pay, &account, &installer)?;
+            payload::make(&inputs, &aot_dir, &pay, &account, &installer, &companion, &companion_build)?;
             if ctx.test_vm {
                 payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
             }
@@ -316,7 +329,7 @@ pub fn run(a: &Args) -> Result<()> {
         }
         let base = ctx.out.join("base.jsonl");
         root::assemble(&inputs, &aot_dir, &tree, &base)?;
-        payload::make(&inputs, &aot_dir, &pay, &account, &installer)?;
+        payload::make(&inputs, &aot_dir, &pay, &account, &installer, &companion, &companion_build)?;
         if ctx.test_vm {
             payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
         }

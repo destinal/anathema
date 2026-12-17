@@ -3,7 +3,7 @@ name: native same image
 # Windows and both Linux paths must write the same bytes: the APFS volume, the kernel collection and the EFI
 # partition. A real 26C62 build with the native core, translating only the programs in tools/m27/ci/aot-subset.txt.
 # Only hashes, step names and timings are logged, and the artifacts hold nothing from Apple: our own runtime
-# objects, kexts and loader, and each side's list of hashes.
+# objects, kexts, loader, disk installer and companion app, and each side's list of hashes.
 on:
   push:
     branches: [agent/native-core-26c62]
@@ -51,8 +51,33 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # the companion app lives on main: built there at a pinned commit, with its own make-app.sh (needs Xcode 27)
+  companion:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 1e02907fdd6e672cc95b961cf23a7a82dbb074aa
+          path: companion
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+          targets: aarch64-apple-darwin
+      - name: Anathema.app and its update helper
+        run: |
+          cd companion
+          cargo build --locked --release --target aarch64-apple-darwin -p anathema-update
+          OUT="$RUNNER_TEMP/companion-app" HELPER_BIN="$PWD/target/aarch64-apple-darwin/release/anathema-update-helper" \
+            apps/companion/make-app.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: same-image-companion
+          path: ${{ runner.temp }}/companion-app
+          if-no-files-found: error
+          retention-days: 1
+
   build:
-    needs: inputs
+    needs: [inputs, companion]
     strategy:
       fail-fast: false
       matrix:
@@ -108,6 +133,10 @@ jobs:
       - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
         with:
           name: same-image-inputs
+          path: ${{ runner.temp }}/assets
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
+        with:
+          name: same-image-companion
           path: ${{ runner.temp }}/assets
       - name: Fetch Apple's installer
         run: |

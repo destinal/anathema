@@ -340,8 +340,9 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `app` is the on-stick disk installer (assets/M27Installer.app); every payload carries it.
-pub fn make(inputs: &Path, aot_dir: &Path, out: &Path, account: &Path, app: &Path) -> Result<()> {
+/// `app` is the on-stick disk installer (assets/M27Installer.app) and `companion` the companion app
+/// (assets/Anathema.app), built from commit `build`; every payload carries both.
+pub fn make(inputs: &Path, aot_dir: &Path, out: &Path, account: &Path, app: &Path, companion: &Path, build: &str) -> Result<()> {
     let _ = fs::remove_dir_all(out);
     fs::create_dir_all(out)?;
     fs::create_dir_all(out.join("creds"))?;
@@ -352,6 +353,13 @@ pub fn make(inputs: &Path, aot_dir: &Path, out: &Path, account: &Path, app: &Pat
     }
     // before anything read from Apple's files: the test runs `make` this far without them
     copy_dir(app, &out.join("installer/M27Installer.app"))?;
+    let bundle = out.join("companion/Anathema.app");
+    copy_dir(companion, &bundle)?;
+    // the programs come translated, through aot/list.tsv, and the arm64 signature no longer describes them
+    for d in ["Contents/MacOS", "Contents/_CodeSignature"] {
+        let _ = fs::remove_dir_all(bundle.join(d));
+    }
+    fs::write(out.join("companion/build"), build)?;
     // by the entry list, so a blob store works too; symlinks are followed inside the cryptex
     let rosetta = crate::inputs::Part::load(inputs, "cryptex-rosetta")?;
     for rel in caches() {
@@ -409,16 +417,27 @@ mod tests {
             assert!(!fs::read_to_string(account.join("shd.b64")).unwrap().is_empty());
             assert_eq!(account.join("kcpassword").exists(), autologin);
 
-            // `make` copies the account and the installer app, then stops for want of Apple's files; the rest of the
+            // `make` copies the account and the two apps, then stops for want of Apple's files; the rest of the
             // payload root-apply reads is made up here
             let app = work.join("M27Installer.app");
             fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
             fs::write(app.join("Contents/MacOS/M27Installer"), b"program").unwrap();
             fs::write(app.join("Contents/Info.plist"), b"info").unwrap();
-            assert!(make(&work.join("no-inputs"), &work, &pay, &account, &app).is_err());
+            let companion = work.join("Anathema.app");
+            for (f, text) in [("Contents/MacOS/Anathema", "arm64"), ("Contents/_CodeSignature/CodeResources", "arm64"), ("Contents/Info.plist", "info")] {
+                fs::create_dir_all(companion.join(f).parent().unwrap()).unwrap();
+                fs::write(companion.join(f), text).unwrap();
+            }
+            assert!(make(&work.join("no-inputs"), &work, &pay, &account, &app, &companion, "0123abcd").is_err());
+            assert!(!pay.join("companion/Anathema.app/Contents/MacOS").exists());
             fs::create_dir_all(pay.join("aot/MenuBarAgent.app/Contents")).unwrap();
             fs::write(pay.join("aot/MenuBarAgent.app/Contents/Info.plist"), b"info").unwrap();
-            fs::write(pay.join("aot/list.tsv"), b"").unwrap();
+            let mut list = String::new();
+            for name in crate::build::COMPANION_PROGRAMS {
+                list += &format!("Applications/Anathema.app/Contents/MacOS/{name}\t{name}.x86\n");
+                fs::write(pay.join(format!("aot/{name}.x86")), b"x86").unwrap();
+            }
+            fs::write(pay.join("aot/list.tsv"), list).unwrap();
             fs::write(pay.join("Index.plist"), b"idx").unwrap();
             // a tree an earlier test build left behind
             fs::create_dir_all(tree.join("Library/Preferences")).unwrap();
@@ -434,6 +453,12 @@ mod tests {
             anathema_rootapply::run(&args).unwrap();
             assert!(tree.join("usr/local/m27/M27Installer.app/Contents/MacOS/M27Installer").is_file());
             assert!(tree.join("usr/local/m27/installer-mode").is_file());
+            for f in ["Contents/Info.plist", "Contents/MacOS/Anathema", "Contents/MacOS/anathema-update-helper"] {
+                assert!(tree.join("Applications/Anathema.app").join(f).is_file(), "{f}");
+            }
+            assert!(!tree.join("Applications/Anathema.app/Contents/_CodeSignature").exists());
+            let info = fs::read_to_string(tree.join("Library/Anathema/install.json")).unwrap();
+            assert!(info.contains(r#""build": "0123abcd""#), "{info}");
 
             // the record carries the PBKDF2 blob of exactly this password and salt
             let rec = Value::from_file(tree.join("private/var/db/dslocal/nodes/Default/users/mallory.plist")).unwrap();

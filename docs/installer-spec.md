@@ -42,6 +42,8 @@ Progress events: `step` (id, title), `progress` (done, total, unit), `log` (leve
 
 The install onto the PC's internal disk happens later, from the booted stick (the r273 USB installer app), not
 in these front ends. `build` puts that app on every stick, from `assets/M27Installer.app`.
+`build` also puts the companion app (`/Applications/Anathema.app`, translated from the arm64 bundle in
+`assets/Anathema.app`) and its update daemon into every system.
 
 ## Rules
 
