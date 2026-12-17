@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef CFTypeRef Pipe;
 typedef void (*VBLCallback)(void *refcon, uint64_t v1, uint64_t v2);
@@ -22,7 +23,7 @@ static Pipe (*pCreate)(io_service_t, uint32_t);
 static void (*pRelease)(Pipe);
 static CFTypeRef (*pCopyCaps)(Pipe);
 static IOReturn (*pSetVBLPort)(Pipe, IONotificationPortRef);
-static IOReturn (*pRequestVBL)(Pipe, void *, VBLCallback);
+static IOReturn (*pRequestVBL)(Pipe, VBLCallback, void *);   // (pipe, callback, refcon): spec 06 as corrected
 static IOReturn (*pBegin)(Pipe, uint32_t *);
 static IOReturn (*pSetPlane)(Pipe, uint32_t, IOSurfaceRef, IOSurfaceRef, uint32_t, double, double, double, double);
 static IOReturn (*pSetEmpty)(Pipe, uint32_t);
@@ -41,8 +42,10 @@ static double now_ms(void)
 static int vblCount;
 static uint64_t vblV1[16], vblV2[16];
 static double vblAt[16];
+static uintptr_t vblRefcon[16];
 static void onVBL(void *refcon, uint64_t v1, uint64_t v2)
 {
+	if (vblCount < 16) vblRefcon[vblCount] = (uintptr_t)refcon;
 	if (vblCount < 16) { vblV1[vblCount] = v1; vblV2[vblCount] = v2; vblAt[vblCount] = now_ms(); }
 	vblCount++;
 	CFRunLoopStop(CFRunLoopGetCurrent());
@@ -98,6 +101,15 @@ int main(int argc, char **argv)
 	LOOK(pPostGamma, "IOAccelDisplayPipeTransactionSetPipePostGammaTable");
 	if (!pCreate || !pBegin || !pSetPlane || !pEnd || !pWait || !pRelease) return 1;
 
+	// OPENFB=1: on a machine without WindowServer, open the framebuffer as its server first (what WindowServer
+	// does), so IOFramebuffer sets itself up and the accelerator can see a mode announced (spec 07)
+	io_connect_t fbc = 0;
+	if (getenv("OPENFB")) {
+		io_service_t fbs = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOFramebuffer"));
+		kern_return_t kr = fbs ? IOServiceOpen(fbs, mach_task_self(), 0, &fbc) : KERN_FAILURE;
+		printf("0. framebuffer server connection: 0x%x; waiting 5 s\n", kr);
+		sleep(5);
+	}
 	io_service_t accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
 	if (!accel) { printf("pipeprobe: no IOAccelerator\n"); return 1; }
 	io_name_t cls = "";
@@ -135,20 +147,19 @@ int main(int argc, char **argv)
 		for (int i = 0; i < 10; i++) {
 			int before = vblCount;
 			double a = now_ms();
-			r = pRequestVBL(pipe, (void *)(uintptr_t)i, onVBL);
+			r = pRequestVBL(pipe, onVBL, (void *)(uintptr_t)(0x1000 + i));
 			if (r) { printf("   request %d: 0x%x\n", i, r); break; }
-			if (i == 0) printf("   second request without draining: 0x%x (want 0xe00002d5)\n", pRequestVBL(pipe, NULL, onVBL));
+			if (i == 0) printf("   second request without draining: 0x%x (want 0xe00002d5)\n", pRequestVBL(pipe, onVBL, NULL));
 			CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, true);
 			if (vblCount == before) { printf("   request %d: no callback in 200 ms\n", i); break; }
-			if (i < 16) printf("   VBL %d after %.2f ms: %llu, %llu\n", i, vblAt[i] - a, (unsigned long long)vblV1[i],
-			                   (unsigned long long)vblV2[i]);
+			if (i < 16) printf("   VBL %d after %.2f ms: refcon 0x%lx (want 0x%x), time %llu, next %llu (+%.2f ms)\n", i,
+			                   vblAt[i] - a, (unsigned long)vblRefcon[i], 0x1000 + i, (unsigned long long)vblV1[i],
+			                   (unsigned long long)vblV2[i], (double)(vblV2[i] - vblV1[i]) / 1e6);
 		}
 		printf("   %d VBL callbacks in %.1f ms\n", vblCount, now_ms() - t0);
 	}
 
 	int w = 1920, h = 1080;
-	io_service_t fbs = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOFramebuffer"));
-	(void)fbs;
 	IOSurfaceRef s[2] = {surface(w, h), surface(w, h)};
 	if (!s[0] || !s[1]) { printf("pipeprobe: no IOSurfaces\n"); return 1; }
 	double total = 0, worst = 0;
@@ -200,5 +211,6 @@ int main(int argc, char **argv)
 	CFRelease(s[0]);
 	CFRelease(s[1]);
 	pRelease(pipe);
+	if (fbc) IOServiceClose(fbc);
 	return 0;
 }

@@ -11,6 +11,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include "RuntimeVT.h"
 
@@ -76,6 +77,17 @@ static IOService *gGA;             // the accelerator (one per PCI device)
 static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
 {
 	IOLog("anathema-ga: start on %s\n", ((IOService *)provider)->getName());
+	// The Metal display path (anametal) is for virtio-gpu only. Any other display (QEMU's std VGA, real hardware)
+	// gets no accelerator at all with anametal, so it stays on the software path that works there: an accelerator
+	// with a display pipe but no working Metal device is what CoreDisplay must never see.
+	uint32_t anametal = 0;
+	bool metal = PE_parse_boot_argn("anametal", &anametal, sizeof anametal) && anametal;
+	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, (IOService *)provider);
+	const uint32_t pciID = pci ? pci->configRead32(kIOPCIConfigVendorID) : 0;
+	if (metal && pciID != 0x10501af4) {
+		IOLog("anathema-ga: anametal=%u on PCI %08x (not virtio-gpu): no accelerator here\n", anametal, pciID);
+		return false;
+	}
 	bool ok = ((start_fn)gaVT.family[2 + 184])(self, (IOService *)provider);
 	IOLog("anathema-ga: IOGraphicsAccelerator2::start -> %d, IOAccelIndex %s\n", ok,
 	      ((IOService *)self)->getProperty("IOAccelIndex") ? "set" : "missing");
@@ -86,8 +98,7 @@ static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, 
 		// WindowServer composites with Metal only on a display's own accelerator: GPUWrangler pairs the display with
 		// this one, so the Metal device (the Metal layer's plugin, which works through Vulkan and only takes this
 		// accelerator's registry ID) is named here. Only with the boot-arg anametal non-zero; else nothing changes.
-		uint32_t anametal = 0;
-		if (PE_parse_boot_argn("anametal", &anametal, sizeof anametal) && anametal) {
+		if (metal) {
 			IOService *ga = (IOService *)self;
 			gAnametal = true;
 			gGA = ga;
@@ -624,11 +635,38 @@ static void fb_install60Hz(IOFramebuffer *fb)
 	IOLog("anathema-fb: %s slot %d: refresh 0 now reads as 60 Hz\n", fb->getMetaClass()->getClassName(), slot);
 }
 
+// with anametal: a second after the pipe exists, the framebuffer announces its current mode (see AnathemaFB's
+// "AnathemaFBAnnounceMode"), so the accelerator is enabled and the pipe active without waiting for a mode set
+static thread_call_t gAnnounce;
+static void dp_announce(thread_call_param_t fb, thread_call_param_t)
+{
+	static int tries;
+	const OSSymbol *s = OSSymbol::withCStringNoCopy("AnathemaFBAnnounceMode");
+	IOReturn r = s ? ((IOFramebuffer *)fb)->callPlatformFunction(s, false, nullptr, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+	OSSafeReleaseNULL(s);
+	tries++;
+	// the framebuffer has no work loop until it is first opened: try again every 2 s for a minute
+	if (r == kIOReturnNotReady && tries < 30 && gAnnounce) {
+		uint64_t deadline;
+		clock_interval_to_deadline(2, kSecondScale, &deadline);
+		thread_call_enter_delayed(gAnnounce, deadline);
+		if (tries == 1) IOLog("anathema-dp: mode announce: framebuffer not open yet, trying again\n");
+		return;
+	}
+	IOLog("anathema-dp: mode announce (try %d) -> 0x%x\n", tries, r);
+}
+
 typedef uintptr_t (*dp_init_fn)(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 static uintptr_t dp_init(void *self, uintptr_t accel, uintptr_t dm, uintptr_t fb, uintptr_t index, uintptr_t)
 {
 	uintptr_t r = ((dp_init_fn)dpVT.family[2 + 266])(self, accel, dm, fb, index);
 	IOLog("anathema-dp: init(fb %p, index %lu) -> %lu\n", (void *)fb, index, r & 0xff);
+	if ((r & 0xff) && gAnametal && fb) {
+		if (!gAnnounce) gAnnounce = thread_call_allocate(dp_announce, (thread_call_param_t)fb);
+		uint64_t deadline;
+		clock_interval_to_deadline(1, kSecondScale, &deadline);
+		if (gAnnounce) thread_call_enter_delayed(gAnnounce, deadline);
+	}
 	if (r & 0xff)
 		fb_install60Hz((IOFramebuffer *)fb);
 	if (r && !gVBLPipe) {
@@ -665,6 +703,9 @@ void AnaDisplayPipe::installVT()
 	static void *const fns[] = {(void *)dp_performTransaction, (void *)dp_isTransactionComplete,
 		(void *)dp_validateTransaction, (void *)dp_submitTransaction, (void *)dp_beginTransaction, (void *)dp_init,
 		(void *)dp_enableVBL, (void *)dp_disableVBL, (void *)dp_enableTxInt, (void *)dp_disableTxInt};
+	// initFramebufferResource is not overridden yet: slot 267 (its place by spec 07's vtable order) with the
+	// aperture returned panicked in the family's resource prepare (getPhysicalSegment): its exact slot and the
+	// memory object it wants are to be confirmed (spec 08 question)
 	anaInstallVT(this, dpVT, slots, fns, 10);
 	IOLog("anathema-dp: AnaDisplayPipe %p\n", this);
 }

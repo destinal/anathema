@@ -183,8 +183,9 @@ void AnathemaFB::startHeads(IOService *provider)
 bool AnathemaFB::start(IOService *provider)
 {
 	bool ok = hw.kind == kFBBochs ? bochsStart(&hw) : hw.kind == kFBVirtio ? virtioStart(&hw) : intelStart(&hw);
+	// WindowServer's accelerated state only where the Metal display path exists: virtio-gpu (as AnathemaGA)
 	uint32_t anametal = 0;
-	wsaaTaken = PE_parse_boot_argn("anametal", &anametal, sizeof anametal) && anametal;
+	wsaaTaken = hw.kind == kFBVirtio && PE_parse_boot_argn("anametal", &anametal, sizeof anametal) && anametal;
 	if (ok && hw.kind == kFBVirtio && hw.hwCursor) {
 		cursorTmp = IONew(uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
 		cursorPlane = IONew(uint32_t, FB_CURSOR_DIM * FB_CURSOR_DIM);
@@ -600,6 +601,26 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 	if (name && name->isEqualTo("AnathemaFBFlush")) {
 		if (hw.kind != kFBVirtio) return kIOReturnSuccess;
 		return virtioFlush(&hw) ? kIOReturnSuccess : kIOReturnError;
+	}
+	// "AnathemaFBAnnounceMode" (from AnathemaGA, anametal only): the current mode announced again as a mode-change
+	// pair. The accelerator's display pipe becomes usable only inside a WillChange/DidChange pair it sees after it
+	// exists (gpu-cleanroom spec 07, section 1); ours finished its mode set before the accelerator started, and
+	// without WindowServer (or before it sets a mode) none follows.
+	if (name && name->isEqualTo("AnathemaFBAnnounceMode")) {
+		IOWorkLoop *wl = getWorkLoop();
+		FB_LOG("output %u: mode announce asked (anametal %d, work loop %p)", hw.head, wsaaTaken, wl);
+		if (!wsaaTaken) return kIOReturnNotPermitted;
+		if (!wl) return kIOReturnNotReady;
+		return wl->runAction(
+		    [](OSObject *o, void *, void *, void *, void *) -> IOReturn {
+			    AnathemaFB *fb = (AnathemaFB *)o;
+			    IOReturn a = fb->deliverFramebufferNotification(kIOFBNotifyDisplayModeWillChange);
+			    IOReturn b = fb->deliverFramebufferNotification(kIOFBNotifyDisplayModeDidChange);
+			    FB_LOG("output %u: current mode announced to the accelerator (will change 0x%x, did change 0x%x)",
+			           fb->hw.head, a, b);
+			    return kIOReturnSuccess;
+		    },
+		    this);
 	}
 	return IOFramebuffer::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
