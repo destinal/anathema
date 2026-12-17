@@ -25,6 +25,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/random.h>
 #include <kern/clock.h>
+#include <mach/vm_param.h>
 #include <kern/task_ref.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
@@ -790,7 +791,8 @@ struct ResEntry {
 	uint32_t blobMem, blobFlags, gen;
 	uint64_t size;                   // what the client asked for
 	uint64_t span;                   // page rounded
-	IOBufferMemoryDescriptor *guest; // GUEST / HOST3D_GUEST: the guest pages
+	IOMemoryDescriptor *guest;       // GUEST / HOST3D_GUEST: the guest pages (ours, or the caller's: fromUser)
+	bool fromUser;                   // ANVGPU_BLOB_FROM_MEMORY: pages of the caller's task, wired for the blob
 	IOMemoryDescriptor *hostMd;      // mapped host blob: the host-visible pages
 	IOMemoryMap *map;                // the mapping in the client's task
 	uint64_t shmOff;                 // where in the host-visible region (valid when hostMd)
@@ -833,7 +835,8 @@ class AnathemaVirtGPUUserClient : public IOUserClient {
 	IOReturn getParam(uint64_t p, uint64_t *v);
 	IOReturn getCaps(uint32_t id, uint32_t ver, void *out, uint32_t *size);
 	IOReturn contextInit(const anvgpu_ctx_param *p, uint32_t n);
-	IOReturn createBlob(const anvgpu_create_blob *a, anvgpu_create_blob_out *out);
+	IOReturn createBlob(const anvgpu_create_blob *a, anvgpu_create_blob_out *out, IOMemoryDescriptor *user = nullptr);
+	IOReturn blobFromMemory(const anvgpu_blob_from_memory *m, anvgpu_create_blob_out *out);
 	IOReturn mapRes(uint32_t h, uint64_t *addr, uint64_t *size);
 	IOReturn unmapRes(uint32_t h);
 	IOReturn execbuffer(const anvgpu_execbuffer *e, uint64_t *fence);
@@ -961,6 +964,7 @@ IOReturn AnathemaVirtGPUUserClient::getParam(uint64_t p, uint64_t *v)
 	case ANVGPU_PARAM_SCANOUT_SHOWN: *v = g->scanoutShown; break;
 	case ANVGPU_PARAM_SYNC_SHARE: *v = 1; break;
 	case ANVGPU_PARAM_SURFACE_BIND: *v = 1; break;
+	case ANVGPU_PARAM_BLOB_FROM_MEMORY: *v = g->blob; break;
 	case ANVGPU_PARAM_PIPE_FLIPS: *v = g->pipeFlip > 0 || (g->pipeFlip < 0 && g->scanoutShown); break;
 	default: return kIOReturnBadArgument;
 	}
@@ -1040,7 +1044,8 @@ IOReturn AnathemaVirtGPUUserClient::contextInit(const anvgpu_ctx_param *p, uint3
 	return kIOReturnSuccess;
 }
 
-IOReturn AnathemaVirtGPUUserClient::createBlob(const anvgpu_create_blob *a, anvgpu_create_blob_out *out)
+IOReturn AnathemaVirtGPUUserClient::createBlob(const anvgpu_create_blob *a, anvgpu_create_blob_out *out,
+                                              IOMemoryDescriptor *user)
 {
 	if (!g->blob) return kIOReturnUnsupported;
 	bool guest = a->blob_mem == ANVGPU_BLOB_MEM_GUEST || a->blob_mem == ANVGPU_BLOB_MEM_HOST3D_GUEST;
@@ -1089,15 +1094,29 @@ IOReturn AnathemaVirtGPUUserClient::createBlob(const anvgpu_create_blob *a, anvg
 	IOBufferMemoryDescriptor *entries = nullptr;
 	uint32_t nr = 0;
 	if (guest) {
+		// wired guest memory: per connection, and for the whole device at most a quarter of physical memory
 		IOLockLock(lock);
-		bool room = guestBytes + span <= MAX_GUEST_TOTAL;
-		if (room) guestBytes += span;
+		IOLockLock(g->lock);
+		bool room = guestBytes + span <= MAX_GUEST_TOTAL && g->guestWired + span <= max_mem / 4;
+		if (room) { guestBytes += span; g->guestWired += span; }
+		IOLockUnlock(g->lock);
 		IOLockUnlock(lock);
-		if (!room) { rc = kIOReturnNoResources; goto fail; }
-		e->guest = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut, span,
-		                                                             0x000FFFFFFFFFF000ULL);
-		if (!e->guest || e->guest->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(e->guest); rc = kIOReturnNoMemory; goto fail; }
-		bzero(e->guest->getBytesNoCopy(), span);
+		if (!room) { guest = false; rc = kIOReturnNoResources; goto fail; }
+		if (user) {
+			// the caller's own pages, wired read-write (prepare): pages it has not mapped cannot be named, and a
+			// copy-on-write page is copied before it is wired, so the host sees the pages the task sees, for the
+			// blob's whole life (unwired only after the device lets go)
+			e->fromUser = true;
+			if (user->prepare(kIODirectionInOut) != kIOReturnSuccess) { rc = kIOReturnBadArgument; goto fail; }
+			user->retain();
+			e->guest = user;
+		} else {
+			IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+			    kIODirectionInOut, span, 0x000FFFFFFFFFF000ULL);
+			if (!buf || buf->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(buf); rc = kIOReturnNoMemory; goto fail; }
+			bzero(buf->getBytesNoCopy(), span);
+			e->guest = buf;
+		}
 		// the pages as the device's memory entries, runs merged
 		uint32_t runs = 0;
 		for (int pass = 0; pass < 2; pass++) {
@@ -1174,6 +1193,9 @@ fail:
 		IOLockLock(lock);
 		guestBytes -= span;
 		IOLockUnlock(lock);
+		IOLockLock(g->lock);
+		g->guestWired -= span;
+		IOLockUnlock(g->lock);
 	}
 	IOLockLock(g->lock);
 	resUnref(vr);
@@ -1259,11 +1281,36 @@ void AnathemaVirtGPUUserClient::destroyRes(ResEntry *e)
 		IOLockLock(lock);
 		guestBytes -= e->span;
 		IOLockUnlock(lock);
+		IOLockLock(g->lock);
+		g->guestWired -= e->span;
+		IOLockUnlock(g->lock);
 	}
 	IOLockLock(g->lock);
 	resUnref(e->res);
 	IOLockUnlock(g->lock);
 	IODelete(e, ResEntry, 1);
+}
+
+// ANVGPU_BLOB_FROM_MEMORY: a GUEST blob over pages the caller already has (an IOSurface it has mapped, a buffer),
+// so the host can use them in place (scan them out, import them into Vulkan). Security: only memory mapped in the
+// caller's own task can be named (the descriptor is over the caller's task; prepare fails for anything else); the
+// task can already read and write those pages, and the host gets exactly those pages, which it can reach as guest
+// memory anyway. Wired read-write, so a copy-on-write page is resolved first and the host never sees a page the task
+// no longer has; unwired only after the device answers RESOURCE_UNREF (or the device is reset), so freed memory is
+// never reused under the host. Caps: 64 MiB a blob, 1 GiB wired per connection (with its other guest blobs), a
+// quarter of physical memory for the device.
+IOReturn AnathemaVirtGPUUserClient::blobFromMemory(const anvgpu_blob_from_memory *m, anvgpu_create_blob_out *out)
+{
+	if (!g->blob) return kIOReturnUnsupported;
+	if (m->flags || m->pad || !m->size || (m->address & PAGE_MASK) || (m->size & PAGE_MASK)) return kIOReturnBadArgument;
+	if (m->size > MAX_GUEST_BLOB) return kIOReturnNoResources;
+	if (m->address + m->size < m->address) return kIOReturnBadArgument;
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(m->address, m->size, kIODirectionInOut, task);
+	if (!md) return kIOReturnNoMemory;
+	anvgpu_create_blob a = {ANVGPU_BLOB_MEM_GUEST, 0, m->size, 0, 0, 0, 0};
+	IOReturn rc = createBlob(&a, out, md);
+	md->release();
+	return rc;
 }
 
 IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t *size)
@@ -1819,6 +1866,12 @@ IOReturn AnathemaVirtGPUUserClient::dispatch(uint32_t sel, IOExternalMethodArgum
 			return kIOReturnBadArgument;
 		a->structureOutputSize = sizeof(anvgpu_create_blob_out);
 		return createBlob((const anvgpu_create_blob *)sin, (anvgpu_create_blob_out *)a->structureOutput);
+	case ANVGPU_BLOB_FROM_MEMORY:
+		if (sinLen != sizeof(anvgpu_blob_from_memory) || a->structureOutputSize < sizeof(anvgpu_create_blob_out) ||
+		    !a->structureOutput)
+			return kIOReturnBadArgument;
+		a->structureOutputSize = sizeof(anvgpu_create_blob_out);
+		return blobFromMemory((const anvgpu_blob_from_memory *)sin, (anvgpu_create_blob_out *)a->structureOutput);
 	case ANVGPU_MAP:
 		if (nin != 1 || nout != 2 || in[0] > 0xffffffffull) return kIOReturnBadArgument;
 		return mapRes((uint32_t)in[0], &out[0], &out[1]);

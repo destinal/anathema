@@ -113,6 +113,7 @@ struct VGPU {
 	struct VBind { uint32_t sid, res; uint64_t off; uint32_t stride, format, w, h; void *conn; OSObject *surface; }
 	    *binds;                      // IOSurface -> blob (ANVGPU_SURFACE_BIND, under lock)
 	uint32_t bindN;
+	uint64_t guestWired;             // guest blob pages wired for the device (under lock)
 };
 
 // the queue (hw_virtio.cpp). A request page: the request, an indirect descriptor table (long requests), the response.

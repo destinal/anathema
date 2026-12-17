@@ -40,6 +40,7 @@ enum {
 	ANVGPU_SYNC_IMPORT = 18,       /* scalar in: token lo, hi  out: handle (a new one, in this connection) */
 	ANVGPU_SURFACE_BIND = 19,      /* struct in: anvgpu_surface_bind: the display pipe shows this IOSurface as the blob */
 	ANVGPU_SURFACE_UNBIND = 20,    /* scalar in: IOSurface id (bound by this connection) */
+	ANVGPU_BLOB_FROM_MEMORY = 21,  /* struct in: anvgpu_blob_from_memory  struct out: anvgpu_create_blob_out */
 	ANVGPU_SELECTOR_COUNT
 };
 
@@ -63,6 +64,7 @@ enum {
 	ANVGPU_PARAM_SCANOUT_FLUSHES = 0x108,  /* direct-scanout frames flushed so far */
 	ANVGPU_PARAM_SYNC_SHARE = 0x10a,       /* 1: ANVGPU_SYNC_EXPORT / ANVGPU_SYNC_IMPORT exist */
 	ANVGPU_PARAM_SURFACE_BIND = 0x10b,     /* 1: ANVGPU_SURFACE_BIND / ANVGPU_SURFACE_UNBIND exist */
+	ANVGPU_PARAM_BLOB_FROM_MEMORY = 0x10d, /* 1: ANVGPU_BLOB_FROM_MEMORY exists */
 	ANVGPU_PARAM_PIPE_FLIPS = 0x10c,       /* 1: the display pipe scans bound surfaces out on this boot (the host shows
 	                                          blob scanouts, or boot-arg anapipeflip=1); 0: every frame is copied from
 	                                          the IOSurface's own pages, so they must hold the picture */
@@ -141,6 +143,19 @@ struct anvgpu_scanout {
 	uint32_t format;               /* ANVGPU_FORMAT_* */
 	uint32_t stride;               /* bytes per row in the blob */
 	uint64_t offset;               /* bytes into the blob of the first pixel */
+};
+
+/* ANVGPU_BLOB_FROM_MEMORY: a GUEST blob over memory the caller already has mapped (an IOSurface's pages, a buffer),
+ * page aligned, at most 64 MiB. The pages stay wired, read-write, until the blob is destroyed and the device has let
+ * go of them; the caller may unmap or free its memory meanwhile (the pages are kept). Not mappable through
+ * ANVGPU_MAP (the caller has them already). Counted with the connection's other guest blobs (1 GiB) and the device's
+ * (a quarter of physical memory): kIOReturnNoResources over either. kIOReturnBadArgument: not page aligned, or not
+ * memory of the calling task. Attached to the connection's context when it has one (Venus imports it from there). */
+struct anvgpu_blob_from_memory {
+	uint64_t address;              /* page aligned, in the caller's task */
+	uint64_t size;                 /* bytes, page aligned */
+	uint32_t flags;                /* 0 */
+	uint32_t pad;
 };
 
 /* ANVGPU_SURFACE_BIND: an IOSurface whose pixels the caller keeps in a blob (a Metal layer copying CoreDisplay's
@@ -314,6 +329,14 @@ static inline kern_return_t anvgpu_sync_import(io_connect_t c, const uint64_t to
 	kern_return_t kr = IOConnectCallScalarMethod(c, ANVGPU_SYNC_IMPORT, token, 2, &out, &n);
 	*handle = (uint32_t)out;
 	return kr;
+}
+
+static inline kern_return_t anvgpu_create_blob_from_memory(io_connect_t c, uint64_t address, uint64_t size,
+                                                    struct anvgpu_create_blob_out *out)
+{
+	struct anvgpu_blob_from_memory m = {address, size, 0, 0};
+	size_t got = sizeof *out;
+	return IOConnectCallMethod(c, ANVGPU_BLOB_FROM_MEMORY, NULL, 0, &m, sizeof m, NULL, NULL, out, &got);
 }
 
 static inline kern_return_t anvgpu_surface_bind(io_connect_t c, const struct anvgpu_surface_bind *b)

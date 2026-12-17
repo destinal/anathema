@@ -170,6 +170,18 @@ imports no more. Seen in `anvgpu-test`: round trip, a lower value ignored, reset
 woken by another, a process running as nobody importing and signalling, the sync outliving its creator, the token
 gone after the last close, the miss limit.
 
+**Guest blobs over existing memory.** `ANVGPU_BLOB_FROM_MEMORY` makes a virtio-gpu GUEST blob over pages the
+caller already has mapped (an IOSurface's, a buffer), so the host can use them in place (scan them out, import them
+into Vulkan) instead of receiving copies. Security: only memory mapped in the caller's own task can be named (the
+kernel builds the descriptor over the caller's task and wiring fails for anything else); the task can already read
+and write those pages, and the host gets exactly them, which it can reach as guest memory anyway. The pages are wired
+read-write, so a copy-on-write page is resolved first and the host never sees a page the task no longer has, and they
+stay wired until the device answers RESOURCE_UNREF (or is reset): memory the task frees meanwhile is never reused
+under the host. Caps: 64 MiB a blob, 1 GiB wired per connection (with its other guest blobs), a quarter of physical
+memory for the whole device. Seen in `anvgpu-test` (4G headless): blobs over a buffer and over an IOSurface's pages,
+unaligned, unmapped and read-only memory refused, unmapped or released before the blob is destroyed, the caps,
+a connection closed with blobs alive.
+
 **Display pipe: zero copy.** With display pipes on (`anametal` and `anaiop`), a plane-0 IOSurface whose pixels are a
 virtio-gpu blob is scanned out as that blob (SET_SCANOUT_BLOB), with no copy: either a surface made over a blob's
 mapping in the host-visible region (found by where its pages are), or a surface bound to a blob with
