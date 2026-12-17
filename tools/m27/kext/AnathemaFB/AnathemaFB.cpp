@@ -109,6 +109,7 @@ public:
 	IOItemCount getConnectionCount() override { return 1; }
 	IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override;
 	IOReturn getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value) override;
+	void publishModeSize();
 	IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
 	IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value) override;
 	bool hasDDCConnect(IOIndex index) override { return hw.edidLen != 0; }
@@ -215,6 +216,7 @@ bool AnathemaFB::start(IOService *provider)
 	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
 	sleepWake = registerSleepWakeInterest(systemPower, this);
 	FB_LOG("started: %u modes, current %ux%u", hw.modeCount, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH);
+	publishModeSize();
 	return true;
 }
 
@@ -285,6 +287,23 @@ IOReturn AnathemaFB::enableController()
 	temporaryPowerClampOn();
 	changePowerStateTo(1);
 	return kIOReturnSuccess;
+}
+
+// "AnathemaFBModeSize" = {Width, Height}: the current mode's size in pixels (IOFBCurrentPixelCount counts the
+// blanking too), so a Metal layer can tell a surface the size of the screen (one the display pipe may scan out)
+void AnathemaFB::publishModeSize()
+{
+	const FBMode &m = hw.modes[hw.curMode];
+	OSDictionary *d = OSDictionary::withCapacity(2);
+	OSNumber *w = OSNumber::withNumber(m.srcW, 32), *h = OSNumber::withNumber(m.srcH, 32);
+	if (d && w && h) {
+		d->setObject("Width", w);
+		d->setObject("Height", h);
+		setProperty("AnathemaFBModeSize", d);
+	}
+	OSSafeReleaseNULL(w);
+	OSSafeReleaseNULL(h);
+	OSSafeReleaseNULL(d);
 }
 
 IODeviceMemory *AnathemaFB::getApertureRange(IOPixelAperture aperture)
@@ -376,6 +395,7 @@ IOReturn AnathemaFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
 	bool ok = hw.kind == kFBBochs ? bochsSetMode(&hw, idx) : hw.kind == kFBVirtio ? virtioSetMode(&hw, idx)
 	                                                      : intelSetMode(&hw, idx);
 	FB_LOG("mode %u (%ux%u) %s", (unsigned)id, hw.modes[idx].srcW, hw.modes[idx].srcH, ok ? "set" : "failed");
+	if (ok) publishModeSize();
 	return ok ? kIOReturnSuccess : kIOReturnError;
 }
 
@@ -476,6 +496,8 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 		if (!take) return IOFramebuffer::setAttribute(attribute, value);
 		wsaa = v;
 		setProperty("AnathemaWSAA", (unsigned long long)v, 32);
+		// back to drawing with the CPU (or asleep): a blob the display pipe flipped to is not what is drawn now
+		if (hw.kind == kFBVirtio && st != kIOWSAA_Accelerated && st != kIOWSAA_To_Accelerated) virtioPipeRelease(&hw);
 		return kIOReturnSuccess;
 	}
 	if (attribute != kIOPowerAttribute) return IOFramebuffer::setAttribute(attribute, value);
@@ -636,6 +658,22 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 	if (name && name->isEqualTo("AnathemaFBFlush")) {
 		if (hw.kind != kFBVirtio) return kIOReturnSuccess;
 		return virtioFlush(&hw) ? kIOReturnSuccess : kIOReturnError;
+	}
+	// "AnathemaFBPipeShow" (p1: the display pipe's frame, a VPipeFrame): show it with no copy if it is a blob;
+	// kIOReturnUnsupported (and the pipe copies) otherwise. "AnathemaFBPipeRelease": the pipe stopped presenting.
+	// "AnathemaFBHostVisible" (p1, p2: uint64_t *): where the host-visible region is, physically (0, 0: none).
+	if (name && name->isEqualTo("AnathemaFBPipeShow")) {
+		if (hw.kind != kFBVirtio || !p1) return kIOReturnUnsupported;
+		return virtioPipeShow(&hw, p1);
+	}
+	if (name && name->isEqualTo("AnathemaFBPipeRelease")) {
+		if (hw.kind == kFBVirtio) virtioPipeRelease(&hw);
+		return kIOReturnSuccess;
+	}
+	if (name && name->isEqualTo("AnathemaFBHostVisible")) {
+		if (hw.kind != kFBVirtio || !p1 || !p2) return kIOReturnUnsupported;
+		virtioHostVisible(&hw, (uint64_t *)p1, (uint64_t *)p2);
+		return kIOReturnSuccess;
 	}
 	// "AnathemaFBScanoutMemory" (from AnathemaGA's display pipe): the memory this framebuffer scans out, as a
 	// descriptor of real pages (p1: IOMemoryDescriptor **, retained). The aperture range is a physical-range

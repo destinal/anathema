@@ -81,6 +81,7 @@ static bool gAnametal;            // boot-arg anametal non-zero: the display pat
 // scans out, that froze std VGA displays with IOPresentment on (Metal team, std-iop A-E). Without a pipe CoreDisplay
 // says "no display pipes are present" and goes back to the framebuffer by itself.
 static bool gPipes;
+bool anathemaDisplayPipesOn() { return gPipes; }     // for the AGDC service (AnathemaAccel.cpp)
 static IOService *gGA;             // the accelerator (one per PCI device)
 
 static uintptr_t ga_start(void *self, uintptr_t provider, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
@@ -575,7 +576,64 @@ static void dp_noteSurface(uint32_t id, uint32_t w, uint32_t h, uint32_t fmt, co
 	if (++gLooks <= 20 || was != black)
 		IOLog("anathema-dp: surface %u changed: %s\n", id, black ? "black" : "has a picture");
 }
-static uint64_t gSubmitAt, gTxCount, gSumQ, gSumMap, gSumCopy, gSumFlush, gWinStart;
+static uint64_t gSubmitAt, gTxCount, gSumQ, gSumMap, gSumCopy, gSumFlush, gWinStart, gFlips, gFlipNs;
+
+// Zero copy: a plane-0 surface whose pixels are a virtio-gpu blob (bound to one with ANVGPU_SURFACE_BIND, or made
+// over a blob's mapping in the host-visible region) is scanned out as the blob by AnathemaFB; nothing is copied.
+// Anything else returns false and is copied. Same layout as AnathemaFB's VPipeFrame (virtio_gpu.h).
+static void dp_summary(uint64_t t3);
+struct DPFrame { uint64_t pa, need; uint32_t sid, w, h, stride, format; OSObject *surface; };
+static const OSSymbol *gShowSym, *gHVSym, *gReleaseSym;
+static uint64_t gHVBase, gHVLen;
+static bool gHVAsked;
+static bool dp_flip(IOFramebuffer *fb, AnaScanout *sc, void *sfc, IOMemoryDescriptor *md, uint32_t off, uint32_t w,
+                    uint32_t h, uint32_t bpr, bool *inBlob)
+{
+	uint32_t fmt = sfc_getPixelFormat(sfc);
+	bool fits = w == sc->width && h == sc->height && bpr >= w * 4 && (fmt == 'BGRA' || fmt == 'BGRX');
+	uint64_t t0 = mach_absolute_time();
+	if (!gShowSym) gShowSym = OSSymbol::withCStringNoCopy("AnathemaFBPipeShow");
+	if (!gHVSym) gHVSym = OSSymbol::withCStringNoCopy("AnathemaFBHostVisible");
+	if (!gShowSym || !gHVSym) return false;
+	if (!gHVAsked) {
+		gHVAsked = true;
+		if (fb->callPlatformFunction(gHVSym, false, &gHVBase, &gHVLen, nullptr, nullptr) != kIOReturnSuccess)
+			gHVBase = gHVLen = 0;
+	}
+	if (!w || !h) return false;
+	DPFrame f = {0, (uint64_t)bpr * (h - 1) + (uint64_t)w * 4, sfc_getSurfaceID(sfc), w, h, bpr, 0, (OSObject *)sfc};
+	// where the surface's pages are: only worth walking when they start in the host-visible region
+	if (gHVLen && md->prepare() == kIOReturnSuccess) {
+		IOByteCount seg = 0;
+		addr64_t pa = md->getPhysicalSegment(off, &seg, kIOMemoryMapperNone);
+		if (pa >= gHVBase && pa < gHVBase + gHVLen) {
+			uint64_t done = seg, expect = pa + seg;
+			while (seg && done < f.need) {
+				addr64_t p2 = md->getPhysicalSegment(off + done, &seg, kIOMemoryMapperNone);
+				if (p2 != expect || !seg) break;
+				done += seg;
+				expect += seg;
+			}
+			if (done >= f.need) f.pa = pa;
+			*inBlob = true;
+		}
+		md->complete();
+	}
+	if (!fits) return false;
+	IOReturn r = fb->callPlatformFunction(gShowSym, false, &f, nullptr, nullptr, nullptr);
+	static int logged;
+	if (logged < 8 || (r == kIOReturnSuccess) != (gFlips > 0)) {
+		logged++;
+		IOLog("anathema-dp: surface %u: %s (pages %s the host-visible region) -> 0x%x\n", f.sid,
+		      r == kIOReturnSuccess ? "scanned out as its blob" : "copied", f.pa ? "in" : "not in", r);
+	}
+	if (r != kIOReturnSuccess) return false;
+	gFlips++;
+	uint64_t t1 = mach_absolute_time();
+	gFlipNs += t1 - t0;
+	dp_summary(t1);
+	return true;
+}
 static void dp_noteTiming(uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3)
 {
 	if (gSubmitAt && t0 > gSubmitAt) gSumQ += t0 - gSubmitAt;
@@ -583,18 +641,25 @@ static void dp_noteTiming(uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3)
 	gSumCopy += t2 - t1;
 	gSumFlush += t3 - t2;
 	gTxCount++;
+	dp_summary(t3);
+}
+static void dp_summary(uint64_t t3)
+{
 	uint64_t ns = 0;
 	if (!gWinStart) gWinStart = t3;
 	absolutetime_to_nanoseconds(t3 - gWinStart, &ns);
 	if (ns < 5000000000ull) return;
-	uint64_t q, m, c, f;
-	absolutetime_to_nanoseconds(gSumQ / gTxCount, &q);
-	absolutetime_to_nanoseconds(gSumMap / gTxCount, &m);
-	absolutetime_to_nanoseconds(gSumCopy / gTxCount, &c);
-	absolutetime_to_nanoseconds(gSumFlush / gTxCount, &f);
-	IOLog("anathema-dp: %llu transactions in %llu ms, %u surfaces seen; each: submit to perform %llu us, map %llu us, "
-	      "copy %llu us, flush %llu us\n", gTxCount, ns / 1000000, gSeenN, q / 1000, m / 1000, c / 1000, f / 1000);
-	gTxCount = gSumQ = gSumMap = gSumCopy = gSumFlush = 0;
+	uint64_t q = 0, m = 0, c = 0, f = 0, n = gTxCount ? gTxCount : 1;
+	absolutetime_to_nanoseconds(gSumQ / n, &q);
+	absolutetime_to_nanoseconds(gSumMap / n, &m);
+	absolutetime_to_nanoseconds(gSumCopy / n, &c);
+	absolutetime_to_nanoseconds(gSumFlush / n, &f);
+	uint64_t fl = 0;
+	if (gFlips) absolutetime_to_nanoseconds(gFlipNs / gFlips, &fl);
+	IOLog("anathema-dp: %llu transactions copied in %llu ms, %u surfaces seen; each: submit to perform %llu us, map %llu us, "
+	      "copy %llu us, flush %llu us; %llu flipped (scanned out as a blob), %llu us each\n", gTxCount, ns / 1000000,
+	      gSeenN, q / 1000, m / 1000, c / 1000, f / 1000, gFlips, fl / 1000);
+	gTxCount = gSumQ = gSumMap = gSumCopy = gSumFlush = gFlips = gFlipNs = 0;
 	gWinStart = t3;
 }
 static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
@@ -621,6 +686,16 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 		      sfc_getSurfaceID(sfc), w, h, bpr, sfc_getPixelFormat(sfc), off, md);
 	if (!md)
 		return kIOReturnSuccess;
+	bool inBlob = false;
+	if (dp_flip(fb, sc, sfc, md, off, w, h, bpr, &inBlob))
+		return kIOReturnSuccess;
+	if (inBlob) {
+		// the surface's pages are a blob in the host-visible region, which the processor reads at a few MB/s
+		// (uncached device memory): a copy of a frame would take seconds. Not shown; the output keeps its picture.
+		static int skipped;
+		if (skipped++ < 4) IOLog("anathema-dp: surface %u is a blob the output could not show: not copied\n", sfc_getSurfaceID(sfc));
+		return kIOReturnSuccess;
+	}
 	uint64_t t0 = mach_absolute_time();
 	IOMemoryMap *map = md->map();
 	if (!map)
@@ -826,9 +901,13 @@ static uintptr_t dp_initFramebufferResource(void *self, uintptr_t index, uintptr
 	return (uintptr_t)mem;
 }
 // the family has already released the memory object (spec 09): nothing of ours to drop
-static uintptr_t dp_destroyFramebufferResource(void *, uintptr_t index, uintptr_t resource, uintptr_t, uintptr_t, uintptr_t)
+static uintptr_t dp_destroyFramebufferResource(void *self, uintptr_t index, uintptr_t resource, uintptr_t, uintptr_t, uintptr_t)
 {
 	IOLog("anathema-dp: destroyFramebufferResource(%lu, %p)\n", index, (void *)resource);
+	// the pipe's framebuffer goes (mode change, WindowServer leaving): a blob it flipped to is not shown any more
+	IOFramebuffer *fb = fam_pipe_getFramebuffer(self);
+	if (!gReleaseSym) gReleaseSym = OSSymbol::withCStringNoCopy("AnathemaFBPipeRelease");
+	if (fb && gReleaseSym) fb->callPlatformFunction(gReleaseSym, false, nullptr, nullptr, nullptr, nullptr);
 	return 0;
 }
 

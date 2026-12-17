@@ -6,6 +6,7 @@
 //                              owning the pipe: WindowServer takes it, so a machine without a desktop)
 //   build: clang -target x86_64-apple-macos13 -isysroot SDK -fuse-ld=lld pipeprobe.c -framework IOKit \
 //          -framework IOSurface -framework CoreFoundation -o pipeprobe
+#include "AnathemaVirtGPU.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurface.h>
@@ -68,6 +69,45 @@ static IOSurfaceRef surface(int w, int h)
 }
 
 // frame n: vertical bars whose position moves with n, so consecutive frames differ
+// BLOB=1: the surfaces are made over host3d blobs of a Venus context (IOSurfaceAddress on the blob's mapping, as
+// Mesa's WSI does), so the display pipe can scan the blob out instead of copying (zero copy, route (a))
+static io_connect_t gVG;
+static IOSurfaceRef blobSurface(int w, int h)
+{
+	if (!gVG) {
+		struct anvgpu_ctx_param p[2] = {{ANVGPU_CTX_CAPSET_ID, ANVGPU_CAPSET_VENUS}, {ANVGPU_CTX_NUM_RINGS, 64}};
+		if (anvgpu_open(&gVG) || anvgpu_context_init(gVG, p, 2)) { printf("blob: no Venus context\n"); return NULL; }
+	}
+	int stride = (w * 4 + 255) & ~255;
+	uint64_t size = ((uint64_t)stride * h + 65535) & ~65535ull;
+	struct anvgpu_create_blob b = {ANVGPU_BLOB_MEM_HOST3D, ANVGPU_BLOB_FLAG_MAPPABLE, size, 0, 0, 0, 0};
+	struct anvgpu_create_blob_out o = {0};
+	uint64_t addr = 0, len = 0;
+	kern_return_t kr = anvgpu_create_blob(gVG, &b, &o);
+	if (!kr) {
+		void *m = anvgpu_map(gVG, o.handle, &len);
+		addr = (uint64_t)(uintptr_t)m;
+		if (!m) kr = KERN_FAILURE;
+	}
+	if (kr) { printf("blob: create/map 0x%x\n", kr); return NULL; }
+	long long v[] = {w, h, 4, stride, 'BGRA', (long long)size, (long long)addr};
+	const char *k[] = {"IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerElement", "IOSurfaceBytesPerRow",
+	                   "IOSurfacePixelFormat", "IOSurfaceAllocSize", "IOSurfaceAddress"};
+	CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+	                                                     &kCFTypeDictionaryValueCallBacks);
+	for (int i = 0; i < 7; i++) {
+		CFStringRef key = CFStringCreateWithCString(NULL, k[i], kCFStringEncodingUTF8);
+		CFNumberRef n = CFNumberCreate(NULL, kCFNumberLongLongType, &v[i]);
+		CFDictionarySetValue(d, key, n);
+		CFRelease(key); CFRelease(n);
+	}
+	IOSurfaceRef s = IOSurfaceCreate(d);
+	CFRelease(d);
+	printf("blob: resource %u handle %u, %llu bytes mapped at 0x%llx, surface %u\n", o.res_id, o.handle,
+	       (unsigned long long)len, (unsigned long long)addr, s ? IOSurfaceGetID(s) : 0);
+	return s;
+}
+
 static void paint(IOSurfaceRef s, int n, uint32_t tint)
 {
 	IOSurfaceLock(s, 0, NULL);
@@ -160,7 +200,17 @@ int main(int argc, char **argv)
 	}
 
 	int w = 1920, h = 1080;
-	IOSurfaceRef s[2] = {surface(w, h), surface(w, h)};
+	int blob = getenv("BLOB") != NULL;
+	IOSurfaceRef s[2] = {blob ? blobSurface(w, h) : surface(w, h), blob ? blobSurface(w, h) : surface(w, h)};
+	if (blob && s[0] && gVG) {
+		// without the display owner's entitlement, binding must be refused
+		struct anvgpu_surface_bind bd = {IOSurfaceGetID(s[0]), 0, (uint64_t)(uintptr_t)IOSurfaceGetBaseAddress(s[0]),
+		                                 (uint32_t)IOSurfaceGetBytesPerRow(s[0]), ANVGPU_FORMAT_B8G8R8X8, (uint32_t)w,
+		                                 (uint32_t)h};
+		kern_return_t kr = anvgpu_surface_bind(gVG, &bd);
+		printf("4b. surface bind without the entitlement: 0x%x (want 0x%x), param %llu\n", kr, kIOReturnNotPermitted,
+		       (unsigned long long)anvgpu_getparam(gVG, ANVGPU_PARAM_SURFACE_BIND));
+	}
 	if (!s[0] || !s[1]) { printf("pipeprobe: no IOSurfaces\n"); return 1; }
 	double total = 0, worst = 0;
 	int bad = 0;
@@ -229,5 +279,6 @@ int main(int argc, char **argv)
 	CFRelease(s[1]);
 	pRelease(pipe);
 	if (fbc) IOServiceClose(fbc);
+	if (getenv("HOLD")) { printf("holding %s s\n", getenv("HOLD")); fflush(stdout); sleep(atoi(getenv("HOLD"))); }
 	return 0;
 }

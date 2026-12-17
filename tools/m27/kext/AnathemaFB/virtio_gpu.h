@@ -106,6 +106,13 @@ struct VGPU {
 	uint32_t shareCount;
 	bool scanoutShown;               // the host's display shows direct-scanout blobs (boot-arg anfb_scanout=1, which
 	                                 // the loader sets from Anthem's fw_cfg entry opt/anthem/scanout)
+	int32_t pipeFlip;                // the display pipe shows blob-backed IOSurfaces by scanout: 1 yes, 0 no (copies),
+	                                 // -1 where scanoutShown (boot-arg anapipeflip overrides)
+	struct VBlobAt { uint64_t off, len; uint32_t res; } *blobAt;  // host blobs mapped in the host-visible region
+	uint32_t blobAtN;                //   (under lock)
+	struct VBind { uint32_t sid, res; uint64_t off; uint32_t stride, format, w, h; void *conn; OSObject *surface; }
+	    *binds;                      // IOSurface -> blob (ANVGPU_SURFACE_BIND, under lock)
+	uint32_t bindN;
 };
 
 // the queue (hw_virtio.cpp). A request page: the request, an indirect descriptor table (long requests), the response.
@@ -190,6 +197,13 @@ void vgDmaFree(IOBufferMemoryDescriptor *&m);
 struct VScanout { uint32_t res, width, height, format, stride, offset; };
 IOReturn vgScanoutShow(VGPU *g, uint32_t index, const VScanout &s);
 void vgScanoutRelease(VGPU *g, uint32_t index, uint32_t res);
+// the display pipe (AnathemaGA) showing a plane-0 IOSurface whose pixels are a blob: by its binding (sid, surface) or
+// by where its pages are (pa, contiguous for need bytes). vgPipeLookup (virtgpu3d.cpp) fills res and offset of s,
+// under g->lock, called with the output's mode lock held.
+struct VPipeFrame { uint64_t pa, need; uint32_t sid, w, h, stride, format; OSObject *surface; };
+bool vgPipeLookup(VGPU *g, const VPipeFrame &f, VScanout *s);
+IOReturn vgPipeShow(VGPU *g, uint32_t index, const VPipeFrame &f);
+void vgPipeRelease(VGPU *g, uint32_t index);
 
 // the 3D side (virtgpu3d.cpp)
 void vg3dDeviceUp(VGPU *g);                                               // capsets, after every bring-up

@@ -170,6 +170,22 @@ imports no more. Seen in `anvgpu-test`: round trip, a lower value ignored, reset
 woken by another, a process running as nobody importing and signalling, the sync outliving its creator, the token
 gone after the last close, the miss limit.
 
+**Display pipe: zero copy.** With display pipes on (`anametal` and `anaiop`), a plane-0 IOSurface whose pixels are a
+virtio-gpu blob is scanned out as that blob (SET_SCANOUT_BLOB), with no copy: either a surface made over a blob's
+mapping in the host-visible region (found by where its pages are), or a surface bound to a blob with
+`ANVGPU_SURFACE_BIND` (by the address of the caller's own mapping of the blob). Everything else is copied into the
+framebuffer as before; a blob that cannot be scanned out is not copied either (the processor reads the host-visible
+region at a few MB/s). Flips follow `ANVGPU_PARAM_SCANOUT_SHOWN` (only where the host's display shows blobs);
+boot-arg `anapipeflip=1/0` overrides. Security of `ANVGPU_SURFACE_BIND`: only a task with the display owner's
+entitlement (`com.apple.private.hid.client.event-monitor`, which the accelerator family already asks of a display
+pipe's owner: WindowServer) may bind. That task already decides what the screen shows; no other task can put a blob
+under a surface, and a task can only name memory it has mapped itself. Whether the caller holds the IOSurface
+cannot be checked from the kernel with public interfaces; instead the first transaction that uses a binding pins
+that IOSurface object, so a reused surface id is never shown from an old binding. One binding per surface, 64 per
+connection, 256 in all; a binding ends with UNBIND, the blob's destruction or its connection's close. Seen with
+`pipeprobe` (4G headless): blob surfaces 0.7–0.8 ms per transaction (1240–1390 a second) against 7.8 ms copied;
+binding without the entitlement refused.
+
 **Hardware cursor.** AnathemaFB puts the pointer on virtio-gpu's cursor plane (the cursor queue, a 64x64 ARGB
 resource, VIRTIO 1.2 5.7.6.6 and 5.7.6.10), so WindowServer no longer draws it into the framebuffer. IOFramebuffer
 hands over the image and the moves while it holds a spin lock. So the image is staged there, and a thread call uploads

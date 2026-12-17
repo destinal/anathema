@@ -88,6 +88,8 @@ struct VHead {
 	uint64_t pipeAt;                 // the display pipe's last frame (mach_absolute_time), for the outside-writer check
 	uint32_t outsideWrites;          // refresh ticks that found the framebuffer changed while the pipe was presenting
 	bool shadowStale;                // the pipe sent frames without updating the shadow
+	bool pipeShown;                  // what is shown is the display pipe's flip (a blob), not a client's or ours
+	uint32_t pipeRefused[4], pipeRefusedNext;   // blobs the device would not scan out (the pipe copies those)
 	uint32_t pipeSample;             // a sample of the pipe's last frame (64 pixels), for the outside-writer check
 	VScanout shown;                  // direct scanout: a client's blob on the scanout instead (res 0: none)
 	uint64_t shownAt;                // when it was last flushed (mach_absolute_time)
@@ -869,6 +871,8 @@ static bool setMode(FBHW *h, uint32_t idx, bool clear)
 	IOLockLock(v->modeLock);
 	bool ok = false;
 	v->shown.res = 0;                                        // a client's direct scanout ends with a mode change
+	v->pipeShown = false;
+	bzero(v->pipeRefused, sizeof v->pipeRefused);
 	bzero(v->taken, sizeof v->taken);
 	if (clear) bzero(v->fbva, (size_t)bytes);
 	if (v->blobRes) {
@@ -944,6 +948,8 @@ static uint32_t frameSample(const uint8_t *fb, uint32_t stride, uint32_t w, uint
 	return sum;
 }
 
+static bool ownScanout(VGPU *g, VHead *v);
+
 // the whole output: the display pipe calls it after a frame it copied in. The pipe changed the whole frame, so
 // there is nothing to compare and the shadow is not kept up to date (an 8 MB copy a frame at 1080p); the refresh
 // timer stays out of the way while the pipe presents and catches up once it stops (shadowStale).
@@ -954,6 +960,12 @@ bool virtioFlush(FBHW *h)
 	if (!g || !v || !v->res || g->asleep) return false;
 	IOLockLock(v->modeLock);
 	bool ok = true;
+	if (v->pipeShown) {
+		// the pipe flipped to a blob before and copies this frame: the output's own resource goes back on
+		v->pipeShown = false;
+		v->shown.res = 0;
+		ownScanout(g, v);
+	}
 	if (!v->shown.res && v->modeH) {
 		v->pipeAt = mach_absolute_time();
 		v->shadowStale = true;
@@ -1016,6 +1028,11 @@ static bool refreshHead(VGPU *g, VHead *v)
 		}
 	}
 	bool ok = true;
+	if (v->pipeShown) {
+		// the display pipe shows a blob: it owns the output until it copies again, stops, or the mode changes
+		IOLockUnlock(v->modeLock);
+		return true;
+	}
 	if (v->shown.res) {
 		// A client's blob is on the scanout: the desktop's changes stay in the shadow. If the desktop changes while
 		// the client has not presented for half a second (it stopped, hung, or left full screen without saying so),
@@ -1057,12 +1074,24 @@ static bool ownScanout(VGPU *g, VHead *v)
 	return command(g, &s, sizeof s, sizeof(Hdr), OK_NODATA, "set scanout");
 }
 
+static IOReturn scanoutSet(VGPU *g, VHead *v, uint32_t index, const VScanout &s);
+
 IOReturn vgScanoutShow(VGPU *g, uint32_t index, const VScanout &s)
 {
 	VHead *v = index < 16 ? g->heads[index] : nullptr;
 	if (!v || !s.res) return kIOReturnBadArgument;
 	if (g->asleep) return kIOReturnNotReady;
 	IOLockLock(v->modeLock);
+	v->pipeShown = false;                                    // a client's direct scanout replaces the pipe's flip
+	IOReturn rc = scanoutSet(g, v, index, s);
+	IOLockUnlock(v->modeLock);
+	return rc;
+}
+
+// set the scanout to a blob (waited for the first time a setting is used, queued after) and flush it. Under the
+// output's mode lock.
+static IOReturn scanoutSet(VGPU *g, VHead *v, uint32_t index, const VScanout &s)
+{
 	IOReturn rc = kIOReturnSuccess;
 	if (memcmp(&v->shown, &s, sizeof s)) {
 		ReqScanoutBlob b = {};
@@ -1098,8 +1127,78 @@ IOReturn vgScanoutShow(VGPU *g, uint32_t index, const VScanout &s)
 		else OSIncrementAtomic64((volatile SInt64 *)&g->scanoutFlushes);
 		v->shownAt = mach_absolute_time();
 	}
+	return rc;
+}
+
+// The display pipe's frame is a blob (an IOSurface bound to one, or made over its mapping): show it with no copy.
+// Anything else (not a blob, a size other than the mode's, refused by the device, a host display that does not show
+// blob scanouts, a client's direct scanout on this output) is kIOReturnUnsupported and the pipe copies instead.
+IOReturn vgPipeShow(VGPU *g, uint32_t index, const VPipeFrame &f)
+{
+	VHead *v = index < 16 ? g->heads[index] : nullptr;
+	if (!v) return kIOReturnBadArgument;
+	if (g->asleep) return kIOReturnNotReady;
+	if (!(g->pipeFlip > 0 || (g->pipeFlip < 0 && g->scanoutShown))) return kIOReturnUnsupported;
+	IOLockLock(v->modeLock);
+	IOReturn rc = kIOReturnUnsupported;
+	VScanout s = {};
+	s.width = f.w;
+	s.height = f.h;
+	s.format = FMT_B8G8R8X8;
+	s.stride = f.stride;
+	bool refused = false;
+	if (!g->scanoutOwner[index] && f.w == v->modeW && f.h == v->modeH && vgPipeLookup(g, f, &s)) {
+		for (uint32_t i = 0; i < 4; i++) refused |= v->pipeRefused[i] == s.res;
+		if (!refused) {
+			rc = scanoutSet(g, v, index, s);
+			if (rc == kIOReturnSuccess) {
+				v->pipeShown = true;
+				v->pipeAt = mach_absolute_time();
+			} else if (rc == kIOReturnUnsupported) {
+				v->pipeRefused[v->pipeRefusedNext++ % 4] = s.res;
+				FB_LOG("virtio: output %u: the device does not scan out resource %u: the display pipe copies it",
+				       v->index, s.res);
+			}
+		}
+	}
 	IOLockUnlock(v->modeLock);
 	return rc;
+}
+
+void vgPipeRelease(VGPU *g, uint32_t index)
+{
+	VHead *v = index < 16 ? g->heads[index] : nullptr;
+	if (!v) return;
+	IOLockLock(v->modeLock);
+	bool was = v->pipeShown;
+	if (was) {
+		v->pipeShown = false;
+		v->shown.res = 0;
+		if (!g->asleep) ownScanout(g, v);
+		v->fullNext = true;
+		v->shadowStale = false;
+	}
+	IOLockUnlock(v->modeLock);
+	if (was) refreshHead(g, v);
+}
+
+IOReturn virtioPipeShow(FBHW *h, const void *frame)
+{
+	VHead *v = headOf(h);
+	return v && h->virt ? vgPipeShow((VGPU *)h->virt, v->index, *(const VPipeFrame *)frame) : kIOReturnUnsupported;
+}
+
+void virtioPipeRelease(FBHW *h)
+{
+	VHead *v = headOf(h);
+	if (v && h->virt) vgPipeRelease((VGPU *)h->virt, v->index);
+}
+
+void virtioHostVisible(FBHW *h, uint64_t *base, uint64_t *len)
+{
+	VGPU *g = (VGPU *)h->virt;
+	*base = g ? g->shmPhys : 0;
+	*len = g ? g->shmLen : 0;
 }
 
 void vgScanoutRelease(VGPU *g, uint32_t index, uint32_t res)
@@ -1109,6 +1208,7 @@ void vgScanoutRelease(VGPU *g, uint32_t index, uint32_t res)
 	IOLockLock(v->modeLock);
 	if (v->shown.res && v->shown.res == res) {
 		v->shown.res = 0;
+		v->pipeShown = false;
 		bzero(v->taken, sizeof v->taken);
 		if (!g->asleep) ownScanout(g, v);
 		v->fullNext = true;
@@ -1378,5 +1478,7 @@ void virtioFree(FBHW *h)
 	if (g->lock) IOLockFree(g->lock);
 	if (g->wakeLock) IOLockFree(g->wakeLock);
 	if (g->shares) IODelete(g->shares, VGPU::SyncShare, 4096);
+	if (g->blobAt) IODelete(g->blobAt, VGPU::VBlobAt, 1024);
+	if (g->binds) IODelete(g->binds, VGPU::VBind, 256);
 	IODelete(g, VGPU, 1);
 }
