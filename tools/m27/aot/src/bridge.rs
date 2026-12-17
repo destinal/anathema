@@ -383,6 +383,9 @@ pub enum Kind {
     /// a GSS-API call that takes a `gss_OID`: the struct is packed on x86_64 only (see GSS_OID). The number: a bit for
     /// each such argument (rt aot_gss_oid)
     GssOid(u8),
+    /// a libsystem_m fe* function: arm64's FE_* values and fenv_t differ from x86_64's, so the runtime implements it
+    /// (aot_fenv, on MXCSR). The number: which one, in FENV order
+    Fenv(u8),
 }
 
 /// Swift functions with narrow stack arguments whose parameters are known from the symbol's own name (swift-demangle) and
@@ -455,6 +458,21 @@ const SSL_CIPHER: &[(&str, u8)] = &[
     ("SSLGetNegotiatedCipher", 2),
     ("SSLGetSupportedCiphers", 0),
     ("SSLSetEnabledCiphers", 1),
+];
+
+/// The fenv.h functions in the order rt/aot_rt.c's aot_fenv numbers them
+const FENV: &[&str] = &[
+    "feclearexcept",
+    "fegetexceptflag",
+    "feraiseexcept",
+    "fesetexceptflag",
+    "fetestexcept",
+    "fegetround",
+    "fesetround",
+    "fegetenv",
+    "feholdexcept",
+    "fesetenv",
+    "feupdateenv",
 ];
 
 /// The reference counting calls the arm64 libobjc and libswiftCore export once per argument register
@@ -886,6 +904,9 @@ pub fn classify(name: &str) -> Kind {
     if let Some(&(_, args)) = GSS_OID.iter().find(|e| e.0 == b) {
         return Kind::GssOid(args);
     }
+    if let Some(k) = FENV.iter().position(|&f| f == b) {
+        return Kind::Fenv(k as u8);
+    }
     if returns_string(name) {
         return Kind::SretX8;
     }
@@ -1071,7 +1092,7 @@ pub(crate) fn icsig_entries() -> Vec<(&'static str, String)> {
 pub fn emit(imports: &[(usize, String)]) -> (String, String) {
     let mut s = String::from("\t.intel_syntax noprefix\n\t.text\n");
     let mut c = String::from(
-        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_valist(cpu_t *c, u64 target, u32 k, u32 flavor);\nvoid aot_call_vafmt(cpu_t *c, u64 fn, u32 n, u32 flavor);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_sret_callbacks(cpu_t *c);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_longjmp(cpu_t *c, u32 how) __attribute__((noreturn));\nvoid aot_pthread_stack(cpu_t *c, u64 target, u32 how);\nvoid aot_jit_call(cpu_t *c, u64 target, u32 how);\nvoid aot_midi(cpu_t *c, u64 target, u32 how);\nvoid aot_tlv(cpu_t *c);\nvoid aot_ssl_cipher(cpu_t *c, u64 target, u32 how);\nvoid aot_gss_oid(cpu_t *c, u64 target, u32 args);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
+        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_valist(cpu_t *c, u64 target, u32 k, u32 flavor);\nvoid aot_call_vafmt(cpu_t *c, u64 fn, u32 n, u32 flavor);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_sret_callbacks(cpu_t *c);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_longjmp(cpu_t *c, u32 how) __attribute__((noreturn));\nvoid aot_pthread_stack(cpu_t *c, u64 target, u32 how);\nvoid aot_jit_call(cpu_t *c, u64 target, u32 how);\nvoid aot_midi(cpu_t *c, u64 target, u32 how);\nvoid aot_tlv(cpu_t *c);\nvoid aot_ssl_cipher(cpu_t *c, u64 target, u32 how);\nvoid aot_fenv(cpu_t *c, u32 which);\nvoid aot_gss_oid(cpu_t *c, u64 target, u32 args);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
     );
     for (i, name) in imports {
         let kind = classify(name);
@@ -1108,6 +1129,9 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
             }
             Kind::GssOid(args) => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_gss_oid(c, (u64)t_{i}, {args}); }}", quote(name));
+            }
+            Kind::Fenv(k) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ aot_fenv(c, {k}); }}");
             }
             Kind::RegArg(r) => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ {} }}", regarg_call(&format!("f_{i}"), &r));
@@ -1333,6 +1357,15 @@ mod csig_db_tests {
         assert_eq!(super::csig("vm_map").as_deref(), Some(want));
         assert!(matches!(super::classify("_mach_vm_map"), super::Kind::Csig(e) if e == want));
         assert!(super::emit(&[(0, "_mach_vm_map".into())]).1.contains("aot_call_csig(c, (u64)t_0, &cs_0)"));
+    }
+    #[test]
+    fn fenv() {
+        // the numbers are rt/aot_rt.c's AOT_FE_* order
+        assert!(matches!(super::classify("_feclearexcept"), super::Kind::Fenv(0)));
+        assert!(matches!(super::classify("_fesetround"), super::Kind::Fenv(6)));
+        assert!(matches!(super::classify("_feupdateenv"), super::Kind::Fenv(10)));
+        assert!(matches!(super::classify("_fegetfltrounds"), super::Kind::Generic));
+        assert!(super::emit(&[(3, "_fegetenv".into())]).1.contains("void B_3(cpu_t *c) { aot_fenv(c, 7); }"));
     }
     #[test]
     fn sorted() {
