@@ -196,11 +196,19 @@ overrides for tests, and `ANVGPU_PARAM_PIPE_FLIPS` says whether it is on. Where 
 (unpatched QEMU's virtio-vga-gl, 0x1200) the pipe copies as before. A host that does not answer a flip within 400 ms
 gets no more of them on that boot: the transaction completes, a log line says so, `ANVGPU_PARAM_PIPE_FLIPS` goes to 0
 and the pipe copies. The limit runs from the flip itself, because the accelerator family asks for completion again
-every few ms. Fence numbers on the device's own timeline (no ring) stay below 2^32: virtio-vga-gl never answers a
-fenced command with a larger one. Boot-arg `anfb_lostfence=1` (a test) numbers the flips past it to try the limit
-(seen: one wait of 400 ms, then every frame copied). Boot-arg `anapipelog=1` logs every 5 s, on the copy path, what
-each surface held when it was copied, whether its pages changed after the copy, and whether anybody else wrote the
-framebuffer between two frames.
+every few ms. Fence numbers on the device's own timeline (no ring) stay below 2^32 for compatibility. The test
+boot argument `anfb_lostfence=1` sends larger flip fence IDs. On an older virtio-vga-gl build this triggered one
+400 ms wait followed by copying. The build of anthem-qemu PR #15 answered those fences and kept flipping.
+
+With `anapipelog=1` the pipe samples 64 by 64 pixels per frame. It compares the previous IOSurface with what it
+showed in place or copied, and checks the copied framebuffer separately for other writers. A change between
+samples can indicate late rendering. Writes between sample points or before the first sample can go undetected.
+Host-visible device memory is too slow to sample and is skipped on flips. Every five seconds of activity the
+pipe reports per-surface totals. With or without this option, the start-to-completion line times the interval
+from entry to `performTransaction` until `isTransactionComplete` returns true, including the host wait for a flip.
+It excludes rendering and earlier queuing. The current transaction goes into the completion count of the next
+report if it is still pending when the summary runs.
+
 The host imports the surface pages with udmabuf: a 1920x1080 surface is
 about 2000 separate pages, above Linux's default `list_limit` of 1024 for udmabuf (`/sys/module/udmabuf/parameters/
 list_limit`; QEMU then logs `UDMABUF_CREATE_LIST: Invalid argument` and the scanout is refused). Seen on
@@ -208,6 +216,30 @@ virtio-vga-gl (4G headless, list_limit 16384, `pipeprobe` waiting for each frame
 completion against 4.0 ms copied; most flips wait for the host's answer, about 0.7 ms each; idle surfaces let go after a
 second. (Figures of 0.07–0.2 ms given earlier came from a `pipeprobe` whose wait did not wait for completion: Wait's
 second argument has to be 1. Times measured before 2026-12-17 all have that flaw.)
+
+**WindowServer measurements.** With the Metal compositor (326e204e), display pipes and the QEMU build of
+anthem-qemu PR #15, `tools/m27/virtio3d/probes/winmove.m` moved three windows, one translucent, on a 1920×1080
+desktop in a 4 GiB guest. We captured the headless D-Bus output with QMP for 130 seconds per run. These are the
+last 26 five-second pipe reports per run, weighted by completed transactions, with surface logging off.
+
+| Path | Completions | Mean (ms) | Worst (ms) |
+| --- | ---: | ---: | ---: |
+| In place | 2374 | 3.18 | 261 |
+| Copied (`anapipeflip=0`) | 3176 | 10.07 | 409 |
+| In place | 3100 | 2.78 | 96 |
+| Copied | 2912 | 10.46 | 76 |
+
+The pipe averaged 2.95 ms in place and 10.26 ms copied. The number of completed frames varied in both directions.
+These timings do not measure desktop frame rate, time to physical display or the time the compositor spent drawing.
+Across those four runs and a fifth with in-place logging, all 17,916 motion captures showed a picture. Dark frames
+occurred during startup. The first logged run reported no late writes across 3,604 presentations.
+
+Two more 50-second runs with logging on gave no late writes in the intact serial reports (1,158 checks in
+place, 1,083 copied) and no outside framebuffer writes reported. Some serial lines were interleaved. We saw a
+horizontal split in a copied screenshot. To check for similar frames, we took additional QMP dumps for 32 seconds
+per run and looked for adjacent rows of 518 solid teal pixels whose left edges differed by two or more pixels.
+This found 9 of 799 dumps on the copy path and 0 of 391 in place. It misses splits elsewhere. A screenshot taken
+during a framebuffer update could show a partial frame. We did not test a visible viewer.
 
 **Display pipe: zero copy.** With display pipes on (`anametal` and `anaiop`), a plane-0 IOSurface whose pixels are a
 virtio-gpu blob is scanned out as that blob (SET_SCANOUT_BLOB), with no copy: either a surface made over a blob's

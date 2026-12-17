@@ -496,8 +496,8 @@ bool vgPost(VGPU *g, VReq *r)
 	g->inflight[ids[0]] = r;
 	if (r->kind == K_FENCE) g->fenceChains++;
 	// Fences without a ring (display flips, contexts without rings) share the device's one timeline, so they are
-	// numbered here, in queue order. The numbers stay below 2^32: QEMU's virtio-vga-gl carries out a fenced command
-	// with a larger one but never answers it (seen black-box), and every display flip then waited for good.
+	// numbered here, in queue order. The numbers stay below 2^32: older virtio-vga-gl builds carried out a fenced
+	// command with a larger one but never answered it (seen black-box).
 	Hdr *rh = (Hdr *)r->va;
 	if ((rh->flags & (FLAG_FENCE | FLAG_RING_IDX)) == FLAG_FENCE) {
 		if (!++g->timelineFence) g->timelineFence = 1;
@@ -722,7 +722,7 @@ static bool bringUp(VGPU *g, bool want3d)
 	// host's udmabuf can): without it the display pipe never tries to show an IOSurface in place
 	uint32_t gb = 0;
 	g->guestBlobOK = PE_parse_boot_argn("anfb_guestblob", &gb, sizeof gb) && gb == 1;
-	// test only: number the flips' fences past 2^32, which QEMU's GL device never answers (vgPipeDone's time limit)
+	// test only: number the flips' fences past 2^32, which older GL devices leave unanswered (vgPipeDone's time limit)
 	uint32_t lost = 0;
 	g->testLostFence = PE_parse_boot_argn("anfb_lostfence", &lost, sizeof lost) && lost == 1;
 	g->virgl = want3d && (f0 & (1u << F_VIRGL));

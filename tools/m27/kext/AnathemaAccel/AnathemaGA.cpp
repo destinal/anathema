@@ -579,15 +579,15 @@ static void dp_noteSurface(uint32_t id, uint32_t w, uint32_t h, uint32_t fmt, co
 	if (++gLooks <= 20 || was != black)
 		IOLog("anathema-dp: surface %u changed: %s\n", id, black ? "black" : "has a picture");
 }
-// boot-arg anapipelog=1: what each surface held at every copy, summed up every 5 s. The log above only prints changes,
+// boot-arg anapipelog=1: what each surface held at each presentation, summed up every 5 s. The log above only prints changes,
 // so one surface with the Dock and two black ones taking turns (a strobe on screen) left no line at all. Also whether a
-// surface's pages changed after its copy while nobody should draw into it (its drawing landed late: looked at again
+// surface's pages changed after presentation while nobody should draw into it (its drawing landed late: looked at again
 // when the next frame comes), and whether anybody else wrote the framebuffer between two of the pipe's frames.
 struct DPLook { uint32_t sum, lit; uint8_t bands; };    // 64x64 samples: hash, how many not black, which eighths of the height
-struct DPTrack { uint32_t id, shown, black, changes, late; DPLook last; };
+struct DPTrack { uint32_t id, shown, black, changes, checked, late; DPLook last; };
 static DPTrack gTrack[8];
 static uint32_t gPipeLog, gTrackPrev, gOutside;
-static OSObject *gPrevSfc;          // the surface copied last, kept until it has been looked at again
+static OSObject *gPrevSfc;          // the surface shown last, kept until it has been looked at again
 static DPLook gFBLast;
 static bool gFBLastOK;
 static void dp_look(const uint8_t *p, uint32_t w, uint32_t h, uint32_t bpr, uint64_t len, DPLook *l)
@@ -613,25 +613,35 @@ static DPTrack *dp_track(uint32_t id)
 	e->id = id;
 	return e;
 }
-// before a copy: the surface of the frame before, and the framebuffer, as they are now against what they were then
+// Take both samples through the same mapping and bounds checks, including the IOSurface's offset.
+static bool dp_lookSurface(void *sfc, DPLook *look)
+{
+	IOMemoryDescriptor *md = sfc_getMemoryDescriptor(sfc);
+	IOMemoryMap *m = md ? md->map() : nullptr;
+	if (!m) return false;
+	uint32_t off = sfc_getBaseOffset(sfc);
+	bool valid = off < m->getLength();
+	if (valid)
+		dp_look((const uint8_t *)m->getVirtualAddress() + off, sfc_getWidth(sfc), sfc_getHeight(sfc),
+		        sfc_getBytesPerRow(sfc), m->getLength() - off, look);
+	m->release();
+	return valid;
+}
+// Recheck the previous surface and, for a copy, the framebuffer too.
 static void dp_logBefore(AnaScanout *sc)
 {
 	if (gPrevSfc) {
-		IOMemoryDescriptor *md = sfc_getMemoryDescriptor(gPrevSfc);
-		if (IOMemoryMap *m = md ? md->map() : nullptr) {
-			uint32_t off = sfc_getBaseOffset(gPrevSfc);
-			DPLook l;
-			dp_look((const uint8_t *)m->getVirtualAddress() + off, sfc_getWidth(gPrevSfc), sfc_getHeight(gPrevSfc),
-			        sfc_getBytesPerRow(gPrevSfc), m->getLength() - off, &l);
+		DPLook l;
+		if (dp_lookSurface(gPrevSfc, &l)) {
 			DPTrack *t = dp_track(gTrackPrev);
+			t->checked++;
 			if (l.sum != t->last.sum) {
 				static int logged;
 				if (logged++ < 20)
-					IOLog("anathema-dp: surface %u changed after it was copied: %u of 4096 samples lit (bands %02x), were "
+					IOLog("anathema-dp: surface %u changed after it was copied or shown: %u of 4096 samples lit (bands %02x), were "
 					      "%u (%02x)\n", gTrackPrev, l.lit, l.bands, t->last.lit, t->last.bands);
 				t->late++;
 			}
-			m->release();
 		}
 		gPrevSfc->release();
 		gPrevSfc = nullptr;
@@ -644,18 +654,22 @@ static void dp_logBefore(AnaScanout *sc)
 			      "were %u (%02x)\n", l.lit, l.bands, gFBLast.lit, gFBLast.bands);
 	}
 }
-// after a copy: what went into the framebuffer (so a write while it was copied counts as a late one)
-static void dp_logAfter(AnaScanout *sc, void *sfc)
+// after a copy: what went into the framebuffer (so a write while it was copied counts as a late one). After a flip
+// (inPlace): what the surface's own pages hold, which is what the host shows; a late write then is drawing on screen.
+static void dp_logAfter(AnaScanout *sc, void *sfc, bool inPlace)
 {
 	DPTrack *t = dp_track(sfc_getSurfaceID(sfc));
-	dp_look(sc->base, sc->width, sc->height, sc->rowBytes, (uint64_t)sc->rowBytes * sc->height, &gFBLast);
-	gFBLastOK = true;
+	gFBLastOK = !inPlace;
+	if (inPlace) {
+		if (!dp_lookSurface(sfc, &gFBLast)) return;
+	} else
+		dp_look(sc->base, sc->width, sc->height, sc->rowBytes, (uint64_t)sc->rowBytes * sc->height, &gFBLast);
 	if (t->shown && t->last.sum != gFBLast.sum) t->changes++;
 	t->last = gFBLast;
 	t->shown++;
 	if (!gFBLast.lit) t->black++;
 	// comparable only where the copy is one to one
-	if (sfc_getPixelFormat(sfc) == 'BGRA' && sfc_getWidth(sfc) == sc->width && sfc_getHeight(sfc) == sc->height) {
+	if ((inPlace || sfc_getPixelFormat(sfc) == 'BGRA') && sfc_getWidth(sfc) == sc->width && sfc_getHeight(sfc) == sc->height) {
 		gPrevSfc = (OSObject *)sfc;
 		gPrevSfc->retain();
 		gTrackPrev = t->id;
@@ -664,10 +678,10 @@ static void dp_logAfter(AnaScanout *sc, void *sfc)
 static void dp_logSummary()
 {
 	for (DPTrack &t : gTrack) {
-		if (!t.shown) continue;
-		IOLog("anathema-dp: surface %u: shown %u times, %u of them black, %u changes, %u late writes; now %u of 4096 "
-		      "samples lit (bands %02x, bit 0 = top)\n", t.id, t.shown, t.black, t.changes, t.late, t.last.lit, t.last.bands);
-		t.shown = t.black = t.changes = t.late = 0;
+		if (!t.shown && !t.checked) continue;
+		IOLog("anathema-dp: surface %u: shown %u times, %u of them black, %u changes, %u late writes in %u checks; now %u of 4096 "
+		      "samples lit (bands %02x, bit 0 = top)\n", t.id, t.shown, t.black, t.changes, t.late, t.checked, t.last.lit, t.last.bands);
+		t.shown = t.black = t.changes = t.checked = t.late = 0;
 	}
 	if (gOutside) IOLog("anathema-dp: %u writes to the framebuffer by somebody else so far\n", gOutside);
 }
@@ -683,6 +697,9 @@ static uint64_t gFlipAt;            // when that flip was sent
 static bool gFlipWaited;            // it was not answered yet when the family first asked
 static void *gVBLPipe;             // the pipe the software VBL (and the flip poll) signal
 static uint64_t gFlipWaits, gFlipWaitNs;
+// from performTransaction to the family being told that the transaction is complete: the same measure for frames copied
+// and shown in place (WindowServer owns the pipe, so nothing outside can time it there)
+static uint64_t gPerfAt, gDoneN, gDoneSum, gDoneMax;
 struct DPFrame { uint64_t pa, need; uint32_t sid, w, h, stride, format; OSObject *surface; IOMemoryDescriptor *md;
                  uint64_t mdOffset; uint64_t seq; };
 static const OSSymbol *gShowSym, *gHVSym, *gReleaseSym;
@@ -771,6 +788,11 @@ static void dp_summary(uint64_t t3)
 	      "copy %llu us, flush %llu us; %llu flipped (scanned out in place), %llu us each, %llu waited for the host "
 	      "(%llu us each)\n", gTxCount, ns / 1000000, gSeenN, q / 1000, m / 1000, c / 1000, f / 1000, gFlips, fl / 1000,
 	      gFlipWaits, gFlipWaits ? gFlipWaitNs / gFlipWaits / 1000 : 0);
+	uint64_t da = 0, dm = 0;
+	if (gDoneN) absolutetime_to_nanoseconds(gDoneSum / gDoneN, &da);
+	absolutetime_to_nanoseconds(gDoneMax, &dm);
+	IOLog("anathema-dp: start to completion: %llu us each, worst %llu us (%llu transactions)\n", da / 1000, dm / 1000, gDoneN);
+	gDoneN = gDoneSum = gDoneMax = 0;
 	gTxCount = gSumQ = gSumMap = gSumCopy = gSumFlush = gFlips = gFlipNs = gFlipWaits = gFlipWaitNs = 0;
 	gWinStart = t3;
 	if (gPipeLog) dp_logSummary();
@@ -779,6 +801,7 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 {
 	static int calls;
 	bool log = calls++ < 6;
+	gPerfAt = mach_absolute_time();
 	IOFramebuffer *fb = fam_pipe_getFramebuffer(self);
 	void *sfc = fam_tx_getPlaneIOSurface((void *)tx, 0, 0);
 	if (!fb || !sfc) {
@@ -800,8 +823,12 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	if (!md)
 		return kIOReturnSuccess;
 	bool inBlob = false;
-	if (dp_flip(fb, sc, sfc, md, off, w, h, bpr, &inBlob))
+	const bool track = gPipeLog && sc->depthBytes == 4;
+	if (track) dp_logBefore(sc);
+	if (dp_flip(fb, sc, sfc, md, off, w, h, bpr, &inBlob)) {
+		if (track && !inBlob) dp_logAfter(sc, sfc, true);       // (a host blob's pages are far too slow to read)
 		return kIOReturnSuccess;
+	}
 	if (inBlob) {
 		// the surface's pages are a blob in the host-visible region, which the processor reads at a few MB/s
 		// (uncached device memory): a copy of a frame would take seconds. Not shown; the output keeps its picture.
@@ -809,12 +836,14 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 		if (skipped++ < 4) IOLog("anathema-dp: surface %u is a blob the output could not show: not copied\n", sfc_getSurfaceID(sfc));
 		return kIOReturnSuccess;
 	}
-	const bool track = gPipeLog && sc->depthBytes == 4;
-	if (track) dp_logBefore(sc);
 	uint64_t t0 = mach_absolute_time();
 	IOMemoryMap *map = md->map();
 	if (!map)
 		return kIOReturnSuccess;
+	if (off >= map->getLength()) {
+		map->release();
+		return kIOReturnSuccess;
+	}
 	uint64_t t1 = mach_absolute_time();
 	const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + off;
 	uint64_t srcLen = map->getLength();
@@ -858,7 +887,7 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	}
 	uint64_t t2 = mach_absolute_time();
 	dp_noteSurface(sfc_getSurfaceID(sfc), w, h, fmt, src, bpr, srcLen - off);
-	if (track) dp_logAfter(sc, sfc);
+	if (track) dp_logAfter(sc, sfc, false);
 	map->release();
 	// transactions per second as a property of the pipe (the display path's screen rate)
 	if (gAnametal) {
@@ -902,7 +931,16 @@ static bool dp_flipDone()
 }
 static uintptr_t dp_isTransactionComplete(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
 {
-	if (dp_flipDone()) return 1;
+	if (dp_flipDone()) {
+		if (uint64_t at = gPerfAt) {
+			uint64_t d = mach_absolute_time() - at;
+			gPerfAt = 0;
+			gDoneN++;
+			gDoneSum += d;
+			if (d > gDoneMax) gDoneMax = d;
+		}
+		return 1;
+	}
 	gFlipWaited = true;
 	if (gTxPoll) gTxPoll->setTimeoutUS(500);
 	return 0;
