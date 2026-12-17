@@ -6,6 +6,8 @@
 @class AnaCommandBuffer;
 @class AnaTexture;
 
+bool anaDumpWanted(AnaTexture *t);
+
 @interface AnaCommandQueue ()
 - (void)committed:(AnaCommandBuffer *)cb;
 - (uint64_t)enqueueSeq;
@@ -40,6 +42,9 @@ struct AnaSegment {
 - (void)useTexture:(AnaTexture *)t;
 // a texture written by this command buffer: an IOSurface texture is read back at completion
 - (void)wroteTexture:(AnaTexture *)t;
+// debug (plist DumpTargets = array of "WxH" strings, or "all"): a copy of the texture as it is at this point of the
+// command buffer, written to /var/tmp/anadump/<seq>-<w>x<h>-f<fmt>.ppm (+ .alpha.pgm) when the command buffer completes
+- (void)dumpTexture:(AnaTexture *)t tag:(NSString *)tag;
 // encoders that record outside a render pass (uploads before it) need to know whether one is open
 @property(nonatomic) BOOL inRenderPass;
 @property(nonatomic) uint64_t seq;

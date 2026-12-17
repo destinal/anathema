@@ -2,6 +2,7 @@
 // r2test: T2 rendering cases through the public Metal API (spec 06: tier gates T2-G1/G2, shader cases 03-T2-xx),
 // each compared with a CPU reference. One PASS/FAIL line per case.
 //   r2test [-n FRAMES] [CASE...]      cases: tri, g1, stagein, tex (T2-G3 textures and samplers), t2 (03-T2-xx), surfperf, perf,
+//                                     mpsint (MPSImageIntegral, which WindowServer runs for window shadows, vs the CPU),
 //                                     allocperf (newBuffer/release time by size and storage mode),
 //                                     queuespi (setCompletionQueue:/setSubmissionQueue:/setGPUPriority:, SPI CoreDisplay uses),
 //                                     cdlib (CoreDisplay's own metallib, what its MetalDevice builds: gpu-cleanroom spec 01/03)
@@ -10,6 +11,7 @@
 #import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #include <math.h>
 
 static NSString *const kSource = @"#include <metal_stdlib>\n"
@@ -1094,6 +1096,85 @@ static void textureCases(void)
 	}
 }
 
+// mpsint: MPSImageIntegral (public API) on our device against a CPU summed-area table. WindowServer's only compute work
+// on the layer is MPSImage's sum_rgba_rows/sum_rgba_columns (window shadows); black opaque shadows pointed here.
+static void mpsIntCases(void)
+{
+	const int W = 37, H = 23;
+	struct { MTLPixelFormat src, dst; const char *name; int comps; } fs[] = {
+		{MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA32Float, "rgba8->rgba32f", 4},
+		{MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA32Float, "bgra8->rgba32f", 4},
+		{MTLPixelFormatR8Unorm, MTLPixelFormatR32Float, "r8->r32f", 1},
+		{MTLPixelFormatA8Unorm, MTLPixelFormatR32Float, "a8->r32f", 1},
+		{MTLPixelFormatRGBA16Float, MTLPixelFormatRGBA32Float, "rgba16f->rgba32f", 4},
+		{MTLPixelFormatR32Float, MTLPixelFormatR32Float, "r32f->r32f", 1},
+	};
+	srand(7);
+	uint8_t px[W * H * 4];
+	for (int i = 0; i < W * H * 4; i++) px[i] = (uint8_t)(rand() & 0xff);
+	for (size_t f = 0; f < sizeof fs / sizeof *fs; f++) {
+		MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fs[f].src width:W height:H mipmapped:NO];
+		sd.usage = MTLTextureUsageShaderRead;
+		id<MTLTexture> st = [dev newTextureWithDescriptor:sd];
+		int bpp = fs[f].src == MTLPixelFormatRGBA16Float ? 8 : fs[f].src == MTLPixelFormatR32Float ? 4 : fs[f].comps;
+		float *in = calloc(W * H * 4, sizeof(float));
+		NSMutableData *up = [NSMutableData dataWithLength:W * H * bpp];
+		for (int i = 0; i < W * H; i++)
+			for (int c = 0; c < fs[f].comps; c++) {
+				uint8_t v = px[i * 4 + c];
+				float x = v / 255.f;
+				if (fs[f].src == MTLPixelFormatRGBA16Float) {
+					__fp16 hv = (__fp16)x;
+					((__fp16 *)up.mutableBytes)[i * 4 + c] = hv;
+					x = (float)hv;
+				} else if (fs[f].src == MTLPixelFormatR32Float)
+					((float *)up.mutableBytes)[i] = x;
+				else
+					((uint8_t *)up.mutableBytes)[i * bpp + c] = v;
+				// what a shader reads: BGRA8 is read as rgba (swizzled by the format); A8 lands in .a, .r reads 0
+				int lane = c;
+				if (fs[f].src == MTLPixelFormatBGRA8Unorm) lane = c == 0 ? 2 : c == 2 ? 0 : c;
+				if (fs[f].src == MTLPixelFormatA8Unorm) lane = 3;
+				in[i * 4 + lane] = x;
+			}
+		[st replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:up.bytes bytesPerRow:W * bpp];
+		MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fs[f].dst width:W height:H mipmapped:NO];
+		dd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+		id<MTLTexture> dt = [dev newTextureWithDescriptor:dd];
+		MPSImageIntegral *k = [[MPSImageIntegral alloc] initWithDevice:dev];
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		[k encodeToCommandBuffer:cb sourceTexture:st destinationTexture:dt];
+		[cb commit];
+		[cb waitUntilCompleted];
+		int dc = fs[f].dst == MTLPixelFormatR32Float ? 1 : 4;
+		float *out = calloc(W * H * dc, sizeof(float));
+		[dt getBytes:out bytesPerRow:W * dc * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+		// CPU: out(x,y) = sum of in over [0..x]x[0..y], per channel; single-channel destinations get .r
+		int bad = 0, firstX = -1, firstY = -1, firstC = 0;
+		double maxErr = 0;
+		float got0 = 0, want0 = 0;
+		for (int y = 0; y < H; y++)
+			for (int x = 0; x < W; x++)
+				for (int c = 0; c < dc; c++) {
+					double sum = 0;
+					for (int yy = 0; yy <= y; yy++)
+						for (int xx = 0; xx <= x; xx++) sum += in[(yy * W + xx) * 4 + c];
+					double e = fabs(out[(y * W + x) * dc + c] - sum);
+					if (e > maxErr) maxErr = e;
+					if (e > 1e-3 * (1 + sum)) {
+						if (!bad) { firstX = x; firstY = y; firstC = c; got0 = out[(y * W + x) * dc + c]; want0 = (float)sum; }
+						bad++;
+					}
+				}
+		result([NSString stringWithFormat:@"mpsint-%s", fs[f].name].UTF8String, cb.status == MTLCommandBufferStatusCompleted && !bad,
+		       @"%d of %d values wrong (max error %.4f)%@; status %lu %@", bad, W * H * dc, maxErr,
+		       bad ? [NSString stringWithFormat:@", first at (%d,%d) c%d: got %.4f want %.4f", firstX, firstY, firstC, got0, want0] : @"",
+		       (unsigned long)cb.status, cb.error.localizedDescription ?: @"");
+		free(in);
+		free(out);
+	}
+}
+
 // allocperf: what one MTLBuffer costs to make and to free, by size and storage mode (WindowServer and CoreAnimation
 // make many small ones); also checks each new buffer reads as zero and keeps what is written into it
 static void allocPerfCases(int n)
@@ -1453,6 +1534,8 @@ int main(int argc, char **argv)
 			textureCases();
 		if (want(only, @"t2"))
 			t2Cases();
+		if ([only containsObject:@"mpsint"]) // Apple's MPS kernels: only on request
+			mpsIntCases();
 		if ([only containsObject:@"allocperf"]) // a measurement: only on request
 			allocPerfCases(frames);
 		if (want(only, @"queuespi"))

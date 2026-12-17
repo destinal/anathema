@@ -188,6 +188,10 @@ struct AnaColorTarget {
 	VkPipelineColorBlendAttachmentState blend{};
 };
 
+@interface AnaRenderPipeline (Debug)
+- (NSString *)blendDesc;
+@end
+
 @implementation AnaRenderPipeline {
 	air2spv::KernelInfo _vsInfo, _fsInfo;
 	AnaMemRef _vsConst, _fsConst;
@@ -366,6 +370,12 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 
 - (air2spv::KernelInfo)vsInfo { return _vsInfo; }
 - (air2spv::KernelInfo)fsInfo { return _fsInfo; }
+- (NSString *)blendDesc // debug: colour 0's blend state, "[b src/dst rgb, src/dst a, ops; mask]"
+{
+	const VkPipelineColorBlendAttachmentState &b = _targets[0].blend;
+	return [NSString stringWithFormat:@"[%s %d/%d %d/%d op %d/%d m%x]", b.blendEnable ? "b" : "-", b.srcColorBlendFactor, b.dstColorBlendFactor,
+	                                  b.srcAlphaBlendFactor, b.dstAlphaBlendFactor, b.colorBlendOp, b.alphaBlendOp, b.colorWriteMask];
+}
 - (uint32_t)fetchedTargets { return _fsInfo.fetchedTargets; }
 - (BOOL)dynamicStrides { return _dynStrides; }
 - (uint32_t)staticStrideOf:(uint32_t)binding // UINT32_MAX: dynamic
@@ -526,6 +536,8 @@ struct AnaStage {
 @end
 
 @implementation AnaRenderEncoder {
+	AnaTexture *_dumpTarget; // debug: colour attachment 0, dumped at endEncoding (anaDumpWanted)
+	NSMutableString *_dumpPipes; // the pipelines the pass used, for the dump's log line
 	AnaCommandBuffer *_cb;
 	AnaVk *_vk;
 	VkCommandBuffer _vkcb;
@@ -566,6 +578,8 @@ struct AnaStage {
 	_written = [NSMutableArray array];
 	_visBuf = (AnaBuffer *)d.visibilityResultBuffer;
 	if (_visBuf) [cb keepBuffer:_visBuf];
+	if (anaDumpWanted((AnaTexture *)d.colorAttachments[0].texture))
+		_dumpTarget = (AnaTexture *)d.colorAttachments[0].texture;
 	// attachments (R4.8.1-R4.8.7)
 	VkRenderingAttachmentInfo colors[8];
 	uint32_t ncolor = 0;
@@ -693,6 +707,11 @@ struct AnaStage {
 // ---- state ----
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)p
 {
+	if (gTraceRes) anaTraceRes("render pipeline %s / %s", ((AnaRenderPipeline *)p).vsInfo.name.c_str(), ((AnaRenderPipeline *)p).fsInfo.name.c_str());
+	if (_dumpTarget) {
+		if (!_dumpPipes) _dumpPipes = [NSMutableString string];
+		[_dumpPipes appendFormat:@" %s%@", ((AnaRenderPipeline *)p).fsInfo.name.c_str(), [((AnaRenderPipeline *)p) blendDesc]];
+	}
 	_pipe = (AnaRenderPipeline *)p;
 	[_cb keepObject:p];
 }
@@ -723,6 +742,7 @@ struct AnaStage {
 }
 - (void)bind:(int)s texture:(id<MTLTexture>)t index:(NSUInteger)i
 {
+	if (gTraceRes) anaTraceRes("%s texture[%lu] = %s", s ? "fs" : "vs", (unsigned long)i, anaTexDesc(t));
 	if (i >= ANA_MAX_TEXTURES) return;
 	AnaTexture *x = (AnaTexture *)t;
 	_stage[s].textures[i] = x ? x.sampledSlot : 0;
@@ -1120,6 +1140,7 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 	_vk->vkCmdEndRendering(_vkcb);
 	_cb.inRenderPass = NO;
 	fullBarrier(_vk, _vkcb);
+	if (_dumpTarget) [_cb dumpTexture:_dumpTarget tag:_dumpPipes ?: @""];
 	if (_qpool) {
 		// results: every query into host memory, then summed per offset into the visibility buffer at completion
 		// (Metal writes the buffer at the end of the pass; values of one offset accumulate within the pass)

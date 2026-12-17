@@ -577,7 +577,9 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 		                                         noCopy:nullptr deallocator:nil];
 		return b ? [[AnaBufferTexture alloc] initWithDevice:self buffer:b offset:0 bytesPerRow:d.width * f->bytes descriptor:d] : nil;
 	}
-	return [[AnaTexture alloc] initWithDevice:self descriptor:d surface:nullptr plane:0];
+	id<MTLTexture> t = [[AnaTexture alloc] initWithDevice:self descriptor:d surface:nullptr plane:0];
+	if (gTraceRes) anaTraceRes("newTexture %s mips %lu", anaTexDesc(t), (unsigned long)d.mipmapLevelCount);
+	return t;
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)p
 {

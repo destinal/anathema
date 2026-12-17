@@ -412,8 +412,9 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 - (id<MTLBuffer>)buffer { return nil; }
 - (NSUInteger)bufferOffset { return 0; }
 - (NSUInteger)bufferBytesPerRow { return 0; }
-- (IOSurfaceRef)iosurface { return _img->surface; }
-- (NSUInteger)iosurfacePlane { return _img->plane; }
+// texture buffers have no image (their storage is the MTLBuffer): no surface
+- (IOSurfaceRef)iosurface { return _img ? _img->surface : nullptr; }
+- (NSUInteger)iosurfacePlane { return _img ? _img->plane : 0; }
 - (MTLTextureSwizzleChannels)swizzle { return _swizzle; }
 - (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)((_options & MTLResourceCPUCacheModeMask) >> MTLResourceCPUCacheModeShift); }
 - (MTLStorageMode)storageMode { return (MTLStorageMode)((_options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift); }
@@ -501,19 +502,27 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes
           bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi
 {
+	if (gTraceRes) anaTraceRes("replaceRegion %s (%ld,%ld %lux%lu) bpr %lu", anaTexDesc(self), (long)region.origin.x, (long)region.origin.y,
+	                           (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)bpr);
 	[self copyRegion:region level:level slice:slice bytes:(void *)bytes bytesPerRow:bpr bytesPerImage:bpi toImage:YES];
 }
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr
 {
+	if (gTraceRes) anaTraceRes("replaceRegion %s (%ld,%ld %lux%lu) bpr %lu", anaTexDesc(self), (long)region.origin.x, (long)region.origin.y,
+	                           (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)bpr);
 	[self copyRegion:region level:level slice:0 bytes:(void *)bytes bytesPerRow:bpr bytesPerImage:0 toImage:YES];
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi fromRegion:(MTLRegion)region
      mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
 {
+	if (gTraceRes) anaTraceRes("getBytes %s (%ld,%ld %lux%lu) bpr %lu", anaTexDesc(self), (long)region.origin.x, (long)region.origin.y,
+	                           (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)bpr);
 	[self copyRegion:region level:level slice:slice bytes:bytes bytesPerRow:bpr bytesPerImage:bpi toImage:NO];
 }
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bpr fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
 {
+	if (gTraceRes) anaTraceRes("getBytes %s (%ld,%ld %lux%lu) bpr %lu", anaTexDesc(self), (long)region.origin.x, (long)region.origin.y,
+	                           (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)bpr);
 	[self copyRegion:region level:level slice:0 bytes:bytes bytesPerRow:bpr bytesPerImage:0 toImage:NO];
 }
 

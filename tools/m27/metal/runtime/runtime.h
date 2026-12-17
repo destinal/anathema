@@ -92,3 +92,9 @@ void anaForwardZero(id self, NSInvocation *inv);
 @end
 
 NSError *anaError(NSString *domain, NSInteger code, NSString *fmt, ...) NS_FORMAT_FUNCTION(3, 4);
+// resource tracing (plist key TraceResources or ANATHEMA_METAL_TRACE_RES=1): texture creation, binds, dispatches,
+// blits and CPU reads/writes, to see what a system client (WindowServer) does with the layer; the first 400 events
+// (or the number given instead of 1), then every power of two
+extern bool gTraceRes;
+void anaTraceRes(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+const char *anaTexDesc(id t); // "#n 64x64 fmt 80 usage 3 shared iosurface 12" (a per-texture number)

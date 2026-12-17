@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // object.mm: the common base of the layer's Metal objects, and errors.
 #import "runtime.h"
+#import <IOSurface/IOSurface.h>
+#include <cstdarg>
+#include <mutex>
 #import <objc/runtime.h>
 #include <map>
 #include <atomic>
@@ -81,6 +84,53 @@ __attribute__((constructor)) static void anaHookUnrecognized(void)
 	Method m = class_getInstanceMethod([NSObject class], @selector(doesNotRecognizeSelector:));
 	if (m)
 		gOrigDNRS = method_setImplementation(m, (IMP)anaDoesNotRecognize);
+}
+
+static uint64_t gTraceResMax = 400;
+bool gTraceRes = [] {
+	const char *e = getenv("ANATHEMA_METAL_TRACE_RES");
+	NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
+	// a number (env or plist) above 1 is the count logged in full
+	long long n = e ? atoll(e) : [pl[@"TraceResources"] longLongValue];
+	if (n > 1) gTraceResMax = (uint64_t)n;
+	return n >= 1;
+}();
+
+void anaTraceRes(const char *fmt, ...)
+{
+	static std::atomic<uint64_t> n{0};
+	uint64_t k = ++n;
+	if (k > gTraceResMax && (k & (k - 1))) return;
+	char buf[512];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	anaLog("res %llu: %s", (unsigned long long)k, buf);
+}
+
+const char *anaTexDesc(id obj)
+{
+	static NSMapTable *ids = [NSMapTable weakToStrongObjectsMapTable];
+	static std::mutex m;
+	static uint64_t next = 0;
+	static thread_local char buf[4][160];
+	static thread_local int which = 0;
+	char *b = buf[which = (which + 1) & 3];
+	if (!obj) { snprintf(b, 160, "nil"); return b; }
+	id<MTLTexture> t = (id<MTLTexture>)obj;
+	uint64_t num;
+	{
+		std::lock_guard<std::mutex> g(m);
+		NSNumber *v = [ids objectForKey:obj];
+		if (!v) { v = @(++next); [ids setObject:v forKey:obj]; }
+		num = v.unsignedLongLongValue;
+	}
+	IOSurfaceRef s = t.iosurface;
+	snprintf(b, 160, "#%llu %lux%lu fmt %lu type %lu usage %lu storage %lu%s%s", (unsigned long long)num, (unsigned long)t.width,
+	         (unsigned long)t.height, (unsigned long)t.pixelFormat, (unsigned long)t.textureType, (unsigned long)t.usage,
+	         (unsigned long)t.storageMode, s ? " iosurface " : "", s ? [NSString stringWithFormat:@"%u", IOSurfaceGetID(s)].UTF8String : "");
+	return b;
 }
 
 @implementation AnaObject {

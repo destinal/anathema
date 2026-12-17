@@ -16,6 +16,8 @@
 #include "fillbytes.inc" // the SPIR-V of fillbytes.comp (glslc), for byte fills Vulkan cannot do
 
 #import "encoders.h"
+#include <string>
+#include <sys/stat.h>
 #import "texture.h"
 
 static double hostTime()
@@ -63,6 +65,7 @@ struct AnaSlot {
 - (MTLDispatchType)dispatchType { return _type; }
 - (void)setTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i
 {
+	if (gTraceRes) anaTraceRes("cs texture[%lu] = %s", (unsigned long)i, anaTexDesc(t));
 	if (i >= ANA_MAX_TEXTURES) return;
 	AnaTexture *x = (AnaTexture *)t;
 	_tex[i] = x ? x.sampledSlot : 0;
@@ -160,6 +163,9 @@ struct AnaSlot {
 		return NO;
 	}
 	NSString *err = nil;
+	if (gTraceRes) anaTraceRes("dispatch %s grid %lux%lux%lu tg %lux%lux%lu", _pipe.info.name.c_str(), (unsigned long)grid.width,
+	                           (unsigned long)grid.height, (unsigned long)grid.depth, (unsigned long)tg.width, (unsigned long)tg.height,
+	                           (unsigned long)tg.depth);
 	VkPipeline p = [_pipe variantForSize:tg tgmem:_tgmem error:&err];
 	if (!p) {
 		anaLog("dispatch of %s skipped: %s", _pipe.info.name.c_str(), err.UTF8String);
@@ -381,6 +387,8 @@ static VkImageAspectFlags copyAspects(AnaTexture *t, MTLBlitOption o)
 - (void)bufferImage:(AnaBuffer *)b offset:(NSUInteger)off bpr:(NSUInteger)bpr bpi:(NSUInteger)bpi texture:(AnaTexture *)t slice:(NSUInteger)slice
               level:(NSUInteger)level origin:(MTLOrigin)o size:(MTLSize)sz options:(MTLBlitOption)opt toImage:(BOOL)up
 {
+	if (gTraceRes) anaTraceRes("blit buffer(off %lu bpr %lu) %s tex %s (%ld,%ld %lux%lu)", (unsigned long)off, (unsigned long)bpr,
+	                           up ? "->" : "<-", anaTexDesc(t), (long)o.x, (long)o.y, (unsigned long)sz.width, (unsigned long)sz.height);
 	if (!b || !t || !t.img || !sz.width || !sz.height || !sz.depth) return; // (texture buffers: through their MTLBuffer)
 	const AnaFormat *f = t.format;
 	VkImageAspectFlags asp = copyAspects(t, opt);
@@ -432,6 +440,8 @@ destinationBytesPerImage:(NSUInteger)bpi
               toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dorg
 {
 	AnaTexture *s = (AnaTexture *)src, *t = (AnaTexture *)dst;
+	if (gTraceRes) anaTraceRes("blit tex %s (%ld,%ld %lux%lu) -> tex %s (%ld,%ld)", anaTexDesc(s), (long)so.x, (long)so.y, (unsigned long)sz.width,
+	                           (unsigned long)sz.height, anaTexDesc(t), (long)dorg.x, (long)dorg.y);
 	if (!s || !t || !s.img || !t.img || !sz.width || !sz.height || !sz.depth) return;
 	[self useTex:s written:NO];
 	[self useTex:t written:YES];
@@ -534,6 +544,11 @@ destinationBytesPerImage:(NSUInteger)bpi
 	VkCommandBuffer _prologue; // IOSurface uploads, before the first segment (R4.11.3)
 	NSMutableArray<dispatch_block_t> *_onComplete;
 	NSMutableSet *_writtenSurfaces;
+	// a command buffer that writes IOSurface textures reports "scheduled" only once its GPU work is done and the
+	// surfaces' pages hold it (R4.11.3 write-back): CoreDisplay and SkyLight present right after
+	// commitAndWaitUntilSubmitted / waitUntilScheduled, and the display pipe reads the pages at once. Interim, until
+	// IOSurfaces are zero-copy (spec 04 P2).
+	BOOL _deferScheduled;
 	BOOL _inRenderPass;
 }
 @synthesize inRenderPass = _inRenderPass;
@@ -658,6 +673,62 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	}];
 }
 
+- (void)dumpTexture:(AnaTexture *)t tag:(NSString *)tagStr
+{
+	if (!t.img || t.img->samples != 1) return;
+	MTLPixelFormat pf = t.pixelFormat;
+	uint32_t bpp = pf == MTLPixelFormatRGBA16Float ? 8 : 4;
+	if (pf != MTLPixelFormatBGRA8Unorm && pf != MTLPixelFormatRGBA8Unorm && pf != MTLPixelFormatBGRA8Unorm_sRGB &&
+	    pf != MTLPixelFormatRGBA8Unorm_sRGB && pf != MTLPixelFormatRGBA16Float)
+		return;
+	uint32_t w = (uint32_t)t.width, h = (uint32_t)t.height;
+	VkBuffer vb;
+	uint64_t off = 0;
+	uint64_t a = [self upload:nullptr length:(size_t)w * h * bpp buffer:&vb offset:&off];
+	if (!a) return;
+	void *p = [self uploadPointerFor:a];
+	VkBufferImageCopy c{};
+	c.bufferOffset = off;
+	c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+	c.imageExtent = {w, h, 1};
+	_vk->vkCmdCopyImageToBuffer([self vkcb], t.img->image, VK_IMAGE_LAYOUT_GENERAL, vb, 1, &c);
+	fullBarrier(_vk, [self vkcb], VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+	static std::atomic<int> seq{0};
+	int n = ++seq;
+	if (n > 400) return;
+	std::string desc = std::string(anaTexDesc(t)) + " pipes:" + tagStr.UTF8String;
+	[self onComplete:^{
+		mkdir("/var/tmp/anadump", 0777);
+		char path[256];
+		snprintf(path, sizeof path, "/var/tmp/anadump/%s-%04d-%ux%u-f%lu", getprogname(), n, w, h, (unsigned long)pf);
+		std::string base = path;
+		FILE *fc = fopen((base + ".ppm").c_str(), "wb"), *fa = fopen((base + ".alpha.pgm").c_str(), "wb");
+		if (fc && fa) {
+			fprintf(fc, "P6\n%u %u\n255\n", w, h);
+			fprintf(fa, "P5\n%u %u\n255\n", w, h);
+			for (uint32_t i = 0; i < w * h; i++) {
+				float v[4];
+				if (bpp == 8)
+					for (int k = 0; k < 4; k++) v[k] = (float)((const __fp16 *)p)[i * 4 + k];
+				else
+					for (int k = 0; k < 4; k++) v[k] = ((const uint8_t *)p)[i * 4 + k] / 255.f;
+				bool bgr = pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatBGRA8Unorm_sRGB;
+				uint8_t rgb[3];
+				for (int k = 0; k < 3; k++) {
+					float x = v[bgr ? 2 - k : k];
+					rgb[k] = (uint8_t)(x < 0 ? 0 : x > 1 ? 255 : x * 255 + 0.5f);
+				}
+				uint8_t al = (uint8_t)(v[3] < 0 ? 0 : v[3] > 1 ? 255 : v[3] * 255 + 0.5f);
+				fwrite(rgb, 1, 3, fc);
+				fwrite(&al, 1, 1, fa);
+			}
+			anaLog("dump %s: %s", path, desc.c_str());
+		}
+		if (fc) fclose(fc);
+		if (fa) fclose(fa);
+	}];
+}
+
 - (void)wroteTexture:(AnaTexture *)t
 {
 	if (!t.hasSurface)
@@ -761,6 +832,8 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d { return [self blitCommandEncoder]; }
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d
 {
+	if (gTraceRes) anaTraceRes("render pass color0 %s load %lu store %lu", anaTexDesc(d.colorAttachments[0].texture),
+	                           (unsigned long)d.colorAttachments[0].loadAction, (unsigned long)d.colorAttachments[0].storeAction);
 	if (![self canEncode:"renderCommandEncoder"]) return nil;
 	id<MTLRenderCommandEncoder> e = anaRenderEncoder(self, d);
 	if (e)
@@ -813,6 +886,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 
 - (void)addScheduledHandler:(MTLCommandBufferHandler)block
 {
+	if (gTraceRes) anaTraceRes("cb %p addScheduledHandler (writes %lu surfaces)", (__bridge void *)self, (unsigned long)_writtenSurfaces.count);
 	std::lock_guard<std::mutex> g(_hlock);
 	if (_status.load() >= MTLCommandBufferStatusScheduled) {
 		dispatch_async(_queue.schedQ, ^{ block(self); }); // late: run soon (R4.6.14)
@@ -822,6 +896,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block
 {
+	if (gTraceRes) anaTraceRes("cb %p addCompletedHandler (writes %lu surfaces)", (__bridge void *)self, (unsigned long)_writtenSurfaces.count);
 	std::lock_guard<std::mutex> g(_hlock);
 	if (_status.load() >= MTLCommandBufferStatusCompleted) {
 		dispatch_async(_queue.handlerQ, ^{ block(self); });
@@ -902,21 +977,34 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	_gStart = hostTime();
 	{
 		std::lock_guard<std::mutex> g(_hlock);
-		if (!failed)
+		_deferScheduled = _writtenSurfaces.count > 0;
+		if (!failed && !_deferScheduled)
 			_status = MTLCommandBufferStatusScheduled;
 	}
+	if (!_deferScheduled)
+		[self runScheduledHandlersAsync:YES];
+	dispatch_async(_queue.doneQ, ^{ [self complete:failed]; });
+}
+
+// the scheduled handlers (on the queue's scheduled queue), then _scheduledDone; async at submission, or synchronously
+// from complete: for a command buffer whose "scheduled" waits for its IOSurface write-back
+- (void)runScheduledHandlersAsync:(BOOL)async
+{
 	NSArray *sched;
 	{
 		std::lock_guard<std::mutex> g(_hlock);
 		sched = [_scheduledHandlers copy];
 		[_scheduledHandlers removeAllObjects];
 	}
-	dispatch_async(_queue.schedQ, ^{
+	dispatch_block_t run = ^{
 		for (MTLCommandBufferHandler h in sched)
 			h(self);
 		dispatch_group_leave(self->_scheduledDone);
-	});
-	dispatch_async(_queue.doneQ, ^{ [self complete:failed]; });
+	};
+	if (async)
+		dispatch_async(_queue.schedQ, run);
+	else
+		dispatch_sync(_queue.schedQ, run);
 }
 
 // on the queue's completion queue, in commit order
@@ -953,6 +1041,15 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	if (!failed)
 		for (dispatch_block_t blk in _onComplete) // IOSurface write-back before anyone is told (R4.11.3)
 			blk();
+	if (_deferScheduled) { // now the surfaces hold the frame: scheduled (see _deferScheduled)
+		{
+			std::lock_guard<std::mutex> g(_hlock);
+			_status = MTLCommandBufferStatusScheduled;
+		}
+		if (gTraceRes) anaTraceRes("cb %p scheduled after its IOSurface write-back (%lu surfaces)", (__bridge void *)self,
+		                           (unsigned long)_writtenSurfaces.count);
+		[self runScheduledHandlersAsync:NO];
+	}
 	dispatch_group_wait(_scheduledDone, DISPATCH_TIME_FOREVER); // scheduled handlers first (R4.6.21)
 	NSArray *done;
 	{
@@ -983,12 +1080,14 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 }
 - (void)commitAndWaitUntilSubmitted
 {
+	if (gTraceRes) anaTraceRes("cb %p commitAndWaitUntilSubmitted (writes %lu surfaces)", (__bridge void *)self, (unsigned long)_writtenSurfaces.count);
 	[self commit];
 	[self waitUntilScheduled];
 }
 
 - (void)waitUntilScheduled
 {
+	if (gTraceRes) anaTraceRes("cb %p waitUntilScheduled (writes %lu surfaces)", (__bridge void *)self, (unsigned long)_writtenSurfaces.count);
 	if (_status.load() == MTLCommandBufferStatusNotEnqueued) {
 		anaLog("waitUntilScheduled on a command buffer that was never committed");
 		return;
@@ -997,6 +1096,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 }
 - (void)waitUntilCompleted
 {
+	if (gTraceRes) anaTraceRes("cb %p waitUntilCompleted (writes %lu surfaces)", (__bridge void *)self, (unsigned long)_writtenSurfaces.count);
 	if (_status.load() == MTLCommandBufferStatusNotEnqueued) {
 		anaLog("waitUntilCompleted on a command buffer that was never committed");
 		return;
@@ -1004,6 +1104,20 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	dispatch_group_wait(_completedDone, DISPATCH_TIME_FOREVER); // after the completed handlers (R4.6.22)
 }
 @end
+
+// debug dumps: which render targets (plist DumpTargets: "all" or an array of "WxH")
+bool anaDumpWanted(AnaTexture *t)
+{
+	static NSArray *want = [] {
+		NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
+		id v = pl[@"DumpTargets"];
+		if (const char *e = getenv("ANATHEMA_METAL_DUMP")) v = @(e);
+		return [v isKindOfClass:[NSArray class]] ? (NSArray *)v : [v isKindOfClass:[NSString class]] ? @[v] : @[];
+	}();
+	if (!t || !want.count) return false;
+	if ([want containsObject:@"all"]) return true;
+	return [want containsObject:[NSString stringWithFormat:@"%lux%lu", (unsigned long)t.width, (unsigned long)t.height]];
+}
 
 // ---- command queue ---------------------------------------------------------------------------------------
 

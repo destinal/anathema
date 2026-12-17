@@ -211,6 +211,7 @@ int main(int argc, char **argv)
 			                                            backing:NSBackingStoreBuffered
 			                                              defer:NO];
 			w.title = @"mtlwin";
+			if (getenv("MTLWIN_NOSHADOW")) w.hasShadow = NO; // the shadow-box experiment (results/shadow-5)
 			CAMetalLayer *l = [CAMetalLayer layer];
 			l.device = dev;
 			l.pixelFormat = MTLPixelFormatBGRA8Unorm;
