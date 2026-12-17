@@ -222,6 +222,9 @@ int main(int argc, char **argv)
 	int strobe = getenv("STROBE") != NULL, late = getenv("LATE") != NULL;
 	IOSurfaceRef three[3] = {s[0], s[1], strobe ? surface(w, h) : NULL};
 	if (strobe) paint(three[2], 1, frameTint(1));
+	// the second argument of Wait: 1 waits until the frame is done; 0 (this probe's value at first) comes back before
+	// that: a copied frame, about 5 ms of work, "waited" 0.5 ms. Numbers taken with 0 are not times to completion.
+	uint32_t waitKind = getenv("WAIT") ? (uint32_t)atoi(getenv("WAIT")) : 1;
 	double total = 0, worst = 0;
 	int bad = 0;
 	// where in the frame each waited transaction completes, against the VBL grid from step 3 (VBL "time" and the
@@ -236,7 +239,7 @@ int main(int argc, char **argv)
 		IOReturn rb = pBegin(pipe, &id);
 		IOReturn rs = pSetPlane(pipe, 0, cur, NULL, 0, 0, 0, w, h);
 		IOReturn re = pEnd(pipe);
-		IOReturn rw = pWait(pipe, id, 0, 1.0);
+		IOReturn rw = pWait(pipe, id, waitKind, 1.0);
 		double dt = now_ms() - a;
 		if (vblPer > 1000000 && vblPer < 60000000) {
 			mach_timebase_info_data_t tb;
@@ -275,7 +278,7 @@ int main(int argc, char **argv)
 	if (pSetEmpty) {
 		uint32_t id = 0;
 		pBegin(pipe, &id);
-		IOReturn r1 = pSetEmpty(pipe, 0), r2 = pEnd(pipe), r3 = pWait(pipe, id, 0, 1.0);
+		IOReturn r1 = pSetEmpty(pipe, 0), r2 = pEnd(pipe), r3 = pWait(pipe, id, waitKind, 1.0);
 		printf("8. plane 0 empty: set 0x%x end 0x%x wait 0x%x\n", r1, r2, r3);
 		printf("9. plane 2: 0x%x (want 0xe00002c2); wait with -1 s: 0x%x (want 0xe00002c2)\n",
 		       pSetEmpty(pipe, 2), pWait(pipe, id, 0, -1.0));
@@ -285,7 +288,7 @@ int main(int argc, char **argv)
 	uint32_t id = 0;
 	pBegin(pipe, &id);
 	pSetPlane(pipe, 0, s[0], NULL, 0, 0, 0, w, h);
-	IOReturn fe = pEnd(pipe), fw2 = pWait(pipe, id, 0, 1.0);
+	IOReturn fe = pEnd(pipe), fw2 = pWait(pipe, id, waitKind, 1.0);
 	printf("final pattern (frame %d in the bars' colour): end 0x%x wait 0x%x\n", frames + 1, fe, fw2);
 	// HOLD=seconds: the pipe stays open with the last pattern up (is the last flip really what the host shows?)
 	if (getenv("HOLD")) { printf("holding %s s\n", getenv("HOLD")); fflush(stdout); sleep(atoi(getenv("HOLD"))); }

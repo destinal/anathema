@@ -197,12 +197,17 @@ overrides for tests, and `ANVGPU_PARAM_PIPE_FLIPS` says whether it is on. Where 
 gets no more of them on that boot: the transaction completes, a log line says so, `ANVGPU_PARAM_PIPE_FLIPS` goes to 0
 and the pipe copies. The limit runs from the flip itself, because the accelerator family asks for completion again
 every few ms. Fence numbers on the device's own timeline (no ring) stay below 2^32: virtio-vga-gl never answers a
-fenced command with a larger one. Boot-arg `anfb_lostfence=1` (a test) numbers the flips past it to try the limit.
+fenced command with a larger one. Boot-arg `anfb_lostfence=1` (a test) numbers the flips past it to try the limit
+(seen: one wait of 400 ms, then every frame copied). Boot-arg `anapipelog=1` logs every 5 s, on the copy path, what
+each surface held when it was copied, whether its pages changed after the copy, and whether anybody else wrote the
+framebuffer between two frames.
 The host imports the surface pages with udmabuf: a 1920x1080 surface is
 about 2000 separate pages, above Linux's default `list_limit` of 1024 for udmabuf (`/sys/module/udmabuf/parameters/
-list_limit`; QEMU then logs `UDMABUF_CREATE_LIST: Invalid argument` and the scanout is refused). Seen on plain
-virtio-vga (4G headless, list_limit 16384): 0.2 ms per transaction (about 5000 a second) against 8–10 ms copied,
-1313 of 1663 transactions in 5 s waited for the host's answer (0.5 ms each), idle surfaces let go after a second.
+list_limit`; QEMU then logs `UDMABUF_CREATE_LIST: Invalid argument` and the scanout is refused). Seen on
+virtio-vga-gl (4G headless, list_limit 16384, `pipeprobe` waiting for each frame to complete): 0.7–1.1 ms from begin to
+completion against 4.0 ms copied; most flips wait for the host's answer, about 0.7 ms each; idle surfaces let go after a
+second. (Figures of 0.07–0.2 ms given earlier came from a `pipeprobe` whose wait did not wait for completion: Wait's
+second argument has to be 1. Times measured before 2026-12-17 all have that flaw.)
 
 **Display pipe: zero copy.** With display pipes on (`anametal` and `anaiop`), a plane-0 IOSurface whose pixels are a
 virtio-gpu blob is scanned out as that blob (SET_SCANOUT_BLOB), with no copy: either a surface made over a blob's
@@ -217,7 +222,7 @@ under a surface, and a task can only name memory it has mapped itself. Whether t
 cannot be checked from the kernel with public interfaces; instead the first transaction that uses a binding pins
 that IOSurface object, so a reused surface id is never shown from an old binding. One binding per surface, 64 per
 connection, 256 in all; a binding ends with UNBIND, the blob's destruction or its connection's close. Seen with
-`pipeprobe` (4G headless): blob surfaces 0.7–0.8 ms per transaction (1240–1390 a second) against 7.8 ms copied;
+`pipeprobe` (4G headless): blob surfaces 0.7–0.8 ms per transaction against 7.8 ms copied (not times to completion, see above);
 binding without the entitlement refused.
 
 **Hardware cursor.** AnathemaFB puts the pointer on virtio-gpu's cursor plane (the cursor queue, a 64x64 ARGB
