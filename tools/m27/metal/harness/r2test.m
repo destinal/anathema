@@ -2,6 +2,7 @@
 // r2test: T2 rendering cases through the public Metal API (spec 06: tier gates T2-G1/G2, shader cases 03-T2-xx),
 // each compared with a CPU reference. One PASS/FAIL line per case.
 //   r2test [-n FRAMES] [CASE...]      cases: tri, g1, stagein, tex (T2-G3 textures and samplers), t2 (03-T2-xx), surfperf, perf,
+//                                     fconst (function constants: types, index vs name, defined(), guarded paths),
 //                                     mpsint (MPSImageIntegral, which WindowServer runs for window shadows, vs the CPU),
 //                                     allocperf (newBuffer/release time by size and storage mode),
 //                                     queuespi (setCompletionQueue:/setSubmissionQueue:/setGPUPriority:, SPI CoreDisplay uses),
@@ -1096,6 +1097,80 @@ static void textureCases(void)
 	}
 }
 
+// fconst: function constants (CoreAnimation's Metal renderer picks its kernels through ~50 of them, gpu-cleanroom
+// spec/16): every scalar type and a vector, set by index and by name, a code path only a constant enables, and
+// is_function_constant_defined for one left unset. The fragment colour encodes what the shader saw.
+static NSString *const kFcSource = @"#include <metal_stdlib>\n"
+	"using namespace metal;\n"
+	"constant bool fcBool [[function_constant(0)]];\n"
+	"constant int fcInt [[function_constant(1)]];\n"
+	"constant uint fcUint [[function_constant(2)]];\n"
+	"constant float fcFloat [[function_constant(3)]];\n"
+	"constant half fcHalf [[function_constant(4)]];\n"
+	"constant float2 fcVec [[function_constant(5)]];\n"
+	"constant bool fcUnset [[function_constant(6)]];\n"
+	"constant bool fcNamed [[function_constant(7)]];\n"
+	"constant bool hasUnset = is_function_constant_defined(fcUnset);\n"
+	"struct VO { float4 p [[position]]; };\n"
+	"vertex VO fc_vs(uint v [[vertex_id]]) { float2 q = float2((v & 1) ? 3.0 : -1.0, (v & 2) ? 3.0 : -1.0); VO o; o.p = float4(q, 0, 1); return o; }\n"
+	"fragment float4 fc_fs(VO in [[stage_in]]) {\n"
+	"  float4 c = float4(0, 0, 0, 1);\n"
+	"  if (fcBool) c.r = 1.0;\n"                                   // bool true  -> r 255
+	"  c.g = float(fcInt) / 255.0;\n"                               // int 100    -> g 100
+	"  c.b = float(fcUint) / 255.0;\n"                              // uint 200   -> b 200
+	"  c.a = fcFloat * 0.5 + float(fcHalf) * 0.25 + (fcVec.y - fcVec.x) * 0.0;\n" // float 1, half 1 -> a 0.75
+	"  if (fcNamed) c.g += 20.0 / 255.0;\n"                         // by name    -> g 120
+	"  if (hasUnset) c.b = 0;\n"                                    // unset: not defined -> b stays
+	"  if (fcVec.x > 0.5) c.r = 0.5;\n"                             // float2(0.25, 0.75): r stays 1
+	"  return c; }\n";
+
+static void fconstCases(void)
+{
+	NSError *e = nil;
+	id<MTLLibrary> l = [dev newLibraryWithSource:kFcSource options:[MTLCompileOptions new] error:&e];
+	if (!l) { result("fconst", NO, @"library: %@", e.localizedDescription); return; }
+	MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+	bool b = true;
+	int32_t i = 100;
+	uint32_t u = 200;
+	float f = 1.0f;
+	__fp16 h = 1.0;
+	float v2[2] = {0.25f, 0.75f};
+	bool named = true;
+	[cv setConstantValue:&b type:MTLDataTypeBool atIndex:0];
+	[cv setConstantValue:&i type:MTLDataTypeInt atIndex:1];
+	[cv setConstantValue:&u type:MTLDataTypeUInt atIndex:2];
+	[cv setConstantValue:&f type:MTLDataTypeFloat atIndex:3];
+	[cv setConstantValue:&h type:MTLDataTypeHalf atIndex:4];
+	[cv setConstantValue:v2 type:MTLDataTypeFloat2 atIndex:5];
+	[cv setConstantValue:&named type:MTLDataTypeBool withName:@"fcNamed"];
+	id<MTLFunction> fs = [l newFunctionWithName:@"fc_fs" constantValues:cv error:&e];
+	if (!fs) { result("fconst", NO, @"specialisation: %@", e.localizedDescription); return; }
+	MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = [l newFunctionWithName:@"fc_vs"];
+	d.fragmentFunction = fs;
+	d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d error:&e];
+	if (!p) { result("fconst", NO, @"pipeline: %@", e.localizedDescription); return; }
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
+	td.usage = MTLTextureUsageRenderTarget;
+	id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = t;
+	rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
+	[en setRenderPipelineState:p];
+	[en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[en endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	uint8_t px[4];
+	[t getBytes:px bytesPerRow:16 fromRegion:MTLRegionMake2D(1, 1, 1, 1) mipmapLevel:0];
+	BOOL ok = px[0] == 255 && abs(px[1] - 120) <= 1 && abs(px[2] - 200) <= 1 && abs(px[3] - 191) <= 1;
+	result("fconst", ok, @"got %d %d %d %d, want 255 120 200 191 (bool, int+named, uint, float/half)", px[0], px[1], px[2], px[3]);
+}
+
 // mpsint: MPSImageIntegral (public API) on our device against a CPU summed-area table. WindowServer's only compute work
 // on the layer is MPSImage's sum_rgba_rows/sum_rgba_columns (window shadows); black opaque shadows pointed here.
 static void mpsIntCases(void)
@@ -1534,6 +1609,8 @@ int main(int argc, char **argv)
 			textureCases();
 		if (want(only, @"t2"))
 			t2Cases();
+		if (want(only, @"fconst"))
+			fconstCases();
 		if ([only containsObject:@"mpsint"]) // Apple's MPS kernels: only on request
 			mpsIntCases();
 		if ([only containsObject:@"allocperf"]) // a measurement: only on request

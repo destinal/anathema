@@ -5,6 +5,7 @@
 // mode and depth clip select a cached pipeline variant. Metal's y-up clip space is flipped with a negative-height
 // viewport (§15 of 03), which also keeps Metal's winding names.
 #import "texture.h"
+#include <sys/stat.h>
 #import "encoders.h"
 #include <algorithm>
 #include <cmath>
@@ -183,6 +184,21 @@ static const VkBlendFactor kBlend[] = {
 };
 static VkBlendFactor blendFactor(MTLBlendFactor f) { return (unsigned)f < sizeof kBlend / sizeof kBlend[0] ? kBlend[f] : VK_BLEND_FACTOR_ONE; }
 
+// debug (plist DumpShaders = a name substring): a matching function's AIR and SPIR-V into /var/tmp/anashaders/
+static void anaDumpShader(const std::string &name, const std::vector<uint8_t> &air, const std::vector<uint32_t> &spv)
+{
+	static NSString *want = [] {
+		NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
+		return [pl[@"DumpShaders"] isKindOfClass:[NSString class]] ? (NSString *)pl[@"DumpShaders"] : nil;
+	}();
+	if (!want || name.find(want.UTF8String) == std::string::npos) return;
+	mkdir("/var/tmp/anashaders", 0777);
+	std::string base = "/var/tmp/anashaders/" + std::string(getprogname()) + "-" + name;
+	if (FILE *f = fopen((base + ".air").c_str(), "wb")) { fwrite(air.data(), 1, air.size(), f); fclose(f); }
+	if (FILE *f = fopen((base + ".spv").c_str(), "wb")) { fwrite(spv.data(), 4, spv.size(), f); fclose(f); }
+	anaLog("shader dumped: %s (%zu bytes AIR, %zu SPIR-V words)", base.c_str(), air.size(), spv.size());
+}
+
 struct AnaColorTarget {
 	MTLPixelFormat format = MTLPixelFormatInvalid;
 	VkPipelineColorBlendAttachmentState blend{};
@@ -276,6 +292,7 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 			anaLog("render pipeline: %s: %s", _fsName.c_str(), err.c_str());
 			return nil;
 		}
+		anaDumpShader(_fsName, air, spv);
 		_fs = makeModule(vk, spv);
 		_fsConst = constUpload(vk, _fsInfo.constantData);
 		if (!(_fsSamplers = anaConstSamplers(d, _fsInfo, _fsSamplerSlots)))
@@ -538,6 +555,7 @@ struct AnaStage {
 @implementation AnaRenderEncoder {
 	AnaTexture *_dumpTarget; // debug: colour attachment 0, dumped at endEncoding (anaDumpWanted)
 	NSMutableString *_dumpPipes; // the pipelines the pass used, for the dump's log line
+	NSMutableSet *_dumpSampled;  // debug: textures the pass samples that match DumpTargets, dumped after the pass
 	AnaCommandBuffer *_cb;
 	AnaVk *_vk;
 	VkCommandBuffer _vkcb;
@@ -707,7 +725,8 @@ struct AnaStage {
 // ---- state ----
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)p
 {
-	if (gTraceRes) anaTraceRes("render pipeline %s / %s", ((AnaRenderPipeline *)p).vsInfo.name.c_str(), ((AnaRenderPipeline *)p).fsInfo.name.c_str());
+	if (gTraceRes) anaTraceRes("render pipeline %s / %s label '%s' %s", ((AnaRenderPipeline *)p).vsInfo.name.c_str(),
+	                           ((AnaRenderPipeline *)p).fsInfo.name.c_str(), p.label.UTF8String ?: "", [((AnaRenderPipeline *)p) blendDesc].UTF8String);
 	if (_dumpTarget) {
 		if (!_dumpPipes) _dumpPipes = [NSMutableString string];
 		[_dumpPipes appendFormat:@" %s%@", ((AnaRenderPipeline *)p).fsInfo.name.c_str(), [((AnaRenderPipeline *)p) blendDesc]];
@@ -743,6 +762,10 @@ struct AnaStage {
 - (void)bind:(int)s texture:(id<MTLTexture>)t index:(NSUInteger)i
 {
 	if (gTraceRes) anaTraceRes("%s texture[%lu] = %s", s ? "fs" : "vs", (unsigned long)i, anaTexDesc(t));
+	if (t && anaDumpWanted((AnaTexture *)t) && t != (id<MTLTexture>)_dumpTarget) {
+		if (!_dumpSampled) _dumpSampled = [NSMutableSet set];
+		[_dumpSampled addObject:t];
+	}
 	if (i >= ANA_MAX_TEXTURES) return;
 	AnaTexture *x = (AnaTexture *)t;
 	_stage[s].textures[i] = x ? x.sampledSlot : 0;
@@ -1141,6 +1164,8 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 	_cb.inRenderPass = NO;
 	fullBarrier(_vk, _vkcb);
 	if (_dumpTarget) [_cb dumpTexture:_dumpTarget tag:_dumpPipes ?: @""];
+	for (AnaTexture *t in _dumpSampled)
+		[_cb dumpTexture:t tag:@" (sampled by this pass)"];
 	if (_qpool) {
 		// results: every query into host memory, then summed per offset into the visibility buffer at completion
 		// (Metal writes the buffer at the end of the pass; values of one offset accumulate within the pass)

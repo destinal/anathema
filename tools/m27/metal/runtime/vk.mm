@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "vk.h"
+#include <CoreFoundation/CoreFoundation.h>
 #include "../air2spv/abi.h"
 #include <algorithm>
 #include <cstdarg>
@@ -118,6 +119,17 @@ bool AnaVk::init(std::string &why)
 	std::vector<VkPhysicalDevice> pds(np);
 	vkEnumeratePhysicalDevices(instance, &np, pds.data());
 	const char *want = getenv("ANATHEMA_METAL_VK");
+	static std::string plistWant; // or the plist's VulkanDevice (system processes such as WindowServer have no env of ours)
+	if (!want) {
+		CFPropertyListRef v = CFPreferencesCopyValue(CFSTR("VulkanDevice"), CFSTR("/Library/Preferences/net.summyt.anathema.metal"),
+		                                             kCFPreferencesAnyUser, kCFPreferencesCurrentHost);
+		char buf[128];
+		if (v && CFGetTypeID(v) == CFStringGetTypeID() && CFStringGetCString((CFStringRef)v, buf, sizeof buf, kCFStringEncodingUTF8)) {
+			plistWant = buf;
+			want = plistWant.c_str();
+		}
+		if (v) CFRelease(v);
+	}
 	int best = -1, bestScore = -1;
 	for (uint32_t i = 0; i < np; i++) {
 		VkPhysicalDeviceProperties p;

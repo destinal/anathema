@@ -74,5 +74,7 @@ if [ -n "${VULKAN_LOADER_DIR:-}" ]; then
 	$LD -execute -o "$OUT/vkrun" "$OUT/obj/vkrun.o" -L"$VULKAN_LOADER_DIR" -lvulkan -rpath /Library/Anathema/Vulkan/lib -lSystem
 	clang $T -O2 -I"$VULKAN_HEADERS" -c "$here/harness/vkdraw.c" -o "$OUT/obj/vkdraw.o"
 	$LD -execute -o "$OUT/vkdraw" "$OUT/obj/vkdraw.o" -L"$VULKAN_LOADER_DIR" -lvulkan -rpath /Library/Anathema/Vulkan/lib -lSystem
+	clang $T -O2 -I"$VULKAN_HEADERS" -c "$here/harness/extprobe.c" -o "$OUT/obj/extprobe.o"
+	$LD -execute -o "$OUT/extprobe" "$OUT/obj/extprobe.o" -L"$VULKAN_LOADER_DIR" -lvulkan -rpath /Library/Anathema/Vulkan/lib -lSystem
 fi
 echo "built $OUT/AnathemaMetal.bundle ($(du -sh "$B/Frameworks/libanametal.dylib" | cut -f1) runtime)"

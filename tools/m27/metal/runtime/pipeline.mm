@@ -38,6 +38,16 @@ air2spv::Options anaTranslatorOptions(AnaVk *vk)
 	opt.storage16 = vk->storage16;
 	opt.minLod = vk->features.shaderResourceMinLod;
 	opt.gatherExtended = vk->features.shaderImageGatherExtended;
+	// debug (plist TranslatorOff = array of "float16", "int8", "int16", "float64"): translate as if the device lacked
+	// them (wider types instead), to find driver differences in the code we generate
+	static NSArray *off = [] {
+		NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
+		return [pl[@"TranslatorOff"] isKindOfClass:[NSArray class]] ? (NSArray *)pl[@"TranslatorOff"] : @[];
+	}();
+	if ([off containsObject:@"float16"]) opt.float16 = false;
+	if ([off containsObject:@"int8"]) opt.int8 = false;
+	if ([off containsObject:@"int16"]) opt.int16 = false;
+	if ([off containsObject:@"float64"]) opt.float64 = false;
 	return opt;
 }
 
