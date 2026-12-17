@@ -295,6 +295,22 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 	return _port;
 }
 - (uint64_t)featureProfile { return 0; }
+// Metal's registry-ID lookup (MTLCopyDeviceForRegistryID, which CoreDisplay uses to get the display's device) answers
+// [[service weakDevice] _deviceWrapper]; _MTLDevice's own answer is nil, Apple's IOGPU devices answer self when no
+// wrapper is set (gpu-cleanroom spec 01 §4-5)
+- (id)_deviceWrapper { return self; }
+// CoreDisplay's MetalDevice asks for this first (spec 03 step 1): compiles here are synchronous anyway
+- (void)compilerPropagatesThreadPriority:(BOOL)yes {}
+// metallib loads (CoreDisplay's default.metallib, spec 01 §2): _MTLDevice's own loader, logged with the result
+- (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error
+{
+	NSError *e = nil;
+	id<MTLLibrary> l = [super newLibraryWithFile:path error:&e];
+	anaLog("newLibraryWithFile %s in %s -> %s%s%s", path.UTF8String, getprogname(), l ? "ok" : "nil", e ? ": " : "",
+	       e ? e.localizedDescription.UTF8String : "");
+	if (error) *error = e;
+	return l;
+}
 - (uint64_t)registryID
 {
 	anaIdentityLog(self, "registryID", _registryID);
