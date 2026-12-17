@@ -87,10 +87,13 @@ struct VHead {
 	uint64_t shadowLen;
 	bool fullNext;                   // the next refresh sends the whole frame (after a mode change)
 	uint64_t pipeAt;                 // the display pipe's last frame (mach_absolute_time), for the outside-writer check
+	bool pipeCopying;                // the pipe is writing its next frame into the framebuffer (until its flush)
 	uint32_t outsideWrites;          // refresh ticks that found the framebuffer changed while the pipe was presenting
 	bool shadowStale;                // the pipe sent frames without updating the shadow
 	bool pipeShown;                  // what is shown is the display pipe's flip (a blob), not a client's or ours
 	uint64_t flipSeqDone;            // the last of the pipe's flips the host has answered (complete, under g->lock)
+	uint64_t flipAt;                 // when the pipe's last flip was sent, and how often it was asked after since
+	uint32_t flipLooks;              //   (under g->lock; vgPipeDone gives up on both)
 	uint32_t pipeRefused[4], pipeRefusedNext;   // blobs the device would not scan out (the pipe copies those)
 	uint32_t pipeSample;             // a sample of the pipe's last frame (64 pixels), for the outside-writer check
 	VScanout shown;                  // direct scanout: a client's blob on the scanout instead (res 0: none)
@@ -443,9 +446,19 @@ bool vgPost(VGPU *g, VReq *r)
 	}
 	uint32_t need = ind ? 1 : total;
 	uint32_t gen = g->generation;
+	// Bounded: a host that answers nothing would otherwise hold whoever draws (WindowServer) here for good. The
+	// display and control side waits as long as for an answer (2 s), then not at all until the device answers
+	// something again (stuck); a 3D submission, which is lost if it fails, gets a minute.
+	uint64_t end;
+	clock_interval_to_deadline(r->kind == K_FENCE ? 60000 : 2000, kMillisecondScale, &end);
 	while (g->numFree < need) {
 		vgReap(g);
 		if (g->numFree >= need) break;
+		if ((g->stuck && r->kind != K_FENCE) || mach_absolute_time() >= end) {
+			if (!g->stuck) FB_LOG("virtio: the queue is full and the host answers nothing");
+			g->stuck = true;
+			return false;
+		}
 		sleepShort(g, 1000);
 		if (gen != g->generation || g->asleep) return false;
 	}
@@ -482,6 +495,15 @@ bool vgPost(VGPU *g, VReq *r)
 	}
 	g->inflight[ids[0]] = r;
 	if (r->kind == K_FENCE) g->fenceChains++;
+	// Fences without a ring (display flips, contexts without rings) share the device's one timeline, so they are
+	// numbered here, in queue order. The numbers stay below 2^32: QEMU's virtio-vga-gl carries out a fenced command
+	// with a larger one but never answers it (seen black-box), and every display flip then waited for good.
+	Hdr *rh = (Hdr *)r->va;
+	if ((rh->flags & (FLAG_FENCE | FLAG_RING_IDX)) == FLAG_FENCE) {
+		if (!++g->timelineFence) g->timelineFence = 1;
+		rh->fence = g->timelineFence;
+		if (r->flipHead && g->testLostFence) rh->fence |= 1ull << 32;
+	}
 	volatile uint16_t *a = avail(g);
 	a[2 + g->availIdx % g->qsize] = ids[0];
 	__sync_synchronize();
@@ -531,7 +553,10 @@ void vgReap(VGPU *g)
 		complete(g, r);
 		any = true;
 	}
-	if (any) IOLockWakeup(g->lock, &g->event, false);
+	if (any) {
+		g->stuck = false;
+		IOLockWakeup(g->lock, &g->event, false);
+	}
 }
 
 bool vgWait(VGPU *g, VReq *r, uint32_t ms)
@@ -606,11 +631,7 @@ static bool submitFlip(VGPU *g, const void *req, uint32_t reqLen, VHead *v, uint
 	r->kind = K_ASYNC;
 	r->flipHead = v;
 	r->flipSeq = seq;
-	if (v) {
-		Hdr *h = (Hdr *)r->va;
-		h->flags |= FLAG_FENCE;
-		h->fence = seq;
-	}
+	if (v) ((Hdr *)r->va)->flags |= FLAG_FENCE;             // (numbered by vgPost)
 	bool ok = vgPost(g, r);
 	if (!ok) { r->flipHead = nullptr; vgReqPut(g, r); }
 	IOLockUnlock(g->lock);
@@ -701,6 +722,9 @@ static bool bringUp(VGPU *g, bool want3d)
 	// host's udmabuf can): without it the display pipe never tries to show an IOSurface in place
 	uint32_t gb = 0;
 	g->guestBlobOK = PE_parse_boot_argn("anfb_guestblob", &gb, sizeof gb) && gb == 1;
+	// test only: number the flips' fences past 2^32, which QEMU's GL device never answers (vgPipeDone's time limit)
+	uint32_t lost = 0;
+	g->testLostFence = PE_parse_boot_argn("anfb_lostfence", &lost, sizeof lost) && lost == 1;
 	g->virgl = want3d && (f0 & (1u << F_VIRGL));
 	g->indirect = f0 & (1u << F_INDIRECT_DESC);
 	g->ctxInit = g->virgl && (f0 & (1u << F_CONTEXT_INIT));
@@ -1002,6 +1026,7 @@ bool virtioFlush(FBHW *h)
 		v->pipeAt = mach_absolute_time();
 		v->shadowStale = true;
 		v->pipeSample = frameSample(v->fbva, v->stride, v->modeW, v->modeH);
+		v->pipeCopying = false;
 		ok = sendRows(g, v, v->res, 0, v->modeH);
 		if (ok) OSIncrementAtomic64((volatile SInt64 *)&g->screenFlushes);
 	}
@@ -1027,10 +1052,13 @@ static bool refreshHead(VGPU *g, VHead *v)
 		uint64_t since = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time() - v->pipeAt, &since);
 		if (since < 1000000000ull) {
-			// the pipe presents: it sends every frame whole. (A change within 40 ms of its last frame may be its own
-			// next copy in progress: only one older than that is counted.) Whatever else writes the framebuffer in between is
-			// not shown (the host only sees transfers), but say so: two writers alternate on screen otherwise.
-			if (since > 40000000ull && frameSample(v->fbva, stride, v->modeW, mh) != v->pipeSample) {
+			// the pipe presents: it sends every frame whole. Whatever else writes the framebuffer in between is not shown
+			// (the host only sees transfers), but say so. The pipe's own next copy does not count: it says when it begins
+			// (looked at after the sample as well, so one that began meanwhile is seen; its end needs the mode lock held
+			// here). Without that, slow boots logged 16 and more "outside" writes that were the pipe's own.
+			bool changed = !v->pipeCopying && frameSample(v->fbva, stride, v->modeW, mh) != v->pipeSample;
+			__sync_synchronize();
+			if (changed && !v->pipeCopying) {
 				uint32_t n = ++v->outsideWrites;
 				if (n <= 5 || (n & (n - 1)) == 0)
 					FB_LOG("virtio: output %u: framebuffer changed outside the display pipe (%u times so far)",
@@ -1087,6 +1115,7 @@ static bool refreshHead(VGPU *g, VHead *v)
 	if (ok && y0 != ~0u) {
 		ok = sendRows(g, v, res, y0, y1);
 		if (ok) OSIncrementAtomic64((volatile SInt64 *)&g->screenFlushes);
+		else v->fullNext = true;                         // these rows are in the shadow but never went out
 	}
 	IOLockUnlock(v->modeLock);
 	return ok;
@@ -1171,7 +1200,7 @@ IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f)
 	VHead *v = index < 16 ? g->heads[index] : nullptr;
 	if (!v) return kIOReturnBadArgument;
 	if (g->asleep) return kIOReturnNotReady;
-	if (!(g->pipeFlip > 0 || (g->pipeFlip < 0 && g->scanoutShown))) return kIOReturnUnsupported;
+	if (g->flipsOff || !(g->pipeFlip > 0 || (g->pipeFlip < 0 && g->scanoutShown))) return kIOReturnUnsupported;
 	IOLockLock(v->modeLock);
 	IOReturn rc = kIOReturnUnsupported;
 	VScanout s = {};
@@ -1187,13 +1216,15 @@ IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f)
 		for (uint32_t i = 0; i < 4; i++) refused |= v->pipeRefused[i] == s.res;
 		if (!refused) {
 			IOLockLock(g->lock);
-			uint64_t seq = ++g->flipSeq | (1ull << 63);           // (apart from the 3D side's fence numbers)
+			uint64_t seq = ++g->flipSeq;                          // our own count, not the number on the wire
 			IOLockUnlock(g->lock);
 			rc = scanoutSet(g, v, index, s, seq);
 			if (rc == kIOReturnSuccess) {
 				// the new buffer stays wired while shown; the one it replaces until this flip's flush is answered
 				IOLockLock(g->lock);
 				vgSurfaceBlobsFlipped(g, s.res, seq);
+				v->flipAt = mach_absolute_time();
+				v->flipLooks = 0;
 				IOLockUnlock(g->lock);
 				f.seq = seq;
 				v->pipeShown = true;
@@ -1237,15 +1268,40 @@ IOReturn virtioPipeShow(FBHW *h, void *frame)
 	return v && h->virt ? vgPipeShow((VGPU *)h->virt, v->index, *(VPipeFrame *)frame) : kIOReturnUnsupported;
 }
 
+// Has the host taken flip `seq`? A host that does not answer a flip's fenced flush within 400 ms gets no more flips on
+// this boot: the transaction completes (WindowServer must never hang on the host) and the pipe copies from then on.
+// The time runs from the flip itself: the accelerator family asks again every few ms, so a count the asker keeps can
+// be started over for ever. And it takes 100 looks as well, so a VM that was paused with a flip on its way (its clock
+// jumps when it goes on) gives the host time to answer first.
 bool vgPipeDone(VGPU *g, uint32_t index, uint64_t seq)
 {
 	VHead *v = index < 16 ? g->heads[index] : nullptr;
 	if (!v) return true;
+	uint64_t ns = 0;
+	bool late = false;
 	IOLockLock(g->lock);
 	vgReap(g);                                               // (no interrupt on a 2D device: answers are looked for)
 	bool done = v->flipSeqDone >= seq || g->asleep;
+	if (!done) {
+		absolutetime_to_nanoseconds(mach_absolute_time() - v->flipAt, &ns);
+		if (++v->flipLooks >= 100 && ns >= 400000000ull) {
+			done = true;
+			late = !g->flipsOff;
+			g->flipsOff = true;
+		}
+	}
 	IOLockUnlock(g->lock);
+	if (late)
+		FB_LOG("virtio: output %u: no answer from the host to display flip %llu in %llu ms: no more in-place flips on "
+		       "this boot, the display pipe copies", index, seq, ns / 1000000);
 	return done;
+}
+
+// the pipe is about to copy a frame into the framebuffer (its flush ends that)
+void virtioPipeCopy(FBHW *h)
+{
+	if (VHead *v = headOf(h)) v->pipeCopying = true;
+	__sync_synchronize();
 }
 
 bool virtioPipeDone(FBHW *h, uint64_t seq)

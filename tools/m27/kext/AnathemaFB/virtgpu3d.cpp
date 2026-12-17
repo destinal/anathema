@@ -237,6 +237,9 @@ bool vgSurfaceBlob(VGPU *g, const VPipeFrame &f, VScanout *s)
 			IOByteCount sl = 0;
 			uint64_t pa = f.md->getPhysicalSegment(off, &sl, kIOMemoryMapperNone);
 			if (!pa || !sl) break;
+			// pages in the host-visible region are a host blob already, not guest memory (a surface over a blob that
+			// vgPipeLookup no longer knows): the device refused such a list, which turned flips off for the whole boot
+			if (g->shmLen && pa >= g->shmPhys && pa < g->shmPhys + g->shmLen) break;
 			if (sl > len - off) sl = (IOByteCount)(len - off);
 			if (rl && rp + rl == pa && rl + sl < 0x80000000ull) rl += sl;
 			else {
@@ -322,11 +325,14 @@ void vgSurfaceBlobsOffScreen(VGPU *g)
 // (Apple's paravirtual mapper does the same: unwired one second after its last use)
 void vgSurfaceBlobCollect(VGPU *g)
 {
-	uint64_t now = mach_absolute_time(), second;
+	uint64_t second;
 	nanoseconds_to_absolutetime(1000000000ull, &second);
 	for (;;) {
 		VGPU::VSurfBlob b = {};
 		IOLockLock(g->lock);
+		// read under the lock: with an earlier time, a surface used while this waited for the lock looked 2^64 ticks
+		// old and was let go in the middle of its flip (blobs freed and remade while two surfaces took turns)
+		uint64_t now = mach_absolute_time();
 		for (uint32_t i = 0; i < SURF_BLOBS && !b.surface; i++) {
 			VGPU::VSurfBlob &c = g->surfBlobs[i];
 			if (c.surface && !c.onScreen && !c.pendingSeq && now - c.used > second) { b = c; c = {}; }
@@ -1161,8 +1167,9 @@ IOReturn AnathemaVirtGPUUserClient::getParam(uint64_t p, uint64_t *v)
 	case ANVGPU_PARAM_BLOB_FROM_MEMORY: *v = g->blob; break;
 	case ANVGPU_PARAM_PIPE_FLIPS:
 		// the pipe shows surfaces in place on this boot: the host shows blob scanouts and takes guest-memory ones
-		// (or the anapipeflip=1 test override), and has not refused one
-		*v = (g->pipeFlip > 0 || (g->pipeFlip < 0 && g->scanoutShown && g->guestBlobOK)) && !g->guestScanoutOff;
+		// (or the anapipeflip=1 test override), and has not refused one or left one unanswered
+		*v = (g->pipeFlip > 0 || (g->pipeFlip < 0 && g->scanoutShown && g->guestBlobOK)) && !g->guestScanoutOff &&
+		     !g->flipsOff;
 		break;
 	default: return kIOReturnBadArgument;
 	}

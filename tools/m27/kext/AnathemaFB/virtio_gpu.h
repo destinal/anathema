@@ -83,6 +83,8 @@ struct VGPU {
 	struct { uint32_t id, maxVer, maxSize; } capsets[VGPU_MAX_CAPSETS];
 	uint64_t shmPhys, shmLen;        // the host-visible region (shared memory id 1), 0 when there is none
 	uint64_t nextFence;
+	uint32_t timelineFence;          // the last fence number used on the device's own timeline (no ring; vgPost)
+	bool testLostFence;              // boot-arg anfb_lostfence=1 (a test)
 	uint32_t fenceChains;            // chains on the queue for fenced submissions (FENCE_MAX_CHAINS)
 	uint32_t strandedChains;         // of those, ones whose context is closed (the host may never answer them)
 	volatile SInt32 nextCtx;
@@ -120,6 +122,8 @@ struct VGPU {
 	                                 // the display pipe's IOSurfaces as guest blobs (under lock; vgSurfaceBlob)
 	bool guestScanoutOff;            // the device refused to scan out a guest blob: the pipe copies
 	uint64_t flipSeq;                // display flips sent (each one's flush is fenced)
+	bool flipsOff;                   // the host left a flip unanswered (vgPipeDone): the pipe copies on this boot
+	bool stuck;                      // the queue is full and nothing comes back (vgPost; cleared by any answer)
 	bool guestBlobOK;                // the host scans out guest-memory blobs (boot-arg anfb_guestblob=1, from Anthem)
 };
 enum { SURF_BLOBS = 8 };

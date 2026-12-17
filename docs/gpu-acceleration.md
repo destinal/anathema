@@ -189,8 +189,16 @@ pages wired on first display use, released one second after their last use). The
 so does the one it replaced until the host has answered the flip's fenced flush; only then is the transaction
 complete (isTransactionComplete says no until then, and the pipe signals the transaction interrupt once the answer is
 there), so CoreDisplay never draws into a buffer the host may still read. Up to 8 surfaces; one nobody has shown for
-a second is let go (RESOURCE_UNREF, then unwired). Where the device refuses guest-blob scanouts (QEMU's virtio-vga-gl
-today, 0x1200) the pipe copies as before. The host imports the surface pages with udmabuf: a 1920x1080 surface is
+a second is let go (RESOURCE_UNREF, then unwired). Only linear, uncompressed 32-bit surfaces of the mode's size are
+shown this way. It is on where the host says it can: Anthem's fw_cfg entries `opt/anthem/scanout` and
+`opt/anthem/guestblob` (the loader turns them into `anfb_scanout=1` and `anfb_guestblob=1`); `anapipeflip=1/0`
+overrides for tests, and `ANVGPU_PARAM_PIPE_FLIPS` says whether it is on. Where the device refuses guest-blob scanouts
+(unpatched QEMU's virtio-vga-gl, 0x1200) the pipe copies as before. A host that does not answer a flip within 400 ms
+gets no more of them on that boot: the transaction completes, a log line says so, `ANVGPU_PARAM_PIPE_FLIPS` goes to 0
+and the pipe copies. The limit runs from the flip itself, because the accelerator family asks for completion again
+every few ms. Fence numbers on the device's own timeline (no ring) stay below 2^32: virtio-vga-gl never answers a
+fenced command with a larger one. Boot-arg `anfb_lostfence=1` (a test) numbers the flips past it to try the limit.
+The host imports the surface pages with udmabuf: a 1920x1080 surface is
 about 2000 separate pages, above Linux's default `list_limit` of 1024 for udmabuf (`/sys/module/udmabuf/parameters/
 list_limit`; QEMU then logs `UDMABUF_CREATE_LIST: Invalid argument` and the scanout is refused). Seen on plain
 virtio-vga (4G headless, list_limit 16384): 0.2 ms per transaction (about 5000 a second) against 8–10 ms copied,

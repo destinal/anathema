@@ -108,6 +108,10 @@ static IOSurfaceRef blobSurface(int w, int h)
 	return s;
 }
 
+// the frame's number as the colour of its bars, so a screenshot says which frame it is: red the high byte, green the
+// low byte, blue 0xc0 (nothing else in the pattern has that blue)
+static uint32_t frameTint(int n) { return 0xff0000c0u | (uint32_t)(n & 0xffff) << 8; }
+
 static void paint(IOSurfaceRef s, int n, uint32_t tint)
 {
 	IOSurfaceLock(s, 0, NULL);
@@ -212,6 +216,12 @@ int main(int argc, char **argv)
 		       (unsigned long long)anvgpu_getparam(gVG, ANVGPU_PARAM_SURFACE_BIND), (unsigned long long)anvgpu_getparam(gVG, ANVGPU_PARAM_PIPE_FLIPS));
 	}
 	if (!s[0] || !s[1]) { printf("pipeprobe: no IOSurfaces\n"); return 1; }
+	// STROBE=1: three surfaces in turn, one with a picture and two black, never painted again (the pattern behind a
+	// Dock that flashed: one buffer in three had it). LATE=1: every frame is painted again once its transaction has
+	// completed. Both are for the pipe's own log (boot-arg anapipelog=1).
+	int strobe = getenv("STROBE") != NULL, late = getenv("LATE") != NULL;
+	IOSurfaceRef three[3] = {s[0], s[1], strobe ? surface(w, h) : NULL};
+	if (strobe) paint(three[2], 1, frameTint(1));
 	double total = 0, worst = 0;
 	int bad = 0;
 	// where in the frame each waited transaction completes, against the VBL grid from step 3 (VBL "time" and the
@@ -219,8 +229,8 @@ int main(int argc, char **argv)
 	uint64_t vblRef = vblCount ? vblV1[vblCount - 1] : 0, vblPer = vblCount ? vblV2[vblCount - 1] - vblV1[vblCount - 1] : 0;
 	int phase[20] = {0};
 	for (int n = 0; n < frames; n++) {
-		IOSurfaceRef cur = s[n & 1];
-		paint(cur, n, n & 1 ? 0xff3060e0u : 0xffe06030u);
+		IOSurfaceRef cur = strobe ? three[n % 3] : s[n & 1];
+		if (!strobe) paint(cur, n, frameTint(n + 1));
 		double a = now_ms();
 		uint32_t id = 0;
 		IOReturn rb = pBegin(pipe, &id);
@@ -235,6 +245,7 @@ int main(int argc, char **argv)
 			int ms = t > vblRef ? (int)((t - vblRef) % vblPer / 1000000) : 0;
 			phase[ms < 19 ? ms : 19]++;
 		}
+		if (late) paint(cur, n + 3, frameTint(n + 1));
 		total += dt;
 		if (dt > worst) worst = dt;
 		if (rb || rs || re || rw) bad++;
@@ -270,15 +281,17 @@ int main(int argc, char **argv)
 		       pSetEmpty(pipe, 2), pWait(pipe, id, 0, -1.0));
 	}
 	// last: the pattern stays up for a screenshot
-	paint(s[0], 0, 0xff30c060u);
+	paint(s[0], 0, frameTint(frames + 1));
 	uint32_t id = 0;
 	pBegin(pipe, &id);
 	pSetPlane(pipe, 0, s[0], NULL, 0, 0, 0, w, h);
-	printf("final pattern (green bars): end 0x%x wait 0x%x\n", pEnd(pipe), pWait(pipe, id, 0, 1.0));
+	IOReturn fe = pEnd(pipe), fw2 = pWait(pipe, id, 0, 1.0);
+	printf("final pattern (frame %d in the bars' colour): end 0x%x wait 0x%x\n", frames + 1, fe, fw2);
+	// HOLD=seconds: the pipe stays open with the last pattern up (is the last flip really what the host shows?)
+	if (getenv("HOLD")) { printf("holding %s s\n", getenv("HOLD")); fflush(stdout); sleep(atoi(getenv("HOLD"))); }
 	CFRelease(s[0]);
 	CFRelease(s[1]);
 	pRelease(pipe);
 	if (fbc) IOServiceClose(fbc);
-	if (getenv("HOLD")) { printf("holding %s s\n", getenv("HOLD")); fflush(stdout); sleep(atoi(getenv("HOLD"))); }
 	return 0;
 }

@@ -67,7 +67,8 @@ enum {
 	ANVGPU_PARAM_BLOB_FROM_MEMORY = 0x10d, /* 1: ANVGPU_BLOB_FROM_MEMORY exists */
 	ANVGPU_PARAM_PIPE_FLIPS = 0x10c,       /* 1: the display pipe scans bound surfaces out on this boot (the host shows
 	                                          blob scanouts, or boot-arg anapipeflip=1); 0: every frame is copied from
-	                                          the IOSurface's own pages, so they must hold the picture */
+	                                          the IOSurface's own pages, so they must hold the picture. Can go from
+	                                          1 to 0 while running (the host refused a flip, or left one unanswered) */
 	ANVGPU_PARAM_SCANOUT_SHOWN = 0x109,    /* 1: the host's display is known to show direct scanout (boot-arg
 	                                          anfb_scanout=1, from the VM's launcher); 0: unknown, don't by default */
 };

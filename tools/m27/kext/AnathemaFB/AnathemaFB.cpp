@@ -667,6 +667,10 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 		if (hw.kind != kFBVirtio || !p1) return kIOReturnUnsupported;
 		return virtioPipeShow(&hw, p1);
 	}
+	if (name && name->isEqualTo("AnathemaFBPipeCopy")) {     // a frame is being copied in, until AnathemaFBFlush
+		if (hw.kind == kFBVirtio) virtioPipeCopy(&hw);
+		return kIOReturnSuccess;
+	}
 	// "AnathemaFBPipeDone" (p1: uint64_t flip number from the frame): has the host taken that flip?
 	if (name && name->isEqualTo("AnathemaFBPipeDone")) {
 		if (hw.kind != kFBVirtio || !p1) return kIOReturnSuccess;
