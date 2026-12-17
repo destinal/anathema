@@ -31,7 +31,13 @@ HOME_U=$(/usr/bin/dscl . -read "/Users/$U" NFSHomeDirectory | /usr/bin/awk '{pri
 		if [ $UNDO = 1 ]; then
 			if [ "$dom" = user ]; then /usr/bin/sudo -u "$U" /usr/bin/defaults delete "$f" "$b" 2>/dev/null; else /usr/bin/defaults delete "$f" "$b" 2>/dev/null; fi
 		else
-			if [ "$dom" = user ]; then /usr/bin/sudo -u "$U" /usr/bin/defaults write "$f" "$b" "-$c" "$d"; else /usr/bin/defaults write "$f" "$b" "-$c" "$d"; fi || echo "defaults failed: $f $b" >&2
+			# array: "empty", or strings joined by commas
+			if [ "$c" = array ]; then
+				[ "$d" = empty ] && set -- || { IFS=,; set -- $d; unset IFS; }
+			else
+				set -- "$d"
+			fi
+			if [ "$dom" = user ]; then /usr/bin/sudo -u "$U" /usr/bin/defaults write "$f" "$b" "-$c" "$@"; else /usr/bin/defaults write "$f" "$b" "-$c" "$@"; fi || echo "defaults failed: $f $b" >&2
 		fi
 		;;
 	*) echo "unknown line kind: $kind" >&2 ;;

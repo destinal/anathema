@@ -8,7 +8,8 @@
 #   pref system|user DOMAIN KEY TYPE VALUE
 #                                     a preference: system = /Library/Preferences/DOMAIN.plist, user = the user's
 #                                     ~/Library/Preferences/DOMAIN.plist (DOMAIN .GlobalPreferences = NSGlobalDomain).
-#                                     TYPE bool|int|float|string
+#                                     TYPE bool|int|float|string|array (array: "empty", or strings joined by
+#                                     commas)
 # After '#': [group] what it is | what breaks without it. A job switched off is not removed: `launchctl enable
 # system/LABEL` (or gui/501/LABEL) and a restart bring it back.
 #
@@ -17,6 +18,8 @@
 # amfid, authd, coreauthd, keybagd, secd, pboard, pkd, containermanagerd, iconservices, fontd, WindowServer,
 # loginwindow, Dock, Finder, SystemUIServer, ControlCenter, WallpaperAgent, usernoted, coreaudiod, mDNSResponder,
 # airportd and the Wi-Fi agents (a netbook needs Wi-Fi), powerd, timed, dasd, UserEventAgent, ...).
+# Tried and put back (see docs/lite-profile.md): com.apple.BTServer.cloudpairing (audioaccessoryd): without it
+# audiomxd retries com.apple.BluetoothServices in a tight loop, 65% of a CPU plus launchd 27% and configd 19%.
 
 # --- Apple Intelligence, Siri, dictation and on-device models (owner-approved)
 off system com.apple.aned                          # [ai] Apple Neural Engine daemon | nothing: a PC has no ANE
@@ -129,7 +132,6 @@ off user com.apple.diagnostics_agent               # [telemetry] diagnostics age
 # --- Continuity, nearby devices, media analysis (owner-approved)
 off user com.apple.sharingd                        # [continuity] AirDrop, Handoff, sharing (crashes 3x) | AirDrop, Handoff, Share menu services
 off user com.apple.rapportd                        # [continuity] nearby device link (crashes 2x) | Continuity, Universal Control
-off user com.apple.BTServer.cloudpairing           # [continuity] audioaccessoryd (AirPods pairing sync) | AirPods switching
 off user com.apple.AirPlayReceiverLaunchAgent      # [continuity] AirPlay receiver | AirPlay to this Mac
 off user com.apple.AirPlayUIAgent                  # [continuity] AirPlay UI | AirPlay menu
 off user com.apple.cmio.ContinuityCaptureAgent     # [continuity] Continuity Camera | iPhone as webcam
@@ -247,7 +249,11 @@ pref user .GlobalPreferences NSScrollAnimationEnabled bool false     # [ui] no s
 pref user .GlobalPreferences NSUseAnimatedFocusRing bool false       # [ui] no animated focus ring | that animation
 pref user .GlobalPreferences QLPanelAnimationDuration float 0        # [ui] Quick Look opens at once | that animation
 pref user .GlobalPreferences AppleReduceDesktopTinting bool true     # [ui] no wallpaper tinting of windows | tinting
-pref user com.apple.dock autohide bool false                         # [ui] Dock always shown (no slide animation) | autohide
+pref user com.apple.dock autohide bool true                          # [ui] Dock hidden: with software compositing the visible Dock is ~80% of WindowServer's cost (6 vs 25 updates/s) | Dock always visible
+pref user com.apple.dock autohide-delay float 0                      # [ui] the hidden Dock shows at once | the delay
+pref user com.apple.dock autohide-time-modifier float 0.15           # [ui] short show/hide slide | the slow slide
+pref user com.apple.dock persistent-apps array empty                 # [ui] no pinned apps (Finder and running apps still show) | pinned apps
+pref user com.apple.dock persistent-others array empty               # [ui] no Downloads stack | stacks
 pref user com.apple.dock launchanim bool false                       # [ui] no bouncing icons | bounce
 pref user com.apple.dock mineffect string scale                      # [ui] cheapest minimize effect | genie
 pref user com.apple.dock magnification bool false                    # [ui] no Dock magnification | magnification

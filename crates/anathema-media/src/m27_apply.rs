@@ -772,7 +772,10 @@ pub fn parse_profile(text: &str) -> Result<Vec<ProfileItem>> {
                     "int" => Value::Int(f[5].parse().with_context(at)?),
                     "float" => Value::Real(f[5].parse().with_context(at)?),
                     "string" => Value::Str(f[5].into()),
-                    t => bail!("{}: type {t:?} (bool, int, float, string)", at()),
+                    // "empty", or strings joined by commas
+                    "array" if f[5] == "empty" => Value::Array(vec![]),
+                    "array" => Value::Array(f[5].split(',').map(|x| Value::Str(x.into())).collect()),
+                    t => bail!("{}: type {t:?} (bool, int, float, string, array)", at()),
                 };
                 out.push(ProfileItem::Pref { system, domain: f[2].into(), key: f[3].into(), val });
             }
@@ -1672,7 +1675,8 @@ mod tests {
         t.set("Users/anathema", Some(501), Some(20), Some(0o755));
         t.mkdir("Users/Shared").unwrap();
         let small = "off system com.apple.metadata.mds # x | y\noff user com.apple.Siri.agent\n\n# c\n\
-                     pref user com.apple.dock launchanim bool false\npref system com.apple.test n int 3 # z\n";
+                     pref user com.apple.dock launchanim bool false\npref system com.apple.test n int 3 # z\n\
+                     pref user com.apple.dock persistent-apps array empty\npref system com.apple.test l array a,b\n";
         profile(&mut t, &parse_profile(small).unwrap(), 501).unwrap();
         let d = t.read_plist("private/var/db/com.apple.xpc.launchd/disabled.plist").unwrap().0;
         assert!(matches!(d.get("com.apple.metadata.mds"), Some(Value::Bool(true))));
@@ -1683,7 +1687,10 @@ mod tests {
         assert_eq!(t.meta[f]["uid"], 501);
         assert_eq!(t.meta[f]["mode"], 0o600);
         assert_eq!(t.meta["Users/anathema/Library/Preferences"]["uid"], 501);
-        assert!(matches!(t.read_plist("Library/Preferences/com.apple.test.plist").unwrap().0.get("n"), Some(Value::Int(3))));
+        let tp = t.read_plist("Library/Preferences/com.apple.test.plist").unwrap().0;
+        assert!(matches!(tp.get("n"), Some(Value::Int(3))));
+        assert!(matches!(tp.get("l"), Some(Value::Array(v)) if v.len() == 2 && v[1].as_str() == Some("b")));
+        assert!(matches!(t.read_plist(f).unwrap().0.get("persistent-apps"), Some(Value::Array(v)) if v.is_empty()));
         for bad in ["off sys x", "off system", "pref user d k bool maybe", "pref user d k list 1", "off system ../x", "frob system x"] {
             assert!(parse_profile(bad).is_err(), "{bad} parsed");
         }
