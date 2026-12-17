@@ -1197,6 +1197,12 @@ void virtioCursorState(FBHW *h, int32_t x, int32_t y, bool visible)
 	IOSimpleLockUnlock(g->cursorLock);
 }
 
+IOMemoryDescriptor *virtioScanoutMemory(FBHW *h)
+{
+	VHead *v = headOf(h);
+	return v ? v->fbmem : nullptr;
+}
+
 // the BAR the firmware console draws into: virtio-vga's VGA memory (BAR0) on output 0; virtio-gpu-pci has none
 bool virtioOwnsConsole(FBHW *h, uint64_t consoleBase)
 {
@@ -1319,5 +1325,6 @@ void virtioFree(FBHW *h)
 	if (g->cursorLock) IOSimpleLockFree(g->cursorLock);
 	if (g->lock) IOLockFree(g->lock);
 	if (g->wakeLock) IOLockFree(g->wakeLock);
+	if (g->shares) IODelete(g->shares, VGPU::SyncShare, 4096);
 	IODelete(g, VGPU, 1);
 }

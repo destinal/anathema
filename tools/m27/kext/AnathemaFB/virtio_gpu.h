@@ -37,6 +37,7 @@ struct VReq;
 struct VCtx;
 struct VHead;
 struct VKept;
+struct VSync;
 
 enum { VGPU_MAX_CAPSETS = 16, VGPU_MAX_HOLES = 1024 };
 enum { VGPU_IRQ_POLL = 0, VGPU_IRQ_INTX = 1, VGPU_IRQ_MSI = 2 };
@@ -101,6 +102,8 @@ struct VGPU {
 	uint32_t cqBusy;                 // slots the device has not answered yet
 	bool cqOK;
 	IOSimpleLock *cursorLock;
+	struct SyncShare { uint64_t lo, hi; VSync *s; } *shares;   // exported syncs, sorted by token (under lock)
+	uint32_t shareCount;
 	bool scanoutShown;               // the host's display shows direct-scanout blobs (boot-arg anfb_scanout=1, which
 	                                 // the loader sets from Anthem's fw_cfg entry opt/anthem/scanout)
 };
@@ -153,6 +156,9 @@ struct VCtx {
 struct VSync {
 	uint32_t refs;
 	uint64_t value;
+	bool exported;                   // has a token in g->shares (ANVGPU_SYNC_EXPORT): never goes back
+	uint64_t tokLo, tokHi;
+	struct VGPU *g;                  // whose share table holds it (when exported)
 };
 
 struct VRes {

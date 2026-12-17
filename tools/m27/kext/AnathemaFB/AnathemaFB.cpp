@@ -602,6 +602,16 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 		if (hw.kind != kFBVirtio) return kIOReturnSuccess;
 		return virtioFlush(&hw) ? kIOReturnSuccess : kIOReturnError;
 	}
+	// "AnathemaFBScanoutMemory" (from AnathemaGA's display pipe): the memory this framebuffer scans out, as a
+	// descriptor of real pages (p1: IOMemoryDescriptor **, retained). The aperture range is a physical-range
+	// descriptor the accelerator family cannot wire for its resource ("failed to wire down system mapping").
+	if (name && name->isEqualTo("AnathemaFBScanoutMemory")) {
+		IOMemoryDescriptor *md = hw.kind == kFBVirtio ? virtioScanoutMemory(&hw) : nullptr;
+		if (!md || !p1) return kIOReturnUnsupported;
+		md->retain();
+		*(IOMemoryDescriptor **)p1 = md;
+		return kIOReturnSuccess;
+	}
 	// "AnathemaFBAnnounceMode" (from AnathemaGA, anametal only): the current mode announced again as a mode-change
 	// pair. The accelerator's display pipe becomes usable only inside a WillChange/DidChange pair it sees after it
 	// exists (gpu-cleanroom spec 07, section 1); ours finished its mode set before the accelerator started, and

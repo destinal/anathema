@@ -36,6 +36,8 @@ enum {
 	ANVGPU_SYNC_RESET = 14,        /* struct in: uint32_t handles[n]: back to 0 */
 	ANVGPU_SYNC_WAIT = 15,         /* struct in: anvgpu_sync_wait + anvgpu_sync_point[n]  out: index of a signalled one */
 	ANVGPU_SCANOUT = 16,           /* struct in: anvgpu_scanout: show a blob on a display output, or give it back */
+	ANVGPU_SYNC_EXPORT = 17,       /* scalar in: handle  out: token lo, hi (128 bits; the same for every export) */
+	ANVGPU_SYNC_IMPORT = 18,       /* scalar in: token lo, hi  out: handle (a new one, in this connection) */
 	ANVGPU_SELECTOR_COUNT
 };
 
@@ -57,6 +59,7 @@ enum {
 	ANVGPU_PARAM_STRANDED = 0x106,         /* fenced requests of closed contexts the device never returned */
 	ANVGPU_PARAM_SCREEN_FLUSHES = 0x107,   /* desktop updates sent to the host so far (all outputs; measurements) */
 	ANVGPU_PARAM_SCANOUT_FLUSHES = 0x108,  /* direct-scanout frames flushed so far */
+	ANVGPU_PARAM_SYNC_SHARE = 0x10a,       /* 1: ANVGPU_SYNC_EXPORT / ANVGPU_SYNC_IMPORT exist */
 	ANVGPU_PARAM_SCANOUT_SHOWN = 0x109,    /* 1: the host's display is known to show direct scanout (boot-arg
 	                                          anfb_scanout=1, from the VM's launcher); 0: unknown, don't by default */
 };
@@ -259,6 +262,27 @@ static inline kern_return_t anvgpu_sync_query(io_connect_t c, const uint32_t *h,
 static inline kern_return_t anvgpu_sync_reset(io_connect_t c, const uint32_t *h, uint32_t n)
 {
 	return IOConnectCallMethod(c, ANVGPU_SYNC_RESET, NULL, 0, h, n * sizeof *h, NULL, NULL, NULL, NULL);
+}
+
+/* Sync objects shared between connections, of any task and any user (e.g. an app and WindowServer): EXPORT gives
+ * the sync's token, IMPORT makes a handle in another connection for the same sync. The token is a capability:
+ * whoever holds it can wait on the sync and raise its value, so hand it only to who should (a wrongly raised value
+ * makes the waiter go on early: wrong pictures, not memory exposure). An exported sync never goes back (RESET is
+ * refused); the token dies with the sync's last reference. 64 failed imports and the connection imports no more. */
+static inline kern_return_t anvgpu_sync_export(io_connect_t c, uint32_t handle, uint64_t token[2])
+{
+	uint64_t in = handle;
+	uint32_t n = 2;
+	return IOConnectCallScalarMethod(c, ANVGPU_SYNC_EXPORT, &in, 1, token, &n);
+}
+
+static inline kern_return_t anvgpu_sync_import(io_connect_t c, const uint64_t token[2], uint32_t *handle)
+{
+	uint64_t out = 0;
+	uint32_t n = 1;
+	kern_return_t kr = IOConnectCallScalarMethod(c, ANVGPU_SYNC_IMPORT, token, 2, &out, &n);
+	*handle = (uint32_t)out;
+	return kr;
 }
 
 static inline kern_return_t anvgpu_scanout(io_connect_t c, const struct anvgpu_scanout *s)

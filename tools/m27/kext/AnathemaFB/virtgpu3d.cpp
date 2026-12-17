@@ -23,6 +23,7 @@
 #include "AnathemaVirtGPU.h"
 #include <IOKit/IOUserClient.h>
 #include <pexpert/pexpert.h>
+#include <sys/random.h>
 #include <kern/clock.h>
 #include <kern/task_ref.h>
 #include <mach/mach_time.h>
@@ -61,9 +62,37 @@ static void ctxUnref(VCtx *c)
 	if (c && !--c->refs) IODelete(c, VCtx, 1);
 }
 
+// ---- shared syncs (ANVGPU_SYNC_EXPORT / IMPORT): the device's table of exported syncs, sorted by token ----------
+// A table entry holds no reference: the sync leaves the table with its last reference. Under g->lock.
+enum { MAX_SHARES = 4096, MAX_EXPORTS_PER_CONNECTION = 256, MAX_BAD_IMPORTS = 64 };
+
+static uint32_t shareFind(VGPU *g, uint64_t lo, uint64_t hi, bool *found)
+{
+	uint32_t a = 0, b = g->shareCount;
+	while (a < b) {
+		uint32_t m = (a + b) / 2;
+		const VGPU::SyncShare &e = g->shares[m];
+		if (e.hi < hi || (e.hi == hi && e.lo < lo)) a = m + 1;
+		else b = m;
+	}
+	*found = a < g->shareCount && g->shares[a].lo == lo && g->shares[a].hi == hi;
+	return a;
+}
+
+static void shareRemove(VGPU *g, VSync *s)
+{
+	bool found = false;
+	uint32_t i = shareFind(g, s->tokLo, s->tokHi, &found);
+	if (!found || g->shares[i].s != s) return;
+	memmove(&g->shares[i], &g->shares[i + 1], (g->shareCount - i - 1) * sizeof g->shares[0]);
+	g->shareCount--;
+}
+
 static void syncUnref(VSync *s)
 {
-	if (s && !--s->refs) IODelete(s, VSync, 1);
+	if (!s || --s->refs) return;
+	if (s->exported && s->g) shareRemove(s->g, s);
+	IODelete(s, VSync, 1);
 }
 
 static void resUnref(VRes *r)
@@ -741,6 +770,10 @@ class AnathemaVirtGPUUserClient : public IOUserClient {
 	IOReturn syncQuery(const uint32_t *h, uint64_t *v, uint32_t n);
 	IOReturn syncReset(const uint32_t *h, uint32_t n);
 	IOReturn syncWait(const anvgpu_sync_wait *w, const anvgpu_sync_point *p, uint64_t *first);
+	IOReturn syncExport(uint32_t h, uint64_t token[2]);
+	IOReturn syncImport(uint64_t lo, uint64_t hi, uint64_t *out);
+	uint32_t exports;                // syncs this connection exported
+	uint32_t badImports;             // imports of unknown tokens (MAX_BAD_IMPORTS, then no more imports)
 	IOReturn dispatch(uint32_t selector, IOExternalMethodArguments *a);
 
 public:
@@ -847,6 +880,7 @@ IOReturn AnathemaVirtGPUUserClient::getParam(uint64_t p, uint64_t *v)
 	case ANVGPU_PARAM_SCREEN_FLUSHES: *v = g->screenFlushes; break;
 	case ANVGPU_PARAM_SCANOUT_FLUSHES: *v = g->scanoutFlushes; break;
 	case ANVGPU_PARAM_SCANOUT_SHOWN: *v = g->scanoutShown; break;
+	case ANVGPU_PARAM_SYNC_SHARE: *v = 1; break;
 	default: return kIOReturnBadArgument;
 	}
 	return kIOReturnSuccess;
@@ -1422,6 +1456,7 @@ IOReturn AnathemaVirtGPUUserClient::syncCreate(uint64_t initial, uint64_t *out)
 {
 	VSync *s = IONew(VSync, 1);
 	if (!s) return kIOReturnNoMemory;
+	bzero(s, sizeof *s);
 	s->refs = 1;
 	s->value = initial;
 	IOLockLock(lock);
@@ -1491,9 +1526,91 @@ IOReturn AnathemaVirtGPUUserClient::syncReset(const uint32_t *h, uint32_t n)
 	for (uint32_t i = 0; i < n; i++)
 		if (!syncGet(h[i])) { IOLockUnlock(lock); return kIOReturnBadArgument; }
 	IOLockLock(g->lock);
+	// a sync another connection may wait on never goes back
+	for (uint32_t i = 0; i < n; i++)
+		if (syncGet(h[i])->exported) { IOLockUnlock(g->lock); IOLockUnlock(lock); return kIOReturnNotPermitted; }
 	for (uint32_t i = 0; i < n; i++) syncGet(h[i])->value = 0;
 	IOLockUnlock(g->lock);
 	IOLockUnlock(lock);
+	return kIOReturnSuccess;
+}
+
+// The token of a sync: made (128 random bits) on its first export and kept; the same for every export after.
+IOReturn AnathemaVirtGPUUserClient::syncExport(uint32_t h, uint64_t token[2])
+{
+	IOLockLock(lock);
+	VSync *s = syncGet(h);
+	if (!s) { IOLockUnlock(lock); return kIOReturnBadArgument; }
+	IOLockLock(g->lock);
+	IOReturn rc = kIOReturnSuccess;
+	if (!s->exported) {
+		if (!g->shares) {
+			g->shares = IONew(VGPU::SyncShare, MAX_SHARES);
+			g->shareCount = 0;
+		}
+		if (!g->shares) rc = kIOReturnNoMemory;
+		else if (g->shareCount >= MAX_SHARES || exports >= MAX_EXPORTS_PER_CONNECTION) rc = kIOReturnNoResources;
+		else {
+			bool taken = true;
+			uint32_t at = 0;
+			for (int tries = 0; taken && tries < 8; tries++) {
+				read_random(&s->tokLo, sizeof s->tokLo);
+				read_random(&s->tokHi, sizeof s->tokHi);
+				at = shareFind(g, s->tokLo, s->tokHi, &taken);
+			}
+			if (taken) rc = kIOReturnNoResources;
+			else {
+				memmove(&g->shares[at + 1], &g->shares[at], (g->shareCount - at) * sizeof g->shares[0]);
+				g->shares[at] = {s->tokLo, s->tokHi, s};
+				g->shareCount++;
+				s->exported = true;
+				s->g = g;
+				exports++;
+			}
+		}
+	}
+	if (!rc) {
+		token[0] = s->tokLo;
+		token[1] = s->tokHi;
+	}
+	IOLockUnlock(g->lock);
+	IOLockUnlock(lock);
+	return rc;
+}
+
+// a handle in this connection for an exported sync, from its token (any task, any user: the token is the right)
+IOReturn AnathemaVirtGPUUserClient::syncImport(uint64_t lo, uint64_t hi, uint64_t *out)
+{
+	IOLockLock(lock);
+	if (badImports >= MAX_BAD_IMPORTS) {
+		IOLockUnlock(lock);
+		return kIOReturnNotPermitted;
+	}
+	uint32_t h = 0;
+	for (uint32_t i = 0; i < syncCap && !h; i++)
+		if (!syncs[i]) h = i + 1;
+	if (!h && grow(syncs, syncCap, MAX_SYNCS)) {
+		for (uint32_t i = 0; i < syncCap && !h; i++)
+			if (!syncs[i]) h = i + 1;
+	}
+	if (!h) { IOLockUnlock(lock); return kIOReturnNoResources; }
+	IOLockLock(g->lock);
+	bool found = false;
+	uint32_t at = g->shares ? shareFind(g, lo, hi, &found) : 0;
+	VSync *s = found ? g->shares[at].s : nullptr;
+	if (s) {
+		s->refs++;
+		syncs[h - 1] = s;
+	}
+	IOLockUnlock(g->lock);
+	if (!s && ++badImports == MAX_BAD_IMPORTS)
+		FB_LOG("virtgpu: %u imports of unknown sync tokens on one connection: it imports no more", badImports);
+	IOLockUnlock(lock);
+	if (!s) {
+		IOSleep(1);                  // scanning for tokens is slow as well as hopeless
+		return kIOReturnNotFound;
+	}
+	*out = h;
 	return kIOReturnSuccess;
 }
 
@@ -1663,6 +1780,12 @@ IOReturn AnathemaVirtGPUUserClient::dispatch(uint32_t sel, IOExternalMethodArgum
 	case ANVGPU_SCANOUT:
 		if (sinLen != sizeof(anvgpu_scanout)) return kIOReturnBadArgument;
 		return scanout((const anvgpu_scanout *)sin);
+	case ANVGPU_SYNC_EXPORT:
+		if (nin != 1 || nout != 2 || in[0] > 0xffffffffull) return kIOReturnBadArgument;
+		return syncExport((uint32_t)in[0], out);
+	case ANVGPU_SYNC_IMPORT:
+		if (nin != 2 || nout != 1) return kIOReturnBadArgument;
+		return syncImport(in[0], in[1], &out[0]);
 	default:
 		return kIOReturnBadArgument;
 	}

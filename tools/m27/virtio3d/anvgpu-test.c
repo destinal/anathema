@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <pthread.h>
 
 static int fails;
 #define CHECK(c, ...) do { int ok_ = !!(c); printf("%s ", ok_ ? "ok  " : "FAIL"); printf(__VA_ARGS__); printf("\n"); if (!ok_) fails++; } while (0)
@@ -53,6 +54,83 @@ static int child(void)
 	anvgpu_execbuffer(c, &e, NULL);
 	kill(getpid(), SIGKILL);
 	return 0;
+}
+
+// ---- syncs shared between connections (ANVGPU_SYNC_EXPORT / IMPORT) --------------------------------------------
+struct waiter { io_connect_t c; uint32_t h; uint64_t value; kern_return_t kr; double ms; };
+static void *waitThread(void *arg)
+{
+	struct waiter *w = arg;
+	struct anvgpu_sync_point p = {.handle = w->h, .value = w->value};
+	uint64_t t0 = mach_absolute_time();
+	w->kr = anvgpu_sync_wait(w->c, &p, 1, 1, 2000000000ull, NULL);
+	w->ms = ms(mach_absolute_time() - t0);
+	return NULL;
+}
+
+static void shareTests(void)
+{
+	io_connect_t a = 0, b = 0, c3 = 0, d = 0;
+	// none of these connections makes a 3D context: a process that only waits on an event must not need one
+	if (anvgpu_open(&a) || anvgpu_open(&b) || anvgpu_open(&c3) || anvgpu_open(&d)) { CHECK(0, "share: four connections"); return; }
+	CHECK(anvgpu_getparam(a, ANVGPU_PARAM_SYNC_SHARE) == 1, "share: ANVGPU_PARAM_SYNC_SHARE says export/import exist");
+	uint32_t sa = 0, sb = 0, sc = 0, sd = 0;
+	uint64_t tok[2] = {0, 0}, tok2[2] = {1, 1}, v = 0;
+	CHECK(anvgpu_sync_create(a, 3, &sa) == 0 && anvgpu_sync_export(a, sa, tok) == 0 && (tok[0] || tok[1]),
+	      "share: created and exported on a connection with no context (token %016llx%016llx)", tok[1], tok[0]);
+	CHECK(anvgpu_sync_export(a, sa, tok2) == 0 && tok2[0] == tok[0] && tok2[1] == tok[1], "share: a second export gives the same token");
+	CHECK(anvgpu_sync_import(b, tok, &sb) == 0 && sb, "share: imported on another connection (handle %u)", sb);
+	CHECK(anvgpu_sync_query(b, &sb, &v, 1) == 0 && v == 3, "share: the importer sees the value (%llu)", v);
+	struct anvgpu_sync_point up = {.handle = sb, .value = 10}, down = {.handle = sb, .value = 4};
+	CHECK(anvgpu_sync_signal(b, &up, 1) == 0 && anvgpu_sync_query(a, &sa, &v, 1) == 0 && v == 10,
+	      "share: signalled by the importer, seen by the creator (%llu)", v);
+	CHECK(anvgpu_sync_signal(a, &down, 1) == 0 && anvgpu_sync_query(b, &sb, &v, 1) == 0 && v == 10,
+	      "share: a lower value is ignored (still %llu)", v);
+	CHECK(anvgpu_sync_reset(a, &sa, 1) == kIOReturnNotPermitted && anvgpu_sync_reset(b, &sb, 1) == kIOReturnNotPermitted,
+	      "share: an exported sync cannot be reset");
+	// a waiter on one connection is woken by a signal from another
+	struct waiter w = {a, sa, 20, -1, 0};
+	pthread_t t;
+	pthread_create(&t, NULL, waitThread, &w);
+	usleep(20000);
+	struct anvgpu_sync_point to20 = {.handle = sb, .value = 20};
+	anvgpu_sync_signal(b, &to20, 1);
+	pthread_join(t, NULL);
+	CHECK(w.kr == 0 && w.ms < 1000, "share: a wait on one connection ends by a signal on another (0x%x, %.1f ms)", w.kr, w.ms);
+	// another user (nobody) imports with the token: the token is the right
+	pid_t pid = fork();
+	if (!pid) {
+		if (setgid(-2) || setuid(-2)) _exit(3);
+		io_connect_t e = 0;
+		uint32_t se = 0;
+		struct anvgpu_sync_point to30 = {.value = 30};
+		if (anvgpu_open(&e)) _exit(4);
+		if (anvgpu_sync_import(e, tok, &se)) _exit(5);
+		to30.handle = se;
+		_exit(anvgpu_sync_signal(e, &to30, 1) ? 6 : 0);
+	}
+	int st = 0;
+	waitpid(pid, &st, 0);
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && anvgpu_sync_query(a, &sa, &v, 1) == 0 && v == 30,
+	      "share: a process of another user (nobody) imports and signals it (exit %d, value %llu)",
+	      WIFEXITED(st) ? WEXITSTATUS(st) : -1, v);
+	// lifetime: the creator goes; the sync lives on while anyone holds it, and the token with it
+	IOServiceClose(a);
+	CHECK(anvgpu_sync_import(c3, tok, &sc) == 0, "share: after the creator closed, a third connection still imports it");
+	struct anvgpu_sync_point to40 = {.handle = sc, .value = 40};
+	CHECK(anvgpu_sync_signal(c3, &to40, 1) == 0 && anvgpu_sync_query(b, &sb, &v, 1) == 0 && v == 40,
+	      "share: and its signal reaches the second (%llu)", v);
+	IOServiceClose(b);
+	IOServiceClose(c3);
+	CHECK(anvgpu_sync_import(d, tok, &sd) == kIOReturnNotFound, "share: once everyone let go, the token is gone");
+	// guessing tokens: 64 misses and the connection imports nothing more
+	uint64_t junk[2] = {0x1234, 0x5678};
+	int misses = 0;
+	for (int i = 0; i < 70; i++)
+		if (anvgpu_sync_import(d, junk, &sd) == kIOReturnNotFound) misses++;
+	CHECK(misses == 63 && anvgpu_sync_import(d, junk, &sd) == kIOReturnNotPermitted,
+	      "share: unknown tokens are refused, and after 64 misses no import at all (%d not found)", misses);
+	IOServiceClose(d);
 }
 
 int main(int argc, char **argv)
@@ -252,6 +330,7 @@ int main(int argc, char **argv)
 	printf("     fences completed on this connection: %llu, device interrupts so far: %llu\n",
 	       anvgpu_getparam(c, ANVGPU_PARAM_FENCES_DONE), anvgpu_getparam(c, ANVGPU_PARAM_INTERRUPTS));
 	IOServiceClose(c);
+	shareTests();
 	printf("anvgpu-test: %s (%d failed)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;
 }

@@ -159,6 +159,17 @@ AnathemaFB sends to the host each second (`anvgpu-stat`), and the frames the win
 | zero copy, FIFO | 42–62 | 16–18 | about 20–25/s |
 | direct scanout, FIFO | 75 | 50–75 | 60/s |
 
+**Shared sync objects.** A sync object (a 64-bit timeline) can be shared with other connections of any task and any
+user: `ANVGPU_SYNC_EXPORT` gives its 128-bit random token, `ANVGPU_SYNC_IMPORT` turns a token into a handle on another
+connection (`ANVGPU_PARAM_SYNC_SHARE` = 1 says they exist; no ABI change). It is what a cross-process MTLSharedEvent
+(an app and WindowServer) needs. An exported sync never goes back (RESET is refused, SIGNAL only raises it), and its
+token dies with its last reference. No 3D context is needed. Security: the token is a full capability. Whoever
+holds it can wait on the sync and also raise its value; a wrongly raised value makes a waiter go on too early (wrong
+pictures), it exposes no memory. Unknown tokens are refused after a 1 ms delay, and a connection with 64 misses
+imports no more. Seen in `anvgpu-test`: round trip, a lower value ignored, reset refused, a waiter on one connection
+woken by another, a process running as nobody importing and signalling, the sync outliving its creator, the token
+gone after the last close, the miss limit.
+
 **Hardware cursor.** AnathemaFB puts the pointer on virtio-gpu's cursor plane (the cursor queue, a 64x64 ARGB
 resource, VIRTIO 1.2 5.7.6.6 and 5.7.6.10), so WindowServer no longer draws it into the framebuffer. IOFramebuffer
 hands over the image and the moves while it holds a spin lock. So the image is staged there, and a thread call uploads

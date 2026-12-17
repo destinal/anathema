@@ -9,6 +9,7 @@
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IORangeAllocator.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
@@ -167,11 +168,25 @@ static uintptr_t ga_getStampMemory(void *self, uintptr_t outIndex, uintptr_t, ui
 	return (uintptr_t)stamps;
 }
 
+// GPU tasks (the per-client ones and the kernel's): with display pipes on, each gets its own GPU virtual-address
+// allocator. The family gives the framebuffer resource's mapping a GPU address when the pipe becomes active
+// (IOAccelMemoryMap::allocGPUVirtualAddress through the task's allocator 0), and a task made with none panics there
+// (gpu-cleanroom spec 10). The addresses are bookkeeping for a GPU that has none: a page-aligned range from 4 GiB,
+// 64 GiB long, one allocator per task, which the task keeps (our reference is dropped).
 static uintptr_t ga_newTask(void *self, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
 {
 	OSObject *t = OSMetaClass::allocClassWithName("IOAccelTask");
-	bool ok = t && fam_IOAccelTask_init(t, self, 0, nullptr);
-	IOLog("anathema-ga: new GPU task %p init %d\n", t, ok);
+	IORangeAllocator *va = nullptr;
+	if (gPipes) {
+		va = IORangeAllocator::withRange(0, PAGE_SIZE, 0, IORangeAllocator::kLocking);
+		if (va) va->deallocate(4ull << 30, 64ull << 30);
+	}
+	IORangeAllocator *vas[1] = {va};
+	bool ok = t && fam_IOAccelTask_init(t, self, va ? 1 : 0, va ? vas : nullptr);
+	static int logged;
+	if (logged++ < 12)
+		IOLog("anathema-ga: new GPU task %p init %d, GPU addresses %s\n", t, ok, va ? "4 GiB + 64 GiB" : "none");
+	OSSafeReleaseNULL(va);
 	if (!ok && t) {
 		t->release();
 		t = nullptr;
@@ -660,10 +675,14 @@ static void fb_install60Hz(IOFramebuffer *fb)
 static uintptr_t dp_initFramebufferResource(void *self, uintptr_t index, uintptr_t resource, uintptr_t, uintptr_t, uintptr_t)
 {
 	IOFramebuffer *fb = fam_pipe_getFramebuffer(self);
-	IOMemoryDescriptor *md = fb ? (IOMemoryDescriptor *)fb->getApertureRange(kIOFBSystemAperture) : nullptr;
+	// the framebuffer's own pages (AnathemaFB on virtio-gpu): the family wires and maps them for the resource
+	IOMemoryDescriptor *md = nullptr;
+	const OSSymbol *sym = OSSymbol::withCStringNoCopy("AnathemaFBScanoutMemory");
+	if (fb && sym) fb->callPlatformFunction(sym, false, &md, nullptr, nullptr, nullptr);
+	OSSafeReleaseNULL(sym);
 	void *mem = (md && gGA) ? fam_sysmem_withMemoryDescriptor(gGA, (void *)resource, md) : nullptr;
-	IOLog("anathema-dp: initFramebufferResource(%lu, %p): aperture %llu bytes -> memory %p\n", index, (void *)resource,
-	      md ? (unsigned long long)md->getLength() : 0, mem);
+	IOLog("anathema-dp: initFramebufferResource(%lu, %p): framebuffer memory %llu bytes -> memory %p\n", index,
+	      (void *)resource, md ? (unsigned long long)md->getLength() : 0, mem);
 	OSSafeReleaseNULL(md);         // the memory object keeps its own reference
 	return (uintptr_t)mem;
 }
