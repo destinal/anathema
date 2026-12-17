@@ -47,6 +47,8 @@ extern "C" uint32_t sfc_getBytesPerRow(const void *s) asm("__ZNK9IOSurface14getB
 extern "C" uint32_t sfc_getPixelFormat(const void *s) asm("__ZNK9IOSurface14getPixelFormatEv");
 extern "C" uint32_t sfc_getBaseOffset(const void *s) asm("__ZNK9IOSurface13getBaseOffsetEv");
 extern "C" uint32_t sfc_getSurfaceID(const void *s) asm("__ZNK9IOSurface12getSurfaceIDEv");
+extern "C" uint8_t sfc_getPlaneAddressFormat(const void *s, uint32_t plane) asm("__ZNK9IOSurface21getPlaneAddressFormatEj");
+extern "C" uint8_t sfc_getCompressionTypeOfPlane(const void *s, uint32_t plane) asm("__ZNK9IOSurface25getCompressionTypeOfPlaneEj");
 
 ANA_FAMILY_CLASS(IOGraphicsAccelerator2, IOService, 0xdd8)
 ANA_FAMILY_CLASS(IOAccelEventMachineFast2, OSObject, 0xd30)
@@ -596,7 +598,10 @@ static bool dp_flip(IOFramebuffer *fb, AnaScanout *sc, void *sfc, IOMemoryDescri
                     uint32_t h, uint32_t bpr, bool *inBlob)
 {
 	uint32_t fmt = sfc_getPixelFormat(sfc);
-	bool fits = w == sc->width && h == sc->height && bpr >= w * 4 && (fmt == 'BGRA' || fmt == 'BGRX');
+	// only linear, uncompressed pixels can go to the host as they are (as Apple's paravirtual mapper: plane 0's
+	// address format and compression type both 0, gpu-cleanroom spec 17); anything else is copied
+	bool linear = sfc_getPlaneAddressFormat(sfc, 0) == 0 && sfc_getCompressionTypeOfPlane(sfc, 0) == 0;
+	bool fits = linear && w == sc->width && h == sc->height && bpr >= w * 4 && (fmt == 'BGRA' || fmt == 'BGRX');
 	uint64_t t0 = mach_absolute_time();
 	if (!gShowSym) gShowSym = OSSymbol::withCStringNoCopy("AnathemaFBPipeShow");
 	if (!gHVSym) gHVSym = OSSymbol::withCStringNoCopy("AnathemaFBHostVisible");

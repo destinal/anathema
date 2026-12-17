@@ -697,6 +697,10 @@ static bool bringUp(VGPU *g, bool want3d)
 	uint32_t shown = 0, flip = 0;
 	g->scanoutShown = PE_parse_boot_argn("anfb_scanout", &shown, sizeof shown) && shown == 1;
 	g->pipeFlip = PE_parse_boot_argn("anapipeflip", &flip, sizeof flip) ? (flip ? 1 : 0) : -1;
+	// and whether it scans out guest-memory blobs (Anthem's fw_cfg opt/anthem/guestblob, only where its QEMU and the
+	// host's udmabuf can): without it the display pipe never tries to show an IOSurface in place
+	uint32_t gb = 0;
+	g->guestBlobOK = PE_parse_boot_argn("anfb_guestblob", &gb, sizeof gb) && gb == 1;
 	g->virgl = want3d && (f0 & (1u << F_VIRGL));
 	g->indirect = f0 & (1u << F_INDIRECT_DESC);
 	g->ctxInit = g->virgl && (f0 & (1u << F_CONTEXT_INIT));

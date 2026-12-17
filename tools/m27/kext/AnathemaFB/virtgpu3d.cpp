@@ -186,6 +186,7 @@ static void surfBlobFree(VGPU *g, VGPU::VSurfBlob &b)
 bool vgSurfaceBlob(VGPU *g, const VPipeFrame &f, VScanout *s)
 {
 	if (!g->blob || g->guestScanoutOff || !f.md || !f.surface) return false;
+	if (!(g->pipeFlip > 0 || g->guestBlobOK)) return false;       // the host has not said it can (anapipeflip: tests)
 	uint64_t now = mach_absolute_time();
 	IOLockLock(g->lock);
 	for (uint32_t i = 0; i < SURF_BLOBS; i++)
@@ -1158,7 +1159,11 @@ IOReturn AnathemaVirtGPUUserClient::getParam(uint64_t p, uint64_t *v)
 	case ANVGPU_PARAM_SYNC_SHARE: *v = 1; break;
 	case ANVGPU_PARAM_SURFACE_BIND: *v = 1; break;
 	case ANVGPU_PARAM_BLOB_FROM_MEMORY: *v = g->blob; break;
-	case ANVGPU_PARAM_PIPE_FLIPS: *v = g->pipeFlip > 0 || (g->pipeFlip < 0 && g->scanoutShown); break;
+	case ANVGPU_PARAM_PIPE_FLIPS:
+		// the pipe shows surfaces in place on this boot: the host shows blob scanouts and takes guest-memory ones
+		// (or the anapipeflip=1 test override), and has not refused one
+		*v = (g->pipeFlip > 0 || (g->pipeFlip < 0 && g->scanoutShown && g->guestBlobOK)) && !g->guestScanoutOff;
+		break;
 	default: return kIOReturnBadArgument;
 	}
 	return kIOReturnSuccess;

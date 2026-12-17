@@ -120,6 +120,7 @@ struct VGPU {
 	                                 // the display pipe's IOSurfaces as guest blobs (under lock; vgSurfaceBlob)
 	bool guestScanoutOff;            // the device refused to scan out a guest blob: the pipe copies
 	uint64_t flipSeq;                // display flips sent (each one's flush is fenced)
+	bool guestBlobOK;                // the host scans out guest-memory blobs (boot-arg anfb_guestblob=1, from Anthem)
 };
 enum { SURF_BLOBS = 8 };
 
