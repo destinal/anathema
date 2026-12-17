@@ -31,6 +31,7 @@ bool AnathemaAccel::start(IOService *provider)
 // ---- stage 2: an AGDC service for the GPU, so IOPresentment's device map finds one. The vendor hook logs
 // every attribute it is asked for and answers unsupported, to learn what IOPresentment needs.
 #include "AGDC.h"
+#include <IOKit/graphics/IOFramebuffer.h>
 
 class AnathemaAGDC : public AppleGraphicsDeviceControl {
 	OSDeclareDefaultStructors(AnathemaAGDC)
@@ -138,16 +139,62 @@ IOReturn AnathemaAGDC::vendorDeviceAttribute(uint32_t attribute, unsigned long *
 		if (logged++ < 24) IOLog("anathema-agdc: 0x711 table type 0x%x (asked %u entries)\n", q[1], q[2]);
 		return kIOReturnSuccess;
 	}
-	case 0x921: // logical device capabilities, 176 bytes in/out (u32 device/stream id first). v1: keep the id,
-	            // report nothing else; bit 0 of byte 8 would ask IOPresentment to gather link capabilities
+	case 0x921: { // logical device capabilities, 176 bytes in/out (u32 device/stream id first). The endpoint
+	              // (gpu-cleanroom spec 14): IOPresentment's EndPointDictionary comes only from this reply, and
+	              // CoreDisplay skips every display-pipe commit while its active width or height is 0 ("Invalid end
+	              // point size"). Filled from the framebuffer's current mode; bit 0 of +8 (gather link capabilities)
+	              // stays 0.
 		if (!o || osz < 0xb0) return kIOReturnBadArgument;
-		{
-			uint32_t id = (in && inSize >= 4) ? *(uint32_t *)in : 0;
-			bzero(o, 0xb0);
-			*(uint32_t *)o = id;
+		uint32_t id = (in && inSize >= 4) ? *(uint32_t *)in : 0;
+		bzero(o, 0xb0);
+		*(uint32_t *)o = id;
+		IOService *fbs[8];
+		uint32_t n = siblingFramebuffers(getProvider(), fbs, 8);
+		IOFramebuffer *fb = n ? OSDynamicCast(IOFramebuffer, fbs[id < n ? id : 0]) : nullptr;
+		IODisplayModeID mode = 0;
+		IOIndex depth = 0;
+		IOTimingInformation t;
+		IOPixelInformation px;
+		bzero(&t, sizeof t);
+		bzero(&px, sizeof px);
+		bool haveMode = fb && fb->getCurrentDisplayMode(&mode, &depth) == kIOReturnSuccess;
+		bool haveTiming = haveMode && fb->getTimingInfoForDisplayMode(mode, &t) == kIOReturnSuccess &&
+		                  (t.flags & kIODetailedTimingValid) && t.detailedInfo.v2.pixelClock &&
+		                  t.detailedInfo.v2.horizontalActive && t.detailedInfo.v2.verticalActive &&
+		                  !(t.flags & kIOScalingInfoValid);
+		bool havePixels = haveMode && fb->getPixelInformation(mode, depth, kIOFBSystemAperture, &px) == kIOReturnSuccess;
+		const IODetailedTimingInformationV2 &d = t.detailedInfo.v2;
+		uint32_t w = 0, h = 0;
+		if (haveTiming) {
+			// a full timing: clock, active and blanking together, so the derived refresh is the real one
+			w = d.horizontalActive;
+			h = d.verticalActive;
+			*(uint64_t *)(o + 0x2c) = d.pixelClock;
+			*(uint64_t *)(o + 0x34) = d.minPixelClock ? d.minPixelClock : d.pixelClock;
+			*(uint64_t *)(o + 0x3c) = d.maxPixelClock ? d.maxPixelClock : d.pixelClock;
+			*(uint32_t *)(o + 0x48) = d.horizontalBlanking;
+			*(uint32_t *)(o + 0x4c) = d.horizontalSyncOffset;
+			*(uint32_t *)(o + 0x50) = d.horizontalSyncPulseWidth;
+			*(uint32_t *)(o + 0x58) = d.verticalBlanking;
+			*(uint32_t *)(o + 0x5c) = d.verticalSyncOffset;
+			*(uint32_t *)(o + 0x60) = d.verticalSyncPulseWidth;
+		} else if (havePixels) {
+			// no usable timing (IONDRV, a scaled mode): the active size only, clock and blanking 0, so
+			// IOPresentment keeps its 60 Hz default instead of deriving 0 Hz
+			w = (uint32_t)px.activeWidth;
+			h = (uint32_t)px.activeHeight;
 		}
+		*(uint32_t *)(o + 0x44) = w;
+		*(uint32_t *)(o + 0x54) = h;
 		*outSize = 0xb0;
+		static int logged;
+		if (logged++ < 8)
+			IOLog("anathema-agdc: logical device %u: %s mode %d: endpoint %ux%u, %s, clock %llu Hz, blanking %u/%u\n", id,
+			      fb ? fb->getName() : "no framebuffer", (int)mode, w, h,
+			      haveTiming ? "timing" : havePixels ? "active size only" : "nothing", haveTiming ? d.pixelClock : 0ull,
+			      haveTiming ? d.horizontalBlanking : 0, haveTiming ? d.verticalBlanking : 0);
 		return kIOReturnSuccess;
+	}
 	default:
 		return kIOReturnUnsupported;
 	}
