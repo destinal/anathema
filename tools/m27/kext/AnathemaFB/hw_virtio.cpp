@@ -85,6 +85,8 @@ struct VHead {
 	uint8_t *shadow;                 // what the host was last shown (stride * modeH bytes)
 	uint64_t shadowLen;
 	bool fullNext;                   // the next refresh sends the whole frame (after a mode change)
+	uint64_t pipeAt;                 // the display pipe's last frame (mach_absolute_time), for the outside-writer check
+	uint32_t outsideWrites;          // refresh ticks that found the framebuffer changed while the pipe was presenting
 	VScanout shown;                  // direct scanout: a client's blob on the scanout instead (res 0: none)
 	uint64_t shownAt;                // when it was last flushed (mach_absolute_time)
 	VScanout taken[16];              // what the device accepted for this output since the last mode change or release
@@ -937,6 +939,7 @@ bool virtioFlush(FBHW *h)
 	if (!v) return false;
 	IOLockLock(v->modeLock);
 	v->fullNext = true;
+	v->pipeAt = mach_absolute_time();
 	IOLockUnlock(v->modeLock);
 	return virtioRefresh(h);
 }
@@ -971,6 +974,19 @@ static bool refreshHead(VGPU *g, VHead *v)
 				if (y0 == ~0u) y0 = y;
 				y1 = y + rows;
 			}
+		}
+	}
+	// While the display pipe presents (a frame in the last second), every frame reaches the framebuffer through it
+	// and is sent whole (fullNext). A change the refresh tick finds on its own was written by someone else: the
+	// window server drawing into the framebuffer mapping, or the console. Two writers alternate on screen.
+	if (!full && y0 != ~0u && v->pipeAt) {
+		uint64_t since = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - v->pipeAt, &since);
+		if (since < 1000000000ull) {
+			uint32_t n = ++v->outsideWrites;
+			if (n <= 5 || (n & (n - 1)) == 0)
+				FB_LOG("virtio: output %u: framebuffer rows %u-%u changed outside the display pipe (%u times so far)",
+				       v->index, y0, y1, n);
 		}
 	}
 	bool ok = true;

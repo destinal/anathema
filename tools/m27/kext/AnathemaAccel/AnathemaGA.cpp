@@ -522,6 +522,65 @@ static bool dp_mapVRAM(IOFramebuffer *fb, AnaScanout *sc)
 	return sc->base != nullptr;
 }
 
+// What the pipe shows, uncapped but rate-limited (the per-call logs stop after the first few transactions):
+// each surface's first appearance and every change of its look (black, or a sample of its pixels), and a summary
+// every 5 s while transactions flow: count, surfaces seen, and where the time goes (submit to perform, which
+// includes the family's prepare; mapping the surface; copying it; flushing to the host).
+struct DPSeen { uint32_t id, w, h, fmt, sample; bool black; };
+static DPSeen gSeen[16];
+static uint32_t gSeenN, gLooks;
+static void dp_noteSurface(uint32_t id, uint32_t w, uint32_t h, uint32_t fmt, const uint8_t *src, uint32_t bpr, uint64_t len)
+{
+	// 64 pixels on an 8x8 grid: all zero (in colour) is "black"; the sum is the look
+	uint32_t sum = 0;
+	bool black = true;
+	for (uint32_t gy = 0; gy < 8; gy++)
+		for (uint32_t gx = 0; gx < 8; gx++) {
+			uint64_t o = (uint64_t)(h * (2 * gy + 1) / 16) * bpr + (uint64_t)(w * (2 * gx + 1) / 16) * 4;
+			if (o + 4 > len) continue;
+			uint32_t px = *(const uint32_t *)(src + o) & 0x00ffffffu;
+			if (px) black = false;
+			sum = sum * 31 + px;
+		}
+	DPSeen *e = nullptr;
+	for (uint32_t i = 0; i < gSeenN && i < 16; i++)
+		if (gSeen[i].id == id) e = &gSeen[i];
+	if (!e) {
+		e = &gSeen[gSeenN++ % 16];
+		*e = DPSeen{id, w, h, fmt, sum, black};
+		IOLog("anathema-dp: new surface %u: %ux%u '%c%c%c%c' %u bytes/row, %s\n", id, w, h, (char)(fmt >> 24),
+		      (char)(fmt >> 16), (char)(fmt >> 8), (char)fmt, bpr, black ? "black" : "has a picture");
+		return;
+	}
+	if (e->sample == sum) return;
+	bool was = e->black;
+	e->sample = sum;
+	e->black = black;
+	if (++gLooks <= 20 || was != black)
+		IOLog("anathema-dp: surface %u changed: %s\n", id, black ? "black" : "has a picture");
+}
+static uint64_t gSubmitAt, gTxCount, gSumQ, gSumMap, gSumCopy, gSumFlush, gWinStart;
+static void dp_noteTiming(uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3)
+{
+	if (gSubmitAt && t0 > gSubmitAt) gSumQ += t0 - gSubmitAt;
+	gSumMap += t1 - t0;
+	gSumCopy += t2 - t1;
+	gSumFlush += t3 - t2;
+	gTxCount++;
+	uint64_t ns = 0;
+	if (!gWinStart) gWinStart = t3;
+	absolutetime_to_nanoseconds(t3 - gWinStart, &ns);
+	if (ns < 5000000000ull) return;
+	uint64_t q, m, c, f;
+	absolutetime_to_nanoseconds(gSumQ / gTxCount, &q);
+	absolutetime_to_nanoseconds(gSumMap / gTxCount, &m);
+	absolutetime_to_nanoseconds(gSumCopy / gTxCount, &c);
+	absolutetime_to_nanoseconds(gSumFlush / gTxCount, &f);
+	IOLog("anathema-dp: %llu transactions in %llu ms, %u surfaces seen; each: submit to perform %llu us, map %llu us, "
+	      "copy %llu us, flush %llu us\n", gTxCount, ns / 1000000, gSeenN, q / 1000, m / 1000, c / 1000, f / 1000);
+	gTxCount = gSumQ = gSumMap = gSumCopy = gSumFlush = 0;
+	gWinStart = t3;
+}
 static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
 {
 	static int calls;
@@ -546,9 +605,11 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 		      sfc_getSurfaceID(sfc), w, h, bpr, sfc_getPixelFormat(sfc), off, md);
 	if (!md)
 		return kIOReturnSuccess;
+	uint64_t t0 = mach_absolute_time();
 	IOMemoryMap *map = md->map();
 	if (!map)
 		return kIOReturnSuccess;
+	uint64_t t1 = mach_absolute_time();
 	const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + off;
 	uint64_t srcLen = map->getLength();
 	uint32_t rows = h < sc->height ? h : sc->height;
@@ -585,6 +646,8 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 			d32[x] = 0xff000000u | (((v >> 22) & 0xff) << 16) | (((v >> 12) & 0xff) << 8) | ((v >> 2) & 0xff);
 		}
 	}
+	uint64_t t2 = mach_absolute_time();
+	dp_noteSurface(sfc_getSurfaceID(sfc), w, h, fmt, src, bpr, srcLen - off);
 	map->release();
 	// transactions per second as a property of the pipe (the display path's screen rate)
 	if (gAnametal) {
@@ -602,6 +665,7 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	// the others answer success or unsupported and nothing happens
 	if (!gFlushSym) gFlushSym = OSSymbol::withCStringNoCopy("AnathemaFBFlush");
 	if (gFlushSym) fb->callPlatformFunction(gFlushSym, false, nullptr, nullptr, nullptr, nullptr);
+	dp_noteTiming(t0, t1, t2, mach_absolute_time());
 	return kIOReturnSuccess;
 }
 static uintptr_t dp_isTransactionComplete(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t) { return 1; }
@@ -617,6 +681,7 @@ static uintptr_t dp_validateTransaction(void *self, uintptr_t tx, uintptr_t, uin
 }
 static uintptr_t dp_submitTransaction(void *self, uintptr_t tx, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
 {
+	gSubmitAt = mach_absolute_time();
 	uintptr_t r = ((dp_tx_fn)dpVT.family[2 + 279])(self, tx);
 	static int calls;
 	if (calls++ < 6)
