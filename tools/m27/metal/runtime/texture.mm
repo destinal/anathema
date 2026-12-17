@@ -139,7 +139,11 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 	}
 	// usage (R4.4.3): Unknown = everything the format allows; transfers always
 	VkImageUsageFlags u = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-	bool wantAll = _usage == MTLTextureUsageUnknown;
+	// an IOSurface's image is shared by every texture that wraps the surface (below), whatever usage each asks for:
+	// it gets all the format allows. Keyed per usage before, a render target and a shader-read wrap of the same
+	// display surface (CompositorMetal vs CoreDisplay) were two images whose write-backs overwrote each other's
+	// frames (black and partial frames on the display pipe, results/blackpages-1)
+	bool wantAll = _usage == MTLTextureUsageUnknown || surf;
 	if ((wantAll || (_usage & MTLTextureUsageShaderRead)) && (ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
 		u |= VK_IMAGE_USAGE_SAMPLED_BIT;
 	if ((wantAll || (_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic))) && (ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && _samples == 1)
@@ -164,6 +168,15 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 			if (auto shared = it->second.lock()) {
 				_img = shared;
 				return self;
+			}
+		// another live image of the same surface under a different key (format, size, levels): they do not see each
+		// other's GPU writes until a write-back and re-upload; worth knowing when a client does that
+		for (auto &e : gSurfaceImages)
+			if (std::get<0>(e.first) == IOSurfaceGetID(surf) && std::get<1>(e.first) == (uint32_t)plane && !e.second.expired()) {
+				anaLog("IOSurface %u: a second image (vk format %d, %lux%lu, %lu levels) besides (vk format %d, %lux%lu)", IOSurfaceGetID(surf),
+				       (int)_fmt->vk, (unsigned long)_width, (unsigned long)_height, (unsigned long)_levels, std::get<2>(e.first),
+				       (unsigned long)std::get<4>(e.first), (unsigned long)std::get<5>(e.first));
+				break;
 			}
 	}
 	VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -562,6 +575,12 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 	uint32_t seed = IOSurfaceGetSeed(im->surface);
 	if (seed == im->lastSeed)
 		return;
+	if (im->scanout.buf) {
+		static std::atomic<int> k{0};
+		if (++k <= 100)
+			anaLog("display surface %u: contents changed by someone else (seed %u -> %u): uploaded again", IOSurfaceGetID(im->surface),
+			       im->lastSeed, seed);
+	}
 	IOSurfaceLock(im->surface, kIOSurfaceLockReadOnly, nullptr);
 	const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(im->surface, im->plane);
 	size_t pitch = IOSurfaceGetBytesPerRowOfPlane(im->surface, im->plane);
@@ -600,10 +619,13 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 - (BOOL)scanoutCandidate
 {
 	// Venus only: its memory is host3d blobs a virtio-gpu scanout can show; elsewhere the copy is pure cost
-	static int mode = getenv("ANATHEMA_METAL_NO_SCANOUT") || self.anaDevice.vk->driverName.find("venus") == std::string::npos ? 0
-	                  : getenv("ANATHEMA_METAL_SCANOUT_ALL")                                                          ? 2
-	                  : !strcmp(getprogname(), "WindowServer")                                                        ? 1
-	                                                                                                                  : 0;
+	// OFF by default since 2026-12-16 (owner decision: zero copy the way Apple's paravirtual driver does it, the host
+	// mapping the guest's IOSurface pages; this host-VRAM scanout copy + SURFACE_BIND is dropped, kept only until the
+	// new path replaces it). ANATHEMA_METAL_SCANOUT=1 turns it back on for comparisons.
+	static int mode = !getenv("ANATHEMA_METAL_SCANOUT") || self.anaDevice.vk->driverName.find("venus") == std::string::npos ? 0
+	                  : getenv("ANATHEMA_METAL_SCANOUT_ALL")                                                                  ? 2
+	                  : !strcmp(getprogname(), "WindowServer")                                                                ? 1
+	                                                                                                                          : 0;
 	AnaImage *im = _img.get();
 	return mode && im && im->surface && im->plane == 0 && im->levels == 1 && im->layers == 1 && im->samples == 1 &&
 	       (im->vkFormat == VK_FORMAT_B8G8R8A8_UNORM || im->vkFormat == VK_FORMAT_B8G8R8A8_SRGB) &&
@@ -655,7 +677,11 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 			vk->vkCmdCopyImageToBuffer(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, im->scanout.buf, 1, &c);
 	}
 	static bool check = getenv("ANATHEMA_METAL_SCANOUT_CHECK");
+	// a bound display surface the pipe scans out directly needs no copy in its pages (they are read by no one else
+	// on the display path; CPU readers such as screenshots read IOSurfaces through the lock, TODO: lazy write-back)
+	bool skipPages = im->bound && anaPipeFlips();
 	return ^{
+		if (skipPages) return;
 		if (check && keep->scanout.map) { // debug: the scanout copy must equal the frame
 			size_t bad = 0;
 			for (size_t i = 0; i < row * h; i++) bad += ((const uint8_t *)keep->scanout.map)[i] != ((const uint8_t *)keep->readback.map)[i];
@@ -676,7 +702,7 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 		keep->lastSeed = IOSurfaceGetSeed(keep->surface); // our own write: no upload next time
 		if (keep->scanout.buf && base) { // display surfaces: is there a picture in the pages we just wrote? (vs the pipe's view)
 			static std::atomic<int> k{0};
-			if ((++k & 15) == 1) {
+			if (++k <= 300) {
 				int lit = 0;
 				for (int i = 0; i < 64; i++) {
 					uint32_t x = (uint32_t)((i % 8) * w / 8 + w / 16), y = (uint32_t)((i / 8) * h / 8 + h / 16);

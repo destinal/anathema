@@ -98,6 +98,7 @@ NSError *anaError(NSString *domain, NSInteger code, NSString *fmt, ...) NS_FORMA
 // AnathemaVirtGPU display-surface binding (sync.mm): true if the kernel took it
 bool anaSurfaceBind(uint32_t surfaceID, const void *address, uint32_t stride, uint32_t w, uint32_t h);
 void anaSurfaceUnbind(uint32_t surfaceID);
+bool anaPipeFlips(); // the display pipe scans bound surfaces out directly this boot (getparam 0x10c)
 extern bool gTraceRes;
 void anaTraceRes(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 const char *anaTexDesc(id t); // "#n 64x64 fmt 80 usage 3 shared iosurface 12" (a per-texture number)

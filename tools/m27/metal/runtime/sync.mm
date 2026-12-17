@@ -79,7 +79,8 @@ static io_connect_t ksyncConn()
 // ---- display surfaces bound for scanout (ANVGPU_SURFACE_BIND, zero-copy present) ----
 // Agreed with stage 2 except the by-address form (proposed 2026-12-16, pending): the kernel finds the host3d blob
 // from the address of its mapping in this task, so the layer needs no handle of Mesa's connection.
-enum { ANVGPU_SURFACE_BIND = 19, ANVGPU_SURFACE_UNBIND = 20, ANVGPU_PARAM_SURFACE_BIND = 0x10b };
+enum { ANVGPU_SURFACE_BIND = 19, ANVGPU_SURFACE_UNBIND = 20, ANVGPU_PARAM_SURFACE_BIND = 0x10b, ANVGPU_PARAM_PIPE_FLIPS = 0x10c };
+static bool gPipeFlips; // the pipe scans bound surfaces out as their blob this boot (else it copies their pages)
 struct anvgpu_surface_bind {
 	uint32_t iosurface_id;
 	uint32_t flags;
@@ -102,8 +103,16 @@ static io_connect_t bindConn()
 			return;
 		}
 		conn = c;
+		gPipeFlips = anvgpu_getparam(c, ANVGPU_PARAM_PIPE_FLIPS) == 1;
+		anaLog("display surfaces: bind available, pipe flips %s", gPipeFlips ? "on (bound surfaces skip the CPU write-back)" : "off (copied from the pages)");
 	});
 	return conn;
+}
+
+bool anaPipeFlips()
+{
+	bindConn();
+	return gPipeFlips;
 }
 
 bool anaSurfaceBind(uint32_t sid, const void *address, uint32_t stride, uint32_t w, uint32_t h)
