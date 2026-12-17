@@ -722,18 +722,23 @@ static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInt
 		IOSurfaceUnlock(keep->surface, 0, nullptr);
 		uint64_t t3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		keep->lastSeed = IOSurfaceGetSeed(keep->surface); // our own write: no upload next time
-		if (keep->scanout.buf && base) { // display surfaces: is there a picture in the pages we just wrote? (vs the pipe's view)
-			static std::atomic<int> k{0};
-			if (++k <= 300) {
-				int lit = 0;
-				for (int i = 0; i < 64; i++) {
-					uint32_t x = (uint32_t)((i % 8) * w / 8 + w / 16), y = (uint32_t)((i / 8) * h / 8 + h / 16);
-					const uint8_t *px = base + y * pitch + x * 4;
-					lit += (px[0] | px[1] | px[2]) != 0;
-				}
-				anaLog("write-back of display surface %u: %s (%d of 64 samples not black)", IOSurfaceGetID(keep->surface),
-				       lit ? "picture" : "black", lit);
+		// debug (plist DisplayTrace = 1): each write-back of a display-sized surface, how much of it is not black: a grid
+		// over the frame, and a row through the Dock; to find the frame a flash comes from
+		static const bool trace = [] {
+			NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
+			return [pl[@"DisplayTrace"] isKindOfClass:[NSNumber class]] && [pl[@"DisplayTrace"] boolValue];
+		}();
+		if (trace && base && w >= 1024 && h >= 600) {
+			int lit = 0, dock = 0;
+			auto on = [&](uint32_t x, uint32_t y) {
+				const uint8_t *px = base + y * pitch + x * 4;
+				return (px[0] | px[1] | px[2]) != 0;
+			};
+			for (int i = 0; i < 64; i++) {
+				lit += on((uint32_t)((i % 8) * w / 8 + w / 16), (uint32_t)((i / 8) * h / 8 + h / 16));
+				dock += on((uint32_t)(i * w / 64 + w / 128), h * 955 / 1000);
 			}
+			anaLog("display surface %u written back: %d of 64 lit, dock row %d of 64", IOSurfaceGetID(keep->surface), lit, dock);
 		}
 		static std::atomic<int> n{0};
 		if ((++n & 63) == 1)

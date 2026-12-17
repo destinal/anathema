@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include "vk.h"
 #include <CoreFoundation/CoreFoundation.h>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 #include "../air2spv/abi.h"
 #include <algorithm>
 #include <cstdarg>
@@ -486,8 +495,7 @@ bool AnaVk::init(std::string &why)
 	pli.pushConstantRangeCount = 1;
 	pli.pPushConstantRanges = &pcr;
 	vkCreatePipelineLayout(dev, &pli, nullptr, &layout);
-	VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-	vkCreatePipelineCache(dev, &pcci, nullptr, &pipelineCache);
+	loadPipelineCache();
 
 	VkSemaphoreTypeCreateInfo st{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
 	st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
@@ -496,6 +504,137 @@ bool AnaVk::init(std::string &why)
 	anaLog("Vulkan device: %s (%s), subgroups %u..%u, shared memory type %d, private %d", props.deviceName,
 	       driverName.c_str(), minSubgroup, maxSubgroup, memShared, memPrivate);
 	return true;
+}
+
+// ---- pipeline compilation ----
+
+static std::string pipelineCachePath(AnaVk *vk)
+{
+	char dir[1024];
+	size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, dir, sizeof dir);
+	if (!n || n > sizeof dir)
+		return "";
+	std::string p = std::string(dir) + "net.summyt.anathema.metal";
+	mkdir(p.c_str(), 0700);
+	p += "/" + std::string(getprogname()) + "-";
+	char hex[3];
+	for (uint8_t b : vk->props.pipelineCacheUUID) {
+		snprintf(hex, sizeof hex, "%02x", b);
+		p += hex;
+	}
+	return p + ".vkcache";
+}
+
+void AnaVk::loadPipelineCache()
+{
+	std::vector<char> data;
+	std::string path = pipelineCachePath(this);
+	// only a file of our own user that nobody else may write: its contents go to the driver
+	int fd = path.empty() || getenv("ANATHEMA_METAL_NO_PIPELINE_CACHE") ? -1 : open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	struct stat st;
+	if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 022) && st.st_size > 32 && st.st_size < (256 << 20)) {
+		data.resize((size_t)st.st_size);
+		if (read(fd, data.data(), data.size()) != (ssize_t)data.size()) data.clear();
+	}
+	if (fd >= 0) close(fd);
+	VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+	ci.initialDataSize = data.size();
+	ci.pInitialData = data.empty() ? nullptr : data.data();
+	VkResult r = vkCreatePipelineCache(dev, &ci, nullptr, &pipelineCache);
+	if (r != VK_SUCCESS && !data.empty()) {
+		ci.initialDataSize = 0;
+		ci.pInitialData = nullptr;
+		r = vkCreatePipelineCache(dev, &ci, nullptr, &pipelineCache);
+	}
+	anaLog("pipeline cache: %zu KiB from the last run (%s)", data.size() / 1024, path.c_str());
+}
+
+void AnaVk::savePipelineCache()
+{
+	std::string path = pipelineCachePath(this);
+	size_t n = 0;
+	if (path.empty() || getenv("ANATHEMA_METAL_NO_PIPELINE_CACHE") || !pipelineCache || lost ||
+	    vkGetPipelineCacheData(dev, pipelineCache, &n, nullptr) != VK_SUCCESS || !n)
+		return;
+	std::vector<char> data(n);
+	if (vkGetPipelineCacheData(dev, pipelineCache, &n, data.data()) != VK_SUCCESS)
+		return;
+	std::string tmp = path + "." + std::to_string(getpid());
+	int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		anaLog("pipeline cache not saved: %s: %s", tmp.c_str(), strerror(errno));
+		return;
+	}
+	bool ok = write(fd, data.data(), n) == (ssize_t)n;
+	close(fd);
+	if (!ok || rename(tmp.c_str(), path.c_str()))
+		unlink(tmp.c_str());
+	else
+		anaLog("pipeline cache saved: %zu KiB", n / 1024);
+}
+
+struct AnaCompiler { // never destroyed: its threads wait for work as long as the process lives
+	std::mutex m;
+	std::condition_variable work, done;
+	std::deque<std::function<void()>> q;
+	uint32_t threads = 0, idle = 0;
+	bool dirty = false; // compiled something since the cache was last saved
+};
+static thread_local bool tCompilerThread;
+
+VkResult AnaVk::compile(const std::function<VkResult()> &create, const char *name)
+{
+	static AnaCompiler *c = new AnaCompiler;
+	auto timed = [&]() {
+		uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		++compiling;
+		VkResult r = create();
+		--compiling;
+		uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000;
+		if (ms >= 100) anaLog("pipeline %s compiled in %llu ms", name, (unsigned long long)ms);
+		return r;
+	};
+	if (tCompilerThread)
+		return timed();
+	VkResult r = VK_ERROR_UNKNOWN;
+	bool finished = false;
+	std::unique_lock<std::mutex> g(c->m);
+	c->q.push_back([&] {
+		VkResult x = timed();
+		std::lock_guard<std::mutex> g2(c->m);
+		r = x;
+		finished = true;
+		c->dirty = true;
+		c->done.notify_all();
+	});
+	if (c->idle < c->q.size() && c->threads < 4) {
+		c->threads++;
+		std::thread([this] {
+			pthread_setname_np("anametal compiler");
+			tCompilerThread = true;
+			std::unique_lock<std::mutex> l(c->m);
+			for (;;) {
+				c->idle++;
+				bool got = c->work.wait_for(l, std::chrono::seconds(3), [] { return !c->q.empty(); });
+				c->idle--;
+				if (got) {
+					auto job = std::move(c->q.front());
+					c->q.pop_front();
+					l.unlock();
+					job();
+					l.lock();
+				} else if (c->dirty) { // quiet for a while: keep what was compiled for the next run
+					c->dirty = false;
+					l.unlock();
+					savePipelineCache();
+					l.lock();
+				}
+			}
+		}).detach();
+	}
+	c->work.notify_one();
+	c->done.wait(g, [&] { return finished; });
+	return r;
 }
 
 uint64_t AnaVk::zeroAddr()

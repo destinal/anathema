@@ -223,7 +223,7 @@ static std::vector<uint8_t> bytesOf(id bc)
 	ci.stage.pSpecializationInfo = &spec;
 	ci.layout = vk->layout;
 	VkPipeline p = VK_NULL_HANDLE;
-	VkResult r = vk->vkCreateComputePipelines(vk->dev, vk->pipelineCache, 1, &ci, nullptr, &p);
+	VkResult r = vk->compile([&] { return vk->vkCreateComputePipelines(vk->dev, vk->pipelineCache, 1, &ci, nullptr, &p); }, _entry.c_str());
 	if (r != VK_SUCCESS) {
 		if (err) *err = [NSString stringWithFormat:@"vkCreateComputePipelines: %d", r];
 		return VK_NULL_HANDLE;

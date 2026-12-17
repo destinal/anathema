@@ -377,6 +377,20 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 		_bindings.push_back({bi, stride, rate});
 		_vertexBindings.push_back(bi);
 	}
+	// Compile the variant a pass with the descriptor's formats will use now: a Metal pipeline state is compiled when the
+	// client gets it. Left to the first draw, the compile stalled the frame (and on Venus all submits) instead of
+	// CoreAnimation's pipeline queue, which exists to wait for this.
+	AnaRenderVariantKey key{};
+	for (uint32_t i = 0; i < _targetCount; i++)
+		if (const AnaFormat *f = anaFormat(_targets[i].format)) key.color[i] = (int)f->vk;
+	if (const AnaFormat *f = _depthFormat != MTLPixelFormatInvalid ? anaFormat(_depthFormat) : nullptr) key.depth = (int)f->vk;
+	if (const AnaFormat *f = _stencilFormat != MTLPixelFormatInvalid ? anaFormat(_stencilFormat) : nullptr) key.stencil = (int)f->vk;
+	key.topologyClass = desc.inputPrimitiveTopology == MTLPrimitiveTopologyClassPoint  ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+	                  : desc.inputPrimitiveTopology == MTLPrimitiveTopologyClassLine ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+	                                                                                  : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	key.fill = (int)MTLTriangleFillModeFill;
+	key.depthClamp = (int)MTLDepthClipModeClip;
+	[self variant:key];
 	return self;
 }
 
@@ -524,7 +538,8 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	gp.pDynamicState = &dsi;
 	gp.layout = vk->layout;
 	VkPipeline p = VK_NULL_HANDLE;
-	VkResult r = vk->vkCreateGraphicsPipelines(vk->dev, vk->pipelineCache, 1, &gp, nullptr, &p);
+	VkResult r = vk->compile([&] { return vk->vkCreateGraphicsPipelines(vk->dev, vk->pipelineCache, 1, &gp, nullptr, &p); },
+	                         self.label.length ? self.label.UTF8String : _fsName.c_str());
 	if (r != VK_SUCCESS)
 		anaLog("vkCreateGraphicsPipelines (%s, %s): %d", _vsName.c_str(), _fsName.c_str(), r);
 	_variants[key] = p;

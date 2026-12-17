@@ -90,6 +90,14 @@ public:
 	void giveSlot(int kind, uint32_t slot);
 	void writeSlot(int kind, uint32_t slot, VkImageView view, VkSampler sampler, VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL);
 	VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+	// Pipelines are compiled on threads of their own, the caller waits. On Venus a thread that also records or submits
+	// creates pipelines asynchronously on the ring its submits go through, so one long host compile (8-10 s for
+	// CoreAnimation's generic shader) held up every later submit; a thread that only compiles gets a ring of its own.
+	// name is for the log: compiles over 100 ms are reported.
+	VkResult compile(const std::function<VkResult()> &create, const char *name);
+	void loadPipelineCache(); // the process's compiled pipelines from the last run (per-user cache folder)
+	void savePipelineCache();
+	std::atomic<uint32_t> compiling{0};
 	int memShared = -1, memPrivate = -1;
 	std::string driverName;
 
