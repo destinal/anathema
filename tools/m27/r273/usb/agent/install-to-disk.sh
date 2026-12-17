@@ -87,6 +87,16 @@ esp_foreign() {
     LC_ALL=C /usr/bin/grep -a -o -E "(${_pat#|})[$(printf '\020\021\022\023\024\025\026\027')]")
   case $? in 0|1) ;; *) return 2 ;; esac
   printf '%s' "$_hits" | LC_ALL=C /usr/bin/cut -c1-11 | LC_ALL=C /usr/bin/sort -u | /usr/bin/tr -d ' ' | /usr/bin/tr '\n' ' '
+  # EFI/BOOT/BOOTX64.EFI is all that many systems install. It is ours only if our loader is on the volume (the
+  # marker is a string it prints). Attribute after the name: any file bit set, or none (a NUL, so end of line here).
+  _file="BOOTX64 EFI([$(printf '\001\002\003\004\005\006\007\040\041\042\043\044\045\046\047')]|$)"
+  LC_ALL=C /usr/bin/tr '\000' '\n' <"$1" | LC_ALL=C /usr/bin/grep -a -q -E "$_file"
+  case $? in
+    0) LC_ALL=C /usr/bin/grep -a -q -F 'anathema-xboot: ' "$1"
+       case $? in 0) ;; 1) printf 'EFI/BOOT/BOOTX64.EFI ' ;; *) return 2 ;; esac ;;
+    1) ;;
+    *) return 2 ;;
+  esac
 }
 
 # whole physical disk(s) backing the running root: APFS physical stores of / (the stick), else ParentWholeDisk
