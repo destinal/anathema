@@ -114,9 +114,12 @@ struct VGPU {
 	    *binds;                      // IOSurface -> blob (ANVGPU_SURFACE_BIND, under lock)
 	uint32_t bindN;
 	uint64_t guestWired;             // guest blob pages wired for the device (under lock)
-	struct VSurfBlob { OSObject *surface; IOMemoryDescriptor *md; uint32_t res; uint64_t len, used; } surfBlobs[8];
+	struct VSurfBlob { OSObject *surface; IOMemoryDescriptor *md; uint32_t res; uint64_t len, used;
+	                   bool onScreen; uint64_t pendingSeq; } surfBlobs[8];
+	                 // onScreen: what an output shows; pendingSeq: was shown, until that flip's flush is answered
 	                                 // the display pipe's IOSurfaces as guest blobs (under lock; vgSurfaceBlob)
 	bool guestScanoutOff;            // the device refused to scan out a guest blob: the pipe copies
+	uint64_t flipSeq;                // display flips sent (each one's flush is fenced)
 };
 enum { SURF_BLOBS = 8 };
 
@@ -155,6 +158,8 @@ struct VReq {
 	uint16_t ndesc;                  // ring descriptors the chain took
 	uint32_t respType;
 	VFence *fence;
+	struct VHead *flipHead;          // a display flip's fenced flush: its answer means the host has taken it
+	uint64_t flipSeq;
 };
 
 struct VCtx {
@@ -206,11 +211,16 @@ void vgScanoutRelease(VGPU *g, uint32_t index, uint32_t res);
 // by where its pages are (pa, contiguous for need bytes). vgPipeLookup (virtgpu3d.cpp) fills res and offset of s,
 // under g->lock, called with the output's mode lock held.
 struct VPipeFrame { uint64_t pa, need; uint32_t sid, w, h, stride, format; OSObject *surface;
-                    IOMemoryDescriptor *md; uint64_t mdOffset; };   // md: the surface's pages, mdOffset: its base offset
+                    IOMemoryDescriptor *md; uint64_t mdOffset; uint64_t seq; };   // seq (out): the flip's number   // md: the surface's pages, mdOffset: its base offset
 bool vgSurfaceBlob(VGPU *g, const VPipeFrame &f, VScanout *s);           // the surface's pages as a guest blob
 void vgSurfaceBlobRefused(VGPU *g, uint32_t res);
 bool vgPipeLookup(VGPU *g, const VPipeFrame &f, VScanout *s);
-IOReturn vgPipeShow(VGPU *g, uint32_t index, const VPipeFrame &f);
+IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f);
+bool vgPipeDone(VGPU *g, uint32_t index, uint64_t seq);              // the host has taken flip seq
+void vgSurfaceBlobsOffScreen(VGPU *g);                                // (under lock) no output shows them
+void vgSurfaceBlobsFlipped(VGPU *g, uint32_t res, uint64_t seq);      // (under lock) res is now shown
+void vgSurfaceBlobsFlipDone(VGPU *g, uint64_t seq);                   // (under lock)
+void vgSurfaceBlobCollect(VGPU *g);                                   // unpin surfaces idle for 1 s
 void vgPipeRelease(VGPU *g, uint32_t index);
 
 // the 3D side (virtgpu3d.cpp)

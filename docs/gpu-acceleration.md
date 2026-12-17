@@ -182,6 +182,20 @@ memory for the whole device. Seen in `anvgpu-test` (4G headless): blobs over a b
 unaligned, unmapped and read-only memory refused, unmapped or released before the blob is destroyed, the caps,
 a connection closed with blobs alive.
 
+**Display pipe: IOSurfaces shown in place.** With display pipes on, the pipe turns a plane-0 IOSurface's own guest
+pages (its memory descriptor) into a GUEST blob the first time it is presented, and from then on shows it with
+SET_SCANOUT_BLOB and a fenced RESOURCE_FLUSH, nothing copied (the model of Apple's paravirtual IOSurface mapper:
+pages wired on first display use, released one second after their last use). The surface on screen stays wired, and
+so does the one it replaced until the host has answered the flip's fenced flush; only then is the transaction
+complete (isTransactionComplete says no until then, and the pipe signals the transaction interrupt once the answer is
+there), so CoreDisplay never draws into a buffer the host may still read. Up to 8 surfaces; one nobody has shown for
+a second is let go (RESOURCE_UNREF, then unwired). Where the device refuses guest-blob scanouts (QEMU's virtio-vga-gl
+today, 0x1200) the pipe copies as before. The host imports the surface pages with udmabuf: a 1920x1080 surface is
+about 2000 separate pages, above Linux's default `list_limit` of 1024 for udmabuf (`/sys/module/udmabuf/parameters/
+list_limit`; QEMU then logs `UDMABUF_CREATE_LIST: Invalid argument` and the scanout is refused). Seen on plain
+virtio-vga (4G headless, list_limit 16384): 0.2 ms per transaction (about 5000 a second) against 8–10 ms copied,
+1313 of 1663 transactions in 5 s waited for the host's answer (0.5 ms each), idle surfaces let go after a second.
+
 **Display pipe: zero copy.** With display pipes on (`anametal` and `anaiop`), a plane-0 IOSurface whose pixels are a
 virtio-gpu blob is scanned out as that blob (SET_SCANOUT_BLOB), with no copy: either a surface made over a blob's
 mapping in the host-visible region (found by where its pages are), or a surface bound to a blob with

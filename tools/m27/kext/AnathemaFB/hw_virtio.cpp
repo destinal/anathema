@@ -90,6 +90,7 @@ struct VHead {
 	uint32_t outsideWrites;          // refresh ticks that found the framebuffer changed while the pipe was presenting
 	bool shadowStale;                // the pipe sent frames without updating the shadow
 	bool pipeShown;                  // what is shown is the display pipe's flip (a blob), not a client's or ours
+	uint64_t flipSeqDone;            // the last of the pipe's flips the host has answered (complete, under g->lock)
 	uint32_t pipeRefused[4], pipeRefusedNext;   // blobs the device would not scan out (the pipe copies those)
 	uint32_t pipeSample;             // a sample of the pipe's last frame (64 pixels), for the outside-writer check
 	VScanout shown;                  // direct scanout: a client's blob on the scanout instead (res 0: none)
@@ -496,6 +497,13 @@ static void complete(VGPU *g, VReq *r)
 		vg3dComplete(g, r);
 		vgReqPut(g, r);
 	} else if (r->kind == K_ASYNC) {
+		if (r->flipHead) {
+			// a flip's fenced flush answered: the host shows the new buffer and no longer reads the previous one
+			VHead *v = r->flipHead;
+			if (r->flipSeq > v->flipSeqDone) v->flipSeqDone = r->flipSeq;
+			vgSurfaceBlobsFlipDone(g, r->flipSeq);
+			r->flipHead = nullptr;
+		}
 		vgReqPut(g, r);
 	} else {
 		r->done = true;
@@ -582,7 +590,11 @@ bool vgCommand(VGPU *g, const void *req, uint32_t reqLen, uint32_t respLen, uint
 }
 
 // queued and not waited for (flush, transfer). A response is still required by the device; nobody reads it.
-static bool submit(VGPU *g, const void *req, uint32_t reqLen)
+static bool submitFlip(VGPU *g, const void *req, uint32_t reqLen, VHead *v, uint64_t seq);
+static bool submit(VGPU *g, const void *req, uint32_t reqLen) { return submitFlip(g, req, reqLen, nullptr, 0); }
+
+// queued, not waited for; a flip's flush (v set) is fenced and reports its answer to v (complete)
+static bool submitFlip(VGPU *g, const void *req, uint32_t reqLen, VHead *v, uint64_t seq)
 {
 	if (reqLen > REQ_INLINE) return false;
 	IOLockLock(g->lock);
@@ -592,8 +604,15 @@ static bool submit(VGPU *g, const void *req, uint32_t reqLen)
 	r->reqLen = reqLen;
 	r->respLen = sizeof(Hdr);
 	r->kind = K_ASYNC;
+	r->flipHead = v;
+	r->flipSeq = seq;
+	if (v) {
+		Hdr *h = (Hdr *)r->va;
+		h->flags |= FLAG_FENCE;
+		h->fence = seq;
+	}
 	bool ok = vgPost(g, r);
-	if (!ok) vgReqPut(g, r);
+	if (!ok) { r->flipHead = nullptr; vgReqPut(g, r); }
 	IOLockUnlock(g->lock);
 	if (!ok) FB_LOG("virtio: queue stuck");
 	return ok;
@@ -971,6 +990,9 @@ bool virtioFlush(FBHW *h)
 		v->pipeShown = false;
 		v->shown.res = 0;
 		ownScanout(g, v);
+		IOLockLock(g->lock);
+		vgSurfaceBlobsOffScreen(g);
+		IOLockUnlock(g->lock);
 	}
 	if (!v->shown.res && v->modeH) {
 		v->pipeAt = mach_absolute_time();
@@ -1081,7 +1103,7 @@ static bool ownScanout(VGPU *g, VHead *v)
 	return command(g, &s, sizeof s, sizeof(Hdr), OK_NODATA, "set scanout");
 }
 
-static IOReturn scanoutSet(VGPU *g, VHead *v, uint32_t index, const VScanout &s);
+static IOReturn scanoutSet(VGPU *g, VHead *v, uint32_t index, const VScanout &s, uint64_t flipSeq = 0);
 
 IOReturn vgScanoutShow(VGPU *g, uint32_t index, const VScanout &s)
 {
@@ -1097,7 +1119,7 @@ IOReturn vgScanoutShow(VGPU *g, uint32_t index, const VScanout &s)
 
 // set the scanout to a blob (waited for the first time a setting is used, queued after) and flush it. Under the
 // output's mode lock.
-static IOReturn scanoutSet(VGPU *g, VHead *v, uint32_t index, const VScanout &s)
+static IOReturn scanoutSet(VGPU *g, VHead *v, uint32_t index, const VScanout &s, uint64_t flipSeq)
 {
 	IOReturn rc = kIOReturnSuccess;
 	if (memcmp(&v->shown, &s, sizeof s)) {
@@ -1130,7 +1152,7 @@ static IOReturn scanoutSet(VGPU *g, VHead *v, uint32_t index, const VScanout &s)
 	if (!rc) {
 		ReqFlush f = {};
 		f.h = vgHdr(RES_FLUSH); f.r.w = s.width; f.r.h = s.height; f.id = s.res;
-		if (!submit(g, &f, sizeof f)) rc = kIOReturnNotResponding;
+		if (!submitFlip(g, &f, sizeof f, flipSeq ? v : nullptr, flipSeq)) rc = kIOReturnNotResponding;
 		else OSIncrementAtomic64((volatile SInt64 *)&g->scanoutFlushes);
 		v->shownAt = mach_absolute_time();
 	}
@@ -1140,7 +1162,7 @@ static IOReturn scanoutSet(VGPU *g, VHead *v, uint32_t index, const VScanout &s)
 // The display pipe's frame is a blob (an IOSurface bound to one, or made over its mapping): show it with no copy.
 // Anything else (not a blob, a size other than the mode's, refused by the device, a host display that does not show
 // blob scanouts, a client's direct scanout on this output) is kIOReturnUnsupported and the pipe copies instead.
-IOReturn vgPipeShow(VGPU *g, uint32_t index, const VPipeFrame &f)
+IOReturn vgPipeShow(VGPU *g, uint32_t index, VPipeFrame &f)
 {
 	VHead *v = index < 16 ? g->heads[index] : nullptr;
 	if (!v) return kIOReturnBadArgument;
@@ -1160,8 +1182,16 @@ IOReturn vgPipeShow(VGPU *g, uint32_t index, const VPipeFrame &f)
 	if (found) {
 		for (uint32_t i = 0; i < 4; i++) refused |= v->pipeRefused[i] == s.res;
 		if (!refused) {
-			rc = scanoutSet(g, v, index, s);
+			IOLockLock(g->lock);
+			uint64_t seq = ++g->flipSeq | (1ull << 63);           // (apart from the 3D side's fence numbers)
+			IOLockUnlock(g->lock);
+			rc = scanoutSet(g, v, index, s, seq);
 			if (rc == kIOReturnSuccess) {
+				// the new buffer stays wired while shown; the one it replaces until this flip's flush is answered
+				IOLockLock(g->lock);
+				vgSurfaceBlobsFlipped(g, s.res, seq);
+				IOLockUnlock(g->lock);
+				f.seq = seq;
 				v->pipeShown = true;
 				v->pipeAt = mach_absolute_time();
 			} else if (rc == kIOReturnUnsupported && guestBlob) {
@@ -1189,15 +1219,40 @@ void vgPipeRelease(VGPU *g, uint32_t index)
 		if (!g->asleep) ownScanout(g, v);
 		v->fullNext = true;
 		v->shadowStale = false;
+		IOLockLock(g->lock);
+		vgSurfaceBlobsOffScreen(g);
+		IOLockUnlock(g->lock);
 	}
 	IOLockUnlock(v->modeLock);
 	if (was) refreshHead(g, v);
 }
 
-IOReturn virtioPipeShow(FBHW *h, const void *frame)
+IOReturn virtioPipeShow(FBHW *h, void *frame)
 {
 	VHead *v = headOf(h);
-	return v && h->virt ? vgPipeShow((VGPU *)h->virt, v->index, *(const VPipeFrame *)frame) : kIOReturnUnsupported;
+	return v && h->virt ? vgPipeShow((VGPU *)h->virt, v->index, *(VPipeFrame *)frame) : kIOReturnUnsupported;
+}
+
+bool vgPipeDone(VGPU *g, uint32_t index, uint64_t seq)
+{
+	VHead *v = index < 16 ? g->heads[index] : nullptr;
+	if (!v) return true;
+	IOLockLock(g->lock);
+	vgReap(g);                                               // (no interrupt on a 2D device: answers are looked for)
+	bool done = v->flipSeqDone >= seq || g->asleep;
+	IOLockUnlock(g->lock);
+	return done;
+}
+
+bool virtioPipeDone(FBHW *h, uint64_t seq)
+{
+	VHead *v = headOf(h);
+	return !v || !h->virt || vgPipeDone((VGPU *)h->virt, v->index, seq);
+}
+
+void virtioCollect(FBHW *h)
+{
+	if (h->virt) vgSurfaceBlobCollect((VGPU *)h->virt);
 }
 
 void virtioPipeRelease(FBHW *h)

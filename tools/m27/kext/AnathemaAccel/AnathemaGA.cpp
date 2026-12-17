@@ -33,6 +33,7 @@ extern "C" IOFramebuffer *fam_pipe_getFramebuffer(const void *pipe) asm("__ZNK18
 extern "C" IOReturn ndrv_getInformationForDisplayMode(void *fb, IODisplayModeID mode, IODisplayModeInformation *info)
     asm("__ZN17IONDRVFramebuffer28getInformationForDisplayModeEiP24IODisplayModeInformation");
 extern "C" void fam_pipe_signalVBLInterrupt(void *pipe, void *ref) asm("__ZN18IOAccelDisplayPipe18signalVBLInterruptEPv");
+extern "C" void fam_pipe_signalTransactionInterrupt(void *pipe, void *ref) asm("__ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv");
 // the family's memory object over any memory descriptor (gpu-cleanroom spec 09, section 2)
 extern "C" void *fam_sysmem_withMemoryDescriptor(void *accel, void *resource, IOMemoryDescriptor *md)
     asm("__ZN16IOAccelSysMemory20withMemoryDescriptorEP22IOGraphicsAccelerator2P16IOAccelResource2P18IOMemoryDescriptor");
@@ -582,8 +583,12 @@ static uint64_t gSubmitAt, gTxCount, gSumQ, gSumMap, gSumCopy, gSumFlush, gWinSt
 // over a blob's mapping in the host-visible region) is scanned out as the blob by AnathemaFB; nothing is copied.
 // Anything else returns false and is copied. Same layout as AnathemaFB's VPipeFrame (virtio_gpu.h).
 static void dp_summary(uint64_t t3);
+static uint64_t gFlipSeq;           // the live transaction's flip, until the host has taken it (0: none)
+static IOFramebuffer *gFlipFB;
+static void *gVBLPipe;             // the pipe the software VBL (and the flip poll) signal
+static uint64_t gFlipWaits, gFlipWaitNs;
 struct DPFrame { uint64_t pa, need; uint32_t sid, w, h, stride, format; OSObject *surface; IOMemoryDescriptor *md;
-                 uint64_t mdOffset; };
+                 uint64_t mdOffset; uint64_t seq; };
 static const OSSymbol *gShowSym, *gHVSym, *gReleaseSym;
 static uint64_t gHVBase, gHVLen;
 static bool gHVAsked;
@@ -602,7 +607,7 @@ static bool dp_flip(IOFramebuffer *fb, AnaScanout *sc, void *sfc, IOMemoryDescri
 			gHVBase = gHVLen = 0;
 	}
 	if (!w || !h) return false;
-	DPFrame f = {0, (uint64_t)bpr * (h - 1) + (uint64_t)w * 4, sfc_getSurfaceID(sfc), w, h, bpr, 0, (OSObject *)sfc, md, off};
+	DPFrame f = {0, (uint64_t)bpr * (h - 1) + (uint64_t)w * 4, sfc_getSurfaceID(sfc), w, h, bpr, 0, (OSObject *)sfc, md, off, 0};
 	// where the surface's pages are: only worth walking when they start in the host-visible region
 	if (gHVLen && md->prepare() == kIOReturnSuccess) {
 		IOByteCount seg = 0;
@@ -629,6 +634,10 @@ static bool dp_flip(IOFramebuffer *fb, AnaScanout *sc, void *sfc, IOMemoryDescri
 		      r == kIOReturnSuccess ? "scanned out in place" : "copied", f.pa ? "in" : "not in", r);
 	}
 	if (r != kIOReturnSuccess) return false;
+	// the transaction completes once the host has taken the flip (its fenced flush answered): until then the buffer
+	// it replaces may still be read by the host, and CoreDisplay would draw into it again (isTransactionComplete)
+	gFlipSeq = f.seq;
+	gFlipFB = fb;
 	gFlips++;
 	uint64_t t1 = mach_absolute_time();
 	gFlipNs += t1 - t0;
@@ -658,9 +667,10 @@ static void dp_summary(uint64_t t3)
 	uint64_t fl = 0;
 	if (gFlips) absolutetime_to_nanoseconds(gFlipNs / gFlips, &fl);
 	IOLog("anathema-dp: %llu transactions copied in %llu ms, %u surfaces seen; each: submit to perform %llu us, map %llu us, "
-	      "copy %llu us, flush %llu us; %llu flipped (scanned out as a blob), %llu us each\n", gTxCount, ns / 1000000,
-	      gSeenN, q / 1000, m / 1000, c / 1000, f / 1000, gFlips, fl / 1000);
-	gTxCount = gSumQ = gSumMap = gSumCopy = gSumFlush = gFlips = gFlipNs = 0;
+	      "copy %llu us, flush %llu us; %llu flipped (scanned out in place), %llu us each, %llu waited for the host "
+	      "(%llu us each)\n", gTxCount, ns / 1000000, gSeenN, q / 1000, m / 1000, c / 1000, f / 1000, gFlips, fl / 1000,
+	      gFlipWaits, gFlipWaits ? gFlipWaitNs / gFlipWaits / 1000 : 0);
+	gTxCount = gSumQ = gSumMap = gSumCopy = gSumFlush = gFlips = gFlipNs = gFlipWaits = gFlipWaitNs = 0;
 	gWinStart = t3;
 }
 static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
@@ -760,7 +770,45 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	dp_noteTiming(t0, t1, t2, mach_absolute_time());
 	return kIOReturnSuccess;
 }
-static uintptr_t dp_isTransactionComplete(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t) { return 1; }
+// complete when nothing is pending, or the host has taken the live transaction's flip; otherwise the family waits
+// (watchdog 300 ms) for signalTransactionInterrupt, which the poll below gives once the flip's answer is there
+static const OSSymbol *gDoneSym;
+static IOTimerEventSource *gTxPoll;
+static uint32_t gTxPolls;
+static bool dp_flipDone()
+{
+	if (!gFlipSeq || !gFlipFB) return true;
+	if (!gDoneSym) gDoneSym = OSSymbol::withCStringNoCopy("AnathemaFBPipeDone");
+	if (!gDoneSym || gFlipFB->callPlatformFunction(gDoneSym, false, &gFlipSeq, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
+		gFlipSeq = 0;
+		return true;
+	}
+	return false;
+}
+static uintptr_t dp_isTransactionComplete(void *, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
+{
+	if (dp_flipDone()) return 1;
+	gTxPolls = 0;
+	if (gTxPoll) gTxPoll->setTimeoutUS(500);
+	return 0;
+}
+static void dp_txPoll(OSObject *, IOTimerEventSource *t)
+{
+	gTxPolls++;
+	if (dp_flipDone()) {
+		gFlipWaits++;
+		gFlipWaitNs += (uint64_t)gTxPolls * 500000ull;
+		if (gVBLPipe) fam_pipe_signalTransactionInterrupt(gVBLPipe, gVBLPipe);
+		return;
+	}
+	if (gTxPolls < 800) t->setTimeoutUS(500);            // 400 ms: past the family's own watchdog (300 ms)
+	else {
+		static int logged;
+		if (logged++ < 4) IOLog("anathema-dp: flip %llu: no answer from the host in 400 ms\n", gFlipSeq & ~(1ull << 63));
+		gFlipSeq = 0;
+		if (gVBLPipe) fam_pipe_signalTransactionInterrupt(gVBLPipe, gVBLPipe);
+	}
+}
 typedef uintptr_t (*dp_tx_fn)(void *, uintptr_t);
 static uintptr_t dp_validateTransaction(void *self, uintptr_t tx, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
 {
@@ -794,7 +842,6 @@ static uintptr_t dp_beginTransaction(void *self, uintptr_t ev, uintptr_t, uintpt
 // +0x2a0 pending VBL notifies, +0x281 transaction interrupt enabled.
 static IOWorkLoop *gVBLLoop;
 static IOTimerEventSource *gVBLTimer;
-static void *gVBLPipe;
 static uint64_t gVBLTicks;
 #define DP_FIELD(p, off, type) (*(volatile type *)((uint8_t *)(p) + (off)))
 // The software VBL runs at the current mode's refresh (pixel clock / (htotal x vtotal)), the same rate the
@@ -949,6 +996,8 @@ static uintptr_t dp_init(void *self, uintptr_t accel, uintptr_t dm, uintptr_t fb
 	if (r && !gVBLPipe) {
 		gVBLLoop = IOWorkLoop::workLoop();
 		gVBLTimer = gVBLLoop ? IOTimerEventSource::timerEventSource((OSObject *)self, dp_vblTick) : nullptr;
+		gTxPoll = gVBLLoop ? IOTimerEventSource::timerEventSource((OSObject *)self, dp_txPoll) : nullptr;
+		if (gTxPoll && gVBLLoop->addEventSource(gTxPoll) != kIOReturnSuccess) OSSafeReleaseNULL(gTxPoll);
 		if (gVBLTimer && gVBLLoop->addEventSource(gVBLTimer) == kIOReturnSuccess) {
 			gVBLPipe = self;
 			gVBLPeriodNS = vblPeriodNS((IOFramebuffer *)fb);

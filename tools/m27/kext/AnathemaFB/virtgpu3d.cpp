@@ -170,6 +170,8 @@ static void surfBlobFree(VGPU *g, VGPU::VSurfBlob &b)
 	r.h = vgHdr(RES_UNREF);
 	r.id = b.res;
 	if (vgCommand(g, &r, sizeof r, sizeof(Hdr), OK_NODATA, "unref surface blob")) {
+		static int logged;
+		if (logged++ < 8) FB_LOG("virtgpu: display pipe: guest blob %u let go, its pages unwired", b.res);
 		b.md->complete();
 		IOLockLock(g->lock);
 		g->guestWired -= b.len;
@@ -204,9 +206,14 @@ bool vgSurfaceBlob(VGPU *g, const VPipeFrame &f, VScanout *s)
 	for (uint32_t i = 0; i < SURF_BLOBS && slot == SURF_BLOBS; i++)
 		if (!g->surfBlobs[i].surface) slot = i;
 	if (slot == SURF_BLOBS) {
-		slot = 0;
-		for (uint32_t i = 1; i < SURF_BLOBS; i++)
-			if (g->surfBlobs[i].used < g->surfBlobs[slot].used) slot = i;
+		// all taken: the least recently used of those no output shows and no flip still waits on (never the
+		// buffer on screen, nor the one it replaced before the host has taken the flip); none: this frame is copied
+		for (uint32_t i = 0; i < SURF_BLOBS; i++) {
+			const VGPU::VSurfBlob &c = g->surfBlobs[i];
+			if (c.onScreen || c.pendingSeq) continue;
+			if (slot == SURF_BLOBS || c.used < g->surfBlobs[slot].used) slot = i;
+		}
+		if (slot == SURF_BLOBS) { IOLockUnlock(g->lock); return false; }
 		old = g->surfBlobs[slot];
 		g->surfBlobs[slot] = {};
 	}
@@ -278,6 +285,55 @@ bool vgSurfaceBlob(VGPU *g, const VPipeFrame &f, VScanout *s)
 	s->res = b.res;
 	s->offset = f.mdOffset;
 	return true;
+}
+
+// (under g->lock) which surface blobs the outputs show, and which wait for a flip's answer
+void vgSurfaceBlobsFlipped(VGPU *g, uint32_t res, uint64_t seq)
+{
+	uint64_t now = mach_absolute_time();
+	for (uint32_t i = 0; i < SURF_BLOBS; i++) {
+		VGPU::VSurfBlob &b = g->surfBlobs[i];
+		if (!b.surface) continue;
+		if (b.res == res) { b.onScreen = true; b.pendingSeq = 0; b.used = now; }
+		else if (b.onScreen) { b.onScreen = false; b.pendingSeq = seq; }
+	}
+}
+
+void vgSurfaceBlobsFlipDone(VGPU *g, uint64_t seq)
+{
+	uint64_t now = mach_absolute_time();
+	for (uint32_t i = 0; i < SURF_BLOBS; i++) {
+		VGPU::VSurfBlob &b = g->surfBlobs[i];
+		if (b.surface && b.pendingSeq && b.pendingSeq <= seq) { b.pendingSeq = 0; b.used = now; }
+	}
+}
+
+void vgSurfaceBlobsOffScreen(VGPU *g)
+{
+	uint64_t now = mach_absolute_time();
+	for (uint32_t i = 0; i < SURF_BLOBS; i++) {
+		VGPU::VSurfBlob &b = g->surfBlobs[i];
+		if (b.surface && (b.onScreen || b.pendingSeq)) { b.onScreen = false; b.pendingSeq = 0; b.used = now; }
+	}
+}
+
+// surface blobs no output has shown for a second (and no flip waits on) are let go: RESOURCE_UNREF, then unwired
+// (Apple's paravirtual mapper does the same: unwired one second after its last use)
+void vgSurfaceBlobCollect(VGPU *g)
+{
+	uint64_t now = mach_absolute_time(), second;
+	nanoseconds_to_absolutetime(1000000000ull, &second);
+	for (;;) {
+		VGPU::VSurfBlob b = {};
+		IOLockLock(g->lock);
+		for (uint32_t i = 0; i < SURF_BLOBS && !b.surface; i++) {
+			VGPU::VSurfBlob &c = g->surfBlobs[i];
+			if (c.surface && !c.onScreen && !c.pendingSeq && now - c.used > second) { b = c; c = {}; }
+		}
+		IOLockUnlock(g->lock);
+		if (!b.surface) return;
+		surfBlobFree(g, b);
+	}
 }
 
 // the device would not scan out a surface blob (virtio-vga-gl answers 0x1200 to guest blobs): no more for this boot

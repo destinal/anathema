@@ -230,6 +230,7 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 		fb->curLogDone++;
 	}
 	virtioRefresh(&fb->hw);
+	virtioCollect(&fb->hw);
 	t->setTimeoutMS(kRefreshMS);
 }
 
@@ -665,6 +666,11 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 	if (name && name->isEqualTo("AnathemaFBPipeShow")) {
 		if (hw.kind != kFBVirtio || !p1) return kIOReturnUnsupported;
 		return virtioPipeShow(&hw, p1);
+	}
+	// "AnathemaFBPipeDone" (p1: uint64_t flip number from the frame): has the host taken that flip?
+	if (name && name->isEqualTo("AnathemaFBPipeDone")) {
+		if (hw.kind != kFBVirtio || !p1) return kIOReturnSuccess;
+		return virtioPipeDone(&hw, *(uint64_t *)p1) ? kIOReturnSuccess : kIOReturnNotReady;
 	}
 	if (name && name->isEqualTo("AnathemaFBPipeRelease")) {
 		if (hw.kind == kFBVirtio) virtioPipeRelease(&hw);
