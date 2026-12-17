@@ -20,8 +20,18 @@ const STANDINS_A: &str = include_str!("../../../tools/m27/r273/pipeline/manifest
 const STANDINS_B: &str = include_str!("../../../tools/m27/r273/pipeline/manifests/tahoe_x86b.sha256");
 const KEEP: &str = include_str!("../../../tools/m27/aot/standin_keep.tsv");
 
-/// The parts of the installer the build reads: everything below comes from these two.
-pub const INPUT_PARTS: [&str; 2] = ["system", "cryptex-rosetta"];
+/// The parts of the installer the build reads: everything below comes from these.
+pub const INPUT_PARTS: [&str; 3] = ["system", "cryptex-app", "cryptex-rosetta"];
+
+/// Where macOS looks for the App cryptex, which holds Safari: /Applications/Safari.app is a symlink into it.
+const APP_CRYPTEX: &str = "System/Cryptexes/App/";
+/// What every assembled system must have.
+pub(crate) const SAFARI: &str = "System/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari";
+
+pub(crate) fn require_safari(present: bool) -> Result<()> {
+    ensure!(present, "the assembled system has no Safari: /{SAFARI} is missing (the App cryptex, part cryptex-app, is incomplete)");
+    Ok(())
+}
 
 const TEMPLATE: &str = "System/Library/Templates/Data/";
 const SKIP: [&str; 10] = [
@@ -86,7 +96,8 @@ fn read_part(part: &Part, out: &mut BTreeMap<String, Entry>, map: impl Fn(&str) 
     Ok(())
 }
 
-/// The root as build_root.py layers it: Data template, then the system volume, then the Rosetta cryptex.
+/// The root as build_root.py layers it: Data template, then the system volume, then the Rosetta cryptex; and the
+/// App cryptex under System/Cryptexes/App.
 /// The extractor keeps Apple's real modes, so some directories (dslocal) and programs (visudo) are not
 /// readable by their owner. The real modes live in the TSVs; here the owner gets access back.
 #[cfg(unix)]
@@ -118,6 +129,7 @@ pub(crate) fn layers(inputs: &Path) -> Result<BTreeMap<String, Entry>> {
     let skipped = |p: &str| SKIP.iter().any(|s| p.starts_with(s) || (p.len() + 1 == s.len() && s.starts_with(p)));
     let mut out = BTreeMap::new();
     let system = Part::load(inputs, "system")?;
+    let app = Part::load(inputs, "cryptex-app")?;
     let rosetta = Part::load(inputs, "cryptex-rosetta")?;
     read_part(&system, &mut out, |p| p.strip_prefix(TEMPLATE).map(str::to_string))?;
     read_part(&system, &mut out, |p| {
@@ -125,6 +137,8 @@ pub(crate) fn layers(inputs: &Path) -> Result<BTreeMap<String, Entry>> {
         let wanted = matches!(top, "System" | "usr" | "bin" | "sbin") || matches!(p, "etc" | "tmp" | "var" | ".file");
         (wanted && !skipped(p)).then(|| p.to_string())
     })?;
+    // SKIP is the system volume's: everything in the App cryptex ships
+    read_part(&app, &mut out, |p| (!p.is_empty()).then(|| format!("{APP_CRYPTEX}{p}")))?;
     // x86Support holds the cryptex's stock x86 caches a second time (3.3 GB): the volume runs the patched ones in
     // System/Library/dyld, and importcheck reads these from the inputs, not from the volume
     read_part(&rosetta, &mut out, |p| (!p.starts_with("System/Library/dyld/aot_shared_cache") && p != "System/x86Support" && !p.starts_with("System/x86Support/")).then(|| p.to_string()))?;
@@ -630,6 +644,7 @@ pub fn assemble(inputs: &Path, aot_dir: &Path, tree: &Path, base: &Path) -> Resu
             *stats.entry(stat).or_default() += 1;
         }
     }
+    require_safari(tree.join(SAFARI).is_file())?;
     // last, so that a read-only folder does not stop its own content
     for (d, mode) in dir_modes.iter().rev() {
         set_mode(d, *mode)?;
@@ -679,6 +694,7 @@ mod tests {
         fs::create_dir_all(d.join("system")).unwrap();
         fs::create_dir_all(d.join("cryptex-rosetta")).unwrap();
         fs::write(d.join("system.tsv"), "header\n").unwrap();
+        fs::write(d.join("cryptex-app.tsv"), "header\n").unwrap();
         let rows: String = [
             "System/Library/Rosetta",
             "System/Library/dyld/dyld_shared_cache_x86_64",

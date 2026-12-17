@@ -241,18 +241,19 @@ pub fn run(a: &Args) -> Result<()> {
 
     let inputs = ctx.out.join("inputs");
     let source_id = if source.starts_with("http") { source.clone() } else { fingerprint(Path::new(&source)) };
-    // the tree store keeps the old stamp, so an earlier extraction is still used
+    // the parts are in the stamp, so an earlier extraction that lacks one is made again
+    let parts = root::INPUT_PARTS.join(" ");
     let extract_params = match ctx.store {
-        m27::Store::Tree => source_id.clone(),
-        m27::Store::Blobs => format!("{source_id} blobs"),
-        m27::Store::Packs => format!("{source_id} packs"),
+        m27::Store::Tree => format!("{source_id} {parts}"),
+        m27::Store::Blobs => format!("{source_id} {parts} blobs"),
+        m27::Store::Packs => format!("{source_id} {parts} packs"),
     };
     steps.run("extract", "Extracting macOS from Apple's installer", &extract_params, || {
         // m27-extract wants new folders; a half extracted part is started over
-        for part in ["system", "cryptex-os", "cryptex-rosetta"] {
+        for part in ["system", "cryptex-os", "cryptex-app", "cryptex-rosetta"] {
             let _ = std::fs::remove_dir_all(inputs.join(part));
         }
-        // cryptex-os is never read (the root is the system volume plus the Rosetta cryptex): skipping it saves its
+        // cryptex-os is never read (the root is the system volume plus the App and Rosetta cryptexes): skipping it saves its
         // decrypted image, its tree and the time to write them
         let opts = m27::ExtractOpts {
             parts: root::INPUT_PARTS.map(str::to_string).to_vec(),
