@@ -164,6 +164,10 @@ int main(int argc, char **argv)
 	if (!s[0] || !s[1]) { printf("pipeprobe: no IOSurfaces\n"); return 1; }
 	double total = 0, worst = 0;
 	int bad = 0;
+	// where in the frame each waited transaction completes, against the VBL grid from step 3 (VBL "time" and the
+	// mach clock are both nanoseconds on x86): completions held for the next VBL cluster at one phase
+	uint64_t vblRef = vblCount ? vblV1[vblCount - 1] : 0, vblPer = vblCount ? vblV2[vblCount - 1] - vblV1[vblCount - 1] : 0;
+	int phase[20] = {0};
 	for (int n = 0; n < frames; n++) {
 		IOSurfaceRef cur = s[n & 1];
 		paint(cur, n, n & 1 ? 0xff3060e0u : 0xffe06030u);
@@ -174,6 +178,13 @@ int main(int argc, char **argv)
 		IOReturn re = pEnd(pipe);
 		IOReturn rw = pWait(pipe, id, 0, 1.0);
 		double dt = now_ms() - a;
+		if (vblPer > 1000000 && vblPer < 60000000) {
+			mach_timebase_info_data_t tb;
+			mach_timebase_info(&tb);
+			uint64_t t = mach_absolute_time() * tb.numer / tb.denom;
+			int ms = t > vblRef ? (int)((t - vblRef) % vblPer / 1000000) : 0;
+			phase[ms < 19 ? ms : 19]++;
+		}
 		total += dt;
 		if (dt > worst) worst = dt;
 		if (rb || rs || re || rw) bad++;
@@ -183,6 +194,12 @@ int main(int argc, char **argv)
 	}
 	printf("5/6. %d transactions (two surfaces in turn): %.2f ms each, worst %.2f ms, %d with errors, %.1f per second\n",
 	       frames, total / frames, worst, bad, frames * 1000.0 / total);
+	if (vblPer) {
+		printf("   completion phase in the frame (VBL period %.2f ms), ms after the tick: count\n  ", vblPer / 1e6);
+		for (int i = 0; i < 20; i++)
+			if (phase[i]) printf(" %d:%d", i, phase[i]);
+		printf("\n");
+	}
 
 	if (pPreGamma && pPostGamma) {
 		float ramp[256];
