@@ -35,7 +35,7 @@ const UPDATER_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <dict>
   <key>Label</key><string>net.summyt.anathema.updater</string>
   <key>ProgramArguments</key>
-  <array><string>/Applications/Anathema.app/Contents/MacOS/anathema-update-helper</string></array>
+  <array><string>/Library/Anathema/anathema-update-helper</string></array>
   <key>QueueDirectories</key>
   <array><string>/Library/Anathema/Updates/requests</string></array>
   <key>RunAtLoad</key><true/>
@@ -871,6 +871,13 @@ impl Applier {
             self.t.mkdir_p(d)?;
             self.t.chown(d, 0, gid);
             self.t.chmod(d, mode);
+        }
+        // launchd runs the helper from a root-only folder: any admin process can swap an app under /Applications
+        let helper = format!("{dir}/Contents/MacOS/anathema-update-helper");
+        let key = self.t.resolve(&helper, false);
+        if self.t.key_exists(&key) {
+            let bytes = self.t.read(&helper)?;
+            self.t.write_bytes("/Library/Anathema/anathema-update-helper", &bytes, 0o755, 0, Some(0))?;
         }
         self.t.write_bytes("/Library/Anathema/install.json", info.as_bytes(), 0o644, 0, Some(0))?;
         self.t.write_bytes("/Library/LaunchDaemons/net.summyt.anathema.updater.plist", UPDATER_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
