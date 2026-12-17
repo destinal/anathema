@@ -22,6 +22,8 @@ jobs:
           path: ${{ runner.temp }}/rt
           if-no-files-found: error
       # the other asset only macOS can build: goes into assets/ next to rt/
+      - name: Test the startup partition check
+        run: tools/m27/r273/usb/test-esp-check.sh
       - name: Build the on-stick disk installer
         run: tools/m27/r273/usb/app/build.sh "$RUNNER_TEMP/app"
       - uses: actions/upload-artifact@v4
