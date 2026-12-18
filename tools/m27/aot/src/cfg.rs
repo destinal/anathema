@@ -41,6 +41,16 @@ pub struct Program {
     pub data: Vec<(u64, u64)>,
     /// the binary's exception tables: call sites and their landing pads
     pub eh: crate::eh::EhInfo,
+    /// A Go program (`__go_buildinfo`): Go saves return addresses (gobuf.pc, the morestack caller) and later branches
+    /// to them, so every call's return site can be resumed (`resume`, Lifter::go_check, the runtime's aot_go_after).
+    pub go: bool,
+    /// per unit, in Go programs: the return sites of its calls that are in the unit (labels the unit can be entered at)
+    pub resume: Vec<Vec<u64>>,
+}
+
+/// True for a Go program: its build info section is there.
+pub fn is_go(m: &Macho) -> bool {
+    m.segs.iter().flat_map(|s| s.sects.iter()).any(|s| s.name == "__go_buildinfo")
 }
 
 fn is_code_sect(flags: u32) -> bool {
@@ -92,6 +102,8 @@ impl Program {
             tiny: vec![],
             data: dic.iter().map(|&(a, l)| (a, a + l)).collect(),
             eh: crate::eh::EhInfo::parse(m),
+            go: is_go(m),
+            resume: vec![],
         };
         // Function starts.
         let mut starts: BTreeSet<u64> = BTreeSet::new();
@@ -166,7 +178,32 @@ impl Program {
             eprintln!("m27aot: dropped {} function starts inside code data", before - p.starts.len());
         }
         p.make_units();
+        if p.go {
+            p.resume_sites();
+        }
         p
+    }
+
+    /// Go: every call (bl, blr) and its return site become labels the unit can be entered at (the runtime's resume
+    /// entry). Go saves return sites (gobuf.pc of morestack, mcall, a goroutine's last call) and also pcs of calls
+    /// themselves: every goroutine starts with lr = goexit + 4, the `bl goexit1` after goexit's nop (newproc1), and a
+    /// recovered panic goes on at its function's `bl deferreturn`.
+    fn resume_sites(&mut self) {
+        let mut resume = vec![vec![]; self.units.len()];
+        for u in 0..self.units.len() {
+            for &a in &self.units[u].addrs {
+                if matches!(self.insns[&a].1, Insn::Bl { .. } | Insn::Blr { .. }) {
+                    resume[u].push(a);
+                    if self.unit_of.get(&(a + 4)) == Some(&u) {
+                        resume[u].push(a + 4);
+                    }
+                }
+            }
+            resume[u].sort();
+            resume[u].dedup();
+            self.units[u].labels.extend(resume[u].iter().copied());
+        }
+        self.resume = resume;
     }
 
     fn range_end(&self, s: u64) -> u64 {
@@ -1784,6 +1821,33 @@ pub(crate) mod tests {
             reserved3: 0,
         });
         assert_eq!(m.tlv_descriptors(), [0x4200, 0x4230]);
+    }
+
+    #[test]
+    fn go_programs_get_resume_sites() {
+        // only with __go_buildinfo: every call's return site in the same unit becomes a label of it
+        //   0: bl 3  1: nop  2: ret  3: ret
+        let code = [0x9400_0003, 0xd503_201f, RET, RET];
+        let p = Program::build(&image(&code));
+        assert!(!p.go && p.resume.is_empty());
+        let mut m = image(&code);
+        m.segs[1].sects.push(Sect {
+            seg: "__DATA".into(),
+            name: "__go_buildinfo".into(),
+            addr: 0x1_0000_4100,
+            size: 32,
+            offset: 0x4100,
+            align: 4,
+            flags: 0,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+        });
+        let p = Program::build(&m);
+        assert!(p.go);
+        let u = p.unit_of[&CODE];
+        assert_eq!(p.resume[u], vec![CODE, CODE + 4]);
+        assert!(p.units[u].labels.contains(&(CODE + 4)));
     }
 
     const BR_X8: u32 = 0xd61f_0100;

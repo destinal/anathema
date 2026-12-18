@@ -1,0 +1,10 @@
+mmap MAP_JIT: refused (EPERM)
+mmap rwx: refused
+mmap rw: granted
+mprotect to r-x: refused
+mprotect to r--: granted
+mach_vm_protect to r-x: refused
+pthread_jit_write_protect_supported_np: 0
+raw mmap syscall MAP_JIT: refused
+pcre2_jit_compile: refused, interpreting
+pcre2_match: 2 matches: anna at example, bob at test
