@@ -52,6 +52,8 @@ typedef struct cpu {
     u64 nzcv; /* flags across unit boundaries: N<<3 | Z<<2 | C<<1 | V */
     /* exceptions (aot_eh.c): the x86 -> arm entries that are active on this thread, innermost first */
     struct erec *erec;
+    /* setjmp (aot_rt.c): the x86 side of this thread's jmp_bufs */
+    struct sjtab *sjtab;
 } cpu_t;
 
 /* A lifted frame does not unwind natively: after every call it looks at CEXC(c) and, if an exception (an
@@ -64,6 +66,23 @@ typedef struct cpu {
 /* key: the call's address - image base (or its unwind range's start), bit 0 set when the site has no
  * landing pad. Returns 1 to land (x0, x1 = exception, selector; CEXC clear), 0 after popping the frame. */
 int aot_eh_unwind(cpu_t *c, u64 key);
+
+/* Go programs only (an image with __go_buildinfo; Program::go). Go branches to pcs it saved itself (gobuf.pc: the
+ * return site of the morestack call, of a goroutine's last call), which are no function starts. Such a branch is a
+ * pending jump: CEXC(c) holds AOT_JUMP and CJMP(c) the target, and the lifted frames return one by one until the one
+ * whose call returns there takes it (aot_go_after). If none does, the x86 -> arm entry dispatches it (the unit of the
+ * pc entered at AOT_RESUME, which continues at the return site in CJMP(c)). A `ret` to another pc than the native
+ * caller's return site is one too: Go's gogo sets lr. */
+#define AOT_JUMP 1ull
+#define CJMP(c) (((u64 *)(c))[-2])
+#define AOT_RESUME 0xffffffffu
+/* key: the call's address - image base, bit 0 set when the site has no landing pad; ret: its return site.
+ * 1: land on the pad, 2: go on at the return site, 0: return. */
+int aot_go_after(cpu_t *c, u64 key, u64 ret);
+void aot_bad_resume(cpu_t *c);
+int aot_is_go(void);
+/* after an x86 -> arm entry's function returned: what is left to run (pending jumps, returns to frames that are gone) */
+void aot_go_leave(cpu_t *c);
 void aot_eh_init(void);
 
 /* One per active x86 -> arm entry, in aot_enter_c's frame. Lifted code below it called out with the callee-

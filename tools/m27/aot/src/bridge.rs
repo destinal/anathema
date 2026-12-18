@@ -326,6 +326,18 @@ pub enum Kind {
     CsigVa(String, usize),
     /// process-ending call: log the arm caller and a backtrace first, then call it
     Fatal,
+    /// setjmp (0), _setjmp (1), sigsetjmp (2): the runtime's (aot_x86.s aot_setjmp), which saves the lifted caller's
+    /// x86 state; an x86 one would save the bridge's own frame. The bridge only jumps there.
+    SetJmp(u8),
+    /// longjmp (0), _longjmp (1), siglongjmp (2) to a SetJmp's jmp_buf (rt/aot_rt.c aot_longjmp)
+    LongJmp(u8),
+    /// pthread_get_stackaddr_np (0), pthread_get_stacksize_np (1): of its own thread, translated code is told the
+    /// bounds of the arm stack it runs on (rt/aot_rt.c aot_pthread_stack)
+    PthreadStack(u8),
+    /// a way to get executable memory (mmap, mprotect, vm_protect, mach_vm_protect, pthread_jit_write_protect_supported_np,
+    /// SecTaskCopyValueForEntitlement): translated code cannot run what it writes, so the runtime refuses it
+    /// (rt/aot_abi.c aot_jit_call; the `how` there)
+    Jit(u8),
     /// CoreMIDI calls that pass a MIDIPacketList or take a read proc or block for one (see MIDI): the packets of a
     /// list are 4-byte aligned on arm64 and packed on x86_64 (rt/aot_abi.c aot_midi)
     Midi(u8),
@@ -768,6 +780,28 @@ pub fn classify(name: &str) -> Kind {
     if b == "__chkstk_darwin" {
         return Kind::Chkstk;
     }
+    match b {
+        "setjmp" => return Kind::SetJmp(0),
+        "_setjmp" => return Kind::SetJmp(1),
+        "sigsetjmp" => return Kind::SetJmp(2),
+        "longjmp" => return Kind::LongJmp(0),
+        "_longjmp" => return Kind::LongJmp(1),
+        "siglongjmp" => return Kind::LongJmp(2),
+        _ => {}
+    }
+    match b {
+        "pthread_get_stackaddr_np" => return Kind::PthreadStack(0),
+        "pthread_get_stacksize_np" => return Kind::PthreadStack(1),
+        _ => {}
+    }
+    match b {
+        "mmap" => return Kind::Jit(0),
+        "mprotect" => return Kind::Jit(1),
+        "vm_protect" | "mach_vm_protect" => return Kind::Jit(2),
+        "pthread_jit_write_protect_supported_np" => return Kind::Jit(3),
+        "SecTaskCopyValueForEntitlement" => return Kind::Jit(4),
+        _ => {}
+    }
     if name == "__tlv_bootstrap" {
         return Kind::Tlv;
     }
@@ -947,7 +981,7 @@ pub(crate) fn icsig_entries() -> Vec<(&'static str, String)> {
 pub fn emit(imports: &[(usize, String)]) -> (String, String) {
     let mut s = String::from("\t.intel_syntax noprefix\n\t.text\n");
     let mut c = String::from(
-        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_valist(cpu_t *c, u64 target, u32 k, u32 flavor);\nvoid aot_call_vafmt(cpu_t *c, u64 fn, u32 n, u32 flavor);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_sret_callbacks(cpu_t *c);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_midi(cpu_t *c, u64 target, u32 how);\nvoid aot_tlv(cpu_t *c);\nvoid aot_ssl_cipher(cpu_t *c, u64 target, u32 how);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
+        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_valist(cpu_t *c, u64 target, u32 k, u32 flavor);\nvoid aot_call_vafmt(cpu_t *c, u64 fn, u32 n, u32 flavor);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_sret_callbacks(cpu_t *c);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_longjmp(cpu_t *c, u32 how) __attribute__((noreturn));\nvoid aot_pthread_stack(cpu_t *c, u64 target, u32 how);\nvoid aot_jit_call(cpu_t *c, u64 target, u32 how);\nvoid aot_midi(cpu_t *c, u64 target, u32 how);\nvoid aot_tlv(cpu_t *c);\nvoid aot_ssl_cipher(cpu_t *c, u64 target, u32 how);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
     );
     for (i, name) in imports {
         let kind = classify(name);
@@ -962,6 +996,12 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
             }
             Kind::Chkstk => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ aot_chkstk(c); }}");
+            }
+            Kind::SetJmp(how) => {
+                let _ = writeln!(s, "\t.globl _B_{i}\n\t.p2align 4\n_B_{i}:\n\tmov esi, {how}\n\tjmp _aot_setjmp");
+            }
+            Kind::LongJmp(how) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ aot_longjmp(c, {how}); }}");
             }
             Kind::SretCallbacks => {
                 let _ = writeln!(
@@ -1001,6 +1041,12 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
                     "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_va va = {{ 48, 304, (void *)c->x[{k}], 0 }}; c->x[{k}] = (u64)&va; aot_call_generic(c, (u64)t_{i}); }}",
                     quote(name)
                 );
+            }
+            Kind::PthreadStack(how) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_pthread_stack(c, (u64)t_{i}, {how}); }}", quote(name));
+            }
+            Kind::Jit(how) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_jit_call(c, (u64)t_{i}, {how}); }}", quote(name));
             }
             Kind::VaListFmt(k, flavor) => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_call_valist(c, (u64)t_{i}, {k}, {flavor}); }}", quote(name));
@@ -1330,6 +1376,22 @@ mod va_tests {
         assert!(matches!(classify("__simple_vesprintf"), Kind::TakesVaList(3)));
         assert!(matches!(classify("__simple_vsprintf"), Kind::TakesVaList(2)));
         assert!(matches!(classify("__simple_vdprintf"), Kind::TakesVaList(2)));
+        // the setjmp family goes to the runtime's own (the bridge of a setjmp only jumps there)
+        assert!(matches!(classify("_setjmp"), Kind::SetJmp(0)));
+        assert!(matches!(classify("__setjmp"), Kind::SetJmp(1)));
+        assert!(matches!(classify("_sigsetjmp"), Kind::SetJmp(2)));
+        assert!(matches!(classify("__longjmp"), Kind::LongJmp(1)));
+        assert!(matches!(classify("_siglongjmp"), Kind::LongJmp(2)));
+        let (s, c) = emit(&[(3, "_setjmp".into()), (4, "_longjmp".into())]);
+        assert!(s.contains("_B_3:\n\tmov esi, 0\n\tjmp _aot_setjmp"), "{s}");
+        assert!(c.contains("void B_4(cpu_t *c) { aot_longjmp(c, 0); }"), "{c}");
+        // a thread's own stack bounds: the arm stack's
+        assert!(matches!(classify("_pthread_get_stackaddr_np"), Kind::PthreadStack(0)));
+        assert!(matches!(classify("_pthread_get_stacksize_np"), Kind::PthreadStack(1)));
+        // executable memory: refused to translated code
+        assert!(matches!(classify("_mmap"), Kind::Jit(0)));
+        assert!(matches!(classify("_mach_vm_protect"), Kind::Jit(2)));
+        assert!(matches!(classify("_pthread_jit_write_protect_supported_np"), Kind::Jit(3)));
         // printf and scanf with a va_list or an unmarked format: the runtime reads the format (%L)
         assert!(matches!(classify("_vsnprintf"), Kind::VaListFmt(3, 0)));
         assert!(matches!(classify("_vsscanf_l"), Kind::VaListFmt(3, 4)));
