@@ -100,6 +100,14 @@ static mut SHARED: Shared =
 static BREAK_REQ: AtomicBool = AtomicBool::new(false);
 static PARKED: AtomicU32 = AtomicU32::new(0);
 static RESUME_GEN: AtomicU32 = AtomicU32::new(0);
+/// cpu + 1 of the CPU that serves the proxy during a stop (0: none yet)
+static SERVER: AtomicU32 = AtomicU32::new(0);
+/// single step requested for this CPU at the next resume (monitor trap flag)
+static STEP: [AtomicBool; MAX_CPUS] = [NMI_INIT; MAX_CPUS];
+/// hardware breakpoints for every CPU: DR0-3 and the DR7 that enables them (0 = none)
+static mut HWBP: [u64; 4] = [0; 4];
+static mut HWBP_DR7: u64 = 0;
+const PROC_MTF: u64 = 1 << 27;
 static mut BREAK_WAKE: anathema_xboot::console::wake::Matcher = anathema_xboot::console::wake::Matcher::new();
 
 /// This CPU's number (0 = boot CPU): from the task register, each CPU has its own TSS selector.
@@ -582,6 +590,37 @@ fn proxy(op: u64, a: [u64; 6], reason: u32, ctx: u64) -> (i64, u64) {
             // ours: where the stopped guest's context is, and why it stopped
             0x8100 => (0, if a[0] == 0 { ctx } else { BLOCK + CTX_OFF + (a[0] - 1) % MAX_CPUS as u64 * CTX_STRIDE }),
             0x8101 => (0, reason as u64),
+            // single-step this CPU (a0 = cpu) at the next P_EXIT
+            0x8102 => {
+                STEP[a[0] as usize % MAX_CPUS].store(true, SeqCst);
+                (0, 0)
+            }
+            // hardware breakpoint slot a0 (0-3): a1 address, a2 kind (0 off, 1 execute, 2 write, 3 read/write),
+            // a3 length (1, 2, 4, 8); every CPU takes it at the next P_EXIT
+            0x8103 => {
+                let i = a[0] as usize;
+                if i > 3 || a[2] > 3 {
+                    return (-2, 0);
+                }
+                HWBP[i] = a[1];
+                let rw = match a[2] {
+                    1 => 0u64,
+                    2 => 1,
+                    _ => 3,
+                };
+                let len = match a[3] {
+                    2 => 1u64,
+                    8 => 2,
+                    4 => 3,
+                    _ => 0,
+                };
+                let mut d = HWBP_DR7 & !(3 << (i * 2)) & !(0xf << (16 + i * 4));
+                if a[2] != 0 {
+                    d |= 1 << (i * 2) | (rw | if a[2] == 1 { 0 } else { len << 2 }) << (16 + i * 4);
+                }
+                HWBP_DR7 = d;
+                (0, d)
+            }
             _ => (-1, 0),
         }
     }
@@ -828,6 +867,13 @@ extern "sysv64" fn xhv_exit(r: &mut Regs) {
             timer_tick(r);
             Ok(())
         }
+        37 => {
+            // monitor trap flag: one guest instruction done
+            vmwrite(x::PROC_CTLS, vmread(x::PROC_CTLS) & !PROC_MTF);
+            park(r, "single step", 37, true);
+            Ok(())
+        }
+        x::EXIT_EXCEPTION_NMI => debug_exception(r),
         x::EXIT_TRIPLE_FAULT => Err("triple fault (the machine would have reset here)"),
         x::EXIT_INIT if cpu_index() != 0 => {
             // an application processor restarted by xnu: back to waiting for its SIPI, as the hardware would
@@ -866,39 +912,98 @@ fn timer_tick(r: &mut Regs) {
     let sh = unsafe { SHARED };
     vmwrite(x::PREEMPT_TIMER, if cpu == 0 { sh.timer0 } else { sh.timer_n } as u64);
     if cpu == 0 {
+        let mut woken = false;
         while let Some(b) = uart_get() {
-            if unsafe { (*core::ptr::addr_of_mut!(BREAK_WAKE)).feed(b) } {
-                BREAK_REQ.store(true, SeqCst);
-            }
+            woken |= unsafe { (*core::ptr::addr_of_mut!(BREAK_WAKE)).feed(b) };
+        }
+        if woken {
+            park(r, "stopped by the host", x::EXIT_PREEMPT_TIMER, true);
+            return;
         }
     }
-    // read the generation first: a resume between the two loads then never strands this CPU
-    let generation = RESUME_GEN.load(SeqCst);
-    if !BREAK_REQ.load(SeqCst) {
-        return;
+    if BREAK_REQ.load(SeqCst) {
+        park(r, "parked: another CPU is stopped", x::EXIT_PREEMPT_TIMER, false);
     }
-    let ctx = fill_ctx("stopped by the host", Some(r));
+}
+
+/// Stops this CPU: its context goes to the host. With `serve`, this CPU (the first one to want it) stops the
+/// others and runs the proxy until the host's P_EXIT; the others wait. Then every CPU takes back what the host
+/// changed in its context (registers), the breakpoints and a requested single step.
+fn park(r: &mut Regs, why: &str, reason: u32, serve: bool) {
+    let cpu = cpu_index();
+    // read the generation before anything else: a resume racing with this never strands the CPU
+    let generation = RESUME_GEN.load(SeqCst);
+    BREAK_REQ.store(true, SeqCst);
+    let ctx = fill_ctx(why, Some(r));
     PARKED.fetch_add(1, SeqCst);
-    if cpu != 0 {
+    if serve && SERVER.compare_exchange(0, cpu as u32 + 1, SeqCst, SeqCst).is_ok() {
+        let sh = unsafe { SHARED };
+        // give the other CPUs two of their timer periods to park
+        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        while unsafe { core::arch::x86_64::_rdtsc() } - t0 < ((sh.timer_n as u64) << (rdmsr(x::MSR_VMX_MISC) & 0x1f)) * 2 {
+            core::hint::spin_loop();
+        }
+        say("\nxhv: guest stopped (");
+        say(why);
+        say(") on cpu ");
+        com1_hex(cpu as u64);
+        kv("cpus-parked", PARKED.load(SeqCst) as u64);
+        kv("rip", vmread(x::GUEST_RIP));
+        say("; m1n1 P_EXIT lets it go on\n");
+        serve_loop(reason, ctx, true);
+        BREAK_REQ.store(false, SeqCst);
+        PARKED.store(0, SeqCst);
+        SERVER.store(0, SeqCst);
+        RESUME_GEN.fetch_add(1, SeqCst);
+        say("xhv: guest resumed\n");
+    } else {
         while RESUME_GEN.load(SeqCst) == generation {
             core::hint::spin_loop();
         }
-        return;
     }
-    // give the other CPUs one of their timer periods to park
-    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-    while unsafe { core::arch::x86_64::_rdtsc() } - t0 < ((sh.timer_n as u64) << (rdmsr(x::MSR_VMX_MISC) & 0x1f)) * 2 {
-        core::hint::spin_loop();
+    resume_cpu(r, ctx);
+}
+
+fn resume_cpu(r: &mut Regs, ctx: u64) {
+    let c = unsafe { &*(ctx as *const x::Ctx) };
+    let g = c.gpr;
+    *r = Regs { rax: g[0], rcx: g[1], rdx: g[2], rbx: g[3], rbp: g[5], rsi: g[6], rdi: g[7], r8: g[8], r9: g[9], r10: g[10], r11: g[11], r12: g[12], r13: g[13], r14: g[14], r15: g[15] };
+    vmwrite(x::GUEST_RSP, g[4]);
+    vmwrite(x::GUEST_RIP, c.rip);
+    vmwrite(x::GUEST_RFLAGS, c.rflags);
+    unsafe {
+        let bp = HWBP;
+        asm!("mov dr0, {}", in(reg) bp[0]);
+        asm!("mov dr1, {}", in(reg) bp[1]);
+        asm!("mov dr2, {}", in(reg) bp[2]);
+        asm!("mov dr3, {}", in(reg) bp[3]);
+        vmwrite(x::GUEST_DR7, 0x400 | HWBP_DR7);
+        vmwrite(x::EXCEPTION_BITMAP, if HWBP_DR7 != 0 { 1 << 1 } else { 0 });
     }
-    say("\nxhv: guest stopped by the host;");
-    kv("cpus-parked", PARKED.load(SeqCst) as u64);
-    kv("rip", vmread(x::GUEST_RIP));
-    say("; m1n1 P_EXIT lets it go on\n");
-    serve_loop(x::EXIT_PREEMPT_TIMER, ctx, true);
-    BREAK_REQ.store(false, SeqCst);
-    PARKED.store(0, SeqCst);
-    RESUME_GEN.fetch_add(1, SeqCst);
-    say("xhv: guest resumed\n");
+    let p = vmread(x::PROC_CTLS);
+    let step = STEP[cpu_index()].swap(false, SeqCst);
+    vmwrite(x::PROC_CTLS, if step { p | PROC_MTF } else { p & !PROC_MTF });
+}
+
+/// A debug exception in the guest: ours (a hardware breakpoint we set) stops the guest; anything else goes back
+/// to the guest as it would have arrived.
+fn debug_exception(r: &mut Regs) -> Result<(), &'static str> {
+    let info = vmread(x::EXIT_INTR_INFO);
+    let vector = info & 0xff;
+    let q = vmread(x::EXIT_QUAL);
+    if vector == 1 && unsafe { HWBP_DR7 } & 0xff != 0 && q & 0xf != 0 {
+        // an instruction breakpoint must not fire again on resume: RF
+        vmwrite(x::GUEST_RFLAGS, vmread(x::GUEST_RFLAGS) | 1 << 16);
+        park(r, "hardware breakpoint", x::EXIT_EXCEPTION_NMI, true);
+        return Ok(());
+    }
+    // re-inject what the guest itself caused (type and vector as delivered, error code if any)
+    vmwrite(x::ENTRY_INTR_INFO, info & 0x8000_0fff);
+    if info & (1 << 11) != 0 {
+        vmwrite(x::ENTRY_EXC_ERRCODE, vmread(x::EXIT_INTR_ERRCODE));
+    }
+    vmwrite(x::ENTRY_INSTR_LEN, vmread(x::EXIT_INSTR_LEN));
+    Ok(())
 }
 
 fn gdt_entry_tss(base: u64, limit: u32) -> (u64, u64) {
@@ -1357,7 +1462,7 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
         | if vpid_ok { x::PROC2_VPID } else { 0 };
     let (proc2, _) = x::adjust(want2, rdmsr(x::MSR_VMX_PROCBASED2));
     let (exitc, no_save) = x::adjust(
-        x::EXIT_HOST_64 | x::EXIT_SAVE_PAT | x::EXIT_LOAD_PAT | x::EXIT_SAVE_EFER | x::EXIT_LOAD_EFER | 1 << 22,
+        x::EXIT_HOST_64 | x::EXIT_SAVE_PAT | x::EXIT_LOAD_PAT | x::EXIT_SAVE_EFER | x::EXIT_LOAD_EFER | 1 << 22 | 1 << 2,
         rdmsr(x::MSR_VMX_TRUE_EXIT),
     );
     let rate = rdmsr(x::MSR_VMX_MISC) & 0x1f;
@@ -1367,7 +1472,8 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
         say("xhv: no VMX-preemption timer: the host cannot stop a running guest\n");
         (0, 0)
     };
-    let (entryc, _) = x::adjust(x::ENTRY_LOAD_PAT | x::ENTRY_LOAD_EFER, rdmsr(x::MSR_VMX_TRUE_ENTRY));
+    // DR7 and DEBUGCTL switch with the guest (entry bit 2, exit bit 2): the host never sees the guest's breakpoints
+    let (entryc, _) = x::adjust(x::ENTRY_LOAD_PAT | x::ENTRY_LOAD_EFER | 1 << 2, rdmsr(x::MSR_VMX_TRUE_ENTRY));
     SHARED = Shared { host_cr3: pml4, cr0, cr4, ept_pml4, pin, proc1, proc2, exitc, entryc, vpid: vpid_ok, timer0, timer_n };
 
     if let Err(e) = vmx_enter(0) {
