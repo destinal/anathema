@@ -1,0 +1,11 @@
+setjmp: 42, kept ok ok
+longjmp 0 gives 1
+again: 2, count 3
+_longjmp: 5, SIGUSR2 blocked 1
+longjmp: 6, SIGUSR2 blocked 0
+siglongjmp, mask not saved: 3, SIGUSR2 blocked 1
+from a signal handler: 7, SIGUSR1 blocked 0
+from a qsort callback: 9 after 5 calls
+qsort afterwards: 0 5 9
+chain: 41 levels
+loop: 300000

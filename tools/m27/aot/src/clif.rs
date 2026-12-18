@@ -68,8 +68,19 @@ const RT: &[(&str, &[Type], Option<Type>)] = &[
     ("aot_x_d2h", &[F64], Some(I32)),
 ];
 
+/// runtime functions only Go programs' units call (declared only for them, so other objects stay as they were)
+const GO_RT: &[(&str, &[Type], Option<Type>)] = &[("aot_go_after", &[I64, I64, I64], Some(I32)), ("aot_bad_resume", &[I64], None)];
+
 fn rt_index(name: &str) -> usize {
-    RT.iter().position(|r| r.0 == name).unwrap()
+    RT.iter().position(|r| r.0 == name).unwrap_or_else(|| RT.len() + GO_RT.iter().position(|r| r.0 == name).unwrap())
+}
+
+fn rt_entry(k: usize) -> (&'static str, &'static [Type], Option<Type>) {
+    if k < RT.len() {
+        RT[k]
+    } else {
+        GO_RT[k - RT.len()]
+    }
 }
 
 /// What the threads that build functions need to name other symbols.
@@ -148,6 +159,7 @@ pub fn build(m: &Macho, p: &Program, jobs: usize, proto: &Lifter, typed: &(dyn F
         .map_err(|e| e.to_string())?;
     let rt: Vec<FuncId> = RT
         .iter()
+        .chain(GO_RT.iter().filter(|_| p.go))
         .map(|(n, ps, r)| module.declare_function(n, Linkage::Import, &sysv_sig(ps, *r)))
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
@@ -518,7 +530,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     }
     fn rt(&mut self, name: &str, args: &[Value]) -> Option<Value> {
         let k = rt_index(name);
-        let (_, ps, r) = RT[k];
+        let (_, ps, r) = rt_entry(k);
         let f = self.fref(2, k as u32, sysv_sig(ps, r));
         let call = self.b.ins().call(f, args);
         self.b.inst_results(call).first().copied()
@@ -835,6 +847,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.lazy = None;
     }
     fn eh_check(&mut self, pc: u64) {
+        if self.lf.p.go {
+            return self.go_check(pc);
+        }
         let s = self.lf.p.eh.site(pc);
         let key = s.key.wrapping_sub(self.lf.m.base);
         let exc = self.cld(I64, -8);
@@ -893,6 +908,54 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.terminated = false;
         self.lazy = None;
     }
+    /// Go programs (Lifter::go_check): after every call, an exception, a pending jump or a return to another pc than
+    /// this return site goes to aot_go_after: 1 lands on the pad, 2 goes on here, 0 returns.
+    fn go_check(&mut self, pc: u64) {
+        let s = self.lf.p.eh.site(pc);
+        let key = pc.wrapping_sub(self.lf.m.base);
+        let pad = s.pad.filter(|lp| self.lf.p.unit_of.get(lp) == Some(&self.u.id));
+        let exc = self.cld(I64, -8);
+        let lr = self.b.ins().load(I64, trusted(), self.c, 30 * 8);
+        let ret = self.img(pc + 4);
+        let off = self.b.ins().icmp(IntCC::NotEqual, lr, ret);
+        let has = self.b.ins().icmp_imm(IntCC::NotEqual, exc, 0);
+        let any = self.b.ins().bor(off, has);
+        let next = self.b.create_block();
+        let keep = (self.cache, self.vcache, self.fdirty);
+        let cold = self.b.create_block();
+        self.b.ins().brif(any, cold, &[], next, &[]);
+        self.b.set_cold_block(cold);
+        self.b.switch_to_block(cold);
+        let k = self.iconst(I64, (key | pad.is_none() as u64) as i64);
+        let c = self.c;
+        let r = self.rt("aot_go_after", &[c, k, ret]).unwrap();
+        let back = self.b.create_block();
+        let go_on = self.b.create_block();
+        if let Some(lp) = pad {
+            let land = self.b.create_block();
+            let not_land = self.b.create_block();
+            let one = self.b.ins().icmp_imm(IntCC::Equal, r, 1);
+            self.b.ins().brif(one, land, &[], not_land, &[]);
+            self.b.switch_to_block(land);
+            self.reload();
+            let blk = self.label(lp);
+            self.b.ins().jump(blk, &[]);
+            self.b.switch_to_block(not_land);
+        }
+        self.b.ins().brif(r, go_on, &[], back, &[]);
+        self.b.switch_to_block(back);
+        self.ret();
+        self.b.switch_to_block(go_on);
+        // the jump's target is this return site: the registers are the ones the code that jumped set
+        self.reload();
+        self.fload();
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(next);
+        (self.cache, self.vcache, self.fdirty) = keep;
+        self.terminated = false;
+        self.lazy = None;
+    }
+
     /// call unit / bridge / runtime with everything synced, reload afterwards
     fn call_unit(&mut self, t: u64, pc: u64) {
         if let Some(&(uu, e)) = self.lf.p.entry_of.get(&t) {
@@ -2210,6 +2273,29 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 }
             }
         }
+        // Go: entry AOT_RESUME continues at the return site in CJMP(c) (the runtime's dispatch of a branch to it)
+        if let Some(rs) = self.lf.p.resume.get(u.id).filter(|r| !r.is_empty()).cloned() {
+            let resume = self.b.create_block();
+            let normal = self.b.create_block();
+            let is = self.b.ins().icmp_imm(IntCC::Equal, e, 0xffff_ffffu32 as i64);
+            self.b.ins().brif(is, resume, &[], normal, &[]);
+            self.b.switch_to_block(resume);
+            let t = self.b.ins().load(I64, trusted(), self.c, -16);
+            let base = self.img(self.lf.m.base);
+            let off = self.b.ins().isub(t, base);
+            let bad = self.b.create_block();
+            let mut sw = Switch::new();
+            for &a in &rs {
+                let blk = self.label(a);
+                sw.set_entry((a - self.lf.m.base) as u128, blk);
+            }
+            sw.emit(&mut self.b, off, bad);
+            self.b.switch_to_block(bad);
+            let c = self.c;
+            self.rt("aot_bad_resume", &[c]);
+            self.ret();
+            self.b.switch_to_block(normal);
+        }
         if u.entries.len() > 1 {
             let mut sw = Switch::new();
             for (k, &s) in u.entries.iter().enumerate() {
@@ -2828,6 +2914,17 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 self.reload();
                 self.fload();
                 self.eh_check(pc);
+            }
+            // Go programs: `ret xN` with N != 30 jumps to xN and leaves x30 alone. Go makes tail calls with it (method
+            // wrappers for an embedded interface: `ldp x1, x0, [x0]; ldr x1, [x1, #m]; ret x1`); to a return site it is
+            // a pending jump that the caller's frame takes. Elsewhere it stays a return: hand-written asm (dav1d) keeps
+            // its own return address in x15 and returns with `ret x15`.
+            Ret { rn } if rn != 30 && self.lf.p.go => {
+                let x = self.x(rn);
+                self.sync();
+                self.fsave();
+                self.tail_rt("aot_icall", &[self.c, x]);
+                self.dead();
             }
             Ret { .. } => {
                 self.exit_ret();
@@ -3619,7 +3716,7 @@ pub fn bridges(
         if std::env::var_os("M27AOT_CL_BRIDGE_LOG").is_some() {
             eprintln!("m27aot-bridge: B_{i} {name} {}", format!("{kind:?}").split(['(', ' ', '{']).next().unwrap_or(""));
         }
-        if !matches!(kind, Kind::Generic | Kind::Chkstk | Kind::Tlv | Kind::RegArg(_) | Kind::VaList(..) | Kind::VaFmtVia(..)) {
+        if !matches!(kind, Kind::Generic | Kind::Chkstk | Kind::Tlv | Kind::RegArg(_) | Kind::VaList(..) | Kind::VaFmtVia(..) | Kind::SetJmp(_) | Kind::LongJmp(_)) {
             targets.insert((i, x.clone()));
         }
         let mut body: Box<dyn FnMut(&mut Br, &[Value])> = match kind {
@@ -3627,6 +3724,14 @@ pub fn bridges(
                 g.generic.push((i, x.clone()));
                 continue;
             }
+            Kind::SetJmp(how) => {
+                g.setjmp.push((i, how));
+                continue;
+            }
+            Kind::LongJmp(how) => Box::new(move |b, _| {
+                let h = b.k32(how as i64);
+                b.call("aot_longjmp", &[I64, I32], None, &[b.c, h]);
+            }),
             Kind::Fatal => {
                 g.fatal.push((i, x.clone()));
                 let n = gl::fatal_name(i);
@@ -3685,6 +3790,16 @@ pub fn bridges(
                 b.setx(k, va);
                 let t = b.slot(&ts);
                 b.generic(t);
+            }),
+            Kind::PthreadStack(how) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                let h = b.k32(how as i64);
+                b.call("aot_pthread_stack", &[I64, I64, I32], None, &[b.c, t, h]);
+            }),
+            Kind::Jit(how) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                let h = b.k32(how as i64);
+                b.call("aot_jit_call", &[I64, I64, I32], None, &[b.c, t, h]);
             }),
             Kind::VaListFmt(k, flavor) => Box::new(move |b, _| {
                 let t = b.slot(&ts);
@@ -3903,6 +4018,7 @@ mod string_bridge_tests {
             variadic_sel: vec![],
             targets: vec![],
             generic: vec![],
+            setjmp: vec![],
             stret: vec![],
             fatal: vec![],
             csig: vec![],

@@ -449,6 +449,19 @@ static void areg_load(areg *r, const cpu_t *c) {
     r->pc = c->x[30];
 }
 
+int aot_go_after(cpu_t *c, u64 key, u64 ret) {
+    if (CEXC(c) == AOT_JUMP) {
+        if (CJMP(c) != ret) return 0;
+        CEXC(c) = 0;
+        return 2;
+    }
+    if (CEXC(c)) return aot_eh_unwind(c, key);
+    /* the callee returned to another pc than this return site */
+    CJMP(c) = c->x[30];
+    CEXC(c) = AOT_JUMP;
+    return 0;
+}
+
 int aot_eh_unwind(cpu_t *c, u64 key) {
     u64 off = key & ~1ull, start, lsda;
     u32 enc;
