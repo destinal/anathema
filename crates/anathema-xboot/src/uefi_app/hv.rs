@@ -22,6 +22,7 @@ const IOA_OFF: u64 = 0x3000;
 const IOB_OFF: u64 = 0x4000;
 const MSRBM_OFF: u64 = 0x5000;
 const RESULT_OFF: u64 = 0x6000;
+const FREQ_OFF: u64 = 0x7000;
 const CTX_OFF: u64 = 0x8000;
 const CTX_STRIDE: u64 = 0x400;
 /// staging for REQ_MEMWRITE: the data is checked before anything is written
@@ -75,6 +76,20 @@ static GUEST_STARTED: AtomicBool = AtomicBool::new(false);
 static mut LAYOUT: Layout = Layout::new();
 static mut VPID_ALL: bool = false;
 static mut BLOCK: u64 = 0;
+/// Per CPU, at FREQ_OFF + cpu * 128: base and latest (TSC, APERF, MPERF), IA32_PERF_STATUS, IA32_PERF_CTL,
+/// IA32_THERM_STATUS, sample count, flags (1 = APERF/MPERF readable). The host rebases with op 0x8104.
+#[repr(C)]
+struct FreqSlot {
+    base: [u64; 3],
+    last: [u64; 3],
+    perf_status: u64,
+    perf_ctl: u64,
+    therm: u64,
+    samples: u64,
+    flags: u64,
+    rebase: u64,
+}
+static REBASE_GEN: AtomicU32 = AtomicU32::new(0);
 
 /// What every CPU needs to enter VMX the same way, filled in by the boot CPU.
 #[derive(Clone, Copy)]
@@ -317,11 +332,31 @@ global_asm!(
     ".global xhv_isr_30", "xhv_isr_30:", "push 30", "jmp xhv_isr_common",
     ".global xhv_isr_31", "xhv_isr_31:", "push 0", "push 31", "jmp xhv_isr_common",
     "xhv_isr_common:",
-    "mov rdi, rsp",
+    "push rax", "push rcx", "push rdx", "push rsi", "push rdi", "push r8", "push r9", "push r10", "push r11",
+    "lea rdi, [rsp + 72]",
+    "mov rax, rsp",
     "and rsp, -16",
+    "push rax",
+    "sub rsp, 8",
     "call {fault}",
-    "3: hlt",
-    "jmp 3b",
+    "add rsp, 8",
+    "pop rsp",
+    "pop r11", "pop r10", "pop r9", "pop r8", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+    "add rsp, 16",
+    "iretq",
+    // xhv_safe_rdmsr(msr, *out) -> 0 ok, 1 the MSR does not exist (#GP skipped by the fault handler)
+    ".global xhv_safe_rdmsr",
+    "xhv_safe_rdmsr:",
+    "mov ecx, edi",
+    "mov byte ptr [rip + {flt}], 0",
+    ".global xhv_safe_rdmsr_insn",
+    "xhv_safe_rdmsr_insn:",
+    "rdmsr",
+    "shl rdx, 32",
+    "or rax, rdx",
+    "mov [rsi], rax",
+    "movzx eax, byte ptr [rip + {flt}]",
+    "ret",
     ".section .rdata",
     ".balign 8",
     ".global xhv_isr_table",
@@ -329,14 +364,35 @@ global_asm!(
     ".quad xhv_isr_0", ".quad xhv_isr_1", ".quad xhv_isr_2", ".quad xhv_isr_3", ".quad xhv_isr_4", ".quad xhv_isr_5", ".quad xhv_isr_6", ".quad xhv_isr_7", ".quad xhv_isr_8", ".quad xhv_isr_9", ".quad xhv_isr_10", ".quad xhv_isr_11", ".quad xhv_isr_12", ".quad xhv_isr_13", ".quad xhv_isr_14", ".quad xhv_isr_15", ".quad xhv_isr_16", ".quad xhv_isr_17", ".quad xhv_isr_18", ".quad xhv_isr_19", ".quad xhv_isr_20", ".quad xhv_isr_21", ".quad xhv_isr_22", ".quad xhv_isr_23", ".quad xhv_isr_24", ".quad xhv_isr_25", ".quad xhv_isr_26", ".quad xhv_isr_27", ".quad xhv_isr_28", ".quad xhv_isr_29", ".quad xhv_isr_30", ".quad xhv_isr_31",
     ".text",
     fault = sym xhv_host_fault,
+    flt = sym SAFE_FAULT,
 );
 
 extern "sysv64" fn xhv_nmi() {
     NMI_PENDING[cpu_index()].store(true, SeqCst);
 }
 
-extern "sysv64" fn xhv_host_fault(frame: *const u64) -> ! {
-    let f = unsafe { core::slice::from_raw_parts(frame, 7) };
+static SAFE_FAULT: AtomicBool = AtomicBool::new(false);
+
+extern "C" {
+    fn xhv_safe_rdmsr(msr: u32, out: *mut u64) -> u32;
+    static xhv_safe_rdmsr_insn: u8;
+}
+
+/// An MSR that may not exist on this CPU (or under a hypervisor below us): None instead of a host #GP.
+fn rdmsr_safe(msr: u32) -> Option<u64> {
+    let f: extern "sysv64" fn(u32, *mut u64) -> u32 = unsafe { core::mem::transmute(xhv_safe_rdmsr as *const ()) };
+    let mut v = 0u64;
+    (f(msr, &mut v) == 0).then_some(v)
+}
+
+/// Returns when the fault was the probing RDMSR (skipped, flagged); anything else prints and stops for good.
+extern "sysv64" fn xhv_host_fault(frame: *mut u64) {
+    let f = unsafe { core::slice::from_raw_parts_mut(frame, 7) };
+    if f[0] == 13 && f[2] == core::ptr::addr_of!(xhv_safe_rdmsr_insn) as u64 {
+        SAFE_FAULT.store(true, SeqCst);
+        f[2] += 2; // past RDMSR (0f 32)
+        return;
+    }
     say("\nxhv: HOST EXCEPTION in the hypervisor:");
     kv("vector", f[0]);
     kv("error", f[1]);
@@ -590,6 +646,23 @@ fn proxy(op: u64, a: [u64; 6], reason: u32, ctx: u64) -> (i64, u64) {
             // ours: where the stopped guest's context is, and why it stopped
             0x8100 => (0, if a[0] == 0 { ctx } else { BLOCK + CTX_OFF + (a[0] - 1) % MAX_CPUS as u64 * CTX_STRIDE }),
             0x8101 => (0, reason as u64),
+            // the per-CPU frequency slots (FreqSlot); a0 = 1 also starts a new measuring window
+            0x8104 => {
+                if a[0] == 1 {
+                    REBASE_GEN.fetch_add(1, SeqCst);
+                }
+                (0, BLOCK + FREQ_OFF)
+            }
+            // power-management MSRs as (msr, value or u64::MAX when absent) pairs in the result buffer
+            0x8105 => {
+                let list = [0xceu32, 0x1a0, 0x1ad, 0x198, 0x199, 0x19c, 0x1b1, 0x1a2, 0x606, 0x610, 0x611, 0x639, 0x770, 0x771, 0x774, 0xe2, 0x1fc, 0x64e];
+                let mut b = [0u8; 18 * 16];
+                for (i, m) in list.iter().enumerate() {
+                    b[i * 16..i * 16 + 8].copy_from_slice(&(*m as u64).to_le_bytes());
+                    b[i * 16 + 8..i * 16 + 16].copy_from_slice(&rdmsr_safe(*m).unwrap_or(u64::MAX).to_le_bytes());
+                }
+                (0, result(&b))
+            }
             // single-step this CPU (a0 = cpu) at the next P_EXIT
             0x8102 => {
                 STEP[a[0] as usize % MAX_CPUS].store(true, SeqCst);
@@ -911,6 +984,7 @@ fn timer_tick(r: &mut Regs) {
     let cpu = cpu_index();
     let sh = unsafe { SHARED };
     vmwrite(x::PREEMPT_TIMER, if cpu == 0 { sh.timer0 } else { sh.timer_n } as u64);
+    sample_freq(cpu);
     if cpu == 0 {
         let mut woken = false;
         while let Some(b) = uart_get() {
@@ -1004,6 +1078,29 @@ fn debug_exception(r: &mut Regs) -> Result<(), &'static str> {
     }
     vmwrite(x::ENTRY_INSTR_LEN, vmread(x::EXIT_INSTR_LEN));
     Ok(())
+}
+
+/// Clock evidence for the host (the Dell's slowness question): effective frequency from APERF/MPERF, C0 residency
+/// from MPERF/TSC, the P-state asked for and the one in effect.
+fn sample_freq(cpu: usize) {
+    let s = unsafe { &mut *((BLOCK + FREQ_OFF + cpu as u64 * 128) as *mut FreqSlot) };
+    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let (a, m) = match (rdmsr_safe(0xe8), rdmsr_safe(0xe7)) {
+        (Some(a), Some(m)) => (a, m),
+        _ => (0, 0),
+    };
+    s.flags = (a != 0 || m != 0) as u64;
+    let g = REBASE_GEN.load(SeqCst) as u64;
+    if s.rebase != g || s.samples == 0 {
+        s.base = [tsc, a, m];
+        s.rebase = g;
+        s.samples = 0;
+    }
+    s.last = [tsc, a, m];
+    s.perf_status = rdmsr_safe(0x198).unwrap_or(0);
+    s.perf_ctl = rdmsr_safe(0x199).unwrap_or(0);
+    s.therm = rdmsr_safe(0x19c).unwrap_or(0);
+    s.samples += 1;
 }
 
 fn gdt_entry_tss(base: u64, limit: u32) -> (u64, u64) {
