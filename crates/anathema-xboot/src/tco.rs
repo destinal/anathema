@@ -123,54 +123,6 @@ pub fn arm(hw: &mut dyn Hw, secs: u32, log: &mut dyn FnMut(&str)) -> bool {
     hw.io_read16(tco + TCO1_CNT) & TCO_TMR_HLT == 0
 }
 
-/// What the hardware says, read only: whether this is a chipset `arm` supports and the timer's state.
-pub fn probe(hw: &mut dyn Hw) -> alloc::string::String {
-    use alloc::format;
-    let id = hw.cfg_read32(0);
-    let class = hw.cfg_read32(8) >> 16;
-    if id & 0xffff != LPC_VENDOR_INTEL || class != 0x0601 {
-        return format!("not supported: 0:31:0 is {:04x}:{:04x} class {:04x}, not an ICH/PCH lpc bridge", id & 0xffff, id >> 16, class);
-    }
-    let pm = pmbase(hw.cfg_read32(0x40));
-    if pm == 0 || pm == 0xff80 || hw.cfg_read32(0x40) & 1 == 0 || hw.cfg_read32(0x44) & 0x80 == 0 {
-        return format!("not supported: lpc {:04x}:{:04x} has no usable pm i/o range", id & 0xffff, id >> 16);
-    }
-    let Some(rcba) = rcba(hw.cfg_read32(0xf0)).filter(|&b| b != 0 && b != 0xffff_c000) else {
-        return format!("not supported: lpc {:04x}:{:04x} has no rcba (a 100-series or newer pch)", id & 0xffff, id >> 16);
-    };
-    let tco = pm + 0x60;
-    let (cnt, tmr) = (hw.io_read16(tco + TCO1_CNT), hw.io_read16(tco + TCO_TMR));
-    let gcs = hw.mmio_read32(rcba + GCS_OFF);
-    format!(
-        "lpc {:04x}:{:04x}, tco at {:#x}: {}, tco_tmr {} (about {} s to the reset), no_reboot {}, lock {}",
-        id & 0xffff,
-        id >> 16,
-        tco,
-        if cnt & TCO_TMR_HLT == 0 { "TMR_HLT clear (counts once software reloads it)" } else { "halted" },
-        tmr & 0x3ff,
-        total_deciseconds(tmr & 0x3ff) / 10,
-        (gcs & GCS_NO_REBOOT != 0) as u8,
-        (cnt & (1 << 12) != 0) as u8
-    )
-}
-
-/// Stops the timer (TCO_TMR_HLT). False when the chipset is not one `arm` supports or the bit would not set.
-pub fn disarm(hw: &mut dyn Hw, log: &mut dyn FnMut(&str)) -> bool {
-    let id = hw.cfg_read32(0);
-    let pm = pmbase(hw.cfg_read32(0x40));
-    if id & 0xffff != LPC_VENDOR_INTEL || hw.cfg_read32(8) >> 16 != 0x0601 || pm == 0 || pm == 0xff80 {
-        log("watchdog: no supported tco, nothing to stop");
-        return false;
-    }
-    let tco = pm + 0x60;
-    let cnt = hw.io_read16(tco + TCO1_CNT);
-    hw.io_write16(tco + TCO_RLD, 1);
-    hw.io_write16(tco + TCO1_CNT, cnt | TCO_TMR_HLT);
-    let now = hw.io_read16(tco + TCO1_CNT);
-    log(&alloc::format!("watchdog: tco1_cnt {:#x} -> {:#x}, {}", cnt, now, if now & TCO_TMR_HLT != 0 { "stopped" } else { "would NOT stop (TCO_LOCK?)" }));
-    now & TCO_TMR_HLT != 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,4 +158,55 @@ mod tests {
         assert_eq!(rcba(0xfed1_c001), Some(0xfed1_c000));
         assert_eq!(rcba(0xfed1_c000), None);
     }
+}
+
+/// What the hardware says, read only: whether this is a chipset `arm` supports and the timer's state.
+#[cfg(feature = "console")]
+pub fn probe(hw: &mut dyn Hw) -> alloc::string::String {
+    use alloc::format;
+    let id = hw.cfg_read32(0);
+    let class = hw.cfg_read32(8) >> 16;
+    if id & 0xffff != LPC_VENDOR_INTEL || class != 0x0601 {
+        return format!("not supported: 0:31:0 is {:04x}:{:04x} class {:04x}, not an ICH/PCH lpc bridge", id & 0xffff, id >> 16, class);
+    }
+    let pm = pmbase(hw.cfg_read32(0x40));
+    if pm == 0 || pm == 0xff80 || hw.cfg_read32(0x40) & 1 == 0 || hw.cfg_read32(0x44) & 0x80 == 0 {
+        return format!("not supported: lpc {:04x}:{:04x} has no usable pm i/o range", id & 0xffff, id >> 16);
+    }
+    let Some(rcba) = rcba(hw.cfg_read32(0xf0)).filter(|&b| b != 0 && b != 0xffff_c000) else {
+        return format!("not supported: lpc {:04x}:{:04x} has no rcba (a 100-series or newer pch)", id & 0xffff, id >> 16);
+    };
+    let tco = pm + 0x60;
+    let (cnt, tmr) = (hw.io_read16(tco + TCO1_CNT), hw.io_read16(tco + TCO_TMR));
+    let gcs = hw.mmio_read32(rcba + GCS_OFF);
+    format!(
+        "lpc {:04x}:{:04x}, tco at {:#x}: {}, tco_tmr {} (about {} s to the reset), no_reboot {}, lock {}",
+        id & 0xffff,
+        id >> 16,
+        tco,
+        if cnt & TCO_TMR_HLT == 0 { "TMR_HLT clear (counts once software reloads it)" } else { "halted" },
+        tmr & 0x3ff,
+        total_deciseconds(tmr & 0x3ff) / 10,
+        (gcs & GCS_NO_REBOOT != 0) as u8,
+        (cnt & (1 << 12) != 0) as u8
+    )
+}
+
+
+/// Stops the timer (TCO_TMR_HLT). False when the chipset is not one `arm` supports or the bit would not set.
+#[cfg(feature = "console")]
+pub fn disarm(hw: &mut dyn Hw, log: &mut dyn FnMut(&str)) -> bool {
+    let id = hw.cfg_read32(0);
+    let pm = pmbase(hw.cfg_read32(0x40));
+    if id & 0xffff != LPC_VENDOR_INTEL || hw.cfg_read32(8) >> 16 != 0x0601 || pm == 0 || pm == 0xff80 {
+        log("watchdog: no supported tco, nothing to stop");
+        return false;
+    }
+    let tco = pm + 0x60;
+    let cnt = hw.io_read16(tco + TCO1_CNT);
+    hw.io_write16(tco + TCO_RLD, 1);
+    hw.io_write16(tco + TCO1_CNT, cnt | TCO_TMR_HLT);
+    let now = hw.io_read16(tco + TCO1_CNT);
+    log(&alloc::format!("watchdog: tco1_cnt {:#x} -> {:#x}, {}", cnt, now, if now & TCO_TMR_HLT != 0 { "stopped" } else { "would NOT stop (TCO_LOCK?)" }));
+    now & TCO_TMR_HLT != 0
 }

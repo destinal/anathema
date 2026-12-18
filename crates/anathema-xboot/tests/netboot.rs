@@ -1,3 +1,4 @@
+#![cfg(feature = "netboot")]
 use anathema_xboot::netboot::{parse_manifest, parse_pubkey, Entry, Overlay};
 
 fn hex(b: &[u8]) -> String {

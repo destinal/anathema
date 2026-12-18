@@ -12,6 +12,7 @@ pub mod fwcfg;
 pub mod fwvars;
 pub mod hwdump;
 pub mod macho;
+#[cfg(feature = "netboot")]
 pub mod netboot;
 pub mod patches;
 pub mod report;

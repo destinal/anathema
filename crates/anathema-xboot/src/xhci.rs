@@ -108,29 +108,6 @@ pub fn xhci_legacy_cap(xecp: u32, read: &mut dyn FnMut(u32) -> u32) -> Option<u3
     None
 }
 
-/// xHCI extended capability id 10: the Debug Capability (DbC), a USB 3 debug device behind one root port.
-pub const XHCI_CAP_DBC: u32 = 10;
-
-/// Offset of the first extended capability with this id (see `xhci_legacy_cap`).
-pub fn xhci_ext_cap(xecp: u32, id: u32, read: &mut dyn FnMut(u32) -> u32) -> Option<u32> {
-    let mut off = xecp << 2;
-    if off == 0 {
-        return None;
-    }
-    for _ in 0..64 {
-        let h = read(off);
-        if h & 0xff == id {
-            return Some(off);
-        }
-        let next = (h >> 8 & 0xff) << 2;
-        if next == 0 {
-            return None;
-        }
-        off += next;
-    }
-    None
-}
-
 /// Offset of USB Legacy Support (cap id 1) in the EHCI capability list in pci config space, from `eecp` (HCCPARAMS 15:8)
 pub fn ehci_legacy_cap(eecp: u32, read: &mut dyn FnMut(u32) -> u32) -> Option<u32> {
     let mut off = eecp;
@@ -252,3 +229,28 @@ pub unsafe fn usb_handoff(ecam: u64, first: u8, last: u8, stall_us: &dyn Fn(usiz
         }
     }
 }
+
+/// xHCI extended capability id 10: the Debug Capability (DbC), a USB 3 debug device behind one root port.
+pub const XHCI_CAP_DBC: u32 = 10;
+
+/// Offset of the first extended capability with this id (see `xhci_legacy_cap`).
+#[cfg(feature = "console")]
+pub fn xhci_ext_cap(xecp: u32, id: u32, read: &mut dyn FnMut(u32) -> u32) -> Option<u32> {
+    let mut off = xecp << 2;
+    if off == 0 {
+        return None;
+    }
+    for _ in 0..64 {
+        let h = read(off);
+        if h & 0xff == id {
+            return Some(off);
+        }
+        let next = (h >> 8 & 0xff) << 2;
+        if next == 0 {
+            return None;
+        }
+        off += next;
+    }
+    None
+}
+

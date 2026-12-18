@@ -70,6 +70,7 @@ fn usb_handoff_helpers() {
     assert_eq!(ehci_legacy_cap(0, &mut |o| cfg(o)), None);
 }
 
+#[cfg(feature = "console")]
 #[test]
 fn xhci_debug_capability_lookup() {
     use anathema_xboot::xhci::{xhci_ext_cap, XHCI_CAP_DBC};
