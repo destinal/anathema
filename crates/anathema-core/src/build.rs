@@ -278,6 +278,7 @@ pub fn run(a: &Args) -> Result<()> {
             systemos: None,
             plan: false,
             filter: Vec::new(),
+            skip: root::ROSETTA_UNUSED.iter().map(|p| ("cryptex-rosetta".to_string(), p.to_string())).collect(),
             store: ctx.store,
             full_images: false,
         };
