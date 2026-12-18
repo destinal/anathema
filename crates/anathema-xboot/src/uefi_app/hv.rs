@@ -99,7 +99,7 @@ impl core::fmt::Write for TextBuf {
     }
 }
 
-/// The stop, painted at the top of the screen (white on black, 3x): for a photo or a capture-card grab when no
+/// The stop, painted near the top of the screen below the loader's progress bands (white on black, 2-3x): for a photo or a capture-card grab when no
 /// serial link is wired.
 fn fb_dump(why: &str, c: &x::Ctx) {
     use core::fmt::Write;
@@ -114,7 +114,7 @@ fn fb_dump(why: &str, c: &x::Ctx) {
     let _ = write!(t, "idt-vectoring {:#x} interruptibility {:#x}\n", c.idt_vectoring[0], c.interruptibility);
     let _ = write!(t, "held (no reset); m1n1 proxy on the debug link\n");
     let scale = if w >= 1600 { 3 } else { 2 };
-    anathema_xboot::xhv_font::draw(&t.b[..t.n], 16, 16, scale, w, h, &mut |x, y, rgb| unsafe {
+    anathema_xboot::xhv_font::draw(&t.b[..t.n], 16, 64, scale, w, h, &mut |x, y, rgb| unsafe {
         core::ptr::write_volatile((base + (y as u64 * stride as u64 + x as u64) * 4) as *mut u32, rgb);
     });
 }
