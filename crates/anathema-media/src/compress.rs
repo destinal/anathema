@@ -476,6 +476,8 @@ mod tests {
             ("usr/share/icu/icudt78l.dat", &[0; 4]),
             ("a/x.unknownkind", b"text"),
             ("a/noextension", b"text"),
+            // mapped by libc's setlocale; the v6.4 gate's one pageout line outside .gaze (hub #1339)
+            ("usr/share/locale/en_US.UTF-8/LC_COLLATE", b"1.1A\x00"),
             ("a/.plist", b"<?xml"),
             ("a/Main.class", java),
         ] {
