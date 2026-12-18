@@ -234,6 +234,19 @@ pub fn rosetta(a: &Args) -> Result<()> {
     let need_stored: u64 = need.iter().map(stored).sum();
     let all_stored: u64 = (0..chunks.len()).map(|k| stored(&k)).sum();
     let hops = chunks.len() - need.len();
+    if let Some(out) = a.opt("dump") {
+        // unit dump for the coalescing study: kind start end (pkg offsets); N needed, S skippable
+        let mut t = String::new();
+        for (s0, e0) in to_pkg(&l, off, &[(0, hdr.literal.start + 12)])? {
+            t += &format!("N\t{s0}\t{e0}\n");
+        }
+        for (k, c) in chunks.iter().enumerate() {
+            for (s0, e0) in to_pkg(&l, off, &[(c.head, c.head + 16 + c.stored)])? {
+                t += &format!("{}\t{s0}\t{e0}\n", if need.contains(&k) { 'N' } else { 'S' });
+            }
+        }
+        std::fs::write(out, t)?;
+    }
     println!("  needed: {} of {} chunks, {} of {} stored ({:.1}%)", need.len(), chunks.len(), gb(need_stored), gb(all_stored), need_stored as f64 * 100.0 / all_stored as f64);
     if a.opt("simulate-reads").is_some() {
         // the needed chunks read the way ForkData reads them (one read per chunk payload), through this block source
@@ -534,6 +547,29 @@ pub fn system(a: &Args) -> Result<()> {
         }
     }
     println!("  members with nothing needed: {whole_skippable:?}");
+    if let Some(out) = a.opt("dump") {
+        // a deflated member is one unit (no random access inside it); a stored one is its chunks
+        let mut t = String::new();
+        for (mi, (_, name)) in members.iter().enumerate() {
+            let (e, off) = l.member(name)?;
+            let any = need.iter().any(|&k| all_chunks[k].0 == mi);
+            if deflated[mi] {
+                for (s0, e0) in l.pkg_ranges(off, off + e.csize)? {
+                    t += &format!("{}\t{s0}\t{e0}\n", if any { 'N' } else { 'S' });
+                }
+                continue;
+            }
+            for (k, (m, c, base)) in all_chunks.iter().enumerate() {
+                if *m != mi {
+                    continue;
+                }
+                for (s0, e0) in l.pkg_ranges(base + c.head, base + c.head + 16 + c.stored)? {
+                    t += &format!("{}\t{s0}\t{e0}\n", if need.contains(&k) { 'N' } else { 'S' });
+                }
+            }
+        }
+        std::fs::write(out, t)?;
+    }
     report_cover("needed (stored members by chunk, deflated members whole)", &merge(pr, 0));
     let mut whole = Vec::new();
     for (_, name) in &members {
@@ -605,6 +641,32 @@ pub fn kdk(a: &Args) -> Result<()> {
         }
     }
     let need_stored: u64 = need.iter().map(|&k| ch[k].stored + 16).sum();
+    if let Some(out) = a.opt("dump") {
+        let file: Src = Arc::new(FileAt::open(std::path::Path::new(src))?);
+        let mut t = String::new();
+        let mut meta_done = false;
+        for (k, c) in ch.iter().enumerate() {
+            let spy = Arc::new(crate::Spy { inner: file.clone(), log: std::sync::Mutex::new(Vec::new()) });
+            let u = Udif::open(spy.clone())?;
+            let hfs = Hfs::open(Arc::new(u.open_partition(u.find_hfs()?)?))?;
+            let pkgf: Src = Arc::new(hfs.open_file("KernelDebugKit.pkg")?);
+            let x = Xar::open(pkgf.clone())?;
+            let p = x.file("KDK.pkg/Payload")?;
+            if !meta_done {
+                // the walk to the payload: koly, plist, HFS+ catalog, xar TOC
+                for &(o, n) in spy.log.lock().unwrap().iter() {
+                    t += &format!("N\t{o}\t{}\n", o + n);
+                }
+                meta_done = true;
+            }
+            spy.log.lock().unwrap().clear();
+            let _ = pkgf.read_vec(p.offset + c.head, (16 + c.stored) as usize)?;
+            for &(o, n) in spy.log.lock().unwrap().iter() {
+                t += &format!("{}\t{o}\t{}\n", if need.contains(&k) { 'N' } else { 'S' }, o + n);
+            }
+        }
+        std::fs::write(out, t)?;
+    }
     println!("  cpio: {} of file data, the kernel + kexts are {}; chunks needed {} of {} ({} of {} stored)", gb(all_b), gb(want_b), need.len(), ch.len(), gb(need_stored), gb(p.length));
     // read just those chunks through the dmg and count what the dmg level fetches
     let mut cold = Blocks::new(Box::new(Local(FileAt::open(std::path::Path::new(src))?)), Opts { block: a.num("block", 64 << 10), chunks: None, store: None, cache_bytes: 64 << 20, max_request: 32 << 20 }, "kdk2")?;

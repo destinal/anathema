@@ -237,6 +237,11 @@ fn main() -> Result<()> {
             let (pkg, _) = open_pkg(&a)?;
             println!("walk to the asset zip's member list:");
             let l = walk_layers(pkg.clone(), true)?;
+            if let Some(out) = a.opt("dump") {
+                // every read the walk made at the pkg level (the metadata to coalesce)
+                let t: String = l.spy.log.lock().unwrap().iter().map(|(o, n)| format!("N\t{o}\t{}\n", o + n)).collect();
+                std::fs::write(out, t)?;
+            }
             println!("asset zip {}: {} members, at pkg offset {}", l.zip_name, l.entries.len(), l.pkg_offset(0)?);
             let extents = plan::merge(l.pkg_ranges(0, l.zip_file.len())?, 0);
             println!("asset zip in the pkg: {} range(s) {:?}", extents.len(), extents);
