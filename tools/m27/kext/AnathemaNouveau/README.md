@@ -5,9 +5,11 @@ First card: GTX 970 (Maxwell, GM204). Separate from NVClean, which runs NVIDIA's
 later. The end goal is a Metal-capable driver: AnathemaMetal on Mesa's NVK, through our own user client (shared with
 NVClean) and a Darwin backend for NVK. Only nvkm, nouveau's hardware layer, is ported; nothing of Linux's DRM layer.
 
-**Status: started. Nothing has run on a card; no card is fitted anywhere yet.** See [docs/DESIGN.md](docs/DESIGN.md)
-for the design and [docs/TESTPLAN.md](docs/TESTPLAN.md) for how it will be tested (VFIO passthrough first, then the
-Dell lab).
+**Status (18 Dec 2026): nothing has run on a card; no card is fitted anywhere yet.** On the host, nvkm's device init
+for GM204 and our display client run against a fake register file and a synthetic VBIOS (45 tests). In QEMU, a
+collection with the kext boots exactly as without it (TESTPLAN Q1). See [docs/DESIGN.md](docs/DESIGN.md) and
+[docs/TESTPLAN.md](docs/TESTPLAN.md) (VFIO passthrough of a GTX 970 first, then the Dell lab). Boot args: `anv=1`
+turns the driver on; `anv_stop=probe|create|init|disp|edid`, `anv_timeout=S`, `anv_cfg=`, `anv_dbg=`.
 
 ## Layout
 

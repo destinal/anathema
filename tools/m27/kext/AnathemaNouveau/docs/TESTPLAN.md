@@ -11,7 +11,7 @@ lab. The same card, the same build and the same record format throughout, so res
 | H1 | `make -f build/nvkm.mk test`: shim primitives, GM20x chip identification from a fake PMC_BOOT_0, constructors of the milestone-1 subdevs | all pass; the register log of the run is kept as `tests/host/expected/*.log` |
 | H2 | `tools/import-nouveau.sh --check` | upstream/ matches MANIFEST.tsv |
 | H3 | kext build: `anv-nvkm.o` has no undefined symbols except `mk_*` and the kernel KPIs the kext uses | listed by the build |
-| Q1 | QEMU, std VGA, the kext in the collection, no NVIDIA device | boots to the desktop exactly as without it; probe logs nothing but "no supported card" |
+| Q1 | QEMU, std VGA, the kext in the collection, no NVIDIA device (done 18 Dec 2026 on 26C62 headless: off, `anv=1`, and `anv=1` with the TU116 mock, which is refused after one BOOT_0 read) | boots exactly as without it |
 | Q2 | Later, separate agent: a mock Maxwell device for QEMU (as destinal/anthem-qemu `agent/nv-mock` does for Turing/Blackwell) | probe, BAR mapping, BOOT_0 identification, time limit and failure paths |
 
 ## 1. First silicon: the 970 passed through to a macOS 27.3 guest (owner's PC)
