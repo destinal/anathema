@@ -42,7 +42,7 @@ TARGET_XML = """<?xml version="1.0"?>
 "".join(f'<reg name="{n}" bitsize="32" type="int" group="float"/>\n' for n in ("fctrl", "fstat", "ftag", "fiseg", "fioff", "foseg", "fooff", "fop")) + \
 """</feature>
 <feature name="org.gnu.gdb.i386.sse">
-""" + "".join(f'<reg name="xmm{i}" bitsize="128" type="vec128"/>\n' for i in range(16)) + \
+""" + "".join(f'<reg name="xmm{i}" bitsize="128" type="uint128"/>\n' for i in range(16)) + \
 """<reg name="mxcsr" bitsize="32" type="int" group="vector"/>
 </feature>
 </target>
@@ -56,6 +56,7 @@ class Target:
         self.hw = {}  # slot -> (addr, kind, len)
         self.stop_cpu = 0
         self.reason = None
+        self.running = False
 
     def ctx_pa(self, cpu):
         return self.p.request(self.p.P_X_HV_CTX, cpu + 1)
@@ -108,6 +109,7 @@ class Target:
         if step_cpu is not None:
             self.p.request(0x8102, step_cpu)
         self.p.exit(0)
+        self.running = True
 
     def wait_stop(self, interrupted):
         """Waits for the next REQ_BOOT START_HV; `interrupted()` true sends the wake sequence (Ctrl-C)."""
@@ -130,6 +132,7 @@ class Target:
                         del buf[:i + 36]
                         if reason == xboot_proxy.START.HV:
                             self.reason = code
+                            self.running = False
                             return code
                         i = buf.find(b"\xff\x55\xaa\x04")
                     else:
@@ -162,12 +165,8 @@ class Server:
     def send(self, conn, data):
         if isinstance(data, str):
             data = data.encode()
-        pkt = b"$" + data + b"#" + b"%02x" % checksum(data)
-        while True:
-            conn.sendall(pkt)
-            ack = conn.recv(1)
-            if ack != b"-":
-                return
+        # gdb's +/- acknowledgements are read (and dropped) by the reader thread
+        conn.sendall(b"$" + data + b"#" + b"%02x" % checksum(data))
 
     def stop_reply(self):
         c = self.t.which_stopped()
@@ -275,6 +274,8 @@ class Server:
             for ch in b:
                 if ch == 3:
                     self.interrupt.set()
+                elif ch in b"+-" and not buf:
+                    continue
                 else:
                     buf += bytes([ch])
             while True:
@@ -293,6 +294,9 @@ class Server:
         print(f"xhv_gdb: listening on 127.0.0.1:{self.port}", flush=True)
         while True:
             conn, _ = srv.accept()
+            if self.t.running:
+                # a new gdb session on a running guest: stop it first
+                self.t.wait_stop(lambda: True)
             q = []
             threading.Thread(target=self.reader, args=(conn, q), daemon=True).start()
             while True:

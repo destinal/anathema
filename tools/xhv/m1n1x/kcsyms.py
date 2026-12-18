@@ -63,11 +63,36 @@ def sections(d, off):
     return out
 
 
+def thin_x86(path, cache):
+    """gdb (BFD) reads thin Mach-O only and does not know the kext-bundle file type: the x86_64 slice, with the
+    header's file type set to MH_BUNDLE (8) instead of MH_KEXT_BUNDLE (11), cached. Symbols and sections unchanged."""
+    full = open(path, "rb").read()
+    if struct.unpack_from(">I", full, 0)[0] == 0xCAFEBABE:
+        n = struct.unpack_from(">I", full, 4)[0]
+        for i in range(n):
+            cpu, _sub, off, size, _al = struct.unpack_from(">IIIII", full, 8 + i * 20)
+            if cpu == 0x01000007:
+                full = full[off:off + size]
+                break
+        else:
+            return None
+    if struct.unpack_from("<I", full, 0)[0] != 0xFEEDFACF:
+        return None
+    if struct.unpack_from("<I", full, 12)[0] == 11:
+        full = full[:12] + struct.pack("<I", 8) + full[16:]
+    os.makedirs(cache, exist_ok=True)
+    out = os.path.join(cache, os.path.basename(path) + ".x86_64")
+    if not os.path.exists(out):
+        open(out, "wb").write(full)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("kc")
     ap.add_argument("--kdk", required=True, help="KDK System/Library/Extensions")
     ap.add_argument("--own", action="append", default=[], help="directories with our own kext builds")
+    ap.add_argument("--cache", default=os.path.expanduser("~/.cache/xhv-kcsyms"), help="thin x86_64 copies of KDK kexts")
     a = ap.parse_args()
     d = open(a.kc, "rb").read()
     base, hdr = kc_base(d)
@@ -85,6 +110,8 @@ def main():
         if "/PlugIns/" in bundle:
             cands.append(os.path.join(a.kdk, bundle.split("/Extensions/", 1)[-1], rel))
         path = next((c for c in cands if os.path.exists(c)), None)
+        if path:
+            path = thin_x86(path, a.cache)
         off = load - base + hdr
         secs = sections(d, off) if 0 <= off < len(d) else []
         if not path or not secs:
