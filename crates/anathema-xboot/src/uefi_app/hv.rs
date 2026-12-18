@@ -1903,6 +1903,12 @@ pub unsafe fn launch(
     lay.add_efi_map(mmap, desc_size);
     lay.set(p.block, p.block + BLOCK_PAGES as u64 * 4096, Mem::Absent);
     lay.set(img0 & !0xfff, (img1 + 0xfff) & !0xfff, Mem::Absent);
+    // the framebuffer: write-back in the EPT so the guest's own PAT choice (write-combining) decides; UC here would
+    // force every pixel the software compositor writes to be uncached
+    if let Some((fb, stride, _w, h)) = video {
+        let end = (fb + stride as u64 * h as u64 * 4 + 0xfff) & !0xfff;
+        lay.set(fb & !0xfff, end, Mem::Wb);
+    }
     if lay.overflow {
         return "xhv: memory map too fragmented for the layout";
     }
