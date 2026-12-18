@@ -5,7 +5,7 @@ use crate::kdk::{hfs::Hfs, udif::Udif, xar::Xar};
 use crate::readat::{FileAt, ReadAt};
 use crate::tahoe::OwnedSection;
 use crate::{aea, apfs, hash, http, manifest, plist, zip};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use sha2::Digest;
 use std::collections::HashMap;
 use std::io::Write;
@@ -110,7 +110,7 @@ pub struct AssetLayout {
     udif: Udif,
     part: usize,
     pub zip_name: String,
-    zip: crate::kdk::hfs::HfsFile,
+    zip: Arc<crate::kdk::hfs::HfsFile>,
     pub entries: Vec<zip::Entry>,
 }
 
@@ -123,7 +123,7 @@ impl AssetLayout {
         let hfs = Hfs::open(Arc::new(udif.open_partition(part)?)).context("reading the HFS+ volume")?;
         let (zip_name, zip) = asset_zip(&hfs)?;
         let entries = zip::Zip::open(&zip).with_context(|| format!("reading {zip_name}"))?.entries;
-        Ok(AssetLayout { dmg_off, udif, part, zip_name, zip, entries })
+        Ok(AssetLayout { dmg_off, udif, part, zip_name, zip: Arc::new(zip), entries })
     }
 
     /// Where bytes `[s, e)` of the asset zip are in the source (SharedSupport.dmg stores the volume raw).
@@ -146,20 +146,24 @@ impl AssetLayout {
 
     /// Source ranges of a member: its local header and its data.
     pub fn member_ranges(&self, e: &zip::Entry) -> Result<Vec<(u64, u64)>> {
-        let z = zip::Zip { src: &self.zip, entries: Vec::new() };
-        let data = z.data_offset(e)?;
+        let data = self.data_offset(e)?;
         self.source_ranges(e.header, data + e.csize)
+    }
+
+    pub fn data_offset(&self, e: &zip::Entry) -> Result<u64> {
+        zip::Zip { src: &*self.zip, entries: Vec::new() }.data_offset(e)
+    }
+
+    /// A stored member's data as a file of its own.
+    pub fn member_file(&self, e: &zip::Entry) -> Result<Src> {
+        ensure!(e.method == 0, "{} is compressed in the zip (method {})", e.name, e.method);
+        Ok(Arc::new(OwnedSection { inner: self.zip.clone(), start: self.data_offset(e)?, size: e.csize }))
     }
 
     /// Source ranges of `[s, e)` of a member's stored data.
     pub fn member_data_ranges(&self, e: &zip::Entry, s: u64, end: u64) -> Result<Vec<(u64, u64)>> {
-        let z = zip::Zip { src: &self.zip, entries: Vec::new() };
-        let data = z.data_offset(e)?;
+        let data = self.data_offset(e)?;
         self.source_ranges(data + s, data + end)
-    }
-
-    pub fn zip_file(&self) -> &crate::kdk::hfs::HfsFile {
-        &self.zip
     }
 }
 
@@ -208,10 +212,99 @@ pub fn installer_plan(src: Src, parts: &[String]) -> Result<Vec<(u64, u64)>> {
     for (part, member) in INSTALLER_CRYPTEX {
         if parts.iter().any(|p| p == part) {
             let e = l.entry(member).ok_or_else(|| anyhow!("{member}: not in {}", l.zip_name))?;
-            out.extend(l.member_ranges(e)?);
+            match crate::chunkindex::find("ridiff", member, e.csize).filter(|_| e.method == 0) {
+                // the patch's header, metadata and controls, then only the chunks the build reads
+                Some(ix) => {
+                    let first = ix.chunks.first().map_or(e.csize, |c| c.head);
+                    let mut v = l.source_ranges(e.header, l.data_offset(e)? + first)?;
+                    for (a, b) in ix.needed() {
+                        v.extend(l.member_data_ranges(e, a, b)?);
+                    }
+                    out.extend(v);
+                }
+                None => out.extend(l.member_ranges(e)?),
+            }
         }
     }
     Ok(merge_ranges(out))
+}
+
+/// Records which fork each compressed file of a cryptex uses, without decoding anything.
+struct ForkRecorder {
+    fd: crate::ridiff::ForkData,
+    hits: std::cell::RefCell<Vec<u64>>,
+}
+
+impl apfs::ExternalForks for ForkRecorder {
+    fn fork_at(&self, at: u64) -> Option<(u64, u64, &[(u64, u64)])> {
+        self.fd.fork_at(at).map(|f| (f.size, f.csize, &f.extents[..]))
+    }
+    fn overlaps(&self, at: u64, len: u64) -> bool {
+        self.fd.overlaps(at, len)
+    }
+    fn write_fork(&self, at: u64, _out: &mut dyn Write) -> Result<u64> {
+        self.hits.borrow_mut().push(at);
+        Ok(self.fd.fork_at(at).map(|f| f.size).unwrap_or(0))
+    }
+}
+
+/// The chunk index of a cryptex patch in an installer (`src`: InstallAssistant.pkg or SharedSupport.dmg): every
+/// literal chunk with its SHA-256, and which the build needs (the APFS metadata and plain files, and the forks of
+/// every file not under `skip`). `work` holds the patch's skeleton image while the file tree is read.
+pub fn make_patch_index(src: &str, member: &str, build: &str, skip: &[String], work: &Path) -> Result<crate::chunkindex::Index> {
+    let l = AssetLayout::open(open_any(src)?)?;
+    let e = l.entry(member).ok_or_else(|| anyhow!("{member}: not in {}", l.zip_name))?.clone();
+    let patch = l.member_file(&e)?;
+    eprintln!("{member}: hashing every chunk");
+    let known = crate::ridiff::walk_chunks(&*patch)?;
+    let layout = crate::ridiff::read_layout(&*patch)?;
+    std::fs::create_dir_all(work)?;
+    let skel = work.join("index.skeleton");
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&skel)?;
+    crate::ridiff::apply_skeleton_with(&*patch, Some(&known), &mut f, &mut |_, _| {}, 0)?;
+    drop(f);
+    let fd = crate::ridiff::ForkData::open_with(Box::new(OwnedSection { inner: patch.clone(), start: 0, size: patch.len() }), Some(&known), 2)?;
+    let lit: HashMap<u64, (u64, u64)> = fd.forks().iter().map(|f| (f.extents[0].0, (f.literal, f.size))).collect();
+    let rec = std::rc::Rc::new(ForkRecorder { fd, hits: Default::default() });
+    let mut c = apfs::Container::open(Box::new(FileAt::open(&skel)?))?;
+    c.set_external_forks(Box::new(rec.clone()));
+    let vols = c.volumes()?;
+    let idx = vols.iter().find(|v| v.role == 1).or(vols.first()).context("container has no volumes")?.index;
+    let live = c.open_volume(idx)?;
+    let vol = live.latest_snapshot()?.unwrap_or(live);
+    // literal ranges the build reads: the plain region (metadata, uncompressed files) and kept files' forks
+    let mut want = vec![(layout.fork_bytes(), layout.literal_len())];
+    let mut stack = vec![(2u64, String::new())];
+    while let Some((id, dir)) = stack.pop() {
+        for d in vol.list_dir(id)? {
+            let p = if dir.is_empty() { d.name.clone() } else { format!("{dir}/{}", d.name) };
+            let i = vol.inode(d.id)?;
+            if i.is_dir() {
+                stack.push((d.id, p));
+            } else if i.is_file() && i.compressed() && !skip.iter().any(|s| p.starts_with(s.as_str())) {
+                rec.hits.borrow_mut().clear();
+                vol.write_file(&i, &mut std::io::sink(), &mut |_| {})?;
+                for at in rec.hits.borrow().iter() {
+                    let (a, n) = lit[at];
+                    want.push((a, a + n));
+                }
+            }
+        }
+    }
+    drop(vol);
+    drop(c);
+    let _ = std::fs::remove_file(&skel);
+    want.sort_unstable();
+    let mut chunks = Vec::with_capacity(known.len());
+    let mut at = 0u64;
+    for k in &known {
+        let (a, b) = (at, at + k.len);
+        let i = want.partition_point(|w| w.1 <= a);
+        let need = want[i..].iter().take_while(|w| w.0 < b).any(|w| w.1 > a);
+        chunks.push(crate::chunkindex::Chunk { head: k.head, stored: k.stored, len: k.len, need, sha256: k.sha256, resync: None, ranges: Vec::new() });
+        at = b;
+    }
+    Ok(crate::chunkindex::Index { kind: "ridiff".into(), build: build.into(), member: member.into(), size: e.csize, skip: skip.to_vec(), meta: Vec::new(), payload: None, chunks })
 }
 
 /// Hex of the first `len` bytes of each named member of the asset zip (stored members only).
@@ -1145,7 +1238,7 @@ fn full_image(patch: &OwnedSection, img: &Path, part: &str, member: &str, csize:
 /// `<work>/<part>.skeleton`: the cryptex image without its compressed forks, only usable together
 /// with the patch's [`crate::ridiff::ForkData`]. Its marker holds the patch digest, so a skeleton
 /// of another patch is never reused.
-fn skeleton_image(patch: &OwnedSection, fd: &crate::ridiff::ForkData, work: &Path, part: &str, member: &str, csize: u64) -> Result<PathBuf> {
+fn skeleton_image(patch: &OwnedSection, fd: &crate::ridiff::ForkData, known: Option<&[crate::ridiff::KnownChunk]>, work: &Path, part: &str, member: &str, csize: u64) -> Result<PathBuf> {
     let skel = work.join(format!("{part}.skeleton"));
     let marker = done_marker(&skel);
     let id = hash::hex(&fd.digest);
@@ -1156,7 +1249,7 @@ fn skeleton_image(patch: &OwnedSection, fd: &crate::ridiff::ForkData, work: &Pat
     let _ = std::fs::remove_file(&marker);
     eprintln!("{part}: applying {member} ({:.2} GB) without its compressed forks (their files come straight from the patch)", csize as f64 / 1e9);
     let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&skel).with_context(|| format!("creating {}", skel.display()))?;
-    crate::ridiff::apply_skeleton(patch, &mut f, &mut ridiff_progress(part), 0).with_context(|| format!("applying {member}"))?;
+    crate::ridiff::apply_skeleton_with(patch, known, &mut f, &mut ridiff_progress(part), 0).with_context(|| format!("applying {member}"))?;
     eprintln!();
     std::fs::write(&marker, &id)?;
     Ok(skel)
@@ -1211,13 +1304,15 @@ fn installer(src: &str, out: &Path, work: &Path, opts: &ExtractOpts, parts: &[St
         let img = work.join(format!("{part}.img"));
         let t = std::time::Instant::now();
         let mut forks: Option<std::rc::Rc<crate::ridiff::ForkData>> = None;
+        // a pinned chunk index: no walk over the chunk headers, and every chunk checked against it
+        let known = crate::chunkindex::find("ridiff", member, e.csize).filter(|_| e.method == 0).map(|ix| ix.known());
         // A complete image from an earlier run is as good as the skeleton and the patch.
         let c = if opts.full_images || done_marker(&img).exists() && img.exists() {
             full_image(&patch, &img, part, member, patch.size)?;
             open_container(file_source(&img)?)?
         } else {
-            let fd = std::rc::Rc::new(crate::ridiff::ForkData::open(Box::new(OwnedSection { inner: patch.inner.clone(), start: patch.start, size: patch.size }), 0).with_context(|| format!("reading {member}"))?);
-            let skel = skeleton_image(&patch, &fd, work, part, member, patch.size)?;
+            let fd = std::rc::Rc::new(crate::ridiff::ForkData::open_with(Box::new(OwnedSection { inner: patch.inner.clone(), start: patch.start, size: patch.size }), known.as_deref(), 0).with_context(|| format!("reading {member}"))?);
+            let skel = skeleton_image(&patch, &fd, known.as_deref(), work, part, member, patch.size)?;
             let mut c = open_container(file_source(&skel)?)?;
             c.set_external_forks(Box::new(fd.clone()));
             forks = Some(fd);
