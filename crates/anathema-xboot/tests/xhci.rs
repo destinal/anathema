@@ -69,3 +69,18 @@ fn usb_handoff_helpers() {
     assert_eq!(ehci_legacy_cap(0x68, &mut |o| cfg(o)), Some(0x68));
     assert_eq!(ehci_legacy_cap(0, &mut |o| cfg(o)), None);
 }
+
+#[test]
+fn xhci_debug_capability_lookup() {
+    use anathema_xboot::xhci::{xhci_ext_cap, XHCI_CAP_DBC};
+    // legacy support (1) -> supported protocol (2) -> debug capability (10), as on Intel PCH controllers
+    let mem = |o: u32| match o {
+        0x500 => 0x0000_0401,
+        0x510 => 0x0000_0802,
+        0x530 => 0x0000_000a,
+        _ => 0,
+    };
+    assert_eq!(xhci_ext_cap(0x140, XHCI_CAP_DBC, &mut |o| mem(o)), Some(0x530));
+    assert_eq!(xhci_ext_cap(0x140, 1, &mut |o| mem(o)), Some(0x500));
+    assert_eq!(xhci_ext_cap(0x140, 0xc0, &mut |o| mem(o)), None);
+}
