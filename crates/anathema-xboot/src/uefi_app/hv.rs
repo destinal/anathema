@@ -89,8 +89,18 @@ struct Shared {
     exitc: u32,
     entryc: u32,
     vpid: bool,
+    /// VMX-preemption timer reloads (0: no timer): the boot CPU polls the debug link every ~1 ms, the others look
+    /// for a stop request every ~10 ms
+    timer0: u32,
+    timer_n: u32,
 }
-static mut SHARED: Shared = Shared { host_cr3: 0, cr0: 0, cr4: 0, ept_pml4: 0, pin: 0, proc1: 0, proc2: 0, exitc: 0, entryc: 0, vpid: false };
+static mut SHARED: Shared =
+    Shared { host_cr3: 0, cr0: 0, cr4: 0, ept_pml4: 0, pin: 0, proc1: 0, proc2: 0, exitc: 0, entryc: 0, vpid: false, timer0: 0, timer_n: 0 };
+/// The host asked to stop the running guest (the wake sequence arrived on the boot CPU's link).
+static BREAK_REQ: AtomicBool = AtomicBool::new(false);
+static PARKED: AtomicU32 = AtomicU32::new(0);
+static RESUME_GEN: AtomicU32 = AtomicU32::new(0);
+static mut BREAK_WAKE: anathema_xboot::console::wake::Matcher = anathema_xboot::console::wake::Matcher::new();
 
 /// This CPU's number (0 = boot CPU): from the task register, each CPU has its own TSS selector.
 fn cpu_index() -> usize {
@@ -577,8 +587,17 @@ fn proxy(op: u64, a: [u64; 6], reason: u32, ctx: u64) -> (i64, u64) {
     }
 }
 
-/// The stopped guest's proxy: answers the xconsole wake sequence and m1n1 1.9.9 requests on COM1, for ever.
+/// The stopped guest's proxy, for ever (the guest is dead).
 fn serve(reason: u32, ctx: u64) -> ! {
+    serve_loop(reason, ctx, false);
+    loop {
+        unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+    }
+}
+
+/// Answers the xconsole wake sequence and m1n1 1.9.9 requests on COM1. `live`: the guest was stopped by the host
+/// and m1n1's P_EXIT lets it go on (returns then).
+fn serve_loop(reason: u32, ctx: u64, live: bool) {
     use anathema_xboot::console::proto::{self as p, Fed, Framer, Reply};
     use anathema_xboot::console::wake::{Matcher, CODE_WOKEN};
     let hello = |r: u32| {
@@ -598,6 +617,10 @@ fn serve(reason: u32, ctx: u64) -> ! {
         match fr.feed(b) {
             Fed::Packet(req) => match req.kind {
                 p::REQ_NOP => send(&Reply::features(0).encode()),
+                p::REQ_PROXY if live && req.opcode() == anathema_xboot::console::cmd::P_EXIT => {
+                    send(&Reply::proxy(req.opcode(), 0, 0).encode());
+                    return;
+                }
                 p::REQ_PROXY => {
                     let (st, rv) = proxy(req.opcode(), req.args(), reason, ctx);
                     send(&Reply::proxy(req.opcode(), st, rv).encode());
@@ -801,6 +824,10 @@ extern "sysv64" fn xhv_exit(r: &mut Regs) {
             inject_ud();
             Ok(())
         }
+        x::EXIT_PREEMPT_TIMER => {
+            timer_tick(r);
+            Ok(())
+        }
         x::EXIT_TRIPLE_FAULT => Err("triple fault (the machine would have reset here)"),
         x::EXIT_INIT if cpu_index() != 0 => {
             // an application processor restarted by xnu: back to waiting for its SIPI, as the hardware would
@@ -830,6 +857,48 @@ extern "sysv64" fn xhv_exit(r: &mut Regs) {
     if NMI_PENDING[cpu_index()].swap(false, SeqCst) && vmread(x::ENTRY_INTR_INFO) & (1 << 31) == 0 {
         vmwrite(x::ENTRY_INTR_INFO, 1 << 31 | 2 << 8 | 2);
     }
+}
+
+/// Every preemption-timer exit: reload; the boot CPU drains its link looking for the wake sequence; any CPU that
+/// sees a stop request parks until the host lets the guest go on.
+fn timer_tick(r: &mut Regs) {
+    let cpu = cpu_index();
+    let sh = unsafe { SHARED };
+    vmwrite(x::PREEMPT_TIMER, if cpu == 0 { sh.timer0 } else { sh.timer_n } as u64);
+    if cpu == 0 {
+        while let Some(b) = uart_get() {
+            if unsafe { (*core::ptr::addr_of_mut!(BREAK_WAKE)).feed(b) } {
+                BREAK_REQ.store(true, SeqCst);
+            }
+        }
+    }
+    // read the generation first: a resume between the two loads then never strands this CPU
+    let generation = RESUME_GEN.load(SeqCst);
+    if !BREAK_REQ.load(SeqCst) {
+        return;
+    }
+    let ctx = fill_ctx("stopped by the host", Some(r));
+    PARKED.fetch_add(1, SeqCst);
+    if cpu != 0 {
+        while RESUME_GEN.load(SeqCst) == generation {
+            core::hint::spin_loop();
+        }
+        return;
+    }
+    // give the other CPUs one of their timer periods to park
+    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+    while unsafe { core::arch::x86_64::_rdtsc() } - t0 < ((sh.timer_n as u64) << (rdmsr(x::MSR_VMX_MISC) & 0x1f)) * 2 {
+        core::hint::spin_loop();
+    }
+    say("\nxhv: guest stopped by the host;");
+    kv("cpus-parked", PARKED.load(SeqCst) as u64);
+    kv("rip", vmread(x::GUEST_RIP));
+    say("; m1n1 P_EXIT lets it go on\n");
+    serve_loop(x::EXIT_PREEMPT_TIMER, ctx, true);
+    BREAK_REQ.store(false, SeqCst);
+    PARKED.store(0, SeqCst);
+    RESUME_GEN.fetch_add(1, SeqCst);
+    say("xhv: guest resumed\n");
 }
 
 fn gdt_entry_tss(base: u64, limit: u32) -> (u64, u64) {
@@ -965,6 +1034,9 @@ unsafe fn vmx_enter(idx: usize) -> Result<(), &'static str> {
         vmwrite(x::VPID, 1);
     }
     vmwrite(x::VMCS_LINK_PTR, u64::MAX);
+    if sh.timer0 != 0 {
+        vmwrite(x::PREEMPT_TIMER, if idx == 0 { sh.timer0 } else { sh.timer_n } as u64);
+    }
     vmwrite(x::CR0_MASK, 1 << 5); // NE: VMX needs it set; the guest sees its own value
     vmwrite(x::CR4_MASK, 1 << 13); // VMXE
     vmwrite(x::HOST_CR0, sh.cr0);
@@ -1275,7 +1347,8 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
     if cpuid(1, 0)[2] & (1 << 26) != 0 {
         cr4 |= 1 << 18; // OSXSAVE, so XSETBV exits can be carried out here
     }
-    let (pin, _) = x::adjust(0, rdmsr(x::MSR_VMX_TRUE_PINBASED));
+    // the VMX-preemption timer (pin-based bit 6), saved across exits (exit control bit 22) so it keeps counting
+    let (pin, no_timer) = x::adjust(1 << 6, rdmsr(x::MSR_VMX_TRUE_PINBASED));
     let (proc1, _) = x::adjust(x::PROC_SECONDARY | x::PROC_USE_IO_BITMAPS | x::PROC_USE_MSR_BITMAPS, rdmsr(x::MSR_VMX_TRUE_PROCBASED));
     let ept_cap = rdmsr(x::MSR_VMX_EPT_VPID_CAP);
     let vpid_ok = ept_cap & (1 << 32) != 0 && ept_cap & (1 << 42) != 0;
@@ -1283,12 +1356,19 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
     let want2 = x::PROC2_EPT | x::PROC2_UNRESTRICTED | x::PROC2_RDTSCP | x::PROC2_INVPCID | x::PROC2_XSAVES
         | if vpid_ok { x::PROC2_VPID } else { 0 };
     let (proc2, _) = x::adjust(want2, rdmsr(x::MSR_VMX_PROCBASED2));
-    let (exitc, _) = x::adjust(
-        x::EXIT_HOST_64 | x::EXIT_SAVE_PAT | x::EXIT_LOAD_PAT | x::EXIT_SAVE_EFER | x::EXIT_LOAD_EFER,
+    let (exitc, no_save) = x::adjust(
+        x::EXIT_HOST_64 | x::EXIT_SAVE_PAT | x::EXIT_LOAD_PAT | x::EXIT_SAVE_EFER | x::EXIT_LOAD_EFER | 1 << 22,
         rdmsr(x::MSR_VMX_TRUE_EXIT),
     );
+    let rate = rdmsr(x::MSR_VMX_MISC) & 0x1f;
+    let (timer0, timer_n) = if no_timer == 0 && no_save == 0 {
+        (((p.tsc_hz / 1000) >> rate).clamp(1, u32::MAX as u64) as u32, ((p.tsc_hz / 100) >> rate).clamp(1, u32::MAX as u64) as u32)
+    } else {
+        say("xhv: no VMX-preemption timer: the host cannot stop a running guest\n");
+        (0, 0)
+    };
     let (entryc, _) = x::adjust(x::ENTRY_LOAD_PAT | x::ENTRY_LOAD_EFER, rdmsr(x::MSR_VMX_TRUE_ENTRY));
-    SHARED = Shared { host_cr3: pml4, cr0, cr4, ept_pml4, pin, proc1, proc2, exitc, entryc, vpid: vpid_ok };
+    SHARED = Shared { host_cr3: pml4, cr0, cr4, ept_pml4, pin, proc1, proc2, exitc, entryc, vpid: vpid_ok, timer0, timer_n };
 
     if let Err(e) = vmx_enter(0) {
         return e;

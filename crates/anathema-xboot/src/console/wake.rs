@@ -24,6 +24,10 @@ pub struct Matcher {
 }
 
 impl Matcher {
+    pub const fn new() -> Matcher {
+        Matcher { have: 0 }
+    }
+
     pub fn feed(&mut self, b: u8) -> bool {
         // WAKE has no proper prefix that is also a suffix of a longer prefix except the first byte, so falling back
         // to "matched the first byte or nothing" is exact

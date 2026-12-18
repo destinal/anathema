@@ -48,7 +48,7 @@ QPID=
 cleanup() {
 	set +e # every step runs even if an earlier one has nothing left to stop
 	[ -n "$QPID" ] && kill "$QPID" 2>/dev/null
-	for f in "$OUT/lab.pid" "$OUT/router.pid"; do [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null; done
+	kill ${LABD:-} ${ROUTERD:-} 2>/dev/null
 	kill "$ROUTER" "$BYST" ${IMGSRV:-} 2>/dev/null
 }
 trap cleanup EXIT
@@ -62,16 +62,21 @@ for pair in "vr:$ROUTER" "vb:$BYST"; do
 	ip link set "$n" netns "$pid"
 done
 nsenter -t "$ROUTER" -n sh -c "ip link set lo up; ip link set vr up; ip addr add 10.99.0.1/24 dev vr"
-[ "${NETLAB_MODE:-A}" = B ] || nsenter -t "$ROUTER" -n dnsmasq --conf-file=/dev/null --port=0 --interface=vr --bind-interfaces -u root \
-	--dhcp-range=10.99.0.100,10.99.0.150,1h --dhcp-leasefile="$OUT/router.leases" --log-dhcp \
-	--log-facility="$OUT/router.log" --pid-file="$OUT/router.pid"
+ROUTERD=
+if [ "${NETLAB_MODE:-A}" != B ]; then
+	nsenter -t "$ROUTER" -n dnsmasq --conf-file=/dev/null --port=0 --interface=vr --bind-interfaces -u root \
+		--dhcp-range=10.99.0.100,10.99.0.150,1h --dhcp-leasefile="$OUT/router.leases" --log-dhcp \
+		--log-facility="$OUT/router.log" --keep-in-foreground &
+	ROUTERD=$!
+fi
 
 if [ "${NETLAB_MODE:-A}" = B ]; then
 	python3 "$HERE/netboot.py" conf --mac "$MAC" --iface br0 --addr 10.99.0.2 --user root --private 10.99.0.0/24 >/dev/null
 else
 	python3 "$HERE/netboot.py" conf --mac "$MAC" --iface br0 --addr 10.99.0.2 --user root >/dev/null
 fi
-dnsmasq --conf-file="$LAB/netboot/dnsmasq.conf" --pid-file="$OUT/lab.pid"
+dnsmasq --conf-file="$LAB/netboot/dnsmasq.conf" --keep-in-foreground &
+LABD=$!
 echo "netlab: mode ${NETLAB_MODE:-A}: lab server 10.99.0.2, $MAC only"
 # the imager's HTTP side, as on the real LAN (netboot.py image arms it)
 python3 "$HERE/imagesrv.py" --lab "$LAB" --bind 10.99.0.2 --port 8090 > "$OUT/imagesrv.log" 2>&1 &
