@@ -409,3 +409,34 @@ wasmtime repository, https://github.com/bytecodealliance/wasmtime) and their dep
 Cranelift is licensed Apache-2.0 WITH LLVM-exception. An m27aot binary built with the feature must carry the
 Apache-2.0 licence text and the crates' NOTICE files where they have one; the LLVM exception removes the
 attribution requirement for the x86 code it generates.
+
+## Linux nouveau (AnathemaNouveau, NVIDIA GPUs before Turing)
+
+`tools/m27/kext/AnathemaNouveau/upstream/linux/` holds files of Linux's nouveau driver
+(`drivers/gpu/drm/nouveau`: `nvkm/` without `engine/gr/` and `subdev/gsp/rm/`, `nvif/`, `dispnv50/`, and
+`include/{nvif,nvkm,nvfw,nvhw}`) and `include/uapi/drm/nouveau_drm.h`, from Linux v6.18.68
+(https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git, commit a3c82e3f4eda6662daba4bc5b67b4078cc76aa60),
+copied unchanged by `tools/import-nouveau.sh`. Every copied file says MIT in its own header (an SPDX tag or the MIT
+permission text); `upstream/MANIFEST.tsv` lists each file with its licence and SHA-256. Files without a licence notice
+(Linux's default is GPL-2.0) or with GPL text are not copied (`upstream/EXCLUDED.tsv`); where the driver needs one, it
+has a clean-room replacement in `cleanroom/` written from the MIT files that use it. No Linux DRM core, TTM or other
+GPL code is used.
+Licence: MIT. Copyright holders named in the files include Red Hat Inc., NVIDIA Corporation, Francisco Jerez, Martin
+Peres, Karol Herbst, Maarten Lankhorst, Ilia Mirkin, Valve Corp. and the Nouveau community. The notice in most files:
+
+> Copyright 2012 Red Hat Inc.
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+> documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+> rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+> permit persons to whom the Software is furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+> the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+> WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT
+> HOLDER(S) OR AUTHOR(S) BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+> OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+`src/os/mk.h`, `src/kext/mk.cpp` and `src/kext/persist.cpp` come from NVClean (this repository, MIT).
