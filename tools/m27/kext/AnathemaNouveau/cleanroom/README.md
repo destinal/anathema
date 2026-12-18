@@ -1,0 +1,42 @@
+# Clean-room headers
+
+nouveau files that carry no licence notice upstream (Linux default GPL-2.0, listed in `../upstream/EXCLUDED.tsv`)
+are never imported, read or consulted. Where an MIT file includes one, a replacement lives here at the same
+relative path (`include/...` for nouveau's `include/`, `nvkm/...` for `nvkm/`). Each was written only from how the
+MIT files in `../upstream/` use it: the members they access and the types those accesses imply, the functions they
+call or define, the macros they expand. Each starts with the SPDX MIT line and the clean-room statement.
+
+Only what the milestone-1 build needs is here, and several are subsets: a header needed only for a layout the C
+files define themselves, or for declarations of units not built yet, is smaller than the original. Extend them the
+same way (from MIT uses only) when units are added.
+
+The build puts `cleanroom/include/nvkm`, `cleanroom/include`, `cleanroom/nvkm`, `cleanroom` after the shim and
+before the upstream include directories, plus `cleanroom/nvkm/<dir of the source>` for quoted includes such as
+`#include "vmm.h"` from `nvkm/subdev/mmu/*.c`.
+
+| File | Derived from (MIT users) |
+|---|---|
+| `include/nvkm/core/oclass.h` | core/object.c (nvkm_object_ctor reads client/engine/handle/object/base.func), core/ioctl.c (oclass.ctor(&oclass, data, size, &object), base.minver/maxver/oclass), core/client.c (designated initialiser of nvkm_sclass, oclass->base.ctor), engine/dma/base.c (positional nvkm_sclass initialiser { minver, maxver, oclass, func, ctor }; engn holds a const nvkm_sclass *), engine/device/user.c and engine/disp/chan.c (priv holds a const nvkm_device_oclass *, parent an nvkm_object *), engine/fifo/base.c (engn compared with a member of a const table), core/oproxy.c, core/uevent.c |
+| `include/nvkm/core/falcon.h` (subset) | subdev/pmu.h, fsp.h, sec2.h, nvdec.h, nvenc.h (embed struct nvkm_falcon, which the MIT engine/falcon.h defines, so it is included); subdev/fb.h + subdev/fb/base.c (embedded nvkm_falcon_fw, .fw.img, nvkm_falcon_fw_dtor); subdev/devinit/gm200.c (int nvkm_falcon_reset(struct nvkm_falcon *)); nvkm/falcon/fw.c (the nvkm_falcon_fw members it reads and writes). The falcon library's own declarations (qmgr/cmdq/msgq, nvkm_falcon_fw_func, loaders) are not here yet |
+| `include/nvkm/subdev/gsp.h` (subset) | core/layout.h (nvkm_gsp held by pointer); engine/disp.h, subdev/mmu.h, engine/fifo.h (embed nvkm_gsp_client/device/object/event); subdev/mmu/vmm.c, engine/disp/outp.c, engine/disp/uconn.c (rm.client.gsp tested as "owned by GSP-RM"); bus/gf100.c, devinit/gm107.c, fuse/gm107.c, gpio/gk104.c, i2c/gm200.c, instmem/nv50.c, privring/gm200.c, top/gk104.c (nvkm_gsp_rm(device->gsp) as a boolean). No GSP-RM interface is declared |
+| `include/nvkm/subdev/fault.h` (subset) | core/layout.h (nvkm_fault held by pointer), engine/device/priv.h (includes it), engine/device/user.c (device->fault->user is a struct nvkm_device_oclass), subdev/fault/ sources (fault->func, fault->subdev). nvkm_fault_data (filled by engine/fifo) is not here yet |
+| `nvkm/subdev/mmu/vmm.h` | subdev/mmu/vmm.c (walker internals: nvkm_vmm_pt, per-entry state bytes, PDE_SPARSE/INVALID, PFN bits, nvkm_vmm_in_managed_range, its exported functions, VMM_TRACE/DEBUG); vmmgf100.c, vmmgk104.c, vmmgm200.c (positional desc/page initialisers, nvkm_vmm_func members, VMM_WO064/FO064/SPAM, VMM_MAP_ITER_*, shared gf100/gk104/gm200 functions and tables); mmu/gf100.c and gm200.c (vmm constructors); vmmgp100.c (PFN bit uses, 128-bit write forms); vmmnv41.c, vmmnv44.c (32-bit write forms, ITER_DMA); vmmnv04.c (nv04_vmm_* signatures); engine/dma/usernv04.c (vmm->pd->pt[0]->memory) |
+| `nvkm/subdev/mmu/mem.h` | mmu/mem.c and memgf100.c (definitions), mmu/gf100.c, gm200.c, nv04.c, nv50.c (mmu_func.mem vram/umap slots), memnv04.c and memnv50.c (signatures), umem.c (calls nvkm_mem_new_type and nvkm_mem_map_host) |
+| `nvkm/subdev/mmu/ummu.h` (subset) | mmu/base.c (mmu->user.ctor = nvkm_ummu_new, a nvkm_device_oclass constructor). ummu.c itself is not built (glue/stubs.c) |
+| `include/nvif/if000a.h` | mmu/mem.c (nvif_mem_ram_vn is empty; v0 has version, dma_addr_t *dma, struct scatterlist *sgl) |
+| `include/nvif/if000d.h` | mmu/vmmnv04.c (nv04_vmm_vn and nv04_vmm_map_vn, both empty) |
+| `include/nvif/if500d.h` | mmu/vmmnv50.c and memnv50.c (nv50_vmm_map_vn/v0: ro, priv, kind, comp); mmu/base.c includes it |
+| `include/nvif/if900b.h` | mmu/memgf100.c (gf100_mem_vn/v0.contig, gf100_mem_map_vn/v0.ro, kind) |
+| `include/nvif/if900d.h` | mmu/vmmgf100.c, memgf100.c, engine/fifo/gk104.c, engine/gr/gf100.c (gf100_vmm_map_vn/v0: vol, ro, priv, kind) |
+| `include/nvif/ifb00d.h` | mmu/vmmgm200.c (gm200_vmm_vn/v0.bigpage) |
+
+Choices the uses do not pin down (they are internal to nvkm, not an interface to anything outside it): the
+`VMM_MAP_ITER_*` iterators in vmm.h are an own design (a chain of contiguous chunks; the writer gets the longest
+run that fits); `nvkm_vmm_func.page` has 8 entries; the vmm per-entry state byte uses bits 0-5 as the small-page
+count, 0x40 valid, 0x80 sparse; the PFN encoding puts the byte address from bit 12 up and V/W/A/VRAM in bits 0-3
+(not matched to any userspace SVM ABI); the nvif argument structures start with `__u8 version` and pad as chosen
+here (they are only filled by our own callers).
+
+Not written because nothing built needs them yet: `nvkm/subdev/mmu/umem.h`, `uvmm.h`, `include/nvif/if0008.h`,
+`if000b.h`, `if000c.h`, `if500b.h`, `ifc00d.h`, `include/nvif/{mem,mmu,vmm,user,timer,disp,fifo,clb069,push*}.h`,
+`nvkm/engine/fifo/runl.h`, `nvkm/subdev/acr/priv.h`, `nvkm/subdev/fault/priv.h`, `include/nvfw/{acr,pmu,sec2}.h`.

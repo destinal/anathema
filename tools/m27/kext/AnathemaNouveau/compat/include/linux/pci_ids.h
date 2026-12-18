@@ -1,0 +1,10 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef ANV_LINUX_PCI_IDS_H
+#define ANV_LINUX_PCI_IDS_H
+#define PCI_VENDOR_ID_NVIDIA 0x10de
+#define PCI_VENDOR_ID_NVIDIA_SGS 0x12d2
+#define PCI_VENDOR_ID_INTEL 0x8086
+#define PCI_VENDOR_ID_VIA 0x1106
+#define PCI_VENDOR_ID_APPLE 0x106b
+#define PCI_ANY_ID (~0)
+#endif

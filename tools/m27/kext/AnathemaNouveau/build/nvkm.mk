@@ -1,0 +1,103 @@
+# Builds nouveau's nvkm (the hardware layer) with Anathema's Linux API shim, in two flavours:
+#   host:  x86_64 Linux objects + the unit tests (make -f build/nvkm.mk test)
+#   kext:  one x86_64 Mach-O object, out/kext/anv-nvkm.o, whose only global definitions are the anv_* API and whose
+#          only undefined symbols are the mk_* imports (make -f build/nvkm.mk kext)
+# nvkm and the shim never see a system header: both flavours build with -nostdinc against compat/, cleanroom/ and
+# the upstream nouveau include directories only. Only tests/host/*.c use libc.
+# Run from anywhere: make -f <path>/build/nvkm.mk [host|test|kext|clean] [-j8]
+
+ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
+OUT ?= $(abspath $(ROOT)/../../../../../out)
+UP := $(ROOT)/upstream/linux/drivers/gpu/drm/nouveau
+CLANG ?= clang
+LLVM_LINK ?= llvm-link
+OPT ?= opt
+LLC ?= llc
+
+include $(ROOT)/build/nvkm-sources.mk
+include $(ROOT)/build/compat-sources.mk
+
+# include order: shim, clean-room replacements, upstream nouveau include dirs, nvkm dirs
+INCS := -I$(ROOT)/compat/include -I$(ROOT)/src/os \
+	-I$(ROOT)/cleanroom/include/nvkm -I$(ROOT)/cleanroom/include -I$(ROOT)/cleanroom/nvkm -I$(ROOT)/cleanroom \
+	-I$(UP)/include/nvkm -I$(UP)/include -I$(UP)/nvkm -I$(UP)
+# warnings nvkm is not written against (the kernel builds it with -Wno-... equivalents)
+WARN := -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-sign-compare \
+	-Wno-pointer-sign -Wno-missing-field-initializers -Wno-unused-parameter -Wno-gnu-variable-sized-type-not-at-end \
+	-Wno-address-of-packed-member -Wno-initializer-overrides -Wno-format-zero-length -Wno-default-const-init-unsafe \
+	-Wno-unknown-warning-option -Wno-default-const-init-field-unsafe -Wno-default-const-init-var-unsafe \
+	-Werror=implicit-function-declaration -Werror=incompatible-pointer-types -Werror=int-conversion \
+	-Werror=return-type -Werror=implicit-int
+COMMON := -std=gnu11 -nostdinc -ffreestanding -fno-builtin -fno-strict-aliasing -fno-common -fno-delete-null-pointer-checks \
+	-fwrapv -ffile-prefix-map=$(ROOT)=anvnouveau -include $(ROOT)/compat/include/anv_config.h $(INCS) $(WARN)
+
+# HOST_EXTRA: e.g. HOST_EXTRA=-fsanitize=address OUT=<other dir> for a sanitizer run of the tests
+HOST_EXTRA ?=
+HOST_CFLAGS := -target x86_64-linux-gnu $(COMMON) -DANV_HOST -O1 -g -fno-omit-frame-pointer -fPIE $(HOST_EXTRA)
+KEXT_CFLAGS := -target x86_64-apple-macos12 $(COMMON) -mkernel -fno-stack-protector -mno-red-zone -O2 \
+	-msoft-float -mno-mmx -mno-sse -mno-sse2 -fno-pic -fno-jump-tables -g0 -emit-llvm
+
+# per-source: the clean-room twin of the source's own directory, for quoted includes of a replaced header ("vmm.h")
+srcinc = -I$(ROOT)/cleanroom/nvkm/$(patsubst %/,%,$(dir $(1)))
+
+NVKM_HOST_OBJS := $(patsubst %.c,$(OUT)/host/nvkm/%.o,$(NVKM_SRCS))
+GLUE_HOST_OBJS := $(patsubst %.c,$(OUT)/host/%.o,$(GLUE_SRCS) $(COMPAT_SRCS))
+NVKM_KEXT_BCS := $(patsubst %.c,$(OUT)/kext/bc/nvkm/%.bc,$(NVKM_SRCS))
+GLUE_KEXT_BCS := $(patsubst %.c,$(OUT)/kext/bc/%.bc,$(GLUE_SRCS) $(COMPAT_SRCS) $(COMPAT_KEXT_SRCS))
+
+.PHONY: all host kext test clean
+all: host kext
+
+$(OUT)/host/nvkm/%.o: $(UP)/nvkm/%.c
+	@mkdir -p $(dir $@)
+	@$(CLANG) $(HOST_CFLAGS) $(call srcinc,$*) -c $< -o $@
+$(OUT)/host/%.o: $(ROOT)/%.c
+	@mkdir -p $(dir $@)
+	@$(CLANG) $(HOST_CFLAGS) -c $< -o $@
+$(OUT)/kext/bc/nvkm/%.bc: $(UP)/nvkm/%.c
+	@mkdir -p $(dir $@)
+	@$(CLANG) $(KEXT_CFLAGS) $(call srcinc,$*) -c $< -o $@
+$(OUT)/kext/bc/%.bc: $(ROOT)/%.c
+	@mkdir -p $(dir $@)
+	@$(CLANG) $(KEXT_CFLAGS) -c $< -o $@
+
+# ---- host: nvkm + shim as one archive, linked with the libc mk.h and the tests --------------------------------
+$(OUT)/host/libnvkm.a: $(NVKM_HOST_OBJS) $(GLUE_HOST_OBJS)
+	@rm -f $@
+	@ar rcs $@ $^
+	@echo "built $@ ($(words $(NVKM_SRCS)) nvkm files)"
+host: $(OUT)/host/libnvkm.a
+
+# tests/host/*.c use libc (mk.h on libc, the fake GPU, the runner); tests/host/shim/*.c test the shim from inside
+# and are built like nvkm
+TEST_SRCS := $(wildcard $(ROOT)/tests/host/*.c)
+TEST_SHIM_OBJS := $(patsubst $(ROOT)/%.c,$(OUT)/host/%.o,$(wildcard $(ROOT)/tests/host/shim/*.c))
+TEST_CFLAGS := -std=gnu11 -O1 -g -Wall -Wno-unused-function -I$(ROOT)/src/os -I$(ROOT)/glue -I$(ROOT)/tests/host -pthread $(HOST_EXTRA)
+$(OUT)/host/anv-tests: $(TEST_SRCS) $(wildcard $(ROOT)/tests/host/*.h) $(TEST_SHIM_OBJS) $(OUT)/host/libnvkm.a
+	@$(CLANG) $(TEST_CFLAGS) $(TEST_SRCS) $(TEST_SHIM_OBJS) $(OUT)/host/libnvkm.a -o $@ -pthread
+test: $(OUT)/host/anv-tests
+	@cd $(OUT)/host && ./anv-tests
+
+# ---- kext: bitcode -> one module -> internalize all but anv_* -> one Mach-O object -----------------------------
+$(OUT)/kext/anv-nvkm.o: $(NVKM_KEXT_BCS) $(GLUE_KEXT_BCS) $(ROOT)/glue/anv.exports
+	$(LLVM_LINK) -o $(OUT)/kext/anv-nvkm.bc $(NVKM_KEXT_BCS) $(GLUE_KEXT_BCS)
+	@# pass 1 keeps memcpy & co. (kext_rt.c) alive through dead-code removal; pass 2 makes them internal too
+	@# (without dead-code removal), so the code generator's memcpy calls bind to them inside the object
+	@cat $(ROOT)/glue/anv.exports $(ROOT)/build/kext-rt.keep > $(OUT)/kext/keep.txt
+	$(OPT) -passes='internalize,globaldce,default<O2>' -internalize-public-api-file=$(OUT)/kext/keep.txt \
+		$(OUT)/kext/anv-nvkm.bc -o $(OUT)/kext/anv-nvkm-o2.bc
+	$(OPT) -passes='internalize' -internalize-public-api-file=$(ROOT)/glue/anv.exports \
+		$(OUT)/kext/anv-nvkm-o2.bc -o $(OUT)/kext/anv-nvkm-opt.bc
+	$(LLC) -O2 -filetype=obj -mtriple=x86_64-apple-macos12 -relocation-model=static -code-model=kernel \
+		$(OUT)/kext/anv-nvkm-opt.bc -o $@.tmp
+	@# the contract with the kext: it defines only anv_* and imports only mk_*
+	@bad=$$(llvm-nm -u $@.tmp | grep -v '^_mk_' || true); if [ -n "$$bad" ]; then \
+		echo "anv-nvkm.o imports more than mk_*: $$bad"; rm -f $@.tmp; exit 1; fi
+	@bad=$$(llvm-nm -U --extern-only $@.tmp | awk '{print $$3}' | grep -v '^_anv_' || true); if [ -n "$$bad" ]; then \
+		echo "anv-nvkm.o exports more than anv_*: $$bad"; rm -f $@.tmp; exit 1; fi
+	@mv $@.tmp $@
+	@echo "built $@ ($$(wc -c < $@) bytes; imports: $$(llvm-nm -u $@ | wc -l) mk_* symbols)"
+kext: $(OUT)/kext/anv-nvkm.o
+
+clean:
+	rm -rf $(OUT)/host $(OUT)/kext

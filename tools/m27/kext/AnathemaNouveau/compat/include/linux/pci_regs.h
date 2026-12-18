@@ -1,0 +1,46 @@
+/* SPDX-License-Identifier: MIT */
+/* PCI configuration space offsets and bits (from the PCI and PCI Express specifications). */
+#ifndef ANV_LINUX_PCI_REGS_H
+#define ANV_LINUX_PCI_REGS_H
+#define PCI_VENDOR_ID 0x00
+#define PCI_DEVICE_ID 0x02
+#define PCI_COMMAND 0x04
+#define  PCI_COMMAND_IO 0x1
+#define  PCI_COMMAND_MEMORY 0x2
+#define  PCI_COMMAND_MASTER 0x4
+#define  PCI_COMMAND_INTX_DISABLE 0x400
+#define PCI_STATUS 0x06
+#define  PCI_STATUS_CAP_LIST 0x10
+#define PCI_REVISION_ID 0x08
+#define PCI_CLASS_PROG 0x09
+#define PCI_CLASS_DEVICE 0x0a
+#define PCI_HEADER_TYPE 0x0e
+#define PCI_BASE_ADDRESS_0 0x10
+#define PCI_SUBSYSTEM_VENDOR_ID 0x2c
+#define PCI_SUBSYSTEM_ID 0x2e
+#define PCI_ROM_ADDRESS 0x30
+#define  PCI_ROM_ADDRESS_ENABLE 0x01
+#define  PCI_ROM_ADDRESS_MASK (~0x7ffU)
+#define PCI_CAPABILITY_LIST 0x34
+#define PCI_INTERRUPT_LINE 0x3c
+#define PCI_CAP_ID_PM 0x01
+#define PCI_CAP_ID_MSI 0x05
+#define PCI_CAP_ID_VNDR 0x09
+#define PCI_CAP_ID_EXP 0x10
+#define PCI_CAP_ID_MSIX 0x11
+#define PCI_EXP_FLAGS 0x02
+#define PCI_EXP_DEVCAP 0x04
+#define PCI_EXP_DEVCTL 0x08
+#define PCI_EXP_LNKCAP 0x0c
+#define  PCI_EXP_LNKCAP_SLS 0x0000000f
+#define  PCI_EXP_LNKCAP_MLW 0x000003f0
+#define PCI_EXP_LNKCTL 0x10
+#define  PCI_EXP_LNKCTL_ASPMC 0x0003
+#define PCI_EXP_LNKSTA 0x12
+#define  PCI_EXP_LNKSTA_CLS 0x000f
+#define  PCI_EXP_LNKSTA_NLW 0x03f0
+#define PCI_EXP_LNKCAP2 0x2c
+#define PCI_EXP_LNKCTL2 0x30
+#define PCI_CLASS_DISPLAY_VGA 0x0300
+#define PCI_CLASS_DISPLAY_3D 0x0302
+#endif

@@ -77,7 +77,7 @@ steps; what follows is what is specific to this card.
 - **Baseline**: a Debian guest (7.x kernel, `nouveau` built in, `nouveau.config=...` defaults) with the same
   passthrough and the same trace events, booted to a lit console on the 970. Run it twice: once from a fresh host
   boot, once after a bus reset.
-- **Comparison**: `tools/trace-diff.py` (to write with milestone 1): turns both traces into `R/W BAR offset value`
+- **Comparison**: `tools/trace-diff.py` (written; checked against the host log and a hand-made QEMU trace only): turns both traces into `R/W BAR offset value`
   lines, collapses poll loops (same address read until a condition) to one line with a count, drops BAR1/BAR3 data,
   and aligns the sequences per nvkm subdev (the driver's own record marks subdev init start/end, so the macOS side
   is split the same way). The host unit test's register log (H1) uses the same format, so a fake-register run, a
@@ -102,7 +102,7 @@ steps; what follows is what is specific to this card.
 | R9 | failure paths: `anv_timeout` short, `anv_stop` at each stage, monitor unplugged at start | the start undoes itself, the guest stays up, the record says why | the guest hangs or panics |
 
 Each run: build id, macOS build, boot args, host kernel, QEMU version, POSTed or not, the record, the trace (compressed,
-kept under `~/anthem-work/nouveau/runs/<date>-<run>/`, not uploaded: a trace of BAR traffic contains no secrets but
+kept locally per run (`runs/<date>-<run>/` in the work directory), not uploaded: a trace of BAR traffic contains no secrets but
 can be large), and one line in PROGRESS.md and #builds per run series.
 
 ### 1.5 What passthrough cannot show
@@ -137,4 +137,4 @@ wired.
 - PROGRESS.md: one line per run series with the result, the build id and what was seen (rule 4 of AGENTS.md: only
   "works" if it was booted and seen).
 - Hub #builds: test results; #general: milestones and dead ends.
-- `~/anthem-work/nouveau/STATE.md`: the current run and what is next.
+- The work directory's `STATE.md`: the current run and what is next.

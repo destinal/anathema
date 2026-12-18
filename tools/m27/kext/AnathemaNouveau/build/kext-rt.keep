@@ -1,0 +1,5 @@
+memcpy
+memmove
+memset
+memcmp
+bzero
