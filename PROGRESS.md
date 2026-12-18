@@ -39,6 +39,10 @@ Target: macOS 27.3, the final release (26C62). The QEMU column was re-booted on 
 
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
 
+### 2026-12-17
+
+- [#325](https://github.com/summythq/anathema/pull/325) (2026-12-17, follow-up to #285) xboot turns Anthem's fw_cfg `opt/anthem/guestblob=1` into `anfb_guestblob=1`, as #285 does for `anfb_scanout`; AnathemaFB's display pipe then shows IOSurfaces in place. 26C62 QEMU: both lines in serial and in `kern.bootargs` on `gpu=virtio-3d`; neither on `gpu=std`.
+
 ### 2026-12-16
 
 - [Online USB #134](https://github.com/summythq/anathema/pull/134) (`e66dbbc`, 26C5056a) reached the hardware check and Apple license preview in QEMU on both the default and serial consoles. The installer offered the blank 224 GiB NVMe and excluded the partitioned 224 GiB and blank 32 GiB drives. Cancelling returned to the menu. [#135](https://github.com/summythq/anathema/pull/135) passed its Windows partition planning and EFI isolation tests. No install or physical boot in this run.
