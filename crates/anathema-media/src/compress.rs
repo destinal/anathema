@@ -97,6 +97,11 @@ pub fn compressible(path: &str, head: &[u8]) -> bool {
         "m", "mm", "swift", "utf8", "sdef", "dtd", "xsl", "xslt", "xsd", "entitlements", "applescript",
     ];
     let name = path.rsplit('/').next().unwrap_or(path);
+    // libc maps the locale tables (usr/share/locale/*/LC_COLLATE and friends): no extension, 81 KB, seen in the v6.4
+    // gate (hub #1339). Plain whatever their name looks like.
+    if name.starts_with("LC_") {
+        return false;
+    }
     let by_ext = name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && EXT.iter().any(|e| ext.eq_ignore_ascii_case(e)));
     by_ext || head.starts_with(b"#!") || path.starts_with("usr/share/man/") || path.contains("/share/man/")
 }
@@ -476,6 +481,10 @@ mod tests {
             ("usr/share/icu/icudt78l.dat", &[0; 4]),
             ("a/x.unknownkind", b"text"),
             ("a/noextension", b"text"),
+            // mapped by libc's setlocale (hub #1339)
+            ("usr/share/locale/en_US.UTF-8/LC_COLLATE", b"1.1A\x00"),
+            ("usr/share/locale/de_DE.UTF-8/LC_CTYPE", b"RuneMag"),
+            ("usr/share/locale/x/LC_TIME.txt", b"text"),
             ("a/.plist", b"<?xml"),
             ("a/Main.class", java),
         ] {

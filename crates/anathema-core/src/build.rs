@@ -100,7 +100,7 @@ fn fingerprint(p: &Path) -> String {
 }
 
 /// Free space the live system gets in its volume (caches, logs, the account's first files).
-pub(crate) const HEADROOM: u64 = 2 << 30;
+pub(crate) const HEADROOM: u64 = 3328 << 20; // 3.25 GiB: the stick keeps >= 1.5 GB free after install-to-disk (v6.4 gate: 2.3 GB used)
 
 /// The APFS container: the writer's own block estimate of data and metadata and HEADROOM. The estimate is rough: it
 /// leaves out the checkpoint areas and the space manager, and for a tree of small files with long names the writer
@@ -353,8 +353,8 @@ pub fn run(a: &Args) -> Result<()> {
     // files decmpfs-compressed (LZVN) as macOS 27.3 compresses them (anathema_media::compress), only the kinds
     // compress::compressible allows (text the system never maps); --no-compress writes them all plain
     let compress = !a.flag("no-compress");
-    // "auto4": sized from the writer's block estimate + HEADROOM; no clock or random values
-    let apfs_params = format!("{}{}", size_arg.as_deref().unwrap_or("auto4"), if compress { " compress-lzvn8 allowlist1" } else { "" });
+    // "auto5": sized from the writer's block estimate + HEADROOM (3.25 GiB since auto5); no clock or random values
+    let apfs_params = format!("{}{}", size_arg.as_deref().unwrap_or("auto5"), if compress { " compress-lzvn8 allowlist2" } else { "" });
     steps.run("apfs", "Writing the macOS volume", &apfs_params, || {
         // a stale value must never describe a new image
         let _ = std::fs::remove_file(ctx.out.join("apfs.used"));
