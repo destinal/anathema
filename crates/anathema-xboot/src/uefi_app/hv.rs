@@ -6,7 +6,6 @@
 //! This first step virtualizes the boot CPU only: xnu starts the other CPUs itself with INIT/SIPI and they run
 //! natively. Everything here after `launch` begins runs without boot services and must not allocate.
 
-use super::{com1, com1_hex};
 use anathema_xboot::xhv::{self as x, Layout, Mem, TableAlloc};
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
@@ -44,6 +43,9 @@ pub struct Prep {
     tsc_hz: u64,
     /// `cpus=boot` in \\anathema\\xhv: leave the other CPUs to xnu (they then run natively)
     boot_cpu_only: bool,
+    link: Link,
+    emulate_com1: bool,
+    link_note: alloc::string::String,
 }
 
 #[repr(C)]
@@ -159,14 +161,31 @@ fn vmwrite(f: u32, v: u64) {
 }
 
 fn say(s: &str) {
-    com1(s);
+    for b in s.bytes() {
+        if b == b'\n' {
+            uart_put(b'\r');
+        }
+        uart_put(b);
+    }
+}
+
+fn hex_out(v: u64) {
+    say("0x");
+    let mut started = false;
+    for i in (0..16).rev() {
+        let d = (v >> (i * 4)) & 0xf;
+        if d != 0 || started || i == 0 {
+            started = true;
+            uart_put(b"0123456789abcdef"[d as usize]);
+        }
+    }
 }
 
 fn kv(k: &str, v: u64) {
-    com1(" ");
-    com1(k);
-    com1("=");
-    com1_hex(v);
+    say(" ");
+    say(k);
+    say("=");
+    hex_out(v);
 }
 
 /// Pre-ExitBootServices: checks the CPU, reserves the hypervisor's memory, notes where this image is.
@@ -204,6 +223,18 @@ pub fn prepare(opts: &str) -> Result<Prep, &'static str> {
     .map_err(|_| "no loaded image protocol")?;
     let (base, size) = li.info();
     let test_triple = opts.split_whitespace().any(|o| o == "test=triple");
+    let opt = |k: &str| opts.split_whitespace().find_map(|o| o.strip_prefix(k).map(alloc::string::String::from));
+    let (link, link_note) = choose_link(opt("link=").as_deref().unwrap_or("auto"));
+    let div = opt("div=").and_then(|v| v.parse::<u16>().ok()).unwrap_or(1);
+    unsafe { LINK = link };
+    if !matches!(link, Link::Io(0x3f8)) {
+        link_init(div);
+    }
+    let emulate_com1 = match opt("com1=").as_deref() {
+        Some("emulate") => true,
+        Some("pass") => false,
+        _ => !matches!(link, Link::Io(0x3f8)),
+    };
     let boot_cpu_only = opts.split_whitespace().any(|o| o == "cpus=boot");
     let tramp = boot::allocate_pages(AllocateType::MaxAddress(0x9_ffff), MemoryType::LOADER_DATA, 1)
         .map_err(|_| "no free page below 640 KiB for the CPU start code")?
@@ -211,12 +242,78 @@ pub fn prepare(opts: &str) -> Result<Prep, &'static str> {
     let t0 = unsafe { core::arch::x86_64::_rdtsc() };
     boot::stall(core::time::Duration::from_millis(10));
     let tsc_hz = (unsafe { core::arch::x86_64::_rdtsc() } - t0) * 100;
-    Ok(Prep { block, image: (base as u64, size), test_triple, tramp, tsc_hz, boot_cpu_only })
+    Ok(Prep { block, image: (base as u64, size), test_triple, tramp, tsc_hz, boot_cpu_only, link, emulate_com1, link_note })
+}
+
+unsafe fn cf8(bus: u8, dev: u8, func: u8, off: u8) -> u32 {
+    let a = 0x8000_0000u32 | (bus as u32) << 16 | (dev as u32) << 11 | (func as u32) << 8 | (off as u32 & 0xfc);
+    let v: u32;
+    asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") a, options(nomem, nostack));
+    asm!("in eax, dx", out("eax") v, in("dx") 0xcfcu16, options(nomem, nostack));
+    v
+}
+
+fn com1_present() -> bool {
+    let v: u8;
+    unsafe {
+        asm!("out dx, al", in("dx") 0x3ffu16, in("al") 0x5au8, options(nomem, nostack));
+        asm!("in al, dx", out("al") v, in("dx") 0x3ffu16, options(nomem, nostack));
+    }
+    v == 0x5a
+}
+
+/// `link=`: auto (COM1 if the board has one, else the first PCI 16550), com1, pci, io:0xPORT, mmio:0xADDR[:shift].
+fn choose_link(want: &str) -> (Link, alloc::string::String) {
+    let hex = |t: &str| u64::from_str_radix(t.trim_start_matches("0x"), 16).ok();
+    if let Some(p) = want.strip_prefix("io:").and_then(hex) {
+        return (Link::Io(p as u16), alloc::format!("link io {:#x} (given)", p));
+    }
+    if let Some(m) = want.strip_prefix("mmio:") {
+        let mut it = m.split(':');
+        let base = it.next().and_then(hex).unwrap_or(0);
+        let shift = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        return (Link::Mmio(base, shift), alloc::format!("link mmio {:#x} shift {} (given)", base, shift));
+    }
+    if want == "com1" || (want == "auto" && com1_present()) {
+        return (Link::Io(0x3f8), alloc::string::String::from("link COM1"));
+    }
+    // the first PCI serial controller with a 16550-compatible interface
+    for bus in 0..=255u8 {
+        for dev in 0..32u8 {
+            for func in 0..8u8 {
+                let id = unsafe { cf8(bus, dev, func, 0) };
+                if id & 0xffff == 0xffff || id == 0 {
+                    if func == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let class = unsafe { cf8(bus, dev, func, 8) } >> 8;
+                if class >> 8 != 0x0700 || class & 0xff > 0x06 {
+                    continue;
+                }
+                let bar0 = unsafe { cf8(bus, dev, func, 0x10) };
+                let vendor = id & 0xffff;
+                // WCH CH38x: the first UART sits 0xc0 into the I/O BAR
+                let off = if vendor == 0x1c00 { 0xc0 } else { 0 };
+                let link = if bar0 & 1 != 0 {
+                    Link::Io(((bar0 & !3) + off) as u16)
+                } else {
+                    Link::Mmio((bar0 & !0xf) as u64 + off as u64, 0)
+                };
+                let note = alloc::format!("link PCI serial {:02x}:{:02x}.{} {:04x}:{:04x} bar0 {:#x}", bus, dev, func, vendor, id >> 16, bar0);
+                return (link, note);
+            }
+        }
+    }
+    (Link::Io(0x3f8), alloc::string::String::from("link: no COM1 and no PCI serial card found; using 0x3f8 blind"))
 }
 
 pub fn describe(p: &Prep) -> alloc::string::String {
     alloc::format!(
-        "xhv: ready: {} KiB reserved at {:#x}, image {:#x}+{:#x}; VMX basic {:#x} misc {:#x} ept/vpid {:#x}",
+        "xhv: ready: {}; guest COM1 {}; {} KiB reserved at {:#x}, image {:#x}+{:#x}; VMX basic {:#x} misc {:#x} ept/vpid {:#x}",
+        p.link_note,
+        if p.emulate_com1 { "emulated, its output goes to the link" } else { "is the real one" },
         BLOCK_PAGES * 4,
         p.block,
         p.image.0,
@@ -429,15 +526,15 @@ fn dump_and_stop(why: &str, r: Option<&Regs>) -> ! {
         }
     }
     say("\nxhv: ==== guest stopped on cpu ");
-    com1_hex(cpu_index() as u64);
+    hex_out(cpu_index() as u64);
     say(": ");
     say(why);
     say(" ====\nxhv:");
     let reason = vmread(x::EXIT_REASON);
     kv("exit", reason);
-    com1(" (");
-    com1(x::exit_name(reason as u32));
-    com1(")");
+    say(" (");
+    say(x::exit_name(reason as u32));
+    say(")");
     kv("qual", vmread(x::EXIT_QUAL));
     kv("gpa", vmread(x::GUEST_PHYS_ADDR));
     kv("gla", vmread(x::GUEST_LINEAR_ADDR));
@@ -545,25 +642,57 @@ fn fill_ctx(why: &str, r: Option<&Regs>) -> u64 {
 
 // ---------------------------------------------------------------- the m1n1 proxy on a stopped guest
 
+/// The debug link: a 16550 at an I/O port (COM1 or a PCI card's I/O BAR) or memory-mapped (a PCI card's MMIO BAR,
+/// registers `1 << shift` bytes apart). Chosen before ExitBootServices (`link=` in \\anathema\\xhv).
+#[derive(Clone, Copy)]
+pub enum Link {
+    Io(u16),
+    Mmio(u64, u32),
+}
+static mut LINK: Link = Link::Io(0x3f8);
+/// guest COM1 is emulated (no 16550 at 0x3f8 for xnu, or the link is elsewhere): its output goes to the link
+static mut EMULATE_COM1: bool = false;
+
+fn link_rd(reg: u16) -> u8 {
+    unsafe {
+        match LINK {
+            Link::Io(base) => {
+                let v: u8;
+                asm!("in al, dx", out("al") v, in("dx") base + reg, options(nomem, nostack));
+                v
+            }
+            Link::Mmio(base, shift) => core::ptr::read_volatile((base + ((reg as u64) << shift)) as *const u8),
+        }
+    }
+}
+
+fn link_wr(reg: u16, v: u8) {
+    unsafe {
+        match LINK {
+            Link::Io(base) => asm!("out dx, al", in("dx") base + reg, in("al") v, options(nomem, nostack)),
+            Link::Mmio(base, shift) => core::ptr::write_volatile((base + ((reg as u64) << shift)) as *mut u8, v),
+        }
+    }
+}
+
+/// 115200 8N1 with FIFOs, for a 1.8432 MHz UART clock (`div=` in \\anathema\\xhv for cards with another clock).
+pub fn link_init(div: u16) {
+    for (r, v) in [(1u16, 0u8), (3, 0x80), (0, div as u8), (1, (div >> 8) as u8), (3, 0x03), (2, 0xc7), (4, 0x03)] {
+        link_wr(r, v);
+    }
+}
+
 fn uart_put(b: u8) {
     for _ in 0..1_000_000 {
-        let st: u8;
-        unsafe { asm!("in al, dx", out("al") st, in("dx") 0x3fdu16, options(nomem, nostack)) };
-        if st & 0x20 != 0 {
+        if link_rd(5) & 0x20 != 0 {
             break;
         }
     }
-    unsafe { asm!("out dx, al", in("dx") 0x3f8u16, in("al") b, options(nomem, nostack)) };
+    link_wr(0, b);
 }
 
 fn uart_get() -> Option<u8> {
-    let st: u8;
-    unsafe { asm!("in al, dx", out("al") st, in("dx") 0x3fdu16, options(nomem, nostack)) };
-    (st & 1 != 0).then(|| {
-        let b: u8;
-        unsafe { asm!("in al, dx", out("al") b, in("dx") 0x3f8u16, options(nomem, nostack)) };
-        b
-    })
+    (link_rd(5) & 1 != 0).then(|| link_rd(0))
 }
 
 fn uart_get_wait() -> u8 {
@@ -809,6 +938,36 @@ fn flush_guest_tlb() {
     }
 }
 
+/// A 16550 for xnu's serial console on a board without one: whatever it sends goes out on the debug link; it never
+/// receives; the line is always ready.
+static mut COM1_REGS: [u8; 10] = [0; 10]; // RBR/THR, IER, IIR/FCR, LCR, MCR, LSR, MSR, SCR, DLL, DLM
+
+fn com1_emulate(r: &mut Regs, reg: u16, inp: bool) {
+    let regs = unsafe { &mut *core::ptr::addr_of_mut!(COM1_REGS) };
+    let dlab = regs[3] & 0x80 != 0;
+    if inp {
+        let v = match reg {
+            0 if dlab => regs[8],
+            1 if dlab => regs[9],
+            0 => 0,
+            2 => 0xc1, // FIFOs on, no interrupt pending
+            5 => 0x60, // transmitter empty
+            6 => 0xb0, // DCD, DSR, CTS
+            n => regs[n as usize],
+        };
+        r.rax = (r.rax & !0xff) | v as u64;
+    } else {
+        let v = r.rax as u8;
+        match reg {
+            0 if dlab => regs[8] = v,
+            1 if dlab => regs[9] = v,
+            0 => uart_put(v),
+            2 | 5 | 6 => {}
+            n => regs[n as usize] = v,
+        }
+    }
+}
+
 fn cr_access(r: &mut Regs, q: u64) -> Result<(), &'static str> {
     let (cr, ty, gpr) = (q & 15, (q >> 4) & 3, (q >> 8) & 15);
     if ty != 0 {
@@ -858,6 +1017,10 @@ fn io(r: &mut Regs, q: u64) -> Result<(), &'static str> {
         return Err("string I/O on an intercepted port");
     }
     let port = (q >> 16) as u16;
+    if unsafe { EMULATE_COM1 } && (0x3f8..=0x3ff).contains(&port) {
+        com1_emulate(r, port - 0x3f8, inp);
+        return Ok(());
+    }
     if !inp {
         let v = r.rax;
         // reset attempts: the reset control register (bit 2 = do the reset) and the keyboard controller's pulse
@@ -1020,7 +1183,7 @@ fn park(r: &mut Regs, why: &str, reason: u32, serve: bool) {
         say("\nxhv: guest stopped (");
         say(why);
         say(") on cpu ");
-        com1_hex(cpu as u64);
+        hex_out(cpu as u64);
         kv("cpus-parked", PARKED.load(SeqCst) as u64);
         kv("rip", vmread(x::GUEST_RIP));
         say("; m1n1 P_EXIT lets it go on\n");
@@ -1534,9 +1697,14 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
         *e = (h & 0xffff) | 0x08 << 16 | 0x8e00u64 << 32 | ((h >> 16) & 0xffff) << 48;
         *e.add(1) = h >> 32;
     }
-    // I/O bitmap A: the reset ports
+    // I/O bitmap A: the reset ports, and COM1 when xnu gets an emulated one
     for port in [0x64u64, 0xcf9] {
         *((b + IOA_OFF + port / 8) as *mut u8) |= 1 << (port % 8);
+    }
+    LINK = p.link;
+    EMULATE_COM1 = p.emulate_com1;
+    if p.emulate_com1 {
+        *((b + IOA_OFF + 0x3f8 / 8) as *mut u8) = 0xff; // 0x3f8-0x3ff
     }
 
     // what every CPU shares
