@@ -34,10 +34,11 @@ Labels H/M/L as in the specs: read directly / strong inference / guess. Anything
    reset, a panic screen, BAR/_CRS/MCFG checks and a clean C boundary (`mk.h`) between foreign driver code and IOKit.
    **The shared layer is those pieces, made into libraries** (section 9). A nouveau driver then supplies a display
    backend, a GPU core and a user client; the Metal path is unchanged.
-3. **User interface:** our own IOKit user client, defined once for both NVIDIA drivers (AnathemaNouveau on nvkm,
-   NVClean on RM), with nouveau's uAPI semantics (BOs, VM_INIT/VM_BIND with sparse, EXEC, timeline syncs) but no DRM
-   code behind it, plus IOSurface import; one Darwin backend for Mesa NVK's `nvkmd` layer drives both (section 5). Its sync-object part keeps AnathemaVirtGPU's ABI, so AnathemaMetal's
-   MTLSharedEvent code works on every GPU.
+3. **User interface** (draft; the NVClean team owns the final spec, section 5): our own IOKit user client, defined
+   once for both NVIDIA drivers (AnathemaNouveau on nvkm, NVClean on RM), with nouveau's uAPI semantics (BOs,
+   VM_INIT/VM_BIND with sparse, EXEC, timeline syncs) but no DRM code behind it, plus IOSurface import, a version and a
+   feature query; one Darwin backend for Mesa NVK's `nvkmd` layer drives both. Its sync-object part keeps
+   AnathemaVirtGPU's ABI, so AnathemaMetal's MTLSharedEvent code works on every GPU.
 4. **Maxwell limits to state up front** ([nouveau], H): GM20x has no FLR, and nouveau cannot reclock GM20x (the PMU
    needs NVIDIA-signed firmware that was never released), so a GTX 970 runs at its boot clocks. Graphics (gr) needs
    NVIDIA's signed ACR/FECS/GPCCS firmware from linux-firmware. Maxwell has no user-mode doorbell, so every
@@ -232,6 +233,13 @@ lock waiting for GPU writes, sleep).
 
 ## 5. The user client: one interface for NVClean and AnathemaNouveau
 
+> **Status: draft, input only.** Owner decision (2026-12-18, later the same day): Turing acceleration comes first, and
+> the shared user-client interface is owned and finalised by the NVClean (Turing, RM) agent. AnathemaNouveau
+> implements whatever spec that team publishes; this section is our input to it, not the interface. Two requirements
+> from the owner bind the final version and are in this draft: **timeline sync objects from day one** (64-bit points;
+> wait, signal, query; export and import across processes), and **a version number and a feature-query call from the
+> first version** (`GETPARAM` ABI_VERSION and FEATURES below, both answered before anything else).
+
 Owner decision (2026-12-18): no Linux DRM layer and no nouveau DRM uAPI ioctls. User space talks to **our own user client**,
 defined once and implemented by both NVIDIA drivers: AnathemaNouveau with nvkm underneath (Maxwell and later
 pre-Turing), NVClean with NVIDIA's RM underneath (Turing and later). One Darwin backend for Mesa's NVK drives both,
@@ -277,7 +285,7 @@ The calls NVK's Linux winsys and `nvkmd/nouveau` make today (Mesa 26.3.2, counte
 
 | NVK uses (Linux) | our user-client method | AnathemaNouveau (nvkm) does | NVClean (RM) does |
 |---|---|---|---|
-| open render node, `drmGetVersion`, `drmGetDeviceFromDevId` | IOKit matching on `AnathemaGPU`-conforming services, `IOServiceOpen` type 0; `ABI_VERSION` getparam | connection = client state (handles, VM, contexts, syncs) | same |
+| open render node, `drmGetVersion`, `drmGetDeviceFromDevId` | IOKit matching on `AnathemaGPU`-conforming services, `IOServiceOpen` type 0; then `GETPARAM` ABI_VERSION (major.minor; a major change is incompatible) and FEATURES (a bit per optional call or behaviour: tiled alloc, compression, fixed map, overmap, sparse, user submit, IOSurface import, sync export), required first calls | connection = client state (handles, VM, contexts, syncs) | same |
 | `DRM_NOUVEAU_NVIF` NEW/MTHD `NV_DEVICE_V0_INFO` (`nv_device_info_v0`) | `DEVICE_INFO` -> struct with the same fields | `nvkm_device` info: chipset, family, platform, RAM size/type, names | RM `NV2080_CTRL_CMD_GPU_GET_*`, `NV0080_CTRL_CMD_GPU_GET_CLASSLIST` |
 | `DRM_NOUVEAU_NVIF` SCLASS (engine class list) | `CLASS_LIST` -> `{oclass}[n]` | the oclass list of fifo channels and gr/ce/compute engines | RM class list |
 | `DRM_NOUVEAU_GETPARAM`: PCI_DEVICE, GRAPH_UNITS, PTIMER_TIME, VRAM_BAR_SIZE, VRAM_USED, EXEC_PUSH_MAX, HAS_VMA_TILEMODE | `GETPARAM` with the same parameter numbers | PCI ids, gr GPC/TPC counts, PTIMER, BAR1 size, VRAM allocator use, our push limit, tile-mode support | RM GR info, PTIMER, BAR1 size, FB usage |
