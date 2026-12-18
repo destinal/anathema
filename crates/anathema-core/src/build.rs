@@ -101,8 +101,10 @@ fn fingerprint(p: &Path) -> String {
     }
 }
 
-/// Free space the live system gets in its volume (caches, logs, the account's first files).
-pub(crate) const HEADROOM: u64 = 2 << 30;
+/// Free space the live system gets in its volume at least (swap files, logs, caches, the account's first files). A 3 h
+/// v6.4 gate session with the installer running used 2.46 GB of it; 2 GiB ran out (ENOSPC on swap, hub #1339/#1342),
+/// and 4 GiB leaves 1.5 GB after such a session.
+pub(crate) const HEADROOM: u64 = 4 << 30;
 
 /// The APFS container: the writer's own block estimate of data and metadata and HEADROOM. The estimate is rough: it
 /// leaves out the checkpoint areas and the space manager, and for a tree of small files with long names the writer
@@ -118,6 +120,13 @@ pub(crate) fn container_size(t: &apfs_tree_write::Tree) -> u64 {
 /// takes besides the container (1 MiB, the 200 MiB ESP, 1 MiB at the end).
 pub(crate) const SMALLEST_STICK: u64 = 30_500_000_000;
 pub(crate) const STICK_OVERHEAD: u64 = 202 << 20;
+
+/// The container `build` writes when --size is not given: as large as the smallest stick holds, and never smaller than
+/// [`container_size`], so the live system gets every byte the stick has. That space costs nothing to write:
+/// `write-stick` copies only the used prefix (`apfs.used`).
+pub(crate) fn stick_container_size(t: &apfs_tree_write::Tree) -> u64 {
+    container_size(t).max((SMALLEST_STICK - STICK_OVERHEAD) / (1 << 20) * (1 << 20))
+}
 
 fn executable(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
@@ -361,8 +370,9 @@ pub fn run(a: &Args) -> Result<()> {
     // files decmpfs-compressed (LZVN) as macOS 27.3 compresses them (anathema_media::compress), except the files the
     // system maps (compress::runs_here, compress::mapped_data); --no-compress writes them all plain
     let compress = !a.flag("no-compress");
-    // "auto4": sized from the writer's block estimate + HEADROOM; no clock or random values
-    let apfs_params = format!("{}{}", size_arg.as_deref().unwrap_or("auto4"), if compress { " compress-lzvn8 plain-mapped2" } else { "" });
+    // "auto6": the smallest stick's size, or the writer's block estimate + HEADROOM when that is larger
+    // (stick_container_size); no clock or random values
+    let apfs_params = format!("{}{}", size_arg.as_deref().unwrap_or("auto6"), if compress { " compress-lzvn8 plain-mapped3" } else { "" });
     steps.run("apfs", "Writing the macOS volume", &apfs_params, || {
         // a stale value must never describe a new image
         let _ = std::fs::remove_file(ctx.out.join("apfs.used"));
@@ -392,7 +402,7 @@ pub fn run(a: &Args) -> Result<()> {
         }
         let size = match &size_arg {
             Some(s) => s.parse::<u64>().context("--size is a number of bytes")?,
-            None => container_size(&t),
+            None => stick_container_size(&t),
         };
         let opts = volume_opts(&account_stamp, deterministic, size);
         let vol_uuid = opts.vol_uuid;
@@ -486,6 +496,23 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
         println!("estimate {est} blocks, used {} blocks, container {} blocks", r.used_blocks, size / 4096);
         assert!(r.used_blocks * 4096 < size - HEADROOM / 2);
+    }
+
+    /// The default container fills the smallest stick; a tree that needs more still gets its estimate + HEADROOM.
+    #[test]
+    fn the_default_container_fills_the_smallest_stick() {
+        let mut t = apfs_tree_write::Tree::default();
+        let mut root = apfs_tree_write::Ino::new(apfs_tree_write::Kind::Dir);
+        root.perm = 0o755;
+        t.inodes.push(root);
+        let fill = stick_container_size(&t);
+        assert_eq!(fill % (1 << 20), 0);
+        assert!(fill + STICK_OVERHEAD <= SMALLEST_STICK && fill + STICK_OVERHEAD + (1 << 20) > SMALLEST_STICK, "{fill}");
+        let mut big = apfs_tree_write::Ino::new(apfs_tree_write::Kind::File);
+        big.size = 40 << 30;
+        t.inodes.push(big);
+        assert_eq!(stick_container_size(&t), container_size(&t));
+        assert!(container_size(&t) >= (40 << 30) + HEADROOM);
     }
 
     /// A default build (no --deterministic): the host tree written twice gives the same bytes, though its files were

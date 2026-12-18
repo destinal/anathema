@@ -78,8 +78,11 @@ pub fn mapped_data(path: &str) -> bool {
         "car", "bin", "dat", "dic", "inv", "idx", "index", "trie", "ttf", "ttc", "otf", "mgc", "atlas", "ruleset", "data", "mdplist",
         "system", "gaze", "weights", "weights_nonane", "nlembedding", "mlmodel", "nnet",
     ];
+    // libc maps the locale data (setlocale: LC_COLLATE, LC_CTYPE, ...), files without an extension (hub #1339)
+    const DIRS: [&str; 1] = ["usr/share/locale/"];
     let name = path.rsplit('/').next().unwrap_or(path);
-    name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && EXT.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+    DIRS.iter().any(|d| path.starts_with(d) || path.contains(&format!("/{d}")))
+        || name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && EXT.iter().any(|e| ext.eq_ignore_ascii_case(e)))
 }
 
 /// Paths a volume reads before or outside decmpfs, or maps whole: never compressed.
@@ -437,10 +440,11 @@ mod tests {
     fn mapped_data_files() {
         for p in ["System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Aqua.car", "usr/share/icu/icudt78l.dat", "System/Library/Fonts/SFNS.ttf", "usr/share/langid/langid.inv", "x/com.apple.datadetectorscore.cache.full.default.system", "a/Assets.CAR",
             "System/Library/PrivateFrameworks/SensitiveContentAnalysisML.framework/Versions/A/Resources/gaze/misc/persons/persons.gaze",
-            "m/ivs-1.8.0_quantized.espresso.weights_nonane", "m/model.espresso.weights"] {
+            "m/ivs-1.8.0_quantized.espresso.weights_nonane", "m/model.espresso.weights",
+            "usr/share/locale/en_US.UTF-8/LC_COLLATE", "usr/share/locale/de_DE.ISO8859-1/LC_CTYPE"] {
             assert!(mapped_data(p), "{p}");
         }
-        for p in ["System/Library/CoreServices/SystemVersion.plist", "usr/share/man/man1/ls.1", "a/.car", "a/car", "a/bin/ls", "a/x.strings"] {
+        for p in ["System/Library/CoreServices/SystemVersion.plist", "usr/share/man/man1/ls.1", "a/.car", "a/car", "a/bin/ls", "a/x.strings", "usr/share/zoneinfo/UTC"] {
             assert!(!mapped_data(p), "{p}");
         }
     }
