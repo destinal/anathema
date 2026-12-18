@@ -1,6 +1,6 @@
 //! m27aot: ahead-of-time recompiler from arm64/arm64e Mach-O executables to native x86_64.
 //!
-//! usage: m27aot <input> -o <output> [--work DIR] [--entitlements FILE] [--jobs N] [--keep]
+//! usage: m27aot <input> -o <output> [--name NAME] [--work DIR] [--entitlements FILE] [--jobs N] [--keep]
 //!
 //! Portable mode (default off macOS, or --portable / M27AOT_PORTABLE=1) needs no Apple tools: the
 //! runtime objects come prebuilt from `m27aot --build-rt DIR` (run once on macOS; --rt-objs DIR or
@@ -29,6 +29,7 @@ mod decode;
 mod eh;
 mod entries;
 mod itanium;
+mod libcxx;
 mod lift;
 mod link;
 mod macho;
@@ -559,6 +560,8 @@ fn real_main() -> Result<(), String> {
         r.input = input.clone();
         r.output = output.clone();
     });
+    // the program's own name (logs, /usr/local/aot/watch.NAME): the input file's, unless the input is stored under
+    // another name (a content blob on a Windows build host)
     let name = name_arg.unwrap_or_else(|| Path::new(&input).file_name().unwrap().to_string_lossy().into_owned());
     let work = PathBuf::from(work.unwrap_or_else(|| format!("work/{name}")));
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
@@ -629,6 +632,15 @@ fn real_main() -> Result<(), String> {
     // Lift.
     let mut lf = lift::Lifter::new(&m, &p);
     lf.hints = callsites::scan(&p, &|i| bridge::reg_arg(&m.imports[i].name).is_some());
+    // M27AOT_SRET_LOG=1: which rule gave each call its struct-return hint
+    if std::env::var_os("M27AOT_SRET_LOG").is_some() {
+        for (a, i, why) in callsites::sret_reasons(&p, &|i| bridge::reg_arg(&m.imports[i].name).is_some()) {
+            let n = &m.imports[i].name;
+            // bridge::may_sret drops the hint for Swift (x8 goes on in rax), objc_ and the runtime calls that take no result address
+            let used = if bridge::may_sret(n) { "" } else { " [not used for this import]" };
+            eprintln!("m27aot-sret: {a:#x} {n}: {why}{used}");
+        }
+    }
     let mut decls = String::from("#include \"aot.h\"\n");
     for t in refs.sites.values().collect::<std::collections::BTreeSet<_>>() {
         if plan.noroom.contains(t) {
@@ -813,6 +825,9 @@ fn real_main() -> Result<(), String> {
         "__attribute__((visibility(\"hidden\"))) const u64 aot_eh_sect[4] = {{ 0x{:x}, 0x{:x}, 0x{:x}, 0x{:x} }};",
         uw.0, uw.1, fr.0, fr.1
     );
+    // the thread-local variable descriptors, for aot_icall (rt/aot_rt.c): {{offset from the image base, end}}
+    let tlv = m.tlv_descriptors();
+    let _ = writeln!(ft, "__attribute__((visibility(\"hidden\"))) const u64 aot_tlv_sect[2] = {{ 0x{:x}, 0x{:x} }};", tlv[0], tlv[1]);
     let _ = writeln!(ft, "typedef struct {{ const char *sel; u8 fixed, fmt, kind; }} varsel;");
     let _ = writeln!(ft, "__attribute__((visibility(\"hidden\"))) const varsel aot_variadic_sel[] = {{");
     let vsel = objc_variadic_table();
@@ -837,7 +852,12 @@ fn real_main() -> Result<(), String> {
     let need_cxx = m.imports.iter().any(|i| {
         let n = &i.name;
         n.starts_with("__ZNSt3__1") || n.starts_with("__ZNKSt3__1") || n.starts_with("__ZTVNSt3__1") || n.starts_with("__ZTTNSt3__1")
-    } && ["basic_string", "stringbuf", "stringstream", "to_string", "getline", "_category", "filesystem", "6locale4name"].iter().any(|k| i.name.contains(k)));
+    } && ([
+        "basic_string", "stringbuf", "stringstream", "to_string", "to_wstring", "getline", "_category", "filesystem", "6locale4name",
+        "system_error", "7messageEv", "8ios_base7failureC",
+    ].iter().any(|k| i.name.contains(k))
+        // the stream operators for long double (a double on arm64)
+        || i.name.ends_with("lsEe") || i.name.ends_with("rsERe")));
     if need_cxx && !portable {
         files.push(rtdir.join("aot_cxx.cpp"));
     }
@@ -911,6 +931,7 @@ fn real_main() -> Result<(), String> {
             code_hi: hi,
             name: &name,
             eh_sect: [uw.0, uw.1, fr.0, fr.1],
+            tlv_sect: m.tlv_descriptors(),
             variadic_sel: vsel.clone(),
             targets: vec![],
             generic: vec![],
