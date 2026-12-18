@@ -321,7 +321,7 @@ static uint32_t intr_disp(void)
 
 static uint32_t pmc_intr_rd(struct fake_gpu *g, uint32_t addr, uint32_t stored)
 {
-	uint32_t v = stored & ~0x04200000u;
+	uint32_t v = (stored & ~0x04200100u) | fake_fifo_pmc(g);
 	(void)addr;
 	if (intr_disp())
 		v |= 0x04000000;

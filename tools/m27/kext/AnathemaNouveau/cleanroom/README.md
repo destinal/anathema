@@ -19,7 +19,8 @@ before the upstream include directories, plus `cleanroom/nvkm/<dir of the source
 | `include/nvkm/core/oclass.h` | core/object.c (nvkm_object_ctor reads client/engine/handle/object/base.func), core/ioctl.c (oclass.ctor(&oclass, data, size, &object), base.minver/maxver/oclass), core/client.c (designated initialiser of nvkm_sclass, oclass->base.ctor), engine/dma/base.c (positional nvkm_sclass initialiser { minver, maxver, oclass, func, ctor }; engn holds a const nvkm_sclass *), engine/device/user.c and engine/disp/chan.c (priv holds a const nvkm_device_oclass *, parent an nvkm_object *), engine/fifo/base.c (engn compared with a member of a const table), core/oproxy.c, core/uevent.c |
 | `include/nvkm/core/falcon.h` (subset) | subdev/pmu.h, fsp.h, sec2.h, nvdec.h, nvenc.h (embed struct nvkm_falcon, which the MIT engine/falcon.h defines, so it is included); subdev/fb.h + subdev/fb/base.c (embedded nvkm_falcon_fw, .fw.img, nvkm_falcon_fw_dtor); subdev/devinit/gm200.c (int nvkm_falcon_reset(struct nvkm_falcon *)); nvkm/falcon/fw.c (the nvkm_falcon_fw members it reads and writes). The falcon library's own declarations (qmgr/cmdq/msgq, nvkm_falcon_fw_func, loaders) are not here yet |
 | `include/nvkm/subdev/gsp.h` (subset) | core/layout.h (nvkm_gsp held by pointer); engine/disp.h, subdev/mmu.h, engine/fifo.h (embed nvkm_gsp_client/device/object/event); subdev/mmu/vmm.c, engine/disp/outp.c, engine/disp/uconn.c (rm.client.gsp tested as "owned by GSP-RM"); bus/gf100.c, devinit/gm107.c, fuse/gm107.c, gpio/gk104.c, i2c/gm200.c, instmem/nv50.c, privring/gm200.c, top/gk104.c (nvkm_gsp_rm(device->gsp) as a boolean). No GSP-RM interface is declared |
-| `include/nvkm/subdev/fault.h` (subset) | core/layout.h (nvkm_fault held by pointer), engine/device/priv.h (includes it), engine/device/user.c (device->fault->user is a struct nvkm_device_oclass), subdev/fault/ sources (fault->func, fault->subdev). nvkm_fault_data (filled by engine/fifo) is not here yet |
+| `include/nvkm/subdev/fault.h` (subset) | core/layout.h (nvkm_fault held by pointer), engine/device/priv.h (includes it), engine/device/user.c (device->fault->user is a struct nvkm_device_oclass), subdev/fault/ sources (fault->func, fault->subdev); struct nvkm_fault_data from engine/fifo/gm107.c, gf100.c, gp100.c and subdev/fault/gv100.c, tu102.c (the fields they fill: 64-bit inst/addr/time, byte-sized engine/valid/gpc/hub/access/client/reason) and gf100_fifo_mmu_fault_recover/nvkm_fifo_fault (what they read) |
+| `nvkm/engine/fifo/runl.h` | engine/fifo/runl.c (the functions it defines; the members nvkm_runl_new initialises and nvkm_runl_rc/_del/_add walk; nvkm_engn's members set by nvkm_runl_add); chan.c, cgrp.c, uchan.c, base.c (runl->mutex/changed/chan_nr/cgrp_nr/chid/engns; engn->func->bind/ctor/ctor2/ramht_add/ramht_del/chsw; nvkm_runl_find_engn; NVKM_CHAN_EVENT_ERRORED on chid->event); nv50.c (runl->mem/offset/func->size, nvkm_runl_first, nvkm_runl_foreach_cgrp, update/wait returning int); gf100.c, gk104.c, gk110.c, gm107.c, gv100.c, tu102.c, ga100.c (the nvkm_runl_func/nvkm_engn_func initialisers and the signatures of the functions in them; runl->runq[] filled up to ARRAY_SIZE; runl->inth, nonstall.vector/inth, chan, doorbell; engn->fault); cgrp.h and runq.h (RUNL_PRINT's argument order, as RUNQ_PRINT's) |
 | `nvkm/subdev/mmu/vmm.h` | subdev/mmu/vmm.c (walker internals: nvkm_vmm_pt, per-entry state bytes, PDE_SPARSE/INVALID, PFN bits, nvkm_vmm_in_managed_range, its exported functions, VMM_TRACE/DEBUG); vmmgf100.c, vmmgk104.c, vmmgm200.c (positional desc/page initialisers, nvkm_vmm_func members, VMM_WO064/FO064/SPAM, VMM_MAP_ITER_*, shared gf100/gk104/gm200 functions and tables); mmu/gf100.c and gm200.c (vmm constructors); vmmgp100.c (PFN bit uses, 128-bit write forms); vmmnv41.c, vmmnv44.c (32-bit write forms, ITER_DMA); vmmnv04.c (nv04_vmm_* signatures); engine/dma/usernv04.c (vmm->pd->pt[0]->memory) |
 | `nvkm/subdev/mmu/mem.h` | mmu/mem.c and memgf100.c (definitions), mmu/gf100.c, gm200.c, nv04.c, nv50.c (mmu_func.mem vram/umap slots), memnv04.c and memnv50.c (signatures), umem.c (calls nvkm_mem_new_type and nvkm_mem_map_host) |
 | `nvkm/subdev/mmu/ummu.h` (subset) | mmu/base.c (mmu->user.ctor = nvkm_ummu_new, a nvkm_device_oclass constructor). ummu.c itself is not built (glue/stubs.c) |
@@ -30,7 +31,10 @@ before the upstream include directories, plus `cleanroom/nvkm/<dir of the source
 | `include/nvif/if900d.h` | mmu/vmmgf100.c, memgf100.c, engine/fifo/gk104.c, engine/gr/gf100.c (gf100_vmm_map_vn/v0: vol, ro, priv, kind) |
 | `include/nvif/ifb00d.h` | mmu/vmmgm200.c (gm200_vmm_vn/v0.bigpage) |
 
-Choices the uses do not pin down (they are internal to nvkm, not an interface to anything outside it): the
+Choices the uses do not pin down (they are internal to nvkm, not an interface to anything outside it): in runl.h the
+order of members, runq[] holding 8 entries, the message prefixes of RUNL_PRINT/ENGN_PRINT and
+NVKM_CHAN_EVENT_ERRORED = bit 0 (an event bit, only compared with itself); in fault.h the widths of
+nvkm_fault_data's small fields. In vmm.h: the
 `VMM_MAP_ITER_*` iterators in vmm.h are an own design (a chain of contiguous chunks; the writer gets the longest
 run that fits); `nvkm_vmm_func.page` has 8 entries; the vmm per-entry state byte uses bits 0-5 as the small-page
 count, 0x40 valid, 0x80 sparse; the PFN encoding puts the byte address from bit 12 up and V/W/A/VRAM in bits 0-3
@@ -41,6 +45,10 @@ here (they are only filled by our own callers).
 function from it that built code calls, `nvkm_umem_search` (display DMA channels look up their push buffer by
 handle), is answered by the display client in `glue/anv_disp.c` from the memory it registered itself.
 
-Not written because nothing built needs them yet: `uvmm.h`, `include/nvif/if0008.h`,
+`nvkm/subdev/mmu/uvmm.h` is not needed either: `mmu/uvmm.c` (the NVIF user-VMM class) is not built. The fifo's
+channel class finds a channel's VMM with `nvkm_uvmm_search` (declared in the MIT `include/nvkm/subdev/mmu.h`), which
+the GPU user client in `glue/anv_gpu.c` answers from the VMMs it made itself.
+
+Not written because nothing built needs them yet: `include/nvif/if0008.h`,
 `if000b.h`, `if000c.h`, `if500b.h`, `ifc00d.h`, `include/nvif/{mem,mmu,vmm,user,timer,disp,fifo,clb069,push*}.h`,
-`nvkm/engine/fifo/runl.h`, `nvkm/subdev/acr/priv.h`, `nvkm/subdev/fault/priv.h`, `include/nvfw/{acr,pmu,sec2}.h`.
+`nvkm/subdev/acr/priv.h` (gr's firmware loader, with gr), `nvkm/subdev/fault/priv.h`, `include/nvfw/{acr,pmu,sec2}.h`.

@@ -38,7 +38,7 @@ F=(-target x86_64-apple-macos12 -mkernel -fno-builtin -nostdinc "-I$S" -DKERNEL 
 BID=$(cd "$HERE" && find src glue compat cleanroom build build.sh upstream/MANIFEST.tsv -type f | LC_ALL=C sort | xargs cat |
       sha256sum | cut -c1-12)
 F+=("-DDRV_BUILD_ID=\"$BID\"")
-for f in mk persist barcheck gpu fb edid; do
+for f in mk persist barcheck gpu fb edid gpusync gpuconn gpuclient; do
 	nice -n 15 clang++ "${F[@]}" -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions \
 		-mllvm -disable-atexit-based-global-dtor-lowering -c "$HERE/src/kext/$f.cpp" -o "$K/$f.o"
 done

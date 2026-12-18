@@ -70,3 +70,13 @@ int r535_instmem_new(const struct nvkm_instmem_func *func, struct nvkm_device *d
 	(void)func; (void)device; (void)type; (void)inst; (void)pimem;
 	return -ENODEV;
 }
+
+/* engine/sw/base.c: the PBDMA interrupt handlers (fifo gf100/nv04) offer a method that faulted to the software
+ * engine. sw is not built (its methods serve the DRM side's page-flip events, which our display client does without),
+ * so device->sw is NULL: nothing handles the method and the handler reports it, as for any unknown method. */
+#include <engine/sw.h>
+bool nvkm_sw_mthd(struct nvkm_sw *sw, int chid, int subc, u32 mthd, u32 data)
+{
+	(void)sw; (void)chid; (void)subc; (void)mthd; (void)data;
+	return false;
+}

@@ -26,8 +26,18 @@
  * to the GM20x chips (GM200 nv120, GM204 nv124, GM206 nv126) so that the build does not pull in every chipset's
  * constructors. Changes from base.c: the chip tables other than nv120/nv124/nv126 and their cases in the chipset
  * switch are removed (an unknown chipset now fails with -ENODEV, the NvEnableUnsupportedChipsets path is gone), and
- * the subdevs and engines milestone 1 does not construct are commented out in the three tables. Everything else
- * is base.c as imported.
+ * the subdevs and engines this build does not construct are commented out in the three tables. Everything else
+ * is base.c as imported. Constructed: milestone 1's (device init, display) and, for the GPU user client
+ * (glue/anv_gpu.c), fifo and the copy engines (ce, firmware-free on GM20x).
+ *
+ * gr + acr (3D and compute) are the next units: gm200_gr runs its context-switch falcons (FECS/GPCCS) from NVIDIA's
+ * signed images (nvidia/gm20x/gr/{fecs,gpccs}_{bl,inst,data,sig}.bin, sw_*.bin) loaded through acr
+ * (nvidia/gm20x/acr/{bl,ucode_load,ucode_unload}.bin, run on the PMU falcon, so pmu comes with it). They have to be
+ * fetched at build time from linux-firmware, pinned by SHA-256, never committed, and served by mk_firmware_get.
+ * Enabling them: uncomment .acr, .pmu and .gr below, add subdev/acr/, subdev/pmu/, the falcon library (nvkm/falcon/)
+ * and engine/gr/ (gf100..gm200 and their ctx*.c) to build/nvkm-sources.mk with clean-room nvkm/subdev/acr/priv.h,
+ * include/nvfw/{acr,pmu}.h and the rest of include/nvkm/core/falcon.h, and drop their stand-ins in stubs.c; then
+ * anv_gpu.c's runlist choice and class list pick gr up (their comments say where).
  *
  * Adding a commented-out unit back: uncomment its line and add its directory's files to build/nvkm-sources.mk,
  * e.g. pmu: subdev/pmu/{base,gf100,gk104,gk110,gk208,gm107,gm200,memx}.c plus the nvkm/falcon/ sources (and the falcon
@@ -94,10 +104,10 @@ nv120_chipset = {
 	.timer    = { 0x00000001, gk20a_timer_new },
 	.top      = { 0x00000001, gk104_top_new },
 	/* .volt     = { 0x00000001, gk104_volt_new }, */
-	/* .ce       = { 0x00000007, gm200_ce_new }, */
+	.ce       = { 0x00000007, gm200_ce_new },
 	.disp     = { 0x00000001, gm200_disp_new },
 	.dma      = { 0x00000001, gf119_dma_new },
-	/* .fifo     = { 0x00000001, gm200_fifo_new }, */
+	.fifo     = { 0x00000001, gm200_fifo_new },
 	/* .gr       = { 0x00000001, gm200_gr_new }, */
 	/* .nvdec    = { 0x00000001, gm107_nvdec_new }, */
 	/* .nvenc    = { 0x00000003, gm107_nvenc_new }, */
@@ -128,10 +138,10 @@ nv124_chipset = {
 	.timer    = { 0x00000001, gk20a_timer_new },
 	.top      = { 0x00000001, gk104_top_new },
 	/* .volt     = { 0x00000001, gk104_volt_new }, */
-	/* .ce       = { 0x00000007, gm200_ce_new }, */
+	.ce       = { 0x00000007, gm200_ce_new },
 	.disp     = { 0x00000001, gm200_disp_new },
 	.dma      = { 0x00000001, gf119_dma_new },
-	/* .fifo     = { 0x00000001, gm200_fifo_new }, */
+	.fifo     = { 0x00000001, gm200_fifo_new },
 	/* .gr       = { 0x00000001, gm200_gr_new }, */
 	/* .nvdec    = { 0x00000001, gm107_nvdec_new }, */
 	/* .nvenc    = { 0x00000003, gm107_nvenc_new }, */
@@ -162,10 +172,10 @@ nv126_chipset = {
 	.timer    = { 0x00000001, gk20a_timer_new },
 	.top      = { 0x00000001, gk104_top_new },
 	/* .volt     = { 0x00000001, gk104_volt_new }, */
-	/* .ce       = { 0x00000007, gm200_ce_new }, */
+	.ce       = { 0x00000007, gm200_ce_new },
 	.disp     = { 0x00000001, gm200_disp_new },
 	.dma      = { 0x00000001, gf119_dma_new },
-	/* .fifo     = { 0x00000001, gm200_fifo_new }, */
+	.fifo     = { 0x00000001, gm200_fifo_new },
 	/* .gr       = { 0x00000001, gm200_gr_new }, */
 	/* .nvdec    = { 0x00000001, gm107_nvdec_new }, */
 	/* .nvenc    = { 0x00000001, gm107_nvenc_new }, */

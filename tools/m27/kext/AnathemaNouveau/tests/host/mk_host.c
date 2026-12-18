@@ -432,6 +432,8 @@ struct mk_timer {
 	pthread_mutex_t mx;
 	unsigned gen;
 	int pending, running;
+	int threads;		/* armings whose thread has not finished: the last one frees a timer freed meanwhile */
+	int freed;
 };
 
 mk_timer *mk_timer_alloc(mk_thread_fn *fn, void *arg)
@@ -444,6 +446,18 @@ mk_timer *mk_timer_alloc(mk_thread_fn *fn, void *arg)
 }
 
 struct tarm { mk_timer *t; unsigned gen; uint64_t us; };
+static void timer_done(mk_timer *t)
+{
+	int last;
+	pthread_mutex_lock(&t->mx);
+	last = !--t->threads && t->freed;
+	pthread_mutex_unlock(&t->mx);
+	if (last) {
+		pthread_mutex_destroy(&t->mx);
+		free(t);
+	}
+}
+
 static void timer_thread(void *p)
 {
 	struct tarm a = *(struct tarm *)p;
@@ -452,6 +466,7 @@ static void timer_thread(void *p)
 	pthread_mutex_lock(&a.t->mx);
 	if (!a.t->pending || a.t->gen != a.gen) {
 		pthread_mutex_unlock(&a.t->mx);
+		timer_done(a.t);
 		return;
 	}
 	a.t->pending = 0;
@@ -461,6 +476,7 @@ static void timer_thread(void *p)
 	pthread_mutex_lock(&a.t->mx);
 	a.t->running = 0;
 	pthread_mutex_unlock(&a.t->mx);
+	timer_done(a.t);
 }
 
 void mk_timer_arm(mk_timer *t, uint64_t us)
@@ -472,6 +488,7 @@ void mk_timer_arm(mk_timer *t, uint64_t us)
 	a->t = t;
 	a->gen = t->gen;
 	a->us = us;
+	t->threads++;
 	pthread_mutex_unlock(&t->mx);
 	mk_thread_start(timer_thread, a);
 }
@@ -503,8 +520,17 @@ void mk_timer_cancel_wait(mk_timer *t)
 
 void mk_timer_free(mk_timer *t)
 {
-	/* a callback may still hold it in the tests only if they misuse it: leak rather than race */
-	if (t && !t->running && !t->pending) {
+	/* an arming's thread may not have run yet (cancelled timers too): the last one frees it then */
+	int now;
+	if (!t)
+		return;
+	pthread_mutex_lock(&t->mx);
+	t->pending = 0;
+	t->gen++;
+	t->freed = 1;
+	now = !t->threads;
+	pthread_mutex_unlock(&t->mx);
+	if (now) {
 		pthread_mutex_destroy(&t->mx);
 		free(t);
 	}

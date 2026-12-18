@@ -1,4 +1,4 @@
-# The upstream nvkm files built for milestone 1 (device init + display on GM20x), relative to
+# The upstream nvkm files built for milestone 1 (device init + display on GM20x) and the GPU user client (fifo, ce), relative to
 # upstream/linux/drivers/gpu/drm/nouveau/nvkm. Grouped by subdev; each group lists the GM20x implementation and
 # the older generations whose functions it reuses.
 NVKM_SRCS := \
@@ -23,4 +23,6 @@ NVKM_SRCS := \
   subdev/clk/pllnv04.c subdev/clk/pllgt215.c \
   engine/disp/base.c engine/disp/chan.c engine/disp/conn.c engine/disp/dp.c engine/disp/head.c engine/disp/ior.c engine/disp/outp.c engine/disp/hdmi.c engine/disp/uconn.c engine/disp/udisp.c engine/disp/uhead.c engine/disp/uoutp.c engine/disp/vga.c engine/disp/nv50.c engine/disp/g84.c engine/disp/g94.c engine/disp/gt200.c engine/disp/gt215.c engine/disp/gf119.c engine/disp/gk104.c engine/disp/gk110.c engine/disp/gm107.c engine/disp/gm200.c \
   engine/dma/base.c engine/dma/user.c engine/dma/usernv50.c engine/dma/usergf100.c engine/dma/usergf119.c engine/dma/gf119.c \
+  engine/fifo/base.c engine/fifo/cgrp.c engine/fifo/chan.c engine/fifo/chid.c engine/fifo/runl.c engine/fifo/runq.c engine/fifo/ucgrp.c engine/fifo/uchan.c engine/fifo/nv04.c engine/fifo/nv50.c engine/fifo/gf100.c engine/fifo/gk104.c engine/fifo/gk110.c engine/fifo/gk208.c engine/fifo/gm107.c engine/fifo/gm200.c \
+  engine/ce/gk104.c engine/ce/gm200.c \
 

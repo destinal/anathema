@@ -93,7 +93,8 @@ static void no_vbios(void)
 void device_tests(const char *trace_path)
 {
 	static const char *const m1[] = { "top", "pci", "bios", "devinit", "privring", "gpio", "i2c", "fuse", "mc",
-					  "bus", "timer", "imem", "fb", "ltc", "mmu", "bar", "disp", "dma" };
+					  "bus", "timer", "imem", "fb", "ltc", "mmu", "bar", "ce0", "ce1", "ce2", "disp",
+					  "dma", "fifo" };
 	struct fake_gpu *g;
 	struct anv_pci_desc d;
 	struct anv_device *dev = NULL;
@@ -134,7 +135,8 @@ void device_tests(const char *trace_path)
 			missing++;
 		}
 	}
-	snprintf(what, sizeof(what), "the %zu milestone-1 subdevs and engines were constructed, nothing else (%u)",
+	snprintf(what, sizeof(what), "the %zu subdevs and engines of milestone 1 and the GPU user client (copy engines, "
+		 "fifo) were constructed, nothing else (%u)",
 		 sizeof(m1) / sizeof(m1[0]), info.units);
 	t_result(missing == 0 && info.units == sizeof(m1) / sizeof(m1[0]), what, NULL);
 	first = fake_log_find(g, 0, 0x000000);
@@ -164,9 +166,15 @@ void device_tests(const char *trace_path)
 		disp_tests(dev, g);
 		anv_device_info(dev, &info);
 		print_units(&info);
-		t_result(info.units == sizeof(m1) / sizeof(m1[0]) && info.unit[info.units - 2].oneinit_done &&
-			 !strcmp(info.unit[info.units - 2].name, "disp"),
-			 "the display engine's one-time init ran when the display client first used it", NULL);
+		{
+			int disp_once = 0;
+			for (unsigned j = 0; j < info.units; j++)
+				if (!strcmp(info.unit[j].name, "disp"))
+					disp_once = info.unit[j].oneinit_done;
+			t_result(info.units == sizeof(m1) / sizeof(m1[0]) && disp_once,
+				 "the display engine's one-time init ran when the display client first used it", NULL);
+		}
+		gpu_tests(dev, g);
 	} else {
 		printf("#   anv_device_init returned %d; the log lines that tell why (repeats left out):\n", ret);
 		for (int i = 0; i < nlines; i++) {

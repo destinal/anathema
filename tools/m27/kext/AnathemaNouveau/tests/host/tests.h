@@ -8,4 +8,5 @@ void device_tests(const char *trace_path);
 struct anv_device;
 struct fake_gpu;
 void disp_tests(struct anv_device *dev, struct fake_gpu *g);	/* test_disp.c, after anv_device_init */
+void gpu_tests(struct anv_device *dev, struct fake_gpu *g);	/* test_gpu.c, after the display tests */
 #endif

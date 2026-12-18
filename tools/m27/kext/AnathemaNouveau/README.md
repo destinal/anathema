@@ -6,7 +6,9 @@ later. The end goal is a Metal-capable driver: AnathemaMetal on Mesa's NVK, thro
 NVClean) and a Darwin backend for NVK. Only nvkm, nouveau's hardware layer, is ported; nothing of Linux's DRM layer.
 
 **Status (18 Dec 2026): nothing has run on a card; no card is fitted anywhere yet.** On the host, nvkm's device init
-for GM204 and our display client run against a fake register file and a synthetic VBIOS (45 tests). In QEMU, a
+for GM204, our display client and the GPU user client (AnathemaGPU 1.0: buffer objects, VM_BIND with sparse ranges,
+copy-engine channels and EXEC, timeline syncs; no 3D/compute until gr and its signed firmware) run against a fake
+register file and a synthetic VBIOS (95 tests). In QEMU, a
 collection with the kext boots exactly as without it (TESTPLAN Q1). See [docs/DESIGN.md](docs/DESIGN.md) and
 [docs/TESTPLAN.md](docs/TESTPLAN.md) (VFIO passthrough of a GTX 970 first, then the Dell lab). Boot args: `anv=1`
 turns the driver on; `anv_stop=probe|create|init|disp|edid`, `anv_timeout=S`, `anv_cfg=`, `anv_dbg=`.
@@ -19,7 +21,9 @@ turns the driver on; `anv_stop=probe|create|init|disp|edid`, `anv_timeout=S`, `a
 | `tools/import-nouveau.sh` | the import, with the licence check; `--check` verifies upstream/ | MIT |
 | `cleanroom/` | replacements for nouveau headers that carry no licence notice upstream, written from their MIT users only | MIT |
 | `compat/` | the Linux kernel API subset nvkm needs, on `src/os/mk.h` | MIT (ported parts: see `compat/THIRD_PARTY.md`) |
-| `glue/` | GM20x chip table and the plain-C API the kext calls (`anv_*`) | MIT |
+| `glue/` | GM20x chip table and the plain-C API the kext calls (`anv_*`; `anv_gpu.h` for the user client) | MIT |
+| `src/uapi/AnathemaGPU.h` | the GPU user-client interface shared with NVClean (a copy of its binding header) | MIT |
+| `src/kext/gpu{sync,conn,client}.*` | the user client: NVClean's sync objects (`gpusync`, copied) and user-client logic (`gpuconn`, adapted, host-tested), the IOUserClient around it (`gpuclient`) | MIT (from NVClean) |
 | `src/os/mk.h`, `src/kext/{mk,persist,barcheck}.cpp` | NVClean's OS boundary and reset-surviving record, with this driver's names (`driver_id.h`) | MIT (from NVClean) |
 | `build/` | nvkm as LLVM bitcode, internalised to the `anv_*` API, one Mach-O object; host build for tests | MIT |
 | `tests/host/` | unit tests on Linux against a fake register file | MIT |

@@ -14,6 +14,7 @@
 #include "kext.h"
 #include "gpu.h"
 #include "driver_id.h"
+#include "../uapi/AnathemaGPU.h"
 
 static_assert(sizeof(IOService) == 0x88, "IOService size differs from the 27.3 KDK");
 static_assert(sizeof(IOPCIDevice) == 0xb8, "IOPCIDevice size differs from the 27.3 KDK");
@@ -85,6 +86,8 @@ void AnathemaNouveauGPU::shutDown()
 {
     if (!dev) return;
     mk_breadcrumb("shut down");
+    removeProperty(AGPU_SERVICE_PROPERTY);
+    endClients();               // their channels and memory go before nvkm's
     int r = anv_device_fini(dev, 0);
     anv_device_destroy(&dev);
     mk_log("nvkm shut down (fini %d)", r);
@@ -172,7 +175,7 @@ void AnathemaNouveauGPU::thread(void *arg)
     if (!g->up) g->displayFn(g->displayCtx, nullptr);
     g->running = false;
     screen_start_pending(false);
-    if (g->up) g->registerService();
+    if (g->up) { g->publishInterface(); g->registerService(); }
     mk_log("start over after %llu ms: %s", (mk_now_ns() - t0) / 1000000, result);
     persist_result(result);
     persist_close();

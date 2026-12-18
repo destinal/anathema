@@ -328,6 +328,7 @@ struct fake_gpu *fake_gpu_new(uint32_t boot0)
 	fake_reg_set(g, 0x02240c, 0x00000002);	/* devinit has run (the option ROM POSTed the card, as for the boot GPU) */
 	board_config(g);
 	fake_disp_attach(g);
+	fake_fifo_attach(g);
 	cur = g;
 	return g;
 }
@@ -337,6 +338,7 @@ void fake_gpu_free(struct fake_gpu *g)
 	if (cur == g)
 		cur = NULL;
 	fake_disp_detach();
+	fake_fifo_detach();
 	munmap(g->bar0, FAKE_BAR0_SIZE);
 	munmap(g->bar1, FAKE_BAR1_SIZE);
 	munmap(g->bar3, FAKE_BAR3_SIZE);

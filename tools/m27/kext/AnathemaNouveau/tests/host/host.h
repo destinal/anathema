@@ -61,6 +61,13 @@ void fake_disp_stall(int chid, int stall);		/* GET stops following PUT */
 const struct fake_disp_mthd *fake_disp_methods(int chid, size_t *n);	/* every method the channel received */
 void fake_disp_methods_clear(void);
 
+/* the host interface (fakefifo.c): see there */
+void fake_fifo_attach(struct fake_gpu *g);
+void fake_fifo_detach(void);
+uint32_t fake_fifo_pmc(struct fake_gpu *g);		/* PMC bits the fifo has pending */
+int fake_fifo_nonstall(void);				/* raise the non-stall interrupt */
+int fake_fifo_mmu_fault(int unit, uint64_t inst);	/* an MMU fault on the channel whose instance block is at inst */
+
 /* used by mk_host.c */
 void *fake_bar_map(uint64_t phys, uint64_t size);
 uint32_t fake_pci_read(mk_pci *p, uint32_t off, int width);

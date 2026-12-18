@@ -160,6 +160,7 @@ int anv_device_fini(struct anv_device *adev, int suspend)
 	int ret;
 	/* the display client's channels and objects go first: they hold engine references and VRAM */
 	anv_disp_teardown(adev, 0);
+	anv_gpu_teardown(adev);
 	ret = nvkm_device_fini(&adev->npci.device, suspend ? NVKM_SUSPEND : NVKM_POWEROFF);
 	adev->inited = 0;
 	return ret;
@@ -172,6 +173,7 @@ void anv_device_destroy(struct anv_device **padev)
 	if (!adev)
 		return;
 	anv_disp_teardown(adev, 1);
+	anv_gpu_teardown(adev);
 	device = &adev->npci.device;
 	nvkm_device_del(&device);
 	lk_free_irq(adev->pdev.irq, NULL);

@@ -33,6 +33,9 @@ public:
     bool timedOut() const { return late; }
 
     bool start(IOService *provider) override;
+    // The GPU user client (gpuclient.cpp): AGPU_CLIENT_TYPE opens a connection once the device is up.
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+                           IOUserClient **handler) override;
     void stop(IOService *provider) override;
     void free() override;
 
@@ -51,6 +54,8 @@ private:
     volatile bool running, late, up;
     bool setUpInterrupt();
     void shutDown();
+    void publishInterface();    // AGPU_SERVICE_PROPERTY once the device can take clients (gpuclient.cpp)
+    void endClients();          // ends every open user client before nvkm goes down (gpuclient.cpp)
     static void interrupt(OSObject *owner, IOInterruptEventSource *src, int count);
     static void thread(void *arg);
     static void timeLimit(void *arg);
