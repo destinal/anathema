@@ -2964,8 +2964,8 @@ mod uefi_app {
         }
         // \anathema\xhv: run the kernel under the lab hypervisor (hv.rs); everything it needs is set aside now
         #[cfg(feature = "hv")]
-        let hv_prep = if fs.try_exists(cstr16!("\\anathema\\xhv")).unwrap_or(false) {
-            match hv::prepare() {
+        let hv_prep = if let Ok(opts) = fs.read(cstr16!("\\anathema\\xhv")) {
+            match hv::prepare(&String::from_utf8_lossy(&opts)) {
                 Ok(p) => {
                     let d = hv::describe(&p);
                     println!("{}", d);

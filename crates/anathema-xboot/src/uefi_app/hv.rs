@@ -19,6 +19,8 @@ const STACK_PAGES: u64 = 8;
 pub struct Prep {
     block: u64,
     image: (u64, u64),
+    /// `test=triple` in \\anathema\\xhv: make the guest triple-fault at its first instruction (tests the stop path)
+    test_triple: bool,
 }
 
 #[repr(C)]
@@ -43,6 +45,12 @@ pub struct Regs {
 static NMI_PENDING: AtomicBool = AtomicBool::new(false);
 static mut LAYOUT: Layout = Layout::new();
 static mut VPID_ALL: bool = false;
+static mut BLOCK: u64 = 0;
+const CTX_OFF: u64 = 0x7000;
+const RESULT_OFF: u64 = 0x7800;
+/// staging for REQ_MEMWRITE: the data is checked before anything is written
+const STAGE_OFF: u64 = 0x10000;
+const STAGE_LEN: u64 = 0x10000;
 
 fn rdmsr(m: u32) -> u64 {
     let (lo, hi): (u32, u32);
@@ -82,7 +90,7 @@ fn kv(k: &str, v: u64) {
 }
 
 /// Pre-ExitBootServices: checks the CPU, reserves the hypervisor's memory, notes where this image is.
-pub fn prepare() -> Result<Prep, &'static str> {
+pub fn prepare(opts: &str) -> Result<Prep, &'static str> {
     if cpuid(1, 0)[2] & (1 << 5) == 0 {
         return Err("no VMX on this CPU");
     }
@@ -115,7 +123,8 @@ pub fn prepare() -> Result<Prep, &'static str> {
     }
     .map_err(|_| "no loaded image protocol")?;
     let (base, size) = li.info();
-    Ok(Prep { block, image: (base as u64, size) })
+    let test_triple = opts.split_whitespace().any(|o| o == "test=triple");
+    Ok(Prep { block, image: (base as u64, size), test_triple })
 }
 
 pub fn describe(p: &Prep) -> alloc::string::String {
@@ -325,9 +334,225 @@ fn dump_and_stop(why: &str, r: Option<&Regs>) -> ! {
         kv("r14", r.r14);
         kv("r15", r.r15);
     }
-    say("\nxhv: the machine is held here (no reset); power-cycle it to go on\n");
+    let ctx = fill_ctx(why, r);
+    say("\nxhv: the machine is held here (no reset). The m1n1 proxy answers on COM1: REQ_BOOT START_HV with the\n");
+    say("xhv: context at");
+    kv("ctx", ctx);
+    say("; tools/xhv/m1n1x/xhv_stop.py reads it. P_REBOOT resets.\n");
+    serve(reason as u32, ctx)
+}
+
+fn fill_ctx(why: &str, r: Option<&Regs>) -> u64 {
+    let pa = unsafe { BLOCK } + CTX_OFF;
+    let c = unsafe { &mut *(pa as *mut x::Ctx) };
+    *c = x::Ctx::default();
+    c.magic = x::CTX_MAGIC;
+    c.exit_reason = vmread(x::EXIT_REASON);
+    c.exit_qual = vmread(x::EXIT_QUAL);
+    c.guest_phys = vmread(x::GUEST_PHYS_ADDR);
+    c.guest_linear = vmread(x::GUEST_LINEAR_ADDR);
+    if let Some(r) = r {
+        c.gpr = [r.rax, r.rcx, r.rdx, r.rbx, 0, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15];
+    }
+    c.gpr[4] = vmread(x::GUEST_RSP);
+    c.rip = vmread(x::GUEST_RIP);
+    c.rflags = vmread(x::GUEST_RFLAGS);
+    c.cr0 = vmread(x::GUEST_CR0);
+    unsafe { asm!("mov {}, cr2", out(reg) c.cr2, options(nomem, nostack)) };
+    c.cr3 = vmread(x::GUEST_CR3);
+    c.cr4 = vmread(x::GUEST_CR4);
+    c.efer = vmread(x::GUEST_EFER);
+    c.dr7 = vmread(x::GUEST_DR7);
+    let segs = [
+        (x::GUEST_ES_SEL, x::GUEST_ES_BASE, x::GUEST_ES_LIMIT, x::GUEST_ES_AR),
+        (x::GUEST_CS_SEL, x::GUEST_CS_BASE, x::GUEST_CS_LIMIT, x::GUEST_CS_AR),
+        (x::GUEST_SS_SEL, x::GUEST_SS_BASE, x::GUEST_SS_LIMIT, x::GUEST_SS_AR),
+        (x::GUEST_DS_SEL, x::GUEST_DS_BASE, x::GUEST_DS_LIMIT, x::GUEST_DS_AR),
+        (x::GUEST_FS_SEL, x::GUEST_FS_BASE, x::GUEST_FS_LIMIT, x::GUEST_FS_AR),
+        (x::GUEST_GS_SEL, x::GUEST_GS_BASE, x::GUEST_GS_LIMIT, x::GUEST_GS_AR),
+        (x::GUEST_LDTR_SEL, x::GUEST_LDTR_BASE, x::GUEST_LDTR_LIMIT, x::GUEST_LDTR_AR),
+        (x::GUEST_TR_SEL, x::GUEST_TR_BASE, x::GUEST_TR_LIMIT, x::GUEST_TR_AR),
+    ];
+    for (i, (a, b, l, ar)) in segs.iter().enumerate() {
+        c.seg[i] = [vmread(*a), vmread(*b), vmread(*l), vmread(*ar)];
+    }
+    c.gdtr = [vmread(x::GUEST_GDTR_BASE), vmread(x::GUEST_GDTR_LIMIT)];
+    c.idtr = [vmread(x::GUEST_IDTR_BASE), vmread(x::GUEST_IDTR_LIMIT)];
+    c.idt_vectoring = [vmread(x::IDT_VECTORING_INFO), vmread(x::IDT_VECTORING_ERRCODE)];
+    c.exit_intr = [vmread(x::EXIT_INTR_INFO), vmread(x::EXIT_INTR_ERRCODE)];
+    c.interruptibility = vmread(x::GUEST_INTERRUPTIBILITY);
+    c.activity = vmread(x::GUEST_ACTIVITY);
+    c.instr_len = vmread(x::EXIT_INSTR_LEN);
+    c.entry_ctls = vmread(x::ENTRY_CTLS);
+    c.tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    use anathema_xboot::patches::{LOG_AREA_PA, LOG_HDR_LEN, LOG_PANIC_LEN, LOG_RING_LEN, LOG_SERIAL_LEN};
+    c.log_area = [LOG_AREA_PA, LOG_HDR_LEN, LOG_RING_LEN, LOG_PANIC_LEN, LOG_SERIAL_LEN];
+    let n = why.len().min(63);
+    c.why[..n].copy_from_slice(&why.as_bytes()[..n]);
+    pa
+}
+
+// ---------------------------------------------------------------- the m1n1 proxy on a stopped guest
+
+fn uart_put(b: u8) {
+    for _ in 0..1_000_000 {
+        let st: u8;
+        unsafe { asm!("in al, dx", out("al") st, in("dx") 0x3fdu16, options(nomem, nostack)) };
+        if st & 0x20 != 0 {
+            break;
+        }
+    }
+    unsafe { asm!("out dx, al", in("dx") 0x3f8u16, in("al") b, options(nomem, nostack)) };
+}
+
+fn uart_get() -> Option<u8> {
+    let st: u8;
+    unsafe { asm!("in al, dx", out("al") st, in("dx") 0x3fdu16, options(nomem, nostack)) };
+    (st & 1 != 0).then(|| {
+        let b: u8;
+        unsafe { asm!("in al, dx", out("al") b, in("dx") 0x3f8u16, options(nomem, nostack)) };
+        b
+    })
+}
+
+fn uart_get_wait() -> u8 {
     loop {
-        unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+        if let Some(b) = uart_get() {
+            return b;
+        }
+    }
+}
+
+fn send(b: &[u8]) {
+    for &c in b {
+        uart_put(c);
+    }
+}
+
+fn result(data: &[u8]) -> u64 {
+    let pa = unsafe { BLOCK } + RESULT_OFF;
+    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), pa as *mut u8, data.len().min(0x800)) };
+    data.len() as u64
+}
+
+fn proxy(op: u64, a: [u64; 6], reason: u32, ctx: u64) -> (i64, u64) {
+    use anathema_xboot::console::cmd as c;
+    unsafe {
+        match op {
+            c::P_NOP => (0, 0),
+            0x104 => (0, core::ptr::read_volatile(a[0] as *const u64)),
+            0x105 => (0, core::ptr::read_volatile(a[0] as *const u32) as u64),
+            0x106 => (0, core::ptr::read_volatile(a[0] as *const u16) as u64),
+            0x107 => (0, core::ptr::read_volatile(a[0] as *const u8) as u64),
+            0x100 => {
+                core::ptr::write_volatile(a[0] as *mut u64, a[1]);
+                (0, 0)
+            }
+            0x101 => {
+                core::ptr::write_volatile(a[0] as *mut u32, a[1] as u32);
+                (0, 0)
+            }
+            0x102 => {
+                core::ptr::write_volatile(a[0] as *mut u16, a[1] as u16);
+                (0, 0)
+            }
+            0x103 => {
+                core::ptr::write_volatile(a[0] as *mut u8, a[1] as u8);
+                (0, 0)
+            }
+            c::P_REBOOT => {
+                // 0xCF9: 0x06 full reset, 0x04 (a0 = 1) CPU-only reset that leaves RAM alone
+                let v: u8 = if a[0] == 1 { 0x04 } else { 0x06 };
+                asm!("out dx, al", in("dx") 0xcf9u16, in("al") v, options(nomem, nostack));
+                (0, 0)
+            }
+            c::P_X_RDMSR => (0, rdmsr(a[0] as u32)),
+            c::P_X_CPUID => {
+                let v = cpuid(a[0] as u32, a[1] as u32);
+                let mut b = [0u8; 16];
+                for i in 0..4 {
+                    b[i * 4..i * 4 + 4].copy_from_slice(&v[i].to_le_bytes());
+                }
+                (0, result(&b))
+            }
+            c::P_X_IN8 => {
+                let v: u8;
+                asm!("in al, dx", out("al") v, in("dx") a[0] as u16, options(nomem, nostack));
+                (0, v as u64)
+            }
+            c::P_X_OUT8 => {
+                asm!("out dx, al", in("dx") a[0] as u16, in("al") a[1] as u8, options(nomem, nostack));
+                (0, 0)
+            }
+            c::P_X_INFO => (0, 1 | 1 << 8 | 3 << 16 | 64 << 32),
+            c::P_X_RESULT => (0, BLOCK + RESULT_OFF),
+            // m1n1's P_HV_TRANSLATE (0xc03): guest virtual to guest physical through the guest's page tables
+            0xc03 => {
+                let cx = &*(ctx as *const x::Ctx);
+                let read = |pa: u64| Some(core::ptr::read_volatile(pa as *const u64));
+                (0, x::translate(&read, cx.cr0, cx.cr3, cx.efer, a[0]).unwrap_or(u64::MAX))
+            }
+            // ours: where the stopped guest's context is, and why it stopped
+            0x8100 => (0, ctx),
+            0x8101 => (0, reason as u64),
+            _ => (-1, 0),
+        }
+    }
+}
+
+/// The stopped guest's proxy: answers the xconsole wake sequence and m1n1 1.9.9 requests on COM1, for ever.
+fn serve(reason: u32, ctx: u64) -> ! {
+    use anathema_xboot::console::proto::{self as p, Fed, Framer, Reply};
+    use anathema_xboot::console::wake::{Matcher, CODE_WOKEN};
+    let hello = |r: u32| {
+        send(&Reply::boot(p::START_BOOT, CODE_WOKEN, 0).encode());
+        send(&Reply::boot(p::START_HV, r, ctx).encode());
+    };
+    hello(reason);
+    let mut fr = Framer::new();
+    let mut wake = Matcher::default();
+    loop {
+        let b = uart_get_wait();
+        if wake.feed(b) {
+            hello(reason);
+            fr.reset();
+            continue;
+        }
+        match fr.feed(b) {
+            Fed::Packet(req) => match req.kind {
+                p::REQ_NOP => send(&Reply::features(0).encode()),
+                p::REQ_PROXY => {
+                    let (st, rv) = proxy(req.opcode(), req.args(), reason, ctx);
+                    send(&Reply::proxy(req.opcode(), st, rv).encode());
+                }
+                p::REQ_MEMREAD => {
+                    let (addr, size) = (req.addr(), req.size().min(16 << 20));
+                    let data = unsafe { core::slice::from_raw_parts(addr as *const u8, size as usize) };
+                    send(&Reply::mem(p::REQ_MEMREAD, p::ST_OK, p::checksum(data)).encode());
+                    send(data);
+                }
+                p::REQ_MEMWRITE => {
+                    let (addr, size, sum) = (req.addr(), req.size(), req.dchecksum());
+                    if size > STAGE_LEN {
+                        send(&Reply::mem(p::REQ_MEMWRITE, p::ST_INVAL, 0).encode());
+                        continue;
+                    }
+                    let stage = unsafe { core::slice::from_raw_parts_mut((BLOCK + STAGE_OFF) as *mut u8, size as usize) };
+                    for x in stage.iter_mut() {
+                        *x = uart_get_wait();
+                    }
+                    if p::checksum(stage) != sum {
+                        send(&Reply::mem(p::REQ_MEMWRITE, p::ST_CSUMERR, 0).encode());
+                    } else {
+                        unsafe { core::ptr::copy_nonoverlapping(stage.as_ptr(), addr as *mut u8, size as usize) };
+                        send(&Reply::mem(p::REQ_MEMWRITE, p::ST_OK, sum).encode());
+                    }
+                }
+                k => send(&Reply::new(k, p::ST_BADCMD).encode()),
+            },
+            Fed::BadChecksum(k) => send(&Reply::new(k, p::ST_CSUMERR).encode()),
+            _ => {}
+        }
     }
 }
 
@@ -553,9 +778,10 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
 
     // block: 0 gdt+tss, 1 idt, 2 vmxon, 3 vmcs, 4-5 io bitmaps, 6 msr bitmap, 8.. stack, then tables
     let b = p.block;
+    BLOCK = b;
     let (gdt, tss, idt, vmxon, vmcs, io_a, io_b, msrbm) = (b, b + 0x100, b + 0x1000, b + 0x2000, b + 0x3000, b + 0x4000, b + 0x5000, b + 0x6000);
     let stack_top = b + 0x8000 + STACK_PAGES * 4096;
-    let mut bump = Bump { next: stack_top, end: b + BLOCK_PAGES as u64 * 4096 };
+    let mut bump = Bump { next: b + STAGE_OFF + STAGE_LEN, end: b + BLOCK_PAGES as u64 * 4096 };
 
     // host page tables: identity, 1 GiB pages when the CPU has them, else 2 MiB pages for the first 64 GiB
     let gb_pages = cpuid(0x8000_0001, 0)[3] & (1 << 26) != 0;
@@ -776,6 +1002,12 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
     vmwrite(x::GUEST_INTERRUPTIBILITY, 0);
     vmwrite(x::GUEST_ACTIVITY, 0);
     vmwrite(x::GUEST_PENDING_DBG, 0);
+    if p.test_triple {
+        // test only: an exception with an empty IDT cannot be delivered, so the first instruction triple-faults
+        vmwrite(x::GUEST_IDTR_LIMIT, 0);
+        core::ptr::write_volatile(entry as u64 as *mut [u8; 2], [0x0f, 0x0b]);
+        say("xhv: test=triple: ud2 at the kernel entry, empty IDT\n");
+    }
 
     say("xhv: launching the guest:");
     kv("entry", entry as u64);

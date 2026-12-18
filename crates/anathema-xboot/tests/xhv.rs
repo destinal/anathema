@@ -121,3 +121,35 @@ fn cpuid_hides_vmx() {
     assert_eq!(filter_cpuid(1, [1, 2, 0xffff_ffff, 4])[2], 0xffff_ffdf);
     assert_eq!(filter_cpuid(7, [1, 2, 0xffff_ffff, 4])[2], 0xffff_ffff);
 }
+
+#[test]
+fn ctx_layout_matches_the_host_decoder() {
+    // tools/xhv/m1n1x/xhv_ctx.py decodes these offsets
+    let c = Ctx::default();
+    let base = &c as *const Ctx as usize;
+    assert_eq!(&c.gpr as *const _ as usize - base, 48);
+    assert_eq!(&c.rip as *const _ as usize - base, 176);
+    assert_eq!(&c.seg as *const _ as usize - base, 240);
+    assert_eq!(&c.log_area as *const _ as usize - base, 600);
+    assert_eq!(std::mem::size_of::<Ctx>(), 704);
+}
+
+#[test]
+fn guest_page_walk() {
+    // pml4 at 0x1000 -> pdpt 0x2000 -> pd 0x3000 (one 2 MiB page) and -> pt 0x4000 (one 4 KiB page)
+    let mut m = HashMap::new();
+    let va4k = 0xffff_ff80_0010_1234u64;
+    let va2m = 0xffff_ff80_0060_0abcu64;
+    let ix = |va: u64, s: u32| (va >> s) & 511;
+    m.insert(0x1000 + ix(va4k, 39) * 8, 0x2003u64);
+    m.insert(0x2000 + ix(va4k, 30) * 8, 0x3003);
+    m.insert(0x3000 + ix(va4k, 21) * 8, 0x4003);
+    m.insert(0x4000 + ix(va4k, 12) * 8, 0x0055_5000 | 3);
+    m.insert(0x3000 + ix(va2m, 21) * 8, 0x0120_0000 | 0x83);
+    let read = |pa: u64| m.get(&pa).copied().or(Some(0));
+    let (cr0, efer) = (1 << 31 | 1, 1 << 10 | 1 << 8);
+    assert_eq!(translate(&read, cr0, 0x1000, efer, va4k), Some(0x0055_5234));
+    assert_eq!(translate(&read, cr0, 0x1000, efer, va2m), Some(0x0120_0abc));
+    assert_eq!(translate(&read, cr0, 0x1000, efer, 0xffff_ff80_4000_0000), None);
+    assert_eq!(translate(&read, 1, 0x1000, 0, 0x1234), Some(0x1234));
+}

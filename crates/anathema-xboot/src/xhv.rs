@@ -434,3 +434,77 @@ pub fn filter_cpuid(leaf: u32, regs: [u32; 4]) -> [u32; 4] {
     }
     r
 }
+
+/// What a stopped guest looked like, at a fixed place in the hypervisor's memory; the host reads it with
+/// REQ_MEMREAD after a REQ_BOOT(START_HV, exit reason, address of this). All u64, little-endian; tools/xhv/m1n1x
+/// decodes it by these names in this order.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Ctx {
+    /// b"XHVCTX01"
+    pub magic: u64,
+    pub cpu: u64,
+    pub exit_reason: u64,
+    pub exit_qual: u64,
+    pub guest_phys: u64,
+    pub guest_linear: u64,
+    /// rax rcx rdx rbx rsp rbp rsi rdi r8-r15, in the CPU's register-number order
+    pub gpr: [u64; 16],
+    pub rip: u64,
+    pub rflags: u64,
+    pub cr0: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub efer: u64,
+    pub dr7: u64,
+    /// es cs ss ds fs gs ldtr tr: selector, base, limit, access rights
+    pub seg: [[u64; 4]; 8],
+    pub gdtr: [u64; 2],
+    pub idtr: [u64; 2],
+    pub idt_vectoring: [u64; 2],
+    pub exit_intr: [u64; 2],
+    pub interruptibility: u64,
+    pub activity: u64,
+    pub instr_len: u64,
+    pub entry_ctls: u64,
+    pub tsc: u64,
+    /// xboot's log area: physical address, header, kernel log ring, panic buffer and kprintf ring lengths
+    pub log_area: [u64; 5],
+    /// why the guest was stopped, NUL-padded text
+    pub why: [u8; 64],
+}
+
+impl Default for Ctx {
+    fn default() -> Self {
+        // all zero is a valid Ctx: plain integers only
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+pub const CTX_MAGIC: u64 = u64::from_le_bytes(*b"XHVCTX01");
+
+/// A guest virtual address to guest physical, by walking the guest's own page tables (4-level long mode; with
+/// paging off the address is physical). `read` fetches a u64 of guest-physical memory.
+pub fn translate(read: &dyn Fn(u64) -> Option<u64>, cr0: u64, cr3: u64, efer: u64, va: u64) -> Option<u64> {
+    if cr0 & (1 << 31) == 0 {
+        return Some(va);
+    }
+    if efer & (1 << 10) == 0 {
+        return None; // 32-bit paging: xnu never runs like that past its first instructions
+    }
+    const ADDR: u64 = 0x000f_ffff_ffff_f000;
+    let mut table = cr3 & ADDR;
+    for (level, shift) in [(4, 39u32), (3, 30), (2, 21), (1, 12)] {
+        let e = read(table + ((va >> shift) & 511) * 8)?;
+        if e & 1 == 0 {
+            return None;
+        }
+        if level == 1 || ((level == 3 || level == 2) && e & (1 << 7) != 0) {
+            let mask = (1u64 << shift) - 1;
+            return Some((e & ADDR & !mask) | (va & mask));
+        }
+        table = e & ADDR;
+    }
+    None
+}

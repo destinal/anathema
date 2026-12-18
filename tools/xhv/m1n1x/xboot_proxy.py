@@ -60,6 +60,20 @@ class XbootProxy(M1N1Proxy):
             self.iface.writemem(p + i, data[i:i + 0x10000])
         self.request(self.P_X_LOAD_IMAGE, p, len(data))
 
+    P_X_HV_CTX, P_X_HV_REASON = 0x8100, 0x8101
+    P_HV_TRANSLATE = 0xC03
+
+    def hv_ctx(self):
+        """The stopped guest's context (xhv_ctx.decode) and its address."""
+        import xhv_ctx
+        pa = self.request(self.P_X_HV_CTX)
+        return xhv_ctx.decode(self.iface.readmem(pa, xhv_ctx.SIZE)), pa
+
+    def translate(self, va):
+        """Guest virtual -> guest physical through the stopped guest's page tables (None if not mapped)."""
+        pa = self.request(self.P_HV_TRANSLATE, va)
+        return None if pa == (1 << 64) - 1 else pa
+
     def x_boot(self, next_stop=False):
         return self.request(self.P_X_BOOT, 1 if next_stop else 0)
 
@@ -89,6 +103,11 @@ def wake(iface, timeout=60.0):
                         woken = True
                     elif reason == START.BOOT:
                         return STOPS.get(code, str(code))
+                    elif reason == START.HV:
+                        # the hypervisor stopped the guest: code = VM exit reason, info = context address
+                        info = struct.unpack("<Q", pkt[16:24])[0]
+                        iface.hv_stop = (code, info)
+                        return "hv"
                     i = buf.find(b"\xff\x55\xaa\x04")
                 else:
                     i = buf.find(b"\xff\x55\xaa\x04", i + 1)
