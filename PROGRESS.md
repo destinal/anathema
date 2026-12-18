@@ -40,6 +40,10 @@ Target: macOS 27.3, the final release (26C62). The QEMU column was re-booted on 
 
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
 
+### 2026-12-18
+
+- Lab debug loader (fork branch `agent/xhv`, `--features debug`; the release build's code is unchanged, `tools/xhv/release-identity.sh`): a thin VT-x hypervisor in xboot runs macOS 27.3 (26C62) as a guest. QEMU with nested VT-x, boot CPU virtualized: Finder desktop. All CPUs (APs parked in wait-for-SIPI, xnu's SIPI emulated): reaches launchd with "Started cpu 1" inside the guest. A forced triple fault stops the guest instead of resetting and serves the m1n1 1.9.9 proxy on COM1 (context, memory, page walk, reset), read with m1n1's own proxyclient. Lab netboot (signed manifest over PXE/TFTP, proxy DHCP for one MAC) works in a namespace test rig. Not run on real hardware yet.
+
 ### 2026-12-17
 
 - [Ryzen 5 5500 / A520MHP](docs/hardware.md#tested-machines), native, 26C5056a on SATA, `e66dbbc` loader plus the `4d5fa89` console fallback: the desktop came up with `cpus=2`, `cpus=4` and no `cpus=` limit, one boot each. Tester photos show `hw.ncpu` 4 and 12 in Terminal. `hw.activecpu`, load and long-term stability are not checked yet.
