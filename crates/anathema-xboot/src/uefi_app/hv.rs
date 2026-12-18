@@ -325,6 +325,7 @@ pub fn describe(p: &Prep) -> alloc::string::String {
 }
 
 /// Pages out of the reserved block, already zeroed.
+#[derive(Clone, Copy)]
 struct Bump {
     next: u64,
     end: u64,
@@ -709,6 +710,167 @@ fn send(b: &[u8]) {
     }
 }
 
+static LINK_LOCK: AtomicBool = AtomicBool::new(false);
+
+/// Bytes that must reach the host in one piece (an event packet, a guest console byte) while other CPUs also send.
+fn send_locked(b: &[u8]) {
+    while LINK_LOCK.compare_exchange(false, true, SeqCst, SeqCst).is_err() {
+        core::hint::spin_loop();
+    }
+    send(b);
+    LINK_LOCK.store(false, SeqCst);
+}
+
+/// m1n1's REQ_EVENT framing; `kind` 1 = EVT_MMIOTRACE (struct hv_evt_mmiotrace), 0x80 = MSR trace (same layout,
+/// addr = MSR number).
+fn send_event(kind: u16, flags: u32, pc: u64, addr: u64, data: u64) {
+    use anathema_xboot::console::proto as p;
+    let mut pkt = [0u8; 8 + 32 + 4];
+    pkt[0..4].copy_from_slice(&p::REQ_EVENT.to_le_bytes());
+    pkt[4..6].copy_from_slice(&32u16.to_le_bytes());
+    pkt[6..8].copy_from_slice(&kind.to_le_bytes());
+    pkt[8..12].copy_from_slice(&flags.to_le_bytes());
+    pkt[16..24].copy_from_slice(&pc.to_le_bytes());
+    pkt[24..32].copy_from_slice(&addr.to_le_bytes());
+    pkt[32..40].copy_from_slice(&data.to_le_bytes());
+    let c = p::checksum(&pkt[..40]);
+    pkt[40..44].copy_from_slice(&c.to_le_bytes());
+    send_locked(&pkt);
+}
+
+/// hv_evt_mmiotrace.flags: width (log2 bytes) 4:0, write 5, cpu 23:16
+fn trace_flags(log2: u32, write: bool) -> u32 {
+    log2 & 0x1f | (write as u32) << 5 | (cpu_index() as u32 & 0xff) << 16
+}
+
+/// MSRs whose accesses are traced (the MSR bitmap holds the exits, this the wish to see them)
+static mut MSR_TRACE_ON: bool = false;
+/// what is left of the block for tables made later (EPT splits for MMIO tracing)
+static mut BUMP: Bump = Bump { next: 0, end: 0 };
+/// guest-physical ranges whose accesses are emulated and traced (EPT: no access)
+static mut MMIO_TRACE: [(u64, u64); 8] = [(0, 0); 8];
+static EPT_GEN: AtomicU32 = AtomicU32::new(0);
+static mut EPT_SEEN: [u32; MAX_CPUS] = [0; MAX_CPUS];
+
+fn invept_all() {
+    let desc = [0u64; 2];
+    unsafe { asm!("invept {}, [{}]", in(reg) 2u64, in(reg) desc.as_ptr(), options(nostack)) };
+}
+
+/// Sets the access rights (bits 2:0) of one 4 KiB guest page, splitting a large page above it first.
+unsafe fn ept_set_page(gpa: u64, rights: u64) -> bool {
+    const ADDR: u64 = 0x000f_ffff_ffff_f000;
+    let mut t = SHARED.ept_pml4;
+    for (level, shift) in [(4u32, 39u32), (3, 30), (2, 21), (1, 12)] {
+        let ep = (t + ((gpa >> shift) & 511) * 8) as *mut u64;
+        let e = *ep;
+        if level == 1 {
+            *ep = (e & !7) | rights;
+            return true;
+        }
+        if e & 7 == 0 {
+            return false; // not mapped at all (our own block): leave it
+        }
+        if level < 4 && e & (1 << 7) != 0 {
+            // a large page: replace it with a table of the next size down, same type and rights
+            let Some(nt) = (*core::ptr::addr_of_mut!(BUMP)).page() else { return false };
+            let child = 1u64 << (shift - 9);
+            let base = e & ADDR & !((1u64 << shift) - 1);
+            for i in 0..512u64 {
+                let large = if level == 3 { 1 << 7 } else { 0 };
+                *((nt + i * 8) as *mut u64) = (base + i * child) | (e & 0x3f & !0) | large;
+            }
+            *ep = nt | 7;
+            t = nt;
+            continue;
+        }
+        t = e & ADDR;
+    }
+    false
+}
+
+fn mmio_traced(gpa: u64) -> bool {
+    unsafe { (*core::ptr::addr_of!(MMIO_TRACE)).iter().any(|&(a, b)| gpa >= a && gpa < b) }
+}
+
+fn guest_reg(r: &mut Regs, n: u8) -> u64 {
+    if n == 4 { vmread(x::GUEST_RSP) } else { *reg(r, n as u64) }
+}
+
+fn set_guest_reg(r: &mut Regs, n: u8, v: u64) {
+    if n == 4 { vmwrite(x::GUEST_RSP, v) } else { *reg(r, n as u64) = v }
+}
+
+/// An access to a traced MMIO page: decode the one faulting instruction, do the access for the guest, report it
+/// in m1n1's EVT_MMIOTRACE layout, and step over the instruction.
+fn mmio_emulate(r: &mut Regs) -> Result<(), &'static str> {
+    let gpa = vmread(x::GUEST_PHYS_ADDR);
+    let rip = vmread(x::GUEST_RIP);
+    let read = |pa: u64| Some(unsafe { core::ptr::read_volatile(pa as *const u64) });
+    let (cr0, cr3, efer) = (vmread(x::GUEST_CR0), vmread(x::GUEST_CR3), vmread(x::GUEST_EFER));
+    let mut code = [0u8; 15];
+    for (i, c) in code.iter_mut().enumerate() {
+        let Some(pa) = x::translate(&read, cr0, cr3, efer, rip + i as u64) else { return Err("MMIO trace: code page not mapped") };
+        *c = unsafe { core::ptr::read_volatile(pa as *const u8) };
+    }
+    let Some(m) = x::decode_mov(&code) else { return Err("MMIO trace: an access the hypervisor cannot emulate") };
+    let log2 = m.size.trailing_zeros();
+    let data = if m.store {
+        let v = match m.imm {
+            Some(i) => i,
+            None if m.high8 => guest_reg(r, m.reg) >> 8,
+            None => guest_reg(r, m.reg),
+        };
+        unsafe {
+            match m.size {
+                1 => core::ptr::write_volatile(gpa as *mut u8, v as u8),
+                2 => core::ptr::write_volatile(gpa as *mut u16, v as u16),
+                4 => core::ptr::write_volatile(gpa as *mut u32, v as u32),
+                _ => core::ptr::write_volatile(gpa as *mut u64, v),
+            }
+        }
+        v & if m.size == 8 { u64::MAX } else { (1u64 << (m.size * 8)) - 1 }
+    } else {
+        let v = unsafe {
+            match m.size {
+                1 => core::ptr::read_volatile(gpa as *const u8) as u64,
+                2 => core::ptr::read_volatile(gpa as *const u16) as u64,
+                4 => core::ptr::read_volatile(gpa as *const u32) as u64,
+                _ => core::ptr::read_volatile(gpa as *const u64),
+            }
+        };
+        let old = guest_reg(r, m.reg);
+        set_guest_reg(r, m.reg, x::merge_load(old, &m, v));
+        v
+    };
+    send_event(1, trace_flags(log2, m.store), rip, gpa, data);
+    vmwrite(x::GUEST_RIP, rip + m.len as u64);
+    let i = vmread(x::GUEST_INTERRUPTIBILITY);
+    if i & 3 != 0 {
+        vmwrite(x::GUEST_INTERRUPTIBILITY, i & !3);
+    }
+    Ok(())
+}
+
+fn msr_bitmap_set(msr: u32, on: bool) -> bool {
+    let (base, bit) = match msr {
+        0..=0x1fff => (0u64, msr as u64),
+        0xc000_0000..=0xc000_1fff => (0x400u64, (msr - 0xc000_0000) as u64),
+        _ => return false,
+    };
+    for off in [base, base + 0x800] {
+        let p = unsafe { (BLOCK + MSRBM_OFF + off + bit / 8) as *mut u8 };
+        unsafe {
+            if on {
+                *p |= 1 << (bit % 8);
+            } else {
+                *p &= !(1 << (bit % 8));
+            }
+        }
+    }
+    true
+}
+
 fn result(data: &[u8]) -> u64 {
     let pa = unsafe { BLOCK } + RESULT_OFF;
     unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), pa as *mut u8, data.len().min(0x800)) };
@@ -775,6 +937,38 @@ fn proxy(op: u64, a: [u64; 6], reason: u32, ctx: u64) -> (i64, u64) {
             // ours: where the stopped guest's context is, and why it stopped
             0x8100 => (0, if a[0] == 0 { ctx } else { BLOCK + CTX_OFF + (a[0] - 1) % MAX_CPUS as u64 * CTX_STRIDE }),
             0x8101 => (0, reason as u64),
+            // MSR trace: a0 = MSR, a1 = 1 on / 0 off (events 0x80 on the link while the guest runs). EFER and PAT
+            // switch with the guest through the VMCS and are not traceable this way.
+            0x8106 => {
+                if a[0] == 0xc000_0080 || a[0] == 0x277 || !msr_bitmap_set(a[0] as u32, a[1] != 0) {
+                    return (-2, 0);
+                }
+                MSR_TRACE_ON = true;
+                (0, 0)
+            }
+            // MMIO trace: a0 = guest-physical start, a1 = length, a2 = 1 on / 0 off; every access to those pages is
+            // emulated and reported as EVT_MMIOTRACE while the guest runs
+            0x8107 => {
+                let (start, end) = (a[0] & !0xfff, (a[0] + a[1] + 0xfff) & !0xfff);
+                let slots = &mut *core::ptr::addr_of_mut!(MMIO_TRACE);
+                if a[2] != 0 {
+                    let Some(s) = slots.iter_mut().find(|s| s.1 == 0) else { return (-2, 0) };
+                    *s = (start, end);
+                } else if let Some(s) = slots.iter_mut().find(|s| s.0 == start) {
+                    *s = (0, 0);
+                }
+                let mut pa = start;
+                while pa < end {
+                    if !ept_set_page(pa, if a[2] != 0 { 0 } else { 7 }) {
+                        return (-19, pa);
+                    }
+                    pa += 0x1000;
+                }
+                invept_all();
+                EPT_GEN.fetch_add(1, SeqCst);
+                EPT_SEEN[cpu_index()] = EPT_GEN.load(SeqCst);
+                (0, (end - start) / 0x1000)
+            }
             // the per-CPU frequency slots (FreqSlot); a0 = 1 also starts a new measuring window
             0x8104 => {
                 if a[0] == 1 {
@@ -961,7 +1155,7 @@ fn com1_emulate(r: &mut Regs, reg: u16, inp: bool) {
         match reg {
             0 if dlab => regs[8] = v,
             1 if dlab => regs[9] = v,
-            0 => uart_put(v),
+            0 => send_locked(&[v]),
             2 | 5 | 6 => {}
             n => regs[n as usize] = v,
         }
@@ -1084,14 +1278,22 @@ extern "sysv64" fn xhv_exit(r: &mut Regs) {
         x::EXIT_CR_ACCESS => cr_access(r, q).map(|_| skip_instruction()),
         x::EXIT_IO => io(r, q).map(|_| skip_instruction()),
         x::EXIT_RDMSR => {
-            let v = rdmsr(r.rcx as u32);
+            // a traced MSR: do it (no #GP: a missing MSR gives 0), then tell the host
+            let v = rdmsr_safe(r.rcx as u32).unwrap_or(0);
             r.rax = v & 0xffff_ffff;
             r.rdx = v >> 32;
+            if unsafe { MSR_TRACE_ON } {
+                send_event(0x80, trace_flags(3, false), vmread(x::GUEST_RIP), r.rcx & 0xffff_ffff, v);
+            }
             skip_instruction();
             Ok(())
         }
         x::EXIT_WRMSR => {
-            wrmsr(r.rcx as u32, (r.rdx << 32) | (r.rax & 0xffff_ffff));
+            let v = (r.rdx << 32) | (r.rax & 0xffff_ffff);
+            wrmsr(r.rcx as u32, v);
+            if unsafe { MSR_TRACE_ON } {
+                send_event(0x80, trace_flags(3, true), vmread(x::GUEST_RIP), r.rcx & 0xffff_ffff, v);
+            }
             skip_instruction();
             Ok(())
         }
@@ -1127,6 +1329,7 @@ extern "sysv64" fn xhv_exit(r: &mut Regs) {
             vmwrite(x::GUEST_ACTIVITY, 0);
             Ok(())
         }
+        x::EXIT_EPT_VIOLATION if mmio_traced(vmread(x::GUEST_PHYS_ADDR)) => mmio_emulate(r),
         x::EXIT_EPT_VIOLATION => Err("EPT violation (the guest touched memory it may not)"),
         x::EXIT_EPT_MISCONFIG => Err("EPT misconfiguration"),
         x::EXIT_ENTRY_FAIL_GUEST => Err("VM entry failed: invalid guest state"),
@@ -1202,6 +1405,15 @@ fn park(r: &mut Regs, why: &str, reason: u32, serve: bool) {
 }
 
 fn resume_cpu(r: &mut Regs, ctx: u64) {
+    // the EPT changed while we were stopped (a trace set up): drop what this CPU cached of it
+    let g = EPT_GEN.load(SeqCst);
+    let cpu = cpu_index();
+    unsafe {
+        if EPT_SEEN[cpu] != g {
+            invept_all();
+            EPT_SEEN[cpu] = g;
+        }
+    }
     let c = unsafe { &*(ctx as *const x::Ctx) };
     let g = c.gpr;
     *r = Regs { rax: g[0], rcx: g[1], rdx: g[2], rbx: g[3], rbp: g[5], rsi: g[6], rdi: g[7], r8: g[8], r9: g[9], r10: g[10], r11: g[11], r12: g[12], r13: g[13], r14: g[14], r15: g[15] };
@@ -1673,6 +1885,7 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
     let Some((ept_pml4, ept_tables)) = x::build_ept(lay, 1u64 << maxphys, ept_gb, &mut bump) else {
         return "xhv: no room for the EPT tables";
     };
+    BUMP = bump;
 
     // host GDT: null, code64 0x08, data 0x10, then one 16-byte TSS descriptor per CPU from 0x18
     let g = (b + GDT_OFF) as *mut u64;

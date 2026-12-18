@@ -508,3 +508,132 @@ pub fn translate(read: &dyn Fn(u64) -> Option<u64>, cr0: u64, cr3: u64, efer: u6
     }
     None
 }
+
+/// One faulting MOV, decoded only far enough to emulate an MMIO access (owner-approved run-time decoding of the
+/// single faulting instruction; nothing is listed or stored): direction, size, the register or immediate involved,
+/// and the instruction's length. Covers the forms compilers emit for device registers: MOV r/m,r and r,r/m (8/16/32/
+/// 64-bit), MOV r/m,imm (8/32), MOVZX/MOVSX r,m8/m16. Anything else is None (the hypervisor then stops the guest).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mov {
+    pub store: bool,
+    /// access size in bytes
+    pub size: u8,
+    /// register number 0-15 (rax rcx rdx rbx rsp rbp rsi rdi r8-r15); for loads the destination
+    pub reg: u8,
+    /// AH/CH/DH/BH: byte 1 of register reg-4 (8-bit forms without REX)
+    pub high8: bool,
+    /// MOV r/m, imm: the immediate (sign-extended to 64 bits for the 32-bit form)
+    pub imm: Option<u64>,
+    /// loads: destination width when it differs from `size` (MOVZX/MOVSX), else 0
+    pub dest_size: u8,
+    pub sign_extend: bool,
+    pub len: u8,
+}
+
+pub fn decode_mov(b: &[u8]) -> Option<Mov> {
+    let mut i = 0;
+    let mut opsize16 = false;
+    let mut rex = 0u8;
+    while i < b.len().min(14) {
+        match b[i] {
+            0x66 => opsize16 = true,
+            0x67 | 0x2e | 0x36 | 0x3e | 0x26 | 0x64 | 0x65 => {}
+            _ => break,
+        }
+        i += 1;
+    }
+    if let Some(&r) = b.get(i) {
+        if (0x40..=0x4f).contains(&r) {
+            rex = r;
+            i += 1;
+        }
+    }
+    let w = rex & 8 != 0;
+    let full = if w { 8 } else if opsize16 { 2 } else { 4 };
+    let op = *b.get(i)?;
+    i += 1;
+    let (store, size, imm_len, two, sx) = match op {
+        0x88 => (true, 1, 0, false, false),
+        0x89 => (true, full, 0, false, false),
+        0x8a => (false, 1, 0, false, false),
+        0x8b => (false, full, 0, false, false),
+        0xc6 => (true, 1, 1, false, false),
+        0xc7 => (true, full, if opsize16 { 2 } else { 4 }, false, false),
+        0x0f => {
+            let o2 = *b.get(i)?;
+            i += 1;
+            match o2 {
+                0xb6 => (false, 1, 0, true, false),
+                0xb7 => (false, 2, 0, true, false),
+                0xbe => (false, 1, 0, true, true),
+                0xbf => (false, 2, 0, true, true),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let modrm = *b.get(i)?;
+    i += 1;
+    let (md, regf, rm) = (modrm >> 6, (modrm >> 3) & 7, modrm & 7);
+    if md == 3 {
+        return None; // register to register: not a memory access
+    }
+    if (op == 0xc6 || op == 0xc7) && regf != 0 {
+        return None;
+    }
+    if rm == 4 {
+        let sib = *b.get(i)?;
+        i += 1;
+        if md == 0 && sib & 7 == 5 {
+            i += 4;
+        }
+    }
+    match md {
+        0 if rm == 5 => i += 4,
+        1 => i += 1,
+        2 => i += 4,
+        _ => {}
+    }
+    let imm = if imm_len > 0 {
+        let bytes = b.get(i..i + imm_len)?;
+        i += imm_len;
+        Some(match imm_len {
+            1 => bytes[0] as u64,
+            2 => u16::from_le_bytes([bytes[0], bytes[1]]) as u64,
+            _ => {
+                let v = i32::from_le_bytes(bytes.try_into().ok()?) as i64 as u64;
+                if size == 4 { v & 0xffff_ffff } else { v }
+            }
+        })
+    } else {
+        None
+    };
+    if i > 15 || i > b.len() {
+        return None;
+    }
+    let reg = regf | if rex & 4 != 0 { 8 } else { 0 };
+    let high8 = size == 1 && !two && rex == 0 && regf >= 4 && imm.is_none();
+    let dest_size = if two { full.max(2) } else { 0 };
+    Some(Mov { store, size, reg: if high8 { regf - 4 } else { reg }, high8, imm, dest_size, sign_extend: sx, len: i as u8 })
+}
+
+/// A load's result merged into the old register value the way the CPU would (32-bit writes clear the upper half,
+/// 8/16-bit writes keep the rest).
+pub fn merge_load(old: u64, m: &Mov, raw: u64) -> u64 {
+    let v = if m.sign_extend {
+        match m.size {
+            1 => raw as u8 as i8 as i64 as u64,
+            _ => raw as u16 as i16 as i64 as u64,
+        }
+    } else {
+        raw
+    };
+    let width = if m.dest_size != 0 { m.dest_size } else { m.size };
+    match width {
+        8 => v,
+        4 => v & 0xffff_ffff,
+        2 => (old & !0xffff) | (v & 0xffff),
+        _ if m.high8 => (old & !0xff00) | ((v & 0xff) << 8),
+        _ => (old & !0xff) | (v & 0xff),
+    }
+}

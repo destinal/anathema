@@ -153,3 +153,57 @@ fn guest_page_walk() {
     assert_eq!(translate(&read, cr0, 0x1000, efer, 0xffff_ff80_4000_0000), None);
     assert_eq!(translate(&read, 1, 0x1000, 0, 0x1234), Some(0x1234));
 }
+
+#[test]
+fn mmio_mov_decoding() {
+    // test vectors written by hand from the SDM's encoding tables
+    // mov dword [rdi+0x10], eax   89 47 10
+    let m = decode_mov(&[0x89, 0x47, 0x10, 0x90]).unwrap();
+    assert_eq!((m.store, m.size, m.reg, m.len), (true, 4, 0, 3));
+    // mov rax, qword [rbx]        48 8b 03
+    let m = decode_mov(&[0x48, 0x8b, 0x03]).unwrap();
+    assert_eq!((m.store, m.size, m.reg, m.len), (false, 8, 0, 3));
+    // mov r9d, dword [r8+rcx*4+0x1000]   45 8b 8c 88 00 10 00 00
+    let m = decode_mov(&[0x45, 0x8b, 0x8c, 0x88, 0x00, 0x10, 0x00, 0x00]).unwrap();
+    assert_eq!((m.store, m.size, m.reg, m.len), (false, 4, 9, 8));
+    // mov word [rsi], cx          66 89 0e
+    let m = decode_mov(&[0x66, 0x89, 0x0e]).unwrap();
+    assert_eq!((m.store, m.size, m.reg, m.len), (true, 2, 1, 3));
+    // mov byte [rdx], ah          88 22  (no REX: reg 4 = ah)
+    let m = decode_mov(&[0x88, 0x22]).unwrap();
+    assert_eq!((m.store, m.size, m.reg, m.high8, m.len), (true, 1, 0, true, 2));
+    // mov byte [rdx], spl         40 88 22
+    let m = decode_mov(&[0x40, 0x88, 0x22]).unwrap();
+    assert_eq!((m.reg, m.high8), (4, false));
+    // mov dword [rip+0x100], 0x12345678   c7 05 00 01 00 00 78 56 34 12
+    let m = decode_mov(&[0xc7, 0x05, 0x00, 0x01, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12]).unwrap();
+    assert_eq!((m.store, m.size, m.imm, m.len), (true, 4, Some(0x1234_5678), 10));
+    // mov qword [rax], -1 (imm32 sign-extended)   48 c7 00 ff ff ff ff
+    let m = decode_mov(&[0x48, 0xc7, 0x00, 0xff, 0xff, 0xff, 0xff]).unwrap();
+    assert_eq!((m.size, m.imm), (8, Some(u64::MAX)));
+    // movzx eax, byte [rcx+8]     0f b6 41 08
+    let m = decode_mov(&[0x0f, 0xb6, 0x41, 0x08]).unwrap();
+    assert_eq!((m.store, m.size, m.dest_size, m.len), (false, 1, 4, 4));
+    // movsx eax, word [rcx]       0f bf 01
+    let m = decode_mov(&[0x0f, 0xbf, 0x01]).unwrap();
+    assert!(m.sign_extend && m.size == 2);
+    // register-to-register, other opcodes, and c7 /1: not ours
+    assert_eq!(decode_mov(&[0x89, 0xc0]), None);
+    assert_eq!(decode_mov(&[0xa5]), None);
+    assert_eq!(decode_mov(&[0xc7, 0x08, 0, 0, 0, 0]), None);
+    assert_eq!(decode_mov(&[0x8b]), None);
+}
+
+#[test]
+fn mmio_load_merge() {
+    let m32 = decode_mov(&[0x8b, 0x03]).unwrap();
+    assert_eq!(merge_load(0xffff_ffff_0000_0000, &m32, 0x1234), 0x1234);
+    let m8 = decode_mov(&[0x8a, 0x03]).unwrap();
+    assert_eq!(merge_load(0xaaaa, &m8, 0x55), 0xaa55);
+    let mh = decode_mov(&[0x8a, 0x23]).unwrap(); // mov ah, [rbx]
+    assert_eq!(merge_load(0x1111, &mh, 0x22), 0x2211);
+    let mz = decode_mov(&[0x0f, 0xb6, 0x03]).unwrap();
+    assert_eq!(merge_load(u64::MAX, &mz, 0x80), 0x80);
+    let ms = decode_mov(&[0x48, 0x0f, 0xbe, 0x03]).unwrap();
+    assert_eq!(merge_load(0, &ms, 0x80), 0xffff_ffff_ffff_ff80);
+}
