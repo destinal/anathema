@@ -142,6 +142,12 @@ pub fn run(a: &Args) -> Result<i32> {
         ev::error("license", "Apple's license has not been accepted", "show it to the user, then run again with --accept-license");
         return Ok(3);
     }
+    // a front end that showed the user one text passes its digest: a changed license must be read again
+    if let Some(want) = a.opt("license-sha256") {
+        if want != digest {
+            return fail("license", "Apple's license has changed since it was shown", "review the current terms before downloading").map(|()| 1);
+        }
+    }
     std::fs::write(cache.join("license.txt"), &text)?;
     std::fs::write(cache.join("license-accepted.txt"), format!("build {BUILD}\nproduct {}\nsha256 {digest}\n", p.id))?;
 

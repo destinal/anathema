@@ -228,8 +228,14 @@ pub fn run(a: &Args) -> Result<()> {
     need(ctx.assets.join("AnathemaAccel.kext/Contents/Info.plist"), "the prebuilt AnathemaAccel.kext")?;
     need(ctx.assets.join("AnathemaACPIPlatform.kext/Contents/Info.plist"), "the prebuilt AnathemaACPIPlatform.kext (the platform driver)")?;
     need(ctx.assets.join("AnathemaAMFI.kext/Contents/Info.plist"), "the prebuilt AnathemaAMFI.kext (without it third-party apps do not start)")?;
+    // --installed: the volume goes straight onto the target disk (the online installer), so it gets no on-stick disk
+    // installer: no app, no installer-mode marker, no agent, DiskArbitrationAgent left on
+    let installed = a.flag("installed");
     let installer = ctx.assets.join(INSTALLER_APP);
-    need(installer.join("Contents/MacOS/M27Installer"), "the on-stick disk installer, built on macOS (tools/m27/r273/usb/app/build.sh)")?;
+    if !installed {
+        need(installer.join("Contents/MacOS/M27Installer"), "the on-stick disk installer, built on macOS (tools/m27/r273/usb/app/build.sh)")?;
+    }
+    let app = (!installed).then_some(installer.as_path());
     let companion = ctx.assets.join(COMPANION_APP);
     let companion_hint = "the companion app with its update helper, built on macOS (apps/companion/make-app.sh)";
     need(companion.join("Contents/Info.plist"), companion_hint)?;
@@ -335,7 +341,11 @@ pub fn run(a: &Args) -> Result<()> {
     }
     // ROOT_REV 2: System/x86Support is left out of the volume; 3: no clock or random values; 4: the disk installer; 5: the companion app
     const ROOT_REV: u32 = 5;
-    let installer_stamp = format!("{} {:x}", fingerprint(&installer), Sha256::digest(anathema_rootapply::INSTALLER_SCRIPTS.concat()));
+    let installer_stamp = if installed {
+        "installed".to_string()
+    } else {
+        format!("{} {:x}", fingerprint(&installer), Sha256::digest(anathema_rootapply::INSTALLER_SCRIPTS.concat()))
+    };
     let companion_build = crate::rt::commit(&ctx.assets.join("rt"));
     let companion_stamp = format!("{} {companion_build}", fingerprint(&companion));
     let root_params = format!("r{ROOT_REV} {account_stamp} {} {deterministic} {installer_stamp} {companion_stamp}{}{}", if from_entries { "entries" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
@@ -347,7 +357,7 @@ pub fn run(a: &Args) -> Result<()> {
         let _ = std::fs::remove_file(&manifest);
         if from_entries {
             // the root is put together in memory when the volume is written; only the payload goes to disk
-            payload::make(&inputs, &aot_dir, &pay, &account, &installer, &companion, &companion_build)?;
+            payload::make(&inputs, &aot_dir, &pay, &account, app, &companion, &companion_build)?;
             if ctx.test_vm {
                 payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
             }
@@ -355,7 +365,7 @@ pub fn run(a: &Args) -> Result<()> {
         }
         let base = ctx.out.join("base.jsonl");
         root::assemble(&inputs, &aot_dir, &tree, &base)?;
-        payload::make(&inputs, &aot_dir, &pay, &account, &installer, &companion, &companion_build)?;
+        payload::make(&inputs, &aot_dir, &pay, &account, app, &companion, &companion_build)?;
         if ctx.test_vm {
             payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
         }
