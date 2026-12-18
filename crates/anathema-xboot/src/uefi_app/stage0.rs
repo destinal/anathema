@@ -13,7 +13,8 @@ use anathema_xboot::console::config::Config;
 use core::arch::asm;
 use uefi::fs::FileSystem;
 use uefi::prelude::*;
-use uefi::{cstr16, CString16};
+use uefi::proto::network::snp::SimpleNetwork;
+use uefi::{cstr16, CString16, Identify};
 
 const DEFAULT_NEXT: [&str; 2] = ["\\EFI\\anathema\\stage1.efi", "\\EFI\\anathema\\xboot.efi"];
 
@@ -57,11 +58,46 @@ fn links() -> Vec<String> {
                     let rd = |o: u32| unsafe { core::ptr::read_volatile((base + o as u64) as *const u32) };
                     let xecp = rd(0x10) >> 16;
                     let mut read = |o: u32| rd(o);
-                    match anathema_xboot::xhci::xhci_ext_cap(xecp, anathema_xboot::xhci::XHCI_CAP_DBC, &mut read) {
-                        Some(off) => out.push(alloc::format!("xhci {}: Debug Capability (DbC) at BAR0+{:#x}", bdf, off)),
-                        None => out.push(alloc::format!("xhci {}: no Debug Capability", bdf)),
+                    // the whole extended capability list (id@offset), so a missing DbC is visible as such
+                    let mut caps = String::new();
+                    let mut off = xecp << 2;
+                    for _ in 0..32 {
+                        if off == 0 {
+                            break;
+                        }
+                        let h = rd(off);
+                        caps.push_str(&alloc::format!(" {}@{:#x}", h & 0xff, off));
+                        let next = (h >> 8 & 0xff) << 2;
+                        off = if next == 0 { 0 } else { off + next };
                     }
+                    let dbc = match anathema_xboot::xhci::xhci_ext_cap(xecp, anathema_xboot::xhci::XHCI_CAP_DBC, &mut read) {
+                        Some(off) => alloc::format!("Debug Capability (DbC) at BAR0+{:#x}", off),
+                        None => String::from("no Debug Capability"),
+                    };
+                    // Intel PCH port routing (8-series and later): which USB2 ports xHCI owns, which SuperSpeed are on
+                    let route = if id & 0xffff == 0x8086 {
+                        let r = |o: u8| unsafe { cf8_read32(bus, dev, func, o) };
+                        alloc::format!("; XUSB2PR {:#x}/{:#x} USB3_PSSEN {:#x}/{:#x}", r(0xd0), r(0xd4), r(0xd8), r(0xdc))
+                    } else {
+                        String::new()
+                    };
+                    out.push(alloc::format!("xhci {}: {}; ext caps (id@offset):{}{}", bdf, dbc, caps, route));
+                } else if class == 0x0c0320 {
+                    out.push(alloc::format!("ehci {}", bdf));
+                } else if class >> 16 == 0x02 {
+                    out.push(alloc::format!("network {} class {:06x}", bdf, class));
                 }
+            }
+        }
+    }
+    if let Ok(hs) = boot::locate_handle_buffer(boot::SearchType::ByProtocol(&SimpleNetwork::GUID)) {
+        for &h in hs.iter() {
+            let params = boot::OpenProtocolParams { handle: h, agent: boot::image_handle(), controller: None };
+            if let Ok(snp) = unsafe { boot::open_protocol::<SimpleNetwork>(params, boot::OpenProtocolAttributes::GetProtocol) } {
+                let m = snp.mode();
+                let mac = &m.current_address.0[..(m.hw_address_size as usize).min(32)];
+                let hex: Vec<String> = mac.iter().map(|b| alloc::format!("{:02x}", b)).collect();
+                out.push(alloc::format!("nic mac {} (for netboot.py --mac)", hex.join(":")));
             }
         }
     }

@@ -182,6 +182,9 @@ def serve(a):
             try:
                 sel.register(link.open(), selectors.EVENT_READ, ("link", None))
                 link_open = True
+                if log.nbytes > 0:
+                    # a VM's socket came back: a new machine run
+                    log.new("link reopened")
                 log.line(f"==== link open: {a.dev} {a.baud} ====".encode())
             except OSError:
                 next_try = time.monotonic() + 1.0
