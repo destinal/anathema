@@ -3,7 +3,7 @@
 
 use crate::{default_cache, ev, fail, Args};
 use anathema_media::kdk::{cpio, pbzx, xar::Xar};
-use anathema_media::{download, hash, http, readat::ReadAt};
+use anathema_media::{blockstore, download, hash, http, m27, readat::ReadAt};
 use anyhow::{anyhow, bail, Context, Result};
 use plist::Value;
 use serde_json::json;
@@ -146,6 +146,11 @@ pub fn run(a: &Args) -> Result<i32> {
     std::fs::write(cache.join("license-accepted.txt"), format!("build {BUILD}\nproduct {}\nsha256 {digest}\n", p.id))?;
 
     ev::step("download", "Downloading macOS 27.3 from Apple");
+    // the parts of the package the build reads, block by block, unless the whole package is asked for (or there
+    // is no chunk list to check blocks against)
+    if !a.flag("full") && p.integrity.is_some() && !complete(&cache, &p) {
+        return fetch_store(a, &cache, &p);
+    }
     let target = cache.join(PKG_NAME);
     if !complete(&cache, &p) {
         let free = free_space(&cache);
@@ -158,6 +163,44 @@ pub fn run(a: &Args) -> Result<i32> {
     ev::emit(json!({"event": "fetched", "path": target.display().to_string(), "build": BUILD}));
     Ok(0)
 }
+
+/// The folder [`fetch_store`] keeps the package's blocks in (see `anathema_media::blockstore`).
+pub const STORE_NAME: &str = "InstallAssistant.pkg.store";
+
+/// Fetches only what the build reads (the system payload and the cryptex patches it uses, about 10 of the 18 GB)
+/// into a block store checked against Apple's chunk list. A stop keeps every finished block; a re-run fetches only
+/// what is missing, and nothing when the store is complete. `--lazy` stops after the plan: the build then fetches
+/// while it extracts.
+fn fetch_store(a: &Args, cache: &Path, p: &Product) -> Result<i32> {
+    let client = http::client()?;
+    let url = p.integrity.as_deref().context("no chunk list")?;
+    let list = blockstore::chunklist(&http::get_bytes(&client, url)?, p.size).with_context(|| format!("reading {url}"))?;
+    let dir = cache.join(STORE_NAME);
+    let store = Arc::new(blockstore::Store::open(&dir, &p.url, Some(list))?);
+    anyhow::ensure!(store.len() == p.size, "the server's package is {} bytes, the catalog says {}", store.len(), p.size);
+    ev::log("Working out which parts of the package the build needs");
+    let parts: Vec<String> = crate::root::INPUT_PARTS.map(str::to_string).to_vec();
+    let plan = m27::installer_plan(store.clone(), &parts)?;
+    let blocks = store.blocks_for(&plan);
+    let (need, missing) = (store.block_bytes(&blocks), store.missing_bytes(&blocks));
+    ev::log(format!("needed: {:.2} GB of the {:.2} GB package in {} ranges, {:.2} GB still to download", need as f64 / 1e9, p.size as f64 / 1e9, plan.len(), missing as f64 / 1e9));
+    if let Some(free) = free_space(cache) {
+        if free < missing {
+            return fail("space", format!("{} has too little free space", cache.display()), format!("free {} GB", missing / 1_000_000_000 + 1)).map(|()| 1);
+        }
+    }
+    if !a.flag("lazy") {
+        let mut prog = ev::Progress::new("bytes");
+        store.ensure(&plan, FETCH_CONNECTIONS, &mut |a, b| prog.at(a, b))?;
+        let st = store.stats();
+        ev::log(format!("downloaded {:.2} GB in {} requests", st.bytes as f64 / 1e9, st.requests));
+    }
+    ev::emit(json!({"event": "fetched", "path": dir.display().to_string(), "build": BUILD}));
+    Ok(0)
+}
+
+/// Connections a store download uses (one already fills most lines; four filled 113 of 113 MB/s in tests).
+pub const FETCH_CONNECTIONS: usize = 4;
 
 fn complete(cache: &Path, p: &Product) -> bool {
     cache.join(PKG_NAME).metadata().is_ok_and(|m| m.len() == p.size) && cache.join("InstallAssistant.sha256").exists()

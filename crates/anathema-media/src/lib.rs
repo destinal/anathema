@@ -6,6 +6,7 @@ pub mod apfs_unicode;
 pub mod apfs_tree;
 pub mod apfs_write;
 pub mod apfs_tree_write;
+pub mod blockstore;
 pub mod codec;
 pub mod compress;
 pub mod lzvn_enc;

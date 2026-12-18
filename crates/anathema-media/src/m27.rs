@@ -14,8 +14,11 @@ use std::sync::Arc;
 
 pub type Src = Arc<dyn ReadAt + Send + Sync>;
 
-/// A local path or an http(s) URL as a random-access source.
+/// A local path, a download store ([`crate::blockstore`]) or an http(s) URL as a random-access source.
 pub fn open_any(s: &str) -> Result<Src> {
+    if crate::blockstore::Store::is_store(Path::new(s)) {
+        return Ok(crate::blockstore::Store::shared(Path::new(s))?);
+    }
     if s.starts_with("http://") || s.starts_with("https://") {
         Ok(Arc::new(http::Remote::open(http::client()?, s)?))
     } else {
@@ -26,14 +29,18 @@ pub fn open_any(s: &str) -> Result<Src> {
 /// SharedSupport.dmg from a dmg, an `InstallAssistant.pkg` (xar) or an `Install macOS*.app`, local or remote.
 pub fn shared_support(s: &str) -> Result<Src> {
     let p = Path::new(s);
-    if p.is_dir() {
+    if p.is_dir() && !crate::blockstore::Store::is_store(p) {
         return open_any(&p.join("Contents/SharedSupport/SharedSupport.dmg").to_string_lossy());
     }
-    let src = open_any(s)?;
+    Ok(shared_support_at(open_any(s)?)?.0)
+}
+
+/// SharedSupport.dmg inside `src` (an InstallAssistant.pkg, or the dmg itself) and where it starts in `src`.
+pub fn shared_support_at(src: Src) -> Result<(Src, u64)> {
     let mut magic = [0u8; 4];
     src.read_exact_at(0, &mut magic)?;
     if &magic != b"xar!" {
-        return Ok(src);
+        return Ok((src, 0));
     }
     let xar = Xar::open(src.clone()).context("reading the package")?;
     let name = xar.paths().find(|p| *p == "SharedSupport.dmg" || p.ends_with("/SharedSupport.dmg")).ok_or_else(|| anyhow!("no SharedSupport.dmg in the package"))?.to_string();
@@ -44,7 +51,7 @@ pub fn shared_support(s: &str) -> Result<Src> {
     if f.offset.checked_add(f.length).is_none_or(|e| e > src.len()) {
         bail!("SharedSupport.dmg runs past the end of the package");
     }
-    Ok(Arc::new(OwnedSection { inner: src, start: f.offset, size: f.length }))
+    Ok((Arc::new(OwnedSection { inner: src, start: f.offset, size: f.length }), f.offset))
 }
 
 /// The HFS+ volume inside SharedSupport.dmg.
@@ -95,6 +102,113 @@ pub fn asset_zip(hfs: &Hfs) -> Result<(String, crate::kdk::hfs::HfsFile)> {
         .ok_or_else(|| anyhow!("no asset zip in {DIR}"))?;
     let path = format!("{DIR}/{name}");
     Ok((path.clone(), hfs.open_file(&path)?))
+}
+
+/// The asset zip inside an installer source, with what it takes to say where its bytes are in that source.
+pub struct AssetLayout {
+    dmg_off: u64,
+    udif: Udif,
+    part: usize,
+    pub zip_name: String,
+    zip: crate::kdk::hfs::HfsFile,
+    pub entries: Vec<zip::Entry>,
+}
+
+impl AssetLayout {
+    /// `src`: an InstallAssistant.pkg or a SharedSupport.dmg.
+    pub fn open(src: Src) -> Result<AssetLayout> {
+        let (dmg, dmg_off) = shared_support_at(src)?;
+        let udif = Udif::open(dmg).context("reading SharedSupport.dmg")?;
+        let part = udif.find_hfs()?;
+        let hfs = Hfs::open(Arc::new(udif.open_partition(part)?)).context("reading the HFS+ volume")?;
+        let (zip_name, zip) = asset_zip(&hfs)?;
+        let entries = zip::Zip::open(&zip).with_context(|| format!("reading {zip_name}"))?.entries;
+        Ok(AssetLayout { dmg_off, udif, part, zip_name, zip, entries })
+    }
+
+    /// Where bytes `[s, e)` of the asset zip are in the source (SharedSupport.dmg stores the volume raw).
+    pub fn source_ranges(&self, s: u64, e: u64) -> Result<Vec<(u64, u64)>> {
+        let mut out = Vec::new();
+        for &(at, vol, len) in self.zip.extents() {
+            let (a, b) = (s.max(at), e.min(at + len));
+            if a >= b {
+                continue;
+            }
+            let raw = self.udif.raw_ranges(self.part, vol + (a - at), b - a).context("the asset zip is not stored raw in SharedSupport.dmg")?;
+            out.extend(raw.into_iter().map(|(x, y)| (x + self.dmg_off, y + self.dmg_off)));
+        }
+        Ok(out)
+    }
+
+    pub fn entry(&self, name: &str) -> Option<&zip::Entry> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+
+    /// Source ranges of a member: its local header and its data.
+    pub fn member_ranges(&self, e: &zip::Entry) -> Result<Vec<(u64, u64)>> {
+        let z = zip::Zip { src: &self.zip, entries: Vec::new() };
+        let data = z.data_offset(e)?;
+        self.source_ranges(e.header, data + e.csize)
+    }
+
+    /// Source ranges of `[s, e)` of a member's stored data.
+    pub fn member_data_ranges(&self, e: &zip::Entry, s: u64, end: u64) -> Result<Vec<(u64, u64)>> {
+        let z = zip::Zip { src: &self.zip, entries: Vec::new() };
+        let data = z.data_offset(e)?;
+        self.source_ranges(data + s, data + end)
+    }
+
+    pub fn zip_file(&self) -> &crate::kdk::hfs::HfsFile {
+        &self.zip
+    }
+}
+
+/// Two wanted ranges this close together are fetched as one: a request costs more than the bytes between them
+/// (and Apple's chunk list blocks are 10 MiB anyway).
+pub const MERGE_GAP: u64 = 10 << 20;
+
+/// Joins neighbours closer than [`MERGE_GAP`], keeping the order (the order is the order they are read in).
+pub fn merge_ranges(v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in v {
+        match out.last_mut() {
+            Some((x, y)) if a >= *x && a <= *y + MERGE_GAP => *y = (*y).max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// The system volume's members of the asset zip, in the order they are extracted.
+const SYSTEM_SMALL: [&str; 3] = ["AssetData/payloadv2/payload_chunks.txt", "AssetData/payloadv2/links.txt", "AssetData/Restore/BootabilityBundle/Restore/BuildManifest.plist"];
+
+/// The byte ranges of an installer source that extracting `parts` reads, in the order it reads them: the system
+/// payload members, then each cryptex patch. Everything else in the 18 GB (the arm64e cryptex, firmware, the
+/// recovery and base system images) is never read. The few blocks of the pkg, dmg and zip directories are read
+/// while this is worked out.
+pub fn installer_plan(src: Src, parts: &[String]) -> Result<Vec<(u64, u64)>> {
+    let l = AssetLayout::open(src)?;
+    let mut out = Vec::new();
+    if parts.iter().any(|p| p == "system") {
+        for n in SYSTEM_SMALL {
+            if let Some(e) = l.entry(n) {
+                out.extend(l.member_ranges(e)?);
+            }
+        }
+        const PREFIX: &str = "AssetData/payloadv2/payload.";
+        let mut payloads: Vec<(u32, &zip::Entry)> = l.entries.iter().filter_map(|e| Some((e.name.strip_prefix(PREFIX)?.parse::<u32>().ok()?, e))).collect();
+        payloads.sort_by_key(|p| p.0);
+        for (_, e) in payloads {
+            out.extend(l.member_ranges(e)?);
+        }
+    }
+    for (part, member) in INSTALLER_CRYPTEX {
+        if parts.iter().any(|p| p == part) {
+            let e = l.entry(member).ok_or_else(|| anyhow!("{member}: not in {}", l.zip_name))?;
+            out.extend(l.member_ranges(e)?);
+        }
+    }
+    Ok(merge_ranges(out))
 }
 
 /// Hex of the first `len` bytes of each named member of the asset zip (stored members only).
@@ -1579,6 +1693,15 @@ mod tests {
         let rep = write_tree(&v, &dir.join("all"), &mut meta, false, Store::Tree).unwrap();
         assert_eq!(rep.files, 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn plan_ranges_merge_in_reading_order() {
+        let g = MERGE_GAP;
+        // neighbours closer than the gap become one request; a far one and one that goes back stay apart
+        assert_eq!(merge_ranges(vec![(0, 10), (10 + g - 1, 2 * g), (5 * g, 6 * g), (g, g + 5)]), [(0, 2 * g), (5 * g, 6 * g), (g, g + 5)]);
+        assert_eq!(merge_ranges(vec![]), []);
     }
 
 }

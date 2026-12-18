@@ -206,7 +206,9 @@ pub fn run(a: &Args) -> Result<()> {
     };
     let source = match a.opt("source") {
         Some(s) => s.to_string(),
-        None => ctx.cache.join(fetch::PKG_NAME).display().to_string(),
+        // a whole package when there is one (fetch --full, or an older fetch), else the block store
+        None if ctx.cache.join(fetch::PKG_NAME).exists() || !anathema_media::blockstore::Store::is_store(&ctx.cache.join(fetch::STORE_NAME)) => ctx.cache.join(fetch::PKG_NAME).display().to_string(),
+        None => ctx.cache.join(fetch::STORE_NAME).display().to_string(),
     };
     if !source.starts_with("http") && !Path::new(&source).exists() {
         return fail("fetch", format!("{source} is not there"), "run `anathema-core fetch --accept-license` first");
@@ -254,7 +256,14 @@ pub fn run(a: &Args) -> Result<()> {
     let mut steps = Steps { done: ctx.out.join(".done"), key: env!("CARGO_PKG_VERSION").into() };
 
     let inputs = ctx.out.join("inputs");
-    let source_id = if source.starts_with("http") { source.clone() } else { fingerprint(Path::new(&source)) };
+    let source_id = if source.starts_with("http") {
+        source.clone()
+    } else if anathema_media::blockstore::Store::is_store(Path::new(&source)) {
+        // the store's identity, not its files: they grow as blocks arrive
+        anathema_media::blockstore::Store::identity(Path::new(&source))?
+    } else {
+        fingerprint(Path::new(&source))
+    };
     // the parts are in the stamp, so an earlier extraction that lacks one is made again
     let parts = root::INPUT_PARTS.join(" ");
     let extract_params = match ctx.store {

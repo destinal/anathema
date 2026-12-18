@@ -67,6 +67,13 @@ pub struct HfsFile {
     runs: Vec<(u64, u64, u64)>,
 }
 
+impl HfsFile {
+    /// `(file offset, volume offset, length)` of each extent, in file order.
+    pub fn extents(&self) -> &[(u64, u64, u64)] {
+        &self.runs
+    }
+}
+
 impl ReadAt for HfsFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         if offset >= self.len || buf.is_empty() {
