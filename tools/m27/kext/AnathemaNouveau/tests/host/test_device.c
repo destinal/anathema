@@ -2,8 +2,9 @@
 /*
  * nvkm against the fake GM204, through the kext's API (glue/anv.h):
  *   - chip identification from PMC_BOOT_0 and the milestone-1 constructors;
- *   - anv_device_init as far as it gets without real hardware data (there is no VBIOS: nvkm cannot find an image
- *     in PRAMIN, PROM or the PCI ROM of the fake), recorded as an expected failure with what it needs next;
+ *   - without any VBIOS (nvkm finds no image in PRAMIN, PROM or the PCI ROM of the fake), create fails cleanly;
+ *   - with the synthetic VBIOS (tests/host/vbios_synth.c) and the fake's board registers, anv_device_init runs every
+ *     subdev's init, including fb (memory size and type), ltc, mmu and bar; then the display tests (test_disp.c);
  *   - the interrupt handler nvkm attached;
  *   - fini and destroy, and that the DMA memory nvkm took is given back.
  * The full BAR0 access log goes to a file (for comparison with a VFIO trace of a real card); its start is printed.
@@ -65,7 +66,7 @@ static void fill_desc(struct anv_pci_desc *d, struct fake_gpu *g, const char *cf
 	d->bar[3].is64 = d->bar[3].prefetch = 1;
 	d->msi = 1;
 	d->cfg = cfg;
-	d->dbg = "debug";
+	d->dbg = getenv("ANV_DBG") ? getenv("ANV_DBG") : "debug";
 }
 
 /* create must fail cleanly when nvkm finds no VBIOS: its bios constructor runs first and shadows the image */
@@ -149,7 +150,23 @@ void device_tests(const char *trace_path)
 	anv_device_info(dev, &info);
 	print_units(&info);
 	if (ret == 0) {
-		t_result(1, "anv_device_init succeeded against the fake", NULL);
+		int all = 1;
+		static const char *const once[] = { "pci", "imem", "fb", "ltc", "mmu", "bar" };
+		for (unsigned i = 0; i < sizeof(once) / sizeof(once[0]); i++)
+			for (unsigned j = 0; j < info.units; j++)
+				if (!strcmp(info.unit[j].name, once[i]) && !info.unit[j].oneinit_done)
+					all = 0;
+		snprintf(what, sizeof(what), "anv_device_init succeeds against the fake: fb (%llu MiB, RAM type %d = "
+			 "GDDR5, from the synthetic M0203 table and the FBPA registers), ltc, mmu and bar one-time inits ran",
+			 (unsigned long long)(info.vram_size >> 20), info.vram_type);
+		t_result(info.vram_size == 4096ull << 20 && info.vram_type == 10 && all, what, NULL);
+
+		disp_tests(dev, g);
+		anv_device_info(dev, &info);
+		print_units(&info);
+		t_result(info.units == sizeof(m1) / sizeof(m1[0]) && info.unit[info.units - 2].oneinit_done &&
+			 !strcmp(info.unit[info.units - 2].name, "disp"),
+			 "the display engine's one-time init ran when the display client first used it", NULL);
 	} else {
 		printf("#   anv_device_init returned %d; the log lines that tell why (repeats left out):\n", ret);
 		for (int i = 0; i < nlines; i++) {
@@ -160,13 +177,7 @@ void device_tests(const char *trace_path)
 				printf("#     %s\n", lines[i]);
 		}
 		snprintf(what, sizeof(what), "anv_device_init against the fake (returned %d)", ret);
-		t_result(0, what, find_line("fb: init failed") ?
-			 "TODO expected without real hardware data: init got through preinit (devinit with the card "
-			 "already POSTed, top, fb unlock) and the pci and instmem inits, then fb's one-time init found 0 "
-			 "FBPs / 0 MiB: it needs the real memory configuration (FBP and LTC counts from the hardware, "
-			 "the VBIOS memory tables M0203/M0205/M0209 and the RAM type); next after it: ltc, mmu, bar, disp "
-			 "(DCB tables)" :
-			 "TODO expected without real hardware data; see the lines above for the unit that stopped");
+		t_result(0, what, NULL);
 	}
 
 	ret = fake_gpu_raise_irq(g);

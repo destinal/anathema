@@ -1,124 +1,100 @@
-// gpu.cpp: AnathemaNouveauGPU, the GPU core of a pre-Turing NVIDIA card: it identifies the chip, checks the BARs and
-// starts nvkm (glue/anv.h) on its own thread, with interrupts delivered on a work-loop thread.
+// gpu.cpp: AnathemaNouveauGPU, the GPU core of a pre-Turing NVIDIA card: it starts nvkm (glue/anv.h) on its own
+// thread, with interrupts delivered on a work-loop thread, and hands the device to the display side (fb.cpp) once it
+// is up.
 //
-// Milestone 1, first step: no framebuffer yet. This service has its own match category, so it never takes the boot
-// screen from IONDRVFramebuffer, and it is off unless boot-arg anv=1. anv_stop=<stage> ends the start after a stage
-// (probe, create, init) for the step-by-step runs of docs/TESTPLAN.md. The framebuffers (one per head) come with the
-// mode-set client and then take the IOFramebuffer match category, as NVClean's framebuffer does.
+// It has no personality of its own: head 0's framebuffer (AnathemaNouveauFB, the IOFramebuffer personality) creates it
+// and attaches it to the same IOPCIDevice (docs/DESIGN.md 1.1), after the framebuffer's probe has checked the chip
+// and the kernel and its start the BARs. anv_stop=<stage> ends the start after a stage (probe, create, init, disp,
+// edid) for the step-by-step runs of docs/TESTPLAN.md; probe, disp and edid are the display side's.
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IODeviceMemory.h>
-#include <libkern/version.h>
 #include "kext.h"
-#include "barcheck.h"
+#include "gpu.h"
 #include "driver_id.h"
-#include "../../glue/anv.h"
 
 static_assert(sizeof(IOService) == 0x88, "IOService size differs from the 27.3 KDK");
 static_assert(sizeof(IOPCIDevice) == 0xb8, "IOPCIDevice size differs from the 27.3 KDK");
-
-class AnathemaNouveauGPU : public IOService {
-    OSDeclareDefaultStructors(AnathemaNouveauGPU)
-public:
-    IOService *probe(IOService *provider, SInt32 *score) override;
-    bool start(IOService *provider) override;
-    void stop(IOService *provider) override;
-    void free() override;
-
-private:
-    IOPCIDevice *pci;
-    gpu_bar bars[3];
-    uint32_t boot0;
-    IOWorkLoop *irqLoop;
-    IOInterruptEventSource *irq;
-    mk_irq_fn *irqFn;
-    void *irqArg;
-    anv_device *dev;
-    volatile bool up;
-    bool setUpInterrupt();
-    static void interrupt(OSObject *owner, IOInterruptEventSource *src, int count);
-    static void thread(void *arg);
-    friend int mk_irq_attach(mk_pci *, mk_irq_fn *, void *);
-    friend void mk_irq_detach(mk_pci *);
-};
 
 OSDefineMetaClassAndStructors(AnathemaNouveauGPU, IOService)
 
 static AnathemaNouveauGPU *gGPU;        // one card for now: mk_irq_attach finds it here
 
-enum { kStageProbe = 1, kStageCreate, kStageInit };
-
-static int stopStage()
+int anv_stop_stage(void)
 {
     char s[16] = {};
     if (!mk_boot_arg_str(DRV_ARG("stop"), s, sizeof(s))) return 0;
-    if (!strcmp(s, "probe")) return kStageProbe;
-    if (!strcmp(s, "create")) return kStageCreate;
-    if (!strcmp(s, "init")) return kStageInit;
+    static const char *const names[] = { "", "probe", "create", "init", "disp", "edid" };
+    for (int i = kStageProbe; i <= kStageEdid; i++)
+        if (!strcmp(s, names[i])) return i;
     return 0;
 }
 
-// PMC_BOOT_0 (BAR0 + 0) names the chip; nvkm decodes it the same way again in its device constructor.
-static uint32_t readBoot0(IOPCIDevice *pci)
+AnathemaNouveauGPU *AnathemaNouveauGPU::withCard(IOPCIDevice *pci, const gpu_bar b[3])
 {
-    IOMemoryMap *m = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
-    if (!m) return 0xffffffff;
-    uint32_t v = *(volatile uint32_t *)m->getVirtualAddress();
-    m->release();
-    return v;
-}
-
-IOService *AnathemaNouveauGPU::probe(IOService *provider, SInt32 *score)
-{
-    mk_init();
-    IOPCIDevice *p = OSDynamicCast(IOPCIDevice, provider);
-    if (!p || !mk_boot_arg("anv", 0)) return nullptr;      // off unless anv=1
-    if ((version_major != 27 || version_minor != 3) && !mk_boot_arg(DRV_ARG("anykernel"), 0)) {
-        mk_log("built for Darwin 27.3, running on %d.%d: not taking the card", version_major, version_minor);
-        return nullptr;
-    }
-    p->setMemoryEnable(true);
-    uint32_t b0 = readBoot0(p);
-    uint32_t chipset = (b0 & 0x1ff00000) >> 20;
-    // GM200, GM204, GM206: the chipsets glue/ has a table for. Turing and later belong to NVClean.
-    if (chipset != 0x120 && chipset != 0x124 && chipset != 0x126) {
-        mk_log("10de:%04x, BOOT_0 0x%08x (chipset 0x%x): not a chip this build supports",
-               p->configRead16(kIOPCIConfigDeviceID), b0, chipset);
-        return nullptr;
-    }
-    mk_log("10de:%04x at %02x:%02x.%x, BOOT_0 0x%08x, chipset 0x%x", p->configRead16(kIOPCIConfigDeviceID),
-           p->getBusNumber(), p->getDeviceNumber(), p->getFunctionNumber(), b0, chipset);
-    boot0 = b0;
-    return IOService::probe(provider, score);
+    AnathemaNouveauGPU *g = OSTypeAlloc(AnathemaNouveauGPU);
+    if (!g) return nullptr;
+    if (!g->init()) { g->release(); return nullptr; }
+    g->pci = pci;
+    memcpy(g->bars, b, sizeof(g->bars));
+    return g;
 }
 
 bool AnathemaNouveauGPU::start(IOService *provider)
 {
-    pci = OSDynamicCast(IOPCIDevice, provider);
-    if (!pci || !IOService::start(provider)) return false;
-    static const uint8_t reg[3] = { kIOPCIConfigBaseAddress0, kIOPCIConfigBaseAddress1, kIOPCIConfigBaseAddress3 };
-    static const char *const name[3] = { "BAR0 (registers)", "BAR1 (framebuffer window)", "BAR3 (instance memory)" };
-    bool ok = true;
-    for (int b = 0; b < 3; b++) ok = bar_read(pci, reg[b], name[b], &bars[b]) && ok;
-    if (!ok || !bars_check(pci, bars, 3)) {
-        mk_log("the BARs are not usable where they are: not starting the GPU");
-        return true;    // stays attached, does nothing: the record says why
-    }
-    persist_init(this);
-    if (stopStage() == kStageProbe) { mk_log("anv_stop=probe: stopping after the probe"); return true; }
+    if (provider != pci || !IOService::start(provider)) return false;
+    setProperty(DRV_PROP("Build"), DRV_BUILD_ID);
+    return true;
+}
+
+bool AnathemaNouveauGPU::begin(DisplayFn *fn, void *ctx, bool holdScreen)
+{
+    if (gGPU) { mk_log("a second card: this build drives one"); return false; }
+    displayFn = fn;
+    displayCtx = ctx;
+    hold = holdScreen;
     gGPU = this;
     pci->setBusMasterEnable(true);
+    running = true;
     retain();
-    if (mk_thread_start(thread, this)) { release(); mk_log("no start-up thread"); }
+    if (mk_thread_start(thread, this)) {
+        running = false;
+        gGPU = nullptr;
+        release();
+        mk_log("no start-up thread");
+        return false;
+    }
     return true;
+}
+
+// The start's time limit (anv_timeout, default 100 s): past it the boot screen is given back and opens stop waiting,
+// whatever nvkm is doing. The start thread sees `late` when it comes back and lights nothing.
+void AnathemaNouveauGPU::timeLimit(void *arg)
+{
+    AnathemaNouveauGPU *g = (AnathemaNouveauGPU *)arg;
+    if (!g->running) return;
+    g->late = true;
+    mk_screen_force_release();
+    screen_start_pending(false);
+    mk_console(DRV_TAG ": the card did not start within %u s; going on without it (anv_timeout)", mk_start_limit_s());
+}
+
+void AnathemaNouveauGPU::shutDown()
+{
+    if (!dev) return;
+    mk_breadcrumb("shut down");
+    int r = anv_device_fini(dev, 0);
+    anv_device_destroy(&dev);
+    mk_log("nvkm shut down (fini %d)", r);
 }
 
 void AnathemaNouveauGPU::thread(void *arg)
 {
     AnathemaNouveauGPU *g = (AnathemaNouveauGPU *)arg;
     uint64_t t0 = mk_now_ns();
+    int stop = anv_stop_stage();
     anv_pci_desc d = {};
     d.pci = (mk_pci *)g->pci;
     // setUpInterrupt takes MSI when the device offers it; nvkm needs to know to rearm it after each interrupt
@@ -137,23 +113,84 @@ void AnathemaNouveauGPU::thread(void *arg)
         d.bar[index[b]].is64 = b != 0;
         d.bar[index[b]].prefetch = b != 0;
     }
+    const char *result = "failed";
+    bool held = false, lit = false;
     if (persist_open(30000) != 0) {
         mk_console(DRV_TAG ": the card did not finish starting in the last boots; not starting it (anv_force=1)");
+        result = "skipped";
     } else {
+        // the limit counts from here: the wait for the Data volume above is not the card's
+        g->watchdog = mk_timer_alloc(timeLimit, g);
+        if (g->watchdog) mk_timer_arm(g->watchdog, (uint64_t)mk_start_limit_s() * 1000000);
+        // nvkm moves BAR1 to its page tables (bar subdev init); the boot screen, drawn through BAR1, stops being the
+        // screen from then on, so nothing may draw on it from before the device is created
+        if (g->hold) { mk_screen_hold(); held = true; }
         mk_breadcrumb("create");
         int r = anv_device_create(&d, &g->dev);
         mk_log("anv_device_create -> %d (%llu ms)", r, (mk_now_ns() - t0) / 1000000);
-        if (!r && stopStage() != kStageCreate) {
+        if (!r && stop == kStageCreate) {
+            mk_log("anv_stop=create: stopping after the device constructors");
+            result = "stopped";
+        } else if (!r) {
             mk_breadcrumb("init");
             r = anv_device_init(g->dev);
             mk_log("anv_device_init -> %d (%llu ms)", r, (mk_now_ns() - t0) / 1000000);
+            anv_info in = {};
+            if (!anv_device_info(g->dev, &in))
+                mk_log("%s (BOOT_0 0x%08x), %llu MiB of video memory, init %s (%d)", in.chip_name ? in.chip_name : "?",
+                       in.boot0, (unsigned long long)(in.vram_size >> 20), in.inited ? "done" : "not done",
+                       in.init_error);
+            if (r) {
+                result = "failed";
+            } else if (stop == kStageInit) {
+                mk_log("anv_stop=init: stopping after nvkm's init");
+                result = "stopped";
+            } else if (g->late) {
+                mk_log("nvkm came up after the time limit: not lighting anything");
+                result = "late";
+            } else {
+                g->up = true;
+                g->setProperty(DRV_PROP("Up"), true);
+                int dr = g->displayFn(g->displayCtx, g->dev);
+                lit = dr == kDisplayLit;
+                result = dr == kDisplayLit ? "ok" : dr == kDisplayStopped ? "stopped" : "display failed";
+                if (lit) held = false;          // the display side moved the console and released the hold
+            }
         }
-        g->up = r == 0;
-        persist_result(r ? "failed" : "ok");
-        if (g->up) { g->setProperty(DRV_PROP("Up"), true); g->registerService(); }
+        if (g->watchdog) mk_timer_cancel_wait(g->watchdog);
+        // The boot screen was the card's: unless the display side lit a head and moved the console there, BAR1 goes
+        // back to the linear window (nvkm's bar fini) before anything draws on the boot screen again.
+        if (g->hold && !lit) {
+            g->up = false;
+            g->removeProperty(DRV_PROP("Up"));
+            g->shutDown();
+            mk_console(DRV_TAG ": %s; back on the boot screen", result);
+        }
+        if (held) mk_screen_release();
     }
+    // the display side publishes the framebuffers that exist when nvkm never came up for it
+    if (!g->up) g->displayFn(g->displayCtx, nullptr);
+    g->running = false;
+    screen_start_pending(false);
+    if (g->up) g->registerService();
+    mk_log("start over after %llu ms: %s", (mk_now_ns() - t0) / 1000000, result);
+    persist_result(result);
     persist_close();
+    if (g->watchdog) { mk_timer_free(g->watchdog); g->watchdog = nullptr; }
     g->release();
+}
+
+bool AnathemaNouveauGPU::waitStart()
+{
+    uint64_t t0 = mk_now_ns();
+    while (running && mk_now_ns() - t0 < (uint64_t)(mk_start_limit_s() + 15) * 1000000000ULL) IOSleep(50);
+    return !running;
+}
+
+void AnathemaNouveauGPU::end()
+{
+    if (!waitStart()) { mk_log("stop: the start thread is still running; leaving nvkm up"); return; }
+    shutDown();
 }
 
 // ---- interrupts -----------------------------------------------------------------------------------------------------
@@ -187,6 +224,7 @@ int mk_irq_attach(mk_pci *p, mk_irq_fn *fn, void *arg)
     g->irqArg = arg;
     g->irqFn = fn;
     if (!g->irq && !g->setUpInterrupt()) { g->irqFn = nullptr; return -1; }
+    if (g->irq) g->irq->enable();
     return 0;
 }
 
@@ -209,7 +247,7 @@ void mk_firmware_put(const void *) {}
 
 void AnathemaNouveauGPU::stop(IOService *provider)
 {
-    if (dev) { anv_device_fini(dev, 0); anv_device_destroy(&dev); }
+    end();
     if (irq) { irq->disable(); if (irqLoop) irqLoop->removeEventSource(irq); }
     if (gGPU == this) gGPU = nullptr;
     IOService::stop(provider);

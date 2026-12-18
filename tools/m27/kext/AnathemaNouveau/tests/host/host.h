@@ -47,6 +47,20 @@ int fake_log_find(struct fake_gpu *g, int write, uint32_t addr);	/* index of the
 int fake_gpu_raise_irq(struct fake_gpu *g);
 int fake_gpu_irq_attached(struct fake_gpu *g);
 
+/* the display side (fakedisp.c): see there. Ports: 0 = the DisplayPort connector (AUX channel 0, HPD line 0), 1 =
+ * the HDMI connector (DDC bus 1, HPD line 1). Channels: 0 = core, 1 + head = base. */
+struct fake_disp_mthd { uint32_t mthd, data; };
+void fake_disp_attach(struct fake_gpu *g);
+void fake_disp_detach(void);
+void fake_disp_sink(int port, int present, const uint8_t *edid, unsigned len, const uint8_t *dpcd, unsigned dpcd_len);
+void fake_disp_lt_fail(int fail);			/* DP sinks report no clock recovery (link training fails) */
+const uint8_t *fake_disp_dpcd(int port);		/* what the sink's DPCD holds now (0x1000 bytes) */
+int fake_disp_hotplug(int port, int present);		/* plug/unplug and raise the GPIO interrupt */
+int fake_disp_vblank(int head);				/* -1 when nvkm has the head's vblank interrupt disabled */
+void fake_disp_stall(int chid, int stall);		/* GET stops following PUT */
+const struct fake_disp_mthd *fake_disp_methods(int chid, size_t *n);	/* every method the channel received */
+void fake_disp_methods_clear(void);
+
 /* used by mk_host.c */
 void *fake_bar_map(uint64_t phys, uint64_t size);
 uint32_t fake_pci_read(mk_pci *p, uint32_t off, int width);

@@ -9,7 +9,12 @@
  *
  * BAR0 is mapped PROT_NONE: nvkm reaches it only through the shim's ioread/iowrite, which in the host build call
  * lk_host_mmio_rd/wr here; a direct access would fault. BAR1 and BAR3 (VRAM and instance-memory apertures) are
- * plain anonymous memory and not logged. No VBIOS is present (no ROM BAR, nothing in PROM or PRAMIN).
+ * plain anonymous memory and not logged; VRAM itself is not modelled (what nvkm writes through PRAMIN or BAR2 is
+ * only readable the same way). No VBIOS is present (no ROM BAR, nothing in PROM or PRAMIN): the tests hand nvkm
+ * the synthetic one (vbios_synth.c) as firmware.
+ *
+ * The registers an imaginary GM204 board reports about itself (memory partitions, LTCs, heads and SORs) are set in
+ * board_config; the display side (DMA channels, interrupts, HPD, DDC, DP AUX) lives in fakedisp.c.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -265,6 +270,27 @@ void lk_host_mmio_wr(volatile void *addr, uint64_t val, int width)
 	}
 }
 
+/* ---- the imaginary board's configuration, as the hardware reports it ----
+ * Memory: 4 FBPs, each with one FBPA of 1024 MiB and two LTCs, nothing floorswept (fb/ramgf100.c, ramgm200.c and
+ * ramgk104.c read these), 8 LTCs of 2 slices (ltc/gm200.c). Display: 4 heads, no DAC, SOR0-3 (disp/gf119.c head/dac/sor counts). */
+static void board_config(struct fake_gpu *g)
+{
+	fake_reg_set(g, 0x022438, 4);		/* FBPs */
+	fake_reg_set(g, 0x021c14, 0);		/* FBPs disabled (mask) */
+	fake_reg_set(g, 0x022554, 0);		/* FBPAs disabled (mask) */
+	fake_reg_set(g, 0x022450, 2);		/* LTCs per FBP */
+	fake_reg_set(g, 0x022458, 1);		/* FBPAs per FBP */
+	fake_reg_set(g, 0x021d38, 0);		/* FBPs without memory (mask) */
+	for (int i = 0; i < 4; i++) {
+		fake_reg_set(g, 0x021d70 + i * 4, 0);	/* LTCs disabled in FBP i (mask) */
+		fake_reg_set(g, 0x11020c + i * 0x1000, 1024);	/* MiB behind FBPA i */
+	}
+	fake_reg_set(g, 0x12006c, 8);		/* LTCs (ltc/gm200.c) */
+	fake_reg_set(g, 0x17e280, 2u << 28);	/* slices per LTC */
+	fake_reg_set(g, 0x022448, 4);		/* heads */
+	fake_reg_set(g, 0x612004, 0x00000f0f);	/* present: heads 0-3 (3:0), DACs none (7:4), SORs 0-3 (15:8) */
+}
+
 /* ---- PCI ---- */
 static void cfg_put(struct fake_gpu *g, uint32_t off, uint32_t val, int width) { memcpy(g->cfg + off, &val, width); }
 
@@ -300,6 +326,8 @@ struct fake_gpu *fake_gpu_new(uint32_t boot0)
 	fake_reg_set(g, 0x000004, 0x00000000);	/* PMC_BOOT_1: little-endian, not a vGPU */
 	fake_reg_set(g, 0x101000, 0x00400000);	/* strap: 27 MHz crystal */
 	fake_reg_set(g, 0x02240c, 0x00000002);	/* devinit has run (the option ROM POSTed the card, as for the boot GPU) */
+	board_config(g);
+	fake_disp_attach(g);
 	cur = g;
 	return g;
 }
@@ -308,6 +336,7 @@ void fake_gpu_free(struct fake_gpu *g)
 {
 	if (cur == g)
 		cur = NULL;
+	fake_disp_detach();
 	munmap(g->bar0, FAKE_BAR0_SIZE);
 	munmap(g->bar1, FAKE_BAR1_SIZE);
 	munmap(g->bar3, FAKE_BAR3_SIZE);

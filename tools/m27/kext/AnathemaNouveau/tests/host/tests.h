@@ -5,4 +5,7 @@
 void t_result(int ok, const char *what, const char *directive);
 int compat_tests(int *nchecks);	/* shim/compat_tests.c, built like nvkm */
 void device_tests(const char *trace_path);
+struct anv_device;
+struct fake_gpu;
+void disp_tests(struct anv_device *dev, struct fake_gpu *g);	/* test_disp.c, after anv_device_init */
 #endif

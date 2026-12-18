@@ -1,0 +1,1398 @@
+// fb.cpp: AnathemaNouveauFB, one IOFramebuffer per display head of the card (docs/DESIGN.md 1.1, 2.1), driven through
+// glue/anv_disp.h.
+//
+// Head 0 is the personality (IOFramebuffer match category, score 61000 over IONDRVFramebuffer's 20000). Its probe
+// takes only GM200/GM204/GM206 (PMC_BOOT_0) on macOS 27.3 with boot-arg anv=1; anything else stays IONDRV's. Its start
+// creates the GPU core (gpu.cpp) next to it under the same IOPCIDevice, and once nvkm is up the framebuffers of the
+// other heads, all before anything may open them: the accelerator's display machine and the AGDC list only the
+// framebuffers that exist when they start, so the PCI device gets "AnathemaHeads" when the list is complete.
+//
+// Two ways to start:
+//  1. The card shows the boot screen (UEFI GOP in BAR1): head 0 starts on it at once, as IONDRV would. nvkm moves BAR1
+//     to page tables, so drawing on the boot screen is held from before nvkm starts (NVClean's hand-over); the native
+//     mode is lit on a fresh surface, the console moves there, and only then may a waiting open go on. Anything that
+//     fails shuts nvkm down (BAR1 linear again) and leaves the boot screen: never a black screen from us.
+//  2. No boot screen on the card (a secondary card, the VFIO guest with std VGA): the heads start offline and light
+//     when nvkm is up and a display is connected.
+// Opens (enableController) wait for the start, at most the start limit plus 15 s.
+//
+// Display work (mode sets, hot-plug, vblank enables) runs on one worker thread per card, so nvkm's display calls never
+// overlap. Callers on WindowServer's paths post a job and wait a bounded time; nothing here waits unbounded on such a
+// path, and no lock that IOFramebuffer's callers take is held across an nvkm call.
+//
+// From NVClean's fb.cpp (summythq/anathema agent/nvclean 4033433, MIT: boot-screen hold, console move, enableController
+// wait and power table, connection attributes) and AnathemaFB.cpp (destinal/anathema agent/gpu-display-pipe, MIT: the
+// multi-output framebuffer set, mode and timing answers).
+// SPDX-License-Identifier: MIT
+#include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <libkern/version.h>
+#include <pexpert/pexpert.h>
+#include "kext.h"
+#include "gpu.h"
+#include "edid.h"
+#include "barcheck.h"
+#include "driver_id.h"
+#include "../../glue/anv_disp.h"
+
+// The instance sizes of the classes we subclass or call, from the 27.3 kernel debug kit (as NVClean). Headers that
+// disagree would put our members over the superclass's: refuse to build, and check the running kernel's in probe().
+static_assert(sizeof(IOService) == 0x88, "IOService size differs from the 27.3 KDK");
+static_assert(sizeof(IOFramebuffer) == 0x1d0, "IOFramebuffer size differs from the 27.3 KDK");
+static_assert(sizeof(IOPCIDevice) == 0xb8, "IOPCIDevice size differs from the 27.3 KDK");
+
+enum : IODisplayModeID { kBootModeID = 0x1000, kOfflineModeID = 0x1001 };
+enum { kMaxHeads = 8, kMaxOutputs = 16, kMaxModes = 32, kMaxVbl = 4, kEdidMax = 512 };
+static const uint32_t kOfflineW = 640, kOfflineH = 480;
+static const uint32_t kModesetWaitMs = 10000;   // WindowServer's thread waits this long for a mode set at most
+enum { kErrTimedOut = -60, kErrNoDev = -19, kErrInval = -22, kErrCanceled = -89 };
+
+class AnathemaNouveauFB;
+
+// A piece of display work for the card's worker thread. Static jobs (hot-plug, vblank enables) are embedded in Disp
+// and queued at most once; the others are allocated by a waiter and freed by whoever drops the last reference.
+struct DispJob {
+    DispJob *next;
+    int kind;
+    uint32_t head, arg;
+    int result;
+    bool done, queued, isStatic, abandoned;
+    int refs;
+};
+enum { kJobModeset = 1, kJobHotplug, kJobVblank };
+
+// What the card's framebuffers share: the device, the outputs, the worker. Owned by head 0.
+struct Disp {
+    IOPCIDevice *pci;
+    AnathemaNouveauGPU *gpu;
+    anv_device *dev;                    // set when nvkm is up
+    bool bootScreen;                    // start path 1
+    gpu_bar bars[3];
+    AnathemaNouveauFB *fb[kMaxHeads];   // by head; fb[0] is the owner
+    uint32_t nfb;
+    anv_output out[kMaxOutputs];        // as anv_disp_outputs lists them; out[i].index (the DCB index) is what
+    uint32_t nout;                      // anv_disp_* take and the hot-plug callback gives; i is ours (bit i of masks)
+    mk_mutex *q;
+    DispJob *qh, *qt;
+    bool quit, workerRunning;
+    DispJob hotplugJob, vblJob;
+    volatile uint32_t hotplugMask;      // outputs with a hot-plug event not yet handled
+    mk_timer *vblTimer;                 // setInterruptState may come with a spin lock held: the job is queued from here
+    volatile bool callbacks;
+};
+
+// One connector's state as probed: which output answered, its EDID and the modes the output can carry.
+struct Probe {
+    bool connected;
+    int output;                         // position in Disp::out, -1 none
+    uint8_t edid[kEdidMax];
+    uint32_t edidLen;
+    anv_mode modes[kMaxModes];
+    uint32_t nmodes;
+    int preferred;
+    EdidInfo info;
+};
+
+class AnathemaNouveauFB : public IOFramebuffer {
+    OSDeclareDefaultStructors(AnathemaNouveauFB)
+    friend struct DispOps;
+    Disp *d;
+    bool isOwner;
+    uint32_t head;
+    // The state below is read by IOFramebuffer's callers and changed by the start thread and the worker, under lock;
+    // the lock is never held across an nvkm call or a wait.
+    IOLock *lock;
+    int connector, output;              // assigned connector, output (position in Disp::out) driving it; -1 none
+    bool lit, onBoot, opened;
+    mk_screen boot;
+    anv_mode modes[kMaxModes];
+    uint32_t nmodes, shownCount;
+    int preferred;
+    IODisplayModeID cur;
+    uint32_t widthMM, heightMM;
+    uint8_t edid[kEdidMax];
+    uint32_t edidLen;
+    anv_surface surf, prevSurf;         // shown, and the one before it (freed at the next change: a mapping may linger)
+    bool haveSurf, havePrev;
+    mk_dma *placeholder;                // what an offline head's aperture is
+    char outName[24];
+    // interrupt registrations: IOFramebuffer's own and the accelerator's 'vbl ', IOFramebuffer's 'dci '
+    struct Reg { IOFBInterruptProc proc; OSObject *target; void *ref; bool used, on; };
+    IOSimpleLock *irqLock;
+    Reg vbl[kMaxVbl], conn;
+    bool connPending;
+    volatile int dispatching;
+    volatile uint64_t dispatcher;
+    bool vblHw;                         // the worker's view of nvkm's vblank enable for this head
+    uint64_t vblCount;
+    // recorded only (no hardware cursor, no gamma in nvkm's interface yet)
+    uint16_t gamma[3 * 256];
+    uint32_t gammaChannels, gammaCount;
+    int32_t cursorX, cursorY;
+    bool cursorVisible;
+
+    bool setUp(Disp *disp, uint32_t index);
+    bool online() const { return onBoot || lit; }
+    bool modeFor(IODisplayModeID id, anv_mode *m, uint32_t *pitch);
+    int light(IODisplayModeID id, bool restore = true);
+    void goOffline();
+    void dropSurface(const anv_surface &s);
+    anv_surface consoleKeep;            // a dropped surface the kernel console still draws on: never freed under it
+    bool haveConsoleKeep;
+    void takeProbe(const Probe &p, int connectorIndex);
+    void fireConnect(bool remember);
+    void vblank();
+    bool vblWanted();
+    void publishMode();
+
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    void free() override;
+
+    IOReturn enableController() override;
+    IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
+    IODeviceMemory *getVRAMRange() override;
+    const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
+    IOItemCount getDisplayModeCount() override;
+    IOReturn getDisplayModes(IODisplayModeID *ids) override;
+    IOReturn getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *info) override;
+    UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
+    IOReturn getPixelInformation(IODisplayModeID id, IOIndex depth, IOPixelAperture aperture,
+                                 IOPixelInformation *info) override;
+    IOReturn getCurrentDisplayMode(IODisplayModeID *id, IOIndex *depth) override;
+    IOReturn setDisplayMode(IODisplayModeID id, IOIndex depth) override;
+    IOReturn setStartupDisplayMode(IODisplayModeID, IOIndex) override { return kIOReturnSuccess; }
+    IOReturn getStartupDisplayMode(IODisplayModeID *id, IOIndex *depth) override;
+    IOReturn getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInformation *info) override;
+    IOItemCount getConnectionCount() override { return 1; }
+    IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override;
+    IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
+    IOReturn getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value) override;
+    IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value) override;
+    bool hasDDCConnect(IOIndex) override;
+    IOReturn getDDCBlock(IOIndex index, UInt32 block, IOSelect type, IOOptionBits options, UInt8 *data,
+                         IOByteCount *length) override;
+    IOReturn setGammaTable(UInt32 channelCount, UInt32 dataCount, UInt32 dataWidth, void *data) override;
+    IOReturn setCursorImage(void *cursorImage) override;
+    IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override;
+    bool isConsoleDevice() override;
+    IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,
+                                      void **interruptRef) override;
+    IOReturn unregisterInterrupt(void *interruptRef) override;
+    IOReturn setInterruptState(void *interruptRef, UInt32 state) override;
+};
+
+OSDefineMetaClassAndStructors(AnathemaNouveauFB, IOFramebuffer)
+
+// ---- probe --------------------------------------------------------------------------------------------------------
+
+static bool classSizesMatch()
+{
+    struct { const OSMetaClass *m; unsigned built; } c[] = {
+        { IOService::metaClass, sizeof(IOService) },
+        { IOFramebuffer::metaClass, sizeof(IOFramebuffer) },
+        { IOPCIDevice::metaClass, sizeof(IOPCIDevice) },
+    };
+    bool ok = true;
+    for (auto &k : c) {
+        if (k.m->getClassSize() == k.built) continue;
+        mk_log("%s is 0x%x bytes in this kernel, 0x%x in the headers we were built with", k.m->getClassName(),
+               k.m->getClassSize(), k.built);
+        ok = false;
+    }
+    return ok;
+}
+
+// PMC_BOOT_0 (BAR0 + 0) names the chip; nvkm decodes it the same way again in its device constructor.
+static uint32_t readBoot0(IOPCIDevice *pci)
+{
+    IOMemoryMap *m = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+    if (!m) return 0xffffffff;
+    uint32_t v = *(volatile uint32_t *)m->getVirtualAddress();
+    m->release();
+    return v;
+}
+
+IOService *AnathemaNouveauFB::probe(IOService *provider, SInt32 *score)
+{
+    IOPCIDevice *p = OSDynamicCast(IOPCIDevice, provider);
+    if (!p) return nullptr;
+    // Off unless anv=1: then nothing of the driver runs (a release collection with the kext behaves as without it).
+    uint32_t on = 0;
+    if (!PE_parse_boot_argn("anv", &on, sizeof(on)) || !on) {
+        IOLog(DRV_TAG ": off (boot-arg anv=1 not set)\n");
+        return nullptr;
+    }
+    mk_init();
+    if ((version_major != 27 || version_minor != 3) && !mk_boot_arg(DRV_ARG("anykernel"), 0)) {
+        mk_log("built for Darwin 27.3, running on %d.%d: not taking the card", version_major, version_minor);
+        return nullptr;
+    }
+    if (!classSizesMatch()) { mk_log("not taking the card"); return nullptr; }
+    p->setMemoryEnable(true);
+    uint32_t b0 = readBoot0(p);
+    uint32_t chipset = (b0 & 0x1ff00000) >> 20;
+    uint16_t device = p->configRead16(kIOPCIConfigDeviceID);
+    // GM200, GM204, GM206: the chipsets glue/ has a table for. Turing and later belong to NVClean.
+    if (chipset != 0x120 && chipset != 0x124 && chipset != 0x126) {
+        mk_log("10de:%04x at %02x:%02x.%x, BOOT_0 0x%08x (chipset 0x%x): not a chip this build supports", device,
+               p->getBusNumber(), p->getDeviceNumber(), p->getFunctionNumber(), b0, chipset);
+        return nullptr;
+    }
+    mk_log("10de:%04x at %02x:%02x.%x, BOOT_0 0x%08x, chipset 0x%x, kernel %s", device, p->getBusNumber(),
+           p->getDeviceNumber(), p->getFunctionNumber(), b0, chipset, version);
+    if (!IOFramebuffer::probe(provider, score)) return nullptr;
+    isOwner = true;
+    return this;
+}
+
+// ---- per-head state -----------------------------------------------------------------------------------------------
+
+static void offlineTiming(anv_mode *m)
+{
+    *m = { 25175, 640, 656, 752, 800, 480, 490, 492, 525, 0, 0, 0, 0 };        // VESA DMT 640x480 at 60 Hz
+    m->refresh_mhz = mode_refresh_mhz(m);
+}
+
+// The firmware does not say its timing: a plausible 60 Hz one for the boot mode (as NVClean).
+static void bootTiming(const mk_screen &sc, anv_mode *m)
+{
+    *m = {};
+    m->h_active = (uint16_t)sc.width;
+    m->h_sync_start = (uint16_t)(sc.width + 48);
+    m->h_sync_end = (uint16_t)(sc.width + 80);
+    m->h_total = (uint16_t)(sc.width + 160);
+    m->v_active = (uint16_t)sc.height;
+    m->v_sync_start = (uint16_t)(sc.height + 3);
+    m->v_sync_end = (uint16_t)(sc.height + 8);
+    m->v_total = (uint16_t)(sc.height + 45);
+    m->pclk_khz = (uint32_t)((uint64_t)m->h_total * m->v_total * 60 / 1000);
+    m->refresh_mhz = 60000;
+}
+
+bool AnathemaNouveauFB::setUp(Disp *disp, uint32_t index)
+{
+    d = disp;
+    head = index;
+    connector = output = -1;
+    preferred = -1;
+    cur = kOfflineModeID;
+    lock = IOLockAlloc();
+    irqLock = IOSimpleLockAlloc();
+    if (!lock || !irqLock) return false;
+    // an offline head still answers with a mappable aperture; contiguous, so one physical range describes it
+    placeholder = mk_dma_alloc((uint64_t)kOfflineW * kOfflineH * 4, 1, MK_CACHE_WC, 64);
+    if (!placeholder) mk_log("head %u: no memory for the offline surface", head);
+    // the framebuffers of one GPU: IOGraphics groups them by this pair (as Apple's multi-head drivers set it)
+    setProperty("IOFBDependentID", d->pci->getRegistryEntryID(), 64);
+    setProperty("IOFBDependentIndex", head, 32);
+    setProperty(DRV_PROP("Head"), head, 32);
+    return true;
+}
+
+bool AnathemaNouveauFB::modeFor(IODisplayModeID id, anv_mode *m, uint32_t *pitch)
+{
+    bool ok = true;
+    IOLockLock(lock);
+    if (onBoot) {
+        ok = id == kBootModeID;
+        if (ok) { bootTiming(boot, m); *pitch = boot.pitch; }
+    } else if (lit) {
+        ok = id >= 1 && (uint32_t)id <= nmodes;
+        if (ok) {
+            *m = modes[id - 1];
+            *pitch = id == cur && haveSurf ? surf.pitch : ((uint32_t)m->h_active * 4 + 255) & ~255u;
+        }
+    } else {
+        ok = id == kOfflineModeID;
+        if (ok) { offlineTiming(m); *pitch = kOfflineW * 4; }
+    }
+    IOLockUnlock(lock);
+    return ok;
+}
+
+void AnathemaNouveauFB::publishMode()
+{
+    anv_mode m;
+    uint32_t pitch;
+    if (!modeFor(cur, &m, &pitch)) return;
+    setProperty(DRV_PROP("Mode"), (uint64_t)m.h_active << 32 | (uint64_t)m.v_active << 16 | (m.refresh_mhz / 1000), 64);
+    setProperty(DRV_PROP("Online"), online());
+}
+
+// ---- the worker -----------------------------------------------------------------------------------------------------
+
+struct DispOps {
+    static void post(Disp *d, DispJob *j);
+    static int call(Disp *d, int kind, uint32_t head, uint32_t arg, uint32_t ms);
+    static void worker(void *arg);
+    static void run(Disp *d, DispJob *j);
+    static void hotplug(Disp *d);
+    static void vblankSync(Disp *d);
+    static void probe(Disp *d, int connector, Probe *p);
+    static AnathemaNouveauFB *headFor(Disp *d, int connector, const Probe *p);
+    static void vblankCb(void *arg, uint32_t head, uint64_t time_ns);
+    static void hotplugCb(void *arg, uint32_t output);
+    static void vblTimer(void *arg);
+    static int up(void *ctx, anv_device *dev);
+    static void stopWorker(Disp *d);
+};
+
+void DispOps::post(Disp *d, DispJob *j)
+{
+    mk_mutex_lock(d->q);
+    if (j->isStatic) {
+        if (j->queued || d->quit) { mk_mutex_unlock(d->q); return; }
+        j->queued = true;
+    } else {
+        j->refs++;
+    }
+    j->done = false;
+    j->next = nullptr;
+    if (d->qt) d->qt->next = j; else d->qh = j;
+    d->qt = j;
+    mk_wakeup(&d->qh, 1);
+    mk_mutex_unlock(d->q);
+}
+
+// Runs a job on the worker and waits for it at most ms. On a timeout the job still runs to its end; the caller gets
+// kErrTimedOut.
+int DispOps::call(Disp *d, int kind, uint32_t head, uint32_t arg, uint32_t ms)
+{
+    if (!d || !d->workerRunning) return kErrNoDev;
+    DispJob *j = (DispJob *)IOMallocZero(sizeof(DispJob));
+    if (!j) return kErrNoDev;
+    j->kind = kind;
+    j->head = head;
+    j->arg = arg;
+    j->refs = 1;
+    post(d, j);
+    uint64_t deadline = mk_now_ns() + (uint64_t)ms * 1000000;
+    mk_mutex_lock(d->q);
+    while (!j->done) {
+        uint64_t now = mk_now_ns();
+        if (now >= deadline) break;
+        mk_mutex_sleep(d->q, j, (deadline - now) / 1000 + 1);
+    }
+    int r = j->done ? j->result : kErrTimedOut;
+    if (!j->done) j->abandoned = true;
+    bool last = --j->refs == 0;
+    mk_mutex_unlock(d->q);
+    if (last) IOFree(j, sizeof(DispJob));
+    return r;
+}
+
+void DispOps::worker(void *arg)
+{
+    Disp *d = (Disp *)arg;
+    mk_mutex_lock(d->q);
+    while (!d->quit) {
+        DispJob *j = d->qh;
+        if (!j) { mk_mutex_sleep(d->q, &d->qh, 0); continue; }
+        d->qh = j->next;
+        if (!d->qh) d->qt = nullptr;
+        j->next = nullptr;
+        if (j->isStatic) j->queued = false;
+        mk_mutex_unlock(d->q);
+        run(d, j);
+        mk_mutex_lock(d->q);
+        j->done = true;
+        bool late = j->abandoned && j->kind == kJobModeset;
+        uint32_t h = j->head;
+        mk_wakeup(j, 1);
+        if (!j->isStatic && --j->refs == 0) IOFree(j, sizeof(DispJob));
+        // a mode set that finished after its caller gave up: IOFramebuffer reads the head again
+        if (late && h < d->nfb) {
+            mk_mutex_unlock(d->q);
+            d->fb[h]->fireConnect(true);
+            mk_mutex_lock(d->q);
+        }
+    }
+    // what is still queued is not run
+    while (DispJob *j = d->qh) {
+        d->qh = j->next;
+        j->result = kErrCanceled;
+        j->done = true;
+        mk_wakeup(j, 1);
+        if (j->isStatic) j->queued = false;
+        else if (--j->refs == 0) IOFree(j, sizeof(DispJob));
+    }
+    d->qt = nullptr;
+    d->workerRunning = false;
+    mk_wakeup(&d->workerRunning, 1);
+    mk_mutex_unlock(d->q);
+}
+
+void DispOps::run(Disp *d, DispJob *j)
+{
+    switch (j->kind) {
+    case kJobModeset:
+        j->result = j->head < d->nfb ? d->fb[j->head]->light((IODisplayModeID)j->arg) : kErrInval;
+        vblankSync(d);
+        break;
+    case kJobHotplug:
+        hotplug(d);
+        break;
+    case kJobVblank:
+        vblankSync(d);
+        break;
+    }
+}
+
+void DispOps::stopWorker(Disp *d)
+{
+    if (!d->q) return;
+    mk_mutex_lock(d->q);
+    d->quit = true;
+    mk_wakeup(&d->qh, 1);
+    uint64_t t0 = mk_now_ns();
+    while (d->workerRunning && mk_now_ns() - t0 < 5000000000ULL) mk_mutex_sleep(d->q, &d->workerRunning, 100000);
+    bool stuck = d->workerRunning;
+    mk_mutex_unlock(d->q);
+    if (stuck) mk_log("display worker still busy after 5 s");
+}
+
+// ---- callbacks from nvkm (its worker thread: may block, must not call anv_disp_* from here) ----------------------------
+
+void DispOps::vblankCb(void *arg, uint32_t head, uint64_t)
+{
+    Disp *d = (Disp *)arg;
+    if (d && d->callbacks && head < d->nfb) d->fb[head]->vblank();
+}
+
+void DispOps::hotplugCb(void *arg, uint32_t output)
+{
+    Disp *d = (Disp *)arg;
+    if (!d || !d->callbacks || output >= 32) return;
+    for (uint32_t o = 0; o < d->nout && o < 32; o++) {
+        if (d->out[o].index != output) continue;
+        __sync_fetch_and_or(&d->hotplugMask, 1u << o);
+        post(d, &d->hotplugJob);
+        return;
+    }
+    mk_log("hot-plug on output %u, which nvkm did not list", output);
+}
+
+void DispOps::vblTimer(void *arg)
+{
+    Disp *d = (Disp *)arg;
+    post(d, &d->vblJob);
+}
+
+// ---- connectors ------------------------------------------------------------------------------------------------------
+
+// Which output of a connector answers: the one hot-plug detect calls connected, preferring the one whose EDID reads
+// (a DP connector has a DP and a TMDS output; a passive DP-to-HDMI adapter answers on the TMDS one). The modes are
+// the EDID's detailed timings the output can carry; a connected display without EDID gets standard timings.
+void DispOps::probe(Disp *d, int connector, Probe *p)
+{
+    static const uint32_t order[] = { ANV_OUT_DP, ANV_OUT_EDP, ANV_OUT_HDMI, ANV_OUT_DVI, ANV_OUT_ANALOG, ANV_OUT_UNKNOWN };
+    memset(p, 0, sizeof(*p));
+    p->output = -1;
+    p->preferred = -1;
+    int firstConnected = -1;
+    for (uint32_t t : order) {
+        for (uint32_t o = 0; o < d->nout && p->output < 0; o++) {
+            const anv_output &x = d->out[o];
+            if ((int)x.connector != connector || x.type != t) continue;
+            int r = anv_disp_detect(d->dev, x.index);
+            d->out[o].connected = r;
+            if (r != 1) continue;
+            if (firstConnected < 0) firstConnected = (int)o;
+            uint32_t len = 0;
+            r = anv_disp_edid(d->dev, x.index, p->edid, kEdidMax, &len);
+            if (r == 0 && edid_valid(p->edid, len)) { p->output = (int)o; p->edidLen = len; }
+            else mk_log("%s: connected, EDID read -> %d (%u bytes)", x.name, r, len);
+        }
+    }
+    if (p->output < 0) p->output = firstConnected;
+    if (p->output < 0) return;
+    p->connected = true;
+    anv_mode all[kMaxModes];
+    uint32_t n = edid_modes(p->edid, p->edidLen, all, kMaxModes, &p->info);
+    bool fromEdid = n != 0;
+    if (!n) n = edid_fallback_modes(all, kMaxModes);
+    for (uint32_t i = 0; i < n; i++) {
+        int r = anv_disp_mode_valid(d->dev, d->out[p->output].index, &all[i]);
+        if (r) {
+            mk_log("%s: %ux%u at %u.%03u Hz, %u kHz: refused by the output (%d)", d->out[p->output].name,
+                   all[i].h_active, all[i].v_active, all[i].refresh_mhz / 1000, all[i].refresh_mhz % 1000,
+                   all[i].pclk_khz, r);
+            continue;
+        }
+        if (fromEdid && (int)i == p->info.preferred) p->preferred = (int)p->nmodes;
+        p->modes[p->nmodes++] = all[i];
+    }
+    if (p->preferred < 0 && p->nmodes) p->preferred = fromEdid ? 0 : (int)p->nmodes - 1;
+    mk_log("%s: connected, EDID %u bytes%s%s, %u of %u modes usable, preferred %ux%u, %ux%u mm",
+           d->out[p->output].name, p->edidLen, p->info.name[0] ? ", " : "", p->info.name, p->nmodes, n,
+           p->nmodes ? p->modes[p->preferred].h_active : 0, p->nmodes ? p->modes[p->preferred].v_active : 0,
+           p->info.widthMM, p->info.heightMM);
+    if (!p->nmodes) p->connected = false;
+}
+
+// The head that shows a connector: the one it was given, else the first free head its output can drive.
+AnathemaNouveauFB *DispOps::headFor(Disp *d, int connector, const Probe *p)
+{
+    for (uint32_t h = 0; h < d->nfb; h++)
+        if (d->fb[h]->connector == connector) return d->fb[h];
+    uint32_t mask = 0;
+    if (p && p->output >= 0) mask = d->out[p->output].heads;
+    else for (uint32_t o = 0; o < d->nout; o++) if ((int)d->out[o].connector == connector) mask |= d->out[o].heads;
+    for (uint32_t h = 0; h < d->nfb; h++)
+        if (d->fb[h]->connector < 0 && (mask & (1u << h))) return d->fb[h];
+    return nullptr;
+}
+
+void AnathemaNouveauFB::takeProbe(const Probe &p, int connectorIndex)
+{
+    IOLockLock(lock);
+    connector = connectorIndex;
+    output = p.output;
+    memcpy(modes, p.modes, sizeof(anv_mode) * p.nmodes);
+    nmodes = p.nmodes;
+    preferred = p.preferred;
+    memcpy(edid, p.edid, p.edidLen);
+    edidLen = p.edidLen;
+    widthMM = p.info.widthMM;
+    heightMM = p.info.heightMM;
+    if (output >= 0) strlcpy(outName, d->out[output].name, sizeof(outName));
+    IOLockUnlock(lock);
+}
+
+// ---- lighting a head (start thread before the worker exists, the worker after) ----------------------------------------
+
+// Lights mode id (1-based in modes[]) on a fresh surface. On failure the previous mode is lit again if there was one
+// and restore says the mode list is still the one it came from (not after a display change).
+int AnathemaNouveauFB::light(IODisplayModeID id, bool restore)
+{
+    anv_device *dev = d->dev;
+    IOLockLock(lock);
+    bool ok = id >= 1 && (uint32_t)id <= nmodes && output >= 0;
+    anv_mode m = ok ? modes[id - 1] : anv_mode{};
+    int out = output;
+    bool wasLit = lit && restore && cur >= 1 && (uint32_t)cur <= nmodes && cur != id;
+    anv_mode wasMode = wasLit ? modes[cur - 1] : anv_mode{};
+    anv_surface old = surf;
+    IOLockUnlock(lock);
+    if (!ok || !dev) return kErrInval;
+
+    char crumb[48];
+    snprintf(crumb, sizeof(crumb), "modeset head %u %ux%u", head, m.h_active, m.v_active);
+    mk_breadcrumb(crumb);
+    anv_surface ns = {};
+    int r = anv_disp_surface_alloc(dev, m.h_active, m.v_active, 0, &ns);
+    if (r) {
+        mk_log("head %u: no %ux%u surface (%d)", head, m.h_active, m.v_active, r);
+        return r;
+    }
+    if (ns.cpu) memset(ns.cpu, 0, (size_t)ns.size);
+    uint64_t t0 = mk_now_ns();
+    r = anv_disp_modeset(dev, head, d->out[out].index, &m, &ns);
+    mk_log("head %u on %s: %ux%u at %u.%03u Hz (%u kHz), surface VRAM 0x%llx pitch %u -> %d (%llu ms)", head,
+           d->out[out].name, m.h_active, m.v_active, m.refresh_mhz / 1000, m.refresh_mhz % 1000, m.pclk_khz,
+           (unsigned long long)ns.vram, ns.pitch, r, (mk_now_ns() - t0) / 1000000);
+    if (r) {
+        anv_disp_surface_free(dev, &ns);
+        // the head is off now; what it showed before comes back if it can
+        bool back = wasLit && anv_disp_modeset(dev, head, d->out[out].index, &wasMode, &old) == 0;
+        IOLockLock(lock);
+        lit = back;
+        if (!back && !onBoot) cur = kOfflineModeID;
+        IOLockUnlock(lock);
+        publishMode();
+        if (!back && wasLit) mk_log("head %u: the previous mode did not come back either", head);
+        return r;
+    }
+    anv_surface drop = {};
+    bool dropIt = false;
+    IOLockLock(lock);
+    if (havePrev) { drop = prevSurf; dropIt = true; }
+    prevSurf = surf;
+    havePrev = haveSurf;
+    surf = ns;
+    haveSurf = true;
+    lit = true;
+    onBoot = false;
+    cur = id;
+    IOLockUnlock(lock);
+    if (dropIt) dropSurface(drop);
+    publishMode();
+    return 0;
+}
+
+// Frees a surface nobody shows any more, unless the kernel console still draws on it (head 0 after the hand-over,
+// with no WindowServer to move the console): that one is kept, and freed once the console has moved on.
+static bool consoleOn(const anv_surface &s)
+{
+    PE_Video v = {};
+    if (!s.cpu || IOService::getPlatform()->getConsoleInfo(&v) != kIOReturnSuccess) return false;
+    return (uint64_t)v.v_baseAddr >= (uint64_t)s.cpu && (uint64_t)v.v_baseAddr < (uint64_t)s.cpu + s.size;
+}
+
+void AnathemaNouveauFB::dropSurface(const anv_surface &s)
+{
+    if (!d->dev) return;
+    if (haveConsoleKeep && !consoleOn(consoleKeep)) {
+        anv_disp_surface_free(d->dev, &consoleKeep);
+        haveConsoleKeep = false;
+    }
+    if (consoleOn(s)) {
+        if (!haveConsoleKeep) { consoleKeep = s; haveConsoleKeep = true; }
+        mk_log("head %u: the console still draws on the %ux%u surface: kept", head, s.width, s.height);
+        return;
+    }
+    anv_surface f = s;
+    anv_disp_surface_free(d->dev, &f);
+}
+
+void AnathemaNouveauFB::goOffline()
+{
+    if (d->dev) anv_disp_off(d->dev, head);
+    anv_surface drop = {};
+    bool dropIt = false;
+    IOLockLock(lock);
+    if (havePrev) { drop = prevSurf; dropIt = true; }
+    prevSurf = surf;
+    havePrev = haveSurf;
+    haveSurf = false;
+    lit = false;
+    nmodes = 0;
+    edidLen = 0;
+    preferred = -1;
+    cur = kOfflineModeID;
+    IOLockUnlock(lock);
+    if (dropIt) dropSurface(drop);
+    publishMode();
+}
+
+// ---- hot-plug and vblank enables (worker) ------------------------------------------------------------------------------
+
+void DispOps::hotplug(Disp *d)
+{
+    uint32_t mask = __sync_fetch_and_and(&d->hotplugMask, 0);
+    uint32_t done = 0;              // connectors handled in this round
+    Probe *p = (Probe *)IOMallocZero(sizeof(Probe));
+    if (!p) return;
+    for (uint32_t o = 0; o < d->nout; o++) {
+        if (!(mask & (1u << o))) continue;
+        int c = (int)d->out[o].connector;
+        if (c < 32 && (done & (1u << c))) continue;
+        if (c < 32) done |= 1u << c;
+        probe(d, c, p);
+        AnathemaNouveauFB *fb = headFor(d, c, p->connected ? p : nullptr);
+        if (!fb) {
+            if (p->connected) mk_log("%s: connected, but no free head can drive it", d->out[o].name);
+            continue;
+        }
+        IOLockLock(fb->lock);
+        bool was = fb->lit, same = was && fb->edidLen == p->edidLen && !memcmp(fb->edid, p->edid, p->edidLen);
+        IOLockUnlock(fb->lock);
+        if (p->connected && same) continue;                 // a pulse (DP IRQ) with the same display: nothing to do
+        if (p->connected) {
+            fb->takeProbe(*p, c);
+            int r = fb->light(p->preferred + 1, false);
+            mk_log("head %u: display %s on %s: %s", fb->head, was ? "changed" : "connected", d->out[p->output].name,
+                   r ? "not lit" : "lit");
+            if (r && was) fb->goOffline();
+        } else if (was) {
+            mk_log("head %u: display removed from %s", fb->head, fb->outName);
+            fb->goOffline();
+        } else {
+            continue;
+        }
+        fb->fireConnect(true);
+    }
+    IOFree(p, sizeof(Probe));
+    vblankSync(d);
+}
+
+bool AnathemaNouveauFB::vblWanted()
+{
+    bool want = false;
+    IOSimpleLockLock(irqLock);
+    for (auto &r : vbl) want |= r.used && r.on;
+    IOSimpleLockUnlock(irqLock);
+    return want && lit;
+}
+
+void DispOps::vblankSync(Disp *d)
+{
+    if (!d->dev) return;
+    for (uint32_t h = 0; h < d->nfb; h++) {
+        AnathemaNouveauFB *fb = d->fb[h];
+        bool want = fb->vblWanted();
+        if (want == fb->vblHw) continue;
+        int r = anv_disp_vblank_enable(d->dev, h, want);
+        if (!r) fb->vblHw = want;
+        else mk_log("head %u: vblank %s -> %d", h, want ? "on" : "off", r);
+    }
+}
+
+// ---- interrupts ---------------------------------------------------------------------------------------------------------
+
+// From nvkm's vblank event. The family's handlers (IOFramebuffer's, the accelerator's signalVBLInterrupt) are made for
+// interrupt context: they only stamp times and trigger event sources.
+void AnathemaNouveauFB::vblank()
+{
+    Reg call[kMaxVbl];
+    unsigned n = 0;
+    IOSimpleLockLock(irqLock);
+    for (auto &r : vbl)
+        if (r.used && r.on) call[n++] = r;
+    dispatching++;
+    dispatcher = mk_thread_id();
+    IOSimpleLockUnlock(irqLock);
+    for (unsigned i = 0; i < n; i++) call[i].proc(call[i].target, call[i].ref);
+    vblCount++;
+    IOSimpleLockLock(irqLock);
+    dispatching--;
+    IOSimpleLockUnlock(irqLock);
+}
+
+// remember: a change nobody is registered for yet is delivered at registration (IOFramebuffer::open registers after
+// the hot-plug may have happened)
+void AnathemaNouveauFB::fireConnect(bool remember)
+{
+    Reg r = {};
+    IOSimpleLockLock(irqLock);
+    if (conn.used && conn.on) { r = conn; connPending = false; }
+    else if (remember) connPending = true;
+    IOSimpleLockUnlock(irqLock);
+    if (r.proc) r.proc(r.target, r.ref);
+}
+
+IOReturn AnathemaNouveauFB::registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,
+                                                     void **interruptRef)
+{
+    if (type != kIOFBVBLInterruptType && type != kIOFBConnectInterruptType)
+        return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
+    if (!proc || !interruptRef) return kIOReturnBadArgument;
+    Reg *slot = nullptr;
+    Reg fire = {};
+    IOSimpleLockLock(irqLock);
+    if (type == kIOFBConnectInterruptType) {
+        slot = &conn;
+    } else {
+        for (auto &r : vbl)
+            if (!r.used) { slot = &r; break; }
+    }
+    if (slot) {
+        // enabled from the start, as a driver's interrupt sources are: the accelerator's pipe disables its 'vbl ' right
+        // after registering it (gpu-cleanroom spec 07) and enables it per request
+        *slot = { proc, target, ref, true, true };
+        if (slot == &conn && connPending) { fire = conn; connPending = false; }
+    }
+    IOSimpleLockUnlock(irqLock);
+    if (!slot) return kIOReturnNoResources;
+    *interruptRef = slot;
+    if (slot != &conn && d->vblTimer) mk_timer_arm(d->vblTimer, 0);
+    if (fire.proc) fire.proc(fire.target, fire.ref);
+    return kIOReturnSuccess;
+}
+
+IOReturn AnathemaNouveauFB::unregisterInterrupt(void *interruptRef)
+{
+    Reg *r = (Reg *)interruptRef;
+    bool ours = r == &conn;
+    for (auto &v : vbl) ours |= r == &v;
+    if (!ours) return IOFramebuffer::unregisterInterrupt(interruptRef);
+    IOSimpleLockLock(irqLock);
+    *r = {};
+    IOSimpleLockUnlock(irqLock);
+    // a vblank delivery that copied it may still be calling it: wait for that (bounded), unless it is this thread
+    if (mk_can_block() && dispatcher != mk_thread_id()) {
+        uint64_t t0 = mk_now_ns();
+        while (dispatching && mk_now_ns() - t0 < 100000000ULL) IOSleep(1);
+    }
+    if (r != &conn && d->vblTimer) mk_timer_arm(d->vblTimer, 0);
+    return kIOReturnSuccess;
+}
+
+// No waiting and no lock that sleeps: IOFramebuffer may call this with a spin lock held. The vblank enable reaches
+// nvkm through the worker.
+IOReturn AnathemaNouveauFB::setInterruptState(void *interruptRef, UInt32 state)
+{
+    Reg *r = (Reg *)interruptRef;
+    bool isVbl = false;
+    for (auto &v : vbl) isVbl |= r == &v;
+    if (r != &conn && !isVbl) return IOFramebuffer::setInterruptState(interruptRef, state);
+    Reg fire = {};
+    IOSimpleLockLock(irqLock);
+    if (r->used) {
+        r->on = state != 0;
+        if (r == &conn && r->on && connPending) { fire = conn; connPending = false; }
+    }
+    IOSimpleLockUnlock(irqLock);
+    if (isVbl && d->vblTimer) mk_timer_arm(d->vblTimer, 0);
+    if (fire.proc) fire.proc(fire.target, fire.ref);
+    return kIOReturnSuccess;
+}
+
+// ---- start ------------------------------------------------------------------------------------------------------------
+
+bool AnathemaNouveauFB::start(IOService *provider)
+{
+    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+    if (!pci) return false;
+    if (!isOwner) {
+        // heads 1..n: made by head 0 (DispOps::up) with setUp done
+        if (!d || !lock) return false;
+        if (!IOFramebuffer::start(provider)) { mk_log("head %u: IOFramebuffer::start failed", head); return false; }
+        publishMode();
+        return true;
+    }
+
+    Disp *disp = (Disp *)IOMallocZero(sizeof(Disp));
+    if (!disp) return false;
+    disp->pci = pci;
+    disp->fb[0] = this;
+    disp->nfb = 1;
+    disp->hotplugJob.kind = kJobHotplug;
+    disp->hotplugJob.isStatic = true;
+    disp->vblJob.kind = kJobVblank;
+    disp->vblJob.isStatic = true;
+    disp->q = mk_mutex_alloc();
+    disp->vblTimer = mk_timer_alloc(DispOps::vblTimer, disp);
+    if (!disp->q || !disp->vblTimer || !setUp(disp, 0)) {
+        if (disp->vblTimer) mk_timer_free(disp->vblTimer);
+        if (disp->q) mk_mutex_free(disp->q);
+        IOFree(disp, sizeof(Disp));
+        d = nullptr;
+        return false;
+    }
+
+    static const uint8_t reg[3] = { kIOPCIConfigBaseAddress0, kIOPCIConfigBaseAddress1, kIOPCIConfigBaseAddress3 };
+    static const char *const name[3] = { "BAR0 (registers)", "BAR1 (framebuffer window)", "BAR3 (instance memory)" };
+    bool barsOk = true;
+    for (int b = 0; b < 3; b++) barsOk = bar_read(pci, reg[b], name[b], &d->bars[b]) && barsOk;
+    if (barsOk) barsOk = bars_check(pci, d->bars, 3);
+
+    // Start path: the firmware's screen in this card's BAR1 (32 bpp) means the card shows the boot screen.
+    mk_screen sc = {};
+    if (d->bars[1].phys) mk_boot_screen_rebase(d->bars[1].phys, d->bars[1].size);
+    d->bootScreen = mk_boot_screen(&sc) && sc.depth == 32 && d->bars[1].phys && sc.base >= d->bars[1].phys &&
+                    sc.base + (uint64_t)sc.pitch * sc.height <= d->bars[1].phys + d->bars[1].size;
+    if (d->bootScreen) {
+        boot = sc;
+        onBoot = true;
+        cur = kBootModeID;
+    }
+    persist_init(this);
+    mk_console(DRV_TAG ": framebuffer starting (%s); GPU start %s", d->bootScreen ? "on the boot screen" :
+               "no boot screen on this card, heads offline until it is up",
+               !barsOk ? "skipped (BARs not usable)" : anv_stop_stage() == kStageProbe ? "skipped (anv_stop=probe)" :
+               "follows");
+    if (!IOFramebuffer::start(provider)) { mk_log("IOFramebuffer::start failed"); return false; }
+    publishMode();
+    if (!barsOk || anv_stop_stage() == kStageProbe) {
+        pci->setProperty("AnathemaHeads", 1ULL, 32);
+        return true;
+    }
+
+    d->gpu = AnathemaNouveauGPU::withCard(pci, d->bars);
+    if (!d->gpu || !d->gpu->attach(pci)) {
+        OSSafeReleaseNULL(d->gpu);
+    } else if (!d->gpu->start(pci)) {
+        d->gpu->detach(pci);
+        OSSafeReleaseNULL(d->gpu);
+    }
+    screen_start_pending(true);
+    if (!d->gpu || !d->gpu->begin(DispOps::up, this, d->bootScreen)) {
+        screen_start_pending(false);
+        pci->setProperty("AnathemaHeads", 1ULL, 32);
+        mk_log("the GPU start did not begin: %s", d->bootScreen ? "staying on the boot screen" : "heads stay offline");
+    }
+    return true;
+}
+
+// On the GPU core's start thread once nvkm is up (dev != NULL), or when the start ended without it (dev NULL).
+int DispOps::up(void *ctx, anv_device *dev)
+{
+    AnathemaNouveauFB *fb0 = (AnathemaNouveauFB *)ctx;
+    Disp *d = fb0->d;
+    IOPCIDevice *pci = d->pci;
+    if (!dev) { pci->setProperty("AnathemaHeads", 1ULL, 32); return AnathemaNouveauGPU::kDisplayFailed; }
+    int stop = anv_stop_stage();
+    bool wasOpen = screen_is_open();
+    mk_breadcrumb("disp");
+    uint32_t heads = 0;
+    int r = anv_disp_heads(dev, &heads);
+    int r2 = anv_disp_outputs(dev, d->out, kMaxOutputs, &d->nout);
+    mk_log("display: %u heads (%d), %u outputs (%d)", heads, r, d->nout, r2);
+    if (d->nout > kMaxOutputs) d->nout = kMaxOutputs;
+    for (uint32_t o = 0; o < d->nout; o++) {
+        const anv_output &x = d->out[o];
+        static const char *const types[] = { "?", "analog", "DVI", "HDMI", "DP", "eDP" };
+        mk_log("output %u: %s, %s, connector %u, heads 0x%x, hot-plug %d", x.index, x.name, x.type < 6 ? types[x.type] : "?",
+               x.connector, x.heads, x.connected);
+    }
+    if (r || r2 || !heads || !d->nout) {
+        pci->setProperty("AnathemaHeads", 1ULL, 32);
+        return AnathemaNouveauGPU::kDisplayFailed;
+    }
+    if (heads > kMaxHeads) heads = kMaxHeads;
+    if (stop == kStageDisp) {
+        mk_log("anv_stop=disp: stopping after listing heads and outputs");
+        pci->setProperty("AnathemaHeads", 1ULL, 32);
+        return AnathemaNouveauGPU::kDisplayStopped;
+    }
+    d->dev = dev;
+
+    // Every connector once, connected ones first so head 0 gets the first display (the one the boot screen was on).
+    mk_breadcrumb("edid");
+    int conns[kMaxOutputs];
+    uint32_t nconn = 0;
+    for (uint32_t o = 0; o < d->nout; o++) {
+        bool seen = false;
+        for (uint32_t i = 0; i < nconn; i++) seen |= conns[i] == (int)d->out[o].connector;
+        if (!seen) conns[nconn++] = (int)d->out[o].connector;
+    }
+    Probe *pr = (Probe *)IOMallocZero(sizeof(Probe) * nconn);
+    if (!pr) { d->dev = nullptr; pci->setProperty("AnathemaHeads", 1ULL, 32); return AnathemaNouveauGPU::kDisplayFailed; }
+    for (uint32_t i = 0; i < nconn; i++) probe(d, conns[i], &pr[i]);
+    if (stop == kStageEdid) {
+        mk_log("anv_stop=edid: stopping after reading the displays");
+        IOFree(pr, sizeof(Probe) * nconn);
+        d->dev = nullptr;
+        pci->setProperty("AnathemaHeads", 1ULL, 32);
+        return AnathemaNouveauGPU::kDisplayStopped;
+    }
+    int assign[kMaxHeads];
+    for (auto &a : assign) a = -1;
+    uint32_t used = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t i = 0; i < nconn; i++) {
+            if (pr[i].connected != (pass == 0)) continue;
+            uint32_t mask = 0;
+            if (pr[i].connected) mask = d->out[pr[i].output].heads;
+            else for (uint32_t o = 0; o < d->nout; o++) if ((int)d->out[o].connector == conns[i]) mask |= d->out[o].heads;
+            for (uint32_t h = 0; h < heads; h++)
+                if ((mask & (1u << h)) && !(used & (1u << h))) { assign[h] = (int)i; used |= 1u << h; break; }
+        }
+    }
+
+    // Head 0 first: with the boot screen it is the hand-over, and nothing else is worth doing if it fails.
+    int result = AnathemaNouveauGPU::kDisplayLit;
+    if (assign[0] >= 0) {
+        fb0->connector = conns[assign[0]];
+        if (pr[assign[0]].connected) {
+            fb0->takeProbe(pr[assign[0]], conns[assign[0]]);
+            if (fb0->light(pr[assign[0]].preferred + 1) && d->bootScreen) result = AnathemaNouveauGPU::kDisplayFailed;
+        }
+    }
+    if (d->bootScreen && !fb0->lit) result = AnathemaNouveauGPU::kDisplayFailed;
+    if (d->gpu->timedOut()) result = AnathemaNouveauGPU::kDisplayFailed;
+    if (result != AnathemaNouveauGPU::kDisplayLit) {
+        mk_log("head 0 not lit%s: %s", d->gpu->timedOut() ? " in time" : "", d->bootScreen ? "back to the boot screen" : "");
+        IOFree(pr, sizeof(Probe) * nconn);
+        if (d->bootScreen) {
+            IOLockLock(fb0->lock);
+            fb0->onBoot = true;
+            fb0->lit = false;
+            fb0->haveSurf = fb0->havePrev = fb0->haveConsoleKeep = false;  // nvkm goes down with its surfaces
+            fb0->cur = kBootModeID;
+            IOLockUnlock(fb0->lock);
+            fb0->publishMode();
+        }
+        d->dev = nullptr;
+        pci->setProperty("AnathemaHeads", 1ULL, 32);
+        return AnathemaNouveauGPU::kDisplayFailed;
+    }
+
+    // The other heads' framebuffers, then their displays.
+    for (uint32_t h = 1; h < heads; h++) {
+        AnathemaNouveauFB *f = OSTypeAlloc(AnathemaNouveauFB);
+        if (!f) break;
+        if (!f->init() || !f->setUp(d, h)) { f->release(); break; }
+        if (assign[h] >= 0) f->connector = conns[assign[h]];
+        d->fb[h] = f;               // vblank and hot-plug find it from here on
+        d->nfb = h + 1;
+        if (!f->attach(pci) || !f->start(pci)) {
+            mk_log("head %u: no framebuffer", h);
+            f->detach(pci);
+            d->nfb = h;
+            d->fb[h] = nullptr;
+            f->release();           // the reference from OSTypeAlloc is kept for the ones that started
+            break;
+        }
+    }
+    for (uint32_t h = 1; h < d->nfb; h++) {
+        if (assign[h] < 0 || !pr[assign[h]].connected) continue;
+        d->fb[h]->takeProbe(pr[assign[h]], conns[assign[h]]);
+        d->fb[h]->light(pr[assign[h]].preferred + 1);
+    }
+    IOFree(pr, sizeof(Probe) * nconn);
+
+    // The console moves to head 0's surface and drawing resumes there; then a waiting open may go on. If the
+    // framebuffer was opened already (the open's wait ran out), IOFramebuffer moves the console itself when it reads
+    // the new mode after the connect interrupt.
+    if (d->bootScreen) {
+        PE_Video v = {};
+        if (!screen_is_open() && IOService::getPlatform()->getConsoleInfo(&v) == kIOReturnSuccess) {
+            v.v_baseAddr = (unsigned long)fb0->surf.cpu;
+            v.v_rowBytes = fb0->surf.pitch;
+            v.v_width = fb0->surf.width;
+            v.v_height = fb0->surf.height;
+            v.v_depth = 32;
+            v.v_offset = v.v_length = 0;
+            v.v_rotate = 0;
+            screen_move(&v);
+        }
+        mk_screen_release();
+    }
+    pci->setProperty("AnathemaHeads", (uint64_t)d->nfb, 32);
+
+    // Display work from now on goes through the worker; nvkm's events reach it.
+    d->workerRunning = true;
+    if (mk_thread_start(DispOps::worker, d)) {
+        d->workerRunning = false;
+        mk_log("no display worker: mode changes and hot-plug will not work");
+    } else if (anv_disp_set_callbacks(dev, vblankCb, hotplugCb, d) == 0) {
+        d->callbacks = true;
+    } else {
+        mk_log("nvkm took no display callbacks: no vblank or hot-plug");
+    }
+    // a display plugged in while the start ran: look at every output once
+    d->hotplugMask = d->nout >= 32 ? ~0u : (1u << d->nout) - 1;
+    post(d, &d->hotplugJob);
+    screen_start_pending(false);
+    unsigned lit = 0;
+    for (uint32_t h = 0; h < d->nfb; h++) {
+        lit += d->fb[h]->lit;
+        if (wasOpen && d->fb[h]->lit) d->fb[h]->fireConnect(false);
+    }
+    mk_breadcrumb("display up");
+    mk_console(DRV_TAG ": %u heads, %u lit", d->nfb, lit);
+    return AnathemaNouveauGPU::kDisplayLit;
+}
+
+void AnathemaNouveauFB::stop(IOService *provider)
+{
+    if (isOwner && d) {
+        if (d->gpu) d->gpu->waitStart();    // the start thread may still be making heads
+        d->callbacks = false;
+        if (d->dev) anv_disp_set_callbacks(d->dev, nullptr, nullptr, nullptr);
+        DispOps::stopWorker(d);
+        if (d->vblTimer) mk_timer_cancel_wait(d->vblTimer);
+        for (uint32_t h = d->nfb; h-- > 1;) {
+            AnathemaNouveauFB *f = d->fb[h];
+            d->nfb = h;
+            f->stop(provider);
+            f->detach(provider);
+            f->release();
+        }
+        if (d->gpu) {
+            d->gpu->stop(provider);         // waits for a running start, then shuts nvkm down
+            d->gpu->detach(provider);
+            OSSafeReleaseNULL(d->gpu);
+        }
+        d->dev = nullptr;
+    }
+    IOFramebuffer::stop(provider);
+}
+
+void AnathemaNouveauFB::free()
+{
+    if (placeholder) { mk_dma_free(placeholder); placeholder = nullptr; }
+    if (lock) { IOLockFree(lock); lock = nullptr; }
+    if (irqLock) { IOSimpleLockFree(irqLock); irqLock = nullptr; }
+    if (isOwner && d) {
+        if (d->vblTimer) mk_timer_free(d->vblTimer);
+        if (d->q) mk_mutex_free(d->q);
+        IOFree(d, sizeof(Disp));
+    }
+    d = nullptr;
+    IOFramebuffer::free();
+}
+
+// ---- IOFramebuffer ------------------------------------------------------------------------------------------------
+
+IOReturn AnathemaNouveauFB::enableController()
+{
+    // IOFramebuffer::open calls this before anyone gets a mapping. Nothing may draw while the GPU starts (the boot
+    // screen is held, or the heads are not lit yet), so the open waits for the start, bounded.
+    opened = true;
+    screen_opening(mk_start_limit_s() + 15);
+    // As IONDRVFramebuffer does for a boot display: off, doze, on. The card does not come back after a system sleep
+    // yet, so it keeps the machine from sleeping (as NVClean).
+    static IOPMPowerState states[3] = {
+        { kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMDeviceUsable | kIOPMPreventSystemSleep, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0,
+          0, 0, 0 },
+    };
+    registerPowerDriver(this, states, 3);
+    temporaryPowerClampOn();
+    changePowerStateTo(1);
+    mk_log("head %u opened: %s", head, online() ? "online" : "offline");
+    return kIOReturnSuccess;
+}
+
+IODeviceMemory *AnathemaNouveauFB::getApertureRange(IOPixelAperture aperture)
+{
+    if (aperture != kIOFBSystemAperture) return nullptr;
+    uint64_t phys = 0, len = 0;
+    IOLockLock(lock);
+    if (onBoot) { phys = boot.base; len = (uint64_t)boot.pitch * boot.height; }
+    else if (lit && haveSurf) { phys = surf.cpu_phys; len = (uint64_t)surf.pitch * surf.height; }
+    IOLockUnlock(lock);
+    if (!phys && placeholder) { phys = mk_dma_page(placeholder, 0); len = (uint64_t)kOfflineW * kOfflineH * 4; }
+    return phys ? IODeviceMemory::withRange(phys, round_page(len)) : nullptr;
+}
+
+// The whole scan-out surface (the accelerator maps it; DESIGN 2.1).
+IODeviceMemory *AnathemaNouveauFB::getVRAMRange()
+{
+    uint64_t phys = 0, len = 0;
+    IOLockLock(lock);
+    if (lit && haveSurf) { phys = surf.cpu_phys; len = surf.size; }
+    IOLockUnlock(lock);
+    if (!phys) return getApertureRange(kIOFBSystemAperture);
+    return IODeviceMemory::withRange(phys, round_page(len));
+}
+
+IOItemCount AnathemaNouveauFB::getDisplayModeCount()
+{
+    IOLockLock(lock);
+    shownCount = online() && !onBoot ? nmodes : 1;
+    IOItemCount n = shownCount;
+    IOLockUnlock(lock);
+    return n;
+}
+
+// Every mode from the first call (DESIGN 2.1): the list changes only with a connect interrupt. IOFramebuffer sized
+// ids by the last count; a list that changed in between is cut or padded to it.
+IOReturn AnathemaNouveauFB::getDisplayModes(IODisplayModeID *ids)
+{
+    if (!ids) return kIOReturnBadArgument;
+    IOLockLock(lock);
+    uint32_t want = shownCount ? shownCount : 1, n = 0;
+    if (onBoot) ids[n++] = kBootModeID;
+    else if (lit) for (; n < nmodes && n < want; n++) ids[n] = (IODisplayModeID)(n + 1);
+    else ids[n++] = kOfflineModeID;
+    for (uint32_t i = n; i < want; i++) ids[i] = ids[0];
+    IOLockUnlock(lock);
+    return kIOReturnSuccess;
+}
+
+IOReturn AnathemaNouveauFB::getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *info)
+{
+    anv_mode m;
+    uint32_t pitch;
+    if (!info || !modeFor(id, &m, &pitch)) return kIOReturnBadArgument;
+    bzero(info, sizeof(*info));
+    info->nominalWidth = m.h_active;
+    info->nominalHeight = m.v_active;
+    info->refreshRate = (IOFixed1616)(((uint64_t)m.refresh_mhz << 16) / 1000);
+    info->maxDepthIndex = 0;
+    IOLockLock(lock);
+    info->imageWidth = widthMM;
+    info->imageHeight = heightMM;
+    bool def = id == kBootModeID || id == kOfflineModeID || (int)id == preferred + 1;
+    IOLockUnlock(lock);
+    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (def ? kDisplayModeDefaultFlag : 0);
+    return kIOReturnSuccess;
+}
+
+IOReturn AnathemaNouveauFB::getPixelInformation(IODisplayModeID id, IOIndex depth, IOPixelAperture aperture,
+                                                IOPixelInformation *info)
+{
+    anv_mode m;
+    uint32_t pitch;
+    if (depth || aperture != kIOFBSystemAperture || !info || !modeFor(id, &m, &pitch)) return kIOReturnUnsupportedMode;
+    bzero(info, sizeof(*info));
+    info->bytesPerRow = pitch;
+    info->bytesPerPlane = pitch * m.v_active;
+    info->bitsPerPixel = 32;
+    info->pixelType = kIORGBDirectPixels;
+    info->componentCount = 3;
+    info->bitsPerComponent = 8;
+    info->componentMasks[0] = 0x00ff0000;
+    info->componentMasks[1] = 0x0000ff00;
+    info->componentMasks[2] = 0x000000ff;
+    strlcpy(info->pixelFormat, IO32BitDirectPixels, sizeof(info->pixelFormat));
+    info->activeWidth = m.h_active;
+    info->activeHeight = m.v_active;
+    return kIOReturnSuccess;
+}
+
+IOReturn AnathemaNouveauFB::getCurrentDisplayMode(IODisplayModeID *id, IOIndex *depth)
+{
+    IOLockLock(lock);
+    if (id) *id = cur;
+    IOLockUnlock(lock);
+    if (depth) *depth = 0;
+    return kIOReturnSuccess;
+}
+
+IOReturn AnathemaNouveauFB::getStartupDisplayMode(IODisplayModeID *id, IOIndex *depth)
+{
+    IOLockLock(lock);
+    if (id) *id = lit && preferred >= 0 ? (IODisplayModeID)(preferred + 1) : cur;
+    IOLockUnlock(lock);
+    if (depth) *depth = 0;
+    return kIOReturnSuccess;
+}
+
+// IOFramebuffer sends WillChange before and DidChange after this; the mode set itself runs on the worker, and this
+// thread waits for it at most kModesetWaitMs.
+IOReturn AnathemaNouveauFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
+{
+    if (depth) return kIOReturnUnsupportedMode;
+    IOLockLock(lock);
+    bool same = id == cur, can = lit && id >= 1 && (uint32_t)id <= nmodes;
+    IOLockUnlock(lock);
+    if (same) return kIOReturnSuccess;
+    if (!can) return kIOReturnUnsupportedMode;
+    int r = DispOps::call(d, kJobModeset, head, (uint32_t)id, kModesetWaitMs);
+    if (r == kErrTimedOut) mk_log("head %u: mode %d not set within %u ms", head, (int)id, kModesetWaitMs);
+    return r == 0 ? kIOReturnSuccess : r == kErrTimedOut ? kIOReturnTimeout : kIOReturnError;
+}
+
+IOReturn AnathemaNouveauFB::getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInformation *info)
+{
+    anv_mode m;
+    uint32_t pitch;
+    if (!info || !modeFor(id, &m, &pitch)) return kIOReturnBadArgument;
+    bzero(info, sizeof(*info));
+    info->appleTimingID = kIOTimingIDInvalid;
+    info->flags = kIODetailedTimingValid;
+    IODetailedTimingInformationV2 &t = info->detailedInfo.v2;
+    t.pixelClock = t.minPixelClock = t.maxPixelClock = (UInt64)m.pclk_khz * 1000;
+    t.horizontalActive = m.h_active;
+    t.horizontalBlanking = m.h_total - m.h_active;
+    t.horizontalSyncOffset = m.h_sync_start - m.h_active;
+    t.horizontalSyncPulseWidth = m.h_sync_end - m.h_sync_start;
+    t.verticalActive = m.v_active;
+    t.verticalBlanking = m.v_total - m.v_active;
+    t.verticalSyncOffset = m.v_sync_start - m.v_active;
+    t.verticalSyncPulseWidth = m.v_sync_end - m.v_sync_start;
+    t.horizontalSyncConfig = m.h_sync_pos ? kIOSyncPositivePolarity : 0;
+    t.verticalSyncConfig = m.v_sync_pos ? kIOSyncPositivePolarity : 0;
+    return kIOReturnSuccess;
+}
+
+IOReturn AnathemaNouveauFB::getAttribute(IOSelect attribute, uintptr_t *value)
+{
+    if (attribute == kIOHardwareCursorAttribute) {      // IOFramebuffer draws the cursor in software
+        if (value) *value = 0;
+        return kIOReturnSuccess;
+    }
+    return IOFramebuffer::getAttribute(attribute, value);
+}
+
+// Power states from enableController's table: the head stays lit (no sleep and wake of the card yet).
+IOReturn AnathemaNouveauFB::setAttribute(IOSelect attribute, uintptr_t value)
+{
+    if (attribute == kIOPowerAttribute) return kIOReturnSuccess;
+    return IOFramebuffer::setAttribute(attribute, value);
+}
+
+IOReturn AnathemaNouveauFB::getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value)
+{
+    switch (attribute) {
+    case kConnectionEnable:
+    case kConnectionCheckEnable:
+        if (value) *value = online();
+        return kIOReturnSuccess;
+    case kConnectionFlags:
+        if (value) *value = 0;
+        return kIOReturnSuccess;
+    case kConnectionSupportsHLDDCSense:
+        return edidLen && lit ? kIOReturnSuccess : kIOReturnUnsupported;
+    default:
+        return IOFramebuffer::getAttributeForConnection(index, attribute, value);
+    }
+}
+
+// A probe asks for the connector to be looked at again: queued, answered at once.
+IOReturn AnathemaNouveauFB::setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value)
+{
+    if (attribute == kConnectionProbe) {
+        if (d && d->dev && d->workerRunning) {
+            uint32_t mask = 0;
+            for (uint32_t o = 0; o < d->nout && o < 32; o++)
+                if (connector < 0 || (int)d->out[o].connector == connector) mask |= 1u << o;
+            __sync_fetch_and_or(&d->hotplugMask, mask);
+            DispOps::post(d, &d->hotplugJob);
+        }
+        return kIOReturnSuccess;
+    }
+    return IOFramebuffer::setAttributeForConnection(index, attribute, value);
+}
+
+bool AnathemaNouveauFB::hasDDCConnect(IOIndex)
+{
+    IOLockLock(lock);
+    bool r = lit && edidLen >= 128;
+    IOLockUnlock(lock);
+    return r;
+}
+
+IOReturn AnathemaNouveauFB::getDDCBlock(IOIndex, UInt32 block, IOSelect, IOOptionBits, UInt8 *data,
+                                        IOByteCount *length)
+{
+    // block numbers start at 1
+    if (!data || !length || block < 1) return kIOReturnBadArgument;
+    IOReturn r = kIOReturnBadArgument;
+    IOLockLock(lock);
+    if (lit && block * 128 <= edidLen) {
+        IOByteCount n = *length < 128 ? *length : 128;
+        memcpy(data, edid + (block - 1) * 128, n);
+        *length = n;
+        r = kIOReturnSuccess;
+    }
+    IOLockUnlock(lock);
+    return r;
+}
+
+// Kept, not applied: nvkm's display interface has no LUT yet. Re-applied after every mode set once it has.
+IOReturn AnathemaNouveauFB::setGammaTable(UInt32 channelCount, UInt32 dataCount, UInt32 dataWidth, void *data)
+{
+    if (!data || (channelCount != 1 && channelCount != 3) || !dataCount) return kIOReturnBadArgument;
+    uint32_t n = dataCount > 256 ? 256 : dataCount;
+    IOLockLock(lock);
+    for (uint32_t c = 0; c < channelCount; c++)
+        for (uint32_t i = 0; i < n; i++)
+            gamma[c * 256 + i] = dataWidth > 8 ? ((const uint16_t *)data)[c * dataCount + i]
+                                               : (uint16_t)(((const uint8_t *)data)[c * dataCount + i] * 0x101);
+    gammaChannels = channelCount;
+    gammaCount = n;
+    IOLockUnlock(lock);
+    return kIOReturnSuccess;
+}
+
+// No hardware cursor (getAttribute says so); recorded if IOFramebuffer asks anyway.
+IOReturn AnathemaNouveauFB::setCursorImage(void *) { return kIOReturnUnsupported; }
+
+IOReturn AnathemaNouveauFB::setCursorState(SInt32 x, SInt32 y, bool visible)
+{
+    cursorX = x;
+    cursorY = y;
+    cursorVisible = visible;
+    return kIOReturnUnsupported;
+}
+
+bool AnathemaNouveauFB::isConsoleDevice()
+{
+    PE_Video v = {};
+    if (getPlatform()->getConsoleInfo(&v) != kIOReturnSuccess || !v.v_baseAddr) return false;
+    uint64_t va = (uint64_t)v.v_baseAddr, base = va & ~1ULL, phys = mk_mapped_phys((const void *)va);
+    if (phys) base = phys;
+    bool r = false;
+    IOLockLock(lock);
+    if (haveSurf && lit) {
+        r = (va >= (uint64_t)surf.cpu && va < (uint64_t)surf.cpu + surf.size) ||
+            (base >= surf.cpu_phys && base < surf.cpu_phys + surf.size);
+    } else if (onBoot) {
+        // a physical address with bit 0 set from the booter
+        r = base >= d->bars[1].phys && base < d->bars[1].phys + d->bars[1].size;
+    }
+    IOLockUnlock(lock);
+    return r;
+}

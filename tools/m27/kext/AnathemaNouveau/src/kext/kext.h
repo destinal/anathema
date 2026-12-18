@@ -24,6 +24,10 @@ bool screen_is_open(void);
 void screen_move(const PE_Video *v);
 uint32_t mk_start_limit_s(void);
 
+// anv_stop=<stage>: the start ends after that stage (docs/TESTPLAN.md 1.4). 0: run it all.
+enum { kStageProbe = 1, kStageCreate, kStageInit, kStageDisp, kStageEdid };
+int anv_stop_stage(void);
+
 void persist_init(IOService *owner);
 int persist_open(uint32_t timeout_ms);
 void persist_result(const char *result);

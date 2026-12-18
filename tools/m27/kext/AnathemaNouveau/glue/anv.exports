@@ -6,3 +6,16 @@ anv_irq
 anv_device_info
 anv_rd32
 anv_wr32
+anv_disp_heads
+anv_disp_outputs
+anv_disp_detect
+anv_disp_edid
+anv_disp_mode_valid
+anv_disp_surface_alloc
+anv_disp_surface_free
+anv_disp_modeset
+anv_disp_flip
+anv_disp_flip_done
+anv_disp_off
+anv_disp_set_callbacks
+anv_disp_vblank_enable

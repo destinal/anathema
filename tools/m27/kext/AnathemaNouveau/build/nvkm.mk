@@ -72,7 +72,9 @@ host: $(OUT)/host/libnvkm.a
 # and are built like nvkm
 TEST_SRCS := $(wildcard $(ROOT)/tests/host/*.c)
 TEST_SHIM_OBJS := $(patsubst $(ROOT)/%.c,$(OUT)/host/%.o,$(wildcard $(ROOT)/tests/host/shim/*.c))
-TEST_CFLAGS := -std=gnu11 -O1 -g -Wall -Wno-unused-function -I$(ROOT)/src/os -I$(ROOT)/glue -I$(ROOT)/tests/host -pthread $(HOST_EXTRA)
+# -I$(UP)/include: the tests decode method streams with the MIT class headers (nvhw/class, nvhw/drf.h)
+TEST_CFLAGS := -std=gnu11 -O1 -g -Wall -Wno-unused-function -I$(ROOT)/src/os -I$(ROOT)/glue -I$(ROOT)/tests/host \
+	-I$(UP)/include -pthread $(HOST_EXTRA)
 $(OUT)/host/anv-tests: $(TEST_SRCS) $(wildcard $(ROOT)/tests/host/*.h) $(TEST_SHIM_OBJS) $(OUT)/host/libnvkm.a
 	@$(CLANG) $(TEST_CFLAGS) $(TEST_SRCS) $(TEST_SHIM_OBJS) $(OUT)/host/libnvkm.a -o $@ -pthread
 test: $(OUT)/host/anv-tests

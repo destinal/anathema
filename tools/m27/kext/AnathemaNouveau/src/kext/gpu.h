@@ -1,0 +1,59 @@
+// gpu.h: AnathemaNouveauGPU, the GPU core service (gpu.cpp). Head 0's framebuffer (fb.cpp) creates it, attaches it
+// to the card's IOPCIDevice next to the framebuffers and starts nvkm on its thread with begin().
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <IOKit/IOService.h>
+#include <IOKit/pci/IOPCIDevice.h>
+#include "barcheck.h"
+#include "../../glue/anv.h"
+
+class IOWorkLoop;
+class IOInterruptEventSource;
+
+class AnathemaNouveauGPU : public IOService {
+    OSDeclareDefaultStructors(AnathemaNouveauGPU)
+public:
+    // What the display side does once nvkm is up: on the start thread, with the device. Returns one of kDisplay*. The
+    // screen hold (holdScreen in begin) is the display side's to release when it returns kDisplayLit. Called once
+    // more with dev NULL at the end of a start that left nvkm down (failed, stopped, skipped, too late).
+    enum { kDisplayLit = 0, kDisplayStopped = 1, kDisplayFailed = -1 };
+    typedef int DisplayFn(void *ctx, anv_device *dev);
+
+    static AnathemaNouveauGPU *withCard(IOPCIDevice *pci, const gpu_bar bars[3]);
+    // Starts nvkm on a thread. holdScreen: the boot screen is this card's (in BAR1), so nothing may draw on it while
+    // nvkm takes BAR1 over; on any outcome but kDisplayLit the device is shut down (BAR1 back to its linear window)
+    // and drawing resumes on the boot screen. Calls screen_start_pending(false) when the start is over, whichever way.
+    bool begin(DisplayFn *fn, void *ctx, bool holdScreen);
+    // Waits for a running start, at most the start limit plus 15 s; false if it is still running.
+    bool waitStart();
+    // Shuts nvkm down (driver stop), after waitStart.
+    void end();
+    anv_device *device() const { return dev; }
+    // the start took longer than anv_timeout: whatever it still lights is not used
+    bool timedOut() const { return late; }
+
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    void free() override;
+
+private:
+    IOPCIDevice *pci;
+    gpu_bar bars[3];
+    IOWorkLoop *irqLoop;
+    IOInterruptEventSource *irq;
+    mk_irq_fn *irqFn;
+    void *irqArg;
+    anv_device *dev;
+    DisplayFn *displayFn;
+    void *displayCtx;
+    mk_timer *watchdog;
+    bool hold;
+    volatile bool running, late, up;
+    bool setUpInterrupt();
+    void shutDown();
+    static void interrupt(OSObject *owner, IOInterruptEventSource *src, int count);
+    static void thread(void *arg);
+    static void timeLimit(void *arg);
+    friend int mk_irq_attach(mk_pci *, mk_irq_fn *, void *);
+    friend void mk_irq_detach(mk_pci *);
+};

@@ -34,14 +34,6 @@ int nvkm_ummu_new(struct nvkm_device *device, const struct nvkm_oclass *oclass, 
 	return -ENODEV;
 }
 
-/* subdev/mmu/umem.c: looks up a client's memory object by handle (engine/disp/nv50.c, for a push buffer a DRM
- * client supplies). No client memory objects exist here, so none is ever found. */
-struct nvkm_memory *nvkm_umem_search(struct nvkm_client *client, u64 handle)
-{
-	(void)client; (void)handle;
-	return ERR_PTR(-ENOENT);
-}
-
 /* GSP-RM (r535): only reached when vmm->rm.client.gsp is set, which never happens without GSP */
 #include "../cleanroom/nvkm/subdev/mmu/vmm.h"
 void r535_mmu_vaspace_del(struct nvkm_vmm *vmm) { (void)vmm; }
@@ -52,6 +44,9 @@ void nvkm_therm_clkgate_init(struct nvkm_therm *therm, const struct nvkm_therm_c
 
 /* subdev/clk/base.c: only memory reclocking (ram calc) reads clocks, and nothing reclocks without clk */
 int nvkm_clk_read(struct nvkm_clk *clk, enum nv_clk_src src) { (void)clk; (void)src; return -ENODEV; }
+/* subdev/clk/base.c: the device control object's performance-state method (engine/device/ctrl.c), linked in with
+ * the device object the display client creates; it returns -ENODEV for a NULL clk before getting here */
+int nvkm_clk_ustate(struct nvkm_clk *clk, int req, int pwr) { (void)clk; (void)req; (void)pwr; return -ENODEV; }
 
 /* subdev/pmu/memx.c: the PMU memory-reclocking scripts of ramgk104/ramgt215 (reclocking needs pmu and clk, neither
  * built). memx_init fails, so no script is ever built and the other calls are never reached. */

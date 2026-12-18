@@ -37,6 +37,10 @@ count, 0x40 valid, 0x80 sparse; the PFN encoding puts the byte address from bit 
 (not matched to any userspace SVM ABI); the nvif argument structures start with `__u8 version` and pad as chosen
 here (they are only filled by our own callers).
 
-Not written because nothing built needs them yet: `nvkm/subdev/mmu/umem.h`, `uvmm.h`, `include/nvif/if0008.h`,
+`nvkm/subdev/mmu/umem.h` is not needed: `mmu/umem.c` (the NVIF user-memory class) is not built. The one nvkm
+function from it that built code calls, `nvkm_umem_search` (display DMA channels look up their push buffer by
+handle), is answered by the display client in `glue/anv_disp.c` from the memory it registered itself.
+
+Not written because nothing built needs them yet: `uvmm.h`, `include/nvif/if0008.h`,
 `if000b.h`, `if000c.h`, `if500b.h`, `ifc00d.h`, `include/nvif/{mem,mmu,vmm,user,timer,disp,fifo,clb069,push*}.h`,
 `nvkm/engine/fifo/runl.h`, `nvkm/subdev/acr/priv.h`, `nvkm/subdev/fault/priv.h`, `include/nvfw/{acr,pmu,sec2}.h`.

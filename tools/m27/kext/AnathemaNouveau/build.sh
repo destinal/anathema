@@ -26,7 +26,8 @@ fi
 [ -x "$KEXTLD" ] || { echo "anathema-kextld not found (set ANATHEMA_KEXTLD)" >&2; exit 1; }
 
 # ---- nvkm (Linux API shim, clean-room headers, glue): one object exporting only anv_* ---------------------------
-nice -n 15 make -s -f "$HERE/build/nvkm.mk" OUT="$O" -j"$J" kext
+# ANV_SKIP_NVKM=1 links the anv-nvkm.o already in $O/kext (while someone else is changing glue/).
+[ "${ANV_SKIP_NVKM:-0}" = 1 ] || nice -n 15 make -s -f "$HERE/build/nvkm.mk" OUT="$O" -j"$J" kext
 
 # ---- the IOKit side ----------------------------------------------------------------------------------------------
 S=$SDK/Headers
@@ -37,14 +38,18 @@ F=(-target x86_64-apple-macos12 -mkernel -fno-builtin -nostdinc "-I$S" -DKERNEL 
 BID=$(cd "$HERE" && find src glue compat cleanroom build build.sh upstream/MANIFEST.tsv -type f | LC_ALL=C sort | xargs cat |
       sha256sum | cut -c1-12)
 F+=("-DDRV_BUILD_ID=\"$BID\"")
-for f in mk persist barcheck gpu; do
+for f in mk persist barcheck gpu fb edid; do
 	nice -n 15 clang++ "${F[@]}" -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions \
 		-mllvm -disable-atexit-based-global-dtor-lowering -c "$HERE/src/kext/$f.cpp" -o "$K/$f.o"
 done
 for f in info kmod_glue; do nice -n 15 clang "${F[@]}" -c "$HERE/src/kext/$f.c" -o "$K/$f.o"; done
 
 # ---- link and bundle -----------------------------------------------------------------------------------------------
-"$KEXTLD" -o "$O/AnathemaNouveau" "$O/kext/anv-nvkm.o" "$K"/*.o
+# ANV_EXTRA_OBJS: more objects to link (a local stand-in for a part of the anv_* API that is not written yet; never
+# for a release build)
+EXTRA=()
+[ -z "${ANV_EXTRA_OBJS:-}" ] || { read -r -a EXTRA <<< "$ANV_EXTRA_OBJS"; echo "linking extra objects: ${EXTRA[*]}" >&2; }
+"$KEXTLD" -o "$O/AnathemaNouveau" "$O/kext/anv-nvkm.o" "$K"/*.o "${EXTRA[@]}"
 B=$O/AnathemaNouveau.kext
 rm -rf "$B"
 mkdir -p "$B/Contents/MacOS"

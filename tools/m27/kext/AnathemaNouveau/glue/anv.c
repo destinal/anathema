@@ -17,18 +17,7 @@
 #include <subdev/fb.h>
 #include <linux/pci.h>
 #include <linux/interrupt.h>
-#include "anv.h"
-
-struct anv_device {
-	struct nvkm_device_pci npci;	/* .device is the nvkm device */
-	struct pci_dev pdev;
-	struct anv_pci_desc desc;
-	char cfg[128];
-	char dbg[128];
-	u32 boot0;
-	int inited;
-	int init_error;
-};
+#include "anv_priv.h"
 
 static struct anv_device *anv_from(struct nvkm_device *device)
 {
@@ -131,6 +120,7 @@ int anv_device_create(const struct anv_pci_desc *desc, struct anv_device **out)
 	adev->npci.pdev = pdev;
 
 	handle = (u64)desc->domain << 32 | desc->bus << 16 | desc->dev << 8 | desc->fn;
+	adev->handle = handle;
 	ret = nvkm_device_ctor(&anv_device_func, NULL, &pdev->dev,
 			       pci_is_pcie(pdev) ? NVKM_DEVICE_PCIE : NVKM_DEVICE_PCI, handle, NULL,
 			       adev->cfg[0] ? adev->cfg : NULL, adev->dbg[0] ? adev->dbg : NULL, &adev->npci.device);
@@ -167,7 +157,10 @@ int anv_device_init(struct anv_device *adev)
 
 int anv_device_fini(struct anv_device *adev, int suspend)
 {
-	int ret = nvkm_device_fini(&adev->npci.device, suspend ? NVKM_SUSPEND : NVKM_POWEROFF);
+	int ret;
+	/* the display client's channels and objects go first: they hold engine references and VRAM */
+	anv_disp_teardown(adev, 0);
+	ret = nvkm_device_fini(&adev->npci.device, suspend ? NVKM_SUSPEND : NVKM_POWEROFF);
 	adev->inited = 0;
 	return ret;
 }
@@ -178,6 +171,7 @@ void anv_device_destroy(struct anv_device **padev)
 	struct nvkm_device *device;
 	if (!adev)
 		return;
+	anv_disp_teardown(adev, 1);
 	device = &adev->npci.device;
 	nvkm_device_del(&device);
 	lk_free_irq(adev->pdev.irq, NULL);
