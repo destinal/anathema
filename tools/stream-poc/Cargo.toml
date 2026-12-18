@@ -1,0 +1,16 @@
+[package]
+name = "stream-poc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Proof of concept only (not part of the build): its own workspace, so the root workspace is untouched.
+[workspace]
+
+[dependencies]
+anathema-media = { path = "../../crates/anathema-media" }
+anyhow = "1"
+sha2 = "0.11"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+lzma-rs = "0.3"
+flate2 = "1"
