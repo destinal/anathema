@@ -1555,6 +1555,7 @@ pub fn finish() {
 }
 
 /// stage0 hands the machine to the next loader, which brings its own console up: ours goes quiet.
+#[cfg_attr(not(feature = "stage0"), allow(dead_code))]
 pub fn handover() {
     if let Some(c) = con() {
         if c.chans.iter().any(|ch| ch.awake) {

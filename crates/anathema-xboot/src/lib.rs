@@ -4,6 +4,7 @@ extern crate alloc;
 
 pub mod acpi;
 pub mod boot_data;
+#[cfg(feature = "console")]
 pub mod console;
 pub mod dt;
 pub mod early;
@@ -11,6 +12,7 @@ pub mod fwcfg;
 pub mod fwvars;
 pub mod hwdump;
 pub mod macho;
+pub mod netboot;
 pub mod patches;
 pub mod report;
 pub mod s3;

@@ -1,3 +1,4 @@
+#![cfg(feature = "console")]
 use anathema_xboot::console::cmd::*;
 use anathema_xboot::console::config::Config;
 use anathema_xboot::console::human::{self, hexdump, parse_bdf, parse_num, Key, LineEdit};

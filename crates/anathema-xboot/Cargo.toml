@@ -10,12 +10,21 @@ path = "src/lib.rs"
 
 [dependencies]
 crc32fast = { version = "1", default-features = false }
-miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+ed25519-compact = { version = "2", default-features = false, optional = true }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"], optional = true }
 
+# The release loader is built with no features and is byte-identical to a build without any of this code.
+# Everything for debugging lives behind features; `debug` is the lab/tester debug loader (xboot-debug.efi).
 [features]
+# the remote console on COM1 and USB serial adapters (m1n1 1.9.9 proxy protocol), docs/xconsole.md
+console = ["dep:miniz_oxide"]
+debug = ["console", "netboot"]
 # the stable first stage on a lab stick: the console waits a few seconds for an uploaded loader, else chains the
 # loader on the stick (see src/uefi_app/stage0.rs)
-stage0 = []
+stage0 = ["console"]
+# lab only: when the firmware loaded xboot over PXE, fetch the payload over TFTP, checked against a manifest signed
+# with the lab key (XHV_NETBOOT_PUBKEY at build time). See src/netboot.rs and tools/xhv/lab/netboot.py.
+netboot = ["console", "dep:ed25519-compact"]
 
 [[bin]]
 name = "anathema-xboot"

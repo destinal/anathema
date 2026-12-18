@@ -90,7 +90,22 @@ pub fn legctl_cleared(v: u32, enables: u32) -> u32 {
 /// Offset of USB Legacy Support (ext cap id 1) in the xHCI extended capabilities, `read` fetching the dword at an
 /// offset from BAR0. `xecp` is HCCPARAMS1 bits 31:16 (in dwords).
 pub fn xhci_legacy_cap(xecp: u32, read: &mut dyn FnMut(u32) -> u32) -> Option<u32> {
-    xhci_ext_cap(xecp, 1, read)
+    let mut off = xecp << 2;
+    if off == 0 {
+        return None;
+    }
+    for _ in 0..64 {
+        let h = read(off);
+        if h & 0xff == 1 {
+            return Some(off);
+        }
+        let next = (h >> 8 & 0xff) << 2;
+        if next == 0 {
+            return None;
+        }
+        off += next;
+    }
+    None
 }
 
 /// xHCI extended capability id 10: the Debug Capability (DbC), a USB 3 debug device behind one root port.
