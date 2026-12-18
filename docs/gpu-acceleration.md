@@ -78,6 +78,8 @@ from us (the gate checks for display pipes and for the CoreDisplay preferences).
   0.8 ms from transaction to completion); System Information shows "Metal: Supported"; vktri and a CAMetalLayer
   triangle (mtlwin) side by side; mtltest 39/39 on Venus and on lavapipe, rttest all, r2test 42/42.
 - `anaiop` off: "no Metal device for WindowServer: GPU display path off", Software compositor, apps keep Metal.
+- A stick built with `M27_GPU_ACCEL=1` (`anametal=1 anaiop=1`): WindowServer gets the device (Metal compositor), the
+  desktop's own processes and apps that did not opt in get none, `ANATHEMA_METAL=1 mtltest` gets it and passes.
 - `gpu=std` with the same kexts and no GPU boot-args, with and without AnathemaFB (`anfb=5`): desktop as before,
   IONDRVFramebuffer or AnathemaFB's bochs backend, no display pipes, no Metal plugin named.
 
