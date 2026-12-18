@@ -9,11 +9,28 @@
 use super::{com1, com1_hex};
 use anathema_xboot::xhv::{self as x, Layout, Mem, TableAlloc};
 use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use uefi::boot::{self, AllocateType, MemoryType};
 
 const BLOCK_PAGES: usize = 1024; // 4 MiB: host tables, EPT, VMCS, stacks
-const STACK_PAGES: u64 = 8;
+/// The block, by offset: GDT, TSSs, IDT, I/O and MSR bitmaps, proxy result buffer, one context per CPU, the
+/// REQ_MEMWRITE staging area, then one 32 KiB area per CPU (VMXON region, VMCS, 24 KiB stack), then page tables.
+const GDT_OFF: u64 = 0x0000;
+const TSS_OFF: u64 = 0x1000;
+const IDT_OFF: u64 = 0x2000;
+const IOA_OFF: u64 = 0x3000;
+const IOB_OFF: u64 = 0x4000;
+const MSRBM_OFF: u64 = 0x5000;
+const RESULT_OFF: u64 = 0x6000;
+const CTX_OFF: u64 = 0x8000;
+const CTX_STRIDE: u64 = 0x400;
+/// staging for REQ_MEMWRITE: the data is checked before anything is written
+const STAGE_OFF: u64 = 0x10000;
+const STAGE_LEN: u64 = 0x10000;
+const CPU_OFF: u64 = 0x20000;
+const CPU_STRIDE: u64 = 0x8000;
+pub const MAX_CPUS: usize = 32;
+const TABLES_OFF: u64 = CPU_OFF + CPU_STRIDE * MAX_CPUS as u64;
 
 /// What `prepare` set aside while boot services still ran.
 pub struct Prep {
@@ -21,6 +38,11 @@ pub struct Prep {
     image: (u64, u64),
     /// `test=triple` in \\anathema\\xhv: make the guest triple-fault at its first instruction (tests the stop path)
     test_triple: bool,
+    /// a page below 1 MiB for the application processors' start code (only used before xnu runs)
+    tramp: u64,
+    tsc_hz: u64,
+    /// `cpus=boot` in \\anathema\\xhv: leave the other CPUs to xnu (they then run natively)
+    boot_cpu_only: bool,
 }
 
 #[repr(C)]
@@ -42,15 +64,40 @@ pub struct Regs {
     r15: u64,
 }
 
-static NMI_PENDING: AtomicBool = AtomicBool::new(false);
+#[allow(clippy::declare_interior_mutable_const)]
+const NMI_INIT: AtomicBool = AtomicBool::new(false);
+static NMI_PENDING: [AtomicBool; MAX_CPUS] = [NMI_INIT; MAX_CPUS];
+static STOPPED: AtomicBool = AtomicBool::new(false);
+static AP_READY: AtomicU32 = AtomicU32::new(0);
+/// Set right before xnu starts: SIPIs before it are the tail of our own start sequence (the second SIPI of
+/// INIT-SIPI-SIPI reaches a CPU that already parked itself) and are ignored.
+static GUEST_STARTED: AtomicBool = AtomicBool::new(false);
 static mut LAYOUT: Layout = Layout::new();
 static mut VPID_ALL: bool = false;
 static mut BLOCK: u64 = 0;
-const CTX_OFF: u64 = 0x7000;
-const RESULT_OFF: u64 = 0x7800;
-/// staging for REQ_MEMWRITE: the data is checked before anything is written
-const STAGE_OFF: u64 = 0x10000;
-const STAGE_LEN: u64 = 0x10000;
+
+/// What every CPU needs to enter VMX the same way, filled in by the boot CPU.
+#[derive(Clone, Copy)]
+struct Shared {
+    host_cr3: u64,
+    cr0: u64,
+    cr4: u64,
+    ept_pml4: u64,
+    pin: u32,
+    proc1: u32,
+    proc2: u32,
+    exitc: u32,
+    entryc: u32,
+    vpid: bool,
+}
+static mut SHARED: Shared = Shared { host_cr3: 0, cr0: 0, cr4: 0, ept_pml4: 0, pin: 0, proc1: 0, proc2: 0, exitc: 0, entryc: 0, vpid: false };
+
+/// This CPU's number (0 = boot CPU): from the task register, each CPU has its own TSS selector.
+fn cpu_index() -> usize {
+    let tr: u16;
+    unsafe { asm!("str {0:x}", out(reg) tr, options(nomem, nostack)) };
+    ((tr.saturating_sub(0x18)) / 16) as usize % MAX_CPUS
+}
 
 fn rdmsr(m: u32) -> u64 {
     let (lo, hi): (u32, u32);
@@ -124,7 +171,14 @@ pub fn prepare(opts: &str) -> Result<Prep, &'static str> {
     .map_err(|_| "no loaded image protocol")?;
     let (base, size) = li.info();
     let test_triple = opts.split_whitespace().any(|o| o == "test=triple");
-    Ok(Prep { block, image: (base as u64, size), test_triple })
+    let boot_cpu_only = opts.split_whitespace().any(|o| o == "cpus=boot");
+    let tramp = boot::allocate_pages(AllocateType::MaxAddress(0x9_ffff), MemoryType::LOADER_DATA, 1)
+        .map_err(|_| "no free page below 640 KiB for the CPU start code")?
+        .as_ptr() as u64;
+    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+    boot::stall(core::time::Duration::from_millis(10));
+    let tsc_hz = (unsafe { core::arch::x86_64::_rdtsc() } - t0) * 100;
+    Ok(Prep { block, image: (base as u64, size), test_triple, tramp, tsc_hz, boot_cpu_only })
 }
 
 pub fn describe(p: &Prep) -> alloc::string::String {
@@ -192,14 +246,22 @@ global_asm!(
     "jmp 2b",
     ".global xhv_nmi_stub",
     "xhv_nmi_stub:",
-    "mov byte ptr [rip + {nmi}], 1",
+    "push rax", "push rcx", "push rdx", "push rsi", "push rdi", "push r8", "push r9", "push r10", "push r11",
+    "mov rax, rsp",
+    "and rsp, -16",
+    "push rax",
+    "sub rsp, 8",
+    "call {nmi}",
+    "add rsp, 8",
+    "pop rsp",
+    "pop r11", "pop r10", "pop r9", "pop r8", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
     "iretq",
     ".global xhv_isr_other",
     "xhv_isr_other:",
     "iretq",
     exit = sym xhv_exit,
     failed = sym xhv_resume_failed,
-    nmi = sym NMI_PENDING,
+    nmi = sym xhv_nmi,
 );
 
 // host exceptions 0-31: push a zero where the CPU pushes no error code, then the vector; print and stop
@@ -251,6 +313,10 @@ global_asm!(
     fault = sym xhv_host_fault,
 );
 
+extern "sysv64" fn xhv_nmi() {
+    NMI_PENDING[cpu_index()].store(true, SeqCst);
+}
+
 extern "sysv64" fn xhv_host_fault(frame: *const u64) -> ! {
     let f = unsafe { core::slice::from_raw_parts(frame, 7) };
     say("\nxhv: HOST EXCEPTION in the hypervisor:");
@@ -281,7 +347,16 @@ fn seg(name: &str, sel: u32) {
 }
 
 fn dump_and_stop(why: &str, r: Option<&Regs>) -> ! {
-    say("\nxhv: ==== guest stopped: ");
+    if STOPPED.swap(true, SeqCst) {
+        // another CPU already owns the line: leave this one's context for the host and halt
+        let _ = fill_ctx(why, r);
+        loop {
+            unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+        }
+    }
+    say("\nxhv: ==== guest stopped on cpu ");
+    com1_hex(cpu_index() as u64);
+    say(": ");
     say(why);
     say(" ====\nxhv:");
     let reason = vmread(x::EXIT_REASON);
@@ -343,10 +418,12 @@ fn dump_and_stop(why: &str, r: Option<&Regs>) -> ! {
 }
 
 fn fill_ctx(why: &str, r: Option<&Regs>) -> u64 {
-    let pa = unsafe { BLOCK } + CTX_OFF;
+    let cpu = cpu_index();
+    let pa = unsafe { BLOCK } + CTX_OFF + cpu as u64 * CTX_STRIDE;
     let c = unsafe { &mut *(pa as *mut x::Ctx) };
     *c = x::Ctx::default();
     c.magic = x::CTX_MAGIC;
+    c.cpu = cpu as u64;
     c.exit_reason = vmread(x::EXIT_REASON);
     c.exit_qual = vmread(x::EXIT_QUAL);
     c.guest_phys = vmread(x::GUEST_PHYS_ADDR);
@@ -493,7 +570,7 @@ fn proxy(op: u64, a: [u64; 6], reason: u32, ctx: u64) -> (i64, u64) {
                 (0, x::translate(&read, cx.cr0, cx.cr3, cx.efer, a[0]).unwrap_or(u64::MAX))
             }
             // ours: where the stopped guest's context is, and why it stopped
-            0x8100 => (0, ctx),
+            0x8100 => (0, if a[0] == 0 { ctx } else { BLOCK + CTX_OFF + (a[0] - 1) % MAX_CPUS as u64 * CTX_STRIDE }),
             0x8101 => (0, reason as u64),
             _ => (-1, 0),
         }
@@ -725,7 +802,22 @@ extern "sysv64" fn xhv_exit(r: &mut Regs) {
             Ok(())
         }
         x::EXIT_TRIPLE_FAULT => Err("triple fault (the machine would have reset here)"),
-        x::EXIT_INIT => Err("INIT on the boot CPU (a reset or a CPU restart)"),
+        x::EXIT_INIT if cpu_index() != 0 => {
+            // an application processor restarted by xnu: back to waiting for its SIPI, as the hardware would
+            set_init_state(r, true);
+            Ok(())
+        }
+        x::EXIT_INIT => Err("INIT on the boot CPU (a reset)"),
+        x::EXIT_SIPI if !GUEST_STARTED.load(SeqCst) => Ok(()),
+        x::EXIT_SIPI => {
+            set_init_state(r, false);
+            let v = q & 0xff;
+            vmwrite(x::GUEST_CS_SEL, v << 8);
+            vmwrite(x::GUEST_CS_BASE, v << 12);
+            vmwrite(x::GUEST_RIP, 0);
+            vmwrite(x::GUEST_ACTIVITY, 0);
+            Ok(())
+        }
         x::EXIT_EPT_VIOLATION => Err("EPT violation (the guest touched memory it may not)"),
         x::EXIT_EPT_MISCONFIG => Err("EPT misconfiguration"),
         x::EXIT_ENTRY_FAIL_GUEST => Err("VM entry failed: invalid guest state"),
@@ -735,7 +827,7 @@ extern "sysv64" fn xhv_exit(r: &mut Regs) {
         dump_and_stop(why, Some(r));
     }
     // an NMI that arrived while we ran goes to the guest
-    if NMI_PENDING.swap(false, SeqCst) && vmread(x::ENTRY_INTR_INFO) & (1 << 31) == 0 {
+    if NMI_PENDING[cpu_index()].swap(false, SeqCst) && vmread(x::ENTRY_INTR_INFO) & (1 << 31) == 0 {
         vmwrite(x::ENTRY_INTR_INFO, 1 << 31 | 2 << 8 | 2);
     }
 }
@@ -749,8 +841,348 @@ fn gdt_entry_tss(base: u64, limit: u32) -> (u64, u64) {
     (lo, base >> 32)
 }
 
+/// The architectural state after INIT (SDM vol. 3A 9.1.1), in VMX terms; `wait` parks the CPU in wait-for-SIPI.
+fn set_init_state(r: &mut Regs, wait: bool) {
+    let sh = unsafe { SHARED };
+    let cr0 = 0x6000_0010u64;
+    vmwrite(x::GUEST_CR0, cr0 | (sh.cr0 & (1 << 5)));
+    vmwrite(x::CR0_SHADOW, cr0);
+    vmwrite(x::GUEST_CR3, 0);
+    vmwrite(x::GUEST_CR4, rdmsr(x::MSR_VMX_CR4_FIXED0));
+    vmwrite(x::CR4_SHADOW, 0);
+    vmwrite(x::GUEST_EFER, 0);
+    vmwrite(x::ENTRY_CTLS, vmread(x::ENTRY_CTLS) & !(x::ENTRY_IA32E as u64));
+    vmwrite(x::GUEST_RFLAGS, 2);
+    vmwrite(x::GUEST_RIP, 0xfff0);
+    vmwrite(x::GUEST_RSP, 0);
+    vmwrite(x::GUEST_DR7, 0x400);
+    vmwrite(x::GUEST_CS_SEL, 0xf000);
+    vmwrite(x::GUEST_CS_BASE, 0xffff_0000);
+    vmwrite(x::GUEST_CS_LIMIT, 0xffff);
+    vmwrite(x::GUEST_CS_AR, 0x9b);
+    for (sel, base, lim, ar) in [
+        (x::GUEST_SS_SEL, x::GUEST_SS_BASE, x::GUEST_SS_LIMIT, x::GUEST_SS_AR),
+        (x::GUEST_DS_SEL, x::GUEST_DS_BASE, x::GUEST_DS_LIMIT, x::GUEST_DS_AR),
+        (x::GUEST_ES_SEL, x::GUEST_ES_BASE, x::GUEST_ES_LIMIT, x::GUEST_ES_AR),
+        (x::GUEST_FS_SEL, x::GUEST_FS_BASE, x::GUEST_FS_LIMIT, x::GUEST_FS_AR),
+        (x::GUEST_GS_SEL, x::GUEST_GS_BASE, x::GUEST_GS_LIMIT, x::GUEST_GS_AR),
+    ] {
+        vmwrite(sel, 0);
+        vmwrite(base, 0);
+        vmwrite(lim, 0xffff);
+        vmwrite(ar, 0x93);
+    }
+    vmwrite(x::GUEST_LDTR_SEL, 0);
+    vmwrite(x::GUEST_LDTR_BASE, 0);
+    vmwrite(x::GUEST_LDTR_LIMIT, 0xffff);
+    vmwrite(x::GUEST_LDTR_AR, 0x82);
+    vmwrite(x::GUEST_TR_SEL, 0);
+    vmwrite(x::GUEST_TR_BASE, 0);
+    vmwrite(x::GUEST_TR_LIMIT, 0xffff);
+    vmwrite(x::GUEST_TR_AR, 0x8b);
+    vmwrite(x::GUEST_GDTR_BASE, 0);
+    vmwrite(x::GUEST_GDTR_LIMIT, 0xffff);
+    vmwrite(x::GUEST_IDTR_BASE, 0);
+    vmwrite(x::GUEST_IDTR_LIMIT, 0xffff);
+    vmwrite(x::GUEST_INTERRUPTIBILITY, 0);
+    vmwrite(x::GUEST_PENDING_DBG, 0);
+    vmwrite(x::ENTRY_INTR_INFO, 0);
+    *r = Regs { rax: 0, rcx: 0, rdx: cpuid(1, 0)[0] as u64, rbx: 0, rbp: 0, rsi: 0, rdi: 0, r8: 0, r9: 0, r10: 0, r11: 0, r12: 0, r13: 0, r14: 0, r15: 0 };
+    vmwrite(x::GUEST_ACTIVITY, if wait { 3 } else { 0 });
+    flush_guest_tlb();
+}
+
+/// Per CPU: this CPU's host GDT/IDT/TR and page tables, VMXON, its VMCS with the shared controls and host state.
+unsafe fn vmx_enter(idx: usize) -> Result<(), &'static str> {
+    let b = BLOCK;
+    let sh = SHARED;
+    let (gdt, idt) = (b + GDT_OFF, b + IDT_OFF);
+    let area = b + CPU_OFF + idx as u64 * CPU_STRIDE;
+    let (vmxon, vmcs, stack_top) = (area, area + 0x1000, area + CPU_STRIDE);
+    let gdtr: [u16; 5] = [(3 * 8 + MAX_CPUS * 16 - 1) as u16, gdt as u16, (gdt >> 16) as u16, (gdt >> 32) as u16, (gdt >> 48) as u16];
+    let idtr: [u16; 5] = [256 * 16 - 1, idt as u16, (idt >> 16) as u16, (idt >> 32) as u16, (idt >> 48) as u16];
+    let trsel = 0x18 + idx as u64 * 16;
+    asm!(
+        "lgdt [{g}]",
+        "lidt [{i}]",
+        "push 0x08",
+        "lea {t}, [rip + 2f]",
+        "push {t}",
+        "retfq",
+        "2:",
+        "mov {t:e}, 0x10",
+        "mov ss, {t:e}",
+        "mov ds, {t:e}",
+        "mov es, {t:e}",
+        "mov fs, {t:e}",
+        "mov gs, {t:e}",
+        "ltr {s:x}",
+        "mov cr3, {p}",
+        g = in(reg) gdtr.as_ptr(),
+        i = in(reg) idtr.as_ptr(),
+        p = in(reg) sh.host_cr3,
+        s = in(reg) trsel,
+        t = out(reg) _,
+    );
+    let fc = rdmsr(x::MSR_FEATURE_CONTROL);
+    if fc & 1 == 0 {
+        wrmsr(x::MSR_FEATURE_CONTROL, fc | 5);
+    }
+    asm!("mov cr0, {}", in(reg) sh.cr0);
+    asm!("mov cr4, {}", in(reg) sh.cr4);
+    let rev = rdmsr(x::MSR_VMX_BASIC) & 0x7fff_ffff;
+    core::ptr::write_bytes(area as *mut u8, 0, 0x2000);
+    *(vmxon as *mut u32) = rev as u32;
+    *(vmcs as *mut u32) = rev as u32;
+    let ok: u8;
+    asm!("vmxon [{}]", "setna {}", in(reg) &vmxon, out(reg_byte) ok);
+    if ok != 0 {
+        return Err("VMXON failed");
+    }
+    let (c, l): (u8, u8);
+    asm!("vmclear [{}]", "setna {}", in(reg) &vmcs, out(reg_byte) c);
+    asm!("vmptrld [{}]", "setna {}", in(reg) &vmcs, out(reg_byte) l);
+    if c != 0 || l != 0 {
+        asm!("vmxoff");
+        return Err("VMCLEAR/VMPTRLD failed");
+    }
+    vmwrite(x::PIN_CTLS, sh.pin as u64);
+    vmwrite(x::PROC_CTLS, sh.proc1 as u64);
+    vmwrite(x::PROC_CTLS2, sh.proc2 as u64);
+    vmwrite(x::EXIT_CTLS, sh.exitc as u64);
+    vmwrite(x::ENTRY_CTLS, sh.entryc as u64);
+    vmwrite(x::EXCEPTION_BITMAP, 0);
+    vmwrite(x::CR3_TARGET_COUNT, 0);
+    vmwrite(x::EXIT_MSR_STORE_COUNT, 0);
+    vmwrite(x::EXIT_MSR_LOAD_COUNT, 0);
+    vmwrite(x::ENTRY_MSR_LOAD_COUNT, 0);
+    vmwrite(x::ENTRY_INTR_INFO, 0);
+    vmwrite(x::IO_BITMAP_A, b + IOA_OFF);
+    vmwrite(x::IO_BITMAP_B, b + IOB_OFF);
+    vmwrite(x::MSR_BITMAP, b + MSRBM_OFF);
+    vmwrite(x::EPT_POINTER, sh.ept_pml4 | 3 << 3 | 6);
+    if sh.vpid {
+        vmwrite(x::VPID, 1);
+    }
+    vmwrite(x::VMCS_LINK_PTR, u64::MAX);
+    vmwrite(x::CR0_MASK, 1 << 5); // NE: VMX needs it set; the guest sees its own value
+    vmwrite(x::CR4_MASK, 1 << 13); // VMXE
+    vmwrite(x::HOST_CR0, sh.cr0);
+    vmwrite(x::HOST_CR3, sh.host_cr3);
+    vmwrite(x::HOST_CR4, sh.cr4);
+    vmwrite(x::HOST_CS_SEL, 0x08);
+    for f in [x::HOST_SS_SEL, x::HOST_DS_SEL, x::HOST_ES_SEL, x::HOST_FS_SEL, x::HOST_GS_SEL] {
+        vmwrite(f, 0x10);
+    }
+    vmwrite(x::HOST_TR_SEL, trsel);
+    vmwrite(x::HOST_FS_BASE, 0);
+    vmwrite(x::HOST_GS_BASE, 0);
+    vmwrite(x::HOST_TR_BASE, b + TSS_OFF + idx as u64 * 0x80);
+    vmwrite(x::HOST_GDTR_BASE, gdt);
+    vmwrite(x::HOST_IDTR_BASE, idt);
+    vmwrite(x::HOST_SYSENTER_CS, 0);
+    vmwrite(x::HOST_SYSENTER_ESP, 0);
+    vmwrite(x::HOST_SYSENTER_EIP, 0);
+    vmwrite(x::HOST_PAT, rdmsr(0x277));
+    vmwrite(x::HOST_EFER, rdmsr(0xc000_0080));
+    vmwrite(x::HOST_RSP, stack_top);
+    vmwrite(x::HOST_RIP, core::ptr::addr_of!(xhv_exit_stub) as u64);
+    vmwrite(x::GUEST_DEBUGCTL, 0);
+    vmwrite(x::GUEST_PAT, rdmsr(0x277));
+    vmwrite(x::GUEST_SYSENTER_CS, 0);
+    vmwrite(x::GUEST_SYSENTER_ESP, 0);
+    vmwrite(x::GUEST_SYSENTER_EIP, 0);
+    Ok(())
+}
+
+// The application processors' start code, copied to a page below 1 MiB: real mode -> protected mode -> long mode on
+// the hypervisor's page tables, then xhv_ap_main(cpu number) on that CPU's own stack. %esi holds the page's address.
+global_asm!(
+    ".global xhv_tramp_start",
+    ".global xhv_tramp_end",
+    ".global xhv_tramp_gdtr",
+    ".global xhv_tramp_pm32",
+    ".global xhv_tramp_lm64",
+    ".global xhv_tramp_cr3",
+    ".global xhv_tramp_count",
+    ".global xhv_tramp_entry",
+    ".global xhv_tramp_areas",
+    ".global xhv_tramp_pm32_code",
+    ".global xhv_tramp_lm64_code",
+    ".balign 16",
+    "xhv_tramp_start:",
+    ".code16",
+    "cli",
+    "movw %cs, %ax",
+    "movw %ax, %ds",
+    "xorl %esi, %esi",
+    "movw %ax, %si",
+    "shll $4, %esi",
+    "lgdtl (xhv_tramp_gdtr - xhv_tramp_start)",
+    "movl %cr0, %eax",
+    "orl $1, %eax",
+    "movl %eax, %cr0",
+    "ljmpl *(xhv_tramp_pm32 - xhv_tramp_start)",
+    ".code32",
+    "xhv_tramp_pm32_code:",
+    "movw $0x10, %ax",
+    "movw %ax, %ds",
+    "movw %ax, %es",
+    "movw %ax, %ss",
+    "movl %cr4, %eax",
+    "orl $0x20, %eax",
+    "movl %eax, %cr4",
+    "movl (xhv_tramp_cr3 - xhv_tramp_start)(%esi), %eax",
+    "movl %eax, %cr3",
+    "movl $0xC0000080, %ecx",
+    "rdmsr",
+    "orl $0x100, %eax",
+    "wrmsr",
+    "movl %cr0, %eax",
+    "orl $0x80000001, %eax",
+    "movl %eax, %cr0",
+    "ljmpl *(xhv_tramp_lm64 - xhv_tramp_start)(%esi)",
+    ".code64",
+    "xhv_tramp_lm64_code:",
+    "movl %esi, %esi",
+    "movl $1, %eax",
+    "lock xaddl %eax, (xhv_tramp_count - xhv_tramp_start)(%rsi)",
+    "incl %eax",
+    "movl %eax, %edi",
+    "movl %eax, %edx",
+    "shlq $15, %rdx",
+    "addq (xhv_tramp_areas - xhv_tramp_start)(%rsi), %rdx",
+    "addq $0x8000, %rdx",
+    "movq %rdx, %rsp",
+    "movq (xhv_tramp_entry - xhv_tramp_start)(%rsi), %rax",
+    "jmpq *%rax",
+    ".balign 8",
+    "xhv_tramp_gdt:",
+    ".quad 0",
+    ".quad 0x00cf9a000000ffff",
+    ".quad 0x00cf92000000ffff",
+    ".quad 0x00af9a000000ffff",
+    "xhv_tramp_gdtr:",
+    ".word 31",
+    ".long 0",
+    ".balign 8",
+    "xhv_tramp_pm32:",
+    ".long 0",
+    ".word 0x08",
+    ".balign 8",
+    "xhv_tramp_lm64:",
+    ".long 0",
+    ".word 0x18",
+    ".balign 8",
+    "xhv_tramp_cr3:",
+    ".long 0",
+    "xhv_tramp_count:",
+    ".long 0",
+    "xhv_tramp_entry:",
+    ".quad 0",
+    "xhv_tramp_areas:",
+    ".quad 0",
+    "xhv_tramp_end:",
+    options(att_syntax),
+);
+
+extern "C" {
+    static xhv_tramp_start: u8;
+    static xhv_tramp_end: u8;
+    static xhv_tramp_gdtr: u8;
+    static xhv_tramp_pm32: u8;
+    static xhv_tramp_lm64: u8;
+    static xhv_tramp_cr3: u8;
+    static xhv_tramp_count: u8;
+    static xhv_tramp_entry: u8;
+    static xhv_tramp_areas: u8;
+    static xhv_tramp_pm32_code: u8;
+    static xhv_tramp_lm64_code: u8;
+}
+
+/// An application processor arrives here from the start code: VMX on, then park as a guest in wait-for-SIPI.
+extern "sysv64" fn xhv_ap_main(idx: u64) -> ! {
+    let idx = idx as usize;
+    unsafe {
+        if idx >= MAX_CPUS {
+            loop {
+                asm!("cli; hlt", options(nomem, nostack));
+            }
+        }
+        if vmx_enter(idx).is_err() {
+            loop {
+                asm!("cli; hlt", options(nomem, nostack));
+            }
+        }
+        let mut r = Regs { rax: 0, rcx: 0, rdx: 0, rbx: 0, rbp: 0, rsi: 0, rdi: 0, r8: 0, r9: 0, r10: 0, r11: 0, r12: 0, r13: 0, r14: 0, r15: 0 };
+        set_init_state(&mut r, true);
+        AP_READY.fetch_add(1, SeqCst);
+        asm!("vmlaunch", options(noreturn));
+    }
+}
+
+fn lapic_icr(v: u32) {
+    let base = rdmsr(0x1b);
+    if base & (1 << 10) != 0 {
+        wrmsr(0x830, v as u64); // x2APIC: one write, no delivery status
+        return;
+    }
+    let icr = (base & 0xf_ffff_f000) + 0x300;
+    unsafe {
+        core::ptr::write_volatile((icr + 0x10) as *mut u32, 0);
+        core::ptr::write_volatile(icr as *mut u32, v);
+        for _ in 0..1_000_000 {
+            if core::ptr::read_volatile(icr as *const u32) & (1 << 12) == 0 {
+                break;
+            }
+        }
+    }
+}
+
+fn spin_us(tsc_hz: u64, us: u64) {
+    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+    while unsafe { core::arch::x86_64::_rdtsc() } - t0 < tsc_hz / 1_000_000 * us {
+        core::hint::spin_loop();
+    }
+}
+
+/// Starts every other CPU into the hypervisor (INIT, SIPI, SIPI to all but self); returns how many arrived.
+unsafe fn start_aps(p: &Prep) -> u32 {
+    let start = core::ptr::addr_of!(xhv_tramp_start) as u64;
+    let len = core::ptr::addr_of!(xhv_tramp_end) as u64 - start;
+    let page = p.tramp;
+    core::ptr::copy_nonoverlapping(start as *const u8, page as *mut u8, len as usize);
+    let off = |sym: *const u8| sym as u64 - start;
+    let at = |sym: *const u8| page + off(sym);
+    *((at(core::ptr::addr_of!(xhv_tramp_gdtr)) + 2) as *mut u32) = (page + off(core::ptr::addr_of!(xhv_tramp_gdtr)) - 32) as u32;
+    *(at(core::ptr::addr_of!(xhv_tramp_pm32)) as *mut u32) = at(core::ptr::addr_of!(xhv_tramp_pm32_code)) as u32;
+    *(at(core::ptr::addr_of!(xhv_tramp_lm64)) as *mut u32) = at(core::ptr::addr_of!(xhv_tramp_lm64_code)) as u32;
+    *(at(core::ptr::addr_of!(xhv_tramp_cr3)) as *mut u32) = SHARED.host_cr3 as u32;
+    *(at(core::ptr::addr_of!(xhv_tramp_count)) as *mut u32) = 0;
+    *(at(core::ptr::addr_of!(xhv_tramp_entry)) as *mut u64) = xhv_ap_main as *const () as u64;
+    *(at(core::ptr::addr_of!(xhv_tramp_areas)) as *mut u64) = BLOCK + CPU_OFF;
+    lapic_icr(0x000c_4500); // INIT, all excluding self
+    spin_us(p.tsc_hz, 10_000);
+    for _ in 0..2 {
+        lapic_icr(0x000c_4600 | (page >> 12) as u32); // SIPI
+        spin_us(p.tsc_hz, 200);
+    }
+    // wait until the count of started CPUs stops growing
+    let mut last = 0;
+    for _ in 0..50 {
+        spin_us(p.tsc_hz, 10_000);
+        let n = AP_READY.load(SeqCst);
+        if n == last && n > 0 {
+            break;
+        }
+        last = n;
+    }
+    AP_READY.load(SeqCst)
+}
+
 /// After ExitBootServices: marks our memory reserved in the map xnu gets, builds the host and EPT tables, enters
-/// VMX and starts xnu as a guest. Returns only when that failed (the caller then hands off natively).
+/// VMX on every CPU and starts xnu as a guest on the boot CPU. Returns only when that failed (the caller then
+/// hands off natively).
 ///
 /// # Safety
 /// Boot services are gone; `mmap` is the copy of the memory map the kernel will read; the other arguments are
@@ -775,13 +1207,9 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
     if lay.overflow {
         return "xhv: memory map too fragmented for the layout";
     }
-
-    // block: 0 gdt+tss, 1 idt, 2 vmxon, 3 vmcs, 4-5 io bitmaps, 6 msr bitmap, 8.. stack, then tables
     let b = p.block;
     BLOCK = b;
-    let (gdt, tss, idt, vmxon, vmcs, io_a, io_b, msrbm) = (b, b + 0x100, b + 0x1000, b + 0x2000, b + 0x3000, b + 0x4000, b + 0x5000, b + 0x6000);
-    let stack_top = b + 0x8000 + STACK_PAGES * 4096;
-    let mut bump = Bump { next: b + STAGE_OFF + STAGE_LEN, end: b + BLOCK_PAGES as u64 * 4096 };
+    let mut bump = Bump { next: b + TABLES_OFF, end: b + BLOCK_PAGES as u64 * 4096 };
 
     // host page tables: identity, 1 GiB pages when the CPU has them, else 2 MiB pages for the first 64 GiB
     let gb_pages = cpuid(0x8000_0001, 0)[3] & (1 << 26) != 0;
@@ -809,14 +1237,16 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
         return "xhv: no room for the EPT tables";
     };
 
-    // host GDT: null, code64 0x08, data 0x10, TSS 0x18 (16 bytes)
-    let g = gdt as *mut u64;
+    // host GDT: null, code64 0x08, data 0x10, then one 16-byte TSS descriptor per CPU from 0x18
+    let g = (b + GDT_OFF) as *mut u64;
     *g = 0;
     *g.add(1) = 0x00af_9a00_0000_ffff;
     *g.add(2) = 0x00cf_9200_0000_ffff;
-    let (t0, t1) = gdt_entry_tss(tss, 0x67);
-    *g.add(3) = t0;
-    *g.add(4) = t1;
+    for i in 0..MAX_CPUS {
+        let (t0, t1) = gdt_entry_tss(b + TSS_OFF + i as u64 * 0x80, 0x67);
+        *g.add(3 + i * 2) = t0;
+        *g.add(4 + i * 2) = t1;
+    }
     // host IDT: exceptions print and stop, NMIs are passed on to the guest, the rest is ignored
     for v in 0..256u64 {
         let h = if v == 2 {
@@ -826,40 +1256,16 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
         } else {
             core::ptr::addr_of!(xhv_isr_other) as u64
         };
-        let e = (idt + v * 16) as *mut u64;
+        let e = (b + IDT_OFF + v * 16) as *mut u64;
         *e = (h & 0xffff) | 0x08 << 16 | 0x8e00u64 << 32 | ((h >> 16) & 0xffff) << 48;
         *e.add(1) = h >> 32;
     }
-    let gdtr: [u16; 5] = [5 * 8 - 1, gdt as u16, (gdt >> 16) as u16, (gdt >> 32) as u16, (gdt >> 48) as u16];
-    let idtr: [u16; 5] = [256 * 16 - 1, idt as u16, (idt >> 16) as u16, (idt >> 32) as u16, (idt >> 48) as u16];
-    asm!(
-        "lgdt [{g}]",
-        "lidt [{i}]",
-        "push 0x08",
-        "lea {t}, [rip + 2f]",
-        "push {t}",
-        "retfq",
-        "2:",
-        "mov {t:e}, 0x10",
-        "mov ss, {t:e}",
-        "mov ds, {t:e}",
-        "mov es, {t:e}",
-        "mov fs, {t:e}",
-        "mov gs, {t:e}",
-        "mov {t:e}, 0x18",
-        "ltr {t:x}",
-        "mov cr3, {p}",
-        g = in(reg) gdtr.as_ptr(),
-        i = in(reg) idtr.as_ptr(),
-        p = in(reg) pml4,
-        t = out(reg) _,
-    );
-
-    // VMX on
-    let fc = rdmsr(x::MSR_FEATURE_CONTROL);
-    if fc & 1 == 0 {
-        wrmsr(x::MSR_FEATURE_CONTROL, fc | 5);
+    // I/O bitmap A: the reset ports
+    for port in [0x64u64, 0xcf9] {
+        *((b + IOA_OFF + port / 8) as *mut u8) |= 1 << (port % 8);
     }
+
+    // what every CPU shares
     let mut cr0: u64;
     let mut cr4: u64;
     asm!("mov {}, cr0", out(reg) cr0);
@@ -869,25 +1275,6 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
     if cpuid(1, 0)[2] & (1 << 26) != 0 {
         cr4 |= 1 << 18; // OSXSAVE, so XSETBV exits can be carried out here
     }
-    asm!("mov cr0, {}", in(reg) cr0);
-    asm!("mov cr4, {}", in(reg) cr4);
-    let rev = rdmsr(x::MSR_VMX_BASIC) & 0x7fff_ffff;
-    *(vmxon as *mut u32) = rev as u32;
-    *(vmcs as *mut u32) = rev as u32;
-    let ok: u8;
-    asm!("vmxon [{}]", "setna {}", in(reg) &vmxon, out(reg_byte) ok);
-    if ok != 0 {
-        return "xhv: VMXON failed";
-    }
-    let (c, l): (u8, u8);
-    asm!("vmclear [{}]", "setna {}", in(reg) &vmcs, out(reg_byte) c);
-    asm!("vmptrld [{}]", "setna {}", in(reg) &vmcs, out(reg_byte) l);
-    if c != 0 || l != 0 {
-        asm!("vmxoff");
-        return "xhv: VMCLEAR/VMPTRLD failed";
-    }
-
-    // controls
     let (pin, _) = x::adjust(0, rdmsr(x::MSR_VMX_TRUE_PINBASED));
     let (proc1, _) = x::adjust(x::PROC_SECONDARY | x::PROC_USE_IO_BITMAPS | x::PROC_USE_MSR_BITMAPS, rdmsr(x::MSR_VMX_TRUE_PROCBASED));
     let ept_cap = rdmsr(x::MSR_VMX_EPT_VPID_CAP);
@@ -901,63 +1288,19 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
         rdmsr(x::MSR_VMX_TRUE_EXIT),
     );
     let (entryc, _) = x::adjust(x::ENTRY_LOAD_PAT | x::ENTRY_LOAD_EFER, rdmsr(x::MSR_VMX_TRUE_ENTRY));
-    vmwrite(x::PIN_CTLS, pin as u64);
-    vmwrite(x::PROC_CTLS, proc1 as u64);
-    vmwrite(x::PROC_CTLS2, proc2 as u64);
-    vmwrite(x::EXIT_CTLS, exitc as u64);
-    vmwrite(x::ENTRY_CTLS, entryc as u64);
-    vmwrite(x::EXCEPTION_BITMAP, 0);
-    vmwrite(x::CR3_TARGET_COUNT, 0);
-    vmwrite(x::EXIT_MSR_STORE_COUNT, 0);
-    vmwrite(x::EXIT_MSR_LOAD_COUNT, 0);
-    vmwrite(x::ENTRY_MSR_LOAD_COUNT, 0);
-    vmwrite(x::ENTRY_INTR_INFO, 0);
-    // I/O bitmap A: the reset ports
-    for port in [0x64u64, 0xcf9] {
-        *((io_a + port / 8) as *mut u8) |= 1 << (port % 8);
-    }
-    vmwrite(x::IO_BITMAP_A, io_a);
-    vmwrite(x::IO_BITMAP_B, io_b);
-    vmwrite(x::MSR_BITMAP, msrbm);
-    vmwrite(x::EPT_POINTER, ept_pml4 | 3 << 3 | 6);
-    if vpid_ok {
-        vmwrite(x::VPID, 1);
-    }
-    vmwrite(x::VMCS_LINK_PTR, u64::MAX);
+    SHARED = Shared { host_cr3: pml4, cr0, cr4, ept_pml4, pin, proc1, proc2, exitc, entryc, vpid: vpid_ok };
 
-    // host state
-    let hcr3: u64;
-    asm!("mov {}, cr3", out(reg) hcr3);
-    vmwrite(x::HOST_CR0, cr0);
-    vmwrite(x::HOST_CR3, hcr3);
-    vmwrite(x::HOST_CR4, cr4);
-    vmwrite(x::HOST_CS_SEL, 0x08);
-    for f in [x::HOST_SS_SEL, x::HOST_DS_SEL, x::HOST_ES_SEL, x::HOST_FS_SEL, x::HOST_GS_SEL] {
-        vmwrite(f, 0x10);
+    if let Err(e) = vmx_enter(0) {
+        return e;
     }
-    vmwrite(x::HOST_TR_SEL, 0x18);
-    vmwrite(x::HOST_FS_BASE, 0);
-    vmwrite(x::HOST_GS_BASE, 0);
-    vmwrite(x::HOST_TR_BASE, tss);
-    vmwrite(x::HOST_GDTR_BASE, gdt);
-    vmwrite(x::HOST_IDTR_BASE, idt);
-    vmwrite(x::HOST_SYSENTER_CS, 0);
-    vmwrite(x::HOST_SYSENTER_ESP, 0);
-    vmwrite(x::HOST_SYSENTER_EIP, 0);
-    vmwrite(x::HOST_PAT, rdmsr(0x277));
-    vmwrite(x::HOST_EFER, rdmsr(0xc000_0080));
-    vmwrite(x::HOST_RSP, stack_top);
-    vmwrite(x::HOST_RIP, core::ptr::addr_of!(xhv_exit_stub) as u64);
+    let aps = if p.boot_cpu_only { 0 } else { start_aps(p) };
 
     // guest: what handoff() leaves the CPU in - 32-bit protected mode, paging off, flat segments of the loader's GDT
     let gcr0 = (cr0 & !(1u64 << 31)) | 1;
     vmwrite(x::GUEST_CR0, gcr0);
     vmwrite(x::CR0_SHADOW, gcr0);
-    vmwrite(x::CR0_MASK, 1 << 5); // NE: VMX needs it set; the guest sees its own value
-    let gcr4 = rdmsr(x::MSR_VMX_CR4_FIXED0);
-    vmwrite(x::GUEST_CR4, gcr4);
+    vmwrite(x::GUEST_CR4, rdmsr(x::MSR_VMX_CR4_FIXED0));
     vmwrite(x::CR4_SHADOW, 0);
-    vmwrite(x::CR4_MASK, 1 << 13); // VMXE
     vmwrite(x::GUEST_CR3, 0);
     vmwrite(x::GUEST_DR7, 0x400);
     vmwrite(x::GUEST_RFLAGS, 2);
@@ -993,12 +1336,7 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
     vmwrite(x::GUEST_GDTR_LIMIT, glimit);
     vmwrite(x::GUEST_IDTR_BASE, 0);
     vmwrite(x::GUEST_IDTR_LIMIT, 0x3ff);
-    vmwrite(x::GUEST_DEBUGCTL, 0);
-    vmwrite(x::GUEST_PAT, rdmsr(0x277));
     vmwrite(x::GUEST_EFER, 0);
-    vmwrite(x::GUEST_SYSENTER_CS, 0);
-    vmwrite(x::GUEST_SYSENTER_ESP, 0);
-    vmwrite(x::GUEST_SYSENTER_EIP, 0);
     vmwrite(x::GUEST_INTERRUPTIBILITY, 0);
     vmwrite(x::GUEST_ACTIVITY, 0);
     vmwrite(x::GUEST_PENDING_DBG, 0);
@@ -1011,6 +1349,7 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
 
     say("xhv: launching the guest:");
     kv("entry", entry as u64);
+    kv("aps-in-wait-for-sipi", aps as u64);
     kv("ept-tables", ept_tables as u64);
     kv("layout-ranges", lay.ranges().len() as u64);
     kv("proc", proc1 as u64);
@@ -1018,14 +1357,20 @@ pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bo
     kv("exit", exitc as u64);
     kv("entry-ctls", entryc as u64);
     say("\n");
+    GUEST_STARTED.store(true, SeqCst);
     let failed: u8;
-    // on success this never comes back: exits run on the hypervisor's own stack (HOST_RSP)
+    // on success this never comes back: exits run on the hypervisor's own stack (HOST_RSP); most other registers
+    // start at zero (rbx and rbp belong to the compiler here)
     asm!(
+        "xor ecx, ecx", "xor edx, edx", "xor esi, esi",
+        "xor r8d, r8d", "xor r9d, r9d", "xor r10d, r10d", "xor r11d, r11d",
         "vmlaunch",
         "setna {f}",
         f = out(reg_byte) failed,
         in("rax") bootargs as u64,
         in("rdi") bootargs as u64,
+        out("rcx") _, out("rdx") _, out("rsi") _,
+        out("r8") _, out("r9") _, out("r10") _, out("r11") _,
     );
     let _ = failed;
     say("xhv: VMLAUNCH failed:");
