@@ -926,6 +926,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn tlv_descriptor_range() {
+        // aot_icall changes only x0 on a call whose x0 is one of these descriptors and whose target is its thunk
+        let mut m = image(&[RET]);
+        assert_eq!(m.tlv_descriptors(), [0, 0]);
+        m.segs[1].sects.push(Sect {
+            seg: "__DATA".into(),
+            name: "__thread_vars".into(),
+            addr: 0x1_0000_4200,
+            size: 0x30,
+            offset: 0x4200,
+            align: 3,
+            flags: 0x13,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+        });
+        assert_eq!(m.tlv_descriptors(), [0x4200, 0x4230]);
+    }
+
+    #[test]
     fn go_programs_get_resume_sites() {
         // only with __go_buildinfo: every call's return site in the same unit becomes a label of it
         //   0: bl 3  1: nop  2: ret  3: ret
