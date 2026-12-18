@@ -350,11 +350,11 @@ pub fn run(a: &Args) -> Result<()> {
     let apfs = ctx.out.join("apfs.img");
     let uuid_file = ctx.out.join("volume-uuid");
     let size_arg = a.opt("size").map(str::to_string);
-    // files decmpfs-compressed (LZVN) as macOS 27.3 compresses them (anathema_media::compress), except the files the
-    // system maps (compress::runs_here, compress::mapped_data); --no-compress writes them all plain
+    // files decmpfs-compressed (LZVN) as macOS 27.3 compresses them (anathema_media::compress), only the kinds
+    // compress::compressible allows (text the system never maps); --no-compress writes them all plain
     let compress = !a.flag("no-compress");
     // "auto4": sized from the writer's block estimate + HEADROOM; no clock or random values
-    let apfs_params = format!("{}{}", size_arg.as_deref().unwrap_or("auto4"), if compress { " compress-lzvn8 plain-mapped2" } else { "" });
+    let apfs_params = format!("{}{}", size_arg.as_deref().unwrap_or("auto4"), if compress { " compress-lzvn8 allowlist1" } else { "" });
     steps.run("apfs", "Writing the macOS volume", &apfs_params, || {
         // a stale value must never describe a new image
         let _ = std::fs::remove_file(ctx.out.join("apfs.used"));
@@ -372,11 +372,11 @@ pub fn run(a: &Args) -> Result<()> {
             let t0 = std::time::Instant::now();
             let st = anathema_media::compress::compress(&mut t, &spill, ctx.jobs)?;
             ev::log(format!(
-                "compressed {} files (LZVN, type 8; {} left as they were, {} mapped files ({:.2} GB) left plain): {:.2} GB of blocks -> {:.2} GB, {:.0} s",
+                "compressed {} files (LZVN, type 8; {} left as they were, {} files ({:.2} GB) left plain as not on the allowlist): {:.2} GB of blocks -> {:.2} GB, {:.0} s",
                 st.files,
                 st.kept,
-                st.mapped,
-                (st.mapped_blocks * 4096) as f64 / 1e9,
+                st.plain,
+                (st.plain_blocks * 4096) as f64 / 1e9,
                 (st.blocks_before * 4096) as f64 / 1e9,
                 (st.blocks_after * 4096) as f64 / 1e9,
                 t0.elapsed().as_secs_f64()

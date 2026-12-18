@@ -8,10 +8,12 @@
 //! real compressed size; the writer copies them into the volume in inode order (the volume does not depend on the
 //! order the threads finished in).
 //!
-//! Left uncompressed: the dyld shared caches (mapped by the kernel's shared region code, 1 GB each), the folders
-//! the boot path reads raw (Kernels, KernelCollections, usr/standalone), files larger than MAX_SIZE, every file
-//! that compression would not make at least one 4 KiB block smaller, and the files the running system maps into
-//! memory: x86_64 programs and libraries ([`runs_here`]) and the data files the frameworks map ([`mapped_data`]).
+//! Only the kinds of files [`compressible`] allows are compressed: text the system reads and never maps (property
+//! lists, strings, JSON, XML, HTML, scripts, man pages, ...) and arm64-only Mach-O files. Everything else is left
+//! plain, above all the x86_64 programs and libraries ([`runs_here`]) and the data files frameworks map. Also left
+//! plain: the dyld shared caches (mapped by the kernel's shared region code, 1 GB each), the folders the boot path
+//! reads raw (Kernels, KernelCollections, usr/standalone), files larger than MAX_SIZE, and every file that compression
+//! would not make at least one 4 KiB block smaller.
 
 use crate::apfs_tree_write::{Compressed, Data, Ino, Kind, Tree};
 use anyhow::{bail, Context, Result};
@@ -33,22 +35,23 @@ pub struct Stats {
     /// 4 KiB blocks the compressed files took before and after
     pub blocks_before: u64,
     pub blocks_after: u64,
-    /// files left plain because the system maps them ([`runs_here`], [`mapped_data`]), and their 4 KiB blocks
-    pub mapped: u64,
-    pub mapped_blocks: u64,
+    /// files left plain because [`compressible`] does not allow them, and their 4 KiB blocks
+    pub plain: u64,
+    pub plain_blocks: u64,
 }
 
 /// Whether `head` (a file's first bytes) starts an x86_64 Mach-O, thin or fat: a program, library or plug-in this PC
 /// can run, which the kernel or dyld maps into memory. Such files are never compressed.
 ///
-/// Why, for these and for [`mapped_data`]: on the 27.3 x86_64 kernel, a page of a decmpfs-compressed file that came in through a page fault becomes
+/// Why only an allowlist is compressed ([`compressible`]): on the 27.3 x86_64 kernel, a page of a decmpfs-compressed file that came in through a page fault becomes
 /// dirty for good when the same range is later read with read(), as tar, cp, codesign, ReportCrash and spindump do
 /// with the programs that are running. Its contents are right, but nothing can clean it: APFS's pageout of a
 /// compressed file always fails with EINVAL, because the data fork is empty and every offset is past its end
 /// (`apfs_vnop_pageout: ... cluster_pageout ... returned 22 ... filesize 0`). The kernel retries those pages
 /// whenever it needs memory, about 150 times a second, and the desktop freezes (hub #1256). msync and
-/// MS_INVALIDATE do not drop them either. A plain file's dirty page is written back like any other. arm64-only
-/// Mach-O files never run on this system and stay compressed.
+/// MS_INVALIDATE do not drop them either. A plain file's dirty page is written back like any other. Programs and
+/// libraries are mapped by definition; frameworks map data files of many kinds (asset catalogs, fonts, ICU data,
+/// model weights, `.gaze` lists: hub #1323), too many to list, so the writer names what is safe instead.
 pub fn runs_here(head: &[u8]) -> bool {
     const X86_64: u32 = 0x0100_0007;
     let be = |o: usize| head.get(o..o + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()));
@@ -67,19 +70,35 @@ pub fn runs_here(head: &[u8]) -> bool {
     }
 }
 
-/// Data files the frameworks map into memory (`mmap`) rather than read: asset catalogs (CoreUI), fonts, ICU and
-/// linguistic data, tokenizer dictionaries, tries, data detector caches, and the binary model files of the ML
-/// frameworks (Espresso weights, `.gaze` lists, embeddings). They are left plain for the reason given at
-/// [`runs_here`]. The list is what `lsof` showed mapped (`txt`) and compressed on a 26C62 desktop running the stick
-/// installer, plus the `.gaze` files the v6.4 gate saw (hub #1323) and the other binary model kinds of the 27.3 tree
-/// (about 0.13 GB more); costs about 1.5 GB of container. A mapped file of another kind still risks the same stuck pages.
-pub fn mapped_data(path: &str) -> bool {
-    const EXT: [&str; 23] = [
-        "car", "bin", "dat", "dic", "inv", "idx", "index", "trie", "ttf", "ttc", "otf", "mgc", "atlas", "ruleset", "data", "mdplist",
-        "system", "gaze", "weights", "weights_nonane", "nlembedding", "mlmodel", "nnet",
+fn is_macho(head: &[u8]) -> bool {
+    let be = |o: usize| head.get(o..o + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+    match be(0) {
+        Some(0xcffa_edfe) | Some(0xcefa_edfe) => true,
+        // a Java class file shares FAT_MAGIC; its version field makes the slice count large
+        Some(0xcafe_babe) | Some(0xcafe_babf) => be(4).is_some_and(|n| n <= 32),
+        _ => false,
+    }
+}
+
+/// Whether a file may be compressed (see [`runs_here`] for why this is an allowlist). Allowed: text formats that
+/// programs parse after reading them and do not map (property lists, strings tables, JSON, XML, HTML, CSS,
+/// JavaScript, RTF, source and headers, scripts by extension or by a `#!` line, and everything under `share/man`),
+/// and Mach-O files without an x86_64 slice, which never run on this system. Picked from the 27.3 tree: these kinds
+/// save about 1 GB of container; compressing the kinds left out would save about 2.7 GB more, but any of them may be
+/// mapped. Left out on purpose: `.loctable` and `.mdplist` (seen mapped), `.nib`, images, Metal libraries, models.
+/// `head` is the file's first bytes.
+pub fn compressible(path: &str, head: &[u8]) -> bool {
+    if is_macho(head) {
+        return !runs_here(head);
+    }
+    const EXT: [&str; 44] = [
+        "plist", "strings", "stringsdict", "json", "xml", "html", "htm", "xhtml", "css", "js", "txt", "rtf", "md", "svg", "csv",
+        "tsv", "yaml", "yml", "ini", "conf", "cfg", "sh", "py", "pl", "pm", "pod", "rb", "tcl", "vim", "lua", "h", "hpp", "c",
+        "m", "mm", "swift", "utf8", "sdef", "dtd", "xsl", "xslt", "xsd", "entitlements", "applescript",
     ];
     let name = path.rsplit('/').next().unwrap_or(path);
-    name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && EXT.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+    let by_ext = name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && EXT.iter().any(|e| ext.eq_ignore_ascii_case(e)));
+    by_ext || head.starts_with(b"#!") || path.starts_with("usr/share/man/") || path.contains("/share/man/")
 }
 
 /// Paths a volume reads before or outside decmpfs, or maps whole: never compressed.
@@ -150,14 +169,14 @@ fn resource_fork(chunks: &[Vec<u8>]) -> Vec<u8> {
 
 enum Out {
     Keep,
-    Mapped,
+    Plain,
     Fork(Vec<u8>, u64, u64),
 }
 
 /// What compression makes of one file's bytes: a resource fork (written to `spill`), or nothing.
 fn one(path: &str, data: &[u8], spill: &Mutex<std::fs::File>) -> Result<Out> {
-    if runs_here(data) || mapped_data(path) {
-        return Ok(Out::Mapped);
+    if !compressible(path, data) {
+        return Ok(Out::Plain);
     }
     let size = data.len() as u64;
     let before = size.div_ceil(BS);
@@ -240,9 +259,9 @@ pub fn compress(t: &mut Tree, spill: &Path, threads: usize) -> Result<Stats> {
                 st.kept += 1;
                 continue;
             }
-            Out::Mapped => {
-                st.mapped += 1;
-                st.mapped_blocks += before;
+            Out::Plain => {
+                st.plain += 1;
+                st.plain_blocks += before;
                 continue;
             }
             Out::Fork(h, off, len) => {
@@ -302,7 +321,7 @@ mod tests {
             ("small.txt", text(100)),
             ("page.txt", text(4096)),
             ("big.txt", text(1_000_000)),
-            ("mixed.raw", mixed),
+            ("mixed.txt", mixed),
             ("noise.raw", noise(50_000)),
             ("one", b"x".to_vec()),
             ("dyld_shared_cache_x86_64", text(300_000)),
@@ -343,7 +362,7 @@ mod tests {
         let big = t.ents.iter().find(|e| e.name == "big.txt").unwrap().ino;
         t.ents.push(Ent { parent: 0, name: "big-link".into(), ino: big });
         let st = compress(&mut t, &d.join("spill"), 3).unwrap();
-        assert_eq!((st.forks, st.kept, st.mapped), (3, 4, 3), "{st:?}");
+        assert_eq!((st.forks, st.kept, st.plain), (3, 2, 5), "{st:?}");
         assert!(st.blocks_after < st.blocks_before);
         let img = d.join("v.img");
         let o = Opts { size: None, vol_uuid: [1; 16], nx_uuid: [2; 16], volname: "T".into(), case_sensitive: false, role: 0, gpt: false, time: Some(1), preboot: None };
@@ -356,7 +375,7 @@ mod tests {
             assert_eq!(&v.read_file(&i).unwrap(), data, "{name}");
             assert_eq!(i.logical_size(), data.len() as u64, "{name}");
             let compressed = i.bsd_flags & 0x20 != 0;
-            let want = matches!(*name, "big.txt" | "mixed.raw" | "prog_arm64");
+            let want = matches!(*name, "big.txt" | "mixed.txt" | "prog_arm64");
             assert_eq!(compressed, want, "{name}");
         }
         let big_i = v.lookup("/big.txt", false).unwrap();
@@ -381,7 +400,7 @@ mod tests {
             for (what, report, damage) in [
                 // noise.raw is plain and comes after both compressed files; apfsck checks its stream after every inode
                 ("the size of a later plain file's extents", "Data stream", damage_alloced_size as fn(&mut [u8])),
-                // mixed.raw's fork is the second compressed one: its offset table is file data, with no checksum
+                // mixed.txt's fork is the second compressed one: its offset table is file data, with no checksum
                 ("the second compressed file's chunk offsets", "compressed file", damage_second_fork),
             ] {
                 let mut bytes = std::fs::read(&img).unwrap();
@@ -434,14 +453,33 @@ mod tests {
     }
 
     #[test]
-    fn mapped_data_files() {
-        for p in ["System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Aqua.car", "usr/share/icu/icudt78l.dat", "System/Library/Fonts/SFNS.ttf", "usr/share/langid/langid.inv", "x/com.apple.datadetectorscore.cache.full.default.system", "a/Assets.CAR",
-            "System/Library/PrivateFrameworks/SensitiveContentAnalysisML.framework/Versions/A/Resources/gaze/misc/persons/persons.gaze",
-            "m/ivs-1.8.0_quantized.espresso.weights_nonane", "m/model.espresso.weights"] {
-            assert!(mapped_data(p), "{p}");
+    fn only_the_allowlist_is_compressed() {
+        let x86: &[u8] = &[0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1, 2, 0, 0, 0];
+        let arm64: &[u8] = &[0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1, 2, 0, 0, 0];
+        let java: &[u8] = &[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 65];
+        for (p, head) in [
+            ("System/Library/CoreServices/SystemVersion.plist", &b"<?xml"[..]),
+            ("System/Library/Frameworks/AppKit.framework/Resources/en.lproj/Localizable.strings", b"\xff\xfe"),
+            ("usr/share/man/man1/ls.1", b".Dd"),
+            ("usr/share/doc/a/index.HTML", b"<html"),
+            ("usr/libexec/some-script", b"#!/bin/sh\n"),
+            ("System/Library/PrivateFrameworks/A.framework/Versions/A/A", arm64),
+        ] {
+            assert!(compressible(p, head), "{p}");
         }
-        for p in ["System/Library/CoreServices/SystemVersion.plist", "usr/share/man/man1/ls.1", "a/.car", "a/car", "a/bin/ls", "a/x.strings"] {
-            assert!(!mapped_data(p), "{p}");
+        for (p, head) in [
+            ("System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", x86),
+            ("System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Aqua.car", &b"BOMStore"[..]),
+            ("System/Library/PrivateFrameworks/SensitiveContentAnalysisML.framework/Versions/A/Resources/gaze/misc/persons/persons.gaze", &[1, 0, 0, 0]),
+            ("System/Library/PrivateFrameworks/X.framework/Resources/en.lproj/X.loctable", b"bplist00"),
+            ("m/model.espresso.weights", &[0; 4]),
+            ("usr/share/icu/icudt78l.dat", &[0; 4]),
+            ("a/x.unknownkind", b"text"),
+            ("a/noextension", b"text"),
+            ("a/.plist", b"<?xml"),
+            ("a/Main.class", java),
+        ] {
+            assert!(!compressible(p, head), "{p}");
         }
     }
 
@@ -457,10 +495,10 @@ mod tests {
         block[..8].copy_from_slice(&sum.to_le_bytes());
     }
 
-    /// The second chunk offset of mixed.raw's resource fork (five chunks, so its table starts with 24) points far
+    /// The second chunk offset of mixed.txt's resource fork (five chunks, so its table starts with 24) points far
     /// outside the fork.
     fn damage_second_fork(img: &mut [u8]) {
-        let at = (0..img.len()).step_by(4096).find(|&at| img[at..at + 4] == 24u32.to_le_bytes() && img[at + 4..at + 8] != [0; 4]).expect("mixed.raw's fork");
+        let at = (0..img.len()).step_by(4096).find(|&at| img[at..at + 4] == 24u32.to_le_bytes() && img[at + 4..at + 8] != [0; 4]).expect("mixed.txt's fork");
         img[at + 4..at + 8].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
     }
 
