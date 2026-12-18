@@ -157,7 +157,14 @@ pub struct Remote {
     head: Head,
     /// Most recently used last.
     chunks: Mutex<Vec<Chunk>>,
+    requests: std::sync::atomic::AtomicU64,
+    bytes: std::sync::atomic::AtomicU64,
 }
+
+/// Reads this small are fetched exactly and not cached: a walk over a stream's chunk headers (16 bytes each, one
+/// after the other) through the 1 MiB windows would download the whole stream (all 3.7 GB of the Rosetta patch
+/// for its ~16,000 headers).
+const EXACT_MAX: usize = 16;
 
 impl Remote {
     pub fn open(client: Client, url: &str) -> Result<Self> {
@@ -167,10 +174,33 @@ impl Remote {
             url: url.to_string(),
             head,
             chunks: Mutex::new(Vec::new()),
+            requests: Default::default(),
+            bytes: Default::default(),
         })
+    }
+
+    /// Requests made and bytes fetched so far.
+    pub fn fetched(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.requests.load(Relaxed), self.bytes.load(Relaxed))
+    }
+
+    fn count(&self, n: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.requests.fetch_add(n.div_ceil(RETRY_BLOCK), Relaxed);
+        self.bytes.fetch_add(n, Relaxed);
     }
     pub fn etag(&self) -> Option<&str> {
         self.head.etag.as_deref()
+    }
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        let (r, b) = self.fetched();
+        if r > 0 {
+            eprintln!("{}: {r} requests, {:.3} GB", self.url.split('?').next().unwrap_or("").rsplit('/').next().unwrap_or(""), b as f64 / 1e9);
+        }
     }
 }
 
@@ -179,11 +209,26 @@ impl ReadAt for Remote {
         if offset >= self.head.len || buf.is_empty() {
             return Ok(0);
         }
+        if buf.len() <= EXACT_MAX {
+            let want = (buf.len() as u64).min(self.head.len - offset);
+            let hit = self.chunks.lock().unwrap().iter().find(|c| offset >= c.start && offset + want <= c.start + c.data.len() as u64).map(|c| c.data[(offset - c.start) as usize..(offset - c.start + want) as usize].to_vec());
+            let data = match hit {
+                Some(d) => d,
+                None => {
+                    let d = fetch_range(&self.client, &self.url, offset, offset + want - 1, self.head.etag.as_deref()).map_err(|e| io::Error::other(format!("{e:#}")))?;
+                    self.count(want);
+                    d
+                }
+            };
+            buf[..data.len()].copy_from_slice(&data);
+            return Ok(data.len());
+        }
         if buf.len() >= (1 << 20) {
             // Big sequential reads go straight through: caching them only costs memory.
             let want = (buf.len() as u64).min(32 << 20).min(self.head.len - offset);
             let data = fetch_blocks(&self.client, &self.url, offset, offset + want - 1, self.head.etag.as_deref())
                 .map_err(|e| io::Error::other(format!("{e:#}")))?;
+            self.count(want);
             let n = data.len().min(buf.len());
             buf[..n].copy_from_slice(&data[..n]);
             return Ok(n);
@@ -207,6 +252,7 @@ impl ReadAt for Remote {
                 let end = (start + want).min(self.head.len) - 1;
                 let data = fetch_blocks(&self.client, &self.url, start, end, self.head.etag.as_deref())
                     .map_err(|e| io::Error::other(format!("{e:#}")))?;
+                self.count(end - start + 1);
                 if cs.len() >= CACHE_CHUNKS {
                     cs.remove(0);
                 }
@@ -284,6 +330,18 @@ mod tests {
         let r = Remote::open(c, &url).unwrap();
         assert_eq!(r.len(), d.len() as u64);
         assert_eq!(r.read_vec(50_000, 3000).unwrap(), &d[50_000..53_000]);
+    }
+
+    #[test]
+    fn a_header_walk_fetches_headers_not_windows() {
+        // 16 byte reads 5000 bytes apart, the way a chunk header walk goes: exact requests, no 1 MiB windows
+        let d: Vec<u8> = (0..3_000_000u32).map(|i| (i % 249) as u8).collect();
+        let (url, _) = serve(d.clone(), "\"v1\"", "");
+        let r = Remote::open(client().unwrap(), &url).unwrap();
+        for k in 0..100u64 {
+            assert_eq!(r.read_vec(k * 5000, 16).unwrap(), &d[(k * 5000) as usize..(k * 5000 + 16) as usize]);
+        }
+        assert_eq!(r.fetched(), (100, 1600));
     }
 
     #[test]
