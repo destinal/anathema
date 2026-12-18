@@ -78,6 +78,46 @@ static GUEST_STARTED: AtomicBool = AtomicBool::new(false);
 static mut LAYOUT: Layout = Layout::new();
 static mut VPID_ALL: bool = false;
 static mut BLOCK: u64 = 0;
+/// the firmware's framebuffer (base, pixels per line, width, height): the last place a dump can go
+static mut FB: Option<(u64, u32, u32, u32)> = None;
+
+/// Text for the screen dump, without allocating.
+struct TextBuf {
+    b: [u8; 1024],
+    n: usize,
+}
+
+impl core::fmt::Write for TextBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for &c in s.as_bytes() {
+            if self.n < self.b.len() {
+                self.b[self.n] = c;
+                self.n += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The stop, painted at the top of the screen (white on black, 3x): for a photo or a capture-card grab when no
+/// serial link is wired.
+fn fb_dump(why: &str, c: &x::Ctx) {
+    use core::fmt::Write;
+    let Some((base, stride, w, h)) = (unsafe { FB }) else { return };
+    let mut t = TextBuf { b: [0; 1024], n: 0 };
+    let _ = write!(t, "xhv: guest stopped on cpu {}: {}\n", c.cpu, why);
+    let _ = write!(t, "exit {:#x} qual {:#x} gpa {:#x}\n", c.exit_reason, c.exit_qual, c.guest_phys);
+    let _ = write!(t, "rip {:#x} rsp {:#x} rflags {:#x}\n", c.rip, c.gpr[4], c.rflags);
+    let _ = write!(t, "cr0 {:#x} cr2 {:#x} cr3 {:#x} cr4 {:#x} efer {:#x}\n", c.cr0, c.cr2, c.cr3, c.cr4, c.efer);
+    let _ = write!(t, "rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x}\n", c.gpr[0], c.gpr[3], c.gpr[1], c.gpr[2]);
+    let _ = write!(t, "rsi {:#x} rdi {:#x} rbp {:#x}\n", c.gpr[6], c.gpr[7], c.gpr[5]);
+    let _ = write!(t, "idt-vectoring {:#x} interruptibility {:#x}\n", c.idt_vectoring[0], c.interruptibility);
+    let _ = write!(t, "held (no reset); m1n1 proxy on the debug link\n");
+    let scale = if w >= 1600 { 3 } else { 2 };
+    anathema_xboot::xhv_font::draw(&t.b[..t.n], 16, 16, scale, w, h, &mut |x, y, rgb| unsafe {
+        core::ptr::write_volatile((base + (y as u64 * stride as u64 + x as u64) * 4) as *mut u32, rgb);
+    });
+}
 /// Per CPU, at FREQ_OFF + cpu * 128: base and latest (TSC, APERF, MPERF), IA32_PERF_STATUS, IA32_PERF_CTL,
 /// IA32_THERM_STATUS, sample count, flags (1 = APERF/MPERF readable). The host rebases with op 0x8104.
 #[repr(C)]
@@ -582,6 +622,7 @@ fn dump_and_stop(why: &str, r: Option<&Regs>) -> ! {
         kv("r15", r.r15);
     }
     let ctx = fill_ctx(why, r);
+    fb_dump(why, unsafe { &*(ctx as *const x::Ctx) });
     say("\nxhv: the machine is held here (no reset). The m1n1 proxy answers on COM1: REQ_BOOT START_HV with the\n");
     say("xhv: context at");
     kv("ctx", ctx);
@@ -1836,7 +1877,16 @@ unsafe fn start_aps(p: &Prep) -> u32 {
 /// # Safety
 /// Boot services are gone; `mmap` is the copy of the memory map the kernel will read; the other arguments are
 /// exactly what `handoff()` would use.
-pub unsafe fn launch(p: &Prep, mmap: &mut [u8], desc_size: usize, entry: u32, bootargs: u32, gdtr_pa: u64) -> &'static str {
+pub unsafe fn launch(
+    p: &Prep,
+    mmap: &mut [u8],
+    desc_size: usize,
+    entry: u32,
+    bootargs: u32,
+    gdtr_pa: u64,
+    video: Option<(u64, u32, u32, u32)>,
+) -> &'static str {
+    FB = video;
     let (img0, img1) = (p.image.0, p.image.0 + p.image.1);
     // this image holds the hypervisor's code: xnu must not reuse its pages
     let mut o = 0;

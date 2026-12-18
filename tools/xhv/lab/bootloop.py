@@ -23,6 +23,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import capture  # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 XCONSOLE = os.path.join(HERE, "..", "..", "xconsole", "xconsole.py")
 
@@ -87,7 +90,20 @@ def upload(a, lab, sock_path):
 def one_try(a, lab, k, until):
     d = os.path.join(lab, "logs", "serial", a.link)
     rep = ctl(lab, a.link, f"newboot bootloop try {k}: {a.reason}")
-    res = {"time": now(), "try": k, "reason": a.reason, "log": rep.get("file"), "reached": [], "bytes": 0}
+    res = {"time": now(), "try": k, "reason": a.reason, "log": rep.get("file"), "reached": [], "bytes": 0, "shots": []}
+    cam = capture.find(a.capture) if a.capture else None
+    last_shot = [time.monotonic()]
+
+    def shot(tag):
+        if not cam:
+            return
+        path = rep["file"][:-4] + f"-{tag}.png"
+        try:
+            if capture.grab(cam, path):
+                res["shots"].append(path)
+        except Exception:
+            pass
+        last_shot[0] = time.monotonic()
     # follow the boot's log file (serlog writes every byte there), so nothing is missed while xconsole has the link
     logf = open(rep["file"], "rb")
     if power(a, lab, True, f"bootloop try {k}: {a.reason}") != 0:
@@ -105,9 +121,12 @@ def one_try(a, lab, k, until):
             # count device bytes only, not serlog's own "====" lines
             res["bytes"] += sum(len(l) for l in data.split(b"\n") if l and b"] ====" not in l and b"] [+" in l)
             buf = (buf + data)[-262144:]
+        if cam and time.monotonic() - last_shot[0] > a.capture_every:
+            shot(f"{int(time.monotonic() - t_last)}s-after-{res['reached'][-1][0] if res['reached'] else 'power-on'}")
         m = re.search(FATAL, buf)
         if m:
             res["result"] = "fatal: " + m.group(0).decode(errors="replace")
+            shot("fatal")
             break
         # match the next milestone; an optional one may be passed over by a later one
         progressed = True
@@ -119,6 +138,7 @@ def one_try(a, lab, k, until):
                 if mm:
                     res["reached"].append([name, round(time.monotonic() - t_last, 1)])
                     print(f"bootloop: try {k}: {name}", flush=True)
+                    shot(name)
                     buf = buf[mm.end():]
                     idx = j + 1
                     t_last = time.monotonic()
@@ -138,6 +158,7 @@ def one_try(a, lab, k, until):
             break
         if time.monotonic() - t_last > MILESTONES[idx][2]:
             res["result"] = f"timeout waiting for {MILESTONES[idx][0]}"
+            shot("timeout")
             break
     logf.close()
     return res
@@ -156,6 +177,8 @@ def main():
     ap.add_argument("--keep-on", action="store_true", help="leave the machine running after a successful try")
     ap.add_argument("--on-cmd", help="instead of power.py on (e.g. a VM start)")
     ap.add_argument("--off-cmd", help="instead of power.py off")
+    ap.add_argument("--capture", help="part of the HDMI capture card's name (capture.py list): screen grabs per try")
+    ap.add_argument("--capture-every", type=float, default=30, help="seconds between grabs between milestones")
     a = ap.parse_args()
     lab = lab_dir(a)
     os.makedirs(os.path.join(lab, "logs"), exist_ok=True)

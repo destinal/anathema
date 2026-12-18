@@ -3232,7 +3232,7 @@ mod uefi_app {
         #[cfg(feature = "hv")]
         if let Some(p) = hv_prep.as_ref() {
             let mm = unsafe { core::slice::from_raw_parts_mut(mmap_pa as *mut u8, copy_len) };
-            let why = unsafe { hv::launch(p, mm, meta.desc_size, kern.entry_pa as u32, boot_args_pa as u32, gdtr_pa) };
+            let why = unsafe { hv::launch(p, mm, meta.desc_size, kern.entry_pa as u32, boot_args_pa as u32, gdtr_pa, video) };
             com1(why);
             com1("; booting without the hypervisor\n");
         }

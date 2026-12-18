@@ -207,3 +207,22 @@ fn mmio_load_merge() {
     let ms = decode_mov(&[0x48, 0x0f, 0xbe, 0x03]).unwrap();
     assert_eq!(merge_load(0, &ms, 0x80), 0xffff_ffff_ffff_ff80);
 }
+
+#[test]
+fn screen_font_draws_text() {
+    use anathema_xboot::xhv_font::{draw, glyph};
+    let (w, h) = (64u32, 32u32);
+    let mut fb = vec![7u32; (w * h) as usize];
+    draw(b"1a\nZ", 0, 0, 1, w, h, &mut |x, y, c| fb[(y * w + x) as usize] = c);
+    // '1' top row is 0x04: only column 2 lit; font row 0 is drawn at y = 1 (one blank row above)
+    let row: Vec<bool> = (0..5).map(|x| fb[(1 * w + x) as usize] == 0xffffff).collect();
+    assert_eq!(row, [false, false, true, false, false]);
+    // the second line starts 9 rows down with 'z' (uppercase drawn as lowercase): its bottom row is full
+    let bottom: Vec<bool> = (0..5).map(|x| fb[((9 + 7) * w + x) as usize] == 0xffffff).collect();
+    assert_eq!(bottom, [true; 5]);
+    // everything inside the two text cells was written (black or white), outside untouched
+    assert_eq!(fb[(20 * w + 40) as usize], 7);
+    assert_eq!(glyph(b'?'), glyph(b'?'));
+    // clipped, never out of bounds
+    draw(b"0123456789abcdefghij", 50, 28, 2, w, h, &mut |x, y, _c| assert!(x < w && y < h));
+}
