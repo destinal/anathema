@@ -1,0 +1,438 @@
+// SPDX-License-Identifier: MIT
+//! xhv-imager: `/init` of the lab's netbooted disk imager (lab tool, never shipped).
+//!
+//! The test PC boots it over PXE when this PC armed a one-shot imaging boot (tools/xhv/lab/netboot.py image). It
+//! loads the drivers its hardware needs, gets an address by DHCP, and fetches `imager/manifest.txt` + `.sig` from the
+//! lab server named on the kernel command line (`xhv.server=IP:PORT`). The manifest must be signed with the lab key
+//! (compiled in from XHV_NETBOOT_PUBKEY). Then:
+//!   - always: an inventory of every disk (model, serial, size, partitions, labels), sent to the server and to the
+//!     console. Every disk is opened read-only for it.
+//!   - `mode write` only: the ONE disk whose serial equals the manifest's `allow` gets the image: chunks whose SHA-512
+//!     already match are skipped, the others are fetched with HTTP range requests, checked and written; then the
+//!     whole image range is read back and its SHA-512 compared. A disk with any other serial is never opened for
+//!     writing; no match, or more than one, and nothing is written.
+//! Then it powers the machine off.
+
+mod net;
+mod sys;
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
+use std::time::{Duration, Instant};
+
+const PUBKEY_HEX: &str = env!("XHV_NETBOOT_PUBKEY");
+const MAGIC: &str = "xhv-imager-manifest 1";
+
+macro_rules! say {
+    ($($a:tt)*) => {{
+        let s = format!($($a)*);
+        crate::sys::console(&s);
+    }};
+}
+pub(crate) use say;
+
+#[derive(Default, Debug)]
+struct Manifest {
+    mode: String,
+    allow: Option<String>,
+    image: Option<String>,
+    size: u64,
+    chunk: u64,
+    image_sha512: Option<[u8; 64]>,
+    chunks_sha512: Option<[u8; 64]>,
+    id: String,
+}
+
+fn unhex(s: &str, out: &mut [u8]) -> bool {
+    s.len() == out.len() * 2 && (0..out.len()).all(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map(|v| out[i] = v).is_ok())
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+fn sha512(d: &[u8]) -> [u8; 64] {
+    ed25519_compact::sha512::Hash::hash(d)
+}
+
+fn parse_manifest(t: &str) -> Result<Manifest, String> {
+    let mut lines = t.lines();
+    if lines.next().map(str::trim) != Some(MAGIC) {
+        return Err("manifest: wrong first line".into());
+    }
+    let mut m = Manifest::default();
+    for l in lines {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let (k, v) = l.split_once(' ').ok_or(format!("manifest: bad line {l:?}"))?;
+        let v = v.trim();
+        match k {
+            "mode" => m.mode = v.into(),
+            "allow" => m.allow = Some(v.into()),
+            "image" => m.image = Some(v.into()),
+            "size" => m.size = v.parse().map_err(|_| "bad size")?,
+            "chunk" => m.chunk = v.parse().map_err(|_| "bad chunk")?,
+            "id" => m.id = v.into(),
+            "image_sha512" | "chunks_sha512" => {
+                let mut h = [0u8; 64];
+                if !unhex(v, &mut h) {
+                    return Err(format!("manifest: bad {k}"));
+                }
+                if k == "image_sha512" { m.image_sha512 = Some(h) } else { m.chunks_sha512 = Some(h) }
+            }
+            _ => return Err(format!("manifest: unknown key {k}")),
+        }
+    }
+    if m.mode != "inventory" && m.mode != "write" {
+        return Err(format!("manifest: mode {:?}", m.mode));
+    }
+    if m.mode == "write"
+        && (m.allow.is_none() || m.image.is_none() || m.size == 0 || m.chunk < 4096 || m.chunk % 4096 != 0
+            || m.image_sha512.is_none() || m.chunks_sha512.is_none())
+    {
+        return Err("manifest: write mode needs allow, image, size, chunk, image_sha512, chunks_sha512".into());
+    }
+    Ok(m)
+}
+
+// ------------------------------------------------------------------ disks
+
+struct Disk {
+    name: String,
+    model: String,
+    serial: String,
+    bytes: u64,
+    removable: bool,
+    transport: String,
+}
+
+fn rd(p: &str) -> String {
+    fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+fn disk_serial(name: &str) -> String {
+    for p in [format!("/sys/block/{name}/serial"), format!("/sys/block/{name}/device/serial")] {
+        let s = rd(&p);
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    // SCSI/ATA: VPD page 0x80 (unit serial number), 4-byte header then the serial
+    if let Ok(v) = fs::read(format!("/sys/block/{name}/device/vpd_pg80")) {
+        if v.len() > 4 {
+            let s = String::from_utf8_lossy(&v[4..]).trim_matches(|c: char| c.is_whitespace() || c == '\0').to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    String::new()
+}
+
+fn disks() -> Vec<Disk> {
+    let mut v = Vec::new();
+    let Ok(rd_) = fs::read_dir("/sys/block") else { return v };
+    let mut names: Vec<String> = rd_.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    for name in names {
+        if ["loop", "ram", "zram", "sr", "fd", "md", "dm-"].iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+        let bytes = rd(&format!("/sys/block/{name}/size")).parse::<u64>().unwrap_or(0) * 512;
+        if bytes == 0 {
+            continue;
+        }
+        let path = fs::canonicalize(format!("/sys/block/{name}")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let transport = if path.contains("/usb") {
+            "usb"
+        } else if name.starts_with("nvme") {
+            "nvme"
+        } else if path.contains("/ata") {
+            "sata"
+        } else if name.starts_with("vd") {
+            "virtio"
+        } else {
+            "other"
+        }
+        .to_string();
+        let mut model = rd(&format!("/sys/block/{name}/device/model"));
+        let vendor = rd(&format!("/sys/block/{name}/device/vendor"));
+        if !vendor.is_empty() && !model.starts_with(&vendor) {
+            model = format!("{vendor} {model}");
+        }
+        v.push(Disk {
+            serial: disk_serial(&name),
+            removable: rd(&format!("/sys/block/{name}/removable")) == "1",
+            name,
+            model,
+            bytes,
+            transport,
+        });
+    }
+    v
+}
+
+fn guid(b: &[u8]) -> String {
+    format!(
+        "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{}",
+        u32::from_le_bytes(b[0..4].try_into().unwrap()),
+        u16::from_le_bytes(b[4..6].try_into().unwrap()),
+        u16::from_le_bytes(b[6..8].try_into().unwrap()),
+        b[8],
+        b[9],
+        b[10..16].iter().map(|x| format!("{:02X}", x)).collect::<String>()
+    )
+}
+
+fn type_name(g: &str) -> &'static str {
+    match g {
+        "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" => "EFI system",
+        "7C3457EF-0000-11AA-AA11-00306543ECAC" => "APFS",
+        "48465300-0000-11AA-AA11-00306543ECAC" => "HFS+",
+        "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" => "Microsoft basic data",
+        "E3C9E316-0B5C-4DB8-817D-F92DF00215AE" => "Microsoft reserved",
+        "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC" => "Windows recovery",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4" => "Linux filesystem",
+        "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F" => "Linux swap",
+        _ => "other",
+    }
+}
+
+/// What is at the start of a partition: filesystem kind and label where cheap to read.
+fn fs_of(f: &fs::File, off: u64) -> String {
+    let mut b = vec![0u8; 4096];
+    if f.read_exact_at(&mut b, off).is_err() {
+        return "unreadable".into();
+    }
+    let txt = |r: std::ops::Range<usize>| String::from_utf8_lossy(&b[r]).trim().trim_matches('\0').to_string();
+    if &b[32..36] == b"NXSB" {
+        return "apfs container".into();
+    }
+    if &b[3..11] == b"NTFS    " {
+        return "ntfs".into();
+    }
+    if &b[0x52..0x57] == b"FAT32" {
+        return format!("fat32 label {:?}", txt(0x47..0x52));
+    }
+    if &b[0x36..0x39] == b"FAT" {
+        return format!("fat label {:?}", txt(0x2b..0x36));
+    }
+    if b[0x438] == 0x53 && b[0x439] == 0xef {
+        return format!("ext label {:?}", txt(0x478..0x488));
+    }
+    if &b[1024..1026] == b"H+" || &b[1024..1026] == b"HX" {
+        return "hfs+".into();
+    }
+    if b.iter().all(|&x| x == 0) {
+        return "empty".into();
+    }
+    "unknown".into()
+}
+
+fn partitions(dev: &str, out: &mut String) {
+    let Ok(f) = fs::File::open(dev) else {
+        let _ = writeln!(out, "    (cannot open)");
+        return;
+    };
+    let mut lba = vec![0u8; 1024];
+    if f.read_exact_at(&mut lba, 0).is_err() {
+        let _ = writeln!(out, "    (unreadable)");
+        return;
+    }
+    if &lba[512..520] == b"EFI PART" {
+        let h = &lba[512..];
+        let ent_lba = u64::from_le_bytes(h[72..80].try_into().unwrap());
+        let n = u32::from_le_bytes(h[80..84].try_into().unwrap()).min(256) as usize;
+        let sz = u32::from_le_bytes(h[84..88].try_into().unwrap()) as usize;
+        let _ = writeln!(out, "    gpt disk guid {}", guid(&h[56..72]));
+        let mut ents = vec![0u8; n * sz];
+        if sz < 128 || f.read_exact_at(&mut ents, ent_lba * 512).is_err() {
+            return;
+        }
+        for i in 0..n {
+            let e = &ents[i * sz..i * sz + 128];
+            if e[..16].iter().all(|&x| x == 0) {
+                continue;
+            }
+            let first = u64::from_le_bytes(e[32..40].try_into().unwrap());
+            let last = u64::from_le_bytes(e[40..48].try_into().unwrap());
+            let name: String = char::decode_utf16(e[56..128].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0))
+                .map(|r| r.unwrap_or('?'))
+                .collect();
+            let t = guid(&e[..16]);
+            let _ = writeln!(
+                out,
+                "    p{} {} MiB  {} ({})  name {:?}  {}",
+                i + 1,
+                (last + 1 - first) * 512 >> 20,
+                type_name(&t),
+                t,
+                name,
+                fs_of(&f, first * 512)
+            );
+        }
+    } else if lba[510] == 0x55 && lba[511] == 0xaa {
+        let _ = writeln!(out, "    mbr");
+        for i in 0..4 {
+            let e = &lba[446 + i * 16..462 + i * 16];
+            if e[4] == 0 {
+                continue;
+            }
+            let start = u32::from_le_bytes(e[8..12].try_into().unwrap()) as u64;
+            let len = u32::from_le_bytes(e[12..16].try_into().unwrap()) as u64;
+            let _ = writeln!(out, "    p{} type {:#04x} {} MiB  {}", i + 1, e[4], len * 512 >> 20, fs_of(&f, start * 512));
+        }
+    } else {
+        let _ = writeln!(out, "    no partition table ({})", fs_of(&f, 0));
+    }
+}
+
+fn inventory() -> (String, Vec<Disk>) {
+    let ds = disks();
+    let mut out = String::new();
+    let _ = writeln!(out, "disks: {}", ds.len());
+    for d in &ds {
+        let _ = writeln!(
+            out,
+            "disk {}  serial {:?}  model {:?}  {} bytes ({} GB)  {}{}",
+            d.name,
+            d.serial,
+            d.model,
+            d.bytes,
+            d.bytes / 1_000_000_000,
+            d.transport,
+            if d.removable { " removable" } else { "" }
+        );
+        partitions(&format!("/dev/{}", d.name), &mut out);
+    }
+    (out, ds)
+}
+
+// ------------------------------------------------------------------ writing
+
+fn write_image(srv: &str, m: &Manifest, ds: &[Disk], log: &mut String) -> Result<(), String> {
+    let allow = m.allow.as_deref().unwrap();
+    let hits: Vec<&Disk> = ds.iter().filter(|d| !d.serial.is_empty() && d.serial == allow).collect();
+    if hits.len() != 1 {
+        return Err(format!("{} disks have the allow-listed serial {:?}; writing nothing", hits.len(), allow));
+    }
+    let d = hits[0];
+    if d.bytes < m.size {
+        return Err(format!("{} has {} bytes, the image {}; writing nothing", d.name, d.bytes, m.size));
+    }
+    let chunks = net::get(srv, "/imager/chunks.bin", None)?;
+    if Some(sha512(&chunks)) != m.chunks_sha512 {
+        return Err("chunks.bin does not match the manifest".into());
+    }
+    let n = m.size.div_ceil(m.chunk) as usize;
+    if chunks.len() != n * 64 {
+        return Err(format!("chunks.bin has {} hashes, expected {}", chunks.len() / 64, n));
+    }
+    // the serial once more, right before the only open for writing in this program
+    if disk_serial(&d.name) != allow {
+        return Err("serial changed under us; writing nothing".into());
+    }
+    let dev = format!("/dev/{}", d.name);
+    let f = fs::OpenOptions::new().read(true).write(true).open(&dev).map_err(|e| format!("{dev}: {e}"))?;
+    let _ = writeln!(log, "target {} serial {:?} model {:?}; image {} ({} bytes, {} chunks of {})", dev, d.serial, d.model,
+        m.image.as_deref().unwrap(), m.size, n, m.chunk);
+    say!("imager: writing {} ({:?}), {} chunks", dev, d.serial, n);
+    let img = format!("/images/{}", m.image.as_deref().unwrap());
+    let t0 = Instant::now();
+    let (mut written, mut same) = (0usize, 0usize);
+    let mut buf = vec![0u8; m.chunk as usize];
+    for i in 0..n {
+        let off = i as u64 * m.chunk;
+        let len = (m.size - off).min(m.chunk) as usize;
+        let want = &chunks[i * 64..i * 64 + 64];
+        f.read_exact_at(&mut buf[..len], off).map_err(|e| format!("read {dev} at {off}: {e}"))?;
+        if &sha512(&buf[..len])[..] == want {
+            same += 1;
+        } else {
+            let data = net::get(srv, &img, Some((off, off + len as u64 - 1)))?;
+            if data.len() != len || &sha512(&data)[..] != want {
+                return Err(format!("chunk {i} from the server does not match its hash"));
+            }
+            f.write_all_at(&data, off).map_err(|e| format!("write {dev} at {off}: {e}"))?;
+            written += 1;
+        }
+        if i % 256 == 255 {
+            say!("imager: {}/{} chunks, {} written, {:.0} s", i + 1, n, written, t0.elapsed().as_secs_f64());
+        }
+    }
+    f.sync_all().map_err(|e| format!("sync: {e}"))?;
+    sys::drop_caches();
+    let _ = writeln!(log, "chunks: {written} written, {same} already equal, {:.1} s", t0.elapsed().as_secs_f64());
+    // read the whole image range back from the disk
+    let mut h = ed25519_compact::sha512::Hash::new();
+    let mut off = 0u64;
+    let mut rf = fs::File::open(&dev).map_err(|e| format!("{dev}: {e}"))?;
+    rf.seek(SeekFrom::Start(0)).ok();
+    while off < m.size {
+        let len = (m.size - off).min(m.chunk) as usize;
+        rf.read_exact(&mut buf[..len]).map_err(|e| format!("verify read at {off}: {e}"))?;
+        h.update(&buf[..len]);
+        off += len as u64;
+    }
+    let got = h.finalize();
+    let _ = writeln!(log, "verify: sha512 of {} bytes on disk {}", m.size, hex(&got));
+    if Some(got) != m.image_sha512 {
+        return Err("VERIFY FAILED: the disk does not hold the image".into());
+    }
+    let _ = writeln!(log, "verify: matches the manifest's image_sha512");
+    Ok(())
+}
+
+fn run() -> Result<(), String> {
+    let cmdline = rd("/proc/cmdline");
+    let args: HashMap<&str, &str> = cmdline.split_whitespace().filter_map(|a| a.split_once('=')).collect();
+    let srv = args.get("xhv.server").ok_or("no xhv.server= on the kernel command line")?.to_string();
+    let mods = sys::load_drivers();
+    say!("imager: drivers loaded: {}", mods.join(" "));
+    let ip = net::dhcp_any(Duration::from_secs(60))?;
+    say!("imager: {} on {}; lab server {}", ip.0, ip.1, srv);
+    let man = net::get(&srv, "/imager/manifest.txt", None)?;
+    let sig = net::get(&srv, "/imager/manifest.sig", None)?;
+    let mut pk = [0u8; 32];
+    if !unhex(PUBKEY_HEX.trim(), &mut pk) {
+        return Err("built-in lab key is not 64 hex digits".into());
+    }
+    let sig = ed25519_compact::Signature::from_slice(&sig).map_err(|_| "signature is not 64 bytes")?;
+    ed25519_compact::PublicKey::new(pk).verify(&man, &sig).map_err(|_| "manifest signature does not match the lab key")?;
+    let m = parse_manifest(&String::from_utf8_lossy(&man))?;
+    say!("imager: manifest {} signed by the lab key, mode {}", m.id, m.mode);
+    let (inv, ds) = inventory();
+    say!("{}", inv);
+    let mut report = format!("xhv-imager report\nid {}\nmode {}\naddress {} on {}\n{}", m.id, m.mode, ip.0, ip.1, inv);
+    let _ = net::post(&srv, &format!("/report?kind=inventory&id={}", m.id), report.as_bytes());
+    if m.mode == "write" {
+        let mut log = String::new();
+        let r = write_image(&srv, &m, &ds, &mut log);
+        let line = match &r {
+            Ok(()) => "result: written and verified".to_string(),
+            Err(e) => format!("result: FAILED: {e}"),
+        };
+        say!("imager: {}\n{}", line, log);
+        report = format!("{log}{line}\n");
+        let _ = net::post(&srv, &format!("/report?kind=write&id={}", m.id), report.as_bytes());
+        r?;
+    }
+    Ok(())
+}
+
+fn main() {
+    sys::early_mounts();
+    say!("xhv-imager: lab disk imager (never shipped)");
+    let t0 = Instant::now();
+    if let Err(e) = run() {
+        say!("imager: stopped: {}", e);
+    }
+    say!("imager: done after {:.0} s; powering off in 5 s", t0.elapsed().as_secs_f64());
+    std::thread::sleep(Duration::from_secs(5));
+    sys::power_off();
+}

@@ -1,0 +1,17 @@
+[package]
+name = "xhv-imager"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Lab only: /init of the netbooted disk imager (never shipped)"
+
+# not part of the repository's workspace: built on its own for x86_64-unknown-linux-musl
+[workspace]
+
+[dependencies]
+ed25519-compact = { version = "2", default-features = false }
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
