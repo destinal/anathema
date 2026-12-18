@@ -46,9 +46,10 @@ ROUTER=$(holder)
 BYST=$(holder)
 QPID=
 cleanup() {
+	set +e # every step runs even if an earlier one has nothing left to stop
 	[ -n "$QPID" ] && kill "$QPID" 2>/dev/null
 	for f in "$OUT/lab.pid" "$OUT/router.pid"; do [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null; done
-	kill "$ROUTER" "$BYST" 2>/dev/null
+	kill "$ROUTER" "$BYST" ${IMGSRV:-} 2>/dev/null
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
@@ -72,6 +73,9 @@ else
 fi
 dnsmasq --conf-file="$LAB/netboot/dnsmasq.conf" --pid-file="$OUT/lab.pid"
 echo "netlab: mode ${NETLAB_MODE:-A}: lab server 10.99.0.2, $MAC only"
+# the imager's HTTP side, as on the real LAN (netboot.py image arms it)
+python3 "$HERE/imagesrv.py" --lab "$LAB" --bind 10.99.0.2 --port 8090 > "$OUT/imagesrv.log" 2>&1 &
+IMGSRV=$!
 
 # the bystander: a normal DHCP client on the same LAN (busybox-free: dnsmasq's dhcp_release is not a client, so
 # use the VM's firmware-free path: a raw discover with python is enough to prove we stay silent)

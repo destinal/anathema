@@ -276,7 +276,7 @@ fn partitions(dev: &str, out: &mut String) {
                 fs_of(&f, first * 512)
             );
         }
-    } else if lba[510] == 0x55 && lba[511] == 0xaa {
+    } else if lba[510] == 0x55 && lba[511] == 0xaa && &lba[0x52..0x57] != b"FAT32" && &lba[0x36..0x39] != b"FAT" && &lba[3..11] != b"NTFS    " {
         let _ = writeln!(out, "    mbr");
         for i in 0..4 {
             let e = &lba[446 + i * 16..462 + i * 16];

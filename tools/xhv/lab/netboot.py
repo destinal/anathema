@@ -20,12 +20,22 @@ the lab key. The macOS system volume stays on the stick. Lab only; nothing here 
                                          is a full DHCP server for that link only (test PC at .10, no router, no DNS)
     netboot.py learn --iface IF          log PXE requests without answering anyone, to find the test PC's MAC
 
+  Disk imager (lab only, see DESIGN.md 4):
+    netboot.py imager-build --server IP:PORT   build LAB/tftp/imager.efi (this PC's kernel + an initramfs with the
+                                         imager as /init, as one EFI file through systemd's stub)
+    netboot.py allow SERIAL               the ONE disk serial the imager may write (LAB/imager/allow.txt)
+    netboot.py image --mode inventory     arm a one-shot imaging boot that only lists the disks
+    netboot.py image --mode write --img DISK.img   arm a one-shot boot that writes DISK.img to the allowed disk
+    (run imagesrv.py alongside serve; the imager's first manifest fetch puts BOOTX64.EFI back to xboot)
+
 dnsmasq runs in proxy mode: it never hands out an address (the LAN's router keeps doing that), answers only the
 test PC's MAC (`dhcp-ignore=tag:!lab`), serves no DNS (port=0) and changes nothing in this PC's network setup.
 """
 
 import argparse
+import datetime
 import hashlib
+import struct
 import os
 import shutil
 import subprocess
@@ -33,6 +43,7 @@ import sys
 import tempfile
 
 MAGIC = "xhv-netboot-manifest 1"
+MANIFEST_IMAGER = "xhv-imager-manifest 1"
 # payload files taken from the stick's \anathema: the loader's inputs, not its logs or one-shot test files
 SKIP = ("boot.log", "kernel-prev.log", "update.log", "report.txt", "hwdump.txt", "usbmap-report.txt")
 
@@ -188,6 +199,152 @@ table inet {FW_TABLE} {{
     print(f"firewall: table inet {FW_TABLE}: on {iface} only {mac} reaches udp 67/69/4011 and tcp {http_port}", flush=True)
 
 
+def sign(lab, path):
+    subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", key_path(lab), "-rawin", "-in", path,
+                    "-out", path[:-4] + ".sig"], check=True)
+
+
+# roots of the imager's module set: Ethernet chips of desktop PCs, VMs, NVMe and USB disks; their deps come along
+IMAGER_MODULES = ["e1000e", "e1000", "igb", "igc", "r8169", "alx", "atl1c", "atl1e", "tg3", "sky2", "bnx2", "virtio_net",
+                  "nvme", "usb_storage", "uas", "ahci", "sd_mod", "virtio_blk", "xhci_pci", "ehci_pci", "virtio_pci"]
+
+
+def cpio_newc(entries):
+    """entries: (name, mode, data or None for a directory). A minimal newc archive."""
+    out = bytearray()
+    ino = 1
+    for name, mode, data in entries + [("TRAILER!!!", 0, b"")]:
+        data = data or b""
+        nb = name.encode() + b"\0"
+        hdr = "070701" + "".join(f"{v:08x}" for v in (ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(nb), 0))
+        out += hdr.encode() + nb
+        out += b"\0" * (-len(out) % 4)
+        out += data
+        out += b"\0" * (-len(out) % 4)
+        ino += 1
+    return bytes(out)
+
+
+def imager_build(lab, a):
+    here = os.path.dirname(os.path.abspath(__file__))
+    crate = os.path.join(here, "..", "imager")
+    tgt = os.path.join(lab, "imager", "target")
+    env = dict(os.environ, XHV_NETBOOT_PUBKEY=pubkey_hex(lab), CARGO_TARGET_DIR=tgt)
+    subprocess.run(["nice", "-n", "15", "cargo", "build", "-j6", "--release", "--target", "x86_64-unknown-linux-musl"],
+                   cwd=crate, env=env, check=True)
+    init = open(os.path.join(tgt, "x86_64-unknown-linux-musl", "release", "xhv-imager"), "rb").read()
+    kpath = a.kernel or f"/usr/lib/modules/{os.uname().release}/vmlinuz"
+    kver = os.path.basename(os.path.dirname(kpath))
+    mdir = os.path.dirname(kpath)
+    dep = {}
+    for l in open(os.path.join(mdir, "modules.dep")):
+        m, d = l.split(":", 1)
+        dep[os.path.basename(m).split(".ko")[0].replace("-", "_")] = (m, [os.path.basename(x).split(".ko")[0].replace("-", "_") for x in d.split()])
+    want, todo = set(), [m for m in IMAGER_MODULES if m in dep]
+    while todo:
+        m = todo.pop()
+        if m not in want:
+            want.add(m)
+            todo += dep[m][1]
+    entries = [("dev", 0o40755, None), ("proc", 0o40755, None), ("sys", 0o40755, None), ("tmp", 0o40755, None),
+               ("init", 0o100755, init), ("lib", 0o40755, None), ("lib/modules", 0o40755, None),
+               (f"lib/modules/{kver}", 0o40755, None)]
+    dirs = set()
+    deplines, size = [], 0
+    for m in sorted(want):
+        rel = dep[m][0]
+        parts = rel.split("/")[:-1]
+        for i in range(1, len(parts) + 1):
+            d = "/".join(parts[:i])
+            if d not in dirs:
+                dirs.add(d)
+                entries.append((f"lib/modules/{kver}/{d}", 0o40755, None))
+        data = open(os.path.join(mdir, rel), "rb").read()
+        size += len(data)
+        entries.append((f"lib/modules/{kver}/{rel}", 0o100644, data))
+        deplines.append(f"{rel}: " + " ".join(dep[d][0] for d in dep[m][1]))
+    aliases = [l for l in open(os.path.join(mdir, "modules.alias")) if l.split()[-1].replace("-", "_") in want]
+    entries.append((f"lib/modules/{kver}/modules.dep", 0o100644, ("\n".join(deplines) + "\n").encode()))
+    entries.append((f"lib/modules/{kver}/modules.alias", 0o100644, "".join(aliases).encode()))
+    work = os.path.join(lab, "imager", "uki")
+    os.makedirs(work, exist_ok=True)
+    open(os.path.join(work, "initrd"), "wb").write(cpio_newc(entries))
+    open(os.path.join(work, "cmdline"), "w").write(f"console=tty0 console=ttyS0,115200 xhv.server={a.server} panic=10 quiet\0")
+    open(os.path.join(work, "osrel"), "w").write('NAME="xhv imager"\nID=xhv-imager\n')
+    shutil.copyfile(kpath, os.path.join(work, "linux"))
+    stub = a.stub or "/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
+    d = open(stub, "rb").read()
+    pe = struct.unpack_from("<I", d, 0x3c)[0]
+    nsec, optsz = struct.unpack_from("<HH", d, pe + 6)[0], struct.unpack_from("<H", d, pe + 20)[0]
+    image_base = struct.unpack_from("<Q", d, pe + 24 + 24)[0]
+    end = 0
+    for i in range(nsec):
+        sh = pe + 24 + optsz + 40 * i
+        vs, va = struct.unpack_from("<II", d, sh + 8)
+        end = max(end, va + vs)
+    cmd = ["objcopy"]
+    at = (end + 0xfff) & ~0xfff
+    for sec in ("osrel", "cmdline", "initrd", "linux"):
+        f = os.path.join(work, sec)
+        cmd += [f"--add-section", f".{sec}={f}", "--change-section-vma", f".{sec}={image_base + at:#x}"]
+        at = (at + os.path.getsize(f) + 0xfff) & ~0xfff
+    out = os.path.join(lab, "tftp", "imager.efi")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    subprocess.run(cmd + [stub, out], check=True)
+    print(f"{out}: {os.path.getsize(out)} bytes (kernel {kver}, {len(want)} modules, {size} bytes of them, server {a.server})")
+
+
+def file_hashes(path, chunk):
+    h = hashlib.sha512()
+    ch = bytearray()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+            ch += hashlib.sha512(b).digest()
+    return h.hexdigest(), bytes(ch)
+
+
+def image(lab, a):
+    d = os.path.join(lab, "imager")
+    os.makedirs(d, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    lines = [MANIFEST_IMAGER, f"id {stamp}", f"mode {a.mode}"]
+    if a.mode == "write":
+        try:
+            allow = open(os.path.join(d, "allow.txt")).read().split()[0]
+        except (OSError, IndexError):
+            sys.exit("no allow-listed disk: `netboot.py allow SERIAL` first (the serial the owner picked)")
+        if not a.img:
+            sys.exit("--img DISK.img is required for write")
+        name = os.path.basename(a.img)
+        dst = os.path.join(lab, "images", name)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if not os.path.exists(dst) or not os.path.samefile(a.img, dst):
+            subprocess.run(["cp", "--reflink=auto", a.img, dst], check=True)
+        chunk = a.chunk << 20
+        full, chunks = file_hashes(dst, chunk)
+        open(os.path.join(d, "chunks.bin"), "wb").write(chunks)
+        lines += [f"allow {allow}", f"image {name}", f"size {os.path.getsize(dst)}", f"chunk {chunk}",
+                  f"image_sha512 {full}", f"chunks_sha512 {hashlib.sha512(chunks).hexdigest()}"]
+    man = os.path.join(d, "manifest.txt")
+    open(man, "w").write("\n".join(lines) + "\n")
+    sign(lab, man)
+    tftp = os.path.join(lab, "tftp")
+    if not os.path.exists(os.path.join(tftp, "imager.efi")):
+        sys.exit("build the imager first: netboot.py imager-build --server IP:PORT")
+    flag = os.path.join(lab, "netboot", "imaging-armed")
+    if not os.path.exists(flag):
+        shutil.copyfile(os.path.join(tftp, "BOOTX64.EFI"), os.path.join(tftp, "xboot.efi"))
+    shutil.copyfile(os.path.join(tftp, "imager.efi"), os.path.join(tftp, "BOOTX64.EFI"))
+    os.makedirs(os.path.dirname(flag), exist_ok=True)
+    open(flag, "w").write(stamp + "\n")
+    print(f"armed: the next network boot runs the imager ({a.mode}, manifest {stamp}); imagesrv.py must be running")
+    print("\n".join(lines[1:]))
+
+
 def iface_addr(iface):
     out = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", iface], capture_output=True, text=True).stdout
     for tok in out.split():
@@ -200,6 +357,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--lab")
     ap.add_argument("cmd")
+    ap.add_argument("serial", nargs="?")
+    ap.add_argument("--server")
+    ap.add_argument("--kernel")
+    ap.add_argument("--stub")
+    ap.add_argument("--mode", choices=["inventory", "write"], default="inventory")
+    ap.add_argument("--chunk", type=int, default=4, help="MiB")
     ap.add_argument("--loader")
     ap.add_argument("--esp")
     ap.add_argument("--img")
@@ -219,6 +382,18 @@ def main():
         keygen(lab)
     elif a.cmd == "pubkey":
         print(pubkey_hex(lab))
+    elif a.cmd == "imager-build":
+        if not a.server:
+            sys.exit("--server IP:PORT of imagesrv.py as the test PC reaches it")
+        imager_build(lab, a)
+    elif a.cmd == "allow":
+        if not a.serial:
+            sys.exit("allow SERIAL")
+        os.makedirs(os.path.join(lab, "imager"), exist_ok=True)
+        open(os.path.join(lab, "imager", "allow.txt"), "w").write(f"{a.serial}\n# set {datetime.datetime.now():%Y-%m-%d %H:%M}\n")
+        print(f"allow-listed for writing: {a.serial} (every other disk stays read-only)")
+    elif a.cmd == "image":
+        image(lab, a)
     elif a.cmd == "publish":
         if not a.loader or not (a.esp or a.img):
             sys.exit("publish needs --loader and --esp or --img")
