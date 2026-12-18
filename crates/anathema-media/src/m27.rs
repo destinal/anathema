@@ -335,6 +335,13 @@ fn set_mode(p: &Path, mode: u16) {
 
 /// Writes the whole volume under `out` (as `store` says) and one meta row per entry to `meta`.
 pub fn write_tree(v: &apfs::Volume, out: &Path, meta: &mut dyn Write, keep_going: bool, store: Store) -> Result<TreeReport> {
+    write_tree_skipping(v, out, meta, keep_going, store, &[])
+}
+
+/// [`write_tree`] without the entries under `skip` (root-relative prefixes, matched as plain string prefixes): they
+/// are neither written nor listed, and a skipped file's contents are never read (for a cryptex, its chunks of the
+/// patch are never decoded).
+pub fn write_tree_skipping(v: &apfs::Volume, out: &Path, meta: &mut dyn Write, keep_going: bool, store: Store, skip: &[String]) -> Result<TreeReport> {
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     meta.write_all(META_HEADER.as_bytes())?;
     let mut sink = Sink::new(store, out);
@@ -347,6 +354,9 @@ pub fn write_tree(v: &apfs::Volume, out: &Path, meta: &mut dyn Write, keep_going
     while let Some((dir, id)) = stack.pop() {
         for d in v.list_dir(id)? {
             let rel = format!("{dir}/{}", d.name);
+            if skip.iter().any(|p| rel.trim_start_matches('/').starts_with(p.as_str())) {
+                continue;
+            }
             let dest = out.join(rel.trim_start_matches('/'));
             let i = v.inode(d.id).with_context(|| format!("inode of {rel}"))?;
             let mt = Some(i.mtime);
@@ -720,6 +730,8 @@ pub struct ExtractOpts {
     pub plan: bool,
     /// Installer sources: only paths under these prefixes (relative to the volume root) are written.
     pub filter: Vec<String>,
+    /// (part, prefix): entries of a cryptex part under the prefix are left out (not written, not in its TSV).
+    pub skip: Vec<(String, String)>,
     /// Named tree or content blobs (see [`Store`]).
     pub store: Store,
     /// Installer sources: rebuild each cryptex as a complete APFS image (`<work>/<part>.img`,
@@ -858,7 +870,11 @@ struct PartResult {
     rep: TreeReport,
 }
 
-fn tree_part(c: &apfs::Container, part: &str, out: &Path, keep_going: bool, store: Store) -> Result<(String, Option<String>, TreeReport)> {
+fn tree_part(c: &apfs::Container, part: &str, out: &Path, keep_going: bool, store: Store, skip: &[(String, String)]) -> Result<(String, Option<String>, TreeReport)> {
+    let skip: Vec<String> = skip.iter().filter(|(p, _)| p == part).map(|(_, x)| x.trim_start_matches('/').to_string()).collect();
+    if !skip.is_empty() {
+        eprintln!("{part}: leaving out {skip:?}");
+    }
     let vols = c.volumes()?;
     let index = vols.iter().find(|v| v.role == 1).or(vols.first()).context("container has no volumes")?.index;
     let live = c.open_volume(index)?;
@@ -871,7 +887,7 @@ fn tree_part(c: &apfs::Container, part: &str, out: &Path, keep_going: bool, stor
     eprintln!("{part}: volume {name:?} snapshot {snapshot:?}");
     let t = std::time::Instant::now();
     let mut meta = std::io::BufWriter::new(std::fs::File::create(out.join(format!("{part}.tsv")))?);
-    let rep = write_tree(&vol, &out.join(part), &mut meta, keep_going, store)?;
+    let rep = write_tree_skipping(&vol, &out.join(part), &mut meta, keep_going, store, &skip)?;
     meta.flush()?;
     eprintln!("{part}: done in {:.0}s", t.elapsed().as_secs_f64());
     Ok((name, snapshot, rep))
@@ -1091,7 +1107,7 @@ fn installer(src: &str, out: &Path, work: &Path, opts: &ExtractOpts, parts: &[St
             c
         };
         eprintln!("{part}: image ready in {:.0}s", t.elapsed().as_secs_f64());
-        let (volume, snapshot, rep) = tree_part(&c, part, out, opts.keep_going, opts.store)?;
+        let (volume, snapshot, rep) = tree_part(&c, part, out, opts.keep_going, opts.store, &opts.skip)?;
         if let Some(fd) = &forks {
             eprintln!(
                 "{part}: {:.2} GB of file contents from the patch ({} literal chunks, {:.2} GB decoded)",
@@ -1157,7 +1173,7 @@ pub fn extract(src: &str, out: &Path, opts: &ExtractOpts) -> Result<()> {
         };
         std::fs::create_dir_all(out)?;
         let c = open_container(img)?;
-        let (volume, snapshot, rep) = tree_part(&c, &part, out, opts.keep_going, opts.store)?;
+        let (volume, snapshot, rep) = tree_part(&c, &part, out, opts.keep_going, opts.store, &opts.skip)?;
         results.push(PartResult { part, comp: None, member: None, volume, snapshot, rep });
     } else {
         let z = zip::Zip::open(&*s).context("not an IPSW, an AEA archive or an APFS image")?;
@@ -1194,7 +1210,7 @@ pub fn extract(src: &str, out: &Path, opts: &ExtractOpts) -> Result<()> {
                 file_source(&file)?
             };
             let c = open_container(img)?;
-            let (volume, snapshot, rep) = tree_part(&c, &p.part, out, opts.keep_going, opts.store)?;
+            let (volume, snapshot, rep) = tree_part(&c, &p.part, out, opts.keep_going, opts.store, &opts.skip)?;
             results.push(PartResult { part: p.part.clone(), comp: Some(p.comp), member: Some(p.member.clone()), volume, snapshot, rep });
         }
     }
@@ -1518,4 +1534,51 @@ mod tests {
         assert!(parse_links("+b\n").is_err());
         assert!(parse_links("zz\n").is_err());
     }
+
+    /// The Rosetta cryptex's AOT caches are left out of the extracted part: no file, no TSV row, the rest intact.
+    #[test]
+    fn apfs_part_skips_prefixes() {
+        use crate::apfs_tree_write as w;
+        let dir = tmp("skip");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut t = w::Tree::default();
+        t.inodes.push(w::Ino::new(w::Kind::Dir));
+        let add = |t: &mut w::Tree, parent: usize, name: &str, data: Option<&[u8]>| {
+            let mut n = w::Ino::new(if data.is_some() { w::Kind::File } else { w::Kind::Dir });
+            if let Some(d) = data {
+                n.size = d.len() as u64;
+                n.data = w::Data::Bytes(d.to_vec());
+            }
+            t.inodes.push(n);
+            let k = t.inodes.len() - 1;
+            t.ents.push(w::Ent { parent, name: name.into(), ino: k });
+            k
+        };
+        let sys = add(&mut t, 0, "System", None);
+        let lib = add(&mut t, sys, "Library", None);
+        let dyld = add(&mut t, lib, "dyld", None);
+        add(&mut t, dyld, "aot_shared_cache.0", Some(b"translated"));
+        add(&mut t, dyld, "aot_shared_cache.1", Some(b"more"));
+        add(&mut t, dyld, "dyld_shared_cache_x86_64", Some(b"cache"));
+        let img = dir.join("c.img");
+        let o = w::Opts { size: None, vol_uuid: [1; 16], nx_uuid: [2; 16], volname: "t".into(), case_sensitive: false, role: 0, preboot: None, gpt: false, time: Some(0) };
+        w::write(&t, &img, &o).unwrap();
+        let c = apfs::Container::open(Box::new(FileAt::open(&img).unwrap())).unwrap();
+        let v = c.open_volume(0).unwrap();
+        let mut meta = Vec::new();
+        let skip = ["System/Library/dyld/aot_shared_cache".to_string()];
+        let rep = write_tree_skipping(&v, &dir.join("out"), &mut meta, false, Store::Tree, &skip).unwrap();
+        assert_eq!(rep.files, 1);
+        let r = rows(&meta);
+        assert!(r.iter().any(|x| x[0] == "/System/Library/dyld/dyld_shared_cache_x86_64"));
+        assert!(!r.iter().any(|x| x[0].contains("aot_shared_cache")));
+        assert!(!dir.join("out/System/Library/dyld/aot_shared_cache.0").exists());
+        assert_eq!(std::fs::read(dir.join("out/System/Library/dyld/dyld_shared_cache_x86_64")).unwrap(), b"cache");
+        // without a skip list nothing changes
+        let mut meta = Vec::new();
+        let rep = write_tree(&v, &dir.join("all"), &mut meta, false, Store::Tree).unwrap();
+        assert_eq!(rep.files, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

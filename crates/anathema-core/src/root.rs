@@ -23,6 +23,10 @@ const KEEP: &str = include_str!("../../../tools/m27/aot/standin_keep.tsv");
 /// The parts of the installer the build reads: everything below comes from these.
 pub const INPUT_PARTS: [&str; 3] = ["system", "cryptex-app", "cryptex-rosetta"];
 
+/// What the Rosetta cryptex has that no step reads: the AOT caches of Apple's translator (9.45 GB in 26C62, a
+/// third of the extracted inputs). m27-extract leaves them out and assemble() drops them from older inputs.
+pub const ROSETTA_UNUSED: [&str; 1] = ["System/Library/dyld/aot_shared_cache"];
+
 /// Where macOS looks for the App cryptex, which holds Safari: /Applications/Safari.app is a symlink into it.
 const APP_CRYPTEX: &str = "System/Cryptexes/App/";
 /// What every assembled system must have.
@@ -141,7 +145,7 @@ pub(crate) fn layers(inputs: &Path) -> Result<BTreeMap<String, Entry>> {
     read_part(&app, &mut out, |p| (!p.is_empty()).then(|| format!("{APP_CRYPTEX}{p}")))?;
     // x86Support holds the cryptex's stock x86 caches a second time (3.3 GB): the volume runs the patched ones in
     // System/Library/dyld, and importcheck reads these from the inputs, not from the volume
-    read_part(&rosetta, &mut out, |p| (!p.starts_with("System/Library/dyld/aot_shared_cache") && p != "System/x86Support" && !p.starts_with("System/x86Support/")).then(|| p.to_string()))?;
+    read_part(&rosetta, &mut out, |p| (!ROSETTA_UNUSED.iter().any(|u| p.starts_with(u)) && p != "System/x86Support" && !p.starts_with("System/x86Support/")).then(|| p.to_string()))?;
     Ok(out)
 }
 
