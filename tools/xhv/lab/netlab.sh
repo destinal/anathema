@@ -66,7 +66,7 @@ ROUTERD=
 if [ "${NETLAB_MODE:-A}" != B ]; then
 	nsenter -t "$ROUTER" -n dnsmasq --conf-file=/dev/null --port=0 --interface=vr --bind-interfaces -u root \
 		--dhcp-range=10.99.0.100,10.99.0.150,1h --dhcp-leasefile="$OUT/router.leases" --log-dhcp \
-		--log-facility="$OUT/router.log" --keep-in-foreground &
+		--log-facility="$OUT/router.log" --pid-file="$OUT/router.pid" --keep-in-foreground &
 	ROUTERD=$!
 fi
 
@@ -92,7 +92,7 @@ nsenter -t "$BYST" -n python3 "$HERE/dhcpprobe.py" vb > "$OUT/bystander.log" 2>&
 	-chardev "socket,id=ser,path=$OUT/serial.sock,server=on,wait=off,logfile=$OUT/serial.log" -serial chardev:ser \
 	-drive if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd \
 	-drive "if=pflash,format=raw,file=$OUT/vars.fd" \
-	-netdev tap,id=n0,ifname=tap0,script=no,downscript=no \
+	-monitor "unix:$OUT/mon.sock,server=on,wait=off" -netdev tap,id=n0,ifname=tap0,script=no,downscript=no \
 	-device "virtio-net-pci,netdev=n0,mac=$MAC,romfile=,bootindex=0" \
 	-device qemu-xhci,id=xhci \
 	-drive "file=$STICK,format=raw,if=none,id=stick,snapshot=on" -device usb-storage,bus=xhci.0,port=1,drive=stick,bootindex=1 \

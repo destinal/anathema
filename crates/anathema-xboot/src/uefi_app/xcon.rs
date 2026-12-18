@@ -110,6 +110,10 @@ enum Port {
     Com1,
     Screen,
     Usb(UsbPort),
+    /// a 16550 on a PCI/PCIe card (I/O BAR): the lab hypervisor's link; like a USB adapter it stays silent
+    /// until our client wakes the loader on it
+    #[cfg(feature = "hv")]
+    PciUart(u16),
 }
 
 struct UsbPort {
@@ -155,14 +159,60 @@ fn outb(port: u16, v: u8) {
 const COM1: u16 = 0x3f8;
 
 fn com1_set_baud(baud: u32) {
+    uart_set_baud(COM1, baud);
+}
+
+fn uart_set_baud(base: u16, baud: u32) {
     let div = (115_200 / baud.max(1)).clamp(1, 0xffff) as u16;
-    outb(COM1 + 1, 0);
-    outb(COM1 + 3, 0x80);
-    outb(COM1, div as u8);
-    outb(COM1 + 1, (div >> 8) as u8);
-    outb(COM1 + 3, 0x03);
-    outb(COM1 + 2, 0xc7);
-    outb(COM1 + 4, 0x03);
+    outb(base + 1, 0);
+    outb(base + 3, 0x80);
+    outb(base, div as u8);
+    outb(base + 1, (div >> 8) as u8);
+    outb(base + 3, 0x03);
+    outb(base + 2, 0xc7);
+    outb(base + 4, 0x03);
+}
+
+/// The first PCI serial card with a 16550-class interface on an I/O BAR (WCH CH38x: its first port is 0xc0 in).
+#[cfg(feature = "hv")]
+fn pci_uart() -> Option<(u16, String)> {
+    let rd = |bus: u32, dev: u32, func: u32, off: u32| {
+        outl_cf8(0x8000_0000 | bus << 16 | dev << 11 | func << 8 | off);
+        inl_cfc()
+    };
+    for bus in 0..256u32 {
+        for dev in 0..32u32 {
+            for func in 0..8u32 {
+                let id = rd(bus, dev, func, 0);
+                if id & 0xffff == 0xffff || id == 0 {
+                    if func == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let class = rd(bus, dev, func, 8) >> 8;
+                let bar0 = rd(bus, dev, func, 0x10);
+                if class >> 8 == 0x0700 && class & 0xff <= 0x06 && bar0 & 1 != 0 {
+                    let off = if id & 0xffff == 0x1c00 { 0xc0 } else { 0 };
+                    let base = ((bar0 & !3) + off) as u16;
+                    return Some((base, alloc::format!("pci-uart {:02x}:{:02x}.{} at {:#x}", bus, dev, func, base)));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "hv")]
+fn outl_cf8(v: u32) {
+    unsafe { asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") v, options(nomem, nostack)) };
+}
+
+#[cfg(feature = "hv")]
+fn inl_cfc() -> u32 {
+    let v: u32;
+    unsafe { asm!("in eax, dx", out("eax") v, in("dx") 0xcfcu16, options(nomem, nostack)) };
+    v
 }
 
 fn usb_open(h: Handle) -> Option<boot::ScopedProtocol<UsbIo>> {
@@ -206,6 +256,20 @@ impl Chan {
             return;
         }
         match &mut self.port {
+            #[cfg(feature = "hv")]
+            Port::PciUart(base) => {
+                let base = *base;
+                for _ in 0..64 {
+                    let lsr = inb(base + 5);
+                    if lsr == 0xff || lsr & 1 == 0 {
+                        break;
+                    }
+                    let b = inb(base);
+                    if lsr & 0x1c == 0 {
+                        self.rx.push_back(b);
+                    }
+                }
+            }
             Port::Com1 => {
                 for _ in 0..64 {
                     let lsr = inb(COM1 + 5);
@@ -271,6 +335,21 @@ impl Chan {
             return;
         }
         match &mut self.port {
+            #[cfg(feature = "hv")]
+            Port::PciUart(base) => {
+                let base = *base;
+                for &b in data {
+                    let mut tries = 0u32;
+                    while inb(base + 5) & 0x20 == 0 {
+                        tries += 1;
+                        if tries > 200_000 {
+                            self.dead = true;
+                            return;
+                        }
+                    }
+                    outb(base, b);
+                }
+            }
             Port::Com1 => {
                 for &b in data {
                     let mut tries = 0u32;
@@ -325,6 +404,11 @@ impl Chan {
         match &self.port {
             Port::Com1 => {
                 com1_set_baud(baud);
+                true
+            }
+            #[cfg(feature = "hv")]
+            Port::PciUart(base) => {
+                uart_set_baud(*base, baud);
                 true
             }
             Port::Screen => true,
@@ -388,6 +472,8 @@ fn gets_log(ch: &Chan) -> bool {
             Port::Screen => false,
             Port::Com1 => COM1_LOG.load(SeqCst),
             Port::Usb(_) => true,
+            #[cfg(feature = "hv")]
+            Port::PciUart(_) => true,
         }
 }
 
@@ -546,6 +632,13 @@ pub fn init_cfg(fs: &mut FileSystem, cfg: Config, from_file: bool, prev_log: &[u
         }
         fw_com1_term = firmware_com1_terminal();
         chans.push(Chan::new(0, String::from("com1"), Port::Com1, cfg.baud));
+    }
+    // the lab hypervisor's link card, if there is one: m1n1 iodev 16
+    #[cfg(feature = "hv")]
+    if let Some((base, name)) = pci_uart() {
+        uart_set_baud(base, cfg.baud);
+        notes.push(alloc::format!("xconsole: {}", name));
+        chans.push(Chan::new(16, String::from("pci-uart"), Port::PciUart(base), cfg.baud));
     }
     let mut xb = XbState::new(cfg.describe());
     xb.prev_log = prev_log.to_vec();
