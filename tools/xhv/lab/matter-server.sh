@@ -12,6 +12,6 @@ IF=()
 [ -n "${MATTER_IF:-}" ] && IF=(--primary-interface "$MATTER_IF")
 exec bwrap --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 --symlink usr/bin /bin \
 	--symlink usr/bin /sbin --ro-bind /etc /etc --proc /proc --dev /dev --ro-bind /sys /sys --ro-bind /run /run \
-	--bind "$HOME" "$HOME" --bind "$D/data" /data --bind "$D/chiptmp" /tmp --share-net --die-with-parent \
+	--bind "$HOME" "$HOME" --bind "$D/data" /data --bind "$D/chiptmp" /tmp --share-net \
 	"$D/venv/bin/matter-server" --storage-path "$D/storage" --listen-address 127.0.0.1 --port 5580 \
 	--log-file "$D/server.log" "${BT[@]}" "${IF[@]}"

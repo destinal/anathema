@@ -21,6 +21,8 @@ pub mod tco;
 pub mod update;
 pub mod usbmap;
 pub mod xhci;
+#[cfg(feature = "hv")]
+pub mod xhv;
 
 /// A one-shot switch file (`\anathema\xpoweroff`): true only if it was there and is really gone after the delete,
 /// so a file the loader cannot delete (read-only or broken FAT) never makes it act on every start. `exists` gives None

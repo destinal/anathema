@@ -1638,6 +1638,8 @@ mod uefi_app {
     mod stage0;
     #[cfg(feature = "netboot")]
     mod netfetch;
+    #[cfg(feature = "hv")]
+    mod hv;
 
     /// The boot volume as the loader reads it: the stick's ESP, with the files a lab network boot fetched and checked
     /// (netboot.rs) in front of it. Reads and existence checks look at the network files first; everything else
@@ -2960,6 +2962,28 @@ mod uefi_app {
             }
             xcon::finish();
         }
+        // \anathema\xhv: run the kernel under the lab hypervisor (hv.rs); everything it needs is set aside now
+        #[cfg(feature = "hv")]
+        let hv_prep = if fs.try_exists(cstr16!("\\anathema\\xhv")).unwrap_or(false) {
+            match hv::prepare() {
+                Ok(p) => {
+                    let d = hv::describe(&p);
+                    println!("{}", d);
+                    com1(&d);
+                    com1("\n");
+                    Some(p)
+                }
+                Err(e) => {
+                    println!("xhv: not started: {}", e);
+                    com1("xhv: not started: ");
+                    com1(e);
+                    com1("\n");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         com1("anathema-xboot: exiting boot services\n");
 
         // nothing may allocate after exit_boot_services
@@ -3205,6 +3229,13 @@ mod uefi_app {
         }
         com1("anathema-xboot: kernel copied, jumping\n");
         unsafe { paint_band(4, 0x00ff_00ff); }
+        #[cfg(feature = "hv")]
+        if let Some(p) = hv_prep.as_ref() {
+            let mm = unsafe { core::slice::from_raw_parts_mut(mmap_pa as *mut u8, copy_len) };
+            let why = unsafe { hv::launch(p, mm, meta.desc_size, kern.entry_pa as u32, boot_args_pa as u32, gdtr_pa) };
+            com1(why);
+            com1("; booting without the hypervisor\n");
+        }
         unsafe { handoff(pml4_pa, gdtr_pa, kern.entry_pa as u32, boot_args_pa as u32) }
     }
 }

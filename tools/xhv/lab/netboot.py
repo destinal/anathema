@@ -10,8 +10,14 @@ the lab key. The macOS system volume stays on the stick. Lab only; nothing here 
                                          fill LAB/tftp: BOOTX64.EFI, xhv/anathema/..., the signed manifest
     netboot.py conf --mac MAC --iface IF [--addr IP]
                                          write LAB/netboot/dnsmasq.conf (proxy DHCP + TFTP for that MAC only)
-    netboot.py serve --mac MAC --iface IF   conf, then run dnsmasq in the foreground (needs root for ports 67/69/4011:
-                                         it is started with sudo and drops to your user right after binding)
+    netboot.py serve --mac MAC --iface IF [--http-port 8090]
+                                         conf, then run dnsmasq in the foreground (needs root for ports 67/69/4011:
+                                         it is started with sudo and drops to your user right after binding). While it
+                                         runs, an nftables table `xhvlab` lets only the test PC's MAC reach UDP
+                                         67/69/4011 and the lab HTTP port on IF; it is deleted when serve stops.
+    netboot.py serve --mac MAC --iface IF --private 10.77.0.0/24
+                                         option B: IF is a USB Ethernet adapter cabled straight to the test PC; dnsmasq
+                                         is a full DHCP server for that link only (test PC at .10, no router, no DNS)
     netboot.py learn --iface IF          log PXE requests without answering anyone, to find the test PC's MAC
 
 dnsmasq runs in proxy mode: it never hands out an address (the LAN's router keeps doing that), answers only the
@@ -114,7 +120,11 @@ def conf(lab, a, learn=False):
     os.makedirs(d, exist_ok=True)
     tftp = os.path.join(lab, "tftp")
     user = a.user or os.environ.get("SUDO_USER") or os.environ.get("USER")
-    rng = f"{a.addr},proxy" if a.addr else f"{iface_addr(a.iface)},proxy"
+    if a.private:
+        net = a.private.split("/")[0].rsplit(".", 1)[0]
+        rng = f"{net}.100,{net}.150,255.255.255.0,12h"
+    else:
+        rng = f"{a.addr},proxy" if a.addr else f"{iface_addr(a.iface)},proxy"
     c = [
         "# written by netboot.py: proxy DHCP + TFTP for ONE machine; never a DHCP server for the LAN",
         "port=0",
@@ -131,8 +141,17 @@ def conf(lab, a, learn=False):
         c += ["# learn: answer nobody, only log who asks", "dhcp-ignore=tag:!nobody-here"]
     else:
         mac = a.mac.lower()
+        if a.private:
+            net = a.private.split("/")[0].rsplit(".", 1)[0]
+            c += [
+                "# option B: full DHCP on a cable to the test PC only; no gateway, no DNS server handed out",
+                f"dhcp-host={mac},{net}.10,set:lab",
+                "dhcp-option=option:router",
+                "dhcp-option=option:dns-server",
+                "dhcp-boot=tag:lab,BOOTX64.EFI",
+            ]
         c += [
-            f"dhcp-host={mac},set:lab",
+            f"dhcp-host={mac},set:lab" if not a.private else "# (host entry above)",
             "dhcp-ignore=tag:!lab",
             'pxe-service=tag:lab,X86-64_EFI,"Anathema lab",BOOTX64.EFI',
             "enable-tftp",
@@ -142,6 +161,31 @@ def conf(lab, a, learn=False):
     p = os.path.join(d, "dnsmasq.conf")
     open(p, "w").write("\n".join(c) + "\n")
     return p
+
+
+FW_TABLE = "xhvlab"
+
+
+def firewall(sudo, iface, mac, http_port, on):
+    """Only the test PC's MAC may reach the lab's DHCP-proxy, TFTP and HTTP ports on IFACE, while serve runs. Our own
+    table, so nothing else in this PC's rules changes; deleted on stop. (TFTP data comes back to ports the server
+    picks at random; those are not touched.)"""
+    if not on:
+        subprocess.run(sudo + ["nft", "delete", "table", "inet", FW_TABLE], check=False)
+        print(f"firewall: table inet {FW_TABLE} removed", flush=True)
+        return
+    rules = f"""
+table inet {FW_TABLE} {{
+    chain input {{
+        type filter hook input priority filter - 1; policy accept;
+        iifname "{iface}" udp dport {{ 67, 69, 4011 }} ether saddr != {mac.lower()} drop
+        iifname "{iface}" tcp dport {http_port} ether saddr != {mac.lower()} drop
+    }}
+}}
+"""
+    subprocess.run(sudo + ["nft", "delete", "table", "inet", FW_TABLE], check=False, stderr=subprocess.DEVNULL)
+    subprocess.run(sudo + ["nft", "-f", "-"], input=rules.encode(), check=True)
+    print(f"firewall: table inet {FW_TABLE}: on {iface} only {mac} reaches udp 67/69/4011 and tcp {http_port}", flush=True)
 
 
 def iface_addr(iface):
@@ -165,6 +209,9 @@ def main():
     ap.add_argument("--addr", help="this PC's address on the test PC's LAN (default: the interface's)")
     ap.add_argument("--user", help="user dnsmasq drops to (default: you)")
     ap.add_argument("--no-blocksize", action="store_true")
+    ap.add_argument("--private", help="option B: a private /24 on a dedicated adapter, e.g. 10.77.0.0/24")
+    ap.add_argument("--http-port", type=int, default=8090)
+    ap.add_argument("--no-firewall", action="store_true", help="test rigs (namespaces) only")
     ap.add_argument("--sudo", default="sudo", help="'' when already root (e.g. in a test namespace)")
     a = ap.parse_args()
     lab = lab_dir(a)
@@ -184,9 +231,19 @@ def main():
         p = conf(lab, a, learn=a.cmd == "learn")
         print(f"wrote {p}")
         if a.cmd != "conf":
-            cmd = ([a.sudo] if a.sudo else []) + ["dnsmasq", f"--conf-file={p}", "--keep-in-foreground"]
+            sudo = [a.sudo] if a.sudo else []
+            fw = a.cmd == "serve" and not a.no_firewall
+            if fw:
+                firewall(sudo, a.iface, a.mac, a.http_port, True)
+            cmd = sudo + ["dnsmasq", f"--conf-file={p}", "--keep-in-foreground"]
             print("$ " + " ".join(cmd), flush=True)
-            os.execvp(cmd[0], cmd)
+            try:
+                subprocess.run(cmd)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                if fw:
+                    firewall(sudo, a.iface, a.mac, a.http_port, False)
     else:
         sys.exit(f"unknown command {a.cmd}")
 

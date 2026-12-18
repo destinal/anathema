@@ -7,6 +7,8 @@
 #   - a bystander namespace that asks for an address too (it must get one from the router, never from us),
 #   - the test VM (OVMF, virtio-net with the firmware's own PXE stack, the stick as a USB disk, headless).
 # Usage: netlab.sh STICK.img [MAC]    (logs under LAB/netlab)
+#        NETLAB_MODE=B netlab.sh ...    option B: no router; our dnsmasq is the only DHCP server (a private /24 on a
+#                                       dedicated cable), the VM gets 10.99.0.10
 #        netlab.sh stop                 ends it all (the rig's own pids only)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -59,13 +61,17 @@ for pair in "vr:$ROUTER" "vb:$BYST"; do
 	ip link set "$n" netns "$pid"
 done
 nsenter -t "$ROUTER" -n sh -c "ip link set lo up; ip link set vr up; ip addr add 10.99.0.1/24 dev vr"
-nsenter -t "$ROUTER" -n dnsmasq --conf-file=/dev/null --port=0 --interface=vr --bind-interfaces -u root \
+[ "${NETLAB_MODE:-A}" = B ] || nsenter -t "$ROUTER" -n dnsmasq --conf-file=/dev/null --port=0 --interface=vr --bind-interfaces -u root \
 	--dhcp-range=10.99.0.100,10.99.0.150,1h --dhcp-leasefile="$OUT/router.leases" --log-dhcp \
 	--log-facility="$OUT/router.log" --pid-file="$OUT/router.pid"
 
-python3 "$HERE/netboot.py" conf --mac "$MAC" --iface br0 --addr 10.99.0.2 --user root >/dev/null
+if [ "${NETLAB_MODE:-A}" = B ]; then
+	python3 "$HERE/netboot.py" conf --mac "$MAC" --iface br0 --addr 10.99.0.2 --user root --private 10.99.0.0/24 >/dev/null
+else
+	python3 "$HERE/netboot.py" conf --mac "$MAC" --iface br0 --addr 10.99.0.2 --user root >/dev/null
+fi
 dnsmasq --conf-file="$LAB/netboot/dnsmasq.conf" --pid-file="$OUT/lab.pid"
-echo "netlab: router 10.99.0.1, lab server 10.99.0.2 (proxy for $MAC only)"
+echo "netlab: mode ${NETLAB_MODE:-A}: lab server 10.99.0.2, $MAC only"
 
 # the bystander: a normal DHCP client on the same LAN (busybox-free: dnsmasq's dhcp_release is not a client, so
 # use the VM's firmware-free path: a raw discover with python is enough to prove we stay silent)

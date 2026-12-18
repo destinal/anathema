@@ -18,7 +18,9 @@ miniz_oxide = { version = "0.9", default-features = false, features = ["with-all
 [features]
 # the remote console on COM1 and USB serial adapters (m1n1 1.9.9 proxy protocol), docs/xconsole.md
 console = ["dep:miniz_oxide"]
-debug = ["console", "netboot"]
+debug = ["console", "netboot", "hv"]
+# the thin VT-x hypervisor (src/xhv.rs, src/uefi_app/hv.rs): xnu runs as a guest; \anathema\xhv turns it on
+hv = ["console"]
 # the stable first stage on a lab stick: the console waits a few seconds for an uploaded loader, else chains the
 # loader on the stick (see src/uefi_app/stage0.rs)
 stage0 = ["console"]
