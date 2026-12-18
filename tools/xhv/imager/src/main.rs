@@ -15,6 +15,7 @@
 
 mod net;
 mod sys;
+mod trace;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -44,6 +45,9 @@ struct Manifest {
     image_sha512: Option<[u8; 64]>,
     chunks_sha512: Option<[u8; 64]>,
     id: String,
+    /// trace mode: files to fetch (sha512, size, url path, destination), then steps in order
+    fetch: Vec<([u8; 64], u64, String, String)>,
+    steps: Vec<String>,
 }
 
 fn unhex(s: &str, out: &mut [u8]) -> bool {
@@ -78,6 +82,15 @@ fn parse_manifest(t: &str) -> Result<Manifest, String> {
             "size" => m.size = v.parse().map_err(|_| "bad size")?,
             "chunk" => m.chunk = v.parse().map_err(|_| "bad chunk")?,
             "id" => m.id = v.into(),
+            "fetch" => {
+                let f: Vec<&str> = v.split_whitespace().collect();
+                let mut h = [0u8; 64];
+                if f.len() != 4 || !unhex(f[0], &mut h) || !f[3].starts_with('/') || f[3].contains("..") {
+                    return Err(format!("manifest: bad fetch line {v:?}"));
+                }
+                m.fetch.push((h, f[1].parse().map_err(|_| "bad fetch size")?, f[2].into(), f[3].into()));
+            }
+            "step" => m.steps.push(v.into()),
             "image_sha512" | "chunks_sha512" => {
                 let mut h = [0u8; 64];
                 if !unhex(v, &mut h) {
@@ -88,7 +101,7 @@ fn parse_manifest(t: &str) -> Result<Manifest, String> {
             _ => return Err(format!("manifest: unknown key {k}")),
         }
     }
-    if m.mode != "inventory" && m.mode != "write" {
+    if m.mode != "inventory" && m.mode != "write" && m.mode != "trace" {
         return Err(format!("manifest: mode {:?}", m.mode));
     }
     if m.mode == "write"
@@ -406,6 +419,10 @@ fn run() -> Result<(), String> {
     ed25519_compact::PublicKey::new(pk).verify(&man, &sig).map_err(|_| "manifest signature does not match the lab key")?;
     let m = parse_manifest(&String::from_utf8_lossy(&man))?;
     say!("imager: manifest {} signed by the lab key, mode {}", m.id, m.mode);
+    if m.mode == "trace" {
+        // the trace image never looks at a disk: everything stays in RAM and goes to the lab server
+        return trace::run(&srv, &m);
+    }
     let (inv, ds) = inventory();
     say!("{}", inv);
     let mut report = format!("xhv-imager report\nid {}\nmode {}\naddress {} on {}\n{}", m.id, m.mode, ip.0, ip.1, inv);

@@ -20,7 +20,7 @@ const SYS_FINIT_MODULE: c_long = 313;
 const MODULE_INIT_COMPRESSED_FILE: c_int = 4;
 const RB_POWER_OFF: c_int = 0x4321_fedcu32 as c_int;
 
-fn mnt(src: &str, target: &str, fstype: &str) {
+pub(crate) fn mnt(src: &str, target: &str, fstype: &str) {
     let _ = fs::create_dir_all(target);
     let (s, t, f) = (CString::new(src).unwrap(), CString::new(target).unwrap(), CString::new(fstype).unwrap());
     unsafe { mount(s.as_ptr(), t.as_ptr(), f.as_ptr(), 0, std::ptr::null()) };

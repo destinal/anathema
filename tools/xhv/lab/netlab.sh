@@ -79,7 +79,7 @@ dnsmasq --conf-file="$LAB/netboot/dnsmasq.conf" --keep-in-foreground &
 LABD=$!
 echo "netlab: mode ${NETLAB_MODE:-A}: lab server 10.99.0.2, $MAC only"
 # the imager's HTTP side, as on the real LAN (netboot.py image arms it)
-python3 "$HERE/imagesrv.py" --lab "$LAB" --bind 10.99.0.2 --port 8090 > "$OUT/imagesrv.log" 2>&1 &
+python3 "$HERE/imagesrv.py" --lab "$LAB" --traces "${XHV_TRACES:-$LAB/traces}" --bind 10.99.0.2 --port 8090 > "$OUT/imagesrv.log" 2>&1 &
 IMGSRV=$!
 
 # the bystander: a normal DHCP client on the same LAN (busybox-free: dnsmasq's dhcp_release is not a client, so

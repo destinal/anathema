@@ -28,12 +28,20 @@ the lab key. The macOS system volume stays on the stick. Lab only; nothing here 
     netboot.py image --mode write --img DISK.img   arm a one-shot boot that writes DISK.img to the allowed disk
     (run imagesrv.py alongside serve; the imager's first manifest fetch puts BOOTX64.EFI back to xboot)
 
+  Register traces (lab only): the same netbooted image in "trace" mode, nothing written to any disk
+    netboot.py trace --nvidia KO_DIR --firmware FW_DIR [--lspci 10de:] [--idle 10]
+                                         mmiotrace of NVIDIA's open modules: load nvidia, nvidia-modeset,
+                                         nvidia-drm (modeset=1 fbdev=1: lights the display), idle, unload;
+                                         trace, lspci -vvvxxxx before/after and dmesg go to imagesrv's traces dir
+    netboot.py trace --modules snd_hda_intel --lspci 8086:2668   the same pipeline with any host module (QEMU test)
+
 dnsmasq runs in proxy mode: it never hands out an address (the LAN's router keeps doing that), answers only the
 test PC's MAC (`dhcp-ignore=tag:!lab`), serves no DNS (port=0) and changes nothing in this PC's network setup.
 """
 
 import argparse
 import datetime
+import re
 import hashlib
 import struct
 import os
@@ -345,6 +353,123 @@ def image(lab, a):
     print("\n".join(lines[1:]))
 
 
+def files_entry(lab, src, dest, lines):
+    """Stages `src` for imagesrv (/imager/files/NAME) and adds the manifest line that fetches it to `dest`."""
+    d = os.path.join(lab, "imager", "files")
+    os.makedirs(d, exist_ok=True)
+    name = re.sub(r"[^A-Za-z0-9._+-]", "_", dest.strip("/"))
+    data = open(src, "rb").read()
+    open(os.path.join(d, name), "wb").write(data)
+    lines.append(f"fetch {hashlib.sha512(data).hexdigest()} {len(data)} /imager/files/{name} {dest}")
+
+
+def host_module_order(names, exclude):
+    """Host modules (paths relative to the modules dir) for `names` with their dependencies, dependencies first."""
+    kdir = f"/usr/lib/modules/{os.uname().release}"
+    dep = {}
+    for l in open(os.path.join(kdir, "modules.dep")):
+        m, d = l.split(":", 1)
+        dep[os.path.basename(m).split(".ko")[0].replace("-", "_")] = (m, [os.path.basename(x).split(".ko")[0].replace("-", "_") for x in d.split()])
+    builtin = {os.path.basename(l.strip()).split(".ko")[0].replace("-", "_") for l in open(os.path.join(kdir, "modules.builtin"))}
+    order, seen = [], set()
+
+    def visit(n):
+        n = n.replace("-", "_")
+        if n in seen or n in builtin or n in exclude or n not in dep:
+            return
+        seen.add(n)
+        for x in reversed(dep[n][1]):
+            visit(x)
+        order.append((n, os.path.join(kdir, dep[n][0])))
+
+    for n in names:
+        visit(n)
+    return order
+
+
+def boot_set():
+    kdir = f"/usr/lib/modules/{os.uname().release}"
+    dep = {}
+    for l in open(os.path.join(kdir, "modules.dep")):
+        m, d = l.split(":", 1)
+        dep[os.path.basename(m).split(".ko")[0].replace("-", "_")] = [os.path.basename(x).split(".ko")[0].replace("-", "_") for x in d.split()]
+    want, todo = set(), [m for m in IMAGER_MODULES if m in dep]
+    while todo:
+        m = todo.pop()
+        if m not in want:
+            want.add(m)
+            todo += dep[m]
+    return want
+
+
+def trace(lab, a):
+    d = os.path.join(lab, "imager")
+    shutil.rmtree(os.path.join(d, "files"), ignore_errors=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    lines = [MANIFEST_IMAGER, f"id trace-{stamp}", "mode trace"]
+    # lspci and what it links, from this PC
+    lspci = shutil.which("lspci")
+    files_entry(lab, lspci, "/usr/bin/lspci", lines)
+    for l in subprocess.run(["ldd", lspci], capture_output=True, text=True).stdout.splitlines():
+        m = re.search(r"(/\S+)", l)
+        if not m or "vdso" in l:
+            continue
+        path = os.path.realpath(m.group(1))
+        dest = "/lib64/ld-linux-x86-64.so.2" if "ld-linux" in l else "/usr/lib/" + os.path.basename(m.group(1))
+        files_entry(lab, path, dest, lines)
+    for ids in ("/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids"):
+        if os.path.exists(ids):
+            files_entry(lab, ids, "/usr/share/hwdata/pci.ids", lines)
+            break
+    loads, unloads = [], []
+    host = list(a.modules.split(",")) if a.modules else []
+    if a.nvidia:
+        for dep in ("video", "drm_display_helper", "drm_ttm_helper"):
+            host.append(dep)
+    for name, path in host_module_order(host, boot_set()):
+        dest = f"/trace/{os.path.basename(path)}"
+        files_entry(lab, path, dest, lines)
+        loads.append(f"step load {dest}")
+        if name in (a.modules or "").replace("-", "_").split(","):
+            unloads.insert(0, f"step unload {name}")
+    if a.nvidia:
+        ver = "620.70.06"
+        for fw in sorted(os.listdir(a.firmware)):
+            files_entry(lab, os.path.join(a.firmware, fw), f"/lib/firmware/nvidia/{ver}/{fw}", lines)
+        params = {"nvidia": "", "nvidia-modeset": "", "nvidia-drm": "modeset=1 fbdev=1"}
+        for m in ("nvidia", "nvidia-modeset", "nvidia-drm"):
+            files_entry(lab, os.path.join(a.nvidia, f"{m}.ko"), f"/trace/{m}.ko", lines)
+            loads.append(f"step load /trace/{m}.ko {params[m]}".rstrip())
+        unloads = ["step unload nvidia_drm", "step unload nvidia_modeset", "step unload nvidia"]
+    ven = a.lspci or ("10de:" if a.nvidia else "")
+    sel = ["-d", ven] if ven else []
+    steps = [f"step lspci before -vvvxxxx {' '.join(sel)}".rstrip(), "step tracer on"] + loads
+    steps += [f"step idle {a.idle:g}", f"step lspci loaded -vvvxxxx {' '.join(sel)}".rstrip()] + unloads
+    steps += ["step idle 2", "step tracer off", "step dmesg"]
+    lines += steps
+    man = os.path.join(d, "manifest.txt")
+    open(man, "w").write("\n".join(lines) + "\n")
+    sign(lab, man)
+    if a.dry:
+        print(f"prepared (not armed): {man}")
+    else:
+        arm(lab, f"trace-{stamp}")
+    print("\n".join(l for l in lines if l.startswith("step")))
+
+
+def arm(lab, stamp):
+    tftp = os.path.join(lab, "tftp")
+    if not os.path.exists(os.path.join(tftp, "imager.efi")):
+        sys.exit("build the imager first: netboot.py imager-build --server IP:PORT")
+    flag = os.path.join(lab, "netboot", "imaging-armed")
+    if not os.path.exists(flag):
+        shutil.copyfile(os.path.join(tftp, "BOOTX64.EFI"), os.path.join(tftp, "xboot.efi"))
+    shutil.copyfile(os.path.join(tftp, "imager.efi"), os.path.join(tftp, "BOOTX64.EFI"))
+    os.makedirs(os.path.dirname(flag), exist_ok=True)
+    open(flag, "w").write(stamp + "\n")
+    print(f"armed: the next network boot runs the lab image ({stamp}); imagesrv.py must be running")
+
+
 def iface_addr(iface):
     out = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", iface], capture_output=True, text=True).stdout
     for tok in out.split():
@@ -363,6 +488,12 @@ def main():
     ap.add_argument("--stub")
     ap.add_argument("--mode", choices=["inventory", "write"], default="inventory")
     ap.add_argument("--chunk", type=int, default=4, help="MiB")
+    ap.add_argument("--nvidia", help="directory with the built nvidia.ko, nvidia-modeset.ko, nvidia-drm.ko")
+    ap.add_argument("--firmware", help="directory with gsp_*.bin / ucodes_*.bin of the same driver version")
+    ap.add_argument("--modules", help="host kernel modules to trace instead (comma list)")
+    ap.add_argument("--lspci", help="lspci -d selector, e.g. 10de:")
+    ap.add_argument("--idle", type=float, default=10)
+    ap.add_argument("--dry", action="store_true", help="trace: prepare and sign, do not arm the one-shot")
     ap.add_argument("--loader")
     ap.add_argument("--esp")
     ap.add_argument("--img")
@@ -394,6 +525,10 @@ def main():
         print(f"allow-listed for writing: {a.serial} (every other disk stays read-only)")
     elif a.cmd == "image":
         image(lab, a)
+    elif a.cmd == "trace":
+        if not (a.nvidia or a.modules):
+            sys.exit("trace needs --nvidia KO_DIR --firmware FW_DIR, or --modules LIST")
+        trace(lab, a)
     elif a.cmd == "publish":
         if not a.loader or not (a.esp or a.img):
             sys.exit("publish needs --loader and --esp or --img")

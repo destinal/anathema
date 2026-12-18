@@ -5,6 +5,8 @@
     GET  /imager/manifest.txt, /imager/manifest.sig, /imager/chunks.bin
     GET  /images/<name>            with Range: bytes=a-b (the imager fetches only chunks that differ)
     POST /report?kind=...&id=...   the imager's inventory and write log -> LAB/imager/reports/<time>-<kind>.txt
+    GET  /imager/files/<name>      files a trace run fetches (modules, firmware, lspci), checked by the manifest
+    POST /trace?id=&kind=&part=N[&last=1]   trace data -> TRACES/<id>/<kind>.txt (parts joined when the last arrives)
 
 The first manifest request of an armed imaging boot ends the one-shot: LAB/tftp/BOOTX64.EFI goes back to the normal
 loader (LAB/tftp/xboot.efi), so the next network boot is xboot again whatever happens to the imager.
@@ -40,7 +42,7 @@ def end_one_shot(lab):
         print(f"{datetime.datetime.now():%H:%M:%S} one-shot imaging boot taken: BOOTX64.EFI is xboot again", flush=True)
 
 
-def make_handler(lab):
+def make_handler(lab, traces):
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -66,6 +68,10 @@ def make_handler(lab):
                 if m.group(1) == "manifest.txt":
                     end_one_shot(lab)
                 return self.send_bytes(200, open(p, "rb").read())
+            m = re.fullmatch(r"/imager/files/([A-Za-z0-9._+-]+)", u.path)
+            if m:
+                p = os.path.join(lab, "imager", "files", m.group(1))
+                return self.send_bytes(200, open(p, "rb").read()) if os.path.isfile(p) else self.send_bytes(404, b"")
             m = re.fullmatch(r"/images/([A-Za-z0-9._-]+)", u.path)
             if not m:
                 return self.send_bytes(404, b"")
@@ -94,6 +100,8 @@ def make_handler(lab):
 
         def do_POST(self):
             u = urlparse(self.path)
+            if u.path == "/trace":
+                return self.trace(u)
             if u.path != "/report":
                 return self.send_bytes(404, b"")
             q = parse_qs(u.query)
@@ -109,6 +117,32 @@ def make_handler(lab):
             sys.stdout.flush()
             self.send_bytes(200, b"ok\n")
 
+        def trace(self, u):
+            q = parse_qs(u.query)
+            tid = re.sub(r"[^0-9A-Za-z-]", "", q.get("id", ["noid"])[0])[:40] or "noid"
+            kind = re.sub(r"[^0-9A-Za-z-]", "", q.get("kind", ["data"])[0])[:40] or "data"
+            part = int(q.get("part", ["0"])[0])
+            n = int(self.headers.get("Content-Length", "0"))
+            d = os.path.join(traces, tid)
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, f"{kind}.part{part:05d}"), "wb") as f:
+                left = n
+                while left > 0:
+                    b = self.rfile.read(min(left, 1 << 20))
+                    if not b:
+                        break
+                    f.write(b)
+                    left -= len(b)
+            if q.get("last") == ["1"]:
+                parts = sorted(x for x in os.listdir(d) if x.startswith(kind + ".part"))
+                with open(os.path.join(d, kind + ".txt"), "wb") as out:
+                    for x in parts:
+                        with open(os.path.join(d, x), "rb") as f:
+                            out.write(f.read())
+                        os.unlink(os.path.join(d, x))
+                print(f"{datetime.datetime.now():%H:%M:%S} trace {tid}: {kind}.txt complete ({len(parts)} parts)", flush=True)
+            self.send_bytes(200, b"ok\n")
+
     return H
 
 
@@ -117,9 +151,11 @@ def main():
     ap.add_argument("--lab")
     ap.add_argument("--bind", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8090)
+    ap.add_argument("--traces", help="where trace runs land (default $XHV_TRACES or LAB/traces)")
     a = ap.parse_args()
     lab = lab_dir(a)
-    srv = ThreadingHTTPServer((a.bind, a.port), make_handler(lab))
+    traces = os.path.abspath(os.path.expanduser(a.traces or os.environ.get("XHV_TRACES") or os.path.join(lab, "traces")))
+    srv = ThreadingHTTPServer((a.bind, a.port), make_handler(lab, traces))
     print(f"imagesrv: {lab} on {a.bind}:{a.port}", flush=True)
     srv.serve_forever()
 
