@@ -2,8 +2,10 @@
 
 A macOS 27.3 guest in QEMU can use the host's graphics card: Vulkan through virtio-gpu 3D and Mesa's Venus driver,
 and a Metal device of our own on top of that Vulkan. WindowServer can composite with that Metal device, and its
-frames are shown in place from the guest's own memory. Everything here is opt-in; without the switches below a
-machine boots exactly as before (QEMU's std VGA, virtio-gpu without the switches, and real PCs).
+frames are shown in place from the guest's own memory. The 3D side, the Metal device and the GPU display path are
+opt-in (the switches below). What is not: with AnathemaFB on the stick (`anfb`), a virtio-gpu device (only VMs have
+one) is driven by AnathemaFB's virtio-gpu backend as a display, and AnathemaGA attaches to it; QEMU's std VGA and real
+PCs keep their display drivers, except that AnathemaGA no longer offers display pipes there (see "Seen working").
 
 ## The stack
 
@@ -25,7 +27,8 @@ machine boots exactly as before (QEMU's std VGA, virtio-gpu without the switches
 
 | Part | Where | Switch |
 |---|---|---|
-| virtio-gpu display and 3D user client | `tools/m27/kext/AnathemaFB` (`hw_virtio.cpp`, `virtgpu3d.cpp`) | `anfb=1` (stick: `M27_FB=1` or `M27_VULKAN=venus`) |
+| virtio-gpu display | `tools/m27/kext/AnathemaFB` (`hw_virtio.cpp`) | `anfb` (stick: `M27_FB=1`) |
+| 3D user client (AnathemaVirtGPU) | `tools/m27/kext/AnathemaFB` (`virtgpu3d.cpp`) | `anvgpu3d=1` (stick: `M27_VULKAN=venus`) |
 | Vulkan (Venus, lavapipe, loader, tests) | `tools/m27/virtio3d` | the package in the system disk |
 | Display pipe for IOPresentment, in-place flips | `tools/m27/kext/AnathemaAccel/AnathemaGA.cpp`, AnathemaFB | `anametal=1|2` + `anaiop=1`, virtio-gpu only |
 | Metal device | `tools/m27/metal` | `anametal=1|2`, the bundle in the system disk |
@@ -33,7 +36,8 @@ machine boots exactly as before (QEMU's std VGA, virtio-gpu without the switches
 
 ## Turning it on
 
-**Stick** (`tools/m27/r273/pipeline/70-stick-portable.sh`): `M27_VULKAN=venus` builds AnathemaFB in with `anfb=1`;
+**Stick** (`tools/m27/r273/pipeline/70-stick-portable.sh`): `M27_VULKAN=venus` builds AnathemaFB in with `anfb=1
+anvgpu3d=1` (any other value than `venus` or `all` stops the build);
 `M27_GPU_ACCEL=1` adds `anametal=1 anaiop=1` (`M27_ANAMETAL=2` gives every app the Metal device, not only WindowServer
 and the apps that opt in).
 
@@ -60,17 +64,19 @@ from us (the gate checks for display pipes and for the CoreDisplay preferences).
 
 ## Security notes
 
-- Any local user can open AnathemaVirtGPU, as any user can open a render node on Linux. Each connection is its own
-  context with its own handles, torn down when the task dies; the limits a client cannot pass are in
+- AnathemaVirtGPU is the guest-to-host boundary: command streams sent to it are parsed by the host's renderer. It
+  exists only with `anvgpu3d=1`, and only root, WindowServer's user and the console user may open it. Each connection
+  is its own context with its own handles and caps (host blobs 16 GiB), torn down when the task dies; the limits are in
   `tools/m27/virtio3d/README.md`.
 - Host-visible ranges a task could keep a reference to are held back until the kernel has checked them; zero-copy
-  display relaxes how long (three exact reference counts 100 ms apart), see the same README.
+  display relaxes how long (three exact reference counts 100 ms apart), see the same README. `anvgpustrict=1` never
+  reuses them.
 - The CoreDisplay vendor patch (above) is a change to Apple's signed code.
 - The Metal device is loaded only into processes the gate lets through (`tools/m27/metal/README.md`).
 
 ## Seen working (26C62, QEMU 11.1 with virglrenderer 1.3.0 and Venus, NVIDIA RTX 5060 Ti host, 4 vCPU, 4 GiB)
 
-- `gpu=virtio-3d`, `anfb=1`, the release system disk: desktop on AnathemaFB; Software compositor; `anvgpu-test`
+- `gpu=virtio-3d`, `anfb=1 anvgpu3d=1`, the release system disk: desktop on AnathemaFB; Software compositor; `anvgpu-test`
   PASS; `vulkaninfo` lists "Virtio-GPU Venus (NVIDIA GeForce RTX 5060 Ti)" and llvmpipe; the offscreen render's
   checksum equals the host driver's; SAXPY exact, FMA 21.5 TFLOPS; two vktri cube windows at 50-67 fps.
 - The same with `anametal=2 anaiop=1` and a system disk changed as above (1-4): "Metal compositor activated" in
@@ -87,6 +93,4 @@ from us (the gate checks for display pipes and for the CoreDisplay preferences).
 
 - Real GPUs on real PCs: not covered. Without virtio-gpu the same Vulkan and Metal layers run on lavapipe, but
   AnathemaGA names no Metal device outside virtio-gpu yet.
-- `ANVGPU_SURFACE_BIND` (an older zero-copy route that copies into host memory) is frozen and off in the Metal layer;
-  the in-place flips of the guest's own pages replace it.
 - If the host's graphics process dies, the guest's display stops on its last picture.

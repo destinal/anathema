@@ -14,7 +14,7 @@
 #            x86_64-unknown-uefi rust target),
 #            $WORK/target_uuid if it exists (else a placeholder: the stick is not bootable until --set-uuid)
 #   env    : M27_CPUS=0 leaves cpus=1 out of the boot-args (every processor starts)
-#            M27_FB=1 AnathemaFB, M27_VULKAN=venus|all what Venus needs (AnathemaFB, anfb=1), M27_GPU_ACCEL=1 the GPU
+#            M27_FB=1 AnathemaFB, M27_VULKAN=venus|all what Venus needs (AnathemaFB, anfb=1 anvgpu3d=1), M27_GPU_ACCEL=1 the GPU
 #            display path (anametal, anaiop)
 #   outputs: $WORK/stick/{xkernel,xkc.bin,BOOTX64.EFI,xcp*.bin,xmark.bin,xargs.txt,xpatch-amd,stick.img}
 # Needs: python3 mkfs.vfat mmd mcopy mdir md5sum (+ cargo when no prebuilt loader). DEB=local: DEBDIR is a local path.
@@ -377,20 +377,25 @@ esac
 # plus boot-arg anfb=$M27_ANFB (default 5 here: take over, no scaled modes, no cursor, the first step of
 # tools/m27/drivers/IGPU.md). Without anfb the kext stays out of the way and IONDRV keeps the firmware framebuffer.
 # M27_VULKAN=venus or all (Vulkan through virtio-gpu 3D, tools/m27/virtio3d) needs it: it sets M27_FB=1 and anfb=1
-# unless M27_ANFB says otherwise. lavapipe alone needs nothing on the stick.
-case "${M27_VULKAN:-}" in venus|all) M27_FB=1; M27_ANFB=${M27_ANFB:-1} ;; esac
-FB_ROOTS=; FB_ARGS=
+# unless M27_ANFB says otherwise, and anvgpu3d=1 (AnathemaFB's 3D user client, off without it). lavapipe alone needs
+# nothing on the stick.
+FB_ROOTS=; FB_ARGS=; VGPU_ARGS=
+case "${M27_VULKAN:-}" in
+  "") ;;
+  venus|all) M27_FB=1; M27_ANFB=${M27_ANFB:-1}; VGPU_ARGS=" anvgpu3d=1" ;;
+  *) die "M27_VULKAN must be venus or all, not '$M27_VULKAN'" ;;
+esac
 if [ "${M27_FB:-0}" = 1 ]; then
   [ -n "$KEXT_BUILD" ] || die "M27_FB=1 builds AnathemaFB from source: on Linux that needs M27_KEXT_LINUX=1 (and tools/m27/kext/fetch_kernel_headers.py)"
   log "AnathemaFB ($KEXT_BUILD build)"; kext_build AnathemaFB
-  FB_ROOTS=net.summyt.anathema.fb; FB_ARGS=" anfb=${M27_ANFB:-5}"
+  FB_ROOTS=net.summyt.anathema.fb; FB_ARGS=" anfb=${M27_ANFB:-5}$VGPU_ARGS"
 fi
 # M27_GPU_ACCEL=1 (experimental, off by default; needs a system disk made for it, docs/gpu-acceleration.md): the GPU
 # display path on virtio-gpu 3D. Boot-args anametal=$M27_ANAMETAL (default 1: the Metal device for WindowServer and
 # for apps that opt in; 2: for every app) and anaiop=1 (AnathemaGA's display pipes, so WindowServer composites with
 # Metal through IOPresentment). Off: no accelerator names a Metal device and CoreDisplay keeps IOPresentment off.
 if [ "${M27_GPU_ACCEL:-0}" = 1 ]; then
-  [ "${M27_FB:-0}" = 1 ] || die "M27_GPU_ACCEL=1 needs AnathemaFB (M27_FB=1 or M27_VULKAN=venus)"
+  [ -n "$VGPU_ARGS" ] || die "M27_GPU_ACCEL=1 needs Vulkan through virtio-gpu 3D (M27_VULKAN=venus)"
   FB_ARGS="$FB_ARGS anametal=${M27_ANAMETAL:-1} anaiop=1"
 fi
 
