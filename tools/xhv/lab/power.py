@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Mains power of the test PC through a Matter smart plug (e.g. a Sonoff S61S), for unattended boot loops.
+
+    power.py on|off [--reason TEXT]          switch (every switch is logged with time and reason)
+    power.py cycle [--off-secs 10] [--reason TEXT]
+    power.py state                           relay on/off and, if the plug measures it, power draw
+    power.py power [--watch SECS]            power draw (W), voltage, current, energy
+    power.py commission CODE                 one time: pair the plug (11-digit code or MT:... QR text)
+    power.py commission-ble CODE             same, over Bluetooth from this PC (asks for the Wi-Fi it should join)
+    power.py nodes                           what the controller knows
+    power.py silent [reset|N]                the "boots in a row with nothing on serial" counter
+
+Runs python-matter-server (Apache-2.0, a host tool) from LAB/matter (venv + run-server.sh); starts it if it is not
+up. LAB defaults to the directory above this script's lab state, see --lab. Nothing here talks to the internet
+except the server's own DCL lookups.
+"""
+
+import argparse
+import asyncio
+import datetime
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+WS_PORT = 5580
+SILENT_LIMIT = 3
+
+
+def lab_dir(a):
+    return os.path.abspath(os.path.expanduser(a.lab or os.environ.get("XHV_LAB") or "~/xhv-lab"))
+
+
+def now():
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def log_line(lab, text):
+    os.makedirs(os.path.join(lab, "logs"), exist_ok=True)
+    with open(os.path.join(lab, "logs", "power.log"), "a") as f:
+        f.write(f"{now()} {text}\n")
+
+
+def silent_path(lab):
+    return os.path.join(lab, "state", "silent-boots")
+
+
+def silent_count(lab):
+    try:
+        return int(open(silent_path(lab)).read().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def set_silent(lab, n):
+    os.makedirs(os.path.dirname(silent_path(lab)), exist_ok=True)
+    with open(silent_path(lab), "w") as f:
+        f.write(f"{n}\n")
+
+
+def config(lab):
+    try:
+        return json.load(open(os.path.join(lab, "power.json")))
+    except OSError:
+        return {}
+
+
+def save_config(lab, cfg):
+    with open(os.path.join(lab, "power.json"), "w") as f:
+        json.dump(cfg, f, indent=1)
+
+
+def server_up():
+    try:
+        socket.create_connection(("127.0.0.1", WS_PORT), 0.5).close()
+        return True
+    except OSError:
+        return False
+
+
+def ensure_server(lab, ble=False):
+    if server_up() and not ble:
+        return
+    mdir = os.path.join(lab, "matter")
+    run = os.path.join(os.path.dirname(os.path.abspath(__file__)), "matter-server.sh")
+    if not os.path.exists(os.path.join(mdir, "venv", "bin", "matter-server")):
+        sys.exit(f"no matter server installed in {mdir}: run {os.path.dirname(run)}/matter-setup.sh")
+    if server_up() and ble:
+        # BLE commissioning needs the server started with the Bluetooth adapter
+        pid = int(open(os.path.join(mdir, "server.pid")).read())
+        os.kill(pid, 15)
+        time.sleep(2)
+    env = dict(os.environ, MATTER_DIR=mdir)
+    if ble:
+        env["MATTER_BT"] = env.get("MATTER_BT", "0")
+    with open(os.path.join(mdir, "server.out"), "ab") as out:
+        p = subprocess.Popen([run], stdout=out, stderr=out, env=env, start_new_session=True)
+    with open(os.path.join(mdir, "server.pid"), "w") as f:
+        f.write(f"{p.pid}\n")
+    for _ in range(120):
+        if server_up():
+            return
+        time.sleep(0.5)
+    sys.exit("matter server did not come up (see matter/server.out)")
+
+
+async def with_client(lab, fn):
+    import aiohttp
+    from matter_server.client import MatterClient
+
+    async with aiohttp.ClientSession() as s:
+        client = MatterClient(f"ws://127.0.0.1:{WS_PORT}/ws", s)
+        await client.connect()
+        ready = asyncio.Event()
+        task = asyncio.create_task(client.start_listening(ready))
+        await asyncio.wait_for(ready.wait(), 30)
+        try:
+            return await fn(client)
+        finally:
+            await client.disconnect()
+            task.cancel()
+
+
+def find_endpoint(node, cluster):
+    eps = sorted({int(k.split("/")[0]) for k in node.node_data.attributes if int(k.split("/")[1]) == cluster})
+    return eps[0] if eps else None
+
+
+def node_of(client, cfg):
+    nid = cfg.get("node")
+    if nid is None:
+        nodes = client.get_nodes()
+        if len(nodes) != 1:
+            sys.exit(f"{len(nodes)} nodes known; pick one with: power.py bind NODE")
+        nid = nodes[0].node_id
+    return client.get_node(nid)
+
+
+async def switch(client, cfg, on):
+    from chip.clusters import Objects as C
+
+    node = node_of(client, cfg)
+    ep = cfg.get("endpoint") or find_endpoint(node, 6) or 1
+    await client.send_device_command(node.node_id, ep, C.OnOff.Commands.On() if on else C.OnOff.Commands.Off())
+    v = await client.read_attribute(node.node_id, f"{ep}/6/0")
+    return bool(list(v.values())[0]) if v else None
+
+
+async def measure(client, cfg):
+    node = node_of(client, cfg)
+    out = {}
+    ep_on = cfg.get("endpoint") or find_endpoint(node, 6) or 1
+    v = await client.read_attribute(node.node_id, f"{ep_on}/6/0")
+    out["relay"] = "on" if v and list(v.values())[0] else "off"
+    ep = find_endpoint(node, 0x90)
+    if ep is not None:
+        # ElectricalPowerMeasurement: Voltage (mV), ActiveCurrent (mA), ActivePower (mW)
+        r = await client.read_attribute(node.node_id, [f"{ep}/144/4", f"{ep}/144/5", f"{ep}/144/8"])
+        g = lambda a: r.get(f"{ep}/144/{a}")
+        if g(8) is not None:
+            out["watts"] = g(8) / 1000
+        if g(4) is not None:
+            out["volts"] = g(4) / 1000
+        if g(5) is not None:
+            out["amps"] = g(5) / 1000
+    ep = find_endpoint(node, 0x91)
+    if ep is not None:
+        r = await client.read_attribute(node.node_id, f"{ep}/145/1")
+        e = list(r.values())[0] if r else None
+        if isinstance(e, dict):
+            # EnergyMeasurementStruct: field 0 energy (mWh)
+            mwh = e.get("energy", e.get("0"))
+            if mwh is not None:
+                out["kwh"] = mwh / 1e6
+    if len(out) == 1:
+        out["note"] = "the plug exposes no Matter power measurement cluster"
+    return out
+
+
+def fmt(m):
+    return " ".join(f"{k}={v:.3f}" if isinstance(v, float) else f"{k}={v}" for k, v in m.items())
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--lab", help="lab state directory (default $XHV_LAB)")
+    ap.add_argument("--reason", default="manual")
+    ap.add_argument("--force", action="store_true", help="switch on even after 3 silent boots in a row")
+    ap.add_argument("--off-secs", type=float, default=10.0)
+    ap.add_argument("--watch", type=float, default=0)
+    ap.add_argument("cmd")
+    ap.add_argument("arg", nargs="?")
+    a = ap.parse_args()
+    lab = lab_dir(a)
+    # the Matter client library lives in the lab's venv: run under its python
+    vpy = os.path.join(lab, "matter", "venv", "bin", "python3")
+    if os.path.exists(vpy) and os.path.realpath(sys.prefix) != os.path.realpath(os.path.join(lab, "matter", "venv")):
+        os.execv(vpy, [vpy, os.path.abspath(__file__)] + sys.argv[1:])
+    cfg = config(lab)
+
+    if a.cmd == "silent":
+        if a.arg == "reset":
+            set_silent(lab, 0)
+        elif a.arg is not None:
+            set_silent(lab, int(a.arg))
+        print(silent_count(lab))
+        return
+    if a.cmd in ("on", "cycle") and silent_count(lab) >= SILENT_LIMIT and not a.force:
+        log_line(lab, f"{a.cmd} REFUSED: {silent_count(lab)} boots in a row with nothing on serial ({a.reason})")
+        sys.exit(f"refused: {silent_count(lab)} boots in a row with nothing on serial; tell the coordinator, "
+                 "then use --force or `power.py silent reset` after a human looked")
+
+    ble = a.cmd == "commission-ble"
+    ensure_server(lab, ble)
+
+    if a.cmd == "commission" or ble:
+        if not a.arg:
+            sys.exit("give the pairing code (11 digits or the MT:... text of the QR code)")
+
+        async def go(c):
+            if ble:
+                import getpass
+                ssid = input("Wi-Fi network (SSID) the plug should join: ").strip()
+                pw = getpass.getpass("its password (not stored by this script): ")
+                await c.set_wifi_credentials(ssid, pw)
+            n = await c.commission_with_code(a.arg.strip(), network_only=not ble)
+            return n.node_id
+
+        nid = asyncio.run(with_client(lab, go))
+        cfg["node"] = nid
+        save_config(lab, cfg)
+        log_line(lab, f"commissioned node {nid}")
+        print(f"commissioned: node {nid}")
+        return
+    if a.cmd == "bind":
+        cfg["node"] = int(a.arg)
+        save_config(lab, cfg)
+        return
+    if a.cmd == "nodes":
+        async def go(c):
+            for n in c.get_nodes():
+                eps = sorted({k.split("/")[0] for k in n.node_data.attributes})
+                print(f"node {n.node_id} available={n.available} endpoints={','.join(eps)}")
+        asyncio.run(with_client(lab, go))
+        return
+    if a.cmd in ("on", "off"):
+        st = asyncio.run(with_client(lab, lambda c: switch(c, cfg, a.cmd == "on")))
+        log_line(lab, f"{a.cmd} reason={a.reason!r} relay={'on' if st else 'off'}")
+        print("on" if st else "off")
+        return
+    if a.cmd == "cycle":
+        async def go(c):
+            s1 = await switch(c, cfg, False)
+            log_line(lab, f"cycle: off reason={a.reason!r} relay={'on' if s1 else 'off'}")
+            await asyncio.sleep(a.off_secs)
+            s2 = await switch(c, cfg, True)
+            log_line(lab, f"cycle: on after {a.off_secs:g}s reason={a.reason!r} relay={'on' if s2 else 'off'}")
+            return s2
+        st = asyncio.run(with_client(lab, go))
+        print("on" if st else "off")
+        return
+    if a.cmd in ("state", "power"):
+        async def go(c):
+            end = time.time() + a.watch
+            while True:
+                print(f"{now()} {fmt(await measure(c, cfg))}", flush=True)
+                if time.time() >= end:
+                    return
+                await asyncio.sleep(1)
+        asyncio.run(with_client(lab, go))
+        return
+    sys.exit(f"unknown command {a.cmd}")
+
+
+if __name__ == "__main__":
+    main()

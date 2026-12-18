@@ -12,6 +12,11 @@ path = "src/lib.rs"
 crc32fast = { version = "1", default-features = false }
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 
+[features]
+# the stable first stage on a lab stick: the console waits a few seconds for an uploaded loader, else chains the
+# loader on the stick (see src/uefi_app/stage0.rs)
+stage0 = []
+
 [[bin]]
 name = "anathema-xboot"
 path = "src/main.rs"

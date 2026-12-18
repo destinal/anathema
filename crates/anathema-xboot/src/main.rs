@@ -1619,9 +1619,15 @@ mod uefi_app {
         anathema_xboot::update::check(&mut Volume(root), note)
     }
 
+    #[cfg(feature = "stage0")]
+    mod stage0;
+
+    #[cfg_attr(feature = "stage0", allow(unreachable_code))]
     pub(super) fn run() -> Status {
         let _ = boot::set_watchdog_timer(0, 0x10000, None);
         com1_init();
+        #[cfg(feature = "stage0")]
+        return stage0::run();
         println!("anathema-xboot: native x86_64 macOS kernel loader");
         let mut prev_trail = String::new();
         unsafe {

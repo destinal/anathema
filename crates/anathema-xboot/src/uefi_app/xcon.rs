@@ -524,6 +524,11 @@ pub fn init(fs: &mut FileSystem, prev_log: &[u8], prev_watchdog_fired: bool) -> 
         Ok(t) => (Config::parse(&t), true),
         Err(_) => (Config::default(), false),
     };
+    init_cfg(fs, cfg, from_file, prev_log, prev_watchdog_fired)
+}
+
+/// `init` with the settings already chosen (stage0 reads its own file and waits by default).
+pub fn init_cfg(fs: &mut FileSystem, cfg: Config, from_file: bool, prev_log: &[u8], prev_watchdog_fired: bool) -> bool {
     if cfg.off {
         return false;
     }
@@ -1365,7 +1370,7 @@ fn act(c: &mut Con, fs: &mut FileSystem, ai: usize, a: After) -> Option<Flow> {
 
 /// Loads an EFI image from memory and starts it on the loader's own boot volume, so a new loader build can run
 /// without rewriting the stick. Returns only when the image returns.
-fn start_image(data: &[u8]) -> String {
+pub fn start_image(data: &[u8]) -> String {
     use uefi::proto::loaded_image::LoadedImage;
     let me = boot::image_handle();
     let get = |h: Handle| unsafe {
@@ -1543,6 +1548,17 @@ pub fn finish() {
     if let Some(c) = con() {
         if c.chans.iter().any(|ch| ch.awake) {
             send_log_line(c, "xconsole: boot services end now; the console closes");
+        }
+    }
+    ON.store(false, SeqCst);
+    COM1_LOG.store(false, SeqCst);
+}
+
+/// stage0 hands the machine to the next loader, which brings its own console up: ours goes quiet.
+pub fn handover() {
+    if let Some(c) = con() {
+        if c.chans.iter().any(|ch| ch.awake) {
+            send_log_line(c, "xconsole: handing over to the next loader");
         }
     }
     ON.store(false, SeqCst);
