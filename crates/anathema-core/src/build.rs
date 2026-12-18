@@ -362,7 +362,7 @@ pub fn run(a: &Args) -> Result<()> {
     // system maps (compress::runs_here, compress::mapped_data); --no-compress writes them all plain
     let compress = !a.flag("no-compress");
     // "auto4": sized from the writer's block estimate + HEADROOM; no clock or random values
-    let apfs_params = format!("{}{}", size_arg.as_deref().unwrap_or("auto4"), if compress { " compress-lzvn8 plain-mapped" } else { "" });
+    let apfs_params = format!("{}{}", size_arg.as_deref().unwrap_or("auto4"), if compress { " compress-lzvn8 plain-mapped2" } else { "" });
     steps.run("apfs", "Writing the macOS volume", &apfs_params, || {
         // a stale value must never describe a new image
         let _ = std::fs::remove_file(ctx.out.join("apfs.used"));

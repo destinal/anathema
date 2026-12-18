@@ -68,13 +68,15 @@ pub fn runs_here(head: &[u8]) -> bool {
 }
 
 /// Data files the frameworks map into memory (`mmap`) rather than read: asset catalogs (CoreUI), fonts, ICU and
-/// linguistic data, tokenizer dictionaries, tries, data detector caches. They are left plain for the reason given at
+/// linguistic data, tokenizer dictionaries, tries, data detector caches, and the binary model files of the ML
+/// frameworks (Espresso weights, `.gaze` lists, embeddings). They are left plain for the reason given at
 /// [`runs_here`]. The list is what `lsof` showed mapped (`txt`) and compressed on a 26C62 desktop running the stick
-/// installer; costs about 1.4 GB of container. A mapped file of another kind still risks the same stuck pages.
+/// installer, plus the `.gaze` files the v6.4 gate saw (hub #1323) and the other binary model kinds of the 27.3 tree
+/// (about 0.13 GB more); costs about 1.5 GB of container. A mapped file of another kind still risks the same stuck pages.
 pub fn mapped_data(path: &str) -> bool {
-    const EXT: [&str; 17] = [
+    const EXT: [&str; 23] = [
         "car", "bin", "dat", "dic", "inv", "idx", "index", "trie", "ttf", "ttc", "otf", "mgc", "atlas", "ruleset", "data", "mdplist",
-        "system",
+        "system", "gaze", "weights", "weights_nonane", "nlembedding", "mlmodel", "nnet",
     ];
     let name = path.rsplit('/').next().unwrap_or(path);
     name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && EXT.iter().any(|e| ext.eq_ignore_ascii_case(e)))
@@ -433,7 +435,9 @@ mod tests {
 
     #[test]
     fn mapped_data_files() {
-        for p in ["System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Aqua.car", "usr/share/icu/icudt78l.dat", "System/Library/Fonts/SFNS.ttf", "usr/share/langid/langid.inv", "x/com.apple.datadetectorscore.cache.full.default.system", "a/Assets.CAR"] {
+        for p in ["System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Aqua.car", "usr/share/icu/icudt78l.dat", "System/Library/Fonts/SFNS.ttf", "usr/share/langid/langid.inv", "x/com.apple.datadetectorscore.cache.full.default.system", "a/Assets.CAR",
+            "System/Library/PrivateFrameworks/SensitiveContentAnalysisML.framework/Versions/A/Resources/gaze/misc/persons/persons.gaze",
+            "m/ivs-1.8.0_quantized.espresso.weights_nonane", "m/model.espresso.weights"] {
             assert!(mapped_data(p), "{p}");
         }
         for p in ["System/Library/CoreServices/SystemVersion.plist", "usr/share/man/man1/ls.1", "a/.car", "a/car", "a/bin/ls", "a/x.strings"] {
