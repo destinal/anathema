@@ -19,16 +19,13 @@ SRC=$W/linux-$TAG
 UP=$HERE/upstream
 N=drivers/gpu/drm/nouveau
 
-# What milestone 1 (GM20x device init and display) builds on, plus the display client as a reference:
-#  - nvkm/: the whole core, device, subdevs and engines, except GSP-RM (Turing and later only) and gr (the 3D
-#    milestone brings gr in with the signed-firmware loader)
+# nvkm, nouveau's hardware layer, and what it needs: no DRM side at all (owner decision 2026-12-18: no DRM layer,
+# no GEM/TTM/dma-fence/drm_sched/drm_gpuvm, no nouveau DRM uAPI; the user interface is our own user client).
+#  - nvkm/: core, device, subdevs and engines, except GSP-RM (Turing and later only)
 #  - include/: nvif, nvkm, nvfw and nvhw headers (not nvrm: GSP-RM, Turing and later)
-#  - nvif/: the client side of the object interface
-#  - dispnv50/: nouveau's display programming on top of DRM; reference for our own mode-set client, not built
-#  - the uAPI header NVK is written against
-INCLUDE=("$N/nvkm" "$N/include/nvif" "$N/include/nvkm" "$N/include/nvfw" "$N/include/nvhw" "$N/nvif" "$N/dispnv50"
-         include/uapi/drm/nouveau_drm.h)
-EXCLUDE_RE="^$N/nvkm/subdev/gsp/rm/|^$N/nvkm/engine/gr/|/Kbuild$"
+#  - nvif/: the client side of nvkm's object interface, which the kernel-side display client calls directly
+INCLUDE=("$N/nvkm" "$N/include/nvif" "$N/include/nvkm" "$N/include/nvfw" "$N/include/nvhw" "$N/nvif")
+EXCLUDE_RE="^$N/nvkm/subdev/gsp/rm/|/Kbuild$"
 
 licence() {   # prints MIT-SPDX / MIT-text, or the reason it is not taken
 	local h spdx
@@ -61,7 +58,7 @@ if [ "${1:-}" = --check ]; then check; exit; fi
 if [ ! -d "$SRC" ]; then
 	mkdir -p "$W"
 	git clone -q --depth 1 --filter=blob:none --sparse --branch "$TAG" "$REPO" "$SRC"
-	git -C "$SRC" sparse-checkout set "$N" include/uapi/drm
+	git -C "$SRC" sparse-checkout set "$N"
 fi
 [ "$(git -C "$SRC" rev-parse HEAD)" = "$COMMIT" ] || { echo "$SRC is not $TAG ($COMMIT)" >&2; exit 1; }
 

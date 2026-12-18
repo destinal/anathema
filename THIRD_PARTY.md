@@ -413,8 +413,8 @@ attribution requirement for the x86 code it generates.
 ## Linux nouveau (AnathemaNouveau, NVIDIA GPUs before Turing)
 
 `tools/m27/kext/AnathemaNouveau/upstream/linux/` holds files of Linux's nouveau driver
-(`drivers/gpu/drm/nouveau`: `nvkm/` without `engine/gr/` and `subdev/gsp/rm/`, `nvif/`, `dispnv50/`, and
-`include/{nvif,nvkm,nvfw,nvhw}`) and `include/uapi/drm/nouveau_drm.h`, from Linux v6.18.68
+(`drivers/gpu/drm/nouveau`: nouveau's hardware layer `nvkm/` without `subdev/gsp/rm/`, `nvif/`, and
+`include/{nvif,nvkm,nvfw,nvhw}`; nothing from its DRM side), from Linux v6.18.68
 (https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git, commit a3c82e3f4eda6662daba4bc5b67b4078cc76aa60),
 copied unchanged by `tools/import-nouveau.sh`. Every copied file says MIT in its own header (an SPDX tag or the MIT
 permission text); `upstream/MANIFEST.tsv` lists each file with its licence and SHA-256. Files without a licence notice

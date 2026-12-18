@@ -14,7 +14,8 @@ Sources, and the label used for each:
 - [NVClean]: `tools/m27/kext/NVClean` on summythq/anathema `agent/nvclean` (4033433) and PR #334.
 - [virtio]: the owner's stack, PRs #320-#324 and #329 (AnathemaFB's `hw.h` backends and virtio-gpu, AnathemaVirtGPU,
   AnathemaGA, AnathemaAGDC, tools/m27/metal, docs/gpu-acceleration.md).
-- [nouveau]: Linux v6.18.68 `drivers/gpu/drm/nouveau` and `include/uapi/drm/nouveau_drm.h` (MIT files only).
+- [nouveau]: Linux v6.18.68 `drivers/gpu/drm/nouveau`, nvkm/nvif and their headers only (MIT files only; no DRM side).
+- [Mesa]: Mesa 26.3.2 `src/nouveau/vulkan/nvkmd` (MIT), NVK's kernel-driver boundary.
 - [IOKit]: Apple's open-source IOGraphics/xnu headers and MacKernelSDK.
 
 Labels H/M/L as in the specs: read directly / strong inference / guess. Anything not settled is **[OPEN]**.
@@ -33,10 +34,10 @@ Labels H/M/L as in the specs: read directly / strong inference / guess. Anything
    reset, a panic screen, BAR/_CRS/MCFG checks and a clean C boundary (`mk.h`) between foreign driver code and IOKit.
    **The shared layer is those pieces, made into libraries** (section 9). A nouveau driver then supplies a display
    backend, a GPU core and a user client; the Metal path is unchanged.
-3. **User interface:** a nouveau-shaped uAPI (`nouveau_drm.h` structures carried over IOConnect, plus a small
-   DRM-core subset: GEM handles, mmap, timeline sync objects, export/import) so that stock Mesa NVK needs only a
-   Darwin winsys shim, the same way Venus needed only `vn_renderer_anathema.c`. The sync-object part keeps
-   AnathemaVirtGPU's ABI, so the Metal layer's MTLSharedEvent code works on both (section 5).
+3. **User interface:** our own IOKit user client, defined once for both NVIDIA drivers (AnathemaNouveau on nvkm,
+   NVClean on RM), with nouveau's uAPI semantics (BOs, VM_INIT/VM_BIND with sparse, EXEC, timeline syncs) but no DRM
+   code behind it, plus IOSurface import; one Darwin backend for Mesa NVK's `nvkmd` layer drives both (section 5). Its sync-object part keeps AnathemaVirtGPU's ABI, so AnathemaMetal's
+   MTLSharedEvent code works on every GPU.
 4. **Maxwell limits to state up front** ([nouveau], H): GM20x has no FLR, and nouveau cannot reclock GM20x (the PMU
    needs NVIDIA-signed firmware that was never released), so a GTX 970 runs at its boot clocks. Graphics (gr) needs
    NVIDIA's signed ACR/FECS/GPCCS firmware from linux-firmware. Maxwell has no user-mode doorbell, so every
@@ -203,28 +204,25 @@ revision, and AnathemaMetal must cope if it does not. `VK_EXT_memory_budget` nee
 - **mmu/vmm** (`gm200_mmu`): per-client GPU address spaces, page sizes 4 KiB and 64/128 KiB (big pages), page tables
   in instmem. `nvkm_uvmm` raw mode is what nouveau's VM_BIND drives (`nouveau_uvmm.c` uses `nvif_vmm_raw_*`).
 
-### 4.2 What the user client offers (nouveau uAPI semantics)
-- **GEM objects**: `GEM_NEW` (domain VRAM/GART, kind/tile flags, size, align), `GEM_INFO`, close. VRAM objects come from
-  nvkm's VRAM mm; GART objects are wired system pages (`mk_dma_alloc` / an IOBufferMemoryDescriptor) mapped into the
-  GPU through nvkm memory over a DMA address list.
-- **VM**: `VM_INIT` (kernel-managed range at the bottom, user range above), `VM_BIND` map/unmap/sparse, sync or async
-  with wait/signal sync objects. We implement the VA bookkeeping ourselves (an interval tree per VM; no drm_gpuvm) and
-  call nvkm's raw VMM get/put/map/unmap/sparse.
-- **CPU mapping**: `IOConnectMapMemory64` with the memory type = GEM handle. VRAM is mapped through BAR1 (a BAR1 VMM
-  mapping made on first map; write-combined, with WC requested **when the memory descriptor is created**, not only at
-  map time [NV-CR 02 §4.2, FIELD]); GART memory is mapped cached. BAR1 is 256 MiB, so VRAM mappings are windowed and
-  evicted LRU; NVK sees a 256 MiB host-visible VRAM heap.
-- **IOSurface import**: a new call, `GEM_FROM_IOSURFACE {surface id}`: the kernel looks the surface up
-  (`IOSurfaceRoot::lookupSurface`), checks the caller may use it, prepares `IOSurface::getMemoryDescriptor()` and wraps
-  its pages as a GART object ([GPU-CR 17] §2 "a GPU kext can map any IOSurface from its memory descriptor", H).
-  Imports are cached per (surface ID, trace ID) and per client, released one second after the last use (Apple's
-  collector, [GPU-CR 17] 1.4), and refused for non-linear or compressed surfaces. In Vulkan this is
-  `VK_EXT_metal_objects`' `VkImportMetalIOSurfaceInfoEXT` in NVK's Darwin winsys; AnathemaMetal's current path
-  (`VK_EXT_external_memory_host` on the surface's mapping) becomes a second call, `GEM_FROM_MEMORY {address, size}`,
-  with the same wiring and limits as `ANVGPU_BLOB_FROM_MEMORY`.
-- **Export**: a GEM object can be exported as a 128-bit token and imported by another connection (the "prime" of this
-  ABI; Darwin has no dma-buf fds). IOSurface sharing between processes stays IOSurface's job; tokens are for Vulkan
-  external memory between our own clients.
+### 4.2 Memory in the user client (section 5 has the whole interface)
+- **Memory objects** come from nvkm directly: VRAM from fb's VRAM allocator (`nvkm_ram`/`nvkm_mem` with a kind and
+  page size), system memory as wired pages (`mk_dma_alloc` / an IOBufferMemoryDescriptor) wrapped as nvkm host memory
+  over their DMA addresses. No GEM, no TTM: there is no eviction; VRAM is allocated or refused.
+- **Address spaces**: one nvkm VMM per device context (`nvkm_uvmm` in raw mode: get/put page tables, map, unmap,
+  sparse), with the user part of the range managed by the client (as NVK already does) and the kernel part (channel
+  memory, semaphores) by us. No drm_gpuvm; the kernel keeps only what it must to tear down and to refuse overlaps.
+- **CPU mapping**: `IOConnectMapMemory64` with the memory type = object handle. VRAM through BAR1 (a BAR1 VMM mapping
+  made on first map; write-combined, requested **when the memory descriptor is created** [NV-CR 02 §4.2, FIELD]),
+  system memory cached. BAR1 is 256 MiB on the 970, so mappings are windowed and evicted LRU and the device reports a
+  256 MiB host-visible VRAM heap.
+- **IOSurface import**: `BO_FROM_IOSURFACE {surface id}`: the kernel looks the surface up
+  (`IOSurfaceRoot::lookupSurface`), checks the caller may use it, prepares `IOSurface::getMemoryDescriptor()` and
+  wraps its pages as a system-memory object ([GPU-CR 17] §2, H). Cached per (surface ID, trace ID) and per client,
+  released one second after the last use ([GPU-CR 17] 1.4), refused for non-linear or compressed surfaces.
+  `BO_FROM_USER {address, size}` covers AnathemaMetal's current host-pointer path, with
+  `ANVGPU_BLOB_FROM_MEMORY`'s limits.
+- **Export between clients**: `BO_EXPORT` gives a 128-bit token, `BO_IMPORT` takes it in another connection.
+  This replaces dma-buf fds in NVK's external-memory paths; IOSurface remains the way surfaces cross processes.
 
 ### 4.3 Placement policy (decision, section 7)
 Phase A: IOSurfaces stay in system memory (resource type 0x80, [GPU-CR 13]), the GPU renders over PCIe and the display
@@ -232,58 +230,96 @@ scans them out (or copies them, 2.3). Phase B: a VRAM device cache (type 0xC0) w
 measurements show Phase A is the bottleneck; [NV-CR 03 §4.2] lists the traps (VRAM identity across page-off/on, CPU
 lock waiting for GPU writes, sleep).
 
-## 5. User client: submission, sync, interrupts
+## 5. The user client: one interface for NVClean and AnathemaNouveau
 
-### 5.1 Shape
-`AnathemaNouveauGPU` publishes user-client type 0 (`IOUserClientClass` AnathemaNouveauUC). One connection = one Linux
-DRM file: its own GEM handle table, VMs, channels, sync objects; all destroyed when the connection closes or the task
-dies. Access: root, WindowServer's user and the console user ([virtio] same policy).
+Owner decision (2026-12-18): no Linux DRM layer and no nouveau DRM uAPI ioctls. User space talks to **our own user client**,
+defined once and implemented by both NVIDIA drivers: AnathemaNouveau with nvkm underneath (Maxwell and later
+pre-Turing), NVClean with NVIDIA's RM underneath (Turing and later). One Darwin backend for Mesa's NVK drives both,
+and AnathemaMetal sits on NVK unchanged.
 
-| selector range | what | structures |
+### 5.1 Where NVK's boundary is (Mesa 26.3.2, `src/nouveau/vulkan/nvkmd/nvkmd.h`, MIT)
+NVK already hides its kernel driver behind `nvkmd` ("NVK kernel mode driver" abstraction); upstream ships one backend,
+`nvkmd/nouveau/`, over the nouveau DRM uAPI and `src/nouveau/winsys`. We add `nvkmd/darwin/`: a copy of
+`nvkmd/nouveau` + `winsys` whose kernel calls become our user-client calls (5.2), so NVK above it is untouched. What
+the backend must provide:
+
+| nvkmd object / op | meaning | our user-client call |
 |---|---|---|
-| 0x00-0x1f | nouveau ioctls by their `DRM_NOUVEAU_*` number: GETPARAM, CHANNEL_ALLOC/FREE, VM_INIT, VM_BIND, EXEC, GEM_NEW, GEM_INFO, GEM_CPU_PREP/FINI (0x40-0x44 moved to 0x14-0x18) | `struct drm_nouveau_*` from `nouveau_drm.h`, binary-identical, user pointers interpreted in the caller's task |
-| 10-15, 17, 18 of the sync block | timeline sync objects: create, destroy, signal, query, reset, wait, export, import | AnathemaVirtGPU's `anvgpu_sync_*` ABI, unchanged |
-| 0x40- | DRM-core subset: GEM close, GEM export/import (tokens), GEM_FROM_IOSURFACE, GEM_FROM_MEMORY, version/caps | ours |
+| `nvkmd_pdev`: `dev_info` (`struct nv_device_info`: chipset, device id, engine classes, SM/TPC counts, VRAM and BAR sizes, ...), `kmd_info` (`has_dma_buf`, `has_get_vram_used`, `has_alloc_tiled`, `has_map_fixed`, `has_overmap`, `has_compression`), `bind_align_B`, `sync_types` | the physical device | `DEVICE_INFO`, `CLASS_LIST`, `GETPARAM`; enumeration by IOKit matching instead of `drmDevice` |
+| `pdev.get_vram_used` | VK_EXT_memory_budget | `GETPARAM` VRAM_USED |
+| `pdev.create_dev`, `dev.destroy` | a logical device | `IOServiceOpen` (type 0) = one connection = one device context with its own VA space |
+| `dev.get_gpu_timestamp` | PTIMER | `GETPARAM` PTIMER_TIME |
+| `dev.alloc_mem(size, align, flags LOCAL/GART/VRAM/CAN_MAP/SHARED/COHERENT)` | memory | `BO_NEW` |
+| `dev.alloc_tiled_mem(..., pte_kind, tile_mode)` | block-linear/compressible memory | `BO_NEW` with kind and tile mode |
+| `dev.import_dma_buf(fd)` / `mem.export_dma_buf` | external memory | `BO_IMPORT` / `BO_EXPORT` (128-bit tokens), plus `BO_FROM_IOSURFACE` and `BO_FROM_USER` for VK_EXT_metal_objects / VK_EXT_external_memory_host |
+| `mem.map(flags, fixed_addr)`, `unmap`, `overmap` | CPU mapping | `IOConnectMapMemory64(type = handle)`; fixed address and overmap with `kIOMapFixedAddress` / `kIOMapOverwrite` (`has_map_fixed`, `has_overmap`) |
+| `mem.sync_to_gpu` / `sync_from_gpu` | non-coherent flushes | user-space cache maintenance; no kernel call on x86 |
+| `dev.alloc_va(flags SPARSE/REPLAY/ALLOC_FIXED/GART, pte_kind, size, align, fixed_addr)`, `va.free` | a VA range | user-space allocator over the client range, as `nvkmd_nouveau` does; sparse ranges are a `VM_BIND` MAP with the SPARSE flag |
+| `va.bind_mem`, `va.unbind` (immediate) | page tables | `VM_BIND` without RUN_ASYNC |
+| `dev.create_ctx(engines COPY/3D/M2MF/COMPUTE/BIND/VDEC)` | a queue | `CHANNEL_ALLOC` with the requested engine classes; binds go to the VM's bind queue |
+| `ctx.wait`, `ctx.exec(addr, size, no_prefetch)`, `ctx.bind`, `ctx.signal`, `ctx.flush`, `ctx.sync` | queue operations, batched until flush | one `EXEC` (or async `VM_BIND`) per flush with its waits and signals; `ctx.sync` = wait on the last signalled point |
+| `vk_sync` types | binary and timeline semaphores, fences | the timeline sync block (5.3), exposed to NVK as one `vk_sync_type` (timeline, with binary emulated as a timeline, as Mesa's `vk_sync_timeline` does) |
 
-The sync block lives in its own selector page (e.g. 0x100 + n) in both user clients so one header serves AnathemaMetal's
-`sync.mm` for virtio and NVIDIA.
+Also outside nvkmd, NVK's physical-device code reads the DRM node and `drmDevice` (PCI ids, render node) and its
+WSI uses dma-buf; on Darwin enumeration comes from IOKit and WSI is AnathemaMetal's (IOSurfaces), so those paths are
+compiled out. The Venus patches in `tools/m27/virtio3d/mesa` are the model for the size of that change.
 
-### 5.2 Channels and EXEC (Maxwell)
-- `CHANNEL_ALLOC` creates a GPFIFO channel (class `MAXWELL_CHANNEL_GPFIFO_A`, what `fifo/gm200.c` offers) in the client's VM with its runlist,
-  the 3D/compute/copy classes bound by NVK itself through the push buffer. Channel memory (GPFIFO ring, USERD) is
-  kernel-owned.
-- `EXEC`: wait the in-syncs (CPU-side, or as GPU semaphore acquires when the sync is a GPU timeline of the same device),
-  write the push entries into the GPFIFO ring, update GP_PUT in USERD, then signal out-syncs when the channel's fence
-  passes. Maxwell has no user-mode doorbell (Volta+ classes `VOLTA_USERMODE_A` and later), so this kernel call **is**
-  the submit path. It must not take a device-wide lock ([NV-CR 03 §5.4], FIELD: one lock around every call cost 80% of
-  WindowServer's main thread).
-- Ordering ([NV-CR 02 §7], PCIe ordering): if USERD/GPFIFO live in VRAM behind BAR1, read back through BAR1 before the
-  write that tells the GPU to look; with them in system memory a store fence is enough. Keep them in system memory.
+### 5.2 The call set: nouveau's uAPI semantics, our IOKit user client (`AnathemaGPU.h`)
+Coordinator refinement (2026-12-18): the interface keeps the **semantics** of nouveau's uAPI (`nouveau_drm.h`:
+GEM-like buffer objects, VM_INIT/VM_BIND with sparse mappings, EXEC with push buffers, syncobj/timeline fences), so
+the Darwin backend is NVK's own `nvkmd/nouveau` + `winsys` with the `drmCommand*`/`drmSyncobj*`/`drmPrime*`/`mmap`
+calls swapped for IOConnect calls. It is implemented natively in an IOKit user client with no DRM code behind it,
+and it is IOSurface-aware. Structures are ours (plain C, a size word first so they can grow), laid out field for
+field like the nouveau ones where one exists, so the backend copies arguments rather than translating them. Handles
+are per connection; one connection = one DRM file.
 
-### 5.3 Fences, sync objects, interrupts
-- Each channel has a 64-bit fence: a semaphore release (with non-stall interrupt) at the end of each EXEC into a
-  kernel page; waiters sleep and are woken from the interrupt bottom half. Spin briefly (about 20 µs) before sleeping
-  ([NV-CR 03 §5.4] FIELD), never poll.
-- Sync objects are timelines (binary syncobjs are timelines with one point), as in AnathemaVirtGPU: create/destroy,
-  signal (never down), query, reset, wait any/all with timeout, export/import as 128-bit tokens. A sync point bound to a
-  channel fence value resolves when the fence passes.
-- MTLSharedEvent across processes = an exported sync (hub #1315 point 3).
-- Interrupts: MSI if the device offers it, an `IOInterruptEventSource` on its own work loop; nvkm's interrupt handler
-  runs there (it takes sleeping locks), never in the primary interrupt ([NVClean] H). Non-stall interrupts wake fence
-  waiters; stall interrupts go to nvkm (fifo errors, MMU faults, display).
-- Errors: channel errors and MMU faults kill the owning channel; EXEC and waits then return `kIOReturnNotResponding`
-  (NVK reports VK_ERROR_DEVICE_LOST) for that client only.
+The calls NVK's Linux winsys and `nvkmd/nouveau` make today (Mesa 26.3.2, counted from the source), and ours:
 
-### 5.4 GETPARAM values NVK reads
-Chipset, PCI ids, bus type, FB/AGP size, VRAM and GART sizes, graph units, PTIMER, `EXEC_PUSH_MAX`, VRAM BAR size,
-VRAM used (memory budget). [OPEN] The exact list NVK's nouveau winsys queries is to be taken from the pinned Mesa
-revision when the user client is written.
+| NVK uses (Linux) | our user-client method | AnathemaNouveau (nvkm) does | NVClean (RM) does |
+|---|---|---|---|
+| open render node, `drmGetVersion`, `drmGetDeviceFromDevId` | IOKit matching on `AnathemaGPU`-conforming services, `IOServiceOpen` type 0; `ABI_VERSION` getparam | connection = client state (handles, VM, contexts, syncs) | same |
+| `DRM_NOUVEAU_NVIF` NEW/MTHD `NV_DEVICE_V0_INFO` (`nv_device_info_v0`) | `DEVICE_INFO` -> struct with the same fields | `nvkm_device` info: chipset, family, platform, RAM size/type, names | RM `NV2080_CTRL_CMD_GPU_GET_*`, `NV0080_CTRL_CMD_GPU_GET_CLASSLIST` |
+| `DRM_NOUVEAU_NVIF` SCLASS (engine class list) | `CLASS_LIST` -> `{oclass}[n]` | the oclass list of fifo channels and gr/ce/compute engines | RM class list |
+| `DRM_NOUVEAU_GETPARAM`: PCI_DEVICE, GRAPH_UNITS, PTIMER_TIME, VRAM_BAR_SIZE, VRAM_USED, EXEC_PUSH_MAX, HAS_VMA_TILEMODE | `GETPARAM` with the same parameter numbers | PCI ids, gr GPC/TPC counts, PTIMER, BAR1 size, VRAM allocator use, our push limit, tile-mode support | RM GR info, PTIMER, BAR1 size, FB usage |
+| `DRM_NOUVEAU_GET_ZCULL_INFO` | `GET_ZCULL_INFO` (same struct) | gr's ZCULL geometry | `NV2080_CTRL_CMD_GR_GET_ZCULL_INFO` |
+| `DRM_NOUVEAU_GEM_NEW` (domain VRAM/GART/COHERENT/MAPPABLE/NO_SHARE, tile mode, kind) -> handle, `map_handle` | `BO_NEW` -> handle, map type | VRAM from `nvkm_ram`, or wired system pages as nvkm host memory; kind/tile mode recorded for VM_BIND | `NV01_MEMORY_LOCAL_USER` / system memory allocation |
+| `DRM_NOUVEAU_GEM_INFO` (import path) | `BO_INFO` | size, domain, map type | same |
+| `drmCloseBufferHandle` (GEM close) | `BO_CLOSE` | object freed when no binding or in-flight job uses it | RM free, deferred the same way |
+| `mmap(fd, map_handle)` | `IOConnectMapMemory64(type = handle)` (`kIOMapFixedAddress`, `kIOMapOverwrite` for fixed map/overmap) | VRAM through a BAR1 mapping, WC at descriptor creation; system memory cached | `NV_ESC_RM_MAP_MEMORY` equivalent, BAR1 WC / system cached |
+| `DRM_NOUVEAU_GEM_CPU_PREP` (wait for idle, WRITE) | `BO_WAIT` | wait for the BO's last job point | same |
+| `drmPrimeHandleToFD` / `drmPrimeFDToHandle` (dma-buf) | `BO_EXPORT` -> 128-bit token / `BO_IMPORT` | token table in the shared kit; same nvkm object in both clients | same, with RM `DUP_OBJECT` |
+| (none: no IOSurface on Linux) | `BO_FROM_IOSURFACE {surface id}`, `BO_FROM_USER {addr, size}` | wired IOSurface/user pages as nvkm host memory, cached per surface and trace ID | `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR` over the page list |
+| `DRM_NOUVEAU_VM_INIT {kernel_managed_addr, size}` | `VM_INIT` (same fields) | one `nvkm_uvmm` per connection in raw mode; kernel range below `kernel_managed_addr` | `FERMI_VASPACE_A` per connection |
+| `DRM_NOUVEAU_VM_BIND` ops MAP/UNMAP, flag SPARSE, `RUN_ASYNC` with wait/signal syncs | `VM_BIND` (same op layout; async binds queue behind their waits on a bind queue and signal when the page tables are written) | raw VMM get/put/map/unmap/sparse; a per-VM bind worker | `NV_ESC_RM_MAP_MEMORY_DMA` / unmap, sparse via RM's sparse VA, same worker |
+| `DRM_NOUVEAU_CHANNEL_ALLOC {fb_ctxdma, tt_ctxdma, subchannels...}` / `CHANNEL_FREE` | `CHANNEL_ALLOC` (engine mask + classes) / `CHANNEL_FREE` | nvkm fifo GPFIFO channel (`MAXWELL_CHANNEL_GPFIFO_A`) in the client's VM with gr/ce/compute objects | RM channel group + GPFIFO channel (`TURING_CHANNEL_GPFIFO_A`+) |
+| `DRM_NOUVEAU_EXEC {channel, push[] (va, size, NO_PREFETCH), wait[], sig[]}` | `EXEC` (same layout) + optional `written_iosurfaces[]` | waits: same-device timelines as GPU semaphore acquires, others in a worker; GPFIFO entries + GP_PUT in system-memory USERD; completion by semaphore release + non-stall interrupt; signals the syncs | same; on Turing+ optionally user submit through the usermode doorbell (`USER_SUBMIT_MAP`, a capability bit) |
+| `DRM_NOUVEAU_GEM_PUSHBUF` (pre-VM_BIND fallback) | not offered | - | - |
+| `drmSyncobjCreate/Destroy/Wait` (via `vk_drm_syncobj`: also timeline wait/signal/query/transfer/reset) | the sync block at 0x100+: AnathemaVirtGPU's `anvgpu_sync_*` calls (create, destroy, signal, query, reset, wait any/all with timeout, export/import tokens); binary syncobjs are timelines used at point 1 | shared kit; a point bound to a channel's completion value resolves from the fence interrupt | same, from RM non-stall events |
+| `drmSyncobj` fd export/import (sync_file) | sync `EXPORT`/`IMPORT` tokens | shared kit | same |
 
-### 5.5 NVK on Darwin (user side, our code + Mesa patches, MIT)
-A `libdrm`-free winsys shim: `nouveau_ws_*` calls become IOConnect calls with the same structures; `drmSyncobj*` maps
-to the sync block; dma-buf/sync_file paths are compiled out; mmap uses `IOConnectMapMemory64`. NVK's newer kernel
-abstraction (`nvkmd`) keeps this contained. The `tools/m27/virtio3d` Venus patches are the model (four small patches
-plus one backend file).
+`vk_drm_syncobj` becomes a `vk_sync_type` over the sync block (Mesa's `vk_sync` interface is the boundary). The rest
+of NVK, and AnathemaMetal (whose `sync.mm` already uses these sync calls for MTLSharedEvent), is unchanged.
+
+### 5.3 Behaviour both drivers must give
+- **Per-connection state**: handles, contexts, VA reservations and syncs belong to one connection and are destroyed
+  when it closes or its task dies; work in flight completes (or is killed on device loss) before memory is freed.
+- **Access**: root, WindowServer's user and the console user ([virtio] policy).
+- **Sync objects** are 64-bit timelines; a point can be bound to a context's completion value; waits sleep on the
+  completion interrupt after a short spin (about 20 µs, [NV-CR 03 §5.4] FIELD), never poll. Exported syncs are
+  MTLSharedEvent across processes.
+- **Waits inside EXEC and async VM_BIND** on another context of the same device become GPU semaphore acquires; anything else is
+  resolved in a kernel worker before the pushes are released to the GPU (the submitting thread does not block).
+- **Errors** go to the owning connection only.
+- **No device-wide lock** on the submit path ([NV-CR 03 §5.4] FIELD: one lock around every call cost WindowServer 80%
+  of its main thread).
+
+### 5.4 What is shared and what each driver supplies
+The table above has both backends side by side. The shared part (S4, section 9) is everything that is not in the
+last two columns: selector dispatch, argument copying, handle tables, lifetime, access policy, tokens, IOSurface
+lookup/wiring/cache, sync objects and waiters, the VM_BIND and EXEC job queues, the surface fence registry. Each driver
+supplies a small vtable: `device_info`, `getparam`, `bo_alloc`/`bo_free`/`bo_map_memory`, `vm_create`, `vm_map`,
+`vm_unmap`, `vm_sparse`, `channel_create`/`destroy`, `push` (append GPFIFO entries, kick), `completed` (read a
+channel's completion value), `zcull_info`.
 
 ## 6. Sleep/wake, hot-plug, panic screen
 
@@ -314,8 +350,9 @@ not land, the text is still in the record.
 ## 7. What must be fast (in order of effect)
 
 1. **No device-wide lock** in the user client; nvkm has per-subdev locks, our tables are per connection.
-2. **EXEC is the submit path** on Maxwell: one IOConnect struct call, no allocation, no logging, GPFIFO/USERD in
-   system memory, sync waits off the calling thread where possible.
+2. **EXEC is the submit path** on Maxwell (no usermode doorbell before Volta): one IOConnect struct call per
+   `nvkmd_ctx_flush`, no allocation, no logging, GPFIFO/USERD in system memory, cross-context waits as GPU semaphore
+   acquires, other waits resolved in a worker. Turing+ under NVClean can skip the kernel with user submit.
 3. **Waits sleep on interrupts** after a short spin; no polling.
 4. **WC mappings requested at descriptor creation** for BAR1; cached for GART.
 5. **Cached IOSurface imports** (per surface and trace ID); no per-frame wiring.
@@ -337,7 +374,7 @@ not land, the text is still in the record.
 | disp (gm200 = nv50-style: `GM200_DISP_CORE_CHANNEL_DMA`, `GK110_DISP_BASE_CHANNEL_DMA`, overlay and cursor channels; SOR/DP/HDMI outputs) | nvkm engine as is; the **mode-set client** is ours: what `dispnv50` does (core/head/base/curs/sor programming via `nvif` objects and push buffers) without DRM atomic state, written against nvif and the MIT `nvhw` class headers, with `dispnv50` as reference | nvkm events, workqueues for DP link training, vblank interrupt routing |
 | nvif (client side of the object interface) | as is, talking to nvkm directly (no ioctl hop) | none beyond the above |
 | acr (gm200) + gr (gm200: FECS/GPCCS through ACR), ce, fifo (gm200 GPFIFO, runlists), sw, dma | milestone 3 | `request_firmware` from the kext (signed firmware fetched at build time, hash-pinned, never committed); falcon DMA memory |
-| uAPI (`nouveau_drm.h`): GETPARAM, CHANNEL_ALLOC, VM_INIT, VM_BIND, EXEC, GEM_*, syncobjs | our user client (section 5); `nouveau_uvmm.c`/`nouveau_exec.c`/`nouveau_sched.c` are references only | replaces DRM core (GEM handles, syncobj, prime), drm_gpuvm (our interval tree), drm_sched (our per-channel job queue), TTM (our BO placement: nvkm VRAM mm + wired system pages) |
+| the user interface | our user client (section 5) over nvkm objects; nothing from the DRM side of nouveau (`nouveau_*.c`, `dispnv50`, `nouveau_drm.h`) is imported or emulated | per-connection handle tables, wired page lists, a per-context job queue and completion interrupts, all in our OS layer |
 | `nouveau_drm.c`, `nouveau_display.c`, `nouveau_connector.c`, fbcon, backlight, hwmon, debugfs, ACPI/optimus, SVM | not ported | - |
 
 The OS layer under nvkm is `compat/` (a Linux-API shim written for this driver, MIT; FreeBSD's BSD-2-Clause LinuxKPI
@@ -353,10 +390,10 @@ one Mach-O object, the way NVClean keeps NVIDIA's symbols out of the kernel's na
 | **S1 boot safety** | the record that survives a reset (`persist.cpp`, trace ring, sync writes), unfinished-start counter, start time limit, boot-screen hold/hand-over and console move (`mk_screen_*`), panic screen (`panic.cpp`) with a driver hook, BAR/_CRS/MCFG checks (`nvc_check_device` made generic), class-size checks, reset-reason note | NVClean `persist.cpp`, `panic.cpp`, `gpu.cpp`, `fb.cpp` | every real-hardware GPU driver |
 | **S2 display front end** | an IOFramebuffer base: mode list from EDID (`edid.cpp`), timing info, DDC, connection attributes, connect interrupt with remembered events, VBL interrupt registration and delivery, cursor queueing, gamma keep/re-apply, power and sleep notifications, 'wsrv', console ownership; driven by a per-head backend table (generalised `hw.h` `FBHW`) | AnathemaFB.cpp, hw.h, edid.cpp; NVCleanFB's hand-over | AnathemaFB backends (virtio, Intel, Bochs), NVClean, AnathemaNouveau |
 | **S3 accelerator and presentation** | AnathemaGA (IOGraphicsAccelerator2 via runtime vtables, display pipe, resource type 0x80, transactions), AnathemaAGDC, the `AnaScanoutOps` framebuffer contract (2.3), the surface fence registry (2.4) | AnathemaAccel (AnathemaGA.cpp, AGDC.h, RuntimeVT.h) | all of the above; needs its globals (`gGA`, `gScanouts[8]`, the VBL timer) moved into per-accelerator state for multi-GPU |
-| **S4 GPU user-client kit** | per-connection handle tables and task-death teardown, access policy, limits, timeline sync objects with export/import tokens (the `anvgpu_sync_*` ABI), memory-from-user and IOSurface import (wiring, trace-ID cache, 1 s idle collector), fence waiter plumbing | virtgpu3d.cpp | AnathemaVirtGPU, AnathemaNouveau, later an NVClean RM user client |
+| **S4 GPU user-client kit** | the section 5 interface (`AnathemaGPU.h`) minus the per-driver vtable: selector dispatch, per-connection handle tables and task-death teardown, access policy, limits, timeline sync objects with export/import tokens (the `anvgpu_sync_*` ABI), memory tokens, IOSurface and user-memory import (wiring, trace-ID cache, 1 s idle collector), waiters, the surface fence registry | virtgpu3d.cpp (syncs, tokens, blob-from-memory, policy) | AnathemaNouveau, NVClean (RM vtable), AnathemaVirtGPU for the sync block |
 
 Driver-specific, not shared: NVClean's RM/GSP/NVKMS OS layer (`src/nvos`), AnathemaNouveau's compat + nvkm + display
-client + nouveau uAPI, AnathemaFB's hardware backends, AnathemaVirtGPU's virtio command paths.
+client and the nvkm side of the user client, AnathemaFB's hardware backends, AnathemaVirtGPU's virtio command paths.
 
 **Packaging.** Step 1: source-level sharing (`tools/m27/kext/gpu-common/`, compiled into each kext). OSMetaClass
 names must be unique across the kext collection, so shared C++ classes take a per-kext prefix from a build macro; the
@@ -380,8 +417,9 @@ takes code from this effort (as with PR #334).
    AnaScanoutOps contract and AnathemaGA/AGDC personalities, IOPresentment flips (Metal compositing still on CPU
    Vulkan/lavapipe until 3).
 3. **3D**: ACR + gr with NVIDIA's signed gm204 firmware (`nvidia/gm204/acr/*`, `nvidia/gm204/gr/*` from
-   linux-firmware, fetched at build time, SHA-256 pinned, never committed), fifo, ce, sw; the user client (section 5);
-   NVK for Darwin; AnathemaMetal on it.
+   linux-firmware, fetched at build time, SHA-256 pinned, never committed), fifo, ce, sw; the shared user client
+   (section 5, `AnathemaGPU.h`, agreed with NVClean's maintainers first); the `nvkmd/darwin` backend for NVK;
+   AnathemaMetal on it.
 4. Sleep/wake, then other Maxwell/Pascal/Volta chipsets (Pascal and Volta need their own signed firmware; Kepler needs
    none for gr).
 

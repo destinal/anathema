@@ -2,7 +2,8 @@
 
 A macOS 27.3 (x86_64) driver for NVIDIA cards older than Turing, built from Linux's nouveau (nvkm), for Anathema.
 First card: GTX 970 (Maxwell, GM204). Separate from NVClean, which runs NVIDIA's own resource manager on Turing and
-later. The end goal is a Metal-capable driver: AnathemaMetal on Mesa's NVK on a nouveau-style user interface.
+later. The end goal is a Metal-capable driver: AnathemaMetal on Mesa's NVK, through our own user client (shared with
+NVClean) and a Darwin backend for NVK. Only nvkm, nouveau's hardware layer, is ported; nothing of Linux's DRM layer.
 
 **Status: started. Nothing has run on a card; no card is fitted anywhere yet.** See [docs/DESIGN.md](docs/DESIGN.md)
 for the design and [docs/TESTPLAN.md](docs/TESTPLAN.md) for how it will be tested (VFIO passthrough first, then the
@@ -12,12 +13,12 @@ Dell lab).
 
 | path | what | licence |
 |---|---|---|
-| `upstream/linux/` | nouveau files from Linux v6.18.68, byte for byte, MIT ones only (`upstream/MANIFEST.tsv`: licence and SHA-256 per file; `upstream/EXCLUDED.tsv`: what was refused and why) | MIT, upstream notices kept |
+| `upstream/linux/` | nouveau's hardware layer (nvkm, nvif, headers) from Linux v6.18.68, byte for byte, MIT files only, no DRM side (`upstream/MANIFEST.tsv`: licence and SHA-256 per file; `upstream/EXCLUDED.tsv`: what was refused and why) | MIT, upstream notices kept |
 | `tools/import-nouveau.sh` | the import, with the licence check; `--check` verifies upstream/ | MIT |
 | `cleanroom/` | replacements for nouveau headers that carry no licence notice upstream, written from their MIT users only | MIT |
 | `compat/` | the Linux kernel API subset nvkm needs, on `src/os/mk.h` | MIT (ported parts: see `compat/THIRD_PARTY.md`) |
 | `glue/` | GM20x chip table and the plain-C API the kext calls (`anv_*`) | MIT |
-| `src/os/mk.h`, `src/kext/mk.cpp`, `src/kext/persist.cpp` | NVClean's OS boundary and reset-surviving record, with this driver's names (`driver_id.h`) | MIT (from NVClean) |
+| `src/os/mk.h`, `src/kext/{mk,persist,barcheck}.cpp` | NVClean's OS boundary and reset-surviving record, with this driver's names (`driver_id.h`) | MIT (from NVClean) |
 | `build/` | nvkm as LLVM bitcode, internalised to the `anv_*` API, one Mach-O object; host build for tests | MIT |
 | `tests/host/` | unit tests on Linux against a fake register file | MIT |
 

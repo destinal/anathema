@@ -1,60 +1,4 @@
 path	licence	sha256
-linux/drivers/gpu/drm/nouveau/dispnv50/base.c	MIT (licence text)	a52ca6360000653fe92a7704289f5d428c4de1178d61a8cc41a378c307cdf834
-linux/drivers/gpu/drm/nouveau/dispnv50/base507c.c	MIT (licence text)	cf1f300628913f2f6d35fdce4fef059fb7add65ca18579d6507d0a126561bb06
-linux/drivers/gpu/drm/nouveau/dispnv50/base827c.c	MIT (licence text)	ee1dc2c18bca1672d17907f5f7497a3160f2836424af57ab2576cfac775250dd
-linux/drivers/gpu/drm/nouveau/dispnv50/base907c.c	MIT (licence text)	4df7822c2017b027e0ca65b1deb310b0fc6bdb1474961920f2ea0af7c9c6bd52
-linux/drivers/gpu/drm/nouveau/dispnv50/base917c.c	MIT (licence text)	c5f51e9e087337686ea769794747d2c20386288e2534d1e4b0649fb601992d54
-linux/drivers/gpu/drm/nouveau/dispnv50/core.c	MIT (licence text)	ddf2144aa3ea22dd02a2a8823410190be8b44bac57f4bf34322ceff2d3b752be
-linux/drivers/gpu/drm/nouveau/dispnv50/core507d.c	MIT (licence text)	c93cd6cebd533c091bc44855dc104f69ae9cd8f9c91cb7f9b4d6c4d4ddd4df48
-linux/drivers/gpu/drm/nouveau/dispnv50/core827d.c	MIT (licence text)	8c220e8e0fe3cad98cc0cec8fc75ad033a88a0761de17bf648457e4a72b18fc3
-linux/drivers/gpu/drm/nouveau/dispnv50/core907d.c	MIT (licence text)	18858260615437662a2d59b4bde8f6002ce34914a26f0b4089b239ef94a75941
-linux/drivers/gpu/drm/nouveau/dispnv50/core917d.c	MIT (licence text)	492c2ad6479321a5b3c96de1f4bf4720e5a3790e4c67e8539a3fd864da8ba011
-linux/drivers/gpu/drm/nouveau/dispnv50/corec37d.c	MIT (licence text)	e447a0582ef4a1fee45fc788cfb582ef3b541f4efe228af60f543ab86eb6f66d
-linux/drivers/gpu/drm/nouveau/dispnv50/corec57d.c	MIT (licence text)	ddc2b2d4488e1b7c4145bdc4983b97bc45e52d9d27a6e14680a56c9c7977cff8
-linux/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c	MIT (SPDX)	5ddc2fd573f917d1ae5893c3d4649ba93bbb8b3095e021e8a8ee75a6c066b686
-linux/drivers/gpu/drm/nouveau/dispnv50/crc.c	MIT (SPDX)	d0c2fad9b0fe9a7f475ea663d857a45e28fdd0176b10b056bc0b6f0c56bf9d4f
-linux/drivers/gpu/drm/nouveau/dispnv50/crc.h	MIT (SPDX)	26d382288c84fa5d2eb10c51d4fb4e5ec14867e31c7dd62cdd82105d8dd6cfbc
-linux/drivers/gpu/drm/nouveau/dispnv50/crc907d.c	MIT (SPDX)	4c6c636f7028b2876873e9d99bdba8be5530798e38e222aef9b755a7510eba3a
-linux/drivers/gpu/drm/nouveau/dispnv50/crcc37d.c	MIT (SPDX)	58b36294d87fabab6f9ce833009b6ac0d0b20beeb4a8945c89c228127555a3a6
-linux/drivers/gpu/drm/nouveau/dispnv50/crcc37d.h	MIT (SPDX)	98731e2e97f58e9b017c0ab146b87386db98b80cd4acef692e63a03ccdfea95b
-linux/drivers/gpu/drm/nouveau/dispnv50/crcc57d.c	MIT (SPDX)	4ea6d9e03c3705b251a7017deac8ae91e9be90221147dcf1502a5c2b8ea127bf
-linux/drivers/gpu/drm/nouveau/dispnv50/crcca7d.c	MIT (SPDX)	dca0b5c0fe2e16b16556577fcd8aaba9ebda8b10a0a590a711475bcf3d6b33cb
-linux/drivers/gpu/drm/nouveau/dispnv50/curs.c	MIT (licence text)	040dcc3e72436ec274b8cbb938863afc7ee559ae4d278f0fbe2721d893da9c1e
-linux/drivers/gpu/drm/nouveau/dispnv50/curs507a.c	MIT (licence text)	eab60af4db78660dcaf637011b52955a8b5b33f5c448157b5e9b7d545e3ad27b
-linux/drivers/gpu/drm/nouveau/dispnv50/curs907a.c	MIT (licence text)	722bc1c7e2b30ed8f7dc949f980e0d91345b4c550c562781ab33074ced7c6c75
-linux/drivers/gpu/drm/nouveau/dispnv50/cursc37a.c	MIT (licence text)	98a773704e0353427b4e2b37b1dac34a2499e990822408119bffdce6f765b894
-linux/drivers/gpu/drm/nouveau/dispnv50/dac507d.c	MIT (licence text)	c8eecad0eea633333ade293c4c6bc4a8e6cdb0aad7888ece913d90a01b001e9b
-linux/drivers/gpu/drm/nouveau/dispnv50/dac907d.c	MIT (licence text)	c8717be5fb494f07b3bea041677e6a1ddd45d4ed435b70621a5e6fa956bdd3e3
-linux/drivers/gpu/drm/nouveau/dispnv50/disp.c	MIT (licence text)	c8466c003e9bdbfb974a5935640d841c2c7644f08efc018fb7dc642b24dfdbd1
-linux/drivers/gpu/drm/nouveau/dispnv50/handles.h	MIT (SPDX)	6dc6ee215ea5001c851a0a78dc36989bf326e04f22825ba2b01afaf639a0b5a8
-linux/drivers/gpu/drm/nouveau/dispnv50/head.c	MIT (licence text)	bbe5a3c624a1b394285cc318258169890e973097ae693fb39144db5f3121cb80
-linux/drivers/gpu/drm/nouveau/dispnv50/head507d.c	MIT (licence text)	d7a07d5f683d23bd4031e3648cdc40fbae5cb45f1dec573d7638eaaa4a671384
-linux/drivers/gpu/drm/nouveau/dispnv50/head827d.c	MIT (licence text)	c172110b6f646d56ec819aa9a502bab8c629b8a90cd0537aab45ef2acf2e4582
-linux/drivers/gpu/drm/nouveau/dispnv50/head907d.c	MIT (licence text)	2c8ff5508af5eb1946d1c9a566275a6b15bae06fc812d9997614ebfb8bdb8813
-linux/drivers/gpu/drm/nouveau/dispnv50/head917d.c	MIT (licence text)	6f0645bbf9d8d4fc55f148622204105271b4a3200622aa105e630bc4072f1385
-linux/drivers/gpu/drm/nouveau/dispnv50/headc37d.c	MIT (licence text)	ec91ee50eb67125b512d9f4dd83e99dee66b3671fccb7f6cd0d6574100a16e29
-linux/drivers/gpu/drm/nouveau/dispnv50/headc57d.c	MIT (licence text)	f076a3b8405a57b4f584c797ee7f5146a16074ee3ed2fc5bb6ccbc53ca22415b
-linux/drivers/gpu/drm/nouveau/dispnv50/headca7d.c	MIT (SPDX)	db07f878398371744c2b3d90d5b9db0c0660751665c482b404d4131334c24111
-linux/drivers/gpu/drm/nouveau/dispnv50/lut.c	MIT (licence text)	7ef919874437b3d2f25e31c05941338d4bab78ca512551da231d8745e5729021
-linux/drivers/gpu/drm/nouveau/dispnv50/oimm.c	MIT (licence text)	3aa9891f078f8157ac8108c2c7bd96de44658d588d694a82922bcaa1adbee6fe
-linux/drivers/gpu/drm/nouveau/dispnv50/oimm507b.c	MIT (licence text)	e0b1543bc81abe78912d9ff95d54a3350d8680b0f39676e739d5f9a1caa7f10a
-linux/drivers/gpu/drm/nouveau/dispnv50/ovly.c	MIT (licence text)	355a9463007ad93e6ba939e1556989dcaadc2e1c284a17da5982b09c4698e2ed
-linux/drivers/gpu/drm/nouveau/dispnv50/ovly507e.c	MIT (licence text)	f9a3ce6d97587c7270c5adf68aed55c4d664fd2fe9ba242e6478ea9f10450932
-linux/drivers/gpu/drm/nouveau/dispnv50/ovly827e.c	MIT (licence text)	be428fd3e3a0f3c43a90562174cc56e1485bec5835813a30d4041873587cc086
-linux/drivers/gpu/drm/nouveau/dispnv50/ovly907e.c	MIT (licence text)	b4ae320b3961ae2dbfec9565fbcd681d172d9687e46ad306631154851d682823
-linux/drivers/gpu/drm/nouveau/dispnv50/ovly917e.c	MIT (licence text)	42df4aec04a06df66e01c3497a2359c3785929bd2c7358445dfaa873b44e31f8
-linux/drivers/gpu/drm/nouveau/dispnv50/pior507d.c	MIT (licence text)	687a56a9d631acde43fa4192c7ddd40a579dd766bfeb1404495419d56a4284bd
-linux/drivers/gpu/drm/nouveau/dispnv50/sor507d.c	MIT (licence text)	23f0ffe9afcc48186bb9fb60132c6c3bd86d8006a24680a82de146ba9594ff60
-linux/drivers/gpu/drm/nouveau/dispnv50/sor907d.c	MIT (licence text)	d1c956e443154e1a538ce5f5fe29efea091cb2be6df1cf7ec4dd2ff08ae5c2be
-linux/drivers/gpu/drm/nouveau/dispnv50/sorc37d.c	MIT (licence text)	204b42cee9874102a98bc397c800d226b9d188ce9c466747bbed066b945b2c3a
-linux/drivers/gpu/drm/nouveau/dispnv50/tile.h	MIT (SPDX)	84a94610d75f8087ba7c69ff42e1a671aee7140f6d1a20542596439a07f0c364
-linux/drivers/gpu/drm/nouveau/dispnv50/wimm.c	MIT (licence text)	a0fa8fc27e2806989cdf02847da102b5f8c44fa37b4b625994acd229aed9a125
-linux/drivers/gpu/drm/nouveau/dispnv50/wimmc37b.c	MIT (licence text)	6f736cecb68f1b10cc569ed792b7452f3e35689081c9d6494b73d64ecd1f8b9b
-linux/drivers/gpu/drm/nouveau/dispnv50/wndw.c	MIT (licence text)	342ce2b1e986451165a358ac76c03330712a468ac87ccb74f60c23169d214d39
-linux/drivers/gpu/drm/nouveau/dispnv50/wndwc37e.c	MIT (licence text)	333bb4ba1d41c6005c292138d73c7368169b0e908d072897cd1699ad91c1ac4f
-linux/drivers/gpu/drm/nouveau/dispnv50/wndwc57e.c	MIT (licence text)	498f293150e76bc609826eeac37bb9a0dd9d33b541c6bf9884e42e196bb6ff92
-linux/drivers/gpu/drm/nouveau/dispnv50/wndwc67e.c	MIT (licence text)	8ca6aa5ddad890ffc7db6d30d563998de7474a6a6a06d282ebe0920baa907f34
-linux/drivers/gpu/drm/nouveau/dispnv50/wndwca7e.c	MIT (SPDX)	aa199740b7d81d98c61f9cc0fc1ac69313d03bd027618d4389f3c8eaf8b82025
 linux/drivers/gpu/drm/nouveau/include/nvfw/flcn.h	MIT (SPDX)	d3c894670485f624a0efed951e2fe16546c976158b034ada566dcf33eb0273fb
 linux/drivers/gpu/drm/nouveau/include/nvfw/fw.h	MIT (SPDX)	29524e3b1586a674924d5019a2f694b5eb47737032e75c91b4ba2c443cf5e27a
 linux/drivers/gpu/drm/nouveau/include/nvfw/hs.h	MIT (SPDX)	d9d2e5d09de9af6f943a9a7a997a571585c63285a2cc7e43c77c8c41b2449580
@@ -395,6 +339,110 @@ linux/drivers/gpu/drm/nouveau/nvkm/engine/fifo/runq.h	MIT (SPDX)	0c44820978928eb
 linux/drivers/gpu/drm/nouveau/nvkm/engine/fifo/tu102.c	MIT (licence text)	5b512476da29c20d89ee1d3506bbdc50c31bf34a03166c2e5b31352f144d491b
 linux/drivers/gpu/drm/nouveau/nvkm/engine/fifo/ucgrp.c	MIT (licence text)	c076f587da2a94ab3dcaaf30830512d16d67ccab14939aeafc6c6a87fd6fbee4
 linux/drivers/gpu/drm/nouveau/nvkm/engine/fifo/uchan.c	MIT (licence text)	8108d7efc60c8fad8b733704f2e4dedce750c38ad6dff4183cdd07979773657d
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/base.c	MIT (licence text)	54fbd4e8e78d19c77b8d987a403738e90bb8d67e00b55ccd5f207bd6b4a97415
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxga102.c	MIT (licence text)	85f8197b7beae7fd5e266964b761e2132d622cb8a19cfe19fa7928328fccff97
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgf100.c	MIT (licence text)	f22a88255ddcaf1089965903a172f79dee6103a1650b431c355d402689c71b6f
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgf100.h	MIT (SPDX)	c06917126ea1f6c2d910757de7301a3809c641081a3ae7a079537617cee666d2
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgf104.c	MIT (licence text)	ecdd54cd10ca74dfa568f427c32fbb7444b5eefdb396e006a59308f24e83c7a1
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgf108.c	MIT (licence text)	c06cd3ae36dbbe57e44cff12fc513cb7eb5b63f3204126f308aaceebcdd9d989
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgf110.c	MIT (licence text)	5a03337fe84416035594b627b888659bd23e1c32941eda572af5e8dba19a51c1
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgf117.c	MIT (licence text)	f8869c05203618ac55e762d13d31fcd0c93e6bbae600a6898423ce062860033c
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgf119.c	MIT (licence text)	0b101fca41fc239266bb4dd8222fbb0e4f3163c692ae662dfcfe0179cb79fe39
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgk104.c	MIT (licence text)	c2f9b1ff6d1aae759f5d4129ebd588d5e749a580547c296432e249c5e8df04d7
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgk110.c	MIT (licence text)	0d113681135d06ed4e8db876f2d083ca470edf6fa46cb2f335dab826b8058cd6
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgk110b.c	MIT (licence text)	b3a5c224521d8211fc631dbabc5cae1d43aed7a5fea4b9604be491d881a4e14a
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgk208.c	MIT (licence text)	671151b6cda10e1a6590a3776b937caa234fa2113c97613950dba21fb51024f6
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgk20a.c	MIT (licence text)	ada24d7fe1d56044c1a8291d43de9332e7632588ac915f1dc47806790cbc9cba
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgm107.c	MIT (licence text)	fa39406ede888ade53875c9f9cd1388d442d4f5197b9bc6cdab43836097feb7f
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgm200.c	MIT (licence text)	e34e03c3ac5ef57c1b2d30deedb9e7106cc0a78df7d4e7f25e05d554da21dbe0
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgm20b.c	MIT (licence text)	8f841e422cc1cf4116201e526d7d297df6059b7370919568e1262106e71513aa
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgp100.c	MIT (licence text)	c76ab47b0ad6862bb87f587908ceacda334737d990a9385833bf369faba44b0b
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgp102.c	MIT (licence text)	7c91270691f0967a691f2166dca0d36d353d987eb915d36366e5f532a9061d4f
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgp104.c	MIT (licence text)	fc31ddccb006d204f499ea0bea9ba13ae7493dcc9366ae7baf43e1a0bf38f237
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgp107.c	MIT (licence text)	2224b95f2d4b849fea94ec7406825c82512e5c669bcfa279ee1d5d251ee39c67
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxgv100.c	MIT (licence text)	42ea0ad8aadae1fb67852645b843db46bbb9d6a28bf079104efa962d2d8842e3
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxnv40.c	MIT (licence text)	5f9b8044490a0d5c96eb52330000aa1260183505f3e8990602059c6c59dafd15
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxnv40.h	MIT (SPDX)	0143c6024fe279d7c5f4b26ee876a4a697a2f386e79d8bf8df285d3ef50b906f
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxnv50.c	MIT (licence text)	c991ac7edb54f342d59915a72b8bd6e0cb0ea623e08ea39e21c22c7198ec74d1
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ctxtu102.c	MIT (licence text)	ef61ece43f05b21a3b2f976ae5fda0b8f866a101e65126d33798dfc085717006
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/com.fuc	MIT (licence text)	d8ea62d8f1c8e56725e21d07adc8e845acd15309aafa350ee9574ced841d524f
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/gpc.fuc	MIT (licence text)	2c4fdb7f93f3c2e942e7c12d70ec36dac5426369aa8e59c32f08c45cff3fafd8
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/gpcgf100.fuc3	MIT (licence text)	0a1e255968f7e4f3ebcbaf24fd352d1c3148a8d7ba2af034f9804dc6f1c9d586
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/gpcgf100.fuc3.h	MIT (SPDX)	dcc8fbee6ff47da0a413719753033ccaf087cb215de11cf8ce268b4d4f295045
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/gpcgf117.fuc3	MIT (licence text)	a0d5a65da63dd5a15734ce4ab8fb0adc21379ca4e98034d71c8e45498cbb52c5
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/gpcgf117.fuc3.h	MIT (SPDX)	d72717a8cccb7f40f6d1eca970f8715027eb8ee858ec7737bf67b872448ea684
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/gpcgk104.fuc3	MIT (licence text)	0a3e415c33034f0e78b8cbe8643f78e7affab843f111196a9b04e59fa245fb7a
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/gpcgk104.fuc3.h	MIT (SPDX)	8474328f1496f51cfb6a7c45ba863b60b3fb7eca74ac4cbcf537d967387b3531
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/gpcgk110.fuc3	MIT (licence text)	b3f32aa398195f4cb7786519b66b36f455e492f5c8b88bf46bedfe3a2228db42
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/gpcgk110.fuc3.h	MIT (SPDX)	6c07071db8ddbc5dd638edcfa389bd4d0b718c87607d7b2e4ca87703e9196c93
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/gpcgk208.fuc5	MIT (licence text)	fac20e63bc5e30b7b2ee2c978d0defeb6ce807e5f199bb2b8aa1641e213d30ab
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/gpcgk208.fuc5.h	MIT (SPDX)	951f78cfa94e3aee96123d6933ea25b8f3addbe727f235375a0a3eff6d31c8b0
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/gpcgm107.fuc5	MIT (licence text)	6415587949e57887f9750cf7208c4cbe799bddc8ea63d00b9bbfea87a4926baf
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/gpcgm107.fuc5.h	MIT (SPDX)	9a25b7c9d0bb1c40887e76f2883f4d5d397462603d055124d80960622e062812
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/hub.fuc	MIT (licence text)	5b68e01db5f7ff771d3ed149875f551e7a389e0fed7cc06217afa0f0d4fc060b
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/hubgf100.fuc3	MIT (licence text)	84d3631342e1a45a73234eff5af7d236270543e1f23820604c29ef280bbbc88b
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/hubgf100.fuc3.h	MIT (SPDX)	608c7a1c63d12ebeb56839cdab28dfd96eba0170a17f1eb9b509859561f31ec7
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/hubgf117.fuc3	MIT (licence text)	40bd76d21fe90227a7dede273ae48bf6ff81cd7355535f495a7f430738ea22c3
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/hubgf117.fuc3.h	MIT (SPDX)	76cfe716b9976d3837553ce4f139704555a3508680ed1bc04fe32614915437f8
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/hubgk104.fuc3	MIT (licence text)	3437c13b7c743da244e8d2dbd72f1531266e0a2b5266314fdbf57ec8bdbb2adf
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/hubgk104.fuc3.h	MIT (SPDX)	93b6d541e025a5e66079b1307f783313a3e59703eef1bbf7703ec280bc8566e6
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/hubgk110.fuc3	MIT (licence text)	506be693e94a2bb3d464ab5f2fbbf0c6c1b30ac0a5c60c945b7f78bedf091ef7
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/hubgk110.fuc3.h	MIT (SPDX)	87e615b8b79d9d5f96530fe847aad51dd46cdbbbe39e00c3b3860b6ae802226f
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/hubgk208.fuc5	MIT (licence text)	4068a39c6c7f9ea2a9e9b3c0ca7998c89ff64f4f1f3bc7faff8af594a98d11b3
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/hubgk208.fuc5.h	MIT (SPDX)	a85e8918462f1f5c1e85d3b0619f80aa3c42af2aec74b809acda2495ae20e32e
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/hubgm107.fuc5	MIT (licence text)	07de62f19c690852beb472dd238043e70e24756c8c61fdb053b4199c0ad1c5ba
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/hubgm107.fuc5.h	MIT (SPDX)	e79f3007e309f078335d8514b4cc5d50a5c23ffa8e6dbb082eae9e0f86f7acc4
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/macros.fuc	MIT (licence text)	4143f186f9c7985a81b10e44c51d0dbe5633b5f69a1164ea1dca9d96c3138b6b
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/fuc/os.h	MIT (SPDX)	4c69991407e82306dec7364d5fcc67c08bedbaf32b0e80d592c7665588db336a
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/g84.c	MIT (licence text)	1f3e4b09260b7e71e22fb10f1bdd0ad43a2c5cc938e25b4b28b1c2f616e5f865
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/ga102.c	MIT (licence text)	6d4feaf42395495f9ded6d9a4b47424f4e108d285f7bd97cddbb836b6974c537
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf100.c	MIT (licence text)	5885b57ff1449473aae2238d4c4c37b571762665f8deaf4486e1fa09f27776d7
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf100.h	MIT (licence text)	9ae3c69cc3d97afc2016da24871a4b951bc742bdbba16f02014dc2e70e063412
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf104.c	MIT (licence text)	ffb1bf8be90d8cba821c3cc76bca1f1fe1ce0ed258336fa5835af9f0765ab26f
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf108.c	MIT (licence text)	703873852db1ca971049823a1b99c5d5b15e0b328112cf5f292b8a6a353d60a0
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf110.c	MIT (licence text)	4e4e23c4405c61ae73dc93b80f168c355c0e9f4c448645b1f81d34350cb1af56
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf117.c	MIT (licence text)	fcf619c5071def99c3ce0011d560117b0ac88430a4fe60841a85e8c176594d33
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gf119.c	MIT (licence text)	a5c30dc78e69a7c72a9e44b3511c3a950267ddcb57aa3a8ce9101657f7836641
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gk104.c	MIT (licence text)	71b413d2d0a51e364d6b5bd93f3a59df555995ba603b185a4cf0b98a20f3ae34
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gk104.h	MIT (licence text)	27d1f998eaffdcc31e66f03fd58d144a7c7614be85d6fa866b69f8ae4b1a78ff
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gk110.c	MIT (licence text)	3af47fec0c4c2aa379e51b14fe43588734181324b55f20be6d5c6ce816f4d693
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gk110b.c	MIT (licence text)	e194704daa4a9fd44f607d1e9095cb9454ebdf0271e43239be9ebd14cb094a32
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gk208.c	MIT (licence text)	7523dbd732013be07a81da51d3fc367125abe8625dd93caf789d0a88d7569f09
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gk20a.c	MIT (licence text)	ca22a0ae7652fc0de509075401b4f7ac567d7f14aac4638c6aa189b1f966a5fc
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gm107.c	MIT (licence text)	82e3f794c8a8f4e5b83ce1c8bada71b080126ba9b04dd2da2f10f9f522a48877
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gm200.c	MIT (licence text)	45e36f384792c84078e47909927b9c77ccc0d48cf2b30b7b6cc936ab06d84e18
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gm20b.c	MIT (licence text)	a44ececd0003e413d68266058e31bf2d2f40a504905689333839bc391f997ca8
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gp100.c	MIT (licence text)	62fba72abdfb7d7c190436ad753862aa344d832cce31ac2778930fa9420de375
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gp102.c	MIT (licence text)	772f718646262b11d25ce7dc9f57cd6eca5336d351ff4d15114842a8e2c06dc5
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gp104.c	MIT (licence text)	9465bfed4d64a00d20eb5f27a0b03fa4109256c5a3e07f8f4c1ffa42ec71aa45
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gp107.c	MIT (licence text)	e840b1523fdc2564706552573bf44dbc0ffcb8c00e86628ef3582e6246c0df33
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gp108.c	MIT (licence text)	5f2b8b5a2f3bd75137916d90d7641a073734c3c5795fd3cd77f41ed9681f9134
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gp10b.c	MIT (licence text)	9a84ae0d9a726beb7f3875d8cca85d4a33c6f70e7c0cd42837f449a038c35419
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gt200.c	MIT (licence text)	a29212af90e114b099ba2b5f7ac147854293a95542a0c8f9bcd0b5133fab368e
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gt215.c	MIT (licence text)	a1e926893b7bcf2a873127041f964e9194b9a1ec30dd98fbc1e211689820a446
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/gv100.c	MIT (licence text)	9e84bddcb9ca7a0c4f3d2b7e3f4bb7f9ce164230afe274aa45db29b964db920e
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/mcp79.c	MIT (licence text)	c1195d82436a43057821680718016a3e055465b7280da51dbb6eae59c3c42843
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/mcp89.c	MIT (licence text)	e45c0a714539e67502c3b84a35b4335b27da7d9f19b9e377296366a08788ca09
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv04.c	MIT (licence text)	4c866b881d4773675447f0777f7d4f8a0db48c12f8332e0a682d65a3de065dbf
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv10.c	MIT (licence text)	1d48e1aea05bce0fa5212c578e5961173f475d45f771e9e449b552c688a9e7bd
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv10.h	MIT (SPDX)	63779a8748043bd57441cfc362aaa5f0021e719af28033967798cee24c3cca7d
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv15.c	MIT (licence text)	021f6cc3c2aa7eedfe606858ab932aac7cbaa059876ff2eaa51d459aa0e3f94e
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv17.c	MIT (licence text)	e1c664df764d9fbae31621e301eb1a143d9fb7be8f72b6f74fd157aa88ed8c4e
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv20.c	MIT (SPDX)	1a6c28308559a54c7caf8e60fba49f599e69422393ab6981a80de53b054f857b
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv20.h	MIT (SPDX)	56f492f38916c2a57aba69f101ea9b7b562a9d1c2db9faed94a7b000524efd87
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv25.c	MIT (SPDX)	98eefe1154db45ed7ceae4d43bb3dd8a04e1f495dc37326c4e2214f2bd9f703f
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv2a.c	MIT (SPDX)	f9a890499b657b43687b1eb0732324d93d5d0b0722d12c67d1059839be8c9a6c
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv30.c	MIT (SPDX)	bd63868e8e48cb2f1901a541f4d3ef4f75f4ee750f7059bec323f50c68836b5f
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv34.c	MIT (SPDX)	21da93d5f6350cb90fa243ed682e41e2a22d219f8f877d710c30b0b57e41c653
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv35.c	MIT (SPDX)	53a20167abc86c6e1ad3c5a48de3afb6aec0cc07a0384bcded81703c0c948306
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv40.c	MIT (licence text)	80e044059a60382600af77ba25e6ffc363aac30ccc05a0a9655ef1ced48a178f
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv40.h	MIT (SPDX)	52dff8b70d85872f5a15cf594f4ac5daac031b16700d6e701d31de4cb355414f
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv44.c	MIT (licence text)	551d1fd5e41bb0d66352d2402abfd7251244c8f9c74615e0a0790b9e12c20569
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv50.c	MIT (licence text)	952c1efb3ce07a282b1132a4911a6707c733fcd9bb93e77fac5eee5848bfa2b4
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/nv50.h	MIT (SPDX)	39969e2f40c3931a8c63a4f8e781c8554f333b464382568003c67966156872d7
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/priv.h	MIT (SPDX)	c7a972a3419e11409a8245e1b5c40871885f4218f00dc58496923b6215cf4dec
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/regs.h	MIT (SPDX)	c762742d0c7978327ff356955ce3d185703c2920d147886c4180e2e5586694dd
+linux/drivers/gpu/drm/nouveau/nvkm/engine/gr/tu102.c	MIT (licence text)	fbc51944c09550e75d85a3ef134d04d918615bcdcf3525cdffb690f1f0ce7f9e
 linux/drivers/gpu/drm/nouveau/nvkm/engine/mpeg/g84.c	MIT (licence text)	ca9d22903cef0bd03d4a791717b9b3e0f94614f9057800683e7dd7c800d44344
 linux/drivers/gpu/drm/nouveau/nvkm/engine/mpeg/nv31.c	MIT (licence text)	28254c0031779ea9d4e0c3a7f6ff2c0f1229fdbddc53bbfa433d5c35ebcc0b0b
 linux/drivers/gpu/drm/nouveau/nvkm/engine/mpeg/nv31.h	MIT (SPDX)	0b59b1fcc0529f5a125fc713d82b40cfefc085e16acf2dab98d782f18c38226c
@@ -911,4 +959,3 @@ linux/drivers/gpu/drm/nouveau/nvkm/subdev/volt/gm20b.c	MIT (licence text)	bdf6b9
 linux/drivers/gpu/drm/nouveau/nvkm/subdev/volt/gpio.c	MIT (licence text)	607d5bc38534c3ab27c12d40bf74c59b530b9789fa6cb5ebf3219e97159ca79d
 linux/drivers/gpu/drm/nouveau/nvkm/subdev/volt/nv40.c	MIT (licence text)	198cca4b2c54666f3dece93e5984a036ebf7f44ab583e4f0ba16afe4f70b7cf3
 linux/drivers/gpu/drm/nouveau/nvkm/subdev/volt/priv.h	MIT (SPDX)	f23235b001705368283e4a5ea17300650668c25c8568b3fafe46e7e97cef4884
-linux/include/uapi/drm/nouveau_drm.h	MIT (licence text)	2758ed28465a923c5a0eb1c2d2a4af7b43a7fc52e98b38723924a3fae48ccc39
