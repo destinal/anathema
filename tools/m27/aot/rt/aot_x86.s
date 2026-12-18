@@ -239,3 +239,39 @@ Ltyped_resume:
 	ud2
 	.globl _aot_enter_typed_end
 _aot_enter_typed_end:
+
+# setjmp for lifted code, reached by jmp from its bridge: rdi = cpu, esi = which setjmp, [rsp] = the return address
+# into the lifted function that called it. An x86 setjmp would save the bridge's frame, gone before arm code
+# longjmps; this saves the lifted caller's: callee-saved registers, rsp after the return, the return address
+# (aot_setjmp_c adds a copy of its frame). aot_sjmp_resume returns from that call a second time.
+	.globl _aot_setjmp
+	.p2align 4
+_aot_setjmp:
+	mov rax, [rsp]
+	lea rdx, [rsp+8]
+	sub rsp, 72
+	mov [rsp+0], rbx
+	mov [rsp+8], rbp
+	mov [rsp+16], r12
+	mov [rsp+24], r13
+	mov [rsp+32], r14
+	mov [rsp+40], r15
+	mov [rsp+48], rdx
+	mov [rsp+56], rax
+	mov rdx, rsp
+	call _aot_setjmp_c
+	add rsp, 72
+	ret
+
+# void aot_sjmp_resume(const u64 regs[8]): the registers _aot_setjmp saved, in its order
+	.globl _aot_sjmp_resume
+	.p2align 4
+_aot_sjmp_resume:
+	mov rbx, [rdi+0]
+	mov rbp, [rdi+8]
+	mov r12, [rdi+16]
+	mov r13, [rdi+24]
+	mov r14, [rdi+32]
+	mov r15, [rdi+40]
+	mov rsp, [rdi+48]
+	jmp qword ptr [rdi+56]

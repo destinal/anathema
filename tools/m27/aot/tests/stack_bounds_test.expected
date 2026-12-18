@@ -1,0 +1,5 @@
+main thread: sp inside the reported stack, size ok
+go's check: ok
+pthread_create thread: sp inside the reported stack, size ok
+go's check: ok
+dispatch worker thread: sp inside the reported stack, size ok

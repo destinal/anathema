@@ -64,6 +64,8 @@ pub struct In<'a> {
     pub targets: Vec<(usize, String)>,
     /// generic bridges: an asm stub each
     pub generic: Vec<(usize, String)>,
+    /// setjmp bridges: (index, which: bridge::Kind::SetJmp)
+    pub setjmp: Vec<(usize, u8)>,
     /// stret partners of msgSend bridges: (index, symbol)
     pub stret: Vec<(usize, String)>,
     /// fatal bridges: (index, name as given to aot_fatal_call)
@@ -247,6 +249,17 @@ pub fn emit(g: &In) -> Result<Vec<u8>, String> {
         t.extend_from_slice(&[0; 4]);
         t.push(0xe9);
         trel.push((t.len() as u64, "_aot_call_generic".into(), R_BRANCH));
+        t.extend_from_slice(&[0; 4]);
+    }
+
+    // setjmp bridges: mov esi, which; jmp _aot_setjmp (it saves the state of the lifted code that called the bridge)
+    for &(i, how) in &g.setjmp {
+        align(&mut t, 16, 0x90);
+        tsyms.push((format!("_B_{i}"), t.len() as u64));
+        t.push(0xbe);
+        t.extend_from_slice(&(how as u32).to_le_bytes());
+        t.push(0xe9);
+        trel.push((t.len() as u64, "_aot_setjmp".into(), R_BRANCH));
         t.extend_from_slice(&[0; 4]);
     }
 
