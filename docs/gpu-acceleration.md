@@ -88,6 +88,13 @@ from us (the gate checks for display pipes and for the CoreDisplay preferences).
   desktop's own processes and apps that did not opt in get none, `ANATHEMA_METAL=1 mtltest` gets it and passes.
 - `gpu=std` with the same kexts and no GPU boot-args, with and without AnathemaFB (`anfb=5`): desktop as before,
   IONDRVFramebuffer or AnathemaFB's bochs backend, no display pipes, no Metal plugin named.
+- Plain `virtio-vga` and `virtio-vga-gl` (Venus offered by the host), AnathemaFB with `anfb=5` as release sticks have
+  it, no other switches: AnathemaFB drives the display, VIRGL is not negotiated and no AnathemaVirtGPU service exists,
+  AnathemaGA attaches without display pipes or a Metal plugin, Software compositor, desktop as before.
+- `anvgpustrict=1`: held-back host-visible ranges stay held back (anvgpu-remap-test), Vulkan windows still draw.
+- Main differs from these sticks on std VGA in one way: AnathemaGA there no longer offers display pipes
+  (IOAccelDisplayPipeCapabilities); IOPresentment is off on release disks anyway (fix39/fix40), and the desktop is the
+  same with and without AnathemaFB.
 
 ## Known limits
 
