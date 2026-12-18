@@ -163,6 +163,9 @@ impl AssetLayout {
     }
 }
 
+/// Connections that fetch a download store's blocks ahead of an extraction.
+const PREFETCH_CONNECTIONS: usize = 4;
+
 /// Two wanted ranges this close together are fetched as one: a request costs more than the bytes between them
 /// (and Apple's chunk list blocks are 10 MiB anyway).
 pub const MERGE_GAP: u64 = 10 << 20;
@@ -1243,6 +1246,32 @@ pub fn extract(src: &str, out: &Path, opts: &ExtractOpts) -> Result<()> {
         }
         Ok(if opts.parts.is_empty() { PARTS.iter().map(|(p, _)| p.to_string()).collect() } else { opts.parts.clone() })
     };
+    if crate::blockstore::Store::is_store(Path::new(src)) {
+        // a download store: what the parts need is fetched on several connections ahead of the extraction, in the
+        // order it reads it (system payload members first), so downloading and decoding overlap
+        let parts = installer_parts()?;
+        let store = crate::blockstore::Store::shared(Path::new(src))?;
+        let plan = installer_plan(store.clone(), &parts)?;
+        let missing = store.missing_bytes(&store.blocks_for(&plan));
+        let ahead = (missing > 0).then(|| {
+            eprintln!("fetching {:.2} GB of the package while extracting", missing as f64 / 1e9);
+            let s = store.clone();
+            std::thread::spawn(move || s.ensure(&plan, PREFETCH_CONNECTIONS, &mut |_, _| {}))
+        });
+        let r = installer(src, out, &work, opts, &parts);
+        if let Some(h) = ahead {
+            store.stop();
+            if let Ok(Err(e)) = h.join() {
+                if r.is_ok() && e.to_string() != "stopped" {
+                    eprintln!("note: fetching ahead stopped ({e:#}); the extraction fetched what it read itself");
+                }
+            }
+        }
+        let st = store.stats();
+        eprintln!("download store: {:.2} GB in {} requests this run, {} blocks read from disk", st.bytes as f64 / 1e9, st.requests, st.blocks_on_disk);
+        let (results, build, version) = r?;
+        return finish(src, out, results, build, version);
+    }
     if Path::new(src).is_dir() {
         let (results, build, version) = installer(src, out, &work, opts, &installer_parts()?)?;
         return finish(src, out, results, build, version);
