@@ -195,7 +195,22 @@ fn pci_uart() -> Option<(u16, String)> {
                 if class >> 8 == 0x0700 && class & 0xff <= 0x06 && bar0 & 1 != 0 {
                     let off = if id & 0xffff == 0x1c00 { 0xc0 } else { 0 };
                     let base = ((bar0 & !3) + off) as u16;
-                    return Some((base, alloc::format!("pci-uart {:02x}:{:02x}.{} at {:#x}", bus, dev, func, base)));
+                    let freed = release_firmware_pci(bus as usize, dev as usize, func as usize);
+                    // the firmware's PCI driver turns decoding off when its serial driver lets go: I/O space back on
+                    let cmd = rd(bus, dev, func, 4);
+                    outl_cf8(0x8000_0000 | bus << 16 | dev << 11 | func << 8 | 4);
+                    outl_cfc((cmd & 0xffff) | 1);
+                    return Some((
+                        base,
+                        alloc::format!(
+                            "pci-uart {:02x}:{:02x}.{} at {:#x}{}",
+                            bus,
+                            dev,
+                            func,
+                            base,
+                            if freed { " (taken from the firmware's serial driver)" } else { "" }
+                        ),
+                    ));
                 }
             }
         }
@@ -203,9 +218,35 @@ fn pci_uart() -> Option<(u16, String)> {
     None
 }
 
+/// The debug card is ours alone: a firmware terminal on it (OVMF runs one on every serial device) would read what
+/// our client sends. Disconnects the firmware's drivers from that PCI function.
+#[cfg(feature = "hv")]
+fn release_firmware_pci(bus: usize, dev: usize, func: usize) -> bool {
+    let Ok(handles) = boot::find_handles::<super::PciIoLocation>() else { return false };
+    for h in handles {
+        let params = boot::OpenProtocolParams { handle: h, agent: boot::image_handle(), controller: None };
+        let Ok(mut p) = (unsafe { boot::open_protocol::<super::PciIoLocation>(params, boot::OpenProtocolAttributes::GetProtocol) }) else {
+            continue;
+        };
+        let me: *mut super::PciIoLocation = &mut *p;
+        let (mut seg, mut b, mut d, mut f) = (0usize, 0usize, 0usize, 0usize);
+        let st = unsafe { ((*me).get_location)(me, &mut seg, &mut b, &mut d, &mut f) };
+        drop(p);
+        if st.is_success() && seg == 0 && (b, d, f) == (bus, dev, func) {
+            return boot::disconnect_controller(h, None, None).is_ok();
+        }
+    }
+    false
+}
+
 #[cfg(feature = "hv")]
 fn outl_cf8(v: u32) {
     unsafe { asm!("out dx, eax", in("dx") 0xcf8u16, in("eax") v, options(nomem, nostack)) };
+}
+
+#[cfg(feature = "hv")]
+fn outl_cfc(v: u32) {
+    unsafe { asm!("out dx, eax", in("dx") 0xcfcu16, in("eax") v, options(nomem, nostack)) };
 }
 
 #[cfg(feature = "hv")]
@@ -508,6 +549,15 @@ fn listen(c: &mut Con, com1_raised: bool) {
         match ch.port {
             Port::Usb(_) if !usb_due => continue,
             Port::Com1 if com1_raised => {
+                let _tpl = unsafe { boot::raise_tpl(boot::Tpl::NOTIFY) };
+                let t0 = rdtsc();
+                while rdtsc() - t0 < c.tsc_hz / 200 {
+                    ch.poll();
+                }
+            }
+            // the firmware may run a terminal on the card too (OVMF does): hold its timers off the same way
+            #[cfg(feature = "hv")]
+            Port::PciUart(_) if com1_raised => {
                 let _tpl = unsafe { boot::raise_tpl(boot::Tpl::NOTIFY) };
                 let t0 = rdtsc();
                 while rdtsc() - t0 < c.tsc_hz / 200 {
