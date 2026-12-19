@@ -91,9 +91,24 @@ def ensure_server(lab, ble=False):
     if server_up() and ble:
         # BLE commissioning needs the server started with the Bluetooth adapter
         pid = int(open(os.path.join(mdir, "server.pid")).read())
-        os.kill(pid, 15)
-        time.sleep(2)
+        # the server runs in its own session (bwrap + python): stop the whole group, then wait for the port
+        try:
+            os.killpg(pid, 15)
+        except ProcessLookupError:
+            pass
+        for _ in range(20):
+            if not server_up():
+                break
+            time.sleep(0.5)
+        if server_up():
+            sys.exit("an old matter server still holds port 5580; stop it by its PID and retry")
     env = dict(os.environ, MATTER_DIR=mdir)
+    # Matter needs a primary interface for its link-local advertising (else "Network is unreachable"): the one
+    # with the default route unless MATTER_IF says otherwise
+    if not env.get("MATTER_IF"):
+        r = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True).stdout.split()
+        if "dev" in r:
+            env["MATTER_IF"] = r[r.index("dev") + 1]
     if ble:
         env["MATTER_BT"] = env.get("MATTER_BT", "0")
     with open(os.path.join(mdir, "server.out"), "ab") as out:
