@@ -12,6 +12,8 @@ pub struct CoreCmd {
     pub program: PathBuf,
     pub assets: Option<PathBuf>,
     pub env: Vec<(String, String)>,
+    /// extra flags for `build` that only this platform knows it needs
+    pub build_flags: Vec<String>,
 }
 
 #[derive(Clone, Debug)]

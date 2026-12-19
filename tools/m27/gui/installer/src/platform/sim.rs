@@ -335,7 +335,7 @@ impl Platform for Sim {
                 me.parent().and_then(|d| d.parent()).map(|d| d.join("anathema-fake-core")).unwrap_or(beside)
             }
         });
-        CoreCmd { program, assets: None, env }
+        CoreCmd { program, assets: None, env, build_flags: Vec::new() }
     }
     fn translator(&self) -> Translator {
         Translator { backend: "cranelift".into(), glue: "cranelift".into(), available: vec!["c".into(), "cranelift".into()], clang: None, confirmed: false, problem: None }

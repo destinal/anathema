@@ -491,7 +491,13 @@ fn net_watch(sh: &Arc<Shared>) {
         std::thread::sleep(Duration::from_secs(2));
         let ifs = refresh_ifaces(sh);
         let link = ifs.iter().any(|i| i.kind != IfKind::Wifi && i.carrier);
-        let (phase, active) = { let s = sh.state.lock().unwrap(); (s.net.phase.clone(), s.net.active.clone()) };
+        let (phase, active, wifi_known) = { let s = sh.state.lock().unwrap(); (s.net.phase.clone(), s.net.active.clone(), s.net.wifi.iface.is_some()) };
+        // a Wi-Fi adapter that appears later (a USB one plugged in, a driver that took its time) is scanned at once
+        if phase == NetPhase::Offline && !wifi_known && ifs.iter().any(|i| i.kind == IfKind::Wifi) {
+            sh.log("info", "network: a Wi-Fi adapter appeared");
+            let sh = sh.clone();
+            std::thread::spawn(move || wifi_prepare(&sh));
+        }
         match phase {
             NetPhase::Offline if link && !had_link => {
                 sh.log("info", "network: a cable was plugged in");
@@ -841,6 +847,10 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
     }
     build.extend(["--aot-backend".to_string(), tr.backend.clone()]);
     build.extend(["--installed".to_string(), "--size".into(), target.layout.macos.to_string(), "--aot".into(), "all".into(), "--jobs".into(), cpus.max(2).to_string(), "--user".into(), account.user.clone(), "--password-stdin".into()]);
+    if !cmd.build_flags.is_empty() {
+        sh.log("warn", format!("test image: the core is run with {}", cmd.build_flags.join(" ")));
+        build.extend(cmd.build_flags.iter().cloned());
+    }
     if !account.full_name.is_empty() {
         build.extend(["--full-name".to_string(), account.full_name.clone()]);
     }

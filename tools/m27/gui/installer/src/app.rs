@@ -165,6 +165,8 @@ pub struct App {
     pub(crate) manual_tried: bool,
     pub(crate) wifi_password: String,
     pub(crate) wifi_show: bool,
+    /// a join was under way at the last frame (when it fails, the password field takes the keyboard again)
+    pub(crate) wifi_was_joining: bool,
     pub(crate) hidden_ssid: String,
     // check
     pub(crate) open_details: std::collections::HashSet<String>,
@@ -219,6 +221,7 @@ impl App {
             manual_tried: false,
             wifi_password: String::new(),
             wifi_show: false,
+            wifi_was_joining: false,
             hidden_ssid: String::new(),
             open_details: Default::default(),
             agreed_sha256: None,

@@ -464,7 +464,10 @@ impl App {
         w::text(ui, Type::Item, INK, format!("Join “{}”.", net.ssid));
         w::para(ui, Type::Body, INK2, "Enter the Wi-Fi password, as printed on the router or set by whoever runs the network.");
         let r = Field::new("Password").password(!self.wifi_show).error(n.error.as_deref()).width(360.0).show(ui, &mut self.wifi_password);
-        if self.take_focus("Password") {
+        // after a password that did not work, typing goes into the field again without a click
+        let failed = self.wifi_was_joining && n.joining.is_none() && n.error.is_some();
+        self.wifi_was_joining = n.joining.is_some();
+        if self.take_focus("Password") || failed {
             r.request_focus();
         }
         w::tick(ui, &mut self.wifi_show, "Show the password");

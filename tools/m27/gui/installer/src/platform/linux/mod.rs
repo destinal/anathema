@@ -165,7 +165,11 @@ impl Platform for Linux {
     fn core(&self) -> CoreCmd {
         // the build area once there is one, RAM before that (the licence preview is small)
         let tmp = if Path::new(target::WORK).join("tmp").is_dir() { format!("{}/tmp", target::WORK) } else { "/run/anathema/tmp".to_string() };
-        CoreCmd { program: CORE.into(), assets: Some(ASSETS.into()), env: vec![("TMPDIR".into(), tmp), ("HOME".into(), "/root".into())] }
+        // A test image carries runtime objects built on Linux, without the manifest the core insists on. The image
+        // build marks that in /etc/anathema/dev-rt, and only then is the core's check relaxed (it still warns).
+        // A release image has the pinned objects and no marker.
+        let build_flags = if Path::new("/etc/anathema/dev-rt").exists() { vec!["--allow-dev-rt".to_string()] } else { Vec::new() };
+        CoreCmd { program: CORE.into(), assets: Some(ASSETS.into()), env: vec![("TMPDIR".into(), tmp), ("HOME".into(), "/root".into())], build_flags }
     }
     fn translator(&self) -> Translator {
         let tool = format!("{ASSETS}/m27aot");

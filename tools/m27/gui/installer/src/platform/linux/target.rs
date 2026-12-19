@@ -331,7 +331,8 @@ pub fn prepare(disk: &Disk, layout: Layout, note: Note) -> Result<Target, String
     let mapped = crypt_open(&dev_of(3), &key)?;
     run("mke2fs", &["-q", "-t", "ext4", "-m", "0", "-E", "nodiscard,lazy_itable_init=1,lazy_journal_init=1", "-F", &mapped.display().to_string()])?;
     fs::create_dir_all(WORK).map_err(err(WORK))?;
-    run("mount", &["-t", "ext4", "-o", "noatime,nodev,nosuid", &mapped.display().to_string(), WORK])?;
+    // with discard: what the build deletes is given back to the drive (and, in a test VM, to the host)
+    run("mount", &["-t", "ext4", "-o", "noatime,nodev,nosuid,discard", &mapped.display().to_string(), WORK])?;
     for d in ["cache", "out", "tmp"] {
         fs::create_dir_all(Path::new(WORK).join(d)).map_err(err("the build area"))?;
     }
@@ -387,39 +388,42 @@ pub fn write_system(target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + 
         }
     }
     let used: u64 = fs::read_to_string(out.join("apfs.used")).map_err(err("the volume's size"))?.trim().parse().map_err(err("the volume's size"))?;
-    let image = File::open(out.join("apfs.img")).map_err(err("the volume"))?;
+    // opened for writing too: each piece is cut out of the image once it is safely on the drive
+    let image = OpenOptions::new().read(true).write(true).open(out.join("apfs.img")).map_err(err("the volume"))?;
     let dst = OpenOptions::new().read(true).write(true).open(&target.macos_dev).map_err(err("the macOS partition"))?;
     let room = blk_size(&dst)?;
     if used == 0 || used > room || image.metadata().map(|m| m.len()).unwrap_or(0) < used {
         return Err(format!("the volume ({used} bytes) does not fit its partition ({room} bytes)"));
     }
     note(&format!("copying {} to {}", human_size(used), target.macos_dev.display()));
-    let chunk = 8 * MIB as usize;
-    let mut buf = vec![0u8; chunk];
-    let mut done = 0u64;
-    while done < used {
-        let n = (used - done).min(chunk as u64) as usize;
-        image.read_exact_at(&mut buf[..n], done).map_err(err("reading the volume"))?;
-        dst.write_all_at(&buf[..n], done).map_err(err("writing the volume"))?;
-        done += n as u64;
-        progress(done, used);
-    }
-    dst.sync_all().map_err(err("flushing the volume"))?;
-    // no second pass over 27 GB: the first, the last and sixteen blocks in between are read back and compared
-    let mut check = vec![0u8; chunk];
+    // No second pass over 27 GB, and no second copy of it on the drive: the image is moved, not doubled. Each
+    // chunk is written; every sixteenth (and the first and last) is flushed, read back from the drive itself and
+    // compared; then the chunk is punched out of the image, which gives its room in the build area back.
+    let chunk = 16 * MIB as usize;
+    let (mut buf, mut check) = (vec![0u8; chunk], vec![0u8; chunk]);
     let blocks = used.div_ceil(chunk as u64);
-    let picks: Vec<u64> = (0..18).map(|k| k * (blocks - 1) / 17).collect();
-    unsafe { libc::posix_fadvise(dst.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-    for b in picks {
+    let mut checked = 0u64;
+    for b in 0..blocks {
         let off = b * chunk as u64;
         let n = (used - off).min(chunk as u64) as usize;
         image.read_exact_at(&mut buf[..n], off).map_err(err("reading the volume"))?;
-        dst.read_exact_at(&mut check[..n], off).map_err(err("reading the drive back"))?;
-        if buf[..n] != check[..n] {
-            return Err(format!("the drive did not keep what was written to it (at byte {off})"));
+        dst.write_all_at(&buf[..n], off).map_err(err("writing the volume"))?;
+        if b % 16 == 0 || b + 1 == blocks {
+            dst.sync_data().map_err(err("flushing the volume"))?;
+            // forget the cached copy, so the read really comes from the drive
+            unsafe { libc::posix_fadvise(dst.as_raw_fd(), off as libc::off_t, n as libc::off_t, libc::POSIX_FADV_DONTNEED) };
+            dst.read_exact_at(&mut check[..n], off).map_err(err("reading the drive back"))?;
+            if buf[..n] != check[..n] {
+                return Err(format!("the drive did not keep what was written to it (at byte {off})"));
+            }
+            checked += 1;
+            // everything before this point is on the drive: the image may let go of it
+            unsafe { libc::fallocate(image.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, 0, (off + n as u64) as libc::off_t) };
         }
+        progress(off + n as u64, used);
     }
-    note("the volume is on the drive; a sample of it was read back and matches");
+    dst.sync_all().map_err(err("flushing the volume"))?;
+    note(&format!("the volume is on the drive; {checked} of its {blocks} pieces were read back and match"));
 
     note("writing the boot partition");
     let esp = target.esp_dev.display().to_string();
@@ -457,6 +461,16 @@ pub fn finish(target: &Target, ok: bool, note: Note) -> Result<(), String> {
     let size = blk_size(&dev)?;
     if size != target.disk.size || disks::list().iter().find(|d| d.id == target.disk.id).is_none_or(|d| d.serial != target.disk.serial) {
         return Err("the drive changed while it was being installed to".into());
+    }
+    // The build area's blocks are handed back to the drive (TRIM): an SSD gets its spare room back, and what was
+    // there is gone for good. A drive that cannot do this says so and nothing is lost by it.
+    {
+        const BLKDISCARD: libc::c_ulong = 0x1277;
+        let area = layout_parts(size / SECTOR, &target.layout, [[0; 16]; 3], false);
+        let range = [area[2].first * SECTOR, (area[2].last + 1 - area[2].first) * SECTOR];
+        if unsafe { libc::ioctl(dev.as_raw_fd(), BLKDISCARD as libc::Ioctl, &range) } == 0 {
+            note("the build area was given back to the drive");
+        }
     }
     if ok {
         note("marking the drive bootable");
