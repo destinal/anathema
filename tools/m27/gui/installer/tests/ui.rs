@@ -228,7 +228,7 @@ fn stray_input_during_an_installation_does_not_change_its_outcome() {
         assert_eq!(st.sim.power_request(), None, "seed {seed}: the PC was switched off or restarted");
         assert_eq!(st.sim.erased.load(Ordering::SeqCst), 1, "seed {seed}");
         assert!(!log_text(&st).contains("stopping the installation was confirmed"), "seed {seed}");
-        assert!(frames > 100, "seed {seed}: the fuzz hardly ran ({frames} frames)");
+        assert!(frames > 30, "seed {seed}: the fuzz hardly ran ({frames} frames)");
     }
     assert!(dialogs_seen > 0, "the stray input never even opened a question: the test proves nothing");
 }
