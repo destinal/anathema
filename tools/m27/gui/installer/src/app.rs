@@ -550,21 +550,23 @@ impl App {
         }
         let n = &self.snap.net;
         let status = match (&n.phase, &n.apple) {
-            (NetPhase::Online, Reach::Ok) => match n.active_kind() {
-                Some(IfKind::Wifi) => "Connected by Wi-Fi",
-                Some(IfKind::Tether) => "Connected through a phone",
-                _ => "Connected by cable",
+            (NetPhase::Online, Reach::Ok) => match (n.active_kind(), n.wifi.connected.as_deref()) {
+                // the network's name too, when it is short enough to leave the bar readable
+                (Some(IfKind::Wifi), Some(name)) if name.chars().count() <= 20 && rect.width() >= 1100.0 => format!("Connected by Wi-Fi ({name})"),
+                _ => format!("Connected {}", n.connection_words()),
             },
-            (NetPhase::Online, Reach::Unknown | Reach::Checking) => "Checking the connection",
-            (NetPhase::Online, _) => "Apple is out of reach",
-            (NetPhase::Offline, _) => "Not connected",
-            _ => "Connecting",
+            (NetPhase::Online, Reach::Unknown | Reach::Checking) => "Checking the connection".to_string(),
+            (NetPhase::Online, _) => "Apple is out of reach".to_string(),
+            (NetPhase::Offline, _) => "Not connected".to_string(),
+            _ => "Connecting".to_string(),
         };
         let kb = crate::keymap::find(&self.layout_id).map(|l| l.name).unwrap_or("English (US)");
         let right = match &self.debug_note {
             Some(d) => format!("{d}  /  {kb}  /  {status}"),
             None => format!("{kb}  /  {status}"),
         };
+        // readable by tests and the debug port, like every control
+        w::status(ui, &right, Rect::from_min_max(pos2(rect.center().x, rect.min.y), rect.max));
         ui.painter().text(pos2(rect.max.x - S16, rect.center().y - 1.0), Align2::RIGHT_CENTER, right, font(Type::SysBody), MUTED);
         act
     }
@@ -590,7 +592,9 @@ impl App {
         // the footer of the sidebar: what is being installed, and this installer's own version
         let y = rect.max.y - 4.0;
         ui.painter().text(pos2(rect.min.x, y), Align2::LEFT_BOTTOM, format!("{} ({})", self.snap.versions.macos, self.snap.versions.macos_build), font(Type::SysSmall), MUTED);
-        ui.painter().text(pos2(rect.min.x, y - 20.0), Align2::LEFT_BOTTOM, format!("Anathema {}", self.snap.versions.release), font(Type::SysSmall), MUTED);
+        // the engine is named beside the release: it is built from a branch, not taken from the release's bundle
+        ui.painter().text(pos2(rect.min.x, y - 20.0), Align2::LEFT_BOTTOM, format!("Engine {}", self.snap.versions.engine_short()), font(Type::SysSmall), MUTED);
+        ui.painter().text(pos2(rect.min.x, y - 40.0), Align2::LEFT_BOTTOM, format!("Anathema {}", self.snap.versions.release), font(Type::SysSmall), MUTED);
     }
 
     fn dialogs(&mut self, ctx: &egui::Context, armed: bool, escape: bool) {
@@ -633,7 +637,7 @@ impl App {
             Dialog::About => {
                 let mut close = escape;
                 let (v, t) = (self.snap.versions.clone(), self.snap.translator.clone());
-                w::modal(ctx, "about", "About this installer", 560.0, |ui| {
+                w::modal(ctx, "about", "About this installer", 640.0, |ui| {
                     // what someone reads out when reporting a bug: names in the system face, hashes in mono
                     let row = |ui: &mut Ui, label: &str, value: &str, mono: &str| {
                         ui.horizontal(|ui| {
@@ -651,7 +655,9 @@ impl App {
                     ui.spacing_mut().item_spacing.y = S4;
                     row(ui, "Anathema", &v.release, "");
                     row(ui, "macOS", &v.macos.replace("macOS ", ""), &v.macos_build);
-                    row(ui, "Engine", "", &v.engine_commit);
+                    row(ui, "Parts", &format!("Kexts, loader, companion app: bundle {}", v.bundle), "");
+                    row(ui, "Engine", "Built from a branch", &v.engine_commit);
+                    row(ui, "Holds", "", &v.engine_contains);
                     row(ui, "Installer", &v.installer, &format!("{}  {}", v.installer_commit, v.built));
                     row(ui, "Translator", if t.backend == "cranelift" { "Cranelift" } else { &t.backend }, &match (&t.problem, t.glue.as_str()) {
                         (Some(p), _) => p.clone(),

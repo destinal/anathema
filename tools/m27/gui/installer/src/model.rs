@@ -129,6 +129,19 @@ impl NetState {
     pub fn ready(&self) -> bool {
         self.phase == NetPhase::Online && self.apple == Reach::Ok
     }
+    /// How this PC is connected, in the words the menu bar and the network screen use: "by Ethernet" (a USB
+    /// network adapter is Ethernet too), "by Wi-Fi", or "via …" for a phone or another device sharing its
+    /// connection over USB, named when its kind is known.
+    pub fn connection_words(&self) -> &'static str {
+        let active = self.active.as_ref().and_then(|a| self.ifaces.iter().find(|i| &i.name == a));
+        match active.map(|i| (i.kind, i.driver.as_str())) {
+            Some((IfKind::Wifi, _)) => "by Wi-Fi",
+            Some((IfKind::Tether, "ipheth")) => "via iPhone tethering",
+            Some((IfKind::Tether, "rndis_host")) => "via Android tethering",
+            Some((IfKind::Tether, _)) => "via tethered device",
+            _ => "by Ethernet",
+        }
+    }
     pub fn active_kind(&self) -> Option<IfKind> {
         let a = self.active.as_ref()?;
         self.ifaces.iter().find(|i| &i.name == a).map(|i| i.kind)
@@ -304,10 +317,14 @@ pub struct Translator {
 // ---- versions: what someone reads out when reporting a bug ------------------------------------------------------
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Versions {
-    /// the Anathema release this installs, from the core bundle's own metadata ("beta1 (bundle v6.3)")
+    /// the Anathema release this installs, from the core bundle's own description ("beta1")
     pub release: String,
-    /// the commit the engine (anathema-core) was built from
+    /// the bundle the kexts, the loader and the companion app were taken from ("v6.3")
+    pub bundle: String,
+    /// the commit the engine (anathema-core and the translator) was built from: this checkout, not the bundle
     pub engine_commit: String,
+    /// what that commit holds beyond main ("main 8714498c + #342 #347 …"), from image/engine.txt
+    pub engine_contains: String,
     /// this program: its version, the commit it was built from, and when
     pub installer: String,
     pub installer_commit: String,
@@ -319,9 +336,13 @@ pub struct Versions {
 }
 
 impl Versions {
-    /// "Anathema beta1 (bundle v6.3), macOS 27.3 (26C62)"
+    /// "Anathema beta1 (engine 8bfd9b3a), macOS 27.3 (26C62)"
     pub fn line(&self) -> String {
-        format!("Anathema {}, {} ({})", self.release, self.macos, self.macos_build)
+        format!("Anathema {} (engine {}), {} ({})", self.release, self.engine_short(), self.macos, self.macos_build)
+    }
+    pub fn engine_short(&self) -> &str {
+        let c = self.engine_commit.split('+').next().unwrap_or_default();
+        if c.len() > 8 && c.bytes().all(|b| b.is_ascii_hexdigit()) { &c[..8] } else { &self.engine_commit }
     }
     /// The parts every platform knows: this program and the macOS it installs.
     pub fn of_this_program() -> Versions {

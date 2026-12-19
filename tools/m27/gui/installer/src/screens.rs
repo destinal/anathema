@@ -187,10 +187,12 @@ impl App {
             (NetPhase::Connecting(_), _) => return w::waiting(ui, "Connecting…", "Asking the network for an address. This takes a few seconds."),
             (NetPhase::Online, Reach::Unknown | Reach::Checking) => return w::waiting(ui, "Connected. Checking Apple’s servers…", "Making sure macOS can be downloaded from here."),
             (NetPhase::Online, Reach::Ok) => {
-                let how = match n.active_kind() {
-                    Some(IfKind::Wifi) => format!("This PC is on the Wi-Fi network “{}”", n.wifi.connected.clone().unwrap_or_default()),
-                    Some(IfKind::Tether) => "This PC uses a phone’s connection, shared over USB".to_string(),
-                    _ => "This PC is on the network by cable".to_string(),
+                let how = match (n.active_kind(), n.connection_words()) {
+                    (Some(IfKind::Wifi), _) => format!("This PC is on the Wi-Fi network “{}”", n.wifi.connected.clone().unwrap_or_default()),
+                    (Some(IfKind::Tether), "via iPhone tethering") => "This PC uses an iPhone’s connection, shared over USB".to_string(),
+                    (Some(IfKind::Tether), "via Android tethering") => "This PC uses an Android phone’s connection, shared over USB".to_string(),
+                    (Some(IfKind::Tether), _) => "This PC uses a tethered device’s connection, shared over USB".to_string(),
+                    _ => "This PC is connected by Ethernet".to_string(),
                 };
                 w::text(ui, Type::State, INK, "Connected.");
                 w::para(ui, Type::Title, INK2, format!("{how}, and Apple’s servers can be reached."));
@@ -235,7 +237,7 @@ impl App {
 
         // ---- the ways to connect
         w::rule(ui);
-        w::text_nowrap(ui, Type::SysHeading, INK, "Cable");
+        w::text_nowrap(ui, Type::SysHeading, INK, "Ethernet");
         let wired: Vec<&Iface> = n.ifaces.iter().filter(|i| i.kind != IfKind::Wifi).collect();
         let linked = wired.iter().any(|i| i.carrier);
         let line = if wired.is_empty() {
@@ -403,7 +405,7 @@ impl App {
                     let label = match i.kind {
                         IfKind::Wifi => "Wi-Fi",
                         IfKind::Tether => "Phone",
-                        IfKind::Wired => "Cable",
+                        IfKind::Wired => "Ethernet",
                     };
                     let mut on = self.manual_iface == i.name;
                     if w::tick(ui, &mut on, label).clicked() {

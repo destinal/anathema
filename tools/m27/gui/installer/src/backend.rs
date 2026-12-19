@@ -146,7 +146,7 @@ impl Backend {
             Some(p) => sh.log("error", format!("self-test: the translator is not usable: {p}")),
         }
         let versions = sh.platform.versions();
-        sh.log("info", format!("{}; engine {}; installer {} ({}, {}); image {}", versions.line(), versions.engine_commit, versions.installer, versions.installer_commit, versions.built, if versions.image_id.is_empty() { "none" } else { &versions.image_id }));
+        sh.log("info", format!("{}; kexts, loader and companion app from bundle {}; engine {} holds {}; installer {} ({}, {}); image {}", versions.line(), versions.bundle, versions.engine_commit, versions.engine_contains, versions.installer, versions.installer_commit, versions.built, if versions.image_id.is_empty() { "none" } else { &versions.image_id }));
         sh.set(|s| {
             s.hw.ram_mib = ram;
             s.hw.cpus = cpus;
@@ -193,7 +193,8 @@ fn run(sh: &Arc<Shared>, cmd: Cmd) {
             }
         }),
         Cmd::NetStatic(iface, ip) => guarded(&sh.busy_net, || net_static(sh, &iface, ip)),
-        Cmd::WifiScan => wifi_scan(sh),
+        // also looks again for adapters that cannot work as they are (a cable having worked, nobody looked yet)
+        Cmd::WifiScan => wifi_prepare(sh),
         Cmd::WifiJoin(net, password) => {
             sh.secret(&password);
             guarded(&sh.busy_net, || wifi_join(sh, net, &password))
@@ -478,6 +479,9 @@ fn fetch_b43(sh: &Arc<Shared>, legacy: bool) {
             s.net.wifi.error = Some(format!("The firmware could not be fetched: {e}."));
         }
     });
+    if let Err(e) = &r {
+        sh.log("warn", format!("b43 firmware: {e}"));
+    }
     if r.is_ok() {
         sh.log("info", "b43 firmware: installed, the driver was reloaded");
         wifi_prepare(sh);

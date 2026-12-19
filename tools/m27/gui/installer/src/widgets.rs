@@ -156,6 +156,11 @@ pub fn link(ui: &mut Ui, label: &str) -> Response {
     link_styled(ui, label, true, true)
 }
 
+/// A line of status text that is painted, not a control: listed for tests and the debug port all the same.
+pub fn status(ui: &Ui, text: &str, rect: Rect) {
+    register(ui, "status", text, rect, false, false);
+}
+
 /// The program's name at the left of the menu bar: bold, and a menu item like the others.
 pub fn menu_title(ui: &mut Ui, label: &str) -> Response {
     let galley = ui.painter().layout_no_wrap(label.to_string(), font(Type::SysCaption), INK);

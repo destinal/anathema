@@ -14,11 +14,12 @@ const ASSETS: &str = "/opt/anathema/assets";
 /// shipped: it is fetched and extracted here, on the user's PC, the way Debian's firmware-b43-installer does it.
 const B43: (&str, &[&str], &str, &str) = (
     "broadcom-wl-5.100.138.tar.bz2",
-    &["http://mirror2.openwrt.org/sources/broadcom-wl-5.100.138.tar.bz2", "https://github.com/minios-linux/b43-firmware/releases/download/b43-firmware/broadcom-wl-5.100.138.tar.bz2"],
+    // plain HTTP on purpose: the image has no TLS client of its own, and the file is accepted only by its digest
+    &["http://mirror2.openwrt.org/sources/broadcom-wl-5.100.138.tar.bz2", "http://sources.openwrt.org/broadcom-wl-5.100.138.tar.bz2"],
     "f1e7067aac5b62b67b8b6e4c517990277804339ac16065eb13c731ff909ae46f",
     "broadcom-wl-5.100.138/linux/wl_apsta.o",
 );
-const B43_LEGACY: (&str, &[&str], &str, &str) = ("wl_apsta-3.130.20.0.o", &["http://downloads.openwrt.org/sources/wl_apsta-3.130.20.0.o"], "7dba610b1d96dd14e901bcbce14cd6ecd1b1ac6f5c0035b0d6b6dc46a7c3ef90", "wl_apsta-3.130.20.0.o");
+const B43_LEGACY: (&str, &[&str], &str, &str) = ("wl_apsta-3.130.20.0.o", &["http://mirror2.openwrt.org/sources/wl_apsta-3.130.20.0.o", "http://sources.openwrt.org/wl_apsta-3.130.20.0.o"], "7dba610b1d96dd14e901bcbce14cd6ecd1b1ac6f5c0035b0d6b6dc46a7c3ef90", "wl_apsta-3.130.20.0.o");
 
 pub struct Linux {
     net: net::Net,
@@ -91,8 +92,9 @@ impl Platform for Linux {
         let file = dir.join(name);
         note("Downloading Broadcom's driver package");
         let mut got = false;
-        for url in urls {
-            let ok = Command::new("wget").args(["-q", "-T", "30", "-O"]).arg(&file).arg(url).stdin(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+        // each source twice: the mirrors are slow and drop a connection now and then
+        for url in urls.iter().flat_map(|u| [u, u]) {
+            let ok = Command::new("wget").args(["-q", "-T", "60", "-O"]).arg(&file).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
             let digest = out("sha256sum", &[&file.display().to_string()]);
             if ok && digest.split_whitespace().next() == Some(sha) {
                 got = true;
@@ -188,7 +190,7 @@ impl Platform for Linux {
         // written by the image build from the bundle's own metadata and the checkout it was built from
         let v: serde_json::Value = std::fs::read_to_string("/etc/anathema/versions.json").ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("not recorded").to_string();
-        Versions { release: get("release"), engine_commit: get("engine_commit"), image_id: std::fs::read_to_string("/etc/anathema/image-id").unwrap_or_default().trim().to_string(), ..Versions::of_this_program() }
+        Versions { release: get("release"), bundle: get("bundle"), engine_commit: get("engine_commit"), engine_contains: get("engine_contains"), image_id: std::fs::read_to_string("/etc/anathema/image-id").unwrap_or_default().trim().to_string(), ..Versions::of_this_program() }
     }
     fn temp_dir(&self) -> PathBuf {
         "/run/anathema/tmp".into()

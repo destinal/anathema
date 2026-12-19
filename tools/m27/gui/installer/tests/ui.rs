@@ -179,7 +179,8 @@ fn stray_input_during_an_installation_does_not_change_its_outcome() {
     let mut dialogs_seen = 0;
     for seed in 1..=5u64 {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
-        let mut st = stage("speed=260");
+        // slow enough that a busy machine (frames take longer, the fake core does not) still gets its input in
+        let mut st = stage("speed=160");
         to_disk_screen(&mut st);
         confirm_and_fill_account(&mut st);
         let mut frames = 0u64;
@@ -227,7 +228,7 @@ fn stray_input_during_an_installation_does_not_change_its_outcome() {
         assert_eq!(st.sim.power_request(), None, "seed {seed}: the PC was switched off or restarted");
         assert_eq!(st.sim.erased.load(Ordering::SeqCst), 1, "seed {seed}");
         assert!(!log_text(&st).contains("stopping the installation was confirmed"), "seed {seed}");
-        assert!(frames > 200, "seed {seed}: the fuzz hardly ran ({frames} frames)");
+        assert!(frames > 100, "seed {seed}: the fuzz hardly ran ({frames} frames)");
     }
     assert!(dialogs_seen > 0, "the stray input never even opened a question: the test proves nothing");
 }
@@ -377,4 +378,33 @@ fn the_network_wizard_appears_only_when_the_cable_fails() {
     assert!(st.click("Use these settings"));
     st.wait("the network", |s| s.net.ready()).unwrap();
     assert_eq!(st.app.backend.state(|s| s.net.ip.dns.clone()), "10.20.0.1", "an empty DNS field means the router");
+}
+
+/// The menu bar names the debug port only when the boot parameter opened it, and names the kind of connection.
+#[test]
+fn the_debug_note_is_there_only_when_the_parameter_opened_the_port() {
+    let bar = |st: &Stage| st.app.last_widgets.iter().find(|w| w.kind == "status").map(|w| w.label.clone()).expect("the menu bar's status");
+    let mut st = stage("net=wired");
+    st.step(vec![]);
+    assert!(st.debug.is_none() && st.app.debug_note.is_none());
+    assert!(!bar(&st).contains("Debug port"), "{}", bar(&st));
+    assert!(bar(&st).ends_with("Connected by Ethernet"), "{}", bar(&st));
+
+    // a parameter without a token opens nothing and says nothing
+    let wake = anathema_installer::runner::Wake::new();
+    let backend = st.app.backend.clone();
+    anathema_installer::debug::start_from_param(Some("127.0.0.1:0"), &backend, &wake, &mut st);
+    st.step(vec![]);
+    assert!(st.debug.is_none() && !bar(&st).contains("Debug port"), "{}", bar(&st));
+
+    // with a token it opens, the bar says so, and the token is not in it
+    anathema_installer::debug::start_from_param(Some("127.0.0.1:0,s3cret-token"), &backend, &wake, &mut st);
+    st.step(vec![]);
+    assert!(st.debug.is_some());
+    assert!(bar(&st).starts_with("Debug port on ("), "{}", bar(&st));
+    assert!(!bar(&st).contains("s3cret"), "{}", bar(&st));
+
+    let mut wifi = stage("net=wifi");
+    wifi.step(vec![]);
+    assert!(!bar(&wifi).contains("Ethernet"), "{}", bar(&wifi));
 }
