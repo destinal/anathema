@@ -2680,10 +2680,10 @@ index 0000000..a17410b
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_va.c b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_va.c
 new file mode 100644
-index 0000000..fd75c59
+index 0000000..37cd8f0
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_va.c
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,212 @@
 +/*
 + * Copyright © 2024 Collabora Ltd. and Red Hat Inc.
 + * Copyright 2026 Anathema contributors
@@ -2698,6 +2698,8 @@ index 0000000..fd75c59
 +#include "vk_log.h"
 +
 +#include <inttypes.h>
++
++#define ANATHEMA_HUGE_PAGE_B (2ull * 1024 * 1024)
 +
 +static VkResult MUST_CHECK
 +alloc_heap_addr_locked(struct nvkmd_anathema_dev *dev,
@@ -2783,6 +2785,13 @@ index 0000000..fd75c59
 +
 +   assert(util_is_power_of_two_or_zero64(align_B));
 +   align_B = MAX2(align_B, _dev->pdev->bind_align_B);
++
++   /* RM reserves 2 MiB and more in pages of 2 MiB.  It moves an address that
++    * isn't aligned to them down and rounds the size up, so such a range has to
++    * have whole 2 MiB pages for itself.
++    */
++   if (size_B >= ANATHEMA_HUGE_PAGE_B)
++      align_B = MAX2(align_B, ANATHEMA_HUGE_PAGE_B);
 +   size_B = align64(size_B, align_B);
 +
 +   assert((fixed_addr == 0) == !(flags & NVKMD_VA_ALLOC_FIXED));

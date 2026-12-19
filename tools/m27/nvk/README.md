@@ -14,8 +14,11 @@ the same as lavapipe's, byte for byte. No window system support yet.
 
 Prepared for a second set of runs, none of it run on a card yet: `nvkwork`'s parts `big` (buffers from 2 MiB to 1 GiB, 128 at once, a
 sparse buffer in 64 KiB pieces), `burn` and `--seconds` (longer work), `pair` (two programs at once) and `fault` (a shader that writes
-where nothing is mapped, while a second program draws). `big` needs NVClean's mapping in 4 KiB steps: with 326bdddb99c2's driver code the
-model of RM refuses 16 of its mappings.
+where nothing is mapped, while a second program draws). NVK binds in 64 KiB steps and reserves 2 MiB and more in whole 2 MiB
+pages, because that is what RM does with a range at a fixed address. `big` also needs a fix in NVClean: 326bdddb99c2 cannot map a piece
+of a video buffer of 2 MiB or more at an offset that does not match the address. The same goes for one of the 164 cases below,
+`resolve_image.whole.8_bit_bind_offset`. A first run on af85736cb815, a build with that fix, stopped after one start on 2026-12-19: NVK's
+16 steps passed, the driver's own test of mappings in 4 KiB steps did not.
 
 `cts/` builds part of Khronos' conformance tests (VK-GL-CTS, tag vulkan-cts-1.4.7.2, Apache-2.0, fetched separately) for Linux and
 x86_64 macOS without a window system. `cts/lists` has 164 cases with the result expected of each: "not supported" is NVK's own answer on
