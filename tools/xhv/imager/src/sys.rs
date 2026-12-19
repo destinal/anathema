@@ -33,13 +33,66 @@ pub fn early_mounts() {
 }
 
 /// To the kernel console (serial and screen: the UKI's command line has console=tty0 console=ttyS0,115200).
+/// To the screen and the serial port both (/dev/console is only the last console= on the command line).
 pub fn console(s: &str) {
-    if let Ok(mut f) = fs::OpenOptions::new().write(true).open("/dev/console") {
-        let _ = f.write_all(s.replace('\n', "\r\n").as_bytes());
-        let _ = f.write_all(b"\r\n");
-    } else {
+    let text = s.replace('\n', "\r\n");
+    let mut any = false;
+    for dev in ["/dev/tty0", "/dev/ttyS0"] {
+        if let Ok(mut f) = fs::OpenOptions::new().write(true).open(dev) {
+            any |= f.write_all(text.as_bytes()).and_then(|_| f.write_all(b"\r\n")).is_ok();
+        }
+    }
+    if !any {
         eprintln!("{s}");
     }
+}
+
+/// What the network looks like, for a failure screen: every interface (driver, link, MAC) and every PCI network
+/// controller with the driver bound to it, or none.
+pub fn net_state() -> String {
+    let rd = |p: String| fs::read_to_string(p).map(|v| v.trim().to_string()).unwrap_or_default();
+    let mut out = String::new();
+    let mut ifs: Vec<String> = fs::read_dir("/sys/class/net").into_iter().flatten().flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != "lo").collect();
+    ifs.sort();
+    if ifs.is_empty() {
+        out.push_str("no network interface at all\n");
+    }
+    for i in &ifs {
+        let drv = fs::read_link(format!("/sys/class/net/{i}/device/driver"))
+            .map(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())
+            .unwrap_or_default();
+        out.push_str(&format!("{i}: driver {drv}, link {}, carrier {}, mac {}\n",
+            rd(format!("/sys/class/net/{i}/operstate")), rd(format!("/sys/class/net/{i}/carrier")),
+            rd(format!("/sys/class/net/{i}/address"))));
+    }
+    for d in fs::read_dir("/sys/bus/pci/devices").into_iter().flatten().flatten() {
+        let p = d.path();
+        let class = rd(format!("{}/class", p.display()));
+        if !class.starts_with("0x02") {
+            continue;
+        }
+        let drv = fs::read_link(p.join("driver"))
+            .map(|x| x.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())
+            .unwrap_or_else(|_| String::from("NO DRIVER"));
+        out.push_str(&format!("pci {} {}:{} class {} driver {}\n", d.file_name().to_string_lossy(),
+            rd(format!("{}/vendor", p.display())).trim_start_matches("0x"),
+            rd(format!("{}/device", p.display())).trim_start_matches("0x"), class, drv));
+    }
+    out
+}
+
+/// Holds a failure on screen: up to `secs`, or until Enter on the keyboard.
+pub fn hold(secs: u64) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok(mut f) = fs::File::open("/dev/tty0") {
+            let mut b = [0u8; 1];
+            let _ = std::io::Read::read(&mut f, &mut b);
+            let _ = tx.send(());
+        }
+    });
+    let _ = rx.recv_timeout(Duration::from_secs(secs));
 }
 
 /// A glob as modules.alias uses it: `*`, `?` and `[...]`.

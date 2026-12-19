@@ -41,6 +41,7 @@ test PC's MAC (`dhcp-ignore=tag:!lab`), serves no DNS (port=0) and changes nothi
 
 import argparse
 import datetime
+import glob
 import re
 import hashlib
 import struct
@@ -273,12 +274,21 @@ def imager_build(lab, a):
         entries.append((f"lib/modules/{kver}/{rel}", 0o100644, data))
         deplines.append(f"{rel}: " + " ".join(dep[d][0] for d in dep[m][1]))
     aliases = [l for l in open(os.path.join(mdir, "modules.alias")) if l.split()[-1].replace("-", "_") in want]
+    # NIC firmware the module set may ask for (Realtek RTL8111/8168 patches; the kernel reads .zst itself)
+    fwdirs = set()
+    for fw in sorted(glob.glob("/usr/lib/firmware/rtl_nic/*")):
+        if "lib/firmware/rtl_nic" not in fwdirs:
+            entries += [("lib/firmware", 0o40755, None), ("lib/firmware/rtl_nic", 0o40755, None)]
+            fwdirs.add("lib/firmware/rtl_nic")
+        entries.append((f"lib/firmware/rtl_nic/{os.path.basename(fw)}", 0o100644, open(fw, "rb").read()))
     entries.append((f"lib/modules/{kver}/modules.dep", 0o100644, ("\n".join(deplines) + "\n").encode()))
     entries.append((f"lib/modules/{kver}/modules.alias", 0o100644, "".join(aliases).encode()))
     work = os.path.join(lab, "imager", "uki")
     os.makedirs(work, exist_ok=True)
     open(os.path.join(work, "initrd"), "wb").write(cpio_newc(entries))
-    open(os.path.join(work, "cmdline"), "w").write(f"console=tty0 console=ttyS0,115200 xhv.server={a.server} panic=10 quiet\0")
+    # the screen last, so it is /dev/console; a large built-in font so a photo of the screen is readable
+    open(os.path.join(work, "cmdline"), "w").write(
+        f"console=ttyS0,115200 console=tty0 fbcon=font:TER16x32 loglevel=4 xhv.server={a.server} panic=10\0")
     open(os.path.join(work, "osrel"), "w").write('NAME="xhv imager"\nID=xhv-imager\n')
     shutil.copyfile(kpath, os.path.join(work, "linux"))
     stub = a.stub or "/usr/lib/systemd/boot/efi/linuxx64.efi.stub"

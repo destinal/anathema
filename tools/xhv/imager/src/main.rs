@@ -447,7 +447,14 @@ fn main() {
     say!("xhv-imager: lab disk imager (never shipped)");
     let t0 = Instant::now();
     if let Err(e) = run() {
-        say!("imager: stopped: {}", e);
+        let state = sys::net_state();
+        // bring-up: keep the failure on screen (big font from the command line) instead of powering off at once
+        say!("\n\n==================== IMAGER STOPPED ====================\n{}\n\n{}\nnothing was written to any disk.\nkeeping this on screen for 10 minutes; Enter powers off now.\n=======================================================", e, state);
+        let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        if let Some(srv) = cmdline.split_whitespace().find_map(|a| a.strip_prefix("xhv.server=")) {
+            let _ = net::post(srv, "/report?kind=error&id=failure", format!("imager stopped: {e}\n{state}").as_bytes());
+        }
+        sys::hold(600);
     }
     say!("imager: done after {:.0} s; powering off in 5 s", t0.elapsed().as_secs_f64());
     std::thread::sleep(Duration::from_secs(5));
