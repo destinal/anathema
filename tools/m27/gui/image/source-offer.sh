@@ -14,9 +14,9 @@
 # musl sources with Bootlin's patches, and the source of the ath9k_htc firmware.
 #
 # Left out, and why: linux-firmware's release archive (642 MB; it is firmware in the form its makers publish,
-# named with its hash in firmware/README.txt; the few files under the GPL have their sources copied here from
-# it), the prebuilt toolchain itself (not a source; its sources are here), and the sources of Buildroot's host
-# tools (they build the image and are not in it).
+# named with its release, its download address and its hash in firmware/README.txt; the files under the GPL that
+# are in the image have their sources here), the prebuilt toolchain itself (not a source; its sources are here),
+# and the sources of Buildroot's host tools (they build the image and are not in it).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 o=${1:?usage: source-offer.sh OUT --br DIR --br-out DIR --bundle BUNDLE.tar.gz [--src REPO] [--br-archive FILE]}
@@ -98,8 +98,27 @@ find "$F/isci" -maxdepth 1 -type f ! -name '*.bin' -exec cp {} "$o/firmware/sour
 get https://github.com/qca/open-ath9k-htc-firmware/archive/refs/tags/1.4.0.tar.gz "$o/firmware/sources/open-ath9k-htc-firmware-1.4.0.tar.gz"
 # GitHub makes this archive from the tag; the hash is what two downloads gave on 2026-12-19
 echo "1afb7f7c03b215a36ddef9d6218d67708402ed5c811118bd35499e4eef2cc46f  $o/firmware/sources/open-ath9k-htc-firmware-1.4.0.tar.gz" | sha256sum -c --quiet -
-printf 'The firmware in the image and in its Wi-Fi pack comes from linux-firmware %s\n(%s, sha256 %s),\nchosen by tools/m27/gui/image/board/firmware.py, plus the files named in board/firmware-extra.txt.\nlicenses/ holds every licence text of that release and WHENCE, which says which text covers which file.\nsources/ holds the sources of the files WHENCE puts under the GPL or calls free software: the PCMCIA\nCIS files (cis-src), the isci parameter blob (isci) and ath9k_htc (open-ath9k-htc-firmware 1.4.0).\nWHENCE marks adaptec/starfire_* and cxgb3/t3* as GPL "but no source visible": none is published.\n' \
-	"$(basename "$F" | sed 's/linux-firmware-//')" "$(basename "$FT")" "$(sha256sum "$FT" | cut -d' ' -f1)" > "$o/firmware/README.txt"
+fwv=$(basename "$F" | sed 's/linux-firmware-//')
+cat > "$o/firmware/README.txt" <<TXT
+The firmware in the image and in its Wi-Fi pack comes from linux-firmware, release $fwv:
+  https://cdn.kernel.org/pub/linux/kernel/firmware/$(basename "$FT")
+  sha256 $(sha256sum "$FT" | cut -d' ' -f1)
+(the git tree: https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git, tag $fwv),
+plus the single files named in buildroot/anathema-image-folder/board/firmware-extra.txt, each from that git tree
+at the commit given there. board/firmware.py chooses the files. That release archive is not repeated here: it is
+673 MB of firmware in the form its makers publish it.
+
+licenses/ holds every licence text of that release and WHENCE, which says which text covers which file.
+
+sources/ holds the sources of the files in the image that WHENCE puts under the GPL or calls free software:
+the PCMCIA CIS files (cis-src), the isci parameter blob (isci) and ath9k_htc (open-ath9k-htc-firmware 1.4.0,
+https://github.com/qca/open-ath9k-htc-firmware).
+
+Five files that WHENCE marks as GPL "but no source visible" are NOT in the image, because no source for them
+is published: adaptec/starfire_rx.bin, adaptec/starfire_tx.bin, cxgb3/t3b_psram-1.1.0.bin,
+cxgb3/t3c_psram-1.1.0.bin, cxgb3/t3fw-7.12.0.bin. The Adaptec Starfire and Chelsio T3 wired adapters
+therefore have no firmware in this image.
+TXT
 
 # 4. our own programs: the crates compiled into the installer and the stub, with their texts
 mkdir "$o/rust"
@@ -148,6 +167,12 @@ engine-bundle-notices/
                   the notices that come with the engine (anathema-core, m27aot, the loader, the kexts, the
                   apps), exactly as the core bundle ships them; they are that bundle's, not made here
 stick-licenses/   the texts that are also on the USB stick image, in its LICENSES folder
+
+Not here: the sources of Buildroot's host tools (they build the image and no part of them is in it). They are
+part of Buildroot $BR_VERSION: its package files name each one's download address and hash, and
+"make legal-info" collects them (host-sources). Also not here: the prebuilt toolchain's own archive
+(toolchain/README.txt says where it is from and how to rebuild it) and linux-firmware's release archive
+(firmware/README.txt).
 
 To rebuild the image: tools/m27/gui/image/build.sh and pack-from-bundle.sh in the Anathema repository.
 Anathema's own code is MIT; its source is the repository: https://github.com/summythq/anathema

@@ -26,6 +26,11 @@
 #     and no token is made
 #   - no path of the build host in what was built here (the Rust builds run with --remap-path-prefix; one
 #     toolchain file that records the Buildroot folder, libstdc++'s gdb helper, is left out of the image)
+#   - five firmware files that linux-firmware's WHENCE puts under the GPL "but no source visible" (NO_SOURCE
+#     below): a published image must come with their source, and there is none. They are taken out after
+#     board/firmware.py chose them, and the script fails if one is anywhere in the image, the firmware pack or
+#     on the stick. Without them two old wired adapters have no firmware: Adaptec Starfire (starfire) and
+#     Chelsio T3 (cxgb3).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 work=${1:?usage: pack-from-bundle.sh WORK --bundle BUNDLE.tar.gz --br-out DIR [--src REPO] [--stick-licenses DIR] [--jobs N]}
@@ -51,6 +56,7 @@ work=$(realpath "$work")
 stage=$work/stage dist=$work/dist img=$src/tools/m27/gui/image
 t=x86_64-unknown-linux-musl
 say() { printf '\n== %s\n' "$*"; }
+NO_SOURCE="adaptec/starfire_rx.bin adaptec/starfire_tx.bin cxgb3/t3b_psram-1.1.0.bin cxgb3/t3c_psram-1.1.0.bin cxgb3/t3fw-7.12.0.bin"
 
 say "the bundle"
 mkdir -p "$work/bundle" "$dist"
@@ -105,6 +111,16 @@ done
 python3 "$img/board/firmware.py" --modules "$out/target/lib/modules" --kernel-build "$kbuild" --linux-firmware "$fwsrc" \
 	--ubuntu-list "$img/board/ubuntu/firmware-files.txt" --target "$out/target" \
 	--base "$stage/ours" --wifi "$stage/pack" --extra "$work/fwextra" --report "$dist/firmware-report.json" --check
+# GPL firmware nobody publishes the source of: not in a published image (see the head of this file)
+: > "$dist/firmware-left-out.txt"
+for f in $NO_SOURCE; do
+	for root in "$stage/ours/lib/firmware" "$stage/pack/lib/firmware"; do
+		for g in "$root/$f" "$root/$f.zst" "$root/$f.xz"; do
+			[ ! -e "$g" ] || { rm -f "$g"; echo "${g#"$stage/"}" >> "$dist/firmware-left-out.txt"; }
+		done
+	done
+done
+echo "firmware left out (GPL, no source published): $(wc -l < "$dist/firmware-left-out.txt") files (dist/firmware-left-out.txt)"
 
 say "the initramfs"
 # Buildroot's base system, without libstdc++'s gdb helper: that file records the folder Buildroot was built in
@@ -185,6 +201,13 @@ MTOOLS_SKIP_CHECK=1 mdir -/ -b -i "$dist/anathema-installer.img@@1048576" :: > "
 MTOOLS_SKIP_CHECK=1 mtype -i "$dist/anathema-installer.img@@1048576" ::anathema/cmdline.txt | tr -d '\r' > "$dist/stick-cmdline.txt"
 ! grep -v '^#' "$dist/stick-cmdline.txt" | grep -q '[^[:space:]]' || { echo "pack-from-bundle.sh: the stick's cmdline.txt has an active line" >&2; exit 1; }
 ! grep -qi "token" "$dist/stick-files.txt" || { echo "pack-from-bundle.sh: the stick carries a token file" >&2; exit 1; }
+unsquashfs -l "$dist/wifi.sqfs" > "$dist/wifi-pack-files.txt"
+(cd "$work/verify" && find . -type f) > "$work/image-files.txt"
+for f in $NO_SOURCE; do
+	b=$(basename "$f")
+	! grep -qF "$b" "$work/image-files.txt" "$dist/wifi-pack-files.txt" "$dist/stick-files.txt" || { echo "pack-from-bundle.sh: $f (GPL, no source published) is in the image, the firmware pack or on the stick" >&2; exit 1; }
+done
+echo "none of the five firmware files without published source is in the image, the firmware pack or on the stick"
 echo "debug port: closed (no anathema.debug on a command line, the stick's cmdline.txt has only its comment lines, no token)"
 # paths of this host in what was built or collected here (the bundle's own files are not ours to judge)
 hits=$(cd "$work/verify" && grep -rlaF -e "$HOME" -e "$work" -e "$src" . 2>/dev/null | grep -v '^\./opt/anathema/' || true)
