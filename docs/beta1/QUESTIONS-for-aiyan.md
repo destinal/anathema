@@ -5,7 +5,7 @@ Text-installer facts were read from `tools/m27/online` at `ac6a5f14` (branch `ag
 
 ## Answered in hub #1533 (taken into the drafts)
 
-- Files: `anathema-beta1-gui.img.zst` / `.zip` and `anathema-beta1-text.img.zst` / `.zip`, each with its licence pack, one `SHA256SUMS`. No Windows tool is named as tried.
+- Files (hub #1558): `anathema-online-installer-VERSION-x86_64.img.zst` / `.zip` (VERSION still open, #1559) and `anathema-beta1-text.img.zst` / `.zip`, each with its licence pack, one `SHA256SUMS`. No Windows tool is named as tried.
 - PR #330 is not part of beta 1: the links to it and the comparison with it are gone; the release notes now carry the steps for both installers.
 - Text installer: menus 6 and 8 ship, menu 7 is hidden. The erase-unfinished-install path, the log copy in `logs/` and the menu-8 number come with the rebuilt text image; those passages and that image's checksums are [TO FILL].
 - `cpus=1` stays for beta 1; the limitations page says it is deliberate.
