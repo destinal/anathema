@@ -373,6 +373,25 @@ pub(crate) fn dmi() -> String {
     )
 }
 
+/// USB disks show up seconds after their controller (hubs, then usb-storage's settle delay): wait until the
+/// machine has been up 12 s and no block device has appeared or gone for 4 s (at most 30 s of uptime).
+fn settle_disks() {
+    let up = || rd("/proc/uptime").split_whitespace().next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    let count = || fs::read_dir("/sys/block").map(|d| d.count()).unwrap_or(0);
+    let (mut last, mut since) = (count(), up());
+    while up() < 30.0 {
+        std::thread::sleep(Duration::from_millis(500));
+        let n = count();
+        if n != last {
+            last = n;
+            since = up();
+        }
+        if up() >= 12.0 && up() - since >= 4.0 {
+            break;
+        }
+    }
+}
+
 fn inventory() -> (String, Vec<Disk>) {
     let ds = disks();
     let mut out = dmi();
@@ -627,6 +646,7 @@ fn run() -> Result<(), String> {
         // the trace image never looks at a disk: everything stays in RAM and goes to the lab server
         return trace::run(&srv, &m);
     }
+    settle_disks();
     let (inv, ds) = inventory();
     say!("{}", inv);
     let mut report = format!("xhv-imager report\nid {}\nmode {}\naddress {} on {}\n{}", m.id, m.mode, ip.0, ip.1, inv);

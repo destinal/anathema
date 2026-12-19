@@ -223,7 +223,8 @@ def sign(lab, path):
 # which can be after the last modalias round)
 # and the thermal sensors for stress mode (coretemp per core, the package zone; Dell's SMM fan driver only binds on
 # machines its own DMI list names, so on others it fails harmlessly)
-IMAGER_PRELOAD = ["realtek", "ftdi_sio", "coretemp", "x86_pkg_temp_thermal", "dell_smm_hwmon"]
+# USB disks are often still enumerating when the modalias rounds end: their drivers are loaded up front too
+IMAGER_PRELOAD = ["realtek", "ftdi_sio", "coretemp", "x86_pkg_temp_thermal", "dell_smm_hwmon", "usb_storage", "uas", "sd_mod"]
 IMAGER_MODULES = IMAGER_PRELOAD + ["e1000e", "e1000", "igb", "igc", "r8169", "alx", "atl1c", "atl1e", "tg3", "sky2", "bnx2", "virtio_net",
                   "nvme", "usb_storage", "uas", "ahci", "sd_mod", "virtio_blk", "xhci_pci", "ehci_pci", "virtio_pci"]
 
