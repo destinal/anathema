@@ -14,6 +14,11 @@
 //!   - `mode wipe` only: the ONE disk whose serial equals `allow` (and whose size equals `disk_bytes`) loses its
 //!     partition tables: the first and the last MiB are zeroed (protective MBR, primary GPT, backup GPT and the
 //!     superblocks blkid looks for at either end), then read back. Nothing else on the disk is touched.
+//!   - `mode biosdisk` only: a firmware-update stick. Only when SMBIOS names the expected product, and only on the one
+//!     USB disk of the machine, which must be removable, 8-256 GB, carry the allow-listed serial and the exact size,
+//!     and show Anathema's layout (a partition or FAT label naming Anathema): its first and last MiB are zeroed,
+//!     then a prepared head (MBR + one FAT32 partition holding the update file) is written like `write` and read
+//!     back. An optional `tail` (a backup GPT) goes to the disk's last bytes.
 //! Then it powers the machine off.
 
 mod net;
@@ -50,6 +55,11 @@ struct Manifest {
     chunks_sha512: Option<[u8; 64]>,
     /// stress mode: step lengths in seconds (idle, cpu, mem, cool), the margin below critical, and netlab's override
     stress: Vec<(String, u64)>,
+    /// biosdisk mode: the backup GPT for the disk's last bytes (sha512, size, /imager/files name), the SMBIOS product
+    /// the machine must be, and the update file's name and version (for the report)
+    tail: Option<([u8; 64], u64, String)>,
+    product: Option<String>,
+    update: Option<String>,
     /// wipe mode: the exact size of the allow-listed disk, from its inventory (a second identity check)
     disk_bytes: u64,
     id: String,
@@ -100,6 +110,16 @@ fn parse_manifest(t: &str) -> Result<Manifest, String> {
                 m.fetch.push((h, f[1].parse().map_err(|_| "bad fetch size")?, f[2].into(), f[3].into()));
             }
             "step" => m.steps.push(v.into()),
+            "tail" => {
+                let f: Vec<&str> = v.split_whitespace().collect();
+                let mut h = [0u8; 64];
+                if f.len() != 3 || !unhex(f[0], &mut h) || f[2].contains('/') {
+                    return Err(format!("manifest: bad tail line {v:?}"));
+                }
+                m.tail = Some((h, f[1].parse().map_err(|_| "bad tail size")?, f[2].into()));
+            }
+            "product" => m.product = Some(v.into()),
+            "update" => m.update = Some(v.into()),
             "stress" => {
                 let (sk, sv) = v.split_once(' ').ok_or(format!("manifest: bad stress line {v:?}"))?;
                 m.stress.push((sk.into(), sv.trim().parse().map_err(|_| format!("manifest: bad stress value {v:?}"))?));
@@ -117,8 +137,15 @@ fn parse_manifest(t: &str) -> Result<Manifest, String> {
     if m.mode == "wipe" && (m.allow.as_deref().unwrap_or("").is_empty() || m.disk_bytes < WIPE_SPAN * 4) {
         return Err("manifest: wipe mode needs allow and disk_bytes".into());
     }
-    if m.mode != "inventory" && m.mode != "write" && m.mode != "trace" && m.mode != "wipe" && m.mode != "stress" {
+    if m.mode != "inventory" && m.mode != "write" && m.mode != "trace" && m.mode != "wipe" && m.mode != "stress" && m.mode != "biosdisk" {
         return Err(format!("manifest: mode {:?}", m.mode));
+    }
+    if m.mode == "biosdisk"
+        && (m.allow.is_none() || m.image.is_none() || m.size == 0 || m.chunk < 4096 || m.chunk % 4096 != 0
+            || m.image_sha512.is_none() || m.chunks_sha512.is_none() || m.product.is_none()
+            || m.disk_bytes < WIPE_SPAN * 4)
+    {
+        return Err("manifest: biosdisk mode needs allow, disk_bytes, product, image, size, chunk, image_sha512, chunks_sha512".into());
     }
     if m.mode == "write"
         && (m.allow.is_none() || m.image.is_none() || m.size == 0 || m.chunk < 4096 || m.chunk % 4096 != 0
@@ -157,6 +184,18 @@ fn disk_serial(name: &str) -> String {
             let s = String::from_utf8_lossy(&v[4..]).trim_matches(|c: char| c.is_whitespace() || c == '\0').to_string();
             if !s.is_empty() {
                 return s;
+            }
+        }
+    }
+    // USB mass storage: the USB device's own iSerial, on the first ancestor that is a USB device (has idVendor)
+    if let Ok(mut p) = fs::canonicalize(format!("/sys/block/{name}/device")) {
+        while p.pop() {
+            if p.join("idVendor").exists() {
+                let s = rd(&p.join("serial").to_string_lossy());
+                if !s.is_empty() {
+                    return format!("usb:{s}");
+                }
+                break;
             }
         }
     }
@@ -432,8 +471,90 @@ fn write_image(srv: &str, m: &Manifest, ds: &[Disk], log: &mut String) -> Result
 
 const WIPE_SPAN: u64 = 1 << 20;
 
+/// The firmware-update disk: only on the named product, only on the allow-listed disk of the expected size.
+fn biosdisk(srv: &str, m: &Manifest, ds: &[Disk], log: &mut String) -> Result<(), String> {
+    let product = rd("/sys/class/dmi/id/product_name");
+    let want = m.product.as_deref().unwrap();
+    let _ = write!(log, "{}", dmi());
+    let _ = writeln!(log, "update file: {}", m.update.as_deref().unwrap_or("-"));
+    let cur = rd("/sys/class/dmi/id/bios_version");
+    if let (Some(u), true) = (m.update.as_deref(), !cur.is_empty()) {
+        // Dell's A-numbers: "A12" < "A14"
+        let num = |s: &str| s.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().ok();
+        let uv = u.split_whitespace().last().unwrap_or("");
+        let verdict = match (num(&cur), num(uv)) {
+            (Some(a), Some(b)) if b > a => "newer than the installed BIOS",
+            (Some(a), Some(b)) if b == a => "the same version as the installed BIOS",
+            (Some(_), Some(_)) => "OLDER than the installed BIOS",
+            _ => "not comparable with the installed version",
+        };
+        let _ = writeln!(log, "installed BIOS {cur}; the file ({uv}) is {verdict} (written either way; the owner decides)");
+    }
+    if product != want {
+        return Err(format!("this machine is {product:?}, the update is for {want:?}; writing nothing"));
+    }
+    // the target: the machine's only USB disk, removable, 8-256 GB, the allow-listed serial and size, Anathema on it
+    let usb: Vec<&Disk> = ds.iter().filter(|d| d.transport == "usb").collect();
+    let seen: Vec<String> = usb.iter().map(|d| format!("{} {:?} serial {:?} {} bytes{}", d.name, d.model, d.serial, d.bytes,
+        if d.removable { " removable" } else { "" })).collect();
+    let _ = writeln!(log, "usb disks: {}", if seen.is_empty() { "none".to_string() } else { seen.join("; ") });
+    if usb.len() != 1 {
+        return Err(format!("{} USB disks, need exactly one; writing nothing", usb.len()));
+    }
+    let d = usb[0];
+    let allow = m.allow.as_deref().unwrap();
+    if d.serial.is_empty() || d.serial != allow {
+        return Err(format!("the USB disk's serial is {:?}, the allow-listed one {allow:?}; writing nothing", d.serial));
+    }
+    if !d.removable {
+        return Err(format!("{} does not report itself removable; writing nothing", d.name));
+    }
+    if !(8_000_000_000..=256_000_000_000).contains(&d.bytes) {
+        return Err(format!("{} has {} bytes, outside 8-256 GB; writing nothing", d.name, d.bytes));
+    }
+    let dev = format!("/dev/{}", d.name);
+    let mut layout = String::new();
+    partitions(&dev, &mut layout);
+    let _ = writeln!(log, "before:\n{layout}");
+    if !layout.to_ascii_lowercase().contains("anathema") {
+        return Err(format!("{} shows no Anathema partition or label; writing nothing", d.name));
+    }
+    wipe_tables_on(m, ds, log, true)?;
+    write_image(srv, m, ds, log)?;
+    if let Some((h, size, name)) = m.tail.as_ref() {
+        let tail = net::get(srv, &format!("/imager/files/{name}"), None)?;
+        if tail.len() as u64 != *size || &sha512(&tail) != h {
+            return Err("tail from the server does not match the manifest".into());
+        }
+        if disk_serial(&d.name) != allow || d.bytes != m.disk_bytes {
+            return Err("serial or size changed under us; tail not written".into());
+        }
+        let off = d.bytes - size;
+        let f = fs::OpenOptions::new().read(true).write(true).open(&dev).map_err(|e| format!("{dev}: {e}"))?;
+        f.write_all_at(&tail, off).map_err(|e| format!("write tail at {off}: {e}"))?;
+        f.sync_all().map_err(|e| format!("sync: {e}"))?;
+        drop(f);
+        sys::drop_caches();
+        let mut back = vec![0u8; *size as usize];
+        fs::File::open(&dev).and_then(|f| f.read_exact_at(&mut back, off)).map_err(|e| format!("verify tail: {e}"))?;
+        if &sha512(&back) != h {
+            return Err("VERIFY FAILED: tail on disk differs".into());
+        }
+        let _ = writeln!(log, "tail: {size} bytes at {off} written and read back");
+    }
+    let mut after = String::new();
+    partitions(&dev, &mut after);
+    let _ = writeln!(log, "after:\n{after}");
+    Ok(())
+}
+
 /// Zeroes the first and last MiB of the one allow-listed disk and reads both back.
 fn wipe_tables(m: &Manifest, ds: &[Disk], log: &mut String) -> Result<(), String> {
+    wipe_tables_on(m, ds, log, false)
+}
+
+/// `removable_ok`: biosdisk's target is a USB stick, which is removable by nature; wipe mode never allows one.
+fn wipe_tables_on(m: &Manifest, ds: &[Disk], log: &mut String, removable_ok: bool) -> Result<(), String> {
     let allow = m.allow.as_deref().unwrap();
     let hits: Vec<&Disk> = ds.iter().filter(|d| !d.serial.is_empty() && d.serial == allow).collect();
     if hits.len() != 1 {
@@ -443,7 +564,7 @@ fn wipe_tables(m: &Manifest, ds: &[Disk], log: &mut String) -> Result<(), String
     if d.bytes != m.disk_bytes {
         return Err(format!("{} has {} bytes, the manifest says {}; wiping nothing", d.name, d.bytes, m.disk_bytes));
     }
-    if d.removable {
+    if d.removable && !removable_ok {
         return Err(format!("{} is removable; wiping nothing", d.name));
     }
     // the serial once more, right before the only open for writing in this mode
@@ -510,6 +631,17 @@ fn run() -> Result<(), String> {
     say!("{}", inv);
     let mut report = format!("xhv-imager report\nid {}\nmode {}\naddress {} on {}\n{}", m.id, m.mode, ip.0, ip.1, inv);
     let _ = net::post(&srv, &format!("/report?kind=inventory&id={}", m.id), report.as_bytes());
+    if m.mode == "biosdisk" {
+        let mut log = String::new();
+        let r = biosdisk(&srv, &m, &ds, &mut log);
+        let line = match &r {
+            Ok(()) => "result: update disk written and verified".to_string(),
+            Err(e) => format!("result: FAILED: {e}"),
+        };
+        say!("imager: {}\n{}", line, log);
+        let _ = net::post(&srv, &format!("/report?kind=biosdisk&id={}", m.id), format!("{log}{line}\n").as_bytes());
+        r?;
+    }
     if m.mode == "wipe" {
         let mut log = String::new();
         let r = wipe_tables(&m, &ds, &mut log);

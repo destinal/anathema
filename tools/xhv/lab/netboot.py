@@ -418,6 +418,8 @@ def image(lab, a):
     os.makedirs(d, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     lines = [MANIFEST_IMAGER, f"id {stamp}", f"mode {a.mode}"]
+    if a.mode == "biosdisk":
+        lines += biosdisk_build(lab, a)
     if a.mode == "stress":
         for k, v in (("idle", a.stress_idle), ("cpu", a.stress_cpu), ("mem", a.stress_mem), ("cool", a.stress_cool),
                      ("margin", a.stress_margin)):
@@ -452,6 +454,10 @@ def image(lab, a):
     man = os.path.join(d, "manifest.txt")
     open(man, "w").write("\n".join(lines) + "\n")
     sign(lab, man)
+    if a.no_arm:
+        print(f"manifest {stamp} ({a.mode}) written and signed, NOT armed (BOOTX64.EFI unchanged)")
+        print("\n".join(lines[1:]))
+        return
     tftp = os.path.join(lab, "tftp")
     if not os.path.exists(os.path.join(tftp, "imager.efi")):
         sys.exit("build the imager first: netboot.py imager-build --server IP:PORT")
@@ -463,6 +469,63 @@ def image(lab, a):
     open(flag, "w").write(stamp + "\n")
     print(f"armed: the next network boot runs the imager ({a.mode}, manifest {stamp}); imagesrv.py must be running")
     print("\n".join(lines[1:]))
+
+
+def biosdisk_build(lab, a):
+    """The firmware-update stick for `--mode biosdisk`: an MBR with one FAT32 partition (type 0x0c, label BIOSUPDATE)
+    holding --exe at its root, for the allow-listed USB disk of --disk-bytes. Written as a head image (MBR +
+    partition); the imager zeroes the stick's first and last MiB first (old GPTs), the rest is not written. The file's SHA-256 is checked before it goes in
+    and again when read back out of the finished FAT image."""
+    if not (a.exe and a.exe_sha256 and a.disk_bytes):
+        sys.exit("biosdisk needs --exe FILE --exe-sha256 HEX --disk-bytes N")
+    data = open(a.exe, "rb").read()
+    got = hashlib.sha256(data).hexdigest()
+    if got != a.exe_sha256.lower():
+        sys.exit(f"{a.exe}: sha256 {got}, expected {a.exe_sha256}")
+    try:
+        allow = open(os.path.join(lab, "imager", "allow.txt")).read().split()[0]
+    except (OSError, IndexError):
+        sys.exit("no allow-listed disk: `netboot.py allow SERIAL` first")
+    name = os.path.basename(a.exe)
+    part_bytes = a.part_mib << 20
+    start = 1 << 20
+    if start + part_bytes + (2 << 20) > a.disk_bytes:
+        sys.exit("disk too small for the partition")
+    work = os.path.join(lab, "images", "biosdisk-work")
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work)
+    raw, fat = os.path.join(work, "disk.raw"), os.path.join(work, "fat.img")
+    with open(raw, "wb") as f:
+        f.truncate(a.disk_bytes)
+    # MBR with one FAT32 (LBA) partition, type 0x0c: what firmware USB browsers handle most reliably
+    script = f"label: dos\nstart={start // 512}, size={part_bytes // 512}, type=c\n"
+    subprocess.run(["sfdisk", "-q", raw], input=script.encode(), check=True)
+    with open(fat, "wb") as f:
+        f.truncate(part_bytes)
+    subprocess.run(["mkfs.fat", "-F", "32", "-n", "BIOSUPDATE", fat], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["mcopy", "-i", fat, a.exe, f"::/{name}"], check=True)
+    back = subprocess.run(["mcopy", "-n", "-i", fat, f"::/{name}", "-"], check=True, capture_output=True).stdout
+    if hashlib.sha256(back).hexdigest() != got:
+        sys.exit("the file read back out of the FAT image differs")
+    with open(raw, "r+b") as out, open(fat, "rb") as f:
+        out.seek(start)
+        shutil.copyfileobj(f, out, 4 << 20)
+    head = os.path.join(lab, "images", "biosdisk-head.img")
+    with open(raw, "rb") as f, open(head, "wb") as out:
+        left = start + part_bytes
+        while left:
+            b = f.read(min(left, 4 << 20))
+            out.write(b)
+            left -= len(b)
+    shutil.rmtree(work)
+    chunk = a.chunk << 20
+    full, chunks = file_hashes(head, chunk)
+    open(os.path.join(lab, "imager", "chunks.bin"), "wb").write(chunks)
+    print(f"biosdisk: {name} sha256 {got} in FAT32 BIOSUPDATE ({a.part_mib} MiB, MBR type 0x0c); head "
+          f"{os.path.getsize(head)} bytes for a {a.disk_bytes}-byte USB disk")
+    return [f"allow {allow}", f"disk_bytes {a.disk_bytes}", f"product {a.product}", f"update {name} {a.update_version}",
+            f"image {os.path.basename(head)}", f"size {os.path.getsize(head)}", f"chunk {chunk}",
+            f"image_sha512 {full}", f"chunks_sha512 {hashlib.sha512(chunks).hexdigest()}"]
 
 
 def files_entry(lab, src, dest, lines):
@@ -603,7 +666,13 @@ def main():
     ap.add_argument("--sha256", help="efi-arm: expected sha256 of --efi")
     ap.add_argument("--live", help="live-arm: directory with the live image's vmlinuz, initrd.img, filesystem.squashfs")
     ap.add_argument("--append", help="live-arm: extra kernel arguments")
-    ap.add_argument("--mode", choices=["inventory", "write", "wipe", "stress"], default="inventory")
+    ap.add_argument("--mode", choices=["inventory", "write", "wipe", "stress", "biosdisk"], default="inventory")
+    ap.add_argument("--no-arm", action="store_true", help="image: write and sign the manifest only; BOOTX64.EFI unchanged")
+    ap.add_argument("--exe", help="image --mode biosdisk: the firmware update file")
+    ap.add_argument("--exe-sha256", help="image --mode biosdisk: its published SHA-256")
+    ap.add_argument("--product", default="XPS 8700", help="image --mode biosdisk: SMBIOS product_name it must run on")
+    ap.add_argument("--update-version", default="?", help="image --mode biosdisk: the file's version, e.g. A14")
+    ap.add_argument("--part-mib", type=int, default=1024, help="image --mode biosdisk: partition size")
     ap.add_argument("--stress-idle", type=int, default=60, help="image --mode stress: seconds idle first")
     ap.add_argument("--stress-cpu", type=int, default=900, help="image --mode stress: seconds of CPU load")
     ap.add_argument("--stress-mem", type=int, default=300, help="image --mode stress: seconds of CPU + memory load")

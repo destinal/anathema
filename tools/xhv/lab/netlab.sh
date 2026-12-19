@@ -7,6 +7,8 @@
 #   - a bystander namespace that asks for an address too (it must get one from the router, never from us),
 #   - the test VM (OVMF, virtio-net with the firmware's own PXE stack, the stick as a USB disk, headless).
 # Usage: netlab.sh STICK.img [MAC]    (logs under LAB/netlab)
+#        NETLAB_STICK_SNAPSHOT=off keeps the guest's writes to the stick; NETLAB_STICK_DEV=serial=X,removable=on adds
+#        usb-storage options; NETLAB_SMBIOS="type=1,product=XPS 8700" sets the guest's SMBIOS (spaces allowed)
 #        NETLAB_MODE=B netlab.sh ...    option B: no router; our dnsmasq is the only DHCP server (a private /24 on a
 #                                       dedicated cable), the VM gets 10.99.0.10
 #        netlab.sh stop                 ends it all (the rig's own pids only)
@@ -98,7 +100,9 @@ nsenter -t "$BYST" -n python3 "$HERE/dhcpprobe.py" vb > "$OUT/bystander.log" 2>&
 	-monitor "unix:$OUT/mon.sock,server=on,wait=off" -netdev tap,id=n0,ifname=tap0,script=no,downscript=no \
 	-device "virtio-net-pci,netdev=n0,mac=$MAC,romfile=,bootindex=0" \
 	-device qemu-xhci,id=xhci \
-	-drive "file=$STICK,format=raw,if=none,id=stick,snapshot=on" -device usb-storage,bus=xhci.0,port=1,drive=stick,bootindex=1 \
+	-drive "file=$STICK,format=raw,if=none,id=stick,snapshot=${NETLAB_STICK_SNAPSHOT:-on}" \
+	-device "usb-storage,bus=xhci.0,port=1,drive=stick,bootindex=1${NETLAB_STICK_DEV:+,$NETLAB_STICK_DEV}" \
+	${NETLAB_SMBIOS:+-smbios "$NETLAB_SMBIOS"} \
 	-action reboot=shutdown,shutdown=poweroff ${EXTRA:-} &
 QPID=$!
 echo "netlab: qemu pid $QPID, serial $OUT/serial.log"
