@@ -67,6 +67,29 @@ def hold_reason(lab):
         return None
 
 
+POST_SECS = 60
+
+
+def started_path(lab):
+    return os.path.join(lab, "state", "last-start")
+
+
+def mark_started(lab, how):
+    os.makedirs(os.path.dirname(started_path(lab)), exist_ok=True)
+    open(started_path(lab), "w").write(f"{time.time():.0f} {how}\n")
+
+
+def in_post(lab):
+    """Seconds since the last wake/on/cycle if that was under POST_SECS ago, else None. A mains cut while the PC is
+    still in POST makes the Dell report a "CPU overclocking failure" on the next start and drop its settings."""
+    try:
+        t = float(open(started_path(lab)).read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    d = time.time() - t
+    return d if 0 <= d < POST_SECS else None
+
+
 def silent_path(lab):
     return os.path.join(lab, "state", "silent-boots")
 
@@ -303,6 +326,13 @@ def main():
         log_line(lab, f"HOLD released ({a.reason}); was: {r}")
         print(f"released (was: {r})")
         return
+    if a.cmd in ("off", "cycle", "poweroff") and in_post(lab) is not None:
+        d = in_post(lab)
+        if not a.force:
+            log_line(lab, f"{a.cmd} REFUSED: started {d:.0f} s ago, still in POST ({a.reason})")
+            sys.exit(f"refused: the test PC was started {d:.0f} s ago and may still be in POST; a mains cut now "
+                     f"upsets its firmware (Dell: 'CPU overclocking failure'). Wait {POST_SECS - d:.0f} s or --force")
+        log_line(lab, f"{a.cmd} during POST ({d:.0f} s after start) with --force: {a.reason}")
     if a.cmd in ("on", "off", "cycle", "poweroff", "wake", "bind") and hold_reason(lab):
         if not a.force or a.reason == "manual":
             log_line(lab, f"{a.cmd} REFUSED by hold: {hold_reason(lab)} ({a.reason})")
@@ -321,6 +351,7 @@ def main():
         iface = a.iface or default_iface()
         dest = wake(mac, iface)
         log_line(lab, f"wake (WoL to {mac} via {iface} {dest}) reason={a.reason!r}")
+        mark_started(lab, "wake")
         print(f"magic packet for {mac} sent on {iface} to {dest}:9")
         return
 
@@ -360,6 +391,8 @@ def main():
     if a.cmd in ("on", "off"):
         st = asyncio.run(with_client(lab, lambda c: switch(c, cfg, a.cmd == "on")))
         log_line(lab, f"{a.cmd} reason={a.reason!r} relay={'on' if st else 'off'}")
+        if a.cmd == "on" and st:
+            mark_started(lab, "on")
         print("on" if st else "off")
         return
     if a.cmd in ("cycle", "poweroff"):
@@ -371,6 +404,9 @@ def main():
             log_line(lab, f"{a.cmd}: relay on after {a.off_secs:g}s reason={a.reason!r} relay={'on' if s2 else 'off'}")
             return s2
         st = asyncio.run(with_client(lab, go))
+        if st:
+            # mains back: with AC recovery on or "last state" the PC may be starting now
+            mark_started(lab, a.cmd)
         print("on" if st else "off")
         return
     if a.cmd in ("state", "power"):

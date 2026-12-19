@@ -86,7 +86,8 @@ def power(a, lab, on, reason):
     for attempt in range(2):
         if attempt:
             print("bootloop: no rise in power after WoL; a 5 s mains cut, then WoL again", flush=True)
-            pw("--off-secs", f"{a.off_secs:g}", "poweroff")
+            # the PC never started (no power rise), so this cut is not one during POST
+            pw("--force", "--off-secs", f"{a.off_secs:g}", "poweroff")
             time.sleep(3)
         pw("wake")
         for _ in range(a.wake_wait // 3):
