@@ -8,7 +8,15 @@ Stage 1 boots the installer's USB stick image, switches its debug port on (a lin
 anathema/cmdline.txt, with a token made for this run) and clicks through it by the labels on the screen: check,
 license, drive, erase, account. It waits for "Done", saves the stage times, the peaks, the log and a screenshot of
 every screen, and switches the guest off. Stage 2 boots the target disk alone, waits for the login window, types
-the password and waits for the desktop, taking a screenshot every 15 seconds.
+the password and waits for the desktop, taking a screenshot every 15 seconds; then it does that a second time,
+because a system that starts once and not twice is not installed.
+
+A second drive is attached during the installation: as big as the target, a table, a file system and random data
+on it, offered by the installer as a choice like the target and not chosen. Its sha256 before and after must be the
+same: the installer writes to the drive that was picked and confirmed, and to no other.
+
+--stop-test does a short run instead: it starts an installation, stops it during the download through the
+two-step question, checks what the screen says and that the bystander is untouched, and ends.
 
 The license: this script never agrees to a text nobody read. --license-sha256 is the digest of Apple's license as
 the installer shows it (the License screen and `anathema-installer-debug state` print it) and says that the person
@@ -134,7 +142,7 @@ def qemu(args, name, out, disk_args, visible, mem, smp, cpu):
     code, vars_ = args.ovmf_code, args.ovmf_vars
     nvram = out / f"{name}-vars.fd"
     shutil.copyfile(vars_, nvram)
-    cmd = [os.getenv("QEMU", "qemu-system-x86_64"), "-name", f"anathema-gui-e2e-{name}", "-machine", "q35,accel=kvm" + (",sata=off" if name == "boot" else ""), "-cpu", cpu,
+    cmd = [os.getenv("QEMU", "qemu-system-x86_64"), "-name", f"anathema-gui-e2e-{name}", "-machine", "q35,accel=kvm" + (",sata=off" if name != "install" else ""), "-cpu", cpu,
            "-m", str(mem), "-smp", str(smp), "-vga", "std", "-display", "gtk,grab-on-hover=off" if visible else "none",
            "-drive", f"if=pflash,format=raw,readonly=on,file={code}", "-drive", f"if=pflash,format=raw,file={nvram}",
            "-qmp", f"unix:{out / (name + '-qmp.sock')},server,nowait", "-serial", f"file:{out / name / 'serial.log'}",
@@ -144,6 +152,75 @@ def qemu(args, name, out, disk_args, visible, mem, smp, cpu):
     if sock.exists():
         sock.unlink()
     return subprocess.Popen(cmd)
+
+
+def make_bystander(path, gib):
+    """A drive somebody uses: a partition table, a FAT file system with files in it, and data further in."""
+    import struct, uuid, zlib
+    size = gib << 30
+    sectors = size // 512
+    guid = lambda t: (lambda h: h[3::-1] + h[5:3:-1] + h[7:5:-1] + h[8:])(bytes.fromhex(t.replace("-", "")))
+    parts = [("C12A7328-F81F-11D2-BA4B-00A0C93EC93B", 2048, 2048 + 409600 - 1, "EFI System Partition"),
+             ("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", 411648, sectors - 4096, "Data")]
+    ent = bytearray(128 * 128)
+    for i, (t, first, last, name) in enumerate(parts):
+        struct.pack_into("<16s16sQQQ", ent, i * 128, guid(t), uuid.uuid4().bytes, first, last, 0)
+        n = name.encode("utf-16-le")
+        ent[i * 128 + 56:i * 128 + 56 + len(n)] = n
+
+    def header(this, other, table):
+        h = bytearray(512)
+        struct.pack_into("<8sIIIIQQQQ16sQIII", h, 0, b"EFI PART", 0x10000, 92, 0, 0, this, other, 34, sectors - 34, uuid.uuid4().bytes, table, 128, 128, zlib.crc32(ent))
+        struct.pack_into("<I", h, 16, zlib.crc32(h[:92]))
+        return bytes(h)
+    mbr = bytearray(512)
+    struct.pack_into("<BBBBBBBBII", mbr, 446, 0, 0, 2, 0, 0xEE, 0xFF, 0xFF, 0xFF, 1, min(sectors - 1, 0xFFFFFFFF))
+    mbr[510:512] = b"\x55\xAA"
+    with open(path, "xb") as f:
+        f.truncate(size)
+        f.write(bytes(mbr) + header(1, sectors - 1, 2) + bytes(ent))
+        f.seek((sectors - 33) * 512)
+        f.write(bytes(ent) + header(sectors - 1, 1, sectors - 33))
+        # an NTFS boot sector's signature and data in several places of the big partition, the last megabytes included
+        f.seek(411648 * 512 + 3)
+        f.write(b"NTFS    ")
+        for at in (411648 * 512 + (1 << 20), size // 3, size // 2, size - (64 << 20)):
+            f.seek(at)
+            f.write(os.urandom(4 << 20))
+    env = {**os.environ, "MTOOLS_SKIP_CHECK": "1"}
+    fat = f"{path}@@{2048 * 512}"
+    subprocess.run(["mformat", "-i", fat, "-F", "-T", "409600", "-v", "EFI", "::"], check=True, env=env)
+    subprocess.run(["mmd", "-i", fat, "::EFI", "::EFI/Microsoft"], check=True, env=env)
+    note = Path(str(path) + ".note")
+    note.write_bytes(os.urandom(100000))
+    subprocess.run(["mcopy", "-i", fat, str(note), "::EFI/Microsoft/bootmgfw.efi"], check=True, env=env)
+    note.unlink()
+
+
+def digest(path):
+    """sha256 of a sparse file's data, holes skipped (a hole is zeros; where the holes are is part of the digest)."""
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        end = os.fstat(f.fileno()).st_size
+        pos = 0
+        while pos < end:
+            try:
+                data = os.lseek(f.fileno(), pos, os.SEEK_DATA)
+            except OSError:
+                break
+            hole = os.lseek(f.fileno(), data, os.SEEK_HOLE)
+            h.update(f"{data}:{hole}\n".encode())
+            f.seek(data)
+            left = hole - data
+            while left:
+                b = f.read(min(left, 8 << 20))
+                if not b:
+                    break
+                h.update(b)
+                left -= len(b)
+            pos = hole
+    return h.hexdigest()
 
 
 def install(a, out):
@@ -162,15 +239,20 @@ def install(a, out):
     line.unlink()
     with open(a.target, "xb") as f:
         f.truncate(a.size_gib << 30)
+    bystander = out / "bystander.raw"
+    make_bystander(bystander, a.size_gib)
+    before = digest(bystander)
     port = a.port
     disks = ["-drive", f"if=none,id=stick,readonly=on,format=raw,file={stick}", "-device", "usb-storage,bus=xhci.0,drive=stick,bootindex=0",
              "-drive", f"if=none,id=target,format=raw,file={a.target},discard=unmap,detect-zeroes=unmap,cache=none,aio=native", "-device", "nvme,serial=ANATHEMAE2E01,drive=target",
+             # the bystander is written to if the installer writes to it: no snapshot, no read-only flag
+             "-drive", f"if=none,id=other,format=raw,file={bystander},cache=none,aio=native", "-device", "nvme,serial=BYSTANDER0001,drive=other",
              "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{port}-:7000", "-device", "e1000e,netdev=n0", "-device", "virtio-rng-pci"]
     shots = out / "shots"
     shots.mkdir(exist_ok=True)
     t_power = time.monotonic()
     proc = qemu(a, "install", out, disks, a.visible, a.mem, a.smp, "host")
-    result = {"ok": False}
+    result = {"ok": False, "bystander_sha256_before": before}
     try:
         d = None
         for _ in range(180):
@@ -206,15 +288,29 @@ def install(a, out):
             raise SystemExit(f"the license on the screen has sha256 {st['licence']['sha256']}, not the one given: read it, and pass its digest only if you accept it")
         d.click("Agree")
         st = d.wait(test=lambda s: s["ui"]["screen"] == "Disk" and len(s["disks"]) > 0)
-        usable = [x for x in st["disks"] if x["refusal"] is None]
-        if len(usable) != 1 or usable[0]["serial"] != "ANATHEMAE2E01":
-            raise SystemExit(f"expected exactly the test drive to be offered: {[(x['id'], x['serial'], x['refusal']) for x in st['disks']]}")
+        usable = sorted(x["serial"] for x in st["disks"] if x["refusal"] is None)
+        if usable != ["ANATHEMAE2E01", "BYSTANDER0001"]:
+            raise SystemExit(f"expected the test drive and the bystander to be offered: {[(x['id'], x['serial'], x['refusal']) for x in st['disks']]}")
         if not any(x["refusal"] == "BootMedium" for x in st["disks"]):
             raise SystemExit("the installer's own stick is not recognised as its boot medium")
+        # the drives are two cards with the same name (same size, same maker): the target is found by where its
+        # card is, through the serial the state gives for each drive in the order they are drawn
+        order = [x["serial"] for x in st["disks"]]
+        cards = [w for w in d.widgets() if w["kind"] == "choice"]
+        if len(cards) != len(order):
+            raise SystemExit(f"{len(cards)} drive cards for {len(order)} drives")
+        card = cards[order.index("ANATHEMAE2E01")]
+        d.click(x=card["x"] + card["w"] / 2, y=card["y"] + 20)
+        time.sleep(1)
+        st = d.state()
         shot("drive")
         d.click("Install…")
         time.sleep(2.6)  # the answer that erases is not taken sooner than this
         shot("erase")
+        # the question names the drive by its serial's end: it must be the target's
+        asked = " ".join(w["label"] for w in d.widgets())
+        if "E2E01" not in asked or "R0001" in asked:
+            raise SystemExit(f"the erase question is not about the target: {asked}")
         d.click("Erase and install")
         d.wait(test=lambda s: s["ui"]["screen"] == "Account")
         d.click("Full name"); d.type("Ada Lovelace")
@@ -224,6 +320,23 @@ def install(a, out):
         shot("account")
         d.click("Install")
         d.wait(test=lambda s: s["ui"]["screen"] == "Install")
+        if a.stop_test:
+            d.wait(test=lambda s: any(x["id"] == "download" and x["done"] > 200_000_000 for x in s["install"]["stages"]), timeout=300)
+            d.click("Stop installing")
+            time.sleep(2.6)
+            shot("stop-question")
+            words = " ".join(w["label"] for w in d.widgets())
+            d.click("Stop", kind="button")
+            st = d.wait(test=lambda s: s["install"]["phase"] == "Stopped", timeout=120)
+            time.sleep(1)
+            shot("stopped")
+            result.update({"ok": True, "phase": "Stopped", "stop_question_buttons": [w for w in ("Keep installing", "Stop") if w in words]})
+            d.click("Shut down", kind="button")
+            try:
+                proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                pass
+            return finish_install(a, out, result, proc, bystander, before)
         last = 0
         while True:
             st = d.state()
@@ -255,24 +368,38 @@ def install(a, out):
             proc.terminate()
             proc.wait()
         (out / "install.json").write_text(json.dumps(result, indent=1) + "\n")
-    print(json.dumps(result, indent=1))
+    return finish_install(a, out, result, proc, bystander, before)
+
+
+def finish_install(a, out, result, proc, bystander, before):
+    if proc.poll() is None:
+        proc.terminate()
+        proc.wait()
+    after = digest(bystander)
+    result["bystander_sha256_after"] = after
+    result["bystander_untouched"] = after == before
+    (out / "install.json").write_text(json.dumps(result, indent=1) + "\n")
+    print(json.dumps(result, indent=1), flush=True)
+    if after != before:
+        raise SystemExit("THE BYSTANDER DRIVE WAS CHANGED: the installer wrote to a drive that was not chosen")
+    bystander.unlink()
     if not result["ok"]:
         raise SystemExit("the installation did not finish")
     return result
 
 
-def boot(a, out):
+def boot(a, out, name="boot"):
     password = (out / "password").read_text().strip()
     disks = ["-drive", f"if=none,id=target,format=raw,file={a.target},discard=unmap,cache=none,aio=native", "-device", "nvme,serial=ANATHEMAE2E01,drive=target,bootindex=0",
              "-netdev", "user,id=n0", "-device", "e1000e,netdev=n0"]
-    bdir = out / "boot"
+    bdir = out / name
     bdir.mkdir(exist_ok=True)
     # the machine the project's QEMU runs use for macOS
-    proc = qemu(a, "boot", out, disks, a.visible, a.boot_mem, a.boot_smp, os.getenv("CPU", "Haswell-noTSX,stepping=3"))
+    proc = qemu(a, name, out, disks, a.visible, a.boot_mem, a.boot_smp, os.getenv("CPU", "Haswell-noTSX,stepping=3"))
     result = {"login_window_s": None, "desktop_s": None}
     t0 = time.monotonic()
     try:
-        q = Qmp(out / "boot-qmp.sock")
+        q = Qmp(out / (name + "-qmp.sock"))
         frame = bdir / "frame.ppm"
         n, steady, typed = 0, 0, None
         while time.monotonic() - t0 < a.seconds and proc.poll() is None:
@@ -282,7 +409,7 @@ def boot(a, out):
             q.shot(frame, "ppm")
             m = looks_like(frame)
             q.shot(bdir / f"{n:03d}-{t}s.png")
-            print(f"{t:5d} s  brightness {m['brightness']:.0f}  colour {m['colour']:.0f}  top {m['top']:.0f}", flush=True)
+            print(f"{name} {t:5d} s  brightness {m['brightness']:.0f}  colour {m['colour']:.0f}  top {m['top']:.0f}", flush=True)
             if typed is None:
                 # a mid grey, nearly colourless picture twice in a row: the login window, waiting
                 steady = steady + 1 if 90 < m["brightness"] < 200 and m["colour"] < 12 else 0
@@ -308,8 +435,8 @@ def boot(a, out):
         frame = bdir / "frame.ppm"
         if frame.exists():
             frame.unlink()
-        (out / "boot.json").write_text(json.dumps(result, indent=1) + "\n")
-    print(json.dumps(result, indent=1))
+        (out / (name + ".json")).write_text(json.dumps(result, indent=1) + "\n")
+    print(json.dumps(result, indent=1), flush=True)
     if result["desktop_s"] is None:
         raise SystemExit("the desktop was not recognised: look at the screenshots in " + str(bdir))
     return result
@@ -330,6 +457,7 @@ def main():
     ap.add_argument("--port", type=int, default=47411, help="local port forwarded to the installer's debug port")
     ap.add_argument("--visible", action="store_true", help="show the guest in a window (it takes no keyboard or mouse unless clicked)")
     ap.add_argument("--skip-boot", action="store_true")
+    ap.add_argument("--stop-test", action="store_true", help="stop the installation during the download instead of finishing it")
     ap.add_argument("--boot-only", action="store_true", help="the target is already installed (DIR/password has its password)")
     ap.add_argument("--no-slot-check", action="store_true", help="start although another QEMU is running")
     ap.add_argument("--ovmf-code")
@@ -347,8 +475,10 @@ def main():
         if not a.license_sha256:
             raise SystemExit("--license-sha256 is needed: see the top of this file")
         install(a, a.out)
-    if not a.skip_boot:
-        boot(a, a.out)
+    if not a.skip_boot and not a.stop_test:
+        boot(a, a.out, "boot")
+        # and once more: the first start leaves its marks (caches, settings), the second has to live with them
+        boot(a, a.out, "boot2")
 
 
 if __name__ == "__main__":
