@@ -5,6 +5,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "barcheck.h"
+#include "power.h"
 #include "../../glue/anv.h"
 
 class IOWorkLoop;
@@ -18,6 +19,18 @@ public:
     // more with dev NULL at the end of a start that left nvkm down (failed, stopped, skipped, too late).
     enum { kDisplayLit = 0, kDisplayStopped = 1, kDisplayFailed = -1 };
     typedef int DisplayFn(void *ctx, anv_device *dev);
+
+    // System sleep (docs/DESIGN.md 6.1, power.h): the display side's part of the power steps, on the display
+    // worker. what: kPower*; arg: kPowerWake: VRAM lost its contents. Returns 0 or a count (kPowerSleep: heads that
+    // were lit; kPowerWake: relit | dark << 8; kPowerDark: heads taken offline), negative on failure.
+    enum { kPowerTell = 1, kPowerSleep, kPowerCopyOff, kPowerWake, kPowerDark };
+    typedef int DisplayPowerFn(void *ctx, int what, int arg);
+    void setDisplayPower(DisplayPowerFn *fn, void *ctx);
+    // whether a system sleep is handled (not anv_nosleep=1, power management joined): else the framebuffers keep the
+    // system from sleeping
+    bool canSleep() const { return pmJoined && up; }
+    // a wake that is running finishes (or ms pass); true if none runs now
+    bool waitWake(uint32_t ms);
 
     static AnathemaNouveauGPU *withCard(IOPCIDevice *pci, const gpu_bar bars[3]);
     // Starts nvkm on a thread. holdScreen: the boot screen is this card's (in BAR1), so nothing may draw on it while
@@ -38,6 +51,8 @@ public:
                            IOUserClient **handler) override;
     void stop(IOService *provider) override;
     void free() override;
+    // a power child of the IOPCIDevice with two states (off, on): system sleep and wake
+    IOReturn setPowerState(unsigned long state, IOService *device) override;
 
 private:
     IOPCIDevice *pci;
@@ -52,6 +67,17 @@ private:
     mk_timer *watchdog;
     bool hold;
     volatile bool running, late, up;
+    // system sleep
+    bool pmJoined;
+    unsigned long powerState;
+    IOLock *pmLock;                     // the power steps against setDisplayPower
+    IOLock *wakeLock;                   // waking, for waitWake
+    DisplayPowerFn *dispPower;
+    void *dispCtx;
+    volatile bool waking;
+    PowerSeq *seq;
+    static int powerStep(void *ctx, int step, PwState *st);
+    void powerReport(bool wake);
     bool setUpInterrupt();
     void shutDown();
     void publishInterface();    // AGPU_SERVICE_PROPERTY once the device can take clients (gpuclient.cpp)

@@ -8,7 +8,7 @@ lab. The same card, the same build and the same record format throughout, so res
 
 | # | test | pass |
 |---|---|---|
-| H1 | `make -f build/nvkm.mk test`: shim primitives, GM20x chip identification from a fake PMC_BOOT_0, constructors of the milestone-1 subdevs | all pass; the register log of the run is kept as `tests/host/expected/*.log` |
+| H1 | `make -f build/nvkm.mk test`: shim primitives, GM20x chip identification from a fake PMC_BOOT_0, constructors of the milestone-1 subdevs, the display, HDMI (InfoFrame bytes, SCDC, ELD), the user client, gr, the firmware store, system sleep and wake (a full cycle with the card powered and one that lost power, work out at the sleep, calls during it, a flip in flight, a content wait, a mode set, a failed wake) | all pass, also with `HOST_EXTRA=-fsanitize=address,undefined`; the register log of the run is kept as `tests/host/expected/*.log` |
 | H2 | `tools/import-nouveau.sh --check` | upstream/ matches MANIFEST.tsv |
 | H3 | kext build: `anv-nvkm.o` has no undefined symbols except `mk_*` and the kernel KPIs the kext uses | listed by the build |
 | Q1 | QEMU, std VGA, the kext in the collection, no NVIDIA device (done 18 Dec 2026 on 26C62 headless: off, `anv=1`, and `anv=1` with the TU116 mock, which is refused after one BOOT_0 read) | boots exactly as without it |
@@ -103,6 +103,10 @@ steps; what follows is what is specific to this card.
 | R10 | display pipe on the copy engine (default) vs `anv_cecopy=0` (CPU copies) | the desktop the same with both; the log says "copied by the copy engine", no "copy engine ... CPU copies it" lines, no MMU fault; frame times in the log well under the CPU's; a window dragged fast shows no tearing or half-drawn frames | an MMU fault or a copy that does not finish (the log names it; the frames fall back to the CPU) |
 | R11 | hardware cursor (default) vs `anv_hwcursor=0` | the pointer moves smoothly, its edges are clean (if dark fringes: `anv_cursor_premult=0`), its hot spot is where clicks land, it goes partly off every screen edge, large accessibility cursors work (up to 256 px) | wrong colours or offsets (the converted image's layout is an assumption: flipcopy/cursor notes in DESIGN.md 2.1) |
 | R12 | gamma: System Settings > Displays colour profiles (and a calibrated profile), Night Shift | the picture changes with the profile and back; after a mode change the profile stays | colours wrong or the LUT lost after a mode set |
+| R13 | system sleep, card kept power: q35 with `-global ICH9-LPC.disable_s3=0`, desktop on the 970 with a colour profile, the cursor on it, a Metal app and a Vulkan (NVK) app open; `pmset sleepnow` in the guest, `system_wakeup` in the QEMU monitor after 30 s | the record's `power:` lines (and `AnathemaNouveauLastSleep`/`LastWake`): every sleep step ok, nvkm suspended; wake: no POST, VRAM kept (canary), every head relit at its mode with the same profile and cursor, nothing lost; the head's log line with the WillSleep/DidWake counts (which phases IOFramebuffer sent); the desktop and both apps go on; AGDC 0x921 after the wake has the mode (`log show` of IOPresentment) | a step over budget, a black or wrong-mode head, an app that hangs instead of going on, a panic |
+| R14 | R13 ten times; once with a display unplugged while asleep and one plugged in; once with a GPU app busy when the sleep starts (a long compute EXEC); once with `anv_nosleep=1` | 10/10 relit; the unplugged head offline after the wake, the new one lit; the busy app's channel killed (its next submit `VK_ERROR_DEVICE_LOST`), the others untouched; with `anv_nosleep=1` the guest refuses to sleep (`pmset -g assertions`) | a wake that needs a reboot |
+| R15 | HDMI: the 970's HDMI to an HDMI 2.0 TV (4K60), to an HDMI 1.4 TV (4K30) and, with an HDMI-DVI cable, to a DVI monitor | the TV: 1080p60 and 3840x2160 60 Hz lit, its info screen shows the format (VIC 16 / 97) and full-range RGB (or limited on a TV without the RGB range setting: no crushed blacks either way), 4K60 as an 18 Gbps (scrambled) signal; the log: "HDMI sink", SCDC TMDS_Config 3 and Scrambling_Status set at 4K60; the 1.4 TV lit at 4K30 (HDMI_VIC 1 in the VSI); the DVI monitor lit as DVI (no InfoFrame: its OSD shows no HDMI) | no picture at 4K60 (scrambling or the 1/40 clock ratio), wrong colours, "no signal" or "unsupported" on a TV |
+| R16 | HDMI/DP audio, as far as this driver goes: function 1 passed through with the 970; the TV and a DP monitor with speakers plugged and unplugged | the driver's log shows the ELD sent and withdrawn at each plug/unplug; the HDA function sees the pin present with a valid ELD (`ioreg` of the HDA driver, or a Linux guest's `/proc/asound/card*/eld#*` with nouveau as the reference for the same sink); sound itself needs a macOS HDA driver for NVIDIA codecs (DESIGN.md 6.1a), not part of this run | no ELD, a wrong one (name, SADs, connection type), an ELD left after unplug |
 
 Each run: build id, macOS build, boot args, host kernel, QEMU version, POSTed or not, the record, the trace (compressed,
 kept locally per run (`runs/<date>-<run>/` in the work directory), not uploaded: a trace of BAR traffic contains no secrets but
@@ -132,8 +136,14 @@ wired.
 4. **Panic screen**: `anv_panic_test=1` (a deliberate panic after the display is up): text visible on the 970, the
    restart held, the next boot's record shows "software, CF9=E".
 5. **Repeat series**: 20 cold boots by power cycle, 20 warm restarts. Report lit/failed counts.
-6. **Later milestones**: hot-plug, mode changes, sleep/wake (S3 on the Dell), then 3D (gr with the signed firmware)
-   and NVK conformance subsets.
+6. **Sleep and wake, card powered off** (S3 on the Dell cuts the slot's power, which VFIO does not show): 20 S3
+   cycles with the 970 as the only display: each wake POSTs the card again (gm200 devinit runs the VBIOS's DEVINIT on
+   the PMU: the record's wake line says "had lost power: POSTed again"), VRAM lost (canary), the heads relit (the
+   console cleared, then WindowServer's next frame), secure boot again without a firmware read, a Metal/NVK app with VRAM
+   objects gets `VK_ERROR_DEVICE_LOST` and recreates its device, a system-memory-only client goes on. A failed wake
+   (display dark, system up, the record saying why) is host-tested only: there is no safe way to make a POST fail on
+   purpose; if one happens in the series, the serial log and the record are the result.
+7. **Later milestones**: hot-plug, mode changes, then 3D (gr with the signed firmware) and NVK conformance subsets.
 
 ## 3. What is reported where
 

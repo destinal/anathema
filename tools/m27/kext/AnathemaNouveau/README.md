@@ -9,16 +9,22 @@ NVClean) and a Darwin backend for NVK. Only nvkm, nouveau's hardware layer, is p
 for GM204, our display client and the GPU user client (AnathemaGPU 1.1: buffer objects, VM_BIND with sparse ranges,
 copy-engine channels and EXEC, timeline syncs) and gr with secure boot (acr on the PMU falcon loading FECS/GPCCS,
 the 3D and compute classes, GR channels) run against a fake register file, a synthetic VBIOS and stand-in firmware of
-our own (174 tests; what the fake falcons model is in `tests/host/fakefalcon.c`). Display-pipe frames are copied
+our own (214 tests; what the fake falcons model is in `tests/host/fakefalcon.c`). Display-pipe frames are copied
 by the copy engine (`src/kext/flipcopy.*`, CPU copy as fallback); the heads have a hardware cursor and an output LUT
-for `setGammaTable` (host-tested method streams only). Builds we distribute contain no
+for `setGammaTable` (host-tested method streams only). HDMI sinks get HDMI mode with the AVI InfoFrame (and the HDMI
+VSI for 4K formats to HDMI 1.4 sinks), SCDC scrambling above 340 MHz for HDMI 2.0 sinks (up to 600 MHz), and HDMI/DP
+sinks with audio an ELD on the GPU's HDA pin (DESIGN.md 6.1a). The card sleeps and wakes with the system (DESIGN.md
+6.1: heads relit at their modes, the user client's VMs and idle channels restored, connections with VRAM reported lost
+when the card lost power), host-tested only, including a wake after a power loss (a POST through the fake's PMU) and a
+failed one. Builds we distribute contain no
 NVIDIA firmware: the kext reads NVIDIA's signed GM20x files at run time from where the installer put them, checks
 each against its pinned SHA-256, and without them runs the display only (see Firmware below). In QEMU, a
 collection with the kext boots exactly as without it (TESTPLAN Q1). See [docs/DESIGN.md](docs/DESIGN.md) and
 [docs/TESTPLAN.md](docs/TESTPLAN.md) (VFIO passthrough of a GTX 970 first, then the Dell lab). Boot args: `anv=1`
 turns the driver on; `anv_stop=probe|create|init|disp|edid`, `anv_timeout=S`, `anv_cfg=`, `anv_dbg=`; `anv_cecopy=0`
 (display-pipe frames copied by the CPU), `anv_hwcursor=0` (software cursor), `anv_cursor_premult=0` (cursor image not
-premultiplied).
+premultiplied), `anv_nosleep=1` (no sleep and wake of the card: the framebuffers keep the system from sleeping, as
+before Dec 2026).
 
 ## Layout
 
@@ -31,6 +37,8 @@ premultiplied).
 | `glue/` | GM20x chip table and the plain-C API the kext calls (`anv_*`; `anv_gpu.h` for the user client) | MIT |
 | `src/uapi/AnathemaGPU.h` | the GPU user-client interface shared with NVClean (a copy of its binding header) | MIT |
 | `src/kext/flipcopy.*` | display-pipe frames copied by the copy engine: a kernel copy channel, the IOSurface and pipe-surface mappings it caches, the CPU-copy fallback rules (host-tested on the fake) | MIT |
+| `src/kext/power.*`, `dispqueue.*`, `dispsleep.*` | system sleep and wake: the GPU core's ordered steps and their rules, the display worker's queue (parked while asleep), each head's sleep and wake (host-tested on the fake with the real glue) | MIT |
+| `glue/anv_cta.*` | CTA-861/HDMI from the EDID: HDMI or DVI, TMDS limits, VICs, the AVI InfoFrame and HDMI VSI, the HDA ELD (from the public layouts; no DRM code) | MIT |
 | `src/kext/gpu{sync,conn,client}.*` | the user client: NVClean's sync objects (`gpusync`, copied) and user-client logic (`gpuconn`, adapted, host-tested), the IOUserClient around it (`gpuclient`) | MIT (from NVClean) |
 | `src/os/mk.h`, `src/kext/{mk,persist,barcheck}.cpp` | NVClean's OS boundary and reset-surviving record, with this driver's names (`driver_id.h`) | MIT (from NVClean) |
 | `src/kext/firmware.{c,h}`, `fwfile.cpp` | NVIDIA's firmware for nvkm: the pinned table, embedded (local builds) or runtime files, SHA-256, the degrade (Firmware below) | MIT |

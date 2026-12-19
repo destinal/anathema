@@ -127,6 +127,59 @@ static void pollKick(void)
     IOLockUnlock(pollLock);
 }
 
+// ---- system sleep: the device's gate (gpuconn.h) -------------------------------------------------------------------
+// One card per driver, so one gate. Lock order: gateLock before a connection's lock, pollLock after both.
+static IOLock *gateLock;
+static volatile bool gateClosed;
+static bool gateDead;
+static uint32_t gateInside;
+static int gateEvent;
+static AGPUConn *allConns;
+static uint64_t gateWaitNs = kAGPUGateWaitNs;
+
+static bool gateInit(void)
+{
+    if (!gateLock) gateLock = IOLockAlloc();
+    return gateLock != nullptr;
+}
+
+static uint64_t deadlineIn(uint64_t ns)
+{
+    uint64_t d;
+    clock_interval_to_deadline((uint32_t)(ns / 1000000 ? ns / 1000000 : 1), kMillisecondScale, &d);
+    return d;
+}
+
+// A call that reaches nvkm or the GPU goes through here. kIOReturnSuccess: inside (gateLeave after);
+// kIOReturnNotReady: still asleep after waitNs (UINT64_MAX: until the wake); kIOReturnNoDevice: the wake failed
+// (deadOk: go on anyway, for calls that only free).
+static IOReturn gateEnter(uint64_t waitNs, bool deadOk = false)
+{
+    if (!gateLock) return kIOReturnSuccess;
+    IOLockLock(gateLock);
+    uint64_t deadline = waitNs == UINT64_MAX ? 0 : deadlineIn(waitNs);
+    while (gateClosed && !gateDead) {
+        int w = waitNs == UINT64_MAX ? IOLockSleep(gateLock, &gateEvent, THREAD_UNINT)
+                                     : IOLockSleepDeadline(gateLock, &gateEvent, deadline, THREAD_UNINT);
+        if (w == THREAD_TIMED_OUT && gateClosed && !gateDead) { IOLockUnlock(gateLock); return kIOReturnNotReady; }
+    }
+    if (gateDead && !deadOk) { IOLockUnlock(gateLock); return kIOReturnNoDevice; }
+    gateInside++;
+    IOLockUnlock(gateLock);
+    return kIOReturnSuccess;
+}
+
+static void gateLeave(void)
+{
+    if (!gateLock) return;
+    IOLockLock(gateLock);
+    if (!--gateInside) IOLockWakeup(gateLock, &gateInside, false);
+    IOLockUnlock(gateLock);
+}
+
+bool agpu_gate_closed(void) { return gateClosed; }
+void agpu_set_gate_wait(uint64_t ns) { gateWaitNs = ns ? ns : kAGPUGateWaitNs; }
+
 // ---- kernel-owned channels (gpuconn.h) ------------------------------------------------------------------------------
 struct AGPUKChan { Chan c; };
 
@@ -154,6 +207,7 @@ IOReturn agpu_kchan_push(AGPUKChan *k, const agpu_exec_push *p, uint32_t n, uint
     IOReturn rc = kIOReturnSuccess;
     IOLockLock(c->lock);
     if (c->lost || anv_gpu_chan_error(c->nv)) rc = kIOReturnNoDevice;
+    else if (gateClosed) rc = kIOReturnNotReady;            // asleep (the display's worker is parked then anyway)
     else if (anv_gpu_chan_room(c->nv) < n + 2) rc = kIOReturnBusy;
     else {
         int err = anv_gpu_chan_push(c->nv, p, n, seq);
@@ -287,6 +341,7 @@ AGPUConn *AGPUConn::create(anv_device *dev, void *task, IOReturn *rc)
     if (!anv_gpu_ready(dev)) { *rc = kIOReturnNotReady; return nullptr; }
     if (!boLock) boLock = IOLockAlloc();
     if (!boLock || !gsync_init() || !sfr_init() || !pollInit(dev)) return nullptr;
+    if (!gateInit()) return nullptr;
     AGPUConn *c = (AGPUConn *)IOMallocZero(sizeof(AGPUConn));
     if (!c) return nullptr;
     c->dev = dev;
@@ -294,16 +349,119 @@ AGPUConn *AGPUConn::create(anv_device *dev, void *task, IOReturn *rc)
     c->sfrOwner = sfr_owner_new();
     c->lock = IOLockAlloc();
     c->surfTimer = mk_timer_alloc(surfTimerFired, c);
-    int e = c->lock && c->surfTimer ? anv_gpu_open(dev, &c->conn) : AGPU_ENOMEM;
-    if (e) {
+    IOReturn g = gateEnter(gateWaitNs);        // an open during a sleep waits for the wake
+    int e = g ? AGPU_OK : c->lock && c->surfTimer ? anv_gpu_open(dev, &c->conn) : AGPU_ENOMEM;
+    if (!g) gateLeave();
+    if (g || e) {
         if (c->surfTimer) mk_timer_free(c->surfTimer);
         if (c->lock) IOLockFree(c->lock);
         IOFree(c, sizeof(*c));
-        *rc = toIOReturn(e);
+        *rc = g ? g : toIOReturn(e);
         return nullptr;
     }
+    IOLockLock(gateLock);
+    c->nextConn = allConns;
+    allConns = c;
+    IOLockUnlock(gateLock);
     *rc = kIOReturnSuccess;
     return c;
+}
+
+// ---- system sleep ------------------------------------------------------------------------------------------------
+bool AGPUConn::holdsVram()
+{
+    bool v = false;
+    IOLockLock(lock);
+    for (uint32_t i = 0; i < bos.cap && !v; i++)
+        if (Bo *b = bos.v[i]) v = (b->m->domain & AGPU_BO_DOMAIN_VRAM) != 0;
+    IOLockUnlock(lock);
+    return v;
+}
+
+// Every channel of the connection as a dead one: its bound points signalled as lost, its next EXEC kIOReturnNoDevice;
+// kill: nvkm stops it and keeps it off its runlist. How many were not lost before.
+uint32_t AGPUConn::loseChannels(bool kill)
+{
+    uint32_t n = 0;
+    IOLockLock(lock);
+    for (uint32_t i = 0; i < chans.cap; i++) {
+        Chan *c = chans.v[i];
+        if (!c || c->lost) continue;
+        c->lost = true;
+        gsync_fence_lost(c->fence);
+        if (kill) anv_gpu_chan_kill(c->nv);
+        n++;
+    }
+    IOLockUnlock(lock);
+    return n;
+}
+
+bool agpu_sleep(anv_device *dev, uint64_t callsNs, uint64_t drainNs, AGPUSleepReport *r)
+{
+    (void)dev;
+    *r = AGPUSleepReport();
+    if (!gateInit()) return false;
+    IOLockLock(gateLock);
+    gateClosed = true;
+    r->calls = gateInside;
+    for (AGPUConn *c = allConns; c; c = c->nextConn) r->conns++;
+    uint64_t deadline = deadlineIn(callsNs);
+    while (gateInside && IOLockSleepDeadline(gateLock, &gateInside, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {}
+    r->stuckCalls = gateInside;
+    IOLockUnlock(gateLock);
+    gsync_kick();               // waits that might have been for work that now never comes see the gate
+    if (r->stuckCalls) {
+        mk_log("sleep: %u GPU user-client calls still running after %llu ms", r->stuckCalls,
+               (unsigned long long)(callsNs / 1000000));
+        return false;
+    }
+    if (!pollLock) return true;
+    // the work out, every channel (users' and the kernel's), given drainNs to finish
+    uint64_t t0 = mk_now_ns();
+    for (bool first = true;; first = false) {
+        uint32_t busy = 0;
+        IOLockLock(pollLock);
+        for (Chan *c = liveChans; c; c = c->nextLive) {
+            uint64_t done = anv_gpu_chan_completed(c->nv);
+            gsync_fence_complete(c->fence, done);
+            if (!c->lost && !anv_gpu_chan_error(c->nv) && done < c->submitted) busy++;
+        }
+        if (first) r->chans = busy;
+        bool over = !busy || mk_now_ns() - t0 >= drainNs;
+        if (over) {
+            for (Chan *c = liveChans; c && busy; c = c->nextLive) {
+                if (c->lost || anv_gpu_chan_error(c->nv) || anv_gpu_chan_completed(c->nv) >= c->submitted) continue;
+                c->lost = true;
+                gsync_fence_lost(c->fence);
+                anv_gpu_chan_kill(c->nv);
+                r->killed++;
+            }
+        }
+        IOLockUnlock(pollLock);
+        if (over) break;
+        IOSleep(1);
+    }
+    r->drained = r->chans - r->killed;
+    r->drainNs = mk_now_ns() - t0;
+    return true;
+}
+
+void agpu_wake(anv_device *dev, bool up, bool vramLost, AGPUSleepReport *r)
+{
+    (void)dev;
+    if (!gateInit()) return;
+    IOLockLock(gateLock);
+    for (AGPUConn *c = allConns; c; c = c->nextConn) {
+        if (c->lost || (up && !(vramLost && c->holdsVram()))) continue;
+        c->lost = true;
+        r->lostConns++;
+        r->lostChans += c->loseChannels(up);      // a device that stayed down is not touched
+    }
+    if (!up) gateDead = true;
+    gateClosed = false;
+    IOLockWakeup(gateLock, &gateEvent, false);
+    IOLockUnlock(gateLock);
+    if (r->lostConns) gsync_kick();
 }
 
 anv_gpu_chan *AGPUConn::nvChan(uint32_t h) { Chan *c = chans.get(h); return c ? c->nv : nullptr; }
@@ -321,7 +479,14 @@ IOReturn AGPUConn::getParam(uint64_t p, uint64_t *v)
     case AGPU_PARAM_BIND_ALIGN: *v = 4096; return kIOReturnSuccess;
     case AGPU_PARAM_SURFACE_FENCE_BUDGET_NS: *v = kSurfaceFenceBudgetNs; return kIOReturnSuccess;
     case AGPU_PARAM_SURFACE_FENCE_PENALTY_NS: *v = kSfrPenaltyNs; return kIOReturnSuccess;
-    default: return conn ? toIOReturn(anv_gpu_getparam(conn, p, v)) : kIOReturnNoDevice;
+    default: {
+        if (!conn) return kIOReturnNoDevice;
+        IOReturn g = gateEnter(gateWaitNs);
+        if (g) return g;
+        IOReturn rc = toIOReturn(anv_gpu_getparam(conn, p, v));
+        gateLeave();
+        return rc;
+    }
     }
 }
 
@@ -641,6 +806,15 @@ IOReturn AGPUConn::memoryForType(uint32_t type, agpu_os_mem **sys, uint64_t *bar
 {
     *sys = nullptr;
     *bar1Phys = *bar1Size = 0;
+    IOReturn g = gateEnter(gateWaitNs);        // a BAR1 mapping is made through nvkm
+    if (g) return g;
+    IOReturn rc = memoryForTypeLocked(type, sys, bar1Phys, bar1Size);
+    gateLeave();
+    return rc;
+}
+
+IOReturn AGPUConn::memoryForTypeLocked(uint32_t type, agpu_os_mem **sys, uint64_t *bar1Phys, uint64_t *bar1Size)
+{
     IOLockLock(lock);
     Bo *b = bos.get(type);
     IOReturn rc = kIOReturnNotFound;
@@ -766,6 +940,7 @@ bool AGPUConn::getSyncs(uint64_t ptr, uint32_t n, agpu_sync *out, GSync **refs)
 IOReturn AGPUConn::chanAlloc(agpu_channel_alloc *a)
 {
     uint32_t classes[8], subch[8], n = a->nr_subchan;
+    if (lost) return kIOReturnNoDevice;
     if (!vmReady) return kIOReturnNotReady;
     if (n > 8) return kIOReturnBadArgument;
     for (uint32_t i = 0; i < n; i++) { classes[i] = a->subchan[i].grclass; subch[i] = a->subchan[i].handle; }
@@ -827,7 +1002,7 @@ IOReturn AGPUConn::exec(const agpu_exec *e)
     Chan *c = chans.get(e->channel);
     IOLockUnlock(lock);         // a channel is freed only by CHANNEL_FREE or close, never during this call (active)
     if (!c) return kIOReturnNotFound;
-    if (c->lost || anv_gpu_chan_error(c->nv)) return kIOReturnNoDevice;
+    if (lost || c->lost || anv_gpu_chan_error(c->nv)) return kIOReturnNoDevice;
     if (e->push_count) {
         push = IONew(agpu_exec_push, e->push_count);
         if (!push) return kIOReturnNoMemory;
@@ -850,11 +1025,16 @@ IOReturn AGPUConn::exec(const agpu_exec *e)
         for (uint32_t i = 0; i < e->wait_count; i++) { p[i].s = wr[i]; p[i].value = ws[i].flags & AGPU_SYNC_TIMELINE ? ws[i].timeline_value : 1; }
         rc = gsync_wait(p, e->wait_count, GSYNC_WAIT_ALL, UINT64_MAX, nullptr, &closing);
     }
+    // the push reaches the GPU: not while it sleeps (the waits above may span a sleep; they touch no GPU)
+    bool inGate = false;
+    if (!rc && !(rc = gateEnter(gateWaitNs))) inGate = true;
+    if (!rc && (lost || c->lost)) rc = kIOReturnNoDevice;     // lost while waiting for the wake
     if (!rc) {
         IOLockLock(c->lock);
         // room in the ring: one entry per push plus the prologue and the kernel's completion entry
         while (!rc && anv_gpu_chan_room(c->nv) < e->push_count + 2) {
             if (anv_gpu_chan_error(c->nv) || closing) rc = kIOReturnNoDevice;
+            else if (gateClosed) rc = kIOReturnNotReady;        // a sleep starts: nothing was pushed
             else IOSleep(1);
         }
         if (!rc) {
@@ -864,6 +1044,7 @@ IOReturn AGPUConn::exec(const agpu_exec *e)
         }
         IOLockUnlock(c->lock);
     }
+    if (inGate) gateLeave();
     if (!rc) {
         for (uint32_t i = 0; i < e->sig_count; i++)
             gsync_bind(sr[i], ss[i].flags & AGPU_SYNC_TIMELINE ? ss[i].timeline_value : 1, c->fence, seq);
@@ -1073,6 +1254,20 @@ IOReturn AGPUConn::run(uint32_t sel, AGPUArgs *a)
     }
 }
 
+// The calls that reach nvkm or the GPU as a whole (gpuconn.h, system sleep); deadOk: they only free, and still run
+// after a wake that failed. GETPARAM and EXEC pass the gate inside, around their nvkm part only.
+static bool gated(uint32_t sel, bool *deadOk)
+{
+    *deadOk = sel == AGPU_BO_CLOSE || sel == AGPU_CHANNEL_FREE;
+    switch (sel) {
+    case AGPU_VM_INIT: case AGPU_VM_BIND: case AGPU_BO_NEW: case AGPU_BO_CLOSE: case AGPU_BO_FROM_IOSURFACE:
+    case AGPU_BO_FROM_USER: case AGPU_CHANNEL_ALLOC: case AGPU_CHANNEL_FREE:
+        return true;
+    default:
+        return false;
+    }
+}
+
 IOReturn AGPUConn::dispatch(uint32_t selector, AGPUArgs *args)
 {
     if (selector >= AGPU_SELECTOR_LIMIT) return kIOReturnBadArgument;
@@ -1080,7 +1275,12 @@ IOReturn AGPUConn::dispatch(uint32_t selector, AGPUArgs *args)
     if (closing) { IOLockUnlock(lock); return kIOReturnNotAttached; }
     active++;
     IOLockUnlock(lock);
-    IOReturn rc = run(selector, args);
+    bool deadOk, g = gated(selector, &deadOk);
+    IOReturn rc = g ? gateEnter(gateWaitNs, deadOk) : kIOReturnSuccess;
+    if (!rc) {
+        rc = run(selector, args);
+        if (g) gateLeave();
+    }
     IOLockLock(lock);
     if (!--active && closing) IOLockWakeup(lock, &active, false);
     IOLockUnlock(lock);
@@ -1099,6 +1299,8 @@ void AGPUConn::teardown()
     IOLockLock(lock);
     while (active) IOLockSleep(lock, &active, THREAD_UNINT);
     IOLockUnlock(lock);
+    // what follows frees nvkm objects: not while the GPU sleeps (the wake always opens the gate, also a failed one)
+    gateEnter(UINT64_MAX, true);
     for (uint32_t i = 0; i < chans.cap; i++) if (Chan *c = chans.take(i + 1)) chanDestroy(c);
     while (nbinds) {
         Bind b = binds[--nbinds];
@@ -1111,11 +1313,16 @@ void AGPUConn::teardown()
     sfr_drop_owner(sfrOwner);       // the display no longer waits for this connection's writes
     for (uint32_t i = 0; i < syncs.cap; i++) if (GSync *s = syncs.take(i + 1)) gsync_unref(s);
     if (conn) { anv_gpu_close(conn); conn = nullptr; }
+    gateLeave();
 }
 
 void AGPUConn::destroy()
 {
     teardown();
+    IOLockLock(gateLock);
+    for (AGPUConn **pp = &allConns; *pp; pp = &(*pp)->nextConn)
+        if (*pp == this) { *pp = nextConn; break; }
+    IOLockUnlock(gateLock);
     chans.destroy(); bos.destroy(); syncs.destroy();
     if (binds) IODelete(binds, Bind, bindCap);
     mk_timer_free(surfTimer);

@@ -23,6 +23,7 @@ extern "C" {
 #include "gpuconn.h"
 #include "gpusync.h"
 #include "flipcopy.h"
+#include "gpu_test.h"
 
 // ---- the OS side, on the host ------------------------------------------------------------------------------------------
 struct agpu_os_mem { mk_dma *dma; int surface; };
@@ -112,7 +113,7 @@ extern "C" void agpu_os_mem_release(agpu_os_mem *m)
 }
 
 // ---- calling the user client ---------------------------------------------------------------------------------------------
-static IOReturn call(AGPUConn *c, uint32_t sel, std::initializer_list<uint64_t> in, const void *sin, uint32_t sinLen,
+IOReturn call(AGPUConn *c, uint32_t sel, std::initializer_list<uint64_t> in, const void *sin, uint32_t sinLen,
                      uint64_t *out, uint32_t nout, void *sout, uint32_t *soutLen)
 {
     AGPUArgs a = {};
@@ -132,25 +133,25 @@ static IOReturn call(AGPUConn *c, uint32_t sel, std::initializer_list<uint64_t> 
     return rc;
 }
 
-static IOReturn getparam(AGPUConn *c, uint64_t p, uint64_t *v) { return call(c, AGPU_GETPARAM, {p}, nullptr, 0, v, 1, nullptr, nullptr); }
-static uint32_t syncNew(AGPUConn *c, uint64_t init)
+IOReturn getparam(AGPUConn *c, uint64_t p, uint64_t *v) { return call(c, AGPU_GETPARAM, {p}, nullptr, 0, v, 1, nullptr, nullptr); }
+uint32_t syncNew(AGPUConn *c, uint64_t init)
 {
     uint64_t h = 0;
     return call(c, AGPU_SYNC_CREATE, {init}, nullptr, 0, &h, 1, nullptr, nullptr) ? 0 : (uint32_t)h;
 }
-static uint64_t syncValue(AGPUConn *c, uint32_t h)
+uint64_t syncValue(AGPUConn *c, uint32_t h)
 {
     uint64_t v = ~0ull;
     uint32_t len = 8;
     call(c, AGPU_SYNC_QUERY, {}, &h, 4, nullptr, 0, &v, &len);
     return v;
 }
-static IOReturn syncSignal(AGPUConn *c, uint32_t h, uint64_t v)
+IOReturn syncSignal(AGPUConn *c, uint32_t h, uint64_t v)
 {
     agpu_sync_point p = { h, 0, v };
     return call(c, AGPU_SYNC_SIGNAL, {}, &p, sizeof(p), nullptr, 0, nullptr, nullptr);
 }
-static IOReturn syncWait(AGPUConn *c, const agpu_sync_point *p, uint32_t n, uint32_t flags, uint64_t timeout, uint64_t *first)
+IOReturn syncWait(AGPUConn *c, const agpu_sync_point *p, uint32_t n, uint32_t flags, uint64_t timeout, uint64_t *first)
 {
     struct { agpu_sync_wait w; agpu_sync_point p[8]; } a = {};
     a.w.timeout_ns = timeout; a.w.flags = flags; a.w.count = n;
@@ -160,35 +161,35 @@ static IOReturn syncWait(AGPUConn *c, const agpu_sync_point *p, uint32_t n, uint
     if (first) *first = f;
     return rc;
 }
-static IOReturn boNew(AGPUConn *c, uint32_t domain, uint64_t size, uint32_t kind, agpu_bo_new *o)
+IOReturn boNew(AGPUConn *c, uint32_t domain, uint64_t size, uint32_t kind, agpu_bo_new *o)
 {
     agpu_bo_new a = {};
     a.info.domain = domain; a.info.size = size; a.info.tile_flags = kind << 8;
     uint32_t len = sizeof(*o);
     return call(c, AGPU_BO_NEW, {}, &a, sizeof(a), nullptr, 0, o, &len);
 }
-static IOReturn bind(AGPUConn *c, const agpu_vm_bind_op *ops, uint32_t n, uint32_t flags = 0,
-                     const agpu_sync *w = nullptr, uint32_t nw = 0, const agpu_sync *s = nullptr, uint32_t ns = 0)
+IOReturn bind(AGPUConn *c, const agpu_vm_bind_op *ops, uint32_t n, uint32_t flags,
+                     const agpu_sync *w, uint32_t nw, const agpu_sync *s, uint32_t ns)
 {
     agpu_vm_bind b = {};
     b.op_count = n; b.flags = flags; b.wait_count = nw; b.sig_count = ns;
     b.wait_ptr = (uintptr_t)w; b.sig_ptr = (uintptr_t)s; b.op_ptr = (uintptr_t)ops;
     return call(c, AGPU_VM_BIND, {}, &b, sizeof(b), nullptr, 0, nullptr, nullptr);
 }
-static agpu_vm_bind_op mapOp(uint32_t bo, uint64_t va, uint64_t off, uint64_t range, uint32_t flags = 0)
+agpu_vm_bind_op mapOp(uint32_t bo, uint64_t va, uint64_t off, uint64_t range, uint32_t flags)
 {
     agpu_vm_bind_op o = {};
     o.op = AGPU_VM_BIND_OP_MAP; o.flags = flags; o.handle = bo; o.addr = va; o.bo_offset = off; o.range = range;
     return o;
 }
-static agpu_vm_bind_op unmapOp(uint64_t va, uint64_t range, uint32_t flags = 0)
+agpu_vm_bind_op unmapOp(uint64_t va, uint64_t range, uint32_t flags)
 {
     agpu_vm_bind_op o = {};
     o.op = AGPU_VM_BIND_OP_UNMAP; o.flags = flags; o.addr = va; o.range = range;
     return o;
 }
-static IOReturn exec(AGPUConn *c, uint32_t ch, const agpu_exec_push *p, uint32_t n, const agpu_sync *s = nullptr,
-                     uint32_t ns = 0, const agpu_sync *w = nullptr, uint32_t nw = 0)
+IOReturn exec(AGPUConn *c, uint32_t ch, const agpu_exec_push *p, uint32_t n, const agpu_sync *s,
+                     uint32_t ns, const agpu_sync *w, uint32_t nw)
 {
     agpu_exec e = {};
     e.channel = ch; e.push_count = n; e.wait_count = nw; e.sig_count = ns;
@@ -217,15 +218,8 @@ static char what[512];
 #define CHECK(ok, ...) do { snprintf(what, sizeof(what), __VA_ARGS__); t_result((ok), what, nullptr); } while (0)
 
 // ---- the fake plays the GPU: GPFIFO entries from GP_GET to GP_PUT -------------------------------------------------------
-struct GpuRun {
-    int entries;
-    uint64_t va[16]; uint32_t len[16]; bool sync[16]; bool kernel[16];
-    int setObjects; uint32_t setObjSubch[8], setObjClass[8];
-    int releases; uint64_t relAddr; uint32_t relPayload, relOp;
-    int nonstall;
-};
 
-static GpuRun runGpu(anv_gpu_chan *ch, bool interrupt = true)
+GpuRun runGpu(anv_gpu_chan *ch, bool interrupt)
 {
     GpuRun r = {};
     anv_gpu_chan_debug d;
@@ -266,7 +260,7 @@ static GpuRun runGpu(anv_gpu_chan *ch, bool interrupt = true)
     return r;
 }
 
-static uint64_t nowMs(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000ull + t.tv_nsec / 1000000; }
+uint64_t nowMs(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000ull + t.tv_nsec / 1000000; }
 
 // ---- the tests ------------------------------------------------------------------------------------------------------------
 static void params(AGPUConn *c)
@@ -780,7 +774,7 @@ static void channels(AGPUConn *c, AGPUConn *c2, struct fake_gpu *g)
 // ---- display-pipe copies on the copy engine (src/kext/flipcopy.cpp) ------------------------------------------------------
 // The OS side: a frame's "IOSurface" is a run of DMA-arena pages; wire lists them, unwire counts.
 static int g_fc_wires, g_fc_unwires;
-static IOReturn fcWire(void *ctx, const AnaScanoutFrame &f, FcWired *out)
+IOReturn fcWire(void *ctx, const AnaScanoutFrame &f, FcWired *out)
 {
     mk_dma *d = (mk_dma *)f.md;     // the test passes the arena run as the "memory descriptor"
     uint64_t n = (uint64_t)(uintptr_t)ctx;
@@ -791,7 +785,7 @@ static IOReturn fcWire(void *ctx, const AnaScanoutFrame &f, FcWired *out)
     g_fc_wires++;
     return kIOReturnSuccess;
 }
-static void fcUnwire(void *, FcWired *w)
+void fcUnwire(void *, FcWired *w)
 {
     IODelete(w->pages, uint64_t, w->npages);
     g_fc_unwires++;
@@ -799,15 +793,7 @@ static void fcUnwire(void *, FcWired *w)
 
 // The fake GPU on its own thread: once the copy channel has work, it waits `delayMs` (so a flip made before the copy
 // completes would be seen), then walks the GPFIFO (runGpu: the kernel's completion release and non-stall interrupt).
-struct FcGpu {
-    anv_gpu_chan *ch;
-    uint32_t delayMs;
-    volatile bool stop;
-    volatile int runs;
-    volatile uint64_t ranAtMs;
-    GpuRun last;
-};
-static void *fcGpuThread(void *x)
+void *fcGpuThread(void *x)
 {
     FcGpu *g = (FcGpu *)x;
     while (!g->stop) {

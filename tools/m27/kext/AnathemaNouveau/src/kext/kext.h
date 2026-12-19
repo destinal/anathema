@@ -32,4 +32,8 @@ void persist_init(IOService *owner);
 int persist_open(uint32_t timeout_ms);
 void persist_result(const char *result);
 void persist_close(void);
+// System sleep and wake (gpu.cpp): their reports, the last few, in the record's "power:" section. Nothing is written
+// during a sleep or a wake (the disk may be asleep): a thread writes the record a few seconds later, after a bounded
+// wait for the Data volume.
+void persist_power(const char *line);
 #endif

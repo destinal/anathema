@@ -24,6 +24,11 @@
 #define ANV_SI_SW_NONCTX_REG 0x40a0f0	/* where the sw_nonctx stand-in list writes */
 #define ANV_SI_SW_CTX_REG 0x40a100
 
+/* the synthetic VBIOS's DEVINIT application (vbios_synth.c): our own bytes, not NVIDIA's; the fake PMU (fakefalcon.c)
+ * "runs" it when started at its boot vector with this marker there: it POSTs the fake card */
+#define ANV_SI_DEVINIT_MARKER "ANV devinit stand-in (not NVIDIA code)"
+#define ANV_SI_DEVINIT_VEC 0x100
+
 /* serve the stand-ins as nvidia/<chip>/{acr,gr}/... (host_firmware_add); take them away again */
 void fw_standin_register(const char *chip);
 void fw_standin_unregister(const char *chip);

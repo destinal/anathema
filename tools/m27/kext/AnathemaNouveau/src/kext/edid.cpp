@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MIT
 #include <string.h>
 #include "edid.h"
+#include "../../glue/anv_cta.h"
 
 bool edid_valid(const uint8_t *e, uint32_t len)
 {
@@ -105,6 +106,14 @@ uint32_t edid_modes(const uint8_t *e, uint32_t len, anv_mode *out, uint32_t max,
             if (dtd(x + p, &m, nullptr, nullptr)) n = add(out, n, max, m);
         }
     }
+    // formats the sink lists only by VIC (a TV's 3840x2160 modes are often nowhere else): the CTA-861 timing of each
+    // one in the Video Data Blocks (glue/anv_cta.h), after the detailed timings
+    anv_cta_sink sink;
+    if (anv_cta_parse(e, len, &sink) == 0)
+        for (uint32_t i = 0; i < sink.nvic; i++) {
+            anv_mode m;
+            if (anv_cta_vic_mode(sink.vic[i], &m) == 0) n = add(out, n, max, m);
+        }
     if (info) *info = in;
     return n;
 }

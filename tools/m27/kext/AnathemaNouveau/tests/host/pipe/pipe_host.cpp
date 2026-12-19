@@ -200,6 +200,7 @@ uint64_t anv_gpu_chan_completed(anv_gpu_chan *ch)
     return v;
 }
 int anv_gpu_chan_error(anv_gpu_chan *) { return 0; }
+void anv_gpu_chan_kill(anv_gpu_chan *) {}
 void anv_gpu_set_notify(anv_device *, void (*fn)(void)) { gNotify = fn; }
 }
 

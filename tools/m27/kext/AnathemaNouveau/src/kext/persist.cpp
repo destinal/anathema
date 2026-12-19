@@ -14,6 +14,7 @@
 //   flushes N M         how many of them also had the drive flush its cache (F_FULLFSYNC), and the ms that took
 //   pinned:             lines the trace can never push out: BARs, host bridge windows, MCFG, the state after start
 //   errors:             the first and the last error lines (RM's own and the OS layer's)
+//   power:              the last system sleeps and wakes (gpu.cpp's power steps): what each step did, and why a wake failed
 //   trace:              the last OS-layer calls, oldest first: "load-time  text  (xN, last at T)"
 //
 // While the GPU starts, a flusher thread rewrites the record every 250 ms. In the synchronous window (from the end of
@@ -58,6 +59,11 @@ static char result[16] = "running";
 static unsigned attempts;
 static IOService *owner;
 static char *recBuf;                    // kRecord bytes, composed under lock
+static const unsigned kPowerLines = 6;
+static char powerLine[kPowerLines][400];
+static unsigned powerHead, powerCount;
+static volatile bool powerWriting;
+static unsigned powerGen;               // lines added (a writer writes again if more came during its write)
 
 // ---- the trace ring -------------------------------------------------------------------------------------------
 struct TraceLine { uint64_t us, lastUs; const char *fmt; uint32_t repeat; char text[124]; };
@@ -303,6 +309,8 @@ static void compose(void)
     for (unsigned i = 0; i < nf; i++) o.put("  %s\n", ef[i]);
     if (dropped) o.put("  ... %u more ...\n", dropped);
     for (unsigned i = 0; i < nl; i++) o.put("  %s\n", el[(lh + kErrLast - nl + i) % kErrLast]);
+    o.put("power:\n");
+    for (unsigned i = 0; i < powerCount; i++) o.put("  %s\n", powerLine[(powerHead + kPowerLines - powerCount + i) % kPowerLines]);
     o.put("trace:\n");
     // newest lines matter most: if they do not all fit, drop the oldest
     unsigned first = 0;
@@ -514,6 +522,69 @@ void persist_close(void)
     }
     if (vp) { vnode_close(vp, FWRITE, ctx); vp = nullptr; }
     if (ctx) { vfs_context_rele(ctx); ctx = nullptr; }
+}
+
+// The record after a sleep or a wake: a few seconds later (the disk wakes after us), the file opened again with a bounded
+// wait, written once, closed. One writer at a time; lines added meanwhile go with its write.
+static void powerWriteOnce(void);
+static void powerWriter(void *)
+{
+    for (;;) {
+        IOSleep(3000);
+        lockRec();
+        unsigned gen = powerGen;
+        unlockRec();
+        powerWriteOnce();
+        lockRec();
+        bool again = powerGen != gen;
+        if (!again) powerWriting = false;
+        unlockRec();
+        if (!again) return;
+    }
+}
+
+static void powerWriteOnce(void)
+{
+    vfs_context_t c = vfs_context_create(nullptr);
+    vnode_t v = nullptr;
+    int e = 0;
+    for (int i = 0; i < 40; i++) {
+        if (!(e = vnode_open(kPath, FWRITE, 0644, 0, &v, c))) break;
+        v = nullptr;
+        IOSleep(250);
+    }
+    if (v) {
+        lockRec();
+        if (!vp) {                      // the start's own handle is gone: write through this one
+            vp = v;
+            vfs_context_t keep = ctx;
+            ctx = c;
+            writeLocked();
+            vp = nullptr;
+            ctx = keep;
+        } else {
+            writeLocked();
+        }
+        unlockRec();
+        vnode_close(v, FWRITE, c);
+    } else {
+        mk_log("state file: not writable after a wake (error %d): the power lines stay in the log only", e);
+    }
+    vfs_context_rele(c);
+}
+
+void persist_power(const char *line)
+{
+    if (!lock) return;
+    lockRec();
+    strlcpy(powerLine[powerHead], line, sizeof(powerLine[0]));
+    powerHead = (powerHead + 1) % kPowerLines;
+    if (powerCount < kPowerLines) powerCount++;
+    powerGen++;
+    bool start = !powerWriting;
+    if (start) powerWriting = true;
+    unlockRec();
+    if (start && mk_thread_start(powerWriter, nullptr)) powerWriting = false;
 }
 
 void mk_breadcrumb(const char *s)

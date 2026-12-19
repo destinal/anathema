@@ -22,6 +22,16 @@ anv_disp_vblank_enable
 anv_disp_cursor_image
 anv_disp_cursor_set
 anv_disp_gamma
+anv_cta_parse
+anv_cta_vic
+anv_cta_vic_mode
+anv_cta_hdmi_vic
+anv_cta_limited
+anv_cta_avi
+anv_cta_vsi
+anv_cta_tmds_max_khz
+anv_cta_audio
+anv_cta_eld
 anv_gpu_ready
 anv_gpu_features
 anv_gpu_device_info
@@ -45,4 +55,5 @@ anv_gpu_chan_room
 anv_gpu_chan_push
 anv_gpu_chan_completed
 anv_gpu_chan_error
+anv_gpu_chan_kill
 anv_gpu_set_notify

@@ -29,12 +29,15 @@
  *                    GPIO v4.0: line 0 = HPD0 (function 0x07), line 1 = HPD1 (0x08), active high;
  *                    connectors v4.0: 0 = DisplayPort (0x46) on HPD0, 1 = HDMI-A (0x61) on HPD1.
  *
- * It only works for a card that is already POSTed (fakegpu.c says so): a POST would run the DEVINIT program,
- * which this image does not have.
+ * 'I' and 'p' (devinit/gm200.c): the PMU application table has PRE_OS (empty) and DEVINIT, a stand-in of our own
+ * (fw_standin.h ANV_SI_DEVINIT_MARKER as its boot code, a DMEM image whose argument pointers lead to where the devinit
+ * tables and scripts go, 16 bytes each), so that a POST (a resume after the fake card lost power) runs: the fake PMU
+ * recognises the stand-in and POSTs the card (fakefalcon.c). No real DEVINIT program or init script is in here.
  */
 #include <stdint.h>
 #include <string.h>
 #include "host.h"
+#include "fw_standin.h"
 
 #define SIZE 0x2000
 static uint8_t img[SIZE];
@@ -178,7 +181,8 @@ static void display_tables(void)
 
 const void *vbios_synth(uint64_t *size)
 {
-	uint32_t pcir = 0x40, info = 0x200, initI = 0x240, bitp = 0x280, pmut = 0x2c0, app = 0x300;
+	uint32_t pcir = 0x40, info = 0x200, initI = 0x240, bitp = 0x280, pmut = 0x2c0, app = 0x300, dev = 0x1000;
+	uint32_t dtab = 0x1200, dscr = 0x1220;
 	uint8_t sum = 0;
 
 	memset(img, 0, sizeof(img));
@@ -216,7 +220,30 @@ const void *vbios_synth(uint64_t *size)
 	img[pmut + 4] = 0x01;			/* PRE_OS */
 	w32(pmut + 4 + 2, app);
 	img[pmut + 10] = 0x04;			/* DEVINIT */
-	w32(pmut + 10 + 2, app);		/* both: one empty application header at app */
+	w32(pmut + 10 + 2, dev);		/* PRE_OS: an empty application header at app; DEVINIT: ours at dev */
+	/* the DEVINIT application (nvbios_pmuRm): init vector, argument pointer, boot code (0x40 bytes at IMEM 0x100, the
+	 * marker), no other code, a DMEM image of 0x100 bytes at DMEM 0 right after the boot code */
+	w32(dev + 0x08, ANV_SI_DEVINIT_VEC);	/* init_addr_pmu */
+	w32(dev + 0x0c, 0x00);			/* args_addr_pmu */
+	w32(dev + 0x10, ANV_SI_DEVINIT_VEC);	/* boot_addr_pmu base */
+	w32(dev + 0x18, 0);			/* boot start */
+	w32(dev + 0x1c, 0x40);			/* boot end: 0x40 bytes */
+	w32(dev + 0x20, 0);			/* code size */
+	w32(dev + 0x24, 0x40);			/* data: after the boot code */
+	w32(dev + 0x28, 0);			/* data_addr_pmu */
+	w32(dev + 0x2c, 0x100);			/* data size */
+	memcpy(&img[dev + 0x30], ANV_SI_DEVINIT_MARKER, sizeof(ANV_SI_DEVINIT_MARKER));
+	/* DMEM image: [0x08] -> the argument block at 0x40; its [0x08] and [0x10]: where the tables and scripts go */
+	w32(dev + 0x30 + 0x40 + 0x08, 0x40);
+	w32(dev + 0x30 + 0x40 + 0x40 + 0x08, 0x80);
+	w32(dev + 0x30 + 0x40 + 0x40 + 0x10, 0xc0);
+	/* 'I' v1 (0x1c bytes): no script table (+0x00), the devinit tables (+0x14/+0x16) and scripts (+0x18/+0x1a) */
+	w16(initI + 0x14, dtab);
+	w16(initI + 0x16, 0x10);
+	w16(initI + 0x18, dscr);
+	w16(initI + 0x1a, 0x10);
+	memcpy(&img[dtab], "ANV-DEVINIT-TABS", 16);
+	memcpy(&img[dscr], "ANV-DEVINIT-SCRS", 16);
 	memory_tables();
 	display_tables();
 	img[bit_hdr + 10] = bit_n;		/* entries */

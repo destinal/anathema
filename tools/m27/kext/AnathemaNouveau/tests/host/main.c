@@ -35,6 +35,7 @@ int main(int argc, char **argv)
 
 	device_tests(argc > 1 ? argv[1] : "regtrace-gm204.txt");
 	fwload_tests();
+	power_tests();
 
 	printf("1..%d\n# %d failed\n", n, failed);
 	return failed ? 1 : 0;

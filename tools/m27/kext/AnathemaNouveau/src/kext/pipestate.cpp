@@ -361,6 +361,39 @@ void PipeState::reset(PsOut &o)
     o.reap = true;
 }
 
+// ---- system sleep -----------------------------------------------------------------------------------------------------------
+
+void PipeState::sleep(PsOut &o)
+{
+    reset(o);
+    // a flip in flight: its frame was counted as done by the reset; the head goes off, so it can latch no more
+    if (flip.active) drop(flip.slot, kPsFlip);
+    rel(o, flip.fr, flip.haveFrame);
+    flip = {};
+    flip.slot = -1;
+    dropAll(kPsScanout);
+    sleeping = true;
+    o.reap = true;
+}
+
+uint64_t PipeState::swallow(PsOut &o)
+{
+    // older frames still pending count as done too (only the newest can be the live transaction's: frameDone); the
+    // sleep releases them
+    doneUpTo(++seqNext, o);
+    return seqNext;
+}
+
+void PipeState::wake(PsOut &o)
+{
+    sleeping = false;
+    if (cur >= 0) {
+        dropAll(kPsScanout, cur);
+        hold(cur, kPsScanout);
+    }
+    o.reap = true;
+}
+
 // ---- freeing ----------------------------------------------------------------------------------------------------------------
 
 uint32_t PipeState::reap(anv_surface *out, uint32_t max)

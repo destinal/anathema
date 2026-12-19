@@ -155,6 +155,19 @@ public:
     // mode (retired), a flip in flight is stale (its surfaces stay until it lands or is given up)
     void reset(PsOut &o);
 
+    // ---- system sleep (the worker; dispsleep.h) ----
+    // The head goes dark for a system sleep: every frame handed over counts as done and is released, the pipe
+    // surfaces are retired, a flip in flight is settled (the head is turned off next, and no flip outlives that), nothing
+    // is scanned out any more. Current, Prev and what the family holds stay: the family lets go of its framebuffer
+    // resource in its WillSleep handling, which the head's own notifier treats as a WillChange (and DidWake as the
+    // DidChange that closes it), and the head is lit again on Current at the wake.
+    void sleep(PsOut &o);
+    void wake(PsOut &o);                         // lit again on Current
+    bool asleep() const { return sleeping; }
+    // A frame handed over while the GPU sleeps (or is going to sleep): not shown, not kept, and done at once, so the
+    // accelerator neither waits for it nor copies it into a console surface the card cannot take writes into now.
+    uint64_t swallow(PsOut &o);
+
     // ---- freeing (worker) ----
     uint32_t reap(anv_surface *out, uint32_t max);   // surfaces nothing holds, taken out of the table
     // driver stop: frames released, every surface out except (keepShown) what the screen, the family or the console
@@ -183,7 +196,7 @@ private:
     // frames
     PsFrame pend, wk, onScr;
     bool havePend, haveWork, haveOnScr;
-    bool releasePending, showingFrames, noBufs;
+    bool releasePending, showingFrames, noBufs, sleeping;
     uint64_t seqNext, seqDone, showAt;
     int shownSlot;
     struct {

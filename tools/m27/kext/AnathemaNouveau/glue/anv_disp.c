@@ -36,8 +36,18 @@
  *   NVIF_OUTP_V0_DP_TRAIN), then one core update: SOR owner/protocol, head raster, pixel clock, output resource,
  *   viewport, usage bounds and the surface (so the head scans out even before the base channel has run), wait;
  *   then the same surface on the base channel, wait. nvkm's supervisor interrupts do the rest (pixel clock PLL,
- *   SOR clocks, DP watermarks). Any failure turns the head off again and releases the SOR. HDMI sinks are driven
- *   in DVI-compatible TMDS mode (no infoframes or audio), which every HDMI sink accepts.
+ *   SOR clocks, DP watermarks). Any failure turns the head off again and releases the SOR.
+ *
+ *   HDMI (anv_cta.h for what the EDID says and the packets): a TMDS sink whose EDID has the HDMI VSDB is driven in
+ *   HDMI mode, else as DVI (165 MHz, no InfoFrame, no audio). In HDMI mode, after the SOR is acquired and before the
+ *   core update: SCDC over the DDC bus when the sink has it (Source_Version 1; TMDS_Config scrambling and the 1/40
+ *   clock ratio above 340 MHz, both off below), nvkm's HDMI control (NVIF_OUTP_V0_HDMI: HDMI_CTRL with the audio/control
+ *   packet budget of the horizontal blank, gm200's SOR scrambling bits and its TMDS clock divider for the supervisor),
+ *   the AVI InfoFrame and, for the HDMI 1.4b 4K formats to an HDMI 1.4 sink, the HDMI VSI (NVIF_OUTP_V0_INFOFRAME). A
+ *   CE format to a sink that cannot take full range (no QS) gets limited-range RGB: the head's output LUT compresses to
+ *   16-235. Audio (HDMI and DP sinks with audio): the SOR is acquired with HDA, and once the head is lit nvkm gets the
+ *   ELD (NVIF_OUTP_V0_HDA_ELD: gf119 HDA pin present + ELD valid, DP audio enabled); turning the head off takes the ELD
+ *   back first (pin not present), then HDMI off.
  *
  *   Raster timing convention (our own reading of the hardware's raster model, from how nvkm's gf119_head_state and
  *   nv50_disp_super_2_2_dp use the values): the raster origin is the start of horizontal/vertical sync, ends are
@@ -57,6 +67,7 @@
 #include <engine/disp/chan.h>
 #include <engine/disp/conn.h>
 #include <engine/disp/head.h>
+#include <engine/disp/ior.h>
 #include <engine/disp/outp.h>
 #include <linux/i2c.h>
 #include <nvif/class.h>
@@ -74,6 +85,7 @@
 #include <nvhw/class/cl907d.h>
 #include <nvhw/class/cl917d.h>
 #include "anv_priv.h"
+#include "anv_cta.h"
 
 #define ANV_HEADS		4
 #define ANV_OUTPS		16
@@ -122,6 +134,11 @@ struct anv_outp {
 	bool dpcd_valid;
 	int head;			/* lit on this head, -1 none */
 	int or, link;
+	struct anv_cta_sink sink;	/* what its last EDID said (anv_disp_edid), zero: unknown */
+	bool hda;			/* the SOR was acquired with HDA */
+	bool audio;			/* nvkm has its ELD (the HDA pin is present) */
+	bool hdmi_on;			/* HDMI mode: nvkm's HDMI control on */
+	bool scrambled;			/* the sink was told to descramble (SCDC TMDS_Config) */
 };
 
 struct anv_head {
@@ -141,6 +158,7 @@ struct anv_head {
 	struct anv_vbuf lut[2];
 	int lut_live;
 	u16 *gamma;
+	bool limited;			/* limited-range RGB (16-235): the LUT compresses */
 	/* hardware cursor: two images in VRAM the same way, a CPU copy for a rebuilt client, the cursor channel */
 	struct anv_vbuf curs[2];
 	int curs_live;
@@ -1076,6 +1094,8 @@ int anv_disp_detect(struct anv_device *adev, uint32_t output)
 			ret = 1;
 		else if (da.v0.status == NVIF_OUTP_DETECT_V0_NOT_PRESENT)
 			ret = 0;
+		if (ret == 0)
+			memset(&o->sink, 0, sizeof(o->sink));	/* gone: the next sink's EDID decides again */
 		else {
 			/* no hot-plug line: a sink is there if its EDID answers */
 			u8 block[128];
@@ -1099,6 +1119,13 @@ int anv_disp_edid(struct anv_device *adev, uint32_t output, uint8_t *buf, uint32
 		return ret;
 	*len = 0;
 	ret = (o = outp_get(d, output)) ? edid_read(o, buf, max, len) : -EINVAL;
+	/* what the sink says about HDMI, its TMDS limits and audio: the next mode set on this output goes by it */
+	if (o && (ret || anv_cta_parse(buf, *len, &o->sink)))
+		memset(&o->sink, 0, sizeof(o->sink));
+	if (o && !ret)
+		nvkm_debug(&disp_device(d)->disp->engine.subdev, "anv: %s: %s sink%s%s%s, %u SADs\n", o->info.name,
+			   o->sink.hdmi ? "HDMI" : "DVI/DP", o->sink.hf ? ", HDMI 2.0" : "", o->sink.scdc ? ", SCDC" : "",
+			   o->sink.qs ? ", RGB range selectable" : "", o->sink.nsad);
 	mutex_unlock(&d->mutex);
 	return ret;
 }
@@ -1207,6 +1234,14 @@ static int mode_check(const struct anv_mode *m)
 	return 0;
 }
 
+/* Single link only. An HDMI connector's SOR goes to 600 MHz (GM20x HDMI 2.0: 340 MHz and above scrambled); any other
+ * TMDS connector (DVI, a passive DP adapter) stays at 165 MHz. Within that, what the sink takes (anv_cta.h): DVI 165,
+ * HDMI 340 or its VSDB's limit, HDMI 2.0 with SCDC its HF-VSDB's. No EDID: DVI. */
+static u32 tmds_max_khz(const struct anv_outp *o)
+{
+	return anv_cta_tmds_max_khz(&o->sink, o->info.type == ANV_OUT_HDMI ? 600000u : 165000u);
+}
+
 static int outp_mode_valid(struct anv_disp *d, struct anv_outp *o, const struct anv_mode *m)
 {
 	u8 nr, bw;
@@ -1220,8 +1255,7 @@ static int outp_mode_valid(struct anv_disp *d, struct anv_outp *o, const struct 
 			return ret;
 		return dp_pick(o, m, &nr, &bw);
 	case NVIF_OUTP_V0_PROTO_TMDS:
-		/* single link only; HDMI to 340 MHz (no scrambling, so no HDMI 2.0 rates), DVI to 165 MHz */
-		return m->pclk_khz <= (o->info.type == ANV_OUT_HDMI ? 340000u : 165000u) ? 0 : -ERANGE;
+		return m->pclk_khz <= tmds_max_khz(o) ? 0 : -ERANGE;
 	case NVIF_OUTP_V0_PROTO_RGB_CRT:
 		return m->pclk_khz <= 400000 ? 0 : -ERANGE;
 	default:
@@ -1351,6 +1385,146 @@ static void base_surface(struct anv_chan *c, const struct anv_surface *s)
 		  NVDEF(NV907C, SURFACE_SET_PARAMS, LAYOUT, FRM));
 }
 
+/* ---- HDMI: SCDC, nvkm's HDMI control and InfoFrames, audio ---- */
+static int scdc_write(struct i2c_adapter *adap, u8 reg, u8 val)
+{
+	u8 b[2] = { reg, val };
+	struct i2c_msg msg = { .addr = ANV_SCDC_ADDR, .flags = 0, .len = 2, .buf = b };
+	return i2c_transfer(adap, &msg, 1) == 1 ? 0 : -EIO;
+}
+
+static int scdc_read(struct i2c_adapter *adap, u8 reg, u8 *val)
+{
+	struct i2c_msg msgs[2] = {
+		{ .addr = ANV_SCDC_ADDR, .flags = 0, .len = 1, .buf = &reg },
+		{ .addr = ANV_SCDC_ADDR, .flags = I2C_M_RD, .len = 1, .buf = val },
+	};
+	return i2c_transfer(adap, msgs, 2) == 2 ? 0 : -EIO;
+}
+
+/* the sink told whether the link is scrambled at a 1/40 clock (both or neither, HDMI 2.0 SCDC TMDS_Config), with the
+ * TMDS output still off; Source_Version 1 when it has a Sink_Version */
+static int scdc_config(struct anv_disp *d, struct anv_outp *o, bool scramble)
+{
+	struct i2c_adapter *adap = outp_ddc(o);
+	u8 ver = 0;
+	int ret;
+	if (!adap)
+		return -ENODEV;
+	if (!scdc_read(adap, ANV_SCDC_SINK_VERSION, &ver) && ver)
+		scdc_write(adap, ANV_SCDC_SOURCE_VERSION, 1);
+	ret = scdc_write(adap, ANV_SCDC_TMDS_CONFIG, scramble ? 0x03 : 0x00);
+	o->scrambled = scramble && !ret;
+	if (ret)
+		nvkm_warn(&disp_device(d)->disp->engine.subdev, "anv: %s: SCDC TMDS_Config write failed (%d)\n",
+			  o->info.name, ret);
+	return ret;
+}
+
+/* Audio/control packets that fit into the horizontal blank, after the HDCP rekey window: 32 pixel clocks per data
+ * island packet, 18 for the preamble, guard bands and control period around them (HDMI 1.4b data island timing),
+ * at most 31 (the field is 5 bits) */
+#define HDMI_REKEY 56
+static u8 hdmi_max_ac_packet(const struct anv_mode *m)
+{
+	u32 blank = m->h_total - m->h_active;
+	u32 n = blank > HDMI_REKEY + 18 ? (blank - HDMI_REKEY - 18) / 32 : 0;
+	return n > 0x1f ? 0x1f : (u8)n;
+}
+
+static int send_infoframe(struct anv_disp *d, struct anv_outp *o, int head, u8 type, const u8 *data, u32 size)
+{
+	struct {
+		struct nvif_outp_infoframe_v0 v0;
+		u8 data[17];
+	} a = {};
+	a.v0.version = 0;
+	a.v0.type = type;
+	a.v0.head = head;
+	if (size > sizeof(a.data))
+		return -EINVAL;
+	memcpy(a.data, data, size);
+	return obj_mthd(d, o->token, NVIF_OUTP_V0_INFOFRAME, &a, sizeof(a.v0) + size);
+}
+
+/* HDMI mode for a lit-to-be head on o (acquired, not lit yet): SCDC, HDMI control, InfoFrames. DVI sinks: nothing. */
+static int hdmi_on(struct anv_disp *d, struct anv_outp *o, struct anv_head *h, const struct anv_mode *m)
+{
+	union nvif_outp_hdmi_args ha = {};
+	u8 avi[17], vsi[9];
+	bool scramble = m->pclk_khz > 340000;
+	int ret, n;
+
+	o->hdmi_on = false;
+	h->limited = false;
+	if (o->proto != NVIF_OUTP_V0_PROTO_TMDS || !o->sink.hdmi)
+		return 0;
+	if (scramble && !(o->sink.hf && o->sink.scdc))
+		return -ERANGE;
+	if (o->sink.scdc && (ret = scdc_config(d, o, scramble)) && scramble)
+		return ret;
+	ha.v0.version = 0;
+	ha.v0.head = h->id;
+	ha.v0.enable = 1;
+	ha.v0.max_ac_packet = hdmi_max_ac_packet(m);
+	ha.v0.rekey = HDMI_REKEY;
+	ha.v0.scdc = o->sink.scdc;
+	ha.v0.scdc_scrambling = scramble;
+	ha.v0.scdc_low_rates = 0;	/* below 340 MHz never scrambled (whatever LTE_340Mcsc_Scramble says) */
+	ha.v0.khz = m->pclk_khz;
+	if ((ret = obj_mthd(d, o->token, NVIF_OUTP_V0_HDMI, &ha, sizeof(ha.v0))))
+		return ret;
+	o->hdmi_on = true;
+	anv_cta_avi(&o->sink, m, avi);
+	if ((ret = send_infoframe(d, o, h->id, NVIF_OUTP_INFOFRAME_V0_AVI, avi, sizeof(avi))))
+		return ret;
+	n = anv_cta_vsi(&o->sink, m, vsi);
+	if ((ret = send_infoframe(d, o, h->id, NVIF_OUTP_INFOFRAME_V0_VSI, vsi, n)))	/* 0 bytes: none, cleared */
+		return ret;
+	h->limited = anv_cta_limited(&o->sink, m);
+	return 0;
+}
+
+/* the HDA pin present with the sink's ELD, on a lit head (HDMI mode or DP, a sink with audio, an HDA SOR) */
+static void audio_on(struct anv_disp *d, struct anv_outp *o, int head)
+{
+	struct {
+		struct nvif_outp_hda_eld_v0 v0;
+		u8 data[0x60];
+	} a = {};
+	int n, ret;
+	if (!o->hda || !anv_cta_audio(&o->sink) || (o->proto == NVIF_OUTP_V0_PROTO_TMDS && !o->hdmi_on))
+		return;
+	n = anv_cta_eld(&o->sink, o->proto == NVIF_OUTP_V0_PROTO_DP, o->info.index + 1, a.data, sizeof(a.data));
+	if (n <= 0)
+		return;
+	a.v0.version = 0;
+	a.v0.head = head;
+	ret = obj_mthd(d, o->token, NVIF_OUTP_V0_HDA_ELD, &a, sizeof(a.v0) + n);
+	o->audio = ret == 0;
+	if (ret)
+		nvkm_warn(&disp_device(d)->disp->engine.subdev, "anv: %s: no audio (ELD refused: %d)\n", o->info.name, ret);
+}
+
+/* before the SOR goes back: the ELD withdrawn (the pin not present), HDMI off (InfoFrames and HDMI_CTRL), the sink
+ * told the link is not scrambled any more */
+static void hdmi_audio_off(struct anv_disp *d, struct anv_outp *o, int head)
+{
+	if (o->audio) {
+		struct nvif_outp_hda_eld_v0 a = { .version = 0, .head = head };
+		obj_mthd(d, o->token, NVIF_OUTP_V0_HDA_ELD, &a, sizeof(a));
+		o->audio = false;
+	}
+	if (o->hdmi_on) {
+		union nvif_outp_hdmi_args ha = { .v0.version = 0, .v0.head = head, .v0.enable = 0 };
+		obj_mthd(d, o->token, NVIF_OUTP_V0_HDMI, &ha, sizeof(ha.v0));
+		o->hdmi_on = false;
+	}
+	if (o->scrambled)
+		scdc_config(d, o, false);
+	o->hda = false;
+}
+
 /* take a head down: the base channel lets go of its surface, then the core detaches the SOR and the head's
  * surface and usage bounds; the SOR goes back to nvkm. Best effort: used on failure paths too. */
 static int head_off(struct anv_disp *d, struct anv_head *h, struct anv_outp *o)
@@ -1378,6 +1552,7 @@ static int head_off(struct anv_disp *d, struct anv_head *h, struct anv_outp *o)
 		ret = ret ? ret : r;
 	}
 	if (o) {
+		hdmi_audio_off(d, o, h->id);
 		outp_release(d, o);
 		o->or = -1;
 	}
@@ -1410,6 +1585,12 @@ static void lut_fill(struct anv_head *h, struct anv_vbuf *v)
 			b = h->gamma[2048 + k];
 		} else {
 			r = g = b = (u16)((k * 65535 + 511) / 1023);
+		}
+		if (h->limited) {
+			/* limited-range RGB: 0..0xffff onto 16..235 of 255 (16 * 257 .. 235 * 257) */
+			r = (u16)(4112 + ((u32)r * (60395 - 4112) + 32767) / 65535);
+			g = (u16)(4112 + ((u32)g * (60395 - 4112) + 32767) / 65535);
+			b = (u16)(4112 + ((u32)b * (60395 - 4112) + 32767) / 65535);
 		}
 		iowrite32(lut_entry(r) | (u32)lut_entry(g) << 16, m + i * 8);
 		iowrite32(lut_entry(b), m + i * 8 + 4);
@@ -1705,6 +1886,15 @@ int anv_disp_debug_head(struct anv_device *adev, uint32_t head, struct anv_disp_
 		o->cursor_size = h->curs_size;
 		o->cursor_chid = h->curs_chan ? (int)((h->curs_user - 0x640000) / 0x1000) : -1;
 		o->cursor_shown = h->curs_shown;
+		o->sor = -1;
+		if (h->lit && outp_get(d, h->output)) {
+			struct anv_outp *op = outp_get(d, h->output);
+			o->sor = op->or;
+			o->hdmi = op->hdmi_on;
+			o->audio = op->audio;
+			o->scrambled = op->scrambled;
+		}
+		o->limited = h->limited;
 		ret = 0;
 	}
 	mutex_unlock(&d->mutex);
@@ -1751,11 +1941,16 @@ int anv_disp_modeset(struct anv_device *adev, uint32_t head, uint32_t output, co
 
 	aa.v0.version = 0;
 	aa.v0.type = NVIF_OUTP_ACQUIRE_V0_SOR;
-	aa.v0.sor.hda = 0;
+	/* an SOR with an HDA pin for a sink with audio (nvkm falls back to one without if none is free) */
+	aa.v0.sor.hda = anv_cta_audio(&o->sink) && (o->proto == NVIF_OUTP_V0_PROTO_DP || o->sink.hdmi);
 	if ((ret = obj_mthd(d, o->token, NVIF_OUTP_V0_ACQUIRE, &aa, sizeof(aa.v0))))
 		goto done;
 	o->or = aa.v0.or;
 	o->link = aa.v0.link;
+	o->hda = aa.v0.sor.hda && o->outp->ior && o->outp->ior->hda;
+	/* HDMI before the core update: nvkm's supervisor picks the TMDS clock divider from what this sets */
+	if ((ret = hdmi_on(d, o, h, mode)))
+		goto fail;
 
 	if (o->proto == NVIF_OUTP_V0_PROTO_DP) {
 		if ((ret = dp_caps(d, o)) || (ret = dp_pick(o, mode, &nr, &bw)) || (ret = dp_train(d, o, nr, bw))) {
@@ -1796,6 +1991,14 @@ int anv_disp_modeset(struct anv_device *adev, uint32_t head, uint32_t output, co
 	h->output = output;
 	h->mode = *mode;
 	h->surf = *s;
+	audio_on(d, o, head);
+	if (o->scrambled) {
+		u8 st = 0;
+		struct i2c_adapter *adap = outp_ddc(o);
+		if (adap && !scdc_read(adap, ANV_SCDC_SCRAMBLER_STATUS, &st) && !(st & 1))
+			nvkm_warn(&disp->engine.subdev, "anv: %s: the sink does not report the scrambled link yet\n",
+				  o->info.name);
+	}
 	/* a cursor recorded while the head was dark: its position (the core state went with the mode) */
 	if ((h->curs_size || h->curs_visible) && cursor_chan(d, h) == 0)
 		cursor_move(d, h);

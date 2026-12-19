@@ -271,10 +271,48 @@ struct World {
         deliverDid();
     }
 
+    // ---- system sleep (dispsleep.cpp's per-head steps; IOFramebuffer's WillSleep(false)/DidWake(false)) ----
+    bool asleep = false;
+    void gpuSleep()
+    {
+        if (asleep) return;
+        PsOut o;
+        ps.sleep(o);
+        scan = 0;                       // the head is turned off: nothing scanned out, no flip can latch any more
+        engPending = false;
+        asleep = true;
+        finish(o);
+    }
+    void gpuWake(bool ok)
+    {
+        if (!asleep) return;
+        asleep = false;
+        if (!lit) return;
+        if (ok && ps.current()) {
+            scan = ps.current()->vram;
+            PsOut o;
+            ps.wake(o);
+            finish(o);
+        } else {
+            goOffline();
+        }
+    }
+    // IOFramebuffer pairs them (the family counts WillSleep(false) as a mode change in progress until DidWake(false))
+    bool willSleepOpen = false;
+    void fbWillSleep() { if (!willSleepOpen) { willSleepOpen = true; deliverWill(); } }
+    void fbDidWake() { if (willSleepOpen) { willSleepOpen = false; deliverDid(); } }
+
     // showFrame
     void show(bool withFence, uint64_t readyIn)
     {
-        bool can = lit && ps.current() && !ps.noBuffers();
+        if (lit && asleep) {            // fb.cpp: swallowed, done at once, nothing kept
+            PsOut o;
+            uint64_t seq = ps.swallow(o);
+            finish(o, false);
+            CHECK(ps.frameDone(seq, now, nullptr), "a swallowed frame is done at once");
+            return;
+        }
+        bool can = lit && !asleep && ps.current() && !ps.noBuffers();
         if (!can) { ps.declined(); return; }
         PsFrame fr = PsFrame();
         uintptr_t id = nextObj++;
@@ -317,6 +355,7 @@ struct World {
     void presentRun()
     {
         PsOut o;
+        if (asleep) return;             // the worker is parked
         PipeState::Next next = ps.next(o);
         bool canShow = lit && ps.current();
         PsFrame fr = ps.work() ? *ps.work() : PsFrame();
@@ -355,6 +394,8 @@ struct World {
     // ---- the end ----
     void quiesce()
     {
+        gpuWake(true);
+        fbDidWake();
         workLoop = true;
         allocFails = modesetFails = false;
         for (int i = 0; i < 100; i++) {
@@ -638,6 +679,58 @@ static void testConsoleKeeps()
     w.shutdownAll();
 }
 
+// System sleep with frames in every state: one on screen, a flip in flight, one waiting for its content; IOFramebuffer's
+// WillSleep(false) before or after the GPU's suspend, DidWake(false) before or after its resume, and a failed wake.
+static void testSleepWake()
+{
+    for (int order = 0; order < 8; order++) {
+        World w(41 + order);
+        w.oursFirst = order & 1;
+        bool fbFirst = order & 2, wakeFails = order & 4;
+        w.light(true);
+        w.deliverWill(); w.deliverDid();            // WindowServer's open: the family takes A
+        uint64_t A = w.scan;
+        w.show(false, 0); w.presentRun(); w.engLatch(); w.flipCheck();
+        w.show(false, 0); w.presentRun();           // a flip in flight, not latched
+        w.show(true, 400000000ull);                 // waiting for its content
+        uint64_t last = w.ps.lastSeq();
+        if (fbFirst) w.fbWillSleep();
+        w.gpuSleep();
+        if (!fbFirst) w.fbWillSleep();
+        w.reap();
+        w.checkLive("asleep");
+        int refs = 0;
+        for (auto &r : w.objRefs) refs += r.second;
+        CHECK(w.ps.doneSeq() == last && refs == 0 && w.fencesLive == 0,
+              "sleep (order %d): every frame done (%llu of %llu) and released (%d references, %d fences left)", order,
+              (unsigned long long)w.ps.doneSeq(), (unsigned long long)last, refs, w.fencesLive);
+        CHECK(w.live[A] && w.ps.used() == 1 && !w.ps.flipBusy(),
+              "sleep (order %d): only Current (A) kept, the pipe surfaces freed, no flip held (%u in use)", order,
+              w.ps.used());
+        int refs1 = 0;
+        w.show(false, 0);
+        for (auto &r : w.objRefs) refs1 += r.second;
+        CHECK(w.ps.lastSeq() == last + 1 && w.ps.frameDone(last + 1, w.now, nullptr) && refs1 == 0 && w.ps.used() == 1,
+              "a frame shown while asleep is swallowed: done at once, nothing retained, no surface made");
+        if (fbFirst) { w.fbDidWake(); w.gpuWake(!wakeFails); }
+        else { w.gpuWake(!wakeFails); w.fbDidWake(); }
+        w.reap();
+        w.checkLive("awake");
+        if (!wakeFails) {
+            CHECK(w.scan == A && w.famRes == A, "wake (order %d): A shown again and the family's resource on it", order);
+            w.show(false, 0); w.presentRun(); w.engLatch(); w.flipCheck();
+            CHECK(w.ps.doneSeq() == w.ps.lastSeq(), "wake (order %d): frames flow again", order);
+        } else {
+            CHECK(!w.lit && !w.scan, "failed wake (order %d): the head offline", order);
+        }
+        w.quiesce();
+        if (wakeFails)
+            CHECK(!w.famRes, "failed wake (order %d): after the announce the family is on nothing of ours", order);
+        w.checkSettled();
+        w.shutdownAll();
+    }
+}
+
 // ---- random and adversarial sequences ------------------------------------------------------------------------------------
 static void randomRun(unsigned seed, int steps)
 {
@@ -647,7 +740,28 @@ static void randomRun(unsigned seed, int steps)
     w.oursFirst = w.rnd(2);
     w.light(true);
     for (int i = 0; i < steps; i++) {
-        unsigned op = w.rnd(100);
+        unsigned op = w.rnd(104);
+        if (w.asleep) {
+            // the worker is parked: only what other threads do, and the wake
+            if (op < 30) w.show(w.rnd(2), w.rnd(80) * 1000000ull);
+            else if (op < 40) { if (uint64_t v = w.handOut()) w.famMaps.insert(v); }
+            else if (op < 50) w.frameDoneAsk(w.ps.lastSeq());
+            else if (op < 60) { w.now += (uint64_t)w.rnd(150) * 1000000ull; w.timerTick(); }
+            else if (op < 70) w.fbDidWake();
+            else if (op < 75) w.gaAnnounce();
+            else { w.gpuWake(w.rnd(8) != 0); if (w.rnd(2)) w.fbDidWake(); }
+            w.checkLive("asleep step");
+            if (g_failed != start) { fprintf(stderr, "  (seed %u, step %d, asleep op %u)\n", seed, i, op); return; }
+            continue;
+        }
+        if (op >= 100) {
+            if (op < 102) w.fbWillSleep();
+            w.gpuSleep();
+            w.reap();
+            w.checkLive("sleep step");
+            if (g_failed != start) { fprintf(stderr, "  (seed %u, step %d, sleep op %u)\n", seed, i, op); return; }
+            continue;
+        }
         if (op < 8) w.hotplugChange();
         else if (op < 12) { w.hotplugChange(); w.now += w.rnd(100) * 1000000ull; w.hotplugChange(); }  // two inside 100 ms
         else if (op < 16) w.fbSetMode();
@@ -666,7 +780,7 @@ static void randomRun(unsigned seed, int steps)
         else if (op < 82) w.modesetFails = !w.modesetFails;
         else if (op < 83) w.restoreFails = !w.restoreFails;
         else if (op < 85) w.frameDoneAsk(w.ps.lastSeq());
-        else if (op < 87) { w.deliverWill(); w.deliverDid(); }      // a pair from IOFramebuffer (open, wake)
+        else if (op < 87) { w.fbDidWake(); w.deliverWill(); w.deliverDid(); }   // a pair from IOFramebuffer (open, wake)
         else { w.now += (uint64_t)w.rnd(150) * 1000000ull; w.timerTick(); }
         w.reap();
         w.checkLive("random step");
@@ -694,6 +808,7 @@ int run_pipestate_tests(void)
     testForeignWillChange();
     testTableFull();
     testConsoleKeeps();
+    testSleepWake();
     int scripted = g_failed - before;
     int seeds = getenv("PIPE_SEEDS") ? atoi(getenv("PIPE_SEEDS")) : 400;
     for (int s = 1; s <= seeds && g_failed == before + scripted; s++) randomRun((unsigned)s * 2654435761u, 3000);

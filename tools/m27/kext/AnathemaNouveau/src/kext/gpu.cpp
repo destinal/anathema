@@ -11,11 +11,13 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IODeviceMemory.h>
+#include <kern/clock.h>
 #include "kext.h"
 #include "gpu.h"
 #include "driver_id.h"
 #include "../uapi/AnathemaGPU.h"
 #include "firmware.h"
+#include "gpuconn.h"
 
 static_assert(sizeof(IOService) == 0x88, "IOService size differs from the 27.3 KDK");
 static_assert(sizeof(IOPCIDevice) == 0xb8, "IOPCIDevice size differs from the 27.3 KDK");
@@ -46,11 +48,187 @@ AnathemaNouveauGPU *AnathemaNouveauGPU::withCard(IOPCIDevice *pci, const gpu_bar
     return g;
 }
 
+// ---- system sleep (docs/DESIGN.md 6.1, power.h) ------------------------------------------------------------------------
+// The GPU core is a power child of the card's IOPCIDevice with two states. Going to 0 (a system sleep: nothing else
+// lowers it, it has no idle timer) runs the sleep steps, coming back to 1 the wake steps, synchronously on the power
+// management thread, each step bounded. The framebuffers are the IOPCIDevice's children too, in no order against this
+// service: the display steps run on the display worker through setDisplayPower's function, whatever IOFramebuffer
+// does meanwhile, and a framebuffer powered on early waits for the wake (waitWake).
+static IOPMPowerState gpuStates[2] = {
+    { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+};
+
 bool AnathemaNouveauGPU::start(IOService *provider)
 {
     if (provider != pci || !IOService::start(provider)) return false;
     setProperty(DRV_PROP("Build"), DRV_BUILD_ID);
+    pmLock = IOLockAlloc();
+    wakeLock = IOLockAlloc();
+    seq = (PowerSeq *)IOMallocZero(sizeof(PowerSeq));
+    if (seq) seq->init(powerStep, this);
+    if (mk_boot_arg(DRV_ARG("nosleep"), 0)) {
+        mk_log("anv_nosleep=1: no sleep and wake of the card; the framebuffers keep the system from sleeping");
+        return true;
+    }
+    if (!pmLock || !wakeLock || !seq) return true;
+    PMinit();
+    pci->joinPMtree(this);
+    if (registerPowerDriver(this, gpuStates, 2) != kIOReturnSuccess) {
+        mk_log("no power management for the GPU core: the framebuffers keep the system from sleeping");
+        PMstop();
+        return true;
+    }
+    powerState = 1;
+    pmJoined = true;
+    changePowerStateTo(1);
     return true;
+}
+
+void AnathemaNouveauGPU::setDisplayPower(DisplayPowerFn *fn, void *ctx)
+{
+    if (!pmLock) return;
+    IOLockLock(pmLock);
+    dispPower = fn;
+    dispCtx = ctx;
+    IOLockUnlock(pmLock);
+}
+
+bool AnathemaNouveauGPU::waitWake(uint32_t ms)
+{
+    if (!wakeLock) return true;
+    uint64_t deadline;
+    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+    IOLockLock(wakeLock);
+    while (waking && IOLockSleepDeadline(wakeLock, (void *)&waking, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {}
+    bool done = !waking;
+    IOLockUnlock(wakeLock);
+    return done;
+}
+
+int AnathemaNouveauGPU::powerStep(void *ctx, int step, PwState *st)
+{
+    AnathemaNouveauGPU *g = (AnathemaNouveauGPU *)ctx;
+    DisplayPowerFn *disp = g->dispPower;
+    void *dc = g->dispCtx;
+    int r;
+    switch (step) {
+    case kPwTell:
+        return disp ? disp(dc, kPowerTell, 0) : 0;
+    case kPwPipe:
+        if (!disp) return 0;
+        r = disp(dc, kPowerSleep, 0);
+        if (r >= 0) st->headsLit = (uint32_t)r;
+        return r < 0 ? r : 0;
+    case kPwGate: {
+        // calls inside get 5 s to finish, work out 2 s to complete; the rest is killed (gpuconn.h)
+        AGPUSleepReport rep = {};
+        bool ok = agpu_sleep(g->dev, 5000000000ULL, 2000000000ULL, &rep);
+        st->drainedChans = rep.drained;
+        st->killedChans = rep.killed;
+        mk_log("sleep: %u GPU connections; %u channels had work out: %u finished, %u killed (%llu ms)", rep.conns,
+               rep.chans, rep.drained, rep.killed, (unsigned long long)(rep.drainNs / 1000000));
+        return ok ? 0 : -16;
+    }
+    case kPwCopy:
+        if (!disp) return 0;
+        r = disp(dc, kPowerCopyOff, 0);
+        return r < 0 ? r : 0;
+    case kPwNvkm:
+        return anv_device_fini(g->dev, 1);
+    case kPwPci:
+        if (g->irq) g->irq->disable();
+        g->pci->saveDeviceState();
+        return 0;
+    case kPwPciBack: {
+        IOReturn rr = g->pci->restoreDeviceState();
+        g->pci->setMemoryEnable(true);
+        g->pci->setBusMasterEnable(true);
+        if (g->irq) g->irq->enable();
+        if (rr != kIOReturnSuccess) mk_log("wake: PCI state restore -> %#x (IOPCIFamily restores it too)", rr);
+        return 0;
+    }
+    case kPwNvkmBack: {
+        // not suspended at sleep (calls stuck, or nvkm refused): nvkm's state holds only if the card kept power
+        if (!st->suspended) return (anv_rd32(g->dev, 0x02240c) & 2) ? 0 : -5;
+        r = anv_device_init(g->dev);
+        if (anv_info *in = (anv_info *)IOMallocZero(sizeof(anv_info))) {
+            anv_device_info(g->dev, in);
+            st->vramLost = in->resume_vram_lost;
+            st->posted = in->resume_posted != 0;
+            IOFree(in, sizeof(anv_info));
+        }
+        return r;
+    }
+    case kPwGateBack: {
+        AGPUSleepReport rep = {};
+        // VRAM state unknown counts as lost: a connection's contents are not vouched for
+        agpu_wake(g->dev, st->awake, st->vramLost != 0, &rep);
+        st->lostConns = rep.lostConns;
+        st->lostChans = rep.lostChans;
+        return 0;
+    }
+    case kPwRelight:
+        if (!disp) return 0;
+        r = disp(dc, kPowerWake, st->vramLost != 0);
+        if (r < 0) return r;
+        st->headsBack = (uint32_t)r & 0xff;
+        st->headsDark = (uint32_t)r >> 8;
+        return 0;
+    case kPwDark:
+        if (!disp) return 0;
+        r = disp(dc, kPowerDark, 0);
+        if (r >= 0) st->headsDark = (uint32_t)r;
+        return r < 0 ? r : 0;
+    }
+    return 0;
+}
+
+void AnathemaNouveauGPU::powerReport(bool wake)
+{
+    char *buf = (char *)IOMallocZero(512);
+    if (!buf) return;
+    seq->report(buf, 512, wake);
+    mk_log("%s", buf);
+    mk_trace("%s", buf);
+    setProperty(wake ? DRV_PROP("LastWake") : DRV_PROP("LastSleep"), buf);
+    persist_power(buf);
+    IOFree(buf, 512);
+}
+
+IOReturn AnathemaNouveauGPU::setPowerState(unsigned long state, IOService *)
+{
+    if (!pmJoined || !seq || state == powerState) return kIOReturnSuccess;
+    if (!state) {
+        // nvkm is the start thread's until the start is over
+        bool started = !running || waitStart();
+        IOLockLock(pmLock);
+        seq->sleep(started && up && dev);
+        IOLockUnlock(pmLock);
+        if (!started) mk_log("sleep: the card's start is still running: nothing was suspended");
+        powerReport(false);
+    } else {
+        IOLockLock(wakeLock);
+        waking = true;
+        IOLockUnlock(wakeLock);
+        IOLockLock(pmLock);
+        int r = seq->wake();
+        IOLockUnlock(pmLock);
+        IOLockLock(wakeLock);
+        waking = false;
+        IOLockWakeup(wakeLock, (void *)&waking, false);
+        IOLockUnlock(wakeLock);
+        powerReport(true);
+        if (r && seq->state().up) {
+            // the device stays down until the driver is loaded again; the system goes on without it
+            up = false;
+            removeProperty(AGPU_SERVICE_PROPERTY);
+            setProperty(DRV_PROP("Up"), false);
+            mk_console(DRV_TAG ": the card did not come back from sleep; its displays stay dark");
+        }
+    }
+    powerState = state;
+    return kIOReturnSuccess;
 }
 
 bool AnathemaNouveauGPU::begin(DisplayFn *fn, void *ctx, bool holdScreen)
@@ -270,6 +448,10 @@ void mk_firmware_put(const void *) {}
 
 void AnathemaNouveauGPU::stop(IOService *provider)
 {
+    if (pmJoined) {
+        PMstop();
+        pmJoined = false;
+    }
     end();
     // nvkm keeps pointers into the firmware (its signature files) while the device lives: freed only once it is gone
     if (gFwReady && !running && !dev) { anv_fw_store_free(&gFw); gFwReady = false; }
@@ -280,6 +462,9 @@ void AnathemaNouveauGPU::stop(IOService *provider)
 
 void AnathemaNouveauGPU::free()
 {
+    if (seq) IOFree(seq, sizeof(PowerSeq));
+    if (pmLock) IOLockFree(pmLock);
+    if (wakeLock) IOLockFree(wakeLock);
     OSSafeReleaseNULL(irq);
     OSSafeReleaseNULL(irqLoop);
     IOService::free();

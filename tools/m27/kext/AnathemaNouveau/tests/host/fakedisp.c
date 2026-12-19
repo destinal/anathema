@@ -23,6 +23,12 @@
  *     sense SCL bit 4, SDA bit 5) answering at 0x50 (EDID, byte pointer) and 0x30 (E-DDC segment).
  *   - DP AUX (gm200 at 0x00d930 + ch * 0x50): native reads/writes of a DPCD array, and I2C-over-AUX to the same
  *     EDID slave; reply ACK, or the I2C NACK / timeout codes when nothing answers.
+ *   - SCDC (HDMI 2.0): an I2C slave at 0x54 on the DDC bus of a sink the test gives one (fake_disp_scdc): a byte
+ *     offset, then reads and writes of 256 registers; Sink_Version 1; Scrambler_Status (0x21 bit 0) follows the
+ *     Scrambling_Enable the source writes to TMDS_Config (0x20), as a sink that detected the scrambled link.
+ *   - HDA (gf119_sor_hda_*): the ELD data port 0x10ec00 + SOR * 0x30 + head * 4 ((index << 8) | byte) is captured per
+ *     SOR and head (fake_disp_eld); the control word after it (+0x10) is stored. DP audio enable (0x616618 +
+ *     head * 0x800) completes at once (bit 31 reads 0).
  *
  * The sinks, EDIDs and DPCD contents come from the tests; nothing here is NVIDIA data.
  */
@@ -49,6 +55,10 @@ struct sink {
 	uint8_t edid[512];
 	unsigned edid_len;
 	unsigned ptr, seg;	/* EDID slave's byte pointer and E-DDC segment */
+	int scdc;		/* an SCDC slave at 0x54 */
+	uint8_t scdc_reg[256];
+	unsigned scdc_ptr;
+	int scdc_writes;	/* register writes */
 };
 
 static struct fdisp {
@@ -62,11 +72,24 @@ static struct fdisp {
 	struct i2c_slave bus[NPORT];
 	uint8_t dpcd[NPORT][0x1000];
 	int lt_fail;
+	uint8_t eld[4][4][0x80];	/* per SOR and head */
 } fd;
 
 /* ---- the EDID/E-DDC slave, shared by the bit-banged bus and I2C-over-AUX ---- */
 static int slave_write(struct sink *s, uint8_t addr, uint8_t byte, int first)
 {
+	if (s->present && s->scdc && addr == 0x54) {
+		if (first) {
+			s->scdc_ptr = byte;
+		} else {
+			uint8_t r = (uint8_t)s->scdc_ptr++;
+			s->scdc_reg[r] = byte;
+			s->scdc_writes++;
+			if (r == 0x20)
+				s->scdc_reg[0x21] = byte & 1;
+		}
+		return 1;
+	}
 	if (!s->present || !s->edid_len)
 		return 0;
 	if (addr == 0x30) {
@@ -83,6 +106,10 @@ static int slave_write(struct sink *s, uint8_t addr, uint8_t byte, int first)
 
 static int slave_read(struct sink *s, uint8_t addr, uint8_t *byte)
 {
+	if (s->present && s->scdc && addr == 0x54) {
+		*byte = s->scdc_reg[(uint8_t)s->scdc_ptr++];
+		return 1;
+	}
 	if (!s->present || !s->edid_len || addr != 0x50)
 		return 0;
 	*byte = s->edid[(s->seg * 256 + s->ptr++) % s->edid_len];
@@ -126,7 +153,8 @@ static void bus_edge(int port, int scl, int sda)
 			if (b->first == -1) {
 				b->rw = b->byte & 1;
 				b->ack = (b->byte >> 1);	/* remember the address */
-				ack = s->present && s->edid_len && (b->ack == 0x50 || b->ack == 0x30);
+				ack = s->present && ((s->edid_len && (b->ack == 0x50 || b->ack == 0x30)) ||
+						     (s->scdc && b->ack == 0x54));
 				b->first = 1;
 			} else {
 				ack = slave_write(s, b->ack, b->byte, b->first);
@@ -378,6 +406,15 @@ static uint32_t sor_pwr_rd(struct fake_gpu *g, uint32_t addr, uint32_t stored)
 	return stored & ~0x80000000u;
 }
 
+/* gf119_sor_hda_eld's data port: (index << 8) | byte, per SOR (0x30 apart) and head (4 apart) */
+static void eld_wr(struct fake_gpu *g, uint32_t addr, uint32_t val)
+{
+	uint32_t k = addr - 0x10ec00, sor = k / 0x30, r = k % 0x30;
+	(void)g;
+	if (r < 0x10 && sor < 4)
+		fd.eld[sor][r / 4][(val >> 8) & 0x7f] = (uint8_t)val;
+}
+
 void fake_disp_attach(struct fake_gpu *g)
 {
 	for (int c = 0; c < NLOG; c++)
@@ -402,7 +439,9 @@ void fake_disp_attach(struct fake_gpu *g)
 		fake_reg_hook(g, 0x6100bc + h * 0x800, vbl_rd, vbl_wr);
 		fake_reg_hook(g, 0x61c004 + h * 0x800, sor_pwr_rd, NULL);
 		fake_reg_hook(g, 0x61c034 + h * 0x800, sor_pwr_rd, NULL);
+		fake_reg_hook(g, 0x616618 + h * 0x800, sor_pwr_rd, NULL);	/* DP audio enable: done at once */
 	}
+	fake_range_hook(g, 0x10ec00, 0x30 * 4, NULL, eld_wr);
 	fake_reg_hook(g, 0x000100, pmc_intr_rd, NULL);
 	fake_reg_hook(g, 0x610088, disp_intr_rd, NULL);
 	fake_reg_hook(g, 0x61008c, awaken_rd, awaken_wr);
@@ -435,6 +474,25 @@ void fake_disp_sink(int port, int present, const uint8_t *edid, unsigned len, co
 		fd.dpcd[port][0x204] = 0x01;
 	}
 }
+
+void fake_disp_scdc(int port, int present)
+{
+	struct sink *s = &fd.sink[port];
+	s->scdc = present;
+	memset(s->scdc_reg, 0, sizeof(s->scdc_reg));
+	s->scdc_reg[0x01] = 1;		/* Sink_Version */
+	s->scdc_ptr = 0;
+	s->scdc_writes = 0;
+}
+
+const uint8_t *fake_disp_scdc_regs(int port, int *writes)
+{
+	if (writes)
+		*writes = fd.sink[port].scdc_writes;
+	return fd.sink[port].scdc_reg;
+}
+
+const uint8_t *fake_disp_eld(int sor, int head) { return fd.eld[sor & 3][head & 3]; }
 
 void fake_disp_lt_fail(int fail)
 {

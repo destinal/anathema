@@ -348,6 +348,63 @@ void anv_gpu_teardown(struct anv_device *adev)
 	adev->gpu = NULL;
 }
 
+/* ---- system sleep ----
+ * As nouveau does around nvkm's device suspend (nvif_client_suspend/resume on each client): every connection's
+ * client object tree is suspended, children first, so each channel is blocked, preempted and taken off its runlist
+ * (uchan fini) and each NV_DEVICE object gives its device reference back; nothing is freed. The non-stall event is
+ * blocked too: the fifo's init after the resume rewrites the interrupt enables, and only an allow that takes the
+ * event from no users to one turns the non-stall interrupt on again (see gpu_dev_up). */
+int anv_gpu_suspend(struct anv_device *adev)
+{
+	struct anv_gpu_conn *c, *done = NULL;
+	struct anv_gpu_dev *g = adev->gpu;
+	int ret = 0;
+
+	if (g && g->nonstall_on)
+		nvkm_event_ntfy_block(&g->nonstall);
+	list_for_each_entry(c, &anv_gpu_conns, head) {
+		if (c->adev != adev)
+			continue;
+		if ((ret = nvkm_object_fini(&c->client->object, NVKM_SUSPEND))) {
+			nvdev_error(&adev->npci.device, "anv: GPU connection did not suspend (%d)\n", ret);
+			done = c;
+			break;
+		}
+	}
+	if (!ret)
+		return 0;
+	/* the ones before it run again */
+	list_for_each_entry(c, &anv_gpu_conns, head) {
+		if (c == done)
+			break;
+		if (c->adev == adev)
+			nvkm_object_init(&c->client->object);
+	}
+	if (g && g->nonstall_on)
+		nvkm_event_ntfy_allow(&g->nonstall);
+	return ret;
+}
+
+int anv_gpu_resume(struct anv_device *adev)
+{
+	struct anv_gpu_conn *c;
+	struct anv_gpu_dev *g = adev->gpu;
+	int failed = 0;
+
+	if (g && g->nonstall_on)
+		nvkm_event_ntfy_allow(&g->nonstall);
+	list_for_each_entry(c, &anv_gpu_conns, head) {
+		int ret;
+		if (c->adev != adev)
+			continue;
+		if ((ret = nvkm_object_init(&c->client->object))) {
+			nvdev_error(&adev->npci.device, "anv: GPU connection did not resume (%d)\n", ret);
+			failed++;
+		}
+	}
+	return failed;
+}
+
 int anv_gpu_ready(struct anv_device *adev)
 {
 	return adev && adev->inited && adev->npci.device.mmu && adev->npci.device.fb && adev->npci.device.fb->ram;
@@ -1122,6 +1179,14 @@ uint32_t anv_gpu_chan_room(anv_gpu_chan *ch)
 	if (ch->seq - anv_gpu_chan_completed(ch) >= SLOTS - 1)
 		return 0;
 	return ANV_GPU_GPFIFO_ENTRIES - 1 - used;
+}
+
+void anv_gpu_chan_kill(anv_gpu_chan *ch)
+{
+	/* as nvkm does for a channel it recovers: errored (uchan init leaves it off its runlist), blocked, preempted */
+	if (ch->chan && !atomic_read(&ch->chan->errored))
+		nvkm_chan_error(ch->chan, true);
+	atomic_set(&ch->dead, 1);
 }
 
 int anv_gpu_chan_error(anv_gpu_chan *ch)

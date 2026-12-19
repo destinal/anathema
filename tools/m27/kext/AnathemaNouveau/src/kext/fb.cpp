@@ -51,6 +51,8 @@
 #include "surffence.h"
 #include "gpuconn.h"
 #include "flipcopy.h"
+#include "dispqueue.h"
+#include "dispsleep.h"
 #include "../../glue/anv_disp.h"
 
 // The instance sizes of the classes we subclass or call, from the 27.3 kernel debug kit (as NVClean). Headers that
@@ -81,17 +83,15 @@ enum { kErrTimedOut = -60, kErrNoDev = -19, kErrInval = -22, kErrCanceled = -89,
 
 class AnathemaNouveauFB;
 
-// A piece of display work for the card's worker thread. Static jobs (hot-plug, vblank enables) are embedded in Disp
-// and queued at most once; the others are allocated by a waiter and freed by whoever drops the last reference.
-struct DispJob {
-    DispJob *next;
-    int kind;
-    uint32_t head, arg;
-    int result;
-    bool done, queued, isStatic, abandoned;
-    int refs;
-};
-enum { kJobModeset = 1, kJobHotplug, kJobVblank, kJobPresent, kJobFlipCheck, kJobReap, kJobCursor };
+// A piece of display work for the card's worker thread (dispqueue.h). Static jobs (hot-plug, vblank enables) are
+// embedded in Disp and queued at most once; the others are allocated by a waiter. The sleep jobs: dispsleep.h.
+typedef DqJob DispJob;
+enum { kJobModeset = 1, kJobHotplug, kJobVblank, kJobPresent, kJobFlipCheck, kJobReap, kJobCursor,
+       kJobSleep, kJobSleepCopy, kJobWake, kJobDark };
+// System sleep: the sleep job waits for what is queued before it at most this long; the wake job (relighting every
+// head, DP training included) at most kWakeJobMs; a framebuffer powered on before the GPU core's wake has finished
+// waits for it at most kFbWakeWaitMs (on IOFramebuffer's work loop).
+static const uint32_t kSleepJobMs = 5000, kWakeJobMs = 20000, kFbWakeWaitMs = 25000;
 enum : uint32_t { kGammaMax = 1024 };     // entries per channel setGammaTable takes (the output LUT resamples to 1024)
 
 // What the card's framebuffers share: the device, the outputs, the worker. Owned by head 0.
@@ -105,9 +105,7 @@ struct Disp {
     uint32_t nfb;
     anv_output out[kMaxOutputs];        // as anv_disp_outputs lists them; out[i].index (the DCB index) is what
     uint32_t nout;                      // anv_disp_* take and the hot-plug callback gives; i is ours (bit i of masks)
-    mk_mutex *q;
-    DispJob *qh, *qt;
-    bool quit, workerRunning;
+    DispQueue q;                        // the worker (dispqueue.h)
     DispJob hotplugJob, vblJob, flipJob, reapJob;
     volatile uint32_t hotplugMask;      // outputs with a hot-plug event not yet handled
     mk_timer *vblTimer;                 // setInterruptState may come with a spin lock held: the job is queued from here
@@ -121,6 +119,10 @@ struct Disp {
     bool hwCursor;                      // boot-arg anv_hwcursor=0: IOFramebuffer draws the cursor in software
     bool cursorPremult;                 // boot-arg anv_cursor_premult=0: the image's colour is not premultiplied
     volatile bool callbacks;
+    // system sleep (docs/DESIGN.md 6.1): told: the GPU core's sleep has begun (frames declined) until the wake job;
+    // down: the wake failed, nvkm is down: no display call any more, the heads offline
+    volatile bool told, down;
+    bool noSleep;                       // boot-arg anv_nosleep=1: the framebuffers keep the system from sleeping
 };
 
 // One connector's state as probed: which output answered, its EDID and the modes the output can carry.
@@ -190,6 +192,19 @@ class AnathemaNouveauFB : public IOFramebuffer {
     void *evArg;
     DispJob presentJob;
     mk_timer *announceTimer;
+
+    // system sleep: what the head showed (dispsleep.h), IOFramebuffer's power state as it last set it, the
+    // WillSleep/DidWake notifications seen (false phase / true phase, for the record)
+    DsRecord sleepRec;
+    uintptr_t fbPower;
+    bool powerOffSent;
+    uint32_t willSleep[2], didWake[2];
+    static void dsLock(void *h);
+    static void dsUnlock(void *h);
+    static PipeState *dsState(void *h);
+    static void dsFinish(void *h, PsOut &o);
+    static bool dsLit(void *h, uint32_t *output, anv_mode *mode);
+    DsHeadOps dsOps() { return DsHeadOps{ this, dsLock, dsUnlock, dsState, dsFinish, dsLit }; }
 
     bool setUp(Disp *disp, uint32_t index);
     bool online() const { return onBoot || lit; }
@@ -438,10 +453,19 @@ void AnathemaNouveauFB::publishMode()
 // ---- the worker -----------------------------------------------------------------------------------------------------
 
 struct DispOps {
-    static void post(Disp *d, DispJob *j);
-    static int call(Disp *d, int kind, uint32_t head, uint32_t arg, uint32_t ms);
-    static void worker(void *arg);
+    static void post(Disp *d, DispJob *j) { d->q.post(j); }
+    static int call(Disp *d, int kind, uint32_t head, uint32_t arg, uint32_t ms, bool front = false)
+    {
+        return d ? d->q.call(kind, head, arg, ms, front) : kErrNoDev;
+    }
+    static void runCb(void *ctx, DqJob *j) { run((Disp *)ctx, j); }
+    static void lateCb(void *ctx, DqJob *j);
     static void run(Disp *d, DispJob *j);
+    // system sleep: the display side of the GPU core's power steps (gpu.h DisplayPowerFn)
+    static int power(void *ctx, int what, int arg);
+    static void sleepHeads(Disp *d);
+    static int wakeHeads(Disp *d, bool clear);
+    static int darkHeads(Disp *d);
     static void hotplug(Disp *d);
     static void vblankSync(Disp *d);
     static void probe(Disp *d, int connector, Probe *p);
@@ -470,89 +494,11 @@ static void publishHeads(IOPCIDevice *pci, uint32_t n, bool rematch)
     if (rematch) pci->registerService();
 }
 
-void DispOps::post(Disp *d, DispJob *j)
+// a mode set that finished after its caller gave up: IOFramebuffer reads the head again
+void DispOps::lateCb(void *ctx, DqJob *j)
 {
-    mk_mutex_lock(d->q);
-    if (j->isStatic) {
-        if (j->queued || d->quit) { mk_mutex_unlock(d->q); return; }
-        j->queued = true;
-    } else {
-        j->refs++;
-    }
-    j->done = false;
-    j->next = nullptr;
-    if (d->qt) d->qt->next = j; else d->qh = j;
-    d->qt = j;
-    mk_wakeup(&d->qh, 1);
-    mk_mutex_unlock(d->q);
-}
-
-// Runs a job on the worker and waits for it at most ms. On a timeout the job still runs to its end; the caller gets
-// kErrTimedOut.
-int DispOps::call(Disp *d, int kind, uint32_t head, uint32_t arg, uint32_t ms)
-{
-    if (!d || !d->workerRunning) return kErrNoDev;
-    DispJob *j = (DispJob *)IOMallocZero(sizeof(DispJob));
-    if (!j) return kErrNoDev;
-    j->kind = kind;
-    j->head = head;
-    j->arg = arg;
-    j->refs = 1;
-    post(d, j);
-    uint64_t deadline = mk_now_ns() + (uint64_t)ms * 1000000;
-    mk_mutex_lock(d->q);
-    while (!j->done) {
-        uint64_t now = mk_now_ns();
-        if (now >= deadline) break;
-        mk_mutex_sleep(d->q, j, (deadline - now) / 1000 + 1);
-    }
-    int r = j->done ? j->result : kErrTimedOut;
-    if (!j->done) j->abandoned = true;
-    bool last = --j->refs == 0;
-    mk_mutex_unlock(d->q);
-    if (last) IOFree(j, sizeof(DispJob));
-    return r;
-}
-
-void DispOps::worker(void *arg)
-{
-    Disp *d = (Disp *)arg;
-    mk_mutex_lock(d->q);
-    while (!d->quit) {
-        DispJob *j = d->qh;
-        if (!j) { mk_mutex_sleep(d->q, &d->qh, 0); continue; }
-        d->qh = j->next;
-        if (!d->qh) d->qt = nullptr;
-        j->next = nullptr;
-        if (j->isStatic) j->queued = false;
-        mk_mutex_unlock(d->q);
-        run(d, j);
-        mk_mutex_lock(d->q);
-        j->done = true;
-        bool late = j->abandoned && j->kind == kJobModeset;
-        uint32_t h = j->head;
-        mk_wakeup(j, 1);
-        if (!j->isStatic && --j->refs == 0) IOFree(j, sizeof(DispJob));
-        // a mode set that finished after its caller gave up: IOFramebuffer reads the head again
-        if (late && h < d->nfb) {
-            mk_mutex_unlock(d->q);
-            d->fb[h]->fireConnect(true);
-            mk_mutex_lock(d->q);
-        }
-    }
-    // what is still queued is not run
-    while (DispJob *j = d->qh) {
-        d->qh = j->next;
-        j->result = kErrCanceled;
-        j->done = true;
-        mk_wakeup(j, 1);
-        if (j->isStatic) j->queued = false;
-        else if (--j->refs == 0) IOFree(j, sizeof(DispJob));
-    }
-    d->qt = nullptr;
-    d->workerRunning = false;
-    mk_wakeup(&d->workerRunning, 1);
-    mk_mutex_unlock(d->q);
+    Disp *d = (Disp *)ctx;
+    if (j->kind == kJobModeset && j->head < d->nfb) d->fb[j->head]->fireConnect(true);
 }
 
 void DispOps::run(Disp *d, DispJob *j)
@@ -581,9 +527,33 @@ void DispOps::run(Disp *d, DispJob *j)
     case kJobCursor:
         for (uint32_t h = 0; h < d->nfb; h++) d->fb[h]->cursorRun();
         break;
+    case kJobSleep:
+        if (!d->told) {
+            // queued before a sleep whose wake has already run (it timed out there): nothing to do any more
+            mk_log("sleep job after the wake: nothing done");
+            j->result = 0;
+            return;
+        }
+        sleepHeads(d);
+        j->result = 0;
+        for (uint32_t h = 0; h < d->nfb; h++) j->result += d->fb[h]->sleepRec.lit;
+        return;                         // nothing reaped now: the heads are off, nvkm suspends next
+    case kJobSleepCopy:
+        // the copy channel of the display pipe: its last copy done (destroy waits for it, bounded), then freed with its
+        // mappings; the first frame after the wake makes a new one
+        if (d->fc) { d->fc->destroy(); d->fc = nullptr; }
+        return;
+    case kJobWake:
+        j->result = wakeHeads(d, j->arg != 0);
+        vblankSync(d);
+        break;
+    case kJobDark:
+        j->result = darkHeads(d);
+        return;
     }
     // what a job (or a notification on another thread) let go of: freed here, where nvkm's display calls run
-    for (uint32_t h = 0; h < d->nfb; h++) d->fb[h]->reapNow();
+    if (!d->down)
+        for (uint32_t h = 0; h < d->nfb; h++) d->fb[h]->reapNow();
 }
 
 // Every head's flip in flight, looked at again; the timer comes back while one is still in flight.
@@ -603,17 +573,129 @@ void DispOps::flipTimer(void *arg)
     post(d, &d->flipJob);
 }
 
+// ---- system sleep (docs/DESIGN.md 6.1; the GPU core's power steps, gpu.cpp and power.h) ----------------------------
+// The head's side of dispsleep.h's steps: its lock, its PipeState, what a call said to do, what it shows.
+void AnathemaNouveauFB::dsLock(void *h) { IOLockLock(((AnathemaNouveauFB *)h)->lock); }
+void AnathemaNouveauFB::dsUnlock(void *h) { IOLockUnlock(((AnathemaNouveauFB *)h)->lock); }
+PipeState *AnathemaNouveauFB::dsState(void *h) { return &((AnathemaNouveauFB *)h)->ps; }
+void AnathemaNouveauFB::dsFinish(void *h, PsOut &o) { ((AnathemaNouveauFB *)h)->finishOut(o, true); }
+bool AnathemaNouveauFB::dsLit(void *h, uint32_t *output, anv_mode *mode)
+{
+    AnathemaNouveauFB *fb = (AnathemaNouveauFB *)h;      // (under its lock)
+    if (!fb->lit || fb->output < 0 || fb->cur < 1 || (uint32_t)fb->cur > fb->nmodes) return false;
+    *output = fb->d->out[fb->output].index;
+    *mode = fb->modes[fb->cur - 1];
+    return true;
+}
+
+// The sleep job (worker), after everything queued before it: every head's flip settled, frames done and released,
+// the head off and its mode recorded; the queue parked, so later jobs (a mode set, hot-plug, frames) wait for the wake.
+void DispOps::sleepHeads(Disp *d)
+{
+    for (uint32_t h = 0; h < d->nfb; h++) {
+        AnathemaNouveauFB *fb = d->fb[h];
+        bool lit = ds_sleep_head(d->dev, h, fb->dsOps(), kFlipWaitMs, &fb->sleepRec);
+        fb->flipOut = false;
+        fb->vblHw = false;              // the display client goes with nvkm's suspend: its vblank notifiers too
+        if (lit)
+            mk_log("head %u: asleep at %ux%u%s (off %d)", h, fb->sleepRec.mode.h_active, fb->sleepRec.mode.v_active,
+                   fb->sleepRec.hadFlip ? fb->sleepRec.flipSettled ? ", its last flip landed" : ", its last flip given up" : "",
+                   fb->sleepRec.offResult);
+    }
+    d->q.park();
+}
+
+// The wake job (a front job on the parked worker), after nvkm came back: every head that was lit lit again at its mode
+// on its console surface (cleared first if VRAM lost its contents), with its gamma and cursor; one that does not light
+// goes offline and fires its connect interrupt. Then the queue runs again, and every output is looked at once (a
+// display unplugged or plugged while asleep). Returns heads relit | heads gone dark << 8.
+int DispOps::wakeHeads(Disp *d, bool clear)
+{
+    int back = 0, dark = 0;
+    for (uint32_t h = 0; h < d->nfb; h++) {
+        AnathemaNouveauFB *fb = d->fb[h];
+        bool was = fb->sleepRec.lit;
+        int r = ds_wake_head(d->dev, h, fb->dsOps(), clear, &fb->sleepRec);
+        if (r) {
+            mk_log("head %u: not lit again after the wake (%d): offline", h, r);
+            fb->goOffline();
+            fb->fireConnect(true);
+            dark++;
+        } else if (was) {
+            mk_log("head %u: lit again at %ux%u%s", h, fb->sleepRec.mode.h_active, fb->sleepRec.mode.v_active,
+                   fb->sleepRec.cleared ? " (VRAM was lost: the console cleared)" : "");
+            fb->publishMode();
+            back++;
+        }
+    }
+    d->told = false;
+    d->q.unpark();
+    d->hotplugMask = d->nout >= 32 ? ~0u : (1u << d->nout) - 1;
+    post(d, &d->hotplugJob);
+    post(d, &d->cursorJob);             // what setCursorState/setGammaTable recorded while asleep
+    return back | dark << 8;
+}
+
+// The wake failed and nvkm stays down: no display call any more; every lit head goes offline for macOS (the
+// placeholder mode and aperture) and fires its connect interrupt, so WindowServer drops the display. The surfaces stay
+// allocated until the driver stops.
+int DispOps::darkHeads(Disp *d)
+{
+    int n = 0;
+    d->down = true;
+    d->told = false;
+    for (uint32_t h = 0; h < d->nfb; h++) {
+        AnathemaNouveauFB *fb = d->fb[h];
+        PsOut o;
+        IOLockLock(fb->lock);
+        fb->ps.wake(o);
+        bool was = fb->lit;
+        if (was) {
+            fb->ps.reset(o);
+            fb->ps.headOff(o);
+            fb->lit = false;
+            fb->nmodes = 0;
+            fb->edidLen = 0;
+            fb->preferred = -1;
+            fb->cur = kOfflineModeID;
+        }
+        IOLockUnlock(fb->lock);
+        fb->finishOut(o, true);         // (no reap: the device is down)
+        if (!was) continue;
+        fb->publishMode();
+        fb->fireConnect(true);
+        n++;
+    }
+    d->q.unpark();
+    return n;
+}
+
+// The GPU core's power steps call this (gpu.h DisplayPowerFn).
+int DispOps::power(void *ctx, int what, int arg)
+{
+    Disp *d = (Disp *)ctx;
+    switch (what) {
+    case AnathemaNouveauGPU::kPowerTell:
+        d->told = true;                 // new frames are declined: the accelerator copies them into the console
+        return 0;
+    case AnathemaNouveauGPU::kPowerSleep: {
+        int r = call(d, kJobSleep, 0, 0, kSleepJobMs);
+        if (r == kDqTimedOut) mk_log("sleep: the display worker did not reach the sleep job in %u ms", kSleepJobMs);
+        return r;
+    }
+    case AnathemaNouveauGPU::kPowerCopyOff:
+        return call(d, kJobSleepCopy, 0, 0, 2000, true);
+    case AnathemaNouveauGPU::kPowerWake:
+        return call(d, kJobWake, 0, (uint32_t)arg, kWakeJobMs, true);
+    case AnathemaNouveauGPU::kPowerDark:
+        return call(d, kJobDark, 0, 0, 2000, true);
+    }
+    return kErrInval;
+}
+
 void DispOps::stopWorker(Disp *d)
 {
-    if (!d->q) return;
-    mk_mutex_lock(d->q);
-    d->quit = true;
-    mk_wakeup(&d->qh, 1);
-    uint64_t t0 = mk_now_ns();
-    while (d->workerRunning && mk_now_ns() - t0 < 5000000000ULL) mk_mutex_sleep(d->q, &d->workerRunning, 100000);
-    bool stuck = d->workerRunning;
-    mk_mutex_unlock(d->q);
-    if (stuck) mk_log("display worker still busy after 5 s");
+    if (!d->q.stop(5000000000ULL)) mk_log("display worker still busy after 5 s");
 }
 
 // ---- callbacks from nvkm (its worker thread: may block, must not call anv_disp_* from here) ----------------------------
@@ -853,14 +935,14 @@ void AnathemaNouveauFB::finishOut(PsOut &o, bool onWorker)
     if (o.announce && announceTimer) mk_timer_arm(announceTimer, kPsAnnounceDelayUs);
     if (o.reap) {
         if (onWorker) reapNow();
-        else if (d && d->workerRunning) DispOps::post(d, &d->reapJob);
+        else if (d && d->q.running()) DispOps::post(d, &d->reapJob);
     }
     o = PsOut();
 }
 
 void AnathemaNouveauFB::reapNow()
 {
-    if (!d->dev) return;
+    if (!d->dev || d->down) return;
     anv_surface f[kPsMaxSurf];
     IOLockLock(lock);
     uint32_t n = ps.reap(f, kPsMaxSurf);
@@ -893,6 +975,7 @@ void AnathemaNouveauFB::goOffline()
 void DispOps::hotplug(Disp *d)
 {
     uint32_t mask = __sync_fetch_and_and(&d->hotplugMask, 0);
+    if (d->down) return;
     uint32_t done = 0;              // connectors handled in this round
     Probe *p = (Probe *)IOMallocZero(sizeof(Probe));
     if (!p) return;
@@ -943,7 +1026,7 @@ bool AnathemaNouveauFB::vblWanted()
 
 void DispOps::vblankSync(Disp *d)
 {
-    if (!d->dev) return;
+    if (!d->dev || d->down) return;
     for (uint32_t h = 0; h < d->nfb; h++) {
         AnathemaNouveauFB *fb = d->fb[h];
         bool want = fb->vblWanted();
@@ -1085,7 +1168,16 @@ IOReturn AnathemaNouveauFB::showFrame(AnaScanoutFrame *f)
         else sfr_release(&sn);          // shown without waiting rather than not at all
     }
     IOLockLock(lock);
-    bool can = fmtOk && lit && ps.current() && !ps.noBuffers() && d->dev && d->workerRunning;
+    if (fmtOk && lit && (d->told || ps.asleep()) && !d->down) {
+        // the GPU sleeps or is going to: not shown, done at once (the accelerator must not copy it into VRAM now)
+        PsOut o = {};
+        f->seq = ps.swallow(o);
+        IOLockUnlock(lock);
+        if (fence) { sfr_release(fence); IOFree(fence, sizeof(*fence)); }
+        finishOut(o, false);
+        return kIOReturnSuccess;
+    }
+    bool can = fmtOk && lit && ps.current() && !ps.noBuffers() && d->dev && d->q.running() && !d->down;
     if (!can) {
         // the accelerator copies this one into the console surface: that must be what the head shows
         bool back = ps.declined();
@@ -1097,7 +1189,8 @@ IOReturn AnathemaNouveauFB::showFrame(AnaScanoutFrame *f)
         if (logged++ < 4)
             mk_log("head %u: frame %ux%u '%c%c%c%c' not taken (%s): the accelerator copies it", head, f->w, f->h,
                    (char)(f->format >> 24), (char)(f->format >> 16), (char)(f->format >> 8), (char)f->format,
-                   !fmtOk ? "format" : !lit ? "head not lit" : noBufs ? "no VRAM for pipe surfaces" : "no worker");
+                   !fmtOk ? "format" : !lit ? "head not lit" : noBufs ? "no VRAM for pipe surfaces" : d->down ?
+                   "the GPU did not come back" : "no worker");
         return kIOReturnUnsupported;
     }
     f->surface->retain();
@@ -1134,12 +1227,12 @@ void AnathemaNouveauFB::pipeRelease()
     ps.release(o);
     IOLockUnlock(lock);
     finishOut(o, false);
-    if (d->workerRunning) DispOps::post(d, &presentJob);
+    if (d->q.running()) DispOps::post(d, &presentJob);
 }
 
 // IOFramebuffer's mode-change notifications, every one of them (its own mode sets, ours, the open path's): the family's
 // hold on a surface ends with the DidChange that closes the WillChange after it was handed out (pipestate.h).
-IOReturn AnathemaNouveauFB::modeEvent(OSObject *target, void *, IOFramebuffer *, IOIndex event, void *)
+IOReturn AnathemaNouveauFB::modeEvent(OSObject *target, void *, IOFramebuffer *, IOIndex event, void *info)
 {
     AnathemaNouveauFB *fb = OSDynamicCast(AnathemaNouveauFB, target);
     if (!fb || !fb->lock) return kIOReturnSuccess;
@@ -1153,6 +1246,27 @@ IOReturn AnathemaNouveauFB::modeEvent(OSObject *target, void *, IOFramebuffer *,
         fb->ps.didChange(o);
         IOLockUnlock(fb->lock);
         fb->finishOut(o, false);
+    } else if (event == kIOFBNotifyWillSleep || event == kIOFBNotifyDidWake) {
+        // The accelerator family destroys its framebuffer resource at WillSleep(false) and counts it as a mode change
+        // in progress until DidWake(false), where it takes the (relit) console surface again (gpu-cleanroom spec 07
+        // section 1, spec 09 sections 2-3): for the surfaces' lifetimes the same bracket as WillChange/DidChange.
+        // IOFramebuffer delivers both itself; the head does not send them again.
+        int phase = info != nullptr;
+        if (event == kIOFBNotifyWillSleep) {
+            fb->willSleep[phase]++;
+            if (!phase) { IOLockLock(fb->lock); fb->ps.willChange(); IOLockUnlock(fb->lock); }
+        } else {
+            fb->didWake[phase]++;
+            if (!phase) {
+                PsOut o = {};
+                IOLockLock(fb->lock);
+                fb->ps.didChange(o);
+                IOLockUnlock(fb->lock);
+                fb->finishOut(o, false);
+                mk_log("head %u: DidWake (WillSleep seen %u/%u, DidWake %u/%u: false/true phase)", fb->head,
+                       fb->willSleep[0], fb->willSleep[1], fb->didWake[0], fb->didWake[1]);
+            }
+        }
     }
     return kIOReturnSuccess;
 }
@@ -1232,18 +1346,9 @@ IOReturn AnathemaNouveauFB::headTiming(AnaScanoutTiming *t)
     anv_mode m;
     uint32_t pitch;
     if (!modeFor(id, &m, &pitch)) return kIOReturnNotReady;    // the mode changed meanwhile: asked again later
-    *t = {};
-    t->width = m.h_active;
-    t->height = m.v_active;
-    t->pixelClock = (uint64_t)m.pclk_khz * 1000;
-    t->hBlank = m.h_total - m.h_active;
-    t->hSyncOffset = m.h_sync_start - m.h_active;
-    t->hSyncWidth = m.h_sync_end - m.h_sync_start;
-    t->vBlank = m.v_total - m.v_active;
-    t->vSyncOffset = m.v_sync_start - m.v_active;
-    t->vSyncWidth = m.v_sync_end - m.v_sync_start;
-    t->refreshMilliHz = m.refresh_mhz;
-    t->flags = on ? kAnaTimingOnline : 0;
+    // (asleep: the mode the head comes back at; spec 19 section 9 asks for it non-zero by the time WindowServer
+    // handles the wake, and the framebuffer's power-on waits for the relight)
+    ds_timing(m, on, t);
     return kIOReturnSuccess;
 }
 
@@ -1461,9 +1566,7 @@ bool AnathemaNouveauFB::contentWait(const PsFrame &fr)
         IOLockLock(lock);
         bool newer = ps.pendingFrame();
         IOLockUnlock(lock);
-        mk_mutex_lock(d->q);
-        bool other = d->qh != nullptr;
-        mk_mutex_unlock(d->q);
+        bool other = d->q.pending();
         if (newer || other) {
             DispOps::post(d, &presentJob);
             return false;
@@ -1473,7 +1576,7 @@ bool AnathemaNouveauFB::contentWait(const PsFrame &fr)
 
 void AnathemaNouveauFB::presentRun()
 {
-    anv_device *dev = d->dev;
+    anv_device *dev = d->down ? nullptr : d->dev;
     PsOut o = {};
     IOLockLock(lock);
     PipeState::Next next = ps.next(o);
@@ -1716,15 +1819,16 @@ bool AnathemaNouveauFB::start(IOService *provider)
     disp->flipJob.isStatic = true;
     disp->reapJob.kind = kJobReap;
     disp->reapJob.isStatic = true;
-    disp->q = mk_mutex_alloc();
+    disp->noSleep = mk_boot_arg(DRV_ARG("nosleep"), 0) != 0;
+    bool qok = disp->q.init(DispOps::runCb, DispOps::lateCb, disp);
     disp->vblTimer = mk_timer_alloc(DispOps::vblTimer, disp);
     disp->flipTimer = mk_timer_alloc(DispOps::flipTimer, disp);
     disp->cursorTimer = mk_timer_alloc(DispOps::cursorTimer, disp);
-    if (!disp->q || !disp->vblTimer || !disp->flipTimer || !disp->cursorTimer || !setUp(disp, 0)) {
+    if (!qok || !disp->vblTimer || !disp->flipTimer || !disp->cursorTimer || !setUp(disp, 0)) {
         if (disp->vblTimer) mk_timer_free(disp->vblTimer);
         if (disp->flipTimer) mk_timer_free(disp->flipTimer);
         if (disp->cursorTimer) mk_timer_free(disp->cursorTimer);
-        if (disp->q) mk_mutex_free(disp->q);
+        disp->q.free();
         IOFree(disp, sizeof(Disp));
         d = nullptr;
         return false;
@@ -1919,16 +2023,17 @@ int DispOps::up(void *ctx, anv_device *dev)
     }
 
     // Display work from now on goes through the worker; nvkm's events reach it.
-    d->workerRunning = true;
-    if (mk_thread_start(DispOps::worker, d)) {
-        d->workerRunning = false;
-        mk_log("no display worker: mode changes and hot-plug will not work");
+    if (!d->q.start()) {
+        mk_log("no display worker: mode changes, hot-plug and sleep will not work");
     } else if (anv_disp_set_callbacks(dev, vblankCb, hotplugCb, d) == 0) {
         d->callbacks = true;
         post(d, &d->cursorJob);         // gamma or a cursor recorded before nvkm was up
     } else {
         mk_log("nvkm took no display callbacks: no vblank or hot-plug");
     }
+    // system sleep: the GPU core's power steps reach the heads through the worker (nothing without one: the GPU core
+    // then keeps the system from sleeping)
+    if (d->q.running()) d->gpu->setDisplayPower(DispOps::power, d);
     // what the accelerator shows as its memory (VRAM,totalMB, vramFreeBytes): this card's VRAM
     if (anv_info *info = (anv_info *)IOMallocZero(sizeof(anv_info))) {
         if (anv_device_info(dev, info) == 0 && info->vram_size)
@@ -1960,6 +2065,7 @@ void AnathemaNouveauFB::stop(IOService *provider)
     }
     if (isOwner && d) {
         if (d->gpu) d->gpu->waitStart();    // the start thread may still be making heads
+        if (d->gpu) d->gpu->setDisplayPower(nullptr, nullptr);
         d->callbacks = false;
         if (d->dev) anv_disp_set_callbacks(d->dev, nullptr, nullptr, nullptr);
         DispOps::stopWorker(d);
@@ -2003,7 +2109,7 @@ void AnathemaNouveauFB::free()
         if (d->vblTimer) mk_timer_free(d->vblTimer);
         if (d->cursorTimer) mk_timer_free(d->cursorTimer);
         if (d->flipTimer) mk_timer_free(d->flipTimer);
-        if (d->q) mk_mutex_free(d->q);
+        d->q.free();
         IOFree(d, sizeof(Disp));
     }
     d = nullptr;
@@ -2018,18 +2124,26 @@ IOReturn AnathemaNouveauFB::enableController()
     // screen is held, or the heads are not lit yet), so the open waits for the start, bounded.
     opened = true;
     screen_opening(mk_start_limit_s() + 15);
-    // As IONDRVFramebuffer does for a boot display: off, doze, on. The card does not come back after a system sleep
-    // yet, so it keeps the machine from sleeping (as NVClean).
-    static IOPMPowerState states[3] = {
+    // As IONDRVFramebuffer does for a boot display: off, doze, on. The GPU core (gpu.cpp) suspends and resumes the
+    // card around a system sleep (docs/DESIGN.md 6.1); boot-arg anv_nosleep=1 (or a card whose display has no worker)
+    // keeps the old behaviour instead: the framebuffer keeps the machine from sleeping (as NVClean).
+    static IOPMPowerState sleeps[3] = {
+        { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, 0, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMDeviceUsable, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    static IOPMPowerState prevents[3] = {
         { kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
         { kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
         { kIOPMPowerStateVersion1, kIOPMDeviceUsable | kIOPMPreventSystemSleep, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0,
           0, 0, 0 },
     };
-    registerPowerDriver(this, states, 3);
+    bool allow = d && !d->noSleep && d->gpu && d->gpu->canSleep();
+    registerPowerDriver(this, allow ? sleeps : prevents, 3);
     temporaryPowerClampOn();
     changePowerStateTo(1);
-    mk_log("head %u opened: %s", head, online() ? "online" : "offline");
+    mk_log("head %u opened: %s; system sleep %s", head, online() ? "online" : "offline",
+           allow ? "allowed" : d && d->noSleep ? "prevented (anv_nosleep=1)" : "prevented (no GPU power handling)");
     return kIOReturnSuccess;
 }
 
@@ -2190,10 +2304,32 @@ IOReturn AnathemaNouveauFB::getAttribute(IOSelect attribute, uintptr_t *value)
     return IOFramebuffer::getAttribute(attribute, value);
 }
 
-// Power states from enableController's table: the head stays lit (no sleep and wake of the card yet).
+// Power states from enableController's table, as IOFramebuffer sets them (on its work loop). The card's own sleep and
+// wake are the GPU core's (gpu.cpp): the head stays lit for a display sleep. Leaving the highest state is announced
+// with handleEvent(WillPowerOff) and coming back with handleEvent(DidPowerOn), as IOFramebuffer.h asks; coming back
+// from a system sleep first waits (bounded) for the GPU core's wake, so that what IOFramebuffer and the accelerator
+// read next (the mode, the aperture, AGDC 0x921) is the relit head.
 IOReturn AnathemaNouveauFB::setAttribute(IOSelect attribute, uintptr_t value)
 {
-    if (attribute == kIOPowerAttribute) return kIOReturnSuccess;
+    if (attribute == kIOPowerAttribute) {
+        uintptr_t was = fbPower;
+        if (value < 2 && was >= 2) {
+            fbPower = value;
+            powerOffSent = true;
+            handleEvent(kIOFBNotifyWillPowerOff);
+            return kIOReturnSuccess;
+        }
+        if (value >= 2 && was < 2) {
+            if (d && d->gpu && !d->gpu->waitWake(kFbWakeWaitMs))
+                mk_log("head %u: powered on before the GPU's wake finished (%u ms)", head, kFbWakeWaitMs);
+            fbPower = value;
+            if (powerOffSent) handleEvent(kIOFBNotifyDidPowerOn);     // (not for the first power-on after open)
+            powerOffSent = false;
+            return kIOReturnSuccess;
+        }
+        fbPower = value;
+        return kIOReturnSuccess;
+    }
     return IOFramebuffer::setAttribute(attribute, value);
 }
 
@@ -2218,7 +2354,7 @@ IOReturn AnathemaNouveauFB::getAttributeForConnection(IOIndex index, IOSelect at
 IOReturn AnathemaNouveauFB::setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value)
 {
     if (attribute == kConnectionProbe) {
-        if (d && d->dev && d->workerRunning) {
+        if (d && d->dev && d->q.running()) {
             uint32_t mask = 0;
             for (uint32_t o = 0; o < d->nout && o < 32; o++)
                 if (connector < 0 || (int)d->out[o].connector == connector) mask |= 1u << o;
@@ -2344,7 +2480,7 @@ IOReturn AnathemaNouveauFB::setCursorState(SInt32 x, SInt32 y, bool visible)
 // The worker: what was recorded since the last run, newest state only (moves coalesce), image before position.
 void AnathemaNouveauFB::cursorRun()
 {
-    anv_device *dev = d->dev;
+    anv_device *dev = d->down ? nullptr : d->dev;
     if (!dev || !curLock) return;               // kept pending; the worker's first job after nvkm is up runs it
     IOSimpleLockLock(curLock);
     bool g = gammaDirty && gammaWork;

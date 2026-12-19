@@ -92,6 +92,10 @@ uint32_t anv_gpu_chan_room(anv_gpu_chan *ch);			/* free GPFIFO entries */
 int anv_gpu_chan_push(anv_gpu_chan *ch, const struct agpu_exec_push *p, uint32_t n, uint64_t *seq);
 uint64_t anv_gpu_chan_completed(anv_gpu_chan *ch);
 int anv_gpu_chan_error(anv_gpu_chan *ch);			/* nonzero: the channel is dead (nvkm recovered it) */
+/* Kill a channel the way nvkm recovers one (errored, stopped, preempted; it stays off its runlist from then on, also
+ * across a resume): system sleep, for a channel whose work did not finish before the suspend. Its object is still
+ * the caller's to free. */
+void anv_gpu_chan_kill(anv_gpu_chan *ch);
 /* fn runs on the GPU's interrupt thread at every non-stall interrupt (completions) and when a channel dies: it must
  * only wake someone */
 void anv_gpu_set_notify(struct anv_device *dev, void (*fn)(void));

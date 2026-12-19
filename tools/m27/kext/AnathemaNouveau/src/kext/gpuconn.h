@@ -60,6 +60,43 @@ bool agpu_kchan_lost(AGPUKChan *k);
 // Work still out gets up to timeout_ns to finish (the channel's nvkm object is the caller's to free after this).
 void agpu_kchan_close(AGPUKChan *k, uint64_t timeout_ns);
 
+// ---- system sleep (gpu.cpp's power sequence; docs/DESIGN.md 6.1) ---------------------------------------------------
+// The device has one gate. Closed by agpu_sleep, opened again by agpu_wake. While it is closed, every call that would
+// reach nvkm or the GPU (memory, VM, channels, EXEC's push, CPU maps, closing a connection) waits for it, at most
+// kAGPUGateWaitNs (then kIOReturnNotReady: nothing was done); sync-object calls, BO_INFO, CPU_PREP and surface write
+// fences never touch the GPU and go on. What survives, as AnathemaGPU 1.1 lets a driver report it:
+//   - VMs, page tables, BOs, syncs, handles: always (nvkm saves instance memory; system memory stays where it is);
+//   - a channel whose work was done when the gate closed (or within drainNs): restored, EXEC goes on;
+//   - a channel with work still out after drainNs: killed before the suspend and lost: its bound sync points are
+//     signalled as a dead channel's, its next EXEC returns kIOReturnNoDevice (VK_ERROR_DEVICE_LOST, this connection);
+//   - VRAM contents: kept only if the card kept power. If it lost it, every connection that holds a VRAM BO (its own
+//     or imported) is lost: each of its channels as above, and CHANNEL_ALLOC and EXEC return kIOReturnNoDevice from
+//     then on (VK_ERROR_DEVICE_LOST: the application makes a new device); everything else still works, so it can
+//     close what it has. Connections with system memory only keep running.
+//   - a wake that failed: every connection is lost and every call that would reach the GPU returns kIOReturnNoDevice.
+static const uint64_t kAGPUGateWaitNs = 30000000000ULL;
+struct AGPUSleepReport {
+    uint32_t conns;             // connections
+    uint32_t calls;             // calls that were inside when the gate closed
+    uint32_t stuckCalls;        // calls still inside after callsNs (agpu_sleep returned false)
+    uint32_t chans;             // channels with work out when the gate closed
+    uint32_t drained;           // of them, finished within drainNs
+    uint32_t killed;            // killed (lost) at sleep
+    uint32_t lostConns;         // connections reported lost at wake
+    uint32_t lostChans;         // channels of them killed at wake
+    uint64_t drainNs;           // how long the drain took
+};
+// Closes the gate, lets the calls inside finish (callsNs at most), then gives channels with work out drainNs to finish
+// and kills the rest. false: calls were still inside after callsNs (the caller must not suspend nvkm; nothing was
+// killed; the gate stays closed until agpu_wake).
+bool agpu_sleep(anv_device *dev, uint64_t callsNs, uint64_t drainNs, AGPUSleepReport *r);
+// Opens the gate. up: nvkm came back (anv_device_init); vramLost: VRAM lost its contents (anv_info.resume_vram_lost,
+// unknown counts as lost). !up: the device stays down: every connection is lost, calls into the GPU fail.
+void agpu_wake(anv_device *dev, bool up, bool vramLost, AGPUSleepReport *r);
+// for the tests: the gate is closed; how long a call waits for the wake (kAGPUGateWaitNs unless set)
+bool agpu_gate_closed(void);
+void agpu_set_gate_wait(uint64_t ns);
+
 // The arguments of one IOConnectCallMethod, as IOExternalMethodArguments carries them.
 struct AGPUArgs {
     const uint64_t *scalarInput;
@@ -101,7 +138,10 @@ public:
     IOReturn dispatch(uint32_t selector, AGPUArgs *a);
     // IOConnectMapMemory64(type): system memory (*sys, to map cached) or a BAR1 range (to map write-combined).
     IOReturn memoryForType(uint32_t type, agpu_os_mem **sys, uint64_t *bar1Phys, uint64_t *bar1Size);
+    IOReturn memoryForTypeLocked(uint32_t type, agpu_os_mem **sys, uint64_t *bar1Phys, uint64_t *bar1Size);
     static uint64_t features(anv_device *dev);
+    // reported lost (system sleep: VRAM lost, or the wake failed)
+    bool isLost() const { return lost; }
     // for the tests: the nvkm side of a handle
     anv_gpu_conn *nvConn() const { return conn; }
     anv_gpu_chan *nvChan(uint32_t h);
@@ -123,6 +163,13 @@ private:
     uint32_t active;
     volatile bool closing;
     uint64_t sfrOwner;              // this connection in the surface fence registry (surffence.h)
+    AGPUConn *nextConn;             // every connection (system sleep marks them)
+    volatile bool lost;             // CHANNEL_ALLOC and EXEC return kIOReturnNoDevice
+
+    friend bool agpu_sleep(anv_device *, uint64_t, uint64_t, AGPUSleepReport *);
+    friend void agpu_wake(anv_device *, bool, bool, AGPUSleepReport *);
+    bool holdsVram();
+    uint32_t loseChannels(bool kill);
 
     IOReturn run(uint32_t sel, AGPUArgs *a);
     IOReturn getParam(uint64_t p, uint64_t *v);

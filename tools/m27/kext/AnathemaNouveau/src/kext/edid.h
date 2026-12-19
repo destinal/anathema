@@ -12,8 +12,9 @@ struct EdidInfo {
 
 // The first 128-byte block has the EDID header and a good checksum.
 bool edid_valid(const uint8_t *e, uint32_t len);
-// Detailed timings of the base block and of CTA-861 extension blocks, progressive only, duplicates dropped, in EDID
-// order (the first is the preferred timing). Returns how many were written to out (at most max).
+// Detailed timings of the base block and of CTA-861 extension blocks, progressive only, then the CTA-861 timings of
+// the VICs the Video Data Blocks list (the formats glue/anv_cta.h has), duplicates dropped, in EDID order (the first is
+// the preferred timing). Returns how many were written to out (at most max).
 uint32_t edid_modes(const uint8_t *e, uint32_t len, anv_mode *out, uint32_t max, EdidInfo *info);
 // A few standard timings (VESA DMT 640x480, 800x600, 1024x768 at 60 Hz; CTA-861 1280x720 and 1920x1080 at 60 Hz)
 // for a connected display that gives no usable EDID.

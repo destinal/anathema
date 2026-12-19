@@ -32,6 +32,12 @@
  *       the falcons: not modelled (the WPR is in VRAM, which the fake does not have).
  *     - "unload" clears the WPR registers and the LS falcons' loaded state, MAILBOX0 = 0.
  *     - A failed check halts with MAILBOX0 = 0xfa110000 | reason (our numbers), as a failing ACR would with its own.
+ *   PMU, the VBIOS's DEVINIT (devinit/gm200.c, after a POST is found needed): started at the synthetic VBIOS's DEVINIT
+ *     boot vector with that stand-in's marker in IMEM there (fw_standin.h), it checks that the devinit tables and
+ *     scripts reached DMEM where the argument block says, then "POSTs" the card: 0x02240c bit 1 (devinit has run) and
+ *     the done bit 0x10a040 bit 13 that gm200_devinit_post waits for, and halts. Started at boot vector 0 with nothing
+ *     there (the empty PRE_OS application), it halts. Real: the DEVINIT program runs the init scripts; not modelled.
+ *   fake_falcon_power_loss: every falcon halted and empty, the WPR gone (the card lost power).
  *   FECS: started while loaded, it sets the ready bit (0x409800 bit 0) and answers the method interface (0x409500
  *     data, 0x409504 method) for what gf100.c and ctxgf100.c send: 0x10/0x16/0x25 context, ZCULL and PM image sizes
  *     (0x18000, 0x2000, 0x400: our numbers, not a GM204's), 0x21 watchdog, 0x38/0x39 stop/start context switching
@@ -75,6 +81,8 @@ static struct {
 } ff;
 
 void fake_falcon_fail_acr(uint32_t why) { ff.fail = why; }
+static int fail_devinit;
+void fake_falcon_fail_devinit(int fail) { fail_devinit = fail; }
 
 const struct fake_falcon_stats *fake_falcon_stats(void) { return &ff.st; }
 /* the PMU's DEBUG register (falcon func .debug = 0xc08, bit 20 as gm200_flcn_fw_signature reads it) */
@@ -161,11 +169,59 @@ static void acr_run(struct flcn *pmu)
 	pmu->halted = 1;
 }
 
+/* the synthetic VBIOS's DEVINIT stand-in; 1 if it was that */
+static int devinit_run(struct flcn *pmu)
+{
+	uint32_t vec = fake_reg_get(ff.g, PMU + 0x104), tabs, scrs;
+	if (vec == 0 && !pmu->imem[0]) {
+		ff.st.preos_runs++;		/* the empty PRE_OS application */
+		pmu->halted = 1;
+		return 1;
+	}
+	if (vec != ANV_SI_DEVINIT_VEC || memcmp(pmu->imem + vec, ANV_SI_DEVINIT_MARKER, sizeof(ANV_SI_DEVINIT_MARKER)))
+		return 0;
+	if (fail_devinit) {
+		ff.st.devinit_failures++;	/* as the test asked: it never reports done */
+		pmu->halted = 1;
+		return 1;
+	}
+	/* the argument block DMEM[0x08] points to says where the tables (+0x08) and scripts (+0x10) were to go */
+	tabs = rd32le(pmu->dmem + (rd32le(pmu->dmem + 0x08) + 0x08) % 0x7000) % 0x7000;
+	scrs = rd32le(pmu->dmem + (rd32le(pmu->dmem + 0x08) + 0x10) % 0x7000) % 0x7000;
+	if (memcmp(pmu->dmem + tabs, "ANV-DEVINIT-TABS", 16) || memcmp(pmu->dmem + scrs, "ANV-DEVINIT-SCRS", 16)) {
+		ff.st.devinit_failures++;
+		pmu->halted = 1;
+		return 1;
+	}
+	ff.st.devinit_runs++;
+	fake_reg_set(ff.g, 0x02240c, fake_reg_get(ff.g, 0x02240c) | 0x00000002);
+	fake_reg_set(ff.g, PMU + 0x040, fake_reg_get(ff.g, PMU + 0x040) | 0x00002000);
+	pmu->halted = 1;
+	return 1;
+}
+
+void fake_falcon_power_loss(void)
+{
+	for (int i = 0; i < 3; i++) {
+		struct flcn *f = &ff.f[i];
+		memset(f->imem, 0, sizeof(f->imem));
+		memset(f->dmem, 0, sizeof(f->dmem));
+		memset(f->tag, 0, sizeof(f->tag));
+		f->halted = 1;
+		f->running = f->loaded = f->alias = 0;
+	}
+	ff.st.wpr_start = ff.st.wpr_end = 0;
+	ff.st.fecs_loaded = ff.st.gpccs_loaded = ff.st.fecs_running = ff.st.gpccs_running = 0;
+	if (ff.g)
+		fake_reg_set(ff.g, FECS + 0x800, 0);
+}
+
 static void flcn_start(struct flcn *f)
 {
 	f->halted = 0;
 	if (f->base == PMU) {
-		acr_run(f);
+		if (!devinit_run(f))
+			acr_run(f);
 		return;
 	}
 	if (!f->loaded) {

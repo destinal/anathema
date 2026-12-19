@@ -8,6 +8,16 @@
  * (POST check, then every subdev's oneinit/init: VBIOS, memory, display...) -> [interrupts via anv_irq or the
  * handler registered with mk_irq_attach] -> anv_device_fini -> anv_device_destroy. Calls must come from a thread
  * that can block; never from a primary interrupt.
+ *
+ * System sleep: anv_device_fini(dev, 1) suspends a device that is up: the display client goes (every head dark; the
+ * scan-out surfaces, gamma tables and cursor images stay), every GPU connection's nvkm objects are suspended
+ * (channels taken off their runlists, nothing freed), then nvkm's own suspend (instance memory saved to system
+ * memory, so page tables, channel instance blocks, USERD and gr contexts survive a power loss). A few words of
+ * VRAM are written first, to tell at resume whether VRAM kept its contents. anv_device_init on a suspended device
+ * is the resume: nvkm's init (gm200 devinit POSTs the card again with the VBIOS's DEVINIT program on the PMU when
+ * it lost power: PMC 0x02240c bit 1 clear; secure boot runs again from the firmware nvkm still holds), then the GPU
+ * connections' objects again. A failed resume leaves the device down (anv_device_info: inited 0, init_error) with
+ * its connections suspended: they can be closed, nothing else.
  */
 #ifndef ANV_H
 #define ANV_H
@@ -44,7 +54,8 @@ int anv_device_create(const struct anv_pci_desc *desc, struct anv_device **out);
 /* Bring up every constructed subdev and engine (nvkm_device_init). 0 or a negative errno; on failure the device
  * stays constructed (fini/destroy still work) and anv_device_info tells how far it got. */
 int anv_device_init(struct anv_device *dev);
-/* suspend: 0 power off (driver unload), 1 suspend */
+/* suspend: 0 power off (driver unload), 1 suspend (system sleep; see above). A failed suspend (-EBUSY: not up; an
+ * nvkm subdev refused) leaves the device up and running as before. */
 int anv_device_fini(struct anv_device *dev, int suspend);
 void anv_device_destroy(struct anv_device **dev);
 /* Run nvkm's interrupt handler (for a kext that dispatches the interrupt itself rather than through the handler
@@ -62,6 +73,10 @@ struct anv_info {
 	int vram_type;			/* nvkm's enum nvkm_ram_type; -1 unknown */
 	int inited;			/* anv_device_init succeeded */
 	int init_error;			/* the last anv_device_init result */
+	int suspended;			/* anv_device_fini(dev, 1) suspended it and no resume has worked since */
+	uint32_t resumes;		/* resumes that worked */
+	int resume_posted;		/* the last resume found the card not POSTed (it lost power) and POSTed it */
+	int resume_vram_lost;		/* the last resume: VRAM lost its contents (1), kept them (0), unknown (-1) */
 	unsigned int units;		/* entries in unit[] */
 	struct {
 		char name[16];		/* nvkm's name: "bios", "disp", ... */

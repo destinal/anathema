@@ -86,10 +86,12 @@ TEST_CFLAGS := -std=gnu11 -O1 -g -Wall -Wno-unused-function -I$(ROOT)/src/os -I$
 # stand-ins for the IOKit calls they use (tests/host/iokit)
 CLANGXX ?= clang++
 TEST_CXX_SRCS := $(ROOT)/src/kext/gpusync.cpp $(ROOT)/src/kext/gpuconn.cpp $(ROOT)/src/kext/flipcopy.cpp $(wildcard $(ROOT)/src/kext/surffence.cpp) \
+	$(ROOT)/src/kext/pipestate.cpp $(ROOT)/src/kext/dispqueue.cpp $(ROOT)/src/kext/dispsleep.cpp $(ROOT)/src/kext/power.cpp \
+	$(ROOT)/src/kext/edid.cpp \
 	$(wildcard $(ROOT)/tests/host/*.cpp)
 TEST_CXX_OBJS := $(patsubst $(ROOT)/%.cpp,$(OUT)/host/cxx/%.o,$(TEST_CXX_SRCS))
 TEST_CXXFLAGS := -std=gnu++17 -O1 -g -Wall -Wno-unused-function -fno-exceptions -fno-rtti -I$(ROOT)/tests/host/iokit \
-	-I$(ROOT)/src/os -I$(ROOT)/glue -I$(ROOT)/src/kext -I$(ROOT)/tests/host -pthread $(HOST_EXTRA)
+	-I$(ROOT)/src/os -I$(ROOT)/glue -I$(ROOT)/src/kext -I$(ROOT)/tests/host -I$(UP)/include -pthread $(HOST_EXTRA)
 $(OUT)/host/cxx/%.o: $(ROOT)/%.cpp $(wildcard $(ROOT)/src/kext/*.h) $(wildcard $(ROOT)/glue/*.h) $(wildcard $(ROOT)/tests/host/*.h)
 	@mkdir -p $(dir $@)
 	@$(CLANGXX) $(TEST_CXXFLAGS) -c $< -o $@

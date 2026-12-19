@@ -73,6 +73,9 @@ void fake_disp_attach(struct fake_gpu *g);
 void fake_disp_detach(void);
 void fake_disp_sink(int port, int present, const uint8_t *edid, unsigned len, const uint8_t *dpcd, unsigned dpcd_len);
 void fake_disp_lt_fail(int fail);			/* DP sinks report no clock recovery (link training fails) */
+void fake_disp_scdc(int port, int present);		/* the sink has an SCDC slave (registers reset, Sink_Version 1) */
+const uint8_t *fake_disp_scdc_regs(int port, int *writes);	/* its 256 registers; register writes so far */
+const uint8_t *fake_disp_eld(int sor, int head);	/* the ELD bytes nvkm wrote for SOR and head (0x80) */
 const uint8_t *fake_disp_dpcd(int port);		/* what the sink's DPCD holds now (0x1000 bytes) */
 int fake_disp_hotplug(int port, int present);		/* plug/unplug and raise the GPIO interrupt */
 int fake_disp_vblank(int head);				/* -1 when nvkm has the head's vblank interrupt disabled */
@@ -98,10 +101,16 @@ struct fake_falcon_stats {
 	int fecs_running, gpccs_running;
 	int fecs_methods;				/* FECS methods answered */
 	uint32_t last_unknown_method;
+	int devinit_runs, devinit_failures, preos_runs;	/* the VBIOS's DEVINIT / PRE_OS stand-ins the PMU ran */
 };
 const struct fake_falcon_stats *fake_falcon_stats(void);
 void fake_falcon_set_debug_fuse(int debug);	/* the PMU's debug mode (picks the debug signature) */
 void fake_falcon_fail_acr(uint32_t why);	/* the next ACR load fails with this reason (0: no failure) */
+void fake_falcon_power_loss(void);		/* every falcon halted and empty, the WPR gone */
+void fake_falcon_fail_devinit(int fail);	/* the DEVINIT stand-in never reports done (a POST that does not finish) */
+/* The card goes through a system sleep: lose = 1: it loses power (not POSTed any more: PMC 0x02240c bit 1 clear;
+ * what BAR1 and BAR3 show, the fake's VRAM as the CPU sees it, reads zero; the falcons empty); 0: it keeps power. */
+void fake_gpu_power_cycle(struct fake_gpu *g, int lose);
 
 /* used by mk_host.c */
 void *fake_bar_map(uint64_t phys, uint64_t size);

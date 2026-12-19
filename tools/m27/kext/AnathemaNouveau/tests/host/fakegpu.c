@@ -336,6 +336,7 @@ static void board_config(struct fake_gpu *g)
 	fake_reg_set(g, 0x17e280, 2u << 28);	/* slices per LTC */
 	fake_reg_set(g, 0x022448, 4);		/* heads */
 	fake_reg_set(g, 0x612004, 0x00000f0f);	/* present: heads 0-3 (3:0), DACs none (7:4), SORs 0-3 (15:8) */
+	fake_reg_set(g, 0x08a15c, 0x4000000f);	/* SORs 0-3 have an HDA pin (disp/gm200.c gm200_sor_new: bit 30 valid) */
 }
 
 /* ---- PCI ---- */
@@ -434,4 +435,15 @@ void fake_irq_detach(mk_pci *p)
 }
 
 int fake_gpu_irq_attached(struct fake_gpu *g) { return g->irq_fn != NULL; }
+
+void fake_gpu_power_cycle(struct fake_gpu *g, int lose)
+{
+	if (!lose)
+		return;
+	fake_reg_set(g, 0x02240c, fake_reg_get(g, 0x02240c) & ~0x00000002u);
+	/* anonymous pages given back read zero again: the apertures' contents are gone, cheaply */
+	madvise(g->bar1, FAKE_BAR1_SIZE, MADV_DONTNEED);
+	madvise(g->bar3, FAKE_BAR3_SIZE, MADV_DONTNEED);
+	fake_falcon_power_loss();
+}
 int fake_gpu_raise_irq(struct fake_gpu *g) { return g->irq_fn ? g->irq_fn(g->irq_arg) : -1; }

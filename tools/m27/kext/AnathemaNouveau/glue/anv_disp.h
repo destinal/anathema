@@ -103,6 +103,9 @@ struct anv_disp_head_debug {
 	uint32_t cursor_size;
 	int cursor_chid;		/* the cursor channel's user index (its BAR0 area 0x640000 + chid * 0x1000); -1 none */
 	int cursor_shown;
+	/* the output the head shows, if lit: its SOR, HDMI mode, audio (ELD given), scrambling, limited-range RGB */
+	int sor;			/* -1 not lit */
+	int hdmi, audio, scrambled, limited;
 };
 int anv_disp_debug_head(struct anv_device *dev, uint32_t head, struct anv_disp_head_debug *out);
 

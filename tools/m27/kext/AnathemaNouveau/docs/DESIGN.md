@@ -361,15 +361,117 @@ channel's completion value), `zcull_info`.
 ## 6. Sleep/wake, hot-plug, panic screen
 
 ### 6.1 Sleep and wake
-- GPU core is a power child of the IOPCIDevice (`joinPMtree`, two states). Sleep: framebuffers get WillSleep; the
-  display client turns heads off; the user client closes its gate (new calls wait, running ones finish; macOS does not
-  freeze user space [NV-CR 03 §7] FIELD); channels idle; `nvkm_device_fini(suspend)` (nvkm saves instmem to system
-  memory); PCI state saved.
-- Wake: PCI state restored; nvkm init runs devinit again if the card lost power (GM20x devinit runs the VBIOS init
-  scripts through the PMU with the VBIOS's own signed devinit ucode, as nouveau does); instmem restored; channels
-  resumed; heads relit at their modes; framebuffers deliver DidWake (true then false, which re-enables the accelerator,
-  [NV-CR 03 §7] IOGraphics) and the AGDC answers 0x921 with the restored timing ([GPU-CR 19] §9).
-- Until this is done the framebuffer keeps `kIOPMPreventSystemSleep` (NVClean's choice).
+
+Implemented (Dec 2026, host-tested on the fake only; `src/kext/power.{h,cpp}`, `dispqueue.*`, `dispsleep.*`,
+`gpuconn.cpp`'s gate, `glue/anv.c`). Boot-arg `anv_nosleep=1` keeps the old behaviour (no power handling of the card,
+the framebuffers' power states carry `kIOPMPreventSystemSleep`); so does a card whose start left nvkm down.
+
+**Power tree.** AnathemaNouveauGPU joins the PM tree as a child of the card's IOPCIDevice with two states (0 off, 1 on,
+`kIOPMPowerOn | kIOPMDeviceUsable`). Nothing lowers it but a system sleep (no idle timer). Its `setPowerState` runs the
+steps below synchronously on the PM thread, each bounded. The framebuffers are the IOPCIDevice's children as well, in no
+order against the GPU core, so the GPU core does the display's part itself through the display worker; a framebuffer's
+own power changes (IOFramebuffer calls `setAttribute(kIOPowerAttribute)`) only call `handleEvent(kIOFBNotifyWillPowerOff /
+DidPowerOn)` as IOFramebuffer.h asks, and the power-on after a sleep first waits (25 s at most) for the GPU core's wake,
+so that what IOFramebuffer and the accelerator read next (mode, aperture, AGDC 0x921) is the relit head.
+
+**Sleep, in order** (power.h): (1) *tell*: new display-pipe frames are declined (the accelerator copies them into the
+console surface). (2) *pipe*: the display worker's sleep job, queued behind whatever it has (a mode set already queued or
+running finishes first): per head a flip in flight gets 50 ms to latch, then `PipeState::sleep` counts every frame
+handed over as done and releases it (IOSurface reference, fence snapshot; the accelerator's transactions complete), the
+pipe surfaces retire and are freed, the head is turned off (`anv_disp_off`) and its mode and output recorded; the
+console surface, the one before it and whatever the family holds stay (nothing it may map is freed). The worker then
+parks: later jobs (a mode set, hot-plug, cursor) wait for the wake. (3) *gate*: the user client's device gate closes
+(gpuconn.h): calls that would reach nvkm or the GPU wait for the wake (30 s at most, then `kIOReturnNotReady`, nothing
+done); sync-object calls, BO_INFO, CPU_PREP, SURFACE_WRITE_FENCE and the first GETPARAMs go on; calls inside get 5 s to
+finish, then work still out on any channel gets 2 s; channels still busy are killed (lost). (4) *copy*: the display's
+kernel copy channel (flipcopy.h) waits for its last copy and is freed with its mappings. (5) *nvkm*:
+`anv_device_fini(dev, 1)`: the display client goes (heads off the orderly way; surfaces, gamma tables and cursor images
+stay), every GPU connection's nvkm object tree is suspended (nouveau's client suspend: channels blocked, preempted, off
+their runlists; nothing freed), the non-stall event released, then nvkm's suspend (instance memory, i.e. page tables,
+instance blocks, USERD, gr contexts, the WPR, copied to system memory); 64 random bytes are written to a page of VRAM
+first (the canary). (6) *pci*: interrupt source off, `saveDeviceState`.
+
+**Wake**: (1) *pciback*: `restoreDeviceState`, memory and bus mastering on, interrupts on. (2) *nvkmback*:
+`anv_device_init`: nvkm's init; gm200 devinit finds PMC 0x02240c bit 1 clear on a card that lost power and POSTs it
+with the VBIOS's DEVINIT program on the PMU (`devinit/gm200.c`); instance memory loaded back; secure boot again (ACR on
+the PMU loads FECS/GPCCS) from the images nvkm kept since its constructors: **no firmware request and no disk read at
+wake** (host-tested: zero requests); then every GPU connection's objects initialised again (channels back on their
+runlists unless killed) and the non-stall interrupt re-enabled; the canary read back. (3) *gateback*: the gate opens;
+what is lost is reported (below). (4) *relight*: the worker's wake job (a front job on the parked queue): every head
+that was lit is lit again at its recorded mode on its console surface, cleared first through BAR1 if VRAM lost its
+contents; `anv_disp_modeset` sends the head's gamma LUT and cursor again (the glue keeps both across the display
+client's rebuild); a head that does not light goes offline and fires its connect interrupt; the queue unparks; every
+output is looked at once (a display unplugged while asleep), recorded cursor/gamma calls run. The AGDC's 0x921 answers
+the head's live timing, which is the restored mode (`ds_timing`; spec 19 §9 needs it non-zero by the time WindowServer
+handles the wake). (5) instead of relight, if nvkm did not come back: *dark*: no display call any more; every lit head
+goes offline for macOS (placeholder mode and aperture) with its connect interrupt; the system stays up; the GPU core
+drops `AnathemaGPUInterface`; the record says why.
+
+**What survives, and what is reported lost** (AnathemaGPU 1.1 has no eviction and no "contents lost" signal other than
+`kIOReturnNoDevice` = `VK_ERROR_DEVICE_LOST`, scoped to a connection; §5 of GPU-INTERFACE.md):
+- always: VMs and their page tables (instance memory), handles, sync objects, system-memory BOs (GART, IOSurface and
+  user imports stay wired where they were), BAR1 mappings;
+- a channel idle at the gate, or done within the 2 s drain: restored by nvkm, EXEC goes on;
+- a channel still busy after the drain: killed before the suspend (nvkm's own recovery path, `nvkm_chan_error`), its bound
+  sync points signalled as a dead channel's, its next EXEC `kIOReturnNoDevice`; the connection itself goes on;
+- VRAM contents: kept if the canary is intact (the card kept power: D3hot, a VFIO guest's sleep); otherwise (S3 cuts the
+  slot's power on real machines) **every connection holding a VRAM BO, its own or imported, is lost**: its channels
+  killed, CHANNEL_ALLOC and EXEC `kIOReturnNoDevice` from then on, everything else still answers so it can close what it
+  has. Why: Linux keeps VRAM by moving every buffer to system memory first (TTM); this interface has no eviction, and
+  copying all of VRAM out at sleep needs that much wired memory and seconds of copy-engine time. Losing the device only
+  for the connections whose memory was in VRAM keeps the others (system memory only) running. A VRAM save (copy-engine
+  copies of VRAM BOs into pageable memory, a feature bit) can come later without breaking this;
+- a wake that failed: every connection lost; calls that would reach the GPU `kIOReturnNoDevice`; new connections
+  `kIOReturnNotReady` (no `AnathemaGPUInterface` any more).
+User space must therefore handle `VK_ERROR_DEVICE_LOST` after a sleep (NVK and AnathemaMetal: recreate the device).
+
+**Failure rules** (power.h): if the worker does not reach its sleep job in 5 s, or calls are still inside the gate after
+5 s, nvkm is not suspended (an nvkm call may be running), and at the wake nvkm's state is trusted only if the card is
+still POSTed (it kept power); else the wake fails. nvkm refusing the suspend: the same. Every step is bounded by its own
+waits; a step over its budget is logged. The report of each sleep and wake (steps, ms, heads, channels drained/killed,
+connections lost, VRAM, POST, why) goes to the log, the trace, `AnathemaNouveauLastSleep`/`LastWake` and the record's
+`power:` section (written by a thread a few seconds after the wake, after a bounded wait for the Data volume: no file is
+written during the sleep or the wake).
+
+**IOFramebuffer's notifications.** IOFramebuffer delivers WillSleep and DidWake to its notifiers itself; the head does
+not send them again. The accelerator family destroys its framebuffer resource in its WillSleep(false) handling and
+counts WillSleep(false) as a mode change in progress until DidWake(false), where it builds the resource again from the
+relit console surface ([GPU-CR 07] §1, [GPU-CR 09] §§2-3); the head's own notifier treats that pair like WillChange/
+DidChange for the surfaces' lifetimes (pipestate.h). Which phase IOFramebuffer sends first, and that it sends them at all
+for this framebuffer, only a card can show: the head logs the counts it saw (false/true phases) at DidWake(false).
+
+### 6.1a HDMI and audio
+
+Implemented (Dec 2026, host-tested on the fake; `glue/anv_cta.{h,c}`, `glue/anv_disp.c`), from the public CTA-861 /
+HDMI 1.4b / HDMI 2.0 / HDA ELD layouts (no DRM helper code):
+- **HDMI or DVI** by the sink's EDID: a TMDS sink with the HDMI VSDB is driven in HDMI mode, else as DVI (165 MHz, no
+  InfoFrame, no audio), whatever the connector. Limits: DVI 165 MHz; HDMI 340 MHz or the VSDB's Max_TMDS_Clock; an
+  HDMI 2.0 sink whose HF-VSDB has SCDC_Present up to its Max_TMDS_Character_Rate, at most 600 MHz on an HDMI connector
+  (GM20x HDMI 2.0); a non-HDMI connector stays at 165 MHz.
+- **Order on a mode set** (after the SOR is acquired, before the core update, so nvkm's supervisor picks the TMDS clock
+  divider from `tmds.high_speed`): SCDC over the DDC bus when the sink has it (Source_Version 1; TMDS_Config 3 =
+  scrambling + 1/40 clock ratio above 340 MHz, 0 below; below 340 MHz never scrambled), nvkm's HDMI control
+  (`NVIF_OUTP_V0_HDMI`: HDMI_CTRL with max_ac_packet = (h_blank - 56 - 18) / 32, rekey 56, gm200's SOR scrambling bits),
+  the AVI InfoFrame and the HDMI VSI (`NVIF_OUTP_V0_INFOFRAME`). After the head lights, Scrambling_Status is read once
+  and logged if not set.
+- **AVI InfoFrame**: RGB 4:4:4, the VIC from the mode's timing (0 when the VSI carries it), picture aspect from the VIC,
+  active format = picture, IT content / graphics (our choice: a desktop), no scan or bar data, colorimetry "no data"
+  (RGB in its default colour space; the Colorimetry Data Block is parsed but nothing here sends BT.2020 or opRGB),
+  quantization range full when the VCDB has QS, else the default; a CE format (VIC > 1) to a sink without QS then
+  expects limited range, which the head's output LUT produces (16-235).
+- **HDMI VSI** (HDMI_VIC) only for the four HDMI 1.4b 4K formats (VIC 93/94/95/98) to a sink without the HF-VSDB, with
+  AVI VIC 0; HDMI 2.0 sinks get the CTA VIC (e.g. 97 for 3840x2160 60 Hz) and no VSI.
+- **Audio** (HDMI in HDMI mode, and DP): the SOR is acquired with HDA when the sink has audio (basic audio or SADs);
+  once lit, the ELD (version 2: monitor name, up to 16 SADs that fit in 96 bytes, speaker allocation, manufacturer and
+  product, port id = the DCB index + 1, audio sync delay from the VSDB's latencies, HDMI or DP connection type) goes to
+  nvkm (`NVIF_OUTP_V0_HDA_ELD`: gf119's HDA pin present + ELD valid in 0x10ec10, the ELD bytes through 0x10ec00; DP:
+  `dp->audio` on). Turning a head off (unplug, mode set, sleep) withdraws the ELD (pin not present) before HDMI off and
+  the SOR's release. The kext also offers the modes a sink lists only by VIC (edid.cpp).
+- **What the macOS HDA side needs** (out of scope here; for the HDA driver of function 1, 10de:0fbb): the codec's pin
+  sense / ELD-valid bits follow 0x10ec10 (unsolicited responses on change); it reads the ELD through the HDA ELD verbs;
+  it must program the converter (channel count, stream format), the pin's HDMI/DP DIP for the **audio InfoFrame**
+  (nvkm has no audio InfoFrame call: on NVIDIA HDMI codecs the codec's DIP sends it), and the channel mapping; one codec
+  pin per head (gf119 device entry = head). Nothing in AppleHDA is known to drive NVIDIA HDMI codecs on this system yet.
 
 ### 6.2 Hot-plug
 nvkm's connector events (HPD/IRQ via `uconn`) go to the head's framebuffer: mark offline on unplug (cached EDID no
@@ -458,8 +560,8 @@ takes code from this effort (as with PR #334).
    time, or embedded in a local build), fifo, ce, sw; the shared user client
    (section 5, `AnathemaGPU.h`, agreed with NVClean's maintainers first); the `nvkmd/darwin` backend for NVK;
    AnathemaMetal on it.
-4. Sleep/wake, then other Maxwell/Pascal/Volta chipsets (Pascal and Volta need their own signed firmware; Kepler needs
-   none for gr).
+4. Sleep/wake (6.1, host-tested), HDMI InfoFrames/SCDC/audio (6.1a, host-tested), then other Maxwell/Pascal/Volta
+   chipsets (Pascal and Volta need their own signed firmware; Kepler needs none for gr).
 
 ### 10.2 Build
 Linux only (no Mac, no external CI): nvkm and compat as bitcode -> internalised Mach-O object (`build/nvkm.mk`);

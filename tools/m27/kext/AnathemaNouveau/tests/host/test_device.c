@@ -268,6 +268,7 @@ void device_tests(const char *trace_path)
 		t_result(info.vram_size == 4096ull << 20 && info.vram_type == 10 && all, what, NULL);
 
 		disp_tests(dev, g);
+		hdmi_tests(dev, g);
 		anv_device_info(dev, &info);
 		print_units(&info);
 		{
