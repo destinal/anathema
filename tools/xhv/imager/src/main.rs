@@ -18,6 +18,7 @@
 
 mod net;
 mod sys;
+mod stress;
 mod trace;
 
 use std::collections::HashMap;
@@ -47,6 +48,8 @@ struct Manifest {
     chunk: u64,
     image_sha512: Option<[u8; 64]>,
     chunks_sha512: Option<[u8; 64]>,
+    /// stress mode: step lengths in seconds (idle, cpu, mem, cool), the margin below critical, and netlab's override
+    stress: Vec<(String, u64)>,
     /// wipe mode: the exact size of the allow-listed disk, from its inventory (a second identity check)
     disk_bytes: u64,
     id: String,
@@ -97,6 +100,10 @@ fn parse_manifest(t: &str) -> Result<Manifest, String> {
                 m.fetch.push((h, f[1].parse().map_err(|_| "bad fetch size")?, f[2].into(), f[3].into()));
             }
             "step" => m.steps.push(v.into()),
+            "stress" => {
+                let (sk, sv) = v.split_once(' ').ok_or(format!("manifest: bad stress line {v:?}"))?;
+                m.stress.push((sk.into(), sv.trim().parse().map_err(|_| format!("manifest: bad stress value {v:?}"))?));
+            }
             "image_sha512" | "chunks_sha512" => {
                 let mut h = [0u8; 64];
                 if !unhex(v, &mut h) {
@@ -110,7 +117,7 @@ fn parse_manifest(t: &str) -> Result<Manifest, String> {
     if m.mode == "wipe" && (m.allow.as_deref().unwrap_or("").is_empty() || m.disk_bytes < WIPE_SPAN * 4) {
         return Err("manifest: wipe mode needs allow and disk_bytes".into());
     }
-    if m.mode != "inventory" && m.mode != "write" && m.mode != "trace" && m.mode != "wipe" {
+    if m.mode != "inventory" && m.mode != "write" && m.mode != "trace" && m.mode != "wipe" && m.mode != "stress" {
         return Err(format!("manifest: mode {:?}", m.mode));
     }
     if m.mode == "write"
@@ -475,6 +482,13 @@ fn run() -> Result<(), String> {
     ed25519_compact::PublicKey::new(pk).verify(&man, &sig).map_err(|_| "manifest signature does not match the lab key")?;
     let m = parse_manifest(&String::from_utf8_lossy(&man))?;
     say!("imager: manifest {} signed by the lab key, mode {}", m.id, m.mode);
+    if m.mode == "stress" {
+        // a thermal test: never looks at a disk
+        let g = |k: &str, d: u64| m.stress.iter().find(|x| x.0 == k).map_or(d, |x| x.1);
+        let plan = stress::Plan { idle: g("idle", 60), cpu: g("cpu", 900), mem: g("mem", 300), cool: g("cool", 180),
+            margin: g("margin", 10) as i64, no_sensor_ok: g("no_sensor_ok", 0) == 1 };
+        return stress::run(&srv, &m.id, &plan);
+    }
     if m.mode == "trace" {
         // the trace image never looks at a disk: everything stays in RAM and goes to the lab server
         return trace::run(&srv, &m);

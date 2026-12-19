@@ -170,6 +170,17 @@ def make_handler(lab, traces):
             u = urlparse(self.path)
             if u.path == "/trace":
                 return self.trace(u)
+            if u.path == "/live":
+                # one line at a time, appended at once (a test that may end with the machine dying keeps all it sent)
+                q = parse_qs(u.query)
+                tid = re.sub(r"[^0-9A-Za-z-]", "", q.get("id", ["noid"])[0])[:40] or "noid"
+                kind = re.sub(r"[^0-9A-Za-z-]", "", q.get("kind", ["live"])[0])[:40] or "live"
+                body = self.rfile.read(min(int(self.headers.get("Content-Length", "0")), 1 << 20))
+                d = os.path.join(traces, tid)
+                os.makedirs(d, exist_ok=True)
+                with open(os.path.join(d, kind + ".txt"), "ab") as f:
+                    f.write(f"{datetime.datetime.now():%H:%M:%S} ".encode() + body)
+                return self.send_bytes(200, b"ok\n")
             if u.path != "/report":
                 return self.send_bytes(404, b"")
             q = parse_qs(u.query)

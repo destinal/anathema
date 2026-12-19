@@ -221,7 +221,9 @@ def sign(lab, path):
 # Loaded before the modalias pass: PHY drivers some NIC drivers need already loaded when they probe (r8169 refuses a
 # Realtek PHY without realtek.ko), and the lab's FTDI null-modem cable (ftdi_sio binds whenever the adapter enumerates,
 # which can be after the last modalias round)
-IMAGER_PRELOAD = ["realtek", "ftdi_sio"]
+# and the thermal sensors for stress mode (coretemp per core, the package zone; Dell's SMM fan driver only binds on
+# machines its own DMI list names, so on others it fails harmlessly)
+IMAGER_PRELOAD = ["realtek", "ftdi_sio", "coretemp", "x86_pkg_temp_thermal", "dell_smm_hwmon"]
 IMAGER_MODULES = IMAGER_PRELOAD + ["e1000e", "e1000", "igb", "igc", "r8169", "alx", "atl1c", "atl1e", "tg3", "sky2", "bnx2", "virtio_net",
                   "nvme", "usb_storage", "uas", "ahci", "sd_mod", "virtio_blk", "xhci_pci", "ehci_pci", "virtio_pci"]
 
@@ -416,6 +418,12 @@ def image(lab, a):
     os.makedirs(d, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     lines = [MANIFEST_IMAGER, f"id {stamp}", f"mode {a.mode}"]
+    if a.mode == "stress":
+        for k, v in (("idle", a.stress_idle), ("cpu", a.stress_cpu), ("mem", a.stress_mem), ("cool", a.stress_cool),
+                     ("margin", a.stress_margin)):
+            lines.append(f"stress {k} {v}")
+        if a.no_sensor_ok:
+            lines.append("stress no_sensor_ok 1")
     if a.mode == "wipe":
         try:
             allow = open(os.path.join(d, "allow.txt")).read().split()[0]
@@ -595,7 +603,13 @@ def main():
     ap.add_argument("--sha256", help="efi-arm: expected sha256 of --efi")
     ap.add_argument("--live", help="live-arm: directory with the live image's vmlinuz, initrd.img, filesystem.squashfs")
     ap.add_argument("--append", help="live-arm: extra kernel arguments")
-    ap.add_argument("--mode", choices=["inventory", "write", "wipe"], default="inventory")
+    ap.add_argument("--mode", choices=["inventory", "write", "wipe", "stress"], default="inventory")
+    ap.add_argument("--stress-idle", type=int, default=60, help="image --mode stress: seconds idle first")
+    ap.add_argument("--stress-cpu", type=int, default=900, help="image --mode stress: seconds of CPU load")
+    ap.add_argument("--stress-mem", type=int, default=300, help="image --mode stress: seconds of CPU + memory load")
+    ap.add_argument("--stress-cool", type=int, default=180, help="image --mode stress: seconds of cool-down reporting")
+    ap.add_argument("--stress-margin", type=int, default=10, help="image --mode stress: stop the load at critical minus this")
+    ap.add_argument("--no-sensor-ok", action="store_true", help="image --mode stress: load even without sensors (netlab only)")
     ap.add_argument("--disk-bytes", type=int, help="image --mode wipe: exact size of the allow-listed disk")
     ap.add_argument("--chunk", type=int, default=4, help="MiB")
     ap.add_argument("--nvidia", help="directory with the built nvidia.ko, nvidia-modeset.ko, nvidia-drm.ko")
