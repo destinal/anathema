@@ -317,9 +317,10 @@ pub struct Layout {
 pub const ESP_SIZE: u64 = 200 * MIB;
 pub const MACOS_MIN: u64 = 40 * GIB;
 pub const MACOS_MAX: u64 = 512 * GIB;
-/// The build area. With the core writing the volume straight onto its partition the build's high-water mark is
-/// 39.1 GiB (measured 2026-12-18, engine 76961ec6); the rest is the file system's own needs and room to be wrong.
-pub const SCRATCH_SIZE: u64 = 60 * GIB;
+/// The build area. With the core writing the volume straight onto its partition, main's engine peaked at 52.4 GiB
+/// (the e2e of #351, 2026-12-19); 64 GiB leaves 18 % for the file system's own needs and room to be wrong, and a
+/// drive sold as 120 GB still fits. (An engine with the later fast-install commits peaked at 39.6 GiB.)
+pub const SCRATCH_SIZE: u64 = 64 * GIB;
 pub const DISK_MIN: u64 = ESP_SIZE + MACOS_MIN + SCRATCH_SIZE + 2 * GIB;
 
 /// The most macOS can get on a drive of this size: everything but the boot partition and the build area.
@@ -619,5 +620,21 @@ pub fn exact_duration(secs: f64) -> String {
         (0, 0, s) => format!("{s} s"),
         (0, m, s) => format!("{m} min {s:02} s"),
         (h, m, _) => format!("{h} h {m:02} min"),
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    /// The numbers the user is told: a drive sold as 120 GB (120,034,123,776 bytes is the usual one) is enough, and
+    /// the build area holds main's measured peak with room to spare.
+    #[test]
+    fn a_120_gb_drive_is_enough_and_the_build_area_has_a_margin() {
+        assert_eq!(smallest_drive_gb(), 120);
+        assert!(macos_room(120_034_123_776).is_some_and(|m| m >= MACOS_MIN));
+        assert!(macos_room(100 * 1_000_000_000).is_none());
+        let peak = 524 * GIB / 10; // 52.4 GiB
+        assert!(SCRATCH_SIZE * 85 / 100 >= peak, "the build area keeps 15 % above the measured peak");
     }
 }
