@@ -155,7 +155,7 @@ impl Drop for Sim {
 }
 
 fn part(number: u32, start_mib: u64, size_mib: u64, kind: &str, name: &str, fs: &str, label: &str) -> Part {
-    Part { number, start: start_mib * MIB, size: size_mib * MIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: label.into(), reserved: matches!(kind, "EFI system" | "Microsoft reserved" | "Windows recovery"), blank: false }
+    Part { number, start: start_mib * MIB, size: size_mib * MIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: label.into(), reserved: matches!(kind, "EFI system" | "Microsoft reserved" | "Windows recovery"), blank: false, pending: false }
 }
 
 pub fn demo_disks() -> Vec<Disk> {

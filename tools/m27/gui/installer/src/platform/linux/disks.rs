@@ -201,6 +201,10 @@ fn fat32_boot_names(f: &File, off: u64) -> Vec<String> {
     let mut names = vec![];
     for (name, first, dir) in entries(root) {
         names.push(name.clone());
+        if name == "ANATHEMA" && dir {
+            // the loader's folder waits here (as LOADER~1) until the very last step of an installation
+            names.extend(entries(first).iter().filter(|(n, ..)| !n.starts_with('.')).map(|(n, ..)| format!("ANATHEMA/{n}")));
+        }
         if name == "EFI" && dir {
             let efi = entries(first);
             names.extend(efi.iter().filter(|(n, ..)| !n.starts_with('.')).map(|(n, ..)| format!("EFI/{n}")));
@@ -269,14 +273,17 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
             let (fs, label) = probe(&f, first * 512);
             let raw_kind = guid(&e[..16]);
             let kind = gpt_kind(&raw_kind).to_string();
+            let mut pending = false;
             if fs == "FAT32" {
-                boot_names.extend(fat32_boot_names(&f, first * 512));
+                let names = fat32_boot_names(&f, first * 512);
+                pending = names.iter().any(|n| n.starts_with("ANATHEMA/LOADER"));
+                boot_names.extend(names);
             }
             let reserved = crate::gpt::KEEP_TYPES.contains(&raw_kind.as_str());
             let size = (last - first + 1) * 512;
             // only worth reading for a partition big enough to hold an installation, and never a reserved one
             let blank = !reserved && size >= REGION_MIN && fs.is_empty() && zero_ends(&f, first * 512, size);
-            parts.push(Part { number: i as u32 + 1, start: first * 512, size, kind, name: pname, fs, label, reserved, blank });
+            parts.push(Part { number: i as u32 + 1, start: first * 512, size, kind, name: pname, fs, label, reserved, blank, pending });
         }
     } else if head[510] == 0x55 && head[511] == 0xAA && head[446..510].chunks_exact(16).any(|e| e[4] != 0) && probe(&f, 0).0.is_empty() {
         table = "MBR".to_string();
@@ -291,7 +298,7 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
             if fs == "FAT32" {
                 boot_names.extend(fat32_boot_names(&f, first * 512));
             }
-            parts.push(Part { number: i as u32 + 1, start: first * 512, size: count * 512, kind: mbr_kind(t).to_string(), name: String::new(), fs, label, reserved: false, blank: false });
+            parts.push(Part { number: i as u32 + 1, start: first * 512, size: count * 512, kind: mbr_kind(t).to_string(), name: String::new(), fs, label, reserved: false, blank: false, pending: false });
         }
     } else {
         // no table: perhaps one file system on the whole drive
@@ -300,7 +307,7 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
             return (String::new(), vec![], vec![]);
         }
         table = "none".to_string();
-        parts.push(Part { number: 0, start: 0, size, kind: String::new(), name: String::new(), fs, label, reserved: false, blank: false });
+        parts.push(Part { number: 0, start: 0, size, kind: String::new(), name: String::new(), fs, label, reserved: false, blank: false, pending: false });
     }
     (table, parts, boot_names)
 }
@@ -314,7 +321,7 @@ fn systems(parts: &[Part], boot: &[String]) -> Vec<String> {
     // An installation of ours that was started and never finished is one more thing on the drive, and never the only
     // thing it is called when something else is there too: whatever else was found is listed with it.
     let triple = crate::model::unfinished_triple(parts, "GPT");
-    let rest: Vec<&Part> = parts.iter().enumerate().filter(|(i, _)| triple.is_none_or(|t| !t.contains(i))).map(|(_, p)| p).collect();
+    let rest: Vec<&Part> = parts.iter().enumerate().filter(|(i, _)| triple.as_ref().is_none_or(|t| !t.contains(i))).map(|(_, p)| p).collect();
     let names_ours = |p: &Part| [crate::gpt::NAME_ESP, crate::gpt::NAME_MACOS, crate::gpt::NAME_BUILD].contains(&p.name.as_str()) || crate::gpt::OLD_NAMES.contains(&p.name.as_str());
     let mut v = vec![];
     let windows = has("EFI/MICROSOFT") || rest.iter().any(|p| p.kind == "Microsoft reserved" || p.kind == "Windows recovery" || (p.fs == "NTFS" && p.size > 20 * GIB) || p.fs == "BitLocker");
@@ -461,7 +468,7 @@ mod tests {
 
     #[test]
     fn systems_are_named_the_way_people_name_them() {
-        let p = |kind: &str, fs: &str, gib: u64| Part { number: 1, start: 0, size: gib * GIB, kind: kind.into(), name: String::new(), fs: fs.into(), label: String::new(), reserved: false, blank: false };
+        let p = |kind: &str, fs: &str, gib: u64| Part { number: 1, start: 0, size: gib * GIB, kind: kind.into(), name: String::new(), fs: fs.into(), label: String::new(), reserved: false, blank: false, pending: false };
         assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("Microsoft reserved", "", 1), p("Microsoft basic data", "NTFS", 400)], &["EFI".into(), "EFI/MICROSOFT".into(), "EFI/BOOT".into()]), vec!["Windows"]);
         assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("Linux filesystem", "ext4", 200)], &["EFI".into(), "EFI/UBUNTU".into()]), vec!["Ubuntu"]);
         assert_eq!(systems(&[p("Linux filesystem", "Btrfs", 200)], &[]), vec!["Linux"]);

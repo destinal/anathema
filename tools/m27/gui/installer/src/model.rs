@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 /// What the drive screen calls a drive that an installation was started on and never finished.
 /// See `Disk::unfinished_parts`.
-pub fn unfinished_triple(parts: &[Part], table: &str) -> Option<[usize; 3]> {
+pub fn unfinished_triple(parts: &[Part], table: &str) -> Option<Vec<usize>> {
     if table != "GPT" {
         return None;
     }
@@ -17,8 +17,18 @@ pub fn unfinished_triple(parts: &[Part], table: &str) -> Option<[usize; 3]> {
         // a name that is also used by a finished (differently typed) partition is fine, but two unfinished ones are not
         (hits.len() == 1).then(|| hits[0])
     };
-    let t = [find(crate::gpt::NAME_ESP, crate::gpt::OLD_NAMES[0], &["", "FAT32"])?, find(crate::gpt::NAME_MACOS, crate::gpt::OLD_NAMES[1], &["", "APFS"])?, find(crate::gpt::NAME_BUILD, crate::gpt::OLD_NAMES[2], &[""])?];
-    Some(t)
+    if let (Some(e), Some(m), Some(b)) = (find(crate::gpt::NAME_ESP, crate::gpt::OLD_NAMES[0], &["", "FAT32"]), find(crate::gpt::NAME_MACOS, crate::gpt::OLD_NAMES[1], &["", "APFS"]), find(crate::gpt::NAME_BUILD, crate::gpt::OLD_NAMES[2], &[""])) {
+        return Some(vec![e, m, b]);
+    }
+    // the table already final, but the loader's folder still under its waiting name: the cut came in the last second
+    // (exactly one boot partition of ours that is waiting, and one macOS partition of ours)
+    let ours = |p: &Part, name: &str, kind: &str, fs: &[&str]| p.name == name && p.kind == kind && fs.contains(&p.fs.as_str());
+    let esps: Vec<usize> = parts.iter().enumerate().filter(|(_, p)| p.pending && ours(p, crate::gpt::NAME_ESP, "EFI system", &["FAT32"])).map(|(i, _)| i).collect();
+    let macs: Vec<usize> = parts.iter().enumerate().filter(|(_, p)| ours(p, crate::gpt::NAME_MACOS, "APFS", &["", "APFS"])).map(|(i, _)| i).collect();
+    if esps.len() == 1 && macs.len() == 1 && parts.iter().filter(|p| p.pending).count() == 1 {
+        return Some(vec![esps[0], macs[0]]);
+    }
+    None
 }
 
 pub const UNFINISHED: &str = "An unfinished Anathema installation";
@@ -253,6 +263,9 @@ pub struct Part {
     /// no file system, no signature, and the first and last megabyte are zeros: only read for partitions big enough
     /// to hold an installation
     pub blank: bool,
+    /// a boot partition that still holds the loader's folder under its waiting name: the last second of an
+    /// installation never happened (target.rs, `name_loader`)
+    pub pending: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -336,7 +349,7 @@ impl Disk {
         parts.sort_by_key(|p| p.start);
         let mut out = vec![];
         let mut cur = lo_limit;
-        let end_mark = Part { number: 0, start: hi_limit, size: 0, kind: String::new(), name: String::new(), fs: String::new(), label: String::new(), reserved: false, blank: false };
+        let end_mark = Part { number: 0, start: hi_limit, size: 0, kind: String::new(), name: String::new(), fs: String::new(), label: String::new(), reserved: false, blank: false, pending: false };
         for p in parts.iter().copied().chain(std::iter::once(&end_mark)) {
             let lo = cur.div_ceil(MIB) * MIB;
             let hi = p.start.min(hi_limit) / MIB * MIB;
@@ -365,7 +378,7 @@ impl Disk {
     /// The three partitions of an installation of ours that was started and never finished (a build area still in the
     /// table, all three with a not-yet-final type), found among whatever else the drive holds. Exactly one of each name:
     /// two half-made installs, or a name on another type, is "don't know" and gives None.
-    pub fn unfinished_parts(&self) -> Option<[usize; 3]> {
+    pub fn unfinished_parts(&self) -> Option<Vec<usize>> {
         unfinished_triple(&self.parts, &self.table)
     }
 
@@ -388,7 +401,7 @@ impl Disk {
                 ours(&self.parts[0], &unfinished_kind, &["", "FAT32"]) && ours(&self.parts[1], &unfinished_kind, &["", "APFS"]) && ours(&self.parts[2], &unfinished_kind, &[""])
             }
             2 if numbered(2) && self.parts.iter().map(|p| p.name.as_str()).eq([new_names[0], new_names[1]]) => {
-                !self.loader && ours(&self.parts[0], &["EFI system"], &["", "FAT32"]) && ours(&self.parts[1], &["APFS"], &["", "APFS"])
+                (!self.loader || self.parts[0].pending) && ours(&self.parts[0], &["EFI system"], &["", "FAT32"]) && ours(&self.parts[1], &["APFS"], &["", "APFS"])
             }
             _ => false,
         }
@@ -653,6 +666,8 @@ pub struct Install {
     pub failure: Option<Failure>,
     pub disk: Option<Disk>,
     pub user: String,
+    /// the account's full name, kept only to hide it in a shared log
+    pub full_name: String,
     pub peak_ram_mib: u64,
     pub peak_scratch_mib: u64,
     /// what the installer is doing about heat (full speed when nothing)
@@ -667,7 +682,7 @@ pub struct Install {
 
 impl Default for Install {
     fn default() -> Self {
-        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None, place: Place::Whole, log_copy: None }
+        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), full_name: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None, place: Place::Whole, log_copy: None }
     }
 }
 
@@ -870,6 +885,11 @@ fn hide_addresses(text: &str) -> String {
         let p: Vec<&str> = t.split(|c| c == ':' || c == '-').collect();
         p.len() == 6 && p.iter().all(|x| x.len() == 2 && x.chars().all(|c| c.is_ascii_hexdigit()))
     };
+    let is_v6 = |t: &str| {
+        let g: Vec<&str> = t.split(':').collect();
+        let hex = g.iter().all(|x| x.len() <= 4 && x.chars().all(|c| c.is_ascii_hexdigit()));
+        hex && ((t.contains("::") && g.len() >= 3 && g.iter().any(|x| !x.is_empty())) || (g.len() == 8 && g.iter().all(|x| !x.is_empty())))
+    };
     let is_ip = |t: &str| {
         let p: Vec<&str> = t.split('.').collect();
         p.len() == 4 && p.iter().all(|x| !x.is_empty() && x.len() <= 3 && x.chars().all(|c| c.is_ascii_digit()) && x.parse::<u16>().is_ok_and(|n| n <= 255))
@@ -879,6 +899,8 @@ fn hide_addresses(text: &str) -> String {
     let flush = |tok: &mut String, out: &mut String| {
         if is_mac(tok) {
             out.push_str("[hardware address]");
+        } else if is_v6(tok) {
+            out.push_str("[network address]");
         } else if is_ip(tok) {
             out.push_str("[network address]");
         } else {
@@ -931,7 +953,7 @@ mod place_tests {
         Disk { id: "nvme0n1".into(), model: "Test".into(), serial: "S1".into(), size, bus: Bus::Nvme, rotational: false, table: "GPT".into(), parts, systems: vec![], refusal: None, generation: "1".into(), loader: false }
     }
     fn part(number: u32, start_gib: u64, gib: u64, kind: &str, name: &str, fs: &str) -> Part {
-        Part { number, start: start_gib * GIB, size: gib * GIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: String::new(), reserved: kind == "EFI system" || kind == "Microsoft reserved" || kind == "Windows recovery", blank: false }
+        Part { number, start: start_gib * GIB, size: gib * GIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: String::new(), reserved: kind == "EFI system" || kind == "Microsoft reserved" || kind == "Windows recovery", blank: false, pending: false }
     }
 
     #[test]
@@ -1054,7 +1076,7 @@ mod place_tests {
         p.extend(ours3());
         let d = gpt_disk(p, 600 * GIB);
         assert!(d.stopped_beside() && !d.is_unfinished());
-        assert_eq!(d.unfinished_parts(), Some([2, 3, 4]));
+        assert_eq!(d.unfinished_parts(), Some(vec![2, 3, 4]));
         // alone, it is the whole-drive kind and not the beside kind
         let mut alone = ours3();
         for (i, p) in alone.iter_mut().enumerate() {
@@ -1073,7 +1095,7 @@ mod place_tests {
         p.push(part(6, 701, 60, "APFS", "Anathema macOS", "APFS"));
         p.extend(ours3());
         let d = gpt_disk(p, 700 * GIB);
-        assert_eq!(d.unfinished_parts(), Some([4, 5, 6]));
+        assert_eq!(d.unfinished_parts(), Some(vec![4, 5, 6]));
         // a partition of someone else with one of our names is not ours
         let mut p = windows();
         p.extend(ours3());
@@ -1084,6 +1106,26 @@ mod place_tests {
         let mut d = gpt_disk(p, 600 * GIB);
         d.table = "MBR".into();
         assert!(!d.stopped_beside());
+    }
+
+    #[test]
+    fn a_cut_after_the_final_table_beside_another_system_is_unfinished_while_the_loader_waits() {
+        let base = || vec![part(1, 0, 1, "EFI system", "EFI system partition", "FAT32"), part(2, 1, 250, "Microsoft basic data", "", "NTFS"), part(3, 300, 1, "EFI system", "Anathema EFI", "FAT32"), part(4, 301, 60, "APFS", "Anathema macOS", "APFS")];
+        let mut p = base();
+        p[2].pending = true;
+        let d = gpt_disk(p, 600 * GIB);
+        assert_eq!(d.unfinished_parts(), Some(vec![2, 3]));
+        assert!(d.stopped_beside());
+        // the loader has its name: a finished system
+        assert_eq!(gpt_disk(base(), 600 * GIB).unfinished_parts(), None);
+        // a waiting folder on someone else's partition, or on two, is not ours to call unfinished
+        let mut p = base();
+        p[0].pending = true;
+        assert_eq!(gpt_disk(p, 600 * GIB).unfinished_parts(), None);
+        let mut p = base();
+        p[2].pending = true;
+        p[0].pending = true;
+        assert_eq!(gpt_disk(p, 600 * GIB).unfinished_parts(), None);
     }
 
     #[test]
@@ -1106,8 +1148,9 @@ mod place_tests {
         assert_eq!(mask_log("nothing here", &[], &[], &[]), "nothing here");
         // a network that is not on the scan list any more, addresses and the account name
         let log = "wifi: joined \"Old Cafe\" with 3c:22:fb:0a:11:9c, got 192.168.1.42.\ncreated the account maryam (maryam@home), failed to look at 1.2.3 or v10.0\n";
-        let m = mask_log(log, &[], &[], &["maryam".into(), "ry".into()]);
-        assert_eq!(m, "wifi: joined \"[network name]\" with [hardware address], got [network address].\ncreated the account [account name] ([account name]@home), failed to look at 1.2.3 or v10.0\n");
+        let log = format!("{log}link-local fe80::1c2d:3e4f:5a6b:7c8d and 2001:db8::1, at 12:30:45\n");
+        let m = mask_log(&log, &[], &[], &["maryam".into(), "ry".into()]);
+        assert_eq!(m, "wifi: joined \"[network name]\" with [hardware address], got [network address].\ncreated the account [account name] ([account name]@home), failed to look at 1.2.3 or v10.0\nlink-local [network address] and [network address], at 12:30:45\n");
     }
 
     #[test]

@@ -209,7 +209,10 @@ fn zero(dev: &File, off: u64, len: u64) -> Result<(), String> {
 fn write_table(dev: &File, t: &Table) -> Result<(), String> {
     let (front, back) = t.write_bytes();
     // sector 0 is never written: it holds another system's boot code on a drive that has one
+    // the front copy first and flushed before the back one: a cut between them leaves two valid copies that differ
+    // only in our own entries, which `read_table_repairing` mends
     dev.write_all_at(&front[512..], 512).map_err(err("writing the partition table"))?;
+    dev.sync_all().map_err(err("flushing"))?;
     dev.write_all_at(&back, (t.sectors - 33) * SECTOR).map_err(err("writing the backup partition table"))?;
     dev.sync_all().map_err(err("flushing"))?;
     reread(dev);
@@ -222,6 +225,27 @@ fn read_table(dev: &File, sectors: u64) -> Result<Table, String> {
     dev.read_exact_at(&mut front, 0).map_err(err("reading the partition table"))?;
     dev.read_exact_at(&mut back, (sectors - 33) * SECTOR).map_err(err("reading the backup partition table"))?;
     Table::parse(&front, &back, sectors).map_err(|e| format!("the partition table cannot be used: {e}"))
+}
+
+/// `read_table`, and when a cut between the two writes of a change of ours left the copies different (only in our own
+/// entries), the back copy is made to match the front one first. Used where a drive may hold an unfinished install.
+fn read_table_repairing(dev: &File, sectors: u64) -> Result<Table, String> {
+    match read_table(dev, sectors) {
+        Ok(t) => Ok(t),
+        Err(first) => {
+            let mut front = vec![0u8; 34 * 512];
+            let mut back = vec![0u8; 33 * 512];
+            dev.read_exact_at(&mut front, 0).map_err(err("reading the partition table"))?;
+            dev.read_exact_at(&mut back, (sectors - 33) * SECTOR).map_err(err("reading the backup partition table"))?;
+            match Table::parse_repairable(&front, &back, sectors) {
+                Ok(t) => {
+                    write_table(dev, &t)?;
+                    read_table(dev, sectors)
+                }
+                Err(_) => Err(first),
+            }
+        }
+    }
 }
 
 /// True when the first and the last megabyte of the range read as zeros.
@@ -288,7 +312,7 @@ pub fn prepare(disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result
         }
         Place::Beside(region) => {
             note(&format!("adding three partitions in {} of free room; the {} existing ones are not touched", human_size(region.size), cur.parts.len() - region.partition.map_or(0, |_| 1)));
-            let before = read_table(&dev, size / SECTOR)?;
+            let before = read_table_repairing(&dev, size / SECTOR)?;
             let mut t = before.clone();
             let mut replaced = vec![];
             if let Some(n) = region.partition {
@@ -371,6 +395,24 @@ pub fn release_build_area() {
     let _ = dm(DM_DEV_REMOVE, DM_NAME, None);
 }
 
+/// True when the encrypted build area that is open right now lives on a partition of this drive.
+fn build_area_is_on(disk: &str) -> bool {
+    let Ok(dir) = fs::read_dir("/sys/block") else { return false };
+    dir.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("dm-")).any(|e| {
+        let base = e.path();
+        fs::read_to_string(base.join("dm/name")).is_ok_and(|n| n.trim() == DM_NAME)
+            && fs::read_dir(base.join("slaves")).is_ok_and(|d| d.flatten().any(|s| slave_is_on(&s.file_name().to_string_lossy(), disk)))
+    })
+}
+
+/// `nvme0n1p3` and `sda3` are on `nvme0n1` and `sda`, but `sdaa3` is not on `sda`.
+fn slave_is_on(slave: &str, disk: &str) -> bool {
+    slave.strip_prefix(disk).is_some_and(|r| {
+        let r = r.strip_prefix('p').unwrap_or(r);
+        !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())
+    })
+}
+
 /// Menu 9 of the text installer: erase a drive that holds nothing but an unfinished installation of ours. It is looked at
 /// again right before anything is written, and anything that is not exactly that is refused.
 pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
@@ -383,7 +425,10 @@ pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
             return Err("the drive no longer holds an unfinished installation. Nothing was changed".into());
         }
     }
-    release_build_area();
+    // only the build area of THIS drive is let go of: a failed installation on another drive keeps its own
+    if build_area_is_on(&disk.id) {
+        release_build_area();
+    }
     let now = disks::list();
     let cur = now.iter().find(|d| d.id == disk.id).ok_or("the drive is no longer there")?;
     if !cur.same_as(disk) {
@@ -406,10 +451,10 @@ pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
     if !exact {
         // stopped beside other things: only our own three entries go, the rest of the table is written back as it was
         let triple = triple.unwrap();
-        let before = read_table(&dev, size / SECTOR)?;
+        let before = read_table_repairing(&dev, size / SECTOR)?;
         let mut t = before.clone();
         let mut gone = vec![];
-        for i in triple {
+        for &i in &triple {
             let p = &cur.parts[i];
             let e = before.used().into_iter().find(|e| e.number == p.number).ok_or("one of our partitions is not in the table any more")?;
             if e.first * SECTOR != p.start || (e.last + 1 - e.first) * SECTOR != p.size || !(e.name == p.name) {
@@ -417,7 +462,7 @@ pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
             }
             gone.push((e.number, p.start, p.size));
         }
-        note(&format!("removing the unfinished installation on {} (3 partitions); the other {} are not touched", disk.model, cur.parts.len() - 3));
+        note(&format!("removing the unfinished installation on {} ({} partitions); the other {} are not touched", disk.model, triple.len(), cur.parts.len() - triple.len()));
         for (_, start, len) in &gone {
             zero(&dev, *start, (*len).min(4 * MIB))?;
             if *len > 8 * MIB {
@@ -434,7 +479,7 @@ pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
         }
         write_table(&dev, &t)?;
         let after = read_table(&dev, size / SECTOR)?;
-        if !gpt::others_unchanged(&before, &after, &numbers, &[]) || after.used().len() + 3 != before.used().len() {
+        if !gpt::others_unchanged(&before, &after, &numbers, &[]) || after.used().len() + numbers.len() != before.used().len() {
             return Err("another partition changed while ours were removed. Stopping".into());
         }
         reread(&dev);
@@ -710,7 +755,7 @@ pub fn finish(target: &Target, ok: bool, note: Note) -> Result<(), String> {
         return Err("the drive changed while it was being installed to".into());
     }
     let sectors = size / SECTOR;
-    let mut table = read_table(&dev, sectors)?;
+    let mut table = read_table_repairing(&dev, sectors)?;
     let ours = |t: &Table, i: usize| t.used().into_iter().find(|e| e.unique == target.unique[i]);
     let Some(build) = ours(&table, 2) else {
         return Err("the build area's partition is not in the table any more".into());
@@ -797,6 +842,12 @@ fn boot_next(target: &Target, esp: &gpt::Entry, note: Note) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partition_belongs_to_exactly_one_drive() {
+        assert!(slave_is_on("sda3", "sda") && slave_is_on("nvme0n1p3", "nvme0n1") && slave_is_on("vdb12", "vdb"));
+        assert!(!slave_is_on("sdaa3", "sda") && !slave_is_on("sda", "sda") && !slave_is_on("nvme0n1p3", "nvme0n2") && !slave_is_on("sdb1", "sda"));
+    }
 
     #[test]
     fn crc32_is_the_standard_one() {

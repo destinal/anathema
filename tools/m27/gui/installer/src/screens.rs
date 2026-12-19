@@ -726,7 +726,14 @@ impl App {
         if let (Some(i), Some(d)) = (self.beside, self.chosen_disk()) {
             let n = d.regions().len();
             if i >= n {
-                self.beside = (n > 0).then_some(0);
+                if n > 0 {
+                    self.beside = Some(0);
+                } else {
+                    // no place that keeps anything is left: no drive is chosen, so erasing is never what a changed
+                    // list quietly turns the choice into
+                    self.beside = None;
+                    self.disk_choice = None;
+                }
             }
         }
         let mut new_beside = self.beside;

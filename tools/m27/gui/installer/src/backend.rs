@@ -246,7 +246,10 @@ fn run(sh: &Arc<Shared>, cmd: Cmd) {
         Cmd::InstallRetry => guarded(&sh.busy_install, || install(sh, None)),
         Cmd::InstallAccount(a) => {
             sh.secret(&a.password);
-            sh.set(|s| s.install.user = a.user.clone());
+            sh.set(|s| {
+                s.install.user = a.user.clone();
+                s.install.full_name = a.full_name.clone();
+            });
             *sh.account.lock().unwrap() = Some(a);
             sh.account_cv.notify_all();
         }
@@ -1048,7 +1051,11 @@ fn save_log(sh: &Arc<Shared>, reason: &str) {
         let raw: String = s.log.lines.iter().map(|l| format!("{:9.1} {:9} {:5} {}\n", l.t, format!("{:?}", l.source), l.level, l.text)).collect();
         let serials: Vec<String> = s.disks.iter().map(|d| d.serial.clone()).chain(s.install.disk.iter().map(|d| d.serial.clone())).collect();
         let ssids: Vec<String> = s.net.wifi.nets.iter().map(|n| n.ssid.clone()).chain(s.net.wifi.connected.clone()).chain(s.net.wifi.joining.clone()).collect();
-        mask_log(&raw, &serials, &ssids, &[s.install.user.clone()])
+        mask_log(&raw, &serials, &ssids, &{
+            let mut v = vec![s.install.user.clone(), s.install.full_name.clone()];
+            v.extend(s.install.full_name.split_whitespace().map(|w| w.to_string()));
+            v
+        })
     };
     let r = sh.platform.save_log(reason, &text);
     match &r {

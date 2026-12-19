@@ -180,6 +180,15 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
+/// Every entry slot that differs between two copies of the entry array is empty or ours (by name) in both.
+fn only_ours_differ(a: &[u8], b: &[u8]) -> bool {
+    let ours = |e: &[u8]| e[..16].iter().all(|&x| x == 0) || {
+        let n = read_entry(0, e).name;
+        [NAME_ESP, NAME_MACOS, NAME_BUILD].contains(&n.as_str()) || OLD_NAMES.contains(&n.as_str())
+    };
+    a.chunks_exact(ENTRY).zip(b.chunks_exact(ENTRY)).all(|(x, y)| x == y || (ours(x) && ours(y)))
+}
+
 fn check_header(h: &[u8], entries: &[u8], this: u64, sectors: u64) -> Result<(), String> {
     if &h[..8] != b"EFI PART" || u32_at(h, 12) != 92 {
         return Err("no GPT header".into());
@@ -206,6 +215,17 @@ impl Table {
     /// From the first 34 sectors and the last 33 of a disk of `sectors`. Both copies must be valid and agree; a table
     /// that is damaged, of another shape or inconsistent is refused, never repaired.
     pub fn parse(front: &[u8], back: &[u8], sectors: u64) -> Result<Table, String> {
+        Self::parse_inner(front, back, sectors, false)
+    }
+
+    /// Like `parse`, but two valid copies of the table that differ only in entries of ours (the PC lost power between
+    /// the two writes of a change of ours) are accepted; the table is the primary copy. Writing it back mends the
+    /// backup copy. Copies that differ anywhere else are refused as ever.
+    pub fn parse_repairable(front: &[u8], back: &[u8], sectors: u64) -> Result<Table, String> {
+        Self::parse_inner(front, back, sectors, true)
+    }
+
+    fn parse_inner(front: &[u8], back: &[u8], sectors: u64, repairable: bool) -> Result<Table, String> {
         if front.len() < 34 * 512 || back.len() < 33 * 512 || sectors < 100 {
             return Err("too little data".into());
         }
@@ -220,7 +240,8 @@ impl Table {
         check_header(&front[512..1024], pe, 1, sectors)?;
         check_header(&back[ENTRY_BYTES..ENTRY_BYTES + 512], be, sectors - 1, sectors)?;
         let (p, b) = (&front[512..1024], &back[ENTRY_BYTES..ENTRY_BYTES + 512]);
-        if pe != be || p[56..72] != b[56..72] || p[40..56] != b[40..56] || u64_at(p, 72) != 2 || u64_at(b, 72) != sectors - 1 - ENTRY_SECTORS {
+        let entries_agree = pe == be || (repairable && only_ours_differ(pe, be));
+        if !entries_agree || p[56..72] != b[56..72] || p[40..56] != b[40..56] || u64_at(p, 72) != 2 || u64_at(b, 72) != sectors - 1 - ENTRY_SECTORS {
             return Err("the two copies of the GPT differ".into());
         }
         let t = Table { sectors, disk_guid: p[56..72].try_into().unwrap(), first_usable: u64_at(p, 40), last_usable: u64_at(p, 48), entries: pe.to_vec(), mbr: front[..512].to_vec() };
@@ -381,6 +402,30 @@ mod tests {
         let after = Table::parse(&f2, &b2, SECT).unwrap();
         assert_eq!((after.first_usable, after.last_usable), (2048, SECT - 34), "the usable range is not rewritten");
         assert!(others_unchanged(&before, &after, &[], &nums), "no false alarm after the write");
+    }
+
+    #[test]
+    fn a_cut_between_the_two_table_writes_can_be_mended_when_only_our_entries_differ() {
+        // the new table is on the front, the old one still on the back
+        let old = windows();
+        let mut new = old.clone();
+        let nums: Vec<u32> = ours(810_000).iter().map(|x| new.add(x).unwrap()).collect();
+        let (front, _) = new.write_bytes();
+        let (_, back) = old.write_bytes();
+        assert!(Table::parse(&front, &back, SECT).is_err(), "the strict reader still refuses it");
+        let t = Table::parse_repairable(&front, &back, SECT).unwrap();
+        assert_eq!(t.used().len(), 6, "the front copy is the table");
+        assert!(others_unchanged(&old, &t, &[], &nums));
+        // the other way round (a cut while removing ours): the front is the old copy with our entries removed
+        let (front, _) = old.write_bytes();
+        let (_, back) = new.write_bytes();
+        assert_eq!(Table::parse_repairable(&front, &back, SECT).unwrap().used().len(), 3);
+        // copies that differ in someone else's entry are never mended
+        let mut other = old.clone();
+        other.remove(3);
+        let (_, back) = other.write_bytes();
+        let (front, _) = old.write_bytes();
+        assert!(Table::parse_repairable(&front, &back, SECT).is_err());
     }
 
     #[test]
