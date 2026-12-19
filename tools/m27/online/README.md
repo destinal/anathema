@@ -152,3 +152,18 @@ by hand.
 The install log is copied to `logs/` on the stick's FAT partition, named with the date and time and why
 (`anathema-YYYYMMDD-HHMMSS-done.log`, `-stopped.log` after a failure, `-poweroff.log` at menu 0), and synced. Attach it
 when you report a problem. It holds no password. If the stick cannot be written the installer says so and carries on.
+
+## Before anything is erased (menus 4, 6, 8)
+
+Each install first runs the hardware check (menu 1) and looks at the processor line, which comes from the same table the
+graphical installer and the report use (`crates/anathema-core/data/compat.json`). If the processor is supported or partial the
+install goes on. If it is unknown or unsupported (a processor macOS 27 has not been seen to start on) the installer shows a
+plain warning and asks for `TRY ANYWAY <disk>` before it goes any further. Anything else cancels. Either way the verdict and
+your choice go into the install log, so reports tell us which processors were tried.
+
+## Power cuts
+
+The boot loader goes onto the drive as `EFI/BOOT/BOOTX64.LDR`, a name no firmware starts. The partition table is made final and
+synced, and only then is the loader renamed to `BOOTX64.EFI`, as the very last step, and read back. So a drive that lost power
+at any earlier moment is never bootable, and menu 9 recognises it (three of our partitions with the build one still there, or
+our two final partitions without the loader) and erases it.

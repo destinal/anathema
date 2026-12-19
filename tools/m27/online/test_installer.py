@@ -425,7 +425,7 @@ class UnfinishedTests(unittest.TestCase):
     def candidates(self, d, table=HALFWAY, sig=None, live=None):
         sig = sig or {}
         return i.unfinished_candidates([d], live, table=lambda path: table,
-                                       signatures=lambda dev: sig.get(dev, set()))
+                                       signatures=lambda dev: sig.get(dev, set()), loader=lambda dev: True)
 
     def test_candidates(self):
         self.assertEqual(self.candidates(GPT_DISK), [GPT_DISK])
@@ -456,6 +456,7 @@ class UnfinishedTests(unittest.TestCase):
         with patch.object(i, "disks", return_value=[GPT_DISK]), patch.object(i, "live_disk_or_none", return_value=None), \
              patch.object(i, "generation", return_value="5"), patch.object(i, "gpt", return_value=table), \
              patch.object(i, "partition_signatures", return_value=set()), patch.object(i, "release_build_area"), \
+             patch.object(i, "loader_present", return_value=True), \
              patch.object(i, "note"), patch.object(i, "run", side_effect=lambda *a, **k: calls.append(list(a))), \
              patch.object(i.sp, "run", side_effect=lambda a, **k: calls.append(list(a))), \
              patch("builtins.input", side_effect=answers):
@@ -487,6 +488,7 @@ class UnfinishedTests(unittest.TestCase):
         with patch.object(i, "disks", return_value=[GPT_DISK]), patch.object(i, "live_disk_or_none", return_value=None), \
              patch.object(i, "generation", return_value="5"), patch.object(i, "gpt", side_effect=lambda p: next(seen)), \
              patch.object(i, "partition_signatures", return_value=set()), patch.object(i, "release_build_area"), \
+             patch.object(i, "loader_present", return_value=True), \
              patch.object(i, "note"), patch.object(i, "run", side_effect=lambda *a, **k: calls.append(a)), \
              patch.object(i.sp, "run", side_effect=lambda a, **k: calls.append(a)), \
              patch("builtins.input", side_effect=["nvme0n1", "ERASE UNFINISHED nvme0n1 123456"]):
@@ -591,6 +593,128 @@ class FinishingTests(unittest.TestCase):
         with patch.object(i, "disks", return_value=[]):
             with self.assertRaisesRegex(RuntimeError, f"at least {i.MIN_DISK_GIB} GiB"):
                 i.select_disk()
+
+
+FINAL = {"first": 34, "last": 10**9, "parts": [part(1, "Anathema EFI", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"),
+                                               part(2, "Anathema macOS", "7C3457EF-0000-11AA-AA11-00306543ECAC")]}
+
+
+class LoaderLastTests(unittest.TestCase):
+    def test_a_final_table_without_the_loader_is_an_unfinished_install(self):
+        self.assertTrue(i.is_unfinished(FINAL, {1: {"vfat"}, 2: {"apfs"}}, loader_present=False))
+        # with the loader in place the install is complete and never offered for erasing
+        self.assertFalse(i.is_unfinished(FINAL, {1: {"vfat"}, 2: {"apfs"}}, loader_present=True))
+        # and the same table with someone else's filesystem is not ours
+        self.assertFalse(i.is_unfinished(FINAL, {1: {"vfat"}, 2: {"ntfs"}}, loader_present=False))
+        self.assertFalse(i.is_unfinished(dict(FINAL, parts=FINAL["parts"][:1]), {}, loader_present=False))
+        retyped = dict(FINAL, parts=[dict(FINAL["parts"][0], type=LUKS)] + FINAL["parts"][1:])
+        self.assertFalse(i.is_unfinished(retyped, {}, loader_present=False))
+
+    def test_candidates_use_the_loader_state(self):
+        sig = lambda dev: set()
+        for present, want in [(False, [GPT_DISK]), (True, [])]:
+            with self.subTest(loader=present):
+                self.assertEqual(i.unfinished_candidates([GPT_DISK], None, table=lambda p: FINAL, signatures=sig,
+                                                         loader=lambda dev: present), want)
+
+    def test_populate_hides_the_loader_and_install_loader_names_it_last(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "volume-uuid").write_text("11111111-2222-3333-4444-555555555555\n")
+            for f, data in [("EFI/BOOT/BOOTX64.EFI", b"loader"), ("anathema/xkernel", b"k"), ("anathema/xkc.bin", b"c")]:
+                (out / "esp" / f).parent.mkdir(parents=True, exist_ok=True)
+                (out / "esp" / f).write_bytes(data)
+            (out / "esp/anathema/xargs.txt").write_text("boot-uuid=11111111-2222-3333-4444-555555555555\n")
+            calls = []
+            with patch.object(i, "run", side_effect=lambda *a, **k: calls.append([str(x) for x in a])), \
+                 patch.object(i, "confirm_drive"), patch.object(i, "note"), \
+                 patch.object(i, "copy_verified", side_effect=lambda *a, **k: calls.append(["copy_verified"])):
+                digest = i.populate("/dev/x1", out, EMPTY, "1")
+            self.assertEqual(digest, __import__("hashlib").sha256(b"loader").hexdigest())
+            mren = [c for c in calls if c[0] == "mren"]
+            self.assertEqual(len(mren), 1)
+            self.assertEqual(mren[0][-2:], ["::EFI/BOOT/BOOTX64.EFI", "::EFI/BOOT/BOOTX64.LDR"])
+            # the loader is renamed inside the image before the image is copied onto the partition
+            self.assertLess(calls.index(mren[0]), calls.index(["copy_verified"]))
+
+    def test_install_loader_renames_syncs_and_verifies(self):
+        calls = []
+        def fake_run(*a, **k):
+            calls.append([str(x) for x in a])
+        good = __import__("hashlib").sha256(b"loader").hexdigest()
+        with patch.object(i, "run", side_effect=fake_run), patch.object(i, "confirm_drive"), patch.object(i, "note"), \
+             patch.object(i.sp, "run", return_value=type("R", (), {"stdout": b"loader"})()):
+            i.install_loader("/dev/x1", good, EMPTY, "1")
+            self.assertEqual(calls[0][:1], ["mren"])
+            self.assertEqual(calls[0][-2:], ["::EFI/BOOT/BOOTX64.LDR", "::EFI/BOOT/BOOTX64.EFI"])
+            self.assertEqual(calls[1], ["sync"])
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                i.install_loader("/dev/x1", "0" * 64, EMPTY, "1")
+
+    def test_install_order_finalizes_the_table_before_naming_the_loader(self):
+        src = (Path(__file__).parent / "installer.py").read_text()
+        body = src[src.index("def install("):src.index("def dev_mode")]
+        final = body.index('"-t", first + ":ef00"')
+        sync = body.index('run("sync")', final)
+        loader = body.index("install_loader(efi, loader, disk, seq)")
+        entry = body.index("boot_entry(")
+        self.assertLess(final, sync)
+        self.assertLess(sync, loader)
+        self.assertLess(loader, entry)
+        self.assertNotIn("BOOTX64.EFI", body)  # the install flow never names the loader itself
+
+
+class ProcessorTests(unittest.TestCase):
+    def gate(self, events, answers=()):
+        def fake_engine(*args, events=None, **k):
+            if events is not None:
+                events.extend(events_in)
+        events_in = events
+        said, notes = [], []
+        with patch.object(i, "engine", side_effect=fake_engine), patch.object(i, "note", side_effect=notes.append), \
+             patch("builtins.input", side_effect=list(answers)), \
+             patch("builtins.print", side_effect=lambda *a, **k: said.append(" ".join(map(str, a)))):
+            try:
+                i.processor_gate("nvme0n1")
+                return said, notes, None
+            except RuntimeError as err:
+                return said, notes, str(err)
+
+    def cpu(self, status, detail="not tried yet"):
+        return [{"event": "check", "item": "cpu", "name": "Intel Core Ultra 7", "status": status, "detail": detail}]
+
+    def test_known_processors_go_straight_through(self):
+        for status in ("supported", "partial"):
+            said, notes, err = self.gate(self.cpu(status))
+            self.assertIsNone(err)
+            self.assertEqual(len([n for n in notes if "processor" in n]), 1)
+            self.assertFalse(any("WARNING" in line for line in said))
+
+    def test_unknown_processor_needs_the_typed_phrase(self):
+        for status in ("unknown", "unsupported"):
+            said, notes, err = self.gate(self.cpu(status), ["TRY ANYWAY nvme0n1"])
+            self.assertIsNone(err)
+            self.assertTrue(any("WARNING" in line and "Intel Core Ultra 7" in line for line in said))
+            self.assertTrue(any("chose to try anyway" in n for n in notes))
+
+    def test_anything_else_cancels_and_is_logged(self):
+        for answer in ["", "try anyway nvme0n1", "TRY ANYWAY sda", "TRY ANYWAY"]:
+            with self.subTest(answer=answer):
+                said, notes, err = self.gate(self.cpu("unknown"), [answer])
+                self.assertEqual(err, "Cancelled")
+                self.assertTrue(any("cancelled" in n for n in notes))
+
+    def test_no_processor_line_is_treated_as_unknown(self):
+        said, notes, err = self.gate([], [""])
+        self.assertEqual(err, "Cancelled")
+        self.assertTrue(any("WARNING" in line for line in said))
+
+    def test_install_runs_the_gate_right_after_the_drive_is_picked(self):
+        src = (Path(__file__).parent / "installer.py").read_text()
+        body = src[src.index("def install("):src.index("def dev_mode")]
+        self.assertLess(body.index("seq = generation(disk)"), body.index("processor_gate(disk[\"name\"])"))
+        self.assertLess(body.index("processor_gate(disk[\"name\"])"), body.index("wait_online()"))
+        self.assertLess(body.index("processor_gate(disk[\"name\"])"), body.index("Type {phrase} to begin"))
 
 
 if __name__ == "__main__":
