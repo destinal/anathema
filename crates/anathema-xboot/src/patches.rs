@@ -735,7 +735,31 @@ pub fn prepare_loadkexts_blob(blob: &[u8], cp_store_va: u64, sbx_va: u64) -> Opt
     Some(buf)
 }
 
-/// Writes the AMD CPUID Haswell spoof cave and patches the check site to jump through it.
+/// Intel family 6 models that cpuid_set_cpufamily's jump table (26B131, at 0xffffff80003e58bf) maps to
+/// a cpu family. Any other model, or any other family, panics with "Unsupported CPU" (cpuid.c:1183).
+pub const KERNEL_INTEL_MODELS: &[u8] = &[
+    0x17, 0x1a, 0x1e, 0x1f, 0x2e, 0x25, 0x2c, 0x2f, 0x2a, 0x2d, 0x3a, 0x3e, 0x3c, 0x3f, 0x45, 0x46,
+    0x3d, 0x47, 0x4e, 0x55, 0x5e, 0x7d, 0x7e, 0x9f, 0x8e, 0x9e, 0xa5,
+];
+
+/// Display family and model from cpuid leaf 1 eax, extended fields folded in as the kernel does.
+pub fn cpuid_family_model(leaf1_eax: u32) -> (u32, u32) {
+    let base_family = (leaf1_eax >> 8) & 0xf;
+    let mut model = (leaf1_eax >> 4) & 0xf;
+    let family = if base_family == 0xf { base_family + ((leaf1_eax >> 20) & 0xff) } else { base_family };
+    if base_family == 0x6 || base_family == 0xf {
+        model |= ((leaf1_eax >> 16) & 0xf) << 4;
+    }
+    (family, model)
+}
+
+/// True when the kernel would refuse this Intel cpu, so the loader has to spoof it to Haswell.
+pub fn intel_needs_cpuid_spoof(leaf1_eax: u32) -> bool {
+    let (family, model) = cpuid_family_model(leaf1_eax);
+    family != 6 || !KERNEL_INTEL_MODELS.contains(&(model as u8))
+}
+
+/// Writes the CPUID Haswell spoof cave and patches the check site to jump through it.
 pub fn build_amd_cpuid_spoof_cave(
     site: &mut [u8],
     cave: &mut [u8],

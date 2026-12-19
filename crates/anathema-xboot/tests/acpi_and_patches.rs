@@ -3,7 +3,7 @@ use anathema_xboot::acpi::{
 };
 use anathema_xboot::macho::KBASE;
 use anathema_xboot::patches::{
-    apply_patch_in_buf, build_amd_cpuid_spoof_cave, commpage_enter_blob_fits, loadkexts_blob_fits,
+    apply_patch_in_buf, build_amd_cpuid_spoof_cave, cpuid_family_model, intel_needs_cpuid_spoof, commpage_enter_blob_fits, loadkexts_blob_fits,
     patch_jmp_rel32, patch_pci_10bit_tags, patch_tsc_ratio_site, patch_xhci_intx, prepare_commpage_enter_blob,
     prepare_loadkexts_blob, relocate_marker_cave, relocate_marker_cave_in_place, relocate_placeholder, Patch,
     PatchOutcome, AMD_PATCHES, AMFI_STANDIN_PATCHES, COMMPAGE_ENTER_PLACEHOLDER, CSR_INTERNAL_PATCHES,
@@ -372,6 +372,14 @@ fn relocates_stub_blobs_amd_cpuid_cave_and_markers() {
         i32::from_le_bytes(cave[22..26].try_into().unwrap()),
         (0x3e_7dbei64 - (0xc4_dc00i64 + 26)) as i32
     );
+
+    // which intel cpus the kernel refuses (leaf 1 eax values)
+    assert_eq!(cpuid_family_model(0x000b_0671), (6, 0xb7));
+    assert!(intel_needs_cpuid_spoof(0x000b_0671)); // i9-14900KF, raptor lake
+    assert!(intel_needs_cpuid_spoof(0x0009_0672)); // alder lake
+    assert!(!intel_needs_cpuid_spoof(0x0003_06c3)); // haswell
+    assert!(!intel_needs_cpuid_spoof(0x0005_06e3)); // i7-6700, skylake
+    assert!(!intel_needs_cpuid_spoof(0x000a_0655)); // comet lake
 
     // Early marker cave relocations
     assert!(relocate_marker_cave(&[0u8; 161], 0xe000_0000, 1024, LOG_PA).is_none());

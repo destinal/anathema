@@ -44,7 +44,7 @@ mod uefi_app {
     };
     use core::fmt::Write;
     use anathema_xboot::patches::{
-        apply_dyn_patch_in_buf, apply_patch_in_buf, amd_topology, amd_topology_patches, AmdTopology, build_amd_cpuid_spoof_cave, patch_jmp_rel32, patch_pci_10bit_tags, patch_xhci_intx,
+        apply_dyn_patch_in_buf, apply_patch_in_buf, cpuid_family_model, intel_needs_cpuid_spoof, amd_topology, amd_topology_patches, AmdTopology, build_amd_cpuid_spoof_cave, patch_jmp_rel32, patch_pci_10bit_tags, patch_xhci_intx,
         commpage_enter_blob_fits, loadkexts_blob_fits, patch_tsc_ratio_site,
         relocate_marker_cave_in_place, relocate_placeholder, COMMPAGE_ENTER_PLACEHOLDER,
         LOADKEXTS_PLACEHOLDER, MARKER_CAVE_MAX, Patch, PatchOutcome, AMD_BACK_PA, AMD_CAVE_PA, AMD_PATCHES,
@@ -1065,9 +1065,9 @@ mod uefi_app {
             CPUID_MODEL_PA,
             CPUID_STEPPING_PA,
         ) {
-            com1("anathema-xboot: amd cpuid spoofed to haswell\n");
+            com1("anathema-xboot: cpuid spoofed to haswell\n");
         } else {
-            com1("anathema-xboot: amd cpuid site bytes differ, not patched\n");
+            com1("anathema-xboot: cpuid spoof site bytes differ, not patched\n");
         }
     }
 
@@ -1720,9 +1720,15 @@ mod uefi_app {
             let r = core::arch::x86_64::__cpuid(0);
             r.ebx == 0x6874_7541 && r.edx == 0x6974_6e65 && r.ecx == 0x444d_4163
         };
+        let leaf1_eax = core::arch::x86_64::__cpuid(1).eax;
+        // an intel cpu the kernel's cpuid_set_cpufamily does not map (alder lake and newer). The install writes
+        // \anathema\xpatch-amd on every stick, but the amd set on an intel cpu breaks the kernel's cache topology
+        // (LLCDepth -1, cpu_topology_start faults), so here only the haswell spoof is used and those files are ignored.
+        let intel_unknown = !is_amd && intel_needs_cpuid_spoof(leaf1_eax);
         let want_amd_patch = is_amd
-            || fs.read(cstr16!("\\anathema\\xpatch-amd")).is_ok()
-            || fs.read(cstr16!("\\anathema\\xpatch-spoof")).is_ok();
+            || (!intel_unknown
+                && (fs.read(cstr16!("\\anathema\\xpatch-amd")).is_ok()
+                    || fs.read(cstr16!("\\anathema\\xpatch-spoof")).is_ok()));
         // core, thread and cache counts for the kernel; \\anathema\\xamdflat reports every thread as its own package
         let topo = if !is_amd {
             None
@@ -1738,6 +1744,15 @@ mod uefi_app {
             println!(
                 "amd cpu detected: {} cores, {} threads, {} threads per last level cache",
                 t.cores, t.threads, t.llc_threads
+            );
+        }
+        let want_intel_spoof = intel_unknown;
+        {
+            let (family, model) = cpuid_family_model(leaf1_eax);
+            println!(
+                "cpu: family {:#x} model {:#x} (leaf1 eax {:#x}), amd={}, amd patches={}{}",
+                family, model, leaf1_eax, is_amd, want_amd_patch,
+                if want_intel_spoof { ", unknown to the kernel: spoofing haswell" } else { "" }
             );
         }
         // tsc speed in units of the 100 MHz bus, measured against the firmware timer: the kernel's tsc_init
@@ -2641,7 +2656,7 @@ mod uefi_app {
                 install_kc(&kext_blob);
             }
             paint_band(40, 0x00ff_ff00); // yellow: kext block installed
-            if want_amd_patch && is_amd {
+            if (want_amd_patch && is_amd) || want_intel_spoof {
                 install_amd_cpuid_spoof();
             }
             if tsc_ratio != 0 {
