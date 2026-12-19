@@ -34,10 +34,18 @@ ROOT_MAX = 512 * GIB
 # "peak scratch" so this can be checked against real runs.
 SCRATCH = 60 * GIB
 MIN_DISK = ESP + ROOT_MIN + SCRATCH + 2 * GIB
+# The names our partitions carry from the moment they are made. The unfinished-install eraser only recognises these.
+PART_NAMES = ("Anathema EFI", "Anathema macOS", "Anathema build")
+
+
+def gib_up(n):
+    """Whole GiB, rounded up: the one number the messages and the README quote for a byte limit."""
+    return -(-n // GIB)
 WORK = Path("/run/anathema")
 MAPPER = "/dev/mapper/ana-build"
 CLANG = "/usr/bin/clang-19"
 LOG = Path("/run/anathema-install.log")
+MEDIUM = Path("/run/live/medium")
 
 
 def require(ok, message):
@@ -219,7 +227,7 @@ def select_disk(usb=False):
     candidates = [d for d in disks() if eligible(d, usb, live)]
     for d in candidates:
         print(f"  {d['name']}   {d['model']}   {d['size'] // GIB} GiB   serial ending {d['serial'][-6:]}")
-    need = f"of at least {MIN_DISK // GIB + 1} GiB with 512-byte sectors"
+    need = f"of at least {gib_up(MIN_DISK)} GiB with 512-byte sectors"
     require(candidates, f"No empty USB drive {need}, other than the installer." if usb
             else f"No empty, non-removable SATA/NVMe drive {need}.")
     choice = input("Destination name (Enter cancels) > ").strip()
@@ -283,8 +291,9 @@ def prepare(d, seq, root, usb=False):
     path = blank(d)
     confirm_drive(d, seq)
     # Reserve the final partitions before building. Keep them unbootable until verification.
-    run("sgdisk", "-o", "-n", "1:2048:+200M", "-t", "1:8300",
-        "-n", f"2:0:+{root // GIB}G", "-t", "2:8300", "-n", "3:0:0", "-t", "3:8309", path)
+    run("sgdisk", "-o", "-n", "1:2048:+200M", "-t", "1:8300", "-c", f"1:{PART_NAMES[0]}",
+        "-n", f"2:0:+{root // GIB}G", "-t", "2:8300", "-c", f"2:{PART_NAMES[1]}",
+        "-n", "3:0:0", "-t", "3:8309", "-c", f"3:{PART_NAMES[2]}", path)
     run("udevadm", "settle")
     parts = [partition(path, i) for i in (1, 2, 3)]
     for dev, expected in zip(parts, (ESP, root, None)):
@@ -351,6 +360,8 @@ SECTOR = 512
 ALIGN = 2048  # 1 MiB in sectors
 # the boot partition, the smallest macOS and the build area have to fit in the space, with a little to spare
 MIN_REGION = ESP + ROOT_MIN + SCRATCH + GIB
+MIN_DISK_GIB = gib_up(MIN_DISK)      # menus 4 and 6: the smallest blank drive
+MIN_REGION_GIB = gib_up(MIN_REGION)  # menu 8: the smallest stretch of free space
 # never reused even when empty: boot, Windows reserved and recovery partitions
 KEEP_TYPES = {"C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "E3C9E316-0B5C-4DB8-817D-F92DF00215AE",
               "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC", "21686148-6449-6E6F-744E-656564454649"}
@@ -462,7 +473,7 @@ def prepare_beside(d, seq, region, root):
     esp, mac, scratch = plan_layout(region, root)
     nums = new_numbers(before, region["partition"])
     cmd = ["sgdisk"] + (["-d", str(region["partition"])] if region["partition"] else [])
-    for n, (a, b), name in zip(nums, (esp, mac, scratch), ("Anathema EFI", "Anathema macOS", "Anathema build")):
+    for n, (a, b), name in zip(nums, (esp, mac, scratch), PART_NAMES):
         cmd += ["-n", f"{n}:{a}:{b}", "-t", f"{n}:8300", "-c", f"{n}:{name}"]
     run(*cmd, path)
     run("udevadm", "settle")
@@ -481,7 +492,7 @@ def prepare_beside(d, seq, region, root):
 
 def select_beside():
     found = beside_candidates(disks(), live_disk_or_none(), partition_is_blank)
-    require(found, f"No internal GPT disk has at least {MIN_REGION // GIB + 1} GiB of free space or an empty partition.")
+    require(found, f"No internal GPT disk has at least {MIN_REGION_GIB} GiB of free space or an empty partition.")
     options = []
     for d, t, regions in found:
         for r in regions:
@@ -637,6 +648,126 @@ def install(usb=False, tail=False, beside=False):
     if not (usb or tail):
         boot_entry("/dev/" + disk["name"], nums[0])
     note(f"done. peak RAM in use {PEAK['used_mib']} MiB, peak scratch {PEAK['scratch_gib']:.1f} GiB of {SCRATCH // GIB}. Shut down, remove the USB and select the new UEFI disk.")
+    save_log("done")
+
+
+def dev_mode():
+    """Developer-only menus (the experimental installer-USB mode) show only with anathema.dev on the kernel command line
+    or ANATHEMA_DEV=1."""
+    try:
+        cmdline = Path("/proc/cmdline").read_text().split()
+    except OSError:
+        cmdline = []
+    return "anathema.dev" in cmdline or os.environ.get("ANATHEMA_DEV") == "1"
+
+
+def save_log(reason, medium=None):
+    """Copy the install log to logs/ on the stick's FAT partition with a timestamp, then sync. Best effort: it never
+    raises, and says so when the stick cannot be written (a read-only medium, or a stick that is gone)."""
+    medium = medium or MEDIUM
+    try:
+        if not LOG.is_file() or not medium.is_mount():
+            return None
+        remounted = sp.run(["mount", "-o", "remount,rw", str(medium)], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode == 0
+        try:
+            logs = medium / "logs"
+            logs.mkdir(exist_ok=True)
+            name = f"anathema-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{reason}.log"
+            shutil.copyfile(LOG, logs / name)
+            sp.run(["sync"], check=False)
+            return logs / name
+        finally:
+            if remounted:
+                sp.run(["mount", "-o", "remount,ro", str(medium)], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    except OSError as err:
+        print(f"The log could not be saved to the stick ({err}).")
+        return None
+
+
+# --- an install that stopped halfway ---------------------------------------------------------------------------------
+# prepare() names the three partitions it makes and deletes the build one only when the install is complete, so a drive
+# whose whole table is exactly those partitions, build one still there, is an unfinished Anathema install. Only that,
+# with no other filesystems on it, is offered for erasing.
+UNFINISHED_TYPES = ("0FC63DAF-8483-4772-8E79-3D69D8477DE4", "CA7D7CCB-63ED-4C53-861C-1742536059CC")  # sgdisk 8300, 8309
+ALLOWED_SIGNATURES = ({"", "vfat"}, {"", "apfs"}, {""})  # boot partition, macOS partition, build area
+
+
+def is_unfinished(t, signatures):
+    """`t` is gpt(); `signatures` maps partition number to the set of filesystem types wipefs sees on it."""
+    parts = t["parts"]
+    if [p["name"] for p in parts] != list(PART_NAMES) or [p["num"] for p in parts] != [1, 2, 3]:
+        return False
+    if parts[0]["type"] not in UNFINISHED_TYPES or parts[1]["type"] not in UNFINISHED_TYPES or parts[2]["type"] not in UNFINISHED_TYPES:
+        return False
+    return all(signatures.get(n, set()) <= allowed for n, allowed in zip((1, 2, 3), ALLOWED_SIGNATURES))
+
+
+def partition_signatures(path):
+    kinds = output("wipefs", "--no-act", "--noheadings", "--output", "TYPE", path)
+    return {k for k in kinds.split() if k}
+
+
+def unfinished_candidates(disk_list, live=None, table=None, signatures=None):
+    """Fixed drives (or USB drives other than the installer) that hold nothing but an unfinished install of ours."""
+    table, signatures = table or gpt, signatures or partition_signatures
+    found = []
+    for d in disk_list:
+        medium_ok = (d["tran"] in ("nvme", "sata", "ata") and not d["rm"] and not d["hotplug"]) or \
+                    (d["tran"] == "usb" and live is not None and d["name"] != live)
+        if not (d["type"] == "disk" and medium_ok and not d["ro"] and d["log-sec"] == 512
+                and bool((d["serial"] or "").strip()) and re.fullmatch(r"(sd[a-z]+|nvme\d+n\d+)", d["name"])
+                and d["pttype"] == "gpt" and not d["fstype"] and d["name"] != live):
+            continue
+        # nothing of it mounted: the build area is closed or released by erase() first
+        mounts = [m for c in d.get("children", []) for m in (c.get("mountpoints") or []) if m and not m.startswith("/run/anathema")]
+        if mounts:
+            continue
+        path = "/dev/" + d["name"]
+        try:
+            t = table(path)
+            sig = {n: signatures(partition(path, n)) for n in (1, 2, 3)}
+        except (RuntimeError, OSError, sp.CalledProcessError, KeyError, ValueError):
+            continue
+        if is_unfinished(t, sig):
+            found.append(d)
+    return found
+
+
+def release_build_area():
+    """An install that was killed can leave the build area mounted and its encrypted mapping open."""
+    if WORK.is_mount():
+        run("umount", WORK)
+    if Path(MAPPER).exists():
+        run("cryptsetup", "close", "ana-build")
+
+
+def erase_unfinished():
+    live = live_disk_or_none()
+    found = unfinished_candidates(disks(), live)
+    require(found, "No drive with an unfinished Anathema install was found. (Only a drive that holds nothing but our own "
+                   "partitions, with the build partition still there, is offered.)")
+    for d in found:
+        print(f"  {d['name']}   {d['model']}   {d['size'] // GIB} GiB   serial ending {d['serial'][-6:]}   (unfinished Anathema install)")
+    choice = input("Drive to erase (Enter cancels) > ").strip()
+    matches = [d for d in found if d["name"] == choice]
+    require(len(matches) == 1, "No drive selected")
+    disk = matches[0]
+    seq = generation(disk)
+    phrase = f"ERASE UNFINISHED {disk['name']} {disk['serial'][-6:]}"
+    print(f"Erase the unfinished install on {disk['model']} ({disk['size'] // GIB} GiB). Its three partitions and all they hold are lost.")
+    require(input(f"Type {phrase} to begin > ") == phrase, "Cancelled")
+    confirm_drive(disk, seq)
+    path = "/dev/" + disk["name"]
+    # look again right before writing: the table must still be exactly what was offered
+    require(is_unfinished(gpt(path), {n: partition_signatures(partition(path, n)) for n in (1, 2, 3)}), "The drive changed, cancelled")
+    release_build_area()
+    for n in (1, 2, 3):
+        sp.run(["wipefs", "--all", "--quiet", partition(path, n)], check=False)
+    run("sgdisk", "--zap-all", path)
+    run("wipefs", "--all", "--quiet", path)
+    run("udevadm", "settle")
+    run("sync")
+    note(f"erased the unfinished install on {disk['name']}. The drive is blank again: use menu 4 or 6.")
 
 
 def main():
@@ -645,11 +776,14 @@ def main():
     print("\nAnathema 27.3 | Online installer\n")
     print("A dedicated empty SSD is required. Nothing is written until you confirm erasure.")
     while True:
+        choice = ""
         try:
             print("\n1  Hardware check     2  Configure network     3  Test HTTPS")
             print("4  Install on blank SSD    5  Check Apple package    6  Install on blank USB")
-            print("7  Install on this USB's last partition (experimental)")
-            print("8  Install beside other systems, in free space (keeps everything else)    0  Power off")
+            if dev_mode():
+                print("7  Install on this USB's last partition (experimental, developers only)")
+            print("8  Install beside other systems, in free space (keeps everything else)")
+            print("9  Erase an unfinished Anathema install    0  Power off")
             choice = input("Choose > ").strip()
             if choice == "1":
                 engine("check")
@@ -665,22 +799,28 @@ def main():
                 install()
             elif choice == "6":
                 install(usb=True)
-            elif choice == "7":
+            elif choice == "7" and dev_mode():
                 install(tail=True)
             elif choice == "8":
                 install(beside=True)
+            elif choice == "9":
+                erase_unfinished()
             elif choice == "5":
                 wait_online()
                 with tempfile.TemporaryDirectory(dir="/run") as tmp:
                     engine("fetch", "--cache", tmp, preview=True)
                 print("27.3 package found. License not accepted. Full download not started.")
             elif choice == "0":
+                save_log("poweroff")
                 # the live medium is read-only and the installer has synced: skip the noisy unmount of it
                 run("sync")
                 run("systemctl", "poweroff", "--force")
                 return
         except (OSError, ValueError, RuntimeError, sp.CalledProcessError, getpass.GetPassWarning, KeyboardInterrupt) as err:
             print("\nStopped.", err)
+            note(f"stopped: {err}")
+            if choice in ("4", "6", "7", "8", "9"):
+                save_log("stopped")
 
 
 if __name__ == "__main__":

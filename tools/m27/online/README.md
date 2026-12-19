@@ -70,8 +70,8 @@ enough. The erase phrase is `ERASE PARTITION <name> <serial tail>`. The installe
 Afterwards the stick has two EFI partitions. The installer's GRUB menu gains **Boot Anathema macOS
 installed on this USB**, which finds `/anathema/xkernel` on the new partition and chainloads its loader.
 Verified on real hardware so far: menu **7** picks the right partition on a stick. Not verified: the
-partition rewrite, the GRUB chainload, and macOS booting from USB. Menu 7 stays marked experimental
-until one end-to-end run has passed.
+partition rewrite, the GRUB chainload, and macOS booting from USB. Menu 7 is hidden in beta1 (its boot-entry fix is not merged yet): it shows only with `anathema.dev` on the kernel
+command line or `ANATHEMA_DEV=1`. Menu 7 stays marked experimental until one end-to-end run has passed.
 
 ## Install beside other systems (menu 8)
 
@@ -80,7 +80,7 @@ everything else: Windows, Linux or data. It only adds partitions inside that spa
 table, never moves, resizes or deletes existing partitions, and checks after the partitioning that every existing
 entry is identical. The only entry it ever deletes is the empty partition you chose (no filesystem signature, first
 MiB all zeros, not a boot, reserved or recovery partition). It lists the partitions that are kept before it asks for
-the confirmation phrase (`INSTALL BESIDE <disk> <serial tail>`). It needs about 101 GiB of free space (200 MiB boot
+the confirmation phrase (`INSTALL BESIDE <disk> <serial tail>`). It needs at least 102 GiB of free space (200 MiB boot
 partition, 40 GiB or more for macOS, 60 GiB of temporary build area that is removed again) and shares the macOS size
 choice with menu 4.
 
@@ -135,3 +135,20 @@ path to `qemu-system-x86_64`. No license acceptance or disk write occurs in the 
 ## Hardware coverage check
 
 `hwboot.py` boots the built image read-only in QEMU with NVMe, AHCI, xHCI, UAS and three NIC models, opens a rescue shell on the serial console and runs `hwcheck.sh`, which lists which storage, network, Wi-Fi, input and USB4 modules exist and which firmware files their modules declare but the image lacks. Run it under `~/m27/bin/slot`. The boot menu has a safe-graphics entry (`nomodeset`) and a PS/2 fallback entry (`i8042.*`).
+
+## When an install stops halfway (menu 9)
+
+The three partitions the installer makes are named `Anathema EFI`, `Anathema macOS` and `Anathema build` from the first
+moment, and the build one is deleted only when everything is done. A drive that stopped halfway therefore still has
+exactly those three, and menu 4 will not take it (it has a partition table). Menu **9** lists the drives whose whole
+table is exactly that, with nothing else on them (no filesystem except the boot partition's FAT and the macOS partition's
+APFS), and erases one after the phrase `ERASE UNFINISHED <disk> <serial tail>`. It also closes a build area that a killed
+install left mounted. A finished install, or any drive with other partitions, is never offered. After that the drive is
+blank again and menu 4 or 6 works. Menu 8 leftovers inside a shared disk are not covered: remove those three partitions
+by hand.
+
+## The log
+
+The install log is copied to `logs/` on the stick's FAT partition, named with the date and time and why
+(`anathema-YYYYMMDD-HHMMSS-done.log`, `-stopped.log` after a failure, `-poweroff.log` at menu 0), and synced. Attach it
+when you report a problem. It holds no password. If the stick cannot be written the installer says so and carries on.

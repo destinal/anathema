@@ -392,5 +392,206 @@ class BesideTests(unittest.TestCase):
         self.assertFalse(any("--bootorder" in c or "-o" in c for c in calls))
 
 
+def part(num, name, kind="0FC63DAF-8483-4772-8E79-3D69D8477DE4", start=2048, size=1000):
+    return {"num": num, "start": start * num, "size": size, "type": kind, "uuid": "X", "name": name}
+
+
+LUKS = "CA7D7CCB-63ED-4C53-861C-1742536059CC"
+HALFWAY = {"first": 34, "last": 10**9, "parts": [part(1, "Anathema EFI"), part(2, "Anathema macOS"),
+                                                  part(3, "Anathema build", LUKS)]}
+GPT_DISK = dict(EMPTY, model="Test SSD", pttype="gpt", children=[{"name": "nvme0n1p1", "mountpoints": [None]}])
+
+
+class UnfinishedTests(unittest.TestCase):
+    def test_our_own_three_partitions_are_recognised(self):
+        self.assertTrue(i.is_unfinished(HALFWAY, {1: {"vfat"}, 2: {"apfs"}, 3: set()}))
+        self.assertTrue(i.is_unfinished(HALFWAY, {}))
+
+    def test_anything_else_is_not(self):
+        sig = {1: set(), 2: set(), 3: set()}
+        wrong_names = dict(HALFWAY, parts=[dict(p, name="data") if p["num"] == 2 else p for p in HALFWAY["parts"]])
+        no_build = dict(HALFWAY, parts=HALFWAY["parts"][:2])  # a finished install: the build partition is gone
+        extra = dict(HALFWAY, parts=HALFWAY["parts"] + [part(4, "Anathema build", LUKS)])
+        retyped = dict(HALFWAY, parts=[dict(HALFWAY["parts"][0], type="C12A7328-F81F-11D2-BA4B-00A0C93EC93B")] + HALFWAY["parts"][1:])
+        renumbered = dict(HALFWAY, parts=[dict(p, num=p["num"] + 1) for p in HALFWAY["parts"]])
+        for name, table in [("names", wrong_names), ("finished", no_build), ("extra", extra), ("retyped", retyped),
+                            ("numbers", renumbered)]:
+            with self.subTest(name):
+                self.assertFalse(i.is_unfinished(table, sig))
+        for n, kind in [(1, "ntfs"), (1, "ext4"), (2, "ext4"), (2, "ntfs"), (3, "ext4"), (3, "vfat")]:
+            with self.subTest(fs=kind, part=n):
+                self.assertFalse(i.is_unfinished(HALFWAY, {**sig, n: {kind}}))
+
+    def candidates(self, d, table=HALFWAY, sig=None, live=None):
+        sig = sig or {}
+        return i.unfinished_candidates([d], live, table=lambda path: table,
+                                       signatures=lambda dev: sig.get(dev, set()))
+
+    def test_candidates(self):
+        self.assertEqual(self.candidates(GPT_DISK), [GPT_DISK])
+        for field, value in [("ro", True), ("rm", True), ("hotplug", True), ("tran", None), ("serial", " "), ("log-sec", 4096),
+                             ("name", "loop0"), ("type", "part"), ("pttype", None), ("fstype", "ext4"),
+                             ("children", [{"name": "nvme0n1p2", "mountpoints": ["/mnt/windows"]}])]:
+            with self.subTest(field=field):
+                self.assertEqual(self.candidates({**GPT_DISK, field: value}), [])
+        self.assertEqual(self.candidates(GPT_DISK, sig={"/dev/nvme0n1p2": {"ntfs"}}), [])
+        self.assertEqual(self.candidates(GPT_DISK, table=dict(HALFWAY, parts=HALFWAY["parts"][:2])), [])
+        # the build area that a killed install left mounted does not hide the drive
+        mounted = dict(GPT_DISK, children=[{"name": "nvme0n1p3", "mountpoints": ["/run/anathema"]}])
+        self.assertEqual(self.candidates(mounted), [mounted])
+
+    def test_the_installer_stick_is_never_offered(self):
+        stick = dict(GPT_DISK, name="sda", tran="usb", rm=True, hotplug=True)
+        self.assertEqual(self.candidates(stick, live="sda"), [])
+        self.assertEqual(self.candidates(stick, live=None), [])
+        self.assertEqual(self.candidates(stick, live="sdb"), [stick])
+
+    def test_unreadable_table_is_skipped(self):
+        def boom(path):
+            raise RuntimeError("Only GPT disks")
+        self.assertEqual(i.unfinished_candidates([GPT_DISK], None, table=boom, signatures=lambda d: set()), [])
+
+    def erase(self, answers, table=HALFWAY):
+        calls = []
+        with patch.object(i, "disks", return_value=[GPT_DISK]), patch.object(i, "live_disk_or_none", return_value=None), \
+             patch.object(i, "generation", return_value="5"), patch.object(i, "gpt", return_value=table), \
+             patch.object(i, "partition_signatures", return_value=set()), patch.object(i, "release_build_area"), \
+             patch.object(i, "note"), patch.object(i, "run", side_effect=lambda *a, **k: calls.append(list(a))), \
+             patch.object(i.sp, "run", side_effect=lambda a, **k: calls.append(list(a))), \
+             patch("builtins.input", side_effect=answers):
+            try:
+                i.erase_unfinished()
+                return calls, None
+            except RuntimeError as err:
+                return calls, str(err)
+
+    def test_wrong_phrase_writes_nothing(self):
+        calls, err = self.erase(["nvme0n1", "ERASE nvme0n1 123456"])
+        self.assertEqual(err, "Cancelled")
+        self.assertEqual(calls, [])
+        calls, err = self.erase([""])
+        self.assertEqual(err, "No drive selected")
+        self.assertEqual(calls, [])
+
+    def test_confirmed_erase_clears_only_that_drive(self):
+        calls, err = self.erase(["nvme0n1", "ERASE UNFINISHED nvme0n1 123456"])
+        self.assertIsNone(err)
+        wiped = [c for c in calls if c[0] == "wipefs"]
+        self.assertEqual([c[-1] for c in wiped], ["/dev/nvme0n1p1", "/dev/nvme0n1p2", "/dev/nvme0n1p3", "/dev/nvme0n1"])
+        self.assertIn(["sgdisk", "--zap-all", "/dev/nvme0n1"], calls)
+        self.assertTrue(all("nvme0n1" in c[-1] for c in calls if c[0] in ("wipefs", "sgdisk")))
+
+    def test_a_table_that_changed_after_the_offer_is_refused(self):
+        seen = iter([HALFWAY, dict(HALFWAY, parts=HALFWAY["parts"][:2])])
+        calls = []
+        with patch.object(i, "disks", return_value=[GPT_DISK]), patch.object(i, "live_disk_or_none", return_value=None), \
+             patch.object(i, "generation", return_value="5"), patch.object(i, "gpt", side_effect=lambda p: next(seen)), \
+             patch.object(i, "partition_signatures", return_value=set()), patch.object(i, "release_build_area"), \
+             patch.object(i, "note"), patch.object(i, "run", side_effect=lambda *a, **k: calls.append(a)), \
+             patch.object(i.sp, "run", side_effect=lambda a, **k: calls.append(a)), \
+             patch("builtins.input", side_effect=["nvme0n1", "ERASE UNFINISHED nvme0n1 123456"]):
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                i.erase_unfinished()
+        self.assertEqual(calls, [])
+
+    def test_nothing_to_erase(self):
+        with patch.object(i, "disks", return_value=[EMPTY]), patch.object(i, "live_disk_or_none", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "No drive with an unfinished"):
+                i.erase_unfinished()
+
+    def test_partitions_are_named_when_made(self):
+        disk = dict(EMPTY, size=256 * i.GIB)
+        lengths = iter([i.ESP, i.ROOT_DEFAULT, 100 * i.GIB])
+        with patch.object(i, "disks", return_value=[disk]), patch.object(i, "blank", return_value="/dev/nvme0n1"), \
+             patch.object(i, "generation", return_value="13"), patch.object(i, "run") as command, \
+             patch.object(i, "output", side_effect=lambda *a: "nvme0n1" if "PKNAME" in a[2] else str(next(lengths))):
+            i.prepare(disk, "13", i.ROOT_DEFAULT)
+        args = command.call_args_list[0].args
+        names = [args[n + 1] for n, a in enumerate(args) if a == "-c"]
+        self.assertEqual(names, [f"{k}:{v}" for k, v in zip("123", i.PART_NAMES)])
+        self.assertEqual(i.PART_NAMES, ("Anathema EFI", "Anathema macOS", "Anathema build"))
+
+
+class FinishingTests(unittest.TestCase):
+    def menu(self, answers, dev=False, erase_error=None):
+        said = []
+        with patch.object(i, "check_assets"), patch.object(i, "watch_memory"), patch.object(i, "dev_mode", return_value=dev), \
+             patch.object(i, "install") as install, patch.object(i, "erase_unfinished", side_effect=erase_error) as erase, \
+             patch.object(i, "save_log") as save, patch.object(i, "run"), patch.object(i, "note"), \
+             patch("builtins.input", side_effect=answers), patch("builtins.print", side_effect=lambda *a, **k: said.append(" ".join(map(str, a)))):
+            i.main()
+        return said, install, erase, save
+
+    def test_menu_7_is_hidden_without_the_dev_flag(self):
+        said, install, _, _ = self.menu(["7", "0"])
+        self.assertFalse(any(line.startswith("7 ") for line in said))
+        install.assert_not_called()
+
+    def test_menu_7_with_the_dev_flag(self):
+        said, install, _, _ = self.menu(["7", "0"], dev=True)
+        self.assertTrue(any(line.startswith("7 ") and "developers" in line for line in said))
+        install.assert_called_once_with(tail=True)
+
+    def test_dev_flag_sources(self):
+        with patch.object(Path, "read_text", return_value="quiet anathema.dev splash"):
+            self.assertTrue(i.dev_mode())
+        with patch.object(Path, "read_text", return_value="quiet splash"), patch.dict(i.os.environ, {"ANATHEMA_DEV": ""}):
+            self.assertFalse(i.dev_mode())
+        with patch.object(Path, "read_text", return_value="quiet"), patch.dict(i.os.environ, {"ANATHEMA_DEV": "1"}):
+            self.assertTrue(i.dev_mode())
+
+    def test_menu_9_and_the_log_at_power_off_and_after_a_failure(self):
+        _, _, erase, save = self.menu(["9", "0"])
+        erase.assert_called_once_with()
+        save.assert_called_with("poweroff")
+        _, _, _, save = self.menu(["9", "0"], erase_error=RuntimeError("boom"))
+        save.assert_any_call("stopped")
+
+    def test_log_is_copied_with_a_timestamp_and_synced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            medium, log = Path(tmp) / "medium", Path(tmp) / "install.log"
+            medium.mkdir()
+            log.write_text("[0.0s] hello\n")
+            calls = []
+            with patch.object(i, "LOG", log), patch.object(Path, "is_mount", return_value=True), \
+                 patch.object(i.sp, "run", side_effect=lambda a, **k: calls.append(a) or type("R", (), {"returncode": 0})()):
+                saved = i.save_log("done", medium)
+            self.assertRegex(saved.name, r"^anathema-\d{8}-\d{6}-done\.log$")
+            self.assertEqual(saved.parent, medium / "logs")
+            self.assertEqual(saved.read_text(), "[0.0s] hello\n")
+            self.assertIn(["sync"], calls)
+            self.assertEqual(calls[0][:3], ["mount", "-o", "remount,rw"])
+            self.assertEqual(calls[-1][:3], ["mount", "-o", "remount,ro"])
+
+    def test_log_saving_never_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "install.log"
+            log.write_text("x")
+            with patch.object(i, "LOG", log), patch.object(Path, "is_mount", return_value=True), \
+                 patch.object(i.sp, "run", return_value=type("R", (), {"returncode": 1})()), \
+                 patch.object(i.shutil, "copyfile", side_effect=OSError("read-only")):
+                self.assertIsNone(i.save_log("done", Path(tmp) / "medium-gone"))
+            with patch.object(i, "LOG", Path(tmp) / "none"):
+                self.assertIsNone(i.save_log("done"))
+
+    def test_one_minimum_number_in_the_messages_and_the_readme(self):
+        readme = (Path(__file__).parent / "README.md").read_text()
+        self.assertEqual(i.MIN_DISK_GIB, 103)
+        self.assertEqual(i.MIN_REGION_GIB, 102)
+        self.assertIn(f"at least {i.MIN_DISK_GIB} GiB (a nominal", readme)
+        self.assertIn(f"needs at least {i.MIN_REGION_GIB} GiB of free space", readme)
+        self.assertGreaterEqual(i.MIN_DISK_GIB * i.GIB, i.MIN_DISK)
+        self.assertLess((i.MIN_DISK_GIB - 1) * i.GIB, i.MIN_DISK)
+        self.assertGreaterEqual(i.MIN_REGION_GIB * i.GIB, i.MIN_REGION)
+        self.assertLess((i.MIN_REGION_GIB - 1) * i.GIB, i.MIN_REGION)
+        with patch.object(i, "beside_candidates", return_value=[]), patch.object(i, "disks", return_value=[]), \
+             patch.object(i, "live_disk_or_none", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, f"at least {i.MIN_REGION_GIB} GiB"):
+                i.select_beside()
+        with patch.object(i, "disks", return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, f"at least {i.MIN_DISK_GIB} GiB"):
+                i.select_disk()
+
+
 if __name__ == "__main__":
     unittest.main()
