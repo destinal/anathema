@@ -1398,7 +1398,7 @@ fn write_to(tree: &Tree, f: File, o: &Opts, in_place: bool, reserve: u64, comp: 
             }
             if last.elapsed().as_millis() >= 500 {
                 eprint!("\rdata {:.2} GB  ", rep.data_bytes as f64 / 1e9);
-                crate::progress::report("volume", through, total_bytes, "bytes");
+                crate::progress::report("apfs/volume", through, total_bytes, "bytes");
                 last = std::time::Instant::now();
             }
         }
