@@ -42,7 +42,7 @@ chroot "$root" /usr/bin/python3 -B /opt/anathema/installer.py --check-assets
 mksquashfs "$root" "$work/filesystem.squashfs" -noappend -no-progress -comp zstd -processors 4 \
     -e boot var/cache/apt var/lib/apt/lists var/log var/lib/systemd/random-seed usr/share/doc usr/share/man
 grub-mkstandalone -O x86_64-efi --locales="" --fonts="" \
-    --modules="part_gpt fat search search_fs_file linux normal serial" \
+    --modules="part_gpt fat search search_fs_file linux chain normal serial" \
     -o "$work/BOOTX64.EFI" "boot/grub/grub.cfg=$here/grub.cfg"
 
 # Leave slack on nominal 2 GB devices. Build FAT in a file to avoid probing any host drives.

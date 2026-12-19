@@ -384,17 +384,7 @@ fn os_free(p: &Path) -> Option<u64> {
     Some(st.f_bavail as u64 * st.f_frsize as u64)
 }
 
-#[cfg(windows)]
-fn os_free(p: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    let w: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let mut avail = 0u64;
-    // the caller's quota-aware free bytes, as Explorer shows them
-    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
-    (ok != 0).then_some(avail)
-}
-
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 fn os_free(_p: &Path) -> Option<u64> {
     None
 }

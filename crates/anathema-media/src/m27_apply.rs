@@ -1013,10 +1013,7 @@ pub fn untar(rd: &mut dyn std::io::Read, t: &mut Tree) -> Result<UntarStats> {
                 let _ = fs::remove_file(&dst);
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(&link, &dst)?;
-                // needs Developer Mode or admin; a silent skip would lose the link
-                #[cfg(windows)]
-                std::os::windows::fs::symlink_file(&link, &dst).with_context(|| format!("symlink {name} -> {link} (Windows: enable Developer Mode)"))?;
-                #[cfg(not(any(unix, windows)))]
+                #[cfg(not(unix))]
                 bail!("cannot create the symlink {name} on this platform");
                 st.symlinks += 1;
             }

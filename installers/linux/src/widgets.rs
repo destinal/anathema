@@ -5,7 +5,7 @@ use gtk::cairo;
 use gtk::glib;
 use gtk::pango;
 use gtk::prelude::*;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -18,16 +18,11 @@ pub const INK: u32 = 0x111111;
 pub const INK2: u32 = 0x3A3A3C;
 pub const MUTED: u32 = 0x55555A;
 pub const LINE: u32 = 0xBDBDBF;
-pub const PALE: u32 = 0xEFEFF0;
 pub const RED: u32 = 0xD7191F;
 #[allow(dead_code)]
 pub const RED_DARK: u32 = 0xAB1016;
 #[allow(dead_code)]
 pub const ON_RED: u32 = 0xFFF6F3;
-pub const WORKS: u32 = 0xC6F04E;
-pub const WORKS_INK: u32 = 0x141A04;
-pub const NO: u32 = 0x4C070B;
-pub const NO_INK: u32 = 0xFFDAD6;
 
 // ---------------------------------------------------------------- type scale (2.3)
 
@@ -354,8 +349,6 @@ pub enum Kind {
     Primary,
     /// red fill, with the ring
     Danger,
-    /// a primary with no ring (Agree)
-    Quiet,
 }
 
 /// Pixelify Sans draws "fi" as "A". The stylesheet cannot turn that off for a label, an attribute can.
@@ -430,65 +423,6 @@ pub fn notice_text(first: Option<&str>, body: &str) -> Vec<gtk::Widget> {
     v
 }
 
-// ---------------------------------------------------------------- verdict chip (5.6)
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Verdict {
-    Works,
-    Partly,
-    NotYet,
-    Unknown,
-}
-
-impl Verdict {
-    pub fn label(self) -> &'static str {
-        match self {
-            Verdict::Works => "Works",
-            Verdict::Partly => "Partly",
-            Verdict::NotYet => "Not yet",
-            Verdict::Unknown => "Untested",
-        }
-    }
-
-    pub fn spoken(self) -> &'static str {
-        match self {
-            Verdict::Works => "works",
-            Verdict::Partly => "partly works",
-            Verdict::NotYet => "not supported yet",
-            Verdict::Unknown => "untested",
-        }
-    }
-
-    fn class(self) -> &'static str {
-        match self {
-            Verdict::Works => "chip-works",
-            Verdict::Partly => "chip-partly",
-            Verdict::NotYet => "chip-no",
-            Verdict::Unknown => "chip-untested",
-        }
-    }
-
-    pub fn colors(self) -> (u32, u32) {
-        match self {
-            Verdict::Works => (WORKS, WORKS_INK),
-            Verdict::Partly => (INK, PAPER),
-            Verdict::NotYet => (NO, NO_INK),
-            Verdict::Unknown => (PALE, INK2),
-        }
-    }
-}
-
-pub fn chip(v: Verdict) -> gtk::Label {
-    let l = text(v.label(), Face::Sys, SYS_LABEL, true, v.colors().1);
-    l.set_wrap(false);
-    l.add_css_class("chip");
-    l.add_css_class(v.class());
-    l.set_halign(gtk::Align::End);
-    l.set_valign(gtk::Align::Start);
-    name_it(&l, v.spoken());
-    l
-}
-
 // ---------------------------------------------------------------- step markers and checklist squares (3, 5.7)
 
 /// 12 px marker: now (solid), done (8 px muted square), later (outline).
@@ -528,55 +462,6 @@ pub fn square(size: i32, filled: bool) -> gtk::DrawingArea {
         }
     });
     a
-}
-
-// ---------------------------------------------------------------- tick (5.4)
-
-/// A 22 px square with a 3 px check, 12 to the label. The whole row is the control.
-pub fn tick(label: &gtk::Label, active: bool) -> gtk::CheckButton {
-    label.set_hexpand(true);
-    label.set_valign(gtk::Align::Center);
-    let c = gtk::CheckButton::new();
-    c.add_css_class("tick");
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    let boxed = gtk::DrawingArea::new();
-    boxed.set_content_width(22);
-    boxed.set_content_height(22);
-    boxed.set_valign(gtk::Align::Start);
-    hide_from_at(&boxed);
-    let weak = c.downgrade();
-    boxed.set_draw_func(move |_, cr, w, h| {
-        let (w, h) = (w as f64, h as f64);
-        fill_rect(cr, 0.0, 0.0, w, h, PAPER);
-        stroke_rect(cr, w, h, 2.0, INK);
-        if weak.upgrade().is_some_and(|c| c.is_active()) {
-            rgb(cr, INK);
-            cr.set_line_width(3.0);
-            cr.set_line_cap(cairo::LineCap::Butt);
-            cr.move_to(5.0, 11.5);
-            cr.line_to(9.5, 16.0);
-            cr.line_to(17.0, 6.5);
-            let _ = cr.stroke();
-        }
-    });
-    row.append(&boxed);
-    row.append(label);
-    c.set_child(Some(&row));
-    c.set_active(active);
-    c.connect_toggled(move |_| boxed.queue_draw());
-    c
-}
-
-// ---------------------------------------------------------------- field (5.5)
-
-pub fn field(label: &str, entry: &impl IsA<gtk::Widget>) -> gtk::Box {
-    let b = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    let l = text(label, Face::Sys, SYS_LABEL, false, MUTED);
-    b.append(&l);
-    entry.unparent();
-    b.append(entry);
-    name_it(entry.upcast_ref::<gtk::Widget>(), label);
-    b
 }
 
 // ---------------------------------------------------------------- progress bar (5.7, 2.6)
@@ -917,9 +802,6 @@ pub fn dialog(parent: &gtk::ApplicationWindow, scrim: &gtk::Widget, title: &str,
     win
 }
 
-/// `ui` keeps the focus target of the last error panel here.
-pub type FocusSlot = RefCell<Option<gtk::Widget>>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,14 +827,9 @@ mod tests {
             ("ink2 on paper", INK2, PAPER),
             ("muted on paper", MUTED, PAPER),
             ("muted on desk", MUTED, DESK),
-            ("ink on pale", INK, PALE),
-            ("muted on pale", MUTED, PALE),
             ("red on paper", RED, PAPER),
             ("on-red on red", ON_RED, RED),
-            ("works-ink on works", WORKS_INK, WORKS),
-            ("no-ink on no", NO_INK, NO),
             ("paper on ink", PAPER, INK),
-            ("ink2 on pale", INK2, PALE),
         ] {
             assert!(ratio(fg, bg) >= 4.5, "{name}: {:.2}", ratio(fg, bg));
         }

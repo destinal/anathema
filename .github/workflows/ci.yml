@@ -42,12 +42,26 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: swift --version
-      - name: AnathemaKit and the installer
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+      - run: cargo build --locked -p anathema-flash
+      - name: AnathemaKit and the installer, with the real helper and a fake drive
         working-directory: installers/macos
+        env:
+          ANATHEMA_FLASH: ${{ github.workspace }}/target/debug/anathema-flash
         run: swift test
-      - name: The packaged installer carries its licences
+      - name: The packaged app carries its licences and flashes a test image to a file
         working-directory: installers/macos
-        run: ./make-app.sh
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/app" ./make-app.sh --flash "$GITHUB_WORKSPACE/target/debug/anathema-flash"
+          info=$("$GITHUB_WORKSPACE/target/debug/anathema-flash" test-release --out "$RUNNER_TEMP/rel" --version 0.0.1 --mb 8)
+          key=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["test_key"])' "$info")
+          want=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["raw_sha256"])' "$info")
+          ANATHEMA_FLASH_AUTORUN=1 ANATHEMA_FLASH_TEST_KEY="$key" ANATHEMA_FLASH_FAKE_DISK="$RUNNER_TEMP/drive.img" \
+            ANATHEMA_FLASH_BASE="$RUNNER_TEMP/rel" ANATHEMA_FLASH_VERSION=0.0.1 "$RUNNER_TEMP/app/Anathema.app/Contents/MacOS/Anathema"
+          [ "$(shasum -a 256 "$RUNNER_TEMP/drive.img" | cut -d' ' -f1)" = "$want" ]
       - name: Anathema.app
         working-directory: apps/companion
         run: swift test
@@ -66,8 +80,22 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: installers/linux
-      - run: cargo test --locked --manifest-path installers/linux/Cargo.toml
+      - run: cargo build --locked -p anathema-flash
+      - name: Controller tests, with the real helper and a fake drive
+        env:
+          ANATHEMA_FLASH: ${{ github.workspace }}/target/debug/anathema-flash
+        run: cargo test --locked --manifest-path installers/linux/Cargo.toml
       - run: cargo build --locked --manifest-path installers/linux/Cargo.toml
+      - name: The app flashes a test image to a file (auto mode, no display)
+        run: |
+          set -euo pipefail
+          info=$(target/debug/anathema-flash test-release --out "$RUNNER_TEMP/rel" --version 0.0.1 --mb 8)
+          key=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["test_key"])' "$info")
+          want=$(python3 -c 'import sys,json;print(json.loads(sys.argv[1])["raw_sha256"])' "$info")
+          cp target/debug/anathema-flash installers/linux/target/debug/
+          ANATHEMA_FLASH_AUTORUN=1 ANATHEMA_FLASH_TEST_KEY="$key" ANATHEMA_FLASH_FAKE_DISK="$RUNNER_TEMP/drive.img" \
+            ANATHEMA_FLASH_BASE="$RUNNER_TEMP/rel" ANATHEMA_FLASH_VERSION=0.0.1 installers/linux/target/debug/anathema-installer
+          [ "$(sha256sum "$RUNNER_TEMP/drive.img" | cut -d' ' -f1)" = "$want" ]
       - name: The packaged tarball carries its licences
         run: installers/linux/test-package.sh
 
@@ -190,15 +218,88 @@ jobs:
           cmake --build apfs-fuse/build --target apfs-fuse -j"$(nproc)" > /dev/null
           echo "APFSCK=$RUNNER_TEMP/apfsprogs/apfsck/apfsck" >> "$GITHUB_ENV"
           echo "APFS_FUSE=$RUNNER_TEMP/apfs-fuse/build/apfs-fuse" >> "$GITHUB_ENV"
+      # nothing here runs on Windows any more: the media tools are linux/macOS build-machine code
       - run: cargo test -p anathema-media
+        if: runner.os != 'Windows'
       - run: cargo test -p anathema-kc
+        if: runner.os != 'Windows'
       - run: cargo test -p anathema-xboot
+        if: runner.os != 'Windows'
       - run: cargo test -p anathema-test
+        if: runner.os != 'Windows'
       # arm64 app translation daemon: unix only (it runs on the guest)
       - run: cargo test -p anathema-translate
         if: runner.os != 'Windows'
       - run: cargo test -p anathema-setup --lib --test kernel_files
-      - run: cargo check -p anathema-setup --bin anathema-setup --bin anathema-esp
+        if: runner.os != 'Windows'
+      - run: cargo check -p anathema-setup --bin anathema-esp
+        if: runner.os != 'Windows'
+
+  flash:
+    name: USB flasher (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # signed sums, resumable download, the drive gate (system, internal and wrong drives refused), write and read back
+      - run: cargo test --locked -p anathema-flash
+      - run: cargo build --locked -p anathema-flash
+      # the commands the three apps run, then the terminal app's auto mode, flashing a file with a throwaway test key
+      - name: Flash a test image to a file (fetch, disks, write, TUI auto mode)
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -I tools/flash/auto-e2e.py target/debug/anathema-flash
+      - name: Terminal app in a pseudo terminal, every screen
+        if: runner.os != 'Windows'
+        run: python3 -I tools/flash/tui-e2e.py target/debug/anathema-flash
+      - name: The release binary has no test hooks
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked --release -p anathema-flash
+          ! strings target/release/anathema-flash | grep -q -e ANATHEMA_FLASH_FAKE_DISK -e ANATHEMA_FLASH_TEST_KEY
+
+  installer-windows:
+    name: Windows app (WinUI 3)
+    needs: flash
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.99.1"
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: "8.0.x"
+      - run: cargo build --locked -p anathema-flash
+      - name: Logic tests, with the real helper and a fake drive
+        env:
+          ANATHEMA_FLASH: ${{ github.workspace }}\target\debug\anathema-flash.exe
+        run: dotnet test installers/windows/Tests/Anathema.Tests.csproj -c Release
+      - name: Build the app
+        shell: pwsh
+        run: installers/windows/build.ps1 -Flash "$PWD\target\debug\anathema-flash.exe" -Out "$PWD\out" -Version 0.0.0
+      - name: The app flashes a test image to a file (auto mode)
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe="$PWD/target/debug/anathema-flash"
+          info=$("$exe" test-release --out "$RUNNER_TEMP/rel" --version 0.0.1 --mb 8)
+          key=$(python -c 'import sys,json;print(json.loads(sys.argv[1])["test_key"])' "$info")
+          want=$(python -c 'import sys,json;print(json.loads(sys.argv[1])["raw_sha256"])' "$info")
+          app=$(ls -d out/Anathema-windows-*/ | head -1)
+          ANATHEMA_FLASH_AUTORUN=1 ANATHEMA_FLASH_AUTORUN_LOG="$RUNNER_TEMP/app.log" ANATHEMA_FLASH_TEST_KEY="$key" ANATHEMA_FLASH_FAKE_DISK="$RUNNER_TEMP/drive.img" \
+            ANATHEMA_FLASH_BASE="$RUNNER_TEMP/rel" ANATHEMA_FLASH_VERSION=0.0.1 \
+            powershell -NoProfile -Command "\$p = Start-Process -FilePath (Resolve-Path '$app/Anathema.exe').Path -Wait -PassThru; exit \$p.ExitCode" || echo "app exit code $?"
+          echo "--- app log"; cat "$RUNNER_TEMP/app.log" 2>/dev/null || echo "(no log)"
+          ls -l "$RUNNER_TEMP/drive.img" "$RUNNER_TEMP/rel" || true
+          got=$(sha256sum "$RUNNER_TEMP/drive.img" | cut -d' ' -f1 | tr -d '\\')
+          echo "got $got want $want"
+          [ "$got" = "$want" ] || { echo "::error::the written file is not the image"; exit 1; }
 
   beta1-logger:
     name: Beta1 diagnostic image
@@ -247,44 +348,6 @@ jobs:
         with:
           name: beta1-addon
           path: bootlog-beta1.tar
-          if-no-files-found: error
-
-  beta1-bridge:
-    name: Beta1 Windows diagnostic bridge
-    needs: beta1-logger
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ae201df160b8cc0f38370b67bcf92c957eed2416
-          path: bridge-source
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: "1.99.1"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: beta1-addon
-          path: package
-      - shell: bash
-        run: |
-          # CRLF checkout corrupts blank context lines. Read the LF patch from Git.
-          git show HEAD:tools/m27/r273/beta1/bridge.patch | git -C bridge-source apply -
-          package="$PWD/package"
-          cd bridge-source/installers/windows/Bridge
-          # Match the bridge's script.replace('\r', "") before passing it to Bash.
-          tr -d '\r' < src/wsl.sh | bash -n
-          # With a Windows path, sha256sum can prefix the digest with a backslash.
-          export BOOTLOG_ADDON_SHA256=$(sha256sum < "$package/bootlog-beta1.tar" | cut -d' ' -f1)
-          [[ $BOOTLOG_ADDON_SHA256 =~ ^[a-f0-9]{64}$ ]]
-          cargo test --locked
-          cargo build --locked --release
-          cp target/release/anathema-bridge.exe "$package/"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: windows-beta1-bootlog
-          path: package
           if-no-files-found: error
 
   scripts:

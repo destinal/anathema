@@ -40,7 +40,7 @@ esac
 keys=$(cd "$root" && { grep -hE '(PROJECT_KEY|projectKeyBase64|PUBLIC_KEY_B64|EMBEDDED_KEY_B64)[^"]*"[A-Za-z0-9+/]{43}="' \
     installers/linux/src/update.rs installers/macos/Sources/AnathemaKit/Update.swift \
     installers/macos/Sources/AnathemaKit/SystemUpdate.swift \
-    installers/windows/Bridge/src/signed.rs crates/anathema-update/src/lib.rs 2> /dev/null || true; } |
+    installers/windows/Bridge/src/signed.rs crates/anathema-update/src/lib.rs crates/anathema-flash/src/sums.rs 2> /dev/null || true; } |
     { grep -oE '"[A-Za-z0-9+/]{43}="' || true; } | tr -d '"' | sort -u)
 [ -n "$keys" ] || die "found no public key in the installers' sources under $root"
 [ "$(printf '%s\n' "$keys" | wc -l | tr -d ' ')" = 1 ] || die "the installers embed different public keys"

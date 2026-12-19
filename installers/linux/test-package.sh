@@ -1,18 +1,27 @@
 #!/usr/bin/env bash
-# Runs package.sh on a stand-in bundle (the real one is large and not in git) and checks that the tarball carries
-# the licences.
+# Runs package.sh with a stand-in helper (the real one is a separate build) and checks the folder and the tarball:
+# the app and the helper side by side, the policy pointing at the helper, the licences, and no core, bundle or pin.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-mkdir -p "$tmp/anathema-beta1/assets"
-printf '#!/bin/sh\necho "stand-in core licences"\n' > "$tmp/anathema-beta1/anathema-core"
-chmod +x "$tmp/anathema-beta1/anathema-core"
-echo "commit 0000000000000000000000000000000000000000" > "$tmp/anathema-beta1/BUILD-INFO.txt"
-tar -czf "$tmp/bundle.tar.gz" -C "$tmp" anathema-beta1
-sum=$(sha256sum "$tmp/bundle.tar.gz" | cut -d' ' -f1)
+printf '#!/bin/sh\necho stand-in helper\n' > "$tmp/anathema-flash"
+chmod +x "$tmp/anathema-flash"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$here/target}
-ANATHEMA_TEST_BUNDLE_SHA=$sum "$here/package.sh" --bundle "$tmp/bundle.tar.gz" --debug
-# and the check does fail when they are missing
-tar -czf "$tmp/bare.tar.gz" -C "$tmp" anathema-beta1
+out=$("$here/package.sh" --flash "$tmp/anathema-flash" --debug)
+for f in anathema-installer anathema-flash LICENSES/LICENSE LICENSES/THIRD_PARTY.txt dist/net.summyt.anathema.installer.policy dist/net.summyt.anathema.installer.desktop; do
+    [[ -e $out/$f ]] || { echo "the package lacks $f" >&2; exit 1; }
+done
+[[ -x $out/anathema-flash && -x $out/anathema-installer ]] || { echo "the programs are not executable" >&2; exit 1; }
+grep -q 'libexec/anathema/anathema-flash' "$out/dist/net.summyt.anathema.installer.policy" || { echo "the policy does not name the helper" >&2; exit 1; }
+for gone in anathema-core assets BUILD-INFO.txt; do
+    [[ ! -e $out/$gone ]] || { echo "the package still has $gone" >&2; exit 1; }
+done
+tarball=$(dirname "$out")/Anathema-linux-$(sed -n 's/^version = "\(.*\)"/\1/p' "$here/Cargo.toml" | head -n 1).tar.gz
+listing=$(tar -tzf "$tarball")
+grep -q '/anathema-flash$' <<< "$listing" || { echo "the tarball lacks the helper" >&2; exit 1; }
+# and the licence check does fail on a bare tarball
+mkdir "$tmp/bare" && echo x > "$tmp/bare/x"
+tar -czf "$tmp/bare.tar.gz" -C "$tmp" bare
 if "$here/../check-licenses.sh" "$tmp/bare.tar.gz" 2>/dev/null; then echo "check-licenses passed a bare tarball" >&2; exit 1; fi
+echo "test-package: ok"

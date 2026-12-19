@@ -1,52 +1,44 @@
 #!/usr/bin/env bash
-# Builds the Linux app folder: anathema-installer with anathema-core and assets next to it, taken from the pinned
-# team-built bundle (core, m27aot, the Mac-built runtime, loader and kexts for macOS 27.3, 26C62).
+# Builds the Linux app folder: anathema-installer with the anathema-flash helper next to it, the polkit policy, the
+# desktop file, the icons and the licences.
 #
-#   installers/linux/package.sh --bundle anathema-beta1-linux-x86_64.tar.gz [--debug]
+#   installers/linux/package.sh --flash PATH/TO/anathema-flash [--debug]
 #
-# Output: $CARGO_TARGET_DIR (default installers/linux/target)/package/anathema-installer-linux-VERSION/ and
+# `--flash` is the release build of the helper (cargo build --release -p anathema-flash). Output:
+# $CARGO_TARGET_DIR (default installers/linux/target)/package/anathema-installer-linux-VERSION/ and
 # Anathema-linux-VERSION.tar.gz beside it.
 set -euo pipefail
 
-# the same pin as installers/windows/Bridge/src/wsl.rs (CI packages a stand-in bundle to check the layout)
-sha=${ANATHEMA_TEST_BUNDLE_SHA:-22227adf6f9d56e240820e3760735165854f2d712b6e04371ddae3156014d3ed}
 here=$(cd -- "$(dirname -- "$0")" && pwd)
-bundle= profile=release
+flash= profile=release
+usage() { echo "usage: package.sh --flash PATH/TO/anathema-flash [--debug]" >&2; exit 2; }
 while (($#)); do
     case $1 in
-        --bundle) bundle=${2:?--bundle needs a file}; shift 2 ;;
+        --flash) flash=${2:?--flash needs a file}; shift 2 ;;
         --debug) profile=debug; shift ;;
-        *) echo "usage: package.sh --bundle FILE [--debug]" >&2; exit 2 ;;
+        *) usage ;;
     esac
 done
-[[ -f $bundle ]] || { echo "usage: package.sh --bundle FILE [--debug]" >&2; exit 2; }
-echo "$sha  $bundle" | sha256sum -c --quiet || { echo "the bundle is not the pinned one" >&2; exit 1; }
+[[ -f $flash && -x $flash ]] || usage
 
 target=${CARGO_TARGET_DIR:-$here/target}
-mkdir -p "$target/package"
-work=$(mktemp -d "$target/package/unpack.XXXXXX")
-trap 'rm -rf -- "$work"' EXIT
-tar --no-same-owner -xzf "$bundle" -C "$work"
-src=$work/anathema-beta1
-commit=$(grep -oE -m1 '[0-9a-f]{40}' "$src/BUILD-INFO.txt")
-
 flags=(--manifest-path "$here/Cargo.toml")
 [[ $profile == release ]] && flags+=(--release)
-ANATHEMA_CORE_VERSION=$commit ANATHEMA_ASSETS_VERSION=$commit CARGO_TARGET_DIR=$target cargo build "${flags[@]}"
+CARGO_TARGET_DIR=$target cargo build "${flags[@]}"
 
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$here/Cargo.toml")
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$here/Cargo.toml" | head -n 1)
 name=anathema-installer-linux-$version
 out=$target/package/$name
 rm -rf -- "$out"
 mkdir -p "$out"
-install -m755 "$target/$profile/anathema-installer" "$src/anathema-core" "$out/"
-cp -a "$src/assets" "$src/BUILD-INFO.txt" "$out/"
+install -m755 "$target/$profile/anathema-installer" "$out/"
+install -m755 "$flash" "$out/anathema-flash"
 cp -a "$here/dist" "$out/dist"
 rm -f "$out/dist/make_icons.py"
-# our licence; the core's notices, then those of the crates this app links
+# our licence, then the notices of the code in the app and in the helper
 mkdir "$out/LICENSES"
 cp "$here/../../LICENSE" "$out/LICENSES/LICENSE"
-{ "$src/anathema-core" licenses && echo && cat "$here/THIRD_PARTY.md"; } > "$out/LICENSES/THIRD_PARTY.txt"
+cat "$here/THIRD_PARTY.md" > "$out/LICENSES/THIRD_PARTY.txt"
 tar -czf "$target/package/Anathema-linux-$version.tar.gz" -C "$target/package" "$name"
 "$here/../check-licenses.sh" "$target/package/Anathema-linux-$version.tar.gz" >&2
 echo "$out"

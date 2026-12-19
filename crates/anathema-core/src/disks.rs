@@ -131,82 +131,7 @@ pub fn list() -> Result<Vec<Disk>> {
     Ok(out)
 }
 
-#[cfg(target_os = "macos")]
-pub fn list() -> Result<Vec<Disk>> {
-    use plist::Value as P;
-    let plist = |args: &[&str]| -> Result<P> { Ok(P::from_reader(std::io::Cursor::new(output("/usr/sbin/diskutil", args)?))?) };
-    let s = |v: &P, k: &str| v.as_dictionary().and_then(|d| d.get(k)).and_then(P::as_string).unwrap_or_default().to_string();
-    let n = |v: &P, k: &str| v.as_dictionary().and_then(|d| d.get(k)).and_then(P::as_unsigned_integer).unwrap_or(0);
-    let b = |v: &P, k: &str| v.as_dictionary().and_then(|d| d.get(k)).and_then(P::as_boolean).unwrap_or(false);
-    let arr = |v: &P, k: &str| v.as_dictionary().and_then(|d| d.get(k)).and_then(P::as_array).cloned().unwrap_or_default();
-    let root = plist(&["info", "-plist", "/"])?;
-    let mut system = vec![s(&root, "ParentWholeDisk")];
-    for store in arr(&root, "APFSPhysicalStores") {
-        let id = s(&store, "APFSPhysicalStore");
-        system.push(id.trim_start_matches("disk").split('s').next().map(|x| format!("disk{x}")).unwrap_or_default());
-    }
-    let mut out = Vec::new();
-    for w in arr(&plist(&["list", "-plist", "physical"])?, "AllDisksAndPartitions") {
-        let id = s(&w, "DeviceIdentifier");
-        let info = plist(&["info", "-plist", &id])?;
-        let mut d = Disk {
-            id: id.clone(),
-            path: format!("/dev/r{id}"),
-            model: s(&info, "MediaName"),
-            size: n(&info, "TotalSize"),
-            bus: s(&info, "BusProtocol").to_lowercase(),
-            removable: b(&info, "RemovableMediaOrExternalDevice") && !b(&info, "Internal"),
-            system: system.contains(&id),
-            ..Default::default()
-        };
-        for p in arr(&w, "Partitions") {
-            d.partitions.push(json!({"id": s(&p, "DeviceIdentifier"), "size": n(&p, "Size")}));
-            let m = s(&p, "MountPoint");
-            if !m.is_empty() {
-                d.volumes.push(m);
-            }
-        }
-        out.push(d);
-    }
-    Ok(out)
-}
-
-#[cfg(windows)]
-pub fn list() -> Result<Vec<Disk>> {
-    const SCRIPT: &str = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; \
-        ConvertTo-Json -Depth 4 -Compress -InputObject @(Get-Disk | ForEach-Object { $d=$_; \
-        $p=@(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue); [pscustomobject]@{ \
-        n=$d.Number; model=$d.FriendlyName; size=$d.Size; bus=[string]$d.BusType; system=($d.IsSystem -or $d.IsBoot); \
-        parts=@($p | ForEach-Object { [pscustomobject]@{id=[string]$_.PartitionNumber; size=$_.Size; letter=[string]$_.DriveLetter} }) } })";
-    let raw = output("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", SCRIPT])?;
-    let v: Value = serde_json::from_slice(&raw).context("reading the disk list from PowerShell")?;
-    let mut out = Vec::new();
-    for d in v.as_array().into_iter().flatten() {
-        let num = d["n"].as_u64().context("disk without a number")?;
-        let bus = d["bus"].as_str().unwrap_or_default().to_lowercase();
-        let mut disk = Disk {
-            id: format!("PhysicalDrive{num}"),
-            path: format!("\\\\.\\PhysicalDrive{num}"),
-            model: d["model"].as_str().unwrap_or_default().to_string(),
-            size: d["size"].as_u64().unwrap_or(0),
-            removable: bus == "usb" || bus == "sd" || bus == "mmc",
-            bus,
-            system: d["system"].as_bool().unwrap_or(true),
-            ..Default::default()
-        };
-        for p in d["parts"].as_array().into_iter().flatten() {
-            disk.partitions.push(json!({"id": p["id"], "size": p["size"]}));
-            let l = p["letter"].as_str().unwrap_or_default().trim_matches('\0');
-            if !l.is_empty() {
-                disk.volumes.push(format!("{l}:"));
-            }
-        }
-        out.push(disk);
-    }
-    Ok(out)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(target_os = "linux"))]
 pub fn list() -> Result<Vec<Disk>> {
     anyhow::bail!("listing disks is not supported on this system")
 }
@@ -217,12 +142,6 @@ pub fn release(d: &Disk) -> Result<()> {
         for at in &d.volumes {
             output("umount", &[at]).with_context(|| format!("unmounting {at}"))?;
         }
-    } else if cfg!(target_os = "macos") {
-        output("/usr/sbin/diskutil", &["unmountDisk", &format!("/dev/{}", d.id)])?;
-    } else if cfg!(windows) && !d.partitions.is_empty() {
-        let n = d.id.trim_start_matches("PhysicalDrive");
-        let script = format!("$ErrorActionPreference='Stop'; Clear-Disk -Number {n} -RemoveData -RemoveOEM -Confirm:$false");
-        output("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script])?;
     }
     Ok(())
 }

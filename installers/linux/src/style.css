@@ -52,7 +52,7 @@ button.pbtn.danger:disabled { background-color: #EFEFF0; color: #55555A; }
 /* the keyboard focus ring: 2 px red, 3 px outside the border (and outside the ring) */
 button.pbtn:focus-visible { outline: 2px solid #D7191F; outline-offset: 3px; }
 button.pbtn.ring:focus-visible { outline: 2px solid #D7191F; outline-offset: 8px; }
-checkbutton.tick:focus-visible, button.card:focus-visible { outline: 2px solid #D7191F; outline-offset: 3px; }
+button.card:focus-visible { outline: 2px solid #D7191F; outline-offset: 3px; }
 label.headline:focus, label.headline:focus-visible { outline: none; }
 
 /* links (5.2) */
@@ -79,21 +79,12 @@ entry.pfield placeholder, entry.pfield text placeholder { color: #55555A; }
 entry.pfield:focus-within { outline: 2px solid #D7191F; outline-offset: 3px; }
 entry.pfield selection { background-color: #111111; color: #FFFFFF; }
 
-/* ticks (5.4): the square is drawn in code, the toolkit's own box is flattened away */
-checkbutton.tick { padding: 4px 0; border-spacing: 0; min-height: 0; background: none; box-shadow: none; }
-checkbutton.tick check { -gtk-icon-size: 0px; min-width: 0; min-height: 0; margin: 0; padding: 0; border: none; background: none; box-shadow: none; -gtk-icon-source: none; }
 
 /* notices (5.3) */
 .notice { padding-left: 12px; border-left: 4px solid #111111; }
 .notice-warn { border-left-color: #D7191F; }
 .notice-note { border-left-color: #111111; }
 
-/* verdict chips (5.6) */
-.chip { padding: 4px 9px; border-radius: 0; border: none; }
-.chip-works { background-color: #C6F04E; }
-.chip-partly { background-color: #111111; }
-.chip-no { background-color: #4C070B; }
-.chip-untested { background-color: #EFEFF0; }
 
 /* drive cards (5.11) */
 button.card, .card {

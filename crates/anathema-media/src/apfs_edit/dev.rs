@@ -35,30 +35,6 @@ fn pread(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
 fn pwrite(f: &File, buf: &[u8], off: u64) -> std::io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(f, buf, off)
 }
-#[cfg(windows)]
-fn pread(f: &File, mut buf: &mut [u8], mut off: u64) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        let n = f.seek_read(buf, off)?;
-        if n == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        buf = &mut buf[n..];
-        off += n as u64;
-    }
-    Ok(())
-}
-#[cfg(windows)]
-fn pwrite(f: &File, mut buf: &[u8], mut off: u64) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        let n = f.seek_write(buf, off)?;
-        buf = &buf[n..];
-        off += n as u64;
-    }
-    Ok(())
-}
-
 impl Dev {
     /// `len` = 0: up to the end of the file.
     pub fn open(path: &Path, base: u64, len: u64, writable: bool) -> Result<Self> {

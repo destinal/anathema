@@ -1,6 +1,6 @@
 # Third-party code
 
-Rust libraries linked into the Linux installer to check the signature on an update.
+Rust libraries linked into `anathema-flash`, the program that ships beside the Linux installer and checks the signature on the download.
 
 ## ed25519-dalek 2.2.0 (BSD-3-Clause)
 

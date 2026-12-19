@@ -1,4 +1,4 @@
-# Online installer for 27.3 (26C5056a)
+# Online installer for macOS 27.3
 
 This experimental **1,536 MiB** UEFI image boots Debian into a text installer. A nominal 2 GB USB
 is sufficient. The target PC needs no installed OS and no second computer during installation.
@@ -26,7 +26,7 @@ catalog after license review. The engine fetches the matching kernel kit (KDK) i
 ## Install on a blank test drive
 
 **4** lists only empty, fixed SATA or NVMe devices with a serial number, 512-byte logical
-sectors and at least 172 GiB (a nominal 256 GB SSD is a practical choice). The installer
+sectors and at least 103 GiB (a nominal 256 GB SSD is a practical choice). The installer
 refuses USB, hot-plug, read-only, partitioned, mounted or signature-bearing targets.
 A disk containing an empty GPT still counts as partitioned. Do not use a disk with data to keep.
 
@@ -48,6 +48,46 @@ prepared disk. The temporary encryption key is disposable. There is no resume af
 The installer will refuse the partially partitioned disk on retry. Successful readback does
 not establish that macOS can boot on a given PC. During QEMU shutdown Debian reported that the
 read-only live medium was still busy after the temporary build volume was detached, then powered off.
+
+## Install on a USB drive (experimental)
+
+Two extra menu items for people without a spare internal SSD. Menu **4** is unchanged and still
+refuses USB drives.
+
+**6** installs onto an empty USB drive. It needs a second USB drive, because the installer refuses
+the stick it booted from. The target follows the same rules as **4** (empty, 512-byte sectors, a
+serial number, no partitions, signatures or mounts, and the minimum size). The erase phrase is
+`ERASE USB <name> <serial tail>`. If the installer cannot tell which disk it booted from, the list is
+empty. No UEFI boot entry is written for a USB target.
+
+**7** (experimental) installs onto the stick the installer booted from. Lay the stick out as the
+installer's EFI partition followed by exactly one more partition (for example an empty exFAT data
+partition) of at least the minimum size. **7** replaces only that last partition with the EFI
+partition, the system partition (size chosen as in menu 4) and the scratch space. It never rewrites the
+partition table from scratch and refuses unless that partition is unmounted, not busy and large
+enough. The erase phrase is `ERASE PARTITION <name> <serial tail>`. The installer partition is kept.
+
+Afterwards the stick has two EFI partitions. The installer's GRUB menu gains **Boot Anathema macOS
+installed on this USB**, which finds `/anathema/xkernel` on the new partition and chainloads its loader.
+Verified on real hardware so far: menu **7** picks the right partition on a stick. Not verified: the
+partition rewrite, the GRUB chainload, and macOS booting from USB. Menu 7 stays marked experimental
+until one end-to-end run has passed.
+
+## Install beside other systems (menu 8)
+
+Menu **8** installs into unallocated space on an internal GPT disk (or into one empty partition you pick) and keeps
+everything else: Windows, Linux or data. It only adds partitions inside that space, never writes a new partition
+table, never moves, resizes or deletes existing partitions, and checks after the partitioning that every existing
+entry is identical. The only entry it ever deletes is the empty partition you chose (no filesystem signature, first
+MiB all zeros, not a boot, reserved or recovery partition). It lists the partitions that are kept before it asks for
+the confirmation phrase (`INSTALL BESIDE <disk> <serial tail>`). It needs about 101 GiB of free space (200 MiB boot
+partition, 40 GiB or more for macOS, 60 GiB of temporary build area that is removed again) and shares the macOS size
+choice with menu 4.
+
+The boot partition is Anathema's own: a new 200 MiB EFI partition is added, and a UEFI entry "Anathema" is created
+without touching BootOrder. It is set as BootNext, so the first restart boots it, and after that the firmware's own
+order applies (pick it in the boot menu, or reorder it with `efibootmgr`/the firmware setup). Windows' boot manager and
+its EFI partition are not modified. Safe rules after miguel's #135.
 
 ## Rebuild
 
@@ -71,10 +111,11 @@ The Debian packages come from signed trixie repositories, so builds on different
 
 ## Disk layout
 
-A 200 MiB EFI partition, then the system container, then an encrypted scratch partition of 100 GiB. The container
-takes everything else up to 512 GiB. Scratch holds the download, the unpacked installer, the translated programs
-and the image while it is built, and is deleted at the end, so its space stays unallocated. Only the used front
-of the container is written and read back.
+A 200 MiB EFI partition, then the system container (you choose its size: 40 GiB minimum, 64 GiB standard, or all
+that fits up to 512 GiB), then an encrypted scratch partition of at least 60 GiB. Scratch holds the download (10 GB with the
+range fetch), the unpacked installer, the translated programs and the compression spill while the volume is built, and
+is deleted at the end, so its space stays unallocated. The engine writes the volume straight onto its partition
+(`build --target`), so no image is kept in scratch; a full install peaked at 52.3 GiB of scratch.
 
 ## Tests
 

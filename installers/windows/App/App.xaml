@@ -1,0 +1,356 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Application
+    x:Class="Anathema.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    RequestedTheme="Light">
+
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+            </ResourceDictionary.MergedDictionaries>
+
+            <!-- DESIGN.md 2.1 colour tokens -->
+            <SolidColorBrush x:Key="DeskBrush" Color="#D1D1D2" />
+            <SolidColorBrush x:Key="PaperBrush" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="InkBrush" Color="#111111" />
+            <SolidColorBrush x:Key="Ink2Brush" Color="#3A3A3C" />
+            <SolidColorBrush x:Key="MutedBrush" Color="#55555A" />
+            <SolidColorBrush x:Key="LineBrush" Color="#BDBDBF" />
+            <SolidColorBrush x:Key="PaleBrush" Color="#EFEFF0" />
+            <SolidColorBrush x:Key="RedBrush" Color="#D7191F" />
+            <SolidColorBrush x:Key="RedDarkBrush" Color="#AB1016" />
+            <SolidColorBrush x:Key="OnRedBrush" Color="#FFF6F3" />
+
+            <!-- DESIGN.md 2.2 typefaces. The bold Pixelify Sans is its own file; the list gives two names for it. -->
+            <FontFamily x:Key="SysFont">ms-appx:///Assets/Fonts/PixelifySans.ttf#Pixelify Sans</FontFamily>
+            <FontFamily x:Key="SysFontBold">ms-appx:///Assets/Fonts/PixelifySans-600.ttf#Pixelify Sans SemiBold, ms-appx:///Assets/Fonts/PixelifySans-600.ttf#Pixelify Sans</FontFamily>
+            <FontFamily x:Key="VoiceFont">ms-appx:///Assets/Fonts/EBGaramondCond.ttf#EB Garamond Cond</FontFamily>
+            <FontFamily x:Key="MonoFont">ms-appx:///Assets/Fonts/MartianMono.ttf#Martian Mono SemiExpanded</FontFamily>
+
+            <!-- Text: system voice (Pixelify Sans, ligatures off) -->
+            <Style x:Key="SysBase" TargetType="TextBlock">
+                <Setter Property="FontFamily" Value="{StaticResource SysFont}" />
+                <Setter Property="Typography.StandardLigatures" Value="False" />
+                <Setter Property="Typography.ContextualLigatures" Value="False" />
+                <Setter Property="TextWrapping" Value="Wrap" />
+                <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
+            </Style>
+            <Style x:Key="SysBrand" TargetType="TextBlock" BasedOn="{StaticResource SysBase}">
+                <Setter Property="FontFamily" Value="{StaticResource SysFontBold}" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+                <Setter Property="FontSize" Value="21" />
+            </Style>
+            <Style x:Key="SysCaption" TargetType="TextBlock" BasedOn="{StaticResource SysBase}">
+                <Setter Property="FontFamily" Value="{StaticResource SysFontBold}" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+                <Setter Property="FontSize" Value="18" />
+            </Style>
+            <Style x:Key="SysBody" TargetType="TextBlock" BasedOn="{StaticResource SysBase}">
+                <Setter Property="FontSize" Value="16" />
+            </Style>
+            <Style x:Key="SysBodyBold" TargetType="TextBlock" BasedOn="{StaticResource SysBase}">
+                <Setter Property="FontFamily" Value="{StaticResource SysFontBold}" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+                <Setter Property="FontSize" Value="16" />
+            </Style>
+            <Style x:Key="SysLabel" TargetType="TextBlock" BasedOn="{StaticResource SysBase}">
+                <Setter Property="FontSize" Value="15" />
+                <Setter Property="Foreground" Value="{StaticResource MutedBrush}" />
+            </Style>
+            <Style x:Key="SysLabelInk2" TargetType="TextBlock" BasedOn="{StaticResource SysBase}">
+                <Setter Property="FontSize" Value="15" />
+                <Setter Property="Foreground" Value="{StaticResource Ink2Brush}" />
+            </Style>
+            <Style x:Key="SysSmall" TargetType="TextBlock" BasedOn="{StaticResource SysBase}">
+                <Setter Property="FontSize" Value="14" />
+                <Setter Property="Foreground" Value="{StaticResource MutedBrush}" />
+            </Style>
+            <!-- Inside buttons the colour comes from the button, so no Foreground here -->
+            <Style x:Key="SysButtonText" TargetType="TextBlock">
+                <Setter Property="FontFamily" Value="{StaticResource SysFontBold}" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+                <Setter Property="FontSize" Value="17" />
+                <Setter Property="Typography.StandardLigatures" Value="False" />
+                <Setter Property="Typography.ContextualLigatures" Value="False" />
+            </Style>
+            <Style x:Key="LinkText" TargetType="TextBlock">
+                <Setter Property="FontFamily" Value="{StaticResource SysFont}" />
+                <Setter Property="FontSize" Value="15" />
+                <Setter Property="TextDecorations" Value="Underline" />
+                <Setter Property="Typography.StandardLigatures" Value="False" />
+                <Setter Property="Typography.ContextualLigatures" Value="False" />
+            </Style>
+
+            <!-- Text: our voice (EB Garamond Cond), line height = round(size x 1.17) -->
+            <Style x:Key="VoiceBase" TargetType="TextBlock">
+                <Setter Property="FontFamily" Value="{StaticResource VoiceFont}" />
+                <Setter Property="TextWrapping" Value="Wrap" />
+                <Setter Property="LineStackingStrategy" Value="BlockLineHeight" />
+                <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
+            </Style>
+            <Style x:Key="VoiceHeadline" TargetType="TextBlock" BasedOn="{StaticResource VoiceBase}">
+                <Setter Property="FontSize" Value="52" />
+                <Setter Property="LineHeight" Value="61" />
+                <Setter Property="TextWrapping" Value="NoWrap" />
+                <Setter Property="TextAlignment" Value="Right" />
+            </Style>
+            <Style x:Key="VoiceLead" TargetType="TextBlock" BasedOn="{StaticResource VoiceBase}">
+                <Setter Property="FontSize" Value="34" />
+                <Setter Property="LineHeight" Value="40" />
+            </Style>
+            <Style x:Key="VoiceState" TargetType="TextBlock" BasedOn="{StaticResource VoiceBase}">
+                <Setter Property="FontSize" Value="30" />
+                <Setter Property="LineHeight" Value="35" />
+            </Style>
+            <Style x:Key="VoiceItem" TargetType="TextBlock" BasedOn="{StaticResource VoiceBase}">
+                <Setter Property="FontSize" Value="24" />
+                <Setter Property="LineHeight" Value="28" />
+            </Style>
+            <Style x:Key="VoiceTitle" TargetType="TextBlock" BasedOn="{StaticResource VoiceBase}">
+                <Setter Property="FontSize" Value="22" />
+                <Setter Property="LineHeight" Value="26" />
+                <Setter Property="Foreground" Value="{StaticResource Ink2Brush}" />
+                <Setter Property="MaxWidth" Value="640" />
+                <Setter Property="HorizontalAlignment" Value="Left" />
+            </Style>
+            <Style x:Key="VoiceBody" TargetType="TextBlock" BasedOn="{StaticResource VoiceBase}">
+                <Setter Property="FontSize" Value="20" />
+                <Setter Property="LineHeight" Value="23" />
+                <Setter Property="Foreground" Value="{StaticResource Ink2Brush}" />
+                <Setter Property="MaxWidth" Value="640" />
+                <Setter Property="HorizontalAlignment" Value="Left" />
+            </Style>
+            <Style x:Key="VoiceSmall" TargetType="TextBlock" BasedOn="{StaticResource VoiceBase}">
+                <Setter Property="FontSize" Value="18" />
+                <Setter Property="LineHeight" Value="21" />
+                <Setter Property="Foreground" Value="{StaticResource MutedBrush}" />
+                <Setter Property="MaxWidth" Value="640" />
+                <Setter Property="HorizontalAlignment" Value="Left" />
+            </Style>
+            <Style x:Key="MonoText" TargetType="TextBox">
+                <Setter Property="FontFamily" Value="{StaticResource MonoFont}" />
+                <Setter Property="FontSize" Value="12" />
+                <Setter Property="IsReadOnly" Value="True" />
+                <Setter Property="TextWrapping" Value="Wrap" />
+                <Setter Property="AcceptsReturn" Value="True" />
+                <Setter Property="Background" Value="{StaticResource PaperBrush}" />
+                <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource LineBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="0" />
+                <Setter Property="Padding" Value="8" />
+            </Style>
+
+            <!-- Buttons (DESIGN.md 5.1, states 2.5) -->
+            <Style x:Key="PixelButton" TargetType="Button">
+                <Setter Property="Background" Value="{StaticResource PaperBrush}" />
+                <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource InkBrush}" />
+                <Setter Property="BorderThickness" Value="2" />
+                <Setter Property="Padding" Value="16,6,16,8" />
+                <Setter Property="MinHeight" Value="38" />
+                <Setter Property="MinWidth" Value="78" />
+                <Setter Property="UseSystemFocusVisuals" Value="False" />
+                <Setter Property="FocusVisualPrimaryBrush" Value="{StaticResource RedBrush}" />
+                <Setter Property="FocusVisualPrimaryThickness" Value="2" />
+                <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+                <Setter Property="FocusVisualMargin" Value="-5" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Root"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="10">
+                                <ContentPresenter x:Name="Presenter"
+                                                  Padding="{TemplateBinding Padding}"
+                                                  Foreground="{TemplateBinding Foreground}"
+                                                  Content="{TemplateBinding Content}"
+                                                  ContentTemplate="{TemplateBinding ContentTemplate}"
+                                                  HorizontalContentAlignment="Center"
+                                                  VerticalContentAlignment="Center" />
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="Root.Background" Value="{StaticResource PaleBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <VisualState.Setters>
+                                                <Setter Target="Root.Background" Value="{StaticResource InkBrush}" />
+                                                <Setter Target="Presenter.Foreground" Value="{StaticResource PaperBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Disabled">
+                                            <VisualState.Setters>
+                                                <Setter Target="Root.Background" Value="{StaticResource PaleBrush}" />
+                                                <Setter Target="Root.BorderBrush" Value="{StaticResource LineBrush}" />
+                                                <Setter Target="Presenter.Foreground" Value="{StaticResource MutedBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <Style x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource PixelButton}">
+                <Setter Property="Background" Value="{StaticResource RedBrush}" />
+                <Setter Property="Foreground" Value="{StaticResource OnRedBrush}" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Root"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="10">
+                                <ContentPresenter x:Name="Presenter"
+                                                  Padding="{TemplateBinding Padding}"
+                                                  Foreground="{TemplateBinding Foreground}"
+                                                  Content="{TemplateBinding Content}"
+                                                  ContentTemplate="{TemplateBinding ContentTemplate}"
+                                                  HorizontalContentAlignment="Center"
+                                                  VerticalContentAlignment="Center" />
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="Root.Background" Value="{StaticResource RedDarkBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <VisualState.Setters>
+                                                <Setter Target="Root.Background" Value="{StaticResource InkBrush}" />
+                                                <Setter Target="Presenter.Foreground" Value="{StaticResource PaperBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Disabled">
+                                            <VisualState.Setters>
+                                                <Setter Target="Root.Background" Value="{StaticResource PaleBrush}" />
+                                                <Setter Target="Root.BorderBrush" Value="{StaticResource LineBrush}" />
+                                                <Setter Target="Presenter.Foreground" Value="{StaticResource MutedBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- The ring around the one primary button: 2 px paper gap, then 3 px ink at radius 15 -->
+            <Style x:Key="RingBorder" TargetType="Border">
+                <Setter Property="BorderBrush" Value="{StaticResource InkBrush}" />
+                <Setter Property="BorderThickness" Value="3" />
+                <Setter Property="CornerRadius" Value="15" />
+                <Setter Property="Padding" Value="2" />
+                <Setter Property="Background" Value="{StaticResource PaperBrush}" />
+            </Style>
+
+            <!-- Link (DESIGN.md 5.2) -->
+            <Style x:Key="LinkButton" TargetType="Button">
+                <Setter Property="Foreground" Value="{StaticResource Ink2Brush}" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Padding" Value="4,2,4,2" />
+                <Setter Property="MinHeight" Value="28" />
+                <Setter Property="UseSystemFocusVisuals" Value="False" />
+                <Setter Property="FocusVisualPrimaryBrush" Value="{StaticResource RedBrush}" />
+                <Setter Property="FocusVisualPrimaryThickness" Value="2" />
+                <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+                <Setter Property="FocusVisualMargin" Value="-3" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Root" Background="{TemplateBinding Background}">
+                                <ContentPresenter x:Name="Presenter"
+                                                  Padding="{TemplateBinding Padding}"
+                                                  Foreground="{TemplateBinding Foreground}"
+                                                  Content="{TemplateBinding Content}"
+                                                  VerticalContentAlignment="Center" />
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="Presenter.Foreground" Value="{StaticResource InkBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <VisualState.Setters>
+                                                <Setter Target="Presenter.Foreground" Value="{StaticResource RedBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Disabled">
+                                            <VisualState.Setters>
+                                                <Setter Target="Presenter.Foreground" Value="{StaticResource MutedBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Drive card (DESIGN.md 5.11) -->
+            <Style x:Key="CardButton" TargetType="Button">
+                <Setter Property="Background" Value="{StaticResource PaperBrush}" />
+                <Setter Property="Foreground" Value="{StaticResource InkBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource LineBrush}" />
+                <Setter Property="BorderThickness" Value="2" />
+                <Setter Property="Padding" Value="14,10,14,12" />
+                <Setter Property="HorizontalAlignment" Value="Stretch" />
+                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                <Setter Property="UseSystemFocusVisuals" Value="False" />
+                <Setter Property="FocusVisualPrimaryBrush" Value="{StaticResource RedBrush}" />
+                <Setter Property="FocusVisualPrimaryThickness" Value="2" />
+                <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+                <Setter Property="FocusVisualMargin" Value="-5" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Root"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}">
+                                <ContentPresenter x:Name="Presenter"
+                                                  Padding="{TemplateBinding Padding}"
+                                                  Content="{TemplateBinding Content}"
+                                                  HorizontalContentAlignment="Stretch"
+                                                  VerticalContentAlignment="Center" />
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="Root.Background" Value="{StaticResource PaleBrush}" />
+                                                <Setter Target="Root.BorderBrush" Value="{StaticResource InkBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <VisualState.Setters>
+                                                <Setter Target="Root.Background" Value="{StaticResource PaleBrush}" />
+                                                <Setter Target="Root.BorderBrush" Value="{StaticResource InkBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

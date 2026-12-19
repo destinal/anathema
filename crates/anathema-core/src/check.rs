@@ -114,53 +114,7 @@ fn probe() -> Result<Hardware> {
     Ok(hw)
 }
 
-#[cfg(windows)]
-fn probe() -> Result<Hardware> {
-    const SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; \
-        $c=Get-CimInstance Win32_Processor | Select-Object -First 1; \
-        $sb=$null; $v=Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State'; if($v){$sb=[bool]$v.UEFISecureBootEnabled}; \
-        [pscustomobject]@{ vendor=$c.Manufacturer; desc=$c.Description; name=$c.Name; \
-        ram=(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory; uefi=($env:firmware_type -eq 'UEFI'); secure=$sb; \
-        pci=@(Get-CimInstance Win32_PnPEntity | Where-Object { $_.PNPDeviceID -like 'PCI\\*' } | ForEach-Object { \
-        [pscustomobject]@{ name=$_.Name; cc=[string]($_.CompatibleID | Where-Object { $_ -match 'CC_[0-9A-F]{6}' } | Select-Object -First 1); id=$_.PNPDeviceID } }) } | ConvertTo-Json -Depth 3 -Compress";
-    let o = std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]).output().context("running PowerShell")?;
-    let v: Value = serde_json::from_slice(&o.stdout).context("reading the hardware list from PowerShell")?;
-    let mut hw = Hardware::default();
-    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
-    hw.cpu_vendor = s(&v["vendor"]);
-    hw.cpu_name = s(&v["name"]).trim().to_string();
-    // "Intel64 Family 6 Model 60 Stepping 3"
-    let desc = s(&v["desc"]);
-    let after = |k: &str| desc.split_whitespace().skip_while(|w| *w != k).nth(1).and_then(|n| n.parse().ok()).unwrap_or(0);
-    hw.cpu_family = after("Family");
-    hw.cpu_model = after("Model");
-    hw.ram = v["ram"].as_u64().unwrap_or(0);
-    hw.uefi = v["uefi"].as_bool();
-    hw.secure_boot = v["secure"].as_bool();
-    for p in v["pci"].as_array().into_iter().flatten() {
-        let (id, cc) = (s(&p["id"]), s(&p["cc"]));
-        // the instance id ends in a per-device serial: only the vendor and device numbers are kept
-        let part = |text: &str, k: &str, n: usize| text.find(k).and_then(|i| text.get(i + k.len()..i + k.len() + n)).and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(0);
-        hw.pci.push(Pci { class: part(&cc, "CC_", 6), vendor: part(&id, "VEN_", 4) as u16, device: part(&id, "DEV_", 4) as u16, name: s(&p["name"]) });
-    }
-    Ok(hw)
-}
-
-#[cfg(target_os = "macos")]
-fn probe() -> Result<Hardware> {
-    // a Mac is where the stick is built, not where it boots
-    let sysctl = |k: &str| {
-        std::process::Command::new("/usr/sbin/sysctl").args(["-n", k]).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
-    };
-    let mut hw = Hardware { cpu_name: sysctl("machdep.cpu.brand_string"), cpu_vendor: sysctl("machdep.cpu.vendor"), ram: sysctl("hw.memsize").parse().context("hw.memsize")?, ..Default::default() };
-    if hw.cpu_vendor.is_empty() {
-        hw.cpu_vendor = "Apple".into();
-    }
-    ev::warn("this is a Mac: build the stick here, but run `check` on the PC that will boot it");
-    Ok(hw)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(target_os = "linux"))]
 fn probe() -> Result<Hardware> {
     anyhow::bail!("checking hardware is not supported on this system")
 }

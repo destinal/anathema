@@ -381,16 +381,6 @@ impl Out {
             use std::os::unix::fs::FileExt;
             self.f.write_all_at(buf, off)?;
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::FileExt;
-            let mut done = 0;
-            while done < buf.len() {
-                let n = self.f.seek_write(&buf[done..], off + done as u64)?;
-                ensure!(n > 0, "short write");
-                done += n;
-            }
-        }
         Ok(())
     }
     fn block(&self, addr: u64, buf: &[u8]) -> Result<()> {

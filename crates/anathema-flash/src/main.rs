@@ -1,0 +1,193 @@
+//! anathema-flash: puts the Anathema online installer on a USB drive.
+//!
+//!   anathema-flash                     the terminal app (same as `tui`)
+//!   anathema-flash disks [--json]      list drives and say which may be written
+//!   anathema-flash fetch [--json]      download and check the signed image (no privileges)
+//!   anathema-flash write --json ...    write and check it (administrator); what the apps run
+//!
+//! `--json` prints one event per line (apps/shared/CONTRACT.md); without it the same events print as text.
+
+mod tui;
+#[cfg(debug_assertions)]
+mod testrelease;
+
+use anathema_flash::event::{Event, Failure, JsonLines, Sink};
+use anathema_flash::flow::{self, Env, WriteRequest};
+use anathema_flash::safety::{Picked, Policy};
+use anathema_flash::{platform, MIN_DRIVE_BYTES};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+const USAGE: &str = "usage:
+  anathema-flash [tui] [--version X.Y.Z] [--base URL-OR-FOLDER] [--cache DIR]
+  anathema-flash disks [--json] [--allow-fixed]
+  anathema-flash fetch [--json] [--version X.Y.Z] [--base URL-OR-FOLDER] [--cache DIR]
+  anathema-flash write [--json] --image FILE --sha256 HEX (--disk ID --model NAME --size BYTES --confirm NAME [--allow-fixed] | --to-file FILE)
+";
+
+struct Plain;
+
+impl Sink for Plain {
+    fn emit(&mut self, e: Event) {
+        match e {
+            Event::Step { title, .. } => println!("\n{title}"),
+            Event::Progress { done, total, .. } => {
+                if total > 0 {
+                    eprint!("\r  {:>5.1}%  {:.0} / {:.0} MB   ", done as f64 * 100.0 / total as f64, done as f64 / 1e6, total as f64 / 1e6);
+                    if done >= total {
+                        eprintln!();
+                    }
+                }
+            }
+            Event::Log(t) => println!("  {t}"),
+            Event::Warn(t) => println!("  warning: {t}"),
+            Event::Disk { disk } => {
+                let size = disk["size"].as_u64().unwrap_or(0) as f64 / 1e9;
+                let ok = disk["ok"].as_bool().unwrap_or(false);
+                println!(
+                    "  {:<16} {:>7.1} GB  {:<5} {}{}",
+                    disk["id"].as_str().unwrap_or(""),
+                    size,
+                    disk["bus"].as_str().unwrap_or(""),
+                    disk["model"].as_str().unwrap_or(""),
+                    if ok { String::new() } else { format!("   (not offered: {})", disk["why"].as_str().unwrap_or("")) }
+                );
+            }
+            Event::Fetched { path, version, .. } => println!("\nthe image of {version} is ready: {path}"),
+            Event::Next(steps) => {
+                println!("\nDone. Next:");
+                for (i, s) in steps.iter().enumerate() {
+                    println!("  {}. {s}", i + 1);
+                }
+            }
+            Event::Error { text, hint, .. } => eprintln!("\nerror: {text}\n{hint}"),
+            Event::Done => {}
+        }
+    }
+}
+
+struct Args {
+    flags: HashMap<String, String>,
+    switches: Vec<String>,
+}
+
+impl Args {
+    fn parse(list: &[String]) -> Result<Args, String> {
+        const SWITCHES: &[&str] = &["json", "allow-fixed"];
+        let (mut flags, mut switches) = (HashMap::new(), Vec::new());
+        let mut it = list.iter();
+        while let Some(a) = it.next() {
+            let k = a.strip_prefix("--").ok_or_else(|| format!("unexpected `{a}`"))?;
+            if SWITCHES.contains(&k) {
+                switches.push(k.to_string());
+            } else {
+                flags.insert(k.to_string(), it.next().ok_or_else(|| format!("`--{k}` needs a value"))?.clone());
+            }
+        }
+        Ok(Args { flags, switches })
+    }
+    fn get(&self, k: &str) -> Option<&str> {
+        self.flags.get(k).map(String::as_str)
+    }
+    fn has(&self, k: &str) -> bool {
+        self.switches.iter().any(|s| s == k)
+    }
+}
+
+fn sink(json: bool) -> Box<dyn Sink> {
+    if json {
+        Box::new(JsonLines)
+    } else {
+        Box::new(Plain)
+    }
+}
+
+fn report(out: &mut dyn Sink, r: Result<(), Failure>) -> i32 {
+    match r {
+        Ok(()) => 0,
+        Err(f) => {
+            out.emit(f.event());
+            1
+        }
+    }
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let (cmd, rest) = match argv.first().map(String::as_str) {
+        None => ("tui", &argv[..]),
+        Some(c) if c.starts_with("--") => ("tui", &argv[..]),
+        Some(c) => (c, &argv[1..]),
+    };
+    if matches!(cmd, "help" | "-h" | "--help") {
+        print!("{USAGE}");
+        return;
+    }
+    let args = match Args::parse(rest) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    let code = match cmd {
+        "tui" => tui::run(args.get("version").map(String::from), args.get("base").map(String::from), args.get("cache").map(PathBuf::from)),
+        "disks" => {
+            let mut out = sink(args.has("json"));
+            let policy = Policy { allow_fixed: args.has("allow-fixed"), image_len: MIN_DRIVE_BYTES };
+            let r = flow::list_disks(&Env::system(), &policy, out.as_mut());
+            report(out.as_mut(), r)
+        }
+        "fetch" => {
+            let mut out = sink(args.has("json"));
+            let cache = args.get("cache").map(PathBuf::from).unwrap_or_else(platform::default_cache);
+            #[allow(unused_mut)]
+            let (mut version, mut base) = (args.get("version").map(String::from), args.get("base").map(String::from));
+            // debug builds only: the apps pass nothing, the test run sets these
+            #[cfg(debug_assertions)]
+            {
+                version = version.or_else(|| std::env::var("ANATHEMA_FLASH_VERSION").ok().filter(|v| !v.is_empty()));
+                base = base.or_else(|| std::env::var("ANATHEMA_FLASH_BASE").ok().filter(|v| !v.is_empty()));
+            }
+            let r = flow::fetch(version.as_deref(), base.as_deref(), &cache, out.as_mut()).map(|_| ());
+            report(out.as_mut(), r)
+        }
+        "write" => write_cmd(&args),
+        #[cfg(debug_assertions)]
+        "test-release" => match testrelease::run(&PathBuf::from(args.get("out").unwrap_or("test-release")), args.get("version").unwrap_or("0.0.1"), args.get("mb").and_then(|m| m.parse().ok()).unwrap_or(24)) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+        other => {
+            eprintln!("unknown command `{other}`\n{USAGE}");
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+fn write_cmd(args: &Args) -> i32 {
+    let mut out = sink(args.has("json"));
+    let (Some(image), Some(sha)) = (args.get("image"), args.get("sha256")) else {
+        eprintln!("write needs --image and --sha256\n{USAGE}");
+        return 2;
+    };
+    let image = PathBuf::from(image);
+    if let Some(to) = args.get("to-file") {
+        let r = flow::write_file(&image, sha, &PathBuf::from(to), out.as_mut());
+        return report(out.as_mut(), r);
+    }
+    let (Some(disk), Some(confirm)) = (args.get("disk"), args.get("confirm")) else {
+        eprintln!("write needs --disk and --confirm, or --to-file\n{USAGE}");
+        return 2;
+    };
+    let len = image.metadata().map(|m| m.len()).unwrap_or(0);
+    let picked = Picked { id: disk.to_string(), model: args.get("model").unwrap_or_default().to_string(), size: args.get("size").and_then(|s| s.parse().ok()).unwrap_or(0) };
+    let policy = Policy { allow_fixed: args.has("allow-fixed"), image_len: len };
+    let req = WriteRequest { image: &image, sha256: sha, picked, confirm, policy };
+    let r = flow::write_disk(&Env::system(), &req, out.as_mut());
+    report(out.as_mut(), r)
+}
