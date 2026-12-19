@@ -20,6 +20,10 @@ pub struct Ctx {
     pub image_from_entries: bool,
     /// The clang m27aot compiles with: the installer's own (assets/clang/bin/clang[.exe], or --clang), else PATH.
     pub clang: Option<PathBuf>,
+    /// m27aot's backend (`--aot-backend`, root::BACKENDS)
+    pub aot_backend: String,
+    /// who makes the glue of a Cranelift build (`--aot-glue`, root::GLUES)
+    pub aot_glue: String,
     /// `--test-vm` (test machines only): the headless kexts, the boot marker and nocry-adbd, an unauthenticated
     /// root shell (assets/nocry-adbd)
     pub test_vm: bool,
@@ -173,10 +177,28 @@ pub fn run(a: &Args) -> Result<()> {
             Some(o) => return fail("args", format!("--image-from is entries or tree, not {o}"), ""),
         },
         clang: None,
+        aot_backend: a.opt("aot-backend").unwrap_or(root::BACKENDS[0]).to_string(),
+        aot_glue: String::new(),
         test_vm: a.flag("test-vm"),
     };
     let mut ctx = ctx;
     ctx.clang = a.path("clang").or_else(|| Some(ctx.assets.join("clang").join("bin").join(executable("clang"))).filter(|p| p.is_file()));
+    if !root::BACKENDS.contains(&ctx.aot_backend.as_str()) {
+        return fail("args", format!("--aot-backend is {}", root::BACKENDS.join(" or ")), "");
+    }
+    // the glue of a Cranelift build (entry stubs, tables, bridges): through clang when the caller brought one, as
+    // the release bundles do; by m27aot itself when there is none (an installer image without a compiler)
+    ctx.aot_glue = match a.opt("aot-glue") {
+        Some(g) if root::GLUES.contains(&g) => g.to_string(),
+        Some(_) => return fail("args", format!("--aot-glue is {}", root::GLUES.join(" or ")), ""),
+        None if ctx.clang.is_some() => "clang".to_string(),
+        None => "cranelift".to_string(),
+    };
+    if ctx.aot_backend == "c" || ctx.aot_glue == "clang" {
+        if ctx.clang.is_none() && a.opt("aot-glue").is_some() {
+            return fail("args", "--aot-glue clang needs a compiler", "pass --clang PATH, or leave --aot-glue out");
+        }
+    }
     let aot_mode = a.opt("aot").unwrap_or("all").to_string();
     if let Some(f) = aot_mode.strip_prefix("list:") {
         if !Path::new(f).is_file() {
@@ -246,6 +268,9 @@ pub fn run(a: &Args) -> Result<()> {
         need(ctx.assets.join(executable("m27aot")), "the m27aot recompiler")?;
         need(ctx.assets.join("rt/aot_rt.c.o"), "m27aot's runtime objects, built on macOS (tools/m27/rt-manifest.sh)")?;
         crate::rt::verify(&ctx.assets.join("rt"), a.flag("allow-dev-rt"))?;
+        root::check_backend(&ctx.assets.join(executable("m27aot")), &ctx.aot_backend)?;
+        // front ends show this and tests check it: a build must never fall back to the slow backend unnoticed
+        ev::emit(json!({"event": "translator", "backend": ctx.aot_backend, "glue": if ctx.aot_backend == "cranelift" { ctx.aot_glue.as_str() } else { "clang" }, "clang": ctx.clang.as_ref().map(|c| c.display().to_string())}));
         match &ctx.clang {
             Some(c) => match crate::rt::check_clang(c) {
                 Ok(v) => ev::log(format!("compiler: {} (clang {v})", c.display())),
@@ -318,7 +343,7 @@ pub fn run(a: &Args) -> Result<()> {
     // AOT_REV: bumped when importcheck's output changes for the same inputs (2: re-signing keeps the identifier and
     // the entitlements; before, every weakened build lost them)
     const AOT_REV: u32 = 2;
-    let aot_params = format!("r{AOT_REV} {aot_mode} {} {} {} {:?}", fingerprint(&ctx.assets.join(executable("m27aot"))), fingerprint(&ctx.assets.join("rt")), fingerprint(&companion), aot_from);
+    let aot_params = format!("r{AOT_REV} {aot_mode} {} {} {} {} {} {:?}", ctx.aot_backend, ctx.aot_glue, fingerprint(&ctx.assets.join(executable("m27aot"))), fingerprint(&ctx.assets.join("rt")), fingerprint(&companion), aot_from);
     let fma = if root::x86_fma() { " x86-fma" } else { "" };
     let aot_params = format!("{aot_params}{fma}");
     steps.run("aot", "Recompiling Apple's arm64 programs for this PC", &aot_params, || root::aot(&ctx, &aot_mode, aot_from.as_deref(), &aot_dir))?;

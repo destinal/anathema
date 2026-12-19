@@ -377,7 +377,8 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
         for _ in 0..workers {
             s.spawn(|| loop {
                 let Some((rel, src)) = queue.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                let r = one(&tool, &rt, ctx.clang.as_deref(), rel, src, out, ctx.jobs.div_ceil(workers));
+                let how = How { backend: &ctx.aot_backend, glue: &ctx.aot_glue, clang: ctx.clang.as_deref() };
+                let r = one(&tool, &rt, how, rel, src, out, ctx.jobs.div_ceil(workers));
                 let mut d = done.lock().unwrap();
                 d.0 += 1;
                 let n = d.0;
@@ -436,7 +437,35 @@ pub(crate) fn check_inputs(inputs: &Path, store: anathema_media::m27::Store) -> 
     })
 }
 
-fn one(tool: &Path, rt: &Path, clang: Option<&Path>, rel: &str, src: &Loc, out: &Path, jobs: usize) -> Result<()> {
+/// m27aot's backends, the default first. Cranelift lifts every unit itself; `c` is the earlier backend (every unit
+/// as C through clang, about thirty seconds a program), kept to go back to.
+pub const BACKENDS: [&str; 2] = ["cranelift", "c"];
+/// Who makes the glue of a Cranelift build: clang, or m27aot itself (no compiler needed at all).
+pub const GLUES: [&str; 2] = ["clang", "cranelift"];
+
+/// The m27aot in the assets has `backend` (`m27aot --backends`); a build without the cranelift feature would only
+/// fail at its first program.
+pub fn check_backend(tool: &Path, backend: &str) -> Result<()> {
+    let have = Command::new(tool).arg("--backends").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    if !have.lines().any(|l| l.trim() == backend) {
+        return crate::fail(
+            "assets",
+            format!("{} has no {backend} backend (it has: {})", tool.display(), have.split_whitespace().collect::<Vec<_>>().join(", ")),
+            "ship an m27aot built with `cargo build --release --features cranelift`, or pass --aot-backend c",
+        );
+    }
+    Ok(())
+}
+
+/// How one program is translated.
+#[derive(Clone, Copy)]
+struct How<'a> {
+    backend: &'a str,
+    glue: &'a str,
+    clang: Option<&'a Path>,
+}
+
+fn one(tool: &Path, rt: &Path, how: How, rel: &str, src: &Loc, out: &Path, jobs: usize) -> Result<()> {
     let name = flat(rel);
     let bin = out.join(format!("{name}.x86"));
     if bin.exists() {
@@ -447,7 +476,7 @@ fn one(tool: &Path, rt: &Path, clang: Option<&Path>, rel: &str, src: &Loc, out: 
     if let Some(c) = &copied {
         src.copy_to(c)?;
     }
-    let r = one_from(tool, rt, clang, rel, copied.as_deref().unwrap_or(&src.path), out, jobs, &name, &bin);
+    let r = one_from(tool, rt, how, rel, copied.as_deref().unwrap_or(&src.path), out, jobs, &name, &bin);
     if let Some(c) = &copied {
         let _ = fs::remove_file(c);
     }
@@ -455,7 +484,7 @@ fn one(tool: &Path, rt: &Path, clang: Option<&Path>, rel: &str, src: &Loc, out: 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn one_from(tool: &Path, rt: &Path, clang: Option<&Path>, rel: &str, src: &Path, out: &Path, jobs: usize, name: &str, bin: &Path) -> Result<()> {
+fn one_from(tool: &Path, rt: &Path, how: How, rel: &str, src: &Path, out: &Path, jobs: usize, name: &str, bin: &Path) -> Result<()> {
     let tmp = out.join(format!("{name}.x86.tmp"));
     let work = out.join(format!("{name}.work"));
     let _ = fs::remove_dir_all(&work);
@@ -465,7 +494,16 @@ fn one_from(tool: &Path, rt: &Path, clang: Option<&Path>, rel: &str, src: &Path,
     cmd.arg(src).arg("-o").arg(&tmp).arg("--work").arg(&work).arg("--jobs").arg(jobs.to_string()).arg("--portable").arg("--rt-objs").arg(rt);
     // the program's name goes into the build (its logs, its watch file): never a blob's number
     cmd.arg("--name").arg(rel.rsplit('/').next().unwrap_or(rel));
-    if let Some(c) = clang {
+    // always said outright: m27aot's own default is still the C backend, and an environment variable that went
+    // missing must not turn ten minutes of translation into hours
+    cmd.arg("--backend").arg(how.backend);
+    cmd.env_remove("M27AOT_BACKEND");
+    if how.backend == "cranelift" && how.glue == "clang" {
+        cmd.env("M27AOT_CL_CGLUE", "1");
+    } else {
+        cmd.env_remove("M27AOT_CL_CGLUE");
+    }
+    if let Some(c) = how.clang {
         // the bundled compiler, by path (m27aot takes it from M27AOT_CC before looking on PATH)
         cmd.env("M27AOT_CC", c);
     }
@@ -731,5 +769,25 @@ mod tests {
         assert!(aot_list("all").len() > 900);
         assert!(!aot_list("all").contains("usr/bin/shortcuts"));
         assert!(aot_list("none").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backend_check_reads_m27aot_backends() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("anathema-backends-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let tool = d.join("m27aot");
+        for (out, cl) in [("c", false), ("c\ncranelift", true)] {
+            fs::write(&tool, format!("#!/bin/sh\n[ \"$1\" = --backends ] && printf '{out}\\n'\n")).unwrap();
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(check_backend(&tool, "c").is_ok());
+            assert_eq!(check_backend(&tool, "cranelift").is_ok(), cl);
+        }
+        // an m27aot from before --backends answers nothing: not a cranelift build
+        fs::write(&tool, "#!/bin/sh\nexit 1\n").unwrap();
+        let e = check_backend(&tool, "cranelift").unwrap_err();
+        assert_eq!(e.downcast_ref::<crate::Fail>().unwrap().code, "assets");
+        let _ = fs::remove_dir_all(&d);
     }
 }
