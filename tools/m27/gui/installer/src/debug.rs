@@ -185,6 +185,11 @@ impl DebugShared {
         *self.ui.lock().unwrap() = json!({
             "screen": app.screen,
             "dialog": format!("{:?}", app.dialog).split(['(', ' ']).next().unwrap_or("None"),
+            // which drive the erase question on the screen is about: a test must be able to see it is the right one
+            "dialog_drive": match &app.dialog {
+                crate::app::Dialog::Erase(d) => json!({"id": d.id, "serial": d.serial, "model": d.model, "size": d.size}),
+                _ => Value::Null,
+            },
             "focused": focused,
             "keyboard": app.layout_id,
             "width": canvas.width,

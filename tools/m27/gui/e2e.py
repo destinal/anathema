@@ -307,9 +307,9 @@ def install(a, out):
         d.click("Install…")
         time.sleep(2.6)  # the answer that erases is not taken sooner than this
         shot("erase")
-        # the question names the drive by its serial's end: it must be the target's
-        asked = " ".join(w["label"] for w in d.widgets())
-        if "E2E01" not in asked or "R0001" in asked:
+        # the question on the screen must be about the target and no other drive
+        asked = d.state()["ui"].get("dialog_drive") or {}
+        if asked.get("serial") != "ANATHEMAE2E01":
             raise SystemExit(f"the erase question is not about the target: {asked}")
         d.click("Erase and install")
         d.wait(test=lambda s: s["ui"]["screen"] == "Account")
