@@ -64,7 +64,10 @@ done
 nsenter -t "$ROUTER" -n sh -c "ip link set lo up; ip link set vr up; ip addr add 10.99.0.1/24 dev vr"
 ROUTERD=
 if [ "${NETLAB_MODE:-A}" != B ]; then
-	nsenter -t "$ROUTER" -n dnsmasq --conf-file=/dev/null --port=0 --interface=vr --bind-interfaces -u root \
+	# NETLAB_DNS=1: the router also answers DNS (every name -> 10.99.0.1) and hands itself out as the DNS server, so a
+	# guest's name resolution can be checked without internet
+	if [ "${NETLAB_DNS:-}" = 1 ]; then RDNS="--port=53 --address=/#/10.99.0.1 --dhcp-option=6,10.99.0.1"; else RDNS="--port=0"; fi
+	nsenter -t "$ROUTER" -n dnsmasq --conf-file=/dev/null $RDNS --interface=vr --bind-interfaces -u root \
 		--dhcp-range=10.99.0.100,10.99.0.150,1h --dhcp-leasefile="$OUT/router.leases" --log-dhcp \
 		--log-facility="$OUT/router.log" --pid-file="$OUT/router.pid" --keep-in-foreground &
 	ROUTERD=$!
