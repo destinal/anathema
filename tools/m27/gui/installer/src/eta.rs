@@ -1,0 +1,218 @@
+//! How long is left. Each stage starts from what it took on the reference run (the text installer's 5,398 s
+//! install in QEMU: 4 threads, a spinning disk) and scaled to this PC; as soon as a stage reports progress its
+//! own measured rate takes over, and a finished stage corrects the guesses for the ones after it.
+
+use crate::model::{Stage, StageState};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Class {
+    /// seconds that do not depend on the PC much
+    Fixed,
+    /// bound by the network
+    Net,
+    /// bound by the target disk
+    Disk,
+    /// bound by the processor: scales with the thread count
+    Cpu,
+}
+
+pub struct Spec {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub class: Class,
+    /// seconds on the reference run
+    pub reference: f64,
+}
+
+/// The stages in order. Ids are the installer's own; `stage_of_step` maps the core's steps onto them.
+pub const STAGES: &[Spec] = &[
+    Spec { id: "prepare", title: "Preparing the disk", class: Class::Fixed, reference: 12.0 },
+    // 10.1 GB with the range fetch; before any measurement, a 100 Mbit/s line is assumed
+    Spec { id: "download", title: "Downloading macOS from Apple", class: Class::Net, reference: 860.0 },
+    Spec { id: "unpack", title: "Unpacking the download", class: Class::Disk, reference: 1156.0 },
+    Spec { id: "translate", title: "Translating macOS for this PC", class: Class::Cpu, reference: 1187.0 },
+    Spec { id: "assemble", title: "Putting the system together", class: Class::Disk, reference: 729.0 },
+    Spec { id: "volume", title: "Building the macOS volume", class: Class::Disk, reference: 1168.0 },
+    Spec { id: "boot", title: "Preparing the start-up files", class: Class::Fixed, reference: 62.0 },
+    // without the read-back pass of the reference run
+    Spec { id: "write", title: "Writing macOS to the disk", class: Class::Disk, reference: 290.0 },
+];
+
+/// Which installer stage a step of the core belongs to.
+pub fn stage_of_step(step: &str) -> Option<&'static str> {
+    Some(match step {
+        "catalog" | "license" | "download" | "checksum" => "download",
+        "extract" => "unpack",
+        "aot" => "translate",
+        "root" => "assemble",
+        "apfs" => "volume",
+        "kernel" | "esp" => "boot",
+        _ => return None,
+    })
+}
+
+const REFERENCE_THREADS: f64 = 4.0;
+/// The reference run sat on a spinning disk. Until this PC's disk has been measured, assume an SSD of the
+/// ordinary kind: the same work in about a third of the time.
+const DISK_GUESS: f64 = 0.35;
+
+pub struct Estimator {
+    threads: f64,
+    /// measured time / reference time of the disk-bound stages that have finished
+    disk: Option<f64>,
+    /// recent rate per stage: (time, done) samples of the last half minute
+    samples: Vec<Vec<(f64, u64)>>,
+    shown: Option<f64>,
+    best_fraction: f32,
+}
+
+impl Estimator {
+    pub fn new(threads: usize) -> Self {
+        Estimator { threads: threads.max(1) as f64, disk: None, samples: vec![vec![]; STAGES.len()], shown: None, best_fraction: 0.0 }
+    }
+
+    fn scaled(&self, spec: &Spec) -> f64 {
+        match spec.class {
+            Class::Fixed | Class::Net => spec.reference,
+            Class::Disk => spec.reference * self.disk.unwrap_or(DISK_GUESS),
+            // more threads help, but not linearly: a few huge programs set a floor
+            Class::Cpu => spec.reference * (REFERENCE_THREADS / self.threads).powf(0.85).clamp(0.2, 4.0),
+        }
+    }
+
+    /// A progress report for stage `i` at time `now` (seconds, any epoch).
+    pub fn sample(&mut self, i: usize, now: f64, done: u64) {
+        let s = &mut self.samples[i];
+        if s.last().is_some_and(|&(_, d)| done < d) {
+            s.clear(); // the stage started counting something else
+        }
+        s.push((now, done));
+        let keep_from = now - 30.0;
+        if s.len() > 2 {
+            let cut = s.iter().position(|&(t, _)| t >= keep_from).unwrap_or(s.len() - 2).min(s.len() - 2);
+            s.drain(..cut);
+        }
+    }
+
+    /// Units per second over the recent past, once there is enough to say.
+    pub fn rate(&self, i: usize) -> Option<f64> {
+        let s = &self.samples[i];
+        let (&(t0, d0), &(t1, d1)) = (s.first()?, s.last()?);
+        (t1 - t0 >= 3.0 && d1 > d0).then(|| (d1 - d0) as f64 / (t1 - t0))
+    }
+
+    /// A stage finished after `secs`: later stages of its kind learn from it.
+    pub fn finished(&mut self, i: usize, secs: f64) {
+        let spec = &STAGES[i];
+        if spec.class == Class::Disk && secs > 5.0 {
+            let f = (secs / spec.reference).clamp(0.02, 5.0);
+            self.disk = Some(match self.disk {
+                Some(old) => old * 0.4 + f * 0.6,
+                None => f,
+            });
+        }
+    }
+
+    /// Fills in `left` and `rate` of every stage and returns (seconds left in all, whether that is still a
+    /// rough guess, fraction done).
+    pub fn update(&mut self, stages: &mut [Stage], now: f64) -> (f64, bool, f32) {
+        let mut left_all = 0.0;
+        let mut spent = 0.0;
+        let mut measured = false;
+        for (i, st) in stages.iter_mut().enumerate() {
+            let Some(spec) = STAGES.get(i) else { continue };
+            let guess = self.scaled(spec);
+            st.left = match st.state {
+                StageState::Done | StageState::Failed => 0.0,
+                StageState::Pending => guess,
+                StageState::Active => {
+                    let by_guess = (guess - st.secs).max(guess * 0.04);
+                    st.rate = self.rate(i);
+                    match st.rate {
+                        Some(r) if st.total > st.done => {
+                            measured = true;
+                            let by_rate = (st.total - st.done) as f64 / r;
+                            // early progress says little about the rest (the first programs are the small
+                            // ones): trust the measurement more as the stage goes on
+                            let done = st.done as f64 / st.total as f64;
+                            let w = if spec.class == Class::Net { 1.0 } else { (0.25 + done * 1.5).min(1.0) };
+                            by_rate * w + by_guess * (1.0 - w)
+                        }
+                        _ if st.total > 0 && st.done >= st.total => 0.5,
+                        _ => by_guess,
+                    }
+                }
+            };
+            if st.state != StageState::Pending {
+                spent += st.secs;
+            }
+            left_all += st.left;
+        }
+        measured |= self.disk.is_some();
+        let _ = now;
+        // the shown figure follows the computed one smoothly, so it does not jitter with every sample
+        let shown = match self.shown {
+            Some(prev) => prev + (left_all - prev) * 0.25,
+            None => left_all,
+        };
+        self.shown = Some(shown);
+        let fraction = if spent + shown > 0.0 { (spent / (spent + shown)) as f32 } else { 0.0 };
+        self.best_fraction = self.best_fraction.max(fraction.min(0.995));
+        (shown, !measured, self.best_fraction)
+    }
+
+    /// Before anything runs: what a PC with this many threads usually needs.
+    pub fn typical(threads: usize) -> f64 {
+        let e = Estimator::new(threads);
+        STAGES.iter().map(|s| e.scaled(s)).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stages() -> Vec<Stage> {
+        STAGES.iter().map(|s| Stage { id: s.id, title: s.title, state: StageState::Pending, done: 0, total: 0, unit: String::new(), rate: None, secs: 0.0, left: 0.0, note: String::new() }).collect()
+    }
+
+    #[test]
+    fn a_guess_exists_before_anything_is_measured() {
+        let mut e = Estimator::new(8);
+        let mut st = stages();
+        let (left, rough, fraction) = e.update(&mut st, 0.0);
+        assert!(rough && fraction == 0.0);
+        // an 8-thread PC with an SSD: between half an hour and an hour
+        assert!((1500.0..3600.0).contains(&left), "{left}");
+        assert!(Estimator::typical(2) > Estimator::typical(16));
+    }
+
+    #[test]
+    fn a_measured_download_replaces_the_guess() {
+        let mut e = Estimator::new(8);
+        let mut st = stages();
+        st[0].state = StageState::Done;
+        st[1].state = StageState::Active;
+        st[1].total = 10_000_000_000;
+        // 50 MB/s for ten seconds
+        for t in 0..=10 {
+            st[1].done = t * 50_000_000;
+            st[1].secs = t as f64;
+            e.sample(1, t as f64, st[1].done);
+        }
+        let (_, rough, _) = e.update(&mut st, 10.0);
+        assert!(!rough);
+        assert!((st[1].rate.unwrap() - 50e6).abs() < 1e6);
+        assert!((st[1].left - 190.0).abs() < 5.0, "{}", st[1].left);
+    }
+
+    #[test]
+    fn a_slow_disk_stretches_the_later_stages() {
+        let mut fast = Estimator::new(8);
+        let mut slow = Estimator::new(8);
+        fast.finished(2, 200.0);
+        slow.finished(2, 1200.0);
+        let (mut a, mut b) = (stages(), stages());
+        assert!(slow.update(&mut b, 0.0).0 > fast.update(&mut a, 0.0).0 * 2.0);
+    }
+}

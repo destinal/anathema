@@ -1,0 +1,445 @@
+//! What the installer knows at any moment. The backend threads write it, the UI reads it once per frame, and the
+//! debug port serialises it: one state, three readers.
+
+use serde::Serialize;
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+pub const MACOS: &str = "macOS 27.3";
+pub const GIB: u64 = 1 << 30;
+pub const MIB: u64 = 1 << 20;
+
+// ---- network ---------------------------------------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub enum IfKind {
+    Wired,
+    Wifi,
+    /// a phone sharing its connection over USB
+    Tether,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Iface {
+    pub name: String,
+    pub kind: IfKind,
+    /// A cable is plugged in (wired) or the adapter is associated (Wi-Fi).
+    pub carrier: bool,
+    pub driver: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub enum WifiSecurity {
+    Open,
+    Wep,
+    Psk,
+    Sae,
+    /// 802.1X: needs a user name and certificates, which the installer does not ask for
+    Enterprise,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WifiNet {
+    pub ssid: String,
+    /// 0 to 100
+    pub signal: u8,
+    pub security: WifiSecurity,
+}
+
+/// A Wi-Fi chip that is there but cannot work in the installer, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum WifiGap {
+    /// b43/b43legacy: the driver is here, its firmware may not be shipped; it can be fetched on this PC
+    NeedsB43Firmware { chip: String, legacy: bool },
+    /// only Broadcom's closed driver supports it
+    NoDriver { chip: String },
+    /// the driver loaded but its firmware file is not in the image
+    MissingFirmware { chip: String },
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct WifiState {
+    pub iface: Option<String>,
+    pub scanning: bool,
+    pub scanned: bool,
+    pub nets: Vec<WifiNet>,
+    pub joining: Option<String>,
+    pub connected: Option<String>,
+    pub error: Option<String>,
+    pub gaps: Vec<WifiGap>,
+    /// fetching b43 firmware: what it is doing now
+    pub fetching: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum Reach {
+    Unknown,
+    Checking,
+    Ok,
+    /// the PC has an address but names cannot be looked up
+    Dns,
+    /// names resolve but Apple's servers do not answer (a firewall, a sign-in page, no route)
+    Blocked,
+    /// the connection is refused as untrusted: nearly always the PC's clock
+    Clock,
+    Other(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum NetPhase {
+    /// looking at what is there, trying the cable on its own
+    Auto,
+    /// nothing works yet: the wizard is needed
+    Offline,
+    /// an address is being obtained on this interface
+    Connecting(String),
+    Online,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct Ipv4 {
+    pub address: String,
+    pub mask: String,
+    pub gateway: String,
+    pub dns: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NetState {
+    pub phase: NetPhase,
+    pub ifaces: Vec<Iface>,
+    /// the interface in use, with its settings
+    pub active: Option<String>,
+    pub ip: Ipv4,
+    pub manual: bool,
+    pub apple: Reach,
+    /// why the last attempt failed, in plain words
+    pub problem: Option<String>,
+    pub wifi: WifiState,
+}
+
+impl Default for NetState {
+    fn default() -> Self {
+        NetState { phase: NetPhase::Auto, ifaces: vec![], active: None, ip: Ipv4::default(), manual: false, apple: Reach::Unknown, problem: None, wifi: WifiState::default() }
+    }
+}
+
+impl NetState {
+    pub fn ready(&self) -> bool {
+        self.phase == NetPhase::Online && self.apple == Reach::Ok
+    }
+    pub fn active_kind(&self) -> Option<IfKind> {
+        let a = self.active.as_ref()?;
+        self.ifaces.iter().find(|i| &i.name == a).map(|i| i.kind)
+    }
+}
+
+// ---- this PC ---------------------------------------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub enum Support {
+    Supported,
+    Partial,
+    Unsupported,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CheckItem {
+    pub item: String,
+    pub name: String,
+    pub status: Support,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct HwCheck {
+    pub running: bool,
+    pub done: bool,
+    pub items: Vec<CheckItem>,
+    pub limitations: Vec<String>,
+    pub error: Option<String>,
+    pub ram_mib: u64,
+    pub cpus: usize,
+    pub on_battery: Option<bool>,
+}
+
+// ---- licence ---------------------------------------------------------------------------------------------
+#[derive(Clone, Debug, Serialize)]
+pub enum Licence {
+    Idle,
+    Loading,
+    Ready {
+        #[serde(skip)]
+        text: Arc<str>,
+        sha256: String,
+    },
+    Failed(String),
+}
+
+// ---- disks -----------------------------------------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub enum Bus {
+    Nvme,
+    Sata,
+    Usb,
+    Mmc,
+    Virtual,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Part {
+    pub number: u32,
+    pub start: u64,
+    pub size: u64,
+    /// what the partition table says it is ("EFI system", "Microsoft basic data")
+    pub kind: String,
+    pub name: String,
+    /// what is actually found in it ("NTFS", "ext4", "APFS"), if recognised
+    pub fs: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum Refusal {
+    BootMedium,
+    External,
+    TooSmall { need: u64 },
+    ReadOnly,
+    Sector(u32),
+    InUse,
+    NoSerial,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Disk {
+    /// the kernel's name: stable while the disk stays plugged in
+    pub id: String,
+    pub model: String,
+    pub serial: String,
+    pub size: u64,
+    pub bus: Bus,
+    pub rotational: bool,
+    pub table: String,
+    pub parts: Vec<Part>,
+    /// systems recognised on it, friendliest first ("Windows", "Ubuntu")
+    pub systems: Vec<String>,
+    pub refusal: Option<Refusal>,
+    /// changes when the disk is unplugged and another takes its name
+    pub generation: String,
+}
+
+impl Disk {
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty() && self.systems.is_empty()
+    }
+    /// The same physical disk as `other`, as far as the kernel can tell.
+    pub fn same_as(&self, other: &Disk) -> bool {
+        self.id == other.id && self.serial == other.serial && self.size == other.size && self.model == other.model && self.generation == other.generation
+    }
+}
+
+/// Sizes of what the installer puts on the target (tools/m27/online/installer.py measured them).
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Layout {
+    pub esp: u64,
+    pub macos: u64,
+    pub scratch: u64,
+}
+
+pub const ESP_SIZE: u64 = 200 * MIB;
+pub const MACOS_MIN: u64 = 40 * GIB;
+pub const MACOS_MAX: u64 = 512 * GIB;
+pub const SCRATCH_SIZE: u64 = 72 * GIB;
+pub const DISK_MIN: u64 = ESP_SIZE + MACOS_MIN + SCRATCH_SIZE + 2 * GIB;
+
+pub fn layout_for(disk_size: u64) -> Option<Layout> {
+    if disk_size < DISK_MIN {
+        return None;
+    }
+    let room = (disk_size - ESP_SIZE - SCRATCH_SIZE - 4 * MIB) / GIB * GIB;
+    Some(Layout { esp: ESP_SIZE, macos: room.min(MACOS_MAX), scratch: SCRATCH_SIZE })
+}
+
+// ---- account ---------------------------------------------------------------------------------------------
+#[derive(Clone, Debug, Default)]
+pub struct Account {
+    pub full_name: String,
+    pub user: String,
+    pub password: String,
+    pub keyboard: String,
+}
+
+// ---- installation ----------------------------------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub enum StageState {
+    Pending,
+    Active,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Stage {
+    pub id: &'static str,
+    /// what it is doing, for the list ("Downloading macOS")
+    pub title: &'static str,
+    pub state: StageState,
+    pub done: u64,
+    pub total: u64,
+    pub unit: String,
+    /// units per second, smoothed; None until measured
+    pub rate: Option<f64>,
+    /// seconds it has run (or ran)
+    pub secs: f64,
+    /// seconds it is still expected to take
+    pub left: f64,
+    pub note: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub enum Phase {
+    Idle,
+    Running,
+    Done,
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Failure {
+    pub stage: String,
+    pub code: String,
+    pub text: String,
+    pub hint: String,
+    /// the disk had already been erased when it happened
+    pub disk_erased: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Install {
+    pub phase: Phase,
+    pub stages: Vec<Stage>,
+    pub elapsed: f64,
+    /// seconds left over all stages; None before anything is known
+    pub eta: Option<f64>,
+    /// true while the estimate rests on typical numbers rather than this PC's
+    pub eta_rough: bool,
+    pub fraction: f32,
+    /// the download is done (or far enough) and the account is still missing
+    pub waiting_for_account: bool,
+    pub failure: Option<Failure>,
+    pub disk: Option<Disk>,
+    pub user: String,
+    pub peak_ram_mib: u64,
+    pub peak_scratch_mib: u64,
+}
+
+impl Default for Install {
+    fn default() -> Self {
+        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0 }
+    }
+}
+
+impl Install {
+    pub fn active(&self) -> Option<&Stage> {
+        self.stages.iter().find(|s| s.state == StageState::Active)
+    }
+}
+
+// ---- log -------------------------------------------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub enum Source {
+    Installer,
+    Core,
+    Kernel,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LogLine {
+    pub seq: u64,
+    /// seconds since the installer started
+    pub t: f64,
+    pub source: Source,
+    pub level: &'static str,
+    pub text: String,
+}
+
+#[derive(Default)]
+pub struct Log {
+    pub lines: VecDeque<LogLine>,
+    pub next: u64,
+}
+
+impl Log {
+    pub const KEEP: usize = 20_000;
+    pub fn push(&mut self, t: f64, source: Source, level: &'static str, text: impl Into<String>) {
+        let text = text.into();
+        if self.lines.len() >= Self::KEEP {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(LogLine { seq: self.next, t, source, level, text });
+        self.next += 1;
+    }
+}
+
+// ---- everything ------------------------------------------------------------------------------------------
+pub struct State {
+    pub net: NetState,
+    pub hw: HwCheck,
+    pub licence: Licence,
+    pub disks: Vec<Disk>,
+    pub disks_loaded: bool,
+    pub install: Install,
+    pub log: Log,
+    /// raw events of the core, as the debug port relays them
+    pub events: VecDeque<(u64, String)>,
+    pub next_event: u64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State { net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), log: Log::default(), events: VecDeque::new(), next_event: 0 }
+    }
+}
+
+pub fn human_size(bytes: u64) -> String {
+    // disks are sold in decimal units, so that is what people recognise ("500 GB")
+    let b = bytes as f64;
+    if b >= 0.95e12 {
+        format!("{:.1} TB", b / 1e12).replace(".0 ", " ")
+    } else if b >= 0.95e9 {
+        format!("{:.0} GB", b / 1e9)
+    } else if b >= 0.95e6 {
+        format!("{:.0} MB", b / 1e6)
+    } else {
+        format!("{:.0} KB", (b / 1e3).max(1.0))
+    }
+}
+
+/// "about 40 minutes", "about 1 hour 10 minutes", "less than a minute": never falsely exact.
+pub fn human_duration(secs: f64) -> String {
+    let s = secs.max(0.0);
+    if s < 50.0 {
+        return "less than a minute".into();
+    }
+    let mins = (s / 60.0).round() as u64;
+    let mins = if mins > 20 { (mins + 2) / 5 * 5 } else { mins.max(1) };
+    let (h, m) = (mins / 60, mins % 60);
+    let hours = |h| if h == 1 { "1 hour".to_string() } else { format!("{h} hours") };
+    let minutes = |m| if m == 1 { "1 minute".to_string() } else { format!("{m} minutes") };
+    match (h, m) {
+        (0, m) => format!("about {}", minutes(m)),
+        (h, 0) => format!("about {}", hours(h)),
+        (h, m) => format!("about {} {}", hours(h), minutes(m)),
+    }
+}
+
+/// "3 min 20 s" for something that has happened.
+pub fn exact_duration(secs: f64) -> String {
+    let s = secs.round() as u64;
+    match (s / 3600, s % 3600 / 60, s % 60) {
+        (0, 0, s) => format!("{s} s"),
+        (0, m, s) => format!("{m} min {s:02} s"),
+        (h, m, _) => format!("{h} h {m:02} min"),
+    }
+}

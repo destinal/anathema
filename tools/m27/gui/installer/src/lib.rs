@@ -1,0 +1,17 @@
+//! The experimental graphical installer as a library: the binary in main.rs is a thin front, and the tests
+//! drive the same code without a screen.
+
+pub mod app;
+pub mod backend;
+pub mod core;
+pub mod debug;
+pub mod eta;
+pub mod keymap;
+pub mod model;
+pub mod platform;
+pub mod render;
+pub mod runner;
+pub mod screens;
+pub mod shots;
+pub mod theme;
+pub mod widgets;

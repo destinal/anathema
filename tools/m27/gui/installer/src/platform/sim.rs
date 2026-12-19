@@ -1,0 +1,401 @@
+//! A pretend PC for the desktop build: design work, screenshots and tests without a disk to erase. It behaves
+//! as its scenario says and runs the fake core (src/bin/anathema-fake-core.rs), a replayed event stream.
+
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SimNet {
+    /// a cable with a network behind it: no question is asked
+    Wired,
+    /// nothing plugged in, a Wi-Fi adapter with networks around
+    Wifi,
+    /// a cable, but no address is handed out
+    NoDhcp,
+    /// an address, but Apple cannot be reached
+    Blocked,
+    /// an address, but names do not resolve
+    NoDns,
+    /// no cable and a Broadcom chip that needs fetched firmware
+    B43,
+    /// no cable and a chip only Broadcom's closed driver knows
+    Wl,
+    /// no network hardware that works at all
+    Nothing,
+}
+
+#[derive(Clone, Debug)]
+pub struct Scenario {
+    pub net: SimNet,
+    pub no_disks: bool,
+    /// how many times faster than real the fake core runs
+    pub speed: f64,
+    /// the core stage that fails, if any
+    pub fail: Option<String>,
+    pub battery: bool,
+    pub weak_pc: bool,
+    /// the fake core writes the account password into its log (to prove the scrubbing)
+    pub leak: bool,
+}
+
+impl Default for Scenario {
+    fn default() -> Self {
+        Scenario { net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, battery: false, weak_pc: false, leak: false }
+    }
+}
+
+impl Scenario {
+    /// "net=wifi,speed=200,fail=aot"
+    pub fn parse(s: &str) -> Result<Scenario, String> {
+        let mut sc = Scenario::default();
+        for part in s.split(',').filter(|p| !p.is_empty()) {
+            let (k, v) = part.split_once('=').unwrap_or((part, ""));
+            match k {
+                "net" => {
+                    sc.net = match v {
+                        "wired" => SimNet::Wired,
+                        "wifi" => SimNet::Wifi,
+                        "nodhcp" => SimNet::NoDhcp,
+                        "blocked" => SimNet::Blocked,
+                        "nodns" => SimNet::NoDns,
+                        "b43" => SimNet::B43,
+                        "wl" => SimNet::Wl,
+                        "none" => SimNet::Nothing,
+                        _ => return Err(format!("unknown net scenario {v}")),
+                    }
+                }
+                "disks" => sc.no_disks = v == "none",
+                "speed" => sc.speed = v.parse().map_err(|_| format!("bad speed {v}"))?,
+                "fail" => sc.fail = Some(v.to_string()),
+                "battery" => sc.battery = true,
+                "weak" => sc.weak_pc = true,
+                "leak" => sc.leak = true,
+                _ => return Err(format!("unknown scenario key {k}")),
+            }
+        }
+        Ok(sc)
+    }
+}
+
+pub struct Sim {
+    pub sc: Scenario,
+    wifi_joined: AtomicBool,
+    b43_fetched: AtomicBool,
+    static_ok: AtomicBool,
+    dir: PathBuf,
+    power: Mutex<Option<bool>>,
+    swapped: AtomicBool,
+    /// how often a disk was erased (tests look at it)
+    pub erased: std::sync::atomic::AtomicUsize,
+}
+
+impl Sim {
+    pub fn new(sc: Scenario) -> Sim {
+        let dir = std::env::temp_dir().join(format!("anathema-installer-sim-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        Sim { sc, wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0) }
+    }
+    fn pause(&self, secs: f64) {
+        // the UI's waiting states should be seen, but tests should not crawl
+        std::thread::sleep(Duration::from_secs_f64(secs / self.sc.speed.clamp(1.0, 60.0) * 6.0));
+    }
+    /// Pretends the first disk was pulled and another put in its place: same name, another serial.
+    pub fn swap_disk(&self) {
+        self.swapped.store(true, Ordering::SeqCst);
+    }
+    /// What the last power request was (tests look at it).
+    pub fn power_request(&self) -> Option<bool> {
+        *self.power.lock().unwrap()
+    }
+}
+
+impl Drop for Sim {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn part(number: u32, start_mib: u64, size_mib: u64, kind: &str, name: &str, fs: &str, label: &str) -> Part {
+    Part { number, start: start_mib * MIB, size: size_mib * MIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: label.into() }
+}
+
+pub fn demo_disks() -> Vec<Disk> {
+    vec![
+        Disk {
+            id: "nvme0n1".into(),
+            model: "Samsung SSD 970 EVO Plus 500GB".into(),
+            serial: "S4EVNX0M512345".into(),
+            size: 500_107_862_016,
+            bus: Bus::Nvme,
+            rotational: false,
+            table: "GPT".into(),
+            parts: vec![
+                part(1, 1, 100, "EFI system", "EFI system partition", "FAT32", ""),
+                part(2, 101, 16, "Microsoft reserved", "Microsoft reserved partition", "", ""),
+                part(3, 117, 475_500, "Microsoft basic data", "Basic data partition", "NTFS", "Windows"),
+                part(4, 475_617, 1_320, "Windows recovery", "", "NTFS", "Recovery"),
+            ],
+            systems: vec!["Windows".into()],
+            refusal: None,
+            generation: "11".into(),
+        },
+        Disk {
+            id: "sda".into(),
+            model: "Crucial MX500 1TB".into(),
+            serial: "2139E5D1A7C4".into(),
+            size: 1_000_204_886_016,
+            bus: Bus::Sata,
+            rotational: false,
+            table: "GPT".into(),
+            parts: vec![part(1, 1, 512, "EFI system", "", "FAT32", ""), part(2, 513, 953_355, "Linux filesystem", "", "ext4", "ubuntu-root")],
+            systems: vec!["Ubuntu".into()],
+            refusal: None,
+            generation: "12".into(),
+        },
+        Disk {
+            id: "sdb".into(),
+            model: "WDC WD20EZAZ-00L9GB0".into(),
+            serial: "WD-WXK2A80P1T6R".into(),
+            size: 2_000_398_934_016,
+            bus: Bus::Sata,
+            rotational: true,
+            table: String::new(),
+            parts: vec![],
+            systems: vec![],
+            refusal: None,
+            generation: "13".into(),
+        },
+        Disk {
+            id: "sdc".into(),
+            model: "Kingston SA400S37 60GB".into(),
+            serial: "50026B7783A1C2F0".into(),
+            size: 60_022_480_896,
+            bus: Bus::Sata,
+            rotational: false,
+            table: "MBR".into(),
+            parts: vec![part(1, 1, 57_240, "Linux", "", "ext4", "data")],
+            systems: vec![],
+            refusal: Some(Refusal::TooSmall { need: DISK_MIN }),
+            generation: "14".into(),
+        },
+        Disk {
+            id: "sdd".into(),
+            model: "SanDisk Ultra Fit".into(),
+            serial: "4C530001230512117483".into(),
+            size: 30_752_636_928,
+            bus: Bus::Usb,
+            rotational: false,
+            table: "GPT".into(),
+            parts: vec![part(1, 1, 254, "EFI system", "ANATHEMA", "FAT32", "ANATHEMA")],
+            systems: vec!["Anathema installer".into()],
+            refusal: Some(Refusal::BootMedium),
+            generation: "15".into(),
+        },
+    ]
+}
+
+fn demo_wifi() -> Vec<WifiNet> {
+    let n = |ssid: &str, signal, security| WifiNet { ssid: ssid.into(), signal, security };
+    vec![
+        n("Linden House", 88, WifiSecurity::Sae),
+        n("Linden House Guest", 84, WifiSecurity::Open),
+        n("FRITZ!Box 7590 KL", 61, WifiSecurity::Psk),
+        n("Vodafone-2F3A", 47, WifiSecurity::Psk),
+        n("eduroam", 40, WifiSecurity::Enterprise),
+        n("Müller WLAN", 33, WifiSecurity::Psk),
+        n("DIRECT-9c-HP OfficeJet", 21, WifiSecurity::Psk),
+    ]
+}
+
+impl Platform for Sim {
+    fn name(&self) -> &'static str {
+        "sim"
+    }
+    fn time_scale(&self) -> f64 {
+        self.sc.speed
+    }
+
+    fn ifaces(&self) -> Vec<Iface> {
+        let wired = |carrier| Iface { name: "enp3s0".into(), kind: IfKind::Wired, carrier, driver: "r8169".into() };
+        let wifi = || Iface { name: "wlan0".into(), kind: IfKind::Wifi, carrier: self.wifi_joined.load(Ordering::SeqCst), driver: "iwlwifi".into() };
+        match self.sc.net {
+            SimNet::Wired | SimNet::NoDhcp | SimNet::Blocked | SimNet::NoDns => vec![wired(true), wifi()],
+            SimNet::Wifi => vec![wired(false), wifi()],
+            SimNet::B43 if self.b43_fetched.load(Ordering::SeqCst) => vec![wired(false), Iface { driver: "b43".into(), ..wifi() }],
+            SimNet::B43 | SimNet::Wl => vec![wired(false)],
+            SimNet::Nothing => vec![],
+        }
+    }
+    fn link_up(&self, _iface: &str) {}
+    fn dhcp(&self, iface: &str, _wait: Duration) -> Result<Ipv4, String> {
+        self.pause(1.5);
+        let lease = Ipv4 { address: "192.168.1.57".into(), mask: "255.255.255.0".into(), gateway: "192.168.1.1".into(), dns: "192.168.1.1".into() };
+        match (self.sc.net, iface) {
+            (SimNet::NoDhcp, _) => Err("no answer from a DHCP server".into()),
+            (_, "wlan0") if self.wifi_joined.load(Ordering::SeqCst) => Ok(Ipv4 { address: "192.168.178.23".into(), gateway: "192.168.178.1".into(), dns: "192.168.178.1".into(), ..lease }),
+            (SimNet::Wired | SimNet::Blocked | SimNet::NoDns, "enp3s0") => Ok(lease),
+            _ => Err("no link".into()),
+        }
+    }
+    fn apply_static(&self, _iface: &str, ip: &Ipv4) -> Result<(), String> {
+        self.pause(0.5);
+        if ip.address.parse::<std::net::Ipv4Addr>().is_err() {
+            return Err(format!("{} is not an IPv4 address", ip.address));
+        }
+        self.static_ok.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn release(&self, _iface: &str) {}
+    fn wifi_gaps(&self) -> Vec<WifiGap> {
+        match self.sc.net {
+            SimNet::B43 if !self.b43_fetched.load(Ordering::SeqCst) => vec![WifiGap::NeedsB43Firmware { chip: "Broadcom BCM4322".into(), legacy: false }],
+            SimNet::Wl => vec![WifiGap::NoDriver { chip: "Broadcom BCM4360".into() }],
+            _ => vec![],
+        }
+    }
+    fn wifi_scan(&self, _iface: &str) -> Result<Vec<WifiNet>, String> {
+        self.pause(2.0);
+        Ok(demo_wifi())
+    }
+    fn wifi_join(&self, _iface: &str, net: &WifiNet, password: &str) -> Result<(), JoinError> {
+        self.pause(2.5);
+        match net.security {
+            WifiSecurity::Enterprise => Err(JoinError::Other("this network asks for a user name and a certificate".into())),
+            WifiSecurity::Open => Ok(()),
+            // the pretend networks all share one password, so the wrong-password path can be shown
+            _ if password == "correct horse" => Ok(()),
+            _ => Err(JoinError::WrongPassword),
+        }
+        .map(|()| self.wifi_joined.store(true, Ordering::SeqCst))
+    }
+    fn fetch_b43_firmware(&self, _legacy: bool, note: Note) -> Result<(), String> {
+        note("Downloading Broadcom's driver package");
+        self.pause(2.0);
+        note("Extracting the firmware");
+        self.pause(1.0);
+        self.b43_fetched.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn reach_apple(&self) -> Reach {
+        self.pause(0.8);
+        if self.static_ok.load(Ordering::SeqCst) {
+            return Reach::Ok;
+        }
+        match self.sc.net {
+            SimNet::Blocked => Reach::Blocked,
+            SimNet::NoDns => Reach::Dns,
+            _ => Reach::Ok,
+        }
+    }
+    fn sync_clock(&self) -> bool {
+        false
+    }
+
+    fn disks(&self) -> Vec<Disk> {
+        self.pause(0.4);
+        let mut d = demo_disks();
+        if self.swapped.load(Ordering::SeqCst) {
+            d[0].serial = "S4EVNX0M999999".into();
+            d[0].generation = "21".into();
+        }
+        if self.sc.no_disks {
+            d.retain(|d| d.refusal.is_some());
+        }
+        d
+    }
+    fn machine(&self) -> (u64, usize, Option<bool>) {
+        if self.sc.weak_pc {
+            (3_900, 2, self.sc.battery.then_some(true))
+        } else {
+            (16_000, 8, self.sc.battery.then_some(true))
+        }
+    }
+    fn mem_used_mib(&self) -> u64 {
+        1_850
+    }
+    fn core(&self) -> CoreCmd {
+        let me = std::env::current_exe().unwrap_or_default();
+        let mut env = vec![("FAKE_CORE_SPEED".to_string(), self.sc.speed.to_string())];
+        if let Some(f) = &self.sc.fail {
+            env.push(("FAKE_CORE_FAIL".into(), f.clone()));
+        }
+        if self.sc.weak_pc {
+            env.push(("FAKE_CORE_PC".into(), "weak".into()));
+        }
+        if self.sc.leak {
+            env.push(("FAKE_CORE_LEAK".into(), "1".into()));
+        }
+        // beside this program; under `cargo test` the test binary sits one folder below the fake core
+        let program = std::env::var_os("ANATHEMA_FAKE_CORE").map(PathBuf::from).unwrap_or_else(|| {
+            let beside = me.with_file_name("anathema-fake-core");
+            if beside.exists() {
+                beside
+            } else {
+                me.parent().and_then(|d| d.parent()).map(|d| d.join("anathema-fake-core")).unwrap_or(beside)
+            }
+        });
+        CoreCmd { program, assets: None, env }
+    }
+    fn temp_dir(&self) -> PathBuf {
+        self.dir.clone()
+    }
+
+    fn prepare_target(&self, disk: &Disk, layout: Layout, note: Note) -> Result<Target, String> {
+        let now = self.disks();
+        let cur = now.iter().find(|d| d.id == disk.id).ok_or("the disk is no longer there")?;
+        if !cur.same_as(disk) {
+            return Err("the disk changed since it was chosen".into());
+        }
+        self.erased.fetch_add(1, Ordering::SeqCst);
+        note(&format!("erasing {} ({} partitions)", disk.model, disk.parts.len()));
+        self.pause(1.5);
+        note("creating the partitions");
+        self.pause(1.0);
+        let work = self.dir.join("work");
+        std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        Ok(Target { disk: disk.clone(), layout, work, esp_dev: "/dev/sim-esp".into(), macos_dev: "/dev/sim-macos".into() })
+    }
+    fn scratch_used(&self, _target: &Target) -> u64 {
+        41 * GIB
+    }
+    fn write_system(&self, _target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + Sync), note: Note) -> Result<(), String> {
+        let used: u64 = std::fs::read_to_string(out.join("apfs.used")).ok().and_then(|s| s.trim().parse().ok()).ok_or("the core left no volume size (apfs.used)")?;
+        note(&format!("copying {} to the disk", human_size(used)));
+        // 280 s of a real PC, replayed at the scenario's speed
+        let steps = 140;
+        for i in 1..=steps {
+            std::thread::sleep(Duration::from_secs_f64(280.0 / steps as f64 / self.sc.speed));
+            progress(used / steps * i, used);
+        }
+        progress(used, used);
+        Ok(())
+    }
+    fn finish_target(&self, target: &Target, _ok: bool, note: Note) -> Result<(), String> {
+        note("removing the build area");
+        self.pause(0.6);
+        let _ = std::fs::remove_dir_all(&target.work);
+        Ok(())
+    }
+
+    fn power(&self, off: bool) {
+        *self.power.lock().unwrap() = Some(off);
+    }
+    fn kernel_log(&self, after: u64) -> (Vec<String>, u64) {
+        if after == 0 {
+            (vec!["[    0.000000] Linux version 6.18.66-anathema (simulated)".into(), "[    0.412345] simple-framebuffer: format=x8r8g8b8, mode=1024x768x32".into()], 2)
+        } else {
+            (vec![], after)
+        }
+    }
+    fn report(&self) -> serde_json::Value {
+        serde_json::json!({
+            "platform": "sim",
+            "scenario": format!("{:?}", self.sc),
+            "memory": {"total_mib": self.machine().0, "used_mib": self.mem_used_mib()},
+            "cpus": self.machine().1,
+            "interfaces": self.ifaces(),
+            "disks": self.disks(),
+        })
+    }
+}

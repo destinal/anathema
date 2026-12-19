@@ -1,0 +1,154 @@
+//! A stand-in for `anathema-core` that replays recorded event streams (../fakecore/*.rec), so the installer's
+//! UI and orchestration can be developed, photographed and tested without Apple's servers or a disk.
+//!
+//! It takes the same commands and options as the real core and behaves like it at the edges: `fetch` without
+//! `--accept-license` prints the licence and exits 3, `fetch --license-sha256` refuses another digest, `build`
+//! reads the password from stdin and leaves an `out` folder with the files the installer looks at.
+//!
+//!   FAKE_CORE_SPEED=60   replay sixty times faster than recorded (default 1)
+//!   FAKE_CORE_FAIL=aot   stop with an error when this step starts (catalog, download, extract, aot, ...)
+//!   FAKE_CORE_PC=weak    the hardware check of a PC that cannot run macOS 27
+//!   FAKE_CORE_LEAK=1     print the account password in the log, as a misbehaving core might
+
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+
+const FETCH_PREVIEW: &str = include_str!("../../../fakecore/fetch-preview.rec");
+const FETCH: &str = include_str!("../../../fakecore/fetch.rec");
+const BUILD: &str = include_str!("../../../fakecore/build.rec");
+
+fn emit(line: &str) {
+    let mut o = std::io::stdout().lock();
+    let _ = writeln!(o, "{line}");
+    let _ = o.flush();
+}
+
+fn fail(code: &str, text: &str, hint: &str) -> ! {
+    emit(&serde_json::json!({"event": "error", "code": code, "text": text, "hint": hint}).to_string());
+    std::process::exit(1);
+}
+
+fn replay(rec: &str, speed: f64, fail_at: Option<&str>) {
+    let start = Instant::now();
+    for row in rec.lines() {
+        let Some((t, line)) = row.split_once('\t') else { continue };
+        let due = Duration::from_secs_f64(t.parse::<f64>().unwrap_or(0.0) / speed);
+        if let Some(wait) = due.checked_sub(start.elapsed()) {
+            std::thread::sleep(wait);
+        }
+        if let (Some(f), Ok(v)) = (fail_at, serde_json::from_str::<serde_json::Value>(line)) {
+            if v["event"] == "step" && v["id"] == f {
+                emit(line);
+                std::thread::sleep(Duration::from_secs_f64(2.0 / speed.min(20.0)));
+                match f {
+                    "download" => fail("network", "the download from Apple stopped: connection reset (after 5 tries)", "check the network connection and try again; what was downloaded is kept"),
+                    "aot" => fail("aot", "recompiling 3 programs failed: usr/libexec/exampled: exit Some(1): unresolved jump table", "this is a bug in Anathema, not in your PC: send the report"),
+                    _ => fail(f, &format!("the {f} step failed (simulated)"), "this failure was asked for with FAKE_CORE_FAIL"),
+                }
+            }
+        }
+        emit(line);
+    }
+}
+
+fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
+}
+
+fn check(weak: bool) {
+    let item = |id: &str, name: &str, status: &str, detail: &str, class: u32| {
+        emit(&serde_json::json!({"event": "check", "item": id, "name": name, "status": status, "detail": detail, "class": class}).to_string());
+    };
+    if weak {
+        item("cpu", "Intel(R) Celeron(R) N4020 CPU @ 1.10GHz", "unknown", "only Haswell to Cascade Lake have been tried", 0);
+        item("ram", "3.7 GB", "partial", "less than 8 GB: macOS 27 will be slow", 0);
+        item("firmware", "UEFI", "supported", "", 0);
+        item("secure-boot", "Secure Boot on", "partial", "turn Secure Boot off in the firmware setup", 0);
+        item("storage", "8086:31e3", "supported", "AHCI", 0x0106);
+        item("network", "10ec:c821", "unsupported", "no Wi-Fi", 0x0280);
+        item("gpu", "8086:3185", "partial", "Works, but graphics will be slow.", 0x0300);
+        item("audio", "8086:3198", "unsupported", "no HD Audio codec driver yet: no sound", 0x0403);
+        item("usb", "8086:31a8", "partial", "xHCI works; at most 15 ports", 0x0c03);
+    } else {
+        item("cpu", "Intel(R) Core(TM) i7-9700 CPU @ 3.00GHz", "supported", "Haswell to Cascade Lake boot to the desktop in QEMU", 0);
+        item("ram", "15.6 GB", "supported", "", 0);
+        item("firmware", "UEFI", "supported", "", 0);
+        item("secure-boot", "Secure Boot off", "supported", "", 0);
+        item("storage", "8086:a352", "supported", "AHCI", 0x0106);
+        item("storage", "144d:a808", "partial", "NVMe driver is Apple's; not tried on real hardware", 0x0108);
+        item("network", "8086:15bc", "supported", "Intel Ethernet (AnathemaEM)", 0x0200);
+        item("network", "8086:2723", "unsupported", "no Wi-Fi", 0x0280);
+        item("gpu", "8086:3e98", "partial", "Works, but graphics will be slow.", 0x0300);
+        item("audio", "8086:a348", "unsupported", "no HD Audio codec driver yet: no sound", 0x0403);
+        item("usb", "8086:a36d", "partial", "xHCI works; at most 15 ports", 0x0c03);
+    }
+    for t in ["No GPU acceleration", "No Wi-Fi or Bluetooth", "No driver for most Ethernet controllers", "No sound on real hardware", "Apple Account services do not work"] {
+        emit(&serde_json::json!({"event": "limitation", "text": t}).to_string());
+    }
+    emit(r#"{"event":"done"}"#);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let speed: f64 = std::env::var("FAKE_CORE_SPEED").ok().and_then(|s| s.parse().ok()).filter(|s| *s > 0.0).unwrap_or(1.0);
+    let fail_at = std::env::var("FAKE_CORE_FAIL").ok();
+    let fail_at = fail_at.as_deref();
+    match args.first().map(String::as_str) {
+        Some("check") => check(std::env::var("FAKE_CORE_PC").as_deref() == Ok("weak")),
+        Some("fetch") => {
+            let accepted = args.iter().any(|a| a == "--accept-license");
+            if fail_at == Some("catalog") {
+                std::thread::sleep(Duration::from_secs_f64(1.0 / speed.min(10.0)));
+                fail("network", "Apple's software catalog did not answer: swscan.apple.com: connection timed out", "check the network connection and try again");
+            }
+            if !accepted {
+                // a preview is quick whatever the speed: at most what was recorded
+                replay(FETCH_PREVIEW, speed.max(1.0), None);
+                emit(r#"{"event":"error","code":"license","text":"the license has not been accepted","hint":"run fetch --accept-license after reading it"}"#);
+                std::process::exit(3);
+            }
+            if let Some(want) = opt(&args, "--license-sha256") {
+                let shown = FETCH.lines().filter_map(|r| r.split_once('\t')).filter_map(|(_, l)| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| v["event"] == "license").map(|v| v["sha256"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
+                if !want.eq_ignore_ascii_case(&shown) {
+                    fail("license", "Apple's license changed since it was shown", "read the new license and accept it again");
+                }
+            }
+            if let Some(cache) = opt(&args, "--cache") {
+                let _ = std::fs::create_dir_all(cache);
+            }
+            replay(FETCH, speed, fail_at);
+        }
+        Some("build") => {
+            let mut password = String::new();
+            if args.iter().any(|a| a == "--password-stdin") {
+                let _ = std::io::stdin().read_to_string(&mut password);
+                if password.trim().is_empty() {
+                    fail("usage", "no password on stdin", "build --password-stdin reads the account password from stdin");
+                }
+            }
+            let Some(out) = opt(&args, "--out") else { fail("usage", "build needs --out DIR", "") };
+            if std::env::var_os("FAKE_CORE_LEAK").is_some() {
+                // a core that misbehaves: the installer must still keep the password out of everything it shows
+                emit(&serde_json::json!({"event": "log", "level": "info", "text": format!("account password is {}", password.trim())}).to_string());
+                println!("plain text with the password {} in it", password.trim());
+                eprintln!("stderr with the password {} in it", password.trim());
+            }
+            replay(BUILD, speed, fail_at);
+            // what the installer reads from a real `out`
+            let out = std::path::Path::new(out);
+            let esp = out.join("esp");
+            let uuid = "5A1D2C3E-27C3-4B6F-9A10-26C62ANATHEM".replace("ANATHEM", "0DEC0DE");
+            let _ = std::fs::create_dir_all(esp.join("EFI/BOOT"));
+            let _ = std::fs::create_dir_all(esp.join("anathema"));
+            let _ = std::fs::write(esp.join("EFI/BOOT/BOOTX64.EFI"), b"fake loader");
+            let _ = std::fs::write(esp.join("anathema/xkernel"), b"fake kernel");
+            let _ = std::fs::write(esp.join("anathema/xkc.bin"), b"fake kernel collection");
+            let _ = std::fs::write(esp.join("anathema/xargs.txt"), format!("boot-uuid={uuid} -v\n"));
+            let _ = std::fs::write(out.join("volume-uuid"), format!("{uuid}\n"));
+            let _ = std::fs::write(out.join("apfs.used"), "26700000000\n");
+            let _ = std::fs::write(out.join("apfs.img"), b"fake volume");
+        }
+        Some(c) => fail("usage", &format!("the fake core has no command {c}"), "check, fetch and build are replayed"),
+        None => fail("usage", "usage: anathema-fake-core check|fetch|build ...", ""),
+    }
+}

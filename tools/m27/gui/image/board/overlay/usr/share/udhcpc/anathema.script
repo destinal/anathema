@@ -1,0 +1,18 @@
+#!/bin/sh
+# udhcpc calls this with the lease in its environment. The installer applies the settings itself: this only
+# writes them down where it asked for them (ANATHEMA_LEASE).
+[ -n "$ANATHEMA_LEASE" ] || exit 0
+case "$1" in
+bound|renew)
+	{
+		echo "ip=$ip"
+		echo "mask=$subnet"
+		echo "router=$router"
+		echo "dns=$dns"
+		echo "domain=$domain"
+		echo "lease=$lease"
+		echo "ntp=$ntpsrv"
+	} > "$ANATHEMA_LEASE.tmp" && mv "$ANATHEMA_LEASE.tmp" "$ANATHEMA_LEASE"
+	;;
+esac
+exit 0

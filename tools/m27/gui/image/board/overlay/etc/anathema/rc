@@ -1,0 +1,56 @@
+#!/bin/sh
+# Hardware bring-up. Everything here is logged to /run/anathema/boot.log (the debug port serves it).
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin
+mkdir -p /run/anathema
+exec >>/run/anathema/boot.log 2>&1
+say() { echo "[$(cut -d' ' -f1 /proc/uptime)] $*"; }
+say "anathema installer image $(cat /etc/anathema/image-id 2>/dev/null)"
+hostname anathema
+ip link set lo up
+echo 3 > /proc/sys/kernel/printk
+
+# hotplug: mdev loads the driver of whatever appears later (a USB network adapter, a dock)
+mdev -d
+
+# drivers for what is there now, by modalias. Twice: the second pass sees what the first one's buses found.
+# Wi-Fi drivers wait (etc/modprobe.d/wifi-late.conf, written at build time) until their firmware is mounted.
+coldplug() {
+	find /sys/devices -name modalias -type f -exec cat {} + 2>/dev/null | sort -u | xargs -r modprobe -a "$@" 2>/dev/null
+}
+coldplug -b
+coldplug -b
+say "drivers loaded (first pass): $(lsmod | wc -l) modules"
+
+# the Wi-Fi pack: on the installer's own stick only (a network boot already has a wired network)
+media=/run/anathema/media
+if grep -q 'anathema\.boot=fs' /proc/cmdline; then
+	mkdir -p $media /run/anathema/fw
+	n=0
+	while [ $n -lt 40 ]; do
+		for dev in $(blkid 2>/dev/null | grep 'LABEL="ANATHEMA"' | cut -d: -f1); do
+			mount -t vfat -o ro,nodev,nosuid,noexec "$dev" $media 2>/dev/null || continue
+			if [ "$(cat $media/anathema/image-id 2>/dev/null)" = "$(cat /etc/anathema/image-id)" ]; then
+				# the disk this came from is the boot medium: the installer never offers it
+				basename "$(readlink -f "/sys/class/block/$(basename "$dev")/..")" > /run/anathema/boot-disk
+				break 2
+			fi
+			umount $media
+		done
+		n=$((n + 1)); sleep 0.25
+	done
+	if [ -f $media/anathema/wifi.sqfs ]; then
+		# into RAM, so the stick is not held and may be pulled
+		if cp $media/anathema/wifi.sqfs /run/anathema/wifi.sqfs && mount -t squashfs -o loop,ro /run/anathema/wifi.sqfs /run/anathema/fw; then
+			echo -n /run/anathema/fw/lib/firmware > /sys/module/firmware_class/parameters/path
+			say "wifi pack mounted: $(du -sh /run/anathema/wifi.sqfs | cut -f1)"
+		else
+			say "wifi pack could not be mounted"
+		fi
+	else
+		say "no wifi pack on the boot medium"
+	fi
+	mountpoint -q $media && umount $media
+fi
+rm -f /etc/modprobe.d/wifi-late.conf
+coldplug
+say "drivers loaded: $(lsmod | wc -l) modules; network interfaces: $(ls /sys/class/net | tr '\n' ' ')"
