@@ -433,7 +433,11 @@ fn steps_that_run_side_by_side_are_followed() {
     let i = st.app.backend.state(|s| s.install.clone());
     assert_eq!(i.phase, Phase::Done, "{:?}", i.failure);
     assert!(i.stages.iter().all(|s| s.state == StageState::Done));
-    assert!(both, "translating and putting together were never seen running at the same time");
+    // seen on a frame, or (on a busy machine the frames are few) told by the log: the next stage began before the
+    // translation was reported done
+    let log = log_text(&st);
+    let (begun, done) = (log.find("stage: Putting the system together"), log.find("stage done: Preparing macOS for this PC"));
+    assert!(both || matches!((begun, done), (Some(b), Some(d)) if b < d), "translating and putting together never ran at the same time");
 }
 
 /// A PC that runs hot is slowed down by the installer itself, told so in plain words, and given back at full speed.

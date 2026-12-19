@@ -47,6 +47,10 @@ pub trait Platform: Send + Sync {
     fn apply_static(&self, iface: &str, ip: &Ipv4) -> Result<(), String>;
     /// Drops the interface's address (before another interface takes over).
     fn release(&self, iface: &str);
+    /// Things the platform did by itself that belong in the log (Wake-on-LAN armed on a card), each given once.
+    fn notes(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn wifi_gaps(&self) -> Vec<WifiGap>;
     /// Whether the Wi-Fi firmware pack was found.
     fn wifi_pack(&self) -> WifiPack;

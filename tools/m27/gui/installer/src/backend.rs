@@ -505,6 +505,9 @@ fn kernel_watch(sh: &Arc<Shared>) {
     const WORDS: [&str; 16] = ["thermal", "temperature", "critical", "throttl", "machine check", "mce:", "hardware error", "power button", "shutting down", "going down", "poweroff", "out of memory", "i/o error", "blk_update_request", "ata bus error", "ext4-fs error"];
     let mut next = 0;
     loop {
+        for note in sh.platform.notes() {
+            sh.log("info", note);
+        }
         let (lines, n) = sh.platform.kernel_log(next);
         // what was said before the installer started is history: only what is new is passed on
         let first = next == 0;

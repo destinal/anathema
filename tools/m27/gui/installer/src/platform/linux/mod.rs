@@ -26,6 +26,9 @@ pub struct Linux {
     net: net::Net,
     /// Wi-Fi chips to pretend are there (`anathema.fake_pci=14e4:4315`): for testing the messages without the card
     fake_pci: Vec<(u16, u16)>,
+    /// the cards whose Wake-on-LAN answer was logged already
+    wake_told: std::sync::Mutex<std::collections::HashSet<String>>,
+    notes: std::sync::Mutex<Vec<String>>,
 }
 
 /// The value of `name=` on the kernel command line.
@@ -38,7 +41,26 @@ impl Linux {
     pub fn new() -> Linux {
         let _ = std::fs::create_dir_all("/run/anathema/tmp");
         let fake_pci = cmdline("anathema.fake_pci").map(|v| v.split(',').filter_map(|p| p.split_once(':').and_then(|(a, b)| Some((u16::from_str_radix(a, 16).ok()?, u16::from_str_radix(b, 16).ok()?)))).collect()).unwrap_or_default();
-        Linux { net: net::Net::default(), fake_pci }
+        Linux { net: net::Net::default(), fake_pci, wake_told: Default::default(), notes: Default::default() }
+    }
+}
+
+impl Linux {
+    /// Wake-on-LAN on one wired card, said once in the log for each card.
+    fn arm_wake(&self, iface: &str) {
+        if net::ifaces().iter().find(|i| i.name == iface).is_none_or(|i| i.kind != IfKind::Wired) {
+            return;
+        }
+        let r = net::arm_wake_on_lan(iface);
+        let mut told = self.wake_told.lock().unwrap();
+        if told.insert(iface.to_string()) {
+            let line = match r {
+                Ok(true) => format!("{iface}: Wake-on-LAN is switched on (a magic packet starts this PC again after it is off)"),
+                Ok(false) => format!("{iface}: this network card cannot do Wake-on-LAN"),
+                Err(e) => format!("{iface}: {e}"),
+            };
+            self.notes.lock().unwrap().push(line);
+        }
     }
 }
 
@@ -65,7 +87,10 @@ impl Platform for Linux {
         net::ifaces()
     }
     fn link_up(&self, iface: &str) {
-        net::link_up(iface)
+        net::link_up(iface);
+        // armed as soon as the card is up, not only when the installer switches the PC off: a PC that switches
+        // itself off (heat) never asks first
+        self.arm_wake(iface);
     }
     fn dhcp(&self, iface: &str, wait: Duration) -> Result<Ipv4, String> {
         self.net.dhcp(iface, wait)
@@ -187,6 +212,9 @@ impl Platform for Linux {
         };
         Translator { backend: "cranelift".into(), glue: if clang.is_some() { "clang".into() } else { "cranelift".into() }, available, clang, confirmed: false, problem }
     }
+    fn notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notes.lock().unwrap())
+    }
     fn wifi_pack(&self) -> WifiPack {
         let mounted = std::fs::read_to_string("/proc/mounts").unwrap_or_default().lines().any(|l| l.split(' ').nth(1) == Some("/run/anathema/fw"));
         match (mounted, cmdline("anathema.boot").as_deref()) {
@@ -239,6 +267,9 @@ impl Platform for Linux {
     }
 
     fn power(&self, off: bool) {
+        for i in self.ifaces().iter().filter(|i| i.kind == IfKind::Wired) {
+            self.arm_wake(&i.name);
+        }
         self.net.shutdown();
         unsafe { libc::sync() };
         // init runs the shutdown script (unmounts what is ours) and then does it

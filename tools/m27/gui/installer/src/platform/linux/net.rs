@@ -55,6 +55,56 @@ pub fn link_up(iface: &str) {
     let _ = sh("ip", &["link", "set", iface, "up"]);
 }
 
+/// Asks a wired network card to wake the PC when it is sent a "magic packet" (Wake-on-LAN), where the card can.
+/// A PC that the installer switched off, or that switched itself off, can then be started again from another
+/// computer on the network: a lab does that, and so can a person whose PC sits under a desk. Ok(true): armed;
+/// Ok(false): this card cannot.
+pub fn arm_wake_on_lan(iface: &str) -> Result<bool, String> {
+    // ethtool's ioctl: ETHTOOL_GWOL asks what the card supports, ETHTOOL_SWOL sets it
+    #[repr(C)]
+    #[derive(Default)]
+    struct WolInfo {
+        cmd: u32,
+        supported: u32,
+        wolopts: u32,
+        sopass: [u8; 6],
+    }
+    #[repr(C)]
+    struct IfReq {
+        name: [u8; 16],
+        data: *mut WolInfo,
+        pad: [u8; 16],
+    }
+    const SIOCETHTOOL: libc::c_ulong = 0x8946;
+    const ETHTOOL_GWOL: u32 = 5;
+    const ETHTOOL_SWOL: u32 = 6;
+    const WAKE_MAGIC: u32 = 1 << 5;
+    if iface.len() > 15 {
+        return Err("the interface's name is too long".into());
+    }
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err("no socket".into());
+    }
+    let mut info = WolInfo { cmd: ETHTOOL_GWOL, ..Default::default() };
+    let mut req = IfReq { name: [0; 16], data: &mut info, pad: [0; 16] };
+    req.name[..iface.len()].copy_from_slice(iface.as_bytes());
+    let mut call = |info: &mut WolInfo| {
+        req.data = info;
+        unsafe { libc::ioctl(fd, SIOCETHTOOL as libc::Ioctl, &mut req) }
+    };
+    let result = if call(&mut info) != 0 {
+        Err(format!("the card's driver does not answer about Wake-on-LAN ({})", std::io::Error::last_os_error()))
+    } else if info.supported & WAKE_MAGIC == 0 {
+        Ok(false)
+    } else {
+        let mut set = WolInfo { cmd: ETHTOOL_SWOL, wolopts: WAKE_MAGIC, ..Default::default() };
+        if call(&mut set) != 0 { Err(format!("Wake-on-LAN could not be switched on ({})", std::io::Error::last_os_error())) } else { Ok(true) }
+    };
+    unsafe { libc::close(fd) };
+    result
+}
+
 #[derive(Default)]
 pub struct Net {
     /// the udhcpc that keeps each interface's lease alive

@@ -106,7 +106,9 @@ pub struct Sim {
 
 impl Sim {
     pub fn new(sc: Scenario) -> Sim {
-        let dir = std::env::temp_dir().join(format!("anathema-installer-sim-{}", std::process::id()));
+        // one folder for each simulated PC: tests run many of them in one process, at the same time
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("anathema-installer-sim-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::create_dir_all(&dir);
         Sim { sc, wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), speed: std::sync::atomic::AtomicUsize::new(100) }
     }
