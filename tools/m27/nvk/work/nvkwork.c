@@ -182,13 +182,15 @@ static void wrongData(const char *name, const char *file, const uint32_t *got, u
              (unsigned long long)t / 1000000, w, n, runs, first * 4, last * 4 + 3, got[first], want[first], bits, old);
     say("     %s", s); if (out) { char f[64]; snprintf(f, sizeof f, "%s.round", file); save(f, "txt", s, strlen(s)); }
 }
-/* the same work, whose result is in want, for --seconds more */
+/* the same work, whose result is in want, for --seconds more, or until there is a file called $NVKWORK_STOP */
 static void again(const char *name, const char *file, VkCommandBuffer c, const Buf *b, uint32_t n)
 {
     uint64_t t0 = now(), t, worst = 0; uint32_t i = 0, w = 0; VkResult r = 0; if (!seconds) return; say("     -> again");
     const char *e = getenv("NVKWORK_SPOIL"); const uint32_t spoil = e ? (uint32_t)atoi(e) : 0;     /* only to test this report: spoils two words in that round */
+    const char *stop = getenv("NVKWORK_STOP"); int halt = 0;
     do { memset(b->cpu, 0xee, n * 4ul); t = now(); r = go(c); t = now() - t; if (t > worst) worst = t; i++; if (i == spoil) { b->cpu[100] ^= 1; b->cpu[n - 7] ^= 0x80000000; }
-        w = differ(file, b->cpu, want, n); if (w) wrongData(name, file, b->cpu, n, w, i, now() - t0); } while (!r && !w && now() - t0 < seconds * SEC);
+        w = differ(file, b->cpu, want, n); if (w) wrongData(name, file, b->cpu, n, w, i, now() - t0); halt = stop && !access(stop, F_OK); } while (!halt && !r && !w && now() - t0 < seconds * SEC);
+    if (halt) say("     stopped by %s", stop);
     STEP(!r && !w, name, "result %d, %u rounds in %llu ms, the longest %llu us, wrong words %u", r, i, (unsigned long long)(now() - t0) / 1000000, (unsigned long long)worst / 1000, w);
 }
 static VkSemaphore sem(int timeline) { F(vkCreateSemaphore); VkSemaphore s = 0; VkSemaphoreTypeCreateInfo t = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, 0, VK_SEMAPHORE_TYPE_TIMELINE, 0 };
