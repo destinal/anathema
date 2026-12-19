@@ -1028,7 +1028,7 @@ pub fn estimate_blocks(tree: &Tree) -> u64 {
 pub fn write(tree: &Tree, out_path: &std::path::Path, o: &Opts) -> Result<Report> {
     let f = File::options().read(true).write(true).create(true).truncate(true).open(out_path).with_context(|| format!("creating {}", out_path.display()))?;
     crate::sparse::mark(&f).with_context(|| format!("marking {} sparse", out_path.display()))?;
-    Ok(write_to(tree, f, o, false, 0)?.0)
+    Ok(write_to(tree, f, o, false, 0, None)?.0)
 }
 
 /// What an in-place write checked after it was done.
@@ -1058,9 +1058,85 @@ pub struct InPlace {
 pub fn write_in_place(tree: &Tree, target: &std::path::Path, o: &Opts, reserve: u64) -> Result<(Report, InPlace)> {
     ensure!(!o.gpt, "an in-place volume goes onto a partition: no GPT of its own");
     let f = File::options().read(true).write(true).open(target).with_context(|| format!("opening {}", target.display()))?;
-    let (rep, ip) = write_to(tree, f, o, true, reserve)?;
+    let (rep, ip, _) = write_to(tree, f, o, true, reserve, None)?;
     Ok((rep, ip.unwrap_or_default()))
 }
+
+/// [`write_in_place`] of a tree that has not been through [`crate::compress::compress`]: the files are compressed on
+/// `threads` threads while the volume is written, ahead of the writer in inode order, so there is no spill file (9.3
+/// GB for 26C62, written and read back once more) and compressing overlaps writing. The volume is byte for byte the
+/// one `compress` then `write_in_place` make.
+pub fn write_in_place_compressing(tree: &Tree, target: &std::path::Path, o: &Opts, reserve: u64, threads: usize) -> Result<(Report, InPlace, crate::compress::Stats)> {
+    ensure!(!o.gpt, "an in-place volume goes onto a partition: no GPT of its own");
+    let f = File::options().read(true).write(true).open(target).with_context(|| format!("opening {}", target.display()))?;
+    let (rep, ip, st) = write_to(tree, f, o, true, reserve, Some(threads.max(1)))?;
+    Ok((rep, ip.unwrap_or_default(), st))
+}
+
+/// Compressors ahead of the writer: each takes the next eligible inode (while the files in flight stay within the
+/// window), compresses it and leaves the outcome for the writer, which takes them in inode order.
+struct CompressPipe {
+    /// outcomes by inode, files and bytes done but not taken
+    done: std::sync::Mutex<(HashMap<usize, Result<crate::compress::Outcome>>, usize, u64)>,
+    ready: std::sync::Condvar,
+    /// next job to hand out, and bytes handed out so far
+    next: std::sync::Mutex<(usize, u64)>,
+    room: std::sync::Condvar,
+    /// jobs and bytes the writer has taken
+    consumed: std::sync::Mutex<(usize, u64)>,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+impl CompressPipe {
+    fn work(&self, tree: &Tree, jobs: &[usize]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        loop {
+            let k = {
+                let mut n = self.next.lock().unwrap();
+                loop {
+                    if self.stop.load(Relaxed) || n.0 >= jobs.len() {
+                        return;
+                    }
+                    let c = *self.consumed.lock().unwrap();
+                    if n.0 - c.0 < COMPRESS_WINDOW_FILES && n.1 - c.1 < COMPRESS_WINDOW_BYTES {
+                        break;
+                    }
+                    n = self.room.wait_timeout(n, std::time::Duration::from_millis(50)).unwrap().0;
+                }
+                let k = n.0;
+                n.0 += 1;
+                n.1 += tree.inodes[jobs[k]].size;
+                k
+            };
+            let i = jobs[k];
+            let ino = &tree.inodes[i];
+            let r = crate::compress::read_data(&ino.data, ino.size).and_then(crate::compress::compress_bytes).with_context(|| format!("compressing inode {i}"));
+            self.done.lock().unwrap().0.insert(i, r);
+            self.ready.notify_all();
+        }
+    }
+
+    /// The outcome for inode `i` (its turn has come), waiting for it.
+    fn take(&self, i: usize, size: u64) -> Result<crate::compress::Outcome> {
+        let mut d = self.done.lock().unwrap();
+        loop {
+            if let Some(r) = d.0.remove(&i) {
+                drop(d);
+                let mut c = self.consumed.lock().unwrap();
+                c.0 += 1;
+                c.1 += size;
+                drop(c);
+                self.room.notify_all();
+                return r;
+            }
+            d = self.ready.wait(d).unwrap();
+        }
+    }
+}
+
+/// Files being compressed ahead of the writer hold at most this many bytes, or this many files.
+const COMPRESS_WINDOW_BYTES: u64 = 1 << 30;
+const COMPRESS_WINDOW_FILES: usize = 4096;
 
 /// Size of a file or a block device (whose metadata says 0).
 fn target_len(f: &File) -> Result<u64> {
@@ -1099,7 +1175,7 @@ fn read_exact_at(f: &File, buf: &mut [u8], off: u64) -> Result<()> {
     Ok(())
 }
 
-fn write_to(tree: &Tree, f: File, o: &Opts, in_place: bool, reserve: u64) -> Result<(Report, Option<InPlace>)> {
+fn write_to(tree: &Tree, f: File, o: &Opts, in_place: bool, reserve: u64, comp: Option<usize>) -> Result<(Report, Option<InPlace>, crate::compress::Stats)> {
     let out_path = std::path::Path::new("the volume");
     ensure!(!tree.inodes.is_empty() && tree.inodes[0].is_dir(), "tree has no root directory");
     ensure!(o.volname.len() < 256, "volume name too long");
@@ -1185,18 +1261,61 @@ fn write_to(tree: &Tree, f: File, o: &Opts, in_place: bool, reserve: u64) -> Res
     let mut pending = Coalesce::new();
     // Most files are small, and opening them one at a time is most of this loop: they are read ahead on their own
     // threads, and written here in the order of the inodes.
-    let small: Vec<(&std::path::Path, u64)> = tree.inodes.iter().filter(|i| matches!(i.kind, Kind::File) && i.size > 0 && i.size <= AHEAD_MAX).filter_map(|i| match &i.data {
+    // compressing while writing: the files compress() would look at come from the compressors, in inode order
+    let elig: Vec<bool> = if comp.is_some() { crate::compress::eligible(tree) } else { vec![false; ni] };
+    let jobs: Vec<usize> = (0..ni).filter(|&i| elig[i]).collect();
+    let mut over: HashMap<usize, Ino> = HashMap::new();
+    let mut cst = crate::compress::Stats::default();
+    let small: Vec<(&std::path::Path, u64)> = tree.inodes.iter().enumerate().filter(|(k, i)| !elig[*k] && matches!(i.kind, Kind::File) && i.size > 0 && i.size <= AHEAD_MAX).filter_map(|(_, i)| match &i.data {
         Data::Path(p) => Some((p.as_path(), i.size)),
         _ => None,
     }).collect();
+    let pipe = CompressPipe { done: std::sync::Mutex::new((HashMap::new(), 0, 0u64)), ready: std::sync::Condvar::new(), next: std::sync::Mutex::new((0usize, 0u64)), room: std::sync::Condvar::new(), consumed: std::sync::Mutex::new((0usize, 0u64)), stop: std::sync::atomic::AtomicBool::new(false) };
     std::thread::scope(|s| -> Result<()> {
         let (tx, ahead) = std::sync::mpsc::sync_channel(2);
         let small = &small;
         s.spawn(move || read_ahead(small, tx));
+        for _ in 0..comp.unwrap_or(0) {
+            let (pipe, jobs) = (&pipe, &jobs);
+            s.spawn(move || pipe.work(tree, jobs));
+        }
+        // the compressors stop when the writer does, whatever happens to it
+        struct Stop<'a>(&'a CompressPipe);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.0.room.notify_all();
+            }
+        }
+        let _stop = Stop(&pipe);
         let mut ready = std::collections::VecDeque::new();
+        let mut kept: Option<Vec<u8>> = None;
         for i in 0..ni {
-            let ino = &tree.inodes[i];
-            if matches!(ino.kind, Kind::File) && ino.size > 0 {
+            if elig[i] {
+                match pipe.take(i, tree.inodes[i].size)? {
+                    crate::compress::Outcome::Keep(data) => {
+                        cst.kept += 1;
+                        kept = Some(data);
+                    }
+                    crate::compress::Outcome::Fork { header, fork } => {
+                        let mut c = tree.inodes[i].clone();
+                        let len = fork.len() as u64;
+                        crate::compress::apply(&mut c, header, Data::Bytes(fork), len, &mut cst);
+                        over.insert(i, c);
+                    }
+                }
+            }
+            let ino = over.get(&i).unwrap_or(&tree.inodes[i]);
+            if let (Some(data), true) = (kept.take(), matches!(ino.kind, Kind::File) && ino.size > 0) {
+                // a file compression did not make smaller: as it is, from the bytes the compressor read
+                let mut p = Vec::new();
+                ensure!(data.len() as u64 == ino.size, "inode {i}: size changed while compressing");
+                let st = copy_stream(&out, &mut pending, &mut alloc, &mut &data[..], ino.size, true, &mut p)?;
+                phys.extend(p.into_iter().map(|(a, b)| (a, b, ino_id[i])));
+                rep.data_bytes += ino.size;
+                rep.sparse_bytes += st.sparse;
+                streams[i] = Some(st);
+            } else if matches!(ino.kind, Kind::File) && ino.size > 0 {
                 let mut p = Vec::new();
                 let st = match &ino.data {
                     Data::Path(path) if ino.size <= AHEAD_MAX => {
@@ -1252,6 +1371,11 @@ fn write_to(tree: &Tree, f: File, o: &Opts, in_place: bool, reserve: u64) -> Res
                 // keyed after the ordinary xattrs, as the record loop numbers them
                 xstreams.insert((i, ino.xattrs.len()), (id, st));
             }
+            if let Some(Compressed { rsrc: Some((d @ Data::Bytes(_), _)), .. }) = over.get_mut(&i).map(|c| &mut c.compressed).and_then(|c| c.as_mut()) {
+                // written: only its length is needed from here on
+                *d = Data::None;
+            }
+            let ino = over.get(&i).unwrap_or(&tree.inodes[i]);
             for (xi, (_, v)) in ino.xattrs.iter().enumerate() {
                 if v.len() > XATTR_MAX_EMBEDDED {
                     let id = next_obj;
@@ -1322,7 +1446,7 @@ fn write_to(tree: &Tree, f: File, o: &Opts, in_place: bool, reserve: u64) -> Res
         recs.push((jkey(PRIV_INO, J_INODE), inode_val(ROOT_PARENT, PRIV_INO, &pd, 0, 0x8000, 0x4000 | 0o644, xf)));
     }
     for i in 0..ni {
-        let ino = &tree.inodes[i];
+        let ino = over.get(&i).unwrap_or(&tree.inodes[i]);
         let id = ino_id[i];
         match ino.kind {
             Kind::Dir => rep.dirs += (i != 0) as u64,
@@ -1841,7 +1965,7 @@ fn write_to(tree: &Tree, f: File, o: &Opts, in_place: bool, reserve: u64) -> Res
     rep.container_blocks = g.n;
     rep.used_blocks = end;
     rep.part_offset = part_off;
-    Ok((rep, ip))
+    Ok((rep, ip, cst))
 }
 
 // ---------------------------------------------------------------- GPT
@@ -1979,6 +2103,52 @@ mod tests {
         let small = dir.join("small");
         std::fs::write(&small, vec![0u8; 1 << 20]).unwrap();
         assert!(write_in_place(&t, &small, &o, 0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    /// Compressing while writing gives the volume compress() and then write_in_place give, byte for byte.
+    #[test]
+    fn compressing_writer_matches_compress_then_write() {
+        let dir = std::env::temp_dir().join(format!("anathema-fused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = || {
+            let mut t = Tree::default();
+            t.inodes.push(Ino::new(Kind::Dir));
+            for i in 0..200usize {
+                let mut n = Ino::new(Kind::File);
+                // text compresses, noise does not (kept), tiny files are not worth it, one excluded path
+                let data: Vec<u8> = match i % 4 {
+                    0 => b"the quick brown fox jumps over the lazy dog ".iter().cycle().take(5000 + i * 900).copied().collect(),
+                    1 => (0..20_000u32).map(|k| (k.wrapping_mul(2654435761).wrapping_add(i as u32) >> 13) as u8).collect(),
+                    2 => vec![7u8; 30],
+                    _ => [vec![1u8; 70_000], b"abcabcabc".repeat(9000)].concat(),
+                };
+                let p = dir.join(format!("src{i}"));
+                std::fs::write(&p, &data).unwrap();
+                n.size = data.len() as u64;
+                n.data = Data::Path(p);
+                t.inodes.push(n);
+                t.ents.push(Ent { parent: 0, name: format!("f{i}"), ino: i + 1 });
+            }
+            t
+        };
+        let o = Opts { size: Some(64 << 20), vol_uuid: [5; 16], nx_uuid: [6; 16], volname: "v".into(), case_sensitive: false, role: 0, preboot: None, gpt: false, time: Some(0) };
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::write(&a, vec![0x11u8; 64 << 20]).unwrap();
+        std::fs::write(&b, vec![0x22u8; 64 << 20]).unwrap();
+        let mut t1 = make();
+        let st1 = crate::compress::compress(&mut t1, &dir.join("spill"), 3).unwrap();
+        let (r1, _) = write_in_place(&t1, &a, &o, 0).unwrap();
+        let t2 = make();
+        let (r2, _, st2) = write_in_place_compressing(&t2, &b, &o, 0, 3).unwrap();
+        assert!(st1.files > 0 && st1.kept > 0);
+        assert_eq!((st1.files, st1.kept, st1.blocks_after), (st2.files, st2.kept, st2.blocks_after));
+        assert_eq!(r1.used_blocks, r2.used_blocks);
+        let used = (r1.used_blocks * BSU) as usize;
+        assert!(std::fs::read(&a).unwrap()[..used] == std::fs::read(&b).unwrap()[..used]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
