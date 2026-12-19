@@ -57,12 +57,12 @@ def main():
         with a.target.open("xb") as f:
             f.truncate(gib << 30)
         if scenario == "hybrid":
-            sh("sgdisk", "-n", "1:2048:+100M", "-t", "1:ef00", "-n", "2:0:+20G", "-t", "2:0700", str(a.target))
+            sh("sgdisk", "-n", "1:2048:+100M", "-t", "1:ef00", "-n", "2:0:+5G", "-t", "2:0700", str(a.target))
             sh("sgdisk", "-h", "1:2", str(a.target))
             mbr = sector0(a.target)
             assert mbr[446 + 16 * 1 + 4] != 0, "the test disk is not hybrid"
         else:
-            script = f"label: gpt\nfirst-lba: 4096\nlast-lba: {(gib << 21) - 8192}\n\nstart=4096, size=204800, type=U\nstart=208896, size=41943040, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7\n"
+            script = f"label: gpt\nfirst-lba: 4096\nlast-lba: {(gib << 21) - 8192}\n\nstart=4096, size=204800, type=U\nstart=208896, size=10485760, type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7\n"
             subprocess.run(["sfdisk", str(a.target)], input=script, text=True, check=True, capture_output=True)
             with open(a.target, "r+b") as f:  # boot code in the protective MBR, as a BIOS-booting GRUB would leave
                 f.write(b"\xeb\x63\x90" + bytes(range(1, 255)) * 1 + b"\x00" * 183)
