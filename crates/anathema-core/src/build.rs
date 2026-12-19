@@ -104,7 +104,7 @@ fn fingerprint(p: &Path) -> String {
 }
 
 /// Free space the live system gets in its volume (caches, logs, the account's first files).
-pub(crate) const HEADROOM: u64 = 2 << 30;
+pub(crate) const HEADROOM: u64 = 3328 << 20; // 3.25 GiB: the stick keeps >= 1.5 GB free after install-to-disk (v6.4 gate: 2.3 GB used)
 
 /// The APFS container: the writer's own block estimate of data and metadata and HEADROOM. The estimate is rough: it
 /// leaves out the checkpoint areas and the space manager, and for a tree of small files with long names the writer
@@ -419,10 +419,10 @@ pub fn run(a: &Args) -> Result<()> {
     let apfs = ctx.out.join("apfs.img");
     let uuid_file = ctx.out.join("volume-uuid");
     let size_arg = a.opt("size").map(str::to_string);
-    // files decmpfs-compressed (LZVN) as macOS 27.3 compresses them (anathema_media::compress); --no-compress writes
-    // them plain
+    // files decmpfs-compressed (LZVN) as macOS 27.3 compresses them (anathema_media::compress), only the kinds
+    // compress::compressible allows (text the system never maps); --no-compress writes them all plain
     let compress = !a.flag("no-compress");
-    // "auto4": sized from the writer's block estimate + HEADROOM; no clock or random values
+    // "auto5": sized from the writer's block estimate + HEADROOM (3.25 GiB since auto5); no clock or random values
     // --target: the volume is written onto that partition (or a file standing in for one) instead of apfs.img
     let target = a.path("target");
     // --target-reserve BYTES: the end of the target the build's scratch space occupies (inside the container's free
@@ -432,7 +432,7 @@ pub fn run(a: &Args) -> Result<()> {
         Some(_) => return fail("args", "--target-reserve goes with --target", ""),
         None => 0,
     };
-    let apfs_params = format!("{}{}{}", size_arg.as_deref().unwrap_or("auto4"), match (compress, target.is_some()) { (true, true) => " compress-lzvn8 fused", (true, false) => " compress-lzvn8", _ => "" }, target.as_ref().map(|t| format!(" onto {} reserving {reserve}", t.display())).unwrap_or_default());
+    let apfs_params = format!("{}{}{}", size_arg.as_deref().unwrap_or("auto5"), match (compress, target.is_some()) { (true, true) => " compress-lzvn8 allowlist2 fused", (true, false) => " compress-lzvn8 allowlist2", _ => "" }, target.as_ref().map(|t| format!(" onto {} reserving {reserve}", t.display())).unwrap_or_default());
     steps.run("apfs", "Writing the macOS volume", &apfs_params, || {
         // a stale value must never describe a new image
         let _ = std::fs::remove_file(ctx.out.join("apfs.used"));
@@ -453,9 +453,11 @@ pub fn run(a: &Args) -> Result<()> {
             let t0 = std::time::Instant::now();
             let st = anathema_media::compress::compress(&mut t, &spill, ctx.jobs)?;
             ev::log(format!(
-                "compressed {} files (LZVN, type 8; {} left as they were): {:.2} GB of blocks -> {:.2} GB, {:.0} s",
+                "compressed {} files (LZVN, type 8; {} left as they were, {} files ({:.2} GB) left plain as not on the allowlist): {:.2} GB of blocks -> {:.2} GB, {:.0} s",
                 st.files,
                 st.kept,
+                st.plain,
+                (st.plain_blocks * 4096) as f64 / 1e9,
                 (st.blocks_before * 4096) as f64 / 1e9,
                 (st.blocks_after * 4096) as f64 / 1e9,
                 t0.elapsed().as_secs_f64()

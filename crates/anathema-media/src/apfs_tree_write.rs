@@ -1088,7 +1088,7 @@ struct CompressPipe {
 }
 
 impl CompressPipe {
-    fn work(&self, tree: &Tree, jobs: &[usize]) {
+    fn work(&self, tree: &Tree, jobs: &[usize], paths: &[Option<String>]) {
         use std::sync::atomic::Ordering::Relaxed;
         loop {
             let k = {
@@ -1110,7 +1110,8 @@ impl CompressPipe {
             };
             let i = jobs[k];
             let ino = &tree.inodes[i];
-            let r = crate::compress::read_data(&ino.data, ino.size).and_then(crate::compress::compress_bytes).with_context(|| format!("compressing inode {i}"));
+            let path = paths[i].as_deref().unwrap_or("");
+            let r = crate::compress::read_data(&ino.data, ino.size).and_then(|d| crate::compress::compress_bytes(path, d)).with_context(|| format!("compressing {path}"));
             self.done.lock().unwrap().0.insert(i, r);
             self.ready.notify_all();
         }
@@ -1262,11 +1263,11 @@ fn write_to(tree: &Tree, f: File, o: &Opts, in_place: bool, reserve: u64, comp: 
     // Most files are small, and opening them one at a time is most of this loop: they are read ahead on their own
     // threads, and written here in the order of the inodes.
     // compressing while writing: the files compress() would look at come from the compressors, in inode order
-    let elig: Vec<bool> = if comp.is_some() { crate::compress::eligible(tree) } else { vec![false; ni] };
-    let jobs: Vec<usize> = (0..ni).filter(|&i| elig[i]).collect();
+    let elig: Vec<Option<String>> = if comp.is_some() { crate::compress::eligible(tree) } else { vec![None; ni] };
+    let jobs: Vec<usize> = (0..ni).filter(|&i| elig[i].is_some()).collect();
     let mut over: HashMap<usize, Ino> = HashMap::new();
     let mut cst = crate::compress::Stats::default();
-    let small: Vec<(&std::path::Path, u64)> = tree.inodes.iter().enumerate().filter(|(k, i)| !elig[*k] && matches!(i.kind, Kind::File) && i.size > 0 && i.size <= AHEAD_MAX).filter_map(|(_, i)| match &i.data {
+    let small: Vec<(&std::path::Path, u64)> = tree.inodes.iter().enumerate().filter(|(k, i)| elig[*k].is_none() && matches!(i.kind, Kind::File) && i.size > 0 && i.size <= AHEAD_MAX).filter_map(|(_, i)| match &i.data {
         Data::Path(p) => Some((p.as_path(), i.size)),
         _ => None,
     }).collect();
@@ -1276,8 +1277,8 @@ fn write_to(tree: &Tree, f: File, o: &Opts, in_place: bool, reserve: u64, comp: 
         let small = &small;
         s.spawn(move || read_ahead(small, tx));
         for _ in 0..comp.unwrap_or(0) {
-            let (pipe, jobs) = (&pipe, &jobs);
-            s.spawn(move || pipe.work(tree, jobs));
+            let (pipe, jobs, elig) = (&pipe, &jobs, &elig);
+            s.spawn(move || pipe.work(tree, jobs, elig));
         }
         // the compressors stop when the writer does, whatever happens to it
         struct Stop<'a>(&'a CompressPipe);
@@ -1295,8 +1296,13 @@ fn write_to(tree: &Tree, f: File, o: &Opts, in_place: bool, reserve: u64, comp: 
         let mut through = 0u64;
         for i in 0..ni {
             through += tree.inodes[i].size + tree.inodes[i].compressed.as_ref().map_or(0, |c| c.size);
-            if elig[i] {
+            if elig[i].is_some() {
                 match pipe.take(i, tree.inodes[i].size)? {
+                    crate::compress::Outcome::Plain(data) => {
+                        cst.plain += 1;
+                        cst.plain_blocks += tree.inodes[i].size.div_ceil(BSU);
+                        kept = Some(data);
+                    }
                     crate::compress::Outcome::Keep(data) => {
                         cst.kept += 1;
                         kept = Some(data);
@@ -2135,7 +2141,9 @@ mod tests {
                 n.size = data.len() as u64;
                 n.data = Data::Path(p);
                 t.inodes.push(n);
-                t.ents.push(Ent { parent: 0, name: format!("f{i}"), ino: i + 1 });
+                // the allowlist decides by name too: text kinds compress, a .bin stays plain (#328)
+                let ext = ["txt", "json", "txt", "bin"][i % 4];
+                t.ents.push(Ent { parent: 0, name: format!("f{i}.{ext}"), ino: i + 1 });
             }
             t
         };
@@ -2149,8 +2157,8 @@ mod tests {
         let (r1, _) = write_in_place(&t1, &a, &o, 0).unwrap();
         let t2 = make();
         let (r2, _, st2) = write_in_place_compressing(&t2, &b, &o, 0, 3).unwrap();
-        assert!(st1.files > 0 && st1.kept > 0);
-        assert_eq!((st1.files, st1.kept, st1.blocks_after), (st2.files, st2.kept, st2.blocks_after));
+        assert!(st1.files > 0 && st1.kept > 0 && st1.plain > 0, "compressed, kept and plain files all present");
+        assert_eq!((st1.files, st1.kept, st1.plain, st1.plain_blocks, st1.blocks_after), (st2.files, st2.kept, st2.plain, st2.plain_blocks, st2.blocks_after));
         assert_eq!(r1.used_blocks, r2.used_blocks);
         let used = (r1.used_blocks * BSU) as usize;
         assert!(std::fs::read(&a).unwrap()[..used] == std::fs::read(&b).unwrap()[..used]);
