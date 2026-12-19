@@ -1,0 +1,48 @@
+[package]
+name = "anathema-installer"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "The experimental graphical installer: UI, orchestration and debug port (tools/m27/gui/README.md)"
+
+[lib]
+name = "anathema_installer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "anathema-installer"
+path = "src/main.rs"
+
+[[bin]]
+name = "anathema-fake-core"
+path = "src/bin/anathema-fake-core.rs"
+
+[dependencies]
+egui = { version = "0.34", default-features = false, features = ["default_fonts"] }
+egui_software_backend = { version = "0.0.3", default-features = false }
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+libc = "0.2"
+
+[features]
+default = []
+# a desktop window for trying the UI by hand (the headless renderer and the debug port need no window)
+window = ["dep:winit", "dep:softbuffer"]
+
+[dependencies.winit]
+version = "0.30"
+optional = true
+default-features = false
+features = ["x11", "wayland", "rwh_06"]
+
+[dependencies.softbuffer]
+version = "0.4"
+optional = true
+default-features = false
+features = ["x11", "wayland"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+drm = "0.14"

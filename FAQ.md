@@ -54,7 +54,7 @@ No. Stela is a separate project. Anathema looked at it only for ideas, contains 
 
 ### Can I try it on my PC?
 
-Use a spare machine and disks you can erase. The [tester guide](docs/install.md) explains how to stop at a boot test. The Windows setup tool on `main` needs a separate desktop root. The [installer candidates](docs/install.md#experimental-installers) use different builders.
+Use a spare machine and disks you can erase. The [tester guide](docs/install.md) explains how to stop at a boot test. The [installer candidates](docs/install.md#experimental-installers) use different builders.
 
 ### Is there a download?
 

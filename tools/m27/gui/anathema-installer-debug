@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Watch and drive a running Anathema installer over its debug port.
+
+The port exists only when the installer was started with the boot parameter anathema.debug=PORT,TOKEN (or
+IP:PORT,TOKEN). It is plain TCP on the local network: anyone there who has the token can watch the installation
+and click in it. Use it in a lab, never on a network you do not trust.
+
+    anathema-installer-debug [--host HOST] [--port PORT] [--token TOKEN] COMMAND
+
+The token can also be given in the environment as ANATHEMA_DEBUG_TOKEN.
+
+    state [--full]            where the installer is: screen, network, installation progress
+    ui                        the controls on the screen, with their positions
+    watch                     follow progress events, log lines and state changes as they happen
+    logs [--source S] [-f]    the log so far (S: installer, core, kernel); -f keeps following
+    sys                       the machine: interfaces, disks, memory
+    shot FILE.png             a screenshot (password fields are painted over by the installer)
+    click LABEL | X,Y         click a control by its label, or a point in screenshot pixels
+    key NAME [--shift]        press a key: Tab, Enter, Escape, Space, ArrowDown, ...
+    type TEXT                 type text into the focused field
+    scroll DY                 scroll by DY pixels (positive: down)
+    wait [--screen NAME] [--phase PHASE] [--timeout SECONDS]
+                              block until the installer shows that screen or the installation is in that phase
+
+Also a module: `from importlib.machinery import SourceFileLoader` or copy the Debug class; tests use it.
+"""
+import argparse
+import base64
+import json
+import os
+import socket
+import sys
+import time
+
+
+class DebugError(Exception):
+    pass
+
+
+class Debug:
+    """One connection to the installer's debug port."""
+
+    def __init__(self, host="127.0.0.1", port=7000, token=None, timeout=20.0):
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.file = self.sock.makefile("rwb")
+        self.next_id = 1
+        self.pushed = []
+        # nothing is answered before the token of the boot parameter has been presented
+        self.hello = self.call("hello", token=token or os.environ.get("ANATHEMA_DEBUG_TOKEN", ""))
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def call(self, cmd, **args):
+        ident = self.next_id
+        self.next_id += 1
+        self.file.write((json.dumps({"id": ident, "cmd": cmd, **args}) + "\n").encode())
+        self.file.flush()
+        while True:
+            line = self.file.readline()
+            if not line:
+                raise DebugError("the installer closed the connection")
+            msg = json.loads(line)
+            if "push" in msg:
+                self.pushed.append(msg)
+                continue
+            if msg.get("id") == ident:
+                if not msg.get("ok"):
+                    raise DebugError(msg.get("error", "refused"))
+                return msg
+
+    def read_push(self):
+        if self.pushed:
+            return self.pushed.pop(0)
+        line = self.file.readline()
+        if not line:
+            raise DebugError("the installer closed the connection")
+        return json.loads(line)
+
+    # ---- conveniences
+    def state(self):
+        return self.call("state")
+
+    def widgets(self):
+        return self.call("ui").get("widgets", [])
+
+    def find(self, label, kind=None):
+        """The control with this label (exact match first, then the label containing it)."""
+        ws = [w for w in self.widgets() if kind is None or w["kind"] == kind]
+        for test in (lambda w: w["label"] == label, lambda w: label.lower() in w["label"].lower()):
+            hits = [w for w in ws if test(w)]
+            if hits:
+                return hits[0]
+        raise DebugError(f"no control labelled {label!r} on the screen (there: {sorted({w['label'] for w in ws})})")
+
+    def click(self, label=None, x=None, y=None, kind=None):
+        if label is not None:
+            w = self.find(label, kind)
+            if not w["enabled"]:
+                raise DebugError(f"{label!r} is disabled")
+            x, y = w["x"] + w["w"] / 2, w["y"] + w["h"] / 2
+        self.call("input", events=[{"type": "click", "x": x, "y": y}])
+        self.call("ui")  # returns once the click has been played
+
+    def key(self, name, shift=False):
+        self.call("input", events=[{"type": "key", "key": name, "shift": shift}])
+        self.call("ui")
+
+    def type(self, text):
+        self.call("input", events=[{"type": "text", "text": text}])
+        self.call("ui")
+
+    def scroll(self, dy):
+        self.call("input", events=[{"type": "scroll", "dy": dy}])
+        self.call("ui")
+
+    def screenshot(self, path=None):
+        r = self.call("screenshot")
+        png = base64.b64decode(r["png_base64"])
+        if path:
+            with open(path, "wb") as f:
+                f.write(png)
+        return png
+
+    def wait(self, screen=None, phase=None, timeout=60.0, test=None):
+        """Until the installer is on `screen`, the installation is in `phase`, or test(state) is true."""
+        end = time.monotonic() + timeout
+        while True:
+            st = self.state()
+            ok = True
+            if screen is not None:
+                ok &= st["ui"].get("screen", "").lower() == screen.lower()
+            if phase is not None:
+                ok &= st["install"]["phase"].lower() == phase.lower()
+            if test is not None:
+                ok &= bool(test(st))
+            if ok:
+                return st
+            if time.monotonic() > end:
+                raise DebugError(f"timed out waiting (screen {st['ui'].get('screen')}, phase {st['install']['phase']})")
+            time.sleep(0.2)
+
+
+def brief(st):
+    ui, net, inst = st["ui"], st["network"], st["install"]
+    print(f"screen    {ui.get('screen')}  dialog {ui.get('dialog')}  focused {ui.get('focused')}  {ui.get('width')}x{ui.get('height')}")
+    print(f"network   {net['phase']}  via {net.get('active')}  address {net['ip'].get('address') or '-'}  apple {net['apple']}")
+    print(f"licence   {st['licence']}")
+    print(f"install   {inst['phase']}  {inst['fraction'] * 100:.1f}%  eta {inst.get('eta')}  elapsed {inst['elapsed']:.0f} s")
+    for s in inst["stages"]:
+        amount = f"{s['done']}/{s['total']} {s['unit']}" if s["total"] else ""
+        print(f"  {s['state']:8} {s['title']:34} {s['secs']:8.1f} s  {amount}")
+    if inst.get("failure"):
+        print(f"failure   {inst['failure']}")
+    hot, cool = inst.get("hottest"), inst.get("cooling") or {}
+    if hot:
+        how = "paused to cool" if cool.get("paused") else ("full speed" if cool.get("speed", 100) == 100 else f"held to {cool.get('speed')} % of its speed")
+        print(f"heat      {hot['celsius']:.0f} °C on {hot['name']} (limit {hot.get('limit')})  {how}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=7000)
+    ap.add_argument("--token", help="the token of the boot parameter (or ANATHEMA_DEBUG_TOKEN)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("state")
+    p.add_argument("--full", action="store_true")
+    sub.add_parser("ui")
+    sub.add_parser("watch")
+    p = sub.add_parser("logs")
+    p.add_argument("--source", choices=["installer", "core", "kernel", "previous"], help="previous: the log an interrupted installation left on a drive of this PC")
+    p.add_argument("-f", "--follow", action="store_true")
+    p.add_argument("--tail", type=int, default=200, metavar="N", help="the newest N lines (default 200)")
+    p.add_argument("--all", action="store_true", help="every line the installer still holds")
+    p.add_argument("--since", type=int, default=0, metavar="POSITION", help="lines from this position on (the last line printed with --positions says where a call ended)")
+    p.add_argument("--positions", action="store_true", help="end with the position the next call can start from")
+    sub.add_parser("sys")
+    sub.add_parser("shot").add_argument("file")
+    sub.add_parser("click").add_argument("target")
+    p = sub.add_parser("key")
+    p.add_argument("name")
+    p.add_argument("--shift", action="store_true")
+    sub.add_parser("type").add_argument("text")
+    sub.add_parser("scroll").add_argument("dy", type=float)
+    p = sub.add_parser("wait")
+    p.add_argument("--screen")
+    p.add_argument("--phase")
+    p.add_argument("--timeout", type=float, default=60.0)
+    a = ap.parse_args()
+    try:
+        d = Debug(a.host, a.port, a.token)
+    except OSError as e:
+        sys.exit(f"no debug port at {a.host}:{a.port}: {e}\n(the installer opens it only when booted with anathema.debug=PORT,TOKEN)")
+    except DebugError as e:
+        sys.exit(f"anathema-installer-debug: {e} (give --token or set ANATHEMA_DEBUG_TOKEN)")
+    try:
+        if a.cmd == "state":
+            st = d.state()
+            print(json.dumps(st, indent=2)) if a.full else brief(st)
+        elif a.cmd == "ui":
+            for w in d.widgets():
+                flags = ("" if w["enabled"] else " disabled") + (" focused" if w["focused"] else "")
+                print(f"{w['kind']:9} {w['x']:6.0f},{w['y']:<6.0f} {w['w']:5.0f}x{w['h']:<4.0f} {w['label']}{flags}")
+        elif a.cmd == "watch":
+            d.call("subscribe", events=True, logs=True, state=True)
+            while True:
+                m = d.read_push()
+                if m["push"] == "log":
+                    line = m["line"]
+                    print(f"log   {line['t']:8.1f} {line['source']:9} {line['level']:5} {line['text']}")
+                elif m["push"] == "event":
+                    print(f"event {json.dumps(m['event'])}")
+                else:
+                    i = m["install"]
+                    stage = i.get("stage") or {}
+                    print(f"state {i['phase']} {i['fraction'] * 100:5.1f}% eta {i.get('eta_seconds')} s  {stage.get('title', '')} {stage.get('done', '')}/{stage.get('total', '')} {stage.get('unit', '')}")
+                sys.stdout.flush()
+        elif a.cmd == "logs":
+            since = a.since
+            first = True
+            while True:
+                extra = {"source": a.source} if a.source else {}
+                # the newest lines unless the whole log or a position was asked for; a follow then goes on from there
+                if first and not a.all and not a.since:
+                    extra["tail"] = a.tail
+                first = False
+                r = d.call("logs", since=since, **extra)
+                for line in r["lines"]:
+                    print(line if isinstance(line, str) else f"{line['t']:8.1f} {line['source']:9} {line['level']:5} {line['text']}")
+                since = r["next"]
+                if r.get("note"):
+                    print(r["note"])
+                if not a.follow:
+                    if a.positions:
+                        print(f"# next position: {since}")
+                    break
+                sys.stdout.flush()
+                time.sleep(1)
+        elif a.cmd == "sys":
+            print(json.dumps(d.call("sys"), indent=2))
+        elif a.cmd == "shot":
+            png = d.screenshot(a.file)
+            print(f"{a.file}: {len(png)} bytes")
+        elif a.cmd == "click":
+            if "," in a.target and all(p.replace(".", "").isdigit() for p in a.target.split(",")):
+                x, y = (float(v) for v in a.target.split(","))
+                d.click(x=x, y=y)
+            else:
+                d.click(a.target)
+        elif a.cmd == "key":
+            d.key(a.name, a.shift)
+        elif a.cmd == "type":
+            d.type(a.text)
+        elif a.cmd == "scroll":
+            d.scroll(a.dy)
+        elif a.cmd == "wait":
+            brief(d.wait(a.screen, a.phase, a.timeout))
+    except DebugError as e:
+        sys.exit(f"anathema-installer-debug: {e}")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        d.close()
+
+
+if __name__ == "__main__":
+    main()

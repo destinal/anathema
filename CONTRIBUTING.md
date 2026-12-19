@@ -30,7 +30,9 @@ cargo test -p anathema-kc
 cargo test -p anathema-xboot
 cargo test -p anathema-test
 cargo test -p anathema-setup --lib --test kernel_files
-cargo check -p anathema-setup --bin anathema-setup --bin anathema-esp
+cargo check -p anathema-setup --bin anathema-esp
+cargo test -p anathema-flash
+python3 tools/flash/auto-e2e.py target/debug/anathema-flash   # flashes a test image to a file
 
 # m27aot has its own Cargo workspace
 cargo test --manifest-path tools/m27/aot/Cargo.toml

@@ -1,0 +1,4 @@
+#!/bin/sh
+sync
+for m in $(awk '$2 ~ "^/run/anathema/" {print $2}' /proc/mounts | sort -r); do umount "$m" 2>/dev/null; done
+sync

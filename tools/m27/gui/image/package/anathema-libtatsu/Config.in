@@ -1,0 +1,10 @@
+config BR2_PACKAGE_ANATHEMA_LIBTATSU
+	bool "libtatsu"
+	select BR2_PACKAGE_LIBPLIST
+	select BR2_PACKAGE_LIBCURL
+	help
+	  A library libimobiledevice links (requests to Apple's
+	  signing server; not used by the installer). Buildroot has no
+	  package for it.
+
+	  https://libimobiledevice.org

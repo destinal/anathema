@@ -1,0 +1,19 @@
+# The graphical installer has its own workspace: its UI dependencies stay out of the repository's lock file,
+# and it is built on its own for x86_64-unknown-linux-musl (the boot image) or for the host (desktop preview).
+[workspace]
+resolver = "2"
+members = ["installer"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = true
+
+# the software rasterizer is unusable unoptimised
+[profile.dev.package."*"]
+opt-level = 3
+[profile.dev]
+opt-level = 1
+panic = "abort"

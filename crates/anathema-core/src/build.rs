@@ -20,6 +20,10 @@ pub struct Ctx {
     pub image_from_entries: bool,
     /// The clang m27aot compiles with: the installer's own (assets/clang/bin/clang[.exe], or --clang), else PATH.
     pub clang: Option<PathBuf>,
+    /// m27aot's backend (`--aot-backend`, root::BACKENDS)
+    pub aot_backend: String,
+    /// who makes the glue of a Cranelift build (`--aot-glue`, root::GLUES)
+    pub aot_glue: String,
     /// `--test-vm` (test machines only): the headless kexts, the boot marker and nocry-adbd, an unauthenticated
     /// root shell (assets/nocry-adbd)
     pub test_vm: bool,
@@ -100,7 +104,7 @@ fn fingerprint(p: &Path) -> String {
 }
 
 /// Free space the live system gets in its volume (caches, logs, the account's first files).
-pub(crate) const HEADROOM: u64 = 2 << 30;
+pub(crate) const HEADROOM: u64 = 3328 << 20; // 3.25 GiB: the stick keeps >= 1.5 GB free after install-to-disk (v6.4 gate: 2.3 GB used)
 
 /// The APFS container: the writer's own block estimate of data and metadata and HEADROOM. The estimate is rough: it
 /// leaves out the checkpoint areas and the space manager, and for a tree of small files with long names the writer
@@ -173,10 +177,28 @@ pub fn run(a: &Args) -> Result<()> {
             Some(o) => return fail("args", format!("--image-from is entries or tree, not {o}"), ""),
         },
         clang: None,
+        aot_backend: a.opt("aot-backend").unwrap_or(root::BACKENDS[0]).to_string(),
+        aot_glue: String::new(),
         test_vm: a.flag("test-vm"),
     };
     let mut ctx = ctx;
     ctx.clang = a.path("clang").or_else(|| Some(ctx.assets.join("clang").join("bin").join(executable("clang"))).filter(|p| p.is_file()));
+    if !root::BACKENDS.contains(&ctx.aot_backend.as_str()) {
+        return fail("args", format!("--aot-backend is {}", root::BACKENDS.join(" or ")), "");
+    }
+    // the glue of a Cranelift build (entry stubs, tables, bridges): through clang when the caller brought one, as
+    // the release bundles do; by m27aot itself when there is none (an installer image without a compiler)
+    ctx.aot_glue = match a.opt("aot-glue") {
+        Some(g) if root::GLUES.contains(&g) => g.to_string(),
+        Some(_) => return fail("args", format!("--aot-glue is {}", root::GLUES.join(" or ")), ""),
+        None if ctx.clang.is_some() => "clang".to_string(),
+        None => "cranelift".to_string(),
+    };
+    if ctx.aot_backend == "c" || ctx.aot_glue == "clang" {
+        if ctx.clang.is_none() && a.opt("aot-glue").is_some() {
+            return fail("args", "--aot-glue clang needs a compiler", "pass --clang PATH, or leave --aot-glue out");
+        }
+    }
     let aot_mode = a.opt("aot").unwrap_or("all").to_string();
     if let Some(f) = aot_mode.strip_prefix("list:") {
         if !Path::new(f).is_file() {
@@ -206,9 +228,15 @@ pub fn run(a: &Args) -> Result<()> {
     };
     let source = match a.opt("source") {
         Some(s) => s.to_string(),
-        None => ctx.cache.join(fetch::PKG_NAME).display().to_string(),
+        // a whole package when there is one (fetch --full, or an older fetch), else the block store
+        None if ctx.cache.join(fetch::PKG_NAME).exists() || !anathema_media::blockstore::Store::is_store(&ctx.cache.join(fetch::STORE_NAME)) => ctx.cache.join(fetch::PKG_NAME).display().to_string(),
+        None => ctx.cache.join(fetch::STORE_NAME).display().to_string(),
     };
-    if !source.starts_with("http") && !Path::new(&source).exists() {
+    // the store this cache had, removed after it was extracted (see release_store): enough to match the finished
+    // extract step, not to extract again
+    let consumed = a.opt("source").is_none() && !Path::new(&source).exists() && consumed_identity(&ctx.cache).is_some();
+    let source = if consumed { ctx.cache.join(fetch::STORE_NAME).display().to_string() } else { source };
+    if !source.starts_with("http") && !Path::new(&source).exists() && !consumed {
         return fail("fetch", format!("{source} is not there"), "run `anathema-core fetch --accept-license` first");
     }
     // everything the later steps need from the installer itself, checked before hours of work
@@ -240,6 +268,9 @@ pub fn run(a: &Args) -> Result<()> {
         need(ctx.assets.join(executable("m27aot")), "the m27aot recompiler")?;
         need(ctx.assets.join("rt/aot_rt.c.o"), "m27aot's runtime objects, built on macOS (tools/m27/rt-manifest.sh)")?;
         crate::rt::verify(&ctx.assets.join("rt"), a.flag("allow-dev-rt"))?;
+        root::check_backend(&ctx.assets.join(executable("m27aot")), &ctx.aot_backend)?;
+        // front ends show this and tests check it: a build must never fall back to the slow backend unnoticed
+        ev::emit(json!({"event": "translator", "backend": ctx.aot_backend, "glue": if ctx.aot_backend == "cranelift" { ctx.aot_glue.as_str() } else { "clang" }, "clang": ctx.clang.as_ref().map(|c| c.display().to_string()).unwrap_or_default()}));
         match &ctx.clang {
             Some(c) => match crate::rt::check_clang(c) {
                 Ok(v) => ev::log(format!("compiler: {} (clang {v})", c.display())),
@@ -260,7 +291,16 @@ pub fn run(a: &Args) -> Result<()> {
     let mut steps = Steps { done: ctx.out.join(".done"), key: env!("CARGO_PKG_VERSION").into() };
 
     let inputs = ctx.out.join("inputs");
-    let source_id = if source.starts_with("http") { source.clone() } else { fingerprint(Path::new(&source)) };
+    let source_id = if source.starts_with("http") {
+        source.clone()
+    } else if consumed {
+        consumed_identity(&ctx.cache).unwrap_or_default()
+    } else if anathema_media::blockstore::Store::is_store(Path::new(&source)) {
+        // the store's identity, not its files: they grow as blocks arrive
+        anathema_media::blockstore::Store::identity(Path::new(&source))?
+    } else {
+        fingerprint(Path::new(&source))
+    };
     // the parts are in the stamp, so an earlier extraction that lacks one is made again
     let parts = root::INPUT_PARTS.join(" ");
     let extract_params = match ctx.store {
@@ -268,7 +308,14 @@ pub fn run(a: &Args) -> Result<()> {
         m27::Store::Blobs => format!("{source_id} {parts} blobs"),
         m27::Store::Packs => format!("{source_id} {parts} packs"),
     };
-    steps.run("extract", "Extracting macOS from Apple's installer", &extract_params, || {
+    // the store is only read by this step: once it has gone through (every needed block read and checked) the
+    // 10 GB of blocks go, unless --keep-store; a failed extraction keeps them for the next try
+    let store_dir = (a.opt("source").is_none() && source == ctx.cache.join(fetch::STORE_NAME).display().to_string()).then(|| ctx.cache.join(fetch::STORE_NAME));
+    let keep_store = a.flag("keep-store") || store_dir.is_none();
+    extract_and_release(&ctx.cache, keep_store, || steps.run("extract", "Extracting macOS from Apple's installer", &extract_params, || {
+        if consumed {
+            return fail("fetch", "the download store was removed after an earlier extraction, and the inputs have to be extracted again", "run `anathema-core fetch --accept-license` again (build --keep-store keeps the store)");
+        }
         // m27-extract wants new folders; a half extracted part is started over
         for part in ["system", "cryptex-os", "cryptex-app", "cryptex-rosetta"] {
             let _ = std::fs::remove_dir_all(inputs.join(part));
@@ -284,18 +331,19 @@ pub fn run(a: &Args) -> Result<()> {
             systemos: None,
             plan: false,
             filter: Vec::new(),
+            skip: root::ROSETTA_UNUSED.iter().map(|p| ("cryptex-rosetta".to_string(), p.to_string())).collect(),
             store: ctx.store,
             full_images: false,
         };
         m27::extract(&source, &inputs, &opts)
-    })?;
+    }))?;
 
     let aot_dir = ctx.out.join("aot");
     let aot_from = a.opt("aot-from").map(PathBuf::from);
     // AOT_REV: bumped when importcheck's output changes for the same inputs (2: re-signing keeps the identifier and
     // the entitlements; before, every weakened build lost them)
     const AOT_REV: u32 = 2;
-    let aot_params = format!("r{AOT_REV} {aot_mode} {} {} {} {:?}", fingerprint(&ctx.assets.join(executable("m27aot"))), fingerprint(&ctx.assets.join("rt")), fingerprint(&companion), aot_from);
+    let aot_params = format!("r{AOT_REV} {aot_mode} {} {} {} {} {} {:?}", ctx.aot_backend, ctx.aot_glue, fingerprint(&ctx.assets.join(executable("m27aot"))), fingerprint(&ctx.assets.join("rt")), fingerprint(&companion), aot_from);
     let fma = if root::x86_fma() { " x86-fma" } else { "" };
     let aot_params = format!("{aot_params}{fma}");
     steps.run("aot", "Recompiling Apple's arm64 programs for this PC", &aot_params, || root::aot(&ctx, &aot_mode, aot_from.as_deref(), &aot_dir))?;
@@ -360,11 +408,20 @@ pub fn run(a: &Args) -> Result<()> {
     let apfs = ctx.out.join("apfs.img");
     let uuid_file = ctx.out.join("volume-uuid");
     let size_arg = a.opt("size").map(str::to_string);
-    // files decmpfs-compressed (LZVN) as macOS 27.3 compresses them (anathema_media::compress); --no-compress writes
-    // them plain
+    // files decmpfs-compressed (LZVN) as macOS 27.3 compresses them (anathema_media::compress), only the kinds
+    // compress::compressible allows (text the system never maps); --no-compress writes them all plain
     let compress = !a.flag("no-compress");
-    // "auto4": sized from the writer's block estimate + HEADROOM; no clock or random values
-    let apfs_params = format!("{}{}", size_arg.as_deref().unwrap_or("auto4"), if compress { " compress-lzvn8" } else { "" });
+    // "auto5": sized from the writer's block estimate + HEADROOM (3.25 GiB since auto5); no clock or random values
+    // --target: the volume is written onto that partition (or a file standing in for one) instead of apfs.img
+    let target = a.path("target");
+    // --target-reserve BYTES: the end of the target the build's scratch space occupies (inside the container's free
+    // space, never written)
+    let reserve: u64 = match a.opt("target-reserve") {
+        Some(r) if target.is_some() => r.parse().context("--target-reserve is a number of bytes")?,
+        Some(_) => return fail("args", "--target-reserve goes with --target", ""),
+        None => 0,
+    };
+    let apfs_params = format!("{}{}{}", size_arg.as_deref().unwrap_or("auto5"), if compress { " compress-lzvn8 allowlist2" } else { "" }, target.as_ref().map(|t| format!(" onto {} reserving {reserve}", t.display())).unwrap_or_default());
     steps.run("apfs", "Writing the macOS volume", &apfs_params, || {
         // a stale value must never describe a new image
         let _ = std::fs::remove_file(ctx.out.join("apfs.used"));
@@ -382,9 +439,11 @@ pub fn run(a: &Args) -> Result<()> {
             let t0 = std::time::Instant::now();
             let st = anathema_media::compress::compress(&mut t, &spill, ctx.jobs)?;
             ev::log(format!(
-                "compressed {} files (LZVN, type 8; {} left as they were): {:.2} GB of blocks -> {:.2} GB, {:.0} s",
+                "compressed {} files (LZVN, type 8; {} left as they were, {} files ({:.2} GB) left plain as not on the allowlist): {:.2} GB of blocks -> {:.2} GB, {:.0} s",
                 st.files,
                 st.kept,
+                st.plain,
+                (st.plain_blocks * 4096) as f64 / 1e9,
                 (st.blocks_before * 4096) as f64 / 1e9,
                 (st.blocks_after * 4096) as f64 / 1e9,
                 t0.elapsed().as_secs_f64()
@@ -392,16 +451,36 @@ pub fn run(a: &Args) -> Result<()> {
         }
         let size = match &size_arg {
             Some(s) => s.parse::<u64>().context("--size is a number of bytes")?,
+            None if target.is_some() => target_size(target.as_deref().unwrap())?,
             None => container_size(&t),
         };
         let opts = volume_opts(&account_stamp, deterministic, size);
         let vol_uuid = opts.vol_uuid;
-        let part = apfs.with_extension("img.part");
-        let r = apfs_tree_write::write(&t, &part, &opts)?;
-        if size + STICK_OVERHEAD > SMALLEST_STICK {
-            ev::warn(format!("the stick needs {:.2} GB: more than the {:.1} GB of the smallest 32 GB stick", (size + STICK_OVERHEAD) as f64 / 1e9, SMALLEST_STICK as f64 / 1e9));
-        }
-        std::fs::rename(&part, &apfs)?;
+        let r = match &target {
+            // straight onto the partition: no image in the scratch space, no copy and read-back of it afterwards
+            Some(dev) => {
+                let _ = std::fs::remove_file(&apfs);
+                let (r, ip) = apfs_tree_write::write_in_place(&t, dev, &opts, reserve)?;
+                ev::log(format!(
+                    "wrote the volume onto {}: {:.2} GB used ({:.3} GB of it zeros where an image has holes); read back and checked {} pieces, {:.2} GB",
+                    dev.display(),
+                    ip.used_bytes as f64 / 1e9,
+                    ip.zeroed as f64 / 1e9,
+                    ip.samples,
+                    ip.sampled_bytes as f64 / 1e9
+                ));
+                r
+            }
+            None => {
+                let part = apfs.with_extension("img.part");
+                let r = apfs_tree_write::write(&t, &part, &opts)?;
+                if size + STICK_OVERHEAD > SMALLEST_STICK {
+                    ev::warn(format!("the stick needs {:.2} GB: more than the {:.1} GB of the smallest 32 GB stick", (size + STICK_OVERHEAD) as f64 / 1e9, SMALLEST_STICK as f64 / 1e9));
+                }
+                std::fs::rename(&part, &apfs)?;
+                r
+            }
+        };
         // the writer allocates linearly: everything from here to the end of the container is free space
         let used = ctx.out.join("apfs.used");
         let used_part = ctx.out.join("apfs.used.part");
@@ -439,6 +518,44 @@ pub fn run(a: &Args) -> Result<()> {
     })?;
     ev::emit(json!({"event": "built", "out": ctx.out.display().to_string(), "user": user}));
     Ok(())
+}
+
+/// Where [`release_store`] leaves the identity of the store it removed.
+fn consumed_marker(cache: &Path) -> PathBuf {
+    cache.join(format!("{}.consumed", fetch::STORE_NAME))
+}
+
+/// The identity of the store this cache had before [`release_store`] removed it.
+pub(crate) fn consumed_identity(cache: &Path) -> Option<String> {
+    std::fs::read_to_string(consumed_marker(cache)).ok().filter(|s| !s.is_empty())
+}
+
+/// Removes the download store in `cache` (its blocks are all in the inputs now), keeping its identity so the
+/// extract step's stamp still matches. Returns whether there was one.
+pub(crate) fn release_store(cache: &Path) -> Result<bool> {
+    let dir = cache.join(fetch::STORE_NAME);
+    if !anathema_media::blockstore::Store::is_store(&dir) {
+        return Ok(false);
+    }
+    let id = anathema_media::blockstore::Store::identity(&dir)?;
+    std::fs::write(consumed_marker(cache), id)?;
+    std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+    Ok(true)
+}
+
+/// Runs the extraction, then (only when it went through and `keep` is off) releases the store.
+fn extract_and_release(cache: &Path, keep: bool, extract: impl FnOnce() -> Result<()>) -> Result<()> {
+    extract()?;
+    if !keep && release_store(cache)? {
+        ev::log("removed the download store: the inputs hold everything the build needs from it (--keep-store keeps it)");
+    }
+    Ok(())
+}
+
+/// Bytes of a partition or file (seeking to its end: a block device's metadata says 0).
+fn target_size(p: &Path) -> Result<u64> {
+    use std::io::Seek;
+    Ok(std::fs::File::open(p).with_context(|| format!("opening {}", p.display()))?.seek(std::io::SeekFrom::End(0))?)
 }
 
 pub(crate) fn dir_bytes(p: &Path) -> Result<u64> {
@@ -509,4 +626,31 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
         assert!(first == second, "two default writes differ");
     }
+
+    #[test]
+    fn the_store_goes_only_after_a_good_extraction() {
+        let cache = std::env::temp_dir().join(format!("anathema-release-{}", std::process::id()));
+        let make = || {
+            let d = cache.join(fetch::STORE_NAME);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("meta"), "url u\nlen 10\netag \"e\"\nlayout chunklist abc\n").unwrap();
+            std::fs::write(d.join("data"), [0u8; 10]).unwrap();
+        };
+        let store = cache.join(fetch::STORE_NAME);
+        make();
+        // a failed extraction keeps every block for the next try
+        assert!(extract_and_release(&cache, false, || anyhow::bail!("network gone")).is_err());
+        assert!(store.join("data").exists() && consumed_identity(&cache).is_none());
+        // --keep-store keeps it after a good one
+        extract_and_release(&cache, true, || Ok(())).unwrap();
+        assert!(store.join("data").exists());
+        // otherwise it goes, and its identity stays for the extract step's stamp
+        extract_and_release(&cache, false, || Ok(())).unwrap();
+        assert!(!store.exists());
+        assert_eq!(consumed_identity(&cache).as_deref(), Some("10 \"e\" chunklist abc"));
+        // nothing left to release: no error
+        extract_and_release(&cache, false, || Ok(())).unwrap();
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
 }

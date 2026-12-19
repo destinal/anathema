@@ -75,6 +75,10 @@ OFFER
 cp "$root/opt/anathema/BUILD-INFO.txt" "$legal/BUILD-INFO.txt" 2>/dev/null || true
 chroot "$root" /usr/bin/clang-19 --version
 chroot "$root" /usr/bin/python3 -B /opt/anathema/installer.py --check-assets
+# the core asks m27aot for its Cranelift backend by default; a bundle built without that feature would only fail on
+# the user's PC, at the first program
+chroot "$root" /opt/anathema/assets/m27aot --backends | grep -qx cranelift ||
+    { echo "the bundle's m27aot has no cranelift backend (build it with --features cranelift)" >&2; exit 1; }
 
 # The image carries the builder's name nowhere in what we add or configure. Debian's own files (/usr, /lib) are theirs: a
 # name like ours can appear in a vendor database or a header there.

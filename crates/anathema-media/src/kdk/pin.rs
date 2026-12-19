@@ -22,7 +22,9 @@ pub const KDK_TAHOE: Kdk = Kdk {
 pub const M27_BUILD: &str = "26C62";
 
 /// macOS 27.3: the kernel, and corecrypto, Image4, pthread, Libm, Compression and friends. 26C60 has the same xnu
-/// as [`M27_BUILD`].
+/// as [`M27_BUILD`]. Its chunk index (which pbzx chunks hold the kernel and the kexts, with their SHA-256) is
+/// `index/26C60-kdk.txt`, made from this dmg with `anathema-media kdk-index`; the Rosetta cryptex patch of
+/// [`M27_BUILD`] has `index/26C62-cryptex-system-rosetta.txt` (`m27-index`). See `chunkindex`.
 pub const KDK_27: Kdk = Kdk {
     build: "26C60",
     url: "https://github.com/dortania/KdkSupportPkg/releases/download/26C60/Kernel_Debug_Kit_27.3_build_26C60.dmg",

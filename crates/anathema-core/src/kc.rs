@@ -87,6 +87,22 @@ fn kdk(cache: &Path, k: &Kdk) -> Result<PathBuf> {
     if tree.join(MARKER).exists() && fs::read_to_string(&pin).is_ok_and(|s| s.trim() == k.sha256) {
         return Ok(tree);
     }
+    // with a pinned chunk index only the kernel's and the kexts' chunks are downloaded (0.24 of 1.26 GB for 26C60);
+    // if that fails in any way, the whole dmg as before
+    let name = k.url.rsplit('/').next().unwrap_or("");
+    if let Some(ix) = anathema_media::chunkindex::find("kdk", name, k.size) {
+        let _ = fs::remove_dir_all(&tree);
+        match kdk_ranged(cache, k, ix, &tree) {
+            Ok(()) => {
+                fs::write(&pin, k.sha256)?;
+                return Ok(tree);
+            }
+            Err(e) => {
+                ev::warn(format!("downloading only the needed parts of the Kernel Debug Kit failed ({e:#}); downloading all of it"));
+                let _ = fs::remove_dir_all(&tree);
+            }
+        }
+    }
     let dmg = cache.join("kdk").join(format!("{}.dmg", k.build));
     ev::log(format!("downloading Kernel Debug Kit {} from {}", k.build, k.url));
     let mut prog = ev::Progress::new("bytes");
@@ -97,6 +113,26 @@ fn kdk(cache: &Path, k: &Kdk) -> Result<PathBuf> {
     fs::write(pin, k.sha256)?;
     let _ = fs::remove_file(dmg);
     Ok(tree)
+}
+
+/// The kernel and the kexts out of the KDK's needed chunks only (a resumable block store; each chunk checked
+/// against the pinned index's SHA-256). The store goes once the tree is there, like the dmg does.
+fn kdk_ranged(cache: &Path, k: &Kdk, ix: &anathema_media::chunkindex::Index, tree: &Path) -> Result<()> {
+    use anathema_media::{blockstore::Store, kdk::extract};
+    let dir = cache.join("kdk").join(format!("{}.store", k.build));
+    let store = std::sync::Arc::new(Store::open(&dir, k.url, None)?);
+    ensure!(anathema_media::readat::ReadAt::len(&*store) == k.size, "the KDK on the server is not the pinned one");
+    let plan = extract::index_plan(ix);
+    ev::log(format!("downloading the kernel and kexts of Kernel Debug Kit {} ({:.2} of {:.2} GB)", k.build, plan.iter().map(|(a, b)| b - a).sum::<u64>() as f64 / 1e9, k.size as f64 / 1e9));
+    let mut prog = ev::Progress::new("bytes");
+    store.ensure(&plan, crate::fetch::FETCH_CONNECTIONS, &mut |a, b| prog.at(a, b))?;
+    ev::log(format!("unpacking Kernel Debug Kit {}", k.build));
+    let r = extract::extract_indexed(store.clone(), ix, tree, &mut |_, _| {})?;
+    let st = store.stats();
+    ev::log(format!("{} files from the KDK; downloaded {:.2} GB in {} requests", r.files, st.bytes as f64 / 1e9, st.requests));
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
 }
 
 fn va_to_off(m: &Macho, va: u64) -> Result<usize> {

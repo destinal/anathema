@@ -131,3 +131,7 @@ python3 -B tools/m27/online/e2e.py anathema-online.img target.raw \
 The smoke test uses a private firmware variables copy, attaches only a read-only USB and
 exercises the serial menu. Omit `--online` for isolated networking. Set `QEMU` to override the
 path to `qemu-system-x86_64`. No license acceptance or disk write occurs in the smoke test.
+
+## Hardware coverage check
+
+`hwboot.py` boots the built image read-only in QEMU with NVMe, AHCI, xHCI, UAS and three NIC models, opens a rescue shell on the serial console and runs `hwcheck.sh`, which lists which storage, network, Wi-Fi, input and USB4 modules exist and which firmware files their modules declare but the image lacks. Run it under `~/m27/bin/slot`. The boot menu has a safe-graphics entry (`nomodeset`) and a PS/2 fallback entry (`i8042.*`).

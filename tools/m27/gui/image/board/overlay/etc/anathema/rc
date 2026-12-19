@@ -1,0 +1,64 @@
+#!/bin/sh
+# Hardware bring-up. Everything here is logged to /run/anathema/boot.log (the debug port serves it).
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin
+mkdir -p /run/anathema
+exec >>/run/anathema/boot.log 2>&1
+say() { echo "[$(cut -d' ' -f1 /proc/uptime)] $*"; }
+say "anathema installer image $(cat /etc/anathema/image-id 2>/dev/null)"
+hostname anathema
+ip link set lo up
+echo 3 > /proc/sys/kernel/printk
+# nothing the keyboard can do reaches the kernel: no SysRq, no Ctrl+Alt+Del (inittab has no action for it)
+echo 0 > /proc/sys/kernel/sysrq
+echo 0 > /proc/sys/kernel/ctrl-alt-del
+
+# drivers for what is there, by modalias. Called twice: the second pass sees what the first one's buses found.
+coldplug() {
+	find /sys/devices -name modalias -type f -exec cat {} + 2>/dev/null | sort -u | xargs -r modprobe -abq 2>/dev/null
+}
+
+# The firmware pack, on the installer's own stick: Wi-Fi firmware and a few large wired ones. It is mounted
+# before drivers are loaded, so each finds its firmware the first time it asks. A network boot has no stick,
+# and does not need one: it already has a wire. (USB storage and the common disk controllers are built in.)
+media=/run/anathema/media
+if grep -q 'anathema\.boot=fs' /proc/cmdline; then
+	mkdir -p $media /run/anathema/fw
+	n=0
+	while [ $n -lt 40 ]; do
+		for dev in $(blkid 2>/dev/null | grep 'LABEL="ANATHEMA"' | cut -d: -f1); do
+			mount -t vfat -o ro,nodev,nosuid,noexec "$dev" $media 2>/dev/null || continue
+			if [ "$(cat $media/anathema/image-id 2>/dev/null)" = "$(cat /etc/anathema/image-id)" ]; then
+				# the drive this came from is the boot medium: the installer never offers it
+				basename "$(readlink -f "/sys/class/block/$(basename "$dev")/..")" > /run/anathema/boot-disk
+				break 2
+			fi
+			umount $media
+		done
+		n=$((n + 1)); sleep 0.25
+	done
+	if [ -f $media/anathema/wifi.sqfs ]; then
+		# into RAM, so the stick is not held and may be pulled
+		if cp $media/anathema/wifi.sqfs /run/anathema/wifi.sqfs && mount -t squashfs -o loop,ro /run/anathema/wifi.sqfs /run/anathema/fw; then
+			echo -n /run/anathema/fw/lib/firmware > /sys/module/firmware_class/parameters/path
+			say "firmware pack mounted: $(du -sh /run/anathema/wifi.sqfs | cut -f1) (boot medium: $(cat /run/anathema/boot-disk 2>/dev/null))"
+		else
+			say "the firmware pack could not be mounted"
+		fi
+	else
+		say "no firmware pack on the boot medium (waited $n quarter seconds)"
+	fi
+	mountpoint -q $media && umount $media
+fi
+
+coldplug
+coldplug
+# hotplug from here on: mdev loads the driver of whatever appears later (a USB network adapter, a phone, a dock)
+mdev -d
+# An iPhone shares its connection over USB only with a computer it has been told to trust: usbmuxd does that
+# pairing (the phone asks "Trust This Computer?"), after which the kernel's ipheth card gets its link.
+if [ -x /usr/sbin/usbmuxd ]; then
+	mkdir -p /var/lib/lockdown /var/run
+	# it stays in the foreground by itself: put behind, so the start-up goes on (it once did not, and nothing came up)
+	usbmuxd -U root -l /run/anathema/usbmuxd.log </dev/null >/dev/null 2>&1 &
+fi
+say "drivers loaded: $(lsmod | wc -l) modules; network interfaces: $(ls /sys/class/net | tr '\n' ' ')"

@@ -1,0 +1,8 @@
+config BR2_PACKAGE_ANATHEMA_LIBUSBMUXD
+	bool "libusbmuxd"
+	select BR2_PACKAGE_LIBPLIST
+	select BR2_PACKAGE_ANATHEMA_LIBIMOBILEDEVICE_GLUE
+	help
+	  Client library of usbmuxd. Buildroot has no package for it.
+
+	  https://libimobiledevice.org

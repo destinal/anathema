@@ -1,27 +1,34 @@
 #!/bin/bash
-# Builds Anathema.app: release build, fonts and data copied in, ad-hoc signed.
-#   ARCHS="x86_64 arm64"  architectures to build (default: those of the staged core, else both)
+# Builds Anathema.app: release build, fonts and licences copied in, the anathema-flash helper bundled, ad-hoc signed.
+#   ./make-app.sh --flash PATH    the anathema-flash binary to put in the app (a Mach-O file; required)
+#   ARCHS="x86_64 arm64"  architectures to build (default: those of the helper)
 #   SCRATCH=DIR           SwiftPM build folder (default: .build)
 #   OUT=DIR               where Anathema.app goes (default: build)
-#   VERSION=1.2.3         the installer version, shown in the window and used for update checks (default: 0.1.0)
-#   STAGE=DIR             output of bundle-core.sh (default: stage), copied into Contents/Resources if present
+#   VERSION=1.2.3         the installer version, shown in the window (default: 0.1.0)
 set -euo pipefail
 cd "$(dirname "$0")"
 
 SCRATCH="${SCRATCH:-.build}"
 OUT="${OUT:-build}"
-STAGE="${STAGE:-stage}"
 VERSION="${VERSION:-0.1.0}"
+FLASH=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --flash) FLASH="${2:?--flash needs a path}"; shift 2 ;;
+    --flash=*) FLASH="${1#--flash=}"; shift ;;
+    *) echo "usage: $0 --flash PATH-TO-anathema-flash" >&2; exit 2 ;;
+  esac
+done
+[ -n "$FLASH" ] || { echo "usage: $0 --flash PATH-TO-anathema-flash" >&2; exit 2; }
+[ -f "$FLASH" ] || { echo "no such file: $FLASH" >&2; exit 1; }
+file -b "$FLASH" | grep -q "Mach-O" || { echo "$FLASH is not a Mach-O binary" >&2; exit 1; }
 
-# The app cannot run its core on an arch the core was not built for.
-if [ -e "$STAGE/anathema-core" ]; then
-  core_archs="$(lipo -archs "$STAGE/anathema-core")"
-  ARCHS="${ARCHS:-$core_archs}"
-  for a in $ARCHS; do
-    case " $core_archs " in *" $a "*) ;; *) echo "the staged core has no $a slice (has: $core_archs)" >&2; exit 1 ;; esac
-  done
-fi
-ARCHS="${ARCHS:-x86_64 arm64}"
+# The app cannot run its helper on an arch the helper was not built for.
+flash_archs="$(lipo -archs "$FLASH")"
+ARCHS="${ARCHS:-$flash_archs}"
+for a in $ARCHS; do
+  case " $flash_archs " in *" $a "*) ;; *) echo "the helper has no $a slice (has: $flash_archs)" >&2; exit 1 ;; esac
+done
 
 archflags=()
 for a in $ARCHS; do archflags+=(--arch "$a"); done
@@ -33,6 +40,8 @@ APP="$OUT/Anathema.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Fonts"
 cp "$BIN/Anathema" "$APP/Contents/MacOS/Anathema"
+cp "$FLASH" "$APP/Contents/MacOS/anathema-flash"
+chmod 755 "$APP/Contents/MacOS/anathema-flash"
 cp Sources/AnathemaUI/Resources/Fonts/* "$APP/Contents/Resources/Fonts/"
 mkdir -p "$APP/Contents/Resources/Art"
 cp Sources/AnathemaUI/Resources/Art/*.json "$APP/Contents/Resources/Art/"
@@ -41,37 +50,10 @@ ICONSET="$SCRATCH/AppIcon.iconset"
 rm -rf "$ICONSET"
 python3 make-icon.py "$ICONSET"
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
-cp Sources/AnathemaKit/Resources/compat.json "$APP/Contents/Resources/compat.json"
 
-# The Licenses sheet: our licence, and the notices as the core in this app prints them (a source build's otherwise).
-# The fonts' licences are already in Fonts/.
+# The Licenses sheet: our licence and the repo's third party notices. The fonts' licences are already in Fonts/.
 cp ../../LICENSE "$APP/Contents/Resources/LICENSE"
-NOTICES="$APP/Contents/Resources/THIRD_PARTY.txt"
-if [ -e "$STAGE/anathema-core" ]; then
-  "$STAGE/anathema-core" licenses > "$NOTICES" || { echo "the staged core cannot print its licenses (too old?)" >&2; exit 1; }
-  # The command line ends every run with a "done" event, which is not part of the notices.
-  sed -i '' '/^{"event":"done"}$/d' "$NOTICES"
-  # Only a core that has the LZVN port owes its notice.
-  if [ -e ../../crates/anathema-media/src/lzvn_enc.rs ]; then
-    grep -qF "Copyright (c) 2015-2016, Apple Inc." "$NOTICES" || { echo "the licenses lack the LZVN notice" >&2; exit 1; }
-  fi
-else
-  # No core, so no core licenses: the repo's own notices stand in. Such an app cannot build anything.
-  cp ../../THIRD_PARTY.md "$NOTICES"
-fi
-
-if [ -d "$STAGE" ]; then
-  [ -e "$STAGE/anathema-core" ] && cp "$STAGE/anathema-core" "$APP/Contents/Resources/anathema-core"
-  [ -d "$STAGE/assets" ] && cp -R "$STAGE/assets" "$APP/Contents/Resources/assets"
-else
-  echo "note: no $STAGE folder, so this app has no anathema-core (run bundle-core.sh first)" >&2
-fi
-
-# What this app was built with. Versions of the core and assets come from optional files in the stage folder.
-core_version="unknown"; assets_version="unknown"
-[ -s "$STAGE/core.version" ] && core_version="$(head -n 1 "$STAGE/core.version" | tr -d '"\\\r')"
-[ -s "$STAGE/assets.version" ] && assets_version="$(head -n 1 "$STAGE/assets.version" | tr -d '"\\\r')"
-printf '{"installer":"%s","core":"%s","assets":"%s"}\n' "$VERSION" "$core_version" "$assets_version" > "$APP/Contents/Resources/bundle.json"
+cp ../../THIRD_PARTY.md "$APP/Contents/Resources/THIRD_PARTY.txt"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -93,8 +75,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc signature: enough to run locally. Release signing and notarization come later.
-[ -e "$APP/Contents/Resources/anathema-core" ] && codesign --force --sign - "$APP/Contents/Resources/anathema-core"
+# Ad-hoc signature: enough to run locally. Release signing and notarization come later. The helper first.
+codesign --force --sign - "$APP/Contents/MacOS/anathema-flash"
 codesign --force --sign - "$APP"
 codesign --verify --verbose=1 "$APP"
 ../check-licenses.sh "$APP"

@@ -5,17 +5,17 @@ import AnathemaUI
 
 @MainActor
 enum AppContext {
-    static var model: InstallerModel!
+    static var controller: FlashController!
 }
 
 struct AnathemaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
 
     var body: some Scene {
-        WindowGroup("Anathema USB Installer") {
-            RootView(model: AppContext.model)
+        WindowGroup(Texts.windowTitle) {
+            RootView(controller: AppContext.controller)
                 .preferredColorScheme(.light)
-                .background(WindowGuard(model: AppContext.model))
+                .background(WindowGuard(controller: AppContext.controller))
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 982, height: 704)
@@ -24,13 +24,12 @@ struct AnathemaApp: App {
             // One window only, and no Settings item.
             CommandGroup(replacing: .newItem) {}
             CommandGroup(after: .appInfo) {
-                Button(Texts.checkForUpdates) { Task { await AppContext.model.checkForUpdateNow() } }
                 // Never over another question.
-                Button(Texts.licenses) { if AppContext.model.dialog == nil { AppContext.model.dialog = .licenses } }
+                Button(Texts.licenses) { if AppContext.controller.dialog == nil { AppContext.controller.dialog = .licenses } }
             }
             CommandGroup(replacing: .help) {
-                Button(Texts.faqMenu) { AppContext.model.openFAQ() }
-                Button("Installation Guide") { AppContext.model.openInstallGuide() }
+                Button(Texts.faqMenu) { NSWorkspace.shared.open(InstallerLinks.faq) }
+                Button("Installation Guide") { NSWorkspace.shared.open(InstallerLinks.installGuide) }
             }
         }
     }
@@ -40,19 +39,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     @MainActor func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let model = AppContext.model!
-        // The write cannot be cancelled, and a build is only stopped on purpose.
-        if model.isWriting { model.dialog = .keepWriting; return .terminateCancel }
-        if model.buildState == .running, !model.mayQuit { model.dialog = .stopBuilding; return .terminateCancel }
-        model.cancelBuild()
+        let controller = AppContext.controller!
+        // The write cannot be cancelled. Anything else is only a download, which resumes next time.
+        if controller.writing { controller.dialog = .keepWriting; return .terminateCancel }
+        controller.cancelFetch()
         return .terminateNow
     }
 }
 
 /// AppKit only where SwiftUI cannot: a delegate in front of the window's own one, to veto the close button while a
-/// write or a build runs, the close button state, and the first window size clamped to the screen.
+/// write runs, the close button state, and the first window size clamped to the screen.
 struct WindowGuard: NSViewRepresentable {
-    var model: InstallerModel
+    var controller: FlashController
 
     func makeNSView(context: Context) -> NSView {
         let v = NSView()
@@ -61,7 +59,7 @@ struct WindowGuard: NSViewRepresentable {
             let g = CloseGuard(original: window.delegate)
             context.coordinator.keep = g
             window.delegate = g
-            window.title = "Anathema USB Installer"
+            window.title = Texts.windowTitle
             if let area = (window.screen ?? NSScreen.main)?.visibleFrame {
                 var f = window.frame
                 f.size.width = max(760, min(f.width, area.width - 24))
@@ -75,7 +73,7 @@ struct WindowGuard: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         // The close button is enabled except during a write.
-        nsView.window?.standardWindowButton(.closeButton)?.isEnabled = !model.isWriting
+        nsView.window?.standardWindowButton(.closeButton)?.isEnabled = !controller.writing
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -87,10 +85,9 @@ final class CloseGuard: NSObject, NSWindowDelegate {
     init(original: NSWindowDelegate?) { self.original = original }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        let model = MainActor.assumeIsolated { AppContext.model! }
-        if MainActor.assumeIsolated({ model.isWriting }) { MainActor.assumeIsolated { model.dialog = .keepWriting }; return false }
-        if MainActor.assumeIsolated({ model.buildState == .running && !model.mayQuit }) {
-            MainActor.assumeIsolated { model.dialog = .stopBuilding }
+        let controller = MainActor.assumeIsolated { AppContext.controller! }
+        if MainActor.assumeIsolated({ controller.writing }) {
+            MainActor.assumeIsolated { controller.dialog = .keepWriting }
             return false
         }
         return original?.windowShouldClose?(sender) ?? true

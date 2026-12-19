@@ -1,14 +1,10 @@
 //! The platform-neutral parts of anathema-setup: the FAT32 writer and the files that go on the
-//! stick's EFI partition. The Windows GUI (src/app.rs) and the anathema-esp dev tool use them.
+//! stick's EFI partition. The anathema-esp dev tool and anathema-core use them.
 
 pub mod fat32;
 pub mod gpt;
 pub mod kernel_files;
 pub mod stick;
-#[cfg(windows)]
-pub mod disk;
-#[cfg(windows)]
-pub mod install;
 
 /// The stubs anathema-xboot installs into the kernel. All three are our own code, not Apple's,
 /// built by tools/xcp/mkxcp.sh. This one holds the commpage map stubs (tools/xcp/commpage_stub.c).

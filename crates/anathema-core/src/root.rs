@@ -23,6 +23,10 @@ const KEEP: &str = include_str!("../../../tools/m27/aot/standin_keep.tsv");
 /// The parts of the installer the build reads: everything below comes from these.
 pub const INPUT_PARTS: [&str; 3] = ["system", "cryptex-app", "cryptex-rosetta"];
 
+/// What the Rosetta cryptex has that no step reads: the AOT caches of Apple's translator (9.45 GB in 26C62, a
+/// third of the extracted inputs). m27-extract leaves them out and assemble() drops them from older inputs.
+pub const ROSETTA_UNUSED: [&str; 1] = ["System/Library/dyld/aot_shared_cache"];
+
 /// Where macOS looks for the App cryptex, which holds Safari: /Applications/Safari.app is a symlink into it.
 const APP_CRYPTEX: &str = "System/Cryptexes/App/";
 /// What every assembled system must have.
@@ -141,7 +145,7 @@ pub(crate) fn layers(inputs: &Path) -> Result<BTreeMap<String, Entry>> {
     read_part(&app, &mut out, |p| (!p.is_empty()).then(|| format!("{APP_CRYPTEX}{p}")))?;
     // x86Support holds the cryptex's stock x86 caches a second time (3.3 GB): the volume runs the patched ones in
     // System/Library/dyld, and importcheck reads these from the inputs, not from the volume
-    read_part(&rosetta, &mut out, |p| (!p.starts_with("System/Library/dyld/aot_shared_cache") && p != "System/x86Support" && !p.starts_with("System/x86Support/")).then(|| p.to_string()))?;
+    read_part(&rosetta, &mut out, |p| (!ROSETTA_UNUSED.iter().any(|u| p.starts_with(u)) && p != "System/x86Support" && !p.starts_with("System/x86Support/")).then(|| p.to_string()))?;
     Ok(out)
 }
 
@@ -321,20 +325,7 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
     let rt = ctx.assets.join("rt");
     // every output embeds the runtime and was made by this m27aot from this build's programs: outputs from another m27aot
     // or build are stale
-    let key = {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(crate::fetch::BUILD);
-        // only when on: the key of a build without it does not change
-        if x86_fma() {
-            h.update(b"x86-fma");
-        }
-        h.update(fs::read(&tool).unwrap_or_default());
-        for f in crate::rt::FILES {
-            h.update(fs::read(rt.join(f)).unwrap_or_default());
-        }
-        format!("{:x}", h.finalize())
-    };
+    let key = aot_key(&tool, &rt, &ctx.aot_backend, &ctx.aot_glue);
     let key_file = out.join(".m27aot-key");
     if fs::read_to_string(&key_file).ok().as_deref() != Some(key.as_str()) {
         let mut purged = 0;
@@ -373,7 +364,8 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
         for _ in 0..workers {
             s.spawn(|| loop {
                 let Some((rel, src)) = queue.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                let r = one(&tool, &rt, ctx.clang.as_deref(), rel, src, out, ctx.jobs.div_ceil(workers));
+                let how = How { backend: &ctx.aot_backend, glue: &ctx.aot_glue, clang: ctx.clang.as_deref() };
+                let r = one(&tool, &rt, how, rel, src, out, ctx.jobs.div_ceil(workers));
                 let mut d = done.lock().unwrap();
                 d.0 += 1;
                 let n = d.0;
@@ -432,7 +424,53 @@ pub(crate) fn check_inputs(inputs: &Path, store: anathema_media::m27::Store) -> 
     })
 }
 
-fn one(tool: &Path, rt: &Path, clang: Option<&Path>, rel: &str, src: &Loc, out: &Path, jobs: usize) -> Result<()> {
+/// m27aot's backends, the default first. Cranelift lifts every unit itself; `c` is the earlier backend (every unit
+/// as C through clang, about thirty seconds a program), kept to go back to.
+pub const BACKENDS: [&str; 2] = ["cranelift", "c"];
+/// Who makes the glue of a Cranelift build: clang, or m27aot itself (no compiler needed at all).
+pub const GLUES: [&str; 2] = ["clang", "cranelift"];
+
+/// The m27aot in the assets has `backend` (`m27aot --backends`); a build without the cranelift feature would only
+/// fail at its first program.
+pub fn check_backend(tool: &Path, backend: &str) -> Result<()> {
+    let have = Command::new(tool).arg("--backends").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    if !have.lines().any(|l| l.trim() == backend) {
+        return crate::fail(
+            "assets",
+            format!("{} has no {backend} backend (it has: {})", tool.display(), have.split_whitespace().collect::<Vec<_>>().join(", ")),
+            "ship an m27aot built with `cargo build --release --features cranelift`, or pass --aot-backend c",
+        );
+    }
+    Ok(())
+}
+
+/// How one program is translated.
+#[derive(Clone, Copy)]
+struct How<'a> {
+    backend: &'a str,
+    glue: &'a str,
+    clang: Option<&'a Path>,
+}
+
+/// What every output was made with (this build, m27aot, its backend and glue, its runtime objects): outputs under
+/// another key are stale.
+fn aot_key(tool: &Path, rt: &Path, backend: &str, glue: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(crate::fetch::BUILD);
+    // only when on: the key of a build without it does not change
+    if x86_fma() {
+        h.update(b"x86-fma");
+    }
+    h.update(format!("{backend} {glue}\n"));
+    h.update(fs::read(tool).unwrap_or_default());
+    for f in crate::rt::FILES {
+        h.update(fs::read(rt.join(f)).unwrap_or_default());
+    }
+    format!("{:x}", h.finalize())
+}
+
+fn one(tool: &Path, rt: &Path, how: How, rel: &str, src: &Loc, out: &Path, jobs: usize) -> Result<()> {
     let name = flat(rel);
     let bin = out.join(format!("{name}.x86"));
     if bin.exists() {
@@ -443,7 +481,7 @@ fn one(tool: &Path, rt: &Path, clang: Option<&Path>, rel: &str, src: &Loc, out: 
     if let Some(c) = &copied {
         src.copy_to(c)?;
     }
-    let r = one_from(tool, rt, clang, rel, copied.as_deref().unwrap_or(&src.path), out, jobs, &name, &bin);
+    let r = one_from(tool, rt, how, rel, copied.as_deref().unwrap_or(&src.path), out, jobs, &name, &bin);
     if let Some(c) = &copied {
         let _ = fs::remove_file(c);
     }
@@ -451,7 +489,7 @@ fn one(tool: &Path, rt: &Path, clang: Option<&Path>, rel: &str, src: &Loc, out: 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn one_from(tool: &Path, rt: &Path, clang: Option<&Path>, rel: &str, src: &Path, out: &Path, jobs: usize, name: &str, bin: &Path) -> Result<()> {
+fn one_from(tool: &Path, rt: &Path, how: How, rel: &str, src: &Path, out: &Path, jobs: usize, name: &str, bin: &Path) -> Result<()> {
     let tmp = out.join(format!("{name}.x86.tmp"));
     let work = out.join(format!("{name}.work"));
     let _ = fs::remove_dir_all(&work);
@@ -461,7 +499,16 @@ fn one_from(tool: &Path, rt: &Path, clang: Option<&Path>, rel: &str, src: &Path,
     cmd.arg(src).arg("-o").arg(&tmp).arg("--work").arg(&work).arg("--jobs").arg(jobs.to_string()).arg("--portable").arg("--rt-objs").arg(rt);
     // the program's name goes into the build (its logs, its watch file): never a blob's number
     cmd.arg("--name").arg(rel.rsplit('/').next().unwrap_or(rel));
-    if let Some(c) = clang {
+    // always said outright: m27aot's own default is still the C backend, and an environment variable that went
+    // missing must not turn ten minutes of translation into hours
+    cmd.arg("--backend").arg(how.backend);
+    cmd.env_remove("M27AOT_BACKEND");
+    if how.backend == "cranelift" && how.glue == "clang" {
+        cmd.env("M27AOT_CL_CGLUE", "1");
+    } else {
+        cmd.env_remove("M27AOT_CL_CGLUE");
+    }
+    if let Some(c) = how.clang {
         // the bundled compiler, by path (m27aot takes it from M27AOT_CC before looking on PATH)
         cmd.env("M27AOT_CC", c);
     }
@@ -727,5 +774,34 @@ mod tests {
         assert!(aot_list("all").len() > 900);
         assert!(!aot_list("all").contains("usr/bin/shortcuts"));
         assert!(aot_list("none").is_empty());
+    }
+
+    #[test]
+    fn another_backend_makes_the_outputs_stale() {
+        let none = Path::new("/nonexistent");
+        let key = |backend, glue| super::aot_key(none, none, backend, glue);
+        assert_eq!(key("cranelift", "clang"), key("cranelift", "clang"));
+        assert_ne!(key("cranelift", "clang"), key("c", "clang"));
+        assert_ne!(key("cranelift", "clang"), key("cranelift", "cranelift"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backend_check_reads_m27aot_backends() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("anathema-backends-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let tool = d.join("m27aot");
+        for (out, cl) in [("c", false), ("c\ncranelift", true)] {
+            fs::write(&tool, format!("#!/bin/sh\n[ \"$1\" = --backends ] && printf '{out}\\n'\n")).unwrap();
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(check_backend(&tool, "c").is_ok());
+            assert_eq!(check_backend(&tool, "cranelift").is_ok(), cl);
+        }
+        // an m27aot from before --backends answers nothing: not a cranelift build
+        fs::write(&tool, "#!/bin/sh\nexit 1\n").unwrap();
+        let e = check_backend(&tool, "cranelift").unwrap_err();
+        assert_eq!(e.downcast_ref::<crate::Fail>().unwrap().code, "assets");
+        let _ = fs::remove_dir_all(&d);
     }
 }

@@ -1,0 +1,13 @@
+config BR2_PACKAGE_ANATHEMA_USBMUXD
+	bool "usbmuxd"
+	select BR2_PACKAGE_LIBPLIST
+	select BR2_PACKAGE_LIBUSB
+	select BR2_PACKAGE_ANATHEMA_LIBIMOBILEDEVICE_GLUE
+	select BR2_PACKAGE_ANATHEMA_LIBIMOBILEDEVICE
+	help
+	  The daemon that speaks to an iPhone over USB. With it
+	  running, a tethered iPhone pairs and its shared connection
+	  appears as a network card (the kernel's ipheth). Buildroot
+	  has no package for it.
+
+	  https://libimobiledevice.org

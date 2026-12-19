@@ -669,8 +669,38 @@ fn run(args: Vec<String>) -> Result<()> {
             eprintln!();
             println!("{n} bytes -> {outp}");
         }
+        "m27-index" => {
+            // the pinned chunk index of a cryptex patch (crates/anathema-media/index/)
+            let usage = "usage: m27-index <InstallAssistant.pkg|SharedSupport.dmg> --build BUILD --out FILE [--member MEMBER] [--skip PREFIX[,...]] [--work DIR]";
+            let src = a.pos.first().context(usage)?;
+            let member = a.opt("member").unwrap_or("AssetData/payloadv2/image_patches/cryptex-system-rosetta");
+            let skip: Vec<String> = a.opt("skip").unwrap_or("System/Library/dyld/aot_shared_cache").split(',').filter(|x| !x.is_empty()).map(str::to_string).collect();
+            let work = PathBuf::from(a.opt("work").unwrap_or("."));
+            let ix = anathema_media::m27::make_patch_index(src, member, a.opt("build").context(usage)?, &skip, &work)?;
+            std::fs::write(a.opt("out").context(usage)?, ix.format())?;
+            let need: u64 = ix.chunks.iter().filter(|c| c.need).map(|c| c.stored + 16).sum();
+            println!("{} chunks, {} needed ({:.3} GB of {:.3} GB)", ix.chunks.len(), ix.chunks.iter().filter(|c| c.need).count(), need as f64 / 1e9, ix.size as f64 / 1e9);
+        }
+        "kdk-index" => {
+            let usage = "usage: kdk-index <KDK.dmg> --build BUILD --out FILE";
+            let dmg = a.pos.first().context(usage)?;
+            let ix = anathema_media::kdk::extract::make_index(Path::new(dmg), a.opt("build").context(usage)?)?;
+            std::fs::write(a.opt("out").context(usage)?, ix.format())?;
+            let plan = anathema_media::kdk::extract::index_plan(&ix);
+            println!("{} chunks, {} needed; {:.3} GB of the {:.3} GB dmg in {} ranges", ix.chunks.len(), ix.chunks.iter().filter(|c| c.need).count(), plan.iter().map(|(a, b)| b - a).sum::<u64>() as f64 / 1e9, ix.size as f64 / 1e9, plan.len());
+        }
+        "kdk-extract-indexed" => {
+            // the kernel and kexts through the pinned chunk index (checks an index against a full `kdk extract`)
+            let usage = "usage: kdk-extract-indexed <KDK.dmg> <outdir>";
+            let (dmg, outp) = (a.pos.first().context(usage)?, a.pos.get(1).context(usage)?);
+            let name = Path::new(dmg).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let src: std::sync::Arc<dyn anathema_media::readat::ReadAt + Send + Sync> = std::sync::Arc::new(anathema_media::readat::FileAt::open(Path::new(dmg))?);
+            let ix = anathema_media::chunkindex::find("kdk", &name, src.len()).context("no pinned chunk index for this KDK")?;
+            let r = anathema_media::kdk::extract::extract_indexed(src, ix, Path::new(outp), &mut |_, _| {})?;
+            println!("{} files, {} bytes", r.files, r.bytes);
+        }
         "m27-extract" => {
-            let usage = "usage: m27-extract <ipsw|url|image> --out DIR [--parts system,cryptex-os,cryptex-rosetta] [--as PART] [--work DIR] [--keep-going 1] [--systemos MEMBER] [--plan 1] [--filter PREFIX[,PREFIX...]] [--store tree|blobs|packs] [--full-images 1]";
+            let usage = "usage: m27-extract <ipsw|url|image> --out DIR [--parts system,cryptex-os,cryptex-rosetta] [--as PART] [--work DIR] [--keep-going 1] [--systemos MEMBER] [--plan 1] [--filter PREFIX[,PREFIX...]] [--skip PART:PREFIX[,...]] [--store tree|blobs|packs] [--full-images 1]";
             let src = a.pos.first().context(usage)?;
             let plan = a.opt("plan").is_some_and(|v| v != "0");
             let outp = match a.opt("out") {
@@ -686,6 +716,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 systemos: a.opt("systemos").map(str::to_string),
                 plan,
                 filter: a.opts.iter().filter(|(k, _)| k == "filter").flat_map(|(_, v)| v.split(',')).filter(|x| !x.is_empty()).map(str::to_string).collect(),
+                skip: a.opts.iter().filter(|(k, _)| k == "skip").flat_map(|(_, v)| v.split(',')).filter_map(|x| x.split_once(':')).map(|(p, x)| (p.to_string(), x.to_string())).collect(),
                 store: match a.opt("store") {
                     None | Some("tree") => anathema_media::m27::Store::Tree,
                     Some("blobs") => anathema_media::m27::Store::Blobs,

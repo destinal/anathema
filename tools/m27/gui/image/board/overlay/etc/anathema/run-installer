@@ -1,0 +1,10 @@
+#!/bin/sh
+# Keeps the installer on the screen: if it ever exits, init starts it again and it shows what happened.
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin HOME=/root TMPDIR=/tmp
+export RUST_BACKTRACE=1
+cd /
+/usr/bin/anathema-installer >>/run/anathema/installer.log 2>&1
+code=$?
+echo "installer exited with $code" >>/run/anathema/installer.log
+echo "$code" > /run/anathema/last-exit
+sleep 1

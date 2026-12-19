@@ -1,0 +1,3 @@
+# What the engine built from this checkout (anathema-core, m27aot and its runtime) holds beyond main.
+# One line, shown in the installer's About window and in its log; change it with every merge into the branch.
+main b1a40e36 + #328 (023db55e), nothing else

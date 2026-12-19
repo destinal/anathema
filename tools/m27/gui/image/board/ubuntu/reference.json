@@ -1,0 +1,36 @@
+{
+  "source": "http://archive.ubuntu.com/ubuntu",
+  "taken": "2026-12-18",
+  "kernels": [
+    {
+      "release": "26.04 LTS",
+      "codename": "resolute",
+      "kernel": "7.0.0-48.48",
+      "package": "linux-buildinfo-7.0.0-48-generic",
+      "file": "pool/main/l/linux/linux-buildinfo-7.0.0-48-generic_7.0.0-48.48_amd64.deb",
+      "sha512": "0865accb893b3389554c0cc059bf4c5ca0244db62578ead6ac7346a552d2f40b40d10dea868353edb228b6b807704bf8d6e5a9cdaa5448b0c6f0cdfcedfb1350"
+    },
+    {
+      "release": "26.10",
+      "codename": "stonking",
+      "kernel": "7.3.0-15.15",
+      "package": "linux-buildinfo-7.3.0-15-generic",
+      "file": "pool/main/l/linux/linux-buildinfo-7.3.0-15-generic_7.3.0-15.15_amd64.deb",
+      "sha512": "b7ba19c43f687c3f18a193c73386c3042c221e7ded7228ebfb9295af82d840a8001a64a36d0fd23e164f78a4070ac24d36664de9f96814b7e119a228b3b41e9d"
+    }
+  ],
+  "firmware": [
+    {
+      "release": "26.04 LTS",
+      "codename": "resolute",
+      "linux-firmware": "20260319.git217ca6e4.1ubuntu",
+      "files": 6079
+    },
+    {
+      "release": "26.10",
+      "codename": "stonking",
+      "linux-firmware": "20260915.git1522c78a.1ubuntu",
+      "files": 6846
+    }
+  ]
+}

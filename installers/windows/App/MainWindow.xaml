@@ -1,0 +1,384 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="Anathema.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Anathema USB Installer">
+
+    <Grid x:Name="RootGrid"
+          Background="{StaticResource DeskBrush}"
+          RequestedTheme="Light"
+          Loaded="RootGrid_Loaded">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="32" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- 32 px drag area under the system caption buttons -->
+        <Grid x:Name="DragArea" Grid.Row="0" Background="Transparent" />
+
+        <Grid Grid.Row="1" Padding="30,0,29,23">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="208" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Sidebar -->
+            <Grid Grid.Column="0" Margin="0,0,24,0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,8,0,24" Spacing="10">
+                    <Image x:Name="MarkImage"
+                           Width="26" Height="26"
+                           Stretch="Fill"
+                           AutomationProperties.AccessibilityView="Raw"
+                           AutomationProperties.Name="" />
+                    <TextBlock Text="Anathema" Style="{StaticResource SysBrand}" VerticalAlignment="Center"
+                               AutomationProperties.AccessibilityView="Content" />
+                </StackPanel>
+
+                <StackPanel x:Name="StepList" Grid.Row="1" AutomationProperties.Name="Steps" />
+
+                <StackPanel Grid.Row="2" Spacing="2">
+                    <TextBlock Text="Windows  /  Beta 1" Style="{StaticResource SysSmall}" />
+                    <TextBlock x:Name="VersionText" Style="{StaticResource SysSmall}" />
+                </StackPanel>
+            </Grid>
+
+            <!-- Headline and panel -->
+            <Grid Grid.Column="1">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <TextBlock x:Name="Headline"
+                           Grid.Row="0"
+                           Style="{StaticResource VoiceHeadline}"
+                           Margin="0,0,8,16"
+                           AutomationProperties.HeadingLevel="Level1" />
+
+                <Grid Grid.Row="1">
+                    <!-- shadow: solid ink, 4 right and 4 down, no blur -->
+                    <Rectangle Fill="{StaticResource InkBrush}" Margin="4,4,0,0" />
+
+                    <Border Background="{StaticResource PaperBrush}"
+                            BorderBrush="{StaticResource InkBrush}"
+                            BorderThickness="2"
+                            Margin="0,0,4,4">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="35" />
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+
+                            <!-- Title bar inside the panel: six rules and the caption plate -->
+                            <Grid Grid.Row="0"
+                                  BorderBrush="{StaticResource InkBrush}"
+                                  BorderThickness="0,0,0,2"
+                                  AutomationProperties.AccessibilityView="Raw">
+                                <StackPanel VerticalAlignment="Center" Margin="6,0,6,0" Spacing="3">
+                                    <Rectangle Height="1" Fill="{StaticResource InkBrush}" />
+                                    <Rectangle Height="1" Fill="{StaticResource InkBrush}" />
+                                    <Rectangle Height="1" Fill="{StaticResource InkBrush}" />
+                                    <Rectangle Height="1" Fill="{StaticResource InkBrush}" />
+                                    <Rectangle Height="1" Fill="{StaticResource InkBrush}" />
+                                    <Rectangle Height="1" Fill="{StaticResource InkBrush}" />
+                                </StackPanel>
+                                <Border Background="{StaticResource PaperBrush}"
+                                        Padding="13,0,13,0"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center">
+                                    <TextBlock x:Name="CaptionText" Style="{StaticResource SysCaption}" TextWrapping="NoWrap" />
+                                </Border>
+                            </Grid>
+
+                            <!-- Body -->
+                            <ScrollViewer Grid.Row="1"
+                                          x:Name="BodyScroll"
+                                          VerticalScrollBarVisibility="Auto"
+                                          HorizontalScrollBarVisibility="Disabled">
+                                <StackPanel Padding="24,20,24,20" Spacing="12">
+
+                                    <!-- A failure on any screen -->
+                                    <StackPanel x:Name="ProblemBox" Spacing="8" Visibility="Collapsed">
+                                        <Grid ColumnSpacing="12">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="4" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Rectangle Fill="{StaticResource RedBrush}" />
+                                            <StackPanel Grid.Column="1" Spacing="4">
+                                                <TextBlock x:Name="ProblemMessage" Style="{StaticResource SysBodyBold}" />
+                                                <TextBlock x:Name="ProblemHint" Style="{StaticResource VoiceBody}" />
+                                            </StackPanel>
+                                        </Grid>
+                                    </StackPanel>
+
+                                    <!-- 1 Welcome -->
+                                    <StackPanel x:Name="WelcomePanel" Spacing="12">
+                                        <Grid ColumnSpacing="24">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" Spacing="12" VerticalAlignment="Center">
+                                                <TextBlock Text="Make an installer USB." Style="{StaticResource VoiceLead}" />
+                                                <TextBlock Style="{StaticResource VoiceTitle}"
+                                                           Text="Anathema puts the installer on a USB drive. Start another PC from that drive and it downloads and sets up macOS 27 there." />
+                                            </StackPanel>
+                                            <Image x:Name="WelcomeImage"
+                                                   Grid.Column="1"
+                                                   Width="128" Height="112"
+                                                   Stretch="Fill"
+                                                   VerticalAlignment="Center"
+                                                   AutomationProperties.Name="A desktop computer and a red USB drive" />
+                                        </Grid>
+
+                                        <Rectangle Height="1" Fill="{StaticResource LineBrush}" />
+
+                                        <TextBlock Text="Before you begin" Style="{StaticResource SysCaption}" />
+                                        <StackPanel Spacing="8">
+                                            <Grid ColumnSpacing="0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="22" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <Rectangle Width="7" Height="7" Fill="{StaticResource InkBrush}" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0,8,0,0" />
+                                                <TextBlock Grid.Column="1" Style="{StaticResource VoiceBody}"
+                                                           Text="A USB drive of 2 GB or bigger. Back it up first. Writing erases it." />
+                                            </Grid>
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="22" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <Rectangle Width="7" Height="7" Fill="{StaticResource InkBrush}" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0,8,0,0" />
+                                                <TextBlock Grid.Column="1" Style="{StaticResource VoiceBody}"
+                                                           Text="An administrator account. Windows asks you to approve it once, when the drive is written." />
+                                            </Grid>
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="22" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <Rectangle Width="7" Height="7" Fill="{StaticResource InkBrush}" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0,8,0,0" />
+                                                <TextBlock Grid.Column="1" Style="{StaticResource VoiceBody}"
+                                                           Text="A connection for a download of about 1.5 GB. If it stops, it carries on where it left off." />
+                                            </Grid>
+                                        </StackPanel>
+
+                                        <Rectangle Height="1" Fill="{StaticResource LineBrush}" />
+
+                                        <Grid ColumnSpacing="12">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="4" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Rectangle Fill="{StaticResource RedBrush}" />
+                                            <TextBlock x:Name="WelcomeNotice" Grid.Column="1" Style="{StaticResource VoiceBody}" />
+                                        </Grid>
+
+                                        <Button x:Name="FaqLink" Style="{StaticResource LinkButton}" Click="FaqLink_Click"
+                                                HorizontalAlignment="Left">
+                                            <TextBlock Text="Project FAQ" Style="{StaticResource LinkText}" />
+                                        </Button>
+                                    </StackPanel>
+
+                                    <!-- 2 and 5 Getting the installer, Writing -->
+                                    <StackPanel x:Name="ProgressPanel" Spacing="12">
+                                        <TextBlock x:Name="DriveLine" Style="{StaticResource SysBodyBold}" />
+                                        <TextBlock x:Name="StateText" Style="{StaticResource VoiceState}" />
+                                        <TextBlock x:Name="StateSub" Style="{StaticResource VoiceBody}" />
+                                        <Border x:Name="BarTrack"
+                                                Height="24"
+                                                Background="{StaticResource PaperBrush}"
+                                                BorderBrush="{StaticResource InkBrush}"
+                                                BorderThickness="2"
+                                                SizeChanged="BarTrack_SizeChanged"
+                                                AutomationProperties.Name="Progress">
+                                            <Grid Margin="2">
+                                                <Rectangle x:Name="BarFill"
+                                                           Fill="{StaticResource InkBrush}"
+                                                           HorizontalAlignment="Left"
+                                                           Width="0" />
+                                            </Grid>
+                                        </Border>
+                                        <TextBlock x:Name="ProgressText"
+                                                   Style="{StaticResource SysLabel}"
+                                                   AutomationProperties.LiveSetting="Polite" />
+                                        <TextBlock x:Name="ProgressNote" Style="{StaticResource VoiceBody}" />
+                                        <Grid x:Name="WritingWarning" ColumnSpacing="12">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="4" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Rectangle Fill="{StaticResource RedBrush}" />
+                                            <TextBlock Grid.Column="1" Style="{StaticResource VoiceBody}"
+                                                       Text="Keep the USB drive connected and the PC awake until checking finishes. You can’t cancel a write once it has started." />
+                                        </Grid>
+                                    </StackPanel>
+
+                                    <!-- 3 Choose a USB drive -->
+                                    <StackPanel x:Name="ChoosePanel" Spacing="12">
+                                        <TextBlock Style="{StaticResource VoiceTitle}"
+                                                   Text="Choose the USB drive for the installer. Nothing is erased until you confirm." />
+                                        <TextBlock x:Name="LookingText" Text="Looking for USB drives…" Style="{StaticResource VoiceItem}" />
+                                        <Grid x:Name="NoDriveNotice" ColumnSpacing="12">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="4" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Rectangle Fill="{StaticResource InkBrush}" />
+                                            <TextBlock Grid.Column="1" Style="{StaticResource VoiceBody}"
+                                                       Text="No USB drive found. Plug one in (2 GB or bigger)." />
+                                        </Grid>
+                                        <StackPanel x:Name="DriveCards" Spacing="8" AutomationProperties.Name="USB drives" />
+                                        <Grid x:Name="ChooseNotice" ColumnSpacing="12">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="4" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Rectangle Fill="{StaticResource InkBrush}" />
+                                            <TextBlock x:Name="ChooseNoticeText" Grid.Column="1" Style="{StaticResource VoiceBody}" />
+                                        </Grid>
+                                        <TextBlock Style="{StaticResource VoiceSmall}"
+                                                   Text="Drives inside this computer are never offered. The list updates by itself." />
+                                    </StackPanel>
+
+                                    <!-- 4 Confirm -->
+                                    <StackPanel x:Name="ConfirmPanel" Spacing="12">
+                                        <Grid ColumnSpacing="12">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="4" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Rectangle Fill="{StaticResource RedBrush}" />
+                                            <TextBlock Grid.Column="1" Style="{StaticResource VoiceBody}"
+                                                       Text="Warning. This erases the whole drive. Everything on it is lost." />
+                                        </Grid>
+                                        <TextBlock x:Name="ConfirmName" Style="{StaticResource VoiceState}" />
+                                        <TextBlock x:Name="ConfirmSize" Style="{StaticResource SysBodyBold}" />
+                                        <TextBlock x:Name="ConfirmVolumes" Style="{StaticResource VoiceSmall}" />
+                                        <Rectangle Height="1" Fill="{StaticResource LineBrush}" />
+                                        <TextBlock x:Name="ConfirmPrompt" Style="{StaticResource VoiceBody}" />
+                                        <TextBox x:Name="TypedBox"
+                                                 PlaceholderText="Exact drive name"
+                                                 FontFamily="{StaticResource SysFont}"
+                                                 FontSize="16"
+                                                 Foreground="{StaticResource InkBrush}"
+                                                 Background="{StaticResource PaperBrush}"
+                                                 BorderBrush="{StaticResource InkBrush}"
+                                                 BorderThickness="2"
+                                                 CornerRadius="0"
+                                                 Padding="10,8,10,8"
+                                                 MinHeight="38"
+                                                 MaxWidth="640"
+                                                 HorizontalAlignment="Stretch"
+                                                 AutomationProperties.Name="Drive name"
+                                                 TextChanged="TypedBox_TextChanged">
+                                            <TextBox.Resources>
+                                                <SolidColorBrush x:Key="TextControlBackground" Color="#FFFFFF" />
+                                                <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="#FFFFFF" />
+                                                <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="#FFFFFF" />
+                                                <SolidColorBrush x:Key="TextControlBorderBrush" Color="#111111" />
+                                                <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="#111111" />
+                                                <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="#D7191F" />
+                                                <Thickness x:Key="TextControlBorderThemeThickness">2</Thickness>
+                                                <Thickness x:Key="TextControlBorderThemeThicknessFocused">2</Thickness>
+                                            </TextBox.Resources>
+                                        </TextBox>
+                                        <TextBlock Style="{StaticResource VoiceSmall}"
+                                                   Text="Type it exactly, including capitals and spaces." />
+                                        <TextBlock Style="{StaticResource VoiceSmall}"
+                                                   Text="Windows will ask you to approve administrator access. You can’t cancel once writing starts." />
+                                    </StackPanel>
+
+                                    <!-- 6 Done -->
+                                    <StackPanel x:Name="DonePanel" Spacing="12">
+                                        <TextBlock x:Name="DoneTitle" Style="{StaticResource VoiceState}" />
+                                        <TextBlock Style="{StaticResource VoiceTitle}"
+                                                   Text="You can unplug it now. Use the boot menu of the other PC to start from it." />
+                                        <Rectangle Height="1" Fill="{StaticResource LineBrush}" />
+                                        <StackPanel x:Name="NextList" Spacing="8" />
+                                        <Grid ColumnSpacing="12">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="4" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Rectangle Fill="{StaticResource InkBrush}" />
+                                            <TextBlock Grid.Column="1" Style="{StaticResource VoiceBody}"
+                                                       Text="The drive was checked, but we haven’t tested booting on your hardware yet." />
+                                        </Grid>
+                                    </StackPanel>
+
+                                    <!-- Details (closed by default) -->
+                                    <StackPanel x:Name="DetailsArea" Spacing="8">
+                                        <Button x:Name="DetailsToggle" Style="{StaticResource LinkButton}" Click="DetailsToggle_Click"
+                                                HorizontalAlignment="Left">
+                                            <TextBlock x:Name="DetailsToggleText" Style="{StaticResource LinkText}" Text="▸ Details" />
+                                        </Button>
+                                        <TextBox x:Name="DetailsBox" Style="{StaticResource MonoText}" Visibility="Collapsed"
+                                                 AutomationProperties.Name="Details" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </ScrollViewer>
+
+                            <!-- Footer: links left, buttons right -->
+                            <Grid Grid.Row="2"
+                                  BorderBrush="{StaticResource LineBrush}"
+                                  BorderThickness="0,1,0,0"
+                                  MinHeight="48"
+                                  Padding="20,12,16,12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                                    <Button x:Name="LookAgainButton" Style="{StaticResource LinkButton}" Click="LookAgain_Click">
+                                        <TextBlock Text="Look again" Style="{StaticResource LinkText}" />
+                                    </Button>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                                    <Button x:Name="CancelButton" Style="{StaticResource PixelButton}" Click="CancelButton_Click">
+                                        <TextBlock x:Name="CancelText" Text="Cancel" Style="{StaticResource SysButtonText}" />
+                                    </Button>
+                                    <Button x:Name="BackButton" Style="{StaticResource PixelButton}" Click="BackButton_Click">
+                                        <TextBlock Text="Back" Style="{StaticResource SysButtonText}" />
+                                    </Button>
+                                    <Border x:Name="BeginRing" Style="{StaticResource RingBorder}">
+                                        <Button x:Name="BeginButton" Style="{StaticResource PixelButton}" MinWidth="104" Click="BeginButton_Click">
+                                            <TextBlock Text="Begin" Style="{StaticResource SysButtonText}" />
+                                        </Button>
+                                    </Border>
+                                    <Border x:Name="EraseRing" Style="{StaticResource RingBorder}">
+                                        <Button x:Name="EraseButton" Style="{StaticResource DangerButton}" MinWidth="104" Click="EraseButton_Click">
+                                            <TextBlock Text="Erase and write" Style="{StaticResource SysButtonText}" />
+                                        </Button>
+                                    </Border>
+                                    <Border x:Name="TryAgainRing" Style="{StaticResource RingBorder}">
+                                        <Button x:Name="TryAgainButton" Style="{StaticResource PixelButton}" MinWidth="104" Click="TryAgainButton_Click">
+                                            <TextBlock Text="Try again" Style="{StaticResource SysButtonText}" />
+                                        </Button>
+                                    </Border>
+                                    <Border x:Name="CloseRing" Style="{StaticResource RingBorder}">
+                                        <Button x:Name="CloseButton" Style="{StaticResource PixelButton}" MinWidth="104" Click="CloseButton_Click">
+                                            <TextBlock Text="Close" Style="{StaticResource SysButtonText}" />
+                                        </Button>
+                                    </Border>
+                                </StackPanel>
+                            </Grid>
+                        </Grid>
+                    </Border>
+                </Grid>
+            </Grid>
+        </Grid>
+    </Grid>
+</Window>

@@ -1,0 +1,109 @@
+//! Everything the installer asks of the machine it runs on. Two implementations: `linux` is the boot image
+//! (real disks, real network), `sim` is a desktop stand-in for design work and tests, driven by a scenario.
+
+use crate::core::CoreCmd;
+use crate::model::*;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+pub mod sim;
+
+#[derive(Debug)]
+pub enum JoinError {
+    WrongPassword,
+    NotFound,
+    Timeout,
+    Other(String),
+}
+
+/// A disk that has been erased and laid out, with its build area mounted.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub disk: Disk,
+    pub layout: Layout,
+    /// the build area: the download, the unpacked installer and the image live here and vanish with it
+    pub work: PathBuf,
+    pub esp_dev: PathBuf,
+    pub macos_dev: PathBuf,
+}
+
+pub type Note<'a> = &'a (dyn Fn(&str) + Sync);
+
+pub trait Platform: Send + Sync {
+    fn name(&self) -> &'static str;
+    /// How much faster than a clock this platform's work runs: 1 on a real PC. The simulated PC replays an
+    /// installation many times faster, and reports times as they would have been.
+    fn time_scale(&self) -> f64 {
+        1.0
+    }
+
+    // ---- network
+    fn ifaces(&self) -> Vec<Iface>;
+    fn link_up(&self, iface: &str);
+    /// Asks the network for an address and applies it. Blocks for at most `wait`.
+    fn dhcp(&self, iface: &str, wait: Duration) -> Result<Ipv4, String>;
+    fn apply_static(&self, iface: &str, ip: &Ipv4) -> Result<(), String>;
+    /// Drops the interface's address (before another interface takes over).
+    fn release(&self, iface: &str);
+    /// Things the platform did by itself that belong in the log (Wake-on-LAN armed on a card), each given once.
+    fn notes(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn wifi_gaps(&self) -> Vec<WifiGap>;
+    /// Whether the Wi-Fi firmware pack was found.
+    fn wifi_pack(&self) -> WifiPack;
+    fn wifi_scan(&self, iface: &str) -> Result<Vec<WifiNet>, String>;
+    fn wifi_join(&self, iface: &str, net: &WifiNet, password: &str) -> Result<(), JoinError>;
+    /// Downloads Broadcom's driver archive and cuts the b43 firmware out of it, on this PC.
+    fn fetch_b43_firmware(&self, legacy: bool, note: Note) -> Result<(), String>;
+    /// Can Apple's download servers be reached? Names, then a connection. (Trust is proven by the licence fetch.)
+    fn reach_apple(&self) -> Reach;
+    /// Sets the clock from the network. True if it changed by more than a minute.
+    fn sync_clock(&self) -> bool;
+
+    // ---- this PC
+    fn disks(&self) -> Vec<Disk>;
+    /// RAM in MiB, CPU threads, and whether it runs on battery (None: no battery).
+    fn machine(&self) -> (u64, usize, Option<bool>);
+    fn mem_used_mib(&self) -> u64;
+    fn core(&self) -> CoreCmd;
+    /// The start-up self-test of the translator: which backends the image's m27aot has, and whether a C
+    /// compiler is there. The installer always asks for Cranelift.
+    /// Where the core writes the macOS volume itself (`build --target`); None when the installer copies an image.
+    fn volume_target(&self, target: &Target) -> Option<std::path::PathBuf>;
+    /// Temperatures, fans, the processor's clock.
+    fn sensors(&self) -> crate::cooling::Sensors;
+    /// Lets the processor use at most this share of its speed (percent). False when this PC has no such control.
+    fn set_speed(&self, percent: u8) -> bool;
+    /// How many jobs the build may run at most, when whoever started the PC set a limit (`anathema.jobs=N`).
+    fn jobs_limit(&self) -> Option<usize>;
+    /// A folder on the target drive itself, outside the encrypted build area, where the log is written as the
+    /// installation goes: what a PC that switches itself off leaves behind.
+    fn log_dir(&self, target: &Target) -> Option<std::path::PathBuf>;
+    /// The end of the log an earlier, interrupted installation left on a drive of this PC.
+    fn previous_log(&self) -> Option<String>;
+    fn translator(&self) -> Translator;
+    /// Which Anathema, engine and image this is.
+    fn versions(&self) -> Versions;
+    /// A folder in RAM for small things (the licence preview's cache).
+    fn temp_dir(&self) -> PathBuf;
+
+    // ---- the target disk
+    /// Checks the disk is still the one that was chosen, wipes it, lays it out and mounts the build area.
+    fn prepare_target(&self, disk: &Disk, layout: Layout, note: Note) -> Result<Target, String>;
+    /// Bytes of the build area in use.
+    fn scratch_used(&self, target: &Target) -> u64;
+    /// Puts the finished volume and boot files (the core's `out` folder) onto the disk.
+    fn write_system(&self, target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + Sync), note: Note) -> Result<(), String>;
+    /// Unmounts and destroys the build area. With `ok`, also marks the partitions bootable.
+    fn finish_target(&self, target: &Target, ok: bool, note: Note) -> Result<(), String>;
+
+    // ---- the rest
+    fn power(&self, off: bool);
+    /// Lines of the kernel log after `seq`, with the next `seq`.
+    fn kernel_log(&self, after: u64) -> (Vec<String>, u64);
+    /// A plain description of the machine for the debug port: interfaces, addresses, disks, memory, load.
+    fn report(&self) -> serde_json::Value;
+}

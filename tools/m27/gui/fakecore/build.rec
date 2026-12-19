@@ -1,0 +1,389 @@
+0.000	{"event":"log","level":"info","text":"runtime objects: macOS build of commit fa8367223740c1d7e3e7478a4e47c778fb9e4c50"}
+0.029	{"event":"log","level":"info","text":"compiler: /usr/bin/clang (clang 23.1.5)"}
+0.029	{"event":"step","id":"extract","title":"Extracting macOS from Apple's installer"}
+212.299	{"event":"step","id":"aot","title":"Recompiling Apple's arm64 programs for this PC"}
+215.099	{"event":"log","level":"info","text":"1072 binaries to recompile"}
+262.803	{"done":1,"event":"progress","total":1072,"unit":"binaries"}
+268.805	{"done":2,"event":"progress","total":1072,"unit":"binaries"}
+270.474	{"done":4,"event":"progress","total":1072,"unit":"binaries"}
+275.845	{"done":5,"event":"progress","total":1072,"unit":"binaries"}
+304.083	{"done":6,"event":"progress","total":1072,"unit":"binaries"}
+305.033	{"done":7,"event":"progress","total":1072,"unit":"binaries"}
+308.270	{"done":9,"event":"progress","total":1072,"unit":"binaries"}
+309.039	{"done":10,"event":"progress","total":1072,"unit":"binaries"}
+335.390	{"done":11,"event":"progress","total":1072,"unit":"binaries"}
+336.193	{"done":13,"event":"progress","total":1072,"unit":"binaries"}
+337.080	{"done":14,"event":"progress","total":1072,"unit":"binaries"}
+337.754	{"done":15,"event":"progress","total":1072,"unit":"binaries"}
+362.790	{"done":16,"event":"progress","total":1072,"unit":"binaries"}
+363.353	{"done":18,"event":"progress","total":1072,"unit":"binaries"}
+364.177	{"done":19,"event":"progress","total":1072,"unit":"binaries"}
+364.806	{"done":20,"event":"progress","total":1072,"unit":"binaries"}
+389.562	{"done":21,"event":"progress","total":1072,"unit":"binaries"}
+390.396	{"done":25,"event":"progress","total":1072,"unit":"binaries"}
+408.362	{"done":26,"event":"progress","total":1072,"unit":"binaries"}
+410.754	{"done":27,"event":"progress","total":1072,"unit":"binaries"}
+411.367	{"done":31,"event":"progress","total":1072,"unit":"binaries"}
+428.663	{"done":32,"event":"progress","total":1072,"unit":"binaries"}
+429.776	{"done":33,"event":"progress","total":1072,"unit":"binaries"}
+446.144	{"done":38,"event":"progress","total":1072,"unit":"binaries"}
+446.923	{"done":40,"event":"progress","total":1072,"unit":"binaries"}
+461.599	{"done":44,"event":"progress","total":1072,"unit":"binaries"}
+462.294	{"done":49,"event":"progress","total":1072,"unit":"binaries"}
+475.627	{"done":50,"event":"progress","total":1072,"unit":"binaries"}
+488.597	{"done":56,"event":"progress","total":1072,"unit":"binaries"}
+501.180	{"done":62,"event":"progress","total":1072,"unit":"binaries"}
+513.272	{"done":68,"event":"progress","total":1072,"unit":"binaries"}
+525.036	{"done":74,"event":"progress","total":1072,"unit":"binaries"}
+535.765	{"done":80,"event":"progress","total":1072,"unit":"binaries"}
+536.396	{"done":84,"event":"progress","total":1072,"unit":"binaries"}
+546.334	{"done":86,"event":"progress","total":1072,"unit":"binaries"}
+556.213	{"done":92,"event":"progress","total":1072,"unit":"binaries"}
+565.282	{"done":98,"event":"progress","total":1072,"unit":"binaries"}
+565.783	{"done":102,"event":"progress","total":1072,"unit":"binaries"}
+574.563	{"done":105,"event":"progress","total":1072,"unit":"binaries"}
+583.351	{"done":112,"event":"progress","total":1072,"unit":"binaries"}
+591.831	{"done":119,"event":"progress","total":1072,"unit":"binaries"}
+599.904	{"done":126,"event":"progress","total":1072,"unit":"binaries"}
+607.796	{"done":133,"event":"progress","total":1072,"unit":"binaries"}
+615.211	{"done":140,"event":"progress","total":1072,"unit":"binaries"}
+622.391	{"done":147,"event":"progress","total":1072,"unit":"binaries"}
+629.115	{"done":154,"event":"progress","total":1072,"unit":"binaries"}
+635.577	{"done":161,"event":"progress","total":1072,"unit":"binaries"}
+641.716	{"done":168,"event":"progress","total":1072,"unit":"binaries"}
+647.529	{"done":175,"event":"progress","total":1072,"unit":"binaries"}
+653.248	{"done":182,"event":"progress","total":1072,"unit":"binaries"}
+658.760	{"done":189,"event":"progress","total":1072,"unit":"binaries"}
+664.137	{"done":196,"event":"progress","total":1072,"unit":"binaries"}
+669.392	{"done":203,"event":"progress","total":1072,"unit":"binaries"}
+674.425	{"done":210,"event":"progress","total":1072,"unit":"binaries"}
+679.406	{"done":217,"event":"progress","total":1072,"unit":"binaries"}
+684.280	{"done":224,"event":"progress","total":1072,"unit":"binaries"}
+688.949	{"done":231,"event":"progress","total":1072,"unit":"binaries"}
+693.572	{"done":238,"event":"progress","total":1072,"unit":"binaries"}
+697.982	{"done":245,"event":"progress","total":1072,"unit":"binaries"}
+702.255	{"done":252,"event":"progress","total":1072,"unit":"binaries"}
+706.427	{"done":259,"event":"progress","total":1072,"unit":"binaries"}
+710.413	{"done":266,"event":"progress","total":1072,"unit":"binaries"}
+714.351	{"done":273,"event":"progress","total":1072,"unit":"binaries"}
+718.164	{"done":280,"event":"progress","total":1072,"unit":"binaries"}
+721.907	{"done":287,"event":"progress","total":1072,"unit":"binaries"}
+725.483	{"done":294,"event":"progress","total":1072,"unit":"binaries"}
+729.029	{"done":301,"event":"progress","total":1072,"unit":"binaries"}
+732.408	{"done":308,"event":"progress","total":1072,"unit":"binaries"}
+735.745	{"done":315,"event":"progress","total":1072,"unit":"binaries"}
+739.012	{"done":322,"event":"progress","total":1072,"unit":"binaries"}
+740.489	{"done":329,"event":"progress","total":1072,"unit":"binaries"}
+742.114	{"done":330,"event":"progress","total":1072,"unit":"binaries"}
+743.554	{"done":337,"event":"progress","total":1072,"unit":"binaries"}
+745.154	{"done":338,"event":"progress","total":1072,"unit":"binaries"}
+746.462	{"done":345,"event":"progress","total":1072,"unit":"binaries"}
+748.023	{"done":346,"event":"progress","total":1072,"unit":"binaries"}
+749.273	{"done":353,"event":"progress","total":1072,"unit":"binaries"}
+750.787	{"done":354,"event":"progress","total":1072,"unit":"binaries"}
+751.997	{"done":361,"event":"progress","total":1072,"unit":"binaries"}
+753.488	{"done":362,"event":"progress","total":1072,"unit":"binaries"}
+754.610	{"done":369,"event":"progress","total":1072,"unit":"binaries"}
+756.060	{"done":370,"event":"progress","total":1072,"unit":"binaries"}
+757.160	{"done":377,"event":"progress","total":1072,"unit":"binaries"}
+758.595	{"done":378,"event":"progress","total":1072,"unit":"binaries"}
+759.662	{"done":385,"event":"progress","total":1072,"unit":"binaries"}
+761.060	{"done":386,"event":"progress","total":1072,"unit":"binaries"}
+762.084	{"done":393,"event":"progress","total":1072,"unit":"binaries"}
+763.463	{"done":394,"event":"progress","total":1072,"unit":"binaries"}
+764.442	{"done":401,"event":"progress","total":1072,"unit":"binaries"}
+765.779	{"done":402,"event":"progress","total":1072,"unit":"binaries"}
+766.744	{"done":409,"event":"progress","total":1072,"unit":"binaries"}
+768.040	{"done":410,"event":"progress","total":1072,"unit":"binaries"}
+768.978	{"done":417,"event":"progress","total":1072,"unit":"binaries"}
+770.247	{"done":418,"event":"progress","total":1072,"unit":"binaries"}
+771.147	{"done":425,"event":"progress","total":1072,"unit":"binaries"}
+772.385	{"done":426,"event":"progress","total":1072,"unit":"binaries"}
+773.260	{"done":433,"event":"progress","total":1072,"unit":"binaries"}
+774.463	{"done":434,"event":"progress","total":1072,"unit":"binaries"}
+775.326	{"done":441,"event":"progress","total":1072,"unit":"binaries"}
+776.486	{"done":442,"event":"progress","total":1072,"unit":"binaries"}
+777.312	{"done":449,"event":"progress","total":1072,"unit":"binaries"}
+778.438	{"done":450,"event":"progress","total":1072,"unit":"binaries"}
+779.229	{"done":457,"event":"progress","total":1072,"unit":"binaries"}
+780.340	{"done":458,"event":"progress","total":1072,"unit":"binaries"}
+781.100	{"done":465,"event":"progress","total":1072,"unit":"binaries"}
+782.183	{"done":466,"event":"progress","total":1072,"unit":"binaries"}
+782.920	{"done":473,"event":"progress","total":1072,"unit":"binaries"}
+783.970	{"done":474,"event":"progress","total":1072,"unit":"binaries"}
+784.676	{"done":481,"event":"progress","total":1072,"unit":"binaries"}
+785.683	{"done":482,"event":"progress","total":1072,"unit":"binaries"}
+786.373	{"done":489,"event":"progress","total":1072,"unit":"binaries"}
+787.369	{"done":490,"event":"progress","total":1072,"unit":"binaries"}
+788.030	{"done":497,"event":"progress","total":1072,"unit":"binaries"}
+788.981	{"done":498,"event":"progress","total":1072,"unit":"binaries"}
+789.622	{"done":505,"event":"progress","total":1072,"unit":"binaries"}
+790.568	{"done":506,"event":"progress","total":1072,"unit":"binaries"}
+791.168	{"done":513,"event":"progress","total":1072,"unit":"binaries"}
+792.099	{"done":514,"event":"progress","total":1072,"unit":"binaries"}
+792.680	{"done":521,"event":"progress","total":1072,"unit":"binaries"}
+793.545	{"done":522,"event":"progress","total":1072,"unit":"binaries"}
+794.105	{"done":529,"event":"progress","total":1072,"unit":"binaries"}
+794.945	{"done":530,"event":"progress","total":1072,"unit":"binaries"}
+795.484	{"done":537,"event":"progress","total":1072,"unit":"binaries"}
+796.322	{"done":538,"event":"progress","total":1072,"unit":"binaries"}
+796.851	{"done":545,"event":"progress","total":1072,"unit":"binaries"}
+797.674	{"done":546,"event":"progress","total":1072,"unit":"binaries"}
+798.182	{"done":553,"event":"progress","total":1072,"unit":"binaries"}
+798.994	{"done":554,"event":"progress","total":1072,"unit":"binaries"}
+800.269	{"done":562,"event":"progress","total":1072,"unit":"binaries"}
+801.526	{"done":570,"event":"progress","total":1072,"unit":"binaries"}
+802.746	{"done":578,"event":"progress","total":1072,"unit":"binaries"}
+803.927	{"done":586,"event":"progress","total":1072,"unit":"binaries"}
+805.082	{"done":594,"event":"progress","total":1072,"unit":"binaries"}
+806.217	{"done":602,"event":"progress","total":1072,"unit":"binaries"}
+807.308	{"done":610,"event":"progress","total":1072,"unit":"binaries"}
+808.378	{"done":618,"event":"progress","total":1072,"unit":"binaries"}
+809.403	{"done":626,"event":"progress","total":1072,"unit":"binaries"}
+810.410	{"done":634,"event":"progress","total":1072,"unit":"binaries"}
+811.390	{"done":642,"event":"progress","total":1072,"unit":"binaries"}
+812.352	{"done":650,"event":"progress","total":1072,"unit":"binaries"}
+813.284	{"done":658,"event":"progress","total":1072,"unit":"binaries"}
+814.202	{"done":666,"event":"progress","total":1072,"unit":"binaries"}
+815.084	{"done":674,"event":"progress","total":1072,"unit":"binaries"}
+815.939	{"done":682,"event":"progress","total":1072,"unit":"binaries"}
+816.776	{"done":690,"event":"progress","total":1072,"unit":"binaries"}
+817.581	{"done":698,"event":"progress","total":1072,"unit":"binaries"}
+818.360	{"done":706,"event":"progress","total":1072,"unit":"binaries"}
+819.125	{"done":714,"event":"progress","total":1072,"unit":"binaries"}
+819.874	{"done":722,"event":"progress","total":1072,"unit":"binaries"}
+820.602	{"done":730,"event":"progress","total":1072,"unit":"binaries"}
+821.316	{"done":738,"event":"progress","total":1072,"unit":"binaries"}
+822.010	{"done":746,"event":"progress","total":1072,"unit":"binaries"}
+822.677	{"done":754,"event":"progress","total":1072,"unit":"binaries"}
+823.317	{"done":762,"event":"progress","total":1072,"unit":"binaries"}
+823.938	{"done":770,"event":"progress","total":1072,"unit":"binaries"}
+824.539	{"done":778,"event":"progress","total":1072,"unit":"binaries"}
+825.119	{"done":786,"event":"progress","total":1072,"unit":"binaries"}
+825.680	{"done":794,"event":"progress","total":1072,"unit":"binaries"}
+826.226	{"done":802,"event":"progress","total":1072,"unit":"binaries"}
+826.752	{"done":810,"event":"progress","total":1072,"unit":"binaries"}
+827.261	{"done":818,"event":"progress","total":1072,"unit":"binaries"}
+827.831	{"done":833,"event":"progress","total":1072,"unit":"binaries"}
+828.677	{"done":842,"event":"progress","total":1072,"unit":"binaries"}
+829.534	{"done":858,"event":"progress","total":1072,"unit":"binaries"}
+830.334	{"done":874,"event":"progress","total":1072,"unit":"binaries"}
+831.086	{"done":890,"event":"progress","total":1072,"unit":"binaries"}
+831.779	{"done":906,"event":"progress","total":1072,"unit":"binaries"}
+832.392	{"done":922,"event":"progress","total":1072,"unit":"binaries"}
+832.964	{"done":938,"event":"progress","total":1072,"unit":"binaries"}
+833.464	{"done":960,"event":"progress","total":1072,"unit":"binaries"}
+834.065	{"done":978,"event":"progress","total":1072,"unit":"binaries"}
+834.707	{"done":1010,"event":"progress","total":1072,"unit":"binaries"}
+835.214	{"done":1050,"event":"progress","total":1072,"unit":"binaries"}
+835.299	{"done":1072,"event":"progress","total":1072,"unit":"binaries"}
+835.299	{"event":"log","level":"info","text":"1072 recompiled, 0 left out"}
+835.599	{"event":"step","id":"root","title":"Assembling and patching the system"}
+840.913	{"done":1,"event":"progress","total":462195,"unit":"files"}
+841.413	{"done":51781,"event":"progress","total":462195,"unit":"files"}
+841.913	{"done":118057,"event":"progress","total":462195,"unit":"files"}
+842.413	{"done":163316,"event":"progress","total":462195,"unit":"files"}
+842.913	{"done":196420,"event":"progress","total":462195,"unit":"files"}
+843.415	{"done":225084,"event":"progress","total":462195,"unit":"files"}
+843.916	{"done":248455,"event":"progress","total":462195,"unit":"files"}
+844.416	{"done":292945,"event":"progress","total":462195,"unit":"files"}
+844.916	{"done":340465,"event":"progress","total":462195,"unit":"files"}
+845.416	{"done":397894,"event":"progress","total":462195,"unit":"files"}
+845.916	{"done":441622,"event":"progress","total":462195,"unit":"files"}
+846.277	{"done":462195,"event":"progress","total":462195,"unit":"files"}
+847.151	{"event":"log","level":"info","text":"root: {\"copied\": 252115, \"recompiled\": 5, \"dropped\": 1165, \"thinned\": 4163}"}
+847.234	{"event":"log","level":"info","text":"dyld cache: System/Library/dyld/dyld_shared_cache_x86_64"}
+850.737	{"event":"log","level":"info","text":"dyld cache: System/Library/dyld/dyld_shared_cache_x86_64.01"}
+854.673	{"event":"log","level":"info","text":"dyld cache: System/Library/dyld/dyld_shared_cache_x86_64.02"}
+858.497	{"event":"log","level":"info","text":"dyld cache: System/Library/dyld/dyld_shared_cache_x86_64.03"}
+862.074	{"event":"log","level":"info","text":"dyld cache: System/Library/dyld/dyld_shared_cache_x86_64.04"}
+865.602	{"event":"log","level":"info","text":"dyld cache: System/Library/dyld/dyld_shared_cache_x86_64.05"}
+869.615	{"event":"log","level":"info","text":"dyld cache: System/Library/dyld/dyld_shared_cache_x86_64.06"}
+873.857	{"event":"log","level":"info","text":"dyld cache: System/DriverKit/System/Library/dyld/dyld_shared_cache_x86_64"}
+873.963	{"event":"log","level":"info","text":"dyld cache: System/DriverKit/System/Library/dyld/dyld_shared_cache_x86_64.symbols"}
+875.667	== inst.sh: stock dyld caches
+875.668	removed System/DriverKit/System/Library/dyld/dyld_shared_cache_x86_64
+875.668	removed System/DriverKit/System/Library/dyld/dyld_shared_cache_x86_64.symbols
+875.668	== dyld caches (11 patches, 4 KiB signatures, made on the host)
+875.668	installed System/DriverKit/System/Library/dyld/dyld_shared_cache_x86_64 (27607040 B)
+875.668	installed System/DriverKit/System/Library/dyld/dyld_shared_cache_x86_64.symbols (3506176 B)
+875.668	installed System/Library/dyld/dyld_shared_cache_x86_64 (920829952 B)
+875.668	installed System/Library/dyld/dyld_shared_cache_x86_64.01 (1021345792 B)
+875.668	installed System/Library/dyld/dyld_shared_cache_x86_64.02 (993656832 B)
+875.668	installed System/Library/dyld/dyld_shared_cache_x86_64.03 (947404800 B)
+875.668	installed System/Library/dyld/dyld_shared_cache_x86_64.04 (899497984 B)
+875.668	installed System/Library/dyld/dyld_shared_cache_x86_64.05 (1043546112 B)
+875.668	installed System/Library/dyld/dyld_shared_cache_x86_64.06 (1148469248 B)
+875.668	== inst.sh: no Bluetooth controller in QEMU (bluetoothd hangs the session)
+875.668	off System/Library/LaunchDaemons/com.apple.bluetoothd.plist
+875.668	== fix273b: system users and groups from the helper's dslocal
+875.671	== inst.sh: the login user (anathema, uid 501, admin)
+875.671	== fix2: daemon crashes are logged, not kernel panics
+875.681	removed _PanicOnCrash from 7 plists
+875.681	== fix5/fix68: daemons that crash in QEMU (the crash reporters stay on)
+875.681	off System/Library/LaunchDaemons/com.apple.AirPlayXPCHelper.plist
+875.681	off System/Library/LaunchDaemons/com.apple.analyticsd.plist
+875.681	off System/Library/LaunchDaemons/com.apple.audioanalyticsd.plist
+875.681	off System/Library/LaunchDaemons/com.apple.ecosystemanalyticsd.plist
+875.681	off System/Library/LaunchDaemons/com.apple.icloud.searchpartyd.plist
+875.681	off System/Library/LaunchDaemons/com.apple.mobileassetd.plist
+875.681	off System/Library/LaunchDaemons/com.apple.security.cryptexd.plist
+875.681	off System/Library/LaunchDaemons/com.apple.watchdogd.plist
+875.681	off System/Library/LaunchDaemons/com.apple.wifianalyticsd.plist
+875.681	== MacAudio.driver aside (coreaudiod dies with it)
+875.682	== boot-time fixes (anathema-bootfix)
+875.682	installed usr/local/sbin/anathema-bootfix
+875.682	installed Library/LaunchDaemons/com.anathema.bootfix.plist
+875.682	== no SMC: PerfPowerServices spins
+875.682	off System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist
+875.682	== no Apple silicon hardware: its daemons
+875.682	off System/Library/LaunchDaemons/com.apple.centaurid.plist
+875.682	off System/Library/LaunchDaemons/com.apple.corerepaird.plist
+875.682	off System/Library/LaunchDaemons/com.apple.iomfb_bics_daemon.plist
+875.682	off System/Library/LaunchDaemons/com.apple.iomfb_fdr_loader.plist
+875.682	off System/Library/LaunchDaemons/com.apple.appleh13camerad.plist
+875.682	off System/Library/LaunchDaemons/com.apple.peakpowermanagerd.plist
+875.682	== fix7: mediaremoted/mediaremoteagent (the exception path crashes the kernel)
+875.682	off System/Library/LaunchDaemons/com.apple.mediaremoted.plist
+875.683	off System/Library/LaunchAgents/com.apple.mediaremoteagent.plist
+875.683	== fix37
+875.683	fix37: anathema password set, uuid A1B2C3D4-0000-4000-8000-000000000001
+875.683	== fix39: CoreDisplay IOPresentment off
+875.683	== fix56: no .AppleSetupDone, no /System/Installation
+875.683	== fix65: WindowServer QuartzCore switches
+875.683	== fix67: Installer Progress off
+875.683	off System/Library/LaunchDaemons/com.apple.InstallerProgress.plist
+875.683	== autologin off: the boot stops at the login window
+875.683	== fix93/fix273f/fix273g: UserAccountUpdater plugins that never return
+875.684	off ScreenTimeUAU
+875.684	off CalendarMigrationUserAccountUpdaterPlugin
+875.684	off MiniLauncherPlugin
+875.684	== fix104: BTAudioHALPlugin
+875.694	moved System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver
+875.694	== fix105/fix273g: MiniBuddyLaunch = false
+875.694	== fix273h..wv: m27aot builds of the 27.3 arm64e-only binaries
+875.694	installed Applications/Anathema.app/Contents/MacOS/Anathema
+875.694	installed Applications/Anathema.app/Contents/MacOS/anathema-update-helper
+875.694	installed usr/bin/dserr
+875.694	installed usr/bin/hdid
+875.694	installed usr/bin/macoserror
+875.694	installed usr/bin/say
+875.694	installed usr/sbin/audit
+875.694	== fix273c: init_featureflags: run the 27.3 build, exit 0
+875.694	== fix273wn: wallpaper = Golden Gate still
+875.694	== fix273t: the home belongs to the user; container roots exist
+875.695	== no Apple software updates
+875.695	updates blocked
+875.695	== networking: NECP management drop off
+875.695	installed Library/LaunchDaemons/com.anathema.necp.plist
+875.695	== networking: network services for new Ethernet ports
+875.696	installed Library/LaunchDaemons/com.anathema.netdetect.plist
+875.696	== fix273mb: legacy menu bar
+875.696	installed Library/Preferences/FeatureFlags/Domain/MenuBar.plist
+875.696	== fix273ksa: Keyboard Setup Assistant can't start
+875.696	KeyboardSetupAssistant: KeyboardSetupAssistant.app.disabled-by-anathema
+875.696	== fix273sa: siriactionsd off for the user
+875.697	== on-stick disk installer
+875.697	installed usr/local/m27/M27Installer.app and its agent
+875.697	== companion app
+875.703	installed Applications/Anathema.app, install.json and the updater daemon
+875.703	apply done
+875.853	{"event":"step","id":"apfs","title":"Writing the macOS volume"}
+878.870	{"event":"log","level":"info","text":"426171 inodes (426170 with ownership from the installer)"}
+932.495	{"event":"log","level":"info","text":"compressed 49939 files (LZVN, type 8; 171342 left as they were): 14.06 GB of blocks -> 8.39 GB, 54 s"}
+959.573	{"event":"log","level":"info","text":"221385 files, 9.6 GB, container 21.21 GB of which 18.54 GB used (2.67 GB free; estimate 19.06 GB)"}
+959.722	{"event":"step","id":"kernel","title":"Preparing the kernel"}
+959.722	{"event":"log","level":"info","text":"downloading Kernel Debug Kit 26C60 from https://github.com/dortania/KdkSupportPkg/releases/download/26C60/Kernel_Debug_Kit_27.3_build_26C60.dmg"}
+960.077	{"done":0,"event":"progress","total":1258773035,"unit":"bytes"}
+960.577	{"done":32806658,"event":"progress","total":1258773035,"unit":"bytes"}
+961.078	{"done":68428532,"event":"progress","total":1258773035,"unit":"bytes"}
+961.578	{"done":126771956,"event":"progress","total":1258773035,"unit":"bytes"}
+962.078	{"done":179388416,"event":"progress","total":1258773035,"unit":"bytes"}
+962.578	{"done":231769854,"event":"progress","total":1258773035,"unit":"bytes"}
+963.078	{"done":284606464,"event":"progress","total":1258773035,"unit":"bytes"}
+963.578	{"done":330696988,"event":"progress","total":1258773035,"unit":"bytes"}
+964.078	{"done":367552172,"event":"progress","total":1258773035,"unit":"bytes"}
+964.578	{"done":408073178,"event":"progress","total":1258773035,"unit":"bytes"}
+965.078	{"done":445833337,"event":"progress","total":1258773035,"unit":"bytes"}
+965.591	{"done":472188515,"event":"progress","total":1258773035,"unit":"bytes"}
+966.123	{"done":503332864,"event":"progress","total":1258773035,"unit":"bytes"}
+966.629	{"done":545275904,"event":"progress","total":1258773035,"unit":"bytes"}
+967.129	{"done":580089828,"event":"progress","total":1258773035,"unit":"bytes"}
+967.629	{"done":620101632,"event":"progress","total":1258773035,"unit":"bytes"}
+968.130	{"done":662142677,"event":"progress","total":1258773035,"unit":"bytes"}
+968.640	{"done":702578688,"event":"progress","total":1258773035,"unit":"bytes"}
+969.148	{"done":739515447,"event":"progress","total":1258773035,"unit":"bytes"}
+969.651	{"done":775962624,"event":"progress","total":1258773035,"unit":"bytes"}
+970.151	{"done":819215357,"event":"progress","total":1258773035,"unit":"bytes"}
+970.746	{"done":859848704,"event":"progress","total":1258773035,"unit":"bytes"}
+971.266	{"done":901791744,"event":"progress","total":1258773035,"unit":"bytes"}
+971.766	{"done":946827636,"event":"progress","total":1258773035,"unit":"bytes"}
+972.266	{"done":991392726,"event":"progress","total":1258773035,"unit":"bytes"}
+972.766	{"done":1033305291,"event":"progress","total":1258773035,"unit":"bytes"}
+973.283	{"done":1073739801,"event":"progress","total":1258773035,"unit":"bytes"}
+973.783	{"done":1119697346,"event":"progress","total":1258773035,"unit":"bytes"}
+974.313	{"done":1141079017,"event":"progress","total":1258773035,"unit":"bytes"}
+974.813	{"done":1189475904,"event":"progress","total":1258773035,"unit":"bytes"}
+975.313	{"done":1229536541,"event":"progress","total":1258773035,"unit":"bytes"}
+975.627	{"done":1258773035,"event":"progress","total":1258773035,"unit":"bytes"}
+981.195	{"event":"log","level":"info","text":"unpacking Kernel Debug Kit 26C60"}
+981.433	{"done":33391060,"event":"progress","total":1245654848,"unit":"bytes"}
+981.956	{"done":114604432,"event":"progress","total":1245654848,"unit":"bytes"}
+982.456	{"done":137999572,"event":"progress","total":1245654848,"unit":"bytes"}
+982.957	{"done":168026284,"event":"progress","total":1245654848,"unit":"bytes"}
+983.465	{"done":224070872,"event":"progress","total":1245654848,"unit":"bytes"}
+984.080	{"done":271504780,"event":"progress","total":1245654848,"unit":"bytes"}
+984.848	{"done":340749648,"event":"progress","total":1245654848,"unit":"bytes"}
+985.375	{"done":386998776,"event":"progress","total":1245654848,"unit":"bytes"}
+985.880	{"done":427655264,"event":"progress","total":1245654848,"unit":"bytes"}
+986.424	{"done":455428452,"event":"progress","total":1245654848,"unit":"bytes"}
+987.062	{"done":521264092,"event":"progress","total":1245654848,"unit":"bytes"}
+987.708	{"done":570394692,"event":"progress","total":1245654848,"unit":"bytes"}
+988.263	{"done":597336996,"event":"progress","total":1245654848,"unit":"bytes"}
+989.114	{"done":686368852,"event":"progress","total":1245654848,"unit":"bytes"}
+989.642	{"done":711606248,"event":"progress","total":1245654848,"unit":"bytes"}
+990.454	{"done":803031948,"event":"progress","total":1245654848,"unit":"bytes"}
+991.035	{"done":847787000,"event":"progress","total":1245654848,"unit":"bytes"}
+991.757	{"done":895447308,"event":"progress","total":1245654848,"unit":"bytes"}
+992.295	{"done":928571932,"event":"progress","total":1245654848,"unit":"bytes"}
+992.819	{"done":977265064,"event":"progress","total":1245654848,"unit":"bytes"}
+993.376	{"done":1011608320,"event":"progress","total":1245654848,"unit":"bytes"}
+994.055	{"done":1069235776,"event":"progress","total":1245654848,"unit":"bytes"}
+994.805	{"done":1125622352,"event":"progress","total":1245654848,"unit":"bytes"}
+995.318	{"done":1173054364,"event":"progress","total":1245654848,"unit":"bytes"}
+995.955	{"done":1217778960,"event":"progress","total":1245654848,"unit":"bytes"}
+996.390	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.390	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.390	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.390	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.603	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.603	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.603	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.603	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.603	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.603	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.650	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.650	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.650	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.650	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.760	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.760	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.760	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.760	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.760	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.760	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.917	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.917	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.917	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+996.917	{"done":1245654848,"event":"progress","total":1245654848,"unit":"bytes"}
+997.446	{"event":"log","level":"info","text":"apfs: /work/out/kernel/work/ext27/apfs.kext/Contents/MacOS/apfs (1 patches)"}
+997.947	{"event":"log","level":"info","text":"optional driver in the collection: net.summyt.anathema.usbmap"}
+997.947	{"event":"log","level":"info","text":"optional driver in the collection: net.summyt.anathema.em"}
+997.947	{"event":"log","level":"info","text":"optional driver in the collection: net.summyt.anathema.igc"}
+997.947	{"event":"log","level":"info","text":"optional driver in the collection: net.summyt.anathema.re"}
+997.947	{"event":"log","level":"info","text":"optional driver in the collection: net.summyt.anathema.hda"}
+997.947	{"event":"log","level":"info","text":"optional driver in the collection: net.summyt.anathema.fb"}
+997.947	{"event":"log","level":"info","text":"linking the kernel collection"}
+998.527	{"event":"step","id":"esp","title":"Laying out the boot partition"}
+998.529	{"event":"built","out":"/work/out","user":"anathema"}
+998.529	{"event":"done"}

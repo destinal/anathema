@@ -1,0 +1,33 @@
+#!/bin/sh
+# udhcpc calls this with the lease in its environment: apply it, and write it down where the installer asked
+# (ANATHEMA_LEASE), so the UI can say what the address is.
+case "$1" in
+deconfig)
+	ip link set "$interface" up
+	ip addr flush dev "$interface"
+	;;
+bound|renew)
+	ip addr flush dev "$interface"
+	ip addr add "$ip/${mask:-24}" ${broadcast:+broadcast $broadcast} dev "$interface"
+	if [ -n "$router" ]; then
+		# one default route: the interface that got a lease last is the one in use
+		ip route del default 2>/dev/null
+		for r in $router; do ip route add default via "$r" dev "$interface" && break; done
+	fi
+	if [ -n "$dns" ]; then
+		: > /etc/resolv.conf.new
+		for d in $dns; do echo "nameserver $d" >> /etc/resolv.conf.new; done
+		mv /etc/resolv.conf.new /etc/resolv.conf
+	fi
+	if [ -n "$ANATHEMA_LEASE" ]; then
+		{
+			echo "ip=$ip"
+			echo "mask=$subnet"
+			echo "router=$router"
+			echo "dns=$dns"
+			echo "lease=$lease"
+		} > "$ANATHEMA_LEASE.tmp" && mv "$ANATHEMA_LEASE.tmp" "$ANATHEMA_LEASE"
+	fi
+	;;
+esac
+exit 0

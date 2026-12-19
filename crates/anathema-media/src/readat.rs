@@ -42,10 +42,6 @@ impl ReadAt for FileAt {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         std::os::unix::fs::FileExt::read_at(&self.file, buf, offset)
     }
-    #[cfg(windows)]
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        std::os::windows::fs::FileExt::seek_read(&self.file, buf, offset)
-    }
     fn len(&self) -> u64 {
         self.len
     }
@@ -137,4 +133,69 @@ pub fn be32(b: &[u8], o: usize) -> u32 {
 }
 pub fn be64(b: &[u8], o: usize) -> u64 {
     u64::from_be_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+/// `size` bytes of a shared source from `start`, as a source of its own.
+pub struct ArcSection {
+    pub inner: std::sync::Arc<dyn ReadAt + Send + Sync>,
+    pub start: u64,
+    pub size: u64,
+}
+
+impl ReadAt for ArcSection {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if offset >= self.size {
+            return Ok(0);
+        }
+        let n = buf.len().min((self.size - offset) as usize);
+        self.inner.read_at(self.start + offset, &mut buf[..n])
+    }
+    fn len(&self) -> u64 {
+        self.size
+    }
+}
+
+/// A shared source read front to back, from `pos` to `end`.
+pub struct ArcRead {
+    inner: std::sync::Arc<dyn ReadAt + Send + Sync>,
+    pos: u64,
+    end: u64,
+}
+
+impl ArcRead {
+    pub fn new(inner: std::sync::Arc<dyn ReadAt + Send + Sync>, pos: u64, end: u64) -> Self {
+        ArcRead { inner, pos, end }
+    }
+}
+
+impl Read for ArcRead {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.end {
+            return Ok(0);
+        }
+        let n = buf.len().min((self.end - self.pos) as usize);
+        let got = self.inner.read_at(self.pos, &mut buf[..n])?;
+        self.pos += got as u64;
+        Ok(got)
+    }
+}
+
+/// A reader that counts the bytes read through it.
+pub struct CountRead<R> {
+    inner: R,
+    n: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl<R> CountRead<R> {
+    pub fn new(inner: R, n: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
+        CountRead { inner, n }
+    }
+}
+
+impl<R: Read> Read for CountRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let k = self.inner.read(buf)?;
+        self.n.fetch_add(k as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(k)
+    }
 }

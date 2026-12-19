@@ -1,55 +1,52 @@
-# Anathema installer for macOS
+# Anathema USB installer for macOS
 
-A SwiftUI app that runs `anathema-core` and walks you through building and writing the install stick.
-It follows `apps/shared/CONTRACT.md`. Needs macOS 14 or newer, runs on Intel and Apple silicon, no dependencies.
+A SwiftUI app that puts the Anathema online installer (a live image of about 1.5 GB) on a USB drive. It follows
+`apps/shared/FLASHER.md` for behaviour and `apps/shared/DESIGN.md` for looks and words. Needs macOS 14 or newer, runs
+on Intel and Apple silicon, no dependencies.
+
+The app does no downloading, checking or writing itself. It runs `anathema-flash` (`crates/anathema-flash`) as a
+child process and shows its events: `fetch` (download and verify the signed image), `disks`, and `write`, which is the
+only step run with administrator rights (`osascript` with an administrator prompt, events followed through a file in a
+private temporary folder).
+
+The helper is found at `Contents/MacOS/anathema-flash` next to the app, then `Contents/Helpers/anathema-flash`, then
+the path in `ANATHEMA_FLASH`.
 
 ## Build and test
 
     swift build
     swift test
-    xcodebuild -scheme Anathema -destination 'platform=macOS' -derivedDataPath /some/scratch clean build
-    xcodebuild -scheme Anathema -destination 'platform=macOS' -derivedDataPath /some/scratch test
 
-For a debug build, `ANATHEMA_CORE=/path/to/anathema-core` picks the core (for example `apps/shared/mock/anathema-core`).
-A core picked this way is never run with administrator rights.
-
-## Mock mode
-
-    Anathema --mock                      # canned events, no subprocess, no disk access, never elevates
-    ANATHEMA_MOCK_SCENARIO=build-error Anathema --mock
-    Anathema --mock --snapshots DIR      # writes every screen as a 2x PNG, then quits
-
-Scenarios: `ok`, `no-disks`, `bad-hardware`, `fetch-network`, `space`, `build-error`, `write-error`, `admin`.
-`ANATHEMA_MOCK_SPEED` scales the delays (default 0.25, 0 is instant).
+The tests run the real `anathema-flash` against a fake drive (a plain file) with a throwaway signing key. They use
+`ANATHEMA_FLASH` or `target/debug/anathema-flash` in this repository (`cargo build -p anathema-flash`), and skip with a
+message when neither exists.
 
 ## Make the app
 
-`crates/anathema-core` is not in this tree yet. Without a staged core the app still builds and runs with `--mock`; it cannot build a real image, and its Licenses screen shows the repo's `THIRD_PARTY.md`.
+Build `anathema-flash` yourself (this folder never runs cargo), then:
 
-1. Build `anathema-core` yourself (this folder never runs cargo) and collect the assets folder
-   (`BOOTX64.EFI`, `m27aot`, `rt/rt.manifest`, `Anathema*.kext`).
-2. Stage them. The core and `m27aot` run natively on the Mac (arm64, x86_64 or universal). `m27aot` must have
-   every arch the core has:
+    ./make-app.sh --flash path/to/anathema-flash       # the archs of the helper
+    ARCHS=x86_64 ./make-app.sh --flash path/to/anathema-flash
 
-        ./bundle-core.sh --core path/to/anathema-core --assets path/to/assets
-        ./bundle-core.sh --core core-x86_64 --core core-arm64 --assets path/to/assets   # joins them with lipo
+`build/Anathema.app` is ad-hoc signed, with the helper at `Contents/MacOS/anathema-flash` (also signed). Join an
+Intel and an Apple silicon helper with `lipo -create` first for a universal app.
 
-3. Build the app. It lands in `build/Anathema.app`, ad-hoc signed:
+## Test hooks and auto mode
 
-        ./make-app.sh                    # the archs of the staged core
-        ARCHS=x86_64 ./make-app.sh       # Intel only
+A debug `anathema-flash` has hooks (release builds ignore them). `ANATHEMA_FLASH_FAKE_DISK=/path/file` makes the one
+drive a plain file and the app then skips the administrator prompt. `ANATHEMA_FLASH_AUTORUN=1` runs the whole flow with
+no window and no clicks (first drive, its name typed, written), prints the next steps and exits 0 at Done or 1 on any
+failure:
 
-The build step compiles with Apple's clang, so the Mac running the app needs the command line tools
-(`xcode-select --install`). The app checks for them before the build.
+    ANATHEMA_FLASH_AUTORUN=1 ANATHEMA_FLASH_TEST_KEY=KEY ANATHEMA_FLASH_FAKE_DISK=/tmp/drive.img \
+      ANATHEMA_FLASH_BASE=DIR ANATHEMA_FLASH_VERSION=0.0.1 build/Anathema.app/Contents/MacOS/Anathema
 
-The core and assets go to `Contents/Resources/anathema-core` and `Contents/Resources/assets`. The app passes
-`--assets` to `build` when that folder exists. Release builds run only that bundled core.
+`anathema-flash test-release --out DIR --version 0.0.1 --mb 8` makes a release and prints `test_key`.
 
 ## Where things go
 
-- Cache: `~/Library/Caches/Anathema`. Output: `~/Library/Application Support/Anathema/out`.
-- Only `write-stick` runs with administrator rights, through the macOS authorization prompt.
-- The password goes to the core's stdin and nowhere else.
+- Download cache: `~/Library/Caches/Anathema/flash`, passed to `fetch` explicitly.
+- Only `write` runs with administrator rights, through the macOS password prompt.
 
 Fonts and licences: see `THIRD_PARTY.md`. To rebuild the bundled TTFs from the site's woff2 files, run `./fonts-from-site.sh`
 (it checks the source hashes and rewrites `FONTS.sha256`).

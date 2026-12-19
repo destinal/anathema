@@ -1,0 +1,9 @@
+# busybox init: bring the hardware up, then keep the installer running: if it ever exits it is started again and
+# picks the installation up where it is. A root shell waits on the second console and on the serial port. The
+# second console is reached only when the image was started with anathema.shell (the installer handles the keys).
+# There is no ctrlaltdel line on purpose: no key combination restarts this PC.
+::sysinit:/etc/anathema/rc
+::respawn:/etc/anathema/run-installer
+tty2::askfirst:-/bin/sh
+ttyS0::askfirst:-/bin/sh
+::shutdown:/etc/anathema/shutdown

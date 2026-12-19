@@ -334,25 +334,52 @@ fn now_ns() -> u64 {
 struct Out {
     f: File,
     base: u64,
+    /// Writing straight onto a disk partition (or any file that is not empty): what was written, for the gaps and
+    /// the sampled read-back.
+    track: Option<std::sync::Mutex<Track>>,
+}
+
+/// Every range an in-place write covered, and the hashes of a sample of them (the latest bytes at each place).
+#[derive(Default)]
+struct Track {
+    written: Vec<(u64, u64)>,
+    samples: std::collections::BTreeMap<u64, (u64, [u8; 32])>,
+    writes: u64,
+}
+
+/// Writes up to this size are all metadata objects and small files: every one is read back.
+const SAMPLE_SMALL: usize = 64 << 10;
+/// Of the bigger (file data) writes, one in this many is read back.
+const SAMPLE_EVERY: u64 = 32;
+
+impl Track {
+    fn note(&mut self, off: u64, buf: &[u8]) {
+        let end = off + buf.len() as u64;
+        self.written.push((off, end));
+        // a sample that this write changes no longer says what is on the disk
+        // (samples never overlap each other: going back from `end`, the overlapping ones come first)
+        let stale: Vec<u64> = self.samples.range(..end).rev().take_while(|(o, (l, _))| **o + *l > off).map(|(o, _)| *o).collect();
+        for o in stale {
+            self.samples.remove(&o);
+        }
+        self.writes += 1;
+        if buf.len() <= SAMPLE_SMALL || self.writes % SAMPLE_EVERY == 0 {
+            use sha2::Digest;
+            self.samples.insert(off, (buf.len() as u64, sha2::Sha256::digest(buf).into()));
+        }
+    }
 }
 
 impl Out {
     fn write_at(&self, off: u64, buf: &[u8]) -> Result<()> {
         let off = self.base + off;
+        if let Some(t) = &self.track {
+            t.lock().unwrap().note(off, buf);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
             self.f.write_all_at(buf, off)?;
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::FileExt;
-            let mut done = 0;
-            while done < buf.len() {
-                let n = self.f.seek_write(&buf[done..], off + done as u64)?;
-                ensure!(n > 0, "short write");
-                done += n;
-            }
         }
         Ok(())
     }
@@ -989,6 +1016,81 @@ pub fn estimate_blocks(tree: &Tree) -> u64 {
 }
 
 pub fn write(tree: &Tree, out_path: &std::path::Path, o: &Opts) -> Result<Report> {
+    let f = File::options().read(true).write(true).create(true).truncate(true).open(out_path).with_context(|| format!("creating {}", out_path.display()))?;
+    crate::sparse::mark(&f).with_context(|| format!("marking {} sparse", out_path.display()))?;
+    Ok(write_to(tree, f, o, false, 0)?.0)
+}
+
+/// What an in-place write checked after it was done.
+#[derive(Debug, Default, Clone)]
+pub struct InPlace {
+    /// bytes of zeros written where the image would have had holes (inside the used part)
+    pub zeroed: u64,
+    /// ranges read back and compared with what was written, and their bytes
+    pub samples: u64,
+    pub sampled_bytes: u64,
+    pub used_bytes: u64,
+}
+
+/// [`write`] straight onto `target` (a disk partition, or a file standing in for one) instead of into a new image
+/// file that is copied there later. Nothing of the target is assumed to be zero: every byte of the used part that the
+/// writer does not write itself is written as zeros, so the used part is byte for byte what [`write`] makes (the
+/// rest is free space, as the copy of an image's used part left it). Afterwards the target is synced, its cached
+/// pages dropped, and a sample read back and compared: every metadata object and small file (writes of up to 64
+/// KiB, what the volume's structure depends on) and one in 32 of the file data writes, about 3 % of the data. A full
+/// read-back would be another pass over the whole volume; what it adds over the sample is catching a disk that
+/// silently loses a scattered few writes, which the drive's own ECC is there for.
+///
+/// `reserve` bytes at the end of the container are left alone: the container spans them (they are its free space)
+/// but nothing is written there, so the build's scratch space can live in that tail of the same partition until the
+/// volume is written, and no partition or container has to be grown afterwards. A volume that would need them is an
+/// error before anything is written past its own used part.
+pub fn write_in_place(tree: &Tree, target: &std::path::Path, o: &Opts, reserve: u64) -> Result<(Report, InPlace)> {
+    ensure!(!o.gpt, "an in-place volume goes onto a partition: no GPT of its own");
+    let f = File::options().read(true).write(true).open(target).with_context(|| format!("opening {}", target.display()))?;
+    let (rep, ip) = write_to(tree, f, o, true, reserve)?;
+    Ok((rep, ip.unwrap_or_default()))
+}
+
+/// Size of a file or a block device (whose metadata says 0).
+fn target_len(f: &File) -> Result<u64> {
+    use std::io::{Seek, SeekFrom};
+    let mut g = f.try_clone()?;
+    let n = g.seek(SeekFrom::End(0))?;
+    g.seek(SeekFrom::Start(0))?;
+    Ok(n)
+}
+
+/// Drops `f`'s cached pages (so a read comes from the device), after a sync.
+#[cfg(target_os = "linux")]
+fn drop_cache(f: &File, len: u64) {
+    use std::os::unix::io::AsRawFd;
+    unsafe {
+        libc::posix_fadvise(f.as_raw_fd(), 0, len as i64, libc::POSIX_FADV_DONTNEED);
+        // a block device keeps its own buffers: BLKFLSBUF (_IO(0x12, 97)) flushes them (ENOTTY on a file)
+        libc::ioctl(f.as_raw_fd(), 0x1261 as _);
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn drop_cache(_f: &File, _len: u64) {}
+
+fn read_exact_at(f: &File, buf: &mut [u8], off: u64) -> Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::FileExt::read_exact_at(f, buf, off)?;
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < buf.len() {
+            let n = std::os::windows::fs::FileExt::seek_read(f, &mut buf[done..], off + done as u64)?;
+            ensure!(n > 0, "short read");
+            done += n;
+        }
+    }
+    Ok(())
+}
+
+fn write_to(tree: &Tree, f: File, o: &Opts, in_place: bool, reserve: u64) -> Result<(Report, Option<InPlace>)> {
+    let out_path = std::path::Path::new("the volume");
     ensure!(!tree.inodes.is_empty() && tree.inodes[0].is_dir(), "tree has no root directory");
     ensure!(o.volname.len() < 256, "volume name too long");
     let case_fold = !o.case_sensitive;
@@ -1047,13 +1149,18 @@ pub fn write(tree: &Tree, out_path: &std::path::Path, o: &Opts) -> Result<Report
     ensure!(o.preboot.is_none() || n * BSU > 512 << 20, "a Preboot volume needs a container of more than 512 MiB (one volume per 512 MiB)");
 
     let part_off = if o.gpt { 1 << 20 } else { 0 };
-    let f = File::options().read(true).write(true).create(true).truncate(true).open(out_path).with_context(|| format!("creating {}", out_path.display()))?;
     let total_len = part_off + n * BSU + if o.gpt { 1 << 20 } else { 0 };
-    crate::sparse::mark(&f).with_context(|| format!("marking {} sparse", out_path.display()))?;
-    f.set_len(total_len)?;
-    let out = Out { f, base: part_off };
+    if in_place {
+        let have = target_len(&f)?;
+        ensure!(have >= total_len, "the target holds {have} bytes, the container needs {total_len}");
+    } else {
+        f.set_len(total_len)?;
+    }
+    let _ = out_path;
+    let out = Out { f, base: part_off, track: in_place.then(Default::default) };
 
-    let mut alloc = Alloc { next: g.vol_start, limit: n };
+    ensure!(reserve / BSU < n, "the reserved tail ({reserve} bytes) is the whole container");
+    let mut alloc = Alloc { next: g.vol_start, limit: n - reserve / BSU };
     let vsb_at = alloc.take(1)?;
     let vomap_at = alloc.take(1)?;
     let snap_at = alloc.take(1)?;
@@ -1678,11 +1785,53 @@ pub fn write(tree: &Tree, out_path: &std::path::Path, o: &Opts) -> Result<Report
     if o.gpt {
         write_gpt(&out.f, total_len, part_off, g.n * BSU, &o.vol_uuid, &o.volname)?;
     }
-    out.f.sync_all()?;
+    let mut ip = None;
+    if let Some(t) = &out.track {
+        // the image's holes inside the used part are zeros on the target too
+        let used = part_off + end * BSU;
+        let mut w = std::mem::take(&mut t.lock().unwrap().written);
+        w.sort_unstable();
+        let (mut at, mut zeroed) = (part_off, 0u64);
+        let zeros = vec![0u8; 1 << 20];
+        let mut fill = |a: u64, b: u64| -> Result<()> {
+            let mut p = a;
+            while p < b {
+                let n = (b - p).min(zeros.len() as u64);
+                out.write_at(p - out.base, &zeros[..n as usize])?;
+                p += n;
+            }
+            zeroed += b - a;
+            Ok(())
+        };
+        for (a, b) in w {
+            if a > at && at < used {
+                fill(at, a.min(used))?;
+            }
+            at = at.max(b);
+        }
+        if at < used {
+            fill(at, used)?;
+        }
+        out.f.sync_all()?;
+        drop_cache(&out.f, total_len);
+        let samples = std::mem::take(&mut t.lock().unwrap().samples);
+        let mut buf = Vec::new();
+        let mut sampled = 0u64;
+        for (&off, &(len, want)) in &samples {
+            buf.resize(len as usize, 0);
+            read_exact_at(&out.f, &mut buf, off)?;
+            use sha2::Digest;
+            ensure!(sha2::Sha256::digest(&buf)[..] == want[..], "read-back: the {len} bytes written at {off} are not on the target");
+            sampled += len;
+        }
+        ip = Some(InPlace { zeroed, samples: samples.len() as u64, sampled_bytes: sampled, used_bytes: used });
+    } else {
+        out.f.sync_all()?;
+    }
     rep.container_blocks = g.n;
     rep.used_blocks = end;
     rep.part_offset = part_off;
-    Ok(rep)
+    Ok((rep, ip))
 }
 
 // ---------------------------------------------------------------- GPT
@@ -1696,7 +1845,7 @@ fn guid_disk_bytes(u: &[u8; 16]) -> [u8; 16] {
 }
 
 fn write_gpt(f: &File, total: u64, part_off: u64, part_len: u64, salt: &[u8; 16], name: &str) -> Result<()> {
-    let out = Out { f: f.try_clone()?, base: 0 };
+    let out = Out { f: f.try_clone()?, base: 0, track: None };
     let sectors = total / 512;
     let first = part_off / 512;
     let last = first + part_len / 512 - 1;
@@ -1770,4 +1919,57 @@ mod tests {
         seal(&mut b, 5, 1, 0);
         assert_eq!(fletcher64(&b), g64(&b, 0));
     }
+
+    /// A volume written onto a target full of old bytes is, in its used part, exactly the image file.
+    #[test]
+    fn in_place_matches_the_image() {
+        let dir = std::env::temp_dir().join(format!("anathema-inplace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut t = Tree::default();
+        t.inodes.push(Ino::new(Kind::Dir));
+        for i in 0..300usize {
+            let mut n = Ino::new(Kind::File);
+            // small files, a big one, and one with a run of zeros the writer turns into a hole
+            let data: Vec<u8> = match i {
+                7 => vec![0x5a; 3 << 20],
+                9 => [vec![1u8; 8192], vec![0u8; 1 << 20], vec![2u8; 100]].concat(),
+                _ => (0..(i * 37 % 9000)).map(|k| (k * i % 251) as u8).collect(),
+            };
+            n.size = data.len() as u64;
+            n.data = Data::Bytes(data);
+            t.inodes.push(n);
+            t.ents.push(Ent { parent: 0, name: format!("f{i}"), ino: i + 1 });
+        }
+        let o = Opts { size: Some(64 << 20), vol_uuid: [3; 16], nx_uuid: [4; 16], volname: "v".into(), case_sensitive: false, role: 0, preboot: None, gpt: false, time: Some(0) };
+        let img = dir.join("a.img");
+        let r = write(&t, &img, &o).unwrap();
+        // the target: bigger than the container and full of something else (an older volume, say)
+        let target = dir.join("part");
+        std::fs::write(&target, vec![0xa5u8; 80 << 20]).unwrap();
+        let (r2, ip) = write_in_place(&t, &target, &o, 0).unwrap();
+        assert_eq!(r.used_blocks, r2.used_blocks);
+        let used = (r.used_blocks * BSU) as usize;
+        let a = std::fs::read(&img).unwrap();
+        let b = std::fs::read(&target).unwrap();
+        assert!(a[..used] == b[..used], "the used part differs");
+        assert!(b[used..].iter().all(|&x| x == 0xa5), "nothing past the used part is touched");
+        assert!(ip.zeroed > 0 && ip.samples > 0 && ip.sampled_bytes > 0);
+        // a reserved tail is never written: the container spans it, the writer stays below it
+        let tail = 16u64 << 20;
+        std::fs::write(&target, vec![0xa5u8; 80 << 20]).unwrap();
+        let (r3, _) = write_in_place(&t, &target, &o, tail).unwrap();
+        assert_eq!(r3.container_blocks, r.container_blocks);
+        let b = std::fs::read(&target).unwrap();
+        assert!(b[..used] == a[..used]);
+        assert!(b[(64 << 20) - tail as usize..].iter().all(|&x| x == 0xa5), "the reserved tail is untouched");
+        // a tail that leaves too little room is refused
+        assert!(write_in_place(&t, &target, &o, 60 << 20).is_err());
+        // a target too small is refused before anything is written
+        let small = dir.join("small");
+        std::fs::write(&small, vec![0u8; 1 << 20]).unwrap();
+        assert!(write_in_place(&t, &small, &o, 0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

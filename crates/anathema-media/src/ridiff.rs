@@ -990,13 +990,66 @@ fn index_stream(patch: &dyn ReadAt, span: Span) -> Result<Vec<LitChunk>> {
 }
 
 /// Header, layout and literal chunk index of a full patch, checked against each other.
-fn open_full(patch: &dyn ReadAt) -> Result<(Header, Layout, Vec<LitChunk>)> {
+/// One chunk of a patch's literal stream as a [`crate::chunkindex`] file gives it: no walk over the chunk headers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KnownChunk {
+    /// Offset of its 16 byte header in the patch.
+    pub head: u64,
+    pub stored: u64,
+    /// Decoded length.
+    pub len: u64,
+    pub sha256: [u8; 32],
+}
+
+/// The chunk table from `known` when it fits this patch's literal stream (first and last chunk where the stream
+/// says, every length adding up); None when it does not (another patch: walk the headers instead).
+fn from_index(span: Span, known: &[KnownChunk]) -> Option<Vec<LitChunk>> {
+    let first = known.first()?;
+    let last = known.last()?;
+    if first.head != span.start + 12 || last.head + 16 + last.stored != span.end {
+        return None;
+    }
+    let mut out = Vec::with_capacity(known.len());
+    let (mut lit, mut pos) = (0u64, span.start + 12);
+    for k in known {
+        if k.head != pos || k.len > MAX_PBZM_CHUNK || k.stored > MAX_PBZM_CHUNK + 4096 {
+            return None;
+        }
+        out.push(LitChunk { lit, len: k.len, head: k.head, stored: k.stored });
+        lit += k.len;
+        pos += 16 + k.stored;
+    }
+    Some(out)
+}
+
+/// Every chunk of a patch's literal stream with the SHA-256 of its stored bytes (reads the whole stream: for
+/// making a chunk index).
+pub fn walk_chunks(patch: &dyn ReadAt) -> Result<Vec<KnownChunk>> {
+    let hdr = parse_header(patch)?;
+    let chunks = index_stream(patch, hdr.literal).context("literal stream")?;
+    chunks
+        .iter()
+        .map(|c| {
+            let d = patch.read_vec(c.head + 16, c.stored as usize)?;
+            Ok(KnownChunk { head: c.head, stored: c.stored, len: c.len, sha256: Sha256::digest(&d).into() })
+        })
+        .collect()
+}
+
+fn open_full_with(patch: &dyn ReadAt, known: Option<&[KnownChunk]>) -> Result<(Header, Layout, Vec<LitChunk>)> {
     let hdr = parse_header(patch)?;
     let layout = parse_metadata(&read_stream(patch, hdr.meta, MAX_META).context("metadata stream")?)?;
     let ctl = read_stream(patch, hdr.controls, 1 << 20).context("controls stream")?;
     let literal_total = parse_controls(&ctl, false)?;
     ensure!(literal_total == layout.literal_len(), "controls say {literal_total} literal bytes, the metadata needs {}", layout.literal_len());
-    let chunks = index_stream(patch, hdr.literal).context("literal stream")?;
+    let indexed = known.and_then(|k| from_index(hdr.literal, k)).filter(|c| c.last().map_or(0, |c| c.lit + c.len) == literal_total);
+    if known.is_some() && indexed.is_none() {
+        eprintln!("the chunk index does not fit this patch: walking its chunk headers instead");
+    }
+    let chunks = match indexed {
+        Some(c) => c,
+        None => index_stream(patch, hdr.literal).context("literal stream")?,
+    };
     let indexed = chunks.last().map_or(0, |c| c.lit + c.len);
     ensure!(indexed == literal_total, "the literal stream holds {indexed} bytes, the metadata needs {literal_total}");
     Ok((hdr, layout, chunks))
@@ -1007,7 +1060,12 @@ fn open_full(patch: &dyn ReadAt) -> Result<(Header, Layout, Vec<LitChunk>)> {
 /// together with the [`ForkData`] of the same patch. No encoder runs; the fork part of the
 /// literal stream is skipped chunk by chunk without being decoded.
 pub fn apply_skeleton(patch: &dyn ReadAt, out: &mut File, progress: &mut dyn FnMut(u64, u64), threads: usize) -> Result<Report> {
-    let (hdr, layout, chunks) = open_full(patch)?;
+    apply_skeleton_with(patch, None, out, progress, threads)
+}
+
+/// [`apply_skeleton`] with the chunk table of a chunk index (see [`ForkData::open_with`]).
+pub fn apply_skeleton_with(patch: &dyn ReadAt, known: Option<&[KnownChunk]>, out: &mut File, progress: &mut dyn FnMut(u64, u64), threads: usize) -> Result<Report> {
+    let (hdr, layout, chunks) = open_full_with(patch, known)?;
     let threads = if threads == 0 { thread::available_parallelism().map(|n| n.get()).unwrap_or(4) } else { threads };
     out.set_len(0)?;
     out.set_len(layout.image_size)?;
@@ -1086,6 +1144,8 @@ pub struct ForkData {
     /// Every extent, ascending, for overlap checks.
     sorted: Vec<(u64, u64)>,
     pub digest: [u8; 32],
+    /// SHA-256 of every chunk's stored bytes, from a chunk index.
+    sums: Option<Vec<[u8; 32]>>,
     ahead: std::cell::RefCell<Readahead>,
     /// Recently used chunks (index, bytes), newest last: small files share chunks.
     recent: std::cell::RefCell<Vec<(usize, std::rc::Rc<Vec<u8>>)>>,
@@ -1151,7 +1211,15 @@ impl Drop for ForkData {
 
 impl ForkData {
     pub fn open(patch: Box<dyn ReadAt>, threads: usize) -> Result<Self> {
-        let (_, layout, chunks) = open_full(&*patch)?;
+        Self::open_with(patch, None, threads)
+    }
+
+    /// With a chunk index the literal stream's ~16,000 chunk headers are not walked one by one (over the network
+    /// that read the whole patch), and every chunk read is checked against the index: its header must say what
+    /// the index says and its bytes must have the index's SHA-256.
+    pub fn open_with(patch: Box<dyn ReadAt>, known: Option<&[KnownChunk]>, threads: usize) -> Result<Self> {
+        let (hdr, layout, chunks) = open_full_with(&*patch, known)?;
+        let sums = known.filter(|k| from_index(hdr.literal, k).is_some()).map(|k| k.iter().map(|c| c.sha256).collect());
         let threads = if threads == 0 { thread::available_parallelism().map(|n| n.get()).unwrap_or(4) } else { threads };
         let mut forks = Vec::with_capacity(layout.forks.len());
         let mut by_start = std::collections::HashMap::with_capacity(layout.forks.len());
@@ -1171,6 +1239,7 @@ impl ForkData {
             by_start,
             sorted,
             digest: layout.digest,
+            sums,
             ahead: std::cell::RefCell::new(Readahead::new(threads.max(1))),
             recent: Default::default(),
             decoded_chunks: Default::default(),
@@ -1196,7 +1265,15 @@ impl ForkData {
 
     fn read_payload(&self, i: usize) -> Result<(u64, Vec<u8>)> {
         let c = self.chunks[i];
-        Ok((c.len, self.patch.read_vec(c.head + 16, c.stored as usize).context("literal chunk payload")?))
+        let Some(sums) = &self.sums else {
+            return Ok((c.len, self.patch.read_vec(c.head + 16, c.stored as usize).context("literal chunk payload")?));
+        };
+        // header and payload in one read: the index must describe this very chunk
+        let d = self.patch.read_vec(c.head, 16 + c.stored as usize).context("literal chunk")?;
+        let (len, stored) = (u64::from_be_bytes(d[..8].try_into().unwrap()), u64::from_be_bytes(d[8..16].try_into().unwrap()));
+        ensure!(len == c.len && stored == c.stored, "literal chunk {i}: the patch says {len}/{stored} bytes, the chunk index {}/{}", c.len, c.stored);
+        ensure!(sha2::Sha256::digest(&d[16..])[..] == sums[i][..], "literal chunk {i} does not match the chunk index's SHA-256");
+        Ok((c.len, d[16..].to_vec()))
     }
 
     fn count(&self, r: &Result<Vec<u8>>) {

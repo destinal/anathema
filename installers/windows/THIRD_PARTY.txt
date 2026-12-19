@@ -1,0 +1,44 @@
+Third-party software in the Anathema USB installer for Windows
+
+This app is a thin window over anathema-flash.exe (the Anathema flasher, same licence as this repository). The
+packages and files below are shipped inside the app folder.
+
+NuGet packages (compiled into or copied next to Anathema.exe)
+
+  Microsoft.WindowsAppSDK            MIT License            Copyright (c) Microsoft Corporation
+      https://github.com/microsoft/WindowsAppSDK
+      Includes the Windows App SDK runtime components (WinUI 3, Microsoft.UI.Xaml, WinRT projections) and, as its
+      dependencies, Microsoft.Windows.SDK.BuildTools, Microsoft.Windows.SDK.NET.Ref and
+      Microsoft.Web.WebView2 (BSD-3-Clause style licence, Copyright (c) Microsoft Corporation) as they are resolved
+      at build time.
+
+  .NET 8 runtime (self-contained)    MIT License            Copyright (c) .NET Foundation and Contributors
+      https://github.com/dotnet/runtime
+
+Test-only packages (not shipped): Microsoft.NET.Test.Sdk (MIT), xunit (Apache-2.0), xunit.runner.visualstudio
+(Apache-2.0).
+
+Fonts (SIL Open Font License 1.1, the licence texts are in Assets\Fonts next to the fonts)
+
+  EB Garamond      Copyright 2017 The EB Garamond Project Authors      github.com/octaviopardo/EBGaramond12
+                   (shipped as "EB Garamond Cond", the same outlines squeezed horizontally to 80 percent)
+  Pixelify Sans    Copyright 2021 The Pixelify Sans Project Authors    github.com/eifetx/Pixelify-Sans
+  Martian Mono     Copyright 2020 The Martian Mono Project Authors     github.com/evilmartians/mono
+
+MIT License (Microsoft.WindowsAppSDK, .NET)
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+  documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+  rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+  the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+  THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+  TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+The Rust crates inside anathema-flash.exe are listed in THIRD_PARTY_CRATES.txt at the root of the Anathema repository.

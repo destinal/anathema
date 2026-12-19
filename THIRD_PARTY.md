@@ -409,3 +409,72 @@ wasmtime repository, https://github.com/bytecodealliance/wasmtime) and their dep
 Cranelift is licensed Apache-2.0 WITH LLVM-exception. An m27aot binary built with the feature must carry the
 Apache-2.0 licence text and the crates' NOTICE files where they have one; the LLVM exception removes the
 attribution requirement for the x86 code it generates.
+
+## Graphical installer (tools/m27/gui)
+
+Linked into the `anathema-installer` program, all MIT-compatible. The complete list with versions is the
+workspace's `Cargo.lock`; the notices are collected for release bundles as for the other programs.
+
+| Component | Licence | Use |
+|---|---|---|
+| egui, epaint, emath, ecolor | MIT OR Apache-2.0 | the UI toolkit |
+| egui_software_backend 0.0.3 | MIT OR Apache-2.0 | CPU rasteriser: draws the UI without a GPU |
+| ab_glyph, ttf-parser and their dependencies | Apache-2.0 / MIT | font rendering inside egui |
+| png, serde, serde_json, sha2, libc | MIT OR Apache-2.0 | screenshots, the core's JSON events, the licence digest |
+| drm (Linux only) | MIT | the firmware framebuffer through DRM dumb buffers |
+| EB Garamond Cond, Pixelify Sans, Martian Mono | SIL OFL 1.1 | the faces `installers/linux/fonts` ships, with their licence texts there |
+| Martian Mono 87 (`tools/m27/gui/installer/assets/fonts/MartianMono87.ttf`) | SIL OFL 1.1 | Martian Mono fixed at 87 percent width, renamed as the licence asks of a modified version; licence text beside it |
+| Keyboard layout tables (`tools/m27/gui/installer/assets/keymaps/keymaps.txt`) | MIT/X11 (xkeyboard-config) | generated from xkeyboard-config with libxkbcommon on the build host; neither is linked or shipped |
+
+The UEFI stub (`tools/m27/gui/stub`, our own, MIT) links the `uefi` crate 0.42 and its parts (MIT OR
+Apache-2.0) and nothing else.
+
+### The boot image (aggregated, not linked; nothing of it is in the repository)
+
+The image puts separate programs side by side with ours. Buildroot 2026.11 fetches each at build time, pinned by
+hash; `make legal-info` in the image build collects their licence texts and sources, which go out with every
+image we publish (the source offer). None of them is linked into our programs: the installer talks to them as
+processes (wpa_supplicant over its control socket, the others by running them) or through the kernel's system
+calls.
+
+| Component | Version | Licence | Use |
+|---|---|---|---|
+| Linux kernel | 7.3.7 | GPL-2.0 with the syscall exception | the kernel; driver set after Ubuntu's generic configs |
+| musl | Buildroot's (Bootlin toolchain) | MIT | C library of the base system and of our static programs |
+| busybox | 1.38.0 | GPL-2.0 | init, shell, udhcpc, mdev, mkfs.vfat and the small tools |
+| kmod | 34.3 | LGPL-2.1+ (library), GPL-2.0+ (tools) | modprobe by alias |
+| e2fsprogs | 1.47.4 | GPL-2.0+ (programs), LGPL-2.0, BSD-3-Clause, MIT (libraries) | mke2fs for the build area |
+| util-linux (parts) | 2.41.5 | GPL-2.0+, LGPL-2.1+, BSD | libblkid, libuuid for e2fsprogs |
+| wpa_supplicant | 2.12 | BSD-3-Clause | Wi-Fi |
+| iw | 6.17 | ISC | Wi-Fi regulatory domain |
+| wireless-regdb | 2026.09.03 | ISC | the regulatory database |
+| libnl | 3.12.0 | LGPL-2.1+ | netlink for wpa_supplicant and iw |
+| OpenSSL | 3.5.10 | Apache-2.0 | cryptography for wpa_supplicant |
+| zlib | 1.4 | Zlib | kmod |
+| b43-fwcutter | 019 | BSD-2-Clause | extracts Broadcom firmware on the user's PC (see below) |
+| usbmuxd | git 78a75a31 (after 1.1.1) | GPL-2.0 or GPL-3.0 | pairs with an iPhone ("Trust This Computer?") so it shares its connection over USB; run as its own program, started at boot |
+| libimobiledevice | 1.4.0 | LGPL-2.1+ (library), GPL-2.0+ (tools) | used by usbmuxd for the pairing; not linked into anything of ours |
+| libusbmuxd | 2.1.1 | LGPL-2.1+ | for libimobiledevice |
+| libimobiledevice-glue | 1.3.2 | LGPL-2.1+ | for the three above |
+| libtatsu | 1.0.5 | LGPL-2.1+ | a library libimobiledevice links; unused here |
+| libplist | 2.7.0 | LGPL-2.1+ | property lists for the above |
+| libusb | 1.0.30 | LGPL-2.1+ | USB access for usbmuxd |
+| libcurl | 8.23.0 | curl (MIT-like) | for libtatsu |
+| linux-firmware (selected files) | 20261019 | per file, as WHENCE says; each file's licence text ships beside it in `LICENSES/` | network and storage firmware |
+
+**iPhone tethering.** usbmuxd and the libimobiledevice libraries are GPL and LGPL programs of their own in the
+image, unmodified, built by Buildroot from the project's releases (pinned by hash; `image/package/anathema-*`).
+The installer does not link them and does not call into them: usbmuxd runs beside it and the kernel's ipheth driver
+does the rest. Their licence texts and sources go out with the image like the kernel's and busybox's.
+
+**Firmware.** Only files that a built network or storage driver declares, that linux-firmware carries and that
+Ubuntu ships are taken (`image/board/firmware.py`); the image build fails if one is missing. The licence file
+WHENCE names for each goes onto the stick and into the image.
+
+**Broadcom b43 and b43legacy.** Their firmware may not be redistributed, so no image of ours contains it. On a
+PC with such a chip the installer offers to fetch Broadcom's own driver archive (pinned by sha256) over a cable
+or a tethered phone and to extract the firmware there with b43-fwcutter; the result stays in that PC's RAM.
+Chips that only Broadcom's `wl` driver supports are named as not supported.
+
+**Not taken:** firmware for ipw2100, ipw2200, zd1211rw and cassini is in no linux-firmware release; these four
+drivers are built but their adapters will not start (listed as known gaps by the build check).

@@ -1,0 +1,910 @@
+//! The screen: a grey desk with a menu bar, the steps on the bare desk at the left, one editorial line
+//! right-anchored above one window. Screens live in screens.rs; this file is the frame around them, the dialogs
+//! and the rules for moving between them. Layout and components follow apps/shared/DESIGN.md.
+
+use crate::backend::{Backend, Cmd};
+use crate::model::*;
+use crate::theme::*;
+use crate::widgets::{self as w, Btn, Tone};
+use egui::{pos2, vec2, Align, Align2, Key, Layout, Rect, Sense, Stroke, StrokeKind, Ui};
+use serde::Serialize;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash, Serialize)]
+pub enum Screen {
+    Welcome,
+    Network,
+    ThisPc,
+    Licence,
+    Disk,
+    Account,
+    Install,
+    Done,
+}
+
+impl Screen {
+    /// The names in the sidebar and the title bar.
+    pub const STEPS: [(Screen, &'static str); 8] = [
+        (Screen::Welcome, "Welcome"),
+        (Screen::Network, "Network"),
+        (Screen::ThisPc, "Check this PC"),
+        (Screen::Licence, "License"),
+        (Screen::Disk, "Choose a drive"),
+        (Screen::Account, "Account"),
+        (Screen::Install, "Install"),
+        (Screen::Done, "Done"),
+    ];
+    pub fn name(self) -> &'static str {
+        Self::STEPS.iter().find(|(s, _)| *s == self).map(|(_, n)| *n).unwrap_or("")
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Dialog {
+    None,
+    Keyboard,
+    Limits,
+    About,
+    Disagree,
+    /// the drive about to be erased
+    Erase(Box<Disk>),
+    /// how much of the drive macOS gets
+    Size,
+    Stop,
+    Power,
+}
+
+/// What a control in the footer does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Act {
+    Back,
+    Next,
+    Agree,
+    Disagree,
+    AskErase,
+    SubmitAccount,
+    AskStop,
+    Retry,
+    Restart,
+    ShutDown,
+    /// switch off at once: for the screens where that is the plain next thing to do and nothing is at risk
+    PowerOff,
+    NetApplyManual,
+    NetCancel,
+    NetJoin,
+    Rescan,
+    Keyboard,
+    Limits,
+    ChooseAgain,
+    Size,
+    About,
+}
+
+pub struct FootBtn {
+    pub kind: Btn,
+    pub label: String,
+    pub enabled: bool,
+    pub act: Act,
+}
+
+/// The window's footer: links on the left, buttons on the right, the primary right-most.
+#[derive(Default)]
+pub struct Foot {
+    pub links: Vec<(String, Act)>,
+    pub buttons: Vec<FootBtn>,
+}
+
+impl Foot {
+    pub fn link(mut self, label: &str, act: Act) -> Self {
+        self.links.push((label.into(), act));
+        self
+    }
+    pub fn back(self, enabled: bool) -> Self {
+        self.button(Btn::Plain, "Back", enabled, Act::Back)
+    }
+    pub fn button(mut self, kind: Btn, label: &str, enabled: bool, act: Act) -> Self {
+        self.buttons.push(FootBtn { kind, label: label.into(), enabled, act });
+        self
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum NetView {
+    /// the status and, when offline, the ways to connect
+    Main,
+    Manual,
+    /// a network was picked and wants its password
+    Password(WifiNet),
+    Hidden,
+}
+
+/// The backend's state as it was at the start of this frame.
+#[derive(Clone)]
+pub struct Snap {
+    pub net: NetState,
+    pub hw: HwCheck,
+    pub licence: Licence,
+    pub disks: Vec<Disk>,
+    pub disks_loaded: bool,
+    pub install: Install,
+    pub versions: Versions,
+    pub translator: Translator,
+}
+
+pub struct App {
+    pub backend: Backend,
+    pub screen: Screen,
+    pub dialog: Dialog,
+    pub snap: Snap,
+    /// "Debug port on, 192.168.1.57:7000" when the boot parameter switched it on
+    pub debug_note: Option<String>,
+    /// the debug port's number while it is open, for the About window
+    pub debug_port: Option<u16>,
+    /// the keyboard layout in use; `layout_dirty` tells the input side to switch
+    pub layout_id: String,
+    pub layout_dirty: bool,
+    /// the PC's power button was pressed: the next frame asks what is wanted (while installing, with the same
+    /// patience as stopping)
+    pub power_button: bool,
+    /// the network screen was reached while the silent attempt was still running
+    net_waiting: bool,
+    pub(crate) focus_request: Option<&'static str>,
+    prev_focus_kind: Option<&'static str>,
+    /// when a key was last pressed or a button clicked, and whether that happened in this frame
+    last_input: f64,
+    input_now: bool,
+    dialog_opened: f64,
+    /// the pointer went down after enough quiet: its release may press a destructive button
+    press_armed: bool,
+    release_armed: bool,
+    entered: f64,
+    /// where the window's body ends on the screen: a screen that fills the body (the license) sizes itself by it
+    pub(crate) body_bottom: f32,
+    pub last_widgets: Vec<w::WidgetInfo>,
+
+    // welcome
+    pub(crate) kb_filter: String,
+    pub(crate) kb_test: String,
+    // network
+    pub(crate) net_view: NetView,
+    pub(crate) net_change: bool,
+    pub(crate) manual: Ipv4,
+    pub(crate) manual_iface: String,
+    pub(crate) manual_tried: bool,
+    pub(crate) wifi_password: String,
+    pub(crate) wifi_show: bool,
+    /// a join was under way at the last frame (when it fails, the password field takes the keyboard again)
+    pub(crate) wifi_was_joining: bool,
+    pub(crate) hidden_ssid: String,
+    // check
+    pub(crate) open_details: std::collections::HashSet<String>,
+    // license
+    pub agreed_sha256: Option<String>,
+    // drive
+    pub(crate) disk_choice: Option<String>,
+    /// what macOS gets: None is the recommended size, Some(u64::MAX) as much as fits, otherwise bytes
+    pub macos_size: Option<u64>,
+    pub(crate) size_text: String,
+    // account
+    pub(crate) full_name: String,
+    pub(crate) user: String,
+    pub(crate) user_edited: bool,
+    pub(crate) password: String,
+    pub(crate) password2: String,
+    pub(crate) show_password: bool,
+    pub(crate) account_tried: bool,
+    pub(crate) account_sent: bool,
+    // install
+    pub(crate) details: bool,
+}
+
+impl App {
+    pub fn new(backend: Backend) -> App {
+        let snap = snapshot(&backend);
+        App {
+            backend,
+            screen: Screen::Welcome,
+            dialog: Dialog::None,
+            snap,
+            debug_note: None,
+            debug_port: None,
+            layout_id: "us".into(),
+            layout_dirty: false,
+            power_button: false,
+            net_waiting: false,
+            focus_request: None,
+            prev_focus_kind: None,
+            last_input: -100.0,
+            input_now: false,
+            dialog_opened: -100.0,
+            press_armed: false,
+            release_armed: false,
+            entered: -1.0,
+            body_bottom: 0.0,
+            last_widgets: vec![],
+            kb_filter: String::new(),
+            kb_test: String::new(),
+            net_view: NetView::Main,
+            net_change: false,
+            manual: Ipv4 { mask: "255.255.255.0".into(), ..Ipv4::default() },
+            manual_iface: String::new(),
+            manual_tried: false,
+            wifi_password: String::new(),
+            wifi_show: false,
+            wifi_was_joining: false,
+            hidden_ssid: String::new(),
+            open_details: Default::default(),
+            agreed_sha256: None,
+            disk_choice: None,
+            macos_size: None,
+            size_text: String::new(),
+            full_name: String::new(),
+            user: String::new(),
+            user_edited: false,
+            password: String::new(),
+            password2: String::new(),
+            show_password: false,
+            account_tried: false,
+            account_sent: false,
+            details: false,
+        }
+    }
+
+    pub fn go(&mut self, s: Screen) {
+        if s == self.screen {
+            return;
+        }
+        self.screen = s;
+        self.entered = -1.0;
+        self.dialog = Dialog::None;
+        match s {
+            Screen::Network => {
+                self.net_view = NetView::Main;
+                self.net_change = false;
+            }
+            Screen::ThisPc if !self.snap.hw.done && !self.snap.hw.running => self.backend.send(Cmd::HwCheck),
+            Screen::Licence if matches!(self.snap.licence, Licence::Idle) => self.backend.send(Cmd::LicenceFetch),
+            Screen::Disk => self.backend.send(Cmd::Disks),
+            Screen::Account => self.focus_request = Some("Full name"),
+            _ => {}
+        }
+    }
+
+    fn next(&mut self) {
+        match self.screen {
+            Screen::Welcome => {
+                // a working connection needs no screen of its own
+                if self.snap.net.ready() {
+                    self.go(Screen::ThisPc)
+                } else {
+                    self.net_waiting = matches!(self.snap.net.phase, NetPhase::Auto | NetPhase::Connecting(_)) || self.snap.net.apple == Reach::Checking;
+                    self.go(Screen::Network)
+                }
+            }
+            Screen::Network => self.go(Screen::ThisPc),
+            Screen::ThisPc => self.go(Screen::Licence),
+            Screen::Licence => self.go(Screen::Disk),
+            Screen::Disk => self.go(Screen::Account),
+            Screen::Account => self.go(Screen::Install),
+            Screen::Install => self.go(Screen::Done),
+            Screen::Done => {}
+        }
+    }
+
+    fn back(&mut self) {
+        let to = match self.screen {
+            Screen::Network if self.net_view != NetView::Main => {
+                self.net_view = NetView::Main;
+                return;
+            }
+            Screen::Network => Screen::Welcome,
+            Screen::ThisPc => Screen::Network,
+            Screen::Licence => Screen::ThisPc,
+            Screen::Disk => Screen::Licence,
+            _ => return,
+        };
+        self.net_waiting = false;
+        self.go(to);
+    }
+
+    pub fn act(&mut self, a: Act, now: f64) {
+        match a {
+            Act::Back => self.back(),
+            Act::Next => self.next(),
+            Act::Agree => {
+                if let Licence::Ready { sha256, .. } = &self.snap.licence {
+                    self.agreed_sha256 = Some(sha256.clone());
+                    self.backend.log("info", format!("the licence was agreed to on the screen (sha256 {sha256})"));
+                    self.next();
+                }
+            }
+            Act::Disagree => self.open(Dialog::Disagree, now),
+            Act::AskErase => {
+                if let Some(d) = self.chosen_disk() {
+                    self.open(Dialog::Erase(Box::new(d)), now);
+                }
+            }
+            Act::SubmitAccount => self.submit_account(),
+            Act::AskStop => self.open(Dialog::Stop, now),
+            Act::Retry => self.backend.send(Cmd::InstallRetry),
+            Act::Restart => self.backend.send(Cmd::Power { off: false }),
+            Act::PowerOff => self.backend.send(Cmd::Power { off: true }),
+            Act::ShutDown => self.open(Dialog::Power, now),
+            Act::NetApplyManual => self.apply_manual(),
+            Act::NetCancel => self.net_view = NetView::Main,
+            Act::NetJoin => self.join_wifi(),
+            Act::Rescan => self.backend.send(Cmd::Disks),
+            Act::Keyboard => {
+                self.kb_filter.clear();
+                self.open(Dialog::Keyboard, now);
+            }
+            Act::Limits => self.open(Dialog::Limits, now),
+            Act::Size => self.open(Dialog::Size, now),
+            Act::About => self.open(Dialog::About, now),
+            Act::ChooseAgain => {
+                self.backend.send(Cmd::InstallStop);
+                self.go(Screen::Disk);
+            }
+        }
+    }
+
+    /// The layout the chosen drive gets with the size the user picked.
+    pub fn chosen_layout(&self) -> Option<crate::model::Layout> {
+        let d = self.chosen_disk()?;
+        let want = match self.macos_size {
+            Some(u64::MAX) => macos_room(d.size),
+            other => other,
+        };
+        // a size picked for another drive may not fit this one: then the recommended size
+        layout_with(d.size, want).or_else(|| layout_with(d.size, None))
+    }
+
+    pub fn chosen_disk(&self) -> Option<Disk> {
+        let id = self.disk_choice.as_ref()?;
+        self.snap.disks.iter().find(|d| &d.id == id && d.refusal.is_none()).cloned()
+    }
+
+    /// Seconds of quiet a destructive answer needs before it is taken.
+    pub const ARM_SECS: f64 = 2.0;
+
+    /// Called with every frame's input before egui sees it. While an installation runs or a question is on the
+    /// screen, a held key counts once: its repeats are dropped, so leaning on the keyboard is one key press.
+    pub fn filter_input(&mut self, raw: &mut egui::RawInput) {
+        let guarded = self.snap.install.phase == Phase::Running || self.dialog != Dialog::None;
+        if guarded {
+            let mut repeated = false;
+            raw.events.retain(|e| {
+                let r = matches!(e, egui::Event::Key { repeat: true, .. });
+                repeated |= r;
+                !r
+            });
+            if repeated {
+                // the text a repeating key would type goes with it
+                raw.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+                self.input_now = true;
+            }
+        }
+        // a click is a press and, a frame or more later, a release: the release inherits what held at the press
+        let quiet = self.armed(raw.time.unwrap_or(0.0)) && !self.input_now;
+        for e in &raw.events {
+            match e {
+                egui::Event::PointerButton { pressed: true, .. } => self.press_armed = quiet,
+                egui::Event::PointerButton { pressed: false, .. } => self.release_armed = std::mem::take(&mut self.press_armed),
+                egui::Event::Key { pressed: true, .. } | egui::Event::Text(_) => self.press_armed = false,
+                _ => {}
+            }
+        }
+        self.input_now |= raw.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. } | egui::Event::PointerButton { pressed: true, .. } | egui::Event::Text(_) | egui::Event::MouseWheel { .. }));
+    }
+
+    /// May a destructive button be pressed now? Only after two seconds in which nothing was pressed: a cat on
+    /// the keyboard, a dropped book or a double click never gets that far, a person reading the question does.
+    fn armed(&self, now: f64) -> bool {
+        now - self.last_input.max(self.dialog_opened) >= Self::ARM_SECS
+    }
+
+    fn open(&mut self, d: Dialog, now: f64) {
+        self.dialog = d;
+        self.dialog_opened = now;
+    }
+
+    /// One frame.
+    #[allow(deprecated)]
+    pub fn ui(&mut self, ctx: &egui::Context) {
+        w::track_keyboard_mode(ctx);
+        self.snap = snapshot(&self.backend);
+        let now = ctx.input(|i| i.time);
+        if std::mem::take(&mut self.power_button) && self.dialog == Dialog::None {
+            self.open(Dialog::Power, now);
+        }
+        let armed = self.armed(now) || std::mem::take(&mut self.release_armed);
+        if self.input_now {
+            self.last_input = now;
+            self.input_now = false;
+        }
+        if self.entered < 0.0 {
+            self.entered = now;
+        }
+        self.automatic(now);
+        let open = self.dialog != Dialog::None;
+        let enter = ctx.input(|i| i.key_pressed(Key::Enter)) && !open;
+        let escape = ctx.input(|i| i.key_pressed(Key::Escape));
+        // Return does the screen's main thing unless a button or a list entry has the focus (then it presses that)
+        let enter_free = enter && matches!(self.prev_focus_kind, None | Some("field") | Some("password"));
+
+        let mut clicked: Option<Act> = None;
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(DESK)).show(ctx, |ui| {
+            let full = ui.max_rect();
+            if let Some(a) = self.menu_bar(ui, Rect::from_min_size(full.min, vec2(full.width(), MENU_H))) {
+                clicked = Some(a);
+            }
+            // the desk (section 3): padding 30 left, 29 right, 23 below; the steps in a 208 px column
+            let top = full.min.y + MENU_H + BORDER + S16;
+            let side_w = if full.width() >= 875.0 { SIDEBAR_W } else { 176.0 };
+            let (title, headline) = (self.screen.name(), self.headline());
+            let small = full.height() < 610.0 || {
+                let g = ui.painter().layout_no_wrap(headline.to_string(), font(Type::Headline), INK);
+                g.size().x > full.width() - 30.0 - side_w - 27.0 - 33.0
+            };
+            let ht = if small { Type::HeadlineSmall } else { Type::Headline };
+            let panel = Rect::from_min_max(pos2(full.min.x + 30.0 + side_w + 27.0, top + font(ht).size + S16), pos2(full.max.x - 29.0 - SHADOW, full.max.y - 23.0 - SHADOW));
+            // the one big statement, on the bare desk, right-anchored
+            ui.painter().text(pos2(panel.max.x - S4, panel.min.y - S16 + 6.0), Align2::RIGHT_BOTTOM, headline, font(ht), INK);
+            self.sidebar(ui, Rect::from_min_max(pos2(full.min.x + 30.0, panel.min.y), pos2(full.min.x + 30.0 + side_w, panel.max.y)));
+
+            let inner = w::window(ui, panel, title);
+            let f = self.foot();
+            let foot_h = S12 + BUTTON_H + 10.0 + S12;
+            let foot = Rect::from_min_max(pos2(inner.min.x, inner.max.y - foot_h), inner.max);
+            let body = Rect::from_min_max(inner.min + vec2(S24, 0.0), pos2(inner.max.x - S24, foot.min.y));
+            self.body_bottom = body.max.y;
+            let mut bui = w::area(ui, body, Layout::top_down(Align::Min));
+            bui.set_clip_rect(Rect::from_min_max(pos2(inner.min.x, body.min.y), pos2(inner.max.x, body.max.y)));
+            let out = egui::ScrollArea::vertical().id_salt(("body", self.screen, format!("{:?}", self.net_view).len())).auto_shrink([false, false]).show(&mut bui, |ui| {
+                ui.set_width(body.width() - S12);
+                ui.spacing_mut().item_spacing.y = S12;
+                ui.add_space(S20);
+                self.body(ui);
+                ui.add_space(S20);
+            });
+            // more below: say so with the fade over the bottom edge (section 3), the one gradient in the system
+            let more = out.content_size.y - out.inner_rect.height() - out.state.offset.y;
+            if more > 2.0 {
+                let r = Rect::from_min_max(pos2(inner.min.x, foot.min.y - 24.0), pos2(inner.max.x - 14.0, foot.min.y));
+                let mut m = egui::Mesh::default();
+                let clear = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 0);
+                m.colored_vertex(r.left_top(), clear);
+                m.colored_vertex(r.right_top(), clear);
+                m.colored_vertex(r.right_bottom(), PAPER);
+                m.colored_vertex(r.left_bottom(), PAPER);
+                m.add_triangle(0, 1, 2);
+                m.add_triangle(0, 2, 3);
+                ui.painter().add(m);
+            }
+            // and in words, when a good part is out of sight, for whoever does not read a fade as "there is more"
+            if more > 48.0 {
+                let label = "More below";
+                let g = ui.painter().layout_no_wrap(label.to_string(), font(Type::SysSmall), INK);
+                let tab = w::snap_rect(ui, Rect::from_min_size(pos2(inner.center().x - g.size().x / 2.0 - S12 - 8.0, foot.min.y - 22.0), vec2(g.size().x + 2.0 * S12 + 16.0, 22.0)));
+                ui.painter().rect(tab, 0, PAPER, Stroke::new(w::px(ui, 1.0), LINE), StrokeKind::Inside);
+                ui.painter().galley(pos2(tab.min.x + S12, tab.center().y - g.size().y / 2.0 - 1.0), g, INK);
+                // a down arrow in squares
+                let (ax, ay, u) = (tab.max.x - S12 - 8.0, tab.center().y - 3.0, 2.0);
+                for (x, y, wd) in [(0.0, 0.0, 5.0), (1.0, 1.0, 3.0), (2.0, 2.0, 1.0)] {
+                    ui.painter().rect_filled(Rect::from_min_size(pos2(ax + x * u, ay + y * u), vec2(wd * u, u)), 0, INK);
+                }
+            }
+
+            // the footer: one hairline, links on the left, buttons on the right, 12 apart
+            ui.painter().rect_filled(Rect::from_min_size(pos2(inner.min.x, w::snap(ui, foot.min.y)), vec2(inner.width(), w::hair(ui))), 0, LINE);
+            let primary = f.buttons.iter().rev().find(|b| b.kind == Btn::Primary && b.enabled).map(|b| b.act);
+            let row = Rect::from_min_max(pos2(foot.min.x + S20, foot.min.y), pos2(foot.max.x - S16, foot.max.y));
+            let mut lui = w::area(ui, row, Layout::left_to_right(Align::Center));
+            lui.spacing_mut().item_spacing.x = S16;
+            for (label, act) in &f.links {
+                if w::link(&mut lui, label).clicked() {
+                    clicked = Some(*act);
+                }
+            }
+            let mut rui = w::area(ui, row, Layout::right_to_left(Align::Center));
+            rui.spacing_mut().item_spacing.x = S12;
+            for b in f.buttons.iter().rev() {
+                if w::button(&mut rui, b.kind, &b.label, b.enabled).clicked() {
+                    clicked = Some(b.act);
+                }
+            }
+            if enter_free && clicked.is_none() {
+                clicked = primary;
+            }
+            // Escape is Back where Back exists and is safe
+            if escape && !open && clicked.is_none() && f.buttons.iter().any(|b| b.act == Act::Back && b.enabled) {
+                clicked = Some(Act::Back);
+            }
+        });
+
+        if let Some(a) = clicked {
+            self.act(a, now);
+        }
+        self.dialogs(ctx, armed, escape && open);
+
+        self.last_widgets = w::registry_take(ctx);
+        self.prev_focus_kind = self.last_widgets.iter().find(|i| i.focused).map(|i| i.kind);
+        // the numbers move while a job runs; otherwise the screen is still and nothing is drawn
+        if self.snap.install.phase == Phase::Running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    /// Steps the user is spared: moving on when a wait ends by itself.
+    fn automatic(&mut self, now: f64) {
+        match self.screen {
+            Screen::Network if self.net_waiting => {
+                if self.snap.net.ready() {
+                    // let "Connected" be seen for a moment, then carry on
+                    if now - self.entered > 0.9 {
+                        self.net_waiting = false;
+                        self.go(Screen::ThisPc);
+                    }
+                } else if self.snap.net.phase == NetPhase::Offline || !matches!(self.snap.net.apple, Reach::Unknown | Reach::Checking | Reach::Ok) {
+                    self.net_waiting = false;
+                }
+            }
+            Screen::Install if self.snap.install.phase == Phase::Done => self.go(Screen::Done),
+            _ => {}
+        }
+    }
+
+    /// The desk's menu bar (kit): the pixel mark, the name, the two things that are always within reach, and
+    /// on the right what is true the whole way through.
+    fn menu_bar(&mut self, ui: &mut Ui, rect: Rect) -> Option<Act> {
+        let mut act = None;
+        ui.painter().rect_filled(rect, 0, PAPER);
+        ui.painter().rect_filled(Rect::from_min_size(rect.left_bottom(), vec2(rect.width(), BORDER)), 0, INK);
+        let mut l = w::area(ui, Rect::from_min_max(pos2(rect.min.x + S16, rect.min.y), rect.max), Layout::left_to_right(Align::Center));
+        l.spacing_mut().item_spacing.x = S8;
+        let size = w::mark().size(&l, 1.0);
+        let (mr, _) = l.allocate_exact_size(size, Sense::hover());
+        w::mark().paint(&l, mr.min, 1.0);
+        if w::menu_title(&mut l, "Anathema").clicked() {
+            act = Some(Act::About);
+        }
+        l.add_space(S4);
+        if w::link_styled(&mut l, "Shut down", false, true).clicked() {
+            act = Some(Act::ShutDown);
+        }
+        let n = &self.snap.net;
+        let status = match (&n.phase, &n.apple) {
+            (NetPhase::Online, Reach::Ok) => match (n.active_kind(), n.wifi.connected.as_deref()) {
+                // the network's name too, when it is short enough to leave the bar readable
+                (Some(IfKind::Wifi), Some(name)) if name.chars().count() <= 20 && rect.width() >= 1100.0 => format!("Connected by Wi-Fi ({name})"),
+                _ => format!("Connected {}", n.connection_words()),
+            },
+            (NetPhase::Online, Reach::Unknown | Reach::Checking) => "Checking the connection".to_string(),
+            (NetPhase::Online, _) => "Apple is out of reach".to_string(),
+            (NetPhase::Offline, _) => "Not connected".to_string(),
+            _ => "Connecting".to_string(),
+        };
+        let kb = crate::keymap::find(&self.layout_id).map(|l| l.name).unwrap_or("English (US)");
+        // right to left: how this PC is connected, the keyboard layout (the one place to change it from any
+        // screen), and the note that someone may be helping from afar
+        let mut r = w::area(ui, Rect::from_min_max(pos2(rect.center().x, rect.min.y), pos2(rect.max.x - S16, rect.max.y)), Layout::right_to_left(Align::Center));
+        r.spacing_mut().item_spacing.x = S4;
+        let whole = match &self.debug_note {
+            Some(d) => format!("{d}  /  {kb}  /  {status}"),
+            None => format!("{kb}  /  {status}"),
+        };
+        // readable by tests and the debug port, like every control
+        w::status(&r, &whole, Rect::from_min_max(pos2(rect.center().x, rect.min.y), rect.max));
+        w::text_nowrap(&mut r, Type::SysBody, MUTED, &status);
+        w::text_nowrap(&mut r, Type::SysBody, MUTED, "/");
+        if w::link_styled(&mut r, kb, false, true).clicked() {
+            act = Some(Act::Keyboard);
+        }
+        if let Some(d) = &self.debug_note {
+            w::text_nowrap(&mut r, Type::SysBody, MUTED, "/");
+            w::text_nowrap(&mut r, Type::SysBody, MUTED, d);
+        }
+        act
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui, rect: Rect) {
+        let current = Screen::STEPS.iter().position(|(s, _)| *s == self.screen).unwrap_or(0);
+        for (i, (_, name)) in Screen::STEPS.iter().enumerate() {
+            let row = Rect::from_min_size(pos2(rect.min.x, rect.min.y + i as f32 * 37.0), vec2(rect.width(), 37.0));
+            let c = pos2(row.min.x + 6.0, row.center().y);
+            let slot = w::snap_rect(ui, Rect::from_center_size(c, vec2(12.0, 12.0)));
+            // Progress, not boxes to tick: a step behind has a check mark, the step you are on a solid block, a step
+            // ahead a small dot.
+            let (color, t) = if i == current {
+                ui.painter().rect_filled(slot, 0, INK);
+                (INK, Type::SysBodyBold)
+            } else if i < current {
+                w::tick_mark(ui, c, MUTED);
+                (MUTED, Type::SysBody)
+            } else {
+                ui.painter().rect_filled(w::snap_rect(ui, Rect::from_center_size(c, vec2(4.0, 4.0))), 0, MUTED);
+                (MUTED, Type::SysBody)
+            };
+            ui.painter().text(pos2(row.min.x + 24.0, row.center().y - 1.0), Align2::LEFT_CENTER, *name, font(t), color);
+        }
+        // the footer of the sidebar, small and grey: which Anathema this is (for a bug report; About has the rest)
+        // and what it installs
+        let y = rect.max.y - 4.0;
+        let v = &self.snap.versions;
+        ui.painter().text(pos2(rect.min.x, y), Align2::LEFT_BOTTOM, format!("{} ({})", v.macos, v.macos_build), font(Type::SysSmall), MUTED);
+        ui.painter().text(pos2(rect.min.x, y - 20.0), Align2::LEFT_BOTTOM, format!("{}  /  build {}", v.release_words(), v.engine_short()), font(Type::SysSmall), MUTED);
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context, armed: bool, escape: bool) {
+        let buttons = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
+            ui.add_space(S4);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = S12;
+                add(ui);
+            });
+        };
+        match self.dialog.clone() {
+            Dialog::None => {}
+            Dialog::Keyboard => self.keyboard_dialog(ctx, escape),
+            Dialog::Limits => {
+                let mut close = escape;
+                let limits = self.snap.hw.limitations.clone();
+                w::modal(ctx, "limits", "What does not work yet", 520.0, |ui| {
+                    let fallback = ["The desktop uses software rendering, so graphics are slow.", "Wi-Fi, Bluetooth and sound do not work on most PCs.", "Most Ethernet adapters are untested.", "Spotlight has no search window and speech is silent.", "Apple Account services do not work."];
+                    let list: Vec<String> = if limits.is_empty() { fallback.iter().map(|s| s.to_string()).collect() } else { limits.iter().map(|l| format!("{}.", l.replace('`', "").trim_end_matches('.'))).collect() };
+                    ui.spacing_mut().item_spacing.y = S8;
+                    for l in &list {
+                        bullet(ui, l);
+                    }
+                    ui.add_space(S4);
+                    w::notice(ui, Tone::Warn, "", "Use a test account and keep personal data off this system. The loader is unsigned, and some macOS protections are incomplete.", |_| {});
+                    buttons(ui, &mut |ui| {
+                        let r = w::button(ui, Btn::Primary, "Close", true);
+                        if self.take_focus("Close") {
+                            r.request_focus();
+                        }
+                        if r.clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                if close {
+                    self.dialog = Dialog::None;
+                }
+            }
+            Dialog::About => {
+                let mut close = escape;
+                let (v, t) = (self.snap.versions.clone(), self.snap.translator.clone());
+                w::modal(ctx, "about", "About this installer", 640.0, |ui| {
+                    // what someone reads out when reporting a bug: names in the system face, hashes in mono
+                    let row = |ui: &mut Ui, label: &str, value: &str, mono: &str| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = S8;
+                            let (lab, _) = ui.allocate_exact_size(vec2(132.0, 24.0), Sense::hover());
+                            ui.painter().text(pos2(lab.min.x, lab.center().y - 1.0), Align2::LEFT_CENTER, label, font(Type::SysLabelBold), MUTED);
+                            if !value.is_empty() {
+                                w::text_nowrap(ui, Type::SysBody, INK, value);
+                            }
+                            if !mono.is_empty() {
+                                w::text_nowrap(ui, Type::Mono, INK2, mono);
+                            }
+                        });
+                    };
+                    ui.spacing_mut().item_spacing.y = S4;
+                    row(ui, "Anathema", &v.release, "");
+                    row(ui, "macOS", &v.macos.replace("macOS ", ""), &v.macos_build);
+                    row(ui, "Parts", &format!("Kexts, loader, companion app: bundle {}", v.bundle), "");
+                    row(ui, "Engine", "Built from a branch", &v.engine_commit);
+                    row(ui, "Holds", "", &v.engine_contains);
+                    row(ui, "Installer", &v.installer, &format!("{}  {}", v.installer_commit, v.built));
+                    row(ui, "Translator", if t.backend == "cranelift" { "Cranelift" } else { &t.backend }, &match (&t.problem, t.glue.as_str()) {
+                        (Some(p), _) => p.clone(),
+                        (None, "clang") => "glue through clang".to_string(),
+                        _ => "no C compiler".to_string(),
+                    });
+                    row(ui, "Image", "", if v.image_id.is_empty() { "not a boot image" } else { &v.image_id });
+                    if v.safe_mode {
+                        row(ui, "Safe mode", "On", "started with the S key or the safe-mode file");
+                    }
+                    if let Some(port) = self.debug_port {
+                        row(ui, "Remote help", "On", &format!("debug port {port}, asked for when this PC was started"));
+                    }
+                    ui.add_space(S8);
+                    w::para(ui, Type::Small, MUTED, "The installed system does not record which Anathema put it there yet. Note the lines above if you report a problem.");
+                    buttons(ui, &mut |ui| {
+                        let r = w::button(ui, Btn::Primary, "Close", true);
+                        if self.take_focus("Close") {
+                            r.request_focus();
+                        }
+                        if r.clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                if close {
+                    self.dialog = Dialog::None;
+                }
+            }
+            Dialog::Disagree => {
+                let mut close = escape;
+                w::modal(ctx, "disagree", "Apple’s license", 480.0, |ui| {
+                    w::text(ui, Type::Title, INK, "macOS can’t be installed without it.");
+                    w::para(ui, Type::Body, INK2, "macOS is Apple’s software, and Apple’s license is the condition for using it. If you don’t agree, nothing is downloaded and nothing on this PC is changed.");
+                    buttons(ui, &mut |ui| {
+                        let r = w::button(ui, Btn::Primary, "Read it again", true);
+                        if self.take_focus("Read it again") {
+                            r.request_focus();
+                        }
+                        if r.clicked() {
+                            close = true;
+                        }
+                        if w::button(ui, Btn::Plain, "Shut down", true).clicked() {
+                            self.backend.send(Cmd::Power { off: true });
+                        }
+                    });
+                });
+                if close {
+                    self.dialog = Dialog::None;
+                }
+            }
+            Dialog::Erase(disk) => {
+                let mut close = escape;
+                let mut go = false;
+                // a second Return or a double click must not be able to answer for the user
+                if !armed {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                w::modal(ctx, "erase", "Erase this drive?", 540.0, |ui| {
+                    // kit: warnings get the 45 degree cut
+                    w::notice(ui, Tone::Warn, &upper(&disk.friendly()), &format!("{}  /  {}  /  serial ending {}", disk.model, crate::screens::bus_name(&disk), disk.serial.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()), |_| {});
+                    let lost = crate::screens::what_is_lost(&disk);
+                    if lost.is_empty() {
+                        w::para(ui, Type::Body, INK2, "On it now: nothing we can read. Anything that is on it all the same will be deleted for good.");
+                    } else {
+                        w::para(ui, Type::Body, INK2, "Everything on it will be deleted for good:");
+                        ui.spacing_mut().item_spacing.y = S4;
+                        for l in &lost {
+                            bullet(ui, l);
+                        }
+                        ui.spacing_mut().item_spacing.y = S12;
+                    }
+                    w::para(ui, Type::Body, INK2, "This can’t be undone, and it starts as soon as you confirm. No other drive is touched.");
+                    buttons(ui, &mut |ui| {
+                        // the safe choice is the default and sits on the right (5.13)
+                        let r = w::button(ui, Btn::Primary, "Cancel", true);
+                        if self.take_focus("Cancel") {
+                            r.request_focus();
+                        }
+                        if r.clicked() {
+                            close = true;
+                        }
+                        if w::button(ui, Btn::Danger, "Erase and install", armed).clicked() {
+                            go = true;
+                        }
+                    });
+                });
+                if go {
+                    let sha = self.agreed_sha256.clone().unwrap_or_default();
+                    self.backend.log("info", format!("erasing {} ({}) was confirmed on the screen", disk.model, human_size(disk.size)));
+                    let macos = self.chosen_layout().map(|l| l.macos);
+                    self.backend.send(Cmd::InstallStart { disk: *disk, licence_sha256: sha, macos });
+                    self.dialog = Dialog::None;
+                    self.go(Screen::Account);
+                } else if close {
+                    self.dialog = Dialog::None;
+                }
+            }
+            Dialog::Size => self.size_dialog(ctx, escape),
+            Dialog::Stop => {
+                let mut close = escape;
+                if !armed {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                let drive = self.snap.install.disk.as_ref().map(|d| format!("your {}", d.friendly())).unwrap_or_else(|| "the drive".to_string());
+                w::modal(ctx, "stop", "Stop installing?", 520.0, |ui| {
+                    w::para(ui, Type::Body, INK2, format!("If you stop now, {drive} is left unusable: it has already been erased and has no system on it. Nothing else in this PC is touched. To install later you start again from the beginning, download included."));
+                    buttons(ui, &mut |ui| {
+                        let r = w::button(ui, Btn::Primary, "Keep installing", true);
+                        if self.take_focus("Keep installing") {
+                            r.request_focus();
+                        }
+                        if r.clicked() {
+                            close = true;
+                        }
+                        if w::button(ui, Btn::Plain, "Stop", armed).clicked() {
+                            self.backend.log("warn", "stopping the installation was confirmed on the screen");
+                            self.backend.send(Cmd::InstallStop);
+                            close = true;
+                        }
+                    });
+                });
+                if close {
+                    self.dialog = Dialog::None;
+                }
+            }
+            Dialog::Power => {
+                let mut close = escape;
+                let busy = self.snap.install.phase == Phase::Running;
+                // while installing, turning the PC off is as final as stopping: the same patience is asked
+                let may = armed || !busy;
+                if !may {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                w::modal(ctx, "power", "Shut down", 480.0, |ui| {
+                    w::para(ui, Type::Body, INK2, if busy {
+                        "macOS is still being installed. The drive has already been erased: shutting down now leaves it without a system."
+                    } else if self.snap.install.phase == Phase::Done {
+                        "macOS is installed. Take out the installer’s USB drive before you turn the PC on again."
+                    } else {
+                        "Nothing on this PC has been changed."
+                    });
+                    buttons(ui, &mut |ui| {
+                        let r = w::button(ui, Btn::Primary, "Cancel", true);
+                        if self.take_focus("Cancel") {
+                            r.request_focus();
+                        }
+                        if r.clicked() {
+                            close = true;
+                        }
+                        if w::button(ui, Btn::Plain, "Restart", may).clicked() {
+                            self.backend.send(Cmd::Power { off: false });
+                            close = true;
+                        }
+                        if w::button(ui, Btn::Plain, "Shut down", may).clicked() {
+                            self.backend.send(Cmd::Power { off: true });
+                            close = true;
+                        }
+                    });
+                });
+                if close {
+                    self.dialog = Dialog::None;
+                }
+            }
+        }
+        // a dialog that just opened puts the focus on its safe answer
+        if self.dialog != Dialog::None && self.focus_request.is_none() && self.prev_dialog_closed() {
+            self.focus_request = Some(match self.dialog {
+                Dialog::Disagree => "Read it again",
+                Dialog::Stop => "Keep installing",
+                Dialog::Keyboard => "Search",
+                Dialog::Limits | Dialog::About => "Close",
+                Dialog::Size => "Done",
+                _ => "Cancel",
+            });
+        }
+    }
+
+    fn prev_dialog_closed(&self) -> bool {
+        // no control of a dialog was on the screen last frame
+        !self.last_widgets.iter().any(|i| matches!(i.label.as_str(), "Read it again" | "Keep installing" | "Cancel" | "Search" | "Close"))
+    }
+
+    /// True once, for the control that was asked to take the focus.
+    pub(crate) fn take_focus(&mut self, label: &str) -> bool {
+        if self.focus_request.is_some_and(|f| f == label) {
+            self.focus_request = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// A list item: a 7 px ink square in a 22 px column, then the sentence.
+pub fn bullet(ui: &mut Ui, s: &str) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let (col, _) = ui.allocate_exact_size(vec2(22.0, leading(Type::Body)), Sense::hover());
+        ui.painter().rect_filled(w::snap_rect(ui, Rect::from_center_size(pos2(col.min.x + 4.0, col.center().y + 1.0), vec2(7.0, 7.0))), 0, INK);
+        w::para(ui, Type::Body, INK2, s);
+    });
+}
+
+pub fn snapshot(b: &Backend) -> Snap {
+    b.state(|s| Snap { net: s.net.clone(), hw: s.hw.clone(), licence: s.licence.clone(), disks: s.disks.clone(), disks_loaded: s.disks_loaded, install: s.install.clone(), versions: s.versions.clone(), translator: s.translator.clone() })
+}
+
+/// The first letter as a capital, for a phrase that starts a line.
+fn upper(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}

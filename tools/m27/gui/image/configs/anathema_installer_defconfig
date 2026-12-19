@@ -1,0 +1,49 @@
+# The boot image of the graphical installer: a kernel, busybox and a handful of separate programs.
+# Our own programs are added afterwards by build.sh as a second cpio archive.
+BR2_x86_64=y
+BR2_x86_x86_64=y
+BR2_TOOLCHAIN_EXTERNAL=y
+BR2_TOOLCHAIN_EXTERNAL_BOOTLIN=y
+BR2_TOOLCHAIN_EXTERNAL_BOOTLIN_X86_64_MUSL_STABLE=y
+# the same inputs give the same image, and nothing of the build machine (user, host name, date) goes into it
+BR2_REPRODUCIBLE=y
+BR2_TARGET_GENERIC_HOSTNAME="anathema"
+BR2_TARGET_GENERIC_ISSUE="Anathema installer"
+BR2_ROOTFS_DEVICE_CREATION_DYNAMIC_DEVTMPFS=y
+# BR2_TARGET_GENERIC_GETTY is not set
+# BR2_TARGET_GENERIC_REMOUNT_ROOTFS_RW is not set
+BR2_SYSTEM_DHCP=""
+BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_ANATHEMA_PATH)/board/overlay"
+BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_ANATHEMA_PATH)/board/post-build.sh"
+BR2_LINUX_KERNEL=y
+BR2_LINUX_KERNEL_LATEST_VERSION=y
+BR2_LINUX_KERNEL_DEFCONFIG="x86_64"
+BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_ANATHEMA_PATH)/board/linux-drivers.fragment $(BR2_EXTERNAL_ANATHEMA_PATH)/board/linux.fragment"
+BR2_LINUX_KERNEL_ZSTD=y
+BR2_LINUX_KERNEL_NEEDS_HOST_OPENSSL=y
+BR2_LINUX_KERNEL_NEEDS_HOST_LIBELF=y
+BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_ANATHEMA_PATH)/board/busybox.fragment"
+# kmod's own modprobe and friends (they honour soft dependencies), in place of busybox's
+BR2_PACKAGE_BUSYBOX_SHOW_OTHERS=y
+BR2_PACKAGE_KMOD=y
+BR2_PACKAGE_KMOD_TOOLS=y
+BR2_PACKAGE_E2FSPROGS=y
+# BR2_PACKAGE_E2FSPROGS_FSCK is not set
+BR2_PACKAGE_WPA_SUPPLICANT=y
+BR2_PACKAGE_WPA_SUPPLICANT_NL80211=y
+BR2_PACKAGE_WPA_SUPPLICANT_WPA3=y
+BR2_PACKAGE_WPA_SUPPLICANT_WEP=y
+# an access point of our own, only so the Wi-Fi wizard can be tested against mac80211_hwsim
+BR2_PACKAGE_WPA_SUPPLICANT_AP_SUPPORT=y
+BR2_PACKAGE_WPA_SUPPLICANT_CLI=y
+BR2_PACKAGE_WPA_SUPPLICANT_CTRL_IFACE=y
+BR2_PACKAGE_WIRELESS_REGDB=y
+BR2_PACKAGE_IW=y
+# linux-firmware is only fetched and unpacked here: board/post-build.sh copies exactly the files the built
+# modules ask for (modinfo), with the licence WHENCE names for each.
+BR2_PACKAGE_LINUX_FIRMWARE=y
+BR2_PACKAGE_ANATHEMA_B43_FWCUTTER=y
+# an iPhone sharing its connection over USB: it wants to be paired first ("Trust This Computer?")
+BR2_PACKAGE_ANATHEMA_USBMUXD=y
+BR2_TARGET_ROOTFS_CPIO=y
+# BR2_TARGET_ROOTFS_TAR is not set

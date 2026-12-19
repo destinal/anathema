@@ -5,7 +5,7 @@ use crate::kdk::{hfs::Hfs, udif::Udif, xar::Xar};
 use crate::readat::{FileAt, ReadAt};
 use crate::tahoe::OwnedSection;
 use crate::{aea, apfs, hash, http, manifest, plist, zip};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use sha2::Digest;
 use std::collections::HashMap;
 use std::io::Write;
@@ -14,8 +14,11 @@ use std::sync::Arc;
 
 pub type Src = Arc<dyn ReadAt + Send + Sync>;
 
-/// A local path or an http(s) URL as a random-access source.
+/// A local path, a download store ([`crate::blockstore`]) or an http(s) URL as a random-access source.
 pub fn open_any(s: &str) -> Result<Src> {
+    if crate::blockstore::Store::is_store(Path::new(s)) {
+        return Ok(crate::blockstore::Store::shared(Path::new(s))?);
+    }
     if s.starts_with("http://") || s.starts_with("https://") {
         Ok(Arc::new(http::Remote::open(http::client()?, s)?))
     } else {
@@ -26,14 +29,18 @@ pub fn open_any(s: &str) -> Result<Src> {
 /// SharedSupport.dmg from a dmg, an `InstallAssistant.pkg` (xar) or an `Install macOS*.app`, local or remote.
 pub fn shared_support(s: &str) -> Result<Src> {
     let p = Path::new(s);
-    if p.is_dir() {
+    if p.is_dir() && !crate::blockstore::Store::is_store(p) {
         return open_any(&p.join("Contents/SharedSupport/SharedSupport.dmg").to_string_lossy());
     }
-    let src = open_any(s)?;
+    Ok(shared_support_at(open_any(s)?)?.0)
+}
+
+/// SharedSupport.dmg inside `src` (an InstallAssistant.pkg, or the dmg itself) and where it starts in `src`.
+pub fn shared_support_at(src: Src) -> Result<(Src, u64)> {
     let mut magic = [0u8; 4];
     src.read_exact_at(0, &mut magic)?;
     if &magic != b"xar!" {
-        return Ok(src);
+        return Ok((src, 0));
     }
     let xar = Xar::open(src.clone()).context("reading the package")?;
     let name = xar.paths().find(|p| *p == "SharedSupport.dmg" || p.ends_with("/SharedSupport.dmg")).ok_or_else(|| anyhow!("no SharedSupport.dmg in the package"))?.to_string();
@@ -44,7 +51,7 @@ pub fn shared_support(s: &str) -> Result<Src> {
     if f.offset.checked_add(f.length).is_none_or(|e| e > src.len()) {
         bail!("SharedSupport.dmg runs past the end of the package");
     }
-    Ok(Arc::new(OwnedSection { inner: src, start: f.offset, size: f.length }))
+    Ok((Arc::new(OwnedSection { inner: src, start: f.offset, size: f.length }), f.offset))
 }
 
 /// The HFS+ volume inside SharedSupport.dmg.
@@ -95,6 +102,209 @@ pub fn asset_zip(hfs: &Hfs) -> Result<(String, crate::kdk::hfs::HfsFile)> {
         .ok_or_else(|| anyhow!("no asset zip in {DIR}"))?;
     let path = format!("{DIR}/{name}");
     Ok((path.clone(), hfs.open_file(&path)?))
+}
+
+/// The asset zip inside an installer source, with what it takes to say where its bytes are in that source.
+pub struct AssetLayout {
+    dmg_off: u64,
+    udif: Udif,
+    part: usize,
+    pub zip_name: String,
+    zip: Arc<crate::kdk::hfs::HfsFile>,
+    pub entries: Vec<zip::Entry>,
+}
+
+impl AssetLayout {
+    /// `src`: an InstallAssistant.pkg or a SharedSupport.dmg.
+    pub fn open(src: Src) -> Result<AssetLayout> {
+        let (dmg, dmg_off) = shared_support_at(src)?;
+        let udif = Udif::open(dmg).context("reading SharedSupport.dmg")?;
+        let part = udif.find_hfs()?;
+        let hfs = Hfs::open(Arc::new(udif.open_partition(part)?)).context("reading the HFS+ volume")?;
+        let (zip_name, zip) = asset_zip(&hfs)?;
+        let entries = zip::Zip::open(&zip).with_context(|| format!("reading {zip_name}"))?.entries;
+        Ok(AssetLayout { dmg_off, udif, part, zip_name, zip: Arc::new(zip), entries })
+    }
+
+    /// Where bytes `[s, e)` of the asset zip are in the source (SharedSupport.dmg stores the volume raw).
+    pub fn source_ranges(&self, s: u64, e: u64) -> Result<Vec<(u64, u64)>> {
+        let mut out = Vec::new();
+        for &(at, vol, len) in self.zip.extents() {
+            let (a, b) = (s.max(at), e.min(at + len));
+            if a >= b {
+                continue;
+            }
+            let raw = self.udif.raw_ranges(self.part, vol + (a - at), b - a).context("the asset zip is not stored raw in SharedSupport.dmg")?;
+            out.extend(raw.into_iter().map(|(x, y)| (x + self.dmg_off, y + self.dmg_off)));
+        }
+        Ok(out)
+    }
+
+    pub fn entry(&self, name: &str) -> Option<&zip::Entry> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+
+    /// Source ranges of a member: its local header and its data.
+    pub fn member_ranges(&self, e: &zip::Entry) -> Result<Vec<(u64, u64)>> {
+        let data = self.data_offset(e)?;
+        self.source_ranges(e.header, data + e.csize)
+    }
+
+    pub fn data_offset(&self, e: &zip::Entry) -> Result<u64> {
+        zip::Zip { src: &*self.zip, entries: Vec::new() }.data_offset(e)
+    }
+
+    /// A stored member's data as a file of its own.
+    pub fn member_file(&self, e: &zip::Entry) -> Result<Src> {
+        ensure!(e.method == 0, "{} is compressed in the zip (method {})", e.name, e.method);
+        Ok(Arc::new(OwnedSection { inner: self.zip.clone(), start: self.data_offset(e)?, size: e.csize }))
+    }
+
+    /// Source ranges of `[s, e)` of a member's stored data.
+    pub fn member_data_ranges(&self, e: &zip::Entry, s: u64, end: u64) -> Result<Vec<(u64, u64)>> {
+        let data = self.data_offset(e)?;
+        self.source_ranges(data + s, data + end)
+    }
+}
+
+/// Connections that fetch a download store's blocks ahead of an extraction.
+const PREFETCH_CONNECTIONS: usize = 4;
+
+/// Two wanted ranges this close together are fetched as one: a request costs more than the bytes between them
+/// (and Apple's chunk list blocks are 10 MiB anyway).
+pub const MERGE_GAP: u64 = 10 << 20;
+
+/// Joins neighbours closer than [`MERGE_GAP`], keeping the order (the order is the order they are read in).
+pub fn merge_ranges(v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in v {
+        match out.last_mut() {
+            Some((x, y)) if a >= *x && a <= *y + MERGE_GAP => *y = (*y).max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// The system volume's members of the asset zip, in the order they are extracted.
+const SYSTEM_SMALL: [&str; 3] = ["AssetData/payloadv2/payload_chunks.txt", "AssetData/payloadv2/links.txt", "AssetData/Restore/BootabilityBundle/Restore/BuildManifest.plist"];
+
+/// The byte ranges of an installer source that extracting `parts` reads, in the order it reads them: the system
+/// payload members, then each cryptex patch. Everything else in the 18 GB (the arm64e cryptex, firmware, the
+/// recovery and base system images) is never read. The few blocks of the pkg, dmg and zip directories are read
+/// while this is worked out.
+pub fn installer_plan(src: Src, parts: &[String]) -> Result<Vec<(u64, u64)>> {
+    let l = AssetLayout::open(src)?;
+    let mut out = Vec::new();
+    if parts.iter().any(|p| p == "system") {
+        for n in SYSTEM_SMALL {
+            if let Some(e) = l.entry(n) {
+                out.extend(l.member_ranges(e)?);
+            }
+        }
+        const PREFIX: &str = "AssetData/payloadv2/payload.";
+        let mut payloads: Vec<(u32, &zip::Entry)> = l.entries.iter().filter_map(|e| Some((e.name.strip_prefix(PREFIX)?.parse::<u32>().ok()?, e))).collect();
+        payloads.sort_by_key(|p| p.0);
+        for (_, e) in payloads {
+            out.extend(l.member_ranges(e)?);
+        }
+    }
+    for (part, member) in INSTALLER_CRYPTEX {
+        if parts.iter().any(|p| p == part) {
+            let e = l.entry(member).ok_or_else(|| anyhow!("{member}: not in {}", l.zip_name))?;
+            match crate::chunkindex::find("ridiff", member, e.csize).filter(|_| e.method == 0) {
+                // the patch's header, metadata and controls, then only the chunks the build reads
+                Some(ix) => {
+                    let first = ix.chunks.first().map_or(e.csize, |c| c.head);
+                    let mut v = l.source_ranges(e.header, l.data_offset(e)? + first)?;
+                    for (a, b) in ix.needed() {
+                        v.extend(l.member_data_ranges(e, a, b)?);
+                    }
+                    out.extend(v);
+                }
+                None => out.extend(l.member_ranges(e)?),
+            }
+        }
+    }
+    Ok(merge_ranges(out))
+}
+
+/// Records which fork each compressed file of a cryptex uses, without decoding anything.
+struct ForkRecorder {
+    fd: crate::ridiff::ForkData,
+    hits: std::cell::RefCell<Vec<u64>>,
+}
+
+impl apfs::ExternalForks for ForkRecorder {
+    fn fork_at(&self, at: u64) -> Option<(u64, u64, &[(u64, u64)])> {
+        self.fd.fork_at(at).map(|f| (f.size, f.csize, &f.extents[..]))
+    }
+    fn overlaps(&self, at: u64, len: u64) -> bool {
+        self.fd.overlaps(at, len)
+    }
+    fn write_fork(&self, at: u64, _out: &mut dyn Write) -> Result<u64> {
+        self.hits.borrow_mut().push(at);
+        Ok(self.fd.fork_at(at).map(|f| f.size).unwrap_or(0))
+    }
+}
+
+/// The chunk index of a cryptex patch in an installer (`src`: InstallAssistant.pkg or SharedSupport.dmg): every
+/// literal chunk with its SHA-256, and which the build needs (the APFS metadata and plain files, and the forks of
+/// every file not under `skip`). `work` holds the patch's skeleton image while the file tree is read.
+pub fn make_patch_index(src: &str, member: &str, build: &str, skip: &[String], work: &Path) -> Result<crate::chunkindex::Index> {
+    let l = AssetLayout::open(open_any(src)?)?;
+    let e = l.entry(member).ok_or_else(|| anyhow!("{member}: not in {}", l.zip_name))?.clone();
+    let patch = l.member_file(&e)?;
+    eprintln!("{member}: hashing every chunk");
+    let known = crate::ridiff::walk_chunks(&*patch)?;
+    let layout = crate::ridiff::read_layout(&*patch)?;
+    std::fs::create_dir_all(work)?;
+    let skel = work.join("index.skeleton");
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&skel)?;
+    crate::ridiff::apply_skeleton_with(&*patch, Some(&known), &mut f, &mut |_, _| {}, 0)?;
+    drop(f);
+    let fd = crate::ridiff::ForkData::open_with(Box::new(OwnedSection { inner: patch.clone(), start: 0, size: patch.len() }), Some(&known), 2)?;
+    let lit: HashMap<u64, (u64, u64)> = fd.forks().iter().map(|f| (f.extents[0].0, (f.literal, f.size))).collect();
+    let rec = std::rc::Rc::new(ForkRecorder { fd, hits: Default::default() });
+    let mut c = apfs::Container::open(Box::new(FileAt::open(&skel)?))?;
+    c.set_external_forks(Box::new(rec.clone()));
+    let vols = c.volumes()?;
+    let idx = vols.iter().find(|v| v.role == 1).or(vols.first()).context("container has no volumes")?.index;
+    let live = c.open_volume(idx)?;
+    let vol = live.latest_snapshot()?.unwrap_or(live);
+    // literal ranges the build reads: the plain region (metadata, uncompressed files) and kept files' forks
+    let mut want = vec![(layout.fork_bytes(), layout.literal_len())];
+    let mut stack = vec![(2u64, String::new())];
+    while let Some((id, dir)) = stack.pop() {
+        for d in vol.list_dir(id)? {
+            let p = if dir.is_empty() { d.name.clone() } else { format!("{dir}/{}", d.name) };
+            let i = vol.inode(d.id)?;
+            if i.is_dir() {
+                stack.push((d.id, p));
+            } else if i.is_file() && i.compressed() && !skip.iter().any(|s| p.starts_with(s.as_str())) {
+                rec.hits.borrow_mut().clear();
+                vol.write_file(&i, &mut std::io::sink(), &mut |_| {})?;
+                for at in rec.hits.borrow().iter() {
+                    let (a, n) = lit[at];
+                    want.push((a, a + n));
+                }
+            }
+        }
+    }
+    drop(vol);
+    drop(c);
+    let _ = std::fs::remove_file(&skel);
+    want.sort_unstable();
+    let mut chunks = Vec::with_capacity(known.len());
+    let mut at = 0u64;
+    for k in &known {
+        let (a, b) = (at, at + k.len);
+        let i = want.partition_point(|w| w.1 <= a);
+        let need = want[i..].iter().take_while(|w| w.0 < b).any(|w| w.1 > a);
+        chunks.push(crate::chunkindex::Chunk { head: k.head, stored: k.stored, len: k.len, need, sha256: k.sha256, resync: None, ranges: Vec::new() });
+        at = b;
+    }
+    Ok(crate::chunkindex::Index { kind: "ridiff".into(), build: build.into(), member: member.into(), size: e.csize, skip: skip.to_vec(), meta: Vec::new(), payload: None, chunks })
 }
 
 /// Hex of the first `len` bytes of each named member of the asset zip (stored members only).
@@ -335,6 +545,13 @@ fn set_mode(p: &Path, mode: u16) {
 
 /// Writes the whole volume under `out` (as `store` says) and one meta row per entry to `meta`.
 pub fn write_tree(v: &apfs::Volume, out: &Path, meta: &mut dyn Write, keep_going: bool, store: Store) -> Result<TreeReport> {
+    write_tree_skipping(v, out, meta, keep_going, store, &[])
+}
+
+/// [`write_tree`] without the entries under `skip` (root-relative prefixes, matched as plain string prefixes): they
+/// are neither written nor listed, and a skipped file's contents are never read (for a cryptex, its chunks of the
+/// patch are never decoded).
+pub fn write_tree_skipping(v: &apfs::Volume, out: &Path, meta: &mut dyn Write, keep_going: bool, store: Store, skip: &[String]) -> Result<TreeReport> {
     std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
     meta.write_all(META_HEADER.as_bytes())?;
     let mut sink = Sink::new(store, out);
@@ -347,6 +564,9 @@ pub fn write_tree(v: &apfs::Volume, out: &Path, meta: &mut dyn Write, keep_going
     while let Some((dir, id)) = stack.pop() {
         for d in v.list_dir(id)? {
             let rel = format!("{dir}/{}", d.name);
+            if skip.iter().any(|p| rel.trim_start_matches('/').starts_with(p.as_str())) {
+                continue;
+            }
             let dest = out.join(rel.trim_start_matches('/'));
             let i = v.inode(d.id).with_context(|| format!("inode of {rel}"))?;
             let mt = Some(i.mtime);
@@ -720,6 +940,8 @@ pub struct ExtractOpts {
     pub plan: bool,
     /// Installer sources: only paths under these prefixes (relative to the volume root) are written.
     pub filter: Vec<String>,
+    /// (part, prefix): entries of a cryptex part under the prefix are left out (not written, not in its TSV).
+    pub skip: Vec<(String, String)>,
     /// Named tree or content blobs (see [`Store`]).
     pub store: Store,
     /// Installer sources: rebuild each cryptex as a complete APFS image (`<work>/<part>.img`,
@@ -858,7 +1080,11 @@ struct PartResult {
     rep: TreeReport,
 }
 
-fn tree_part(c: &apfs::Container, part: &str, out: &Path, keep_going: bool, store: Store) -> Result<(String, Option<String>, TreeReport)> {
+fn tree_part(c: &apfs::Container, part: &str, out: &Path, keep_going: bool, store: Store, skip: &[(String, String)]) -> Result<(String, Option<String>, TreeReport)> {
+    let skip: Vec<String> = skip.iter().filter(|(p, _)| p == part).map(|(_, x)| x.trim_start_matches('/').to_string()).collect();
+    if !skip.is_empty() {
+        eprintln!("{part}: leaving out {skip:?}");
+    }
     let vols = c.volumes()?;
     let index = vols.iter().find(|v| v.role == 1).or(vols.first()).context("container has no volumes")?.index;
     let live = c.open_volume(index)?;
@@ -871,7 +1097,7 @@ fn tree_part(c: &apfs::Container, part: &str, out: &Path, keep_going: bool, stor
     eprintln!("{part}: volume {name:?} snapshot {snapshot:?}");
     let t = std::time::Instant::now();
     let mut meta = std::io::BufWriter::new(std::fs::File::create(out.join(format!("{part}.tsv")))?);
-    let rep = write_tree(&vol, &out.join(part), &mut meta, keep_going, store)?;
+    let rep = write_tree_skipping(&vol, &out.join(part), &mut meta, keep_going, store, &skip)?;
     meta.flush()?;
     eprintln!("{part}: done in {:.0}s", t.elapsed().as_secs_f64());
     Ok((name, snapshot, rep))
@@ -1012,7 +1238,7 @@ fn full_image(patch: &OwnedSection, img: &Path, part: &str, member: &str, csize:
 /// `<work>/<part>.skeleton`: the cryptex image without its compressed forks, only usable together
 /// with the patch's [`crate::ridiff::ForkData`]. Its marker holds the patch digest, so a skeleton
 /// of another patch is never reused.
-fn skeleton_image(patch: &OwnedSection, fd: &crate::ridiff::ForkData, work: &Path, part: &str, member: &str, csize: u64) -> Result<PathBuf> {
+fn skeleton_image(patch: &OwnedSection, fd: &crate::ridiff::ForkData, known: Option<&[crate::ridiff::KnownChunk]>, work: &Path, part: &str, member: &str, csize: u64) -> Result<PathBuf> {
     let skel = work.join(format!("{part}.skeleton"));
     let marker = done_marker(&skel);
     let id = hash::hex(&fd.digest);
@@ -1023,7 +1249,7 @@ fn skeleton_image(patch: &OwnedSection, fd: &crate::ridiff::ForkData, work: &Pat
     let _ = std::fs::remove_file(&marker);
     eprintln!("{part}: applying {member} ({:.2} GB) without its compressed forks (their files come straight from the patch)", csize as f64 / 1e9);
     let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&skel).with_context(|| format!("creating {}", skel.display()))?;
-    crate::ridiff::apply_skeleton(patch, &mut f, &mut ridiff_progress(part), 0).with_context(|| format!("applying {member}"))?;
+    crate::ridiff::apply_skeleton_with(patch, known, &mut f, &mut ridiff_progress(part), 0).with_context(|| format!("applying {member}"))?;
     eprintln!();
     std::fs::write(&marker, &id)?;
     Ok(skel)
@@ -1078,20 +1304,22 @@ fn installer(src: &str, out: &Path, work: &Path, opts: &ExtractOpts, parts: &[St
         let img = work.join(format!("{part}.img"));
         let t = std::time::Instant::now();
         let mut forks: Option<std::rc::Rc<crate::ridiff::ForkData>> = None;
+        // a pinned chunk index: no walk over the chunk headers, and every chunk checked against it
+        let known = crate::chunkindex::find("ridiff", member, e.csize).filter(|_| e.method == 0).map(|ix| ix.known());
         // A complete image from an earlier run is as good as the skeleton and the patch.
         let c = if opts.full_images || done_marker(&img).exists() && img.exists() {
             full_image(&patch, &img, part, member, patch.size)?;
             open_container(file_source(&img)?)?
         } else {
-            let fd = std::rc::Rc::new(crate::ridiff::ForkData::open(Box::new(OwnedSection { inner: patch.inner.clone(), start: patch.start, size: patch.size }), 0).with_context(|| format!("reading {member}"))?);
-            let skel = skeleton_image(&patch, &fd, work, part, member, patch.size)?;
+            let fd = std::rc::Rc::new(crate::ridiff::ForkData::open_with(Box::new(OwnedSection { inner: patch.inner.clone(), start: patch.start, size: patch.size }), known.as_deref(), 0).with_context(|| format!("reading {member}"))?);
+            let skel = skeleton_image(&patch, &fd, known.as_deref(), work, part, member, patch.size)?;
             let mut c = open_container(file_source(&skel)?)?;
             c.set_external_forks(Box::new(fd.clone()));
             forks = Some(fd);
             c
         };
         eprintln!("{part}: image ready in {:.0}s", t.elapsed().as_secs_f64());
-        let (volume, snapshot, rep) = tree_part(&c, part, out, opts.keep_going, opts.store)?;
+        let (volume, snapshot, rep) = tree_part(&c, part, out, opts.keep_going, opts.store, &opts.skip)?;
         if let Some(fd) = &forks {
             eprintln!(
                 "{part}: {:.2} GB of file contents from the patch ({} literal chunks, {:.2} GB decoded)",
@@ -1113,6 +1341,32 @@ pub fn extract(src: &str, out: &Path, opts: &ExtractOpts) -> Result<()> {
         }
         Ok(if opts.parts.is_empty() { PARTS.iter().map(|(p, _)| p.to_string()).collect() } else { opts.parts.clone() })
     };
+    if crate::blockstore::Store::is_store(Path::new(src)) {
+        // a download store: what the parts need is fetched on several connections ahead of the extraction, in the
+        // order it reads it (system payload members first), so downloading and decoding overlap
+        let parts = installer_parts()?;
+        let store = crate::blockstore::Store::shared(Path::new(src))?;
+        let plan = installer_plan(store.clone(), &parts)?;
+        let missing = store.missing_bytes(&store.blocks_for(&plan));
+        let ahead = (missing > 0).then(|| {
+            eprintln!("fetching {:.2} GB of the package while extracting", missing as f64 / 1e9);
+            let s = store.clone();
+            std::thread::spawn(move || s.ensure(&plan, PREFETCH_CONNECTIONS, &mut |_, _| {}))
+        });
+        let r = installer(src, out, &work, opts, &parts);
+        if let Some(h) = ahead {
+            store.stop();
+            if let Ok(Err(e)) = h.join() {
+                if r.is_ok() && e.to_string() != "stopped" {
+                    eprintln!("note: fetching ahead stopped ({e:#}); the extraction fetched what it read itself");
+                }
+            }
+        }
+        let st = store.stats();
+        eprintln!("download store: {:.2} GB in {} requests this run, {} blocks read from disk", st.bytes as f64 / 1e9, st.requests, st.blocks_on_disk);
+        let (results, build, version) = r?;
+        return finish(src, out, results, build, version);
+    }
     if Path::new(src).is_dir() {
         let (results, build, version) = installer(src, out, &work, opts, &installer_parts()?)?;
         return finish(src, out, results, build, version);
@@ -1157,7 +1411,7 @@ pub fn extract(src: &str, out: &Path, opts: &ExtractOpts) -> Result<()> {
         };
         std::fs::create_dir_all(out)?;
         let c = open_container(img)?;
-        let (volume, snapshot, rep) = tree_part(&c, &part, out, opts.keep_going, opts.store)?;
+        let (volume, snapshot, rep) = tree_part(&c, &part, out, opts.keep_going, opts.store, &opts.skip)?;
         results.push(PartResult { part, comp: None, member: None, volume, snapshot, rep });
     } else {
         let z = zip::Zip::open(&*s).context("not an IPSW, an AEA archive or an APFS image")?;
@@ -1194,7 +1448,7 @@ pub fn extract(src: &str, out: &Path, opts: &ExtractOpts) -> Result<()> {
                 file_source(&file)?
             };
             let c = open_container(img)?;
-            let (volume, snapshot, rep) = tree_part(&c, &p.part, out, opts.keep_going, opts.store)?;
+            let (volume, snapshot, rep) = tree_part(&c, &p.part, out, opts.keep_going, opts.store, &opts.skip)?;
             results.push(PartResult { part: p.part.clone(), comp: Some(p.comp), member: Some(p.member.clone()), volume, snapshot, rep });
         }
     }
@@ -1518,4 +1772,60 @@ mod tests {
         assert!(parse_links("+b\n").is_err());
         assert!(parse_links("zz\n").is_err());
     }
+
+    /// The Rosetta cryptex's AOT caches are left out of the extracted part: no file, no TSV row, the rest intact.
+    #[test]
+    fn apfs_part_skips_prefixes() {
+        use crate::apfs_tree_write as w;
+        let dir = tmp("skip");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut t = w::Tree::default();
+        t.inodes.push(w::Ino::new(w::Kind::Dir));
+        let add = |t: &mut w::Tree, parent: usize, name: &str, data: Option<&[u8]>| {
+            let mut n = w::Ino::new(if data.is_some() { w::Kind::File } else { w::Kind::Dir });
+            if let Some(d) = data {
+                n.size = d.len() as u64;
+                n.data = w::Data::Bytes(d.to_vec());
+            }
+            t.inodes.push(n);
+            let k = t.inodes.len() - 1;
+            t.ents.push(w::Ent { parent, name: name.into(), ino: k });
+            k
+        };
+        let sys = add(&mut t, 0, "System", None);
+        let lib = add(&mut t, sys, "Library", None);
+        let dyld = add(&mut t, lib, "dyld", None);
+        add(&mut t, dyld, "aot_shared_cache.0", Some(b"translated"));
+        add(&mut t, dyld, "aot_shared_cache.1", Some(b"more"));
+        add(&mut t, dyld, "dyld_shared_cache_x86_64", Some(b"cache"));
+        let img = dir.join("c.img");
+        let o = w::Opts { size: None, vol_uuid: [1; 16], nx_uuid: [2; 16], volname: "t".into(), case_sensitive: false, role: 0, preboot: None, gpt: false, time: Some(0) };
+        w::write(&t, &img, &o).unwrap();
+        let c = apfs::Container::open(Box::new(FileAt::open(&img).unwrap())).unwrap();
+        let v = c.open_volume(0).unwrap();
+        let mut meta = Vec::new();
+        let skip = ["System/Library/dyld/aot_shared_cache".to_string()];
+        let rep = write_tree_skipping(&v, &dir.join("out"), &mut meta, false, Store::Tree, &skip).unwrap();
+        assert_eq!(rep.files, 1);
+        let r = rows(&meta);
+        assert!(r.iter().any(|x| x[0] == "/System/Library/dyld/dyld_shared_cache_x86_64"));
+        assert!(!r.iter().any(|x| x[0].contains("aot_shared_cache")));
+        assert!(!dir.join("out/System/Library/dyld/aot_shared_cache.0").exists());
+        assert_eq!(std::fs::read(dir.join("out/System/Library/dyld/dyld_shared_cache_x86_64")).unwrap(), b"cache");
+        // without a skip list nothing changes
+        let mut meta = Vec::new();
+        let rep = write_tree(&v, &dir.join("all"), &mut meta, false, Store::Tree).unwrap();
+        assert_eq!(rep.files, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn plan_ranges_merge_in_reading_order() {
+        let g = MERGE_GAP;
+        // neighbours closer than the gap become one request; a far one and one that goes back stay apart
+        assert_eq!(merge_ranges(vec![(0, 10), (10 + g - 1, 2 * g), (5 * g, 6 * g), (g, g + 5)]), [(0, 2 * g), (5 * g, 6 * g), (g, g + 5)]);
+        assert_eq!(merge_ranges(vec![]), []);
+    }
+
 }

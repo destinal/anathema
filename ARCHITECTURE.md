@@ -53,7 +53,8 @@ For recompiler work, see [m27aot known issues](tools/m27/aot/KNOWN-ISSUES.md). F
 | [`anathema-bootlog`](crates/anathema-bootlog/) | Saves userspace snapshots on diagnostic media and [exports EFI and userspace logs](docs/boot-report.md#export-a-whole-stick-without-mounting-the-efi-partition) from a disk or image. |
 | `anathema-kc` | Rust port of `tools/kcbuild.py`: links Intel kexts from KDK `Extensions` directories into `xkc.bin`. |
 | `anathema-media` | Apple media tooling: update feed, ranged download, zip, plist, IM4P, AEA decryption, APFS reader, dyld shared cache reader, and KDK unpacking (`kdk/`). |
-| `anathema-setup` | Windows setup interfaces and the `anathema-esp` CLI for EFI and GPT images. A desktop root must be supplied separately. |
+| [`anathema-flash`](crates/anathema-flash/) | The USB flasher behind every host app and the terminal app: signed release sums (ed25519), resumable image download, the drive safety gate, write and read back. Contract: [apps/shared/FLASHER.md](apps/shared/FLASHER.md). |
+| `anathema-setup` | The FAT32, GPT and kernel file writers used by `anathema-core`, and the `anathema-esp` CLI for EFI and GPT images. A desktop root must be supplied separately. |
 | `anathema-test` | Cross-platform test runner for KDK and ESP setup, QEMU boots, snapshots and reports. |
 | [`anathema-translate`](crates/anathema-translate/) | Detects arm64 apps and manages optional translation, installation and undo. |
 | [`anathema-update`](crates/anathema-update/) | System update and fallback logic for Anathema. |

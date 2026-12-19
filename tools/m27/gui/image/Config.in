@@ -1,0 +1,6 @@
+source "$BR2_EXTERNAL_ANATHEMA_PATH/package/anathema-b43-fwcutter/Config.in"
+source "$BR2_EXTERNAL_ANATHEMA_PATH/package/anathema-libimobiledevice-glue/Config.in"
+source "$BR2_EXTERNAL_ANATHEMA_PATH/package/anathema-libusbmuxd/Config.in"
+source "$BR2_EXTERNAL_ANATHEMA_PATH/package/anathema-libtatsu/Config.in"
+source "$BR2_EXTERNAL_ANATHEMA_PATH/package/anathema-libimobiledevice/Config.in"
+source "$BR2_EXTERNAL_ANATHEMA_PATH/package/anathema-usbmuxd/Config.in"

@@ -1,0 +1,14 @@
+config BR2_PACKAGE_ANATHEMA_LIBIMOBILEDEVICE
+	bool "libimobiledevice"
+	select BR2_PACKAGE_LIBPLIST
+	select BR2_PACKAGE_OPENSSL
+	select BR2_PACKAGE_ANATHEMA_LIBIMOBILEDEVICE_GLUE
+	select BR2_PACKAGE_ANATHEMA_LIBUSBMUXD
+	select BR2_PACKAGE_ANATHEMA_LIBTATSU
+	help
+	  Talks to an iPhone: usbmuxd uses it to pair (the phone's
+	  "Trust This Computer?"), which an iPhone asks for before it
+	  shares its connection over USB. Buildroot has no package for
+	  it.
+
+	  https://libimobiledevice.org

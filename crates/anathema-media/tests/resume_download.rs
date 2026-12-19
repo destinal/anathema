@@ -53,7 +53,8 @@ impl Cache {
                     assert!(request.contains("range: bytes=0-0\r\n"));
                 } else {
                     assert!(request.contains(&format!("range: bytes={offset}-\r\n")));
-                    assert!(request.contains("if-range: \"v1\""));
+                    // If-Match, not If-Range: a CDN that ignores If-Range would send changed bytes as a 206
+                    assert!(request.contains("if-match: \"v1\""));
                 }
                 let (status, body) = reply.split_once("\r\n").unwrap();
                 let tag = if body.contains("ETag:") { "" } else { "ETag: \"v1\"\r\n" };
