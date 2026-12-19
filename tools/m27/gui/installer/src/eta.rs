@@ -44,15 +44,22 @@ pub const STAGES: &[Spec] = &[
 
 /// Which installer stage a step of the core belongs to.
 pub fn stage_of_step(step: &str) -> Option<&'static str> {
-    Some(match step {
+    // a part of a step ("extract/system", "aot/early", "apfs/volume") belongs to its step
+    Some(match step.split('/').next().unwrap_or(step) {
         "catalog" | "license" | "download" | "checksum" => "download",
         "extract" => "unpack",
-        "aot" => "translate",
+        "aot" | "aot-early" => "translate",
         "root" => "assemble",
-        "apfs" => "volume",
+        "apfs" | "compress" | "volume" => "volume",
         "kernel" | "esp" => "boot",
         _ => return None,
     })
+}
+
+/// Whether the end of this step of the core is the end of its stage: a stage made of several steps (catalog,
+/// license and download are one to the user) is over with its last one.
+pub fn closes_stage(step: &str) -> bool {
+    !matches!(step, "catalog" | "license" | "kernel")
 }
 
 const REFERENCE_THREADS: f64 = 8.0;
@@ -178,6 +185,16 @@ mod tests {
 
     fn stages() -> Vec<Stage> {
         STAGES.iter().map(|s| Stage { id: s.id, title: s.title, state: StageState::Pending, done: 0, total: 0, unit: String::new(), rate: None, secs: 0.0, left: 0.0, note: String::new() }).collect()
+    }
+
+    #[test]
+    fn parts_of_a_step_belong_to_its_stage() {
+        for (step, stage) in [("download", "download"), ("extract/system", "unpack"), ("extract/rosetta", "unpack"), ("aot/early", "translate"), ("aot/code", "translate"), ("apfs/volume", "volume"), ("apfs/compress", "volume"), ("esp", "boot")] {
+            assert_eq!(stage_of_step(step), Some(stage), "{step}");
+        }
+        assert_eq!(stage_of_step("something-new"), None);
+        assert!(closes_stage("download") && closes_stage("esp") && closes_stage("aot"));
+        assert!(!closes_stage("catalog") && !closes_stage("kernel"));
     }
 
     #[test]

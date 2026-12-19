@@ -662,16 +662,43 @@ impl Run<'_> {
     fn core(&self, args: Vec<String>, stdin: Option<&str>, first: &'static str) -> Result<(), ()> {
         let cmd = self.sh.platform.core();
         self.sh.log("info", format!("core: {} {}", cmd.program.file_name().unwrap_or_default().to_string_lossy(), args.join(" ")));
+        // The stages that are running. An older core says only when a step begins, so a step ends the one before
+        // it. A newer core says when each ends (`step_end`) and runs steps side by side: from its first such event
+        // on, a stage ends only when the core says so, and several can be active at once.
+        let mut open: Vec<&'static str> = vec![first];
         let mut current: &'static str = first;
+        let mut explicit = false;
         self.begin(current);
         let r = core::run(&cmd, &args, stdin, &self.sh.core, &|l| self.sh.raw_event(l), &mut |e| match e {
             CoreEvent::Step { id, title } => {
                 self.sh.core_log("info", format!("== {title}"));
                 if let Some(stage) = eta::stage_of_step(&id) {
-                    if stage != current {
-                        self.end(current);
-                        current = stage;
-                        self.begin(current);
+                    if !open.contains(&stage) {
+                        if !explicit {
+                            for st in open.drain(..) {
+                                self.end(st);
+                            }
+                        }
+                        open.push(stage);
+                        self.begin(stage);
+                    }
+                    current = stage;
+                }
+            }
+            CoreEvent::StepEnd { id, skipped, .. } => {
+                explicit = true;
+                if let Some(stage) = eta::stage_of_step(&id).filter(|_| eta::closes_stage(&id)) {
+                    if skipped {
+                        self.sh.core_log("info", format!("{id}: kept from an earlier run"));
+                    }
+                    if !open.contains(&stage) {
+                        // a step that was skipped may never have been announced
+                        self.begin(stage);
+                    }
+                    open.retain(|s| *s != stage);
+                    self.end(stage);
+                    if current == stage {
+                        current = open.last().copied().unwrap_or(stage);
                     }
                 }
             }
@@ -703,7 +730,9 @@ impl Run<'_> {
         });
         match r {
             Ok(0) => {
-                self.end(current);
+                for st in open {
+                    self.end(st);
+                }
                 Ok(())
             }
             Ok(code) => {

@@ -410,3 +410,28 @@ fn the_debug_note_is_there_only_when_the_parameter_opened_the_port() {
     wifi.step(vec![]);
     assert!(!bar(&wifi).contains("Ethernet"), "{}", bar(&wifi));
 }
+
+/// A newer core ends its steps itself and runs some side by side: two stages are active at once for a while, each
+/// ends when the core says so, and the installation finishes with every stage done.
+#[test]
+fn steps_that_run_side_by_side_are_followed() {
+    let mut st = stage("speed=200,sidebyside");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    let mut both = false;
+    let mut frames = 0u32;
+    while st.app.backend.state(|s| s.install.phase) == Phase::Running {
+        st.step_dt(vec![], 0.05);
+        let active: Vec<&str> = st.app.backend.state(|s| s.install.stages.iter().filter(|x| x.state == StageState::Active).map(|x| x.id).collect());
+        both |= active.contains(&"translate") && active.contains(&"assemble");
+        // a stage behind the running ones is never left open
+        assert!(!(active.contains(&"download") && active.contains(&"translate")), "{active:?}");
+        frames += 1;
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        assert!(frames < 200_000, "the installation never ended");
+    }
+    let i = st.app.backend.state(|s| s.install.clone());
+    assert_eq!(i.phase, Phase::Done, "{:?}", i.failure);
+    assert!(i.stages.iter().all(|s| s.state == StageState::Done));
+    assert!(both, "translating and putting together were never seen running at the same time");
+}

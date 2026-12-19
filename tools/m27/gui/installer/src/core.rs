@@ -19,6 +19,8 @@ pub struct CoreCmd {
 #[derive(Clone, Debug)]
 pub enum CoreEvent {
     Step { id: String, title: String },
+    /// a step is over (newer cores say so; `skipped`: it was already done by an earlier run)
+    StepEnd { id: String, secs: f64, skipped: bool },
     /// `step` names the stage the numbers belong to when the core says so (overlapped stages); otherwise they
     /// belong to the last step that started.
     Progress { step: Option<String>, done: u64, total: u64, unit: String },
@@ -41,6 +43,7 @@ pub fn parse(line: &str) -> CoreEvent {
     let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
     match v.get("event").and_then(Value::as_str) {
         Some("step") => CoreEvent::Step { id: s("id"), title: s("title") },
+        Some("step_end") => CoreEvent::StepEnd { id: s("id"), secs: v.get("secs").and_then(Value::as_f64).unwrap_or(0.0), skipped: v.get("skipped").and_then(Value::as_bool).unwrap_or(false) },
         Some("progress") => CoreEvent::Progress { step: v.get("step").and_then(Value::as_str).map(str::to_string), done: n("done"), total: n("total"), unit: s("unit") },
         Some("log") => CoreEvent::Log { level: s("level"), text: s("text") },
         Some("warn") => CoreEvent::Log { level: "warn".into(), text: s("text") },
@@ -125,6 +128,8 @@ mod tests {
         assert!(matches!(parse(r#"{"event":"step","id":"aot","title":"Recompiling"}"#), CoreEvent::Step { id, .. } if id == "aot"));
         assert!(matches!(parse(r#"{"done":5,"event":"progress","total":7,"unit":"binaries"}"#), CoreEvent::Progress { done: 5, total: 7, step: None, .. }));
         assert!(matches!(parse(r#"{"event":"progress","step":"download","done":1,"total":2,"unit":"bytes"}"#), CoreEvent::Progress { step: Some(s), .. } if s == "download"));
+        assert!(matches!(parse(r#"{"event":"step_end","id":"aot","secs":312.5,"skipped":false,"t":1797650000}"#), CoreEvent::StepEnd { id, secs, skipped: false } if id == "aot" && secs == 312.5));
+        assert!(matches!(parse(r#"{"event":"progress","step":"aot/code","done":1,"total":2,"unit":"bytes","rate":3.5,"eta_s":0.3,"total_exact":false}"#), CoreEvent::Progress { step: Some(s), .. } if s == "aot/code"));
         assert!(matches!(parse("== inst.sh: stock dyld caches"), CoreEvent::Text(_)));
         assert!(matches!(parse(r#"{"event":"built","out":"/x"}"#), CoreEvent::Other(_)));
     }

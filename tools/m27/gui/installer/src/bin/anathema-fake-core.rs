@@ -39,6 +39,12 @@ fn fail(code: &str, text: &str, hint: &str) -> ! {
 
 fn replay(rec: &str, speed: f64, fail_at: Option<&str>) {
     let start = Instant::now();
+    // FAKE_CORE_SIDE_BY_SIDE: the events of a newer core. Every step ends with a `step_end`, and the translation is
+    // still running when the next step begins (it ends forty events into it), as steps that run side by side do.
+    let side_by_side = std::env::var_os("FAKE_CORE_SIDE_BY_SIDE").is_some();
+    let mut running: Option<String> = None;
+    let mut late: Option<(String, u32)> = None;
+    let step_end = |id: &str| emit(&serde_json::json!({"event": "step_end", "id": id, "secs": 1.0, "skipped": false}).to_string());
     for row in rec.lines() {
         let Some((t, line)) = row.split_once('\t') else { continue };
         let due = Duration::from_secs_f64(t.parse::<f64>().unwrap_or(0.0) / speed);
@@ -61,7 +67,34 @@ fn replay(rec: &str, speed: f64, fail_at: Option<&str>) {
             emit(&serde_json::json!({"event": "license", "sha256": license_sha256(), "text": LICENSE}).to_string());
             continue;
         }
+        if side_by_side {
+            if let Some((id, left)) = late.as_mut() {
+                *left -= 1;
+                if *left == 0 {
+                    step_end(id);
+                    late = None;
+                }
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                if v["event"] == "step" {
+                    match running.take() {
+                        Some(prev) if prev == "aot" => late = Some((prev, 40)),
+                        Some(prev) => step_end(&prev),
+                        None => {}
+                    }
+                    running = v["id"].as_str().map(str::to_string);
+                }
+            }
+        }
         emit(line);
+    }
+    if side_by_side {
+        if let Some((id, _)) = late {
+            step_end(&id);
+        }
+        if let Some(id) = running {
+            step_end(&id);
+        }
     }
 }
 

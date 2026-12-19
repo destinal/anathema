@@ -37,11 +37,13 @@ pub struct Scenario {
     pub weak_pc: bool,
     /// the fake core writes the account password into its log (to prove the scrubbing)
     pub leak: bool,
+    /// the fake core sends a newer core's events: steps that end explicitly and overlap
+    pub side_by_side: bool,
 }
 
 impl Default for Scenario {
     fn default() -> Self {
-        Scenario { net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, battery: false, weak_pc: false, leak: false }
+        Scenario { net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, battery: false, weak_pc: false, leak: false, side_by_side: false }
     }
 }
 
@@ -71,6 +73,7 @@ impl Scenario {
                 "battery" => sc.battery = true,
                 "weak" => sc.weak_pc = true,
                 "leak" => sc.leak = true,
+                "sidebyside" => sc.side_by_side = true,
                 _ => return Err(format!("unknown scenario key {k}")),
             }
         }
@@ -322,6 +325,9 @@ impl Platform for Sim {
         }
         if self.sc.weak_pc {
             env.push(("FAKE_CORE_PC".into(), "weak".into()));
+        }
+        if self.sc.side_by_side {
+            env.push(("FAKE_CORE_SIDE_BY_SIDE".into(), "1".into()));
         }
         if self.sc.leak {
             env.push(("FAKE_CORE_LEAK".into(), "1".into()));
