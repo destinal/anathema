@@ -1028,7 +1028,7 @@ pub fn estimate_blocks(tree: &Tree) -> u64 {
 pub fn write(tree: &Tree, out_path: &std::path::Path, o: &Opts) -> Result<Report> {
     let f = File::options().read(true).write(true).create(true).truncate(true).open(out_path).with_context(|| format!("creating {}", out_path.display()))?;
     crate::sparse::mark(&f).with_context(|| format!("marking {} sparse", out_path.display()))?;
-    Ok(write_to(tree, f, o, false)?.0)
+    Ok(write_to(tree, f, o, false, 0)?.0)
 }
 
 /// What an in-place write checked after it was done.
@@ -1050,10 +1050,15 @@ pub struct InPlace {
 /// KiB, what the volume's structure depends on) and one in 32 of the file data writes, about 3 % of the data. A full
 /// read-back would be another pass over the whole volume; what it adds over the sample is catching a disk that
 /// silently loses a scattered few writes, which the drive's own ECC is there for.
-pub fn write_in_place(tree: &Tree, target: &std::path::Path, o: &Opts) -> Result<(Report, InPlace)> {
+///
+/// `reserve` bytes at the end of the container are left alone: the container spans them (they are its free space)
+/// but nothing is written there, so the build's scratch space can live in that tail of the same partition until the
+/// volume is written, and no partition or container has to be grown afterwards. A volume that would need them is an
+/// error before anything is written past its own used part.
+pub fn write_in_place(tree: &Tree, target: &std::path::Path, o: &Opts, reserve: u64) -> Result<(Report, InPlace)> {
     ensure!(!o.gpt, "an in-place volume goes onto a partition: no GPT of its own");
     let f = File::options().read(true).write(true).open(target).with_context(|| format!("opening {}", target.display()))?;
-    let (rep, ip) = write_to(tree, f, o, true)?;
+    let (rep, ip) = write_to(tree, f, o, true, reserve)?;
     Ok((rep, ip.unwrap_or_default()))
 }
 
@@ -1094,7 +1099,7 @@ fn read_exact_at(f: &File, buf: &mut [u8], off: u64) -> Result<()> {
     Ok(())
 }
 
-fn write_to(tree: &Tree, f: File, o: &Opts, in_place: bool) -> Result<(Report, Option<InPlace>)> {
+fn write_to(tree: &Tree, f: File, o: &Opts, in_place: bool, reserve: u64) -> Result<(Report, Option<InPlace>)> {
     let out_path = std::path::Path::new("the volume");
     ensure!(!tree.inodes.is_empty() && tree.inodes[0].is_dir(), "tree has no root directory");
     ensure!(o.volname.len() < 256, "volume name too long");
@@ -1164,7 +1169,8 @@ fn write_to(tree: &Tree, f: File, o: &Opts, in_place: bool) -> Result<(Report, O
     let _ = out_path;
     let out = Out { f, base: part_off, track: in_place.then(Default::default) };
 
-    let mut alloc = Alloc { next: g.vol_start, limit: n };
+    ensure!(reserve / BSU < n, "the reserved tail ({reserve} bytes) is the whole container");
+    let mut alloc = Alloc { next: g.vol_start, limit: n - reserve / BSU };
     let vsb_at = alloc.take(1)?;
     let vomap_at = alloc.take(1)?;
     let snap_at = alloc.take(1)?;
@@ -1951,7 +1957,7 @@ mod tests {
         // the target: bigger than the container and full of something else (an older volume, say)
         let target = dir.join("part");
         std::fs::write(&target, vec![0xa5u8; 80 << 20]).unwrap();
-        let (r2, ip) = write_in_place(&t, &target, &o).unwrap();
+        let (r2, ip) = write_in_place(&t, &target, &o, 0).unwrap();
         assert_eq!(r.used_blocks, r2.used_blocks);
         let used = (r.used_blocks * BSU) as usize;
         let a = std::fs::read(&img).unwrap();
@@ -1959,10 +1965,20 @@ mod tests {
         assert!(a[..used] == b[..used], "the used part differs");
         assert!(b[used..].iter().all(|&x| x == 0xa5), "nothing past the used part is touched");
         assert!(ip.zeroed > 0 && ip.samples > 0 && ip.sampled_bytes > 0);
+        // a reserved tail is never written: the container spans it, the writer stays below it
+        let tail = 16u64 << 20;
+        std::fs::write(&target, vec![0xa5u8; 80 << 20]).unwrap();
+        let (r3, _) = write_in_place(&t, &target, &o, tail).unwrap();
+        assert_eq!(r3.container_blocks, r.container_blocks);
+        let b = std::fs::read(&target).unwrap();
+        assert!(b[..used] == a[..used]);
+        assert!(b[(64 << 20) - tail as usize..].iter().all(|&x| x == 0xa5), "the reserved tail is untouched");
+        // a tail that leaves too little room is refused
+        assert!(write_in_place(&t, &target, &o, 60 << 20).is_err());
         // a target too small is refused before anything is written
         let small = dir.join("small");
         std::fs::write(&small, vec![0u8; 1 << 20]).unwrap();
-        assert!(write_in_place(&t, &small, &o).is_err());
+        assert!(write_in_place(&t, &small, &o, 0).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

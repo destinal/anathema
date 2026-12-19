@@ -389,7 +389,14 @@ pub fn run(a: &Args) -> Result<()> {
     // "auto4": sized from the writer's block estimate + HEADROOM; no clock or random values
     // --target: the volume is written onto that partition (or a file standing in for one) instead of apfs.img
     let target = a.path("target");
-    let apfs_params = format!("{}{}{}", size_arg.as_deref().unwrap_or("auto4"), if compress { " compress-lzvn8" } else { "" }, target.as_ref().map(|t| format!(" onto {}", t.display())).unwrap_or_default());
+    // --target-reserve BYTES: the end of the target the build's scratch space occupies (inside the container's free
+    // space, never written)
+    let reserve: u64 = match a.opt("target-reserve") {
+        Some(r) if target.is_some() => r.parse().context("--target-reserve is a number of bytes")?,
+        Some(_) => return fail("args", "--target-reserve goes with --target", ""),
+        None => 0,
+    };
+    let apfs_params = format!("{}{}{}", size_arg.as_deref().unwrap_or("auto4"), if compress { " compress-lzvn8" } else { "" }, target.as_ref().map(|t| format!(" onto {} reserving {reserve}", t.display())).unwrap_or_default());
     steps.run("apfs", "Writing the macOS volume", &apfs_params, || {
         // a stale value must never describe a new image
         let _ = std::fs::remove_file(ctx.out.join("apfs.used"));
@@ -426,7 +433,7 @@ pub fn run(a: &Args) -> Result<()> {
             // straight onto the partition: no image in the scratch space, no copy and read-back of it afterwards
             Some(dev) => {
                 let _ = std::fs::remove_file(&apfs);
-                let (r, ip) = apfs_tree_write::write_in_place(&t, dev, &opts)?;
+                let (r, ip) = apfs_tree_write::write_in_place(&t, dev, &opts, reserve)?;
                 ev::log(format!(
                     "wrote the volume onto {}: {:.2} GB used ({:.3} GB of it zeros where an image has holes); read back and checked {} pieces, {:.2} GB",
                     dev.display(),
