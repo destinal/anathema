@@ -1694,6 +1694,16 @@ mod uefi_app {
         use uefi::proto::media::fs::SimpleFileSystem;
         use uefi::Identify;
         let me = boot::image_handle();
+        // Loaded over PXE, the firmware may have connected nothing but the boot NIC (fast boot): connect every
+        // controller once so the installed disk's ESP gets its partition and FAT drivers.
+        static CONNECTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        if !CONNECTED.swap(true, core::sync::atomic::Ordering::SeqCst) {
+            if let Ok(all) = boot::locate_handle_buffer(boot::SearchType::AllHandles) {
+                for &h in all.iter() {
+                    let _ = boot::connect_controller(h, &[], None, true);
+                }
+            }
+        }
         let handles = boot::locate_handle_buffer(boot::SearchType::ByProtocol(&SimpleFileSystem::GUID)).ok()?;
         for &h in handles.iter() {
             let params = boot::OpenProtocolParams { handle: h, agent: me, controller: None };

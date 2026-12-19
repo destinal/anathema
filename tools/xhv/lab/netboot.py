@@ -103,13 +103,16 @@ def collect_esp(esp):
 def publish(lab, a):
     tftp = os.path.join(lab, "tftp")
     tmp = None
-    if a.img:
+    if a.disk_esp:
+        # an installed PC: xboot-debug finds the disk's own ESP (the FAT volume holding anathema\xkernel) and reads
+        # kernel, kext collection and boot args from it; the manifest carries only the debug files (--add)
+        files = {}
+    elif a.img:
         tmp = tempfile.mkdtemp(dir=lab)
         subprocess.run(["mcopy", "-s", "-n", "-i", a.img, "::/anathema", tmp], check=True)
-        esp = tmp
+        files = collect_esp(tmp)
     else:
-        esp = a.esp
-    files = collect_esp(esp)
+        files = collect_esp(a.esp)
     for add in a.add or []:
         name, path = add.split("=", 1)
         files[name] = path
@@ -587,6 +590,7 @@ def main():
     ap.add_argument("--server")
     ap.add_argument("--kernel")
     ap.add_argument("--stub")
+    ap.add_argument("--disk-esp", action="store_true", help="publish: boot files come from the PC's own ESP; only --add files are served")
     ap.add_argument("--efi", help="efi-arm: the EFI program to serve once as BOOTX64.EFI")
     ap.add_argument("--sha256", help="efi-arm: expected sha256 of --efi")
     ap.add_argument("--live", help="live-arm: directory with the live image's vmlinuz, initrd.img, filesystem.squashfs")
@@ -644,8 +648,8 @@ def main():
             sys.exit("trace needs --nvidia KO_DIR --firmware FW_DIR, or --modules LIST")
         trace(lab, a)
     elif a.cmd == "publish":
-        if not a.loader or not (a.esp or a.img):
-            sys.exit("publish needs --loader and --esp or --img")
+        if not a.loader or not (a.esp or a.img or a.disk_esp):
+            sys.exit("publish needs --loader and one of --esp, --img, --disk-esp")
         publish(lab, a)
     elif a.cmd in ("conf", "serve", "learn"):
         if a.cmd != "learn" and not a.mac:
