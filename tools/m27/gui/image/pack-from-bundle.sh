@@ -8,7 +8,8 @@
 # --bundle  the Linux core bundle (anathema-core, assets/, LICENSES/, BUILD-INFO.txt with a sha256 per file)
 # --br-out  Buildroot's output folder, built with REPO/tools/m27/gui/image as BR2_EXTERNAL (see build.sh for how)
 # --src     the checkout to build the installer and the EFI stub from (default: the one this script is in). It
-#           must be clean and at the commit the bundle says it was cut from.
+#           must be clean, and at the commit the bundle says it was cut from or ahead of it in tools/m27/gui only.
+#           The image's version line names the bundle's commit for the engine and the checkout's for the installer.
 # --stick-licenses  a folder of licence texts (plain files: the GPL and LGPL texts of the base system, our
 #           notices) to put on the stick under LICENSES beside the firmware licences. The initramfs, and with it
 #           the image id, is the same with or without them.
@@ -74,7 +75,10 @@ bundlever=$(printf '%s' "$info" | sed -n 's/^Anathema [^ ]* core bundle, \([^, ]
 cut_from=$(printf '%s' "$info" | sed -n 's/.*cut from main \([0-9a-f]\{40\}\).*/\1/p')
 [ -n "$release" ] && [ -n "$bundlever" ] && [ -n "$cut_from" ] || { echo "pack-from-bundle.sh: BUILD-INFO.txt's first line does not name the release, the bundle and the commit" >&2; exit 1; }
 head_commit=$(git -C "$src" rev-parse HEAD)
-[ "$head_commit" = "$cut_from" ] || { echo "pack-from-bundle.sh: the bundle was cut from $cut_from, the checkout is at $head_commit" >&2; exit 1; }
+# The checkout is the bundle's commit, or ahead of it in the installer's own folder only: then the bundle's engine files
+# still belong to this source, and the installer is the newer one (a fix to the installer after the bundle was cut).
+git -C "$src" merge-base --is-ancestor "$cut_from" "$head_commit" || { echo "pack-from-bundle.sh: the bundle was cut from $cut_from, which the checkout ($head_commit) does not contain" >&2; exit 1; }
+[ -z "$(git -C "$src" diff --name-only "$cut_from" "$head_commit" | grep -v '^tools/m27/gui/')" ] || { echo "pack-from-bundle.sh: the checkout differs from the bundle's commit $cut_from outside tools/m27/gui" >&2; exit 1; }
 [ -f "$b/assets/rt/rt.manifest" ] || { echo "pack-from-bundle.sh: the bundle's runtime has no manifest (a test runtime)" >&2; exit 1; }
 echo "Anathema $release, bundle $bundlever, cut from $cut_from: $(wc -l < "$work/build-info.sha256") files match"
 
@@ -95,7 +99,7 @@ cp -a "$b/assets" "$stage/ours/opt/anathema/assets"
 chmod 755 "$stage/ours/opt/anathema/anathema-core" "$stage/ours/opt/anathema/assets/m27aot"
 install -m 755 "$work/target-gui/$t/release/anathema-installer" "$stage/ours/usr/bin/anathema-installer"
 install -m 755 "$work/target-gui/$t/release/anathema-fake-core" "$stage/ours/usr/bin/anathema-fake-core"
-printf '{"release": "%s", "bundle": "%s", "engine_commit": "%s", "engine_contains": "%s"}\n' "$release" "$bundlever" "$commit" \
+printf '{"release": "%s", "bundle": "%s", "engine_commit": "%s", "engine_contains": "%s"}\n' "$release" "$bundlever" "$(printf '%s' "$cut_from" | cut -c1-12)" \
 	"main $(printf '%s' "$cut_from" | cut -c1-8), taken from bundle $bundlever as it is" > "$stage/ours/etc/anathema/versions.json"
 
 say "firmware (as build.sh does it)"
