@@ -210,7 +210,11 @@ pub fn run(a: &Args) -> Result<()> {
         None if ctx.cache.join(fetch::PKG_NAME).exists() || !anathema_media::blockstore::Store::is_store(&ctx.cache.join(fetch::STORE_NAME)) => ctx.cache.join(fetch::PKG_NAME).display().to_string(),
         None => ctx.cache.join(fetch::STORE_NAME).display().to_string(),
     };
-    if !source.starts_with("http") && !Path::new(&source).exists() {
+    // the store this cache had, removed after it was extracted (see release_store): enough to match the finished
+    // extract step, not to extract again
+    let consumed = a.opt("source").is_none() && !Path::new(&source).exists() && consumed_identity(&ctx.cache).is_some();
+    let source = if consumed { ctx.cache.join(fetch::STORE_NAME).display().to_string() } else { source };
+    if !source.starts_with("http") && !Path::new(&source).exists() && !consumed {
         return fail("fetch", format!("{source} is not there"), "run `anathema-core fetch --accept-license` first");
     }
     // everything the later steps need from the installer itself, checked before hours of work
@@ -258,6 +262,8 @@ pub fn run(a: &Args) -> Result<()> {
     let inputs = ctx.out.join("inputs");
     let source_id = if source.starts_with("http") {
         source.clone()
+    } else if consumed {
+        consumed_identity(&ctx.cache).unwrap_or_default()
     } else if anathema_media::blockstore::Store::is_store(Path::new(&source)) {
         // the store's identity, not its files: they grow as blocks arrive
         anathema_media::blockstore::Store::identity(Path::new(&source))?
@@ -271,7 +277,14 @@ pub fn run(a: &Args) -> Result<()> {
         m27::Store::Blobs => format!("{source_id} {parts} blobs"),
         m27::Store::Packs => format!("{source_id} {parts} packs"),
     };
-    steps.run("extract", "Extracting macOS from Apple's installer", &extract_params, || {
+    // the store is only read by this step: once it has gone through (every needed block read and checked) the
+    // 10 GB of blocks go, unless --keep-store; a failed extraction keeps them for the next try
+    let store_dir = (a.opt("source").is_none() && source == ctx.cache.join(fetch::STORE_NAME).display().to_string()).then(|| ctx.cache.join(fetch::STORE_NAME));
+    let keep_store = a.flag("keep-store") || store_dir.is_none();
+    extract_and_release(&ctx.cache, keep_store, || steps.run("extract", "Extracting macOS from Apple's installer", &extract_params, || {
+        if consumed {
+            return fail("fetch", "the download store was removed after an earlier extraction, and the inputs have to be extracted again", "run `anathema-core fetch --accept-license` again (build --keep-store keeps the store)");
+        }
         // m27-extract wants new folders; a half extracted part is started over
         for part in ["system", "cryptex-os", "cryptex-app", "cryptex-rosetta"] {
             let _ = std::fs::remove_dir_all(inputs.join(part));
@@ -292,7 +305,7 @@ pub fn run(a: &Args) -> Result<()> {
             full_images: false,
         };
         m27::extract(&source, &inputs, &opts)
-    })?;
+    }))?;
 
     let aot_dir = ctx.out.join("aot");
     let aot_from = a.opt("aot-from").map(PathBuf::from);
@@ -441,6 +454,38 @@ pub fn run(a: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Where [`release_store`] leaves the identity of the store it removed.
+fn consumed_marker(cache: &Path) -> PathBuf {
+    cache.join(format!("{}.consumed", fetch::STORE_NAME))
+}
+
+/// The identity of the store this cache had before [`release_store`] removed it.
+pub(crate) fn consumed_identity(cache: &Path) -> Option<String> {
+    std::fs::read_to_string(consumed_marker(cache)).ok().filter(|s| !s.is_empty())
+}
+
+/// Removes the download store in `cache` (its blocks are all in the inputs now), keeping its identity so the
+/// extract step's stamp still matches. Returns whether there was one.
+pub(crate) fn release_store(cache: &Path) -> Result<bool> {
+    let dir = cache.join(fetch::STORE_NAME);
+    if !anathema_media::blockstore::Store::is_store(&dir) {
+        return Ok(false);
+    }
+    let id = anathema_media::blockstore::Store::identity(&dir)?;
+    std::fs::write(consumed_marker(cache), id)?;
+    std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+    Ok(true)
+}
+
+/// Runs the extraction, then (only when it went through and `keep` is off) releases the store.
+fn extract_and_release(cache: &Path, keep: bool, extract: impl FnOnce() -> Result<()>) -> Result<()> {
+    extract()?;
+    if !keep && release_store(cache)? {
+        ev::log("removed the download store: the inputs hold everything the build needs from it (--keep-store keeps it)");
+    }
+    Ok(())
+}
+
 pub(crate) fn dir_bytes(p: &Path) -> Result<u64> {
     let mut n = 0;
     for e in std::fs::read_dir(p)? {
@@ -509,4 +554,31 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
         assert!(first == second, "two default writes differ");
     }
+
+    #[test]
+    fn the_store_goes_only_after_a_good_extraction() {
+        let cache = std::env::temp_dir().join(format!("anathema-release-{}", std::process::id()));
+        let make = || {
+            let d = cache.join(fetch::STORE_NAME);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("meta"), "url u\nlen 10\netag \"e\"\nlayout chunklist abc\n").unwrap();
+            std::fs::write(d.join("data"), [0u8; 10]).unwrap();
+        };
+        let store = cache.join(fetch::STORE_NAME);
+        make();
+        // a failed extraction keeps every block for the next try
+        assert!(extract_and_release(&cache, false, || anyhow::bail!("network gone")).is_err());
+        assert!(store.join("data").exists() && consumed_identity(&cache).is_none());
+        // --keep-store keeps it after a good one
+        extract_and_release(&cache, true, || Ok(())).unwrap();
+        assert!(store.join("data").exists());
+        // otherwise it goes, and its identity stays for the extract step's stamp
+        extract_and_release(&cache, false, || Ok(())).unwrap();
+        assert!(!store.exists());
+        assert_eq!(consumed_identity(&cache).as_deref(), Some("10 \"e\" chunklist abc"));
+        // nothing left to release: no error
+        extract_and_release(&cache, false, || Ok(())).unwrap();
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
 }
