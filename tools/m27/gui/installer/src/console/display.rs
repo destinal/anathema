@@ -93,7 +93,7 @@ impl Display {
         let f = OpenOptions::new().read(true).write(true).open(path).map_err(|e| e.to_string())?;
         let (mut var, mut fix) = ([0u32; 40], [0u8; 80]);
         // FBIOGET_VSCREENINFO, FBIOGET_FSCREENINFO
-        if unsafe { libc::ioctl(f.as_raw_fd(), 0x4600, var.as_mut_ptr()) } != 0 || unsafe { libc::ioctl(f.as_raw_fd(), 0x4602, fix.as_mut_ptr()) } != 0 {
+        if unsafe { libc::ioctl(f.as_raw_fd(), 0x4600 as libc::Ioctl, var.as_mut_ptr()) } != 0 || unsafe { libc::ioctl(f.as_raw_fd(), 0x4602 as libc::Ioctl, fix.as_mut_ptr()) } != 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
         let (w, h, bpp) = (var[0] as usize, var[1] as usize, var[6] as usize);

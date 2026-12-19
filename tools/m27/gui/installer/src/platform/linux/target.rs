@@ -143,7 +143,7 @@ fn reread(f: &File) {
     const BLKRRPART: libc::c_ulong = 0x125F;
     // the kernel may need a moment to let go of the old partitions
     for _ in 0..20 {
-        if unsafe { libc::ioctl(f.as_raw_fd(), BLKRRPART) } == 0 {
+        if unsafe { libc::ioctl(f.as_raw_fd(), BLKRRPART as libc::Ioctl) } == 0 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -212,7 +212,7 @@ fn dm(cmd: libc::c_ulong, name: &str, table: Option<(u64, &str, &str)>) -> Resul
         let next = (40 + params.len() + 1).div_ceil(8) * 8;
         rest[20..24].copy_from_slice(&(next as u32).to_le_bytes());
     }
-    let r = unsafe { libc::ioctl(ctl.as_raw_fd(), cmd, buf.as_mut_ptr()) };
+    let r = unsafe { libc::ioctl(ctl.as_raw_fd(), cmd as libc::Ioctl, buf.as_mut_ptr()) };
     // the key was in that buffer
     let dev = unsafe { &*(buf.as_ptr() as *const DmIoctl) }.dev;
     buf.iter_mut().for_each(|b| *b = 0);
@@ -254,7 +254,7 @@ fn crypt_open(part: &Path, key: &[u8]) -> Result<PathBuf, String> {
 fn blk_size(f: &File) -> Result<u64, String> {
     const BLKGETSIZE64: libc::c_ulong = 0x8008_1272;
     let mut n = 0u64;
-    if unsafe { libc::ioctl(f.as_raw_fd(), BLKGETSIZE64, &mut n) } != 0 {
+    if unsafe { libc::ioctl(f.as_raw_fd(), BLKGETSIZE64 as libc::Ioctl, &mut n) } != 0 {
         return Err(format!("reading a device's size: {}", std::io::Error::last_os_error()));
     }
     Ok(n)

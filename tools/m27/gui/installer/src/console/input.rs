@@ -60,7 +60,7 @@ fn ioctl_bits(f: &File, ev: u16, len: usize) -> Vec<u8> {
     let mut b = vec![0u8; len];
     // EVIOCGBIT(ev, len)
     let req = (2u64 << 30) | ((len as u64) << 16) | ((b'E' as u64) << 8) | (0x20 + ev as u64);
-    unsafe { libc::ioctl(f.as_raw_fd(), req as libc::c_ulong, b.as_mut_ptr()) };
+    unsafe { libc::ioctl(f.as_raw_fd(), req as libc::Ioctl, b.as_mut_ptr()) };
     b
 }
 
@@ -68,7 +68,7 @@ fn abs_range(f: &File, axis: u16) -> (i32, i32) {
     let mut a = [0i32; 6];
     // EVIOCGABS(axis): value, minimum, maximum, fuzz, flat, resolution
     let req = (2u64 << 30) | (24u64 << 16) | ((b'E' as u64) << 8) | (0x40 + axis as u64);
-    unsafe { libc::ioctl(f.as_raw_fd(), req as libc::c_ulong, a.as_mut_ptr()) };
+    unsafe { libc::ioctl(f.as_raw_fd(), req as libc::Ioctl, a.as_mut_ptr()) };
     (a[1], a[2].max(a[1] + 1))
 }
 
@@ -80,7 +80,7 @@ fn open(path: &str) -> Option<Device> {
     let mut props = [0u8; 4];
     // EVIOCGPROP
     let req = (2u64 << 30) | (4u64 << 16) | ((b'E' as u64) << 8) | 0x09;
-    unsafe { libc::ioctl(file.as_raw_fd(), req as libc::c_ulong, props.as_mut_ptr()) };
+    unsafe { libc::ioctl(file.as_raw_fd(), req as libc::Ioctl, props.as_mut_ptr()) };
     let direct = props[0] & 0b10 != 0;
     let mut kinds = vec![];
     // a keyboard has letters; a power button or a lid switch does not

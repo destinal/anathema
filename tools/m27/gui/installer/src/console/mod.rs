@@ -27,8 +27,8 @@ impl Vt {
         let f = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty0").ok();
         if let Some(f) = &f {
             unsafe {
-                libc::ioctl(f.as_raw_fd(), KDSETMODE, KD_GRAPHICS);
-                libc::ioctl(f.as_raw_fd(), KDSKBMODE, K_OFF);
+                libc::ioctl(f.as_raw_fd(), KDSETMODE as libc::Ioctl, KD_GRAPHICS);
+                libc::ioctl(f.as_raw_fd(), KDSKBMODE as libc::Ioctl, K_OFF);
             }
         }
         // the magic SysRq keys can reboot or kill: not while an installation runs
@@ -41,8 +41,8 @@ impl Drop for Vt {
     fn drop(&mut self) {
         if let Some(f) = &self.0 {
             unsafe {
-                libc::ioctl(f.as_raw_fd(), KDSKBMODE, K_UNICODE);
-                libc::ioctl(f.as_raw_fd(), KDSETMODE, KD_TEXT);
+                libc::ioctl(f.as_raw_fd(), KDSKBMODE as libc::Ioctl, K_UNICODE);
+                libc::ioctl(f.as_raw_fd(), KDSETMODE as libc::Ioctl, KD_TEXT);
             }
         }
     }
