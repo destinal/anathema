@@ -1289,8 +1289,12 @@ pub fn describe(i: &CheckItem) -> Row {
     };
     let core = upper_first(i.detail.trim_end_matches('.'));
     let detail = match (i.item.as_str(), i.status, wifi) {
-        ("network", Support::Unsupported | Support::Unknown, true) => "Wi-Fi won’t work in macOS on this PC yet. Plan on a network cable.".to_string(),
-        ("network", Support::Unsupported | Support::Unknown, false) => "macOS has no driver for this network adapter yet.".to_string(),
+        // The verdict is the core's, from its table of the adapters the build has drivers for (compat.json): what
+        // it does not list is said to be unknown, never said to be broken.
+        ("network", Support::Unsupported, true) => "Wi-Fi won’t work in macOS on this PC yet. Plan on an Ethernet cable.".to_string(),
+        ("network", Support::Unknown, true) => "We don’t know yet whether this Wi-Fi works in macOS. Plan on an Ethernet cable.".to_string(),
+        ("network", Support::Unsupported, false) => "macOS has no driver for this network adapter yet.".to_string(),
+        ("network", Support::Unknown, false) => "We don’t know yet whether this network adapter works in macOS.".to_string(),
         ("audio", Support::Unsupported, _) => "No sound in macOS on this PC for now.".to_string(),
         ("gpu", Support::Partial, _) => "Shows the desktop, but there is no graphics acceleration yet.".to_string(),
         ("secure-boot", Support::Partial, _) => "Turn Secure Boot off in the PC’s setup screen (BIOS) before starting macOS.".to_string(),
