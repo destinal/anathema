@@ -70,26 +70,33 @@ def plug_watts(lab):
 
 
 def power(a, lab, on, reason):
+    """The lab's power scheme (XPS 8700, AC recovery off, Wake-on-LAN on): off = a 5 s mains cut that leaves the
+    relay on (the PC then sits in standby), on = Wake-on-LAN, judged by the plug's power reading; when WoL does not
+    bring it up, one more 5 s cut re-arms the NIC and WoL is tried again. --no-wake: plain relay on/off."""
     if on and a.on_cmd:
         return run(a.on_cmd)
     if not on and a.off_cmd:
         return run(a.off_cmd)
     p = os.path.join(HERE, "power.py")
     pw = lambda *args: subprocess.run([sys.executable, p, "--lab", lab, "--reason", reason, *args]).returncode
-    if on and a.wake:
-        # Wake-on-LAN first (the relay stays on); the plug's power reading tells whether the PC came up, a mains
-        # cycle is the fallback
-        pw("on")
+    if not on:
+        return pw("--off-secs", f"{a.off_secs:g}", "poweroff") if not a.no_wake else pw("off")
+    if a.no_wake:
+        return pw("on")
+    for attempt in range(2):
+        if attempt:
+            print("bootloop: no rise in power after WoL; a 5 s mains cut, then WoL again", flush=True)
+            pw("--off-secs", f"{a.off_secs:g}", "poweroff")
+            time.sleep(3)
         pw("wake")
         for _ in range(a.wake_wait // 3):
             time.sleep(3)
             w = plug_watts(lab)
             if w is not None and w >= a.wake_watts:
-                print(f"bootloop: woken by WoL ({w:.0f} W)", flush=True)
+                print(f"bootloop: on by WoL ({w:.0f} W)", flush=True)
                 return 0
-        print("bootloop: no rise in power after WoL; mains cycle instead", flush=True)
-        return pw("--off-secs", "10", "cycle")
-    return pw("on" if on else "off")
+    print("bootloop: the PC did not come on (WoL twice, one mains cut between)", flush=True)
+    return 1
 
 
 def silent(lab, n=None):
@@ -194,12 +201,12 @@ def main():
     ap.add_argument("--upload", help="EFI image to send when stage0 says hello")
     ap.add_argument("--upload-timeout", type=int, default=900)
     ap.add_argument("--reason", default="boot loop")
-    ap.add_argument("--off-secs", type=float, default=10)
+    ap.add_argument("--off-secs", type=float, default=5, help="mains cut of a poweroff (3 s was too short on the Dell)")
     ap.add_argument("--keep-on", action="store_true", help="leave the machine running after a successful try")
     ap.add_argument("--on-cmd", help="instead of power.py on (e.g. a VM start)")
     ap.add_argument("--off-cmd", help="instead of power.py off")
-    ap.add_argument("--wake", action="store_true", help="power on by Wake-on-LAN, mains cycle only as the fallback")
-    ap.add_argument("--wake-wait", type=int, default=30, help="seconds to see the plug's power rise after WoL")
+    ap.add_argument("--no-wake", action="store_true", help="plain relay on/off instead of poweroff + Wake-on-LAN")
+    ap.add_argument("--wake-wait", type=int, default=30, help="seconds to see the plug's power rise after WoL (seen: 10-25 s)")
     ap.add_argument("--wake-watts", type=float, default=30, help="power draw that means the PC is on (idle off ~1-3 W)")
     ap.add_argument("--capture", help="part of the HDMI capture card's name (capture.py list): screen grabs per try")
     ap.add_argument("--capture-every", type=float, default=30, help="seconds between grabs between milestones")

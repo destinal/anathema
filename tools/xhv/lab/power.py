@@ -3,7 +3,10 @@
 """Mains power of the test PC through a Matter smart plug (e.g. a Sonoff S61S), for unattended boot loops.
 
     power.py on|off [--reason TEXT]          switch (every switch is logged with time and reason)
-    power.py cycle [--off-secs 10] [--reason TEXT]
+    power.py cycle [--off-secs 5] [--reason TEXT]
+    power.py poweroff [--off-secs 5]         the lab's "off": cut mains for 5 s and leave the relay on. With the test
+                                             PC's AC recovery off it stays off (standby ~1 W) and Wake-on-LAN brings
+                                             it back (`power.py wake`); 3 s was too short on the XPS 8700
     power.py state                           relay on/off and, if the plug measures it, power draw
     power.py power [--watch SECS]            power draw (W), voltage, current, energy
     power.py commission CODE                 one time: pair the plug (11-digit code or MT:... QR text)
@@ -242,7 +245,7 @@ def main():
     ap.add_argument("--lab", help="lab state directory (default $XHV_LAB)")
     ap.add_argument("--reason", default="manual")
     ap.add_argument("--force", action="store_true", help="switch on even after 3 silent boots in a row")
-    ap.add_argument("--off-secs", type=float, default=10.0)
+    ap.add_argument("--off-secs", type=float, default=5.0)
     ap.add_argument("--watch", type=float, default=0)
     ap.add_argument("--mac")
     ap.add_argument("--iface")
@@ -321,13 +324,13 @@ def main():
         log_line(lab, f"{a.cmd} reason={a.reason!r} relay={'on' if st else 'off'}")
         print("on" if st else "off")
         return
-    if a.cmd == "cycle":
+    if a.cmd in ("cycle", "poweroff"):
         async def go(c):
             s1 = await switch(c, cfg, False)
-            log_line(lab, f"cycle: off reason={a.reason!r} relay={'on' if s1 else 'off'}")
+            log_line(lab, f"{a.cmd}: off reason={a.reason!r} relay={'on' if s1 else 'off'}")
             await asyncio.sleep(a.off_secs)
             s2 = await switch(c, cfg, True)
-            log_line(lab, f"cycle: on after {a.off_secs:g}s reason={a.reason!r} relay={'on' if s2 else 'off'}")
+            log_line(lab, f"{a.cmd}: relay on after {a.off_secs:g}s reason={a.reason!r} relay={'on' if s2 else 'off'}")
             return s2
         st = asyncio.run(with_client(lab, go))
         print("on" if st else "off")
