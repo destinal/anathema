@@ -37,9 +37,27 @@ def end_one_shot(lab):
         if not os.path.exists(flag):
             return
         tftp = os.path.join(lab, "tftp")
-        shutil.copyfile(os.path.join(tftp, "xboot.efi"), os.path.join(tftp, "BOOTX64.EFI"))
+        keep = os.path.join(tftp, "xboot.efi")
+        if os.path.exists(keep):
+            shutil.copyfile(keep, os.path.join(tftp, "BOOTX64.EFI"))
+            what = "is xboot again"
+        else:
+            os.unlink(os.path.join(tftp, "BOOTX64.EFI"))
+            what = "removed (next PXE falls through to disk)"
         os.unlink(flag)
-        print(f"{datetime.datetime.now():%H:%M:%S} one-shot imaging boot taken: BOOTX64.EFI is xboot again", flush=True)
+        print(f"{datetime.datetime.now():%H:%M:%S} one-shot imaging boot taken: BOOTX64.EFI {what}", flush=True)
+
+
+def end_live_shot(lab):
+    flag = os.path.join(lab, "netboot", "live-armed")
+    with LOCK:
+        if not os.path.exists(flag):
+            return
+        boot = os.path.join(lab, "tftp", "BOOTX64.EFI")
+        if os.path.exists(boot):
+            os.unlink(boot)
+        os.unlink(flag)
+        print(f"{datetime.datetime.now():%H:%M:%S} one-shot live boot taken: BOOTX64.EFI removed, next PXE falls through to disk", flush=True)
 
 
 def make_handler(lab, traces):
@@ -58,6 +76,23 @@ def make_handler(lab, traces):
             self.end_headers()
             self.wfile.write(data)
 
+        def send_live(self, p):
+            # streamed (live-boot fetches the whole squashfs in one GET); the one-shot ends only when all of it went out
+            if not os.path.isfile(p):
+                return self.send_bytes(404, b"")
+            size = os.path.getsize(p)
+            self.send_response(200)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            sent = 0
+            with open(p, "rb") as f:
+                while b := f.read(1 << 20):
+                    self.wfile.write(b)
+                    sent += len(b)
+            if sent == size:
+                end_live_shot(lab)
+
         def do_GET(self):
             u = urlparse(self.path)
             m = re.fullmatch(r"/imager/(manifest\.txt|manifest\.sig|chunks\.bin)", u.path)
@@ -72,6 +107,8 @@ def make_handler(lab, traces):
             if m:
                 p = os.path.join(lab, "imager", "files", m.group(1))
                 return self.send_bytes(200, open(p, "rb").read()) if os.path.isfile(p) else self.send_bytes(404, b"")
+            if u.path == "/live/filesystem.squashfs":
+                return self.send_live(os.path.join(lab, "live", "filesystem.squashfs"))
             m = re.fullmatch(r"/images/([A-Za-z0-9._-]+)", u.path)
             if not m:
                 return self.send_bytes(404, b"")

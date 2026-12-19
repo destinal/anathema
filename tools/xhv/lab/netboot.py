@@ -294,7 +294,14 @@ def imager_build(lab, a):
         f"console=ttyS0,115200 console=tty0 fbcon=font:TER16x32 loglevel=4 xhv.server={a.server} panic=10\0")
     open(os.path.join(work, "osrel"), "w").write('NAME="xhv imager"\nID=xhv-imager\n')
     shutil.copyfile(kpath, os.path.join(work, "linux"))
-    stub = a.stub or "/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
+    out = os.path.join(lab, "tftp", "imager.efi")
+    make_uki(work, a.stub, out)
+    print(f"{out}: {os.path.getsize(out)} bytes (kernel {kver}, {len(want)} modules, {size} bytes of them, server {a.server})")
+
+
+def make_uki(work, stub, out):
+    """systemd-stub + WORK/{osrel,cmdline,initrd,linux} -> one EFI program the firmware's PXE can start."""
+    stub = stub or "/usr/lib/systemd/boot/efi/linuxx64.efi.stub"
     d = open(stub, "rb").read()
     pe = struct.unpack_from("<I", d, 0x3c)[0]
     nsec, optsz = struct.unpack_from("<HH", d, pe + 6)[0], struct.unpack_from("<H", d, pe + 20)[0]
@@ -310,10 +317,40 @@ def imager_build(lab, a):
         f = os.path.join(work, sec)
         cmd += [f"--add-section", f".{sec}={f}", "--change-section-vma", f".{sec}={image_base + at:#x}"]
         at = (at + os.path.getsize(f) + 0xfff) & ~0xfff
-    out = os.path.join(lab, "tftp", "imager.efi")
     os.makedirs(os.path.dirname(out), exist_ok=True)
     subprocess.run(cmd + [stub, out], check=True)
-    print(f"{out}: {os.path.getsize(out)} bytes (kernel {kver}, {len(want)} modules, {size} bytes of them, server {a.server})")
+
+
+def live_arm(lab, a):
+    """Netboots a Debian live-boot image (e.g. the online installer) unchanged: its own kernel and initrd wrapped
+    with systemd-stub for PXE, its squashfs fetched over HTTP by live-boot (fetch=). One shot: once the squashfs
+    has been served, imagesrv removes BOOTX64.EFI, so the PC's next PXE attempt fails over to its disk."""
+    src = a.live
+    for f in ("vmlinuz", "initrd.img", "filesystem.squashfs"):
+        if not os.path.isfile(os.path.join(src, f)):
+            sys.exit(f"{src}/{f} missing (extract live/ from the image's FAT partition)")
+    work = os.path.join(lab, "live", "uki")
+    os.makedirs(work, exist_ok=True)
+    shutil.copyfile(os.path.join(src, "vmlinuz"), os.path.join(work, "linux"))
+    shutil.copyfile(os.path.join(src, "initrd.img"), os.path.join(work, "initrd"))
+    # the image's own GRUB entry, plus only where the squashfs comes from
+    cmdline = f"boot=live noswap quiet console=tty0 fetch=http://{a.server}/live/filesystem.squashfs {a.append or ''}".strip()
+    open(os.path.join(work, "cmdline"), "w").write(cmdline + "\0")
+    open(os.path.join(work, "osrel"), "w").write('NAME="lab live netboot"\nID=xhv-live\n')
+    tftp = os.path.join(lab, "tftp")
+    out = os.path.join(tftp, "live.efi")
+    make_uki(work, a.stub, out)
+    dst = os.path.join(lab, "live", "filesystem.squashfs")
+    subprocess.run(["cp", "--reflink=auto", os.path.join(src, "filesystem.squashfs"), dst], check=True)
+    if os.path.exists(os.path.join(lab, "netboot", "imaging-armed")):
+        sys.exit("an imager one-shot is armed; let it run or remove it first")
+    if os.path.exists(os.path.join(tftp, "BOOTX64.EFI")) and not os.path.exists(os.path.join(lab, "netboot", "live-armed")):
+        shutil.copyfile(os.path.join(tftp, "BOOTX64.EFI"), os.path.join(tftp, "before-live.efi"))
+    shutil.copyfile(out, os.path.join(tftp, "BOOTX64.EFI"))
+    open(os.path.join(lab, "netboot", "live-armed"), "w").write(datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + "\n")
+    sq = hashlib.sha256(open(dst, "rb").read()).hexdigest()
+    print(f"armed: next PXE boot runs {out} ({os.path.getsize(out)} bytes); cmdline: {cmdline}")
+    print(f"squashfs {os.path.getsize(dst)} bytes sha256 {sq}; imagesrv.py serves it at /live/filesystem.squashfs")
 
 
 def file_hashes(path, chunk):
@@ -329,11 +366,29 @@ def file_hashes(path, chunk):
     return h.hexdigest(), bytes(ch)
 
 
+def save_pxe_default(tftp):
+    """Keeps what PXE served before a one-shot, for imagesrv to restore; none (e.g. after a live one-shot) means
+    "fall through to disk" again afterwards."""
+    prev, keep = os.path.join(tftp, "BOOTX64.EFI"), os.path.join(tftp, "xboot.efi")
+    if os.path.exists(prev):
+        shutil.copyfile(prev, keep)
+    elif os.path.exists(keep):
+        os.unlink(keep)
+
+
 def image(lab, a):
     d = os.path.join(lab, "imager")
     os.makedirs(d, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     lines = [MANIFEST_IMAGER, f"id {stamp}", f"mode {a.mode}"]
+    if a.mode == "wipe":
+        try:
+            allow = open(os.path.join(d, "allow.txt")).read().split()[0]
+        except (OSError, IndexError):
+            sys.exit("no allow-listed disk: `netboot.py allow SERIAL` first (the serial the owner picked)")
+        if not a.disk_bytes:
+            sys.exit("--disk-bytes N (the allow-listed disk's exact size, from its inventory report) is required for wipe")
+        lines += [f"allow {allow}", f"disk_bytes {a.disk_bytes}"]
     if a.mode == "write":
         try:
             allow = open(os.path.join(d, "allow.txt")).read().split()[0]
@@ -359,7 +414,7 @@ def image(lab, a):
         sys.exit("build the imager first: netboot.py imager-build --server IP:PORT")
     flag = os.path.join(lab, "netboot", "imaging-armed")
     if not os.path.exists(flag):
-        shutil.copyfile(os.path.join(tftp, "BOOTX64.EFI"), os.path.join(tftp, "xboot.efi"))
+        save_pxe_default(tftp)
     shutil.copyfile(os.path.join(tftp, "imager.efi"), os.path.join(tftp, "BOOTX64.EFI"))
     os.makedirs(os.path.dirname(flag), exist_ok=True)
     open(flag, "w").write(stamp + "\n")
@@ -477,7 +532,7 @@ def arm(lab, stamp):
         sys.exit("build the imager first: netboot.py imager-build --server IP:PORT")
     flag = os.path.join(lab, "netboot", "imaging-armed")
     if not os.path.exists(flag):
-        shutil.copyfile(os.path.join(tftp, "BOOTX64.EFI"), os.path.join(tftp, "xboot.efi"))
+        save_pxe_default(tftp)
     shutil.copyfile(os.path.join(tftp, "imager.efi"), os.path.join(tftp, "BOOTX64.EFI"))
     os.makedirs(os.path.dirname(flag), exist_ok=True)
     open(flag, "w").write(stamp + "\n")
@@ -500,7 +555,10 @@ def main():
     ap.add_argument("--server")
     ap.add_argument("--kernel")
     ap.add_argument("--stub")
-    ap.add_argument("--mode", choices=["inventory", "write"], default="inventory")
+    ap.add_argument("--live", help="live-arm: directory with the live image's vmlinuz, initrd.img, filesystem.squashfs")
+    ap.add_argument("--append", help="live-arm: extra kernel arguments")
+    ap.add_argument("--mode", choices=["inventory", "write", "wipe"], default="inventory")
+    ap.add_argument("--disk-bytes", type=int, help="image --mode wipe: exact size of the allow-listed disk")
     ap.add_argument("--chunk", type=int, default=4, help="MiB")
     ap.add_argument("--nvidia", help="directory with the built nvidia.ko, nvidia-modeset.ko, nvidia-drm.ko")
     ap.add_argument("--firmware", help="directory with gsp_*.bin / ucodes_*.bin of the same driver version")
@@ -539,6 +597,10 @@ def main():
         print(f"allow-listed for writing: {a.serial} (every other disk stays read-only)")
     elif a.cmd == "image":
         image(lab, a)
+    elif a.cmd == "live-arm":
+        if not a.live or not a.server:
+            sys.exit("live-arm needs --live DIR (vmlinuz, initrd.img, filesystem.squashfs) and --server IP:PORT")
+        live_arm(lab, a)
     elif a.cmd == "trace":
         if not (a.nvidia or a.modules):
             sys.exit("trace needs --nvidia KO_DIR --firmware FW_DIR, or --modules LIST")

@@ -11,6 +11,9 @@
 //!     already match are skipped, the others are fetched with HTTP range requests, checked and written; then the
 //!     whole image range is read back and its SHA-512 compared. A disk with any other serial is never opened for
 //!     writing; no match, or more than one, and nothing is written.
+//!   - `mode wipe` only: the ONE disk whose serial equals `allow` (and whose size equals `disk_bytes`) loses its
+//!     partition tables: the first and the last MiB are zeroed (protective MBR, primary GPT, backup GPT and the
+//!     superblocks blkid looks for at either end), then read back. Nothing else on the disk is touched.
 //! Then it powers the machine off.
 
 mod net;
@@ -44,6 +47,8 @@ struct Manifest {
     chunk: u64,
     image_sha512: Option<[u8; 64]>,
     chunks_sha512: Option<[u8; 64]>,
+    /// wipe mode: the exact size of the allow-listed disk, from its inventory (a second identity check)
+    disk_bytes: u64,
     id: String,
     /// trace mode: files to fetch (sha512, size, url path, destination), then steps in order
     fetch: Vec<([u8; 64], u64, String, String)>,
@@ -81,6 +86,7 @@ fn parse_manifest(t: &str) -> Result<Manifest, String> {
             "image" => m.image = Some(v.into()),
             "size" => m.size = v.parse().map_err(|_| "bad size")?,
             "chunk" => m.chunk = v.parse().map_err(|_| "bad chunk")?,
+            "disk_bytes" => m.disk_bytes = v.parse().map_err(|_| "bad disk_bytes")?,
             "id" => m.id = v.into(),
             "fetch" => {
                 let f: Vec<&str> = v.split_whitespace().collect();
@@ -101,7 +107,10 @@ fn parse_manifest(t: &str) -> Result<Manifest, String> {
             _ => return Err(format!("manifest: unknown key {k}")),
         }
     }
-    if m.mode != "inventory" && m.mode != "write" && m.mode != "trace" {
+    if m.mode == "wipe" && (m.allow.as_deref().unwrap_or("").is_empty() || m.disk_bytes < WIPE_SPAN * 4) {
+        return Err("manifest: wipe mode needs allow and disk_bytes".into());
+    }
+    if m.mode != "inventory" && m.mode != "write" && m.mode != "trace" && m.mode != "wipe" {
         return Err(format!("manifest: mode {:?}", m.mode));
     }
     if m.mode == "write"
@@ -401,6 +410,53 @@ fn write_image(srv: &str, m: &Manifest, ds: &[Disk], log: &mut String) -> Result
     Ok(())
 }
 
+const WIPE_SPAN: u64 = 1 << 20;
+
+/// Zeroes the first and last MiB of the one allow-listed disk and reads both back.
+fn wipe_tables(m: &Manifest, ds: &[Disk], log: &mut String) -> Result<(), String> {
+    let allow = m.allow.as_deref().unwrap();
+    let hits: Vec<&Disk> = ds.iter().filter(|d| !d.serial.is_empty() && d.serial == allow).collect();
+    if hits.len() != 1 {
+        return Err(format!("{} disks have the allow-listed serial {:?}; wiping nothing", hits.len(), allow));
+    }
+    let d = hits[0];
+    if d.bytes != m.disk_bytes {
+        return Err(format!("{} has {} bytes, the manifest says {}; wiping nothing", d.name, d.bytes, m.disk_bytes));
+    }
+    if d.removable {
+        return Err(format!("{} is removable; wiping nothing", d.name));
+    }
+    // the serial once more, right before the only open for writing in this mode
+    if disk_serial(&d.name) != allow {
+        return Err("serial changed under us; wiping nothing".into());
+    }
+    let dev = format!("/dev/{}", d.name);
+    let f = fs::OpenOptions::new().read(true).write(true).open(&dev).map_err(|e| format!("{dev}: {e}"))?;
+    let _ = writeln!(log, "target {} serial {:?} model {:?} {} bytes", dev, d.serial, d.model, d.bytes);
+    let zero = vec![0u8; WIPE_SPAN as usize];
+    let spans = [0, d.bytes - WIPE_SPAN];
+    for off in spans {
+        f.write_all_at(&zero, off).map_err(|e| format!("write {dev} at {off}: {e}"))?;
+        let _ = writeln!(log, "zeroed {} bytes at {}", WIPE_SPAN, off);
+    }
+    f.sync_all().map_err(|e| format!("sync: {e}"))?;
+    drop(f);
+    sys::drop_caches();
+    let rf = fs::File::open(&dev).map_err(|e| format!("{dev}: {e}"))?;
+    let mut buf = vec![0u8; WIPE_SPAN as usize];
+    for off in spans {
+        rf.read_exact_at(&mut buf, off).map_err(|e| format!("verify read at {off}: {e}"))?;
+        if buf.iter().any(|&b| b != 0) {
+            return Err(format!("VERIFY FAILED: {dev} at {off} is not zero after the wipe"));
+        }
+        let _ = writeln!(log, "verify: {} bytes at {} read back as zero", WIPE_SPAN, off);
+    }
+    let mut after = String::new();
+    partitions(&dev, &mut after);
+    let _ = writeln!(log, "after:\n{after}");
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let cmdline = rd("/proc/cmdline");
     let args: HashMap<&str, &str> = cmdline.split_whitespace().filter_map(|a| a.split_once('=')).collect();
@@ -427,6 +483,17 @@ fn run() -> Result<(), String> {
     say!("{}", inv);
     let mut report = format!("xhv-imager report\nid {}\nmode {}\naddress {} on {}\n{}", m.id, m.mode, ip.0, ip.1, inv);
     let _ = net::post(&srv, &format!("/report?kind=inventory&id={}", m.id), report.as_bytes());
+    if m.mode == "wipe" {
+        let mut log = String::new();
+        let r = wipe_tables(&m, &ds, &mut log);
+        let line = match &r {
+            Ok(()) => "result: partition tables wiped and verified".to_string(),
+            Err(e) => format!("result: FAILED: {e}"),
+        };
+        say!("imager: {}\n{}", line, log);
+        let _ = net::post(&srv, &format!("/report?kind=wipe&id={}", m.id), format!("{log}{line}\n").as_bytes());
+        r?;
+    }
     if m.mode == "write" {
         let mut log = String::new();
         let r = write_image(&srv, &m, &ds, &mut log);
