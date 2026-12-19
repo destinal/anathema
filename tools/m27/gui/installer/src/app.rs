@@ -47,6 +47,10 @@ pub enum Dialog {
     Disagree,
     /// the drive about to be erased
     Erase(Box<Disk>),
+    /// installing into free space of a drive that keeps everything else it has
+    Beside(Box<Disk>, Region),
+    /// erasing a drive that holds only an unfinished installation
+    StartOver(Box<Disk>),
     /// how much of the drive macOS gets
     Size,
     Stop,
@@ -130,6 +134,7 @@ pub struct Snap {
     pub install: Install,
     pub versions: Versions,
     pub translator: Translator,
+    pub start_over: StartOver,
 }
 
 pub struct App {
@@ -185,6 +190,10 @@ pub struct App {
     pub tried_anyway: bool,
     // drive
     pub(crate) disk_choice: Option<String>,
+    /// which stretch of free space of the chosen drive to install into; None is the whole drive
+    pub(crate) beside: Option<usize>,
+    /// "Start over" was confirmed from this screen (so the dialog shows its progress, not the question)
+    pub(crate) start_over_asked: bool,
     /// what macOS gets: None is the recommended size, Some(u64::MAX) as much as fits, otherwise bytes
     pub macos_size: Option<u64>,
     pub(crate) size_text: String,
@@ -240,6 +249,8 @@ impl App {
             agreed_sha256: None,
             tried_anyway: false,
             disk_choice: None,
+            beside: None,
+            start_over_asked: false,
             macos_size: None,
             size_text: String::new(),
             full_name: String::new(),
@@ -325,7 +336,10 @@ impl App {
             Act::Disagree => self.open(Dialog::Disagree, now),
             Act::AskErase => {
                 if let Some(d) = self.chosen_disk() {
-                    self.open(Dialog::Erase(Box::new(d)), now);
+                    match self.chosen_place() {
+                        Place::Beside(r) => self.open(Dialog::Beside(Box::new(d), r), now),
+                        Place::Whole => self.open(Dialog::Erase(Box::new(d)), now),
+                    }
                 }
             }
             Act::SubmitAccount => self.submit_account(),
@@ -359,20 +373,59 @@ impl App {
         }
     }
 
+    /// Where on the chosen drive the installation goes: the whole drive, or a stretch of free space beside what is
+    /// there. A drive that cannot be erased (it has no whole-drive use) is only ever offered beside.
+    pub fn chosen_place(&self) -> Place {
+        let Some(d) = self.chosen_disk() else { return Place::Whole };
+        let regions = d.regions();
+        match self.beside {
+            Some(i) if i < regions.len() => Place::Beside(regions[i].clone()),
+            _ if d.refusal.is_some() && !regions.is_empty() => Place::Beside(regions[0].clone()),
+            _ => Place::Whole,
+        }
+    }
+
+    /// The default for a drive that has just been chosen: beside what is there whenever that is possible, because
+    /// that keeps everything; erasing the whole drive is a deliberate second choice.
+    pub(crate) fn choose_disk(&mut self, d: &Disk) {
+        self.disk_choice = Some(d.id.clone());
+        self.beside = (!d.regions().is_empty()).then_some(0);
+    }
+
+    /// The most macOS can get in the chosen place, and what it gets when the person does not say.
+    pub fn macos_limits(&self) -> Option<(u64, u64)> {
+        let d = self.chosen_disk()?;
+        match self.chosen_place() {
+            Place::Whole => Some((macos_room(d.size)?, macos_default(d.size)?)),
+            Place::Beside(r) => Some((macos_room_beside(r.size)?, layout_beside(r.size, None)?.macos)),
+        }
+    }
+
     /// The layout the chosen drive gets with the size the user picked.
     pub fn chosen_layout(&self) -> Option<crate::model::Layout> {
         let d = self.chosen_disk()?;
-        let want = match self.macos_size {
-            Some(u64::MAX) => macos_room(d.size),
-            other => other,
-        };
-        // a size picked for another drive may not fit this one: then the recommended size
-        layout_with(d.size, want).or_else(|| layout_with(d.size, None))
+        match self.chosen_place() {
+            Place::Whole => {
+                let want = match self.macos_size {
+                    Some(u64::MAX) => macos_room(d.size),
+                    other => other,
+                };
+                // a size picked for another drive may not fit this one: then the recommended size
+                layout_with(d.size, want).or_else(|| layout_with(d.size, None))
+            }
+            Place::Beside(r) => {
+                let want = match self.macos_size {
+                    Some(u64::MAX) => macos_room_beside(r.size),
+                    other => other,
+                };
+                layout_beside(r.size, want).or_else(|| layout_beside(r.size, None))
+            }
+        }
     }
 
     pub fn chosen_disk(&self) -> Option<Disk> {
         let id = self.disk_choice.as_ref()?;
-        self.snap.disks.iter().find(|d| &d.id == id && d.refusal.is_none()).cloned()
+        self.snap.disks.iter().find(|d| &d.id == id && (d.refusal.is_none() || !d.regions().is_empty())).cloned()
     }
 
     /// Seconds of quiet a destructive answer needs before it is taken.
@@ -802,11 +855,127 @@ impl App {
                     let sha = self.agreed_sha256.clone().unwrap_or_default();
                     self.backend.log("info", format!("erasing {} ({}) was confirmed on the screen", disk.model, human_size(disk.size)));
                     let macos = self.chosen_layout().map(|l| l.macos);
-                    self.backend.send(Cmd::InstallStart { disk: *disk, licence_sha256: sha, macos });
+                    self.backend.send(Cmd::InstallStart { disk: *disk, licence_sha256: sha, macos, place: Place::Whole });
                     self.dialog = Dialog::None;
                     self.go(Screen::Account);
                 } else if close {
                     self.dialog = Dialog::None;
+                }
+            }
+            Dialog::Beside(disk, region) => {
+                let mut close = escape;
+                let mut go = false;
+                if !armed {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                let layout = layout_beside(region.size, self.macos_size.filter(|m| *m != u64::MAX).or_else(|| (self.macos_size == Some(u64::MAX)).then(|| macos_room_beside(region.size)).flatten()));
+                w::modal(ctx, "beside", "Install next to what is on this drive?", 540.0, |ui| {
+                    w::notice(ui, Tone::Note, &upper(&disk.friendly()), &format!("{}  /  {}  /  serial ending {}", disk.model, crate::screens::bus_name(&disk), disk.serial.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()), |_| {});
+                    w::para(ui, Type::Body, INK, "Nothing on this drive is erased or changed. These stay exactly as they are:");
+                    ui.spacing_mut().item_spacing.y = S4;
+                    let kept = crate::screens::what_is_kept(&disk, &region);
+                    if kept.is_empty() {
+                        bullet(ui, "Nothing: this drive has no other sections.");
+                    }
+                    for k in &kept {
+                        bullet(ui, k);
+                    }
+                    ui.spacing_mut().item_spacing.y = S12;
+                    let what = if region.partition.is_some() { "the empty section" } else { "free space" };
+                    match layout {
+                        Some(l) => w::para(ui, Type::Body, INK2, format!("macOS goes into {} of {what}: {} for macOS, and the rest is working space while installing, which is free again afterwards.", human_size(region.size), human_size(l.macos))),
+                        None => w::para(ui, Type::Body, INK2, format!("macOS goes into {} of {what}.", human_size(region.size))),
+                    };
+                    w::para(ui, Type::Body, INK2, "When it is done the PC opens macOS once. After that it starts what it always did; to open macOS again, choose it in the PC’s boot menu (F12 on most PCs).");
+                    if let Some(warn) = self.wont_start() {
+                        w::para(ui, Type::Body, INK, format!("Remember: {} The installation goes ahead all the same.", warn.short));
+                    }
+                    buttons(ui, &mut |ui| {
+                        let r = w::button(ui, Btn::Primary, "Cancel", true);
+                        if self.take_focus("Cancel") {
+                            r.request_focus();
+                        }
+                        if r.clicked() {
+                            close = true;
+                        }
+                        if w::button(ui, Btn::Plain, "Install next to it", armed).clicked() {
+                            go = true;
+                        }
+                    });
+                });
+                if go {
+                    let sha = self.agreed_sha256.clone().unwrap_or_default();
+                    self.backend.log("info", format!("installing beside what is on {} ({}), into {} at byte {}, was confirmed on the screen", disk.model, human_size(disk.size), human_size(region.size), region.start));
+                    let macos = layout.map(|l| l.macos);
+                    self.backend.send(Cmd::InstallStart { disk: *disk, licence_sha256: sha, macos, place: Place::Beside(region) });
+                    self.dialog = Dialog::None;
+                    self.go(Screen::Account);
+                } else if close {
+                    self.dialog = Dialog::None;
+                }
+            }
+            Dialog::StartOver(disk) => {
+                let mut close = escape;
+                let mut go = false;
+                if !armed {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                let state = if self.start_over_asked { self.snap.start_over.clone() } else { StartOver::Idle };
+                let mine = |id: &String| *id == disk.id;
+                w::modal(ctx, "startover", "Erase the unfinished installation?", 540.0, |ui| match &state {
+                    StartOver::Running(id) if mine(id) => {
+                        w::para(ui, Type::Body, INK2, "Erasing the unfinished installation… This takes a few seconds. Don’t switch the PC off.");
+                    }
+                    StartOver::Done(id) if mine(id) => {
+                        w::para(ui, Type::Body, INK, "Done. The drive is empty again and ready for a new installation.");
+                        buttons(ui, &mut |ui| {
+                            let r = w::button(ui, Btn::Primary, "Close", true);
+                            if self.take_focus("Close") {
+                                r.request_focus();
+                            }
+                            if r.clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    StartOver::Failed(id, _) if mine(id) => {
+                        w::notice(ui, Tone::Warn, "The drive could not be erased.", "Nothing else in this PC was touched. Choose Look again to see what the drive holds now, or shut the PC down and start the installer again.", |_| {});
+                        buttons(ui, &mut |ui| {
+                            let r = w::button(ui, Btn::Primary, "Close", true);
+                            if self.take_focus("Close") {
+                                r.request_focus();
+                            }
+                            if r.clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    _ => {
+                        w::notice(ui, Tone::Warn, &upper(&disk.friendly()), &format!("{}  /  {}  /  serial ending {}", disk.model, crate::screens::bus_name(&disk), disk.serial.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()), |_| {});
+                        w::para(ui, Type::Body, INK2, "macOS was started on this drive and never finished, so nothing on it works. It will be erased and the drive left empty, ready for a new installation.");
+                        w::para(ui, Type::Body, INK2, "This can’t be undone. No other drive is touched.");
+                        buttons(ui, &mut |ui| {
+                            let r = w::button(ui, Btn::Primary, "Cancel", true);
+                            if self.take_focus("Cancel") {
+                                r.request_focus();
+                            }
+                            if r.clicked() {
+                                close = true;
+                            }
+                            if w::button(ui, Btn::Danger, "Erase it", armed).clicked() {
+                                go = true;
+                            }
+                        });
+                    }
+                });
+                if go {
+                    self.start_over_asked = true;
+                    self.backend.sh.set(|s| s.start_over = StartOver::Running(disk.id.clone()));
+                    self.backend.send(Cmd::EraseUnfinished(*disk));
+                } else if close {
+                    self.start_over_asked = false;
+                    self.dialog = Dialog::None;
+                    self.backend.send(Cmd::Disks);
                 }
             }
             Dialog::Size => self.size_dialog(ctx, escape),
@@ -816,8 +985,13 @@ impl App {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 let drive = self.snap.install.disk.as_ref().map(|d| format!("your {}", d.friendly())).unwrap_or_else(|| "the drive".to_string());
+                let beside = matches!(self.snap.install.place, Place::Beside(_));
                 w::modal(ctx, "stop", "Stop installing?", 520.0, |ui| {
-                    w::para(ui, Type::Body, INK2, format!("If you stop now, {drive} is left unusable: it has already been erased and has no system on it. Nothing else in this PC is touched. To install later you start again from the beginning, download included."));
+                    if beside {
+                        w::para(ui, Type::Body, INK2, format!("If you stop now, the space on {drive} that was set aside for macOS is left empty and unusable until you install again. Everything else on it is as it was. To install later you start again from the beginning, download included."));
+                    } else {
+                        w::para(ui, Type::Body, INK2, format!("If you stop now, {drive} is left unusable: it has already been erased and has no system on it. Nothing else in this PC is touched. To install later you start again from the beginning, download included."));
+                    }
                     buttons(ui, &mut |ui| {
                         let r = w::button(ui, Btn::Primary, "Keep installing", true);
                         if self.take_focus("Keep installing") {
@@ -884,6 +1058,7 @@ impl App {
                 Dialog::Keyboard => "Search",
                 Dialog::Limits | Dialog::About => "Close",
                 Dialog::Size => "Done",
+                Dialog::StartOver(_) if self.start_over_asked => "Close",
                 _ => "Cancel",
             });
         }
@@ -916,7 +1091,7 @@ pub fn bullet(ui: &mut Ui, s: &str) {
 }
 
 pub fn snapshot(b: &Backend) -> Snap {
-    b.state(|s| Snap { net: s.net.clone(), hw: s.hw.clone(), licence: s.licence.clone(), disks: s.disks.clone(), disks_loaded: s.disks_loaded, install: s.install.clone(), versions: s.versions.clone(), translator: s.translator.clone() })
+    b.state(|s| Snap { net: s.net.clone(), hw: s.hw.clone(), licence: s.licence.clone(), disks: s.disks.clone(), disks_loaded: s.disks_loaded, install: s.install.clone(), versions: s.versions.clone(), translator: s.translator.clone(), start_over: s.start_over.clone() })
 }
 
 /// The first letter as a capital, for a phrase that starts a line.

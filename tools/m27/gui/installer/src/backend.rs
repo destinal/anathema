@@ -24,7 +24,9 @@ pub enum Cmd {
     LicenceFetch,
     Disks,
     /// The user confirmed erasing this disk, having agreed to the licence with this digest.
-    InstallStart { disk: Disk, licence_sha256: String, macos: Option<u64> },
+    InstallStart { disk: Disk, licence_sha256: String, macos: Option<u64>, place: Place },
+    /// The user confirmed erasing a drive that holds only an unfinished installation of ours.
+    EraseUnfinished(Disk),
     InstallAccount(Account),
     /// after a failure: carry on from the stage that failed
     InstallRetry,
@@ -234,11 +236,13 @@ fn run(sh: &Arc<Shared>, cmd: Cmd) {
                 s.disks_loaded = true;
             });
         }
-        Cmd::InstallStart { disk, licence_sha256, macos } => guarded(&sh.busy_install, || {
+        Cmd::InstallStart { disk, licence_sha256, macos, place } => guarded(&sh.busy_install, || {
             *sh.licence_sha.lock().unwrap() = licence_sha256;
             *sh.macos_size.lock().unwrap() = macos;
+            sh.set(|s| s.install.place = place);
             install(sh, Some(disk));
         }),
+        Cmd::EraseUnfinished(disk) => guarded(&sh.busy_install, || erase_unfinished(sh, disk)),
         Cmd::InstallRetry => guarded(&sh.busy_install, || install(sh, None)),
         Cmd::InstallAccount(a) => {
             sh.secret(&a.password);
@@ -260,6 +264,10 @@ fn run(sh: &Arc<Shared>, cmd: Cmd) {
             sh.log("info", if off { "shutting down" } else { "restarting" });
             if sh.target.lock().unwrap().is_some() {
                 teardown(sh, false);
+            }
+            if off {
+                // like menu 0 of the text installer: whatever was logged goes onto the stick before the power goes
+                save_log(sh, "poweroff");
             }
             sh.platform.power(off);
         }
@@ -885,11 +893,13 @@ fn install(sh: &Arc<Shared>, disk: Option<Disk>) {
                 (s.install.elapsed, s.install.peak_ram_mib, s.install.peak_scratch_mib)
             });
             sh.log("info", format!("installation finished in {}; peak RAM in use {ram} MiB, peak build area {:.1} GiB", exact_duration(secs), scratch as f64 / 1024.0));
+            save_log(sh, "done");
         }
         Err(stage) if sh.stop.load(Ordering::SeqCst) => {
             sh.log("warn", format!("installation stopped by the user during \"{stage}\""));
             teardown(sh, false);
             sh.set(|s| s.install.phase = Phase::Stopped);
+            save_log(sh, "stopped");
         }
         Err(stage) => {
             let (code, text, hint) = run.last_error.lock().unwrap().take().unwrap_or_else(|| ("unknown".into(), "the installation stopped".into(), String::new()));
@@ -903,6 +913,7 @@ fn install(sh: &Arc<Shared>, disk: Option<Disk>) {
                 s.install.waiting_for_account = false;
                 s.install.failure = Some(Failure { stage, code, text, hint, disk_erased: erased });
             });
+            save_log(sh, "stopped");
         }
     }
 }
@@ -922,13 +933,25 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
     } else {
         run.begin("prepare");
         let now = sh.platform.disks();
-        let same = now.iter().find(|d| d.id == disk.id).is_some_and(|d| d.same_as(disk) && d.refusal.is_none());
+        let place = sh.state.lock().unwrap().install.place.clone();
+        let same = now.iter().find(|d| d.id == disk.id).is_some_and(|d| {
+            d.same_as(disk)
+                && match &place {
+                    Place::Whole => d.refusal.is_none(),
+                    Place::Beside(r) => d.beside_refusal().is_none() && d.regions().contains(r),
+                }
+        });
         if !same {
             return Err(fail("prepare-check", format!("The {} ({}) is not the one that was chosen any more: it was removed, replaced or changed. Nothing was erased.", disk.friendly(), disk.model), "Choose the drive again."));
         }
-        let layout = layout_with(disk.size, *sh.macos_size.lock().unwrap()).ok_or_else(|| fail("prepare-check", "The drive is too small for the size that was chosen.".into(), ""))?;
+        let macos = *sh.macos_size.lock().unwrap();
+        let layout = match &place {
+            Place::Whole => layout_with(disk.size, macos),
+            Place::Beside(r) => layout_beside(r.size, macos),
+        }
+        .ok_or_else(|| fail("prepare-check", "The drive is too small for the size that was chosen.".into(), ""))?;
         sh.log("info", format!("layout: macOS {}, build area {}", human_size(layout.macos), human_size(layout.scratch)));
-        let t = sh.platform.prepare_target(disk, layout, &note).map_err(|e| fail("prepare", format!("The drive could not be prepared: {e}."), "The drive may already have been erased."))?;
+        let t = sh.platform.prepare_target(disk, layout, &place, &note).map_err(|e| fail("prepare", format!("The drive could not be prepared: {e}."), "The drive may already have been erased."))?;
         *sh.target.lock().unwrap() = Some(t.clone());
         run.end("prepare");
         t
@@ -1015,6 +1038,44 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
     teardown_ok(sh, &target).map_err(|e| fail("write", format!("The drive could not be finished: {e}."), ""))?;
     run.end("write");
     Ok(())
+}
+
+/// Copies the log onto the installer's USB drive, once an installation ended (done, stopped or failed) or the PC is
+/// switched off. The text is what the log screen shows: every password was cut out of it as it was written.
+fn save_log(sh: &Arc<Shared>, reason: &str) {
+    let text: String = sh.state.lock().unwrap().log.lines.iter().map(|l| format!("{:9.1} {:9} {:5} {}\n", l.t, format!("{:?}", l.source), l.level, l.text)).collect();
+    let r = sh.platform.save_log(reason, &text);
+    match &r {
+        Ok(name) => sh.log("info", format!("a copy of this log was saved to the installer's USB drive as logs/{name}")),
+        Err(e) => sh.log("warn", format!("the log could not be copied to the installer's USB drive: {e}")),
+    }
+    if reason != "poweroff" {
+        sh.set(|s| s.install.log_copy = Some(r));
+    }
+}
+
+/// Menu 9 of the text installer, as a command: erase a drive that holds only an unfinished installation of ours.
+fn erase_unfinished(sh: &Arc<Shared>, disk: Disk) {
+    sh.set(|s| s.start_over = StartOver::Running(disk.id.clone()));
+    sh.log("info", format!("erasing the unfinished installation on {} ({}) was confirmed on the screen", disk.model, human_size(disk.size)));
+    let note = |t: &str| sh.log("info", t.to_string());
+    match sh.platform.erase_unfinished(&disk, &note) {
+        Ok(()) => {
+            let d = sh.platform.disks();
+            sh.set(|s| {
+                s.disks = d;
+                s.start_over = StartOver::Done(disk.id.clone());
+            });
+        }
+        Err(e) => {
+            sh.log("error", format!("erasing the unfinished installation failed: {e}"));
+            let d = sh.platform.disks();
+            sh.set(|s| {
+                s.disks = d;
+                s.start_over = StartOver::Failed(disk.id.clone(), e);
+            });
+        }
+    }
 }
 
 fn teardown_ok(sh: &Arc<Shared>, target: &Target) -> Result<(), String> {

@@ -143,7 +143,7 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.wait("the disks", |s| s.disks_loaded)?;
         let disk = st.app.backend.state(|s| s.disks[0].clone());
         let sha = st.app.agreed_sha256.clone().unwrap();
-        st.app.backend.send(Cmd::InstallStart { disk, licence_sha256: sha, macos: None });
+        st.app.backend.send(Cmd::InstallStart { disk, licence_sha256: sha, macos: None, place: Place::Whole });
         st.app.full_name = "Ada Lovelace".into();
         st.app.user = "ada".into();
         if account {

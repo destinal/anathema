@@ -27,6 +27,12 @@ pub struct Target {
     pub work: PathBuf,
     pub esp_dev: PathBuf,
     pub macos_dev: PathBuf,
+    /// where on the drive it went: the whole drive, or beside what was there
+    pub place: Place,
+    /// the partition numbers of boot partition, macOS partition and build area, and their unique ids: the finishing
+    /// step finds its own entries by these and touches nothing else
+    pub numbers: [u32; 3],
+    pub unique: [[u8; 16]; 3],
 }
 
 pub type Note<'a> = &'a (dyn Fn(&str) + Sync);
@@ -95,8 +101,15 @@ pub trait Platform: Send + Sync {
     fn temp_dir(&self) -> PathBuf;
 
     // ---- the target disk
-    /// Checks the disk is still the one that was chosen, wipes it, lays it out and mounts the build area.
-    fn prepare_target(&self, disk: &Disk, layout: Layout, note: Note) -> Result<Target, String>;
+    /// Checks the disk is still the one that was chosen, lays it out (wiping it, or only adding partitions beside
+    /// what is there) and mounts the build area.
+    fn prepare_target(&self, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, String>;
+    /// Erases a drive that holds nothing but an unfinished installation of ours. Looks at the drive again first and
+    /// refuses anything else.
+    fn erase_unfinished(&self, disk: &Disk, note: Note) -> Result<(), String>;
+    /// Copies the log to the installer's USB drive (a `logs` folder, one file per call). The name of the file it
+    /// wrote, or why not. The text has been cleaned of every password already.
+    fn save_log(&self, reason: &str, text: &str) -> Result<String, String>;
     /// Bytes of the build area in use.
     fn scratch_used(&self, target: &Target) -> u64;
     /// Puts the finished volume and boot files (the core's `out` folder) onto the disk.

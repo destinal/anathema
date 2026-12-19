@@ -232,6 +232,12 @@ pub struct Part {
     /// what is actually found in it ("NTFS", "ext4", "APFS"), if recognised
     pub fs: String,
     pub label: String,
+    /// a partition a system needs to start or recover (EFI system, Microsoft reserved, Windows recovery, BIOS
+    /// boot): never reused, even when it looks empty
+    pub reserved: bool,
+    /// no file system, no signature, and the first and last megabyte are zeros: only read for partitions big enough
+    /// to hold an installation
+    pub blank: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -243,6 +249,8 @@ pub enum Refusal {
     Sector(u32),
     InUse,
     NoSerial,
+    /// a USB drive that already holds something: only an empty one is offered as a target
+    UsbNotEmpty,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -261,9 +269,104 @@ pub struct Disk {
     pub refusal: Option<Refusal>,
     /// changes when the disk is unplugged and another takes its name
     pub generation: String,
+    /// the first partition holds EFI/BOOT/BOOTX64.EFI: an installation is only finished when the loader is there
+    pub loader: bool,
+}
+
+/// Where an installation goes on the chosen drive.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub enum Place {
+    /// the whole drive, erased
+    Whole,
+    /// into free space (or one empty partition) of a drive that keeps everything else it has
+    Beside(Region),
+}
+
+/// A stretch of a drive an installation can go in, in bytes from the start of the drive, on 1 MiB boundaries.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Region {
+    pub start: u64,
+    pub size: u64,
+    /// the number of an empty partition that is replaced; None for free space
+    pub partition: Option<u32>,
+}
+
+/// The smallest stretch of free space an installation fits in: boot partition, the smallest macOS, the build area and
+/// a little to spare.
+pub const REGION_MIN: u64 = ESP_SIZE + MACOS_MIN + SCRATCH_SIZE + GIB;
+
+/// The first and last sector the table itself leaves usable on a disk of this size (GPT, 128 entries).
+fn usable_bytes(size: u64) -> (u64, u64) {
+    (34 * 512, size.saturating_sub(34 * 512))
 }
 
 impl Disk {
+    /// The reason this drive may not be installed beside other systems, if there is one. A drive that is too small
+    /// for a whole install is judged by its free space instead, so that refusal does not count here.
+    pub fn beside_refusal(&self) -> Option<Refusal> {
+        match &self.refusal {
+            Some(Refusal::TooSmall { .. }) | None => None,
+            Some(r) => Some(r.clone()),
+        }
+    }
+
+    /// Stretches of this drive an installation can go in without touching anything: free space, and empty
+    /// partitions of installable size. Empty unless the drive is internal, has a plain GPT and nothing refuses it.
+    pub fn regions(&self) -> Vec<Region> {
+        if self.table != "GPT" || self.beside_refusal().is_some() || !matches!(self.bus, Bus::Nvme | Bus::Sata) {
+            return vec![];
+        }
+        let (lo_limit, hi_limit) = usable_bytes(self.size);
+        let mut parts: Vec<&Part> = self.parts.iter().collect();
+        parts.sort_by_key(|p| p.start);
+        let mut out = vec![];
+        let mut cur = lo_limit;
+        let end_mark = Part { number: 0, start: hi_limit, size: 0, kind: String::new(), name: String::new(), fs: String::new(), label: String::new(), reserved: false, blank: false };
+        for p in parts.iter().copied().chain(std::iter::once(&end_mark)) {
+            let lo = cur.div_ceil(MIB) * MIB;
+            let hi = p.start.min(hi_limit) / MIB * MIB;
+            if hi > lo && hi - lo >= REGION_MIN {
+                out.push(Region { start: lo, size: hi - lo, partition: None });
+            }
+            cur = cur.max(p.start + p.size);
+        }
+        for p in &self.parts {
+            if !p.reserved && p.blank && p.size >= REGION_MIN && p.number > 0 {
+                out.push(Region { start: p.start, size: p.size, partition: Some(p.number) });
+            }
+        }
+        out
+    }
+
+    /// What stays exactly as it is when installing into `region`: every partition but the one being replaced.
+    pub fn kept(&self, region: &Region) -> Vec<&Part> {
+        self.parts.iter().filter(|p| Some(p.number) != region.partition).collect()
+    }
+
+    /// An installation that was started on this drive and never finished: its table is exactly the partitions this
+    /// installer (or the text one) names, nothing else, and nothing in them that is not ours. Two states count: the
+    /// three partitions with the build area still there, and the final table (boot and macOS partition) whose loader was
+    /// never put on the boot partition.
+    pub fn is_unfinished(&self) -> bool {
+        if self.table != "GPT" {
+            return false;
+        }
+        let names = |n: [&str; 3]| self.parts.iter().map(|p| p.name.as_str()).eq(n);
+        let numbered = |k: u32| self.parts.iter().map(|p| p.number).eq(1..=k);
+        let ours = |p: &Part, kinds: &[&str], fs: &[&str]| kinds.contains(&p.kind.as_str()) && fs.contains(&p.fs.as_str());
+        let new_names = [crate::gpt::NAME_ESP, crate::gpt::NAME_MACOS, crate::gpt::NAME_BUILD];
+        match self.parts.len() {
+            3 if numbered(3) && (names(new_names) || names(crate::gpt::OLD_NAMES)) => {
+                let unfinished_kind = ["Linux filesystem", "Encrypted Linux"];
+                ours(&self.parts[0], &unfinished_kind, &["", "FAT32"]) && ours(&self.parts[1], &unfinished_kind, &["", "APFS"]) && ours(&self.parts[2], &unfinished_kind, &[""])
+            }
+            2 if numbered(2) && self.parts.iter().map(|p| p.name.as_str()).eq([new_names[0], new_names[1]]) => {
+                !self.loader && ours(&self.parts[0], &["EFI system"], &["", "FAT32"]) && ours(&self.parts[1], &["APFS"], &["", "APFS"])
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty() && self.systems.is_empty()
     }
@@ -351,6 +454,26 @@ pub fn layout_with(disk_size: u64, macos: Option<u64>) -> Option<Layout> {
         return None;
     }
     Some(Layout { esp: ESP_SIZE, macos, scratch: disk_size - ESP_SIZE - macos - 4 * MIB })
+}
+
+/// The layout inside a stretch of `size` bytes of a drive that keeps other things (the room is the stretch itself, and
+/// the table needs no margin there). `macos` as for `layout_with`.
+pub fn layout_beside(size: u64, macos: Option<u64>) -> Option<Layout> {
+    if size < REGION_MIN {
+        return None;
+    }
+    let room = ((size - ESP_SIZE - SCRATCH_SIZE) / GIB * GIB).min(MACOS_MAX);
+    let default = (room / 2 / GIB * GIB).clamp((64 * GIB).min(room), (256 * GIB).min(room));
+    let macos = macos.unwrap_or(default) / GIB * GIB;
+    if !(MACOS_MIN..=room).contains(&macos) {
+        return None;
+    }
+    Some(Layout { esp: ESP_SIZE, macos, scratch: size - ESP_SIZE - macos })
+}
+
+/// The most macOS can get in a stretch of this size.
+pub fn macos_room_beside(size: u64) -> Option<u64> {
+    (size >= REGION_MIN).then(|| ((size - ESP_SIZE - SCRATCH_SIZE) / GIB * GIB).min(MACOS_MAX))
 }
 
 pub fn layout_for(disk_size: u64) -> Option<Layout> {
@@ -507,11 +630,15 @@ pub struct Install {
     pub cooling: crate::cooling::Cooling,
     /// the reading nearest its limit, for the debug port
     pub hottest: Option<crate::cooling::Reading>,
+    /// where on the drive it goes: the whole drive, or beside what is there
+    pub place: Place,
+    /// the copy of the log on the installer's USB drive, once the installation ended: the file's name, or why not
+    pub log_copy: Option<Result<String, String>>,
 }
 
 impl Default for Install {
     fn default() -> Self {
-        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None }
+        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None, place: Place::Whole, log_copy: None }
     }
 }
 
@@ -557,8 +684,18 @@ impl Log {
     }
 }
 
+/// Erasing a drive that holds only an unfinished installation ("Start over"), by the drive's id.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub enum StartOver {
+    Idle,
+    Running(String),
+    Done(String),
+    Failed(String, String),
+}
+
 // ---- everything ------------------------------------------------------------------------------------------
 pub struct State {
+    pub start_over: StartOver,
     pub net: NetState,
     pub hw: HwCheck,
     pub licence: Licence,
@@ -575,7 +712,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), log: Log::default(), events: VecDeque::new(), next_event: 0 }
+        State { start_over: StartOver::Idle, net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), log: Log::default(), events: VecDeque::new(), next_event: 0 }
     }
 }
 
@@ -641,5 +778,166 @@ mod size_tests {
         assert!(macos_room(100 * 1_000_000_000).is_none());
         let peak = 524 * GIB / 10; // 52.4 GiB
         assert!(SCRATCH_SIZE * 85 / 100 >= peak, "the build area keeps 15 % above the measured peak");
+    }
+}
+
+/// The file a copy of the log gets on the installer's USB drive: `anathema-20261219-141530-done.log`, in UTC, with why
+/// it was saved (`done`, `stopped`, `poweroff`).
+pub fn log_file_name(unix_secs: u64, reason: &str) -> String {
+    let (days, rest) = ((unix_secs / 86_400) as i64, unix_secs % 86_400);
+    // civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let reason: String = reason.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    format!("anathema-{year:04}{month:02}{day:02}-{:02}{:02}{:02}-{reason}.log", rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+
+    fn gpt_disk(parts: Vec<Part>, size: u64) -> Disk {
+        Disk { id: "nvme0n1".into(), model: "Test".into(), serial: "S1".into(), size, bus: Bus::Nvme, rotational: false, table: "GPT".into(), parts, systems: vec![], refusal: None, generation: "1".into(), loader: false }
+    }
+    fn part(number: u32, start_gib: u64, gib: u64, kind: &str, name: &str, fs: &str) -> Part {
+        Part { number, start: start_gib * GIB, size: gib * GIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: String::new(), reserved: kind == "EFI system" || kind == "Microsoft reserved" || kind == "Windows recovery", blank: false }
+    }
+
+    #[test]
+    fn free_space_after_windows_is_offered_and_the_windows_partitions_are_kept() {
+        let d = gpt_disk(vec![part(1, 0, 1, "EFI system", "", "FAT32"), part(2, 1, 99, "Microsoft basic data", "", "NTFS")], 512 * GIB);
+        let r = d.regions();
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].start, r[0].partition), (100 * GIB, None));
+        assert!(r[0].size >= REGION_MIN && r[0].start + r[0].size <= d.size - 34 * 512);
+        assert_eq!(r[0].start % MIB, 0);
+        assert_eq!(r[0].size % MIB, 0);
+        assert_eq!(d.kept(&r[0]).len(), 2);
+    }
+
+    #[test]
+    fn too_little_free_space_offers_nothing() {
+        // 100 GiB of space left is not enough for 200 MiB + 40 + 64 + 1 GiB
+        let d = gpt_disk(vec![part(1, 0, 400, "Microsoft basic data", "", "NTFS")], 500 * GIB + MIB * 2);
+        assert!(d.regions().is_empty());
+        let d = gpt_disk(vec![part(1, 0, 400, "Microsoft basic data", "", "NTFS")], 506 * GIB);
+        assert_eq!(d.regions().len(), 1, "106 GiB free is enough");
+    }
+
+    #[test]
+    fn a_gap_in_the_middle_counts_and_the_biggest_gaps_are_all_listed() {
+        let d = gpt_disk(vec![part(1, 0, 10, "Microsoft basic data", "", "NTFS"), part(2, 200, 50, "Linux filesystem", "", "ext4")], 600 * GIB);
+        let r = d.regions();
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].start, r[0].size), (10 * GIB, 190 * GIB));
+        assert_eq!(r[1].start, 250 * GIB);
+    }
+
+    #[test]
+    fn only_a_plain_internal_gpt_drive_is_offered() {
+        let base = vec![part(1, 0, 10, "Microsoft basic data", "", "NTFS")];
+        let mut d = gpt_disk(base.clone(), 600 * GIB);
+        assert!(!d.regions().is_empty());
+        d.table = "MBR".into();
+        assert!(d.regions().is_empty(), "MBR");
+        let mut d = gpt_disk(base.clone(), 600 * GIB);
+        d.bus = Bus::Usb;
+        assert!(d.regions().is_empty(), "USB");
+        let mut d = gpt_disk(base.clone(), 600 * GIB);
+        d.bus = Bus::Virtual;
+        assert!(d.regions().is_empty(), "the text installer takes nvme and sata only");
+        for r in [Refusal::BootMedium, Refusal::External, Refusal::ReadOnly, Refusal::Sector(4096), Refusal::InUse, Refusal::NoSerial] {
+            let mut d = gpt_disk(base.clone(), 600 * GIB);
+            d.refusal = Some(r.clone());
+            assert!(d.regions().is_empty(), "{r:?}");
+        }
+        let mut d = gpt_disk(base, 600 * GIB);
+        d.refusal = Some(Refusal::TooSmall { need: DISK_MIN });
+        assert!(!d.regions().is_empty(), "too small to erase and install is judged by free space instead");
+    }
+
+    #[test]
+    fn an_empty_big_partition_can_be_replaced_but_never_a_system_one() {
+        let mut empty = part(3, 100, 150, "Microsoft basic data", "", "");
+        empty.blank = true;
+        let mut esp = part(1, 0, 200, "EFI system", "", "");
+        esp.blank = true; // looks empty, still never offered
+        let d = gpt_disk(vec![esp, part(2, 200, 100, "Microsoft basic data", "", "NTFS")], 300 * GIB);
+        assert!(d.regions().is_empty());
+        let d = gpt_disk(vec![part(1, 0, 10, "EFI system", "", "FAT32"), empty.clone(), part(2, 250, 49, "Microsoft basic data", "", "NTFS")], 300 * GIB);
+        let r = d.regions();
+        let Some(rep) = r.iter().find(|r| r.partition == Some(3)) else { panic!("no replace option: {r:?}") };
+        assert_eq!((rep.start, rep.size), (100 * GIB, 150 * GIB));
+        assert_eq!(d.kept(rep).len(), 2, "the partition being replaced is not in what is kept");
+        empty.fs = "ext4".into();
+        empty.blank = false;
+        let d = gpt_disk(vec![empty], 300 * GIB);
+        assert!(d.regions().iter().all(|r| r.partition.is_none()));
+    }
+
+    #[test]
+    fn layouts_inside_a_region_leave_no_margin_and_respect_the_minimum() {
+        let size = 150 * GIB;
+        let l = layout_beside(size, None).unwrap();
+        assert_eq!(l.esp + l.macos + l.scratch, size);
+        assert!(l.scratch >= SCRATCH_SIZE);
+        assert!(l.macos >= MACOS_MIN);
+        assert!(layout_beside(REGION_MIN - MIB, None).is_none());
+        assert_eq!(layout_beside(REGION_MIN, Some(MACOS_MIN)).map(|l| l.macos), Some(MACOS_MIN));
+        assert!(layout_beside(REGION_MIN, Some(MACOS_MIN + 5 * GIB)).is_none(), "more than fits");
+        assert_eq!(macos_room_beside(REGION_MIN), Some(41 * GIB));
+    }
+
+    #[test]
+    fn unfinished_means_exactly_our_partitions_and_nothing_of_anyone_elses() {
+        let ours3 = |names: [&str; 3]| vec![part(1, 0, 1, "Linux filesystem", names[0], "FAT32"), part(2, 1, 60, "Linux filesystem", names[1], "APFS"), part(3, 61, 64, "Encrypted Linux", names[2], "")];
+        let new = ["Anathema EFI", "Anathema macOS", "Anathema build"];
+        assert!(gpt_disk(ours3(new), 200 * GIB).is_unfinished());
+        assert!(gpt_disk(ours3(["EFI System Partition", "macOS", "anathema-build"]), 200 * GIB).is_unfinished(), "the GUI's earlier names");
+        // anything else on the drive, or a foreign file system in one of ours, and it is not offered
+        let mut p = ours3(new);
+        p.push(part(4, 130, 10, "Microsoft basic data", "", "NTFS"));
+        assert!(!gpt_disk(p, 200 * GIB).is_unfinished());
+        let mut p = ours3(new);
+        p[1].fs = "NTFS".into();
+        assert!(!gpt_disk(p, 200 * GIB).is_unfinished());
+        let mut p = ours3(new);
+        p[2].fs = "ext4".into();
+        assert!(!gpt_disk(p, 200 * GIB).is_unfinished());
+        let mut p = ours3(new);
+        p[0].name = "Backup".into();
+        assert!(!gpt_disk(p, 200 * GIB).is_unfinished());
+        let mut p = ours3(new);
+        p[1].kind = "Microsoft basic data".into();
+        assert!(!gpt_disk(p, 200 * GIB).is_unfinished());
+        let mut d = gpt_disk(ours3(new), 200 * GIB);
+        d.table = "MBR".into();
+        assert!(!d.is_unfinished());
+    }
+
+    #[test]
+    fn a_final_table_without_its_loader_is_unfinished_and_with_it_is_a_system() {
+        let two = || vec![part(1, 0, 1, "EFI system", "Anathema EFI", "FAT32"), part(2, 1, 60, "APFS", "Anathema macOS", "APFS")];
+        let mut d = gpt_disk(two(), 200 * GIB);
+        assert!(d.is_unfinished());
+        d.loader = true;
+        assert!(!d.is_unfinished());
+        let mut p = two();
+        p[0].name = "EFI System Partition".into();
+        assert!(!gpt_disk(p, 200 * GIB).is_unfinished(), "the old names were only ever used with the build area");
+    }
+
+    #[test]
+    fn log_files_are_named_by_time_and_reason() {
+        assert_eq!(log_file_name(0, "done"), "anathema-19700101-000000-done.log");
+        assert_eq!(log_file_name(1_797_000_000, "stopped"), "anathema-20261211-144000-stopped.log");
+        assert_eq!(log_file_name(1_582_934_400 + 3661, "po/wer off"), "anathema-20200229-010101-poweroff.log");
     }
 }

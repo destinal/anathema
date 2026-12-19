@@ -706,21 +706,30 @@ impl App {
             return w::waiting(ui, "Looking for drives…", "This takes a few seconds.");
         }
         let disks = self.snap.disks.clone();
-        let usable = disks.iter().filter(|d| d.refusal.is_none()).count();
+        let offered = |d: &Disk| d.refusal.is_none() || !d.regions().is_empty();
+        let usable = disks.iter().filter(|d| offered(d)).count();
         if disks.is_empty() {
             w::notice(ui, Tone::Note, "No drives found.", "This PC shows no internal drive. If it has one, its storage may be set to RAID in the PC’s setup screen (BIOS): switch that to AHCI and start again, or choose Look again.", |_| {});
             return;
         }
-        w::para(ui, Type::Title, INK, format!("Choose the drive macOS goes on. It needs a whole internal drive of {} or more. Nothing is erased until you confirm.", human_size(DISK_MIN)));
+        w::para(ui, Type::Title, INK, format!("Choose where macOS goes: a whole drive of {} or more, which is erased, or {} of free space on a drive that has another system, which keeps everything else. Nothing changes until you confirm.", human_size(DISK_MIN), human_size(REGION_MIN)));
         if usable == 1 && self.disk_choice.is_none() {
-            // with one candidate there is nothing to choose; erasing still takes the confirmation
-            self.disk_choice = disks.iter().find(|d| d.refusal.is_none()).map(|d| d.id.clone());
+            // with one candidate there is nothing to choose; installing still takes the confirmation
+            if let Some(d) = disks.iter().find(|d| offered(d)) {
+                self.choose_disk(d);
+            }
         }
+        let layout_now = self.chosen_layout();
+        let place_now = self.chosen_place();
+        let mut new_beside = self.beside;
+        let mut picked: Option<Disk> = None;
+        let mut start_over: Option<Disk> = None;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = S8;
             for d in &disks {
-                let ok = d.refusal.is_none();
+                let ok = offered(d);
                 let selected = self.disk_choice.as_deref() == Some(&d.id) && ok;
+                let regions = d.regions();
                 let (r, _) = w::card(ui, ("disk", &d.id), &d.friendly(), selected, ok, |ui| {
                     ui.spacing_mut().item_spacing.y = S4;
                     ui.horizontal(|ui| {
@@ -734,28 +743,78 @@ impl App {
                             w::text_nowrap(ui, Type::SysBodyBold, if ok { INK } else { MUTED }, if !ok { "Unavailable" } else if selected { "Selected" } else { "Select" });
                         });
                     });
-                    if let Some(why) = &d.refusal {
+                    if let Some(why) = d.refusal.as_ref().filter(|_| !ok) {
                         w::text(ui, Type::Small, MUTED, refusal_text(why));
                     } else {
                         disk_map(ui, d, selected);
-                        if let (true, Some(l)) = (selected, self.chosen_layout()) {
-                            w::text_nowrap(ui, Type::SysLabel, INK2, format!("After installing: macOS {}{SEP}free {}", human_size(l.macos), human_size(d.size - l.esp - l.macos)));
+                        if let (true, Some(l)) = (selected, layout_now) {
+                            let left = match &place_now {
+                                Place::Beside(reg) => reg.size - l.esp - l.macos,
+                                Place::Whole => d.size - l.esp - l.macos,
+                            };
+                            w::text_nowrap(ui, Type::SysLabel, INK2, format!("After installing: macOS {}{SEP}free {}", human_size(l.macos), human_size(left)));
+                        }
+                        if selected && d.bus == Bus::Usb {
+                            w::text(ui, Type::Small, MUTED, "This is a USB drive. Keep it plugged in until the installation is done. Afterwards, start the PC from it through the boot menu.");
                         }
                     }
                 });
-                if r.clicked() {
-                    self.disk_choice = Some(d.id.clone());
+                if r.clicked() && ok && self.disk_choice.as_deref() != Some(&d.id) {
+                    picked = Some(d.clone());
+                }
+                // what a card cannot hold, because a card is one big button: the choices under the chosen drive
+                if selected && !regions.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(S12);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = S4;
+                            w::text(ui, Type::Small, INK2, "How to install on this drive:");
+                            for (i, reg) in regions.iter().enumerate() {
+                                let mut on = new_beside == Some(i);
+                                let label = if reg.partition.is_some() {
+                                    format!("Use the empty section of {}. Everything else on the drive stays as it is.", human_size(reg.size))
+                                } else {
+                                    format!("Use {} of free space. Everything on the drive stays as it is.", human_size(reg.size))
+                                };
+                                if w::tick(ui, &mut on, &label).clicked() {
+                                    new_beside = Some(i);
+                                }
+                            }
+                            if d.refusal.is_none() {
+                                let mut on = new_beside.is_none();
+                                if w::tick(ui, &mut on, "Erase the whole drive and use all of it. Everything on it is deleted.").clicked() {
+                                    new_beside = None;
+                                }
+                            }
+                        });
+                    });
+                }
+                if d.is_unfinished() && matches!(d.refusal, None | Some(Refusal::InUse)) && w::link(ui, "Start over…").clicked() {
+                    start_over = Some(d.clone());
                 }
             }
         });
-        match (self.chosen_disk(), self.chosen_layout()) {
-            (Some(d), Some(l)) => {
+        self.beside = new_beside;
+        if let Some(d) = picked {
+            self.choose_disk(&d);
+        }
+        if let Some(d) = start_over {
+            self.start_over_asked = false;
+            self.dialog = Dialog::StartOver(Box::new(d));
+        }
+        match (self.chosen_disk(), self.chosen_layout(), self.chosen_place()) {
+            (Some(_), Some(l), place) => {
                 // one line and a way to change it: not a question of its own
-                let free = d.size - l.esp - l.macos;
-                let all = Some(l.macos) == macos_room(d.size);
+                let (total, room) = match &place {
+                    Place::Beside(r) => (r.size, macos_room_beside(r.size)),
+                    Place::Whole => (self.chosen_disk().map(|d| d.size).unwrap_or(0), self.chosen_disk().and_then(|d| macos_room(d.size))),
+                };
+                let free = total - l.esp - l.macos;
+                let all = Some(l.macos) == room;
+                let (where_, rest) = if matches!(place, Place::Beside(_)) { ("the free space", "stays free") } else { ("this drive", "stays free") };
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = S8;
-                    w::text(ui, Type::Small, INK2, if all { format!("macOS gets {}, as much as fits on this drive.", human_size(l.macos)) } else { format!("macOS gets {} of this drive, and {} stays free.", human_size(l.macos), human_size(free)) });
+                    w::text(ui, Type::Small, INK2, if all { format!("macOS gets {}, as much as fits in {where_}.", human_size(l.macos)) } else { format!("macOS gets {} of {where_}, and {} {rest}.", human_size(l.macos), human_size(free)) });
                     if w::link(ui, "Change").clicked() {
                         self.size_text = format!("{:.0}", l.macos as f64 / 1e9);
                         self.dialog = Dialog::Size;
@@ -773,7 +832,7 @@ impl App {
             self.dialog = Dialog::None;
             return;
         };
-        let (Some(room), Some(def)) = (macos_room(d.size), macos_default(d.size)) else { return };
+        let Some((room, def)) = self.macos_limits() else { return };
         let gb = |b: u64| (b as f64 / 1e9).floor() as u64;
         let (min_gb, max_gb) = ((MACOS_MIN as f64 / 1e9).ceil() as u64, gb(room));
         let custom = !matches!(self.macos_size, None | Some(u64::MAX));
@@ -920,7 +979,8 @@ impl App {
                 w::notice(ui, Tone::Warn, f.0, &f.1, |_| {});
             }
             Phase::Stopped => {
-                w::notice(ui, Tone::Note, "You stopped the installation.", "The drive was erased and has no system on it. To install, start this PC from the installer again.", |_| {});
+                let text = if matches!(i.place, Place::Beside(_)) { "The space that was set aside for macOS is empty and has no system on it. Everything else on the drive is as it was. To install, start this PC from the installer again." } else { "The drive was erased and has no system on it. To install, start this PC from the installer again." };
+                w::notice(ui, Tone::Note, "You stopped the installation.", text, |_| {});
             }
             _ => {
                 let line = match i.active() {
@@ -981,7 +1041,11 @@ impl App {
             w::para(ui, Type::Body, INK2, "Keep this PC awake and plugged in. Nothing more is needed from you until it is done.");
         } else if failed {
             let erased = i.failure.as_ref().is_some_and(|f| f.disk_erased);
-            w::para(ui, Type::Small, MUTED, if erased { "The drive has been erased and has no system on it yet. What was downloaded and finished is kept." } else { "Nothing on the drive was changed." });
+            let beside = matches!(i.place, Place::Beside(_));
+            w::para(ui, Type::Small, MUTED, if erased && beside { "The space set aside for macOS has no system in it yet. Everything else on the drive is as it was. What was downloaded and finished is kept." } else if erased { "The drive has been erased and has no system on it yet. What was downloaded and finished is kept." } else { "Nothing on the drive was changed." });
+        }
+        if let Some(Ok(_)) = &i.log_copy {
+            w::para(ui, Type::Small, MUTED, "A copy of the log is on the installer’s USB drive, in the folder called logs. It has no passwords in it.");
         }
     }
 
@@ -1024,11 +1088,21 @@ impl App {
         w::rule(ui);
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = S8;
-            w::numbered(ui, 1, "Restart, and take out the installer’s USB drive.", "Pull it out when the screen goes dark, so the PC starts from its own drive. If you started over the network, there is nothing to remove.");
+            if i.disk.as_ref().is_some_and(|d| d.bus == Bus::Usb) {
+                w::numbered(ui, 1, "Restart, and start from your new USB drive.", "Take out the installer’s USB drive when the screen goes dark. Then press the PC’s boot-menu key as it starts (F12 on most PCs) and choose the drive you installed to.");
+            } else {
+                w::numbered(ui, 1, "Restart, and take out the installer’s USB drive.", "Pull it out when the screen goes dark, so the PC starts from its own drive. If you started over the network, there is nothing to remove.");
+            }
             w::numbered(ui, 2, "Give the first start a few minutes.", "macOS sets itself up the first time. The screen may stay on the progress bar for a while.");
             let us = self.layout_id == "us";
             w::numbered(ui, 3, &format!("Log in as {user}."), if us { "Use the password you chose here." } else { "Use the password you chose here. macOS starts with the US keyboard layout until you change it in System Settings, so some keys may type other characters than they did here." });
         });
+        if matches!(i.place, Place::Beside(_)) {
+            w::para(ui, Type::Small, INK2, "Everything else on the drive was left as it was. The PC opens macOS this one time. After that it starts what it always did; to open macOS again, choose it in the PC’s boot menu.");
+        }
+        if let Some(Ok(_)) = &i.log_copy {
+            w::para(ui, Type::Small, MUTED, "A copy of the log is on the installer’s USB drive, in the folder called logs. It has no passwords in it.");
+        }
         // What will not work is said once more, plainly; then what to do if the PC does not start macOS, and where
         // help is. Nothing here that only worries.
         let rows: Vec<Row> = self.snap.hw.items.iter().map(describe).filter(|r| r.status == Support::Unsupported).collect();
@@ -1192,7 +1266,8 @@ fn contents(d: &Disk) -> String {
 fn refusal_text(r: &Refusal) -> String {
     match r {
         Refusal::BootMedium => "This is the installer’s own USB drive.".into(),
-        Refusal::External => "This is a removable drive. macOS goes on an internal one.".into(),
+        Refusal::External => "This is a removable drive. macOS goes on an internal drive, or on an empty USB drive.".into(),
+        Refusal::UsbNotEmpty => "There are files on this USB drive. Only an empty USB drive can be used: macOS would erase them.".into(),
         Refusal::TooSmall { need } => format!("Use a drive of {} or larger.", human_size(*need)),
         Refusal::ReadOnly => "This drive can’t be written to right now. It may be read-only.".into(),
         Refusal::Sector(_) => "This drive uses a sector size the installer can’t write.".into(),
@@ -1214,9 +1289,23 @@ fn part_label(p: &Part) -> String {
     format!("{what}, {}", human_size(p.size))
 }
 
+/// What installing into `region` leaves alone, in the user's terms: every section but the empty one that is replaced.
+pub fn what_is_kept(d: &Disk, region: &Region) -> Vec<String> {
+    let mut parts = d.kept(region);
+    parts.sort_by(|a, b| b.size.cmp(&a.size));
+    let mut v: Vec<String> = d.systems.iter().filter(|s| s.as_str() != UNFINISHED).map(|s| format!("{s}, with everything stored in it.")).collect();
+    for p in parts.iter().take(5) {
+        v.push(format!("{}.", part_label(p)));
+    }
+    if parts.len() > 5 {
+        v.push(format!("{} more sections of the drive.", parts.len() - 5));
+    }
+    v
+}
+
 /// What erasing this drive destroys, in the user's terms.
 pub fn what_is_lost(d: &Disk) -> Vec<String> {
-    if d.systems.iter().any(|s| s == UNFINISHED) {
+    if d.systems.len() == 1 && d.systems[0] == UNFINISHED {
         return vec!["An installation of macOS that was started on this drive and never finished. Nothing on it can be used as it is.".to_string()];
     }
     let mut v: Vec<String> = d.systems.iter().map(|s| format!("{s}, and everything stored in it.")).collect();

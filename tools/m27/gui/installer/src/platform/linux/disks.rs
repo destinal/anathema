@@ -196,10 +196,21 @@ fn fat32_boot_names(f: &File, off: u64) -> Vec<String> {
     for (name, first, dir) in entries(root) {
         names.push(name.clone());
         if name == "EFI" && dir {
-            names.extend(entries(first).into_iter().filter(|(n, ..)| !n.starts_with('.')).map(|(n, ..)| format!("EFI/{n}")));
+            let efi = entries(first);
+            names.extend(efi.iter().filter(|(n, ..)| !n.starts_with('.')).map(|(n, ..)| format!("EFI/{n}")));
+            // the loader is a file in EFI/BOOT: whether it is there says whether an installation was finished
+            if let Some((_, boot, true)) = efi.iter().find(|(n, _, d)| n == "BOOT" && *d) {
+                names.extend(entries(*boot).into_iter().filter(|(n, ..)| !n.starts_with('.')).map(|(n, ..)| format!("EFI/BOOT/{n}")));
+            }
         }
     }
     names
+}
+
+/// The first and the last megabyte of a range are zeros: no file system, volume or RAID signature of any kind.
+fn zero_ends(f: &File, start: u64, size: u64) -> bool {
+    let mut b = vec![0u8; MIB as usize];
+    [start, start + size - MIB].iter().all(|&off| f.read_at(&mut b, off).is_ok_and(|n| n == b.len()) && b.iter().all(|&x| x == 0))
 }
 
 fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
@@ -229,11 +240,16 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
             }
             let pname: String = char::decode_utf16(e[56..128].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0)).map(|c| c.unwrap_or('?')).collect();
             let (fs, label) = probe(&f, first * 512);
-            let kind = gpt_kind(&guid(&e[..16])).to_string();
+            let raw_kind = guid(&e[..16]);
+            let kind = gpt_kind(&raw_kind).to_string();
             if fs == "FAT32" {
                 boot_names.extend(fat32_boot_names(&f, first * 512));
             }
-            parts.push(Part { number: i as u32 + 1, start: first * 512, size: (last - first + 1) * 512, kind, name: pname, fs, label });
+            let reserved = crate::gpt::KEEP_TYPES.contains(&raw_kind.as_str());
+            let size = (last - first + 1) * 512;
+            // only worth reading for a partition big enough to hold an installation, and never a reserved one
+            let blank = !reserved && size >= REGION_MIN && fs.is_empty() && zero_ends(&f, first * 512, size);
+            parts.push(Part { number: i as u32 + 1, start: first * 512, size, kind, name: pname, fs, label, reserved, blank });
         }
     } else if head[510] == 0x55 && head[511] == 0xAA && head[446..510].chunks_exact(16).any(|e| e[4] != 0) && probe(&f, 0).0.is_empty() {
         table = "MBR".to_string();
@@ -248,7 +264,7 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
             if fs == "FAT32" {
                 boot_names.extend(fat32_boot_names(&f, first * 512));
             }
-            parts.push(Part { number: i as u32 + 1, start: first * 512, size: count * 512, kind: mbr_kind(t).to_string(), name: String::new(), fs, label });
+            parts.push(Part { number: i as u32 + 1, start: first * 512, size: count * 512, kind: mbr_kind(t).to_string(), name: String::new(), fs, label, reserved: false, blank: false });
         }
     } else {
         // no table: perhaps one file system on the whole drive
@@ -257,7 +273,7 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
             return (String::new(), vec![], vec![]);
         }
         table = "none".to_string();
-        parts.push(Part { number: 0, start: 0, size, kind: String::new(), name: String::new(), fs, label });
+        parts.push(Part { number: 0, start: 0, size, kind: String::new(), name: String::new(), fs, label, reserved: false, blank: false });
     }
     (table, parts, boot_names)
 }
@@ -267,7 +283,9 @@ fn systems(parts: &[Part], boot: &[String]) -> Vec<String> {
     let has = |n: &str| boot.iter().any(|b| b == n);
     // The installer's own layout with its build area still in the table: an installation that was started here and
     // never finished (stopped, failed, or the PC lost power). Nothing on it is a system; it is erased like any drive.
-    if parts.iter().any(|p| p.name == "anathema-build") {
+    let ours = |p: &Part| [crate::gpt::NAME_ESP, crate::gpt::NAME_MACOS, crate::gpt::NAME_BUILD].contains(&p.name.as_str()) || crate::gpt::OLD_NAMES.contains(&p.name.as_str());
+    let unfinished = parts.iter().any(|p| p.name == crate::gpt::NAME_BUILD || p.name == crate::gpt::OLD_NAMES[2]);
+    if unfinished && parts.iter().all(ours) {
         return vec![crate::model::UNFINISHED.to_string()];
     }
     let mut v = vec![];
@@ -286,6 +304,10 @@ fn systems(parts: &[Part], boot: &[String]) -> Vec<String> {
         (Some(d), _) => v.push(d),
         (None, true) => v.push("Linux".to_string()),
         _ => {}
+    }
+    if unfinished {
+        // an installation that was started beside other systems and never finished: they are listed first
+        v.push(crate::model::UNFINISHED.to_string());
     }
     v
 }
@@ -329,7 +351,10 @@ pub fn list() -> Vec<Disk> {
         let systems = if boot_names.iter().any(|b| b == "ANATHEMA") && parts.len() == 1 && bus == Bus::Usb { vec!["Anathema installer".to_string()] } else { systems(&parts, &boot_names) };
         let refusal = if name == boot {
             Some(Refusal::BootMedium)
-        } else if bus == Bus::Usb || rd(format!("{base}/removable")) == "1" {
+        } else if bus == Bus::Usb && (!parts.is_empty() || !(table.is_empty() || table == "none")) {
+            // a USB drive is a target only when it is completely empty, like menu 6 of the text installer
+            Some(Refusal::UsbNotEmpty)
+        } else if bus != Bus::Usb && rd(format!("{base}/removable")) == "1" {
             Some(Refusal::External)
         } else if rd(format!("{base}/ro")) == "1" {
             Some(Refusal::ReadOnly)
@@ -344,7 +369,7 @@ pub fn list() -> Vec<Disk> {
         } else {
             None
         };
-        out.push(Disk { id: name.clone(), model, serial, size, bus, rotational: rd(format!("{base}/queue/rotational")) == "1", table: if table == "none" { String::new() } else { table }, parts, systems, refusal, generation: rd(format!("{base}/diskseq")) });
+        out.push(Disk { id: name.clone(), model, serial, size, bus, rotational: rd(format!("{base}/queue/rotational")) == "1", table: if table == "none" { String::new() } else { table }, parts, systems, refusal, generation: rd(format!("{base}/diskseq")), loader: boot_names.iter().any(|b| b == "EFI/BOOT/BOOTX64.EFI") });
     }
     // what can be used first, then the rest; biggest first within each
     out.sort_by(|a, b| (a.refusal.is_some(), std::cmp::Reverse(a.size)).cmp(&(b.refusal.is_some(), std::cmp::Reverse(b.size))));
@@ -400,7 +425,7 @@ mod tests {
 
     #[test]
     fn systems_are_named_the_way_people_name_them() {
-        let p = |kind: &str, fs: &str, gib: u64| Part { number: 1, start: 0, size: gib * GIB, kind: kind.into(), name: String::new(), fs: fs.into(), label: String::new() };
+        let p = |kind: &str, fs: &str, gib: u64| Part { number: 1, start: 0, size: gib * GIB, kind: kind.into(), name: String::new(), fs: fs.into(), label: String::new(), reserved: false, blank: false };
         assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("Microsoft reserved", "", 1), p("Microsoft basic data", "NTFS", 400)], &["EFI".into(), "EFI/MICROSOFT".into(), "EFI/BOOT".into()]), vec!["Windows"]);
         assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("Linux filesystem", "ext4", 200)], &["EFI".into(), "EFI/UBUNTU".into()]), vec!["Ubuntu"]);
         assert_eq!(systems(&[p("Linux filesystem", "Btrfs", 200)], &[]), vec!["Linux"]);
@@ -409,7 +434,7 @@ mod tests {
         assert!(systems(&[p("Linux", "ext4", 1)], &[]).is_empty(), "a small data partition is not a system");
         // the installer's own half-made layout, whatever is in its partitions by now
         let mut build = p("Linux LUKS", "", 300);
-        build.name = "anathema-build".into();
+        build.name = crate::gpt::NAME_BUILD.into();
         assert_eq!(systems(&[p("Linux filesystem", "FAT32", 1), p("Linux filesystem", "APFS", 200), build], &["ANATHEMA".into()]), vec![crate::model::UNFINISHED]);
     }
 

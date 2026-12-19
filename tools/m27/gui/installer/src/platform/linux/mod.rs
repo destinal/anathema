@@ -253,8 +253,14 @@ impl Platform for Linux {
         "/run/anathema/tmp".into()
     }
 
-    fn prepare_target(&self, disk: &Disk, layout: Layout, note: Note) -> Result<Target, String> {
-        target::prepare(disk, layout, note)
+    fn prepare_target(&self, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, String> {
+        target::prepare(disk, layout, place, note)
+    }
+    fn erase_unfinished(&self, disk: &Disk, note: Note) -> Result<(), String> {
+        target::erase_unfinished(disk, note)
+    }
+    fn save_log(&self, reason: &str, text: &str) -> Result<String, String> {
+        target::save_log(reason, text)
     }
     fn scratch_used(&self, _target: &Target) -> u64 {
         target::scratch_used()

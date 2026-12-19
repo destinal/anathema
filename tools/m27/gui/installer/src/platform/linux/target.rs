@@ -2,6 +2,8 @@
 //! area, the finished volume and boot files. Each step checks what it is about to write to.
 
 use super::disks::{self, part_name};
+use crate::efi;
+use crate::gpt::{self, *};
 use crate::model::*;
 use crate::platform::{Note, Target};
 use std::fs::{self, File, OpenOptions};
@@ -18,11 +20,6 @@ pub const ESP_MNT: &str = "/run/anathema/esp";
 pub const LOG_DIR: &str = "anathema-install-log";
 const DM_NAME: &str = "anathema-build";
 const SECTOR: u64 = 512;
-
-const ESP_GUID: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
-const APFS_GUID: &str = "7C3457EF-0000-11AA-AA11-00306543ECAC";
-const LINUX_GUID: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
-const LUKS_GUID: &str = "CA7D7CCB-63ED-4C53-861C-1742536059CC";
 
 fn err<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
     move |e| format!("{what}: {e}")
@@ -45,102 +42,30 @@ fn random(n: usize) -> Result<Vec<u8>, String> {
 
 // ---- GPT -------------------------------------------------------------------------------------------------
 
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut c = !0u32;
-    for &b in data {
-        c ^= b as u32;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
-        }
-    }
-    !c
-}
-
-/// A GUID in the mixed byte order GPT stores.
-fn guid_bytes(s: &str) -> [u8; 16] {
-    let h: Vec<u8> = s.replace('-', "").as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap_or("0"), 16).unwrap_or(0)).collect();
-    let mut b = [0u8; 16];
-    b[0..4].copy_from_slice(&[h[3], h[2], h[1], h[0]]);
-    b[4..6].copy_from_slice(&[h[5], h[4]]);
-    b[6..8].copy_from_slice(&[h[7], h[6]]);
-    b[8..16].copy_from_slice(&h[8..16]);
-    b
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct GptPart {
-    pub kind: &'static str,
-    pub unique: [u8; 16],
-    pub first: u64,
-    pub last: u64,
-    pub name: &'static str,
-}
-
-/// The whole table for a disk of `sectors`: (protective MBR + primary header + entries, entries + backup header).
-pub fn gpt(sectors: u64, disk_guid: [u8; 16], parts: &[GptPart]) -> (Vec<u8>, Vec<u8>) {
-    let mut entries = vec![0u8; 128 * 128];
-    for (i, p) in parts.iter().enumerate() {
-        let e = &mut entries[i * 128..(i + 1) * 128];
-        e[0..16].copy_from_slice(&guid_bytes(p.kind));
-        e[16..32].copy_from_slice(&p.unique);
-        e[32..40].copy_from_slice(&p.first.to_le_bytes());
-        e[40..48].copy_from_slice(&p.last.to_le_bytes());
-        for (k, u) in p.name.encode_utf16().take(36).enumerate() {
-            e[56 + k * 2..58 + k * 2].copy_from_slice(&u.to_le_bytes());
-        }
-    }
-    let header = |this: u64, other: u64, entries_lba: u64| {
-        let mut h = vec![0u8; 512];
-        h[0..8].copy_from_slice(b"EFI PART");
-        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
-        h[12..16].copy_from_slice(&92u32.to_le_bytes());
-        h[24..32].copy_from_slice(&this.to_le_bytes());
-        h[32..40].copy_from_slice(&other.to_le_bytes());
-        h[40..48].copy_from_slice(&34u64.to_le_bytes());
-        h[48..56].copy_from_slice(&(sectors - 34).to_le_bytes());
-        h[56..72].copy_from_slice(&disk_guid);
-        h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
-        h[80..84].copy_from_slice(&128u32.to_le_bytes());
-        h[84..88].copy_from_slice(&128u32.to_le_bytes());
-        h[88..92].copy_from_slice(&crc32(&entries).to_le_bytes());
-        let c = crc32(&h[..92]);
-        h[16..20].copy_from_slice(&c.to_le_bytes());
-        h
-    };
-    let mut front = vec![0u8; 512];
-    // the protective MBR: one partition of type EE over the whole disk
-    front[446 + 1..446 + 4].copy_from_slice(&[0x00, 0x02, 0x00]);
-    front[446 + 4] = 0xEE;
-    front[446 + 5..446 + 8].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
-    front[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
-    front[446 + 12..446 + 16].copy_from_slice(&((sectors - 1).min(0xFFFF_FFFF) as u32).to_le_bytes());
-    front[510] = 0x55;
-    front[511] = 0xAA;
-    front.extend(header(1, sectors - 1, 2));
-    front.extend(&entries);
-    let mut back = entries.clone();
-    back.extend(header(sectors - 1, 1, sectors - 33));
-    (front, back)
-}
-
-/// Where the three partitions go: boot, macOS, and the build area in what is left. All on 1 MiB boundaries.
-pub fn layout_parts(sectors: u64, layout: &Layout, unique: [[u8; 16]; 3], final_types: bool) -> Vec<GptPart> {
+/// Where the three partitions go: boot, macOS, and the build area in what is left of `first..=end` (sectors).
+/// All on 1 MiB boundaries.
+pub fn layout_in(first: u64, end: u64, layout: &Layout, unique: [[u8; 16]; 3], final_types: bool) -> Vec<GptPart> {
     let mib = MIB / SECTOR;
-    let esp_first = mib;
+    let esp_first = first.div_ceil(mib) * mib;
     let esp_last = esp_first + layout.esp / SECTOR - 1;
     let mac_first = (esp_last + 1).div_ceil(mib) * mib;
     let mac_last = mac_first + layout.macos / SECTOR - 1;
     let work_first = (mac_last + 1).div_ceil(mib) * mib;
-    let work_last = (sectors - 34) / mib * mib - 1;
+    let work_last = (end + 1) / mib * mib - 1;
     // until the installation is verified nothing on the disk claims to be bootable
     let mut v = vec![
-        GptPart { kind: if final_types { ESP_GUID } else { LINUX_GUID }, unique: unique[0], first: esp_first, last: esp_last, name: "EFI System Partition" },
-        GptPart { kind: if final_types { APFS_GUID } else { LINUX_GUID }, unique: unique[1], first: mac_first, last: mac_last, name: "macOS" },
+        GptPart { kind: if final_types { ESP_GUID } else { LINUX_GUID }, unique: unique[0], first: esp_first, last: esp_last, name: NAME_ESP },
+        GptPart { kind: if final_types { APFS_GUID } else { LINUX_GUID }, unique: unique[1], first: mac_first, last: mac_last, name: NAME_MACOS },
     ];
     if !final_types {
-        v.push(GptPart { kind: LUKS_GUID, unique: unique[2], first: work_first, last: work_last, name: "anathema-build" });
+        v.push(GptPart { kind: LUKS_GUID, unique: unique[2], first: work_first, last: work_last, name: NAME_BUILD });
     }
     v
+}
+
+/// The same for a whole drive of `sectors`: from the first megabyte to the last one before the backup table.
+pub fn layout_parts(sectors: u64, layout: &Layout, unique: [[u8; 16]; 3], final_types: bool) -> Vec<GptPart> {
+    layout_in(MIB / SECTOR, sectors - 34, layout, unique, final_types)
 }
 
 fn reread(f: &File) {
@@ -277,17 +202,54 @@ fn zero(dev: &File, off: u64, len: u64) -> Result<(), String> {
 
 // ---- the steps ---------------------------------------------------------------------------------------------
 
-/// Checks the drive is still the one that was chosen, wipes what marks its old contents, lays out the three
-/// partitions and mounts the encrypted build area.
-pub fn prepare(disk: &Disk, layout: Layout, note: Note) -> Result<Target, String> {
+fn write_table(dev: &File, t: &Table) -> Result<(), String> {
+    let (front, back) = t.write_bytes();
+    dev.write_all_at(&front, 0).map_err(err("writing the partition table"))?;
+    dev.write_all_at(&back, (t.sectors - 33) * SECTOR).map_err(err("writing the backup partition table"))?;
+    dev.sync_all().map_err(err("flushing"))?;
+    reread(dev);
+    Ok(())
+}
+
+fn read_table(dev: &File, sectors: u64) -> Result<Table, String> {
+    let mut front = vec![0u8; 34 * 512];
+    let mut back = vec![0u8; 33 * 512];
+    dev.read_exact_at(&mut front, 0).map_err(err("reading the partition table"))?;
+    dev.read_exact_at(&mut back, (sectors - 33) * SECTOR).map_err(err("reading the backup partition table"))?;
+    Table::parse(&front, &back, sectors).map_err(|e| format!("the partition table cannot be used: {e}"))
+}
+
+/// True when the first and the last megabyte of the range read as zeros.
+fn zeros_at_both_ends(dev: &File, start: u64, size: u64) -> Result<bool, String> {
+    let mut b = vec![0u8; MIB as usize];
+    for off in [start, start + size - MIB] {
+        dev.read_exact_at(&mut b, off).map_err(err("reading a partition"))?;
+        if b.iter().any(|&x| x != 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn dev_of(disk: &str, n: u32) -> PathBuf {
+    PathBuf::from(format!("/dev/{}", part_name(disk, n)))
+}
+
+/// Checks the drive is still the one that was chosen, lays out the three partitions (wiping the drive, or only adding
+/// them beside what is there) and mounts the encrypted build area.
+pub fn prepare(disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, String> {
     // the last look before the first write
     let now = disks::list();
     let cur = now.iter().find(|d| d.id == disk.id).ok_or("the drive is no longer there")?;
     if !cur.same_as(disk) {
         return Err("the drive is not the one that was chosen (serial, size or model changed)".into());
     }
-    if let Some(r) = &cur.refusal {
-        return Err(format!("the drive may not be used: {r:?}"));
+    let refusal = match place {
+        Place::Whole => cur.refusal.clone(),
+        Place::Beside(region) => cur.beside_refusal().or_else(|| (!cur.regions().contains(region)).then_some(Refusal::InUse)),
+    };
+    if let Some(r) = refusal {
+        return Err(format!("the drive may not be used for this: {r:?}"));
     }
     let path = format!("/dev/{}", disk.id);
     let dev = OpenOptions::new().read(true).write(true).custom_flags_excl().open(&path).map_err(err(&path))?;
@@ -295,30 +257,69 @@ pub fn prepare(disk: &Disk, layout: Layout, note: Note) -> Result<Target, String
     if size != disk.size {
         return Err(format!("the drive's size is {size}, not {}", disk.size));
     }
-    // a drive with data is allowed after the confirmation: what identifies its old contents goes first, so no
-    // stale file system or table is ever found again in the new layout
-    note(&format!("erasing the partition table and signatures of {} partitions", cur.parts.len()));
-    for p in &cur.parts {
-        zero(&dev, p.start, p.size.min(4 * MIB))?;
-        if p.size > 68 * MIB {
-            zero(&dev, p.start + 64 * MIB, MIB)?; // Btrfs keeps a second superblock here
-        }
-        if p.size > 8 * MIB {
-            zero(&dev, p.start + p.size - MIB, MIB)?;
-        }
-    }
-    zero(&dev, 0, 4 * MIB)?;
-    zero(&dev, size - 4 * MIB, 4 * MIB)?;
-    dev.sync_all().map_err(err("flushing"))?;
-
-    note("creating the partitions");
     let r = random(64)?;
-    let unique = [r[0..16].try_into().unwrap(), r[16..32].try_into().unwrap(), r[32..48].try_into().unwrap()];
-    let parts = layout_parts(size / SECTOR, &layout, unique, false);
-    write_gpt(&dev, size / SECTOR, &parts, r[48..64].try_into().unwrap())?;
-    let dev_of = |n: u32| PathBuf::from(format!("/dev/{}", part_name(&disk.id, n)));
-    for (n, p) in parts.iter().enumerate() {
-        let node = dev_of(n as u32 + 1);
+    let unique: [[u8; 16]; 3] = [r[0..16].try_into().unwrap(), r[16..32].try_into().unwrap(), r[32..48].try_into().unwrap()];
+    let numbers = match place {
+        Place::Whole => {
+            // a drive with data is allowed after the confirmation: what identifies its old contents goes first, so no
+            // stale file system or table is ever found again in the new layout
+            note(&format!("erasing the partition table and signatures of {} partitions", cur.parts.len()));
+            for p in &cur.parts {
+                zero(&dev, p.start, p.size.min(4 * MIB))?;
+                if p.size > 68 * MIB {
+                    zero(&dev, p.start + 64 * MIB, MIB)?; // Btrfs keeps a second superblock here
+                }
+                if p.size > 8 * MIB {
+                    zero(&dev, p.start + p.size - MIB, MIB)?;
+                }
+            }
+            zero(&dev, 0, 4 * MIB)?;
+            zero(&dev, size - 4 * MIB, 4 * MIB)?;
+            dev.sync_all().map_err(err("flushing"))?;
+            note("creating the partitions");
+            let parts = layout_parts(size / SECTOR, &layout, unique, false);
+            write_gpt(&dev, size / SECTOR, &parts, r[48..64].try_into().unwrap())?;
+            [1, 2, 3]
+        }
+        Place::Beside(region) => {
+            note(&format!("adding three partitions in {} of free room; the {} existing ones are not touched", human_size(region.size), cur.parts.len() - region.partition.map_or(0, |_| 1)));
+            let before = read_table(&dev, size / SECTOR)?;
+            let mut t = before.clone();
+            let mut replaced = vec![];
+            if let Some(n) = region.partition {
+                // an empty partition the person chose to use: it must still be exactly that, and empty
+                let e = before.used().into_iter().find(|e| e.number == n).ok_or("the empty partition is gone")?;
+                if e.first * SECTOR != region.start || (e.last + 1 - e.first) * SECTOR != region.size || KEEP_TYPES.contains(&e.kind.as_str()) || !zeros_at_both_ends(&dev, region.start, region.size)? {
+                    return Err("the partition that was to be replaced is not empty any more".into());
+                }
+                t.remove(n);
+                replaced.push(n);
+            }
+            let first = region.start / SECTOR;
+            let parts = layout_in(first, first + region.size / SECTOR - 1, &layout, unique, false);
+            let mut nums = [0u32; 3];
+            for (i, p) in parts.iter().enumerate() {
+                nums[i] = t.add(p)?;
+            }
+            // nothing is written unless every old entry is still there, byte for byte
+            if !gpt::others_unchanged(&before, &t, &replaced, &nums) {
+                return Err("the new table would change an existing partition. Nothing was written".into());
+            }
+            write_table(&dev, &t)?;
+            // read back what the drive holds: the old entries must be untouched
+            let after = read_table(&dev, size / SECTOR)?;
+            if !gpt::others_unchanged(&before, &after, &replaced, &nums) {
+                return Err("an existing partition changed while the new ones were added. Stopping".into());
+            }
+            nums
+        }
+    };
+    let parts = match place {
+        Place::Whole => layout_parts(size / SECTOR, &layout, unique, false),
+        Place::Beside(region) => layout_in(region.start / SECTOR, region.start / SECTOR + region.size / SECTOR - 1, &layout, unique, false),
+    };
+    for (n, p) in numbers.iter().zip(&parts) {
+        let node = dev_of(&disk.id, *n);
         wait_for(&node)?;
         let f = File::open(&node).map_err(err("a new partition"))?;
         let want = (p.last - p.first + 1) * SECTOR;
@@ -332,7 +333,7 @@ pub fn prepare(disk: &Disk, layout: Layout, note: Note) -> Result<Target, String
     drop(dev);
     note("opening the encrypted build area");
     let key = random(64)?;
-    let mapped = crypt_open(&dev_of(3), &key)?;
+    let mapped = crypt_open(&dev_of(&disk.id, numbers[2]), &key)?;
     run("mke2fs", &["-q", "-t", "ext4", "-m", "0", "-E", "nodiscard,lazy_itable_init=1,lazy_journal_init=1", "-F", &mapped.display().to_string()])?;
     fs::create_dir_all(WORK).map_err(err(WORK))?;
     // with discard: what the build deletes is given back to the drive (and, in a test VM, to the host)
@@ -344,12 +345,62 @@ pub fn prepare(disk: &Disk, layout: Layout, note: Note) -> Result<Target, String
     // key, and the installer's log goes there while it works. Written through at once (flush), so a PC that goes
     // off without warning leaves the log up to its last seconds.
     note("making the boot partition (the log of this installation is kept on it)");
-    let esp = dev_of(1).display().to_string();
+    let esp = dev_of(&disk.id, numbers[0]).display().to_string();
     run("mkfs.vfat", &["-n", "EFI", &esp])?;
     fs::create_dir_all(ESP_MNT).map_err(err(ESP_MNT))?;
     run("mount", &["-t", "vfat", "-o", "nodev,nosuid,noexec,flush", &esp, ESP_MNT])?;
     fs::create_dir_all(Path::new(ESP_MNT).join(LOG_DIR)).map_err(err("the log folder"))?;
-    Ok(Target { disk: disk.clone(), layout, work: WORK.into(), esp_dev: dev_of(1), macos_dev: dev_of(2) })
+    Ok(Target { disk: disk.clone(), layout, work: WORK.into(), esp_dev: dev_of(&disk.id, numbers[0]), macos_dev: dev_of(&disk.id, numbers[1]), place: place.clone(), numbers, unique })
+}
+
+/// Gives up the build area of an installation that was stopped: its mounts, and its key. Safe to call when there is
+/// nothing to release.
+pub fn release_build_area() {
+    let mounted = |p: &str| fs::read_to_string("/proc/mounts").unwrap_or_default().lines().any(|l| l.split(' ').nth(1) == Some(p));
+    if mounted(ESP_MNT) {
+        let _ = run("umount", &[ESP_MNT]).or_else(|_| run("umount", &["-l", ESP_MNT]));
+    }
+    if mounted(WORK) {
+        let _ = run("umount", &[WORK]).or_else(|_| run("umount", &["-l", WORK]));
+    }
+    let _ = dm(DM_DEV_REMOVE, DM_NAME, None);
+}
+
+/// Menu 9 of the text installer: erase a drive that holds nothing but an unfinished installation of ours. It is looked at
+/// again right before anything is written, and anything that is not exactly that is refused.
+pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
+    release_build_area();
+    let now = disks::list();
+    let cur = now.iter().find(|d| d.id == disk.id).ok_or("the drive is no longer there")?;
+    if !cur.same_as(disk) {
+        return Err("the drive is not the one that was chosen (serial, size or model changed)".into());
+    }
+    if let Some(r) = &cur.refusal {
+        return Err(format!("the drive may not be used: {r:?}"));
+    }
+    if !cur.is_unfinished() {
+        return Err("the drive no longer holds only an unfinished installation".into());
+    }
+    let path = format!("/dev/{}", disk.id);
+    let dev = OpenOptions::new().read(true).write(true).custom_flags_excl().open(&path).map_err(err(&path))?;
+    let size = blk_size(&dev)?;
+    if size != disk.size {
+        return Err(format!("the drive's size is {size}, not {}", disk.size));
+    }
+    note(&format!("erasing the unfinished installation on {} ({} partitions)", disk.model, cur.parts.len()));
+    for p in &cur.parts {
+        zero(&dev, p.start, p.size.min(4 * MIB))?;
+        if p.size > 8 * MIB {
+            zero(&dev, p.start + p.size - MIB, MIB)?;
+        }
+    }
+    zero(&dev, 0, 4 * MIB)?;
+    zero(&dev, size - 4 * MIB, 4 * MIB)?;
+    dev.sync_all().map_err(err("flushing"))?;
+    reread(&dev);
+    unsafe { libc::sync() };
+    note("the drive is blank again");
+    Ok(())
 }
 
 trait Excl {
@@ -397,6 +448,41 @@ pub fn previous_log() -> Option<String> {
         }
     }
     found
+}
+
+/// Where the installer's USB drive is mounted for a moment while a log is copied onto it.
+const STICK_MNT: &str = "/run/anathema/stick";
+
+/// The partition of the installer's own USB drive that carries the label ANATHEMA, if the PC was started from one.
+fn stick_partition() -> Option<PathBuf> {
+    let boot = fs::read_to_string("/run/anathema/boot-disk").ok()?.trim().to_string();
+    if boot.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = fs::read_dir(format!("/sys/block/{boot}")).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(&boot)).collect();
+    parts.sort();
+    parts.into_iter().map(|n| PathBuf::from(format!("/dev/{n}"))).find(|p| File::open(p).map(|f| disks::probe(&f, 0)).is_ok_and(|(fs, label)| fs == "FAT32" && label == "ANATHEMA"))
+}
+
+/// Copies the log to `logs/` on the installer's USB drive, one file per call, named by time and reason. The text is
+/// already free of passwords. The stick is mounted only for this and let go of again.
+pub fn save_log(reason: &str, text: &str) -> Result<String, String> {
+    let part = stick_partition().ok_or("this PC was not started from the installer's USB drive")?;
+    fs::create_dir_all(STICK_MNT).map_err(err(STICK_MNT))?;
+    run("mount", &["-t", "vfat", "-o", "rw,nodev,nosuid,noexec,flush", &part.display().to_string(), STICK_MNT]).map_err(|e| format!("the USB drive cannot be written to ({e})"))?;
+    let result = (|| -> Result<String, String> {
+        let dir = Path::new(STICK_MNT).join("logs");
+        fs::create_dir_all(&dir).map_err(err("the logs folder"))?;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let name = log_file_name(secs, reason);
+        let file = File::create(dir.join(&name)).map_err(err("the log file"))?;
+        std::io::Write::write_all(&mut &file, text.as_bytes()).map_err(err("the log file"))?;
+        file.sync_all().map_err(err("the log file"))?;
+        Ok(name)
+    })();
+    unsafe { libc::sync() };
+    let _ = run("umount", &[STICK_MNT]);
+    result
 }
 
 pub fn scratch_used() -> u64 {
@@ -531,34 +617,78 @@ pub fn finish(target: &Target, ok: bool, note: Note) -> Result<(), String> {
     if size != target.disk.size || disks::list().iter().find(|d| d.id == target.disk.id).is_none_or(|d| d.serial != target.disk.serial) {
         return Err("the drive changed while it was being installed to".into());
     }
+    let sectors = size / SECTOR;
+    let mut table = read_table(&dev, sectors)?;
+    let ours = |t: &Table, i: usize| t.used().into_iter().find(|e| e.unique == target.unique[i]);
+    let Some(build) = ours(&table, 2) else {
+        return Err("the build area's partition is not in the table any more".into());
+    };
     // The build area's blocks are handed back to the drive (TRIM): an SSD gets its spare room back, and what was
     // there is gone for good. A drive that cannot do this says so and nothing is lost by it.
     {
         const BLKDISCARD: libc::c_ulong = 0x1277;
-        let area = layout_parts(size / SECTOR, &target.layout, [[0; 16]; 3], false);
-        let range = [area[2].first * SECTOR, (area[2].last + 1 - area[2].first) * SECTOR];
+        let range = [build.first * SECTOR, (build.last + 1 - build.first) * SECTOR];
         if unsafe { libc::ioctl(dev.as_raw_fd(), BLKDISCARD as libc::Ioctl, &range) } == 0 {
             note("the build area was given back to the drive");
         }
     }
     if ok {
         note("marking the drive bootable");
-        // the same partitions with the same ids, now as what they are; the build area is not among them
-        let mut head = vec![0u8; 34 * 512];
-        dev.read_exact_at(&mut head, 0).map_err(err("reading the partition table"))?;
-        let unique = |n: usize| -> [u8; 16] { head[1024 + n * 128 + 16..1024 + n * 128 + 32].try_into().unwrap() };
-        let disk_guid: [u8; 16] = head[512 + 56..512 + 72].try_into().unwrap();
-        let parts = layout_parts(size / SECTOR, &target.layout, [unique(0), unique(1), unique(2)], true);
         // a few megabytes at the front of the old build area, so nothing there looks like a file system
-        let old = layout_parts(size / SECTOR, &target.layout, [unique(0), unique(1), unique(2)], false);
-        keep(zero(&dev, old[2].first * SECTOR, 4 * MIB));
-        keep(write_gpt(&dev, size / SECTOR, &parts, disk_guid));
+        keep(zero(&dev, build.first * SECTOR, 4 * MIB));
+        let before = table.clone();
+        let (Some(esp), Some(mac)) = (ours(&table, 0), ours(&table, 1)) else {
+            return Err("the boot or macOS partition is not in the table any more".into());
+        };
+        // the same partitions with the same ids, now as what they are; the build area is not among them
+        table.retype(target.unique[0], ESP_GUID);
+        table.retype(target.unique[1], APFS_GUID);
+        table.remove(build.number);
+        // only our three entries may differ from what was there: on a drive that keeps other systems, those are
+        // what matters
+        if !gpt::others_unchanged(&before, &table, &[esp.number, mac.number, build.number], &[]) {
+            return Err("finishing would change a partition that is not ours. Nothing was written".into());
+        }
+        keep(write_table(&dev, &table));
+        keep(read_table(&dev, sectors).and_then(|after| if gpt::others_unchanged(&before, &after, &[esp.number, mac.number, build.number], &[]) { Ok(()) } else { Err("another partition changed while finishing".to_string()) }));
+        if target.disk.bus != Bus::Usb {
+            boot_next(target, &esp, note);
+        }
     }
     let _ = dev.sync_all();
     unsafe { libc::sync() };
     match first_error {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+/// Adds a boot entry for the new boot partition and makes it the next boot only. BootOrder and everyone else's entries
+/// are left alone. Best effort, like the text installer's: the removable path on the boot partition is the fallback.
+fn boot_next(target: &Target, esp: &gpt::Entry, note: Note) {
+    let vars = Path::new("/sys/firmware/efi/efivars");
+    let say_no = |why: &str| note(&format!("no UEFI boot entry was added ({why}); choose the new drive in the PC's boot menu"));
+    if !vars.is_dir() {
+        return say_no("this PC did not start in UEFI mode");
+    }
+    // the variables are mounted read-only while the installer runs; opened only for these two writes
+    let _ = run("mount", &["-o", "remount,rw", "/sys/firmware/efi/efivars"]);
+    let names: Vec<String> = fs::read_dir(vars).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    let result = (|| -> Result<u16, String> {
+        let number = efi::free_number(&names).ok_or("no free entry number")?;
+        let option = efi::load_option("Anathema", esp.number, esp.first, esp.last + 1 - esp.first, target.unique[0], efi::LOADER_PATH);
+        fs::write(vars.join(efi::entry_file(number)), efi::variable(&option)).map_err(err("writing the boot entry"))?;
+        if let Err(e) = fs::write(vars.join(efi::next_file()), efi::variable(&number.to_le_bytes())) {
+            // an entry that nothing points to would only clutter the menu
+            let _ = fs::remove_file(vars.join(efi::entry_file(number)));
+            return Err(format!("writing BootNext: {e}"));
+        }
+        Ok(number)
+    })();
+    let _ = run("mount", &["-o", "remount,ro", "/sys/firmware/efi/efivars"]);
+    match result {
+        Ok(n) => note(&format!("UEFI boot entry Boot{n:04X} added and set for the next start only; the boot order was not changed")),
+        Err(e) => say_no(&e),
     }
 }
 

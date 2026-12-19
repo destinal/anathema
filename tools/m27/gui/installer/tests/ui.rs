@@ -550,3 +550,151 @@ fn a_known_processor_sees_no_warning() {
     assert_eq!(st.app.screen, Screen::Licence);
     assert!(st.app.backend.state(|s| s.hw.continued_despite.is_empty()));
 }
+
+// ---- installing beside other systems, starting over, the log on the stick, a blank USB drive -------------------------
+
+/// A taller window, for the scenarios that list more drives than fit in 800 pixels.
+fn tall_stage(scenario: &str) -> Stage {
+    let mut st = Stage::new(scenario, 1280, 1600).expect("scenario");
+    st.app.backend.send(Cmd::NetAuto);
+    st.settle();
+    st
+}
+
+fn fill_account(st: &mut Stage) {
+    assert_eq!(st.app.screen, Screen::Account);
+    assert!(st.click("Full name"));
+    st.type_text("Ada Lovelace");
+    assert!(st.click("Password"));
+    st.type_text(PASSWORD);
+    assert!(st.click("Repeat password"));
+    st.type_text(PASSWORD);
+    assert!(st.click("Install"));
+    assert_eq!(st.app.screen, Screen::Install);
+}
+
+#[test]
+fn free_space_next_to_windows_is_offered_and_installing_there_erases_nothing() {
+    let mut st = stage("speed=900,room");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    // keeping what is there is the default; erasing is a deliberate second choice
+    let place = st.app.chosen_place();
+    let Place::Beside(region) = place else { panic!("expected beside, got {place:?}") };
+    assert_eq!(region.partition, None);
+    assert!(region.size >= REGION_MIN);
+    assert!(st.widget("Erase the whole drive and use all of it. Everything on it is deleted.").is_some());
+    assert!(st.click("Install…"));
+    let Dialog::Beside(d, r) = st.app.dialog.clone() else { panic!("{:?}", st.app.dialog) };
+    assert_eq!((d.id.as_str(), r), ("nvme0n1", region));
+    st.step_dt(vec![], 2.5);
+    assert!(st.click("Install next to it"));
+    fill_account(&mut st);
+    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    let i = st.app.backend.state(|s| s.install.clone());
+    assert_eq!(i.phase, Phase::Done, "{:?}", i.failure);
+    assert!(matches!(i.place, Place::Beside(_)));
+    assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0, "nothing was erased");
+    assert_eq!(st.sim.beside.load(Ordering::SeqCst), 1);
+    assert!(log_text(&st).contains("installing beside what is on"));
+}
+
+#[test]
+fn the_whole_drive_is_still_a_choice_and_asks_its_own_question() {
+    let mut st = stage("speed=900,room");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    assert!(st.click("Erase the whole drive and use all of it. Everything on it is deleted."));
+    assert_eq!(st.app.chosen_place(), Place::Whole);
+    assert!(st.click("Install…"));
+    assert!(matches!(st.app.dialog, Dialog::Erase(_)));
+}
+
+#[test]
+fn a_drive_without_enough_free_space_is_only_offered_as_a_whole_drive() {
+    let mut st = stage("speed=900");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    assert_eq!(st.app.chosen_place(), Place::Whole);
+    assert!(st.widget("Erase the whole drive and use all of it. Everything on it is deleted.").is_none(), "nothing to choose between");
+    assert!(st.click("Install…"));
+    assert!(matches!(st.app.dialog, Dialog::Erase(_)));
+}
+
+#[test]
+fn an_unfinished_installation_can_be_erased_after_a_confirmation_and_nothing_else_is() {
+    let mut st = tall_stage("speed=900,unfinished");
+    to_disk_screen(&mut st);
+    let unfinished: Vec<String> = st.app.snap.disks.iter().filter(|d| d.is_unfinished()).map(|d| d.id.clone()).collect();
+    assert_eq!(unfinished, vec!["sdb"], "only the drive that holds nothing but our own partitions");
+    assert!(st.click("Start over…"));
+    let Dialog::StartOver(d) = st.app.dialog.clone() else { panic!("{:?}", st.app.dialog) };
+    assert_eq!(d.id, "sdb");
+    // the answer is not taken at once
+    assert!(st.click("Erase it"));
+    assert_eq!(st.sim.unfinished_erased.load(Ordering::SeqCst), 0, "a click straight after the question opens is not an answer");
+    st.step_dt(vec![], 2.5);
+    assert!(st.click("Erase it"));
+    st.wait("the erase", |s| matches!(s.start_over, StartOver::Done(_) | StartOver::Failed(..))).unwrap();
+    assert_eq!(st.app.backend.state(|s| s.start_over.clone()), StartOver::Done("sdb".into()));
+    assert_eq!(st.sim.unfinished_erased.load(Ordering::SeqCst), 1);
+    assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0, "no whole-drive erase happened");
+    assert!(log_text(&st).contains("erasing the unfinished installation on"));
+}
+
+#[test]
+fn only_a_blank_usb_drive_is_a_target_and_the_installer_stick_never() {
+    let mut st = tall_stage("speed=900,blankusb");
+    to_disk_screen(&mut st);
+    let by = |id: &str| st.app.snap.disks.iter().find(|d| d.id == id).cloned().unwrap();
+    assert_eq!(by("sde").refusal, None, "an empty USB drive is allowed");
+    assert_eq!(by("sdd").refusal, Some(Refusal::BootMedium), "the stick the installer started from never is");
+    assert!(st.click("128 GB Kingston USB drive"));
+    assert_eq!(st.app.chosen_place(), Place::Whole);
+    assert!(st.click("Install…"));
+    assert!(matches!(st.app.dialog, Dialog::Erase(_)));
+}
+
+#[test]
+fn the_log_is_copied_to_the_stick_when_it_ends_and_has_no_password_in_it() {
+    let mut st = stage("speed=900");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    st.wait("the copy", |s| s.install.log_copy.is_some()).unwrap();
+    let saved = st.sim.saved_logs.lock().unwrap().clone();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].0, "done");
+    assert!(saved[0].1.contains("installation finished"), "the log of the whole installation");
+    assert!(!saved[0].1.contains(PASSWORD), "no password in it");
+    let i = st.app.backend.state(|s| s.install.clone());
+    assert!(matches!(i.log_copy, Some(Ok(ref name)) if name.ends_with("-done.log")), "{:?}", i.log_copy);
+}
+
+#[test]
+fn a_stopped_installation_also_leaves_its_log_on_the_stick() {
+    let mut st = stage("speed=20");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    assert!(st.click("Stop installing"));
+    st.step_dt(vec![], 2.5);
+    assert!(st.click("Stop"));
+    st.wait("the stop", |s| s.install.phase == Phase::Stopped).unwrap();
+    st.wait("the copy", |s| s.install.log_copy.is_some()).unwrap();
+    let saved = st.sim.saved_logs.lock().unwrap().clone();
+    assert_eq!(saved.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), vec!["stopped"]);
+    assert!(!saved[0].1.contains(PASSWORD));
+}
+
+#[test]
+fn a_pc_without_a_stick_finishes_all_the_same() {
+    let mut st = stage("speed=900,nostick");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    st.wait("the copy attempt", |s| s.install.log_copy.is_some()).unwrap();
+    let i = st.app.backend.state(|s| s.install.clone());
+    assert_eq!(i.phase, Phase::Done);
+    assert!(matches!(i.log_copy, Some(Err(_))));
+    assert!(log_text(&st).contains("the log could not be copied to the installer's USB drive"));
+}
