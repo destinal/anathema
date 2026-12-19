@@ -43,25 +43,54 @@ limitation list and sample PC are the shared mock's (`apps/shared/mock`).
 
 ## The debug port
 
-Off unless the PC is started with `anathema.debug=PORT` or `anathema.debug=IP:PORT` on the kernel command line
-(for a USB stick: a line in `anathema/cmdline.txt`; for PXE: the command line built into the EFI file by
-`image/mkefi.py`). Nothing in the UI can switch it on, and the menu bar says when it is on.
+Off unless the PC is started with `anathema.debug=PORT,TOKEN` or `anathema.debug=IP:PORT,TOKEN` on the kernel
+command line (for a USB stick: a line in `anathema/cmdline.txt`; for PXE: the command line put into the EFI file
+with `image/mkefi.py --in … --add-cmdline …`). The token is a word of your own choosing, at least 8 characters;
+without one the port stays shut. Nothing in the UI can switch it on, and the menu bar says when it is on.
 
-**Security, plainly:** it is plain TCP with no password and no encryption, meant for a lab network. Anyone who
-can reach the port can watch the installation and click in it, including the button that erases a drive. It
-answers only private, link-local and loopback addresses. It never hands out a password: password fields are
-painted over in its screenshots (also when the user chose to show them on their own screen), typed input is not
-echoed, and logs and events are scrubbed of every password and Wi-Fi key the installer was given. Do not use it
-on a network you do not control.
+```sh
+export ANATHEMA_DEBUG_TOKEN=the-token-you-chose
+./anathema-installer-debug --host 192.168.1.50 --port 7000 state
+```
+
+**Security, plainly:** it is plain TCP without encryption, meant for a lab network. A client must give the
+token before anything else; three wrong tries close the connection. The token is never shown on screen and is
+cut out of logs and of the kernel command line the port reports, but it crosses the network in the clear, so
+anyone who can listen there can learn it, and whoever has it can watch the installation and click in it,
+including the button that erases a drive. The port answers only private, link-local and loopback addresses. It
+never hands out a password: password fields are painted over in its screenshots (also when the user chose to
+show them on their own screen), typed input is not echoed, and logs and events are scrubbed of every password
+and Wi-Fi key the installer was given. Do not use it on a network you do not control.
 
 The protocol (one JSON object per line) is in [DESIGN.md](DESIGN.md#9-the-debug-port); the client is
 `anathema-installer-debug` (Python, standard library only).
 
+## Build the image
+
+```sh
+tools/m27/gui/image/build.sh /path/to/work --bundle anathema-beta1-linux-x86_64.tar.gz [--dev-rt]
+```
+
+Fetches Buildroot and everything else pinned by hash, builds the kernel, the base system, our programs (static,
+musl) and the UEFI stub, and writes `anathema-installer.efi` (USB and PXE use the same file) and
+`anathema-installer.img` (the USB stick: write it with any image writer). The work folder needs about 15 GB and
+must not be in RAM. `image/mkefi.py --in FILE --show` says what a finished file carries.
+
+`--dev-rt` marks a **test image**: the translator's runtime objects are built here on Linux instead of being
+the pinned macOS-built set, so the image carries `/etc/anathema/dev-rt` and the installer passes
+`--allow-dev-rt` to the core, which relaxes the core's check of those objects (it still warns). A release image
+must instead carry the pinned `rt` folder with its `rt.manifest` and no marker; nothing else differs.
+
+So far the steps of `build.sh` were run one by one by hand while it was written; the script as a whole has not
+been run from an empty folder yet.
+
 ## Layout
 
 ```
-installer/                 the program (Rust): UI, orchestration, debug port, fake core, tests
+installer/                 the program (Rust): UI, orchestration, real-PC platform, debug port, fake core, tests
+stub/                      the UEFI program that carries kernel, initramfs and command line (one file for USB and PXE)
 fakecore/                  recorded event streams and the script that makes them
-image/                     the boot image: Buildroot external tree, kernel fragments, the Ubuntu reference
+image/                     the boot image: Buildroot external tree, kernel fragments, the Ubuntu reference,
+                           firmware selection and its check, mkefi.py, mkimage.py, build.sh
 anathema-installer-debug   the debug port's client
 ```

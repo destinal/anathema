@@ -426,8 +426,43 @@ workspace's `Cargo.lock`; the notices are collected for release bundles as for t
 | Martian Mono 87 (`tools/m27/gui/installer/assets/fonts/MartianMono87.ttf`) | SIL OFL 1.1 | Martian Mono fixed at 87 percent width, renamed as the licence asks of a modified version; licence text beside it |
 | Keyboard layout tables (`tools/m27/gui/installer/assets/keymaps/keymaps.txt`) | MIT/X11 (xkeyboard-config) | generated from xkeyboard-config with libxkbcommon on the build host; neither is linked or shipped |
 
-Not linked, and not in the repository: the boot image's separate programs (the Linux kernel, busybox,
-wpa_supplicant, e2fsprogs, kmod and others) and its firmware files. They are fetched by Buildroot at build time,
-pinned by hash, and listed with their licences and sources in the image's `legal-info` and firmware manifest
-(tools/m27/gui/image).
+The UEFI stub (`tools/m27/gui/stub`, our own, MIT) links the `uefi` crate 0.42 and its parts (MIT OR
+Apache-2.0) and nothing else.
+
+### The boot image (aggregated, not linked; nothing of it is in the repository)
+
+The image puts separate programs side by side with ours. Buildroot 2026.11 fetches each at build time, pinned by
+hash; `make legal-info` in the image build collects their licence texts and sources, which go out with every
+image we publish (the source offer). None of them is linked into our programs: the installer talks to them as
+processes (wpa_supplicant over its control socket, the others by running them) or through the kernel's system
+calls.
+
+| Component | Version | Licence | Use |
+|---|---|---|---|
+| Linux kernel | 7.3.7 | GPL-2.0 with the syscall exception | the kernel; driver set after Ubuntu's generic configs |
+| musl | Buildroot's (Bootlin toolchain) | MIT | C library of the base system and of our static programs |
+| busybox | 1.38.0 | GPL-2.0 | init, shell, udhcpc, mdev, mkfs.vfat and the small tools |
+| kmod | 34.3 | LGPL-2.1+ (library), GPL-2.0+ (tools) | modprobe by alias |
+| e2fsprogs | 1.47.4 | GPL-2.0+ (programs), LGPL-2.0, BSD-3-Clause, MIT (libraries) | mke2fs for the build area |
+| util-linux (parts) | 2.41.5 | GPL-2.0+, LGPL-2.1+, BSD | libblkid, libuuid for e2fsprogs |
+| wpa_supplicant | 2.12 | BSD-3-Clause | Wi-Fi |
+| iw | 6.17 | ISC | Wi-Fi regulatory domain |
+| wireless-regdb | 2026.09.03 | ISC | the regulatory database |
+| libnl | 3.12.0 | LGPL-2.1+ | netlink for wpa_supplicant and iw |
+| OpenSSL | 3.5.10 | Apache-2.0 | cryptography for wpa_supplicant |
+| zlib | 1.4 | Zlib | kmod |
+| b43-fwcutter | 019 | BSD-2-Clause | extracts Broadcom firmware on the user's PC (see below) |
+| linux-firmware (selected files) | 20261019 | per file, as WHENCE says; each file's licence text ships beside it in `LICENSES/` | network and storage firmware |
+
+**Firmware.** Only files that a built network or storage driver declares, that linux-firmware carries and that
+Ubuntu ships are taken (`image/board/firmware.py`); the image build fails if one is missing. The licence file
+WHENCE names for each goes onto the stick and into the image.
+
+**Broadcom b43 and b43legacy.** Their firmware may not be redistributed, so no image of ours contains it. On a
+PC with such a chip the installer offers to fetch Broadcom's own driver archive (pinned by sha256) over a cable
+or a tethered phone and to extract the firmware there with b43-fwcutter; the result stays in that PC's RAM.
+Chips that only Broadcom's `wl` driver supports are named as not supported.
+
+**Not taken:** firmware for ipw2100, ipw2200, zd1211rw and cassini is in no linux-firmware release; these four
+drivers are built but their adapters will not start (listed as known gaps by the build check).
 

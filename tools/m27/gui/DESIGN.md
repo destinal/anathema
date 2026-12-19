@@ -220,9 +220,13 @@ binaries added as a second cpio archive, so changing the UI does not rebuild the
 
 ## 9. The debug port
 
-Off unless the kernel command line has `anathema.debug=PORT` or `anathema.debug=IP:PORT`. Nothing in the UI can
-switch it on; when it is on, the sidebar says so. Plain TCP, no password, for a lab network. It answers only
-private, link-local and loopback addresses. It is built never to hand out a secret:
+Off unless the kernel command line has `anathema.debug=PORT,TOKEN` or `anathema.debug=IP:PORT,TOKEN` (owner's
+decision: boot parameter plus token). Without a token of at least 8 characters the port stays shut. Nothing in
+the UI can switch it on; when it is on, the menu bar says so. A client's first request must be `hello` with the
+token; anything else, or a wrong token three times, closes the connection. Plain TCP without encryption, for a
+lab network: the token crosses it in the clear. It answers only private, link-local and loopback addresses. The
+token is never drawn on screen, never logged, and shown as `[hidden]` in the kernel command line that `sys`
+reports. The port is built never to hand out a secret:
 
 - screenshots have every password field painted over, also when the user chose to show the password on their
   own screen;
@@ -234,8 +238,8 @@ Protocol: one JSON object per line. Requests `{"id": 1, "cmd": …}`, answers `{
 
 | cmd | gives |
 |---|---|
-| `hello` | protocol version, platform, uptime |
-| `state` | screen, dialog, focus; network; hardware check; licence digest; disks; installation (stages, rates, ETA) |
+| `hello` `{token}` | protocol version, platform, uptime, versions (Anathema release, engine, installer, macOS, image) |
+| `state` | screen, dialog, focus; network; hardware check; licence digest; disks; installation (stages, rates, ETA, peak memory and build area); translator backend; versions |
 | `ui` | every control on the screen: kind, label, rectangle, enabled, focused |
 | `events` `{since}` | the core's raw events |
 | `logs` `{since, source}` | installer, core or kernel log lines |
@@ -270,11 +274,22 @@ Protocol: one JSON object per line. Requests `{"id": 1, "cmd": …}`, answers `{
 
 The UI already passes 5 (the core ignores options it does not know) and reads 1 and 4 when present.
 
-## 12. Open questions for the owner
+## 12. Decided by the owner (2026-12-18)
 
-1. macOS gets the disk minus 72 GiB of build area, which stays unallocated afterwards. Keep it that simple, or
-   offer the size choice of the text installer?
-2. The login window's keyboard layout: until the core can set it (11.5), the last screen warns that symbols may
-   sit elsewhere. Acceptable for now?
-3. iPhone tethering needs usbmuxd and libimobiledevice packaged for the image. Worth it?
-4. The debug port has no password by design (lab use). Should a token on the command line be possible?
+1. **macOS size:** the drive screen has one line, "macOS gets N GB", with a Change control (recommended, as
+   much as fits, or a number); the drive view shows what stays free.
+2. **Login keyboard layout:** stays open until the core can set it (11.5); the last screen says so when the
+   chosen layout is not US.
+3. **iPhone tethering:** yes; usbmuxd and libimobiledevice go into the image (not done yet).
+4. **Debug port:** boot parameter plus token (section 9).
+5. **Glue:** no C compiler in the image; m27aot makes the glue itself. If that fails in a full install, the
+   evidence is reported and a musl clang is the fallback, never silently.
+
+## 13. Versions
+
+One place says what this is, for bug reports: the Anathema item of the menu bar opens "About this installer"
+(Anathema release from the bundle's own description, macOS version and build, engine commit, installer version
+with commit and date, translator backend, image id). The sidebar's last two lines carry the release and macOS
+build on every screen; the last screen, the first log line and the debug port's `hello` and `state` say the
+same. The engine does not write a version or receipt file into the installed system; that is asked of the core
+(a small file such as `/Library/Anathema/receipt.plist` with release, engine commit and date).
