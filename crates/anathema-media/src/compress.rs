@@ -184,17 +184,20 @@ enum Out {
 }
 
 /// What compression makes of one file, for a writer that compresses as it writes: the file stays as it is (with its
-/// bytes, already read), or becomes a decmpfs header and a resource fork.
+/// bytes, already read; `Plain` when [`compressible`] does not allow it, `Keep` when compressing would not save a
+/// block), or becomes a decmpfs header and a resource fork.
 pub enum Outcome {
-    /// compression would not make it smaller
-    Keep(Vec<u8>),
-    /// not on the allowlist ([`compressible`]): left plain because the system may map it
     Plain(Vec<u8>),
+    Keep(Vec<u8>),
     Fork { header: Vec<u8>, fork: Vec<u8> },
 }
 
-/// [`compress`]'s decision and encoding for one file's bytes (the same bytes, chunk for chunk).
-pub fn compress_bytes(data: Vec<u8>) -> Result<Outcome> {
+/// The one decision both writers make for an eligible file at `path` with these bytes (`compress` with a spill file,
+/// and the in-place writer that compresses as it writes): the allowlist first, then whether LZVN saves a block.
+pub fn compress_bytes(path: &str, data: Vec<u8>) -> Result<Outcome> {
+    if !compressible(path, &data) {
+        return Ok(Outcome::Plain(data));
+    }
     let before = (data.len() as u64).div_ceil(BS);
     let chunks: Vec<Vec<u8>> = data.chunks(CHUNK).map(chunk).collect::<Result<_>>()?;
     let fork = resource_fork(&chunks);
@@ -204,37 +207,22 @@ pub fn compress_bytes(data: Vec<u8>) -> Result<Outcome> {
     Ok(Outcome::Fork { header: header(8, data.len() as u64), fork })
 }
 
-/// Which inodes [`compress`] considers (the rest are written as they are), each with the path the allowlist
-/// ([`compressible`]) judges it by.
-pub fn eligible_paths(t: &Tree) -> Vec<Option<String>> {
-    let mut paths = first_paths(t);
-    for (i, p) in paths.iter_mut().enumerate() {
-        let ino = &t.inodes[i];
-        let ok = matches!(ino.kind, Kind::File)
-            && ino.size > 0
-            && ino.size <= MAX_SIZE
-            && ino.compressed.is_none()
-            && !ino.xattrs.iter().any(|(n, _)| n == "com.apple.decmpfs" || n == "com.apple.ResourceFork")
-            && p.as_deref().is_some_and(|p| !excluded(p));
-        if !ok {
-            *p = None;
-        }
-    }
-    paths
-}
-
-/// Which inodes [`compress`] considers.
-pub fn eligible(t: &Tree) -> Vec<bool> {
-    eligible_paths(t).iter().map(Option::is_some).collect()
-}
-
-/// [`compress`]'s decision and encoding for one file, for a writer that compresses as it writes. The allowlist comes
-/// first, exactly as on the spill path: a file the system may map stays plain (the pageout loop, see [`runs_here`]).
-pub fn compress_file(path: &str, data: Vec<u8>) -> Result<Outcome> {
-    if !compressible(path, &data) {
-        return Ok(Outcome::Plain(data));
-    }
-    compress_bytes(data)
+/// The inodes [`compress`] considers, with their first paths (what [`compressible`] decides by); None for the rest,
+/// which are written as they are.
+pub fn eligible(t: &Tree) -> Vec<Option<String>> {
+    let paths = first_paths(t);
+    (0..t.inodes.len())
+        .map(|i| {
+            let ino = &t.inodes[i];
+            let ok = matches!(ino.kind, Kind::File)
+                && ino.size > 0
+                && ino.size <= MAX_SIZE
+                && ino.compressed.is_none()
+                && !ino.xattrs.iter().any(|(n, _)| n == "com.apple.decmpfs" || n == "com.apple.ResourceFork")
+                && paths[i].as_deref().is_some_and(|p| !excluded(p));
+            if ok { paths[i].clone() } else { None }
+        })
+        .collect()
 }
 
 /// Turns `ino` into the compressed file `header` and a resource fork of `len` bytes at `rsrc` describe, and counts it.
@@ -252,20 +240,16 @@ pub fn apply(ino: &mut Ino, header: Vec<u8>, rsrc: Data, len: u64, st: &mut Stat
 
 /// What compression makes of one file's bytes: a resource fork (written to `spill`), or nothing.
 fn one(path: &str, data: &[u8], spill: &Mutex<std::fs::File>) -> Result<Out> {
-    if !compressible(path, data) {
-        return Ok(Out::Plain);
-    }
-    let size = data.len() as u64;
-    let before = size.div_ceil(BS);
-    let chunks: Vec<Vec<u8>> = data.chunks(CHUNK).map(chunk).collect::<Result<_>>()?;
-    let fork = resource_fork(&chunks);
-    if (fork.len() as u64).div_ceil(BS) >= before {
-        return Ok(Out::Keep);
-    }
-    let mut f = spill.lock().unwrap();
-    let off = f.seek(SeekFrom::End(0))?;
-    f.write_all(&fork)?;
-    Ok(Out::Fork(header(8, size), off, fork.len() as u64))
+    Ok(match compress_bytes(path, data.to_vec())? {
+        Outcome::Plain(_) => Out::Plain,
+        Outcome::Keep(_) => Out::Keep,
+        Outcome::Fork { header, fork } => {
+            let mut f = spill.lock().unwrap();
+            let off = f.seek(SeekFrom::End(0))?;
+            f.write_all(&fork)?;
+            Out::Fork(header, off, fork.len() as u64)
+        }
+    })
 }
 
 /// The first path of every inode (for the exclusion list).
@@ -291,7 +275,7 @@ fn first_paths(t: &Tree) -> Vec<Option<String>> {
 pub fn compress(t: &mut Tree, spill: &Path, threads: usize) -> Result<Stats> {
     let paths = first_paths(t);
     let elig = eligible(t);
-    let todo: Vec<usize> = (0..t.inodes.len()).filter(|&i| elig[i]).collect();
+    let todo: Vec<usize> = (0..t.inodes.len()).filter(|&i| elig[i].is_some()).collect();
     let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(spill).with_context(|| format!("creating {}", spill.display()))?;
     let spill_file = Mutex::new(f);
     let results: Mutex<Vec<(usize, Out)>> = Mutex::new(Vec::with_capacity(todo.len()));
@@ -303,6 +287,9 @@ pub fn compress(t: &mut Tree, spill: &Path, threads: usize) -> Result<Stats> {
             s.spawn(|| loop {
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&i) = todo.get(k) else { break };
+                if k % 512 == 0 {
+                    crate::progress::report("apfs/compress", k as u64, todo.len() as u64, "files");
+                }
                 let r = read_all(&tree.inodes[i]).and_then(|d| one(paths[i].as_deref().unwrap_or(""), &d, &spill_file)).with_context(|| format!("compressing {}", paths[i].as_deref().unwrap_or("?")));
                 match r {
                     Ok(o) => results.lock().unwrap().push((i, o)),

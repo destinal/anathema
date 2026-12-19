@@ -68,6 +68,7 @@ dependencies = [
  "hkdf 0.13.0",
  "hmac 0.13.0",
  "hpke",
+ "libc",
  "lzfse_rust",
  "lzma-rs",
  "p256 0.14.0",
