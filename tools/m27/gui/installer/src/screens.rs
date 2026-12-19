@@ -613,8 +613,9 @@ impl App {
                     w::text_nowrap(ui, Type::Mono, MUTED, BUILD);
                 });
                 w::para(ui, Type::Title, INK, "Read Apple’s terms before continuing. Choose Agree only if you accept them.");
+                // the box takes what is left of the window, so the page itself never scrolls around it
                 let note_h = leading(Type::Small) + S12;
-                let h = (ui.available_height() - note_h - S20).clamp(160.0, 420.0);
+                let h = (self.body_bottom - ui.cursor().min.y - note_h - S12 - S20 - S4).max(160.0);
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
                 let rect = w::snap_rect(ui, rect);
                 ui.painter().rect(rect, 0, PAPER, Stroke::new(w::px(ui, 1.0), INK), StrokeKind::Inside);

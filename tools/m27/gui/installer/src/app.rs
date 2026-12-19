@@ -143,6 +143,8 @@ pub struct App {
     press_armed: bool,
     release_armed: bool,
     entered: f64,
+    /// where the window's body ends on the screen: a screen that fills the body (the license) sizes itself by it
+    pub(crate) body_bottom: f32,
     pub last_widgets: Vec<w::WidgetInfo>,
 
     // welcome
@@ -196,6 +198,7 @@ impl App {
             press_armed: false,
             release_armed: false,
             entered: -1.0,
+            body_bottom: 0.0,
             last_widgets: vec![],
             kb_filter: String::new(),
             kb_test: String::new(),
@@ -412,6 +415,7 @@ impl App {
             let foot_h = S12 + BUTTON_H + 10.0 + S12;
             let foot = Rect::from_min_max(pos2(inner.min.x, inner.max.y - foot_h), inner.max);
             let body = Rect::from_min_max(inner.min + vec2(S24, 0.0), pos2(inner.max.x - S24, foot.min.y));
+            self.body_bottom = body.max.y;
             let mut bui = w::area(ui, body, Layout::top_down(Align::Min));
             bui.set_clip_rect(Rect::from_min_max(pos2(inner.min.x, body.min.y), pos2(inner.max.x, body.max.y)));
             let out = egui::ScrollArea::vertical().id_salt(("body", self.screen, format!("{:?}", self.net_view).len())).auto_shrink([false, false]).show(&mut bui, |ui| {
