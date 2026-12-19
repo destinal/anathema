@@ -321,9 +321,22 @@ fn partitions(dev: &str, out: &mut String) {
     }
 }
 
+/// The machine and its firmware from SMBIOS (/sys/class/dmi/id; product_serial is the Dell service tag, root only).
+pub(crate) fn dmi() -> String {
+    let g = |f: &str| {
+        let v = rd(&format!("/sys/class/dmi/id/{f}"));
+        if v.is_empty() { "-".to_string() } else { v }
+    };
+    format!(
+        "machine: {} {} (service tag/serial {}), board {} {}\nbios: {} version {} date {}\n",
+        g("sys_vendor"), g("product_name"), g("product_serial"), g("board_vendor"), g("board_name"),
+        g("bios_vendor"), g("bios_version"), g("bios_date")
+    )
+}
+
 fn inventory() -> (String, Vec<Disk>) {
     let ds = disks();
-    let mut out = String::new();
+    let mut out = dmi();
     let _ = writeln!(out, "disks: {}", ds.len());
     for d in &ds {
         let _ = writeln!(

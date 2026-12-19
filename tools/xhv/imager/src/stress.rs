@@ -285,7 +285,8 @@ pub fn run(srv: &str, id: &str, plan: &Plan) -> Result<(), String> {
     let limit = crit.map(|c| c - plan.margin as f64);
     let first = sample(t0, "idle");
     let mut head = format!(
-        "xhv-imager stress test\nid {id}\nthreads {threads}, avx2+fma {}\nplan: idle {} s, cpu {} s, cpu+mem {} s, cool {} s; stop at critical - {} C = {}; stop if throttle counters rise by {} in 10 s\ntrip points:\n{}",
+        "xhv-imager stress test\nid {id}\n{}threads {threads}, avx2+fma {}\nplan: idle {} s, cpu {} s, cpu+mem {} s, cool {} s; stop at critical - {} C = {}; stop if throttle counters rise by {} in 10 s\ntrip points:\n{}",
+        crate::dmi(),
         if avx2 { "yes" } else { "no (portable loop)" },
         plan.idle, plan.cpu, plan.mem, plan.cool, plan.margin,
         limit.map_or("none (no coretemp critical value)".into(), |l| format!("{l:.0} C")),

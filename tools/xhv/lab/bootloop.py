@@ -212,6 +212,9 @@ def main():
     ap.add_argument("--capture-every", type=float, default=30, help="seconds between grabs between milestones")
     a = ap.parse_args()
     lab = lab_dir(a)
+    held = os.path.join(lab, "state", "power-hold")
+    if os.path.exists(held) and not (a.on_cmd or a.off_cmd):
+        sys.exit(f"refused: power actions are held ({open(held).read().strip()}); `power.py release` first")
     os.makedirs(os.path.join(lab, "logs"), exist_ok=True)
     for k in range(1, a.tries + 1):
         if silent(lab) >= 3:

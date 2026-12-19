@@ -17,6 +17,10 @@
                                              test PC's firmware). MAC: --mac, else power.json "mac", else the one
                                              netboot.py wrote into LAB/netboot/dnsmasq.conf. Logged like on/off.
     power.py mac MAC                         remember the test PC's MAC in power.json
+    power.py hold --reason R                 forbid every power action (on/off/cycle/poweroff/wake, and bootloop)
+                                             until `power.py release`; e.g. during a BIOS flash. Reading (state,
+                                             power) still works. Acting past it needs --force and a --reason.
+    power.py release                         lift the hold
 
 Runs python-matter-server (Apache-2.0, a host tool) from LAB/matter (venv + run-server.sh); starts it if it is not
 up. LAB defaults to the directory above this script's lab state, see --lab. Nothing here talks to the internet
@@ -49,6 +53,18 @@ def log_line(lab, text):
     os.makedirs(os.path.join(lab, "logs"), exist_ok=True)
     with open(os.path.join(lab, "logs", "power.log"), "a") as f:
         f.write(f"{now()} {text}\n")
+
+
+def hold_path(lab):
+    return os.path.join(lab, "state", "power-hold")
+
+
+def hold_reason(lab):
+    """The reason of an active hold, or None. Other lab tools (bootloop.py) read the same file."""
+    try:
+        return open(hold_path(lab)).read().strip() or "held"
+    except OSError:
+        return None
 
 
 def silent_path(lab):
@@ -272,6 +288,27 @@ def main():
         save_config(lab, cfg)
         print(f"test PC MAC: {cfg['mac']}")
         return
+    if a.cmd == "hold":
+        if a.reason == "manual":
+            sys.exit("hold needs --reason")
+        os.makedirs(os.path.dirname(hold_path(lab)), exist_ok=True)
+        open(hold_path(lab), "w").write(f"{now()} {a.reason}\n")
+        log_line(lab, f"HOLD set: {a.reason}")
+        print(f"power actions held: {a.reason}")
+        return
+    if a.cmd == "release":
+        r = hold_reason(lab)
+        if r and os.path.exists(hold_path(lab)):
+            os.unlink(hold_path(lab))
+        log_line(lab, f"HOLD released ({a.reason}); was: {r}")
+        print(f"released (was: {r})")
+        return
+    if a.cmd in ("on", "off", "cycle", "poweroff", "wake", "bind") and hold_reason(lab):
+        if not a.force or a.reason == "manual":
+            log_line(lab, f"{a.cmd} REFUSED by hold: {hold_reason(lab)} ({a.reason})")
+            sys.exit(f"refused: power actions are held: {hold_reason(lab)}. `power.py release` when it is over, or "
+                     "--force with a --reason if a human decided this one action must happen")
+        log_line(lab, f"{a.cmd} PAST THE HOLD with --force: {a.reason} (hold: {hold_reason(lab)})")
     if a.cmd in ("on", "cycle", "wake") and silent_count(lab) >= SILENT_LIMIT and not a.force:
         log_line(lab, f"{a.cmd} REFUSED: {silent_count(lab)} boots in a row with nothing on serial ({a.reason})")
         sys.exit(f"refused: {silent_count(lab)} boots in a row with nothing on serial; tell the coordinator, "
