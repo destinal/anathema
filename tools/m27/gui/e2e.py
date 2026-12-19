@@ -357,6 +357,8 @@ def install(a, out):
         (out / "install.log").write_text("".join(f"{l['t']:9.1f} {l['source']:9} {l['level']:5} {l['text']}\n" for l in log))
         if password in (out / "install.log").read_text():
             raise SystemExit("the account password is in the installer's log")
+        # read again: "confirmed" is set when the core itself has said which backend it uses
+        result["translator"] = st["translator"]
         result.update({"ok": i["phase"] == "Done", "phase": i["phase"], "failure": i["failure"], "seconds": round(i["elapsed"], 1), "peak_ram_mib": i["peak_ram_mib"],
                        "peak_build_area_mib": i["peak_scratch_mib"], "stages": [{k: s[k] for k in ("id", "title", "state", "secs", "done", "total", "unit")} for s in i["stages"]],
                        "user": i["user"]})
