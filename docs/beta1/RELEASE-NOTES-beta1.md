@@ -27,8 +27,8 @@ There are two installers. They put the same macOS on the drive.
 | For whom | Most people. Mouse and keyboard, a few screens. | The fallback when the graphical one doesn't start, and for installing beside another system. |
 | File | `anathema-beta1-gui` (about 140 MB) | `anathema-beta1-text` (1.5 GB; about 0.5 GB to download) |
 | USB stick | Any size | 2 GB or more |
-| Drive for macOS | An internal drive sold as **120 GB** or larger. It is erased. | An **empty** internal drive of **103 GiB** or more (a drive sold as 120 GB is enough). It is erased. |
-| Keeping Windows or Linux on the same drive | No | Yes, with menu item 8: about 102 GiB of free, unused space on the drive **[TO FILL: the exact number, with the new text image]** |
+| Drive for macOS | An internal drive sold as **120 GB** or larger. It is erased. | An **empty** internal drive of **103 GiB** or more (a drive sold as 120 GB is enough). It is erased. The same size applies to a USB drive with menu item 6. |
+| Keeping Windows or Linux on the same drive | No | Yes, with menu item 8: 102 GiB or more of free, unused space on the drive |
 | Internet during the install | Ethernet cable, Wi-Fi, or a phone on a USB cable | Ethernet cable, or Wi-Fi through menu item 2 |
 | Your account | You choose the name and the password | The account is called `anathema`; you choose the password |
 
@@ -132,7 +132,7 @@ If macOS doesn't start: switch the PC on again, press the boot-menu key and choo
 Everything is done with the keyboard. You type a number and press Enter.
 
 1. The menu appears by itself. **1** checks the hardware. **2** sets up the network (needed for Wi-Fi; a cable works by itself). **3** tests the connection to Apple. None of these change a drive.
-2. **4** installs onto an empty internal drive and erases it. **8** installs beside Windows or Linux, into free space on a drive, and keeps the rest. **6** installs onto an empty USB drive; it is experimental and needs a second USB drive besides the installer's stick.
+2. **4** installs onto an empty internal drive and erases it. **8** installs beside Windows or Linux, into free space on a drive, and keeps the rest. **6** installs onto an empty USB drive; it is experimental and needs a second USB drive besides the installer's stick. **9** erases an installation that was interrupted, after you type a phrase, so that **4** accepts the drive again.
 3. Choose the drive and how much room macOS gets (40 GiB at least; press Enter for the standard size).
 4. Read Apple's licence and type `AGREE` if you accept it.
 5. Set the password for the account, which is called `anathema`.
@@ -171,7 +171,7 @@ Where:
 
 **The installation log.** The graphical installer keeps a log on the drive it installs to, in a folder called `anathema-install-log` on the drive's first, small partition (`installer.log` and `kernel.log`). It stays there if the installation fails or the PC switches off. If you know how to read a drive from another system, attach both files. They do not contain your password or your Wi-Fi password. Starting a new installation on that drive erases them, so copy them first.
 
-**The text installer** copies its log to a folder called `logs` on the stick when it finishes, when it fails, and when you choose **0**. Plug the stick into any computer and attach the file. **[TO FILL: confirm with the new text image]**
+**The text installer** copies its log to a folder called `logs` on the stick when it finishes, when it stops, and when you power off with **0**. Plug the stick into any computer and attach the file. The log doesn't contain your password.
 
 Before you post, look over photos and files for anything private.
 

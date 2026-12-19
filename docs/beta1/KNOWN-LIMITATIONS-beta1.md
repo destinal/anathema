@@ -27,7 +27,7 @@ Everything on this page is something we know about. You don't need to report it,
 | Smallest drive | Sold as 120 GB (the installer needs 114 GB) | 103 GiB (a drive sold as 120 GB is enough) |
 | What kind | Internal SATA or NVMe. USB drives are refused. | Internal SATA or NVMe (menu item 4) |
 | Must it be empty? | No. It shows what is on the drive and what will be lost, then erases it when you confirm. | **Yes.** Menu item 4 only lists drives with nothing on them at all. A drive with old partitions is not listed until you wipe it with another tool. To keep what is on the drive, use menu item 8. |
-| Keep Windows or Linux on the same drive | Not possible. The whole drive is erased. | Menu item 8 installs into free space (about 102 GiB or more **[TO FILL: exact number]**) and leaves the rest alone. **[TO FILL: result on aiyan's PC]** |
+| Keep Windows or Linux on the same drive | Not possible. The whole drive is erased. | Menu item 8 installs into free space (102 GiB or more) and leaves the rest alone. **[TO FILL: result on aiyan's PC]** |
 | Install onto a USB drive | No | Menu item 6, experimental. It needs an empty USB drive besides the installer's stick. macOS starting from a USB drive has not been verified. |
 
 - Drives with 4K sectors ("4Kn") are refused by both installers.
@@ -38,7 +38,7 @@ Everything on this page is something we know about. You don't need to report it,
 - **Graphical installer, "Stop installing":** it asks first. If you stop, the drive is left unusable: it has already been erased and has no system on it. Nothing else in the PC is touched. To install later you start again from the beginning, download included.
 - **Graphical installer, power cut or crash:** there is no "carry on where it stopped". Start the PC from the stick again; the installer shows the drive as "An unfinished Anathema installation", and you install again from the beginning, including the download.
 - **Graphical installer, power cut in the last few seconds** (while it says "Finishing the drive…"): the PC may then start on its own and stop at **frozen white text on a black screen**. Nothing is damaged. Switch it off, start from the stick and install again. We cut the power at two moments in that last step in a virtual machine: 1.5 seconds in, which gave the frozen text, and 3 seconds in, by which time the installation was in fact complete and macOS started normally. Both times the installer described the drive correctly afterwards, a new installation started over it, and the second drive in the machine was untouched. **[TO FILL: cuts while unpacking, while macOS is written, and while the startup files are copied]**
-- **Text installer, power cut or crash:** the drive is left partly prepared. **[TO FILL: how the new text image erases its own unfinished installation.]**
+- **Text installer, power cut or crash:** the drive is left partly prepared, and menu item 4 then refuses it because it isn't empty. Menu item **9** erases the unfinished installation after you type a phrase; then install again. Tested in a virtual machine. **This doesn't cover menu item 8:** an install into free space that was interrupted leaves its partitions behind, and menu item 9 doesn't remove them. Remove them with your other system's disk tool.
 - Neither installer can undo an installation or bring back what was on the drive.
 
 ## Network
