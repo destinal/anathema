@@ -66,6 +66,29 @@ fn say(text: &str) {
     });
 }
 
+/// Kernel arguments for PCs that freeze or do not come up with the usual ones: a keyboard controller that is not
+/// where the firmware says, PCIe power saving that hangs a device, an NVMe drive that does not wake from its deepest
+/// sleep. `anathema.safe` tells the installer it was started this way.
+const SAFE: &str = "i8042.nopnp i8042.reset pcie_aspm=off nvme_core.default_ps_max_latency_us=0 anathema.safe";
+
+/// Says the installer is starting and gives a second and a half to ask for safe mode with the S key.
+fn safe_mode_asked() -> bool {
+    uefi::system::with_stdout(|out| {
+        let _ = out.write_str("\r\nStarting the Anathema installer...  (press S now for safe mode, if it did not start last time)\r\n");
+    });
+    for _ in 0..15 {
+        let key = uefi::system::with_stdin(|input| input.read_key().ok().flatten());
+        if let Some(uefi::proto::console::text::Key::Printable(c)) = key {
+            if matches!(char::from(c), 's' | 'S') {
+                say("safe mode");
+                return true;
+            }
+        }
+        boot::stall(core::time::Duration::from_millis(100));
+    }
+    false
+}
+
 /// A section of this program, as it lies in memory.
 fn section<'a>(image: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     let u16_at = |o: usize| image.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
@@ -127,6 +150,11 @@ fn main() -> Status {
         }
     }
     cmdline.push_str(if from_volume { " anathema.boot=fs" } else { " anathema.boot=net" });
+    // safe mode: asked for with a key now, unless the command line asks for it already (a file made for it)
+    if !cmdline.contains("anathema.safe") && safe_mode_asked() {
+        cmdline.push(' ');
+        cmdline.push_str(SAFE);
+    }
     if let Some(o) = options.filter(|o| !o.trim().is_empty()) {
         cmdline.push(' ');
         cmdline.push_str(o.trim());

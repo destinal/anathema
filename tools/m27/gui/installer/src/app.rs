@@ -702,6 +702,9 @@ impl App {
                         _ => "no C compiler".to_string(),
                     });
                     row(ui, "Image", "", if v.image_id.is_empty() { "not a boot image" } else { &v.image_id });
+                    if v.safe_mode {
+                        row(ui, "Safe mode", "On", "started with the S key or the safe-mode file");
+                    }
                     if let Some(port) = self.debug_port {
                         row(ui, "Remote help", "On", &format!("debug port {port}, asked for when this PC was started"));
                     }

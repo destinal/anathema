@@ -147,6 +147,9 @@ impl Backend {
         }
         let versions = sh.platform.versions();
         sh.log("info", format!("{}; kexts, loader and companion app from bundle {}; engine {} holds {}; installer {} ({}, {}); image {}", versions.line(), versions.bundle, versions.engine_commit, versions.engine_contains, versions.installer, versions.installer_commit, versions.built, if versions.image_id.is_empty() { "none" } else { &versions.image_id }));
+        if versions.safe_mode {
+            sh.log("warn", "started in safe mode (kernel arguments for PCs that do not come up with the usual ones)");
+        }
         sh.set(|s| {
             s.hw.ram_mib = ram;
             s.hw.cpus = cpus;
@@ -387,9 +390,14 @@ fn wifi_prepare(sh: &Arc<Shared>) {
     let gaps = sh.platform.wifi_gaps();
     let iface = sh.platform.ifaces().into_iter().find(|i| i.kind == IfKind::Wifi).map(|i| i.name);
     let have = iface.is_some();
+    let pack = sh.platform.wifi_pack();
+    if pack == WifiPack::Missing {
+        sh.log("warn", "wifi: the firmware pack was not found on the installer's USB drive; most Wi-Fi adapters cannot start without it");
+    }
     sh.set(|s| {
         s.net.wifi.gaps = gaps;
         s.net.wifi.iface = iface;
+        s.net.wifi.pack = pack;
     });
     if have {
         wifi_scan(sh);

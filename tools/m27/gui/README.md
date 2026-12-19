@@ -85,6 +85,19 @@ the pinned macOS-built set, so the image carries `/etc/anathema/dev-rt` and the 
 `--allow-dev-rt` to the core, which relaxes the core's check of those objects (it still warns). A release image
 must instead carry the pinned `rt` folder with its `rt.manifest` and no marker; nothing else differs.
 
+**Safe mode**, for a PC that freezes while the installer starts or shows nothing: from a USB drive, press **S**
+when the line "Starting the Anathema installer… (press S now for safe mode)" shows, in the second and a half it
+stays. Over the network, serve `anathema-installer-safe.efi` instead. Both add the kernel arguments
+`i8042.nopnp i8042.reset pcie_aspm=off nvme_core.default_ps_max_latency_us=0` (a keyboard controller the firmware
+describes wrongly, PCIe power saving that hangs a device, an NVMe drive that does not wake from its deepest
+sleep); more can be put in `anathema/cmdline.txt` on the USB drive, or into a file with
+`image/mkefi.py --in … --add-cmdline …`. If the screen stays dark all the same, the installer says why on the
+text console and the first serial port (115200 baud), and what to do.
+
+**Other start-up parameters** (same places): `anathema.debug=PORT,TOKEN` (the debug port, below),
+`anathema.jobs=N` (at most N translation jobs: slower, cooler), `anathema.keyboard=LAYOUT`,
+`anathema.shell` (a root shell on the second console, Ctrl+Alt+F2).
+
 So far the steps of `build.sh` were run one by one by hand while it was written; the script as a whole has not
 been run from an empty folder yet.
 

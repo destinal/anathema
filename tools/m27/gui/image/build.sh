@@ -123,6 +123,10 @@ python3 "$here/mkefi.py" --stub "$work/target-stub/x86_64-unknown-uefi/release/a
 	--initrd "$dist/initramfs.img" --cmdline "$base_cmdline" --out "$dist/anathema-installer.efi"
 
 say "the USB stick image"
+# The same program with safe mode switched on from the start, for a network boot (from a USB drive the S key at
+# start-up does it): for PCs that freeze or show nothing with the usual kernel arguments.
+python3 "$here/mkefi.py" --in "$dist/anathema-installer.efi" --out "$dist/anathema-installer-safe.efi" \
+	--add-cmdline "i8042.nopnp i8042.reset pcie_aspm=off nvme_core.default_ps_max_latency_us=0 anathema.safe"
 python3 "$here/mkimage.py" --efi "$dist/anathema-installer.efi" --pack "$dist/wifi.sqfs" --id "$id" \
 	--licenses "$stage/pack/lib/firmware/LICENSES" --out "$dist/anathema-installer.img"
 

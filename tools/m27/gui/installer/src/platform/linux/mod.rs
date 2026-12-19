@@ -187,6 +187,14 @@ impl Platform for Linux {
         };
         Translator { backend: "cranelift".into(), glue: if clang.is_some() { "clang".into() } else { "cranelift".into() }, available, clang, confirmed: false, problem }
     }
+    fn wifi_pack(&self) -> WifiPack {
+        let mounted = std::fs::read_to_string("/proc/mounts").unwrap_or_default().lines().any(|l| l.split(' ').nth(1) == Some("/run/anathema/fw"));
+        match (mounted, cmdline("anathema.boot").as_deref()) {
+            (true, _) => WifiPack::Present,
+            (false, Some("net")) => WifiPack::NotCarried,
+            (false, _) => WifiPack::Missing,
+        }
+    }
     fn sensors(&self) -> crate::cooling::Sensors {
         let test = cmdline("anathema.test_temp").map(|_| Path::new("/run/anathema/test-temp"));
         sensors::read(test)
@@ -211,7 +219,7 @@ impl Platform for Linux {
         // written by the image build from the bundle's own metadata and the checkout it was built from
         let v: serde_json::Value = std::fs::read_to_string("/etc/anathema/versions.json").ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("not recorded").to_string();
-        Versions { release: get("release"), bundle: get("bundle"), engine_commit: get("engine_commit"), engine_contains: get("engine_contains"), image_id: std::fs::read_to_string("/etc/anathema/image-id").unwrap_or_default().trim().to_string(), ..Versions::of_this_program() }
+        Versions { release: get("release"), bundle: get("bundle"), engine_commit: get("engine_commit"), engine_contains: get("engine_contains"), image_id: std::fs::read_to_string("/etc/anathema/image-id").unwrap_or_default().trim().to_string(), safe_mode: cmdline("anathema.safe").is_some(), ..Versions::of_this_program() }
     }
     fn temp_dir(&self) -> PathBuf {
         "/run/anathema/tmp".into()

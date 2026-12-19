@@ -273,8 +273,16 @@ impl App {
             w::notice(ui, Tone::Warn, "", e, |_| {});
         }
         if n.wifi.iface.is_none() {
-            if n.wifi.gaps.is_empty() {
-                w::para(ui, Type::Body, INK2, "No Wi-Fi adapter was found in this PC.");
+            // why there is no Wi-Fi, when the reason is the installer's own and not the PC's
+            match n.wifi.pack {
+                WifiPack::Missing => w::notice(ui, Tone::Note, "Wi-Fi can’t be used from this USB drive.", "The files most Wi-Fi adapters need to start are missing from it: it may not have been written completely. Use an Ethernet cable or a phone’s USB tethering, or make the USB drive again.", |_| {}),
+                WifiPack::NotCarried => {
+                    w::para(ui, Type::Body, INK2, "Wi-Fi isn’t available when the installer is started over the network. It is on the USB version.");
+                }
+                WifiPack::Present if n.wifi.gaps.is_empty() => {
+                    w::para(ui, Type::Body, INK2, "No Wi-Fi adapter was found in this PC.");
+                }
+                WifiPack::Present => {}
             }
             return;
         }

@@ -48,8 +48,39 @@ impl Drop for Vt {
     }
 }
 
+/// A PC whose firmware gives no picture to draw on shows nothing at all otherwise: say what is the matter, and what
+/// to do, on every text console there is (the screen's own, if the kernel has one, and the serial port).
+fn no_screen(why: &str) {
+    use std::io::Write;
+    let text = format!(
+        "\r\n\r\nAnathema installer\r\n\r\nThis PC's screen can't be used by the installer: its firmware gave no picture to draw on.\r\n\r\nWhat you can do:\r\n  - Start the PC again, open its setup screen (BIOS) and switch off \"CSM\" or \"Legacy boot\",\r\n    so that it starts in UEFI mode. Then start the installer again.\r\n  - Or use the text installer (\"safe mode\"), from the same place you got this one.\r\n  - Someone helping you can connect to the first serial port (115200 baud).\r\n\r\nFor a report: {why}\r\n\r\n"
+    );
+    for dev in ["/dev/tty1", "/dev/ttyS0"] {
+        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(dev) {
+            let _ = f.write_all(text.as_bytes());
+        }
+    }
+}
+
 pub fn run() -> Result<(), String> {
-    let mut display = display::Display::open()?;
+    // the firmware's picture can take a moment to be handed over: a few tries before giving up on it
+    let mut opened = display::Display::open();
+    for _ in 0..10 {
+        if opened.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        opened = display::Display::open();
+    }
+    let mut display = match opened {
+        Ok(d) => d,
+        Err(e) => {
+            no_screen(&e);
+            // said once a minute (init starts this program again when it ends), not in a tight loop
+            std::thread::sleep(Duration::from_secs(60));
+            return Err(e);
+        }
+    };
     let _vt = Vt::take();
     let wake = Wake::new();
     let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };

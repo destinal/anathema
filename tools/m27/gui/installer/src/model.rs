@@ -72,6 +72,19 @@ pub struct WifiState {
     pub gaps: Vec<WifiGap>,
     /// fetching b43 firmware: what it is doing now
     pub fetching: Option<String>,
+    /// whether the files most Wi-Fi adapters need to start are there
+    pub pack: WifiPack,
+}
+
+/// The Wi-Fi firmware lives in a pack on the installer's USB drive, not in the program that starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum WifiPack {
+    #[default]
+    Present,
+    /// started from a USB drive that should carry it, and it was not found there
+    Missing,
+    /// started over the network, which does not carry it (and has a cable)
+    NotCarried,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -373,6 +386,8 @@ pub struct Versions {
     pub macos_build: String,
     /// the boot image's id (empty on a desktop)
     pub image_id: String,
+    /// started in safe mode (the S key at start-up, or the safe-mode file)
+    pub safe_mode: bool,
 }
 
 impl Versions {

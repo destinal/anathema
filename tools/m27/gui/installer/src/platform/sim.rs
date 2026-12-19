@@ -43,11 +43,13 @@ pub struct Scenario {
     pub side_by_side: bool,
     /// the processor runs hot: the sensors say so, and cool down when the work is slowed
     pub hot: bool,
+    /// the USB drive's Wi-Fi firmware pack is missing
+    pub no_pack: bool,
 }
 
 impl Default for Scenario {
     fn default() -> Self {
-        Scenario { net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, battery: false, weak_pc: false, leak: false, side_by_side: false, hot: false }
+        Scenario { net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, battery: false, weak_pc: false, leak: false, side_by_side: false, hot: false, no_pack: false }
     }
 }
 
@@ -80,6 +82,7 @@ impl Scenario {
                 "leak" => sc.leak = true,
                 "sidebyside" => sc.side_by_side = true,
                 "hot" => sc.hot = true,
+                "nopack" => sc.no_pack = true,
                 _ => return Err(format!("unknown scenario key {k}")),
             }
         }
@@ -354,6 +357,9 @@ impl Platform for Sim {
     }
     fn translator(&self) -> Translator {
         Translator { backend: "cranelift".into(), glue: "cranelift".into(), available: vec!["c".into(), "cranelift".into()], clang: None, confirmed: false, problem: None }
+    }
+    fn wifi_pack(&self) -> WifiPack {
+        if self.sc.no_pack { WifiPack::Missing } else { WifiPack::Present }
     }
     fn sensors(&self) -> crate::cooling::Sensors {
         use crate::cooling::{Reading, Sensors};

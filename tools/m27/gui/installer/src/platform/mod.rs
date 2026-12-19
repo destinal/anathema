@@ -48,6 +48,8 @@ pub trait Platform: Send + Sync {
     /// Drops the interface's address (before another interface takes over).
     fn release(&self, iface: &str);
     fn wifi_gaps(&self) -> Vec<WifiGap>;
+    /// Whether the Wi-Fi firmware pack was found.
+    fn wifi_pack(&self) -> WifiPack;
     fn wifi_scan(&self, iface: &str) -> Result<Vec<WifiNet>, String>;
     fn wifi_join(&self, iface: &str, net: &WifiNet, password: &str) -> Result<(), JoinError>;
     /// Downloads Broadcom's driver archive and cuts the b43 firmware out of it, on this PC.
