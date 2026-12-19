@@ -452,7 +452,20 @@ calls.
 | OpenSSL | 3.5.10 | Apache-2.0 | cryptography for wpa_supplicant |
 | zlib | 1.4 | Zlib | kmod |
 | b43-fwcutter | 019 | BSD-2-Clause | extracts Broadcom firmware on the user's PC (see below) |
+| usbmuxd | git 78a75a31 (after 1.1.1) | GPL-2.0 or GPL-3.0 | pairs with an iPhone ("Trust This Computer?") so it shares its connection over USB; run as its own program, started at boot |
+| libimobiledevice | 1.4.0 | LGPL-2.1+ (library), GPL-2.0+ (tools) | used by usbmuxd for the pairing; not linked into anything of ours |
+| libusbmuxd | 2.1.1 | LGPL-2.1+ | for libimobiledevice |
+| libimobiledevice-glue | 1.3.2 | LGPL-2.1+ | for the three above |
+| libtatsu | 1.0.5 | LGPL-2.1+ | a library libimobiledevice links; unused here |
+| libplist | 2.7.0 | LGPL-2.1+ | property lists for the above |
+| libusb | 1.0.30 | LGPL-2.1+ | USB access for usbmuxd |
+| libcurl | 8.23.0 | curl (MIT-like) | for libtatsu |
 | linux-firmware (selected files) | 20261019 | per file, as WHENCE says; each file's licence text ships beside it in `LICENSES/` | network and storage firmware |
+
+**iPhone tethering.** usbmuxd and the libimobiledevice libraries are GPL and LGPL programs of their own in the
+image, unmodified, built by Buildroot from the project's releases (pinned by hash; `image/package/anathema-*`).
+The installer does not link them and does not call into them: usbmuxd runs beside it and the kernel's ipheth driver
+does the rest. Their licence texts and sources go out with the image like the kernel's and busybox's.
 
 **Firmware.** Only files that a built network or storage driver declares, that linux-firmware carries and that
 Ubuntu ships are taken (`image/board/firmware.py`); the image build fails if one is missing. The licence file
