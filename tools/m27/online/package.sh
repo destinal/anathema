@@ -15,6 +15,8 @@ case "$bundle" in
     *) echo "give the bundle as anathema-beta1-linux-x86_64.tar.gz" >&2; exit 1 ;;
 esac
 bundle=$tmp
+# No build machine user name and no home directory path may be in the bundle (core, m27aot, loader, kexts, apps, runtime).
+bash "$here/leakcheck.sh" "$bundle"
 for f in anathema-core assets/{m27aot,BOOTX64.EFI,rt/rt.manifest,Anathema{Accel,ACPIPlatform}.kext/Contents/Info.plist}; do
     test -s "$bundle/$f" || { echo "missing $f" >&2; exit 1; }
 done
@@ -24,6 +26,7 @@ dest=$root/opt/anathema
 mkdir -p "$dest" "$root/etc/systemd/system/multi-user.target.wants"
 cp -a --no-preserve=ownership "$bundle/anathema-core" "$bundle/assets" "$dest/"
 [ ! -d "$bundle/LICENSES" ] || cp -a --no-preserve=ownership "$bundle/LICENSES" "$dest/"
+[ ! -f "$bundle/BUILD-INFO.txt" ] || install -m 644 "$bundle/BUILD-INFO.txt" "$dest/"
 rm -rf "$tmp"
 install -m 755 "$here/installer.py" "$dest/"
 install -m 644 "$here/online.service" "$root/etc/systemd/system/"
@@ -36,9 +39,48 @@ echo anathema > "$root/etc/hostname"
 : > "$root/etc/machine-id"
 : > "$root/var/lib/dbus/machine-id"
 ln -sfn /run/systemd/resolve/stub-resolv.conf "$root/etc/resolv.conf"
+# GPL/LGPL compliance for the Debian parts: every package with its exact version, its licence text and where its source is.
+legal=$root/usr/share/anathema/legal
+rm -rf "$legal"; mkdir -p "$legal/copyright"
+chroot "$root" dpkg-query -W -f='${binary:Package}\t${Version}\t${Architecture}\t${source:Package}\t${source:Version}\n' | sort > "$legal/PACKAGES.txt"
+while IFS=$'\t' read -r pkg ver arch src srcver; do
+    name=${pkg%%:*}
+    for d in "$root/usr/share/doc/$name"; do
+        [ -e "$d/copyright" ] && cp -L "$d/copyright" "$legal/copyright/$name" || echo "no copyright file for $name" >&2
+    done
+done < "$legal/PACKAGES.txt"
+cp -aL "$root/usr/share/common-licenses" "$legal/common-licenses"
+cut -f4,5 "$legal/PACKAGES.txt" | sort -u | awk -F'\t' '{printf "%s %s https://snapshot.debian.org/package/%s/%s/\n", $1, $2, $1, $2}' > "$legal/SOURCES.txt"
+cat > "$legal/SOURCE-OFFER.txt" <<OFFER
+Anathema online installer: licences and source for the Debian packages in this image
+
+This image is a Debian 13 (trixie) live system. PACKAGES.txt lists every installed package with its exact version
+(package, version, architecture, source package, source version). copyright/ holds each package's licence text exactly as
+Debian ships it, and common-licenses/ the licence texts they refer to. Many of the packages, the Linux kernel among them,
+are free software under the GPL, LGPL and similar licences.
+
+Source code: for every source package and version in SOURCES.txt the complete source is on Debian's archive snapshot at
+the address on the same line (https://snapshot.debian.org/package/SOURCE/VERSION/). It stays there unchanged. These
+packages are not modified: they are Debian's binaries as installed by debootstrap. If you cannot reach the snapshot,
+write to the project at https://github.com/summythq/anathema (an issue is enough) and we will send you the source on
+physical media or by download, for three years from the date of this image, for the cost of doing so.
+
+The Anathema programs under /opt/anathema (anathema-core, m27aot, the runtime objects, the loader and the drivers)
+are built from https://github.com/summythq/anathema at the revision named in /opt/anathema/BUILD-INFO.txt; their licences
+are in /opt/anathema/LICENSES.
+
+Some firmware files in /lib/firmware are not free software but may be redistributed; their licence texts are in the
+copyright file of the firmware package that carries them.
+OFFER
+cp "$root/opt/anathema/BUILD-INFO.txt" "$legal/BUILD-INFO.txt" 2>/dev/null || true
 chroot "$root" /usr/bin/clang-19 --version
 chroot "$root" /usr/bin/python3 -B /opt/anathema/installer.py --check-assets
 
+# The image carries the builder's name nowhere in what we add or configure. Debian's own files (/usr, /lib) are theirs: a
+# name like ours can appear in a vendor database or a header there.
+LEAK_NAMES_ONLY=1 bash "$here/leakcheck.sh" "$root/opt" "$root/etc" "$root/root" "$root/home" "$root/srv" "$root/usr/local" "$root/usr/share/anathema"
+rm -rf "$work/legal" && mkdir -p "$work/legal" && cp -a "$legal"/. "$work/legal/"
+tar -C "$work" -czf "$work/anathema-online-legal.tar.gz" legal
 mksquashfs "$root" "$work/filesystem.squashfs" -noappend -no-progress -comp zstd -processors 4 \
     -e boot var/cache/apt var/lib/apt/lists var/log var/lib/systemd/random-seed usr/share/doc usr/share/man
 grub-mkstandalone -O x86_64-efi --locales="" --fonts="" \
@@ -57,5 +99,8 @@ mcopy -i "$fat" "$work/BOOTX64.EFI" ::EFI/BOOT/
 mcopy -i "$fat" "$root"/boot/vmlinuz-* ::live/vmlinuz
 mcopy -i "$fat" "$root"/boot/initrd.img-* ::live/initrd.img
 mcopy -i "$fat" "$work/filesystem.squashfs" ::live/
+mmd -i "$fat" ::legal ::legal/copyright
+mcopy -i "$fat" "$legal"/PACKAGES.txt "$legal"/SOURCES.txt "$legal"/SOURCE-OFFER.txt ::legal/
+mcopy -i "$fat" "$legal"/copyright/* ::legal/copyright/
 sgdisk -v "$img"
 (cd "$work"; sha256sum anathema-online.img | tee anathema-online.img.sha256)
