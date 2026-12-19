@@ -416,9 +416,25 @@ def new_numbers(t, reuse=None):
 
 
 def unchanged(before, after, removed=None):
-    """Every partition that was there is still there, identical, except the one (empty) partition we replace."""
+    """Every partition that was there is still there, identical, except the one (empty) partition we replace, and the
+    usable range of the table (first and last usable LBA) is as it was."""
     now = {p["num"]: p for p in after["parts"]}
-    return all(now.get(p["num"]) == p for p in before["parts"] if p["num"] != removed)
+    return (before["first"] == after["first"] and before["last"] == after["last"]
+            and all(now.get(p["num"]) == p for p in before["parts"] if p["num"] != removed))
+
+
+def protective_mbr(sector):
+    """True for a pure protective MBR: signature 55AA, exactly one partition entry, of type 0xEE, and nothing else
+    (a hybrid MBR also lists real partitions, which sgdisk would silently drop when it saves)."""
+    if len(sector) != SECTOR or sector[510:512] != b"\x55\xaa":
+        return False
+    entries = [sector[446 + 16 * i:462 + 16 * i] for i in range(4)]
+    return entries[0][4] == 0xEE and all(e == bytes(16) for e in entries[1:])
+
+
+def read_sector0(path):
+    with open(path, "rb") as f:
+        return f.read(SECTOR)
 
 
 def beside_candidates(disk_list, live=None, blank_check=None):
@@ -467,6 +483,8 @@ def prepare_beside(d, seq, region, root):
     path = "/dev/" + d["name"]
     confirm_drive(d, seq)
     before = gpt(path)
+    mbr = read_sector0(path)
+    require(protective_mbr(mbr), "This disk has a hybrid or unusual MBR in sector 0, which would be rewritten. Not touching it.")
     again = free_regions(before) + [r for r in [region] if r["partition"]]
     require(any(r["start"] == region["start"] and r["sectors"] == region["sectors"] for r in again),
             "The disk changed, cancelled")
@@ -479,6 +497,13 @@ def prepare_beside(d, seq, region, root):
     for n, (a, b), name in zip(nums, (esp, mac, scratch), PART_NAMES):
         cmd += ["-n", f"{n}:{a}:{b}", "-t", f"{n}:8300", "-c", f"{n}:{name}"]
     run(*cmd, path)
+    if read_sector0(path) != mbr:
+        # sgdisk may rewrite the protective MBR (boot code, sizes). Whatever was there is put back, byte for byte.
+        with open(path, "r+b", buffering=0) as f:
+            f.write(mbr)
+            os.fsync(f.fileno())
+        require(read_sector0(path) == mbr, "Sector 0 changed and could not be restored. Stopping.")
+        note("sector 0 was rewritten by the partition tool and has been restored")
     run("udevadm", "settle")
     sp.run(["partx", "--add", path], check=False, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
     run("udevadm", "settle")
@@ -506,6 +531,9 @@ def select_beside():
     pick = input("Where to install (number, Enter cancels) > ").strip()
     require(pick.isdigit() and 1 <= int(pick) <= len(options), "Nothing selected")
     d, t, r = options[int(pick) - 1]
+    require(protective_mbr(read_sector0("/dev/" + d["name"])),
+            f"{d['name']} has a hybrid or unusual MBR in sector 0 (for example for a BIOS-booting Linux). Writing the "
+            "partition table would rewrite it, so this disk is not touched.")
     print(f"\nKept exactly as they are on {d['name']}:")
     print("\n".join(kept_listing(d, t, r)) or "  (nothing)")
     return d, t, r

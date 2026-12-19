@@ -324,16 +324,21 @@ class BesideTests(unittest.TestCase):
         with patch.object(i, "gpt", return_value=WINDOWS):
             self.assertEqual(i.beside_candidates(disks, live="nvme0n1"), [])
 
-    def run_prepare(self, region, tables, sizes=None):
+    def run_prepare(self, region, tables, sizes=None, sectors=None):
         calls = []
+        writes = []
+        sectors = iter(sectors if sectors is not None else [PROTECTIVE] * 4)
         disk = dict(EMPTY, pttype="gpt", size=512 * i.GIB)
         root = i.root_size({"size": region["sectors"] * 512}, "default")
         lengths = iter([i.ESP, root, 100 * i.GIB])
         with patch.object(i, "confirm_drive"), patch.object(i, "gpt", side_effect=tables), \
-             patch.object(i, "partition_is_blank", return_value=True), \
+             patch.object(i, "partition_is_blank", return_value=True), patch.object(i, "read_sector0", side_effect=lambda p: next(sectors)), \
+             patch("builtins.open", side_effect=lambda *a, **k: writes.append(a) or __import__("tempfile").TemporaryFile()), \
+             patch.object(i.os, "fsync"), patch.object(i, "note"), \
              patch.object(i, "run", side_effect=lambda *a, **k: calls.append(a)), patch.object(i.sp, "run"), \
              patch.object(i, "output", side_effect=lambda *a: str(next(lengths))):
             result = i.prepare_beside(disk, "13", region, root)
+        self.writes = writes
         return result, calls, root
 
     def after(self, base, nums, region_part=None):
@@ -715,6 +720,72 @@ class ProcessorTests(unittest.TestCase):
         self.assertLess(body.index("seq = generation(disk)"), body.index("processor_gate(disk[\"name\"])"))
         self.assertLess(body.index("processor_gate(disk[\"name\"])"), body.index("wait_online()"))
         self.assertLess(body.index("processor_gate(disk[\"name\"])"), body.index("Type {phrase} to begin"))
+
+
+def mbr_sector(entries=((0xEE,),), boot=b"", sig=b"\x55\xaa"):
+    sector = bytearray(512)
+    sector[:len(boot)] = boot
+    for n, (kind,) in enumerate(entries):
+        sector[446 + 16 * n + 4] = kind
+        sector[446 + 16 * n + 8:446 + 16 * n + 12] = (1).to_bytes(4, "little")
+    sector[510:512] = sig
+    return bytes(sector)
+
+
+PROTECTIVE = mbr_sector()
+
+
+class SectorZeroTests(unittest.TestCase):
+    def test_protective_mbr_is_recognised(self):
+        self.assertTrue(i.protective_mbr(PROTECTIVE))
+        self.assertTrue(i.protective_mbr(mbr_sector(boot=b"\xeb\x63" + b"\x90" * 400)))  # boot code is fine
+        for bad in (mbr_sector(entries=((0xEE,), (0x83,))), mbr_sector(entries=((0x83,),)), mbr_sector(sig=b"\x00\x00"),
+                    bytes(512), PROTECTIVE[:511]):
+            self.assertFalse(i.protective_mbr(bad))
+
+    def test_hybrid_mbr_is_refused_before_anything_is_written(self):
+        region = i.free_regions(WINDOWS)[0]
+        hybrid = mbr_sector(entries=((0xEE,), (0x83,)))
+        t = BesideTests()
+        with self.assertRaisesRegex(RuntimeError, "hybrid"):
+            t.run_prepare(region, [WINDOWS], sectors=[hybrid])
+
+    def test_rewritten_sector_zero_is_put_back(self):
+        region = i.free_regions(WINDOWS)[0]
+        boot = mbr_sector(boot=b"\xeb\x63" + b"\x90" * 400)
+        t = BesideTests()
+        (parts, nums), calls, root = t.run_prepare(region, [WINDOWS, t.after(WINDOWS, (5, 6, 7))],
+                                                   sectors=[boot, PROTECTIVE, boot])
+        self.assertEqual(len(t.writes), 1)  # the saved sector was written back, once
+        with self.assertRaisesRegex(RuntimeError, "could not be restored"):
+            t.run_prepare(region, [WINDOWS, t.after(WINDOWS, (5, 6, 7))], sectors=[boot, PROTECTIVE, PROTECTIVE])
+
+    def test_choosing_a_disk_with_a_hybrid_mbr_is_refused_at_once(self):
+        region = i.free_regions(WINDOWS)[0]
+        disk = dict(EMPTY, pttype="gpt", size=512 * i.GIB)
+        for sector, ok in ((mbr_sector(entries=((0xEE,), (0x83,))), False), (PROTECTIVE, True)):
+            with patch.object(i, "beside_candidates", return_value=[(disk, WINDOWS, [region])]), \
+                 patch.object(i, "live_disk_or_none", return_value=None), patch.object(i, "disks", return_value=[disk]), \
+                 patch.object(i, "read_sector0", return_value=sector), patch.object(i, "kept_listing", return_value=[]), \
+                 patch("builtins.input", return_value="1"), patch("builtins.print"):
+                if ok:
+                    self.assertEqual(i.select_beside()[0], disk)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "hybrid or unusual MBR"):
+                        i.select_beside()
+
+    def test_untouched_sector_zero_is_not_written(self):
+        region = i.free_regions(WINDOWS)[0]
+        t = BesideTests()
+        t.run_prepare(region, [WINDOWS, t.after(WINDOWS, (5, 6, 7))])
+        self.assertEqual(t.writes, [])
+
+    def test_usable_range_must_stay(self):
+        moved_first = dict(WINDOWS, first=WINDOWS["first"] + 2048)
+        moved_last = dict(WINDOWS, last=WINDOWS["last"] - 1)
+        self.assertFalse(i.unchanged(WINDOWS, moved_first))
+        self.assertFalse(i.unchanged(WINDOWS, moved_last))
+        self.assertTrue(i.unchanged(WINDOWS, dict(WINDOWS)))
 
 
 if __name__ == "__main__":

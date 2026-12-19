@@ -20,13 +20,13 @@ import e2e
 from e2e import PASSWORD, Serial, partitions, sh
 
 
-def boot(a, nvram, log_path, stick, readonly=True):
+def boot(a, nvram, log_path, stick, readonly=True, cpu="host"):
     """Start the VM; returns (process, listener) so the caller can drive the serial console."""
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
     listener.settimeout(60)
-    qemu = [os.getenv("QEMU", "qemu-system-x86_64"), "-machine", "q35,accel=kvm", "-cpu", "host", "-m", str(a.mem),
+    qemu = [os.getenv("QEMU", "qemu-system-x86_64"), "-machine", "q35,accel=kvm", "-cpu", cpu, "-m", str(a.mem),
             "-smp", str(a.smp), "-display", "none", "-monitor", "none",
             "-serial", f"tcp:127.0.0.1:{listener.getsockname()[1]}",
             "-drive", f"if=pflash,format=raw,readonly=on,file={a.code}", "-drive", f"if=pflash,format=raw,file={nvram}",
