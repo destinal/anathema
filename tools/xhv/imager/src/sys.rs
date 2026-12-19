@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::io::Write;
-use std::os::raw::{c_char, c_int, c_long, c_ulong, c_void};
+use std::os::raw::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::os::unix::io::AsRawFd;
 use std::time::Duration;
 
@@ -14,6 +14,33 @@ extern "C" {
     fn syscall(n: c_long, ...) -> c_long;
     fn reboot(cmd: c_int) -> c_int;
     fn sync();
+    fn tcgetattr(fd: c_int, t: *mut u8) -> c_int;
+    fn tcsetattr(fd: c_int, act: c_int, t: *const u8) -> c_int;
+    fn cfsetspeed(t: *mut u8, speed: c_uint) -> c_int;
+}
+
+const B115200: c_uint = 0o010002;
+const O_NOCTTY: c_int = 0o400;
+
+/// The lab's USB null-modem cable (FTDI) to the lab PC, once ftdi_sio has bound it: 115200 8N1, output as written.
+fn usb_serial() -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    static SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let f = fs::OpenOptions::new().write(true).custom_flags(O_NOCTTY).open("/dev/ttyUSB0").ok()?;
+    if !SET.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        // struct termios is 60 bytes on x86_64 musl: iflag, oflag, cflag, lflag, line, cc[32], ispeed, ospeed
+        let mut t = [0u8; 64];
+        unsafe {
+            if tcgetattr(f.as_raw_fd(), t.as_mut_ptr()) == 0 {
+                t[4..8].copy_from_slice(&0u32.to_ne_bytes()); // oflag: no \n -> \r\n (console() adds \r itself)
+                let c = u32::from_ne_bytes(t[8..12].try_into().unwrap());
+                t[8..12].copy_from_slice(&((c & !0o60 & !0o400 & !0o100) | 0o60 | 0o4000 | 0o200).to_ne_bytes()); // CS8, no PARENB/CSTOPB, CLOCAL, CREAD
+                cfsetspeed(t.as_mut_ptr(), B115200);
+                tcsetattr(f.as_raw_fd(), 0, t.as_ptr());
+            }
+        }
+    }
+    Some(f)
 }
 
 const SYS_FINIT_MODULE: c_long = 313;
@@ -41,6 +68,9 @@ pub fn console(s: &str) {
         if let Ok(mut f) = fs::OpenOptions::new().write(true).open(dev) {
             any |= f.write_all(text.as_bytes()).and_then(|_| f.write_all(b"\r\n")).is_ok();
         }
+    }
+    if let Some(mut f) = usb_serial() {
+        any |= f.write_all(text.as_bytes()).and_then(|_| f.write_all(b"\r\n")).is_ok();
     }
     if !any {
         eprintln!("{s}");

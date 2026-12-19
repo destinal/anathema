@@ -215,8 +215,10 @@ def sign(lab, path):
 
 
 # roots of the imager's module set: Ethernet chips of desktop PCs, VMs, NVMe and USB disks; their deps come along
-# PHY drivers some NIC drivers need already loaded when they probe (r8169 refuses a Realtek PHY without realtek.ko)
-IMAGER_PRELOAD = ["realtek"]
+# Loaded before the modalias pass: PHY drivers some NIC drivers need already loaded when they probe (r8169 refuses a
+# Realtek PHY without realtek.ko), and the lab's FTDI null-modem cable (ftdi_sio binds whenever the adapter enumerates,
+# which can be after the last modalias round)
+IMAGER_PRELOAD = ["realtek", "ftdi_sio"]
 IMAGER_MODULES = IMAGER_PRELOAD + ["e1000e", "e1000", "igb", "igc", "r8169", "alx", "atl1c", "atl1e", "tg3", "sky2", "bnx2", "virtio_net",
                   "nvme", "usb_storage", "uas", "ahci", "sd_mod", "virtio_blk", "xhci_pci", "ehci_pci", "virtio_pci"]
 
@@ -291,7 +293,7 @@ def imager_build(lab, a):
     open(os.path.join(work, "initrd"), "wb").write(cpio_newc(entries))
     # the screen last, so it is /dev/console; a large built-in font so a photo of the screen is readable
     open(os.path.join(work, "cmdline"), "w").write(
-        f"console=ttyS0,115200 console=tty0 fbcon=font:TER16x32 loglevel=4 xhv.server={a.server} panic=10\0")
+        f"console=ttyS0,115200 console=ttyUSB0,115200 console=tty0 fbcon=font:TER16x32 loglevel=4 xhv.server={a.server} panic=10\0")
     open(os.path.join(work, "osrel"), "w").write('NAME="xhv imager"\nID=xhv-imager\n')
     shutil.copyfile(kpath, os.path.join(work, "linux"))
     out = os.path.join(lab, "tftp", "imager.efi")
