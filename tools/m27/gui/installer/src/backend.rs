@@ -645,6 +645,8 @@ struct Run<'a> {
     last_error: Mutex<Option<(String, String, String)>>,
     /// when each stage began: a stage that is over before the ticker's first tick still gets its time
     started: Mutex<Vec<Option<f64>>>,
+    /// the latest (done, total, unit) of each part of each stage
+    parts: Mutex<std::collections::HashMap<usize, std::collections::HashMap<String, (u64, u64, String)>>>,
 }
 
 impl Run<'_> {
@@ -685,6 +687,24 @@ impl Run<'_> {
             self.est.lock().unwrap().finished(i, secs);
             self.sh.log("info", format!("stage done: {} in {}", eta::STAGES[i].title, exact_duration(secs)));
         }
+    }
+    /// Progress of one part of a stage. A newer core reports several parts of a step side by side ("extract/system",
+    /// "extract/rosetta"; "aot" in programs and "aot/code" in bytes of code): the stage shows their sum, in bytes
+    /// when any part counts bytes (bytes follow the work; a count of programs does not, the big ones come first).
+    fn part_progress(&self, id: &str, part: &str, done: u64, total: u64, unit: &str) {
+        // translated ahead of the step itself and counted again by it: not added twice
+        if part == "aot/early" || part == "aot-early" {
+            return;
+        }
+        let (done, total, unit) = {
+            let mut parts = self.parts.lock().unwrap();
+            let stage = parts.entry(Self::index(id)).or_default();
+            stage.insert(part.to_string(), (done, total, unit.to_string()));
+            let unit = if stage.values().any(|p| p.2 == "bytes") { "bytes".to_string() } else { unit.to_string() };
+            let (d, t) = stage.values().filter(|p| p.2 == unit).fold((0u64, 0u64), |a, p| (a.0 + p.0.min(p.1), a.1 + p.1));
+            (d, t, unit)
+        };
+        self.progress(id, done, total, &unit);
     }
     fn progress(&self, id: &str, done: u64, total: u64, unit: &str) {
         let i = Self::index(id);
@@ -744,7 +764,10 @@ impl Run<'_> {
             }
             CoreEvent::Progress { step, done, total, unit } => {
                 let stage = step.as_deref().and_then(eta::stage_of_step).unwrap_or(current);
-                self.progress(stage, done, total, &unit);
+                match step.as_deref() {
+                    Some(part) => self.part_progress(stage, part, done, total, &unit),
+                    None => self.progress(stage, done, total, &unit),
+                }
             }
             CoreEvent::Log { level, text } => self.sh.core_log(if level == "warn" { "warn" } else { "info" }, text),
             CoreEvent::Text(t) => self.sh.core_log("info", t),
@@ -816,7 +839,7 @@ fn install(sh: &Arc<Shared>, disk: Option<Disk>) {
         i.disk = Some(disk.clone());
         i.waiting_for_account = false;
     });
-    let run = Run { sh, est: Mutex::new(Estimator::new(cpus)), last_error: Mutex::new(None), started: Mutex::new(vec![None; eta::STAGES.len()]) };
+    let run = Run { sh, est: Mutex::new(Estimator::new(cpus)), last_error: Mutex::new(None), started: Mutex::new(vec![None; eta::STAGES.len()]), parts: Mutex::new(Default::default()) };
     let done = AtomicBool::new(false);
     let result = std::thread::scope(|scope| {
         scope.spawn(|| ticker(&run, &done));

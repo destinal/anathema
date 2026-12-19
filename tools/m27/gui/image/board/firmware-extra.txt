@@ -1,0 +1,6 @@
+# Firmware files that the pinned linux-firmware release (Buildroot's) does not have yet, taken from linux-firmware's
+# own repository at a fixed commit, each checked against its sha256. Same rules as for the rest: a built driver must
+# ask for it and Ubuntu must ship it. One line each: NAME  COMMIT  SHA256  LICENCE-FILE
+#
+# Intel Wi-Fi 7 BE211 on Panther Lake ("sc2"): the driver names this file when it runs.
+intel/iwlwifi/iwlwifi-sc2-a0-wh-b0-c107.ucode  8ac1360fee2a2144c9ece5a629fc868562ac5985  767dbeee1e53d6b3f6f6ad5e9afc93703bdcd4b52421bc868029d5dbfd3e949d  LICENCE.iwlwifi_firmware

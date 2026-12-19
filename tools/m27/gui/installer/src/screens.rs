@@ -1093,6 +1093,9 @@ pub fn stage_detail(st: &Stage) -> String {
         return "finishing this step".to_string();
     }
     match st.unit.as_str() {
+        // the translation counts the bytes of program code it has been through: a share says more than a size nobody
+        // has a feeling for
+        "bytes" if st.id == "translate" => format!("{:.0} % of the programs", st.done as f64 * 100.0 / st.total as f64),
         "bytes" => {
             let f = |b: u64| if st.total >= 1_000_000_000 { format!("{:.1} GB", b as f64 / 1e9) } else { format!("{:.0} MB", b as f64 / 1e6) };
             format!("{} of {}", f(st.done), f(st.total))

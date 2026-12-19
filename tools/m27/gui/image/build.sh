@@ -99,10 +99,20 @@ install -m 755 "$work/target-core/$t/release/anathema-core" "$stage/ours/opt/ana
 install -m 755 "$work/target-gui/$t/release/anathema-installer" "$stage/ours/usr/bin/anathema-installer"
 install -m 755 "$work/target-gui/$t/release/anathema-fake-core" "$stage/ours/usr/bin/anathema-fake-core"
 
+say "firmware newer than the pinned release (board/firmware-extra.txt), by commit and sha256"
+mkdir -p "$work/dl/fwextra"
+grep -v '^#' "$here/board/firmware-extra.txt" | while read -r name commit sha lic; do
+	[ -n "$name" ] || continue
+	f=$work/dl/fwextra/$(basename "$name")
+	[ -f "$f" ] && [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$sha" ] && continue
+	curl -sSL -A curl -o "$f" "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/$name?id=$commit"
+	[ "$(sha256sum "$f" | cut -d' ' -f1)" = "$sha" ] || { echo "build.sh: $name is not the pinned file" >&2; exit 1; }
+done
+
 say "firmware: what the built drivers ask for, within what Ubuntu ships"
 python3 "$here/board/firmware.py" --modules "$out/target/lib/modules" --kernel-build "$kbuild" --linux-firmware "$fwsrc" \
 	--ubuntu-list "$here/board/ubuntu/firmware-files.txt" --target "$out/target" \
-	--base "$stage/ours" --wifi "$stage/pack" --report "$dist/firmware-report.json" --check
+	--base "$stage/ours" --wifi "$stage/pack" --extra "$work/dl/fwextra" --report "$dist/firmware-report.json" --check
 
 say "the initramfs"
 # the image knows itself by this id; the stick carries the same one, and that is how the boot medium is found

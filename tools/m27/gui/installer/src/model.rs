@@ -317,7 +317,9 @@ pub struct Layout {
 pub const ESP_SIZE: u64 = 200 * MIB;
 pub const MACOS_MIN: u64 = 40 * GIB;
 pub const MACOS_MAX: u64 = 512 * GIB;
-pub const SCRATCH_SIZE: u64 = 72 * GIB;
+/// The build area. With the core writing the volume straight onto its partition the build's high-water mark is
+/// 39.1 GiB (measured 2026-12-18, engine 76961ec6); the rest is the file system's own needs and room to be wrong.
+pub const SCRATCH_SIZE: u64 = 60 * GIB;
 pub const DISK_MIN: u64 = ESP_SIZE + MACOS_MIN + SCRATCH_SIZE + 2 * GIB;
 
 /// The most macOS can get on a drive of this size: everything but the boot partition and the build area.

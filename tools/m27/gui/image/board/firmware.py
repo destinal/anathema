@@ -21,6 +21,7 @@ listed in GAPS with the reason.
 """
 import argparse
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -109,6 +110,7 @@ def main():
     for a in ("modules", "kernel-build", "linux-firmware", "ubuntu-list", "base", "wifi", "report"):
         ap.add_argument("--" + a, required=True)
     ap.add_argument("--target", help="the base system's root: firmware it already has counts as present")
+    ap.add_argument("--extra", help="the folder the build fetched firmware-extra.txt's files into")
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args()
     fw_dir = a.linux_firmware
@@ -157,7 +159,7 @@ def main():
                     continue
                 chosen[name] = (tree, real, module)
                 # what goes with it: iwlwifi's regulatory data, Broadcom's per-chip settings
-                m = re.match(r"^(iwlwifi-.+)-\d+\.ucode$", name)
+                m = re.match(r"^(iwlwifi-.+)-c?\d+\.ucode$", name)
                 extras = [m.group(1) + ".pnvm"] if m else []
                 if name.startswith("brcm/") and name.endswith(".bin"):
                     extras += [n for n in have if n.startswith(name[:-4] + ".") and n.endswith((".clm_blob", ".txcap_blob"))]
@@ -175,6 +177,67 @@ def main():
                     report["missing"].append(entry)
                 else:
                     report["nobody_ships"].append(entry)
+
+    # iwlwifi builds most of its file names while it runs, from the revision of the chip and of the radio it finds:
+    # a PC whose chip is revision b0 asks for "iwlwifi-bz-b0-fm-c0-c107.ucode", and no table in the module says so
+    # (what the module declares are a few pairings, many of them pre-production revisions nobody ships). What the
+    # declared names do tell is which families the driver knows (the first word: bz, gl, sc, sc2, dr, br) and the
+    # newest version of each numbering it loads (c107, 100). So: for every such family, every chip-and-radio
+    # pairing linux-firmware has gets the newest file the driver can load, and its .pnvm. Ubuntu's list still rules.
+    runtime = re.compile(r"^iwlwifi-([a-z0-9]+)-([a-z0-9]+-[a-z0-9]+-[a-z0-9]+)-(c?)(\d+)\.ucode$")
+    families, newest = set(), {"c": 0, "": 0}
+    for module, path, names in declared(a.modules, a.kernel_build):
+        if module != "iwlwifi":
+            continue
+        for want in names:
+            if (m := runtime.match(want)):
+                families.add(m.group(1))
+                newest[m.group(3)] = max(newest[m.group(3)], int(m.group(4)))
+    best = {}  # (stem, numbering) -> (version, name)
+    for name in have:
+        m = runtime.match(name)
+        if not m or m.group(1) not in families or int(m.group(4)) > newest[m.group(3)]:
+            continue
+        key = (f"iwlwifi-{m.group(1)}-{m.group(2)}", m.group(3))
+        if int(m.group(4)) > best.get(key, (0, ""))[0]:
+            best[key] = (int(m.group(4)), name)
+    report["iwlwifi_runtime_names"] = []
+    for (stem, _), (_, name) in sorted(best.items()):
+        real = resolve(name)
+        if real is None or name in chosen:
+            continue
+        if name not in ubuntu and real not in ubuntu:
+            report["not_in_ubuntu"].append({"driver": "iwlwifi", "file": name})
+            continue
+        chosen[name] = ("wifi", real, "iwlwifi")
+        report["iwlwifi_runtime_names"].append(name)
+        pnvm = stem + ".pnvm"
+        if resolve(pnvm) and (pnvm in ubuntu or resolve(pnvm) in ubuntu):
+            chosen[pnvm] = ("wifi", resolve(pnvm), "iwlwifi")
+
+    # files newer than the pinned linux-firmware release (board/firmware-extra.txt), fetched by the build and checked
+    # here once more: only for a driver family that is built, and only if Ubuntu ships the file
+    extra = {}
+    if a.extra:
+        for line in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "firmware-extra.txt")):
+            f = line.split()
+            if len(f) != 4 or line.startswith("#"):
+                continue
+            name, _commit, sha, lic = f
+            path = os.path.join(a.extra, os.path.basename(name))
+            if not os.path.isfile(path):
+                sys.exit(f"firmware: {name} is listed in firmware-extra.txt but was not fetched into {a.extra}")
+            if hashlib.sha256(open(path, "rb").read()).hexdigest() != sha:
+                sys.exit(f"firmware: {name} in {a.extra} is not the file firmware-extra.txt names (sha256)")
+            short = os.path.basename(name)
+            m = runtime.match(short)
+            if not (m and m.group(1) in families and int(m.group(4)) <= newest[m.group(3)]):
+                sys.exit(f"firmware: no built driver asks for {short}: take it out of firmware-extra.txt")
+            if short not in ubuntu and name not in ubuntu:
+                report["not_in_ubuntu"].append({"driver": "iwlwifi", "file": short})
+                continue
+            extra[short] = (path, lic)
+    report["newer_than_the_release"] = sorted(extra)
 
     # data-centre cards carry tens of megabytes of firmware: on the stick's pack, not in the network-boot file
     per = {}
@@ -194,6 +257,14 @@ def main():
         lic = licence.get(real) or licence.get(name) or "Redistributable (see WHENCE)"
         used_licences[tree].update(licence_files(lic, fw_dir))
         report["taken"].append({"file": name, "driver": module, "tree": tree, "bytes": os.path.getsize(dst), "licence": lic})
+    for short, (path, lic) in sorted(extra.items()):
+        dst = os.path.join(a.wifi, "lib/firmware", short)
+        shutil.copyfile(path, dst)
+        found = licence_files(lic, fw_dir)
+        if not found:
+            sys.exit(f"firmware: the licence {lic} of {short} is not in this linux-firmware release")
+        used_licences["wifi"].update(found)
+        report["taken"].append({"file": short, "driver": "iwlwifi", "tree": "wifi", "bytes": os.path.getsize(dst), "licence": f"Redistributable ({lic}); from linux-firmware after the pinned release"})
     # the licence texts travel with the files they cover
     for tree, root in (("base", a.base), ("wifi", a.wifi)):
         dst = os.path.join(root, "lib/firmware/LICENSES")
