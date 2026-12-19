@@ -10,14 +10,18 @@ does not replace it. It drives the same `anathema-core` and keeps its safety rul
 
 | Part | State |
 |---|---|
-| UI, every screen and state, in the project's design system | runs on a desktop against the simulated PC and the fake core; screenshots by `--shots` |
-| Orchestration (erase, download under the account screen, build, write), time estimates | runs against the fake core; not yet against the real core |
-| Debug port and its client | works on a desktop (`--headless … --debug-port`) |
-| Tests | `cargo test`: 13 unit tests, 11 UI tests (flow, safety, fuzzed input, secrets) |
-| Boot image (Buildroot, kernel 7.3.7, Ubuntu's driver set) | kernel and base system build; firmware selection, the UEFI stub and the real-PC platform code are in progress |
-| A real installation | not done yet |
+| UI, every screen and state, in the project's design system | runs on a desktop against the simulated PC and the fake core (`--shots`), and on the firmware's framebuffer in QEMU |
+| Boot image (Buildroot 2026.11, kernel 7.3.7, Ubuntu's driver set, firmware with its licences) | seen in QEMU with OVMF: from the USB stick image and by PXE (one EFI file), 1280x800 and 1920x1080 |
+| Network | seen in QEMU: wired DHCP without a question; the Wi-Fi wizard against a simulated adapter (mac80211_hwsim: scan, wrong password, WPA2 join); the Broadcom b43 firmware fetch with a pretended chip |
+| Drives | seen in QEMU: NVMe and SATA, an empty drive and one with an earlier install, the stick refused as the installer's own |
+| A whole installation | seen once in QEMU (2026-12-18): 22 min 15 s to "Done", then the installed disk started to the login window and the desktop. Not on a real PC yet |
+| Debug port and its client | works in QEMU and on a desktop (`--headless … --debug-port`) |
+| Tests | `cargo test`: 24 unit tests, 12 UI tests (flow, safety, fuzzed input, secrets); `e2e.py` for the whole thing in QEMU |
+| Not done | iPhone tethering packages; the UI surviving its own crash and resuming after power loss; `image/build.sh` run from an empty folder |
 
-Nothing here has installed macOS on anything yet. This table is changed only by what was run and seen.
+That one installation was made with a test image: the translator's runtime objects were built on Linux and
+accepted with the core's `--allow-dev-rt` (see "Build the image"). This table is changed only by what was run
+and seen.
 
 ## Try the UI on a desktop
 

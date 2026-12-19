@@ -37,6 +37,24 @@ not give this PC an address", not "DHCP timeout". Times are never falsely exact:
 "less than a minute", and "usually about 45 minutes" while the estimate still rests on typical numbers.
 Technical detail (device ids, the core's own text, the log) is one level down, behind "Details", in mono.
 
+Written for someone who has never heard of a kext (the review of 2026-12-18):
+
+- **A drive is named the way its owner would name it:** size and maker, "your 500 GB Samsung drive". The model
+  string as the maker wrote it is the small second line on the drive screen and in the erase question; a maker
+  the model does not reveal is left out ("your 200 GB drive").
+- **A time that was measured and a time that is guessed never look alike.** In the step list a finished step
+  reads "took 2 min 04 s" in ink, the running one "now", a step ahead "about 4 minutes" in grey; a step that
+  was over at once shows no time.
+- **No build ids in sentences.** The sidebar's small grey lines and the About window carry them.
+- **Stopping says what it costs:** the drive by its name, that it is left unusable, that nothing else in the PC
+  is touched; the choices are "Keep installing" (the default) and "Stop".
+- **The last screen says what to do if macOS does not start** (the boot-menu key, then where to ask), instead of
+  a caveat nobody can act on.
+- **The debug port's note is "Remote help is on"**, shown only when the boot parameter opened the port; its
+  number is in the About window.
+- **Whether the network adapter works in macOS** is the core's verdict from its hardware table; what the table
+  does not list is "we don't know yet", never "no driver".
+
 ### Keyboard and pointer
 
 Everything works with the keyboard alone: Tab and Shift+Tab move, Enter and Space press, Enter does the screen's
@@ -123,14 +141,17 @@ own session with no terminal, so no key combination, signal or closed console re
 - Wired DHCP is tried at boot, before the first click. The licence text and the hardware check are fetched the
   moment Apple is reachable, so both are on the screen without a wait.
 - The download starts when the erase is confirmed, under the account screen.
-- More overlap (extraction while downloading, writing the volume in place) is the core's work; the UI follows
-  whatever stages the stream reports.
+- The core writes the macOS volume straight onto its partition (`build --target`): no image in the build area
+  (27 GB less of it) and no copy afterwards. More overlap (translating while extracting) is the core's work; the
+  UI follows whatever stages the stream reports.
 
-**Estimate.** Each stage starts from what it took on the reference run (the text installer's 5,398 s install),
-scaled to this PC: processor-bound work by thread count, disk-bound work by an assumed SSD. As soon as a stage
-reports progress, its measured rate replaces the guess (blended in as the stage advances, since the first
-programs translated are the small ones), and a finished disk-bound stage corrects the stages after it. The shown
-figure is smoothed and rounded. Until something has been measured the screen says "Usually about …".
+**Estimate.** Each stage starts from what it took on the reference run (this installer's first full install:
+1,335 s in a QEMU guest with 8 threads on NVMe), scaled to this PC: processor-bound work by thread count,
+disk-bound work as measured. As soon as a stage reports progress, its measured rate replaces the guess (blended
+in as the stage advances), and a finished disk-bound stage corrects the stages after it. The shown figure is
+smoothed and rounded. Until something has been measured the screen says "Usually about …". (The first reference
+was the text installer's 5,398 s run on a spinning disk; on an SSD it made the first figure half as long again
+as the truth.)
 
 **Asked of the core** (section 11): progress tagged with its step, step-end events, and a work measure for the
 translation stage that is not "programs" (three programs take a third of the time).
@@ -267,12 +288,15 @@ Protocol: one JSON object per line. Requests `{"id": 1, "cmd": …}`, answers `{
 2. A `step` end event (`{"event":"step","id":…,"state":"done","seconds":…}`).
 3. Translation progress in a unit that tracks work (bytes of code), beside the count of programs.
 4. `check` items carry `class`, `vendor`, `device` as numbers, so "Wi-Fi" need not be guessed from the text.
-5. `build --full-name` and `build --keyboard` (the account's real name; the layout macOS starts with), so the
-   password typed here is the password typed at the login window.
-6. When the volume is written in place: the target device as a `build` argument, and a `written` event with
-   the byte count, so the UI's own "write" stage disappears.
+5. `build --keyboard` (the layout macOS starts with), so the password typed here is the password typed at the
+   login window. `build --full-name` is a commit on this branch.
+6. A version or receipt file in the installed system (release, engine commit, date), so a bug report can say
+   what installed it.
 
-The UI already passes 5 (the core ignores options it does not know) and reads 1 and 4 when present.
+Done since: the volume is written in place (`build --target`, the installer's own copy stage is gone: what is
+left of "write" is the boot partition and the partition table); `step_end`, per-step progress with rate and
+`total_exact`, and parts named `step/part` are on the speed work's branch and the stage list will follow them
+when they land. The UI reads 1 and 4 when present.
 
 ## 12. Decided by the owner (2026-12-18)
 

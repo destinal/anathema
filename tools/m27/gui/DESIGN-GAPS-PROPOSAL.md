@@ -49,7 +49,8 @@ function in `widgets.rs`.
    the word "Selected" at the right.
 9. **The erase question as a dialog** instead of DESIGN.md's Confirm screen (6.7), at the owner's request:
    answered by a click, no typing. A window titled "Erase this drive?" with the hazard notice naming the drive
-   (model, size, kind, the end of its serial number), the list of what is on it, and the buttons in 5.13's
+   (size and maker as its title; model, kind and the end of its serial number under it), the list of what is on
+   it, and the buttons in 5.13's
    order: the danger button left, "Cancel" right as the default with the ring. The danger button has no ring
    here. It is not taken until two seconds have passed in which nothing was pressed.
 
@@ -57,7 +58,10 @@ function in `widgets.rs`.
 
 - Step names and headlines: Network / "Get online.", Choose a drive / "Choose a drive.", Install / "Installing
   macOS." ("It stopped.", "Stopped."), Done / "Ready to start." The others are DESIGN.md's.
-- 7.2 additions: `prepare` "Preparing the drive…", `write` "Making the drive startable…" (the boot partition and the partition table; the volume itself is written by the core, `build --target`).
+- 7.2 additions: `prepare` "Preparing the drive…", `write` "Finishing the drive…" (the boot partition and the
+  partition table; the volume itself is written by the core, `build --target`).
+- 7.2 change proposed: `apfs` "Saving macOS to the drive…" instead of "Writing the macOS volume…" ("volume" is
+  jargon; asked for in the review of 2026-12-18). The other front ends would follow.
 - 7.1 additions: a drive that changed between choice and confirmation uses `drive-gone`'s words with "drive";
   `space` says "The drive is smaller than this installation needs."
 - 7.3 for internal drives: "This is the installer's own USB drive.", "This is a removable drive. macOS goes on
