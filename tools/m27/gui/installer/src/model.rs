@@ -422,7 +422,9 @@ pub struct Layout {
     pub scratch: u64,
 }
 
-pub const ESP_SIZE: u64 = 200 * MIB;
+/// 512 MiB: continuing an interrupted installation needs a temporary loader and installer on it, and with the Wi-Fi
+/// pack 200 MiB left about 36 MB (destinal's review of the shared layout). The text installer follows after beta1.
+pub const ESP_SIZE: u64 = 512 * MIB;
 pub const MACOS_MIN: u64 = 40 * GIB;
 pub const MACOS_MAX: u64 = 512 * GIB;
 /// The build area. With the core writing the volume straight onto its partition, main's engine peaked at 52.4 GiB
@@ -781,6 +783,19 @@ mod size_tests {
     }
 }
 
+/// The log as it is handed on: network names and the serial numbers of drives are left out, because people post logs.
+/// (Passwords and Wi-Fi keys never reach the log at all.)
+pub fn mask_log(text: &str, serials: &[String], ssids: &[String]) -> String {
+    let mut out = text.to_string();
+    // longest first, so a name that contains another is hidden whole
+    let mut hide: Vec<(&str, &str)> = serials.iter().filter(|s| s.trim().len() >= 4).map(|s| (s.trim(), "[serial number]")).chain(ssids.iter().filter(|s| !s.is_empty()).map(|s| (s.as_str(), "[network name]"))).collect();
+    hide.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+    for (what, with) in hide {
+        out = out.replace(what, with);
+    }
+    out
+}
+
 /// The file a copy of the log gets on the installer's USB drive: `anathema-20261219-141530-done.log`, in UTC, with why
 /// it was saved (`done`, `stopped`, `poweroff`).
 pub fn log_file_name(unix_secs: u64, reason: &str) -> String {
@@ -932,6 +947,14 @@ mod place_tests {
         let mut p = two();
         p[0].name = "EFI System Partition".into();
         assert!(!gpt_disk(p, 200 * GIB).is_unfinished(), "the old names were only ever used with the build area");
+    }
+
+    #[test]
+    fn serials_and_network_names_are_hidden_in_a_shared_log() {
+        let log = "wifi: joining \"Linden House\"\nLinden House Guest is open\nerasing S4EVNX0M512345 (serial S4EVNX0M512345)\nok";
+        let m = mask_log(log, &["S4EVNX0M512345".into(), "ab".into()], &["Linden House".into(), "Linden House Guest".into(), String::new()]);
+        assert_eq!(m, "wifi: joining \"[network name]\"\n[network name] is open\nerasing [serial number] (serial [serial number])\nok");
+        assert_eq!(mask_log("nothing here", &[], &[]), "nothing here");
     }
 
     #[test]

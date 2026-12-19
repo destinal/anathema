@@ -1293,7 +1293,7 @@ fn part_label(p: &Part) -> String {
 pub fn what_is_kept(d: &Disk, region: &Region) -> Vec<String> {
     let mut parts = d.kept(region);
     parts.sort_by(|a, b| b.size.cmp(&a.size));
-    let mut v: Vec<String> = d.systems.iter().filter(|s| s.as_str() != UNFINISHED).map(|s| format!("{s}, with everything stored in it.")).collect();
+    let mut v: Vec<String> = vec![];
     for p in parts.iter().take(5) {
         v.push(format!("{}.", part_label(p)));
     }

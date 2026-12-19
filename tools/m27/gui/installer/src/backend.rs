@@ -1043,7 +1043,13 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
 /// Copies the log onto the installer's USB drive, once an installation ended (done, stopped or failed) or the PC is
 /// switched off. The text is what the log screen shows: every password was cut out of it as it was written.
 fn save_log(sh: &Arc<Shared>, reason: &str) {
-    let text: String = sh.state.lock().unwrap().log.lines.iter().map(|l| format!("{:9.1} {:9} {:5} {}\n", l.t, format!("{:?}", l.source), l.level, l.text)).collect();
+    let text = {
+        let s = sh.state.lock().unwrap();
+        let raw: String = s.log.lines.iter().map(|l| format!("{:9.1} {:9} {:5} {}\n", l.t, format!("{:?}", l.source), l.level, l.text)).collect();
+        let serials: Vec<String> = s.disks.iter().map(|d| d.serial.clone()).chain(s.install.disk.iter().map(|d| d.serial.clone())).collect();
+        let ssids: Vec<String> = s.net.wifi.nets.iter().map(|n| n.ssid.clone()).chain(s.net.wifi.connected.clone()).chain(s.net.wifi.joining.clone()).collect();
+        mask_log(&raw, &serials, &ssids)
+    };
     let r = sh.platform.save_log(reason, &text);
     match &r {
         Ok(name) => sh.log("info", format!("a copy of this log was saved to the installer's USB drive as logs/{name}")),

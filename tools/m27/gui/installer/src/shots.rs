@@ -400,5 +400,49 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.wait("the hardware check", |s| s.hw.done)?;
         st.wait("the end", |s| s.install.phase == Phase::Done)
     })?;
+    // installing beside other systems, starting over, a blank USB drive
+    let pick = |st: &mut Stage, id: &str| -> Result<Disk, String> {
+        online(st)?;
+        agree(st)?;
+        st.app.go(Screen::Disk);
+        st.wait("the disks", |s| s.disks_loaded)?;
+        let d = st.app.backend.state(|s| s.disks.iter().find(|d| d.id == id).cloned()).ok_or("no such drive")?;
+        st.app.choose_disk(&d);
+        Ok(d)
+    };
+    shot("20c-disk-beside", "room", &|st| pick(st, "nvme0n1").map(|_| ()))?;
+    shot("20d-disk-beside-confirm", "room", &|st| {
+        let d = pick(st, "nvme0n1")?;
+        let r = d.regions().remove(0);
+        st.app.dialog = Dialog::Beside(Box::new(d), r);
+        Ok(())
+    })?;
+    shot("20e-disk-unfinished", "unfinished", &|st| pick(st, "sdb").map(|_| ()))?;
+    shot("20f-start-over-confirm", "unfinished", &|st| {
+        let d = pick(st, "sdb")?;
+        st.app.dialog = Dialog::StartOver(Box::new(d));
+        Ok(())
+    })?;
+    shot("20g-start-over-done", "unfinished,speed=900", &|st| {
+        let d = pick(st, "sdb")?;
+        st.app.dialog = Dialog::StartOver(Box::new(d.clone()));
+        st.app.start_over_asked = true;
+        st.app.backend.sh.set(|s| s.start_over = StartOver::Running(d.id.clone()));
+        st.app.backend.send(Cmd::EraseUnfinished(d));
+        st.wait("the erase", |s| matches!(s.start_over, StartOver::Done(_)))
+    })?;
+    shot("20h-disk-usb", "blankusb", &|st| pick(st, "sde").map(|_| ()))?;
+    shot("30b-done-beside", "speed=400,room", &|st| {
+        let d = pick(st, "nvme0n1")?;
+        let sha = st.app.agreed_sha256.clone().unwrap();
+        let r = d.regions().remove(0);
+        st.app.backend.send(Cmd::InstallStart { disk: d, licence_sha256: sha, macos: None, place: Place::Beside(r) });
+        st.app.full_name = "Ada Lovelace".into();
+        st.app.user = "ada".into();
+        st.app.backend.send(Cmd::InstallAccount(Account { full_name: "Ada Lovelace".into(), user: "ada".into(), password: "analytical".into(), keyboard: "gb".into() }));
+        st.app.screen = Screen::Install;
+        st.wait("the end", |s| s.install.phase == Phase::Done)?;
+        st.wait("the copy of the log", |s| s.install.log_copy.is_some())
+    })?;
     Ok(n)
 }
