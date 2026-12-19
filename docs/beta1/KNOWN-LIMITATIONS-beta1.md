@@ -10,7 +10,7 @@ Everything on this page is something we know about. You don't need to report it,
 
 ## Which PCs
 
-- **Intel Core of the 12th generation or later does not work.** The installation finishes, and macOS then does not start: the screen stays black or shows nothing new. macOS 27 does not know these processors, and our fix is not in beta 1. This was seen on a laptop with a Core 3 100U. **Probably also affected:** 11th-generation Intel (laptop and desktop), the 10th-generation laptop processors i7-10710U and i7-10810U, Intel Atom, Celeron N and Pentium N, and Xeon E5 v4. Neither installer stops you; the graphical one says "This processor hasn't been tried yet". Don't erase a drive for it.
+- **Intel Core of the 12th generation or later does not work.** The installation finishes, and macOS then does not start: the screen stays black or shows nothing new. macOS 27 does not know these processors, and our fix is not in beta 1. This was seen on a laptop with a Core 3 100U. **Probably also affected:** 11th-generation Intel (laptop and desktop), the 10th-generation laptop processors i7-10710U and i7-10810U, Intel Atom, Celeron N and Pentium N, and Xeon E5 v4. Neither installer stops you: the graphical one says "This processor hasn't been tried yet", and for the i7-10710U, the i7-10810U and Xeon E5 v4 even "Supported". Don't erase a drive for it.
 
 - **Only virtual machines have completed an installation so far.** Real PCs are what this beta is for. **[TO FILL: Dell XPS 8700 and aiyan's PC]**
 - **Secure Boot must be off**, and the PC must start in UEFI mode. The graphical installer's "Check this PC" step tells you if Secure Boot is still on.

@@ -36,7 +36,7 @@ For both, the PC needs:
 
 - **Secure Boot switched off** in the PC's setup screen (BIOS), and the PC set to start in UEFI mode. Old "Legacy" or "CSM" mode does not start the stick.
 - **If the PC has Windows on it: have your BitLocker recovery key at hand before you switch Secure Boot off.** Windows may ask for it the next time it starts. This is how Windows behaves in general; we have not tested it ourselves. Microsoft shows your key at [account.microsoft.com/devices/recoverykey](https://account.microsoft.com/devices/recoverykey).
-- **A 64-bit Intel or AMD processor, but not a newer Intel one.** Intel Core up to the 10th generation is what macOS 27 knows; 12th generation and later does not start, and 11th generation probably doesn't either (see the box above). In this beta the installer does **not** stop you on such a processor: "Check this PC" only says "This processor hasn't been tried yet". Check the processor's name yourself before you erase a drive.
+- **A 64-bit Intel or AMD processor, but not a newer Intel one.** Intel Core up to the 10th generation is what macOS 27 knows; 12th generation and later does not start, and 11th generation probably doesn't either (see the box above). In this beta the installer does **not** stop you on such a processor: "Check this PC" only says "This processor hasn't been tried yet" (and for a few of the "probably" models even "Supported"). Check the processor's name yourself before you erase a drive.
 - **8 GB of memory or more.** With less, installing takes longer and macOS will feel slow.
 - **An internet connection** for about 10 GB of download from Apple.
 - **Time and power.** Keep the PC plugged in. The graphical installer says "about 1 hour" on its first screen.
