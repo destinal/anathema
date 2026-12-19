@@ -26,6 +26,13 @@ mkdir -p "$OUT"
 rm -f "$OUT"/*.log "$OUT"/serial.sock
 cp /usr/share/edk2/x64/OVMF_VARS.4m.fd "$OUT/vars.fd"
 QEMU=${QEMU:-qemu-system-x86_64}
+# NETLAB_FW=bios: legacy SeaBIOS with QEMU's own PXE option ROM (an x86PC client), instead of OVMF's UEFI PXE
+if [ "${NETLAB_FW:-uefi}" = bios ]; then
+	FWARGS=(); NICROM=""
+else
+	FWARGS=(-drive "if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd" -drive "if=pflash,format=raw,file=$OUT/vars.fd")
+	NICROM=",romfile="
+fi
 CPU=${CPU:-Haswell-noTSX,stepping=3,+vmx}
 
 if [ "${NETLAB_INSIDE:-}" != 1 ]; then
@@ -95,10 +102,9 @@ nsenter -t "$BYST" -n python3 "$HERE/dhcpprobe.py" vb > "$OUT/bystander.log" 2>&
 "$QEMU" -name xhv-netlab -machine q35,accel=kvm,sata=off -cpu "$CPU" -m "${MEM:-4G}" -smp "${SMP:-2}" \
 	-display none -vga std -nodefaults -no-user-config \
 	-chardev "socket,id=ser,path=$OUT/serial.sock,server=on,wait=off,logfile=$OUT/serial.log" -serial chardev:ser \
-	-drive if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd \
-	-drive "if=pflash,format=raw,file=$OUT/vars.fd" \
+	${FWARGS[@]} \
 	-monitor "unix:$OUT/mon.sock,server=on,wait=off" -netdev tap,id=n0,ifname=tap0,script=no,downscript=no \
-	-device "virtio-net-pci,netdev=n0,mac=$MAC,romfile=,bootindex=0" \
+	-device "virtio-net-pci,netdev=n0,mac=$MAC${NICROM},bootindex=0" \
 	-device qemu-xhci,id=xhci \
 	-drive "file=$STICK,format=raw,if=none,id=stick,snapshot=${NETLAB_STICK_SNAPSHOT:-on}" \
 	-device "usb-storage,bus=xhci.0,port=1,drive=stick,bootindex=1${NETLAB_STICK_DEV:+,$NETLAB_STICK_DEV}" \

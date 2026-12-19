@@ -178,6 +178,9 @@ def conf(lab, a, learn=False):
             "dhcp-ignore=tag:!lab",
             # X86-64_EFI = client arch 7 (UEFI x64), what the XPS 8700's PXE sends
             'pxe-service=tag:lab,X86-64_EFI,"Anathema lab",BOOTX64.EFI',
+            # legacy (CSM) clients: syslinux's lpxelinux (dnsmasq adds the .0); only present while dos-arm has put it in
+            # LAB/tftp, else "not found" and the PC moves on to its next boot device
+            'pxe-service=tag:lab,x86PC,"Anathema lab DOS",lpxelinux',
             "enable-tftp",
             f"tftp-root={tftp}",
             "tftp-no-blocksize" if a.no_blocksize else "# tftp block size option allowed",
@@ -357,6 +360,37 @@ def efi_arm(lab, a):
     open(os.path.join(nb, "efi-armed"), "w").write(f"{datetime.datetime.now():%Y%m%d-%H%M%S} {pos}\n")
     print(f"armed: next PXE boot gets {a.efi} as BOOTX64.EFI ({len(data)} bytes, sha256 {got}); one-shot ends at the "
           "first complete TFTP transfer (imagesrv.py must be running)")
+
+
+def dos_arm(lab, a):
+    """Legacy-BIOS netboot of a DOS hard-disk image (e.g. FreeDOS with a firmware flasher), unchanged: syslinux's
+    lpxelinux.0 (TFTP) fetches memdisk, which boots --img from RAM as a writable hard disk (memdisk harddisk raw);
+    the image itself comes over HTTP from imagesrv (/live/NAME). One shot: once the image has been served whole,
+    imagesrv removes lpxelinux.0, so the PC's next legacy PXE attempt fails over to its next boot device."""
+    sl = a.syslinux
+    files = {"lpxelinux.0": "bios/core/lpxelinux.0", "ldlinux.c32": "bios/com32/elflink/ldlinux/ldlinux.c32",
+             "memdisk": "bios/memdisk/memdisk"}
+    for f in files.values():
+        if not os.path.isfile(os.path.join(sl, f)):
+            sys.exit(f"{sl}/{f} missing (--syslinux: an unpacked syslinux 6.03 release)")
+    data = open(a.img, "rb").read()
+    if data[510:512] != b"\x55\xaa":
+        sys.exit(f"{a.img}: no MBR boot signature")
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(a.img))
+    tftp = os.path.join(lab, "tftp")
+    for dst, src in files.items():
+        if dst != "lpxelinux.0":
+            shutil.copyfile(os.path.join(sl, src), os.path.join(tftp, dst))
+    os.makedirs(os.path.join(tftp, "pxelinux.cfg"), exist_ok=True)
+    open(os.path.join(tftp, "pxelinux.cfg", "default"), "w").write(
+        f"DEFAULT dos\nPROMPT 0\nTIMEOUT 0\nLABEL dos\n  KERNEL memdisk\n"
+        f"  INITRD http://{a.server}/live/{name}\n  APPEND harddisk raw\n")
+    os.makedirs(os.path.join(lab, "live"), exist_ok=True)
+    open(os.path.join(lab, "live", name), "wb").write(data)
+    open(os.path.join(lab, "netboot", "dos-armed"), "w").write(f"{datetime.datetime.now():%Y%m%d-%H%M%S} {name}\n")
+    shutil.copyfile(os.path.join(sl, files["lpxelinux.0"]), os.path.join(tftp, "lpxelinux.0"))
+    print(f"armed: the next LEGACY PXE boot runs memdisk with {name} ({len(data)} bytes, sha256 "
+          f"{hashlib.sha256(data).hexdigest()}) from http://{a.server}/live/{name}; UEFI clients are unaffected")
 
 
 def live_arm(lab, a):
@@ -663,6 +697,7 @@ def main():
     ap.add_argument("--kernel")
     ap.add_argument("--stub")
     ap.add_argument("--disk-esp", action="store_true", help="publish: boot files come from the PC's own ESP; only --add files are served")
+    ap.add_argument("--syslinux", help="dos-arm: an unpacked syslinux 6.03 release directory")
     ap.add_argument("--efi", help="efi-arm: the EFI program to serve once as BOOTX64.EFI")
     ap.add_argument("--sha256", help="efi-arm: expected sha256 of --efi")
     ap.add_argument("--live", help="live-arm: directory with the live image's vmlinuz, initrd.img, filesystem.squashfs")
@@ -723,6 +758,10 @@ def main():
         if not a.efi:
             sys.exit("efi-arm needs --efi FILE [--sha256 HEX]")
         efi_arm(lab, a)
+    elif a.cmd == "dos-arm":
+        if not (a.img and a.server and a.syslinux):
+            sys.exit("dos-arm needs --img DISK.img --server IP:PORT --syslinux DIR")
+        dos_arm(lab, a)
     elif a.cmd == "live-arm":
         if not a.live or not a.server:
             sys.exit("live-arm needs --live DIR (vmlinuz, initrd.img, filesystem.squashfs) and --server IP:PORT")

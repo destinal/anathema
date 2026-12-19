@@ -91,6 +91,19 @@ def watch_efi_shot(lab):
               "next PXE falls through to disk", flush=True)
 
 
+def end_dos_shot(lab):
+    flag = os.path.join(lab, "netboot", "dos-armed")
+    with LOCK:
+        if not os.path.exists(flag):
+            return
+        p = os.path.join(lab, "tftp", "lpxelinux.0")
+        if os.path.exists(p):
+            os.unlink(p)
+        os.unlink(flag)
+        print(f"{datetime.datetime.now():%H:%M:%S} one-shot DOS boot taken: lpxelinux.0 removed, next legacy PXE "
+              "falls through", flush=True)
+
+
 def make_handler(lab, traces):
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -107,7 +120,7 @@ def make_handler(lab, traces):
             self.end_headers()
             self.wfile.write(data)
 
-        def send_live(self, p):
+        def send_live(self, p, done=None):
             # streamed (live-boot fetches the whole squashfs in one GET); the one-shot ends only when all of it went out
             if not os.path.isfile(p):
                 return self.send_bytes(404, b"")
@@ -122,7 +135,7 @@ def make_handler(lab, traces):
                     self.wfile.write(b)
                     sent += len(b)
             if sent == size:
-                end_live_shot(lab)
+                (done or (lambda: end_live_shot(lab)))()
 
         def do_GET(self):
             u = urlparse(self.path)
@@ -140,6 +153,10 @@ def make_handler(lab, traces):
                 return self.send_bytes(200, open(p, "rb").read()) if os.path.isfile(p) else self.send_bytes(404, b"")
             if u.path == "/live/filesystem.squashfs":
                 return self.send_live(os.path.join(lab, "live", "filesystem.squashfs"))
+            m = re.fullmatch(r"/live/([A-Za-z0-9._-]+\.img)", u.path)
+            if m:
+                # a dos-arm disk image for memdisk: served whole, then the legacy one-shot ends
+                return self.send_live(os.path.join(lab, "live", m.group(1)), lambda: end_dos_shot(lab))
             m = re.fullmatch(r"/images/([A-Za-z0-9._-]+)", u.path)
             if not m:
                 return self.send_bytes(404, b"")
