@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 # Brings the Dell lab's user-level services back after this PC rebooted, each only if it is not running already:
 #   matter-server (bubblewrap, 127.0.0.1:5580)  power.py's plug control
-#   serlog dell                                 the FTDI cable, by its /dev/serial/by-id path (LAB_SERIAL)
+#   serlog dell                                 the FTDI cable, by its /dev/serial/by-id path (LAB_SERIAL, a glob);
+#                                               runs without the cable too and opens it when it appears
 #   imagesrv                                     HTTP side of the netboot (LAB_ADDR:8090)
 #   plug sampling                                power.py power --watch, every 3 s, into LAB/logs/plug.log
 #   serve (sudo -n only)                         netboot.py serve: dnsmasq proxy DHCP + TFTP and the nft table
@@ -15,11 +16,13 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 LAB=${XHV_LAB:?set XHV_LAB to the lab state directory}
 ADDR=${LAB_ADDR:-$(ip -4 -o addr show dev "${LAB_IFACE:-enp4s0}" 2>/dev/null | awk '{print $4}' | cut -d/ -f1)}
-SERIAL=${LAB_SERIAL:-$(ls /dev/serial/by-id/usb-FTDI_USB-NMC-2.5m_*-if00-port0 2>/dev/null | head -1)}
+SERIAL=${LAB_SERIAL:-/dev/serial/by-id/usb-FTDI_USB-NMC-2.5m_*-if00-port0}
+BOOTED=$(awk '/^btime/ {print $2}' /proc/stat)
 TRACES=${XHV_TRACES:-$HOME/anthem-work/dell-lab/traces}
 mkdir -p "$LAB/logs"
 
-alive() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+# a pid file from before this boot names a process that is gone, and its number may belong to another one by now
+alive() { [ -f "$1" ] && [ "$(stat -c %Y "$1")" -ge "$BOOTED" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
 start() { # name pidfile log command...
 	local name=$1 pidf=$2 log=$3; shift 3
 	if alive "$pidf"; then echo "$name: running (pid $(cat "$pidf"))"; return; fi
@@ -32,12 +35,8 @@ if [ "${1:-}" != status ]; then
 	MATTER_DIR="$LAB/matter" MATTER_IF="${MATTER_IF:-${LAB_IFACE:-enp4s0}}" \
 		start matter-server "$LAB/matter/server.pid" "$LAB/matter/server.out" "$HERE/matter-server.sh"
 	sleep 3
-	if [ -n "$SERIAL" ]; then
-		start "serlog dell" "$LAB/logs/serlog-dell.pid" "$LAB/logs/serlog-dell.out" \
-			python3 "$HERE/serlog.py" --name dell --dev "$SERIAL"
-	else
-		echo "serlog dell: no FTDI by-id path found (cable plugged in? ftdi_sio loaded?); not started"
-	fi
+	start "serlog dell" "$LAB/logs/serlog-dell.pid" "$LAB/logs/serlog-dell.out" \
+		python3 "$HERE/serlog.py" --name dell --dev "$SERIAL"
 	if [ -n "$ADDR" ]; then
 		start imagesrv "$LAB/netboot/imagesrv.pid" "$LAB/netboot/imagesrv.log" \
 			python3 "$HERE/imagesrv.py" --lab "$LAB" --traces "$TRACES" --bind "$ADDR" --port 8090
@@ -62,6 +61,14 @@ for f in "$LAB/matter/server.pid:matter-server" "$LAB/logs/serlog-dell.pid:serlo
 	"$LAB/netboot/imagesrv.pid:imagesrv" "$LAB/logs/plug.pid:plug sampling" "$LAB/netboot/serve.pid:serve"; do
 	alive "${f%%:*}" && echo "up    ${f#*:}" || echo "DOWN  ${f#*:}"
 done
+compgen -G "$SERIAL" >/dev/null && echo "      serial cable: present" || echo "      serial cable: NOT on this PC's USB (serlog opens it when it appears)"
+if [ -s "$LAB/logs/plug.log" ]; then
+	# the sampler's last line; old means the sampler or the plug is not answering
+	last=$(grep ' watts=' "$LAB/logs/plug.log" | tail -1)
+	age=$(($(date +%s) - $(date -d "${last%% *}" +%s 2>/dev/null || echo 0)))
+	[ "$age" -le 30 ] && old="" || old="  STALE: not a current reading"
+	echo "      plug: ${last#* } (${age} s ago)$old"
+fi
 pgrep -x dnsmasq >/dev/null && echo "up    dnsmasq (owner's serve)" || echo "DOWN  dnsmasq: the owner runs, in a terminal (sudo asked):"
 pgrep -x dnsmasq >/dev/null || echo "      XHV_LAB=$LAB $HERE/netboot.py serve --iface ${LAB_IFACE:-enp4s0}"
 [ -f "$LAB/state/power-hold" ] && echo "power HOLD: $(cat "$LAB/state/power-hold")"

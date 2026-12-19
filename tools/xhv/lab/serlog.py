@@ -3,6 +3,7 @@
 """Serial link daemon for the remote lab: owns one debug link, logs it per boot, and shares it.
 
     serlog.py --name com1 --dev /dev/serial/by-id/usb-Silicon_Labs_CP2102...   (a tty, 115200 8N1 raw)
+    serlog.py --name dell --dev '/dev/serial/by-id/usb-FTDI_*-port0'           (a glob: opened whenever one appears)
     serlog.py --name qemu --dev unix:/path/serial.sock                         (QEMU's chardev, reconnects)
     serlog.py --name com1 --ctl newboot "power cycle 3"                        (ask a running daemon)
     serlog.py --name com1 --ctl status
@@ -20,6 +21,7 @@ A new file starts on "newboot" (the boot loop harness sends it at each power-on)
 
 import argparse
 import datetime
+import glob
 import json
 import os
 import re
@@ -59,7 +61,11 @@ class Link:
             s.setblocking(False)
             self.sock, self.fd = s, s.fileno()
         else:
-            fd = os.open(self.spec, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            # looked up at every try, so a cable plugged in later (or into another port) is picked up by itself
+            found = sorted(glob.glob(self.spec))
+            if not found:
+                raise FileNotFoundError(self.spec)
+            fd = os.open(found[0], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
             tty.setraw(fd)
             at = termios.tcgetattr(fd)
             at[4] = at[5] = BAUDS[self.baud]
