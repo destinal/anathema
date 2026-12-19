@@ -1,0 +1,1 @@
+source "$BR2_EXTERNAL_ANATHEMA_PATH/package/anathema-b43-fwcutter/Config.in"

@@ -1,0 +1,10 @@
+config BR2_PACKAGE_ANATHEMA_B43_FWCUTTER
+	bool "b43-fwcutter (on the target)"
+	help
+	  Cuts the firmware of Broadcom b43 and b43legacy Wi-Fi chips
+	  out of Broadcom's own driver. The firmware may not be
+	  redistributed, so the installer downloads the driver on the
+	  user's PC and runs this there. Buildroot has it only as a
+	  host tool.
+
+	  http://bues.ch/b43/fwcutter

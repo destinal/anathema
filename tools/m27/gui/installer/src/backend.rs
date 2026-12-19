@@ -784,11 +784,11 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
         let now = sh.platform.disks();
         let same = now.iter().find(|d| d.id == disk.id).is_some_and(|d| d.same_as(disk) && d.refusal.is_none());
         if !same {
-            return Err(fail("prepare-check", format!("The disk {} is not the one that was chosen any more (it was removed, replaced or changed). Nothing was erased.", disk.model), "Choose the disk again."));
+            return Err(fail("prepare-check", format!("The drive {} is not the one that was chosen any more (it was removed, replaced or changed). Nothing was erased.", disk.model), "Choose the drive again."));
         }
         let layout = layout_with(disk.size, *sh.macos_size.lock().unwrap()).ok_or_else(|| fail("prepare-check", "The drive is too small for the size that was chosen.".into(), ""))?;
         sh.log("info", format!("layout: macOS {}, build area {}", human_size(layout.macos), human_size(layout.scratch)));
-        let t = sh.platform.prepare_target(disk, layout, &note).map_err(|e| fail("prepare", format!("The disk could not be prepared: {e}."), "The disk may already have been erased."))?;
+        let t = sh.platform.prepare_target(disk, layout, &note).map_err(|e| fail("prepare", format!("The drive could not be prepared: {e}."), "The drive may already have been erased."))?;
         *sh.target.lock().unwrap() = Some(t.clone());
         run.end("prepare");
         t
@@ -853,8 +853,8 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
 
     // 5. onto the disk
     run.begin("write");
-    sh.platform.write_system(&target, &out, &|done, total| run.progress("write", done, total, "bytes"), &note).map_err(|e| fail("write", format!("Writing macOS to the disk failed: {e}."), "The disk may be faulty."))?;
-    teardown_ok(sh, &target).map_err(|e| fail("write", format!("The disk could not be finished: {e}."), ""))?;
+    sh.platform.write_system(&target, &out, &|done, total| run.progress("write", done, total, "bytes"), &note).map_err(|e| fail("write", format!("Writing macOS to the drive failed: {e}."), "The drive may be faulty."))?;
+    teardown_ok(sh, &target).map_err(|e| fail("write", format!("The drive could not be finished: {e}."), ""))?;
     run.end("write");
     Ok(())
 }

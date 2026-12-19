@@ -323,6 +323,9 @@ pub fn prepare(disk: &Disk, layout: Layout, note: Note) -> Result<Target, String
         }
     }
 
+    // the drive is let go of here: the kernel cannot claim a partition for the encrypted mapping while the whole
+    // drive is held exclusively
+    drop(dev);
     note("opening the encrypted build area");
     let key = random(64)?;
     let mapped = crypt_open(&dev_of(3), &key)?;

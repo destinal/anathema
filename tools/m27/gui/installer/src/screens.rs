@@ -538,7 +538,7 @@ impl App {
         } else if bad.is_empty() {
             w::para(ui, Type::Title, INK, "macOS should run on this PC. Nothing has been changed yet.");
         } else {
-            w::para(ui, Type::Title, INK, format!("macOS should run on this PC, but without {}. Nothing has been changed yet: if you need one of those, this is the moment to stop.", join_words(&bad)));
+            w::para(ui, Type::Title, INK, format!("macOS should run on this PC, but without {}. Nothing has been changed yet: if you need {}, this is the moment to stop.", join_words(&bad), if bad.len() == 1 { "that" } else { "one of those" }));
         }
         if hw.on_battery == Some(true) {
             w::notice(ui, Tone::Warn, "", "This PC is running on its battery. Plug in the power adapter: installing keeps the processor busy for a long while.", |_| {});

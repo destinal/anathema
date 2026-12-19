@@ -36,6 +36,7 @@ pub struct DebugShared {
     wake: Arc<Wake>,
     backend: Backend,
     token: String,
+    seen: Mutex<std::collections::HashSet<String>>,
     pub bound: Mutex<String>,
 }
 
@@ -112,6 +113,7 @@ impl DebugShared {
             wake,
             backend,
             token,
+            seen: Mutex::new(Default::default()),
             bound: Mutex::new(String::new()),
         });
         let d2 = d.clone();
@@ -140,7 +142,11 @@ impl DebugShared {
                 self.backend.log("warn", "debug port: refused a connection from outside the local network");
                 continue;
             }
-            self.backend.log("info", format!("debug port: {} connected", peer.map(|p| p.ip().to_string()).unwrap_or_default()));
+            // said once per address: a client that polls connects many times
+            let ip = peer.map(|p| p.ip().to_string()).unwrap_or_default();
+            if self.seen.lock().unwrap().insert(ip.clone()) {
+                self.backend.log("info", format!("debug port: {ip} connected"));
+            }
             let d = self.clone();
             let _ = std::thread::Builder::new().name("debug-client".into()).spawn(move || {
                 d.clients.fetch_add(1, Ordering::SeqCst);
@@ -324,6 +330,7 @@ impl DebugShared {
             wake,
             backend,
             token: String::new(),
+            seen: Mutex::new(Default::default()),
             bound: Mutex::new(String::new()),
         })
     }
