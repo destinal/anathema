@@ -10,6 +10,10 @@
     power.py commission-ble CODE             same, over Bluetooth from this PC (asks for the Wi-Fi it should join)
     power.py nodes                           what the controller knows
     power.py silent [reset|N]                the "boots in a row with nothing on serial" counter
+    power.py wake [--mac MAC] [--iface IF]   Wake-on-LAN magic packet (gentler than a mains cycle; needs WoL in the
+                                             test PC's firmware). MAC: --mac, else power.json "mac", else the one
+                                             netboot.py wrote into LAB/netboot/dnsmasq.conf. Logged like on/off.
+    power.py mac MAC                         remember the test PC's MAC in power.json
 
 Runs python-matter-server (Apache-2.0, a host tool) from LAB/matter (venv + run-server.sh); starts it if it is not
 up. LAB defaults to the directory above this script's lab state, see --lab. Nothing here talks to the internet
@@ -71,6 +75,40 @@ def config(lab):
 def save_config(lab, cfg):
     with open(os.path.join(lab, "power.json"), "w") as f:
         json.dump(cfg, f, indent=1)
+
+
+def default_iface():
+    r = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True).stdout.split()
+    return r[r.index("dev") + 1] if "dev" in r else "eth0"
+
+
+def dnsmasq_mac(lab):
+    try:
+        for l in open(os.path.join(lab, "netboot", "dnsmasq.conf")):
+            if l.startswith("dhcp-host="):
+                return l.split("=", 1)[1].split(",")[0].strip()
+    except OSError:
+        pass
+    return None
+
+
+def wake(mac, iface):
+    """Wake-on-LAN: 6 x 0xff then the MAC 16 times, as a UDP broadcast on the interface's own subnet (no root
+    needed: the subnet broadcast leaves through that interface by itself)."""
+    import socket
+    m = bytes.fromhex(mac.replace(":", "").replace("-", ""))
+    if len(m) != 6:
+        sys.exit(f"bad MAC {mac!r}")
+    pkt = b"\xff" * 6 + m * 16
+    out = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", iface], capture_output=True, text=True).stdout.split()
+    dest = out[out.index("brd") + 1] if "brd" in out else "255.255.255.255"
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    for _ in range(3):
+        s.sendto(pkt, (dest, 9))
+        time.sleep(0.2)
+    s.close()
+    return dest
 
 
 def server_up():
@@ -206,6 +244,8 @@ def main():
     ap.add_argument("--force", action="store_true", help="switch on even after 3 silent boots in a row")
     ap.add_argument("--off-secs", type=float, default=10.0)
     ap.add_argument("--watch", type=float, default=0)
+    ap.add_argument("--mac")
+    ap.add_argument("--iface")
     ap.add_argument("cmd")
     ap.add_argument("arg", nargs="?")
     a = ap.parse_args()
@@ -223,10 +263,25 @@ def main():
             set_silent(lab, int(a.arg))
         print(silent_count(lab))
         return
-    if a.cmd in ("on", "cycle") and silent_count(lab) >= SILENT_LIMIT and not a.force:
+    if a.cmd == "mac":
+        cfg["mac"] = a.arg.lower()
+        save_config(lab, cfg)
+        print(f"test PC MAC: {cfg['mac']}")
+        return
+    if a.cmd in ("on", "cycle", "wake") and silent_count(lab) >= SILENT_LIMIT and not a.force:
         log_line(lab, f"{a.cmd} REFUSED: {silent_count(lab)} boots in a row with nothing on serial ({a.reason})")
         sys.exit(f"refused: {silent_count(lab)} boots in a row with nothing on serial; tell the coordinator, "
                  "then use --force or `power.py silent reset` after a human looked")
+
+    if a.cmd == "wake":
+        mac = a.mac or cfg.get("mac") or dnsmasq_mac(lab)
+        if not mac:
+            sys.exit("no MAC: --mac, `power.py mac MAC`, or netboot.py conf/serve --mac first")
+        iface = a.iface or default_iface()
+        dest = wake(mac, iface)
+        log_line(lab, f"wake (WoL to {mac} via {iface} {dest}) reason={a.reason!r}")
+        print(f"magic packet for {mac} sent on {iface} to {dest}:9")
+        return
 
     ble = a.cmd == "commission-ble"
     ensure_server(lab, ble)
