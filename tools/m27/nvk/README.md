@@ -20,6 +20,8 @@ model of RM refuses 16 of its mappings.
 `cts/` builds part of Khronos' conformance tests (VK-GL-CTS, tag vulkan-cts-1.4.7.2, Apache-2.0, fetched separately) for Linux and
 x86_64 macOS without a window system. `cts/lists` has 164 cases with the result expected of each: "not supported" is NVK's own answer on
 the model, "pass" is only expected where lavapipe passes the case too. That is a small selection, not a conformance claim.
+In a 26C62 guest with a software driver (SwiftShader) in NVK's place the suite runs: 136 of the 164 came out as expected, the other 28 it
+does not support. That checks the macOS build of the suite, not NVK.
 `test/build-so.sh` makes the model a library to preload, so that other Vulkan programs run on NVK without a card; shaders do not run there.
 
 The scripts are the ones used in the work directory and expect its layout (`env.sh` with tool paths and a Meson cross file for
