@@ -246,7 +246,8 @@ def main():
     ap.add_argument("--reason", default="manual")
     ap.add_argument("--force", action="store_true", help="switch on even after 3 silent boots in a row")
     ap.add_argument("--off-secs", type=float, default=5.0)
-    ap.add_argument("--watch", type=float, default=0)
+    ap.add_argument("--watch", type=float, default=0, help="state/power: keep sampling for this many seconds")
+    ap.add_argument("--every", type=float, default=1.0, help="state/power --watch: seconds between samples")
     ap.add_argument("--mac")
     ap.add_argument("--iface")
     ap.add_argument("cmd")
@@ -342,7 +343,7 @@ def main():
                 print(f"{now()} {fmt(await measure(c, cfg))}", flush=True)
                 if time.time() >= end:
                     return
-                await asyncio.sleep(1)
+                await asyncio.sleep(a.every)
         asyncio.run(with_client(lab, go))
         return
     sys.exit(f"unknown command {a.cmd}")
