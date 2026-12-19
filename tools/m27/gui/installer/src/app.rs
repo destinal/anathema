@@ -135,6 +135,8 @@ pub struct App {
     pub snap: Snap,
     /// "Debug port on, 192.168.1.57:7000" when the boot parameter switched it on
     pub debug_note: Option<String>,
+    /// the debug port's number while it is open, for the About window
+    pub debug_port: Option<u16>,
     /// the keyboard layout in use; `layout_dirty` tells the input side to switch
     pub layout_id: String,
     pub layout_dirty: bool,
@@ -199,6 +201,7 @@ impl App {
             dialog: Dialog::None,
             snap,
             debug_note: None,
+            debug_port: None,
             layout_id: "us".into(),
             layout_dirty: false,
             net_waiting: false,
@@ -665,6 +668,9 @@ impl App {
                         _ => "no C compiler".to_string(),
                     });
                     row(ui, "Image", "", if v.image_id.is_empty() { "not a boot image" } else { &v.image_id });
+                    if let Some(port) = self.debug_port {
+                        row(ui, "Remote help", "On", &format!("debug port {port}, asked for when this PC was started"));
+                    }
                     ui.add_space(S8);
                     w::para(ui, Type::Small, MUTED, "The installed system does not record which Anathema put it there yet. Note the lines above if you report a problem.");
                     buttons(ui, &mut |ui| {
@@ -712,7 +718,7 @@ impl App {
                 }
                 w::modal(ctx, "erase", "Erase this drive?", 540.0, |ui| {
                     // kit: warnings get the 45 degree cut
-                    w::notice(ui, Tone::Warn, &disk.model, &format!("{}  /  {}  /  serial ending {}", human_size(disk.size), crate::screens::bus_name(&disk), disk.serial.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()), |_| {});
+                    w::notice(ui, Tone::Warn, &upper(&disk.friendly()), &format!("{}  /  {}  /  serial ending {}", disk.model, crate::screens::bus_name(&disk), disk.serial.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()), |_| {});
                     let lost = crate::screens::what_is_lost(&disk);
                     if lost.is_empty() {
                         w::para(ui, Type::Body, INK2, "On it now: nothing we can read. Anything that is on it all the same will be deleted for good.");
@@ -756,8 +762,9 @@ impl App {
                 if !armed {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
-                w::modal(ctx, "stop", "Stop installing?", 480.0, |ui| {
-                    w::para(ui, Type::Body, INK2, "The drive has already been erased. If you stop now it is left without a system, and the installation starts again from the beginning, download included.");
+                let drive = self.snap.install.disk.as_ref().map(|d| format!("your {}", d.friendly())).unwrap_or_else(|| "the drive".to_string());
+                w::modal(ctx, "stop", "Stop installing?", 520.0, |ui| {
+                    w::para(ui, Type::Body, INK2, format!("If you stop now, {drive} is left unusable: it has already been erased and has no system on it. Nothing else in this PC is touched. To install later you start again from the beginning, download included."));
                     buttons(ui, &mut |ui| {
                         let r = w::button(ui, Btn::Primary, "Keep installing", true);
                         if self.take_focus("Keep installing") {
@@ -857,4 +864,10 @@ pub fn bullet(ui: &mut Ui, s: &str) {
 
 pub fn snapshot(b: &Backend) -> Snap {
     b.state(|s| Snap { net: s.net.clone(), hw: s.hw.clone(), licence: s.licence.clone(), disks: s.disks.clone(), disks_loaded: s.disks_loaded, install: s.install.clone(), versions: s.versions.clone(), translator: s.translator.clone() })
+}
+
+/// The first letter as a capital, for a phrase that starts a line.
+fn upper(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }

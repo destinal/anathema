@@ -387,43 +387,57 @@ pub fn write_system(target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + 
             return Err(format!("the boot files are incomplete: {f} is missing"));
         }
     }
-    let used: u64 = fs::read_to_string(out.join("apfs.used")).map_err(err("the volume's size"))?.trim().parse().map_err(err("the volume's size"))?;
-    // opened for writing too: each piece is cut out of the image once it is safely on the drive
-    let image = OpenOptions::new().read(true).write(true).open(out.join("apfs.img")).map_err(err("the volume"))?;
-    let dst = OpenOptions::new().read(true).write(true).open(&target.macos_dev).map_err(err("the macOS partition"))?;
-    let room = blk_size(&dst)?;
-    if used == 0 || used > room || image.metadata().map(|m| m.len()).unwrap_or(0) < used {
-        return Err(format!("the volume ({used} bytes) does not fit its partition ({room} bytes)"));
-    }
-    note(&format!("copying {} to {}", human_size(used), target.macos_dev.display()));
-    // No second pass over 27 GB, and no second copy of it on the drive: the image is moved, not doubled. Each
-    // chunk is written; every sixteenth (and the first and last) is flushed, read back from the drive itself and
-    // compared; then the chunk is punched out of the image, which gives its room in the build area back.
-    let chunk = 16 * MIB as usize;
-    let (mut buf, mut check) = (vec![0u8; chunk], vec![0u8; chunk]);
-    let blocks = used.div_ceil(chunk as u64);
-    let mut checked = 0u64;
-    for b in 0..blocks {
-        let off = b * chunk as u64;
-        let n = (used - off).min(chunk as u64) as usize;
-        image.read_exact_at(&mut buf[..n], off).map_err(err("reading the volume"))?;
-        dst.write_all_at(&buf[..n], off).map_err(err("writing the volume"))?;
-        if b % 16 == 0 || b + 1 == blocks {
-            dst.sync_data().map_err(err("flushing the volume"))?;
-            // forget the cached copy, so the read really comes from the drive
-            unsafe { libc::posix_fadvise(dst.as_raw_fd(), off as libc::off_t, n as libc::off_t, libc::POSIX_FADV_DONTNEED) };
-            dst.read_exact_at(&mut check[..n], off).map_err(err("reading the drive back"))?;
-            if buf[..n] != check[..n] {
-                return Err(format!("the drive did not keep what was written to it (at byte {off})"));
-            }
-            checked += 1;
-            // everything before this point is on the drive: the image may let go of it
-            unsafe { libc::fallocate(image.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, 0, (off + n as u64) as libc::off_t) };
+    if out.join("apfs.img").exists() {
+        // a core that built an image: it is moved onto the partition here
+        let used: u64 = fs::read_to_string(out.join("apfs.used")).map_err(err("the volume's size"))?.trim().parse().map_err(err("the volume's size"))?;
+        // opened for writing too: each piece is cut out of the image once it is safely on the drive
+        let image = OpenOptions::new().read(true).write(true).open(out.join("apfs.img")).map_err(err("the volume"))?;
+        let dst = OpenOptions::new().read(true).write(true).open(&target.macos_dev).map_err(err("the macOS partition"))?;
+        let room = blk_size(&dst)?;
+        if used == 0 || used > room || image.metadata().map(|m| m.len()).unwrap_or(0) < used {
+            return Err(format!("the volume ({used} bytes) does not fit its partition ({room} bytes)"));
         }
-        progress(off + n as u64, used);
+        note(&format!("copying {} to {}", human_size(used), target.macos_dev.display()));
+        // No second pass over 27 GB, and no second copy of it on the drive: the image is moved, not doubled. Each
+        // chunk is written; every sixteenth (and the first and last) is flushed, read back from the drive itself and
+        // compared; then the chunk is punched out of the image, which gives its room in the build area back.
+        let chunk = 16 * MIB as usize;
+        let (mut buf, mut check) = (vec![0u8; chunk], vec![0u8; chunk]);
+        let blocks = used.div_ceil(chunk as u64);
+        let mut checked = 0u64;
+        for b in 0..blocks {
+            let off = b * chunk as u64;
+            let n = (used - off).min(chunk as u64) as usize;
+            image.read_exact_at(&mut buf[..n], off).map_err(err("reading the volume"))?;
+            dst.write_all_at(&buf[..n], off).map_err(err("writing the volume"))?;
+            if b % 16 == 0 || b + 1 == blocks {
+                dst.sync_data().map_err(err("flushing the volume"))?;
+                // forget the cached copy, so the read really comes from the drive
+                unsafe { libc::posix_fadvise(dst.as_raw_fd(), off as libc::off_t, n as libc::off_t, libc::POSIX_FADV_DONTNEED) };
+                dst.read_exact_at(&mut check[..n], off).map_err(err("reading the drive back"))?;
+                if buf[..n] != check[..n] {
+                    return Err(format!("the drive did not keep what was written to it (at byte {off})"));
+                }
+                checked += 1;
+                // everything before this point is on the drive: the image may let go of it
+                unsafe { libc::fallocate(image.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, 0, (off + n as u64) as libc::off_t) };
+            }
+            progress(off + n as u64, used);
+        }
+        dst.sync_all().map_err(err("flushing the volume"))?;
+        note(&format!("the volume is on the drive; {checked} of its {blocks} pieces were read back and match"));
+    } else {
+        // the core wrote the volume onto the partition itself (build --target) and read samples of it back; here it
+        // is only checked that an APFS container really starts there
+        let dst = File::open(&target.macos_dev).map_err(err("the macOS partition"))?;
+        let mut head = [0u8; 4096];
+        dst.read_exact_at(&mut head, 0).map_err(err("reading the macOS partition"))?;
+        if &head[32..36] != b"NXSB" {
+            return Err("the macOS volume is not on its partition".into());
+        }
+        note(&format!("the volume is on {} (written there by the core)", target.macos_dev.display()));
+        progress(1, 1);
     }
-    dst.sync_all().map_err(err("flushing the volume"))?;
-    note(&format!("the volume is on the drive; {checked} of its {blocks} pieces were read back and match"));
 
     note("writing the boot partition");
     let esp = target.esp_dev.display().to_string();

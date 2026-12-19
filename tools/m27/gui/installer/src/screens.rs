@@ -108,7 +108,7 @@ impl App {
             bullet(ui, &format!("{}. A few questions first, then it works on its own.", upper_first(&typical)));
         });
         w::rule(ui);
-        w::notice(ui, Tone::Warn, "", "Early research software. Graphics acceleration, Wi-Fi and sound are limited. Some PCs won’t boot.", |_| {});
+        w::notice(ui, Tone::Warn, "", "Early research software. Graphics acceleration, Wi-Fi and sound are limited. On some PCs macOS won’t start.", |_| {});
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = S8;
             w::text_nowrap(ui, Type::SysLabel, MUTED, "Keyboard layout");
@@ -209,7 +209,7 @@ impl App {
                 let (title, body) = match bad {
                     Reach::Dns => ("This PC is on the network, but can’t look up names.", "The network gave an address but no working name server, so Apple’s servers can’t be found. If your network needs fixed settings, enter them by hand."),
                     Reach::Blocked => ("This PC is on the network, but Apple’s servers don’t answer.", "Something between here and Apple is in the way: a firewall, or a network that wants you to sign in on a web page first, as hotels and guest networks do. Try another network, or a phone’s USB tethering."),
-                    Reach::Clock => ("Apple’s servers can’t be verified.", "This usually means the PC’s clock is far off, and it could not be set from the network. Set the date in the firmware setup and start again."),
+                    Reach::Clock => ("Apple’s servers can’t be verified.", "This usually means the PC’s clock is far off, and it could not be set from the network. Set the date in the PC’s setup screen (BIOS) and start again."),
                     _ => ("Apple’s servers can’t be reached.", "The connection works only in part. Try again, or use another network."),
                 };
                 w::notice(ui, Tone::Warn, title, body, |_| {});
@@ -343,7 +343,7 @@ impl App {
                 let body = if online {
                     format!("The Wi-Fi chip in this PC ({chip}) needs firmware we’re not allowed to include. It can be fetched from its maker’s driver package now, over the connection you have.")
                 } else {
-                    format!("The Wi-Fi chip in this PC ({chip}) needs firmware we’re not allowed to include. Connect a network cable, or tether a phone by USB, and we’ll fetch it for you.")
+                    format!("The Wi-Fi chip in this PC ({chip}) needs firmware we’re not allowed to include. Connect an Ethernet cable, or tether a phone by USB, and we’ll fetch it for you.")
                 };
                 w::notice(ui, Tone::Note, "This Wi-Fi chip needs a download first.", &body, |_| {});
                 match &n.wifi.fetching {
@@ -356,10 +356,10 @@ impl App {
                 }
             }
             WifiGap::NoDriver { chip } => {
-                w::notice(ui, Tone::Note, "This Wi-Fi chip can’t be used here.", &format!("The Wi-Fi chip in this PC ({chip}) only works with its maker’s own closed driver, which we may not include. Connect a network cable, or tether a phone by USB."), |_| {});
+                w::notice(ui, Tone::Note, "This Wi-Fi chip can’t be used here.", &format!("The Wi-Fi chip in this PC ({chip}) only works with its maker’s own closed driver, which we may not include. Connect an Ethernet cable, or tether a phone by USB."), |_| {});
             }
             WifiGap::MissingFirmware { chip } => {
-                w::notice(ui, Tone::Note, "This Wi-Fi chip can’t be used here.", &format!("The firmware for the Wi-Fi chip in this PC ({chip}) is not on this installer. Connect a network cable, or tether a phone by USB."), |_| {});
+                w::notice(ui, Tone::Note, "This Wi-Fi chip can’t be used here.", &format!("The firmware for the Wi-Fi chip in this PC ({chip}) is not on this installer. Connect an Ethernet cable, or tether a phone by USB."), |_| {});
             }
         }
     }
@@ -669,7 +669,7 @@ impl App {
         let disks = self.snap.disks.clone();
         let usable = disks.iter().filter(|d| d.refusal.is_none()).count();
         if disks.is_empty() {
-            w::notice(ui, Tone::Note, "No drives found.", "This PC shows no internal drive. If it has one, its controller may be set to a RAID mode in the firmware setup: switch it to AHCI and start again, or choose Look again.", |_| {});
+            w::notice(ui, Tone::Note, "No drives found.", "This PC shows no internal drive. If it has one, its storage may be set to RAID in the PC’s setup screen (BIOS): switch that to AHCI and start again, or choose Look again.", |_| {});
             return;
         }
         w::para(ui, Type::Title, INK, format!("Choose the drive macOS goes on. It needs a whole internal drive of {} or more. Nothing is erased until you confirm.", human_size(DISK_MIN)));
@@ -682,13 +682,14 @@ impl App {
             for d in &disks {
                 let ok = d.refusal.is_none();
                 let selected = self.disk_choice.as_deref() == Some(&d.id) && ok;
-                let (r, _) = w::card(ui, ("disk", &d.id), &d.model, selected, ok, |ui| {
+                let (r, _) = w::card(ui, ("disk", &d.id), &d.friendly(), selected, ok, |ui| {
                     ui.spacing_mut().item_spacing.y = S4;
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
-                            w::text_nowrap(ui, Type::Item, if ok { INK } else { MUTED }, &d.model);
-                            w::text_nowrap(ui, Type::SysLabel, if ok { INK2 } else { MUTED }, format!("{}{SEP}{}{SEP}{}", human_size(d.size), bus_name(d), contents(d)));
+                            // what a person calls it first; the model as the maker wrote it in the small print
+                            w::text_nowrap(ui, Type::Item, if ok { INK } else { MUTED }, d.friendly());
+                            w::text_nowrap(ui, Type::SysLabel, if ok { INK2 } else { MUTED }, format!("{}{SEP}{}{SEP}{}", d.model, bus_name(d), contents(d)));
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             w::text_nowrap(ui, Type::SysBodyBold, if ok { INK } else { MUTED }, if !ok { "Unavailable" } else if selected { "Selected" } else { "Select" });
@@ -740,7 +741,7 @@ impl App {
         let typed: Option<u64> = self.size_text.trim().parse::<u64>().ok().filter(|v| (min_gb..=max_gb).contains(v));
         let mut close = escape;
         w::modal(ctx, "size", "macOS size", 520.0, |ui| {
-            w::para(ui, Type::Body, INK2, format!("Choose how much of {} macOS gets. What is left stays free for another system or for later.", d.model));
+            w::para(ui, Type::Body, INK2, format!("Choose how much of your {} macOS gets. What is left stays free for another system or for later.", d.friendly()));
             let mut on = self.macos_size.is_none();
             if w::tick(ui, &mut on, &format!("Recommended: {}", human_size(def))).clicked() {
                 self.macos_size = None;
@@ -915,14 +916,17 @@ impl App {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for st in &i.stages {
-                let (mark, right) = match st.state {
-                    StageState::Done => (Mark::Done, exact_duration(st.secs)),
-                    StageState::Active => (Mark::Running, String::new()),
-                    StageState::Failed => (Mark::Failed, "stopped here".to_string()),
-                    StageState::Pending if st.left >= 1.0 && !failed => (Mark::Later, human_duration(st.left)),
-                    StageState::Pending => (Mark::Later, String::new()),
+                // A finished step shows what it took (nothing for one that was over at once); a step ahead shows a
+                // guess, worded and set as a guess.
+                let (mark, right, estimate) = match st.state {
+                    StageState::Done if st.secs >= 1.0 => (Mark::Done, format!("took {}", exact_duration(st.secs)), false),
+                    StageState::Done => (Mark::Done, String::new(), false),
+                    StageState::Active => (Mark::Running, "now".to_string(), false),
+                    StageState::Failed => (Mark::Failed, "stopped here".to_string(), false),
+                    StageState::Pending if st.left >= 1.0 && !failed => (Mark::Later, human_duration(st.left), true),
+                    StageState::Pending => (Mark::Later, String::new(), true),
                 };
-                w::check_row(ui, mark, st.title, &right);
+                w::check_row(ui, mark, st.title, &right, estimate);
             }
         });
         let notes = self.backend.state(|s| s.log.lines.iter().filter(|l| l.level != "info").count());
@@ -975,9 +979,9 @@ impl App {
         let i = self.snap.install.clone();
         let user = if i.user.is_empty() { self.user.clone() } else { i.user.clone() };
         w::text(ui, Type::State, INK, format!("{MACOS} is installed."));
-        let on = i.disk.as_ref().map(|d| format!(" It is on {}.", d.model)).unwrap_or_default();
+        let on = i.disk.as_ref().map(|d| format!(" It is on your {}.", d.friendly())).unwrap_or_default();
         w::para(ui, Type::Title, INK2, format!("It took {}.{on} Your login on the new system is “{user}”.", spoken_duration(i.elapsed)));
-        w::text_nowrap(ui, Type::SysLabel, MUTED, self.snap.versions.line());
+        w::text_nowrap(ui, Type::SysLabel, MUTED, self.snap.versions.plain_line());
         w::rule(ui);
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = S8;
@@ -986,10 +990,15 @@ impl App {
             let us = self.layout_id == "us";
             w::numbered(ui, 3, &format!("Log in as {user}."), if us { "Use the password you chose here." } else { "Use the password you chose here. macOS starts with the US keyboard layout until you change it in System Settings, so some keys may type other characters than they did here." });
         });
+        // What will not work is said once more, plainly; then what to do if the PC does not start macOS, and where
+        // help is. Nothing here that only worries.
         let rows: Vec<Row> = self.snap.hw.items.iter().map(describe).filter(|r| r.status == Support::Unsupported).collect();
         let mut miss: Vec<&str> = rows.iter().map(|r| r.short).collect();
         miss.dedup();
-        let reminder = if miss.is_empty() { "The installation was checked as it was written, but we haven’t tested starting macOS on your hardware yet.".to_string() } else { format!("A reminder: {} won’t work in macOS on this PC yet. We haven’t tested starting macOS on your hardware either.", join_words(&miss)) };
+        if !miss.is_empty() {
+            w::para(ui, Type::Small, INK2, format!("A reminder: {} won’t work in macOS on this PC yet.", join_and(&miss)));
+        }
+        let reminder = "If macOS doesn’t start: switch the PC on again and press its boot-menu key as it starts (F12 on most PCs; F8, F9, F11 or Esc on others), then choose this drive. Still stuck? Take a photo of the screen and ask in the Anathema Discord: discord.gg/ZSQxYC8RT7.".to_string();
         w::notice(ui, Tone::Note, "", &reminder, |_| {});
     }
 }
@@ -1013,6 +1022,15 @@ fn upper_first(s: &str) -> String {
     }
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+fn join_and(w: &[&str]) -> String {
+    match w {
+        [] => String::new(),
+        [a] => a.to_string(),
+        [a, b] => format!("{a} and {b}"),
+        _ => format!("{} and {}", w[..w.len() - 1].join(", "), w[w.len() - 1]),
+    }
 }
 
 fn join_words(w: &[&str]) -> String {
@@ -1126,9 +1144,9 @@ fn contents(d: &Disk) -> String {
     }
     match d.parts.len() {
         0 if d.table.is_empty() => "Empty".into(),
-        0 => "No partitions".into(),
-        1 => "1 partition".into(),
-        n => format!("{n} partitions"),
+        0 => "Nothing on it".into(),
+        1 => "1 section in use".into(),
+        n => format!("{n} sections in use"),
     }
 }
 
@@ -1149,11 +1167,11 @@ fn part_label(p: &Part) -> String {
     let what = if !p.label.is_empty() && !p.fs.is_empty() {
         format!("{} ({})", p.label, p.fs)
     } else if !p.fs.is_empty() {
-        format!("{} ({})", if p.kind.is_empty() { "Partition" } else { &p.kind }, p.fs)
+        format!("{} ({})", if p.kind.is_empty() { "A section" } else { &p.kind }, p.fs)
     } else if !p.kind.is_empty() {
         p.kind.clone()
     } else {
-        format!("Partition {}", p.number)
+        format!("Section {} of the drive", p.number)
     };
     format!("{what}, {}", human_size(p.size))
 }
@@ -1167,7 +1185,7 @@ pub fn what_is_lost(d: &Disk) -> Vec<String> {
         v.push(format!("{}.", part_label(p)));
     }
     if parts.len() > 4 {
-        v.push(format!("{} more partitions.", parts.len() - 4));
+        v.push(format!("{} more sections of the drive.", parts.len() - 4));
     }
     v
 }
@@ -1259,7 +1277,7 @@ pub fn describe(i: &CheckItem) -> Row {
     let (label, short, name): (&'static str, &'static str, String) = match i.item.as_str() {
         "cpu" => ("Processor", "the processor", plain.to_string()),
         "ram" => ("Memory", "memory", plain.to_string()),
-        "firmware" => ("Firmware", "firmware", plain.to_string()),
+        "firmware" => ("Startup", "the way this PC starts", plain.to_string()),
         "secure-boot" => ("Secure Boot", "Secure Boot", plain.to_string()),
         "storage" => ("Storage", "this storage controller", named("Storage controller")),
         "network" if wifi => ("Network", "Wi-Fi", named("Wi-Fi")),
@@ -1275,7 +1293,7 @@ pub fn describe(i: &CheckItem) -> Row {
         ("network", Support::Unsupported | Support::Unknown, false) => "macOS has no driver for this network adapter yet.".to_string(),
         ("audio", Support::Unsupported, _) => "No sound in macOS on this PC for now.".to_string(),
         ("gpu", Support::Partial, _) => "Shows the desktop, but there is no graphics acceleration yet.".to_string(),
-        ("secure-boot", Support::Partial, _) => "Turn Secure Boot off in the firmware setup before starting macOS.".to_string(),
+        ("secure-boot", Support::Partial, _) => "Turn Secure Boot off in the PC’s setup screen (BIOS) before starting macOS.".to_string(),
         _ if core.is_empty() => String::new(),
         _ => format!("{core}."),
     };

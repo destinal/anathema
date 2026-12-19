@@ -1,6 +1,8 @@
-//! How long is left. Each stage starts from what it took on the reference run (the text installer's 5,398 s
-//! install in QEMU: 4 threads, a spinning disk) and scaled to this PC; as soon as a stage reports progress its
-//! own measured rate takes over, and a finished stage corrects the guesses for the ones after it.
+//! How long is left. Each stage starts from what it took on the reference run (this installer's first full install,
+//! 2026-12-18: a QEMU guest with 8 threads on an NVMe drive, 1,335 s in all) scaled to this PC; as soon as a stage
+//! reports progress its own measured rate takes over, and a finished stage corrects the guesses for the ones after
+//! it. (The first reference was the text installer's 5,398 s run on 4 threads and a spinning disk; it made the first
+//! estimate half as long again as the truth on an SSD.)
 
 use crate::model::{Stage, StageState};
 
@@ -27,16 +29,17 @@ pub struct Spec {
 /// The stages in order. Ids are the installer's own; `stage_of_step` maps the core's steps onto them. The titles
 /// are DESIGN.md 7.2's for the core's steps, never the core's own text.
 pub const STAGES: &[Spec] = &[
-    Spec { id: "prepare", title: "Preparing the drive…", class: Class::Fixed, reference: 12.0 },
+    Spec { id: "prepare", title: "Preparing the drive…", class: Class::Fixed, reference: 2.0 },
     // 10.1 GB with the range fetch; before any measurement, a 100 Mbit/s line is assumed
     Spec { id: "download", title: "Downloading macOS from Apple…", class: Class::Net, reference: 860.0 },
-    Spec { id: "unpack", title: "Unpacking macOS…", class: Class::Disk, reference: 1156.0 },
-    Spec { id: "translate", title: "Preparing macOS for this PC…", class: Class::Cpu, reference: 1187.0 },
-    Spec { id: "assemble", title: "Putting the system together…", class: Class::Disk, reference: 729.0 },
-    Spec { id: "volume", title: "Writing the macOS volume…", class: Class::Disk, reference: 1168.0 },
-    Spec { id: "boot", title: "Preparing the startup files…", class: Class::Fixed, reference: 62.0 },
-    // without the read-back pass of the reference run
-    Spec { id: "write", title: "Copying macOS onto the drive…", class: Class::Disk, reference: 290.0 },
+    Spec { id: "unpack", title: "Unpacking macOS…", class: Class::Disk, reference: 265.0 },
+    Spec { id: "translate", title: "Preparing macOS for this PC…", class: Class::Cpu, reference: 652.0 },
+    Spec { id: "assemble", title: "Putting the system together…", class: Class::Disk, reference: 80.0 },
+    Spec { id: "volume", title: "Saving macOS to the drive…", class: Class::Disk, reference: 150.0 },
+    Spec { id: "boot", title: "Preparing the startup files…", class: Class::Fixed, reference: 10.0 },
+    // the core writes the volume straight onto its partition (build --target), so what is left here is the boot
+    // partition and the partition table
+    Spec { id: "write", title: "Finishing the drive…", class: Class::Fixed, reference: 5.0 },
 ];
 
 /// Which installer stage a step of the core belongs to.
@@ -52,10 +55,10 @@ pub fn stage_of_step(step: &str) -> Option<&'static str> {
     })
 }
 
-const REFERENCE_THREADS: f64 = 4.0;
-/// The reference run sat on a spinning disk. Until this PC's disk has been measured, assume an SSD of the
-/// ordinary kind: the same work in about a third of the time.
-const DISK_GUESS: f64 = 0.35;
+const REFERENCE_THREADS: f64 = 8.0;
+/// The reference run sat on an NVMe drive. Until this PC's drive has been measured it is taken to be as fast; the
+/// first disk-bound stage that finishes says what it really is.
+const DISK_GUESS: f64 = 1.0;
 
 pub struct Estimator {
     threads: f64,
@@ -214,6 +217,10 @@ mod tests {
         fast.finished(2, 200.0);
         slow.finished(2, 1200.0);
         let (mut a, mut b) = (stages(), stages());
-        assert!(slow.update(&mut b, 0.0).0 > fast.update(&mut a, 0.0).0 * 2.0);
+        let (all_fast, all_slow) = (fast.update(&mut a, 0.0).0, slow.update(&mut b, 0.0).0);
+        assert!(all_slow > all_fast * 1.5, "{all_slow} {all_fast}");
+        // the disk-bound stages themselves stretch by what was measured: six times here, capped at five
+        let disk = |st: &[Stage]| -> f64 { st.iter().zip(STAGES).filter(|(_, sp)| sp.class == Class::Disk).map(|(s, _)| s.left).sum() };
+        assert!(disk(&b) > disk(&a) * 4.0, "{} {}", disk(&b), disk(&a));
     }
 }

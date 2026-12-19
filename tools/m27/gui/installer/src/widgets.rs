@@ -432,7 +432,9 @@ pub enum Mark {
 /// One line of a checklist: an 8 px square (filled when done, outlined when running), what the step is, and at
 /// the right its count or time. The step's name is a sentence we say, so it is Garamond (kit); the numbers are
 /// the machine's, so they are Pixelify.
-pub fn check_row(ui: &mut Ui, mark: Mark, left: &str, right: &str) {
+/// `estimate`: the text on the right is a guess about the future ("about 4 minutes"), set lighter than a time that
+/// was measured, so the two kinds never read as one column of facts.
+pub fn check_row(ui: &mut Ui, mark: Mark, left: &str, right: &str, estimate: bool) {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
     let sq = snap_rect(ui, Rect::from_center_size(pos2(row.min.x + 6.0, row.center().y), Vec2::splat(8.0)));
     let c = match mark {
@@ -455,7 +457,7 @@ pub fn check_row(ui: &mut Ui, mark: Mark, left: &str, right: &str) {
     };
     ui.painter().text(pos2(row.min.x + 22.0, row.center().y), egui::Align2::LEFT_CENTER, left, font(Type::Small), c);
     if !right.is_empty() {
-        ui.painter().text(pos2(row.max.x, row.center().y - 1.0), egui::Align2::RIGHT_CENTER, right, font(Type::SysLabel), MUTED);
+        ui.painter().text(pos2(row.max.x, row.center().y - 1.0), egui::Align2::RIGHT_CENTER, right, font(Type::SysLabel), if estimate { MUTED } else { INK });
     }
 }
 

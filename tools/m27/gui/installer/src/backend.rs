@@ -603,6 +603,8 @@ struct Run<'a> {
     sh: &'a Arc<Shared>,
     est: Mutex<Estimator>,
     last_error: Mutex<Option<(String, String, String)>>,
+    /// when each stage began: a stage that is over before the ticker's first tick still gets its time
+    started: Mutex<Vec<Option<f64>>>,
 }
 
 impl Run<'_> {
@@ -619,6 +621,7 @@ impl Run<'_> {
                 st.done = 0;
                 st.total = 0;
                 st.rate = None;
+                self.started.lock().unwrap()[i] = Some(self.sh.work_time());
             }
         });
     }
@@ -632,6 +635,9 @@ impl Run<'_> {
             st.state = StageState::Done;
             if st.total > 0 {
                 st.done = st.total;
+            }
+            if st.secs == 0.0 {
+                st.secs = self.started.lock().unwrap()[i].map(|t| self.sh.work_time() - t).unwrap_or(0.0).max(0.0);
             }
             Some(st.secs)
         });
@@ -741,7 +747,7 @@ fn install(sh: &Arc<Shared>, disk: Option<Disk>) {
         i.disk = Some(disk.clone());
         i.waiting_for_account = false;
     });
-    let run = Run { sh, est: Mutex::new(Estimator::new(cpus)), last_error: Mutex::new(None) };
+    let run = Run { sh, est: Mutex::new(Estimator::new(cpus)), last_error: Mutex::new(None), started: Mutex::new(vec![None; eta::STAGES.len()]) };
     let done = AtomicBool::new(false);
     let result = std::thread::scope(|scope| {
         scope.spawn(|| ticker(&run, &done));
@@ -797,7 +803,7 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
         let now = sh.platform.disks();
         let same = now.iter().find(|d| d.id == disk.id).is_some_and(|d| d.same_as(disk) && d.refusal.is_none());
         if !same {
-            return Err(fail("prepare-check", format!("The drive {} is not the one that was chosen any more (it was removed, replaced or changed). Nothing was erased.", disk.model), "Choose the drive again."));
+            return Err(fail("prepare-check", format!("The {} ({}) is not the one that was chosen any more: it was removed, replaced or changed. Nothing was erased.", disk.friendly(), disk.model), "Choose the drive again."));
         }
         let layout = layout_with(disk.size, *sh.macos_size.lock().unwrap()).ok_or_else(|| fail("prepare-check", "The drive is too small for the size that was chosen.".into(), ""))?;
         sh.log("info", format!("layout: macOS {}, build area {}", human_size(layout.macos), human_size(layout.scratch)));
@@ -850,7 +856,13 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
         return Err(fail("translate", format!("This installer cannot translate macOS: {p}."), "The installer image is faulty: report it."));
     }
     build.extend(["--aot-backend".to_string(), tr.backend.clone()]);
-    build.extend(["--installed".to_string(), "--size".into(), target.layout.macos.to_string(), "--aot".into(), "all".into(), "--jobs".into(), cpus.max(2).to_string(), "--user".into(), account.user.clone(), "--password-stdin".into()]);
+    // The volume goes straight onto its partition: no image in the build area (27 GB less of it), no copy
+    // afterwards. The core sizes the container from the partition and reads samples back itself.
+    match sh.platform.volume_target(&target) {
+        Some(dev) => build.extend(["--target".to_string(), dev.display().to_string()]),
+        None => build.extend(["--size".to_string(), target.layout.macos.to_string()]),
+    }
+    build.extend(["--installed".to_string(), "--aot".into(), "all".into(), "--jobs".into(), cpus.max(2).to_string(), "--user".into(), account.user.clone(), "--password-stdin".into()]);
     if !cmd.build_flags.is_empty() {
         sh.log("warn", format!("test image: the core is run with {}", cmd.build_flags.join(" ")));
         build.extend(cmd.build_flags.iter().cloned());

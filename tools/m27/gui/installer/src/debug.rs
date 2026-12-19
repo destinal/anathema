@@ -70,7 +70,9 @@ pub fn start_from_param(param: Option<&str>, backend: &Backend, wake: &Arc<Wake>
         Ok(p) => {
             backend.sh.secret(&p.token);
             run.debug = Some(DebugShared::start(backend.clone(), wake.clone(), p.ip, p.port, p.token));
-            run.app.debug_note = Some(format!("Debug port on ({})", p.port));
+            // in plain words: someone on this network can watch and help; the port number is in the log and in About
+            run.app.debug_note = Some("Remote help is on".to_string());
+            run.app.debug_port = Some(p.port);
         }
         Err(why) => backend.log("error", format!("anathema.debug was given but the debug port stays closed: {why}")),
     }

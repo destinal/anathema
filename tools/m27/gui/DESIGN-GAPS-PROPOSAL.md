@@ -57,7 +57,7 @@ function in `widgets.rs`.
 
 - Step names and headlines: Network / "Get online.", Choose a drive / "Choose a drive.", Install / "Installing
   macOS." ("It stopped.", "Stopped."), Done / "Ready to start." The others are DESIGN.md's.
-- 7.2 additions: `prepare` "Preparing the drive…", `write` "Copying macOS onto the drive…".
+- 7.2 additions: `prepare` "Preparing the drive…", `write` "Making the drive startable…" (the boot partition and the partition table; the volume itself is written by the core, `build --target`).
 - 7.1 additions: a drive that changed between choice and confirmation uses `drive-gone`'s words with "drive";
   `space` says "The drive is smaller than this installation needs."
 - 7.3 for internal drives: "This is the installer's own USB drive.", "This is a removable drive. macOS goes on

@@ -186,6 +186,9 @@ impl Platform for Linux {
         };
         Translator { backend: "cranelift".into(), glue: if clang.is_some() { "clang".into() } else { "cranelift".into() }, available, clang, confirmed: false, problem }
     }
+    fn volume_target(&self, target: &Target) -> Option<PathBuf> {
+        Some(target.macos_dev.clone())
+    }
     fn versions(&self) -> Versions {
         // written by the image build from the bundle's own metadata and the checkout it was built from
         let v: serde_json::Value = std::fs::read_to_string("/etc/anathema/versions.json").ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();

@@ -247,6 +247,44 @@ impl Disk {
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty() && self.systems.is_empty()
     }
+    /// Who made it, when the model says so in a way we know ("Samsung SSD 970 EVO" does, "QEMU HARDDISK" does not).
+    pub fn maker(&self) -> Option<&'static str> {
+        const MAKERS: [(&str, &str); 44] = [
+            ("samsung", "Samsung"), ("sandisk", "SanDisk"), ("wdc", "Western Digital"), ("wd ", "Western Digital"), ("wd_", "Western Digital"),
+            ("western digital", "Western Digital"), ("crucial", "Crucial"), ("kingston", "Kingston"), ("intel", "Intel"), ("toshiba", "Toshiba"),
+            ("kioxia", "Kioxia"), ("seagate", "Seagate"), ("hitachi", "Hitachi"), ("hgst", "HGST"), ("micron", "Micron"), ("sk hynix", "SK hynix"),
+            ("skhynix", "SK hynix"), ("hynix", "SK hynix"), ("adata", "ADATA"), ("sabrent", "Sabrent"), ("corsair", "Corsair"), ("pny", "PNY"),
+            ("lexar", "Lexar"), ("transcend", "Transcend"), ("apple", "Apple"), ("lite-on", "Lite-On"), ("liteon", "Lite-On"), ("patriot", "Patriot"),
+            ("teamgroup", "Team"), ("sony", "Sony"), ("verbatim", "Verbatim"), ("plextor", "Plextor"), ("ocz", "OCZ"), ("mushkin", "Mushkin"),
+            ("gigabyte", "Gigabyte"), ("silicon power", "Silicon Power"), ("netac", "Netac"), ("maxtor", "Maxtor"), ("fujitsu", "Fujitsu"),
+            ("phison", "Phison"), ("solidigm", "Solidigm"), ("lenovo", "Lenovo"), ("dell", "Dell"), ("hp ", "HP"),
+        ];
+        let m = self.model.trim().to_lowercase();
+        if let Some((_, name)) = MAKERS.iter().find(|(k, _)| m.starts_with(k) || m.replace('-', " ").starts_with(k)) {
+            return Some(name);
+        }
+        // model numbers that are a maker's own scheme: ST2000DM008 (Seagate), CT1000MX500SSD1 (Crucial), MTFD… (Micron)
+        let digit_after = |pre: &str| m.strip_prefix(pre).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+        if digit_after("st") {
+            Some("Seagate")
+        } else if digit_after("ct") {
+            Some("Crucial")
+        } else if m.starts_with("mtfd") {
+            Some("Micron")
+        } else if m.starts_with("hfs") || m.starts_with("hfm") {
+            Some("SK hynix")
+        } else {
+            None
+        }
+    }
+    /// What a person calls it: "500 GB Samsung drive". The model string is for the small print.
+    pub fn friendly(&self) -> String {
+        let kind = if self.bus == Bus::Usb { "USB drive" } else { "drive" };
+        match self.maker() {
+            Some(m) => format!("{} {m} {kind}", human_size(self.size)),
+            None => format!("{} {kind}", human_size(self.size)),
+        }
+    }
     /// The same physical disk as `other`, as far as the kernel can tell.
     pub fn same_as(&self, other: &Disk) -> bool {
         self.id == other.id && self.serial == other.serial && self.size == other.size && self.model == other.model && self.generation == other.generation
@@ -336,9 +374,13 @@ pub struct Versions {
 }
 
 impl Versions {
-    /// "Anathema beta1 (engine 8bfd9b3a), macOS 27.3 (26C62)"
+    /// For the log and the debug port: "Anathema beta1 (engine 8bfd9b3a), macOS 27.3 (26C62)"
     pub fn line(&self) -> String {
         format!("Anathema {} (engine {}), {} ({})", self.release, self.engine_short(), self.macos, self.macos_build)
+    }
+    /// For the screens: no commit ids outside the About window.
+    pub fn plain_line(&self) -> String {
+        format!("Anathema {}, {} ({})", self.release, self.macos, self.macos_build)
     }
     pub fn engine_short(&self) -> &str {
         let c = self.engine_commit.split('+').next().unwrap_or_default();

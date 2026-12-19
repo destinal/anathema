@@ -38,7 +38,7 @@ fn to_disk_screen(st: &mut Stage) {
 
 /// From the disk screen to the running installation.
 fn confirm_and_fill_account(st: &mut Stage) {
-    assert!(st.click("Samsung SSD 970 EVO Plus 500GB"));
+    assert!(st.click("500 GB Samsung drive"));
     assert!(st.click("Install…"));
     assert!(matches!(st.app.dialog, Dialog::Erase(_)));
     // the question has to be on the screen for a moment before "erase" is taken
@@ -98,7 +98,7 @@ fn nothing_starts_without_the_licence_or_the_confirmation() {
     st.wait("the network", |s| s.net.ready()).unwrap();
     st.app.go(Screen::Disk);
     st.wait("the disks", |s| s.disks_loaded).unwrap();
-    assert!(st.click("Samsung SSD 970 EVO Plus 500GB"));
+    assert!(st.click("500 GB Samsung drive"));
     // no agreement: the way on is shut
     assert!(!st.widget("Install…").unwrap().enabled);
     st.click("Install…");
@@ -111,7 +111,7 @@ fn nothing_starts_without_the_licence_or_the_confirmation() {
 fn the_installer_stick_and_small_disks_cannot_be_chosen() {
     let mut st = stage("speed=900");
     to_disk_screen(&mut st);
-    for label in ["SanDisk Ultra Fit", "Kingston SA400S37 60GB"] {
+    for label in ["31 GB SanDisk USB drive", "60 GB Kingston drive"] {
         let w = st.widget(label).unwrap_or_else(|| panic!("{label} is listed, with its reason"));
         assert!(!w.enabled, "{label}");
         st.click(label);
@@ -124,7 +124,7 @@ fn the_installer_stick_and_small_disks_cannot_be_chosen() {
 fn a_swapped_disk_is_not_erased() {
     let mut st = stage("speed=900");
     to_disk_screen(&mut st);
-    assert!(st.click("Samsung SSD 970 EVO Plus 500GB"));
+    assert!(st.click("500 GB Samsung drive"));
     assert!(st.click("Install…"));
     // between the choice and the confirmation the disk is replaced by another with the same name
     st.sim.swap_disk();
@@ -141,7 +141,7 @@ fn a_swapped_disk_is_not_erased() {
 fn a_hasty_answer_does_not_erase() {
     let mut st = stage("speed=900");
     to_disk_screen(&mut st);
-    assert!(st.click("Samsung SSD 970 EVO Plus 500GB"));
+    assert!(st.click("500 GB Samsung drive"));
     assert!(st.click("Install…"));
     // Enter, Space and a click on the red button, all within the first second
     for _ in 0..3 {
@@ -309,7 +309,7 @@ fn a_shown_password_is_still_hidden_from_the_debug_port() {
     use anathema_installer::render::encode_png;
     let mut st = stage("speed=4");
     to_disk_screen(&mut st);
-    assert!(st.click("Samsung SSD 970 EVO Plus 500GB"));
+    assert!(st.click("500 GB Samsung drive"));
     assert!(st.click("Install…"));
     st.step_dt(vec![], 2.5);
     assert!(st.click("Erase and install"));
@@ -385,9 +385,10 @@ fn the_network_wizard_appears_only_when_the_cable_fails() {
 fn the_debug_note_is_there_only_when_the_parameter_opened_the_port() {
     let bar = |st: &Stage| st.app.last_widgets.iter().find(|w| w.kind == "status").map(|w| w.label.clone()).expect("the menu bar's status");
     let mut st = stage("net=wired");
+    st.wait("the connection check", |s| s.net.phase == NetPhase::Online && s.net.apple == Reach::Ok).unwrap();
     st.step(vec![]);
     assert!(st.debug.is_none() && st.app.debug_note.is_none());
-    assert!(!bar(&st).contains("Debug port"), "{}", bar(&st));
+    assert!(!bar(&st).contains("Remote help"), "{}", bar(&st));
     assert!(bar(&st).ends_with("Connected by Ethernet"), "{}", bar(&st));
 
     // a parameter without a token opens nothing and says nothing
@@ -395,16 +396,17 @@ fn the_debug_note_is_there_only_when_the_parameter_opened_the_port() {
     let backend = st.app.backend.clone();
     anathema_installer::debug::start_from_param(Some("127.0.0.1:0"), &backend, &wake, &mut st);
     st.step(vec![]);
-    assert!(st.debug.is_none() && !bar(&st).contains("Debug port"), "{}", bar(&st));
+    assert!(st.debug.is_none() && !bar(&st).contains("Remote help"), "{}", bar(&st));
 
     // with a token it opens, the bar says so, and the token is not in it
     anathema_installer::debug::start_from_param(Some("127.0.0.1:0,s3cret-token"), &backend, &wake, &mut st);
     st.step(vec![]);
     assert!(st.debug.is_some());
-    assert!(bar(&st).starts_with("Debug port on ("), "{}", bar(&st));
+    assert!(bar(&st).starts_with("Remote help is on"), "{}", bar(&st));
     assert!(!bar(&st).contains("s3cret"), "{}", bar(&st));
 
     let mut wifi = stage("net=wifi");
+    wifi.wait("the network wizard", |s| s.net.phase != NetPhase::Auto).unwrap();
     wifi.step(vec![]);
     assert!(!bar(&wifi).contains("Ethernet"), "{}", bar(&wifi));
 }
