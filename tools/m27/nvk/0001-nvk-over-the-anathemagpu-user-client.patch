@@ -156,10 +156,10 @@ index 835e196..186ac63 100644
    install : true,
  )
 diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
-index fde383f..77fa7c6 100644
+index fde383f..3828ecc 100644
 --- a/src/nouveau/vulkan/nvk_device.c
 +++ b/src/nouveau/vulkan/nvk_device.c
-@@ -243,11 +243,17 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -243,17 +243,23 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
        if (result != VK_SUCCESS)
           goto fail_init;
  
@@ -178,6 +178,13 @@ index fde383f..77fa7c6 100644
 +      }
  
        result = nvk_upload_queue_init(dev, &dev->upload);
+       if (result != VK_SUCCESS)
+          goto fail_nvkmd;
+ 
+-      result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &pdev->vk.base,
++      result = nvkmd_dev_alloc_mapped_mem(dev->nvkmd, &dev->vk.base,
+                                           0x1000, 0, NVKMD_MEM_LOCAL,
+                                           NVKMD_MEM_MAP_WR, &dev->zero_page);
        if (result != VK_SUCCESS)
 diff --git a/src/nouveau/vulkan/nvk_instance.c b/src/nouveau/vulkan/nvk_instance.c
 index ce217ce..5f039d9 100644
@@ -1553,10 +1560,10 @@ index 0000000..afcb6eb
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_dev.c b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_dev.c
 new file mode 100644
-index 0000000..ff15cbb
+index 0000000..84f91ec
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_dev.c
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,351 @@
 +/*
 + * Copyright 2026 Anathema contributors
 + * SPDX-License-Identifier: MIT
@@ -1744,7 +1751,11 @@ index 0000000..ff15cbb
 +
 +   pdev->base.ops = &nvkmd_anathema_pdev_ops;
 +   pdev->base.debug_flags = debug_flags;
-+   pdev->base.bind_align_B = bind_align_B;
++   /* The GPU's big pages.  Smaller bindings would work at best with 4 KiB
++    * pages, and NVIDIA's resource manager under NVClean refuses to reserve an
++    * address range that isn't aligned to a big page.
++    */
++   pdev->base.bind_align_B = MAX2(bind_align_B, 64 * 1024);
 +   pdev->base.kmd_info = (struct nvkmd_info) {
 +      .has_get_vram_used = pdev->features & AGPU_FEATURE_VRAM_USED,
 +      .has_alloc_tiled = pdev->features & AGPU_FEATURE_TILED,

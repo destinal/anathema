@@ -193,8 +193,9 @@ int main(int argc, char **argv)
     if (argc > 3 && !strcmp(argv[2], "work")) {
         verbose = getenv("V") != nullptr; alarm(120); model_lenient = 1; start();
         atexit([] { printf("model: %d failed checks, %d dead channels, clean at the end: %d\n", (int)fails, model_dumps, (int)within(clean)); fflush(stdout); });
-        char *av[] = { argv[0], argv[1], argv[3] };
-        return nvkwork_main(3, av);
+        if (getenv("MODEL_FAIL")) model_fail_op = model_ops + atoi(getenv("MODEL_FAIL"));     // the n-th call into RM from here on fails
+        argv[2] = argv[1];
+        return nvkwork_main(argc - 1, argv + 1);
     }
     verbose = getenv("V") != nullptr; alarm(120); setvbuf(stdout, 0, _IOLBF, 0);
     if (argc < 2) return 2;

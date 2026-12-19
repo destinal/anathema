@@ -7,6 +7,7 @@ State: builds; on macOS 27.3 (26C62) in a VM with a mock card it loads, makes an
 `test/nvktest` runs Vulkan copies, semaphores and sparse binding through it on NVClean's client code and the model of RM and the GPU.
 `work/nvkwork` is the program for the first runs on a card: copies, semaphores, fills, sparse binding, images, a compute shader and a
 draw, each read back and checked. It passes on lavapipe; on the model its calls go through, its shaders do not run there.
+With `--out DIR` it saves wrong data next to what was expected, and draw's picture as a PNG.
 **It has not run on a card.** No window system support yet.
 
 The scripts are the ones used in the work directory and expect its layout (`env.sh` with tool paths and a Meson cross file for
