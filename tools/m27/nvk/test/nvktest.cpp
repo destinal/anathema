@@ -186,7 +186,11 @@ static void vulkan(const char *path)
     T(within(clean), "nothing left in the kernel client or RM");
 }
 extern "C" int nvkwork_main(int, char **);
-extern "C" int model_dumps;
+#ifdef MODEL_SO       // as a library to preload into another Vulkan program (test/build-so.sh): the model is up before main
+__attribute__((constructor)) static void attach(void) { model_lenient = 1; start(); }
+#endif
+extern "C" int model_dumps, model_refuse, nvkwork_nodata;
+extern "C" void (*nvkwork_hook)(int);
 int main(int argc, char **argv)
 {
     // nvktest DRIVER.so work PART: the program for the card (work/nvkwork.c); its data checks fail here where shaders would have to run
@@ -194,7 +198,10 @@ int main(int argc, char **argv)
         verbose = getenv("V") != nullptr; alarm(120); model_lenient = 1; start();
         atexit([] { printf("model: %d failed checks, %d dead channels, clean at the end: %d\n", (int)fails, model_dumps, (int)within(clean)); fflush(stdout); });
         if (getenv("MODEL_FAIL")) model_fail_op = model_ops + atoi(getenv("MODEL_FAIL"));     // the n-th call into RM from here on fails
-        argv[2] = argv[1];
+        nvkwork_hook = [](int on) { model_refuse = on ? 0x2c0 : 0; };      // the next dispatch is refused, and RM kills the channel
+        nvkwork_nodata = getenv("NODATA") != nullptr;       // go on after data that only a shader could have made
+        setenv("NVKWORK_PREFIX", "work", 1);
+        argv[2] = argv[1]; argv[1] = argv[0];
         return nvkwork_main(argc - 1, argv + 1);
     }
     verbose = getenv("V") != nullptr; alarm(120); setvbuf(stdout, 0, _IOLBF, 0);

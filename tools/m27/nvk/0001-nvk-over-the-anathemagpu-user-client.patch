@@ -1560,10 +1560,10 @@ index 0000000..afcb6eb
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_dev.c b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_dev.c
 new file mode 100644
-index 0000000..84f91ec
+index 0000000..e69ccbf
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_dev.c
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,358 @@
 +/*
 + * Copyright 2026 Anathema contributors
 + * SPDX-License-Identifier: MIT
@@ -1704,6 +1704,13 @@ index 0000000..84f91ec
 +      info->has_zcull_info =
 +         !anathema_gpu_call(conn, AGPU_GET_ZCULL_INFO, NULL, 0, NULL, 0,
 +                            NULL, &info->zcull_info, &size_B);
++
++      /* nil divides by these: without them there is no zcull */
++      if (info->zcull_info.pixel_squares_by_aliquots == 0 ||
++          info->zcull_info.subregion_count == 0 ||
++          info->zcull_info.subregion_width_align_pixels == 0 ||
++          info->zcull_info.subregion_height_align_pixels == 0)
++         info->has_zcull_info = false;
 +   }
 +
 +   return 0;

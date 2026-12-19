@@ -1,0 +1,373 @@
+diff --git a/external/vulkancts/modules/vulkan/CMakeLists.txt b/external/vulkancts/modules/vulkan/CMakeLists.txt
+index e31e425..9e8bad8 100644
+--- a/external/vulkancts/modules/vulkan/CMakeLists.txt
++++ b/external/vulkancts/modules/vulkan/CMakeLists.txt
+@@ -151,63 +151,21 @@ set(DEQP_VK_LIBS
+ 	vkutil
+ 	glutil
+ 	deqp-vk-api
+-	deqp-vk-pipeline
+-	deqp-vk-binding-model
+-	deqp-vk-spirv-assembly
+-	deqp-vk-shaderrender
+-	deqp-vk-shaderexecutor
+ 	deqp-vk-memory
+-	deqp-vk-ubo
+-	deqp-vk-dynamic-state
+-	deqp-vk-ssbo
+ 	deqp-vk-query-pool
+-	deqp-vk-conditional-rendering
+ 	deqp-vk-draw
+-	deqp-vk-device-group
+ 	deqp-vk-compute
+ 	deqp-vk-image
+-	deqp-vk-image-processing
+-	deqp-vk-wsi
+ 	deqp-vk-sparse-resources
+-	deqp-vk-tessellation
+-	deqp-vk-rasterization
+ 	deqp-vk-synchronization
+-	deqp-vk-clipping
+-	deqp-vk-fragment-ops
+-	deqp-vk-texture
+-	deqp-vk-geometry
+-	deqp-vk-robustness
+-	deqp-vk-render-pass
+-	deqp-vk-multiview
+-	deqp-vk-subgroups
+-	deqp-vk-ycbcr
+-	deqp-vk-protected-memory
+-	deqp-vk-memory-model
++	deqp-vk-wsi
++	deqp-vk-ycbcr-util
++	deqp-vk-pipeline-util
++	deqp-vk-shader-object-util
+ 	deqp-vk-amber
+-	deqp-vk-imageless-framebuffer
+-	deqp-vk-transform-feedback
+-	deqp-vk-descriptor-indexing
+-	deqp-vk-fragment-shader-interlock
+-	deqp-vk-modifiers
+-	deqp-vk-ray-tracing
+-	deqp-vk-ray-query
+-	deqp-vk-postmortem
+-	deqp-vk-fragment-shading-rate
+-	deqp-vk-reconvergence
+-	deqp-vk-mesh-shader
+-	deqp-vk-fragment-shading-barycentric
+-	deqp-vk-shader-object
+-	deqp-vk-dgc
+-	deqp-vk-cooperative_vector
+-	deqp-vk-tensor
+-	deqp-vk-data-graph
+ 	deqp-vk-custom-instances-devices-util
+ 	)
+ 
+-list(APPEND DEQP_VK_LIBS
+-	deqp-vk-video
+-)
+-
+ set(DEQP_VKSC_LIBS
+ 	tcutil
+ 	vkscutil
+diff --git a/external/vulkancts/modules/vulkan/vktTestPackage.cpp b/external/vulkancts/modules/vulkan/vktTestPackage.cpp
+index 23f4ce2..6bd202b 100644
+--- a/external/vulkancts/modules/vulkan/vktTestPackage.cpp
++++ b/external/vulkancts/modules/vulkan/vktTestPackage.cpp
+@@ -1332,40 +1332,40 @@ void createGlslTests(tcu::TestCaseGroup *glslTests)
+     glslTests->addChild(glsl440Tests.release());
+ 
+     // ShaderRenderCase-based tests
+-    glslTests->addChild(sr::createDerivateTests(testCtx));
+-    glslTests->addChild(sr::createDiscardTests(testCtx));
+-    glslTests->addChild(sr::createHelperInvocationTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createDerivateTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createDiscardTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createHelperInvocationTests(testCtx));
+ #ifndef CTS_USES_VULKANSC
+-    glslTests->addChild(sr::createDemoteTests(testCtx));
+-    glslTests->addChild(shaderexecutor::createBFloat16Tests(testCtx));
++    // trimmed: glslTests->addChild(sr::createDemoteTests(testCtx));
++    // trimmed: glslTests->addChild(shaderexecutor::createBFloat16Tests(testCtx));
+ #endif // CTS_USES_VULKANSC
+-    glslTests->addChild(sr::createIndexingTests(testCtx));
+-    glslTests->addChild(sr::createShaderInvarianceTests(testCtx));
+-    glslTests->addChild(sr::createLimitTests(testCtx));
+-    glslTests->addChild(sr::createLoopTests(testCtx));
+-    glslTests->addChild(sr::createMatrixTests(testCtx));
+-    glslTests->addChild(sr::createOperatorTests(testCtx));
+-    glslTests->addChild(sr::createShaderPreciseTests(testCtx));
+-    glslTests->addChild(sr::createReturnTests(testCtx));
+-    glslTests->addChild(sr::createStructTests(testCtx));
+-    glslTests->addChild(sr::createSwitchTests(testCtx));
+-    glslTests->addChild(sr::createTextureFunctionTests(testCtx));
+-    glslTests->addChild(sr::createTextureGatherTests(testCtx));
+-    glslTests->addChild(sr::createBuiltinVarTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createIndexingTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createShaderInvarianceTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createLimitTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createLoopTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createMatrixTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createOperatorTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createShaderPreciseTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createReturnTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createStructTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createSwitchTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createTextureFunctionTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createTextureGatherTests(testCtx));
++    // trimmed: glslTests->addChild(sr::createBuiltinVarTests(testCtx));
+ 
+     // ShaderExecutor-based tests
+-    glslTests->addChild(shaderexecutor::createBuiltinTests(testCtx));
+-    glslTests->addChild(shaderexecutor::createOpaqueTypeIndexingTests(testCtx));
+-    glslTests->addChild(shaderexecutor::createAtomicOperationTests(testCtx));
+-    glslTests->addChild(shaderexecutor::createShaderClockTests(testCtx));
+-    glslTests->addChild(shaderexecutor::createShaderHelperInvocationsTests(testCtx));
++    // trimmed: glslTests->addChild(shaderexecutor::createBuiltinTests(testCtx));
++    // trimmed: glslTests->addChild(shaderexecutor::createOpaqueTypeIndexingTests(testCtx));
++    // trimmed: glslTests->addChild(shaderexecutor::createAtomicOperationTests(testCtx));
++    // trimmed: glslTests->addChild(shaderexecutor::createShaderClockTests(testCtx));
++    // trimmed: glslTests->addChild(shaderexecutor::createShaderHelperInvocationsTests(testCtx));
+ 
+ #ifndef CTS_USES_VULKANSC
+     // Amber GLSL tests.
+-    glslTests->addChild(cts_amber::createCombinedOperationsGroup(testCtx));
+-    glslTests->addChild(cts_amber::createCrashTestGroup(testCtx));
+-    glslTests->addChild(cts_amber::createLogicalCopyGroup(testCtx));
+-    glslTests->addChild(shaderexecutor::createShaderExpectAssumeTests(testCtx));
++    // trimmed: glslTests->addChild(cts_amber::createCombinedOperationsGroup(testCtx));
++    // trimmed: glslTests->addChild(cts_amber::createCrashTestGroup(testCtx));
++    // trimmed: glslTests->addChild(cts_amber::createLogicalCopyGroup(testCtx));
++    // trimmed: glslTests->addChild(shaderexecutor::createShaderExpectAssumeTests(testCtx));
+ #endif // CTS_USES_VULKANSC
+ }
+ 
+@@ -1437,59 +1437,59 @@ void TestPackage::init(void)
+     addRootChild("info", m_caseListFilter, info::createTests);
+     addRootChild("api", m_caseListFilter, api::createTests);
+     addRootChild("memory", m_caseListFilter, memory::createTests);
+-    addRootChild("pipeline", m_caseListFilter, pipeline::createTests);
+-    addRootChild("binding_model", m_caseListFilter, BindingModel::createTests);
+-    addRootChild("spirv_assembly", m_caseListFilter, SpirVAssembly::createTests);
+-    addRootChild("glsl", m_caseListFilter, createGlslTests);
+-    addRootChild("renderpasses", m_caseListFilter, createRenderPassesTests);
+-    addRootChild("ubo", m_caseListFilter, ubo::createTests);
+-    addRootChild("dynamic_state", m_caseListFilter, DynamicState::createTests);
+-    addRootChild("ssbo", m_caseListFilter, ssbo::createTests);
++    // trimmed: addRootChild("pipeline", m_caseListFilter, pipeline::createTests);
++    // trimmed: addRootChild("binding_model", m_caseListFilter, BindingModel::createTests);
++    // trimmed: addRootChild("spirv_assembly", m_caseListFilter, SpirVAssembly::createTests);
++    // trimmed: addRootChild("glsl", m_caseListFilter, createGlslTests);
++    // trimmed: addRootChild("renderpasses", m_caseListFilter, createRenderPassesTests);
++    // trimmed: addRootChild("ubo", m_caseListFilter, ubo::createTests);
++    // trimmed: addRootChild("dynamic_state", m_caseListFilter, DynamicState::createTests);
++    // trimmed: addRootChild("ssbo", m_caseListFilter, ssbo::createTests);
+     addRootChild("query_pool", m_caseListFilter, QueryPool::createTests);
+     addRootChild("draw", m_caseListFilter, Draw::createTests);
+     addRootChild("compute", m_caseListFilter, compute::createTests);
+     addRootChild("image", m_caseListFilter, image::createTests);
+-    addRootChild("image_processing", m_caseListFilter, ImageProcessing::createTests);
+-    addRootChild("wsi", m_caseListFilter, wsi::createTests);
++    // trimmed: addRootChild("image_processing", m_caseListFilter, ImageProcessing::createTests);
++    // trimmed: addRootChild("wsi", m_caseListFilter, wsi::createTests);
+     addRootChild("synchronization", m_caseListFilter, createSynchronizationTests);
+     addRootChild("synchronization2", m_caseListFilter, createSynchronization2Tests);
+     addRootChild("sparse_resources", m_caseListFilter, sparse::createTests);
+-    addRootChild("tessellation", m_caseListFilter, tessellation::createTests);
+-    addRootChild("rasterization", m_caseListFilter, rasterization::createTests);
+-    addRootChild("clipping", m_caseListFilter, clipping::createTests);
+-    addRootChild("fragment_operations", m_caseListFilter, FragmentOperations::createTests);
+-    addRootChild("texture", m_caseListFilter, texture::createTests);
+-    addRootChild("geometry", m_caseListFilter, geometry::createTests);
+-    addRootChild("robustness", m_caseListFilter, robustness::createTests);
+-    addRootChild("multiview", m_caseListFilter, MultiView::createTests);
+-    addRootChild("subgroups", m_caseListFilter, subgroups::createTests);
+-    addRootChild("ycbcr", m_caseListFilter, ycbcr::createTests);
+-    addRootChild("protected_memory", m_caseListFilter, ProtectedMem::createTests);
+-    addRootChild("device_group", m_caseListFilter, DeviceGroup::createTests);
+-    addRootChild("memory_model", m_caseListFilter, MemoryModel::createTests);
+-    addRootChild("conditional_rendering", m_caseListFilter, conditional::createTests);
+-    addRootChild("graphicsfuzz", m_caseListFilter, cts_amber::createGraphicsFuzzTests);
+-    addRootChild("imageless_framebuffer", m_caseListFilter, imageless::createTests);
+-    addRootChild("transform_feedback", m_caseListFilter, TransformFeedback::createTests);
+-    addRootChild("descriptor_indexing", m_caseListFilter, DescriptorIndexing::createTests);
+-    addRootChild("fragment_shader_interlock", m_caseListFilter, FragmentShaderInterlock::createTests);
+-    addRootChild("drm_format_modifiers", m_caseListFilter, modifiers::createTests);
+-    addRootChild("ray_tracing_pipeline", m_caseListFilter, RayTracing::createTests);
+-    addRootChild("ray_query", m_caseListFilter, RayQuery::createTests);
+-    addRootChild("fragment_shading_rate", m_caseListFilter, FragmentShadingRate::createTests);
+-    addRootChild("reconvergence", m_caseListFilter, Reconvergence::createTests);
+-    addRootChild("shader_abort", m_caseListFilter, postmortem::createShaderAbortTests);
+-    addRootChild("mesh_shader", m_caseListFilter, MeshShader::createTests);
+-    addRootChild("fragment_shading_barycentric", m_caseListFilter, FragmentShadingBarycentric::createTests);
++    // trimmed: addRootChild("tessellation", m_caseListFilter, tessellation::createTests);
++    // trimmed: addRootChild("rasterization", m_caseListFilter, rasterization::createTests);
++    // trimmed: addRootChild("clipping", m_caseListFilter, clipping::createTests);
++    // trimmed: addRootChild("fragment_operations", m_caseListFilter, FragmentOperations::createTests);
++    // trimmed: addRootChild("texture", m_caseListFilter, texture::createTests);
++    // trimmed: addRootChild("geometry", m_caseListFilter, geometry::createTests);
++    // trimmed: addRootChild("robustness", m_caseListFilter, robustness::createTests);
++    // trimmed: addRootChild("multiview", m_caseListFilter, MultiView::createTests);
++    // trimmed: addRootChild("subgroups", m_caseListFilter, subgroups::createTests);
++    // trimmed: addRootChild("ycbcr", m_caseListFilter, ycbcr::createTests);
++    // trimmed: addRootChild("protected_memory", m_caseListFilter, ProtectedMem::createTests);
++    // trimmed: addRootChild("device_group", m_caseListFilter, DeviceGroup::createTests);
++    // trimmed: addRootChild("memory_model", m_caseListFilter, MemoryModel::createTests);
++    // trimmed: addRootChild("conditional_rendering", m_caseListFilter, conditional::createTests);
++    // trimmed: addRootChild("graphicsfuzz", m_caseListFilter, cts_amber::createGraphicsFuzzTests);
++    // trimmed: addRootChild("imageless_framebuffer", m_caseListFilter, imageless::createTests);
++    // trimmed: addRootChild("transform_feedback", m_caseListFilter, TransformFeedback::createTests);
++    // trimmed: addRootChild("descriptor_indexing", m_caseListFilter, DescriptorIndexing::createTests);
++    // trimmed: addRootChild("fragment_shader_interlock", m_caseListFilter, FragmentShaderInterlock::createTests);
++    // trimmed: addRootChild("drm_format_modifiers", m_caseListFilter, modifiers::createTests);
++    // trimmed: addRootChild("ray_tracing_pipeline", m_caseListFilter, RayTracing::createTests);
++    // trimmed: addRootChild("ray_query", m_caseListFilter, RayQuery::createTests);
++    // trimmed: addRootChild("fragment_shading_rate", m_caseListFilter, FragmentShadingRate::createTests);
++    // trimmed: addRootChild("reconvergence", m_caseListFilter, Reconvergence::createTests);
++    // trimmed: addRootChild("shader_abort", m_caseListFilter, postmortem::createShaderAbortTests);
++    // trimmed: addRootChild("mesh_shader", m_caseListFilter, MeshShader::createTests);
++    // trimmed: addRootChild("fragment_shading_barycentric", m_caseListFilter, FragmentShadingBarycentric::createTests);
+     // Amber depth pipeline tests
+-    addRootChild("depth", m_caseListFilter, cts_amber::createAmberDepthGroup);
+-    addRootChild("video", m_caseListFilter, video::createTests);
+-    addRootChild("shader_object", m_caseListFilter, ShaderObject::createTests);
+-    addRootChild("dgc", m_caseListFilter, DGC::createTests);
+-    addRootChild("cooperative_vector", m_caseListFilter, cooperative_vector::createTests);
+-    addRootChild("tensor", m_caseListFilter, tensor::createTests);
+-    addRootChild("data_graph", m_caseListFilter, dataGraph::createTests);
+-    addRootChild("postmortem", m_caseListFilter, postmortem::createTests);
++    // trimmed: addRootChild("depth", m_caseListFilter, cts_amber::createAmberDepthGroup);
++    // trimmed: addRootChild("video", m_caseListFilter, video::createTests);
++    // trimmed: addRootChild("shader_object", m_caseListFilter, ShaderObject::createTests);
++    // trimmed: addRootChild("dgc", m_caseListFilter, DGC::createTests);
++    // trimmed: addRootChild("cooperative_vector", m_caseListFilter, cooperative_vector::createTests);
++    // trimmed: addRootChild("tensor", m_caseListFilter, tensor::createTests);
++    // trimmed: addRootChild("data_graph", m_caseListFilter, dataGraph::createTests);
++    // trimmed: addRootChild("postmortem", m_caseListFilter, postmortem::createTests);
+ }
+ 
+ std::string pathToTestName(const std::string path)
+@@ -1546,8 +1546,8 @@ void AmberTestPackage::init()
+ 
+ void ExperimentalTestPackage::init(void)
+ {
+-    addRootChild("postmortem", m_caseListFilter, postmortem::createTestsExperimental);
+-    addRootChild("reconvergence", m_caseListFilter, Reconvergence::createTestsExperimental);
++    // trimmed: addRootChild("postmortem", m_caseListFilter, postmortem::createTestsExperimental);
++    // trimmed: addRootChild("reconvergence", m_caseListFilter, Reconvergence::createTestsExperimental);
+ }
+ 
+ #endif
+@@ -1559,14 +1559,14 @@ void TestPackageSC::init(void)
+     addRootChild("info", m_caseListFilter, info::createTests);
+     addRootChild("api", m_caseListFilter, api::createTests);
+     addRootChild("memory", m_caseListFilter, memory::createTests);
+-    addRootChild("pipeline", m_caseListFilter, pipeline::createTests);
+-    addRootChild("binding_model", m_caseListFilter, BindingModel::createTests);
+-    addRootChild("spirv_assembly", m_caseListFilter, SpirVAssembly::createTests);
+-    addRootChild("glsl", m_caseListFilter, createGlslTests);
+-    addRootChild("renderpasses", m_caseListFilter, createRenderPassesTests);
+-    addRootChild("ubo", m_caseListFilter, ubo::createTests);
+-    addRootChild("dynamic_state", m_caseListFilter, DynamicState::createTests);
+-    addRootChild("ssbo", m_caseListFilter, ssbo::createTests);
++    // trimmed: addRootChild("pipeline", m_caseListFilter, pipeline::createTests);
++    // trimmed: addRootChild("binding_model", m_caseListFilter, BindingModel::createTests);
++    // trimmed: addRootChild("spirv_assembly", m_caseListFilter, SpirVAssembly::createTests);
++    // trimmed: addRootChild("glsl", m_caseListFilter, createGlslTests);
++    // trimmed: addRootChild("renderpasses", m_caseListFilter, createRenderPassesTests);
++    // trimmed: addRootChild("ubo", m_caseListFilter, ubo::createTests);
++    // trimmed: addRootChild("dynamic_state", m_caseListFilter, DynamicState::createTests);
++    // trimmed: addRootChild("ssbo", m_caseListFilter, ssbo::createTests);
+     addRootChild("query_pool", m_caseListFilter, QueryPool::createTests);
+     addRootChild("draw", m_caseListFilter, Draw::createTests);
+     addRootChild("compute", m_caseListFilter, compute::createTests);
+@@ -1575,30 +1575,30 @@ void TestPackageSC::init(void)
+     addRootChild("synchronization", m_caseListFilter, createSynchronizationTests);
+     addRootChild("synchronization2", m_caseListFilter, createSynchronization2Tests);
+     // addRootChild("sparse_resources", m_caseListFilter, sparse::createTests);
+-    addRootChild("tessellation", m_caseListFilter, tessellation::createTests);
+-    addRootChild("rasterization", m_caseListFilter, rasterization::createTests);
+-    addRootChild("clipping", m_caseListFilter, clipping::createTests);
+-    addRootChild("fragment_operations", m_caseListFilter, FragmentOperations::createTests);
+-    addRootChild("texture", m_caseListFilter, texture::createTests);
+-    addRootChild("geometry", m_caseListFilter, geometry::createTests);
+-    addRootChild("robustness", m_caseListFilter, robustness::createTests);
+-    addRootChild("multiview", m_caseListFilter, MultiView::createTests);
+-    addRootChild("subgroups", m_caseListFilter, subgroups::createTests);
+-    addRootChild("ycbcr", m_caseListFilter, ycbcr::createTests);
+-    addRootChild("protected_memory", m_caseListFilter, ProtectedMem::createTests);
+-    addRootChild("device_group", m_caseListFilter, DeviceGroup::createTests);
+-    addRootChild("memory_model", m_caseListFilter, MemoryModel::createTests);
++    // trimmed: addRootChild("tessellation", m_caseListFilter, tessellation::createTests);
++    // trimmed: addRootChild("rasterization", m_caseListFilter, rasterization::createTests);
++    // trimmed: addRootChild("clipping", m_caseListFilter, clipping::createTests);
++    // trimmed: addRootChild("fragment_operations", m_caseListFilter, FragmentOperations::createTests);
++    // trimmed: addRootChild("texture", m_caseListFilter, texture::createTests);
++    // trimmed: addRootChild("geometry", m_caseListFilter, geometry::createTests);
++    // trimmed: addRootChild("robustness", m_caseListFilter, robustness::createTests);
++    // trimmed: addRootChild("multiview", m_caseListFilter, MultiView::createTests);
++    // trimmed: addRootChild("subgroups", m_caseListFilter, subgroups::createTests);
++    // trimmed: addRootChild("ycbcr", m_caseListFilter, ycbcr::createTests);
++    // trimmed: addRootChild("protected_memory", m_caseListFilter, ProtectedMem::createTests);
++    // trimmed: addRootChild("device_group", m_caseListFilter, DeviceGroup::createTests);
++    // trimmed: addRootChild("memory_model", m_caseListFilter, MemoryModel::createTests);
+     // addRootChild("conditional_rendering", m_caseListFilter, conditional::createTests);
+     // addRootChild("graphicsfuzz", m_caseListFilter, cts_amber::createGraphicsFuzzTests);
+-    addRootChild("imageless_framebuffer", m_caseListFilter, imageless::createTests);
++    // trimmed: addRootChild("imageless_framebuffer", m_caseListFilter, imageless::createTests);
+     // addRootChild("transform_feedback", m_caseListFilter, TransformFeedback::createTests);
+-    addRootChild("descriptor_indexing", m_caseListFilter, DescriptorIndexing::createTests);
+-    addRootChild("fragment_shader_interlock", m_caseListFilter, FragmentShaderInterlock::createTests);
++    // trimmed: addRootChild("descriptor_indexing", m_caseListFilter, DescriptorIndexing::createTests);
++    // trimmed: addRootChild("fragment_shader_interlock", m_caseListFilter, FragmentShaderInterlock::createTests);
+     // addRootChild("drm_format_modifiers", m_caseListFilter, modifiers::createTests);
+     // addRootChild("ray_tracing_pipeline", m_caseListFilter, RayTracing::createTests);
+     // addRootChild("ray_query", m_caseListFilter, RayQuery::createTests);
+-    addRootChild("fragment_shading_rate", m_caseListFilter, FragmentShadingRate::createTests);
+-    addChild(sc::createTests(m_testCtx));
++    // trimmed: addRootChild("fragment_shading_rate", m_caseListFilter, FragmentShadingRate::createTests);
++    // trimmed: addChild(sc::createTests(m_testCtx));
+     // addChild(cooperative_vector::createTests (m_testCtx));
+ }
+ 
+diff --git a/framework/platform/lnx/tcuLnxVulkanPlatform.cpp b/framework/platform/lnx/tcuLnxVulkanPlatform.cpp
+index 8576582..c065d1d 100644
+--- a/framework/platform/lnx/tcuLnxVulkanPlatform.cpp
++++ b/framework/platform/lnx/tcuLnxVulkanPlatform.cpp
+@@ -544,6 +544,7 @@ bool VulkanPlatform::hasDisplay(vk::wsi::Type wsiType) const
+     }
+ }
+ 
++#ifdef DE_PLATFORM_USE_LIBRARY_TYPE
+ vk::Library *VulkanPlatform::createLibrary(LibraryType libraryType, const char *libraryPath) const
+ {
+     switch (libraryType)
+@@ -555,6 +556,12 @@ vk::Library *VulkanPlatform::createLibrary(LibraryType libraryType, const char *
+         TCU_THROW(InternalError, "Unknown library type requested");
+     }
+ }
++#else // macOS
++vk::Library *VulkanPlatform::createLibrary(const char *libraryPath) const
++{
++    return new VulkanLibrary(libraryPath);
++}
++#endif
+ 
+ void VulkanPlatform::describePlatform(std::ostream &dst) const
+ {
+diff --git a/framework/platform/lnx/tcuLnxVulkanPlatform.hpp b/framework/platform/lnx/tcuLnxVulkanPlatform.hpp
+index d1449cb..9f43174 100644
+--- a/framework/platform/lnx/tcuLnxVulkanPlatform.hpp
++++ b/framework/platform/lnx/tcuLnxVulkanPlatform.hpp
+@@ -38,7 +38,11 @@ class VulkanPlatform : public vk::Platform
+ public:
+     VulkanPlatform(EventState &eventState);
+     vk::wsi::Display *createWsiDisplay(vk::wsi::Type wsiType) const;
++#ifdef DE_PLATFORM_USE_LIBRARY_TYPE
+     vk::Library *createLibrary(LibraryType libraryType = LIBRARY_TYPE_VULKAN, const char *libraryPath = nullptr) const;
++#else // macOS
++    vk::Library *createLibrary(const char *libraryPath = nullptr) const;
++#endif
+     bool hasDisplay(vk::wsi::Type wsiType) const;
+     void describePlatform(std::ostream &dst) const;
+ 

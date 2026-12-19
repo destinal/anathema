@@ -12,5 +12,15 @@ On a GB206 (RTX 5060 Ti, passed through to a 26C62 VM, NVClean 326bdddb99c2) eve
 each: small workloads in one program, nothing on a screen, not yet a conformance test or a real application. The picture it drew is
 the same as lavapipe's, byte for byte. No window system support yet.
 
+Prepared for a second set of runs, none of it run on a card yet: `nvkwork`'s parts `big` (buffers from 2 MiB to 1 GiB, 128 at once, a
+sparse buffer in 64 KiB pieces), `burn` and `--seconds` (longer work), `pair` (two programs at once) and `fault` (a shader that writes
+where nothing is mapped, while a second program draws). `big` needs NVClean's mapping in 4 KiB steps: with 326bdddb99c2's driver code the
+model of RM refuses 16 of its mappings.
+
+`cts/` builds part of Khronos' conformance tests (VK-GL-CTS, tag vulkan-cts-1.4.7.2, Apache-2.0, fetched separately) for Linux and
+x86_64 macOS without a window system. `cts/lists` has 164 cases with the result expected of each: "not supported" is NVK's own answer on
+the model, "pass" is only expected where lavapipe passes the case too. That is a small selection, not a conformance claim.
+`test/build-so.sh` makes the model a library to preload, so that other Vulkan programs run on NVK without a card; shaders do not run there.
+
 The scripts are the ones used in the work directory and expect its layout (`env.sh` with tool paths and a Meson cross file for
 clang, Apple's SDK and a Rust std for x86_64-apple-darwin, neither of them here). They are a record, not yet a build anyone can run.
