@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Watch and drive a running Anathema installer over its debug port.
 
-The port exists only when the installer was started with the boot parameter anathema.debug=PORT (or IP:PORT).
-It is plain TCP on the local network with no password: use it in a lab, never on a network you do not trust.
+The port exists only when the installer was started with the boot parameter anathema.debug=PORT,TOKEN (or
+IP:PORT,TOKEN). It is plain TCP on the local network: anyone there who has the token can watch the installation
+and click in it. Use it in a lab, never on a network you do not trust.
 
-    anathema-installer-debug [--host HOST] [--port PORT] COMMAND
+    anathema-installer-debug [--host HOST] [--port PORT] [--token TOKEN] COMMAND
+
+The token can also be given in the environment as ANATHEMA_DEBUG_TOKEN.
 
     state [--full]            where the installer is: screen, network, installation progress
     ui                        the controls on the screen, with their positions
@@ -24,6 +27,7 @@ Also a module: `from importlib.machinery import SourceFileLoader` or copy the De
 import argparse
 import base64
 import json
+import os
 import socket
 import sys
 import time
@@ -36,11 +40,13 @@ class DebugError(Exception):
 class Debug:
     """One connection to the installer's debug port."""
 
-    def __init__(self, host="127.0.0.1", port=7000, timeout=20.0):
+    def __init__(self, host="127.0.0.1", port=7000, token=None, timeout=20.0):
         self.sock = socket.create_connection((host, port), timeout=timeout)
         self.file = self.sock.makefile("rwb")
         self.next_id = 1
         self.pushed = []
+        # nothing is answered before the token of the boot parameter has been presented
+        self.hello = self.call("hello", token=token or os.environ.get("ANATHEMA_DEBUG_TOKEN", ""))
 
     def close(self):
         try:
@@ -155,6 +161,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7000)
+    ap.add_argument("--token", help="the token of the boot parameter (or ANATHEMA_DEBUG_TOKEN)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("state")
     p.add_argument("--full", action="store_true")
@@ -177,9 +184,11 @@ def main():
     p.add_argument("--timeout", type=float, default=60.0)
     a = ap.parse_args()
     try:
-        d = Debug(a.host, a.port)
+        d = Debug(a.host, a.port, a.token)
     except OSError as e:
-        sys.exit(f"no debug port at {a.host}:{a.port}: {e}\n(the installer opens it only when booted with anathema.debug=PORT)")
+        sys.exit(f"no debug port at {a.host}:{a.port}: {e}\n(the installer opens it only when booted with anathema.debug=PORT,TOKEN)")
+    except DebugError as e:
+        sys.exit(f"anathema-installer-debug: {e} (give --token or set ANATHEMA_DEBUG_TOKEN)")
     try:
         if a.cmd == "state":
             st = d.state()

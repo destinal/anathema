@@ -1,8 +1,8 @@
 //! The debug port: a way to watch and drive an installation from another machine on the same network.
 //!
-//! It exists only when the boot parameter asks for it (`anathema.debug=PORT` or `anathema.debug=IP:PORT`):
-//! nothing in the UI can switch it on. It is plain TCP without a password, so it answers only to addresses of
-//! the local network, and it is built never to hand out a secret: password fields are painted over in its
+//! It exists only when the boot parameter asks for it (`anathema.debug=PORT,TOKEN` or `IP:PORT,TOKEN`): nothing
+//! in the UI can switch it on. It is plain TCP, so it answers only to addresses of the local network, and only to
+//! a client that presents the token of the boot parameter. It is built never to hand out a secret: password fields are painted over in its
 //! screenshots, what is typed through it is not echoed, and the logs it serves are scrubbed of every password
 //! and Wi-Fi key the installer was given (backend::Shared::scrub).
 //!
@@ -35,15 +35,54 @@ pub struct DebugShared {
     clients: AtomicUsize,
     wake: Arc<Wake>,
     backend: Backend,
+    token: String,
     pub bound: Mutex<String>,
 }
 
-/// "7000" or "192.168.1.5:7000", as given on the kernel command line.
-pub fn parse_param(v: &str) -> Option<(Option<IpAddr>, u16)> {
-    match v.rsplit_once(':') {
-        Some((ip, port)) => Some((Some(ip.trim_matches(['[', ']']).parse().ok()?), port.parse().ok()?)),
-        None => Some((None, v.parse().ok()?)),
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    pub ip: Option<IpAddr>,
+    pub port: u16,
+    pub token: String,
+}
+
+/// "7000,TOKEN" or "192.168.1.5:7000,TOKEN", as given on the kernel command line. Without a token of at least
+/// eight characters there is no debug port.
+pub fn parse_param(v: &str) -> Result<Param, &'static str> {
+    let (addr, token) = v.split_once(',').ok_or("it needs a token: anathema.debug=PORT,TOKEN")?;
+    if token.len() < 8 || token.chars().any(char::is_whitespace) {
+        return Err("the token must be at least eight characters, without spaces");
     }
+    let bad = "the address is PORT or IP:PORT";
+    let (ip, port) = match addr.rsplit_once(':') {
+        Some((ip, port)) => (Some(ip.trim_matches(['[', ']']).parse().map_err(|_| bad)?), port.parse().map_err(|_| bad)?),
+        None => (None, addr.parse().map_err(|_| bad)?),
+    };
+    Ok(Param { ip, port, token: token.to_string() })
+}
+
+/// Opens the debug port if the boot parameter (or the desktop's `--debug-port`) asks for it, and says so in the
+/// menu bar. The token is registered as a secret first: it never reaches a log, an event or the screen.
+pub fn start_from_param(param: Option<&str>, backend: &Backend, wake: &Arc<Wake>, run: &mut crate::runner::Runner) {
+    let Some(v) = param else { return };
+    match parse_param(v) {
+        Ok(p) => {
+            backend.sh.secret(&p.token);
+            run.debug = Some(DebugShared::start(backend.clone(), wake.clone(), p.ip, p.port, p.token));
+            run.app.debug_note = Some(format!("Debug port on ({})", p.port));
+        }
+        Err(why) => backend.log("error", format!("anathema.debug was given but the debug port stays closed: {why}")),
+    }
+}
+
+/// Compares in the same time whatever the strings are, so a wrong token says nothing about the right one.
+fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut d = (a.len() ^ b.len()) as u8;
+    for i in 0..a.len().max(b.len()) {
+        d |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0xff);
+    }
+    d == 0
 }
 
 /// The debug port answers only to the local network: private, link-local and loopback addresses.
@@ -61,7 +100,7 @@ pub fn is_local(ip: IpAddr) -> bool {
 }
 
 impl DebugShared {
-    pub fn start(backend: Backend, wake: Arc<Wake>, ip: Option<IpAddr>, port: u16) -> Arc<DebugShared> {
+    pub fn start(backend: Backend, wake: Arc<Wake>, ip: Option<IpAddr>, port: u16, token: String) -> Arc<DebugShared> {
         let d = Arc::new(DebugShared {
             input: Mutex::new(vec![]),
             ui: Mutex::new(Value::Null),
@@ -72,6 +111,7 @@ impl DebugShared {
             clients: AtomicUsize::new(0),
             wake,
             backend,
+            token,
             bound: Mutex::new(String::new()),
         });
         let d2 = d.clone();
@@ -92,7 +132,7 @@ impl DebugShared {
             }
         };
         *self.bound.lock().unwrap() = addr.to_string();
-        self.backend.log("warn", format!("the debug port is open on {addr} (asked for by the boot parameter anathema.debug)"));
+        self.backend.log("warn", format!("the debug port is open on {addr} (asked for by the boot parameter anathema.debug); clients must present its token"));
         self.wake.notify();
         for conn in listener.incoming().flatten() {
             let peer = conn.peer_addr().ok();
@@ -161,11 +201,14 @@ impl DebugShared {
     fn serve(&self, conn: TcpStream) -> std::io::Result<()> {
         conn.set_nodelay(true)?;
         let out = Arc::new(Mutex::new(conn.try_clone()?));
-        let send = |o: &Arc<Mutex<TcpStream>>, v: Value| -> std::io::Result<()> {
+        // whatever goes out passes the scrubber: no password, Wi-Fi key or token leaves in any answer
+        let scrub = self.backend.sh.clone();
+        let send = move |o: &Arc<Mutex<TcpStream>>, v: Value| -> std::io::Result<()> {
             let mut s = o.lock().unwrap();
-            s.write_all(v.to_string().as_bytes())?;
+            s.write_all(scrub.scrub(v.to_string()).as_bytes())?;
             s.write_all(b"\n")
         };
+        let send2 = send.clone();
         let subscribed: Arc<Mutex<Option<Sub>>> = Arc::new(Mutex::new(None));
         // pushes: a thread per client that follows the state while a subscription is on
         let (o2, s2, b2) = (out.clone(), subscribed.clone(), self.backend.clone());
@@ -200,7 +243,7 @@ impl DebugShared {
                 }
             });
             for l in lines {
-                if send(&o2, l).is_err() {
+                if send2(&o2, l).is_err() {
                     return;
                 }
             }
@@ -212,6 +255,7 @@ impl DebugShared {
             }
         });
         let reader = BufReader::new(conn);
+        let (mut authed, mut failures) = (false, 0);
         for line in reader.lines() {
             let line = line?;
             if line.trim().is_empty() {
@@ -225,6 +269,21 @@ impl DebugShared {
                 }
             };
             let id = req.get("id").cloned().unwrap_or(Value::Null);
+            // nothing is answered before the token of the boot parameter has been presented
+            if !authed {
+                let given = req.get("token").and_then(Value::as_str).unwrap_or_default();
+                if req.get("cmd").and_then(Value::as_str) == Some("hello") && same(given, &self.token) {
+                    authed = true;
+                } else {
+                    failures += 1;
+                    send(&out, json!({"id": id, "ok": false, "error": "say hello with the token first"}))?;
+                    if failures >= 3 {
+                        self.backend.log("warn", "debug port: a client was dropped after three attempts without the token");
+                        break;
+                    }
+                    continue;
+                }
+            }
             let mut reply = match self.handle(&req, &subscribed) {
                 Ok(v) => v,
                 Err(e) => json!({"ok": false, "error": e}),
@@ -264,6 +323,7 @@ impl DebugShared {
             clients: AtomicUsize::new(1),
             wake,
             backend,
+            token: String::new(),
             bound: Mutex::new(String::new()),
         })
     }
@@ -449,11 +509,23 @@ mod tests {
 
     #[test]
     fn the_boot_parameter() {
-        assert_eq!(parse_param("7000"), Some((None, 7000)));
-        assert_eq!(parse_param("192.168.1.5:7000"), Some((Some("192.168.1.5".parse().unwrap()), 7000)));
-        assert_eq!(parse_param("[fe80::1]:7000"), Some((Some("fe80::1".parse().unwrap()), 7000)));
-        assert_eq!(parse_param("on"), None);
-        assert_eq!(parse_param("1.2.3.4:x"), None);
+        let t = "s3cret-token";
+        assert_eq!(parse_param("7000,s3cret-token"), Ok(Param { ip: None, port: 7000, token: t.into() }));
+        assert_eq!(parse_param("192.168.1.5:7000,s3cret-token"), Ok(Param { ip: Some("192.168.1.5".parse().unwrap()), port: 7000, token: t.into() }));
+        assert_eq!(parse_param("[fe80::1]:7000,s3cret-token").unwrap().ip, Some("fe80::1".parse().unwrap()));
+        // no token, no port
+        assert!(parse_param("7000").is_err());
+        assert!(parse_param("7000,short").is_err());
+        assert!(parse_param("on,s3cret-token").is_err());
+        assert!(parse_param("1.2.3.4:x,s3cret-token").is_err());
+    }
+
+    #[test]
+    fn tokens_are_compared_whole() {
+        assert!(same("s3cret-token", "s3cret-token"));
+        for wrong in ["", "s3cret-toke", "s3cret-tokeN", "s3cret-token ", "S3cret-token"] {
+            assert!(!same(wrong, "s3cret-token"), "{wrong:?}");
+        }
     }
 
     #[test]

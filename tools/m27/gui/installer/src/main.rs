@@ -30,7 +30,18 @@ fn main() {
             }
         });
     }
-    eprintln!("usage: anathema-installer --headless WxH [--sim SCENARIO] [--debug-port [IP:]PORT]\n       anathema-installer --shots DIR [--size WxH] [--only NAME]");
+    if args.is_empty() || args[0] == "--console" {
+        // the boot image: the PC's own screen and keyboard
+        #[cfg(target_os = "linux")]
+        {
+            let r = console::run();
+            if let Err(e) = &r {
+                eprintln!("anathema-installer: {e}");
+            }
+            std::process::exit(if r.is_ok() { 0 } else { 1 });
+        }
+    }
+    eprintln!("usage: anathema-installer                 (the boot image: draws on this PC's screen)\n       anathema-installer --headless WxH [--sim SCENARIO] [--debug-port [IP:]PORT,TOKEN]\n       anathema-installer --shots DIR [--size WxH] [--only NAME]");
     std::process::exit(2);
 }
 
@@ -45,9 +56,8 @@ fn headless(size: &str, scenario: &str, debug: Option<&str>) -> Result<(), Strin
     let backend = backend::Backend::new(Arc::new(sim), Arc::new(move || w2.notify()));
     let mut run = runner::Runner::new(backend.clone(), w, h);
     if let Some(d) = debug {
-        let (ip, port) = debug::parse_param(d).ok_or("the debug port is PORT or IP:PORT")?;
-        run.debug = Some(debug::DebugShared::start(backend.clone(), wake.clone(), ip, port));
-        run.app.debug_note = Some(format!("Debug port on, {d}"));
+        debug::parse_param(d)?;
+        debug::start_from_param(Some(d), &backend, &wake, &mut run);
     }
     backend.send(backend::Cmd::NetAuto);
     loop {

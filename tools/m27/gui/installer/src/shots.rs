@@ -143,7 +143,7 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.wait("the disks", |s| s.disks_loaded)?;
         let disk = st.app.backend.state(|s| s.disks[0].clone());
         let sha = st.app.agreed_sha256.clone().unwrap();
-        st.app.backend.send(Cmd::InstallStart { disk, licence_sha256: sha });
+        st.app.backend.send(Cmd::InstallStart { disk, licence_sha256: sha, macos: None });
         st.app.full_name = "Ada Lovelace".into();
         st.app.user = "ada".into();
         if account {
@@ -285,6 +285,17 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.app.disk_choice = Some("nvme0n1".into());
         let d = st.app.backend.state(|s| s.disks[0].clone());
         st.app.dialog = Dialog::Erase(Box::new(d));
+        Ok(())
+    })?;
+    shot("20b-disk-size", "", &|st| {
+        online(st)?;
+        agree(st)?;
+        st.app.go(Screen::Disk);
+        st.wait("the disks", |s| s.disks_loaded)?;
+        st.app.disk_choice = Some("nvme0n1".into());
+        st.app.macos_size = Some(300_000_000_000);
+        st.app.size_text = "300".into();
+        st.app.dialog = Dialog::Size;
         Ok(())
     })?;
     shot("21-disk-none-usable", "disks=none", &|st| {

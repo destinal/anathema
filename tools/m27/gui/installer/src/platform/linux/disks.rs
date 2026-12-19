@@ -1,0 +1,414 @@
+//! The drives of this PC, read from sysfs and from the drives themselves, read-only: what each is, what is on
+//! it, and whether macOS may go on it.
+
+use crate::model::*;
+use std::fs::{self, File};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+fn rd(p: impl AsRef<Path>) -> String {
+    fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+fn rd_u64(p: impl AsRef<Path>) -> u64 {
+    rd(p).parse().unwrap_or(0)
+}
+
+/// The partition device of `disk`: sda + 1 = sda1, nvme0n1 + 1 = nvme0n1p1.
+pub fn part_name(disk: &str, n: u32) -> String {
+    if disk.chars().last().is_some_and(|c| c.is_ascii_digit()) { format!("{disk}p{n}") } else { format!("{disk}{n}") }
+}
+
+fn serial_of(name: &str) -> String {
+    let base = format!("/sys/block/{name}");
+    for f in ["device/serial", "serial"] {
+        let s = rd(format!("{base}/{f}"));
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    // SCSI and SATA: the unit serial number page, a 4 byte header then the text
+    if let Ok(b) = fs::read(format!("{base}/device/vpd_pg80")) {
+        let s = String::from_utf8_lossy(b.get(4..).unwrap_or_default()).trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    let w = rd(format!("{base}/device/wwid"));
+    if w.is_empty() { rd(format!("{base}/wwid")) } else { w }
+}
+
+fn bus_of(name: &str) -> Bus {
+    let path = fs::canonicalize(format!("/sys/block/{name}")).map(|p| p.display().to_string()).unwrap_or_default();
+    if path.contains("/usb") {
+        Bus::Usb
+    } else if name.starts_with("nvme") {
+        Bus::Nvme
+    } else if name.starts_with("mmcblk") {
+        Bus::Mmc
+    } else if name.starts_with("vd") || path.contains("/virtio") {
+        Bus::Virtual
+    } else if path.contains("/ata") {
+        Bus::Sata
+    } else {
+        Bus::Other
+    }
+}
+
+fn guid(b: &[u8]) -> String {
+    format!("{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{}", u32::from_le_bytes([b[0], b[1], b[2], b[3]]), u16::from_le_bytes([b[4], b[5]]), u16::from_le_bytes([b[6], b[7]]), b[8], b[9], b[10..16].iter().map(|x| format!("{x:02X}")).collect::<String>())
+}
+
+fn gpt_kind(g: &str) -> &'static str {
+    match g {
+        "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" => "EFI system",
+        "E3C9E316-0B5C-4DB8-817D-F92DF00215AE" => "Microsoft reserved",
+        "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7" => "Microsoft basic data",
+        "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC" => "Windows recovery",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4" => "Linux filesystem",
+        "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709" => "Linux root",
+        "933AC7E1-2EB4-4F13-B844-0E14E2AEF915" => "Linux home",
+        "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F" => "Linux swap",
+        "E6D6D379-F507-44C2-A23C-238F2A3DF928" => "Linux LVM",
+        "CA7D7CCB-63ED-4C53-861C-1742536059CC" => "Encrypted Linux",
+        "7C3457EF-0000-11AA-AA11-00306543ECAC" => "APFS",
+        "48465300-0000-11AA-AA11-00306543ECAC" => "Mac OS Extended",
+        "426F6F74-0000-11AA-AA11-00306543ECAC" => "Apple boot",
+        "21686148-6449-6E6F-744E-656564454649" => "BIOS boot",
+        _ => "",
+    }
+}
+
+fn mbr_kind(t: u8) -> &'static str {
+    match t {
+        0x07 => "Windows (NTFS or exFAT)",
+        0x0b | 0x0c | 0x0e | 0x06 => "FAT",
+        0x82 => "Linux swap",
+        0x83 => "Linux",
+        0x8e => "Linux LVM",
+        0xaf => "Mac OS Extended",
+        0xef => "EFI system",
+        0x05 | 0x0f => "Extended",
+        0x27 => "Windows recovery",
+        _ => "",
+    }
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string()
+}
+
+/// What file system starts at `off` of `f`, and its label: recognised by its signature, nothing is mounted.
+pub fn probe(f: &File, off: u64) -> (String, String) {
+    let mut b = vec![0u8; 68 * 1024];
+    let n = f.read_at(&mut b, off).unwrap_or(0);
+    b.truncate(n);
+    let at = |o: usize, s: &[u8]| b.get(o..o + s.len()) == Some(s);
+    let le16 = |o: usize| b.get(o..o + 2).map(|x| u16::from_le_bytes([x[0], x[1]])).unwrap_or(0);
+    let le32 = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).unwrap_or(0);
+    let label = |o: usize, len: usize| b.get(o..o + len).map(text).unwrap_or_default();
+    let fs = |name: &str, l: String| (name.to_string(), l);
+    if at(3, b"NTFS    ") {
+        return fs("NTFS", String::new());
+    }
+    if at(3, b"-FVE-FS-") {
+        return fs("BitLocker", String::new());
+    }
+    if at(3, b"EXFAT   ") {
+        return fs("exFAT", String::new());
+    }
+    if at(0, b"LUKS\xba\xbe") {
+        return fs("encrypted (LUKS)", String::new());
+    }
+    if at(0, b"XFSB") {
+        return fs("XFS", label(108, 12));
+    }
+    if at(32, b"NXSB") {
+        return fs("APFS", String::new());
+    }
+    if at(1024, b"H+") || at(1024, b"HX") {
+        return fs("Mac OS Extended", String::new());
+    }
+    if le16(1080) == 0xEF53 {
+        let (compat, incompat) = (le32(1116), le32(1120));
+        let kind = if incompat & 0x40 != 0 { "ext4" } else if compat & 0x4 != 0 { "ext3" } else { "ext2" };
+        return fs(kind, label(1144, 16));
+    }
+    if le32(1024) == 0xF2F5_2010 {
+        return fs("F2FS", String::new());
+    }
+    if at(65600, b"_BHRfS_M") {
+        return fs("Btrfs", label(65536 + 299, 64));
+    }
+    if at(4086, b"SWAPSPACE2") {
+        return fs("swap", String::new());
+    }
+    if at(512, b"LABELONE") {
+        return fs("LVM", String::new());
+    }
+    if b.len() > 512 && b[510] == 0x55 && b[511] == 0xAA {
+        let l = |o: usize| {
+            let s = label(o, 11);
+            if s == "NO NAME" { String::new() } else { s }
+        };
+        if at(82, b"FAT32") {
+            return fs("FAT32", l(71));
+        }
+        if at(54, b"FAT16") || at(54, b"FAT12") || at(54, b"FAT") {
+            return fs("FAT", l(43));
+        }
+    }
+    (String::new(), String::new())
+}
+
+/// The names in the root of a FAT32 volume and in its EFI folder, upper case: enough to tell whose boot files
+/// are on an EFI system partition, without mounting it.
+fn fat32_boot_names(f: &File, off: u64) -> Vec<String> {
+    let mut bs = [0u8; 512];
+    if f.read_at(&mut bs, off).unwrap_or(0) != 512 || &bs[82..87] != b"FAT32" {
+        return vec![];
+    }
+    let bps = u16::from_le_bytes([bs[11], bs[12]]) as u64;
+    let spc = bs[13] as u64;
+    let reserved = u16::from_le_bytes([bs[14], bs[15]]) as u64;
+    let fats = bs[16] as u64;
+    let fat_size = u32::from_le_bytes([bs[36], bs[37], bs[38], bs[39]]) as u64;
+    let root = u32::from_le_bytes([bs[44], bs[45], bs[46], bs[47]]) as u64;
+    if bps == 0 || spc == 0 || fat_size == 0 {
+        return vec![];
+    }
+    let data = off + (reserved + fats * fat_size) * bps;
+    let cluster = |c: u64| -> Vec<u8> {
+        let mut b = vec![0u8; (spc * bps) as usize];
+        let _ = f.read_at(&mut b, data + (c.saturating_sub(2)) * spc * bps);
+        b
+    };
+    // one cluster of a folder is plenty for this purpose
+    let entries = |c: u64| -> Vec<(String, u64, bool)> {
+        cluster(c).chunks_exact(32).take_while(|e| e[0] != 0).filter(|e| e[0] != 0xE5 && e[11] & 0x0F != 0x0F && e[11] & 0x08 == 0).map(|e| {
+            let name = text(&e[0..8]);
+            let ext = text(&e[8..11]);
+            let first = (u16::from_le_bytes([e[20], e[21]]) as u64) << 16 | u16::from_le_bytes([e[26], e[27]]) as u64;
+            (if ext.is_empty() { name } else { format!("{name}.{ext}") }, first, e[11] & 0x10 != 0)
+        }).collect()
+    };
+    let mut names = vec![];
+    for (name, first, dir) in entries(root) {
+        names.push(name.clone());
+        if name == "EFI" && dir {
+            names.extend(entries(first).into_iter().filter(|(n, ..)| !n.starts_with('.')).map(|(n, ..)| format!("EFI/{n}")));
+        }
+    }
+    names
+}
+
+fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
+    let Ok(f) = File::open(format!("/dev/{name}")) else { return (String::new(), vec![], vec![]) };
+    let mut head = vec![0u8; 34 * 512];
+    if f.read_at(&mut head, 0).unwrap_or(0) < 1024 {
+        return (String::new(), vec![], vec![]);
+    }
+    let mut parts = vec![];
+    let mut boot_names = vec![];
+    let table;
+    if &head[512..520] == b"EFI PART" {
+        table = "GPT".to_string();
+        let n = u32::from_le_bytes([head[592], head[593], head[594], head[595]]).min(128) as usize;
+        let esize = u32::from_le_bytes([head[596], head[597], head[598], head[599]]).max(128) as usize;
+        let lba = u64::from_le_bytes(head[584..592].try_into().unwrap());
+        let mut ents = vec![0u8; n * esize];
+        let _ = f.read_at(&mut ents, lba * 512);
+        for (i, e) in ents.chunks_exact(esize).enumerate() {
+            if e[..16].iter().all(|&b| b == 0) {
+                continue;
+            }
+            let first = u64::from_le_bytes(e[32..40].try_into().unwrap());
+            let last = u64::from_le_bytes(e[40..48].try_into().unwrap());
+            if last < first || first * 512 >= size {
+                continue;
+            }
+            let pname: String = char::decode_utf16(e[56..128].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0)).map(|c| c.unwrap_or('?')).collect();
+            let (fs, label) = probe(&f, first * 512);
+            let kind = gpt_kind(&guid(&e[..16])).to_string();
+            if fs == "FAT32" {
+                boot_names.extend(fat32_boot_names(&f, first * 512));
+            }
+            parts.push(Part { number: i as u32 + 1, start: first * 512, size: (last - first + 1) * 512, kind, name: pname, fs, label });
+        }
+    } else if head[510] == 0x55 && head[511] == 0xAA && head[446..510].chunks_exact(16).any(|e| e[4] != 0) && probe(&f, 0).0.is_empty() {
+        table = "MBR".to_string();
+        for (i, e) in head[446..510].chunks_exact(16).enumerate() {
+            let t = e[4];
+            let first = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as u64;
+            let count = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as u64;
+            if t == 0 || count == 0 {
+                continue;
+            }
+            let (fs, label) = probe(&f, first * 512);
+            if fs == "FAT32" {
+                boot_names.extend(fat32_boot_names(&f, first * 512));
+            }
+            parts.push(Part { number: i as u32 + 1, start: first * 512, size: count * 512, kind: mbr_kind(t).to_string(), name: String::new(), fs, label });
+        }
+    } else {
+        // no table: perhaps one file system on the whole drive
+        let (fs, label) = probe(&f, 0);
+        if fs.is_empty() {
+            return (String::new(), vec![], vec![]);
+        }
+        table = "none".to_string();
+        parts.push(Part { number: 0, start: 0, size, kind: String::new(), name: String::new(), fs, label });
+    }
+    (table, parts, boot_names)
+}
+
+/// The systems a person would say are "on" the drive, from its partitions and boot files.
+fn systems(parts: &[Part], boot: &[String]) -> Vec<String> {
+    let has = |n: &str| boot.iter().any(|b| b == n);
+    let mut v = vec![];
+    let windows = has("EFI/MICROSOFT") || parts.iter().any(|p| p.kind == "Microsoft reserved" || p.kind == "Windows recovery" || (p.fs == "NTFS" && p.size > 20 * GIB) || p.fs == "BitLocker");
+    if windows {
+        v.push("Windows".to_string());
+    }
+    if has("ANATHEMA") && parts.iter().any(|p| p.fs == "APFS") {
+        v.push("macOS (Anathema)".to_string());
+    } else if parts.iter().any(|p| p.fs == "APFS" || p.fs == "Mac OS Extended") {
+        v.push("macOS".to_string());
+    }
+    let distro = [("UBUNTU", "Ubuntu"), ("FEDORA", "Fedora"), ("DEBIAN", "Debian"), ("ARCH", "Arch Linux"), ("OPENSUSE", "openSUSE"), ("MANJARO", "Manjaro"), ("POP", "Pop!_OS"), ("LINUXMINT", "Linux Mint"), ("CENTOS", "CentOS"), ("REDHAT", "Red Hat"), ("NIXOS", "NixOS"), ("CACHYOS", "CachyOS"), ("ENDEAVOUROS", "EndeavourOS"), ("GENTOO", "Gentoo"), ("NEON", "KDE neon"), ("ZORIN", "Zorin OS"), ("ELEMENTARY", "elementary OS")].iter().find(|(d, _)| boot.iter().any(|b| b.strip_prefix("EFI/").is_some_and(|n| n.starts_with(d)))).map(|(_, n)| n.to_string());
+    let linux = parts.iter().any(|p| matches!(p.fs.as_str(), "ext4" | "ext3" | "Btrfs" | "XFS" | "F2FS" | "LVM" | "encrypted (LUKS)") && p.size > 4 * GIB);
+    match (distro, linux) {
+        (Some(d), _) => v.push(d),
+        (None, true) => v.push("Linux".to_string()),
+        _ => {}
+    }
+    v
+}
+
+pub fn in_use(name: &str) -> bool {
+    let mounts = rd("/proc/mounts");
+    let holders = |dev: &str| fs::read_dir(format!("/sys/class/block/{dev}/holders")).map(|d| d.count() > 0).unwrap_or(false);
+    let mut devs = vec![name.to_string()];
+    if let Ok(d) = fs::read_dir(format!("/sys/block/{name}")) {
+        devs.extend(d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(name)));
+    }
+    devs.iter().any(|d| holders(d) || mounts.lines().any(|l| l.split(' ').next() == Some(&format!("/dev/{d}"))))
+}
+
+/// Every drive, usable or not, each with the reason when it is not.
+pub fn list() -> Vec<Disk> {
+    let boot = rd("/run/anathema/boot-disk");
+    let mut names: Vec<String> = fs::read_dir("/sys/block").map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    names.retain(|n| !["loop", "ram", "zram", "dm-", "sr", "fd", "md", "nbd"].iter().any(|p| n.starts_with(p)) && !n.contains("boot") && !n.contains("rpmb"));
+    names.sort();
+    let mut out = vec![];
+    for name in names {
+        let base = format!("/sys/block/{name}");
+        let size = rd_u64(format!("{base}/size")) * 512;
+        if size == 0 {
+            continue; // a card reader with no card in it
+        }
+        let bus = bus_of(&name);
+        let vendor = rd(format!("{base}/device/vendor"));
+        let model = rd(format!("{base}/device/model"));
+        let model = match (vendor.as_str(), model.as_str()) {
+            (_, "") if bus == Bus::Virtual => "Virtual drive".to_string(),
+            (_, "") => format!("Drive {name}"),
+            ("" | "ATA" | "NVMe", m) => m.to_string(),
+            (v, m) if m.to_lowercase().starts_with(&v.to_lowercase()) => m.to_string(),
+            (v, m) => format!("{v} {m}"),
+        };
+        let serial = serial_of(&name);
+        let sector = rd_u64(format!("{base}/queue/logical_block_size")) as u32;
+        let (table, parts, boot_names) = partitions(&name, size);
+        let systems = if boot_names.iter().any(|b| b == "ANATHEMA") && parts.len() == 1 && bus == Bus::Usb { vec!["Anathema installer".to_string()] } else { systems(&parts, &boot_names) };
+        let refusal = if name == boot {
+            Some(Refusal::BootMedium)
+        } else if bus == Bus::Usb || rd(format!("{base}/removable")) == "1" {
+            Some(Refusal::External)
+        } else if rd(format!("{base}/ro")) == "1" {
+            Some(Refusal::ReadOnly)
+        } else if sector != 512 {
+            Some(Refusal::Sector(sector))
+        } else if size < DISK_MIN {
+            Some(Refusal::TooSmall { need: DISK_MIN })
+        } else if serial.is_empty() {
+            Some(Refusal::NoSerial)
+        } else if in_use(&name) {
+            Some(Refusal::InUse)
+        } else {
+            None
+        };
+        out.push(Disk { id: name.clone(), model, serial, size, bus, rotational: rd(format!("{base}/queue/rotational")) == "1", table: if table == "none" { String::new() } else { table }, parts, systems, refusal, generation: rd(format!("{base}/diskseq")) });
+    }
+    // what can be used first, then the rest; biggest first within each
+    out.sort_by(|a, b| (a.refusal.is_some(), std::cmp::Reverse(a.size)).cmp(&(b.refusal.is_some(), std::cmp::Reverse(b.size))));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn image(fill: impl FnOnce(&mut Vec<u8>)) -> (File, std::path::PathBuf) {
+        let mut b = vec![0u8; 70 * 1024];
+        fill(&mut b);
+        let p = std::env::temp_dir().join(format!("anathema-probe-{}-{}", std::process::id(), b.iter().map(|&x| x as u64).sum::<u64>()));
+        File::create(&p).unwrap().write_all(&b).unwrap();
+        (File::open(&p).unwrap(), p)
+    }
+
+    #[test]
+    fn file_systems_are_told_apart_by_their_signatures() {
+        let cases: Vec<(&str, Box<dyn FnOnce(&mut Vec<u8>)>)> = vec![
+            ("NTFS", Box::new(|b| b[3..11].copy_from_slice(b"NTFS    "))),
+            ("BitLocker", Box::new(|b| b[3..11].copy_from_slice(b"-FVE-FS-"))),
+            ("APFS", Box::new(|b| b[32..36].copy_from_slice(b"NXSB"))),
+            ("ext4", Box::new(|b| {
+                b[1080..1082].copy_from_slice(&0xEF53u16.to_le_bytes());
+                b[1120..1124].copy_from_slice(&0x40u32.to_le_bytes());
+                b[1144..1148].copy_from_slice(b"root");
+            })),
+            ("Btrfs", Box::new(|b| b[65600..65608].copy_from_slice(b"_BHRfS_M"))),
+            ("FAT32", Box::new(|b| {
+                b[510] = 0x55;
+                b[511] = 0xAA;
+                b[82..87].copy_from_slice(b"FAT32");
+                b[71..82].copy_from_slice(b"ANATHEMA   ");
+            })),
+            ("", Box::new(|_| {})),
+        ];
+        for (want, fill) in cases {
+            let (f, p) = image(fill);
+            let (fs, label) = probe(&f, 0);
+            let _ = std::fs::remove_file(p);
+            assert_eq!(fs, want);
+            if want == "ext4" {
+                assert_eq!(label, "root");
+            }
+            if want == "FAT32" {
+                assert_eq!(label, "ANATHEMA");
+            }
+        }
+    }
+
+    #[test]
+    fn systems_are_named_the_way_people_name_them() {
+        let p = |kind: &str, fs: &str, gib: u64| Part { number: 1, start: 0, size: gib * GIB, kind: kind.into(), name: String::new(), fs: fs.into(), label: String::new() };
+        assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("Microsoft reserved", "", 1), p("Microsoft basic data", "NTFS", 400)], &["EFI".into(), "EFI/MICROSOFT".into(), "EFI/BOOT".into()]), vec!["Windows"]);
+        assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("Linux filesystem", "ext4", 200)], &["EFI".into(), "EFI/UBUNTU".into()]), vec!["Ubuntu"]);
+        assert_eq!(systems(&[p("Linux filesystem", "Btrfs", 200)], &[]), vec!["Linux"]);
+        assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("APFS", "APFS", 200)], &["EFI".into(), "ANATHEMA".into()]), vec!["macOS (Anathema)"]);
+        assert_eq!(systems(&[p("Microsoft basic data", "NTFS", 100), p("Linux filesystem", "ext4", 100)], &["EFI/MICROSOFT".into(), "EFI/FEDORA".into()]), vec!["Windows", "Fedora"]);
+        assert!(systems(&[p("Linux", "ext4", 1)], &[]).is_empty(), "a small data partition is not a system");
+    }
+
+    #[test]
+    fn partition_device_names() {
+        assert_eq!(part_name("sda", 2), "sda2");
+        assert_eq!(part_name("nvme0n1", 2), "nvme0n1p2");
+        assert_eq!(part_name("mmcblk0", 1), "mmcblk0p1");
+        assert_eq!(part_name("vdb", 3), "vdb3");
+    }
+}

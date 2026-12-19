@@ -24,7 +24,7 @@ pub enum Cmd {
     LicenceFetch,
     Disks,
     /// The user confirmed erasing this disk, having agreed to the licence with this digest.
-    InstallStart { disk: Disk, licence_sha256: String },
+    InstallStart { disk: Disk, licence_sha256: String, macos: Option<u64> },
     InstallAccount(Account),
     /// after a failure: carry on from the stage that failed
     InstallRetry,
@@ -45,6 +45,7 @@ pub struct Shared {
     core: Running,
     target: Mutex<Option<Target>>,
     licence_sha: Mutex<String>,
+    macos_size: Mutex<Option<u64>>,
     busy_net: AtomicBool,
     busy_licence: AtomicBool,
     busy_hw: AtomicBool,
@@ -131,6 +132,7 @@ impl Backend {
             core: Running::default(),
             target: Mutex::new(None),
             licence_sha: Mutex::new(String::new()),
+            macos_size: Mutex::new(None),
             busy_net: AtomicBool::new(false),
             busy_licence: AtomicBool::new(false),
             busy_hw: AtomicBool::new(false),
@@ -204,8 +206,9 @@ fn run(sh: &Arc<Shared>, cmd: Cmd) {
                 s.disks_loaded = true;
             });
         }
-        Cmd::InstallStart { disk, licence_sha256 } => guarded(&sh.busy_install, || {
+        Cmd::InstallStart { disk, licence_sha256, macos } => guarded(&sh.busy_install, || {
             *sh.licence_sha.lock().unwrap() = licence_sha256;
+            *sh.macos_size.lock().unwrap() = macos;
             install(sh, Some(disk));
         }),
         Cmd::InstallRetry => guarded(&sh.busy_install, || install(sh, None)),
@@ -783,7 +786,8 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
         if !same {
             return Err(fail("prepare-check", format!("The disk {} is not the one that was chosen any more (it was removed, replaced or changed). Nothing was erased.", disk.model), "Choose the disk again."));
         }
-        let layout = layout_for(disk.size).ok_or_else(|| fail("prepare-check", "The disk is too small.".into(), ""))?;
+        let layout = layout_with(disk.size, *sh.macos_size.lock().unwrap()).ok_or_else(|| fail("prepare-check", "The drive is too small for the size that was chosen.".into(), ""))?;
+        sh.log("info", format!("layout: macOS {}, build area {}", human_size(layout.macos), human_size(layout.scratch)));
         let t = sh.platform.prepare_target(disk, layout, &note).map_err(|e| fail("prepare", format!("The disk could not be prepared: {e}."), "The disk may already have been erased."))?;
         *sh.target.lock().unwrap() = Some(t.clone());
         run.end("prepare");

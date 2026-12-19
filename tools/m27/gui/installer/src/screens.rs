@@ -693,6 +693,9 @@ impl App {
                         w::text(ui, Type::Small, MUTED, refusal_text(why));
                     } else {
                         disk_map(ui, d, selected);
+                        if let (true, Some(l)) = (selected, self.chosen_layout()) {
+                            w::text_nowrap(ui, Type::SysLabel, INK2, format!("After installing: macOS {}{SEP}free {}", human_size(l.macos), human_size(d.size - l.esp - l.macos)));
+                        }
                     }
                 });
                 if r.clicked() {
@@ -700,10 +703,79 @@ impl App {
                 }
             }
         });
-        match self.chosen_disk().and_then(|d| layout_for(d.size)) {
-            Some(l) => w::para(ui, Type::Small, MUTED, format!("macOS gets {} of this drive. The last {} is working space while installing and is left unused afterwards. The installer’s own USB drive is never offered.", human_size(l.macos), human_size(l.scratch))),
-            None => w::para(ui, Type::Small, MUTED, "The installer’s own USB drive is never offered. The list updates when you choose Look again."),
+        match (self.chosen_disk(), self.chosen_layout()) {
+            (Some(d), Some(l)) => {
+                // one line and a way to change it: not a question of its own
+                let free = d.size - l.esp - l.macos;
+                let all = Some(l.macos) == macos_room(d.size);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = S8;
+                    w::text(ui, Type::Small, INK2, if all { format!("macOS gets {}, as much as fits on this drive.", human_size(l.macos)) } else { format!("macOS gets {} of this drive, and {} stays free.", human_size(l.macos), human_size(free)) });
+                    if w::link(ui, "Change").clicked() {
+                        self.size_text = format!("{:.0}", l.macos as f64 / 1e9);
+                        self.dialog = Dialog::Size;
+                    }
+                });
+                w::para(ui, Type::Small, MUTED, "The installer’s own USB drive is never offered.")
+            }
+            _ => w::para(ui, Type::Small, MUTED, "The installer’s own USB drive is never offered. The list updates when you choose Look again."),
         };
+    }
+
+    /// How much of the drive macOS gets: recommended, as much as fits, or a size of one's own.
+    pub(crate) fn size_dialog(&mut self, ctx: &egui::Context, escape: bool) {
+        let Some(d) = self.chosen_disk() else {
+            self.dialog = Dialog::None;
+            return;
+        };
+        let (Some(room), Some(def)) = (macos_room(d.size), macos_default(d.size)) else { return };
+        let gb = |b: u64| (b as f64 / 1e9).floor() as u64;
+        let (min_gb, max_gb) = ((MACOS_MIN as f64 / 1e9).ceil() as u64, gb(room));
+        let custom = !matches!(self.macos_size, None | Some(u64::MAX));
+        let typed: Option<u64> = self.size_text.trim().parse::<u64>().ok().filter(|v| (min_gb..=max_gb).contains(v));
+        let mut close = escape;
+        w::modal(ctx, "size", "macOS size", 520.0, |ui| {
+            w::para(ui, Type::Body, INK2, format!("Choose how much of {} macOS gets. What is left stays free for another system or for later.", d.model));
+            let mut on = self.macos_size.is_none();
+            if w::tick(ui, &mut on, &format!("Recommended: {}", human_size(def))).clicked() {
+                self.macos_size = None;
+            }
+            let mut on = self.macos_size == Some(u64::MAX);
+            if w::tick(ui, &mut on, &format!("As much as fits: {}", human_size(room))).clicked() {
+                self.macos_size = Some(u64::MAX);
+            }
+            let mut on = custom;
+            if w::tick(ui, &mut on, "Another size").clicked() {
+                self.macos_size = Some(typed.map(|v| v * 1_000_000_000).unwrap_or(def));
+                self.focus_request = Some("Size in GB");
+            }
+            if custom {
+                let problem = format!("Between {min_gb} and {max_gb} GB.");
+                let r = Field::new("Size in GB").width(160.0).error(typed.is_none().then_some(problem.as_str())).show(ui, &mut self.size_text);
+                if self.take_focus("Size in GB") {
+                    r.request_focus();
+                }
+                if let Some(v) = typed {
+                    self.macos_size = Some(v * 1_000_000_000);
+                }
+            }
+            w::para(ui, Type::Small, MUTED, format!("macOS needs at least {min_gb} GB. The last {} of the drive is working space while installing, so macOS cannot have it; it is free again afterwards.", human_size(SCRATCH_SIZE)));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let r = w::button(ui, Btn::Primary, "Done", !custom || typed.is_some());
+                if self.take_focus("Done") {
+                    r.request_focus();
+                }
+                if r.clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close {
+            if custom && typed.is_none() {
+                self.macos_size = None;
+            }
+            self.dialog = Dialog::None;
+        }
     }
 
     // ---- account (6.4) ---------------------------------------------------------------------------------------
@@ -905,7 +977,8 @@ impl App {
             ui.spacing_mut().item_spacing.y = S8;
             w::numbered(ui, 1, "Restart, and take out the installer’s USB drive.", "Pull it out when the screen goes dark, so the PC starts from its own drive. If you started over the network, there is nothing to remove.");
             w::numbered(ui, 2, "Give the first start a few minutes.", "macOS sets itself up the first time. The screen may stay on the progress bar for a while.");
-            w::numbered(ui, 3, &format!("Log in as {user}."), "Use the password you chose here. Symbols may sit on other keys there: macOS starts with its own keyboard layout.");
+            let us = self.layout_id == "us";
+            w::numbered(ui, 3, &format!("Log in as {user}."), if us { "Use the password you chose here." } else { "Use the password you chose here. macOS starts with the US keyboard layout until you change it in System Settings, so some keys may type other characters than they did here." });
         });
         let rows: Vec<Row> = self.snap.hw.items.iter().map(describe).filter(|r| r.status == Support::Unsupported).collect();
         let mut miss: Vec<&str> = rows.iter().map(|r| r.short).collect();

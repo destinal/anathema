@@ -254,12 +254,33 @@ pub const MACOS_MAX: u64 = 512 * GIB;
 pub const SCRATCH_SIZE: u64 = 72 * GIB;
 pub const DISK_MIN: u64 = ESP_SIZE + MACOS_MIN + SCRATCH_SIZE + 2 * GIB;
 
-pub fn layout_for(disk_size: u64) -> Option<Layout> {
+/// The most macOS can get on a drive of this size: everything but the boot partition and the build area.
+pub fn macos_room(disk_size: u64) -> Option<u64> {
     if disk_size < DISK_MIN {
         return None;
     }
-    let room = (disk_size - ESP_SIZE - SCRATCH_SIZE - 4 * MIB) / GIB * GIB;
-    Some(Layout { esp: ESP_SIZE, macos: room.min(MACOS_MAX), scratch: SCRATCH_SIZE })
+    Some(((disk_size - ESP_SIZE - SCRATCH_SIZE - 4 * MIB) / GIB * GIB).min(MACOS_MAX))
+}
+
+/// What macOS gets when the user does not say: about half of what fits, never under 64 GiB (when that fits) and
+/// never over 256 GiB, so a second system has room on a large drive and macOS has room on a small one.
+pub fn macos_default(disk_size: u64) -> Option<u64> {
+    let room = macos_room(disk_size)?;
+    Some((room / 2 / GIB * GIB).clamp((64 * GIB).min(room), (256 * GIB).min(room)))
+}
+
+/// The layout with macOS at `macos` bytes (the default when None). The build area is whatever is left behind it.
+pub fn layout_with(disk_size: u64, macos: Option<u64>) -> Option<Layout> {
+    let room = macos_room(disk_size)?;
+    let macos = macos.or_else(|| macos_default(disk_size))? / GIB * GIB;
+    if macos < MACOS_MIN || macos > room {
+        return None;
+    }
+    Some(Layout { esp: ESP_SIZE, macos, scratch: disk_size - ESP_SIZE - macos - 4 * MIB })
+}
+
+pub fn layout_for(disk_size: u64) -> Option<Layout> {
+    layout_with(disk_size, None)
 }
 
 // ---- the translator --------------------------------------------------------------------------------------

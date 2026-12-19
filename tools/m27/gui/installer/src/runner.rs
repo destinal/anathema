@@ -38,13 +38,12 @@ impl Wake {
         }
         *f = false;
     }
-    #[allow(dead_code)]
     pub fn set_fd(&self, fd: i32) {
         self.fd.store(fd, Ordering::Relaxed);
     }
-    #[allow(dead_code)]
-    pub fn clear(&self) {
-        *self.flag.lock().unwrap() = false;
+    /// Was it woken since the last look? Clears it.
+    pub fn take(&self) -> bool {
+        std::mem::take(&mut *self.flag.lock().unwrap())
     }
 }
 

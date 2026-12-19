@@ -46,6 +46,8 @@ pub enum Dialog {
     Disagree,
     /// the drive about to be erased
     Erase(Box<Disk>),
+    /// how much of the drive macOS gets
+    Size,
     Stop,
     Power,
 }
@@ -70,6 +72,7 @@ pub enum Act {
     Keyboard,
     Limits,
     ChooseAgain,
+    Size,
 }
 
 pub struct FootBtn {
@@ -165,6 +168,9 @@ pub struct App {
     pub agreed_sha256: Option<String>,
     // drive
     pub(crate) disk_choice: Option<String>,
+    /// what macOS gets: None is the recommended size, Some(u64::MAX) as much as fits, otherwise bytes
+    pub macos_size: Option<u64>,
+    pub(crate) size_text: String,
     // account
     pub(crate) full_name: String,
     pub(crate) user: String,
@@ -213,6 +219,8 @@ impl App {
             open_details: Default::default(),
             agreed_sha256: None,
             disk_choice: None,
+            macos_size: None,
+            size_text: String::new(),
             full_name: String::new(),
             user: String::new(),
             user_edited: false,
@@ -313,11 +321,23 @@ impl App {
                 self.open(Dialog::Keyboard, now);
             }
             Act::Limits => self.open(Dialog::Limits, now),
+            Act::Size => self.open(Dialog::Size, now),
             Act::ChooseAgain => {
                 self.backend.send(Cmd::InstallStop);
                 self.go(Screen::Disk);
             }
         }
+    }
+
+    /// The layout the chosen drive gets with the size the user picked.
+    pub fn chosen_layout(&self) -> Option<crate::model::Layout> {
+        let d = self.chosen_disk()?;
+        let want = match self.macos_size {
+            Some(u64::MAX) => macos_room(d.size),
+            other => other,
+        };
+        // a size picked for another drive may not fit this one: then the recommended size
+        layout_with(d.size, want).or_else(|| layout_with(d.size, None))
     }
 
     pub fn chosen_disk(&self) -> Option<Disk> {
@@ -663,13 +683,15 @@ impl App {
                 if go {
                     let sha = self.agreed_sha256.clone().unwrap_or_default();
                     self.backend.log("info", format!("erasing {} ({}) was confirmed on the screen", disk.model, human_size(disk.size)));
-                    self.backend.send(Cmd::InstallStart { disk: *disk, licence_sha256: sha });
+                    let macos = self.chosen_layout().map(|l| l.macos);
+                    self.backend.send(Cmd::InstallStart { disk: *disk, licence_sha256: sha, macos });
                     self.dialog = Dialog::None;
                     self.go(Screen::Account);
                 } else if close {
                     self.dialog = Dialog::None;
                 }
             }
+            Dialog::Size => self.size_dialog(ctx, escape),
             Dialog::Stop => {
                 let mut close = escape;
                 if !armed {
@@ -742,6 +764,7 @@ impl App {
                 Dialog::Stop => "Keep installing",
                 Dialog::Keyboard => "Search",
                 Dialog::Limits => "Close",
+                Dialog::Size => "Done",
                 _ => "Cancel",
             });
         }
