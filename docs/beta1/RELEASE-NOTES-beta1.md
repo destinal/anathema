@@ -1,7 +1,6 @@
 # Anathema beta 1: release notes (DRAFT)
 
 > Draft for aiyan's review, 2026-12-19. Places marked **[TO FILL]** wait for a result or a decision.
-> The step-by-step guide is the [beta1 install guide](https://github.com/summythq/anathema/pull/330); these notes do not repeat it.
 
 > [!WARNING]
 > **This is a beta for testers.** It may not start on your PC, and macOS will be slow and incomplete if it does.
@@ -23,10 +22,10 @@ There are two installers. They put the same macOS on the drive.
 | | Graphical installer | Text installer |
 |---|---|---|
 | For whom | Most people. Mouse and keyboard, a few screens. | The fallback when the graphical one doesn't start, and for installing beside another system. |
-| File | **[TO FILL: file name]** (about 140 MB) | **[TO FILL: file name]** (1.5 GB; about 0.5 GB to download) |
+| File | `anathema-beta1-gui` (about 140 MB) | `anathema-beta1-text` (1.5 GB; about 0.5 GB to download) |
 | USB stick | Any size | 2 GB or more |
 | Drive for macOS | An internal drive sold as **120 GB** or larger. It is erased. | An **empty** internal drive of **103 GiB** or more (a drive sold as 120 GB is enough). It is erased. |
-| Keeping Windows or Linux on the same drive | No | Yes, with menu item 8: at least 102 GiB of free, unused space on the drive |
+| Keeping Windows or Linux on the same drive | No | Yes, with menu item 8: about 102 GiB of free, unused space on the drive **[TO FILL: the exact number, with the new text image]** |
 | Internet during the install | Ethernet cable, Wi-Fi, or a phone on a USB cable | Ethernet cable, or Wi-Fi through menu item 2 |
 | Your account | You choose the name and the password | The account is called `anathema`; you choose the password |
 
@@ -73,16 +72,18 @@ Short version: the desktop comes up, the wired network may work, and a lot is mi
 
 **[TO FILL: release page link]**
 
-| File | SHA-256 |
-|---|---|
-| Graphical installer, USB image (`.img`) | `fda9f357f4211827c6638d5435199edab7945b0cbdb1acdd4a17ec857f4cf51a` |
-| Graphical installer, USB image, compressed (`.img.zst`) | `248d0e98a96ff7830bd0f1e842fdbafdb5da340ed571445e004952b26a1a9fab` |
-| Graphical installer, licences and sources (`.tar`) | `c6a9356f895853cd75a5cb30d32aaff90ff37f25e1e92e442ebaf2a8133c95d9` |
-| Text installer, USB image (`.img`) | `71d3bd435e16b9585771f70d86ccb66708b59568032337fd05c8b3b49d729b84` |
-| Text installer, USB image, compressed (`.img.zst`) | `9f6bf96b3ed9aee10a58c129df5a31cdda1ebafb223eb29253ee33d69fdf39df` |
-| Text installer, licences and sources (`anathema-online-legal.tar.gz`) | `227087bf052c003a47fa23435141a1f712f54cb5fa894c2532b616d578081410` |
+Each installer comes in two forms with the same content. Take one:
 
-**[TO FILL: which form is published, compressed or not. A compressed file has to be unpacked before it is written to the stick, and its checksum is the `.img.zst` one.]**
+| File | For | SHA-256 |
+|---|---|---|
+| `anathema-beta1-gui.img.zst` | Linux and macOS | `248d0e98a96ff7830bd0f1e842fdbafdb5da340ed571445e004952b26a1a9fab` |
+| `anathema-beta1-gui.zip` | Windows | **[TO FILL: made after the power-cut test]** |
+| `anathema-beta1-text.img.zst` | Linux and macOS | **[TO FILL: new text image]** |
+| `anathema-beta1-text.zip` | Windows | **[TO FILL: new text image]** |
+| Graphical installer, licences and sources **[TO FILL: file name]** | everyone who passes the image on | `c6a9356f895853cd75a5cb30d32aaff90ff37f25e1e92e442ebaf2a8133c95d9` |
+| Text installer, licences and sources **[TO FILL: file name]** | everyone who passes the image on | **[TO FILL: new text image]** |
+
+All of these numbers are also in the file `SHA256SUMS` on the release page.
 
 Check a file before you use it:
 
@@ -92,6 +93,8 @@ Check a file before you use it:
 
 The long number must match the one above exactly. If it doesn't, download again and don't use the file.
 
+Unpacked, the graphical installer's image is `anathema-beta1-gui.img` with SHA-256 `fda9f357f4211827c6638d5435199edab7945b0cbdb1acdd4a17ec857f4cf51a`.
+
 ## Write the USB stick
 
 > [!WARNING]
@@ -99,11 +102,39 @@ The long number must match the one above exactly. If it doesn't, download again 
 
 The image is written to the stick as a whole ("disk image" or "DD" mode). Copying the file onto the stick does not work.
 
-- **Linux:** `sudo dd if=FILE of=/dev/sdX bs=4M conv=fsync status=progress`, with `sdX` being the stick (`lsblk` lists the drives).
-- **macOS:** `sudo dd if=FILE of=/dev/rdiskN bs=4m`, with `diskN` being the stick (`diskutil list` lists the drives; unmount it first with `diskutil unmountDisk /dev/diskN`).
-- **Windows:** **[TO FILL: a tool we have tried ourselves.]**
+- **Linux:** unpack with `zstd -d anathema-beta1-gui.img.zst`, then `sudo dd if=anathema-beta1-gui.img of=/dev/sdX bs=4M conv=fsync status=progress`, with `sdX` being the stick (`lsblk` lists the drives).
+- **macOS:** unpack with `zstd -d anathema-beta1-gui.img.zst` (`brew install zstd` if the command is missing), unmount the stick with `diskutil unmountDisk /dev/diskN`, then `sudo dd if=anathema-beta1-gui.img of=/dev/rdiskN bs=4m`, with `diskN` being the stick (`diskutil list` lists the drives).
+- **Windows:** unpack the `.zip`, then write the `.img` file inside it with an image writer such as Rufus (choose "DD image mode" if it asks) or balenaEtcher. **[TO FILL: we have not tried a Windows tool ourselves yet.]**
+
+For the text installer the commands are the same with `text` in place of `gui`.
 
 Then plug the stick into the PC, switch it on, press the boot-menu key (F12 on most PCs; F8, F9, F11 or Esc on others) and choose the stick's UEFI entry.
+
+## Install with the graphical installer
+
+1. **Welcome.** Choose your keyboard layout if it isn't English (US), then **Begin**.
+2. **Check this PC.** It lists what it found and what will and won't work in macOS. Nothing has been changed yet. **Next.**
+3. **License.** Apple's licence for macOS. Read it. **Agree** only if you accept it.
+4. **Network.** You only see this if the PC isn't online yet. Plug in a cable, or choose a Wi-Fi network and type its password.
+5. **Choose a drive.** Click the drive macOS should go on. The installer shows what is on it now. Then **Install…**
+6. **The erase question.** It names the drive and what will be lost. The button **Erase and install** can be pressed after a short pause. This is the point of no return for that drive.
+7. **Account.** Your name, a user name and a password for macOS. You type the password at every start.
+8. **Installing.** It downloads, unpacks and prepares macOS on its own. Keep the PC awake and plugged in. **Stop installing** asks before it does anything.
+9. **Done.** Press **Restart** and pull out the stick. macOS starts from the drive and stops at the login window.
+
+If macOS doesn't start: switch the PC on again, press the boot-menu key and choose the drive.
+
+## Install with the text installer
+
+Everything is done with the keyboard. You type a number and press Enter.
+
+1. The menu appears by itself. **1** checks the hardware. **2** sets up the network (needed for Wi-Fi; a cable works by itself). **3** tests the connection to Apple. None of these change a drive.
+2. **4** installs onto an empty internal drive and erases it. **8** installs beside Windows or Linux, into free space on a drive, and keeps the rest. **6** installs onto an empty USB drive; it is experimental and needs a second USB drive besides the installer's stick.
+3. Choose the drive and how much room macOS gets (40 GiB at least; press Enter for the standard size).
+4. Read Apple's licence and type `AGREE` if you accept it.
+5. Set the password for the account, which is called `anathema`.
+6. Type the confirmation phrase exactly as shown. It contains the drive's name and the end of its serial number. Anything else cancels.
+7. Wait. When it says it is done, choose **0** to power off, pull out the stick, and start the PC from the new drive.
 
 ## If the installer doesn't start
 
@@ -137,7 +168,7 @@ Where:
 
 **The installation log.** The graphical installer keeps a log on the drive it installs to, in a folder called `anathema-install-log` on the drive's first, small partition (`installer.log` and `kernel.log`). It stays there if the installation fails or the PC switches off. If you know how to read a drive from another system, attach both files. They do not contain your password or your Wi-Fi password. Starting a new installation on that drive erases them, so copy them first.
 
-**[TO FILL: how to get the log out of the text installer.]**
+**The text installer** copies its log to a folder called `logs` on the stick when it finishes, when it fails, and when you choose **0**. Plug the stick into any computer and attach the file. **[TO FILL: confirm with the new text image]**
 
 Before you post, look over photos and files for anything private.
 

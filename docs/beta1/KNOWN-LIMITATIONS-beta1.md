@@ -1,7 +1,7 @@
 # Anathema beta 1: known limitations (DRAFT)
 
 > Draft for aiyan's review, 2026-12-19. Places marked **[TO FILL]** wait for a result or a decision.
-> For how to install, see the [beta1 install guide](https://github.com/summythq/anathema/pull/330). For what's new and how to report, see the [release notes](RELEASE-NOTES-beta1.md).
+> For how to install and how to report a problem, see the [release notes](RELEASE-NOTES-beta1.md).
 
 > [!WARNING]
 > Beta 1 is for testing, not for daily use. **The drive you install to is erased.** Back up first, and use a password you don't use anywhere else.
@@ -24,9 +24,9 @@ Everything on this page is something we know about. You don't need to report it,
 |---|---|---|
 | Smallest drive | Sold as 120 GB (the installer needs 114 GB) | 103 GiB (a drive sold as 120 GB is enough) |
 | What kind | Internal SATA or NVMe. USB drives are refused. | Internal SATA or NVMe (menu item 4) |
-| Must it be empty? | No. It shows what is on the drive and what will be lost, then erases it when you confirm. | **Yes.** Menu item 4 only lists drives with nothing on them at all. A drive with old partitions is not listed until you wipe it with another tool. |
-| Keep Windows or Linux on the same drive | Not possible. The whole drive is erased. | Menu item 8 installs into free space (102 GiB or more) and leaves the rest alone. **[TO FILL: tested on aiyan's PC?]** |
-| Install onto a USB drive | No | Menu items 6 and 7 exist and are experimental. **[TO FILL: in or out for beta 1?]** |
+| Must it be empty? | No. It shows what is on the drive and what will be lost, then erases it when you confirm. | **Yes.** Menu item 4 only lists drives with nothing on them at all. A drive with old partitions is not listed until you wipe it with another tool. To keep what is on the drive, use menu item 8. |
+| Keep Windows or Linux on the same drive | Not possible. The whole drive is erased. | Menu item 8 installs into free space (about 102 GiB or more **[TO FILL: exact number]**) and leaves the rest alone. **[TO FILL: result on aiyan's PC]** |
+| Install onto a USB drive | No | Menu item 6, experimental. It needs an empty USB drive besides the installer's stick. macOS starting from a USB drive has not been verified. |
 
 - Drives with 4K sectors ("4Kn") are refused by both installers.
 - Both installers use part of the drive as working space while they run (60 to 64 GiB). At the end that space is left empty and unused, after the macOS partition. macOS does not grow into it by itself.
@@ -35,7 +35,7 @@ Everything on this page is something we know about. You don't need to report it,
 
 - **Graphical installer, "Stop installing":** it asks first. If you stop, the drive is left unusable: it has already been erased and has no system on it. Nothing else in the PC is touched. To install later you start again from the beginning, download included.
 - **Graphical installer, power cut or crash:** **[TO FILL: result of the power-cut test: what the PC does without the stick, and what the installer offers next time.]** There is no "carry on where it stopped"; an interrupted installation starts again from the beginning, including the download.
-- **Text installer, power cut or crash:** the drive is left partly prepared, and the installer will not list it again because it is no longer empty. Wipe the drive with another tool, then start over.
+- **Text installer, power cut or crash:** the drive is left partly prepared. **[TO FILL: how the new text image erases its own unfinished installation.]**
 - Neither installer can undo an installation or bring back what was on the drive.
 
 ## Network
@@ -52,13 +52,22 @@ Everything on this page is something we know about. You don't need to report it,
 **In macOS**
 
 - **No Wi-Fi. No Bluetooth.** Even if Wi-Fi worked in the installer, it will not work in macOS. Plan on an Ethernet cable.
-- **Ethernet:** there are drivers for common Intel and Realtek chips. "Check this PC" in the installer says whether yours is one of them. **[TO FILL: the exact list, from aiyan]**
+- **Ethernet:** "Check this PC" in the installer says which of these your PC has.
+
+  | Wired network chip | In beta 1 |
+  |---|---|
+  | Intel gigabit (82574, I210, I211, I217, I218, I219 and relatives) | Driver included. Not tried on most boards. |
+  | Intel 2.5 gigabit (I225, I226) | Driver included. Not tried on most boards. |
+  | Realtek RTL8111 / RTL8168 family | Driver included. Not tried on most boards. |
+  | Realtek RTL8125 (2.5 gigabit) | Driver included (Apple's own). Not tried on a real PC. |
+  | Any other wired chip | Not yet. |
+  | USB Ethernet adapters | Some may work through Apple's own drivers. Not tried. |
 - Apple Account services do not work.
 
 ## Picture and speed
 
 - **No graphics acceleration.** Everything is drawn by the processor. Animations stutter, video and games are not realistic.
-- **macOS uses one processor core,** whatever the PC has.
+- **macOS uses one processor core,** whatever the PC has. This is deliberate for beta 1; more cores come after they have been verified on Intel and AMD.
 - **Starting takes minutes.** In our virtual machine the login window appeared after about 45 to 80 seconds, and the desktop 1 to 2 and a half minutes after typing the password.
 - **White text on a black screen while starting** is normal in this beta. It is not an error.
 
