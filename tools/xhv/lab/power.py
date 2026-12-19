@@ -377,7 +377,12 @@ def main():
         async def go(c):
             end = time.time() + a.watch
             while True:
-                print(f"{now()} {fmt(await measure(c, cfg))}", flush=True)
+                try:
+                    print(f"{now()} {fmt(await measure(c, cfg))}", flush=True)
+                except Exception as e:  # one lost Matter read must not end a long watch
+                    if not a.watch:
+                        raise
+                    print(f"{now()} read failed: {type(e).__name__}: {str(e)[:120]}", flush=True)
                 if time.time() >= end:
                     return
                 await asyncio.sleep(a.every)
