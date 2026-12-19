@@ -8,9 +8,12 @@
 //! real compressed size; the writer copies them into the volume in inode order (the volume does not depend on the
 //! order the threads finished in).
 //!
-//! Left uncompressed: the dyld shared caches (mapped by the kernel's shared region code, 1 GB each), the folders
-//! the boot path reads raw (Kernels, KernelCollections, usr/standalone), files larger than MAX_SIZE, and every file
-//! that compression would not make at least one 4 KiB block smaller.
+//! Only the kinds of files [`compressible`] allows are compressed: text the system reads and never maps (property
+//! lists, strings, JSON, XML, HTML, scripts, man pages, ...) and arm64-only Mach-O files. Everything else is left
+//! plain, above all the x86_64 programs and libraries ([`runs_here`]) and the data files frameworks map. Also left
+//! plain: the dyld shared caches (mapped by the kernel's shared region code, 1 GB each), the folders the boot path
+//! reads raw (Kernels, KernelCollections, usr/standalone), files larger than MAX_SIZE, and every file that compression
+//! would not make at least one 4 KiB block smaller.
 
 use crate::apfs_tree_write::{Compressed, Data, Ino, Kind, Tree};
 use anyhow::{bail, Context, Result};
@@ -32,6 +35,75 @@ pub struct Stats {
     /// 4 KiB blocks the compressed files took before and after
     pub blocks_before: u64,
     pub blocks_after: u64,
+    /// files left plain because [`compressible`] does not allow them, and their 4 KiB blocks
+    pub plain: u64,
+    pub plain_blocks: u64,
+}
+
+/// Whether `head` (a file's first bytes) starts an x86_64 Mach-O, thin or fat: a program, library or plug-in this PC
+/// can run, which the kernel or dyld maps into memory. Such files are never compressed.
+///
+/// Why only an allowlist is compressed ([`compressible`]): on the 27.3 x86_64 kernel, a page of a decmpfs-compressed file that came in through a page fault becomes
+/// dirty for good when the same range is later read with read(), as tar, cp, codesign, ReportCrash and spindump do
+/// with the programs that are running. Its contents are right, but nothing can clean it: APFS's pageout of a
+/// compressed file always fails with EINVAL, because the data fork is empty and every offset is past its end
+/// (`apfs_vnop_pageout: ... cluster_pageout ... returned 22 ... filesize 0`). The kernel retries those pages
+/// whenever it needs memory, about 150 times a second, and the desktop freezes (hub #1256). msync and
+/// MS_INVALIDATE do not drop them either. A plain file's dirty page is written back like any other. Programs and
+/// libraries are mapped by definition; frameworks map data files of many kinds (asset catalogs, fonts, ICU data,
+/// model weights, `.gaze` lists: hub #1323), too many to list, so the writer names what is safe instead.
+pub fn runs_here(head: &[u8]) -> bool {
+    const X86_64: u32 = 0x0100_0007;
+    let be = |o: usize| head.get(o..o + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+    let le = |o: usize| head.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    match be(0) {
+        // MH_MAGIC_64 / MH_MAGIC as stored on a little-endian machine
+        Some(0xcffa_edfe) | Some(0xcefa_edfe) => le(4) == Some(X86_64),
+        // FAT_MAGIC (20-byte entries) / FAT_MAGIC_64 (32-byte entries), big-endian
+        Some(m @ (0xcafe_babe | 0xcafe_babf)) => {
+            let step = if m == 0xcafe_babe { 20 } else { 32 };
+            let n = be(4).unwrap_or(0) as usize;
+            // Java class files share FAT_MAGIC; their version field makes n large
+            n <= 32 && (0..n).any(|i| be(8 + i * step) == Some(X86_64))
+        }
+        _ => false,
+    }
+}
+
+fn is_macho(head: &[u8]) -> bool {
+    let be = |o: usize| head.get(o..o + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+    match be(0) {
+        Some(0xcffa_edfe) | Some(0xcefa_edfe) => true,
+        // a Java class file shares FAT_MAGIC; its version field makes the slice count large
+        Some(0xcafe_babe) | Some(0xcafe_babf) => be(4).is_some_and(|n| n <= 32),
+        _ => false,
+    }
+}
+
+/// Whether a file may be compressed (see [`runs_here`] for why this is an allowlist). Allowed: text formats that
+/// programs parse after reading them and do not map (property lists, strings tables, JSON, XML, HTML, CSS,
+/// JavaScript, RTF, source and headers, scripts by extension or by a `#!` line, and everything under `share/man`),
+/// and Mach-O files without an x86_64 slice, which never run on this system. Picked from the 27.3 tree: these kinds
+/// save about 1 GB of container; compressing the kinds left out would save about 2.7 GB more, but any of them may be
+/// mapped. Left out on purpose: `.loctable` and `.mdplist` (seen mapped), `.nib`, images, Metal libraries, models.
+/// `head` is the file's first bytes.
+pub fn compressible(path: &str, head: &[u8]) -> bool {
+    if is_macho(head) {
+        return !runs_here(head);
+    }
+    const EXT: [&str; 44] = [
+        "plist", "strings", "stringsdict", "json", "xml", "html", "htm", "xhtml", "css", "js", "txt", "rtf", "md", "svg", "csv",
+        "tsv", "yaml", "yml", "ini", "conf", "cfg", "sh", "py", "pl", "pm", "pod", "rb", "tcl", "vim", "lua", "h", "hpp", "c",
+        "m", "mm", "swift", "utf8", "sdef", "dtd", "xsl", "xslt", "xsd", "entitlements", "applescript",
+    ];
+    let name = path.rsplit('/').next().unwrap_or(path);
+    // libc maps the locale tables (usr/share/locale/*/LC_COLLATE and friends): no extension, 81 KB, seen in the v6.4
+    // gate (hub #1339). Plain whatever their name looks like.
+    if name.starts_with("LC_") {
+        return false;
+    }
+    let by_ext = name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && EXT.iter().any(|e| ext.eq_ignore_ascii_case(e)));
+    by_ext || head.starts_with(b"#!") || path.starts_with("usr/share/man/") || path.contains("/share/man/")
 }
 
 /// Paths a volume reads before or outside decmpfs, or maps whole: never compressed.
@@ -102,11 +174,15 @@ fn resource_fork(chunks: &[Vec<u8>]) -> Vec<u8> {
 
 enum Out {
     Keep,
+    Plain,
     Fork(Vec<u8>, u64, u64),
 }
 
 /// What compression makes of one file's bytes: a resource fork (written to `spill`), or nothing.
-fn one(data: &[u8], spill: &Mutex<std::fs::File>) -> Result<Out> {
+fn one(path: &str, data: &[u8], spill: &Mutex<std::fs::File>) -> Result<Out> {
+    if !compressible(path, data) {
+        return Ok(Out::Plain);
+    }
     let size = data.len() as u64;
     let before = size.div_ceil(BS);
     let chunks: Vec<Vec<u8>> = data.chunks(CHUNK).map(chunk).collect::<Result<_>>()?;
@@ -164,7 +240,7 @@ pub fn compress(t: &mut Tree, spill: &Path, threads: usize) -> Result<Stats> {
             s.spawn(|| loop {
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 let Some(&i) = todo.get(k) else { break };
-                let r = read_all(&tree.inodes[i]).and_then(|d| one(&d, &spill_file)).with_context(|| format!("compressing {}", paths[i].as_deref().unwrap_or("?")));
+                let r = read_all(&tree.inodes[i]).and_then(|d| one(paths[i].as_deref().unwrap_or(""), &d, &spill_file)).with_context(|| format!("compressing {}", paths[i].as_deref().unwrap_or("?")));
                 match r {
                     Ok(o) => results.lock().unwrap().push((i, o)),
                     Err(e) => {
@@ -186,6 +262,11 @@ pub fn compress(t: &mut Tree, spill: &Path, threads: usize) -> Result<Stats> {
         let (x, rsrc, after) = match o {
             Out::Keep => {
                 st.kept += 1;
+                continue;
+            }
+            Out::Plain => {
+                st.plain += 1;
+                st.plain_blocks += before;
                 continue;
             }
             Out::Fork(h, off, len) => {
@@ -238,14 +319,21 @@ mod tests {
         let mut mixed = text(200_000);
         mixed.extend(noise(70_000));
         mixed.extend(text(9));
+        // Mach-O headers in front of compressible bytes: thin x86_64, fat with an x86_64 slice, thin arm64
+        let macho = |head: &[u8]| -> Vec<u8> { head.iter().copied().chain(text(200_000)).collect() };
+        let fat: Vec<u8> = [&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2][..], &[1, 0, 0, 7], &[0; 16], &[1, 0, 0, 12], &[0; 16]].concat();
         let files: Vec<(&str, Vec<u8>)> = vec![
             ("small.txt", text(100)),
             ("page.txt", text(4096)),
             ("big.txt", text(1_000_000)),
-            ("mixed.bin", mixed),
-            ("noise.bin", noise(50_000)),
+            ("mixed.txt", mixed),
+            ("noise.raw", noise(50_000)),
             ("one", b"x".to_vec()),
             ("dyld_shared_cache_x86_64", text(300_000)),
+            ("prog_x86", macho(&[0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1, 3, 0, 0, 0, 2, 0, 0, 0])),
+            ("prog_fat", macho(&fat)),
+            ("prog_arm64", macho(&[0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1, 2, 0, 0, 0x80, 2, 0, 0, 0])),
+            ("Assets.car", text(200_000)),
         ];
         let mut t = Tree::default();
         let mut root = Ino::new(Kind::Dir);
@@ -279,7 +367,7 @@ mod tests {
         let big = t.ents.iter().find(|e| e.name == "big.txt").unwrap().ino;
         t.ents.push(Ent { parent: 0, name: "big-link".into(), ino: big });
         let st = compress(&mut t, &d.join("spill"), 3).unwrap();
-        assert_eq!((st.forks, st.kept), (2, 4), "{st:?}");
+        assert_eq!((st.forks, st.kept, st.plain), (3, 2, 5), "{st:?}");
         assert!(st.blocks_after < st.blocks_before);
         let img = d.join("v.img");
         let o = Opts { size: None, vol_uuid: [1; 16], nx_uuid: [2; 16], volname: "T".into(), case_sensitive: false, role: 0, gpt: false, time: Some(1), preboot: None };
@@ -292,7 +380,7 @@ mod tests {
             assert_eq!(&v.read_file(&i).unwrap(), data, "{name}");
             assert_eq!(i.logical_size(), data.len() as u64, "{name}");
             let compressed = i.bsd_flags & 0x20 != 0;
-            let want = matches!(*name, "big.txt" | "mixed.bin");
+            let want = matches!(*name, "big.txt" | "mixed.txt" | "prog_arm64");
             assert_eq!(compressed, want, "{name}");
         }
         let big_i = v.lookup("/big.txt", false).unwrap();
@@ -315,9 +403,9 @@ mod tests {
             let (ok, out) = run(&img);
             assert!(ok, "apfsck on the compressed image (is it built with tools/apfsck/type8.patch?): {out}");
             for (what, report, damage) in [
-                // noise.bin is plain and comes after both compressed files; apfsck checks its stream after every inode
+                // noise.raw is plain and comes after both compressed files; apfsck checks its stream after every inode
                 ("the size of a later plain file's extents", "Data stream", damage_alloced_size as fn(&mut [u8])),
-                // mixed.bin's fork is the second compressed one: its offset table is file data, with no checksum
+                // mixed.txt's fork is the second compressed one: its offset table is file data, with no checksum
                 ("the second compressed file's chunk offsets", "compressed file", damage_second_fork),
             ] {
                 let mut bytes = std::fs::read(&img).unwrap();
@@ -344,22 +432,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// noise.bin's inode says its 50000 bytes occupy one block more than they do (the metadata block is resealed, so
+    #[test]
+    fn x86_64_programs_are_recognised() {
+        let thin = |cpu: u32| -> Vec<u8> { [&[0xcf, 0xfa, 0xed, 0xfe][..], &cpu.to_le_bytes(), &[0; 8]].concat() };
+        assert!(runs_here(&thin(0x0100_0007)));
+        assert!(!runs_here(&thin(0x0100_000c)), "arm64");
+        // 32-bit i386 is not x86_64
+        assert!(!runs_here(&[&[0xce, 0xfa, 0xed, 0xfe][..], &7u32.to_le_bytes()].concat()));
+        let fat = |magic: u32, step: usize, cpus: &[u32]| -> Vec<u8> {
+            let mut v = magic.to_be_bytes().to_vec();
+            v.extend((cpus.len() as u32).to_be_bytes());
+            for c in cpus {
+                v.extend(c.to_be_bytes());
+                v.extend(vec![0; step - 4]);
+            }
+            v
+        };
+        assert!(runs_here(&fat(0xcafe_babe, 20, &[0x0100_000c, 0x0100_0007])));
+        assert!(runs_here(&fat(0xcafe_babf, 32, &[0x0100_000c, 0x0100_0007])));
+        assert!(!runs_here(&fat(0xcafe_babe, 20, &[0x0100_000c])), "arm64 only");
+        // a Java class file: CAFEBABE, minor 0, major 65
+        assert!(!runs_here(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 65, 0, 0, 0, 7]));
+        assert!(!runs_here(b"#!/bin/sh\n"));
+        assert!(!runs_here(&[0xcf, 0xfa]), "too short");
+    }
+
+    #[test]
+    fn only_the_allowlist_is_compressed() {
+        let x86: &[u8] = &[0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1, 2, 0, 0, 0];
+        let arm64: &[u8] = &[0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1, 2, 0, 0, 0];
+        let java: &[u8] = &[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 65];
+        for (p, head) in [
+            ("System/Library/CoreServices/SystemVersion.plist", &b"<?xml"[..]),
+            ("System/Library/Frameworks/AppKit.framework/Resources/en.lproj/Localizable.strings", b"\xff\xfe"),
+            ("usr/share/man/man1/ls.1", b".Dd"),
+            ("usr/share/doc/a/index.HTML", b"<html"),
+            ("usr/libexec/some-script", b"#!/bin/sh\n"),
+            ("System/Library/PrivateFrameworks/A.framework/Versions/A/A", arm64),
+        ] {
+            assert!(compressible(p, head), "{p}");
+        }
+        for (p, head) in [
+            ("System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", x86),
+            ("System/Library/CoreServices/SystemAppearance.bundle/Contents/Resources/Aqua.car", &b"BOMStore"[..]),
+            ("System/Library/PrivateFrameworks/SensitiveContentAnalysisML.framework/Versions/A/Resources/gaze/misc/persons/persons.gaze", &[1, 0, 0, 0]),
+            ("System/Library/PrivateFrameworks/X.framework/Resources/en.lproj/X.loctable", b"bplist00"),
+            ("m/model.espresso.weights", &[0; 4]),
+            ("usr/share/icu/icudt78l.dat", &[0; 4]),
+            ("a/x.unknownkind", b"text"),
+            ("a/noextension", b"text"),
+            // mapped by libc's setlocale (hub #1339)
+            ("usr/share/locale/en_US.UTF-8/LC_COLLATE", b"1.1A\x00"),
+            ("usr/share/locale/de_DE.UTF-8/LC_CTYPE", b"RuneMag"),
+            ("usr/share/locale/x/LC_TIME.txt", b"text"),
+            ("a/.plist", b"<?xml"),
+            ("a/Main.class", java),
+        ] {
+            assert!(!compressible(p, head), "{p}");
+        }
+    }
+
+    /// noise.raw's inode says its 50000 bytes occupy one block more than they do (the metadata block is resealed, so
     /// only a check of the value itself can see it).
     fn damage_alloced_size(img: &mut [u8]) {
         let mut want = 50_000u64.to_le_bytes().to_vec();
         want.extend_from_slice(&53_248u64.to_le_bytes());
-        let at = img.windows(16).position(|w| w == want).expect("noise.bin's stream sizes");
+        let at = img.windows(16).position(|w| w == want).expect("noise.raw's stream sizes");
         img[at + 8..at + 16].copy_from_slice(&57_344u64.to_le_bytes());
         let block = &mut img[at / 4096 * 4096..][..4096];
         let sum = crate::apfs_tree_write::fletcher64(block);
         block[..8].copy_from_slice(&sum.to_le_bytes());
     }
 
-    /// The second chunk offset of mixed.bin's resource fork (five chunks, so its table starts with 24) points far
+    /// The second chunk offset of mixed.txt's resource fork (five chunks, so its table starts with 24) points far
     /// outside the fork.
     fn damage_second_fork(img: &mut [u8]) {
-        let at = (0..img.len()).step_by(4096).find(|&at| img[at..at + 4] == 24u32.to_le_bytes() && img[at + 4..at + 8] != [0; 4]).expect("mixed.bin's fork");
+        let at = (0..img.len()).step_by(4096).find(|&at| img[at..at + 4] == 24u32.to_le_bytes() && img[at + 4..at + 8] != [0; 4]).expect("mixed.txt's fork");
         img[at + 4..at + 8].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
     }
 
