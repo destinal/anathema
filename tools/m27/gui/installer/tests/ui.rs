@@ -380,6 +380,25 @@ fn the_network_wizard_appears_only_when_the_cable_fails() {
     assert_eq!(st.app.backend.state(|s| s.net.ip.dns.clone()), "10.20.0.1", "an empty DNS field means the router");
 }
 
+/// Settings by hand are taken while the installer is still looking for Wi-Fi networks. (They were dropped without a
+/// word: the scan that follows a failed automatic attempt held the network guard for as long as it ran.)
+#[test]
+fn settings_by_hand_work_while_wifi_is_still_being_scanned() {
+    let mut st = stage("net=nodhcp,speed=900,slowscan");
+    st.wait("the attempt", |s| s.net.phase == NetPhase::Offline).unwrap();
+    st.wait("the scan to begin", |s| s.net.wifi.scanning).unwrap();
+    assert!(st.click("Begin"));
+    assert!(st.click("Settings by hand"));
+    assert!(st.click("IP address"));
+    st.type_text("10.20.0.57");
+    assert!(st.click("Router"));
+    st.type_text("10.20.0.1");
+    assert!(st.app.backend.state(|s| s.net.wifi.scanning), "the scan is still running when the settings are sent");
+    assert!(st.click("Use these settings"));
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    assert_eq!(st.app.backend.state(|s| s.net.ip.address.clone()), "10.20.0.57");
+}
+
 /// The menu bar names the debug port only when the boot parameter opened it, and names the kind of connection.
 #[test]
 fn the_debug_note_is_there_only_when_the_parameter_opened_the_port() {

@@ -194,7 +194,7 @@ impl Backend {
 
 fn run(sh: &Arc<Shared>, cmd: Cmd) {
     match cmd {
-        Cmd::NetAuto => guarded(&sh.busy_net, || net_auto(sh)),
+        Cmd::NetAuto => net_auto_then_wifi(sh),
         Cmd::NetDhcp(iface) => guarded(&sh.busy_net, || {
             if !net_dhcp(sh, &iface) {
                 offline(sh, Some("The network did not give this PC an address. If your network needs fixed settings, enter them by hand.".into()));
@@ -304,7 +304,20 @@ fn online(sh: &Arc<Shared>, iface: &str, ip: Ipv4, manual: bool) {
 }
 
 /// The silent attempt: a cable and automatic addressing. Only when that fails does the wizard have work.
-fn net_auto(sh: &Arc<Shared>) {
+/// The automatic attempt, and after it the look for Wi-Fi when it found no way out.
+/// The Wi-Fi scan runs after the network guard is released: it takes seconds, and while the guard is held every
+/// other network command (settings by hand, "try again") is dropped. A person who pressed "Use these settings"
+/// during the scan got no answer at all.
+fn net_auto_then_wifi(sh: &Arc<Shared>) {
+    let mut offline = false;
+    guarded(&sh.busy_net, || offline = net_auto(sh));
+    if offline {
+        wifi_prepare(sh);
+    }
+}
+
+/// True when it ended without a connection.
+fn net_auto(sh: &Arc<Shared>) -> bool {
     sh.set(|s| {
         s.net.phase = NetPhase::Auto;
         s.net.problem = None;
@@ -326,16 +339,15 @@ fn net_auto(sh: &Arc<Shared>) {
     if linked.is_empty() {
         sh.log("info", "network: no cable is plugged in");
         offline(sh, None);
-        wifi_prepare(sh);
-        return;
+        return true;
     }
     for i in &linked {
         if net_dhcp(sh, &i.name) {
-            return;
+            return false;
         }
     }
     offline(sh, Some("A cable is plugged in, but the network did not give this PC an address.".into()));
-    wifi_prepare(sh);
+    true
 }
 
 fn net_dhcp(sh: &Arc<Shared>, iface: &str) -> bool {
@@ -546,7 +558,7 @@ fn net_watch(sh: &Arc<Shared>) {
             NetPhase::Offline if link && !had_link => {
                 sh.log("info", "network: a cable was plugged in");
                 let sh = sh.clone();
-                std::thread::spawn(move || guarded(&sh.busy_net, || net_auto(&sh)));
+                std::thread::spawn(move || net_auto_then_wifi(&sh));
             }
             NetPhase::Online => {
                 let gone = active.as_ref().is_some_and(|a| !ifs.iter().any(|i| &i.name == a && i.carrier));
