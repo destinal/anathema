@@ -66,6 +66,8 @@ pub trait Platform: Send + Sync {
     /// The start-up self-test of the translator: which backends the image's m27aot has, and whether a C
     /// compiler is there. The installer always asks for Cranelift.
     fn translator(&self) -> Translator;
+    /// Which Anathema, engine and image this is.
+    fn versions(&self) -> Versions;
     /// A folder in RAM for small things (the licence preview's cache).
     fn temp_dir(&self) -> PathBuf;
 

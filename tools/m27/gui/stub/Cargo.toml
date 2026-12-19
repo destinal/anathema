@@ -1,0 +1,18 @@
+[package]
+name = "anathema-stub"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "The EFI program of the installer image: starts the Linux kernel it carries, with its initramfs and command line"
+
+# built on its own for x86_64-unknown-uefi
+[workspace]
+
+[dependencies]
+uefi = { version = "0.42", features = ["alloc", "global_allocator", "panic_handler"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"

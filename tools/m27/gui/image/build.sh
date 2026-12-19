@@ -48,6 +48,13 @@ kver=$(ls "$out/target/lib/modules")
 kbuild=$(ls -d "$out"/build/linux-[0-9]*)
 fwsrc=$(ls -d "$out"/build/linux-firmware-*)
 
+# what this image is, for the About window and bug reports: the release from the bundle's own description, the
+# commit and date of this checkout (the date of the commit, so the same checkout gives the same image)
+release=$(tar -xzOf "$bundle" --wildcards '*/BUILD-INFO.txt' 2>/dev/null | sed -n '1s/^Anathema \([^ ]*\) core bundle (\([^)]*\)).*/\1 (bundle \2)/p')
+[ -n "$release" ] || release=$(basename "$bundle" .tar.gz)
+commit=$(git -C "$repo" rev-parse --short=12 HEAD)$(git -C "$repo" diff --quiet HEAD -- . 2>/dev/null || echo "+changes")
+export ANATHEMA_INSTALLER_COMMIT=$commit ANATHEMA_BUILD_DATE=$(git -C "$repo" log -1 --format=%cs)
+
 say "our programs (static, musl)"
 gcc=$out/host/bin/x86_64-linux-gcc
 export CC_x86_64_unknown_linux_musl=$gcc AR_x86_64_unknown_linux_musl=$out/host/bin/x86_64-linux-ar
@@ -84,6 +91,7 @@ else
 	echo "          For a test image, say so: --dev-rt" >&2
 	exit 1
 fi
+printf '{"release": "%s", "engine_commit": "%s"}\n' "$release" "$commit" > "$stage/ours/etc/anathema/versions.json"
 install -m 755 "$work/target-core/$t/release/anathema-core" "$stage/ours/opt/anathema/anathema-core"
 install -m 755 "$work/target-gui/$t/release/anathema-installer" "$stage/ours/usr/bin/anathema-installer"
 install -m 755 "$work/target-gui/$t/release/anathema-fake-core" "$stage/ours/usr/bin/anathema-fake-core"
@@ -117,5 +125,5 @@ python3 "$here/mkimage.py" --efi "$dist/anathema-installer.efi" --pack "$dist/wi
 
 say "sizes"
 (cd "$dist" && ls -l vmlinuz initramfs.img wifi.sqfs anathema-installer.efi anathema-installer.img | awk '{printf "%10.1f MiB  %s\n", $5 / 1048576, $9}')
-echo "kernel $kver, image id $id"
+echo "Anathema $release, engine and installer $commit, kernel $kver, image id $id"
 (cd "$dist" && sha256sum anathema-installer.efi anathema-installer.img > SHA256SUMS)

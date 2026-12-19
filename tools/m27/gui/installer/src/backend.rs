@@ -145,11 +145,14 @@ impl Backend {
             None => sh.log("info", format!("self-test: programs are translated with the {} backend (this m27aot has: {}); glue by {}; C compiler: {}", tr.backend, tr.available.join(", "), tr.glue, tr.clang.as_deref().unwrap_or("none, and none needed"))),
             Some(p) => sh.log("error", format!("self-test: the translator is not usable: {p}")),
         }
+        let versions = sh.platform.versions();
+        sh.log("info", format!("{}; engine {}; installer {} ({}, {}); image {}", versions.line(), versions.engine_commit, versions.installer, versions.installer_commit, versions.built, if versions.image_id.is_empty() { "none" } else { &versions.image_id }));
         sh.set(|s| {
             s.hw.ram_mib = ram;
             s.hw.cpus = cpus;
             s.hw.on_battery = battery;
             s.translator = tr;
+            s.versions = versions;
         });
         let s2 = sh.clone();
         std::thread::Builder::new().name("director".into()).spawn(move || {

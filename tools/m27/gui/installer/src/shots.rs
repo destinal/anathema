@@ -159,6 +159,11 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.app.dialog = Dialog::Limits;
         Ok(())
     })?;
+    shot("01c-about", "", &|st| {
+        online(st)?;
+        st.app.dialog = Dialog::About;
+        Ok(())
+    })?;
     shot("02-welcome-keyboard", "", &|st| {
         online(st)?;
         st.app.dialog = Dialog::Keyboard;

@@ -156,6 +156,17 @@ pub fn link(ui: &mut Ui, label: &str) -> Response {
     link_styled(ui, label, true, true)
 }
 
+/// The program's name at the left of the menu bar: bold, and a menu item like the others.
+pub fn menu_title(ui: &mut Ui, label: &str) -> Response {
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font(Type::SysCaption), INK);
+    let (rect, r) = ui.allocate_exact_size(vec2(galley.size().x + 2.0 * S4, 28.0), Sense::click());
+    register(ui, "link", label, rect, true, r.has_focus());
+    let c = if r.is_pointer_button_down_on() { RED } else { INK };
+    ui.painter().galley_with_override_text_color(pos2(snap(ui, rect.min.x + S4), snap(ui, rect.center().y - galley.size().y / 2.0 - 1.0)), galley, c);
+    focus_ring(ui, rect, 0, 1.0, &r);
+    r.on_hover_cursor(CursorIcon::PointingHand)
+}
+
 pub fn link_styled(ui: &mut Ui, label: &str, underline: bool, enabled: bool) -> Response {
     let galley = ui.painter().layout_no_wrap(label.to_string(), font(Type::SysLabelBold), INK2);
     let (rect, r) = ui.allocate_exact_size(vec2(galley.size().x + 2.0 * S4, 28.0), if enabled { Sense::click() } else { Sense::hover() });

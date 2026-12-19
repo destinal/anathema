@@ -339,7 +339,7 @@ impl DebugShared {
         let cmd = req.get("cmd").and_then(Value::as_str).ok_or("no \"cmd\"")?;
         let since = req.get("since").and_then(Value::as_u64).unwrap_or(0);
         Ok(match cmd {
-            "hello" => json!({"protocol": PROTOCOL, "program": "anathema-installer", "version": env!("CARGO_PKG_VERSION"), "platform": self.backend.sh.platform.name(), "uptime": self.backend.now()}),
+            "hello" => json!({"protocol": PROTOCOL, "program": "anathema-installer", "version": env!("CARGO_PKG_VERSION"), "versions": self.backend.state(|s| s.versions.clone()), "platform": self.backend.sh.platform.name(), "uptime": self.backend.now()}),
             "state" => {
                 self.settle();
                 let ui = self.ui.lock().unwrap().clone();
@@ -357,6 +357,7 @@ impl DebugShared {
                         "disks": s.disks,
                         "install": s.install,
                         "translator": s.translator,
+                        "versions": s.versions,
                         "next_event": s.next_event,
                         "next_log": s.log.next,
                     })

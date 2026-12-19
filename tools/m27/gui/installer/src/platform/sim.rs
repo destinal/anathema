@@ -340,6 +340,9 @@ impl Platform for Sim {
     fn translator(&self) -> Translator {
         Translator { backend: "cranelift".into(), glue: "cranelift".into(), available: vec!["c".into(), "cranelift".into()], clang: None, confirmed: false, problem: None }
     }
+    fn versions(&self) -> Versions {
+        Versions { release: "beta1 (bundle v6.3)".into(), engine_commit: "8bfd9b3a1c44".into(), image_id: "a1b2c3d4e5f60718".into(), ..Versions::of_this_program() }
+    }
     fn temp_dir(&self) -> PathBuf {
         self.dir.clone()
     }

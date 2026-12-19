@@ -43,6 +43,7 @@ pub enum Dialog {
     None,
     Keyboard,
     Limits,
+    About,
     Disagree,
     /// the drive about to be erased
     Erase(Box<Disk>),
@@ -73,6 +74,7 @@ pub enum Act {
     Limits,
     ChooseAgain,
     Size,
+    About,
 }
 
 pub struct FootBtn {
@@ -122,6 +124,8 @@ pub struct Snap {
     pub disks: Vec<Disk>,
     pub disks_loaded: bool,
     pub install: Install,
+    pub versions: Versions,
+    pub translator: Translator,
 }
 
 pub struct App {
@@ -322,6 +326,7 @@ impl App {
             }
             Act::Limits => self.open(Dialog::Limits, now),
             Act::Size => self.open(Dialog::Size, now),
+            Act::About => self.open(Dialog::About, now),
             Act::ChooseAgain => {
                 self.backend.send(Cmd::InstallStop);
                 self.go(Screen::Disk);
@@ -530,10 +535,10 @@ impl App {
         let size = w::mark().size(&l, 1.0);
         let (mr, _) = l.allocate_exact_size(size, Sense::hover());
         w::mark().paint(&l, mr.min, 1.0);
-        let g = l.painter().layout_no_wrap("Anathema".into(), font(Type::SysCaption), INK);
-        let (tr, _) = l.allocate_exact_size(g.size(), Sense::hover());
-        l.painter().galley(pos2(tr.min.x, tr.min.y - 1.0), g, INK);
-        l.add_space(S12);
+        if w::menu_title(&mut l, "Anathema").clicked() {
+            act = Some(Act::About);
+        }
+        l.add_space(S4);
         if w::link_styled(&mut l, "Keyboard", false, true).clicked() {
             act = Some(Act::Keyboard);
         }
@@ -581,8 +586,8 @@ impl App {
         }
         // the footer of the sidebar: what is being installed, and this installer's own version
         let y = rect.max.y - 4.0;
-        ui.painter().text(pos2(rect.min.x, y), Align2::LEFT_BOTTOM, format!("Version {}", env!("CARGO_PKG_VERSION")), font(Type::SysSmall), MUTED);
-        ui.painter().text(pos2(rect.min.x, y - 20.0), Align2::LEFT_BOTTOM, format!("{MACOS}  /  Experimental"), font(Type::SysSmall), MUTED);
+        ui.painter().text(pos2(rect.min.x, y), Align2::LEFT_BOTTOM, format!("{} ({})", self.snap.versions.macos, self.snap.versions.macos_build), font(Type::SysSmall), MUTED);
+        ui.painter().text(pos2(rect.min.x, y - 20.0), Align2::LEFT_BOTTOM, format!("Anathema {}", self.snap.versions.release), font(Type::SysSmall), MUTED);
     }
 
     fn dialogs(&mut self, ctx: &egui::Context, armed: bool, escape: bool) {
@@ -608,6 +613,51 @@ impl App {
                     }
                     ui.add_space(S4);
                     w::notice(ui, Tone::Warn, "", "Use a test account and keep personal data off this system. The loader is unsigned, and some macOS protections are incomplete.", |_| {});
+                    buttons(ui, &mut |ui| {
+                        let r = w::button(ui, Btn::Primary, "Close", true);
+                        if self.take_focus("Close") {
+                            r.request_focus();
+                        }
+                        if r.clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                if close {
+                    self.dialog = Dialog::None;
+                }
+            }
+            Dialog::About => {
+                let mut close = escape;
+                let (v, t) = (self.snap.versions.clone(), self.snap.translator.clone());
+                w::modal(ctx, "about", "About this installer", 560.0, |ui| {
+                    // what someone reads out when reporting a bug: names in the system face, hashes in mono
+                    let row = |ui: &mut Ui, label: &str, value: &str, mono: &str| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = S8;
+                            let (lab, _) = ui.allocate_exact_size(vec2(132.0, 24.0), Sense::hover());
+                            ui.painter().text(pos2(lab.min.x, lab.center().y - 1.0), Align2::LEFT_CENTER, label, font(Type::SysLabelBold), MUTED);
+                            if !value.is_empty() {
+                                w::text_nowrap(ui, Type::SysBody, INK, value);
+                            }
+                            if !mono.is_empty() {
+                                w::text_nowrap(ui, Type::Mono, INK2, mono);
+                            }
+                        });
+                    };
+                    ui.spacing_mut().item_spacing.y = S4;
+                    row(ui, "Anathema", &v.release, "");
+                    row(ui, "macOS", &v.macos.replace("macOS ", ""), &v.macos_build);
+                    row(ui, "Engine", "", &v.engine_commit);
+                    row(ui, "Installer", &v.installer, &format!("{}  {}", v.installer_commit, v.built));
+                    row(ui, "Translator", if t.backend == "cranelift" { "Cranelift" } else { &t.backend }, &match (&t.problem, t.glue.as_str()) {
+                        (Some(p), _) => p.clone(),
+                        (None, "clang") => "glue through clang".to_string(),
+                        _ => "no C compiler".to_string(),
+                    });
+                    row(ui, "Image", "", if v.image_id.is_empty() { "not a boot image" } else { &v.image_id });
+                    ui.add_space(S8);
+                    w::para(ui, Type::Small, MUTED, "The installed system does not record which Anathema put it there yet. Note the lines above if you report a problem.");
                     buttons(ui, &mut |ui| {
                         let r = w::button(ui, Btn::Primary, "Close", true);
                         if self.take_focus("Close") {
@@ -763,7 +813,7 @@ impl App {
                 Dialog::Disagree => "Read it again",
                 Dialog::Stop => "Keep installing",
                 Dialog::Keyboard => "Search",
-                Dialog::Limits => "Close",
+                Dialog::Limits | Dialog::About => "Close",
                 Dialog::Size => "Done",
                 _ => "Cancel",
             });
@@ -797,5 +847,5 @@ pub fn bullet(ui: &mut Ui, s: &str) {
 }
 
 pub fn snapshot(b: &Backend) -> Snap {
-    b.state(|s| Snap { net: s.net.clone(), hw: s.hw.clone(), licence: s.licence.clone(), disks: s.disks.clone(), disks_loaded: s.disks_loaded, install: s.install.clone() })
+    b.state(|s| Snap { net: s.net.clone(), hw: s.hw.clone(), licence: s.licence.clone(), disks: s.disks.clone(), disks_loaded: s.disks_loaded, install: s.install.clone(), versions: s.versions.clone(), translator: s.translator.clone() })
 }

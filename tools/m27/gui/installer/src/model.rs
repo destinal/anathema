@@ -301,6 +301,41 @@ pub struct Translator {
     pub problem: Option<String>,
 }
 
+// ---- versions: what someone reads out when reporting a bug ------------------------------------------------------
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Versions {
+    /// the Anathema release this installs, from the core bundle's own metadata ("beta1 (bundle v6.3)")
+    pub release: String,
+    /// the commit the engine (anathema-core) was built from
+    pub engine_commit: String,
+    /// this program: its version, the commit it was built from, and when
+    pub installer: String,
+    pub installer_commit: String,
+    pub built: String,
+    pub macos: String,
+    pub macos_build: String,
+    /// the boot image's id (empty on a desktop)
+    pub image_id: String,
+}
+
+impl Versions {
+    /// "Anathema beta1 (bundle v6.3), macOS 27.3 (26C62)"
+    pub fn line(&self) -> String {
+        format!("Anathema {}, {} ({})", self.release, self.macos, self.macos_build)
+    }
+    /// The parts every platform knows: this program and the macOS it installs.
+    pub fn of_this_program() -> Versions {
+        Versions {
+            installer: env!("CARGO_PKG_VERSION").to_string(),
+            installer_commit: option_env!("ANATHEMA_INSTALLER_COMMIT").unwrap_or("not recorded").to_string(),
+            built: option_env!("ANATHEMA_BUILD_DATE").unwrap_or("a development build").to_string(),
+            macos: MACOS.to_string(),
+            macos_build: BUILD.to_string(),
+            ..Versions::default()
+        }
+    }
+}
+
 // ---- account ---------------------------------------------------------------------------------------------
 #[derive(Clone, Debug, Default)]
 pub struct Account {
@@ -432,6 +467,7 @@ pub struct State {
     pub disks_loaded: bool,
     pub install: Install,
     pub translator: Translator,
+    pub versions: Versions,
     pub log: Log,
     /// raw events of the core, as the debug port relays them
     pub events: VecDeque<(u64, String)>,
@@ -440,7 +476,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), translator: Translator::default(), log: Log::default(), events: VecDeque::new(), next_event: 0 }
+        State { net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), log: Log::default(), events: VecDeque::new(), next_event: 0 }
     }
 }
 
