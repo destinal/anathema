@@ -436,7 +436,7 @@ index 0ae01b6..86ad228 100644
  nvk_physical_device_destroy(struct vk_physical_device *vk_pdev)
  {
 diff --git a/src/nouveau/vulkan/nvk_physical_device.h b/src/nouveau/vulkan/nvk_physical_device.h
-index 69cbe03..c310b03 100644
+index 69cbe03..17e95ee 100644
 --- a/src/nouveau/vulkan/nvk_physical_device.h
 +++ b/src/nouveau/vulkan/nvk_physical_device.h
 @@ -93,6 +93,8 @@ nvk_video_enabled(const struct nvk_instance *instance,
@@ -448,6 +448,33 @@ index 69cbe03..c310b03 100644
  VkResult nvk_create_drm_physical_device(struct vk_instance *vk_instance,
                                          struct _drmDevice *drm_device,
                                          struct vk_physical_device **pdev_out);
+@@ -105,7 +107,8 @@ VkExtent2D nvk_max_shading_rate(const struct nvk_physical_device *pdev,
+ #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
+     defined(VK_USE_PLATFORM_XCB_KHR) || \
+     defined(VK_USE_PLATFORM_XLIB_KHR) || \
+-    defined(VK_USE_PLATFORM_DISPLAY_KHR)
++    defined(VK_USE_PLATFORM_DISPLAY_KHR) || \
++    NVK_ANATHEMA
+ #define NVK_USE_WSI_PLATFORM
+ #endif
+ 
+diff --git a/src/nouveau/vulkan/nvk_wsi.c b/src/nouveau/vulkan/nvk_wsi.c
+index ae36a88..599b072 100644
+--- a/src/nouveau/vulkan/nvk_wsi.c
++++ b/src/nouveau/vulkan/nvk_wsi.c
+@@ -23,7 +23,12 @@ nvk_init_wsi(struct nvk_physical_device *pdev)
+    if (pdev->vk.instance->enabled_extensions.KHR_display)
+       display_fd = nvkmd_pdev_get_drm_primary_fd(pdev->nvkmd);
+    struct wsi_device_options wsi_options = {
++#if NVK_ANATHEMA
++      /* No dma-bufs: images are presented through host memory. */
++      .sw_device = true
++#else
+       .sw_device = false
++#endif
+    };
+    result = wsi_device_init(&pdev->wsi_device,
+                             nvk_physical_device_to_handle(pdev),
 diff --git a/src/nouveau/vulkan/nvkmd/anathema/AnathemaGPU.h b/src/nouveau/vulkan/nvkmd/anathema/AnathemaGPU.h
 new file mode 100644
 index 0000000..03f367f
@@ -3128,3 +3155,58 @@ index b64139e..584c450 100644
     /* VK_EXT_drm_format_modifier
      *
      * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
+diff --git a/src/vulkan/wsi/wsi_common_headless.c b/src/vulkan/wsi/wsi_common_headless.c
+index 05906d4..a37a8e1 100644
+--- a/src/vulkan/wsi/wsi_common_headless.c
++++ b/src/vulkan/wsi/wsi_common_headless.c
+@@ -357,6 +357,10 @@ struct wsi_headless_image {
+ 
+ struct wsi_headless_swapchain {
+    struct wsi_swapchain base;
++
++   /* MESA_VK_WSI_HEADLESS_DUMP: how many images were written */
++   uint32_t dumped;
++
+    struct wsi_headless_image images[0];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_headless_swapchain, base.base, VkSwapchainKHR,
+@@ -429,6 +433,30 @@ wsi_headless_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+    }
+ }
+ 
++/* For tests: writes what was presented to $MESA_VK_WSI_HEADLESS_DUMP/present-N.raw,
++ * as four 32-bit words (bytes per row, bytes in all, image index, 0) and the
++ * rows.  Only for images that are presented through host memory.
++ */
++static void
++wsi_headless_dump(struct wsi_headless_swapchain *chain, uint32_t image_index)
++{
++   const char *dir = getenv("MESA_VK_WSI_HEADLESS_DUMP");
++   const struct wsi_image *image = &chain->images[image_index].base;
++   if (dir == NULL || image->cpu_map == NULL)
++      return;
++
++   char name[4096];
++   snprintf(name, sizeof(name), "%s/present-%u.raw", dir, chain->dumped++);
++   FILE *f = fopen(name, "wb");
++   if (f == NULL)
++      return;
++
++   const uint32_t head[4] = { image->row_pitches[0], image->sizes[0], image_index, 0 };
++   fwrite(head, sizeof(head), 1, f);
++   fwrite(image->cpu_map, image->sizes[0], 1, f);
++   fclose(f);
++}
++
+ static VkResult
+ wsi_headless_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+                                      uint32_t image_index,
+@@ -440,6 +468,8 @@ wsi_headless_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+ 
+    assert(image_index < chain->base.image_count);
+ 
++   wsi_headless_dump(chain, image_index);
++
+    chain->images[image_index].busy_on_host = false;
+ 
+    return VK_SUCCESS;

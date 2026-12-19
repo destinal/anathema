@@ -10,7 +10,9 @@ draw, each read back and checked. It passes on lavapipe; on the model its calls 
 With `--out DIR` it saves wrong data next to what was expected, and draw's picture as a PNG.
 On a GB206 (RTX 5060 Ti, passed through to a 26C62 VM, NVClean 326bdddb99c2) every part of `nvkwork` passed on 2026-12-19, one start
 each: small workloads in one program, nothing on a screen, not yet a conformance test or a real application. The picture it drew is
-the same as lavapipe's, byte for byte. No window system support yet.
+the same as lavapipe's, byte for byte. No window yet: `VK_EXT_headless_surface` gives a
+swapchain whose images are presented into ordinary memory (`nvkwork`'s part `swap` checks them; with `MESA_VK_WSI_HEADLESS_DUMP=DIR` the
+driver writes each presented image to DIR). That has run on lavapipe and on the model of RM in `test`, not on a card.
 
 Prepared for a second set of runs, none of it run on a card yet: `nvkwork`'s parts `big` (buffers from 2 MiB to 1 GiB, 128 at once, a
 sparse buffer in 64 KiB pieces), `burn` and `--seconds` (longer work), `pair` (two programs at once) and `fault` (a shader that writes

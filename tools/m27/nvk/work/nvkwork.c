@@ -1,7 +1,8 @@
 /* nvkwork DRIVER PART [--console] [--out DIR] [--seconds N]: one kind of Vulkan work on a driver loaded without a loader, every result read back and checked.
  * DIR gets, for every check that found wrong data, what was read back (NAME.read.bin), what was expected (NAME.want.bin) and a list of
  * the differences (NAME.txt); draw always saves its picture, also as a PNG. The driver's own messages go to stderr.
- * PART: device copy sync fill sparse image compute draw all (these eight); big: buffers from 2 MiB to 1 GiB; burn: long dispatches.
+ * PART: device copy sync fill sparse image compute draw all (these eight); big: buffers from 2 MiB to 1 GiB; burn: long dispatches;
+ * swap: a swapchain without a window (VK_EXT_headless_surface); with --out and our NVK also what reaches the presenting side is checked.
  * --seconds N: copy, compute, draw and burn go on for N more seconds, each round checked. pair: burn here, draw in a second program at the
  * same time (needs --out). fault: the same, but this program's shader writes where nothing is mapped: it must lose its device, the
  * second program must not notice, and a new device must work. selftest writes such files from made-up data and needs no GPU. Built for macOS (NVK) and for Linux (any driver, to check this program).
@@ -25,7 +26,7 @@
 #include "fault_comp.h"
 #include "tri_vert.h"
 #include "tri_frag.h"
-static const char *out, *self, *driver, *prefix; static uint32_t seconds; static int bda;
+static const char *out, *self, *driver, *prefix; static uint32_t seconds; static int bda, swap;
 void (*nvkwork_hook)(int);         /* for the test on the model, whose shaders do not run: makes the next dispatch fault */
 int nvkwork_nodata;                /* set only by that test, never by an option: wrong data is told, not counted */
 extern char **environ;
@@ -104,8 +105,8 @@ static void setup(const char *path)
     if (!gipa) { say("FAIL not a driver"); exit(2); }
     { F(vkCreateInstance);
       VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, 0, "nvkwork", 1, 0, 0, VK_API_VERSION_1_3 };
-      const char *ext = VK_EXT_DEBUG_UTILS_EXTENSION_NAME; VkDebugUtilsMessengerCreateInfoEXT mi = { VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT, 0, 0, 0x1111, 7, message, 0 };
-      VkInstanceCreateInfo ci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, &mi, 0, &app, 0, 0, 1, &ext }; MUST(vkCreateInstance(&ci, 0, &inst), "instance");
+      const char *ext[] = { VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME }; VkDebugUtilsMessengerCreateInfoEXT mi = { VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT, 0, 0, 0x1111, 7, message, 0 };
+      VkInstanceCreateInfo ci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, &mi, 0, &app, 0, 0, swap ? 3 : 1, ext }; MUST(vkCreateInstance(&ci, 0, &inst), "instance");
       F(vkCreateDebugUtilsMessengerEXT); VkDebugUtilsMessengerEXT ms; mi.pNext = 0; MUST(vkCreateDebugUtilsMessengerEXT(inst, &mi, 0, &ms), "messages"); }
     F(vkEnumeratePhysicalDevices); F(vkGetPhysicalDeviceProperties); F(vkGetPhysicalDeviceMemoryProperties); F(vkGetPhysicalDeviceFeatures);
     F(vkCreateDevice); F(vkGetPhysicalDeviceQueueFamilyProperties); gdpa = (PFN_vkGetDeviceProcAddr)need((void *)gipa(inst, "vkGetDeviceProcAddr"), "vkGetDeviceProcAddr");
@@ -120,7 +121,7 @@ static void setup(const char *path)
     VkPhysicalDeviceVulkan13Features f13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES }; f13.dynamicRendering = 1;
     VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13 }; f12.timelineSemaphore = 1; f12.bufferDeviceAddress = bda;
     VkPhysicalDeviceFeatures on = { 0 }; on.sparseBinding = have.sparseBinding; on.sparseResidencyBuffer = have.sparseResidencyBuffer;
-    VkDeviceCreateInfo di = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f12, 0, 1, &qi, 0, 0, 0, 0, &on };
+    const char *sc = VK_KHR_SWAPCHAIN_EXTENSION_NAME; VkDeviceCreateInfo di = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f12, 0, 1, &qi, 0, 0, swap ? 1 : 0, &sc, &on };
     say("     -> device"); uint64_t t = now(); r = vkCreateDevice(pd, &di, 0, &dev);
     if (!STEP(!r, "device", "result %d, %llu us", r, (unsigned long long)(now() - t) / 1000)) finish();
     F(vkGetDeviceQueue); F(vkCreateCommandPool); F(vkCreateFence); vkGetDeviceQueue(dev, 0, 0, &queue);
@@ -307,6 +308,47 @@ static void p_draw(void)
     w = differ("draw", b.cpu, want, W * H); save("picture", "rgba", b.cpu, W * H * 4); picture("picture", b.cpu); if (w) picture("picture-expected", want);
     STEP(!r && !w && (in > 1000 || nvkwork_nodata), "draw", "result %d, two triangles of %ux%u, wrong pixels %u, %u in the small one", r, W, H, w, in); if (!r && !w) again("draws again", "draw-again", c, &b, W * H); F(vkDestroyPipeline); if (!r) vkDestroyPipeline(dev, p, 0);
 }
+/* ---- a swapchain without a window ---- */
+/* the k-th presented image as the presenting side got it, into got: 1 it is there, 0 the driver wrote none */
+static int presented(uint32_t k, uint32_t *got)
+{
+    char n[600]; uint32_t h[4], y; int ok = 1; snprintf(n, sizeof n, "%s/present-%u.raw", out ? out : ".", k); FILE *f = out ? fopen(n, "rb") : 0; if (!f) return 0;
+    ok = fread(h, sizeof h, 1, f) == 1 && h[0] >= W * 4 && (uint64_t)h[0] * H <= h[1]; memset(got, 0xee, W * H * 4);
+    for (y = 0; ok && y < H; y++) ok = !fseek(f, (long)(sizeof h + (size_t)h[0] * y), SEEK_SET) && fread(got + y * W, W * 4, 1, f) == 1;
+    fclose(f); return 1;
+}
+static void p_swap(void)
+{
+#define FI(n) PFN_##n n = (PFN_##n)need((void *)gipa(inst, #n), #n)
+    FI(vkCreateHeadlessSurfaceEXT); FI(vkDestroySurfaceKHR); FI(vkGetPhysicalDeviceSurfaceSupportKHR); FI(vkGetPhysicalDeviceSurfaceCapabilitiesKHR); FI(vkGetPhysicalDeviceSurfaceFormatsKHR);
+    F(vkCreateSwapchainKHR); F(vkDestroySwapchainKHR); F(vkGetSwapchainImagesKHR); F(vkAcquireNextImageKHR); F(vkQueuePresentKHR); F(vkCmdCopyBufferToImage); F(vkCmdCopyImageToBuffer); F(vkDestroySemaphore);
+    VkSurfaceKHR s = 0; VkHeadlessSurfaceCreateInfoEXT hi = { VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT }; VkResult r = vkCreateHeadlessSurfaceEXT(inst, &hi, 0, &s); VkBool32 yes = 0; VkSurfaceCapabilitiesKHR ca = { 0 }; VkSurfaceFormatKHR fm[32]; uint32_t n = 32, k, i, found = 0;
+    if (!r) r = vkGetPhysicalDeviceSurfaceSupportKHR(pd, 0, s, &yes); if (!r) r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, s, &ca); if (!r) r = vkGetPhysicalDeviceSurfaceFormatsKHR(pd, s, &n, fm);
+    for (k = 0; !r && k < n; k++) found |= fm[k].format == VK_FORMAT_R8G8B8A8_UNORM;
+    if (!STEP(!r && yes && found, "headless surface", "result %d, can present %u, at least %u images, %u formats", r, yes, ca.minImageCount, n)) return;
+    Buf a = buffer(1), b = buffer(1); static uint32_t got[W * H]; VkSwapchainKHR old = 0, sc; uint32_t shown = 0, bad = 0, badShown = 0, seen = 0, none = 0;
+    const char *e = getenv("NVKWORK_SPOIL"); const uint32_t spoil = e ? (uint32_t)atoi(e) : 0;     /* only to test this part: one wrong pixel in that image */
+    for (int life = 0; life < 2 && !r; life++) {        /* the second swapchain takes over from the first */
+        VkSwapchainCreateInfoKHR ci = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, 0, 0, s, ca.minImageCount, VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, { W, H }, 1, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            VK_SHARING_MODE_EXCLUSIVE, 0, 0, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_PRESENT_MODE_FIFO_KHR, 1, old };
+        VkImage im[16]; n = 16; r = vkCreateSwapchainKHR(dev, &ci, 0, &sc); if (old) vkDestroySwapchainKHR(dev, old, 0); old = 0; if (!r) r = vkGetSwapchainImagesKHR(dev, sc, &n, im);
+        if (!STEP(!r, life ? "swapchain, the next" : "swapchain", "result %d, %u images of %ux%u", r, n, W, H)) return;
+        uint32_t used = 0; shown = bad = badShown = seen = none = 0;
+        for (k = 0; k < 3 * n && !r; k++) {
+            const uint32_t seed = 41 + k + 100 * (uint32_t)life; VkSemaphore in = sem(0), done = sem(0); r = vkAcquireNextImageKHR(dev, sc, SEC, in, 0, &i); if (r) break; used |= 1u << i; put(&a, seed); if (spoil && k + 1 == spoil) a.cpu[777] ^= 0x100; memset(b.cpu, 0xee, LEN);
+            VkCommandBuffer c = begin(); layout(c, im[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL); vkCmdCopyBufferToImage(c, a.b, im[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &area);
+            layout(c, im[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL); vkCmdCopyImageToBuffer(c, im[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.b, 1, &area); layout(c, im[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR); barrier(c); end(c);
+            r = submit(c, in, 0, done, 0, fence); if (!r) r = wait_(); if (r) break; bad += !!wrong("swap-image", &b, W * H, seed);
+            VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, 0, 1, &done, 1, &sc, &i }; r = vkQueuePresentKHR(queue, &pi); if (r) break; shown++;
+            if (presented(k, got)) { seen++; badShown += !!differ("swap-presented", got, want, W * H); } else none++;
+            F(vkDeviceWaitIdle); r = vkDeviceWaitIdle(dev); vkDestroySemaphore(dev, in, 0); vkDestroySemaphore(dev, done, 0);
+        }
+        STEP(!r && shown == 3 * n && !bad && used == (1u << n) - 1, life ? "images, the next" : "images", "result %d, %u shown, images used 0x%x, %u of them wrong", r, shown, used, bad);
+        if (none) { skipped++; say("skip presented             this driver does not write what it presents"); } else STEP(seen && seen == shown && !badShown, life ? "presented, the next" : "presented", "%u images reached the presenting side, %u of them wrong", seen, badShown);
+        old = sc;
+    }
+    vkDestroySwapchainKHR(dev, sc, 0); vkDestroySurfaceKHR(inst, s, 0);
+}
 /* ---- larger and longer ---- */
 static uint32_t *words(size_t n) { return need(malloc(n * 4), "malloc"); }
 /* n words at p against the pattern from index 0; on the first error at most the 4 MiB around it are saved */
@@ -397,10 +439,10 @@ static void p_fault(void)
 int main(int argc, char **argv)
 {
     static const struct { const char *n; void (*f)(void); } parts[] = { { "device", p_device }, { "copy", p_copy }, { "sync", p_sync }, { "fill", p_fill }, { "sparse", p_sparse }, { "image", p_image }, { "compute", p_compute }, { "draw", p_draw },
-        { "big", p_big }, { "burn", p_burn }, { "pair", p_pair }, { "fault", p_fault } };
+        { "big", p_big }, { "burn", p_burn }, { "pair", p_pair }, { "fault", p_fault }, { "swap", p_swap } };
     unsigned k, did = 0; if (argc < 3) { puts("usage: nvkwork DRIVER PART [--console] [--out DIR] [--seconds N]"); return 2; }
     for (k = 3; k < (unsigned)argc; k++) { if (!strcmp(argv[k], "--console")) console = open("/dev/console", O_WRONLY | O_NOCTTY); if (!strcmp(argv[k], "--out") && k + 1 < (unsigned)argc) out = argv[++k]; else if (!strcmp(argv[k], "--seconds") && k + 1 < (unsigned)argc) seconds = (uint32_t)atoi(argv[++k]); }
-    self = argv[0]; driver = argv[1]; prefix = getenv("NVKWORK_PREFIX"); bda = !strcmp(argv[2], "fault");
+    self = argv[0]; driver = argv[1]; prefix = getenv("NVKWORK_PREFIX"); bda = !strcmp(argv[2], "fault"); swap = !strcmp(argv[2], "swap"); if (swap && out) setenv("MESA_VK_WSI_HEADLESS_DUMP", out, 1);
     if (!strcmp(argv[2], "selftest")) { selftest(); return 0; }
     signal(SIGSEGV, crashed); signal(SIGBUS, crashed); signal(SIGABRT, crashed); signal(SIGILL, crashed); signal(SIGTRAP, crashed);
     setup(argv[1]);
