@@ -24,7 +24,6 @@ pub mod manifest;
 pub mod nbd;
 pub mod plist;
 pub mod plist_io;
-pub mod progress;
 pub mod readat;
 pub mod sparse;
 pub mod ridiff;

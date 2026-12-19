@@ -38,6 +38,10 @@ echo anathema > "$root/etc/hostname"
 ln -sfn /run/systemd/resolve/stub-resolv.conf "$root/etc/resolv.conf"
 chroot "$root" /usr/bin/clang-19 --version
 chroot "$root" /usr/bin/python3 -B /opt/anathema/installer.py --check-assets
+# the core asks m27aot for its Cranelift backend by default; a bundle built without that feature would only fail on
+# the user's PC, at the first program
+chroot "$root" /opt/anathema/assets/m27aot --backends | grep -qx cranelift ||
+    { echo "the bundle's m27aot has no cranelift backend (build it with --features cranelift)" >&2; exit 1; }
 
 mksquashfs "$root" "$work/filesystem.squashfs" -noappend -no-progress -comp zstd -processors 4 \
     -e boot var/cache/apt var/lib/apt/lists var/log var/lib/systemd/random-seed usr/share/doc usr/share/man

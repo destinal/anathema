@@ -9,7 +9,6 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone)]
 pub struct Ctx {
     pub cache: PathBuf,
     pub out: PathBuf,
@@ -62,16 +61,13 @@ impl Steps {
         self.key = key.clone();
         let stamp = self.done.join(id);
         ev::step(id, title);
-        let t = std::time::Instant::now();
         if std::fs::read_to_string(&stamp).is_ok_and(|s| s == key) {
             ev::log(format!("{id}: already done"));
-            ev::step_end(id, 0.0, true);
             return Ok(());
         }
         let _ = std::fs::remove_file(&stamp);
         f().with_context(|| format!("step {id}"))?;
         std::fs::write(&stamp, key)?;
-        ev::step_end(id, t.elapsed().as_secs_f64(), false);
         Ok(())
     }
 }
@@ -177,9 +173,7 @@ pub fn run(a: &Args) -> Result<()> {
         image_from_entries: match a.opt("image-from") {
             Some("entries") => true,
             Some("tree") => false,
-            // a volume written onto its partition needs no host tree either: the same volume (26C62, checked byte for
-            // byte), 11 GB less scratch space and a root step of 27 s instead of 38-102 s
-            None => cfg!(windows) || a.opt("target").is_some(),
+            None => cfg!(windows),
             Some(o) => return fail("args", format!("--image-from is entries or tree, not {o}"), ""),
         },
         clang: None,
@@ -228,8 +222,7 @@ pub fn run(a: &Args) -> Result<()> {
     let password = password.trim_end_matches(['\r', '\n']);
     let user = a.opt("user").unwrap_or("anathema").to_string();
     let account = ctx.out.join("creds");
-    // --full-name: what the login window and the system call the person ("Ada Lovelace"); default: the account name
-    let account_stamp = match payload::credentials(&account, &user, a.opt("full-name").unwrap_or(""), password, a.flag("test-autologin")) {
+    let account_stamp = match payload::credentials(&account, &user, password, a.flag("test-autologin")) {
         Ok(s) => s,
         Err(e) => return fail("args", format!("{e:#}"), ""),
     };
@@ -290,22 +283,12 @@ pub fn run(a: &Args) -> Result<()> {
     }
     std::fs::create_dir_all(ctx.out.join(".done"))?;
     ev::log_to(&ctx.out.join("build.log"));
-    ev::media_progress();
     if let Some(free) = fetch::free_space(&ctx.out) {
         if free < 40 << 30 && !ctx.out.join(".done/apfs").exists() {
             ev::warn(format!("only {} GB free in {}: a full build needs about 90 GB", free >> 30, ctx.out.display()));
         }
     }
     let mut steps = Steps { done: ctx.out.join(".done"), key: env!("CARGO_PKG_VERSION").into() };
-    // the kernel collection depends on the KDK and the kexts only: built beside the extraction and translation, with
-    // its own stamp (it does not wait for, or redo after, the steps before it)
-    let kernel_job = {
-        let (ctx, kernel) = (ctx.clone(), ctx.out.join("kernel"));
-        let kc_params = format!("{}{} {} {} {}", kc::stamp(), if ctx.test_vm { " test-vm" } else { "" }, fingerprint(&ctx.assets.join("AnathemaAccel.kext")), fingerprint(&ctx.assets.join("AnathemaACPIPlatform.kext")), fingerprint(&ctx.assets.join("AnathemaAMFI.kext")))
-            + &kc::OPTIONAL_KEXTS.iter().map(|(k, _)| fingerprint(&ctx.assets.join(k))).collect::<String>();
-        let mut ksteps = Steps { done: ctx.out.join(".done"), key: format!("{} kernel", env!("CARGO_PKG_VERSION")) };
-        std::thread::spawn(move || ksteps.run("kernel", "Preparing the kernel", &kc_params, || kc::build(&ctx, &kernel)))
-    };
 
     let inputs = ctx.out.join("inputs");
     let source_id = if source.starts_with("http") {
@@ -329,14 +312,6 @@ pub fn run(a: &Args) -> Result<()> {
     // 10 GB of blocks go, unless --keep-store; a failed extraction keeps them for the next try
     let store_dir = (a.opt("source").is_none() && source == ctx.cache.join(fetch::STORE_NAME).display().to_string()).then(|| ctx.cache.join(fetch::STORE_NAME));
     let keep_store = a.flag("keep-store") || store_dir.is_none();
-    let aot_dir = ctx.out.join("aot");
-    // translating while extracting: when both steps have to run, the programs go to m27aot as they come out of the
-    // installer (half the jobs, the extraction has the rest), the cryptexes first so it is known which they replace.
-    // The aot step then builds what is left; its outputs are the same either way.
-    // Opt-in (--aot-during-extract): on a CPU-bound machine (an NVMe disk, 8 jobs) it slowed the extraction from 233 to
-    // 417 s and the two steps took 759 s instead of ~550 s; it is for machines whose extraction waits on the disk
-    // (a SATA SSD or a virtual disk unpacked in 648-901 s), where the translators would otherwise sit idle.
-    let early_ok = a.flag("aot-during-extract") && aot_mode != "none" && ctx.store == m27::Store::Tree && a.opt("aot-from").is_none() && !ctx.out.join(".done/aot").exists();
     extract_and_release(&ctx.cache, keep_store, || steps.run("extract", "Extracting macOS from Apple's installer", &extract_params, || {
         if consumed {
             return fail("fetch", "the download store was removed after an earlier extraction, and the inputs have to be extracted again", "run `anathema-core fetch --accept-license` again (build --keep-store keeps the store)");
@@ -359,29 +334,11 @@ pub fn run(a: &Args) -> Result<()> {
             skip: root::ROSETTA_UNUSED.iter().map(|p| ("cryptex-rosetta".to_string(), p.to_string())).collect(),
             store: ctx.store,
             full_images: false,
-            cryptexes_first: early_ok,
-            on_file: None,
         };
-        let mut opts = opts;
-        let early = if early_ok {
-            let (e, hook) = root::Early::start(&ctx, &aot_mode, &aot_dir, &inputs, (ctx.jobs / 2).max(1))?;
-            opts.on_file = Some(hook);
-            Some(e)
-        } else {
-            None
-        };
-        let r = m27::extract(&source, &inputs, &opts);
-        // the hook holds the translators' queue open: it goes first
-        drop(opts);
-        if let Some(e) = early {
-            let t = std::time::Instant::now();
-            // what has not started yet goes to the aot step, which uses all the jobs
-            let n = e.finish(true);
-            ev::log(format!("{n} programs recompiled while extracting ({:.0} s after the extraction for those still running)", t.elapsed().as_secs_f64()));
-        }
-        r
+        m27::extract(&source, &inputs, &opts)
     }))?;
 
+    let aot_dir = ctx.out.join("aot");
     let aot_from = a.opt("aot-from").map(PathBuf::from);
     // AOT_REV: bumped when importcheck's output changes for the same inputs (2: re-signing keeps the identifier and
     // the entitlements; before, every weakened build lost them)
@@ -464,7 +421,7 @@ pub fn run(a: &Args) -> Result<()> {
         Some(_) => return fail("args", "--target-reserve goes with --target", ""),
         None => 0,
     };
-    let apfs_params = format!("{}{}{}", size_arg.as_deref().unwrap_or("auto5"), match (compress, target.is_some()) { (true, true) => " compress-lzvn8 allowlist2 fused", (true, false) => " compress-lzvn8 allowlist2", _ => "" }, target.as_ref().map(|t| format!(" onto {} reserving {reserve}", t.display())).unwrap_or_default());
+    let apfs_params = format!("{}{}{}", size_arg.as_deref().unwrap_or("auto5"), if compress { " compress-lzvn8 allowlist2" } else { "" }, target.as_ref().map(|t| format!(" onto {} reserving {reserve}", t.display())).unwrap_or_default());
     steps.run("apfs", "Writing the macOS volume", &apfs_params, || {
         // a stale value must never describe a new image
         let _ = std::fs::remove_file(ctx.out.join("apfs.used"));
@@ -478,10 +435,7 @@ pub fn run(a: &Args) -> Result<()> {
             t
         };
         let spill = ctx.out.join("compress.spill");
-        // onto a partition the container's size is known up front, so the files are compressed while the volume is
-        // written (no spill file); an image is sized from the compressed files, so it is compressed first
-        let fused = compress && target.is_some();
-        if compress && !fused {
+        if compress {
             let t0 = std::time::Instant::now();
             let st = anathema_media::compress::compress(&mut t, &spill, ctx.jobs)?;
             ev::log(format!(
@@ -506,23 +460,7 @@ pub fn run(a: &Args) -> Result<()> {
             // straight onto the partition: no image in the scratch space, no copy and read-back of it afterwards
             Some(dev) => {
                 let _ = std::fs::remove_file(&apfs);
-                let t0 = std::time::Instant::now();
-                let (r, ip) = if fused {
-                    let (r, ip, st) = apfs_tree_write::write_in_place_compressing(&t, dev, &opts, reserve, ctx.jobs)?;
-                    ev::log(format!(
-                        "compressed {} files while writing (LZVN, type 8; {} left as they were, {} files ({:.2} GB) left plain as not on the allowlist): {:.2} GB of blocks -> {:.2} GB, {:.0} s with the write",
-                        st.files,
-                        st.kept,
-                        st.plain,
-                        (st.plain_blocks * 4096) as f64 / 1e9,
-                        (st.blocks_before * 4096) as f64 / 1e9,
-                        (st.blocks_after * 4096) as f64 / 1e9,
-                        t0.elapsed().as_secs_f64()
-                    ));
-                    (r, ip)
-                } else {
-                    apfs_tree_write::write_in_place(&t, dev, &opts, reserve)?
-                };
+                let (r, ip) = apfs_tree_write::write_in_place(&t, dev, &opts, reserve)?;
                 ev::log(format!(
                     "wrote the volume onto {}: {:.2} GB used ({:.3} GB of it zeros where an image has holes); read back and checked {} pieces, {:.2} GB",
                     dev.display(),
@@ -536,8 +474,7 @@ pub fn run(a: &Args) -> Result<()> {
             None => {
                 let part = apfs.with_extension("img.part");
                 let r = apfs_tree_write::write(&t, &part, &opts)?;
-                // a stick's limit: an installed volume goes onto its own disk
-                if !installed && size + STICK_OVERHEAD > SMALLEST_STICK {
+                if size + STICK_OVERHEAD > SMALLEST_STICK {
                     ev::warn(format!("the stick needs {:.2} GB: more than the {:.1} GB of the smallest 32 GB stick", (size + STICK_OVERHEAD) as f64 / 1e9, SMALLEST_STICK as f64 / 1e9));
                 }
                 std::fs::rename(&part, &apfs)?;
@@ -564,10 +501,10 @@ pub fn run(a: &Args) -> Result<()> {
         Ok(())
     })?;
 
-    // the kernel step (the KDK's kernel and kexts, the kernel collection) needs none of the steps before it: it ran
-    // beside them from the start
     let kernel = ctx.out.join("kernel");
-    kernel_job.join().map_err(|_| anyhow::anyhow!("the kernel step panicked"))??;
+    let kc_params = format!("{}{} {} {} {}", kc::stamp(), if ctx.test_vm { " test-vm" } else { "" }, fingerprint(&ctx.assets.join("AnathemaAccel.kext")), fingerprint(&ctx.assets.join("AnathemaACPIPlatform.kext")), fingerprint(&ctx.assets.join("AnathemaAMFI.kext")))
+        + &kc::OPTIONAL_KEXTS.iter().map(|(k, _)| fingerprint(&ctx.assets.join(k))).collect::<String>();
+    steps.run("kernel", "Preparing the kernel", &kc_params, || kc::build(&ctx, &kernel))?;
 
     let esp = ctx.out.join("esp");
     // the volume uuid is part of the boot arguments, so a new apfs volume needs a new esp
@@ -581,12 +518,6 @@ pub fn run(a: &Args) -> Result<()> {
     })?;
     ev::emit(json!({"event": "built", "out": ctx.out.display().to_string(), "user": user}));
     Ok(())
-}
-
-/// Bytes of a partition or file (seeking to its end: a block device's metadata says 0).
-fn target_size(p: &Path) -> Result<u64> {
-    use std::io::Seek;
-    Ok(std::fs::File::open(p).with_context(|| format!("opening {}", p.display()))?.seek(std::io::SeekFrom::End(0))?)
 }
 
 /// Where [`release_store`] leaves the identity of the store it removed.
@@ -619,6 +550,12 @@ fn extract_and_release(cache: &Path, keep: bool, extract: impl FnOnce() -> Resul
         ev::log("removed the download store: the inputs hold everything the build needs from it (--keep-store keeps it)");
     }
     Ok(())
+}
+
+/// Bytes of a partition or file (seeking to its end: a block device's metadata says 0).
+fn target_size(p: &Path) -> Result<u64> {
+    use std::io::Seek;
+    Ok(std::fs::File::open(p).with_context(|| format!("opening {}", p.display()))?.seek(std::io::SeekFrom::End(0))?)
 }
 
 pub(crate) fn dir_bytes(p: &Path) -> Result<u64> {
