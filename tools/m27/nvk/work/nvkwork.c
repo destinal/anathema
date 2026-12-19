@@ -171,11 +171,23 @@ static uint32_t want[LEN / 4];
 static uint32_t wrong(const char *name, const Buf *b, uint32_t n, uint32_t seed) { for (uint32_t i = 0; i < n; i++) want[i] = pat(i, seed); return differ(name, b->cpu, want, n); }
 static void copy(VkCommandBuffer c, VkBuffer a, VkBuffer b) { F(vkCmdCopyBuffer); VkBufferCopy r = { 0, 0, LEN }; vkCmdCopyBuffer(c, a, b, 1, &r); barrier(c); }
 static void part(VkCommandBuffer c, VkBuffer a, VkDeviceSize from, VkBuffer b, VkDeviceSize to, VkDeviceSize n) { F(vkCmdCopyBuffer); VkBufferCopy r = { from, to, n }; vkCmdCopyBuffer(c, a, b, 1, &r); }
+/* what a link error and a driver bug look different in: when, where, how much, and which bits. The data itself: FILE.read.bin, FILE.want.bin */
+static void wrongData(const char *name, const char *file, const uint32_t *got, uint32_t n, uint32_t w, uint32_t round, uint64_t t)
+{
+    uint32_t i, first = n, last = 0, runs = 0, in = 0, bits = 0, old = 0; char s[400];
+    for (i = 0; i < n; i++) { if (got[i] == want[i]) { in = 0; continue; } if (first == n) first = i; last = i; bits |= got[i] ^ want[i]; runs += !in; in = 1; old += got[i] == 0xeeeeeeee; }
+    if (first == n) { say("     wrong data: %s: round %u: %u words were wrong, but the CPU reads all of them right now", name, round, w); return; }
+    snprintf(s, sizeof s, "wrong data: %s: round %u, after %llu ms: %u of %u words in %u pieces, bytes 0x%x to 0x%x, first 0x%08x (want 0x%08x), bits that differ 0x%08x, never written %u", name, round,
+             (unsigned long long)t / 1000000, w, n, runs, first * 4, last * 4 + 3, got[first], want[first], bits, old);
+    say("     %s", s); if (out) { char f[64]; snprintf(f, sizeof f, "%s.round", file); save(f, "txt", s, strlen(s)); }
+}
 /* the same work, whose result is in want, for --seconds more */
 static void again(const char *name, const char *file, VkCommandBuffer c, const Buf *b, uint32_t n)
 {
     uint64_t t0 = now(), t, worst = 0; uint32_t i = 0, w = 0; VkResult r = 0; if (!seconds) return; say("     -> again");
-    do { memset(b->cpu, 0xee, n * 4ul); t = now(); r = go(c); t = now() - t; if (t > worst) worst = t; w = differ(file, b->cpu, want, n); i++; } while (!r && !w && now() - t0 < seconds * SEC);
+    const char *e = getenv("NVKWORK_SPOIL"); const uint32_t spoil = e ? (uint32_t)atoi(e) : 0;     /* only to test this report: spoils two words in that round */
+    do { memset(b->cpu, 0xee, n * 4ul); t = now(); r = go(c); t = now() - t; if (t > worst) worst = t; i++; if (i == spoil) { b->cpu[100] ^= 1; b->cpu[n - 7] ^= 0x80000000; }
+        w = differ(file, b->cpu, want, n); if (w) wrongData(name, file, b->cpu, n, w, i, now() - t0); } while (!r && !w && now() - t0 < seconds * SEC);
     STEP(!r && !w, name, "result %d, %u rounds in %llu ms, the longest %llu us, wrong words %u", r, i, (unsigned long long)(now() - t0) / 1000000, (unsigned long long)worst / 1000, w);
 }
 static VkSemaphore sem(int timeline) { F(vkCreateSemaphore); VkSemaphore s = 0; VkSemaphoreTypeCreateInfo t = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, 0, VK_SEMAPHORE_TYPE_TIMELINE, 0 };
@@ -368,8 +380,8 @@ static pid_t second(const char *what)
 }
 static void secondEnd(pid_t p)
 {
-    char f[600], l[300], res[300] = "no result", more[300] = ""; int st = -1, i; pid_t e = 0; if (!p) return; for (i = 0; i < 9000 && !(e = waitpid(p, &st, WNOHANG)); i++) usleep(10000);
-    snprintf(f, sizeof f, "%s/second.txt", out); FILE *h = fopen(f, "r"); while (h && fgets(l, sizeof l, h)) { l[strcspn(l, "\n")] = 0; if (strstr(l, "nvkwork:")) snprintf(res, sizeof res, "%s", l); if (strstr(l, " again  ")) snprintf(more, sizeof more, "%s", l); } if (h) fclose(h);
+    char f[600], l[700], res[300] = "no result", more[300] = ""; int st = -1, i; pid_t e = 0; if (!p) return; for (i = 0; i < 9000 && !(e = waitpid(p, &st, WNOHANG)); i++) usleep(10000);
+    snprintf(f, sizeof f, "%s/second.txt", out); FILE *h = fopen(f, "r"); while (h && fgets(l, sizeof l, h)) { l[strcspn(l, "\n")] = 0; if (strstr(l, "nvkwork:")) snprintf(res, sizeof res, "%s", l); if (strstr(l, " again  ")) snprintf(more, sizeof more, "%s", l); if (strstr(l, "wrong data:")) say("     second: %s", l + strspn(l, " ")); } if (h) fclose(h);
     if (*more) say("     second: %s", more); STEP(e == p && WIFEXITED(st) && !WEXITSTATUS(st), "second program", "ended with 0x%x%s: %s", st, e == p ? "" : " (still running)", *res ? res + (strncmp(res, "nvkwork: ", 9) ? 0 : 9) : res);
 }
 static void p_pair(void) { if (!seconds) seconds = 20; pid_t p = second("draw"); if (p && !failed) p_burn(); secondEnd(p); }
