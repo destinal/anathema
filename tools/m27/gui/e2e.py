@@ -331,7 +331,10 @@ def install(a, out):
             time.sleep(1)
             shot("stopped")
             result.update({"ok": True, "phase": "Stopped", "stop_question_buttons": [w for w in ("Keep installing", "Stop") if w in words]})
-            d.click("Shut down", kind="button")
+            try:
+                d.click("Shut down", kind="button")
+            except (dbg.DebugError, OSError):
+                pass
             try:
                 proc.wait(timeout=60)
             except subprocess.TimeoutExpired:
@@ -358,7 +361,10 @@ def install(a, out):
                        "peak_build_area_mib": i["peak_scratch_mib"], "stages": [{k: s[k] for k in ("id", "title", "state", "secs", "done", "total", "unit")} for s in i["stages"]],
                        "user": i["user"]})
         if result["ok"]:
-            d.click("Shut down", kind="button")
+            try:
+                d.click("Shut down", kind="button")
+            except (dbg.DebugError, OSError):
+                pass  # it switched off before it could answer: that is the answer
             try:
                 proc.wait(timeout=60)
             except subprocess.TimeoutExpired:

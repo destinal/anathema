@@ -1087,6 +1087,11 @@ pub fn stage_detail(st: &Stage) -> String {
     if st.total == 0 {
         return String::new();
     }
+    // a count that has reached its end while the step still runs (it has more to do than what it counted) would
+    // read as "finished, and yet not": say what is true
+    if st.done >= st.total && st.state == StageState::Active {
+        return "finishing this step".to_string();
+    }
     match st.unit.as_str() {
         "bytes" => {
             let f = |b: u64| if st.total >= 1_000_000_000 { format!("{:.1} GB", b as f64 / 1e9) } else { format!("{:.0} MB", b as f64 / 1e6) };
