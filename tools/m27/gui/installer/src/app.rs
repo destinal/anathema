@@ -871,7 +871,12 @@ impl App {
                 let layout = layout_beside(region.size, self.macos_size.filter(|m| *m != u64::MAX).or_else(|| (self.macos_size == Some(u64::MAX)).then(|| macos_room_beside(region.size)).flatten()));
                 w::modal(ctx, "beside", "Install next to what is on this drive?", 540.0, |ui| {
                     w::notice(ui, Tone::Note, &upper(&disk.friendly()), &format!("{}  /  {}  /  serial ending {}", disk.model, crate::screens::bus_name(&disk), disk.serial.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()), |_| {});
-                    w::para(ui, Type::Body, INK, "Nothing on this drive is erased or changed. These stay exactly as they are:");
+                    if let Some(n) = region.partition {
+                        let what = disk.parts.iter().find(|p| p.number == n).map(|p| format!("{} ({})", crate::screens::part_label(p).trim_end_matches('.'), human_size(p.size))).unwrap_or_else(|| "an empty section".to_string());
+                        w::para(ui, Type::Body, INK, format!("One section is replaced: {what}. It looks empty, and it is the only thing on this drive that goes. Everything else stays exactly as it is:"));
+                    } else {
+                        w::para(ui, Type::Body, INK, "Nothing on this drive is erased or changed. These stay exactly as they are:");
+                    }
                     ui.spacing_mut().item_spacing.y = S4;
                     let kept = crate::screens::what_is_kept(&disk, &region);
                     if kept.is_empty() {
@@ -927,7 +932,7 @@ impl App {
                         w::para(ui, Type::Body, INK2, "Erasing the unfinished installation… This takes a few seconds. Don’t switch the PC off.");
                     }
                     StartOver::Done(id) if mine(id) => {
-                        w::para(ui, Type::Body, INK, "Done. The drive is empty again and ready for a new installation.");
+                        w::para(ui, Type::Body, INK, if disk.stopped_beside() { "Done. The unfinished installation is gone and its room is free again. Everything else on the drive is as it was." } else { "Done. The drive is empty again and ready for a new installation." });
                         buttons(ui, &mut |ui| {
                             let r = w::button(ui, Btn::Primary, "Close", true);
                             if self.take_focus("Close") {
@@ -952,8 +957,13 @@ impl App {
                     }
                     _ => {
                         w::notice(ui, Tone::Warn, &upper(&disk.friendly()), &format!("{}  /  {}  /  serial ending {}", disk.model, crate::screens::bus_name(&disk), disk.serial.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()), |_| {});
-                        w::para(ui, Type::Body, INK2, "macOS was started on this drive and never finished, so nothing on it works. It will be erased and the drive left empty, ready for a new installation.");
-                        w::para(ui, Type::Body, INK2, "This can’t be undone. No other drive is touched.");
+                        if disk.stopped_beside() {
+                            w::para(ui, Type::Body, INK2, "macOS was started next to other things on this drive and never finished. Those three sections are removed and their room is free again. Everything else on the drive stays exactly as it is.");
+                            w::para(ui, Type::Body, INK2, "This can’t be undone. No other drive is touched.");
+                        } else {
+                            w::para(ui, Type::Body, INK2, "macOS was started on this drive and never finished, so nothing on it works. It will be erased and the drive left empty, ready for a new installation.");
+                            w::para(ui, Type::Body, INK2, "This can’t be undone. No other drive is touched.");
+                        }
                         buttons(ui, &mut |ui| {
                             let r = w::button(ui, Btn::Primary, "Cancel", true);
                             if self.take_focus("Cancel") {

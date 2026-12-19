@@ -94,7 +94,8 @@ fn wait_for(path: &Path) -> Result<(), String> {
 
 fn write_gpt(dev: &File, sectors: u64, parts: &[GptPart], disk_guid: [u8; 16]) -> Result<(), String> {
     let (front, back) = gpt(sectors, disk_guid, parts);
-    dev.write_all_at(&front, 0).map_err(err("writing the partition table"))?;
+    // sector 0 is never written: it holds another system's boot code on a drive that has one
+    dev.write_all_at(&front[512..], 512).map_err(err("writing the partition table"))?;
     dev.write_all_at(&back, (sectors - 33) * SECTOR).map_err(err("writing the backup partition table"))?;
     dev.sync_all().map_err(err("flushing"))?;
     reread(dev);
@@ -207,7 +208,8 @@ fn zero(dev: &File, off: u64, len: u64) -> Result<(), String> {
 
 fn write_table(dev: &File, t: &Table) -> Result<(), String> {
     let (front, back) = t.write_bytes();
-    dev.write_all_at(&front, 0).map_err(err("writing the partition table"))?;
+    // sector 0 is never written: it holds another system's boot code on a drive that has one
+    dev.write_all_at(&front[512..], 512).map_err(err("writing the partition table"))?;
     dev.write_all_at(&back, (t.sectors - 33) * SECTOR).map_err(err("writing the backup partition table"))?;
     dev.sync_all().map_err(err("flushing"))?;
     reread(dev);
@@ -381,14 +383,55 @@ pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
     if let Some(r) = &cur.refusal {
         return Err(format!("the drive may not be used: {r:?}"));
     }
-    if !cur.is_unfinished() {
-        return Err("the drive no longer holds only an unfinished installation".into());
+    let exact = cur.is_unfinished();
+    let triple = cur.unfinished_parts();
+    if !exact && triple.is_none() {
+        return Err("the drive no longer holds an unfinished installation".into());
     }
     let path = format!("/dev/{}", disk.id);
     let dev = OpenOptions::new().read(true).write(true).custom_flags_excl().open(&path).map_err(err(&path))?;
     let size = blk_size(&dev)?;
     if size != disk.size {
         return Err(format!("the drive's size is {size}, not {}", disk.size));
+    }
+    if !exact {
+        // stopped beside other things: only our own three entries go, the rest of the table is written back as it was
+        let triple = triple.unwrap();
+        let before = read_table(&dev, size / SECTOR)?;
+        let mut t = before.clone();
+        let mut gone = vec![];
+        for i in triple {
+            let p = &cur.parts[i];
+            let e = before.used().into_iter().find(|e| e.number == p.number).ok_or("one of our partitions is not in the table any more")?;
+            if e.first * SECTOR != p.start || (e.last + 1 - e.first) * SECTOR != p.size || !(e.name == p.name) {
+                return Err("a partition is not what it was a moment ago. Nothing was written".into());
+            }
+            gone.push((e.number, p.start, p.size));
+        }
+        note(&format!("removing the unfinished installation on {} (3 partitions); the other {} are not touched", disk.model, cur.parts.len() - 3));
+        for (_, start, len) in &gone {
+            zero(&dev, *start, (*len).min(4 * MIB))?;
+            if *len > 8 * MIB {
+                zero(&dev, start + len - MIB, MIB)?;
+            }
+        }
+        dev.sync_all().map_err(err("flushing"))?;
+        let numbers: Vec<u32> = gone.iter().map(|g| g.0).collect();
+        for n in &numbers {
+            t.remove(*n);
+        }
+        if !gpt::others_unchanged(&before, &t, &numbers, &[]) {
+            return Err("removing them would change another partition. Nothing was written".into());
+        }
+        write_table(&dev, &t)?;
+        let after = read_table(&dev, size / SECTOR)?;
+        if !gpt::others_unchanged(&before, &after, &numbers, &[]) || after.used().len() + 3 != before.used().len() {
+            return Err("another partition changed while ours were removed. Stopping".into());
+        }
+        reread(&dev);
+        unsafe { libc::sync() };
+        note("the unfinished installation is gone; the room is free again");
+        return Ok(());
     }
     note(&format!("erasing the unfinished installation on {} ({} partitions)", disk.model, cur.parts.len()));
     for p in &cur.parts {

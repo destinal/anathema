@@ -789,7 +789,7 @@ impl App {
                         });
                     });
                 }
-                if d.is_unfinished() && matches!(d.refusal, None | Some(Refusal::InUse)) && w::link(ui, "Start over…").clicked() {
+                if (d.is_unfinished() || d.stopped_beside()) && matches!(d.refusal, None | Some(Refusal::InUse)) && w::link(ui, "Start over…").clicked() {
                     start_over = Some(d.clone());
                 }
             }
@@ -1276,7 +1276,7 @@ fn refusal_text(r: &Refusal) -> String {
     }
 }
 
-fn part_label(p: &Part) -> String {
+pub fn part_label(p: &Part) -> String {
     let what = if !p.label.is_empty() && !p.fs.is_empty() {
         format!("{} ({})", p.label, p.fs)
     } else if !p.fs.is_empty() {

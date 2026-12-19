@@ -6,6 +6,21 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// What the drive screen calls a drive that an installation was started on and never finished.
+/// See `Disk::unfinished_parts`.
+pub fn unfinished_triple(parts: &[Part], table: &str) -> Option<[usize; 3]> {
+    if table != "GPT" {
+        return None;
+    }
+    let kinds = ["Linux filesystem", "Encrypted Linux"];
+    let find = |new: &str, old: &str, fs: &[&str]| -> Option<usize> {
+        let hits: Vec<usize> = parts.iter().enumerate().filter(|(_, p)| (p.name == new || p.name == old) && kinds.contains(&p.kind.as_str()) && fs.contains(&p.fs.as_str())).map(|(i, _)| i).collect();
+        // a name that is also used by a finished (differently typed) partition is fine, but two unfinished ones are not
+        (hits.len() == 1).then(|| hits[0])
+    };
+    let t = [find(crate::gpt::NAME_ESP, crate::gpt::OLD_NAMES[0], &["", "FAT32"])?, find(crate::gpt::NAME_MACOS, crate::gpt::OLD_NAMES[1], &["", "APFS"])?, find(crate::gpt::NAME_BUILD, crate::gpt::OLD_NAMES[2], &[""])?];
+    Some(t)
+}
+
 pub const UNFINISHED: &str = "An unfinished Anathema installation";
 pub const MACOS: &str = "macOS 27.3";
 /// Apple's build the core pins.
@@ -347,6 +362,18 @@ impl Disk {
     /// installer (or the text one) names, nothing else, and nothing in them that is not ours. Two states count: the
     /// three partitions with the build area still there, and the final table (boot and macOS partition) whose loader was
     /// never put on the boot partition.
+    /// The three partitions of an installation of ours that was started and never finished (a build area still in the
+    /// table, all three with a not-yet-final type), found among whatever else the drive holds. Exactly one of each name:
+    /// two half-made installs, or a name on another type, is "don't know" and gives None.
+    pub fn unfinished_parts(&self) -> Option<[usize; 3]> {
+        unfinished_triple(&self.parts, &self.table)
+    }
+
+    /// A stopped, failed or cut installation beside other things: our three partitions can be removed on their own.
+    pub fn stopped_beside(&self) -> bool {
+        self.unfinished_parts().is_some() && !self.is_unfinished()
+    }
+
     pub fn is_unfinished(&self) -> bool {
         if self.table != "GPT" {
             return false;
@@ -935,6 +962,46 @@ mod place_tests {
         let mut d = gpt_disk(ours3(new), 200 * GIB);
         d.table = "MBR".into();
         assert!(!d.is_unfinished());
+    }
+
+    #[test]
+    fn a_stopped_install_beside_other_things_can_be_removed_on_its_own() {
+        let ours3 = || vec![part(10, 300, 1, "Linux filesystem", "Anathema EFI", "FAT32"), part(11, 301, 60, "Linux filesystem", "Anathema macOS", "APFS"), part(12, 361, 64, "Encrypted Linux", "Anathema build", "")];
+        let windows = || vec![part(1, 0, 1, "EFI system", "EFI system partition", "FAT32"), part(2, 1, 250, "Microsoft basic data", "", "NTFS")];
+        let mut p = windows();
+        p.extend(ours3());
+        let d = gpt_disk(p, 600 * GIB);
+        assert!(d.stopped_beside() && !d.is_unfinished());
+        assert_eq!(d.unfinished_parts(), Some([2, 3, 4]));
+        // alone, it is the whole-drive kind and not the beside kind
+        let mut alone = ours3();
+        for (i, p) in alone.iter_mut().enumerate() {
+            p.number = i as u32 + 1;
+        }
+        let d = gpt_disk(alone, 600 * GIB);
+        assert!(d.is_unfinished() && !d.stopped_beside());
+        // two half-made installs: don't know which is which
+        let mut p = windows();
+        p.extend(ours3());
+        p.extend(ours3());
+        assert_eq!(gpt_disk(p, 600 * GIB).unfinished_parts(), None);
+        // a finished install beside it does not count as part of the half-made one
+        let mut p = windows();
+        p.push(part(5, 700, 1, "EFI system", "Anathema EFI", "FAT32"));
+        p.push(part(6, 701, 60, "APFS", "Anathema macOS", "APFS"));
+        p.extend(ours3());
+        let d = gpt_disk(p, 700 * GIB);
+        assert_eq!(d.unfinished_parts(), Some([4, 5, 6]));
+        // a partition of someone else with one of our names is not ours
+        let mut p = windows();
+        p.extend(ours3());
+        p[4].fs = "ext4".into();
+        assert!(!gpt_disk(p, 600 * GIB).stopped_beside());
+        let mut p = windows();
+        p.extend(ours3());
+        let mut d = gpt_disk(p, 600 * GIB);
+        d.table = "MBR".into();
+        assert!(!d.stopped_beside());
     }
 
     #[test]

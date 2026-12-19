@@ -213,6 +213,23 @@ fn zero_ends(f: &File, start: u64, size: u64) -> bool {
     [start, start + size - MIB].iter().all(|&off| f.read_at(&mut b, off).is_ok_and(|n| n == b.len()) && b.iter().all(|&x| x == 0))
 }
 
+/// A drive that is really empty: every byte read from the first and the last megabyte and from sixteen places between
+/// is zero, and every read worked. A drive that cannot be read, or holds anything at all (a table of any kind, a
+/// VeraCrypt or dm-crypt volume, a RAID member, ZFS, a backup of something) is not blank, and is not offered.
+fn blank_everywhere(name: &str, size: u64) -> bool {
+    File::open(format!("/dev/{name}")).is_ok_and(|f| blank_file(&f, size))
+}
+
+fn blank_file(f: &File, size: u64) -> bool {
+    if size < 4 * MIB {
+        return false;
+    }
+    let mut b = vec![0u8; MIB as usize];
+    let mut at = vec![0, size - MIB];
+    at.extend((1..=16).map(|i| (size / 17 * i) & !(MIB - 1)));
+    at.iter().all(|&off| f.read_exact_at(&mut b, off).is_ok() && b.iter().all(|&x| x == 0))
+}
+
 fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
     let Ok(f) = File::open(format!("/dev/{name}")) else { return (String::new(), vec![], vec![]) };
     let mut head = vec![0u8; 34 * 512];
@@ -281,39 +298,38 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
 /// The systems a person would say are "on" the drive, from its partitions and boot files.
 fn systems(parts: &[Part], boot: &[String]) -> Vec<String> {
     let has = |n: &str| boot.iter().any(|b| b == n);
-    // The installer's own layout with its build area still in the table: an installation that was started here and
-    // never finished (stopped, failed, or the PC lost power). Nothing on it is a system; it is erased like any drive.
-    let ours = |p: &Part| [crate::gpt::NAME_ESP, crate::gpt::NAME_MACOS, crate::gpt::NAME_BUILD].contains(&p.name.as_str()) || crate::gpt::OLD_NAMES.contains(&p.name.as_str());
-    let unfinished = parts.iter().any(|p| p.name == crate::gpt::NAME_BUILD || p.name == crate::gpt::OLD_NAMES[2]);
-    if unfinished && parts.iter().all(ours) {
-        return vec![crate::model::UNFINISHED.to_string()];
-    }
+    // An installation of ours that was started and never finished is one more thing on the drive, and never the only
+    // thing it is called when something else is there too: whatever else was found is listed with it.
+    let triple = crate::model::unfinished_triple(parts, "GPT");
+    let rest: Vec<&Part> = parts.iter().enumerate().filter(|(i, _)| triple.is_none_or(|t| !t.contains(i))).map(|(_, p)| p).collect();
+    let names_ours = |p: &Part| [crate::gpt::NAME_ESP, crate::gpt::NAME_MACOS, crate::gpt::NAME_BUILD].contains(&p.name.as_str()) || crate::gpt::OLD_NAMES.contains(&p.name.as_str());
     let mut v = vec![];
-    let windows = has("EFI/MICROSOFT") || parts.iter().any(|p| p.kind == "Microsoft reserved" || p.kind == "Windows recovery" || (p.fs == "NTFS" && p.size > 20 * GIB) || p.fs == "BitLocker");
+    let windows = has("EFI/MICROSOFT") || rest.iter().any(|p| p.kind == "Microsoft reserved" || p.kind == "Windows recovery" || (p.fs == "NTFS" && p.size > 20 * GIB) || p.fs == "BitLocker");
     if windows {
         v.push("Windows".to_string());
     }
-    let ours = has("ANATHEMA") && parts.iter().any(|p| p.fs == "APFS");
+    let ours = has("ANATHEMA") && rest.iter().any(|p| p.fs == "APFS");
     // Our boot files and a macOS volume, the table already final, but no loader folder on any boot partition: the PC
     // lost power in the last second of an installation, between the final table and the loader getting its name
-    // (target.rs, `name_loader`). The drive starts nothing, so it is not called a system.
-    if ours && !has("EFI/BOOT") && !windows {
+    // (target.rs, `name_loader`). Only when those two partitions are all the drive holds: with anything else on it,
+    // "no loader" says nothing (another system's boot partition may simply have no EFI/BOOT).
+    if ours && !has("EFI/BOOT") && !windows && triple.is_none() && rest.len() == 2 && rest.iter().all(|p| names_ours(p)) {
         return vec![crate::model::UNFINISHED.to_string()];
     }
     if ours {
         v.push("macOS (Anathema)".to_string());
-    } else if parts.iter().any(|p| p.fs == "APFS" || p.fs == "Mac OS Extended") {
+    } else if rest.iter().any(|p| p.fs == "APFS" || p.fs == "Mac OS Extended") {
         v.push("macOS".to_string());
     }
     let distro = [("UBUNTU", "Ubuntu"), ("FEDORA", "Fedora"), ("DEBIAN", "Debian"), ("ARCH", "Arch Linux"), ("OPENSUSE", "openSUSE"), ("MANJARO", "Manjaro"), ("POP", "Pop!_OS"), ("LINUXMINT", "Linux Mint"), ("CENTOS", "CentOS"), ("REDHAT", "Red Hat"), ("NIXOS", "NixOS"), ("CACHYOS", "CachyOS"), ("ENDEAVOUROS", "EndeavourOS"), ("GENTOO", "Gentoo"), ("NEON", "KDE neon"), ("ZORIN", "Zorin OS"), ("ELEMENTARY", "elementary OS")].iter().find(|(d, _)| boot.iter().any(|b| b.strip_prefix("EFI/").is_some_and(|n| n.starts_with(d)))).map(|(_, n)| n.to_string());
-    let linux = parts.iter().any(|p| matches!(p.fs.as_str(), "ext4" | "ext3" | "Btrfs" | "XFS" | "F2FS" | "LVM" | "encrypted (LUKS)") && p.size > 4 * GIB);
+    let linux = rest.iter().any(|p| matches!(p.fs.as_str(), "ext4" | "ext3" | "Btrfs" | "XFS" | "F2FS" | "LVM" | "encrypted (LUKS)") && p.size > 4 * GIB);
     match (distro, linux) {
         (Some(d), _) => v.push(d),
         (None, true) => v.push("Linux".to_string()),
         _ => {}
     }
-    if unfinished {
-        // an installation that was started beside other systems and never finished: they are listed first
+    if triple.is_some() {
+        // listed after whatever else is on the drive
         v.push(crate::model::UNFINISHED.to_string());
     }
     v
@@ -358,7 +374,7 @@ pub fn list() -> Vec<Disk> {
         let systems = if boot_names.iter().any(|b| b == "ANATHEMA") && parts.len() == 1 && bus == Bus::Usb { vec!["Anathema installer".to_string()] } else { systems(&parts, &boot_names) };
         let refusal = if name == boot {
             Some(Refusal::BootMedium)
-        } else if bus == Bus::Usb && (!parts.is_empty() || !(table.is_empty() || table == "none")) {
+        } else if bus == Bus::Usb && (!parts.is_empty() || !(table.is_empty() || table == "none") || !blank_everywhere(&name, size)) {
             // a USB drive is a target only when it is completely empty, like menu 6 of the text installer
             Some(Refusal::UsbNotEmpty)
         } else if bus != Bus::Usb && rd(format!("{base}/removable")) == "1" {
@@ -438,14 +454,57 @@ mod tests {
         assert_eq!(systems(&[p("Linux filesystem", "Btrfs", 200)], &[]), vec!["Linux"]);
         assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("APFS", "APFS", 200)], &["EFI".into(), "EFI/BOOT".into(), "ANATHEMA".into()]), vec!["macOS (Anathema)"]);
         // the final table, our files, the loader not named yet: cut in the last second, and not a system
-        assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("APFS", "APFS", 200)], &["ANATHEMA".into()]), vec![crate::model::UNFINISHED]);
-        assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("APFS", "APFS", 200)], &["EFI".into(), "ANATHEMA".into()]), vec![crate::model::UNFINISHED]);
+        let named = |mut x: Part, n: &str| {
+            x.name = n.into();
+            x
+        };
+        let final_two = || vec![named(p("EFI system", "FAT32", 1), crate::gpt::NAME_ESP), named(p("APFS", "APFS", 200), crate::gpt::NAME_MACOS)];
+        assert_eq!(systems(&final_two(), &["ANATHEMA".into()]), vec![crate::model::UNFINISHED]);
+        assert_eq!(systems(&final_two(), &["EFI".into(), "ANATHEMA".into()]), vec![crate::model::UNFINISHED]);
         assert_eq!(systems(&[p("Microsoft basic data", "NTFS", 100), p("Linux filesystem", "ext4", 100)], &["EFI/MICROSOFT".into(), "EFI/FEDORA".into()]), vec!["Windows", "Fedora"]);
         assert!(systems(&[p("Linux", "ext4", 1)], &[]).is_empty(), "a small data partition is not a system");
         // the installer's own half-made layout, whatever is in its partitions by now
-        let mut build = p("Linux LUKS", "", 300);
-        build.name = crate::gpt::NAME_BUILD.into();
-        assert_eq!(systems(&[p("Linux filesystem", "FAT32", 1), p("Linux filesystem", "APFS", 200), build], &["ANATHEMA".into()]), vec![crate::model::UNFINISHED]);
+        let half = || vec![named(p("Linux filesystem", "FAT32", 1), crate::gpt::NAME_ESP), named(p("Linux filesystem", "APFS", 200), crate::gpt::NAME_MACOS), named(p("Encrypted Linux", "", 300), crate::gpt::NAME_BUILD)];
+        assert_eq!(systems(&half(), &["ANATHEMA".into()]), vec![crate::model::UNFINISHED]);
+        // ... beside a Linux whose boot partition has no EFI/BOOT: the Linux is still listed, and the drive is not "only" ours
+        let mut beside = vec![p("EFI system", "FAT32", 1), p("Linux filesystem", "ext4", 200)];
+        beside.extend(half());
+        assert_eq!(systems(&beside, &["EFI".into(), "EFI/UBUNTU".into(), "ANATHEMA".into()]), vec!["Ubuntu", crate::model::UNFINISHED]);
+        // ... beside a finished Anathema (all five partitions carry our names)
+        let mut five = final_two();
+        five.extend(half());
+        assert_eq!(systems(&five, &["EFI".into(), "EFI/BOOT".into(), "ANATHEMA".into()]), vec!["macOS (Anathema)", crate::model::UNFINISHED]);
+        // our two final partitions beside a Linux that has no EFI/BOOT: not "unfinished", whatever the loader check says
+        let mut mixed = final_two();
+        mixed.push(p("Linux filesystem", "ext4", 200));
+        assert_eq!(systems(&mixed, &["EFI".into(), "EFI/UBUNTU".into(), "ANATHEMA".into()]), vec!["macOS (Anathema)", "Ubuntu"]);
+    }
+
+    #[test]
+    fn a_blank_drive_is_zero_everywhere_and_readable() {
+        let dir = std::env::temp_dir().join(format!("anathema-blank-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usb.img");
+        let size = 64 * MIB;
+        let make = || {
+            let f = File::create(&path).unwrap();
+            f.set_len(size).unwrap();
+            f
+        };
+        make();
+        assert!(blank_file(&File::open(&path).unwrap(), size));
+        // something in the first megabyte (a table or a header), the last (a backup table), or only in the middle
+        // (a VeraCrypt or dm-crypt volume, a RAID member): not blank
+        for at in [100, size - 100, size / 17 * 5 + 4096] {
+            let f = make();
+            f.write_all_at(&[1], at).unwrap();
+            assert!(!blank_file(&File::open(&path).unwrap(), size), "a byte at {at}");
+        }
+        // a drive that cannot be read in full counts as not blank
+        let f = make();
+        f.set_len(size / 2).unwrap();
+        assert!(!blank_file(&File::open(&path).unwrap(), size));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

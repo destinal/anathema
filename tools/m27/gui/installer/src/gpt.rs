@@ -78,15 +78,22 @@ impl GptPart {
     }
 }
 
-fn header(sectors: u64, disk_guid: [u8; 16], entries: &[u8], this: u64, other: u64, entries_lba: u64) -> Vec<u8> {
+/// The usable range of a table: its first and last sector, as the header says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Range {
+    first: u64,
+    last: u64,
+}
+
+fn header(disk_guid: [u8; 16], entries: &[u8], this: u64, other: u64, entries_lba: u64, range: Range) -> Vec<u8> {
     let mut h = vec![0u8; 512];
     h[0..8].copy_from_slice(b"EFI PART");
     h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
     h[12..16].copy_from_slice(&92u32.to_le_bytes());
     h[24..32].copy_from_slice(&this.to_le_bytes());
     h[32..40].copy_from_slice(&other.to_le_bytes());
-    h[40..48].copy_from_slice(&(2 + ENTRY_SECTORS).to_le_bytes());
-    h[48..56].copy_from_slice(&(sectors - 2 - ENTRY_SECTORS).to_le_bytes());
+    h[40..48].copy_from_slice(&range.first.to_le_bytes());
+    h[48..56].copy_from_slice(&range.last.to_le_bytes());
     h[56..72].copy_from_slice(&disk_guid);
     h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
     h[80..84].copy_from_slice(&(ENTRIES as u32).to_le_bytes());
@@ -99,8 +106,12 @@ fn header(sectors: u64, disk_guid: [u8; 16], entries: &[u8], this: u64, other: u
 
 /// Protective MBR, primary header and entries (34 sectors), and entries and backup header (33 sectors), for the
 /// given entry array.
-fn assemble(sectors: u64, disk_guid: [u8; 16], entries: &[u8]) -> (Vec<u8>, Vec<u8>) {
+fn assemble(sectors: u64, disk_guid: [u8; 16], entries: &[u8], range: Range, mbr: Option<&[u8]>) -> (Vec<u8>, Vec<u8>) {
     let mut front = vec![0u8; 512];
+    if let Some(m) = mbr {
+        // an existing drive keeps its sector 0 exactly (boot code of another system, its own protective entry)
+        front.copy_from_slice(&m[..512]);
+    } else {
     // the protective MBR: one partition of type EE over the whole disk
     front[446 + 1..446 + 4].copy_from_slice(&[0x00, 0x02, 0x00]);
     front[446 + 4] = 0xEE;
@@ -109,10 +120,11 @@ fn assemble(sectors: u64, disk_guid: [u8; 16], entries: &[u8]) -> (Vec<u8>, Vec<
     front[446 + 12..446 + 16].copy_from_slice(&((sectors - 1).min(0xFFFF_FFFF) as u32).to_le_bytes());
     front[510] = 0x55;
     front[511] = 0xAA;
-    front.extend(header(sectors, disk_guid, entries, 1, sectors - 1, 2));
+    }
+    front.extend(header(disk_guid, entries, 1, sectors - 1, 2, range));
     front.extend(entries);
     let mut back = entries.to_vec();
-    back.extend(header(sectors, disk_guid, entries, sectors - 1, 1, sectors - 1 - ENTRY_SECTORS));
+    back.extend(header(disk_guid, entries, sectors - 1, 1, sectors - 1 - ENTRY_SECTORS, range));
     (front, back)
 }
 
@@ -122,7 +134,7 @@ pub fn gpt(sectors: u64, disk_guid: [u8; 16], parts: &[GptPart]) -> (Vec<u8>, Ve
     for (i, p) in parts.iter().enumerate() {
         entries[i * ENTRY..(i + 1) * ENTRY].copy_from_slice(&p.entry());
     }
-    assemble(sectors, disk_guid, &entries)
+    assemble(sectors, disk_guid, &entries, Range { first: 2 + ENTRY_SECTORS, last: sectors - 2 - ENTRY_SECTORS }, None)
 }
 
 /// One used entry of an existing table.
@@ -157,6 +169,8 @@ pub struct Table {
     pub first_usable: u64,
     pub last_usable: u64,
     entries: Vec<u8>,
+    /// sector 0 as it was read: written back as it is, never rebuilt
+    mbr: Vec<u8>,
 }
 
 fn u64_at(b: &[u8], at: usize) -> u64 {
@@ -198,6 +212,10 @@ impl Table {
         if front[510] != 0x55 || front[511] != 0xAA {
             return Err("no protective MBR".into());
         }
+        // a hybrid MBR (real partitions in the MBR next to the GPT) is another system's own arrangement: not ours to change
+        if (0..4).any(|i| !matches!(front[446 + 16 * i + 4], 0x00 | 0xEE)) {
+            return Err("a hybrid MBR".into());
+        }
         let (pe, be) = (&front[1024..1024 + ENTRY_BYTES], &back[..ENTRY_BYTES]);
         check_header(&front[512..1024], pe, 1, sectors)?;
         check_header(&back[ENTRY_BYTES..ENTRY_BYTES + 512], be, sectors - 1, sectors)?;
@@ -205,7 +223,7 @@ impl Table {
         if pe != be || p[56..72] != b[56..72] || p[40..56] != b[40..56] || u64_at(p, 72) != 2 || u64_at(b, 72) != sectors - 1 - ENTRY_SECTORS {
             return Err("the two copies of the GPT differ".into());
         }
-        let t = Table { sectors, disk_guid: p[56..72].try_into().unwrap(), first_usable: u64_at(p, 40), last_usable: u64_at(p, 48), entries: pe.to_vec() };
+        let t = Table { sectors, disk_guid: p[56..72].try_into().unwrap(), first_usable: u64_at(p, 40), last_usable: u64_at(p, 48), entries: pe.to_vec(), mbr: front[..512].to_vec() };
         // every entry sane: inside the usable range, not overlapping another
         let used = t.used();
         for e in &used {
@@ -267,7 +285,7 @@ impl Table {
     }
 
     pub fn write_bytes(&self) -> (Vec<u8>, Vec<u8>) {
-        assemble(self.sectors, self.disk_guid, &self.entries)
+        assemble(self.sectors, self.disk_guid, &self.entries, Range { first: self.first_usable, last: self.last_usable }, Some(&self.mbr))
     }
 }
 
@@ -332,6 +350,43 @@ mod tests {
         for n in 1..=3 {
             assert_eq!(before.raw_entry(n), after.raw_entry(n));
         }
+    }
+
+    /// A drive as `sfdisk` makes it: first usable sector 2048, GRUB's boot code in sector 0, the protective entry.
+    fn sfdisk_drive(hybrid: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let parts = [p(LINUX_GUID, 2048, 400_000, "root", 5)];
+        let mut entries = vec![0u8; ENTRY_BYTES];
+        entries[..ENTRY].copy_from_slice(&parts[0].entry());
+        let mut mbr = vec![0u8; 512];
+        for (i, b) in mbr[..440].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7) | 1;
+        }
+        mbr[446 + 4] = if hybrid { 0x07 } else { 0xEE };
+        mbr[446 + 8] = 1;
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+        let (f, b) = assemble(SECT, [4; 16], &entries, Range { first: 2048, last: SECT - 34 }, Some(&mbr));
+        (f, b, mbr)
+    }
+
+    #[test]
+    fn a_drive_made_by_sfdisk_keeps_its_range_and_its_sector_zero() {
+        let (f, b, mbr) = sfdisk_drive(false);
+        let before = Table::parse(&f, &b, SECT).unwrap();
+        assert_eq!((before.first_usable, before.last_usable), (2048, SECT - 34));
+        let mut t = before.clone();
+        let nums: Vec<u32> = ours(810_000).iter().map(|x| t.add(x).unwrap()).collect();
+        let (f2, b2) = t.write_bytes();
+        assert_eq!(&f2[..512], &mbr[..], "sector 0 is exactly what it was");
+        let after = Table::parse(&f2, &b2, SECT).unwrap();
+        assert_eq!((after.first_usable, after.last_usable), (2048, SECT - 34), "the usable range is not rewritten");
+        assert!(others_unchanged(&before, &after, &[], &nums), "no false alarm after the write");
+    }
+
+    #[test]
+    fn a_hybrid_mbr_is_refused() {
+        let (f, b, _) = sfdisk_drive(true);
+        assert!(Table::parse(&f, &b, SECT).unwrap_err().contains("hybrid"));
     }
 
     #[test]

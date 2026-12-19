@@ -485,8 +485,8 @@ impl Platform for Sim {
     fn erase_unfinished(&self, disk: &Disk, note: Note) -> Result<(), String> {
         let now = self.disks();
         let cur = now.iter().find(|d| d.id == disk.id).ok_or("the disk is no longer there")?;
-        if !cur.same_as(disk) || !cur.is_unfinished() {
-            return Err("the drive no longer holds only an unfinished installation".into());
+        if !cur.same_as(disk) || !(cur.is_unfinished() || cur.stopped_beside()) {
+            return Err("the drive no longer holds an unfinished installation".into());
         }
         note("erasing the unfinished installation");
         self.pause(1.0);
