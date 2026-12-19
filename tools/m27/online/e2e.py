@@ -67,6 +67,19 @@ def translation_rate(log):
     return total / ((float(b.group(1)) - float(a.group(1))) / 60)
 
 
+def check_saved_logs(stick, reasons):
+    """The installer copies its log to logs/ on the stick's FAT partition. Check one per reason, and that no password is in them."""
+    fat = f"{stick}@@{partitions(stick)[0]['start'] * 512}"
+    names = sh("mdir", "-b", "-i", fat, "::logs").split()
+    for reason in reasons:
+        match = [n for n in names if re.fullmatch(rf"::/?logs/anathema-\d{{8}}-\d{{6}}-{reason}\.log", n, re.I)]
+        assert match, f"no {reason} log on the stick: {names}"
+        text = sh("mtype", "-i", fat, match[0])
+        assert PASSWORD not in text, f"the password is in {match[0]}"
+        assert "[" in text and "s]" in text, f"{match[0]} has no installer lines"
+    print(f"stick logs: {', '.join(n.rsplit('/', 1)[-1] for n in names)} (password not present)")
+
+
 def partitions(path):
     return json.loads(sh("sfdisk", "--json", str(path)))["partitiontable"]["partitions"]
 
@@ -132,6 +145,8 @@ def main():
     ap.add_argument("--smp", type=int, default=4)
     ap.add_argument("--log", type=Path, default=Path("e2e-console.log"))
     ap.add_argument("--beside", action="store_true", help="the disk already holds a Windows-like layout; use menu 8")
+    ap.add_argument("--existing", action="store_true", help="the target file already exists (for example after interrupt.py): use it as it is")
+    ap.add_argument("--rw-stick", action="store_true", help="attach a writable copy of the image and check the logs/ the installer saves on it")
     a = ap.parse_args()
     if subprocess.run(["pgrep", "-f", "^qemu-system"], stdout=subprocess.DEVNULL).returncode != 1:
         raise SystemExit("QEMU slot unavailable")
@@ -139,9 +154,13 @@ def main():
         make_windows_disk(a.target, a.size_gib)
         kept_before = partitions(a.target)
         prints_before = fingerprint(a.target, kept_before)
-    else:
+    elif not a.existing:
         with a.target.open("xb") as f:
             f.truncate(a.size_gib << 30)
+    stick = a.image
+    if a.rw_stick:
+        stick = a.target.with_suffix(".stick.img")
+        shutil.copyfile(a.image, stick)
     nvram = a.target.with_suffix(".vars.fd")
     shutil.copyfile(a.vars, nvram)
     with tempfile.TemporaryDirectory() as tmp, socket.socket() as listener, a.log.open("wb") as log:
@@ -153,7 +172,7 @@ def main():
                 "-serial", f"tcp:127.0.0.1:{listener.getsockname()[1]}",
                 "-drive", f"if=pflash,format=raw,readonly=on,file={a.code}",
                 "-drive", f"if=pflash,format=raw,file={nvram}",
-                "-device", "qemu-xhci", "-drive", f"if=none,id=stick,readonly=on,format=raw,file={a.image}",
+                "-device", "qemu-xhci", "-drive", f"if=none,id=stick,{'' if a.rw_stick else 'readonly=on,'}format=raw,file={stick}",
                 "-device", "usb-storage,drive=stick,bootindex=1",
                 "-drive", f"if=none,id=target,format=raw,file={a.target},cache=unsafe",
                 "-device", "nvme,serial=ANATHEMA0001,drive=target,bootindex=2",
@@ -217,6 +236,8 @@ def main():
             assert fingerprint(a.target, kept_before) == prints_before, "an existing partition's bytes changed"
             print(f"beside check: {len(kept_before)} existing partitions identical (table entries and bytes); "
                   f"{len(after) - len(kept_before)} entries added (ours: ESP + macOS; the build partition is removed)")
+        if a.rw_stick:
+            check_saved_logs(stick, ("done", "poweroff"))
         rate = translation_rate(a.log)
         print(f"translation: {rate:.0f} programs/min" if rate else "translation rate not found in the log")
         # Cranelift runs at about 14 programs/min per core here; the C backend at about 1/min in total. The floor scales
