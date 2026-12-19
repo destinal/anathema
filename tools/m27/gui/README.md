@@ -27,7 +27,8 @@ Pictures from `anathema-installer --shots` (the simulated PC and the fake core, 
 | A whole installation | seen in QEMU several times (2026-12-18/19), each followed by the installed disk starting to the login window and the desktop, twice in a row. The last of them (installer `d6861d4`) used main's own engine and nothing else; the earlier ones used an engine with extra commits that are not on main. On the real PC the first run ended at 84 % when the PC switched itself off (heat or power supply suspected); the installer has since learned to watch temperatures and to keep its log on the drive |
 | Debug port and its client | works in QEMU, on a desktop (`--headless … --debug-port`) and from another PC on the same network against the real PC |
 | Tests | `cargo test`: 32 unit tests, 18 UI tests (flow, safety, fuzzed input, secrets, a hot PC, steps side by side, a processor macOS will not start on); `e2e.py` for the whole thing in QEMU, with a bystander drive, two starts of the installed system and a stop test |
-| Not done | installing beside another system (the text installer can); carrying on after a power cut; the UI surviving its own crash; `image/build.sh` run from an empty folder |
+| Beside other systems, start over, log on the stick, blank USB | written and unit/UI tested against the simulated PC (`--sim room`, `unfinished`, `blankusb`, `nostick`); the Linux side (`platform/linux/target.rs`) compiles for x86_64 but has **not** yet been run in QEMU or on a PC: that needs the e2e run. Shared partition layout with the text installer: names `Anathema EFI`, `Anathema macOS`, `Anathema build`; a drive that is exactly those three, or the final two-entry table without `EFI/BOOT/BOOTX64.EFI`, is offered as "unfinished" and erased after a typed question. Beside needs a gap (or one empty partition) of at least about 106 GiB, adds three entries and a BootNext only (never BootOrder), and checks that every other entry is byte for byte unchanged before and after. The boot partition is 512 MiB for new installs (the text installer still uses 200 MiB) |
+| Not done | shrinking or moving other systems' partitions; carrying on after a power cut; the UI surviving its own crash; `image/build.sh` run from an empty folder |
 
 Every one of these installations was made with a test image: the translator's runtime objects were built on
 Linux and accepted with the core's `--allow-dev-rt` (see "Build the image"). This table is changed only by what
@@ -64,7 +65,7 @@ cargo test
 ```
 
 `--sim` takes a scenario: `net=wired|wifi|nodhcp|blocked|nodns|b43|wl|none`, `disks=none`, `speed=N` (how many
-times faster than real the fake core replays), `fail=catalog|download|aot|…`, `weak`, `newcpu` (an Intel processor the macOS kernel does not know), `battery`, `leak`.
+times faster than real the fake core replays), `fail=catalog|download|aot|…`, `weak`, `newcpu` (an Intel processor the macOS kernel does not know), `battery`, `leak`, and drive layouts `room` (a Windows PC with 220 GiB free), `unfinished` (a second drive holding our half-made layout), `blankusb` (adds an empty 128 GB USB drive), `nostick` (the installer cannot find its own stick to save the log on).
 
 The fake core (`installer/src/bin/anathema-fake-core.rs`) takes the real core's commands and replays event
 streams recorded from real runs (`fakecore/*.rec`, made by `fakecore/make-recordings.py`). Its licence text,
