@@ -6,6 +6,16 @@ does not replace it. It drives the same `anathema-core` and keeps its safety rul
 [DESIGN.md](DESIGN.md); what it adds to the shared design system is in
 [DESIGN-GAPS-PROPOSAL.md](DESIGN-GAPS-PROPOSAL.md).
 
+## What it looks like
+
+Pictures from `anathema-installer --shots` (the simulated PC and the fake core, 1280x800):
+
+| | |
+|---|---|
+| ![Welcome](docs/01-welcome.png) | ![Check this PC](docs/14-this-pc.png) |
+| ![The erase question](docs/20-disk-erase-confirm.png) | ![Installing](docs/25-install-translate.png) |
+| ![Slowed to keep the PC cool](docs/25b-install-cooling.png) | ![Done](docs/30-done.png) |
+
 ## Status
 
 | Part | State |
@@ -14,7 +24,7 @@ does not replace it. It drives the same `anathema-core` and keeps its safety rul
 | Boot image (Buildroot 2026.11, kernel 7.3.7, Ubuntu's driver set, firmware with its licences) | seen in QEMU with OVMF: from the USB stick image and by PXE (one EFI file), 1280x800 and 1920x1080; netbooted on one real PC (a 2014 Dell desktop: UI, wired network, drive screen, download, unpack and translation ran; see below) |
 | Network | seen in QEMU: wired DHCP without a question; the Wi-Fi wizard against a simulated adapter (mac80211_hwsim: scan, wrong password, WPA2 join); the Broadcom b43 firmware fetch with a pretended chip. Not tried: a real Wi-Fi adapter, a real iPhone or Android phone |
 | Drives | seen in QEMU: NVMe and SATA, an empty drive, one with an earlier install, one with an unfinished install; the stick refused as the installer's own; a second drive that was not chosen came out byte for byte the same |
-| A whole installation | seen in QEMU several times (2026-12-18/19), each followed by the installed disk starting to the login window and the desktop, twice in a row. On the real PC the first run ended at 84 % when the PC switched itself off (heat or power supply suspected); the installer has since learned to watch temperatures and to keep its log on the drive |
+| A whole installation | seen in QEMU several times (2026-12-18/19), each followed by the installed disk starting to the login window and the desktop, twice in a row. The last of them (installer `d6861d4`) used main's own engine and nothing else; the earlier ones used an engine with extra commits that are not on main. On the real PC the first run ended at 84 % when the PC switched itself off (heat or power supply suspected); the installer has since learned to watch temperatures and to keep its log on the drive |
 | Debug port and its client | works in QEMU, on a desktop (`--headless … --debug-port`) and from another PC on the same network against the real PC |
 | Tests | `cargo test`: 32 unit tests, 14 UI tests (flow, safety, fuzzed input, secrets, a hot PC, steps side by side); `e2e.py` for the whole thing in QEMU, with a bystander drive, two starts of the installed system and a stop test |
 | Not done | installing beside another system (the text installer can); carrying on after a power cut; the UI surviving its own crash; `image/build.sh` run from an empty folder |
