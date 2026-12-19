@@ -168,6 +168,10 @@ pub fn load_drivers() -> Vec<String> {
             loaded.push(n.to_string());
         }
     }
+    // PHY drivers first: a NIC driver that finds its PHY without one gives up at probe time
+    for m in fs::read_to_string(format!("{kdir}/xhv-preload")).unwrap_or_default().split_whitespace() {
+        load(&m.replace('-', "_"), &paths, &deps, &mut tried, &mut loaded);
+    }
     for _round in 0..6 {
         let mut want: Vec<String> = Vec::new();
         for bus in fs::read_dir("/sys/bus").into_iter().flatten().flatten() {

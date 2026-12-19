@@ -215,7 +215,9 @@ def sign(lab, path):
 
 
 # roots of the imager's module set: Ethernet chips of desktop PCs, VMs, NVMe and USB disks; their deps come along
-IMAGER_MODULES = ["e1000e", "e1000", "igb", "igc", "r8169", "alx", "atl1c", "atl1e", "tg3", "sky2", "bnx2", "virtio_net",
+# PHY drivers some NIC drivers need already loaded when they probe (r8169 refuses a Realtek PHY without realtek.ko)
+IMAGER_PRELOAD = ["realtek"]
+IMAGER_MODULES = IMAGER_PRELOAD + ["e1000e", "e1000", "igb", "igc", "r8169", "alx", "atl1c", "atl1e", "tg3", "sky2", "bnx2", "virtio_net",
                   "nvme", "usb_storage", "uas", "ahci", "sd_mod", "virtio_blk", "xhci_pci", "ehci_pci", "virtio_pci"]
 
 
@@ -283,6 +285,7 @@ def imager_build(lab, a):
         entries.append((f"lib/firmware/rtl_nic/{os.path.basename(fw)}", 0o100644, open(fw, "rb").read()))
     entries.append((f"lib/modules/{kver}/modules.dep", 0o100644, ("\n".join(deplines) + "\n").encode()))
     entries.append((f"lib/modules/{kver}/modules.alias", 0o100644, "".join(aliases).encode()))
+    entries.append((f"lib/modules/{kver}/xhv-preload", 0o100644, ("\n".join(m for m in IMAGER_PRELOAD if m in want) + "\n").encode()))
     work = os.path.join(lab, "imager", "uki")
     os.makedirs(work, exist_ok=True)
     open(os.path.join(work, "initrd"), "wb").write(cpio_newc(entries))

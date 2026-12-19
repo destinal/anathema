@@ -456,6 +456,7 @@ fn main() {
         }
         sys::hold(600);
     }
+    net::arm_wol();
     say!("imager: done after {:.0} s; powering off in 5 s", t0.elapsed().as_secs_f64());
     std::thread::sleep(Duration::from_secs(5));
     sys::power_off();

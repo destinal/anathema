@@ -87,6 +87,32 @@ fn set_addr(ifname: &str, ip: [u8; 4], mask: [u8; 4]) -> bool {
     }
 }
 
+/// Before Linux powers the PC off: arm Wake-on-LAN (magic packet) on every interface. The NIC drivers otherwise
+/// leave it disarmed at shutdown, and the lab could not wake the PC again without a mains cut.
+pub fn arm_wol() {
+    const SIOCETHTOOL: c_ulong = 0x8946;
+    const ETHTOOL_SWOL: u32 = 0x6;
+    const WAKE_MAGIC: u32 = 1 << 5;
+    for e in fs::read_dir("/sys/class/net").into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name == "lo" {
+            continue;
+        }
+        // struct ethtool_wolinfo { cmd, supported, wolopts, sopass[6] }
+        let mut wol = [0u8; 20];
+        wol[0..4].copy_from_slice(&ETHTOOL_SWOL.to_ne_bytes());
+        wol[8..12].copy_from_slice(&WAKE_MAGIC.to_ne_bytes());
+        unsafe {
+            let fd = socket(AF_INET, SOCK_DGRAM, 0);
+            let mut r = ifreq(&name);
+            r.data[..8].copy_from_slice(&(wol.as_mut_ptr() as u64).to_ne_bytes());
+            let rc = ioctl(fd, SIOCETHTOOL, &mut r);
+            close(fd);
+            say!("imager: wake-on-lan (magic) on {}: {}", name, if rc == 0 { "armed" } else { "not supported" });
+        }
+    }
+}
+
 fn csum(d: &[u8]) -> u16 {
     let mut s: u32 = 0;
     for c in d.chunks(2) {
