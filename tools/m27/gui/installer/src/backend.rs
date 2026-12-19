@@ -1020,7 +1020,7 @@ fn ticker(run: &Run, done: &AtomicBool) {
     let mut last = Instant::now();
     let mut n = 0u32;
     let mut cooling = crate::cooling::Cooling::default();
-    let mut speed_warned = false;
+    let mut no_speed_control = false;
     while !done.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(250));
         let dt = last.elapsed().as_secs_f64() * sh.platform.time_scale();
@@ -1036,11 +1036,18 @@ fn ticker(run: &Run, done: &AtomicBool) {
             let sensors = sh.platform.sensors();
             let tight = sensors.tightest().map(|(room, r)| (room, r.clone()));
             let before = cooling;
-            if cooling.step(tight.as_ref().map(|t| t.0), sh.now()) {
-                if cooling.speed != before.speed && !sh.platform.set_speed(cooling.speed) && !speed_warned {
-                    speed_warned = true;
-                    sh.log("warn", "cooling: this PC gives no control over its processor's speed; the work is paused instead when it gets close to its limit");
+            let mut changed = cooling.step(tight.as_ref().map(|t| t.0), sh.now());
+            if cooling.speed != before.speed && (no_speed_control || !sh.platform.set_speed(cooling.speed)) {
+                // a PC whose processor cannot be told to run slower: nothing is claimed that is not done, and the
+                // pause near the limit is what protects it
+                if !no_speed_control {
+                    no_speed_control = true;
+                    sh.log("warn", format!("cooling: {}; this PC gives no control over its processor's speed, so the work is paused when it gets close to its limit and nothing is done before", sensors.line()));
                 }
+                cooling.speed = 100;
+                changed = cooling.paused != before.paused;
+            }
+            if changed {
                 if cooling.paused != before.paused {
                     sh.core.pause(cooling.paused);
                 }
@@ -1049,7 +1056,9 @@ fn ticker(run: &Run, done: &AtomicBool) {
                     (false, 100) => "back to full speed".to_string(),
                     (false, p) => format!("the processor is held to {p} % of its speed"),
                 };
-                sh.log(if cooling.active() { "warn" } else { "info" }, format!("cooling: {}; {what}", sensors.line()));
+                // a pause, and the first step down, are things to notice; the steps after it are routine
+                let notable = cooling.paused != before.paused || (!before.active() && cooling.active());
+                sh.log(if notable { "warn" } else { "info" }, format!("cooling: {}; {what}", sensors.line()));
             }
             sh.set(|s| {
                 s.install.cooling = cooling;

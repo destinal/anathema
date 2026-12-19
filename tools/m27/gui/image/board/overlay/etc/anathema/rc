@@ -58,6 +58,7 @@ mdev -d
 # pairing (the phone asks "Trust This Computer?"), after which the kernel's ipheth card gets its link.
 if [ -x /usr/sbin/usbmuxd ]; then
 	mkdir -p /var/lib/lockdown /var/run
-	usbmuxd -U root >/dev/null 2>&1 || say "usbmuxd did not start"
+	# it stays in the foreground by itself: put behind, so the start-up goes on (it once did not, and nothing came up)
+	usbmuxd -U root -l /run/anathema/usbmuxd.log </dev/null >/dev/null 2>&1 &
 fi
 say "drivers loaded: $(lsmod | wc -l) modules; network interfaces: $(ls /sys/class/net | tr '\n' ' ')"

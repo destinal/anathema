@@ -919,6 +919,15 @@ impl App {
             }
             w::text_nowrap(ui, Type::SysLabel, MUTED, parts.join(SEP));
         }
+        if i.phase == Phase::Running && i.cooling.active() {
+            // said plainly and without alarm: the installer is looking after the PC, and nothing is asked of anyone
+            let (title, text) = if i.cooling.paused {
+                ("Paused for a moment to let this PC cool down.", "It was getting hot. The installation carries on by itself in a minute or two. Nothing is wrong, and nothing is lost.")
+            } else {
+                ("Working a little slower to keep this PC cool.", "It was getting hot. This takes somewhat longer; nothing is wrong. Good airflow helps: keep the vents clear.")
+            };
+            w::notice(ui, Tone::Note, title, text, |_| {});
+        }
         // every step, those behind and those ahead
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -944,15 +953,6 @@ impl App {
                 mono_box(ui, &format!("Code: {}\n{}\n{}", f.code, f.text, f.hint), 0.0);
             }
             self.log_view(ui);
-        }
-        if i.phase == Phase::Running && i.cooling.active() {
-            // said plainly and without alarm: the installer is looking after the PC, and nothing is asked of anyone
-            let (title, text) = if i.cooling.paused {
-                ("Paused for a moment to let this PC cool down.", "It was getting hot. The installation carries on by itself in a minute or two. Nothing is wrong, and nothing is lost.")
-            } else {
-                ("Working a little slower to keep this PC cool.", "It was getting hot. This takes somewhat longer; nothing is wrong. Good airflow helps: keep the vents clear.")
-            };
-            w::notice(ui, Tone::Note, title, text, |_| {});
         }
         if i.phase == Phase::Running {
             w::para(ui, Type::Body, INK2, "Keep this PC awake and plugged in. Nothing more is needed from you until it is done.");

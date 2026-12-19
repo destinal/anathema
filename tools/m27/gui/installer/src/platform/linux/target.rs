@@ -383,7 +383,8 @@ pub fn previous_log() -> Option<String> {
         }
         let dir = Path::new(mnt).join(LOG_DIR);
         let mut text = String::new();
-        for name in ["installer.log", "kernel.log"] {
+        // the installer's own log last: it is what a reader wants the end of
+        for name in ["kernel.log", "installer.log"] {
             if let Ok(bytes) = fs::read(dir.join(name)) {
                 let tail = &bytes[bytes.len().saturating_sub(96 * 1024)..];
                 text.push_str(&format!("==== {name} on {} ({} bytes, the end of it) ====\n{}\n", d.model, bytes.len(), String::from_utf8_lossy(tail)));
