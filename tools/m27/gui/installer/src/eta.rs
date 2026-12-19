@@ -1,8 +1,14 @@
-//! How long is left. Each stage starts from what it took on the reference run (this installer's first full install,
-//! 2026-12-18: a QEMU guest with 8 threads on an NVMe drive, 1,335 s in all) scaled to this PC; as soon as a stage
-//! reports progress its own measured rate takes over, and a finished stage corrects the guesses for the ones after
-//! it. (The first reference was the text installer's 5,398 s run on 4 threads and a spinning disk; it made the first
-//! estimate half as long again as the truth on an SSD.)
+//! How long is left. Each stage starts from what it takes on the reference PC, scaled to this one; as soon as a
+//! stage reports progress its own measured rate takes over, and a finished stage corrects the guesses for the ones
+//! after it.
+//!
+//! The reference PC is a real one and not a fast one, so that the first figure a person reads is one their PC can
+//! keep: a 2014 desktop (Core i7-4790K, 8 threads, SATA SSD), from its runs of 2026-12-18. Measured there: unpack
+//! 648 s, translation 1,331 s with the engine of that day, putting together 97 s. The translation figure here is
+//! lower because the engine has since learned to translate the biggest programs first, one per core (about a third
+//! faster where both were measured, in QEMU); saving to the drive, the startup files and the finish are taken from
+//! QEMU runs on NVMe and stretched for SATA, until that PC has run them. A faster PC finishes sooner than first
+//! said, and the figure follows it down as soon as there is something to measure.
 
 use crate::model::{Stage, StageState};
 
@@ -32,14 +38,14 @@ pub const STAGES: &[Spec] = &[
     Spec { id: "prepare", title: "Preparing the drive…", class: Class::Fixed, reference: 2.0 },
     // 10.1 GB with the range fetch; before any measurement, a 100 Mbit/s line is assumed
     Spec { id: "download", title: "Downloading macOS from Apple…", class: Class::Net, reference: 860.0 },
-    Spec { id: "unpack", title: "Unpacking macOS…", class: Class::Disk, reference: 265.0 },
-    Spec { id: "translate", title: "Preparing macOS for this PC…", class: Class::Cpu, reference: 652.0 },
-    Spec { id: "assemble", title: "Putting the system together…", class: Class::Disk, reference: 80.0 },
-    Spec { id: "volume", title: "Saving macOS to the drive…", class: Class::Disk, reference: 150.0 },
-    Spec { id: "boot", title: "Preparing the startup files…", class: Class::Fixed, reference: 10.0 },
+    Spec { id: "unpack", title: "Unpacking macOS…", class: Class::Disk, reference: 650.0 },
+    Spec { id: "translate", title: "Preparing macOS for this PC…", class: Class::Cpu, reference: 900.0 },
+    Spec { id: "assemble", title: "Putting the system together…", class: Class::Disk, reference: 100.0 },
+    Spec { id: "volume", title: "Saving macOS to the drive…", class: Class::Disk, reference: 250.0 },
+    Spec { id: "boot", title: "Preparing the startup files…", class: Class::Fixed, reference: 40.0 },
     // the core writes the volume straight onto its partition (build --target), so what is left here is the boot
     // partition and the partition table
-    Spec { id: "write", title: "Finishing the drive…", class: Class::Fixed, reference: 5.0 },
+    Spec { id: "write", title: "Finishing the drive…", class: Class::Fixed, reference: 8.0 },
 ];
 
 /// Which installer stage a step of the core belongs to.
@@ -63,8 +69,8 @@ pub fn closes_stage(step: &str) -> bool {
 }
 
 const REFERENCE_THREADS: f64 = 8.0;
-/// The reference run sat on an NVMe drive. Until this PC's drive has been measured it is taken to be as fast; the
-/// first disk-bound stage that finishes says what it really is.
+/// The reference PC has a SATA SSD. Until this PC's drive has been measured it is taken to be like it; the first
+/// disk-bound stage that finishes says what it really is (an NVMe drive: well under half).
 const DISK_GUESS: f64 = 1.0;
 
 pub struct Estimator {
