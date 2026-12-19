@@ -535,8 +535,10 @@ fn biosdisk(srv: &str, m: &Manifest, ds: &[Disk], log: &mut String) -> Result<()
     let mut layout = String::new();
     partitions(&dev, &mut layout);
     let _ = writeln!(log, "before:\n{layout}");
-    if !layout.to_ascii_lowercase().contains("anathema") {
-        return Err(format!("{} shows no Anathema partition or label; writing nothing", d.name));
+    // Anathema's stick, or one this mode already made (BIOSUPDATE, the lab's FreeDOS disk FDLAB)
+    let l = layout.to_ascii_lowercase();
+    if !(l.contains("anathema") || l.contains("biosupdate") || l.contains("fdlab")) {
+        return Err(format!("{} shows no Anathema/BIOSUPDATE/FDLAB partition or label; writing nothing", d.name));
     }
     wipe_tables_on(m, ds, log, true)?;
     write_image(srv, m, ds, log)?;

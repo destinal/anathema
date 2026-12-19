@@ -38,12 +38,27 @@ def end_one_shot(lab):
             return
         tftp = os.path.join(lab, "tftp")
         keep = os.path.join(tftp, "xboot.efi")
+        boot = os.path.join(tftp, "BOOTX64.EFI")
         if os.path.exists(keep):
-            shutil.copyfile(keep, os.path.join(tftp, "BOOTX64.EFI"))
+            shutil.copyfile(keep, boot)
             what = "is xboot again"
         else:
-            os.unlink(os.path.join(tftp, "BOOTX64.EFI"))
+            if os.path.exists(boot):
+                os.unlink(boot)
             what = "removed (next PXE falls through to disk)"
+        # legacy side (legacy-imager-arm): the imager's own Linux is not booted twice; either the prepared follow-up
+        # config (chain-load a disk) takes its place, or lpxelinux.0 goes away
+        cfg = os.path.join(tftp, "pxelinux.cfg")
+        if os.path.exists(os.path.join(tftp, "imager-linux")):
+            if os.path.exists(os.path.join(cfg, "next")):
+                os.replace(os.path.join(cfg, "next"), os.path.join(cfg, "default"))
+                logp = os.path.join(lab, "netboot", "dnsmasq.log")
+                pos = os.path.getsize(logp) if os.path.exists(logp) else 0
+                open(os.path.join(lab, "netboot", "chain-armed"), "w").write(f"chain {pos}\n")
+                what += "; legacy: pxelinux now chain-loads the written disk (one shot)"
+            elif os.path.exists(os.path.join(tftp, "lpxelinux.0")):
+                os.unlink(os.path.join(tftp, "lpxelinux.0"))
+                what += "; legacy: lpxelinux.0 removed"
         os.unlink(flag)
         print(f"{datetime.datetime.now():%H:%M:%S} one-shot imaging boot taken: BOOTX64.EFI {what}", flush=True)
 
@@ -61,47 +76,37 @@ def end_live_shot(lab):
 
 
 def watch_efi_shot(lab):
-    """One-shot for a plain EFI program (netboot.py efi-arm): nothing of it comes over HTTP, so the end is dnsmasq's
-    log line for a complete TFTP transfer of BOOTX64.EFI after the arm time (an aborted size probe does not count)."""
+    """One-shots that end on a TFTP transfer (nothing of them comes over HTTP), from dnsmasq's log after the arm
+    point: efi-armed (netboot.py efi-arm) ends at a complete BOOTX64.EFI and removes it; chain-armed (after a
+    legacy imager run) ends at chain.c32 and removes lpxelinux.0. An aborted size probe does not count."""
     import time
-    flag = os.path.join(lab, "netboot", "efi-armed")
     log = os.path.join(lab, "netboot", "dnsmasq.log")
+    shots = (("efi-armed", "BOOTX64\\.EFI", ("BOOTX64.EFI",)), ("chain-armed", "chain\\.c32", ("lpxelinux.0",)))
     while True:
         time.sleep(1)
-        try:
-            pos = int(open(flag).read().split()[1])
-        except (OSError, IndexError, ValueError):
-            continue
-        try:
-            with open(log, "rb") as f:
-                f.seek(pos)
-                new = f.read().decode(errors="replace")
-        except OSError:
-            continue
-        m = re.search(r"dnsmasq-tftp\[\d+\]: sent \S*/BOOTX64\.EFI to (\S+)", new)
-        if not m:
-            continue
-        with LOCK:
-            boot = os.path.join(lab, "tftp", "BOOTX64.EFI")
-            if os.path.exists(boot):
-                os.unlink(boot)
-            if os.path.exists(flag):
-                os.unlink(flag)
-        print(f"{datetime.datetime.now():%H:%M:%S} one-shot EFI boot taken by {m.group(1)}: BOOTX64.EFI removed, "
-              "next PXE falls through to disk", flush=True)
-
-
-def end_dos_shot(lab):
-    flag = os.path.join(lab, "netboot", "dos-armed")
-    with LOCK:
-        if not os.path.exists(flag):
-            return
-        p = os.path.join(lab, "tftp", "lpxelinux.0")
-        if os.path.exists(p):
-            os.unlink(p)
-        os.unlink(flag)
-        print(f"{datetime.datetime.now():%H:%M:%S} one-shot DOS boot taken: lpxelinux.0 removed, next legacy PXE "
-              "falls through", flush=True)
+        for flagname, pat, remove in shots:
+            flag = os.path.join(lab, "netboot", flagname)
+            try:
+                pos = int(open(flag).read().split()[1])
+            except (OSError, IndexError, ValueError):
+                continue
+            try:
+                with open(log, "rb") as f:
+                    f.seek(pos)
+                    new = f.read().decode(errors="replace")
+            except OSError:
+                continue
+            m = re.search(r"dnsmasq-tftp\[\d+\]: sent \S*/" + pat + r" to (\S+)", new)
+            if not m:
+                continue
+            with LOCK:
+                for f in remove:
+                    if os.path.exists(os.path.join(lab, "tftp", f)):
+                        os.unlink(os.path.join(lab, "tftp", f))
+                if os.path.exists(flag):
+                    os.unlink(flag)
+            print(f"{datetime.datetime.now():%H:%M:%S} one-shot {flagname} taken by {m.group(1)}: {', '.join(remove)} removed, "
+                  "next PXE falls through", flush=True)
 
 
 def make_handler(lab, traces):

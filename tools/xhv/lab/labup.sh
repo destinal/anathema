@@ -5,8 +5,10 @@
 #   serlog dell                                 the FTDI cable, by its /dev/serial/by-id path (LAB_SERIAL)
 #   imagesrv                                     HTTP side of the netboot (LAB_ADDR:8090)
 #   plug sampling                                power.py power --watch, every 3 s, into LAB/logs/plug.log
-# The root part (dnsmasq proxy DHCP + TFTP and the nft table) stays a command the owner runs himself; this script
-# prints it. Nothing here touches the test PC's power.
+#   serve (sudo -n only)                         netboot.py serve: dnsmasq proxy DHCP + TFTP and the nft table
+# When sudo would ask for a password, serve stays a command the owner runs himself; this script prints it.
+# Stop serve with SIGINT to the pid in LAB/netboot/serve.pid (its cleanup removes the nft table). Nothing here
+# touches the test PC's power.
 #   XHV_LAB=... labup.sh            start what is missing, then show the state
 #   XHV_LAB=... labup.sh status     only show the state
 set -u
@@ -44,11 +46,20 @@ if [ "${1:-}" != status ]; then
 	fi
 	start "plug sampling" "$LAB/logs/plug.pid" "$LAB/logs/plug.log" \
 		env XHV_LAB="$LAB" "$HERE/power.py" power --watch 86400 --every 3
+	# the root part: proxy DHCP + TFTP (dnsmasq) and the nft table, through sudo; only without a password prompt
+	if ! alive "$LAB/netboot/serve.pid" && ! pgrep -x dnsmasq >/dev/null; then
+		if sudo -n true 2>/dev/null; then
+			start "serve" "$LAB/netboot/serve.pid" "$LAB/netboot/serve.log" \
+				env XHV_LAB="$LAB" "$HERE/netboot.py" serve --iface "${LAB_IFACE:-enp4s0}"
+		else
+			echo "serve: sudo needs a password here; the owner runs the command below"
+		fi
+	fi
 fi
 
 echo
 for f in "$LAB/matter/server.pid:matter-server" "$LAB/logs/serlog-dell.pid:serlog dell" \
-	"$LAB/netboot/imagesrv.pid:imagesrv" "$LAB/logs/plug.pid:plug sampling"; do
+	"$LAB/netboot/imagesrv.pid:imagesrv" "$LAB/logs/plug.pid:plug sampling" "$LAB/netboot/serve.pid:serve"; do
 	alive "${f%%:*}" && echo "up    ${f#*:}" || echo "DOWN  ${f#*:}"
 done
 pgrep -x dnsmasq >/dev/null && echo "up    dnsmasq (owner's serve)" || echo "DOWN  dnsmasq: the owner runs, in a terminal (sudo asked):"

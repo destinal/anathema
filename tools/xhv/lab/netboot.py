@@ -393,6 +393,37 @@ def dos_arm(lab, a):
           f"{hashlib.sha256(data).hexdigest()}) from http://{a.server}/live/{name}; UEFI clients are unaffected")
 
 
+def legacy_imager_arm(lab, a):
+    """The imager for a PC in legacy (CSM) boot: lpxelinux boots its kernel + initrd + command line (from the last
+    imager-build, LAB/imager/uki), so an armed `image` manifest runs on such a PC too. --then-chain-mbr SIG: once
+    the imager fetches its manifest, the pxelinux config switches to chain-loading the disk with that MBR
+    signature (the stick the imager is writing), one shot: lpxelinux.0 goes away once chain.c32 has been sent."""
+    sl = a.syslinux
+    uki = os.path.join(lab, "imager", "uki")
+    tftp = os.path.join(lab, "tftp")
+    for f in ("linux", "initrd", "cmdline"):
+        if not os.path.isfile(os.path.join(uki, f)):
+            sys.exit(f"{uki}/{f} missing: netboot.py imager-build first")
+    shutil.copyfile(os.path.join(uki, "linux"), os.path.join(tftp, "imager-linux"))
+    shutil.copyfile(os.path.join(uki, "initrd"), os.path.join(tftp, "imager-initrd"))
+    cmdline = open(os.path.join(uki, "cmdline")).read().rstrip("\0").strip()
+    for name, rel in (("ldlinux.c32", "bios/com32/elflink/ldlinux/ldlinux.c32"), ("chain.c32", "bios/com32/chain/chain.c32"),
+                      ("libcom32.c32", "bios/com32/lib/libcom32.c32"), ("libutil.c32", "bios/com32/libutil/libutil.c32")):
+        shutil.copyfile(os.path.join(sl, rel), os.path.join(tftp, name))
+    cfg = os.path.join(tftp, "pxelinux.cfg")
+    os.makedirs(cfg, exist_ok=True)
+    open(os.path.join(cfg, "default"), "w").write(
+        f"DEFAULT imager\nPROMPT 0\nTIMEOUT 0\nLABEL imager\n  KERNEL imager-linux\n  INITRD imager-initrd\n  APPEND {cmdline}\n")
+    nxt = os.path.join(cfg, "next")
+    if a.then_chain_mbr:
+        open(nxt, "w").write(f"DEFAULT disk\nPROMPT 0\nTIMEOUT 0\nLABEL disk\n  COM32 chain.c32\n  APPEND mbr:{a.then_chain_mbr}\n")
+    elif os.path.exists(nxt):
+        os.unlink(nxt)
+    shutil.copyfile(os.path.join(sl, "bios/core/lpxelinux.0"), os.path.join(tftp, "lpxelinux.0"))
+    print(f"armed (legacy): the next legacy PXE boot runs the imager's own Linux; then "
+          f"{'chain-loads the disk with MBR signature ' + a.then_chain_mbr if a.then_chain_mbr else 'nothing more'}")
+
+
 def live_arm(lab, a):
     """Netboots a Debian live-boot image (e.g. the online installer) unchanged: its own kernel and initrd wrapped
     with systemd-stub for PXE, its squashfs fetched over HTTP by live-boot (fetch=). One shot: once the squashfs
@@ -511,6 +542,24 @@ def biosdisk_build(lab, a):
     holding --exe at its root, for the allow-listed USB disk of --disk-bytes. Written as a head image (MBR +
     partition); the imager zeroes the stick's first and last MiB first (old GPTs), the rest is not written. The file's SHA-256 is checked before it goes in
     and again when read back out of the finished FAT image."""
+    if a.head_img:
+        # a finished disk image (e.g. the lab's FreeDOS disk with the flasher on it), written as it is
+        if not a.disk_bytes:
+            sys.exit("biosdisk --head-img needs --disk-bytes N")
+        try:
+            allow = open(os.path.join(lab, "imager", "allow.txt")).read().split()[0]
+        except (OSError, IndexError):
+            sys.exit("no allow-listed disk: `netboot.py allow SERIAL` first")
+        head = os.path.join(lab, "images", "biosdisk-head.img")
+        shutil.copyfile(a.head_img, head)
+        chunk = a.chunk << 20
+        full, chunks = file_hashes(head, chunk)
+        open(os.path.join(lab, "imager", "chunks.bin"), "wb").write(chunks)
+        print(f"biosdisk: head image {a.head_img} ({os.path.getsize(head)} bytes, sha512 {full[:16]}...)")
+        return [f"allow {allow}", f"disk_bytes {a.disk_bytes}", f"product {a.product}",
+                f"update {os.path.basename(a.head_img)} {a.update_version}",
+                f"image {os.path.basename(head)}", f"size {os.path.getsize(head)}", f"chunk {chunk}",
+                f"image_sha512 {full}", f"chunks_sha512 {hashlib.sha512(chunks).hexdigest()}"]
     if not (a.exe and a.exe_sha256 and a.disk_bytes):
         sys.exit("biosdisk needs --exe FILE --exe-sha256 HEX --disk-bytes N")
     data = open(a.exe, "rb").read()
@@ -697,6 +746,7 @@ def main():
     ap.add_argument("--kernel")
     ap.add_argument("--stub")
     ap.add_argument("--disk-esp", action="store_true", help="publish: boot files come from the PC's own ESP; only --add files are served")
+    ap.add_argument("--then-chain-mbr", help="legacy-imager-arm: after the imager, chain-load the disk with this MBR signature")
     ap.add_argument("--syslinux", help="dos-arm: an unpacked syslinux 6.03 release directory")
     ap.add_argument("--efi", help="efi-arm: the EFI program to serve once as BOOTX64.EFI")
     ap.add_argument("--sha256", help="efi-arm: expected sha256 of --efi")
@@ -705,6 +755,7 @@ def main():
     ap.add_argument("--mode", choices=["inventory", "write", "wipe", "stress", "biosdisk"], default="inventory")
     ap.add_argument("--no-arm", action="store_true", help="image: write and sign the manifest only; BOOTX64.EFI unchanged")
     ap.add_argument("--exe", help="image --mode biosdisk: the firmware update file")
+    ap.add_argument("--head-img", help="image --mode biosdisk: write this finished disk image instead of building one")
     ap.add_argument("--exe-sha256", help="image --mode biosdisk: its published SHA-256")
     ap.add_argument("--product", default="XPS 8700", help="image --mode biosdisk: SMBIOS product_name it must run on")
     ap.add_argument("--update-version", default="?", help="image --mode biosdisk: the file's version, e.g. A14")
@@ -762,6 +813,10 @@ def main():
         if not (a.img and a.server and a.syslinux):
             sys.exit("dos-arm needs --img DISK.img --server IP:PORT --syslinux DIR")
         dos_arm(lab, a)
+    elif a.cmd == "legacy-imager-arm":
+        if not a.syslinux:
+            sys.exit("legacy-imager-arm needs --syslinux DIR [--then-chain-mbr 0xSIG]")
+        legacy_imager_arm(lab, a)
     elif a.cmd == "live-arm":
         if not a.live or not a.server:
             sys.exit("live-arm needs --live DIR (vmlinuz, initrd.img, filesystem.squashfs) and --server IP:PORT")
