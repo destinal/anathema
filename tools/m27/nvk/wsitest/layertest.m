@@ -1,7 +1,7 @@
 /* layertest: what macOS does with IOSurfaces as layer contents when there is no Metal device. Public calls only.
  * It opens a window of its own at the top left and prints one line per finding. At "SHOT name" the host takes a picture of the screen and then makes the
  * file SHOTDIR/name.ok (at most 15 s are waited). Every commit comes from a thread without a run loop.
- *   layertest [SHOTDIR [more|size|order]]
+ *   layertest [SHOTDIR [more|size|order|single]]
  * The last part runs Mesa's wsi_iosurface_presenter.c, as NVK would, with pictures made by the CPU. */
 #import <AppKit/AppKit.h>
 #import <CoreVideo/CVDisplayLink.h>
@@ -134,12 +134,24 @@ static void order(void)
         show(m, (id)a); snprintf(n, sizeof n, "order-%d-corners%s", i + 1, i < 3 ? "" : "-control"); shot(n); show(m, (id)c); snprintf(n, sizeof n, "order-%d-then-cyan", i + 1); shot(n); SAY("  the layer says: contents is the last one set %d", m.contents == (id)c); }
     SAY("layertest: done"); exit(0);
 }
-static int wantMore, wantSize, wantOrder;
+/* ---- "single": one picture, then nothing for a while: does the last one always get to the screen? After 400 ms ("early") and, 1.5 s later, again ("late") ---- */
+static uint32_t colourOf(int i) { return 0xff000000u | (uint32_t)(i * 37 + 20 & 255) << 16 | (uint32_t)(i * 91 + 60 & 255) << 8 | (uint32_t)(250 - i * 2 & 255); }
+static void want(const char *kind, int i) { char n[60]; snprintf(n, sizeof n, "%s-%03d-early", kind, i); SAY("WANT %s %06x", n, colourOf(i) & 0xffffff); shot(n); usleep(1500000); snprintf(n, sizeof n, "%s-%03d-late", kind, i); SAY("WANT %s %06x", n, colourOf(i) & 0xffffff); shot(n); }
+static void single(void)
+{
+    static uint32_t px[W * H]; struct engine e; memset(&e, 0, sizeof e); pthread_mutex_init(&e.m, 0); pthread_cond_init(&e.c, 0); CAMetalLayer *m = metalLayer(); onMain(^{ m.drawableSize = CGSizeMake(W, H); });
+    struct wsi_iosurface_presenter_info in = { m, W, H, true, WSI_IOSURFACE_FIFO, 3, copied, presented, &e }; struct wsi_iosurface_presenter *p = wsi_iosurface_presenter_create(&in); int i;
+    for (i = 0; i < 40; i++) { for (int k = 0; k < W * H; k++) px[k] = colourOf(i); wsi_iosurface_presenter_submit(p, px, W * 4, 0, i + 1); want("engine", i); } wsi_iosurface_presenter_destroy(p);
+    for (i = 0; i < 20; i++) { m = metalLayer(); show(m, (id)surface(0xff808080, 0)); usleep(400000); onMain(^{ m.drawableSize = CGSizeMake(W, H); }); show(m, (id)surface(colourOf(i), 0)); want("direct", i); }
+    SAY("layertest: done"); exit(0);
+}
+static int wantMore, wantSize, wantOrder, wantSingle;
 static void *test(void *arg)
 {
     if (wantMore) more();
     if (wantSize) size();
     if (wantOrder) order();
+    if (wantSingle) single();
     (void)arg; CAMetalLayer *m; CALayer *l; NSRect f = win.frame; struct engine e; struct wsi_iosurface_presenter *p, *q; IOSurfaceRef a = surface(0xff404040, 1), b = surface(0xffff0000, 0), c = surface(0xff00ffff, 0);
     SAY("window at %.0f,%.0f from the top left, %dx%d, scale %.1f, screen %.0fx%.0f", f.origin.x, NSMaxY(win.screen.frame) - NSMaxY(f), W, H, win.backingScaleFactor, win.screen.frame.size.width, win.screen.frame.size.height);
     m = metalLayer(); SAY("CAMetalLayer without a device: opaque %d, has contents %d, device %d, contentsScale %.1f, geometryFlipped %d", m.opaque, m.contents != nil, m.device != nil, m.contentsScale, m.geometryFlipped);
@@ -163,7 +175,7 @@ static void *test(void *arg)
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        if (argc > 1) shots = argv[1]; wantMore = argc > 2 && !strcmp(argv[2], "more"); wantSize = argc > 2 && !strcmp(argv[2], "size"); wantOrder = argc > 2 && !strcmp(argv[2], "order"); setbuf(stdout, 0); [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory]; NSScreen *s = NSScreen.mainScreen; if (!s) { SAY("layertest: no screen, so no window server to ask"); return 2; }
+        if (argc > 1) shots = argv[1]; wantMore = argc > 2 && !strcmp(argv[2], "more"); wantSize = argc > 2 && !strcmp(argv[2], "size"); wantOrder = argc > 2 && !strcmp(argv[2], "order"); wantSingle = argc > 2 && !strcmp(argv[2], "single"); setbuf(stdout, 0); [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory]; NSScreen *s = NSScreen.mainScreen; if (!s) { SAY("layertest: no screen, so no window server to ask"); return 2; }
         NSRect r = NSMakeRect(40, NSMaxY(s.frame) - 60 - H, W, H); win = [[NSWindow alloc] initWithContentRect:r styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO]; win.level = NSScreenSaverWindowLevel; win.backgroundColor = [NSColor colorWithSRGBRed:1 green:0 blue:1 alpha:1]; win.releasedWhenClosed = NO;
         view = win.contentView; [win orderFrontRegardless]; pthread_t t; dispatch_async(dispatch_get_main_queue(), ^{}); pthread_create(&t, 0, test, 0); [NSApp run];
     }

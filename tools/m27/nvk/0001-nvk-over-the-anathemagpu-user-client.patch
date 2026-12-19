@@ -12,10 +12,10 @@ index cc66e2f..c1cbdfe 100644
  endif
  
 diff --git a/meson.options b/meson.options
-index f3b9e88..0ad890f 100644
+index f3b9e88..6c5a44d 100644
 --- a/meson.options
 +++ b/meson.options
-@@ -936,3 +936,10 @@ option(
+@@ -936,3 +936,17 @@ option(
    value : true,
    description : 'Build panfrost Rust components.'
  )
@@ -25,6 +25,13 @@ index f3b9e88..0ad890f 100644
 +  type : 'boolean',
 +  value : false,
 +  description : 'NVK over the AnathemaGPU IOKit user client instead of nouveau. Always on for macOS; elsewhere only for tests that stand in for IOKit.'
++)
++
++option(
++  'wsi-iosurface',
++  type : 'boolean',
++  value : false,
++  description : 'macOS: windows (VK_EXT_metal_surface) through IOSurfaces instead of Metal, for a driver other than NVK. Always on for NVK.'
 +)
 diff --git a/src/nouveau/compiler/nak_bindings.h b/src/nouveau/compiler/nak_bindings.h
 index e766da1..5310a17 100644
@@ -3081,7 +3088,7 @@ index 53cb00c..b699005 100644
  void nouveau_ws_device_destroy(struct nouveau_ws_device *);
  
 diff --git a/src/vulkan/meson.build b/src/vulkan/meson.build
-index c4945c5..94cefdf 100644
+index c4945c5..e5772fe 100644
 --- a/src/vulkan/meson.build
 +++ b/src/vulkan/meson.build
 @@ -68,13 +68,23 @@ endif
@@ -3090,7 +3097,7 @@ index c4945c5..94cefdf 100644
  endif
 +# NVK has no Metal device to present with.  On other systems than macOS this is
 +# for tests, with a stand-in for the compositor.
-+with_wsi_iosurface = with_platform_macos and (with_nouveau_vk or host_machine.system() != 'darwin')
++with_wsi_iosurface = with_platform_macos and (with_nouveau_vk or get_option('wsi-iosurface') or host_machine.system() != 'darwin')
  if with_platform_macos
    vulkan_wsi_list += '-DVK_USE_PLATFORM_MACOS_MVK'
    vulkan_wsi_list += '-DVK_USE_PLATFORM_METAL_EXT'
@@ -3274,10 +3281,10 @@ index 05906d4..a37a8e1 100644
     return VK_SUCCESS;
 diff --git a/src/vulkan/wsi/wsi_common_iosurface.c b/src/vulkan/wsi/wsi_common_iosurface.c
 new file mode 100644
-index 0000000..efeaaf9
+index 0000000..bd83eab
 --- /dev/null
 +++ b/src/vulkan/wsi/wsi_common_iosurface.c
-@@ -0,0 +1,531 @@
+@@ -0,0 +1,534 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + *
@@ -3718,8 +3725,11 @@ index 0000000..efeaaf9
 +
 +   for (uint32_t i = 0; i < num_images; i++) {
 +      result = wsi_create_image(&chain->base, &chain->base.image_info, &chain->images[i].base);
-+      if (result != VK_SUCCESS)
++      if (result != VK_SUCCESS) {
++         /* It has cleaned up after itself, but left the handles. */
++         chain->images[i].base.image = VK_NULL_HANDLE;
 +         goto fail_images;
++      }
 +   }
 +
 +   const struct wsi_iosurface_presenter_info info = {

@@ -16,10 +16,24 @@ driver writes each presented image to DIR). That has run on lavapipe and on the 
 
 Windows: `VK_EXT_metal_surface` without Metal (`src/vulkan/wsi/wsi_iosurface_*`, `wsi_common_iosurface.c`). Pictures are copied into
 IOSurfaces (BGRA8, sRGB) and shown on a plain CALayer that the driver puts on the app's CAMetalLayer; FIFO, MAILBOX and IMMEDIATE, public
-calls only. A surface is used again only after a newer one was seen in use and WindowServer let go of it. What has run: the swapchain on
-lavapipe with a pretend compositor, every presented pixel checked (`setup-wsi.sh lavapipe`, `wsitest/fakelayer.c`); the part that paces and
-reuses surfaces alone, also under the thread and address sanitizers (`wsitest/presentertest.c`); and that part on the real WindowServer in a
-26C62 VM with QEMU's plain VGA (`wsitest/layertest.m`). NVK itself has not drawn into a window yet.
+calls only. A surface is used again only after a newer one was seen in use and WindowServer let go of it. What has run:
+
+- On Linux, with a pretend compositor and lavapipe: every presented pixel checked (`setup-wsi.sh lavapipe`, `wsitest/fakelayer.c`), and the part
+  that paces and reuses surfaces alone, also under the thread and address sanitizers (`wsitest/presentertest.c`).
+- In a 26C62 VM with QEMU's plain VGA, 2026-12-19: lavapipe for macOS with this window code instead of Mesa's Metal one (`setup-wsi.sh
+  lavapipe-mac`). `wsitest/vkwin.m`: FIFO, MAILBOX and IMMEDIATE, 90 sizes in a row, hidden and back, two windows, a window closed while
+  pictures go on, a swapchain destroyed on the main thread; pictures of the screen read back by `wsitest/winpix.py`. Two windows
+  for 10 minutes with ten changes of size: no stuck picture, no errors, the program's memory stayed between 39 and 45 MB.
+  Khronos' vkcube (Vulkan-Tools v1.4.372, through the Vulkan loader; `wsitest/cubemain.m`) draws and follows a new size.
+- The conformance tests' cases for this kind of window (`dEQP-VK.wsi.metal`) there: all 4,894 ran, 209 passed, 4,678 are not
+  supported (present modes, transforms, scaling and extensions that are not offered), 7 failed. All 7 are one check in `supported_flags`: the suite
+  wants the protected flag reported, but protected swapchains are not supported here. No crash, no hang. lavapipe has no `VK_KHR_present_id`, so
+  waiting for a present was not tested. The suite's windows are layers that are on no screen.
+- What Core Animation does with surfaces that do not come from Metal: `wsitest/layertest.m`.
+
+Minimising a window could not be tested: that image's Dock crashes when any window is minimised, also one without Vulkan. The display link there
+runs at 30 Hz, so FIFO does. A hidden window, or a layer in no window, gets about 10 pictures a second with FIFO. NVK itself has not drawn into
+a window yet.
 
 For longer runs: `nvkwork`'s parts `big` (buffers from 2 MiB to 1 GiB, 128 at once, a
 sparse buffer in 64 KiB pieces), `burn` and `--seconds` (longer work), `pair` (two programs at once) and `fault` (a shader that writes

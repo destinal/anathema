@@ -71,7 +71,7 @@ index e31e425..9e8bad8 100644
  	tcutil
  	vkscutil
 diff --git a/external/vulkancts/modules/vulkan/vktTestPackage.cpp b/external/vulkancts/modules/vulkan/vktTestPackage.cpp
-index 23f4ce2..6bd202b 100644
+index 23f4ce2..0541b32 100644
 --- a/external/vulkancts/modules/vulkan/vktTestPackage.cpp
 +++ b/external/vulkancts/modules/vulkan/vktTestPackage.cpp
 @@ -1332,40 +1332,40 @@ void createGlslTests(tcu::TestCaseGroup *glslTests)
@@ -167,9 +167,8 @@ index 23f4ce2..6bd202b 100644
      addRootChild("compute", m_caseListFilter, compute::createTests);
      addRootChild("image", m_caseListFilter, image::createTests);
 -    addRootChild("image_processing", m_caseListFilter, ImageProcessing::createTests);
--    addRootChild("wsi", m_caseListFilter, wsi::createTests);
 +    // trimmed: addRootChild("image_processing", m_caseListFilter, ImageProcessing::createTests);
-+    // trimmed: addRootChild("wsi", m_caseListFilter, wsi::createTests);
+     addRootChild("wsi", m_caseListFilter, wsi::createTests);
      addRootChild("synchronization", m_caseListFilter, createSynchronizationTests);
      addRootChild("synchronization2", m_caseListFilter, createSynchronization2Tests);
      addRootChild("sparse_resources", m_caseListFilter, sparse::createTests);
@@ -330,6 +329,18 @@ index 23f4ce2..6bd202b 100644
      // addChild(cooperative_vector::createTests (m_testCtx));
  }
  
+diff --git a/external/vulkancts/modules/vulkan/wsi/CMakeLists.txt b/external/vulkancts/modules/vulkan/wsi/CMakeLists.txt
+index c24a0f1..f25909d 100644
+--- a/external/vulkancts/modules/vulkan/wsi/CMakeLists.txt
++++ b/external/vulkancts/modules/vulkan/wsi/CMakeLists.txt
+@@ -38,6 +38,7 @@ set(DEQP_VK_WSI_SRCS
+ 	vktWsiPresentTimingTests.hpp
+ 	vktWsiPreTransformTests.cpp
+ 	vktWsiPreTransformTests.hpp
++	../pipeline/vktPipelineMakeUtil.cpp
+ 	vktWsiMultisampledRenderToSwapchainTests.cpp
+ 	vktWsiMultisampledRenderToSwapchainTests.hpp
+ 	)
 diff --git a/framework/platform/lnx/tcuLnxVulkanPlatform.cpp b/framework/platform/lnx/tcuLnxVulkanPlatform.cpp
 index 8576582..c065d1d 100644
 --- a/framework/platform/lnx/tcuLnxVulkanPlatform.cpp
