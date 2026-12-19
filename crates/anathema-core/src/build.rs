@@ -270,7 +270,7 @@ pub fn run(a: &Args) -> Result<()> {
         crate::rt::verify(&ctx.assets.join("rt"), a.flag("allow-dev-rt"))?;
         root::check_backend(&ctx.assets.join(executable("m27aot")), &ctx.aot_backend)?;
         // front ends show this and tests check it: a build must never fall back to the slow backend unnoticed
-        ev::emit(json!({"event": "translator", "backend": ctx.aot_backend, "glue": if ctx.aot_backend == "cranelift" { ctx.aot_glue.as_str() } else { "clang" }, "clang": ctx.clang.as_ref().map(|c| c.display().to_string())}));
+        ev::emit(json!({"event": "translator", "backend": ctx.aot_backend, "glue": if ctx.aot_backend == "cranelift" { ctx.aot_glue.as_str() } else { "clang" }, "clang": ctx.clang.as_ref().map(|c| c.display().to_string()).unwrap_or_default()}));
         match &ctx.clang {
             Some(c) => match crate::rt::check_clang(c) {
                 Ok(v) => ev::log(format!("compiler: {} (clang {v})", c.display())),

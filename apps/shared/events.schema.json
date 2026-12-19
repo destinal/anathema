@@ -8,7 +8,7 @@
     {"$ref": "#/$defs/step"}, {"$ref": "#/$defs/progress"}, {"$ref": "#/$defs/log"}, {"$ref": "#/$defs/warn"},
     {"$ref": "#/$defs/error"}, {"$ref": "#/$defs/done"}, {"$ref": "#/$defs/check"}, {"$ref": "#/$defs/limitation"},
     {"$ref": "#/$defs/disk"}, {"$ref": "#/$defs/license"}, {"$ref": "#/$defs/fetched"}, {"$ref": "#/$defs/built"},
-    {"$ref": "#/$defs/report"}
+    {"$ref": "#/$defs/report"}, {"$ref": "#/$defs/translator"}
   ],
   "$defs": {
     "step": {"type": "object", "required": ["event", "id", "title"], "properties": {"event": {"const": "step"}, "id": {"type": "string"}, "title": {"type": "string"}}},
@@ -24,6 +24,7 @@
     "license": {"type": "object", "required": ["event", "sha256", "text"], "properties": {"event": {"const": "license"}, "sha256": {"type": "string"}, "text": {"type": "string"}}},
     "fetched": {"type": "object", "required": ["event", "path", "build"], "properties": {"event": {"const": "fetched"}, "path": {"type": "string"}, "build": {"type": "string"}}},
     "built": {"type": "object", "required": ["event", "out", "user"], "properties": {"event": {"const": "built"}, "out": {"type": "string"}, "user": {"type": "string"}}},
+    "translator": {"type": "object", "required": ["event", "backend", "glue"], "properties": {"event": {"const": "translator"}, "backend": {"enum": ["cranelift", "c"], "description": "m27aot's backend for this build; sent once before anything is translated"}, "glue": {"enum": ["cranelift", "clang"]}, "clang": {"type": "string", "description": "the C compiler in use; empty when there is none"}}},
     "report": {"type": "object", "required": ["event", "path", "files"], "properties": {"event": {"const": "report"}, "path": {"type": "string"}, "files": {"type": "array", "items": {"type": "string"}}}}
   }
 }
