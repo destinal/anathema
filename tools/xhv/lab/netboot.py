@@ -323,6 +323,36 @@ def make_uki(work, stub, out):
     subprocess.run(cmd + [stub, out], check=True)
 
 
+def efi_arm(lab, a):
+    """Serves one plain EFI program (kernel+initrd behind its own stub, e.g. the graphical installer) as BOOTX64.EFI for
+    exactly one complete TFTP transfer; imagesrv.py's watcher removes it then, so the PC's next PXE attempt falls
+    through to its disk."""
+    data = open(a.efi, "rb").read()
+    if data[:2] != b"MZ":
+        sys.exit(f"{a.efi} is not a PE/EFI file")
+    got = hashlib.sha256(data).hexdigest()
+    if a.sha256 and got != a.sha256.lower():
+        sys.exit(f"sha256 mismatch: {got}, expected {a.sha256}")
+    if len(data) > 1468 * 65535:
+        sys.exit(f"{len(data)} bytes: more than TFTP can send at block size 1468 without block-number rollover")
+    nb = os.path.join(lab, "netboot")
+    for other in ("imaging-armed", "live-armed"):
+        if os.path.exists(os.path.join(nb, other)):
+            sys.exit(f"{other} is set; let that one-shot run or remove it first")
+    tftp = os.path.join(lab, "tftp")
+    boot = os.path.join(tftp, "BOOTX64.EFI")
+    if os.path.exists(boot) and not os.path.exists(os.path.join(nb, "efi-armed")):
+        shutil.copyfile(boot, os.path.join(tftp, "before-efi.efi"))
+    tmp = boot + ".new"
+    open(tmp, "wb").write(data)
+    os.replace(tmp, boot)
+    log = os.path.join(nb, "dnsmasq.log")
+    pos = os.path.getsize(log) if os.path.exists(log) else 0
+    open(os.path.join(nb, "efi-armed"), "w").write(f"{datetime.datetime.now():%Y%m%d-%H%M%S} {pos}\n")
+    print(f"armed: next PXE boot gets {a.efi} as BOOTX64.EFI ({len(data)} bytes, sha256 {got}); one-shot ends at the "
+          "first complete TFTP transfer (imagesrv.py must be running)")
+
+
 def live_arm(lab, a):
     """Netboots a Debian live-boot image (e.g. the online installer) unchanged: its own kernel and initrd wrapped
     with systemd-stub for PXE, its squashfs fetched over HTTP by live-boot (fetch=). One shot: once the squashfs
@@ -557,6 +587,8 @@ def main():
     ap.add_argument("--server")
     ap.add_argument("--kernel")
     ap.add_argument("--stub")
+    ap.add_argument("--efi", help="efi-arm: the EFI program to serve once as BOOTX64.EFI")
+    ap.add_argument("--sha256", help="efi-arm: expected sha256 of --efi")
     ap.add_argument("--live", help="live-arm: directory with the live image's vmlinuz, initrd.img, filesystem.squashfs")
     ap.add_argument("--append", help="live-arm: extra kernel arguments")
     ap.add_argument("--mode", choices=["inventory", "write", "wipe"], default="inventory")
@@ -599,6 +631,10 @@ def main():
         print(f"allow-listed for writing: {a.serial} (every other disk stays read-only)")
     elif a.cmd == "image":
         image(lab, a)
+    elif a.cmd == "efi-arm":
+        if not a.efi:
+            sys.exit("efi-arm needs --efi FILE [--sha256 HEX]")
+        efi_arm(lab, a)
     elif a.cmd == "live-arm":
         if not a.live or not a.server:
             sys.exit("live-arm needs --live DIR (vmlinuz, initrd.img, filesystem.squashfs) and --server IP:PORT")

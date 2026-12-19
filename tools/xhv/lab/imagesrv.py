@@ -60,6 +60,37 @@ def end_live_shot(lab):
         print(f"{datetime.datetime.now():%H:%M:%S} one-shot live boot taken: BOOTX64.EFI removed, next PXE falls through to disk", flush=True)
 
 
+def watch_efi_shot(lab):
+    """One-shot for a plain EFI program (netboot.py efi-arm): nothing of it comes over HTTP, so the end is dnsmasq's
+    log line for a complete TFTP transfer of BOOTX64.EFI after the arm time (an aborted size probe does not count)."""
+    import time
+    flag = os.path.join(lab, "netboot", "efi-armed")
+    log = os.path.join(lab, "netboot", "dnsmasq.log")
+    while True:
+        time.sleep(1)
+        try:
+            pos = int(open(flag).read().split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+        try:
+            with open(log, "rb") as f:
+                f.seek(pos)
+                new = f.read().decode(errors="replace")
+        except OSError:
+            continue
+        m = re.search(r"dnsmasq-tftp\[\d+\]: sent \S*/BOOTX64\.EFI to (\S+)", new)
+        if not m:
+            continue
+        with LOCK:
+            boot = os.path.join(lab, "tftp", "BOOTX64.EFI")
+            if os.path.exists(boot):
+                os.unlink(boot)
+            if os.path.exists(flag):
+                os.unlink(flag)
+        print(f"{datetime.datetime.now():%H:%M:%S} one-shot EFI boot taken by {m.group(1)}: BOOTX64.EFI removed, "
+              "next PXE falls through to disk", flush=True)
+
+
 def make_handler(lab, traces):
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -194,6 +225,7 @@ def main():
     traces = os.path.abspath(os.path.expanduser(a.traces or os.environ.get("XHV_TRACES") or os.path.join(lab, "traces")))
     srv = ThreadingHTTPServer((a.bind, a.port), make_handler(lab, traces))
     print(f"imagesrv: {lab} on {a.bind}:{a.port}", flush=True)
+    threading.Thread(target=watch_efi_shot, args=(lab,), daemon=True).start()
     srv.serve_forever()
 
 
