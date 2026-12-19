@@ -175,7 +175,11 @@ mod tests {
         let cpu = judge(&rules, "cpu", &json!({"vendor": "GenuineIntel", "family": 6, "model": 60}));
         assert_eq!(cpu.0, "supported");
         let nic = judge(&rules, "network", &json!({"class": 0x200, "vendor": 0x8086, "device": 0x153a}));
-        assert_eq!(nic.0, "unsupported");
+        assert_eq!(nic.0, "partial");
+        let re = judge(&rules, "network", &json!({"class": 0x200, "vendor": 0x10ec, "device": 0x8168}));
+        assert_eq!(re.0, "partial");
+        let other = judge(&rules, "network", &json!({"class": 0x200, "vendor": 0x14e4, "device": 0x1682}));
+        assert_eq!(other.0, "unsupported");
         let sata = judge(&rules, "storage", &json!({"class": 0x104, "vendor": 0x8086, "device": 0x2822}));
         assert_eq!(sata.0, "supported");
     }
