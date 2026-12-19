@@ -762,7 +762,7 @@ class SectorZeroTests(unittest.TestCase):
 
     def test_choosing_a_disk_with_a_hybrid_mbr_is_refused_at_once(self):
         region = i.free_regions(WINDOWS)[0]
-        disk = dict(EMPTY, pttype="gpt", size=512 * i.GIB)
+        disk = dict(EMPTY, pttype="gpt", size=512 * i.GIB, name="nvme0n1", model="Test SSD")
         for sector, ok in ((mbr_sector(entries=((0xEE,), (0x83,))), False), (PROTECTIVE, True)):
             with patch.object(i, "beside_candidates", return_value=[(disk, WINDOWS, [region])]), \
                  patch.object(i, "live_disk_or_none", return_value=None), patch.object(i, "disks", return_value=[disk]), \
