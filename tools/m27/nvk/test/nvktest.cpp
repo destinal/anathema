@@ -11,8 +11,8 @@
 extern "C" {
 extern int model_lenient, model_ignored;
 static int next_;
-// The model runs NVK's copies only from a transfer queue (elsewhere NVK copies with compute shaders). NVClean has none yet, so the
-// test offers one and puts its channel on the graphics runlist, which has a copy engine, too.
+// The model runs NVK's copies only from a transfer queue (elsewhere NVK copies with compute shaders). NVClean has none yet, and by
+// default the model says so too. With MODEL_COPY_QUEUE set (main does that: it checks copied data) there is one, with its channel on the graphics runlist, which has a copy engine, too.
 int IOConnectCallMethod(unsigned c, uint32_t sel, const uint64_t *in, uint32_t nin, const void *si, size_t sil, uint64_t *out, uint32_t *nout, void *so, size_t *sol)
 {
     struct agpu_channel_alloc a;
@@ -21,7 +21,7 @@ int IOConnectCallMethod(unsigned c, uint32_t sel, const uint64_t *in, uint32_t n
         if (a.tt_ctxdma_handle == AGPU_ENGINE_RUNLIST_CE) { a.tt_ctxdma_handle = AGPU_ENGINE_RUNLIST_GR; si = &a; }
     }
     int r = model_IOConnectCallMethod(c, sel, in, nin, si, sil, out, nout, so, sol);
-    if (!r && sel == AGPU_GETPARAM && in[0] == AGPU_PARAM_FEATURES) *out |= AGPU_FEATURE_COPY_QUEUE;
+    if (!r && sel == AGPU_GETPARAM && in[0] == AGPU_PARAM_FEATURES && getenv("MODEL_COPY_QUEUE")) *out |= AGPU_FEATURE_COPY_QUEUE;
     return r;
 }
 int IOServiceGetMatchingServices(unsigned, void *, unsigned *it) { next_ = 1; *it = 9; return 0; }
@@ -193,6 +193,7 @@ extern "C" int model_dumps, model_refuse, nvkwork_nodata;
 extern "C" void (*nvkwork_hook)(int);
 int main(int argc, char **argv)
 {
+    if (argc < 3 || strcmp(argv[2], "work")) setenv("MODEL_COPY_QUEUE", "1", 0);    // the checks here look at copied data; nvkwork gets what a build offers
     // nvktest DRIVER.so work PART: the program for the card (work/nvkwork.c); its data checks fail here where shaders would have to run
     if (argc > 3 && !strcmp(argv[2], "work")) {
         verbose = getenv("V") != nullptr; alarm(120); model_lenient = 1; start();

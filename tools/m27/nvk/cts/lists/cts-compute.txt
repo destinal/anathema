@@ -43,7 +43,7 @@ dEQP-VK.compute.pipeline.zero_initialize_workgroup_memory.types.uvec4	Pass
 dEQP-VK.compute.pipeline.basic.concurrent_compute	NotSupported
 dEQP-VK.compute.pipeline.basic.secondary_compute_only_queue	NotSupported
 dEQP-VK.synchronization.basic.binary_semaphore.chain	Pass
-dEQP-VK.synchronization.basic.binary_semaphore.multi_queue_typed	Pass
+dEQP-VK.synchronization.basic.binary_semaphore.multi_queue_typed	NotSupported
 dEQP-VK.synchronization.basic.binary_semaphore.one_queue_typed	Pass
 dEQP-VK.synchronization.basic.event.host_set_reset	Pass
 dEQP-VK.synchronization.basic.event.multi_submit_multi_command_buffer	Pass
@@ -67,7 +67,7 @@ dEQP-VK.synchronization.op.single_queue.fence.write_ssbo_compute_read_ssbo_compu
 dEQP-VK.synchronization.op.single_queue.timeline_semaphore.write_copy_buffer_read_copy_buffer.buffer_262144	Pass
 dEQP-VK.synchronization.op.single_queue.timeline_semaphore.write_ssbo_compute_read_ssbo_compute.buffer_262144	Pass
 dEQP-VK.synchronization2.basic.binary_semaphore.chain	Pass
-dEQP-VK.synchronization2.basic.binary_semaphore.multi_queue_typed	Pass
+dEQP-VK.synchronization2.basic.binary_semaphore.multi_queue_typed	NotSupported
 dEQP-VK.synchronization2.basic.binary_semaphore.one_queue_typed	Pass
 dEQP-VK.synchronization2.basic.event.multi_secondary_command_buffer_device_only	Pass
 dEQP-VK.synchronization2.basic.event.none_set_reset	Pass

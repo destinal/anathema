@@ -10,17 +10,29 @@ draw, each read back and checked. It passes on lavapipe; on the model its calls 
 With `--out DIR` it saves wrong data next to what was expected, and draw's picture as a PNG.
 On a GB206 (RTX 5060 Ti, passed through to a 26C62 VM, NVClean 326bdddb99c2) every part of `nvkwork` passed on 2026-12-19, one start
 each: small workloads in one program, nothing on a screen, not yet a conformance test or a real application. The picture it drew is
-the same as lavapipe's, byte for byte. No window yet: `VK_EXT_headless_surface` gives a
+the same as lavapipe's, byte for byte. Without a window, `VK_EXT_headless_surface` gives a
 swapchain whose images are presented into ordinary memory (`nvkwork`'s part `swap` checks them; with `MESA_VK_WSI_HEADLESS_DUMP=DIR` the
 driver writes each presented image to DIR). That has run on lavapipe and on the model of RM in `test`, not on a card.
 
-Prepared for a second set of runs, none of it run on a card yet: `nvkwork`'s parts `big` (buffers from 2 MiB to 1 GiB, 128 at once, a
+Windows: `VK_EXT_metal_surface` without Metal (`src/vulkan/wsi/wsi_iosurface_*`, `wsi_common_iosurface.c`). Pictures are copied into
+IOSurfaces (BGRA8, sRGB) and shown on a plain CALayer that the driver puts on the app's CAMetalLayer; FIFO, MAILBOX and IMMEDIATE, public
+calls only. A surface is used again only after a newer one was seen in use and WindowServer let go of it. What has run: the swapchain on
+lavapipe with a pretend compositor, every presented pixel checked (`setup-wsi.sh lavapipe`, `wsitest/fakelayer.c`); the part that paces and
+reuses surfaces alone, also under the thread and address sanitizers (`wsitest/presentertest.c`); and that part on the real WindowServer in a
+26C62 VM with QEMU's plain VGA (`wsitest/layertest.m`). NVK itself has not drawn into a window yet.
+
+For longer runs: `nvkwork`'s parts `big` (buffers from 2 MiB to 1 GiB, 128 at once, a
 sparse buffer in 64 KiB pieces), `burn` and `--seconds` (longer work), `pair` (two programs at once) and `fault` (a shader that writes
 where nothing is mapped, while a second program draws). NVK binds in 64 KiB steps and reserves 2 MiB and more in whole 2 MiB
 pages, because that is what RM does with a range at a fixed address. `big` also needs a fix in NVClean: 326bdddb99c2 cannot map a piece
 of a video buffer of 2 MiB or more at an offset that does not match the address. The same goes for one of the 164 cases below,
 `resolve_image.whole.8_bit_bind_offset`. A first run on af85736cb815, a build with that fix, stopped after one start on 2026-12-19: NVK's
 16 steps passed, the driver's own test of mappings in 4 KiB steps did not.
+
+On a GB206 with NVClean bb897e0a (the same day, one program at a time, nothing on a screen): 163 of the 164 conformance cases listed
+below ran: 161 passed, two are not supported because NVClean offers no copy queue. `resolve_image.whole.8_bit_bind_offset` was left out, this
+build lacks the fix for it. Copies ran for 9 seconds (24,560 rounds) without a wrong word, until errors on that machine's PCIe link ended the test. `big`,
+`burn`, `pair` and `fault` have not finished on a card.
 
 `cts/` builds part of Khronos' conformance tests (VK-GL-CTS, tag vulkan-cts-1.4.7.2, Apache-2.0, fetched separately) for Linux and
 x86_64 macOS without a window system. `cts/lists` has 164 cases with the result expected of each: "not supported" is NVK's own answer on

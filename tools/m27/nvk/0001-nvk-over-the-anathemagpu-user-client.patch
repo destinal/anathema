@@ -187,10 +187,20 @@ index fde383f..3828ecc 100644
                                            NVKMD_MEM_MAP_WR, &dev->zero_page);
        if (result != VK_SUCCESS)
 diff --git a/src/nouveau/vulkan/nvk_instance.c b/src/nouveau/vulkan/nvk_instance.c
-index ce217ce..5f039d9 100644
+index ce217ce..a93aac8 100644
 --- a/src/nouveau/vulkan/nvk_instance.c
 +++ b/src/nouveau/vulkan/nvk_instance.c
-@@ -161,8 +161,12 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+@@ -54,6 +54,9 @@ static const struct vk_instance_extension_table instance_extensions = {
+    .EXT_display_surface_counter = true,
+    .EXT_acquire_drm_display = true,
+ #endif
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   .EXT_metal_surface = true,
++#endif
+ #ifndef VK_USE_PLATFORM_WIN32_KHR
+    .EXT_headless_surface = true,
+ #endif
+@@ -161,8 +164,12 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     nvk_init_experimental_flags(instance);
     nvk_init_dri_options(instance);
  
@@ -203,7 +213,7 @@ index ce217ce..5f039d9 100644
     instance->vk.physical_devices.destroy = nvk_physical_device_destroy;
  
     const struct build_id_note *note =
-@@ -173,6 +177,11 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+@@ -173,6 +180,11 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
        goto fail_init;
     }
  
@@ -215,7 +225,7 @@ index ce217ce..5f039d9 100644
     unsigned build_id_len = build_id_length(note);
     if (build_id_len < BUILD_ID_EXPECTED_HASH_LENGTH) {
        result = vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
-@@ -182,6 +191,7 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+@@ -182,6 +194,7 @@ nvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
  
     STATIC_ASSERT(sizeof(instance->driver_build_sha) == BLAKE3_KEY_LEN);
     copy_build_id_to_sha1(instance->driver_build_sha, note);
@@ -3070,6 +3080,38 @@ index 53cb00c..b699005 100644
  struct nouveau_ws_device *nouveau_ws_device_new(struct _drmDevice *drm_device);
  void nouveau_ws_device_destroy(struct nouveau_ws_device *);
  
+diff --git a/src/vulkan/meson.build b/src/vulkan/meson.build
+index c4945c5..94cefdf 100644
+--- a/src/vulkan/meson.build
++++ b/src/vulkan/meson.build
+@@ -68,13 +68,23 @@ endif
+ if with_platform_windows
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_WIN32_KHR'
+ endif
++# NVK has no Metal device to present with.  On other systems than macOS this is
++# for tests, with a stand-in for the compositor.
++with_wsi_iosurface = with_platform_macos and (with_nouveau_vk or host_machine.system() != 'darwin')
+ if with_platform_macos
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_MACOS_MVK'
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_METAL_EXT'
+-  vulkan_wsi_deps += dependency(
+-    'appleframeworks',
+-    modules : ['QuartzCore', 'Metal']
+-  )
++  if not with_wsi_iosurface
++    vulkan_wsi_deps += dependency(
++      'appleframeworks',
++      modules : ['QuartzCore', 'Metal']
++    )
++  elif host_machine.system() == 'darwin'
++    vulkan_wsi_deps += dependency(
++      'appleframeworks',
++      modules : ['Foundation', 'QuartzCore', 'IOSurface', 'CoreGraphics', 'CoreVideo']
++    )
++  endif
+ endif
+ 
+ idep_vulkan_wsi_defines = declare_dependency(
 diff --git a/src/vulkan/runtime/meson.build b/src/vulkan/runtime/meson.build
 index 3679129..2920f48 100644
 --- a/src/vulkan/runtime/meson.build
@@ -3155,6 +3197,26 @@ index b64139e..584c450 100644
     /* VK_EXT_drm_format_modifier
      *
      * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
+diff --git a/src/vulkan/wsi/meson.build b/src/vulkan/wsi/meson.build
+index 403da70..5eb7cf5 100644
+--- a/src/vulkan/wsi/meson.build
++++ b/src/vulkan/wsi/meson.build
+@@ -34,7 +34,14 @@ else
+   files_vulkan_wsi += files('wsi_common_headless.c')
+ endif
+ 
+-if with_platform_macos
++if with_wsi_iosurface
++  files_vulkan_wsi += files('wsi_common_iosurface.c', 'wsi_iosurface_presenter.c')
++  if host_machine.system() == 'darwin'
++    files_vulkan_wsi += files('wsi_iosurface_layer.m')
++  else
++    files_vulkan_wsi += files('wsi_iosurface_layer_fake.c')
++  endif
++elif with_platform_macos
+   files_vulkan_wsi += files('wsi_common_metal.c', 'wsi_common_metal_layer.m')
+ endif
+ 
 diff --git a/src/vulkan/wsi/wsi_common_headless.c b/src/vulkan/wsi/wsi_common_headless.c
 index 05906d4..a37a8e1 100644
 --- a/src/vulkan/wsi/wsi_common_headless.c
@@ -3210,3 +3272,1658 @@ index 05906d4..a37a8e1 100644
     chain->images[image_index].busy_on_host = false;
  
     return VK_SUCCESS;
+diff --git a/src/vulkan/wsi/wsi_common_iosurface.c b/src/vulkan/wsi/wsi_common_iosurface.c
+new file mode 100644
+index 0000000..efeaaf9
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_common_iosurface.c
+@@ -0,0 +1,531 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * VK_EXT_metal_surface for drivers that do not use Metal.  Takes the place of
++ * wsi_common_metal.c.
++ *
++ * The images are presented through host memory: they are copied there by the
++ * GPU, and from there to an IOSurface by wsi_iosurface_presenter.c.  So the
++ * app's images never belong to the compositor, and are free again as soon as
++ * they have been copied.
++ */
++#include "vk_instance.h"
++#include "vk_physical_device.h"
++#include "vk_util.h"
++
++#include "util/cnd_monotonic.h"
++#include "util/os_time.h"
++#include "util/timespec.h"
++
++#include "wsi_common_entrypoints.h"
++#include "wsi_common_private.h"
++#include "wsi_iosurface_layer.h"
++#include "wsi_iosurface_presenter.h"
++
++struct wsi_iosurface {
++   struct wsi_interface base;
++};
++
++enum image_state {
++   IMAGE_FREE,
++   IMAGE_ACQUIRED,
++   IMAGE_PRESENTED, /* waits for being copied */
++};
++
++struct wsi_iosurface_image {
++   struct wsi_image base;
++   enum image_state state;
++};
++
++struct wsi_iosurface_swapchain {
++   struct wsi_swapchain base;
++
++   const void *layer;
++   VkExtent2D extent;
++   struct wsi_iosurface_presenter *presenter;
++
++   mtx_t lock;
++   struct u_cnd_monotonic cond;
++   uint32_t next; /* where to look for a free image first */
++   uint64_t presented_id;
++
++   struct wsi_iosurface_image images[0];
++};
++VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_iosurface_swapchain, base.base, VkSwapchainKHR,
++                               VK_OBJECT_TYPE_SWAPCHAIN_KHR)
++
++static const VkPresentModeKHR present_modes[] = {
++   VK_PRESENT_MODE_FIFO_KHR,
++   VK_PRESENT_MODE_MAILBOX_KHR,
++   VK_PRESENT_MODE_IMMEDIATE_KHR,
++};
++
++/* The compositor draws BGRA8 without Metal, but no 10-bit format. */
++static const VkFormat formats[] = {
++   VK_FORMAT_B8G8R8A8_UNORM,
++   VK_FORMAT_B8G8R8A8_SRGB,
++};
++
++static VkResult
++wsi_iosurface_get_support(VkIcdSurfaceBase *surface, struct wsi_device *wsi_device,
++                          uint32_t queueFamilyIndex, VkBool32 *pSupported)
++{
++   *pSupported = true;
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_iosurface_get_capabilities2(VkIcdSurfaceBase *surface, struct wsi_device *wsi_device,
++                                const void *info_next, VkSurfaceCapabilities2KHR *caps)
++{
++   VK_FROM_HANDLE(vk_physical_device, pdevice, wsi_device->pdevice);
++   VkSurfaceCapabilitiesKHR *c = &caps->surfaceCapabilities;
++   const uint32_t max = MIN2(wsi_device->maxImageDimension2D, WSI_IOSURFACE_MAX_SIZE);
++
++   /* A layer without a size yet takes that of the swapchain. */
++   wsi_iosurface_layer_size(((VkIcdSurfaceMetal *)surface)->pLayer,
++                            &c->currentExtent.width, &c->currentExtent.height);
++   if (c->currentExtent.width == 0 || c->currentExtent.height == 0)
++      c->currentExtent = (VkExtent2D) { UINT32_MAX, UINT32_MAX };
++
++   /* One to draw into while the other one is being copied */
++   c->minImageCount = 2;
++   c->maxImageCount = 0;
++   c->minImageExtent = (VkExtent2D) { 1, 1 };
++   c->maxImageExtent = (VkExtent2D) { max, max };
++   c->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++   c->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++   c->maxImageArrayLayers = 1;
++   c->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR |
++                                VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
++
++   VkImageUsageFlags usage = wsi_caps_get_image_usage();
++   if (pdevice->supported_extensions.EXT_attachment_feedback_loop_layout)
++      usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
++   VkImageUsageFlags2CreateInfoKHR *usage2 =
++      vk_find_struct(caps->pNext, IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR);
++   if (usage2)
++      usage2->usage = usage;
++   else
++      c->supportedUsageFlags = usage;
++
++   const VkSurfacePresentModeKHR *present_mode =
++      vk_find_struct_const(info_next, SURFACE_PRESENT_MODE_KHR);
++
++   vk_foreach_struct(sType, ext, caps->pNext) {
++      switch (sType) {
++      case VK_STRUCTURE_TYPE_SURFACE_PROTECTED_CAPABILITIES_KHR: {
++         VkSurfaceProtectedCapabilitiesKHR *protected = ext;
++         protected->supportsProtected = VK_FALSE;
++         break;
++      }
++
++      case VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR: {
++         VkSurfacePresentScalingCapabilitiesKHR *scaling = ext;
++         scaling->supportedPresentScaling = 0;
++         scaling->supportedPresentGravityX = 0;
++         scaling->supportedPresentGravityY = 0;
++         scaling->minScaledImageExtent = c->minImageExtent;
++         scaling->maxScaledImageExtent = c->maxImageExtent;
++         break;
++      }
++
++      case VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR: {
++         /* Each mode only with itself */
++         VkSurfacePresentModeCompatibilityKHR *compat = ext;
++         if (compat->pPresentModes == NULL) {
++            compat->presentModeCount = 1;
++         } else if (compat->presentModeCount) {
++            assert(present_mode);
++            compat->presentModeCount = 1;
++            compat->pPresentModes[0] = present_mode->presentMode;
++         }
++         break;
++      }
++
++      case VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT: {
++         VkPresentTimingSurfaceCapabilitiesEXT *timing = ext;
++         timing->presentStageQueries = 0;
++         timing->presentTimingSupported = VK_FALSE;
++         timing->presentAtAbsoluteTimeSupported = VK_FALSE;
++         timing->presentAtRelativeTimeSupported = VK_FALSE;
++         break;
++      }
++
++      case VK_STRUCTURE_TYPE_SWAPCHAIN_FLAGS_SURFACE_CAPABILITIES_EXT: {
++         VkSwapchainFlagsSurfaceCapabilitiesEXT *flags = ext;
++         const struct vk_device_extension_table *have = &pdevice->supported_extensions;
++         if (have->EXT_multisampled_render_to_swapchain)
++            flags->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
++         if (have->KHR_bind_memory2)
++            flags->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT_KHR;
++         if (have->KHR_present_id2)
++            flags->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR;
++         if (have->KHR_present_wait2)
++            flags->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
++         if (have->KHR_swapchain_mutable_format)
++            flags->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
++         if (have->KHR_swapchain_maintenance1 || have->EXT_swapchain_maintenance1)
++            flags->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT;
++         break;
++      }
++
++      case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR: {
++         VkSurfaceCapabilitiesPresentId2KHR *id2 = ext;
++         id2->presentId2Supported = VK_TRUE;
++         break;
++      }
++
++      case VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR: {
++         VkSurfaceCapabilitiesPresentWait2KHR *wait2 = ext;
++         wait2->presentWait2Supported = VK_TRUE;
++         break;
++      }
++
++      default:
++         break;
++      }
++   }
++
++   return VK_SUCCESS;
++}
++
++/* sRGB only, until it is known that the compositor converts other color spaces
++ * when it draws without Metal.
++ */
++static VkResult
++wsi_iosurface_get_formats(VkIcdSurfaceBase *surface, struct wsi_device *wsi_device,
++                          uint32_t *pSurfaceFormatCount, VkSurfaceFormatKHR *pSurfaceFormats)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats, pSurfaceFormatCount);
++
++   for (unsigned i = 0; i < ARRAY_SIZE(formats); i++) {
++      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
++         f->format = formats[i];
++         f->colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++wsi_iosurface_get_formats2(VkIcdSurfaceBase *surface, struct wsi_device *wsi_device,
++                           const void *info_next, uint32_t *pSurfaceFormatCount,
++                           VkSurfaceFormat2KHR *pSurfaceFormats)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats, pSurfaceFormatCount);
++
++   for (unsigned i = 0; i < ARRAY_SIZE(formats); i++) {
++      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
++         assert(f->sType == VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR);
++         f->surfaceFormat.format = formats[i];
++         f->surfaceFormat.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++wsi_iosurface_get_present_modes(VkIcdSurfaceBase *surface, struct wsi_device *wsi_device,
++                                uint32_t *pPresentModeCount, VkPresentModeKHR *pPresentModes)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, out, pPresentModes, pPresentModeCount);
++
++   for (unsigned i = 0; i < ARRAY_SIZE(present_modes); i++) {
++      vk_outarray_append_typed(VkPresentModeKHR, &out, m)
++         *m = present_modes[i];
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++wsi_iosurface_get_present_rectangles(VkIcdSurfaceBase *surface, struct wsi_device *wsi_device,
++                                     uint32_t *pRectCount, VkRect2D *pRects)
++{
++   VK_OUTARRAY_MAKE_TYPED(VkRect2D, out, pRects, pRectCount);
++
++   vk_outarray_append_typed(VkRect2D, &out, rect) {
++      *rect = (VkRect2D) { .extent = { UINT32_MAX, UINT32_MAX } };
++   }
++   return vk_outarray_status(&out);
++}
++
++static struct wsi_image *
++wsi_iosurface_swapchain_get_wsi_image(struct wsi_swapchain *wsi_chain, uint32_t image_index)
++{
++   struct wsi_iosurface_swapchain *chain = (struct wsi_iosurface_swapchain *)wsi_chain;
++   return &chain->images[image_index].base;
++}
++
++/* On the presenter's thread */
++static void
++image_copied(void *data, uint32_t image)
++{
++   struct wsi_iosurface_swapchain *chain = data;
++   mtx_lock(&chain->lock);
++   chain->images[image].state = IMAGE_FREE;
++   u_cnd_monotonic_broadcast(&chain->cond);
++   mtx_unlock(&chain->lock);
++}
++
++static void
++image_presented(void *data, uint64_t id)
++{
++   struct wsi_iosurface_swapchain *chain = data;
++   mtx_lock(&chain->lock);
++   chain->presented_id = MAX2(chain->presented_id, id);
++   u_cnd_monotonic_broadcast(&chain->cond);
++   mtx_unlock(&chain->lock);
++}
++
++static VkResult
++wsi_iosurface_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
++                                           const VkAcquireNextImageInfoKHR *info,
++                                           uint32_t *image_index)
++{
++   struct wsi_iosurface_swapchain *chain = (struct wsi_iosurface_swapchain *)wsi_chain;
++   struct timespec end;
++   timespec_from_nsec(&end, os_time_get_absolute_timeout(info->timeout));
++   VkResult result = info->timeout == 0 ? VK_NOT_READY : VK_TIMEOUT;
++   bool last = info->timeout == 0;
++
++   mtx_lock(&chain->lock);
++   while (1) {
++      for (uint32_t n = 0; n < chain->base.image_count; n++) {
++         const uint32_t i = (chain->next + n) % chain->base.image_count;
++         if (chain->images[i].state == IMAGE_FREE) {
++            chain->images[i].state = IMAGE_ACQUIRED;
++            chain->next = (i + 1) % chain->base.image_count;
++            *image_index = i;
++            result = VK_SUCCESS;
++            goto out;
++         }
++      }
++      if (last)
++         break;
++      last = u_cnd_monotonic_timedwait(&chain->cond, &chain->lock, &end) != thrd_success;
++   }
++out:
++   mtx_unlock(&chain->lock);
++   return result;
++}
++
++static VkResult
++wsi_iosurface_swapchain_release_images(struct wsi_swapchain *wsi_chain, uint32_t count,
++                                       const uint32_t *indices)
++{
++   struct wsi_iosurface_swapchain *chain = (struct wsi_iosurface_swapchain *)wsi_chain;
++
++   mtx_lock(&chain->lock);
++   for (uint32_t i = 0; i < count; i++) {
++      assert(chain->images[indices[i]].state == IMAGE_ACQUIRED);
++      chain->images[indices[i]].state = IMAGE_FREE;
++   }
++   u_cnd_monotonic_broadcast(&chain->cond);
++   mtx_unlock(&chain->lock);
++   return VK_SUCCESS;
++}
++
++/* wsi_common has waited for the GPU, as it does for every wsi_device::sw. */
++static VkResult
++wsi_iosurface_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image_index,
++                                      uint64_t present_id, const VkPresentRegionKHR *damage)
++{
++   struct wsi_iosurface_swapchain *chain = (struct wsi_iosurface_swapchain *)wsi_chain;
++   struct wsi_iosurface_image *image = &chain->images[image_index];
++
++   mtx_lock(&chain->lock);
++   assert(image->state == IMAGE_ACQUIRED);
++   image->state = IMAGE_PRESENTED;
++   mtx_unlock(&chain->lock);
++
++   wsi_iosurface_presenter_submit(chain->presenter, image->base.cpu_map,
++                                  image->base.row_pitches[0], image_index, present_id);
++
++   /* It is scaled to the layer until there is a swapchain of the right size. */
++   VkExtent2D now;
++   wsi_iosurface_layer_size(chain->layer, &now.width, &now.height);
++   if (now.width != 0 && now.height != 0 &&
++       (now.width != chain->extent.width || now.height != chain->extent.height))
++      return VK_SUBOPTIMAL_KHR;
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_iosurface_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain, uint64_t present_id,
++                                         uint64_t timeout)
++{
++   struct wsi_iosurface_swapchain *chain = (struct wsi_iosurface_swapchain *)wsi_chain;
++   struct timespec end;
++   timespec_from_nsec(&end, os_time_get_absolute_timeout(timeout));
++
++   mtx_lock(&chain->lock);
++   bool late = timeout == 0;
++   while (chain->presented_id < present_id && !late)
++      late = u_cnd_monotonic_timedwait(&chain->cond, &chain->lock, &end) != thrd_success;
++   const bool done = chain->presented_id >= present_id;
++   mtx_unlock(&chain->lock);
++   return done ? VK_SUCCESS : VK_TIMEOUT;
++}
++
++static VkResult
++wsi_iosurface_swapchain_destroy(struct wsi_swapchain *wsi_chain,
++                                const VkAllocationCallbacks *pAllocator)
++{
++   struct wsi_iosurface_swapchain *chain = (struct wsi_iosurface_swapchain *)wsi_chain;
++
++   /* First: its thread reads the images. */
++   if (chain->presenter != NULL)
++      wsi_iosurface_presenter_destroy(chain->presenter);
++
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      if (chain->images[i].base.image != VK_NULL_HANDLE)
++         wsi_destroy_image(&chain->base, &chain->images[i].base);
++   }
++   u_cnd_monotonic_destroy(&chain->cond);
++   mtx_destroy(&chain->lock);
++   wsi_swapchain_finish(&chain->base);
++   vk_free(pAllocator, chain);
++   return VK_SUCCESS;
++}
++
++static VkResult
++wsi_iosurface_create_swapchain(VkIcdSurfaceBase *icd_surface, VkDevice device,
++                               struct wsi_device *wsi_device,
++                               const VkSwapchainCreateInfoKHR *pCreateInfo,
++                               const VkAllocationCallbacks *pAllocator,
++                               struct wsi_swapchain **swapchain_out)
++{
++   VkIcdSurfaceMetal *surface = (VkIcdSurfaceMetal *)icd_surface;
++   const uint32_t num_images = pCreateInfo->minImageCount;
++   VkResult result;
++
++   /* The presenter needs finished pictures. */
++   assert(wsi_device->sw);
++
++   struct wsi_iosurface_swapchain *chain =
++      vk_zalloc(pAllocator, sizeof(*chain) + num_images * sizeof(chain->images[0]), 8,
++                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (chain == NULL)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   if (mtx_init(&chain->lock, mtx_plain) != thrd_success) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      goto fail_chain;
++   }
++   if (u_cnd_monotonic_init(&chain->cond) != thrd_success) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      goto fail_lock;
++   }
++
++   struct wsi_cpu_image_params params = { .base.image_type = WSI_IMAGE_TYPE_CPU };
++   result = wsi_swapchain_init(wsi_device, &chain->base, device, pCreateInfo, &params.base,
++                               pAllocator);
++   if (result != VK_SUCCESS)
++      goto fail_cond;
++
++   chain->base.destroy = wsi_iosurface_swapchain_destroy;
++   chain->base.get_wsi_image = wsi_iosurface_swapchain_get_wsi_image;
++   chain->base.acquire_next_image = wsi_iosurface_swapchain_acquire_next_image;
++   chain->base.release_images = wsi_iosurface_swapchain_release_images;
++   chain->base.queue_present = wsi_iosurface_swapchain_queue_present;
++   chain->base.wait_for_present = wsi_iosurface_swapchain_wait_for_present;
++   chain->base.wait_for_present2 = wsi_iosurface_swapchain_wait_for_present;
++   chain->base.present_mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
++   chain->base.image_count = num_images;
++   chain->layer = surface->pLayer;
++   chain->extent = pCreateInfo->imageExtent;
++
++   for (uint32_t i = 0; i < num_images; i++) {
++      result = wsi_create_image(&chain->base, &chain->base.image_info, &chain->images[i].base);
++      if (result != VK_SUCCESS)
++         goto fail_images;
++   }
++
++   const struct wsi_iosurface_presenter_info info = {
++      .layer = (void *)surface->pLayer,
++      .width = pCreateInfo->imageExtent.width,
++      .height = pCreateInfo->imageExtent.height,
++      .opaque = pCreateInfo->compositeAlpha != VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
++      .pace = chain->base.present_mode == VK_PRESENT_MODE_MAILBOX_KHR ? WSI_IOSURFACE_MAILBOX :
++              chain->base.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? WSI_IOSURFACE_IMMEDIATE :
++              WSI_IOSURFACE_FIFO,
++      .max_queued = num_images,
++      .copied = image_copied,
++      .presented = image_presented,
++      .data = chain,
++   };
++   chain->presenter = wsi_iosurface_presenter_create(&info);
++   if (chain->presenter == NULL) {
++      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      goto fail_images;
++   }
++
++   *swapchain_out = &chain->base;
++   return VK_SUCCESS;
++
++fail_images:
++   wsi_iosurface_swapchain_destroy(&chain->base, pAllocator);
++   return result;
++fail_cond:
++   u_cnd_monotonic_destroy(&chain->cond);
++fail_lock:
++   mtx_destroy(&chain->lock);
++fail_chain:
++   vk_free(pAllocator, chain);
++   return result;
++}
++
++VkResult
++wsi_metal_init_wsi(struct wsi_device *wsi_device, const VkAllocationCallbacks *alloc,
++                   VkPhysicalDevice physical_device)
++{
++   struct wsi_iosurface *wsi =
++      vk_alloc(alloc, sizeof(*wsi), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
++   if (wsi == NULL)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   wsi->base = (struct wsi_interface) {
++      .get_support = wsi_iosurface_get_support,
++      .get_capabilities2 = wsi_iosurface_get_capabilities2,
++      .get_formats = wsi_iosurface_get_formats,
++      .get_formats2 = wsi_iosurface_get_formats2,
++      .get_present_modes = wsi_iosurface_get_present_modes,
++      .get_present_rectangles = wsi_iosurface_get_present_rectangles,
++      .create_swapchain = wsi_iosurface_create_swapchain,
++   };
++   wsi_device->wsi[VK_ICD_WSI_PLATFORM_METAL] = &wsi->base;
++   return VK_SUCCESS;
++}
++
++void
++wsi_metal_finish_wsi(struct wsi_device *wsi_device, const VkAllocationCallbacks *alloc)
++{
++   vk_free(alloc, wsi_device->wsi[VK_ICD_WSI_PLATFORM_METAL]);
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++wsi_CreateMetalSurfaceEXT(VkInstance _instance, const VkMetalSurfaceCreateInfoEXT *pCreateInfo,
++                          const VkAllocationCallbacks *pAllocator, VkSurfaceKHR *pSurface)
++{
++   VK_FROM_HANDLE(vk_instance, instance, _instance);
++
++   VkIcdSurfaceMetal *surface = vk_alloc2(&instance->alloc, pAllocator, sizeof(*surface), 8,
++                                          VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (surface == NULL)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   surface->base.platform = VK_ICD_WSI_PLATFORM_METAL;
++   surface->pLayer = pCreateInfo->pLayer;
++   *pSurface = VkIcdSurfaceBase_to_handle(&surface->base);
++   return VK_SUCCESS;
++}
++
++VkResult
++wsi_metal_configure_image(const struct wsi_swapchain *chain,
++                          const VkSwapchainCreateInfoKHR *pCreateInfo,
++                          const struct wsi_metal_image_params *params,
++                          struct wsi_image_info *info)
++{
++   UNREACHABLE("no Metal images here");
++}
+diff --git a/src/vulkan/wsi/wsi_iosurface_layer.h b/src/vulkan/wsi/wsi_iosurface_layer.h
+new file mode 100644
+index 0000000..f4b8754
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_iosurface_layer.h
+@@ -0,0 +1,51 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * What wsi_iosurface_presenter.c needs from the system: IOSurfaces, and a layer
++ * that shows them.  wsi_iosurface_layer.m is the real one, for macOS;
++ * wsi_iosurface_layer_fake.c is a stand-in for tests on other systems.
++ */
++#ifndef WSI_IOSURFACE_LAYER_H
++#define WSI_IOSURFACE_LAYER_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++/* The software compositor draws nothing larger. */
++#define WSI_IOSURFACE_MAX_SIZE 16384
++
++struct wsi_iosurface_layer;
++
++/* Size in pixels of the app's layer (a CAMetalLayer). */
++void wsi_iosurface_layer_size(const void *parent, uint32_t *width, uint32_t *height);
++
++/* A layer of our own for the app's layer.  It is put in place by the first
++ * show(), so that whatever was visible before stays until there is a picture.
++ */
++struct wsi_iosurface_layer *wsi_iosurface_layer_create(void *parent, bool opaque);
++void wsi_iosurface_layer_destroy(struct wsi_iosurface_layer *layer);
++
++/* These are for one thread, the presenter's. */
++
++/* Shows a surface.  It must not be the one that is being shown. */
++void wsi_iosurface_layer_show(struct wsi_iosurface_layer *layer, void *surface);
++/* Takes our layer away from the app's. */
++void wsi_iosurface_layer_remove(struct wsi_iosurface_layer *layer);
++/* Counts refreshes of the display from now on, until idle(). */
++uint64_t wsi_iosurface_layer_refresh(struct wsi_iosurface_layer *layer);
++/* Waits until the count differs from `last`; false if that took too long. */
++bool wsi_iosurface_layer_wait_refresh(struct wsi_iosurface_layer *layer, uint64_t last,
++                                      uint64_t timeout_ns);
++void wsi_iosurface_layer_idle(struct wsi_iosurface_layer *layer);
++
++/* BGRA8 with sRGB values. */
++void *wsi_iosurface_create(uint32_t width, uint32_t height);
++void wsi_iosurface_destroy(void *surface);
++/* For writing with the CPU. */
++void *wsi_iosurface_lock(void *surface, size_t *row_pitch);
++void wsi_iosurface_unlock(void *surface);
++/* Whether any process says that it uses the surface. */
++bool wsi_iosurface_in_use(void *surface);
++
++#endif
+diff --git a/src/vulkan/wsi/wsi_iosurface_layer.m b/src/vulkan/wsi/wsi_iosurface_layer.m
+new file mode 100644
+index 0000000..c6da4a3
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_iosurface_layer.m
+@@ -0,0 +1,250 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * IOSurfaces on the app's CAMetalLayer without a Metal device, with public
++ * calls only.
++ *
++ * The surfaces go to a plain CALayer on top of the app's layer, not into the
++ * app's layer itself: CAMetalLayer keeps its drawables in `contents` and
++ * complains in the system log each time someone else changes it.
++ */
++#include "wsi_iosurface_layer.h"
++
++#import <CoreGraphics/CoreGraphics.h>
++#import <CoreVideo/CVDisplayLink.h>
++#import <IOSurface/IOSurfaceRef.h>
++#import <QuartzCore/QuartzCore.h>
++
++#include <errno.h>
++#include <pthread.h>
++#include <stdlib.h>
++
++struct wsi_iosurface_layer {
++   CALayer *parent;
++   CALayer *layer;
++   bool placed;
++
++   /* refreshes of the display */
++   CVDisplayLinkRef link;
++   bool no_link;
++   pthread_mutex_t lock;
++   pthread_cond_t cond;
++   uint64_t refreshes;
++};
++
++void
++wsi_iosurface_layer_size(const void *parent, uint32_t *width, uint32_t *height)
++{
++   @autoreleasepool {
++      const CALayer *layer = (const CALayer *)parent;
++      const CGSize size = layer.bounds.size;
++      const CGFloat scale = layer.contentsScale;
++      *width = size.width * scale;
++      *height = size.height * scale;
++   }
++}
++
++struct wsi_iosurface_layer *
++wsi_iosurface_layer_create(void *parent, bool opaque)
++{
++   struct wsi_iosurface_layer *l = calloc(1, sizeof(*l));
++   if (l == NULL)
++      return NULL;
++   @autoreleasepool {
++      l->parent = [(CALayer *)parent retain];
++      l->layer = [[CALayer alloc] init];
++      l->layer.opaque = opaque;
++      l->layer.anchorPoint = CGPointZero;
++      l->layer.contentsGravity = kCAGravityResize;
++      /* A window that grows keeps the last picture, stretched, until the app
++       * has a new swapchain.
++       */
++      l->layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
++      /* Without these a new picture would fade in over the old one. */
++      NSNull *none = [NSNull null];
++      l->layer.actions = @{ @"contents" : none, @"bounds" : none, @"position" : none,
++                            @"contentsScale" : none, kCAOnOrderIn : none, kCAOnOrderOut : none };
++   }
++   pthread_mutex_init(&l->lock, NULL);
++   pthread_cond_init(&l->cond, NULL);
++   return l;
++}
++
++void
++wsi_iosurface_layer_destroy(struct wsi_iosurface_layer *l)
++{
++   @autoreleasepool {
++      [l->layer release];
++      [l->parent release];
++   }
++   pthread_cond_destroy(&l->cond);
++   pthread_mutex_destroy(&l->lock);
++   free(l);
++}
++
++void
++wsi_iosurface_layer_show(struct wsi_iosurface_layer *l, void *surface)
++{
++   @autoreleasepool {
++      [CATransaction begin];
++      [CATransaction setDisableActions:YES];
++      const CGRect bounds = l->parent.bounds;
++      if (!CGPointEqualToPoint(l->layer.position, bounds.origin))
++         l->layer.position = bounds.origin;
++      const CGRect own = CGRectMake(0, 0, bounds.size.width, bounds.size.height);
++      if (!CGRectEqualToRect(l->layer.bounds, own))
++         l->layer.bounds = own;
++      if (l->layer.contentsScale != l->parent.contentsScale)
++         l->layer.contentsScale = l->parent.contentsScale;
++      l->layer.contents = (id)surface;
++      if (!l->placed) {
++         [l->parent addSublayer:l->layer];
++         l->placed = true;
++      }
++      [CATransaction commit];
++      /* This thread has no run loop that would send what is left. */
++      [CATransaction flush];
++   }
++}
++
++void
++wsi_iosurface_layer_remove(struct wsi_iosurface_layer *l)
++{
++   @autoreleasepool {
++      [CATransaction begin];
++      [CATransaction setDisableActions:YES];
++      if (l->placed)
++         [l->layer removeFromSuperlayer];
++      l->layer.contents = nil;
++      l->placed = false;
++      [CATransaction commit];
++      [CATransaction flush];
++   }
++}
++
++static CVReturn
++refreshed(CVDisplayLinkRef link, const CVTimeStamp *now, const CVTimeStamp *output,
++          CVOptionFlags in, CVOptionFlags *out, void *data)
++{
++   struct wsi_iosurface_layer *l = data;
++   pthread_mutex_lock(&l->lock);
++   l->refreshes++;
++   pthread_cond_signal(&l->cond);
++   pthread_mutex_unlock(&l->lock);
++   return kCVReturnSuccess;
++}
++
++/* CVDisplayLink is deprecated in favour of one that belongs to a view.  We have
++ * a layer only, which may be in no view at all.
++ */
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++
++uint64_t
++wsi_iosurface_layer_refresh(struct wsi_iosurface_layer *l)
++{
++   if (l->link == NULL && !l->no_link) {
++      if (CVDisplayLinkCreateWithActiveCGDisplays(&l->link) != kCVReturnSuccess ||
++          CVDisplayLinkSetOutputCallback(l->link, refreshed, l) != kCVReturnSuccess ||
++          CVDisplayLinkStart(l->link) != kCVReturnSuccess) {
++         if (l->link != NULL)
++            CVDisplayLinkRelease(l->link);
++         l->link = NULL;
++         l->no_link = true;
++      }
++   }
++   pthread_mutex_lock(&l->lock);
++   const uint64_t refreshes = l->refreshes;
++   pthread_mutex_unlock(&l->lock);
++   return refreshes;
++}
++
++void
++wsi_iosurface_layer_idle(struct wsi_iosurface_layer *l)
++{
++   if (l->link != NULL) {
++      CVDisplayLinkStop(l->link);
++      CVDisplayLinkRelease(l->link);
++      l->link = NULL;
++   }
++   /* Perhaps there is a display the next time. */
++   l->no_link = false;
++}
++
++#pragma clang diagnostic pop
++
++bool
++wsi_iosurface_layer_wait_refresh(struct wsi_iosurface_layer *l, uint64_t last, uint64_t timeout_ns)
++{
++   /* No display to ask: 60 a second. */
++   if (l->no_link)
++      timeout_ns = 1000000000ull / 60;
++
++   const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + timeout_ns;
++   pthread_mutex_lock(&l->lock);
++   while (l->refreshes == last) {
++      const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++      if (now >= end)
++         break;
++      const struct timespec t = { (end - now) / 1000000000ull, (end - now) % 1000000000ull };
++      pthread_cond_timedwait_relative_np(&l->cond, &l->lock, &t);
++   }
++   const bool good = l->refreshes != last;
++   pthread_mutex_unlock(&l->lock);
++   return good;
++}
++
++void *
++wsi_iosurface_create(uint32_t width, uint32_t height)
++{
++   @autoreleasepool {
++      const size_t pitch = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (width * 4ull + 63) & ~63ull);
++      NSDictionary *properties = @{
++         (id)kIOSurfaceWidth : @(width),
++         (id)kIOSurfaceHeight : @(height),
++         (id)kIOSurfaceBytesPerElement : @4,
++         (id)kIOSurfaceBytesPerRow : @(pitch),
++         (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA'),
++      };
++      IOSurfaceRef surface = IOSurfaceCreate((CFDictionaryRef)properties);
++      if (surface == NULL)
++         return NULL;
++
++      /* The compositor looks at this once, when it first gets the surface. */
++      CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++      CFPropertyListRef list = space != NULL ? CGColorSpaceCopyPropertyList(space) : NULL;
++      if (list != NULL) {
++         IOSurfaceSetValue(surface, kIOSurfaceColorSpace, list);
++         CFRelease(list);
++      }
++      CGColorSpaceRelease(space);
++      return surface;
++   }
++}
++
++void
++wsi_iosurface_destroy(void *surface)
++{
++   CFRelease((IOSurfaceRef)surface);
++}
++
++void *
++wsi_iosurface_lock(void *surface, size_t *row_pitch)
++{
++   if (IOSurfaceLock(surface, 0, NULL) != kIOReturnSuccess)
++      return NULL;
++   *row_pitch = IOSurfaceGetBytesPerRow(surface);
++   return IOSurfaceGetBaseAddress(surface);
++}
++
++void
++wsi_iosurface_unlock(void *surface)
++{
++   IOSurfaceUnlock(surface, 0, NULL);
++}
++
++bool
++wsi_iosurface_in_use(void *surface)
++{
++   return IOSurfaceIsInUse(surface);
++}
+diff --git a/src/vulkan/wsi/wsi_iosurface_layer_fake.c b/src/vulkan/wsi/wsi_iosurface_layer_fake.c
+new file mode 100644
+index 0000000..40d7c84
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_iosurface_layer_fake.c
+@@ -0,0 +1,347 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * A stand-in for wsi_iosurface_layer.m, for tests without macOS.  It has a
++ * compositor in a thread, which holds and releases surfaces the way macOS does:
++ * nobody holds one while the commit is under way; then the compositor does,
++ * until it has read a later commit and drawn without it.
++ */
++#include "wsi_iosurface_layer.h"
++#include "wsi_iosurface_layer_fake.h"
++
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++struct surface {
++   uint32_t width, height;
++   size_t pitch;
++   uint8_t *pixels;
++   uint32_t under_way; /* commits that nobody has read yet */
++   bool held;
++   bool gone; /* destroyed by the app */
++   uint64_t sum;
++   struct wsi_iosurface_fake_layer *fake;
++   struct surface *next;
++};
++
++#define MESSAGES 1024
++struct message {
++   struct surface *surface;
++   uint64_t arrives;
++};
++
++struct wsi_iosurface_layer {
++   struct wsi_iosurface_fake_layer *fake;
++   pthread_t thread;
++   bool stop;
++   struct message messages[MESSAGES];
++   uint32_t first, count;
++   struct surface *last;    /* contents, as the app knows it */
++   struct surface *shown;   /* as the compositor knows it */
++   bool dirty;
++   uint64_t refreshes;
++};
++
++static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
++static struct surface *all;
++
++static uint64_t
++now_us(void)
++{
++   struct timespec t;
++   clock_gettime(CLOCK_MONOTONIC, &t);
++   return t.tv_sec * 1000000ull + t.tv_nsec / 1000;
++}
++
++static void
++sleep_us(uint64_t us)
++{
++   nanosleep(&(struct timespec) { us / 1000000, us % 1000000 * 1000 }, NULL);
++}
++
++static uint64_t
++sum(const struct surface *s)
++{
++   uint64_t h = 14695981039346656037ull;
++   const uint64_t *w = (const uint64_t *)s->pixels;
++   for (size_t i = 0; i < s->pitch * s->height / 8; i++)
++      h = (h ^ w[i]) * 1099511628211ull;
++   return h;
++}
++
++static void
++put(struct surface *s)
++{
++   if (!s->gone || s->under_way != 0 || s->held)
++      return;
++   for (struct surface **p = &all; *p != NULL; p = &(*p)->next) {
++      if (*p == s) {
++         *p = s->next;
++         break;
++      }
++   }
++   free(s->pixels);
++   free(s);
++}
++
++static void
++let_go(struct wsi_iosurface_layer *l, struct surface *s)
++{
++   if (s == NULL || s == l->shown)
++      return;
++   if (sum(s) != s->sum)
++      l->fake->torn++;
++   s->held = false;
++   put(s);
++}
++
++static void *
++compositor(void *data)
++{
++   struct wsi_iosurface_layer *l = data;
++   struct wsi_iosurface_fake_layer *f = l->fake;
++   struct surface *old[MESSAGES];
++   uint32_t olds = 0;
++   uint64_t next = now_us();
++
++   pthread_mutex_lock(&lock);
++   while (!l->stop) {
++      const uint64_t now = now_us();
++      while (l->count != 0 && !f->blind && l->messages[l->first].arrives <= now) {
++         struct surface *s = l->messages[l->first].surface;
++         l->first = (l->first + 1) % MESSAGES;
++         l->count--;
++         if (s != NULL) {
++            s->under_way--;
++            if (sum(s) != s->sum)
++               f->torn++;
++            s->held = true;
++         }
++         if (l->dirty)
++            f->too_fast++;
++         if (l->shown != NULL && l->shown != s && olds < MESSAGES)
++            old[olds++] = l->shown;
++         l->shown = s;
++         l->dirty = true;
++      }
++      if (f->refresh_us != 0 && now >= next) {
++         next = next + f->refresh_us > now ? next + f->refresh_us : now + f->refresh_us;
++         l->refreshes++;
++         pthread_cond_broadcast(&cond);
++         if (!f->hidden) {
++            if (l->dirty && l->shown != NULL)
++               f->drawn++;
++            l->dirty = false;
++            while (olds > 0)
++               let_go(l, old[--olds]);
++         }
++      }
++      pthread_mutex_unlock(&lock);
++      sleep_us(100);
++      pthread_mutex_lock(&lock);
++   }
++   /* The app's layer is gone: everything is read and let go. */
++   while (l->count != 0) {
++      struct surface *s = l->messages[l->first].surface;
++      l->first = (l->first + 1) % MESSAGES;
++      l->count--;
++      if (s != NULL) {
++         s->under_way--;
++         put(s);
++      }
++   }
++   struct surface *s = l->shown;
++   l->shown = NULL;
++   let_go(l, s);
++   while (olds > 0)
++      let_go(l, old[--olds]);
++   pthread_mutex_unlock(&lock);
++   return NULL;
++}
++
++void
++wsi_iosurface_layer_size(const void *parent, uint32_t *width, uint32_t *height)
++{
++   const struct wsi_iosurface_fake_layer *f = parent;
++   *width = f->width;
++   *height = f->height;
++}
++
++struct wsi_iosurface_layer *
++wsi_iosurface_layer_create(void *parent, bool opaque)
++{
++   struct wsi_iosurface_layer *l = calloc(1, sizeof(*l));
++   if (l == NULL)
++      return NULL;
++   l->fake = parent;
++   if (pthread_create(&l->thread, NULL, compositor, l) != 0) {
++      free(l);
++      return NULL;
++   }
++   pthread_mutex_lock(&lock);
++   l->fake->layers++;
++   pthread_mutex_unlock(&lock);
++   return l;
++}
++
++void
++wsi_iosurface_layer_destroy(struct wsi_iosurface_layer *l)
++{
++   pthread_mutex_lock(&lock);
++   l->stop = true;
++   l->fake->layers--;
++   pthread_mutex_unlock(&lock);
++   pthread_join(l->thread, NULL);
++   free(l);
++}
++
++static void
++dump(struct wsi_iosurface_fake_layer *f, const struct surface *s)
++{
++   char name[4096], part[4104];
++   snprintf(name, sizeof(name), "%s/present-%u.raw", f->dump, f->commits);
++   snprintf(part, sizeof(part), "%s.part", name);
++   FILE *file = fopen(part, "wb");
++   if (file == NULL)
++      return;
++   const uint32_t head[4] = { s->pitch, s->pitch * s->height, 0, 0 };
++   fwrite(head, sizeof(head), 1, file);
++   fwrite(s->pixels, s->pitch, s->height, file);
++   fclose(file);
++   rename(part, name);
++}
++
++static void
++commit(struct wsi_iosurface_layer *l, struct surface *s)
++{
++   struct wsi_iosurface_fake_layer *f = l->fake;
++   while (l->count == MESSAGES) {
++      pthread_mutex_unlock(&lock);
++      sleep_us(100);
++      pthread_mutex_lock(&lock);
++   }
++   if (s != NULL) {
++      s->under_way++;
++      s->sum = sum(s);
++      s->fake = f;
++   }
++   l->messages[(l->first + l->count++) % MESSAGES] =
++      (struct message) { s, now_us() + f->message_us };
++   l->last = s;
++}
++
++void
++wsi_iosurface_layer_show(struct wsi_iosurface_layer *l, void *surface)
++{
++   pthread_mutex_lock(&lock);
++   if (surface == l->last) {
++      l->fake->same++;
++   } else {
++      if (l->fake->dump != NULL)
++         dump(l->fake, surface);
++      commit(l, surface);
++   }
++   l->fake->commits++;
++   pthread_mutex_unlock(&lock);
++}
++
++void
++wsi_iosurface_layer_remove(struct wsi_iosurface_layer *l)
++{
++   pthread_mutex_lock(&lock);
++   if (l->last != NULL)
++      commit(l, NULL);
++   pthread_mutex_unlock(&lock);
++}
++
++uint64_t
++wsi_iosurface_layer_refresh(struct wsi_iosurface_layer *l)
++{
++   pthread_mutex_lock(&lock);
++   const uint64_t refreshes = l->refreshes;
++   pthread_mutex_unlock(&lock);
++   return refreshes;
++}
++
++bool
++wsi_iosurface_layer_wait_refresh(struct wsi_iosurface_layer *l, uint64_t last, uint64_t timeout_ns)
++{
++   const uint64_t end = now_us() + timeout_ns / 1000;
++   pthread_mutex_lock(&lock);
++   while (l->refreshes == last && now_us() < end) {
++      pthread_mutex_unlock(&lock);
++      sleep_us(50);
++      pthread_mutex_lock(&lock);
++   }
++   const bool good = l->refreshes != last;
++   pthread_mutex_unlock(&lock);
++   return good;
++}
++
++void
++wsi_iosurface_layer_idle(struct wsi_iosurface_layer *l)
++{
++}
++
++void *
++wsi_iosurface_create(uint32_t width, uint32_t height)
++{
++   struct surface *s = calloc(1, sizeof(*s));
++   if (s == NULL)
++      return NULL;
++   s->width = width;
++   s->height = height;
++   /* More than the width asks for, as on macOS */
++   s->pitch = (width * 4ull + 63) / 64 * 64 + 64;
++   s->pixels = calloc(height, s->pitch);
++   if (s->pixels == NULL) {
++      free(s);
++      return NULL;
++   }
++   pthread_mutex_lock(&lock);
++   s->next = all;
++   all = s;
++   pthread_mutex_unlock(&lock);
++   return s;
++}
++
++void
++wsi_iosurface_destroy(void *surface)
++{
++   struct surface *s = surface;
++   pthread_mutex_lock(&lock);
++   s->gone = true;
++   put(s);
++   pthread_mutex_unlock(&lock);
++}
++
++void *
++wsi_iosurface_lock(void *surface, size_t *row_pitch)
++{
++   struct surface *s = surface;
++   pthread_mutex_lock(&lock);
++   if (s->fake != NULL && (s->under_way != 0 || s->held))
++      s->fake->busy_writes++;
++   pthread_mutex_unlock(&lock);
++   *row_pitch = s->pitch;
++   return s->pixels;
++}
++
++void
++wsi_iosurface_unlock(void *surface)
++{
++}
++
++bool
++wsi_iosurface_in_use(void *surface)
++{
++   const struct surface *s = surface;
++   pthread_mutex_lock(&lock);
++   const bool held = s->held;
++   pthread_mutex_unlock(&lock);
++   return held;
++}
+diff --git a/src/vulkan/wsi/wsi_iosurface_layer_fake.h b/src/vulkan/wsi/wsi_iosurface_layer_fake.h
+new file mode 100644
+index 0000000..eafcd55
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_iosurface_layer_fake.h
+@@ -0,0 +1,33 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * The "layer" of wsi_iosurface_layer_fake.c, for tests without macOS: what an
++ * app passes as VkMetalSurfaceCreateInfoEXT::pLayer, and the compositor behind it.
++ */
++#ifndef WSI_IOSURFACE_LAYER_FAKE_H
++#define WSI_IOSURFACE_LAYER_FAKE_H
++
++#include <stdatomic.h>
++#include <stdint.h>
++
++struct wsi_iosurface_fake_layer {
++   /* set by the test */
++   uint32_t width, height;
++   uint32_t refresh_us;  /* 0: the display does not refresh */
++   uint32_t message_us;  /* how long a commit is under way */
++   /* these two may change at any time */
++   _Atomic uint32_t hidden;      /* messages are read, but nothing is drawn, so nothing is let go */
++   _Atomic uint32_t blind;       /* nothing is read */
++   const char *dump;     /* a directory for what is committed, as present-N.raw, or NULL */
++
++   /* counted here */
++   uint32_t commits;
++   uint32_t drawn;       /* pictures that reached the screen */
++   uint32_t too_fast;    /* commits replaced before they were drawn */
++   uint32_t busy_writes; /* a surface was written while shown or under way: wrong */
++   uint32_t torn;        /* pixels changed while the compositor had the surface: wrong */
++   uint32_t same;        /* the surface that was already shown: macOS ignores that */
++   uint32_t layers;      /* that exist now */
++};
++
++#endif
+diff --git a/src/vulkan/wsi/wsi_iosurface_presenter.c b/src/vulkan/wsi/wsi_iosurface_presenter.c
+new file mode 100644
+index 0000000..b284fe7
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_iosurface_presenter.c
+@@ -0,0 +1,339 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * The compositor takes no Metal drawable here, only IOSurfaces as the contents
++ * of a layer.  What follows from that:
++ *
++ * - It reads a surface whenever it draws that part of the screen, and waits for
++ *   nobody.  So a picture is complete before it is committed, and a surface is
++ *   only written again when the compositor has let go of it (pool_free()).
++ * - A commit does not wait for the display.  FIFO is paced here.
++ * - For a hidden window it may never let go.  So there is a limit to waiting,
++ *   after which a picture is dropped; an app never hangs because of this.
++ */
++#include "wsi_iosurface_presenter.h"
++#include "wsi_iosurface_layer.h"
++
++#include <errno.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#define MIN_SURFACES 3
++#define MAX_SURFACES 6
++
++#define MS 1000000ull
++#define POLL_NS (MS / 2)
++/* How long to wait for a free surface before making another one, and before
++ * dropping the picture if there may be no more.
++ */
++#define GROW_NS (20 * MS)
++#define DROP_NS (100 * MS)
++/* A display that is off may not refresh. */
++#define REFRESH_TIMEOUT_NS (100 * MS)
++/* No picture for so long: stop counting refreshes. */
++#define IDLE_NS (500 * MS)
++
++struct queued {
++   const void *pixels;
++   uint32_t row_pitch;
++   uint32_t image;
++   uint64_t id;
++};
++
++struct pooled {
++   void *surface;
++   uint64_t commit; /* the commit that showed it last, 0: none */
++};
++
++struct wsi_iosurface_presenter {
++   struct wsi_iosurface_presenter_info info;
++   struct wsi_iosurface_layer *layer;
++   pthread_t thread;
++
++   pthread_mutex_t lock;
++   pthread_cond_t cond;
++   bool stop;
++   struct queued *queue; /* a ring */
++   uint32_t first, count;
++   struct wsi_iosurface_presenter_stats stats;
++
++   /* the thread's own */
++   struct pooled pool[MAX_SURFACES];
++   uint32_t pool_count;
++   uint64_t commits;
++   uint64_t taken; /* the newest commit the compositor is known to have seen */
++};
++
++static uint64_t
++now_ns(void)
++{
++   struct timespec t;
++   clock_gettime(CLOCK_MONOTONIC, &t);
++   return t.tv_sec * 1000000000ull + t.tv_nsec;
++}
++
++static bool
++stopping(struct wsi_iosurface_presenter *p)
++{
++   pthread_mutex_lock(&p->lock);
++   const bool stop = p->stop;
++   pthread_mutex_unlock(&p->lock);
++   return stop;
++}
++
++/* A surface that may be written, or NULL.
++ *
++ * "Not in use" alone does not mean much: between our commit and the moment the
++ * compositor reads it, nobody holds the surface.  Commits arrive in order, so
++ * once a newer surface is seen in use, the older ones have arrived as well, and
++ * for them "not in use" means that the compositor is done.
++ */
++static struct pooled *
++pool_free(struct wsi_iosurface_presenter *p)
++{
++   for (uint32_t i = 0; i < p->pool_count; i++) {
++      if (p->pool[i].commit > p->taken && wsi_iosurface_in_use(p->pool[i].surface))
++         p->taken = p->pool[i].commit;
++   }
++   for (uint32_t i = 0; i < p->pool_count; i++) {
++      if (p->pool[i].commit == 0 ||
++          (p->pool[i].commit < p->taken && !wsi_iosurface_in_use(p->pool[i].surface)))
++         return &p->pool[i];
++   }
++   return NULL;
++}
++
++static bool
++pool_grow(struct wsi_iosurface_presenter *p)
++{
++   if (p->pool_count == MAX_SURFACES)
++      return false;
++   void *surface = wsi_iosurface_create(p->info.width, p->info.height);
++   if (surface == NULL)
++      return false;
++   p->pool[p->pool_count++] = (struct pooled) { .surface = surface };
++   pthread_mutex_lock(&p->lock);
++   p->stats.surfaces = p->pool_count;
++   pthread_mutex_unlock(&p->lock);
++   return true;
++}
++
++static struct pooled *
++pool_wait(struct wsi_iosurface_presenter *p)
++{
++   const uint64_t start = now_ns();
++   uint64_t grow = GROW_NS;
++   struct pooled *e;
++
++   while ((e = pool_free(p)) == NULL) {
++      const uint64_t waited = now_ns() - start;
++      if (waited >= DROP_NS || stopping(p))
++         return NULL;
++      if (waited >= grow && pool_grow(p)) {
++         grow = waited + GROW_NS;
++         continue;
++      }
++      nanosleep(&(struct timespec) { .tv_nsec = POLL_NS }, NULL);
++   }
++   return e;
++}
++
++static bool
++copy_picture(struct wsi_iosurface_presenter *p, void *surface, const struct queued *q)
++{
++   size_t pitch;
++   uint8_t *dst = wsi_iosurface_lock(surface, &pitch);
++   if (dst == NULL)
++      return false;
++   const uint8_t *src = q->pixels;
++   for (uint32_t y = 0; y < p->info.height; y++)
++      memcpy(dst + y * pitch, src + (size_t)y * q->row_pitch, p->info.width * 4ull);
++   wsi_iosurface_unlock(surface);
++   return true;
++}
++
++/* Waits for a picture; false: stop.  With `paced`, display refreshes are being
++ * counted, which ends when nothing comes for a while.
++ */
++static bool
++wait_queued(struct wsi_iosurface_presenter *p, bool *paced)
++{
++   pthread_mutex_lock(&p->lock);
++   while (!p->stop && p->count == 0) {
++      if (!*paced) {
++         pthread_cond_wait(&p->cond, &p->lock);
++         continue;
++      }
++      int err;
++#ifdef __APPLE__
++      err = pthread_cond_timedwait_relative_np(&p->cond, &p->lock,
++                                               &(struct timespec) { .tv_nsec = IDLE_NS });
++#else
++      const uint64_t end = now_ns() + IDLE_NS;
++      const struct timespec t = { end / 1000000000ull, end % 1000000000ull };
++      err = pthread_cond_timedwait(&p->cond, &p->lock, &t);
++#endif
++      if (err == ETIMEDOUT && p->count == 0 && !p->stop) {
++         pthread_mutex_unlock(&p->lock);
++         wsi_iosurface_layer_idle(p->layer);
++         *paced = false;
++         pthread_mutex_lock(&p->lock);
++      }
++   }
++   const bool go = !p->stop;
++   pthread_mutex_unlock(&p->lock);
++   return go;
++}
++
++static struct queued
++pop(struct wsi_iosurface_presenter *p)
++{
++   pthread_mutex_lock(&p->lock);
++   const struct queued q = p->queue[p->first];
++   p->first = (p->first + 1) % p->info.max_queued;
++   p->count--;
++   pthread_mutex_unlock(&p->lock);
++   return q;
++}
++
++static void
++count_one(struct wsi_iosurface_presenter *p, uint64_t *what)
++{
++   pthread_mutex_lock(&p->lock);
++   (*what)++;
++   pthread_mutex_unlock(&p->lock);
++}
++
++static void *
++present_thread(void *arg)
++{
++   struct wsi_iosurface_presenter *p = arg;
++   bool paced = false;
++   uint64_t refresh = 0;
++
++#ifdef __APPLE__
++   pthread_setname_np("WSI present");
++#endif
++
++   while (wait_queued(p, &paced)) {
++      /* The surface first: with MAILBOX, submit() may put a newer picture in
++       * the place of this one meanwhile.
++       */
++      struct pooled *e = pool_wait(p);
++      if (stopping(p))
++         break;
++
++      const struct queued q = pop(p);
++      const bool good = e != NULL && copy_picture(p, e->surface, &q);
++      p->info.copied(p->info.data, q.image);
++
++      if (good) {
++         if (p->info.pace == WSI_IOSURFACE_FIFO && paced)
++            wsi_iosurface_layer_wait_refresh(p->layer, refresh, REFRESH_TIMEOUT_NS);
++         wsi_iosurface_layer_show(p->layer, e->surface);
++         e->commit = ++p->commits;
++         if (p->info.pace == WSI_IOSURFACE_FIFO) {
++            refresh = wsi_iosurface_layer_refresh(p->layer);
++            paced = true;
++         }
++      }
++      count_one(p, good ? &p->stats.shown : &p->stats.dropped);
++      p->info.presented(p->info.data, q.id);
++   }
++
++   if (paced)
++      wsi_iosurface_layer_idle(p->layer);
++   wsi_iosurface_layer_remove(p->layer);
++   return NULL;
++}
++
++static void
++destroy(struct wsi_iosurface_presenter *p)
++{
++   for (uint32_t i = 0; i < p->pool_count; i++)
++      wsi_iosurface_destroy(p->pool[i].surface);
++   if (p->layer != NULL)
++      wsi_iosurface_layer_destroy(p->layer);
++   pthread_cond_destroy(&p->cond);
++   pthread_mutex_destroy(&p->lock);
++   free(p->queue);
++   free(p);
++}
++
++struct wsi_iosurface_presenter *
++wsi_iosurface_presenter_create(const struct wsi_iosurface_presenter_info *info)
++{
++   struct wsi_iosurface_presenter *p = calloc(1, sizeof(*p));
++   if (p == NULL)
++      return NULL;
++   p->info = *info;
++   pthread_mutex_init(&p->lock, NULL);
++
++   pthread_condattr_t attr;
++   pthread_condattr_init(&attr);
++#ifndef __APPLE__
++   pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
++#endif
++   pthread_cond_init(&p->cond, &attr);
++   pthread_condattr_destroy(&attr);
++
++   p->queue = calloc(info->max_queued, sizeof(*p->queue));
++   p->layer = wsi_iosurface_layer_create(info->layer, info->opaque);
++   if (p->queue == NULL || p->layer == NULL)
++      goto fail;
++   while (p->pool_count < MIN_SURFACES) {
++      if (!pool_grow(p))
++         goto fail;
++   }
++   if (pthread_create(&p->thread, NULL, present_thread, p) != 0)
++      goto fail;
++   return p;
++
++fail:
++   destroy(p);
++   return NULL;
++}
++
++void
++wsi_iosurface_presenter_destroy(struct wsi_iosurface_presenter *p)
++{
++   pthread_mutex_lock(&p->lock);
++   p->stop = true;
++   pthread_cond_signal(&p->cond);
++   pthread_mutex_unlock(&p->lock);
++   pthread_join(p->thread, NULL);
++   destroy(p);
++}
++
++void
++wsi_iosurface_presenter_submit(struct wsi_iosurface_presenter *p, const void *pixels,
++                               uint32_t row_pitch, uint32_t image, uint64_t id)
++{
++   const struct queued q = { pixels, row_pitch, image, id };
++
++   pthread_mutex_lock(&p->lock);
++   const bool replace = p->info.pace == WSI_IOSURFACE_MAILBOX && p->count != 0;
++   const uint32_t replaced = p->queue[p->first].image;
++   if (replace) {
++      p->queue[p->first] = q;
++      p->stats.replaced++;
++   } else {
++      p->queue[(p->first + p->count++) % p->info.max_queued] = q;
++      pthread_cond_signal(&p->cond);
++   }
++   pthread_mutex_unlock(&p->lock);
++
++   if (replace)
++      p->info.copied(p->info.data, replaced);
++}
++
++void
++wsi_iosurface_presenter_get_stats(struct wsi_iosurface_presenter *p,
++                                  struct wsi_iosurface_presenter_stats *stats)
++{
++   pthread_mutex_lock(&p->lock);
++   *stats = p->stats;
++   pthread_mutex_unlock(&p->lock);
++}
+diff --git a/src/vulkan/wsi/wsi_iosurface_presenter.h b/src/vulkan/wsi/wsi_iosurface_presenter.h
+new file mode 100644
+index 0000000..fa2ea8e
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_iosurface_presenter.h
+@@ -0,0 +1,62 @@
++/*
++ * SPDX-License-Identifier: MIT
++ *
++ * Presents pictures from host memory on a layer, through a pool of IOSurfaces
++ * and from a thread of its own.  Knows nothing of Vulkan.
++ */
++#ifndef WSI_IOSURFACE_PRESENTER_H
++#define WSI_IOSURFACE_PRESENTER_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++enum wsi_iosurface_pace {
++   /* every picture, one for each refresh of the display */
++   WSI_IOSURFACE_FIFO,
++   /* the newest one, as soon as a surface is free */
++   WSI_IOSURFACE_MAILBOX,
++   /* every picture, as soon as a surface is free */
++   WSI_IOSURFACE_IMMEDIATE,
++};
++
++struct wsi_iosurface_presenter_info {
++   void *layer; /* the app's CAMetalLayer */
++   uint32_t width, height;
++   bool opaque;
++   enum wsi_iosurface_pace pace;
++   uint32_t max_queued; /* submitted and not yet copied, at most */
++
++   /* The image's memory may be written again.  Called on the presenter's thread,
++    * or in submit() for a picture that is replaced (MAILBOX).
++    */
++   void (*copied)(void *data, uint32_t image);
++   /* This picture was shown or dropped, and so was every one before it.  Called
++    * on the presenter's thread, in the order of submission.
++    */
++   void (*presented)(void *data, uint64_t id);
++   void *data;
++};
++
++struct wsi_iosurface_presenter_stats {
++   uint64_t shown;
++   uint64_t replaced; /* MAILBOX: a newer one came first */
++   uint64_t dropped;  /* no surface became free in time */
++   uint32_t surfaces;
++};
++
++struct wsi_iosurface_presenter;
++
++struct wsi_iosurface_presenter *
++wsi_iosurface_presenter_create(const struct wsi_iosurface_presenter_info *info);
++
++/* Pictures that still wait are not shown, and not reported. */
++void wsi_iosurface_presenter_destroy(struct wsi_iosurface_presenter *p);
++
++/* The GPU must be done with the pixels: nothing after this waits for it. */
++void wsi_iosurface_presenter_submit(struct wsi_iosurface_presenter *p, const void *pixels,
++                                    uint32_t row_pitch, uint32_t image, uint64_t id);
++
++void wsi_iosurface_presenter_get_stats(struct wsi_iosurface_presenter *p,
++                                       struct wsi_iosurface_presenter_stats *stats);
++
++#endif
