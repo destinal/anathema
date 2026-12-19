@@ -374,6 +374,15 @@ pub fn release_build_area() {
 /// Menu 9 of the text installer: erase a drive that holds nothing but an unfinished installation of ours. It is looked at
 /// again right before anything is written, and anything that is not exactly that is refused.
 pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
+    // Looked at first with the build area as it is: only a drive that really is an unfinished installation of ours has
+    // it let go of, so a refusal here leaves a failed installation able to retry.
+    {
+        let first = disks::list();
+        let cur = first.iter().find(|d| d.id == disk.id).ok_or("the drive is no longer there")?;
+        if !cur.same_as(disk) || !matches!(cur.refusal, None | Some(crate::model::Refusal::InUse)) || !(cur.is_unfinished() || cur.unfinished_parts().is_some()) {
+            return Err("the drive no longer holds an unfinished installation. Nothing was changed".into());
+        }
+    }
     release_build_area();
     let now = disks::list();
     let cur = now.iter().find(|d| d.id == disk.id).ok_or("the drive is no longer there")?;

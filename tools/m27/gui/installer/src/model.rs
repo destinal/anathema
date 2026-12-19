@@ -812,7 +812,7 @@ mod size_tests {
 
 /// The log as it is handed on: network names and the serial numbers of drives are left out, because people post logs.
 /// (Passwords and Wi-Fi keys never reach the log at all.)
-pub fn mask_log(text: &str, serials: &[String], ssids: &[String]) -> String {
+pub fn mask_log(text: &str, serials: &[String], ssids: &[String], accounts: &[String]) -> String {
     let mut out = text.to_string();
     // longest first, so a name that contains another is hidden whole
     let mut hide: Vec<(&str, &str)> = serials.iter().filter(|s| s.trim().len() >= 4).map(|s| (s.trim(), "[serial number]")).chain(ssids.iter().filter(|s| !s.is_empty()).map(|s| (s.as_str(), "[network name]"))).collect();
@@ -820,6 +820,88 @@ pub fn mask_log(text: &str, serials: &[String], ssids: &[String]) -> String {
     for (what, with) in hide {
         out = out.replace(what, with);
     }
+    // account names only as whole words ("al" must not be cut out of "failed")
+    for a in accounts.iter().map(|a| a.trim()).filter(|a| a.len() >= 3) {
+        out = replace_word(&out, a, "[account name]");
+    }
+    // a network that has left the scan list is still named between quotes on the Wi-Fi lines
+    out = out.lines().map(|l| if l.to_lowercase().contains("wifi") || l.to_lowercase().contains("wi-fi") { hide_quoted(l) } else { l.to_string() }).collect::<Vec<_>>().join("\n") + if out.ends_with('\n') { "\n" } else { "" };
+    hide_addresses(&out)
+}
+
+fn is_word(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn replace_word(text: &str, word: &str, with: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(word) {
+        let (before, after) = (rest[..i].chars().last(), rest[i + word.len()..].chars().next());
+        out.push_str(&rest[..i]);
+        out.push_str(if is_word(before) || is_word(after) { word } else { with });
+        rest = &rest[i + word.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn hide_quoted(line: &str) -> String {
+    let mut out = String::new();
+    let mut parts = line.split('"');
+    if let Some(first) = parts.next() {
+        out.push_str(first);
+    }
+    for (k, p) in parts.enumerate() {
+        // pieces at even positions after the first quote are inside quotes
+        if k % 2 == 0 && line.matches('"').count() > k {
+            out.push_str("\"[network name]");
+        } else {
+            out.push('"');
+            out.push_str(p);
+        }
+    }
+    out
+}
+
+/// MAC addresses (six pairs of hex digits) and IPv4 addresses.
+fn hide_addresses(text: &str) -> String {
+    let is_mac = |t: &str| {
+        let p: Vec<&str> = t.split(|c| c == ':' || c == '-').collect();
+        p.len() == 6 && p.iter().all(|x| x.len() == 2 && x.chars().all(|c| c.is_ascii_hexdigit()))
+    };
+    let is_ip = |t: &str| {
+        let p: Vec<&str> = t.split('.').collect();
+        p.len() == 4 && p.iter().all(|x| !x.is_empty() && x.len() <= 3 && x.chars().all(|c| c.is_ascii_digit()) && x.parse::<u16>().is_ok_and(|n| n <= 255))
+    };
+    let mut out = String::new();
+    let mut tok = String::new();
+    let flush = |tok: &mut String, out: &mut String| {
+        if is_mac(tok) {
+            out.push_str("[hardware address]");
+        } else if is_ip(tok) {
+            out.push_str("[network address]");
+        } else {
+            out.push_str(tok);
+        }
+        tok.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() || c == ':' || c == '-' || c == '.' {
+            tok.push(c);
+        } else {
+            // a trailing full stop ends the sentence, not the address
+            let dots = tok.len() - tok.trim_end_matches(['.', ':', '-']).len();
+            let tail = tok.split_off(tok.len() - dots);
+            flush(&mut tok, &mut out);
+            out.push_str(&tail);
+            out.push(c);
+        }
+    }
+    let dots = tok.len() - tok.trim_end_matches(['.', ':', '-']).len();
+    let tail = tok.split_off(tok.len() - dots);
+    flush(&mut tok, &mut out);
+    out.push_str(&tail);
     out
 }
 
@@ -1019,9 +1101,13 @@ mod place_tests {
     #[test]
     fn serials_and_network_names_are_hidden_in_a_shared_log() {
         let log = "wifi: joining \"Linden House\"\nLinden House Guest is open\nerasing S4EVNX0M512345 (serial S4EVNX0M512345)\nok";
-        let m = mask_log(log, &["S4EVNX0M512345".into(), "ab".into()], &["Linden House".into(), "Linden House Guest".into(), String::new()]);
+        let m = mask_log(log, &["S4EVNX0M512345".into(), "ab".into()], &["Linden House".into(), "Linden House Guest".into(), String::new()], &[]);
         assert_eq!(m, "wifi: joining \"[network name]\"\n[network name] is open\nerasing [serial number] (serial [serial number])\nok");
-        assert_eq!(mask_log("nothing here", &[], &[]), "nothing here");
+        assert_eq!(mask_log("nothing here", &[], &[], &[]), "nothing here");
+        // a network that is not on the scan list any more, addresses and the account name
+        let log = "wifi: joined \"Old Cafe\" with 3c:22:fb:0a:11:9c, got 192.168.1.42.\ncreated the account maryam (maryam@home), failed to look at 1.2.3 or v10.0\n";
+        let m = mask_log(log, &[], &[], &["maryam".into(), "ry".into()]);
+        assert_eq!(m, "wifi: joined \"[network name]\" with [hardware address], got [network address].\ncreated the account [account name] ([account name]@home), failed to look at 1.2.3 or v10.0\n");
     }
 
     #[test]

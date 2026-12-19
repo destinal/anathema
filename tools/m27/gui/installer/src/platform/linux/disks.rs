@@ -163,6 +163,9 @@ pub fn probe(f: &File, off: u64) -> (String, String) {
 
 /// The names in the root of a FAT32 volume and in its EFI folder, upper case: enough to tell whose boot files
 /// are on an EFI system partition, without mounting it.
+/// Added to the boot file names of a partition that could not be read in full.
+const UNREADABLE: &str = "?unreadable";
+
 fn fat32_boot_names(f: &File, off: u64) -> Vec<String> {
     let mut bs = [0u8; 512];
     if f.read_at(&mut bs, off).unwrap_or(0) != 512 || &bs[82..87] != b"FAT32" {
@@ -178,9 +181,12 @@ fn fat32_boot_names(f: &File, off: u64) -> Vec<String> {
         return vec![];
     }
     let data = off + (reserved + fats * fat_size) * bps;
+    let failed = std::cell::Cell::new(false);
     let cluster = |c: u64| -> Vec<u8> {
         let mut b = vec![0u8; (spc * bps) as usize];
-        let _ = f.read_at(&mut b, data + (c.saturating_sub(2)) * spc * bps);
+        if !f.read_at(&mut b, data + (c.saturating_sub(2)) * spc * bps).is_ok_and(|n| n == b.len()) {
+            failed.set(true);
+        }
         b
     };
     // one cluster of a folder is plenty for this purpose
@@ -203,6 +209,10 @@ fn fat32_boot_names(f: &File, off: u64) -> Vec<String> {
                 names.extend(entries(*boot).into_iter().filter(|(n, ..)| !n.starts_with('.')).map(|(n, ..)| format!("EFI/BOOT/{n}")));
             }
         }
+    }
+    if failed.get() {
+        // a read that failed says nothing about what is there: callers treat the boot files as unknown, not as missing
+        names.push(UNREADABLE.to_string());
     }
     names
 }
@@ -298,6 +308,9 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
 /// The systems a person would say are "on" the drive, from its partitions and boot files.
 fn systems(parts: &[Part], boot: &[String]) -> Vec<String> {
     let has = |n: &str| boot.iter().any(|b| b == n);
+    // an unreadable boot partition is "don't know": the loader counts as present, so nothing is called unfinished, or
+    // erasable, on the strength of a file that may only have failed to read
+    let loader_there = has("EFI/BOOT") || has(UNREADABLE);
     // An installation of ours that was started and never finished is one more thing on the drive, and never the only
     // thing it is called when something else is there too: whatever else was found is listed with it.
     let triple = crate::model::unfinished_triple(parts, "GPT");
@@ -313,7 +326,7 @@ fn systems(parts: &[Part], boot: &[String]) -> Vec<String> {
     // lost power in the last second of an installation, between the final table and the loader getting its name
     // (target.rs, `name_loader`). Only when those two partitions are all the drive holds: with anything else on it,
     // "no loader" says nothing (another system's boot partition may simply have no EFI/BOOT).
-    if ours && !has("EFI/BOOT") && !windows && triple.is_none() && rest.len() == 2 && rest.iter().all(|p| names_ours(p)) {
+    if ours && !loader_there && !windows && triple.is_none() && rest.len() == 2 && rest.iter().all(|p| names_ours(p)) {
         return vec![crate::model::UNFINISHED.to_string()];
     }
     if ours {
@@ -392,7 +405,7 @@ pub fn list() -> Vec<Disk> {
         } else {
             None
         };
-        out.push(Disk { id: name.clone(), model, serial, size, bus, rotational: rd(format!("{base}/queue/rotational")) == "1", table: if table == "none" { String::new() } else { table }, parts, systems, refusal, generation: rd(format!("{base}/diskseq")), loader: boot_names.iter().any(|b| b == "EFI/BOOT/BOOTX64.EFI") });
+        out.push(Disk { id: name.clone(), model, serial, size, bus, rotational: rd(format!("{base}/queue/rotational")) == "1", table: if table == "none" { String::new() } else { table }, parts, systems, refusal, generation: rd(format!("{base}/diskseq")), loader: boot_names.iter().any(|b| b == "EFI/BOOT/BOOTX64.EFI" || b == UNREADABLE) });
     }
     // what can be used first, then the rest; biggest first within each
     out.sort_by(|a, b| (a.refusal.is_some(), std::cmp::Reverse(a.size)).cmp(&(b.refusal.is_some(), std::cmp::Reverse(b.size))));
@@ -474,6 +487,8 @@ mod tests {
         let mut five = final_two();
         five.extend(half());
         assert_eq!(systems(&five, &["EFI".into(), "EFI/BOOT".into(), "ANATHEMA".into()]), vec!["macOS (Anathema)", crate::model::UNFINISHED]);
+        // a boot partition that could not be read says nothing about the loader
+        assert_eq!(systems(&final_two(), &["EFI".into(), "ANATHEMA".into(), UNREADABLE.into()]), vec!["macOS (Anathema)"]);
         // our two final partitions beside a Linux that has no EFI/BOOT: not "unfinished", whatever the loader check says
         let mut mixed = final_two();
         mixed.push(p("Linux filesystem", "ext4", 200));

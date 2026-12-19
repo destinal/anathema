@@ -721,6 +721,14 @@ impl App {
         }
         let layout_now = self.chosen_layout();
         let place_now = self.chosen_place();
+        // after "Look again" the list of places can be shorter: the choice then moves to the first place that keeps
+        // everything, shown ticked, and never silently to erasing the whole drive
+        if let (Some(i), Some(d)) = (self.beside, self.chosen_disk()) {
+            let n = d.regions().len();
+            if i >= n {
+                self.beside = (n > 0).then_some(0);
+            }
+        }
         let mut new_beside = self.beside;
         let mut picked: Option<Disk> = None;
         let mut start_over: Option<Disk> = None;

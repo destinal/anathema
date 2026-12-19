@@ -1048,7 +1048,7 @@ fn save_log(sh: &Arc<Shared>, reason: &str) {
         let raw: String = s.log.lines.iter().map(|l| format!("{:9.1} {:9} {:5} {}\n", l.t, format!("{:?}", l.source), l.level, l.text)).collect();
         let serials: Vec<String> = s.disks.iter().map(|d| d.serial.clone()).chain(s.install.disk.iter().map(|d| d.serial.clone())).collect();
         let ssids: Vec<String> = s.net.wifi.nets.iter().map(|n| n.ssid.clone()).chain(s.net.wifi.connected.clone()).chain(s.net.wifi.joining.clone()).collect();
-        mask_log(&raw, &serials, &ssids)
+        mask_log(&raw, &serials, &ssids, &[s.install.user.clone()])
     };
     let r = sh.platform.save_log(reason, &text);
     match &r {
