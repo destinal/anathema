@@ -155,6 +155,7 @@ impl Backend {
             s.hw.ram_mib = ram;
             s.hw.cpus = cpus;
             s.hw.on_battery = battery;
+            (s.hw.cpu_family, s.hw.cpu_model) = sh.platform.cpu_id().unzip();
             s.translator = tr;
             s.versions = versions;
             // known from the first moment, whichever way the network comes up
@@ -189,6 +190,21 @@ impl Backend {
     }
     pub fn log(&self, level: &'static str, text: impl Into<String>) {
         self.sh.log(level, text);
+    }
+    /// The person went on although "Check this PC" said macOS probably won't start: kept in the log and in the
+    /// state (the debug port's report), with the processor's family and model, so that a beta report says so.
+    pub fn continued_despite(&self, what: &str) {
+        let cpu = self.state(|s| match (s.hw.cpu_family, s.hw.cpu_model) {
+            (Some(f), Some(m)) => format!("processor family {f} model {m:#x}"),
+            _ => "processor family and model unknown".to_string(),
+        });
+        let line = format!("{what} ({cpu})");
+        self.sh.log("warn", format!("continued despite the warning on Check this PC: {line}"));
+        self.sh.set(|s| {
+            if !s.hw.continued_despite.contains(&line) {
+                s.hw.continued_despite.push(line);
+            }
+        });
     }
 }
 

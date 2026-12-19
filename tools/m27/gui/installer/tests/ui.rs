@@ -485,3 +485,68 @@ fn a_hot_pc_is_slowed_and_the_user_is_told() {
     assert_eq!(st.sim.speed.load(Ordering::SeqCst), 100, "the PC was not given back at full speed");
     assert!(!i.cooling.active());
 }
+
+/// An Intel processor the macOS kernel has no entry for (12th generation and later): the installation would run to
+/// its end, erase the drive, and macOS would then start nothing. The installer warns on "Check this PC" and makes the
+/// safe choice the main button; it does not forbid going on.
+#[test]
+fn a_processor_the_kernel_does_not_know_gets_a_warning_and_a_safe_main_button() {
+    let mut st = stage("newcpu");
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    assert!(st.click("Begin"));
+    assert_eq!(st.app.screen, Screen::ThisPc);
+    st.wait("the hardware check", |s| s.hw.done).unwrap();
+    st.settle();
+    let warn = st.app.wont_start().expect("a warning for this processor");
+    assert!(warn.why.contains("doesn’t know this PC’s processor") && warn.why.contains("12th generation") && warn.why.contains("macOS won’t start"), "{}", warn.why);
+    assert!(warn.why.contains("i5-13400"), "the processor is named: {}", warn.why);
+    // there is no plain "Next": the two buttons are the safe one and the deliberate one
+    assert!(st.widget("Next").is_none());
+    assert!(st.widget("Shut down").is_some() && st.widget("Try anyway").is_some());
+    // looking at the warning changes nothing and records nothing
+    st.settle();
+    assert_eq!(st.app.screen, Screen::ThisPc);
+    assert!(!st.app.tried_anyway);
+    assert!(st.app.backend.state(|s| s.hw.continued_despite.is_empty()));
+    assert!(!log_text(&st).contains("continued despite"));
+}
+
+/// "Try anyway" goes on, the log and the state say so with the processor's family and model, and the erase question
+/// repeats the warning in one line.
+#[test]
+fn try_anyway_goes_on_is_recorded_and_the_erase_question_says_it_again() {
+    let mut st = stage("newcpu");
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    assert!(st.click("Begin"));
+    st.wait("the hardware check", |s| s.hw.done).unwrap();
+    st.settle();
+    assert!(st.click("Try anyway"));
+    assert_eq!(st.app.screen, Screen::Licence);
+    assert!(st.app.tried_anyway);
+    let log = log_text(&st);
+    assert!(log.contains("continued despite the warning on Check this PC") && log.contains("i5-13400") && log.contains("family 6 model 0xbf"), "{log}");
+    let kept = st.app.backend.state(|s| s.hw.continued_despite.clone());
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].contains("family 6 model 0xbf"), "{kept:?}");
+    st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. })).unwrap();
+    assert!(st.click("Agree"));
+    assert_eq!(st.app.screen, Screen::Disk);
+    st.wait("the disks", |s| s.disks_loaded).unwrap();
+    // the warning is still what the erase question will say
+    assert_eq!(st.app.wont_start().map(|w| w.short), Some("macOS probably won’t start on this PC’s processor.".to_string()));
+}
+
+/// The sample PC (a Haswell Intel) sees no warning and the plain "Next".
+#[test]
+fn a_known_processor_sees_no_warning() {
+    let mut st = stage("");
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    assert!(st.click("Begin"));
+    st.wait("the hardware check", |s| s.hw.done).unwrap();
+    st.settle();
+    assert!(st.app.wont_start().is_none());
+    assert!(st.widget("Try anyway").is_none());
+    assert!(st.click("Next"));
+    assert_eq!(st.app.screen, Screen::Licence);
+    assert!(st.app.backend.state(|s| s.hw.continued_despite.is_empty()));
+}

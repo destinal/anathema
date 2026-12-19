@@ -8,6 +8,7 @@
 //!   FAKE_CORE_SPEED=60   replay sixty times faster than recorded (default 1)
 //!   FAKE_CORE_FAIL=aot   stop with an error when this step starts (catalog, download, extract, aot, ...)
 //!   FAKE_CORE_PC=weak    the hardware check of a PC that cannot run macOS 27
+//!   FAKE_CORE_PC=newcpu  the sample PC with an Intel processor the macOS kernel does not know
 //!   FAKE_CORE_LEAK=1     print the account password in the log, as a misbehaving core might
 
 use std::io::{Read, Write};
@@ -102,7 +103,7 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
-fn check(weak: bool) {
+fn check(weak: bool, new_cpu: bool) {
     let item = |id: &str, name: &str, status: &str, detail: &str, class: u32| {
         emit(&serde_json::json!({"event": "check", "item": id, "name": name, "status": status, "detail": detail, "class": class}).to_string());
     };
@@ -118,7 +119,13 @@ fn check(weak: bool) {
         item("usb", "8086:31a8", "partial", "xHCI works; at most 15 ports", 0x0c03);
     } else {
         // the shared mock's PC, plus a Wi-Fi adapter, which this installer has something to say about
-        item("cpu", "Intel(R) Core(TM) i5-4570 CPU @ 3.20GHz", "supported", "Haswell to Cascade Lake boot to the desktop in QEMU", 0);
+        if new_cpu {
+            // the wording of the shared table (crates/anathema-core/data/compat.json) for an Intel model outside the
+            // kernel's list
+            item("cpu", "13th Gen Intel(R) Core(TM) i5-13400", "unsupported", "the macOS 27 kernel does not know this processor yet; known to stop on a real laptop", 0);
+        } else {
+            item("cpu", "Intel(R) Core(TM) i5-4570 CPU @ 3.20GHz", "supported", "Haswell to Cascade Lake boot to the desktop in QEMU", 0);
+        }
         item("ram", "15.9 GB", "supported", "", 0);
         item("firmware", "UEFI", "supported", "", 0);
         item("secure-boot", "Secure Boot off", "supported", "", 0);
@@ -141,7 +148,7 @@ fn main() {
     let fail_at = std::env::var("FAKE_CORE_FAIL").ok();
     let fail_at = fail_at.as_deref();
     match args.first().map(String::as_str) {
-        Some("check") => check(std::env::var("FAKE_CORE_PC").as_deref() == Ok("weak")),
+        Some("check") => check(std::env::var("FAKE_CORE_PC").as_deref() == Ok("weak"), std::env::var("FAKE_CORE_PC").as_deref() == Ok("newcpu")),
         Some("fetch") => {
             let accepted = args.iter().any(|a| a == "--accept-license");
             if fail_at == Some("catalog") {

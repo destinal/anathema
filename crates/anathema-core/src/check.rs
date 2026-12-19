@@ -123,6 +123,51 @@ fn probe() -> Result<Hardware> {
 mod tests {
     use super::*;
 
+    fn cpu(vendor: &str, family: u32, model: u32) -> String {
+        let rules: Value = serde_json::from_str(COMPAT).unwrap();
+        judge(&rules, "cpu", &json!({"vendor": vendor, "family": family, "model": model})).0
+    }
+
+    /// The models the macOS kernel maps to a processor family (cpuid_set_cpufamily; thweep's list from the 26B131
+    /// kernel, hub #355). Any other Intel model panics with "Unsupported CPU" before the console exists, so an install
+    /// on it finishes and then starts nothing: the check has to say so before a drive is erased.
+    const KERNEL_KNOWS: [u32; 27] = [
+        0x17, 0x1a, 0x1e, 0x1f, 0x2e, 0x25, 0x2c, 0x2f, 0x2a, 0x2d, 0x3a, 0x3e, 0x3c, 0x3f, 0x45, 0x46, 0x3d, 0x47, 0x4e, 0x55, 0x5e, 0x7d, 0x7e, 0x9f, 0x8e,
+        0x9e, 0xa5,
+    ];
+
+    #[test]
+    fn an_intel_processor_the_kernel_knows_is_not_refused() {
+        assert_eq!(cpu("GenuineIntel", 6, 0x3c), "supported"); // Haswell, the Dell
+        assert_eq!(cpu("GenuineIntel", 6, 0xa5), "supported"); // Comet Lake: `-cpu host` on the test box
+        assert_eq!(cpu("GenuineIntel", 6, 0x2a), "unknown"); // Sandy Bridge: known to the kernel, never tried
+        for m in KERNEL_KNOWS {
+            assert_ne!(cpu("GenuineIntel", 6, m), "unsupported", "model {m:#x}");
+        }
+    }
+
+    #[test]
+    fn an_intel_processor_the_kernel_does_not_know_is_refused() {
+        // Alder Lake, Raptor Lake (0xba is the HP laptop of hub #1448), Tiger Lake, Rocket Lake, Comet Lake U, and
+        // Broadwell-E and -DE, which used to be listed as supported without being in the kernel's list
+        for m in [0x97u32, 0x9a, 0xb7, 0xba, 0xbf, 0x8c, 0x8d, 0xa7, 0xa6, 0x4f, 0x56] {
+            assert_eq!(cpu("GenuineIntel", 6, m), "unsupported", "model {m:#x}");
+        }
+        // every model outside the list, whatever comes later
+        for m in (0u32..=0xff).filter(|m| !KERNEL_KNOWS.contains(m)) {
+            assert_eq!(cpu("GenuineIntel", 6, m), "unsupported", "model {m:#x}");
+        }
+        assert_eq!(cpu("GenuineIntel", 15, 6), "unsupported"); // not family 6 at all
+    }
+
+    #[test]
+    fn amd_and_emulated_processors_are_judged_as_before() {
+        assert_eq!(cpu("AuthenticAMD", 25, 0x50), "partial"); // Ryzen 5 5500
+        assert_eq!(cpu("AuthenticAMD", 23, 0x31), "partial"); // EPYC-Rome, as QEMU shows it
+        assert_eq!(cpu("AuthenticAMD", 15, 107), "unknown"); // QEMU's default qemu64
+        assert_eq!(cpu("GenuineIntel", 6, 60), "supported"); // QEMU's Haswell-noTSX, the machine our macOS test VMs use
+    }
+
     #[test]
     fn compat_judges_the_optiplex() {
         let rules: Value = serde_json::from_str(COMPAT).unwrap();

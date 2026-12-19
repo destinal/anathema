@@ -190,6 +190,11 @@ pub struct HwCheck {
     pub ram_mib: u64,
     pub cpus: usize,
     pub on_battery: Option<bool>,
+    /// the processor as the kernel's model table sees it (CPUID family and model), for a report
+    pub cpu_family: Option<u32>,
+    pub cpu_model: Option<u32>,
+    /// what "Check this PC" warned about when the person chose to go on all the same
+    pub continued_despite: Vec<String>,
 }
 
 // ---- licence ---------------------------------------------------------------------------------------------

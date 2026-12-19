@@ -68,6 +68,8 @@ pub enum Act {
     ShutDown,
     /// switch off at once: for the screens where that is the plain next thing to do and nothing is at risk
     PowerOff,
+    /// "Check this PC" warned that macOS probably won't start here, and the person goes on all the same
+    TryAnyway,
     NetApplyManual,
     NetCancel,
     NetJoin,
@@ -179,6 +181,8 @@ pub struct App {
     pub(crate) open_details: std::collections::HashSet<String>,
     // license
     pub agreed_sha256: Option<String>,
+    /// the warning on "Check this PC" was read and the person chose "Try anyway"
+    pub tried_anyway: bool,
     // drive
     pub(crate) disk_choice: Option<String>,
     /// what macOS gets: None is the recommended size, Some(u64::MAX) as much as fits, otherwise bytes
@@ -234,6 +238,7 @@ impl App {
             hidden_ssid: String::new(),
             open_details: Default::default(),
             agreed_sha256: None,
+            tried_anyway: false,
             disk_choice: None,
             macos_size: None,
             size_text: String::new(),
@@ -328,6 +333,13 @@ impl App {
             Act::Retry => self.backend.send(Cmd::InstallRetry),
             Act::Restart => self.backend.send(Cmd::Power { off: false }),
             Act::PowerOff => self.backend.send(Cmd::Power { off: true }),
+            Act::TryAnyway => {
+                if let Some(w) = self.wont_start() {
+                    self.backend.continued_despite(&w.record);
+                    self.tried_anyway = true;
+                    self.next();
+                }
+            }
             Act::ShutDown => self.open(Dialog::Power, now),
             Act::NetApplyManual => self.apply_manual(),
             Act::NetCancel => self.net_view = NetView::Main,
@@ -766,6 +778,10 @@ impl App {
                             bullet(ui, l);
                         }
                         ui.spacing_mut().item_spacing.y = S12;
+                    }
+                    // the moment that counts: what "Check this PC" warned about, once more, in one line
+                    if let Some(warn) = self.wont_start() {
+                        w::para(ui, Type::Body, INK, format!("Remember: {} The drive is erased all the same.", warn.short));
                     }
                     w::para(ui, Type::Body, INK2, "This can’t be undone, and it starts as soon as you confirm. No other drive is touched.");
                     buttons(ui, &mut |ui| {

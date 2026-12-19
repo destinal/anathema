@@ -67,6 +67,10 @@ pub trait Platform: Send + Sync {
     fn disks(&self) -> Vec<Disk>;
     /// RAM in MiB, CPU threads, and whether it runs on battery (None: no battery).
     fn machine(&self) -> (u64, usize, Option<bool>);
+    /// The processor's CPUID family and model, when the platform can tell.
+    fn cpu_id(&self) -> Option<(u32, u32)> {
+        None
+    }
     fn mem_used_mib(&self) -> u64;
     fn core(&self) -> CoreCmd;
     /// The start-up self-test of the translator: which backends the image's m27aot has, and whether a C

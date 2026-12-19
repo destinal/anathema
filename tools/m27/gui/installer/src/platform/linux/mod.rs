@@ -298,6 +298,11 @@ impl Platform for Linux {
         }
         (lines, next)
     }
+    fn cpu_id(&self) -> Option<(u32, u32)> {
+        let info = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        let field = |key: &str| info.lines().find_map(|l| l.strip_prefix(key)?.trim_start().strip_prefix(':')?.trim().parse::<u32>().ok());
+        Some((field("cpu family")?, field("model")?))
+    }
     fn report(&self) -> serde_json::Value {
         let (ram, cpus, battery) = self.machine();
         serde_json::json!({
