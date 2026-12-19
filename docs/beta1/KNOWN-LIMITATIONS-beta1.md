@@ -10,6 +10,8 @@ Everything on this page is something we know about. You don't need to report it,
 
 ## Which PCs
 
+- **Intel Core of the 12th generation or later does not work.** The installation finishes, and macOS then does not start: the screen stays black or shows nothing new. macOS 27 does not know these processors, and our fix is not in beta 1. This was seen on a laptop with a Core 3 100U. **Probably also affected:** 11th-generation Intel (laptop and desktop), the 10th-generation laptop processors i7-10710U and i7-10810U, Intel Atom, Celeron N and Pentium N, and Xeon E5 v4. Neither installer stops you; the graphical one says "This processor hasn't been tried yet". Don't erase a drive for it.
+
 - **Only virtual machines have completed an installation so far.** Real PCs are what this beta is for. **[TO FILL: Dell XPS 8700 and aiyan's PC]**
 - **Secure Boot must be off**, and the PC must start in UEFI mode. The graphical installer's "Check this PC" step tells you if Secure Boot is still on.
 - **Windows on the same PC:** before you switch Secure Boot off, have your BitLocker recovery key at hand. Windows may ask for it the next time it starts. This is general Windows behaviour, not something we tested.
@@ -34,7 +36,8 @@ Everything on this page is something we know about. You don't need to report it,
 ## If the installation is interrupted
 
 - **Graphical installer, "Stop installing":** it asks first. If you stop, the drive is left unusable: it has already been erased and has no system on it. Nothing else in the PC is touched. To install later you start again from the beginning, download included.
-- **Graphical installer, power cut or crash:** **[TO FILL: result of the power-cut test: what the PC does without the stick, and what the installer offers next time.]** There is no "carry on where it stopped"; an interrupted installation starts again from the beginning, including the download.
+- **Graphical installer, power cut or crash:** there is no "carry on where it stopped". Start the PC from the stick again; the installer shows the drive as "An unfinished Anathema installation", and you install again from the beginning, including the download.
+- **Graphical installer, power cut in the last few seconds** (while it says "Finishing the drive…"): the PC may then start on its own and stop at **frozen white text on a black screen**. Nothing is damaged. Switch it off, start from the stick and install again. We cut the power at two moments in that last step in a virtual machine: 1.5 seconds in, which gave the frozen text, and 3 seconds in, by which time the installation was in fact complete and macOS started normally. Both times the installer described the drive correctly afterwards, a new installation started over it, and the second drive in the machine was untouched. **[TO FILL: cuts while unpacking, while macOS is written, and while the startup files are copied]**
 - **Text installer, power cut or crash:** the drive is left partly prepared. **[TO FILL: how the new text image erases its own unfinished installation.]**
 - Neither installer can undo an installation or bring back what was on the drive.
 

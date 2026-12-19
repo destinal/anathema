@@ -13,6 +13,9 @@
 > - Use a password you don't use anywhere else. This beta switches off several of macOS's security protections.
 > - Best of all, use a spare PC or a spare drive.
 
+> [!CAUTION]
+> **Newer Intel processors don't work yet.** On an Intel Core of the **12th generation or later** (Core i3/i5/i7/i9-12xxx, 13xxx, 14xxx, "Core 3/5/7", Core Ultra), the installation finishes and erases the drive, but **macOS does not start**. The same is **probably** true for the 11th generation, some 10th-generation laptops (Core i7-10710U, i7-10810U), and Intel Atom, Celeron N and Pentium N processors. Don't install on these yet. AMD processors and older Intel ones are not affected by this.
+
 ## What beta 1 is
 
 Anathema installs macOS 27.3 on an ordinary PC. You start the PC from a small USB stick, answer a few questions, and the installer downloads macOS from Apple and puts it on a drive in that PC. No second computer is needed during the installation, and no Apple files are in what we publish.
@@ -33,7 +36,7 @@ For both, the PC needs:
 
 - **Secure Boot switched off** in the PC's setup screen (BIOS), and the PC set to start in UEFI mode. Old "Legacy" or "CSM" mode does not start the stick.
 - **If the PC has Windows on it: have your BitLocker recovery key at hand before you switch Secure Boot off.** Windows may ask for it the next time it starts. This is how Windows behaves in general; we have not tested it ourselves. Microsoft shows your key at [account.microsoft.com/devices/recoverykey](https://account.microsoft.com/devices/recoverykey).
-- **A 64-bit Intel or AMD processor.** The installer's "Check this PC" step tells you what it found before anything is changed.
+- **A 64-bit Intel or AMD processor, but not a newer Intel one.** Intel Core up to the 10th generation is what macOS 27 knows; 12th generation and later does not start, and 11th generation probably doesn't either (see the box above). In this beta the installer does **not** stop you on such a processor: "Check this PC" only says "This processor hasn't been tried yet". Check the processor's name yourself before you erase a drive.
 - **8 GB of memory or more.** With less, installing takes longer and macOS will feel slow.
 - **An internet connection** for about 10 GB of download from Apple.
 - **Time and power.** Keep the PC plugged in. The graphical installer says "about 1 hour" on its first screen.
@@ -48,7 +51,7 @@ So far, **only virtual machines**. No real PC has finished an installation with 
 | The installed drive starts macOS without the stick | Yes, twice in a row: login window, password, desktop with Finder and Dock. | Yes, to the login window. |
 | A second drive in the PC is left alone | Yes: compared byte for byte before and after. | **[TO FILL: aiyan]** |
 | "Stop installing" in the middle | Yes: it asks first, stops, and leaves the other drive alone. | Does not apply |
-| Power cut in the middle | **[TO FILL: test is being run]** | See Known limitations |
+| Power cut in the middle | Two cuts tested so far, both in the last seconds: see Known limitations. **[TO FILL: three earlier cuts]** | See Known limitations |
 | A real PC | **[TO FILL: Dell XPS 8700 result]** | **[TO FILL: aiyan's PC, menu item 8]** |
 | A real USB stick, real Wi-Fi | **[TO FILL]** Not tried yet | **[TO FILL]** |
 
