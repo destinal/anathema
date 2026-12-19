@@ -166,6 +166,13 @@ pub fn probe(f: &File, off: u64) -> (String, String) {
 /// Added to the boot file names of a partition that could not be read in full.
 const UNREADABLE: &str = "?unreadable";
 
+/// The loader's folder still waits under its other name on this boot partition, and the real loader is not there. If
+/// `EFI/BOOT/BOOTX64.EFI` exists the install is finished whatever is left over: a rename on FAT adds the new name
+/// before it removes the old one, so a cut in that moment leaves both.
+fn loader_waits(names: &[String]) -> bool {
+    names.iter().any(|n| n.starts_with("ANATHEMA/LOADER")) && !names.iter().any(|n| n == "EFI/BOOT/BOOTX64.EFI") && !names.iter().any(|n| n == UNREADABLE)
+}
+
 fn fat32_boot_names(f: &File, off: u64) -> Vec<String> {
     let mut bs = [0u8; 512];
     if f.read_at(&mut bs, off).unwrap_or(0) != 512 || &bs[82..87] != b"FAT32" {
@@ -276,7 +283,7 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
             let mut pending = false;
             if fs == "FAT32" {
                 let names = fat32_boot_names(&f, first * 512);
-                pending = names.iter().any(|n| n.starts_with("ANATHEMA/LOADER"));
+                pending = loader_waits(&names);
                 boot_names.extend(names);
             }
             let reserved = crate::gpt::KEEP_TYPES.contains(&raw_kind.as_str());
@@ -547,6 +554,17 @@ mod tests {
         assert_eq!(found, vec!["macOS (Anathema)", "Debian"]);
         // the same two kinds of partition under other names are not taken for ours
         assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("APFS", "APFS", 200)], &["ANATHEMA".into()]), vec!["macOS (Anathema)"]);
+    }
+
+    #[test]
+    fn a_working_install_is_never_waiting_for_its_loader() {
+        let n = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(loader_waits(&n(&["EFI", "ANATHEMA", "ANATHEMA/LOADER~1"])));
+        // the real loader is there too (a cut in the middle of the rename): finished, whatever is left over
+        assert!(!loader_waits(&n(&["EFI", "EFI/BOOT", "EFI/BOOT/BOOTX64.EFI", "ANATHEMA", "ANATHEMA/LOADER~1"])));
+        // nothing waiting, or a read that failed: not waiting
+        assert!(!loader_waits(&n(&["EFI", "EFI/BOOT", "EFI/BOOT/BOOTX64.EFI", "ANATHEMA"])));
+        assert!(!loader_waits(&n(&["ANATHEMA/LOADER~1", UNREADABLE])));
     }
 
     #[test]
