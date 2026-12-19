@@ -1,0 +1,28 @@
+name: Online installer
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/online.yml'
+      - 'tools/m27/online/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: online-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # The live image itself is built from the release core bundle by tools/m27/online/build.sh (root, debootstrap),
+      # not in CI. These are the guard tests and a syntax check of everything that runs on the image.
+      - run: python3 -B tools/m27/online/test_installer.py
+      - run: |
+          for script in tools/m27/online/*.sh; do bash -n "$script"; done
+          python3 -m py_compile tools/m27/online/installer.py tools/m27/online/smoke.py tools/m27/online/e2e.py tools/m27/online/boot.py
