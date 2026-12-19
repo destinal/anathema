@@ -8,7 +8,9 @@
  * through the PRAMIN window, reading a zeroed table) into one range line.
  *
  * BAR0 is mapped PROT_NONE: nvkm reaches it only through the shim's ioread/iowrite, which in the host build call
- * lk_host_mmio_rd/wr here; a direct access would fault. BAR1 and BAR3 (VRAM and instance-memory apertures) are
+ * lk_host_mmio_rd/wr here; a direct access would fault. Behind BAR0 lies a PROT_NONE guard of FAKE_BAR0_GUARD: an
+ * access the shim lets through to it (it must refuse anything past a mapping's end) is counted as a violation
+ * (fake_gpu_violations) and answered as a PRI error instead of faulting, so a test can assert there were none. BAR1 and BAR3 (VRAM and instance-memory apertures) are
  * plain anonymous memory and not logged; VRAM itself is not modelled (what nvkm writes through PRAMIN or BAR2 is
  * only readable the same way). No VBIOS is present (no ROM BAR, nothing in PROM or PRAMIN): the tests hand nvkm
  * the synthetic one (vbios_synth.c) as firmware.
@@ -40,6 +42,9 @@ struct fake_gpu {
 	mk_irq_fn *irq_fn;
 	void *irq_arg;
 	uint32_t boot0;
+	uint64_t violations;	/* accesses beyond BAR0 that reached the fake */
+	struct { uint32_t addr, val; } prierr[16];	/* registers that answer with a PRI error */
+	int nprierr;
 };
 
 static struct fake_gpu *cur;	/* the one fake GPU a test runs against */
@@ -181,11 +186,23 @@ static void cfg_wr(struct fake_gpu *g, uint32_t off, uint32_t val, int width)
 	memcpy(g->cfg + off, &val, width);
 }
 
+void fake_reg_prierr(struct fake_gpu *g, uint32_t addr, uint32_t val)
+{
+	g->prierr[g->nprierr].addr = addr;
+	g->prierr[g->nprierr].val = val;
+	g->nprierr++;
+}
+
+uint64_t fake_gpu_violations(struct fake_gpu *g) { return g->violations; }
+
 static uint32_t reg_read(struct fake_gpu *g, uint32_t addr, int width, int *vol)
 {
 	struct hook *h;
 	uint32_t v;
 	*vol = 0;
+	for (int i = 0; i < g->nprierr; i++)
+		if (g->prierr[i].addr == (addr & ~3u))
+			return g->prierr[i].val;
 	if (addr >= PCI_MIRROR && addr < PCI_MIRROR + 0x1000)
 		return cfg_rd(g, addr - PCI_MIRROR, width);
 	if (addr == PTIMER_TIME_0 || addr == PTIMER_TIME_1) {
@@ -237,6 +254,10 @@ uint64_t lk_host_mmio_rd(const volatile void *addr, int width)
 		log_access(g, 0, width, off, v, vol);
 		return v;
 	}
+	if (g && a >= g->bar0 + FAKE_BAR0_SIZE && a < g->bar0 + FAKE_BAR0_SIZE + FAKE_BAR0_GUARD) {
+		g->violations++;
+		return 0xbadf1100;
+	}
 	switch (width) {
 	case 1: return *(const volatile uint8_t *)addr;
 	case 2: return *(const volatile uint16_t *)addr;
@@ -260,6 +281,10 @@ void lk_host_mmio_wr(volatile void *addr, uint64_t val, int width)
 		}
 		reg_write(g, off, (uint32_t)val, width);
 		log_access(g, 1, width, off, (uint32_t)val, 0);
+		return;
+	}
+	if (g && a >= g->bar0 + FAKE_BAR0_SIZE && a < g->bar0 + FAKE_BAR0_SIZE + FAKE_BAR0_GUARD) {
+		g->violations++;
 		return;
 	}
 	switch (width) {
@@ -298,7 +323,7 @@ struct fake_gpu *fake_gpu_new(uint32_t boot0)
 {
 	struct fake_gpu *g = calloc(1, sizeof(*g));
 	g->boot0 = boot0;
-	g->bar0 = mmap(NULL, FAKE_BAR0_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	g->bar0 = mmap(NULL, FAKE_BAR0_SIZE + FAKE_BAR0_GUARD, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	g->bar1 = mmap(NULL, FAKE_BAR1_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	g->bar3 = mmap(NULL, FAKE_BAR3_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 
@@ -339,7 +364,7 @@ void fake_gpu_free(struct fake_gpu *g)
 		cur = NULL;
 	fake_disp_detach();
 	fake_fifo_detach();
-	munmap(g->bar0, FAKE_BAR0_SIZE);
+	munmap(g->bar0, FAKE_BAR0_SIZE + FAKE_BAR0_GUARD);
 	munmap(g->bar1, FAKE_BAR1_SIZE);
 	munmap(g->bar3, FAKE_BAR3_SIZE);
 	free(g->regs);

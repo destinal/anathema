@@ -10,24 +10,27 @@
 #include <linux/byteorder.h>
 #include <mk.h>
 
+/* Every access is bounds-checked against the mappings ioremap made (lk_io.c): an address outside all of them, or an
+ * access running past a mapping's end, never reaches memory (a read returns all ones, a write is dropped, and a
+ * rate-limited line names the address and the caller). nvkm computes register addresses from values the card
+ * reports, and a PRI-error value used as a count (0xbadf1100 on a GM204 mock) sent it 3 MiB past BAR0 into
+ * unmapped kernel space; no register access may fault the kernel. Out of line on purpose: the caller's return
+ * address is what the refusal reports, and an MMIO access costs far more than the call and the check. */
+u64 lk_io_rd(const volatile void __iomem *a, int width);
+void lk_io_wr(volatile void __iomem *a, u64 v, int width);
 #ifdef ANV_HOST
 u64 lk_host_mmio_rd(const volatile void *addr, int width);
 void lk_host_mmio_wr(volatile void *addr, u64 val, int width);
-#define __ANV_RD(t, w, a) ((t)lk_host_mmio_rd((a), (w)))
-#define __ANV_WR(t, w, a, v) lk_host_mmio_wr((a), (u64)(t)(v), (w))
-#else
-#define __ANV_RD(t, w, a) ({ t __v; barrier(); __v = *(const volatile t *)(a); barrier(); __v; })
-#define __ANV_WR(t, w, a, v) do { barrier(); *(volatile t *)(a) = (v); barrier(); } while (0)
 #endif
 
-static inline u8 ioread8(const volatile void __iomem *a) { return __ANV_RD(u8, 1, a); }
-static inline u16 ioread16(const volatile void __iomem *a) { return __ANV_RD(u16, 2, a); }
-static inline u32 ioread32(const volatile void __iomem *a) { return __ANV_RD(u32, 4, a); }
-static inline u64 ioread64(const volatile void __iomem *a) { return __ANV_RD(u64, 8, a); }
-static inline void iowrite8(u8 v, volatile void __iomem *a) { __ANV_WR(u8, 1, a, v); }
-static inline void iowrite16(u16 v, volatile void __iomem *a) { __ANV_WR(u16, 2, a, v); }
-static inline void iowrite32(u32 v, volatile void __iomem *a) { __ANV_WR(u32, 4, a, v); }
-static inline void iowrite64(u64 v, volatile void __iomem *a) { __ANV_WR(u64, 8, a, v); }
+static inline u8 ioread8(const volatile void __iomem *a) { return (u8)lk_io_rd(a, 1); }
+static inline u16 ioread16(const volatile void __iomem *a) { return (u16)lk_io_rd(a, 2); }
+static inline u32 ioread32(const volatile void __iomem *a) { return (u32)lk_io_rd(a, 4); }
+static inline u64 ioread64(const volatile void __iomem *a) { return lk_io_rd(a, 8); }
+static inline void iowrite8(u8 v, volatile void __iomem *a) { lk_io_wr(a, v, 1); }
+static inline void iowrite16(u16 v, volatile void __iomem *a) { lk_io_wr(a, v, 2); }
+static inline void iowrite32(u32 v, volatile void __iomem *a) { lk_io_wr(a, v, 4); }
+static inline void iowrite64(u64 v, volatile void __iomem *a) { lk_io_wr(a, v, 8); }
 static inline u16 ioread16be(const volatile void __iomem *a) { return swab16(ioread16(a)); }
 static inline u32 ioread32be(const volatile void __iomem *a) { return swab32(ioread32(a)); }
 static inline void iowrite16be(u16 v, volatile void __iomem *a) { iowrite16(swab16(v), a); }
@@ -51,11 +54,19 @@ void lk_memset_io(volatile void __iomem *d, int c, size_t n);
 #define memcpy_toio lk_memcpy_toio
 #define memset_io lk_memset_io
 
-static inline void __iomem *ioremap(phys_addr_t p, size_t n) { return mk_map_phys(p, n, MK_CACHE_UNCACHED); }
-static inline void __iomem *ioremap_uc(phys_addr_t p, size_t n) { return mk_map_phys(p, n, MK_CACHE_UNCACHED); }
-static inline void __iomem *ioremap_wc(phys_addr_t p, size_t n) { return mk_map_phys(p, n, MK_CACHE_WC); }
-static inline void __iomem *ioremap_cache(phys_addr_t p, size_t n) { return mk_map_phys(p, n, MK_CACHE_DEFAULT); }
-static inline void iounmap(volatile void __iomem *va) { if (va) mk_unmap((void *)va); }
+/* ioremap records each mapping for the accessors' bounds check; lk_io_set_rd_filter lets the driver vet values
+ * read through one mapping (glue/anv_regsafe.c: PRI-error values in BAR0's unit-count registers) */
+void __iomem *lk_ioremap(phys_addr_t p, size_t n, int cache);
+void lk_iounmap(volatile void __iomem *va);
+typedef u32 lk_io_rd_filter(u32 offset, u32 value);
+int lk_io_set_rd_filter(volatile void __iomem *base, lk_io_rd_filter *filter);
+/* refused accesses so far (the host tests check it) */
+u64 lk_io_refused(void);
+static inline void __iomem *ioremap(phys_addr_t p, size_t n) { return lk_ioremap(p, n, MK_CACHE_UNCACHED); }
+static inline void __iomem *ioremap_uc(phys_addr_t p, size_t n) { return lk_ioremap(p, n, MK_CACHE_UNCACHED); }
+static inline void __iomem *ioremap_wc(phys_addr_t p, size_t n) { return lk_ioremap(p, n, MK_CACHE_WC); }
+static inline void __iomem *ioremap_cache(phys_addr_t p, size_t n) { return lk_ioremap(p, n, MK_CACHE_DEFAULT); }
+static inline void iounmap(volatile void __iomem *va) { lk_iounmap(va); }
 /* write-combining ranges are set per mapping (mk_map_phys) on macOS: nothing to reserve */
 static inline int arch_phys_wc_add(unsigned long base, unsigned long size) { (void)base; (void)size; return 0; }
 static inline void arch_phys_wc_del(int h) { (void)h; }

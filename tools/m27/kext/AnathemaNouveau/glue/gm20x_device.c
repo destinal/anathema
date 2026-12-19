@@ -27,7 +27,7 @@
  * constructors. Changes from base.c: the chip tables other than nv120/nv124/nv126 and their cases in the chipset
  * switch are removed (an unknown chipset now fails with -ENODEV, the NvEnableUnsupportedChipsets path is gone), and
  * the subdevs and engines this build does not construct are commented out in the three tables. Everything else
- * is base.c as imported. Constructed: milestone 1's (device init, display) and, for the GPU user client
+ * is base.c as imported, except that the BAR0 mapping gets glue/anv_regsafe.c's read filter. Constructed: milestone 1's (device init, display) and, for the GPU user client
  * (glue/anv_gpu.c), fifo and the copy engines (ce, firmware-free on GM20x).
  *
  * gr + acr (3D and compute) are the next units: gm200_gr runs its context-switch falcons (FECS/GPCCS) from NVIDIA's
@@ -54,6 +54,8 @@
 
 #include <subdev/bios.h>
 #include <subdev/therm.h>
+
+int anv_regsafe_install(void __iomem *pri);
 
 static DEFINE_MUTEX(nv_devices_mutex);
 static LIST_HEAD(nv_devices);
@@ -443,6 +445,8 @@ nvkm_device_ctor(const struct nvkm_device_func *func,
 		ret = -ENOMEM;
 		goto done;
 	}
+	/* Anathema: unit counts read as a PRI error are taken as 0 (glue/anv_regsafe.c) */
+	anv_regsafe_install(device->pri);
 
 	/* identify the chipset, and determine classes of subdev/engines */
 

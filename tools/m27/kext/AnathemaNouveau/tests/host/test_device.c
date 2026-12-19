@@ -13,6 +13,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "anv.h"
+#include "anv_disp.h"
 #include "host.h"
 #include "tests.h"
 
@@ -23,7 +24,7 @@ static void capture(const char *line)
 {
 	if (nlines < 256 && (strstr(line, "rror") || strstr(line, "fail") || strstr(line, "unable") ||
 			     strstr(line, "NVIDIA") || strstr(line, "not found") || strstr(line, "matched") ||
-			     strstr(line, "fb: ")))
+			     strstr(line, "fb: ") || strstr(line, "PRI error") || strstr(line, "no display")))
 		snprintf(lines[nlines++], sizeof(lines[0]), "%s", line);
 }
 
@@ -90,6 +91,99 @@ static void no_vbios(void)
 	fake_gpu_free(g);
 }
 
+/* the shim's accessors (compat/lib/lk_io.c), called directly as nvkm's inlined ioread32/iowrite32 call them */
+uint64_t lk_io_rd(const volatile void *a, int width);
+void lk_io_wr(volatile void *a, uint64_t v, int width);
+uint64_t lk_io_refused(void);
+
+/* A register that nvkm takes as a unit count answers with a PRI error (0xbadf1100), as a GM204 mock did for
+ * 0x022458 (FBPAs per FBP): build 981f9544 then walked FBPA registers off the end of BAR0 and faulted the kernel
+ * (in gk104_ram_new_, gm200_ram_probe_fbp_amount inlined). Now: no access gets past BAR0 (the fake's guard counts
+ * any), and create/init fail or degrade with a message instead. */
+static void pri_error_counts(uint32_t reg, const char *name, const void *vbios, uint64_t vsize)
+{
+	struct fake_gpu *g = fake_gpu_new(FAKE_BOOT0_GM204);
+	struct anv_pci_desc d;
+	struct anv_device *dev = NULL;
+	struct anv_info info;
+	uint64_t dma_before = host_dma_bytes, refused_before = lk_io_refused();
+	int cret, iret = -1, dret = -1;
+	uint32_t heads = 0, nouts = 0;
+	struct anv_output outs[8];
+	char what[480];
+
+	(void)vbios; (void)vsize;
+	nlines = 0;
+	printf("# --- %s (%06x) reads 0xbadf1100 (a PRI error) ---\n", name, reg);
+	fake_reg_prierr(g, reg, 0xbadf1100);
+	fill_desc(&d, g, "NvBios=anv-synthetic-vbios.rom");
+	host_log_quiet(1);
+	cret = anv_device_create(&d, &dev);
+	if (!cret) {
+		iret = anv_device_init(dev);
+		anv_device_info(dev, &info);
+		/* the display engine reads the head count in its one-time init, on the display client's first call */
+		if (!iret) {
+			dret = anv_disp_heads(dev, &heads);
+			anv_disp_outputs(dev, outs, 8, &nouts);
+			for (uint32_t o = 0; o < nouts && o < 8; o++)
+				printf("#   output %u (%s): detect %d\n", outs[o].index, outs[o].name,
+				       anv_disp_detect(dev, outs[o].index));
+		}
+	}
+	host_log_quiet(0);
+	snprintf(what, sizeof(what), "%s as a PRI error: create %d, init %d%s (display: %d, %u heads, %u outputs); no access beyond BAR0 (%llu got to the "
+		 "fake's guard, %llu refused by the shim), the PRI error was logged (\"%.80s\")", name, cret, iret,
+		 !cret && !iret ? " (degraded)" : "", dret, heads, nouts, (unsigned long long)fake_gpu_violations(g),
+		 (unsigned long long)(lk_io_refused() - refused_before),
+		 find_line("a PRI error") ? find_line("a PRI error") : "-");
+	t_result(fake_gpu_violations(g) == 0 && lk_io_refused() == refused_before && find_line("a PRI error") &&
+		 (heads || dret || find_line("no display heads")), what, NULL);
+	if (dev) {
+		anv_device_fini(dev, 0);
+		anv_device_destroy(&dev);
+	}
+	snprintf(what, sizeof(what), "%s as a PRI error: destroy gives every DMA byte back (%llu held)", name,
+		 (unsigned long long)(host_dma_bytes - dma_before));
+	t_result(!dev && host_dma_bytes == dma_before && !fake_gpu_irq_attached(g), what, NULL);
+	fake_gpu_free(g);
+}
+
+/* the accessors refuse what lies outside every mapping or runs past a mapping's end, and never touch it */
+static void mmio_bounds(void)
+{
+	struct fake_gpu *g = fake_gpu_new(FAKE_BOOT0_GM204);
+	struct anv_pci_desc d;
+	struct anv_device *dev = NULL;
+	uint64_t r0 = lk_io_refused();
+	char *bar0;
+	uint32_t in, past, wide, before;
+	char what[300];
+
+	fill_desc(&d, g, "NvBios=anv-synthetic-vbios.rom");
+	host_log_quiet(1);
+	if (anv_device_create(&d, &dev)) {
+		host_log_quiet(0);
+		t_result(0, "MMIO bounds: create failed", NULL);
+		fake_gpu_free(g);
+		return;
+	}
+	bar0 = fake_bar_map(FAKE_BAR0_PHYS, FAKE_BAR0_SIZE);
+	in = (uint32_t)lk_io_rd(bar0 + 0x000000, 4);
+	past = (uint32_t)lk_io_rd(bar0 + FAKE_BAR0_SIZE + 0x20c, 4);	/* FBPA[3852] + 0x20c, as the panic */
+	wide = (uint32_t)lk_io_rd(bar0 + FAKE_BAR0_SIZE - 2, 4);	/* starts inside, ends outside */
+	before = (uint32_t)lk_io_rd(bar0 - 0x1000, 4);			/* a negative (sign-extended) offset */
+	lk_io_wr(bar0 + FAKE_BAR0_SIZE + 0x1000, 0x12345678, 4);
+	host_log_quiet(0);
+	snprintf(what, sizeof(what), "MMIO bounds: BAR0+0 reads %08x; past the end %08x, straddling the end %08x, below "
+		 "the start %08x, a write past the end dropped: %llu refused, %llu reached the fake's guard", in, past,
+		 wide, before, (unsigned long long)(lk_io_refused() - r0), (unsigned long long)fake_gpu_violations(g));
+	t_result(in == FAKE_BOOT0_GM204 && past == 0xffffffff && wide == 0xffffffff && before == 0xffffffff &&
+		 lk_io_refused() - r0 == 4 && fake_gpu_violations(g) == 0, what, NULL);
+	anv_device_destroy(&dev);
+	fake_gpu_free(g);
+}
+
 void device_tests(const char *trace_path)
 {
 	static const char *const m1[] = { "top", "pci", "bios", "devinit", "privring", "gpio", "i2c", "fuse", "mc",
@@ -109,6 +203,14 @@ void device_tests(const char *trace_path)
 
 	vbios = vbios_synth(&vsize);
 	host_firmware_add("anv-synthetic-vbios.rom", vbios, vsize);
+	mmio_bounds();
+	pri_error_counts(0x022458, "FBPAs per FBP", vbios, vsize);
+	pri_error_counts(0x022438, "FBP count", vbios, vsize);
+	pri_error_counts(0x022450, "LTCs per FBP", vbios, vsize);
+	pri_error_counts(0x12006c, "LTC count", vbios, vsize);
+	pri_error_counts(0x022448, "head count", vbios, vsize);
+	pri_error_counts(0x612004, "heads/SORs present", vbios, vsize);
+	pri_error_counts(0x11020c, "FBPA 0 memory size", vbios, vsize);
 	g = fake_gpu_new(FAKE_BOOT0_GM204);
 	fill_desc(&d, g, "NvBios=anv-synthetic-vbios.rom");
 	nlines = 0;

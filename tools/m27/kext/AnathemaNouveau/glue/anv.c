@@ -147,9 +147,22 @@ int anv_device_create(const struct anv_pci_desc *desc, struct anv_device **out)
 	return 0;
 }
 
+int anv_regsafe_check(struct nvkm_device *device);
+
 int anv_device_init(struct anv_device *adev)
 {
-	int ret = nvkm_device_init(&adev->npci.device);
+	struct nvkm_device *device = &adev->npci.device;
+	int ret = anv_regsafe_check(device);
+
+	if (!ret)
+		ret = nvkm_device_init(device);
+	/* every FBPA's memory size read as 0 (a PRI error, glue/anv_regsafe.c) leaves nvkm with no VRAM, which it does
+	 * not treat as an error itself */
+	if (!ret && device->fb && device->fb->ram && !device->fb->ram->size) {
+		nvdev_error(device, "no VRAM found: not initialised\n");
+		nvkm_device_fini(device, NVKM_POWEROFF);
+		ret = -ENODEV;
+	}
 	adev->init_error = ret;
 	adev->inited = ret == 0;
 	return ret;

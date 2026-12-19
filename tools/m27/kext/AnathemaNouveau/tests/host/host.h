@@ -20,6 +20,7 @@ const void *vbios_synth(uint64_t *size);
 /* ---- fake GPU ---- */
 #define FAKE_BAR0_PHYS 0xf0000000ULL
 #define FAKE_BAR0_SIZE (16ULL << 20)
+#define FAKE_BAR0_GUARD (64ULL << 20)	/* reserved, never mapped, right behind BAR0 */
 #define FAKE_BAR1_PHYS 0xe0000000ULL
 #define FAKE_BAR1_SIZE (256ULL << 20)
 #define FAKE_BAR3_PHYS 0xde000000ULL
@@ -43,6 +44,10 @@ void fake_log_print(struct fake_gpu *g, void *file, size_t max_lines);
 size_t fake_log_lines(struct fake_gpu *g);
 uint64_t fake_log_accesses(struct fake_gpu *g);
 int fake_log_find(struct fake_gpu *g, int write, uint32_t addr);	/* index of the first such access, -1 */
+/* the register answers every read with val (a PRI error such as 0xbadf1100), whatever was written */
+void fake_reg_prierr(struct fake_gpu *g, uint32_t addr, uint32_t val);
+/* accesses beyond BAR0's 16 MiB that got through to the fake (the shim must refuse them all) */
+uint64_t fake_gpu_violations(struct fake_gpu *g);
 /* raise the GPU interrupt (calls the handler nvkm attached); the handler's result */
 int fake_gpu_raise_irq(struct fake_gpu *g);
 int fake_gpu_irq_attached(struct fake_gpu *g);

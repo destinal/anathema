@@ -33,6 +33,8 @@ COMMON := -std=gnu11 -nostdinc -ffreestanding -fno-builtin -fno-strict-aliasing 
 
 # HOST_EXTRA: e.g. HOST_EXTRA=-fsanitize=address OUT=<other dir> for a sanitizer run of the tests
 HOST_EXTRA ?=
+# -MMD -MP: header dependencies (a change to the shim's or a clean-room header rebuilds what includes it)
+COMMON += -MMD -MP
 HOST_CFLAGS := -target x86_64-linux-gnu $(COMMON) -DANV_HOST -O1 -g -fno-omit-frame-pointer -fPIE $(HOST_EXTRA)
 KEXT_CFLAGS := -target x86_64-apple-macos12 $(COMMON) -mkernel -fno-stack-protector -mno-red-zone -O2 \
 	-msoft-float -mno-mmx -mno-sse -mno-sse2 -fno-pic -fno-jump-tables -g0 -emit-llvm
@@ -110,6 +112,9 @@ $(OUT)/kext/anv-nvkm.o: $(NVKM_KEXT_BCS) $(GLUE_KEXT_BCS) $(ROOT)/glue/anv.expor
 	@mv $@.tmp $@
 	@echo "built $@ ($$(wc -c < $@) bytes; imports: $$(llvm-nm -u $@ | wc -l) mk_* symbols)"
 kext: $(OUT)/kext/anv-nvkm.o
+
+-include $(NVKM_HOST_OBJS:.o=.d) $(GLUE_HOST_OBJS:.o=.d) $(NVKM_KEXT_BCS:.bc=.d) $(GLUE_KEXT_BCS:.bc=.d) \
+	$(TEST_SHIM_OBJS:.o=.d)
 
 clean:
 	rm -rf $(OUT)/host $(OUT)/kext

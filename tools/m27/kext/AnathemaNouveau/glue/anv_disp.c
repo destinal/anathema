@@ -711,6 +711,13 @@ static int disp_up(struct anv_disp *d)
 	d->head_mask = da.v0.head_mask;
 	d->outp_mask = da.v0.outp_mask;
 	d->conn_mask = da.v0.conn_mask;
+	/* nvkm takes the heads present from 0x612004 bits 3:0 and their number from 0x022448, and the SORs from
+	 * 0x612004 bits 15:8 (disp/gf119.c): a card (or model) that answers 0 there has no display; say so once, plainly,
+	 * rather than leave it to the per-output "!ior" warnings */
+	if (!d->head_mask)
+		nvkm_error(&disp->engine.subdev, "anv: no display heads (0x612004 = %08x, 0x022448 = %08x): no display "
+			   "on this card\n", nvkm_rd32(disp->engine.subdev.device, 0x612004),
+			   nvkm_rd32(disp->engine.subdev.device, 0x022448));
 
 	for (i = 0; i < ANV_HEADS; i++) {
 		struct anv_head *h = &d->head[i];
