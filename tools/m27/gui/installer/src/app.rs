@@ -66,6 +66,8 @@ pub enum Act {
     Retry,
     Restart,
     ShutDown,
+    /// switch off at once: for the screens where that is the plain next thing to do and nothing is at risk
+    PowerOff,
     NetApplyManual,
     NetCancel,
     NetJoin,
@@ -321,6 +323,7 @@ impl App {
             Act::AskStop => self.open(Dialog::Stop, now),
             Act::Retry => self.backend.send(Cmd::InstallRetry),
             Act::Restart => self.backend.send(Cmd::Power { off: false }),
+            Act::PowerOff => self.backend.send(Cmd::Power { off: true }),
             Act::ShutDown => self.open(Dialog::Power, now),
             Act::NetApplyManual => self.apply_manual(),
             Act::NetCancel => self.net_view = NetView::Main,
@@ -470,6 +473,19 @@ impl App {
                 m.add_triangle(0, 2, 3);
                 ui.painter().add(m);
             }
+            // and in words, when a good part is out of sight, for whoever does not read a fade as "there is more"
+            if more > 48.0 {
+                let label = "More below";
+                let g = ui.painter().layout_no_wrap(label.to_string(), font(Type::SysSmall), INK);
+                let tab = w::snap_rect(ui, Rect::from_min_size(pos2(inner.center().x - g.size().x / 2.0 - S12 - 8.0, foot.min.y - 22.0), vec2(g.size().x + 2.0 * S12 + 16.0, 22.0)));
+                ui.painter().rect(tab, 0, PAPER, Stroke::new(w::px(ui, 1.0), LINE), StrokeKind::Inside);
+                ui.painter().galley(pos2(tab.min.x + S12, tab.center().y - g.size().y / 2.0 - 1.0), g, INK);
+                // a down arrow in squares
+                let (ax, ay, u) = (tab.max.x - S12 - 8.0, tab.center().y - 3.0, 2.0);
+                for (x, y, wd) in [(0.0, 0.0, 5.0), (1.0, 1.0, 3.0), (2.0, 2.0, 1.0)] {
+                    ui.painter().rect_filled(Rect::from_min_size(pos2(ax + x * u, ay + y * u), vec2(wd * u, u)), 0, INK);
+                }
+            }
 
             // the footer: one hairline, links on the left, buttons on the right, 12 apart
             ui.painter().rect_filled(Rect::from_min_size(pos2(inner.min.x, w::snap(ui, foot.min.y)), vec2(inner.width(), w::hair(ui))), 0, LINE);
@@ -545,9 +561,6 @@ impl App {
             act = Some(Act::About);
         }
         l.add_space(S4);
-        if w::link_styled(&mut l, "Keyboard", false, true).clicked() {
-            act = Some(Act::Keyboard);
-        }
         if w::link_styled(&mut l, "Shut down", false, true).clicked() {
             act = Some(Act::ShutDown);
         }
@@ -564,13 +577,25 @@ impl App {
             _ => "Connecting".to_string(),
         };
         let kb = crate::keymap::find(&self.layout_id).map(|l| l.name).unwrap_or("English (US)");
-        let right = match &self.debug_note {
+        // right to left: how this PC is connected, the keyboard layout (the one place to change it from any
+        // screen), and the note that someone may be helping from afar
+        let mut r = w::area(ui, Rect::from_min_max(pos2(rect.center().x, rect.min.y), pos2(rect.max.x - S16, rect.max.y)), Layout::right_to_left(Align::Center));
+        r.spacing_mut().item_spacing.x = S4;
+        let whole = match &self.debug_note {
             Some(d) => format!("{d}  /  {kb}  /  {status}"),
             None => format!("{kb}  /  {status}"),
         };
         // readable by tests and the debug port, like every control
-        w::status(ui, &right, Rect::from_min_max(pos2(rect.center().x, rect.min.y), rect.max));
-        ui.painter().text(pos2(rect.max.x - S16, rect.center().y - 1.0), Align2::RIGHT_CENTER, right, font(Type::SysBody), MUTED);
+        w::status(&r, &whole, Rect::from_min_max(pos2(rect.center().x, rect.min.y), rect.max));
+        w::text_nowrap(&mut r, Type::SysBody, MUTED, &status);
+        w::text_nowrap(&mut r, Type::SysBody, MUTED, "/");
+        if w::link_styled(&mut r, kb, false, true).clicked() {
+            act = Some(Act::Keyboard);
+        }
+        if let Some(d) = &self.debug_note {
+            w::text_nowrap(&mut r, Type::SysBody, MUTED, "/");
+            w::text_nowrap(&mut r, Type::SysBody, MUTED, d);
+        }
         act
     }
 
@@ -580,24 +605,26 @@ impl App {
             let row = Rect::from_min_size(pos2(rect.min.x, rect.min.y + i as f32 * 37.0), vec2(rect.width(), 37.0));
             let c = pos2(row.min.x + 6.0, row.center().y);
             let slot = w::snap_rect(ui, Rect::from_center_size(c, vec2(12.0, 12.0)));
+            // Progress, not boxes to tick: a step behind has a check mark, the step you are on a solid block, a step
+            // ahead a small dot.
             let (color, t) = if i == current {
                 ui.painter().rect_filled(slot, 0, INK);
                 (INK, Type::SysBodyBold)
             } else if i < current {
-                ui.painter().rect_filled(w::snap_rect(ui, Rect::from_center_size(c, vec2(8.0, 8.0))), 0, MUTED);
+                w::tick_mark(ui, c, MUTED);
                 (MUTED, Type::SysBody)
             } else {
-                ui.painter().rect(slot, 0, DESK, Stroke::new(BORDER, MUTED), StrokeKind::Inside);
+                ui.painter().rect_filled(w::snap_rect(ui, Rect::from_center_size(c, vec2(4.0, 4.0))), 0, MUTED);
                 (MUTED, Type::SysBody)
             };
             ui.painter().text(pos2(row.min.x + 24.0, row.center().y - 1.0), Align2::LEFT_CENTER, *name, font(t), color);
         }
-        // the footer of the sidebar: what is being installed, and this installer's own version
+        // the footer of the sidebar, small and grey: which Anathema this is (for a bug report; About has the rest)
+        // and what it installs
         let y = rect.max.y - 4.0;
-        ui.painter().text(pos2(rect.min.x, y), Align2::LEFT_BOTTOM, format!("{} ({})", self.snap.versions.macos, self.snap.versions.macos_build), font(Type::SysSmall), MUTED);
-        // the engine is named beside the release: it is built from a branch, not taken from the release's bundle
-        ui.painter().text(pos2(rect.min.x, y - 20.0), Align2::LEFT_BOTTOM, format!("Engine {}", self.snap.versions.engine_short()), font(Type::SysSmall), MUTED);
-        ui.painter().text(pos2(rect.min.x, y - 40.0), Align2::LEFT_BOTTOM, format!("Anathema {}", self.snap.versions.release), font(Type::SysSmall), MUTED);
+        let v = &self.snap.versions;
+        ui.painter().text(pos2(rect.min.x, y), Align2::LEFT_BOTTOM, format!("{} ({})", v.macos, v.macos_build), font(Type::SysSmall), MUTED);
+        ui.painter().text(pos2(rect.min.x, y - 20.0), Align2::LEFT_BOTTOM, format!("{}  /  build {}", v.release_words(), v.engine_short()), font(Type::SysSmall), MUTED);
     }
 
     fn dialogs(&mut self, ctx: &egui::Context, armed: bool, escape: bool) {

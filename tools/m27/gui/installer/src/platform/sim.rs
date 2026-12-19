@@ -23,6 +23,8 @@ pub enum SimNet {
     Wl,
     /// no network hardware that works at all
     Nothing,
+    /// no cable; an iPhone on a USB cable that has not been told to trust this PC yet
+    Iphone,
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +66,7 @@ impl Scenario {
                         "b43" => SimNet::B43,
                         "wl" => SimNet::Wl,
                         "none" => SimNet::Nothing,
+                        "iphone" => SimNet::Iphone,
                         _ => return Err(format!("unknown net scenario {v}")),
                     }
                 }
@@ -228,6 +231,7 @@ impl Platform for Sim {
             SimNet::B43 if self.b43_fetched.load(Ordering::SeqCst) => vec![wired(false), Iface { driver: "b43".into(), ..wifi() }],
             SimNet::B43 | SimNet::Wl => vec![wired(false)],
             SimNet::Nothing => vec![],
+            SimNet::Iphone => vec![Iface { name: "eth1".into(), kind: IfKind::Tether, carrier: false, driver: "ipheth".into() }],
         }
     }
     fn link_up(&self, _iface: &str) {}

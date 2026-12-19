@@ -54,4 +54,10 @@ coldplug
 coldplug
 # hotplug from here on: mdev loads the driver of whatever appears later (a USB network adapter, a phone, a dock)
 mdev -d
+# An iPhone shares its connection over USB only with a computer it has been told to trust: usbmuxd does that
+# pairing (the phone asks "Trust This Computer?"), after which the kernel's ipheth card gets its link.
+if [ -x /usr/sbin/usbmuxd ]; then
+	mkdir -p /var/lib/lockdown /var/run
+	usbmuxd -U root >/dev/null 2>&1 || say "usbmuxd did not start"
+fi
 say "drivers loaded: $(lsmod | wc -l) modules; network interfaces: $(ls /sys/class/net | tr '\n' ' ')"

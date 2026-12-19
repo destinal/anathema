@@ -63,10 +63,10 @@ impl App {
                         _ => Foot::default().button(Btn::Plain, "Give up", true, Act::AskStop).button(Btn::Primary, f.2, true, Act::Retry),
                     }
                 }
-                Phase::Stopped => Foot::default().button(Btn::Primary, "Shut down", true, Act::ShutDown),
+                Phase::Stopped => Foot::default().button(Btn::Primary, "Shut down", true, Act::PowerOff),
                 _ => Foot::default().button(Btn::Plain, "Stop installing", true, Act::AskStop),
             },
-            Screen::Done => Foot::default().button(Btn::Plain, "Shut down", true, Act::ShutDown).button(Btn::Primary, "Restart", true, Act::Restart),
+            Screen::Done => Foot::default().button(Btn::Plain, "Shut down", true, Act::PowerOff).button(Btn::Primary, "Restart", true, Act::Restart),
         }
     }
 
@@ -99,16 +99,7 @@ impl App {
             let (r, _) = ui.allocate_exact_size(vec2(155.0, size.y.max(112.0)), Sense::hover());
             art.paint(ui, pos2(r.center().x - size.x / 2.0, r.center().y - size.y / 2.0), 2.0);
         });
-        w::rule(ui);
-        w::text_nowrap(ui, Type::SysHeading, INK, "Before you begin");
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = S8;
-            bullet(ui, "One internal drive, which is erased. You choose which one. Nothing is changed until you confirm.");
-            bullet(ui, "A network connection. A cable is best. Wi-Fi and a phone’s USB tethering work too. The download is about 10 GB.");
-            bullet(ui, &format!("{}. A few questions first, then it works on its own.", upper_first(&typical)));
-        });
-        w::rule(ui);
-        w::notice(ui, Tone::Warn, "", "Early research software. Graphics acceleration, Wi-Fi and sound are limited. On some PCs macOS won’t start.", |_| {});
+        // the one thing this screen asks: it sits near the top, where it is seen at every screen size
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = S8;
             w::text_nowrap(ui, Type::SysLabel, MUTED, "Keyboard layout");
@@ -119,6 +110,15 @@ impl App {
                 self.dialog = Dialog::Keyboard;
             }
         });
+        w::rule(ui);
+        w::text_nowrap(ui, Type::SysHeading, INK, "Before you begin");
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = S8;
+            bullet(ui, &format!("One internal drive of {} GB or more, which is erased. You choose which one. Nothing is changed until you confirm.", smallest_drive_gb()));
+            bullet(ui, "An internet connection. An Ethernet cable is best. Wi-Fi and a phone’s USB tethering work too. The download is about 10 GB.");
+            bullet(ui, &format!("{}. A few questions first, then it works on its own.", upper_first(&typical)));
+        });
+        w::notice(ui, Tone::Warn, "", "Early research software. Animations and games may be slow. Wi-Fi and sound are limited. On some PCs macOS won’t start.", |_| {});
     }
 
     pub(crate) fn keyboard_dialog(&mut self, ctx: &egui::Context, escape: bool) {
@@ -229,7 +229,7 @@ impl App {
                         w::notice(ui, Tone::Warn, "Not connected yet.", p, |_| {});
                     }
                     None => {
-                        w::para(ui, Type::Title, INK, "macOS is downloaded from Apple, so this PC needs a connection. Plug in a network cable, or choose a Wi-Fi network.");
+                        w::para(ui, Type::Title, INK, "macOS is downloaded from Apple, so this PC needs a connection. Plug in an Ethernet cable, or choose a Wi-Fi network.");
                     }
                 }
             }
@@ -248,6 +248,10 @@ impl App {
             "No cable is plugged in. Plug one in and it is used at once. A phone with USB tethering switched on counts as a cable."
         };
         w::para(ui, Type::Body, INK2, line);
+        // an iPhone on the USB cable that is not sharing yet: it waits for an answer on its own screen
+        if wired.iter().any(|i| i.driver == "ipheth" && !i.carrier) {
+            w::notice(ui, Tone::Note, "An iPhone is connected by USB.", "Unlock it and tap Trust on its screen, then switch on Personal Hotspot in its Settings. Its connection is used as soon as it shares it.", |_| {});
+        }
         if !wired.is_empty() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = S12;
@@ -507,18 +511,18 @@ impl App {
     pub(crate) fn blocked(&self) -> Option<String> {
         let hw = &self.snap.hw;
         hw.items.iter().find(|i| matches!(i.item.as_str(), "cpu" | "firmware") && i.status == Support::Unsupported).map(|i| match i.item.as_str() {
-            "cpu" => format!("Its processor ({}) isn’t supported.", i.name),
-            _ => "It was not started in UEFI mode.".to_string(),
+            "cpu" => format!("macOS can’t run on its processor ({}). There is nothing to change in the PC for that; another PC may work.", processor_name(&i.name)),
+            _ => "It was started the old way (BIOS or “legacy” mode), and macOS needs UEFI. Choose UEFI in the PC’s setup screen, then start the installer again.".to_string(),
         })
     }
 
     fn this_pc(&mut self, ui: &mut Ui) {
         let hw = self.snap.hw.clone();
         if hw.running || (!hw.done && hw.error.is_none()) {
-            return w::waiting(ui, "Reading this PC’s hardware…", "This takes a few seconds.");
+            return w::waiting(ui, "Looking at this PC’s parts…", "This takes a few seconds.");
         }
         if let Some(e) = &hw.error {
-            w::notice(ui, Tone::Warn, "We couldn’t read this PC’s hardware.", "Try again.", |_| {});
+            w::notice(ui, Tone::Warn, "We couldn’t look at this PC’s parts.", "Try again. If it keeps happening you can still go on: the check only tells you what to expect.", |_| {});
             if w::button(ui, Btn::Plain, "Try again", true).clicked() {
                 self.backend.send(Cmd::HwCheck);
             }
@@ -543,7 +547,7 @@ impl App {
         } else if bad.is_empty() {
             w::para(ui, Type::Title, INK, "macOS should run on this PC. Nothing has been changed yet.");
         } else {
-            w::para(ui, Type::Title, INK, format!("macOS should run on this PC, but without {}. Nothing has been changed yet: if you need {}, this is the moment to stop.", join_words(&bad), if bad.len() == 1 { "that" } else { "one of those" }));
+            w::para(ui, Type::Title, INK, format!("macOS should run on this PC. {} won’t work yet. Nothing has been changed so far.", upper_first(&join_and(&bad))));
         }
         if hw.on_battery == Some(true) {
             w::notice(ui, Tone::Warn, "", "This PC is running on its battery. Plug in the power adapter: installing keeps the processor busy for a long while.", |_| {});
@@ -580,7 +584,10 @@ impl App {
                         }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        w::chip(ui, r.status);
+                        match r.chip {
+                            Some(word) => w::chip_as(ui, r.status, word),
+                            None => w::chip(ui, r.status),
+                        };
                     });
                 });
             }
@@ -1033,15 +1040,6 @@ fn join_and(w: &[&str]) -> String {
     }
 }
 
-fn join_words(w: &[&str]) -> String {
-    match w {
-        [] => String::new(),
-        [a] => a.to_string(),
-        [a, b] => format!("{a} or {b}"),
-        _ => format!("{} or {}", w[..w.len() - 1].join(", "), w[w.len() - 1]),
-    }
-}
-
 fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -1233,6 +1231,8 @@ pub struct Row {
     pub detail: String,
     /// ids and the core's own words, for Details
     pub technical: String,
+    /// another word for the badge than the status's own ("Good" for Secure Boot being off)
+    pub chip: Option<&'static str>,
 }
 
 fn vendor(name: &str) -> &'static str {
@@ -1265,8 +1265,33 @@ fn vendor(name: &str) -> &'static str {
     }
 }
 
-/// One line of the core's check, said the way a person would. The core's own text goes to Details.
+/// "Intel(R) Core(TM) i7-4790K CPU @ 4.00GHz" the way the box says it: "Intel Core i7-4790K, 4th generation".
+fn processor_name(raw: &str) -> String {
+    let mut n = raw.replace("(R)", "").replace("(TM)", "").replace("(tm)", "").replace(" CPU", "").replace(" Processor", "");
+    if let Some(at) = n.find('@') {
+        n.truncate(at);
+    }
+    let n = n.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Intel's model number starts with the generation: i7-4790K is the 4th, i9-10850K the 10th
+    let gen = n.split_whitespace().find_map(|w| {
+        let digits: String = w.strip_prefix("i3-").or(w.strip_prefix("i5-")).or(w.strip_prefix("i7-")).or(w.strip_prefix("i9-"))?.chars().take_while(char::is_ascii_digit).collect();
+        match digits.len() {
+            4 => digits[..1].parse::<u32>().ok(),
+            5 => digits[..2].parse::<u32>().ok(),
+            _ => None,
+        }
+    });
+    match gen {
+        Some(g) => format!("{n}, {g}{} generation", match (g % 10, g % 100) { (1, x) if x != 11 => "st", (2, x) if x != 12 => "nd", (3, x) if x != 13 => "rd", _ => "th" }),
+        None => n,
+    }
+}
+
+/// One line of the core's check, said for the person whose PC it is. The verdict (works, partly, not yet, untested)
+/// is the core's, from its hardware table; the words are ours, and the core's own text and the device ids stay
+/// behind Details.
 pub fn describe(i: &CheckItem) -> Row {
+    use Support::*;
     let v = vendor(&i.name);
     let low = i.detail.to_lowercase();
     let wifi = i.item == "network" && (low.contains("wi-fi") || low.contains("wifi") || i.name.to_lowercase().contains("wireless") || i.name.to_lowercase().contains("wi-fi"));
@@ -1274,33 +1299,64 @@ pub fn describe(i: &CheckItem) -> Row {
     let plain = i.name.split(" [").next().unwrap_or(&i.name).trim();
     let bare_id = plain.len() == 9 && plain.as_bytes().get(4) == Some(&b':');
     let named = |kind: &str| if !bare_id { plain.to_string() } else if v.is_empty() { kind.to_string() } else { format!("{v} {}", kind.to_lowercase()) };
+    let secure_boot_on = plain.to_lowercase().ends_with(" on");
     let (label, short, name): (&'static str, &'static str, String) = match i.item.as_str() {
-        "cpu" => ("Processor", "the processor", plain.to_string()),
+        "cpu" => ("Processor", "the processor", processor_name(plain)),
         "ram" => ("Memory", "memory", plain.to_string()),
         "firmware" => ("Startup", "the way this PC starts", plain.to_string()),
-        "secure-boot" => ("Secure Boot", "Secure Boot", plain.to_string()),
-        "storage" => ("Storage", "this storage controller", named("Storage controller")),
+        "secure-boot" => ("Secure Boot", "Secure Boot", if secure_boot_on { "On" } else if plain.to_lowercase().ends_with(" off") { "Off" } else { plain }.to_string()),
+        "storage" => ("Storage", "its drives", if v.is_empty() { "Storage".to_string() } else { format!("{v} storage") }),
         "network" if wifi => ("Network", "Wi-Fi", named("Wi-Fi")),
         "network" => ("Network", "the wired network", named("Ethernet")),
         "gpu" => ("Graphics", "graphics", named("Graphics")),
-        "audio" => ("Audio", "sound", named("Sound")),
-        "usb" => ("USB", "USB", named("USB controller")),
+        "audio" => ("Sound", "sound", named("Sound")),
+        "usb" => ("USB", "USB", if v.is_empty() { "USB ports".to_string() } else { format!("{v} USB ports") }),
         _ => ("Other", "a device", plain.to_string()),
     };
-    let core = upper_first(i.detail.trim_end_matches('.'));
-    let detail = match (i.item.as_str(), i.status, wifi) {
-        // The verdict is the core's, from its table of the adapters the build has drivers for (compat.json): what
-        // it does not list is said to be unknown, never said to be broken.
-        ("network", Support::Unsupported, true) => "Wi-Fi won’t work in macOS on this PC yet. Plan on an Ethernet cable.".to_string(),
-        ("network", Support::Unknown, true) => "We don’t know yet whether this Wi-Fi works in macOS. Plan on an Ethernet cable.".to_string(),
-        ("network", Support::Unsupported, false) => "macOS has no driver for this network adapter yet.".to_string(),
-        ("network", Support::Unknown, false) => "We don’t know yet whether this network adapter works in macOS.".to_string(),
-        ("audio", Support::Unsupported, _) => "No sound in macOS on this PC for now.".to_string(),
-        ("gpu", Support::Partial, _) => "Shows the desktop, but there is no graphics acceleration yet.".to_string(),
-        ("secure-boot", Support::Partial, _) => "Turn Secure Boot off in the PC’s setup screen (BIOS) before starting macOS.".to_string(),
-        _ if core.is_empty() => String::new(),
-        _ => format!("{core}."),
+    let detail: &str = match (i.item.as_str(), i.status, wifi) {
+        ("cpu", Supported, _) => "Supported.",
+        ("cpu", Partial, _) => "macOS starts on this kind of processor, but it hasn’t been tested much. It may be slow or unsteady.",
+        ("cpu", Unknown, _) => "This processor hasn’t been tried yet. It may work.",
+        ("cpu", Unsupported, _) => "macOS can’t run on this processor.",
+        ("ram", Supported, _) => "",
+        ("ram", _, _) => "Less than 8 GB. macOS will feel slow.",
+        ("firmware", Supported, _) => "",
+        ("firmware", _, _) => "This PC was started the old way (BIOS or “legacy” mode). macOS needs UEFI: choose it in the PC’s setup screen and start the installer again.",
+        ("secure-boot", Supported, _) => "",
+        ("secure-boot", Unsupported | Partial, _) => "Turn Secure Boot off in the PC’s setup screen (BIOS) before starting macOS.",
+        ("secure-boot", Unknown, _) => "We couldn’t tell whether Secure Boot is on. If macOS doesn’t start, turn it off in the PC’s setup screen (BIOS).",
+        ("storage", Supported, _) => "Your drives can be used.",
+        ("storage", Partial, _) => "Your drives should work. This kind hasn’t been tried on many PCs yet.",
+        ("storage", Unknown, _) => "We don’t know yet whether macOS can use these drives.",
+        ("storage", Unsupported, _) => "macOS can’t use the drives the way this PC is set up. In the PC’s setup screen (BIOS), switch the storage setting from RAID to AHCI, then start the installer again.",
+        ("network", Supported, true) => "Wi-Fi works in macOS.",
+        ("network", Partial, true) => "Wi-Fi should work in macOS. It hasn’t been tried on every PC yet.",
+        ("network", Unsupported, true) => "Wi-Fi won’t work in macOS on this PC yet. Plan on an Ethernet cable.",
+        ("network", Unknown, true) => "We don’t know yet whether this Wi-Fi works in macOS. Plan on an Ethernet cable.",
+        ("network", Supported, false) => "Works in macOS.",
+        ("network", Partial, false) => "Should work in macOS. It hasn’t been tried on every PC yet.",
+        ("network", Unsupported, false) => "Won’t work in macOS yet. A USB Ethernet adapter may help.",
+        ("network", Unknown, false) => "We don’t know yet whether this works in macOS.",
+        ("gpu", Supported, _) => "Works in macOS.",
+        ("gpu", Partial, _) => "Shows the desktop. Animations and games will be slow.",
+        ("gpu", Unknown, _) => "We don’t know yet how well this works. Expect a slow but usable desktop.",
+        ("gpu", Unsupported, _) => "macOS can’t show a picture with this yet.",
+        ("audio", Supported, _) => "Sound works in macOS.",
+        ("audio", Partial, _) => "Sound should work in macOS, with limits.",
+        ("audio", Unsupported, _) => "No sound in macOS on this PC for now.",
+        ("audio", Unknown, _) => "We don’t know yet whether sound works in macOS on this PC.",
+        ("usb", Supported, _) => "USB works in macOS.",
+        ("usb", Partial, _) => "USB works in macOS. On a PC with very many ports, a few may stay off.",
+        ("usb", Unknown, _) => "These are older USB ports that haven’t been tried. Use a USB 3 port (often blue) if something isn’t found.",
+        ("usb", Unsupported, _) => "These USB ports won’t work in macOS yet.",
+        _ => "",
+    };
+    // "Off" is the good answer for Secure Boot, so its badge says so instead of "Works"
+    let chip = match (i.item.as_str(), i.status) {
+        ("secure-boot", Supported) => Some("Good"),
+        ("secure-boot", Partial | Unsupported) => Some("Turn off"),
+        _ => None,
     };
     let technical = if matches!(i.item.as_str(), "ram" | "firmware" | "secure-boot") { String::new() } else { format!("{}\n{}: {}", i.name, i.item, if i.detail.is_empty() { "-" } else { &i.detail }) };
-    Row { status: i.status, label, short, name, detail, technical }
+    Row { status: i.status, label, short, name, detail: detail.to_string(), technical, chip }
 }

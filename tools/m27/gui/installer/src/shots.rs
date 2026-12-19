@@ -236,6 +236,11 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.app.go(Screen::Network);
         Ok(())
     })?;
+    shot("13b-network-iphone", "net=iphone", &|st| {
+        offline(st)?;
+        st.app.go(Screen::Network);
+        Ok(())
+    })?;
     shot("14-this-pc", "", &|st| {
         online(st)?;
         st.wait("the hardware check", |s| s.hw.done)?;

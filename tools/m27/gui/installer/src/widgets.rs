@@ -370,6 +370,17 @@ pub fn chip(ui: &mut Ui, s: Support) -> Rect {
     chip_word(ui, word, fill, fg, border)
 }
 
+/// The badge of a status with another word on it.
+pub fn chip_as(ui: &mut Ui, s: Support, word: &str) -> Rect {
+    let (fill, fg, border) = match s {
+        Support::Supported => (WORKS, WORKS_INK, INK),
+        Support::Partial => (PAPER, INK, INK),
+        Support::Unsupported => (NO, NO_INK, NO),
+        Support::Unknown => (PALE, INK2, LINE),
+    };
+    chip_word(ui, word, fill, fg, border)
+}
+
 pub fn chip_word(ui: &mut Ui, word: &str, fill: Color32, fg: Color32, border: Color32) -> Rect {
     let galley = ui.painter().layout_no_wrap(word.to_string(), FontId::new(14.0, FontFamily::Name("sys-bold".into())), fg);
     let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(2.0 * S12, 2.0 * 6.0), Sense::hover());
@@ -436,28 +447,52 @@ pub enum Mark {
 /// was measured, so the two kinds never read as one column of facts.
 pub fn check_row(ui: &mut Ui, mark: Mark, left: &str, right: &str, estimate: bool) {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    let sq = snap_rect(ui, Rect::from_center_size(pos2(row.min.x + 6.0, row.center().y), Vec2::splat(8.0)));
-    let c = match mark {
+    let c = pos2(row.min.x + 6.0, row.center().y);
+    // Progress marks, the same as in the list of steps at the left: a tick for what is done, a solid block for what
+    // is running, a small dot for what is ahead. Not boxes: nothing here is for ticking.
+    let color = match mark {
         Mark::Done => {
-            ui.painter().rect_filled(sq, 0, INK);
+            tick_mark(ui, c, MUTED);
             MUTED
         }
         Mark::Running => {
-            ui.painter().rect(sq, 0, PAPER, Stroke::new(BORDER, INK), StrokeKind::Inside);
+            ui.painter().rect_filled(snap_rect(ui, Rect::from_center_size(c, Vec2::splat(10.0))), 0, INK);
             INK
         }
         Mark::Failed => {
-            ui.painter().rect_filled(sq, 0, RED);
+            ui.painter().rect_filled(snap_rect(ui, Rect::from_center_size(c, Vec2::splat(10.0))), 0, RED);
             INK
         }
         Mark::Later => {
-            ui.painter().rect(sq, 0, PAPER, Stroke::new(BORDER, LINE), StrokeKind::Inside);
+            ui.painter().rect_filled(snap_rect(ui, Rect::from_center_size(c, Vec2::splat(4.0))), 0, MUTED);
             MUTED
         }
     };
-    ui.painter().text(pos2(row.min.x + 22.0, row.center().y), egui::Align2::LEFT_CENTER, left, font(Type::Small), c);
+    let lg = ui.painter().layout_no_wrap(left.to_string(), font(Type::Small), color);
+    let left_end = row.min.x + 22.0 + lg.size().x;
+    ui.painter().galley(pos2(row.min.x + 22.0, row.center().y - lg.size().y / 2.0), lg, color);
     if !right.is_empty() {
-        ui.painter().text(pos2(row.max.x, row.center().y - 1.0), egui::Align2::RIGHT_CENTER, right, font(Type::SysLabel), if estimate { MUTED } else { INK });
+        let rg = ui.painter().layout_no_wrap(right.to_string(), font(Type::SysLabel), if estimate { MUTED } else { INK });
+        let right_start = row.max.x - rg.size().x;
+        ui.painter().galley(pos2(right_start, row.center().y - rg.size().y / 2.0 - 1.0), rg, if estimate { MUTED } else { INK });
+        // a dotted leader from the step to its time: on a wide window the eye has a long way to go between the two,
+        // and must not arrive a row too high or too low
+        let y = snap(ui, row.center().y + 5.0);
+        let u = px(ui, 1.0).max(1.0);
+        let mut x = snap(ui, left_end + 10.0);
+        while x < right_start - 10.0 {
+            ui.painter().rect_filled(Rect::from_min_size(pos2(x, y), vec2(u * 2.0, u)), 0, LINE);
+            x += 6.0;
+        }
+    }
+}
+
+/// A tick drawn in squares, centred on `c`: "done", in the system's own pixel manner.
+pub fn tick_mark(ui: &Ui, c: egui::Pos2, color: Color32) {
+    let u = px(ui, 2.0).max(2.0);
+    let o = pos2(snap(ui, c.x - 6.0), snap(ui, c.y - 5.0));
+    for (x, y) in [(0.0, 2.0), (1.0, 3.0), (2.0, 4.0), (3.0, 3.0), (4.0, 2.0), (5.0, 1.0), (6.0, 0.0)] {
+        ui.painter().rect_filled(Rect::from_min_size(pos2(o.x + x * u * 0.85, o.y + y * u), vec2(u, u * 1.5)), 0, color);
     }
 }
 

@@ -43,5 +43,7 @@ BR2_PACKAGE_IW=y
 # modules ask for (modinfo), with the licence WHENCE names for each.
 BR2_PACKAGE_LINUX_FIRMWARE=y
 BR2_PACKAGE_ANATHEMA_B43_FWCUTTER=y
+# an iPhone sharing its connection over USB: it wants to be paired first ("Trust This Computer?")
+BR2_PACKAGE_ANATHEMA_USBMUXD=y
 BR2_TARGET_ROOTFS_CPIO=y
 # BR2_TARGET_ROOTFS_TAR is not set

@@ -1,0 +1,8 @@
+config BR2_PACKAGE_ANATHEMA_LIBIMOBILEDEVICE_GLUE
+	bool "libimobiledevice-glue"
+	select BR2_PACKAGE_LIBPLIST
+	help
+	  Common code of the libimobiledevice project's libraries.
+	  Buildroot has no package for it.
+
+	  https://libimobiledevice.org

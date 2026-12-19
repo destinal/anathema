@@ -380,7 +380,14 @@ impl Versions {
     }
     /// For the screens: no commit ids outside the About window.
     pub fn plain_line(&self) -> String {
-        format!("Anathema {}, {} ({})", self.release, self.macos, self.macos_build)
+        format!("Anathema {}, {} ({})", self.release_words(), self.macos, self.macos_build)
+    }
+    /// "beta1" as people write it: "beta 1".
+    pub fn release_words(&self) -> String {
+        match self.release.find(|c: char| c.is_ascii_digit()) {
+            Some(i) if i > 0 && !self.release[..i].ends_with(' ') => format!("{} {}", &self.release[..i], &self.release[i..]),
+            _ => self.release.clone(),
+        }
     }
     pub fn engine_short(&self) -> &str {
         let c = self.engine_commit.split('+').next().unwrap_or_default();
@@ -541,6 +548,13 @@ impl Default for State {
     fn default() -> Self {
         State { net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), log: Log::default(), events: VecDeque::new(), next_event: 0 }
     }
+}
+
+/// The smallest drive that takes this installation, as a size drives are sold in ("128 GB").
+pub fn smallest_drive_gb() -> u64 {
+    const SOLD: [u64; 9] = [32, 64, 120, 128, 240, 250, 256, 480, 500];
+    // a drive sold as N GB holds a little less than N * 10^9 bytes once it is formatted; 2 % covers that
+    SOLD.iter().copied().find(|gb| gb * 1_000_000_000 * 98 / 100 >= DISK_MIN).unwrap_or(512)
 }
 
 pub fn human_size(bytes: u64) -> String {
