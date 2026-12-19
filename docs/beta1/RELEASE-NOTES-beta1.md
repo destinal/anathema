@@ -1,4 +1,4 @@
-# Anathema beta 1: release notes (DRAFT)
+# Anathema installer 0.1.0, an early test version: release notes (DRAFT)
 
 > Draft for aiyan's review, 2026-12-19. Places marked **[TO FILL]** wait for a result or a decision.
 
@@ -25,7 +25,7 @@ There are two installers. They put the same macOS on the drive.
 | | Graphical installer | Text installer |
 |---|---|---|
 | For whom | Most people. Mouse and keyboard, a few screens. | The fallback when the graphical one doesn't start, and for installing beside another system. |
-| File | `anathema-online-installer-VERSION-x86_64` (about 140 MB) | `anathema-beta1-text` (1.5 GB; about 0.5 GB to download) |
+| File | `anathema-online-installer-0.1.0-x86_64` (about 140 MB) | `anathema-online-installer-0.1.0-text-x86_64` (1.5 GB; about 0.5 GB to download) |
 | USB stick | Any size | 2 GB or more |
 | Drive for macOS | An internal drive sold as **120 GB** or larger. It is erased. | An **empty** internal drive of **103 GiB** or more (a drive sold as 120 GB is enough). It is erased. The same size applies to a USB drive with menu item 6. |
 | Keeping Windows or Linux on the same drive | No | Yes, with menu item 8: 102 GiB or more of free, unused space on the drive |
@@ -79,14 +79,14 @@ Each installer comes in two forms with the same content. Take one:
 
 | File | For | SHA-256 |
 |---|---|---|
-| `anathema-online-installer-VERSION-x86_64.img.zst` | Linux and macOS | **[TO FILL: image from the next bundle]** |
-| `anathema-online-installer-VERSION-x86_64.zip` | Windows | **[TO FILL: image from the next bundle]** |
-| `anathema-beta1-text.img.zst` | Linux and macOS | **[TO FILL: new text image]** |
-| `anathema-beta1-text.zip` | Windows | **[TO FILL: new text image]** |
+| `anathema-online-installer-0.1.0-x86_64.img.zst` | Linux and macOS | **[TO FILL: image from the next bundle]** |
+| `anathema-online-installer-0.1.0-x86_64.zip` | Windows | **[TO FILL: image from the next bundle]** |
+| `anathema-online-installer-0.1.0-text-x86_64.img.zst` | Linux and macOS | **[TO FILL: new text image]** |
+| `anathema-online-installer-0.1.0-text-x86_64.zip` | Windows | **[TO FILL: new text image]** |
 | Graphical installer, licences and sources **[TO FILL: file name]** | everyone who passes the image on | `c6a9356f895853cd75a5cb30d32aaff90ff37f25e1e92e442ebaf2a8133c95d9` |
 | Text installer, licences and sources **[TO FILL: file name]** | everyone who passes the image on | **[TO FILL: new text image]** |
 
-All of these numbers are also in the signed file `SHA256SUMS` on the release page. `VERSION` in the file names stands for the version number **[TO FILL: version, aiyan]**.
+All of these numbers are also in the signed file `SHA256SUMS` on the release page.
 
 Check a file before you use it:
 
@@ -96,7 +96,7 @@ Check a file before you use it:
 
 The long number must match the one above exactly. If it doesn't, download again and don't use the file.
 
-Unpacked, the graphical installer's image is `anathema-online-installer-VERSION-x86_64.img` with SHA-256 **[TO FILL: image from the next bundle]**.
+Unpacked, the graphical installer's image is `anathema-online-installer-0.1.0-x86_64.img` with SHA-256 **[TO FILL: image from the next bundle]**.
 
 ## Write the USB stick
 
@@ -105,8 +105,8 @@ Unpacked, the graphical installer's image is `anathema-online-installer-VERSION-
 
 The image is written to the stick as a whole ("disk image" or "DD" mode). Copying the file onto the stick does not work.
 
-- **Linux:** unpack with `zstd -d anathema-online-installer-VERSION-x86_64.img.zst`, then `sudo dd if=anathema-online-installer-VERSION-x86_64.img of=/dev/sdX bs=4M conv=fsync status=progress`, with `sdX` being the stick (`lsblk` lists the drives).
-- **macOS:** unpack with `zstd -d anathema-online-installer-VERSION-x86_64.img.zst` (`brew install zstd` if the command is missing), unmount the stick with `diskutil unmountDisk /dev/diskN`, then `sudo dd if=anathema-online-installer-VERSION-x86_64.img of=/dev/rdiskN bs=4m`, with `diskN` being the stick (`diskutil list` lists the drives).
+- **Linux:** unpack with `zstd -d anathema-online-installer-0.1.0-x86_64.img.zst`, then `sudo dd if=anathema-online-installer-0.1.0-x86_64.img of=/dev/sdX bs=4M conv=fsync status=progress`, with `sdX` being the stick (`lsblk` lists the drives).
+- **macOS:** unpack with `zstd -d anathema-online-installer-0.1.0-x86_64.img.zst` (`brew install zstd` if the command is missing), unmount the stick with `diskutil unmountDisk /dev/diskN`, then `sudo dd if=anathema-online-installer-0.1.0-x86_64.img of=/dev/rdiskN bs=4m`, with `diskN` being the stick (`diskutil list` lists the drives).
 - **Windows:** unpack the `.zip`, then write the `.img` file inside it with an image writer such as Rufus (choose "DD image mode" if it asks) or balenaEtcher. **[TO FILL: we have not tried a Windows tool ourselves yet.]**
 
 For the text installer the commands are the same with `text` in place of `gui`.
