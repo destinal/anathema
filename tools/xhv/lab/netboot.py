@@ -10,7 +10,7 @@ the lab key. The macOS system volume stays on the stick. Lab only; nothing here 
                                          fill LAB/tftp: BOOTX64.EFI, xhv/anathema/..., the signed manifest
     netboot.py conf --mac MAC --iface IF [--addr IP]
                                          write LAB/netboot/dnsmasq.conf (proxy DHCP + TFTP for that MAC only)
-    netboot.py serve --mac MAC --iface IF [--http-port 8090]
+    netboot.py serve [--mac MAC] --iface IF [--http-port 8090]   (MAC default: power.py's saved one)
                                          conf, then run dnsmasq in the foreground (needs root for ports 67/69/4011:
                                          it is started with sudo and drops to your user right after binding). While it
                                          runs, an nftables table `xhvlab` lets only the test PC's MAC reach UDP
@@ -172,6 +172,7 @@ def conf(lab, a, learn=False):
         c += [
             f"dhcp-host={mac},set:lab" if not a.private else "# (host entry above)",
             "dhcp-ignore=tag:!lab",
+            # X86-64_EFI = client arch 7 (UEFI x64), what the XPS 8700's PXE sends
             'pxe-service=tag:lab,X86-64_EFI,"Anathema lab",BOOTX64.EFI',
             "enable-tftp",
             f"tftp-root={tftp}",
@@ -534,6 +535,13 @@ def main():
             sys.exit("publish needs --loader and --esp or --img")
         publish(lab, a)
     elif a.cmd in ("conf", "serve", "learn"):
+        if a.cmd != "learn" and not a.mac:
+            # the test PC's MAC as power.py remembers it (LAB/power.json), so it never has to be typed or committed
+            try:
+                import json
+                a.mac = json.load(open(os.path.join(lab, "power.json"))).get("mac")
+            except (OSError, ValueError):
+                pass
         if a.cmd != "learn" and not a.mac:
             sys.exit("--mac of the test PC is required (netboot.py learn finds it)")
         if not a.iface:
