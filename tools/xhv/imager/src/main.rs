@@ -66,6 +66,9 @@ struct Manifest {
     update: Option<String>,
     /// stick mode: systemd options for the stick's own system
     options: Option<String>,
+    /// stick mode: load options of the one-time boot entry (an EFI program that reads them gets them); may hold a
+    /// secret, so it is never logged
+    load_options: Option<String>,
     /// wipe mode: the exact size of the allow-listed disk, from its inventory (a second identity check)
     disk_bytes: u64,
     id: String,
@@ -126,6 +129,7 @@ fn parse_manifest(t: &str) -> Result<Manifest, String> {
             }
             "product" => m.product = Some(v.into()),
             "options" => m.options = Some(v.into()),
+            "load_options" => m.load_options = Some(v.into()),
             "update" => m.update = Some(v.into()),
             "stress" => {
                 let (sk, sv) = v.split_once(' ').ok_or(format!("manifest: bad stress line {v:?}"))?;
@@ -676,7 +680,7 @@ fn run() -> Result<bool, String> {
         let mut r = biosdisk(&srv, &m, &ds, &mut log);
         if r.is_ok() && m.mode == "stick" {
             let dev = ds.iter().find(|d| Some(d.serial.as_str()) == m.allow.as_deref()).map(|d| format!("/dev/{}", d.name)).unwrap();
-            r = efi::boot_stick_once(&dev, m.options.as_deref(), &mut log);
+            r = efi::boot_stick_once(&dev, m.options.as_deref(), m.load_options.as_deref(), &mut log);
         }
         let line = match &r {
             Ok(()) => format!("result: {} disk written and verified", if m.mode == "stick" { "stick: restarting into it;" } else { "update" }),

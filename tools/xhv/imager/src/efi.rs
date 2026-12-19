@@ -109,7 +109,7 @@ pub fn describe() -> String {
 }
 
 /// The load option for `\EFI\BOOT\BOOTX64.EFI` on GPT partition 1 of `head` (the disk's first 2048 bytes).
-fn load_option(head: &[u8]) -> Result<Vec<u8>, String> {
+fn load_option(head: &[u8], args: Option<&str>) -> Result<Vec<u8>, String> {
     if head.get(512..520) != Some(b"EFI PART") {
         return Err("the written disk has no GPT".into());
     }
@@ -134,20 +134,26 @@ fn load_option(head: &[u8]) -> Result<Vec<u8>, String> {
     o.extend_from_slice(&(p.len() as u16).to_le_bytes());
     o.extend_from_slice(&utf16(LABEL));
     o.extend_from_slice(&p);
+    if let Some(a) = args {
+        o.extend_from_slice(&utf16(a));
+    }
     Ok(o)
 }
 
-pub fn boot_stick_once(dev: &str, options: Option<&str>, log: &mut String) -> Result<(), String> {
+pub fn boot_stick_once(dev: &str, options: Option<&str>, args: Option<&str>, log: &mut String) -> Result<(), String> {
     crate::sys::mnt("efivarfs", DIR, "efivarfs");
     let mut head = vec![0u8; 2048];
     fs::File::open(dev).and_then(|f| f.read_exact_at(&mut head, 0)).map_err(|e| format!("{dev}: {e}"))?;
-    let opt = load_option(&head)?;
+    let opt = load_option(&head, args)?;
     let have = entries();
     let n = have.iter().find(|e| e.1 == LABEL).map(|e| e.0)
         .or_else(|| (0..0x100).find(|n| !have.iter().any(|e| e.0 == *n))).ok_or("no free Boot#### number")?;
     if let Some(o) = options {
         set(SYSTEMD_OPTIONS, &utf16(o))?;
         let _ = writeln!(log, "efi: SystemdOptions set ({} characters)", o.len());
+    }
+    if let Some(a) = args {
+        let _ = writeln!(log, "efi: the boot entry carries load options ({} characters, not shown)", a.len());
     }
     set(&format!("Boot{n:04X}"), &opt)?;
     set("BootNext", &n.to_le_bytes())?;
@@ -183,7 +189,10 @@ mod tests {
         h[1040..1056].fill(0x22);
         h[1056..1064].copy_from_slice(&2048u64.to_le_bytes());
         h[1064..1072].copy_from_slice(&4095u64.to_le_bytes());
-        let o = load_option(&h).unwrap();
+        let o = load_option(&h, None).unwrap();
+        let with = load_option(&h, Some("a.b=7000,x")).unwrap();
+        // after the path list, not counted in its length
+        assert_eq!(with, [o.clone(), utf16("a.b=7000,x")].concat());
         assert_eq!(label_of(&o), LABEL);
         let p = &o[6 + utf16(LABEL).len()..];
         assert_eq!(p.len(), u16::from_le_bytes([o[4], o[5]]) as usize);
@@ -191,6 +200,6 @@ mod tests {
         assert_eq!(&p[8..24], &[0, 8, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0]);
         assert_eq!(&p[24..42], &[[0x22; 16].as_slice(), &[2, 2]].concat()[..]);
         assert_eq!(&p[p.len() - 4..], &[0x7f, 0xff, 4, 0]);
-        assert!(load_option(&[0u8; 2048]).is_err());
+        assert!(load_option(&[0u8; 2048], None).is_err());
     }
 }

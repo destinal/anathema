@@ -513,6 +513,9 @@ def image(lab, a):
         lines += [l for l in biosdisk_build(lab, a) if not l.startswith("update ")]
         if a.options:
             lines.append(f"options {a.options}")
+        if a.load_options_file:
+            # from a file, so a token in it is on no command line; it goes into the one-time boot entry
+            lines.append("load_options " + open(a.load_options_file).read().strip())
     if a.mode == "write":
         try:
             allow = open(os.path.join(d, "allow.txt")).read().split()[0]
@@ -531,8 +534,12 @@ def image(lab, a):
         lines += [f"allow {allow}", f"image {name}", f"size {os.path.getsize(dst)}", f"chunk {chunk}",
                   f"image_sha512 {full}", f"chunks_sha512 {hashlib.sha512(chunks).hexdigest()}"]
     man = os.path.join(d, "manifest.txt")
-    open(man, "w").write("\n".join(lines) + "\n")
+    if os.path.exists(man):
+        os.chmod(man, 0o600)
+    with open(os.open(man, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write("\n".join(lines) + "\n")
     sign(lab, man)
+    lines = ["load_options (not shown)" if l.startswith("load_options ") else l for l in lines]
     if a.no_arm:
         print(f"manifest {stamp} ({a.mode}) written and signed, NOT armed (BOOTX64.EFI unchanged)")
         print("\n".join(lines[1:]))
@@ -768,6 +775,7 @@ def main():
     ap.add_argument("--mode", choices=["inventory", "write", "wipe", "stress", "biosdisk", "stick", "eficlean"], default="inventory")
     ap.add_argument("--no-arm", action="store_true", help="image: write and sign the manifest only; BOOTX64.EFI unchanged")
     ap.add_argument("--options", help="image --mode stick: systemd options for the stick's system (livedrive.py options)")
+    ap.add_argument("--load-options-file", help="image --mode stick: file with load options for the one-time boot entry")
     ap.add_argument("--exe", help="image --mode biosdisk: the firmware update file")
     ap.add_argument("--head-img", help="image --mode biosdisk: write this finished disk image instead of building one")
     ap.add_argument("--exe-sha256", help="image --mode biosdisk: its published SHA-256")
