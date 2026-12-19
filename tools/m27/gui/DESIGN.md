@@ -186,10 +186,34 @@ New, from the Dell (someone stepped on the keyboard mid-install):
   dropped. A test feeds random keys, clicks and text through five whole (fake) installations and requires each to
   end as it would have.
 - Ctrl+Alt+Del, SysRq and the console's own shortcuts are off in the image; the core has no terminal.
-- **Resume** (M2): the build area's key is kept on the target disk while the installation runs and destroyed
-  when it finishes or is given up. After a power cut the installer finds the disk, says what it can reuse (the
-  download, the programs already translated) and carries on after the licence and the password are given again.
-  The password is never stored.
+- **Resume** is not built (after beta1). Today an interrupted installation starts over: the build area's key
+  lives in memory only. What is built is that the drive is never left startable half-made, and that the next
+  start knows what it is looking at (below).
+
+New, from the Dell's first run (the PC switched itself off 84 % in, most likely from heat; its log died with
+its memory):
+
+- **The installer keeps the PC cool itself.** Every two seconds it reads every temperature that has a known
+  limit: the processor's own sensors with their critical points, the firmware's thermal zones with their trips,
+  the drives. With less than 12 °C to a limit it lowers the processor's allowed speed by a tenth (never under
+  40 %), and raises it again by a twentieth when more than 22 °C are free; with less than 5 °C left it holds the
+  core and the translators still (SIGSTOP: nothing is lost) until 15 °C are free again, and a pause ends after
+  three minutes at the latest if the PC is out of danger. The screen says so without alarm ("Working a little
+  slower to keep this PC cool"). The kernel's own clock policy follows the load instead of running flat out.
+  A PC that gives no control over its processor's speed is only paused, and the log says that plainly.
+- **A PC that goes off leaves a trail.** The target's boot partition is made at the start and mounted
+  write-through; the installer's log and the kernel's are appended there every five seconds (folder
+  `anathema-install-log`), with a line every thirty seconds saying the stage, the hottest sensor and its margin,
+  the fan, the clock and the load. The next start of the installer can read it back (`logs --source previous`
+  on the debug port).
+- **A half-made drive cannot be started.** The loader (`\EFI\BOOT\BOOTX64.EFI`) is the last file written, after
+  the macOS volume and the kernel files; the partitions keep non-boot types until then, but the guarantee is the
+  missing loader, since firmware does not always look at types. The drive screen shows such a drive as "An
+  unfinished Anathema installation" and erases it like any other, after the same question.
+- **The power button asks.** A press opens the Shut down question; during an installation it needs the same
+  two-step patience as Stop. Wake-on-LAN is switched on for every wired card as soon as it is up, so a PC that
+  is off, by the installer's doing or its own, can be started again over the network.
+- `anathema.jobs=N` at start-up caps the translation jobs: a slower, cooler run, for telling heat from a fault.
 
 ## 7. Network
 

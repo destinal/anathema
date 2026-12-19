@@ -146,6 +146,7 @@ impl Backend {
             Some(p) => sh.log("error", format!("self-test: the translator is not usable: {p}")),
         }
         let versions = sh.platform.versions();
+        let pack = sh.platform.wifi_pack();
         sh.log("info", format!("{}; kexts, loader and companion app from bundle {}; engine {} holds {}; installer {} ({}, {}); image {}", versions.line(), versions.bundle, versions.engine_commit, versions.engine_contains, versions.installer, versions.installer_commit, versions.built, if versions.image_id.is_empty() { "none" } else { &versions.image_id }));
         if versions.safe_mode {
             sh.log("warn", "started in safe mode (kernel arguments for PCs that do not come up with the usual ones)");
@@ -156,6 +157,8 @@ impl Backend {
             s.hw.on_battery = battery;
             s.translator = tr;
             s.versions = versions;
+            // known from the first moment, whichever way the network comes up
+            s.net.wifi.pack = pack;
         });
         let s2 = sh.clone();
         std::thread::Builder::new().name("director".into()).spawn(move || {
