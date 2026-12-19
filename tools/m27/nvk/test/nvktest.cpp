@@ -185,8 +185,17 @@ static void vulkan(const char *path)
     ((PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance"))(inst, 0);
     T(within(clean), "nothing left in the kernel client or RM");
 }
+extern "C" int nvkwork_main(int, char **);
+extern "C" int model_dumps;
 int main(int argc, char **argv)
 {
+    // nvktest DRIVER.so work PART: the program for the card (work/nvkwork.c); its data checks fail here where shaders would have to run
+    if (argc > 3 && !strcmp(argv[2], "work")) {
+        verbose = getenv("V") != nullptr; alarm(120); model_lenient = 1; start();
+        atexit([] { printf("model: %d failed checks, %d dead channels, clean at the end: %d\n", (int)fails, model_dumps, (int)within(clean)); fflush(stdout); });
+        char *av[] = { argv[0], argv[1], argv[3] };
+        return nvkwork_main(3, av);
+    }
     verbose = getenv("V") != nullptr; alarm(120); setvbuf(stdout, 0, _IOLBF, 0);
     if (argc < 2) return 2;
     model_lenient = 1; start(); vulkan(argv[1]);
