@@ -940,16 +940,7 @@ impl App {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for st in &i.stages {
-                // A finished step shows what it took (nothing for one that was over at once); a step ahead shows a
-                // guess, worded and set as a guess.
-                let (mark, right, estimate) = match st.state {
-                    StageState::Done if st.secs >= 1.0 => (Mark::Done, format!("took {}", exact_duration(st.secs)), false),
-                    StageState::Done => (Mark::Done, String::new(), false),
-                    StageState::Active => (Mark::Running, "now".to_string(), false),
-                    StageState::Failed => (Mark::Failed, "stopped here".to_string(), false),
-                    StageState::Pending if st.left >= 1.0 && !failed => (Mark::Later, human_duration(st.left), true),
-                    StageState::Pending => (Mark::Later, String::new(), true),
-                };
+                let (mark, right, estimate) = stage_row(st, i.phase);
                 w::check_row(ui, mark, st.title, &right, estimate);
             }
         });
@@ -1387,4 +1378,40 @@ pub fn describe(i: &CheckItem) -> Row {
     };
     let technical = if matches!(i.item.as_str(), "ram" | "firmware" | "secure-boot") { String::new() } else { format!("{}\n{}: {}", i.name, i.item, if i.detail.is_empty() { "-" } else { &i.detail }) };
     Row { status: i.status, label, short, name, detail: detail.to_string(), technical, chip }
+}
+
+/// The mark and the right-hand text of one step in the list, and whether that text is a guess.
+/// A finished step shows what it took (nothing for one that was over at once); a step ahead shows a guess, worded
+/// and set as a guess, but only while the installation runs: once it has stopped or failed, nothing is "now" and no
+/// guess about the rest makes sense.
+pub fn stage_row(st: &Stage, phase: Phase) -> (Mark, String, bool) {
+    let running = phase == Phase::Running;
+    match st.state {
+        StageState::Done if st.secs >= 1.0 => (Mark::Done, format!("took {}", exact_duration(st.secs)), false),
+        StageState::Done => (Mark::Done, String::new(), false),
+        StageState::Active if running => (Mark::Running, "now".to_string(), false),
+        StageState::Active => (Mark::Running, "stopped here".to_string(), false),
+        StageState::Failed => (Mark::Failed, "stopped here".to_string(), false),
+        StageState::Pending if st.left >= 1.0 && running => (Mark::Later, human_duration(st.left), true),
+        StageState::Pending => (Mark::Later, String::new(), true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_installation_shows_no_step_as_running_and_guesses_nothing() {
+        let stage = |state, secs, left| Stage { id: "download", title: "Downloading macOS from Apple…", state, done: 0, total: 0, unit: String::new(), rate: None, secs, left, note: String::new() };
+        let active = stage(StageState::Active, 80.0, 0.0);
+        let ahead = stage(StageState::Pending, 0.0, 660.0);
+        assert_eq!(stage_row(&active, Phase::Running).1, "now");
+        assert!(stage_row(&ahead, Phase::Running).1.contains("minutes"));
+        for over in [Phase::Stopped, Phase::Failed] {
+            assert_eq!(stage_row(&active, over).1, "stopped here");
+            assert_eq!(stage_row(&ahead, over).1, "", "no guess once nothing runs");
+        }
+        assert_eq!(stage_row(&stage(StageState::Done, 102.0, 0.0), Phase::Stopped).1, "took 1 min 42 s");
+    }
 }
