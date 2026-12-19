@@ -46,6 +46,7 @@ fn usb_serial() -> Option<fs::File> {
 const SYS_FINIT_MODULE: c_long = 313;
 const MODULE_INIT_COMPRESSED_FILE: c_int = 4;
 const RB_POWER_OFF: c_int = 0x4321_fedcu32 as c_int;
+const RB_AUTOBOOT: c_int = 0x0123_4567;
 
 pub(crate) fn mnt(src: &str, target: &str, fstype: &str) {
     let _ = fs::create_dir_all(target);
@@ -230,6 +231,13 @@ pub fn load_drivers() -> Vec<String> {
 pub fn drop_caches() {
     unsafe { sync() };
     let _ = fs::write("/proc/sys/vm/drop_caches", "3");
+}
+
+pub fn restart() {
+    unsafe {
+        sync();
+        reboot(RB_AUTOBOOT);
+    }
 }
 
 pub fn power_off() {

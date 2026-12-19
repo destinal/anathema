@@ -21,6 +21,10 @@ the lab key. The macOS system volume stays on the stick. Lab only; nothing here 
     netboot.py learn --iface IF          log PXE requests without answering anyone, to find the test PC's MAC
 
   Disk imager (lab only, see DESIGN.md 4):
+    netboot.py image --mode stick --img DISK.img --disk-bytes N [--options "$(livedrive.py options --via serial)"]
+                                               write a finished live image to the allow-listed USB stick and boot it
+                                               once (BootNext); --options reach its systemd by an EFI variable
+    netboot.py image --mode eficlean           remove that boot entry and that variable
     netboot.py imager-build --server IP:PORT   build LAB/tftp/imager.efi (this PC's kernel + an initramfs with the
                                          imager as /init, as one EFI file through systemd's stub)
     netboot.py allow SERIAL               the ONE disk serial the imager may write (LAB/imager/allow.txt)
@@ -500,6 +504,15 @@ def image(lab, a):
         if not a.disk_bytes:
             sys.exit("--disk-bytes N (the allow-listed disk's exact size, from its inventory report) is required for wipe")
         lines += [f"allow {allow}", f"disk_bytes {a.disk_bytes}"]
+    if a.mode == "stick":
+        # a finished image onto the allow-listed USB stick, then one firmware boot of it (BootNext); --options goes to
+        # the stick's systemd through the SystemdOptions EFI variable, so neither the image nor its GRUB is touched
+        if not (a.img and a.disk_bytes):
+            sys.exit("--mode stick needs --img DISK.img and --disk-bytes N")
+        a.head_img = a.img
+        lines += [l for l in biosdisk_build(lab, a) if not l.startswith("update ")]
+        if a.options:
+            lines.append(f"options {a.options}")
     if a.mode == "write":
         try:
             allow = open(os.path.join(d, "allow.txt")).read().split()[0]
@@ -752,8 +765,9 @@ def main():
     ap.add_argument("--sha256", help="efi-arm: expected sha256 of --efi")
     ap.add_argument("--live", help="live-arm: directory with the live image's vmlinuz, initrd.img, filesystem.squashfs")
     ap.add_argument("--append", help="live-arm: extra kernel arguments")
-    ap.add_argument("--mode", choices=["inventory", "write", "wipe", "stress", "biosdisk"], default="inventory")
+    ap.add_argument("--mode", choices=["inventory", "write", "wipe", "stress", "biosdisk", "stick", "eficlean"], default="inventory")
     ap.add_argument("--no-arm", action="store_true", help="image: write and sign the manifest only; BOOTX64.EFI unchanged")
+    ap.add_argument("--options", help="image --mode stick: systemd options for the stick's system (livedrive.py options)")
     ap.add_argument("--exe", help="image --mode biosdisk: the firmware update file")
     ap.add_argument("--head-img", help="image --mode biosdisk: write this finished disk image instead of building one")
     ap.add_argument("--exe-sha256", help="image --mode biosdisk: its published SHA-256")

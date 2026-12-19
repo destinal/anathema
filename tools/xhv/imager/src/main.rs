@@ -19,8 +19,12 @@
 //!     and show Anathema's layout (a partition or FAT label naming Anathema): its first and last MiB are zeroed,
 //!     then a prepared head (MBR + one FAT32 partition holding the update file) is written like `write` and read
 //!     back. An optional `tail` (a backup GPT) goes to the disk's last bytes.
-//! Then it powers the machine off.
+//!   stick      a finished live image onto the allow-listed USB stick (biosdisk's checks), then the firmware is told
+//!     to boot that stick once (BootNext) with optional extra systemd options in an EFI variable, and the PC restarts
+//!   eficlean   removes that boot entry and that variable; no disk is opened for writing
+//! Then it powers the machine off (stick: restarts).
 
+mod efi;
 mod net;
 mod sys;
 mod stress;
@@ -60,6 +64,8 @@ struct Manifest {
     tail: Option<([u8; 64], u64, String)>,
     product: Option<String>,
     update: Option<String>,
+    /// stick mode: systemd options for the stick's own system
+    options: Option<String>,
     /// wipe mode: the exact size of the allow-listed disk, from its inventory (a second identity check)
     disk_bytes: u64,
     id: String,
@@ -119,6 +125,7 @@ fn parse_manifest(t: &str) -> Result<Manifest, String> {
                 m.tail = Some((h, f[1].parse().map_err(|_| "bad tail size")?, f[2].into()));
             }
             "product" => m.product = Some(v.into()),
+            "options" => m.options = Some(v.into()),
             "update" => m.update = Some(v.into()),
             "stress" => {
                 let (sk, sv) = v.split_once(' ').ok_or(format!("manifest: bad stress line {v:?}"))?;
@@ -137,15 +144,15 @@ fn parse_manifest(t: &str) -> Result<Manifest, String> {
     if m.mode == "wipe" && (m.allow.as_deref().unwrap_or("").is_empty() || m.disk_bytes < WIPE_SPAN * 4) {
         return Err("manifest: wipe mode needs allow and disk_bytes".into());
     }
-    if m.mode != "inventory" && m.mode != "write" && m.mode != "trace" && m.mode != "wipe" && m.mode != "stress" && m.mode != "biosdisk" {
+    if m.mode != "inventory" && m.mode != "write" && m.mode != "trace" && m.mode != "wipe" && m.mode != "stress" && m.mode != "biosdisk" && m.mode != "stick" && m.mode != "eficlean" {
         return Err(format!("manifest: mode {:?}", m.mode));
     }
-    if m.mode == "biosdisk"
+    if (m.mode == "biosdisk" || m.mode == "stick")
         && (m.allow.is_none() || m.image.is_none() || m.size == 0 || m.chunk < 4096 || m.chunk % 4096 != 0
             || m.image_sha512.is_none() || m.chunks_sha512.is_none() || m.product.is_none()
             || m.disk_bytes < WIPE_SPAN * 4)
     {
-        return Err("manifest: biosdisk mode needs allow, disk_bytes, product, image, size, chunk, image_sha512, chunks_sha512".into());
+        return Err("manifest: biosdisk and stick modes need allow, disk_bytes, product, image, size, chunk, image_sha512, chunks_sha512".into());
     }
     if m.mode == "write"
         && (m.allow.is_none() || m.image.is_none() || m.size == 0 || m.chunk < 4096 || m.chunk % 4096 != 0
@@ -495,7 +502,9 @@ fn biosdisk(srv: &str, m: &Manifest, ds: &[Disk], log: &mut String) -> Result<()
     let product = rd("/sys/class/dmi/id/product_name");
     let want = m.product.as_deref().unwrap();
     let _ = write!(log, "{}", dmi());
-    let _ = writeln!(log, "update file: {}", m.update.as_deref().unwrap_or("-"));
+    if let Some(u) = m.update.as_deref() {
+        let _ = writeln!(log, "update file: {u}");
+    }
     let cur = rd("/sys/class/dmi/id/bios_version");
     if let (Some(u), true) = (m.update.as_deref(), !cur.is_empty()) {
         // Dell's A-numbers: "A12" < "A14"
@@ -510,7 +519,7 @@ fn biosdisk(srv: &str, m: &Manifest, ds: &[Disk], log: &mut String) -> Result<()
         let _ = writeln!(log, "installed BIOS {cur}; the file ({uv}) is {verdict} (written either way; the owner decides)");
     }
     if product != want {
-        return Err(format!("this machine is {product:?}, the update is for {want:?}; writing nothing"));
+        return Err(format!("this machine is {product:?}, the manifest is for {want:?}; writing nothing"));
     }
     // the target: the machine's only USB disk, removable, 8-256 GB, the allow-listed serial and size, Anathema on it
     let usb: Vec<&Disk> = ds.iter().filter(|d| d.transport == "usb").collect();
@@ -619,7 +628,8 @@ fn wipe_tables_on(m: &Manifest, ds: &[Disk], log: &mut String, removable_ok: boo
     Ok(())
 }
 
-fn run() -> Result<(), String> {
+/// Ok(true): restart instead of powering off
+fn run() -> Result<bool, String> {
     let cmdline = rd("/proc/cmdline");
     let args: HashMap<&str, &str> = cmdline.split_whitespace().filter_map(|a| a.split_once('=')).collect();
     let srv = args.get("xhv.server").ok_or("no xhv.server= on the kernel command line")?.to_string();
@@ -642,26 +652,38 @@ fn run() -> Result<(), String> {
         let g = |k: &str, d: u64| m.stress.iter().find(|x| x.0 == k).map_or(d, |x| x.1);
         let plan = stress::Plan { idle: g("idle", 60), cpu: g("cpu", 900), mem: g("mem", 300), cool: g("cool", 180),
             margin: g("margin", 10) as i64, no_sensor_ok: g("no_sensor_ok", 0) == 1 };
-        return stress::run(&srv, &m.id, &plan);
+        return stress::run(&srv, &m.id, &plan).map(|_| false);
     }
     if m.mode == "trace" {
         // the trace image never looks at a disk: everything stays in RAM and goes to the lab server
-        return trace::run(&srv, &m);
+        return trace::run(&srv, &m).map(|_| false);
     }
     settle_disks();
     let (inv, ds) = inventory();
     say!("{}", inv);
-    let mut report = format!("xhv-imager report\nid {}\nmode {}\naddress {} on {}\n{}", m.id, m.mode, ip.0, ip.1, inv);
+    let mut report = format!("xhv-imager report\nid {}\nmode {}\naddress {} on {}\n{}{}", m.id, m.mode, ip.0, ip.1, inv, efi::describe());
     let _ = net::post(&srv, &format!("/report?kind=inventory&id={}", m.id), report.as_bytes());
-    if m.mode == "biosdisk" {
+    if m.mode == "eficlean" {
         let mut log = String::new();
-        let r = biosdisk(&srv, &m, &ds, &mut log);
+        let r = efi::clean(&mut log);
+        let line = r.as_ref().map_or_else(|e| format!("result: FAILED: {e}"), |_| "result: lab EFI variables gone".to_string());
+        say!("imager: {}\n{}", line, log);
+        let _ = net::post(&srv, &format!("/report?kind=eficlean&id={}", m.id), format!("{log}{line}\n").as_bytes());
+        r?;
+    }
+    if m.mode == "biosdisk" || m.mode == "stick" {
+        let mut log = String::new();
+        let mut r = biosdisk(&srv, &m, &ds, &mut log);
+        if r.is_ok() && m.mode == "stick" {
+            let dev = ds.iter().find(|d| Some(d.serial.as_str()) == m.allow.as_deref()).map(|d| format!("/dev/{}", d.name)).unwrap();
+            r = efi::boot_stick_once(&dev, m.options.as_deref(), &mut log);
+        }
         let line = match &r {
-            Ok(()) => "result: update disk written and verified".to_string(),
+            Ok(()) => format!("result: {} disk written and verified", if m.mode == "stick" { "stick: restarting into it;" } else { "update" }),
             Err(e) => format!("result: FAILED: {e}"),
         };
         say!("imager: {}\n{}", line, log);
-        let _ = net::post(&srv, &format!("/report?kind=biosdisk&id={}", m.id), format!("{log}{line}\n").as_bytes());
+        let _ = net::post(&srv, &format!("/report?kind={}&id={}", m.mode, m.id), format!("{log}{line}\n").as_bytes());
         r?;
     }
     if m.mode == "wipe" {
@@ -687,14 +709,20 @@ fn run() -> Result<(), String> {
         let _ = net::post(&srv, &format!("/report?kind=write&id={}", m.id), report.as_bytes());
         r?;
     }
-    Ok(())
+    Ok(m.mode == "stick")
 }
 
 fn main() {
     sys::early_mounts();
     say!("xhv-imager: lab disk imager (never shipped)");
     let t0 = Instant::now();
-    if let Err(e) = run() {
+    let r = run();
+    if let Ok(true) = r {
+        say!("imager: done after {:.0} s; restarting into the stick in 5 s", t0.elapsed().as_secs_f64());
+        std::thread::sleep(Duration::from_secs(5));
+        sys::restart();
+    }
+    if let Err(e) = r {
         let state = sys::net_state();
         // bring-up: keep the failure on screen (big font from the command line) instead of powering off at once
         say!("\n\n==================== IMAGER STOPPED ====================\n{}\n\n{}\nnothing was written to any disk.\nkeeping this on screen for 10 minutes; Enter powers off now.\n=======================================================", e, state);

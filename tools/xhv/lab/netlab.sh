@@ -22,8 +22,9 @@ fi
 STICK=${1:?stick image}
 MAC=${2:-52:54:00:4c:41:42}
 OUT=$LAB/netlab
+# each run gets a fresh folder; the last one is kept beside it
+if [ -d "$OUT" ] && [ "${NETLAB_INSIDE:-}" != 1 ]; then mv "$OUT" "$OUT-before-$(date +%Y%m%d-%H%M%S)"; fi
 mkdir -p "$OUT"
-rm -f "$OUT"/*.log "$OUT"/serial.sock
 cp /usr/share/edk2/x64/OVMF_VARS.4m.fd "$OUT/vars.fd"
 QEMU=${QEMU:-qemu-system-x86_64}
 # NETLAB_FW=bios: legacy SeaBIOS with QEMU's own PXE option ROM (an x86PC client), instead of OVMF's UEFI PXE
