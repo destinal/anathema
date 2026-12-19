@@ -106,6 +106,22 @@ impl Udif {
         self.parts.iter().position(|p| p.name.contains("Apple_HFS")).ok_or_else(|| anyhow!("dmg has no HFS+ partition"))
     }
 
+    /// Where `[off, off + len)` of partition `index` is in the dmg file, when those bytes are stored raw (one
+    /// range per raw chunk they span); None when any of them is compressed, zero or not in the table.
+    pub fn raw_ranges(&self, index: usize, off: u64, len: u64) -> Option<Vec<(u64, u64)>> {
+        let chunks = self.chunks.get(index)?;
+        let (mut pos, end, mut out) = (off, off + len, Vec::new());
+        while pos < end {
+            let i = chunks.partition_point(|c| (c.sector + c.sectors) * SECTOR <= pos);
+            let c = chunks.get(i).filter(|c| c.sector * SECTOR <= pos && c.kind == 1)?;
+            let stop = ((c.sector + c.sectors) * SECTOR).min(end);
+            let at = c.offset + (pos - c.sector * SECTOR);
+            out.push((at, at + (stop - pos)));
+            pos = stop;
+        }
+        Some(out)
+    }
+
     pub fn open_partition(&self, index: usize) -> Result<PartitionReader> {
         let p = self.parts.get(index).ok_or_else(|| anyhow!("dmg has no partition {index}"))?;
         Ok(PartitionReader { r: self.r.clone(), len: p.sectors * SECTOR, chunks: self.chunks[index].clone(), cache: Mutex::new(Vec::new()) })

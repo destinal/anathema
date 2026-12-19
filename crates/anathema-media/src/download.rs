@@ -142,8 +142,9 @@ fn resume_fetch(url: &str, part: &Path, meta: &Path, expect_len: Option<u64>, pr
         // Not append mode: after a rewind the next write must land at `have`, and truncating needs write access on Windows.
         out.seek(SeekFrom::Start(have))?;
         let mut req = client.get(url).header(header::ACCEPT_ENCODING, "identity").header(header::RANGE, format!("bytes={have}-"));
+        // If-Match, not If-Range: Apple's CDN ignores If-Range and would send the new bytes as a 206
         if !etag.is_empty() {
-            req = req.header(header::IF_RANGE, &etag);
+            req = req.header(header::IF_MATCH, &etag);
         }
         let resp = match req.send() {
             Ok(r) => r,
@@ -321,6 +322,9 @@ fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
 fn check_range_response(status: u16, content_range: Option<&str>, want_start: u64, len: u64) -> RangeCheck {
     if matches!(status, 408 | 429 | 500 | 502 | 503 | 504) {
         return RangeCheck::Retry(format!("server answered {status} to a ranged request"));
+    }
+    if status == StatusCode::PRECONDITION_FAILED.as_u16() {
+        return RangeCheck::Fatal("the file changed on the server (its ETag no longer matches): download it again".into());
     }
     if status != StatusCode::PARTIAL_CONTENT.as_u16() {
         return RangeCheck::Fatal(format!("server answered {status} to a ranged request"));
