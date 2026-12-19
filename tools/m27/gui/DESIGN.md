@@ -7,19 +7,19 @@ Status of each part is in [README.md](README.md#status). This file says what is 
 
 ## 1. What the user goes through
 
-One window, two columns. Left: the emblem and seven steps, so what is behind and what is ahead is always on
-the screen. Right: one screen, which says one thing and asks for at most one decision.
+A desk, a list of steps on it at the left so that what is behind and what is ahead is always in view, and one
+window, which says one thing and asks for at most one decision.
 
-| Step | What it says | What it asks | Can be skipped by itself |
-|---|---|---|---|
-| Welcome | what happens, how long, what is erased, that it is experimental | keyboard layout (applies at once) | |
-| Network | connected or not, in plain words | only when the cable fails: Wi-Fi, manual IPv4 | yes: a working cable never shows it |
-| This PC | what will not work in macOS on this hardware | nothing | |
-| Licence | Apple's licence text for the build, scrollable | Agree or Disagree | |
-| Disk | every disk, what is on it, why some cannot be used | which disk; then a confirmation that names the disk and what is lost | |
-| Account | that the download already runs | full name, account name, password twice | |
-| Install | one bar, one time, the stage list; "details" for the log | nothing | |
-| (done) | what to do next | Restart or Shut down | |
+| Step | Headline on the desk | What it says | What it asks | Skipped by itself |
+|---|---|---|---|---|
+| Welcome | macOS 27, on a PC. | what happens, how long, what is erased, that it is early research | keyboard layout (applies at once) | |
+| Network | Get online. | connected or not, in plain words | only when the cable fails: Wi-Fi, manual IPv4 | yes: a working cable never shows it |
+| Check this PC | Will it run here? | each part with a Works / Partly / Not yet chip | nothing | |
+| License | Apple's terms. | Apple's license text for the build, scrollable | Agree or Disagree (Return does neither) | |
+| Choose a drive | Choose a drive. | every drive, what is on it, why some are unavailable | which drive; then a hazard-striped question that names the drive and what is lost | |
+| Account | Choose a login. | that the download already runs | full name, user name, password twice | |
+| Install | Installing macOS. | the step, one bar, one time, every step done and to come; Details for the log | nothing | |
+| Done | Ready to start. | what to do next | Restart or Shut down | |
 
 The order is set by two rules. The hardware summary and the licence come **before** the point of no return, and
 the point of no return (the erase confirmation) comes **as early as possible after them**, because the download
@@ -32,10 +32,10 @@ disk, no Wi-Fi network, no adapter), refused (why, and what to do), failed (what
 
 ### Words
 
-Plain language, no jargon the user did not bring: "Translating macOS for this PC", not "AOT"; "The network did
+Plain language, no jargon the user did not bring: "Preparing macOS for this PC", not "AOT"; "The network did
 not give this PC an address", not "DHCP timeout". Times are never falsely exact: "about 25 minutes left",
-"less than a minute", and "Usually about 45 minutes" while the estimate still rests on typical numbers.
-Technical detail (device ids, the address, the log) is there, one level down, in grey.
+"less than a minute", and "usually about 45 minutes" while the estimate still rests on typical numbers.
+Technical detail (device ids, the core's own text, the log) is one level down, behind "Details", in mono.
 
 ### Keyboard and pointer
 
@@ -46,21 +46,27 @@ touchscreens work through evdev. Nothing depends on colour alone: every state ha
 
 ## 2. Look
 
-Derived from the emblem: black, white, one red.
+Not this installer's own: it is the project's design system, so the graphical installer reads as the same
+product as the USB installer apps.
 
-- **Colour.** Near-black canvas (`#0b0b0d`), three raised surfaces, three text greys, and the emblem's red
-  (`#ea2a30`) used for exactly three things: where you are (the step marker), progress, and destruction (the
-  erase button, failures). The primary button is white, so red never means "go on". Green, amber and blue appear
-  only as the icon of a notice.
-- **Type.** Inter (SIL OFL 1.1), four cuts, a scale of 34 / 27 / 17 / 15 / 13 / 11.5 pt with fixed line heights;
-  the log is monospace. Text is never set wider than 680 pt.
-- **Space.** A 4-pt grid (4, 8, 12, 16, 24, 32, 48); controls 40 pt high, corners 9 and 12 pt.
-- **Motion.** Only where it explains something: a 160 ms fade when the screen changes, the bar easing to its
-  new value, a spinner while something is awaited. Nothing moves when nothing happens, and then nothing is drawn.
-- **Scale.** The layout is designed for 1024×768 points. Larger screens get a larger scale, less than
-  proportionally (1080p ×1.3, 1440p ×1.65, 4K ×2.35), so a big monitor shows more air, not a giant UI.
-
-All of it is in `installer/src/theme.rs`; screens use those tokens and nothing else.
+- **Authority.** The brand kit (edition 3, "The Screen", December 2026) first, then `apps/shared/DESIGN.md`,
+  which applies it to apps. `installer/src/theme.rs` and `widgets.rs` follow DESIGN.md token for token and
+  component for component (sections 2 and 5), draw the shared art from `apps/shared/art/*.json`, and use the
+  faces the Linux installer ships. Where the kit and DESIGN.md differ the kit wins; those places, and the
+  components this installer had to add, are in [DESIGN-GAPS-PROPOSAL.md](DESIGN-GAPS-PROPOSAL.md).
+- **The idea.** A grey 1-bit desk with white windows on it. What we say is set in condensed Garamond, what the
+  machine says in Pixelify Sans, machine text in Martian Mono. Ink borders, hard shadows, one red. Light only.
+- **Composition.** The installer is the whole screen, so it is the desk itself: a menu bar on top (the pixel
+  mark, Keyboard, Shut down; on the right the layout and the connection), the steps on the bare desk at the
+  left, one editorial line right-anchored above one window with a striped title bar. Dialogs are windows too.
+- **Warnings** wear the kit's 45 degree hazard stripes down the left edge; the erase question is one. Notes get
+  the ink bar. Signal green appears only on the "Works" chip.
+- **Motion.** None: hard cuts. The one moving thing is the stepping block of the indeterminate bar.
+- **Scale.** DESIGN.md's window (982 x 704 points and up) fills the screen. The scale moves in quarter steps
+  so borders and the pixel art land on whole device pixels: 1 up to 1366x768, 1.5 at 1080p, 2 at 1440p, 3 at 4K.
+- **Words.** DESIGN.md's vocabulary and tables wherever it has them: "drive" (never disk or stick), the step
+  titles of 7.2, the failure messages of 7.1, the account messages of 6.4, American spelling ("License").
+- The contrast pairs of DESIGN.md 2.1 are a unit test (`theme::tests`).
 
 ## 3. Toolkit and licences
 
@@ -68,14 +74,15 @@ All of it is in `installer/src/theme.rs`; screens use those tokens and nothing e
 |---|---|---|
 | UI | egui 0.34 (immediate mode; already used in this project) | MIT OR Apache-2.0 |
 | Drawing | egui_software_backend 0.0.3: CPU rasteriser into a pixel buffer, no GPU, no windowing system | MIT OR Apache-2.0 |
-| Icons | Phosphor, through egui-phosphor 0.12 | MIT |
-| Font | Inter 4.1, subset (`assets/fonts/make-fonts.sh`) | SIL OFL 1.1 |
+| Faces | EB Garamond Cond, Pixelify Sans, Martian Mono: the files in `installers/linux/fonts`, plus a fixed 87 percent width instance of Martian Mono (`installer/assets/fonts/make-fonts.sh`) | SIL OFL 1.1, licence texts beside the files |
+| Art | `apps/shared/art/mark.json`, `welcome.json`, drawn cell by cell | the project's own |
 | Keyboard layouts | tables generated from xkeyboard-config (`assets/keymaps/make-keymaps.py`) | MIT/X11 |
 | Display | DRM dumb buffers through the `drm` crate; fbdev as fallback | MIT |
 
-Not chosen: Slint (GPL or royalty-bearing licences), Qt (LGPL/GPL), GTK (LGPL), libinput and libxkbcommon at run
-time (libinput needs libudev, LGPL; both would be linked into our program). Our own code links nothing that is
-not MIT-compatible. GPL programs are in the *image* only as separate programs (section 8).
+Why not GTK4 like the Linux installer: GTK is LGPL and needs a display server; this program draws straight on
+the firmware framebuffer of a 100 MB boot image, and our own code links nothing that is not MIT-compatible.
+Not chosen either: Slint (GPL or royalty-bearing), Qt (LGPL/GPL), libinput and libxkbcommon at run time
+(libinput needs libudev, LGPL). GPL programs are in the *image* only as separate programs (section 8).
 
 ## 4. Structure
 

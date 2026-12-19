@@ -289,6 +289,7 @@ impl DebugShared {
                         },
                         "disks": s.disks,
                         "install": s.install,
+                        "translator": s.translator,
                         "next_event": s.next_event,
                         "next_log": s.log.next,
                     })

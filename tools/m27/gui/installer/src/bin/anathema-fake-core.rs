@@ -16,6 +16,15 @@ use std::time::{Duration, Instant};
 const FETCH_PREVIEW: &str = include_str!("../../../fakecore/fetch-preview.rec");
 const FETCH: &str = include_str!("../../../fakecore/fetch.rec");
 const BUILD: &str = include_str!("../../../fakecore/build.rec");
+// the stand-in licence, the limitation list and the sample PC are the shared mock's (apps/shared/mock), so every
+// front end's mock run shows the same things
+const LICENSE: &str = include_str!("../../../../../../apps/shared/mock/license.txt");
+const LIMITATIONS: &str = include_str!("../../../../../../apps/shared/mock/limitations.json");
+
+fn license_sha256() -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(LICENSE.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
 
 fn emit(line: &str) {
     let mut o = std::io::stdout().lock();
@@ -47,6 +56,11 @@ fn replay(rec: &str, speed: f64, fail_at: Option<&str>) {
                 }
             }
         }
+        // the recording's own licence text is not kept: the shared stand-in is sent, with its real digest
+        if line.starts_with("{\"event\":\"license\"") {
+            emit(&serde_json::json!({"event": "license", "sha256": license_sha256(), "text": LICENSE}).to_string());
+            continue;
+        }
         emit(line);
     }
 }
@@ -70,19 +84,19 @@ fn check(weak: bool) {
         item("audio", "8086:3198", "unsupported", "no HD Audio codec driver yet: no sound", 0x0403);
         item("usb", "8086:31a8", "partial", "xHCI works; at most 15 ports", 0x0c03);
     } else {
-        item("cpu", "Intel(R) Core(TM) i7-9700 CPU @ 3.00GHz", "supported", "Haswell to Cascade Lake boot to the desktop in QEMU", 0);
-        item("ram", "15.6 GB", "supported", "", 0);
+        // the shared mock's PC, plus a Wi-Fi adapter, which this installer has something to say about
+        item("cpu", "Intel(R) Core(TM) i5-4570 CPU @ 3.20GHz", "supported", "Haswell to Cascade Lake boot to the desktop in QEMU", 0);
+        item("ram", "15.9 GB", "supported", "", 0);
         item("firmware", "UEFI", "supported", "", 0);
         item("secure-boot", "Secure Boot off", "supported", "", 0);
-        item("storage", "8086:a352", "supported", "AHCI", 0x0106);
-        item("storage", "144d:a808", "partial", "NVMe driver is Apple's; not tried on real hardware", 0x0108);
-        item("network", "8086:15bc", "supported", "Intel Ethernet (AnathemaEM)", 0x0200);
-        item("network", "8086:2723", "unsupported", "no Wi-Fi", 0x0280);
-        item("gpu", "8086:3e98", "partial", "Works, but graphics will be slow.", 0x0300);
-        item("audio", "8086:a348", "unsupported", "no HD Audio codec driver yet: no sound", 0x0403);
-        item("usb", "8086:a36d", "partial", "xHCI works; at most 15 ports", 0x0c03);
+        item("usb", "Intel xHCI [8086:8c31]", "partial", "xHCI works; at most 15 ports", 0x0c03);
+        item("network", "Intel I217-LM [8086:153a]", "unsupported", "no driver for this Ethernet controller yet", 0x0200);
+        item("network", "Intel Wireless 7260 [8086:08b1]", "unsupported", "no Wi-Fi", 0x0280);
+        item("gpu", "Intel HD Graphics 4600 [8086:0412]", "partial", "Works, but graphics will be slow.", 0x0300);
+        item("storage", "Intel SATA RAID [8086:2822]", "supported", "Intel RAID mode, driven as AHCI", 0x0104);
+        item("audio", "Intel HD Audio [8086:8c20]", "unsupported", "no HD Audio codec driver yet: no sound", 0x0403);
     }
-    for t in ["No GPU acceleration", "No Wi-Fi or Bluetooth", "No driver for most Ethernet controllers", "No sound on real hardware", "Apple Account services do not work"] {
+    for t in serde_json::from_str::<Vec<String>>(LIMITATIONS).unwrap_or_default() {
         emit(&serde_json::json!({"event": "limitation", "text": t}).to_string());
     }
     emit(r#"{"event":"done"}"#);
@@ -108,7 +122,7 @@ fn main() {
                 std::process::exit(3);
             }
             if let Some(want) = opt(&args, "--license-sha256") {
-                let shown = FETCH.lines().filter_map(|r| r.split_once('\t')).filter_map(|(_, l)| serde_json::from_str::<serde_json::Value>(l).ok()).find(|v| v["event"] == "license").map(|v| v["sha256"].as_str().unwrap_or_default().to_string()).unwrap_or_default();
+                let shown = license_sha256();
                 if !want.eq_ignore_ascii_case(&shown) {
                     fail("license", "Apple's license changed since it was shown", "read the new license and accept it again");
                 }
@@ -133,6 +147,9 @@ fn main() {
                 println!("plain text with the password {} in it", password.trim());
                 eprintln!("stderr with the password {} in it", password.trim());
             }
+            // as the real core: Cranelift unless told otherwise, and it says which before any work
+            let backend = opt(&args, "--aot-backend").unwrap_or("cranelift");
+            emit(&serde_json::json!({"event": "translator", "backend": backend, "glue": "cranelift", "clang": ""}).to_string());
             replay(BUILD, speed, fail_at);
             // what the installer reads from a real `out`
             let out = std::path::Path::new(out);

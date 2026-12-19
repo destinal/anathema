@@ -24,11 +24,11 @@ fn log_text(st: &Stage) -> String {
 /// Walks from the first screen to the disk screen by clicking, agreeing to the licence on the way.
 fn to_disk_screen(st: &mut Stage) {
     st.wait("the network", |s| s.net.ready()).unwrap();
-    assert!(st.click("Continue"));
+    assert!(st.click("Begin"));
     // a working cable needs no screen: the network step is passed over
     assert_eq!(st.app.screen, Screen::ThisPc);
     st.wait("the hardware check", |s| s.hw.done).unwrap();
-    assert!(st.click("Continue"));
+    assert!(st.click("Next"));
     assert_eq!(st.app.screen, Screen::Licence);
     st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. })).unwrap();
     assert!(st.click("Agree"));
@@ -43,15 +43,15 @@ fn confirm_and_fill_account(st: &mut Stage) {
     assert!(matches!(st.app.dialog, Dialog::Erase(_)));
     // the question has to be on the screen for a moment before "erase" is taken
     st.step_dt(vec![], 2.5);
-    assert!(st.click("Erase disk and install"));
+    assert!(st.click("Erase and install"));
     assert_eq!(st.app.screen, Screen::Account);
     assert!(st.click("Full name"));
     st.type_text("Ada Lovelace");
     assert!(st.click("Password"));
     st.type_text(PASSWORD);
-    assert!(st.click("Password again"));
+    assert!(st.click("Repeat password"));
     st.type_text(PASSWORD);
-    assert!(st.click("Continue"));
+    assert!(st.click("Install"));
     assert_eq!(st.app.screen, Screen::Install);
 }
 
@@ -72,6 +72,24 @@ fn a_whole_installation_by_clicking() {
     assert!(log.contains("was confirmed on the screen"));
     // the licence digest shown is the one the download was bound to
     assert!(log.contains("--accept-license --license-sha256"));
+    // translated with the fast backend: asked for by name, and confirmed by the core
+    assert!(log.contains("--aot-backend cranelift"), "{log}");
+    let tr = st.app.backend.state(|s| s.translator.clone());
+    assert_eq!((tr.backend.as_str(), tr.confirmed, tr.problem), ("cranelift", true, None));
+}
+
+#[test]
+fn the_translation_backend_is_cranelift_and_is_reported() {
+    use anathema_installer::debug::DebugShared;
+    use anathema_installer::runner::Wake;
+    let st = stage("speed=900");
+    let tr = st.app.backend.state(|s| s.translator.clone());
+    assert_eq!(tr.backend, "cranelift", "the start-up self-test must find and choose the fast backend");
+    assert!(tr.available.iter().any(|b| b == "cranelift"));
+    assert!(log_text(&st).contains("self-test: programs are translated with the cranelift backend"));
+    let debug = DebugShared::detached(st.app.backend.clone(), Wake::new());
+    let state = debug.request(serde_json::json!({"cmd": "state"}));
+    assert_eq!(state["translator"]["backend"], "cranelift", "the debug port reports it");
 }
 
 #[test]
@@ -111,7 +129,7 @@ fn a_swapped_disk_is_not_erased() {
     // between the choice and the confirmation the disk is replaced by another with the same name
     st.sim.swap_disk();
     st.step_dt(vec![], 2.5);
-    assert!(st.click("Erase disk and install"));
+    assert!(st.click("Erase and install"));
     st.wait("the refusal", |s| s.install.phase == Phase::Failed).unwrap();
     let f = st.app.backend.state(|s| s.install.failure.clone()).unwrap();
     assert!(!f.disk_erased);
@@ -129,7 +147,7 @@ fn a_hasty_answer_does_not_erase() {
     for _ in 0..3 {
         st.key(Key::Enter, 0.05);
         st.key(Key::Space, 0.05);
-        st.click("Erase disk and install");
+        st.click("Erase and install");
     }
     assert_eq!(st.app.backend.state(|s| s.install.phase), Phase::Idle);
     assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0);
@@ -274,12 +292,12 @@ fn passwords_never_reach_logs_events_or_the_debug_port() {
 }
 
 fn to_disk_screen_from_welcome(st: &mut Stage) {
-    assert!(st.click("Continue"));
+    assert!(st.click("Begin"));
     if st.app.screen == Screen::Network {
-        assert!(st.click("Continue"));
+        assert!(st.click("Next"));
     }
     st.wait("the hardware check", |s| s.hw.done).unwrap();
-    assert!(st.click("Continue"));
+    assert!(st.click("Next"));
     st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. })).unwrap();
     assert!(st.click("Agree"));
     st.wait("the disks", |s| s.disks_loaded).unwrap();
@@ -293,11 +311,11 @@ fn a_shown_password_is_still_hidden_from_the_debug_port() {
     assert!(st.click("Samsung SSD 970 EVO Plus 500GB"));
     assert!(st.click("Install…"));
     st.step_dt(vec![], 2.5);
-    assert!(st.click("Erase disk and install"));
+    assert!(st.click("Erase and install"));
     assert!(st.click("Password"));
     st.type_text(PASSWORD);
     // the user chooses to see what they type: on their screen it shows
-    assert!(st.click("Show password"));
+    assert!(st.click("Show the passwords"));
     st.settle();
     let fields: Vec<_> = st.app.last_widgets.iter().filter(|w| w.kind == "password").cloned().collect();
     assert_eq!(fields.len(), 2, "both password fields are known as such, shown or not");
@@ -326,24 +344,25 @@ fn the_network_wizard_appears_only_when_the_cable_fails() {
     // a cable that works: never asked
     let mut st = stage("net=wired,speed=900");
     st.wait("the network", |s| s.net.ready()).unwrap();
-    assert!(st.click("Continue"));
+    assert!(st.click("Begin"));
     assert_eq!(st.app.screen, Screen::ThisPc);
     // no cable: the wizard, with the Wi-Fi networks already found
     let mut st = stage("net=wifi,speed=900");
     st.wait("the scan", |s| s.net.phase == NetPhase::Offline && !s.net.wifi.nets.is_empty()).unwrap();
-    assert!(st.click("Continue"));
+    assert!(st.click("Begin"));
     assert_eq!(st.app.screen, Screen::Network);
-    assert!(!st.widget("Continue").unwrap().enabled);
+    assert!(!st.widget("Next").unwrap().enabled);
     assert!(st.click("FRITZ!Box 7590 KL"));
     assert!(st.click("Password"));
     st.type_text("correct horse");
     assert!(st.click("Join"));
     st.wait("the network", |s| s.net.ready()).unwrap();
-    assert!(st.widget("Continue").unwrap().enabled);
+    st.settle();
+    assert!(st.widget("Next").unwrap().enabled);
     // manual settings, with a mistake first
     let mut st = stage("net=nodhcp,speed=900");
     st.wait("the attempt", |s| s.net.phase == NetPhase::Offline).unwrap();
-    assert!(st.click("Continue"));
+    assert!(st.click("Begin"));
     assert!(st.click("Settings by hand"));
     assert!(st.click("IP address"));
     st.type_text("10.20.0.57");

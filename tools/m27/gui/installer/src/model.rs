@@ -6,6 +6,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub const MACOS: &str = "macOS 27.3";
+/// Apple's build the core pins.
+pub const BUILD: &str = "26C62";
 pub const GIB: u64 = 1 << 30;
 pub const MIB: u64 = 1 << 20;
 
@@ -260,6 +262,24 @@ pub fn layout_for(disk_size: u64) -> Option<Layout> {
     Some(Layout { esp: ESP_SIZE, macos: room.min(MACOS_MAX), scratch: SCRATCH_SIZE })
 }
 
+// ---- the translator --------------------------------------------------------------------------------------
+/// How Apple's arm64 programs are turned into x86-64 ones. The fast backend (Cranelift) takes about ten minutes
+/// for a system; the old one (C through clang) takes hours, so falling back to it unnoticed must not happen.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Translator {
+    /// "cranelift" or "c"; empty before the self-test has run
+    pub backend: String,
+    /// who makes the glue: "cranelift" (no compiler needed) or "clang"
+    pub glue: String,
+    /// the backends the image's m27aot has
+    pub available: Vec<String>,
+    /// the C compiler the image carries, if any
+    pub clang: Option<String>,
+    /// what the core reported when the build started (must agree)
+    pub confirmed: bool,
+    pub problem: Option<String>,
+}
+
 // ---- account ---------------------------------------------------------------------------------------------
 #[derive(Clone, Debug, Default)]
 pub struct Account {
@@ -390,6 +410,7 @@ pub struct State {
     pub disks: Vec<Disk>,
     pub disks_loaded: bool,
     pub install: Install,
+    pub translator: Translator,
     pub log: Log,
     /// raw events of the core, as the debug port relays them
     pub events: VecDeque<(u64, String)>,
@@ -398,7 +419,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), log: Log::default(), events: VecDeque::new(), next_event: 0 }
+        State { net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), translator: Translator::default(), log: Log::default(), events: VecDeque::new(), next_event: 0 }
     }
 }
 

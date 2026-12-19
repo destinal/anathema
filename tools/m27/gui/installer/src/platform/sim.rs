@@ -337,6 +337,9 @@ impl Platform for Sim {
         });
         CoreCmd { program, assets: None, env }
     }
+    fn translator(&self) -> Translator {
+        Translator { backend: "cranelift".into(), glue: "cranelift".into(), available: vec!["c".into(), "cranelift".into()], clang: None, confirmed: false, problem: None }
+    }
     fn temp_dir(&self) -> PathBuf {
         self.dir.clone()
     }

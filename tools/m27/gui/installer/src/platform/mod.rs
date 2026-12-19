@@ -61,6 +61,9 @@ pub trait Platform: Send + Sync {
     fn machine(&self) -> (u64, usize, Option<bool>);
     fn mem_used_mib(&self) -> u64;
     fn core(&self) -> CoreCmd;
+    /// The start-up self-test of the translator: which backends the image's m27aot has, and whether a C
+    /// compiler is there. The installer always asks for Cranelift.
+    fn translator(&self) -> Translator;
     /// A folder in RAM for small things (the licence preview's cache).
     fn temp_dir(&self) -> PathBuf;
 

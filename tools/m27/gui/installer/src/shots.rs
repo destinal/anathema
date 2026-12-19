@@ -153,6 +153,12 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
     };
 
     shot("01-welcome", "", &|st| online(st))?;
+    shot("01b-welcome-limitations", "", &|st| {
+        online(st)?;
+        st.wait("the hardware check", |s| s.hw.done)?;
+        st.app.dialog = Dialog::Limits;
+        Ok(())
+    })?;
     shot("02-welcome-keyboard", "", &|st| {
         online(st)?;
         st.app.dialog = Dialog::Keyboard;
@@ -229,6 +235,13 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         online(st)?;
         st.wait("the hardware check", |s| s.hw.done)?;
         st.app.go(Screen::ThisPc);
+        Ok(())
+    })?;
+    shot("14b-this-pc-details", "", &|st| {
+        online(st)?;
+        st.wait("the hardware check", |s| s.hw.done)?;
+        st.app.go(Screen::ThisPc);
+        st.app.open_details.insert("part-5".into());
         Ok(())
     })?;
     shot("15-this-pc-weak", "weak,battery", &|st| {
@@ -325,6 +338,19 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         start_install(st, true)?;
         st.app.screen = Screen::Install;
         st.wait("the failure", |s| s.install.phase == Phase::Failed)
+    })?;
+    shot("28b-install-failed-details", "speed=60,fail=aot", &|st| {
+        start_install(st, true)?;
+        st.app.screen = Screen::Install;
+        st.app.details = true;
+        st.wait("the failure", |s| s.install.phase == Phase::Failed)
+    })?;
+    shot("28c-shut-down-while-installing", "speed=30", &|st| {
+        start_install(st, true)?;
+        st.app.screen = Screen::Install;
+        st.wait("the unpacking", |s| s.install.stages.get(2).is_some_and(|d| d.state == StageState::Active))?;
+        st.app.dialog = Dialog::Power;
+        Ok(())
     })?;
     shot("29-install-download-failed", "speed=60,fail=download", &|st| {
         start_install(st, true)?;

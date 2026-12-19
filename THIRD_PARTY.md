@@ -409,3 +409,25 @@ wasmtime repository, https://github.com/bytecodealliance/wasmtime) and their dep
 Cranelift is licensed Apache-2.0 WITH LLVM-exception. An m27aot binary built with the feature must carry the
 Apache-2.0 licence text and the crates' NOTICE files where they have one; the LLVM exception removes the
 attribution requirement for the x86 code it generates.
+
+## Graphical installer (tools/m27/gui)
+
+Linked into the `anathema-installer` program, all MIT-compatible. The complete list with versions is the
+workspace's `Cargo.lock`; the notices are collected for release bundles as for the other programs.
+
+| Component | Licence | Use |
+|---|---|---|
+| egui, epaint, emath, ecolor | MIT OR Apache-2.0 | the UI toolkit |
+| egui_software_backend 0.0.3 | MIT OR Apache-2.0 | CPU rasteriser: draws the UI without a GPU |
+| ab_glyph, ttf-parser and their dependencies | Apache-2.0 / MIT | font rendering inside egui |
+| png, serde, serde_json, sha2, libc | MIT OR Apache-2.0 | screenshots, the core's JSON events, the licence digest |
+| drm (Linux only) | MIT | the firmware framebuffer through DRM dumb buffers |
+| EB Garamond Cond, Pixelify Sans, Martian Mono | SIL OFL 1.1 | the faces `installers/linux/fonts` ships, with their licence texts there |
+| Martian Mono 87 (`tools/m27/gui/installer/assets/fonts/MartianMono87.ttf`) | SIL OFL 1.1 | Martian Mono fixed at 87 percent width, renamed as the licence asks of a modified version; licence text beside it |
+| Keyboard layout tables (`tools/m27/gui/installer/assets/keymaps/keymaps.txt`) | MIT/X11 (xkeyboard-config) | generated from xkeyboard-config with libxkbcommon on the build host; neither is linked or shipped |
+
+Not linked, and not in the repository: the boot image's separate programs (the Linux kernel, busybox,
+wpa_supplicant, e2fsprogs, kmod and others) and its firmware files. They are fetched by Buildroot at build time,
+pinned by hash, and listed with their licences and sources in the image's `legal-info` and firmware manifest
+(tools/m27/gui/image).
+

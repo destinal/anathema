@@ -138,10 +138,16 @@ impl Backend {
             secrets: Mutex::new(vec![]),
         });
         let (ram, cpus, battery) = sh.platform.machine();
+        let tr = sh.platform.translator();
+        match &tr.problem {
+            None => sh.log("info", format!("self-test: programs are translated with the {} backend (this m27aot has: {}); glue by {}; C compiler: {}", tr.backend, tr.available.join(", "), tr.glue, tr.clang.as_deref().unwrap_or("none, and none needed"))),
+            Some(p) => sh.log("error", format!("self-test: the translator is not usable: {p}")),
+        }
         sh.set(|s| {
             s.hw.ram_mib = ram;
             s.hw.cpus = cpus;
             s.hw.on_battery = battery;
+            s.translator = tr;
         });
         let s2 = sh.clone();
         std::thread::Builder::new().name("director".into()).spawn(move || {
@@ -657,6 +663,20 @@ impl Run<'_> {
                 self.sh.core_log("error", format!("{text} ({hint})"));
                 *self.last_error.lock().unwrap() = Some((code, text, hint));
             }
+            CoreEvent::Translator { backend, glue } => {
+                self.sh.core_log("info", format!("translator: {backend} backend, glue by {glue}"));
+                self.sh.set(|s| {
+                    s.translator.confirmed = backend == s.translator.backend;
+                    if !s.translator.confirmed {
+                        s.translator.problem = Some(format!("the core translates with the {backend} backend, not {}", s.translator.backend));
+                    }
+                });
+                if backend != "cranelift" {
+                    // hours instead of minutes: stop rather than crawl
+                    self.sh.core.stop();
+                    *self.last_error.lock().unwrap() = Some(("translator".into(), format!("the build was about to translate with the slow \"{backend}\" backend"), "this installer image is faulty: report it".into()));
+                }
+            }
             _ => {}
         });
         match r {
@@ -807,6 +827,12 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
     if let Some(a) = &cmd.assets {
         build.extend(["--assets".to_string(), a.display().to_string()]);
     }
+    // the fast backend, asked for by name: the core's default is the same, but a default can change under us
+    let tr = sh.state.lock().unwrap().translator.clone();
+    if let Some(p) = &tr.problem {
+        return Err(fail("translate", format!("This installer cannot translate macOS: {p}."), "The installer image is faulty: report it."));
+    }
+    build.extend(["--aot-backend".to_string(), tr.backend.clone()]);
     build.extend(["--installed".to_string(), "--size".into(), target.layout.macos.to_string(), "--aot".into(), "all".into(), "--jobs".into(), cpus.max(2).to_string(), "--user".into(), account.user.clone(), "--password-stdin".into()]);
     if !account.full_name.is_empty() {
         build.extend(["--full-name".to_string(), account.full_name.clone()]);

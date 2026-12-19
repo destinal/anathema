@@ -24,18 +24,19 @@ pub struct Spec {
     pub reference: f64,
 }
 
-/// The stages in order. Ids are the installer's own; `stage_of_step` maps the core's steps onto them.
+/// The stages in order. Ids are the installer's own; `stage_of_step` maps the core's steps onto them. The titles
+/// are DESIGN.md 7.2's for the core's steps, never the core's own text.
 pub const STAGES: &[Spec] = &[
-    Spec { id: "prepare", title: "Preparing the disk", class: Class::Fixed, reference: 12.0 },
+    Spec { id: "prepare", title: "Preparing the drive…", class: Class::Fixed, reference: 12.0 },
     // 10.1 GB with the range fetch; before any measurement, a 100 Mbit/s line is assumed
-    Spec { id: "download", title: "Downloading macOS from Apple", class: Class::Net, reference: 860.0 },
-    Spec { id: "unpack", title: "Unpacking the download", class: Class::Disk, reference: 1156.0 },
-    Spec { id: "translate", title: "Translating macOS for this PC", class: Class::Cpu, reference: 1187.0 },
-    Spec { id: "assemble", title: "Putting the system together", class: Class::Disk, reference: 729.0 },
-    Spec { id: "volume", title: "Building the macOS volume", class: Class::Disk, reference: 1168.0 },
-    Spec { id: "boot", title: "Preparing the start-up files", class: Class::Fixed, reference: 62.0 },
+    Spec { id: "download", title: "Downloading macOS from Apple…", class: Class::Net, reference: 860.0 },
+    Spec { id: "unpack", title: "Unpacking macOS…", class: Class::Disk, reference: 1156.0 },
+    Spec { id: "translate", title: "Preparing macOS for this PC…", class: Class::Cpu, reference: 1187.0 },
+    Spec { id: "assemble", title: "Putting the system together…", class: Class::Disk, reference: 729.0 },
+    Spec { id: "volume", title: "Writing the macOS volume…", class: Class::Disk, reference: 1168.0 },
+    Spec { id: "boot", title: "Preparing the startup files…", class: Class::Fixed, reference: 62.0 },
     // without the read-back pass of the reference run
-    Spec { id: "write", title: "Writing macOS to the disk", class: Class::Disk, reference: 290.0 },
+    Spec { id: "write", title: "Copying macOS onto the drive…", class: Class::Disk, reference: 290.0 },
 ];
 
 /// Which installer stage a step of the core belongs to.
