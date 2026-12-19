@@ -529,6 +529,26 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// "No loader" only means "unfinished" when our two partitions are all the drive holds (destinal's test from #370).
+    #[test]
+    fn no_loader_is_unfinished_only_on_a_drive_that_is_all_ours() {
+        let p = |kind: &str, fs: &str, gib: u64| Part { number: 1, start: 0, size: gib * GIB, kind: kind.into(), name: String::new(), fs: fs.into(), label: String::new(), reserved: false, blank: false, pending: false };
+        let named = |kind: &str, fs: &str, gib: u64, name: &str| {
+            let mut x = p(kind, fs, gib);
+            x.name = name.into();
+            x
+        };
+        // our two final partitions alone, the loader not named yet
+        let ours = [named("EFI system", "FAT32", 1, "EFI System Partition"), named("APFS", "APFS", 200, "macOS")];
+        assert_eq!(systems(&ours, &["ANATHEMA".into()]), vec![crate::model::UNFINISHED]);
+        // a Linux whose boot partition has only EFI/<distro>, next to our two partitions: both are listed
+        let shared = [p("EFI system", "FAT32", 1), p("Linux filesystem", "ext4", 100), ours[0].clone(), ours[1].clone()];
+        let found = systems(&shared, &["EFI".into(), "EFI/DEBIAN".into(), "ANATHEMA".into()]);
+        assert_eq!(found, vec!["macOS (Anathema)", "Debian"]);
+        // the same two kinds of partition under other names are not taken for ours
+        assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("APFS", "APFS", 200)], &["ANATHEMA".into()]), vec!["macOS (Anathema)"]);
+    }
+
     #[test]
     fn partition_device_names() {
         assert_eq!(part_name("sda", 2), "sda2");
