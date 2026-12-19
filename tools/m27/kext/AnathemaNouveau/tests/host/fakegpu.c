@@ -26,7 +26,7 @@
 #include "host.h"
 
 struct reg { uint32_t addr, val; int used; };
-struct hook { uint32_t addr; fake_rd_fn *rd; fake_wr_fn *wr; };
+struct hook { uint32_t addr, size; fake_rd_fn *rd; fake_wr_fn *wr; };
 struct logent { uint8_t write, width, vol; uint32_t addr, last, val; uint64_t count; };	/* last: end of a run */
 
 struct fake_gpu {
@@ -35,6 +35,8 @@ struct fake_gpu {
 	size_t nregs, capregs;
 	struct hook hooks[64];
 	int nhooks;
+	struct hook ranges[16];		/* a hook for every register in [addr, addr + size) */
+	int nranges;
 	struct logent *log;
 	size_t nlog, caplog;
 	uint64_t accesses;
@@ -96,11 +98,23 @@ void fake_reg_hook(struct fake_gpu *g, uint32_t addr, fake_rd_fn *rd, fake_wr_fn
 	g->nhooks++;
 }
 
+void fake_range_hook(struct fake_gpu *g, uint32_t addr, uint32_t size, fake_rd_fn *rd, fake_wr_fn *wr)
+{
+	g->ranges[g->nranges].addr = addr;
+	g->ranges[g->nranges].size = size;
+	g->ranges[g->nranges].rd = rd;
+	g->ranges[g->nranges].wr = wr;
+	g->nranges++;
+}
+
 static struct hook *hook_for(struct fake_gpu *g, uint32_t addr)
 {
 	for (int i = 0; i < g->nhooks; i++)
 		if (g->hooks[i].addr == addr)
 			return &g->hooks[i];
+	for (int i = 0; i < g->nranges; i++)
+		if (addr - g->ranges[i].addr < g->ranges[i].size)
+			return &g->ranges[i];
 	return NULL;
 }
 
@@ -140,6 +154,14 @@ int fake_log_find(struct fake_gpu *g, int write, uint32_t addr)
 {
 	for (size_t i = 0; i < g->nlog; i++)
 		if (g->log[i].write == write && g->log[i].addr == addr)
+			return (int)i;
+	return -1;
+}
+
+int fake_log_find_val(struct fake_gpu *g, int from, int write, uint32_t addr, uint32_t val, uint32_t mask)
+{
+	for (size_t i = from < 0 ? 0 : (size_t)from; i < g->nlog; i++)
+		if (g->log[i].write == write && g->log[i].addr == addr && (g->log[i].val & mask) == (val & mask))
 			return (int)i;
 	return -1;
 }
@@ -354,6 +376,7 @@ struct fake_gpu *fake_gpu_new(uint32_t boot0)
 	board_config(g);
 	fake_disp_attach(g);
 	fake_fifo_attach(g);
+	fake_falcon_attach(g);
 	cur = g;
 	return g;
 }
@@ -364,6 +387,7 @@ void fake_gpu_free(struct fake_gpu *g)
 		cur = NULL;
 	fake_disp_detach();
 	fake_fifo_detach();
+	fake_falcon_detach();
 	munmap(g->bar0, FAKE_BAR0_SIZE + FAKE_BAR0_GUARD);
 	munmap(g->bar1, FAKE_BAR1_SIZE);
 	munmap(g->bar3, FAKE_BAR3_SIZE);

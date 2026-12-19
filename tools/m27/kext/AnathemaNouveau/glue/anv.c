@@ -163,6 +163,16 @@ int anv_device_init(struct anv_device *adev)
 		nvkm_device_fini(device, NVKM_POWEROFF);
 		ret = -ENODEV;
 	}
+	/* The kext's own hold on the device. Every NV_DEVICE object a client creates (the display client's, each GPU
+	 * connection's) counts in device->refcount (engine/device/user.c): its init runs nvkm_device_init when the count
+	 * leaves 0 and its fini nvkm_device_fini when it returns there. Without this hold, the first client re-ran the
+	 * whole device init (on GM20x with gr: a second secure boot) and the last one to go took the GPU down under
+	 * everything else. */
+	if (!ret) {
+		mutex_lock(&device->mutex);
+		device->refcount = 1;
+		mutex_unlock(&device->mutex);
+	}
 	adev->init_error = ret;
 	adev->inited = ret == 0;
 	return ret;
@@ -174,6 +184,9 @@ int anv_device_fini(struct anv_device *adev, int suspend)
 	/* the display client's channels and objects go first: they hold engine references and VRAM */
 	anv_disp_teardown(adev, 0);
 	anv_gpu_teardown(adev);
+	mutex_lock(&adev->npci.device.mutex);
+	adev->npci.device.refcount = 0;		/* the hold anv_device_init took; the clients' are gone */
+	mutex_unlock(&adev->npci.device.mutex);
 	ret = nvkm_device_fini(&adev->npci.device, suspend ? NVKM_SUSPEND : NVKM_POWEROFF);
 	adev->inited = 0;
 	return ret;

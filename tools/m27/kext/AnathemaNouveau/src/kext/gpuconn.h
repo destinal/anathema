@@ -15,6 +15,23 @@
 #include <IOKit/IOLocks.h>
 #include "../../glue/anv_gpu.h"
 
+// ---- proposed for AnathemaGPU 1.1, not in 1.0 ------------------------------------------------------------------------
+// SURFACE_WRITE_FENCE (docs/proposal-surface-write-fence.md): user space says that the work it submitted writes an
+// IOSurface and is done when a sync point is reached; the display waits for that point before it shows the surface.
+// The NVClean team owns the interface: the selector, the bit and the structure here are our proposal and may be
+// renumbered when they take it into AnathemaGPU.h. Until then user space trusts the bit only with
+// AGPU_PARAM_DRIVER == AGPU_DRIVER_NOUVEAU.
+#ifndef AGPU_FEATURE_SURFACE_WRITE_FENCE
+#define AGPU_FEATURE_SURFACE_WRITE_FENCE (1ull << 18)   /* proposed: SURFACE_WRITE_FENCE */
+enum { AGPU_SURFACE_WRITE_FENCE = 0x4a };              /* proposed: struct in agpu_surface_write_fence[n] */
+struct agpu_surface_write_fence {
+    uint32_t surface_id;            /* IOSurfaceGetID */
+    uint32_t plane;                 /* 0: the whole surface (the only value 1.1 takes) */
+    struct agpu_sync sync;          /* done when this is reached: binary (point 1) or timeline_value;
+                                       handle 0: forget this connection's write fences on the surface */
+};
+#endif
+
 // ---- what the OS supplies ------------------------------------------------------------------------------------------
 // Wired system memory: the kext's IOMemoryDescriptor (its own buffer, a user range, an IOSurface's), the tests'
 // arena pages. Released from any thread, possibly after the connection that made it is gone (exported BOs).
@@ -100,6 +117,7 @@ private:
     mk_timer *surfTimer;
     uint32_t active;
     volatile bool closing;
+    uint64_t sfrOwner;              // this connection in the surface fence registry (surffence.h)
 
     IOReturn run(uint32_t sel, AGPUArgs *a);
     IOReturn getParam(uint64_t p, uint64_t *v);
@@ -124,6 +142,7 @@ private:
     IOReturn chanFree(uint64_t h);
     void chanDestroy(Chan *c);
     IOReturn exec(const agpu_exec *e);
+    IOReturn surfaceWriteFence(const agpu_surface_write_fence *f, uint32_t n);
     bool getSyncs(uint64_t ptr, uint32_t n, agpu_sync *out, GSync **refs);
     void surfPut(Surf *s);
     void surfCollect(bool all);

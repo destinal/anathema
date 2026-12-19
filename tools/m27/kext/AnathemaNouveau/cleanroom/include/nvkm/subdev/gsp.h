@@ -9,7 +9,8 @@
  * nvkm_gsp_object and nvkm_gsp_event by value); subdev/mmu/vmm.c, engine/disp/outp.c and engine/disp/uconn.c
  * (test rm.client.gsp as "this object belongs to GSP-RM"); subdev/bus/gf100.c, devinit/gm107.c, fuse/gm107.c,
  * gpio/gk104.c, i2c/gm200.c, instmem/nv50.c, privring/gm200.c, top/gk104.c (nvkm_gsp_rm(device->gsp) as a
- * boolean: the GPU is run by GSP-RM firmware, so the host-side code stays out of the way).
+ * boolean: the GPU is run by GSP-RM firmware, so the host-side code stays out of the way); subdev/acr/base.c
+ * (&device->gsp->falcon: a struct nvkm_falcon member, the falcon ACR's GSP images boot on; GA10x only).
  *
  * The GSP-RM interface itself (RPCs, the r535 objects) is not part of this port and nothing of it is declared
  * here beyond the members above.
@@ -17,10 +18,12 @@
 #ifndef __NVKM_GSP_H__
 #define __NVKM_GSP_H__
 #include <core/subdev.h>
+#include <core/falcon.h>
 struct nvkm_gsp;
 
 struct nvkm_gsp {
 	struct nvkm_subdev subdev;
+	struct nvkm_falcon falcon;
 	bool rm;		/* GSP-RM firmware runs the GPU */
 };
 

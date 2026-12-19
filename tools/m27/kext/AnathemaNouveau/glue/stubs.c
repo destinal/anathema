@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * Stand-ins for nvkm functions whose upstream definitions live in units milestone 1 does not build (therm, the
- * falcon library, GSP-RM). Each is only reached through a subdev pointer that is NULL on this build, or is a no-op
+ * Stand-ins for nvkm functions whose upstream definitions live in units this build leaves out (therm, clk, memx,
+ * sw, GSP-RM). Each is only reached through a subdev pointer that is NULL on this build, or is a no-op
  * by nature here; each says what it stands in for. When the real unit is added to build/nvkm-sources.mk, delete
  * its stand-ins here (the link then fails loudly on a duplicate otherwise).
  */
@@ -16,13 +16,6 @@
  * real ones return at once for a NULL therm too */
 void nvkm_therm_clkgate_enable(struct nvkm_therm *therm) { (void)therm; }
 void nvkm_therm_clkgate_fini(struct nvkm_therm *therm, bool suspend) { (void)therm; (void)suspend; }
-
-/* nvkm/falcon/base.c: only reached by gm200_devinit_post through device->pmu, which is NULL without pmu (a card
- * that needs POSTing then fails earlier with a clear error) */
-int nvkm_falcon_reset(struct nvkm_falcon *falcon) { (void)falcon; return -ENODEV; }
-
-/* nvkm/falcon/fw.c: fb's destructor frees its VPR scrubber image, which only GP102+ load; nothing to free here */
-void nvkm_falcon_fw_dtor(struct nvkm_falcon_fw *fw) { (void)fw; }
 
 /* subdev/mmu/ummu.c: the user-visible MMU class (NVIF mmu objects for a DRM client). There are no such clients on
  * this build: creating one fails. */

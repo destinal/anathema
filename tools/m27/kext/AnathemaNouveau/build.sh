@@ -29,20 +29,34 @@ fi
 # ANV_SKIP_NVKM=1 links the anv-nvkm.o already in $O/kext (while someone else is changing glue/).
 [ "${ANV_SKIP_NVKM:-0}" = 1 ] || nice -n 15 make -s -f "$HERE/build/nvkm.mk" OUT="$O" -j"$J" kext
 
+# ---- NVIDIA's signed firmware for gr (3D/compute) and acr: fetched, SHA-256 checked, embedded; never committed -----
+# ANV_NO_FIRMWARE=1 builds a kext without it (nvkm then leaves gr and acr off). The files' licence (LICENCE.nvidia,
+# THIRD_PARTY.md at the repository root) goes into the bundle's Resources with them.
+FWDIR=$O/firmware
+FWGEN=$O/fwgen
+if [ "${ANV_NO_FIRMWARE:-0}" = 1 ]; then
+	"$HERE/tools/embed-firmware.sh" --none "$FWGEN"
+else
+	"$HERE/tools/fetch-firmware.sh" "$FWDIR"
+	"$HERE/tools/embed-firmware.sh" "$FWDIR" "$FWGEN"
+fi
+
 # ---- the IOKit side ----------------------------------------------------------------------------------------------
 S=$SDK/Headers
 K=$O/iokit
 mkdir -p "$K"
 F=(-target x86_64-apple-macos12 -mkernel -fno-builtin -nostdinc "-I$S" -DKERNEL -DKERNEL_PRIVATE -DAPPLE -DNeXT -O2
    -Wall -Wno-unused-parameter -Wno-inconsistent-missing-override "-ffile-prefix-map=$HERE=anvnouveau")
-BID=$(cd "$HERE" && find src glue compat cleanroom build build.sh upstream/MANIFEST.tsv -type f | LC_ALL=C sort | xargs cat |
-      sha256sum | cut -c1-12)
+BID=$(cd "$HERE" && { find src glue compat cleanroom build build.sh upstream/MANIFEST.tsv tools/fetch-firmware.sh \
+      tools/embed-firmware.sh -type f | LC_ALL=C sort | xargs cat; cat "$FWGEN/firmware_table.c"; } | sha256sum | cut -c1-12)
 F+=("-DDRV_BUILD_ID=\"$BID\"")
-for f in mk persist barcheck gpu fb edid gpusync gpuconn gpuclient; do
+for f in mk persist barcheck gpu fb edid gpusync gpuconn gpuclient pipestate surffence; do
 	nice -n 15 clang++ "${F[@]}" -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions \
 		-mllvm -disable-atexit-based-global-dtor-lowering -c "$HERE/src/kext/$f.cpp" -o "$K/$f.o"
 done
-for f in info kmod_glue; do nice -n 15 clang "${F[@]}" -c "$HERE/src/kext/$f.c" -o "$K/$f.o"; done
+for f in info kmod_glue firmware; do nice -n 15 clang "${F[@]}" -c "$HERE/src/kext/$f.c" -o "$K/$f.o"; done
+nice -n 15 clang "${F[@]}" "-I$HERE/src/kext" -c "$FWGEN/firmware_table.c" -o "$K/firmware_table.o"
+clang -target x86_64-apple-macos12 -c "$FWGEN/firmware.s" -o "$K/firmware_data.o"
 
 # ---- link and bundle -----------------------------------------------------------------------------------------------
 # ANV_EXTRA_OBJS: more objects to link (a local stand-in for a part of the anv_* API that is not written yet; never
@@ -55,6 +69,10 @@ rm -rf "$B"
 mkdir -p "$B/Contents/MacOS"
 cp "$HERE/src/kext/Info.plist" "$B/Contents/"
 cp "$O/AnathemaNouveau" "$B/Contents/MacOS/"
+if [ "${ANV_NO_FIRMWARE:-0}" != 1 ]; then
+	mkdir -p "$B/Contents/Resources"
+	cp "$FWDIR/LICENCE.nvidia" "$B/Contents/Resources/LICENCE.nvidia"
+fi
 
 # no build paths, user or host names in the binary
 LEAK=$(strings -a "$O/AnathemaNouveau" | grep -E "$HOME|/home/|/Users/|$(id -un)|$(hostname)" | head -5 || true)

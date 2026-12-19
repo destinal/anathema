@@ -3,3 +3,4 @@ memmove
 memset
 memcmp
 bzero
+__bzero

@@ -30,10 +30,12 @@ static inline bool test_bit(long nr, const volatile unsigned long *a) { return (
 static inline int ffs(int x) { return __builtin_ffs(x); }
 static inline int fls(unsigned int x) { return x ? 32 - __builtin_clz(x) : 0; }
 static inline int fls64(u64 x) { return x ? 64 - __builtin_clzll(x) : 0; }
-static inline unsigned long __ffs(unsigned long x) { return __builtin_ctzl(x); }
-static inline unsigned long __fls(unsigned long x) { return 63 - __builtin_clzl(x); }
-static inline unsigned long __ffs64(u64 x) { return __builtin_ctzll(x); }
-static inline unsigned long ffz(unsigned long x) { return __builtin_ctzl(~x); }
+/* Linux leaves these undefined for 0 (ffz: for ~0); here they give 0, since nvkm evaluates __ffs64(0) in a loop
+ * condition before testing the mask (engine/device/user.c nvkm_udevice_child_get) and the builtins are UB on 0 */
+static inline unsigned long __ffs(unsigned long x) { return x ? __builtin_ctzl(x) : 0; }
+static inline unsigned long __fls(unsigned long x) { return x ? 63 - __builtin_clzl(x) : 0; }
+static inline unsigned long __ffs64(u64 x) { return x ? __builtin_ctzll(x) : 0; }
+static inline unsigned long ffz(unsigned long x) { return ~x ? __builtin_ctzl(~x) : 0; }
 static inline unsigned int hweight8(unsigned int w) { return __builtin_popcount(w & 0xff); }
 static inline unsigned int hweight16(unsigned int w) { return __builtin_popcount(w & 0xffff); }
 static inline unsigned int hweight32(unsigned int w) { return __builtin_popcount(w); }

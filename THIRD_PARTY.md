@@ -440,3 +440,45 @@ Peres, Karol Herbst, Maarten Lankhorst, Ilia Mirkin, Valve Corp. and the Nouveau
 > OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 `src/os/mk.h`, `src/kext/mk.cpp` and `src/kext/persist.cpp` come from NVClean (this repository, MIT).
+
+Layouts of NVIDIA's secure-boot structures on the GM20x path (`cleanroom/include/nvfw/acr.h`: the WPR and LSB headers
+and the ACR descriptor) and of the falcon queue header (`cleanroom/include/nvkm/core/falcon.h`) were checked against
+NVIDIA's MIT-licensed Tegra nvgpu headers (`include/nvgpu/acr/acr_lsfm.h`, `include/nvgpu/flcnif_cmn.h`; "Copyright (c)
+NVIDIA CORPORATION", MIT permission text in each file). No code was copied from them. The BAR0 count fields' width
+(`glue/anv_regsafe.c`) is from NVIDIA's open-gpu-doc (`manuals/volta/gv100/dev_top.ref.txt`, MIT).
+
+### NVIDIA's GM20x firmware (AnathemaNouveau's 3D and compute)
+
+nvkm's gr and acr run NVIDIA's signed falcon images for GM200, GM204 and GM206 (`nvidia/gm20{0,4,6}/acr/{bl,ucode_load,
+ucode_unload}.bin`, `nvidia/gm20{0,4,6}/gr/{fecs,gpccs}_{bl,inst,data,sig}.bin`, `gr/sw_{ctx,nonctx,bundle_init,
+method_init}.bin`: 25 distinct files, 89167 bytes). They are **not in this repository** and never committed:
+`tools/m27/kext/AnathemaNouveau/tools/fetch-firmware.sh` downloads them file by file from linux-firmware (tag 20261124,
+commit c46910a4cbd8332ac45205424c5383dfbcb99ac5; git.kernel.org, GitLab's kernel-firmware mirror as fallback), checks
+each against the SHA-256 written in the script and refuses any mismatch; `tools/embed-firmware.sh` puts them, unmodified
+and uncompressed, into the built kext, and `src/kext/firmware.c` checks them again before nvkm gets them. The licence
+file comes with them and goes into the bundle (`Contents/Resources/LICENCE.nvidia`). `ANV_NO_FIRMWARE=1 ./build.sh`
+builds a kext without them (no 3D or compute).
+
+Licence: NVIDIA's "License For Customer Use of NVIDIA Software" (linux-firmware `LICENSES/LICENCE.nvidia`, WHENCE:
+"Redistributable. See LICENCE.nvidia for details", SPDX `LicenseRef-LICENCE.nvidia`). Its key terms:
+
+> 2.1.1 Rights. Customer may install and use multiple copies of the SOFTWARE on a shared computer or concurrently on
+> different computers, and make multiple back-up copies of the SOFTWARE, solely for Customer's use within Customer's
+> Enterprise.
+>
+> 2.1.2 Open Source Exception. Notwithstanding the foregoing terms of Section 2.1.1, SOFTWARE may be copied and
+> redistributed solely for use on operating systems distributed under the terms of an OSI-approved open source license
+> as listed by the Open Source Initiative at http://opensource.org, provided that the binary files thereof are not
+> modified, and Customer provides a copy of this license with the SOFTWARE.
+>
+> 2.1.3 Limitations. No Reverse Engineering. Customer may not reverse engineer, decompile, or disassemble the SOFTWARE,
+> nor attempt in any other manner to obtain the source code. [...] SOFTWARE is licensed only for use with
+> microprocessor(s) which have been (i) designed by NVIDIA and (ii) either (a) sold by or (b) licensed by NVIDIA. [...]
+> No Translation. Customer shall not translate SOFTWARE [...] into any other architecture or language.
+
+So: the files run only on the card's own falcons (NVIDIA's microprocessors), unmodified, never disassembled or
+translated (the host tests use stand-in files of our own instead). **Open question, not settled here:** the 2.1.2
+exception covers redistribution for use on OSI-licensed operating systems; macOS is not one. Building the kext yourself
+(the files fetched for your own use, 2.1.1) is a different case from handing out a built kext or stick that contains
+them. Until that is decided, a kext built with the firmware is for the builder's own machines; release builds should
+use `ANV_NO_FIRMWARE=1` or fetch at install time.

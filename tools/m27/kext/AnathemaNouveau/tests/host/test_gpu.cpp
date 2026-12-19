@@ -277,10 +277,11 @@ static void params(AGPUConn *c)
     const uint64_t want = AGPU_FEATURE_SPARSE | AGPU_FEATURE_ASYNC_BIND | AGPU_FEATURE_TILED | AGPU_FEATURE_VRAM_USED |
                           AGPU_FEATURE_COPY_QUEUE | AGPU_FEATURE_SYNC_TIMELINE | AGPU_FEATURE_SYNC_EXPORT |
                           AGPU_FEATURE_SYNC_TRANSFER | AGPU_FEATURE_WAIT_SUBMITTED | AGPU_FEATURE_BO_EXPORT |
-                          AGPU_FEATURE_IOSURFACE | AGPU_FEATURE_USER_MEMORY | AGPU_FEATURE_EXEC;
+                          AGPU_FEATURE_IOSURFACE | AGPU_FEATURE_USER_MEMORY | AGPU_FEATURE_EXEC |
+                          AGPU_FEATURE_SURFACE_WRITE_FENCE;
     CHECK(f == want, "GETPARAM(FEATURES) = %#llx: sparse, async bind, tiled, VRAM used, copy queue, sync timeline/export/"
-          "transfer/wait-submitted, BO export, IOSurface (host fake), user memory, EXEC; no compression, ZCULL, video, "
-          "user submit, fixed maps", (unsigned long long)f);
+          "transfer/wait-submitted, BO export, IOSurface (host fake), user memory, EXEC, surface write fences; no "
+          "compression, ZCULL (nvkm gives no ZCULL geometry), video, user submit, fixed maps", (unsigned long long)f);
     uint64_t drv = 0, ven = 0, dev = 0, chip = 0, fb = 0, bits = 0, gp = 0, bar = 0, t1 = 0, t2 = 0, tile = 0, bus = 0;
     getparam(c, AGPU_PARAM_DRIVER, &drv); getparam(c, AGPU_PARAM_PCI_VENDOR, &ven); getparam(c, AGPU_PARAM_PCI_DEVICE, &dev);
     getparam(c, AGPU_PARAM_CHIPSET_ID, &chip); getparam(c, AGPU_PARAM_FB_SIZE, &fb); getparam(c, AGPU_PARAM_VA_BITS, &bits);
@@ -292,29 +293,41 @@ static void params(AGPUConn *c)
           "GETPARAM: driver %llu, %04llx:%04llx, chipset %#llx, FB %llu MiB, %llu VA bits, %llu GPFIFO entries, BAR1 %llu MiB, "
           "PTIMER moves", (unsigned long long)drv, (unsigned long long)ven, (unsigned long long)dev, (unsigned long long)chip,
           (unsigned long long)(fb >> 20), (unsigned long long)bits, (unsigned long long)gp, (unsigned long long)(bar >> 20));
-    CHECK(getparam(c, AGPU_PARAM_GRAPH_UNITS, &v) == kIOReturnUnsupported && getparam(c, 0x1234, &v) == kIOReturnBadArgument &&
+    IOReturn ru = getparam(c, AGPU_PARAM_GRAPH_UNITS, &v);
+    CHECK(!ru && v == (4ull | 13ull << 8 | 8ull << 32),
+          "GRAPH_UNITS = %#llx: gr up on the fake (stand-in firmware): 4 GPCs (7:0), 13 TPCs (23:8), 8 ROPs (above 32), "
+          "from gr's one-time init", (unsigned long long)v);
+    CHECK(getparam(c, 0x1234, &v) == kIOReturnBadArgument &&
           call(c, AGPU_GETPARAM, {1, 2}, nullptr, 0, &v, 1, nullptr, nullptr) == kIOReturnBadArgument,
-          "GRAPH_UNITS is unsupported without gr; an unknown parameter and wrong argument counts are bad arguments");
+          "an unknown parameter and wrong argument counts are bad arguments");
 
     agpu_device_info di = {};
     uint32_t len = sizeof(di);
     IOReturn r2 = call(c, AGPU_DEVICE_INFO, {}, nullptr, 0, nullptr, 0, &di, &len);
     CHECK(!r2 && di.chipset == 0x124 && !strcmp(di.chip, "GM204") && !strcmp(di.name, "NVIDIA GM204 (10de:13c2)") &&
           di.vendor_id == 0x10de && di.device_id == 0x13c2 && di.subsystem_vendor_id == 0x10de && di.subsystem_id == 0x3160 &&
-          di.pci_bus == 1 && di.vram_size == 4ull << 30 && di.revision == 0xa1 && !di.gpc_count,
-          "DEVICE_INFO: \"%s\", chip %s, subsystem %04x:%04x, bus %u, rev %#x, %llu MiB", di.name, di.chip,
-          di.subsystem_vendor_id, di.subsystem_id, di.pci_bus, di.revision, (unsigned long long)(di.vram_size >> 20));
+          di.pci_bus == 1 && di.vram_size == 4ull << 30 && di.revision == 0xa1 && di.gpc_count == 4 && di.tpc_count == 13,
+          "DEVICE_INFO: \"%s\", chip %s, subsystem %04x:%04x, bus %u, rev %#x, %llu MiB, %u GPCs, %u TPCs", di.name, di.chip,
+          di.subsystem_vendor_id, di.subsystem_id, di.pci_bus, di.revision, (unsigned long long)(di.vram_size >> 20),
+          di.gpc_count, di.tpc_count);
 
     uint32_t cls[8] = {};
     len = sizeof(cls);
     r2 = call(c, AGPU_CLASS_LIST, {AGPU_ENGINE_COPY | AGPU_ENGINE_3D | AGPU_ENGINE_COMPUTE | AGPU_ENGINE_2D | AGPU_ENGINE_M2MF},
               nullptr, 0, nullptr, 0, cls, &len);
-    CHECK(!r2 && len == 4 && cls[0] == 0xb0b5, "CLASS_LIST(copy|3D|compute|2D|M2MF) = {%#x} (%u bytes): copy only, gr not built",
-          cls[0], len);
+    CHECK(!r2 && len == 20 && cls[0] == 0xb0b5 && cls[1] == 0x902d && cls[2] == 0xa140 && cls[3] == 0xb197 &&
+          cls[4] == 0xb1c0,
+          "CLASS_LIST(copy|3D|compute|2D|M2MF) = {%#x, %#x, %#x, %#x, %#x} (%u bytes): copy, then gr's own table: 2D, "
+          "inline-to-memory, Maxwell 3D (MAXWELL_B), compute (MAXWELL_COMPUTE_B)", cls[0], cls[1], cls[2], cls[3], cls[4],
+          len);
+    len = sizeof(cls);
+    r2 = call(c, AGPU_CLASS_LIST, {AGPU_ENGINE_3D | AGPU_ENGINE_COMPUTE}, nullptr, 0, nullptr, 0, cls, &len);
+    CHECK(!r2 && len == 8 && cls[0] == 0xb197 && cls[1] == 0xb1c0, "CLASS_LIST(3D|compute) = {%#x, %#x}", cls[0], cls[1]);
     agpu_zcull_info z;
     len = sizeof(z);
     CHECK(call(c, AGPU_GET_ZCULL_INFO, {}, nullptr, 0, nullptr, 0, &z, &len) == kIOReturnUnsupported,
-          "GET_ZCULL_INFO is unsupported (gr)");
+          "GET_ZCULL_INFO stays unsupported with gr up: nvkm gives no ZCULL geometry (only FECS's image size), so the "
+          "feature bit is off too");
     AGPUArgs none = {};
     CHECK(c->dispatch(0x7f, &none) == kIOReturnBadArgument && c->dispatch(AGPU_SELECTOR_LIMIT, &none) == kIOReturnBadArgument,
           "unknown selectors are refused");
@@ -638,7 +651,23 @@ static void channels(AGPUConn *c, AGPUConn *c2, struct fake_gpu *g)
     uint32_t len = sizeof(ca);
     ca.fb_ctxdma_handle = ~0u;
     ca.tt_ctxdma_handle = AGPU_ENGINE_RUNLIST_GR;
+    ca.nr_subchan = 2;
+    ca.subchan[0].handle = 1;
+    ca.subchan[0].grclass = 0xb197;
+    ca.subchan[1].handle = 2;
+    ca.subchan[1].grclass = 0xb1c0;
     IOReturn gr = call(c, AGPU_CHANNEL_ALLOC, {}, &ca, sizeof(ca), nullptr, 0, &ca, &len);
+    anv_gpu_chan *grch = gr ? nullptr : c->nvChan(ca.channel);
+    const struct fake_falcon_stats *fs = fake_falcon_stats();
+    CHECK(!gr && grch && fs->fecs_methods > 0,
+          "CHANNEL_ALLOC on the GR runlist with MAXWELL_B (subchannel 0) and MAXWELL_COMPUTE_B (1): %#x, channel %u; nvkm "
+          "built the golden context through FECS (%d methods answered by the fake)", gr, ca.channel, fs->fecs_methods);
+    if (!gr) {
+        CHECK(call(c, AGPU_CHANNEL_FREE, {(uint64_t)ca.channel}, nullptr, 0, nullptr, 0, nullptr, nullptr) ==
+              kIOReturnSuccess, "and the GR channel is freed");
+    }
+    memset(&ca, 0, sizeof(ca));
+    ca.fb_ctxdma_handle = ~0u;
     ca.tt_ctxdma_handle = AGPU_ENGINE_RUNLIST_NVDEC;
     IOReturn nvdec = call(c, AGPU_CHANNEL_ALLOC, {}, &ca, sizeof(ca), nullptr, 0, &ca, &len);
     ca.tt_ctxdma_handle = AGPU_ENGINE_RUNLIST_CE;
@@ -646,8 +675,8 @@ static void channels(AGPUConn *c, AGPUConn *c2, struct fake_gpu *g)
     ca.subchan[0].handle = 4;
     ca.subchan[0].grclass = 0xb197;
     IOReturn no3d = call(c, AGPU_CHANNEL_ALLOC, {}, &ca, sizeof(ca), nullptr, 0, &ca, &len);
-    CHECK(gr == kIOReturnUnsupported && nvdec == kIOReturnUnsupported && no3d == kIOReturnBadArgument,
-          "CHANNEL_ALLOC on the GR and NVDEC runlists is unsupported (gr and video not built); a 3D class on a copy channel is refused");
+    CHECK(nvdec == kIOReturnUnsupported && no3d == kIOReturnBadArgument,
+          "CHANNEL_ALLOC on the NVDEC runlist is unsupported (video not built); a 3D class on a copy channel is refused");
 
     ca.subchan[0].grclass = 0xb0b5;
     IOReturn rc = call(c, AGPU_CHANNEL_ALLOC, {}, &ca, sizeof(ca), nullptr, 0, &ca, &len);

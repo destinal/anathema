@@ -1,4 +1,5 @@
-# The upstream nvkm files built for milestone 1 (device init + display on GM20x) and the GPU user client (fifo, ce), relative to
+# The upstream nvkm files built for milestone 1 (device init + display on GM20x), the GPU user client (fifo, ce) and
+# 3D/compute (gr with secure boot: acr, pmu as the falcon ACR runs on, the falcon library, nvfw), relative to
 # upstream/linux/drivers/gpu/drm/nouveau/nvkm. Grouped by subdev; each group lists the GM20x implementation and
 # the older generations whose functions it reuses.
 NVKM_SRCS := \
@@ -25,4 +26,12 @@ NVKM_SRCS := \
   engine/dma/base.c engine/dma/user.c engine/dma/usernv50.c engine/dma/usergf100.c engine/dma/usergf119.c engine/dma/gf119.c \
   engine/fifo/base.c engine/fifo/cgrp.c engine/fifo/chan.c engine/fifo/chid.c engine/fifo/runl.c engine/fifo/runq.c engine/fifo/ucgrp.c engine/fifo/uchan.c engine/fifo/nv04.c engine/fifo/nv50.c engine/fifo/gf100.c engine/fifo/gk104.c engine/fifo/gk110.c engine/fifo/gk208.c engine/fifo/gm107.c engine/fifo/gm200.c \
   engine/ce/gk104.c engine/ce/gm200.c \
+  falcon/base.c falcon/cmdq.c falcon/fw.c falcon/gm200.c falcon/msgq.c falcon/qmgr.c falcon/v1.c \
+  nvfw/acr.c nvfw/flcn.c nvfw/fw.c nvfw/hs.c nvfw/ls.c \
+  subdev/acr/base.c subdev/acr/gm200.c subdev/acr/lsfw.c \
+  subdev/pmu/base.c subdev/pmu/gt215.c subdev/pmu/gf100.c subdev/pmu/gm200.c \
+  engine/gr/base.c engine/gr/nv50.c engine/gr/ctxnv50.c engine/gr/gf100.c engine/gr/gf104.c engine/gr/gf108.c engine/gr/gf117.c engine/gr/gf119.c \
+  engine/gr/gk104.c engine/gr/gk110.c engine/gr/gk208.c engine/gr/gk20a.c engine/gr/gm107.c engine/gr/gm200.c \
+  engine/gr/ctxgf100.c engine/gr/ctxgf104.c engine/gr/ctxgf108.c engine/gr/ctxgf110.c engine/gr/ctxgf117.c engine/gr/ctxgf119.c engine/gr/ctxgk104.c \
+  engine/gr/ctxgk110.c engine/gr/ctxgk208.c engine/gr/ctxgk20a.c engine/gr/ctxgm107.c engine/gr/ctxgm200.c \
 

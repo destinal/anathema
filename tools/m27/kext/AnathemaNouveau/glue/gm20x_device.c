@@ -27,25 +27,21 @@
  * constructors. Changes from base.c: the chip tables other than nv120/nv124/nv126 and their cases in the chipset
  * switch are removed (an unknown chipset now fails with -ENODEV, the NvEnableUnsupportedChipsets path is gone), and
  * the subdevs and engines this build does not construct are commented out in the three tables. Everything else
- * is base.c as imported, except that the BAR0 mapping gets glue/anv_regsafe.c's read filter. Constructed: milestone 1's (device init, display) and, for the GPU user client
- * (glue/anv_gpu.c), fifo and the copy engines (ce, firmware-free on GM20x).
+ * is base.c as imported, except that the BAR0 mapping gets glue/anv_regsafe.c's read filter. Constructed: milestone 1's (device init, display), for the GPU user client
+ * (glue/anv_gpu.c) fifo and the copy engines (ce, firmware-free on GM20x), and acr, pmu and gr (below).
  *
- * gr + acr (3D and compute) are the next units: gm200_gr runs its context-switch falcons (FECS/GPCCS) from NVIDIA's
- * signed images (nvidia/gm20x/gr/{fecs,gpccs}_{bl,inst,data,sig}.bin, sw_*.bin) loaded through acr
- * (nvidia/gm20x/acr/{bl,ucode_load,ucode_unload}.bin, run on the PMU falcon, so pmu comes with it). They have to be
- * fetched at build time from linux-firmware, pinned by SHA-256, never committed, and served by mk_firmware_get.
- * Enabling them: uncomment .acr, .pmu and .gr below, add subdev/acr/, subdev/pmu/, the falcon library (nvkm/falcon/)
- * and engine/gr/ (gf100..gm200 and their ctx*.c) to build/nvkm-sources.mk with clean-room nvkm/subdev/acr/priv.h,
- * include/nvfw/{acr,pmu}.h and the rest of include/nvkm/core/falcon.h, and drop their stand-ins in stubs.c; then
- * anv_gpu.c's runlist choice and class list pick gr up (their comments say where).
+ * gr + acr (3D and compute): gm200_gr runs its context-switch falcons (FECS/GPCCS) from NVIDIA's signed images
+ * (nvidia/gm20x/gr/{fecs,gpccs}_{bl,inst,data,sig}.bin, sw_*.bin), which gm200_acr's high-secure images
+ * (nvidia/gm20x/acr/{bl,ucode_load,ucode_unload}.bin) load on the PMU falcon (so pmu is constructed too; the GM20x
+ * PMU runs no firmware of its own). The files are fetched at build time (tools/fetch-firmware.sh, SHA-256 pinned,
+ * never committed), embedded in the kext and served by mk_firmware_get. Without them gm200_gr_nofw fails gr's
+ * constructor (-ENODEV: no gr unit) and acr warns and has nothing to boot. gr is an engine: it comes up on its first
+ * reference, which the GPU user client takes with its first connection (glue/anv_gpu.c gpu_dev_up).
  *
- * Adding a commented-out unit back: uncomment its line and add its directory's files to build/nvkm-sources.mk,
- * e.g. pmu: subdev/pmu/{base,gf100,gk104,gk110,gk208,gm107,gm200,memx}.c plus the nvkm/falcon/ sources (and the falcon
- * declarations in cleanroom/include/nvkm/core/falcon.h); therm/volt/clk: their gm200/gk104/gf100 chains; fifo,
- * ce, gr, sw, nvenc/nvdec, acr likewise. With pmu present, devinit can POST a card the firmware did not
- * initialise (gm200_devinit_post loads the VBIOS DEVINIT program onto the PMU falcon); without it, the card must
- * already be POSTed by its option ROM (UEFI GOP), which is the case for the boot GPU and for VFIO passthrough with
- * the ROM BAR enabled.
+ * Adding a commented-out unit back: uncomment its line and add its directory's files to build/nvkm-sources.mk;
+ * therm/volt/clk: their gm200/gk104/gf100 chains; sw, nvenc/nvdec likewise. With pmu present (it is now), devinit can
+ * also POST a card the firmware did not initialise (gm200_devinit_post loads the VBIOS DEVINIT program onto the PMU
+ * falcon); that path is not exercised by the host tests (the fake reports the card POSTed).
  */
 #include <engine/device/priv.h>
 #include <engine/device/acpi.h>
@@ -84,7 +80,7 @@ nvkm_device_find(u64 handle)
 static const struct nvkm_device_chip
 nv120_chipset = {
 	.name = "GM200",
-	/* .acr      = { 0x00000001, gm200_acr_new }, */
+	.acr      = { 0x00000001, gm200_acr_new },
 	.bar      = { 0x00000001, gm107_bar_new },
 	.bios     = { 0x00000001, nvkm_bios_new },
 	.bus      = { 0x00000001, gf100_bus_new },
@@ -100,7 +96,7 @@ nv120_chipset = {
 	.mmu      = { 0x00000001, gm200_mmu_new },
 	/* .mxm      = { 0x00000001, nv50_mxm_new }, */
 	.pci      = { 0x00000001, gk104_pci_new },
-	/* .pmu      = { 0x00000001, gm200_pmu_new }, */
+	.pmu      = { 0x00000001, gm200_pmu_new },
 	.privring = { 0x00000001, gm200_privring_new },
 	/* .therm    = { 0x00000001, gm200_therm_new }, */
 	.timer    = { 0x00000001, gk20a_timer_new },
@@ -110,7 +106,7 @@ nv120_chipset = {
 	.disp     = { 0x00000001, gm200_disp_new },
 	.dma      = { 0x00000001, gf119_dma_new },
 	.fifo     = { 0x00000001, gm200_fifo_new },
-	/* .gr       = { 0x00000001, gm200_gr_new }, */
+	.gr       = { 0x00000001, gm200_gr_new },
 	/* .nvdec    = { 0x00000001, gm107_nvdec_new }, */
 	/* .nvenc    = { 0x00000003, gm107_nvenc_new }, */
 	/* .sw       = { 0x00000001, gf100_sw_new }, */
@@ -118,7 +114,7 @@ nv120_chipset = {
 static const struct nvkm_device_chip
 nv124_chipset = {
 	.name = "GM204",
-	/* .acr      = { 0x00000001, gm200_acr_new }, */
+	.acr      = { 0x00000001, gm200_acr_new },
 	.bar      = { 0x00000001, gm107_bar_new },
 	.bios     = { 0x00000001, nvkm_bios_new },
 	.bus      = { 0x00000001, gf100_bus_new },
@@ -134,7 +130,7 @@ nv124_chipset = {
 	.mmu      = { 0x00000001, gm200_mmu_new },
 	/* .mxm      = { 0x00000001, nv50_mxm_new }, */
 	.pci      = { 0x00000001, gk104_pci_new },
-	/* .pmu      = { 0x00000001, gm200_pmu_new }, */
+	.pmu      = { 0x00000001, gm200_pmu_new },
 	.privring = { 0x00000001, gm200_privring_new },
 	/* .therm    = { 0x00000001, gm200_therm_new }, */
 	.timer    = { 0x00000001, gk20a_timer_new },
@@ -144,7 +140,7 @@ nv124_chipset = {
 	.disp     = { 0x00000001, gm200_disp_new },
 	.dma      = { 0x00000001, gf119_dma_new },
 	.fifo     = { 0x00000001, gm200_fifo_new },
-	/* .gr       = { 0x00000001, gm200_gr_new }, */
+	.gr       = { 0x00000001, gm200_gr_new },
 	/* .nvdec    = { 0x00000001, gm107_nvdec_new }, */
 	/* .nvenc    = { 0x00000003, gm107_nvenc_new }, */
 	/* .sw       = { 0x00000001, gf100_sw_new }, */
@@ -152,7 +148,7 @@ nv124_chipset = {
 static const struct nvkm_device_chip
 nv126_chipset = {
 	.name = "GM206",
-	/* .acr      = { 0x00000001, gm200_acr_new }, */
+	.acr      = { 0x00000001, gm200_acr_new },
 	.bar      = { 0x00000001, gm107_bar_new },
 	.bios     = { 0x00000001, nvkm_bios_new },
 	.bus      = { 0x00000001, gf100_bus_new },
@@ -168,7 +164,7 @@ nv126_chipset = {
 	.mmu      = { 0x00000001, gm200_mmu_new },
 	/* .mxm      = { 0x00000001, nv50_mxm_new }, */
 	.pci      = { 0x00000001, gk104_pci_new },
-	/* .pmu      = { 0x00000001, gm200_pmu_new }, */
+	.pmu      = { 0x00000001, gm200_pmu_new },
 	.privring = { 0x00000001, gm200_privring_new },
 	/* .therm    = { 0x00000001, gm200_therm_new }, */
 	.timer    = { 0x00000001, gk20a_timer_new },
@@ -178,7 +174,7 @@ nv126_chipset = {
 	.disp     = { 0x00000001, gm200_disp_new },
 	.dma      = { 0x00000001, gf119_dma_new },
 	.fifo     = { 0x00000001, gm200_fifo_new },
-	/* .gr       = { 0x00000001, gm200_gr_new }, */
+	.gr       = { 0x00000001, gm200_gr_new },
 	/* .nvdec    = { 0x00000001, gm107_nvdec_new }, */
 	/* .nvenc    = { 0x00000001, gm107_nvenc_new }, */
 	/* .sw       = { 0x00000001, gf100_sw_new }, */

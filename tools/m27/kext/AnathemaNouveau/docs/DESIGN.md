@@ -175,6 +175,10 @@ not ([GPU-CR 15] 2.2 H/M). The fix belongs in the shared layer: a **surface fenc
 lists an IOSurface-backed BO as written. `show` waits for that point in its worker before flipping. AnathemaVirtGPU
 needs the same; it is one mechanism for both.
 
+Implemented (Dec 2026): `src/kext/surffence.{h,cpp}` (the registry, driver-neutral) and the wait in fb.cpp's present
+path; the producer call is a proposed v1.1 selector, `docs/proposal-surface-write-fence.md`. Surface lifetimes around
+mode changes and flips: `src/kext/pipestate.h`.
+
 ## 3. The IOAccelerator and the Metal plugin
 
 From [GPU-CR 03] (H): the IOAccelerator service carries `MetalPluginName` and `MetalPluginClassName`, `IOAccelRevision`

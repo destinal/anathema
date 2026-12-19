@@ -7,8 +7,11 @@ NVClean) and a Darwin backend for NVK. Only nvkm, nouveau's hardware layer, is p
 
 **Status (18 Dec 2026): nothing has run on a card; no card is fitted anywhere yet.** On the host, nvkm's device init
 for GM204, our display client and the GPU user client (AnathemaGPU 1.0: buffer objects, VM_BIND with sparse ranges,
-copy-engine channels and EXEC, timeline syncs; no 3D/compute until gr and its signed firmware) run against a fake
-register file and a synthetic VBIOS (95 tests). In QEMU, a
+copy-engine channels and EXEC, timeline syncs) and gr with secure boot (acr on the PMU falcon loading FECS/GPCCS,
+the 3D and compute classes, GR channels) run against a fake register file, a synthetic VBIOS and stand-in firmware of
+our own (128 tests; what the fake falcons model is in `tests/host/fakefalcon.c`). The kext embeds NVIDIA's signed
+GM20x firmware fetched at build time (`tools/fetch-firmware.sh`, SHA-256 pinned, never committed; licence:
+THIRD_PARTY.md at the repository root). In QEMU, a
 collection with the kext boots exactly as without it (TESTPLAN Q1). See [docs/DESIGN.md](docs/DESIGN.md) and
 [docs/TESTPLAN.md](docs/TESTPLAN.md) (VFIO passthrough of a GTX 970 first, then the Dell lab). Boot args: `anv=1`
 turns the driver on; `anv_stop=probe|create|init|disp|edid`, `anv_timeout=S`, `anv_cfg=`, `anv_dbg=`.
@@ -44,6 +47,7 @@ turns the driver on; `anv_stop=probe|create|init|disp|edid`, `anv_timeout=S`, `a
 tools/import-nouveau.sh --check
 make -f build/nvkm.mk            # nvkm object for the kext and the host tests
 make -f build/nvkm.mk test       # host unit tests
+tools/fetch-firmware.sh DIR      # NVIDIA's GM20x acr/gr firmware from linux-firmware, SHA-256 checked (build.sh runs it)
 ```
 The kext's IOKit side and bundle step follow NVClean's `build.sh` (MacKernelSDK at a pinned commit,
 `anathema-kextld` from `crates/anathema-kc`).

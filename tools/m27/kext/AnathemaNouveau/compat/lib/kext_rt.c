@@ -9,3 +9,5 @@ void *memmove(void *d, const void *s, size_t n) { return mk_memmove(d, s, n); }
 void *memset(void *d, int c, size_t n) { return mk_memset(d, c, n); }
 int memcmp(const void *a, const void *b, size_t n) { return mk_memcmp(a, b, n); }
 void bzero(void *d, size_t n) { mk_memset(d, 0, n); }
+/* the Darwin code generator also calls __bzero for large zeroed locals (the gr context tables) */
+void __bzero(void *d, size_t n) { mk_memset(d, 0, n); }

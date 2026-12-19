@@ -152,6 +152,26 @@ void mk_dma_free(mk_dma *d)
 }
 
 void *mk_dma_va(mk_dma *d) { return d->va; }
+
+/* the newest copy of pattern anywhere in the DMA memory handed out so far (freed memory included), or NULL: lets the
+ * fake find an image nvkm put in system memory for a falcon to fetch, without walking the falcon's page tables */
+void *host_dma_find_last(const void *pattern, size_t len)
+{
+	static char *all;
+	uint64_t top;
+	pthread_mutex_lock(&arena_lock);
+	arena_init();
+	top = arena_next;
+	pthread_mutex_unlock(&arena_lock);
+	if (!all && (all = mmap(NULL, ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, arena_fd, 0)) == MAP_FAILED)
+		all = NULL;
+	if (!all || top < len)
+		return NULL;
+	for (uint64_t i = top - len + 1; i-- > 0;)
+		if (all[i] == *(const char *)pattern && !memcmp(all + i, pattern, len))
+			return all + i;
+	return NULL;
+}
 uint64_t mk_dma_page(mk_dma *d, uint64_t index) { return ARENA_PHYS + d->off + index * 4096; }
 
 /* every mapping made here, so that mk_unmap knows the size and mk_mapped_phys the address */
@@ -581,12 +601,16 @@ void mk_trace_watch(int on) { (void)on; }
 void mk_trace_sync(int on) { (void)on; }
 
 /* ---- nouveau additions ---- */
-/* the tests carry no NVIDIA firmware; host_firmware_add serves files a test made itself */
-static struct { const char *name; const void *data; uint64_t size; } fw_files[8];
+/* the tests carry no NVIDIA firmware; host_firmware_add serves files a test made itself (the synthetic VBIOS, the
+ * stand-in images of tests/host/fw_standin.c). Every request is recorded, served or not. */
+#define FW_MAX 64
+static struct { const char *name; const void *data; uint64_t size; } fw_files[FW_MAX];
+static struct host_fw_request fw_reqs[256];
+static int fw_nreqs;
 
 void host_firmware_add(const char *name, const void *data, uint64_t size)
 {
-	for (int i = 0; i < 8; i++) {
+	for (int i = 0; i < FW_MAX; i++) {
 		if (!fw_files[i].name || !strcmp(fw_files[i].name, name)) {
 			fw_files[i].name = name;
 			fw_files[i].data = data;
@@ -594,15 +618,40 @@ void host_firmware_add(const char *name, const void *data, uint64_t size)
 			return;
 		}
 	}
+	fprintf(stderr, "host: more than %d firmware files\n", FW_MAX);
+	abort();
+}
+
+void host_firmware_remove(const char *name)
+{
+	for (int i = 0; i < FW_MAX; i++)
+		if (fw_files[i].name && !strcmp(fw_files[i].name, name))
+			fw_files[i].name = NULL;
+}
+
+const struct host_fw_request *host_firmware_requests(int *n, int clear)
+{
+	*n = fw_nreqs;
+	if (clear)
+		fw_nreqs = 0;
+	return fw_reqs;
 }
 
 const void *mk_firmware_get(const char *name, uint64_t *size)
 {
-	for (int i = 0; i < 8; i++) {
+	for (int i = 0; i < FW_MAX; i++) {
 		if (fw_files[i].name && !strcmp(fw_files[i].name, name)) {
 			*size = fw_files[i].size;
+			if (fw_nreqs < 256) {
+				snprintf(fw_reqs[fw_nreqs].name, sizeof(fw_reqs[0].name), "%s", name);
+				fw_reqs[fw_nreqs++].size = (int64_t)fw_files[i].size;
+			}
 			return fw_files[i].data;
 		}
+	}
+	if (fw_nreqs < 256) {
+		snprintf(fw_reqs[fw_nreqs].name, sizeof(fw_reqs[0].name), "%s", name);
+		fw_reqs[fw_nreqs++].size = -1;
 	}
 	*size = 0;
 	return NULL;

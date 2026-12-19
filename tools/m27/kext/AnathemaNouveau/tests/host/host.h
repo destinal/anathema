@@ -12,8 +12,13 @@ void host_log_set_hook(host_log_fn *fn);
 void host_log_quiet(int q);
 void host_time_advance(uint64_t ns);
 extern uint64_t host_dma_bytes;
-/* serve data as firmware file name (mk_firmware_get) */
+/* serve data as firmware file name (mk_firmware_get); remove it again; every request so far (size -1: not served) */
 void host_firmware_add(const char *name, const void *data, uint64_t size);
+void host_firmware_remove(const char *name);
+struct host_fw_request { char name[64]; int64_t size; };
+const struct host_fw_request *host_firmware_requests(int *n, int clear);
+/* the newest copy of pattern in the DMA memory handed out so far, or NULL */
+void *host_dma_find_last(const void *pattern, size_t len);
 /* a synthetic VBIOS (tests/host/vbios_synth.c): see there */
 const void *vbios_synth(uint64_t *size);
 
@@ -37,6 +42,8 @@ void fake_gpu_free(struct fake_gpu *g);
 mk_pci *fake_gpu_pci(struct fake_gpu *g);
 /* a register that reacts: rd returns the value read (stored: what was last written), wr sees writes */
 void fake_reg_hook(struct fake_gpu *g, uint32_t addr, fake_rd_fn *rd, fake_wr_fn *wr);
+/* the same for every register in [addr, addr + size) (point hooks win) */
+void fake_range_hook(struct fake_gpu *g, uint32_t addr, uint32_t size, fake_rd_fn *rd, fake_wr_fn *wr);
 void fake_reg_set(struct fake_gpu *g, uint32_t addr, uint32_t val);
 uint32_t fake_reg_get(struct fake_gpu *g, uint32_t addr);
 /* the access log: every BAR0 access in order; runs of identical accesses fold into one line with a count */
@@ -44,6 +51,8 @@ void fake_log_print(struct fake_gpu *g, void *file, size_t max_lines);
 size_t fake_log_lines(struct fake_gpu *g);
 uint64_t fake_log_accesses(struct fake_gpu *g);
 int fake_log_find(struct fake_gpu *g, int write, uint32_t addr);	/* index of the first such access, -1 */
+/* the first access at or after index from with (value & mask) == (val & mask) (a folded run: its last value), -1 */
+int fake_log_find_val(struct fake_gpu *g, int from, int write, uint32_t addr, uint32_t val, uint32_t mask);
 /* the register answers every read with val (a PRI error such as 0xbadf1100), whatever was written */
 void fake_reg_prierr(struct fake_gpu *g, uint32_t addr, uint32_t val);
 /* accesses beyond BAR0's 16 MiB that got through to the fake (the shim must refuse them all) */
@@ -72,6 +81,22 @@ void fake_fifo_detach(void);
 uint32_t fake_fifo_pmc(struct fake_gpu *g);		/* PMC bits the fifo has pending */
 int fake_fifo_nonstall(void);				/* raise the non-stall interrupt */
 int fake_fifo_mmu_fault(int unit, uint64_t inst);	/* an MMU fault on the channel whose instance block is at inst */
+
+/* the falcons (fakefalcon.c): PMU (ACR), FECS, GPCCS and the GR registers nvkm polls; see there */
+void fake_falcon_attach(struct fake_gpu *g);
+void fake_falcon_detach(void);
+struct fake_falcon_stats {
+	int acr_loads, acr_unloads, acr_failures;	/* ACR HS images the PMU ran */
+	uint32_t acr_error;				/* why the last one failed (0: none) */
+	uint64_t wpr_start, wpr_end;			/* the WPR region the ACR descriptor asked for */
+	int fecs_loaded, gpccs_loaded;			/* put in place by the "ACR" */
+	int fecs_running, gpccs_running;
+	int fecs_methods;				/* FECS methods answered */
+	uint32_t last_unknown_method;
+};
+const struct fake_falcon_stats *fake_falcon_stats(void);
+void fake_falcon_set_debug_fuse(int debug);	/* the PMU's debug mode (picks the debug signature) */
+void fake_falcon_fail_acr(uint32_t why);	/* the next ACR load fails with this reason (0: no failure) */
 
 /* used by mk_host.c */
 void *fake_bar_map(uint64_t phys, uint64_t size);

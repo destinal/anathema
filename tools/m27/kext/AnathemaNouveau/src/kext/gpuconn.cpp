@@ -15,12 +15,14 @@
 //   - toIOReturn knows AGPU_EEXIST (the nvkm side refuses overlapping sparse ranges itself).
 //   - getParam answers GPFIFO_ENTRIES, VA_BITS, VA_KERNEL_START through the nvkm side and adds this file's feature
 //     bits to the nvkm side's.
+//   - SURFACE_WRITE_FENCE (proposed for 1.1, gpuconn.h): the surface fence registry (surffence.cpp) the display waits on.
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include "gpuconn.h"
 #include "gpusync.h"
+#include "surffence.h"
 
 static const uint32_t kSyncMax = 256, kPushMax = 512, kBindOpsMax = 4096, kHandlesMax = 1u << 20;
 static const uint64_t kSurfaceIdleNs = 1000000000ULL;     // an unused IOSurface import is released after 1 s
@@ -211,6 +213,7 @@ uint64_t AGPUConn::features(anv_device *dev)
     f |= AGPU_FEATURE_SYNC_TIMELINE | AGPU_FEATURE_SYNC_EXPORT | AGPU_FEATURE_SYNC_TRANSFER |
          AGPU_FEATURE_WAIT_SUBMITTED | AGPU_FEATURE_ASYNC_BIND | AGPU_FEATURE_BO_EXPORT | AGPU_FEATURE_USER_MEMORY;
     if (agpu_os_has_iosurface()) f |= AGPU_FEATURE_IOSURFACE;
+    f |= AGPU_FEATURE_SURFACE_WRITE_FENCE;          // proposed, not in 1.0 (gpuconn.h)
     return f;
 }
 
@@ -219,11 +222,12 @@ AGPUConn *AGPUConn::create(anv_device *dev, void *task, IOReturn *rc)
     *rc = kIOReturnNoMemory;
     if (!anv_gpu_ready(dev)) { *rc = kIOReturnNotReady; return nullptr; }
     if (!boLock) boLock = IOLockAlloc();
-    if (!boLock || !gsync_init() || !pollInit(dev)) return nullptr;
+    if (!boLock || !gsync_init() || !sfr_init() || !pollInit(dev)) return nullptr;
     AGPUConn *c = (AGPUConn *)IOMallocZero(sizeof(AGPUConn));
     if (!c) return nullptr;
     c->dev = dev;
     c->task = task;
+    c->sfrOwner = sfr_owner_new();
     c->lock = IOLockAlloc();
     c->surfTimer = mk_timer_alloc(surfTimerFired, c);
     int e = c->lock && c->surfTimer ? anv_gpu_open(dev, &c->conn) : AGPU_ENOMEM;
@@ -805,6 +809,53 @@ IOReturn AGPUConn::exec(const agpu_exec *e)
     return rc;
 }
 
+// ---- surface write fences (proposed for 1.1; docs/proposal-surface-write-fence.md) ------------------------------------
+// All entries are checked before any is applied (a failed call changes nothing). Which surfaces a caller may name: with
+// IOSurface lookup in this build, those it can look up in its own task (BO_FROM_IOSURFACE's check, which also gives
+// the trace ID). Without it (the default build: IOSurfaceRoot::lookupSurface is not in any header we may use) the ID is
+// taken from a caller the open rules let in (root, WindowServer, the console user); what a wrong one can do is bounded
+// by the display side: it waits at most a frame budget, and a writer that made a frame give up is not waited for
+// again for a second (surffence.h kSfrPenaltyNs).
+IOReturn AGPUConn::surfaceWriteFence(const agpu_surface_write_fence *f, uint32_t n)
+{
+    GSync *refs[kSyncMax];
+    uint64_t traces[kSyncMax];
+    IOReturn rc = kIOReturnSuccess;
+    uint32_t got = 0;
+    for (uint32_t i = 0; i < n && !rc; i++) {
+        const agpu_surface_write_fence &e = f[i];
+        uint32_t type = e.sync.flags & AGPU_SYNC_TYPE_MASK;
+        traces[i] = 0;
+        if (!e.surface_id || e.plane || (e.sync.flags & ~AGPU_SYNC_TYPE_MASK) ||
+            (type != AGPU_SYNC_BINARY && type != AGPU_SYNC_TIMELINE) ||
+            (e.sync.handle && type == AGPU_SYNC_TIMELINE && !e.sync.timeline_value)) {
+            rc = kIOReturnBadArgument;
+            break;
+        }
+        if (agpu_os_has_iosurface()) {
+            uint64_t size = 0;
+            rc = agpu_os_surface_lookup(task, e.surface_id, 0, &traces[i], &size);
+            if (rc) break;
+        }
+        if (!e.sync.handle) continue;
+        IOLockLock(lock);
+        GSync *s = syncs.get(e.sync.handle);
+        if (s) gsync_ref(s);
+        IOLockUnlock(lock);
+        if (!s) { rc = kIOReturnNotFound; break; }
+        refs[got++] = s;
+    }
+    uint64_t now = mk_now_ns();
+    for (uint32_t i = 0, k = 0; !rc && i < n; i++) {
+        const agpu_surface_write_fence &e = f[i];
+        if (!e.sync.handle) { sfr_clear(sfrOwner, e.surface_id); continue; }
+        uint64_t point = (e.sync.flags & AGPU_SYNC_TYPE_MASK) == AGPU_SYNC_TIMELINE ? e.sync.timeline_value : 1;
+        rc = sfr_set(sfrOwner, e.surface_id, traces[i], refs[k++], point, now);
+    }
+    for (uint32_t k = 0; k < got; k++) gsync_unref(refs[k]);
+    return rc;
+}
+
 // ---- dispatch ----------------------------------------------------------------------------------------------------------
 // Structures may grow at their end in a minor version: a caller's shorter structure is taken with the rest zero, a
 // longer one is refused. (Every structure here is in its first version: exactly its size.)
@@ -946,6 +997,11 @@ IOReturn AGPUConn::run(uint32_t sel, AGPUArgs *a)
     case AGPU_BO_FROM_USER:
         if (!fits<agpu_bo_from_user>(sinLen) || !sout || !fits<agpu_bo_info>(soutLen)) return kIOReturnBadArgument;
         return boFromUser((const agpu_bo_from_user *)sin, (agpu_bo_info *)sout);
+    case AGPU_SURFACE_WRITE_FENCE: {
+        uint32_t esz = sizeof(agpu_surface_write_fence), n = sinLen / esz;
+        if (!sinLen || sinLen % esz || n > kSyncMax) return kIOReturnBadArgument;
+        return surfaceWriteFence((const agpu_surface_write_fence *)sin, n);
+    }
     default:
         return kIOReturnBadArgument;
     }
@@ -986,6 +1042,7 @@ void AGPUConn::teardown()
     for (uint32_t i = 0; i < bos.cap; i++) if (Bo *b = bos.take(i + 1)) boRelease(b);
     mk_timer_cancel_wait(surfTimer);
     surfCollect(true);
+    sfr_drop_owner(sfrOwner);       // the display no longer waits for this connection's writes
     for (uint32_t i = 0; i < syncs.cap; i++) if (GSync *s = syncs.take(i + 1)) gsync_unref(s);
     if (conn) { anv_gpu_close(conn); conn = nullptr; }
 }

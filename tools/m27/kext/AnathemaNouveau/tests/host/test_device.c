@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include "anv.h"
 #include "anv_disp.h"
+#include "fw_standin.h"
 #include "host.h"
 #include "tests.h"
 
@@ -187,8 +188,8 @@ static void mmio_bounds(void)
 void device_tests(const char *trace_path)
 {
 	static const char *const m1[] = { "top", "pci", "bios", "devinit", "privring", "gpio", "i2c", "fuse", "mc",
-					  "bus", "timer", "imem", "fb", "ltc", "mmu", "bar", "ce0", "ce1", "ce2", "disp",
-					  "dma", "fifo" };
+					  "bus", "timer", "imem", "fb", "ltc", "mmu", "bar", "acr", "pmu", "ce0", "ce1",
+					  "ce2", "disp", "dma", "fifo", "gr" };
 	struct fake_gpu *g;
 	struct anv_pci_desc d;
 	struct anv_device *dev = NULL;
@@ -211,6 +212,7 @@ void device_tests(const char *trace_path)
 	pri_error_counts(0x022448, "head count", vbios, vsize);
 	pri_error_counts(0x612004, "heads/SORs present", vbios, vsize);
 	pri_error_counts(0x11020c, "FBPA 0 memory size", vbios, vsize);
+	fw_standin_register("gm204");
 	g = fake_gpu_new(FAKE_BOOT0_GM204);
 	fill_desc(&d, g, "NvBios=anv-synthetic-vbios.rom");
 	nlines = 0;
@@ -237,8 +239,8 @@ void device_tests(const char *trace_path)
 			missing++;
 		}
 	}
-	snprintf(what, sizeof(what), "the %zu subdevs and engines of milestone 1 and the GPU user client (copy engines, "
-		 "fifo) were constructed, nothing else (%u)",
+	snprintf(what, sizeof(what), "the %zu subdevs and engines of milestone 1, the GPU user client (copy engines, "
+		 "fifo) and 3D (acr, pmu, gr: the stand-in firmware is served) were constructed, nothing else (%u)",
 		 sizeof(m1) / sizeof(m1[0]), info.units);
 	t_result(missing == 0 && info.units == sizeof(m1) / sizeof(m1[0]), what, NULL);
 	first = fake_log_find(g, 0, 0x000000);
@@ -319,4 +321,5 @@ void device_tests(const char *trace_path)
 	}
 	host_log_set_hook(NULL);
 	fake_gpu_free(g);
+	gr_tests();
 }

@@ -15,6 +15,7 @@
 #include "gpu.h"
 #include "driver_id.h"
 #include "../uapi/AnathemaGPU.h"
+#include "firmware.h"
 
 static_assert(sizeof(IOService) == 0x88, "IOService size differs from the 27.3 KDK");
 static_assert(sizeof(IOPCIDevice) == 0xb8, "IOPCIDevice size differs from the 27.3 KDK");
@@ -239,12 +240,21 @@ void mk_irq_detach(mk_pci *p)
     g->irqFn = nullptr;
 }
 
-// Firmware is served from the kext once milestone 3 embeds the signed images; until then there is none.
+// Firmware: NVIDIA's signed GM20x images (acr, gr) embedded at build time (firmware.c, tools/embed-firmware.sh), by
+// nvkm's path, each checked against its pinned SHA-256 before it is handed out. The bytes are part of the kext image
+// and stay valid for its lifetime, so put has nothing to free. A kext built without them (ANV_NO_FIRMWARE=1) answers
+// every request with NULL and nvkm leaves gr (3D/compute) and acr off.
 const void *mk_firmware_get(const char *name, uint64_t *size)
 {
-    mk_log("firmware %s requested: none in this build", name);
-    if (size) *size = 0;
-    return nullptr;
+    uint64_t n = 0;
+    const void *data = anv_fw_find(anv_fw_files, name, &n);
+    if (!data) {
+        uint64_t bytes;
+        mk_log("firmware %s requested: %s", name,
+               anv_fw_count(anv_fw_files, &bytes) ? "not in this kext" : "this kext has no firmware");
+    }
+    if (size) *size = n;
+    return data;
 }
 void mk_firmware_put(const void *) {}
 

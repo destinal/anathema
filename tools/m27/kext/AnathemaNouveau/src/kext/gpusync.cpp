@@ -1,8 +1,8 @@
 // gpusync.cpp: timeline sync objects and fences (gpusync.h).
 // Copied from NVClean (destinal/anathema branch agent/nvclean-accel, commit 33bf77d,
 // tools/m27/kext/NVClean/src/kext/gpusync.cpp, MIT), kept as close to identical as possible so that fixes flow both
-// ways. Changes: this comment, and the include path of mk.h
-// (src/os/mk.h here).
+// ways. Changes: this comment, the include path of mk.h (src/os/mk.h here), and one fix to send to NVClean: gsync_bind
+// on a sequence already completed signalled the point without waking its waiters.
 //
 // One lock for the module and one wait channel: a signal wakes every sleeping waiter and each re-checks its own points.
 // Signals are rare compared with GPU work (one per submission at most), so this costs little and has no lost-wakeup
@@ -213,6 +213,7 @@ bool gsync_bind(GSync *s, uint64_t point, GFenceCtx *c, uint64_t seq)
     }
     if (seq <= c->completed) {
         signalLocked(s, point);
+        wakeAll();              // (was missing: a waiter on s slept on until some other signal woke it)
         IOLockUnlock(gs);
         IOFree(b, sizeof(*b));
         return true;

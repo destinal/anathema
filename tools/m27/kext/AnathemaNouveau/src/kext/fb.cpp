@@ -45,6 +45,8 @@
 #include "barcheck.h"
 #include "driver_id.h"
 #include "fb.h"
+#include "pipestate.h"
+#include "surffence.h"
 #include "../../glue/anv_disp.h"
 
 // The instance sizes of the classes we subclass or call, from the 27.3 kernel debug kit (as NVClean). Headers that
@@ -61,7 +63,14 @@ static const uint32_t kModesetWaitMs = 10000;   // WindowServer's thread waits t
 // after kFlipGiveUpMs counts as done (the accelerator's transaction must complete: its watchdog is 300 ms, spec 15 2.3);
 // while a flip is in flight the worker also looks every kFlipPollUs, in case no vblank event comes.
 static const uint32_t kFlipWaitMs = 50, kFlipGiveUpMs = 500, kFlipPollUs = 8000;
-enum { kErrTimedOut = -60, kErrNoDev = -19, kErrInval = -22, kErrCanceled = -89 };
+// A frame's content (the GPU writes into its IOSurface, surffence.h): the worker waits at most kFrameBudgetMs from
+// show() for them, in slices, letting other display work run in between; then the frame is shown as it is and the
+// late writer is not waited for again for a second. Three refresh periods at 60 Hz, well inside the family's 300 ms
+// transaction watchdog (gpu-cleanroom spec 15 2.3).
+static const uint32_t kFrameBudgetMs = 50;
+static const uint64_t kContentSliceNs = 2000000;
+static_assert(kFlipGiveUpMs * 1000000ULL == kPsFrameGiveUpNs, "pipestate.h gives frames up after the same time");
+enum { kErrTimedOut = -60, kErrNoDev = -19, kErrInval = -22, kErrCanceled = -89, kErrBusy = -16 };
 
 class AnathemaNouveauFB;
 
@@ -75,7 +84,7 @@ struct DispJob {
     bool done, queued, isStatic, abandoned;
     int refs;
 };
-enum { kJobModeset = 1, kJobHotplug, kJobVblank, kJobPresent, kJobFlipCheck };
+enum { kJobModeset = 1, kJobHotplug, kJobVblank, kJobPresent, kJobFlipCheck, kJobReap };
 
 // What the card's framebuffers share: the device, the outputs, the worker. Owned by head 0.
 struct Disp {
@@ -91,7 +100,7 @@ struct Disp {
     mk_mutex *q;
     DispJob *qh, *qt;
     bool quit, workerRunning;
-    DispJob hotplugJob, vblJob, flipJob;
+    DispJob hotplugJob, vblJob, flipJob, reapJob;
     volatile uint32_t hotplugMask;      // outputs with a hot-plug event not yet handled
     mk_timer *vblTimer;                 // setInterruptState may come with a spin lock held: the job is queued from here
     mk_timer *flipTimer;                // looks at flips in flight again (when no vblank event says so)
@@ -129,8 +138,11 @@ class AnathemaNouveauFB : public IOFramebuffer {
     uint32_t widthMM, heightMM;
     uint8_t edid[kEdidMax];
     uint32_t edidLen;
-    anv_surface surf, prevSurf;         // shown, and the one before it (freed at the next change: a mapping may linger)
-    bool haveSurf, havePrev;
+    // The head's VRAM surfaces (console and pipe surfaces), the frames handed over and the flips, with the rule for when
+    // a surface may be freed (pipestate.h). Everything in it is under lock; the worker frees what reap() gives it.
+    PipeState ps;
+    IONotifier *modeNotifier;           // our own WillChange/DidChange handler (the family's hold on a surface ends)
+    volatile bool flipOut;              // a flip is in flight (read without the lock by the vblank paths)
     mk_dma *placeholder;                // what an offline head's aperture is
     char outName[24];
     // interrupt registrations: IOFramebuffer's own and the accelerator's 'vbl ', IOFramebuffer's 'dci '
@@ -148,24 +160,10 @@ class AnathemaNouveauFB : public IOFramebuffer {
     int32_t cursorX, cursorY;
     bool cursorVisible;
 
-    // Display-pipe frames (AnaScanoutOps, fb.h). The worker owns the pipe surfaces and the flips; the ops (on the
-    // accelerator's threads) touch only the fields marked (lock).
-    anv_surface pipeBuf[2];             // two scan-out surfaces at the head's mode, for frames
-    bool havePipeBuf[2];
-    int shownBuf;                       // the pipe surface on screen or being flipped to; -1: the console surface
-    volatile uint64_t flipSeq;          // nvkm's number of the flip in flight (0: none)
-    uint64_t flipFrame, flipAt;         // the frame that flip shows (0: the console surface again), when it was sent
-    OSObject *onScreen, *inFlight;      // the IOSurfaces of the frame shown and the one being flipped to, kept until
-                                        // the next flip lands (as the zero-copy scan-out will need it)
-    volatile uint64_t seqDone;          // every frame up to this number is shown or given up
-    AnaScanoutFrame pend;               // (lock) the frame waiting for the worker: one, as the family has one live
-    bool havePend, releasePending;      // (lock)   transaction per pipe (gpu-cleanroom spec 15 2.3)
-    bool pipeShowing;                   // (lock) a frame was taken since the last release
-    bool pipeNoBuffers;                 // (lock) no VRAM for pipe surfaces at this mode: frames go the copy way
-    uint64_t seqNext, showAt;           // (lock) the last number show gave, and when
+    // Display-pipe frames (AnaScanoutOps, fb.h): in ps. The worker makes the pipe surfaces and sends the flips; the
+    // ops (on the accelerator's threads) only hand frames over.
     AnaScanoutEventFn *evFn;            // (lock) the accelerator's frame-done event
     void *evArg;
-    bool pipeUsed;                      // an accelerator took the contract: announce mode changes it does not see
     DispJob presentJob;
     mk_timer *announceTimer;
 
@@ -174,9 +172,13 @@ class AnathemaNouveauFB : public IOFramebuffer {
     bool modeFor(IODisplayModeID id, anv_mode *m, uint32_t *pitch);
     int light(IODisplayModeID id, bool restore = true);
     void goOffline();
-    void dropSurface(const anv_surface &s);
-    anv_surface consoleKeep;            // a dropped surface the kernel console still draws on: never freed under it
-    bool haveConsoleKeep;
+    void finishOut(PsOut &o, bool onWorker);
+    void watchModeChanges();
+    void reapNow();
+    void frameEvent(uint64_t seq);
+    static void psFrameRelease(void *ctx, PsFrame *fr);
+    static bool psConsoleOn(void *ctx, const anv_surface *s);
+    static IOReturn modeEvent(OSObject *target, void *ref, IOFramebuffer *fb, IOIndex event, void *info);
     void takeProbe(const Probe &p, int connectorIndex);
     void fireConnect(bool remember);
     void vblank();
@@ -184,18 +186,19 @@ class AnathemaNouveauFB : public IOFramebuffer {
     void publishMode();
     // display pipe (worker)
     void presentRun();
-    void presentReset(bool freeBuffers);
+    void pipeShutdown();
     bool pipeBuffers(const anv_surface &con);
+    bool contentWait(const PsFrame &fr);
     void flipCheck();
-    void flipLanded();
+    void flipLanded(bool givenUp);
     bool flipSettle(uint32_t ms);
-    void frameDone(uint64_t seq);
-    void dropFrame(const AnaScanoutFrame &f, const char *why);
+    void dropWork(const char *why);
     // display pipe (the ops)
     IOReturn showFrame(AnaScanoutFrame *f);
     bool frameIsDone(uint64_t seq);
     void pipeRelease();
     IOReturn announceMode();
+    IOReturn deliverAnnounce();
     IOReturn headTiming(AnaScanoutTiming *t);
     static void announceLater(void *arg);
     static IOReturn opScanoutMemory(IOService *s, IOMemoryDescriptor **md);
@@ -342,7 +345,8 @@ bool AnathemaNouveauFB::setUp(Disp *disp, uint32_t index)
     connector = output = -1;
     preferred = -1;
     cur = kOfflineModeID;
-    shownBuf = -1;
+    PsOps po = { this, psFrameRelease, psConsoleOn };
+    ps.init(po);
     presentJob.kind = kJobPresent;
     presentJob.head = index;
     presentJob.isStatic = true;
@@ -375,7 +379,8 @@ bool AnathemaNouveauFB::modeFor(IODisplayModeID id, anv_mode *m, uint32_t *pitch
         ok = id >= 1 && (uint32_t)id <= nmodes;
         if (ok) {
             *m = modes[id - 1];
-            *pitch = id == cur && haveSurf ? surf.pitch : ((uint32_t)m->h_active * 4 + 255) & ~255u;
+            const anv_surface *c = ps.current();
+            *pitch = id == cur && c ? c->pitch : ((uint32_t)m->h_active * 4 + 255) & ~255u;
         }
     } else {
         ok = id == kOfflineModeID;
@@ -419,8 +424,11 @@ struct DispOps {
 // machine and the AGDC list the framebuffers that exist when they start, and never look again (DESIGN.md 1.1, 1.2).
 // rematch: register the PCI device again so they are matched now that it has the property (only when nvkm's display
 // is up; after a failed start the card stays as it is, with no accelerator).
+// AnathemaDisplayReady says which: true with rematch, false after a start that left the display down (AnathemaHeads is
+// still set, so an accelerator already waiting for it stops waiting, and AnathemaGA refuses the card on the false).
 static void publishHeads(IOPCIDevice *pci, uint32_t n, bool rematch)
 {
+    pci->setProperty("AnathemaDisplayReady", rematch);
     pci->setProperty("AnathemaHeads", (unsigned long long)n, 32);
     if (rematch) pci->registerService();
 }
@@ -531,7 +539,11 @@ void DispOps::run(Disp *d, DispJob *j)
         flipChecks(d);
         vblankSync(d);
         break;
+    case kJobReap:
+        break;
     }
+    // what a job (or a notification on another thread) let go of: freed here, where nvkm's display calls run
+    for (uint32_t h = 0; h < d->nfb; h++) d->fb[h]->reapNow();
 }
 
 // Every head's flip in flight, looked at again; the timer comes back while one is still in flight.
@@ -540,7 +552,7 @@ void DispOps::flipChecks(Disp *d)
     bool pending = false;
     for (uint32_t h = 0; h < d->nfb; h++) {
         d->fb[h]->flipCheck();
-        pending |= d->fb[h]->flipSeq != 0;
+        pending |= d->fb[h]->flipOut;
     }
     if (pending && d->flipTimer) mk_timer_arm(d->flipTimer, kFlipPollUs);
 }
@@ -572,7 +584,7 @@ void DispOps::vblankCb(void *arg, uint32_t head, uint64_t)
     if (!d || !d->callbacks || head >= d->nfb) return;
     d->fb[head]->vblank();
     // a flip may have landed at this vblank: the worker asks nvkm (not from here: no anv_disp_* in a callback)
-    if (d->fb[head]->flipSeq) post(d, &d->flipJob);
+    if (d->fb[head]->flipOut) post(d, &d->flipJob);
 }
 
 void DispOps::hotplugCb(void *arg, uint32_t output)
@@ -611,7 +623,12 @@ void DispOps::probe(Disp *d, int connector, Probe *p)
             const anv_output &x = d->out[o];
             if ((int)x.connector != connector || x.type != t) continue;
             int r = anv_disp_detect(d->dev, x.index);
-            d->out[o].connected = r;
+            // an error is "unknown" (anv_output.connected -1), not a hot-plug state: the output is not taken
+            d->out[o].connected = r < 0 ? -1 : r;
+            if (r < 0) {
+                static int logged;
+                if (logged++ < 8) mk_log("%s: hot-plug detect failed (%d): state unknown, not used", x.name, r);
+            }
             if (r != 1) continue;
             if (firstConnected < 0) firstConnected = (int)o;
             uint32_t len = 0;
@@ -678,7 +695,8 @@ void AnathemaNouveauFB::takeProbe(const Probe &p, int connectorIndex)
 // ---- lighting a head (start thread before the worker exists, the worker after) ----------------------------------------
 
 // Lights mode id (1-based in modes[]) on a fresh surface. On failure the previous mode is lit again if there was one
-// and restore says the mode list is still the one it came from (not after a display change).
+// and restore says the mode list is still the one it came from (not after a display change). The old surface is not
+// freed here: pipestate.h says when (the family may still hold it until the mode is announced).
 int AnathemaNouveauFB::light(IODisplayModeID id, bool restore)
 {
     anv_device *dev = d->dev;
@@ -688,7 +706,8 @@ int AnathemaNouveauFB::light(IODisplayModeID id, bool restore)
     int out = output;
     bool wasLit = lit && restore && cur >= 1 && (uint32_t)cur <= nmodes && cur != id;
     anv_mode wasMode = wasLit ? modes[cur - 1] : anv_mode{};
-    anv_surface old = surf;
+    int oldSlot = ps.currentSlot();
+    anv_surface old = ps.current() ? *ps.current() : anv_surface{};
     IOLockUnlock(lock);
     if (!ok || !dev) return kErrInval;
 
@@ -701,45 +720,54 @@ int AnathemaNouveauFB::light(IODisplayModeID id, bool restore)
         mk_log("head %u: no %ux%u surface (%d)", head, m.h_active, m.v_active, r);
         return r;
     }
+    IOLockLock(lock);
+    int slot = ps.consoleAdd(ns);
+    IOLockUnlock(lock);
+    if (slot < 0) {
+        // every slot holds a surface something may still use (the accelerator has not let go of old modes yet)
+        mk_log("head %u: %u surfaces still in use: %ux%u not set now", head, (unsigned)kPsMaxSurf, m.h_active, m.v_active);
+        anv_disp_surface_free(dev, &ns);
+        return kErrBusy;
+    }
     if (ns.cpu) memset(ns.cpu, 0, (size_t)ns.size);
     uint64_t t0 = mk_now_ns();
     r = anv_disp_modeset(dev, head, d->out[out].index, &m, &ns);
     mk_log("head %u on %s: %ux%u at %u.%03u Hz (%u kHz), surface VRAM 0x%llx pitch %u -> %d (%llu ms)", head,
            d->out[out].name, m.h_active, m.v_active, m.refresh_mhz / 1000, m.refresh_mhz % 1000, m.pclk_khz,
            (unsigned long long)ns.vram, ns.pitch, r, (mk_now_ns() - t0) / 1000000);
+    PsOut o = {};
     // whichever way it went, the head no longer shows a pipe surface, and those are the old mode's size
-    presentReset(true);
+    IOLockLock(lock);
+    ps.reset(o);
+    if (r) ps.consoleFailed(slot);
+    IOLockUnlock(lock);
     if (r) {
-        anv_disp_surface_free(dev, &ns);
         // the head is off now; what it showed before comes back if it can
-        bool back = wasLit && anv_disp_modeset(dev, head, d->out[out].index, &wasMode, &old) == 0;
+        bool back = wasLit && oldSlot >= 0 && anv_disp_modeset(dev, head, d->out[out].index, &wasMode, &old) == 0;
         IOLockLock(lock);
+        if (back) ps.scanoutIs(oldSlot, o);
+        else ps.headOff(o);
         lit = back;
         if (!back && !onBoot) cur = kOfflineModeID;
         IOLockUnlock(lock);
+        finishOut(o, true);
         publishMode();
         if (!back && wasLit) mk_log("head %u: the previous mode did not come back either", head);
         return r;
     }
-    anv_surface drop = {};
-    bool dropIt = false;
     IOLockLock(lock);
-    if (havePrev) { drop = prevSurf; dropIt = true; }
-    prevSurf = surf;
-    havePrev = haveSurf;
-    surf = ns;
-    haveSurf = true;
+    ps.consoleLit(slot, o);
     lit = true;
     onBoot = false;
     cur = id;
     IOLockUnlock(lock);
-    if (dropIt) dropSurface(drop);
+    finishOut(o, true);
     publishMode();
     return 0;
 }
 
-// Frees a surface nobody shows any more, unless the kernel console still draws on it (head 0 after the hand-over,
-// with no WindowServer to move the console): that one is kept, and freed once the console has moved on.
+// The kernel console draws on s (head 0 after the hand-over, with no WindowServer to move the console): then s is kept,
+// and freed at a later reap once the console has moved on.
 static bool consoleOn(const anv_surface &s)
 {
     PE_Video v = {};
@@ -747,40 +775,67 @@ static bool consoleOn(const anv_surface &s)
     return (uint64_t)v.v_baseAddr >= (uint64_t)s.cpu && (uint64_t)v.v_baseAddr < (uint64_t)s.cpu + s.size;
 }
 
-void AnathemaNouveauFB::dropSurface(const anv_surface &s)
+bool AnathemaNouveauFB::psConsoleOn(void *, const anv_surface *s) { return consoleOn(*s); }
+
+void AnathemaNouveauFB::psFrameRelease(void *, PsFrame *fr)
+{
+    if (fr->f.surface) fr->f.surface->release();
+    if (SfrSnapshot *sn = (SfrSnapshot *)fr->fence) {
+        sfr_release(sn);
+        IOFree(sn, sizeof(*sn));
+    }
+    fr->f.surface = nullptr;
+    fr->fence = nullptr;
+}
+
+void AnathemaNouveauFB::frameEvent(uint64_t seq)
+{
+    IOLockLock(lock);
+    AnaScanoutEventFn *fn = evFn;
+    void *arg = evArg;
+    IOLockUnlock(lock);
+    if (fn) fn(arg, kAnaScanoutEventFrameDone, seq);
+}
+
+// What a PipeState call said to do, without the lock: frames released, the frame-done event, the announce timer, and
+// surfaces freed (on the worker or the start thread, where nvkm's display calls run; elsewhere the worker is asked).
+void AnathemaNouveauFB::finishOut(PsOut &o, bool onWorker)
+{
+    ps.finish(o);
+    if (o.lost) mk_log("head %u: %u frames' references lost (pipestate)", head, o.lost);
+    if (o.done) frameEvent(o.done);
+    if (o.announce && announceTimer) mk_timer_arm(announceTimer, kPsAnnounceDelayUs);
+    if (o.reap) {
+        if (onWorker) reapNow();
+        else if (d && d->workerRunning) DispOps::post(d, &d->reapJob);
+    }
+    o = PsOut();
+}
+
+void AnathemaNouveauFB::reapNow()
 {
     if (!d->dev) return;
-    if (haveConsoleKeep && !consoleOn(consoleKeep)) {
-        anv_disp_surface_free(d->dev, &consoleKeep);
-        haveConsoleKeep = false;
-    }
-    if (consoleOn(s)) {
-        if (!haveConsoleKeep) { consoleKeep = s; haveConsoleKeep = true; }
-        mk_log("head %u: the console still draws on the %ux%u surface: kept", head, s.width, s.height);
-        return;
-    }
-    anv_surface f = s;
-    anv_disp_surface_free(d->dev, &f);
+    anv_surface f[kPsMaxSurf];
+    IOLockLock(lock);
+    uint32_t n = ps.reap(f, kPsMaxSurf);
+    IOLockUnlock(lock);
+    for (uint32_t i = 0; i < n; i++) anv_disp_surface_free(d->dev, &f[i]);
 }
 
 void AnathemaNouveauFB::goOffline()
 {
     if (d->dev) anv_disp_off(d->dev, head);
-    presentReset(true);
-    anv_surface drop = {};
-    bool dropIt = false;
+    PsOut o = {};
     IOLockLock(lock);
-    if (havePrev) { drop = prevSurf; dropIt = true; }
-    prevSurf = surf;
-    havePrev = haveSurf;
-    haveSurf = false;
+    ps.reset(o);
+    ps.headOff(o);
     lit = false;
     nmodes = 0;
     edidLen = 0;
     preferred = -1;
     cur = kOfflineModeID;
     IOLockUnlock(lock);
-    if (dropIt) dropSurface(drop);
+    finishOut(o, true);
     publishMode();
 }
 
@@ -819,12 +874,9 @@ void DispOps::hotplug(Disp *d)
         } else {
             continue;
         }
+        // This mode change did not go through IOFramebuffer's setDisplayMode, so the accelerator saw no
+        // WillChange/DidChange: light/goOffline armed the announce if the family still holds the old surface.
         fb->fireConnect(true);
-        // This mode change did not go through IOFramebuffer's setDisplayMode, so the accelerator's pipe saw no
-        // WillChange/DidChange and still holds the old console surface as its framebuffer resource (that surface stays
-        // allocated until the next change, as prevSurf). Announce the new mode from a thread call, not from this
-        // worker: the announcement runs on the framebuffer's work loop, which may be waiting for this worker.
-        if (fb->pipeUsed && fb->announceTimer) mk_timer_arm(fb->announceTimer, 100000);
     }
     IOFree(p, sizeof(Probe));
     vblankSync(d);
@@ -837,7 +889,7 @@ bool AnathemaNouveauFB::vblWanted()
     for (auto &r : vbl) want |= r.used && r.on;
     IOSimpleLockUnlock(irqLock);
     // a flip in flight needs the vblank event too: it is when the worker asks whether the flip landed
-    return (want || flipSeq) && lit;
+    return (want || flipOut) && lit;
 }
 
 void DispOps::vblankSync(Disp *d)
@@ -956,11 +1008,13 @@ IOReturn AnathemaNouveauFB::setInterruptState(void *interruptRef, UInt32 state)
 // ---- display pipe (AnaScanoutOps, fb.h; DESIGN.md 2.2-2.4) ------------------------------------------------------------
 //
 // The accelerator's pipe hands over plane 0 of each transaction (show). The frame is queued for the card's worker, which
-// waits for the previous flip of the head (bounded), copies the IOSurface into the pipe surface that is not on screen
-// and flips the base channel to it. The transaction completes when the flip has latched (done, and the frame-done event
-// so the accelerator does not wait for its poll). release puts the console surface back; a mode set or the display
-// going away drops everything (presentReset). The console surface stays the pipe's framebuffer resource throughout
-// (scanoutMemory), and a frame this head cannot take (format, no VRAM, not lit) goes the accelerator's copy way into it.
+// waits (bounded, in slices) for the GPU writes into its IOSurface that the surface fence registry knows of
+// (surffence.h, DESIGN.md 2.4), then for the previous flip of the head (bounded), copies the IOSurface into the pipe
+// surface that is not on screen and flips the base channel to it. The transaction completes when the flip has latched
+// (done, and the frame-done event so the accelerator does not wait for its poll). release puts the console surface
+// back; a mode set or the display going away resets the frames (pipestate.h). The console surface stays the pipe's
+// framebuffer resource throughout (scanoutMemory), and a frame this head cannot take (format, no VRAM, not lit) goes
+// the accelerator's copy way into it. Which surface may be freed when is pipestate's rule; the worker frees.
 
 // 'BGRA'/'BGRX' (and 0, CoreDisplay's unnamed 32-bit) as they are, 'l10r'/'w30r' (ARGB2101010) cut to 8 bits
 static bool frameFormatOk(const AnaScanoutFrame &f)
@@ -972,33 +1026,39 @@ static bool frameFormatOk(const AnaScanoutFrame &f)
 IOReturn AnathemaNouveauFB::showFrame(AnaScanoutFrame *f)
 {
     bool fmtOk = frameFormatOk(*f);
+    uint64_t now = mk_now_ns();
+    // the GPU writes still to come into this surface, from the registry (its own lock, never ours or the family's)
+    SfrSnapshot *fence = nullptr;
+    SfrSnapshot sn;
+    if (fmtOk && sfr_snapshot(f->sid, 0, now, &sn)) {
+        fence = (SfrSnapshot *)IOMalloc(sizeof(SfrSnapshot));
+        if (fence) *fence = sn;
+        else sfr_release(&sn);          // shown without waiting rather than not at all
+    }
     IOLockLock(lock);
-    bool can = fmtOk && lit && haveSurf && !pipeNoBuffers && d->dev && d->workerRunning;
+    bool can = fmtOk && lit && ps.current() && !ps.noBuffers() && d->dev && d->workerRunning;
     if (!can) {
         // the accelerator copies this one into the console surface: that must be what the head shows
-        bool back = pipeShowing;
-        if (back) releasePending = true;
+        bool back = ps.declined();
+        bool noBufs = ps.noBuffers();
         IOLockUnlock(lock);
+        if (fence) { sfr_release(fence); IOFree(fence, sizeof(*fence)); }
         if (back) DispOps::post(d, &presentJob);
         static int logged;
         if (logged++ < 4)
             mk_log("head %u: frame %ux%u '%c%c%c%c' not taken (%s): the accelerator copies it", head, f->w, f->h,
                    (char)(f->format >> 24), (char)(f->format >> 16), (char)(f->format >> 8), (char)f->format,
-                   !fmtOk ? "format" : !lit ? "head not lit" : pipeNoBuffers ? "no VRAM for pipe surfaces" : "no worker");
+                   !fmtOk ? "format" : !lit ? "head not lit" : noBufs ? "no VRAM for pipe surfaces" : "no worker");
         return kIOReturnUnsupported;
     }
-    // one frame waits at most: the family has one live transaction per pipe, so a second one here means the first was
-    // given up (done after kFlipGiveUpMs) and is replaced
-    OSObject *old = havePend ? pend.surface : nullptr;
     f->surface->retain();
-    pend = *f;
-    f->seq = pend.seq = ++seqNext;
-    showAt = mk_now_ns();
-    havePend = true;
-    releasePending = false;
-    pipeShowing = true;
+    PsFrame fr = {};
+    fr.f = *f;
+    fr.fence = fence;
+    PsOut o = {};
+    f->seq = ps.show(fr, now, o);
     IOLockUnlock(lock);
-    if (old) old->release();
+    finishOut(o, false);
     DispOps::post(d, &presentJob);
     return kIOReturnSuccess;
 }
@@ -1007,51 +1067,109 @@ IOReturn AnathemaNouveauFB::showFrame(AnaScanoutFrame *f)
 // set, a display engine that does not latch).
 bool AnathemaNouveauFB::frameIsDone(uint64_t seq)
 {
-    if (seq <= seqDone) return true;
+    bool late = false;
     IOLockLock(lock);
-    // (an older frame than the last one show took was replaced: only the newest can be the live transaction's)
-    bool late = seq < seqNext || (seq == seqNext && mk_now_ns() - showAt > (uint64_t)kFlipGiveUpMs * 1000000);
+    bool done = ps.frameDone(seq, mk_now_ns(), &late);
     IOLockUnlock(lock);
     if (late) {
         static int logged;
         if (logged++ < 4) mk_log("head %u: frame %llu not shown after %u ms: given up", head, seq, kFlipGiveUpMs);
     }
-    return late;
+    return done;
 }
 
 void AnathemaNouveauFB::pipeRelease()
 {
+    PsOut o = {};
     IOLockLock(lock);
-    OSObject *drop = havePend ? pend.surface : nullptr;
-    havePend = false;
-    releasePending = true;
+    ps.release(o);
     IOLockUnlock(lock);
-    if (drop) drop->release();
+    finishOut(o, false);
     if (d->workerRunning) DispOps::post(d, &presentJob);
 }
 
+// IOFramebuffer's mode-change notifications, every one of them (its own mode sets, ours, the open path's): the family's
+// hold on a surface ends with the DidChange that closes the WillChange after it was handed out (pipestate.h).
+IOReturn AnathemaNouveauFB::modeEvent(OSObject *target, void *, IOFramebuffer *, IOIndex event, void *)
+{
+    AnathemaNouveauFB *fb = OSDynamicCast(AnathemaNouveauFB, target);
+    if (!fb || !fb->lock) return kIOReturnSuccess;
+    if (event == kIOFBNotifyDisplayModeWillChange) {
+        IOLockLock(fb->lock);
+        fb->ps.willChange();
+        IOLockUnlock(fb->lock);
+    } else if (event == kIOFBNotifyDisplayModeDidChange) {
+        PsOut o = {};
+        IOLockLock(fb->lock);
+        fb->ps.didChange(o);
+        IOLockUnlock(fb->lock);
+        fb->finishOut(o, false);
+    }
+    return kIOReturnSuccess;
+}
+
 // WillChange + DidChange of the current mode on the framebuffer's work loop (as IOFramebuffer's own mode set sends
-// them), so the accelerator's pipe takes the current console surface as its framebuffer resource (spec 07 section 1).
-IOReturn AnathemaNouveauFB::announceMode()
+// them), so the accelerator's pipe gives up its framebuffer resource and takes the current console surface (spec 07
+// section 1, spec 09 section 3). Only through the announce state (pipestate.h), so two never overlap.
+IOReturn AnathemaNouveauFB::deliverAnnounce()
 {
     IOWorkLoop *wl = getWorkLoop();
     if (!wl) return kIOReturnNotReady;      // not opened yet
     return wl->runAction(
         [](OSObject *o, void *, void *, void *, void *) -> IOReturn {
             AnathemaNouveauFB *fb = (AnathemaNouveauFB *)o;
+            // without our own handler, these two are the only ones the state hears of
+            if (!fb->modeNotifier) { IOLockLock(fb->lock); fb->ps.willChange(); IOLockUnlock(fb->lock); }
             IOReturn a = fb->deliverFramebufferNotification(kIOFBNotifyDisplayModeWillChange);
             IOReturn b = fb->deliverFramebufferNotification(kIOFBNotifyDisplayModeDidChange);
+            if (!fb->modeNotifier) {
+                PsOut out = {};
+                IOLockLock(fb->lock);
+                fb->ps.didChange(out);
+                IOLockUnlock(fb->lock);
+                fb->finishOut(out, false);
+            }
             mk_log("head %u: mode announced to the accelerator (will change 0x%x, did change 0x%x)", fb->head, a, b);
             return kIOReturnSuccess;
         },
         this);
 }
 
+// The accelerator asks (AnaScanoutOps.announceMode: a pipe made after the last mode set): delivered now unless one is
+// being delivered already, which then runs once more.
+IOReturn AnathemaNouveauFB::announceMode()
+{
+    PsOut o = {};
+    IOLockLock(lock);
+    ps.requestAnnounce(true, o);
+    bool go = ps.announceBegin();
+    IOLockUnlock(lock);
+    if (!go) return kIOReturnSuccess;
+    IOReturn r = deliverAnnounce();
+    IOLockLock(lock);
+    uint64_t again = ps.announceEnd(r == kIOReturnSuccess);
+    IOLockUnlock(lock);
+    if (again && announceTimer) mk_timer_arm(announceTimer, again);
+    return r;
+}
+
+// The announce a mode change outside IOFramebuffer needs (hot-plug), kPsAnnounceDelayUs after it. A thread call, not the
+// worker: the announcement runs on the framebuffer's work loop, which may be waiting for the worker.
 void AnathemaNouveauFB::announceLater(void *arg)
 {
     AnathemaNouveauFB *fb = (AnathemaNouveauFB *)arg;
-    IOReturn r = fb->announceMode();
-    if (r) mk_log("head %u: mode announce after a display change -> 0x%x", fb->head, r);
+    IOLockLock(fb->lock);
+    bool go = fb->ps.announceBegin();
+    IOLockUnlock(fb->lock);
+    if (!go) return;
+    IOReturn r = fb->deliverAnnounce();
+    IOLockLock(fb->lock);
+    uint64_t again = fb->ps.announceEnd(r == kIOReturnSuccess);
+    IOLockUnlock(fb->lock);
+    if (again) mk_timer_arm(fb->announceTimer, again);
+    static int logged;
+    if (r && logged++ < 8) mk_log("head %u: mode announce after a display change -> 0x%x, again in %llu ms", fb->head, r,
+                                  again / 1000);
 }
 
 // The live timing (AGDC 0x921, spec 14): what getTimingInfoForDisplayMode says for the current mode, offline heads
@@ -1082,49 +1200,49 @@ IOReturn AnathemaNouveauFB::headTiming(AnaScanoutTiming *t)
 
 // -- the worker's side --
 
-void AnathemaNouveauFB::frameDone(uint64_t seq)
+void AnathemaNouveauFB::dropWork(const char *why)
 {
-    if (seq > seqDone) seqDone = seq;
+    PsOut o = {};
     IOLockLock(lock);
-    AnaScanoutEventFn *fn = evFn;
-    void *arg = evArg;
+    PsFrame *w = ps.work();
+    uint64_t seq = w ? w->f.seq : 0;
+    uint32_t sid = w ? w->f.sid : 0;
+    ps.workDrop(o);
     IOLockUnlock(lock);
-    if (fn) fn(arg, kAnaScanoutEventFrameDone, seq);
-}
-
-void AnathemaNouveauFB::dropFrame(const AnaScanoutFrame &f, const char *why)
-{
     static int logged;
-    if (why && logged++ < 8) mk_log("head %u: frame %llu (surface %u) dropped: %s", head, f.seq, f.sid, why);
-    if (f.surface) f.surface->release();
-    frameDone(f.seq);
+    if (why && logged++ < 8) mk_log("head %u: frame %llu (surface %u) dropped: %s", head, seq, sid, why);
+    finishOut(o, true);
 }
 
-void AnathemaNouveauFB::flipLanded()
+void AnathemaNouveauFB::flipLanded(bool givenUp)
 {
-    OSObject *old = onScreen;
-    onScreen = inFlight;
-    inFlight = nullptr;
-    uint64_t frame = flipFrame;
-    flipFrame = 0;
-    flipSeq = 0;
-    if (old) old->release();
-    if (frame) frameDone(frame);
+    PsOut o = {};
+    IOLockLock(lock);
+    ps.flipLanded(givenUp, o);
+    flipOut = false;
+    IOLockUnlock(lock);
+    finishOut(o, true);
 }
 
 void AnathemaNouveauFB::flipCheck()
 {
-    uint64_t fs = flipSeq;
-    if (!fs || !d->dev) return;
-    int r = anv_disp_flip_done(d->dev, head, fs);
+    IOLockLock(lock);
+    bool busy = ps.flipBusy();
+    uint64_t fs = ps.flipNv(), at = ps.flipAt();
+    IOLockUnlock(lock);
+    if (!busy || !d->dev) return;
+    bool givenUp = false;
+    int r = fs ? anv_disp_flip_done(d->dev, head, fs) : 1;
     if (r == 0) {
-        if (mk_now_ns() - flipAt < (uint64_t)kFlipGiveUpMs * 1000000) return;
+        if (mk_now_ns() - at < (uint64_t)kFlipGiveUpMs * 1000000) return;
         static int logged;
         if (logged++ < 4) mk_log("head %u: flip %llu not latched in %u ms: taken as done", head, fs, kFlipGiveUpMs);
+        givenUp = true;
     } else if (r < 0) {
         mk_log("head %u: flip %llu: nvkm says %d, taken as done", head, fs, r);
+        givenUp = true;
     }
-    flipLanded();
+    flipLanded(givenUp);
 }
 
 bool AnathemaNouveauFB::flipSettle(uint32_t ms)
@@ -1132,30 +1250,47 @@ bool AnathemaNouveauFB::flipSettle(uint32_t ms)
     uint64_t t0 = mk_now_ns();
     for (;;) {
         flipCheck();
-        if (!flipSeq) return true;
+        if (!flipOut) return true;
+        // a flip sent before a mode set: the mode set settled it (pipestate.h, Scanout), so the next flip need not wait
+        // for it; giving it up here lets its surface go
+        IOLockLock(lock);
+        bool stale = ps.flipStale();
+        IOLockUnlock(lock);
+        if (stale) { flipLanded(true); return true; }
         if (mk_now_ns() - t0 >= (uint64_t)ms * 1000000) return false;
         mk_sleep_ms(1);
     }
 }
 
-// Two pipe surfaces the size and format of the console surface. Ones of another size are never on screen: presentReset
-// runs at every mode set.
+// Two pipe surfaces the size and format of the console surface. A mode set retires them (pipestate), so ones of another
+// size are never kept as the pair.
 bool AnathemaNouveauFB::pipeBuffers(const anv_surface &con)
 {
     for (int i = 0; i < 2; i++) {
-        anv_surface &b = pipeBuf[i];
-        if (havePipeBuf[i] && (b.width != con.width || b.height != con.height || b.format != con.format)) {
-            anv_disp_surface_free(d->dev, &b);
-            havePipeBuf[i] = false;
+        IOLockLock(lock);
+        int k = ps.pipeSlot(i);
+        anv_surface b = k >= 0 ? ps.slot(k).s : anv_surface{};
+        if (k >= 0 && (b.width != con.width || b.height != con.height || b.format != con.format)) {
+            ps.pipeRetire(i);
+            k = -1;
         }
-        if (havePipeBuf[i]) continue;
-        int r = anv_disp_surface_alloc(d->dev, con.width, con.height, con.format, &b);
-        if (r || !b.cpu) {
+        IOLockUnlock(lock);
+        if (k >= 0) continue;
+        anv_surface nb = {};
+        int r = anv_disp_surface_alloc(d->dev, con.width, con.height, con.format, &nb);
+        if (r || !nb.cpu) {
             mk_log("head %u: no %ux%u pipe surface (%d)", head, con.width, con.height, r);
-            if (!r) anv_disp_surface_free(d->dev, &b);
+            if (!r) anv_disp_surface_free(d->dev, &nb);
             return false;
         }
-        havePipeBuf[i] = true;
+        IOLockLock(lock);
+        bool ok = ps.pipeAdd(i, nb);
+        IOLockUnlock(lock);
+        if (!ok) {
+            mk_log("head %u: %u surfaces still in use: no pipe surface now", head, (unsigned)kPsMaxSurf);
+            anv_disp_surface_free(d->dev, &nb);
+            return false;
+        }
     }
     return true;
 }
@@ -1200,109 +1335,135 @@ static bool copyFrame(const AnaScanoutFrame &f, const anv_surface &dst)
     return true;
 }
 
+// Waits for the frame's content (the GPU writes the registry listed at show), at most kFrameBudgetMs after show, in
+// slices: when other display work or a newer frame comes meanwhile, the worker lets it run and comes back to this frame
+// (false). true: go on with it (its content is finished, or the budget is over and it is shown as it is).
+bool AnathemaNouveauFB::contentWait(const PsFrame &fr)
+{
+    SfrSnapshot *sn = (SfrSnapshot *)fr.fence;
+    uint64_t deadline = fr.at + (uint64_t)kFrameBudgetMs * 1000000;
+    for (;;) {
+        uint64_t now = mk_now_ns();
+        if (now >= deadline) {
+            uint32_t late = sfr_penalize(sn, now);
+            static uint32_t logged;
+            if (logged++ < 8 || logged % 600 == 0)
+                mk_log("head %u: frame %llu (surface %u): %u GPU write(s) not finished after %u ms: shown as it is (%u such)",
+                       head, fr.f.seq, fr.f.sid, late, kFrameBudgetMs, logged);
+            return true;
+        }
+        uint64_t slice = deadline - now < kContentSliceNs ? deadline - now : kContentSliceNs;
+        if (sfr_wait(sn, slice) == kIOReturnSuccess) return true;
+        IOLockLock(lock);
+        bool newer = ps.pendingFrame();
+        IOLockUnlock(lock);
+        mk_mutex_lock(d->q);
+        bool other = d->qh != nullptr;
+        mk_mutex_unlock(d->q);
+        if (newer || other) {
+            DispOps::post(d, &presentJob);
+            return false;
+        }
+    }
+}
+
 void AnathemaNouveauFB::presentRun()
 {
     anv_device *dev = d->dev;
+    PsOut o = {};
     IOLockLock(lock);
-    bool rel = releasePending;
-    releasePending = false;
-    bool have = havePend;
-    AnaScanoutFrame f = pend;
-    havePend = false;
-    if (rel && !have) pipeShowing = false;
-    bool canShow = lit && haveSurf && dev;
-    anv_surface con = surf;
+    PipeState::Next next = ps.next(o);
+    bool canShow = lit && ps.current() && dev;
+    anv_surface con = canShow ? *ps.current() : anv_surface{};
+    // the frame stays the PipeState's; only the worker changes it, so this copy stays good while the worker uses it
+    PsFrame fr = ps.work() ? *ps.work() : PsFrame();
     IOLockUnlock(lock);
+    finishOut(o, true);
+    if (next == PipeState::kIdle) return;
 
-    if (!have) {
-        if (!rel || !dev) return;
+    if (next == PipeState::kBack) {
+        if (!dev) return;
         // back to the console surface (the pipe closed, or the accelerator copies into it now)
         if (!flipSettle(kFlipWaitMs)) {
             // asked again: flipCheck gives the flip up after kFlipGiveUpMs, so this ends
             IOLockLock(lock);
-            bool again = !havePend;
-            if (again) releasePending = true;
+            bool again = !ps.pendingFrame();
+            if (again) ps.backAgain();
             IOLockUnlock(lock);
             if (again) DispOps::post(d, &presentJob);
             return;
         }
-        if (shownBuf < 0 || !canShow) return;
+        IOLockLock(lock);
+        bool onPipe = ps.shown() >= 0;
+        IOLockUnlock(lock);
+        if (!onPipe || !canShow) return;
         uint64_t seq = 0;
         int r = anv_disp_flip(dev, head, &con, &seq);
         if (r) {
             mk_log("head %u: no flip back to the console surface (%d)", head, r);
             return;
         }
-        inFlight = nullptr;
-        flipFrame = 0;
-        flipAt = mk_now_ns();
-        shownBuf = -1;
-        flipSeq = seq;
-        if (!seq) flipLanded();
+        IOLockLock(lock);
+        ps.flipSent(-1, seq, mk_now_ns(), false, o);
+        flipOut = true;
+        IOLockUnlock(lock);
+        if (!seq) flipLanded(false);
         else if (d->flipTimer) mk_timer_arm(d->flipTimer, kFlipPollUs);
         return;
     }
 
-    if (!canShow) { dropFrame(f, "head not lit"); return; }
-    // the previous flip first: the surface it shows must not be written, and nvkm takes one flip per head at a time
-    if (!flipSettle(kFlipWaitMs)) { dropFrame(f, "the previous flip did not land"); return; }
+    if (!canShow) { dropWork("head not lit"); return; }
+    // the content first: a frame whose rendering has not finished would be shown half drawn (DESIGN.md 2.4)
+    if (fr.fence && !contentWait(fr)) return;
+    // the previous flip: the surface it shows must not be written, and nvkm takes one flip per head at a time
+    if (!flipSettle(kFlipWaitMs)) { dropWork("the previous flip did not land"); return; }
     if (!pipeBuffers(con)) {
         IOLockLock(lock);
-        pipeNoBuffers = true;       // until the next mode set; the accelerator copies into the console surface
+        ps.setNoBuffers();          // until the next mode set; the accelerator copies into the console surface
         IOLockUnlock(lock);
-        dropFrame(f, "no pipe surfaces");
+        dropWork("no pipe surfaces");
         return;
     }
-    // [DESIGN.md 2.4] When the GPU core keeps the surface fence registry (IOSurface ID -> sync object and value of the
-    // last GPU write), wait here, bounded, for that point before reading the pixels. Nothing records it yet, so a frame
-    // whose rendering has not finished can be shown half drawn.
-    int t = shownBuf == 0 ? 1 : 0;
+    IOLockLock(lock);
+    int t = ps.flipTarget();
+    anv_surface dst = t >= 0 ? ps.slot(t).s : anv_surface{};
+    IOLockUnlock(lock);
+    if (t < 0) { dropWork("no pipe surfaces"); return; }
     uint64_t t0 = mk_now_ns();
-    if (!copyFrame(f, pipeBuf[t])) { dropFrame(f, "IOSurface not mappable"); return; }
+    if (!copyFrame(fr.f, dst)) { dropWork("IOSurface not mappable"); return; }
     uint64_t t1 = mk_now_ns();
     uint64_t seq = 0;
-    int r = anv_disp_flip(dev, head, &pipeBuf[t], &seq);
+    int r = anv_disp_flip(dev, head, &dst, &seq);
     if (r) {
         mk_log("head %u: flip to pipe surface %d -> %d", head, t, r);
-        dropFrame(f, nullptr);
+        dropWork(nullptr);
         return;
     }
-    inFlight = f.surface;           // the reference show took
-    flipFrame = f.seq;
-    flipAt = mk_now_ns();
-    shownBuf = t;
-    flipSeq = seq;
+    IOLockLock(lock);
+    ps.flipSent(t, seq, mk_now_ns(), true, o);  // the frame (and its IOSurface reference) goes with the flip
+    flipOut = true;
+    IOLockUnlock(lock);
     static uint32_t logged;
     if (logged++ < 4 || logged % 3600 == 0)
-        mk_log("head %u: frame %llu (surface %u, %ux%u) copied in %llu us, flip %llu", head, f.seq, f.sid, f.w, f.h,
-               (t1 - t0) / 1000, seq);
-    if (!seq) flipLanded();
+        mk_log("head %u: frame %llu (surface %u, %ux%u) copied in %llu us, flip %llu", head, fr.f.seq, fr.f.sid, fr.f.w,
+               fr.f.h, (t1 - t0) / 1000, seq);
+    if (!seq) flipLanded(false);
     else if (d->flipTimer) mk_timer_arm(d->flipTimer, kFlipPollUs);
 }
 
-// A mode set, or the head going off: the head no longer shows a pipe surface, nothing is in flight, the pipe surfaces
-// are of the old size, and every frame handed over counts as done. Worker (or the start thread, before there is one).
-void AnathemaNouveauFB::presentReset(bool freeBuffers)
+// Driver stop (the worker has ended): frames given back, and the surfaces nothing on screen, the console or the family
+// may still use are freed while nvkm is up; nvkm's own shutdown takes the rest.
+void AnathemaNouveauFB::pipeShutdown()
 {
-    OSObject *a = onScreen, *b = inFlight;
-    onScreen = inFlight = nullptr;
-    flipSeq = 0;
-    flipFrame = 0;
-    shownBuf = -1;
+    anv_surface f[kPsMaxSurf];
+    PsOut o = {};
     IOLockLock(lock);
-    OSObject *c = havePend ? pend.surface : nullptr;
-    havePend = releasePending = pipeShowing = pipeNoBuffers = false;
-    uint64_t all = seqNext;
+    uint32_t n = ps.shutdown(f, kPsMaxSurf, true, o);
+    flipOut = false;
     IOLockUnlock(lock);
-    if (a) a->release();
-    if (b) b->release();
-    if (c) c->release();
-    for (int i = 0; freeBuffers && d->dev && i < 2; i++)
-        if (havePipeBuf[i]) {
-            anv_disp_surface_free(d->dev, &pipeBuf[i]);
-            havePipeBuf[i] = false;
-        }
-    if (all > seqDone) frameDone(all);
+    ps.finish(o);
+    if (o.done) frameEvent(o.done);
+    for (uint32_t i = 0; d->dev && i < n; i++) anv_disp_surface_free(d->dev, &f[i]);
 }
 
 // -- the table --
@@ -1317,7 +1478,6 @@ IOReturn AnathemaNouveauFB::opScanoutMemory(IOService *s, IOMemoryDescriptor **m
     // what the aperture is, as one physical range
     IODeviceMemory *m = fb->getApertureRange(kIOFBSystemAperture);
     if (!m) return kIOReturnNotReady;
-    fb->pipeUsed = true;
     *md = m;
     return kIOReturnSuccess;
 }
@@ -1382,13 +1542,22 @@ IOReturn AnathemaNouveauFB::callPlatformFunction(const OSSymbol *name, bool wait
         if (!p1 || !d) return kIOReturnBadArgument;
         *(const AnaScanoutOps **)p1 = d->callbacks ? &scanoutOpsVbl : &scanoutOps;
         if (p2) *(uint32_t *)p2 = kAnaScanoutVersion;
-        pipeUsed = true;
         return kIOReturnSuccess;
     }
     return IOFramebuffer::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
 
 // ---- start ------------------------------------------------------------------------------------------------------------
+
+// Our own handler for the mode-change notifications (modeEvent), IOFramebuffer's public legacy registration. Without it
+// the head still works: then only its own announces end the family's holds, and every mode change that leaves the
+// family on an old surface is announced (pipestate.h).
+void AnathemaNouveauFB::watchModeChanges()
+{
+    if (modeNotifier) return;
+    modeNotifier = addFramebufferNotification(modeEvent, this, nullptr);
+    if (!modeNotifier) mk_log("head %u: no mode-change notifications: every mode change is announced", head);
+}
 
 bool AnathemaNouveauFB::start(IOService *provider)
 {
@@ -1398,6 +1567,7 @@ bool AnathemaNouveauFB::start(IOService *provider)
         // heads 1..n: made by head 0 (DispOps::up) with setUp done
         if (!d || !lock) return false;
         if (!IOFramebuffer::start(provider)) { mk_log("head %u: IOFramebuffer::start failed", head); return false; }
+        watchModeChanges();
         publishMode();
         return true;
     }
@@ -1413,6 +1583,8 @@ bool AnathemaNouveauFB::start(IOService *provider)
     disp->vblJob.isStatic = true;
     disp->flipJob.kind = kJobFlipCheck;
     disp->flipJob.isStatic = true;
+    disp->reapJob.kind = kJobReap;
+    disp->reapJob.isStatic = true;
     disp->q = mk_mutex_alloc();
     disp->vblTimer = mk_timer_alloc(DispOps::vblTimer, disp);
     disp->flipTimer = mk_timer_alloc(DispOps::flipTimer, disp);
@@ -1447,6 +1619,8 @@ bool AnathemaNouveauFB::start(IOService *provider)
                !barsOk ? "skipped (BARs not usable)" : anv_stop_stage() == kStageProbe ? "skipped (anv_stop=probe)" :
                "follows");
     if (!IOFramebuffer::start(provider)) { mk_log("IOFramebuffer::start failed"); return false; }
+    watchModeChanges();
+    if (!sfr_init()) mk_log("no surface fence registry: frames are shown without waiting for their content");
     publishMode();
     if (!barsOk || anv_stop_stage() == kStageProbe) {
         publishHeads(pci, 1, false);
@@ -1487,10 +1661,13 @@ int DispOps::up(void *ctx, anv_device *dev)
     for (uint32_t o = 0; o < d->nout; o++) {
         const anv_output &x = d->out[o];
         static const char *const types[] = { "?", "analog", "DVI", "HDMI", "DP", "eDP" };
-        mk_log("output %u: %s, %s, connector %u, heads 0x%x, hot-plug %d", x.index, x.name, x.type < 6 ? types[x.type] : "?",
-               x.connector, x.heads, x.connected);
+        mk_log("output %u: %s, %s, connector %u, heads 0x%x, hot-plug %s", x.index, x.name, x.type < 6 ? types[x.type] : "?",
+               x.connector, x.heads, x.connected < 0 ? "unknown" : x.connected ? "connected" : "not connected");
     }
     if (r || r2 || !heads || !d->nout) {
+        mk_log("display: %s: no display from this card (%s), no accelerator", r ? "the head count failed" : !heads ?
+               "nvkm reports no heads" : r2 ? "the output list failed" : "nvkm reports no outputs",
+               d->bootScreen ? "head 0 stays on the boot screen" : "head 0 stays offline");
         publishHeads(pci, 1, false);
         return AnathemaNouveauGPU::kDisplayFailed;
     }
@@ -1553,7 +1730,7 @@ int DispOps::up(void *ctx, anv_device *dev)
             IOLockLock(fb0->lock);
             fb0->onBoot = true;
             fb0->lit = false;
-            fb0->haveSurf = fb0->havePrev = fb0->haveConsoleKeep = false;  // nvkm goes down with its surfaces
+            fb0->ps.forget();          // nvkm goes down with its surfaces
             fb0->cur = kBootModeID;
             IOLockUnlock(fb0->lock);
             fb0->publishMode();
@@ -1592,11 +1769,14 @@ int DispOps::up(void *ctx, anv_device *dev)
     // the new mode after the connect interrupt.
     if (d->bootScreen) {
         PE_Video v = {};
-        if (!screen_is_open() && IOService::getPlatform()->getConsoleInfo(&v) == kIOReturnSuccess) {
-            v.v_baseAddr = (unsigned long)fb0->surf.cpu;
-            v.v_rowBytes = fb0->surf.pitch;
-            v.v_width = fb0->surf.width;
-            v.v_height = fb0->surf.height;
+        IOLockLock(fb0->lock);
+        anv_surface c0 = fb0->ps.current() ? *fb0->ps.current() : anv_surface{};
+        IOLockUnlock(fb0->lock);
+        if (!screen_is_open() && c0.cpu && IOService::getPlatform()->getConsoleInfo(&v) == kIOReturnSuccess) {
+            v.v_baseAddr = (unsigned long)c0.cpu;
+            v.v_rowBytes = c0.pitch;
+            v.v_width = c0.width;
+            v.v_height = c0.height;
             v.v_depth = 32;
             v.v_offset = v.v_length = 0;
             v.v_rotate = 0;
@@ -1640,6 +1820,10 @@ int DispOps::up(void *ctx, anv_device *dev)
 
 void AnathemaNouveauFB::stop(IOService *provider)
 {
+    if (modeNotifier) {
+        modeNotifier->remove();
+        modeNotifier = nullptr;
+    }
     if (isOwner && d) {
         if (d->gpu) d->gpu->waitStart();    // the start thread may still be making heads
         d->callbacks = false;
@@ -1650,7 +1834,7 @@ void AnathemaNouveauFB::stop(IOService *provider)
         // the pipe surfaces go before nvkm does, and the IOSurfaces kept for the screen are let go
         for (uint32_t h = 0; h < d->nfb; h++) {
             if (d->fb[h]->announceTimer) mk_timer_cancel_wait(d->fb[h]->announceTimer);
-            d->fb[h]->presentReset(true);
+            d->fb[h]->pipeShutdown();
         }
         for (uint32_t h = d->nfb; h-- > 1;) {
             AnathemaNouveauFB *f = d->fb[h];
@@ -1714,7 +1898,10 @@ IODeviceMemory *AnathemaNouveauFB::getApertureRange(IOPixelAperture aperture)
     uint64_t phys = 0, len = 0;
     IOLockLock(lock);
     if (onBoot) { phys = boot.base; len = (uint64_t)boot.pitch * boot.height; }
-    else if (lit && haveSurf) { phys = surf.cpu_phys; len = (uint64_t)surf.pitch * surf.height; }
+    else if (lit) {
+        // what the family and IOFramebuffer's clients map: held for them until a WillChange (pipestate.h)
+        if (const anv_surface *c = ps.handOut()) { phys = c->cpu_phys; len = (uint64_t)c->pitch * c->height; }
+    }
     IOLockUnlock(lock);
     if (!phys && placeholder) { phys = mk_dma_page(placeholder, 0); len = (uint64_t)kOfflineW * kOfflineH * 4; }
     return phys ? IODeviceMemory::withRange(phys, round_page(len)) : nullptr;
@@ -1725,7 +1912,8 @@ IODeviceMemory *AnathemaNouveauFB::getVRAMRange()
 {
     uint64_t phys = 0, len = 0;
     IOLockLock(lock);
-    if (lit && haveSurf) { phys = surf.cpu_phys; len = surf.size; }
+    if (lit)
+        if (const anv_surface *c = ps.handOut()) { phys = c->cpu_phys; len = c->size; }
     IOLockUnlock(lock);
     if (!phys) return getApertureRange(kIOFBSystemAperture);
     return IODeviceMemory::withRange(phys, round_page(len));
@@ -1961,9 +2149,10 @@ bool AnathemaNouveauFB::isConsoleDevice()
     if (phys) base = phys;
     bool r = false;
     IOLockLock(lock);
-    if (haveSurf && lit) {
-        r = (va >= (uint64_t)surf.cpu && va < (uint64_t)surf.cpu + surf.size) ||
-            (base >= surf.cpu_phys && base < surf.cpu_phys + surf.size);
+    const anv_surface *c = ps.current();
+    if (c && lit) {
+        r = (va >= (uint64_t)c->cpu && va < (uint64_t)c->cpu + c->size) ||
+            (base >= c->cpu_phys && base < c->cpu_phys + c->size);
     } else if (onBoot) {
         // a physical address with bit 0 set from the booter
         r = base >= d->bars[1].phys && base < d->bars[1].phys + d->bars[1].size;

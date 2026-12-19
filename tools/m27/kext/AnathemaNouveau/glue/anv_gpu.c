@@ -36,9 +36,11 @@
  *   last one pushed. nvkm turns the non-stall interrupt into its fifo nonstall event, which wakes the user client's
  *   completion thread; a channel nvkm recovers (MMU fault, PBDMA error) is errored, which its chid event reports.
  *
- *   Engines. Copy (gm200 CE, MAXWELL_DMA_COPY_A) needs no firmware. Graphics and compute (gr) need NVIDIA's signed
- *   ACR/FECS/GPCCS firmware and are not built in this round: the GR runlist and the 3D/compute classes are reported
- *   absent. Hook for gr + ACR: anv_gpu_runlist() and anv_gpu_class_list() below, see the comments there.
+ *   Engines. Copy (gm200 CE, MAXWELL_DMA_COPY_A) needs no firmware. Graphics and compute (gr, gm200) need NVIDIA's
+ *   signed ACR/FECS/GPCCS firmware, embedded in the kext at build time: gr is constructed only when it was, comes up
+ *   with the first connection (gpu_dev_up: secure boot) and then gives the GR runlist, its classes (3D 0xb197,
+ *   compute 0xb1c0, 2D, inline-to-memory) and GRAPH_UNITS. ZCULL geometry stays unanswered: nvkm has no interface
+ *   for it in this version.
  */
 #include <core/client.h>
 #include <core/ioctl.h>
@@ -58,6 +60,8 @@
 #include <engine/fifo/cgrp.h>
 #include <engine/fifo/runl.h>
 #include <engine/fifo/chid.h>
+#include <engine/gr.h>
+#include <engine/gr/gf100.h>
 #include <nvif/class.h>
 #include <nvif/ioctl.h>
 #include <nvif/if0020.h>
@@ -149,6 +153,8 @@ struct anv_gpu_chan {
 /* per device: the fifo held up while GPU clients may exist, and the non-stall event */
 struct anv_gpu_dev {
 	struct nvkm_engine *fifo;
+	struct nvkm_engine *gr;		/* referenced (so initialised: secure boot ran) when it came up */
+	int gr_ret;			/* why it did not (0: it did, or there is no gr) */
 	struct nvkm_event_ntfy nonstall;
 	bool nonstall_on;
 };
@@ -298,12 +304,34 @@ static int gpu_dev_up(struct anv_device *adev)
 		return PTR_ERR(fifo);
 	}
 	g->fifo = fifo;
+	/* gr (3D and compute) is an nvkm engine: it is initialised on its first reference, which runs its one-time
+	 * init and secure boot (ACR on the PMU loads the signed FECS/GPCCS images, then FECS starts). Taken here, with
+	 * the first connection, so that the class list, GRAPH_UNITS and the GR runlist are known; a failure leaves the
+	 * copy engines working and 3D/compute absent. device->gr exists only when the kext carried the firmware. */
+	if (device->gr) {
+		struct nvkm_engine *gr = nvkm_engine_ref(&device->gr->engine);
+		if (IS_ERR(gr)) {
+			g->gr_ret = PTR_ERR(gr);
+			nvdev_error(device, "anv: gr did not come up (%d): no 3D or compute\n", g->gr_ret);
+		} else {
+			u64 units = nvkm_gr_units(device->gr);
+			g->gr = gr;
+			nvdev_info(device, "anv: gr up: %u GPCs, %u TPCs, %u ROPs\n", (u32)(units & 0xff),
+				   (u32)((units >> 8) & 0xffff), (u32)(units >> 32));
+		}
+	}
 	nvkm_event_ntfy_add(&device->fifo->nonstall.event, 0, NVKM_FIFO_NONSTALL_EVENT, false, nonstall_ntfy,
 			    &g->nonstall);
 	nvkm_event_ntfy_allow(&g->nonstall);
 	g->nonstall_on = true;
 	adev->gpu = g;
 	return 0;
+}
+
+/* gr is up (referenced and initialised) for this device */
+static struct nvkm_gr *gr_up(struct anv_device *adev)
+{
+	return adev->gpu && adev->gpu->gr ? adev->npci.device.gr : NULL;
 }
 
 void anv_gpu_teardown(struct anv_device *adev)
@@ -313,6 +341,7 @@ void anv_gpu_teardown(struct anv_device *adev)
 		return;
 	if (g->nonstall_on)
 		nvkm_event_ntfy_del(&g->nonstall);
+	nvkm_engine_unref(&g->gr);
 	nvkm_engine_unref(&g->fifo);
 	kfree(g);
 	adev->gpu = NULL;
@@ -337,10 +366,11 @@ static bool gr_runlist(struct nvkm_device *device, int id)
 
 /* The runlist a channel of this kind goes on. Copy: a runlist of copy engines alone, preferring one graphics does not
  * share (an asynchronous CE; the GR runlist's own CE, GRCE, would timeslice with graphics), else any with one.
- * Graphics: needs gr, which needs NVIDIA's signed ACR/FECS/GPCCS firmware and is not built (gm20x_device.c); when it
- * is, this returns the runlist whose engines include NVKM_ENGINE_GR. Video: not built. */
-static struct nvkm_runl *anv_gpu_runlist(struct nvkm_device *device, u32 which)
+ * Graphics: the runlist whose engines include NVKM_ENGINE_GR, once gr is up (it needs NVIDIA's signed ACR/FECS/GPCCS
+ * firmware, which the kext embeds when it was built with it). Video: not built. */
+static struct nvkm_runl *anv_gpu_runlist(struct anv_device *adev, u32 which)
 {
+	struct nvkm_device *device = &adev->npci.device;
 	struct nvkm_fifo *fifo = device->fifo;
 	struct nvkm_runl *runl, *any = NULL, *shared = NULL;
 	struct nvkm_engn *engn;
@@ -357,7 +387,7 @@ static struct nvkm_runl *anv_gpu_runlist(struct nvkm_device *device, u32 which)
 			else
 				other = true;
 		}
-		if (which == AGPU_ENGINE_RUNLIST_GR && gr)
+		if (which == AGPU_ENGINE_RUNLIST_GR && gr && gr_up(adev))
 			return runl;
 		if (which == AGPU_ENGINE_RUNLIST_CE && ce) {
 			if (!gr && !other && !gr_runlist(device, runl->id))
@@ -392,7 +422,7 @@ uint64_t anv_gpu_features(struct anv_device *adev)
 	 * nvkm against the mmu's kind table. VRAM_USED: nvkm's RAM allocator. ASYNC_BIND is the user client's. */
 	f = AGPU_FEATURE_SPARSE | AGPU_FEATURE_TILED | AGPU_FEATURE_VRAM_USED;
 	/* channels and EXEC work where a copy runlist exists; graphics/compute classes appear with gr */
-	if (device->fifo && has_ce(device) && anv_gpu_runlist(device, AGPU_ENGINE_RUNLIST_CE))
+	if (device->fifo && has_ce(device) && anv_gpu_runlist(adev, AGPU_ENGINE_RUNLIST_CE))
 		f |= AGPU_FEATURE_EXEC | AGPU_FEATURE_COPY_QUEUE;
 	return f;
 }
@@ -429,7 +459,12 @@ int anv_gpu_getparam(anv_gpu_conn *c, uint64_t param, uint64_t *v)
 	case AGPU_PARAM_BUS_TYPE: *v = 2; return AGPU_OK;
 	case AGPU_PARAM_FB_SIZE: *v = device->fb->ram->size; return AGPU_OK;
 	case AGPU_PARAM_CHIPSET_ID: *v = device->chipset; return AGPU_OK;
-	case AGPU_PARAM_GRAPH_UNITS: return AGPU_ENOSYS;	/* gr's GPC/TPC counts: with gr */
+	case AGPU_PARAM_GRAPH_UNITS:
+		/* gr's counts from its one-time init (0x409604, the GPCs' TPC counts, ROPs), as nouveau gives them */
+		if (!gr_up(c->adev))
+			return AGPU_ENOSYS;
+		*v = nvkm_gr_units(device->gr);
+		return AGPU_OK;
 	case AGPU_PARAM_PTIMER_TIME: *v = nvkm_timer_read(device->timer); return AGPU_OK;
 	case AGPU_PARAM_VRAM_BAR_SIZE: *v = bar1_size(device); return AGPU_OK;
 	case AGPU_PARAM_VRAM_USED: *v = vram_used(device); return AGPU_OK;
@@ -463,7 +498,11 @@ int anv_gpu_device_info(anv_gpu_conn *c, struct agpu_device_info *o)
 	o->revision = device->chiprev;
 	o->vram_size = device->fb->ram->size;
 	o->vram_bar_size = bar1_size(device);
-	o->gpc_count = o->tpc_count = 0;	/* from gr, when it is built */
+	if (gr_up(c->adev)) {
+		u64 units = nvkm_gr_units(device->gr);
+		o->gpc_count = units & 0xff;
+		o->tpc_count = (units >> 8) & 0xffff;
+	}
 	strscpy(o->chip, chip, sizeof(o->chip));
 	/* never a guessed retail name: "NVIDIA <chip> (10de:xxxx)" */
 	for (j = 0; "NVIDIA "[j]; j++)
@@ -483,14 +522,27 @@ int anv_gpu_device_info(anv_gpu_conn *c, struct agpu_device_info *o)
 }
 
 /* The engine classes user space may put on a channel, one per engine asked for. COPY: the CE engines' class. 3D,
- * COMPUTE, 2D, M2MF: gr's classes (MAXWELL_B 0xb197, MAXWELL_COMPUTE_B 0xb1c0, FERMI_TWOD_A, KEPLER_INLINE_TO_MEMORY_B)
- * appear here once gr is built; this build has none. */
+ * COMPUTE, 2D, M2MF: once gr is up, the classes of gr's own table (gm200.c: FERMI_TWOD_A, KEPLER_INLINE_TO_MEMORY_B,
+ * MAXWELL_B 0xb197, MAXWELL_COMPUTE_B 0xb1c0), by the kind their low byte names. */
 int anv_gpu_class_list(anv_gpu_conn *c, uint32_t engines, uint32_t *out, uint32_t max, uint32_t *n)
 {
 	struct nvkm_device *device = conn_device(c);
+	struct nvkm_gr *base = gr_up(c->adev);
 	*n = 0;
 	if ((engines & AGPU_ENGINE_COPY) && has_ce(device) && device->fifo && *n < max)
 		out[(*n)++] = MAXWELL_DMA_COPY_A;
+	if (base) {
+		const struct gf100_gr *gr = gf100_gr(base);
+		static const struct { u8 low; u32 engine; } kind[] = {
+			{ 0x97, AGPU_ENGINE_3D }, { 0xc0, AGPU_ENGINE_COMPUTE }, { 0x2d, AGPU_ENGINE_2D },
+			{ 0x40, AGPU_ENGINE_M2MF },
+		};
+		for (int i = 0; gr->func->sclass[i].oclass; i++)
+			for (int k = 0; k < ARRAY_SIZE(kind); k++)
+				if ((gr->func->sclass[i].oclass & 0xff) == kind[k].low && (engines & kind[k].engine) &&
+				    *n < max)
+					out[(*n)++] = gr->func->sclass[i].oclass;
+	}
 	return AGPU_OK;
 }
 
@@ -940,7 +992,7 @@ int anv_gpu_chan_alloc(anv_gpu_conn *c, uint32_t runlist, const uint32_t *classe
 	if (runlist != AGPU_ENGINE_RUNLIST_GR && runlist != AGPU_ENGINE_RUNLIST_CE &&
 	    runlist != AGPU_ENGINE_RUNLIST_NVDEC)
 		return AGPU_EINVAL;
-	if (!(anv_gpu_features(c->adev) & AGPU_FEATURE_EXEC) || !(runl = anv_gpu_runlist(device, runlist)))
+	if (!(anv_gpu_features(c->adev) & AGPU_FEATURE_EXEC) || !(runl = anv_gpu_runlist(c->adev, runlist)))
 		return AGPU_ENOSYS;
 	type = mmu_type(mmu, NVKM_MEM_HOST | NVKM_MEM_COHERENT | NVKM_MEM_MAPPABLE, NVKM_MEM_UNCACHED);
 	if (type < 0)
