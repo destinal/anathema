@@ -74,6 +74,38 @@ int anv_disp_flip(struct anv_device *dev, uint32_t head, const struct anv_surfac
 int anv_disp_flip_done(struct anv_device *dev, uint32_t head, uint64_t seq);
 int anv_disp_off(struct anv_device *dev, uint32_t head);
 
+/* Hardware cursor, per head (GM20x: the image and its enable through the core channel, 917D HEAD_SET_CONTROL_CURSOR /
+ * OFFSET_CURSOR / CONTEXT_DMA_CURSOR; the position through the head's cursor channel, GK104_DISP_CURSOR, a PIO channel
+ * whose writes need no core update). Image and state are kept across mode sets. */
+#define ANV_CURSOR_MAX 256
+/* argb: w x h A8R8G8B8 pixels (premult: colour premultiplied by alpha), rows of stride bytes, w, h <= 256. Padded
+ * transparent to the smallest of 32/64/128/256 that holds it, written into the cursor memory the engine is not
+ * reading; a lit head showing the cursor switches to it with one core update (waits for it). */
+int anv_disp_cursor_image(struct anv_device *dev, uint32_t head, const uint32_t *argb, uint32_t w, uint32_t h,
+			  uint32_t stride, int premult);
+/* x, y: the image's top-left in the raster (negative: partly off screen). The position goes through the cursor
+ * channel at once (two register writes); a change of visibility is a core update (waits for it). No image: hidden. */
+int anv_disp_cursor_set(struct anv_device *dev, uint32_t head, int32_t x, int32_t y, int visible);
+
+/* The head's output LUT (907D HEAD_SET_OUTPUT_LUT, 1025 interpolated entries, NVIDIA's EVO2 format). table: an IOFramebuffer gamma table,
+ * channels 1 or 3, count 2..4096 entries each of width bits (1..16; up to 8: one byte per entry, else two),
+ * resampled to 1024 entries per channel; NULL: identity (the default). Kept per head and sent with every mode set; a
+ * lit head gets it at once (one core update). */
+int anv_disp_gamma(struct anv_device *dev, uint32_t head, uint32_t channels, uint32_t count, uint32_t width,
+		   const void *table);
+
+/* for the host tests: what a head's LUT and cursor are now */
+struct anv_disp_head_debug {
+	const void *lut;		/* the live LUT, CPU view (1025 x 8 bytes); NULL none */
+	uint64_t lut_vram;
+	const void *cursor;		/* the live cursor image, CPU view; NULL none */
+	uint64_t cursor_vram;
+	uint32_t cursor_size;
+	int cursor_chid;		/* the cursor channel's user index (its BAR0 area 0x640000 + chid * 0x1000); -1 none */
+	int cursor_shown;
+};
+int anv_disp_debug_head(struct anv_device *dev, uint32_t head, struct anv_disp_head_debug *out);
+
 /* Callbacks. vblank: enable per head; delivered for every vertical blank while enabled. hotplug: an output's
  * connector changed state (re-run anv_disp_detect and anv_disp_edid). */
 typedef void anv_vblank_fn(void *arg, uint32_t head, uint64_t time_ns);

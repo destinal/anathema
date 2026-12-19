@@ -15,22 +15,10 @@
 #include <IOKit/IOLocks.h>
 #include "../../glue/anv_gpu.h"
 
-// ---- proposed for AnathemaGPU 1.1, not in 1.0 ------------------------------------------------------------------------
-// SURFACE_WRITE_FENCE (docs/proposal-surface-write-fence.md): user space says that the work it submitted writes an
-// IOSurface and is done when a sync point is reached; the display waits for that point before it shows the surface.
-// The NVClean team owns the interface: the selector, the bit and the structure here are our proposal and may be
-// renumbered when they take it into AnathemaGPU.h. Until then user space trusts the bit only with
-// AGPU_PARAM_DRIVER == AGPU_DRIVER_NOUVEAU.
-#ifndef AGPU_FEATURE_SURFACE_WRITE_FENCE
-#define AGPU_FEATURE_SURFACE_WRITE_FENCE (1ull << 18)   /* proposed: SURFACE_WRITE_FENCE */
-enum { AGPU_SURFACE_WRITE_FENCE = 0x4a };              /* proposed: struct in agpu_surface_write_fence[n] */
-struct agpu_surface_write_fence {
-    uint32_t surface_id;            /* IOSurfaceGetID */
-    uint32_t plane;                 /* 0: the whole surface (the only value 1.1 takes) */
-    struct agpu_sync sync;          /* done when this is reached: binary (point 1) or timeline_value;
-                                       handle 0: forget this connection's write fences on the surface */
-};
-#endif
+// SURFACE_WRITE_FENCE (AnathemaGPU 1.1): how long the display waits for a frame's write fences, from show (fb.cpp), as
+// GETPARAM SURFACE_FENCE_BUDGET_NS answers it. Three refresh periods at 60 Hz, well inside the accelerator family's
+// 300 ms transaction watchdog (gpu-cleanroom spec 15 2.3). The penalty is the registry's (surffence.h kSfrPenaltyNs).
+static const uint64_t kSurfaceFenceBudgetNs = 50000000ULL;
 
 // ---- what the OS supplies ------------------------------------------------------------------------------------------
 // Wired system memory: the kext's IOMemoryDescriptor (its own buffer, a user range, an IOSurface's), the tests'
@@ -54,6 +42,23 @@ IOReturn agpu_os_surface_wire(void *task, uint32_t id, uint32_t plane, agpu_os_m
 bool agpu_os_has_iosurface(void);
 void agpu_os_mem_release(agpu_os_mem *m);
 }
+
+// ---- kernel-owned channels ------------------------------------------------------------------------------------------
+// A channel the kernel itself drives (the display's copy channel, flipcopy.cpp), completed by the same thread as the
+// user client's channels: nvkm's non-stall interrupt wakes it, so waits sleep instead of polling. The caller owns the
+// nvkm channel and pushes into it only through agpu_kchan_push (pushes are ordered per channel).
+struct AGPUKChan;
+// nullptr: no memory, or the completion thread could not start
+AGPUKChan *agpu_kchan_open(anv_device *dev, anv_gpu_chan *nv);
+// One GPFIFO entry per push plus the completion release; *seq: the completion value to wait for.
+// kIOReturnNoDevice: the channel is dead (nvkm recovered it); kIOReturnBusy: no room in the ring.
+IOReturn agpu_kchan_push(AGPUKChan *k, const agpu_exec_push *p, uint32_t n, uint64_t *seq);
+// kIOReturnSuccess (seq completed), kIOReturnTimeout, kIOReturnNoDevice (the channel died before completing it)
+IOReturn agpu_kchan_wait(AGPUKChan *k, uint64_t seq, uint64_t timeout_ns);
+bool agpu_kchan_done(AGPUKChan *k, uint64_t seq);       // completed, or the channel is dead (nothing runs any more)
+bool agpu_kchan_lost(AGPUKChan *k);
+// Work still out gets up to timeout_ns to finish (the channel's nvkm object is the caller's to free after this).
+void agpu_kchan_close(AGPUKChan *k, uint64_t timeout_ns);
 
 // The arguments of one IOConnectCallMethod, as IOExternalMethodArguments carries them.
 struct AGPUArgs {

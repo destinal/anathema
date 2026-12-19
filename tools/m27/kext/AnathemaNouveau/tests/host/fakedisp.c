@@ -10,6 +10,9 @@
  *     into a per-channel log the tests read. An UPDATE (0x80) after a notifier control with the "write + awaken"
  *     mode raises the channel's awaken interrupt (0x61008c), which nvkm turns into its channel event. The notifier
  *     itself lives in VRAM, which the fake does not model, so it is never written.
+ *   - PIO channels (disp/gf119.c gf119_disp_pioc_init/fini): the cursor channels (user/ctrl 13 + head) read active
+ *     (0x610490 + ctrl * 0x10 bits 17:16 = 1) while nvkm has bit 0 set, and their methods are the writes into their
+ *     user area (0x640000 + chid * 0x1000 + method), logged per channel like the DMA channels' methods.
  *   - Interrupts: 0x000100 (PMC) shows the display (bit 26) and GPIO/I2C (bit 21) sources as pending while their
  *     own status registers have bits set; 0x610088 summarises the display's (awaken, per-head vblank); the status
  *     registers are write-1-to-clear.
@@ -30,6 +33,8 @@
 #include "host.h"
 
 #define NCHAN 5			/* core (0) and the four base channels (1 + head) */
+#define CURS0 13		/* the cursor channels: 13 + head */
+#define NLOG (CURS0 + 4)
 #define NPORT 2
 
 struct i2c_slave {
@@ -49,8 +54,8 @@ struct sink {
 static struct fdisp {
 	struct fake_gpu *g;
 	uint32_t awaken, vbl[4], gpio_stat;
-	struct fake_disp_mthd *log[NCHAN];
-	size_t nlog[NCHAN], caplog[NCHAN];
+	struct fake_disp_mthd *log[NLOG];
+	size_t nlog[NLOG], caplog[NLOG];
 	uint32_t ntfy_ctl[NCHAN];
 	int stall[NCHAN];
 	struct sink sink[NPORT];	/* port n: DDC bus n, AUX channel n, HPD GPIO line n */
@@ -309,6 +314,19 @@ static void put_wr(struct fake_gpu *g, uint32_t addr, uint32_t put)
 	}
 }
 
+/* the cursor channels: PIO writes are their methods */
+static void pio_wr(struct fake_gpu *g, uint32_t addr, uint32_t val)
+{
+	(void)g;
+	log_mthd((addr - 0x640000) / 0x1000, addr & 0xfff, val);
+}
+
+static uint32_t pioc_ctrl_rd(struct fake_gpu *g, uint32_t addr, uint32_t stored)
+{
+	(void)g; (void)addr;
+	return (stored & ~0x00030000u) | (stored & 1 ? 0x00010000u : 0);
+}
+
 /* ---- interrupt status ---- */
 static uint32_t intr_disp(void)
 {
@@ -362,10 +380,15 @@ static uint32_t sor_pwr_rd(struct fake_gpu *g, uint32_t addr, uint32_t stored)
 
 void fake_disp_attach(struct fake_gpu *g)
 {
-	for (int c = 0; c < NCHAN; c++)
+	for (int c = 0; c < NLOG; c++)
 		free(fd.log[c]);
 	memset(&fd, 0, sizeof(fd));
 	fd.g = g;
+	for (int h = 0; h < 4; h++) {
+		uint32_t user = 0x640000 + (CURS0 + h) * 0x1000;
+		fake_reg_hook(g, 0x610490 + (CURS0 + h) * 0x10, pioc_ctrl_rd, NULL);
+		fake_range_hook(g, user, 0x1000, NULL, pio_wr);
+	}
 	for (int p = 0; p < NPORT; p++) {
 		fd.bus[p].scl = fd.bus[p].sda_m = fd.bus[p].sda_s = 1;
 		fake_reg_hook(g, 0x00d014 + p * 0x20, bus_rd, bus_wr);
@@ -389,7 +412,7 @@ void fake_disp_attach(struct fake_gpu *g)
 
 void fake_disp_detach(void)
 {
-	for (int c = 0; c < NCHAN; c++)
+	for (int c = 0; c < NLOG; c++)
 		free(fd.log[c]);
 	memset(&fd, 0, sizeof(fd));
 }
@@ -454,6 +477,6 @@ const struct fake_disp_mthd *fake_disp_methods(int chid, size_t *n)
 
 void fake_disp_methods_clear(void)
 {
-	for (int c = 0; c < NCHAN; c++)
+	for (int c = 0; c < NLOG; c++)
 		fd.nlog[c] = 0;
 }

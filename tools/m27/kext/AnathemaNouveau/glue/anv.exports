@@ -19,6 +19,9 @@ anv_disp_flip_done
 anv_disp_off
 anv_disp_set_callbacks
 anv_disp_vblank_enable
+anv_disp_cursor_image
+anv_disp_cursor_set
+anv_disp_gamma
 anv_gpu_ready
 anv_gpu_features
 anv_gpu_device_info
@@ -30,6 +33,7 @@ anv_gpu_close
 anv_gpu_vm_init
 anv_gpu_bo_vram
 anv_gpu_bo_pages
+anv_gpu_bo_surface
 anv_gpu_bo_bar1
 anv_gpu_bo_free
 anv_gpu_map

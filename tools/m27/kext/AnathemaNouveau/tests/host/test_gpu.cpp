@@ -22,6 +22,7 @@ extern "C" {
 }
 #include "gpuconn.h"
 #include "gpusync.h"
+#include "flipcopy.h"
 
 // ---- the OS side, on the host ------------------------------------------------------------------------------------------
 struct agpu_os_mem { mk_dma *dma; int surface; };
@@ -272,7 +273,13 @@ static void params(AGPUConn *c)
 {
     uint64_t v = 0, f = 0;
     IOReturn rc = getparam(c, AGPU_PARAM_ABI_VERSION, &v);
-    CHECK(!rc && v == 0x10000, "GETPARAM(ABI_VERSION) = %#llx (1.0)", (unsigned long long)v);
+    CHECK(!rc && v == 0x10001, "GETPARAM(ABI_VERSION) = %#llx (1.1)", (unsigned long long)v);
+    uint64_t budget = 0, penalty = 0;
+    IOReturn rb = getparam(c, AGPU_PARAM_SURFACE_FENCE_BUDGET_NS, &budget);
+    IOReturn rp = getparam(c, AGPU_PARAM_SURFACE_FENCE_PENALTY_NS, &penalty);
+    CHECK(!rb && !rp && budget == 50000000ull && penalty == 1000000000ull,
+          "1.1: SURFACE_FENCE_BUDGET_NS = %llu ms (the display's wait per frame), SURFACE_FENCE_PENALTY_NS = %llu ms",
+          (unsigned long long)(budget / 1000000), (unsigned long long)(penalty / 1000000));
     getparam(c, AGPU_PARAM_FEATURES, &f);
     const uint64_t want = AGPU_FEATURE_SPARSE | AGPU_FEATURE_ASYNC_BIND | AGPU_FEATURE_TILED | AGPU_FEATURE_VRAM_USED |
                           AGPU_FEATURE_COPY_QUEUE | AGPU_FEATURE_SYNC_TIMELINE | AGPU_FEATURE_SYNC_EXPORT |
@@ -770,9 +777,252 @@ static void channels(AGPUConn *c, AGPUConn *c2, struct fake_gpu *g)
     CHECK(!f1 && f2 == kIOReturnNotFound && !c->nvChan(ca.channel), "CHANNEL_FREE, and a second free of the same handle is not found");
 }
 
+// ---- display-pipe copies on the copy engine (src/kext/flipcopy.cpp) ------------------------------------------------------
+// The OS side: a frame's "IOSurface" is a run of DMA-arena pages; wire lists them, unwire counts.
+static int g_fc_wires, g_fc_unwires;
+static IOReturn fcWire(void *ctx, const AnaScanoutFrame &f, FcWired *out)
+{
+    mk_dma *d = (mk_dma *)f.md;     // the test passes the arena run as the "memory descriptor"
+    uint64_t n = (uint64_t)(uintptr_t)ctx;
+    out->pages = IONew(uint64_t, n);
+    for (uint64_t i = 0; i < n; i++) out->pages[i] = mk_dma_page(d, i);
+    out->npages = n;
+    out->cookie = d;
+    g_fc_wires++;
+    return kIOReturnSuccess;
+}
+static void fcUnwire(void *, FcWired *w)
+{
+    IODelete(w->pages, uint64_t, w->npages);
+    g_fc_unwires++;
+}
+
+// The fake GPU on its own thread: once the copy channel has work, it waits `delayMs` (so a flip made before the copy
+// completes would be seen), then walks the GPFIFO (runGpu: the kernel's completion release and non-stall interrupt).
+struct FcGpu {
+    anv_gpu_chan *ch;
+    uint32_t delayMs;
+    volatile bool stop;
+    volatile int runs;
+    volatile uint64_t ranAtMs;
+    GpuRun last;
+};
+static void *fcGpuThread(void *x)
+{
+    FcGpu *g = (FcGpu *)x;
+    while (!g->stop) {
+        anv_gpu_chan_debug d;
+        if (g->ch && !anv_gpu_debug_chan(g->ch, &d) && d.gp_put != d.gp_get) {
+            usleep(g->delayMs * 1000);
+            g->ranAtMs = nowMs();
+            g->last = runGpu(g->ch);
+            g->runs++;
+        }
+        usleep(500);
+    }
+    return nullptr;
+}
+
+// One decoded copy-engine push: the values of the methods it sets (the last write wins), and its launches.
+struct FcDecoded {
+    int launches, remapLaunches;
+    uint32_t launch[4];
+    uint64_t in[4], out[4];
+    uint32_t pitchIn[4], pitchOut[4], len[4], lines[4];
+    uint32_t remapConstA, remapComponents;
+    bool badSubch;
+};
+static FcDecoded fcDecode(const uint32_t *m, uint32_t n)
+{
+    FcDecoded r = {};
+    uint32_t reg[0x800 / 4] = {};
+    for (uint32_t k = 0; k < n;) {
+        uint32_t hdr = m[k++], cnt = (hdr >> 16) & 0x1fff, sub = (hdr >> 13) & 7, mt = (hdr & 0xfff) << 2;
+        if ((hdr >> 29) != 1) break;
+        if (sub != kFcSubchannel) r.badSubch = true;
+        for (uint32_t j = 0; j < cnt && k < n; j++, mt += 4) {
+            uint32_t v = m[k++];
+            if (mt < sizeof(reg)) reg[mt / 4] = v;
+            if (mt == 0x300 && r.launches < 4) {
+                int i = r.launches++;
+                r.launch[i] = v;
+                r.in[i] = (uint64_t)(reg[0x400 / 4] & 0xff) << 32 | reg[0x404 / 4];
+                r.out[i] = (uint64_t)(reg[0x408 / 4] & 0xff) << 32 | reg[0x40c / 4];
+                r.pitchIn[i] = reg[0x410 / 4]; r.pitchOut[i] = reg[0x414 / 4];
+                r.len[i] = reg[0x418 / 4]; r.lines[i] = reg[0x41c / 4];
+                if (v & (1u << 10)) r.remapLaunches++;
+            }
+        }
+    }
+    r.remapConstA = reg[0x700 / 4];
+    r.remapComponents = reg[0x708 / 4];
+    return r;
+}
+
+static void flipcopy(struct anv_device *dev, struct fake_gpu *g)
+{
+    printf("# --- display-pipe copies on the copy engine (flipcopy.cpp) ---\n");
+    uint64_t dma0 = host_dma_bytes;
+    // the push of a frame smaller than the target: two clears (right strip, bottom), then the copy
+    uint32_t pb[128], clears = 0;
+    uint32_t n = fc_build_push(pb, 0x100000100ull, 512, 100, 50, 0x140000000ull, 768, 128, 64, &clears);
+    FcDecoded p = fcDecode(pb, n);
+    const uint32_t pitchLaunch = 0x384;     // MULTI_LINE | DST PITCH | SRC PITCH | FLUSH, virtual, no semaphore
+    CHECK(n == 37 && clears == 2 && !p.badSubch && p.launches == 3 && p.remapLaunches == 2 && p.remapConstA == 0 &&
+          p.remapComponents == 0x00036664 &&
+          p.out[0] == 0x140000000ull + 400 && p.len[0] == 28 && p.lines[0] == 50 && p.pitchOut[0] == 768 &&
+          (p.launch[0] & 0x7ff) == (pitchLaunch | 0x400 | 2) &&
+          p.out[1] == 0x140000000ull + 50 * 768 && p.len[1] == 128 && p.lines[1] == 14 && (p.launch[1] & 0x7ff) == (pitchLaunch | 0x400 | 1) &&
+          p.in[2] == 0x100000100ull && p.out[2] == 0x140000000ull && p.pitchIn[2] == 512 && p.pitchOut[2] == 768 &&
+          p.len[2] == 400 && p.lines[2] == 50 && (p.launch[2] & 0x7ff) == (pitchLaunch | 1) && !(p.launch[2] & 0x3000),
+          "copy-engine push for a 100x50 frame into a 128x64 pipe surface: %u dwords on subchannel 4; remap constant 0 "
+          "(DST_X = CONST_A, 4-byte component, one in, one out) clears the 28-pixel strip right of the frame and the 14 rows "
+          "below it, then one pitch-linear multi-line copy (400 bytes x 50 lines, pitch 512 -> 768), virtual addresses, "
+          "FLUSH_ENABLE, the first launch NON_PIPELINED", n);
+    n = fc_build_push(pb, 0x100000000ull, 7680, 1920, 1080, 0x140000000ull, 7680, 1920, 1080, &clears);
+    p = fcDecode(pb, n);
+    CHECK(n == 11 && clears == 0 && p.launches == 1 && p.len[0] == 7680 && p.lines[0] == 1080 && (p.launch[0] & 3) == 2,
+          "a frame the size of the pipe surface: one launch (11 dwords), no clears");
+
+    // a FlipCopy on the fake GM204
+    g_fc_wires = g_fc_unwires = 0;
+    const uint32_t W = 128, H = 64, stride = 512, pages = 9;    // 64 rows x 512 B + 0x100 offset: 9 pages
+    mk_dma *frameMem = mk_dma_alloc(pages * 4096ull, 0, MK_CACHE_DEFAULT, 40), *frameMem2 = mk_dma_alloc(pages * 4096ull, 0, MK_CACHE_DEFAULT, 40);
+    anv_surface dst = {}, dst2 = {};
+    int ra = anv_disp_surface_alloc(dev, W, H, 0, &dst), rb = anv_disp_surface_alloc(dev, W, H, 0, &dst2);
+    FcOsOps os = { (void *)(uintptr_t)pages, fcWire, fcUnwire };
+    FlipCopy *fc = FlipCopy::create(dev, os);
+    CHECK(fc && !ra && !rb && frameMem && !fc->channelUp(), "FlipCopy made (no channel until the first frame); two pipe surfaces");
+    if (!fc || ra || rb || !frameMem) return;
+    int surfObj = 0;
+    AnaScanoutFrame f = {};
+    f.sid = 7; f.w = W; f.h = H; f.stride = stride; f.format = 'BGRA';
+    f.surface = (OSObject *)&surfObj; f.md = (IOMemoryDescriptor *)frameMem; f.mdOffset = 0x100;
+
+    FcGpu gpu = {};
+    gpu.delayMs = 15;
+    pthread_t t;
+    pthread_create(&t, nullptr, fcGpuThread, &gpu);
+    // the channel is made inside the first copy; the GPU thread finds it through the object once it is there
+    struct Starter { FcGpu *g; FlipCopy *fc; volatile bool done; } st = { &gpu, fc, false };
+    pthread_t ts;
+    pthread_create(&ts, nullptr, [](void *x) -> void * {
+        Starter *s = (Starter *)x;
+        while (!s->done) { if (!s->g->ch) s->g->ch = s->fc->nvChan(); usleep(200); }
+        return nullptr; }, &st);
+    uint64_t t0 = nowMs();
+    IOReturn rc = fc->copy(f, 0, dst, 1000000000ull, mk_now_ns());
+    uint64_t t1 = nowMs();
+    st.done = true;
+    pthread_join(ts, nullptr);
+    anv_gpu_chan *ch = fc->nvChan();
+    uint64_t pva = 0;
+    uint32_t pdw = 0;
+    const uint32_t *pm = fc->lastPush(&pva, &pdw);
+    FcDecoded d = pm ? fcDecode(pm, pdw) : FcDecoded();
+    uint64_t sva = fc->surfaceVa(7), tva = fc->targetVa(dst);
+    CHECK(!rc && ch && fc->channelUp() && gpu.runs >= 1 && gpu.ranAtMs >= t0 + 15 && t1 >= gpu.ranAtMs &&
+          anv_gpu_chan_completed(ch) >= 1 && gpu.last.setObjects == 1 && gpu.last.setObjClass[0] == 0xb0b5 &&
+          gpu.last.setObjSubch[0] == 4 && gpu.last.entries == 3 && gpu.last.va[1] == pva && gpu.last.len[1] == pdw * 4 &&
+          !gpu.last.kernel[1] && gpu.last.kernel[2] && gpu.last.releases == 1 && gpu.last.nonstall == 1,
+          "first frame: the kernel's copy channel is made (MAXWELL_DMA_COPY_A on subchannel 4), GPFIFO = prologue, the "
+          "copy push (VA %#llx, %u dwords), the completion release + non-stall interrupt; copy() returned only after the "
+          "fake GPU had run it (%llu ms after the push, GPU held it 15 ms): the flip comes after the copy's fence",
+          (unsigned long long)pva, pdw, (unsigned long long)(t1 - t0));
+    Pte ps = {}, pt = {};
+    uint64_t v = 0;
+    ps.found = anv_gpu_debug_pte(fc->nvConn(), sva + 0x100, &v, &ps.shift); ps.aper = (v >> 33) & 3; ps.addr = (v & 0xfffffff0ull) << 8; ps.valid = v & 1;
+    uint64_t v2 = 0;
+    pt.found = anv_gpu_debug_pte(fc->nvConn(), tva, &v2, &pt.shift); pt.aper = (v2 >> 33) & 3; pt.addr = (v2 & 0xfffffff0ull) << 8; pt.valid = v2 & 1;
+    uint64_t v3 = 0;
+    int f3 = anv_gpu_debug_pte(fc->nvConn(), sva + 8 * 4096, &v3, &ps.shift);
+    CHECK(d.launches == 1 && d.in[0] == sva + 0x100 && d.out[0] == tva && d.pitchIn[0] == stride && d.pitchOut[0] == dst.pitch &&
+          d.len[0] == W * 4 && d.lines[0] == H && !ps.found && ps.valid && ps.aper == 2 && ps.addr == mk_dma_page(frameMem, 0) &&
+          !pt.found && pt.valid && pt.aper == 0 && pt.addr == dst.vram && !f3 && ((v3 & 0xfffffff0ull) << 8) == mk_dma_page(frameMem, 8),
+          "the copy reads the IOSurface's pages through the kernel VM (VA %#llx + 0x100 -> system memory page %#llx, "
+          "coherent aperture; page 8 -> its 9th page) and writes the head's VRAM pipe surface (VA %#llx -> VRAM %#llx): "
+          "512-byte rows -> %u-byte pitch, 64 lines", (unsigned long long)sva, (unsigned long long)mk_dma_page(frameMem, 0),
+          (unsigned long long)tva, (unsigned long long)dst.vram, dst.pitch);
+
+    // mapping cache: the same surface again is a hit (no new wiring); another trace/object of the same ID is not
+    gpu.delayMs = 0;
+    IOReturn rc2 = fc->copy(f, 0, dst2, 1000000000ull, mk_now_ns());
+    IOReturn rc3 = fc->copy(f, 0, dst, 1000000000ull, mk_now_ns());
+    uint64_t hits = fc->st.hits, wires = g_fc_wires;
+    AnaScanoutFrame f2 = f;
+    int surfObj2 = 0;
+    f2.surface = (OSObject *)&surfObj2; f2.md = (IOMemoryDescriptor *)frameMem2;
+    IOReturn rc4 = fc->copy(f2, 0, dst, 1000000000ull, mk_now_ns());
+    CHECK(!rc2 && !rc3 && !rc4 && hits == 2 && wires == 1 && g_fc_wires == 2 && fc->st.targetMaps == 2 && fc->st.copies == 4,
+          "mapping cache: the same IOSurface (ID, object, descriptor) in the next frames is a hit (%llu hits, wired once); "
+          "a recycled ID with another IOSurface object is a miss and is wired on its own; each pipe surface is mapped once",
+          (unsigned long long)hits);
+    fc->collect(mk_now_ns() + kFcIdleNs + 1, false);
+    CHECK(g_fc_unwires == 2 && !fc->surfaceVa(7), "IOSurface mappings idle for 1 s are dropped (unmapped, unwired)");
+    fc->forget(dst2);
+    CHECK(fc->st.targetUnmaps == 1 && !fc->targetVa(dst2) && fc->targetVa(dst), "a pipe surface the worker frees is unmapped (forget)");
+
+    // what the copy engine does not take: 10-bit frames, other targets
+    AnaScanoutFrame ten = f;
+    ten.format = 'l10r';
+    CHECK(fc->copy(ten, 0, dst, 1000000000ull, mk_now_ns()) == kIOReturnUnsupported && fc->channelUp(),
+          "a 10-bit frame is left to the CPU copy (kIOReturnUnsupported; it cuts the channels to 8 bits); the channel stays");
+
+    // a copy that does not complete in time: the channel is torn down; until the retry time frames go to the CPU
+    gpu.stop = true;
+    pthread_join(t, nullptr);
+    uint64_t now = mk_now_ns();
+    t0 = nowMs();
+    IOReturn rto = fc->copy(f, 0, dst, 20000000ull, now);
+    t1 = nowMs();
+    IOReturn rnr = fc->copy(f, 0, dst, 20000000ull, now + 1000000000ull);
+    CHECK(rto == kIOReturnTimeout && t1 - t0 >= 19 && t1 - t0 < 500 && !fc->channelUp() && fc->st.failures == 1 &&
+          rnr == kIOReturnNotReady && g_fc_unwires == g_fc_wires,
+          "a copy not completed in 20 ms: kIOReturnTimeout after %llu ms (the frame is copied by the CPU), the channel is "
+          "freed before its mappings are unwired; a frame 1 s later finds no channel (kIOReturnNotReady: CPU copy)",
+          (unsigned long long)(t1 - t0));
+
+    // after the retry time the channel is made again; then nvkm kills it (MMU fault): the next copy fails over
+    gpu = FcGpu();
+    pthread_create(&t, nullptr, fcGpuThread, &gpu);
+    st = { &gpu, fc, false };
+    pthread_create(&ts, nullptr, [](void *x) -> void * {
+        Starter *s = (Starter *)x;
+        while (!s->done) { if (s->fc->nvChan() != s->g->ch) s->g->ch = s->fc->nvChan(); usleep(200); }
+        return nullptr; }, &st);
+    IOReturn rre = fc->copy(f, 0, dst, 1000000000ull, now + kFcRetryNs + 1);
+    anv_gpu_chan *ch2 = fc->nvChan();
+    anv_gpu_chan_debug cd = {};
+    if (ch2) anv_gpu_debug_chan(ch2, &cd);
+    st.done = true;
+    pthread_join(ts, nullptr);
+    gpu.stop = true;
+    pthread_join(t, nullptr);
+    if (ch2) fake_fifo_mmu_fault(0x15, cd.inst);
+    int dead = 0;
+    for (int i = 0; ch2 && i < 200 && !(dead = anv_gpu_chan_error(ch2)); i++) usleep(5000);
+    IOReturn rdead = fc->copy(f, 0, dst, 1000000000ull, now + kFcRetryNs + 2);
+    CHECK(!rre && fc->st.restarts == 2 && dead && rdead == kIOReturnNoDevice && !fc->channelUp() && fc->st.failures == 2,
+          "10 s later the channel is made again and copies (%#x); an MMU fault on it (nvkm recovers it): the next copy "
+          "returns kIOReturnNoDevice, the frame goes to the CPU copy, the channel is torn down", rre);
+    IOReturn r3 = fc->copy(f, 0, dst, 0, now + 2 * kFcRetryNs + 3);     // made, then a copy with no time: fails
+    IOReturn rgone = fc->copy(f, 0, dst, 1000000000ull, now + 4 * kFcRetryNs);
+    CHECK(r3 == kIOReturnTimeout && fc->givenUp() && rgone == kIOReturnNotReady,
+          "after %u failures the copy channel is given up: every later frame is copied by the CPU", (unsigned)kFcMaxRestarts);
+
+    fc->destroy();
+    anv_disp_surface_free(dev, &dst);
+    anv_disp_surface_free(dev, &dst2);
+    mk_dma_free(frameMem);
+    mk_dma_free(frameMem2);
+    CHECK(g_fc_unwires == g_fc_wires && host_dma_bytes == dma0,
+          "FlipCopy destroyed: every wiring undone (%d), push buffer and channel memory freed (%lld DMA bytes still held)",
+          g_fc_wires, (long long)(host_dma_bytes - dma0));
+}
+
 void gpu_tests(struct anv_device *dev, struct fake_gpu *g)
 {
-    printf("# --- the GPU user client (AnathemaGPU 1.0) ---\n");
+    printf("# --- the GPU user client (AnathemaGPU 1.1) ---\n");
     int allocs0 = g_sys_allocs;
     uint64_t dma0 = host_dma_bytes;
     IOReturn rc1, rc2;
@@ -791,4 +1041,5 @@ void gpu_tests(struct anv_device *dev, struct fake_gpu *g)
     CHECK(g_sys_frees - 0 >= g_sys_allocs - allocs0 && g_surface_releases == g_surface_wires && host_dma_bytes == dma0,
           "closing both connections frees every channel, mapping, BO, wired page and surface wiring (%llu DMA bytes still held)",
           (unsigned long long)(host_dma_bytes - dma0));
+    flipcopy(dev, g);
 }

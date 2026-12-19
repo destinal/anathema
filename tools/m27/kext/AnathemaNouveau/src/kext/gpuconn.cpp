@@ -15,7 +15,7 @@
 //   - toIOReturn knows AGPU_EEXIST (the nvkm side refuses overlapping sparse ranges itself).
 //   - getParam answers GPFIFO_ENTRIES, VA_BITS, VA_KERNEL_START through the nvkm side and adds this file's feature
 //     bits to the nvkm side's.
-//   - SURFACE_WRITE_FENCE (proposed for 1.1, gpuconn.h): the surface fence registry (surffence.cpp) the display waits on.
+//   - SURFACE_WRITE_FENCE (AnathemaGPU 1.1): the surface fence registry (surffence.cpp) the display waits on.
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -127,6 +127,70 @@ static void pollKick(void)
     IOLockUnlock(pollLock);
 }
 
+// ---- kernel-owned channels (gpuconn.h) ------------------------------------------------------------------------------
+struct AGPUKChan { Chan c; };
+
+AGPUKChan *agpu_kchan_open(anv_device *dev, anv_gpu_chan *nv)
+{
+    if (!gsync_init() || !pollInit(dev)) return nullptr;
+    AGPUKChan *k = (AGPUKChan *)IOMallocZero(sizeof(AGPUKChan));
+    if (!k) return nullptr;
+    k->c.nv = nv;
+    k->c.fence = gsync_fence_ctx_create();
+    k->c.lock = IOLockAlloc();
+    if (!k->c.fence || !k->c.lock) {
+        if (k->c.fence) gsync_fence_ctx_destroy(k->c.fence);
+        if (k->c.lock) IOLockFree(k->c.lock);
+        IOFree(k, sizeof(*k));
+        return nullptr;
+    }
+    pollAdd(&k->c);
+    return k;
+}
+
+IOReturn agpu_kchan_push(AGPUKChan *k, const agpu_exec_push *p, uint32_t n, uint64_t *seq)
+{
+    Chan *c = &k->c;
+    IOReturn rc = kIOReturnSuccess;
+    IOLockLock(c->lock);
+    if (c->lost || anv_gpu_chan_error(c->nv)) rc = kIOReturnNoDevice;
+    else if (anv_gpu_chan_room(c->nv) < n + 2) rc = kIOReturnBusy;
+    else {
+        int err = anv_gpu_chan_push(c->nv, p, n, seq);
+        if (err) rc = toIOReturn(err);
+        else c->submitted = *seq;
+    }
+    IOLockUnlock(c->lock);
+    if (!rc) pollKick();
+    return rc;
+}
+
+IOReturn agpu_kchan_wait(AGPUKChan *k, uint64_t seq, uint64_t timeout_ns)
+{
+    IOReturn rc = gsync_fence_wait(k->c.fence, seq, timeout_ns);
+    if (rc == kIOReturnSuccess && gsync_fence_completed(k->c.fence) < seq) rc = kIOReturnNoDevice;   // lost
+    if (rc == kIOReturnAborted) rc = gsync_fence_is_lost(k->c.fence) ? kIOReturnNoDevice : kIOReturnAborted;
+    return rc;
+}
+
+bool agpu_kchan_done(AGPUKChan *k, uint64_t seq)
+{
+    return anv_gpu_chan_completed(k->c.nv) >= seq || anv_gpu_chan_error(k->c.nv) || gsync_fence_is_lost(k->c.fence);
+}
+
+bool agpu_kchan_lost(AGPUKChan *k) { return gsync_fence_is_lost(k->c.fence) || anv_gpu_chan_error(k->c.nv); }
+
+void agpu_kchan_close(AGPUKChan *k, uint64_t timeout_ns)
+{
+    if (!k) return;
+    Chan *c = &k->c;
+    pollRemove(c);
+    for (uint64_t t = 0; c->submitted && t < timeout_ns && !agpu_kchan_done(k, c->submitted); t += 1000000) IOSleep(1);
+    gsync_fence_ctx_destroy(c->fence);
+    IOLockFree(c->lock);
+    IOFree(k, sizeof(*k));
+}
+
 // ---- buffer objects ---------------------------------------------------------------------------------------------------
 // The memory, shared by every handle to it in any connection (BO_IMPORT) and by a connection's IOSurface cache.
 struct BoMem {
@@ -213,7 +277,7 @@ uint64_t AGPUConn::features(anv_device *dev)
     f |= AGPU_FEATURE_SYNC_TIMELINE | AGPU_FEATURE_SYNC_EXPORT | AGPU_FEATURE_SYNC_TRANSFER |
          AGPU_FEATURE_WAIT_SUBMITTED | AGPU_FEATURE_ASYNC_BIND | AGPU_FEATURE_BO_EXPORT | AGPU_FEATURE_USER_MEMORY;
     if (agpu_os_has_iosurface()) f |= AGPU_FEATURE_IOSURFACE;
-    f |= AGPU_FEATURE_SURFACE_WRITE_FENCE;          // proposed, not in 1.0 (gpuconn.h)
+    f |= AGPU_FEATURE_SURFACE_WRITE_FENCE;          // 1.1: the display waits for these (fb.cpp)
     return f;
 }
 
@@ -255,6 +319,8 @@ IOReturn AGPUConn::getParam(uint64_t p, uint64_t *v)
     case AGPU_PARAM_SYNC_MAX: *v = kSyncMax; return kIOReturnSuccess;
     case AGPU_PARAM_BIND_OPS_MAX: *v = kBindOpsMax; return kIOReturnSuccess;
     case AGPU_PARAM_BIND_ALIGN: *v = 4096; return kIOReturnSuccess;
+    case AGPU_PARAM_SURFACE_FENCE_BUDGET_NS: *v = kSurfaceFenceBudgetNs; return kIOReturnSuccess;
+    case AGPU_PARAM_SURFACE_FENCE_PENALTY_NS: *v = kSfrPenaltyNs; return kIOReturnSuccess;
     default: return conn ? toIOReturn(anv_gpu_getparam(conn, p, v)) : kIOReturnNoDevice;
     }
 }
@@ -809,7 +875,7 @@ IOReturn AGPUConn::exec(const agpu_exec *e)
     return rc;
 }
 
-// ---- surface write fences (proposed for 1.1; docs/proposal-surface-write-fence.md) ------------------------------------
+// ---- surface write fences (AnathemaGPU 1.1, GPU-INTERFACE.md 6a) ---------------------------------------------------
 // All entries are checked before any is applied (a failed call changes nothing). Which surfaces a caller may name: with
 // IOSurface lookup in this build, those it can look up in its own task (BO_FROM_IOSURFACE's check, which also gives
 // the trace ID). Without it (the default build: IOSurfaceRoot::lookupSurface is not in any header we may use) the ID is

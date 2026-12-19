@@ -124,7 +124,22 @@ From [GPU-CR 07, 09], [NV-CR 03 §2] and IOGraphics' own source:
   was registered and fires it at registration ([NV-CR 03 §2], IOFramebuffer::open order).
 - Cursor: `setCursorState` only records and returns; the hardware cursor update runs asynchronously (nv50 cursor
   channel / immediate channel). Never create a thread or thread call per event ([NV-CR 03 §2] FIELD).
-- Gamma: keep the last table and re-apply it after every mode set.
+  Implemented (Dec 2026): `kIOHardwareCursorAttribute` is true; `setCursorImage` converts with IOFramebuffer's
+  `convertCursorImage` (32-bit, up to 256x256) into one of three per-head buffers, `setCursorState` records; both only
+  arm the card's cursor timer (they may come with a spin lock held), whose job applies the newest state on the worker:
+  the image into VRAM (two buffers, the engine reads the other) with one core update (917D CONTROL/OFFSET/CONTEXT_DMA
+  CURSOR, 32/64/128/256, hot spot 0 because the position given is the image's corner), the position through the head's
+  cursor PIO channel (GK104_DISP_CURSOR, no core update, no wait), visibility with a core update. Open until a card:
+  the converted data's layout (assumed rows of `cursorWidth` host-order ARGB words) and premultiplication (assumed;
+  `anv_cursor_premult=0`); moves wait behind other worker jobs (a frame's copy, a mode set).
+- Gamma: keep the last table and re-apply it after every mode set. Implemented (Dec 2026): `setGammaTable` (1 or 3
+  channels, 2..1024 entries, 1..16 bits) is resampled to the head's output LUT, 1025 entries in
+  INTERPOLATE_1025_UNITY_RANGE (the EVO2 entry format from NVIDIA's open nvkms code, MIT), double-buffered in VRAM,
+  identity by default, sent with every mode set by the glue. The display pipe's pre/post gamma tables do not reach the
+  framebuffer: AnaScanout v1 carries no gamma, and AnathemaGA advertises one linear plane-0 table and drops the tables
+  transactions bring (pixels unchanged). With IOP gamma on (`useIOP_gamma_onIG`, spec 05) CoreDisplay sends its gamma
+  that way and not through `setGammaTable`, so a v2 of the contract needs an op for them (pre-gamma -> the head's base
+  LUT, post-gamma -> the output LUT); until then `useIOP_gamma_onIG = NO` keeps gamma on `setGammaTable`.
 - Every lock a WindowServer thread can wait on is bounded.
 
 ### 2.2 IOPresentment pipe (AnathemaGA, unchanged design)
@@ -166,6 +181,16 @@ word), so any framebuffer (AnathemaFB virtio/Intel, NVClean, AnathemaNouveau) ca
 cannot, `show` copies the IOSurface into a VRAM scan-out ring with the copy engine (one GPU copy per frame, still off
 the CPU), which is also what NVClean would do on Turing. Section 7 orders the two.
 
+Implemented (Dec 2026): the copy-engine path (`src/kext/flipcopy.{h,cpp}`). A kernel GPU connection per card with one
+GM20x copy channel (0xb0b5, the copy runlist) maps the IOSurface's wired pages (system memory, coherent) and the head's
+two VRAM pipe surfaces into its own VM; per frame one pitch-linear copy launch (plus constant-0 clears of what a
+smaller frame does not cover), the kernel's completion release after it; the worker waits for that value (the user
+client's completion thread, woken by the non-stall interrupt; 30 ms at most) and only then flips. IOSurface mappings are
+cached by (surface ID, trace ID when known, IOSurface object, descriptor), referenced and wired while cached, dropped
+after 1 s unused, when the cache is full, and when the pipe stops presenting; pipe-surface mappings go when pipestate
+frees the surface. The CPU copy remains the fallback (10-bit frames, no channel, a dead or stuck channel; up to three
+channel restarts 10 s apart; `anv_cecopy=0`).
+
 ### 2.4 Content readiness
 
 The family waits for each plane resource's last-write event before perform, but those events are only armed by
@@ -176,7 +201,7 @@ lists an IOSurface-backed BO as written. `show` waits for that point in its work
 needs the same; it is one mechanism for both.
 
 Implemented (Dec 2026): `src/kext/surffence.{h,cpp}` (the registry, driver-neutral) and the wait in fb.cpp's present
-path; the producer call is a proposed v1.1 selector, `docs/proposal-surface-write-fence.md`. Surface lifetimes around
+path; the producer call is AnathemaGPU 1.1's SURFACE_WRITE_FENCE (accepted from `docs/proposal-surface-write-fence.md`). Surface lifetimes around
 mode changes and flips: `src/kext/pipestate.h`.
 
 ## 3. The IOAccelerator and the Metal plugin

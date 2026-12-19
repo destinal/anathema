@@ -6,15 +6,19 @@ later. The end goal is a Metal-capable driver: AnathemaMetal on Mesa's NVK, thro
 NVClean) and a Darwin backend for NVK. Only nvkm, nouveau's hardware layer, is ported; nothing of Linux's DRM layer.
 
 **Status (18 Dec 2026): nothing has run on a card; no card is fitted anywhere yet.** On the host, nvkm's device init
-for GM204, our display client and the GPU user client (AnathemaGPU 1.0: buffer objects, VM_BIND with sparse ranges,
+for GM204, our display client and the GPU user client (AnathemaGPU 1.1: buffer objects, VM_BIND with sparse ranges,
 copy-engine channels and EXEC, timeline syncs) and gr with secure boot (acr on the PMU falcon loading FECS/GPCCS,
 the 3D and compute classes, GR channels) run against a fake register file, a synthetic VBIOS and stand-in firmware of
-our own (148 tests; what the fake falcons model is in `tests/host/fakefalcon.c`). Builds we distribute contain no
+our own (174 tests; what the fake falcons model is in `tests/host/fakefalcon.c`). Display-pipe frames are copied
+by the copy engine (`src/kext/flipcopy.*`, CPU copy as fallback); the heads have a hardware cursor and an output LUT
+for `setGammaTable` (host-tested method streams only). Builds we distribute contain no
 NVIDIA firmware: the kext reads NVIDIA's signed GM20x files at run time from where the installer put them, checks
 each against its pinned SHA-256, and without them runs the display only (see Firmware below). In QEMU, a
 collection with the kext boots exactly as without it (TESTPLAN Q1). See [docs/DESIGN.md](docs/DESIGN.md) and
 [docs/TESTPLAN.md](docs/TESTPLAN.md) (VFIO passthrough of a GTX 970 first, then the Dell lab). Boot args: `anv=1`
-turns the driver on; `anv_stop=probe|create|init|disp|edid`, `anv_timeout=S`, `anv_cfg=`, `anv_dbg=`.
+turns the driver on; `anv_stop=probe|create|init|disp|edid`, `anv_timeout=S`, `anv_cfg=`, `anv_dbg=`; `anv_cecopy=0`
+(display-pipe frames copied by the CPU), `anv_hwcursor=0` (software cursor), `anv_cursor_premult=0` (cursor image not
+premultiplied).
 
 ## Layout
 
@@ -26,6 +30,7 @@ turns the driver on; `anv_stop=probe|create|init|disp|edid`, `anv_timeout=S`, `a
 | `compat/` | the Linux kernel API subset nvkm needs, on `src/os/mk.h` | MIT (ported parts: see `compat/THIRD_PARTY.md`) |
 | `glue/` | GM20x chip table and the plain-C API the kext calls (`anv_*`; `anv_gpu.h` for the user client) | MIT |
 | `src/uapi/AnathemaGPU.h` | the GPU user-client interface shared with NVClean (a copy of its binding header) | MIT |
+| `src/kext/flipcopy.*` | display-pipe frames copied by the copy engine: a kernel copy channel, the IOSurface and pipe-surface mappings it caches, the CPU-copy fallback rules (host-tested on the fake) | MIT |
 | `src/kext/gpu{sync,conn,client}.*` | the user client: NVClean's sync objects (`gpusync`, copied) and user-client logic (`gpuconn`, adapted, host-tested), the IOUserClient around it (`gpuclient`) | MIT (from NVClean) |
 | `src/os/mk.h`, `src/kext/{mk,persist,barcheck}.cpp` | NVClean's OS boundary and reset-surviving record, with this driver's names (`driver_id.h`) | MIT (from NVClean) |
 | `src/kext/firmware.{c,h}`, `fwfile.cpp` | NVIDIA's firmware for nvkm: the pinned table, embedded (local builds) or runtime files, SHA-256, the degrade (Firmware below) | MIT |

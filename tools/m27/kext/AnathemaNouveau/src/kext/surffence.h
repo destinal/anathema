@@ -1,7 +1,7 @@
 // surffence.h: the surface fence registry (docs/DESIGN.md 2.4, gpu-cleanroom spec 15 2.2-2.4). For each IOSurface ID,
 // the GPU writes into it that may not have finished, as (sync object, point): set by the GPU user client when user
-// space says "this submission writes surface X; it is done at (sync, point)" (SURFACE_WRITE_FENCE, proposed for
-// AnathemaGPU 1.1: docs/proposal-surface-write-fence.md), read by the display pipe before it copies or flips a frame.
+// space says "this submission writes surface X; it is done at (sync, point)" (SURFACE_WRITE_FENCE, AnathemaGPU 1.1),
+// read by the display pipe before it copies or flips a frame.
 //
 // Why it is needed: the accelerator family waits for each plane resource's last-write event before performTransaction,
 // but only IOAccel channels arm those events. Our GPU work does not go through them, so without this a frame is shown

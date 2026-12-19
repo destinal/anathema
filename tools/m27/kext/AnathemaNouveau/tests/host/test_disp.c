@@ -10,6 +10,9 @@
  *     fake sink's DPCD shows the link configuration nvkm wrote), and the core and base channel method streams
  *     (decoded by the fake from the push buffers) carry the expected methods, checked field by field with the
  *     class headers' definitions; a flip and its completion; vblank delivery; turning the head off;
+ *   - the hardware cursor (image in VRAM and its core methods, position through the cursor PIO channel, visibility)
+ *     and the output LUT (identity by default, an IOFramebuffer table resampled to 1025 entries, re-sent with every
+ *     mode set), checked against the method streams and the LUT/cursor memory;
  *   - failure paths: link training that fails, and a core channel that never completes an update, both leave
  *     the head off and the output released.
  * The fake cannot run a display engine: nothing here shows that a picture would appear on a real card.
@@ -23,6 +26,7 @@
 #include "host.h"
 #include "tests.h"
 #include <nvhw/drf.h>
+#include <nvhw/class/cl507a.h>
 #include <nvhw/class/cl507c.h>
 #include <nvhw/class/cl507d.h>
 #include <nvhw/class/cl907c.h>
@@ -143,7 +147,9 @@ static const char *core_name(uint32_t m, char *buf)
 		{ 0x458, "HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX" }, { 0x460, "HEAD_SET_OFFSET" },
 		{ 0x468, "HEAD_SET_SIZE" }, { 0x46c, "HEAD_SET_STORAGE" }, { 0x470, "HEAD_SET_PARAMS" },
 		{ 0x474, "HEAD_SET_CONTEXT_DMAS_ISO" }, { 0x480, "HEAD_SET_CONTROL_CURSOR" },
-		{ 0x4a0, "HEAD_SET_DITHER_CONTROL (917d)" }, { 0x4b0, "HEAD_SET_VIEWPORT_POINT_IN" },
+		{ 0x4a0, "HEAD_SET_DITHER_CONTROL (917d)" }, { 0x44c, "HEAD_SET_OUTPUT_LUT_HI" },
+		{ 0x45c, "HEAD_SET_CONTEXT_DMA_LUT" }, { 0x484, "HEAD_SET_OFFSET_CURSOR" },
+		{ 0x48c, "HEAD_SET_CONTEXT_DMA_CURSOR" }, { 0x4b0, "HEAD_SET_VIEWPORT_POINT_IN" },
 		{ 0x4b8, "HEAD_SET_VIEWPORT_SIZE_IN" }, { 0x4c0, "HEAD_SET_VIEWPORT_SIZE_OUT" },
 		{ 0x4c4, "HEAD_SET_VIEWPORT_SIZE_OUT_MIN" }, { 0x4c8, "HEAD_SET_VIEWPORT_SIZE_OUT_MAX" },
 		{ 0x4d0, "HEAD_SET_BASE_CHANNEL_USAGE_BOUNDS" }, { 0x4d4, "HEAD_SET_OVERLAY_USAGE_BOUNDS" },
@@ -175,6 +181,202 @@ static void print_stream(int chid, size_t from, const char *what)
 	for (size_t i = from; i < n; i++)
 		printf("#     %-44s %08x\n", chid == 0 ? core_name(l[i].mthd, buf) : (sprintf(buf, "0x%03x", l[i].mthd), buf),
 		       l[i].data);
+}
+
+/* entry i of a live output LUT (CPU view through BAR1): { R, G, B, 0 } 16-bit */
+static void lut_at(const void *lut, int i, uint16_t *r, uint16_t *g, uint16_t *b, uint16_t *z)
+{
+	const volatile uint16_t *e = (const volatile uint16_t *)lut + i * 4;
+	*r = e[0]; *g = e[1]; *b = e[2]; *z = e[3];
+}
+
+/* the EVO 1025-entry unity-range value of a 16-bit level (black 0x6000, white 0x9ff8) */
+static uint16_t evo(uint32_t v16) { return (uint16_t)(((v16 >> 2) & ~7u) + 0x6000); }
+
+static void cursor_lut_tests(struct anv_device *dev, const struct anv_surface *s0)
+{
+	char what[512];
+	struct anv_disp_head_debug dbg;
+	size_t c0, k0;
+	int ret, ok;
+
+	printf("# --- display: output LUT and hardware cursor (head 0 lit) ---\n");
+	/* the mode set just sent the identity LUT */
+	anv_disp_debug_head(dev, 0, &dbg);
+	{
+		uint16_t r, g, b, z, r1, g1, b1, z1, rm, gm, bm, zm, re, ge, be, ze;
+		c0 = 0;
+		lut_at(dbg.lut, 0, &r, &g, &b, &z);
+		lut_at(dbg.lut, 512, &rm, &gm, &bm, &zm);
+		lut_at(dbg.lut, 1023, &r1, &g1, &b1, &z1);
+		lut_at(dbg.lut, 1024, &re, &ge, &be, &ze);
+		ok = dbg.lut && r == 0x6000 && g == 0x6000 && b == 0x6000 && !z && r1 == evo(0xffff) && g1 == r1 &&
+		     b1 == r1 && !z1 && re == r1 && rm == evo((512 * 65535 + 511) / 1023) && !(rm & 7) && !(dbg.lut_vram & 0xff);
+		snprintf(what, sizeof(what), "identity output LUT by default: 1025 entries {R,G,B,0}, black 0x%04x, entry 512 "
+			 "0x%04x, white 0x%04x (low 3 bits clear), entry 1024 = 1023; at VRAM %#llx (256-byte aligned)", r, rm, r1,
+			 (unsigned long long)dbg.lut_vram);
+		t_result(ok, what, NULL);
+	}
+	{
+		/* the mode set's core methods for it: find them in the whole log of this mode set */
+		size_t n;
+		const struct fake_disp_mthd *l = fake_disp_methods(0, &n);
+		long long lo = -1, hi = -1, ctx = -1, ub = -1;
+		for (size_t i = 0; i < n; i++) {
+			if (l[i].mthd == NV907D_HEAD_SET_OUTPUT_LUT_LO(0)) lo = l[i].data;
+			if (l[i].mthd == NV907D_HEAD_SET_OUTPUT_LUT_HI(0)) hi = l[i].data;
+			if (l[i].mthd == NV907D_HEAD_SET_CONTEXT_DMA_LUT(0)) ctx = l[i].data;
+			if (l[i].mthd == NV917D_HEAD_SET_BASE_CHANNEL_USAGE_BOUNDS(0) && l[i].data & 1) ub = l[i].data;
+		}
+		ok = lo >= 0 && NVVAL_GET((uint32_t)lo, NV907D, HEAD_SET_OUTPUT_LUT_LO, ENABLE) == 1 &&
+		     NVVAL_GET((uint32_t)lo, NV907D, HEAD_SET_OUTPUT_LUT_LO, MODE) ==
+				NV907D_HEAD_SET_OUTPUT_LUT_LO_MODE_INTERPOLATE_1025_UNITY_RANGE &&
+		     hi == (long long)(dbg.lut_vram >> 8) && ctx > 0 &&
+		     NVVAL_GET((uint32_t)ub, NV917D, HEAD_SET_BASE_CHANNEL_USAGE_BOUNDS, OUTPUT_LUT) ==
+				NV917D_HEAD_SET_BASE_CHANNEL_USAGE_BOUNDS_OUTPUT_LUT_USAGE_1025 &&
+		     NVVAL_GET((uint32_t)mval(1, 0, NV907C_SET_OUTPUT_LUT_LO), NV907C, SET_OUTPUT_LUT_LO, ENABLE) ==
+				NV907C_SET_OUTPUT_LUT_LO_ENABLE_USE_CORE_LUT;
+		snprintf(what, sizeof(what), "mode set: core OUTPUT_LUT_LO %#llx (enabled, INTERPOLATE_1025_UNITY_RANGE), "
+			 "OUTPUT_LUT_HI = VRAM >> 8, the LUT context DMA, usage bounds OUTPUT_LUT 1025; the base channel uses "
+			 "the core's LUT", lo);
+		t_result(ok, what, NULL);
+	}
+
+	/* an IOFramebuffer table: 3 x 256 16-bit entries, red inverted, green a 2.0 power, blue identity */
+	{
+		static uint16_t tab[3 * 256];
+		uint64_t old = dbg.lut_vram;
+		for (int i = 0; i < 256; i++) {
+			tab[i] = (uint16_t)((255 - i) * 0x101);
+			tab[256 + i] = (uint16_t)((uint32_t)i * i * 65535 / (255 * 255));
+			tab[512 + i] = (uint16_t)(i * 0x101);
+		}
+		c0 = mcount(0);
+		ret = anv_disp_gamma(dev, 0, 3, 256, 16, tab);
+		anv_disp_debug_head(dev, 0, &dbg);
+		uint16_t r0, g0, b0, z0, r4, g4, b4, z4, r9, g9, b9, z9;
+		lut_at(dbg.lut, 0, &r0, &g0, &b0, &z0);
+		lut_at(dbg.lut, 4, &r4, &g4, &b4, &z4);	/* table entry 1 lands on LUT entry 4 (1023 / 255 = 4.01) */
+		lut_at(dbg.lut, 1023, &r9, &g9, &b9, &z9);
+		ok = ret == 0 && dbg.lut_vram != old && r0 == evo(0xffff) && g0 == 0x6000 && b0 == 0x6000 &&
+		     r9 == 0x6000 && g9 == evo(0xffff) && b9 == evo(0xffff) &&
+		     abs((int)r4 - (int)evo(254 * 0x101)) <= 8 && abs((int)b4 - (int)evo(0x101)) <= 8 &&
+		     mval(0, c0, NV907D_HEAD_SET_OUTPUT_LUT_HI(0)) == (long long)(dbg.lut_vram >> 8) &&
+		     mval(0, c0, NV507D_UPDATE) == 0;
+		snprintf(what, sizeof(what), "setGammaTable-style table (3 x 256 x 16 bits) on the lit head: %d; written into "
+			 "the other LUT buffer (VRAM %#llx), one core update switching OUTPUT_LUT_HI to it; red inverted "
+			 "(0: %#06x, 1023: %#06x), green squared, blue identity (entry 4 %#06x)", ret,
+			 (unsigned long long)dbg.lut_vram, r0, r9, b4);
+		t_result(ok, what, NULL);
+		static uint8_t t8[2] = { 0, 255 };
+		ret = anv_disp_gamma(dev, 0, 1, 2, 8, t8);
+		anv_disp_debug_head(dev, 0, &dbg);
+		uint16_t rr, gg, bb, zz;
+		lut_at(dbg.lut, 512, &rr, &gg, &bb, &zz);
+		t_result(ret == 0 && rr == gg && gg == bb && abs((int)rr - (int)evo(0x8000)) <= 8 &&
+			 anv_disp_gamma(dev, 0, 2, 256, 16, tab) == -22 && anv_disp_gamma(dev, 0, 3, 1, 16, tab) == -22,
+			 "a one-channel 8-bit table of 2 entries is interpolated to 1024 for all three channels; 2 channels or "
+			 "1 entry are refused", NULL);
+		anv_disp_gamma(dev, 0, 3, 256, 16, tab);	/* kept for the mode set below */
+	}
+
+	/* the cursor: a 40x24 premultiplied image -> the 64x64 size, padded transparent */
+	{
+		static uint32_t img[24 * 48];
+		for (int y = 0; y < 24; y++)
+			for (int x = 0; x < 48; x++)
+				img[y * 48 + x] = x < 40 ? 0xff000000u | (uint32_t)(y << 8) | (uint32_t)x : 0xdeadbeefu;
+		c0 = mcount(0);
+		ret = anv_disp_cursor_image(dev, 0, img, 40, 24, 48 * 4, 1);
+		anv_disp_debug_head(dev, 0, &dbg);
+		const volatile uint32_t *ci = dbg.cursor;
+		ok = ret == 0 && dbg.cursor_size == 64 && ci && ci[0] == 0xff000000u && ci[5 * 64 + 39] == (0xff000000u | 5 << 8 | 39) &&
+		     ci[5 * 64 + 40] == 0 && ci[24 * 64] == 0 && ci[63 * 64 + 63] == 0 && mcount(0) == c0 && !dbg.cursor_shown;
+		snprintf(what, sizeof(what), "cursor image 40x24 (rows of 48 pixels): %d; in VRAM as 64x64 A8R8G8B8 (pitch 256), "
+			 "the rest transparent; not visible yet: no core methods", ret);
+		t_result(ok, what, NULL);
+	}
+	{
+		c0 = mcount(0);
+		ret = anv_disp_cursor_set(dev, 0, 100, -7, 1);
+		anv_disp_debug_head(dev, 0, &dbg);
+		k0 = dbg.cursor_chid >= 0 ? mcount(dbg.cursor_chid) : 0;
+		long long pos = dbg.cursor_chid >= 0 ? mval(dbg.cursor_chid, 0, NV507A_SET_CURSOR_HOT_SPOT_POINT_OUT) : -1;
+		long long upd = dbg.cursor_chid >= 0 ? mval(dbg.cursor_chid, 0, NV507A_UPDATE) : -1;
+		long long cc = mval(0, c0, NV917D_HEAD_SET_CONTROL_CURSOR(0)), off = mval(0, c0, NV917D_HEAD_SET_OFFSET_CURSOR(0));
+		ok = ret == 0 && dbg.cursor_chid == 13 && pos == (long long)(0xfff9u << 16 | 100) && upd == 0 && k0 == 2 && dbg.cursor_shown &&
+		     NVVAL_GET((uint32_t)cc, NV917D, HEAD_SET_CONTROL_CURSOR, ENABLE) == 1 &&
+		     NVVAL_GET((uint32_t)cc, NV917D, HEAD_SET_CONTROL_CURSOR, FORMAT) == NV917D_HEAD_SET_CONTROL_CURSOR_FORMAT_A8R8G8B8 &&
+		     NVVAL_GET((uint32_t)cc, NV917D, HEAD_SET_CONTROL_CURSOR, SIZE) == NV917D_HEAD_SET_CONTROL_CURSOR_SIZE_W64_H64 &&
+		     NVVAL_GET((uint32_t)cc, NV917D, HEAD_SET_CONTROL_CURSOR, HOT_SPOT_X) == 0 &&
+		     NVVAL_GET((uint32_t)cc, NV917D, HEAD_SET_CONTROL_CURSOR, COMPOSITION) ==
+				NV917D_HEAD_SET_CONTROL_CURSOR_COMPOSITION_PREMULT_ALPHA_BLEND &&
+		     off == (long long)(dbg.cursor_vram >> 8) && mval(0, c0, NV917D_HEAD_SET_CONTEXT_DMA_CURSOR(0)) > 0 &&
+		     mval(0, c0, NV507D_UPDATE) == 0;
+		snprintf(what, sizeof(what), "cursor shown at (100, -7): the cursor channel (GK104_DISP_CURSOR, PIO chid %d) "
+			 "gets SET_CURSOR_HOT_SPOT_POINT_OUT %#llx (signed 16-bit X, Y) and UPDATE; one core update enables it "
+			 "(CONTROL_CURSOR %#llx: A8R8G8B8 64x64, hot spot 0, premultiplied blend; OFFSET_CURSOR = VRAM >> 8)",
+			 dbg.cursor_chid, pos, cc);
+		t_result(ok, what, NULL);
+	}
+	{
+		c0 = mcount(0);
+		k0 = mcount(13);
+		for (int i = 0; i < 50; i++)
+			anv_disp_cursor_set(dev, 0, 200 + i, 300, 1);
+		long long pos = mval(13, k0, NV507A_SET_CURSOR_HOT_SPOT_POINT_OUT);
+		ok = mcount(0) == c0 && mcount(13) == k0 + 100 && pos == (long long)(300u << 16 | 249);
+		snprintf(what, sizeof(what), "50 moves: 50 position writes + UPDATEs on the cursor channel only (last %#llx), "
+			 "no core method", pos);
+		t_result(ok, what, NULL);
+		ret = anv_disp_cursor_set(dev, 0, 249, 300, 0);
+		long long cc = mval(0, c0, NV917D_HEAD_SET_CONTROL_CURSOR(0));
+		anv_disp_debug_head(dev, 0, &dbg);
+		t_result(ret == 0 && NVVAL_GET((uint32_t)cc, NV917D, HEAD_SET_CONTROL_CURSOR, ENABLE) == 0 && !dbg.cursor_shown,
+			 "hidden: one core update disabling CONTROL_CURSOR", NULL);
+		static uint32_t big[256 * 256];
+		for (int i = 0; i < 256 * 256; i++)
+			big[i] = 0x80808080u;
+		anv_disp_cursor_set(dev, 0, 10, 10, 1);
+		c0 = mcount(0);
+		uint64_t before = dbg.cursor_vram;
+		ret = anv_disp_cursor_image(dev, 0, big, 200, 130, 256 * 4, 0);
+		anv_disp_debug_head(dev, 0, &dbg);
+		cc = mval(0, c0, NV917D_HEAD_SET_CONTROL_CURSOR(0));
+		ok = ret == 0 && dbg.cursor_size == 256 && dbg.cursor_vram != before &&
+		     mval(0, c0, NV917D_HEAD_SET_OFFSET_CURSOR(0)) == (long long)(dbg.cursor_vram >> 8) &&
+		     NVVAL_GET((uint32_t)cc, NV917D, HEAD_SET_CONTROL_CURSOR, SIZE) == NV917D_HEAD_SET_CONTROL_CURSOR_SIZE_W256_H256 &&
+		     NVVAL_GET((uint32_t)cc, NV917D, HEAD_SET_CONTROL_CURSOR, COMPOSITION) ==
+				NV917D_HEAD_SET_CONTROL_CURSOR_COMPOSITION_ALPHA_BLEND &&
+		     anv_disp_cursor_image(dev, 0, big, 257, 10, 257 * 4, 0) == -22;
+		snprintf(what, sizeof(what), "a new image while shown (200x130, straight alpha): written into the other image "
+			 "buffer, one core update to it (256x256, alpha blend); 257 wide is refused");
+		t_result(ok, what, NULL);
+	}
+	/* a mode set brings both back: the LUT table (re-sent from the kept table) and the visible cursor */
+	c0 = mcount(0);
+	ret = anv_disp_modeset(dev, 0, 0, &mode_1080p, s0);
+	anv_disp_debug_head(dev, 0, &dbg);
+	{
+		uint16_t r0, g0, b0, z0;
+		lut_at(dbg.lut, 0, &r0, &g0, &b0, &z0);
+		long long cc = mval(0, c0, NV917D_HEAD_SET_CONTROL_CURSOR(0));
+		ok = ret == 0 && r0 == evo(0xffff) && g0 == 0x6000 &&
+		     mval(0, c0, NV907D_HEAD_SET_OUTPUT_LUT_HI(0)) == (long long)(dbg.lut_vram >> 8) &&
+		     NVVAL_GET((uint32_t)cc, NV917D, HEAD_SET_CONTROL_CURSOR, ENABLE) == 1 &&
+		     mval(0, c0, NV917D_HEAD_SET_OFFSET_CURSOR(0)) == (long long)(dbg.cursor_vram >> 8);
+		snprintf(what, sizeof(what), "mode set again: the kept gamma table (red inverted) and the shown cursor are in "
+			 "the same core update as the mode: %d", ret);
+		t_result(ok, what, NULL);
+	}
+	anv_disp_gamma(dev, 0, 0, 0, 0, NULL);
+	anv_disp_debug_head(dev, 0, &dbg);
+	{
+		uint16_t r0, g0, b0, z0;
+		lut_at(dbg.lut, 0, &r0, &g0, &b0, &z0);
+		t_result(r0 == 0x6000 && g0 == 0x6000, "a NULL table puts the identity back", NULL);
+	}
+	anv_disp_cursor_set(dev, 0, 0, 0, 0);
 }
 
 static int wait_for(volatile int *v, int want)
@@ -405,6 +607,8 @@ void disp_tests(struct anv_device *dev, struct fake_gpu *g)
 	ret = fake_disp_vblank(0);
 	t_result(ret == -1 && vblanks == 1, "vblank disabled: nvkm masked the interrupt, no callback", NULL);
 
+	cursor_lut_tests(dev, &s1);
+
 	printf("# --- display: off, failure paths ---\n");
 	c0 = mcount(0);
 	ret = anv_disp_off(dev, 0);
@@ -432,8 +636,37 @@ void disp_tests(struct anv_device *dev, struct fake_gpu *g)
 		 "off (flip %d)", ret, anv_disp_flip(dev, 1, &s0, &seq));
 	t_result(ret == -110 && anv_disp_flip(dev, 1, &s0, &seq) == -22, what, NULL);
 
+	/* a cursor asked for on a dark head, before it has an image: recorded only */
+	{
+		struct anv_disp_head_debug dbg;
+		ret = anv_disp_cursor_set(dev, 1, 5, 6, 1);
+		anv_disp_debug_head(dev, 1, &dbg);
+		t_result(ret == 0 && dbg.cursor_chid < 0 && !dbg.cursor_shown,
+			 "cursor shown on dark head 1 before any image: recorded (no cursor channel, nothing sent)", NULL);
+	}
 	c0 = mcount(0);
 	ret = anv_disp_modeset(dev, 1, 1, &mode_1080p, &s1);
+	{
+		struct anv_disp_head_debug dbg;
+		static uint32_t img[32 * 32];
+		size_t k1 = mcount(0);
+		for (int i = 0; i < 32 * 32; i++)
+			img[i] = 0xff00ff00u;
+		anv_disp_debug_head(dev, 1, &dbg);
+		long long pos = dbg.cursor_chid >= 0 ? mval(dbg.cursor_chid, 0, NV507A_SET_CURSOR_HOT_SPOT_POINT_OUT) : -1;
+		int chid = dbg.cursor_chid, shown0 = dbg.cursor_shown;
+		int r2 = anv_disp_cursor_image(dev, 1, img, 32, 32, 128, 1);
+		anv_disp_debug_head(dev, 1, &dbg);
+		long long cc = mval(0, k1, NV917D_HEAD_SET_CONTROL_CURSOR(1));
+		snprintf(what, sizeof(what), "its mode set makes head 1's cursor channel (chid %d) and sends the recorded "
+			 "position (%#llx), nothing shown without an image; the first image (32x32) then shows it with one core "
+			 "update (CONTROL_CURSOR(1) %#llx)", chid, pos, cc);
+		t_result(ret == 0 && chid == 14 && pos == (6 << 16 | 5) && !shown0 && r2 == 0 && dbg.cursor_shown &&
+			 dbg.cursor_size == 32 && NVVAL_GET((uint32_t)cc, NV917D, HEAD_SET_CONTROL_CURSOR, ENABLE) == 1 &&
+			 NVVAL_GET((uint32_t)cc, NV917D, HEAD_SET_CONTROL_CURSOR, SIZE) ==
+				NV917D_HEAD_SET_CONTROL_CURSOR_SIZE_W32_H32, what, NULL);
+		anv_disp_cursor_set(dev, 1, 0, 0, 0);
+	}
 	{
 		/* GM20x routes any SOR to any output (DCB 4.1 crossbar): nvkm picked the first free one and wrote the
 		 * route for the HDMI output's pad (0x612308 + 0x100 per DCB OR bit, low nibble = SOR + 1) */

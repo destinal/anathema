@@ -18,10 +18,12 @@
 //
 // The display pipe (AnathemaAccel's AnathemaGA and AnathemaAGDC, DESIGN.md 1.2, 2.2-2.3): every head answers the
 // AnaScanoutOps contract (fb.h). Frames from WindowServer's pipe are IOSurfaces in system memory, which this display
-// engine does not scan out yet, so the first version copies each one with the CPU into one of two pipe surfaces of the
-// head in VRAM and flips the head's base channel to it (one flip in flight per head; the IOSurface of the frame on
-// screen is kept until the next flip lands). The copy and the flip run on the card's worker, never on the caller's
-// thread. The accelerator's VBL comes from nvkm's vblank event through the 'vbl ' registrations below.
+// engine does not scan out, so each one is copied into one of two pipe surfaces of the head in VRAM by the card's copy
+// engine (a kernel copy channel, flipcopy.h), and the head's base channel is flipped to it once the copy's completion
+// value is reached (one flip in flight per head; the IOSurface of the frame on screen is kept until the next flip
+// lands). The CPU copy stays as the fallback (no channel, a 10-bit frame, a failed channel; boot-arg anv_cecopy=0
+// forces it). The copy and the flip run on the card's worker, never on the caller's thread. The accelerator's VBL
+// comes from nvkm's vblank event through the 'vbl ' registrations below.
 //
 // Display work (mode sets, hot-plug, vblank enables) runs on one worker thread per card, so nvkm's display calls never
 // overlap. Callers on WindowServer's paths post a job and wait a bounded time; nothing here waits unbounded on such a
@@ -47,6 +49,8 @@
 #include "fb.h"
 #include "pipestate.h"
 #include "surffence.h"
+#include "gpuconn.h"
+#include "flipcopy.h"
 #include "../../glue/anv_disp.h"
 
 // The instance sizes of the classes we subclass or call, from the 27.3 kernel debug kit (as NVClean). Headers that
@@ -65,10 +69,13 @@ static const uint32_t kModesetWaitMs = 10000;   // WindowServer's thread waits t
 static const uint32_t kFlipWaitMs = 50, kFlipGiveUpMs = 500, kFlipPollUs = 8000;
 // A frame's content (the GPU writes into its IOSurface, surffence.h): the worker waits at most kFrameBudgetMs from
 // show() for them, in slices, letting other display work run in between; then the frame is shown as it is and the
-// late writer is not waited for again for a second. Three refresh periods at 60 Hz, well inside the family's 300 ms
-// transaction watchdog (gpu-cleanroom spec 15 2.3).
-static const uint32_t kFrameBudgetMs = 50;
+// late writer is not waited for again for a second. The budget is what GETPARAM SURFACE_FENCE_BUDGET_NS tells user
+// space (AnathemaGPU 1.1, gpuconn.h).
+static const uint32_t kFrameBudgetMs = (uint32_t)(kSurfaceFenceBudgetNs / 1000000);
 static const uint64_t kContentSliceNs = 2000000;
+// The copy engine's copy of a frame: the worker waits this long for its completion value before it flips; a copy that
+// takes longer fails the channel over to the CPU copy (flipcopy.h). A 3840x2160 frame over PCIe 3 takes a few ms.
+static const uint64_t kCopyWaitNs = 30000000ULL;
 static_assert(kFlipGiveUpMs * 1000000ULL == kPsFrameGiveUpNs, "pipestate.h gives frames up after the same time");
 enum { kErrTimedOut = -60, kErrNoDev = -19, kErrInval = -22, kErrCanceled = -89, kErrBusy = -16 };
 
@@ -84,7 +91,8 @@ struct DispJob {
     bool done, queued, isStatic, abandoned;
     int refs;
 };
-enum { kJobModeset = 1, kJobHotplug, kJobVblank, kJobPresent, kJobFlipCheck, kJobReap };
+enum { kJobModeset = 1, kJobHotplug, kJobVblank, kJobPresent, kJobFlipCheck, kJobReap, kJobCursor };
+enum : uint32_t { kGammaMax = 1024 };     // entries per channel setGammaTable takes (the output LUT resamples to 1024)
 
 // What the card's framebuffers share: the device, the outputs, the worker. Owned by head 0.
 struct Disp {
@@ -104,6 +112,14 @@ struct Disp {
     volatile uint32_t hotplugMask;      // outputs with a hot-plug event not yet handled
     mk_timer *vblTimer;                 // setInterruptState may come with a spin lock held: the job is queued from here
     mk_timer *flipTimer;                // looks at flips in flight again (when no vblank event says so)
+    FlipCopy *fc;                       // the copy channel for pipe frames (worker only; made on the first frame)
+    bool cpuCopiesOnly;                 // boot-arg anv_cecopy=0
+    // the hardware cursor and gamma: IOFramebuffer's calls record and arm this timer (they may come with a spin lock
+    // held), the timer queues cursorJob, the worker applies every head's pending state (cursorRun)
+    mk_timer *cursorTimer;
+    DispJob cursorJob;
+    bool hwCursor;                      // boot-arg anv_hwcursor=0: IOFramebuffer draws the cursor in software
+    bool cursorPremult;                 // boot-arg anv_cursor_premult=0: the image's colour is not premultiplied
     volatile bool callbacks;
 };
 
@@ -154,9 +170,17 @@ class AnathemaNouveauFB : public IOFramebuffer {
     volatile uint64_t dispatcher;
     bool vblHw;                         // the worker's view of nvkm's vblank enable for this head
     uint64_t vblCount;
-    // recorded only (no hardware cursor, no gamma in nvkm's interface yet)
-    uint16_t gamma[3 * 256];
-    uint32_t gammaChannels, gammaCount;
+    // Gamma (setGammaTable) and the hardware cursor (setCursorImage/setCursorState): recorded under curLock, a spin
+    // lock, and applied by the worker (cursorRun): never an nvkm call or a wait on the caller's thread, never a thread
+    // or a thread call per event. The glue keeps both per head and sends them again with every mode set.
+    IOSimpleLock *curLock;
+    uint16_t *gamma, *gammaWork;        // 3 x kGammaMax 16-bit entries: pending (curLock), the worker's copy
+    uint32_t gammaCount;
+    bool gammaDirty;
+    uint32_t *curBuf[3];                // ANV_CURSOR_MAX^2 A8R8G8B8 each: one ready, one being uploaded, one being filled
+    uint32_t curW[3], curH[3];
+    int curReady, curUsing, curFilling; // indices into curBuf, -1 none (curLock)
+    bool curImgDirty, curStateDirty;
     int32_t cursorX, cursorY;
     bool cursorVisible;
 
@@ -184,6 +208,9 @@ class AnathemaNouveauFB : public IOFramebuffer {
     void vblank();
     bool vblWanted();
     void publishMode();
+    // gamma and cursor (worker)
+    void cursorRun();
+    void cursorKick();
     // display pipe (worker)
     void presentRun();
     void pipeShutdown();
@@ -352,8 +379,17 @@ bool AnathemaNouveauFB::setUp(Disp *disp, uint32_t index)
     presentJob.isStatic = true;
     lock = IOLockAlloc();
     irqLock = IOSimpleLockAlloc();
+    curLock = IOSimpleLockAlloc();
     announceTimer = mk_timer_alloc(announceLater, this);
-    if (!lock || !irqLock || !announceTimer) return false;
+    if (!lock || !irqLock || !curLock || !announceTimer) return false;
+    curReady = curUsing = curFilling = -1;
+    gamma = IONew(uint16_t, 3 * kGammaMax);
+    gammaWork = IONew(uint16_t, 3 * kGammaMax);
+    // the cursor images are allocated here, not in setCursorImage (which may come with a spin lock held)
+    for (int i = 0; d->hwCursor && i < 3; i++) {
+        curBuf[i] = (uint32_t *)IOMalloc(ANV_CURSOR_MAX * ANV_CURSOR_MAX * 4);
+        if (!curBuf[i]) { mk_log("head %u: no memory for cursor images: software cursor", head); break; }
+    }
     // an offline head still answers with a mappable aperture; contiguous, so one physical range describes it
     placeholder = mk_dma_alloc((uint64_t)kOfflineW * kOfflineH * 4, 1, MK_CACHE_WC, 64);
     if (!placeholder) mk_log("head %u: no memory for the offline surface", head);
@@ -413,6 +449,7 @@ struct DispOps {
     static void vblankCb(void *arg, uint32_t head, uint64_t time_ns);
     static void hotplugCb(void *arg, uint32_t output);
     static void vblTimer(void *arg);
+    static void cursorTimer(void *arg);
     static void flipTimer(void *arg);
     static void flipChecks(Disp *d);
     static int up(void *ctx, anv_device *dev);
@@ -541,6 +578,9 @@ void DispOps::run(Disp *d, DispJob *j)
         break;
     case kJobReap:
         break;
+    case kJobCursor:
+        for (uint32_t h = 0; h < d->nfb; h++) d->fb[h]->cursorRun();
+        break;
     }
     // what a job (or a notification on another thread) let go of: freed here, where nvkm's display calls run
     for (uint32_t h = 0; h < d->nfb; h++) d->fb[h]->reapNow();
@@ -604,6 +644,12 @@ void DispOps::vblTimer(void *arg)
 {
     Disp *d = (Disp *)arg;
     post(d, &d->vblJob);
+}
+
+void DispOps::cursorTimer(void *arg)
+{
+    Disp *d = (Disp *)arg;
+    post(d, &d->cursorJob);
 }
 
 // ---- connectors ------------------------------------------------------------------------------------------------------
@@ -819,7 +865,10 @@ void AnathemaNouveauFB::reapNow()
     IOLockLock(lock);
     uint32_t n = ps.reap(f, kPsMaxSurf);
     IOLockUnlock(lock);
-    for (uint32_t i = 0; i < n; i++) anv_disp_surface_free(d->dev, &f[i]);
+    for (uint32_t i = 0; i < n; i++) {
+        if (d->fc) d->fc->forget(f[i]);
+        anv_disp_surface_free(d->dev, &f[i]);
+    }
 }
 
 void AnathemaNouveauFB::goOffline()
@@ -1295,14 +1344,10 @@ bool AnathemaNouveauFB::pipeBuffers(const anv_surface &con)
     return true;
 }
 
-// The frame's pixels into a pipe surface (VRAM through the BAR1 mapping, write-combined): what does not fit is cut, what
-// the frame does not cover is black.
-//
-// LATER (DESIGN.md 2.3, section 7): this CPU copy is the first version only. It goes once the GPU core can do either
-// of: a copy-engine copy from the IOSurface's pages into the pipe surface (nvkm's ce on a channel of the user-client
-// work, one GPU copy per frame, also NVClean's plan on Turing), or scan-out straight from the IOSurface's pages (a
-// base-channel context DMA over system memory; open whether GM204 keeps up at 4K over PCIe). Both keep the rest of this
-// path as it is: show, the flip, done.
+// The CPU copy of a frame into a pipe surface (VRAM through the BAR1 mapping, write-combined): what does not fit is cut,
+// what the frame does not cover is black. The fallback for the copy engine's copy (flipcopy.h), which does the same
+// for 8-bit frames; 10-bit frames are cut to 8 bits here only. (Scan-out straight from the IOSurface's pages, a
+// base-channel context DMA over system memory, stays open: DESIGN.md 2.3.)
 static bool copyFrame(const AnaScanoutFrame &f, const anv_surface &dst)
 {
     IOMemoryMap *map = f.md->map();
@@ -1333,6 +1378,65 @@ static bool copyFrame(const AnaScanoutFrame &f, const anv_surface &dst)
     for (uint32_t y = rows; y < dst.height; y++) memset(out + (size_t)y * dst.pitch, 0, (size_t)dst.width * 4);
     map->release();
     return true;
+}
+
+// ---- the copy engine's side (flipcopy.h): the frame's IOSurface wired across frames ----
+// GM20x addresses 40 bits of system memory (as gpuclient.cpp)
+static const uint64_t kDmaMask = 0x000000FFFFFFF000ULL;
+struct FcCookie { OSObject *surface; IOMemoryDescriptor *md; };
+
+#ifdef ANV_IOSURFACE_IMPORT
+extern "C" uint64_t sfc_getTraceID(const void *s) asm(ANV_IOSURFACE_TRACE_SYM);
+static uint64_t frameTrace(const AnaScanoutFrame &f) { return f.surface ? sfc_getTraceID(f.surface) : 0; }
+#else
+// the trace getter is not known to this build (gpuclient.cpp): the IOSurface object and its descriptor, which the
+// cache keeps referenced, tell surfaces with a recycled ID apart instead
+static uint64_t frameTrace(const AnaScanoutFrame &) { return 0; }
+#endif
+
+// The IOSurface and its descriptor stay referenced and the pages wired while the mapping is cached.
+static IOReturn fcWire(void *, const AnaScanoutFrame &f, FcWired *out)
+{
+    IOMemoryDescriptor *md = f.md;
+    uint64_t len = md ? md->getLength() : 0;
+    if (!len || !f.surface) return kIOReturnBadArgument;
+    uint64_t n = (len + 4095) / 4096;
+    FcCookie *c = IONew(FcCookie, 1);
+    uint64_t *pages = IONew(uint64_t, n);
+    if (!c || !pages) {
+        if (c) IODelete(c, FcCookie, 1);
+        if (pages) IODelete(pages, uint64_t, n);
+        return kIOReturnNoMemory;
+    }
+    IOReturn rc = md->prepare();
+    if (rc) { IODelete(c, FcCookie, 1); IODelete(pages, uint64_t, n); return rc; }
+    for (uint64_t i = 0; i < n && !rc; i++) {
+        addr64_t pa = md->getPhysicalSegment(i * 4096, nullptr, kIOMemoryMapperNone);
+        if (!pa || (pa & 0xfff) || (pa & ~kDmaMask & ~0xfffULL)) rc = kIOReturnUnsupported;
+        else pages[i] = pa;
+    }
+    if (rc) { md->complete(); IODelete(c, FcCookie, 1); IODelete(pages, uint64_t, n); return rc; }
+    f.surface->retain();
+    md->retain();
+    c->surface = f.surface;
+    c->md = md;
+    out->pages = pages;
+    out->npages = n;
+    out->cookie = c;
+    return kIOReturnSuccess;
+}
+
+static void fcUnwire(void *, FcWired *w)
+{
+    FcCookie *c = (FcCookie *)w->cookie;
+    if (c) {
+        c->md->complete();
+        c->md->release();
+        c->surface->release();
+        IODelete(c, FcCookie, 1);
+    }
+    if (w->pages) IODelete(w->pages, uint64_t, w->npages);
+    *w = FcWired();
 }
 
 // Waits for the frame's content (the GPU writes the registry listed at show), at most kFrameBudgetMs after show, in
@@ -1383,6 +1487,9 @@ void AnathemaNouveauFB::presentRun()
 
     if (next == PipeState::kBack) {
         if (!dev) return;
+        // the pipe stopped presenting (or the accelerator copies into the console now): the IOSurfaces it showed are
+        // let go, so a WindowServer that went away does not stay wired here
+        if (d->fc) d->fc->flush();
         // back to the console surface (the pipe closed, or the accelerator copies into it now)
         if (!flipSettle(kFlipWaitMs)) {
             // asked again: flipCheck gives the flip up after kFlipGiveUpMs, so this ends
@@ -1430,7 +1537,23 @@ void AnathemaNouveauFB::presentRun()
     IOLockUnlock(lock);
     if (t < 0) { dropWork("no pipe surfaces"); return; }
     uint64_t t0 = mk_now_ns();
-    if (!copyFrame(fr.f, dst)) { dropWork("IOSurface not mappable"); return; }
+    // the copy engine first; the flip below goes out only once its completion value is reached (copy() waits for it,
+    // bounded); anything else is copied by the CPU
+    bool engine = false;
+    if (!d->cpuCopiesOnly && FlipCopy::frameOk(fr.f, dst)) {
+        if (!d->fc) d->fc = FlipCopy::create(dev, FcOsOps{ this, fcWire, fcUnwire });
+        if (d->fc && !d->fc->givenUp()) {
+            d->fc->collect(t0, false);
+            IOReturn cr = d->fc->copy(fr.f, frameTrace(fr.f), dst, kCopyWaitNs, t0);
+            engine = cr == kIOReturnSuccess;
+            static uint32_t cpuLogged;
+            if (!engine && cr != kIOReturnNotReady && (cpuLogged++ < 8 || cpuLogged % 600 == 0))
+                mk_log("head %u: frame %llu (surface %u): copy engine %s (%#x): the CPU copies it (%u such)", head,
+                       fr.f.seq, fr.f.sid, cr == kIOReturnTimeout ? "did not finish" : cr == kIOReturnNoDevice ?
+                       "channel failed" : "could not take it", cr, cpuLogged);
+        }
+    }
+    if (!engine && !copyFrame(fr.f, dst)) { dropWork("IOSurface not mappable"); return; }
     uint64_t t1 = mk_now_ns();
     uint64_t seq = 0;
     int r = anv_disp_flip(dev, head, &dst, &seq);
@@ -1445,8 +1568,8 @@ void AnathemaNouveauFB::presentRun()
     IOLockUnlock(lock);
     static uint32_t logged;
     if (logged++ < 4 || logged % 3600 == 0)
-        mk_log("head %u: frame %llu (surface %u, %ux%u) copied in %llu us, flip %llu", head, fr.f.seq, fr.f.sid, fr.f.w,
-               fr.f.h, (t1 - t0) / 1000, seq);
+        mk_log("head %u: frame %llu (surface %u, %ux%u) copied by the %s in %llu us, flip %llu", head, fr.f.seq, fr.f.sid,
+               fr.f.w, fr.f.h, engine ? "copy engine" : "CPU", (t1 - t0) / 1000, seq);
     if (!seq) flipLanded(false);
     else if (d->flipTimer) mk_timer_arm(d->flipTimer, kFlipPollUs);
 }
@@ -1463,7 +1586,10 @@ void AnathemaNouveauFB::pipeShutdown()
     IOLockUnlock(lock);
     ps.finish(o);
     if (o.done) frameEvent(o.done);
-    for (uint32_t i = 0; d->dev && i < n; i++) anv_disp_surface_free(d->dev, &f[i]);
+    for (uint32_t i = 0; d->dev && i < n; i++) {
+        if (d->fc) d->fc->forget(f[i]);
+        anv_disp_surface_free(d->dev, &f[i]);
+    }
 }
 
 // -- the table --
@@ -1577,6 +1703,11 @@ bool AnathemaNouveauFB::start(IOService *provider)
     disp->pci = pci;
     disp->fb[0] = this;
     disp->nfb = 1;
+    disp->cpuCopiesOnly = !mk_boot_arg(DRV_ARG("cecopy"), 1);
+    disp->hwCursor = mk_boot_arg(DRV_ARG("hwcursor"), 1) != 0;
+    disp->cursorPremult = mk_boot_arg(DRV_ARG("cursor_premult"), 1) != 0;
+    disp->cursorJob.kind = kJobCursor;
+    disp->cursorJob.isStatic = true;
     disp->hotplugJob.kind = kJobHotplug;
     disp->hotplugJob.isStatic = true;
     disp->vblJob.kind = kJobVblank;
@@ -1588,9 +1719,11 @@ bool AnathemaNouveauFB::start(IOService *provider)
     disp->q = mk_mutex_alloc();
     disp->vblTimer = mk_timer_alloc(DispOps::vblTimer, disp);
     disp->flipTimer = mk_timer_alloc(DispOps::flipTimer, disp);
-    if (!disp->q || !disp->vblTimer || !disp->flipTimer || !setUp(disp, 0)) {
+    disp->cursorTimer = mk_timer_alloc(DispOps::cursorTimer, disp);
+    if (!disp->q || !disp->vblTimer || !disp->flipTimer || !disp->cursorTimer || !setUp(disp, 0)) {
         if (disp->vblTimer) mk_timer_free(disp->vblTimer);
         if (disp->flipTimer) mk_timer_free(disp->flipTimer);
+        if (disp->cursorTimer) mk_timer_free(disp->cursorTimer);
         if (disp->q) mk_mutex_free(disp->q);
         IOFree(disp, sizeof(Disp));
         d = nullptr;
@@ -1792,6 +1925,7 @@ int DispOps::up(void *ctx, anv_device *dev)
         mk_log("no display worker: mode changes and hot-plug will not work");
     } else if (anv_disp_set_callbacks(dev, vblankCb, hotplugCb, d) == 0) {
         d->callbacks = true;
+        post(d, &d->cursorJob);         // gamma or a cursor recorded before nvkm was up
     } else {
         mk_log("nvkm took no display callbacks: no vblank or hot-plug");
     }
@@ -1831,11 +1965,13 @@ void AnathemaNouveauFB::stop(IOService *provider)
         DispOps::stopWorker(d);
         if (d->vblTimer) mk_timer_cancel_wait(d->vblTimer);
         if (d->flipTimer) mk_timer_cancel_wait(d->flipTimer);
+        if (d->cursorTimer) mk_timer_cancel_wait(d->cursorTimer);
         // the pipe surfaces go before nvkm does, and the IOSurfaces kept for the screen are let go
         for (uint32_t h = 0; h < d->nfb; h++) {
             if (d->fb[h]->announceTimer) mk_timer_cancel_wait(d->fb[h]->announceTimer);
             d->fb[h]->pipeShutdown();
         }
+        if (d->fc) { d->fc->destroy(); d->fc = nullptr; }  // its channel and mappings before nvkm goes
         for (uint32_t h = d->nfb; h-- > 1;) {
             AnathemaNouveauFB *f = d->fb[h];
             d->nfb = h;
@@ -1859,8 +1995,13 @@ void AnathemaNouveauFB::free()
     if (placeholder) { mk_dma_free(placeholder); placeholder = nullptr; }
     if (lock) { IOLockFree(lock); lock = nullptr; }
     if (irqLock) { IOSimpleLockFree(irqLock); irqLock = nullptr; }
+    if (curLock) { IOSimpleLockFree(curLock); curLock = nullptr; }
+    if (gamma) { IODelete(gamma, uint16_t, 3 * kGammaMax); gamma = nullptr; }
+    if (gammaWork) { IODelete(gammaWork, uint16_t, 3 * kGammaMax); gammaWork = nullptr; }
+    for (auto &b : curBuf) if (b) { IOFree(b, ANV_CURSOR_MAX * ANV_CURSOR_MAX * 4); b = nullptr; }
     if (isOwner && d) {
         if (d->vblTimer) mk_timer_free(d->vblTimer);
+        if (d->cursorTimer) mk_timer_free(d->cursorTimer);
         if (d->flipTimer) mk_timer_free(d->flipTimer);
         if (d->q) mk_mutex_free(d->q);
         IOFree(d, sizeof(Disp));
@@ -2042,8 +2183,8 @@ IOReturn AnathemaNouveauFB::getTimingInfoForDisplayMode(IODisplayModeID id, IOTi
 
 IOReturn AnathemaNouveauFB::getAttribute(IOSelect attribute, uintptr_t *value)
 {
-    if (attribute == kIOHardwareCursorAttribute) {      // IOFramebuffer draws the cursor in software
-        if (value) *value = 0;
+    if (attribute == kIOHardwareCursorAttribute) {      // the head's cursor (glue/anv_disp.h), unless switched off
+        if (value) *value = d && d->hwCursor && curBuf[2] ? 1 : 0;
         return kIOReturnSuccess;
     }
     return IOFramebuffer::getAttribute(attribute, value);
@@ -2115,30 +2256,130 @@ IOReturn AnathemaNouveauFB::getDDCBlock(IOIndex, UInt32 block, IOSelect, IOOptio
 }
 
 // Kept, not applied: nvkm's display interface has no LUT yet. Re-applied after every mode set once it has.
+// ---- gamma and the hardware cursor -----------------------------------------------------------------------------------
+// Recorded here, applied by the worker (cursorRun, through the card's cursor timer: these may come with a spin lock
+// held, where a job cannot be queued directly). The output LUT takes the table resampled to 1025 entries and keeps it
+// across mode sets; identity until a table comes.
+
+void AnathemaNouveauFB::cursorKick()
+{
+    if (d && d->cursorTimer) mk_timer_arm(d->cursorTimer, 0);
+}
+
 IOReturn AnathemaNouveauFB::setGammaTable(UInt32 channelCount, UInt32 dataCount, UInt32 dataWidth, void *data)
 {
-    if (!data || (channelCount != 1 && channelCount != 3) || !dataCount) return kIOReturnBadArgument;
-    uint32_t n = dataCount > 256 ? 256 : dataCount;
-    IOLockLock(lock);
-    for (uint32_t c = 0; c < channelCount; c++)
-        for (uint32_t i = 0; i < n; i++)
-            gamma[c * 256 + i] = dataWidth > 8 ? ((const uint16_t *)data)[c * dataCount + i]
-                                               : (uint16_t)(((const uint8_t *)data)[c * dataCount + i] * 0x101);
-    gammaChannels = channelCount;
-    gammaCount = n;
-    IOLockUnlock(lock);
+    if (!data || (channelCount != 1 && channelCount != 3) || dataCount < 2 || dataCount > kGammaMax || !dataWidth ||
+        dataWidth > 16 || !gamma)
+        return kIOReturnBadArgument;
+    const uint32_t max = (1u << dataWidth) - 1;
+    IOSimpleLockLock(curLock);
+    for (uint32_t c = 0; c < 3; c++) {
+        uint32_t src = channelCount == 1 ? 0 : c;
+        for (uint32_t i = 0; i < dataCount; i++) {
+            uint32_t v = dataWidth > 8 ? ((const uint16_t *)data)[src * dataCount + i]
+                                       : ((const uint8_t *)data)[src * dataCount + i];
+            gamma[c * kGammaMax + i] = (uint16_t)(((uint64_t)(v & max) * 0xffff + max / 2) / max);
+        }
+    }
+    gammaCount = dataCount;
+    gammaDirty = true;
+    IOSimpleLockUnlock(curLock);
+    cursorKick();
     return kIOReturnSuccess;
 }
 
-// No hardware cursor (getAttribute says so); recorded if IOFramebuffer asks anyway.
-IOReturn AnathemaNouveauFB::setCursorImage(void *) { return kIOReturnUnsupported; }
+// The image is converted here (IOFramebuffer's helper, into a buffer the worker is not using) and uploaded by the
+// worker. Assumptions only the card can check: the converted 32-bit data is rows of cursorWidth host-order 0xAARRGGBB
+// words (the head's A8R8G8B8), premultiplied (boot-arg anv_cursor_premult=0 if the edges look wrong).
+IOReturn AnathemaNouveauFB::setCursorImage(void *cursorImage)
+{
+    if (!d || !d->hwCursor || !curBuf[2] || !cursorImage) return kIOReturnUnsupported;
+    IOSimpleLockLock(curLock);
+    int k = 0;
+    while (k < 3 && (k == curReady || k == curUsing || k == curFilling)) k++;
+    if (k < 3) curFilling = k;
+    IOSimpleLockUnlock(curLock);
+    if (k == 3) return kIOReturnBusy;           // another call is converting one now
+    IOHardwareCursorDescriptor desc = {};
+    desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
+    desc.minorVersion = kHardwareCursorDescriptorMinorVersion;
+    desc.width = desc.height = ANV_CURSOR_MAX;
+    desc.bitDepth = 32;
+    IOHardwareCursorInfo info = {};
+    info.majorVersion = kHardwareCursorInfoMajorVersion;
+    info.minorVersion = kHardwareCursorInfoMinorVersion;
+    info.hardwareCursorData = (UInt8 *)curBuf[k];
+    bool ok = convertCursorImage(cursorImage, &desc, &info) && info.cursorWidth && info.cursorHeight &&
+              info.cursorWidth <= ANV_CURSOR_MAX && info.cursorHeight <= ANV_CURSOR_MAX;
+    IOSimpleLockLock(curLock);
+    curFilling = -1;
+    if (ok) {
+        curW[k] = info.cursorWidth;
+        curH[k] = info.cursorHeight;
+        curReady = k;
+        curImgDirty = true;
+    } else {
+        cursorVisible = false;                  // the header's rule: no format fits, the hardware cursor is hidden
+        curStateDirty = true;
+    }
+    IOSimpleLockUnlock(curLock);
+    cursorKick();
+    return ok ? kIOReturnSuccess : kIOReturnUnsupported;
+}
 
+// x, y: the image's top-left (IOFramebuffer has applied the hot spot), negative when partly off screen
 IOReturn AnathemaNouveauFB::setCursorState(SInt32 x, SInt32 y, bool visible)
 {
+    if (!d || !d->hwCursor || !curLock) return kIOReturnUnsupported;
+    IOSimpleLockLock(curLock);
     cursorX = x;
     cursorY = y;
     cursorVisible = visible;
-    return kIOReturnUnsupported;
+    curStateDirty = true;
+    IOSimpleLockUnlock(curLock);
+    cursorKick();
+    return kIOReturnSuccess;
+}
+
+// The worker: what was recorded since the last run, newest state only (moves coalesce), image before position.
+void AnathemaNouveauFB::cursorRun()
+{
+    anv_device *dev = d->dev;
+    if (!dev || !curLock) return;               // kept pending; the worker's first job after nvkm is up runs it
+    IOSimpleLockLock(curLock);
+    bool g = gammaDirty && gammaWork;
+    uint32_t gn = gammaCount;
+    if (g) memcpy(gammaWork, gamma, sizeof(uint16_t) * 3 * kGammaMax);
+    gammaDirty = false;
+    int k = curImgDirty ? curReady : -1;
+    if (k >= 0) { curUsing = k; curReady = -1; }
+    curImgDirty = false;
+    bool st = curStateDirty;
+    int32_t x = cursorX, y = cursorY;
+    bool vis = cursorVisible;
+    curStateDirty = false;
+    IOSimpleLockUnlock(curLock);
+
+    static uint32_t logged;
+    if (g) {
+        // gammaWork holds three channels of kGammaMax slots with gn entries each: pack them for the glue
+        if (gn < kGammaMax)
+            for (uint32_t c = 1; c < 3; c++) memmove(gammaWork + c * gn, gammaWork + c * kGammaMax, gn * sizeof(uint16_t));
+        int r = anv_disp_gamma(dev, head, 3, gn, 16, gammaWork);
+        if (r && logged++ < 8) mk_log("head %u: gamma table (%u entries) not applied (%d)", head, gn, r);
+    }
+    if (k >= 0) {
+        int r = anv_disp_cursor_image(dev, head, curBuf[k], curW[k], curH[k], curW[k] * 4, d->cursorPremult);
+        if (r && logged++ < 8) mk_log("head %u: cursor image %ux%u not loaded (%d)", head, curW[k], curH[k], r);
+        IOSimpleLockLock(curLock);
+        curUsing = -1;
+        IOSimpleLockUnlock(curLock);
+    }
+    if (st) {
+        int r = anv_disp_cursor_set(dev, head, x, y, vis);
+        if (r && logged++ < 8) mk_log("head %u: cursor state (%d, %d, %s) not applied (%d)", head, x, y,
+                                      vis ? "shown" : "hidden", r);
+    }
 }
 
 bool AnathemaNouveauFB::isConsoleDevice()

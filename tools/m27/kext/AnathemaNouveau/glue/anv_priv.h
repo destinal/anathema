@@ -34,4 +34,7 @@ void anv_disp_teardown(struct anv_device *adev, int final);
 /* Drop the GPU user client's device state (the fifo reference and its non-stall notifier). Every connection must be
  * closed before (the kext closes its user clients first). */
 void anv_gpu_teardown(struct anv_device *adev);
+/* A new reference to the VRAM behind a display surface (anv_disp_surface_alloc), NULL if it is gone (the device went
+ * away under it). anv_gpu_bo_surface maps it into a kernel VM for the display's copies. */
+struct nvkm_memory *anv_disp_surface_memory(const struct anv_surface *s);
 #endif

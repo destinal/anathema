@@ -85,7 +85,7 @@ TEST_CFLAGS := -std=gnu11 -O1 -g -Wall -Wno-unused-function -I$(ROOT)/src/os -I$
 # the GPU user client's portable part (src/kext/gpusync.cpp, gpuconn.cpp) and its tests, in C++, against the host's
 # stand-ins for the IOKit calls they use (tests/host/iokit)
 CLANGXX ?= clang++
-TEST_CXX_SRCS := $(ROOT)/src/kext/gpusync.cpp $(ROOT)/src/kext/gpuconn.cpp $(wildcard $(ROOT)/src/kext/surffence.cpp) \
+TEST_CXX_SRCS := $(ROOT)/src/kext/gpusync.cpp $(ROOT)/src/kext/gpuconn.cpp $(ROOT)/src/kext/flipcopy.cpp $(wildcard $(ROOT)/src/kext/surffence.cpp) \
 	$(wildcard $(ROOT)/tests/host/*.cpp)
 TEST_CXX_OBJS := $(patsubst $(ROOT)/%.cpp,$(OUT)/host/cxx/%.o,$(TEST_CXX_SRCS))
 TEST_CXXFLAGS := -std=gnu++17 -O1 -g -Wall -Wno-unused-function -fno-exceptions -fno-rtti -I$(ROOT)/tests/host/iokit \

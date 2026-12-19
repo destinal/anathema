@@ -445,7 +445,9 @@ Layouts of NVIDIA's secure-boot structures on the GM20x path (`cleanroom/include
 and the ACR descriptor) and of the falcon queue header (`cleanroom/include/nvkm/core/falcon.h`) were checked against
 NVIDIA's MIT-licensed Tegra nvgpu headers (`include/nvgpu/acr/acr_lsfm.h`, `include/nvgpu/flcnif_cmn.h`; "Copyright (c)
 NVIDIA CORPORATION", MIT permission text in each file). No code was copied from them. The BAR0 count fields' width
-(`glue/anv_regsafe.c`) is from NVIDIA's open-gpu-doc (`manuals/volta/gv100/dev_top.ref.txt`, MIT).
+(`glue/anv_regsafe.c`) is from NVIDIA's open-gpu-doc (`manuals/volta/gv100/dev_top.ref.txt`, MIT). The output-LUT entry format for the 917D core
+channel (`glue/anv_disp.c`, gamma) follows NVIDIA's open kernel modules 550.144.03 (`nvkms-evo2.c`, MIT); no code was
+copied.
 
 ### NVIDIA's GM20x firmware (AnathemaNouveau's 3D and compute)
 

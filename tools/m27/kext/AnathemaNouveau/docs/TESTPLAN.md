@@ -100,6 +100,9 @@ steps; what follows is what is specific to this card.
 | R7 | full milestone 1 | the monitor on the 970 shows the native mode with the desktop (the framebuffer published as a second display; WindowServer extends to it) | black screen past the time limit: the record says which step |
 | R8 | 10 runs of R7 with a bus reset between, plus one guest reboot without a host-side reset | 10/10 lit; reboot-without-reset either lights or fails cleanly | a run that needs a host reboot |
 | R9 | failure paths: `anv_timeout` short, `anv_stop` at each stage, monitor unplugged at start | the start undoes itself, the guest stays up, the record says why | the guest hangs or panics |
+| R10 | display pipe on the copy engine (default) vs `anv_cecopy=0` (CPU copies) | the desktop the same with both; the log says "copied by the copy engine", no "copy engine ... CPU copies it" lines, no MMU fault; frame times in the log well under the CPU's; a window dragged fast shows no tearing or half-drawn frames | an MMU fault or a copy that does not finish (the log names it; the frames fall back to the CPU) |
+| R11 | hardware cursor (default) vs `anv_hwcursor=0` | the pointer moves smoothly, its edges are clean (if dark fringes: `anv_cursor_premult=0`), its hot spot is where clicks land, it goes partly off every screen edge, large accessibility cursors work (up to 256 px) | wrong colours or offsets (the converted image's layout is an assumption: flipcopy/cursor notes in DESIGN.md 2.1) |
+| R12 | gamma: System Settings > Displays colour profiles (and a calibrated profile), Night Shift | the picture changes with the profile and back; after a mode change the profile stays | colours wrong or the LUT lost after a mode set |
 
 Each run: build id, macOS build, boot args, host kernel, QEMU version, POSTed or not, the record, the trace (compressed,
 kept locally per run (`runs/<date>-<run>/` in the work directory), not uploaded: a trace of BAR traffic contains no secrets but

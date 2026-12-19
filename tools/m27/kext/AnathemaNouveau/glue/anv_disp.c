@@ -67,6 +67,7 @@
 #include <nvif/if0014.h>
 #include <nvif/if900b.h>
 #include <nvhw/drf.h>
+#include <nvhw/class/cl507a.h>
 #include <nvhw/class/cl507c.h>
 #include <nvhw/class/cl507d.h>
 #include <nvhw/class/cl907c.h>
@@ -93,6 +94,14 @@ struct anv_chan {
 	struct nvkm_event_ntfy awaken;
 	atomic_t awakens;
 	bool live;
+};
+
+/* display-owned VRAM the CPU fills through BAR1 (LUTs, cursor images) */
+struct anv_vbuf {
+	struct nvkm_memory *memory;
+	struct nvkm_vma *vma;
+	void __iomem *map;
+	u64 addr, size;
 };
 
 struct anv_disp_surf {
@@ -127,6 +136,23 @@ struct anv_head {
 	u32 flip_awakens;		/* awaken count when the pending flip was sent */
 	bool vblank_on, vblank_added;
 	struct nvkm_event_ntfy vblank;
+	/* output LUT: two buffers (the engine reads lut[lut_live] while the other is filled); the table survives mode
+	 * sets and a rebuilt client (gamma: 3 x 1024 16-bit values, NULL identity) */
+	struct anv_vbuf lut[2];
+	int lut_live;
+	u16 *gamma;
+	/* hardware cursor: two images in VRAM the same way, a CPU copy for a rebuilt client, the cursor channel */
+	struct anv_vbuf curs[2];
+	int curs_live;
+	u32 *curs_img;			/* curs_size x curs_size A8R8G8B8 */
+	u32 curs_size;			/* 32, 64, 128, 256; 0: no image */
+	bool curs_premult;
+	bool curs_visible;		/* asked for (shown once there is an image) */
+	bool curs_shown;		/* what the last core update said */
+	s32 curs_x, curs_y;
+	u64 curs_token;			/* GK104_DISP_CURSOR object */
+	u32 curs_user;			/* BAR0 offset of its PIO area */
+	bool curs_chan;
 };
 
 struct anv_disp {
@@ -570,6 +596,12 @@ fail:
 	return ret;
 }
 
+struct nvkm_memory *anv_disp_surface_memory(const struct anv_surface *surf)
+{
+	struct anv_disp_surf *s = surf ? surf->priv : NULL;
+	return s && !s->dead && s->memory ? nvkm_memory_ref(s->memory) : NULL;
+}
+
 static void surf_release(struct anv_device *adev, struct anv_disp_surf *s)
 {
 	if (s->map)
@@ -579,6 +611,60 @@ static void surf_release(struct anv_device *adev, struct anv_disp_surf *s)
 		nvkm_vmm_put(nvkm_bar_bar1_vmm(&adev->npci.device), &s->vma);
 	nvkm_memory_unref(&s->memory);
 	s->dead = true;
+}
+
+/* VRAM for the display's own tables, mapped write-combined through BAR1 (as scan-out surfaces) */
+static int vbuf_new(struct anv_disp *d, u64 size, struct anv_vbuf *v)
+{
+	struct nvkm_device *device = disp_device(d);
+	struct nvkm_mmu *mmu = device->mmu;
+	struct gf100_mem_v0 args = { .version = 0, .contig = 1 };
+	struct gf100_mem_map_v0 margs = { .version = 0, .ro = 0, .kind = 0 };
+	u64 addr, len;
+	int type, ret;
+
+	memset(v, 0, sizeof(*v));
+	type = mmu_type(mmu, NVKM_MEM_VRAM | NVKM_MEM_DISP | NVKM_MEM_MAPPABLE, NVKM_MEM_UNCACHED);
+	if (type < 0)
+		return -ENODEV;
+	size = ALIGN(size, 0x1000);
+	if ((ret = nvkm_mem_new_type(mmu, type, 12, size, &args, sizeof(args), &v->memory)))
+		return ret;
+	ret = mmu->func->mem.umap(mmu, v->memory, &margs, sizeof(margs), &addr, &len, &v->vma);
+	if (!ret && !(v->map = ioremap_wc(addr, len)))
+		ret = -ENOMEM;
+	if (ret) {
+		if (v->vma)
+			nvkm_vmm_put(nvkm_bar_bar1_vmm(device), &v->vma);
+		nvkm_memory_unref(&v->memory);
+		memset(v, 0, sizeof(*v));
+		return ret;
+	}
+	v->addr = nvkm_memory_addr(v->memory);
+	v->size = size;
+	memset_io(v->map, 0, size);
+	return 0;
+}
+
+static void vbuf_free(struct anv_disp *d, struct anv_vbuf *v)
+{
+	if (v->map)
+		iounmap(v->map);
+	if (v->vma)
+		nvkm_vmm_put(nvkm_bar_bar1_vmm(disp_device(d)), &v->vma);
+	nvkm_memory_unref(&v->memory);
+	memset(v, 0, sizeof(*v));
+}
+
+/* the VRAM behind a head's LUTs and cursor images (the tables and the image stay, for a rebuilt client) */
+static void head_vbufs_free(struct anv_disp *d, struct anv_head *h)
+{
+	for (int i = 0; i < 2; i++) {
+		vbuf_free(d, &h->lut[i]);
+		vbuf_free(d, &h->curs[i]);
+	}
+	h->lut_live = h->curs_live = -1;
+	h->curs_shown = false;
 }
 
 void anv_disp_surface_free(struct anv_device *adev, struct anv_surface *surf)
@@ -726,6 +812,8 @@ static int disp_up(struct anv_disp *d)
 		h->present = d->head_mask & BIT(i);
 		h->lit = false;
 		h->output = -1;
+		h->lut_live = h->curs_live = -1;	/* the VRAM went with the last client (disp_down) */
+		h->curs_shown = h->curs_chan = false;
 	}
 
 	for (i = 0; i < ANV_OUTPS; i++) {
@@ -797,6 +885,10 @@ static void disp_down(struct anv_disp *d)
 		h->vblank_on = h->vblank_added = false;
 		if (h->base.live)
 			chan_del(d, &h->base);
+		if (h->curs_chan)
+			obj_del(d, &h->curs_token);
+		h->curs_chan = false;
+		head_vbufs_free(d, h);
 		h->lit = false;
 	}
 	if (d->core.live)
@@ -863,6 +955,12 @@ void anv_disp_teardown(struct anv_device *adev, int final)
 	list_for_each_entry_safe(s, t, &d->surfs, head) {
 		list_del(&s->head);
 		surf_release(adev, s);
+	}
+	for (int i = 0; i < ANV_HEADS; i++) {
+		kfree(d->head[i].gamma);
+		kfree(d->head[i].curs_img);
+		d->head[i].gamma = NULL;
+		d->head[i].curs_img = NULL;
 	}
 	mutex_unlock(&d->mutex);
 	mutex_destroy(&d->mutex);
@@ -1195,8 +1293,6 @@ static void core_head_mode(struct anv_chan *c, int head, struct anv_outp *o, con
 	chan_mthd(c, NV907D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX(head),
 		  NVVAL(NV907D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX, HERTZ, hz) |
 		  NVVAL(NV907D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX, ADJ1000DIV1001, 0));
-	chan_mthd(c, NV907D_HEAD_SET_OUTPUT_LUT_LO(head), NVDEF(NV907D, HEAD_SET_OUTPUT_LUT_LO, ENABLE, DISABLE));
-	chan_mthd(c, NV917D_HEAD_SET_CONTROL_CURSOR(head), NVDEF(NV917D, HEAD_SET_CONTROL_CURSOR, ENABLE, DISABLE));
 	chan_mthd(c, NV917D_HEAD_SET_DITHER_CONTROL(head), NVDEF(NV917D, HEAD_SET_DITHER_CONTROL, ENABLE, DISABLE));
 	chan_mthd(c, NV907D_HEAD_SET_VIEWPORT_POINT_IN(head), 0);
 	chan_mthd(c, NV907D_HEAD_SET_VIEWPORT_SIZE_IN(head),
@@ -1216,7 +1312,7 @@ static void core_head_mode(struct anv_chan *c, int head, struct anv_outp *o, con
 		  NVDEF(NV917D, HEAD_SET_BASE_CHANNEL_USAGE_BOUNDS, PIXEL_DEPTH, BPP_32) |
 		  NVDEF(NV917D, HEAD_SET_BASE_CHANNEL_USAGE_BOUNDS, SUPER_SAMPLE, X1_AA) |
 		  NVDEF(NV917D, HEAD_SET_BASE_CHANNEL_USAGE_BOUNDS, BASE_LUT, USAGE_NONE) |
-		  NVDEF(NV917D, HEAD_SET_BASE_CHANNEL_USAGE_BOUNDS, OUTPUT_LUT, USAGE_NONE));
+		  NVDEF(NV917D, HEAD_SET_BASE_CHANNEL_USAGE_BOUNDS, OUTPUT_LUT, USAGE_1025));
 	chan_mthd(c, NV907D_HEAD_SET_OVERLAY_USAGE_BOUNDS(head),
 		  NVDEF(NV907D, HEAD_SET_OVERLAY_USAGE_BOUNDS, USABLE, FALSE));
 }
@@ -1291,6 +1387,330 @@ static int head_off(struct anv_disp *d, struct anv_head *h, struct anv_outp *o)
 	return ret;
 }
 
+/* ---- the output LUT ----
+ * 907D/917D HEAD_SET_OUTPUT_LUT in INTERPOLATE_1025_UNITY_RANGE mode: 1025 entries of { R, G, B, unused } 16-bit
+ * values, a 14-bit level above 0x6000 with the low 3 bits clear: v16 -> ((v16 >> 2) & ~7) + 0x6000, so black 0x6000
+ * and white 0x9ff8 (NVIDIA's open nvkms EVO2 code, MIT, 550.144.03: GammaToEvo and the output LUT it fills for 917D;
+ * entry 1024 repeats entry 1023; the low bits are cleared for a hardware bug its comment names). ORIGIN is the buffer's offset in the
+ * LUT context DMA in 256-byte units; ours is the head's ISO context DMA (all of VRAM). */
+#define LUT_ENTRIES		1025
+#define LUT_BYTES		(LUT_ENTRIES * 8)
+
+static inline u16 lut_entry(u16 v) { return ((v >> 2) & ~7) + 0x6000; }
+
+static void lut_fill(struct anv_head *h, struct anv_vbuf *v)
+{
+	u8 __iomem *m = v->map;
+	for (int i = 0; i < LUT_ENTRIES; i++) {
+		int k = i < 1024 ? i : 1023;
+		u16 r, g, b;
+		if (h->gamma) {
+			r = h->gamma[k];
+			g = h->gamma[1024 + k];
+			b = h->gamma[2048 + k];
+		} else {
+			r = g = b = (u16)((k * 65535 + 511) / 1023);
+		}
+		iowrite32(lut_entry(r) | (u32)lut_entry(g) << 16, m + i * 8);
+		iowrite32(lut_entry(b), m + i * 8 + 4);
+	}
+	wmb();
+}
+
+/* fill the buffer the engine is not reading; it becomes the live one with the next core update */
+static int lut_prepare(struct anv_disp *d, struct anv_head *h)
+{
+	int next = h->lut_live == 0 ? 1 : 0, ret;
+	if (!h->lut[next].memory && (ret = vbuf_new(d, LUT_BYTES, &h->lut[next]))) {
+		nvkm_warn(&disp_device(d)->disp->engine.subdev, "anv: head %d: no VRAM for its LUT (%d): no gamma\n",
+			  h->id, ret);
+		return ret;
+	}
+	lut_fill(h, &h->lut[next]);
+	h->lut_live = next;
+	return 0;
+}
+
+static void core_head_lut(struct anv_chan *c, struct anv_head *h)
+{
+	if (h->lut_live < 0) {
+		chan_mthd(c, NV907D_HEAD_SET_OUTPUT_LUT_LO(h->id), NVDEF(NV907D, HEAD_SET_OUTPUT_LUT_LO, ENABLE, DISABLE));
+		return;
+	}
+	chan_mthd(c, NV907D_HEAD_SET_OUTPUT_LUT_LO(h->id),
+		  NVDEF(NV907D, HEAD_SET_OUTPUT_LUT_LO, ENABLE, ENABLE) |
+		  NVDEF(NV907D, HEAD_SET_OUTPUT_LUT_LO, MODE, INTERPOLATE_1025_UNITY_RANGE) |
+		  NVDEF(NV907D, HEAD_SET_OUTPUT_LUT_LO, NEVER_YIELD_TO_BASE, DISABLE));
+	chan_mthd(c, NV907D_HEAD_SET_OUTPUT_LUT_HI(h->id),
+		  NVVAL(NV907D, HEAD_SET_OUTPUT_LUT_HI, ORIGIN, (u32)(h->lut[h->lut_live].addr >> 8)));
+	chan_mthd(c, NV907D_HEAD_SET_CONTEXT_DMA_LUT(h->id), ANV_HANDLE_ISO);
+}
+
+/* a table entry of width bits as 16 bits: v * 0xffff / (2^width - 1), rounded (0 -> 0, all ones -> 0xffff) */
+static u32 gamma_to16(u32 v, u32 width)
+{
+	u64 max = (1ULL << width) - 1;
+	return (u32)(((u64)(v & max) * 0xffff + max / 2) / max);
+}
+
+/* an IOFramebuffer gamma table (channels x count entries of width bits; one byte each up to 8 bits, else two)
+ * resampled linearly to 3 x 1024 16-bit values */
+static int gamma_resample(u16 *out, uint32_t channels, uint32_t count, uint32_t width, const void *table)
+{
+	const u8 *b8 = table;
+	const u16 *b16 = table;
+
+	if ((channels != 1 && channels != 3) || count < 2 || count > 4096 || !width || width > 16)
+		return -EINVAL;
+	for (uint32_t c = 0; c < 3; c++) {
+		uint32_t src = channels == 1 ? 0 : c;
+		for (uint32_t i = 0; i < 1024; i++) {
+			u32 num = i * (count - 1), k = num / 1023, f = num % 1023, k1 = k + 1 < count ? k + 1 : k;
+			u32 a = gamma_to16(width <= 8 ? b8[src * count + k] : b16[src * count + k], width);
+			u32 z = gamma_to16(width <= 8 ? b8[src * count + k1] : b16[src * count + k1], width);
+			out[c * 1024 + i] = (u16)(((u64)a * (1023 - f) + (u64)z * f + 511) / 1023);
+		}
+	}
+	return 0;
+}
+
+int anv_disp_gamma(struct anv_device *adev, uint32_t head, uint32_t channels, uint32_t count, uint32_t width,
+		   const void *table)
+{
+	struct anv_head *h;
+	int ret;
+	struct anv_disp *d = disp_get(adev, &ret);
+
+	if (!d)
+		return ret;
+	ret = -EINVAL;
+	if (head >= ANV_HEADS || !(h = &d->head[head])->present)
+		goto done;
+	if (table) {
+		u16 *g = h->gamma ? h->gamma : kmalloc_array(3 * 1024, sizeof(u16), GFP_KERNEL);
+		if (!g) {
+			ret = -ENOMEM;
+			goto done;
+		}
+		h->gamma = g;
+		if ((ret = gamma_resample(g, channels, count, width, table)))
+			goto done;
+	} else {
+		kfree(h->gamma);
+		h->gamma = NULL;
+	}
+	ret = 0;
+	if (!h->lit || !d->core.live)
+		goto done;		/* sent with the next mode set */
+	if ((ret = lut_prepare(d, h)) || (ret = chan_begin(d, &d->core, 16)))
+		goto done;
+	core_head_lut(&d->core, h);
+	ret = core_update(d);
+done:
+	mutex_unlock(&d->mutex);
+	return ret;
+}
+
+/* ---- the hardware cursor ----
+ * The image and its enable: the core channel (917D HEAD_SET_CONTROL_CURSOR: A8R8G8B8, 32/64/128/256 square, hot spot
+ * 0 since the position given is the image's corner; HEAD_SET_OFFSET_CURSOR in 256-byte units of the context DMA,
+ * HEAD_SET_CONTEXT_DMA_CURSOR), as NVIDIA's open EVO2 code (nvkms, MIT) programs them. The position: the head's
+ * cursor channel, a PIO channel (gf119 "curs", class GK104_DISP_CURSOR 0x917a on GM20x; methods as cl507a.h and NVIDIA's
+ * open-gpu-doc cl917a.h, MIT: SET_CURSOR_HOT_SPOT_POINT_OUT 0x84, signed 16-bit X 15:0 and Y 31:16, then UPDATE 0x80
+ * without core interlock), written straight into its BAR0 area: no push buffer, no wait. */
+static u32 curs_size_field(u32 n)
+{
+	return n == 32 ? NV917D_HEAD_SET_CONTROL_CURSOR_SIZE_W32_H32 : n == 64 ? NV917D_HEAD_SET_CONTROL_CURSOR_SIZE_W64_H64 :
+	       n == 128 ? NV917D_HEAD_SET_CONTROL_CURSOR_SIZE_W128_H128 : NV917D_HEAD_SET_CONTROL_CURSOR_SIZE_W256_H256;
+}
+
+static bool cursor_on(const struct anv_head *h) { return h->curs_visible && h->curs_size && h->curs_live >= 0; }
+
+static void core_head_cursor(struct anv_chan *c, struct anv_head *h)
+{
+	if (!cursor_on(h)) {
+		chan_mthd(c, NV917D_HEAD_SET_CONTROL_CURSOR(h->id),
+			  NVDEF(NV917D, HEAD_SET_CONTROL_CURSOR, ENABLE, DISABLE) |
+			  NVDEF(NV917D, HEAD_SET_CONTROL_CURSOR, FORMAT, A8R8G8B8));
+		chan_mthd(c, NV917D_HEAD_SET_CONTEXT_DMA_CURSOR(h->id), 0);
+		return;
+	}
+	chan_mthd(c, NV917D_HEAD_SET_OFFSET_CURSOR(h->id),
+		  NVVAL(NV917D, HEAD_SET_OFFSET_CURSOR, ORIGIN, (u32)(h->curs[h->curs_live].addr >> 8)));
+	chan_mthd(c, NV917D_HEAD_SET_CONTEXT_DMA_CURSOR(h->id), ANV_HANDLE_ISO);
+	chan_mthd(c, NV917D_HEAD_SET_CONTROL_CURSOR(h->id),
+		  NVDEF(NV917D, HEAD_SET_CONTROL_CURSOR, ENABLE, ENABLE) |
+		  NVDEF(NV917D, HEAD_SET_CONTROL_CURSOR, FORMAT, A8R8G8B8) |
+		  NVVAL(NV917D, HEAD_SET_CONTROL_CURSOR, SIZE, curs_size_field(h->curs_size)) |
+		  NVVAL(NV917D, HEAD_SET_CONTROL_CURSOR, HOT_SPOT_X, 0) |
+		  NVVAL(NV917D, HEAD_SET_CONTROL_CURSOR, HOT_SPOT_Y, 0) |
+		  (h->curs_premult ? NVDEF(NV917D, HEAD_SET_CONTROL_CURSOR, COMPOSITION, PREMULT_ALPHA_BLEND)
+				   : NVDEF(NV917D, HEAD_SET_CONTROL_CURSOR, COMPOSITION, ALPHA_BLEND)));
+}
+
+/* the CPU copy into the image buffer the engine is not reading (or, after a rebuilt client, into a new one) */
+static int cursor_upload(struct anv_disp *d, struct anv_head *h)
+{
+	int next = h->curs_live == 0 ? 1 : 0, ret;
+	if (!h->curs_img || !h->curs_size)
+		return 0;
+	if (!h->curs[next].memory && (ret = vbuf_new(d, ANV_CURSOR_MAX * ANV_CURSOR_MAX * 4, &h->curs[next])))
+		return ret;
+	memcpy_toio(h->curs[next].map, h->curs_img, (size_t)h->curs_size * h->curs_size * 4);
+	wmb();
+	h->curs_live = next;
+	return 0;
+}
+
+static void cursor_prepare(struct anv_disp *d, struct anv_head *h)
+{
+	if (h->curs_img && h->curs_live < 0)
+		cursor_upload(d, h);
+}
+
+static void cursor_move(struct anv_disp *d, struct anv_head *h)
+{
+	struct nvkm_device *device = disp_device(d);
+	s32 x = clamp_t(s32, h->curs_x, -32768, 32767), y = clamp_t(s32, h->curs_y, -32768, 32767);
+	if (!h->curs_chan)
+		return;
+	nvkm_wr32(device, h->curs_user + NV507A_SET_CURSOR_HOT_SPOT_POINT_OUT,
+		  NVVAL(NV507A, SET_CURSOR_HOT_SPOT_POINT_OUT, X, (u32)x & 0xffff) |
+		  NVVAL(NV507A, SET_CURSOR_HOT_SPOT_POINT_OUT, Y, (u32)y & 0xffff));
+	nvkm_wr32(device, h->curs_user + NV507A_UPDATE, NVDEF(NV507A, UPDATE, INTERLOCK_WITH_CORE, DISABLE));
+}
+
+static int cursor_chan(struct anv_disp *d, struct anv_head *h)
+{
+	struct nvkm_device *device = disp_device(d);
+	union nvif_disp_chan_args args = {};
+	struct nvif_ioctl_map_v0 map = {};
+	s32 oclass = user_class(device->disp, 0x7a);
+	int ret;
+
+	if (h->curs_chan)
+		return 0;
+	if (!oclass)
+		return -ENODEV;
+	args.v0.version = 0;
+	args.v0.id = h->id;
+	args.v0.pushbuf = 0;		/* a PIO channel */
+	if ((ret = obj_new(d, d->disp_token, 0, oclass, &args, sizeof(args.v0), &h->curs_token)))
+		return ret;
+	if ((ret = disp_ioctl(d, NVIF_IOCTL_V0_MAP, h->curs_token, &map, sizeof(map)))) {
+		obj_del(d, &h->curs_token);
+		return ret;
+	}
+	h->curs_user = map.handle - device->func->resource_addr(device, NVKM_BAR0_PRI);
+	h->curs_chan = true;
+	return 0;
+}
+
+int anv_disp_cursor_image(struct anv_device *adev, uint32_t head, const uint32_t *argb, uint32_t w, uint32_t hgt,
+			  uint32_t stride, int premult)
+{
+	struct anv_head *h;
+	u32 n, *img;
+	int ret;
+	struct anv_disp *d = disp_get(adev, &ret);
+
+	if (!d)
+		return ret;
+	ret = -EINVAL;
+	if (head >= ANV_HEADS || !(h = &d->head[head])->present || !argb || !w || !hgt || w > ANV_CURSOR_MAX ||
+	    hgt > ANV_CURSOR_MAX || stride < w * 4 || stride & 3)
+		goto done;
+	n = 32;
+	while (n < w || n < hgt)
+		n *= 2;
+	ret = -ENOMEM;
+	img = h->curs_img ? h->curs_img : kmalloc_array(ANV_CURSOR_MAX * ANV_CURSOR_MAX, 4, GFP_KERNEL);
+	if (!img)
+		goto done;
+	h->curs_img = img;
+	for (u32 y = 0; y < n; y++)
+		for (u32 x = 0; x < n; x++)
+			img[y * n + x] = x < w && y < hgt ? argb[y * (stride / 4) + x] : 0;	/* transparent pad */
+	h->curs_size = n;
+	h->curs_premult = premult;
+	if ((ret = cursor_upload(d, h)))
+		goto done;
+	ret = 0;
+	if (!h->lit || !h->curs_visible || !d->core.live)
+		goto done;		/* shown with the next mode set or when it becomes visible */
+	if ((ret = chan_begin(d, &d->core, 16)))
+		goto done;
+	core_head_cursor(&d->core, h);
+	ret = core_update(d);
+	if (!ret)
+		h->curs_shown = cursor_on(h);
+done:
+	mutex_unlock(&d->mutex);
+	return ret;
+}
+
+int anv_disp_cursor_set(struct anv_device *adev, uint32_t head, int32_t x, int32_t y, int visible)
+{
+	struct anv_head *h;
+	int ret;
+	struct anv_disp *d = disp_get(adev, &ret);
+
+	if (!d)
+		return ret;
+	ret = -EINVAL;
+	if (head >= ANV_HEADS || !(h = &d->head[head])->present)
+		goto done;
+	h->curs_x = x;
+	h->curs_y = y;
+	h->curs_visible = visible;
+	ret = 0;
+	if (!h->lit)
+		goto done;		/* the cursor channel and the core state come with the next mode set */
+	if ((ret = cursor_chan(d, h)))
+		goto done;
+	cursor_move(d, h);
+	if (cursor_on(h) == h->curs_shown || !d->core.live)
+		goto done;
+	/* shown or hidden: one core update, after the position so it appears where it belongs */
+	if ((ret = chan_begin(d, &d->core, 16)))
+		goto done;
+	core_head_cursor(&d->core, h);
+	ret = core_update(d);
+	if (!ret)
+		h->curs_shown = cursor_on(h);
+done:
+	mutex_unlock(&d->mutex);
+	return ret;
+}
+
+int anv_disp_debug_head(struct anv_device *adev, uint32_t head, struct anv_disp_head_debug *o)
+{
+	struct anv_head *h;
+	int ret;
+	struct anv_disp *d = disp_get(adev, &ret);
+
+	memset(o, 0, sizeof(*o));
+	if (!d)
+		return ret;
+	ret = -EINVAL;
+	if (head < ANV_HEADS && (h = &d->head[head])->present) {
+		if (h->lut_live >= 0) {
+			o->lut = (const void __force *)h->lut[h->lut_live].map;
+			o->lut_vram = h->lut[h->lut_live].addr;
+		}
+		if (h->curs_live >= 0) {
+			o->cursor = (const void __force *)h->curs[h->curs_live].map;
+			o->cursor_vram = h->curs[h->curs_live].addr;
+		}
+		o->cursor_size = h->curs_size;
+		o->cursor_chid = h->curs_chan ? (int)((h->curs_user - 0x640000) / 0x1000) : -1;
+		o->cursor_shown = h->curs_shown;
+		ret = 0;
+	}
+	mutex_unlock(&d->mutex);
+	return ret;
+}
+
 static int surf_ok(const struct anv_surface *s)
 {
 	struct anv_disp_surf *p = s ? s->priv : NULL;
@@ -1345,12 +1765,18 @@ int anv_disp_modeset(struct anv_device *adev, uint32_t head, uint32_t output, co
 		}
 	}
 
-	if ((ret = chan_begin(d, &d->core, 64)))
+	/* the head's output LUT (identity until a table is set) and its cursor come back with every mode set */
+	lut_prepare(d, h);
+	cursor_prepare(d, h);
+	if ((ret = chan_begin(d, &d->core, 128)))
 		goto fail;
 	core_head_mode(&d->core, head, o, mode);
 	core_head_surface(&d->core, head, s);
+	core_head_lut(&d->core, h);
+	core_head_cursor(&d->core, h);
 	if ((ret = core_update(d)))
 		goto fail;
+	h->curs_shown = cursor_on(h);
 
 	if ((ret = chan_begin(d, &h->base, 32)))
 		goto fail;
@@ -1359,8 +1785,9 @@ int anv_disp_modeset(struct anv_device *adev, uint32_t head, uint32_t output, co
 		  NVDEF(NV907C, SET_PRESENT_CONTROL, BEGIN_MODE, NON_TEARING) |
 		  NVVAL(NV907C, SET_PRESENT_CONTROL, MIN_PRESENT_INTERVAL, 0) |
 		  NVDEF(NV907C, SET_PRESENT_CONTROL, TIMESTAMP_MODE, DISABLE));
-	chan_mthd(&h->base, NV907C_SET_BASE_LUT_LO, NVDEF(NV907C, SET_BASE_LUT_LO, ENABLE, DISABLE));
-	chan_mthd(&h->base, NV907C_SET_OUTPUT_LUT_LO, NVDEF(NV907C, SET_OUTPUT_LUT_LO, ENABLE, DISABLE));
+	/* the head's LUTs are the core channel's (as NVIDIA's EVO2 code programs 917C) */
+	chan_mthd(&h->base, NV907C_SET_BASE_LUT_LO, NVDEF(NV907C, SET_BASE_LUT_LO, ENABLE, USE_CORE_LUT));
+	chan_mthd(&h->base, NV907C_SET_OUTPUT_LUT_LO, NVDEF(NV907C, SET_OUTPUT_LUT_LO, ENABLE, USE_CORE_LUT));
 	base_update(d, h);
 	if ((ret = chan_idle(d, &h->base)) || (ret = disp_wait(ANV_WAIT_MS, base_latched(h))))
 		goto fail;
@@ -1369,6 +1796,9 @@ int anv_disp_modeset(struct anv_device *adev, uint32_t head, uint32_t output, co
 	h->output = output;
 	h->mode = *mode;
 	h->surf = *s;
+	/* a cursor recorded while the head was dark: its position (the core state went with the mode) */
+	if ((h->curs_size || h->curs_visible) && cursor_chan(d, h) == 0)
+		cursor_move(d, h);
 	h->flip_done = h->flip_seq;
 	o->head = head;
 	ret = 0;

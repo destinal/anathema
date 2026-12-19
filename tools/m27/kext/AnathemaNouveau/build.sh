@@ -59,7 +59,7 @@ BID=$(cd "$HERE" && { find src glue compat cleanroom build build.sh upstream/MAN
       tools/fetch-firmware.sh tools/embed-firmware.sh tools/gen-fwpins.sh -type f | LC_ALL=C sort | xargs cat
       cat "$FWGEN/firmware_table.c"; } | sha256sum | cut -c1-12)
 F+=("-DDRV_BUILD_ID=\"$BID\"")
-for f in mk persist barcheck gpu fb edid gpusync gpuconn gpuclient pipestate surffence fwfile; do
+for f in mk persist barcheck gpu fb edid gpusync gpuconn gpuclient pipestate surffence flipcopy fwfile; do
 	nice -n 15 clang++ "${F[@]}" -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions \
 		-mllvm -disable-atexit-based-global-dtor-lowering -c "$HERE/src/kext/$f.cpp" -o "$K/$f.o"
 done

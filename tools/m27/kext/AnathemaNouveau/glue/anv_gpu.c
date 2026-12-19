@@ -735,6 +735,30 @@ int anv_gpu_bo_pages(anv_gpu_conn *c, const uint64_t *phys, uint64_t npages, int
 	return AGPU_OK;
 }
 
+/* A display surface's VRAM (anv_disp.c) as a BO, for the display's own copy channel (src/kext/flipcopy.cpp): the BO holds
+ * a reference to the memory, so the VRAM is not handed out again while a mapping of it may still be written, even if
+ * the display frees the surface first. Pitch-linear, kind 0. */
+int anv_gpu_bo_surface(anv_gpu_conn *c, const struct anv_surface *s, anv_gpu_bo **out)
+{
+	struct anv_gpu_bo *bo;
+
+	*out = NULL;
+	if (!s || !s->size || s->size & 0xfff)
+		return AGPU_EINVAL;
+	if (!(bo = kzalloc(sizeof(*bo), GFP_KERNEL)))
+		return AGPU_ENOMEM;
+	if (!(bo->memory = anv_disp_surface_memory(s))) {
+		kfree(bo);
+		return AGPU_ENODEV;
+	}
+	bo->adev = c->adev;
+	bo->size = s->size;
+	bo->vram = true;
+	bo->kind = 0;
+	*out = bo;
+	return AGPU_OK;
+}
+
 int anv_gpu_bo_bar1(anv_gpu_conn *c, anv_gpu_bo *bo, uint64_t *phys, uint64_t *size)
 {
 	struct nvkm_mmu *mmu = conn_device(c)->mmu;

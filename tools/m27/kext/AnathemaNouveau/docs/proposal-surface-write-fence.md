@@ -1,9 +1,9 @@
 # Proposal: SURFACE_WRITE_FENCE for AnathemaGPU 1.1
 
-Status: proposal from the AnathemaNouveau side to the NVClean team, who own the interface (`GPU-INTERFACE.md`,
-`AnathemaGPU.h`). AnathemaNouveau implements it now under the numbers below, marked "proposed, not in 1.0"
-(`src/kext/gpuconn.h`), so that the display path can be built and tested. Every number may change when the call goes
-into the interface; only `gpuconn.h` and its users then change.
+Status: **accepted** into AnathemaGPU 1.1 by the NVClean team (NVClean b1cb771: selector 0x4a, feature bit 18, ABI
+minor 1, plus GETPARAM SURFACE_FENCE_BUDGET_NS 0x109 and SURFACE_FENCE_PENALTY_NS 0x10a). The binding text is now
+`GPU-INTERFACE.md` section 6a and `src/uapi/AnathemaGPU.h`; this file is kept as the record of why. Where the two
+disagree, the header wins. The "trust bit 18 only with AGPU_DRIVER_NOUVEAU" rule below no longer applies.
 
 ## Why
 

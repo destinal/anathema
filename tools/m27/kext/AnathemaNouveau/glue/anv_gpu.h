@@ -64,6 +64,10 @@ int anv_gpu_vm_init(anv_gpu_conn *c, uint64_t kernel_addr, uint64_t kernel_size)
  * 4 KiB pages; the array is copied. */
 int anv_gpu_bo_vram(anv_gpu_conn *c, uint64_t size, uint64_t align, uint32_t kind, int mappable, anv_gpu_bo **out);
 int anv_gpu_bo_pages(anv_gpu_conn *c, const uint64_t *phys, uint64_t npages, int cached, anv_gpu_bo **out);
+/* A display surface (anv_disp.h) as a VRAM BO of this connection, for the kernel's own copies into it: holds a reference
+ * to its memory until anv_gpu_bo_free. */
+struct anv_surface;
+int anv_gpu_bo_surface(anv_gpu_conn *c, const struct anv_surface *s, anv_gpu_bo **out);
 /* The CPU's view of a VRAM BO: a BAR1 range (physical address), made on first call and kept with the BO. */
 int anv_gpu_bo_bar1(anv_gpu_conn *c, anv_gpu_bo *bo, uint64_t *phys, uint64_t *size);
 /* after every mapping of it is gone, in any connection; c may be NULL or another connection than the one that made

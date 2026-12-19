@@ -1,7 +1,7 @@
 // gpusync.h: timeline sync objects for the GPU user client (docs/GPU-INTERFACE.md, "Sync objects").
-// Copied from NVClean (destinal/anathema branch agent/nvclean-accel, commit 33bf77d,
-// tools/m27/kext/NVClean/src/kext/gpusync.h, MIT), kept as close to identical as possible so that fixes flow both
-// ways. Changes: this comment only.
+// Copied from NVClean (destinal/anathema branch agent/nvclean-accel, commit e147f4f,
+// tools/m27/kext/NVClean/src/kext/gpusync.h, MIT), kept identical so that fixes flow both ways. Changes: this comment
+// only.
 //
 // Driver-neutral: nothing here knows NVIDIA's resource manager. A sync object is a 64-bit counter that only goes up.
 // A point on it is signalled by the CPU (SYNC_SIGNAL), by another point (SYNC_TRANSFER), or by a fence: a
