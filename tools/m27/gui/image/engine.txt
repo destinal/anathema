@@ -1,3 +1,3 @@
 # What the engine built from this checkout (anathema-core, m27aot and its runtime) holds beyond main.
 # One line, shown in the installer's About window and in its log; change it with every merge into the branch.
-main 8714498c + #342 #347 #341 #355 #328
+main 8714498c + #342 #347 #341 #355 #328 + #351 and fast-install up to 51010a5
