@@ -33,8 +33,9 @@
  * gr + acr (3D and compute): gm200_gr runs its context-switch falcons (FECS/GPCCS) from NVIDIA's signed images
  * (nvidia/gm20x/gr/{fecs,gpccs}_{bl,inst,data,sig}.bin, sw_*.bin), which gm200_acr's high-secure images
  * (nvidia/gm20x/acr/{bl,ucode_load,ucode_unload}.bin) load on the PMU falcon (so pmu is constructed too; the GM20x
- * PMU runs no firmware of its own). The files are fetched at build time (tools/fetch-firmware.sh, SHA-256 pinned,
- * never committed), embedded in the kext and served by mk_firmware_get. Without them gm200_gr_nofw fails gr's
+ * PMU runs no firmware of its own). mk_firmware_get serves them from the kext's firmware store (src/kext/firmware.h:
+ * the copy the installer puts on the machine, or a local build's embedded one; SHA-256 pinned, never committed),
+ * the chip's whole set or nothing. Without them gm200_gr_nofw fails gr's
  * constructor (-ENODEV: no gr unit) and acr warns and has nothing to boot. gr is an engine: it comes up on its first
  * reference, which the GPU user client takes with its first connection (glue/anv_gpu.c gpu_dev_up).
  *

@@ -9,9 +9,9 @@ NVClean) and a Darwin backend for NVK. Only nvkm, nouveau's hardware layer, is p
 for GM204, our display client and the GPU user client (AnathemaGPU 1.0: buffer objects, VM_BIND with sparse ranges,
 copy-engine channels and EXEC, timeline syncs) and gr with secure boot (acr on the PMU falcon loading FECS/GPCCS,
 the 3D and compute classes, GR channels) run against a fake register file, a synthetic VBIOS and stand-in firmware of
-our own (128 tests; what the fake falcons model is in `tests/host/fakefalcon.c`). The kext embeds NVIDIA's signed
-GM20x firmware fetched at build time (`tools/fetch-firmware.sh`, SHA-256 pinned, never committed; licence:
-THIRD_PARTY.md at the repository root). In QEMU, a
+our own (148 tests; what the fake falcons model is in `tests/host/fakefalcon.c`). Builds we distribute contain no
+NVIDIA firmware: the kext reads NVIDIA's signed GM20x files at run time from where the installer put them, checks
+each against its pinned SHA-256, and without them runs the display only (see Firmware below). In QEMU, a
 collection with the kext boots exactly as without it (TESTPLAN Q1). See [docs/DESIGN.md](docs/DESIGN.md) and
 [docs/TESTPLAN.md](docs/TESTPLAN.md) (VFIO passthrough of a GTX 970 first, then the Dell lab). Boot args: `anv=1`
 turns the driver on; `anv_stop=probe|create|init|disp|edid`, `anv_timeout=S`, `anv_cfg=`, `anv_dbg=`.
@@ -28,6 +28,8 @@ turns the driver on; `anv_stop=probe|create|init|disp|edid`, `anv_timeout=S`, `a
 | `src/uapi/AnathemaGPU.h` | the GPU user-client interface shared with NVClean (a copy of its binding header) | MIT |
 | `src/kext/gpu{sync,conn,client}.*` | the user client: NVClean's sync objects (`gpusync`, copied) and user-client logic (`gpuconn`, adapted, host-tested), the IOUserClient around it (`gpuclient`) | MIT (from NVClean) |
 | `src/os/mk.h`, `src/kext/{mk,persist,barcheck}.cpp` | NVClean's OS boundary and reset-surviving record, with this driver's names (`driver_id.h`) | MIT (from NVClean) |
+| `src/kext/firmware.{c,h}`, `fwfile.cpp` | NVIDIA's firmware for nvkm: the pinned table, embedded (local builds) or runtime files, SHA-256, the degrade (Firmware below) | MIT |
+| `tools/firmware.list`, `tools/{fetch,install,embed}-firmware.sh`, `gen-fwpins.sh`, `check-no-firmware.py` | the one pinned list and the tools that read it | MIT |
 | `build/` | nvkm as LLVM bitcode, internalised to the `anv_*` API, one Mach-O object; host build for tests | MIT |
 | `tests/host/` | unit tests on Linux against a fake register file | MIT |
 
@@ -37,8 +39,8 @@ turns the driver on; `anv_stop=probe|create|init|disp|edid`, `anv_timeout=S`, `a
   drm_sched, include/linux. Our OS layer replaces them.
 - **Never read a file listed in `upstream/EXCLUDED.tsv`**, anywhere (kernel.org, mirrors, memory). Its replacement
   is written from the MIT files that use it.
-- No NVIDIA firmware, VBIOS images, register traces of real runs or kext builds in git. Signed firmware for 3D is
-  fetched at build time and pinned by SHA-256.
+- No NVIDIA firmware, VBIOS images, register traces of real runs or kext builds in git. Builds we distribute are
+  `ANV_NO_FIRMWARE=1` and never contain NVIDIA firmware; only a local build for your own machines may embed it.
 - Build on Linux at `nice -n 15`, `-j8` at most.
 
 ## Build
@@ -47,7 +49,49 @@ turns the driver on; `anv_stop=probe|create|init|disp|edid`, `anv_timeout=S`, `a
 tools/import-nouveau.sh --check
 make -f build/nvkm.mk            # nvkm object for the kext and the host tests
 make -f build/nvkm.mk test       # host unit tests
+ANV_NO_FIRMWARE=1 ./build.sh     # the kext as we distribute it: no NVIDIA file in it
+./build.sh                       # a local build for your own machines, NVIDIA's firmware embedded
 tools/fetch-firmware.sh DIR      # NVIDIA's GM20x acr/gr firmware from linux-firmware, SHA-256 checked (build.sh runs it)
 ```
 The kext's IOKit side and bundle step follow NVClean's `build.sh` (MacKernelSDK at a pinned commit,
 `anathema-kextld` from `crates/anathema-kc`).
+
+## Firmware
+
+3D and compute (nvkm's gr, booted through acr on the PMU falcon) need NVIDIA's signed GM20x falcon images from
+linux-firmware; the display, the copy engines and the user client's memory calls do not. **Builds we distribute never
+contain them** (`ANV_NO_FIRMWARE=1`; `build.sh` then refuses a binary with any byte run of a pinned file, and the
+bundle has no `LICENCE.nvidia`). The files reach a machine only through the installer, which fetches them there.
+
+- **The list.** `tools/firmware.list` is the one pinned list: linux-firmware tag 20261124 (commit c46910a4), and for
+  each of the 45 names nvkm asks for (`nvidia/gm20{0,4,6}/{acr,gr}/*.bin`) the file it comes from, its size and its
+  SHA-256, plus `LICENCE.nvidia`. `tools/fetch-firmware.sh`, `tools/install-firmware.sh` and `tools/embed-firmware.sh`
+  read it; `tools/gen-fwpins.sh` turns it into the kext's pinned table (names, sizes, hashes only) at build time.
+- **Runtime path.** `/private/var/db/anathema-nouveau/firmware/<nvkm name>`, e.g.
+  `.../firmware/nvidia/gm204/gr/fecs_inst.bin`: every name an ordinary file (names linux-firmware keeps as links to
+  GM200's files are copies, as `fetch-firmware.sh` lays them out), with `LICENCE.nvidia` and
+  `LICENCE.nvidia.accepted` next to `nvidia/`. Everything from `anathema-nouveau/` down must belong to root and not be
+  writable by group or others; no symbolic link is followed.
+- **Loading.** On nvkm's first request for a chip's file (its device constructors, on the start thread, after
+  `persist_open`'s bounded wait for the Data volume), the kext loads that chip's whole set once
+  (`src/kext/firmware.c`, the vnode calls in `fwfile.cpp`): a local build's embedded copy if it has one that checks,
+  else the file from the runtime path, opened without following links, owner and mode checked, refused unread if
+  larger than pinned, read into kernel memory of the pinned size and SHA-256 checked (a mismatch is logged with the
+  path and both hashes). What was read stays until the driver stops. Registry property `AnathemaNouveauFirmware`
+  says what happened.
+- **Without it.** If any file of the set is missing or refused, no file of it is given to nvkm: gr is not
+  constructed and acr has nothing to boot; the device and the display come up; the user client offers the copy
+  class only, `GRAPH_UNITS` is unsupported and a `CHANNEL_ALLOC` on the GR runlist returns
+  `kIOReturnUnsupported`. One log line names the file, why, and where the firmware belongs (and that the installer
+  puts it there). Nothing is retried until the driver is loaded again; nothing waits beyond the Data volume wait.
+- **Installing.** `tools/install-firmware.sh --root /Volumes/Target` (a reference for the installer; not run by the
+  build): fetches `LICENCE.nvidia` (pinned), shows it and wants `AGREE` typed (`--accept-license` only for a licence
+  the user already accepted; no terminal and no flag: exit 3), fetches the files file by file, checks each, and
+  installs them at the runtime path, root:wheel, 0644 files, 0755 directories. `--from DIR` takes an already
+  fetched tree; `--no-chown` is for tests as a normal user.
+- **Local builds.** `./build.sh` without `ANV_NO_FIRMWARE` fetches and embeds the files (and bundles the licence):
+  for the builder's own machines only. Embedded files win over the runtime path; each is checked the same way.
+- **Tests.** `tests/host/test_fwload.c` runs the same store code on libc against a temporary directory with our own
+  stand-in files: all present, one missing, a wrong hash, an oversize file, bad permissions and links, embedded over
+  runtime, no firmware at all, and nvkm on the fake GM204 for each outcome. `ANV_FW_INSTALLED=<root>/private/var/db/
+  anathema-nouveau` checks a tree `install-firmware.sh --no-chown` wrote against the real pinned table.

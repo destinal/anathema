@@ -23,6 +23,8 @@ static_assert(sizeof(IOPCIDevice) == 0xb8, "IOPCIDevice size differs from the 27
 OSDefineMetaClassAndStructors(AnathemaNouveauGPU, IOService)
 
 static AnathemaNouveauGPU *gGPU;        // one card for now: mk_irq_attach finds it here
+static anv_fw_store gFw;                // the firmware nvkm gets (mk_firmware_get, below)
+static bool gFwReady;
 
 int anv_stop_stage(void)
 {
@@ -125,6 +127,14 @@ void AnathemaNouveauGPU::thread(void *arg)
     } else {
         // the limit counts from here: the wait for the Data volume above is not the card's
         g->watchdog = mk_timer_alloc(timeLimit, g);
+        // the runtime path is on the Data volume, which persist_open has waited for (bounded); read once, on demand
+        if (!gFwReady) {
+            uint64_t bytes;
+            anv_fw_store_init(&gFw, anv_fw_pins, anv_fw_files, &anv_fw_kernel_ops, ANV_FW_BASE, 0);
+            gFwReady = true;
+            mk_log("firmware: %u files embedded in this kext, runtime path %s", anv_fw_count(anv_fw_files, &bytes),
+                   ANV_FW_ROOT);
+        }
         if (g->watchdog) mk_timer_arm(g->watchdog, (uint64_t)mk_start_limit_s() * 1000000);
         // nvkm moves BAR1 to its page tables (bar subdev init); the boot screen, drawn through BAR1, stops being the
         // screen from then on, so nothing may draw on it from before the device is created
@@ -132,6 +142,7 @@ void AnathemaNouveauGPU::thread(void *arg)
         mk_breadcrumb("create");
         int r = anv_device_create(&d, &g->dev);
         mk_log("anv_device_create -> %d (%llu ms)", r, (mk_now_ns() - t0) / 1000000);
+        g->setProperty(DRV_PROP("Firmware"), gFw.status);
         if (!r && stop == kStageCreate) {
             mk_log("anv_stop=create: stopping after the device constructors");
             result = "stopped";
@@ -240,19 +251,18 @@ void mk_irq_detach(mk_pci *p)
     g->irqFn = nullptr;
 }
 
-// Firmware: NVIDIA's signed GM20x images (acr, gr) embedded at build time (firmware.c, tools/embed-firmware.sh), by
-// nvkm's path, each checked against its pinned SHA-256 before it is handed out. The bytes are part of the kext image
-// and stay valid for its lifetime, so put has nothing to free. A kext built without them (ANV_NO_FIRMWARE=1) answers
-// every request with NULL and nvkm leaves gr (3D/compute) and acr off.
+// Firmware: NVIDIA's signed GM20x images (acr, gr), by nvkm's path, from the store (firmware.c): the files a local build
+// embedded, else the runtime path the installer fills (ANV_FW_ROOT), each checked against its pinned size and SHA-256.
+// The store is set up on the start thread once persist_open has waited for the Data volume, and nvkm's constructors
+// (anv_device_create, same thread) are its only callers. A chip whose set is not complete gets nothing, and nvkm then
+// leaves gr (3D/compute) off and acr idle: the display comes up, the user client offers copy only. What was read stays
+// until the driver stops (stop(), after nvkm is gone), so put has nothing to free.
 const void *mk_firmware_get(const char *name, uint64_t *size)
 {
     uint64_t n = 0;
-    const void *data = anv_fw_find(anv_fw_files, name, &n);
-    if (!data) {
-        uint64_t bytes;
-        mk_log("firmware %s requested: %s", name,
-               anv_fw_count(anv_fw_files, &bytes) ? "not in this kext" : "this kext has no firmware");
-    }
+    const void *data = nullptr;
+    if (gFwReady) data = anv_fw_get(&gFw, name, &n);
+    else mk_log("firmware %s requested before the start thread set up the store; refused", name);
     if (size) *size = n;
     return data;
 }
@@ -261,6 +271,8 @@ void mk_firmware_put(const void *) {}
 void AnathemaNouveauGPU::stop(IOService *provider)
 {
     end();
+    // nvkm keeps pointers into the firmware (its signature files) while the device lives: freed only once it is gone
+    if (gFwReady && !running && !dev) { anv_fw_store_free(&gFw); gFwReady = false; }
     if (irq) { irq->disable(); if (irqLoop) irqLoop->removeEventSource(irq); }
     if (gGPU == this) gGPU = nullptr;
     IOService::stop(provider);

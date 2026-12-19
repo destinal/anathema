@@ -451,13 +451,18 @@ NVIDIA CORPORATION", MIT permission text in each file). No code was copied from 
 
 nvkm's gr and acr run NVIDIA's signed falcon images for GM200, GM204 and GM206 (`nvidia/gm20{0,4,6}/acr/{bl,ucode_load,
 ucode_unload}.bin`, `nvidia/gm20{0,4,6}/gr/{fecs,gpccs}_{bl,inst,data,sig}.bin`, `gr/sw_{ctx,nonctx,bundle_init,
-method_init}.bin`: 25 distinct files, 89167 bytes). They are **not in this repository** and never committed:
-`tools/m27/kext/AnathemaNouveau/tools/fetch-firmware.sh` downloads them file by file from linux-firmware (tag 20261124,
-commit c46910a4cbd8332ac45205424c5383dfbcb99ac5; git.kernel.org, GitLab's kernel-firmware mirror as fallback), checks
-each against the SHA-256 written in the script and refuses any mismatch; `tools/embed-firmware.sh` puts them, unmodified
-and uncompressed, into the built kext, and `src/kext/firmware.c` checks them again before nvkm gets them. The licence
-file comes with them and goes into the bundle (`Contents/Resources/LICENCE.nvidia`). `ANV_NO_FIRMWARE=1 ./build.sh`
-builds a kext without them (no 3D or compute).
+method_init}.bin`: 25 distinct files, 89167 bytes). They are **not in this repository** and never committed, and
+**builds we distribute never contain them**: release kexts are built with `ANV_NO_FIRMWARE=1` (no NVIDIA file and no
+`LICENCE.nvidia` in the bundle; `build.sh` checks the binary for byte runs of every pinned file when it has them at
+hand). The files reach a user's machine only at install time: the installer fetches them there, file by file, from
+linux-firmware (tag 20261124, commit c46910a4cbd8332ac45205424c5383dfbcb99ac5; git.kernel.org, GitLab's
+kernel-firmware mirror as fallback), shows NVIDIA's licence and installs them only once the user has accepted it,
+checks each against the SHA-256 pinned in `tools/m27/kext/AnathemaNouveau/tools/firmware.list`, and writes them with
+the licence to `/private/var/db/anathema-nouveau/firmware/` (reference: `tools/install-firmware.sh`). The kext reads
+them from there at run time, checks size and SHA-256 again against the same pinned list, and without them runs the
+display only. Local builds for the builder's own machines may still embed them (`./build.sh` without
+`ANV_NO_FIRMWARE`: `tools/fetch-firmware.sh`, `tools/embed-firmware.sh`; unmodified, uncompressed, with
+`Contents/Resources/LICENCE.nvidia`); such a kext is not to be handed out.
 
 Licence: NVIDIA's "License For Customer Use of NVIDIA Software" (linux-firmware `LICENSES/LICENCE.nvidia`, WHENCE:
 "Redistributable. See LICENCE.nvidia for details", SPDX `LicenseRef-LICENCE.nvidia`). Its key terms:
@@ -477,8 +482,9 @@ Licence: NVIDIA's "License For Customer Use of NVIDIA Software" (linux-firmware 
 > No Translation. Customer shall not translate SOFTWARE [...] into any other architecture or language.
 
 So: the files run only on the card's own falcons (NVIDIA's microprocessors), unmodified, never disassembled or
-translated (the host tests use stand-in files of our own instead). **Open question, not settled here:** the 2.1.2
+translated (the host tests use stand-in files of our own instead). The 2.1.2
 exception covers redistribution for use on OSI-licensed operating systems; macOS is not one. Building the kext yourself
 (the files fetched for your own use, 2.1.1) is a different case from handing out a built kext or stick that contains
-them. Until that is decided, a kext built with the firmware is for the builder's own machines; release builds should
-use `ANV_NO_FIRMWARE=1` or fetch at install time.
+them. The project's decision: builds we distribute never contain the firmware (`ANV_NO_FIRMWARE=1`); the user's
+installer fetches it on the user's machine for that user's own use (2.1.1) after showing the licence, and a kext
+built with the firmware embedded stays on the builder's own machines.

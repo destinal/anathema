@@ -72,12 +72,16 @@ host: $(OUT)/host/libnvkm.a
 
 # tests/host/*.c use libc (mk.h on libc, the fake GPU, the runner); tests/host/shim/*.c test the shim from inside
 # and are built like nvkm
-# src/kext/firmware.c: the kext's embedded-firmware lookup and SHA-256 check (plain C on mk.h)
-TEST_SRCS := $(wildcard $(ROOT)/tests/host/*.c) $(ROOT)/src/kext/firmware.c
+# src/kext/firmware.c: the kext's firmware store (pinned table, embedded and runtime files, SHA-256; plain C on mk.h),
+# with the pinned table generated from tools/firmware.list as the kext's is (no firmware bytes in it)
+FWPINS := $(OUT)/host/gen/fwpins.c
+$(FWPINS): $(ROOT)/tools/firmware.list $(ROOT)/tools/gen-fwpins.sh
+	@$(ROOT)/tools/gen-fwpins.sh $< $@
+TEST_SRCS := $(wildcard $(ROOT)/tests/host/*.c) $(ROOT)/src/kext/firmware.c $(FWPINS)
 TEST_SHIM_OBJS := $(patsubst $(ROOT)/%.c,$(OUT)/host/%.o,$(wildcard $(ROOT)/tests/host/shim/*.c))
 # -I$(UP)/include: the tests decode method streams with the MIT class headers (nvhw/class, nvhw/drf.h)
 TEST_CFLAGS := -std=gnu11 -O1 -g -Wall -Wno-unused-function -I$(ROOT)/src/os -I$(ROOT)/glue -I$(ROOT)/tests/host \
-	-I$(UP)/include -pthread $(HOST_EXTRA)
+	-I$(UP)/include -I$(ROOT)/src/kext -pthread $(HOST_EXTRA)
 # the GPU user client's portable part (src/kext/gpusync.cpp, gpuconn.cpp) and its tests, in C++, against the host's
 # stand-ins for the IOKit calls they use (tests/host/iokit)
 CLANGXX ?= clang++
@@ -89,7 +93,7 @@ TEST_CXXFLAGS := -std=gnu++17 -O1 -g -Wall -Wno-unused-function -fno-exceptions 
 $(OUT)/host/cxx/%.o: $(ROOT)/%.cpp $(wildcard $(ROOT)/src/kext/*.h) $(wildcard $(ROOT)/glue/*.h) $(wildcard $(ROOT)/tests/host/*.h)
 	@mkdir -p $(dir $@)
 	@$(CLANGXX) $(TEST_CXXFLAGS) -c $< -o $@
-$(OUT)/host/anv-tests: $(TEST_SRCS) $(wildcard $(ROOT)/tests/host/*.h) $(TEST_SHIM_OBJS) $(TEST_CXX_OBJS) $(OUT)/host/libnvkm.a
+$(OUT)/host/anv-tests: $(TEST_SRCS) $(wildcard $(ROOT)/tests/host/*.h) $(ROOT)/src/kext/firmware.h $(TEST_SHIM_OBJS) $(TEST_CXX_OBJS) $(OUT)/host/libnvkm.a
 	@$(CLANGXX) $(TEST_CFLAGS) -x c $(TEST_SRCS) -x none $(TEST_SHIM_OBJS) $(TEST_CXX_OBJS) $(OUT)/host/libnvkm.a -o $@ -pthread
 test: $(OUT)/host/anv-tests
 	@cd $(OUT)/host && ./anv-tests

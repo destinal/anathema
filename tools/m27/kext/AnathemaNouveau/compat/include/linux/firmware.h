@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* request_firmware on mk_firmware_get (files the kext carries, by nouveau's path). */
+/* request_firmware on mk_firmware_get (the kext's pinned firmware, by nouveau's path). */
 #ifndef ANV_LINUX_FIRMWARE_H
 #define ANV_LINUX_FIRMWARE_H
 #include <linux/types.h>

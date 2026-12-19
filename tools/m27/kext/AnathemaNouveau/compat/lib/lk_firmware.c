@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-/* request_firmware on mk_firmware_get: the kext serves the files it was built with, by nouveau's path. */
+/* request_firmware on mk_firmware_get: the kext serves the pinned files (embedded or from its runtime path), by
+ * nouveau's path. */
 #include <linux/kernel.h>
 #include <linux/firmware.h>
 #include <linux/device.h>
@@ -14,7 +15,7 @@ int lk_request_firmware(const struct firmware **pfw, const char *name, struct de
 	data = mk_firmware_get(name, &size);
 	if (!data) {
 		if (warn)
-			lk_dev_printk(KERN_ERR, dev, "firmware %s is not in the kext\n", name);
+			lk_dev_printk(KERN_ERR, dev, "firmware %s is not available\n", name);
 		return -ENOENT;
 	}
 	if (!(fw = kzalloc(sizeof(*fw), GFP_KERNEL))) {

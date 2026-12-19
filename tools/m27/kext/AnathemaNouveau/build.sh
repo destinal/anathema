@@ -1,7 +1,10 @@
 #!/bin/bash
 # Builds AnathemaNouveau.kext on Linux (clang/LLVM 17 or later, make, git).
 #
-#   ./build.sh            -> $ANV_OUT/AnathemaNouveau.kext   (ANV_OUT defaults to ~/anv-work/out)
+#   ./build.sh                     -> $ANV_OUT/AnathemaNouveau.kext   (ANV_OUT defaults to ~/anv-work/out); a local
+#                                     build with NVIDIA's firmware embedded, for the builder's own machines only
+#   ANV_NO_FIRMWARE=1 ./build.sh   -> the same without any NVIDIA file: the only kind we distribute (it loads the
+#                                     firmware the installer put on the machine, or runs the display only)
 #
 # nvkm and the Linux API shim: build/nvkm.mk (one internalised Mach-O object). The IOKit side: clang against
 # MacKernelSDK at a pinned commit (as NVClean). The link: anathema-kextld (cargo build --release -p anathema-kc
@@ -29,11 +32,16 @@ fi
 # ANV_SKIP_NVKM=1 links the anv-nvkm.o already in $O/kext (while someone else is changing glue/).
 [ "${ANV_SKIP_NVKM:-0}" = 1 ] || nice -n 15 make -s -f "$HERE/build/nvkm.mk" OUT="$O" -j"$J" kext
 
-# ---- NVIDIA's signed firmware for gr (3D/compute) and acr: fetched, SHA-256 checked, embedded; never committed -----
-# ANV_NO_FIRMWARE=1 builds a kext without it (nvkm then leaves gr and acr off). The files' licence (LICENCE.nvidia,
-# THIRD_PARTY.md at the repository root) goes into the bundle's Resources with them.
+# ---- NVIDIA's signed firmware for gr (3D/compute) and acr ----------------------------------------------------------
+# Builds we distribute: ANV_NO_FIRMWARE=1. They contain no NVIDIA file and no licence for one; the kext reads the
+# files at run time from /private/var/db/anathema-nouveau/firmware (src/kext/firmware.h), where the installer puts
+# them after fetching them from linux-firmware on the user's machine (tools/install-firmware.sh), and without them
+# runs the display only. A local build for the builder's own machines may embed them (the default here): fetched,
+# SHA-256 checked, embedded, never committed, with their licence in the bundle's Resources (THIRD_PARTY.md at the
+# repository root). Either way the kext carries the pinned table (names, sizes, SHA-256; tools/firmware.list).
 FWDIR=$O/firmware
 FWGEN=$O/fwgen
+"$HERE/tools/gen-fwpins.sh" "$HERE/tools/firmware.list" "$FWGEN/fwpins.c"
 if [ "${ANV_NO_FIRMWARE:-0}" = 1 ]; then
 	"$HERE/tools/embed-firmware.sh" --none "$FWGEN"
 else
@@ -47,15 +55,17 @@ K=$O/iokit
 mkdir -p "$K"
 F=(-target x86_64-apple-macos12 -mkernel -fno-builtin -nostdinc "-I$S" -DKERNEL -DKERNEL_PRIVATE -DAPPLE -DNeXT -O2
    -Wall -Wno-unused-parameter -Wno-inconsistent-missing-override "-ffile-prefix-map=$HERE=anvnouveau")
-BID=$(cd "$HERE" && { find src glue compat cleanroom build build.sh upstream/MANIFEST.tsv tools/fetch-firmware.sh \
-      tools/embed-firmware.sh -type f | LC_ALL=C sort | xargs cat; cat "$FWGEN/firmware_table.c"; } | sha256sum | cut -c1-12)
+BID=$(cd "$HERE" && { find src glue compat cleanroom build build.sh upstream/MANIFEST.tsv tools/firmware.list \
+      tools/fetch-firmware.sh tools/embed-firmware.sh tools/gen-fwpins.sh -type f | LC_ALL=C sort | xargs cat
+      cat "$FWGEN/firmware_table.c"; } | sha256sum | cut -c1-12)
 F+=("-DDRV_BUILD_ID=\"$BID\"")
-for f in mk persist barcheck gpu fb edid gpusync gpuconn gpuclient pipestate surffence; do
+for f in mk persist barcheck gpu fb edid gpusync gpuconn gpuclient pipestate surffence fwfile; do
 	nice -n 15 clang++ "${F[@]}" -fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions \
 		-mllvm -disable-atexit-based-global-dtor-lowering -c "$HERE/src/kext/$f.cpp" -o "$K/$f.o"
 done
 for f in info kmod_glue firmware; do nice -n 15 clang "${F[@]}" -c "$HERE/src/kext/$f.c" -o "$K/$f.o"; done
 nice -n 15 clang "${F[@]}" "-I$HERE/src/kext" -c "$FWGEN/firmware_table.c" -o "$K/firmware_table.o"
+nice -n 15 clang "${F[@]}" "-I$HERE/src/kext" -c "$FWGEN/fwpins.c" -o "$K/fwpins.o"
 clang -target x86_64-apple-macos12 -c "$FWGEN/firmware.s" -o "$K/firmware_data.o"
 
 # ---- link and bundle -----------------------------------------------------------------------------------------------
@@ -72,6 +82,16 @@ cp "$O/AnathemaNouveau" "$B/Contents/MacOS/"
 if [ "${ANV_NO_FIRMWARE:-0}" != 1 ]; then
 	mkdir -p "$B/Contents/Resources"
 	cp "$FWDIR/LICENCE.nvidia" "$B/Contents/Resources/LICENCE.nvidia"
+fi
+
+# a no-firmware build: no NVIDIA bytes and no NVIDIA licence in it. The embed step wrote no .incbin and an empty
+# table; if fetched files happen to be at hand (an earlier local build), the binary is also scanned for their bytes.
+if [ "${ANV_NO_FIRMWARE:-0}" = 1 ]; then
+	! grep -q incbin "$FWGEN/firmware.s" || { echo "ANV_NO_FIRMWARE build with embedded firmware" >&2; exit 1; }
+	[ ! -e "$B/Contents/Resources/LICENCE.nvidia" ] || { echo "ANV_NO_FIRMWARE build with LICENCE.nvidia" >&2; exit 1; }
+	if [ -d "$FWDIR/nvidia" ]; then
+		python3 -I "$HERE/tools/check-no-firmware.py" "$O/AnathemaNouveau" "$FWDIR" "$HERE/tools/firmware.list"
+	fi
 fi
 
 # no build paths, user or host names in the binary

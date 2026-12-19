@@ -17,6 +17,11 @@ void host_firmware_add(const char *name, const void *data, uint64_t size);
 void host_firmware_remove(const char *name);
 struct host_fw_request { char name[64]; int64_t size; };
 const struct host_fw_request *host_firmware_requests(int *n, int clear);
+/* a file host_firmware_add serves (not counted as a request) */
+const void *host_firmware_lookup(const char *name, uint64_t *size);
+/* while set, mk_firmware_get asks fn instead (the kext's firmware store, as the kext wires it); NULL: the table again */
+typedef const void *host_fw_provider(const char *name, uint64_t *size);
+void host_firmware_set_provider(host_fw_provider *fn);
 /* the newest copy of pattern in the DMA memory handed out so far, or NULL */
 void *host_dma_find_last(const void *pattern, size_t len);
 /* a synthetic VBIOS (tests/host/vbios_synth.c): see there */

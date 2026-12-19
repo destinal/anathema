@@ -33,8 +33,8 @@ int main(int argc, char **argv)
 		t_result(fails == 0, what, NULL);
 	}
 
-	fwtable_tests();
 	device_tests(argc > 1 ? argv[1] : "regtrace-gm204.txt");
+	fwload_tests();
 
 	printf("1..%d\n# %d failed\n", n, failed);
 	return failed ? 1 : 0;

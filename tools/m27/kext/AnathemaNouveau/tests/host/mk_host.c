@@ -637,8 +637,31 @@ const struct host_fw_request *host_firmware_requests(int *n, int clear)
 	return fw_reqs;
 }
 
+const void *host_firmware_lookup(const char *name, uint64_t *size)
+{
+	*size = 0;
+	for (int i = 0; i < FW_MAX; i++) {
+		if (fw_files[i].name && !strcmp(fw_files[i].name, name)) {
+			*size = fw_files[i].size;
+			return fw_files[i].data;
+		}
+	}
+	return NULL;
+}
+
+static host_fw_provider *fw_provider;
+void host_firmware_set_provider(host_fw_provider *fn) { fw_provider = fn; }
+
 const void *mk_firmware_get(const char *name, uint64_t *size)
 {
+	if (fw_provider) {
+		const void *data = fw_provider(name, size);
+		if (fw_nreqs < 256) {
+			snprintf(fw_reqs[fw_nreqs].name, sizeof(fw_reqs[0].name), "%s", name);
+			fw_reqs[fw_nreqs++].size = data ? (int64_t)*size : -1;
+		}
+		return data;
+	}
 	for (int i = 0; i < FW_MAX; i++) {
 		if (fw_files[i].name && !strcmp(fw_files[i].name, name)) {
 			*size = fw_files[i].size;

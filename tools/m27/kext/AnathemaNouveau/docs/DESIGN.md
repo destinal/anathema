@@ -385,7 +385,7 @@ not land, the text is still in the record.
 | fb/ram (gm200 + gk104 GDDR5), instmem (nv50), bar (gm107), mmu/vmm (gm200) | as is | DMA-coherent allocations, page lists with DMA addresses (`mk_dma_*`), ioremap WC, memory barriers |
 | disp (gm200 = nv50-style: `GM200_DISP_CORE_CHANNEL_DMA`, `GK110_DISP_BASE_CHANNEL_DMA`, overlay and cursor channels; SOR/DP/HDMI outputs) | nvkm engine as is; the **mode-set client** is ours: what `dispnv50` does (core/head/base/curs/sor programming via `nvif` objects and push buffers) without DRM atomic state, written against nvif and the MIT `nvhw` class headers, with `dispnv50` as reference | nvkm events, workqueues for DP link training, vblank interrupt routing |
 | nvif (client side of the object interface) | as is, talking to nvkm directly (no ioctl hop) | none beyond the above |
-| acr (gm200) + gr (gm200: FECS/GPCCS through ACR), ce, fifo (gm200 GPFIFO, runlists), sw, dma | milestone 3 | `request_firmware` from the kext (signed firmware fetched at build time, hash-pinned, never committed); falcon DMA memory |
+| acr (gm200) + gr (gm200: FECS/GPCCS through ACR), ce, fifo (gm200 GPFIFO, runlists), sw, dma | milestone 3 | `request_firmware` from the kext (NVIDIA's signed firmware, hash-pinned, never committed: read at run time from where the installer put it, or embedded in a local build; README "Firmware"); falcon DMA memory |
 | the user interface | our user client (section 5) over nvkm objects; nothing from the DRM side of nouveau (`nouveau_*.c`, `dispnv50`, `nouveau_drm.h`) is imported or emulated | per-connection handle tables, wired page lists, a per-context job queue and completion interrupts, all in our OS layer |
 | `nouveau_drm.c`, `nouveau_display.c`, `nouveau_connector.c`, fbcon, backlight, hwmon, debugfs, ACPI/optimus, SVM | not ported | - |
 
@@ -429,7 +429,8 @@ takes code from this effort (as with PR #334).
    AnaScanoutOps contract and AnathemaGA/AGDC personalities, IOPresentment flips (Metal compositing still on CPU
    Vulkan/lavapipe until 3).
 3. **3D**: ACR + gr with NVIDIA's signed gm204 firmware (`nvidia/gm204/acr/*`, `nvidia/gm204/gr/*` from
-   linux-firmware, fetched at build time, SHA-256 pinned, never committed), fifo, ce, sw; the shared user client
+   linux-firmware, SHA-256 pinned, never committed; fetched by the installer on the user's machine and read at run
+   time, or embedded in a local build), fifo, ce, sw; the shared user client
    (section 5, `AnathemaGPU.h`, agreed with NVClean's maintainers first); the `nvkmd/darwin` backend for NVK;
    AnathemaMetal on it.
 4. Sleep/wake, then other Maxwell/Pascal/Volta chipsets (Pascal and Volta need their own signed firmware; Kepler needs

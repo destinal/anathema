@@ -37,7 +37,8 @@
  *   completion thread; a channel nvkm recovers (MMU fault, PBDMA error) is errored, which its chid event reports.
  *
  *   Engines. Copy (gm200 CE, MAXWELL_DMA_COPY_A) needs no firmware. Graphics and compute (gr, gm200) need NVIDIA's
- *   signed ACR/FECS/GPCCS firmware, embedded in the kext at build time: gr is constructed only when it was, comes up
+ *   signed ACR/FECS/GPCCS firmware (the kext's firmware store: the installer's copy, or a local build's embedded one;
+ *   src/kext/firmware.h): gr is constructed only when the chip's whole set is there and checks, comes up
  *   with the first connection (gpu_dev_up: secure boot) and then gives the GR runlist, its classes (3D 0xb197,
  *   compute 0xb1c0, 2D, inline-to-memory) and GRAPH_UNITS. ZCULL geometry stays unanswered: nvkm has no interface
  *   for it in this version.
@@ -307,7 +308,7 @@ static int gpu_dev_up(struct anv_device *adev)
 	/* gr (3D and compute) is an nvkm engine: it is initialised on its first reference, which runs its one-time
 	 * init and secure boot (ACR on the PMU loads the signed FECS/GPCCS images, then FECS starts). Taken here, with
 	 * the first connection, so that the class list, GRAPH_UNITS and the GR runlist are known; a failure leaves the
-	 * copy engines working and 3D/compute absent. device->gr exists only when the kext carried the firmware. */
+	 * copy engines working and 3D/compute absent. device->gr exists only when the kext had the chip's firmware. */
 	if (device->gr) {
 		struct nvkm_engine *gr = nvkm_engine_ref(&device->gr->engine);
 		if (IS_ERR(gr)) {
@@ -367,7 +368,7 @@ static bool gr_runlist(struct nvkm_device *device, int id)
 /* The runlist a channel of this kind goes on. Copy: a runlist of copy engines alone, preferring one graphics does not
  * share (an asynchronous CE; the GR runlist's own CE, GRCE, would timeslice with graphics), else any with one.
  * Graphics: the runlist whose engines include NVKM_ENGINE_GR, once gr is up (it needs NVIDIA's signed ACR/FECS/GPCCS
- * firmware, which the kext embeds when it was built with it). Video: not built. */
+ * firmware, src/kext/firmware.h). Video: not built. */
 static struct nvkm_runl *anv_gpu_runlist(struct anv_device *adev, u32 which)
 {
 	struct nvkm_device *device = &adev->npci.device;
