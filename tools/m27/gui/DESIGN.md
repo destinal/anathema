@@ -206,10 +206,14 @@ its memory):
   `anathema-install-log`), with a line every thirty seconds saying the stage, the hottest sensor and its margin,
   the fan, the clock and the load. The next start of the installer can read it back (`logs --source previous`
   on the debug port).
-- **A half-made drive cannot be started.** The loader (`\EFI\BOOT\BOOTX64.EFI`) is the last file written, after
-  the macOS volume and the kernel files; the partitions keep non-boot types until then, but the guarantee is the
-  missing loader, since firmware does not always look at types. The drive screen shows such a drive as "An
-  unfinished Anathema installation" and erases it like any other, after the same question.
+- **A half-made drive cannot be started.** Firmware starts `\EFI\BOOT\BOOTX64.EFI` from any FAT partition it can
+  read and does not always look at partition types, so the guarantee is the loader's name, not the types. The
+  loader's folder is written as `anathema\loader-pending` and is renamed to `\EFI` as the very last step, after the
+  final partition table is written and flushed (`target.rs`, `name_loader`). A cut before the final table leaves the
+  build area in the table; a cut between the table and the rename leaves our files without a loader folder. The
+  drive screen shows both as "An unfinished Anathema installation" and erases the drive like any other, after the
+  same question. (Until 2026-12-19 the loader was copied under its real name before the final table: a cut in those
+  seconds left a drive that started the kernel, which then waited for a root device for ever.)
 - **The power button asks.** A press opens the Shut down question; during an installation it needs the same
   two-step patience as Stop. Wake-on-LAN is switched on for every wired card as soon as it is up, so a PC that
   is off, by the installer's doing or its own, can be started again over the network.

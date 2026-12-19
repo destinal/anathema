@@ -293,7 +293,14 @@ fn systems(parts: &[Part], boot: &[String]) -> Vec<String> {
     if windows {
         v.push("Windows".to_string());
     }
-    if has("ANATHEMA") && parts.iter().any(|p| p.fs == "APFS") {
+    let ours = has("ANATHEMA") && parts.iter().any(|p| p.fs == "APFS");
+    // Our boot files and a macOS volume, the table already final, but no loader folder on any boot partition: the PC
+    // lost power in the last second of an installation, between the final table and the loader getting its name
+    // (target.rs, `name_loader`). The drive starts nothing, so it is not called a system.
+    if ours && !has("EFI/BOOT") && !windows {
+        return vec![crate::model::UNFINISHED.to_string()];
+    }
+    if ours {
         v.push("macOS (Anathema)".to_string());
     } else if parts.iter().any(|p| p.fs == "APFS" || p.fs == "Mac OS Extended") {
         v.push("macOS".to_string());
@@ -429,7 +436,10 @@ mod tests {
         assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("Microsoft reserved", "", 1), p("Microsoft basic data", "NTFS", 400)], &["EFI".into(), "EFI/MICROSOFT".into(), "EFI/BOOT".into()]), vec!["Windows"]);
         assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("Linux filesystem", "ext4", 200)], &["EFI".into(), "EFI/UBUNTU".into()]), vec!["Ubuntu"]);
         assert_eq!(systems(&[p("Linux filesystem", "Btrfs", 200)], &[]), vec!["Linux"]);
-        assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("APFS", "APFS", 200)], &["EFI".into(), "ANATHEMA".into()]), vec!["macOS (Anathema)"]);
+        assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("APFS", "APFS", 200)], &["EFI".into(), "EFI/BOOT".into(), "ANATHEMA".into()]), vec!["macOS (Anathema)"]);
+        // the final table, our files, the loader not named yet: cut in the last second, and not a system
+        assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("APFS", "APFS", 200)], &["ANATHEMA".into()]), vec![crate::model::UNFINISHED]);
+        assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("APFS", "APFS", 200)], &["EFI".into(), "ANATHEMA".into()]), vec![crate::model::UNFINISHED]);
         assert_eq!(systems(&[p("Microsoft basic data", "NTFS", 100), p("Linux filesystem", "ext4", 100)], &["EFI/MICROSOFT".into(), "EFI/FEDORA".into()]), vec!["Windows", "Fedora"]);
         assert!(systems(&[p("Linux", "ext4", 1)], &[]).is_empty(), "a small data partition is not a system");
         // the installer's own half-made layout, whatever is in its partitions by now
