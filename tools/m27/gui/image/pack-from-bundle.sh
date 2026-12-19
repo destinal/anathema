@@ -2,13 +2,16 @@
 # Packs the installer image for a release whose engine is a finished core bundle: the same engine files, byte for
 # byte, that the text installer of that release carries.
 #
-#   pack-from-bundle.sh WORK --bundle BUNDLE.tar.gz --br-out DIR [--src REPO] [--jobs N]
+#   pack-from-bundle.sh WORK --bundle BUNDLE.tar.gz --br-out DIR [--src REPO] [--stick-licenses DIR] [--jobs N]
 #
 # WORK      a folder that does not exist yet; everything is written there (WORK/dist holds the results)
 # --bundle  the Linux core bundle (anathema-core, assets/, LICENSES/, BUILD-INFO.txt with a sha256 per file)
 # --br-out  Buildroot's output folder, built with REPO/tools/m27/gui/image as BR2_EXTERNAL (see build.sh for how)
 # --src     the checkout to build the installer and the EFI stub from (default: the one this script is in). It
 #           must be clean and at the commit the bundle says it was cut from.
+# --stick-licenses  a folder of licence texts (plain files: the GPL and LGPL texts of the base system, our
+#           notices) to put on the stick under LICENSES beside the firmware licences. The initramfs, and with it
+#           the image id, is the same with or without them.
 #
 # The difference from build.sh: build.sh builds anathema-core, m27aot and the runtime objects from the checkout
 # and takes only the loader, the kexts and the companion app from a bundle. This script takes the whole engine
@@ -25,20 +28,22 @@
 #     toolchain file that records the Buildroot folder, libstdc++'s gdb helper, is left out of the image)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-work=${1:?usage: pack-from-bundle.sh WORK --bundle BUNDLE.tar.gz --br-out DIR [--src REPO] [--jobs N]}
+work=${1:?usage: pack-from-bundle.sh WORK --bundle BUNDLE.tar.gz --br-out DIR [--src REPO] [--stick-licenses DIR] [--jobs N]}
 shift
-bundle= out= src=$(cd "$here/../../../.." && pwd) jobs=8
+bundle= out= extra= src=$(cd "$here/../../../.." && pwd) jobs=8
 while [ $# -gt 0 ]; do
 	case $1 in
 	--bundle) bundle=$(realpath "$2"); shift 2 ;;
 	--br-out) out=$(realpath "$2"); shift 2 ;;
 	--src) src=$(realpath "$2"); shift 2 ;;
+	--stick-licenses) extra=$(realpath "$2"); shift 2 ;;
 	--jobs) jobs=$2; shift 2 ;;
 	*) echo "pack-from-bundle.sh: unknown option $1" >&2; exit 2 ;;
 	esac
 done
 [ -f "$bundle" ] || { echo "pack-from-bundle.sh: --bundle names the core bundle (a .tar.gz)" >&2; exit 2; }
 [ -f "$out/images/rootfs.cpio" ] && [ -f "$out/images/bzImage" ] || { echo "pack-from-bundle.sh: --br-out has no images/rootfs.cpio and images/bzImage" >&2; exit 2; }
+[ -z "$extra" ] || [ -d "$extra" ] || { echo "pack-from-bundle.sh: --stick-licenses names a folder" >&2; exit 2; }
 [ ! -e "$work" ] || { echo "pack-from-bundle.sh: $work exists; give a folder that does not" >&2; exit 2; }
 [ -z "$(git -C "$src" status --porcelain)" ] || { echo "pack-from-bundle.sh: $src has changes" >&2; exit 1; }
 mkdir -p "$work"
@@ -135,8 +140,17 @@ python3 "$img/mkefi.py" --stub "$work/target-stub/x86_64-unknown-uefi/release/an
 	--initrd "$dist/initramfs.img" --cmdline "quiet loglevel=3 vt.global_cursor_default=0 console=tty0 " --out "$dist/anathema-installer.efi"
 python3 "$img/mkefi.py" --in "$dist/anathema-installer.efi" --out "$dist/anathema-installer-safe.efi" \
 	--add-cmdline "i8042.nopnp i8042.reset pcie_aspm=off nvme_core.default_ps_max_latency_us=0 anathema.safe"
+mkdir "$work/stick-licenses"
+cp "$stage/pack/lib/firmware/LICENSES"/* "$work/stick-licenses/"
+if [ -n "$extra" ]; then
+	for f in "$extra"/*; do
+		[ -f "$f" ] || { echo "pack-from-bundle.sh: --stick-licenses: $(basename "$f") is not a plain file" >&2; exit 1; }
+		[ ! -e "$work/stick-licenses/$(basename "$f")" ] || { echo "pack-from-bundle.sh: --stick-licenses: $(basename "$f") is also a firmware licence's name" >&2; exit 1; }
+		cp "$f" "$work/stick-licenses/"
+	done
+fi
 python3 "$img/mkimage.py" --efi "$dist/anathema-installer.efi" --pack "$dist/wifi.sqfs" --id "$id" \
-	--licenses "$stage/pack/lib/firmware/LICENSES" --out "$dist/anathema-installer.img"
+	--licenses "$work/stick-licenses" --out "$dist/anathema-installer.img"
 
 say "checks on the finished files"
 # every archive of the initramfs, unpacked by a reader that needs no root (device nodes are skipped)
