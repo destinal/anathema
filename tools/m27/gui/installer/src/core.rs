@@ -68,6 +68,13 @@ impl Running {
             unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
         }
     }
+    /// Holds the core and everything it started still (to let a hot PC cool), or lets them run again. A stopped
+    /// process keeps its memory and its place; nothing is lost.
+    pub fn pause(&self, on: bool) {
+        if let Some(pid) = *self.0.lock().unwrap() {
+            unsafe { libc::kill(-(pid as i32), if on { libc::SIGSTOP } else { libc::SIGCONT }) };
+        }
+    }
 }
 
 /// Runs one core command to its end. `stdin` is written and closed first (the account password: never an

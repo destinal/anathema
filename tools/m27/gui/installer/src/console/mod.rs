@@ -88,6 +88,11 @@ pub fn run() -> Result<(), String> {
         if std::mem::take(&mut input.want_shell) && shell_allowed {
             let _ = std::process::Command::new("chvt").arg("2").status();
         }
+        if std::mem::take(&mut input.power_pressed) {
+            backend.log("warn", "the power button was pressed: asking, not switching off");
+            run.app.power_button = true;
+            next = Instant::now();
+        }
         let d = input.describe();
         if d != devices {
             backend.log("info", format!("input devices: {d}"));

@@ -435,3 +435,30 @@ fn steps_that_run_side_by_side_are_followed() {
     assert!(i.stages.iter().all(|s| s.state == StageState::Done));
     assert!(both, "translating and putting together were never seen running at the same time");
 }
+
+/// A PC that runs hot is slowed down by the installer itself, told so in plain words, and given back at full speed.
+#[test]
+fn a_hot_pc_is_slowed_and_the_user_is_told() {
+    let mut st = stage("speed=200,hot");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    let (mut slowed, mut told) = (false, false);
+    let mut frames = 0u32;
+    while st.app.backend.state(|s| s.install.phase) == Phase::Running {
+        st.step_dt(vec![], 0.05);
+        let c = st.app.backend.state(|s| s.install.cooling);
+        if c.active() {
+            slowed = true;
+            assert!(st.sim.speed.load(Ordering::SeqCst) < 100 || c.paused, "the processor was not actually held back: {c:?}");
+            told |= st.app.screen == Screen::Install && log_text(&st).contains("cooling:");
+        }
+        frames += 1;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(frames < 200_000, "the installation never ended");
+    }
+    let i = st.app.backend.state(|s| s.install.clone());
+    assert_eq!(i.phase, Phase::Done, "{:?}", i.failure);
+    assert!(slowed && told, "slowed {slowed}, told {told}");
+    assert_eq!(st.sim.speed.load(Ordering::SeqCst), 100, "the PC was not given back at full speed");
+    assert!(!i.cooling.active());
+}

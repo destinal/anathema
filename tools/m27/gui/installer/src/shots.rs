@@ -342,6 +342,11 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.app.screen = Screen::Install;
         st.wait("the translation", |s| s.install.stages.get(3).is_some_and(|d| d.state == StageState::Active && d.done > 380))
     })?;
+    shot("25b-install-cooling", "speed=30,hot", &|st| {
+        start_install(st, true)?;
+        st.app.screen = Screen::Install;
+        st.wait("the cooling", |s| s.install.cooling.active() && s.install.stages.get(1).is_some_and(|d| d.done > 0))
+    })?;
     shot("26-install-details", "speed=30", &|st| {
         start_install(st, true)?;
         st.app.screen = Screen::Install;

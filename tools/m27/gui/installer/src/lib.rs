@@ -5,6 +5,7 @@ pub mod app;
 pub mod backend;
 #[cfg(target_os = "linux")]
 pub mod console;
+pub mod cooling;
 pub mod core;
 pub mod debug;
 pub mod eta;

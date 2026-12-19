@@ -14,6 +14,7 @@ const EV_KEY: u16 = 1;
 const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
 const BTN_LEFT: u16 = 0x110;
+const KEY_POWER: u16 = 116;
 const BTN_RIGHT: u16 = 0x111;
 const BTN_MIDDLE: u16 = 0x112;
 const BTN_TOOL_FINGER: u16 = 0x145;
@@ -32,6 +33,8 @@ enum Kind {
     Touchpad,
     /// absolute and direct: a touchscreen, a tablet, a virtual machine's pointer
     Absolute,
+    /// the power button
+    Power,
 }
 
 struct Device {
@@ -94,6 +97,10 @@ fn open(path: &str) -> Option<Device> {
     if has_abs && (bit(&keys, BTN_TOUCH) || bit(&keys, BTN_LEFT)) {
         kinds.push(if bit(&keys, BTN_TOOL_FINGER) && !direct { Kind::Touchpad } else { Kind::Absolute });
     }
+    // the PC's own power button (and a keyboard's power key): pressing it asks, it never switches anything off
+    if bit(&keys, KEY_POWER) && !kinds.contains(&Kind::Keyboard) {
+        kinds.push(Kind::Power);
+    }
     if kinds.is_empty() {
         return None;
     }
@@ -117,6 +124,8 @@ pub struct Input {
     last_scan: Option<Instant>,
     /// Ctrl+Alt+F2 was pressed (the console's shell, when the boot parameter allows it)
     pub want_shell: bool,
+    /// the power button (or a power key) was pressed
+    pub power_pressed: bool,
 }
 
 fn key_of(code: u16) -> Option<Key> {
@@ -160,7 +169,7 @@ fn key_of(code: u16) -> Option<Key> {
 
 impl Input {
     pub fn new(layout: &str, width: usize, height: usize) -> Input {
-        let mut i = Input { devices: vec![], typist: Typist::new(layout), shift: false, ctrl: false, alt: false, altgr: false, caps: false, pointer: (width as f32 / 2.0, height as f32 / 2.0), pointer_seen: false, screen: (width as f32, height as f32), last_scan: None, want_shell: false };
+        let mut i = Input { devices: vec![], typist: Typist::new(layout), shift: false, ctrl: false, alt: false, altgr: false, caps: false, pointer: (width as f32 / 2.0, height as f32 / 2.0), pointer_seen: false, screen: (width as f32, height as f32), last_scan: None, want_shell: false, power_pressed: false };
         i.rescan();
         i
     }
@@ -246,6 +255,7 @@ impl Input {
     fn event(&mut self, di: usize, ty: u16, code: u16, value: i32, ppp: f32, out: &mut Vec<Event>) {
         let kinds = self.devices[di].kinds.clone();
         match ty {
+            EV_KEY if code == KEY_POWER && value == 1 => self.power_pressed = true,
             EV_KEY if code < 0x100 && kinds.contains(&Kind::Keyboard) => self.key(code, value, out),
             EV_KEY => match code {
                 BTN_LEFT => self.button(PointerButton::Primary, value != 0, ppp, out),

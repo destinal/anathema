@@ -167,6 +167,8 @@ impl Backend {
         }).expect("thread");
         let s3 = sh.clone();
         std::thread::Builder::new().name("net-watch".into()).spawn(move || net_watch(&s3)).expect("thread");
+        let s4 = sh.clone();
+        std::thread::Builder::new().name("kernel-watch".into()).spawn(move || kernel_watch(&s4)).expect("thread");
         Backend { sh, tx }
     }
 
@@ -489,6 +491,30 @@ fn fetch_b43(sh: &Arc<Shared>, legacy: bool) {
 }
 
 /// Follows cables being plugged in and pulled out, so the user never has to press "try again" for that.
+/// What the kernel says about heat, hardware faults, the power button and going down goes into the installer's own
+/// log as it happens (the whole kernel log is there for the asking: `logs --source kernel`).
+fn kernel_watch(sh: &Arc<Shared>) {
+    const WORDS: [&str; 16] = ["thermal", "temperature", "critical", "throttl", "machine check", "mce:", "hardware error", "power button", "shutting down", "going down", "poweroff", "out of memory", "i/o error", "blk_update_request", "ata bus error", "ext4-fs error"];
+    let mut next = 0;
+    loop {
+        let (lines, n) = sh.platform.kernel_log(next);
+        // what was said before the installer started is history: only what is new is passed on
+        let first = next == 0;
+        next = n;
+        if !first {
+            for l in lines {
+                let low = l.to_lowercase();
+                if WORDS.iter().any(|w| low.contains(w)) {
+                    let t = sh.now();
+                    let text = sh.scrub(format!("kernel: {}", l.trim()));
+                    sh.set(|s| s.log.push(t, Source::Kernel, "warn", text));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
 fn net_watch(sh: &Arc<Shared>) {
     let mut had_link = false;
     loop {
@@ -780,6 +806,7 @@ fn install(sh: &Arc<Shared>, disk: Option<Disk>) {
     let done = AtomicBool::new(false);
     let result = std::thread::scope(|scope| {
         scope.spawn(|| ticker(&run, &done));
+        scope.spawn(|| keep_log(sh, &done));
         let r = install_steps(&run, &disk, resume);
         done.store(true, Ordering::SeqCst);
         r
@@ -874,6 +901,14 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
 
     // 4. the build
     let (_, cpus, _) = sh.platform.machine();
+    // as many jobs as the PC has threads, unless whoever started it set fewer (anathema.jobs=N: a cooler, slower run)
+    let jobs = match sh.platform.jobs_limit() {
+        Some(limit) if limit < cpus.max(2) => {
+            sh.log("warn", format!("the build runs {limit} jobs instead of {} (anathema.jobs)", cpus.max(2)));
+            limit
+        }
+        _ => cpus.max(2),
+    };
     let cmd = sh.platform.core();
     let mut build = vec!["build".to_string(), "--cache".into(), cache, "--out".into(), out.display().to_string()];
     if let Some(a) = &cmd.assets {
@@ -891,7 +926,7 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
         Some(dev) => build.extend(["--target".to_string(), dev.display().to_string()]),
         None => build.extend(["--size".to_string(), target.layout.macos.to_string()]),
     }
-    build.extend(["--installed".to_string(), "--aot".into(), "all".into(), "--jobs".into(), cpus.max(2).to_string(), "--user".into(), account.user.clone(), "--password-stdin".into()]);
+    build.extend(["--installed".to_string(), "--aot".into(), "all".into(), "--jobs".into(), jobs.to_string(), "--user".into(), account.user.clone(), "--password-stdin".into()]);
     if !cmd.build_flags.is_empty() {
         sh.log("warn", format!("test image: the core is run with {}", cmd.build_flags.join(" ")));
         build.extend(cmd.build_flags.iter().cloned());
@@ -934,10 +969,58 @@ fn teardown(sh: &Arc<Shared>, ok: bool) {
     }
 }
 
+/// Writes the log onto the target drive as the installation goes (the boot partition: readable without a key), a few
+/// seconds behind and flushed each time, with the kernel's own log beside it. A PC that switches itself off in the
+/// middle leaves both there, up to its last seconds; the next start of the installer can read them.
+fn keep_log(sh: &Arc<Shared>, done: &AtomicBool) {
+    use std::io::Write;
+    let (mut next, mut knext) = (0u64, 0u64);
+    let mut files: Option<(std::fs::File, std::fs::File)> = None;
+    let mut said = false;
+    loop {
+        let last = done.load(Ordering::SeqCst);
+        if files.is_none() {
+            let dir = sh.target.lock().unwrap().as_ref().and_then(|t| sh.platform.log_dir(t));
+            if let Some(dir) = dir {
+                let open = |n: &str| std::fs::OpenOptions::new().create(true).append(true).open(dir.join(n));
+                if let (Ok(a), Ok(b)) = (open("installer.log"), open("kernel.log")) {
+                    files = Some((a, b));
+                    if !said {
+                        said = true;
+                        sh.log("info", "the log of this installation is also kept on the drive itself, in the boot partition's anathema-install-log folder");
+                    }
+                }
+            }
+        }
+        if let Some((log, klog)) = files.as_mut() {
+            let lines: Vec<String> = sh.state.lock().unwrap().log.lines.iter().filter(|l| l.seq >= next).map(|l| format!("{:9.1} {:9} {:5} {}\n", l.t, format!("{:?}", l.source), l.level, l.text)).collect();
+            next = sh.state.lock().unwrap().log.next;
+            let (klines, kn) = sh.platform.kernel_log(knext);
+            knext = kn;
+            let ok = log.write_all(lines.concat().as_bytes()).and_then(|_| log.sync_all()).and_then(|_| klog.write_all((klines.join("\n") + if klines.is_empty() { "" } else { "\n" }).as_bytes())).and_then(|_| klog.sync_all());
+            if ok.is_err() {
+                // the partition went away under us (the installation is being finished or given up): stop quietly
+                files = None;
+            }
+        }
+        if last {
+            break;
+        }
+        for _ in 0..20 {
+            if done.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
 fn ticker(run: &Run, done: &AtomicBool) {
     let sh = run.sh;
     let mut last = Instant::now();
     let mut n = 0u32;
+    let mut cooling = crate::cooling::Cooling::default();
+    let mut speed_warned = false;
     while !done.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(250));
         let dt = last.elapsed().as_secs_f64() * sh.platform.time_scale();
@@ -948,6 +1031,36 @@ fn ticker(run: &Run, done: &AtomicBool) {
             let scratch = sh.target.lock().unwrap().as_ref().map(|t| sh.platform.scratch_used(t) / MIB).unwrap_or(0);
             (sh.platform.mem_used_mib(), scratch)
         });
+        // heat: looked at every two seconds, acted on before the PC would act itself
+        if n % 8 == 0 {
+            let sensors = sh.platform.sensors();
+            let tight = sensors.tightest().map(|(room, r)| (room, r.clone()));
+            let before = cooling;
+            if cooling.step(tight.as_ref().map(|t| t.0), sh.now()) {
+                if cooling.speed != before.speed && !sh.platform.set_speed(cooling.speed) && !speed_warned {
+                    speed_warned = true;
+                    sh.log("warn", "cooling: this PC gives no control over its processor's speed; the work is paused instead when it gets close to its limit");
+                }
+                if cooling.paused != before.paused {
+                    sh.core.pause(cooling.paused);
+                }
+                let what = match (cooling.paused, cooling.speed) {
+                    (true, _) => "the work is paused until it has cooled".to_string(),
+                    (false, 100) => "back to full speed".to_string(),
+                    (false, p) => format!("the processor is held to {p} % of its speed"),
+                };
+                sh.log(if cooling.active() { "warn" } else { "info" }, format!("cooling: {}; {what}", sensors.line()));
+            }
+            sh.set(|s| {
+                s.install.cooling = cooling;
+                s.install.hottest = tight.map(|t| t.1);
+            });
+            // a line every thirty seconds, so the log shows what the PC was doing right up to its end
+            if n % 120 == 0 {
+                let (stage, frac) = sh.set(|s| (s.install.active().map(|st| format!("{} {}/{} {}", st.id, st.done, st.total, st.unit)).unwrap_or_else(|| "between stages".into()), s.install.fraction));
+                sh.log("info", format!("status: {:.0} % ({stage}); {}; memory in use {} MiB", frac * 100.0, sensors.line(), sh.platform.mem_used_mib()));
+            }
+        }
         let now = sh.work_time();
         let mut est = run.est.lock().unwrap();
         sh.set(|s| {
@@ -969,4 +1082,12 @@ fn ticker(run: &Run, done: &AtomicBool) {
             }
         });
     }
+    // whatever was held back is let go: the PC is its owner's again
+    if cooling.paused {
+        sh.core.pause(false);
+    }
+    if cooling.speed < 100 {
+        let _ = sh.platform.set_speed(100);
+    }
+    sh.set(|s| s.install.cooling = crate::cooling::Cooling::default());
 }

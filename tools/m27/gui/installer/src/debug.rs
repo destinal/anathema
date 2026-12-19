@@ -373,21 +373,39 @@ impl DebugShared {
                 let v: Vec<Value> = s.events.iter().filter(|(n, _)| *n >= since).map(|(n, e)| json!({"seq": n, "event": serde_json::from_str::<Value>(e).unwrap_or_else(|_| json!({"text": e}))})).collect();
                 json!({"events": v, "next": s.next_event})
             }),
-            "logs" => match req.get("source").and_then(Value::as_str) {
-                Some("kernel") => {
-                    let (lines, next) = self.backend.sh.platform.kernel_log(since);
-                    json!({"lines": lines, "next": next})
+            // `since`: lines from that position on; `tail`: only the newest that many of them. Both sources page the
+            // same way, so a client can save the end of the log or follow it without fetching it whole each time.
+            "logs" => {
+                let tail = req.get("tail").and_then(Value::as_u64).map(|n| n as usize);
+                let last = |n: usize, len: usize| tail.map_or(0, |t| len.saturating_sub(t)).max(n);
+                match req.get("source").and_then(Value::as_str) {
+                    Some("kernel") => {
+                        let (lines, next) = self.backend.sh.platform.kernel_log(since);
+                        let from = last(0, lines.len());
+                        let lines: Vec<String> = lines[from..].iter().map(|l| self.backend.sh.scrub(l.clone())).collect();
+                        json!({"lines": lines, "next": next})
+                    }
+                    // what an earlier installation that never finished left on a drive of this PC
+                    Some("previous") => match self.backend.sh.platform.previous_log() {
+                        Some(text) => {
+                            let lines: Vec<String> = text.lines().map(|l| self.backend.sh.scrub(l.to_string())).collect();
+                            let from = last(0, lines.len());
+                            json!({"lines": lines[from..], "next": 0})
+                        }
+                        None => json!({"lines": [], "next": 0, "note": "no log of an earlier installation was found on this PC's drives"}),
+                    },
+                    src => self.backend.state(|s| {
+                        let want = |l: &LogLine| match src {
+                            Some("installer") => l.source == Source::Installer,
+                            Some("core") => l.source == Source::Core,
+                            _ => true,
+                        };
+                        let v: Vec<&LogLine> = s.log.lines.iter().filter(|l| l.seq >= since && want(l)).collect();
+                        let from = last(0, v.len());
+                        json!({"lines": v[from..], "next": s.log.next})
+                    }),
                 }
-                src => self.backend.state(|s| {
-                    let want = |l: &LogLine| match src {
-                        Some("installer") => l.source == Source::Installer,
-                        Some("core") => l.source == Source::Core,
-                        _ => true,
-                    };
-                    let v: Vec<&LogLine> = s.log.lines.iter().filter(|l| l.seq >= since && want(l)).collect();
-                    json!({"lines": v, "next": s.log.next})
-                }),
-            },
+            }
             "sys" => self.backend.sh.platform.report(),
             "subscribe" => {
                 let flag = |k: &str| req.get(k).and_then(Value::as_bool).unwrap_or(false);

@@ -265,6 +265,11 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
 /// The systems a person would say are "on" the drive, from its partitions and boot files.
 fn systems(parts: &[Part], boot: &[String]) -> Vec<String> {
     let has = |n: &str| boot.iter().any(|b| b == n);
+    // The installer's own layout with its build area still in the table: an installation that was started here and
+    // never finished (stopped, failed, or the PC lost power). Nothing on it is a system; it is erased like any drive.
+    if parts.iter().any(|p| p.name == "anathema-build") {
+        return vec![crate::model::UNFINISHED.to_string()];
+    }
     let mut v = vec![];
     let windows = has("EFI/MICROSOFT") || parts.iter().any(|p| p.kind == "Microsoft reserved" || p.kind == "Windows recovery" || (p.fs == "NTFS" && p.size > 20 * GIB) || p.fs == "BitLocker");
     if windows {
@@ -402,6 +407,10 @@ mod tests {
         assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("APFS", "APFS", 200)], &["EFI".into(), "ANATHEMA".into()]), vec!["macOS (Anathema)"]);
         assert_eq!(systems(&[p("Microsoft basic data", "NTFS", 100), p("Linux filesystem", "ext4", 100)], &["EFI/MICROSOFT".into(), "EFI/FEDORA".into()]), vec!["Windows", "Fedora"]);
         assert!(systems(&[p("Linux", "ext4", 1)], &[]).is_empty(), "a small data partition is not a system");
+        // the installer's own half-made layout, whatever is in its partitions by now
+        let mut build = p("Linux LUKS", "", 300);
+        build.name = "anathema-build".into();
+        assert_eq!(systems(&[p("Linux filesystem", "FAT32", 1), p("Linux filesystem", "APFS", 200), build], &["ANATHEMA".into()]), vec![crate::model::UNFINISHED]);
     }
 
     #[test]

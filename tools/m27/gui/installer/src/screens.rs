@@ -945,6 +945,15 @@ impl App {
             }
             self.log_view(ui);
         }
+        if i.phase == Phase::Running && i.cooling.active() {
+            // said plainly and without alarm: the installer is looking after the PC, and nothing is asked of anyone
+            let (title, text) = if i.cooling.paused {
+                ("Paused for a moment to let this PC cool down.", "It was getting hot. The installation carries on by itself in a minute or two. Nothing is wrong, and nothing is lost.")
+            } else {
+                ("Working a little slower to keep this PC cool.", "It was getting hot. This takes somewhat longer; nothing is wrong. Good airflow helps: keep the vents clear.")
+            };
+            w::notice(ui, Tone::Note, title, text, |_| {});
+        }
         if i.phase == Phase::Running {
             w::para(ui, Type::Body, INK2, "Keep this PC awake and plugged in. Nothing more is needed from you until it is done.");
         } else if failed {
@@ -1176,6 +1185,9 @@ fn part_label(p: &Part) -> String {
 
 /// What erasing this drive destroys, in the user's terms.
 pub fn what_is_lost(d: &Disk) -> Vec<String> {
+    if d.systems.iter().any(|s| s == UNFINISHED) {
+        return vec!["An installation of macOS that was started on this drive and never finished. Nothing on it can be used as it is.".to_string()];
+    }
     let mut v: Vec<String> = d.systems.iter().map(|s| format!("{s}, and everything stored in it.")).collect();
     let mut parts: Vec<&Part> = d.parts.iter().collect();
     parts.sort_by(|a, b| b.size.cmp(&a.size));

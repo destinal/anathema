@@ -142,6 +142,9 @@ pub struct App {
     /// the keyboard layout in use; `layout_dirty` tells the input side to switch
     pub layout_id: String,
     pub layout_dirty: bool,
+    /// the PC's power button was pressed: the next frame asks what is wanted (while installing, with the same
+    /// patience as stopping)
+    pub power_button: bool,
     /// the network screen was reached while the silent attempt was still running
     net_waiting: bool,
     pub(crate) focus_request: Option<&'static str>,
@@ -206,6 +209,7 @@ impl App {
             debug_port: None,
             layout_id: "us".into(),
             layout_dirty: false,
+            power_button: false,
             net_waiting: false,
             focus_request: None,
             prev_focus_kind: None,
@@ -409,6 +413,9 @@ impl App {
         w::track_keyboard_mode(ctx);
         self.snap = snapshot(&self.backend);
         let now = ctx.input(|i| i.time);
+        if std::mem::take(&mut self.power_button) && self.dialog == Dialog::None {
+            self.open(Dialog::Power, now);
+        }
         let armed = self.armed(now) || std::mem::take(&mut self.release_armed);
         if self.input_now {
             self.last_input = now;

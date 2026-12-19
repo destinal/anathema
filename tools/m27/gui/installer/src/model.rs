@@ -5,6 +5,8 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+/// What the drive screen calls a drive that an installation was started on and never finished.
+pub const UNFINISHED: &str = "An unfinished Anathema installation";
 pub const MACOS: &str = "macOS 27.3";
 /// Apple's build the core pins.
 pub const BUILD: &str = "26C62";
@@ -478,11 +480,15 @@ pub struct Install {
     pub user: String,
     pub peak_ram_mib: u64,
     pub peak_scratch_mib: u64,
+    /// what the installer is doing about heat (full speed when nothing)
+    pub cooling: crate::cooling::Cooling,
+    /// the reading nearest its limit, for the debug port
+    pub hottest: Option<crate::cooling::Reading>,
 }
 
 impl Default for Install {
     fn default() -> Self {
-        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0 }
+        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None }
     }
 }
 

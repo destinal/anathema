@@ -67,6 +67,17 @@ pub trait Platform: Send + Sync {
     /// compiler is there. The installer always asks for Cranelift.
     /// Where the core writes the macOS volume itself (`build --target`); None when the installer copies an image.
     fn volume_target(&self, target: &Target) -> Option<std::path::PathBuf>;
+    /// Temperatures, fans, the processor's clock.
+    fn sensors(&self) -> crate::cooling::Sensors;
+    /// Lets the processor use at most this share of its speed (percent). False when this PC has no such control.
+    fn set_speed(&self, percent: u8) -> bool;
+    /// How many jobs the build may run at most, when whoever started the PC set a limit (`anathema.jobs=N`).
+    fn jobs_limit(&self) -> Option<usize>;
+    /// A folder on the target drive itself, outside the encrypted build area, where the log is written as the
+    /// installation goes: what a PC that switches itself off leaves behind.
+    fn log_dir(&self, target: &Target) -> Option<std::path::PathBuf>;
+    /// The end of the log an earlier, interrupted installation left on a drive of this PC.
+    fn previous_log(&self) -> Option<String>;
     fn translator(&self) -> Translator;
     /// Which Anathema, engine and image this is.
     fn versions(&self) -> Versions;

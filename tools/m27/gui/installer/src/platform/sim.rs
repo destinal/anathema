@@ -41,11 +41,13 @@ pub struct Scenario {
     pub leak: bool,
     /// the fake core sends a newer core's events: steps that end explicitly and overlap
     pub side_by_side: bool,
+    /// the processor runs hot: the sensors say so, and cool down when the work is slowed
+    pub hot: bool,
 }
 
 impl Default for Scenario {
     fn default() -> Self {
-        Scenario { net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, battery: false, weak_pc: false, leak: false, side_by_side: false }
+        Scenario { net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, battery: false, weak_pc: false, leak: false, side_by_side: false, hot: false }
     }
 }
 
@@ -77,6 +79,7 @@ impl Scenario {
                 "weak" => sc.weak_pc = true,
                 "leak" => sc.leak = true,
                 "sidebyside" => sc.side_by_side = true,
+                "hot" => sc.hot = true,
                 _ => return Err(format!("unknown scenario key {k}")),
             }
         }
@@ -94,13 +97,15 @@ pub struct Sim {
     swapped: AtomicBool,
     /// how often a disk was erased (tests look at it)
     pub erased: std::sync::atomic::AtomicUsize,
+    /// the share of its speed the processor was last allowed (percent)
+    pub speed: std::sync::atomic::AtomicUsize,
 }
 
 impl Sim {
     pub fn new(sc: Scenario) -> Sim {
         let dir = std::env::temp_dir().join(format!("anathema-installer-sim-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        Sim { sc, wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0) }
+        Sim { sc, wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), speed: std::sync::atomic::AtomicUsize::new(100) }
     }
     fn pause(&self, secs: f64) {
         // the UI's waiting states should be seen, but tests should not crawl
@@ -349,6 +354,26 @@ impl Platform for Sim {
     }
     fn translator(&self) -> Translator {
         Translator { backend: "cranelift".into(), glue: "cranelift".into(), available: vec!["c".into(), "cranelift".into()], clang: None, confirmed: false, problem: None }
+    }
+    fn sensors(&self) -> crate::cooling::Sensors {
+        use crate::cooling::{Reading, Sensors};
+        // a hot PC: 96 degrees at full speed, cooler by what the installer takes off
+        let speed = self.speed.load(Ordering::SeqCst) as f32;
+        let c = if self.sc.hot { 96.0 - (100.0 - speed) * 0.4 } else { 61.0 };
+        Sensors { temps: vec![Reading { name: "coretemp Package id 0".into(), celsius: c, limit: Some(100.0) }], fans: vec![("fan 1".into(), 1180)], mhz: Some(3900), throttle_events: 0, load: 7.6 }
+    }
+    fn set_speed(&self, percent: u8) -> bool {
+        self.speed.store(percent as usize, Ordering::SeqCst);
+        true
+    }
+    fn jobs_limit(&self) -> Option<usize> {
+        None
+    }
+    fn log_dir(&self, _target: &Target) -> Option<PathBuf> {
+        None
+    }
+    fn previous_log(&self) -> Option<String> {
+        None
     }
     fn volume_target(&self, _target: &Target) -> Option<PathBuf> {
         None

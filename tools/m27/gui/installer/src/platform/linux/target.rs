@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const WORK: &str = "/run/anathema/work";
+/// Where the target's boot partition is mounted from the moment the drive is prepared: the log is written there as
+/// the installation goes, because the build area is encrypted with a key that only lives in memory.
+pub const ESP_MNT: &str = "/run/anathema/esp";
+pub const LOG_DIR: &str = "anathema-install-log";
 const DM_NAME: &str = "anathema-build";
 const SECTOR: u64 = 512;
 
@@ -336,6 +340,15 @@ pub fn prepare(disk: &Disk, layout: Layout, note: Note) -> Result<Target, String
     for d in ["cache", "out", "tmp"] {
         fs::create_dir_all(Path::new(WORK).join(d)).map_err(err("the build area"))?;
     }
+    // The boot partition is made now, not at the end: it is the one place on this drive that can be read without a
+    // key, and the installer's log goes there while it works. Written through at once (flush), so a PC that goes
+    // off without warning leaves the log up to its last seconds.
+    note("making the boot partition (the log of this installation is kept on it)");
+    let esp = dev_of(1).display().to_string();
+    run("mkfs.vfat", &["-n", "EFI", &esp])?;
+    fs::create_dir_all(ESP_MNT).map_err(err(ESP_MNT))?;
+    run("mount", &["-t", "vfat", "-o", "nodev,nosuid,noexec,flush", &esp, ESP_MNT])?;
+    fs::create_dir_all(Path::new(ESP_MNT).join(LOG_DIR)).map_err(err("the log folder"))?;
     Ok(Target { disk: disk.clone(), layout, work: WORK.into(), esp_dev: dev_of(1), macos_dev: dev_of(2) })
 }
 
@@ -348,6 +361,41 @@ impl Excl for OpenOptions {
         use std::os::unix::fs::OpenOptionsExt;
         self.custom_flags(libc::O_EXCL)
     }
+}
+
+pub fn esp_mounted() -> bool {
+    fs::read_to_string("/proc/mounts").unwrap_or_default().lines().any(|l| l.split(' ').nth(1) == Some(ESP_MNT))
+}
+
+/// The end of the log an interrupted installation left on the boot partition of one of this PC's drives. Looked for
+/// only when asked (the debug port): partitions are mounted read-only, one at a time, and let go again.
+pub fn previous_log() -> Option<String> {
+    let mnt = "/run/anathema/previous";
+    let _ = fs::create_dir_all(mnt);
+    let mut found = None;
+    for d in disks::list() {
+        if d.refusal == Some(crate::model::Refusal::BootMedium) {
+            continue;
+        }
+        let part = format!("/dev/{}", disks::part_name(&d.id, 1));
+        if !Path::new(&part).exists() || run("mount", &["-t", "vfat", "-o", "ro,nodev,nosuid,noexec", &part, mnt]).is_err() {
+            continue;
+        }
+        let dir = Path::new(mnt).join(LOG_DIR);
+        let mut text = String::new();
+        for name in ["installer.log", "kernel.log"] {
+            if let Ok(bytes) = fs::read(dir.join(name)) {
+                let tail = &bytes[bytes.len().saturating_sub(96 * 1024)..];
+                text.push_str(&format!("==== {name} on {} ({} bytes, the end of it) ====\n{}\n", d.model, bytes.len(), String::from_utf8_lossy(tail)));
+            }
+        }
+        let _ = run("umount", &[mnt]);
+        if !text.is_empty() {
+            found = Some(text);
+            break;
+        }
+    }
+    found
 }
 
 pub fn scratch_used() -> u64 {
@@ -440,16 +488,18 @@ pub fn write_system(target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + 
     }
 
     note("writing the boot partition");
-    let esp = target.esp_dev.display().to_string();
-    run("mkfs.vfat", &["-n", "EFI", &esp])?;
-    let mnt = "/run/anathema/esp";
-    fs::create_dir_all(mnt).map_err(err(mnt))?;
-    run("mount", &["-t", "vfat", "-o", "nodev,nosuid,noexec", &esp, mnt])?;
-    let r = copy_tree(&tree.join("EFI"), &Path::new(mnt).join("EFI")).and_then(|a| copy_tree(&tree.join("anathema"), &Path::new(mnt).join("anathema")).map(|b| a + b));
+    if !esp_mounted() {
+        // an installation that is carried on after the installer was started again: the partition is there already
+        fs::create_dir_all(ESP_MNT).map_err(err(ESP_MNT))?;
+        run("mount", &["-t", "vfat", "-o", "nodev,nosuid,noexec,flush", &target.esp_dev.display().to_string(), ESP_MNT])?;
+    }
+    let mnt = ESP_MNT;
+    // The loader goes on last. Until it is there the partition holds nothing a PC can start, so a drive that lost
+    // power in the middle is never started as a half-made macOS; it is offered for erasing instead.
+    let data = copy_tree(&tree.join("anathema"), &Path::new(mnt).join("anathema"))?;
     unsafe { libc::sync() };
-    let u = run("umount", &[mnt]);
-    let bytes = r?;
-    u?;
+    let bytes = data + copy_tree(&tree.join("EFI"), &Path::new(mnt).join("EFI"))?;
+    unsafe { libc::sync() };
     note(&format!("boot files written: {}", human_size(bytes)));
     Ok(())
 }
@@ -464,6 +514,10 @@ pub fn finish(target: &Target, ok: bool, note: Note) -> Result<(), String> {
             first_error.get_or_insert(e);
         }
     };
+    if esp_mounted() {
+        // the log stays on the boot partition, finished or not: it is what a bug report needs
+        keep(run("umount", &[ESP_MNT]).or_else(|_| run("umount", &["-l", ESP_MNT])));
+    }
     if Path::new(WORK).exists() && fs::read_to_string("/proc/mounts").unwrap_or_default().lines().any(|l| l.split(' ').nth(1) == Some(WORK)) {
         note("closing the build area");
         keep(run("umount", &[WORK]).or_else(|_| run("umount", &["-l", WORK])));

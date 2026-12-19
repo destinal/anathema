@@ -1,6 +1,7 @@
 //! The real PC: the boot image this installer is the only program of.
 
 pub mod disks;
+mod sensors;
 pub mod net;
 pub mod target;
 
@@ -186,6 +187,23 @@ impl Platform for Linux {
         };
         Translator { backend: "cranelift".into(), glue: if clang.is_some() { "clang".into() } else { "cranelift".into() }, available, clang, confirmed: false, problem }
     }
+    fn sensors(&self) -> crate::cooling::Sensors {
+        let test = cmdline("anathema.test_temp").map(|_| Path::new("/run/anathema/test-temp"));
+        sensors::read(test)
+    }
+    fn set_speed(&self, percent: u8) -> bool {
+        sensors::set_speed(percent)
+    }
+    fn jobs_limit(&self) -> Option<usize> {
+        cmdline("anathema.jobs").and_then(|v| v.parse::<usize>().ok()).filter(|n| *n >= 1)
+    }
+    fn log_dir(&self, _target: &Target) -> Option<PathBuf> {
+        let dir = Path::new(target::ESP_MNT).join(target::LOG_DIR);
+        (std::fs::create_dir_all(&dir).is_ok() && target::esp_mounted()).then_some(dir)
+    }
+    fn previous_log(&self) -> Option<String> {
+        target::previous_log()
+    }
     fn volume_target(&self, target: &Target) -> Option<PathBuf> {
         Some(target.macos_dev.clone())
     }
@@ -261,6 +279,8 @@ impl Platform for Linux {
             "mounts": std::fs::read_to_string("/proc/mounts").unwrap_or_default().lines().filter(|l| l.starts_with("/dev/")).map(str::to_string).collect::<Vec<_>>(),
             "modules": std::fs::read_to_string("/proc/modules").unwrap_or_default().lines().count(),
             "boot_log": std::fs::read_to_string("/run/anathema/boot.log").unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>(),
+            "sensors": self.sensors(),
+            "thermal_zones": sensors::zones(),
         })
     }
 }
