@@ -431,7 +431,7 @@ mod tests {
                 fs::create_dir_all(companion.join(f).parent().unwrap()).unwrap();
                 fs::write(companion.join(f), text).unwrap();
             }
-            assert!(make(&work.join("no-inputs"), &work, &pay, &account, &app, &companion, "0123abcd").is_err());
+            assert!(make(&work.join("no-inputs"), &work, &pay, &account, Some(app.as_path()), &companion, "0123abcd").is_err());
             assert!(!pay.join("companion/Anathema.app/Contents/MacOS").exists());
             fs::create_dir_all(pay.join("aot/MenuBarAgent.app/Contents")).unwrap();
             fs::write(pay.join("aot/MenuBarAgent.app/Contents/Info.plist"), b"info").unwrap();
