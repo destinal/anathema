@@ -11,17 +11,32 @@ does not replace it. It drives the same `anathema-core` and keeps its safety rul
 | Part | State |
 |---|---|
 | UI, every screen and state, in the project's design system | runs on a desktop against the simulated PC and the fake core (`--shots`), and on the firmware's framebuffer in QEMU |
-| Boot image (Buildroot 2026.11, kernel 7.3.7, Ubuntu's driver set, firmware with its licences) | seen in QEMU with OVMF: from the USB stick image and by PXE (one EFI file), 1280x800 and 1920x1080 |
-| Network | seen in QEMU: wired DHCP without a question; the Wi-Fi wizard against a simulated adapter (mac80211_hwsim: scan, wrong password, WPA2 join); the Broadcom b43 firmware fetch with a pretended chip |
-| Drives | seen in QEMU: NVMe and SATA, an empty drive and one with an earlier install, the stick refused as the installer's own |
-| A whole installation | seen once in QEMU (2026-12-18): 22 min 15 s to "Done", then the installed disk started to the login window and the desktop. Not on a real PC yet |
-| Debug port and its client | works in QEMU and on a desktop (`--headless … --debug-port`) |
-| Tests | `cargo test`: 24 unit tests, 12 UI tests (flow, safety, fuzzed input, secrets); `e2e.py` for the whole thing in QEMU |
-| Not done | iPhone tethering packages; the UI surviving its own crash and resuming after power loss; `image/build.sh` run from an empty folder |
+| Boot image (Buildroot 2026.11, kernel 7.3.7, Ubuntu's driver set, firmware with its licences) | seen in QEMU with OVMF: from the USB stick image and by PXE (one EFI file), 1280x800 and 1920x1080; netbooted on one real PC (a 2014 Dell desktop: UI, wired network, drive screen, download, unpack and translation ran; see below) |
+| Network | seen in QEMU: wired DHCP without a question; the Wi-Fi wizard against a simulated adapter (mac80211_hwsim: scan, wrong password, WPA2 join); the Broadcom b43 firmware fetch with a pretended chip. Not tried: a real Wi-Fi adapter, a real iPhone or Android phone |
+| Drives | seen in QEMU: NVMe and SATA, an empty drive, one with an earlier install, one with an unfinished install; the stick refused as the installer's own; a second drive that was not chosen came out byte for byte the same |
+| A whole installation | seen in QEMU several times (2026-12-18/19), each followed by the installed disk starting to the login window and the desktop, twice in a row. On the real PC the first run ended at 84 % when the PC switched itself off (heat or power supply suspected); the installer has since learned to watch temperatures and to keep its log on the drive |
+| Debug port and its client | works in QEMU, on a desktop (`--headless … --debug-port`) and from another PC on the same network against the real PC |
+| Tests | `cargo test`: 30 unit tests, 14 UI tests (flow, safety, fuzzed input, secrets, a hot PC, steps side by side); `e2e.py` for the whole thing in QEMU, with a bystander drive, two starts of the installed system and a stop test |
+| Not done | installing beside another system (the text installer can); carrying on after a power cut; the UI surviving its own crash; `image/build.sh` run from an empty folder |
 
-That one installation was made with a test image: the translator's runtime objects were built on Linux and
-accepted with the core's `--allow-dev-rt` (see "Build the image"). This table is changed only by what was run
-and seen.
+Every one of these installations was made with a test image: the translator's runtime objects were built on
+Linux and accepted with the core's `--allow-dev-rt` (see "Build the image"). This table is changed only by what
+was run and seen.
+
+## The whole thing in QEMU
+
+```sh
+tools/m27/gui/e2e.py anathema-installer.img target.raw --license-sha256 HEX --out /path/to/results
+tools/m27/gui/e2e.py anathema-installer.img target.raw --license-sha256 HEX --out /path/to/results2 --stop-test
+```
+
+The first boots the stick image, clicks through the installer by the labels on its screen (through the debug
+port, which it switches on in its copy of the stick), waits for "Done", then starts the installed disk twice,
+typing the password at the login window each time. A second drive is attached during the installation and must
+come out unchanged. The second run stops the installation during the download and checks what the installer says
+and that the other drive was left alone. `--license-sha256` is the digest of Apple's license as the installer
+shows it: giving it says that you read that text and accept it; any other text stops the run. Needs KVM, OVMF and
+mtools; about 50 GB of disk while it runs.
 
 ## Try the UI on a desktop
 
