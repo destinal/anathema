@@ -30,6 +30,8 @@ pub struct Lifter<'a> {
     pub dead_unsup: std::collections::BTreeMap<String, usize>,
     /// what call sites say about imports no table knows (callsites.rs)
     pub hints: std::collections::HashMap<u64, crate::callsites::Hint>,
+    /// calls out of the image with more stack argument words than the runtime passes on by itself
+    pub wide: std::collections::HashMap<u64, u32>,
     /// the bridges that takes: import, and what to do before the plain call
     pub hinted: BTreeSet<(usize, crate::bridge::Extra)>,
     /// entries with no room for a jump, and the addresses of them that code computes (entries.rs)
@@ -260,7 +262,7 @@ const ST: [&str; 4] = ["i8", "i16", "i32", "i64"];
 
 impl<'a> Lifter<'a> {
     pub fn new(m: &'a Macho, p: &'a Program) -> Self {
-        Lifter { m, p, used_imports: BTreeSet::new(), unsup: Default::default(), dead_unsup: Default::default(), live: Default::default(), fl: false, refs: Default::default(), noroom: Default::default(), hints: Default::default(), hinted: Default::default() }
+        Lifter { m, p, used_imports: BTreeSet::new(), unsup: Default::default(), dead_unsup: Default::default(), live: Default::default(), fl: false, refs: Default::default(), noroom: Default::default(), hints: Default::default(), wide: Default::default(), hinted: Default::default() }
     }
 
     /// The C value of an address `adr`/`add` computes at `pc`, when entries.rs decided it: the stub of an entry that has
@@ -389,7 +391,10 @@ impl<'a> Lifter<'a> {
             if probe_pcs().contains(&a) {
                 let _ = write!(out, " aot_probe(c, 0x{a:x});");
             }
-            let body = self.lift_insn(u.id, a, word, &ins);
+            let mut body = self.lift_insn(u.id, a, word, &ins);
+            if let Some(n) = self.wide.get(&a) {
+                body = format!("c->xwords = {n}; {body}");
+            }
             let _ = writeln!(out, " {{ {body} }}");
             prev = Some(a);
         }

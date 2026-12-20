@@ -565,13 +565,13 @@ fn contains(h: &[u8], n: &[u8]) -> bool {
     h.windows(n.len()).any(|w| w == n)
 }
 
-/// fix65: WindowServer launchd plist gets exactly the five QuartzCore switches as EnvironmentVariables (PlistBuddy).
+/// fix65: WindowServer's launchd plist gets one QuartzCore switch as its EnvironmentVariables. Without it the software
+/// renderer crashes in prepare_layers_roi; the four others it came with only forced full redraws (#314).
 pub fn windowserver_env(t: &mut Tree) -> Result<()> {
     let rel = format!("{LD}/com.apple.WindowServer.plist");
     let (mut v, bin) = t.read_plist(&rel)?;
     dict_remove(&mut v, "EnvironmentVariables");
-    let env = ["CA_DISABLE_DIRTY_REGIONS", "CA_DISABLE_BACKDROP_CACHE", "CA_DISABLE_WINDOW_FLATTENING", "CA_DISABLE_OCCLUSION_CULLING", "CA_ALWAYS_RENDER"];
-    dict_set(&mut v, "EnvironmentVariables", Value::Dict(env.iter().map(|k| (k.to_string(), Value::Str("1".into()))).collect()))?;
+    dict_set(&mut v, "EnvironmentVariables", Value::Dict(vec![("CA_DISABLE_OCCLUSION_CULLING".to_string(), Value::Str("1".into()))]))?;
     t.write_plist(&rel, &v, bin, 0o644)
 }
 
@@ -728,8 +728,15 @@ pub fn menu_bar(t: &mut Tree) -> Result<()> {
     t.say("== CMFSyncAgent off: Control Center waits for it");
     t.off(&format!("{LA}/com.apple.cmfsyncagent.plist"))?;
     t.set("private/var/db/com.apple.xpc.launchd/disabled.501.plist", Some(0), Some(0), Some(0o644));
+    // A PC's Linux or Windows disks raise "The disk you attached was not readable" at every login, and the alert
+    // takes SkyLight's secure cursor assertion (fix273cs). Only that alert goes: eject and repair notices stay.
+    t.say("== fix273du: no 'disk not readable' alert");
+    t.defaults_write(DA_PREFS, "DADisableUnreadableNotification", Value::Bool(true), 0o644)?;
+    t.set(DA_PREFS, Some(0), Some(0), Some(0o644));
     Ok(())
 }
+
+const DA_PREFS: &str = "Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist";
 
 /// launchd daemons of Apple silicon hardware a PC does not have (see apply), mirrored in guest/apply.sh.
 pub const AS_HW_DAEMONS: [&str; 6] = ["centaurid", "corerepaird", "iomfb_bics_daemon", "iomfb_fdr_loader", "appleh13camerad", "peakpowermanagerd"];
@@ -1253,7 +1260,7 @@ mod tests {
         let (v, bin) = t.read_plist(&format!("{LD}/com.apple.WindowServer.plist")).unwrap();
         assert!(!bin);
         let Some(Value::Dict(e)) = v.get("EnvironmentVariables") else { panic!() };
-        assert_eq!(e.len(), 5);
+        assert_eq!(e.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["CA_DISABLE_OCCLUSION_CULLING"]);
         assert!(v.get("Label").is_some());
     }
 
@@ -1279,6 +1286,9 @@ mod tests {
         let (d, _) = t.read_plist(du).unwrap();
         assert!(matches!(d.get("com.apple.siriactionsd"), Some(Value::Bool(true))));
         assert_eq!((t.meta[du]["uid"].as_u64(), t.meta[du]["gid"].as_u64(), t.meta[du]["mode"].as_u64()), (Some(0), Some(0), Some(0o644)));
+        let (da, _) = t.read_plist(DA_PREFS).unwrap();
+        assert!(matches!(da.get("DADisableUnreadableNotification"), Some(Value::Bool(true))));
+        assert_eq!(t.meta[DA_PREFS]["mode"].as_u64(), Some(0o644));
         // a second pass (KSA and cmfsyncagent already moved) changes nothing and doesn't fail
         menu_bar(&mut t).unwrap();
     }

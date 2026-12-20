@@ -186,6 +186,16 @@ static const char *parse_type(const char *p, aty *t) {
     return p;
 }
 
+/* One argument of an encoding, with its offset. An array parameter is an address in C, but @encode gives the declared
+ * array; only a member of a struct or union is the array itself. Read as a value, it shifted the arguments of
+ * -[NSView getRectsExposedDuringLiveResize:count:] (NSRect[4]): Finder crashed on every double-click on its title bar. */
+static const char *parse_arg(const char *p, aty *t) {
+    int array = *skip_quals(p) == '[';
+    p = skip_digits(parse_type(p, t));
+    if (array) *t = (aty){.kind = K_INT, .size = 8, .align = 8};
+    return p;
+}
+
 /* Method encoding: ret, then args, each followed by an offset. */
 static int parse_sig(const char *enc, asig *s) {
     memset(s, 0, sizeof *s);
@@ -194,8 +204,7 @@ static int parse_sig(const char *enc, asig *s) {
     while (*p) {
         if (s->nargs >= MAXARG) return -1;
         aty *a = &s->args[s->nargs];
-        p = parse_type(p, a);
-        p = skip_digits(p);
+        p = parse_arg(p, a);
         if (a->kind == K_VOID) return -1;
         s->nargs++;
     }
@@ -935,7 +944,7 @@ static void maybe_fmt(plan *p, const char *sel, const char *enc) {
     for (int i = 0; i < s->nargs; i++) {
         if (s->args[i].kind != K_INT) return;
         last = skip_quals(q);
-        q = skip_digits(parse_type(q, &(aty){0}));
+        q = parse_arg(q, &(aty){0});
     }
     if (*last != '*' && (*last != '@' || last[1] == '?')) return;
     p->kind = P_MAYFMT;
@@ -974,7 +983,7 @@ static plan *make_plan(u64 cls, u64 sel) {
         for (int i = 0; *q && i < 8; i++) {
             if (!strncmp(skip_quals(q), "[1{__va_list_tag=", 17)) { p->kind = P_TAKESVA; p->a = i; break; }
             aty t;
-            q = skip_digits(parse_type(q, &t));
+            q = parse_arg(q, &t);
             if (t.kind != K_INT) break;
         }
         if (p->kind == P_TAKESVA) return p;

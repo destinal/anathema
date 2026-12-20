@@ -143,13 +143,12 @@ say "== fix56: no .AppleSetupDone, no /System/Installation (WindowServer lets wi
 /bin/rmdir $MP/System/Installation 2>/dev/null && say "removed System/Installation"
 [ -e $MP/var/db/.AppleSetupDone ] && /bin/rm -f $MP/var/db/.AppleSetupDone && say "removed .AppleSetupDone"
 
-say "== fix65: WindowServer QuartzCore switches (software render path without the ROI pass)"
+# without it the software renderer crashes in prepare_layers_roi; the other switches only forced full redraws (#314)
+say "== fix65: WindowServer QuartzCore switch"
 P=$LD/com.apple.WindowServer.plist
 /usr/libexec/PlistBuddy -c "Delete :EnvironmentVariables" $P 2>/dev/null
 /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables dict" $P
-for v in CA_DISABLE_DIRTY_REGIONS CA_DISABLE_BACKDROP_CACHE CA_DISABLE_WINDOW_FLATTENING CA_DISABLE_OCCLUSION_CULLING CA_ALWAYS_RENDER; do
-	/usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:$v string 1" $P
-done
+/usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:CA_DISABLE_OCCLUSION_CULLING string 1" $P
 
 say "== fix67: Installer Progress off"
 off $LD/com.apple.InstallerProgress.plist
@@ -359,6 +358,17 @@ say "== CMFSyncAgent off: Control Center waits for it"
 # Not ospredictiond or dasd: with dasd running, axassetsd restarts five speech plugins every 7 minutes, for good (they
 # die without a container), at about 120 CPU seconds a round.
 off $LA/com.apple.cmfsyncagent.plist
+
+say "== fix273du: no 'disk not readable' alert"
+# A PC's Linux or Windows disks make DiskArbitrationAgent post "The disk you attached was not readable by this
+# computer" at every login (the stick turns the agent off for uid 501, installs turn it back on). Its Initialize...
+# button opens Disk Utility on that disk, and the alert takes SkyLight's secure cursor assertion (fix273cs).
+# DADisableUnreadableNotification turns off only this alert: eject and repair notices stay.
+DA=$MP/Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist
+/bin/mkdir -p "$(/usr/bin/dirname "$DA")"
+/usr/bin/defaults write "${DA%.plist}" DADisableUnreadableNotification -bool true
+/usr/sbin/chown 0:0 "$DA"; /bin/chmod 644 "$DA"
+say "diskarbitrationd: $(/usr/bin/plutil -p "$DA" | /usr/bin/tr -d '\n')"
 
 say "== checks"
 for f in sbin/launchd usr/lib/dyld System/Library/dyld/dyld_shared_cache_x86_64 \

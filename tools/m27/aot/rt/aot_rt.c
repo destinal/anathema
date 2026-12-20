@@ -65,8 +65,12 @@ static void aot_free_cpu(void *p) {
         free(c->sjtab->r);
         free(c->sjtab);
     }
-    if (c->stack_lo)
-        munmap((void *)c->stack_lo, c->stack_hi - c->stack_lo);
+    /* The main thread can end while the program goes on: dispatch_main does that. Its frames stay readable then, as
+     * libpthread frees only what is below the stack pointer, and programs rely on it: a block keeps a pointer to the
+     * options in main's frame (`log stream` crashed in it at the first line). */
+    u64 end = pthread_main_np() ? c->sp & ~4095ull : c->stack_hi;
+    if (c->stack_lo && end > c->stack_lo && end <= c->stack_hi)
+        munmap((void *)c->stack_lo, end - c->stack_lo);
     free((u8 *)c - CPU_PRE);
 }
 
@@ -1050,9 +1054,17 @@ void aot_chkstk(cpu_t *c) {
 static const aot_fent *aot_lookup(u64 off);
 static void xcall_words(cpu_t *c, u64 target, u64 *st, u64 n);
 
-/* Native x86_64 callees get the 16 words they always did; another translated image gets the window. */
+_Static_assert(offsetof(cpu_t, xwords) == 816 && offsetof(cpu_t, nzcv) == 848, "the OFF_ constants of clif.rs");
+
+/* Native x86_64 callees get XSTACK_MIN words, or as many as the call site was seen to store (callsites.rs, wide_calls:
+ * DateComponents.init takes 22); another translated image gets the window. */
 static u64 xstack_words(cpu_t *c, u64 target) {
-    return target && aot_is_entry(target) ? readable_words(c->sp, c->stack_lo, c->stack_hi) : XSTACK_MIN;
+    u64 w = c->xwords;
+    if (__builtin_expect(w != 0, 0)) c->xwords = 0;
+    if (target && aot_is_entry(target)) return readable_words(c->sp, c->stack_lo, c->stack_hi);
+    if (__builtin_expect(w <= XSTACK_MIN, 1)) return XSTACK_MIN;
+    u64 n = readable_words(c->sp, c->stack_lo, c->stack_hi);
+    return w < n ? w : n;
 }
 
 /* aot_call_generic with the call trace on: the same call, logged before and after (kept out of the normal path) */
