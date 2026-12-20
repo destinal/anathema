@@ -19,7 +19,7 @@ pub struct Env<'a> {
 }
 
 fn system_dest(d: &Disk) -> Box<dyn Dest> {
-    Box::new(Device { path: PathBuf::from(&d.path), label: d.display_name() })
+    Box::new(Device { disk: d.clone() })
 }
 
 impl Env<'static> {
@@ -54,22 +54,78 @@ fn fake_env(path: PathBuf) -> Env<'static> {
             size: 16_000_000_000,
             bus: "usb".into(),
             removable: true,
+            serial: "TEST-FILE".into(),
+            attachment: "1".into(),
             ..Default::default()
         }])
     }
-    fn dest(_: &Disk) -> Box<dyn Dest> {
-        Box::new(write::FileDest { path: fake_path().expect("checked by list") })
+    fn dest(d: &Disk) -> Box<dyn Dest> {
+        Box::new(fake::Stick { path: fake_path().expect("checked by list"), identity: d.identity() })
     }
     let _ = path;
     Env { list: &list, release: &|_| Ok(()), dest: &dest }
 }
 
+/// The file of `ANATHEMA_FLASH_FAKE_DISK` with the identity of a drive.
+#[cfg(debug_assertions)]
+mod fake {
+    use crate::identity::Identity;
+    use crate::write::{Dest, FileDest, Target};
+    use std::io::{self, Read, Write};
+
+    pub struct Stick {
+        pub path: std::path::PathBuf,
+        pub identity: Identity,
+    }
+
+    impl Dest for Stick {
+        fn is_device(&self) -> bool {
+            false
+        }
+        fn name(&self) -> String {
+            self.path.display().to_string()
+        }
+        fn open(&self, len: u64) -> io::Result<Box<dyn Target>> {
+            Ok(Box::new(Open(FileDest { path: self.path.clone() }.open(len)?, self.identity.clone())))
+        }
+    }
+
+    struct Open(Box<dyn Target>, Identity);
+
+    impl Read for Open {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            self.0.read(b)
+        }
+    }
+    impl Write for Open {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.write(b)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    impl Target for Open {
+        fn identity(&self) -> Result<Identity, String> {
+            Ok(self.1.clone())
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            self.0.sync()
+        }
+        fn to_start(&mut self) -> io::Result<()> {
+            self.0.to_start()
+        }
+    }
+}
+
 /// Emits one `disk` event per drive with `ok` (may be written) and, when not, `reason` (a refusal code) and `why`.
+/// `confirm` is what the person has to type to agree to the erase.
 pub fn list_disks(env: &Env, policy: &Policy, out: &mut dyn Sink) -> Result<(), Failure> {
     let all = (env.list)().map_err(|e| Failure::new("disks", format!("Could not list the drives: {e}"), "Run it again, or as administrator."))?;
     for d in &all {
         let mut v = d.json();
-        match safety::check(d, policy) {
+        v["confirm"] = safety::confirm_text(&all, d).into();
+        match safety::check_among(&all, d, policy) {
             Ok(()) => v["ok"] = true.into(),
             Err(r) => {
                 v["ok"] = false.into();
@@ -83,7 +139,7 @@ pub fn list_disks(env: &Env, policy: &Policy, out: &mut dyn Sink) -> Result<(), 
 }
 
 pub fn refuse(r: Refusal) -> Failure {
-    Failure::new(r.code(), r.text(), "Nothing was written.")
+    Failure::new(r.code(), r.text(), r.hint())
 }
 
 /// Signed sums, then the image. `version` None asks GitHub for the newest installer release; `base` is a folder or URL
@@ -111,20 +167,35 @@ pub struct WriteRequest<'a> {
     pub policy: Policy,
 }
 
-/// The gate, then unmount, write, read back. The drive is looked up again right here: nothing the front end said
-/// earlier is trusted.
+/// Check the image, then the gate, unmount, open, write, read back. Checking the image takes minutes, in which drives
+/// come and go, so it is over before the drive is looked up. Nothing the front end said earlier is trusted, and neither
+/// is the name after the gate: what was opened is compared with what was picked before anything on it is changed.
 pub fn write_disk(env: &Env, req: &WriteRequest, out: &mut dyn Sink) -> Result<(), Failure> {
+    let image = write::check_image(req.image, req.sha256, out)?;
     out.emit(Event::Step { id: "disks", title: "Checking the drive".into() });
     let fresh = (env.list)().map_err(|e| Failure::new("disks", format!("Could not list the drives: {e}"), "Run it again as administrator."))?;
-    let d = safety::gate(&fresh, &req.picked, req.confirm, &req.policy).map_err(refuse)?;
+    // now the length of what goes on the drive is known, not only that of the file
+    let policy = Policy { image_len: req.policy.image_len.max(image.raw_len), ..req.policy };
+    let d = safety::gate(&fresh, &req.picked, req.confirm, &policy).map_err(refuse)?;
     // a second look at the one drive chosen: a system disk is never written, whatever `gate` was told
     if d.system {
         return Err(refuse(Refusal::System));
     }
     out.emit(Event::Step { id: "unmount", title: "Freeing the drive".into() });
-    (env.release)(d).map_err(|e| Failure::new("unmount", format!("Could not free the drive: {e}"), "Close any window showing it, then try again."))?;
+    let busy = |e: String| Failure::new("unmount", format!("Could not free the drive: {e}"), "Close any window showing it, then try again.");
+    (env.release)(d).map_err(busy)?;
     let dest = (env.dest)(d);
-    write::write_verified(req.image, req.sha256, dest.as_ref(), out)?;
+    let mut open = write::open(&image, dest.as_ref())?;
+    match open.identity() {
+        Ok(is) if is == d.identity() => {}
+        Ok(_) => return Err(refuse(Refusal::Changed)),
+        Err(e) => {
+            out.emit(Event::Log(format!("which drive was opened could not be read: {e}")));
+            return Err(refuse(Refusal::Unidentified));
+        }
+    }
+    open.clear().map_err(|e| busy(e.to_string()))?;
+    write::write_open(req.image, &image, dest.as_ref(), open, out)?;
     out.emit(Event::Next(NEXT_STEPS.iter().map(|s| s.to_string()).collect()));
     out.emit(Event::Done);
     Ok(())
