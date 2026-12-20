@@ -3868,6 +3868,11 @@ pub fn bridges(
                 let h = b.k32(how as i64);
                 b.call("aot_ssl_cipher", &[I64, I64, I32], None, &[b.c, t, h]);
             }),
+            Kind::GssOid(args) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                let a = b.k32(args as i64);
+                b.call("aot_gss_oid", &[I64, I64, I32], None, &[b.c, t, a]);
+            }),
             Kind::RegArg(r) => {
                 g.valist.push((i, format!("_{}", r.func)));
                 let f = gl::valist_fn(i);

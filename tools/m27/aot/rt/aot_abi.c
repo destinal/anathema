@@ -1529,6 +1529,29 @@ void aot_ssl_cipher(cpu_t *c, u64 target, u32 how) {
     }
 }
 
+/* gss_OID_desc is {u32 length; void *elements} under #pragma pack(2) on x86_64 only (gssapi.h): elements at offset 4
+ * there, at 8 on arm64. `args` has a bit for each argument that points at one. An arm64 one is replaced by a packed
+ * copy; GSS copies what it keeps, so the copy need not outlive the call.
+ * An OID the x86 library handed out or exports (GSS_C_NT_*) is packed already and comes through here too. The 8 bytes
+ * at offset 4 tell them apart: a pointer if packed; on arm64 the padding and the low half of the pointer, which is no
+ * user address above __PAGEZERO (4 GB) unless that half is below 0x8000, in the first pages of a 4 GB block. */
+void aot_gss_oid(cpu_t *c, u64 target, u32 args) {
+    u8 packed[8][12];
+    for (int i = 0; i < 8 && !aot_is_entry(target); i++) {
+        const u8 *oid = (const u8 *)c->x[i];
+        u64 at4;
+        if (!(args >> i & 1) || !oid)
+            continue;
+        memcpy(&at4, oid + 4, 8);
+        if (at4 >= 1ull << 32 && at4 < 1ull << 47)
+            continue;
+        memcpy(packed[i], oid, 4);
+        memcpy(packed[i] + 4, oid + 8, 8);
+        c->x[i] = (u64)packed[i];
+    }
+    aot_call_generic(c, target);
+}
+
 /* ---- CoreMIDI packet lists ----
  * MIDIPacket ({u64 timeStamp; u16 length; u8 data[]}, pack(4): 10 bytes before the data) is the same on both, but in a
  * MIDIPacketList the next packet starts right after the data on x86_64 and at the next 4-byte boundary on arm64
