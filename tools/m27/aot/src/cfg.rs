@@ -2,7 +2,7 @@
 //! branch into each other's middles into lifting units, and resolve statically known
 //! indirect branches (jump tables, calls through GOT slots).
 
-use crate::decode::{decode, Addr, Insn, Mode, SP, ZR};
+use crate::decode::{decode, Addr, ExcKind, Insn, Mode, SP, ZR};
 use crate::macho::{Fixup, Macho};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -1084,8 +1084,8 @@ impl Program {
     /// tail call to an import that is not async, and nothing reached marks it async.
     ///
     /// x86 code enters lifted functions through aot_enter, which has to return the way the caller expects. A
-    /// swifttailcc (async) callee on x86_64 pops 8 bytes and its caller re-reserves them with `sub rsp, 8` right after
-    /// the call, so aot_enter answers a call followed by those bytes with `ret 8`. An ordinary call can be followed
+    /// swifttailcc (async) callee on x86_64 pops its stack argument area, 8 bytes at least, and its caller re-reserves
+    /// 8 with `sub rsp, 8` right after the call, so aot_enter pops after a call followed by those bytes (aot_pop.h). An ordinary call can be followed
     /// by the same bytes (padding for the next call's stack arguments): SwiftUI's confirmationDialog(..., message:)
     /// calls its message closure that way, the `ret 8` shifted its stack by a word, and it faulted in
     /// swift_getGenericMetadata. Async functions never `ret` (they end by jumping to a continuation, an async callee
@@ -1096,7 +1096,7 @@ impl Program {
     /// it. An async function can also end in a tail call to a function that does not return (swift_unexpectedError
     /// after a failed `try!`), which is why the last one matters.
     pub fn returns_plainly(&self, imports: &[crate::macho::Import], entry: u64) -> bool {
-        use crate::decode::{ExcKind, LogOp};
+        use crate::decode::LogOp;
         // (address, x22 written on the way here)
         let mut todo = vec![(entry, false)];
         let mut seen = BTreeSet::new();
@@ -1154,6 +1154,164 @@ impl Program {
             }
         }
         plain
+    }
+}
+
+impl Program {
+    /// How many bytes the x86_64 twin of the async function at `entry` pops when it returns, as far as its code shows:
+    /// a lower bound, 8 at least. An argument nothing reads stays unseen; rt/aot_pop.h finds the exact number at run
+    /// time and uses this one where it has nothing better.
+    ///
+    /// arm64 passes 8 integer words in registers, x86_64 6, so x6 and x7 and every word of the arm stack area are
+    /// on the x86_64 stack, in an area of 16n + 8 bytes (callee-pop, so rsp stays aligned). What counts as
+    /// evidence: x6 or x7 read before anything is written to it, a load from above the stack pointer the function was
+    /// entered with, and a jump out with the stack pointer above that (it popped its own arm area).
+    pub fn async_pop(&self, imports: &[crate::macho::Import], entry: u64) -> u64 {
+        // a place in the code with what is known there: where sp and x29 are relative to the entry's sp, and whether
+        // x6 and x7 still hold what the caller passed
+        type At = (u64, Option<i64>, Option<i64>, bool, bool);
+        let mut todo: Vec<At> = vec![(entry, Some(0), None, true, true)];
+        let mut seen = BTreeSet::new();
+        let (mut x6, mut x7, mut int_slot) = (false, false, false);
+        let mut slots: BTreeSet<i64> = BTreeSet::new();
+        let mut words = 0i64;
+        while let Some(at) = todo.pop() {
+            if seen.len() >= 4096 || !seen.insert(at) {
+                continue;
+            }
+            let (a, sp, fp, in6, in7) = at;
+            let Some((_, ins)) = self.insns.get(&a) else { continue };
+            let mut r = vec![];
+            reads(ins, &mut r);
+            x6 |= in6 && r.contains(&6);
+            x7 |= in7 && r.contains(&7);
+            let mut load = |rn: u8, off: i64, size: i64, int: bool| {
+                let base = match rn {
+                    SP => sp,
+                    29 => fp,
+                    _ => None,
+                };
+                if let Some(o) = base.map(|b| b + off).filter(|o| (0..1024).contains(o)) {
+                    slots.insert(o);
+                    words = words.max((o + size + 7) / 8);
+                    int_slot |= int;
+                }
+            };
+            match *ins {
+                Insn::Ld { size, rn, addr: Addr::Imm { off, mode }, .. } => {
+                    load(rn, if mode == Mode::Post { 0 } else { off }, 1 << size, true)
+                }
+                Insn::VLd { size, rn, addr: Addr::Imm { off, mode }, .. } => {
+                    load(rn, if mode == Mode::Post { 0 } else { off }, 1 << size, false)
+                }
+                Insn::Ldp { sz, rn, off, mode, .. } | Insn::VLdp { sz, rn, off, mode, .. } => {
+                    let (n, o) = (1i64 << sz, if mode == Mode::Post { 0 } else { off });
+                    let int = matches!(ins, Insn::Ldp { .. });
+                    load(rn, o, n, int);
+                    load(rn, o + n, n, int);
+                }
+                _ => {}
+            }
+            let mut w = vec![];
+            writes(ins, &mut w);
+            let call = matches!(ins, Insn::Bl { .. } | Insn::Blr { .. });
+            let (in6, in7) = (in6 && !call && !w.contains(&6), in7 && !call && !w.contains(&7));
+            let moved = |r: u8, old: Option<i64>| match *ins {
+                Insn::AddSubImm { sub, rd, rn, imm, .. } if rd == r => {
+                    let base = match rn {
+                        SP => sp,
+                        29 => fp,
+                        _ => None,
+                    };
+                    base.map(|b| if sub { b - imm as i64 } else { b + imm as i64 })
+                }
+                Insn::Ld { rn, addr: Addr::Imm { off, mode }, .. }
+                | Insn::St { rn, addr: Addr::Imm { off, mode }, .. }
+                | Insn::VLd { rn, addr: Addr::Imm { off, mode }, .. }
+                | Insn::VSt { rn, addr: Addr::Imm { off, mode }, .. }
+                | Insn::Ldp { rn, off, mode, .. }
+                | Insn::Stp { rn, off, mode, .. }
+                | Insn::VLdp { rn, off, mode, .. }
+                | Insn::VStp { rn, off, mode, .. }
+                    if rn == r && mode != Mode::Offset =>
+                {
+                    old.map(|b| b + off)
+                }
+                _ if w.contains(&r) => None,
+                _ => old,
+            };
+            let (sp, fp) = (moved(SP, sp), moved(29, fp));
+            let next = a + 4;
+            let fall = |todo: &mut Vec<At>| {
+                if !self.starts.contains(&next) {
+                    todo.push((next, sp, fp, in6, in7));
+                }
+            };
+            // a jump out of the function: what it popped of its own area, less what it set up for the next one
+            let mut out = || words = words.max(sp.unwrap_or(0) / 8 - 1);
+            match *ins {
+                Insn::B { off } => {
+                    let t = (a as i64 + off) as u64;
+                    match self.stub_import(t) {
+                        Some(i) if async_import(&imports[i].name) => out(),
+                        Some(_) => {}
+                        None => todo.push((t, sp, fp, in6, in7)),
+                    }
+                }
+                Insn::Br { .. } => match self.resolved.get(&a) {
+                    Some(Resolved::Table(ts)) => todo.extend(ts.iter().map(|&t| (t, sp, fp, in6, in7))),
+                    _ => out(),
+                },
+                Insn::Bcond { off, .. } | Insn::Cbz { off, .. } | Insn::Tbz { off, .. } => {
+                    todo.push(((a as i64 + off) as u64, sp, fp, in6, in7));
+                    fall(&mut todo);
+                }
+                Insn::Ret { .. } | Insn::Exc { kind: ExcKind::Brk | ExcKind::Hlt | ExcKind::Udf, .. } | Insn::Eret | Insn::Unsup(_) => {}
+                _ => fall(&mut todo),
+            }
+        }
+        // integer words on the arm stack mean that x6 and x7 are arguments too; doubles spill on their own
+        let regs = if int_slot || x7 { 2 } else { x6 as u64 };
+        let s = regs + words.max(slots.len() as i64) as u64;
+        8 * (s.max(1) | 1)
+    }
+
+    /// The entry word aot_enter gets for the function at `start`, entry `e` of its unit: bit 32 for a function that is
+    /// certainly not async (returns_plainly), else bits 40..47 with the words an async one pops at least (async_pop).
+    pub fn entry_word(&self, imports: &[crate::macho::Import], start: u64, e: usize) -> u64 {
+        if self.returns_plainly(imports, start) {
+            return e as u64 | 1 << 32;
+        }
+        e as u64 | (self.async_pop(imports, start) / 8).min(255) << 40
+    }
+}
+
+/// The registers `ins` reads, for the places an argument can be read from (the rare atomics are left out: a missing one
+/// only makes async_pop's lower bound lower).
+fn reads(ins: &Insn, out: &mut Vec<u8>) {
+    match *ins {
+        Insn::Ld { rn, addr, .. } | Insn::VLd { rn, addr, .. } | Insn::VSt { rn, addr, .. } => {
+            out.push(rn);
+            if let Addr::Reg { rm, .. } = addr {
+                out.push(rm)
+            }
+        }
+        Insn::Ldp { rn, .. } | Insn::VLdp { rn, .. } | Insn::VStp { rn, .. } => out.push(rn),
+        Insn::Adr { .. } | Insn::Adrp { .. } | Insn::MovW { .. } | Insn::Mrs { .. } => {}
+        Insn::Ldex { .. } | Insn::Stex { .. } | Insn::Ldar { .. } | Insn::Atomic { .. } | Insn::Cas { .. } | Insn::Casp { .. } => {}
+        _ => {
+            ins.reg_uses(&mut |r| out.push(r));
+            let mut w = vec![];
+            writes(ins, &mut w);
+            // reg_uses names a destination once as well; a store's base that it also writes back is a read
+            if !matches!(ins, Insn::St { .. } | Insn::Stp { .. }) {
+                for d in w {
+                    if let Some(i) = out.iter().position(|&r| r == d) {
+                        out.remove(i);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1885,6 +2043,38 @@ pub(crate) mod tests {
         assert!(!plain(&[ADRP_X8_GOT, LDR_X8_SLOT, BR_X8], "_$sScTss5NeverORszABRs_rlE5yieldyyYaFZ"));
         // nothing to go by: a jump through a register (a continuation)
         assert!(!plain(&[BR_X0], "_x"));
+    }
+
+    #[test]
+    fn async_functions_pop_their_stack_arguments() {
+        let pop = |code: &[u32]| {
+            let m = image(code);
+            let p = Program::build(&m);
+            assert!(!p.returns_plainly(&m.imports, CODE));
+            p.async_pop(&m.imports, CODE)
+        };
+        const MOV_X0_X7: u32 = 0xaa07_03e0;
+        const MOV_X7_X0: u32 = 0xaa00_03e7;
+        const LDR_X9_SP: u32 = 0xf940_03e9; // ldr x9, [sp]
+        const LDR_X9_SP_28: u32 = 0xf940_17e9; // ldr x9, [sp, #0x28]
+        const LDR_D0_SP_8: u32 = 0xfd40_07e0; // ldr d0, [sp, #8]
+        const SUB_SP_20: u32 = 0xd100_83ff;
+        const ADD_SP_20: u32 = 0x9100_83ff;
+        assert_eq!(pop(&[BR_X0]), 8);
+        // the eighth word is the second one on the x86 stack: two words and the padding
+        assert_eq!(pop(&[MOV_X0_X7, BR_X0]), 24);
+        // x7 written first is no argument
+        assert_eq!(pop(&[MOV_X7_X0, MOV_X0_X7, BR_X0]), 8);
+        // one arm stack word: x6, x7 and it
+        assert_eq!(pop(&[LDR_X9_SP, BR_X0]), 24);
+        // the second arm stack word, from inside a frame: four words and the padding
+        assert_eq!(pop(&[SUB_SP_20, LDR_X9_SP_28, ADD_SP_20, BR_X0]), 40);
+        // a local of the function's own frame is no argument
+        assert_eq!(pop(&[SUB_SP_20, LDR_X9_SP, ADD_SP_20, BR_X0]), 8);
+        // doubles spill without the integer registers being full
+        assert_eq!(pop(&[LDR_D0_SP_8, BR_X0]), 24);
+        // it popped 32 bytes of arm arguments that nothing read: at least three words
+        assert_eq!(pop(&[ADD_SP_20, BR_X0]), 24);
     }
 
     #[test]

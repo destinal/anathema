@@ -234,7 +234,7 @@ typedef struct eframe {
     u64 rbx, r15;    /* 368: the caller's, with r12..r14 above every callee-saved register an unwind out of
                       * lifted code has to give back (aot_eh.c) */
     u64 exc;         /* 384: an exception left the lifted code: aot_enter resumes its unwind */
-    u64 pad2;
+    u64 pop;         /* 392: bytes aot_enter pops after the return address (aot_pop.h); 0: a plain `ret` */
 } eframe;
 
 cpu_t *aot_cpu(void);
