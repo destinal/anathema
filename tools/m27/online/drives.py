@@ -12,6 +12,9 @@
   swap-blank  menu 4: the drive is replaced (hot-unplugged, another one with the same serial plugged in) after the choice and
               before the first write. Refused, and the drive that came in its place is untouched.
   swap-beside the same for menu 8.
+  mbr-size    menu 8 on a GPT drive whose protective entry holds another size and whose sector 0 has boot code: sgdisk really
+              rewrites the size when it makes our partitions. The installer must say it put sector 0 back, and sector 0 must
+              be byte for byte what it was.
 
 A refused drive counts as untouched when a sha256 over everything it holds is the same before and after. The images are
 sparse files, so the hash covers each stretch of data and the position of every hole: a write of zeros into a hole shows too.
@@ -35,7 +38,7 @@ GIB = 1 << 30
 MIB = 1 << 20
 SIZE = 119 * GIB
 SCENARIOS = ("blank", "beside", "random", "raid", "raid-gpt", "short-gpt", "damaged", "finished", "waiting", "swap-blank",
-             "swap-beside")
+             "swap-beside", "mbr-size")
 
 
 def sample_places(size):
@@ -68,6 +71,16 @@ def fingerprint(path):
 
 def make_gpt_with_free_space(path):
     sh("sgdisk", "-n", "1:2048:+100M", "-t", "1:ef00", "-n", "2:0:+5G", "-t", "2:0700", str(path))
+
+
+def odd_sector0(path):
+    """Boot code, and a protective entry that says another size than sgdisk writes. Returns sector 0 as it is now."""
+    with open(path, "r+b") as f:
+        f.write(bytes(range(1, 241)) * 1 + b"BOOTCODE-OF-ANOTHER-SYSTEM".ljust(200, b"."))
+        f.seek(446 + 12)
+        f.write((0x1000).to_bytes(4, "little"))
+        f.seek(0)
+        return f.read(512)
 
 
 def raid_superblock(path):
@@ -123,7 +136,7 @@ def prepare(scenario, path):
     elif scenario == "raid-gpt":
         make_gpt_with_free_space(path)
         raid_superblock(path)
-    elif scenario == "beside":
+    elif scenario in ("beside", "mbr-size"):
         make_gpt_with_free_space(path)
     elif scenario == "short-gpt":
         with path.open("r+b") as f:
@@ -180,7 +193,7 @@ def swap_drive(mon):
     time.sleep(6)
 
 
-def start_install(s, menu, swap=None):
+def start_install(s, menu, swap=None, restored=False):
     """Everything after the drive is chosen, to the point where the download has started."""
     s.expect(rb"\(END\)|Apple|terms|agree|AGREE", 180)
     s.send("q")
@@ -196,6 +209,8 @@ def start_install(s, menu, swap=None):
     if swap:
         swap()
     s.send(m.group(1).decode() + "\r")
+    if restored:
+        s.expect(r"sector 0 was rewritten by the partition tool and has been restored", 120)
     if swap:
         s.expect(r"Drive was removed or replaced", 120)
         s.expect(b"Choose > ", 60)
@@ -203,12 +218,18 @@ def start_install(s, menu, swap=None):
     s.expect(r"downloading macOS", 300)
 
 
+def odd_read(path):
+    with open(path, "rb") as f:
+        return f.read(512)
+
+
 def run_scenario(a, scenario, nvram, log_path):
     target = a.work / f"{scenario}.raw"
     prepare(scenario, target)
     a.target = target
+    sector0_before = odd_sector0(target) if scenario == "mbr-size" else None
     before = fingerprint(target)
-    table_before = partitions(target) if scenario in ("beside", "raid-gpt", "short-gpt", "damaged", "finished", "waiting") else []
+    table_before = partitions(target) if scenario in ("beside", "mbr-size", "raid-gpt", "short-gpt", "damaged", "finished", "waiting") else []
     shutil.copyfile(a.vars, nvram)
     other, other_before, swap = None, None, None
     if scenario.startswith("swap-"):
@@ -239,14 +260,15 @@ def run_scenario(a, scenario, nvram, log_path):
                     s.send("nvme0n1\r")
                     start_install(s, 4)
                     said = "offered, partitions made, download started"
-                elif scenario == "beside":
+                elif scenario in ("beside", "mbr-size"):
                     s.send("8\r")
                     m = s.expect(r"  (\d+)  nvme0n1  .*free space", 60)
                     s.expect(r"Where to install \(number, Enter cancels\) > ", 30)
                     s.send(m.group(1).decode() + "\r")
                     s.expect(r"Kept exactly as they are on nvme0n1:", 30)
-                    start_install(s, 8)
-                    said = "offered, existing partitions kept, ours added, download started"
+                    start_install(s, 8, restored=scenario == "mbr-size")
+                    said = ("offered, existing partitions kept, ours added, download started"
+                            if scenario == "beside" else "sgdisk rewrote sector 0, the installer put it back")
                 elif scenario == "swap-blank":
                     s.send("4\r")
                     s.expect(r"Destination name \(Enter cancels\) > ", 60)
@@ -321,7 +343,9 @@ def run_scenario(a, scenario, nvram, log_path):
     if scenario in ("blank",):
         names = [p.get("name") for p in partitions(target)]
         assert names == ["Anathema EFI", "Anathema macOS", "Anathema build"], f"{scenario}: unexpected table {names}"
-    elif scenario == "beside":
+    elif scenario in ("beside", "mbr-size"):
+        if scenario == "mbr-size":
+            assert odd_read(target) == sector0_before, "mbr-size: sector 0 is not what it was"
         kept = [(p["start"], p["size"]) for p in table_before]
         now = [(p["start"], p["size"]) for p in table_after]
         assert all(k in now for k in kept) and len(now) > len(kept), f"{scenario}: existing partitions changed or none added"
@@ -334,7 +358,7 @@ def run_scenario(a, scenario, nvram, log_path):
         if table_before:
             assert table_after == table_before, f"{scenario}: the partition table was changed"
     target.unlink(missing_ok=True)
-    return f"{scenario}: {said}" + ("" if scenario in ("blank", "beside", "waiting") else ", drive unchanged (sha256 over all of it)")
+    return f"{scenario}: {said}" + ("" if scenario in ("blank", "beside", "mbr-size", "waiting") else ", drive unchanged (sha256 over all of it)")
 
 
 def main():
