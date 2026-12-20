@@ -805,9 +805,14 @@ done:
         u64 slot = (u64)f->rsp;
         f->pop = aot_async_pop(aot_sites, f->rsp[0], M64(slot - 8), slot, (f->entry >> 40 & 0xff) * 8);
         if (__builtin_expect(!f->pop, 0)) {
-            aot_err("m27aot[%s]: async return to 0x%llx: cannot tell how many bytes to pop (frame %llu, at least %llu)\n",
-                    aot_name, (unsigned long long)f->rsp[0], (unsigned long long)(M64(slot - 8) - slot - 8),
-                    (unsigned long long)(f->entry >> 40 & 0xff) * 8);
+            /* on the console as well: launchd jobs have no stderr, and without this line the stop is a bare SIGABRT */
+            char line[320];
+            int n = snprintf(line, sizeof line,
+                             "m27aot[%s]: async return to 0x%llx: cannot tell how many bytes to pop (frame %llu, at least %llu)\n",
+                             aot_name, (unsigned long long)f->rsp[0], (unsigned long long)(M64(slot - 8) - slot - 8),
+                             (unsigned long long)(f->entry >> 40 & 0xff) * 8);
+            aot_err("%s", line);
+            if (getpid() != 1 && !aot_cons_is(2)) aot_cons_write(line, aot_clamp(n, sizeof line - 1)); /* pid 1: aot_err did */
             aot_die();
         }
     }
