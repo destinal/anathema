@@ -9,6 +9,9 @@
                                              it back (`power.py wake`); 3 s was too short on the XPS 8700
     power.py state                           relay on/off and, if the plug measures it, power draw
     power.py power [--watch SECS]            power draw (W), voltage, current, energy
+    power.py watch [--every SECS]            the lab's one sampler (labup.sh runs it): a fresh reading every few
+                                             seconds without end, "plug gone since" / "plug back" once each in
+                                             power.log, and reconnecting by itself. Never switches anything
     power.py commission CODE                 one time: pair the plug (11-digit code or MT:... QR text)
     power.py commission-ble CODE             same, over Bluetooth from this PC (asks for the Wi-Fi it should join)
     power.py nodes                           what the controller knows
@@ -22,6 +25,9 @@
                                              power) still works. Acting past it needs --force and a --reason.
     power.py release                         lift the hold
 
+on/off/cycle/poweroff wait up to 2 minutes for a plug that does not answer and then fail; nothing is sent before the
+plug has answered a fresh read, so a command never runs late. Only one switch command runs at a time.
+
 Runs python-matter-server (Apache-2.0, a host tool) from LAB/matter (venv + run-server.sh); starts it if it is not
 up. LAB defaults to the directory above this script's lab state, see --lab. Nothing here talks to the internet
 except the server's own DCL lookups.
@@ -30,6 +36,7 @@ except the server's own DCL lookups.
 import argparse
 import asyncio
 import datetime
+import fcntl
 import json
 import os
 import socket
@@ -39,6 +46,10 @@ import time
 
 WS_PORT = 5580
 SILENT_LIMIT = 3
+READ_SECS = 5  # one reading; a plug on the network answers in well under a second
+RETRY_SECS = 10  # between attempts while the plug is gone
+SWITCH_WAIT = 120  # how long a switch command waits for a plug that is gone
+SEND_SECS = 8  # the server drops a command the plug has not taken by then, so it cannot arrive later
 
 
 def lab_dir(a):
@@ -234,14 +245,110 @@ def node_of(client, cfg):
     return client.get_node(nid)
 
 
-async def switch(client, cfg, on):
+def only_one(lab, name, what):
+    """Holds LAB/state/NAME.lock until this process ends; exits if another process has it."""
+    os.makedirs(os.path.join(lab, "state"), exist_ok=True)
+    f = open(os.path.join(lab, "state", f"{name}.lock"), "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(f"refused: {what} is running already")
+    return f
+
+
+async def relay_state(client, cfg):
+    """A fresh reading of the relay from the plug itself, not the server's copy."""
+    node = node_of(client, cfg)
+    ep = cfg.get("endpoint") or find_endpoint(node, 6) or 1
+    v = await client.read_attribute(node.node_id, f"{ep}/6/0")
+    if not v or not isinstance(list(v.values())[0], bool):
+        raise RuntimeError("the plug gave no relay state")
+    return list(v.values())[0]
+
+
+async def send_switch(client, cfg, on):
     from chip.clusters import Objects as C
 
     node = node_of(client, cfg)
     ep = cfg.get("endpoint") or find_endpoint(node, 6) or 1
-    await client.send_device_command(node.node_id, ep, C.OnOff.Commands.On() if on else C.OnOff.Commands.Off())
-    v = await client.read_attribute(node.node_id, f"{ep}/6/0")
-    return bool(list(v.values())[0]) if v else None
+    await client.send_device_command(node.node_id, ep, C.OnOff.Commands.On() if on else C.OnOff.Commands.Off(),
+                                     interaction_timeout_ms=SEND_SECS * 1000)
+
+
+async def switch(client, cfg, on, wait=SWITCH_WAIT, read=relay_state, send=send_switch):
+    """Switches the relay and returns its state as read back. A plug that does not answer is waited for, up to
+    `wait` seconds; then this fails. The command goes out only right after a successful fresh read."""
+    end = time.monotonic() + wait
+    err = None
+    while True:
+        try:
+            await asyncio.wait_for(read(client, cfg), READ_SECS)
+            if time.monotonic() > end:
+                break
+            try:
+                await asyncio.wait_for(send(client, cfg, on), SEND_SECS + 2)
+            except Exception as e:  # taken or not? the reading below tells
+                err = e
+            if await asyncio.wait_for(read(client, cfg), READ_SECS) == on:
+                return on
+        except Exception as e:
+            err = e
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        await asyncio.sleep(min(2, left))
+    raise SystemExit(f"NOT switched {'on' if on else 'off'}: no answer from the plug within {wait:g} s "
+                     f"({type(err).__name__}: {str(err)[:100]}). Nothing is pending; read `power.py state` before "
+                     "the next command")
+
+
+def announced(fabric, node_id):
+    """True if the plug announces itself on the network: one mDNS query for its own name, answered by the plug alone.
+    None if that cannot be told."""
+    try:
+        from zeroconf import Zeroconf
+        z = Zeroconf()
+    except (ImportError, OSError):
+        return None
+    try:
+        kind = "_matter._tcp.local."
+        return z.get_service_info(kind, f"{fabric:016X}-{node_id:016X}.{kind}", 3000) is not None
+    finally:
+        z.close()
+
+
+async def watch(client, cfg, every, log, out, read, seen=lambda: None, stop=lambda: False, retry=RETRY_SECS):
+    """The sampler: a fresh reading every `every` seconds. Two failed readings in a row count as "gone"; from then on
+    a new attempt every `retry` seconds, or at once when the plug announces itself again. Each attempt is a request of
+    its own, for which the server looks the plug up again and sets up a new session if the old one is dead."""
+    fails, since, told, was_seen = 0, None, False, None
+    while not stop():
+        t0 = time.monotonic()
+        try:
+            m = await asyncio.wait_for(read(client, cfg), READ_SECS)
+            if told:
+                log(f"plug back after {time.time() - since:.0f} s, switch {m['relay']} (not changed by this script)")
+            fails, since, told = 0, None, False
+            out(f"{now()} {fmt(m)}")
+        except (ConnectionError, SystemExit):
+            raise
+        except Exception as e:
+            if type(e).__name__ in ("ConnectionClosed", "NotConnected", "InvalidState"):
+                raise ConnectionError(f"matter server: {type(e).__name__}") from e
+            fails += 1
+            since = since or time.time()
+            out(f"{now()} read failed: {type(e).__name__}: {str(e)[:120]}")
+            if fails == 2:
+                told, was_seen = True, None
+                log(f"plug gone since {datetime.datetime.fromtimestamp(since).astimezone().isoformat(timespec='seconds')}")
+        gap = retry if told else every
+        while not stop() and time.monotonic() - t0 < gap:
+            if told and was_seen is not True:
+                was, was_seen = was_seen, await asyncio.to_thread(seen)
+                if was_seen and was is False:
+                    log("plug announces itself on the network again, reading it now")
+                    break
+            await asyncio.sleep(min(1, max(0.01, gap - (time.monotonic() - t0))))
 
 
 async def measure(client, cfg):
@@ -381,6 +488,31 @@ def main():
         cfg["node"] = int(a.arg)
         save_config(lab, cfg)
         return
+    if a.cmd == "watch":
+        lock = only_one(lab, "power-watch", "another power.py watch")  # noqa: F841 (held until exit)
+
+        async def go(c):
+            nid = node_of(c, cfg).node_id
+            await watch(c, cfg, a.every, lambda t: (log_line(lab, t), print(f"{now()} {t}", flush=True)),
+                        lambda t: print(t, flush=True), measure,
+                        lambda: announced(c.server_info.compressed_fabric_id, nid))
+        lost = False
+        while True:
+            try:
+                ensure_server(lab)
+                asyncio.run(with_client(lab, go))
+            except KeyboardInterrupt:
+                return
+            except (Exception, SystemExit) as e:  # the server went away or is still starting
+                if not lost:
+                    log_line(lab, f"matter server lost: {type(e).__name__}: {str(e)[:120]}")
+                lost = True
+                print(f"{now()} read failed: matter server: {type(e).__name__}: {str(e)[:120]}", flush=True)
+                time.sleep(5)
+            else:
+                lost = False
+    if a.cmd in ("on", "off", "cycle", "poweroff"):
+        action = only_one(lab, "power-action", "another switch command")  # noqa: F841 (held until exit)
     if a.cmd == "nodes":
         async def go(c):
             for n in c.get_nodes():

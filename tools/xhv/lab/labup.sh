@@ -5,7 +5,7 @@
 #   serlog dell                                 the FTDI cable, by its /dev/serial/by-id path (LAB_SERIAL, a glob);
 #                                               runs without the cable too and opens it when it appears
 #   imagesrv                                     HTTP side of the netboot (LAB_ADDR:8090)
-#   plug sampling                                power.py power --watch, every 3 s, into LAB/logs/plug.log
+#   plug sampling                                power.py watch, every 3 s without end, into LAB/logs/plug.log
 # The netboot's root part (netboot.py serve: dnsmasq proxy DHCP + TFTP and the nft table, through sudo) starts only with
 # `labup.sh serve`, and imagesrv with it, because the nft table is what keeps other machines off its port.
 # Stop serve with SIGINT to the pid in LAB/netboot/serve.pid (its cleanup removes the nft table). Nothing here
@@ -42,7 +42,7 @@ if [ "${1:-}" != status ]; then
 	start "serlog dell" "$LAB/logs/serlog-dell.pid" "$LAB/logs/serlog-dell.out" \
 		python3 "$HERE/serlog.py" --name dell --dev "$SERIAL"
 	start "plug sampling" "$LAB/logs/plug.pid" "$LAB/logs/plug.log" \
-		env XHV_LAB="$LAB" "$HERE/power.py" power --watch 86400 --every 3
+		env XHV_LAB="$LAB" "$HERE/power.py" watch --every 3
 	if [ "${1:-}" = serve ]; then
 		[ -n "$ADDR" ] || { echo "serve: no address on $LAB_IFACE"; exit 1; }
 		if ! alive "$LAB/netboot/serve.pid" && ! pgrep -x dnsmasq >/dev/null; then

@@ -6,6 +6,10 @@
 set -euo pipefail
 D=${MATTER_DIR:?set MATTER_DIR to the lab matter directory}
 mkdir -p "$D/data" "$D/chiptmp" "$D/storage"
+# two servers with one identity block the plug for each other: the lock lives as long as the server does
+exec 9>"$D/server.lock"
+flock -n 9 || { echo "a matter server is running already (lock)"; exit 1; }
+if ss -lnt | grep -q '127.0.0.1:5580 '; then echo "a matter server is running already (port 5580)"; exit 1; fi
 BT=()
 [ -n "${MATTER_BT:-}" ] && BT=(--bluetooth-adapter "$MATTER_BT")
 IF=()
