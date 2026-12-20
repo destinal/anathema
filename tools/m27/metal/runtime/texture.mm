@@ -732,7 +732,7 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 	if (im->plane == 0 && im->fmt->bytes == 4 && w >= 640 && h >= 480 && IOSurfaceGetPixelFormat(im->surface) == 'BGRA' && anaTwinUsable()) {
 		uint32_t state = anaTwinState(sid);
 		std::lock_guard<std::mutex> g(im->surfaceLock);
-		if (im->twinSet && !(state & kTwinSet)) im->twinSet = false; // the driver gave it up: the pages again
+		if (im->twinSet && !(state & kTwinSet)) im->twinSet = false, im->twinLost = true; // the driver gave it up: the pages again
 		if (!im->noTwin && state && (im->twin.buf || vk->alloc(row * h, false, im->twin))) {
 			VkBufferImageCopy t{};
 			t.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -780,6 +780,11 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 		IOSurfaceUnlock(keep->surface, 0, nullptr);
 		uint64_t t3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		keep->lastSeed = IOSurfaceGetSeed(keep->surface); // our own write: no upload next time
+		if (keep->twinLost && base) {
+			if (!keep->twinSet) anaTwinClear(sid);
+			keep->twinLost = false;
+			anaLog("surface %u: the driver gave its twin up, shown from its pages again", sid);
+		}
 		// debug (plist DisplayTrace = 1): each write-back of a display-sized surface, how much of it is not black: a grid
 		// over the frame, and a row through the Dock; to find the frame a flash comes from
 		static const bool trace = [] {
