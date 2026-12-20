@@ -27,6 +27,17 @@ void     anacpiUsesLink(void *handle); // a PCI interrupt link device whose rout
 bool     anacpiCanSleep(void);
 bool     anacpiGPERuns(struct acpi_device_info *info);     // events.cpp: its wake GPE is used while the machine runs too
 
+// trace.cpp: the boot-arg anacpi_trace. With it unset gAnTrace is 0 and nothing else of this is called.
+enum { kAnTraceMethods = 1, kAnTraceConfig = 2 };
+extern uint32_t gAnTrace;
+void     anacpiTraceStart(void);       // before the tables are loaded
+void     anacpiTraceFrom(uint32_t what);
+unsigned anacpiTraceCall(void *device, const char *name, unsigned nargs, const union acpi_object *args);
+void     anacpiTraceDone(unsigned id, uint32_t status, const union acpi_object *result);
+bool     anacpiTraceAccess(char space, bool write, uint64_t address, uint32_t width, uint64_t value);   // before it
+void     anacpiTraceResult(bool shown, char space, bool write, uint64_t address, uint32_t width, uint64_t value);
+void     anacpiTraceRequest(const char *what, IOService *a, IOService *b, const char *unit, uint32_t number);
+
 // sleep_low.cpp: firmware memory the kernel was loaded over, and S3 with it put back
 void     anacpiFindS3Block(void);
 bool     anacpiHasS3Block(void);       // without one there is no sleep

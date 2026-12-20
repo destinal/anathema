@@ -49,10 +49,12 @@ bool AnathemaPlatform::initACPI() {
     anacpiFindS3Block();
     const char *step = "AcpiInitializeSubsystem";
     ACPI_STATUS s = AcpiInitializeSubsystem();
+    if (ACPI_SUCCESS(s)) anacpiTraceStart();        // before ACPICA puts its own handlers in place
     if (ACPI_SUCCESS(s)) { step = "AcpiInitializeTables"; s = AcpiInitializeTables(NULL, 32, FALSE); }
     if (ACPI_SUCCESS(s)) { step = "AcpiLoadTables"; s = AcpiLoadTables(); }
     if (ACPI_SUCCESS(s)) { step = "AcpiEnableSubsystem"; s = AcpiEnableSubsystem(ACPI_FULL_INITIALIZATION); }
     if (ACPI_SUCCESS(s)) {
+        anacpiTraceFrom(kAnTraceMethods);
         // tell the firmware we route interrupts through the I/O APIC, before any _INI or _PRT runs
         ACPI_OBJECT arg = { ACPI_TYPE_INTEGER };
         arg.Integer.Value = 1;
@@ -405,6 +407,14 @@ IOReturn AnathemaPlatform::resolvePCIInterrupt(IOService *provider, UInt32 devic
 }
 
 IOReturn AnathemaPlatform::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) {
+    if (gAnTrace & kAnTraceMethods) {
+        if (name->isEqualTo("ResolvePCIInterrupt"))
+            anacpiTraceRequest("interrupt line", (IOService *)p1, NULL, "device", (UInt32)(uintptr_t)p2);
+        else if (name->isEqualTo("SetDeviceInterrupts"))
+            anacpiTraceRequest("interrupts", (IOService *)p1, NULL, "count", (UInt32)(uintptr_t)p3);
+        else if (name->isEqualTo("GetMessagedInterruptAddress"))
+            anacpiTraceRequest("message interrupt", NULL, NULL, "vector", (UInt32)(uintptr_t)p3);
+    }
     if (name->isEqualTo("ResolvePCIInterrupt"))
         return resolvePCIInterrupt((IOService *)p1, (UInt32)(uintptr_t)p2, (UInt32)(uintptr_t)p3, (UInt32 *)p4);
     if (name->isEqualTo("SetDeviceInterrupts")) {
@@ -494,7 +504,10 @@ IOReturn AnathemaPlatform::evaluateObject(IOACPIPlatformDevice *device, const ch
         if (!fromOS(params[i], &in[i], next, left)) return kIOReturnBadArgument;
     ACPI_OBJECT_LIST args = { nparams, in };
     ACPI_BUFFER out = { ACPI_ALLOCATE_BUFFER, NULL };
+    bool trace = gAnTrace & kAnTraceMethods;
+    unsigned id = trace ? anacpiTraceCall(device->getDeviceHandle(), name, nparams, in) : 0;
     ACPI_STATUS s = AcpiEvaluateObject((ACPI_HANDLE)device->getDeviceHandle(), (char *)name, &args, &out);
+    if (trace) anacpiTraceDone(id, s, ACPI_SUCCESS(s) ? (ACPI_OBJECT *)out.Pointer : NULL);
     if (result) *result = NULL;
     if (ACPI_FAILURE(s)) return s == AE_NOT_FOUND ? kIOReturnNotFound : kIOReturnError;
     if (result && out.Pointer) *result = toOS((ACPI_OBJECT *)out.Pointer);
@@ -587,6 +600,9 @@ IOReturn AnathemaPlatform::writeAddressSpace(UInt64 value, IOACPIAddressSpaceID 
 // The power tree has to follow the device tree. The base class makes every driver a child of the root domain, so a
 // controller never hears from its own ports and stays off (USB found no devices).
 void AnathemaPlatform::PMRegisterDevice(IOService *nub, IOService *device) {
+    if (gAnTrace & kAnTraceMethods) anacpiTraceRequest("power tree", device, nub, NULL, 0);
+    // the first PCI device: all have their addresses, and no driver of one has started
+    if (OSDynamicCast(IOPCIDevice, device)) anacpiTraceFrom(kAnTraceConfig);
     for (IOService *parent = nub; parent; parent = parent->getProvider())
         if (parent != device && parent->inPlane(gIOPowerPlane) && parent->addPowerChild(device) == IOPMNoErr) return;
     super::PMRegisterDevice(nub, device);
@@ -595,7 +611,10 @@ void AnathemaPlatform::PMRegisterDevice(IOService *nub, IOService *device) {
 IOReturn AnathemaPlatform::setDevicePowerState(IOACPIPlatformDevice *device, UInt32 state) {
     static const char *method[] = { "_PS0", "_PS1", "_PS2", "_PS3" };
     if (state > 3) return kIOReturnBadArgument;
-    AcpiEvaluateObject((ACPI_HANDLE)device->getDeviceHandle(), (char *)method[state], NULL, NULL);
+    bool trace = gAnTrace & kAnTraceMethods;
+    unsigned id = trace ? anacpiTraceCall(device->getDeviceHandle(), method[state], 0, NULL) : 0;
+    ACPI_STATUS s = AcpiEvaluateObject((ACPI_HANDLE)device->getDeviceHandle(), (char *)method[state], NULL, NULL);
+    if (trace) anacpiTraceDone(id, s, NULL);
     return kIOReturnSuccess;
 }
 IOReturn AnathemaPlatform::getDevicePowerState(IOACPIPlatformDevice *device, UInt32 *state) {

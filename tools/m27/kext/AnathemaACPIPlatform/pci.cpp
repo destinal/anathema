@@ -375,9 +375,24 @@ IOPCIAddressSpace AnathemaPCIRoot::getBridgeSpace(void) {
 }
 
 #define ADDR(s, off) (s).es.busNum, (s).es.deviceNum, (s).es.functionNum, ((s).es.registerNumExtended << 8 | (off))
-UInt32 AnathemaPCIRoot::configRead32(IOPCIAddressSpace s, UInt8 o) { return anacpiConfigRead(ADDR(s, o & 0xfc), 32); }
-UInt16 AnathemaPCIRoot::configRead16(IOPCIAddressSpace s, UInt8 o) { return anacpiConfigRead(ADDR(s, o & 0xfe), 16); }
-UInt8  AnathemaPCIRoot::configRead8(IOPCIAddressSpace s, UInt8 o)  { return anacpiConfigRead(ADDR(s, o), 8); }
-void AnathemaPCIRoot::configWrite32(IOPCIAddressSpace s, UInt8 o, UInt32 d) { anacpiConfigWrite(ADDR(s, o & 0xfc), d, 32); }
-void AnathemaPCIRoot::configWrite16(IOPCIAddressSpace s, UInt8 o, UInt16 d) { anacpiConfigWrite(ADDR(s, o & 0xfe), d, 16); }
-void AnathemaPCIRoot::configWrite8(IOPCIAddressSpace s, UInt8 o, UInt8 d)   { anacpiConfigWrite(ADDR(s, o), d, 8); }
+static UInt32 configRead(IOPCIAddressSpace s, unsigned o, unsigned width) {
+    if (!(gAnTrace & kAnTraceConfig)) return anacpiConfigRead(ADDR(s, o), width);
+    uint32_t at = s.es.busNum << 24 | s.es.deviceNum << 19 | s.es.functionNum << 16 | s.es.registerNumExtended << 8 | o;
+    bool shown = anacpiTraceAccess('c', false, at, width, 0);
+    UInt32 v = anacpiConfigRead(ADDR(s, o), width);
+    anacpiTraceResult(shown, 'c', false, at, width, v);
+    return v;
+}
+static void configWrite(IOPCIAddressSpace s, unsigned o, UInt32 d, unsigned width) {
+    if (!(gAnTrace & kAnTraceConfig)) return anacpiConfigWrite(ADDR(s, o), d, width);
+    uint32_t at = s.es.busNum << 24 | s.es.deviceNum << 19 | s.es.functionNum << 16 | s.es.registerNumExtended << 8 | o;
+    bool shown = anacpiTraceAccess('c', true, at, width, d);
+    anacpiConfigWrite(ADDR(s, o), d, width);
+    anacpiTraceResult(shown, 'c', true, at, width, d);
+}
+UInt32 AnathemaPCIRoot::configRead32(IOPCIAddressSpace s, UInt8 o) { return configRead(s, o & 0xfc, 32); }
+UInt16 AnathemaPCIRoot::configRead16(IOPCIAddressSpace s, UInt8 o) { return configRead(s, o & 0xfe, 16); }
+UInt8  AnathemaPCIRoot::configRead8(IOPCIAddressSpace s, UInt8 o)  { return configRead(s, o, 8); }
+void AnathemaPCIRoot::configWrite32(IOPCIAddressSpace s, UInt8 o, UInt32 d) { configWrite(s, o & 0xfc, d, 32); }
+void AnathemaPCIRoot::configWrite16(IOPCIAddressSpace s, UInt8 o, UInt16 d) { configWrite(s, o & 0xfe, d, 16); }
+void AnathemaPCIRoot::configWrite8(IOPCIAddressSpace s, UInt8 o, UInt8 d)   { configWrite(s, o, d, 8); }
