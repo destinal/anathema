@@ -266,7 +266,9 @@ say "installed ${NP#$MP/}"
 say "== networking: network services for new Ethernet ports"
 # a NIC that shows up after the first boot (a USB Ethernet dongle) gets an interface but no network
 # service, so configd leaves it down. networksetup -detectnewhardware adds the service and DHCP follows.
-# it does nothing when every port already has one, so run it at boot and every 30 s for hot plugs.
+# it does nothing when every port already has one, so run it at boot and when configd names an interface it has not seen
+# before (a dongle, Wi-Fi that comes up late): it then writes NetworkInterfaces.plist. A cable needs nothing, its port
+# has a service already.
 # measured: QEMU usb-net (CDC-ECM) came up as en1 with no service, this fixed it (DHCP, ping, HTTPS).
 DP=$MP/Library/LaunchDaemons/com.anathema.netdetect.plist
 /bin/cat > "$DP" <<'EOF'
@@ -283,8 +285,10 @@ DP=$MP/Library/LaunchDaemons/com.anathema.netdetect.plist
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
-	<key>StartInterval</key>
-	<integer>30</integer>
+	<key>WatchPaths</key>
+	<array>
+		<string>/Library/Preferences/SystemConfiguration/NetworkInterfaces.plist</string>
+	</array>
 </dict>
 </plist>
 EOF
