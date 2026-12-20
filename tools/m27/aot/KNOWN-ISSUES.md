@@ -102,3 +102,4 @@ more than another entry.
 | register-argument entry points of libobjc and libswiftCore | `main` | `regarg_test.m`, `regarg_swift_test.swift` |
 | comm page reads, `mach_vm_map`'s packed arguments, lazy loading, saturating shifts | `main` | `commpage_test.c`, `mach_vm_map_test.c`, `lazy_load_test.c`, `satshift_test.c` |
 | crash reports could crash themselves | #82, #119 | |
+| a signal handler of translated code overwrote x0-x18, the flags and v0-v31 of the code it interrupted (sshd-session: 25 of 400 logins failed) | `main` | `signal_regs_test.c` |
