@@ -20,7 +20,21 @@ pub fn part_name(disk: &str, n: u32) -> String {
 }
 
 fn serial_of(name: &str) -> String {
-    let base = format!("/sys/block/{name}");
+    serial_in(&format!("/sys/block/{name}"))
+}
+
+/// The serial number of the drive behind a device number, if that is still the drive with this `generation`.
+pub fn serial_of_device(major: u32, minor: u32, generation: &str) -> Result<String, String> {
+    let base = format!("/sys/dev/block/{major}:{minor}");
+    let now = rd(format!("{base}/diskseq"));
+    if now.is_empty() || now != generation {
+        return Err("the drive is no longer there".into());
+    }
+    Ok(serial_in(&base))
+}
+
+/// `base`: the drive's folder in sysfs.
+fn serial_in(base: &str) -> String {
     for f in ["device/serial", "serial"] {
         let s = rd(format!("{base}/{f}"));
         if !s.is_empty() {

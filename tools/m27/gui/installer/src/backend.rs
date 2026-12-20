@@ -1013,7 +1013,7 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
     build.extend(["--aot-backend".to_string(), tr.backend.clone()]);
     // The volume goes straight onto its partition: no image in the build area (27 GB less of it), no copy
     // afterwards. The core sizes the container from the partition and reads samples back itself.
-    match sh.platform.volume_target(&target) {
+    match sh.platform.volume_target(&target).map_err(|e| fail("build", e, "The drive was removed or replaced during the installation. Connect it again and start over."))? {
         Some(dev) => build.extend(["--target".to_string(), dev.display().to_string()]),
         None => build.extend(["--size".to_string(), target.layout.macos.to_string()]),
     }

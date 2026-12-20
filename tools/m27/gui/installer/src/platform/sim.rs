@@ -451,8 +451,8 @@ impl Platform for Sim {
     fn previous_log(&self) -> Option<String> {
         None
     }
-    fn volume_target(&self, _target: &Target) -> Option<PathBuf> {
-        None
+    fn volume_target(&self, _target: &Target) -> Result<Option<PathBuf>, String> {
+        Ok(None)
     }
     fn versions(&self) -> Versions {
         Versions { release: "beta1".into(), bundle: "v6.3".into(), engine_commit: "8bfd9b3a1c44".into(), engine_contains: "main 8714498c + #342 #347 #341 #355".into(), image_id: "a1b2c3d4e5f60718".into(), ..Versions::of_this_program() }

@@ -82,7 +82,8 @@ pub trait Platform: Send + Sync {
     /// The start-up self-test of the translator: which backends the image's m27aot has, and whether a C
     /// compiler is there. The installer always asks for Cranelift.
     /// Where the core writes the macOS volume itself (`build --target`); None when the installer copies an image.
-    fn volume_target(&self, target: &Target) -> Option<std::path::PathBuf>;
+    /// An error when that partition is not on the chosen drive any more.
+    fn volume_target(&self, target: &Target) -> Result<Option<std::path::PathBuf>, String>;
     /// Temperatures, fans, the processor's clock.
     fn sensors(&self) -> crate::cooling::Sensors;
     /// Lets the processor use at most this share of its speed (percent). False when this PC has no such control.

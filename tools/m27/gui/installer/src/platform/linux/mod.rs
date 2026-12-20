@@ -240,8 +240,8 @@ impl Platform for Linux {
     fn previous_log(&self) -> Option<String> {
         target::previous_log()
     }
-    fn volume_target(&self, target: &Target) -> Option<PathBuf> {
-        Some(target.macos_dev.clone())
+    fn volume_target(&self, target: &Target) -> Result<Option<PathBuf>, String> {
+        target::volume_target(target).map(Some)
     }
     fn versions(&self) -> Versions {
         // written by the image build from the bundle's own metadata and the checkout it was built from

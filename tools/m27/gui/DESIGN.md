@@ -215,6 +215,10 @@ its memory):
   same question. A final table without the waiting folder is never called unfinished: a finished installation with a
   damaged boot partition looks the same, so the screen says that instead and offers no "Start over". (Until 2026-12-19 the loader was copied under its real name before the final table: a cut in those
   seconds left a drive that started the kernel, which then waited for a root device for ever.)
+- **The drive that is open is the one that was chosen.** A name such as `sda` can go to another drive a moment after
+  it was looked at. Before the first write, when the drive is prepared, erased with "Start over" and finished, the
+  kernel is asked about the open drive itself: its `diskseq`, size and serial number (`target.rs`, `open_drive`).
+  Partitions that a tool gets by path are checked directly before the call and kept open during it.
 - **The power button asks.** A press opens the Shut down question; during an installation it needs the same
   two-step patience as Stop. Wake-on-LAN is switched on for every wired card as soon as it is up, so a PC that
   is off, by the installer's doing or its own, can be started again over the network.

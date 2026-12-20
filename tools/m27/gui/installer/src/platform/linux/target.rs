@@ -157,15 +157,13 @@ fn dm(cmd: libc::c_ulong, name: &str, table: Option<(u64, &str, &str)>) -> Resul
     Ok(dev)
 }
 
-/// Opens `part` as an encrypted device with a key that exists nowhere else, and returns the device to use.
-fn crypt_open(part: &Path, key: &[u8]) -> Result<PathBuf, String> {
-    let st = fs::metadata(part).map_err(err("the build partition"))?;
+/// Opens `part` as an encrypted device with a key that exists nowhere else, and returns the device to use. The mapping is
+/// made from the open partition's device number, not from a name that another drive could have by now.
+fn crypt_open(part: &File, key: &[u8]) -> Result<PathBuf, String> {
+    let st = part.metadata().map_err(err("the build partition"))?;
     use std::os::unix::fs::MetadataExt;
     let (major, minor) = (libc::major(st.rdev()), libc::minor(st.rdev()));
-    let sectors = {
-        let f = File::open(part).map_err(err("the build partition"))?;
-        blk_size(&f)? / SECTOR
-    };
+    let sectors = blk_size(part)? / SECTOR;
     let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
     let params = format!("aes-xts-plain64 {hex} 0 {major}:{minor} 0 1 allow_discards");
     let _ = dm(DM_DEV_REMOVE, DM_NAME, None);
@@ -204,6 +202,75 @@ fn zero(dev: &File, off: u64, len: u64) -> Result<(), String> {
         done += n as u64;
     }
     Ok(())
+}
+
+// ---- is it still the drive that was chosen ------------------------------------------------------------------
+
+/// How the steps below reach a drive. A name such as `sda` can belong to another drive a moment after it was looked at,
+/// so what counts is what the kernel says about the drive that is OPEN. A trait, so a test can swap drives in between.
+trait Drives {
+    fn list(&self) -> Vec<Disk>;
+    fn open(&self, path: &Path, how: &OpenOptions) -> std::io::Result<File>;
+    /// The kernel's number for this drive since it was plugged in (`diskseq`); never used twice. For an open partition,
+    /// that of its drive.
+    fn generation(&self, dev: &File) -> Result<String, String>;
+    fn size(&self, dev: &File) -> Result<u64, String>;
+    fn serial(&self, dev: &File, generation: &str) -> Result<String, String>;
+}
+
+struct ThisPc;
+impl Drives for ThisPc {
+    fn list(&self) -> Vec<Disk> {
+        disks::list()
+    }
+    fn open(&self, path: &Path, how: &OpenOptions) -> std::io::Result<File> {
+        how.open(path)
+    }
+    fn generation(&self, dev: &File) -> Result<String, String> {
+        const BLKGETDISKSEQ: libc::c_ulong = 0x8008_1280;
+        let mut n = 0u64;
+        if unsafe { libc::ioctl(dev.as_raw_fd(), BLKGETDISKSEQ as libc::Ioctl, &mut n) } != 0 {
+            return Err(format!("asking which drive this is: {}", std::io::Error::last_os_error()));
+        }
+        Ok(n.to_string())
+    }
+    fn size(&self, dev: &File) -> Result<u64, String> {
+        blk_size(dev)
+    }
+    fn serial(&self, dev: &File, generation: &str) -> Result<String, String> {
+        use std::os::unix::fs::MetadataExt;
+        let n = dev.metadata().map_err(err("the drive"))?.rdev();
+        disks::serial_of_device(libc::major(n), libc::minor(n), generation)
+    }
+}
+
+/// Opens the drive for writing and makes sure that what is open is the drive that was chosen. Nothing may be written
+/// through a handle that did not come from here.
+fn open_drive(drives: &dyn Drives, disk: &Disk, how: &OpenOptions) -> Result<File, String> {
+    let path = format!("/dev/{}", disk.id);
+    let dev = drives.open(Path::new(&path), how).map_err(err(&path))?;
+    let generation = drives.generation(&dev)?;
+    let (size, serial) = (drives.size(&dev)?, drives.serial(&dev, &generation)?);
+    if generation != disk.generation || size != disk.size || serial != disk.serial {
+        return Err(format!("{path} is not the drive that was chosen any more. Nothing was written to it"));
+    }
+    Ok(dev)
+}
+
+/// Opens a partition and makes sure that it is on the chosen drive. For a tool that needs a path: call this directly
+/// before and keep the file open meanwhile, because the kernel does not give an open drive's name to another one.
+fn open_partition(drives: &dyn Drives, path: &Path, disk: &Disk, how: &OpenOptions) -> Result<File, String> {
+    let part = drives.open(path, how).map_err(|e| format!("{}: {e}", path.display()))?;
+    if drives.generation(&part)? != disk.generation {
+        return Err(format!("{} is not on the drive that was chosen any more. Nothing was written to it", path.display()));
+    }
+    Ok(part)
+}
+
+/// Where the core may write the macOS volume.
+pub fn volume_target(target: &Target) -> Result<PathBuf, String> {
+    open_partition(&ThisPc, &target.macos_dev, &target.disk, OpenOptions::new().read(true))?;
+    Ok(target.macos_dev.clone())
 }
 
 // ---- the steps ---------------------------------------------------------------------------------------------
@@ -269,8 +336,12 @@ fn dev_of(disk: &str, n: u32) -> PathBuf {
 /// Checks the drive is still the one that was chosen, lays out the three partitions (wiping the drive, or only adding
 /// them beside what is there) and mounts the encrypted build area.
 pub fn prepare(disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, String> {
+    prepare_on(&ThisPc, disk, layout, place, note)
+}
+
+fn prepare_on(drives: &dyn Drives, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, String> {
     // the last look before the first write
-    let now = disks::list();
+    let now = drives.list();
     let cur = now.iter().find(|d| d.id == disk.id).ok_or("the drive is no longer there")?;
     if !cur.same_as(disk) {
         return Err("the drive is not the one that was chosen (serial, size or model changed)".into());
@@ -282,12 +353,8 @@ pub fn prepare(disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result
     if let Some(r) = refusal {
         return Err(format!("the drive may not be used for this: {r:?}"));
     }
-    let path = format!("/dev/{}", disk.id);
-    let dev = OpenOptions::new().read(true).write(true).custom_flags_excl().open(&path).map_err(err(&path))?;
-    let size = blk_size(&dev)?;
-    if size != disk.size {
-        return Err(format!("the drive's size is {size}, not {}", disk.size));
-    }
+    let dev = open_drive(drives, disk, OpenOptions::new().read(true).write(true).custom_flags_excl())?;
+    let size = disk.size;
     let r = random(64)?;
     let unique: [[u8; 16]; 3] = [r[0..16].try_into().unwrap(), r[16..32].try_into().unwrap(), r[32..48].try_into().unwrap()];
     let numbers = match place {
@@ -355,7 +422,7 @@ pub fn prepare(disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result
     for (n, p) in numbers.iter().zip(&parts) {
         let node = dev_of(&disk.id, *n);
         wait_for(&node)?;
-        let f = File::open(&node).map_err(err("a new partition"))?;
+        let f = open_partition(drives, &node, disk, OpenOptions::new().read(true))?;
         let want = (p.last - p.first + 1) * SECTOR;
         if blk_size(&f)? != want {
             return Err(format!("{} is not the size it was made", node.display()));
@@ -367,7 +434,9 @@ pub fn prepare(disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result
     drop(dev);
     note("opening the encrypted build area");
     let key = random(64)?;
-    let mapped = crypt_open(&dev_of(&disk.id, numbers[2]), &key)?;
+    let build = open_partition(drives, &dev_of(&disk.id, numbers[2]), disk, OpenOptions::new().read(true))?;
+    let mapped = crypt_open(&build, &key)?;
+    drop(build);
     run("mke2fs", &["-q", "-t", "ext4", "-m", "0", "-E", "nodiscard,lazy_itable_init=1,lazy_journal_init=1", "-F", &mapped.display().to_string()])?;
     fs::create_dir_all(WORK).map_err(err(WORK))?;
     // with discard: what the build deletes is given back to the drive (and, in a test VM, to the host)
@@ -380,9 +449,11 @@ pub fn prepare(disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result
     // off without warning leaves the log up to its last seconds.
     note("making the boot partition (the log of this installation is kept on it)");
     let esp = dev_of(&disk.id, numbers[0]).display().to_string();
+    let held = open_partition(drives, Path::new(&esp), disk, OpenOptions::new().read(true))?;
     run("mkfs.vfat", &["-n", "EFI", &esp])?;
     fs::create_dir_all(ESP_MNT).map_err(err(ESP_MNT))?;
     run("mount", &["-t", "vfat", "-o", "nodev,nosuid,noexec,flush", &esp, ESP_MNT])?;
+    drop(held);
     fs::create_dir_all(Path::new(ESP_MNT).join(LOG_DIR)).map_err(err("the log folder"))?;
     Ok(Target { disk: disk.clone(), layout, work: WORK.into(), esp_dev: dev_of(&disk.id, numbers[0]), macos_dev: dev_of(&disk.id, numbers[1]), place: place.clone(), numbers, unique })
 }
@@ -421,10 +492,14 @@ fn slave_is_on(slave: &str, disk: &str) -> bool {
 /// Menu 9 of the text installer: erase a drive that holds nothing but an unfinished installation of ours. It is looked at
 /// again right before anything is written, and anything that is not exactly that is refused.
 pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
+    erase_unfinished_on(&ThisPc, disk, note)
+}
+
+fn erase_unfinished_on(drives: &dyn Drives, disk: &Disk, note: Note) -> Result<(), String> {
     // Looked at first with the build area as it is: only a drive that really is an unfinished installation of ours has
     // it let go of, so a refusal here leaves a failed installation able to retry.
     {
-        let first = disks::list();
+        let first = drives.list();
         let cur = first.iter().find(|d| d.id == disk.id).ok_or("the drive is no longer there")?;
         if !cur.same_as(disk) || !matches!(cur.refusal, None | Some(crate::model::Refusal::InUse)) || !(cur.is_unfinished() || cur.unfinished_parts().is_some()) {
             return Err("the drive no longer holds an unfinished installation. Nothing was changed".into());
@@ -434,7 +509,7 @@ pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
     if build_area_is_on(&disk.id) {
         release_build_area();
     }
-    let now = disks::list();
+    let now = drives.list();
     let cur = now.iter().find(|d| d.id == disk.id).ok_or("the drive is no longer there")?;
     if !cur.same_as(disk) {
         return Err("the drive is not the one that was chosen (serial, size or model changed)".into());
@@ -447,12 +522,8 @@ pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
     if !exact && triple.is_none() {
         return Err("the drive no longer holds an unfinished installation".into());
     }
-    let path = format!("/dev/{}", disk.id);
-    let dev = OpenOptions::new().read(true).write(true).custom_flags_excl().open(&path).map_err(err(&path))?;
-    let size = blk_size(&dev)?;
-    if size != disk.size {
-        return Err(format!("the drive's size is {size}, not {}", disk.size));
-    }
+    let dev = open_drive(drives, disk, OpenOptions::new().read(true).write(true).custom_flags_excl())?;
+    let size = disk.size;
     if !exact {
         // stopped beside other things: only our own three entries go, the rest of the table is written back as it was
         let triple = triple.unwrap();
@@ -640,7 +711,7 @@ pub fn write_system(target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + 
         let used: u64 = fs::read_to_string(out.join("apfs.used")).map_err(err("the volume's size"))?.trim().parse().map_err(err("the volume's size"))?;
         // opened for writing too: each piece is cut out of the image once it is safely on the drive
         let image = OpenOptions::new().read(true).write(true).open(out.join("apfs.img")).map_err(err("the volume"))?;
-        let dst = OpenOptions::new().read(true).write(true).open(&target.macos_dev).map_err(err("the macOS partition"))?;
+        let dst = open_partition(&ThisPc, &target.macos_dev, &target.disk, OpenOptions::new().read(true).write(true))?;
         let room = blk_size(&dst)?;
         if used == 0 || used > room || image.metadata().map(|m| m.len()).unwrap_or(0) < used {
             return Err(format!("the volume ({used} bytes) does not fit its partition ({room} bytes)"));
@@ -677,7 +748,7 @@ pub fn write_system(target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + 
     } else {
         // the core wrote the volume onto the partition itself (build --target) and read samples of it back; here it
         // is only checked that an APFS container really starts there
-        let dst = File::open(&target.macos_dev).map_err(err("the macOS partition"))?;
+        let dst = open_partition(&ThisPc, &target.macos_dev, &target.disk, OpenOptions::new().read(true))?;
         let mut head = [0u8; 4096];
         dst.read_exact_at(&mut head, 0).map_err(err("reading the macOS partition"))?;
         if &head[32..36] != b"NXSB" {
@@ -691,6 +762,7 @@ pub fn write_system(target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + 
     if !esp_mounted() {
         // an installation that is carried on after the installer was started again: the partition is there already
         fs::create_dir_all(ESP_MNT).map_err(err(ESP_MNT))?;
+        let _held = open_partition(&ThisPc, &target.esp_dev, &target.disk, OpenOptions::new().read(true))?;
         run("mount", &["-t", "vfat", "-o", "nodev,nosuid,noexec,flush", &target.esp_dev.display().to_string(), ESP_MNT])?;
     }
     let mnt = ESP_MNT;
@@ -714,10 +786,12 @@ pub fn write_system(target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + 
 /// The last step of an installation: the loader's folder gets the name a firmware looks for. Before this the drive
 /// starts nothing; after it everything it needs is there. A rename on FAT adds the new name before it takes the old
 /// one away, so a cut in the middle leaves the loader under its old name, or under both.
-fn name_loader(target: &Target, note: Note) -> Result<(), String> {
+fn name_loader(drives: &dyn Drives, target: &Target, note: Note) -> Result<(), String> {
     wait_for(&target.esp_dev)?;
     fs::create_dir_all(ESP_MNT).map_err(err(ESP_MNT))?;
+    let held = open_partition(drives, &target.esp_dev, &target.disk, OpenOptions::new().read(true))?;
     run("mount", &["-t", "vfat", "-o", "nodev,nosuid,noexec,flush", &target.esp_dev.display().to_string(), ESP_MNT])?;
+    drop(held);
     let r = (|| {
         let (pending, efi) = (Path::new(ESP_MNT).join("anathema").join(LOADER_PENDING), Path::new(ESP_MNT).join("EFI"));
         if pending.exists() {
@@ -762,13 +836,24 @@ pub fn finish(target: &Target, ok: bool, note: Note) -> Result<(), String> {
     }
     // with the mapping gone its key is gone: what the build left behind cannot be read by anyone
     let _ = dm(DM_DEV_REMOVE, DM_NAME, None);
-    let path = format!("/dev/{}", target.disk.id);
-    let dev = OpenOptions::new().read(true).write(true).open(&path).map_err(err(&path))?;
-    let size = blk_size(&dev)?;
-    if size != target.disk.size || disks::list().iter().find(|d| d.id == target.disk.id).is_none_or(|d| d.serial != target.disk.serial) {
-        return Err("the drive changed while it was being installed to".into());
+    let finished = finish_on(&ThisPc, target, ok, note);
+    match first_error {
+        Some(e) => Err(e),
+        None => finished,
     }
-    let sectors = size / SECTOR;
+}
+
+/// The part of `finish` that writes to the drive. Since `prepare` the drive was let go of and hours have passed: it is
+/// opened by name once more, so it is made sure once more that this is the same one.
+fn finish_on(drives: &dyn Drives, target: &Target, ok: bool, note: Note) -> Result<(), String> {
+    let mut first_error = None;
+    let mut keep = |r: Result<(), String>| {
+        if let Err(e) = r {
+            first_error.get_or_insert(e);
+        }
+    };
+    let dev = open_drive(drives, &target.disk, OpenOptions::new().read(true).write(true)).map_err(|e| format!("the drive changed while it was being installed to: {e}"))?;
+    let sectors = target.disk.size / SECTOR;
     let mut table = read_table_repairing(&dev, sectors)?;
     let ours = |t: &Table, i: usize| t.used().into_iter().find(|e| e.unique == target.unique[i]);
     let Some(build) = ours(&table, 2) else {
@@ -807,7 +892,7 @@ pub fn finish(target: &Target, ok: bool, note: Note) -> Result<(), String> {
         let _ = dev.sync_all();
         unsafe { libc::sync() };
         // only a drive whose final table is written and flushed gets a loader a firmware can find
-        let named = if written.is_ok() { name_loader(target, note) } else { Ok(()) };
+        let named = if written.is_ok() { name_loader(drives, target, note) } else { Ok(()) };
         let loader_in_place = written.is_ok() && named.is_ok();
         keep(written);
         keep(named);
@@ -941,5 +1026,156 @@ mod tests {
         // the primary and the backup point at each other
         assert_eq!(u64::from_le_bytes(front[512 + 32..512 + 40].try_into().unwrap()), sectors - 1);
         assert_eq!(u64::from_le_bytes(back[32 * 512 + 32..32 * 512 + 40].try_into().unwrap()), 1);
+    }
+
+    // ---- another drive gets the name at the worst moment. Image files stand in for the drives
+
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+
+    const SIZE: u64 = 200 * GIB;
+
+    struct Bench {
+        dir: PathBuf,
+        /// what the kernel says about the drive that is open: by the image, not by its name
+        who: RefCell<HashMap<u64, (String, u64, String)>>,
+        listed: Vec<Disk>,
+        /// the other drive takes the name between the look at the list and the opening
+        swap_at_open: bool,
+    }
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            for f in ["sdx", "other", "gone"] {
+                let _ = fs::remove_file(self.dir.join(f));
+            }
+            let _ = fs::remove_dir(&self.dir);
+        }
+    }
+    impl Bench {
+        /// `sdx` is the chosen drive, `other` the one that differs from it as given.
+        fn new(name: &str, disk: &Disk, other: (&str, u64, &str)) -> Bench {
+            let dir = std::env::temp_dir().join(format!("anathema-swap-{name}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let b = Bench { dir, who: RefCell::default(), listed: vec![disk.clone()], swap_at_open: false };
+            b.image("sdx", (&disk.generation, disk.size, &disk.serial));
+            b.image("other", other);
+            b
+        }
+        fn image(&self, name: &str, (generation, size, serial): (&str, u64, &str)) {
+            let f = File::create(self.dir.join(name)).unwrap();
+            f.set_len(size).unwrap();
+            let l = small();
+            let sectors = size / SECTOR;
+            let (front, back) = gpt(sectors, [9; 16], &layout_parts(sectors, &l, UNIQUE, false));
+            f.write_all_at(&front, 0).unwrap();
+            f.write_all_at(&back, (sectors - 33) * SECTOR).unwrap();
+            f.write_all_at(b"somebody's files", 900 * MIB).unwrap();
+            self.who.borrow_mut().insert(f.metadata().unwrap().ino(), (generation.into(), size, serial.into()));
+        }
+        fn swap(&self) {
+            fs::rename(self.dir.join("sdx"), self.dir.join("gone")).unwrap();
+            fs::rename(self.dir.join("other"), self.dir.join("sdx")).unwrap();
+        }
+        /// Everything that was put on the image, and whether anything was added to it.
+        fn state(&self, name: &str) -> (Vec<u8>, Vec<u8>, u64) {
+            let f = File::open(self.dir.join(name)).unwrap();
+            let m = f.metadata().unwrap();
+            let (mut front, mut back) = (vec![0; MIB as usize], vec![0; MIB as usize]);
+            f.read_exact_at(&mut front, 0).unwrap();
+            f.read_exact_at(&mut back, m.len() - MIB).unwrap();
+            (front, back, m.blocks())
+        }
+    }
+    impl Drives for Bench {
+        fn list(&self) -> Vec<Disk> {
+            self.listed.clone()
+        }
+        fn open(&self, path: &Path, how: &OpenOptions) -> std::io::Result<File> {
+            assert_eq!(path, Path::new("/dev/sdx"));
+            if self.swap_at_open {
+                self.swap();
+            }
+            how.open(self.dir.join("sdx"))
+        }
+        fn generation(&self, dev: &File) -> Result<String, String> {
+            Ok(self.who.borrow()[&dev.metadata().unwrap().ino()].0.clone())
+        }
+        fn size(&self, dev: &File) -> Result<u64, String> {
+            Ok(self.who.borrow()[&dev.metadata().unwrap().ino()].1)
+        }
+        fn serial(&self, dev: &File, _generation: &str) -> Result<String, String> {
+            Ok(self.who.borrow()[&dev.metadata().unwrap().ino()].2.clone())
+        }
+    }
+
+    const UNIQUE: [[u8; 16]; 3] = [[1; 16], [2; 16], [3; 16]];
+    fn small() -> Layout {
+        Layout { esp: 200 * MIB, macos: 400 * MIB, scratch: 0 }
+    }
+    fn chosen() -> Disk {
+        Disk { id: "sdx".into(), model: "T".into(), serial: "S1".into(), size: SIZE, bus: Bus::Sata, rotational: false, table: "GPT".into(), parts: vec![], systems: vec![], refusal: None, generation: "5".into(), loader: false, unrecognised: false }
+    }
+    /// The same drive plugged in again, one that only has the same serial number, and one that only has another size.
+    const OTHERS: [(&str, (&str, u64, &str)); 3] = [("again", ("6", SIZE, "S1")), ("serial", ("5", SIZE, "S2")), ("size", ("5", SIZE + GIB, "S1"))];
+
+    #[test]
+    fn a_drive_swapped_between_the_check_and_the_opening_is_not_written_to() {
+        for (name, other) in OTHERS {
+            let disk = chosen();
+            let mut b = Bench::new(&format!("open-{name}"), &disk, other);
+            b.swap_at_open = true;
+            let (mine, theirs) = (b.state("sdx"), b.state("other"));
+            let e = prepare_on(&b, &disk, small(), &Place::Whole, &|_| {}).err().expect(name);
+            assert!(e.contains("not the drive that was chosen"), "{name}: {e}");
+            assert!(b.state("gone") == mine && b.state("sdx") == theirs, "{name}: something was written");
+        }
+    }
+
+    #[test]
+    fn start_over_does_not_write_to_a_drive_that_took_the_name() {
+        for (name, other) in OTHERS {
+            let part = |number: u32, name: &str, kind: &str| Part { number, start: number as u64 * GIB, size: GIB, kind: kind.into(), name: name.into(), fs: String::new(), label: String::new(), reserved: false, blank: false, pending: false };
+            let mut disk = chosen();
+            disk.parts = vec![part(1, NAME_ESP, "Linux filesystem"), part(2, NAME_MACOS, "Linux filesystem"), part(3, NAME_BUILD, "Encrypted Linux")];
+            assert!(disk.is_unfinished());
+            let mut b = Bench::new(&format!("over-{name}"), &disk, other);
+            b.swap_at_open = true;
+            let (mine, theirs) = (b.state("sdx"), b.state("other"));
+            let e = erase_unfinished_on(&b, &disk, &|_| {}).expect_err(name);
+            assert!(e.contains("not the drive that was chosen"), "{name}: {e}");
+            assert!(b.state("gone") == mine && b.state("sdx") == theirs, "{name}: something was written");
+        }
+    }
+
+    #[test]
+    fn a_drive_swapped_between_building_and_finishing_is_not_written_to() {
+        // the other drive has a table with the same ids, as a copy of the drive would: only the kernel's answer differs
+        let target = |disk: &Disk| Target { disk: disk.clone(), layout: small(), work: "/nonexistent".into(), esp_dev: "/nonexistent/1".into(), macos_dev: "/nonexistent/2".into(), place: Place::Whole, numbers: [1, 2, 3], unique: UNIQUE };
+        for (name, other) in OTHERS {
+            for ok in [true, false] {
+                let disk = chosen();
+                let b = Bench::new(&format!("finish-{name}-{ok}"), &disk, other);
+                let (mine, theirs) = (b.state("sdx"), b.state("other"));
+                b.swap();
+                let e = finish_on(&b, &target(&disk), ok, &|_| {}).expect_err(name);
+                assert!(e.contains("the drive changed while it was being installed to"), "{name}: {e}");
+                assert!(b.state("gone") == mine && b.state("sdx") == theirs, "{name}: something was written");
+            }
+        }
+        // and the drive that stayed is accepted
+        let disk = chosen();
+        let b = Bench::new("finish-same", &disk, ("6", SIZE, "S1"));
+        assert_eq!(finish_on(&b, &target(&disk), false, &|_| {}), Ok(()));
+    }
+
+    #[test]
+    fn a_partition_of_another_drive_is_not_handed_to_a_tool() {
+        let disk = chosen();
+        let b = Bench::new("part", &disk, ("6", SIZE, "S1"));
+        let read = || { let mut o = OpenOptions::new(); o.read(true); o };
+        assert!(open_partition(&b, Path::new("/dev/sdx"), &disk, &read()).is_ok());
+        b.swap();
+        assert!(open_partition(&b, Path::new("/dev/sdx"), &disk, &read()).is_err());
     }
 }
