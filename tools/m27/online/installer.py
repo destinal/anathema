@@ -265,10 +265,43 @@ def disks():
     return json.loads(output("lsblk", "--bytes", "--json", "--output", fields))["blockdevices"]
 
 
+UNKNOWN_DATA = "contains data we don't recognise, may be encrypted"
+
+
+def way_out(usb):
+    """For someone who knows that nothing on the refused drive is needed, as after clearing its partitions."""
+    wipe = "overwrite the whole drive with zeros on another system"
+    if not usb:
+        wipe = "use the graphical installer, which can erase an internal drive with data after asking you, or " + wipe
+    return f"If nothing on it is needed any more, {wipe}. Everything on it is then lost for good."
+
+
+def sample_places(size):
+    """Where a drive is looked at to tell whether it is empty: its first and last MiB and 16 places between, as in the
+    graphical installer."""
+    return [0, size - MIB] + [size // 17 * n // MIB * MIB for n in range(1, 17)]
+
+
+def reads_empty(path):
+    """Zeros at every sampled place. A whole-drive VeraCrypt or plain dm-crypt volume, or a drive whose start was damaged,
+    has no signature but is full of data. A drive that cannot be read is not called empty."""
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, 2)
+            for at in sample_places(size) if size >= 4 * MIB else [0]:
+                f.seek(at)
+                if f.read(MIB) != bytes(MIB):
+                    return False
+    except OSError:
+        return False
+    return True
+
+
 def blank(d):
     path = "/dev/" + d["name"]
     require(not output("wipefs", "--no-act", "--noheadings", "--output", "TYPE", path),
             "Disk signatures present")
+    require(reads_empty(path), f"{d['name']} {UNKNOWN_DATA}. Nothing was changed")
     require(not any((Path("/sys/class/block") / d["name"] / "holders").iterdir()), "Disk busy")
     return path
 
@@ -283,16 +316,26 @@ def confirm_drive(d, seq):
 
 def select_disk(usb=False):
     live = live_disk() if usb else None
-    candidates = [d for d in disks() if eligible(d, usb, live)]
-    for d in candidates:
+    candidates = []
+    for d in disks():
+        if not eligible(d, usb, live):
+            continue
+        # taken before the drive is looked at: one that comes in its place later, also while the list is on the screen,
+        # has another one
+        seq = generation(d)
+        if reads_empty("/dev/" + d["name"]):
+            candidates.append((d, seq))
+        else:
+            print(f"  {d['name']}   {d['model']}   {d['size'] // GIB} GiB   Not offered: {UNKNOWN_DATA}.\n    {way_out(usb)}")
+    for d, _seq in candidates:
         print(f"  {d['name']}   {d['model']}   {d['size'] // GIB} GiB   serial ending {d['serial'][-6:]}")
     need = f"of at least {gib_up(MIN_DISK)} GiB with 512-byte sectors"
     require(candidates, f"No empty USB drive {need}, other than the installer." if usb
             else f"No empty, non-removable SATA/NVMe drive {need}.")
     choice = input("Destination name (Enter cancels) > ").strip()
-    matches = [d for d in candidates if d["name"] == choice]
+    matches = [(d, seq) for d, seq in candidates if d["name"] == choice]
     require(len(matches) == 1, "No destination selected")
-    blank(matches[0])
+    blank(matches[0][0])
     return matches[0]
 
 
@@ -595,15 +638,14 @@ def beside_candidates(disk_list, live=None, blank_check=None):
 
 
 def partition_is_blank(d, num):
-    """No signature, not in use, and its first MiB reads as zeros."""
+    """No signature, not in use, and it reads as empty: an encrypted volume has no signature either."""
     dev = partition("/dev/" + d["name"], num)
     name = Path(dev).name
     if output("wipefs", "--no-act", "--noheadings", "--output", "TYPE", dev):
         return False
     if (Path("/sys/class/block") / name / "holders").exists() and any((Path("/sys/class/block") / name / "holders").iterdir()):
         return False
-    with open(dev, "rb") as f:
-        return not any(f.read(MIB))
+    return reads_empty(dev)
 
 
 def kept_listing(d, t, region):
@@ -759,12 +801,11 @@ def install(usb=False, tail=False, beside=False):
     region = None
     if tail:
         disk, target = tail_target()
+        seq = generation(disk)
     elif beside:
         disk, seq, region = select_beside()
     else:
-        disk = select_disk(usb)
-    if not beside:
-        seq = generation(disk)
+        disk, seq = select_disk(usb)
     processor_gate(disk["name"])
     print("This experimental system relaxes macOS security checks. Use a disposable PC.")
     if beside:
@@ -992,6 +1033,16 @@ def unfinished_candidates(disk_list, live=None, table=None, signatures=None, loa
     return found
 
 
+def clear_sample_places(path):
+    """The drive that was just erased reads as empty from now on. Only its tables and signatures are gone, and what is left
+    of the build area would look like someone's data to menus 4 and 6."""
+    with open(path, "r+b", buffering=0) as f:
+        for at in sample_places(f.seek(0, 2)):
+            f.seek(at)
+            require(f.write(bytes(MIB)) == MIB, "Short write")
+        os.fsync(f.fileno())
+
+
 def release_build_area():
     """An install that was killed can leave the build area mounted and its encrypted mapping open."""
     if WORK.is_mount():
@@ -1027,6 +1078,8 @@ def erase_unfinished():
     confirm_drive(disk, seq)
     run("sgdisk", "--zap-all", path)
     run("wipefs", "--all", "--quiet", path)
+    confirm_drive(disk, seq)
+    clear_sample_places(path)
     run("udevadm", "settle")
     run("sync")
     note(f"erased the unfinished install on {disk['name']}. The drive is blank again: use menu 4 or 6.")

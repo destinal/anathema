@@ -171,6 +171,77 @@ SYSFS = {("sdb1", "partition"): 1, ("sdb1", "start"): 2048, ("sdb1", "size"): 32
          ("sdb3", "partition"): 3, ("sdb3", "start"): 3180544, ("sdb3", "size"): 2000 * 1024 * 1024 * 2}
 
 
+class EmptyDriveTests(unittest.TestCase):
+    """Image files in the place of drives: what counts as empty, and what is only not recognised."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.size = i.MIN_DISK
+        self.img = str(Path(tmp.name) / "disk.img")
+        with open(self.img, "wb") as f:
+            f.truncate(self.size)
+        self.disk = dict(EMPTY, name=i.os.path.relpath(self.img, "/dev"), model="Test SSD")
+        self.seqs = iter("56789")  # another drive under the same name every time it is asked
+
+    def put(self, at, data):
+        with open(self.img, "r+b") as f:
+            f.seek(at)
+            f.write(data)
+
+    def blank(self):
+        with patch.object(i.Path, "iterdir", lambda self: iter(())):
+            return i.blank(self.disk)
+
+    def choose(self):
+        said = io.StringIO()
+        try:
+            with patch.object(i, "disks", return_value=[self.disk]), patch.object(i, "eligible", return_value=True), \
+                 patch.object(i, "generation", side_effect=lambda d: next(self.seqs)), \
+                 patch.object(i, "live_disk", return_value="sdz"), patch.object(i.Path, "iterdir", lambda self: iter(())), \
+                 patch("builtins.input", return_value=self.disk["name"]), contextlib.redirect_stdout(said):
+                return i.select_disk(), i.select_disk(usb=True), said.getvalue()
+        except RuntimeError as err:
+            return None, str(err), said.getvalue()
+
+    def test_an_empty_drive_is_offered(self):
+        self.assertEqual(self.blank(), "/dev/" + self.disk["name"])
+        internal, usb, said = self.choose()
+        self.assertEqual((internal, usb), ((self.disk, "5"), (self.disk, "6")))  # the one from the list
+        self.assertIn("serial ending", said)
+        self.assertNotIn("Not offered", said)
+
+    def test_data_without_a_signature_is_never_called_empty(self):
+        for at in (0, self.size - 4096, self.size // 17 * 5):  # from the start, only at the end, only in the middle
+            with self.subTest(at=at):
+                self.put(at, i.os.urandom(4096))
+                with self.assertRaisesRegex(RuntimeError, "may be encrypted"):
+                    self.blank()
+                found, err, said = self.choose()
+                self.assertIsNone(found)
+                self.assertIn("Not offered: contains data we don't recognise, may be encrypted", said)
+                self.assertIn("use the graphical installer", said)
+                self.assertIn("lost for good", said)
+                self.put(at, bytes(4096))
+        self.blank()
+        # the graphical installer takes no USB drive with data either
+        self.assertNotIn("graphical", i.way_out(usb=True))
+        self.assertIn("overwrite the whole drive", i.way_out(usb=True))
+
+    def test_the_same_goes_for_the_empty_partition_of_menu_8(self):
+        with patch.object(i, "partition", return_value=self.img):
+            self.assertTrue(i.partition_is_blank(self.disk, 2))
+            for at in (0, self.size // 17 * 9, self.size - 4096):
+                self.put(at, i.os.urandom(4096))
+                self.assertFalse(i.partition_is_blank(self.disk, 2), at)
+                self.put(at, bytes(4096))
+            with patch.object(i, "output", return_value="linux_raid_member\n"):
+                self.assertFalse(i.partition_is_blank(self.disk, 2))
+
+    def test_a_drive_that_cannot_be_read_is_not_empty(self):
+        self.assertFalse(i.reads_empty(self.img + ".gone"))
+
+
 class TailTests(unittest.TestCase):
     def target(self, disk=STICK, sysfs=SYSFS, holders=()):
         with patch.object(i, "output", return_value="/dev/sdb2"), \
@@ -650,7 +721,7 @@ class UnfinishedTests(unittest.TestCase):
         with patch.object(i, "disks", return_value=[GPT_DISK]), patch.object(i, "live_disk_or_none", return_value=None), \
              patch.object(i, "generation", return_value="5"), patch.object(i, "gpt", return_value=table), \
              patch.object(i, "partition_signatures", return_value=set()), patch.object(i, "release_build_area"), \
-             patch.object(i, "loader_state", return_value="finished"), \
+             patch.object(i, "clear_sample_places"), patch.object(i, "loader_state", return_value="finished"), \
              patch.object(i, "note"), patch.object(i, "run", side_effect=lambda *a, **k: calls.append(list(a))), \
              patch.object(i.sp, "run", side_effect=lambda a, **k: calls.append(list(a))), \
              patch("builtins.input", side_effect=answers):
@@ -682,7 +753,7 @@ class UnfinishedTests(unittest.TestCase):
         with patch.object(i, "disks", return_value=[GPT_DISK]), patch.object(i, "live_disk_or_none", return_value=None), \
              patch.object(i, "generation", return_value="5"), patch.object(i, "gpt", side_effect=lambda p: next(seen)), \
              patch.object(i, "partition_signatures", return_value=set()), patch.object(i, "release_build_area"), \
-             patch.object(i, "loader_state", return_value="finished"), \
+             patch.object(i, "clear_sample_places"), patch.object(i, "loader_state", return_value="finished"), \
              patch.object(i, "note"), patch.object(i, "run", side_effect=lambda *a, **k: calls.append(a)), \
              patch.object(i.sp, "run", side_effect=lambda a, **k: calls.append(a)), \
              patch("builtins.input", side_effect=["nvme0n1", "ERASE UNFINISHED nvme0n1 123456"]):
@@ -690,10 +761,22 @@ class UnfinishedTests(unittest.TestCase):
                 i.erase_unfinished()
         self.assertEqual(calls, [])
 
+    def test_the_erased_drive_is_empty_for_menus_4_and_6(self):
+        with tempfile.NamedTemporaryFile() as f:
+            f.truncate(i.MIN_DISK)
+            for at in i.sample_places(i.MIN_DISK):
+                f.seek(at)
+                f.write(b"left of the build area")
+            f.flush()
+            self.assertFalse(i.reads_empty(f.name))
+            i.clear_sample_places(f.name)
+            self.assertTrue(i.reads_empty(f.name))
+
     def test_a_drive_swapped_at_any_moment_is_not_written_to(self):
         # swapped while the list is on the screen, while the phrase is typed, while the build area is let go of, and
-        # while the partitions are wiped: whatever is under that name then is someone else's
-        for when, written in (("choice", []), ("phrase", []), ("release", []), ("wipefs", ["wipefs"] * 3)):
+        # while the partitions or the table are wiped: whatever is under that name then is someone else's
+        for when, written in (("choice", []), ("phrase", []), ("release", []), ("wipefs", ["wipefs"] * 3),
+                              ("sgdisk", ["wipefs"] * 3 + ["sgdisk", "wipefs"])):
             now, calls = ["5"], []
 
             def swap(moment, result=None):
@@ -705,7 +788,8 @@ class UnfinishedTests(unittest.TestCase):
                  patch.object(i, "live_disk_or_none", return_value=None), patch.object(i, "generation", lambda d: now[0]), \
                  patch.object(i, "gpt", return_value=HALFWAY), patch.object(i, "partition_signatures", return_value=set()), \
                  patch.object(i, "release_build_area", lambda: swap("release")), patch.object(i, "note"), \
-                 patch.object(i, "run", side_effect=lambda *a, **k: calls.append(a[0])), \
+                 patch.object(i, "run", side_effect=lambda *a, **k: calls.append(swap(a[0], a[0]))), \
+                 patch.object(i, "clear_sample_places", lambda p: calls.append("zeros")), \
                  patch.object(i.sp, "run", side_effect=lambda a, **k: calls.append(swap(a[0], a[0]))), \
                  patch("builtins.input", side_effect=lambda prompt: swap(*next(answers))), \
                  contextlib.redirect_stdout(io.StringIO()):
@@ -1042,7 +1126,7 @@ class ProcessorTests(unittest.TestCase):
     def test_install_runs_the_gate_right_after_the_drive_is_picked(self):
         src = (Path(__file__).parent / "installer.py").read_text()
         body = src[src.index("def install("):src.index("def dev_mode")]
-        self.assertLess(body.index("seq = generation(disk)"), body.index("processor_gate(disk[\"name\"])"))
+        self.assertLess(body.index("disk, seq = select_disk(usb)"), body.index("processor_gate(disk[\"name\"])"))
         self.assertLess(body.index("processor_gate(disk[\"name\"])"), body.index("wait_online()"))
         self.assertLess(body.index("processor_gate(disk[\"name\"])"), body.index("Type {phrase} to begin"))
 
