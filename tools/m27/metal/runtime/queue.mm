@@ -520,6 +520,32 @@ destinationBytesPerImage:(NSUInteger)bpi
 
 // ---- command buffer --------------------------------------------------------------------------------------
 
+// debug (plist FrameTimes = 1): where the time of the process's command buffers goes, every 5 s: the GPU's own timestamps at
+// the first command, before and after the IOSurface write-back, and the processor's times around them
+struct FrameTimes {
+	static constexpr uint32_t kSlots = 64;
+	VkQueryPool pool = VK_NULL_HANDLE;
+	std::atomic<uint32_t> next{0};
+	std::mutex m;
+	double since = 0, enc = 0, queued = 0, span = 0, draw = 0, back = 0, cpu = 0, drawMax = 0;
+	uint32_t n = 0, surf = 0, timed = 0;
+};
+static FrameTimes *frameTimes(AnaVk *vk)
+{
+	static FrameTimes *ft = [&]() -> FrameTimes * {
+		NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
+		if (![pl[@"FrameTimes"] isKindOfClass:[NSNumber class]] || ![pl[@"FrameTimes"] boolValue]) return nullptr;
+		FrameTimes *f = new FrameTimes;
+		VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+		qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+		qi.queryCount = 3 * FrameTimes::kSlots;
+		if (vk->vkCreateQueryPool(vk->dev, &qi, nullptr, &f->pool) != VK_SUCCESS) return nullptr;
+		anaLog("frame times: on");
+		return f;
+	}();
+	return ft;
+}
+
 @implementation AnaCommandBuffer {
 	NSMutableDictionary *_userDictionary;
 	AnaCommandQueue *_queue;
@@ -542,6 +568,7 @@ destinationBytesPerImage:(NSUInteger)bpi
 	BOOL _encoderOpen, _enqueued, _slotHeld;
 	std::vector<std::pair<AnaFence *, uint64_t>> _fenceWaits;
 	double _kStart, _kEnd, _gStart, _gEnd;
+	int _ftSlot; // FrameTimes: 1 + its slot, 0: none
 	VkCommandBuffer _prologue; // IOSurface uploads, before the first segment (R4.11.3)
 	NSMutableArray<dispatch_block_t> *_onComplete;
 	NSMutableSet *_writtenSurfaces;
@@ -625,6 +652,12 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		} else
 			_segs.push_back(s);
 		_needSegment = NO;
+		if (FrameTimes *ft = _ftSlot ? nullptr : frameTimes(_vk)) {
+			uint32_t at = ft->next++ % FrameTimes::kSlots;
+			_ftSlot = 1 + (int)at;
+			_vk->vkResetQueryPool(_vk->dev, ft->pool, 3 * at, 3);
+			_vk->vkCmdWriteTimestamp(s.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ft->pool, 3 * at);
+		}
 	}
 	return _segs.back().cb;
 }
@@ -938,9 +971,14 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	if (_writtenSurfaces.count) {
 		VkCommandBuffer cb = [self vkcb];
 		fullBarrier(_vk, cb);
+		if (_ftSlot) _vk->vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, frameTimes(_vk)->pool, 3 * (_ftSlot - 1) + 1);
 		for (AnaTexture *t in _writtenSurfaces) {
 			dispatch_block_t back = [t readbackSurfaceIn:cb];
 			if (back) [self onComplete:back];
+		}
+		if (_ftSlot) {
+			fullBarrier(_vk, cb);
+			_vk->vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, frameTimes(_vk)->pool, 3 * (_ftSlot - 1) + 2);
 		}
 	}
 	if (_prologue) {
@@ -1039,6 +1077,38 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		dispatch_sync(_queue.schedQ, run);
 }
 
+- (void)frameTimesDone
+{
+	FrameTimes *ft = frameTimes(_vk);
+	const double now = hostTime(), tick = _vk->props.limits.timestampPeriod * 1e-9;
+	uint64_t ts[3] = {};
+	bool timed = _writtenSurfaces.count && _vk->vkGetQueryPoolResults(_vk->dev, ft->pool, 3 * (uint32_t)(_ftSlot - 1), 3, sizeof ts, ts, 8,
+	                                                                 VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[0] <= ts[1] && ts[1] <= ts[2];
+	std::lock_guard<std::mutex> g(ft->m);
+	if (!ft->since) ft->since = now;
+	ft->n++;
+	ft->enc += _kEnd - _kStart;
+	ft->queued += _gStart - _kEnd;
+	ft->span += _gEnd - _gStart;
+	ft->cpu += now - _gEnd;
+	ft->surf += _writtenSurfaces.count != 0;
+	if (timed) {
+		ft->timed++;
+		ft->draw += (ts[1] - ts[0]) * tick;
+		ft->back += (ts[2] - ts[1]) * tick;
+		ft->drawMax = std::max(ft->drawMax, (ts[1] - ts[0]) * tick);
+	}
+	if (now - ft->since < 5) return;
+	const double a = 1000.0 / ft->n, b = 1000.0 / std::max(1u, ft->timed);
+	anaLog("frame times: %u command buffers (%u write a surface) in %.0f ms; each: encoded in %.2f ms, queued %.2f, submitted to done %.2f, "
+	       "after that on the processor %.2f; on the GPU, with a surface (%u): drawing %.2f (worst %.1f), surface copied out %.2f",
+	       ft->n, ft->surf, (now - ft->since) * 1000, ft->enc * a, ft->queued * a, ft->span * a, ft->cpu * a, ft->timed, ft->draw * b,
+	       ft->drawMax * 1000, ft->back * b);
+	ft->since = now;
+	ft->enc = ft->queued = ft->span = ft->draw = ft->back = ft->cpu = ft->drawMax = 0;
+	ft->n = ft->surf = ft->timed = 0;
+}
+
 // on the queue's completion queue, in commit order
 - (void)complete:(bool)failed
 {
@@ -1086,6 +1156,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	if (!failed)
 		for (dispatch_block_t blk in _onComplete) // IOSurface write-back before anyone is told (R4.11.3)
 			blk();
+	if (_ftSlot && !failed) [self frameTimesDone];
 	if (_deferScheduled) { // now the surfaces hold the frame: scheduled (see _deferScheduled)
 		{
 			std::lock_guard<std::mutex> g(_hlock);
