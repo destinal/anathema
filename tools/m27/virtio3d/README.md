@@ -2,15 +2,22 @@
 
 A macOS 27 guest on QEMU's `virtio-vga-gl` / `virtio-gpu-gl-pci` with `venus=on` can use the host's GPU: AnathemaFB's
 virtio-gpu backend speaks the device's 3D commands and offers them to user space through the `AnathemaVirtGPU` user
-client, which gives a guest driver what Linux's virtgpu DRM interface gives Mesa. This folder has the tests for that
-user client. Nothing here changes std VGA, Intel or any machine without a virtio-gpu device, and the 3D side is off
-unless the boot-arg `anvgpu3d=1` turns it on.
+client, which gives a guest driver what Linux's virtgpu DRM interface gives Mesa. Mesa's Venus driver, with a backend for
+that user client, gives macOS programs Vulkan on the host's GPU (and lavapipe, Mesa's CPU driver, gives every machine
+Vulkan on the processor). This folder has the Mesa patches, the build and the tests. Nothing here changes std VGA,
+Intel or any machine without a virtio-gpu device, and the 3D side is off unless the boot-arg `anvgpu3d=1` turns it on.
 
 | Part | Where | Licence |
 |---|---|---|
 | Kernel: virtio-gpu 2D (several outputs, blob scanouts, a change-only refresh, the cursor plane) and 3D (VIRGL, CONTEXT_INIT, blobs, the host-visible region, fences) and the user client | `tools/m27/kext/AnathemaFB/hw_virtio.cpp`, `virtgpu3d.cpp`, `virtio_gpu.h` | MIT |
 | The user client's interface (selectors, structures, inline wrappers) | `tools/m27/kext/AnathemaFB/AnathemaVirtGPU.h` | MIT |
-| Tests | `anvgpu-test.c` (the user client), `anvgpu-remap-test.c`, `anvgpu-ring-test.c`, `anvgpu-stat.c` | MIT |
+| Venus backend for that user client | `mesa/vn_renderer_anathema.c` | MIT (follows Mesa's `vn_renderer_virtgpu.c`) |
+| Patch to Mesa 26.3.1 (59 lines) | `mesa/0001-venus-anathema-backend-for-macos.patch` | MIT |
+| Patch: window surfaces without Metal (Mesa's Metal WSI presents through IOSurfaces; Venus WSI on macOS) | `mesa/0002-wsi-metal-surface-without-metal.patch` | MIT |
+| Build of Mesa (Venus and lavapipe), LLVM for lavapipe, the Khronos loader and vulkaninfo on Linux | `build-vulkan.sh` | MIT (fetches Mesa: MIT; LLVM: Apache-2.0 WITH LLVM-exception; loader, tools, headers: Apache-2.0) |
+| Patch: zero-copy present (the swapchain's host-visible buffer is the IOSurface WindowServer composites; `MESA_WSI_METAL_ZERO_COPY=0` for the copy) and direct scanout of a full-screen window (`MESA_WSI_METAL_SCANOUT=1`, off by default) | `mesa/0005-*` | MIT |
+| Patches: ICD exports on darwin (from the Metal layer's lavapipe build), device-select layer without libdrm | `mesa/0003-*`, `mesa/0004-*` | MIT |
+| Tests | `anvgpu-test.c` (the user client), `anvgpu-remap-test.c`, `anvgpu-ring-test.c`, `anvgpu-stat.c`; Vulkan: `vktest/` (compute, offscreen render with a checksum, transfers), `vktri/` (a spinning triangle or cube in windows: resize, minimize, several windows, MVK) | MIT |
 
 ## Host side
 
@@ -83,6 +90,41 @@ A held-back range belongs to the connection by a connection id that is never reu
 that same connection. Boot-arg `anvgpustrict=1` trusts none of the reference counting: a held-back range is never
 reused until reboot (zero-copy display then runs the region out over time and copies instead).
 
+## Userspace
+
+`build-vulkan.sh` fetches Mesa 26.3.1, LLVM 23.1.5 (for lavapipe), Vulkan-Headers/Loader/Tools 1.4.363 (sha256
+pinned), applies the patches, and
+cross-builds with LLVM (clang, ld64.lld) against the SDK (`SDK=`, default `${WORK:-~/m27}/sdk/MacOSX.sdk`). Output:
+`$OUT/anathema-vulkan-macos-x86_64.tar.gz` (`DRIVERS="venus lavapipe"` by default), unpacked at `/` in the guest:
+
+    /Library/Anathema/Vulkan/lib/{libvulkan_virtio.dylib, libvulkan_lvp.dylib, libVkLayer_MESA_device_select.dylib,
+                                  libvulkan.1.dylib}
+    /Library/Anathema/Vulkan/bin/{vulkaninfo, vktest, vktri, anvgpu-test}
+    /usr/local/share/vulkan/icd.d/anathema_{venus,lvp}_icd.x86_64.json,
+    /usr/local/share/vulkan/implicit_layer.d/VkLayer_MESA_device_select.json (lists a GPU before the CPU),
+    /usr/local/lib/libvulkan{,.1}.dylib (links)
+
+The package is not in any system disk yet: unpack it at `/` as root (`tar -xpf ... -C /`). lavapipe (`docs/gpu-acceleration.md`, stage 3c) needs no virtio-gpu 3D; its JIT maps code
+writable then executable (no `MAP_JIT`): a hardened-runtime app needs `allow-unsigned-executable-memory` on a system
+that enforces it.
+
+The Mesa patch: on Darwin, build `vn_renderer_anathema.c` instead of vtest (which needs Linux sockets), link IOKit,
+leave the weak entrypoints nothing implements unresolved (`-undefined dynamic_lookup`, as Mesa's KosmicKrisp does)
+and dead-strip; `vn_renderer_create` uses the Anathema backend on Apple; VK_EXT_map_memory_placed and
+VK_EXT_physical_device_drm are not offered there. vulkaninfo is built without its Metal surface (AppKit).
+
+**Window surfaces** (patch 0002): `VK_EXT_metal_surface`, `VK_MVK_macos_surface` and `VK_KHR_swapchain`. Venus and
+lavapipe cannot render into a CAMetalLayer's drawables (also where the Metal layer gives the system a Metal device),
+so each frame is blitted on the GPU to a host-visible
+buffer, copied once by the CPU into one of the swapchain's IOSurfaces and set as the layer's contents, which
+WindowServer composites. FIFO is paced by a CVDisplayLink, one present per refresh. Formats: BGRA8 (UNORM, SRGB).
+Venus presents synchronously on macOS (no async present thread). `MESA_WSI_METAL_IOSURFACE_STATS=1` prints the
+time each present spends copying, waiting and committing; `MESA_WSI_METAL_IOSURFACE=0` tries the drawable path instead.
+Measured, `docs/gpu-acceleration.md` stage 3b: 72 fps FIFO on a 75 Hz display, 875 fps IMMEDIATE at 640×480, 285 at
+1920×927.
+
+Not offered yet: external memory and semaphores (dma-buf, sync files), HDR and 10-bit swapchain formats.
+
 ## Tests
 
 Each file's header has its build line (clang against the SDK, `-I../kext/AnathemaFB`).
@@ -91,3 +133,10 @@ Each file's header has its build line (clang against the SDK, `-I../kext/Anathem
     anvgpu-remap-test        a task keeping blob pages after the blob is gone must never see another client's blob
     anvgpu-ring-test [r ms]  a fence on ring r (default 5, no queue behind it) and then one on ring 0, waited for
     anvgpu-stat              the screen flush counters (direct scanouts and copies)
+    vulkaninfo --summary     "Virtio-GPU Venus (<host GPU>)"
+    vktest compute           SAXPY checked on the CPU, FMA throughput
+    vktest render out.ppm    offscreen render: fnv64 196310e4a2128b5c on NVIDIA (same as the host), frame rates
+    vktest xfer              mapped-memory and GPU copy speeds
+    vktri [--windows N] [--resize] [--minimize] [--mvk] [--present fifo|immediate] [--size WxH] [--still] [--cube]
+                             a spinning triangle in windows (run in the user's GUI session:
+                             launchctl asuser 501 sudo -u USER /Library/Anathema/Vulkan/bin/vktri)
