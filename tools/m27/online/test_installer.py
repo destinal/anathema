@@ -219,7 +219,8 @@ class EmptyDriveTests(unittest.TestCase):
                     self.blank()
                 found, err, said = self.choose()
                 self.assertIsNone(found)
-                self.assertIn("Not offered: contains data we don't recognise, may be encrypted", said)
+                self.assertIn("serial ending 123456   Not offered: contains data we don't recognise, may be encrypted", said)
+                self.assertLess(said.index("Check the serial number first"), said.index("overwrite the whole drive"))
                 self.assertIn("use the graphical installer", said)
                 self.assertIn("lost for good", said)
                 self.put(at, bytes(4096))
@@ -227,6 +228,22 @@ class EmptyDriveTests(unittest.TestCase):
         # the graphical installer takes no USB drive with data either
         self.assertNotIn("graphical", i.way_out(usb=True))
         self.assertIn("overwrite the whole drive", i.way_out(usb=True))
+
+    def test_an_empty_partition_table_is_named_as_the_reason(self):
+        gpt = dict(EMPTY, model="Test SSD", pttype="gpt")
+        usb = dict(gpt, name="sdb", tran="usb", rm=True)
+        for disk, is_usb, shown in ((gpt, False, True), (usb, True, True), (dict(gpt, pttype="dos"), False, True),
+                                    (usb, False, False), (gpt, True, False),  # the other menu's drives
+                                    (dict(gpt, children=[{"name": "nvme0n1p1"}]), False, False), (dict(gpt, fstype="ntfs"), False, False),
+                                    (dict(gpt, serial=None), False, False), (dict(gpt, size=i.MIN_DISK - 1), False, False)):
+            said = io.StringIO()
+            with self.subTest(disk=disk, usb=is_usb), patch.object(i, "disks", return_value=[disk]), \
+                 patch.object(i, "live_disk", return_value="sdz"), contextlib.redirect_stdout(said):
+                with self.assertRaisesRegex(RuntimeError, "No empty"):
+                    i.select_disk(is_usb)
+                line = "serial ending 123456   Not offered: still has a partition table"
+                self.assertEqual((line in said.getvalue(), "Check the serial number first" in said.getvalue()), (shown, shown))
+                self.assertEqual("graphical installer" in said.getvalue(), shown and not is_usb)
 
     def test_the_same_goes_for_the_empty_partition_of_menu_8(self):
         with patch.object(i, "partition", return_value=self.img):
@@ -592,7 +609,7 @@ class BesideOnAnImageTests(unittest.TestCase):
     def assert_refused(self, why):
         found, said = self.listed()
         self.assertEqual(found, [])
-        self.assertRegex(said, "Not offered: .*" + why)
+        self.assertRegex(said, "serial ending 123456   Not offered: .*" + why)
         before = self.contents()
         with self.assertRaisesRegex(RuntimeError, "was not touched: .*" + why):
             self.prepare(i.free_regions(i.gpt(self.img))[0])
