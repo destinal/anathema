@@ -616,6 +616,36 @@ def read_sector0(path):
         return f.read(SECTOR)
 
 
+def put_back_sector0(path, seq, sector0):
+    if read_sector0(path) != sector0:
+        # Another drive would differ there too, so this handle is asked as well.
+        with open(path, "r+b", buffering=0) as f:
+            confirm_open(f, seq)
+            f.write(sector0)
+            os.fsync(f.fileno())
+        require(read_sector0(path) == sector0, "Sector 0 changed and could not be restored. Stopping.")
+        note("sector 0 was rewritten by the partition tool and has been restored")
+
+
+def change_table(d, seq, sector0, *changes):
+    """sgdisk on a drive whose sector 0 stays `sector0`, as it was before the install: other systems' boot code, and their
+    protective entry byte for byte, also where sgdisk would write another size. sgdisk rewrites it each time it saves, so
+    every change of a table that is kept goes through here."""
+    path = "/dev/" + d["name"]
+    with held(d, seq):
+        require(read_sector0(path) == sector0, "Something else changed sector 0 of the drive during the install. "
+                "It was left as it is now, and nothing more was changed. Stopping.")
+        try:
+            run("sgdisk", *changes, path)
+        except BaseException as err:  # it may have written before it failed, or before Ctrl-C
+            try:
+                put_back_sector0(path, seq, sector0)
+            except Exception as also:
+                raise RuntimeError(f"{str(err) or type(err).__name__} After that, sector 0 could not be checked or put back: {also}") from err
+            raise
+        put_back_sector0(path, seq, sector0)
+
+
 def table_problem(path):
     """Why the partition table of this drive must not be changed, or None. sgdisk writes the backup copy of the table to
     the very end of the drive. On a RAID member, or any drive whose table ends earlier, something else may live there."""
@@ -699,7 +729,7 @@ def kept_listing(d, t, region):
 
 def prepare_beside(d, seq, region, root):
     """Add our three partitions inside `region`. Existing entries are never rewritten, moved or resized: only
-    an empty partition the user picked is replaced. Returns the device names and the numbers used."""
+    an empty partition the user picked is replaced. Returns the device names, the numbers used and sector 0 as it was."""
     path = "/dev/" + d["name"]
     confirm_drive(d, seq)
     problem = table_problem(path)
@@ -715,22 +745,12 @@ def prepare_beside(d, seq, region, root):
     require(ROOT_MIN <= root <= root_room({"size": region["sectors"] * SECTOR}), "Unexpected macOS size")
     esp, mac, scratch = plan_layout(region, root)
     nums = new_numbers(before, region["partition"])
-    cmd = ["sgdisk"] + (["-d", str(region["partition"])] if region["partition"] else [])
+    changes = ["-d", str(region["partition"])] if region["partition"] else []
     for n, (a, b), name in zip(nums, (esp, mac, scratch), PART_NAMES):
-        cmd += ["-n", f"{n}:{a}:{b}", "-t", f"{n}:8300", "-c", f"{n}:{name}"]
+        changes += ["-n", f"{n}:{a}:{b}", "-t", f"{n}:8300", "-c", f"{n}:{name}"]
     # The table and the empty partition were read since the check above. On a kernel that cannot say which drive is open,
     # this stops here and not with the table already changed.
-    with held(d, seq):
-        run(*cmd, path)
-        if read_sector0(path) != mbr:
-            # sgdisk may rewrite the protective MBR (boot code, sizes). Whatever was there is put back, byte for byte.
-            # Another drive would differ there too, so this handle is asked as well.
-            with open(path, "r+b", buffering=0) as f:
-                confirm_open(f, seq)
-                f.write(mbr)
-                os.fsync(f.fileno())
-            require(read_sector0(path) == mbr, "Sector 0 changed and could not be restored. Stopping.")
-            note("sector 0 was rewritten by the partition tool and has been restored")
+    change_table(d, seq, mbr, *changes)
     run("udevadm", "settle")
     sp.run(["partx", "--add", path], check=False, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
     run("udevadm", "settle")
@@ -742,7 +762,7 @@ def prepare_beside(d, seq, region, root):
     for dev, expected in zip(parts, (ESP, root, None)):
         length = int(output("blockdev", "--getsize64", dev))
         require(length == expected if expected else length >= SCRATCH - 4 * GIB, "Unexpected partition size")
-    return parts, nums
+    return parts, nums, mbr
 
 
 def select_beside():
@@ -884,12 +904,15 @@ def install(usb=False, tail=False, beside=False):
         print(f"Erase {disk['model']} ({disk['size'] // GIB} GiB), including all data. macOS gets {root // GIB} GiB.")
     require(input(f"Type {phrase} to begin > ") == phrase, "Cancelled")
     if beside:
-        (efi, apfs, scratch), nums = prepare_beside(disk, seq, region, root)
+        (efi, apfs, scratch), nums, sector0 = prepare_beside(disk, seq, region, root)
     elif tail:
         (efi, apfs, scratch), nums = prepare_tail(disk, target, seq, root)
     else:
         efi, apfs, scratch = prepare(disk, seq, root, usb)
         nums = (1, 2, 3)
+    if not beside:  # beside other systems it is the one from before the first change
+        with held(disk, seq):
+            sector0 = read_sector0("/dev/" + disk["name"])
     WORK.mkdir(mode=0o700, exist_ok=True)
     with held(disk, seq):
         run("cryptsetup", "open", "--type", "plain", "--cipher", "aes-xts-plain64",
@@ -920,9 +943,9 @@ def install(usb=False, tail=False, beside=False):
     finally:
         run("cryptsetup", "close", "ana-build")
     first, second, last = map(str, nums)
-    with held(disk, seq):
-        run("sgdisk", "-d", last, "-t", second + ":af0a", "-t", first + ":ef00", "/dev/" + disk["name"])
-        run("sync")
+    change_table(disk, seq, sector0, "-d", last, "-t", second + ":af0a", "-t", first + ":ef00")
+    run("udevadm", "settle")
+    run("sync")
     note("partitions finalized")
     install_loader(efi, loader, disk, seq)
     if not (usb or tail):
