@@ -101,4 +101,5 @@ more than another entry.
 | indirect results of C++ functions (x8) | `main` | `cxx_sret_test.cpp` |
 | register-argument entry points of libobjc and libswiftCore | `main` | `regarg_test.m`, `regarg_swift_test.swift` |
 | comm page reads, `mach_vm_map`'s packed arguments, lazy loading, saturating shifts | `main` | `commpage_test.c`, `mach_vm_map_test.c`, `lazy_load_test.c`, `satshift_test.c` |
+| `aot_enter` popped 8 bytes for every async Swift function; on x86_64 the callee pops its whole stack argument area, so with 8 or more argument words the caller went on 16 bytes or more too low (sharingd returned to 0) | `main` | `async_pop.rs`, `cfg.rs` |
 | crash reports could crash themselves | #82, #119 | |
