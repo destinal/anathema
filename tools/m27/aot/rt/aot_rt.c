@@ -65,8 +65,12 @@ static void aot_free_cpu(void *p) {
         free(c->sjtab->r);
         free(c->sjtab);
     }
-    if (c->stack_lo)
-        munmap((void *)c->stack_lo, c->stack_hi - c->stack_lo);
+    /* The main thread can end while the program goes on: dispatch_main does that. Its frames stay readable then, as
+     * libpthread frees only what is below the stack pointer, and programs rely on it: a block keeps a pointer to the
+     * options in main's frame (`log stream` crashed in it at the first line). */
+    u64 end = pthread_main_np() ? c->sp & ~4095ull : c->stack_hi;
+    if (c->stack_lo && end > c->stack_lo && end <= c->stack_hi)
+        munmap((void *)c->stack_lo, end - c->stack_lo);
     free((u8 *)c - CPU_PRE);
 }
 
