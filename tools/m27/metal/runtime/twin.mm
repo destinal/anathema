@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: MIT
+// twin.mm: the calls behind twin.h, on a connection of our own: the driver finds the buffer by its GPU address in the
+// connections of this process, so the Vulkan driver takes no part in it.
+#import "texture.h"
+#include "agpu.h"
+#include "twin.h"
+#include <IOKit/IOKitLib.h>
+
+static io_connect_t twinConn()
+{
+	static io_connect_t conn;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		if (strcmp(getprogname(), "WindowServer")) return;
+		NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
+		if ([pl[@"SurfaceTwins"] isKindOfClass:[NSNumber class]] && ![pl[@"SurfaceTwins"] boolValue]) {
+			anaLog("surface twins: switched off");
+			return;
+		}
+		NSMutableDictionary *m = CFBridgingRelease(IOServiceMatching("IOService"));
+		m[@kIOPropertyMatchKey] = @{@AGPU_SERVICE_PROPERTY : @(AGPU_ABI_MAJOR)};
+		io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, (CFDictionaryRef)CFBridgingRetain(m));
+		io_connect_t c = 0;
+		if (!s) return;
+		kern_return_t kr = IOServiceOpen(s, mach_task_self(), AGPU_CLIENT_TYPE, &c);
+		IOObjectRelease(s);
+		uint64_t in = AGPU_PARAM_ABI_VERSION, v = 0;
+		uint32_t n = 1;
+		if (!kr) kr = IOConnectCallScalarMethod(c, AGPU_GETPARAM, &in, 1, &v, &n);
+		if (kr || (v & 0xffff) < 3) {
+			anaLog("surface twins: not with this driver (0x%x, interface %llu.%llu)", kr, v >> 16, v & 0xffff);
+			if (c) IOServiceClose(c);
+			return;
+		}
+		anaLog("surface twins: the driver takes them");
+		conn = c;
+	});
+	return conn;
+}
+
+static uint32_t call(uint32_t op, uint32_t sid, uint64_t va, uint64_t size, uint32_t pitch)
+{
+	io_connect_t c = twinConn();
+	if (!c) return 0;
+	struct agpu_surface_twin t = {sid, op, va, size, pitch, 0};
+	uint64_t state = 0;
+	uint32_t n = 1;
+	kern_return_t kr = IOConnectCallMethod(c, AGPU_SURFACE_TWIN, nullptr, 0, &t, sizeof t, &state, &n, nullptr, nullptr);
+	static int said;
+	if (kr && said++ < 4) anaLog("surface twins: op %u for surface %u -> 0x%x", op, sid, kr);
+	return kr ? 0 : (uint32_t)state;
+}
+
+bool anaTwinUsable() { return twinConn() != 0; }
+uint32_t anaTwinState(uint32_t sid) { return call(AGPU_TWIN_QUERY, sid, 0, 0, 0); }
+uint32_t anaTwinSet(uint32_t sid, uint64_t va, uint64_t size, uint32_t pitch) { return call(AGPU_TWIN_SET, sid, va, size, pitch); }
+void anaTwinClear(uint32_t sid) { call(AGPU_TWIN_CLEAR, sid, 0, 0, 0); }

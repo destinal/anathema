@@ -24,6 +24,10 @@ struct AnaImage {
 	uint32_t plane = 0, lastSeed = 0;
 	AnaAlloc readback;
 	std::mutex surfaceLock;
+	// the picture's linear copy in video memory, which the display shows instead of the surface's pages (twin.h). While
+	// twinSet the pages are stale. noTwin: somebody else reads the pages
+	AnaAlloc twin;
+	bool twinSet = false, noTwin = false;
 	~AnaImage();
 };
 
