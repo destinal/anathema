@@ -15,6 +15,78 @@ EMPTY = {"name": "nvme0n1", "serial": "test-123456", "type": "disk", "tran": "nv
          "mountpoints": [None], "pttype": None, "fstype": None}
 
 
+def any_drive(d, seq):
+    """In place of held() where a test is not about which drive it is: no test opens a real one."""
+    return contextlib.nullcontext()
+
+
+class Bay:
+    """Drives and their names as the kernel hands them out: another drive gets the name of one that was unplugged only when
+    nobody has that one open any more. At the moment `when`, the chosen drive (number 5) is replaced by another (number 6):
+    a moment is a name, or n for just before the nth command that changes a drive opens it by its name."""
+
+    def __init__(self, when):
+        self.when, self.names, self.holders, self.count, self.calls = when, {"nvme0n1": 5}, 0, 0, []
+
+    def moment(self, name, result=None):
+        if name == self.when:
+            del self.names["nvme0n1"]
+            self.names["nvme1n1" if self.holders else "nvme0n1"] = 6
+        return result
+
+    def number(self, path):
+        name = str(path).removeprefix("/dev/").partition("p")[0]
+        if name not in self.names:
+            raise FileNotFoundError(2, "No such file or directory", str(path))
+        return self.names[name]
+
+    def generation(self, d):
+        return str(self.number(d["name"]))
+
+    @contextlib.contextmanager
+    def open(self, path, mode="r", **kw):
+        if not str(path).startswith("/dev/nvme"):
+            with open(path, mode, **kw) as f:
+                yield f
+            return
+        number = self.number(path)
+        self.holders += 1
+        try:
+            yield type("Drive", (), {"number": number, "write": lambda f, data: self.calls.append(("write", number)),
+                                     "fileno": lambda f: -1})()
+        finally:
+            self.holders -= 1
+
+    def ioctl(self, f, request, number):
+        number[:] = f.number.to_bytes(8, i.sys.byteorder)
+
+    def run(self, *args, **kw):
+        if args[:2] == ("cryptsetup", "close"):
+            self.holders -= 1
+        path = next((a for a in args if str(a).startswith("/dev/nvme")), None)
+        if path is None or args[0] == "partx":  # partx only tells the kernel about partitions
+            return
+        self.count += 1
+        self.moment(self.count)
+        self.calls.append((args[0], self.number(path)))
+        if args[:2] == ("cryptsetup", "open"):
+            self.holders += 1
+
+    def sp_run(self, args, **kw):
+        if args[0] == "mtype":
+            return type("R", (), {"stdout": b"loader"})()
+        with contextlib.suppress(OSError):  # check=False
+            self.run(*args)
+
+    @contextlib.contextmanager
+    def installer(self):
+        with patch.object(i, "open", self.open, create=True), patch.object(i.fcntl, "ioctl", self.ioctl), \
+             patch.object(i, "generation", self.generation), patch.object(i, "run", self.run), \
+             patch.object(i.sp, "run", self.sp_run), patch.object(i.os, "fsync"), patch.object(i, "note"), \
+             patch.object(i, "live_disk_or_none", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+            yield
+
+
 class GuardTests(unittest.TestCase):
     def test_only_unused_internal_disks(self):
         self.assertTrue(i.eligible(EMPTY))
@@ -126,7 +198,7 @@ class GuardTests(unittest.TestCase):
         disk = dict(EMPTY, size=256 * i.GIB)
         lengths = iter([i.ESP, i.ROOT_DEFAULT, 100 * i.GIB])
         with patch.object(i, "disks", return_value=[disk]), patch.object(i, "blank", return_value="/dev/nvme0n1"), \
-             patch.object(i, "generation", return_value="13"), patch.object(i, "run"), \
+             patch.object(i, "held", any_drive), patch.object(i, "run"), \
              patch.object(i, "output", side_effect=lambda *a: "nvme0n1" if "PKNAME" in a[2] else str(next(lengths))):
             parts = i.prepare(disk, "13", i.ROOT_DEFAULT)
         self.assertEqual(parts, ["/dev/nvme0n1p1", "/dev/nvme0n1p2", "/dev/nvme0n1p3"])
@@ -744,6 +816,7 @@ def part(num, name, kind="0FC63DAF-8483-4772-8E79-3D69D8477DE4", start=2048, siz
     return {"num": num, "start": start * num, "size": size, "type": kind, "uuid": "X", "name": name}
 
 
+UUID = "11111111-2222-3333-4444-555555555555"
 LUKS = "CA7D7CCB-63ED-4C53-861C-1742536059CC"
 HALFWAY = {"first": 34, "last": 10**9, "parts": [part(1, "Anathema EFI"), part(2, "Anathema macOS"),
                                                   part(3, "Anathema build", LUKS)]}
@@ -803,7 +876,7 @@ class UnfinishedTests(unittest.TestCase):
     def erase(self, answers, table=HALFWAY):
         calls = []
         with patch.object(i, "disks", return_value=[GPT_DISK]), patch.object(i, "live_disk_or_none", return_value=None), \
-             patch.object(i, "generation", return_value="5"), patch.object(i, "gpt", return_value=table), \
+             patch.object(i, "generation", return_value="5"), patch.object(i, "held", any_drive), patch.object(i, "gpt", return_value=table), \
              patch.object(i, "partition_signatures", return_value=set()), patch.object(i, "release_build_area"), \
              patch.object(i, "clear_sample_places"), patch.object(i, "loader_state", return_value="finished"), \
              patch.object(i, "note"), patch.object(i, "run", side_effect=lambda *a, **k: calls.append(list(a))), \
@@ -835,7 +908,7 @@ class UnfinishedTests(unittest.TestCase):
         seen = iter([HALFWAY, dict(HALFWAY, parts=HALFWAY["parts"][:2])])
         calls = []
         with patch.object(i, "disks", return_value=[GPT_DISK]), patch.object(i, "live_disk_or_none", return_value=None), \
-             patch.object(i, "generation", return_value="5"), patch.object(i, "gpt", side_effect=lambda p: next(seen)), \
+             patch.object(i, "generation", return_value="5"), patch.object(i, "held", any_drive), patch.object(i, "gpt", side_effect=lambda p: next(seen)), \
              patch.object(i, "partition_signatures", return_value=set()), patch.object(i, "release_build_area"), \
              patch.object(i, "clear_sample_places"), patch.object(i, "loader_state", return_value="finished"), \
              patch.object(i, "note"), patch.object(i, "run", side_effect=lambda *a, **k: calls.append(a)), \
@@ -856,31 +929,6 @@ class UnfinishedTests(unittest.TestCase):
             i.clear_sample_places(f.name)
             self.assertTrue(i.reads_empty(f.name))
 
-    def test_a_drive_swapped_at_any_moment_is_not_written_to(self):
-        # swapped while the list is on the screen, while the phrase is typed, while the build area is let go of, and
-        # while a partition or the table is wiped: whatever is under that name then is someone else's
-        for when, written in (("choice", []), ("phrase", []), ("release", []), ("wipefs", ["wipefs"]),
-                              ("sgdisk", ["wipefs"] * 3 + ["sgdisk"])):
-            now, calls = ["5"], []
-
-            def swap(moment, result=None):
-                if moment == when:
-                    now[0] = "6"
-                return result
-            answers = iter([("choice", "nvme0n1"), ("phrase", "ERASE UNFINISHED nvme0n1 123456")])
-            with self.subTest(when), patch.object(i, "disks", return_value=[GPT_DISK]), \
-                 patch.object(i, "live_disk_or_none", return_value=None), patch.object(i, "generation", lambda d: now[0]), \
-                 patch.object(i, "gpt", return_value=HALFWAY), patch.object(i, "partition_signatures", return_value=set()), \
-                 patch.object(i, "release_build_area", lambda: swap("release")), patch.object(i, "note"), \
-                 patch.object(i, "run", side_effect=lambda *a, **k: calls.append(swap(a[0], a[0]))), \
-                 patch.object(i, "clear_sample_places", lambda p: calls.append("zeros")), \
-                 patch.object(i.sp, "run", side_effect=lambda a, **k: calls.append(swap(a[0], a[0]))), \
-                 patch("builtins.input", side_effect=lambda prompt: swap(*next(answers))), \
-                 contextlib.redirect_stdout(io.StringIO()):
-                with self.assertRaisesRegex(RuntimeError, "removed or replaced"):
-                    i.erase_unfinished()
-                self.assertEqual(calls, written)
-
     def test_nothing_to_erase(self):
         with patch.object(i, "disks", return_value=[EMPTY]), patch.object(i, "live_disk_or_none", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "No drive with an unfinished"):
@@ -890,7 +938,7 @@ class UnfinishedTests(unittest.TestCase):
         disk = dict(EMPTY, size=256 * i.GIB)
         lengths = iter([i.ESP, i.ROOT_DEFAULT, 100 * i.GIB])
         with patch.object(i, "disks", return_value=[disk]), patch.object(i, "blank", return_value="/dev/nvme0n1"), \
-             patch.object(i, "generation", return_value="13"), patch.object(i, "run") as command, \
+             patch.object(i, "held", any_drive), patch.object(i, "run") as command, \
              patch.object(i, "output", side_effect=lambda *a: "nvme0n1" if "PKNAME" in a[2] else str(next(lengths))):
             i.prepare(disk, "13", i.ROOT_DEFAULT)
         args = command.call_args_list[0].args
@@ -984,35 +1032,80 @@ FINAL = {"first": 34, "last": 10**9, "parts": [part(1, "Anathema EFI", "C12A7328
                                                part(2, "Anathema macOS", "7C3457EF-0000-11AA-AA11-00306543ECAC")]}
 
 
-class BuildAreaTests(unittest.TestCase):
-    def install(self, when):
-        """The commands install() runs when the drive is swapped at `when`."""
-        now, calls = ["5"], []
+class SwapTests(unittest.TestCase):
+    """Menus 4, 8 and 9 from the choice to the last write, with another drive plugged in at each moment in turn."""
 
-        def step(name, result=None):
-            calls.append(name)
-            if name == when:
-                now[0] = "6"
-            return result
+    def erase(self, bay):
+        answers = iter([("choice", "nvme0n1"), ("phrase", "ERASE UNFINISHED nvme0n1 123456")])
+        with bay.installer(), patch.object(i, "disks", return_value=[GPT_DISK]), patch.object(i, "gpt", return_value=HALFWAY), \
+             patch.object(i, "partition_signatures", return_value=set()), \
+             patch.object(i, "release_build_area", lambda: bay.moment("release")), \
+             patch.object(i, "clear_sample_places", lambda path: bay.run("zeros", path)), \
+             patch("builtins.input", side_effect=lambda prompt: bay.moment(*next(answers))):
+            i.erase_unfinished()
+
+    def install(self, bay, beside=False):
+        disk = dict(EMPTY, model="Test SSD", size=512 * i.GIB)
+        region = i.free_regions(WINDOWS)[0]
+        lengths = iter([i.ESP, i.ROOT_MIN, 10 ** 15])
+        tables = iter([WINDOWS, BesideTests().after(WINDOWS, (5, 6, 7))])
+        boot = mbr_sector(boot=b"boot code")
+
+        def engine(what, *args, **kw):
+            if what == "build":
+                out = args[args.index("--out") + 1]
+                for name, data in (("volume-uuid", UUID), ("esp/EFI/BOOT/BOOTX64.EFI", "loader"), ("esp/anathema/xkernel", "k"),
+                                   ("esp/anathema/xkc.bin", "c"), ("esp/anathema/xargs.txt", "boot-uuid=" + UUID)):
+                    (out / name).parent.mkdir(parents=True, exist_ok=True)
+                    (out / name).write_text(data)
+            return "terms"
+
+        def sector0(path):  # the partition tool changes it, and it has to be put back
+            return PROTECTIVE if bay.calls[-1:] == [("sgdisk", 5)] else boot
         real = tempfile.TemporaryDirectory
-        with real() as tmp, contextlib.redirect_stdout(io.StringIO()), patch.object(i, "check_assets"), \
-             patch.object(i, "WORK", Path(tmp) / "work"), patch.object(i, "MAPPER", tmp + "/ana-build"), \
-             patch.object(i.Path, "is_file", return_value=True), patch.object(i, "processor_gate"), \
-             patch.object(i, "wait_online"), patch.object(i.tempfile, "TemporaryDirectory", lambda dir: real()), \
-             patch.object(i, "engine", return_value="terms"), patch.object(i.getpass, "getpass", return_value="password"), \
-             patch.object(i, "select_disk", return_value=(dict(EMPTY, model="Test SSD"), "5")), \
-             patch.object(i, "choose_root", return_value=i.ROOT_MIN), patch.object(i, "generation", lambda d: now[0]), \
-             patch.object(i, "prepare", side_effect=lambda *a: step("prepare", ("/dev/x1", "/dev/x2", "/dev/x3"))), \
-             patch.object(i, "run", side_effect=lambda *a, **k: step(" ".join(a[:2]))), \
-             patch("builtins.input", side_effect=["AGREE", "ERASE nvme0n1 123456"]):
-            with self.assertRaisesRegex(RuntimeError, "removed or replaced"):
-                i.install()
-        return calls[calls.index("prepare") + 1:]
+        phrase = ("INSTALL BESIDE" if beside else "ERASE") + " nvme0n1 123456"
+        with real() as tmp, bay.installer(), patch.dict(i.os.environ), patch.object(i.Path, "is_file", return_value=True), \
+             patch.object(i.tempfile, "TemporaryDirectory", lambda dir: real()), patch.object(i.getpass, "getpass", return_value="password"), \
+             patch("builtins.input", side_effect=["AGREE", phrase]), \
+             patch.multiple(i, WORK=Path(tmp) / "work", MAPPER=tmp + "/ana-build", engine=engine, read_sector0=sector0,
+                            gpt=lambda path: next(tables), disks=lambda: [disk], select_disk=lambda usb: (disk, "5"),
+                            select_beside=lambda: (disk, "5", region), choose_root=lambda d: i.ROOT_MIN,
+                            blank=lambda d: "/dev/nvme0n1", table_problem=lambda path: None,
+                            output=lambda *a: "nvme0n1" if a[0] == "lsblk" else str(next(lengths)),
+                            copy_verified=lambda image, device, size: bay.run("copy", device),
+                            **{name: (lambda *a: None) for name in ("check_assets", "processor_gate", "watch_scratch", "wait_online",
+                                                                    "boot_entry", "save_log")}):
+            i.install(beside=beside)
 
-    def test_a_swapped_drive_gets_no_build_area(self):
-        self.assertEqual(self.install("prepare"), [])
-        # swapped just before it was opened: let go of again, without a file system made on it
-        self.assertEqual(self.install("cryptsetup open"), ["cryptsetup open", "cryptsetup close"])
+    MENUS = (("menu 4", lambda t, bay: t.install(bay), ["sgdisk", "cryptsetup", "copy", "sgdisk", "mren"]),
+             ("menu 8", lambda t, bay: t.install(bay, beside=True), ["sgdisk", "write", "cryptsetup", "copy", "sgdisk", "mren"]),
+             ("menu 9", lambda t, bay: t.erase(bay), ["wipefs"] * 3 + ["sgdisk", "wipefs", "zeros"]))
+
+    def test_no_moment_to_swap_the_drive_leads_to_a_write_on_the_other_one(self):
+        for name, menu, commands in self.MENUS:
+            bay = Bay(None)
+            menu(self, bay)
+            self.assertEqual(bay.calls, [(c, 5) for c in commands], name)
+            self.assertEqual(bay.holders, 0, name)
+            for when in (["choice", "phrase", "release"] if name == "menu 9" else []) + list(range(1, bay.count + 1)):
+                with self.subTest(name, when=when):
+                    bay = Bay(when)
+                    with self.assertRaises((RuntimeError, OSError)):
+                        menu(self, bay)
+                    self.assertEqual([c for c in bay.calls if c[1] != 5], [])
+                    self.assertEqual(bay.holders, 0)
+
+    def test_a_check_before_each_command_alone_would_not_do(self):
+        @contextlib.contextmanager
+        def checked(d, seq):
+            i.confirm_drive(d, seq)
+            yield
+        for name, menu, commands in self.MENUS:
+            with self.subTest(name), patch.object(i, "held", checked):
+                bay = Bay(1)
+                with contextlib.suppress(RuntimeError, OSError):
+                    menu(self, bay)
+                self.assertIn((commands[0], 6), bay.calls)
 
 
 class LoaderLastTests(unittest.TestCase):
@@ -1043,7 +1136,7 @@ class LoaderLastTests(unittest.TestCase):
             (out / "esp/anathema/xargs.txt").write_text("boot-uuid=11111111-2222-3333-4444-555555555555\n")
             calls = []
             with patch.object(i, "run", side_effect=lambda *a, **k: calls.append([str(x) for x in a])), \
-                 patch.object(i, "confirm_drive"), patch.object(i, "note"), \
+                 patch.object(i, "held", any_drive), patch.object(i, "note"), \
                  patch.object(i, "copy_verified", side_effect=lambda *a, **k: calls.append(["copy_verified"])):
                 digest = i.populate("/dev/x1", out, EMPTY, "1")
             self.assertEqual(digest, __import__("hashlib").sha256(b"loader").hexdigest())
@@ -1058,7 +1151,7 @@ class LoaderLastTests(unittest.TestCase):
         def fake_run(*a, **k):
             calls.append([str(x) for x in a])
         good = __import__("hashlib").sha256(b"loader").hexdigest()
-        with patch.object(i, "run", side_effect=fake_run), patch.object(i, "confirm_drive"), patch.object(i, "note"), \
+        with patch.object(i, "run", side_effect=fake_run), patch.object(i, "held", any_drive), patch.object(i, "note"), \
              patch.object(i.sp, "run", return_value=type("R", (), {"stdout": b"loader"})()):
             i.install_loader("/dev/x1", good, EMPTY, "1")
             self.assertEqual(calls[0][:1], ["mren"])
@@ -1098,12 +1191,12 @@ class ProofTests(unittest.TestCase):
         (tree / "anathema/xargs.txt").write_text("boot-uuid=" + uuid)
         self.digest = i.hashlib.sha256(b"x" * 5000).hexdigest()
         # the installer's own steps make the boot partition, up to the moment before the loader gets its name
-        with patch.object(i, "confirm_drive"), patch.object(i, "note"), contextlib.redirect_stdout(io.StringIO()), \
+        with patch.object(i, "held", any_drive), patch.object(i, "note"), contextlib.redirect_stdout(io.StringIO()), \
              patch.object(i, "copy_verified", lambda src, dst, size: i.shutil.copyfile(src, dst)):
             i.populate(self.esp, self.tmp / "out", {}, "1")
 
     def finish(self):
-        with patch.object(i, "confirm_drive"), patch.object(i, "note"):
+        with patch.object(i, "held", any_drive), patch.object(i, "note"):
             i.install_loader(self.esp, self.digest, {}, "1")
 
     def offered(self, table=FINAL):
@@ -1183,7 +1276,7 @@ class ProofTests(unittest.TestCase):
         self.finish()
         calls = []
         with patch.object(i, "disks", return_value=[GPT_DISK]), patch.object(i, "live_disk_or_none", return_value=None), \
-             patch.object(i, "unfinished_candidates", return_value=[(GPT_DISK, "5")]), patch.object(i, "generation", return_value="5"), \
+             patch.object(i, "unfinished_candidates", return_value=[(GPT_DISK, "5")]), patch.object(i, "held", any_drive), \
              patch.object(i, "gpt", return_value=FINAL), patch.object(i, "partition_signatures", return_value=set()), \
              patch.object(i, "partition", lambda path, n: self.esp), patch.object(i, "release_build_area"), patch.object(i, "note"), \
              patch.object(i, "run", side_effect=lambda *a, **k: calls.append(a)), contextlib.redirect_stdout(io.StringIO()), \

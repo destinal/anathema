@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Interactive Linux console for installing 27.3 onto one empty, dedicated drive."""
+import contextlib
 import fcntl
 import getpass
 import hashlib
@@ -333,6 +334,17 @@ def confirm_open(f, seq):
     require(str(int.from_bytes(number, sys.byteorder)) == seq, "Drive was removed or replaced")
 
 
+@contextlib.contextmanager
+def held(d, seq):
+    """Keeps the chosen drive open while the commands in the block change it. They open it by name again, and that is safe
+    in here: the kernel gives a drive's name (and those of its partitions) to another drive only when nobody has the old
+    one open any more. A drive plugged in meanwhile gets another name, so a command finds the chosen drive or none. Only
+    open for reading and not exclusively, so partition tools and cryptsetup can claim the drive and re-read its table."""
+    with open("/dev/" + d["name"], "rb") as f:
+        confirm_open(f, seq)
+        yield
+
+
 def not_offered(d, why, usb):
     print(f"  {d['name']}   {d['model']}   {d['size'] // GIB} GiB   {serial_ending(d)}   Not offered: {why}.\n    {way_out(usb)}")
 
@@ -459,11 +471,11 @@ def prepare(d, seq, root, usb=False):
     require(d in disks() and eligible(d, usb, live), "Drive changed, cancelled")
     require(ROOT_MIN <= root <= root_room(d), "Unexpected macOS size")
     path = blank(d)
-    confirm_drive(d, seq)
     # Reserve the final partitions before building. Keep them unbootable until verification.
-    run("sgdisk", "-o", "-n", "1:2048:+200M", "-t", "1:8300", "-c", f"1:{PART_NAMES[0]}",
-        "-n", f"2:0:+{root // GIB}G", "-t", "2:8300", "-c", f"2:{PART_NAMES[1]}",
-        "-n", "3:0:0", "-t", "3:8309", "-c", f"3:{PART_NAMES[2]}", path)
+    with held(d, seq):
+        run("sgdisk", "-o", "-n", "1:2048:+200M", "-t", "1:8300", "-c", f"1:{PART_NAMES[0]}",
+            "-n", f"2:0:+{root // GIB}G", "-t", "2:8300", "-c", f"2:{PART_NAMES[1]}",
+            "-n", "3:0:0", "-t", "3:8309", "-c", f"3:{PART_NAMES[2]}", path)
     run("udevadm", "settle")
     parts = [partition(path, i) for i in (1, 2, 3)]
     for dev, expected in zip(parts, (ESP, root, None)):
@@ -706,20 +718,19 @@ def prepare_beside(d, seq, region, root):
     cmd = ["sgdisk"] + (["-d", str(region["partition"])] if region["partition"] else [])
     for n, (a, b), name in zip(nums, (esp, mac, scratch), PART_NAMES):
         cmd += ["-n", f"{n}:{a}:{b}", "-t", f"{n}:8300", "-c", f"{n}:{name}"]
-    # The table and the empty partition were read since the check above. Asked through the open drive, as for sector 0
-    # below: on a kernel that cannot answer, this stops here and not with the table already changed.
-    with open(path, "rb") as f:
-        confirm_open(f, seq)
-    run(*cmd, path)
-    if read_sector0(path) != mbr:
-        # sgdisk may rewrite the protective MBR (boot code, sizes). Whatever was there is put back, byte for byte. Another
-        # drive under this name differs there too, so the open drive is asked first.
-        with open(path, "r+b", buffering=0) as f:
-            confirm_open(f, seq)
-            f.write(mbr)
-            os.fsync(f.fileno())
-        require(read_sector0(path) == mbr, "Sector 0 changed and could not be restored. Stopping.")
-        note("sector 0 was rewritten by the partition tool and has been restored")
+    # The table and the empty partition were read since the check above. On a kernel that cannot say which drive is open,
+    # this stops here and not with the table already changed.
+    with held(d, seq):
+        run(*cmd, path)
+        if read_sector0(path) != mbr:
+            # sgdisk may rewrite the protective MBR (boot code, sizes). Whatever was there is put back, byte for byte.
+            # Another drive would differ there too, so this handle is asked as well.
+            with open(path, "r+b", buffering=0) as f:
+                confirm_open(f, seq)
+                f.write(mbr)
+                os.fsync(f.fileno())
+            require(read_sector0(path) == mbr, "Sector 0 changed and could not be restored. Stopping.")
+            note("sector 0 was rewritten by the partition tool and has been restored")
     run("udevadm", "settle")
     sp.run(["partx", "--add", path], check=False, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
     run("udevadm", "settle")
@@ -807,9 +818,9 @@ def populate(efi, out, disk, seq):
     # drive under a name the firmware does not look for, and install_loader() renames it as the very last step.
     run("mren", "-i", fat, "::EFI/BOOT/BOOTX64.EFI", "::EFI/BOOT/" + LOADER_TEMP)
     print("Writing and verifying the boot partition. Do not interrupt.")
-    confirm_drive(disk, seq)
     t = time.monotonic()
-    copy_verified(fat, efi, ESP)
+    with held(disk, seq):
+        copy_verified(fat, efi, ESP)
     note(f"boot partition written and read back in {time.monotonic() - t:.0f} s")
     return hashlib.sha256((tree / "EFI/BOOT/BOOTX64.EFI").read_bytes()).hexdigest()
 
@@ -817,9 +828,9 @@ def populate(efi, out, disk, seq):
 def install_loader(efi, digest, disk, seq):
     """The last step of an install: the loader gets the name the firmware boots. One directory entry changes; the loader's
     bytes were written and verified long before, and the partition table is final and synced."""
-    confirm_drive(disk, seq)
-    run("mren", "-i", efi, "::EFI/BOOT/" + LOADER_TEMP, "::EFI/BOOT/BOOTX64.EFI")
-    run("sync")
+    with held(disk, seq):
+        run("mren", "-i", efi, "::EFI/BOOT/" + LOADER_TEMP, "::EFI/BOOT/BOOTX64.EFI")
+        run("sync")
     got = sp.run(["mtype", "-i", efi, "::EFI/BOOT/BOOTX64.EFI"], stdout=sp.PIPE, check=True).stdout
     require(hashlib.sha256(got).hexdigest() == digest, "The loader on the boot partition does not match")
     note("boot loader in place")
@@ -880,11 +891,12 @@ def install(usb=False, tail=False, beside=False):
         efi, apfs, scratch = prepare(disk, seq, root, usb)
         nums = (1, 2, 3)
     WORK.mkdir(mode=0o700, exist_ok=True)
-    confirm_drive(disk, seq)
-    run("cryptsetup", "open", "--type", "plain", "--cipher", "aes-xts-plain64",
-        "--key-size", "512", "--key-file", "-", scratch, "ana-build", input=os.urandom(64))
+    with held(disk, seq):
+        run("cryptsetup", "open", "--type", "plain", "--cipher", "aes-xts-plain64",
+            "--key-size", "512", "--key-file", "-", scratch, "ana-build", input=os.urandom(64))
     try:
-        # opening writes nothing, mkfs does: look again now that the build area holds on to the drive it is on
+        # opening writes nothing, mkfs does: look again. From here to its closing the build area holds the drive as
+        # held() does, so the engine can write to its partition by name, hours after the check before it.
         confirm_drive(disk, seq)
         run("mkfs.ext4", "-q", "-m", "0", "-E", "nodiscard", MAPPER)
         run("mount", "-o", "nodev,nosuid", MAPPER, WORK)
@@ -907,10 +919,10 @@ def install(usb=False, tail=False, beside=False):
             run("umount", WORK)
     finally:
         run("cryptsetup", "close", "ana-build")
-    confirm_drive(disk, seq)
     first, second, last = map(str, nums)
-    run("sgdisk", "-d", last, "-t", second + ":af0a", "-t", first + ":ef00", "/dev/" + disk["name"])
-    run("sync")
+    with held(disk, seq):
+        run("sgdisk", "-d", last, "-t", second + ":af0a", "-t", first + ":ef00", "/dev/" + disk["name"])
+        run("sync")
     note("partitions finalized")
     install_loader(efi, loader, disk, seq)
     if not (usb or tail):
@@ -1099,24 +1111,20 @@ def erase_unfinished():
     phrase = f"ERASE UNFINISHED {disk['name']} {disk['serial'][-6:]}"
     print(f"Erase the unfinished install on {disk['model']} ({disk['size'] // GIB} GiB). Its partitions and all they hold are lost.")
     require(input(f"Type {phrase} to begin > ") == phrase, "Cancelled")
-    confirm_drive(disk, seq)
     path = "/dev/" + disk["name"]
-    # look again right before writing: the table must still be exactly what was offered
-    now = gpt(path)
-    require(is_unfinished(now, {p["num"]: partition_signatures(partition(path, p["num"])) for p in now["parts"]},
-                          has_final_table(now) and loader_state(partition(path, 1)) == "waiting"), "The drive changed, cancelled")
-    release_build_area()
-    for n in (1, 2, 3):
-        confirm_drive(disk, seq)
-        sp.run(["wipefs", "--all", "--quiet", partition(path, n)], check=False)
-    confirm_drive(disk, seq)
-    run("sgdisk", "--zap-all", path)
-    confirm_drive(disk, seq)
-    run("wipefs", "--all", "--quiet", path)
-    confirm_drive(disk, seq)
-    clear_sample_places(path)
-    run("udevadm", "settle")
-    run("sync")
+    with held(disk, seq):
+        # look again right before writing: the table must still be exactly what was offered
+        now = gpt(path)
+        require(is_unfinished(now, {p["num"]: partition_signatures(partition(path, p["num"])) for p in now["parts"]},
+                              has_final_table(now) and loader_state(partition(path, 1)) == "waiting"), "The drive changed, cancelled")
+        release_build_area()
+        for n in (1, 2, 3):
+            sp.run(["wipefs", "--all", "--quiet", partition(path, n)], check=False)
+        run("sgdisk", "--zap-all", path)
+        run("wipefs", "--all", "--quiet", path)
+        clear_sample_places(path)
+        run("udevadm", "settle")
+        run("sync")
     note(f"erased the unfinished install on {disk['name']}. The drive is blank again: use menu 4 or 6.")
 
 
