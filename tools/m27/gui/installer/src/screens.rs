@@ -536,7 +536,7 @@ impl App {
                 record: format!("{}: {}", i.name, i.detail),
             },
             "cpu" => WontStart {
-                why: format!("macOS can’t run on this PC’s processor ({}). The installation may finish, but macOS won’t start. There is nothing to change in the PC for that; another PC may work.", processor_name(&i.name)),
+                why: format!("macOS won’t start on this PC’s processor ({}). The installation may finish all the same. There is nothing to change in the PC for that; another PC may work.", processor_name(&i.name)),
                 short: "macOS won’t start on this PC’s processor.".into(),
                 record: format!("{}: {}", i.name, i.detail),
             },
@@ -1360,7 +1360,9 @@ pub fn describe(i: &CheckItem) -> Row {
         ("cpu", Supported, _) => "Supported.",
         ("cpu", Partial, _) => "macOS starts on this kind of processor, but it hasn’t been tested much. It may be slow or unsteady.",
         ("cpu", Unknown, _) => "This processor hasn’t been tried yet. It may work.",
-        ("cpu", Unsupported, _) => "macOS can’t run on this processor.",
+        // the same words as the warning for a model the kernel has no entry for: nobody has seen it fail for sure
+        ("cpu", Unsupported, _) if i.detail.contains("kernel does not know") => "macOS probably won’t start on this processor.",
+        ("cpu", Unsupported, _) => "macOS won’t start on this processor.",
         ("ram", Supported, _) => "",
         ("ram", _, _) => "Less than 8 GB. macOS will feel slow.",
         ("firmware", Supported, _) => "",
