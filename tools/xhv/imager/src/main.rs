@@ -71,6 +71,8 @@ struct Manifest {
     load_options: Option<String>,
     /// wipe mode: the exact size of the allow-listed disk, from its inventory (a second identity check)
     disk_bytes: u64,
+    /// write mode: first send the disk's first N bytes to the lab server (the logs on its boot partition)
+    save: u64,
     id: String,
     /// trace mode: files to fetch (sha512, size, url path, destination), then steps in order
     fetch: Vec<([u8; 64], u64, String, String)>,
@@ -109,6 +111,7 @@ fn parse_manifest(t: &str) -> Result<Manifest, String> {
             "size" => m.size = v.parse().map_err(|_| "bad size")?,
             "chunk" => m.chunk = v.parse().map_err(|_| "bad chunk")?,
             "disk_bytes" => m.disk_bytes = v.parse().map_err(|_| "bad disk_bytes")?,
+            "save" => m.save = v.parse().map_err(|_| "bad save")?,
             "id" => m.id = v.into(),
             "fetch" => {
                 let f: Vec<&str> = v.split_whitespace().collect();
@@ -499,6 +502,24 @@ fn write_image(srv: &str, m: &Manifest, ds: &[Disk], log: &mut String) -> Result
     Ok(())
 }
 
+/// The allow-listed disk's first `save` bytes to the lab server, opened read-only.
+fn save_head(srv: &str, m: &Manifest, ds: &[Disk]) -> Result<(), String> {
+    let hits: Vec<&Disk> = ds.iter().filter(|d| !d.serial.is_empty() && Some(d.serial.as_str()) == m.allow.as_deref()).collect();
+    if hits.len() != 1 || hits[0].bytes < m.save {
+        return Err("save: no single allow-listed disk of that size".into());
+    }
+    let f = fs::File::open(format!("/dev/{}", hits[0].name)).map_err(|e| format!("save: {e}"))?;
+    let n = m.save.div_ceil(4 << 20);
+    for i in 0..n {
+        let off = i * (4 << 20);
+        let mut b = vec![0u8; (m.save - off).min(4 << 20) as usize];
+        f.read_exact_at(&mut b, off).map_err(|e| format!("save: read at {off}: {e}"))?;
+        let last = if i + 1 == n { "&last=1" } else { "" };
+        net::post(srv, &format!("/trace?id=save-{}&kind=diskhead&part={i}{last}", m.id), &b)?;
+    }
+    Ok(())
+}
+
 const WIPE_SPAN: u64 = 1 << 20;
 
 /// The firmware-update disk: only on the named product, only on the allow-listed disk of the expected size.
@@ -667,6 +688,7 @@ fn run() -> Result<bool, String> {
     say!("{}", inv);
     let mut report = format!("xhv-imager report\nid {}\nmode {}\naddress {} on {}\n{}{}", m.id, m.mode, ip.0, ip.1, inv, efi::describe());
     let _ = net::post(&srv, &format!("/report?kind=inventory&id={}", m.id), report.as_bytes());
+    let _ = net::post(&srv, &format!("/report?kind=machine&id={}", m.id), sys::machine().as_bytes());
     if m.mode == "eficlean" {
         let mut log = String::new();
         let r = efi::clean(&mut log);
@@ -700,6 +722,11 @@ fn run() -> Result<bool, String> {
         say!("imager: {}\n{}", line, log);
         let _ = net::post(&srv, &format!("/report?kind=wipe&id={}", m.id), format!("{log}{line}\n").as_bytes());
         r?;
+    }
+    if m.save > 0 {
+        // before anything is written: a failure here ends the run with the disk untouched
+        save_head(&srv, &m, &ds)?;
+        say!("imager: first {} bytes sent to the lab server", m.save);
     }
     if m.mode == "write" {
         let mut log = String::new();

@@ -14,6 +14,8 @@ extern "C" {
     fn syscall(n: c_long, ...) -> c_long;
     fn reboot(cmd: c_int) -> c_int;
     fn sync();
+    fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> c_int;
     fn tcgetattr(fd: c_int, t: *mut u8) -> c_int;
     fn tcsetattr(fd: c_int, act: c_int, t: *const u8) -> c_int;
     fn cfsetspeed(t: *mut u8, speed: c_uint) -> c_int;
@@ -52,6 +54,95 @@ pub(crate) fn mnt(src: &str, target: &str, fstype: &str) {
     let _ = fs::create_dir_all(target);
     let (s, t, f) = (CString::new(src).unwrap(), CString::new(target).unwrap(), CString::new(fstype).unwrap());
     unsafe { mount(s.as_ptr(), t.as_ptr(), f.as_ptr(), 0, std::ptr::null()) };
+}
+
+/// How fast the processor writes the firmware's screen memory through an uncached and through a write-combining
+/// mapping (sysfs resourceN and resourceN_wc of the display's PCI device). The picture on the screen goes black.
+fn screen_speed() -> String {
+    let iomem = fs::read_to_string("/proc/iomem").unwrap_or_default();
+    let range = |l: &str| {
+        let (a, b) = l.trim().split_once(" : ")?.0.split_once('-')?;
+        Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?))
+    };
+    let Some((fb, fb_end)) = iomem.lines().find(|l| l.ends_with(": BOOTFB")).and_then(range) else {
+        return "screen memory speed: no BOOTFB line in /proc/iomem\n".into();
+    };
+    let len = ((fb_end + 1 - fb) as usize).min(8 << 20) & !4095;
+    let src = vec![0x10u8; len];
+    let mut o = format!("screen memory at {fb:#x}, {} bytes; writing {len} bytes of it\n", fb_end + 1 - fb);
+    for d in fs::read_dir("/sys/bus/pci/devices").into_iter().flatten().flatten() {
+        let res = fs::read_to_string(d.path().join("resource")).unwrap_or_default();
+        for (n, l) in res.lines().enumerate() {
+            let v: Vec<u64> = l.split_whitespace().filter_map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16).ok()).collect();
+            if v.len() != 3 || v[0] == 0 || fb < v[0] || fb_end > v[1] {
+                continue;
+            }
+            for f in [format!("resource{n}"), format!("resource{n}_wc")] {
+                let p = d.path().join(&f);
+                let file = match fs::OpenOptions::new().read(true).write(true).open(&p) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        o += &format!("{}: {e}\n", p.display());
+                        continue;
+                    }
+                };
+                // SAFETY: a shared mapping of exactly len bytes inside the BAR, checked against MAP_FAILED and unmapped below
+                unsafe {
+                    let m = mmap(std::ptr::null_mut(), len, 3, 1, file.as_raw_fd(), (fb - v[0]) as i64);
+                    if m as isize == -1 {
+                        o += &format!("{}: mmap: {}\n", p.display(), std::io::Error::last_os_error());
+                        continue;
+                    }
+                    let t = std::time::Instant::now();
+                    for i in 0..len / 8 {
+                        std::ptr::write_volatile((m as *mut u64).add(i), 0x1010_1010_1010_1010);
+                    }
+                    std::arch::x86_64::_mm_sfence();
+                    let a = t.elapsed().as_secs_f64();
+                    let t = std::time::Instant::now();
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), m as *mut u8, len);
+                    std::arch::x86_64::_mm_sfence();
+                    let b = t.elapsed().as_secs_f64();
+                    munmap(m, len);
+                    let mb = len as f64 / 1e6;
+                    o += &format!("{f}: 8-byte writes {:.1} ms ({:.0} MB/s), memcpy {:.1} ms ({:.0} MB/s)\n", a * 1e3, mb / a, b * 1e3, mb / b);
+                }
+            }
+        }
+    }
+    o
+}
+
+/// Processor, memory types and the display's PCI resources, for cache and clock questions about this machine.
+pub fn machine() -> String {
+    let rd = |p: &str| fs::read_to_string(p).unwrap_or_else(|e| format!("{p}: {e}\n"));
+    let mut o = String::new();
+    let cpu = rd("/proc/cpuinfo");
+    o += cpu.split("\n\n").next().unwrap_or("");
+    o += &format!("\n\nlogical processors: {}\n", cpu.lines().filter(|l| l.starts_with("processor")).count());
+    for l in cpu.lines().filter(|l| l.starts_with("cpu MHz")) {
+        o += &format!("{l}\n");
+    }
+    o += &format!("\n/proc/mtrr\n{}\n/proc/iomem\n{}\ndisplay devices\n", rd("/proc/mtrr"), rd("/proc/iomem"));
+    for d in fs::read_dir("/sys/bus/pci/devices").into_iter().flatten().flatten() {
+        let p = d.path().display().to_string();
+        if rd(&format!("{p}/class")).starts_with("0x03") {
+            o += &format!("{p} {} {} boot_vga {}{}\n", rd(&format!("{p}/vendor")).trim(), rd(&format!("{p}/device")).trim(),
+                rd(&format!("{p}/boot_vga")).trim(), format!("\n{}", rd(&format!("{p}/resource"))));
+        }
+    }
+    o += &format!("\n{}", screen_speed());
+    // the kernel's own lines about PAT, MTRR, the time stamp counter and the firmware framebuffer
+    let mut b = vec![0u8; 1 << 20];
+    let n = unsafe { syscall(103, 3 as c_long, b.as_mut_ptr(), b.len() as c_long) };
+    o += "\nkernel log\n";
+    for l in String::from_utf8_lossy(&b[..n.max(0) as usize]).lines() {
+        let u = l.to_lowercase();
+        if ["pat", "mtrr", "tsc", "efifb", "simple-framebuffer", "framebuffer", "throttl", "microcode"].iter().any(|k| u.contains(k)) {
+            o += &format!("{l}\n");
+        }
+    }
+    o
 }
 
 pub fn early_mounts() {
