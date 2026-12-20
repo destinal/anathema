@@ -852,7 +852,7 @@ impl App {
                 }
                 w::modal(ctx, "erase", "Erase this drive?", 540.0, |ui| {
                     // kit: warnings get the 45 degree cut
-                    w::notice(ui, Tone::Warn, &upper(&disk.friendly()), &format!("{}  /  {}  /  serial ending {}", disk.model, crate::screens::bus_name(&disk), disk.serial.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()), |_| {});
+                    w::notice(ui, Tone::Warn, &upper(&disk.friendly()), &crate::screens::which_drive(&disk), |_| {});
                     let lost = crate::screens::what_is_lost(&disk);
                     if lost.is_empty() {
                         w::para(ui, Type::Body, INK2, "On it now: nothing we can read. Anything that is on it all the same will be deleted for good.");
@@ -902,7 +902,7 @@ impl App {
                 }
                 let layout = layout_beside(region.size, self.macos_size.filter(|m| *m != u64::MAX).or_else(|| (self.macos_size == Some(u64::MAX)).then(|| macos_room_beside(region.size)).flatten()));
                 w::modal(ctx, "beside", "Install next to what is on this drive?", 540.0, |ui| {
-                    w::notice(ui, Tone::Note, &upper(&disk.friendly()), &format!("{}  /  {}  /  serial ending {}", disk.model, crate::screens::bus_name(&disk), disk.serial.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()), |_| {});
+                    w::notice(ui, Tone::Note, &upper(&disk.friendly()), &crate::screens::which_drive(&disk), |_| {});
                     if let Some(n) = region.partition {
                         let what = disk.parts.iter().find(|p| p.number == n).map(|p| format!("{} ({})", crate::screens::part_label(p).trim_end_matches('.'), human_size(p.size))).unwrap_or_else(|| "an empty section".to_string());
                         w::para(ui, Type::Body, INK, format!("One section is replaced: {what}. It looks empty, and it is the only thing on this drive that goes. Everything else stays exactly as it is:"));
@@ -988,7 +988,7 @@ impl App {
                         });
                     }
                     _ => {
-                        w::notice(ui, Tone::Warn, &upper(&disk.friendly()), &format!("{}  /  {}  /  serial ending {}", disk.model, crate::screens::bus_name(&disk), disk.serial.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()), |_| {});
+                        w::notice(ui, Tone::Warn, &upper(&disk.friendly()), &crate::screens::which_drive(&disk), |_| {});
                         if disk.stopped_beside() {
                             w::para(ui, Type::Body, INK2, "macOS was started next to other things on this drive and never finished. Those sections are removed and their room is free again. Everything else on the drive stays exactly as it is.");
                             w::para(ui, Type::Body, INK2, "This can’t be undone. No other drive is touched.");
