@@ -499,11 +499,12 @@ class UnfinishedTests(unittest.TestCase):
 
     def candidates(self, d, table=HALFWAY, sig=None, live=None):
         sig = sig or {}
-        return i.unfinished_candidates([d], live, table=lambda path: table,
-                                       signatures=lambda dev: sig.get(dev, set()), loader=lambda dev: True)
+        with patch.object(i, "generation", return_value="5"):
+            return i.unfinished_candidates([d], live, table=lambda path: table,
+                                           signatures=lambda dev: sig.get(dev, set()), loader=lambda dev: "finished")
 
     def test_candidates(self):
-        self.assertEqual(self.candidates(GPT_DISK), [GPT_DISK])
+        self.assertEqual(self.candidates(GPT_DISK), [(GPT_DISK, "5")])
         for field, value in [("ro", True), ("rm", True), ("hotplug", True), ("tran", None), ("serial", " "), ("log-sec", 4096),
                              ("name", "loop0"), ("type", "part"), ("pttype", None), ("fstype", "ext4"),
                              ("children", [{"name": "nvme0n1p2", "mountpoints": ["/mnt/windows"]}])]:
@@ -513,13 +514,13 @@ class UnfinishedTests(unittest.TestCase):
         self.assertEqual(self.candidates(GPT_DISK, table=dict(HALFWAY, parts=HALFWAY["parts"][:2])), [])
         # the build area that a killed install left mounted does not hide the drive
         mounted = dict(GPT_DISK, children=[{"name": "nvme0n1p3", "mountpoints": ["/run/anathema"]}])
-        self.assertEqual(self.candidates(mounted), [mounted])
+        self.assertEqual(self.candidates(mounted), [(mounted, "5")])
 
     def test_the_installer_stick_is_never_offered(self):
         stick = dict(GPT_DISK, name="sda", tran="usb", rm=True, hotplug=True)
         self.assertEqual(self.candidates(stick, live="sda"), [])
         self.assertEqual(self.candidates(stick, live=None), [])
-        self.assertEqual(self.candidates(stick, live="sdb"), [stick])
+        self.assertEqual(self.candidates(stick, live="sdb"), [(stick, "5")])
 
     def test_unreadable_table_is_skipped(self):
         def boom(path):
@@ -531,7 +532,7 @@ class UnfinishedTests(unittest.TestCase):
         with patch.object(i, "disks", return_value=[GPT_DISK]), patch.object(i, "live_disk_or_none", return_value=None), \
              patch.object(i, "generation", return_value="5"), patch.object(i, "gpt", return_value=table), \
              patch.object(i, "partition_signatures", return_value=set()), patch.object(i, "release_build_area"), \
-             patch.object(i, "loader_present", return_value=True), \
+             patch.object(i, "loader_state", return_value="finished"), \
              patch.object(i, "note"), patch.object(i, "run", side_effect=lambda *a, **k: calls.append(list(a))), \
              patch.object(i.sp, "run", side_effect=lambda a, **k: calls.append(list(a))), \
              patch("builtins.input", side_effect=answers):
@@ -563,13 +564,36 @@ class UnfinishedTests(unittest.TestCase):
         with patch.object(i, "disks", return_value=[GPT_DISK]), patch.object(i, "live_disk_or_none", return_value=None), \
              patch.object(i, "generation", return_value="5"), patch.object(i, "gpt", side_effect=lambda p: next(seen)), \
              patch.object(i, "partition_signatures", return_value=set()), patch.object(i, "release_build_area"), \
-             patch.object(i, "loader_present", return_value=True), \
+             patch.object(i, "loader_state", return_value="finished"), \
              patch.object(i, "note"), patch.object(i, "run", side_effect=lambda *a, **k: calls.append(a)), \
              patch.object(i.sp, "run", side_effect=lambda a, **k: calls.append(a)), \
              patch("builtins.input", side_effect=["nvme0n1", "ERASE UNFINISHED nvme0n1 123456"]):
             with self.assertRaisesRegex(RuntimeError, "changed"):
                 i.erase_unfinished()
         self.assertEqual(calls, [])
+
+    def test_a_drive_swapped_at_any_moment_is_not_written_to(self):
+        # swapped while the list is on the screen, while the phrase is typed, while the build area is let go of, and
+        # while the partitions are wiped: whatever is under that name then is someone else's
+        for when, written in (("choice", []), ("phrase", []), ("release", []), ("wipefs", ["wipefs"] * 3)):
+            now, calls = ["5"], []
+
+            def swap(moment, result=None):
+                if moment == when:
+                    now[0] = "6"
+                return result
+            answers = iter([("choice", "nvme0n1"), ("phrase", "ERASE UNFINISHED nvme0n1 123456")])
+            with self.subTest(when), patch.object(i, "disks", return_value=[GPT_DISK]), \
+                 patch.object(i, "live_disk_or_none", return_value=None), patch.object(i, "generation", lambda d: now[0]), \
+                 patch.object(i, "gpt", return_value=HALFWAY), patch.object(i, "partition_signatures", return_value=set()), \
+                 patch.object(i, "release_build_area", lambda: swap("release")), patch.object(i, "note"), \
+                 patch.object(i, "run", side_effect=lambda *a, **k: calls.append(a[0])), \
+                 patch.object(i.sp, "run", side_effect=lambda a, **k: calls.append(swap(a[0], a[0]))), \
+                 patch("builtins.input", side_effect=lambda prompt: swap(*next(answers))), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, "removed or replaced"):
+                    i.erase_unfinished()
+                self.assertEqual(calls, written)
 
     def test_nothing_to_erase(self):
         with patch.object(i, "disks", return_value=[EMPTY]), patch.object(i, "live_disk_or_none", return_value=None):
@@ -676,19 +700,19 @@ FINAL = {"first": 34, "last": 10**9, "parts": [part(1, "Anathema EFI", "C12A7328
 
 class LoaderLastTests(unittest.TestCase):
     def test_a_final_table_without_the_loader_is_an_unfinished_install(self):
-        self.assertTrue(i.is_unfinished(FINAL, {1: {"vfat"}, 2: {"apfs"}}, loader_present=False))
-        # with the loader in place the install is complete and never offered for erasing
-        self.assertFalse(i.is_unfinished(FINAL, {1: {"vfat"}, 2: {"apfs"}}, loader_present=True))
+        self.assertTrue(i.is_unfinished(FINAL, {1: {"vfat"}, 2: {"apfs"}}, waiting=True))
+        # without the loader seen waiting the install may be complete and is never offered for erasing
+        self.assertFalse(i.is_unfinished(FINAL, {1: {"vfat"}, 2: {"apfs"}}))
         # and the same table with someone else's filesystem is not ours
-        self.assertFalse(i.is_unfinished(FINAL, {1: {"vfat"}, 2: {"ntfs"}}, loader_present=False))
-        self.assertFalse(i.is_unfinished(dict(FINAL, parts=FINAL["parts"][:1]), {}, loader_present=False))
+        self.assertFalse(i.is_unfinished(FINAL, {1: {"vfat"}, 2: {"ntfs"}}, waiting=True))
+        self.assertFalse(i.is_unfinished(dict(FINAL, parts=FINAL["parts"][:1]), {}, waiting=True))
         retyped = dict(FINAL, parts=[dict(FINAL["parts"][0], type=LUKS)] + FINAL["parts"][1:])
-        self.assertFalse(i.is_unfinished(retyped, {}, loader_present=False))
+        self.assertFalse(i.is_unfinished(retyped, {}, waiting=True))
 
     def test_candidates_use_the_loader_state(self):
         sig = lambda dev: set()
-        for present, want in [(False, [GPT_DISK]), (True, [])]:
-            with self.subTest(loader=present):
+        for present, want in [("waiting", [(GPT_DISK, "5")]), ("finished", []), (None, [])]:
+            with self.subTest(loader=present), patch.object(i, "generation", return_value="5"), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(i.unfinished_candidates([GPT_DISK], None, table=lambda p: FINAL, signatures=sig,
                                                          loader=lambda dev: present), want)
 
@@ -737,6 +761,119 @@ class LoaderLastTests(unittest.TestCase):
         self.assertLess(sync, loader)
         self.assertLess(loader, entry)
         self.assertNotIn("BOOTX64.EFI", body)  # the install flow never names the loader itself
+
+
+@unittest.skipUnless(all(map(i.shutil.which, ("mkfs.fat", "mcopy", "mmd", "mren", "mdir"))), "needs mtools and dosfstools")
+class ProofTests(unittest.TestCase):
+    """Menu 9 offers a drive only when it is proven that the install on it never finished. The boot partitions are image
+    files made with the installer's own steps."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.esp = str(self.tmp / "esp.img")
+        tree = self.tmp / "out/esp"
+        for f in ("EFI/BOOT/BOOTX64.EFI", "anathema/xkernel", "anathema/xkc.bin"):
+            (tree / f).parent.mkdir(parents=True, exist_ok=True)
+            (tree / f).write_bytes(b"x" * 5000)
+        uuid = "11111111-2222-3333-4444-555555555555"
+        (self.tmp / "out/volume-uuid").write_text(uuid + "\n")
+        (tree / "anathema/xargs.txt").write_text("boot-uuid=" + uuid)
+        self.digest = i.hashlib.sha256(b"x" * 5000).hexdigest()
+        # the installer's own steps make the boot partition, up to the moment before the loader gets its name
+        with patch.object(i, "confirm_drive"), patch.object(i, "note"), contextlib.redirect_stdout(io.StringIO()), \
+             patch.object(i, "copy_verified", lambda src, dst, size: i.shutil.copyfile(src, dst)):
+            i.populate(self.esp, self.tmp / "out", {}, "1")
+
+    def finish(self):
+        with patch.object(i, "confirm_drive"), patch.object(i, "note"):
+            i.install_loader(self.esp, self.digest, {}, "1")
+
+    def offered(self, table=FINAL):
+        said = io.StringIO()
+        with patch.object(i, "partition", lambda path, n: self.esp), patch.object(i, "generation", return_value="5"), contextlib.redirect_stdout(said):
+            found = i.unfinished_candidates([GPT_DISK], None, table=lambda p: table, signatures=lambda d: set())
+        return bool(found), said.getvalue()
+
+    def assert_kept(self, why):
+        offered, said = self.offered()
+        self.assertFalse(offered, why)
+        self.assertIn("looks like a finished install with a damaged boot partition", said)
+        self.assertIn("nothing was changed", said)
+
+    # still offered, as before
+    def test_cut_before_the_loader_got_its_name(self):
+        self.assertEqual(self.offered(), (True, ""))
+
+    def test_cut_in_the_graphical_installer(self):
+        mt = lambda cmd, *a: i.sp.run([cmd, "-i", self.esp, *a], check=True)
+        i.sp.run(["mdeltree", "-i", self.esp, "::EFI"], check=True)
+        mt("mmd", "::anathema/loader-pending", "::anathema/loader-pending/BOOT")
+        self.assertEqual(self.offered(), (True, ""))
+        # both names there: the cut came in the middle of the rename, the install is finished
+        mt("mmd", "::EFI", "::EFI/BOOT")
+        mt("mcopy", str(self.tmp / "out/esp/EFI/BOOT/BOOTX64.EFI"), "::EFI/BOOT/BOOTX64.EFI")
+        self.assertEqual(self.offered(), (False, ""))
+        # and it stays that way when the loader is lost later
+        mt("mren", "::EFI/BOOT/BOOTX64.EFI", "::EFI/BOOT/OLD.EFI")
+        self.assert_kept("a leftover waiting folder is no proof once there is an EFI folder")
+
+    def test_three_partitions_are_offered_whatever_the_boot_partition_looks_like(self):
+        Path(self.esp).write_bytes(bytes(512))
+        self.assertEqual(self.offered(HALFWAY), (True, ""))
+
+    # never offered
+    def test_finished(self):
+        self.finish()
+        self.assertEqual(self.offered(), (False, ""))
+
+    def test_boot_sector_lost(self):
+        self.finish()
+        with open(self.esp, "r+b") as f:
+            f.write(bytes(512))
+        self.assert_kept("the boot sector is gone")
+
+    def test_folder_lost(self):
+        self.finish()
+        with open(self.esp, "r+b") as f:
+            b = f.read(64)
+            f.seek((int.from_bytes(b[14:16], "little") + b[16] * int.from_bytes(b[36:40], "little")) * 512)
+            f.write(bytes(512))
+        self.assert_kept("the root folder is gone")
+
+    def test_loader_renamed_or_deleted_by_the_user(self):
+        self.finish()
+        i.sp.run(["mren", "-i", self.esp, "::EFI/BOOT/BOOTX64.EFI", "::EFI/BOOT/BOOTX64.OLD"], check=True)
+        self.assert_kept("the loader was renamed")
+        i.sp.run(["mdel", "-i", self.esp, "::EFI/BOOT/BOOTX64.OLD"], check=True)
+        self.assert_kept("the loader was deleted")
+
+    def test_an_update_cut_while_it_replaces_the_loader(self):
+        # anathema-update and the loader's own roll back use BOOTX64.EFI.new and .prev, never an installer's waiting name
+        self.finish()
+        for name in ("prev", "new"):
+            i.sp.run(["mcopy", "-i", self.esp, str(self.tmp / "out/esp/EFI/BOOT/BOOTX64.EFI"), f"::EFI/BOOT/BOOTX64.EFI.{name}"], check=True)
+        i.sp.run(["mdel", "-i", self.esp, "::EFI/BOOT/BOOTX64.EFI"], check=True)
+        self.assert_kept("the old loader is .prev, the new one still .new")
+
+    def test_a_build_partition_beside_final_types_is_not_proof(self):
+        # not a state the installer makes: whoever made it may be using the macOS partition
+        for n, kind in enumerate(i.FINAL_TYPES):
+            parts = [dict(p, type=kind) if k == n else p for k, p in enumerate(HALFWAY["parts"])]
+            self.assertFalse(self.offered(dict(HALFWAY, parts=parts))[0])
+
+    def test_erase_looks_again(self):
+        self.finish()
+        calls = []
+        with patch.object(i, "disks", return_value=[GPT_DISK]), patch.object(i, "live_disk_or_none", return_value=None), \
+             patch.object(i, "unfinished_candidates", return_value=[(GPT_DISK, "5")]), patch.object(i, "generation", return_value="5"), \
+             patch.object(i, "gpt", return_value=FINAL), patch.object(i, "partition_signatures", return_value=set()), \
+             patch.object(i, "partition", lambda path, n: self.esp), patch.object(i, "release_build_area"), patch.object(i, "note"), \
+             patch.object(i, "run", side_effect=lambda *a, **k: calls.append(a)), contextlib.redirect_stdout(io.StringIO()), \
+             patch("builtins.input", side_effect=["nvme0n1", "ERASE UNFINISHED nvme0n1 123456"]):
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                i.erase_unfinished()
+        self.assertEqual(calls, [])
 
 
 class ProcessorTests(unittest.TestCase):
