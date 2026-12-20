@@ -21,6 +21,8 @@ pub enum SimNet {
     B43,
     /// no cable and a chip only Broadcom's closed driver knows
     Wl,
+    /// no cable and an adapter whose driver gave it up while starting (made-up data: an Intel 3168 without firmware)
+    DeadWifi,
     /// no network hardware that works at all
     Nothing,
     /// no cable; an iPhone on a USB cable that has not been told to trust this PC yet
@@ -80,6 +82,7 @@ impl Scenario {
                         "nodns" => SimNet::NoDns,
                         "b43" => SimNet::B43,
                         "wl" => SimNet::Wl,
+                        "deadwifi" => SimNet::DeadWifi,
                         "none" => SimNet::Nothing,
                         "iphone" => SimNet::Iphone,
                         _ => return Err(format!("unknown net scenario {v}")),
@@ -266,7 +269,7 @@ impl Platform for Sim {
             SimNet::Wired | SimNet::NoDhcp | SimNet::Blocked | SimNet::NoDns => vec![wired(true), wifi()],
             SimNet::Wifi => vec![wired(false), wifi()],
             SimNet::B43 if self.b43_fetched.load(Ordering::SeqCst) => vec![wired(false), Iface { driver: "b43".into(), ..wifi() }],
-            SimNet::B43 | SimNet::Wl => vec![wired(false)],
+            SimNet::B43 | SimNet::Wl | SimNet::DeadWifi => vec![wired(false)],
             SimNet::Nothing => vec![],
             SimNet::Iphone => vec![Iface { name: "eth1".into(), kind: IfKind::Tether, carrier: false, driver: "ipheth".into() }],
         }
@@ -295,6 +298,11 @@ impl Platform for Sim {
         match self.sc.net {
             SimNet::B43 if !self.b43_fetched.load(Ordering::SeqCst) => vec![WifiGap::NeedsB43Firmware { chip: "Broadcom BCM4322".into(), legacy: false }],
             SimNet::Wl => vec![WifiGap::NoDriver { chip: "Broadcom BCM4360".into() }],
+            SimNet::DeadWifi => vec![WifiGap::DidNotStart {
+                chip: "Intel 8086:24fb".into(),
+                driver: Some("iwlwifi".into()),
+                kernel: vec!["[    4.120000] iwlwifi 0000:02:00.0: no suitable firmware found!".into(), "[    4.120100] iwlwifi 0000:02:00.0: probe with driver iwlwifi failed with error -2".into()],
+            }],
             _ => vec![],
         }
     }
