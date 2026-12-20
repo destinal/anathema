@@ -94,8 +94,10 @@ fn wait_for(path: &Path) -> Result<(), String> {
 
 fn write_gpt(dev: &File, sectors: u64, parts: &[GptPart], disk_guid: [u8; 16]) -> Result<(), String> {
     let (front, back) = gpt(sectors, disk_guid, parts);
-    // sector 0 is never written: it holds another system's boot code on a drive that has one
-    dev.write_all_at(&front[512..], 512).map_err(err("writing the partition table"))?;
+    // a whole drive that was just erased: sector 0 is ours to write, and the protective MBR in it is what makes the
+    // kernel read the table at all (a table without it shows no partitions). A drive that keeps other systems never
+    // comes through here: `write_table` leaves its sector 0 alone.
+    dev.write_all_at(&front, 0).map_err(err("writing the partition table"))?;
     dev.write_all_at(&back, (sectors - 33) * SECTOR).map_err(err("writing the backup partition table"))?;
     dev.sync_all().map_err(err("flushing"))?;
     reread(dev);
