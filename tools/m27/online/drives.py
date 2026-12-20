@@ -74,11 +74,11 @@ def make_gpt_with_free_space(path):
 
 
 def odd_sector0(path):
-    """Boot code, and a protective entry that says another size than sgdisk writes. Returns sector 0 as it is now."""
+    """Boot code, and a protective entry that says 0xFFFFFFFF, which sgdisk 1.0.10 replaces by the real size when it saves. Returns sector 0 as it is now."""
     with open(path, "r+b") as f:
         f.write(bytes(range(1, 241)) * 1 + b"BOOTCODE-OF-ANOTHER-SYSTEM".ljust(200, b"."))
         f.seek(446 + 12)
-        f.write((0x1000).to_bytes(4, "little"))
+        f.write((0xFFFFFFFF).to_bytes(4, "little"))
         f.seek(0)
         return f.read(512)
 
