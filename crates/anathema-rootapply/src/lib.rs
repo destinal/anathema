@@ -758,11 +758,10 @@ impl Applier {
         }
         say(&format!("KeyboardSetupAssistant: {}", self.t.list(&cs).into_iter().filter(|x| x.starts_with("KeyboardSetupAssistant.app")).collect::<Vec<_>>().join(" ")));
 
-        say("== fix273sa: siriactionsd off for the user");
-        let du = "/private/var/db/com.apple.xpc.launchd/disabled.501.plist";
-        let dub = du.trim_end_matches(".plist");
-        self.defaults(dub, "com.apple.siriactionsd", Value::Boolean(true))?;
+        // off for every account, not only uid 501: see guest/apply.sh
+        say("== fix273sa, fix273dd: user services that can't work here, off for every account");
         for j in [
+            "com.apple.siriactionsd",
             "com.apple.identityservicesd",
             "com.apple.imagent",
             "com.apple.findmy.findmylocateagent",
@@ -771,10 +770,8 @@ impl Applier {
             "com.apple.AirPlayUIAgent",
             "com.apple.sirittsd",
         ] {
-            self.defaults(dub, j, Value::Boolean(true))?;
+            self.off(&format!("{la}/{j}.plist"))?;
         }
-        self.t.chown(du, 0, 0);
-        self.t.chmod(du, 0o644);
 
         // Control Center (clock, icons) waits for it through calaccessd and communicationtrustd, and it waits for dasd for
         // good. Why this one and not dasd or ospredictiond: see guest/apply.sh.
@@ -810,7 +807,10 @@ impl Applier {
             self.t.chmod(m, 0o755);
             // the blank target disk must not raise "not readable" behind the installer; install-to-disk.sh
             // takes this key out of the installed copy
-            self.defaults(dub, "com.apple.DiskArbitrationAgent", Value::Boolean(true))?;
+            let du = "/private/var/db/com.apple.xpc.launchd/disabled.501.plist";
+            self.defaults(du.trim_end_matches(".plist"), "com.apple.DiskArbitrationAgent", Value::Boolean(true))?;
+            self.t.chown(du, 0, 0);
+            self.t.chmod(du, 0o644);
             say(&format!("installed {}/M27Installer.app and its agent", rel(m)));
         }
 

@@ -330,26 +330,26 @@ KSA=$MP/System/Library/CoreServices/KeyboardSetupAssistant.app
 [ -d "$KSA" ] && /bin/mv "$KSA" "$KSA.disabled-by-anathema"   # same name as usb/fix-usb/pay/apply.sh
 say "KeyboardSetupAssistant: $(/bin/ls -d "$MP"/System/Library/CoreServices/KeyboardSetupAssistant.app* 2>/dev/null)"
 
-say "== fix273sa: siriactionsd off for the user"
+say "== fix273sa: siriactionsd off for every account"
 # siriactionsd (Shortcuts) checks that its sandbox took effect and exits 1 when it didn't, which is always here
 # (sandbox_init is a no-op). launchd keeps respawning it, and ControlCenter's main thread blocks in a synchronous
 # VoiceShortcutClient call (menuBarWorkflows) while building its main menu, so it never places the clock or the
-# Control Center item. Disabled, the lookup fails at once and ControlCenter carries on. Shortcuts can't run anyway.
-DU=$MP/private/var/db/com.apple.xpc.launchd/disabled.501.plist
-/usr/bin/defaults write "${DU%.plist}" com.apple.siriactionsd -bool true
+# Control Center item. Without the job the lookup fails at once and ControlCenter carries on. Shortcuts can't run
+# anyway. The job file is moved instead of disabled in disabled.501.plist, which covers the first account only:
+# ControlCenter asks at each account's first login, so every further account had no clock.
+off $LA/com.apple.siriactionsd.plist
 # fix273dd: Tahoe stand-ins that call Swift/ObjC API 27.3 removed (weak imports bound to NULL, removed selectors) and
 # crash-loop from login on. None can work here anyway: they need an Apple Account, push or iCloud (Messages, FaceTime,
-# Find My), or only follow up on software updates, which are blocked. Disabled, clients get a failed lookup instead.
+# Find My), or only follow up on software updates, which are blocked. Off for every account, like siriactionsd, clients
+# get a failed lookup instead.
 # sirittsd (Siri voices; none are installed, and say doesn't use it) misses 17 Swift imports and 14 XPC handlers.
 # AirPlayUIAgent too: its only missing import (FigVirtualDisplayServerCGVDStart) has no same-signature 27.3 twin we
 # could vouch for, and the AirPlay receiver is off.
 for j in com.apple.identityservicesd com.apple.imagent com.apple.findmy.findmylocateagent \
 	com.apple.icloud.searchpartyuseragent com.apple.SoftwareUpdateNotificationManager com.apple.AirPlayUIAgent \
 	com.apple.sirittsd; do
-	/usr/bin/defaults write "${DU%.plist}" $j -bool true
+	off $LA/$j.plist
 done
-/usr/sbin/chown 0:0 "$DU"; /bin/chmod 644 "$DU"
-say "disabled.501: $(/usr/bin/plutil -p "$DU" | /usr/bin/tr -d '\n')"
 
 say "== CMFSyncAgent off: Control Center waits for it"
 # Control Center's main thread waits for calaccessd, that one for communicationtrustd, that one for CMFSyncAgent, and

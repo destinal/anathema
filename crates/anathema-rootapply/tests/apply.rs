@@ -56,6 +56,18 @@ fn names(v: &Value, key: &str) -> Vec<String> {
     v.as_dictionary().unwrap().get(key).unwrap().as_array().unwrap().iter().map(|x| x.as_string().unwrap().to_string()).collect()
 }
 
+/// user services moved aside for every account, as in guest/apply.sh
+const USER_SERVICES_OFF: [&str; 8] = [
+    "com.apple.siriactionsd",
+    "com.apple.identityservicesd",
+    "com.apple.imagent",
+    "com.apple.findmy.findmylocateagent",
+    "com.apple.icloud.searchpartyuseragent",
+    "com.apple.SoftwareUpdateNotificationManager",
+    "com.apple.AirPlayUIAgent",
+    "com.apple.sirittsd",
+];
+
 #[test]
 fn applies_like_apply_sh() {
     let work = tmpdir("t");
@@ -82,6 +94,9 @@ fn applies_like_apply_sh() {
     }
     put(&tree, "System/Library/LaunchAgents/com.apple.ReportCrash.plist", b"x");
     put(&tree, "System/Library/LaunchAgents/com.apple.cmfsyncagent.plist", b"x");
+    for j in USER_SERVICES_OFF {
+        put(&tree, &format!("System/Library/LaunchAgents/{j}.plist"), b"x");
+    }
     put(&tree, "System/Library/Audio/Plug-Ins/HAL/MacAudio.driver/Contents/Info.plist", b"x");
 
     put(&pay, "cache/System/Library/dyld/dyld_shared_cache_x86_64", b"patched");
@@ -144,6 +159,14 @@ fn applies_like_apply_sh() {
     // left on, it stops the menu bar clock
     assert!(tree.join("System/Library/LaunchAgents/com.apple.cmfsyncagent.plist.off").exists());
     assert!(!tree.join("System/Library/LaunchAgents/com.apple.cmfsyncagent.plist").exists());
+    // off for every account (siriactionsd stops an account's Control Center at its first login), nothing kept per user
+    for j in USER_SERVICES_OFF {
+        assert!(tree.join(format!("System/Library/LaunchAgents/{j}.plist.off")).exists(), "{j}");
+        assert!(!tree.join(format!("System/Library/LaunchAgents/{j}.plist")).exists(), "{j}");
+        let sh = include_str!("../../../tools/m27/r273/pipeline/guest/apply.sh");
+        assert!(sh.contains(j), "{j} is not in guest/apply.sh");
+    }
+    assert!(!tree.join("private/var/db/com.apple.xpc.launchd/disabled.501.plist").exists());
     assert!(tree.join("System/Library/Audio/Plug-Ins/HAL/MacAudio.driver.disabled-by-anathema/Contents/Info.plist").exists());
     assert!(!tree.join("System/Library/Audio/Plug-Ins/HAL/MacAudio.driver").exists());
     let sh = fs::read_to_string(tree.join("usr/local/sbin/anathema-bootfix")).unwrap();

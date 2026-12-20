@@ -33,13 +33,13 @@ done
 # (Initialize... would open Disk Utility behind the installer). DiskArbitrationAgent posts that dialog.
 DU=$MP/private/var/db/com.apple.xpc.launchd/disabled.501.plist
 /usr/bin/defaults write "${DU%.plist}" com.apple.DiskArbitrationAgent -bool true
-# siriactionsd exits without a sandbox and ControlCenter hangs waiting on it (pipeline fix273sa); kept on installs
-/usr/bin/defaults write "${DU%.plist}" com.apple.siriactionsd -bool true
-# crash-looping stand-ins that need an Apple Account, push or iCloud (pipeline fix273dd)
-for j in com.apple.identityservicesd com.apple.imagent com.apple.findmy.findmylocateagent \
+# siriactionsd exits without a sandbox and ControlCenter hangs waiting on it (pipeline fix273sa); the others crash-loop
+# and need an Apple Account, push or iCloud (pipeline fix273dd). Off for every account, and kept on installs.
+for j in com.apple.siriactionsd com.apple.identityservicesd com.apple.imagent com.apple.findmy.findmylocateagent \
 	com.apple.icloud.searchpartyuseragent com.apple.SoftwareUpdateNotificationManager com.apple.AirPlayUIAgent \
 	com.apple.sirittsd; do
-	/usr/bin/defaults write "${DU%.plist}" $j -bool true
+	A=$MP/System/Library/LaunchAgents/$j.plist
+	if [ -f "$A" ]; then /bin/mv "$A" "$A.off" && echo "off $j"; fi
 done
 /usr/sbin/chown 0:0 "$DU"; /bin/chmod 644 "$DU"
 # loginwindow opens Keyboard Setup Assistant for every keyboard it can't identify, which on a PC is nearly all of

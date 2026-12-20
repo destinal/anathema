@@ -118,8 +118,8 @@ third byte layout, so it will not match the Mac's old file either. Needs a VM bo
 
 `anathema-media root-apply` (crate `crates/anathema-rootapply`) does on an extracted root tree what
 `guest/apply.sh` and the user part of `guest/inst.sh` do inside the helper VM: dslocal users and groups (the login
-user, admin membership, ShadowHashData from the payload creds), launchd `disabled.plist` and `disabled.501.plist`,
-the defaults/PlistBuddy edits, the aot list (`list.tsv`), the patched binaries with their modes and owners, and the
+user, admin membership, ShadowHashData from the payload creds), launchd `disabled.plist`, the launchd jobs moved to
+`.off`, the defaults/PlistBuddy edits, the aot list (`list.tsv`), the patched binaries with their modes and owners, and the
 wallpaper index. It runs as an ordinary user on Linux, macOS or Windows and handles binary and XML plists.
 
     anathema-media root-apply <TREE> <PAYLOAD> --manifest apply.jsonl \

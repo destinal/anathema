@@ -72,7 +72,7 @@ Use a new `NAME` when other overlays are backed by `$NAME.target.qcow2` on the Q
 ## Result (2026-12-10, fix273)
 
 Steps 50 to 90 rebuilt with fix273cs (secure cursor), fix273mb (legacy menu bar), fix273ksa (Keyboard Setup Assistant
-parked), fix273cc (ControlCenter stand-in imports) and fix273sa (siriactionsd off for uid 501) folded in. The first
+parked), fix273cc (ControlCenter stand-in imports) and fix273sa (siriactionsd off) folded in. The first
 boot reaches the desktop with the Finder menu bar, Wi-Fi, Control Center, the clock and the Dock, no hand fixes.
 
 ## Result (2026-12-07)
