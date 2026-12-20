@@ -1290,12 +1290,13 @@ fn refusal_text(r: &Refusal) -> String {
     match r {
         Refusal::BootMedium => "This is the installer’s own USB drive.".into(),
         Refusal::External => "This is a removable drive. macOS goes on an internal drive, or on an empty USB drive.".into(),
-        Refusal::UsbNotEmpty => "There are files on this USB drive. Only an empty USB drive can be used: macOS would erase them.".into(),
+        Refusal::UsbNotEmpty => "This USB drive isn’t empty. The easiest way is to use a new, empty one. To use this one, first save what you need from it, then overwrite the whole drive with zeros on another computer. Deleting the files or formatting it isn’t enough.".into(),
         Refusal::TooSmall { need } => format!("Use a drive of {} or larger.", human_size(*need)),
         Refusal::ReadOnly => "This drive can’t be written to right now. It may be read-only.".into(),
         Refusal::Sector(_) => "This drive uses a sector size the installer can’t write.".into(),
         Refusal::InUse => "This drive is in use.".into(),
         Refusal::NoSerial => "This drive can’t be identified reliably.".into(),
+        Refusal::SameSerial => "Another drive here has the same serial number. Unplug one of the two, then choose Look again.".into(),
     }
 }
 
