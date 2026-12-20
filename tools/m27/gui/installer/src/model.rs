@@ -99,7 +99,21 @@ pub fn no_wifi_adapter_text() -> String {
     format!("No Wi-Fi adapter was found in this PC. {WITHOUT_WIFI}")
 }
 
+impl WifiState {
+    /// The gaps the screen shows. Without the firmware pack most adapters cannot start, and that is the reason to
+    /// give: "didn't start" and "firmware is not on this installer" would only hide it.
+    pub fn shown_gaps(&self) -> Vec<&WifiGap> {
+        self.gaps.iter().filter(|g| self.pack == WifiPack::Present || !g.may_still_start()).collect()
+    }
+}
+
 impl WifiGap {
+    /// Whether this is a state a starting driver also passes through (no driver yet, or a driver without an
+    /// interface yet), as opposed to a chip that is known not to work here.
+    pub fn may_still_start(&self) -> bool {
+        matches!(self, WifiGap::DidNotStart { .. } | WifiGap::MissingFirmware { .. })
+    }
+
     /// Heading and text for an adapter that was found and did not start; None for the other gaps.
     pub fn did_not_start_text(&self) -> Option<(&'static str, String)> {
         let WifiGap::DidNotStart { chip, .. } = self else { return None };

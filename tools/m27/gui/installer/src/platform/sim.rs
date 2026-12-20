@@ -23,6 +23,8 @@ pub enum SimNet {
     Wl,
     /// no cable and an adapter whose driver gave it up while starting (made-up data: an Intel 3168 without firmware)
     DeadWifi,
+    /// no cable and a working adapter whose driver is still starting at the first look
+    SlowWifi,
     /// no network hardware that works at all
     Nothing,
     /// no cable; an iPhone on a USB cable that has not been told to trust this PC yet
@@ -93,6 +95,7 @@ impl Scenario {
                         "b43" => SimNet::B43,
                         "wl" => SimNet::Wl,
                         "deadwifi" => SimNet::DeadWifi,
+                        "slowwifi" => SimNet::SlowWifi,
                         "none" => SimNet::Nothing,
                         "iphone" => SimNet::Iphone,
                         _ => return Err(format!("unknown net scenario {v}")),
@@ -138,6 +141,8 @@ pub struct Sim {
     asking: Mutex<std::collections::HashSet<String>>,
     wifi_joined: AtomicBool,
     b43_fetched: AtomicBool,
+    /// how often the Wi-Fi gaps were looked at
+    pub gap_looks: std::sync::atomic::AtomicUsize,
     static_ok: AtomicBool,
     dir: PathBuf,
     power: Mutex<Option<bool>>,
@@ -168,7 +173,7 @@ impl Sim {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("anathema-installer-sim-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::create_dir_all(&dir);
-        Sim { unplugged: AtomicBool::new(sc.battery), sc, no_link: AtomicBool::new(false), no_answer: AtomicBool::new(false), no_internet: dir.join("no-internet"), asking: Mutex::default(), wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), beside: std::sync::atomic::AtomicUsize::new(0), unfinished_erased: std::sync::atomic::AtomicUsize::new(0), saved_logs: Mutex::new(Vec::new()), speed: std::sync::atomic::AtomicUsize::new(100) }
+        Sim { unplugged: AtomicBool::new(sc.battery), sc, no_link: AtomicBool::new(false), no_answer: AtomicBool::new(false), no_internet: dir.join("no-internet"), asking: Mutex::default(), wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), gap_looks: std::sync::atomic::AtomicUsize::new(0), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), beside: std::sync::atomic::AtomicUsize::new(0), unfinished_erased: std::sync::atomic::AtomicUsize::new(0), saved_logs: Mutex::new(Vec::new()), speed: std::sync::atomic::AtomicUsize::new(100) }
     }
     fn pause(&self, secs: f64) {
         // the UI's waiting states should be seen, but tests should not crawl
@@ -311,6 +316,8 @@ impl Platform for Sim {
         match self.sc.net {
             SimNet::Wired | SimNet::NoDhcp | SimNet::Blocked | SimNet::NoDns => vec![wired(true), wifi()],
             SimNet::Wifi => vec![wired(false), wifi()],
+            SimNet::SlowWifi if self.gap_looks.load(Ordering::SeqCst) >= 2 => vec![wired(false), wifi()],
+            SimNet::SlowWifi => vec![wired(false)],
             SimNet::B43 if self.b43_fetched.load(Ordering::SeqCst) => vec![wired(false), Iface { driver: "b43".into(), ..wifi() }],
             SimNet::B43 | SimNet::Wl | SimNet::DeadWifi => vec![wired(false)],
             SimNet::Nothing => vec![],
@@ -347,10 +354,15 @@ impl Platform for Sim {
     fn release(&self, iface: &str) {
         self.asking.lock().unwrap().remove(iface);
     }
+    fn wifi_settle(&self) -> Duration {
+        Duration::from_millis(5)
+    }
     fn wifi_gaps(&self) -> Vec<WifiGap> {
+        self.gap_looks.fetch_add(1, Ordering::SeqCst);
         match self.sc.net {
             SimNet::B43 if !self.b43_fetched.load(Ordering::SeqCst) => vec![WifiGap::NeedsB43Firmware { chip: "Broadcom BCM4322".into(), legacy: false }],
             SimNet::Wl => vec![WifiGap::NoDriver { chip: "Broadcom BCM4360".into() }],
+            SimNet::SlowWifi if self.gap_looks.load(Ordering::SeqCst) < 2 => vec![WifiGap::MissingFirmware { chip: "Intel 8086:24fb".into() }],
             SimNet::DeadWifi => vec![WifiGap::DidNotStart {
                 chip: "Intel 8086:24fb".into(),
                 driver: Some("iwlwifi".into()),

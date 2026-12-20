@@ -1209,6 +1209,31 @@ fn an_adapter_that_did_not_start_gets_its_own_sentence_and_its_lines_in_the_log(
     assert!(log.contains("wifi: kernel: [    4.120000] iwlwifi 0000:02:00.0: no suitable firmware found!"), "{log}");
     // told once, not at every look
     assert_eq!(log.matches("was found but did not start").count(), 1);
+    // and not at the first look: the adapter had three more looks, seconds apart on a real PC, to come up
+    assert!(st.sim.gap_looks.load(Ordering::SeqCst) >= 4);
+}
+
+#[test]
+fn an_adapter_whose_driver_is_still_starting_is_not_said_to_have_failed() {
+    let mut st = stage("net=slowwifi,speed=900");
+    st.wait("the scan", |s| s.net.phase == NetPhase::Offline && !s.net.wifi.nets.is_empty()).unwrap();
+    let w = st.app.backend.state(|s| s.net.wifi.clone());
+    assert!(w.gaps.is_empty() && w.iface.is_some(), "{w:?}");
+    let log = log_text(&st);
+    assert!(!log.contains("did not start") && !log.contains("its firmware did not load"), "{log}");
+}
+
+#[test]
+fn a_missing_firmware_pack_is_the_reason_given_not_the_adapter_that_could_not_start_without_it() {
+    let mut st = stage("net=deadwifi,nopack,speed=900");
+    st.wait("the look for Wi-Fi", |s| s.net.phase == NetPhase::Offline && !s.net.wifi.gaps.is_empty()).unwrap();
+    let w = st.app.backend.state(|s| s.net.wifi.clone());
+    assert_eq!(w.pack, WifiPack::Missing);
+    assert!(w.shown_gaps().is_empty(), "the pack notice stands alone: {:?}", w.shown_gaps());
+    // a chip that is known not to work here is still named
+    let mut wl = stage("net=wl,nopack,speed=900");
+    wl.wait("the look for Wi-Fi", |s| s.net.phase == NetPhase::Offline && !s.net.wifi.gaps.is_empty()).unwrap();
+    assert_eq!(wl.app.backend.state(|s| s.net.wifi.shown_gaps().len()), 1);
 }
 
 #[test]

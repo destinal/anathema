@@ -282,7 +282,7 @@ impl App {
 
         w::rule(ui);
         w::text_nowrap(ui, Type::SysHeading, INK, "Wi-Fi");
-        for gap in &n.wifi.gaps {
+        for gap in n.wifi.shown_gaps() {
             self.wifi_gap(ui, gap, &n);
         }
         if let Some(e) = &n.wifi.error {
