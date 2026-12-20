@@ -923,7 +923,7 @@ impl App {
                         Some(l) => w::para(ui, Type::Body, INK2, format!("macOS goes into {} of {what}: {} for macOS, and the rest is working space while installing, which is free again afterwards.", human_size(region.size), human_size(l.macos))),
                         None => w::para(ui, Type::Body, INK2, format!("macOS goes into {} of {what}.", human_size(region.size))),
                     };
-                    w::para(ui, Type::Body, INK2, "When it is done the PC opens macOS once. After that it starts what it always did; to open macOS again, choose it in the PC’s boot menu (F12 on most PCs).");
+                    w::para(ui, Type::Body, INK2, "macOS starts now, once, when this is done. Later, pick it in your PC’s boot menu (F12 on most PCs). The PC keeps starting what it always did.");
                     if let Some(warn) = self.wont_start() {
                         w::para(ui, Type::Body, INK, format!("Remember: {} The installation goes ahead all the same.", warn.short));
                     }

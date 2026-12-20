@@ -1,7 +1,9 @@
-//! A UEFI boot entry for the new installation, as the firmware's own variables. The rule is the text installer's
-//! (installer.py, boot_entry): add an entry for the new boot partition and make it the next boot only (BootNext).
-//! BootOrder and every other system's entries are never read for their contents and never written. The removable
-//! path on the boot partition stays the fallback when the firmware forgets the entry.
+//! A UEFI boot entry for the new installation, as the firmware's own variables. Add an entry for the new boot
+//! partition, make it the next boot only (BootNext), and put it at the END of BootOrder so that it is listed in the
+//! PC's boot menu afterwards. Nothing that was in BootOrder is moved or removed and ours is never first, so the PC
+//! keeps starting what it always started. Other systems' entries are only read, to find ours again (same label, same
+//! partition id), and never written. The removable path on the boot partition stays the fallback when the firmware
+//! forgets the entry.
 
 use crate::gpt::SECTOR;
 
@@ -17,6 +19,46 @@ pub fn entry_file(number: u16) -> String {
 
 pub fn next_file() -> String {
     format!("BootNext-{GLOBAL_VARIABLE}")
+}
+
+pub fn order_file() -> String {
+    format!("BootOrder-{GLOBAL_VARIABLE}")
+}
+
+/// The numbers in a BootOrder variable as read from its efivarfs file (four bytes of attributes, then 16-bit numbers).
+pub fn parse_order(file: &[u8]) -> Option<Vec<u16>> {
+    let v = file.get(4..)?;
+    (v.len() % 2 == 0).then(|| v.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+}
+
+pub fn order_bytes(order: &[u16]) -> Vec<u8> {
+    order.iter().flat_map(|n| n.to_le_bytes()).collect()
+}
+
+/// The order with our entry added at the end: everything that was there stays where it was, in its place, and our
+/// number is added only if it is not listed already.
+pub fn order_with(existing: &[u16], number: u16) -> Vec<u16> {
+    let mut o = existing.to_vec();
+    if !o.contains(&number) {
+        o.push(number);
+    }
+    o
+}
+
+/// True when an efivarfs file (attributes first) is the entry this installer made for that partition: our label and
+/// the partition's unique id in its hard drive node.
+pub fn is_ours(file: &[u8], label: &str, unique: [u8; 16]) -> bool {
+    let Some(o) = file.get(4..) else { return false };
+    if o.len() < 6 {
+        return false;
+    }
+    let want: Vec<u8> = label.encode_utf16().chain([0]).flat_map(|u| u.to_le_bytes()).collect();
+    let rest = &o[6..];
+    if rest.len() < want.len() || rest[..want.len()] != want[..] {
+        return false;
+    }
+    let list = &rest[want.len()..];
+    list.len() >= 40 && list[..4] == [4, 1, 42, 0] && list[24..40] == unique
 }
 
 /// The lowest entry number no existing `Boot####` variable uses, from the names in the efivarfs folder.
@@ -112,6 +154,31 @@ mod tests {
         let path: Vec<u16> = list[46..42 + file_len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         assert_eq!(String::from_utf16(&path[..path.len() - 1]).unwrap(), LOADER_PATH);
         assert_eq!(*path.last().unwrap(), 0);
+    }
+
+    #[test]
+    fn our_entry_goes_to_the_end_of_the_order_and_nothing_else_moves() {
+        // Windows first, then a Linux entry: ours is added last
+        assert_eq!(order_with(&[3, 0, 7], 5), vec![3, 0, 7, 5]);
+        // an order that already lists ours is not changed
+        assert_eq!(order_with(&[3, 5, 0], 5), vec![3, 5, 0]);
+        // read from and written to the variable's own format
+        let file = variable(&order_bytes(&[3, 0, 7]));
+        assert_eq!(parse_order(&file), Some(vec![3, 0, 7]));
+        assert_eq!(parse_order(&[7, 0, 0, 0, 1]), None, "an odd length is not an order");
+        assert_eq!(order_bytes(&order_with(&parse_order(&file).unwrap(), 5)), vec![3, 0, 0, 0, 7, 0, 5, 0]);
+        let first = order_with(&[], 5);
+        assert_eq!(first, vec![5]);
+    }
+
+    #[test]
+    fn our_own_entry_is_found_again_by_label_and_partition_id_only() {
+        let uniq = [9u8; 16];
+        let ours = variable(&load_option("Anathema", 3, 2048, 1024, uniq, LOADER_PATH));
+        assert!(is_ours(&ours, "Anathema", uniq));
+        assert!(!is_ours(&ours, "Anathema", [8u8; 16]), "another partition");
+        assert!(!is_ours(&variable(&load_option("Windows Boot Manager", 3, 2048, 1024, uniq, LOADER_PATH)), "Anathema", uniq), "another label");
+        assert!(!is_ours(&[7, 0, 0], "Anathema", uniq) && !is_ours(&[], "Anathema", uniq));
     }
 
     #[test]
