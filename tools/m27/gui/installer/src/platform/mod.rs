@@ -82,6 +82,11 @@ pub trait Platform: Send + Sync {
         Vec::new()
     }
     fn wifi_gaps(&self) -> Vec<WifiGap>;
+    /// How long to wait before looking again at an adapter that has not started: a driver that was loaded a moment
+    /// ago is still fetching its firmware and has no interface yet.
+    fn wifi_settle(&self) -> Duration {
+        Duration::from_secs(2)
+    }
     /// Whether the Wi-Fi firmware pack was found.
     fn wifi_pack(&self) -> WifiPack;
     fn wifi_scan(&self, iface: &str) -> Result<Vec<WifiNet>, String>;

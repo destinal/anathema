@@ -524,7 +524,8 @@ pub fn vendor_name(vendor: u16) -> Option<&'static str> {
 
 /// What the kernel said about the device in a PCI slot: the driver that spoke for it last, and its last lines.
 /// Lines look like "[    4.120000] iwlwifi 0000:02:00.0: no suitable firmware found!". A line that names a network
-/// is left out, though a driver that never started has not seen one.
+/// is left out, though a driver that never started has not seen one, and anything shaped like a hardware address is
+/// masked: people share these logs.
 pub fn kernel_about(lines: &[String], slot: &str) -> (Option<String>, Vec<String>) {
     let about: Vec<&String> = lines.iter().filter(|l| l.contains(slot) && !l.to_lowercase().contains("ssid")).collect();
     let driver = about.iter().rev().find_map(|l| {
@@ -532,8 +533,29 @@ pub fn kernel_about(lines: &[String], slot: &str) -> (Option<String>, Vec<String
         let word = before.rsplit(|c: char| c.is_whitespace() || c == ']').next()?;
         (!word.is_empty() && word != "pci" && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')).then(|| word.to_string())
     });
-    let last = about.iter().rev().take(8).rev().map(|l| l.to_string()).collect();
+    let last = about.iter().rev().take(8).rev().map(|l| mask_macs(l)).collect();
     (driver, last)
+}
+
+/// Replaces everything shaped like a MAC address (six pairs of hex digits with colons between them) by a mask.
+pub fn mask_macs(line: &str) -> String {
+    let b = line.as_bytes();
+    let hex = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_hexdigit());
+    let mac_at = |i: usize| (0..6).all(|k| hex(i + 3 * k) && hex(i + 3 * k + 1) && (k == 5 || b.get(i + 3 * k + 2) == Some(&b':')));
+    let (mut out, mut i) = (String::new(), 0);
+    while i < b.len() {
+        // not in the middle of a longer run of pairs (a PCI slot such as 0000:02:00.0 has too few pairs to match)
+        let fresh = i == 0 || !(b[i - 1].is_ascii_hexdigit() || b[i - 1] == b':');
+        if fresh && mac_at(i) && !hex(i + 17) && b.get(i + 17) != Some(&b':') {
+            out.push_str("xx:xx:xx:xx:xx:xx");
+            i += 17;
+        } else {
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -668,6 +690,20 @@ mod tests {
         let log = gaps[0].log_lines();
         assert_eq!(log[0], "wifi: adapter Intel 8086:24fb was found but did not start (driver: iwlwifi)");
         assert_eq!(log.len(), 4);
+    }
+
+    #[test]
+    fn hardware_addresses_in_kernel_lines_are_masked() {
+        assert_eq!(mask_macs("iwlwifi 0000:02:00.0: base HW address: a4:C3:f0:12:34:56, OTP minor"), "iwlwifi 0000:02:00.0: base HW address: xx:xx:xx:xx:xx:xx, OTP minor");
+        assert_eq!(mask_macs("00:11:22:33:44:55"), "xx:xx:xx:xx:xx:xx");
+        assert_eq!(mask_macs("two: 00:11:22:33:44:55 and 66:77:88:99:aa:bb."), "two: xx:xx:xx:xx:xx:xx and xx:xx:xx:xx:xx:xx.");
+        // a PCI slot, a time and a longer run of pairs are not addresses
+        for same in ["[    4.120000] iwlwifi 0000:02:00.0: loaded firmware version 29.4063824552.0", "at 12:34:56", "00:11:22:33:44:55:66:77", "it didn’t start"] {
+            assert_eq!(mask_macs(same), same);
+        }
+        let lines = vec!["[    4.2] iwlwifi 0000:02:00.0: base HW address: a4:c3:f0:12:34:56".to_string()];
+        let (_, kept) = kernel_about(&lines, "0000:02:00.0");
+        assert_eq!(kept, vec!["[    4.2] iwlwifi 0000:02:00.0: base HW address: xx:xx:xx:xx:xx:xx".to_string()]);
     }
 
     #[test]

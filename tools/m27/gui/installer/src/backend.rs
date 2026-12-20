@@ -460,7 +460,16 @@ fn check_apple(sh: &Arc<Shared>) {
 }
 
 fn wifi_prepare(sh: &Arc<Shared>) {
-    let gaps = sh.platform.wifi_gaps();
+    // An adapter whose driver was loaded a moment ago has no interface yet (it is still fetching its firmware), and
+    // one that appeared just now has no driver yet. Neither is said to have failed before it had a few seconds.
+    let mut gaps = sh.platform.wifi_gaps();
+    for _ in 0..3 {
+        if !gaps.iter().any(|g| g.may_still_start()) {
+            break;
+        }
+        std::thread::sleep(sh.platform.wifi_settle());
+        gaps = sh.platform.wifi_gaps();
+    }
     let iface = sh.platform.ifaces().into_iter().find(|i| i.kind == IfKind::Wifi).map(|i| i.name);
     let have = iface.is_some();
     let pack = sh.platform.wifi_pack();
