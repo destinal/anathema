@@ -1050,9 +1050,17 @@ void aot_chkstk(cpu_t *c) {
 static const aot_fent *aot_lookup(u64 off);
 static void xcall_words(cpu_t *c, u64 target, u64 *st, u64 n);
 
-/* Native x86_64 callees get the 16 words they always did; another translated image gets the window. */
+_Static_assert(offsetof(cpu_t, xwords) == 816 && offsetof(cpu_t, nzcv) == 848, "the OFF_ constants of clif.rs");
+
+/* Native x86_64 callees get XSTACK_MIN words, or as many as the call site was seen to store (callsites.rs, wide_calls:
+ * DateComponents.init takes 22); another translated image gets the window. */
 static u64 xstack_words(cpu_t *c, u64 target) {
-    return target && aot_is_entry(target) ? readable_words(c->sp, c->stack_lo, c->stack_hi) : XSTACK_MIN;
+    u64 w = c->xwords;
+    if (__builtin_expect(w != 0, 0)) c->xwords = 0;
+    if (target && aot_is_entry(target)) return readable_words(c->sp, c->stack_lo, c->stack_hi);
+    if (__builtin_expect(w <= XSTACK_MIN, 1)) return XSTACK_MIN;
+    u64 n = readable_words(c->sp, c->stack_lo, c->stack_hi);
+    return w < n ? w : n;
 }
 
 /* aot_call_generic with the call trace on: the same call, logged before and after (kept out of the normal path) */

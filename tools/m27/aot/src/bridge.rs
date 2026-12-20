@@ -896,6 +896,17 @@ pub fn may_sret(name: &str) -> bool {
         && !matches!(name, "__tlv_bootstrap" | "__Unwind_Resume")
 }
 
+/// Stack argument words the generic bridge hands every callee (XSTACK_MIN in rt/aot_rt.c).
+pub const STACK_WORDS: u32 = 16;
+
+/// Whether import `name` may take more than STACK_WORDS: a Swift function, where a String alone is two words. Not the
+/// metadata accessors (`Ma`), which take a few registers and are called everywhere, and not those with a layout of their
+/// own (swiftpk_db.rs).
+pub fn may_be_wide(name: &str) -> bool {
+    let n = name.trim_start_matches('_');
+    (n.starts_with("$s") || n.starts_with("$S")) && !n.ends_with("Ma") && matches!(classify(name), Kind::Generic)
+}
+
 /// What a call site adds to the generic bridge (callsites.rs).
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Extra {
