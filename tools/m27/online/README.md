@@ -79,7 +79,10 @@ Menu **8** installs into unallocated space on an internal GPT disk (or into one 
 everything else: Windows, Linux or data. It only adds partitions inside that space, never writes a new partition
 table, never moves, resizes or deletes existing partitions, and checks after the partitioning that every existing
 entry is identical. The only entry it ever deletes is the empty partition you chose (no filesystem signature, first
-MiB all zeros, not a boot, reserved or recovery partition). It lists the partitions that are kept before it asks for
+MiB all zeros, not a boot, reserved or recovery partition). A drive is refused before
+anything is written when its partition table does not end at the end of the drive, when the two copies of the table differ, or
+when the drive itself carries a signature: the last sectors of a RAID member belong to the RAID, and the partition tool would
+put the backup table there. It lists the partitions that are kept before it asks for
 the confirmation phrase (`INSTALL BESIDE <disk> <serial tail>`). It needs at least 102 GiB of free space (200 MiB boot
 partition, 40 GiB or more for macOS, 60 GiB of temporary build area that is removed again) and shares the macOS size
 choice with menu 4.
