@@ -9,6 +9,12 @@
   damaged     menu 9 on a finished install whose boot partition is damaged: says so, offers nothing, unchanged.
   finished    menu 9 on a finished install with its loader in place: offers nothing, unchanged.
   waiting     menu 9 on an install cut just before the loader got its name: offered, erased, then menu 4 offers the drive.
+  swap-blank  menu 4: the drive is replaced (hot-unplugged, another one with the same serial plugged in) after the choice and
+              before the first write. Refused, and the drive that came in its place is untouched.
+  swap-beside the same for menu 8.
+
+A refused drive counts as untouched when a sha256 over everything it holds is the same before and after. The images are
+sparse files, so the hash covers each stretch of data and the position of every hole: a write of zeros into a hole shows too.
 
     python3 drives.py IMAGE WORKDIR OVMF_CODE OVMF_VARS [scenario ...]
 """
@@ -17,8 +23,10 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
+import time
 
 import interrupt
 from e2e import PASSWORD, Serial, partitions, sh
@@ -26,7 +34,8 @@ from e2e import PASSWORD, Serial, partitions, sh
 GIB = 1 << 30
 MIB = 1 << 20
 SIZE = 119 * GIB
-SCENARIOS = ("blank", "beside", "random", "raid", "raid-gpt", "short-gpt", "damaged", "finished", "waiting")
+SCENARIOS = ("blank", "beside", "random", "raid", "raid-gpt", "short-gpt", "damaged", "finished", "waiting", "swap-blank",
+             "swap-beside")
 
 
 def sample_places(size):
@@ -34,14 +43,27 @@ def sample_places(size):
 
 
 def fingerprint(path):
-    """A hash of every sampled MiB plus the first and last 4 MiB, and the blocks the file really uses."""
+    """sha256 over the whole drive image: the offset and bytes of every stretch of data, and so where the holes are. A
+    hole that gets zeros written into it becomes data and changes the hash."""
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        size = f.seek(0, 2)
-        for at in sample_places(size) + [0, MIB, 2 * MIB, 3 * MIB, size - 4 * MIB, size - 3 * MIB, size - 2 * MIB]:
-            f.seek(at)
-            h.update(f.read(MIB))
-    return h.hexdigest(), os.stat(path).st_blocks
+        fd, end, at = f.fileno(), f.seek(0, 2), 0
+        h.update(end.to_bytes(8, "big"))
+        while at < end:
+            try:
+                start = os.lseek(fd, at, os.SEEK_DATA)
+            except OSError:  # ENXIO: nothing but a hole is left
+                break
+            stop = os.lseek(fd, start, os.SEEK_HOLE)
+            h.update(start.to_bytes(8, "big") + stop.to_bytes(8, "big"))
+            f.seek(start)
+            left = stop - start
+            while left:
+                chunk = f.read(min(left, 16 * MIB))
+                h.update(chunk)
+                left -= len(chunk)
+            at = stop
+    return h.hexdigest()
 
 
 def make_gpt_with_free_space(path):
@@ -88,6 +110,10 @@ def prepare(scenario, path):
     path.unlink(missing_ok=True)
     with path.open("xb") as f:
         f.truncate(SIZE)
+    if scenario in ("swap-blank", "swap-beside"):
+        if scenario == "swap-beside":
+            make_gpt_with_free_space(path)
+        return
     if scenario == "random":
         with open(path, "r+b") as f:  # no signature, and not at the start: only a drive read in many places shows it
             f.seek(SIZE // 17 * 9 // MIB * MIB)
@@ -113,7 +139,48 @@ def prepare(scenario, path):
         final_install(path, {"EFI/BOOT/BOOTX64.LDR": b"MZ loader", "anathema/xargs.txt": b"-v\n"})
 
 
-def start_install(s, menu, serial_menu8=False):
+def hmp(port, *commands):
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as m:
+        m.recv(4096)
+        for c in commands:
+            m.sendall(c.encode() + b"\n")
+            time.sleep(1)
+            m.recv(65536)
+
+
+def boot_hot(a, nvram, log_path, target, other):
+    """interrupt.boot with the target behind a hot-pluggable root port, a spare drive that is not plugged in, and a monitor."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(60)
+    free = socket.socket()
+    free.bind(("127.0.0.1", 0))
+    mon = free.getsockname()[1]
+    free.close()
+    qemu = [os.getenv("QEMU", "qemu-system-x86_64"), "-machine", "q35,accel=kvm", "-cpu", "host", "-m", str(a.mem),
+            "-smp", str(a.smp), "-display", "none", "-monitor", f"tcp:127.0.0.1:{mon},server,nowait",
+            "-serial", f"tcp:127.0.0.1:{listener.getsockname()[1]}",
+            "-drive", f"if=pflash,format=raw,readonly=on,file={a.code}", "-drive", f"if=pflash,format=raw,file={nvram}",
+            "-device", "qemu-xhci", "-drive", f"if=none,id=stick,format=raw,file={a.image}",
+            "-device", "usb-storage,drive=stick,bootindex=1",
+            "-device", "pcie-root-port,id=rp1,chassis=1,slot=1",
+            "-drive", f"if=none,id=target,format=raw,file={target},cache=unsafe",
+            "-drive", f"if=none,id=other,format=raw,file={other},cache=unsafe",
+            "-device", "nvme,id=nv1,serial=ANATHEMA0001,drive=target,bus=rp1,bootindex=2",
+            "-nic", "user,model=e1000", "-no-reboot", "-name", "online-e2e"]
+    return subprocess.Popen(qemu), listener, mon
+
+
+def swap_drive(mon):
+    """Out with the drive and in with another one of the same serial number, as if a stick were pulled and replaced."""
+    hmp(mon, "device_del nv1")
+    time.sleep(6)
+    hmp(mon, "device_add nvme,id=nv2,serial=ANATHEMA0001,drive=other,bus=rp1")
+    time.sleep(6)
+
+
+def start_install(s, menu, swap=None):
     """Everything after the drive is chosen, to the point where the download has started."""
     s.expect(rb"\(END\)|Apple|terms|agree|AGREE", 180)
     s.send("q")
@@ -126,7 +193,13 @@ def start_install(s, menu, serial_menu8=False):
     s.expect(r"Size \(Enter for standard\) > ")
     s.send("1\r" if menu == 4 else "\r")
     m = s.expect(r"Type ((?:ERASE|INSTALL BESIDE) \S+ \S+) to begin > ")
+    if swap:
+        swap()
     s.send(m.group(1).decode() + "\r")
+    if swap:
+        s.expect(r"Drive was removed or replaced", 120)
+        s.expect(b"Choose > ", 60)
+        return
     s.expect(r"downloading macOS", 300)
 
 
@@ -137,7 +210,22 @@ def run_scenario(a, scenario, nvram, log_path):
     before = fingerprint(target)
     table_before = partitions(target) if scenario in ("beside", "raid-gpt", "short-gpt", "damaged", "finished", "waiting") else []
     shutil.copyfile(a.vars, nvram)
-    proc, listener = interrupt.boot(a, nvram, log_path, a.image, readonly=False)
+    other, other_before, swap = None, None, None
+    if scenario.startswith("swap-"):
+        # what comes in its place has the same serial number. For menu 4 it is also blank, so that nothing but the drive's
+        # generation tells it from the one that was chosen. For menu 8 it has a table of its own, with a partition added.
+        other = a.work / f"{scenario}-other.raw"
+        prepare("beside" if scenario == "swap-beside" else scenario, other)
+        if scenario == "swap-beside":
+            sh("sgdisk", "-n", "3:0:+1G", "-t", "3:8300", str(other))
+            with open(other, "r+b") as f:
+                f.seek(SIZE // 2)
+                f.write(os.urandom(MIB))
+        other_before = fingerprint(other)
+        proc, listener, mon = boot_hot(a, nvram, log_path, target, other)
+        swap = lambda: swap_drive(mon)
+    else:
+        proc, listener = interrupt.boot(a, nvram, log_path, a.image, readonly=False)
     said = ""
     with log_path.open("ab") as log:
         try:
@@ -159,6 +247,20 @@ def run_scenario(a, scenario, nvram, log_path):
                     s.expect(r"Kept exactly as they are on nvme0n1:", 30)
                     start_install(s, 8)
                     said = "offered, existing partitions kept, ours added, download started"
+                elif scenario == "swap-blank":
+                    s.send("4\r")
+                    s.expect(r"Destination name \(Enter cancels\) > ", 60)
+                    s.send("nvme0n1\r")
+                    start_install(s, 4, swap)
+                    said = "a blank drive with the same serial came in its place after the choice: refused, nothing written"
+                elif scenario == "swap-beside":
+                    s.send("8\r")
+                    m = s.expect(r"  (\d+)  nvme0n1  .*free space", 60)
+                    s.expect(r"Where to install \(number, Enter cancels\) > ", 30)
+                    s.send(m.group(1).decode() + "\r")
+                    s.expect(r"Kept exactly as they are on nvme0n1:", 30)
+                    start_install(s, 8, swap)
+                    said = "drive replaced after the choice: refused, nothing written"
                 elif scenario == "random":
                     s.send("4\r")
                     s.expect(r"nvme0n1 .*Not offered: contains data we don't recognise, may be encrypted", 60)
@@ -212,6 +314,9 @@ def run_scenario(a, scenario, nvram, log_path):
             proc.wait()
             listener.close()
     after = fingerprint(target)
+    if other:
+        assert fingerprint(other) == other_before, f"{scenario}: the drive that came in its place was written to"
+        other.unlink(missing_ok=True)
     table_after = partitions(target) if table_before and scenario != "waiting" else []
     if scenario in ("blank",):
         names = [p.get("name") for p in partitions(target)]
@@ -229,7 +334,7 @@ def run_scenario(a, scenario, nvram, log_path):
         if table_before:
             assert table_after == table_before, f"{scenario}: the partition table was changed"
     target.unlink(missing_ok=True)
-    return f"{scenario}: {said}" + ("" if scenario in ("blank", "beside", "waiting") else ", drive byte-identical")
+    return f"{scenario}: {said}" + ("" if scenario in ("blank", "beside", "waiting") else ", drive unchanged (sha256 over all of it)")
 
 
 def main():
