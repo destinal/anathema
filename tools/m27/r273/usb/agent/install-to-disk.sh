@@ -86,15 +86,16 @@ esp_foreign() {
             GARUDA GENTOO NIXOS KALI ZORIN LINUX 'LINUXM~1' 'POP_OS~1' SYSTEMD GRUB REFIND LIMINE OC CLOVER APPLE; do
     _pat="$_pat|$(printf '%-11s' "$_n")"
   done
-  # NULs become newlines so that grep never has to hold a long run of empty space as one line
-  _hits=$(LC_ALL=C /usr/bin/tr '\000' '\n' <"$1" |
+  # NULs become newlines so that grep never has to hold a long run of empty space as one line, and a run of them only
+  # one (-s): a mostly empty partition is hundreds of millions of empty lines otherwise, which takes grep minutes
+  _hits=$(LC_ALL=C /usr/bin/tr -s '\000' '\n' <"$1" |
     LC_ALL=C /usr/bin/grep -a -o -E "(${_pat#|})[$(printf '\020\021\022\023\024\025\026\027')]")
   case $? in 0|1) ;; *) return 2 ;; esac
   printf '%s' "$_hits" | LC_ALL=C /usr/bin/cut -c1-11 | LC_ALL=C /usr/bin/sort -u | /usr/bin/tr -d ' ' | /usr/bin/tr '\n' ' '
   # EFI/BOOT/BOOTX64.EFI is all that many systems install. It is ours only if our loader is on the volume (the
   # marker is a string it prints). Attribute after the name: any file bit set, or none (a NUL, so end of line here).
   _file="BOOTX64 EFI([$(printf '\001\002\003\004\005\006\007\040\041\042\043\044\045\046\047')]|$)"
-  LC_ALL=C /usr/bin/tr '\000' '\n' <"$1" | LC_ALL=C /usr/bin/grep -a -q -E "$_file"
+  LC_ALL=C /usr/bin/tr -s '\000' '\n' <"$1" | LC_ALL=C /usr/bin/grep -a -q -E "$_file"
   case $? in
     0) LC_ALL=C /usr/bin/grep -a -q -F 'anathema-xboot: ' "$1"
        case $? in 0) ;; 1) printf 'EFI/BOOT/BOOTX64.EFI ' ;; *) return 2 ;; esac ;;
@@ -122,6 +123,45 @@ root_stores() {
     [ -n "$_s" ] || break
     echo "$_s"; _n=$((_n + 1))
   done
+}
+
+# apfs_on_target: sets OLDC to the APFS containers that lie on $TARGET, empty when there are none. Erasing the target
+# takes such a container with it, whole: one that also lies on another partition or drive (a Mac's Fusion drive) would
+# lose that part too. Non-zero with the reason in APFS_WHY for those, and when the list can't be read for certain.
+apfs_on_target() {
+  OLDC=; APFS_WHY="cannot read the list of APFS containers"
+  _apl=$(/usr/sbin/diskutil apfs list -plist 2>/dev/null) || return 1
+  _nc=$(aget Containers); case $_nc in ''|*[!0-9]*) return 1 ;; esac
+  _i=0
+  while [ "$_i" -lt "$_nc" ]; do
+    _c=$(aget "Containers.$_i.ContainerReference")
+    _ns=$(aget "Containers.$_i.PhysicalStores"); case $_ns in ''|*[!0-9]*) return 1 ;; esac
+    _here=0; _else=; _j=0
+    while [ "$_j" -lt "$_ns" ]; do
+      _s=$(aget "Containers.$_i.PhysicalStores.$_j.DeviceIdentifier"); [ -n "$_s" ] || return 1
+      case $MODE:$_s in
+        "partition:$TARGET"|"disk:$TARGET"|"disk:${TARGET}s"*) _here=1 ;;
+        *) _else="$_else $_s" ;;
+      esac
+      _j=$((_j + 1))
+    done
+    if [ "$_here" = 1 ]; then
+      [ -n "$_c" ] || return 1
+      [ -z "$_else" ] || { APFS_WHY="the APFS container $_c on $TARGET also lies on$_else, which would be erased with it"; return 1; }
+      [ "$MODE" = disk ] || [ -z "$OLDC" ] || { APFS_WHY="more than one APFS container claims $TARGET"; return 1; }
+      OLDC="${OLDC:+$OLDC }$_c"
+    fi
+    _i=$((_i + 1))
+  done
+}
+# aget <key path>: from the list apfs_on_target just read. For an array plutil prints the number of entries.
+aget() { printf '%s\n' "$_apl" | /usr/bin/plutil -extract "$1" raw -o - - 2>/dev/null; }
+
+# drop_data_line <fstab of the copy>: older versions listed the stick's own Data stand-in volume there. On the
+# installed system macOS would mount the stick's volume, read-write, whenever the stick is plugged in.
+drop_data_line() {
+  [ -f "$1" ] || return 0
+  /usr/bin/awk '$2 != "/System/Volumes/Data"' "$1" >"$1.new" && /bin/cat "$1.new" >"$1" && /bin/rm -f "$1.new"
 }
 
 # ---------------------------------------------------------------- a. validate
@@ -198,6 +238,7 @@ if [ "$MODE" = partition ]; then
     echo "m27inst: + dd if=/dev/r$ESP_PART of=<tmp image> bs=1m, then refuse if it holds other boot loaders"
   else
     [ -n "$PREV_SZ" ] || fail "cannot read the size of the startup partition $ESP_PART; nothing was erased"
+    log "checking the startup partition $ESP_PART for other boot loaders ($((PREV_SZ / 1048576)) MiB); this can take a while"
     IMG=$(/usr/bin/mktemp /private/var/tmp/m27esp.XXXXXX) || fail "mktemp"
     /usr/sbin/diskutil unmount force "/dev/$ESP_PART" >/dev/null 2>&1
     /bin/dd if="/dev/r$ESP_PART" of="$IMG" bs=1m 2>/dev/null && [ "$(/usr/bin/stat -f %z "$IMG")" = "$PREV_SZ" ] \
@@ -215,6 +256,15 @@ else
   log "mode: WHOLE DISK. erasing all of $TARGET"
 fi
 
+apfs_on_target || fail "$APFS_WHY; nothing was erased"
+FOUNDC=$OLDC
+# right before the erase once more: a drive can have been plugged in or pulled out since
+same_apfs() {
+  [ "$DRY" = 1 ] && return 0
+  apfs_on_target || fail "$APFS_WHY; nothing was erased"
+  [ "$OLDC" = "$FOUNDC" ] || fail "the APFS containers on $TARGET changed ('$FOUNDC', now '$OLDC'); nothing was erased"
+}
+
 # ---------------------------------------------------------------- b. erase + APFS
 START=$(/bin/date +%s)
 log "erasing now"   # the app reads this: a failure before this line changed nothing
@@ -223,20 +273,14 @@ if [ "$MODE" = partition ]; then
   [ "$DRY" = 1 ] || /usr/sbin/diskutil unmount force "/dev/$TARGET" >/dev/null 2>&1
   # a partition that already holds an APFS container (an earlier install) can't be erased directly: delete that
   # container first (it is never the running root's: the root store check above refused that case)
-  OLDC=; APL=$(/usr/sbin/diskutil apfs list -plist 2>/dev/null); i=0
-  while c=$(echo "$APL" | /usr/bin/plutil -extract "Containers.$i.ContainerReference" raw -o - - 2>/dev/null); do
-    j=0
-    while s=$(echo "$APL" | /usr/bin/plutil -extract "Containers.$i.PhysicalStores.$j.DeviceIdentifier" raw -o - - 2>/dev/null); do
-      [ "$s" = "$TARGET" ] && OLDC=$c
-      j=$((j+1))
-    done
-    i=$((i+1))
-  done
   if [ -n "$OLDC" ]; then
     log "$TARGET holds APFS container $OLDC from an earlier install; deleting it"
     run /usr/sbin/diskutil unmountDisk force "/dev/$OLDC"
+    same_apfs
     # with a name the partition is reformatted (JHFS+) and kept; without one diskutil removes it from the partition map
     run /usr/sbin/diskutil apfs deleteContainer "$OLDC" M27TMP
+  else
+    same_apfs
   fi
   # an Apple_APFS-typed partition with no attached container is claimed by the APFS driver at boot, and both
   # eraseVolume and createContainer refuse it. Prepare target partitions with a plain data type (e.g. 0700).
@@ -246,6 +290,7 @@ if [ "$MODE" = partition ]; then
   run /usr/sbin/diskutil eraseVolume APFS M27 "/dev/$TARGET"
 else
   run /usr/sbin/diskutil unmountDisk force "/dev/$TARGET"
+  same_apfs
   run /usr/sbin/diskutil eraseDisk APFS M27 GPT "/dev/$TARGET"
 fi
 
@@ -344,6 +389,11 @@ run /bin/chmod 755 "$DST/private/var/folders"
 run /bin/chmod 755 "$DST/Volumes"
 run /bin/chmod 555 "$DST/dev"
 run /usr/sbin/chown root:wheel "$DST/private/var/vm" "$DST/private/tmp" "$DST/private/var/folders" "$DST/Volumes" "$DST/dev"
+if [ "$DRY" = 1 ]; then
+  echo "m27inst: + leave lines for /System/Volumes/Data out of $DST/private/etc/fstab"
+else
+  drop_data_line "$DST/private/etc/fstab" || fail "cannot take the stick's Data volume out of fstab on the copy"
+fi
 # the installed system must not start the installer
 run /bin/rm -f "$DST/usr/local/m27/installer-mode"
 [ "$DRY" = 1 ] || [ ! -e "$DST/usr/local/m27/installer-mode" ] || fail "installer-mode marker still present on the copy"
@@ -354,7 +404,7 @@ for st in "$DST"/Users/*/Library/Saved\ Application\ State/*M27Installer*; do
   [ -e "$st" ] && run /bin/rm -rf "$st"
 done
 # the stick hides "disk not readable" dialogs (DiskArbitrationAgent disabled for uid 501, see fix-usb/pay/apply.sh);
-# the installed system gets them back
+# the installed system gets the agent back (the "not readable" alert itself stays off, fix273du)
 DU="$DST/private/var/db/com.apple.xpc.launchd/disabled.501.plist"
 if [ "$DRY" = 1 ]; then
   echo "m27inst: + PlistBuddy -c 'Delete :com.apple.DiskArbitrationAgent' $DU"
