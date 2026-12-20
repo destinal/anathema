@@ -543,10 +543,10 @@ def stop_then_start_over(a, whole, cut=None):
         raise SystemExit("START OVER RUN FAILED: " + json.dumps({k: v for k, v in checks.items() if not v}))
 
 
-def swapped(a, whole):
+def swapped(a, whole=True):
     """Another drive in the place of the chosen one, after the question about it was shown: nothing may be written to it.
     The drive that comes in has the same serial number and size, so only the kernel's number for the drive tells them apart.
-    Both are made like a drive somebody uses; whole=True chooses the erase question, else the install beside another system."""
+    Both are made like a drive somebody uses; Only the erase question: the installer offers free space beside another system on NVMe and SATA drives only, and only a SCSI drive can be unplugged in the guest."""
     out = a.out
     target, swapin, bystander = out / "target.raw", out / "swapin.raw", out / "bystander.raw"
     if whole:
@@ -620,7 +620,7 @@ def look(a, disk):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("image", type=Path)
-    ap.add_argument("scenario", choices=["beside", "stop-beside", "stop-whole", "cut-between", "cut-final", "look", "swap-beside", "swap-erase"])
+    ap.add_argument("scenario", choices=["beside", "stop-beside", "stop-whole", "cut-between", "cut-final", "look", "swap-erase"])
     ap.add_argument("disk", nargs="?", type=Path)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--license-sha256", required=True)
@@ -641,7 +641,7 @@ def main():
             raise SystemExit("OVMF not found")
         a.ovmf_code, a.ovmf_vars = found
     a.out.mkdir(parents=True, exist_ok=True)
-    {"beside": lambda: beside(a), "stop-beside": lambda: stop_then_start_over(a, False), "stop-whole": lambda: stop_then_start_over(a, True), "cut-between": lambda: stop_then_start_over(a, False, "between"), "cut-final": lambda: stop_then_start_over(a, False, "final"), "look": lambda: look(a, a.disk), "swap-beside": lambda: swapped(a, False), "swap-erase": lambda: swapped(a, True)}[a.scenario]()
+    {"beside": lambda: beside(a), "stop-beside": lambda: stop_then_start_over(a, False), "stop-whole": lambda: stop_then_start_over(a, True), "cut-between": lambda: stop_then_start_over(a, False, "between"), "cut-final": lambda: stop_then_start_over(a, False, "final"), "look": lambda: look(a, a.disk), "swap-erase": lambda: swapped(a, True)}[a.scenario]()
 
 
 if __name__ == "__main__":
