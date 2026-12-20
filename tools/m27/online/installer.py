@@ -267,6 +267,7 @@ def disks():
 
 
 UNKNOWN_DATA = "contains data we don't recognise, may be encrypted"
+EMPTY_TABLE = "still has a partition table, although no partitions are seen on it"
 
 
 def way_out(usb):
@@ -274,7 +275,13 @@ def way_out(usb):
     wipe = "overwrite the whole drive with zeros on another system"
     if not usb:
         wipe = "use the graphical installer, which can erase an internal drive with data after asking you, or " + wipe
-    return f"If nothing on it is needed any more, {wipe}. Everything on it is then lost for good."
+    return ("Check the serial number first: on another system this drive can have another name.\n"
+            f"    If nothing on it is needed any more, {wipe}. Everything on it is then lost for good.")
+
+
+def serial_ending(d):
+    """What tells two drives of the same model apart, and stays the same on every system."""
+    return f"serial ending {d['serial'].strip()[-6:]}"
 
 
 def sample_places(size):
@@ -326,11 +333,17 @@ def confirm_open(f, seq):
     require(str(int.from_bytes(number, sys.byteorder)) == seq, "Drive was removed or replaced")
 
 
+def not_offered(d, why, usb):
+    print(f"  {d['name']}   {d['model']}   {d['size'] // GIB} GiB   {serial_ending(d)}   Not offered: {why}.\n    {way_out(usb)}")
+
+
 def select_disk(usb=False):
     live = live_disk() if usb else None
     candidates = []
     for d in disks():
         if not eligible(d, usb, live):
+            if d["pttype"] and eligible(dict(d, pttype=None), usb, live):
+                not_offered(d, EMPTY_TABLE, usb)
             continue
         # taken before the drive is looked at: one that comes in its place later, also while the list is on the screen,
         # has another one
@@ -338,9 +351,9 @@ def select_disk(usb=False):
         if reads_empty("/dev/" + d["name"]):
             candidates.append((d, seq))
         else:
-            print(f"  {d['name']}   {d['model']}   {d['size'] // GIB} GiB   Not offered: {UNKNOWN_DATA}.\n    {way_out(usb)}")
+            not_offered(d, UNKNOWN_DATA, usb)
     for d, _seq in candidates:
-        print(f"  {d['name']}   {d['model']}   {d['size'] // GIB} GiB   serial ending {d['serial'][-6:]}")
+        print(f"  {d['name']}   {d['model']}   {d['size'] // GIB} GiB   {serial_ending(d)}")
     need = f"of at least {gib_up(MIN_DISK)} GiB with 512-byte sectors"
     require(candidates, f"No empty USB drive {need}, other than the installer." if usb
             else f"No empty, non-removable SATA/NVMe drive {need}.")
@@ -643,7 +656,7 @@ def beside_candidates(disk_list, live=None, blank_check=None):
             continue
         problem = f"the drive is marked as {d['fstype']}" if d["fstype"] else table_problem("/dev/" + d["name"])
         if problem:
-            print(f"  {d['name']}   {d['model']}   Not offered: {problem}.")
+            print(f"  {d['name']}   {d['model']}   {serial_ending(d)}   Not offered: {problem}.")
             continue
         found.append((d, seq, t, regions))
     return found
@@ -1049,7 +1062,7 @@ def unfinished_candidates(disk_list, live=None, table=None, signatures=None, loa
         if is_unfinished(t, sig, state == "waiting"):
             found.append((d, seq))
         elif has_final_table(t) and state is None:
-            print(f"  {d['name']}   {d['model']}   This looks like a finished install with a damaged boot partition. "
+            print(f"  {d['name']}   {d['model']}   {serial_ending(d)}   This looks like a finished install with a damaged boot partition. "
                   "It is not offered, and nothing was changed.")
     return found
 

@@ -28,13 +28,15 @@ catalog after license review. The engine fetches the matching kernel kit (KDK) i
 **4** lists only empty, fixed SATA or NVMe devices with a serial number, 512-byte logical
 sectors and at least 103 GiB (a nominal 256 GB SSD is a practical choice). The installer
 refuses USB, hot-plug, read-only, partitioned, mounted or signature-bearing targets.
-A disk containing an empty GPT still counts as partitioned. Do not use a disk with data to keep.
+A disk containing an empty GPT still counts as partitioned and is listed as "still has a partition table", not offered.
+Do not use a disk with data to keep.
 A drive with no partitions and no signature is read at 18 places: if any of them holds data it is listed as "contains
 data we don't recognise, may be encrypted" and not offered, here and in menu **6**. That is also what an old drive looks like
 after its partitions were deleted: the files are still there. If you are sure nothing on it is needed, there are two ways on, and
 with both everything on the drive is lost for good. The graphical installer can erase an internal drive that holds data, after
 its own question (it takes no USB drive with data). Or overwrite the whole drive with zeros on another system, for example with
-`clean all` in Windows' `diskpart` (plain `clean` leaves the data); check twice that you picked the right drive.
+`clean all` in Windows' `diskpart` (plain `clean` leaves the data); check twice that you picked the right drive, by its
+serial number: the installer shows the end of it, also for a drive it does not offer, and the name can differ on another system.
 
 Choose the device name, review the terms, type `AGREE` if you accept them and set the password
 for the `anathema` account. The final erase prompt includes the device name and the end of its
