@@ -433,6 +433,8 @@ const TAKES_VA_LIST: &[(&str, usize)] = &[
     ("_simple_vesprintf", 3),
     ("_simple_vsnprintf", 3),
     ("_simple_vsprintf", 2),
+    // the Swift overlay's os_signpost(..., format, args) (SwiftShims/OSOverlayShims.h): the Dock crashed in it
+    ("_swift_os_signpost_with_format", 7),
     ("asl_vlog", 4),
     ("os_log_with_args", 3),
     ("vasprintf", 2),
@@ -896,6 +898,17 @@ pub fn may_sret(name: &str) -> bool {
         && !matches!(name, "__tlv_bootstrap" | "__Unwind_Resume")
 }
 
+/// Stack argument words the generic bridge hands every callee (XSTACK_MIN in rt/aot_rt.c).
+pub const STACK_WORDS: u32 = 16;
+
+/// Whether import `name` may take more than STACK_WORDS: a Swift function, where a String alone is two words. Not the
+/// metadata accessors (`Ma`), which take a few registers and are called everywhere, and not those with a layout of their
+/// own (swiftpk_db.rs).
+pub fn may_be_wide(name: &str) -> bool {
+    let n = name.trim_start_matches('_');
+    (n.starts_with("$s") || n.starts_with("$S")) && !n.ends_with("Ma") && matches!(classify(name), Kind::Generic)
+}
+
 /// What a call site adds to the generic bridge (callsites.rs).
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Extra {
@@ -1346,6 +1359,47 @@ mod sret_tests {
     }
 }
 
+/// Generated bridges compiled with the real runtime and run on Linux.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod native_tests {
+    use std::path::Path;
+    use std::process::Command;
+
+    // needs clang; tests/signpost_valist/main.c
+    #[test]
+    fn signpost_va_list() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cc = std::env::var("M27AOT_CC").unwrap_or_else(|_| "clang".into());
+        if Command::new(&cc).arg("--version").output().is_err() {
+            eprintln!("no {cc}: skipped");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("m27aot-signpost-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_, c) = super::emit(&[(0, "__swift_os_signpost_with_format".into())]);
+        std::fs::write(dir.join("bridge.c"), c).unwrap();
+        let run = |c: &mut Command| {
+            let o = c.output().unwrap();
+            (o.status.success(), format!("{}\n{}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+        };
+        let (ok, out) = run(Command::new(&cc)
+            .args(["--target=x86_64-linux-gnu", "-D_GNU_SOURCE", "-O1", "-w", "-Wno-error=incompatible-pointer-types", "-Wno-int-conversion"])
+            .args(["-no-pie", "-Wl,--unresolved-symbols=ignore-all", "-I"])
+            .arg(root.join("tests/linux_rt"))
+            .arg("-I")
+            .arg(root.join("rt"))
+            .arg("-I")
+            .arg(&dir)
+            .args([root.join("tests/signpost_valist/main.c"), dir.join("bridge.c"), root.join("rt/aot_x86.s")])
+            .args(["-lm", "-pthread", "-o"])
+            .arg(dir.join("t")));
+        assert!(ok, "{out}");
+        let (ok, out) = run(&mut Command::new(dir.join("t")));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ok, "{out}");
+    }
+}
+
 #[cfg(test)]
 mod va_tests {
     use super::*;
@@ -1376,6 +1430,7 @@ mod va_tests {
         assert!(matches!(classify("__simple_vesprintf"), Kind::TakesVaList(3)));
         assert!(matches!(classify("__simple_vsprintf"), Kind::TakesVaList(2)));
         assert!(matches!(classify("__simple_vdprintf"), Kind::TakesVaList(2)));
+        assert!(matches!(classify("__swift_os_signpost_with_format"), Kind::TakesVaList(7)));
         // the setjmp family goes to the runtime's own (the bridge of a setjmp only jumps there)
         assert!(matches!(classify("_setjmp"), Kind::SetJmp(0)));
         assert!(matches!(classify("__setjmp"), Kind::SetJmp(1)));

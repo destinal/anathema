@@ -20,6 +20,9 @@ Notes on the native-boot work for macOS 27.3 on real PCs and QEMU, newest areas 
   change clears it. fix273cs (gen_cache.py, SkyLight XSecureCursorPositionTakeAssertion always refused) removes the
   denials: apps become frontmost with keyboard focus. Second layer, open: the front app idles in its event loop and
   never gets the activation event or input, so the bar still doesn't draw.
+- The alert itself: fix273du (`guest/apply.sh`, `m27_apply.rs`, `anathema-rootapply`) sets
+  `DADisableUnreadableNotification` in diskarbitrationd's preferences, so disks macOS can't read (Linux, Windows,
+  unknown partition types) no longer raise it on installed systems. Eject and repair notices stay.
 - SMP: with the 1baa6de loader (msr 0x35 patches skipped on Intel) and xmark-273.bin keeping cpuid HTT, the installed
   system boots to the desktop at 2 and 4 cores in QEMU/KVM on a Haswell host (every AP TSC-synced). The stick default
   stays cpus=1 until real hardware and AMD are tested.
@@ -75,8 +78,9 @@ One QEMU boot of a clean 26C62 pipeline install (1 vCPU, about an hour to the de
   The x86_64 CoreSpotlight does not implement it (the arm64 one does). The one sender,
   `-[SPCoreSpotlightTask _makeSIQueryWithQueryString:queryContext:]` in SpotlightDaemon, now gets nil (fix273sq,
   `gen_cache.py`). Not booted with the patch yet.
-- `say -o` still hangs. dasd and ospredictiond both run, and `com.apple.OSIntelligence.charging` is registered. Cause
-  not found.
+- `say -o` still hangs. dasd waits for `com.apple.OSIntelligence.charging`, which launchd holds for ospredictiond and
+  the process never opens; why is not known. With ospredictiond off, `say -o` returns but writes no sound: the speech
+  extension ends with "plugin has invalid sandbox or container: error 22".
 - Finder Cmd+N: not verified. PR #171/#173 fix the Finder freeze after login.
 
 ## First native boots (2026-12-10, Dell OptiPlex 9020, i5-4570, 16 GB, AMI UEFI)
