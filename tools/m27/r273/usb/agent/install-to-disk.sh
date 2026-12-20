@@ -86,15 +86,16 @@ esp_foreign() {
             GARUDA GENTOO NIXOS KALI ZORIN LINUX 'LINUXM~1' 'POP_OS~1' SYSTEMD GRUB REFIND LIMINE OC CLOVER APPLE; do
     _pat="$_pat|$(printf '%-11s' "$_n")"
   done
-  # NULs become newlines so that grep never has to hold a long run of empty space as one line
-  _hits=$(LC_ALL=C /usr/bin/tr '\000' '\n' <"$1" |
+  # NULs become newlines so that grep never has to hold a long run of empty space as one line, and a run of them only
+  # one (-s): a mostly empty partition is hundreds of millions of empty lines otherwise, which takes grep minutes
+  _hits=$(LC_ALL=C /usr/bin/tr -s '\000' '\n' <"$1" |
     LC_ALL=C /usr/bin/grep -a -o -E "(${_pat#|})[$(printf '\020\021\022\023\024\025\026\027')]")
   case $? in 0|1) ;; *) return 2 ;; esac
   printf '%s' "$_hits" | LC_ALL=C /usr/bin/cut -c1-11 | LC_ALL=C /usr/bin/sort -u | /usr/bin/tr -d ' ' | /usr/bin/tr '\n' ' '
   # EFI/BOOT/BOOTX64.EFI is all that many systems install. It is ours only if our loader is on the volume (the
   # marker is a string it prints). Attribute after the name: any file bit set, or none (a NUL, so end of line here).
   _file="BOOTX64 EFI([$(printf '\001\002\003\004\005\006\007\040\041\042\043\044\045\046\047')]|$)"
-  LC_ALL=C /usr/bin/tr '\000' '\n' <"$1" | LC_ALL=C /usr/bin/grep -a -q -E "$_file"
+  LC_ALL=C /usr/bin/tr -s '\000' '\n' <"$1" | LC_ALL=C /usr/bin/grep -a -q -E "$_file"
   case $? in
     0) LC_ALL=C /usr/bin/grep -a -q -F 'anathema-xboot: ' "$1"
        case $? in 0) ;; 1) printf 'EFI/BOOT/BOOTX64.EFI ' ;; *) return 2 ;; esac ;;
@@ -237,6 +238,7 @@ if [ "$MODE" = partition ]; then
     echo "m27inst: + dd if=/dev/r$ESP_PART of=<tmp image> bs=1m, then refuse if it holds other boot loaders"
   else
     [ -n "$PREV_SZ" ] || fail "cannot read the size of the startup partition $ESP_PART; nothing was erased"
+    log "checking the startup partition $ESP_PART for other boot loaders ($((PREV_SZ / 1048576)) MiB); this can take a while"
     IMG=$(/usr/bin/mktemp /private/var/tmp/m27esp.XXXXXX) || fail "mktemp"
     /usr/sbin/diskutil unmount force "/dev/$ESP_PART" >/dev/null 2>&1
     /bin/dd if="/dev/r$ESP_PART" of="$IMG" bs=1m 2>/dev/null && [ "$(/usr/bin/stat -f %z "$IMG")" = "$PREV_SZ" ] \
