@@ -127,6 +127,75 @@ def read_table(path):
     return dg.hex(), first_u, last_u, out
 
 
+APFS_T = "7C3457EF-0000-11AA-AA11-00306543ECAC"
+
+
+def edit_table(path, fn):
+    """Rewrites both copies of the GPT of `path` after `fn(entries: bytearray)` changed the entry array."""
+    with open(path, "r+b") as f:
+        f.seek(0, 2)
+        sectors = f.tell() // 512
+        f.seek(512)
+        h = bytearray(f.read(512))
+        lba = struct.unpack_from("<Q", h, 72)[0]
+        f.seek(lba * 512)
+        ent = bytearray(f.read(128 * 128))
+        fn(ent)
+        crc = zlib.crc32(ent)
+        for this, other, table in ((1, sectors - 1, 2), (sectors - 1, 1, sectors - 33)):
+            hh = bytearray(h[:92])
+            struct.pack_into("<Q", hh, 24, this)
+            struct.pack_into("<Q", hh, 32, other)
+            struct.pack_into("<Q", hh, 72, table)
+            struct.pack_into("<I", hh, 88, crc)
+            struct.pack_into("<I", hh, 16, 0)
+            struct.pack_into("<I", hh, 16, zlib.crc32(hh))
+            f.seek(table * 512)
+            f.write(bytes(ent))
+            f.seek(this * 512)
+            f.write(bytes(hh) + bytes(420))
+
+
+def entry_names(path):
+    return [e[4] for e in read_table(path)[3]]
+
+
+def craft_cut_between(path, orig_back):
+    """The state a power cut leaves between the two table writes: the front copy is the new table, the back copy the old one."""
+    with open(path, "r+b") as f:
+        f.seek(0, 2)
+        sectors = f.tell() // 512
+        f.seek((sectors - 33) * 512)
+        f.write(orig_back)
+
+
+def craft_cut_final(path, part_offsets):
+    """The state after the final table and before the loader got its name: our two partitions are an EFI system partition
+    and an APFS one, there is no build partition, and the boot partition holds the loader under its waiting name."""
+    def fn(ent):
+        for i in range(128):
+            e = ent[i * 128:(i + 1) * 128]
+            if e[:16] == bytes(16):
+                continue
+            name = e[56:128].decode("utf-16-le").rstrip("\0")
+            if name == "Anathema EFI":
+                ent[i * 128:i * 128 + 16] = guid_bytes(ESP_T)
+            elif name == "Anathema macOS":
+                ent[i * 128:i * 128 + 16] = guid_bytes(APFS_T)
+            elif name == "Anathema build":
+                ent[i * 128:(i + 1) * 128] = bytes(128)
+    edit_table(path, fn)
+    esp = next(e for e in read_table(path)[3] if e[4] == "Anathema EFI")
+    fat = f"{path}@@{esp[2] * 512}"
+    size_sectors = esp[3] - esp[2] + 1
+    subprocess.run(["mformat", "-i", fat, "-F", "-T", str(size_sectors), "-v", "ANATHEMA", "::"], check=True, env=ENV)
+    subprocess.run(["mmd", "-i", fat, "::anathema", "::anathema/loader-pending"], check=True, env=ENV)
+    note = Path(str(path) + ".note")
+    note.write_bytes(os.urandom(20000))
+    subprocess.run(["mcopy", "-i", fat, str(note), "::anathema/loader-pending/loader.efi"], check=True, env=ENV)
+    note.unlink()
+
+
 def digest_whole(path):
     return e2e.digest(Path(path))
 
@@ -357,7 +426,7 @@ def boot_other(a, disk, bystander, password, vars_from):
         raise SystemExit("the login window was not recognised: look at the screenshots in " + str(bdir))
 
 
-def stop_then_start_over(a, whole):
+def stop_then_start_over(a, whole, cut=None):
     out = a.out
     target, bystander = out / "target.raw", out / "bystander.raw"
     if whole:
@@ -366,6 +435,9 @@ def stop_then_start_over(a, whole):
         parts = []
     else:
         parts = make_other_system(target, a.size_gib)
+        with open(target, "rb") as f:
+            f.seek(-33 * 512, 2)
+            orig_back = f.read()
     e2e.make_bystander(bystander, a.size_gib)
     before = {"sector0": sha_range(target, 0, 0), "parts": [sha_range(target, *p) for p in parts], "table": read_table(target) if parts else None, "bystander": digest_whole(bystander)}
     run = Run(a, "install", [(target, "OTHEROS000001"), (bystander, "BYSTANDER0001")])
@@ -410,6 +482,12 @@ def stop_then_start_over(a, whole):
             pass
     finally:
         run.finish()
+    if cut == "between":
+        craft_cut_between(target, orig_back)
+        result["crafted"] = "front copy new, back copy old (a cut between the two table writes)"
+    elif cut == "final":
+        craft_cut_final(target, parts)
+        result["crafted"] = "final types, no build partition, loader folder under its waiting name (a cut before the loader was named)"
     t1 = read_table(target)
     result["table_after_stop"] = [e[4] for e in t1[3]]
     logs = subprocess.run(["mdir", "-b", "-i", f"{run.stick}@@1048576", "::logs"], capture_output=True, text=True, env=ENV)
@@ -450,7 +528,7 @@ def stop_then_start_over(a, whole):
     result["checks"] = checks
     result["ok"] = all(checks.values())
     print(json.dumps(result, indent=1), flush=True)
-    (out / ("stop-whole.json" if whole else "stop-beside.json")).write_text(json.dumps(result, indent=1) + "\n")
+    (out / ("stop-whole.json" if whole else f"stop-beside{cut or ''}.json")).write_text(json.dumps(result, indent=1) + "\n")
     if not result["ok"]:
         raise SystemExit("START OVER RUN FAILED: " + json.dumps({k: v for k, v in checks.items() if not v}))
 
@@ -471,7 +549,7 @@ def look(a, disk):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("image", type=Path)
-    ap.add_argument("scenario", choices=["beside", "stop-beside", "stop-whole", "look"])
+    ap.add_argument("scenario", choices=["beside", "stop-beside", "stop-whole", "cut-between", "cut-final", "look"])
     ap.add_argument("disk", nargs="?", type=Path)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--license-sha256", required=True)
@@ -492,7 +570,7 @@ def main():
             raise SystemExit("OVMF not found")
         a.ovmf_code, a.ovmf_vars = found
     a.out.mkdir(parents=True, exist_ok=True)
-    {"beside": lambda: beside(a), "stop-beside": lambda: stop_then_start_over(a, False), "stop-whole": lambda: stop_then_start_over(a, True), "look": lambda: look(a, a.disk)}[a.scenario]()
+    {"beside": lambda: beside(a), "stop-beside": lambda: stop_then_start_over(a, False), "stop-whole": lambda: stop_then_start_over(a, True), "cut-between": lambda: stop_then_start_over(a, False, "between"), "cut-final": lambda: stop_then_start_over(a, False, "final"), "look": lambda: look(a, a.disk)}[a.scenario]()
 
 
 if __name__ == "__main__":
