@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import warnings
+import zlib
 
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE / "assets"
@@ -535,8 +536,43 @@ def read_sector0(path):
         return f.read(SECTOR)
 
 
+def table_problem(path):
+    """Why the partition table of this drive must not be changed, or None. sgdisk writes the backup copy of the table to
+    the very end of the drive. On a RAID member, or any drive whose table ends earlier, something else may live there."""
+    other = set(output("wipefs", "--no-act", "--noheadings", "--output", "TYPE", path).split()) - {"gpt", "PMBR"}
+    if other:
+        return f"the drive itself carries a signature ({', '.join(sorted(other))}), for example as a member of a RAID"
+    with open(path, "rb") as f:
+        last = f.seek(0, 2) // SECTOR - 1
+
+        def copy(lba):
+            """The header at `lba` and its entries, without the fields that differ between the copies; None if damaged."""
+            f.seek(lba * SECTOR)
+            h = f.read(SECTOR)
+            if len(h) != SECTOR or h[:8] != b"EFI PART":
+                return None
+            u32, u64 = (lambda at: int.from_bytes(h[at:at + 4], "little")), (lambda at: int.from_bytes(h[at:at + 8], "little"))
+            size, length = u32(12), u32(80) * u32(84)
+            if not 92 <= size <= SECTOR or not 0 < length <= MIB or u64(24) != lba \
+                    or zlib.crc32(h[:16] + bytes(4) + h[20:size]) != u32(16):
+                return None
+            f.seek(u64(72) * SECTOR)
+            entries = f.read(length)
+            return (u64(32), h[40:72], h[80:88], entries) if zlib.crc32(entries) == u32(88) else None
+
+        front, back = copy(1), copy(last)
+    if front is None:
+        return "the partition table is damaged"
+    if back is None or front[0] != last:
+        return ("the backup of the partition table is not at the end of the drive (a member of a RAID, a copy of a smaller "
+                "drive, or damage)")
+    if back[0] != 1 or front[1:] != back[1:]:
+        return "the two copies of the partition table differ"
+    return None
+
+
 def beside_candidates(disk_list, live=None, blank_check=None):
-    """(disk, table, regions) for each internal GPT disk with usable free space or an empty partition."""
+    """(disk, its generation, table, regions) for each internal GPT disk with usable free space or an empty partition."""
     found = []
     for d in disk_list:
         if not (d["type"] == "disk" and d["tran"] in ("nvme", "sata", "ata") and not d["rm"] and not d["hotplug"]
@@ -544,10 +580,17 @@ def beside_candidates(disk_list, live=None, blank_check=None):
                 and d["pttype"] == "gpt" and d["name"] != live
                 and re.fullmatch(r"(sd[a-z]+|nvme\d+n\d+)", d["name"])):
             continue
+        # taken now, before anyone chooses: a drive that comes in its place while the list is on the screen has another one
+        seq = generation(d)
         t = gpt("/dev/" + d["name"])
         regions = free_regions(t) + (empty_partitions(t, lambda n, d=d: blank_check(d, n)) if blank_check else [])
-        if regions:
-            found.append((d, t, regions))
+        if not regions:
+            continue
+        problem = f"the drive is marked as {d['fstype']}" if d["fstype"] else table_problem("/dev/" + d["name"])
+        if problem:
+            print(f"  {d['name']}   {d['model']}   Not offered: {problem}.")
+            continue
+        found.append((d, seq, t, regions))
     return found
 
 
@@ -580,12 +623,14 @@ def prepare_beside(d, seq, region, root):
     an empty partition the user picked is replaced. Returns the device names and the numbers used."""
     path = "/dev/" + d["name"]
     confirm_drive(d, seq)
+    problem = table_problem(path)
+    require(not problem, f"{d['name']} was not touched: {problem}.")
     before = gpt(path)
     mbr = read_sector0(path)
     require(protective_mbr(mbr), "This disk has a hybrid or unusual MBR in sector 0, which would be rewritten. Not touching it.")
-    again = free_regions(before) + [r for r in [region] if r["partition"]]
-    require(any(r["start"] == region["start"] and r["sectors"] == region["sectors"] for r in again),
-            "The disk changed, cancelled")
+    # the chosen space as the table has it now, not as it was listed
+    again = free_regions(before) + empty_partitions(before, lambda n: n == region["partition"])
+    require(region in again, "The disk changed, cancelled")
     if region["partition"]:
         require(partition_is_blank(d, region["partition"]), "The partition is not empty any more")
     require(ROOT_MIN <= root <= root_room({"size": region["sectors"] * SECTOR}), "Unexpected macOS size")
@@ -620,21 +665,21 @@ def select_beside():
     found = beside_candidates(disks(), live_disk_or_none(), partition_is_blank)
     require(found, f"No internal GPT disk has at least {MIN_REGION_GIB} GiB of free space or an empty partition.")
     options = []
-    for d, t, regions in found:
+    for d, seq, t, regions in found:
         for r in regions:
-            options.append((d, t, r))
-    for n, (d, t, r) in enumerate(options, 1):
+            options.append((d, seq, t, r))
+    for n, (d, seq, t, r) in enumerate(options, 1):
         what = (f"empty partition {r['partition']}" if r["partition"] else "free space")
         print(f"  {n}  {d['name']}  {d['model']}  {what}, {r['sectors'] * SECTOR // GIB} GiB at sector {r['start']}")
     pick = input("Where to install (number, Enter cancels) > ").strip()
     require(pick.isdigit() and 1 <= int(pick) <= len(options), "Nothing selected")
-    d, t, r = options[int(pick) - 1]
+    d, seq, t, r = options[int(pick) - 1]
     require(protective_mbr(read_sector0("/dev/" + d["name"])),
             f"{d['name']} has a hybrid or unusual MBR in sector 0 (for example for a BIOS-booting Linux). Writing the "
             "partition table would rewrite it, so this disk is not touched.")
     print(f"\nKept exactly as they are on {d['name']}:")
     print("\n".join(kept_listing(d, t, r)) or "  (nothing)")
-    return d, t, r
+    return d, seq, r
 
 
 def live_disk_or_none():
@@ -715,10 +760,11 @@ def install(usb=False, tail=False, beside=False):
     if tail:
         disk, target = tail_target()
     elif beside:
-        disk, _table, region = select_beside()
+        disk, seq, region = select_beside()
     else:
         disk = select_disk(usb)
-    seq = generation(disk)
+    if not beside:
+        seq = generation(disk)
     processor_gate(disk["name"])
     print("This experimental system relaxes macOS security checks. Use a disposable PC.")
     if beside:
