@@ -295,6 +295,8 @@ pub fn prepare(disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result
             // a drive with data is allowed after the confirmation: what identifies its old contents goes first, so no
             // stale file system or table is ever found again in the new layout
             note(&format!("erasing the partition table and signatures of {} partitions", cur.parts.len()));
+            // an installation of ours that goes with the drive's old contents takes its firmware entry with it
+            let old = partitions_in(&dev, size / SECTOR);
             for p in &cur.parts {
                 zero(&dev, p.start, p.size.min(4 * MIB))?;
                 if p.size > 68 * MIB {
@@ -307,6 +309,7 @@ pub fn prepare(disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result
             zero(&dev, 0, 4 * MIB)?;
             zero(&dev, size - 4 * MIB, 4 * MIB)?;
             dev.sync_all().map_err(err("flushing"))?;
+            forget_entries(&old, note);
             note("creating the partitions");
             let parts = layout_parts(size / SECTOR, &layout, unique, false);
             write_gpt(&dev, size / SECTOR, &parts, r[48..64].try_into().unwrap())?;
@@ -455,7 +458,7 @@ pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
         let triple = triple.unwrap();
         let before = read_table_repairing(&dev, size / SECTOR)?;
         let mut t = before.clone();
-        let mut gone = vec![];
+        let (mut gone, mut gone_ids) = (vec![], vec![]);
         for &i in &triple {
             let p = &cur.parts[i];
             let e = before.used().into_iter().find(|e| e.number == p.number).ok_or("one of our partitions is not in the table any more")?;
@@ -463,6 +466,7 @@ pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
                 return Err("a partition is not what it was a moment ago. Nothing was written".into());
             }
             gone.push((e.number, p.start, p.size));
+            gone_ids.push(e.unique);
         }
         note(&format!("removing the unfinished installation on {} ({} partitions); the other {} are not touched", disk.model, triple.len(), cur.parts.len() - triple.len()));
         for (_, start, len) in &gone {
@@ -486,10 +490,12 @@ pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
         }
         reread(&dev);
         unsafe { libc::sync() };
+        forget_entries(&gone_ids, note);
         note("the unfinished installation is gone; the room is free again");
         return Ok(());
     }
     note(&format!("erasing the unfinished installation on {} ({} partitions)", disk.model, cur.parts.len()));
+    let old = partitions_in(&dev, size / SECTOR);
     for p in &cur.parts {
         zero(&dev, p.start, p.size.min(4 * MIB))?;
         if p.size > 8 * MIB {
@@ -501,6 +507,7 @@ pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
     dev.sync_all().map_err(err("flushing"))?;
     reread(&dev);
     unsafe { libc::sync() };
+    forget_entries(&old, note);
     note("the drive is blank again");
     Ok(())
 }
@@ -733,6 +740,7 @@ fn name_loader(target: &Target, note: Note) -> Result<(), String> {
 /// Unmounts and destroys the build area. With `ok`, also gives the partitions their real types, which is what
 /// makes the drive bootable: until here nothing on it claimed to be.
 pub fn finish(target: &Target, ok: bool, note: Note) -> Result<(), String> {
+    *BOOT_ENTRY.lock().unwrap() = None;
     unsafe { libc::sync() };
     let mut first_error = None;
     let mut keep = |r: Result<(), String>| {
@@ -812,33 +820,55 @@ pub fn finish(target: &Target, ok: bool, note: Note) -> Result<(), String> {
     }
 }
 
-/// Adds a boot entry for the new boot partition and makes it the next boot only. BootOrder and everyone else's entries
-/// are left alone. Best effort, like the text installer's: the removable path on the boot partition is the fallback.
-fn boot_next(target: &Target, esp: &gpt::Entry, note: Note) {
-    let vars = Path::new("/sys/firmware/efi/efivars");
-    let say_no = |why: &str| note(&format!("no UEFI boot entry was added ({why}); choose the new drive in the PC's boot menu"));
+const EFIVARS: &str = "/sys/firmware/efi/efivars";
+
+/// What the last finished installation told the firmware (for the Done screen, which has to say what is true).
+static BOOT_ENTRY: std::sync::Mutex<Option<BootEntry>> = std::sync::Mutex::new(None);
+
+pub fn last_boot_entry() -> Option<BootEntry> {
+    BOOT_ENTRY.lock().unwrap().clone()
+}
+
+/// The unique ids of the partitions in a drive's table, as far as it can be read (a drive without one has none).
+fn partitions_in(dev: &File, sectors: u64) -> Vec<[u8; 16]> {
+    read_table(dev, sectors).map(|t| t.used().iter().map(|e| e.unique).collect()).unwrap_or_default()
+}
+
+/// The variables are mounted read-only while the installer runs; they are opened only around a change of ours.
+fn with_efivars<T>(f: impl FnOnce(&Path) -> T) -> Option<T> {
+    let vars = Path::new(EFIVARS);
     if !vars.is_dir() {
-        return say_no("this PC did not start in UEFI mode");
+        return None;
     }
-    // the variables are mounted read-only while the installer runs; opened only for these two writes
-    let _ = run("mount", &["-o", "remount,rw", "/sys/firmware/efi/efivars"]);
-    let names: Vec<String> = fs::read_dir(vars).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
-    let result = (|| -> Result<u16, String> {
-        let number = efi::free_number(&names).ok_or("no free entry number")?;
-        let option = efi::load_option("Anathema", esp.number, esp.first, esp.last + 1 - esp.first, target.unique[0], efi::LOADER_PATH);
-        fs::write(vars.join(efi::entry_file(number)), efi::variable(&option)).map_err(err("writing the boot entry"))?;
-        if let Err(e) = fs::write(vars.join(efi::next_file()), efi::variable(&number.to_le_bytes())) {
-            // an entry that nothing points to would only clutter the menu
-            let _ = fs::remove_file(vars.join(efi::entry_file(number)));
-            return Err(format!("writing BootNext: {e}"));
-        }
-        Ok(number)
-    })();
-    let _ = run("mount", &["-o", "remount,ro", "/sys/firmware/efi/efivars"]);
-    match result {
-        Ok(n) => note(&format!("UEFI boot entry Boot{n:04X} added and set for the next start only; the boot order was not changed")),
-        Err(e) => say_no(&e),
+    let _ = run("mount", &["-o", "remount,rw", EFIVARS]);
+    let r = f(vars);
+    let _ = run("mount", &["-o", "remount,ro", EFIVARS]);
+    Some(r)
+}
+
+/// Takes the firmware entries of ours for partitions that are gone out of the boot order and out of the firmware.
+/// Entries of other systems are never touched: only one with our label for one of exactly these partitions goes.
+fn forget_entries(partitions: &[[u8; 16]], note: Note) {
+    if partitions.is_empty() {
+        return;
     }
+    for n in with_efivars(|vars| efi::remove_ours(vars, partitions)).unwrap_or_default() {
+        note(&format!("UEFI boot entry Boot{n:04X} of the removed installation taken out of the boot order and removed"));
+    }
+}
+
+/// Adds a boot entry for the new boot partition, makes it the next boot, and puts it at the end of the boot order (see
+/// efi.rs for when the order is left alone). Everyone else's entries are left as they are. Best effort, like the text
+/// installer's: the removable path on the boot partition is the fallback.
+fn boot_next(target: &Target, esp: &gpt::Entry, note: Note) {
+    let option = efi::load_option(efi::LABEL, esp.number, esp.first, esp.last + 1 - esp.first, target.unique[0], efi::LOADER_PATH);
+    let result = with_efivars(|vars| efi::add_entry(vars, &option, target.unique[0])).unwrap_or(BootEntry::None { why: "this PC did not start in UEFI mode".into() });
+    match &result {
+        BootEntry::Listed { number } => note(&format!("UEFI boot entry Boot{number:04X} added, set for the next start, and put at the end of the boot order; nothing else in the order was changed")),
+        BootEntry::OnceOnly { number, why } => note(&format!("UEFI boot entry Boot{number:04X} added and set for the next start only; the boot order was not changed ({why})")),
+        BootEntry::None { why } => note(&format!("no UEFI boot entry was added ({why}); choose the new drive in the PC's boot menu")),
+    }
+    *BOOT_ENTRY.lock().unwrap() = Some(result);
 }
 
 #[cfg(test)]

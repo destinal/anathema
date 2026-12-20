@@ -271,6 +271,9 @@ impl Platform for Linux {
     fn finish_target(&self, target: &Target, ok: bool, note: Note) -> Result<(), String> {
         target::finish(target, ok, note)
     }
+    fn boot_entry(&self) -> Option<BootEntry> {
+        target::last_boot_entry()
+    }
 
     fn power(&self, off: bool) {
         for i in self.ifaces().iter().filter(|i| i.kind == IfKind::Wired) {

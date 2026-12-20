@@ -301,6 +301,27 @@ pub struct Disk {
     pub loader: bool,
 }
 
+/// What the PC's firmware was told about the new system when the installation ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum BootEntry {
+    /// an entry was added, it is the next start, and it is at the end of the boot order: the boot menu lists it
+    Listed { number: u16 },
+    /// an entry was added and is the next start, but it is not in the boot order (and why): the menu may not list it
+    OnceOnly { number: u16, why: String },
+    /// no entry could be added (and why): the drive has to be chosen in the boot menu
+    None { why: String },
+}
+
+/// What the Done screen says after an installation beside another system: only what the firmware really took.
+pub fn after_beside_text(entry: Option<&BootEntry>) -> String {
+    let kept = "Everything else on the drive was left as it was.";
+    match entry {
+        Some(BootEntry::Listed { .. }) => format!("{kept} The PC opens macOS this one time. After that it starts what it always did; to open macOS again, press the PC’s boot-menu key as it starts (F12 on most PCs) and choose “Anathema”."),
+        Some(BootEntry::OnceOnly { .. }) => format!("{kept} The PC opens macOS this one time. After that it starts what it always did. This PC didn’t let the installer add macOS to its boot menu, so it may be missing there: press the boot-menu key as the PC starts (F12 on most PCs) and choose “Anathema” if it is listed. If it isn’t, add a boot entry for this drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord."),
+        _ => format!("{kept} The installer couldn’t tell this PC to open macOS, so it starts what it always did. To open macOS, press the boot-menu key as the PC starts (F12 on most PCs) and look for this drive; if that opens the other system, add a boot entry for the drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord."),
+    }
+}
+
 /// Where an installation goes on the chosen drive.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum Place {
@@ -678,11 +699,13 @@ pub struct Install {
     pub place: Place,
     /// the copy of the log on the installer's USB drive, once the installation ended: the file's name, or why not
     pub log_copy: Option<Result<String, String>>,
+    /// what the firmware was told about the new system (None: nothing was tried, as for a USB drive)
+    pub boot_entry: Option<BootEntry>,
 }
 
 impl Default for Install {
     fn default() -> Self {
-        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), full_name: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None, place: Place::Whole, log_copy: None }
+        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), full_name: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None, place: Place::Whole, log_copy: None, boot_entry: None }
     }
 }
 
