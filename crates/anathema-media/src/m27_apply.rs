@@ -658,6 +658,9 @@ pub fn headless(t: &mut Tree, adbd: Option<(&Path, &[String])>) -> Result<()> {
 /// whenever loginwindow's preferences change. Every part checks first and does nothing when it is already done.
 pub const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
 
+/// Mounts the Data stand-in volume, from [`FEATUREFLAGS`] before any daemon starts and from [`BOOTFIX_SH`] if that failed.
+pub const DATAVOL_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-datavol.sh");
+
 pub const BOOTFIX_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.bootfix.plist");
 
 /// Holds bluetoothd's service name while bluetoothd is off, so that its clients ask once instead of thousands of times a
@@ -694,6 +697,7 @@ pub fn system_fixes(t: &mut Tree, autologin: bool) -> Result<()> {
     t.say("== boot-time fixes (anathema-bootfix)");
     // a Windows checkout of this repository may hold both files with CRLF line ends, and /bin/sh would not run that
     t.put("usr/local/sbin/anathema-bootfix", BOOTFIX_SH.replace("\r\n", "\n").as_bytes(), 0o755)?;
+    t.put("usr/local/sbin/anathema-datavol", DATAVOL_SH.replace("\r\n", "\n").as_bytes(), 0o755)?;
     t.put("Library/LaunchDaemons/com.anathema.bootfix.plist", BOOTFIX_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)
 }
 
@@ -741,18 +745,17 @@ const DA_PREFS: &str = "Library/Preferences/SystemConfiguration/com.apple.DiskAr
 /// launchd daemons of Apple silicon hardware a PC does not have (see apply), mirrored in guest/apply.sh.
 pub const AS_HW_DAEMONS: [&str; 6] = ["centaurid", "corerepaird", "iomfb_bics_daemon", "iomfb_fdr_loader", "appleh13camerad", "peakpowermanagerd"];
 
-const FEATUREFLAGS: &str = "#!/bin/sh\n/usr/libexec/init_featureflags.real \"$@\"\necho \"m27: init_featureflags exited $? (ignored)\" > /dev/console\nexit 0\n";
+const FEATUREFLAGS: &str = "#!/bin/sh\n/usr/libexec/init_featureflags.real \"$@\"\necho \"m27: init_featureflags exited $? (ignored)\" > /dev/console\n/usr/bin/timeout -k 5 30 /usr/local/sbin/anathema-datavol early\nexit 0\n";
 
 /// fix273c: put init_featureflags behind an exit-0 wrapper. A second run must not move the wrapper itself to
 /// `.real`: it would then call itself forever at boot.
 pub fn featureflags_wrapper(t: &mut Tree) -> Result<()> {
     const F: &str = "usr/libexec/init_featureflags";
-    if fs::read(t.p(F)).map(|b| b == FEATUREFLAGS.as_bytes()).unwrap_or(false) {
-        t.say("== fix273c: init_featureflags wrapper already in place");
-        return Ok(());
-    }
     t.say("== fix273c: init_featureflags wrapper (run the 27.3 build, exit 0)");
-    t.rename(F, &format!("{F}.real"))?;
+    // an older wrapper has other text: replace it, but never move it to .real, where it would call itself
+    if !fs::read(t.p(F)).map(|b| b.starts_with(b"#!/bin/sh\n/usr/libexec/init_featureflags.real ")).unwrap_or(false) {
+        t.rename(F, &format!("{F}.real"))?;
+    }
     t.put(F, FEATUREFLAGS.as_bytes(), 0o755)
 }
 
@@ -1309,6 +1312,8 @@ mod tests {
         let mut t = Tree::new(&tmp.0);
         t.put("usr/libexec/init_featureflags", b"real", 0o755).unwrap();
         featureflags_wrapper(&mut t).unwrap();
+        let old = "#!/bin/sh\n/usr/libexec/init_featureflags.real \"$@\"\nexit 0\n";
+        t.put("usr/libexec/init_featureflags", old.as_bytes(), 0o755).unwrap();
         featureflags_wrapper(&mut t).unwrap();
         assert_eq!(fs::read(t.p("usr/libexec/init_featureflags.real")).unwrap(), b"real");
         assert_eq!(fs::read(t.p("usr/libexec/init_featureflags")).unwrap(), FEATUREFLAGS.as_bytes());
@@ -1445,7 +1450,10 @@ mod tests {
         let Some(Value::Array(wp)) = w.get("WatchPaths") else { panic!("no WatchPaths") };
         assert!(matches!(&wp[0], Value::Str(s) if s == "/Library/Preferences/com.apple.loginwindow.plist"));
         let sh = fs::read_to_string(r.join("usr/local/sbin/anathema-bootfix")).unwrap();
-        assert!(sh.starts_with("#!/bin/sh\n") && sh.contains("autoLoginUserScreenLocked") && sh.contains("/System/Volumes/Data"));
+        assert!(sh.starts_with("#!/bin/sh\n") && sh.contains("autoLoginUserScreenLocked"));
+        // the volume is mounted by a boot task, before mds can ask for it; bootfix only repeats it
+        assert!(sh.contains("\n/usr/local/sbin/anathema-datavol\n") && FEATUREFLAGS.contains("/usr/local/sbin/anathema-datavol early\n"));
+        assert_eq!(t.mode_of("usr/local/sbin/anathema-datavol").unwrap(), 0o755);
         assert!(!sh.contains('\r'));
         assert_eq!(t.mode_of("usr/local/sbin/anathema-bootfix").unwrap(), 0o755);
     }

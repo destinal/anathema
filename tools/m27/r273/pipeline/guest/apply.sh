@@ -118,6 +118,7 @@ if [ $AUTOLOGIN = 1 ]; then
 fi
 say "== boot-time fixes (anathema-bootfix)"
 inst $W/anathema-bootfix.sh $MP/usr/local/sbin/anathema-bootfix 755 0:0
+inst $W/anathema-datavol.sh $MP/usr/local/sbin/anathema-datavol 755 0:0
 inst $W/com.anathema.bootfix.plist $MP/Library/LaunchDaemons/com.anathema.bootfix.plist 644 0:0
 
 say "== no SMC: PerfPowerServices spins"
@@ -195,6 +196,8 @@ F=$MP/usr/libexec/init_featureflags
 #!/bin/sh
 /usr/libexec/init_featureflags.real "$@"
 echo "m27: init_featureflags exited $? (ignored)" > /dev/console
+# a boot task is done before the first daemon starts: mount the Data volume here, so that mds finds it
+/usr/bin/timeout -k 5 30 /usr/local/sbin/anathema-datavol early
 exit 0
 X
 /usr/sbin/chown root:wheel $F && /bin/chmod 755 $F

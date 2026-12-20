@@ -209,7 +209,8 @@ fn applies_like_apply_sh() {
     // other outputs
     // the aot step installs the 27.3 build first, then fix273c moves it to .real behind the wrapper
     assert_eq!(fs::read(tree.join("usr/libexec/init_featureflags.real")).unwrap(), b"aot 27.3");
-    assert!(fs::read_to_string(tree.join("usr/libexec/init_featureflags")).unwrap().ends_with("exit 0\n"));
+    let ff = fs::read_to_string(tree.join("usr/libexec/init_featureflags")).unwrap();
+    assert!(ff.contains("/usr/local/sbin/anathema-datavol early\n") && ff.ends_with("exit 0\n"));
     assert_eq!(fs::read(tree.join("usr/local/aot/foo")).unwrap(), b"aot");
     assert!(tree.join("System/Library/CoreServices/MenuBarAgent.app/Contents/Info.plist").exists());
     assert!(tree.join("Users/alice/Library/Application Support/com.apple.wallpaper/Store/Index.plist").exists());
@@ -252,6 +253,7 @@ fn applies_like_apply_sh() {
     assert_eq!(m["/Library/Preferences"].1, 80, "new dirs take the parent's group from the base manifest");
     assert_eq!(m["/usr/libexec/init_featureflags"], (0, 0, 0o755));
     assert_eq!(m["/usr/local/sbin/anathema-bootfix"], (0, 0, 0o755));
+    assert_eq!(m["/usr/local/sbin/anathema-datavol"], (0, 0, 0o755));
     assert_eq!(m["/Library/LaunchDaemons/com.anathema.bootfix.plist"], (0, 0, 0o644));
     assert_eq!(m["/private/etc/kcpassword"], (0, 0, 0o600));
     assert_eq!(m["/System/Library/dyld/dyld_shared_cache_x86_64"], (0, 0, 0o755));

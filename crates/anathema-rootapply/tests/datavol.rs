@@ -1,13 +1,15 @@
-//! anathema-bootfix may only touch the APFS container `/` is in. Runs the script's Data volume part against stand-ins
-//! for the macOS tools, with other drives listed first.
+//! anathema-datavol may only touch the APFS container `/` is in, both as a boot task and when anathema-bootfix repeats
+//! it. Runs the scripts against stand-ins for the macOS tools, with other drives listed first.
 #![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-const SCRIPT: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
+const BOOTFIX: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
+const DATAVOL: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-datavol.sh");
 const DATA: &str = "/System/Volumes/Data";
 /// A Mac's drive and another Anathema, both listed before the drive `/` is on.
 const FOREIGN: &[(&str, &str, &str)] = &[
@@ -48,6 +50,7 @@ impl Mac {
             ("sysctl", format!("cat {d}/bootuuid; [ -s {d}/bootuuid ]")),
             ("diskutil", format!("[ \"$1\" = list ] && exit 0; echo \"diskutil $*\" >> {d}/calls; cat {d}/added >> {d}/ioreg")),
             ("mount_apfs", format!("echo \"mount_apfs $*\" >> {d}/calls; echo \"$1 on $2 (apfs, local, journaled)\" >> {d}/mounts")),
+            ("newfs_apfs", format!("echo \"newfs_apfs $*\" >> {d}/calls; cat {d}/added >> {d}/ioreg; [ ! -e {d}/hang ] || exec /bin/sleep 60")),
             (
                 "umount",
                 format!("echo \"umount $*\" >> {d}/calls; [ -e {d}/busy ] && exit 1; grep -v -e \"^$1 on \" -e \" on $1 (\" {d}/mounts > {d}/m2; mv {d}/m2 {d}/mounts"),
@@ -55,7 +58,8 @@ impl Mac {
             ("defaults", "exit 1".into()),
             ("pmset", "exit 0".into()),
             ("launchctl", "exit 0".into()),
-            ("sleep", "exit 0".into()),
+            // "late": the volume shows up while the script waits
+            ("sleep", format!("[ ! -e {d}/late ] || {{ rm {d}/late; cat {d}/added >> {d}/ioreg; }}")),
         ] {
             let p = m.dir.join("bin").join(tool);
             fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -65,19 +69,31 @@ impl Mac {
     }
 
     fn run(&self) -> Ran {
+        self.start("bootfix", &[])
+    }
+
+    fn command(&self, script: &str, args: &[&str]) -> Command {
         let d = self.dir.display().to_string();
-        // the same script, only with its absolute paths moved into our folder
-        let sh = SCRIPT
-            .replace("PATH=/usr/bin:/bin:/usr/sbin:/sbin", &format!("PATH={d}/bin:/usr/bin:/bin"))
-            .replace("> /dev/console", &format!(">> {d}/log"))
-            .replace("/etc/fstab", &format!("{d}/fstab"))
-            .replace("/var/run/", &format!("{d}/"))
-            .replace("L=/System/", &format!("L={d}/System/"))
-            .replace("mkdir -p $M", ":");
-        assert_eq!(sh.matches(" /System/").count(), SCRIPT.matches(" /System/").count());
-        fs::write(self.dir.join("script"), sh).unwrap();
-        let st = Command::new("/bin/sh").arg(self.dir.join("script")).status().unwrap();
-        assert!(st.success());
+        // the same scripts, only with their absolute paths moved into our folder
+        for (name, text) in [("bootfix", BOOTFIX), ("datavol", DATAVOL)] {
+            let sh = text
+                .replace("PATH=/usr/bin:/bin:/usr/sbin:/sbin", &format!("PATH={d}/bin:/usr/bin:/bin"))
+                .replace("> /dev/console", &format!(">> {d}/log"))
+                .replace("/etc/fstab", &format!("{d}/fstab"))
+                .replace("/var/run/", &format!("{d}/"))
+                .replace("L=/System/", &format!("L={d}/System/"))
+                .replace("/usr/local/sbin/anathema-datavol", &format!("/bin/sh {d}/datavol"))
+                .replace("mkdir -p $M", ":");
+            fs::write(self.dir.join(name), sh).unwrap();
+        }
+        let mut c = Command::new("/bin/sh");
+        c.arg(self.dir.join(script)).args(args);
+        c
+    }
+
+    fn start(&self, script: &str, args: &[&str]) -> Ran {
+        let st = self.command(script, args).status().unwrap();
+        assert!(script != "bootfix" || st.success());
         let get = |f: &str| fs::read_to_string(self.dir.join(f)).unwrap();
         let r = Ran { calls: get("calls"), log: get("log"), fstab: get("fstab"), mounts: get("mounts") };
         fs::remove_dir_all(&self.dir).unwrap();
@@ -154,6 +170,8 @@ fn changes_nothing_when_the_container_is_not_certain() {
         assert_eq!(r.calls, "", "{name}");
         assert_eq!(r.fstab, fstab, "{name}");
         assert_eq!(r.log.matches("changed nothing").count(), 1, "{name}: {}", r.log);
+        let r = Mac::new(name, vols, mounts, &fstab, bootuuid).start("datavol", &["early"]);
+        assert_eq!((&r.calls[..], &r.fstab[..]), ("", &fstab[..]), "{name} early");
     }
 }
 
@@ -161,4 +179,54 @@ fn changes_nothing_when_the_container_is_not_certain() {
 fn two_of_ours_mount_none() {
     let r = Mac::new("two", &with_root(&[("disk3s5", "CCCC-5", "AnxData"), ("disk3s6", "CCCC-6", "AnxData")]), ROOT, "", "CCCC-1").run();
     assert_eq!(r.calls, "");
+}
+
+#[test]
+fn early_needs_no_diskutil_and_bootfix_then_has_nothing_to_do() {
+    let r = Mac::new("early", &with_root(&[]), ROOT, "", "CCCC-1").start("datavol", &["early"]);
+    assert_eq!(r.calls, format!("newfs_apfs -A -v AnxData /dev/disk3\nmount_apfs /dev/disk3s5 {DATA}\n"));
+    let own = with_root(&[("disk3s5", "CCCC-5", "AnxData")]);
+    assert_eq!(Mac::new("again", &own, &r.mounts, "", "CCCC-1").run().calls, "");
+}
+
+#[test]
+fn a_volume_that_shows_up_late_is_not_added_again() {
+    let m = Mac::new("late", &with_root(&[]), ROOT, "", "CCCC-1");
+    fs::write(m.dir.join("late"), "").unwrap();
+    assert_eq!(m.start("datavol", &["early"]).calls, format!("mount_apfs /dev/disk3s5 {DATA}\n"));
+}
+
+#[test]
+fn bootfix_mounts_what_a_stopped_newfs_apfs_left() {
+    let m = Mac::new("hang", &with_root(&[]), ROOT, "", "CCCC-1");
+    fs::write(m.dir.join("hang"), "").unwrap();
+    // the wrapper's timeout signals the process group
+    let mut c = m.command("datavol", &["early"]).process_group(0).spawn().unwrap();
+    while !fs::read_to_string(m.dir.join("ioreg")).unwrap().contains("CCCC-5") {
+        assert!(c.try_wait().unwrap().is_none(), "ended without adding a volume");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(Command::new("/bin/kill").args(["-TERM", "--", &format!("-{}", c.id())]).status().unwrap().success());
+    assert!(!c.wait().unwrap().success());
+    assert_eq!(m.run().calls, format!("newfs_apfs -A -v AnxData /dev/disk3\nmount_apfs /dev/disk3s5 {DATA}\n"));
+}
+
+/// apply.sh over a system that has an older wrapper: new text, and Apple's program stays what .real is.
+#[test]
+fn apply_sh_replaces_an_older_wrapper() {
+    let apply = include_str!("../../../tools/m27/r273/pipeline/guest/apply.sh").replace("\r\n", "\n");
+    let from = apply.find("F=$MP/usr/libexec/init_featureflags\n").unwrap();
+    let part = &apply[from..from + apply[from..].find("/usr/sbin/chown").unwrap()];
+    let dir = std::env::temp_dir().join(format!("anx-wrapper-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let f = dir.join("usr/libexec/init_featureflags");
+    fs::create_dir_all(f.parent().unwrap()).unwrap();
+    fs::write(&f, "#!/bin/sh\n/usr/libexec/init_featureflags.real \"$@\"\nexit 0\n").unwrap();
+    fs::write(f.with_extension("real"), "apple").unwrap();
+    for _ in 0..2 {
+        assert!(Command::new("/bin/sh").args(["-ec", part]).env("MP", &dir).status().unwrap().success());
+        assert!(fs::read_to_string(&f).unwrap().contains("/usr/local/sbin/anathema-datavol early\n"));
+        assert_eq!(fs::read_to_string(f.with_extension("real")).unwrap(), "apple");
+    }
+    fs::remove_dir_all(&dir).unwrap();
 }
