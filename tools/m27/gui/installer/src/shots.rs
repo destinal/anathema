@@ -431,6 +431,7 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.app.backend.send(Cmd::EraseUnfinished(d));
         st.wait("the erase", |s| matches!(s.start_over, StartOver::Done(_)))
     })?;
+    shot("20i-disk-damaged", "damaged", &|st| pick(st, "sdb").map(|_| ()))?;
     shot("20h-disk-usb", "blankusb", &|st| pick(st, "sde").map(|_| ()))?;
     shot("30b-done-beside", "speed=400,room", &|st| {
         let d = pick(st, "nvme0n1")?;

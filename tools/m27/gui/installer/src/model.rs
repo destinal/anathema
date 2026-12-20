@@ -297,7 +297,7 @@ pub struct Disk {
     pub refusal: Option<Refusal>,
     /// changes when the disk is unplugged and another takes its name
     pub generation: String,
-    /// the first partition holds EFI/BOOT/BOOTX64.EFI: an installation is only finished when the loader is there
+    /// EFI/BOOT/BOOTX64.EFI was seen on a boot partition. That it was not seen proves nothing: the partition may be damaged
     pub loader: bool,
 }
 
@@ -394,8 +394,10 @@ impl Disk {
 
     /// An installation that was started on this drive and never finished: its table is exactly the partitions this
     /// installer (or the text one) names, nothing else, and nothing in them that is not ours. Two states count: the
-    /// three partitions with the build area still there, and the final table (boot and macOS partition) whose loader was
-    /// never put on the boot partition.
+    /// three partitions with the build area still there, and the final table (boot and macOS partition) with the loader
+    /// seen under its waiting name. A final table without that proof may be a finished installation, somebody's macOS.
+    /// The three partitions need no look at the loader: the build area goes in the same table write that gives the other
+    /// two their types, and macOS does not find its volume on a partition without the APFS type.
     /// The three partitions of an installation of ours that was started and never finished (a build area still in the
     /// table, all three with a not-yet-final type), found among whatever else the drive holds. Exactly one of each name:
     /// two half-made installs, or a name on another type, is "don't know" and gives None.
@@ -421,11 +423,23 @@ impl Disk {
                 let unfinished_kind = ["Linux filesystem", "Encrypted Linux"];
                 ours(&self.parts[0], &unfinished_kind, &["", "FAT32"]) && ours(&self.parts[1], &unfinished_kind, &["", "APFS"]) && ours(&self.parts[2], &unfinished_kind, &[""])
             }
-            2 if numbered(2) && self.parts.iter().map(|p| p.name.as_str()).eq([new_names[0], new_names[1]]) => {
-                (!self.loader || self.parts[0].pending) && ours(&self.parts[0], &["EFI system"], &["", "FAT32"]) && ours(&self.parts[1], &["APFS"], &["", "APFS"])
-            }
+            2 => self.has_final_table() && self.parts[0].pending,
             _ => false,
         }
+    }
+
+    /// Only our boot and macOS partition, typed for their purpose: what a finished installation has, and one that was
+    /// cut just before its loader got its name.
+    fn has_final_table(&self) -> bool {
+        let [esp, mac] = &self.parts[..] else { return false };
+        let ours = |p: &Part, number: u32, name: &str, kind: &str, fs: &str| p.number == number && p.name == name && p.kind == kind && (p.fs.is_empty() || p.fs == fs);
+        self.table == "GPT" && ours(esp, 1, crate::gpt::NAME_ESP, "EFI system", "FAT32") && ours(mac, 2, crate::gpt::NAME_MACOS, "APFS", "APFS")
+    }
+
+    /// Looks like a finished installation of ours whose boot partition is damaged or was changed: the loader is neither in
+    /// place nor waiting. It is never offered for "Start over", and the drive screen says why.
+    pub fn looks_damaged(&self) -> bool {
+        self.has_final_table() && !self.loader && !self.parts[0].pending
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1086,6 +1100,13 @@ mod place_tests {
         let mut p = ours3(new);
         p[1].kind = "Microsoft basic data".into();
         assert!(!gpt_disk(p, 200 * GIB).is_unfinished());
+        // a build area beside a partition with its final type is no state the installer makes: somebody may be using it
+        for (i, kind) in [(0, "EFI system"), (1, "APFS")] {
+            let mut p = ours3(new);
+            p[i].kind = kind.into();
+            let d = gpt_disk(p, 200 * GIB);
+            assert!(!d.is_unfinished() && d.unfinished_parts().is_none());
+        }
         let mut d = gpt_disk(ours3(new), 200 * GIB);
         d.table = "MBR".into();
         assert!(!d.is_unfinished());
@@ -1154,11 +1175,17 @@ mod place_tests {
     #[test]
     fn a_final_table_without_its_loader_is_unfinished_and_with_it_is_a_system() {
         let two = || vec![part(1, 0, 1, "EFI system", "Anathema EFI", "FAT32"), part(2, 1, 60, "APFS", "Anathema macOS", "APFS")];
+        // no loader seen is no proof: the boot partition may be damaged. Only the waiting loader is
         let mut d = gpt_disk(two(), 200 * GIB);
-        assert!(d.is_unfinished());
+        assert!(!d.is_unfinished() && d.looks_damaged());
+        d.parts[0].fs = String::new();
+        assert!(!d.is_unfinished() && d.looks_damaged(), "the boot sector is gone");
         d.loader = true;
-        assert!(!d.is_unfinished());
+        assert!(!d.is_unfinished() && !d.looks_damaged());
         let mut p = two();
+        p[0].pending = true;
+        let d = gpt_disk(p.clone(), 200 * GIB);
+        assert!(d.is_unfinished() && !d.looks_damaged());
         p[0].name = "EFI System Partition".into();
         assert!(!gpt_disk(p, 200 * GIB).is_unfinished(), "the old names were only ever used with the build area");
     }

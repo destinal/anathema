@@ -749,6 +749,9 @@ impl App {
                     if let Some(why) = d.refusal.as_ref().filter(|_| !ok) {
                         w::text(ui, Type::Small, MUTED, refusal_text(why));
                     } else {
+                        if d.looks_damaged() {
+                            w::text(ui, Type::Small, INK2, LOOKS_DAMAGED);
+                        }
                         disk_map(ui, d, selected);
                         if let (true, Some(l)) = (selected, layout_now) {
                             let left = match &place_now {
@@ -1255,6 +1258,9 @@ pub fn bus_name(d: &Disk) -> &'static str {
         (Bus::Other, false) => "Internal drive",
     }
 }
+
+/// Why a drive that holds only an installation of ours has no "Start over…".
+pub const LOOKS_DAMAGED: &str = "This looks like a finished installation with a damaged boot partition. Nothing was changed.";
 
 fn contents(d: &Disk) -> String {
     if !d.systems.is_empty() {

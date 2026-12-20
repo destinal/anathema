@@ -55,6 +55,8 @@ pub struct Scenario {
     pub room: bool,
     /// the second drive holds an unfinished installation of ours, and a blank USB drive is plugged in
     pub unfinished: bool,
+    /// the second drive holds a finished installation of ours whose boot partition cannot be read
+    pub damaged: bool,
     pub blank_usb: bool,
     /// this PC was not started from a USB drive (a netboot): there is no stick to keep the log on
     pub no_stick: bool,
@@ -62,7 +64,7 @@ pub struct Scenario {
 
 impl Default for Scenario {
     fn default() -> Self {
-        Scenario { boot_entry: String::new(), net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, battery: false, weak_pc: false, new_cpu: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false, room: false, unfinished: false, blank_usb: false, no_stick: false }
+        Scenario { boot_entry: String::new(), net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, battery: false, weak_pc: false, new_cpu: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false, room: false, unfinished: false, damaged: false, blank_usb: false, no_stick: false }
     }
 }
 
@@ -101,6 +103,7 @@ impl Scenario {
                 "nopack" => sc.no_pack = true,
                 "room" => sc.room = true,
                 "unfinished" => sc.unfinished = true,
+                "damaged" => sc.damaged = true,
                 "blankusb" => sc.blank_usb = true,
                 "nostick" => sc.no_stick = true,
                 _ => return Err(format!("unknown scenario key {k}")),
@@ -356,6 +359,11 @@ impl Platform for Sim {
             d[2].parts = vec![ours(1, 1, 200, "Linux filesystem", "Anathema EFI", "FAT32"), ours(2, 201, 61_440, "Linux filesystem", "Anathema macOS", ""), ours(3, 61_641, 1_800_000, "Encrypted Linux", "Anathema build", "")];
             d[2].systems = vec![UNFINISHED.to_string()];
             debug_assert!(d[2].is_unfinished());
+        }
+        if self.sc.damaged {
+            d[2].table = "GPT".into();
+            d[2].parts = vec![part(1, 1, 200, "EFI system", "Anathema EFI", "", ""), part(2, 201, 61_440, "APFS", "Anathema macOS", "APFS", "")];
+            d[2].systems = vec!["macOS".into()];
         }
         if self.sc.blank_usb {
             d.push(Disk { id: "sde".into(), model: "Kingston DataTraveler".into(), serial: "0019E06B4A2C".into(), size: 128_043_712_512, bus: Bus::Usb, rotational: false, table: String::new(), parts: vec![], systems: vec![], refusal: None, generation: "16".into(), loader: false });

@@ -210,9 +210,10 @@ its memory):
   read and does not always look at partition types, so the guarantee is the loader's name, not the types. The
   loader's folder is written as `anathema\loader-pending` and is renamed to `\EFI` as the very last step, after the
   final partition table is written and flushed (`target.rs`, `name_loader`). A cut before the final table leaves the
-  build area in the table; a cut between the table and the rename leaves our files without a loader folder. The
+  build area in the table; a cut between the table and the rename leaves the loader's folder under its waiting name. The
   drive screen shows both as "An unfinished Anathema installation" and erases the drive like any other, after the
-  same question. (Until 2026-12-19 the loader was copied under its real name before the final table: a cut in those
+  same question. A final table without the waiting folder is never called unfinished: a finished installation with a
+  damaged boot partition looks the same, so the screen says that instead and offers no "Start over". (Until 2026-12-19 the loader was copied under its real name before the final table: a cut in those
   seconds left a drive that started the kernel, which then waited for a root device for ever.)
 - **The power button asks.** A press opens the Shut down question; during an installation it needs the same
   two-step patience as Stop. Wake-on-LAN is switched on for every wired card as soon as it is up, so a PC that

@@ -689,6 +689,18 @@ fn an_unfinished_installation_can_be_erased_after_a_confirmation_and_nothing_els
 }
 
 #[test]
+fn a_finished_installation_with_a_damaged_boot_partition_is_not_called_unfinished() {
+    let mut st = tall_stage("speed=900,damaged");
+    to_disk_screen(&mut st);
+    assert!(st.widget("Start over…").is_none());
+    let d = st.app.snap.disks.iter().find(|d| d.id == "sdb").cloned().unwrap();
+    assert!(d.looks_damaged() && !d.is_unfinished(), "the card says so (screen 20i)");
+    // erasing the whole drive is still possible, and the question says that somebody's macOS goes
+    let lost = anathema_installer::screens::what_is_lost(&d).join(" ");
+    assert!(lost.contains("macOS, and everything stored in it") && !lost.contains("never finished"), "{lost}");
+}
+
+#[test]
 fn only_a_blank_usb_drive_is_a_target_and_the_installer_stick_never() {
     let mut st = tall_stage("speed=900,blankusb");
     to_disk_screen(&mut st);
