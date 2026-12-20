@@ -733,7 +733,7 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 		uint32_t state = anaTwinState(sid);
 		std::lock_guard<std::mutex> g(im->surfaceLock);
 		if (im->twinSet && !(state & kTwinSet)) im->twinSet = false, im->twinLost = true; // the driver gave it up: the pages again
-		if (!im->noTwin && state && (im->twin.buf || vk->alloc(row * h, false, im->twin))) {
+		if (!im->noTwin && state && (im->twin.buf || vk->alloc(row * h, anaTwinMapped(), im->twin))) {
 			VkBufferImageCopy t{};
 			t.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 			t.imageExtent = {w, h, 1};
@@ -759,7 +759,7 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 			bool first = false;
 			{
 				std::lock_guard<std::mutex> g(keep->surfaceLock);
-				if (!keep->twinSet && !keep->noTwin && (anaTwinSet(sid, keep->twin.addr, row * h, (uint32_t)row) & kTwinSet))
+				if (!keep->twinSet && !keep->noTwin && (anaTwinSet(sid, anaTwinMapped() ? (uint64_t)keep->twin.map : keep->twin.addr, row * h, (uint32_t)row) & kTwinSet))
 					keep->twinSet = first = true;
 			}
 			if (first) {

@@ -3,8 +3,29 @@
 // connections of this process, so the Vulkan driver takes no part in it.
 #import "texture.h"
 #include "agpu.h"
+#include "anvgpu.h"
 #include "twin.h"
 #include <IOKit/IOKitLib.h>
+
+static bool gVirtio;
+static_assert(sizeof(agpu_surface_twin) == sizeof(anvgpu_surface_twin) && AGPU_TWIN_SET == ANVGPU_TWIN_SET &&
+              AGPU_TWIN_CLEAR == ANVGPU_TWIN_CLEAR && AGPU_TWIN_SHOWN == ANVGPU_TWIN_SHOWN && AGPU_TWIN_IS_SET == ANVGPU_TWIN_IS_SET);
+
+static io_connect_t virtioConn()
+{
+	io_connect_t c = 0;
+	io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(ANVGPU_SERVICE));
+	if (!s) return 0;
+	kern_return_t kr = IOServiceOpen(s, mach_task_self(), 0, &c);
+	IOObjectRelease(s);
+	uint64_t in = ANVGPU_PARAM_SURFACE_TWIN, v = 0;
+	uint32_t n = 1;
+	if (!kr) kr = IOConnectCallScalarMethod(c, ANVGPU_GETPARAM, &in, 1, &v, &n);
+	if (!kr && v) return c;
+	anaLog("surface twins: not with this virtio-gpu driver (0x%x)", kr);
+	if (c) IOServiceClose(c);
+	return 0;
+}
 
 static io_connect_t twinConn()
 {
@@ -21,7 +42,12 @@ static io_connect_t twinConn()
 		m[@kIOPropertyMatchKey] = @{@AGPU_SERVICE_PROPERTY : @(AGPU_ABI_MAJOR)};
 		io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, (CFDictionaryRef)CFBridgingRetain(m));
 		io_connect_t c = 0;
-		if (!s) return;
+		if (!s) {
+			conn = virtioConn();
+			gVirtio = conn != 0;
+			if (conn) anaLog("surface twins: the virtio-gpu driver takes them");
+			return;
+		}
 		kern_return_t kr = IOServiceOpen(s, mach_task_self(), AGPU_CLIENT_TYPE, &c);
 		IOObjectRelease(s);
 		uint64_t in = AGPU_PARAM_ABI_VERSION, v = 0;
@@ -45,13 +71,14 @@ static uint32_t call(uint32_t op, uint32_t sid, uint64_t va, uint64_t size, uint
 	struct agpu_surface_twin t = {sid, op, va, size, pitch, 0};
 	uint64_t state = 0;
 	uint32_t n = 1;
-	kern_return_t kr = IOConnectCallMethod(c, AGPU_SURFACE_TWIN, nullptr, 0, &t, sizeof t, &state, &n, nullptr, nullptr);
+	kern_return_t kr = IOConnectCallMethod(c, gVirtio ? (uint32_t)ANVGPU_SURFACE_TWIN : (uint32_t)AGPU_SURFACE_TWIN, nullptr, 0, &t, sizeof t, &state, &n, nullptr, nullptr);
 	static int said;
 	if (kr && said++ < 4) anaLog("surface twins: op %u for surface %u -> 0x%x", op, sid, kr);
 	return kr ? 0 : (uint32_t)state;
 }
 
 bool anaTwinUsable() { return twinConn() != 0; }
+bool anaTwinMapped() { return twinConn() && gVirtio; }
 uint32_t anaTwinState(uint32_t sid) { return call(AGPU_TWIN_QUERY, sid, 0, 0, 0); }
 uint32_t anaTwinSet(uint32_t sid, uint64_t va, uint64_t size, uint32_t pitch) { return call(AGPU_TWIN_SET, sid, va, size, pitch); }
 void anaTwinClear(uint32_t sid) { call(AGPU_TWIN_CLEAR, sid, 0, 0, 0); }
