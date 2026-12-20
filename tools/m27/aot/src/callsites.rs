@@ -139,6 +139,71 @@ pub fn sret_reasons(p: &Program, takes_x8: &dyn Fn(usize) -> bool) -> Vec<(u64, 
     out
 }
 
+/// The stack arguments a call is seen to store: (offset from sp, size) of each store since the call before it, by offset.
+pub fn stack_args(p: &Program, call: u64) -> Vec<(i64, i64)> {
+    let mut out = vec![];
+    let mut a = call;
+    // the stores of one call sit right before it; a frame with more locals than this is no argument list
+    for _ in 0..400 {
+        a -= 4;
+        let Some((_, ins)) = p.insns.get(&a) else { break };
+        let mut put = |off: i64, size: u8, n: i64| (0..n).for_each(|k| out.push((off + (k << size), 1i64 << size)));
+        match *ins {
+            Insn::St { size, rn: SP, addr: Addr::Imm { off, mode: Mode::Offset }, .. }
+            | Insn::VSt { size, rn: SP, addr: Addr::Imm { off, mode: Mode::Offset }, .. } => put(off, size, 1),
+            Insn::Stp { sz, rn: SP, off, mode: Mode::Offset, .. } | Insn::VStp { sz, rn: SP, off, mode: Mode::Offset, .. } => put(off, sz, 2),
+            Insn::Bl { .. } | Insn::Blr { .. } | Insn::B { .. } | Insn::Br { .. } | Insn::Ret { .. } | Insn::Eret => break,
+            _ => {
+                let mut w = vec![];
+                writes(ins, &mut w);
+                if w.contains(&SP) {
+                    break;
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// How many 8-byte words of `args` follow each other from sp on. One word may be missing: a nil's payload is not stored.
+fn stack_words(args: &[(i64, i64)]) -> u32 {
+    let mut end = 0;
+    for &(off, size) in args {
+        if off > ((end + 7) & !7) + 8 {
+            break;
+        }
+        end = end.max(off + size);
+    }
+    (end as u64).div_ceil(8) as u32
+}
+
+/// Calls out of the image with more stack argument words than `min`, what the runtime hands every callee, and how many.
+/// The runtime cannot see how many the callee takes. `swift`: the imports this can be true for. C functions with that many
+/// arguments do not exist among the imports, but plenty of calls (stat, memcpy) with a local buffer just stored at sp.
+pub fn wide_calls(p: &Program, min: u32, swift: &dyn Fn(usize) -> bool) -> HashMap<u64, u32> {
+    let mut out = HashMap::new();
+    for (&a, (_, ins)) in &p.insns {
+        let leaves = match *ins {
+            Insn::Bl { .. } | Insn::B { .. } => callee(p, a).is_some_and(swift),
+            Insn::Blr { .. } | Insn::Br { .. } => match p.resolved.get(&a) {
+                Some(Resolved::Import(i)) => swift(*i),
+                Some(Resolved::Table(_)) => false,
+                _ => true,
+            },
+            _ => false,
+        };
+        if leaves {
+            let n = stack_words(&stack_args(p, a));
+            if n > min {
+                out.insert(a, n);
+            }
+        }
+    }
+    out
+}
+
 /// The import the instruction at `a` calls or jumps to.
 pub fn callee(p: &Program, a: u64) -> Option<usize> {
     match p.insns.get(&a)?.1 {
@@ -630,6 +695,91 @@ mod tests {
         }
         for n in ["_memcpy", "__Block_copy", "_swift_dynamicCast", "_CFNumberCreate", "_swift_endAccess"] {
             assert!(!named_for_va_list(n), "{n}");
+        }
+    }
+
+    /// A function that stores `words` stack arguments, 100 and up, and calls import 0 through its GOT slot.
+    #[cfg(target_os = "linux")]
+    fn call_with(words: u32) -> Vec<u32> {
+        let frame = 8 * words + 32 & !15;
+        let mut v = vec![0xd100_03ff | frame << 10, 0xa900_7bfd | (frame - 16) / 8 << 15]; // sub sp; stp x29, x30
+        v.extend((0..8).map(|i| 0xd280_0000 | (i + 1) << 5 | i)); // mov x<i>, #i+1
+        v.extend((0..words).flat_map(|k| [0xd280_000a | (100 + k) << 5, 0xf900_03ea | k << 10])); // str x10, [sp, #8k]
+        v.extend([ADRP_X9, LDR_X9, BLR_X9, 0xa940_7bfd | (frame - 16) / 8 << 15, 0x9100_03ff | frame << 10, RET]);
+        v
+    }
+
+    #[test]
+    fn stack_words_in_a_row() {
+        assert_eq!(stack_words(&[]), 0);
+        assert_eq!(stack_words(&[(0, 8), (8, 1), (16, 8)]), 3);
+        // a nil whose payload is not stored, then a local far above
+        assert_eq!(stack_words(&[(0, 8), (16, 1), (24, 8), (64, 8)]), 4);
+        assert_eq!(stack_words(&[(32, 8)]), 0);
+    }
+
+    /// Both backends' code for a call with 22 stack words, run with the real runtime: the callee gets them all.
+    /// tests/stack_words/main.c; needs clang.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn callee_gets_every_stack_word() {
+        use std::path::Path;
+        use std::process::Command;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cc = std::env::var("M27AOT_CC").unwrap_or_else(|_| "clang".into());
+        if Command::new(&cc).arg("--version").output().is_err() {
+            eprintln!("no {cc}: skipped");
+            return;
+        }
+        let mut m = image(&call_with(22));
+        m.imports.push(crate::macho::Import { name: "_$s4Test4wideyyF".into(), lib_ordinal: 1, weak: false });
+        let p = Program::build(&m);
+        let mut lf = crate::lift::Lifter::new(&m, &p);
+        lf.wide = wide_calls(&p, crate::bridge::STACK_WORDS, &|i| crate::bridge::may_be_wide(&m.imports[i].name));
+        assert_eq!(lf.wide.values().collect::<Vec<_>>(), [&22]);
+        assert!(wide_calls(&p, 22, &|_| true).is_empty());
+        assert!(wide_calls(&p, 16, &|_| false).is_empty());
+
+        let dir = std::env::temp_dir().join(format!("m27aot-stack-words-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = String::from("#include \"aot.h\"\nvoid B_0(cpu_t *c);\n");
+        lf.lift_unit(&p.units[0], &mut c);
+        std::fs::write(dir.join("lift.c"), c).unwrap();
+        let (s, c) = crate::bridge::emit(&[(0, m.imports[0].name.clone())]);
+        std::fs::write(dir.join("bridge.s"), s).unwrap();
+        std::fs::write(dir.join("bridge.c"), c).unwrap();
+        #[allow(unused_mut)]
+        let mut lifted = vec!["lift.c"];
+        #[cfg(feature = "cranelift")]
+        {
+            let o = crate::clif::build_for("x86_64-unknown-linux-gnu", &m, &p, 1, &lf, &|_| false).unwrap();
+            assert!(o.fallback.is_empty());
+            std::fs::write(dir.join("clif.o"), o.obj).unwrap();
+            lifted.push("clif.o");
+        }
+        let run = |c: &mut Command| {
+            let o = c.output().unwrap();
+            (o.status.success(), format!("{}\n{}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+        };
+        let outs: Vec<_> = lifted
+            .iter()
+            .map(|code| {
+                let (ok, out) = run(Command::new(&cc)
+                    .args(["--target=x86_64-linux-gnu", "-D_GNU_SOURCE", "-O1", "-w", "-Wno-error=incompatible-pointer-types", "-Wno-int-conversion"])
+                    .args(["-no-pie", "-Wl,--unresolved-symbols=ignore-all", "-I"])
+                    .arg(root.join("tests/linux_rt"))
+                    .arg("-I")
+                    .arg(root.join("rt"))
+                    .args([root.join("tests/stack_words/main.c"), root.join("rt/aot_x86.s")])
+                    .args([dir.join(code), dir.join("bridge.c"), dir.join("bridge.s")])
+                    .args(["-lm", "-pthread", "-o"])
+                    .arg(dir.join("t")));
+                if ok { run(&mut Command::new(dir.join("t"))) } else { (ok, out) }
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        for (code, (ok, out)) in lifted.iter().zip(outs) {
+            assert!(ok, "{code}: {out}");
         }
     }
 }

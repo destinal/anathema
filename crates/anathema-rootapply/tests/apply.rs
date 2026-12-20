@@ -81,6 +81,7 @@ fn applies_like_apply_sh() {
         put(&tree, &format!("{ld}/com.apple.{j}.plist"), &bin(&dict(vec![("Label", Value::String(j.to_string()))])));
     }
     put(&tree, "System/Library/LaunchAgents/com.apple.ReportCrash.plist", b"x");
+    put(&tree, "System/Library/LaunchAgents/com.apple.cmfsyncagent.plist", b"x");
     put(&tree, "System/Library/Audio/Plug-Ins/HAL/MacAudio.driver/Contents/Info.plist", b"x");
 
     put(&pay, "cache/System/Library/dyld/dyld_shared_cache_x86_64", b"patched");
@@ -140,6 +141,9 @@ fn applies_like_apply_sh() {
     assert!(tree.join(format!("{ld}/com.apple.ReportCrash.Root.plist")).exists());
     assert!(tree.join(format!("{ld}/com.apple.osanalytics.osanalyticshelper.plist")).exists());
     assert!(tree.join("System/Library/LaunchAgents/com.apple.ReportCrash.plist").exists());
+    // left on, it stops the menu bar clock
+    assert!(tree.join("System/Library/LaunchAgents/com.apple.cmfsyncagent.plist.off").exists());
+    assert!(!tree.join("System/Library/LaunchAgents/com.apple.cmfsyncagent.plist").exists());
     assert!(tree.join("System/Library/Audio/Plug-Ins/HAL/MacAudio.driver.disabled-by-anathema/Contents/Info.plist").exists());
     assert!(!tree.join("System/Library/Audio/Plug-Ins/HAL/MacAudio.driver").exists());
     let sh = fs::read_to_string(tree.join("usr/local/sbin/anathema-bootfix")).unwrap();
@@ -151,11 +155,11 @@ fn applies_like_apply_sh() {
     assert!(b);
     assert_eq!(keys(&v), ["Label", "Z"]);
 
-    // WindowServer stays XML with the five variables
+    // WindowServer stays XML with its one variable
     let (v, b) = load(&tree.join(format!("{ld}/com.apple.WindowServer.plist")));
     assert!(!b);
     let env = v.as_dictionary().unwrap().get("EnvironmentVariables").unwrap().as_dictionary().unwrap();
-    assert_eq!(env.keys().cloned().collect::<Vec<_>>(), ["CA_DISABLE_DIRTY_REGIONS", "CA_DISABLE_BACKDROP_CACHE", "CA_DISABLE_WINDOW_FLATTENING", "CA_DISABLE_OCCLUSION_CULLING", "CA_ALWAYS_RENDER"]);
+    assert_eq!(env.keys().cloned().collect::<Vec<_>>(), ["CA_DISABLE_OCCLUSION_CULLING"]);
     assert_eq!(keys(&v), ["Label", "EnvironmentVariables"]);
 
     // user record
@@ -193,6 +197,8 @@ fn applies_like_apply_sh() {
     assert_eq!(v.as_dictionary().unwrap().get("autoLoginUserScreenLocked").unwrap().as_boolean(), Some(false));
     assert_eq!(fs::read(tree.join("private/etc/kcpassword")).unwrap(), b"kc");
     assert!(fs::read_to_string(tree.join("Library/LaunchDaemons/com.anathema.necp.plist")).unwrap().contains("net.necp.drop_management_level=0"));
+    let da = Value::from_file(tree.join("Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist")).unwrap();
+    assert_eq!(da.as_dictionary().unwrap().get("DADisableUnreadableNotification").unwrap().as_boolean(), Some(true));
     let moved = tree.join("System/Library/CoreServices/UAUPlugins.off/ScreenTimeUAU.bundle/Contents/file");
     assert!(moved.exists());
     assert!(!tree.join("System/Library/CoreServices/UAUPlugins/ScreenTimeUAU.bundle").exists());
