@@ -777,6 +777,11 @@ impl Applier {
         self.t.chown(du, 0, 0);
         self.t.chmod(du, 0o644);
 
+        // Control Center (clock, icons) waits for it through calaccessd and communicationtrustd, and it waits for dasd for
+        // good. Why this one and not dasd or ospredictiond: see guest/apply.sh.
+        say("== CMFSyncAgent off: Control Center waits for it");
+        self.off(&format!("{la}/com.apple.cmfsyncagent.plist"))?;
+
         let app = pay.join("installer/M27Installer.app");
         if app.is_dir() {
             say("== on-stick disk installer");

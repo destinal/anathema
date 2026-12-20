@@ -81,6 +81,7 @@ fn applies_like_apply_sh() {
         put(&tree, &format!("{ld}/com.apple.{j}.plist"), &bin(&dict(vec![("Label", Value::String(j.to_string()))])));
     }
     put(&tree, "System/Library/LaunchAgents/com.apple.ReportCrash.plist", b"x");
+    put(&tree, "System/Library/LaunchAgents/com.apple.cmfsyncagent.plist", b"x");
     put(&tree, "System/Library/Audio/Plug-Ins/HAL/MacAudio.driver/Contents/Info.plist", b"x");
 
     put(&pay, "cache/System/Library/dyld/dyld_shared_cache_x86_64", b"patched");
@@ -140,6 +141,9 @@ fn applies_like_apply_sh() {
     assert!(tree.join(format!("{ld}/com.apple.ReportCrash.Root.plist")).exists());
     assert!(tree.join(format!("{ld}/com.apple.osanalytics.osanalyticshelper.plist")).exists());
     assert!(tree.join("System/Library/LaunchAgents/com.apple.ReportCrash.plist").exists());
+    // left on, it stops the menu bar clock
+    assert!(tree.join("System/Library/LaunchAgents/com.apple.cmfsyncagent.plist.off").exists());
+    assert!(!tree.join("System/Library/LaunchAgents/com.apple.cmfsyncagent.plist").exists());
     assert!(tree.join("System/Library/Audio/Plug-Ins/HAL/MacAudio.driver.disabled-by-anathema/Contents/Info.plist").exists());
     assert!(!tree.join("System/Library/Audio/Plug-Ins/HAL/MacAudio.driver").exists());
     let sh = fs::read_to_string(tree.join("usr/local/sbin/anathema-bootfix")).unwrap();

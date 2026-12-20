@@ -352,6 +352,14 @@ done
 /usr/sbin/chown 0:0 "$DU"; /bin/chmod 644 "$DU"
 say "disabled.501: $(/usr/bin/plutil -p "$DU" | /usr/bin/tr -d '\n')"
 
+say "== CMFSyncAgent off: Control Center waits for it"
+# Control Center's main thread waits for calaccessd, that one for communicationtrustd, that one for CMFSyncAgent, and
+# CMFSyncAgent for dasd, which waits without a limit for a charging prediction ospredictiond never gives. So the clock
+# is missing or stands still. Off for every account, communicationtrustd's lookup fails at once and the rest carries on.
+# Not ospredictiond or dasd: with dasd running, axassetsd restarts five speech plugins every 7 minutes, for good (they
+# die without a container), at about 120 CPU seconds a round.
+off $LA/com.apple.cmfsyncagent.plist
+
 say "== checks"
 for f in sbin/launchd usr/lib/dyld System/Library/dyld/dyld_shared_cache_x86_64 \
 	System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer \

@@ -75,8 +75,9 @@ One QEMU boot of a clean 26C62 pipeline install (1 vCPU, about an hour to the de
   The x86_64 CoreSpotlight does not implement it (the arm64 one does). The one sender,
   `-[SPCoreSpotlightTask _makeSIQueryWithQueryString:queryContext:]` in SpotlightDaemon, now gets nil (fix273sq,
   `gen_cache.py`). Not booted with the patch yet.
-- `say -o` still hangs. dasd and ospredictiond both run, and `com.apple.OSIntelligence.charging` is registered. Cause
-  not found.
+- `say -o` still hangs. dasd waits for `com.apple.OSIntelligence.charging`, which launchd holds for ospredictiond and
+  the process never opens; why is not known. With ospredictiond off, `say -o` returns but writes no sound: the speech
+  extension ends with "plugin has invalid sandbox or container: error 22".
 - Finder Cmd+N: not verified. PR #171/#173 fix the Finder freeze after login.
 
 ## First native boots (2026-12-10, Dell OptiPlex 9020, i5-4570, 16 GB, AMI UEFI)
