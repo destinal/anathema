@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Interactive Linux console for installing 27.3 onto one empty, dedicated drive."""
+import fcntl
 import getpass
 import hashlib
 import json
@@ -312,6 +313,17 @@ def generation(d):
 
 def confirm_drive(d, seq):
     require(generation(d) == seq, "Drive was removed or replaced")
+
+
+BLKGETDISKSEQ = 0x80081280
+
+
+def confirm_open(f, seq):
+    """confirm_drive() for a drive that is already open: what is written through `f` afterwards goes to the drive that was
+    asked here, whatever its name stands for by then."""
+    number = bytearray(8)
+    fcntl.ioctl(f, BLKGETDISKSEQ, number)
+    require(str(int.from_bytes(number, sys.byteorder)) == seq, "Drive was removed or replaced")
 
 
 def select_disk(usb=False):
@@ -681,10 +693,16 @@ def prepare_beside(d, seq, region, root):
     cmd = ["sgdisk"] + (["-d", str(region["partition"])] if region["partition"] else [])
     for n, (a, b), name in zip(nums, (esp, mac, scratch), PART_NAMES):
         cmd += ["-n", f"{n}:{a}:{b}", "-t", f"{n}:8300", "-c", f"{n}:{name}"]
+    # The table and the empty partition were read since the check above. Asked through the open drive, as for sector 0
+    # below: on a kernel that cannot answer, this stops here and not with the table already changed.
+    with open(path, "rb") as f:
+        confirm_open(f, seq)
     run(*cmd, path)
     if read_sector0(path) != mbr:
-        # sgdisk may rewrite the protective MBR (boot code, sizes). Whatever was there is put back, byte for byte.
+        # sgdisk may rewrite the protective MBR (boot code, sizes). Whatever was there is put back, byte for byte. Another
+        # drive under this name differs there too, so the open drive is asked first.
         with open(path, "r+b", buffering=0) as f:
+            confirm_open(f, seq)
             f.write(mbr)
             os.fsync(f.fileno())
         require(read_sector0(path) == mbr, "Sector 0 changed and could not be restored. Stopping.")
@@ -849,9 +867,12 @@ def install(usb=False, tail=False, beside=False):
         efi, apfs, scratch = prepare(disk, seq, root, usb)
         nums = (1, 2, 3)
     WORK.mkdir(mode=0o700, exist_ok=True)
+    confirm_drive(disk, seq)
     run("cryptsetup", "open", "--type", "plain", "--cipher", "aes-xts-plain64",
         "--key-size", "512", "--key-file", "-", scratch, "ana-build", input=os.urandom(64))
     try:
+        # opening writes nothing, mkfs does: look again now that the build area holds on to the drive it is on
+        confirm_drive(disk, seq)
         run("mkfs.ext4", "-q", "-m", "0", "-E", "nodiscard", MAPPER)
         run("mount", "-o", "nodev,nosuid", MAPPER, WORK)
         try:
@@ -1072,8 +1093,8 @@ def erase_unfinished():
     require(is_unfinished(now, {p["num"]: partition_signatures(partition(path, p["num"])) for p in now["parts"]},
                           has_final_table(now) and loader_state(partition(path, 1)) == "waiting"), "The drive changed, cancelled")
     release_build_area()
-    confirm_drive(disk, seq)
     for n in (1, 2, 3):
+        confirm_drive(disk, seq)
         sp.run(["wipefs", "--all", "--quiet", partition(path, n)], check=False)
     confirm_drive(disk, seq)
     run("sgdisk", "--zap-all", path)

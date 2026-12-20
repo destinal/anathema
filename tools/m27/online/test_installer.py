@@ -441,10 +441,10 @@ class BesideTests(unittest.TestCase):
         disk = dict(EMPTY, pttype="gpt", size=512 * i.GIB)
         root = i.root_size({"size": region["sectors"] * 512}, "default")
         lengths = iter([i.ESP, root, 100 * i.GIB])
-        with patch.object(i, "confirm_drive"), patch.object(i, "gpt", side_effect=tables), \
+        with patch.object(i, "confirm_drive"), patch.object(i, "confirm_open"), patch.object(i, "gpt", side_effect=tables), \
              patch.object(i, "table_problem", return_value=None), \
              patch.object(i, "partition_is_blank", return_value=True), patch.object(i, "read_sector0", side_effect=lambda p: next(sectors)), \
-             patch("builtins.open", side_effect=lambda *a, **k: writes.append(a) or __import__("tempfile").TemporaryFile()), \
+             patch("builtins.open", side_effect=lambda *a, **k: ("+" in a[1] and writes.append(a)) or __import__("tempfile").TemporaryFile()), \
              patch.object(i.os, "fsync"), patch.object(i, "note"), \
              patch.object(i, "run", side_effect=lambda *a, **k: calls.append(a)), patch.object(i.sp, "run"), \
              patch.object(i, "output", side_effect=lambda *a: str(next(lengths))):
@@ -584,7 +584,7 @@ class BesideOnAnImageTests(unittest.TestCase):
         lengths = iter([i.ESP, i.ROOT_MIN, 10 ** 15])
         run, output = i.run, i.output
         quiet = {"stdout": i.sp.DEVNULL, "stderr": i.sp.DEVNULL}
-        with patch.object(i, "confirm_drive"), patch.object(i, "note"), \
+        with patch.object(i, "confirm_drive"), patch.object(i, "confirm_open"), patch.object(i, "note"), \
              patch.object(i, "run", lambda *a, **k: None if a[0] == "udevadm" else run(*a, **quiet, **k)), \
              patch.object(i, "output", lambda *a: str(next(lengths)) if a[0] == "blockdev" else output(*a)):
             return i.prepare_beside(self.disk, "13", region, i.ROOT_MIN)
@@ -654,6 +654,73 @@ class BesideOnAnImageTests(unittest.TestCase):
             disk, seq, region = i.select_beside()
             with self.assertRaisesRegex(RuntimeError, "replaced"):
                 i.prepare_beside(disk, seq, region, i.ROOT_MIN)
+
+    def prepare_with(self, after, answers=True):
+        """prepare_beside() where `after(command, now)` runs after each step, and may put another drive in place by
+        setting now[0]. Without `answers` the kernel does not know the query on the open drive."""
+        now, calls = ["13"], []
+        lengths = iter([i.ESP, i.ROOT_MIN, 10 ** 15])
+        run, output, problem = i.run, i.output, i.table_problem
+        quiet = {"stdout": i.sp.DEVNULL, "stderr": i.sp.DEVNULL}
+
+        def fake_run(*a, **k):
+            calls.append(a[0])
+            if a[0] != "udevadm":
+                run(*a, **quiet, **k)
+            after(a[0], now)
+
+        def looked(path):
+            found = problem(path)
+            after("look", now)
+            return found
+
+        def ioctl(f, request, number):
+            self.assertEqual((request, f.name), (0x80081280, "/dev/" + self.disk["name"]))
+            if not answers:
+                raise OSError(25, "Inappropriate ioctl for device")
+            number[:] = int(now[0]).to_bytes(8, i.sys.byteorder)
+        region = i.free_regions(i.gpt(self.img))[0]
+        with patch.object(i, "generation", lambda d: now[0]), patch.object(i, "note"), patch.object(i, "run", fake_run), \
+             patch.object(i, "table_problem", looked), patch.object(i.fcntl, "ioctl", ioctl), \
+             patch.object(i, "output", lambda *a: str(next(lengths)) if a[0] == "blockdev" else output(*a)):
+            try:
+                i.prepare_beside(self.disk, "13", region, i.ROOT_MIN)
+                return calls, None
+            except (RuntimeError, OSError) as err:
+                return calls, str(err)
+
+    def write_boot_code(self, code):
+        with open(self.img, "r+b") as f:
+            f.write(code)
+
+    def test_a_drive_swapped_while_the_table_is_looked_at(self):
+        before = self.contents()
+
+        def after(step, now):
+            if step == "look":
+                now[0] = "14"
+        self.assertEqual(self.prepare_with(after), ([], "Drive was removed or replaced"))
+        self.assertEqual(self.contents(), before)
+
+    def test_a_kernel_that_cannot_answer_stops_it_before_the_first_write(self):
+        before = self.contents()
+        calls, err = self.prepare_with(lambda step, now: None, answers=False)
+        self.assertEqual(calls, [])
+        self.assertIn("Inappropriate ioctl", err)
+        self.assertEqual(self.contents(), before)
+
+    def test_sector_zero_is_put_back_only_on_the_same_drive(self):
+        for other in (False, True):
+            def after(step, now):
+                if step == "sgdisk":  # this drive after a partition tool that rewrites the sector, or another drive
+                    self.write_boot_code(b"something else")
+                    now[0] = "14" if other else "13"
+            with self.subTest(other=other):
+                self.write_boot_code(b"the boot code.")
+                calls, err = self.prepare_with(after)
+                self.assertEqual(err, "Drive was removed or replaced" if other else None)
+                self.assertEqual(i.read_sector0(self.img)[:14], b"something else" if other else b"the boot code.")
+                self.sgdisk("-d", "3", "-d", "4", "-d", "5")
 
 
 def part(num, name, kind="0FC63DAF-8483-4772-8E79-3D69D8477DE4", start=2048, size=1000):
@@ -774,8 +841,8 @@ class UnfinishedTests(unittest.TestCase):
 
     def test_a_drive_swapped_at_any_moment_is_not_written_to(self):
         # swapped while the list is on the screen, while the phrase is typed, while the build area is let go of, and
-        # while the partitions or the table are wiped: whatever is under that name then is someone else's
-        for when, written in (("choice", []), ("phrase", []), ("release", []), ("wipefs", ["wipefs"] * 3),
+        # while a partition or the table is wiped: whatever is under that name then is someone else's
+        for when, written in (("choice", []), ("phrase", []), ("release", []), ("wipefs", ["wipefs"]),
                               ("sgdisk", ["wipefs"] * 3 + ["sgdisk"])):
             now, calls = ["5"], []
 
@@ -898,6 +965,37 @@ class FinishingTests(unittest.TestCase):
 
 FINAL = {"first": 34, "last": 10**9, "parts": [part(1, "Anathema EFI", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"),
                                                part(2, "Anathema macOS", "7C3457EF-0000-11AA-AA11-00306543ECAC")]}
+
+
+class BuildAreaTests(unittest.TestCase):
+    def install(self, when):
+        """The commands install() runs when the drive is swapped at `when`."""
+        now, calls = ["5"], []
+
+        def step(name, result=None):
+            calls.append(name)
+            if name == when:
+                now[0] = "6"
+            return result
+        real = tempfile.TemporaryDirectory
+        with real() as tmp, contextlib.redirect_stdout(io.StringIO()), patch.object(i, "check_assets"), \
+             patch.object(i, "WORK", Path(tmp) / "work"), patch.object(i, "MAPPER", tmp + "/ana-build"), \
+             patch.object(i.Path, "is_file", return_value=True), patch.object(i, "processor_gate"), \
+             patch.object(i, "wait_online"), patch.object(i.tempfile, "TemporaryDirectory", lambda dir: real()), \
+             patch.object(i, "engine", return_value="terms"), patch.object(i.getpass, "getpass", return_value="password"), \
+             patch.object(i, "select_disk", return_value=(dict(EMPTY, model="Test SSD"), "5")), \
+             patch.object(i, "choose_root", return_value=i.ROOT_MIN), patch.object(i, "generation", lambda d: now[0]), \
+             patch.object(i, "prepare", side_effect=lambda *a: step("prepare", ("/dev/x1", "/dev/x2", "/dev/x3"))), \
+             patch.object(i, "run", side_effect=lambda *a, **k: step(" ".join(a[:2]))), \
+             patch("builtins.input", side_effect=["AGREE", "ERASE nvme0n1 123456"]):
+            with self.assertRaisesRegex(RuntimeError, "removed or replaced"):
+                i.install()
+        return calls[calls.index("prepare") + 1:]
+
+    def test_a_swapped_drive_gets_no_build_area(self):
+        self.assertEqual(self.install("prepare"), [])
+        # swapped just before it was opened: let go of again, without a file system made on it
+        self.assertEqual(self.install("cryptsetup open"), ["cryptsetup open", "cryptsetup close"])
 
 
 class LoaderLastTests(unittest.TestCase):
