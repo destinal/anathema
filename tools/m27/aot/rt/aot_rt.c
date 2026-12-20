@@ -2,6 +2,7 @@
  * Linked into every recompiled binary. Nothing here translates code: the lifted
  * functions are already native x86_64; this only moves arguments between the two ABIs. */
 #include "aot.h"
+#include "aot_pop.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +44,7 @@ u64 aot_gs_read(u64 slot);
 
 #define ARM_STACK (8ull << 20)
 
+static aot_site aot_sites[AOT_SITES]; /* aot_pop.h */
 static pthread_key_t aot_key;
 static pthread_once_t aot_once = PTHREAD_ONCE_INIT;
 
@@ -794,6 +796,21 @@ done:
             c->v[8 + i].d[0] = save_v[i];
     }
     c->sp = save_sp;
+    /* An async function's caller re-reserves what the callee popped with `sub rsp, 8` (48 83 ec 08) right after the call.
+     * An entry whose arm code returns with `ret` (bit 32 of the entry word, set by m27aot) is no async function and
+     * always returns plainly: an ordinary call can be followed by the same bytes (padding before the next call's stack
+     * arguments; SwiftUI's confirmationDialog calls its message closure so). */
+    f->pop = 0;
+    if (!(f->entry >> 32 & 1) && M32(f->rsp[0]) == 0x08ec8348) {
+        u64 slot = (u64)f->rsp;
+        f->pop = aot_async_pop(aot_sites, f->rsp[0], M64(slot - 8), slot, (f->entry >> 40 & 0xff) * 8);
+        if (__builtin_expect(!f->pop, 0)) {
+            aot_err("m27aot[%s]: async return to 0x%llx: cannot tell how many bytes to pop (frame %llu, at least %llu)\n",
+                    aot_name, (unsigned long long)f->rsp[0], (unsigned long long)(M64(slot - 8) - slot - 8),
+                    (unsigned long long)(f->entry >> 40 & 0xff) * 8);
+            aot_die();
+        }
+    }
 }
 
 /* ---- setjmp / longjmp for lifted code ----
