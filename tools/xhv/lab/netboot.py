@@ -306,7 +306,7 @@ def imager_build(lab, a):
     open(os.path.join(work, "initrd"), "wb").write(cpio_newc(entries))
     # the screen last, so it is /dev/console; a large built-in font so a photo of the screen is readable
     open(os.path.join(work, "cmdline"), "w").write(
-        f"console=ttyS0,115200 console=ttyUSB0,115200 console=tty0 fbcon=font:TER16x32 loglevel=4 iomem=relaxed xhv.server={a.server} panic=10\0")
+        f"console=ttyS0,115200 console=ttyUSB0,115200 console=tty0 fbcon=font:TER16x32 loglevel=4 iomem=relaxed xhv.server={a.server} panic=10{' ' + a.append if a.append else ''}\0")
     open(os.path.join(work, "osrel"), "w").write('NAME="xhv imager"\nID=xhv-imager\n')
     shutil.copyfile(kpath, os.path.join(work, "linux"))
     out = os.path.join(lab, "tftp", "imager.efi")
@@ -516,6 +516,8 @@ def image(lab, a):
         if a.load_options_file:
             # from a file, so a token in it is on no command line; it goes into the one-time boot entry
             lines.append("load_options " + open(a.load_options_file).read().strip())
+    if a.mode == "inventory" and a.clock:
+        lines.append("clock 1")
     if a.mode == "inventory" and a.save_mib:
         lines += ["allow " + open(os.path.join(d, "allow.txt")).read().split()[0], f"save {a.save_mib << 20}"]
     if a.mode == "write":
@@ -778,6 +780,8 @@ def main():
     ap.add_argument("--append", help="live-arm: extra kernel arguments")
     ap.add_argument("--mode", choices=["inventory", "write", "wipe", "stress", "biosdisk", "stick", "eficlean"], default="inventory")
     ap.add_argument("--no-arm", action="store_true", help="image: write and sign the manifest only; BOOTX64.EFI unchanged")
+    ap.add_argument("--clock", action="store_true", help="image --mode inventory: also measure the processor's real clock; build the "
+                    "imager with --append 'cpufreq.off=1 msr.allow_writes=on' for it")
     ap.add_argument("--save-mib", type=int, default=0, help="image --mode inventory or write: first copy the disk's first N MiB to "
                     "LAB/traces/save-ID/diskhead.txt (raw bytes)")
     ap.add_argument("--options", help="image --mode stick: systemd options for the stick's system (livedrive.py options)")

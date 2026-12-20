@@ -24,6 +24,7 @@
 //!   eficlean   removes that boot entry and that variable; no disk is opened for writing
 //! Then it powers the machine off (stick: restarts).
 
+mod clock;
 mod efi;
 mod net;
 mod sys;
@@ -73,6 +74,8 @@ struct Manifest {
     disk_bytes: u64,
     /// write mode: first send the disk's first N bytes to the lab server (the logs on its boot partition)
     save: u64,
+    /// inventory mode: also measure the processor's real clock (clock.rs)
+    clock: bool,
     id: String,
     /// trace mode: files to fetch (sha512, size, url path, destination), then steps in order
     fetch: Vec<([u8; 64], u64, String, String)>,
@@ -111,6 +114,7 @@ fn parse_manifest(t: &str) -> Result<Manifest, String> {
             "size" => m.size = v.parse().map_err(|_| "bad size")?,
             "chunk" => m.chunk = v.parse().map_err(|_| "bad chunk")?,
             "disk_bytes" => m.disk_bytes = v.parse().map_err(|_| "bad disk_bytes")?,
+            "clock" => m.clock = v == "1",
             "save" => m.save = v.parse().map_err(|_| "bad save")?,
             "id" => m.id = v.into(),
             "fetch" => {
@@ -689,6 +693,11 @@ fn run() -> Result<bool, String> {
     let mut report = format!("xhv-imager report\nid {}\nmode {}\naddress {} on {}\n{}{}", m.id, m.mode, ip.0, ip.1, inv, efi::describe());
     let _ = net::post(&srv, &format!("/report?kind=inventory&id={}", m.id), report.as_bytes());
     let _ = net::post(&srv, &format!("/report?kind=machine&id={}", m.id), sys::machine().as_bytes());
+    if m.clock && m.mode == "inventory" {
+        let c = clock::report();
+        say!("{}", c);
+        let _ = net::post(&srv, &format!("/report?kind=clock&id={}", m.id), c.as_bytes());
+    }
     if m.mode == "eficlean" {
         let mut log = String::new();
         let r = efi::clean(&mut log);
