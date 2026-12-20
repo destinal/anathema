@@ -296,7 +296,7 @@ impl App {
                     w::para(ui, Type::Body, INK2, "Wi-Fi isn’t available when the installer is started over the network. It is on the USB version.");
                 }
                 WifiPack::Present if n.wifi.gaps.is_empty() => {
-                    w::para(ui, Type::Body, INK2, "No Wi-Fi adapter was found in this PC.");
+                    w::para(ui, Type::Body, INK2, &no_wifi_adapter_text());
                 }
                 WifiPack::Present => {}
             }
@@ -385,6 +385,11 @@ impl App {
             }
             WifiGap::NoDriver { chip } => {
                 w::notice(ui, Tone::Note, "This Wi-Fi chip can’t be used here.", &format!("The Wi-Fi chip in this PC ({chip}) only works with its maker’s own closed driver, which we may not include. Connect an Ethernet cable, or tether a phone by USB."), |_| {});
+            }
+            WifiGap::DidNotStart { .. } => {
+                if let Some((head, body)) = gap.did_not_start_text() {
+                    w::notice(ui, Tone::Note, head, &body, |_| {});
+                }
             }
             WifiGap::MissingFirmware { chip } => {
                 w::notice(ui, Tone::Note, "This Wi-Fi chip can’t be used here.", &format!("The firmware for the Wi-Fi chip in this PC ({chip}) is not on this installer. Connect an Ethernet cable, or tether a phone by USB."), |_| {});

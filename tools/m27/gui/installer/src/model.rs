@@ -86,6 +86,40 @@ pub enum WifiGap {
     NoDriver { chip: String },
     /// the driver loaded but its firmware file is not in the image
     MissingFirmware { chip: String },
+    /// the adapter is there, but no driver holds it: none took it, or the one that did gave it up while starting.
+    /// `driver` is the one the kernel named for it, `kernel` the kernel's last lines about it (for the log).
+    DidNotStart { chip: String, driver: Option<String>, kernel: Vec<String> },
+}
+
+/// What to do without Wi-Fi, said next to every reason there is none.
+pub const WITHOUT_WIFI: &str = "Use an Ethernet cable, or plug in a phone with USB tethering switched on.";
+
+/// What the Wi-Fi part says when the PC has no adapter at all.
+pub fn no_wifi_adapter_text() -> String {
+    format!("No Wi-Fi adapter was found in this PC. {WITHOUT_WIFI}")
+}
+
+impl WifiGap {
+    /// Heading and text for an adapter that was found and did not start; None for the other gaps.
+    pub fn did_not_start_text(&self) -> Option<(&'static str, String)> {
+        let WifiGap::DidNotStart { chip, .. } = self else { return None };
+        Some(("The Wi-Fi adapter didn’t start.", format!("The Wi-Fi adapter in this PC ({chip}) was found, but it didn’t start, so Wi-Fi can’t be used here. {WITHOUT_WIFI}")))
+    }
+
+    /// What goes into the log about a gap: the adapter, the driver, and what the kernel said. No network is known
+    /// at this point, so there is no network name or password in it.
+    pub fn log_lines(&self) -> Vec<String> {
+        match self {
+            WifiGap::DidNotStart { chip, driver, kernel } => {
+                let mut v = vec![format!("wifi: adapter {chip} was found but did not start (driver: {})", driver.as_deref().unwrap_or("none took it"))];
+                v.extend(kernel.iter().map(|l| format!("wifi: kernel: {l}")));
+                v
+            }
+            WifiGap::MissingFirmware { chip } => vec![format!("wifi: adapter {chip} has a driver but no interface: its firmware did not load")],
+            WifiGap::NoDriver { chip } => vec![format!("wifi: adapter {chip} only works with a driver that is not here")],
+            WifiGap::NeedsB43Firmware { chip, .. } => vec![format!("wifi: adapter {chip} needs firmware that has to be fetched")],
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

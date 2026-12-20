@@ -105,7 +105,7 @@ impl Platform for Linux {
         self.net.release(iface)
     }
     fn wifi_gaps(&self) -> Vec<WifiGap> {
-        net::wifi_gaps(&self.fake_pci)
+        net::wifi_gaps(&self.fake_pci, &self.kernel_log(0).0)
     }
     fn wifi_scan(&self, iface: &str) -> Result<Vec<WifiNet>, String> {
         self.net.scan(iface)
