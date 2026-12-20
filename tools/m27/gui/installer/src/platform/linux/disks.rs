@@ -274,13 +274,29 @@ fn blank_everywhere(name: &str, size: u64) -> bool {
 }
 
 fn blank_file(f: &File, size: u64) -> bool {
-    if size < 4 * MIB {
-        return false;
-    }
+    size >= 4 * MIB && zeros_at(f, &[0, size - MIB]) && blank_between(f, size)
+}
+
+/// The same for the places between the first and the last MiB, which hold the two copies of a partition table: is a drive
+/// with an empty table really empty?
+fn blank_between(f: &File, size: u64) -> bool {
+    size >= 4 * MIB && zeros_at(f, &places_between(size))
+}
+
+/// Sixteen places spread over a drive, a MiB each.
+pub fn places_between(size: u64) -> Vec<u64> {
+    (1..=16).map(|i| (size / 17 * i) & !(MIB - 1)).collect()
+}
+
+fn zeros_at(f: &File, at: &[u64]) -> bool {
     let mut b = vec![0u8; MIB as usize];
-    let mut at = vec![0, size - MIB];
-    at.extend((1..=16).map(|i| (size / 17 * i) & !(MIB - 1)));
     at.iter().all(|&off| f.read_exact_at(&mut b, off).is_ok() && b.iter().all(|&x| x == 0))
+}
+
+/// A drive without partitions that is not empty either. One that cannot be read counts too: nobody knows what is on it.
+fn unrecognised(f: std::io::Result<File>, size: u64, table: &str, parts: &[Part]) -> bool {
+    let no_table = table.is_empty() || table == "none";
+    parts.is_empty() && !f.is_ok_and(|f| if no_table { blank_file(&f, size) } else { blank_between(&f, size) })
 }
 
 fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
@@ -321,7 +337,7 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
             let reserved = crate::gpt::KEEP_TYPES.contains(&raw_kind.as_str());
             let size = (last - first + 1) * 512;
             // only worth reading for a partition big enough to hold an installation, and never a reserved one
-            let blank = !reserved && size >= REGION_MIN && fs.is_empty() && zero_ends(&f, first * 512, size);
+            let blank = !reserved && size >= REGION_MIN && fs.is_empty() && zero_ends(&f, first * 512, size) && zeros_at(&f, &places_between(size).iter().map(|at| first * 512 + at).collect::<Vec<_>>());
             parts.push(Part { number: i as u32 + 1, start: first * 512, size, kind, name: pname, fs, label, reserved, blank, pending });
         }
     } else if head[510] == 0x55 && head[511] == 0xAA && head[446..510].chunks_exact(16).any(|e| e[4] != 0) && probe(&f, 0).0.is_empty() {
@@ -448,7 +464,8 @@ pub fn list() -> Vec<Disk> {
         } else {
             None
         };
-        out.push(Disk { id: name.clone(), model, serial, size, bus, rotational: rd(format!("{base}/queue/rotational")) == "1", table: if table == "none" { String::new() } else { table }, parts, systems, refusal, generation: rd(format!("{base}/diskseq")), loader: boot_names.iter().any(|b| b == "EFI/BOOT/BOOTX64.EFI") });
+        let unrecognised = unrecognised(File::open(format!("/dev/{name}")), size, &table, &parts);
+        out.push(Disk { id: name.clone(), model, serial, size, bus, rotational: rd(format!("{base}/queue/rotational")) == "1", table: if table == "none" { String::new() } else { table }, parts, systems, refusal, generation: rd(format!("{base}/diskseq")), loader: boot_names.iter().any(|b| b == "EFI/BOOT/BOOTX64.EFI"), unrecognised });
     }
     // what can be used first, then the rest; biggest first within each
     out.sort_by(|a, b| (a.refusal.is_some(), std::cmp::Reverse(a.size)).cmp(&(b.refusal.is_some(), std::cmp::Reverse(b.size))));
@@ -614,6 +631,31 @@ mod tests {
         assert_eq!(part_name("vdb", 3), "vdb3");
     }
 
+    #[test]
+    fn a_drive_full_of_unrecognised_data_is_not_called_empty() {
+        let path = std::env::temp_dir().join(format!("anathema-unrecognised-{}", std::process::id()));
+        let size = 170 * MIB;
+        let open = || File::open(&path);
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        f.set_len(size).unwrap();
+        assert!(!unrecognised(open(), size, "", &[]) && !unrecognised(open(), size, "GPT", &[]), "a really empty drive");
+        // an empty table, both copies: still nothing on the drive
+        f.write_all_at(b"EFI PART", 512).unwrap();
+        f.write_all_at(b"EFI PART", size - 512).unwrap();
+        assert!(!unrecognised(open(), size, "GPT", &[]));
+        // the same bytes without a table being there are data
+        assert!(unrecognised(open(), size, "", &[]));
+        f.set_len(0).unwrap();
+        f.set_len(size).unwrap();
+        f.write_all_at(&[0x5A; 4096], 50 * MIB).unwrap();
+        assert!(unrecognised(open(), size, "", &[]) && unrecognised(open(), size, "GPT", &[]));
+        // with partitions the drive is described by them
+        let linux = Part { number: 1, start: MIB, size: 100 * MIB, kind: "Linux filesystem".into(), name: String::new(), fs: String::new(), label: String::new(), reserved: false, blank: false, pending: false };
+        assert!(!unrecognised(open(), size, "GPT", &[linux]));
+        std::fs::remove_file(&path).unwrap();
+        assert!(unrecognised(open(), size, "", &[]), "cannot be read");
+    }
+
     // ---- boot partitions as image files, made with mkfs.fat and mtools, and what the drive list makes of them
 
     struct Esp(String);
@@ -672,7 +714,7 @@ mod tests {
             let part = |number: u32, name: &str, kind: &str, fs: &str, pending: bool| Part { number, start: 0, size: GIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: String::new(), reserved: false, blank: false, pending };
             let parts = vec![part(1, crate::gpt::NAME_ESP, "EFI system", &fs, loader_waits(&names)), part(2, crate::gpt::NAME_MACOS, "APFS", "APFS", false)];
             let loader = names.iter().any(|n| n == "EFI/BOOT/BOOTX64.EFI");
-            Disk { id: "x".into(), model: "T".into(), serial: "S".into(), size: 200 * GIB, bus: Bus::Nvme, rotational: false, table: "GPT".into(), systems: systems(&parts, &names), parts, refusal: None, generation: "1".into(), loader }
+            Disk { id: "x".into(), model: "T".into(), serial: "S".into(), size: 200 * GIB, bus: Bus::Nvme, rotational: false, table: "GPT".into(), systems: systems(&parts, &names), parts, refusal: None, generation: "1".into(), loader, unrecognised: false }
         }
         fn assert_kept(&self, damaged: bool) {
             let d = self.drive();

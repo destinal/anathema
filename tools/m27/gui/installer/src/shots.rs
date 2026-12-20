@@ -432,6 +432,12 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.wait("the erase", |s| matches!(s.start_over, StartOver::Done(_)))
     })?;
     shot("20i-disk-damaged", "damaged", &|st| pick(st, "sdb").map(|_| ()))?;
+    shot("20j-disk-unrecognised", "unrecognised", &|st| pick(st, "sdb").map(|_| ()))?;
+    shot("20k-disk-unrecognised-confirm", "unrecognised", &|st| {
+        let d = pick(st, "sdb")?;
+        st.app.dialog = Dialog::Erase(Box::new(d));
+        Ok(())
+    })?;
     shot("20h-disk-usb", "blankusb", &|st| pick(st, "sde").map(|_| ()))?;
     shot("30b-done-beside", "speed=400,room", &|st| {
         let d = pick(st, "nvme0n1")?;

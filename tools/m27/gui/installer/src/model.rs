@@ -299,6 +299,8 @@ pub struct Disk {
     pub generation: String,
     /// EFI/BOOT/BOOTX64.EFI was seen on a boot partition. That it was not seen proves nothing: the partition may be damaged
     pub loader: bool,
+    /// no partitions, but not zeros either: a whole-drive encrypted volume, or a drive whose start was damaged
+    pub unrecognised: bool,
 }
 
 /// What the PC's firmware was told about the new system when the installation ended.
@@ -987,7 +989,7 @@ mod place_tests {
     use super::*;
 
     fn gpt_disk(parts: Vec<Part>, size: u64) -> Disk {
-        Disk { id: "nvme0n1".into(), model: "Test".into(), serial: "S1".into(), size, bus: Bus::Nvme, rotational: false, table: "GPT".into(), parts, systems: vec![], refusal: None, generation: "1".into(), loader: false }
+        Disk { id: "nvme0n1".into(), model: "Test".into(), serial: "S1".into(), size, bus: Bus::Nvme, rotational: false, table: "GPT".into(), parts, systems: vec![], refusal: None, generation: "1".into(), loader: false, unrecognised: false }
     }
     fn part(number: u32, start_gib: u64, gib: u64, kind: &str, name: &str, fs: &str) -> Part {
         Part { number, start: start_gib * GIB, size: gib * GIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: String::new(), reserved: kind == "EFI system" || kind == "Microsoft reserved" || kind == "Windows recovery", blank: false, pending: false }

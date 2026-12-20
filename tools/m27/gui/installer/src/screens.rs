@@ -1262,11 +1262,15 @@ pub fn bus_name(d: &Disk) -> &'static str {
 /// Why a drive that holds only an installation of ours has no "Start over…".
 pub const LOOKS_DAMAGED: &str = "This looks like a finished installation with a damaged boot partition. Nothing was changed.";
 
-fn contents(d: &Disk) -> String {
+/// What a drive without partitions is called when there is data on it. Only a drive that reads as zeros is empty.
+pub const UNRECOGNISED: &str = "contains data we don’t recognise, may be encrypted";
+
+pub fn contents(d: &Disk) -> String {
     if !d.systems.is_empty() {
         return d.systems.join(" and ");
     }
     match d.parts.len() {
+        0 if d.unrecognised => UNRECOGNISED.into(),
         0 if d.table.is_empty() => "Empty".into(),
         0 => "Nothing on it".into(),
         1 => "1 section in use".into(),
@@ -1319,6 +1323,9 @@ pub fn what_is_kept(d: &Disk, region: &Region) -> Vec<String> {
 pub fn what_is_lost(d: &Disk) -> Vec<String> {
     if d.systems.len() == 1 && d.systems[0] == UNFINISHED {
         return vec!["An installation of macOS that was started on this drive and never finished. Nothing on it can be used as it is.".to_string()];
+    }
+    if d.unrecognised {
+        return vec!["Data we don’t recognise. It may be encrypted.".to_string()];
     }
     let mut v: Vec<String> = d.systems.iter().map(|s| format!("{s}, and everything stored in it.")).collect();
     let mut parts: Vec<&Part> = d.parts.iter().collect();

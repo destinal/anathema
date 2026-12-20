@@ -701,6 +701,27 @@ fn a_finished_installation_with_a_damaged_boot_partition_is_not_called_unfinishe
 }
 
 #[test]
+fn a_drive_with_unrecognised_data_is_not_called_empty_and_can_still_be_erased_after_the_question() {
+    use anathema_installer::screens::{contents, what_is_lost, UNRECOGNISED};
+    let of = |scenario: &str| {
+        let mut st = tall_stage(scenario);
+        to_disk_screen(&mut st);
+        let d = st.app.snap.disks.iter().find(|d| d.id == "sdb").cloned().unwrap();
+        (st, d)
+    };
+    let (_, empty) = of("speed=900");
+    assert_eq!(contents(&empty), "Empty");
+    assert!(what_is_lost(&empty).is_empty());
+    let (mut st, d) = of("speed=900,unrecognised");
+    assert_eq!(contents(&d), UNRECOGNISED);
+    assert!(what_is_lost(&d)[0].contains("may be encrypted"));
+    assert!(st.click(&d.friendly()));
+    st.step_dt(vec![], 0.1);
+    assert!(st.click("Install…"));
+    assert!(matches!(st.app.dialog, Dialog::Erase(_)), "{:?}", st.app.dialog);
+}
+
+#[test]
 fn only_a_blank_usb_drive_is_a_target_and_the_installer_stick_never() {
     let mut st = tall_stage("speed=900,blankusb");
     to_disk_screen(&mut st);

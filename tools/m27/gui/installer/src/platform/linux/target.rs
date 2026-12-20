@@ -504,6 +504,10 @@ pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
     }
     zero(&dev, 0, 4 * MIB)?;
     zero(&dev, size - 4 * MIB, 4 * MIB)?;
+    // what is left of the build area would look like someone's data the next time the drive is listed
+    for at in disks::places_between(size) {
+        zero(&dev, at, MIB)?;
+    }
     dev.sync_all().map_err(err("flushing"))?;
     reread(&dev);
     unsafe { libc::sync() };
