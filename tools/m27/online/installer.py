@@ -1077,6 +1077,7 @@ def erase_unfinished():
         sp.run(["wipefs", "--all", "--quiet", partition(path, n)], check=False)
     confirm_drive(disk, seq)
     run("sgdisk", "--zap-all", path)
+    confirm_drive(disk, seq)
     run("wipefs", "--all", "--quiet", path)
     confirm_drive(disk, seq)
     clear_sample_places(path)

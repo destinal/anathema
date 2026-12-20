@@ -776,7 +776,7 @@ class UnfinishedTests(unittest.TestCase):
         # swapped while the list is on the screen, while the phrase is typed, while the build area is let go of, and
         # while the partitions or the table are wiped: whatever is under that name then is someone else's
         for when, written in (("choice", []), ("phrase", []), ("release", []), ("wipefs", ["wipefs"] * 3),
-                              ("sgdisk", ["wipefs"] * 3 + ["sgdisk", "wipefs"])):
+                              ("sgdisk", ["wipefs"] * 3 + ["sgdisk"])):
             now, calls = ["5"], []
 
             def swap(moment, result=None):
