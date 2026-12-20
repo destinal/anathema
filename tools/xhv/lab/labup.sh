@@ -6,16 +6,19 @@
 #                                               runs without the cable too and opens it when it appears
 #   imagesrv                                     HTTP side of the netboot (LAB_ADDR:8090)
 #   plug sampling                                power.py power --watch, every 3 s, into LAB/logs/plug.log
-#   serve (sudo -n only)                         netboot.py serve: dnsmasq proxy DHCP + TFTP and the nft table
-# When sudo would ask for a password, serve stays a command the owner runs himself; this script prints it.
+# The netboot's root part (netboot.py serve: dnsmasq proxy DHCP + TFTP and the nft table, through sudo) starts only with
+# `labup.sh serve`, and imagesrv with it, because the nft table is what keeps other machines off its port.
 # Stop serve with SIGINT to the pid in LAB/netboot/serve.pid (its cleanup removes the nft table). Nothing here
 # touches the test PC's power.
-#   XHV_LAB=... labup.sh            start what is missing, then show the state
+#   XHV_LAB=... labup.sh            start what is missing (no sudo), then show the state
+#   XHV_LAB=... labup.sh serve      also the netboot: serve, then imagesrv
 #   XHV_LAB=... labup.sh status     only show the state
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 LAB=${XHV_LAB:?set XHV_LAB to the lab state directory}
-ADDR=${LAB_ADDR:-$(ip -4 -o addr show dev "${LAB_IFACE:-enp4s0}" 2>/dev/null | awk '{print $4}' | cut -d/ -f1)}
+# the interface with the default route: its name is not fixed (enp4s0 became enp5s0 when the cards were rearranged)
+LAB_IFACE=${LAB_IFACE:-$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')}
+ADDR=${LAB_ADDR:-$(ip -4 -o addr show dev "$LAB_IFACE" 2>/dev/null | awk '{print $4}' | cut -d/ -f1)}
 SERIAL=${LAB_SERIAL:-/dev/serial/by-id/usb-FTDI_USB-NMC-2.5m_*-if00-port0}
 BOOTED=$(awk '/^btime/ {print $2}' /proc/stat)
 TRACES=${XHV_TRACES:-$HOME/anthem-work/dell-lab/traces}
@@ -32,26 +35,27 @@ start() { # name pidfile log command...
 }
 
 if [ "${1:-}" != status ]; then
-	MATTER_DIR="$LAB/matter" MATTER_IF="${MATTER_IF:-${LAB_IFACE:-enp4s0}}" \
+	MATTER_DIR="$LAB/matter" MATTER_IF="${MATTER_IF:-$LAB_IFACE}" \
 		start matter-server "$LAB/matter/server.pid" "$LAB/matter/server.out" "$HERE/matter-server.sh"
-	sleep 3
+	# power.py starts a server of its own when nothing listens yet, and two of them block the plug for each other
+	for _ in $(seq 60); do ss -lnt | grep -q '127.0.0.1:5580 ' && break; sleep 0.5; done
 	start "serlog dell" "$LAB/logs/serlog-dell.pid" "$LAB/logs/serlog-dell.out" \
 		python3 "$HERE/serlog.py" --name dell --dev "$SERIAL"
-	if [ -n "$ADDR" ]; then
-		start imagesrv "$LAB/netboot/imagesrv.pid" "$LAB/netboot/imagesrv.log" \
-			python3 "$HERE/imagesrv.py" --lab "$LAB" --traces "$TRACES" --bind "$ADDR" --port 8090
-	else
-		echo "imagesrv: no address on ${LAB_IFACE:-enp4s0}; not started"
-	fi
 	start "plug sampling" "$LAB/logs/plug.pid" "$LAB/logs/plug.log" \
 		env XHV_LAB="$LAB" "$HERE/power.py" power --watch 86400 --every 3
-	# the root part: proxy DHCP + TFTP (dnsmasq) and the nft table, through sudo; only without a password prompt
-	if ! alive "$LAB/netboot/serve.pid" && ! pgrep -x dnsmasq >/dev/null; then
-		if sudo -n true 2>/dev/null; then
+	if [ "${1:-}" = serve ]; then
+		[ -n "$ADDR" ] || { echo "serve: no address on $LAB_IFACE"; exit 1; }
+		if ! alive "$LAB/netboot/serve.pid" && ! pgrep -x dnsmasq >/dev/null; then
+			sudo -n true 2>/dev/null || { echo "serve: sudo needs a password here; the owner runs the command below"; exit 1; }
 			start "serve" "$LAB/netboot/serve.pid" "$LAB/netboot/serve.log" \
-				env XHV_LAB="$LAB" "$HERE/netboot.py" serve --iface "${LAB_IFACE:-enp4s0}"
+				env XHV_LAB="$LAB" "$HERE/netboot.py" serve --iface "$LAB_IFACE"
+		fi
+		for _ in $(seq 20); do sudo -n nft list table inet xhvlab >/dev/null 2>&1 && break; sleep 0.5; done
+		if sudo -n nft list table inet xhvlab >/dev/null 2>&1; then
+			start imagesrv "$LAB/netboot/imagesrv.pid" "$LAB/netboot/imagesrv.log" \
+				python3 "$HERE/imagesrv.py" --lab "$LAB" --traces "$TRACES" --bind "$ADDR" --port 8090
 		else
-			echo "serve: sudo needs a password here; the owner runs the command below"
+			echo "imagesrv: no nft table xhvlab; not started"
 		fi
 	fi
 fi
@@ -70,7 +74,7 @@ if [ -s "$LAB/logs/plug.log" ]; then
 	echo "      plug: ${last#* } (${age} s ago)$old"
 fi
 pgrep -x dnsmasq >/dev/null && echo "up    dnsmasq (owner's serve)" || echo "DOWN  dnsmasq: the owner runs, in a terminal (sudo asked):"
-pgrep -x dnsmasq >/dev/null || echo "      XHV_LAB=$LAB $HERE/netboot.py serve --iface ${LAB_IFACE:-enp4s0}"
+pgrep -x dnsmasq >/dev/null || echo "      XHV_LAB=$LAB $HERE/netboot.py serve --iface $LAB_IFACE"
 [ -f "$LAB/state/power-hold" ] && echo "power HOLD: $(cat "$LAB/state/power-hold")"
 ls "$LAB/netboot" 2>/dev/null | grep -q armed && echo "armed one-shot: $(ls "$LAB/netboot" | grep armed)"
 true
