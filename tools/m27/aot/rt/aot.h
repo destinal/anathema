@@ -46,6 +46,7 @@ typedef struct cpu {
     u64 fpcr, fpsr; /* 768 */
     u64 tpidr;      /* 784 */
     u64 excl_addr, excl_val, excl_val2;
+    u64 xwords;     /* 816: stack argument words of the call about to be made, 0 = not known to be more than XSTACK_MIN */
     /* runtime bookkeeping */
     u64 stack_lo, stack_hi;
     u64 depth;

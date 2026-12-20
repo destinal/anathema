@@ -593,15 +593,14 @@ impl Applier {
             say("removed .AppleSetupDone");
         }
 
-        say("== fix65: WindowServer QuartzCore switches");
+        say("== fix65: WindowServer QuartzCore switch");
         let ws = format!("{ld}/com.apple.WindowServer.plist");
         if self.t.is_file(&ws) {
             self.edit(&ws, |d| {
                 pl::remove_key(d, "EnvironmentVariables");
                 let mut env = Dictionary::new();
-                for v in ["CA_DISABLE_DIRTY_REGIONS", "CA_DISABLE_BACKDROP_CACHE", "CA_DISABLE_WINDOW_FLATTENING", "CA_DISABLE_OCCLUSION_CULLING", "CA_ALWAYS_RENDER"] {
-                    env.insert(v.to_string(), Value::String("1".to_string()));
-                }
+                // the software renderer crashes in prepare_layers_roi without it (#314)
+                env.insert("CA_DISABLE_OCCLUSION_CULLING".to_string(), Value::String("1".to_string()));
                 d.insert("EnvironmentVariables".to_string(), Value::Dictionary(env));
                 true
             })?;
@@ -776,6 +775,19 @@ impl Applier {
         }
         self.t.chown(du, 0, 0);
         self.t.chmod(du, 0o644);
+
+        // Control Center (clock, icons) waits for it through calaccessd and communicationtrustd, and it waits for dasd for
+        // good. Why this one and not dasd or ospredictiond: see guest/apply.sh.
+        say("== CMFSyncAgent off: Control Center waits for it");
+        self.off(&format!("{la}/com.apple.cmfsyncagent.plist"))?;
+
+        // A PC's Linux or Windows disks raise "The disk you attached was not readable" at every login, and the alert
+        // takes SkyLight's secure cursor assertion (fix273cs). Only that alert goes: eject and repair notices stay.
+        say("== fix273du: no 'disk not readable' alert");
+        let da = "/Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd";
+        self.defaults(da, "DADisableUnreadableNotification", Value::Boolean(true))?;
+        self.t.chown(&format!("{da}.plist"), 0, 0);
+        self.t.chmod(&format!("{da}.plist"), 0o644);
 
         let app = pay.join("installer/M27Installer.app");
         if app.is_dir() {
