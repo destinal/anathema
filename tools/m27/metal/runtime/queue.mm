@@ -20,6 +20,7 @@
 #include <string>
 #include <sys/stat.h>
 #import "texture.h"
+#include "calltimes.h"
 
 static double hostTime()
 {
@@ -529,6 +530,8 @@ struct FrameTimes {
 	std::mutex m;
 	double since = 0, enc = 0, queued = 0, span = 0, draw = 0, back = 0, cpu = 0, drawMax = 0;
 	uint32_t n = 0, surf = 0, timed = 0;
+	double inLayer = 0, gap = 0, gapAfterDone = 0; // CallTimes: creation to commit inside our methods; largest stretch outside
+	uint32_t calls = 0, otherThread = 0, gapsByDone = 0;
 };
 static FrameTimes *frameTimes(AnaVk *vk)
 {
@@ -569,6 +572,8 @@ static FrameTimes *frameTimes(AnaVk *vk)
 	std::vector<std::pair<AnaFence *, uint64_t>> _fenceWaits;
 	double _kStart, _kEnd, _gStart, _gEnd;
 	int _ftSlot; // FrameTimes: 1 + its slot, 0: none
+	AnaCallMark _callMark; // CallTimes: the creating thread at creation
+	AnaCallSpan _callSpan; // and from then to the commit
 	VkCommandBuffer _prologue; // IOSurface uploads, before the first segment (R4.11.3)
 	NSMutableArray<dispatch_block_t> *_onComplete;
 	NSMutableSet *_writtenSurfaces;
@@ -604,6 +609,7 @@ static FrameTimes *frameTimes(AnaVk *vk)
 	_slotHeld = YES;
 	_needSegment = YES;
 	_kStart = hostTime();
+	if (gCallTimes) _callMark = anaCallMark();
 	long live = ++gLiveCommandBuffers, made = ++gMadeCommandBuffers;
 	if ((made & 255) == 0) // a leak of command buffers (and what they keep) shows here
 		anaLog("command buffers: %ld made, %ld alive", made, live);
@@ -986,6 +992,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		_vk->vkEndCommandBuffer(_prologue);
 	}
 	[self endSegment];
+	if (gCallTimes) _callSpan = anaCallSpan(_callMark);
 	_kEnd = hostTime();
 	_status = MTLCommandBufferStatusCommitted;
 	[_queue committed:self];
@@ -1067,6 +1074,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		[_scheduledHandlers removeAllObjects];
 	}
 	dispatch_block_t run = ^{
+		if (gCallTimes) anaCallDone();
 		for (MTLCommandBufferHandler h in sched)
 			h(self);
 		dispatch_group_leave(self->_scheduledDone);
@@ -1092,6 +1100,14 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	ft->span += _gEnd - _gStart;
 	ft->cpu += now - _gEnd;
 	ft->surf += _writtenSurfaces.count != 0;
+	ft->inLayer += _callSpan.in;
+	ft->calls += _callSpan.calls;
+	ft->otherThread += _callSpan.otherThread;
+	ft->gap += _callSpan.gap;
+	if (_callSpan.gapAfterDone >= 0 && _callSpan.gapAfterDone < 0.002) {
+		ft->gapsByDone++;
+		ft->gapAfterDone += _callSpan.gapAfterDone;
+	}
 	if (timed) {
 		ft->timed++;
 		ft->draw += (ts[1] - ts[0]) * tick;
@@ -1104,6 +1120,15 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	       "after that on the processor %.2f; on the GPU, with a surface (%u): drawing %.2f (worst %.1f), surface copied out %.2f",
 	       ft->n, ft->surf, (now - ft->since) * 1000, ft->enc * a, ft->queued * a, ft->span * a, ft->cpu * a, ft->timed, ft->draw * b,
 	       ft->drawMax * 1000, ft->back * b);
+	if (gCallTimes) {
+		anaLog("frame times: creation to commit inside the layer %.2f ms (%.1f calls), outside %.2f ms; largest stretch outside %.2f ms, "
+		       "%u of %u ended within 2 ms of command buffer handlers being told (%.2f ms after); %u committed on another thread",
+		       ft->inLayer * a, ft->calls * a / 1000, (ft->enc - ft->inLayer) * a, ft->gap * a, ft->gapsByDone, ft->n,
+		       ft->gapsByDone ? ft->gapAfterDone * 1000 / ft->gapsByDone : 0, ft->otherThread);
+		anaCallReport(now - ft->since);
+		ft->inLayer = ft->gap = ft->gapAfterDone = 0;
+		ft->calls = ft->otherThread = ft->gapsByDone = 0;
+	}
 	ft->since = now;
 	ft->enc = ft->queued = ft->span = ft->draw = ft->back = ft->cpu = ft->drawMax = 0;
 	ft->n = ft->surf = ft->timed = 0;
@@ -1176,6 +1201,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	}
 	// the handlers on their own serial queue: the next command buffer's GPU wait can start meanwhile
 	dispatch_async(_queue.handlerQ, ^{
+		if (gCallTimes) anaCallDone();
 		for (MTLCommandBufferHandler h in done)
 			h(self);
 		if (timedOut) { // the GPU still uses all of it: let go (and recycle the pool, in dealloc) when it is through
