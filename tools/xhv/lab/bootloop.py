@@ -202,7 +202,7 @@ def main():
     ap.add_argument("--upload", help="EFI image to send when stage0 says hello")
     ap.add_argument("--upload-timeout", type=int, default=900)
     ap.add_argument("--reason", default="boot loop")
-    ap.add_argument("--off-secs", type=float, default=5, help="mains cut of a poweroff (3 s was too short on the Dell)")
+    ap.add_argument("--off-secs", type=float, default=120, help="mains cut of a poweroff (60 s was too short on the Dell right after a shutdown)")
     ap.add_argument("--keep-on", action="store_true", help="leave the machine running after a successful try")
     ap.add_argument("--on-cmd", help="instead of power.py on (e.g. a VM start)")
     ap.add_argument("--off-cmd", help="instead of power.py off")
