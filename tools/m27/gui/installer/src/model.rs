@@ -317,7 +317,7 @@ pub fn after_beside_text(entry: Option<&BootEntry>) -> String {
     let kept = "Everything else on the drive was left as it was.";
     match entry {
         Some(BootEntry::Listed { .. }) => format!("{kept} The PC opens macOS this one time. After that it starts what it always did; to open macOS again, press the PC’s boot-menu key as it starts (F12 on most PCs) and choose “Anathema”."),
-        Some(BootEntry::OnceOnly { .. }) => format!("{kept} The PC opens macOS this one time. After that it starts what it always did. This PC didn’t let the installer add macOS to its boot menu, so it may be missing there: press the boot-menu key as the PC starts (F12 on most PCs) and choose “Anathema” if it is listed. If it isn’t, add a boot entry for this drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord."),
+        Some(BootEntry::OnceOnly { .. }) => format!("{kept} The PC opens macOS this one time. After that it starts what it always did. The installer couldn’t safely add macOS to this PC’s boot menu, so it may be missing there: press the boot-menu key as the PC starts (F12 on most PCs) and choose “Anathema” if it is listed. If it isn’t, add a boot entry for this drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord."),
         _ => format!("{kept} The installer couldn’t tell this PC to open macOS, so it starts what it always did. To open macOS, press the boot-menu key as the PC starts (F12 on most PCs) and look for this drive; if that opens the other system, add a boot entry for the drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord."),
     }
 }
