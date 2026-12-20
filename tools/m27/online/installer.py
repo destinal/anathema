@@ -294,17 +294,60 @@ def select_disk(usb=False):
     return matches[0]
 
 
+def parse_efi(text):
+    """`efibootmgr -v` as (BootOrder list or None when the variable is absent, {number: line} for each Boot#### entry)."""
+    order = None
+    entries = {}
+    for line in text.splitlines():
+        m = re.match(r"BootOrder:\s*(.*)$", line)
+        if m:
+            order = [x for x in m.group(1).strip().split(",") if x]
+            continue
+        m = re.match(r"Boot([0-9A-Fa-f]{4})\*?\s+(.*)$", line)
+        if m:
+            entries[m.group(1).upper()] = m.group(2)
+    return order, entries
+
+
+def our_entry(entries, partuuid):
+    """The existing entry labelled Anathema that points at this boot partition (its GPT partition GUID), if any."""
+    for num, line in entries.items():
+        if line.startswith("Anathema") and partuuid and partuuid.lower() in line.lower():
+            return num
+    return None
+
+
+def boot_order_with(order, entry):
+    """Our entry appended at the END of the boot order. Nothing is moved or removed, ours is never first, an order that
+    already lists it is left as it is, and a PC with no BootOrder variable gets none created. None means leave it."""
+    if order is None or entry.upper() in (x.upper() for x in order):
+        return None
+    return order + [entry.upper()]
+
+
 def boot_entry(device, part=1):
-    """Add a UEFI boot entry for the new boot partition and make it the next boot only (BootNext). BootOrder and other
-    systems' entries are left alone; the removable path on the ESP is the fallback. Best effort."""
+    """Add a UEFI boot entry for the new boot partition (reusing ours if it already exists), make it the next boot (BootNext)
+    and append it to the END of BootOrder when the PC has one. Other entries are never moved or removed. Best effort."""
     try:
-        made = sp.run(["efibootmgr", "--create-only", "--disk", device, "--part", str(part), "--label", "Anathema",
-                       "--loader", "\\EFI\\BOOT\\BOOTX64.EFI"], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True)
-        entry = re.search(r"^Boot([0-9A-Fa-f]{4})\*? Anathema", made.stdout, re.M)
-        if made.returncode or not entry:
-            raise OSError("no entry")
-        if sp.run(["efibootmgr", "--bootnext", entry.group(1)], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode:
+        try:
+            partuuid = output("lsblk", "-no", "PARTUUID", partition(device, part)).strip()
+        except (OSError, sp.CalledProcessError):
+            partuuid = ""
+        current = sp.run(["efibootmgr", "-v"], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True)
+        order, entries = parse_efi(current.stdout or "") if current.returncode == 0 else (None, {})
+        number = our_entry(entries, partuuid)
+        if number is None:
+            made = sp.run(["efibootmgr", "--create-only", "--disk", device, "--part", str(part), "--label", "Anathema",
+                           "--loader", "\\EFI\\BOOT\\BOOTX64.EFI"], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True)
+            entry = re.search(r"^Boot([0-9A-Fa-f]{4})\*? Anathema", made.stdout, re.M)
+            if made.returncode or not entry:
+                raise OSError("no entry")
+            number = entry.group(1).upper()
+        if sp.run(["efibootmgr", "--bootnext", number], stdout=sp.DEVNULL, stderr=sp.DEVNULL).returncode:
             raise OSError("no bootnext")
+        wanted = boot_order_with(order, number)
+        if wanted:
+            sp.run(["efibootmgr", "--bootorder", ",".join(wanted)], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
     except OSError:
         print("No UEFI boot entry was added. Pick the new disk in the boot menu.")
 

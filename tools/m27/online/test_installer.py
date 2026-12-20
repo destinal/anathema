@@ -424,17 +424,47 @@ class BesideTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "disk changed"):
             self.run_prepare(region, [taken, taken])
 
-    def test_boot_entry_leaves_the_boot_order_alone(self):
+    EFI = "BootCurrent: 0001\nBootOrder: 0001,0002\nBoot0001* Windows Boot Manager\tHD(1,GPT,aaaa)/File(\\EFI\\x.efi)\nBoot0002* UEFI USB\tUSB()\n"
+
+    def run_boot_entry(self, efi_text, partuuid="1111-2222"):
         calls = []
 
         def fake(cmd, **k):
             calls.append(cmd)
-            return type("R", (), {"returncode": 0, "stdout": "BootCurrent: 0001\nBoot0007* Anathema\tHD(5,GPT)"})()
-        with patch.object(i.sp, "run", side_effect=fake):
+            if cmd[:2] == ["efibootmgr", "-v"]:
+                return type("R", (), {"returncode": 0, "stdout": efi_text})()
+            return type("R", (), {"returncode": 0, "stdout": "Boot0007* Anathema\tHD(5,GPT,1111-2222)"})()
+        with patch.object(i.sp, "run", side_effect=fake), patch.object(i, "output", lambda *c: partuuid):
             i.boot_entry("/dev/nvme0n1", 5)
-        self.assertIn("--create-only", calls[0])
-        self.assertEqual(calls[1], ["efibootmgr", "--bootnext", "0007"])
-        self.assertFalse(any("--bootorder" in c or "-o" in c for c in calls))
+        return calls
+
+    def test_boot_entry_appends_ours_at_the_end_of_the_boot_order(self):
+        calls = self.run_boot_entry(self.EFI)
+        self.assertTrue(any("--create-only" in c for c in calls))
+        self.assertIn(["efibootmgr", "--bootnext", "0007"], calls)
+        self.assertIn(["efibootmgr", "--bootorder", "0001,0002,0007"], calls)
+
+    def test_boot_entry_reuses_our_entry_for_the_same_partition(self):
+        text = self.EFI.replace("BootOrder: 0001,0002", "BootOrder: 0001,0002,0009") + "Boot0009* Anathema\tHD(5,GPT,1111-2222)/File(\\EFI\\BOOT\\BOOTX64.EFI)\n"
+        calls = self.run_boot_entry(text)
+        self.assertFalse(any("--create-only" in c for c in calls))
+        self.assertIn(["efibootmgr", "--bootnext", "0009"], calls)
+        self.assertFalse(any("--bootorder" in c for c in calls))
+
+    def test_boot_entry_does_not_reuse_another_partitions_entry(self):
+        text = self.EFI + "Boot0009* Anathema\tHD(5,GPT,9999-9999)\n"
+        self.assertTrue(any("--create-only" in c for c in self.run_boot_entry(text)))
+
+    def test_boot_entry_creates_no_boot_order_when_the_pc_has_none(self):
+        calls = self.run_boot_entry("BootCurrent: 0001\nBoot0001* Windows Boot Manager\tHD(1,GPT,aaaa)\n")
+        self.assertIn(["efibootmgr", "--bootnext", "0007"], calls)
+        self.assertFalse(any("--bootorder" in c for c in calls))
+
+    def test_boot_order_with_never_moves_or_puts_ours_first(self):
+        self.assertEqual(i.boot_order_with(["0003", "0001"], "0007"), ["0003", "0001", "0007"])
+        self.assertIsNone(i.boot_order_with(["0007", "0001"], "0007"))
+        self.assertIsNone(i.boot_order_with(["0001", "000a"], "000A"))
+        self.assertIsNone(i.boot_order_with(None, "0007"))
 
 
 def part(num, name, kind="0FC63DAF-8483-4772-8E79-3D69D8477DE4", start=2048, size=1000):

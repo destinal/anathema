@@ -84,10 +84,11 @@ the confirmation phrase (`INSTALL BESIDE <disk> <serial tail>`). It needs at lea
 partition, 40 GiB or more for macOS, 60 GiB of temporary build area that is removed again) and shares the macOS size
 choice with menu 4.
 
-The boot partition is Anathema's own: a new 200 MiB EFI partition is added, and a UEFI entry "Anathema" is created
-without touching BootOrder. It is set as BootNext, so the first restart boots it, and after that the firmware's own
-order applies (pick it in the boot menu, or reorder it with `efibootmgr`/the firmware setup). Windows' boot manager and
-its EFI partition are not modified. Safe rules after miguel's #135.
+The boot partition is Anathema's own: a new 200 MiB EFI partition is added, and a UEFI entry "Anathema" is created (an
+existing entry with that label and this partition's GUID is reused instead of a second one). It is set as BootNext, so
+the first restart boots it, and it is appended at the END of BootOrder when the PC has one: no other entry is moved or
+removed, ours is never first, an order that already lists it is left as it is, and no BootOrder is created on a PC that
+has none. Later, pick it in the PC's boot menu. Windows' boot manager and its EFI partition are not modified. Safe rules after miguel's #135.
 
 ## Rebuild
 
