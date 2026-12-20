@@ -57,7 +57,7 @@ fn names(v: &Value, key: &str) -> Vec<String> {
 }
 
 /// user services moved aside for every account, as in guest/apply.sh
-const USER_SERVICES_OFF: [&str; 8] = [
+const USER_SERVICES_OFF: [&str; 9] = [
     "com.apple.siriactionsd",
     "com.apple.identityservicesd",
     "com.apple.imagent",
@@ -66,6 +66,7 @@ const USER_SERVICES_OFF: [&str; 8] = [
     "com.apple.SoftwareUpdateNotificationManager",
     "com.apple.AirPlayUIAgent",
     "com.apple.sirittsd",
+    "com.apple.mobilerepaird",
 ];
 
 #[test]

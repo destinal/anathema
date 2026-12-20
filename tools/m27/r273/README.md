@@ -58,6 +58,8 @@ A sweep of `launchctl print system` and `gui/501` for jobs with a bad last exit 
   - identityservicesd, imagent, findmylocateagent, searchpartyuseragent, SoftwareUpdateNotificationManager,
     AirPlayUIAgent and sirittsd (uid 501).
   - modelmanagerd (system).
+  - mobilerepaird (every account): it checks Apple parts and needs CoreRepairCore and CoreRepairKit, which no x86 cache
+    has, so it called a NULL import at every login.
 - Left alone: endpointsecurityd restarts every 31 s because there is no EndpointSecurity kext. Nothing depends on it.
 
 Finder crashed on Cmd+N, Cmd+F and the Computer window. Both causes were m27aot bugs:

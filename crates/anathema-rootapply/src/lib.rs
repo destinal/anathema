@@ -774,6 +774,7 @@ impl Applier {
             "com.apple.SoftwareUpdateNotificationManager",
             "com.apple.AirPlayUIAgent",
             "com.apple.sirittsd",
+            "com.apple.mobilerepaird",
         ] {
             self.off(&format!("{la}/{j}.plist"))?;
         }

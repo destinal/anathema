@@ -352,9 +352,11 @@ off $LA/com.apple.siriactionsd.plist
 # sirittsd (Siri voices; none are installed, and say doesn't use it) misses 17 Swift imports and 14 XPC handlers.
 # AirPlayUIAgent too: its only missing import (FigVirtualDisplayServerCGVDStart) has no same-signature 27.3 twin we
 # could vouch for, and the AirPlay receiver is off.
+# mobilerepaird checks Apple parts (battery, display, lid sensor through AppleAuthCP) and needs CoreRepairCore and
+# CoreRepairKit, which no x86 cache has: their imports are weak and bound to NULL, and it called one (pc 0) at every login.
 for j in com.apple.identityservicesd com.apple.imagent com.apple.findmy.findmylocateagent \
 	com.apple.icloud.searchpartyuseragent com.apple.SoftwareUpdateNotificationManager com.apple.AirPlayUIAgent \
-	com.apple.sirittsd; do
+	com.apple.sirittsd com.apple.mobilerepaird; do
 	off $LA/$j.plist
 done
 
