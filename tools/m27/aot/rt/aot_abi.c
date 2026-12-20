@@ -194,8 +194,12 @@ static int parse_sig(const char *enc, asig *s) {
     while (*p) {
         if (s->nargs >= MAXARG) return -1;
         aty *a = &s->args[s->nargs];
+        int array = *skip_quals(p) == '[';
         p = parse_type(p, a);
         p = skip_digits(p);
+        /* an array parameter is an address in C, but its encoding is the declared array: read as a value, it shifted the
+         * arguments of -[NSView getRectsExposedDuringLiveResize:count:] (NSRect[4]), and Finder died in it on every zoom */
+        if (array) *a = (aty){.kind = K_INT, .size = 8, .align = 8};
         if (a->kind == K_VOID) return -1;
         s->nargs++;
     }
