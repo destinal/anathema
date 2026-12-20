@@ -131,6 +131,60 @@ def reactivate_ethernet():
         pass
 
 
+def device_kinds(listing):
+    """Device types NetworkManager knows, from `nmcli -t -f DEVICE,TYPE,STATE device` (loopback and bridges left out)."""
+    kinds = []
+    for line in listing.splitlines():
+        parts = line.split(":")
+        if len(parts) >= 2 and parts[1] not in ("loopback", "bridge", "tun", "dummy", ""):
+            kinds.append(parts[1])
+    return kinds
+
+
+def adapter_report():
+    """What the machine shows about its network adapters, for the screen when no Wi-Fi adapter is found."""
+    lines = []
+    for title, cmd in (("PCI network adapters", ["lspci", "-nnk"]), ("Radio switches", ["rfkill", "list"]),
+                       ("Kernel messages", ["dmesg"])):
+        try:
+            text = output(*cmd)
+        except (OSError, sp.CalledProcessError):
+            continue
+        keep = []
+        if title.startswith("PCI"):
+            block = False
+            for line in text.splitlines():
+                if line and not line[0].isspace():
+                    block = any(k in line for k in ("Network controller", "Ethernet controller"))
+                if block:
+                    keep.append(line.strip())
+        elif title.startswith("Kernel"):
+            keep = [l for l in text.splitlines() if any(k in l.lower() for k in ("iwlwifi", "rtw", "ath1", "brcm", "mt79", "firmware"))][-12:]
+        else:
+            keep = text.splitlines()
+        if keep:
+            lines += [f"-- {title}"] + keep
+    return lines
+
+
+def configure_network():
+    """Menu 2. Say it plainly when there is no Wi-Fi adapter, instead of opening an empty form."""
+    try:
+        kinds = device_kinds(output("nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device"))
+    except (OSError, sp.CalledProcessError):
+        kinds = []
+    if "wifi" not in kinds:
+        print("\nNo Wi-Fi adapter was found on this computer.")
+        print("Use a cable, or turn on USB tethering on a phone and plug it in, then choose 2 again.")
+        print("If this computer has Wi-Fi, send the lines below to the Anathema team.\n")
+        for line in adapter_report():
+            print(line)
+        note("network: no wifi adapter found" + ("" if "ethernet" in kinds else ", no ethernet either"))
+        if "ethernet" not in kinds:
+            return
+    run("nmtui")
+
+
 def wait_online(seconds=60):
     """DHCP and Wi-Fi association take a few seconds after the link comes up."""
     reactivate_ethernet()
@@ -881,7 +935,7 @@ def main():
             if choice == "1":
                 engine("check")
             elif choice == "2":
-                run("nmtui")
+                configure_network()
             elif choice == "3":
                 wait_online()
                 run("nmcli", "device", "status")

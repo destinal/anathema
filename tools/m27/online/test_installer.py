@@ -1,4 +1,6 @@
 """No root, real disks, network, or Apple installer required."""
+import contextlib
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -248,6 +250,44 @@ class NetworkTests(unittest.TestCase):
                   "enp3s0:ethernet:connected\nenx1:ethernet:disconnected"
         self.assertEqual(i.external_devices(listing), ["enp0s2"])
         self.assertEqual(i.external_devices(""), [])
+
+    def test_device_kinds_tell_wifi_from_wired(self):
+        listing = "lo:loopback:unmanaged\nenp0s2:ethernet:connected\nwlp1s0:wifi:disconnected\n"
+        self.assertEqual(i.device_kinds(listing), ["ethernet", "wifi"])
+        self.assertEqual(i.device_kinds("lo:loopback:unmanaged"), [])
+        self.assertEqual(i.device_kinds(""), [])
+
+    def test_no_wifi_adapter_says_so_and_skips_the_empty_form(self):
+        ran = []
+        notes = []
+        outputs = {"nmcli": "lo:loopback:unmanaged\n"}
+        with patch.object(i, "output", lambda *c: outputs.get(c[0], "")), \
+                patch.object(i, "run", lambda *c, **k: ran.append(c)), \
+                patch.object(i, "note", notes.append), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            i.configure_network()
+        self.assertEqual(ran, [])
+        self.assertIn("No Wi-Fi adapter was found", out.getvalue())
+        self.assertIn("USB tethering", out.getvalue())
+
+    def test_wired_only_still_opens_the_network_form(self):
+        ran = []
+        with patch.object(i, "output", lambda *c: "enp0s2:ethernet:connected" if c[0] == "nmcli" else ""), \
+                patch.object(i, "run", lambda *c, **k: ran.append(c)), \
+                patch.object(i, "note", lambda t: None), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            i.configure_network()
+        self.assertEqual(ran, [("nmtui",)])
+        self.assertIn("No Wi-Fi adapter was found", out.getvalue())
+
+    def test_wifi_present_goes_straight_to_the_form(self):
+        ran = []
+        with patch.object(i, "output", lambda *c: "wlp1s0:wifi:disconnected"), \
+                patch.object(i, "run", lambda *c, **k: ran.append(c)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            i.configure_network()
+        self.assertEqual(ran, [("nmtui",)])
+        self.assertNotIn("No Wi-Fi", out.getvalue())
 
 
 class BesideTests(unittest.TestCase):
