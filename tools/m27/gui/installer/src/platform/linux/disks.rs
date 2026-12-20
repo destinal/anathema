@@ -4,7 +4,7 @@
 use crate::model::*;
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn rd(p: impl AsRef<Path>) -> String {
     fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default()
@@ -23,6 +23,16 @@ fn serial_of(name: &str) -> String {
     serial_in(&format!("/sys/block/{name}"))
 }
 
+/// `base`: the drive's folder in sysfs.
+fn serial_in(base: &str) -> String {
+    let serial = scsi_serial(base);
+    if on_usb(Path::new(base)) { usb_serial(&serial, Path::new(base), Path::new("/sys/block")) } else { serial }
+}
+
+fn on_usb(base: &Path) -> bool {
+    fs::canonicalize(base).is_ok_and(|p| p.display().to_string().contains("/usb"))
+}
+
 /// The serial number of the drive behind a device number, if that is still the drive with this `generation`.
 pub fn serial_of_device(major: u32, minor: u32, generation: &str) -> Result<String, String> {
     let base = format!("/sys/dev/block/{major}:{minor}");
@@ -33,8 +43,7 @@ pub fn serial_of_device(major: u32, minor: u32, generation: &str) -> Result<Stri
     Ok(serial_in(&base))
 }
 
-/// `base`: the drive's folder in sysfs.
-fn serial_in(base: &str) -> String {
+fn scsi_serial(base: &str) -> String {
     for f in ["device/serial", "serial"] {
         let s = rd(format!("{base}/{f}"));
         if !s.is_empty() {
@@ -50,6 +59,42 @@ fn serial_in(base: &str) -> String {
     }
     let w = rd(format!("{base}/device/wwid"));
     if w.is_empty() { rd(format!("{base}/wwid")) } else { w }
+}
+
+/// The serial number of a drive on USB, empty if it has none that tells it from others. The kernel does not ask plain USB
+/// sticks for the SCSI page, so theirs is the one of the USB device.
+fn usb_serial(scsi: &str, base: &Path, blocks: &Path) -> String {
+    if telling(scsi) {
+        return scsi.to_string();
+    }
+    let Some(device) = usb_device(base) else { return String::new() };
+    // a card reader gives all its slots the one number, also for the empty slots: it says nothing about the card
+    let slots = fs::read_dir(blocks).map(|d| d.flatten().filter(|e| usb_device(&e.path()).as_ref() == Some(&device)).count()).unwrap_or(0);
+    let number = rd(device.join("serial"));
+    if slots == 1 && telling(&number) { number } else { String::new() }
+}
+
+/// The USB device a drive hangs on: the nearest one above it, never the hub or dock that one is plugged into.
+fn usb_device(base: &Path) -> Option<PathBuf> {
+    fs::canonicalize(base).ok()?.ancestors().find(|p| p.join("idVendor").is_file()).map(Path::to_path_buf)
+}
+
+/// Can be shown and compared, and is not one character over and over, as cheap sticks have it.
+fn telling(serial: &str) -> bool {
+    let mut chars = serial.chars().filter(|c| c.is_ascii_alphanumeric());
+    let first = chars.next();
+    serial.chars().all(|c| c.is_ascii_graphic() || c == ' ') && chars.any(|c| Some(c) != first)
+}
+
+/// Two attached drives with one number: the number on the screen does not say which of them is meant, so none of those on
+/// USB is a target. (Internal drives with the same number keep being told apart by what else is known of them.)
+fn refuse_same_serials(drives: &mut [Disk]) {
+    let serials: Vec<String> = drives.iter().map(|d| d.serial.clone()).collect();
+    for d in drives.iter_mut().filter(|d| d.bus == Bus::Usb && d.refusal.is_none()) {
+        if serials.iter().filter(|s| **s == d.serial).count() > 1 {
+            d.refusal = Some(Refusal::SameSerial);
+        }
+    }
 }
 
 fn bus_of(name: &str) -> Bus {
@@ -431,6 +476,20 @@ pub fn in_use(name: &str) -> bool {
     devs.iter().any(|d| holders(d) || mounts.lines().any(|l| l.split(' ').next() == Some(&format!("/dev/{d}"))))
 }
 
+/// The two reasons that come before all others, whatever the drive's serial number: the stick the installer was started
+/// from is never offered, and should it not be recognised as that (or be plugged in again under another name), it is still
+/// a USB drive with something on it.
+fn refusal_first(boot: bool, bus: Bus, holds_something: bool) -> Option<Refusal> {
+    if boot {
+        Some(Refusal::BootMedium)
+    } else if bus == Bus::Usb && holds_something {
+        // a USB drive is a target only when it is completely empty, like menu 6 of the text installer
+        Some(Refusal::UsbNotEmpty)
+    } else {
+        None
+    }
+}
+
 /// Every drive, usable or not, each with the reason when it is not.
 pub fn list() -> Vec<Disk> {
     let boot = rd("/run/anathema/boot-disk");
@@ -458,11 +517,8 @@ pub fn list() -> Vec<Disk> {
         let sector = rd_u64(format!("{base}/queue/logical_block_size")) as u32;
         let (table, parts, boot_names) = partitions(&name, size);
         let systems = if boot_names.iter().any(|b| b == "ANATHEMA") && parts.len() == 1 && bus == Bus::Usb { vec!["Anathema installer".to_string()] } else { systems(&parts, &boot_names) };
-        let refusal = if name == boot {
-            Some(Refusal::BootMedium)
-        } else if bus == Bus::Usb && (!parts.is_empty() || !(table.is_empty() || table == "none") || !blank_everywhere(&name, size)) {
-            // a USB drive is a target only when it is completely empty, like menu 6 of the text installer
-            Some(Refusal::UsbNotEmpty)
+        let refusal = if let Some(r) = refusal_first(name == boot, bus, !parts.is_empty() || !(table.is_empty() || table == "none") || !blank_everywhere(&name, size)) {
+            Some(r)
         } else if bus != Bus::Usb && rd(format!("{base}/removable")) == "1" {
             Some(Refusal::External)
         } else if rd(format!("{base}/ro")) == "1" {
@@ -481,6 +537,7 @@ pub fn list() -> Vec<Disk> {
         let unrecognised = unrecognised(File::open(format!("/dev/{name}")), size, &table, &parts);
         out.push(Disk { id: name.clone(), model, serial, size, bus, rotational: rd(format!("{base}/queue/rotational")) == "1", table: if table == "none" { String::new() } else { table }, parts, systems, refusal, generation: rd(format!("{base}/diskseq")), loader: boot_names.iter().any(|b| b == "EFI/BOOT/BOOTX64.EFI"), unrecognised });
     }
+    refuse_same_serials(&mut out);
     // what can be used first, then the rest; biggest first within each
     out.sort_by(|a, b| (a.refusal.is_some(), std::cmp::Reverse(a.size)).cmp(&(b.refusal.is_some(), std::cmp::Reverse(b.size))));
     out
@@ -497,6 +554,90 @@ mod tests {
         let p = std::env::temp_dir().join(format!("anathema-probe-{}-{}", std::process::id(), b.iter().map(|&x| x as u64).sum::<u64>()));
         File::create(&p).unwrap().write_all(&b).unwrap();
         (File::open(&p).unwrap(), p)
+    }
+
+    /// A piece of sysfs: `devices` with their serial number (USB devices have an idVendor), `blocks` with their place.
+    fn sysfs(name: &str, devices: &[(&str, Option<&str>)], blocks: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("anathema-sysfs-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (path, serial) in devices {
+            let dir = root.join("devices").join(path);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("idVendor"), "0951\n").unwrap();
+            if let Some(s) = serial {
+                fs::write(dir.join("serial"), format!("{s}\n")).unwrap();
+            }
+        }
+        fs::create_dir_all(root.join("block")).unwrap();
+        for (block, path) in blocks {
+            let dir = root.join("devices").join(path).join("block").join(block);
+            fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(&dir, root.join("block").join(block)).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn a_usb_stick_has_the_number_of_its_own_usb_device() {
+        let root = sysfs("own", &[("usb2", Some("0000:00:14.0")), ("usb2/2-1", Some("HUB12345")), ("usb2/2-1/2-1.1", Some("0019E06B4A2C")), ("usb2/2-1/2-1.2", None)], &[("sda", "usb2/2-1/2-1.1/2-1.1:1.0/host6/target6:0:0/6:0:0:0"), ("sdb", "usb2/2-1/2-1.2/2-1.2:1.0/host7/target7:0:0/7:0:0:0")]);
+        let blocks = root.join("block");
+        assert!(on_usb(&blocks.join("sda")));
+        assert_eq!(usb_serial("", &blocks.join("sda"), &blocks), "0019E06B4A2C");
+        assert_eq!(usb_serial("", &blocks.join("sdb"), &blocks), "", "the hub's number is not the stick's");
+        assert_eq!(usb_serial("SCSI0001", &blocks.join("sda"), &blocks), "SCSI0001", "the drive's own page comes first");
+        assert_eq!(usb_serial("0000000000", &blocks.join("sda"), &blocks), "0019E06B4A2C");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_slots_of_a_card_reader_have_no_number_of_their_own() {
+        let slot = |n: u32| format!("usb1/1-3/1-3:1.0/host8/target8:0:0/8:0:0:{n}");
+        let root = sysfs("slots", &[("usb1/1-3", Some("058F63666485"))], &[("sdb", &slot(0)), ("sdc", &slot(1))]);
+        let blocks = root.join("block");
+        for b in ["sdb", "sdc"] {
+            assert_eq!(usb_serial("", &blocks.join(b), &blocks), "");
+        }
+        assert_eq!(usb_serial("CARD0001", &blocks.join("sdb"), &blocks), "CARD0001");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_number_that_tells_nothing_is_none() {
+        for s in ["", " ", "0", "0000000000000000", "00:00:00", "FFFFFFFF", "--------", "12\u{1}34", "12\u{fffd}34", "\u{4e2d}\u{6587}12"] {
+            assert!(!telling(s), "{s:?}");
+        }
+        for s in ["0019E06B4A2C", "00000000000001", "WD-WXK2A80P1T6R", "AA 01"] {
+            assert!(telling(s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn usb_drives_with_the_same_number_are_all_refused() {
+        let disk = |id: &str, bus: Bus, serial: &str, refusal: Option<Refusal>| Disk { id: id.into(), model: "T".into(), serial: serial.into(), size: 200 * GIB, bus, rotational: false, table: String::new(), parts: vec![], systems: vec![], refusal, generation: "1".into(), loader: false, unrecognised: false };
+        let mut d = vec![
+            disk("sda", Bus::Usb, "0123456789AB", None),
+            disk("sdb", Bus::Usb, "0123456789AB", None),
+            disk("sdc", Bus::Usb, "OTHER1", None),
+            disk("sdd", Bus::Usb, "STICK1", Some(Refusal::BootMedium)),
+            disk("sde", Bus::Usb, "STICK1", None), // the same model as the installer's stick
+            disk("nvme0n1", Bus::Nvme, "INTERNAL1", None),
+            disk("sdf", Bus::Usb, "INTERNAL1", None),
+        ];
+        refuse_same_serials(&mut d);
+        let got: Vec<_> = d.iter().map(|d| (d.id.as_str(), d.refusal.clone())).collect();
+        let same = Some(Refusal::SameSerial);
+        assert_eq!(got, [("sda", same.clone()), ("sdb", same.clone()), ("sdc", None), ("sdd", Some(Refusal::BootMedium)), ("sde", same.clone()), ("nvme0n1", None), ("sdf", same)]);
+    }
+
+    #[test]
+    fn the_installers_stick_is_kept_out_by_its_own_rule() {
+        // no serial number is asked for here: the stick stayed out before its number could be read and stays out now
+        for holds_something in [true, false] {
+            assert_eq!(refusal_first(true, Bus::Usb, holds_something), Some(Refusal::BootMedium));
+        }
+        assert_eq!(refusal_first(false, Bus::Usb, true), Some(Refusal::UsbNotEmpty), "not recognised, it still holds the installer");
+        assert_eq!(refusal_first(false, Bus::Usb, false), None);
+        assert_eq!(refusal_first(false, Bus::Sata, true), None);
     }
 
     #[test]

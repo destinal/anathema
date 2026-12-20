@@ -1246,6 +1246,13 @@ fn suggest_user(full: &str) -> String {
     u
 }
 
+/// The line that tells this drive from the others. As much of the serial number as the text installer and the loader
+/// show, so that people can compare them.
+pub fn which_drive(d: &Disk) -> String {
+    let serial: Vec<char> = d.serial.trim().chars().collect();
+    format!("{}  /  {}  /  serial ending {}", d.model, bus_name(d), serial[serial.len().saturating_sub(6)..].iter().collect::<String>())
+}
+
 pub fn bus_name(d: &Disk) -> &'static str {
     match (d.bus, d.rotational) {
         (Bus::Nvme, _) => "NVMe SSD",
@@ -1283,12 +1290,13 @@ fn refusal_text(r: &Refusal) -> String {
     match r {
         Refusal::BootMedium => "This is the installer’s own USB drive.".into(),
         Refusal::External => "This is a removable drive. macOS goes on an internal drive, or on an empty USB drive.".into(),
-        Refusal::UsbNotEmpty => "There are files on this USB drive. Only an empty USB drive can be used: macOS would erase them.".into(),
+        Refusal::UsbNotEmpty => "This USB drive isn’t empty. The easiest way is to use a new, empty one. To use this one, first save what you need from it, then overwrite the whole drive with zeros on another computer. Deleting the files or formatting it isn’t enough.".into(),
         Refusal::TooSmall { need } => format!("Use a drive of {} or larger.", human_size(*need)),
         Refusal::ReadOnly => "This drive can’t be written to right now. It may be read-only.".into(),
         Refusal::Sector(_) => "This drive uses a sector size the installer can’t write.".into(),
         Refusal::InUse => "This drive is in use.".into(),
         Refusal::NoSerial => "This drive can’t be identified reliably.".into(),
+        Refusal::SameSerial => "Another drive here has the same serial number. Unplug one of the two, then choose Look again.".into(),
     }
 }
 
@@ -1532,6 +1540,17 @@ pub fn stage_row(st: &Stage, phase: Phase) -> (Mark, String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text installer and the loader show six characters too: people compare them before they clear a drive.
+    #[test]
+    fn a_drive_is_named_with_the_last_six_characters_of_its_serial_number() {
+        let mut d = crate::platform::sim::demo_disks().remove(0);
+        assert_eq!(which_drive(&d), "Samsung SSD 970 EVO Plus 500GB  /  NVMe SSD  /  serial ending 512345");
+        for (serial, shown) in [(" WD-WXK2A80P1T6R ", "0P1T6R"), ("1234", "1234"), ("", "")] {
+            d.serial = serial.into();
+            assert!(which_drive(&d).ends_with(&format!("serial ending {shown}")), "{serial}");
+        }
+    }
 
     #[test]
     fn a_stopped_installation_shows_no_step_as_running_and_guesses_nothing() {
