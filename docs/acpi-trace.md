@@ -52,6 +52,11 @@ anacpi:   cpu0 config 00:14.0+0x4 written
 freeze is not in an ACPI method, nor in an access to configuration space. Accesses that a driver makes to its device's
 own registers do not pass this kext and are not shown.
 
+**Only trust the last line once `[ PCI configuration end` is on the screen.** macOS turns the screen off and on again
+while it sets up the PCI devices. In 3 of 5 test freezes around that moment, the screen lacked the last one or two
+lines, so the access that froze was not on it. In the test freezes after that line, the screen was complete. If it is
+missing from your photo, film the start, or read the trace from a COM1 port with `serial=3` if the PC has one.
+
 ## What it does not show
 
 - Strings and buffers that methods return: only their type, since serial numbers are in those. Register values are
