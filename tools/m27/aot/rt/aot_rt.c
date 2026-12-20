@@ -731,6 +731,27 @@ void aot_pthread_stack(cpu_t *c, u64 target, u32 how) {
     aot_call_generic(c, target);
 }
 
+/* An async function returns and the numbers contradict each other (aot_pop.h): say so and end the process. Always on the
+ * console too: launchd jobs have no stderr, and without this line the stop is a bare SIGABRT. The program's file name
+ * and numbers only, as in the crash summary. Once per process: a second thread that gets here leaves the first one time
+ * to write. */
+static __attribute__((noinline, cold, noreturn)) void aot_async_stop(const eframe *f) {
+    static int said;
+    if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) {
+        usleep(500000);
+        aot_die();
+    }
+    char line[320];
+    u64 slot = (u64)f->rsp;
+    int n = snprintf(line, sizeof line,
+                     "m27aot[%.100s]: async return to 0x%llx: cannot tell how many bytes to pop (frame %llu, at least %llu)\n",
+                     aot_name, (unsigned long long)f->rsp[0], (unsigned long long)(M64(slot - 8) - slot - 8),
+                     (unsigned long long)(f->entry >> 40 & 0xff) * 8);
+    aot_err("%s", line);
+    if (getpid() != 1 && !aot_cons_is(2)) aot_cons_write(line, n); /* pid 1: aot_err did */
+    aot_die();
+}
+
 /* x86 -> arm, with the caller's registers in f. */
 static void enter_arm(cpu_t *c, eframe *f) {
     u64 save[12];
@@ -810,12 +831,7 @@ done:
     if (!(f->entry >> 32 & 1) && M32(f->rsp[0]) == 0x08ec8348) {
         u64 slot = (u64)f->rsp;
         f->pop = aot_async_pop(aot_sites, f->rsp[0], M64(slot - 8), slot, (f->entry >> 40 & 0xff) * 8);
-        if (__builtin_expect(!f->pop, 0)) {
-            aot_err("m27aot[%s]: async return to 0x%llx: cannot tell how many bytes to pop (frame %llu, at least %llu)\n",
-                    aot_name, (unsigned long long)f->rsp[0], (unsigned long long)(M64(slot - 8) - slot - 8),
-                    (unsigned long long)(f->entry >> 40 & 0xff) * 8);
-            aot_die();
-        }
+        if (__builtin_expect(!f->pop, 0)) aot_async_stop(f);
     }
 }
 
