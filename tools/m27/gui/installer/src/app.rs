@@ -189,9 +189,11 @@ pub struct App {
     /// the warning on "Check this PC" was read and the person chose "Try anyway"
     pub tried_anyway: bool,
     // drive
-    pub(crate) disk_choice: Option<String>,
+    pub disk_choice: Option<String>,
     /// which stretch of free space of the chosen drive to install into; None is the whole drive
-    pub(crate) beside: Option<usize>,
+    pub beside: Option<usize>,
+    /// the place `beside` stands for, kept as it was when chosen: a list that changed under the choice is noticed by it
+    pub beside_region: Option<Region>,
     /// "Start over" was confirmed from this screen (so the dialog shows its progress, not the question)
     pub(crate) start_over_asked: bool,
     /// what macOS gets: None is the recommended size, Some(u64::MAX) as much as fits, otherwise bytes
@@ -250,6 +252,7 @@ impl App {
             tried_anyway: false,
             disk_choice: None,
             beside: None,
+            beside_region: None,
             start_over_asked: false,
             macos_size: None,
             size_text: String::new(),
@@ -335,6 +338,7 @@ impl App {
             }
             Act::Disagree => self.open(Dialog::Disagree, now),
             Act::AskErase => {
+                self.sync_place();
                 if let Some(d) = self.chosen_disk() {
                     match self.chosen_place() {
                         Place::Beside(r) => self.open(Dialog::Beside(Box::new(d), r), now),
@@ -385,11 +389,39 @@ impl App {
         }
     }
 
+    /// Keeps the choice of a place honest when the list of places changed under it (Look again, a drive that went):
+    /// the same place is found again wherever it moved to, and when it is gone the drive is no longer chosen. The
+    /// choice never turns into another place and never into erasing the whole drive.
+    pub(crate) fn sync_place(&mut self) {
+        let regions = self.chosen_disk().map(|d| d.regions()).unwrap_or_default();
+        let drop_choice = |s: &mut Self| {
+            s.beside = None;
+            s.beside_region = None;
+            s.disk_choice = None;
+        };
+        match (self.beside, self.beside_region.clone()) {
+            (Some(i), Some(r)) => {
+                if regions.get(i) != Some(&r) {
+                    match regions.iter().position(|x| *x == r) {
+                        Some(j) => self.beside = Some(j),
+                        None => drop_choice(self),
+                    }
+                }
+            }
+            (Some(i), None) => match regions.get(i) {
+                Some(r) => self.beside_region = Some(r.clone()),
+                None => drop_choice(self),
+            },
+            (None, _) => self.beside_region = None,
+        }
+    }
+
     /// The default for a drive that has just been chosen: beside what is there whenever that is possible, because
     /// that keeps everything; erasing the whole drive is a deliberate second choice.
     pub(crate) fn choose_disk(&mut self, d: &Disk) {
         self.disk_choice = Some(d.id.clone());
         self.beside = (!d.regions().is_empty()).then_some(0);
+        self.beside_region = d.regions().first().cloned();
     }
 
     /// The most macOS can get in the chosen place, and what it gets when the person does not say.

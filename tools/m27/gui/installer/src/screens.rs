@@ -719,23 +719,11 @@ impl App {
                 self.choose_disk(d);
             }
         }
+        // after "Look again" the places can be different: a choice whose place is gone is dropped, never turned into
+        // another place or into erasing the whole drive
+        self.sync_place();
         let layout_now = self.chosen_layout();
         let place_now = self.chosen_place();
-        // after "Look again" the list of places can be shorter: the choice then moves to the first place that keeps
-        // everything, shown ticked, and never silently to erasing the whole drive
-        if let (Some(i), Some(d)) = (self.beside, self.chosen_disk()) {
-            let n = d.regions().len();
-            if i >= n {
-                if n > 0 {
-                    self.beside = Some(0);
-                } else {
-                    // no place that keeps anything is left: no drive is chosen, so erasing is never what a changed
-                    // list quietly turns the choice into
-                    self.beside = None;
-                    self.disk_choice = None;
-                }
-            }
-        }
         let mut new_beside = self.beside;
         let mut picked: Option<Disk> = None;
         let mut start_over: Option<Disk> = None;
@@ -809,7 +797,10 @@ impl App {
                 }
             }
         });
-        self.beside = new_beside;
+        if new_beside != self.beside {
+            self.beside = new_beside;
+            self.beside_region = None;
+        }
         if let Some(d) = picked {
             self.choose_disk(&d);
         }

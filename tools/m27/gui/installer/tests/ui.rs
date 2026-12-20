@@ -600,6 +600,27 @@ fn free_space_next_to_windows_is_offered_and_installing_there_erases_nothing() {
 }
 
 #[test]
+fn a_place_that_is_gone_after_looking_again_is_never_turned_into_erasing_the_drive() {
+    let mut st = stage("speed=900,room");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    let Place::Beside(region) = st.app.chosen_place() else { panic!("expected beside") };
+    assert_eq!(st.app.beside_region.as_ref(), Some(&region));
+    // the free space that was chosen is not where it was any more (somebody used it, or the drive changed)
+    st.app.beside_region = Some(moved(&region));
+    st.step_dt(vec![], 0.1);
+    assert!(st.app.disk_choice.is_none(), "the drive is no longer chosen");
+    assert!(st.app.beside.is_none() && st.app.beside_region.is_none());
+    // and "Install…" opens no question at all, least of all the one that erases the whole drive
+    st.click("Install…");
+    assert!(matches!(st.app.dialog, Dialog::None), "{:?}", st.app.dialog);
+}
+
+fn moved(r: &anathema_installer::model::Region) -> anathema_installer::model::Region {
+    anathema_installer::model::Region { start: r.start + (1 << 30), size: r.size, partition: r.partition }
+}
+
+#[test]
 fn the_whole_drive_is_still_a_choice_and_asks_its_own_question() {
     let mut st = stage("speed=900,room");
     to_disk_screen(&mut st);
