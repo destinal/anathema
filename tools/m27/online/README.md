@@ -167,4 +167,6 @@ your choice go into the install log, so reports tell us which processors were tr
 The boot loader goes onto the drive as `EFI/BOOT/BOOTX64.LDR`, a name no firmware starts. The partition table is made final and
 synced, and only then is the loader renamed to `BOOTX64.EFI`, as the very last step, and read back. So a drive that lost power
 at any earlier moment is never bootable, and menu 9 recognises it (three of our partitions with the build one still there, or
-our two final partitions without the loader) and erases it.
+our two final partitions with the loader seen waiting under that other name) and erases it. If the boot partition is damaged,
+cannot be read or was changed, that proves nothing: the drive may be a finished install with your files on it, so menu 9 says
+so, does not offer it and changes nothing.
