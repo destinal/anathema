@@ -467,6 +467,12 @@ fn wifi_prepare(sh: &Arc<Shared>) {
     if pack == WifiPack::Missing {
         sh.log("warn", "wifi: the firmware pack was not found on the installer's USB drive; most Wi-Fi adapters cannot start without it");
     }
+    // each change in what stands in the way of Wi-Fi goes into the log once (and so onto the stick)
+    if sh.state.lock().unwrap().net.wifi.gaps != gaps {
+        for line in gaps.iter().flat_map(|g| g.log_lines()) {
+            sh.log("warn", line);
+        }
+    }
     sh.set(|s| {
         s.net.wifi.gaps = gaps;
         s.net.wifi.iface = iface;

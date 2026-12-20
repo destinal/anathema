@@ -905,3 +905,35 @@ fn a_pc_without_a_stick_finishes_all_the_same() {
     assert!(matches!(i.log_copy, Some(Err(_))));
     assert!(log_text(&st).contains("the log could not be copied to the installer's USB drive"));
 }
+
+// QEMU has no Wi-Fi card whose driver fails, so the PC here is the simulated one with made-up data (`net=deadwifi`:
+// an Intel 3168 whose driver found no firmware and let go of it).
+#[test]
+fn an_adapter_that_did_not_start_gets_its_own_sentence_and_its_lines_in_the_log() {
+    let mut st = stage("net=deadwifi,speed=900");
+    st.wait("the look for Wi-Fi", |s| s.net.phase == NetPhase::Offline && !s.net.wifi.gaps.is_empty()).unwrap();
+    assert!(st.click("Begin"));
+    assert_eq!(st.app.screen, Screen::Network);
+    let gap = st.app.snap.net.wifi.gaps[0].clone();
+    let (head, body) = gap.did_not_start_text().expect("the adapter did not start");
+    assert_eq!(head, "The Wi-Fi adapter didn’t start.");
+    assert!(body.contains("Intel 8086:24fb") && body.ends_with(anathema_installer::model::WITHOUT_WIFI), "{body}");
+    let log = log_text(&st);
+    assert!(log.contains("wifi: adapter Intel 8086:24fb was found but did not start (driver: iwlwifi)"), "{log}");
+    assert!(log.contains("wifi: kernel: [    4.120000] iwlwifi 0000:02:00.0: no suitable firmware found!"), "{log}");
+    // told once, not at every look
+    assert_eq!(log.matches("was found but did not start").count(), 1);
+}
+
+#[test]
+fn no_adapter_at_all_says_what_to_do_in_the_same_sentence() {
+    let text = anathema_installer::model::no_wifi_adapter_text();
+    assert_eq!(text, "No Wi-Fi adapter was found in this PC. Use an Ethernet cable, or plug in a phone with USB tethering switched on.");
+    // and the PC without any adapter shows no other reason beside it
+    let mut st = stage("net=none,speed=900");
+    st.wait("the look for a network", |s| s.net.phase == NetPhase::Offline).unwrap();
+    assert!(st.click("Begin"));
+    assert_eq!(st.app.screen, Screen::Network);
+    assert!(st.app.snap.net.wifi.gaps.is_empty() && st.app.snap.net.wifi.iface.is_none());
+    assert_eq!(st.app.snap.net.wifi.pack, WifiPack::Present);
+}

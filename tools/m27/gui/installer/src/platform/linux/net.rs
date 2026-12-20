@@ -462,23 +462,41 @@ pub fn sync_clock() -> bool {
     moved > 60 + t.elapsed().as_secs()
 }
 
-/// Broadcom Wi-Fi chips that are there but cannot work as shipped, and why.
-pub fn wifi_gaps(fake: &[(u16, u16)]) -> Vec<WifiGap> {
-    let mut found: Vec<(u16, u16, String, bool)> = fake.iter().map(|&(v, d)| (v, d, String::new(), false)).collect();
-    for e in fs::read_dir("/sys/bus/pci/devices").into_iter().flatten().flatten() {
+/// Wi-Fi adapters that are there but cannot work as shipped, and why. `kernel` is the kernel's log so far.
+pub fn wifi_gaps(fake: &[(u16, u16)], kernel: &[String]) -> Vec<WifiGap> {
+    wifi_gaps_in(Path::new("/sys/bus/pci/devices"), Path::new("/lib/firmware"), fake, kernel)
+}
+
+/// The same, reading the PCI devices and the firmware from the given folders (tests give made-up ones).
+pub fn wifi_gaps_in(devices: &Path, firmware: &Path, fake: &[(u16, u16)], kernel: &[String]) -> Vec<WifiGap> {
+    let mut found: Vec<(u16, u16, String, bool, String)> = fake.iter().map(|&(v, d)| (v, d, String::new(), false, String::new())).collect();
+    for e in fs::read_dir(devices).into_iter().flatten().flatten() {
         let hex = |f: &str| u32::from_str_radix(rd(e.path().join(f)).trim_start_matches("0x"), 16).unwrap_or(0);
         if hex("class") >> 8 != 0x0280 {
             continue;
         }
         let driver = fs::read_link(e.path().join("driver")).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
         let has_iface = e.path().join("net").exists() || fs::read_dir(e.path()).into_iter().flatten().flatten().any(|s| s.path().join("net").exists());
-        found.push((hex("vendor") as u16, hex("device") as u16, driver, has_iface));
+        found.push((hex("vendor") as u16, hex("device") as u16, driver, has_iface, e.file_name().to_string_lossy().into_owned()));
     }
-    let b43_fw = Path::new("/lib/firmware/b43").exists() || Path::new("/lib/firmware/b43legacy").exists();
-    found.into_iter().filter(|(_, _, _, has_iface)| !has_iface).filter_map(|(v, d, driver, _)| {
+    let b43_fw = firmware.join("b43").exists() || firmware.join("b43legacy").exists();
+    found.into_iter().filter(|(_, _, _, has_iface, _)| !has_iface).filter_map(|(v, d, driver, _, slot)| {
         if v != 0x14e4 {
-            // any other adapter with a driver but no interface: its firmware did not load
-            return (!driver.is_empty()).then(|| WifiGap::MissingFirmware { chip: format!("{v:04x}:{d:04x}") });
+            let chip = match vendor_name(v) {
+                Some(n) => format!("{n} {v:04x}:{d:04x}"),
+                None => format!("{v:04x}:{d:04x}"),
+            };
+            // a driver holds it but there is no interface: its firmware did not load
+            if !driver.is_empty() {
+                return Some(WifiGap::MissingFirmware { chip });
+            }
+            // nobody holds it: no driver took it, or the one that did gave it up while starting. A pretended chip
+            // (no slot) is not a real adapter and says nothing.
+            if slot.is_empty() {
+                return None;
+            }
+            let (driver, kernel) = kernel_about(kernel, &slot);
+            return Some(WifiGap::DidNotStart { chip, driver, kernel });
         }
         let (name, class) = broadcom(d);
         let chip = format!("Broadcom {name}");
@@ -489,6 +507,33 @@ pub fn wifi_gaps(fake: &[(u16, u16)]) -> Vec<WifiGap> {
             _ => None,
         }
     }).collect()
+}
+
+/// The makers of most Wi-Fi adapters, so the message can say more than two numbers.
+pub fn vendor_name(vendor: u16) -> Option<&'static str> {
+    Some(match vendor {
+        0x8086 => "Intel",
+        0x10ec => "Realtek",
+        0x168c | 0x17cb => "Qualcomm",
+        0x14c3 => "MediaTek",
+        0x1814 => "Ralink",
+        0x11ab | 0x1b4b => "Marvell",
+        _ => return None,
+    })
+}
+
+/// What the kernel said about the device in a PCI slot: the driver that spoke for it last, and its last lines.
+/// Lines look like "[    4.120000] iwlwifi 0000:02:00.0: no suitable firmware found!". A line that names a network
+/// is left out, though a driver that never started has not seen one.
+pub fn kernel_about(lines: &[String], slot: &str) -> (Option<String>, Vec<String>) {
+    let about: Vec<&String> = lines.iter().filter(|l| l.contains(slot) && !l.to_lowercase().contains("ssid")).collect();
+    let driver = about.iter().rev().find_map(|l| {
+        let before = l.split(slot).next()?.trim_end();
+        let word = before.rsplit(|c: char| c.is_whitespace() || c == ']').next()?;
+        (!word.is_empty() && word != "pci" && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')).then(|| word.to_string())
+    });
+    let last = about.iter().rev().take(8).rev().map(|l| l.to_string()).collect();
+    (driver, last)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -570,10 +615,70 @@ mod tests {
         assert_eq!(broadcom(0x43b1), ("BCM4352", Bcm::WlOnly));
         assert_eq!(broadcom(0x4727).1, Bcm::Softmac);
         // a simulated chip with no driver and no firmware: the two messages the wizard has
-        let gaps = wifi_gaps(&[(0x14e4, 0x4315), (0x14e4, 0x43a0)]);
+        let gaps = wifi_gaps(&[(0x14e4, 0x4315), (0x14e4, 0x43a0)], &[]);
         if !Path::new("/lib/firmware/b43").exists() {
             assert!(gaps.contains(&WifiGap::NeedsB43Firmware { chip: "Broadcom BCM4312".into(), legacy: false }));
         }
         assert!(gaps.contains(&WifiGap::NoDriver { chip: "Broadcom BCM4360".into() }));
+    }
+
+    /// A made-up PCI device folder, as sysfs shows one: class, vendor, device, and a driver link when one holds it.
+    fn pretend_device(root: &Path, slot: &str, class: &str, vendor: &str, device: &str, driver: Option<&str>, iface: bool) {
+        let d = root.join(slot);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("class"), class).unwrap();
+        fs::write(d.join("vendor"), vendor).unwrap();
+        fs::write(d.join("device"), device).unwrap();
+        if let Some(name) = driver {
+            std::os::unix::fs::symlink(format!("../../../bus/pci/drivers/{name}"), d.join("driver")).unwrap();
+        }
+        if iface {
+            fs::create_dir_all(d.join("net/wlan0")).unwrap();
+        }
+    }
+
+    // No such card in QEMU: the system data here is made up (an Intel 3168, 8086:24fb, whose driver found no
+    // firmware and let go of it), in the form sysfs and the kernel log have.
+    #[test]
+    fn an_adapter_whose_driver_gave_it_up_is_named_with_its_driver_and_the_kernels_words() {
+        let tmp = std::env::temp_dir().join(format!("anathema-wifi-gaps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let (devices, firmware) = (tmp.join("devices"), tmp.join("firmware"));
+        fs::create_dir_all(&firmware).unwrap();
+        pretend_device(&devices, "0000:02:00.0", "0x028000\n", "0x8086\n", "0x24fb\n", None, false);
+        // a working adapter and a graphics card beside it say nothing
+        pretend_device(&devices, "0000:03:00.0", "0x028000\n", "0x10ec\n", "0xc821\n", Some("rtw88_8821ce"), true);
+        pretend_device(&devices, "0000:00:02.0", "0x030000\n", "0x8086\n", "0x5916\n", Some("i915"), false);
+        let kernel: Vec<String> = [
+            "[    0.300000] pci 0000:02:00.0: [8086:24fb] type 00 class 0x028000 PCIe Endpoint",
+            "[    4.100000] iwlwifi 0000:02:00.0: Direct firmware load for iwlwifi-3168-29.ucode failed with error -2",
+            "[    4.120000] iwlwifi 0000:02:00.0: no suitable firmware found!",
+            "[    4.130000] r8169 0000:01:00.0 enp1s0: Link is Down",
+            "[    9.000000] wlan0: authenticate with aa:bb (SSID=HomeNet) 0000:02:00.0",
+        ].iter().map(|s| s.to_string()).collect();
+        let gaps = wifi_gaps_in(&devices, &firmware, &[], &kernel);
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        let WifiGap::DidNotStart { chip, driver, kernel } = &gaps[0] else { panic!("{gaps:?}") };
+        assert_eq!(chip, "Intel 8086:24fb");
+        assert_eq!(driver.as_deref(), Some("iwlwifi"));
+        assert_eq!(kernel.len(), 3, "{kernel:?}");
+        assert!(kernel[2].ends_with("no suitable firmware found!"));
+        assert!(!kernel.iter().any(|l| l.contains("HomeNet") || l.contains("r8169")));
+        let log = gaps[0].log_lines();
+        assert_eq!(log[0], "wifi: adapter Intel 8086:24fb was found but did not start (driver: iwlwifi)");
+        assert_eq!(log.len(), 4);
+    }
+
+    #[test]
+    fn an_adapter_no_driver_took_says_so() {
+        let tmp = std::env::temp_dir().join(format!("anathema-wifi-nodriver-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        pretend_device(&tmp.join("devices"), "0000:02:00.0", "0x028000\n", "0x1234\n", "0x5678\n", None, false);
+        let gaps = wifi_gaps_in(&tmp.join("devices"), &tmp.join("firmware"), &[], &["[    0.300000] pci 0000:02:00.0: [1234:5678] type 00 class 0x028000".to_string()]);
+        let _ = fs::remove_dir_all(&tmp);
+        let WifiGap::DidNotStart { chip, driver, .. } = &gaps[0] else { panic!("{gaps:?}") };
+        assert_eq!((chip.as_str(), driver), ("1234:5678", &None));
+        assert_eq!(gaps[0].log_lines()[0], "wifi: adapter 1234:5678 was found but did not start (driver: none took it)");
     }
 }
