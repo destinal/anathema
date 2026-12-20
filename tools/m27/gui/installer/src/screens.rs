@@ -1104,7 +1104,7 @@ impl App {
             w::numbered(ui, 3, &format!("Log in as {user}."), if us { "Use the password you chose here." } else { "Use the password you chose here. macOS starts with the US keyboard layout until you change it in System Settings, so some keys may type other characters than they did here." });
         });
         if matches!(i.place, Place::Beside(_)) {
-            w::para(ui, Type::Small, INK2, "Everything else on the drive was left as it was. macOS starts now. Later, pick it in your PC’s boot menu. The PC keeps starting what it always did.");
+            w::para(ui, Type::Small, INK2, &after_beside_text(i.boot_entry.as_ref()));
         }
         if let Some(Ok(_)) = &i.log_copy {
             w::para(ui, Type::Small, MUTED, "A copy of the log is on the installer’s USB drive, in the folder called logs. It has no passwords in it.");

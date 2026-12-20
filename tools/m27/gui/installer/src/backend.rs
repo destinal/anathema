@@ -1094,6 +1094,8 @@ fn erase_unfinished(sh: &Arc<Shared>, disk: Disk) {
 fn teardown_ok(sh: &Arc<Shared>, target: &Target) -> Result<(), String> {
     let note = |t: &str| sh.log("info", t.to_string());
     let r = sh.platform.finish_target(target, true, &note);
+    let entry = sh.platform.boot_entry();
+    sh.set(|s| s.install.boot_entry = entry);
     *sh.target.lock().unwrap() = None;
     r
 }

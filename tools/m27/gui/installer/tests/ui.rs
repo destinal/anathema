@@ -597,6 +597,31 @@ fn free_space_next_to_windows_is_offered_and_installing_there_erases_nothing() {
     assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0, "nothing was erased");
     assert_eq!(st.sim.beside.load(Ordering::SeqCst), 1);
     assert!(log_text(&st).contains("installing beside what is on"));
+    // the firmware took our entry at the end of its boot order: the Done screen names it in the boot menu
+    assert_eq!(i.boot_entry, Some(BootEntry::Listed { number: 4 }));
+    assert_eq!(after_beside_text(i.boot_entry.as_ref()), "Everything else on the drive was left as it was. macOS starts now. Later, pick it in your PC’s boot menu. The PC keeps starting what it always did.");
+}
+
+#[test]
+fn the_done_screen_says_what_the_firmware_really_took() {
+    for (scenario, expect, never) in [
+        ("speed=900,room,bootentry=once", "may be missing there", "Later, pick it in your PC’s boot menu."),
+        ("speed=900,room,bootentry=none", "couldn’t tell this PC to open macOS", "macOS starts now"),
+    ] {
+        let mut st = stage(scenario);
+        to_disk_screen(&mut st);
+        assert!(st.click("500 GB Samsung drive"));
+        assert!(st.click("Install…"));
+        st.step_dt(vec![], 2.5);
+        assert!(st.click("Install next to it"));
+        fill_account(&mut st);
+        st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+        let i = st.app.backend.state(|s| s.install.clone());
+        // a firmware that refuses our entry does not fail the installation
+        assert_eq!(i.phase, Phase::Done, "{scenario}: {:?}", i.failure);
+        let text = after_beside_text(i.boot_entry.as_ref());
+        assert!(text.starts_with("Everything else on the drive was left as it was.") && text.contains(expect) && !text.contains(never), "{scenario}: {text}");
+    }
 }
 
 #[test]
