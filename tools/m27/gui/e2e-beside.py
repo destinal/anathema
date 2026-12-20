@@ -4,6 +4,7 @@
     e2e-beside.py STICK.img --out DIR beside      [--license-sha256 HEX] [--size-gib 150]
     e2e-beside.py STICK.img --out DIR stop-beside [--license-sha256 HEX]    (stop during the download, then start over)
     e2e-beside.py STICK.img --out DIR stop-whole  [--license-sha256 HEX]    (the same on a blank drive)
+    e2e-beside.py STICK.img --out DIR swap-erase  [--license-sha256 HEX]    (another drive, same serial and size, plugged in after the erase question)
     e2e-beside.py STICK.img --out DIR look DISK.raw                         (open the installer, list what it offers for DISK)
 
 It reuses the helpers of e2e.py (the debug port, the keyboard, the screenshots, the OVMF files). Never run against
@@ -203,7 +204,7 @@ def digest_whole(path):
 class Run:
     """One QEMU run of the installer stick with the given drives, and a debug connection to it."""
 
-    def __init__(self, a, name, drives, stick_writable=True):
+    def __init__(self, a, name, drives, stick_writable=True, spare=()):
         self.a, self.name = a, name
         self.out = a.out
         self.dbg = e2e.client()
@@ -215,8 +216,15 @@ class Run:
         subprocess.run(["mcopy", "-o", "-i", f"{self.stick}@@1048576", str(line), "::anathema/cmdline.txt"], check=True, env=ENV)
         line.unlink()
         disks = ["-drive", f"if=none,id=stick,format=raw,file={self.stick}", "-device", "usb-storage,bus=xhci.0,drive=stick,bootindex=0"]
-        for i, (file, serial) in enumerate(drives):
-            disks += ["-drive", f"if=none,id=d{i},format=raw,file={file},discard=unmap,detect-zeroes=unmap,cache=none,aio=native", "-device", f"nvme,serial={serial},drive=d{i}"]
+        for i, (file, serial, *hot) in enumerate(drives):
+            disks += ["-drive", f"if=none,id=d{i},format=raw,file={file},discard=unmap,detect-zeroes=unmap,cache=none,aio=native"]
+            if hot:
+                # on a SCSI controller, so that QMP can unplug it and plug another drive in its place
+                disks += ["-device", "virtio-scsi-pci,id=scsi0", "-device", f"scsi-hd,id=nv{i},bus=scsi0.0,serial={serial},drive=d{i}"]
+            else:
+                disks += ["-device", f"nvme,serial={serial},drive=d{i}"]
+        for file, ident in spare:
+            disks += ["-drive", f"if=none,id={ident},format=raw,file={file},discard=unmap,detect-zeroes=unmap,cache=none,aio=native"]
         disks += ["-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{a.port}-:7000", "-device", "e1000e,netdev=n0", "-device", "virtio-rng-pci"]
         (self.out / name).mkdir(parents=True, exist_ok=True)
         self.proc = e2e.qemu(argparse.Namespace(ovmf_code=a.ovmf_code, ovmf_vars=a.ovmf_vars), name, self.out, disks, False, a.mem, a.smp, "host")
@@ -259,6 +267,8 @@ class Run:
         cards = [w for w in d.widgets() if w["kind"] == "choice"]
         if len(cards) != len(order):
             raise SystemExit(f"{len(cards)} drive cards for {len(order)} drives")
+        if serial not in order:
+            raise SystemExit(f"no drive with serial {serial}; the installer lists {[(x['id'], x['serial'], x['bus'] if 'bus' in x else None, x['refusal']) for x in st['disks']]}")
         card = cards[order.index(serial)]
         d.click(x=card["x"] + card["w"] / 2, y=card["y"] + 20)
         time.sleep(1)
@@ -533,6 +543,67 @@ def stop_then_start_over(a, whole, cut=None):
         raise SystemExit("START OVER RUN FAILED: " + json.dumps({k: v for k, v in checks.items() if not v}))
 
 
+def swapped(a, whole):
+    """Another drive in the place of the chosen one, after the question about it was shown: nothing may be written to it.
+    The drive that comes in has the same serial number and size, so only the kernel's number for the drive tells them apart.
+    Both are made like a drive somebody uses; whole=True chooses the erase question, else the install beside another system."""
+    out = a.out
+    target, swapin, bystander = out / "target.raw", out / "swapin.raw", out / "bystander.raw"
+    if whole:
+        e2e.make_bystander(target, a.size_gib)
+    else:
+        make_other_system(target, a.size_gib)
+    e2e.make_bystander(swapin, a.size_gib)
+    e2e.make_bystander(bystander, a.size_gib)
+    before = {"target": digest_whole(target), "swapin": digest_whole(swapin), "bystander": digest_whole(bystander)}
+    run = Run(a, "install", [(target, "OTHEROS000001", True), (bystander, "BYSTANDER0001")], spare=[(swapin, "swp")])
+    d = run.d
+    result = {"ok": False, "case": "erase" if whole else "beside"}
+    qmp = e2e.Qmp(out / "install-qmp.sock")
+    try:
+        run.to_disk_screen()
+        run.pick_drive("OTHEROS000001")
+        if not whole:
+            tick = next((w for w in d.widgets() if "free space" in w["label"]), None)
+            if tick is not None:  # with one piece of free space the installer has chosen it already
+                d.click(x=tick["x"] + 12, y=tick["y"] + tick["h"] / 2)
+                time.sleep(1)
+        d.click("Install…")
+        time.sleep(2.8)
+        run.shot("question")
+        r1 = qmp.cmd("device_del", id="nv0")
+        time.sleep(6)
+        r2 = qmp.cmd("device_add", driver="scsi-hd", id="nv0b", bus="scsi0.0", serial="OTHEROS000001", drive="swp")
+        result["qmp"] = [r1, r2]
+        time.sleep(6)
+        run.shot("after-swap")
+        st = d.state()
+        result["after_swap_disks"] = [(x["id"], x["serial"], x["size"]) for x in st["disks"]]
+        result["after_swap_dialog"] = st["ui"]["dialog"]
+        try:
+            d.click("Erase and install" if whole else "Install next to it")
+            run.account("e2e-" + secrets.token_hex(5))
+            st = d.wait(test=lambda s: s["install"]["failure"] or s["install"]["phase"] in ("Failed", "Stopped", "Done"), timeout=240)
+            result["install_phase"], result["install_failure"] = st["install"]["phase"], st["install"]["failure"]
+            run.shot("refused")
+        except (run.dbg.DebugError, SystemExit, OSError, StopIteration) as e:
+            result["ended_with"] = repr(e)
+            run.shot("ended")
+        lines = d.call("logs", since=0)["lines"]
+        result["log_tail"] = [l["text"] for l in lines][-12:]
+    finally:
+        run.finish()
+    after = {"target": digest_whole(target), "swapin": digest_whole(swapin), "bystander": digest_whole(bystander)}
+    checks = {"the drive that came in is byte identical": after["swapin"] == before["swapin"], "the bystander is byte identical": after["bystander"] == before["bystander"],
+              "the drive that left is byte identical": after["target"] == before["target"]}
+    result["checks"] = checks
+    result["ok"] = all(checks.values())
+    print(json.dumps(result, indent=1), flush=True)
+    (out / f"swapped-{'erase' if whole else 'beside'}.json").write_text(json.dumps(result, indent=1) + "\n")
+    if not result["ok"]:
+        raise SystemExit("SWAPPED DRIVE RUN FAILED: " + json.dumps({k: v for k, v in checks.items() if not v}))
+
+
 def look(a, disk):
     run = Run(a, "look", [(disk, "OTHEROS000001")])
     try:
@@ -549,7 +620,7 @@ def look(a, disk):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("image", type=Path)
-    ap.add_argument("scenario", choices=["beside", "stop-beside", "stop-whole", "cut-between", "cut-final", "look"])
+    ap.add_argument("scenario", choices=["beside", "stop-beside", "stop-whole", "cut-between", "cut-final", "look", "swap-beside", "swap-erase"])
     ap.add_argument("disk", nargs="?", type=Path)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--license-sha256", required=True)
@@ -570,7 +641,7 @@ def main():
             raise SystemExit("OVMF not found")
         a.ovmf_code, a.ovmf_vars = found
     a.out.mkdir(parents=True, exist_ok=True)
-    {"beside": lambda: beside(a), "stop-beside": lambda: stop_then_start_over(a, False), "stop-whole": lambda: stop_then_start_over(a, True), "cut-between": lambda: stop_then_start_over(a, False, "between"), "cut-final": lambda: stop_then_start_over(a, False, "final"), "look": lambda: look(a, a.disk)}[a.scenario]()
+    {"beside": lambda: beside(a), "stop-beside": lambda: stop_then_start_over(a, False), "stop-whole": lambda: stop_then_start_over(a, True), "cut-between": lambda: stop_then_start_over(a, False, "between"), "cut-final": lambda: stop_then_start_over(a, False, "final"), "look": lambda: look(a, a.disk), "swap-beside": lambda: swapped(a, False), "swap-erase": lambda: swapped(a, True)}[a.scenario]()
 
 
 if __name__ == "__main__":
