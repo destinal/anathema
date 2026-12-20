@@ -537,7 +537,7 @@ class BesideTests(unittest.TestCase):
              patch.object(i.os, "fsync"), patch.object(i, "note"), \
              patch.object(i, "run", side_effect=lambda *a, **k: calls.append(a)), patch.object(i.sp, "run"), \
              patch.object(i, "output", side_effect=lambda *a: str(next(lengths))):
-            result = i.prepare_beside(disk, "13", region, root)
+            result = i.prepare_beside(disk, "13", region, root)[:2]
         self.writes = writes
         return result, calls, root
 
@@ -676,7 +676,81 @@ class BesideOnAnImageTests(unittest.TestCase):
         with patch.object(i, "confirm_drive"), patch.object(i, "confirm_open"), patch.object(i, "note"), \
              patch.object(i, "run", lambda *a, **k: None if a[0] == "udevadm" else run(*a, **quiet, **k)), \
              patch.object(i, "output", lambda *a: str(next(lengths)) if a[0] == "blockdev" else output(*a)):
-            return i.prepare_beside(self.disk, "13", region, i.ROOT_MIN)
+            return i.prepare_beside(self.disk, "13", region, i.ROOT_MIN)[:2]
+
+    def install(self, meanwhile=lambda: None):
+        """Menu 8 from the choice to the end. Only the partition tool really runs; `meanwhile` happens during the build."""
+        region = i.free_regions(i.gpt(self.img))[0]
+        lengths = iter([i.ESP, i.ROOT_MIN, 10 ** 15])
+        run, output = i.run, i.output
+        quiet = {"stdout": i.sp.DEVNULL, "stderr": i.sp.DEVNULL}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(i.os.environ), patch.object(i.Path, "is_file", return_value=True), \
+             patch.object(i.tempfile, "TemporaryDirectory", lambda dir: contextlib.nullcontext(tmp)), \
+             patch.object(i.getpass, "getpass", return_value="password"), contextlib.redirect_stdout(io.StringIO()), \
+             patch("builtins.input", side_effect=["AGREE", f"INSTALL BESIDE {self.disk['name']} 123456"]), \
+             patch.multiple(i, WORK=Path(tmp) / "work", MAPPER=tmp + "/ana-build", select_beside=lambda: (self.disk, "13", region),
+                            choose_root=lambda d: i.ROOT_MIN, engine=lambda what, *a, **k: (meanwhile() if what == "build" else None, "terms")[1],
+                            run=lambda *a, **k: run(*a, **quiet, **k) if a[0] == "sgdisk" else None,
+                            output=lambda *a: str(next(lengths)) if a[0] == "blockdev" else output(*a),
+                            **{name: (lambda *a: None) for name in ("check_assets", "processor_gate", "watch_scratch", "wait_online", "boot_entry",
+                                                                    "save_log", "note", "confirm_drive", "confirm_open", "populate", "install_loader")}):
+            i.install(beside=True)
+
+    def old_entries(self):
+        """The two partitions from before, as they stand in the table and in its copy at the end of the drive."""
+        with open(self.img, "rb") as f:
+            f.seek(2 * i.SECTOR)
+            first = f.read(256)
+            f.seek(-33 * i.SECTOR, 2)
+            return first, f.read(256)
+
+    def odd_sector0(self, code):
+        """As other tools leave it: a protective entry of the largest size, not the drive's, and perhaps boot code."""
+        sector = bytearray(i.read_sector0(self.img))
+        sector[:len(code)] = code
+        sector[458:462] = b"\xff" * 4
+        with open(self.img, "r+b") as f:
+            f.write(sector)
+        return bytes(sector)
+
+    def test_a_whole_install_keeps_sector_zero_the_old_entries_and_their_contents(self):
+        for code in (b"", b"\xeb\x63" + b"\x90" * 400):
+            with self.subTest(boot_code=bool(code)):
+                self.setUp()
+                sector, entries, files = self.odd_sector0(code), self.old_entries(), self.contents()[0][i.MIB:]
+                self.install()
+                self.assertEqual([(p["name"], p["type"]) for p in i.gpt(self.img)["parts"]][2:], list(zip(i.PART_NAMES, i.FINAL_TYPES)))
+                self.assertEqual(i.read_sector0(self.img), sector)
+                self.assertEqual(self.old_entries(), entries)
+                self.assertEqual(self.contents()[0][i.MIB:], files)
+
+    def test_a_partition_tool_that_writes_and_then_fails_leaves_sector_zero_as_it_was(self):
+        sector = self.odd_sector0(b"the boot code.")
+        for swapped in (False, True):
+            number = ["13"]
+            failure = i.sp.CalledProcessError(4, ["sgdisk"])
+
+            def sgdisk(*a):
+                self.write_boot_code(b"something else")
+                number[0] = "14" if swapped else "13"
+                raise failure
+            with self.subTest(swapped=swapped), patch.object(i, "run", sgdisk), patch.object(i, "note"), \
+                 patch.object(i.fcntl, "ioctl", lambda f, request, n: n.__setitem__(slice(None), int(number[0]).to_bytes(8, i.sys.byteorder))):
+                with self.assertRaises(Exception) as caught:
+                    i.change_table(self.disk, "13", sector, "-d", "2")
+                if swapped:  # not the chosen drive any more: nothing is written, and both reasons are named
+                    self.assertRegex(str(caught.exception), "sgdisk.* exit status 4.*sector 0 could not be .*removed or replaced")
+                    self.assertEqual(i.read_sector0(self.img)[:14], b"something else")
+                else:
+                    self.assertIs(caught.exception, failure)
+                    self.assertEqual(i.read_sector0(self.img), sector)
+
+    def test_a_sector_zero_that_something_else_changed_meanwhile_is_left_alone(self):
+        self.odd_sector0(b"the boot code.")
+        with self.assertRaisesRegex(RuntimeError, "Something else changed sector 0"):
+            self.install(lambda: self.write_boot_code(b"a newer loader"))
+        self.assertEqual(i.read_sector0(self.img)[:14], b"a newer loader")
+        self.assertEqual([p["name"] for p in i.gpt(self.img)["parts"]][2:], list(i.PART_NAMES))  # the final change was not made
 
     def assert_refused(self, why):
         found, said = self.listed()
@@ -1060,8 +1134,8 @@ class SwapTests(unittest.TestCase):
                     (out / name).write_text(data)
             return "terms"
 
-        def sector0(path):  # the partition tool changes it, and it has to be put back
-            return PROTECTIVE if bay.calls[-1:] == [("sgdisk", 5)] else boot
+        def sector0(path):  # the partition tool changes it, and beside other systems it has to be put back
+            return PROTECTIVE if not beside or bay.calls[-1:] == [("sgdisk", 5)] else boot
         real = tempfile.TemporaryDirectory
         phrase = ("INSTALL BESIDE" if beside else "ERASE") + " nvme0n1 123456"
         with real() as tmp, bay.installer(), patch.dict(i.os.environ), patch.object(i.Path, "is_file", return_value=True), \
@@ -1078,7 +1152,7 @@ class SwapTests(unittest.TestCase):
             i.install(beside=beside)
 
     MENUS = (("menu 4", lambda t, bay: t.install(bay), ["sgdisk", "cryptsetup", "copy", "sgdisk", "mren"]),
-             ("menu 8", lambda t, bay: t.install(bay, beside=True), ["sgdisk", "write", "cryptsetup", "copy", "sgdisk", "mren"]),
+             ("menu 8", lambda t, bay: t.install(bay, beside=True), ["sgdisk", "write", "cryptsetup", "copy", "sgdisk", "write", "mren"]),
              ("menu 9", lambda t, bay: t.erase(bay), ["wipefs"] * 3 + ["sgdisk", "wipefs", "zeros"]))
 
     def test_no_moment_to_swap_the_drive_leads_to_a_write_on_the_other_one(self):
@@ -1372,10 +1446,10 @@ class SectorZeroTests(unittest.TestCase):
         boot = mbr_sector(boot=b"\xeb\x63" + b"\x90" * 400)
         t = BesideTests()
         (parts, nums), calls, root = t.run_prepare(region, [WINDOWS, t.after(WINDOWS, (5, 6, 7))],
-                                                   sectors=[boot, PROTECTIVE, boot])
+                                                   sectors=[boot, boot, PROTECTIVE, boot])
         self.assertEqual(len(t.writes), 1)  # the saved sector was written back, once
         with self.assertRaisesRegex(RuntimeError, "could not be restored"):
-            t.run_prepare(region, [WINDOWS, t.after(WINDOWS, (5, 6, 7))], sectors=[boot, PROTECTIVE, PROTECTIVE])
+            t.run_prepare(region, [WINDOWS, t.after(WINDOWS, (5, 6, 7))], sectors=[boot, boot, PROTECTIVE, PROTECTIVE])
 
     def test_choosing_a_disk_with_a_hybrid_mbr_is_refused_at_once(self):
         region = i.free_regions(WINDOWS)[0]
