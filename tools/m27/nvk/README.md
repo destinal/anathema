@@ -48,6 +48,15 @@ below ran: 161 passed, two are not supported because NVClean offers no copy queu
 build lacks the fix for it. Copies ran for 9 seconds (24,560 rounds) without a wrong word, until errors on that machine's PCIe link ended the test. `big`,
 `burn`, `pair` and `fault` have not finished on a card.
 
+With Metal on it (AnathemaMetal, NVClean 3151ed69ac4c, 2026-12-20, 26C62 VM, nothing on a screen) on the same GB206: mtltest 39 of 39, rttest 43
+of 43 (two cases left out). r2test passed 45 of 50 and then stopped, as did the speed test's drawing part: the backend gave NVK the rounded size
+of a range of 2 MiB or more, and an image whose size is no multiple of 2 MiB was bound beyond its memory (an assertion; NVClean refuses such a
+bind). Fixed here: `test/nvktest` follows every mapping and binds such images, 1920x1080, 2560x1440 and 3840x2160 among them. The fix has run on
+the model only, not yet on a card.
+
+Buffers are copied by a compute shader where a queue has compute. From system memory to the card that made 0.8 GB/s, the other way 3.2
+(PCIe 5.0 GT/s x8, a busy PC). `NVK_COPY=ce` takes the copy engine instead, to compare the two; not measured yet.
+
 `cts/` builds part of Khronos' conformance tests (VK-GL-CTS, tag vulkan-cts-1.4.7.2, Apache-2.0, fetched separately) for Linux and
 x86_64 macOS without a window system. `cts/lists` has 164 cases with the result expected of each: "not supported" is NVK's own answer on
 the model, "pass" is only expected where lavapipe passes the case too. That is a small selection, not a conformance claim.

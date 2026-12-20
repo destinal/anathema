@@ -162,6 +162,27 @@ index 835e196..186ac63 100644
    gnu_symbol_visibility : 'hidden',
    install : true,
  )
+diff --git a/src/nouveau/vulkan/nvk_cmd_meta.c b/src/nouveau/vulkan/nvk_cmd_meta.c
+index 2304530..b501f64 100644
+--- a/src/nouveau/vulkan/nvk_cmd_meta.c
++++ b/src/nouveau/vulkan/nvk_cmd_meta.c
+@@ -557,8 +557,15 @@ nvk_CmdCopyMemoryKHR(VkCommandBuffer commandBuffer,
+ {
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+ 
++   /* The shader reads 16 bytes at a time, which is slow from system memory.
++    * NVK_COPY=ce takes the copy engine instead, to compare the two.  Read on
++    * every call, so that one program can do both.
++    */
++   const char *how = getenv("NVK_COPY");
++   const bool use_ce = how != NULL && strcmp(how, "ce") == 0;
++
+    VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
+-   if (queue_flags & VK_QUEUE_COMPUTE_BIT) {
++   if ((queue_flags & VK_QUEUE_COMPUTE_BIT) && !use_ce) {
+       nvk_cmd_copy_memory_meta(cmd, pCopyMemoryInfo);
+    } else {
+       nvk_cmd_copy_memory_ce(cmd, pCopyMemoryInfo);
 diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
 index fde383f..3828ecc 100644
 --- a/src/nouveau/vulkan/nvk_device.c
@@ -814,10 +835,10 @@ index 0000000..03f367f
 +#endif
 diff --git a/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema.h b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema.h
 new file mode 100644
-index 0000000..6438701
+index 0000000..174b3e9
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema.h
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,208 @@
 +/*
 + * Copyright 2026 Anathema contributors
 + * SPDX-License-Identifier: MIT
@@ -957,6 +978,9 @@ index 0000000..6438701
 +
 +struct nvkmd_anathema_va {
 +   struct nvkmd_va base;
++
++   /* What is reserved for it, base.size_B or more */
++   uint64_t reserved_B;
 +};
 +
 +NVKMD_DECL_SUBCLASS(va, anathema);
@@ -2724,10 +2748,10 @@ index 0000000..a17410b
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_va.c b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_va.c
 new file mode 100644
-index 0000000..37cd8f0
+index 0000000..51e31dc
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/anathema/nvkmd_anathema_va.c
-@@ -0,0 +1,212 @@
+@@ -0,0 +1,219 @@
 +/*
 + * Copyright © 2024 Collabora Ltd. and Red Hat Inc.
 + * Copyright 2026 Anathema contributors
@@ -2830,18 +2854,24 @@ index 0000000..37cd8f0
 +   assert(util_is_power_of_two_or_zero64(align_B));
 +   align_B = MAX2(align_B, _dev->pdev->bind_align_B);
 +
++   size_B = align64(size_B, align_B);
++
 +   /* RM reserves 2 MiB and more in pages of 2 MiB.  It moves an address that
 +    * isn't aligned to them down and rounds the size up, so such a range has to
-+    * have whole 2 MiB pages for itself.
++    * have whole 2 MiB pages for itself.  That is between us and the heap: NVK
++    * binds images and buffers over all of va->size_B, and their memory has no
++    * more than was asked for.
 +    */
-+   if (size_B >= ANATHEMA_HUGE_PAGE_B)
++   uint64_t reserved_B = size_B;
++   if (size_B >= ANATHEMA_HUGE_PAGE_B) {
 +      align_B = MAX2(align_B, ANATHEMA_HUGE_PAGE_B);
-+   size_B = align64(size_B, align_B);
++      reserved_B = align64(size_B, align_B);
++   }
 +
 +   assert((fixed_addr == 0) == !(flags & NVKMD_VA_ALLOC_FIXED));
 +
 +   simple_mtx_lock(&dev->heap_mutex);
-+   result = alloc_heap_addr_locked(dev, log_obj, flags, size_B, align_B,
++   result = alloc_heap_addr_locked(dev, log_obj, flags, reserved_B, align_B,
 +                                   fixed_addr, &va->base.addr);
 +   simple_mtx_unlock(&dev->heap_mutex);
 +   if (result != VK_SUCCESS)
@@ -2852,7 +2882,7 @@ index 0000000..37cd8f0
 +         .op = AGPU_VM_BIND_OP_MAP,
 +         .flags = AGPU_VM_BIND_SPARSE,
 +         .addr = va->base.addr,
-+         .range = size_B,
++         .range = reserved_B,
 +      };
 +      result = vm_bind(dev, log_obj, &op);
 +      if (result != VK_SUCCESS)
@@ -2864,13 +2894,14 @@ index 0000000..37cd8f0
 +   va->base.flags = flags;
 +   va->base.pte_kind = pte_kind;
 +   va->base.size_B = size_B;
++   va->reserved_B = reserved_B;
 +
 +   *va_out = &va->base;
 +
 +   return VK_SUCCESS;
 +
 +fail_addr:
-+   free_heap_addr(dev, flags, va->base.addr, size_B);
++   free_heap_addr(dev, flags, va->base.addr, reserved_B);
 +fail_alloc:
 +   FREE(va);
 +
@@ -2890,12 +2921,12 @@ index 0000000..37cd8f0
 +      .op = AGPU_VM_BIND_OP_UNMAP,
 +      .flags = va->base.flags & NVKMD_VA_SPARSE ? AGPU_VM_BIND_SPARSE : 0,
 +      .addr = va->base.addr,
-+      .range = va->base.size_B,
++      .range = va->reserved_B,
 +   };
 +
 +   /* If unbinding fails, we leak the VA range */
 +   if (vm_bind(dev, NULL, &op) == VK_SUCCESS)
-+      free_heap_addr(dev, va->base.flags, va->base.addr, va->base.size_B);
++      free_heap_addr(dev, va->base.flags, va->base.addr, va->reserved_B);
 +
 +   FREE(va);
 +}

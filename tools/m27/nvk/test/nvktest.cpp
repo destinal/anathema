@@ -7,7 +7,26 @@
 #undef main
 #undef CHECK
 #include <dlfcn.h>
+#include <map>
 #include <vulkan/vulkan_core.h>
+// Every memory object and every mapping the driver asks for. A mapping has to stay inside the size its memory was asked for with
+// (NVClean may give more), and may not share a page with another one: RM takes whole 2 MiB pages for a range of 2 MiB and more.
+static std::map<uint32_t, uint64_t> boSize_; struct Mapped { uint64_t end; uint32_t bo; }; static std::map<uint64_t, Mapped> maps_;
+static int nMaps_, beyond_, shared_; static uint64_t mostBeyond_;
+static void seen(uint32_t sel, const void *si, size_t sil, const void *so)
+{
+    if (sel == AGPU_BO_NEW && so) { boSize_[((const agpu_bo_new *)so)->info.handle] = ((const agpu_bo_new *)si)->info.size; return; }
+    if (sel != AGPU_VM_BIND || sil != sizeof(agpu_vm_bind)) return;
+    const agpu_vm_bind *b = (const agpu_vm_bind *)si; const agpu_vm_bind_op *o = (const agpu_vm_bind_op *)(uintptr_t)b->op_ptr;
+    for (uint32_t i = 0; i < b->op_count; i++, o++) {
+        for (auto m = maps_.begin(); m != maps_.end();) if (m->first >= o->addr && m->first < o->addr + o->range) m = maps_.erase(m); else ++m;
+        if (o->op != AGPU_VM_BIND_OP_MAP || !o->handle) continue;
+        uint64_t n = boSize_[o->handle], end = o->bo_offset + o->range, g = o->range >= 2 << 20 ? 2 << 20 : 4096, lo = o->addr & ~(g - 1), hi = (o->addr + o->range + g - 1) & ~(g - 1);
+        nMaps_++; if (end > n) { beyond_++; if (end - n > mostBeyond_) mostBeyond_ = end - n; }
+        for (auto &m : maps_) if (m.first < hi && m.second.end > lo) shared_++;
+        maps_[o->addr] = { hi, o->handle };
+    }
+}
 extern "C" {
 extern int model_lenient, model_ignored;
 static int next_;
@@ -21,6 +40,7 @@ int IOConnectCallMethod(unsigned c, uint32_t sel, const uint64_t *in, uint32_t n
         if (a.tt_ctxdma_handle == AGPU_ENGINE_RUNLIST_CE) { a.tt_ctxdma_handle = AGPU_ENGINE_RUNLIST_GR; si = &a; }
     }
     int r = model_IOConnectCallMethod(c, sel, in, nin, si, sil, out, nout, so, sol);
+    if (!r) seen(sel, si, sil, so);
     if (!r && sel == AGPU_GETPARAM && in[0] == AGPU_PARAM_FEATURES && getenv("MODEL_COPY_QUEUE")) *out |= AGPU_FEATURE_COPY_QUEUE;
     return r;
 }
@@ -96,6 +116,31 @@ static VkResult submit(VkCommandBuffer c, VkSemaphore w, uint64_t wv, VkSemaphor
     VkTimelineSemaphoreSubmitInfo t = { VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, 0, w ? 1u : 0, &wv, s ? 1u : 0, &sv };
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, &t, w ? 1u : 0, &w, &st, c ? 1u : 0, &c, s ? 1u : 0, &s };
     return vkQueueSubmit(queue, 1, &si, f);
+}
+// Images whose size is no multiple of 2 MiB: each in memory of exactly the size it asks for, alone, as a dedicated one, and two in one memory.
+static void images()
+{
+    F(vkCreateImage); F(vkGetImageMemoryRequirements); F(vkBindImageMemory); F(vkAllocateMemory); F(vkDestroyImage); F(vkFreeMemory);
+    static const struct { uint32_t w, h, mips; VkFormat f; const char *n; } s[] = {
+        { 1920, 1080, 1, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" }, { 2560, 1440, 1, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" }, { 3840, 2160, 1, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" },
+        { 1200, 800, 1, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" }, { 1024, 1024, 1, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" }, { 1366, 768, 1, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" },
+        { 2560, 1440, 12, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" }, { 3840, 2160, 1, VK_FORMAT_R16G16B16A16_SFLOAT, "rgba16f" }, { 2560, 1440, 1, VK_FORMAT_D32_SFLOAT, "d32" },
+        { 1001, 777, 1, VK_FORMAT_R32G32B32A32_SFLOAT, "rgba32f" }, { 640, 480, 1, VK_FORMAT_B8G8R8A8_UNORM, "bgra8" } };
+    for (auto &x : s) {
+        bool z = x.f == VK_FORMAT_D32_SFLOAT; VkImage i[4]; VkDeviceMemory m[3]; VkMemoryRequirements q; VkResult r = VK_SUCCESS; int n0 = nMaps_, b0 = beyond_, s0 = shared_; mostBeyond_ = 0;
+        VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, 0, 0, VK_IMAGE_TYPE_2D, x.f, { x.w, x.h, 1 }, x.mips, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (VkImageUsageFlags)(z ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) };
+        for (VkImage &k : i) if (!r) r = vkCreateImage(dev, &ci, 0, &k);
+        if (r) { T(0, "image %ux%u %s: result %d", x.w, x.h, x.n, r); continue; }
+        vkGetImageMemoryRequirements(dev, i[0], &q); VkDeviceSize second = (q.size + q.alignment - 1) & ~(q.alignment - 1);
+        VkMemoryDedicatedAllocateInfo de = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, 0, i[1] };
+        VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, q.size, typeFor(q.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) };
+        r = vkAllocateMemory(dev, &ai, 0, &m[0]); ai.pNext = &de; if (!r) r = vkAllocateMemory(dev, &ai, 0, &m[1]); ai.pNext = 0; ai.allocationSize = second + q.size; if (!r) r = vkAllocateMemory(dev, &ai, 0, &m[2]);
+        if (!r) r = vkBindImageMemory(dev, i[0], m[0], 0); if (!r) r = vkBindImageMemory(dev, i[1], m[1], 0); if (!r) r = vkBindImageMemory(dev, i[2], m[2], 0); if (!r) r = vkBindImageMemory(dev, i[3], m[2], second);
+        T(!r && beyond_ == b0 && shared_ == s0 && nMaps_ > n0, "image %ux%u %s, %u levels, %llu KiB: result %d, %d mappings, %d beyond the memory (by %llu KiB at most), %d on another's page", x.w, x.h, x.n, x.mips,
+          (unsigned long long)q.size / 1024, r, nMaps_ - n0, beyond_ - b0, (unsigned long long)mostBeyond_ / 1024, shared_ - s0);
+        for (VkImage k : i) vkDestroyImage(dev, k, 0); for (VkDeviceMemory k : m) vkFreeMemory(dev, k, 0);
+    }
 }
 static void vulkan(const char *path)
 {
@@ -177,6 +222,9 @@ static void vulkan(const char *path)
         T(!r8 && !r9 && !z, "unbound it reads 0: results %d %d, %u words not 0", r8, r9, z); }
         vkDestroyBuffer(dev, sb, 0); vkFreeMemory(dev, m[0], 0); vkFreeMemory(dev, m[1], 0);
     } else printf("skip sparse buffers\n");
+
+    images();
+    T(!beyond_ && !shared_, "all %d mappings inside their memory and on pages of their own", nMaps_);
 
     F(vkDestroyBuffer); F(vkFreeMemory); F(vkDestroySemaphore); F(vkDestroyFence); F(vkDestroyCommandPool); F(vkDestroyDevice);
     MUST(vkQueueWaitIdle(queue), "queue idle");
