@@ -18,6 +18,30 @@ pub enum JoinError {
     Other(String),
 }
 
+/// Why a step that changes a drive failed, and whether it may have written to the drive by then. An error made from a
+/// plain text counts as "may have": only a step that is known to come before the first write says otherwise, so a step
+/// nobody thought about never claims that the drive is untouched.
+#[derive(Debug)]
+pub struct DriveError {
+    pub text: String,
+    pub written: bool,
+}
+impl DriveError {
+    pub fn nothing_written(text: impl Into<String>) -> DriveError {
+        DriveError { text: text.into(), written: false }
+    }
+}
+impl From<String> for DriveError {
+    fn from(text: String) -> DriveError {
+        DriveError { text, written: true }
+    }
+}
+impl From<&str> for DriveError {
+    fn from(text: &str) -> DriveError {
+        text.to_string().into()
+    }
+}
+
 /// A disk that has been erased and laid out, with its build area mounted.
 #[derive(Clone, Debug)]
 pub struct Target {
@@ -104,10 +128,10 @@ pub trait Platform: Send + Sync {
     // ---- the target disk
     /// Checks the disk is still the one that was chosen, lays it out (wiping it, or only adding partitions beside
     /// what is there) and mounts the build area.
-    fn prepare_target(&self, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, String>;
+    fn prepare_target(&self, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, DriveError>;
     /// Erases a drive that holds nothing but an unfinished installation of ours. Looks at the drive again first and
     /// refuses anything else.
-    fn erase_unfinished(&self, disk: &Disk, note: Note) -> Result<(), String>;
+    fn erase_unfinished(&self, disk: &Disk, note: Note) -> Result<(), DriveError>;
     /// Copies the log to the installer's USB drive (a `logs` folder, one file per call). The name of the file it
     /// wrote, or why not. The text has been cleaned of every password already.
     fn save_log(&self, reason: &str, text: &str) -> Result<String, String>;

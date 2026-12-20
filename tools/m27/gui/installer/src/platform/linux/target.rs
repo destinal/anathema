@@ -5,7 +5,7 @@ use super::disks::{self, part_name};
 use crate::efi;
 use crate::gpt::{self, *};
 use crate::model::*;
-use crate::platform::{Note, Target};
+use crate::platform::{DriveError, Note, Target};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -73,8 +73,8 @@ pub fn layout_parts(sectors: u64, layout: &Layout, unique: [[u8; 16]; 3], final_
 
 fn reread(f: &File) {
     const BLKRRPART: libc::c_ulong = 0x125F;
-    // the kernel may need a moment to let go of the old partitions
-    for _ in 0..20 {
+    // the kernel may need a moment to let go of the old partitions (an image in a test has none)
+    for _ in 0..if cfg!(test) { 1 } else { 20 } {
         if unsafe { libc::ioctl(f.as_raw_fd(), BLKRRPART as libc::Ioctl) } == 0 {
             break;
         }
@@ -83,7 +83,7 @@ fn reread(f: &File) {
 }
 
 fn wait_for(path: &Path) -> Result<(), String> {
-    for _ in 0..100 {
+    for _ in 0..if cfg!(test) { 1 } else { 100 } {
         if path.exists() {
             return Ok(());
         }
@@ -252,7 +252,7 @@ fn open_drive(drives: &dyn Drives, disk: &Disk, how: &OpenOptions) -> Result<Fil
     let generation = drives.generation(&dev)?;
     let (size, serial) = (drives.size(&dev)?, drives.serial(&dev, &generation)?);
     if generation != disk.generation || size != disk.size || serial != disk.serial {
-        return Err(format!("{path} is not the drive that was chosen any more. Nothing was written to it"));
+        return Err(format!("{path} is not the drive that was chosen any more. Nothing was written to the drive that has this name now"));
     }
     Ok(dev)
 }
@@ -262,7 +262,7 @@ fn open_drive(drives: &dyn Drives, disk: &Disk, how: &OpenOptions) -> Result<Fil
 fn open_partition(drives: &dyn Drives, path: &Path, disk: &Disk, how: &OpenOptions) -> Result<File, String> {
     let part = drives.open(path, how).map_err(|e| format!("{}: {e}", path.display()))?;
     if drives.generation(&part)? != disk.generation {
-        return Err(format!("{} is not on the drive that was chosen any more. Nothing was written to it", path.display()));
+        return Err(format!("{} is not on the drive that was chosen any more. Nothing was written to the drive it is on now", path.display()));
     }
     Ok(part)
 }
@@ -298,20 +298,21 @@ fn read_table(dev: &File, sectors: u64) -> Result<Table, String> {
 
 /// `read_table`, and when a cut between the two writes of a change of ours left the copies different (only in our own
 /// entries), the back copy is made to match the front one first. Used where a drive may hold an unfinished install.
-fn read_table_repairing(dev: &File, sectors: u64) -> Result<Table, String> {
+/// Also says whether it did that, which is a write.
+fn read_table_repairing(dev: &File, sectors: u64) -> Result<(Table, bool), DriveError> {
     match read_table(dev, sectors) {
-        Ok(t) => Ok(t),
+        Ok(t) => Ok((t, false)),
         Err(first) => {
             let mut front = vec![0u8; 34 * 512];
             let mut back = vec![0u8; 33 * 512];
-            dev.read_exact_at(&mut front, 0).map_err(err("reading the partition table"))?;
-            dev.read_exact_at(&mut back, (sectors - 33) * SECTOR).map_err(err("reading the backup partition table"))?;
+            dev.read_exact_at(&mut front, 0).map_err(err("reading the partition table")).map_err(DriveError::nothing_written)?;
+            dev.read_exact_at(&mut back, (sectors - 33) * SECTOR).map_err(err("reading the backup partition table")).map_err(DriveError::nothing_written)?;
             match Table::parse_repairable(&front, &back, sectors) {
                 Ok(t) => {
                     write_table(dev, &t)?;
-                    read_table(dev, sectors)
+                    Ok((read_table(dev, sectors)?, true))
                 }
-                Err(_) => Err(first),
+                Err(_) => Err(DriveError::nothing_written(first)),
             }
         }
     }
@@ -335,14 +336,14 @@ fn dev_of(disk: &str, n: u32) -> PathBuf {
 
 /// Checks the drive is still the one that was chosen, lays out the three partitions (wiping the drive, or only adding
 /// them beside what is there) and mounts the encrypted build area.
-pub fn prepare(disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, String> {
+pub fn prepare(disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, DriveError> {
     prepare_on(&ThisPc, disk, layout, place, note)
 }
 
-fn prepare_on(drives: &dyn Drives, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, String> {
-    // the last look before the first write
+/// The last look before the first write, and the drive opened for writing. Nothing is written here.
+fn open_chosen(drives: &dyn Drives, disk: &Disk, place: &Place) -> Result<(Disk, File), String> {
     let now = drives.list();
-    let cur = now.iter().find(|d| d.id == disk.id).ok_or("the drive is no longer there")?;
+    let cur = now.into_iter().find(|d| d.id == disk.id).ok_or("the drive is no longer there")?;
     if !cur.same_as(disk) {
         return Err("the drive is not the one that was chosen (serial, size or model changed)".into());
     }
@@ -354,8 +355,13 @@ fn prepare_on(drives: &dyn Drives, disk: &Disk, layout: Layout, place: &Place, n
         return Err(format!("the drive may not be used for this: {r:?}"));
     }
     let dev = open_drive(drives, disk, OpenOptions::new().read(true).write(true).custom_flags_excl())?;
+    Ok((cur, dev))
+}
+
+fn prepare_on(drives: &dyn Drives, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, DriveError> {
+    let (cur, dev) = open_chosen(drives, disk, place).map_err(DriveError::nothing_written)?;
     let size = disk.size;
-    let r = random(64)?;
+    let r = random(64).map_err(DriveError::nothing_written)?;
     let unique: [[u8; 16]; 3] = [r[0..16].try_into().unwrap(), r[16..32].try_into().unwrap(), r[32..48].try_into().unwrap()];
     let numbers = match place {
         Place::Whole => {
@@ -384,14 +390,16 @@ fn prepare_on(drives: &dyn Drives, disk: &Disk, layout: Layout, place: &Place, n
         }
         Place::Beside(region) => {
             note(&format!("adding three partitions in {} of free room; the {} existing ones are not touched", human_size(region.size), cur.parts.len() - region.partition.map_or(0, |_| 1)));
-            let before = read_table_repairing(&dev, size / SECTOR)?;
+            let (before, mended) = read_table_repairing(&dev, size / SECTOR)?;
+            // up to the new table nothing is written but that repair
+            let refused = |text: String| DriveError { text, written: mended };
             let mut t = before.clone();
             let mut replaced = vec![];
             if let Some(n) = region.partition {
                 // an empty partition the person chose to use: it must still be exactly that, and empty
-                let e = before.used().into_iter().find(|e| e.number == n).ok_or("the empty partition is gone")?;
-                if e.first * SECTOR != region.start || (e.last + 1 - e.first) * SECTOR != region.size || KEEP_TYPES.contains(&e.kind.as_str()) || !zeros_at_both_ends(&dev, region.start, region.size)? {
-                    return Err("the partition that was to be replaced is not empty any more".into());
+                let e = before.used().into_iter().find(|e| e.number == n).ok_or_else(|| refused("the empty partition is gone".into()))?;
+                if e.first * SECTOR != region.start || (e.last + 1 - e.first) * SECTOR != region.size || KEEP_TYPES.contains(&e.kind.as_str()) || !zeros_at_both_ends(&dev, region.start, region.size).map_err(refused)? {
+                    return Err(refused("the partition that was to be replaced is not empty any more".into()));
                 }
                 t.remove(n);
                 replaced.push(n);
@@ -400,11 +408,11 @@ fn prepare_on(drives: &dyn Drives, disk: &Disk, layout: Layout, place: &Place, n
             let parts = layout_in(first, first + region.size / SECTOR - 1, &layout, unique, false);
             let mut nums = [0u32; 3];
             for (i, p) in parts.iter().enumerate() {
-                nums[i] = t.add(p)?;
+                nums[i] = t.add(p).map_err(refused)?;
             }
             // nothing is written unless every old entry is still there, byte for byte
             if !gpt::others_unchanged(&before, &t, &replaced, &nums) {
-                return Err("the new table would change an existing partition. Nothing was written".into());
+                return Err(refused("the new table would change an existing partition, so it was not written".into()));
             }
             write_table(&dev, &t)?;
             // read back what the drive holds: the old entries must be untouched
@@ -425,7 +433,7 @@ fn prepare_on(drives: &dyn Drives, disk: &Disk, layout: Layout, place: &Place, n
         let f = open_partition(drives, &node, disk, OpenOptions::new().read(true))?;
         let want = (p.last - p.first + 1) * SECTOR;
         if blk_size(&f)? != want {
-            return Err(format!("{} is not the size it was made", node.display()));
+            return Err(format!("{} is not the size it was made", node.display()).into());
         }
     }
 
@@ -491,11 +499,12 @@ fn slave_is_on(slave: &str, disk: &str) -> bool {
 
 /// Menu 9 of the text installer: erase a drive that holds nothing but an unfinished installation of ours. It is looked at
 /// again right before anything is written, and anything that is not exactly that is refused.
-pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), String> {
+pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), DriveError> {
     erase_unfinished_on(&ThisPc, disk, note)
 }
 
-fn erase_unfinished_on(drives: &dyn Drives, disk: &Disk, note: Note) -> Result<(), String> {
+/// Looks at a drive with an unfinished installation again and opens it for writing. Nothing is written here.
+fn open_unfinished(drives: &dyn Drives, disk: &Disk) -> Result<(Disk, File), String> {
     // Looked at first with the build area as it is: only a drive that really is an unfinished installation of ours has
     // it let go of, so a refusal here leaves a failed installation able to retry.
     {
@@ -510,34 +519,47 @@ fn erase_unfinished_on(drives: &dyn Drives, disk: &Disk, note: Note) -> Result<(
         release_build_area();
     }
     let now = drives.list();
-    let cur = now.iter().find(|d| d.id == disk.id).ok_or("the drive is no longer there")?;
+    let cur = now.into_iter().find(|d| d.id == disk.id).ok_or("the drive is no longer there")?;
     if !cur.same_as(disk) {
         return Err("the drive is not the one that was chosen (serial, size or model changed)".into());
     }
     if let Some(r) = &cur.refusal {
         return Err(format!("the drive may not be used: {r:?}"));
     }
-    let exact = cur.is_unfinished();
-    let triple = cur.unfinished_parts();
-    if !exact && triple.is_none() {
+    if !cur.is_unfinished() && cur.unfinished_parts().is_none() {
         return Err("the drive no longer holds an unfinished installation".into());
     }
     let dev = open_drive(drives, disk, OpenOptions::new().read(true).write(true).custom_flags_excl())?;
+    Ok((cur, dev))
+}
+
+fn erase_unfinished_on(drives: &dyn Drives, disk: &Disk, note: Note) -> Result<(), DriveError> {
+    let (cur, dev) = open_unfinished(drives, disk).map_err(DriveError::nothing_written)?;
     let size = disk.size;
-    if !exact {
+    if !cur.is_unfinished() {
         // stopped beside other things: only our own three entries go, the rest of the table is written back as it was
-        let triple = triple.unwrap();
-        let before = read_table_repairing(&dev, size / SECTOR)?;
+        let triple = cur.unfinished_parts().ok_or_else(|| DriveError::nothing_written("the drive no longer holds an unfinished installation"))?;
+        let (before, mended) = read_table_repairing(&dev, size / SECTOR)?;
+        // up to the erasing nothing is written but that repair
+        let refused = |text: &str| DriveError { text: text.into(), written: mended };
         let mut t = before.clone();
         let (mut gone, mut gone_ids) = (vec![], vec![]);
         for &i in &triple {
             let p = &cur.parts[i];
-            let e = before.used().into_iter().find(|e| e.number == p.number).ok_or("one of our partitions is not in the table any more")?;
+            let e = before.used().into_iter().find(|e| e.number == p.number).ok_or_else(|| refused("one of our partitions is not in the table any more"))?;
             if e.first * SECTOR != p.start || (e.last + 1 - e.first) * SECTOR != p.size || !(e.name == p.name) {
-                return Err("a partition is not what it was a moment ago. Nothing was written".into());
+                return Err(refused("a partition is not what it was a moment ago, so nothing was erased"));
             }
             gone.push((e.number, p.start, p.size));
             gone_ids.push(e.unique);
+        }
+        // the new table is made and judged before anything is erased
+        let numbers: Vec<u32> = gone.iter().map(|g| g.0).collect();
+        for n in &numbers {
+            t.remove(*n);
+        }
+        if !gpt::others_unchanged(&before, &t, &numbers, &[]) {
+            return Err(refused("removing them would change another partition, so nothing was erased"));
         }
         note(&format!("removing the unfinished installation on {} ({} partitions); the other {} are not touched", disk.model, triple.len(), cur.parts.len() - triple.len()));
         for (_, start, len) in &gone {
@@ -547,13 +569,6 @@ fn erase_unfinished_on(drives: &dyn Drives, disk: &Disk, note: Note) -> Result<(
             }
         }
         dev.sync_all().map_err(err("flushing"))?;
-        let numbers: Vec<u32> = gone.iter().map(|g| g.0).collect();
-        for n in &numbers {
-            t.remove(*n);
-        }
-        if !gpt::others_unchanged(&before, &t, &numbers, &[]) {
-            return Err("removing them would change another partition. Nothing was written".into());
-        }
         write_table(&dev, &t)?;
         let after = read_table(&dev, size / SECTOR)?;
         if !gpt::others_unchanged(&before, &after, &numbers, &[]) || after.used().len() + numbers.len() != before.used().len() {
@@ -854,7 +869,7 @@ fn finish_on(drives: &dyn Drives, target: &Target, ok: bool, note: Note) -> Resu
     };
     let dev = open_drive(drives, &target.disk, OpenOptions::new().read(true).write(true)).map_err(|e| format!("the drive changed while it was being installed to: {e}"))?;
     let sectors = target.disk.size / SECTOR;
-    let mut table = read_table_repairing(&dev, sectors)?;
+    let (mut table, _) = read_table_repairing(&dev, sectors).map_err(|e| e.text)?;
     let ours = |t: &Table, i: usize| t.used().into_iter().find(|e| e.unique == target.unique[i]);
     let Some(build) = ours(&table, 2) else {
         return Err("the build area's partition is not in the table any more".into());
@@ -883,7 +898,7 @@ fn finish_on(drives: &dyn Drives, target: &Target, ok: bool, note: Note) -> Resu
         // only our three entries may differ from what was there: on a drive that keeps other systems, those are
         // what matters
         if !gpt::others_unchanged(&before, &table, &[esp.number, mac.number, build.number], &[]) {
-            return Err("finishing would change a partition that is not ours. Nothing was written".into());
+            return Err("finishing would change a partition that is not ours, so the table was not written".into());
         }
         let written = write_table(&dev, &table).and_then(|_| {
             let after = read_table(&dev, sectors)?;
@@ -1043,6 +1058,8 @@ mod tests {
         listed: Vec<Disk>,
         /// the other drive takes the name between the look at the list and the opening
         swap_at_open: bool,
+        /// every write to the drive fails
+        read_only: bool,
     }
     impl Drop for Bench {
         fn drop(&mut self) {
@@ -1057,7 +1074,7 @@ mod tests {
         fn new(name: &str, disk: &Disk, other: (&str, u64, &str)) -> Bench {
             let dir = std::env::temp_dir().join(format!("anathema-swap-{name}-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
-            let b = Bench { dir, who: RefCell::default(), listed: vec![disk.clone()], swap_at_open: false };
+            let b = Bench { dir, who: RefCell::default(), listed: vec![disk.clone()], swap_at_open: false, read_only: false };
             b.image("sdx", (&disk.generation, disk.size, &disk.serial));
             b.image("other", other);
             b
@@ -1096,7 +1113,7 @@ mod tests {
             if self.swap_at_open {
                 self.swap();
             }
-            how.open(self.dir.join("sdx"))
+            if self.read_only { File::open(self.dir.join("sdx")) } else { how.open(self.dir.join("sdx")) }
         }
         fn generation(&self, dev: &File) -> Result<String, String> {
             Ok(self.who.borrow()[&dev.metadata().unwrap().ino()].0.clone())
@@ -1127,9 +1144,58 @@ mod tests {
             b.swap_at_open = true;
             let (mine, theirs) = (b.state("sdx"), b.state("other"));
             let e = prepare_on(&b, &disk, small(), &Place::Whole, &|_| {}).err().expect(name);
-            assert!(e.contains("not the drive that was chosen"), "{name}: {e}");
+            assert!(e.text.contains("not the drive that was chosen") && !e.written, "{name}: {e:?}");
             assert!(b.state("gone") == mine && b.state("sdx") == theirs, "{name}: something was written");
         }
+    }
+
+    /// The table of a drive that holds one partition of somebody's and, as asked, our three behind it: in the first copy
+    /// and in the second.
+    fn table_beside(b: &Bench, disk: &Disk, region: &Region, ours: (bool, bool)) {
+        let sectors = SIZE / SECTOR;
+        let copy = |with_ours: bool| {
+            let p = &disk.parts[0];
+            let mut parts = vec![GptPart { kind: LINUX_GUID, unique: [7; 16], first: p.start / SECTOR, last: (p.start + p.size) / SECTOR - 1, name: "somebody's" }];
+            if with_ours {
+                parts.extend(layout_in(region.start / SECTOR, (region.start + region.size) / SECTOR - 1, &small(), UNIQUE, false));
+            }
+            gpt(sectors, [9; 16], &parts)
+        };
+        let f = OpenOptions::new().write(true).open(b.dir.join("sdx")).unwrap();
+        f.write_all_at(&copy(ours.0).0, 0).unwrap();
+        f.write_all_at(&copy(ours.1).1, (sectors - 33) * SECTOR).unwrap();
+    }
+
+    #[test]
+    fn a_failed_start_says_whether_the_drive_may_have_been_written_to() {
+        let mut disk = chosen();
+        disk.parts = vec![Part { number: 1, start: MIB, size: GIB, kind: "Linux filesystem".into(), name: "somebody's".into(), fs: String::new(), label: String::new(), reserved: false, blank: false, pending: false }];
+        let region = disk.regions().remove(0);
+        let beside = Place::Beside(region.clone());
+        let other = ("6", SIZE, "S1");
+        // what is asked for, how the drive is, whether it may have been written to, and whether it really was
+        type Arrange<'a> = &'a dyn Fn(&mut Bench);
+        let cases: [(&str, &Place, Arrange, bool, bool); 6] = [
+            ("gone", &Place::Whole, &|b| b.listed.clear(), false, false),
+            ("busy", &Place::Whole, &|b| b.listed[0].refusal = Some(Refusal::InUse), false, false),
+            ("first write fails", &Place::Whole, &|b| b.read_only = true, true, false),
+            ("room taken", &beside, &|b| table_beside(b, &disk, &region, (true, true)), false, false),
+            ("room taken, backup table mended", &beside, &|b| table_beside(b, &disk, &region, (true, false)), true, true),
+            ("partitions added, then no device", &beside, &|b| table_beside(b, &disk, &region, (false, false)), true, true),
+        ];
+        for (name, place, arrange, may, did) in cases {
+            let mut b = Bench::new(&format!("may-{}", name.replace(' ', "-")), &disk, other);
+            arrange(&mut b);
+            let before = b.state("sdx");
+            let e = prepare_on(&b, &disk, small(), place, &|_| {}).err().expect(name);
+            assert_eq!((e.written, b.state("sdx") != before), (may, did), "{name}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn an_error_that_says_nothing_about_it_counts_as_written() {
+        assert!(DriveError::from("x").written && DriveError::from("x".to_string()).written);
+        assert!(!DriveError::nothing_written("x").written);
     }
 
     #[test]
@@ -1143,9 +1209,20 @@ mod tests {
             b.swap_at_open = true;
             let (mine, theirs) = (b.state("sdx"), b.state("other"));
             let e = erase_unfinished_on(&b, &disk, &|_| {}).expect_err(name);
-            assert!(e.contains("not the drive that was chosen"), "{name}: {e}");
+            assert!(e.text.contains("not the drive that was chosen") && !e.written, "{name}: {e:?}");
             assert!(b.state("gone") == mine && b.state("sdx") == theirs, "{name}: something was written");
         }
+    }
+
+    #[test]
+    fn a_start_over_that_fails_at_its_first_write_counts_as_written() {
+        let part = |number: u32, name: &str, kind: &str| Part { number, start: number as u64 * GIB, size: GIB, kind: kind.into(), name: name.into(), fs: String::new(), label: String::new(), reserved: false, blank: false, pending: false };
+        let mut disk = chosen();
+        disk.parts = vec![part(1, NAME_ESP, "Linux filesystem"), part(2, NAME_MACOS, "Linux filesystem"), part(3, NAME_BUILD, "Encrypted Linux")];
+        let mut b = Bench::new("over-read-only", &disk, ("6", SIZE, "S1"));
+        b.read_only = true;
+        let e = erase_unfinished_on(&b, &disk, &|_| {}).unwrap_err();
+        assert!(e.written && e.text.starts_with("erasing"), "{e:?}");
     }
 
     #[test]

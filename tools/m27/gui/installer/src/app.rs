@@ -135,6 +135,7 @@ pub struct Snap {
     pub versions: Versions,
     pub translator: Translator,
     pub start_over: StartOver,
+    pub written: Vec<DriveKey>,
 }
 
 pub struct App {
@@ -374,6 +375,55 @@ impl App {
                 self.backend.send(Cmd::InstallStop);
                 self.go(Screen::Disk);
             }
+        }
+    }
+
+    // ---- was the drive erased? Said in four places, and all of them ask the same list (`State::written`)
+
+    /// Something may have been written to the drive of this installation; and whether it went beside other things.
+    fn written_beside(&self) -> (bool, bool) {
+        let i = &self.snap.install;
+        (i.disk.as_ref().is_some_and(|d| self.snap.written.contains(&d.key())), matches!(i.place, Place::Beside(_)))
+    }
+
+    /// Under a failed installation.
+    pub fn failed_note(&self) -> &'static str {
+        match self.written_beside() {
+            (true, true) => "The space set aside for macOS has no system in it yet. Everything else on the drive is as it was. What was downloaded and finished is kept.",
+            (true, false) => "The drive has been erased and has no system on it yet. What was downloaded and finished is kept.",
+            (false, _) => "Nothing on the drive was changed.",
+        }
+    }
+
+    /// After a stop.
+    pub fn stopped_note(&self) -> &'static str {
+        match self.written_beside() {
+            (true, true) => "The space that was set aside for macOS is empty and has no system on it. Everything else on the drive is as it was. To install, start this PC from the installer again.",
+            (true, false) => "The drive was erased and has no system on it. To install, start this PC from the installer again.",
+            (false, _) => "Nothing on the drive was changed. To install, start this PC from the installer again.",
+        }
+    }
+
+    /// Before a stop.
+    pub fn stop_question(&self) -> String {
+        let drive = self.snap.install.disk.as_ref().map(|d| format!("your {}", d.friendly())).unwrap_or_else(|| "the drive".to_string());
+        match self.written_beside() {
+            (true, true) => format!("If you stop now, the space on {drive} that was set aside for macOS is left empty and unusable until you install again. Everything else on it is as it was. To install later you start again from the beginning, download included."),
+            (true, false) => format!("If you stop now, {drive} is left unusable: it has already been erased and has no system on it. Nothing else in this PC is touched. To install later you start again from the beginning, download included."),
+            (false, _) => format!("Nothing on {drive} has been changed so far. To install later you start again from the beginning."),
+        }
+    }
+
+    /// Before the PC is switched off or restarted.
+    pub fn power_question(&self) -> &'static str {
+        match (self.snap.install.phase, self.written_beside()) {
+            (Phase::Done, _) => "macOS is installed. Take out the installer’s USB drive before you turn the PC on again.",
+            (Phase::Running, (true, false)) => "macOS is still being installed. The drive has already been erased: shutting down now leaves it without a system.",
+            (Phase::Running, (true, true)) => "macOS is still being installed. Shutting down now leaves the space set aside for it without a system. Everything else on the drive is as it was.",
+            (_, (true, false)) => "The drive was erased and has no system on it. Nothing else in this PC was changed.",
+            // beside other systems, after "Start over", or on a drive that was chosen before this one
+            _ if !self.snap.written.is_empty() => "What the installer already changed on the drive you chose stays that way. Nothing else in this PC was changed.",
+            _ => "Nothing on this PC has been changed.",
         }
     }
 
@@ -1026,14 +1076,9 @@ impl App {
                 if !armed {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
-                let drive = self.snap.install.disk.as_ref().map(|d| format!("your {}", d.friendly())).unwrap_or_else(|| "the drive".to_string());
-                let beside = matches!(self.snap.install.place, Place::Beside(_));
+                let text = self.stop_question();
                 w::modal(ctx, "stop", "Stop installing?", 520.0, |ui| {
-                    if beside {
-                        w::para(ui, Type::Body, INK2, format!("If you stop now, the space on {drive} that was set aside for macOS is left empty and unusable until you install again. Everything else on it is as it was. To install later you start again from the beginning, download included."));
-                    } else {
-                        w::para(ui, Type::Body, INK2, format!("If you stop now, {drive} is left unusable: it has already been erased and has no system on it. Nothing else in this PC is touched. To install later you start again from the beginning, download included."));
-                    }
+                    w::para(ui, Type::Body, INK2, text);
                     buttons(ui, &mut |ui| {
                         let r = w::button(ui, Btn::Primary, "Keep installing", true);
                         if self.take_focus("Keep installing") {
@@ -1061,14 +1106,9 @@ impl App {
                 if !may {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 }
+                let text = self.power_question();
                 w::modal(ctx, "power", "Shut down", 480.0, |ui| {
-                    w::para(ui, Type::Body, INK2, if busy {
-                        "macOS is still being installed. The drive has already been erased: shutting down now leaves it without a system."
-                    } else if self.snap.install.phase == Phase::Done {
-                        "macOS is installed. Take out the installer’s USB drive before you turn the PC on again."
-                    } else {
-                        "Nothing on this PC has been changed."
-                    });
+                    w::para(ui, Type::Body, INK2, text);
                     buttons(ui, &mut |ui| {
                         let r = w::button(ui, Btn::Primary, "Cancel", true);
                         if self.take_focus("Cancel") {
@@ -1133,7 +1173,7 @@ pub fn bullet(ui: &mut Ui, s: &str) {
 }
 
 pub fn snapshot(b: &Backend) -> Snap {
-    b.state(|s| Snap { net: s.net.clone(), hw: s.hw.clone(), licence: s.licence.clone(), disks: s.disks.clone(), disks_loaded: s.disks_loaded, install: s.install.clone(), versions: s.versions.clone(), translator: s.translator.clone(), start_over: s.start_over.clone() })
+    b.state(|s| Snap { net: s.net.clone(), hw: s.hw.clone(), licence: s.licence.clone(), disks: s.disks.clone(), disks_loaded: s.disks_loaded, install: s.install.clone(), versions: s.versions.clone(), translator: s.translator.clone(), start_over: s.start_over.clone(), written: s.written.clone() })
 }
 
 /// The first letter as a capital, for a phrase that starts a line.

@@ -37,6 +37,8 @@ pub struct Scenario {
     pub speed: f64,
     /// the core stage that fails, if any
     pub fail: Option<String>,
+    /// preparing the drive fails: "early" before anything is written, "late" after
+    pub prepare: String,
     pub battery: bool,
     pub weak_pc: bool,
     /// a PC whose Intel processor the macOS kernel does not know (12th generation and later)
@@ -66,7 +68,7 @@ pub struct Scenario {
 
 impl Default for Scenario {
     fn default() -> Self {
-        Scenario { boot_entry: String::new(), net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, battery: false, weak_pc: false, new_cpu: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false, room: false, unfinished: false, damaged: false, blank_usb: false, unrecognised: false, no_stick: false }
+        Scenario { boot_entry: String::new(), net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false, room: false, unfinished: false, damaged: false, blank_usb: false, unrecognised: false, no_stick: false }
     }
 }
 
@@ -94,6 +96,7 @@ impl Scenario {
                 "disks" => sc.no_disks = v == "none",
                 "speed" => sc.speed = v.parse().map_err(|_| format!("bad speed {v}"))?,
                 "fail" => sc.fail = Some(v.to_string()),
+                "prepare" => sc.prepare = v.to_string(),
                 "battery" => sc.battery = true,
                 "slowscan" => sc.slow_scan = true,
                 "weak" => sc.weak_pc = true,
@@ -461,11 +464,11 @@ impl Platform for Sim {
         self.dir.clone()
     }
 
-    fn prepare_target(&self, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, String> {
+    fn prepare_target(&self, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, DriveError> {
         let now = self.disks();
-        let cur = now.iter().find(|d| d.id == disk.id).ok_or("the disk is no longer there")?;
-        if !cur.same_as(disk) {
-            return Err("the disk changed since it was chosen".into());
+        let cur = now.iter().find(|d| d.id == disk.id).ok_or(DriveError::nothing_written("the disk is no longer there"))?;
+        if !cur.same_as(disk) || self.sc.prepare == "early" {
+            return Err(DriveError::nothing_written("the disk is not the one that was chosen any more. Nothing was written to it"));
         }
         match place {
             Place::Whole => {
@@ -474,13 +477,16 @@ impl Platform for Sim {
             }
             Place::Beside(r) => {
                 if !cur.regions().contains(r) {
-                    return Err("the free space is not what was offered".into());
+                    return Err(DriveError::nothing_written("the free space is not what was offered"));
                 }
                 self.beside.fetch_add(1, Ordering::SeqCst);
                 note(&format!("adding three partitions in {} of free room; the other {} are not touched", human_size(r.size), disk.parts.len()));
             }
         }
         self.pause(1.5);
+        if self.sc.prepare == "late" {
+            return Err("a new partition did not appear".into());
+        }
         note("creating the partitions");
         self.pause(1.0);
         let work = self.dir.join("work");
@@ -502,11 +508,11 @@ impl Platform for Sim {
         progress(used, used);
         Ok(())
     }
-    fn erase_unfinished(&self, disk: &Disk, note: Note) -> Result<(), String> {
+    fn erase_unfinished(&self, disk: &Disk, note: Note) -> Result<(), DriveError> {
         let now = self.disks();
-        let cur = now.iter().find(|d| d.id == disk.id).ok_or("the disk is no longer there")?;
+        let cur = now.iter().find(|d| d.id == disk.id).ok_or(DriveError::nothing_written("the disk is no longer there"))?;
         if !cur.same_as(disk) || !(cur.is_unfinished() || cur.stopped_beside()) {
-            return Err("the drive no longer holds an unfinished installation".into());
+            return Err(DriveError::nothing_written("the drive no longer holds an unfinished installation"));
         }
         note("erasing the unfinished installation");
         self.pause(1.0);

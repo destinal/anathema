@@ -134,7 +134,69 @@ fn a_swapped_disk_is_not_erased() {
     let f = st.app.backend.state(|s| s.install.failure.clone()).unwrap();
     assert!(!f.disk_erased);
     assert!(f.text.contains("Nothing was erased"), "{}", f.text);
+    assert!(said_about_the_drive(&st).iter().all(|s| !s.contains("already") && !s.contains("no system")), "{:?}", said_about_the_drive(&st));
     assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0);
+}
+
+/// Starts an installation on the first drive that fails while the drive is prepared.
+fn failed_start(scenario: &str) -> Stage {
+    let mut st = stage(scenario);
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    assert!(st.click("Install…"));
+    st.step_dt(vec![], 2.5);
+    assert!(st.click("Erase and install"));
+    st.wait("the failure", |s| s.install.phase == Phase::Failed).unwrap();
+    st
+}
+
+/// Everything the installer says about whether the drive was erased, on every screen that says it.
+fn said_about_the_drive(st: &Stage) -> Vec<String> {
+    let f = st.app.snap.install.failure.clone();
+    let mut v = vec![st.app.failed_note().to_string(), st.app.stopped_note().to_string(), st.app.stop_question(), st.app.power_question().to_string(), anathema_installer::screens::failure_words(f.as_ref()).1];
+    v.extend(f.map(|f| format!("{} {}", f.text, f.hint)));
+    v
+}
+
+#[test]
+fn a_drive_that_was_not_written_to_is_never_called_erased() {
+    let mut st = failed_start("speed=900,prepare=early");
+    assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0);
+    for round in ["failed", "stopped"] {
+        assert!(!st.app.snap.install.failure.as_ref().unwrap().disk_erased);
+        for s in said_about_the_drive(&st) {
+            assert!(!s.contains("erased") && !s.contains("no system"), "{round}: {s}");
+        }
+        assert!(st.app.failed_note().starts_with("Nothing on the drive was changed") && st.app.stopped_note().starts_with("Nothing on the drive was changed"));
+        assert_eq!(st.app.power_question(), "Nothing on this PC has been changed.");
+        st.app.backend.send(Cmd::InstallStop);
+        st.wait("the stop", |s| s.install.phase == Phase::Stopped).unwrap();
+    }
+}
+
+#[test]
+fn a_drive_that_may_have_been_written_to_is_never_called_untouched() {
+    let untouched = |s: &str| s.contains("Nothing on") || s.contains("Nothing was") || s.contains("nothing on");
+    let check = |st: &Stage, when: &str| {
+        let f = st.app.snap.install.failure.clone().unwrap();
+        assert!(f.disk_erased, "{when}: {f:?}");
+        for s in said_about_the_drive(st) {
+            assert!(!untouched(&s), "{when}: {s}");
+        }
+    };
+    let mut st = failed_start("speed=900,prepare=late");
+    assert_eq!(st.sim.erased.load(Ordering::SeqCst), 1);
+    assert_eq!(st.app.snap.install.failure.as_ref().unwrap().hint, "The drive may already have been erased.");
+    check(&st, "after the first attempt");
+    // "Try again", and now the first look refuses the drive: that attempt writes nothing, but the one before it did
+    st.sim.swap_disk();
+    st.app.backend.send(Cmd::InstallRetry);
+    st.wait("the refusal", |s| s.install.phase == Phase::Failed && s.install.failure.as_ref().is_some_and(|f| f.code == "prepare-check")).unwrap();
+    assert_eq!(st.sim.erased.load(Ordering::SeqCst), 1);
+    check(&st, "after the second attempt");
+    st.app.backend.send(Cmd::InstallStop);
+    st.wait("the stop", |s| s.install.phase == Phase::Stopped).unwrap();
+    check(&st, "after the stop");
 }
 
 #[test]
@@ -685,6 +747,7 @@ fn an_unfinished_installation_can_be_erased_after_a_confirmation_and_nothing_els
     assert_eq!(st.app.backend.state(|s| s.start_over.clone()), StartOver::Done("sdb".into()));
     assert_eq!(st.sim.unfinished_erased.load(Ordering::SeqCst), 1);
     assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0, "no whole-drive erase happened");
+    assert!(st.app.power_question().starts_with("What the installer already changed"), "{}", st.app.power_question());
     assert!(log_text(&st).contains("erasing the unfinished installation on"));
 }
 
@@ -759,6 +822,7 @@ fn a_stopped_installation_also_leaves_its_log_on_the_stick() {
     st.step_dt(vec![], 2.5);
     assert!(st.click("Stop"));
     st.wait("the stop", |s| s.install.phase == Phase::Stopped).unwrap();
+    assert!(st.app.stopped_note().starts_with("The drive was erased") && st.app.power_question().starts_with("The drive was erased"));
     st.wait("the copy", |s| s.install.log_copy.is_some()).unwrap();
     let saved = st.sim.saved_logs.lock().unwrap().clone();
     assert_eq!(saved.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), vec!["stopped"]);

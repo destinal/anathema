@@ -4,7 +4,7 @@
 use crate::core::{self, CoreEvent, Running};
 use crate::eta::{self, Estimator};
 use crate::model::*;
-use crate::platform::{JoinError, Platform, Target};
+use crate::platform::{DriveError, JoinError, Platform, Target};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -907,8 +907,8 @@ fn install(sh: &Arc<Shared>, disk: Option<Disk>) {
         Err(stage) => {
             let (code, text, hint) = run.last_error.lock().unwrap().take().unwrap_or_else(|| ("unknown".into(), "the installation stopped".into(), String::new()));
             sh.log("error", format!("installation failed in \"{stage}\": {text}"));
-            let erased = sh.target.lock().unwrap().is_some() || stage != "prepare-check";
             sh.set(|s| {
+                let erased = s.written.contains(&disk.key());
                 for st in s.install.stages.iter_mut().filter(|st| st.state == StageState::Active) {
                     st.state = StageState::Failed;
                 }
@@ -919,6 +919,23 @@ fn install(sh: &Arc<Shared>, disk: Option<Disk>) {
             save_log(sh, "stopped");
         }
     }
+}
+
+/// Does something that may write to `disk`, and keeps the list of drives that may have been written to (`State::written`)
+/// right: the drive is in it from before the first write, also should this never come back.
+fn writing<T>(sh: &Arc<Shared>, disk: &Disk, f: impl FnOnce() -> Result<T, DriveError>) -> Result<T, DriveError> {
+    let earlier = sh.set(|s| {
+        let earlier = s.written.contains(&disk.key());
+        if !earlier {
+            s.written.push(disk.key());
+        }
+        earlier
+    });
+    let r = f();
+    if !earlier && r.as_ref().is_err_and(|e| !e.written) {
+        sh.set(|s| s.written.retain(|k| *k != disk.key()));
+    }
+    r
 }
 
 fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
@@ -945,7 +962,9 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
                 }
         });
         if !same {
-            return Err(fail("prepare-check", format!("The {} ({}) is not the one that was chosen any more: it was removed, replaced or changed. Nothing was erased.", disk.friendly(), disk.model), "Choose the drive again."));
+            // "Try again" after an attempt that got as far as writing ends here too: the drive is not what it was then
+            let erased = if sh.state.lock().unwrap().written.contains(&disk.key()) { "An earlier attempt may already have erased it." } else { "Nothing was erased." };
+            return Err(fail("prepare-check", format!("The {} ({}) is not the one that was chosen any more: it was removed, replaced or changed. {erased}", disk.friendly(), disk.model), "Choose the drive again."));
         }
         let macos = *sh.macos_size.lock().unwrap();
         let layout = match &place {
@@ -954,7 +973,10 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
         }
         .ok_or_else(|| fail("prepare-check", "The drive is too small for the size that was chosen.".into(), ""))?;
         sh.log("info", format!("layout: macOS {}, build area {}", human_size(layout.macos), human_size(layout.scratch)));
-        let t = sh.platform.prepare_target(disk, layout, &place, &note).map_err(|e| fail("prepare", format!("The drive could not be prepared: {e}."), "The drive may already have been erased."))?;
+        let t = writing(sh, disk, || sh.platform.prepare_target(disk, layout, &place, &note)).map_err(|e| {
+            let written = sh.state.lock().unwrap().written.contains(&disk.key());
+            fail("prepare", format!("The drive could not be prepared: {}.", e.text), if written { "The drive may already have been erased." } else { "" })
+        })?;
         *sh.target.lock().unwrap() = Some(t.clone());
         run.end("prepare");
         t
@@ -1072,7 +1094,7 @@ fn erase_unfinished(sh: &Arc<Shared>, disk: Disk) {
     sh.set(|s| s.start_over = StartOver::Running(disk.id.clone()));
     sh.log("info", format!("erasing the unfinished installation on {} ({}) was confirmed on the screen", disk.model, human_size(disk.size)));
     let note = |t: &str| sh.log("info", t.to_string());
-    match sh.platform.erase_unfinished(&disk, &note) {
+    match writing(sh, &disk, || sh.platform.erase_unfinished(&disk, &note)).map_err(|e| e.text) {
         Ok(()) => {
             let d = sh.platform.disks();
             sh.set(|s| {

@@ -988,8 +988,7 @@ impl App {
                 w::notice(ui, Tone::Warn, f.0, &f.1, |_| {});
             }
             Phase::Stopped => {
-                let text = if matches!(i.place, Place::Beside(_)) { "The space that was set aside for macOS is empty and has no system on it. Everything else on the drive is as it was. To install, start this PC from the installer again." } else { "The drive was erased and has no system on it. To install, start this PC from the installer again." };
-                w::notice(ui, Tone::Note, "You stopped the installation.", text, |_| {});
+                w::notice(ui, Tone::Note, "You stopped the installation.", self.stopped_note(), |_| {});
             }
             _ => {
                 let line = match i.active() {
@@ -1049,9 +1048,7 @@ impl App {
         if i.phase == Phase::Running {
             w::para(ui, Type::Body, INK2, "Keep this PC awake and plugged in. Nothing more is needed from you until it is done.");
         } else if failed {
-            let erased = i.failure.as_ref().is_some_and(|f| f.disk_erased);
-            let beside = matches!(i.place, Place::Beside(_));
-            w::para(ui, Type::Small, MUTED, if erased && beside { "The space set aside for macOS has no system in it yet. Everything else on the drive is as it was. What was downloaded and finished is kept." } else if erased { "The drive has been erased and has no system on it yet. What was downloaded and finished is kept." } else { "Nothing on the drive was changed." });
+            w::para(ui, Type::Small, MUTED, self.failed_note());
         }
         if let Some(Ok(_)) = &i.log_copy {
             w::para(ui, Type::Small, MUTED, "A copy of the log is on the installer’s USB drive, in the folder called logs. It has no passwords in it.");
@@ -1215,6 +1212,7 @@ pub fn failure_words(f: Option<&Failure>) -> (&'static str, String, &'static str
         "fetch" => ("macOS couldn’t be downloaded from Apple.", format!("Check your internet connection, then try again.{kept}"), "Try again", Act::Retry),
         "space" => ("There isn’t enough free space.", "The drive is smaller than this installation needs. Choose another drive.".into(), "Choose another drive", Act::ChooseAgain),
         "assets" | "translator" => ("This installer is missing some files it needs.", "Make the installer’s USB drive again from a fresh download.".into(), "Try again", Act::Retry),
+        "prepare-check" if f.is_some_and(|f| f.disk_erased) => ("The drive was removed or changed.", "It may already have been erased. Choose the drive again.".into(), "Choose another drive", Act::ChooseAgain),
         "prepare-check" => ("The drive was removed or changed.", "Nothing was erased. Choose the drive again.".into(), "Choose another drive", Act::ChooseAgain),
         "prepare" | "disk" | "write" => ("That drive couldn’t be used.", "Try again, or choose another drive. The drive may be faulty.".into(), "Try again", Act::Retry),
         "" | "failed" | "aot" | "core" => ("It stopped before it finished.", "Try again. It picks up where it stopped.".into(), "Try again", Act::Retry),

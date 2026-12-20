@@ -487,6 +487,9 @@ impl Disk {
             None => format!("{} {kind}", human_size(self.size)),
         }
     }
+    pub fn key(&self) -> DriveKey {
+        (self.id.clone(), self.generation.clone())
+    }
     /// The same physical disk as `other`, as far as the kernel can tell.
     pub fn same_as(&self, other: &Disk) -> bool {
         self.id == other.id && self.serial == other.serial && self.size == other.size && self.model == other.model && self.generation == other.generation
@@ -686,7 +689,7 @@ pub struct Failure {
     pub code: String,
     pub text: String,
     pub hint: String,
-    /// the disk had already been erased when it happened
+    /// something may have been written to the disk by then, in this attempt or an earlier one (`State::written`)
     pub disk_erased: bool,
 }
 
@@ -769,6 +772,9 @@ impl Log {
     }
 }
 
+/// A drive for as long as it stays plugged in: the kernel's name and `generation`.
+pub type DriveKey = (String, String);
+
 /// Erasing a drive that holds only an unfinished installation ("Start over"), by the drive's id.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum StartOver {
@@ -781,6 +787,10 @@ pub enum StartOver {
 // ---- everything ------------------------------------------------------------------------------------------
 pub struct State {
     pub start_over: StartOver,
+    /// The drives this installer may have written to since it started. A drive is in here before the first step that
+    /// could write, and goes out again only when it is known that nothing was written. Every sentence about whether a
+    /// drive was erased asks this list.
+    pub written: Vec<DriveKey>,
     pub net: NetState,
     pub hw: HwCheck,
     pub licence: Licence,
@@ -797,7 +807,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { start_over: StartOver::Idle, net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), log: Log::default(), events: VecDeque::new(), next_event: 0 }
+        State { start_over: StartOver::Idle, written: vec![], net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), log: Log::default(), events: VecDeque::new(), next_event: 0 }
     }
 }
 
