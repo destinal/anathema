@@ -3,10 +3,11 @@
 """Mains power of the test PC through a Matter smart plug (e.g. a Sonoff S61S), for unattended boot loops.
 
     power.py on|off [--reason TEXT]          switch (every switch is logged with time and reason)
-    power.py cycle [--off-secs 5] [--reason TEXT]
-    power.py poweroff [--off-secs 5]         the lab's "off": cut mains for 5 s and leave the relay on. With the test
+    power.py cycle [--off-secs 120] [--reason TEXT]
+    power.py poweroff [--off-secs 120]       the lab's "off": cut mains and leave the relay on. With the test
                                              PC's AC recovery off it stays off (standby ~1 W) and Wake-on-LAN brings
-                                             it back (`power.py wake`); 3 s was too short on the XPS 8700
+                                             it back (`power.py wake`). With AC recovery on it starts. On the XPS 8700
+                                             31 s and 60 s were too short right after a shutdown, hence 120 s
     power.py state                           relay on/off and, if the plug measures it, power draw
     power.py power [--watch SECS]            power draw (W), voltage, current, energy
     power.py watch [--every SECS]            the lab's one sampler (labup.sh runs it): a fresh reading every few
@@ -391,7 +392,7 @@ def main():
     ap.add_argument("--lab", help="lab state directory (default $XHV_LAB)")
     ap.add_argument("--reason", default="manual")
     ap.add_argument("--force", action="store_true", help="switch on even after 3 silent boots in a row")
-    ap.add_argument("--off-secs", type=float, default=5.0)
+    ap.add_argument("--off-secs", type=float, default=120.0)
     ap.add_argument("--watch", type=float, default=0, help="state/power: keep sampling for this many seconds")
     ap.add_argument("--every", type=float, default=1.0, help="state/power --watch: seconds between samples")
     ap.add_argument("--mac")
