@@ -98,6 +98,7 @@ more than another entry.
 | `audit_token_t` by value, 16 private functions | `main` | |
 | `bool` results read as a whole register | #81 | `narrow_ret_test.c` |
 | private variadic Objective-C methods with a C format | #81 | `variadic_private_test.m` |
+| private variadic Objective-C methods whose selector is a plain method elsewhere, by class: prequelite's `execute:`, `fetch:`, `fetchObjectOfClass:sql:` (revisiond) | `main` | `objc_class_variadic_test.m` |
 | indirect results of C++ functions (x8) | `main` | `cxx_sret_test.cpp` |
 | register-argument entry points of libobjc and libswiftCore | `main` | `regarg_test.m`, `regarg_swift_test.swift` |
 | comm page reads, `mach_vm_map`'s packed arguments, lazy loading, saturating shifts | `main` | `commpage_test.c`, `mach_vm_map_test.c`, `lazy_load_test.c`, `satshift_test.c` |

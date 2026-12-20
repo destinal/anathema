@@ -922,6 +922,29 @@ static const varsel *find_varsel(const char *name) {
     return NULL;
 }
 
+/* Private variadic methods whose selector other classes use for plain ones, so they go by class as well (subclasses
+ * included). prequelite's queries (revisiond died in them): an NSString format, then its arguments. */
+static const struct { const char *cls; varsel v; } class_varsel[] = {
+    { "PQLConnection", { "execute:", 1, 1, 2 } },
+    { "PQLConnection", { "fetch:", 1, 1, 2 } },
+    { "PQLConnection", { "fetchObjectOfClass:sql:", 2, 2, 2 } },
+};
+
+static const varsel *find_class_varsel(u64 cls, const char *name) {
+    static const char *(*clsname)(u64);
+    static u64 (*superclass)(u64);
+    for (u64 i = 0; i < sizeof class_varsel / sizeof *class_varsel; i++) {
+        if (strcmp(class_varsel[i].v.sel, name)) continue;
+        if (!clsname) {
+            superclass = rt_sym("class_getSuperclass");
+            clsname = rt_sym("class_getName");
+        }
+        for (u64 c = cls; c; c = superclass(c))
+            if (!strcmp(clsname(c), class_varsel[i].cls)) return &class_varsel[i].v;
+    }
+    return NULL;
+}
+
 /* A method no table knows whose selector ends in "format:" and whose last argument is an object or a C string may take
  * variadic arguments for it: @encode does not say (storeuid: -[SSLogManager logLevel:inFunction:inFile:atLine:
  * withFormat:]). Whether this call has any shows in the format itself, see P_MAYFMT. Only for integer and pointer
@@ -957,7 +980,8 @@ static plan *make_plan(u64 cls, u64 sel) {
     p->sel = sel;
     p->kind = P_GENERIC;
     const char *sn = selname ? selname(sel) : NULL;
-    const varsel *vs = sn ? find_varsel(sn) : NULL;
+    const varsel *vs = sn ? find_class_varsel(cls, sn) : NULL;
+    if (!vs && sn) vs = find_varsel(sn);
     if (vs) {
         p->kind = !vs->fmt ? P_VAINT : vs->kind == 1 ? P_VACFMT : P_VAFMT;
         p->a = 2 + vs->fixed;
