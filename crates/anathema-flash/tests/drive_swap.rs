@@ -4,7 +4,7 @@
 
 use anathema_flash::disks::Disk;
 use anathema_flash::event::{Collect, Event, Failure, Sink};
-use anathema_flash::flow::{self, Env, WriteRequest};
+use anathema_flash::flow::{self, Env, Held, WriteRequest};
 use anathema_flash::identity::{self, Identity};
 use anathema_flash::safety::{self, Alike, Picked, Policy, Refusal};
 use anathema_flash::write::{Dest, FileDest, Target};
@@ -22,6 +22,8 @@ const POLICY: Policy = Policy { allow_fixed: false, image_len: 0 };
 struct Computer {
     drives: Vec<Disk>,
     done: Vec<String>,
+    /// how often drives were pulled and plugged in: a handle held before is no good after
+    plugs: u32,
 }
 
 type Shared = Arc<Mutex<Computer>>;
@@ -105,6 +107,19 @@ impl Target for Open {
     }
 }
 
+/// A handle held on a drive: it answers only while that drive stays plugged in, as on a real computer.
+struct Hold(Shared, u32, String);
+
+impl Held for Hold {
+    fn still_there(&self, d: &Disk) -> Result<(), String> {
+        let c = self.0.lock().unwrap();
+        if c.plugs != self.1 || d.path != self.2 {
+            return Err("unplugged".into());
+        }
+        Ok(())
+    }
+}
+
 /// When the drives are swapped.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum When {
@@ -136,11 +151,17 @@ fn run(dir: &Path, first: &[Disk], confirm: &str, when: When, then: &[Disk]) -> 
     let img = dir.join("image.img");
     fs::write(&img, vec![0x11; 300_000]).unwrap();
     let sha: String = Sha256::digest(fs::read(&img).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-    let c: Shared = Arc::new(Mutex::new(Computer { drives: first.to_vec(), done: vec![] }));
+    let c: Shared = Arc::new(Mutex::new(Computer { drives: first.to_vec(), ..Default::default() }));
+    let swap = |c: &Shared, then: &[Disk]| {
+        let mut c = c.lock().unwrap();
+        c.drives = then.to_vec();
+        c.plugs += 1;
+    };
     let list = || Ok(c.lock().unwrap().drives.clone());
+    let hold = |d: &Disk| -> Result<Box<dyn Held>, String> { Ok(Box::new(Hold(c.clone(), c.lock().unwrap().plugs, d.path.clone()))) };
     let release = |_: &Disk| {
         if when == When::BeforeOpen {
-            c.lock().unwrap().drives = then.to_vec();
+            swap(&c, then);
         }
         Ok(())
     };
@@ -148,11 +169,11 @@ fn run(dir: &Path, first: &[Disk], confirm: &str, when: When, then: &[Disk]) -> 
     let (c2, then2) = (c.clone(), then.to_vec());
     let mut sink = OnStep(move |step| {
         if (when, step) == (When::Hash, "verify-image") || (when, step) == (When::ReadBack, "readback") {
-            c2.lock().unwrap().drives = then2.clone();
+            swap(&c2, &then2);
         }
     });
     let req = WriteRequest { image: &img, sha256: &sha, picked: Picked::of(&first[0]), confirm, policy: POLICY };
-    let result = flow::write_disk(&Env { list: &list, release: &release, dest: &dest }, &req, &mut sink);
+    let result = flow::write_disk(&Env { list: &list, release: &release, dest: &dest, hold: &hold }, &req, &mut sink);
     let done = c.lock().unwrap().done.clone();
     Ran { result, done }
 }
@@ -222,6 +243,33 @@ fn an_identical_second_stick_is_told_apart() {
             assert!(!r.done.iter().any(|d| d == "clear" || d == "write"));
         }
     }
+}
+
+/// Windows: the attachment can stay the same over a swap (the device GUID comes from the drive's id, the media change
+/// count starts again), so a stick with the same serial number, one without any, and the same stick plugged in again
+/// all look like the one picked. Only the handle held since before the image check tells.
+#[test]
+fn a_swap_that_keeps_the_attachment_is_caught_by_the_held_handle() {
+    for (one, two, file) in [("SAME1", "SAME1", "b"), ("", "", "b"), ("AAA1", "AAA1", "a")] {
+        for when in [When::Hash, When::BeforeOpen] {
+            let t = tempfile::tempdir().unwrap();
+            let a = usb(t.path(), "PhysicalDrive2", "a", "Ultra", one, "guid.0");
+            let b = usb(t.path(), "PhysicalDrive2", file, "Ultra", two, "guid.0");
+            // they look the same to everything but the handle; `b` has the device path of `a` as Windows would give it
+            let b = Disk { path: a.path.clone(), ..b };
+            assert_eq!(a.identity(), b.identity());
+            let text = safety::confirm_text(std::slice::from_ref(&a), &a);
+            let r = run(t.path(), &[a.clone()], &text, when, &[b.clone()]);
+            assert_eq!(r.result.unwrap_err().code, "disk-changed", "serials {one:?} {two:?}, swapped at {when:?}");
+            assert!(untouched(&a), "serials {one:?} {two:?}, swapped at {when:?}");
+            assert!(!r.done.iter().any(|d| d == "clear" || d == "write"), "{:?}", r.done);
+        }
+    }
+    // and without a swap it is written
+    let t = tempfile::tempdir().unwrap();
+    let a = usb(t.path(), "PhysicalDrive2", "a", "Ultra", "", "guid.0");
+    run(t.path(), std::slice::from_ref(&a), "Ultra", When::Never, &[]).result.unwrap();
+    assert!(written(&a));
 }
 
 /// A system that gives no attachment: the serial number alone has to do, and without one the drive is not offered.
@@ -331,7 +379,7 @@ fn the_listing_says_what_to_type() {
     let all = vec![a, usb(t.path(), "sdc", "b", "Ultra", "BBB2", "6"), usb(t.path(), "sdd", "c", "Other", "", "7")];
     let mut sink = Collect::default();
     let list = || Ok(all.clone());
-    flow::list_disks(&Env { list: &list, release: &|_| Ok(()), dest: &|_| unreachable!() }, &POLICY, &mut sink).unwrap();
+    flow::list_disks(&Env { list: &list, release: &|_| Ok(()), dest: &|_| unreachable!(), hold: &flow::hold_nothing }, &POLICY, &mut sink).unwrap();
     let ev: Vec<_> = sink.0.lock().unwrap().iter().map(Event::to_json).collect();
     assert_eq!((ev[0]["confirm"].as_str(), ev[0]["serial"].as_str()), (Some("Ultra AAA1"), Some("AAA1")));
     assert_eq!(ev[1]["confirm"], "Ultra BBB2");
@@ -355,7 +403,7 @@ fn what_is_not_a_drive_is_not_written() {
     let list = || Ok(vec![stick.clone()]);
     let dest = |d: &Disk| -> Box<dyn Dest> { Box::new(FileDest { path: PathBuf::from(&d.path) }) };
     let req = WriteRequest { image: &img, sha256: &sha, picked: Picked::of(&stick), confirm: "Stick AAA1", policy: POLICY };
-    let f = flow::write_disk(&Env { list: &list, release: &|_| Ok(()), dest: &dest }, &req, &mut Collect::default()).unwrap_err();
+    let f = flow::write_disk(&Env { list: &list, release: &|_| Ok(()), dest: &dest, hold: &flow::hold_nothing }, &req, &mut Collect::default()).unwrap_err();
     assert_eq!(f.code, "disk-unknown");
     assert!(untouched(&stick));
 }

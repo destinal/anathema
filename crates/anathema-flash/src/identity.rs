@@ -11,7 +11,11 @@ pub struct Identity {
     /// as the drive reports it; empty when it reports none
     pub serial: String,
     /// Linux: `diskseq`. macOS: the I/O registry entry of the drive. Windows: the device GUID and how often its media was
-    /// changed. Empty when the system does not say.
+    /// changed. Empty when the system does not say. On Linux and macOS it is new with every plug-in. On Windows it is not:
+    /// the GUID is made from the drive's own id where it has one (`STORAGE_DEVICE_NUMBER_EX`, whose `Flags` say when it
+    /// is random instead), and the count starts again with the device, so the same stick plugged in again, or another
+    /// with the same serial number, can have the same value (seen on Windows 11). The count only tells cards in one
+    /// reader apart. A swap on Windows is caught by `flow::Held` instead.
     pub attachment: String,
     pub size: u64,
     pub model: String,

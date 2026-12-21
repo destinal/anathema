@@ -55,7 +55,7 @@ impl Refusal {
             Refusal::Internal => "That drive is inside this computer. Only USB drives and cards can be used.".into(),
             Refusal::TooSmall { need } => format!("That drive is too small: it needs at least {:.1} GB.", *need as f64 / 1e9),
             Refusal::Gone => "That drive is not plugged in any more.".into(),
-            Refusal::Changed => "The drive that is plugged in now is not the one you picked.".into(),
+            Refusal::Changed => "The drive was unplugged, or the one plugged in now is not the one you picked.".into(),
             Refusal::NotAlone(Alike::NoSerial) => "This drive has no serial number, so it can't be told apart from the other drives plugged in. Leave only this one plugged in.".into(),
             Refusal::NotAlone(Alike::SameSerial) => "Another drive reports the same serial number as this one. Leave only this one plugged in.".into(),
             Refusal::Unidentified => "This computer can't tell that drive apart from another one, so it was not touched.".into(),

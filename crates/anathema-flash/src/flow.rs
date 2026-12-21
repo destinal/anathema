@@ -16,7 +16,54 @@ pub struct Env<'a> {
     pub list: &'a dyn Fn() -> Result<Vec<Disk>, String>,
     pub release: &'a dyn Fn(&Disk) -> Result<(), String>,
     pub dest: &'a dyn Fn(&Disk) -> Box<dyn Dest>,
+    /// Keeps hold of the picked drive while the image is checked (`Held`).
+    pub hold: &'a dyn Fn(&Disk) -> Result<Box<dyn Held>, String>,
 }
+
+/// A handle on the picked drive, taken before the image check and asked again before anything on the drive is changed.
+/// It answers only while the drive it was taken on stays plugged in, also when the same stick or one that looks the
+/// same (serial number, model, size) comes back: that one is a new device, and a handle never moves to a new device.
+/// This is what catches a swap where the attachment does not change (Windows, see `identity::Identity::attachment`).
+pub trait Held {
+    /// Ok while the drive it was taken on is still plugged in and is the one at `d.path`.
+    fn still_there(&self, d: &Disk) -> Result<(), String>;
+}
+
+struct Nothing;
+impl Held for Nothing {
+    fn still_there(&self, _: &Disk) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// For systems whose attachment changes with every plug-in (Linux `diskseq`, the macOS registry entry), and for tests.
+pub fn hold_nothing(_: &Disk) -> Result<Box<dyn Held>, String> {
+    Ok(Box::new(Nothing))
+}
+
+#[cfg(windows)]
+fn system_hold(d: &Disk) -> Result<Box<dyn Held>, String> {
+    struct Handle(std::fs::File, String);
+    impl Held for Handle {
+        fn still_there(&self, d: &Disk) -> Result<(), String> {
+            if d.path != self.1 {
+                return Err("it has another device path now".into());
+            }
+            // Once a drive is pulled, its disk driver fails every request on the handles still open to it, and those
+            // handles stay with the removed device when it comes back ("Handling an IRP_MN_SURPRISE_REMOVAL Request",
+            // learn.microsoft.com/windows-hardware/drivers/kernel/handling-an-irp-mn-surprise-removal-request).
+            crate::identity::of_handle(&self.0).map(|_| ()).map_err(|e| format!("it was unplugged ({e})"))
+        }
+    }
+    use std::os::windows::fs::OpenOptionsExt;
+    // no access to what is on it (CreateFileW with dwDesiredAccess 0), so it is no administrator's handle and does not
+    // stand in the way of the writer's
+    let f = std::fs::OpenOptions::new().access_mode(0).share_mode(3).open(&d.path).map_err(|e| e.to_string())?;
+    Ok(Box::new(Handle(f, d.path.clone())))
+}
+
+#[cfg(not(windows))]
+use hold_nothing as system_hold;
 
 fn system_dest(d: &Disk) -> Box<dyn Dest> {
     Box::new(Device { disk: d.clone() })
@@ -28,7 +75,7 @@ impl Env<'static> {
         if let Some(p) = std::env::var_os("ANATHEMA_FLASH_FAKE_DISK").filter(|v| !v.is_empty()) {
             return fake_env(PathBuf::from(p));
         }
-        Env { list: &disks::list, release: &disks::release, dest: &system_dest }
+        Env { list: &disks::list, release: &disks::release, dest: &system_dest, hold: &system_hold }
     }
 }
 
@@ -63,7 +110,7 @@ fn fake_env(path: PathBuf) -> Env<'static> {
         Box::new(fake::Stick { path: fake_path().expect("checked by list"), identity: d.identity() })
     }
     let _ = path;
-    Env { list: &list, release: &|_| Ok(()), dest: &dest }
+    Env { list: &list, release: &|_| Ok(()), dest: &dest, hold: &hold_nothing }
 }
 
 /// The file of `ANATHEMA_FLASH_FAKE_DISK` with the identity of a drive.
@@ -171,6 +218,11 @@ pub struct WriteRequest<'a> {
 /// come and go, so it is over before the drive is looked up. Nothing the front end said earlier is trusted, and neither
 /// is the name after the gate: what was opened is compared with what was picked before anything on it is changed.
 pub fn write_disk(env: &Env, req: &WriteRequest, out: &mut dyn Sink) -> Result<(), Failure> {
+    // taken before the image check, which is when sticks get swapped; nothing on the drive is changed by it
+    let held = (env.list)().map_err(|e| format!("listing the drives: {e}")).and_then(|all| {
+        let d = all.iter().find(|d| Picked::of(d) == req.picked).ok_or("the drive picked is not plugged in")?;
+        (env.hold)(d)
+    });
     let image = write::check_image(req.image, req.sha256, out)?;
     out.emit(Event::Step { id: "disks", title: "Checking the drive".into() });
     let fresh = (env.list)().map_err(|e| Failure::new("disks", format!("Could not list the drives: {e}"), "Run it again as administrator."))?;
@@ -181,6 +233,17 @@ pub fn write_disk(env: &Env, req: &WriteRequest, out: &mut dyn Sink) -> Result<(
     if d.system {
         return Err(refuse(Refusal::System));
     }
+    let still = |out: &mut dyn Sink| match &held {
+        Ok(h) => h.still_there(d).map_err(|e| {
+            out.emit(Event::Log(format!("the drive picked is not the one plugged in now: {e}")));
+            refuse(Refusal::Changed)
+        }),
+        Err(e) => {
+            out.emit(Event::Log(format!("the drive picked could not be held during the image check: {e}")));
+            Err(refuse(Refusal::Changed))
+        }
+    };
+    still(out)?;
     out.emit(Event::Step { id: "unmount", title: "Freeing the drive".into() });
     let busy = |e: String| Failure::new("unmount", format!("Could not free the drive: {e}"), "Close any window showing it, then try again.");
     (env.release)(d).map_err(busy)?;
@@ -194,6 +257,8 @@ pub fn write_disk(env: &Env, req: &WriteRequest, out: &mut dyn Sink) -> Result<(
             return Err(refuse(Refusal::Unidentified));
         }
     }
+    // asked again now that the writer's handle is open: the held drive was there all along, so that is what was opened
+    still(out)?;
     open.clear().map_err(|e| busy(e.to_string()))?;
     write::write_open(req.image, &image, dest.as_ref(), open, out)?;
     out.emit(Event::Next(NEXT_STEPS.iter().map(|s| s.to_string()).collect()));

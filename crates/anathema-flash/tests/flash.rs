@@ -212,7 +212,7 @@ fn run(fake: &Fake, image: &Path, sha: &str, picked: Picked, confirm: &str, p: P
         fake.opened.set(fake.opened.get() + 1);
         Box::new(Drive { file: fake.target.clone(), identity: d.identity() })
     };
-    let env = Env { list: &list, release: &release, dest: &dest };
+    let env = Env { list: &list, release: &release, dest: &dest, hold: &flow::hold_nothing };
     flow::write_disk(&env, &WriteRequest { image, sha256: sha, picked, confirm, policy: p }, &mut Collect::default())
 }
 
