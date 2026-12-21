@@ -7,7 +7,7 @@ use anathema_xboot::patches::{
     patch_jmp_rel32, patch_pci_10bit_tags, patch_tsc_ratio_site, patch_xhci_intx, prepare_commpage_enter_blob,
     prepare_loadkexts_blob, relocate_marker_cave, relocate_marker_cave_in_place, relocate_placeholder, Patch,
     PatchOutcome, AMD_PATCHES, AMFI_STANDIN_PATCHES, COMMPAGE_ENTER_PLACEHOLDER, CSR_INTERNAL_PATCHES,
-    EARLY_VM_PATCHES, KEXTD_BUSY_PATCHES, LOADKEXTS_PLACEHOLDER, LOG_PA, MARKER_CAVE_MAX, NOKEXT_PATCHES,
+    EARLY_VM_PATCHES, ENT_GATE_PATCHES, KEXTD_BUSY_PATCHES, LOADKEXTS_PLACEHOLDER, LOG_PA, MARKER_CAVE_MAX, NOKEXT_PATCHES,
     vm_patches, LOCK_PANIC_TIMEOUT, LOCK_PANIC_TIMEOUT_PA, VM_LOCK_PANIC_PATCHES, VM_TIMEOUT_SHIFT, WORK_INTERVAL_PATCHES,
 };
 
@@ -115,6 +115,7 @@ fn static_patch_tables_are_consistent_and_non_overlapping() {
         ("KEXTD_BUSY_PATCHES", KEXTD_BUSY_PATCHES),
         ("WORK_INTERVAL_PATCHES", WORK_INTERVAL_PATCHES),
         ("CSR_INTERNAL_PATCHES", CSR_INTERNAL_PATCHES),
+        ("ENT_GATE_PATCHES", ENT_GATE_PATCHES),
         ("VM_LOCK_PANIC_PATCHES", VM_LOCK_PANIC_PATCHES),
     ] {
         assert!(!table.is_empty(), "{name} should not be empty");
@@ -243,6 +244,36 @@ fn csr_internal_patch_stacks_on_the_csrctl_standin() {
     assert_eq!(apply_patch_in_buf(&mut buf, standin.va, opt_in), PatchOutcome::Applied);
     // mov edx, 0x12: allow-unrestricted-fs (0x2) | allow-apple-internal (0x10)
     assert_eq!(&buf[..5], &[0xba, 0x12, 0x00, 0x00, 0x00]);
+}
+
+// anx_ent_gate re-tightens the csops DER-entitlements op the AMFI stand-in opens. It must target the same
+// site, and its effect must be exactly the inverse of the stand-in: restore the kernel's native
+// `andl $CS_SIGNED,%edx ; je ENOENT` gate so only CS_SIGNED (platform/trust-cache) code reads its entitlements.
+#[test]
+fn ent_gate_retightens_the_csops_entitlements_standin() {
+    let gate = &ENT_GATE_PATCHES[0];
+    let standin = AMFI_STANDIN_PATCHES
+        .iter()
+        .find(|p| p.va == gate.va)
+        .expect("the ent gate re-tightens the same csops site the entitlements stand-in opens");
+    // the stand-in reads the kernel's je and leaves it nop'd; the gate must read that nop and restore the je
+    assert_eq!(gate.expect, standin.replace, "ent gate expect must be the stand-in's nop'd bytes");
+    assert_eq!(gate.replace, standin.expect, "ent gate must restore the kernel's original bytes");
+    // boot order on a kernel the stand-in already nop'd (the xkernel is patched the same on disk): the stand-in
+    // is a no-op (AlreadyApplied), then the gate restores the je
+    let mut buf = standin.replace.to_vec();
+    assert_eq!(apply_patch_in_buf(&mut buf, standin.va, standin), PatchOutcome::AlreadyApplied);
+    assert_eq!(apply_patch_in_buf(&mut buf, gate.va, gate), PatchOutcome::Applied);
+    // and on a kernel still holding the original je (no on-disk patch): stand-in nops it, then the gate restores
+    let mut raw = standin.expect.to_vec();
+    assert_eq!(apply_patch_in_buf(&mut raw, standin.va, standin), PatchOutcome::Applied);
+    assert_eq!(apply_patch_in_buf(&mut raw, gate.va, gate), PatchOutcome::Applied);
+    // both paths end at: andl $0x20000000,%edx (CS_SIGNED) ; je rel32 (to ENOENT)
+    let gated = [0x81, 0xe2, 0x00, 0x00, 0x00, 0x20, 0x0f, 0x84, 0xf3, 0x03, 0x00, 0x00];
+    assert_eq!(buf, gated);
+    assert_eq!(raw, gated);
+    // the CS_SIGNED immediate the gate hinges on, so a mis-edit to a different flag is caught
+    assert_eq!(&gate.replace[1..6], &[0xe2, 0x00, 0x00, 0x00, 0x20]);
 }
 
 #[test]

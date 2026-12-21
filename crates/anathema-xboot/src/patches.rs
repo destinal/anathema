@@ -536,6 +536,25 @@ pub const CSR_INTERNAL_PATCHES: &[Patch] = &[Patch {
     why: "csrctl: programs are also told allow-apple-internal",
 }];
 
+// opt-in (boot arg anx_ent_gate=1, default off), applied after AMFI_STANDIN_PATCHES since it re-tightens the
+// csops entitlements stub that stand-in opens. AMFI_STANDIN_PATCHES nops the kernel's `andl $CS_SIGNED,%edx;
+// je ENOENT` gate at _csops+0xa34 (the CS_OPS_DER_ENTITLEMENTS op, 0x7fe1c4) so every program could read its
+// DER entitlements while nothing marked processes CS_SIGNED. The trust-cache platform mark (AnathemaAMFI,
+// anx_tc_platform) now ORs CS_SIGNED into p_csflags for trust-cache code only, so restoring that native je
+// makes csops hand back DER entitlements to platform/trust-cache code alone. In Anathema nothing else sets
+// CS_SIGNED in p_csflags, so CS_SIGNED here means exactly csproc_get_platform_binary(proc): platform code is
+// unaffected (still reads its own entitlements), while non-platform ad-hoc code reads none. A userspace daemon
+// like tccd that queries a client's entitlements through SecTask -> csops then sees an ad-hoc program that
+// merely declares com.apple.private.tcc.* (or any private entitlement) as not holding it. This TIGHTENS a
+// check and depends on the platform mark being on; with it off, platform code is withheld too (boot risk).
+// expect = the stand-in's replace (the nop), replace = the kernel's original je, so this reverses that stub.
+pub const ENT_GATE_PATCHES: &[Patch] = &[Patch {
+    va: 0xffff_ff80_007f_e1be,
+    expect: &[0x81, 0xe2, 0x00, 0x00, 0x00, 0x20, 0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+    replace: &[0x81, 0xe2, 0x00, 0x00, 0x00, 0x20, 0x0f, 0x84, 0xf3, 0x03, 0x00, 0x00],
+    why: "anx_ent_gate: csops hands back DER entitlements only to platform/trust-cache (CS_SIGNED) code, so an ad-hoc program declaring a private entitlement (e.g. com.apple.private.tcc.*) reads none",
+}];
+
 // applied only under a hypervisor (CPUID.1:ECX bit 31, the same test that adds slto_us). xnu's x86 spin limit for
 // lck_rw, lck_mtx interlocks, hw_lock_t/hw_lock_bit_t, hw_lck_ptr and hw_wait_while_equals is the __DATA global
 // `uint64_t _Atomic lock_panic_timeout = 0xf000000` TSC ticks (osfmk/i386/locks_i386.c): about 70 ms at 3.6 GHz.
