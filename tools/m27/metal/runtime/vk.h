@@ -120,6 +120,16 @@ public:
 	void giveUpload(AnaAlloc &a);
 	std::mutex uploadLock;
 	std::vector<AnaAlloc> uploadPool;
+	// host memory of buffers over client memory (newBufferWithBytesNoCopy): WindowServer makes one or two per command
+	// buffer while a window scrolls, and on Venus a new host-visible allocation made, mapped and freed each time took
+	// ~10 ms. Kept by size in 1 MiB steps, up to kRecycleMax bytes (plist Recycle = false: the old way)
+	static constexpr uint64_t kRecycleStep = 1ull << 20, kRecycleMax = 128ull << 20;
+	bool takeRecycled(uint64_t n, AnaAlloc &out);
+	void giveRecycled(AnaAlloc &a);
+	std::vector<AnaAlloc> recPool; // under uploadLock
+	uint64_t recPooled = 0;
+	std::atomic<uint32_t> recMade{0}, recReused{0}; // logs
+	VkDeviceAddress subAddress(const AnaAlloc &a, const VkBufferDeviceAddressInfo &da);
 	void free(AnaAlloc &a);
 	// a zeroed, never written 64 KiB buffer: the address of unbound buffer slots, so that no access through them
 	// reaches address 0 even when a driver runs a load the bounds check skips (lavapipe did, RT-1-20)

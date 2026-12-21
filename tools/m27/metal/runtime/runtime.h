@@ -18,8 +18,9 @@
 // a Vulkan buffer that lives until its last user (a buffer object or an in-flight command buffer) lets go
 struct AnaMem {
 	AnaAlloc a;
+	bool recycled = false; // from AnaVk::takeRecycled: goes back there
 	explicit AnaMem(const AnaAlloc &x) : a(x) {}
-	~AnaMem() { AnaVk::get()->free(a); }
+	~AnaMem() { recycled ? AnaVk::get()->giveRecycled(a) : AnaVk::get()->free(a); }
 };
 using AnaMemRef = std::shared_ptr<AnaMem>;
 
@@ -96,5 +97,8 @@ NSError *anaError(NSString *domain, NSInteger code, NSString *fmt, ...) NS_FORMA
 // blits and CPU reads/writes, to see what a system client (WindowServer) does with the layer; the first 400 events
 // (or the number given instead of 1), then every power of two
 extern bool gTraceRes;
+// plist Recycle (default on): memory of buffers over client memory and images of linear textures over them are kept and
+// used again (AnaVk::takeRecycled, texture.mm); false: made and freed every time, for comparisons
+extern bool gRecycle;
 void anaTraceRes(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 const char *anaTexDesc(id t); // "#n 64x64 fmt 80 usage 3 shared iosurface 12" (a per-texture number)

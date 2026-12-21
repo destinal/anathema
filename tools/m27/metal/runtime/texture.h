@@ -29,11 +29,15 @@ struct AnaImage {
 	AnaAlloc twin;
 	// twinLost: the driver gave the twin up and shows nothing of this surface until it hears that the pages are right again
 	bool twinSet = false, noTwin = false, twinLost = false;
+	// a linear texture's image (gRecycle): goes back to texture.mm's pool instead of being destroyed
+	bool recycle = false;
+	uint32_t createFlags = 0;
 	~AnaImage();
 };
 
 @interface AnaTexture : AnaObject <MTLTexture>
 - (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLTextureDescriptor *)desc surface:(IOSurfaceRef)surf plane:(NSUInteger)plane;
+- (instancetype)initLinearWithDevice:(AnaDevice *)d descriptor:(MTLTextureDescriptor *)desc; // over a buffer: image may be recycled
 - (std::shared_ptr<AnaImage>)img;
 - (const AnaFormat *)format;
 - (uint32_t)baseLevel;

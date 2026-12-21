@@ -7,11 +7,49 @@
 #import "texture.h"
 #import "encoders.h"
 #include "twin.h"
+#include "calltimes.h"
 #include <algorithm>
+
+// linear textures over a buffer come and go with their buffers, one or two per command buffer while WindowServer
+// scrolls a window; a new image cost a vkCreateImage, an allocation and a clear that waits for the queue (all the GPU
+// work before it). Their images are kept by shape and handed out again. A kept image is in GENERAL already and is
+// filled from the buffer before every use (uploadSurfaceIn), so nothing of its old contents shows.
+struct RecImage {
+	VkImage image;
+	VkDeviceMemory mem;
+	uint64_t bytes;
+};
+using RecKey = std::tuple<int, uint32_t, uint32_t, uint32_t, uint32_t>; // vk format, usage, create flags, width, height
+static std::mutex gRecImagesLock;
+static std::multimap<RecKey, RecImage> gRecImages;
+static uint64_t gRecImageBytes;
+static constexpr uint64_t kRecImageMax = 128ull << 20;
+static std::atomic<uint32_t> gRecImageMade{0}, gRecImageReused{0};
+
+static int anaStepClear()
+{
+	static const int id = anaStepId("texture: clear and wait (immediate)");
+	return id;
+}
+
+static RecKey recKey(const AnaImage *im)
+{
+	return {(int)im->vkFormat, im->usage, im->createFlags, im->extent.width, im->extent.height};
+}
 
 AnaImage::~AnaImage()
 {
+	ANA_STEP("texture: image destroyed or kept");
 	AnaVk *vk = AnaVk::get();
+	if (recycle && image && mem && !surface) {
+		std::lock_guard<std::mutex> g(gRecImagesLock);
+		if (gRecImageBytes + bytes <= kRecImageMax) {
+			gRecImages.insert({recKey(this), {image, mem, bytes}});
+			gRecImageBytes += bytes;
+			image = VK_NULL_HANDLE;
+			mem = VK_NULL_HANDLE;
+		}
+	}
 	if (image) vk->vkDestroyImage(vk->dev, image, nullptr);
 	if (mem) vk->vkFreeMemory(vk->dev, mem, nullptr);
 	if (readback.buf) vk->free(readback);
@@ -131,6 +169,13 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 	BOOL _framebufferOnly;
 	AnaBuffer *_linearBuf; // linear texture over a buffer
 	NSUInteger _linearOff, _linearBpr;
+	BOOL _linearInit; // made by initLinearWithDevice with gRecycle: its image may come from the pool and goes back to it
+}
+
+- (instancetype)initLinearWithDevice:(AnaDevice *)d descriptor:(MTLTextureDescriptor *)desc
+{
+	_linearInit = gRecycle;
+	return [self initWithDevice:d descriptor:desc surface:nullptr plane:0];
 }
 
 - (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLTextureDescriptor *)desc surface:(IOSurfaceRef)surf plane:(NSUInteger)plane
@@ -188,7 +233,10 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 	_layers = layers;
 
 	VkFormatProperties fp{};
-	vk->vkGetPhysicalDeviceFormatProperties(vk->phys, _fmt->vk, &fp);
+	{
+		ANA_STEP("texture: vkGetPhysicalDeviceFormatProperties");
+		vk->vkGetPhysicalDeviceFormatProperties(vk->phys, _fmt->vk, &fp);
+	}
 	VkFormatFeatureFlags ff = fp.optimalTilingFeatures;
 	if (!ff) {
 		anaLog("newTexture: %s cannot hold pixel format %lu", vk->props.deviceName, (unsigned long)_pf);
@@ -272,31 +320,67 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 	ii.tiling = VK_IMAGE_TILING_OPTIMAL;
 	ii.usage = u;
 	ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	if (vk->vkCreateImage(vk->dev, &ii, nullptr, &img->image) != VK_SUCCESS) {
-		anaLog("newTexture: vkCreateImage failed (%lux%lux%lu format %lu, %lu samples)", (unsigned long)_width, (unsigned long)_height,
-		       (unsigned long)_depth, (unsigned long)_pf, (unsigned long)_samples);
-		return nil;
-	}
-	VkMemoryRequirements req;
-	vk->vkGetImageMemoryRequirements(vk->dev, img->image, &req);
-	int type = -1;
-	for (uint32_t i = 0; i < vk->memProps.memoryTypeCount; i++)
-		if ((req.memoryTypeBits & (1u << i)) && (vk->memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
-			type = (int)i;
-			break;
+	bool reused = false;
+	if (_linearInit && !surf && img->levels == 1 && img->layers == 1 && img->samples == 1 && img->extent.depth == 1) {
+		img->recycle = true;
+		img->createFlags = (uint32_t)ii.flags;
+		std::lock_guard<std::mutex> g(gRecImagesLock);
+		auto it = gRecImages.find(recKey(img.get()));
+		if (it != gRecImages.end()) {
+			img->image = it->second.image;
+			img->mem = it->second.mem;
+			img->bytes = it->second.bytes;
+			gRecImageBytes -= it->second.bytes;
+			gRecImages.erase(it);
+			reused = true;
 		}
-	for (uint32_t i = 0; type < 0 && i < vk->memProps.memoryTypeCount; i++)
-		if (req.memoryTypeBits & (1u << i))
-			type = (int)i;
-	VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-	mai.allocationSize = req.size;
-	mai.memoryTypeIndex = (uint32_t)type;
-	if (vk->vkAllocateMemory(vk->dev, &mai, nullptr, &img->mem) != VK_SUCCESS) {
-		anaLog("newTexture: out of memory (%llu bytes)", (unsigned long long)req.size);
-		return nil;
 	}
-	vk->vkBindImageMemory(vk->dev, img->image, img->mem, 0);
-	img->bytes = req.size;
+	if (img->recycle) {
+		const uint32_t k = reused ? ++gRecImageReused : ++gRecImageMade;
+		if (!reused && (k & (k - 1)) == 0) // 1, 2, 4, ...: a pool that does not fit the client shows here
+			anaLog("linear texture images: %u made, %u used again (%llu KiB kept)", k, gRecImageReused.load(),
+			       (unsigned long long)(gRecImageBytes >> 10));
+	}
+	if (!reused) {
+		bool created;
+		{
+			ANA_STEP("texture: vkCreateImage");
+			created = vk->vkCreateImage(vk->dev, &ii, nullptr, &img->image) == VK_SUCCESS;
+		}
+		if (!created) {
+			anaLog("newTexture: vkCreateImage failed (%lux%lux%lu format %lu, %lu samples)", (unsigned long)_width, (unsigned long)_height,
+			       (unsigned long)_depth, (unsigned long)_pf, (unsigned long)_samples);
+			return nil;
+		}
+		VkMemoryRequirements req;
+		{
+			ANA_STEP("texture: vkGetImageMemoryRequirements");
+			vk->vkGetImageMemoryRequirements(vk->dev, img->image, &req);
+		}
+		int type = -1;
+		for (uint32_t i = 0; i < vk->memProps.memoryTypeCount; i++)
+			if ((req.memoryTypeBits & (1u << i)) && (vk->memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+				type = (int)i;
+				break;
+			}
+		for (uint32_t i = 0; type < 0 && i < vk->memProps.memoryTypeCount; i++)
+			if (req.memoryTypeBits & (1u << i))
+				type = (int)i;
+		VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+		mai.allocationSize = req.size;
+		mai.memoryTypeIndex = (uint32_t)type;
+		bool got;
+		{
+			ANA_STEP("texture: vkAllocateMemory");
+			got = vk->vkAllocateMemory(vk->dev, &mai, nullptr, &img->mem) == VK_SUCCESS;
+		}
+		if (!got) {
+			anaLog("newTexture: out of memory (%llu bytes)", (unsigned long long)req.size);
+			return nil;
+		}
+		vk->vkBindImageMemory(vk->dev, img->image, img->mem, 0);
+		img->bytes = req.size;
+	}
 	if (surf) {
 		img->surface = (IOSurfaceRef)CFRetain(surf);
 		img->plane = (uint32_t)plane;
@@ -304,8 +388,10 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 	}
 	VkImage image = img->image;
 	VkImageAspectFlags asp = img->aspects;
-	// one layout for the image's whole life; new textures read as zero (deterministic, like new buffers)
-	vk->immediate([&](VkCommandBuffer cb) {
+	// one layout for the image's whole life; new textures read as zero (deterministic, like new buffers). A reused one is
+	// in that layout already and is overwritten from its buffer before any use
+	AnaStepTimer clearStep(anaStepClear());
+	if (!reused) vk->immediate([&](VkCommandBuffer cb) {
 		VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
 		b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 		b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;

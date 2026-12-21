@@ -3,6 +3,14 @@
 #import "runtime.h"
 #import "texture.h"
 #include <atomic>
+#include "calltimes.h"
+
+bool gRecycle = [] {
+	NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
+	bool on = !([pl[@"Recycle"] isKindOfClass:[NSNumber class]] && ![pl[@"Recycle"] boolValue]);
+	if (!on) anaLog("recycling off (plist Recycle): buffers over client memory and their linear textures are made new every time");
+	return on;
+}();
 
 @implementation AnaBuffer {
 	AnaMemRef _mem;
@@ -33,16 +41,19 @@
 	bool host = sm != MTLStorageModePrivate || noCopy;
 	AnaAlloc a;
 	std::string why;
-	if (!d.vk->alloc(len, host, a, &why)) {
-		anaLog("newBuffer(%lu): %s", (unsigned long)len, why.c_str());
+	const bool rec = noCopy && gRecycle;
+	if (rec ? !d.vk->takeRecycled(len, a) : !d.vk->alloc(len, host, a, &why)) {
+		anaLog("newBuffer(%lu): %s", (unsigned long)len, rec ? "out of memory" : why.c_str());
 		return nil;
 	}
 	_mem = std::make_shared<AnaMem>(a);
+	_mem->recycled = rec;
 	if (noCopy) {
 		// no host-memory import on Venus (R4.3.10): the client's pages are copied in at each commit that uses
 		// the buffer and back when the command buffer completes
 		_client = noCopy;
 		_dealloc = dealloc;
+		ANA_STEP("noCopy buffer: first copy in");
 		memcpy(a.map, noCopy, len);
 	} else if (host) {
 		if (bytes)
@@ -128,7 +139,7 @@
 		       (unsigned long)d.pixelFormat, (unsigned long)b);
 		return nil;
 	}
-	AnaTexture *t = [[AnaTexture alloc] initWithDevice:self.anaDevice descriptor:d surface:nullptr plane:0];
+	AnaTexture *t = [[AnaTexture alloc] initLinearWithDevice:self.anaDevice descriptor:d];
 	[t setLinearBuffer:self offset:o bytesPerRow:b];
 	return t;
 }

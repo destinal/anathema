@@ -1009,6 +1009,39 @@ static void textureCases(void)
 				}
 		result("tex-linear", ok && !bad, @"textures over buffers (pitch 128): %d of 2048 values wrong (textures %d %d)", bad, r != nil, w != nil);
 	}
+	// linear textures over client memory (newBufferWithBytesNoCopy, 1 MiB: past sub-allocation), made and dropped three
+	// times as WindowServer does while scrolling: the layer recycles their memory and images (plist Recycle), so each
+	// round must read its own bytes, never an earlier round's
+	{
+		__block int freed = 0;
+		int bad = 0, made = 0;
+		for (int round = 0; round < 3; round++) @autoreleasepool {
+			const NSUInteger W = 512, H = 512, len = W * H * 4;
+			void *mem = NULL;
+			if (posix_memalign(&mem, 16384, len)) break;
+			uint8_t *p = mem;
+			for (NSUInteger i = 0; i < len; i++) p[i] = (uint8_t)(i * 7 + round * 53);
+			id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:mem length:len options:MTLResourceStorageModeShared deallocator:^(void *q, NSUInteger l) {
+				free(q);
+				freed++;
+			}];
+			MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+			td.usage = MTLTextureUsageShaderRead;
+			td.storageMode = MTLStorageModeShared;
+			id<MTLTexture> r = [b newTextureWithDescriptor:td offset:0 bytesPerRow:W * 4];
+			id<MTLBuffer> out = [dev newBufferWithLength:16 * 16 * 16 options:MTLResourceStorageModeShared];
+			if (!b || !r || !runKernel(kernelNamed(@"k_read"), MTLSizeMake(16, 16, 1), @[r], @[], @[out])) continue;
+			made++;
+			const float *o = out.contents;
+			for (int y = 0; y < 16; y++)
+				for (int x = 0; x < 16; x++)
+					for (int c = 0; c < 4; c++)
+						if (fabsf(o[(y * 16 + x) * 4 + c] - p[y * W * 4 + x * 4 + c] / 255.0f) > 1e-6f) bad++;
+		}
+		for (int i = 0; i < 100 && freed < 3; i++) usleep(10000); // the last one is let go when its command buffer's handlers ran
+		result("tex-linear-reuse", made == 3 && !bad && freed == 3, @"3 rounds of 1 MiB client memory + linear texture: %d made, %d of 3072 values wrong, %d freed",
+		       made, bad, freed);
+	}
 	// texture arrays as arguments, indexed per thread (T-AIR-54, non-uniform handles)
 	{
 		NSMutableArray *ts = [NSMutableArray array];

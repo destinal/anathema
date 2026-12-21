@@ -187,6 +187,28 @@ AnaCallSpan anaCallSpan(const AnaCallMark &m)
 	return s;
 }
 
+static constexpr int kSteps = 64;
+static const char *gStepName[kSteps];
+static std::atomic<int> gSteps{0};
+static std::atomic<uint64_t> gStepN[kSteps], gStepT[kSteps], gStepMax[kSteps];
+
+int anaStepId(const char *name)
+{
+	int i = gSteps++;
+	if (i >= kSteps) return kSteps - 1;
+	gStepName[i] = name;
+	return i;
+}
+uint64_t anaStepNow() { return mach_absolute_time(); }
+void anaStepAdd(int id, uint64_t t0)
+{
+	const uint64_t d = mach_absolute_time() - t0;
+	gStepN[id].fetch_add(1, std::memory_order_relaxed);
+	gStepT[id].fetch_add(d, std::memory_order_relaxed);
+	uint64_t m = gStepMax[id].load(std::memory_order_relaxed);
+	while (d > m && !gStepMax[id].compare_exchange_weak(m, d)) {}
+}
+
 void anaCallDone() { gLastDone.store(mach_absolute_time(), std::memory_order_relaxed); }
 
 void anaCallReport(double seconds)
@@ -209,6 +231,12 @@ void anaCallReport(double seconds)
 	for (size_t k = 0; k < rows.size() && k < 14; k++)
 		anaLog("call times:   %8.2f ms %7llu calls %8.1f us each  %s", rows[k].t * gTick * 1000, (unsigned long long)rows[k].n,
 		       rows[k].t * gTick * 1e6 / rows[k].n, gName[rows[k].id]);
+	for (int i = 0; i < std::min<int>(gSteps.load(), kSteps); i++) {
+		const uint64_t n = gStepN[i].exchange(0), t = gStepT[i].exchange(0), m = gStepMax[i].exchange(0);
+		if (n)
+			anaLog("call times: step %-34s %8.2f ms %6llu times %8.1f us each, worst %.1f ms", gStepName[i], t * gTick * 1000,
+			       (unsigned long long)n, t * gTick * 1e6 / n, m * gTick * 1000);
+	}
 }
 
 // the stubs' own cost: a method of this file timed with and without its stub
