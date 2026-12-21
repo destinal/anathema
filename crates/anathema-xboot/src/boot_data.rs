@@ -15,6 +15,7 @@ pub const AMFI_SYMS: AmfiSyms = AmfiSyms {
     safe_meta_cast: 0xffffff800096c060,
     osdict_metaclass: 0xffffff8001051f08,
     osdict_get_object: 0xffffff80009731a0,
+    csproc_get_platform_binary: 0xffffff80007bf8d0,
 };
 
 /// `args` without its `serial=` boot-arg.
@@ -112,6 +113,8 @@ pub struct AmfiSyms {
     pub osdict_metaclass: u64,
     /// `OSDictionary::getObject(const char*) const`
     pub osdict_get_object: u64,
+    /// `csproc_get_platform_binary(proc_t)`: the responsibility keys count only for platform processes
+    pub csproc_get_platform_binary: u64,
 }
 
 /// The entitlement queries of the AMFI interface, `tools/amfi_entitlement.c` built by `tools/mkamfi.sh`: every answer
@@ -168,6 +171,7 @@ pub fn write_amfi_standin(buf: &mut [u8], va: u64, ext: Option<&AmfiSyms>) {
         syms.safe_meta_cast,
         syms.osdict_metaclass,
         syms.osdict_get_object,
+        syms.csproc_get_platform_binary,
     ];
     for (i, a) in addrs.iter().enumerate() {
         blob[at + i * 8..at + i * 8 + 8].copy_from_slice(&a.to_le_bytes());

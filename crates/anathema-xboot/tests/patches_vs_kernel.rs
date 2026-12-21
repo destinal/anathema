@@ -100,6 +100,7 @@ const ADDRESSES: &[(u64, &str, u64)] = &[
     (0x830067, "_get_lockdown_mode_state", 0x17),
     (0x8410e2, "_work_interval_ctl", 0x422),
     (0x851900, "_ubc_cs_blob_get", 0x0),
+    (0x7bf8d0, "_csproc_get_platform_binary", 0x0),
     (0x8a9ee9, "_shared_region_map_and_slide_2_np", 0x2059),
     (0x96c060, "__ZN15OSMetaClassBase12safeMetaCastEPKS_PK11OSMetaClass", 0x0),
     (0x9731a0, "__ZNK12OSDictionary9getObjectEPKc", 0x0),
@@ -162,7 +163,7 @@ fn addresses_in_use() -> Vec<u64> {
         .map(|pa| KBASE + pa),
     );
     let s = anathema_xboot::boot_data::AMFI_SYMS;
-    va.extend([s.kalloc_data, s.kfree_data, s.ubc_cs_blob_get, s.os_unserialize_xml, s.safe_meta_cast, s.osdict_metaclass, s.osdict_get_object]);
+    va.extend([s.kalloc_data, s.kfree_data, s.ubc_cs_blob_get, s.os_unserialize_xml, s.safe_meta_cast, s.osdict_metaclass, s.osdict_get_object, s.csproc_get_platform_binary]);
     va.push(DEBUG_BUF_INIT_VA);
     for f in ["commpage_stub.c", "commpage_enter.c", "loadkexts.c"] {
         let path = format!("{}/../../tools/xcp/{f}", env!("CARGO_MANIFEST_DIR"));
@@ -389,6 +390,7 @@ fn amfi_stub_symbols_are_functions_of_this_kernel() {
         ("OSUnserializeXML", s.os_unserialize_xml),
         ("safeMetaCast", s.safe_meta_cast),
         ("OSDictionary::getObject", s.osdict_get_object),
+        ("csproc_get_platform_binary", s.csproc_get_platform_binary),
     ] {
         let pa = (va - KBASE) as usize;
         assert_eq!(&img[pa..pa + 4], &[0x55, 0x48, 0x89, 0xe5], "{name} at {va:#x}");

@@ -312,6 +312,10 @@ mod entitlements {
     extern "sysv64" fn get_object(_: *const c_void, _key: *const c_char) -> *const Object {
         &VALUE
     }
+    /// the test marks a platform process with byte 0x10 of its proc
+    extern "sysv64" fn platform(p: *const u8) -> i32 {
+        unsafe { *p.add(0x10) as i32 }
+    }
 
     const XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -325,6 +329,8 @@ mod entitlements {
 	<key>empty</key><dict/>
 	<key>nested</key><dict><key>inner</key><true/></dict>
 	<key>number</key><integer>1</integer>
+	<key>com.apple.private.responsibility.set-to-other</key><true/>
+	<key>com.apple.private.responsibility.set-to-self</key><string>one</string>
 	<key>last</key><true/>
 </dict></plist>"#;
 
@@ -361,6 +367,7 @@ mod entitlements {
             safe_meta_cast: cast as *const () as u64,
             osdict_metaclass: &METACLASS as *const u8 as u64,
             osdict_get_object: get_object as *const () as u64,
+            csproc_get_platform_binary: platform as *const () as u64,
         };
         let page = unsafe {
             let m = mmap(std::ptr::null_mut(), 0x1000, 7, 0x22, -1, 0); // rwx, private, anonymous
@@ -395,6 +402,20 @@ mod entitlements {
         // one reference per returned value for the caller, the dictionaries and buffers are gone, and keys the
         // program lacks never reach the parser
         assert_eq!((RETAINED.load(SeqCst), ALLOCATED.load(SeqCst), PARSED.load(SeqCst)), (3, 0, 3));
+
+        // the responsibility keys: declared is not enough, the process must be platform code (our trust cache list)
+        let other = "com.apple.private.responsibility.set-to-other";
+        let to_self = "com.apple.private.responsibility.set-to-self";
+        assert!(!ask(other) && !has(to_self, "one"));
+        assert_eq!(object(&*p, c(other).as_ptr(), &mut out), 1);
+        let (mut plat, _keep3) = process(Some(XML));
+        plat.0[0x10] = 1;
+        assert!(held(&*plat, c(other).as_ptr()) == 0 && held(&*plat, c("yes").as_ptr()) == 0);
+        assert_eq!(string(&*plat, c(to_self).as_ptr(), c("one").as_ptr()), 0);
+        assert_eq!(object(&*plat, c(other).as_ptr(), &mut out), 0);
+        RETAINED.fetch_sub(1, SeqCst);
+        assert_eq!(held(&*plat, c("com.apple.private.responsibility.set-arbitrary").as_ptr()), 1);
+        assert_eq!(held(std::ptr::null(), c(other).as_ptr()), 1);
 
         // no entitlements in the signature; no signature; no file (the kernel)
         let (plain, _keep2) = process(None);
