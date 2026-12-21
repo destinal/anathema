@@ -26,7 +26,7 @@ class IOMemoryDescriptor;
 
 #define kAnaScanoutGetOps "AnaScanoutGetOps"
 #define kAnaScanoutVersionKey "AnaScanoutVersion"
-enum : uint32_t { kAnaScanoutMagic = 0x414e5343u /* 'ANSC' */, kAnaScanoutVersion = 1 };
+enum : uint32_t { kAnaScanoutMagic = 0x414e5343u /* 'ANSC' */, kAnaScanoutVersion = 2 };
 
 // AnaScanoutOps.flags
 enum : uint32_t {
@@ -109,7 +109,17 @@ struct AnaScanoutOps {
 	IOReturn (*hostVisible)(IOService *fb, uint64_t *base, uint64_t *len);
 	// Frame events (kAnaScanoutDoneEvents); fn NULL unregisters. NULL allowed.
 	IOReturn (*setEvents)(IOService *fb, AnaScanoutEventFn *fn, void *arg);
+	// Version 2. Whether the GPU is still drawing IOSurface sid: the display server's Metal reports a command buffer
+	// "scheduled" at submission, as on a Mac, and tells the provider which surfaces it writes until it is done. The
+	// accelerator holds a frame of a busy surface back (bounded) instead of showing a half-drawn or old picture. NULL or
+	// version 1: never busy (that Metal then waits for the GPU before it reports "scheduled").
+	bool (*busy)(IOService *fb, uint32_t sid);
 };
+// The busy op, if the table has one.
+static inline bool (*anaScanoutBusyOp(const AnaScanoutOps *o))(IOService *, uint32_t)
+{
+	return o && o->version >= 2 && o->size >= offsetof(AnaScanoutOps, busy) + sizeof(void *) ? o->busy : nullptr;
+}
 
 // What a consumer checks before it uses a table.
 static inline bool anaScanoutOpsValid(const AnaScanoutOps *o)

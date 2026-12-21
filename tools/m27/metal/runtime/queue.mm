@@ -20,6 +20,7 @@
 #include <string>
 #include <sys/stat.h>
 #import "texture.h"
+#include "twin.h"
 #include "calltimes.h"
 
 static double hostTime()
@@ -582,6 +583,9 @@ static FrameTimes *frameTimes(AnaVk *vk)
 	// commitAndWaitUntilSubmitted / waitUntilScheduled, and the display pipe reads the pages at once. Interim, until
 	// IOSurfaces are zero-copy (spec 04 P2).
 	BOOL _deferScheduled;
+	// ...unless the display driver holds frames of these surfaces back until complete: says idle (twin.h
+	// anaSurfaceBusy), and "scheduled" comes at submission, as on a Mac
+	std::vector<uint32_t> _busySids;
 	BOOL _inRenderPass;
 }
 @synthesize inRenderPass = _inRenderPass;
@@ -1052,9 +1056,20 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	if (first)
 		[AnaFence submitted:self.anaFenceTicket];
 	_gStart = hostTime();
+	bool early = _writtenSurfaces.count && !failed && anaSurfaceBusyUsable();
+	if (early)
+		for (AnaTexture *t in _writtenSurfaces) {
+			IOSurfaceRef sf = t.iosurface;   // (a texture over a buffer: written back at completion, nothing to show)
+			if (!sf) continue;
+			if (!anaSurfaceBusy(IOSurfaceGetID(sf), true)) {
+				early = false;
+				break;
+			}
+			_busySids.push_back(IOSurfaceGetID(sf));
+		}
 	{
 		std::lock_guard<std::mutex> g(_hlock);
-		_deferScheduled = _writtenSurfaces.count > 0;
+		_deferScheduled = _writtenSurfaces.count > 0 && !early;
 		if (!failed && !_deferScheduled)
 			_status = MTLCommandBufferStatusScheduled;
 	}
@@ -1142,7 +1157,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	// again once it is through (before, one 10 s stall in WindowServer cost the display for good). A frame for an
 	// IOSurface gets longer: until it is there the client keeps showing the last one, which beats an empty one.
 	uint64_t limit = _vk->watchdogNs;
-	if (_deferScheduled && limit < UINT64_MAX / 6)
+	if ((_deferScheduled || !_busySids.empty()) && limit < UINT64_MAX / 6)
 		limit *= 6;
 	for (auto &s : _segs) {
 		if (failed || !s.value)
@@ -1181,6 +1196,8 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	if (!failed)
 		for (dispatch_block_t blk in _onComplete) // IOSurface write-back before anyone is told (R4.11.3)
 			blk();
+	for (uint32_t sid : _busySids) // the display may show them now
+		anaSurfaceBusy(sid, false);
 	if (_ftSlot && !failed) [self frameTimesDone];
 	if (_deferScheduled) { // now the surfaces hold the frame: scheduled (see _deferScheduled)
 		{

@@ -115,6 +115,7 @@ bool virtioRefresh(FBHW *h);
 bool virtioOwnsConsole(FBHW *h, uint64_t consoleBase);
 IOMemoryDescriptor *virtioScanoutMemory(FBHW *h);                 // the output's framebuffer pages (not retained)
 void virtioServer(FBHW *h, const void *task);                      // the task that has the framebuffer open
+bool virtioSurfaceBusy(FBHW *h, uint32_t sid);                      // ANVGPU_TWIN_BUSY: its GPU work is not done
 IOReturn virtioPipeShow(FBHW *h, void *frame);                     // a VPipeFrame from the display pipe: flip to it
 void virtioPipeCopy(FBHW *h);
 bool virtioPipeDone(FBHW *h, uint64_t seq);                         // the host has taken that flip

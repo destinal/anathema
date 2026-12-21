@@ -1280,7 +1280,17 @@ void vgPipeRelease(VGPU *g, uint32_t index)
 
 void virtioServer(FBHW *h, const void *task)
 {
-	if (h->virt) ((VGPU *)h->virt)->server = task;
+	if (!h->virt) return;
+	VGPU *g = (VGPU *)h->virt;
+	IOLockLock(g->lock);
+	for (auto &b : g->busy) b = {};      // a new server: the old one's counts mean nothing
+	g->server = task;
+	IOLockUnlock(g->lock);
+}
+
+bool virtioSurfaceBusy(FBHW *h, uint32_t sid)
+{
+	return h->virt && vgSurfaceBusy((VGPU *)h->virt, sid);
 }
 
 IOReturn virtioPipeShow(FBHW *h, void *frame)

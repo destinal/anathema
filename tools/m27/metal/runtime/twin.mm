@@ -8,6 +8,8 @@
 #include <IOKit/IOKitLib.h>
 
 static bool gVirtio;
+static bool gTwinsOff;     // plist SurfaceTwins false: the connection is there for the busy calls only
+static bool gBusyCalls;    // the driver takes ANVGPU_TWIN_BUSY / IDLE
 static_assert(sizeof(agpu_surface_twin) == sizeof(anvgpu_surface_twin) && AGPU_TWIN_SET == ANVGPU_TWIN_SET &&
               AGPU_TWIN_CLEAR == ANVGPU_TWIN_CLEAR && AGPU_TWIN_SHOWN == ANVGPU_TWIN_SHOWN && AGPU_TWIN_IS_SET == ANVGPU_TWIN_IS_SET);
 
@@ -21,7 +23,11 @@ static io_connect_t virtioConn()
 	uint64_t in = ANVGPU_PARAM_SURFACE_TWIN, v = 0;
 	uint32_t n = 1;
 	if (!kr) kr = IOConnectCallScalarMethod(c, ANVGPU_GETPARAM, &in, 1, &v, &n);
-	if (!kr && v) return c;
+	if (!kr && v) {
+		in = ANVGPU_PARAM_SURFACE_BUSY, v = 0, n = 1;
+		gBusyCalls = !IOConnectCallScalarMethod(c, ANVGPU_GETPARAM, &in, 1, &v, &n) && v;
+		return c;
+	}
 	anaLog("surface twins: not with this virtio-gpu driver (0x%x)", kr);
 	if (c) IOServiceClose(c);
 	return 0;
@@ -36,7 +42,7 @@ static io_connect_t twinConn()
 		NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
 		if ([pl[@"SurfaceTwins"] isKindOfClass:[NSNumber class]] && ![pl[@"SurfaceTwins"] boolValue]) {
 			anaLog("surface twins: switched off");
-			return;
+			gTwinsOff = true;
 		}
 		NSMutableDictionary *m = CFBridgingRelease(IOServiceMatching("IOService"));
 		m[@kIOPropertyMatchKey] = @{@AGPU_SERVICE_PROPERTY : @(AGPU_ABI_MAJOR)};
@@ -77,8 +83,35 @@ static uint32_t call(uint32_t op, uint32_t sid, uint64_t va, uint64_t size, uint
 	return kr ? 0 : (uint32_t)state;
 }
 
-bool anaTwinUsable() { return twinConn() != 0; }
-bool anaTwinMapped() { return twinConn() && gVirtio; }
+bool anaTwinUsable() { return twinConn() != 0 && !gTwinsOff; }
+bool anaTwinMapped() { return anaTwinUsable() && gVirtio; }
 uint32_t anaTwinState(uint32_t sid) { return call(AGPU_TWIN_QUERY, sid, 0, 0, 0); }
 uint32_t anaTwinSet(uint32_t sid, uint64_t va, uint64_t size, uint32_t pitch) { return call(AGPU_TWIN_SET, sid, va, size, pitch); }
 void anaTwinClear(uint32_t sid) { call(AGPU_TWIN_CLEAR, sid, 0, 0, 0); }
+
+bool anaSurfaceBusyUsable()
+{
+	static const bool on = [] {
+		NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
+		const bool off = [pl[@"ScheduledAtSubmit"] isKindOfClass:[NSNumber class]] && ![pl[@"ScheduledAtSubmit"] boolValue];
+		const bool can = twinConn() && gBusyCalls;
+		if (twinConn())
+			anaLog("command buffers that draw display surfaces: \"scheduled\" %s", can && !off ? "at submission, the display driver waits for them"
+			       : off ? "once their GPU work is done (plist ScheduledAtSubmit)" : "once their GPU work is done (the driver cannot wait for them)");
+		return can && !off;
+	}();
+	return on;
+}
+
+bool anaSurfaceBusy(uint32_t sid, bool start)
+{
+	io_connect_t c = twinConn();
+	if (!c || !sid) return false;
+	struct agpu_surface_twin t = {sid, start ? (uint32_t)ANVGPU_TWIN_BUSY : (uint32_t)ANVGPU_TWIN_IDLE, 0, 0, 0, 0};
+	uint64_t state = 0;
+	uint32_t n = 1;
+	kern_return_t kr = IOConnectCallMethod(c, gVirtio ? (uint32_t)ANVGPU_SURFACE_TWIN : (uint32_t)AGPU_SURFACE_TWIN, nullptr, 0, &t, sizeof t, &state, &n, nullptr, nullptr);
+	static int said;
+	if (kr && said++ < 4) anaLog("display surface %u: %s -> 0x%x", sid, start ? "busy" : "idle", kr);
+	return !kr;
+}

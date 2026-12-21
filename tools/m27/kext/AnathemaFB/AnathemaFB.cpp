@@ -136,6 +136,7 @@ public:
 	static IOReturn opScanoutMemory(IOService *s, IOMemoryDescriptor **md);
 	static IOReturn opShow(IOService *s, AnaScanoutFrame *f);
 	static bool opDone(IOService *s, uint64_t seq);
+	static bool opBusy(IOService *s, uint32_t sid);
 	static void opRelease(IOService *s);
 	static IOReturn opAnnounceMode(IOService *s);
 	static void opCopyBegin(IOService *s);
@@ -717,6 +718,7 @@ bool AnathemaFB::isConsoleDevice()
 const AnaScanoutOps AnathemaFB::scanoutOps = {
 	kAnaScanoutMagic, kAnaScanoutVersion, sizeof(AnaScanoutOps), 0,
 	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
+	opBusy,
 };
 
 // "AnathemaFBFlush" / flush: the display pipe (AnathemaGA) has copied a frame into the aperture. Only virtio-gpu needs to
@@ -726,6 +728,13 @@ IOReturn AnathemaFB::opFlush(IOService *s)
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
 	if (!fb || fb->hw.kind != kFBVirtio) return kIOReturnSuccess;
 	return virtioFlush(&fb->hw) ? kIOReturnSuccess : kIOReturnError;
+}
+
+// busy: the display server's GPU still draws into the surface (ANVGPU_TWIN_BUSY)
+bool AnathemaFB::opBusy(IOService *s, uint32_t sid)
+{
+	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
+	return fb && fb->hw.kind == kFBVirtio && virtioSurfaceBusy(&fb->hw, sid);
 }
 
 // "AnathemaFBPipeShow" / show (the display pipe's frame): shown with no copy if it is a blob; kIOReturnUnsupported (and
