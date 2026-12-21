@@ -331,6 +331,8 @@ mod entitlements {
 	<key>number</key><integer>1</integer>
 	<key>com.apple.private.responsibility.set-to-other</key><true/>
 	<key>com.apple.private.responsibility.set-to-self</key><string>one</string>
+	<key>com.apple.private.tcc.allow</key><array><string>kTCCServiceAccessibility</string><string>kTCCServiceScreenCapture</string></array>
+	<key>com.apple.private.tcc.manager</key><true/>
 	<key>last</key><true/>
 </dict></plist>"#;
 
@@ -416,6 +418,20 @@ mod entitlements {
         RETAINED.fetch_sub(1, SeqCst);
         assert_eq!(held(&*plat, c("com.apple.private.responsibility.set-arbitrary").as_ptr()), 1);
         assert_eq!(held(std::ptr::null(), c(other).as_ptr()), 1);
+
+        // the tcc family, same gate: com.apple.private.tcc.allow (the kTCCService* grant array) and .manager.
+        // ad-hoc declares both, yet is refused the resources and the manager API; platform code holds them.
+        let allow = "com.apple.private.tcc.allow";
+        let manager = "com.apple.private.tcc.manager";
+        assert!(!has(allow, "kTCCServiceAccessibility") && !has(allow, "kTCCServiceScreenCapture") && !ask(manager));
+        assert_eq!(object(&*p, c(allow).as_ptr(), &mut out), 1);
+        assert!(
+            string(&*plat, c(allow).as_ptr(), c("kTCCServiceAccessibility").as_ptr()) == 0
+                && string(&*plat, c(allow).as_ptr(), c("kTCCServiceScreenCapture").as_ptr()) == 0
+                && held(&*plat, c(manager).as_ptr()) == 0
+        );
+        assert_eq!(object(&*plat, c(allow).as_ptr(), &mut out), 0);
+        RETAINED.fetch_sub(1, SeqCst);
 
         // no entitlements in the signature; no signature; no file (the kernel)
         let (plain, _keep2) = process(None);
