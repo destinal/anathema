@@ -13,6 +13,7 @@
 #include <mach/mach_time.h>
 #include <condition_variable>
 #include <map>
+#include <algorithm>
 
 #include "fillbytes.inc" // the SPIR-V of fillbytes.comp (glslc), for byte fills Vulkan cannot do
 
@@ -532,7 +533,31 @@ struct FrameTimes {
 	uint32_t n = 0, surf = 0, timed = 0;
 	double inLayer = 0, gap = 0, gapAfterDone = 0; // CallTimes: creation to commit inside our methods; largest stretch outside
 	uint32_t calls = 0, otherThread = 0, gapsByDone = 0;
+	// CbShapes: command buffers grouped by label, how they were committed and the render targets they draw into,
+	// to see why one screen update takes more than one command buffer
+	struct Shape { uint32_t n = 0, surf = 0, waitsS = 0, waitsC = 0; double encoders = 0, span = 0, waitS = 0, waitC = 0; };
+	std::map<std::string, Shape> shapes;
 };
+static const bool gCbShapes = [] {
+	NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
+	return [pl[@"CbShapes"] isKindOfClass:[NSNumber class]] && [pl[@"CbShapes"] boolValue];
+}();
+// a render target for CbShapes: the surface's own name (WindowServer names them) or "texture", and the size
+static std::string shapeTarget(id<MTLTexture> t)
+{
+	if (!t) return "none";
+	char b[96];
+	NSString *name = nil;
+	if (IOSurfaceRef s = t.iosurface) {
+		CFTypeRef v = IOSurfaceCopyValue(s, kIOSurfaceName);
+		if (v && CFGetTypeID(v) == CFStringGetTypeID()) name = [(__bridge NSString *)v copy];
+		if (v) CFRelease(v);
+		if (!name) name = @"surface";
+	} else
+		name = t.label.length ? t.label : @"texture";
+	snprintf(b, sizeof b, "%.40s %lux%lu", name.UTF8String, (unsigned long)t.width, (unsigned long)t.height);
+	return b;
+}
 static FrameTimes *frameTimes(AnaVk *vk)
 {
 	static FrameTimes *ft = [&]() -> FrameTimes * {
@@ -573,6 +598,10 @@ static FrameTimes *frameTimes(AnaVk *vk)
 	double _kStart, _kEnd, _gStart, _gEnd;
 	int _ftSlot; // FrameTimes: 1 + its slot, 0: none
 	AnaCallMark _callMark; // CallTimes: the creating thread at creation
+	std::vector<std::string> _shapeTargets; // CbShapes: distinct render targets, first use first
+	uint32_t _shapeEncoders;
+	char _shapeHow; // CbShapes: 'W' commitAndWaitUntilSubmitted, 'S' waitUntilScheduled, 'C' waitUntilCompleted
+	double _shapeWait;
 	AnaCallSpan _callSpan; // and from then to the commit
 	VkCommandBuffer _prologue; // IOSurface uploads, before the first segment (R4.11.3)
 	NSMutableArray<dispatch_block_t> *_onComplete;
@@ -850,10 +879,37 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	return YES;
 }
 
+- (std::string)shapeKey
+{
+	std::string k = self.label.length ? self.label.UTF8String : "-";
+	k += _shapeHow == 'W' ? " [commit+wait]" : "";
+	k += " ->";
+	for (auto &t : _shapeTargets) k += " [" + t + "]";
+	return k;
+}
+- (void)shapeWaited:(double)s completed:(BOOL)c
+{
+	FrameTimes *ft = frameTimes(_vk);
+	if (!ft) return;
+	std::string k = [self shapeKey];
+	std::lock_guard<std::mutex> g(ft->m);
+	auto &sh = ft->shapes[k];
+	if (c) sh.waitC += s, sh.waitsC++;
+	else sh.waitS += s, sh.waitsS++;
+}
+- (void)shapeEncoder:(const char *)kind target:(id<MTLTexture>)t
+{
+	_shapeEncoders++;
+	std::string k = kind ? std::string(kind) : shapeTarget(t);
+	if (std::find(_shapeTargets.begin(), _shapeTargets.end(), k) == _shapeTargets.end() && _shapeTargets.size() < 6)
+		_shapeTargets.push_back(k);
+}
+
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)t
 {
 	if (![self canEncode:"computeCommandEncoder"]) return nil;
 	_encoderOpen = YES;
+	if (gCbShapes) [self shapeEncoder:"compute" target:nil];
 	[self vkcb];
 	return [[AnaComputeEncoder alloc] initWithCommandBuffer:self dispatchType:t];
 }
@@ -866,6 +922,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 {
 	if (![self canEncode:"blitCommandEncoder"]) return nil;
 	_encoderOpen = YES;
+	if (gCbShapes) [self shapeEncoder:"blit" target:nil];
 	[self vkcb];
 	return [[AnaBlitEncoder alloc] initWithCommandBuffer:self];
 }
@@ -887,6 +944,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 			            (unsigned long)d.stencilAttachment.loadAction, (unsigned long)d.stencilAttachment.storeAction, d.stencilAttachment.clearStencil);
 	}
 	if (![self canEncode:"renderCommandEncoder"]) return nil;
+	if (gCbShapes) [self shapeEncoder:nullptr target:d.colorAttachments[0].texture];
 	id<MTLRenderCommandEncoder> e = anaRenderEncoder(self, d);
 	if (e)
 		_encoderOpen = YES;
@@ -1114,6 +1172,13 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		ft->back += (ts[2] - ts[1]) * tick;
 		ft->drawMax = std::max(ft->drawMax, (ts[1] - ts[0]) * tick);
 	}
+	if (gCbShapes) {
+		auto &sh = ft->shapes[[self shapeKey]];
+		sh.n++;
+		sh.surf += _writtenSurfaces.count != 0;
+		sh.encoders += _shapeEncoders;
+		sh.span += _gEnd - _gStart;
+	}
 	if (now - ft->since < 5) return;
 	const double a = 1000.0 / ft->n, b = 1000.0 / std::max(1u, ft->timed);
 	anaLog("frame times: %u command buffers (%u write a surface) in %.0f ms; each: encoded in %.2f ms, queued %.2f, submitted to done %.2f, "
@@ -1128,6 +1193,19 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		anaCallReport(now - ft->since);
 		ft->inLayer = ft->gap = ft->gapAfterDone = 0;
 		ft->calls = ft->otherThread = ft->gapsByDone = 0;
+	}
+	if (gCbShapes) {
+		std::vector<std::pair<std::string, FrameTimes::Shape>> v(ft->shapes.begin(), ft->shapes.end());
+		std::sort(v.begin(), v.end(), [](auto &x, auto &y) { return x.second.n > y.second.n; });
+		for (size_t i = 0; i < v.size() && i < 8; i++) {
+			auto &sh = v[i].second;
+			anaLog("cb shapes: %u (%u write a surface), %.1f encoders, submitted to done %.2f ms; waited for scheduled %u x %.2f ms, "
+			       "completed %u x %.2f ms: %.300s",
+			       sh.n, sh.surf, sh.n ? sh.encoders / sh.n : 0, sh.n ? sh.span * 1000 / sh.n : 0, sh.waitsS,
+			       sh.waitsS ? sh.waitS * 1000 / sh.waitsS : 0, sh.waitsC, sh.waitsC ? sh.waitC * 1000 / sh.waitsC : 0, v[i].first.c_str());
+		}
+		if (v.size() > 8) anaLog("cb shapes: %zu more kinds", v.size() - 8);
+		ft->shapes.clear();
 	}
 	ft->since = now;
 	ft->enc = ft->queued = ft->span = ft->draw = ft->back = ft->cpu = ft->drawMax = 0;
@@ -1234,6 +1312,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 - (void)commitAndWaitUntilSubmitted
 {
 	if (gTraceRes) anaTraceRes("cb %p commitAndWaitUntilSubmitted (writes %lu surfaces)", (__bridge void *)self, (unsigned long)_writtenSurfaces.count);
+	if (gCbShapes) _shapeHow = 'W';
 	[self commit];
 	[self waitUntilScheduled];
 }
@@ -1245,7 +1324,9 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		anaLog("waitUntilScheduled on a command buffer that was never committed");
 		return;
 	}
+	const double t0 = gCbShapes ? hostTime() : 0;
 	dispatch_group_wait(_scheduledDone, DISPATCH_TIME_FOREVER);
+	if (gCbShapes) [self shapeWaited:hostTime() - t0 completed:NO];
 }
 - (void)waitUntilCompleted
 {
@@ -1254,7 +1335,9 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		anaLog("waitUntilCompleted on a command buffer that was never committed");
 		return;
 	}
+	const double t0 = gCbShapes ? hostTime() : 0;
 	dispatch_group_wait(_completedDone, DISPATCH_TIME_FOREVER); // after the completed handlers (R4.6.22)
+	if (gCbShapes) [self shapeWaited:hostTime() - t0 completed:YES];
 }
 @end
 
