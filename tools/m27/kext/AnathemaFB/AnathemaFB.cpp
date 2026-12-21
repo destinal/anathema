@@ -60,9 +60,17 @@ class AnathemaFB : public IOFramebuffer {
 		return hw.kind == kFBBochs ? w : (w + 63) & ~63u;
 	}
 	bool validMode(IODisplayModeID id) const { return id >= 1 && (uint32_t)id <= hw.modeCount; }
+	// Memory the kernel does not manage defaults to uncached, and a client mapping without a cache mode of its own
+	// (WindowServer's, of getVRAMRange) takes the object's: every pixel it draws is then a bus write of its own. A mapping
+	// with a cache mode sets it for the whole object, so one page mapped here makes all later ones write-combined.
 	IODeviceMemory *vramRange(uint64_t bytes)
 	{
-		return IODeviceMemory::withRange(hw.apertureBase + hw.surfOffset, (IOPhysicalLength)round_page(bytes));
+		IODeviceMemory *d = IODeviceMemory::withRange(hw.apertureBase + hw.surfOffset, (IOPhysicalLength)round_page(bytes));
+		if (!d) return nullptr;
+		IOMemoryMap *m = d->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache, 0, PAGE_SIZE);
+		if (m) m->release();
+		else FB_LOG("screen memory stays uncached: no write-combining mapping");
+		return d;
 	}
 
 public:
