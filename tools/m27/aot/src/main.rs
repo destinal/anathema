@@ -235,18 +235,22 @@ mod set_executable_tests {
 /// input's, else `fallback` (the output's file name; for unsigned inputs only).
 fn rust_sign(path: &str, fallback: &str, ident: Option<String>, ents: Option<&str>, like: Option<&codesign::Identity>, linker_signed: bool) -> Result<(), String> {
     let buf = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let ents_bytes = match ents {
+    let ident = ident
+        .or_else(|| like.and_then(|l| l.ident.clone()))
+        .unwrap_or_else(|| fallback.to_string());
+    let mut ents_bytes = match ents {
         Some(f) => Some(std::fs::read(f).map_err(|e| format!("{f}: {e}"))?),
         None => like.and_then(|l| l.ents_xml.as_ref()).filter(|x| x.len() > 8).map(|x| x[8..].to_vec()),
     };
+    if let Some(less) = ents_bytes.as_deref().map(|e| codesign::without_left_out(&ident, e)).transpose()?.flatten() {
+        eprintln!("m27aot: {ident}: signed without an entitlement our build leaves out (codesign.rs, LEFT_OUT)");
+        ents_bytes = Some(less);
+    }
     // the input's DER blob is reused when its XML blob is the very file given
     let der = match (like, &ents_bytes) {
         (Some(l), Some(e)) if l.ents_xml.as_deref().map(|x| &x[8..]) == Some(&e[..]) => l.ents_der.as_deref(),
         _ => None,
     };
-    let ident = ident
-        .or_else(|| like.and_then(|l| l.ident.clone()))
-        .unwrap_or_else(|| fallback.to_string());
     let out = codesign::sign(buf, &codesign::SignOpts { ident: &ident, ents: ents_bytes.as_deref(), ents_der: der, linker_signed })?;
     std::fs::write(path, out).map_err(|e| format!("{path}: {e}"))
 }
@@ -1131,7 +1135,17 @@ fn real_main() -> Result<(), String> {
         cs.args(["-i", id]);
     }
     if let Some(e) = &ents {
-        cs.args(["--entitlements", e]);
+        let xml = std::fs::read(e).map_err(|x| format!("{e}: {x}"))?;
+        match codesign::without_left_out(ident.as_deref().unwrap_or_default(), &xml)? {
+            Some(less) => {
+                let f = work.join("less.ents");
+                std::fs::write(&f, less).map_err(|x| format!("{}: {x}", f.display()))?;
+                cs.arg("--entitlements").arg(f);
+            }
+            None => {
+                cs.args(["--entitlements", e]);
+            }
+        }
     }
     cs.arg(&output);
     run(&mut cs)?;
