@@ -25,27 +25,7 @@ launchctl print system/com.apple.loginwindow >/dev/null 2>&1 || pmset boot >/dev
 L=/System/Cryptexes/Rosetta/System/Library
 [ -e $L/dyld ] || { mkdir -p $L && ln -s /System/Library/dyld $L/dyld && say "linked $L/dyld"; }
 
-# 4. A Data volume. 27's mds takes / as the boot volume only when /System/Volumes/Data is another filesystem, and
-#    asserts otherwise (Finder then hangs in its Spotlight query). This adds a stand-in volume to the root
-#    container once, lists it in fstab and mounts it. It is not the real System/Data volume group.
+# 4. The Data volume, if the boot task did not mount it (see anathema-datavol).
 n=0; until diskutil list >/dev/null 2>&1 || [ $n -ge 60 ]; do n=$((n+1)); sleep 1; done
-if ! mount | grep -q " on /System/Volumes/Data (apfs"; then
-	D=$(diskutil list | awk '/ AnxData /{print $NF}' | head -1)
-	if [ -z "$D" ]; then
-		C=$(diskutil list | awk '/synthesized/{print $1}' | head -1 | sed 's|/dev/||')
-		[ -n "$C" ] && diskutil apfs addVolume "$C" APFS AnxData -nomount >/dev/null 2>&1
-		D=$(diskutil list | awk '/ AnxData /{print $NF}' | head -1)
-		[ -n "$D" ] && say "added Data stand-in volume $D"
-	fi
-	if [ -n "$D" ]; then
-		U=$(diskutil info "$D" | awk -F': *' '/Volume UUID/{print $2}')
-		[ -n "$U" ] && ! grep -q "$U" /etc/fstab 2>/dev/null &&
-			echo "UUID=$U /System/Volumes/Data apfs rw,nobrowse" >> /etc/fstab
-		mkdir -p /System/Volumes/Data
-		mount_apfs "/dev/$D" /System/Volumes/Data && say "mounted $D at /System/Volumes/Data" &&
-			launchctl kickstart -k system/com.apple.metadata.mds >/dev/null 2>&1
-	else
-		say "no Data stand-in volume (diskutil failed)"
-	fi
-fi
+/usr/local/sbin/anathema-datavol
 : > /var/run/anathema-bootfix.done

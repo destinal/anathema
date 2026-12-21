@@ -2,6 +2,7 @@
  * Linked into every recompiled binary. Nothing here translates code: the lifted
  * functions are already native x86_64; this only moves arguments between the two ABIs. */
 #include "aot.h"
+#include "aot_pop.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +44,7 @@ u64 aot_gs_read(u64 slot);
 
 #define ARM_STACK (8ull << 20)
 
+static aot_site aot_sites[AOT_SITES]; /* aot_pop.h */
 static pthread_key_t aot_key;
 static pthread_once_t aot_once = PTHREAD_ONCE_INIT;
 
@@ -65,8 +67,12 @@ static void aot_free_cpu(void *p) {
         free(c->sjtab->r);
         free(c->sjtab);
     }
-    if (c->stack_lo)
-        munmap((void *)c->stack_lo, c->stack_hi - c->stack_lo);
+    /* The main thread can end while the program goes on: dispatch_main does that. Its frames stay readable then, as
+     * libpthread frees only what is below the stack pointer, and programs rely on it: a block keeps a pointer to the
+     * options in main's frame (`log stream` crashed in it at the first line). */
+    u64 end = pthread_main_np() ? c->sp & ~4095ull : c->stack_hi;
+    if (c->stack_lo && end > c->stack_lo && end <= c->stack_hi)
+        munmap((void *)c->stack_lo, end - c->stack_lo);
     free((u8 *)c - CPU_PRE);
 }
 
@@ -621,6 +627,8 @@ static void aot_sigill(int sig, siginfo_t *si, void *uc_) {
     aot_crash(sig, si, uc_);
 }
 
+static u64 aot_sigtramp; /* libsystem's _sigtramp, which calls every signal handler (aot_enter_c) */
+
 __attribute__((constructor)) static void aot_install_crash(void) {
     struct sigaction sa;
     aot_crash_detail_init();
@@ -630,6 +638,7 @@ __attribute__((constructor)) static void aot_install_crash(void) {
         const void *lo = range ? range(&len) : NULL;
         if (lo) aot_dsc_lo = (u64)lo, aot_dsc_hi = (u64)lo + len;
     }
+    aot_sigtramp = (u64)dlsym(RTLD_DEFAULT, "_sigtramp");
     aot_cons_fd = aot_cons_open();
     aot_altstack_on();
     aot_prev_hook = pthread_introspection_hook_install(aot_thread_hook);
@@ -722,9 +731,8 @@ void aot_pthread_stack(cpu_t *c, u64 target, u32 how) {
     aot_call_generic(c, target);
 }
 
-/* x86 -> arm. Called from aot_enter with the caller's registers in f. */
-void aot_enter_c(eframe *f) {
-    cpu_t *c = aot_cpu_fast();
+/* x86 -> arm, with the caller's registers in f. */
+static void enter_arm(cpu_t *c, eframe *f) {
     u64 save[12];
     for (int i = 0; i < 12; i++)
         save[i] = c->x[19 + i];
@@ -794,6 +802,48 @@ done:
             c->v[8 + i].d[0] = save_v[i];
     }
     c->sp = save_sp;
+    /* An async function's caller re-reserves what the callee popped with `sub rsp, 8` (48 83 ec 08) right after the call.
+     * An entry whose arm code returns with `ret` (bit 32 of the entry word, set by m27aot) is no async function and
+     * always returns plainly: an ordinary call can be followed by the same bytes (padding before the next call's stack
+     * arguments; SwiftUI's confirmationDialog calls its message closure so). */
+    f->pop = 0;
+    if (aot_async_ret(f->entry, f->rsp)) {
+        u64 slot = (u64)f->rsp;
+        f->pop = aot_async_pop(aot_sites, f->rsp[0], M64(slot - 8), slot, (f->entry >> 40 & 0xff) * 8);
+        if (__builtin_expect(!f->pop, 0)) {
+            aot_err("m27aot[%s]: async return to 0x%llx: cannot tell how many bytes to pop (frame %llu, at least %llu)\n",
+                    aot_name, (unsigned long long)f->rsp[0], (unsigned long long)(M64(slot - 8) - slot - 8),
+                    (unsigned long long)(f->entry >> 40 & 0xff) * 8);
+            aot_die();
+        }
+    }
+}
+
+/* A signal handler of arm code. The signal may have interrupted lifted code anywhere, with live values in every register
+ * of the cpu_t, not just those a call preserves: the handler's signal number landed in an x0 that was about to be
+ * passed on (sshd-session: explicit_bzero(20 = SIGCHLD, ..) as the command of a session ended). So all of it is put
+ * back, like the kernel does with the real registers. The exclusive monitor is cleared, as a return from an exception
+ * does on arm64. Compiled code may also have written to a frame before it stored the new sp: stay clear of that. */
+#define SIGNAL_GAP 16384
+static __attribute__((noinline)) void enter_signal(cpu_t *c, eframe *f) {
+    u8 regs[offsetof(cpu_t, stack_lo)];
+    u64 nzcv = c->nzcv, exc = CEXC(c), jmp = CJMP(c);
+    memcpy(regs, c, sizeof regs);
+    CEXC(c) = 0;
+    if (c->sp > c->stack_lo + 65536 + 2 * SIGNAL_GAP) c->sp -= SIGNAL_GAP;
+    enter_arm(c, f);
+    memcpy(c, regs, sizeof regs);
+    c->nzcv = nzcv;
+    c->excl_addr = ~0ull;
+    CEXC(c) = exc;
+    CJMP(c) = jmp;
+}
+
+/* Called from aot_enter. */
+void aot_enter_c(eframe *f) {
+    cpu_t *c = aot_cpu_fast();
+    if (__builtin_expect(f->rsp[0] - aot_sigtramp < 128, 0)) enter_signal(c, f);
+    else enter_arm(c, f);
 }
 
 /* ---- setjmp / longjmp for lifted code ----
@@ -1050,9 +1100,17 @@ void aot_chkstk(cpu_t *c) {
 static const aot_fent *aot_lookup(u64 off);
 static void xcall_words(cpu_t *c, u64 target, u64 *st, u64 n);
 
-/* Native x86_64 callees get the 16 words they always did; another translated image gets the window. */
+_Static_assert(offsetof(cpu_t, xwords) == 816 && offsetof(cpu_t, nzcv) == 848, "the OFF_ constants of clif.rs");
+
+/* Native x86_64 callees get XSTACK_MIN words, or as many as the call site was seen to store (callsites.rs, wide_calls:
+ * DateComponents.init takes 22); another translated image gets the window. */
 static u64 xstack_words(cpu_t *c, u64 target) {
-    return target && aot_is_entry(target) ? readable_words(c->sp, c->stack_lo, c->stack_hi) : XSTACK_MIN;
+    u64 w = c->xwords;
+    if (__builtin_expect(w != 0, 0)) c->xwords = 0;
+    if (target && aot_is_entry(target)) return readable_words(c->sp, c->stack_lo, c->stack_hi);
+    if (__builtin_expect(w <= XSTACK_MIN, 1)) return XSTACK_MIN;
+    u64 n = readable_words(c->sp, c->stack_lo, c->stack_hi);
+    return w < n ? w : n;
 }
 
 /* aot_call_generic with the call trace on: the same call, logged before and after (kept out of the normal path) */
@@ -1232,7 +1290,7 @@ static int sret_cb_n;
 static pthread_mutex_t sret_cb_mu = PTHREAD_MUTEX_INITIALIZER;
 static void *sret_cb_call(int k, void *ret, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, u64 a8) {
     /* aot_enter_c's frame: x0..x5 from gpr, x6 x7 from rsp[1..2], the arm stack's arguments from rsp[3..], x8 from rax */
-    u64 stk[3 + 16] = {0};
+    u64 stk[3 + 16] = {0}; /* stk[0], the return address, stays 0: nothing for aot_async_ret to pop */
     stk[1] = a7;
     stk[2] = a8;
     eframe f;

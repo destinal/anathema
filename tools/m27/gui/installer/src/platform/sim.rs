@@ -29,14 +29,20 @@ pub enum SimNet {
 
 #[derive(Clone, Debug)]
 pub struct Scenario {
+    /// what the firmware takes at the end: "" (an entry at the end of the boot order), "once" or "none"
+    pub boot_entry: String,
     pub net: SimNet,
     pub no_disks: bool,
     /// how many times faster than real the fake core runs
     pub speed: f64,
     /// the core stage that fails, if any
     pub fail: Option<String>,
+    /// preparing the drive fails: "early" before anything is written, "late" after
+    pub prepare: String,
     pub battery: bool,
     pub weak_pc: bool,
+    /// a PC whose Intel processor the macOS kernel does not know (12th generation and later)
+    pub new_cpu: bool,
     /// the fake core writes the account password into its log (to prove the scrubbing)
     pub leak: bool,
     /// the fake core sends a newer core's events: steps that end explicitly and overlap
@@ -47,11 +53,24 @@ pub struct Scenario {
     pub no_pack: bool,
     /// the Wi-Fi scan takes several seconds, as a real one does (tests: what the installer does meanwhile)
     pub slow_scan: bool,
+    /// the Windows drive has 220 GiB of free space after its Windows partition (installing beside it is offered)
+    pub room: bool,
+    /// the second drive holds an unfinished installation of ours, and a blank USB drive is plugged in
+    pub unfinished: bool,
+    /// the second drive holds a finished installation of ours whose boot partition cannot be read
+    pub damaged: bool,
+    pub blank_usb: bool,
+    /// the second drive has no partitions, but is full of data that nothing recognises
+    pub unrecognised: bool,
+    /// this PC was not started from a USB drive (a netboot): there is no stick to keep the log on
+    pub no_stick: bool,
+    /// joining a Wi-Fi network takes several seconds, as a real one does with a wrong password
+    pub slow_join: bool,
 }
 
 impl Default for Scenario {
     fn default() -> Self {
-        Scenario { net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, battery: false, weak_pc: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false }
+        Scenario { boot_entry: String::new(), net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false, room: false, unfinished: false, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, slow_join: false }
     }
 }
 
@@ -79,13 +98,23 @@ impl Scenario {
                 "disks" => sc.no_disks = v == "none",
                 "speed" => sc.speed = v.parse().map_err(|_| format!("bad speed {v}"))?,
                 "fail" => sc.fail = Some(v.to_string()),
+                "prepare" => sc.prepare = v.to_string(),
                 "battery" => sc.battery = true,
                 "slowscan" => sc.slow_scan = true,
+                "slowjoin" => sc.slow_join = true,
                 "weak" => sc.weak_pc = true,
+                "newcpu" => sc.new_cpu = true,
                 "leak" => sc.leak = true,
+                "bootentry" => sc.boot_entry = v.to_string(),
                 "sidebyside" => sc.side_by_side = true,
                 "hot" => sc.hot = true,
                 "nopack" => sc.no_pack = true,
+                "room" => sc.room = true,
+                "unfinished" => sc.unfinished = true,
+                "damaged" => sc.damaged = true,
+                "unrecognised" => sc.unrecognised = true,
+                "blankusb" => sc.blank_usb = true,
+                "nostick" => sc.no_stick = true,
                 _ => return Err(format!("unknown scenario key {k}")),
             }
         }
@@ -103,6 +132,11 @@ pub struct Sim {
     swapped: AtomicBool,
     /// how often a disk was erased (tests look at it)
     pub erased: std::sync::atomic::AtomicUsize,
+    /// how often an installation went beside other systems, how often an unfinished one was erased, and the logs
+    /// "saved to the stick" as (reason, text)
+    pub beside: std::sync::atomic::AtomicUsize,
+    pub unfinished_erased: std::sync::atomic::AtomicUsize,
+    pub saved_logs: Mutex<Vec<(String, String)>>,
     /// the share of its speed the processor was last allowed (percent)
     pub speed: std::sync::atomic::AtomicUsize,
 }
@@ -113,7 +147,7 @@ impl Sim {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("anathema-installer-sim-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::create_dir_all(&dir);
-        Sim { sc, wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), speed: std::sync::atomic::AtomicUsize::new(100) }
+        Sim { sc, wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), beside: std::sync::atomic::AtomicUsize::new(0), unfinished_erased: std::sync::atomic::AtomicUsize::new(0), saved_logs: Mutex::new(Vec::new()), speed: std::sync::atomic::AtomicUsize::new(100) }
     }
     fn pause(&self, secs: f64) {
         // the UI's waiting states should be seen, but tests should not crawl
@@ -136,7 +170,7 @@ impl Drop for Sim {
 }
 
 fn part(number: u32, start_mib: u64, size_mib: u64, kind: &str, name: &str, fs: &str, label: &str) -> Part {
-    Part { number, start: start_mib * MIB, size: size_mib * MIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: label.into() }
+    Part { number, start: start_mib * MIB, size: size_mib * MIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: label.into(), reserved: matches!(kind, "EFI system" | "Microsoft reserved" | "Windows recovery"), blank: false, pending: false }
 }
 
 pub fn demo_disks() -> Vec<Disk> {
@@ -158,6 +192,8 @@ pub fn demo_disks() -> Vec<Disk> {
             systems: vec!["Windows".into()],
             refusal: None,
             generation: "11".into(),
+            loader: false,
+            unrecognised: false,
         },
         Disk {
             id: "sda".into(),
@@ -171,6 +207,8 @@ pub fn demo_disks() -> Vec<Disk> {
             systems: vec!["Ubuntu".into()],
             refusal: None,
             generation: "12".into(),
+            loader: false,
+            unrecognised: false,
         },
         Disk {
             id: "sdb".into(),
@@ -184,6 +222,8 @@ pub fn demo_disks() -> Vec<Disk> {
             systems: vec![],
             refusal: None,
             generation: "13".into(),
+            loader: false,
+            unrecognised: false,
         },
         Disk {
             id: "sdc".into(),
@@ -197,6 +237,8 @@ pub fn demo_disks() -> Vec<Disk> {
             systems: vec![],
             refusal: Some(Refusal::TooSmall { need: DISK_MIN }),
             generation: "14".into(),
+            loader: false,
+            unrecognised: false,
         },
         Disk {
             id: "sdd".into(),
@@ -210,6 +252,8 @@ pub fn demo_disks() -> Vec<Disk> {
             systems: vec!["Anathema installer".into()],
             refusal: Some(Refusal::BootMedium),
             generation: "15".into(),
+            loader: false,
+            unrecognised: false,
         },
     ]
 }
@@ -279,7 +323,7 @@ impl Platform for Sim {
         Ok(demo_wifi())
     }
     fn wifi_join(&self, _iface: &str, net: &WifiNet, password: &str) -> Result<(), JoinError> {
-        self.pause(2.5);
+        self.pause(if self.sc.slow_join { 40.0 } else { 2.5 });
         match net.security {
             WifiSecurity::Enterprise => Err(JoinError::Other("this network asks for a user name and a certificate".into())),
             WifiSecurity::Open => Ok(()),
@@ -319,6 +363,26 @@ impl Platform for Sim {
             d[0].serial = "S4EVNX0M999999".into();
             d[0].generation = "21".into();
         }
+        if self.sc.room {
+            // Windows on a smaller partition, its recovery partition at the end, 220 GiB between
+            d[0].parts[2].size = 250_000 * MIB;
+        }
+        if self.sc.unfinished {
+            let ours = |n, start_mib, size_mib, kind: &str, name: &str, fs: &str| part(n, start_mib, size_mib, kind, name, fs, "");
+            d[2].table = "GPT".into();
+            d[2].parts = vec![ours(1, 1, 200, "Linux filesystem", "Anathema EFI", "FAT32"), ours(2, 201, 61_440, "Linux filesystem", "Anathema macOS", ""), ours(3, 61_641, 1_800_000, "Encrypted Linux", "Anathema build", "")];
+            d[2].systems = vec![UNFINISHED.to_string()];
+            debug_assert!(d[2].is_unfinished());
+        }
+        if self.sc.damaged {
+            d[2].table = "GPT".into();
+            d[2].parts = vec![part(1, 1, 200, "EFI system", "Anathema EFI", "", ""), part(2, 201, 61_440, "APFS", "Anathema macOS", "APFS", "")];
+            d[2].systems = vec!["macOS".into()];
+        }
+        d[2].unrecognised = self.sc.unrecognised;
+        if self.sc.blank_usb {
+            d.push(Disk { id: "sde".into(), model: "Kingston DataTraveler".into(), serial: "0019E06B4A2C".into(), size: 128_043_712_512, bus: Bus::Usb, rotational: false, table: String::new(), parts: vec![], systems: vec![], refusal: None, generation: "16".into(), loader: false, unrecognised: false });
+        }
         if self.sc.no_disks {
             d.retain(|d| d.refusal.is_some());
         }
@@ -331,6 +395,10 @@ impl Platform for Sim {
             (16_000, 8, self.sc.battery.then_some(true))
         }
     }
+    fn cpu_id(&self) -> Option<(u32, u32)> {
+        // an i5-13400 (Raptor Lake) or the sample PC's i5-4570 (Haswell)
+        Some((6, if self.sc.new_cpu { 0xbf } else { 0x3c }))
+    }
     fn mem_used_mib(&self) -> u64 {
         1_850
     }
@@ -342,6 +410,9 @@ impl Platform for Sim {
         }
         if self.sc.weak_pc {
             env.push(("FAKE_CORE_PC".into(), "weak".into()));
+        }
+        if self.sc.new_cpu {
+            env.push(("FAKE_CORE_PC".into(), "newcpu".into()));
         }
         if self.sc.side_by_side {
             env.push(("FAKE_CORE_SIDE_BY_SIDE".into(), "1".into()));
@@ -386,8 +457,8 @@ impl Platform for Sim {
     fn previous_log(&self) -> Option<String> {
         None
     }
-    fn volume_target(&self, _target: &Target) -> Option<PathBuf> {
-        None
+    fn volume_target(&self, _target: &Target) -> Result<Option<PathBuf>, String> {
+        Ok(None)
     }
     fn versions(&self) -> Versions {
         Versions { release: "beta1".into(), bundle: "v6.3".into(), engine_commit: "8bfd9b3a1c44".into(), engine_contains: "main 8714498c + #342 #347 #341 #355".into(), image_id: "a1b2c3d4e5f60718".into(), ..Versions::of_this_program() }
@@ -396,20 +467,34 @@ impl Platform for Sim {
         self.dir.clone()
     }
 
-    fn prepare_target(&self, disk: &Disk, layout: Layout, note: Note) -> Result<Target, String> {
+    fn prepare_target(&self, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, DriveError> {
         let now = self.disks();
-        let cur = now.iter().find(|d| d.id == disk.id).ok_or("the disk is no longer there")?;
-        if !cur.same_as(disk) {
-            return Err("the disk changed since it was chosen".into());
+        let cur = now.iter().find(|d| d.id == disk.id).ok_or(DriveError::nothing_written("the disk is no longer there"))?;
+        if !cur.same_as(disk) || self.sc.prepare == "early" {
+            return Err(DriveError::nothing_written("the disk is not the one that was chosen any more. Nothing was written to it"));
         }
-        self.erased.fetch_add(1, Ordering::SeqCst);
-        note(&format!("erasing {} ({} partitions)", disk.model, disk.parts.len()));
+        match place {
+            Place::Whole => {
+                self.erased.fetch_add(1, Ordering::SeqCst);
+                note(&format!("erasing {} ({} partitions)", disk.model, disk.parts.len()));
+            }
+            Place::Beside(r) => {
+                if !cur.regions().contains(r) {
+                    return Err(DriveError::nothing_written("the free space is not what was offered"));
+                }
+                self.beside.fetch_add(1, Ordering::SeqCst);
+                note(&format!("adding three partitions in {} of free room; the other {} are not touched", human_size(r.size), disk.parts.len()));
+            }
+        }
         self.pause(1.5);
+        if self.sc.prepare == "late" {
+            return Err("a new partition did not appear".into());
+        }
         note("creating the partitions");
         self.pause(1.0);
         let work = self.dir.join("work");
         std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-        Ok(Target { disk: disk.clone(), layout, work, esp_dev: "/dev/sim-esp".into(), macos_dev: "/dev/sim-macos".into() })
+        Ok(Target { disk: disk.clone(), layout, work, esp_dev: "/dev/sim-esp".into(), macos_dev: "/dev/sim-macos".into(), place: place.clone(), numbers: [1, 2, 3], unique: [[1; 16], [2; 16], [3; 16]] })
     }
     fn scratch_used(&self, _target: &Target) -> u64 {
         41 * GIB
@@ -425,6 +510,31 @@ impl Platform for Sim {
         }
         progress(used, used);
         Ok(())
+    }
+    fn erase_unfinished(&self, disk: &Disk, note: Note) -> Result<(), DriveError> {
+        let now = self.disks();
+        let cur = now.iter().find(|d| d.id == disk.id).ok_or(DriveError::nothing_written("the disk is no longer there"))?;
+        if !cur.same_as(disk) || !(cur.is_unfinished() || cur.stopped_beside()) {
+            return Err(DriveError::nothing_written("the drive no longer holds an unfinished installation"));
+        }
+        note("erasing the unfinished installation");
+        self.pause(1.0);
+        self.unfinished_erased.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn save_log(&self, reason: &str, text: &str) -> Result<String, String> {
+        if self.sc.no_stick {
+            return Err("this PC was not started from the installer's USB drive".into());
+        }
+        self.saved_logs.lock().unwrap().push((reason.to_string(), text.to_string()));
+        Ok(log_file_name(1_797_000_000, reason))
+    }
+    fn boot_entry(&self) -> Option<BootEntry> {
+        Some(match self.sc.boot_entry.as_str() {
+            "once" => BootEntry::OnceOnly { number: 4, why: "the firmware refused the new boot order".into() },
+            "none" => BootEntry::None { why: "this PC did not start in UEFI mode".into() },
+            _ => BootEntry::Listed { number: 4 },
+        })
     }
     fn finish_target(&self, target: &Target, _ok: bool, note: Note) -> Result<(), String> {
         note("removing the build area");

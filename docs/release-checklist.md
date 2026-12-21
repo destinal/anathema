@@ -12,7 +12,8 @@ or git.
 ## Every installer release
 
 - [ ] The draft `installer-vX.Y.Z` holds the three apps, `SHA256SUMS` and `installer-manifest.json`
-- [ ] `tools/release/sign-sums.sh installer-vX.Y.Z`
+- [ ] `tools/release/add-image.sh installer-vX.Y.Z FILE...` with both images, their `.zip` files and licence packs
+- [ ] `tools/release/sign-sums.sh installer-vX.Y.Z` (refuses a draft with files that are not in `SHA256SUMS`)
 - [ ] Try the downloaded apps, then publish
 
 ## Every system or app update

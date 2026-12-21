@@ -4,7 +4,7 @@
 use crate::model::*;
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn rd(p: impl AsRef<Path>) -> String {
     fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default()
@@ -20,7 +20,30 @@ pub fn part_name(disk: &str, n: u32) -> String {
 }
 
 fn serial_of(name: &str) -> String {
-    let base = format!("/sys/block/{name}");
+    serial_in(&format!("/sys/block/{name}"))
+}
+
+/// `base`: the drive's folder in sysfs.
+fn serial_in(base: &str) -> String {
+    let serial = scsi_serial(base);
+    if on_usb(Path::new(base)) { usb_serial(&serial, Path::new(base), Path::new("/sys/block")) } else { serial }
+}
+
+fn on_usb(base: &Path) -> bool {
+    fs::canonicalize(base).is_ok_and(|p| p.display().to_string().contains("/usb"))
+}
+
+/// The serial number of the drive behind a device number, if that is still the drive with this `generation`.
+pub fn serial_of_device(major: u32, minor: u32, generation: &str) -> Result<String, String> {
+    let base = format!("/sys/dev/block/{major}:{minor}");
+    let now = rd(format!("{base}/diskseq"));
+    if now.is_empty() || now != generation {
+        return Err("the drive is no longer there".into());
+    }
+    Ok(serial_in(&base))
+}
+
+fn scsi_serial(base: &str) -> String {
     for f in ["device/serial", "serial"] {
         let s = rd(format!("{base}/{f}"));
         if !s.is_empty() {
@@ -36,6 +59,42 @@ fn serial_of(name: &str) -> String {
     }
     let w = rd(format!("{base}/device/wwid"));
     if w.is_empty() { rd(format!("{base}/wwid")) } else { w }
+}
+
+/// The serial number of a drive on USB, empty if it has none that tells it from others. The kernel does not ask plain USB
+/// sticks for the SCSI page, so theirs is the one of the USB device.
+fn usb_serial(scsi: &str, base: &Path, blocks: &Path) -> String {
+    if telling(scsi) {
+        return scsi.to_string();
+    }
+    let Some(device) = usb_device(base) else { return String::new() };
+    // a card reader gives all its slots the one number, also for the empty slots: it says nothing about the card
+    let slots = fs::read_dir(blocks).map(|d| d.flatten().filter(|e| usb_device(&e.path()).as_ref() == Some(&device)).count()).unwrap_or(0);
+    let number = rd(device.join("serial"));
+    if slots == 1 && telling(&number) { number } else { String::new() }
+}
+
+/// The USB device a drive hangs on: the nearest one above it, never the hub or dock that one is plugged into.
+fn usb_device(base: &Path) -> Option<PathBuf> {
+    fs::canonicalize(base).ok()?.ancestors().find(|p| p.join("idVendor").is_file()).map(Path::to_path_buf)
+}
+
+/// Can be shown and compared, and is not one character over and over, as cheap sticks have it.
+fn telling(serial: &str) -> bool {
+    let mut chars = serial.chars().filter(|c| c.is_ascii_alphanumeric());
+    let first = chars.next();
+    serial.chars().all(|c| c.is_ascii_graphic() || c == ' ') && chars.any(|c| Some(c) != first)
+}
+
+/// Two attached drives with one number: the number on the screen does not say which of them is meant, so none of those on
+/// USB is a target. (Internal drives with the same number keep being told apart by what else is known of them.)
+fn refuse_same_serials(drives: &mut [Disk]) {
+    let serials: Vec<String> = drives.iter().map(|d| d.serial.clone()).collect();
+    for d in drives.iter_mut().filter(|d| d.bus == Bus::Usb && d.refusal.is_none()) {
+        if serials.iter().filter(|s| **s == d.serial).count() > 1 {
+            d.refusal = Some(Refusal::SameSerial);
+        }
+    }
 }
 
 fn bus_of(name: &str) -> Bus {
@@ -161,6 +220,20 @@ pub fn probe(f: &File, off: u64) -> (String, String) {
     (String::new(), String::new())
 }
 
+/// Added to the boot file names of a partition that could not be read in full.
+const UNREADABLE: &str = "?unreadable";
+
+/// The proof that an installation never finished: our folder is on this boot partition, and the loader is there under the
+/// name it keeps until the very last step (the folder `loader-pending` here, `BOOTX64.LDR` in the text installer). If
+/// `EFI/BOOT/BOOTX64.EFI` exists the install is finished whatever is left over: a rename on FAT adds the new name
+/// before it removes the old one, so a cut in that moment leaves both. For the same reason a waiting folder beside any
+/// `EFI` folder is no proof: the loader may have been in there and be lost or renamed since.
+fn loader_waits(names: &[String]) -> bool {
+    let has = |n: &str| names.iter().any(|x| x == n);
+    let folder_waits = names.iter().any(|n| n.starts_with("ANATHEMA/LOADER")) && !has("EFI");
+    has("ANATHEMA") && (folder_waits || has("EFI/BOOT/BOOTX64.LDR")) && !has("EFI/BOOT/BOOTX64.EFI") && !has(UNREADABLE)
+}
+
 /// The names in the root of a FAT32 volume and in its EFI folder, upper case: enough to tell whose boot files
 /// are on an EFI system partition, without mounting it.
 fn fat32_boot_names(f: &File, off: u64) -> Vec<String> {
@@ -174,18 +247,49 @@ fn fat32_boot_names(f: &File, off: u64) -> Vec<String> {
     let fats = bs[16] as u64;
     let fat_size = u32::from_le_bytes([bs[36], bs[37], bs[38], bs[39]]) as u64;
     let root = u32::from_le_bytes([bs[44], bs[45], bs[46], bs[47]]) as u64;
-    if bps == 0 || spc == 0 || fat_size == 0 {
-        return vec![];
+    if !matches!(bps, 512 | 1024 | 2048 | 4096) || !spc.is_power_of_two() || fat_size == 0 {
+        return vec![UNREADABLE.to_string()];
     }
     let data = off + (reserved + fats * fat_size) * bps;
+    let failed = std::cell::Cell::new(false);
     let cluster = |c: u64| -> Vec<u8> {
         let mut b = vec![0u8; (spc * bps) as usize];
-        let _ = f.read_at(&mut b, data + (c.saturating_sub(2)) * spc * bps);
+        if !f.read_at(&mut b, data + (c.saturating_sub(2)) * spc * bps).is_ok_and(|n| n == b.len()) {
+            failed.set(true);
+        }
         b
     };
-    // one cluster of a folder is plenty for this purpose
+    // the cluster after `c` in the first allocation table, None at the end of the chain
+    let next = |c: u64| -> Option<u64> {
+        let mut b = [0u8; 4];
+        let read = f.read_exact_at(&mut b, off + reserved * bps + c * 4);
+        match u32::from_le_bytes(b) & 0x0FFF_FFFF {
+            n if read.is_ok() && n >= 0x0FFF_FFF8 => None,
+            n if read.is_ok() && (2..0x0FFF_FFF7).contains(&n) && u64::from(n) < fat_size * bps / 4 => Some(n.into()),
+            _ => {
+                failed.set(true);
+                None
+            }
+        }
+    };
+    // A whole folder: a 200 MiB volume has clusters of 512 bytes, so sixteen entries fill one. An entry that starts with
+    // zero ends the folder. A folder of more than 65536 entries does not exist on FAT: that chain runs in a circle.
+    let folder = |first: u64| -> Vec<u8> {
+        let (mut all, mut at) = (vec![], Some(first));
+        while let Some(c) = at {
+            if c < 2 || all.len() >= 65536 * 32 {
+                failed.set(true);
+                break;
+            }
+            let b = cluster(c);
+            let ends = b.chunks_exact(32).any(|e| e[0] == 0);
+            all.extend(b);
+            at = if ends { None } else { next(c) };
+        }
+        all
+    };
     let entries = |c: u64| -> Vec<(String, u64, bool)> {
-        cluster(c).chunks_exact(32).take_while(|e| e[0] != 0).filter(|e| e[0] != 0xE5 && e[11] & 0x0F != 0x0F && e[11] & 0x08 == 0).map(|e| {
+        folder(c).chunks_exact(32).take_while(|e| e[0] != 0).filter(|e| e[0] != 0xE5 && e[11] & 0x0F != 0x0F && e[11] & 0x08 == 0).map(|e| {
             let name = text(&e[0..8]);
             let ext = text(&e[8..11]);
             let first = (u16::from_le_bytes([e[20], e[21]]) as u64) << 16 | u16::from_le_bytes([e[26], e[27]]) as u64;
@@ -195,11 +299,63 @@ fn fat32_boot_names(f: &File, off: u64) -> Vec<String> {
     let mut names = vec![];
     for (name, first, dir) in entries(root) {
         names.push(name.clone());
+        if name == "ANATHEMA" && dir {
+            // the loader's folder waits here (as LOADER~1) until the very last step of an installation
+            names.extend(entries(first).iter().filter(|(n, ..)| !n.starts_with('.')).map(|(n, ..)| format!("ANATHEMA/{n}")));
+        }
         if name == "EFI" && dir {
-            names.extend(entries(first).into_iter().filter(|(n, ..)| !n.starts_with('.')).map(|(n, ..)| format!("EFI/{n}")));
+            let efi = entries(first);
+            names.extend(efi.iter().filter(|(n, ..)| !n.starts_with('.')).map(|(n, ..)| format!("EFI/{n}")));
+            // the loader is a file in EFI/BOOT: whether it is there says whether an installation was finished
+            if let Some((_, boot, true)) = efi.iter().find(|(n, _, d)| n == "BOOT" && *d) {
+                names.extend(entries(*boot).into_iter().filter(|(n, ..)| !n.starts_with('.')).map(|(n, ..)| format!("EFI/BOOT/{n}")));
+            }
         }
     }
+    if failed.get() {
+        // a read that failed says nothing about what is there: callers treat the boot files as unknown, not as missing
+        names.push(UNREADABLE.to_string());
+    }
     names
+}
+
+/// The first and the last megabyte of a range are zeros: no file system, volume or RAID signature of any kind.
+fn zero_ends(f: &File, start: u64, size: u64) -> bool {
+    let mut b = vec![0u8; MIB as usize];
+    [start, start + size - MIB].iter().all(|&off| f.read_at(&mut b, off).is_ok_and(|n| n == b.len()) && b.iter().all(|&x| x == 0))
+}
+
+/// A drive that is really empty: every byte read from the first and the last megabyte and from sixteen places between
+/// is zero, and every read worked. A drive that cannot be read, or holds anything at all (a table of any kind, a
+/// VeraCrypt or dm-crypt volume, a RAID member, ZFS, a backup of something) is not blank, and is not offered.
+fn blank_everywhere(name: &str, size: u64) -> bool {
+    File::open(format!("/dev/{name}")).is_ok_and(|f| blank_file(&f, size))
+}
+
+fn blank_file(f: &File, size: u64) -> bool {
+    size >= 4 * MIB && zeros_at(f, &[0, size - MIB]) && blank_between(f, size)
+}
+
+/// The same for the places between the first and the last MiB, which hold the two copies of a partition table: is a drive
+/// with an empty table really empty?
+fn blank_between(f: &File, size: u64) -> bool {
+    size >= 4 * MIB && zeros_at(f, &places_between(size))
+}
+
+/// Sixteen places spread over a drive, a MiB each.
+pub fn places_between(size: u64) -> Vec<u64> {
+    (1..=16).map(|i| (size / 17 * i) & !(MIB - 1)).collect()
+}
+
+fn zeros_at(f: &File, at: &[u64]) -> bool {
+    let mut b = vec![0u8; MIB as usize];
+    at.iter().all(|&off| f.read_exact_at(&mut b, off).is_ok() && b.iter().all(|&x| x == 0))
+}
+
+/// A drive without partitions that is not empty either. One that cannot be read counts too: nobody knows what is on it.
+fn unrecognised(f: std::io::Result<File>, size: u64, table: &str, parts: &[Part]) -> bool {
+    let no_table = table.is_empty() || table == "none";
+    parts.is_empty() && !f.is_ok_and(|f| if no_table { blank_file(&f, size) } else { blank_between(&f, size) })
 }
 
 fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
@@ -229,11 +385,19 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
             }
             let pname: String = char::decode_utf16(e[56..128].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0)).map(|c| c.unwrap_or('?')).collect();
             let (fs, label) = probe(&f, first * 512);
-            let kind = gpt_kind(&guid(&e[..16])).to_string();
+            let raw_kind = guid(&e[..16]);
+            let kind = gpt_kind(&raw_kind).to_string();
+            let mut pending = false;
             if fs == "FAT32" {
-                boot_names.extend(fat32_boot_names(&f, first * 512));
+                let names = fat32_boot_names(&f, first * 512);
+                pending = loader_waits(&names);
+                boot_names.extend(names);
             }
-            parts.push(Part { number: i as u32 + 1, start: first * 512, size: (last - first + 1) * 512, kind, name: pname, fs, label });
+            let reserved = crate::gpt::KEEP_TYPES.contains(&raw_kind.as_str());
+            let size = (last - first + 1) * 512;
+            // only worth reading for a partition big enough to hold an installation, and never a reserved one
+            let blank = !reserved && size >= REGION_MIN && fs.is_empty() && zero_ends(&f, first * 512, size) && zeros_at(&f, &places_between(size).iter().map(|at| first * 512 + at).collect::<Vec<_>>());
+            parts.push(Part { number: i as u32 + 1, start: first * 512, size, kind, name: pname, fs, label, reserved, blank, pending });
         }
     } else if head[510] == 0x55 && head[511] == 0xAA && head[446..510].chunks_exact(16).any(|e| e[4] != 0) && probe(&f, 0).0.is_empty() {
         table = "MBR".to_string();
@@ -248,7 +412,7 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
             if fs == "FAT32" {
                 boot_names.extend(fat32_boot_names(&f, first * 512));
             }
-            parts.push(Part { number: i as u32 + 1, start: first * 512, size: count * 512, kind: mbr_kind(t).to_string(), name: String::new(), fs, label });
+            parts.push(Part { number: i as u32 + 1, start: first * 512, size: count * 512, kind: mbr_kind(t).to_string(), name: String::new(), fs, label, reserved: false, blank: false, pending: false });
         }
     } else {
         // no table: perhaps one file system on the whole drive
@@ -257,7 +421,7 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
             return (String::new(), vec![], vec![]);
         }
         table = "none".to_string();
-        parts.push(Part { number: 0, start: 0, size, kind: String::new(), name: String::new(), fs, label });
+        parts.push(Part { number: 0, start: 0, size, kind: String::new(), name: String::new(), fs, label, reserved: false, blank: false, pending: false });
     }
     (table, parts, boot_names)
 }
@@ -265,27 +429,39 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
 /// The systems a person would say are "on" the drive, from its partitions and boot files.
 fn systems(parts: &[Part], boot: &[String]) -> Vec<String> {
     let has = |n: &str| boot.iter().any(|b| b == n);
-    // The installer's own layout with its build area still in the table: an installation that was started here and
-    // never finished (stopped, failed, or the PC lost power). Nothing on it is a system; it is erased like any drive.
-    if parts.iter().any(|p| p.name == "anathema-build") {
-        return vec![crate::model::UNFINISHED.to_string()];
-    }
+    // An installation of ours that was started and never finished is one more thing on the drive, and never the only
+    // thing it is called when something else is there too: whatever else was found is listed with it.
+    let triple = crate::model::unfinished_triple(parts, "GPT");
+    let rest: Vec<&Part> = parts.iter().enumerate().filter(|(i, _)| triple.as_ref().is_none_or(|t| !t.contains(i))).map(|(_, p)| p).collect();
+    let names_ours = |p: &Part| [crate::gpt::NAME_ESP, crate::gpt::NAME_MACOS, crate::gpt::NAME_BUILD].contains(&p.name.as_str()) || crate::gpt::OLD_NAMES.contains(&p.name.as_str());
     let mut v = vec![];
-    let windows = has("EFI/MICROSOFT") || parts.iter().any(|p| p.kind == "Microsoft reserved" || p.kind == "Windows recovery" || (p.fs == "NTFS" && p.size > 20 * GIB) || p.fs == "BitLocker");
+    let windows = has("EFI/MICROSOFT") || rest.iter().any(|p| p.kind == "Microsoft reserved" || p.kind == "Windows recovery" || (p.fs == "NTFS" && p.size > 20 * GIB) || p.fs == "BitLocker");
     if windows {
         v.push("Windows".to_string());
     }
-    if has("ANATHEMA") && parts.iter().any(|p| p.fs == "APFS") {
+    let ours = has("ANATHEMA") && rest.iter().any(|p| p.fs == "APFS");
+    // Our boot files and a macOS volume, the table already final, but the loader still under its waiting name: the PC
+    // lost power in the last second of an installation, between the final table and the loader getting its name
+    // (target.rs, `name_loader`). Only the waiting loader is proof. A loader that is not there at all says nothing: a
+    // finished installation with a damaged boot partition looks the same, and it is somebody's macOS.
+    if ours && !windows && triple.is_none() && rest.len() == 2 && rest.iter().all(|p| names_ours(p)) && rest.iter().any(|p| p.pending) {
+        return vec![crate::model::UNFINISHED.to_string()];
+    }
+    if ours {
         v.push("macOS (Anathema)".to_string());
-    } else if parts.iter().any(|p| p.fs == "APFS" || p.fs == "Mac OS Extended") {
+    } else if rest.iter().any(|p| p.fs == "APFS" || p.fs == "Mac OS Extended") {
         v.push("macOS".to_string());
     }
     let distro = [("UBUNTU", "Ubuntu"), ("FEDORA", "Fedora"), ("DEBIAN", "Debian"), ("ARCH", "Arch Linux"), ("OPENSUSE", "openSUSE"), ("MANJARO", "Manjaro"), ("POP", "Pop!_OS"), ("LINUXMINT", "Linux Mint"), ("CENTOS", "CentOS"), ("REDHAT", "Red Hat"), ("NIXOS", "NixOS"), ("CACHYOS", "CachyOS"), ("ENDEAVOUROS", "EndeavourOS"), ("GENTOO", "Gentoo"), ("NEON", "KDE neon"), ("ZORIN", "Zorin OS"), ("ELEMENTARY", "elementary OS")].iter().find(|(d, _)| boot.iter().any(|b| b.strip_prefix("EFI/").is_some_and(|n| n.starts_with(d)))).map(|(_, n)| n.to_string());
-    let linux = parts.iter().any(|p| matches!(p.fs.as_str(), "ext4" | "ext3" | "Btrfs" | "XFS" | "F2FS" | "LVM" | "encrypted (LUKS)") && p.size > 4 * GIB);
+    let linux = rest.iter().any(|p| matches!(p.fs.as_str(), "ext4" | "ext3" | "Btrfs" | "XFS" | "F2FS" | "LVM" | "encrypted (LUKS)") && p.size > 4 * GIB);
     match (distro, linux) {
         (Some(d), _) => v.push(d),
         (None, true) => v.push("Linux".to_string()),
         _ => {}
+    }
+    if triple.is_some() {
+        // listed after whatever else is on the drive
+        v.push(crate::model::UNFINISHED.to_string());
     }
     v
 }
@@ -298,6 +474,20 @@ pub fn in_use(name: &str) -> bool {
         devs.extend(d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(name)));
     }
     devs.iter().any(|d| holders(d) || mounts.lines().any(|l| l.split(' ').next() == Some(&format!("/dev/{d}"))))
+}
+
+/// The two reasons that come before all others, whatever the drive's serial number: the stick the installer was started
+/// from is never offered, and should it not be recognised as that (or be plugged in again under another name), it is still
+/// a USB drive with something on it.
+fn refusal_first(boot: bool, bus: Bus, holds_something: bool) -> Option<Refusal> {
+    if boot {
+        Some(Refusal::BootMedium)
+    } else if bus == Bus::Usb && holds_something {
+        // a USB drive is a target only when it is completely empty, like menu 6 of the text installer
+        Some(Refusal::UsbNotEmpty)
+    } else {
+        None
+    }
 }
 
 /// Every drive, usable or not, each with the reason when it is not.
@@ -327,9 +517,9 @@ pub fn list() -> Vec<Disk> {
         let sector = rd_u64(format!("{base}/queue/logical_block_size")) as u32;
         let (table, parts, boot_names) = partitions(&name, size);
         let systems = if boot_names.iter().any(|b| b == "ANATHEMA") && parts.len() == 1 && bus == Bus::Usb { vec!["Anathema installer".to_string()] } else { systems(&parts, &boot_names) };
-        let refusal = if name == boot {
-            Some(Refusal::BootMedium)
-        } else if bus == Bus::Usb || rd(format!("{base}/removable")) == "1" {
+        let refusal = if let Some(r) = refusal_first(name == boot, bus, !parts.is_empty() || !(table.is_empty() || table == "none") || !blank_everywhere(&name, size)) {
+            Some(r)
+        } else if bus != Bus::Usb && rd(format!("{base}/removable")) == "1" {
             Some(Refusal::External)
         } else if rd(format!("{base}/ro")) == "1" {
             Some(Refusal::ReadOnly)
@@ -344,8 +534,10 @@ pub fn list() -> Vec<Disk> {
         } else {
             None
         };
-        out.push(Disk { id: name.clone(), model, serial, size, bus, rotational: rd(format!("{base}/queue/rotational")) == "1", table: if table == "none" { String::new() } else { table }, parts, systems, refusal, generation: rd(format!("{base}/diskseq")) });
+        let unrecognised = unrecognised(File::open(format!("/dev/{name}")), size, &table, &parts);
+        out.push(Disk { id: name.clone(), model, serial, size, bus, rotational: rd(format!("{base}/queue/rotational")) == "1", table: if table == "none" { String::new() } else { table }, parts, systems, refusal, generation: rd(format!("{base}/diskseq")), loader: boot_names.iter().any(|b| b == "EFI/BOOT/BOOTX64.EFI"), unrecognised });
     }
+    refuse_same_serials(&mut out);
     // what can be used first, then the rest; biggest first within each
     out.sort_by(|a, b| (a.refusal.is_some(), std::cmp::Reverse(a.size)).cmp(&(b.refusal.is_some(), std::cmp::Reverse(b.size))));
     out
@@ -362,6 +554,90 @@ mod tests {
         let p = std::env::temp_dir().join(format!("anathema-probe-{}-{}", std::process::id(), b.iter().map(|&x| x as u64).sum::<u64>()));
         File::create(&p).unwrap().write_all(&b).unwrap();
         (File::open(&p).unwrap(), p)
+    }
+
+    /// A piece of sysfs: `devices` with their serial number (USB devices have an idVendor), `blocks` with their place.
+    fn sysfs(name: &str, devices: &[(&str, Option<&str>)], blocks: &[(&str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("anathema-sysfs-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (path, serial) in devices {
+            let dir = root.join("devices").join(path);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("idVendor"), "0951\n").unwrap();
+            if let Some(s) = serial {
+                fs::write(dir.join("serial"), format!("{s}\n")).unwrap();
+            }
+        }
+        fs::create_dir_all(root.join("block")).unwrap();
+        for (block, path) in blocks {
+            let dir = root.join("devices").join(path).join("block").join(block);
+            fs::create_dir_all(&dir).unwrap();
+            std::os::unix::fs::symlink(&dir, root.join("block").join(block)).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn a_usb_stick_has_the_number_of_its_own_usb_device() {
+        let root = sysfs("own", &[("usb2", Some("0000:00:14.0")), ("usb2/2-1", Some("HUB12345")), ("usb2/2-1/2-1.1", Some("0019E06B4A2C")), ("usb2/2-1/2-1.2", None)], &[("sda", "usb2/2-1/2-1.1/2-1.1:1.0/host6/target6:0:0/6:0:0:0"), ("sdb", "usb2/2-1/2-1.2/2-1.2:1.0/host7/target7:0:0/7:0:0:0")]);
+        let blocks = root.join("block");
+        assert!(on_usb(&blocks.join("sda")));
+        assert_eq!(usb_serial("", &blocks.join("sda"), &blocks), "0019E06B4A2C");
+        assert_eq!(usb_serial("", &blocks.join("sdb"), &blocks), "", "the hub's number is not the stick's");
+        assert_eq!(usb_serial("SCSI0001", &blocks.join("sda"), &blocks), "SCSI0001", "the drive's own page comes first");
+        assert_eq!(usb_serial("0000000000", &blocks.join("sda"), &blocks), "0019E06B4A2C");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_slots_of_a_card_reader_have_no_number_of_their_own() {
+        let slot = |n: u32| format!("usb1/1-3/1-3:1.0/host8/target8:0:0/8:0:0:{n}");
+        let root = sysfs("slots", &[("usb1/1-3", Some("058F63666485"))], &[("sdb", &slot(0)), ("sdc", &slot(1))]);
+        let blocks = root.join("block");
+        for b in ["sdb", "sdc"] {
+            assert_eq!(usb_serial("", &blocks.join(b), &blocks), "");
+        }
+        assert_eq!(usb_serial("CARD0001", &blocks.join("sdb"), &blocks), "CARD0001");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_number_that_tells_nothing_is_none() {
+        for s in ["", " ", "0", "0000000000000000", "00:00:00", "FFFFFFFF", "--------", "12\u{1}34", "12\u{fffd}34", "\u{4e2d}\u{6587}12"] {
+            assert!(!telling(s), "{s:?}");
+        }
+        for s in ["0019E06B4A2C", "00000000000001", "WD-WXK2A80P1T6R", "AA 01"] {
+            assert!(telling(s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn usb_drives_with_the_same_number_are_all_refused() {
+        let disk = |id: &str, bus: Bus, serial: &str, refusal: Option<Refusal>| Disk { id: id.into(), model: "T".into(), serial: serial.into(), size: 200 * GIB, bus, rotational: false, table: String::new(), parts: vec![], systems: vec![], refusal, generation: "1".into(), loader: false, unrecognised: false };
+        let mut d = vec![
+            disk("sda", Bus::Usb, "0123456789AB", None),
+            disk("sdb", Bus::Usb, "0123456789AB", None),
+            disk("sdc", Bus::Usb, "OTHER1", None),
+            disk("sdd", Bus::Usb, "STICK1", Some(Refusal::BootMedium)),
+            disk("sde", Bus::Usb, "STICK1", None), // the same model as the installer's stick
+            disk("nvme0n1", Bus::Nvme, "INTERNAL1", None),
+            disk("sdf", Bus::Usb, "INTERNAL1", None),
+        ];
+        refuse_same_serials(&mut d);
+        let got: Vec<_> = d.iter().map(|d| (d.id.as_str(), d.refusal.clone())).collect();
+        let same = Some(Refusal::SameSerial);
+        assert_eq!(got, [("sda", same.clone()), ("sdb", same.clone()), ("sdc", None), ("sdd", Some(Refusal::BootMedium)), ("sde", same.clone()), ("nvme0n1", None), ("sdf", same)]);
+    }
+
+    #[test]
+    fn the_installers_stick_is_kept_out_by_its_own_rule() {
+        // no serial number is asked for here: the stick stayed out before its number could be read and stays out now
+        for holds_something in [true, false] {
+            assert_eq!(refusal_first(true, Bus::Usb, holds_something), Some(Refusal::BootMedium));
+        }
+        assert_eq!(refusal_first(false, Bus::Usb, true), Some(Refusal::UsbNotEmpty), "not recognised, it still holds the installer");
+        assert_eq!(refusal_first(false, Bus::Usb, false), None);
+        assert_eq!(refusal_first(false, Bus::Sata, true), None);
     }
 
     #[test]
@@ -400,17 +676,106 @@ mod tests {
 
     #[test]
     fn systems_are_named_the_way_people_name_them() {
-        let p = |kind: &str, fs: &str, gib: u64| Part { number: 1, start: 0, size: gib * GIB, kind: kind.into(), name: String::new(), fs: fs.into(), label: String::new() };
+        let p = |kind: &str, fs: &str, gib: u64| Part { number: 1, start: 0, size: gib * GIB, kind: kind.into(), name: String::new(), fs: fs.into(), label: String::new(), reserved: false, blank: false, pending: false };
         assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("Microsoft reserved", "", 1), p("Microsoft basic data", "NTFS", 400)], &["EFI".into(), "EFI/MICROSOFT".into(), "EFI/BOOT".into()]), vec!["Windows"]);
         assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("Linux filesystem", "ext4", 200)], &["EFI".into(), "EFI/UBUNTU".into()]), vec!["Ubuntu"]);
         assert_eq!(systems(&[p("Linux filesystem", "Btrfs", 200)], &[]), vec!["Linux"]);
-        assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("APFS", "APFS", 200)], &["EFI".into(), "ANATHEMA".into()]), vec!["macOS (Anathema)"]);
+        assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("APFS", "APFS", 200)], &["EFI".into(), "EFI/BOOT".into(), "ANATHEMA".into()]), vec!["macOS (Anathema)"]);
+        // the final table, our files, the loader not named yet: cut in the last second, and not a system
+        let named = |mut x: Part, n: &str| {
+            x.name = n.into();
+            x
+        };
+        let final_two = || vec![named(p("EFI system", "FAT32", 1), crate::gpt::NAME_ESP), named(p("APFS", "APFS", 200), crate::gpt::NAME_MACOS)];
+        let mut waiting = final_two();
+        waiting[0].pending = true;
+        assert_eq!(systems(&waiting, &["ANATHEMA".into()]), vec![crate::model::UNFINISHED]);
+        // no loader to be seen, and none waiting: perhaps a finished one with a damaged boot partition
+        assert_eq!(systems(&final_two(), &["ANATHEMA".into()]), vec!["macOS (Anathema)"]);
+        assert_eq!(systems(&final_two(), &["EFI".into(), "ANATHEMA".into()]), vec!["macOS (Anathema)"]);
+        assert_eq!(systems(&final_two(), &[]), vec!["macOS"]);
         assert_eq!(systems(&[p("Microsoft basic data", "NTFS", 100), p("Linux filesystem", "ext4", 100)], &["EFI/MICROSOFT".into(), "EFI/FEDORA".into()]), vec!["Windows", "Fedora"]);
         assert!(systems(&[p("Linux", "ext4", 1)], &[]).is_empty(), "a small data partition is not a system");
         // the installer's own half-made layout, whatever is in its partitions by now
-        let mut build = p("Linux LUKS", "", 300);
-        build.name = "anathema-build".into();
-        assert_eq!(systems(&[p("Linux filesystem", "FAT32", 1), p("Linux filesystem", "APFS", 200), build], &["ANATHEMA".into()]), vec![crate::model::UNFINISHED]);
+        let half = || vec![named(p("Linux filesystem", "FAT32", 1), crate::gpt::NAME_ESP), named(p("Linux filesystem", "APFS", 200), crate::gpt::NAME_MACOS), named(p("Encrypted Linux", "", 300), crate::gpt::NAME_BUILD)];
+        assert_eq!(systems(&half(), &["ANATHEMA".into()]), vec![crate::model::UNFINISHED]);
+        // ... beside a Linux whose boot partition has no EFI/BOOT: the Linux is still listed, and the drive is not "only" ours
+        let mut beside = vec![p("EFI system", "FAT32", 1), p("Linux filesystem", "ext4", 200)];
+        beside.extend(half());
+        assert_eq!(systems(&beside, &["EFI".into(), "EFI/UBUNTU".into(), "ANATHEMA".into()]), vec!["Ubuntu", crate::model::UNFINISHED]);
+        // ... beside a finished Anathema (all five partitions carry our names)
+        let mut five = final_two();
+        five.extend(half());
+        assert_eq!(systems(&five, &["EFI".into(), "EFI/BOOT".into(), "ANATHEMA".into()]), vec!["macOS (Anathema)", crate::model::UNFINISHED]);
+        // a boot partition that could not be read says nothing about the loader
+        assert_eq!(systems(&final_two(), &["EFI".into(), "ANATHEMA".into(), UNREADABLE.into()]), vec!["macOS (Anathema)"]);
+        // our two final partitions beside a Linux that has no EFI/BOOT: not "unfinished", whatever the loader check says
+        let mut mixed = final_two();
+        mixed.push(p("Linux filesystem", "ext4", 200));
+        assert_eq!(systems(&mixed, &["EFI".into(), "EFI/UBUNTU".into(), "ANATHEMA".into()]), vec!["macOS (Anathema)", "Ubuntu"]);
+    }
+
+    #[test]
+    fn a_blank_drive_is_zero_everywhere_and_readable() {
+        let dir = std::env::temp_dir().join(format!("anathema-blank-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usb.img");
+        let size = 64 * MIB;
+        let make = || {
+            let f = File::create(&path).unwrap();
+            f.set_len(size).unwrap();
+            f
+        };
+        make();
+        assert!(blank_file(&File::open(&path).unwrap(), size));
+        // something in the first megabyte (a table or a header), the last (a backup table), or only in the middle
+        // (a VeraCrypt or dm-crypt volume, a RAID member): not blank
+        for at in [100, size - 100, size / 17 * 5 + 4096] {
+            let f = make();
+            f.write_all_at(&[1], at).unwrap();
+            assert!(!blank_file(&File::open(&path).unwrap(), size), "a byte at {at}");
+        }
+        // a drive that cannot be read in full counts as not blank
+        let f = make();
+        f.set_len(size / 2).unwrap();
+        assert!(!blank_file(&File::open(&path).unwrap(), size));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// "No loader" only means "unfinished" when our two partitions are all the drive holds (destinal's test from #370).
+    #[test]
+    fn no_loader_is_unfinished_only_on_a_drive_that_is_all_ours() {
+        let p = |kind: &str, fs: &str, gib: u64| Part { number: 1, start: 0, size: gib * GIB, kind: kind.into(), name: String::new(), fs: fs.into(), label: String::new(), reserved: false, blank: false, pending: false };
+        let named = |kind: &str, fs: &str, gib: u64, name: &str| {
+            let mut x = p(kind, fs, gib);
+            x.name = name.into();
+            x
+        };
+        // our two final partitions alone, the loader seen waiting for its name
+        let mut ours = [named("EFI system", "FAT32", 1, "EFI System Partition"), named("APFS", "APFS", 200, "macOS")];
+        ours[0].pending = true;
+        assert_eq!(systems(&ours, &["ANATHEMA".into()]), vec![crate::model::UNFINISHED]);
+        // a Linux whose boot partition has only EFI/<distro>, next to our two partitions: both are listed
+        let shared = [p("EFI system", "FAT32", 1), p("Linux filesystem", "ext4", 100), ours[0].clone(), ours[1].clone()];
+        let found = systems(&shared, &["EFI".into(), "EFI/DEBIAN".into(), "ANATHEMA".into()]);
+        assert_eq!(found, vec!["macOS (Anathema)", "Debian"]);
+        // the same two kinds of partition under other names are not taken for ours
+        assert_eq!(systems(&[p("EFI system", "FAT32", 1), p("APFS", "APFS", 200)], &["ANATHEMA".into()]), vec!["macOS (Anathema)"]);
+    }
+
+    #[test]
+    fn a_working_install_is_never_waiting_for_its_loader() {
+        let n = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(loader_waits(&n(&["ANATHEMA", "ANATHEMA/LOADER~1"])));
+        assert!(loader_waits(&n(&["EFI", "EFI/BOOT", "EFI/BOOT/BOOTX64.LDR", "ANATHEMA"])), "the text installer's name for it");
+        assert!(!loader_waits(&n(&["EFI", "EFI/BOOT", "EFI/BOOT/BOOTX64.LDR", "EFI/BOOT/BOOTX64.EFI", "ANATHEMA"])));
+        // a leftover waiting folder once there is an EFI folder: the loader may have been in it
+        assert!(!loader_waits(&n(&["EFI", "EFI/BOOT", "EFI/BOOT/BOOTX64.OLD", "ANATHEMA", "ANATHEMA/LOADER~1"])));
+        // the real loader is there too (a cut in the middle of the rename): finished, whatever is left over
+        assert!(!loader_waits(&n(&["EFI", "EFI/BOOT", "EFI/BOOT/BOOTX64.EFI", "ANATHEMA", "ANATHEMA/LOADER~1"])));
+        // nothing waiting, or a read that failed: not waiting
+        assert!(!loader_waits(&n(&["EFI", "EFI/BOOT", "EFI/BOOT/BOOTX64.EFI", "ANATHEMA"])));
+        assert!(!loader_waits(&n(&["ANATHEMA", "ANATHEMA/LOADER~1", UNREADABLE])));
     }
 
     #[test]
@@ -419,5 +784,149 @@ mod tests {
         assert_eq!(part_name("nvme0n1", 2), "nvme0n1p2");
         assert_eq!(part_name("mmcblk0", 1), "mmcblk0p1");
         assert_eq!(part_name("vdb", 3), "vdb3");
+    }
+
+    #[test]
+    fn a_drive_full_of_unrecognised_data_is_not_called_empty() {
+        let path = std::env::temp_dir().join(format!("anathema-unrecognised-{}", std::process::id()));
+        let size = 170 * MIB;
+        let open = || File::open(&path);
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        f.set_len(size).unwrap();
+        assert!(!unrecognised(open(), size, "", &[]) && !unrecognised(open(), size, "GPT", &[]), "a really empty drive");
+        // an empty table, both copies: still nothing on the drive
+        f.write_all_at(b"EFI PART", 512).unwrap();
+        f.write_all_at(b"EFI PART", size - 512).unwrap();
+        assert!(!unrecognised(open(), size, "GPT", &[]));
+        // the same bytes without a table being there are data
+        assert!(unrecognised(open(), size, "", &[]));
+        f.set_len(0).unwrap();
+        f.set_len(size).unwrap();
+        f.write_all_at(&[0x5A; 4096], 50 * MIB).unwrap();
+        assert!(unrecognised(open(), size, "", &[]) && unrecognised(open(), size, "GPT", &[]));
+        // with partitions the drive is described by them
+        let linux = Part { number: 1, start: MIB, size: 100 * MIB, kind: "Linux filesystem".into(), name: String::new(), fs: String::new(), label: String::new(), reserved: false, blank: false, pending: false };
+        assert!(!unrecognised(open(), size, "GPT", &[linux]));
+        std::fs::remove_file(&path).unwrap();
+        assert!(unrecognised(open(), size, "", &[]), "cannot be read");
+    }
+
+    // ---- boot partitions as image files, made with mkfs.fat and mtools, and what the drive list makes of them
+
+    struct Esp(String);
+    impl Drop for Esp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    impl Esp {
+        /// A boot partition in the last moment of an installation: our folder, and the loader's folder waiting in it.
+        fn waiting(name: &str) -> Option<Esp> {
+            let e = Esp(std::env::temp_dir().join(format!("anathema-esp-{name}-{}", std::process::id())).to_string_lossy().into_owned());
+            File::create(&e.0).unwrap().set_len(200 * MIB).unwrap();
+            if !std::process::Command::new("mkfs.fat").args(["-F", "32", "-n", "ANATHEMA", &e.0]).stdout(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) || std::process::Command::new("mdir").arg("-V").output().is_err() {
+                eprintln!("skipped: mkfs.fat and mtools are needed");
+                return None;
+            }
+            e.mtools("mmd", &["::anathema", "::anathema/loader-pending", "::anathema/loader-pending/BOOT"]);
+            e.put("::anathema/loader-pending/BOOT/BOOTX64.EFI");
+            Some(e)
+        }
+        /// The same partition when the installation is finished; `others` files stand before the loader in its folder.
+        fn finished(name: &str, others: usize) -> Option<Esp> {
+            let e = Esp::waiting(name)?;
+            e.mtools("mdeltree", &["::anathema/loader-pending"]);
+            e.mtools("mmd", &["::EFI", "::EFI/BOOT"]);
+            for n in 0..others {
+                e.put(&format!("::EFI/BOOT/F{n}.BIN"));
+            }
+            e.put("::EFI/BOOT/BOOTX64.EFI");
+            Some(e)
+        }
+        fn mtools(&self, tool: &str, args: &[&str]) {
+            assert!(std::process::Command::new(tool).args(["-i", &self.0]).args(args).status().unwrap().success(), "{tool} {args:?}");
+        }
+        fn put(&self, to: &str) {
+            let file = format!("{}.file", self.0);
+            std::fs::write(&file, [0x4d; 900]).unwrap();
+            self.mtools("mcopy", &[&file, to]);
+            std::fs::remove_file(&file).unwrap();
+        }
+        fn zero(&self, at: u64) {
+            std::fs::OpenOptions::new().write(true).open(&self.0).unwrap().write_all_at(&[0; 512], at).unwrap();
+        }
+        /// (start of the first allocation table, start of the root folder)
+        fn places(&self) -> (u64, u64) {
+            let mut b = [0u8; 64];
+            File::open(&self.0).unwrap().read_exact_at(&mut b, 0).unwrap();
+            let reserved = u16::from_le_bytes([b[14], b[15]]) as u64;
+            (reserved * 512, (reserved + b[16] as u64 * u32::from_le_bytes([b[36], b[37], b[38], b[39]]) as u64) * 512)
+        }
+        /// The drive with this boot partition, our macOS partition and nothing else.
+        fn drive(&self) -> Disk {
+            let f = File::open(&self.0).unwrap();
+            let (names, (fs, _)) = (fat32_boot_names(&f, 0), probe(&f, 0));
+            let part = |number: u32, name: &str, kind: &str, fs: &str, pending: bool| Part { number, start: 0, size: GIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: String::new(), reserved: false, blank: false, pending };
+            let parts = vec![part(1, crate::gpt::NAME_ESP, "EFI system", &fs, loader_waits(&names)), part(2, crate::gpt::NAME_MACOS, "APFS", "APFS", false)];
+            let loader = names.iter().any(|n| n == "EFI/BOOT/BOOTX64.EFI");
+            Disk { id: "x".into(), model: "T".into(), serial: "S".into(), size: 200 * GIB, bus: Bus::Nvme, rotational: false, table: "GPT".into(), systems: systems(&parts, &names), parts, refusal: None, generation: "1".into(), loader, unrecognised: false }
+        }
+        fn assert_kept(&self, damaged: bool) {
+            let d = self.drive();
+            assert!(!d.is_unfinished() && d.unfinished_parts().is_none() && !d.systems.contains(&crate::model::UNFINISHED.to_string()), "offered for Start over: {:?}", d.systems);
+            assert_eq!(d.looks_damaged(), damaged);
+        }
+    }
+
+    #[test]
+    fn a_cut_before_the_loader_got_its_name_is_unfinished() {
+        let Some(e) = Esp::waiting("waiting") else { return };
+        let d = e.drive();
+        assert!(d.is_unfinished() && !d.looks_damaged());
+        assert_eq!(d.systems, vec![crate::model::UNFINISHED]);
+        // the text installer's way of waiting
+        e.mtools("mdeltree", &["::anathema/loader-pending"]);
+        e.mtools("mmd", &["::EFI", "::EFI/BOOT"]);
+        e.put("::EFI/BOOT/BOOTX64.LDR");
+        assert!(e.drive().is_unfinished());
+    }
+
+    #[test]
+    fn a_finished_installation_is_never_unfinished_whatever_happened_to_its_boot_partition() {
+        let Some(e) = Esp::finished("healthy", 0) else { return };
+        e.assert_kept(false);
+        e.mtools("mren", &["::EFI/BOOT/BOOTX64.EFI", "::EFI/BOOT/BOOTX64.OLD"]);
+        e.assert_kept(true);
+        let (fat, root) = Esp::finished("root", 0).map(|e| {
+            e.zero(e.places().1);
+            e.assert_kept(true);
+            e.places()
+        }).unwrap();
+        assert!(fat < root);
+        let e = Esp::finished("sector", 0).unwrap();
+        e.zero(0);
+        e.assert_kept(true);
+    }
+
+    #[test]
+    fn a_folder_is_read_to_its_end() {
+        // the loader is the 21st file of its folder, and a cluster holds sixteen entries
+        let Some(e) = Esp::finished("long", 20) else { return };
+        e.assert_kept(false);
+        // the allocation table is gone: where the folder goes on is not known, so neither is whether the loader is there
+        e.zero(e.places().0);
+        assert!(fat32_boot_names(&File::open(&e.0).unwrap(), 0).contains(&UNREADABLE.to_string()));
+        e.assert_kept(true);
+    }
+
+    #[test]
+    fn a_folder_that_runs_in_a_circle_ends_as_unreadable() {
+        let Some(e) = Esp::finished("circle", 20) else { return };
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&e.0).unwrap();
+        // every cluster is followed by itself
+        let table: Vec<u8> = (0..128u32).flat_map(|n| n.to_le_bytes()).collect();
+        f.write_all_at(&table, e.places().0).unwrap();
+        assert!(fat32_boot_names(&f, 0).contains(&UNREADABLE.to_string()));
+        e.assert_kept(true);
     }
 }

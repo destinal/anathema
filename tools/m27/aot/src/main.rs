@@ -13,6 +13,7 @@
 //!   --dump-ents FILE     print FILE's XML entitlements (as embedded in its signature) to stdout
 //!   --dump-ident FILE    print FILE's code signing identifier
 //!   --arch FILE          print FILE's architecture: x86_64, arm64, arm64e, fat or other (instead of lipo -archs)
+//!   --check-rt DIR       fail unless the runtime objects in DIR define every symbol translated code can use
 //!   --sign FILE          just (re)sign FILE in place [--ident ID] [--entitlements FILE]
 
 mod bridge;
@@ -34,6 +35,7 @@ mod lift;
 mod link;
 mod macho;
 mod objc;
+mod rtsyms;
 mod variadic_db;
 mod x86names;
 
@@ -57,7 +59,7 @@ fn run(cmd: &mut Command) -> Result<(), String> {
 /// FNV-1a over the runtime sources, to notice prebuilt objects that are out of date
 fn rt_stamp(rtdir: &Path) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
-    for f in ["aot.h", "aot_rt.c", "aot_abi.c", "aot_eh.c", "aot_x86.s", "aot_cxx.cpp"] {
+    for f in ["aot.h", "aot_pop.h", "aot_rt.c", "aot_abi.c", "aot_eh.c", "aot_x86.s", "aot_cxx.cpp"] {
         for b in std::fs::read(rtdir.join(f)).unwrap_or_default() {
             h = (h ^ b as u64).wrapping_mul(0x100000001b3);
         }
@@ -347,6 +349,24 @@ fn dump_info(what: &str, path: &str) -> Result<(), String> {
         println!("{}", archs.join(" "));
         return Ok(());
     }
+    if what == "--dump-async" {
+        // the functions that may be Swift async ones and pop more than 8 bytes as x86_64 (Program::async_pop), then a count
+        let m = macho::Macho::parse(data)?;
+        let p = cfg::Program::build(&m);
+        let mut starts: Vec<u64> = p.entry_of.keys().copied().collect();
+        starts.sort();
+        let (mut maybe, mut big) = (0, 0);
+        for s in starts {
+            let w = p.entry_word(&m.imports, s, 0);
+            maybe += (w >> 32 & 1 == 0) as usize;
+            if w >> 40 > 1 {
+                big += 1;
+                println!("{s:#x} {}", (w >> 40) * 8);
+            }
+        }
+        println!("entries {} maybe-async {maybe} more-than-8 {big}", p.entry_of.len());
+        return Ok(());
+    }
     if what == "--dump-resolved" {
         let m = macho::Macho::parse(data)?;
         // every indirect call/jump the CFG pass resolved: an import name, or the targets of a jump table
@@ -536,7 +556,7 @@ fn real_main() -> Result<(), String> {
                 build_rt_dir = Some(args[i + 1].clone());
                 i += 1
             }
-            "--dump-ents" | "--dump-ident" | "--arch" | "--dump-resolved" => {
+            "--dump-ents" | "--dump-ident" | "--arch" | "--dump-resolved" | "--dump-async" => {
                 dump = Some((args[i].clone(), args[i + 1].clone()));
                 i += 1
             }
@@ -559,6 +579,7 @@ fn real_main() -> Result<(), String> {
                 }
                 return Ok(());
             }
+            "--check-rt" => return rtsyms::check(Path::new(args.get(i + 1).ok_or("--check-rt needs a folder")?)),
             "--backend" => {
                 backend = args[i + 1].clone();
                 i += 1
@@ -690,6 +711,7 @@ fn real_main() -> Result<(), String> {
     // Lift.
     let mut lf = lift::Lifter::new(&m, &p);
     lf.hints = callsites::scan(&p, &|i| bridge::reg_arg(&m.imports[i].name).is_some());
+    lf.wide = callsites::wide_calls(&p, bridge::STACK_WORDS, &|i| bridge::may_be_wide(&m.imports[i].name));
     // M27AOT_SRET_LOG=1: which rule gave each call its struct-return hint
     if std::env::var_os("M27AOT_SRET_LOG").is_some() {
         for (a, i, why) in callsites::sret_reasons(&p, &|i| bridge::reg_arg(&m.imports[i].name).is_some()) {
@@ -830,21 +852,21 @@ fn real_main() -> Result<(), String> {
     let mut starts: Vec<(u64, usize, usize)> = p.entry_of.iter().map(|(&s, &(u, e))| (s, u, e)).collect();
     starts.sort();
     let _ = writeln!(ft, "__attribute__((visibility(\"hidden\"))) const aot_fent aot_ftab[] = {{");
-    let mut nplain = 0;
+    let (mut nplain, mut nbig) = (0, 0);
     for &(s, u, e) in &starts {
         let first = p.units[u].entries[0];
         let _ = writeln!(ft, "  {{ 0x{:x}, U_{first:x}, {e} }},", s - m.base);
         // bit 32 of the entry word: the function is not async, so aot_enter returns with a plain `ret` whatever
         // follows the caller's call (see Program::returns_plainly)
-        let plain = p.returns_plainly(&m.imports, s);
-        nplain += plain as usize;
-        let ew = e as u64 | (plain as u64) << 32;
+        let ew = p.entry_word(&m.imports, s, e);
+        nplain += (ew >> 32 & 1) as usize;
+        nbig += (ew >> 40 > 1) as usize;
         let _ = writeln!(
             ents_s,
             "\t.globl _E_{s:x}\n\t.p2align 3\n_E_{s:x}:\n\tlea r11, [rip + _U_{first:x}]\n\tmov r10, {ew}\n\tjmp _aot_enter"
         );
     }
-    eprintln!("m27aot: {} entries, {nplain} return plainly (never `ret 8`)", starts.len());
+    eprintln!("m27aot: {} entries, {nplain} return plainly, {nbig} async ones pop more than 8 bytes", starts.len());
     let _ = writeln!(ft, "}};");
     let mut ntyped = 0;
     for &(s, u, e) in starts.iter().filter(|e| typed(&e.0)) {
@@ -980,7 +1002,7 @@ fn real_main() -> Result<(), String> {
                 .map(|&(s, u, e)| glue::Entry {
                     start: s,
                     first: p.units[u].entries[0],
-                    word: e as u64 | (p.returns_plainly(&m.imports, s) as u64) << 32,
+                    word: p.entry_word(&m.imports, s, e),
                     typed: if typed(&s) { Some(mtypes[&s].clone()) } else { None },
                 })
                 .collect(),

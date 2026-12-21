@@ -1,0 +1,3 @@
+wrong results: 0
+jumps out of one handler: yes, out of two: yes
+wrong after a jump: 0, stack pointer moved: 0

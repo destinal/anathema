@@ -46,6 +46,7 @@ typedef struct cpu {
     u64 fpcr, fpsr; /* 768 */
     u64 tpidr;      /* 784 */
     u64 excl_addr, excl_val, excl_val2;
+    u64 xwords;     /* 816: stack argument words of the call about to be made, 0 = not known to be more than XSTACK_MIN */
     /* runtime bookkeeping */
     u64 stack_lo, stack_hi;
     u64 depth;
@@ -234,7 +235,7 @@ typedef struct eframe {
     u64 rbx, r15;    /* 368: the caller's, with r12..r14 above every callee-saved register an unwind out of
                       * lifted code has to give back (aot_eh.c) */
     u64 exc;         /* 384: an exception left the lifted code: aot_enter resumes its unwind */
-    u64 pad2;
+    u64 pop;         /* 392: bytes aot_enter pops after the return address (aot_pop.h); 0: a plain `ret` */
 } eframe;
 
 cpu_t *aot_cpu(void);

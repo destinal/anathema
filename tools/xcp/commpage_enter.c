@@ -46,8 +46,11 @@ void anx_enter(P map, P task, int is64)
 	enter_t e = (enter_t)ENTER_MEM;
 	int k1 = e(map, &d, 4096, 0, FIXED_BEYOND_MAX, h[i], 0, 0, 1, 1, 0, 0, 0);
 	int k2 = e(map, &t, 4096, 0, FIXED_BEYOND_MAX | JIT, h[i + 2], 0, 0, 5, 5, 0, 0, 0);
-	static const char fmt[] __attribute__((section(".text"))) = "anx enter %d: %d %d %p %p\n";
-	((int (*)(const char *, ...))0xffffff8000299620ul)(fmt, is64, k1, k2, h[i], h[i + 2]);
+	// runs at every program start: only a failure is worth a line (the successes filled the log area and the serial port)
+	if (k1 | k2) {
+		static const char fmt[] __attribute__((section(".text"))) = "anx enter %d: %d %d %p %p\n";
+		((int (*)(const char *, ...))0xffffff8000299620ul)(fmt, is64, k1, k2, h[i], h[i + 2]);
+	}
 }
 
 __asm__(

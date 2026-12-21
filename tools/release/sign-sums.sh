@@ -9,7 +9,8 @@
 # <file>.sig, then downloads them again and verifies them with the public key built into the installers.
 #
 # On an installer-vX.Y.Z release, line 1 of SHA256SUMS is `version: X.Y.Z` (the tag without installer-v), added here
-# if missing, so the signed file says which release it belongs to and installers can refuse an older one.
+# if missing, so the signed file says which release it belongs to and installers can refuse an older one. Such a release
+# is not signed while it holds a file that is not listed.
 #
 # The format the installers verify: <file>.sig is base64 (one line) of the raw 64 byte Ed25519 signature over the exact
 # bytes of <file>.
@@ -113,6 +114,12 @@ if os.path.isfile(m):
 for name, want in listed:
     if digest(name) != want.lower():
         die(f"{name} does not match its listed sha256")
+# a file added to the draft by hand would be published with no signed sum, and nobody could check it
+if tag.startswith("installer-v"):
+    own = {f + s for f in ("SHA256SUMS", "installer-manifest.json", "core-manifest.json") for s in ("", ".sig")}
+    extra = sorted(set(os.listdir(d)) - own - {name for name, _ in listed})
+    if extra:
+        die("not listed in SHA256SUMS: " + ", ".join(extra) + " (add them with tools/release/add-image.sh)")
 print(f"sign-sums: {len(listed)} listed digests match")
 PY
 

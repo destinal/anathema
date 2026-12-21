@@ -5,6 +5,7 @@
 <p align="center">
   <a href="https://github.com/summythq/anathema/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/summythq/anathema?style=for-the-badge&logo=github&labelColor=000000&color=d11a20"></a>
   <a href="https://github.com/summythq/anathema/forks"><img alt="Forks" src="https://img.shields.io/github/forks/summythq/anathema?style=for-the-badge&logo=github&labelColor=000000&color=d11a20"></a>
+  <a href="https://github.com/summythq/anathema/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/summythq/anathema/total?style=for-the-badge&logo=github&labelColor=000000&color=d11a20"></a>
   <a href="https://discord.gg/ZSQxYC8RT7"><img alt="Discord" src="https://img.shields.io/badge/discord-join-d11a20?style=for-the-badge&logo=discord&logoColor=white&labelColor=000000"></a>
   <img alt="Written in Rust" src="https://img.shields.io/badge/rust-UEFI-d11a20?style=for-the-badge&logo=rust&logoColor=white&labelColor=000000">
   <img alt="macOS 27.3" src="https://img.shields.io/badge/macOS-27.3-d11a20?style=for-the-badge&logo=apple&logoColor=white&labelColor=000000">

@@ -6,6 +6,31 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// What the drive screen calls a drive that an installation was started on and never finished.
+/// See `Disk::unfinished_parts`.
+pub fn unfinished_triple(parts: &[Part], table: &str) -> Option<Vec<usize>> {
+    if table != "GPT" {
+        return None;
+    }
+    let kinds = ["Linux filesystem", "Encrypted Linux"];
+    let find = |new: &str, old: &str, fs: &[&str]| -> Option<usize> {
+        let hits: Vec<usize> = parts.iter().enumerate().filter(|(_, p)| (p.name == new || p.name == old) && kinds.contains(&p.kind.as_str()) && fs.contains(&p.fs.as_str())).map(|(i, _)| i).collect();
+        // a name that is also used by a finished (differently typed) partition is fine, but two unfinished ones are not
+        (hits.len() == 1).then(|| hits[0])
+    };
+    if let (Some(e), Some(m), Some(b)) = (find(crate::gpt::NAME_ESP, crate::gpt::OLD_NAMES[0], &["", "FAT32"]), find(crate::gpt::NAME_MACOS, crate::gpt::OLD_NAMES[1], &["", "APFS"]), find(crate::gpt::NAME_BUILD, crate::gpt::OLD_NAMES[2], &[""])) {
+        return Some(vec![e, m, b]);
+    }
+    // the table already final, but the loader's folder still under its waiting name: the cut came in the last second
+    // (exactly one boot partition of ours that is waiting, and one macOS partition of ours)
+    let ours = |p: &Part, name: &str, kind: &str, fs: &[&str]| p.name == name && p.kind == kind && fs.contains(&p.fs.as_str());
+    let esps: Vec<usize> = parts.iter().enumerate().filter(|(_, p)| p.pending && ours(p, crate::gpt::NAME_ESP, "EFI system", &["FAT32"])).map(|(i, _)| i).collect();
+    let macs: Vec<usize> = parts.iter().enumerate().filter(|(_, p)| ours(p, crate::gpt::NAME_MACOS, "APFS", &["", "APFS"])).map(|(i, _)| i).collect();
+    if esps.len() == 1 && macs.len() == 1 && parts.iter().filter(|p| p.pending).count() == 1 {
+        return Some(vec![esps[0], macs[0]]);
+    }
+    None
+}
+
 pub const UNFINISHED: &str = "An unfinished Anathema installation";
 pub const MACOS: &str = "macOS 27.3";
 /// Apple's build the core pins.
@@ -190,6 +215,11 @@ pub struct HwCheck {
     pub ram_mib: u64,
     pub cpus: usize,
     pub on_battery: Option<bool>,
+    /// the processor as the kernel's model table sees it (CPUID family and model), for a report
+    pub cpu_family: Option<u32>,
+    pub cpu_model: Option<u32>,
+    /// what "Check this PC" warned about when the person chose to go on all the same
+    pub continued_despite: Vec<String>,
 }
 
 // ---- licence ---------------------------------------------------------------------------------------------
@@ -227,6 +257,15 @@ pub struct Part {
     /// what is actually found in it ("NTFS", "ext4", "APFS"), if recognised
     pub fs: String,
     pub label: String,
+    /// a partition a system needs to start or recover (EFI system, Microsoft reserved, Windows recovery, BIOS
+    /// boot): never reused, even when it looks empty
+    pub reserved: bool,
+    /// no file system, no signature, and the first and last megabyte are zeros: only read for partitions big enough
+    /// to hold an installation
+    pub blank: bool,
+    /// a boot partition that still holds the loader's folder under its waiting name: the last second of an
+    /// installation never happened (target.rs, `name_loader`)
+    pub pending: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -238,6 +277,10 @@ pub enum Refusal {
     Sector(u32),
     InUse,
     NoSerial,
+    /// a USB drive whose serial number another attached drive has too
+    SameSerial,
+    /// a USB drive that already holds something: only an empty one is offered as a target
+    UsbNotEmpty,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -256,9 +299,153 @@ pub struct Disk {
     pub refusal: Option<Refusal>,
     /// changes when the disk is unplugged and another takes its name
     pub generation: String,
+    /// EFI/BOOT/BOOTX64.EFI was seen on a boot partition. That it was not seen proves nothing: the partition may be damaged
+    pub loader: bool,
+    /// no partitions, but not zeros either: a whole-drive encrypted volume, or a drive whose start was damaged
+    pub unrecognised: bool,
+}
+
+/// What the PC's firmware was told about the new system when the installation ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum BootEntry {
+    /// an entry was added, it is the next start, and it is at the end of the boot order: the boot menu lists it
+    Listed { number: u16 },
+    /// an entry was added and is the next start, but it is not in the boot order (and why): the menu may not list it
+    OnceOnly { number: u16, why: String },
+    /// no entry could be added (and why): the drive has to be chosen in the boot menu
+    None { why: String },
+}
+
+/// What the Done screen says after an installation beside another system: only what the firmware really took.
+pub fn after_beside_text(entry: Option<&BootEntry>) -> String {
+    let kept = "Everything else on the drive was left as it was.";
+    match entry {
+        Some(BootEntry::Listed { .. }) => format!("{kept} macOS starts now. Later, pick it in your PC’s boot menu. The PC keeps starting what it always did."),
+        Some(BootEntry::OnceOnly { .. }) => format!("{kept} macOS starts now, this one time. After that the PC starts what it always did. The installer couldn’t safely add macOS to this PC’s boot menu, so it may be missing there: press the boot-menu key as the PC starts (F12 on most PCs) and choose “Anathema” if it is listed. If it isn’t, add a boot entry for this drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord."),
+        _ => format!("{kept} The installer couldn’t tell this PC to open macOS, so it starts what it always did. To open macOS, press the boot-menu key as the PC starts (F12 on most PCs) and look for this drive; if that opens the other system, add a boot entry for the drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord."),
+    }
+}
+
+/// Where an installation goes on the chosen drive.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub enum Place {
+    /// the whole drive, erased
+    Whole,
+    /// into free space (or one empty partition) of a drive that keeps everything else it has
+    Beside(Region),
+}
+
+/// A stretch of a drive an installation can go in, in bytes from the start of the drive, on 1 MiB boundaries.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Region {
+    pub start: u64,
+    pub size: u64,
+    /// the number of an empty partition that is replaced; None for free space
+    pub partition: Option<u32>,
+}
+
+/// The smallest stretch of free space an installation fits in: boot partition, the smallest macOS, the build area and
+/// a little to spare.
+pub const REGION_MIN: u64 = ESP_SIZE + MACOS_MIN + SCRATCH_SIZE + GIB;
+
+/// The first and last sector the table itself leaves usable on a disk of this size (GPT, 128 entries).
+fn usable_bytes(size: u64) -> (u64, u64) {
+    (34 * 512, size.saturating_sub(34 * 512))
 }
 
 impl Disk {
+    /// The reason this drive may not be installed beside other systems, if there is one. A drive that is too small
+    /// for a whole install is judged by its free space instead, so that refusal does not count here.
+    pub fn beside_refusal(&self) -> Option<Refusal> {
+        match &self.refusal {
+            Some(Refusal::TooSmall { .. }) | None => None,
+            Some(r) => Some(r.clone()),
+        }
+    }
+
+    /// Stretches of this drive an installation can go in without touching anything: free space, and empty
+    /// partitions of installable size. Empty unless the drive is internal, has a plain GPT and nothing refuses it.
+    pub fn regions(&self) -> Vec<Region> {
+        if self.table != "GPT" || self.beside_refusal().is_some() || !matches!(self.bus, Bus::Nvme | Bus::Sata) {
+            return vec![];
+        }
+        let (lo_limit, hi_limit) = usable_bytes(self.size);
+        let mut parts: Vec<&Part> = self.parts.iter().collect();
+        parts.sort_by_key(|p| p.start);
+        let mut out = vec![];
+        let mut cur = lo_limit;
+        let end_mark = Part { number: 0, start: hi_limit, size: 0, kind: String::new(), name: String::new(), fs: String::new(), label: String::new(), reserved: false, blank: false, pending: false };
+        for p in parts.iter().copied().chain(std::iter::once(&end_mark)) {
+            let lo = cur.div_ceil(MIB) * MIB;
+            let hi = p.start.min(hi_limit) / MIB * MIB;
+            if hi > lo && hi - lo >= REGION_MIN {
+                out.push(Region { start: lo, size: hi - lo, partition: None });
+            }
+            cur = cur.max(p.start + p.size);
+        }
+        for p in &self.parts {
+            if !p.reserved && p.blank && p.size >= REGION_MIN && p.number > 0 {
+                out.push(Region { start: p.start, size: p.size, partition: Some(p.number) });
+            }
+        }
+        out
+    }
+
+    /// What stays exactly as it is when installing into `region`: every partition but the one being replaced.
+    pub fn kept(&self, region: &Region) -> Vec<&Part> {
+        self.parts.iter().filter(|p| Some(p.number) != region.partition).collect()
+    }
+
+    /// An installation that was started on this drive and never finished: its table is exactly the partitions this
+    /// installer (or the text one) names, nothing else, and nothing in them that is not ours. Two states count: the
+    /// three partitions with the build area still there, and the final table (boot and macOS partition) with the loader
+    /// seen under its waiting name. A final table without that proof may be a finished installation, somebody's macOS.
+    /// The three partitions need no look at the loader: the build area goes in the same table write that gives the other
+    /// two their types, and macOS does not find its volume on a partition without the APFS type.
+    /// The three partitions of an installation of ours that was started and never finished (a build area still in the
+    /// table, all three with a not-yet-final type), found among whatever else the drive holds. Exactly one of each name:
+    /// two half-made installs, or a name on another type, is "don't know" and gives None.
+    pub fn unfinished_parts(&self) -> Option<Vec<usize>> {
+        unfinished_triple(&self.parts, &self.table)
+    }
+
+    /// A stopped, failed or cut installation beside other things: our three partitions can be removed on their own.
+    pub fn stopped_beside(&self) -> bool {
+        self.unfinished_parts().is_some() && !self.is_unfinished()
+    }
+
+    pub fn is_unfinished(&self) -> bool {
+        if self.table != "GPT" {
+            return false;
+        }
+        let names = |n: [&str; 3]| self.parts.iter().map(|p| p.name.as_str()).eq(n);
+        let numbered = |k: u32| self.parts.iter().map(|p| p.number).eq(1..=k);
+        let ours = |p: &Part, kinds: &[&str], fs: &[&str]| kinds.contains(&p.kind.as_str()) && fs.contains(&p.fs.as_str());
+        let new_names = [crate::gpt::NAME_ESP, crate::gpt::NAME_MACOS, crate::gpt::NAME_BUILD];
+        match self.parts.len() {
+            3 if numbered(3) && (names(new_names) || names(crate::gpt::OLD_NAMES)) => {
+                let unfinished_kind = ["Linux filesystem", "Encrypted Linux"];
+                ours(&self.parts[0], &unfinished_kind, &["", "FAT32"]) && ours(&self.parts[1], &unfinished_kind, &["", "APFS"]) && ours(&self.parts[2], &unfinished_kind, &[""])
+            }
+            2 => self.has_final_table() && self.parts[0].pending,
+            _ => false,
+        }
+    }
+
+    /// Only our boot and macOS partition, typed for their purpose: what a finished installation has, and one that was
+    /// cut just before its loader got its name.
+    fn has_final_table(&self) -> bool {
+        let [esp, mac] = &self.parts[..] else { return false };
+        let ours = |p: &Part, number: u32, name: &str, kind: &str, fs: &str| p.number == number && p.name == name && p.kind == kind && (p.fs.is_empty() || p.fs == fs);
+        self.table == "GPT" && ours(esp, 1, crate::gpt::NAME_ESP, "EFI system", "FAT32") && ours(mac, 2, crate::gpt::NAME_MACOS, "APFS", "APFS")
+    }
+
+    /// Looks like a finished installation of ours whose boot partition is damaged or was changed: the loader is neither in
+    /// place nor waiting. It is never offered for "Start over", and the drive screen says why.
+    pub fn looks_damaged(&self) -> bool {
+        self.has_final_table() && !self.loader && !self.parts[0].pending
+    }
+
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty() && self.systems.is_empty()
     }
@@ -300,6 +487,9 @@ impl Disk {
             None => format!("{} {kind}", human_size(self.size)),
         }
     }
+    pub fn key(&self) -> DriveKey {
+        (self.id.clone(), self.generation.clone())
+    }
     /// The same physical disk as `other`, as far as the kernel can tell.
     pub fn same_as(&self, other: &Disk) -> bool {
         self.id == other.id && self.serial == other.serial && self.size == other.size && self.model == other.model && self.generation == other.generation
@@ -314,7 +504,9 @@ pub struct Layout {
     pub scratch: u64,
 }
 
-pub const ESP_SIZE: u64 = 200 * MIB;
+/// 512 MiB: continuing an interrupted installation needs a temporary loader and installer on it, and with the Wi-Fi
+/// pack 200 MiB left about 36 MB (destinal's review of the shared layout). The text installer follows after beta1.
+pub const ESP_SIZE: u64 = 512 * MIB;
 pub const MACOS_MIN: u64 = 40 * GIB;
 pub const MACOS_MAX: u64 = 512 * GIB;
 /// The build area. With the core writing the volume straight onto its partition, main's engine peaked at 52.4 GiB
@@ -346,6 +538,26 @@ pub fn layout_with(disk_size: u64, macos: Option<u64>) -> Option<Layout> {
         return None;
     }
     Some(Layout { esp: ESP_SIZE, macos, scratch: disk_size - ESP_SIZE - macos - 4 * MIB })
+}
+
+/// The layout inside a stretch of `size` bytes of a drive that keeps other things (the room is the stretch itself, and
+/// the table needs no margin there). `macos` as for `layout_with`.
+pub fn layout_beside(size: u64, macos: Option<u64>) -> Option<Layout> {
+    if size < REGION_MIN {
+        return None;
+    }
+    let room = ((size - ESP_SIZE - SCRATCH_SIZE) / GIB * GIB).min(MACOS_MAX);
+    let default = (room / 2 / GIB * GIB).clamp((64 * GIB).min(room), (256 * GIB).min(room));
+    let macos = macos.unwrap_or(default) / GIB * GIB;
+    if !(MACOS_MIN..=room).contains(&macos) {
+        return None;
+    }
+    Some(Layout { esp: ESP_SIZE, macos, scratch: size - ESP_SIZE - macos })
+}
+
+/// The most macOS can get in a stretch of this size.
+pub fn macos_room_beside(size: u64) -> Option<u64> {
+    (size >= REGION_MIN).then(|| ((size - ESP_SIZE - SCRATCH_SIZE) / GIB * GIB).min(MACOS_MAX))
 }
 
 pub fn layout_for(disk_size: u64) -> Option<Layout> {
@@ -477,7 +689,7 @@ pub struct Failure {
     pub code: String,
     pub text: String,
     pub hint: String,
-    /// the disk had already been erased when it happened
+    /// something may have been written to the disk by then, in this attempt or an earlier one (`State::written`)
     pub disk_erased: bool,
 }
 
@@ -496,17 +708,25 @@ pub struct Install {
     pub failure: Option<Failure>,
     pub disk: Option<Disk>,
     pub user: String,
+    /// the account's full name, kept only to hide it in a shared log
+    pub full_name: String,
     pub peak_ram_mib: u64,
     pub peak_scratch_mib: u64,
     /// what the installer is doing about heat (full speed when nothing)
     pub cooling: crate::cooling::Cooling,
     /// the reading nearest its limit, for the debug port
     pub hottest: Option<crate::cooling::Reading>,
+    /// where on the drive it goes: the whole drive, or beside what is there
+    pub place: Place,
+    /// the copy of the log on the installer's USB drive, once the installation ended: the file's name, or why not
+    pub log_copy: Option<Result<String, String>>,
+    /// what the firmware was told about the new system (None: nothing was tried, as for a USB drive)
+    pub boot_entry: Option<BootEntry>,
 }
 
 impl Default for Install {
     fn default() -> Self {
-        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None }
+        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), full_name: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None, place: Place::Whole, log_copy: None, boot_entry: None }
     }
 }
 
@@ -552,8 +772,25 @@ impl Log {
     }
 }
 
+/// A drive for as long as it stays plugged in: the kernel's name and `generation`.
+pub type DriveKey = (String, String);
+
+/// Erasing a drive that holds only an unfinished installation ("Start over"), by the drive's id.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub enum StartOver {
+    Idle,
+    Running(String),
+    Done(String),
+    Failed(String, String),
+}
+
 // ---- everything ------------------------------------------------------------------------------------------
 pub struct State {
+    pub start_over: StartOver,
+    /// The drives this installer may have written to since it started. A drive is in here before the first step that
+    /// could write, and goes out again only when it is known that nothing was written. Every sentence about whether a
+    /// drive was erased asks this list.
+    pub written: Vec<DriveKey>,
     pub net: NetState,
     pub hw: HwCheck,
     pub licence: Licence,
@@ -570,7 +807,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), log: Log::default(), events: VecDeque::new(), next_event: 0 }
+        State { start_over: StartOver::Idle, written: vec![], net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), log: Log::default(), events: VecDeque::new(), next_event: 0 }
     }
 }
 
@@ -636,5 +873,354 @@ mod size_tests {
         assert!(macos_room(100 * 1_000_000_000).is_none());
         let peak = 524 * GIB / 10; // 52.4 GiB
         assert!(SCRATCH_SIZE * 85 / 100 >= peak, "the build area keeps 15 % above the measured peak");
+    }
+}
+
+/// The log as it is handed on: network names and the serial numbers of drives are left out, because people post logs.
+/// (Passwords and Wi-Fi keys never reach the log at all.)
+pub fn mask_log(text: &str, serials: &[String], ssids: &[String], accounts: &[String]) -> String {
+    let mut out = text.to_string();
+    // longest first, so a name that contains another is hidden whole
+    let mut hide: Vec<(&str, &str)> = serials.iter().filter(|s| s.trim().len() >= 4).map(|s| (s.trim(), "[serial number]")).chain(ssids.iter().filter(|s| !s.is_empty()).map(|s| (s.as_str(), "[network name]"))).collect();
+    hide.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+    for (what, with) in hide {
+        out = out.replace(what, with);
+    }
+    // account names only as whole words ("al" must not be cut out of "failed")
+    for a in accounts.iter().map(|a| a.trim()).filter(|a| a.len() >= 3) {
+        out = replace_word(&out, a, "[account name]");
+    }
+    // a network that has left the scan list is still named between quotes on the Wi-Fi lines
+    out = out.lines().map(|l| if l.to_lowercase().contains("wifi") || l.to_lowercase().contains("wi-fi") { hide_quoted(l) } else { l.to_string() }).collect::<Vec<_>>().join("\n") + if out.ends_with('\n') { "\n" } else { "" };
+    hide_addresses(&out)
+}
+
+fn is_word(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn replace_word(text: &str, word: &str, with: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(word) {
+        let (before, after) = (rest[..i].chars().last(), rest[i + word.len()..].chars().next());
+        out.push_str(&rest[..i]);
+        out.push_str(if is_word(before) || is_word(after) { word } else { with });
+        rest = &rest[i + word.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn hide_quoted(line: &str) -> String {
+    let mut out = String::new();
+    let mut parts = line.split('"');
+    if let Some(first) = parts.next() {
+        out.push_str(first);
+    }
+    for (k, p) in parts.enumerate() {
+        // pieces at even positions after the first quote are inside quotes
+        if k % 2 == 0 && line.matches('"').count() > k {
+            out.push_str("\"[network name]");
+        } else {
+            out.push('"');
+            out.push_str(p);
+        }
+    }
+    out
+}
+
+/// MAC addresses (six pairs of hex digits) and IPv4 addresses.
+fn hide_addresses(text: &str) -> String {
+    let is_mac = |t: &str| {
+        let p: Vec<&str> = t.split(|c| c == ':' || c == '-').collect();
+        p.len() == 6 && p.iter().all(|x| x.len() == 2 && x.chars().all(|c| c.is_ascii_hexdigit()))
+    };
+    let is_v6 = |t: &str| {
+        let g: Vec<&str> = t.split(':').collect();
+        let hex = g.iter().all(|x| x.len() <= 4 && x.chars().all(|c| c.is_ascii_hexdigit()));
+        hex && ((t.contains("::") && g.len() >= 3 && g.iter().any(|x| !x.is_empty())) || (g.len() == 8 && g.iter().all(|x| !x.is_empty())))
+    };
+    let is_ip = |t: &str| {
+        let p: Vec<&str> = t.split('.').collect();
+        p.len() == 4 && p.iter().all(|x| !x.is_empty() && x.len() <= 3 && x.chars().all(|c| c.is_ascii_digit()) && x.parse::<u16>().is_ok_and(|n| n <= 255))
+    };
+    let mut out = String::new();
+    let mut tok = String::new();
+    let flush = |tok: &mut String, out: &mut String| {
+        if is_mac(tok) {
+            out.push_str("[hardware address]");
+        } else if is_v6(tok) {
+            out.push_str("[network address]");
+        } else if is_ip(tok) {
+            out.push_str("[network address]");
+        } else {
+            out.push_str(tok);
+        }
+        tok.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() || c == ':' || c == '-' || c == '.' {
+            tok.push(c);
+        } else {
+            // a trailing full stop ends the sentence, not the address
+            let dots = tok.len() - tok.trim_end_matches(['.', ':', '-']).len();
+            let tail = tok.split_off(tok.len() - dots);
+            flush(&mut tok, &mut out);
+            out.push_str(&tail);
+            out.push(c);
+        }
+    }
+    let dots = tok.len() - tok.trim_end_matches(['.', ':', '-']).len();
+    let tail = tok.split_off(tok.len() - dots);
+    flush(&mut tok, &mut out);
+    out.push_str(&tail);
+    out
+}
+
+/// The file a copy of the log gets on the installer's USB drive: `anathema-20261219-141530-done.log`, in UTC, with why
+/// it was saved (`done`, `stopped`, `poweroff`).
+pub fn log_file_name(unix_secs: u64, reason: &str) -> String {
+    let (days, rest) = ((unix_secs / 86_400) as i64, unix_secs % 86_400);
+    // civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let reason: String = reason.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    format!("anathema-{year:04}{month:02}{day:02}-{:02}{:02}{:02}-{reason}.log", rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::*;
+
+    fn gpt_disk(parts: Vec<Part>, size: u64) -> Disk {
+        Disk { id: "nvme0n1".into(), model: "Test".into(), serial: "S1".into(), size, bus: Bus::Nvme, rotational: false, table: "GPT".into(), parts, systems: vec![], refusal: None, generation: "1".into(), loader: false, unrecognised: false }
+    }
+    fn part(number: u32, start_gib: u64, gib: u64, kind: &str, name: &str, fs: &str) -> Part {
+        Part { number, start: start_gib * GIB, size: gib * GIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: String::new(), reserved: kind == "EFI system" || kind == "Microsoft reserved" || kind == "Windows recovery", blank: false, pending: false }
+    }
+
+    #[test]
+    fn free_space_after_windows_is_offered_and_the_windows_partitions_are_kept() {
+        let d = gpt_disk(vec![part(1, 0, 1, "EFI system", "", "FAT32"), part(2, 1, 99, "Microsoft basic data", "", "NTFS")], 512 * GIB);
+        let r = d.regions();
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].start, r[0].partition), (100 * GIB, None));
+        assert!(r[0].size >= REGION_MIN && r[0].start + r[0].size <= d.size - 34 * 512);
+        assert_eq!(r[0].start % MIB, 0);
+        assert_eq!(r[0].size % MIB, 0);
+        assert_eq!(d.kept(&r[0]).len(), 2);
+    }
+
+    #[test]
+    fn too_little_free_space_offers_nothing() {
+        // 100 GiB of space left is not enough for 200 MiB + 40 + 64 + 1 GiB
+        let d = gpt_disk(vec![part(1, 0, 400, "Microsoft basic data", "", "NTFS")], 500 * GIB + MIB * 2);
+        assert!(d.regions().is_empty());
+        let d = gpt_disk(vec![part(1, 0, 400, "Microsoft basic data", "", "NTFS")], 506 * GIB);
+        assert_eq!(d.regions().len(), 1, "106 GiB free is enough");
+    }
+
+    #[test]
+    fn a_gap_in_the_middle_counts_and_the_biggest_gaps_are_all_listed() {
+        let d = gpt_disk(vec![part(1, 0, 10, "Microsoft basic data", "", "NTFS"), part(2, 200, 50, "Linux filesystem", "", "ext4")], 600 * GIB);
+        let r = d.regions();
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].start, r[0].size), (10 * GIB, 190 * GIB));
+        assert_eq!(r[1].start, 250 * GIB);
+    }
+
+    #[test]
+    fn only_a_plain_internal_gpt_drive_is_offered() {
+        let base = vec![part(1, 0, 10, "Microsoft basic data", "", "NTFS")];
+        let mut d = gpt_disk(base.clone(), 600 * GIB);
+        assert!(!d.regions().is_empty());
+        d.table = "MBR".into();
+        assert!(d.regions().is_empty(), "MBR");
+        let mut d = gpt_disk(base.clone(), 600 * GIB);
+        d.bus = Bus::Usb;
+        assert!(d.regions().is_empty(), "USB");
+        let mut d = gpt_disk(base.clone(), 600 * GIB);
+        d.bus = Bus::Virtual;
+        assert!(d.regions().is_empty(), "the text installer takes nvme and sata only");
+        for r in [Refusal::BootMedium, Refusal::External, Refusal::ReadOnly, Refusal::Sector(4096), Refusal::InUse, Refusal::NoSerial, Refusal::SameSerial] {
+            let mut d = gpt_disk(base.clone(), 600 * GIB);
+            d.refusal = Some(r.clone());
+            assert!(d.regions().is_empty(), "{r:?}");
+        }
+        let mut d = gpt_disk(base, 600 * GIB);
+        d.refusal = Some(Refusal::TooSmall { need: DISK_MIN });
+        assert!(!d.regions().is_empty(), "too small to erase and install is judged by free space instead");
+    }
+
+    #[test]
+    fn an_empty_big_partition_can_be_replaced_but_never_a_system_one() {
+        let mut empty = part(3, 100, 150, "Microsoft basic data", "", "");
+        empty.blank = true;
+        let mut esp = part(1, 0, 200, "EFI system", "", "");
+        esp.blank = true; // looks empty, still never offered
+        let d = gpt_disk(vec![esp, part(2, 200, 100, "Microsoft basic data", "", "NTFS")], 300 * GIB);
+        assert!(d.regions().is_empty());
+        let d = gpt_disk(vec![part(1, 0, 10, "EFI system", "", "FAT32"), empty.clone(), part(2, 250, 49, "Microsoft basic data", "", "NTFS")], 300 * GIB);
+        let r = d.regions();
+        let Some(rep) = r.iter().find(|r| r.partition == Some(3)) else { panic!("no replace option: {r:?}") };
+        assert_eq!((rep.start, rep.size), (100 * GIB, 150 * GIB));
+        assert_eq!(d.kept(rep).len(), 2, "the partition being replaced is not in what is kept");
+        empty.fs = "ext4".into();
+        empty.blank = false;
+        let d = gpt_disk(vec![empty], 300 * GIB);
+        assert!(d.regions().iter().all(|r| r.partition.is_none()));
+    }
+
+    #[test]
+    fn layouts_inside_a_region_leave_no_margin_and_respect_the_minimum() {
+        let size = 150 * GIB;
+        let l = layout_beside(size, None).unwrap();
+        assert_eq!(l.esp + l.macos + l.scratch, size);
+        assert!(l.scratch >= SCRATCH_SIZE);
+        assert!(l.macos >= MACOS_MIN);
+        assert!(layout_beside(REGION_MIN - MIB, None).is_none());
+        assert_eq!(layout_beside(REGION_MIN, Some(MACOS_MIN)).map(|l| l.macos), Some(MACOS_MIN));
+        assert!(layout_beside(REGION_MIN, Some(MACOS_MIN + 5 * GIB)).is_none(), "more than fits");
+        assert_eq!(macos_room_beside(REGION_MIN), Some(41 * GIB));
+    }
+
+    #[test]
+    fn unfinished_means_exactly_our_partitions_and_nothing_of_anyone_elses() {
+        let ours3 = |names: [&str; 3]| vec![part(1, 0, 1, "Linux filesystem", names[0], "FAT32"), part(2, 1, 60, "Linux filesystem", names[1], "APFS"), part(3, 61, 64, "Encrypted Linux", names[2], "")];
+        let new = ["Anathema EFI", "Anathema macOS", "Anathema build"];
+        assert!(gpt_disk(ours3(new), 200 * GIB).is_unfinished());
+        assert!(gpt_disk(ours3(["EFI System Partition", "macOS", "anathema-build"]), 200 * GIB).is_unfinished(), "the GUI's earlier names");
+        // anything else on the drive, or a foreign file system in one of ours, and it is not offered
+        let mut p = ours3(new);
+        p.push(part(4, 130, 10, "Microsoft basic data", "", "NTFS"));
+        assert!(!gpt_disk(p, 200 * GIB).is_unfinished());
+        let mut p = ours3(new);
+        p[1].fs = "NTFS".into();
+        assert!(!gpt_disk(p, 200 * GIB).is_unfinished());
+        let mut p = ours3(new);
+        p[2].fs = "ext4".into();
+        assert!(!gpt_disk(p, 200 * GIB).is_unfinished());
+        let mut p = ours3(new);
+        p[0].name = "Backup".into();
+        assert!(!gpt_disk(p, 200 * GIB).is_unfinished());
+        let mut p = ours3(new);
+        p[1].kind = "Microsoft basic data".into();
+        assert!(!gpt_disk(p, 200 * GIB).is_unfinished());
+        // a build area beside a partition with its final type is no state the installer makes: somebody may be using it
+        for (i, kind) in [(0, "EFI system"), (1, "APFS")] {
+            let mut p = ours3(new);
+            p[i].kind = kind.into();
+            let d = gpt_disk(p, 200 * GIB);
+            assert!(!d.is_unfinished() && d.unfinished_parts().is_none());
+        }
+        let mut d = gpt_disk(ours3(new), 200 * GIB);
+        d.table = "MBR".into();
+        assert!(!d.is_unfinished());
+    }
+
+    #[test]
+    fn a_stopped_install_beside_other_things_can_be_removed_on_its_own() {
+        let ours3 = || vec![part(10, 300, 1, "Linux filesystem", "Anathema EFI", "FAT32"), part(11, 301, 60, "Linux filesystem", "Anathema macOS", "APFS"), part(12, 361, 64, "Encrypted Linux", "Anathema build", "")];
+        let windows = || vec![part(1, 0, 1, "EFI system", "EFI system partition", "FAT32"), part(2, 1, 250, "Microsoft basic data", "", "NTFS")];
+        let mut p = windows();
+        p.extend(ours3());
+        let d = gpt_disk(p, 600 * GIB);
+        assert!(d.stopped_beside() && !d.is_unfinished());
+        assert_eq!(d.unfinished_parts(), Some(vec![2, 3, 4]));
+        // alone, it is the whole-drive kind and not the beside kind
+        let mut alone = ours3();
+        for (i, p) in alone.iter_mut().enumerate() {
+            p.number = i as u32 + 1;
+        }
+        let d = gpt_disk(alone, 600 * GIB);
+        assert!(d.is_unfinished() && !d.stopped_beside());
+        // two half-made installs: don't know which is which
+        let mut p = windows();
+        p.extend(ours3());
+        p.extend(ours3());
+        assert_eq!(gpt_disk(p, 600 * GIB).unfinished_parts(), None);
+        // a finished install beside it does not count as part of the half-made one
+        let mut p = windows();
+        p.push(part(5, 700, 1, "EFI system", "Anathema EFI", "FAT32"));
+        p.push(part(6, 701, 60, "APFS", "Anathema macOS", "APFS"));
+        p.extend(ours3());
+        let d = gpt_disk(p, 700 * GIB);
+        assert_eq!(d.unfinished_parts(), Some(vec![4, 5, 6]));
+        // a partition of someone else with one of our names is not ours
+        let mut p = windows();
+        p.extend(ours3());
+        p[4].fs = "ext4".into();
+        assert!(!gpt_disk(p, 600 * GIB).stopped_beside());
+        let mut p = windows();
+        p.extend(ours3());
+        let mut d = gpt_disk(p, 600 * GIB);
+        d.table = "MBR".into();
+        assert!(!d.stopped_beside());
+    }
+
+    #[test]
+    fn a_cut_after_the_final_table_beside_another_system_is_unfinished_while_the_loader_waits() {
+        let base = || vec![part(1, 0, 1, "EFI system", "EFI system partition", "FAT32"), part(2, 1, 250, "Microsoft basic data", "", "NTFS"), part(3, 300, 1, "EFI system", "Anathema EFI", "FAT32"), part(4, 301, 60, "APFS", "Anathema macOS", "APFS")];
+        let mut p = base();
+        p[2].pending = true;
+        let d = gpt_disk(p, 600 * GIB);
+        assert_eq!(d.unfinished_parts(), Some(vec![2, 3]));
+        assert!(d.stopped_beside());
+        // the loader has its name: a finished system
+        assert_eq!(gpt_disk(base(), 600 * GIB).unfinished_parts(), None);
+        // a waiting folder on someone else's partition, or on two, is not ours to call unfinished
+        let mut p = base();
+        p[0].pending = true;
+        assert_eq!(gpt_disk(p, 600 * GIB).unfinished_parts(), None);
+        let mut p = base();
+        p[2].pending = true;
+        p[0].pending = true;
+        assert_eq!(gpt_disk(p, 600 * GIB).unfinished_parts(), None);
+    }
+
+    #[test]
+    fn a_final_table_without_its_loader_is_unfinished_and_with_it_is_a_system() {
+        let two = || vec![part(1, 0, 1, "EFI system", "Anathema EFI", "FAT32"), part(2, 1, 60, "APFS", "Anathema macOS", "APFS")];
+        // no loader seen is no proof: the boot partition may be damaged. Only the waiting loader is
+        let mut d = gpt_disk(two(), 200 * GIB);
+        assert!(!d.is_unfinished() && d.looks_damaged());
+        d.parts[0].fs = String::new();
+        assert!(!d.is_unfinished() && d.looks_damaged(), "the boot sector is gone");
+        d.loader = true;
+        assert!(!d.is_unfinished() && !d.looks_damaged());
+        let mut p = two();
+        p[0].pending = true;
+        let d = gpt_disk(p.clone(), 200 * GIB);
+        assert!(d.is_unfinished() && !d.looks_damaged());
+        p[0].name = "EFI System Partition".into();
+        assert!(!gpt_disk(p, 200 * GIB).is_unfinished(), "the old names were only ever used with the build area");
+    }
+
+    #[test]
+    fn serials_and_network_names_are_hidden_in_a_shared_log() {
+        let log = "wifi: joining \"Linden House\"\nLinden House Guest is open\nerasing S4EVNX0M512345 (serial S4EVNX0M512345)\nok";
+        let m = mask_log(log, &["S4EVNX0M512345".into(), "ab".into()], &["Linden House".into(), "Linden House Guest".into(), String::new()], &[]);
+        assert_eq!(m, "wifi: joining \"[network name]\"\n[network name] is open\nerasing [serial number] (serial [serial number])\nok");
+        assert_eq!(mask_log("nothing here", &[], &[], &[]), "nothing here");
+        // a network that is not on the scan list any more, addresses and the account name
+        let log = "wifi: joined \"Old Cafe\" with 3c:22:fb:0a:11:9c, got 192.168.1.42.\ncreated the account maryam (maryam@home), failed to look at 1.2.3 or v10.0\n";
+        let log = format!("{log}link-local fe80::1c2d:3e4f:5a6b:7c8d and 2001:db8::1, at 12:30:45\n");
+        let m = mask_log(&log, &[], &[], &["maryam".into(), "ry".into()]);
+        assert_eq!(m, "wifi: joined \"[network name]\" with [hardware address], got [network address].\ncreated the account [account name] ([account name]@home), failed to look at 1.2.3 or v10.0\nlink-local [network address] and [network address], at 12:30:45\n");
+    }
+
+    #[test]
+    fn log_files_are_named_by_time_and_reason() {
+        assert_eq!(log_file_name(0, "done"), "anathema-19700101-000000-done.log");
+        assert_eq!(log_file_name(1_797_000_000, "stopped"), "anathema-20261211-144000-stopped.log");
+        assert_eq!(log_file_name(1_582_934_400 + 3661, "po/wer off"), "anathema-20200229-010101-poweroff.log");
     }
 }

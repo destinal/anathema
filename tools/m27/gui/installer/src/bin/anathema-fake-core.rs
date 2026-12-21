@@ -8,6 +8,7 @@
 //!   FAKE_CORE_SPEED=60   replay sixty times faster than recorded (default 1)
 //!   FAKE_CORE_FAIL=aot   stop with an error when this step starts (catalog, download, extract, aot, ...)
 //!   FAKE_CORE_PC=weak    the hardware check of a PC that cannot run macOS 27
+//!   FAKE_CORE_PC=newcpu  the sample PC with an Intel processor the macOS kernel does not know
 //!   FAKE_CORE_LEAK=1     print the account password in the log, as a misbehaving core might
 
 use std::io::{Read, Write};
@@ -39,7 +40,8 @@ fn fail(code: &str, text: &str, hint: &str) -> ! {
 
 fn replay(rec: &str, speed: f64, fail_at: Option<&str>) {
     let start = Instant::now();
-    // FAKE_CORE_SIDE_BY_SIDE: the events of a newer core. Every step ends with a `step_end`, and the translation is
+    // FAKE_CORE_SIDE_BY_SIDE: the events of a newer core. Every step says when it began and ends with a `step_end`,
+    // the kernel is made while the extraction runs (begun before any step has ended), and the translation is
     // still running when the next step begins (it ends forty events into it), as steps that run side by side do.
     let side_by_side = std::env::var_os("FAKE_CORE_SIDE_BY_SIDE").is_some();
     let mut running: Option<String> = None;
@@ -75,14 +77,29 @@ fn replay(rec: &str, speed: f64, fail_at: Option<&str>) {
                     late = None;
                 }
             }
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(line) {
                 if v["event"] == "step" {
+                    if v["id"] == "kernel" {
+                        continue; // made beside the extraction already
+                    }
                     match running.take() {
                         Some(prev) if prev == "aot" => late = Some((prev, 40)),
-                        Some(prev) => step_end(&prev),
+                        Some(prev) => {
+                            if prev == "extract" {
+                                step_end("kernel");
+                            }
+                            step_end(&prev);
+                        }
                         None => {}
                     }
                     running = v["id"].as_str().map(str::to_string);
+                    v["t"] = start.elapsed().as_secs_f64().into();
+                    emit(&v.to_string());
+                    if v["id"] == "extract" {
+                        emit(&serde_json::json!({"event": "step", "id": "kernel", "title": "Preparing the kernel", "t": start.elapsed().as_secs_f64()}).to_string());
+                        emit(r#"{"event":"progress","step":"kernel","done":1,"total":2,"unit":"bytes"}"#);
+                    }
+                    continue;
                 }
             }
         }
@@ -102,7 +119,7 @@ fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
-fn check(weak: bool) {
+fn check(weak: bool, new_cpu: bool) {
     let item = |id: &str, name: &str, status: &str, detail: &str, class: u32| {
         emit(&serde_json::json!({"event": "check", "item": id, "name": name, "status": status, "detail": detail, "class": class}).to_string());
     };
@@ -118,7 +135,13 @@ fn check(weak: bool) {
         item("usb", "8086:31a8", "partial", "xHCI works; at most 15 ports", 0x0c03);
     } else {
         // the shared mock's PC, plus a Wi-Fi adapter, which this installer has something to say about
-        item("cpu", "Intel(R) Core(TM) i5-4570 CPU @ 3.20GHz", "supported", "Haswell to Cascade Lake boot to the desktop in QEMU", 0);
+        if new_cpu {
+            // the wording of the shared table (crates/anathema-core/data/compat.json) for an Intel model outside the
+            // kernel's list
+            item("cpu", "13th Gen Intel(R) Core(TM) i5-13400", "unsupported", "the macOS 27 kernel does not know this processor yet; known to stop on a real laptop", 0);
+        } else {
+            item("cpu", "Intel(R) Core(TM) i5-4570 CPU @ 3.20GHz", "supported", "Haswell to Cascade Lake boot to the desktop in QEMU", 0);
+        }
         item("ram", "15.9 GB", "supported", "", 0);
         item("firmware", "UEFI", "supported", "", 0);
         item("secure-boot", "Secure Boot off", "supported", "", 0);
@@ -141,7 +164,7 @@ fn main() {
     let fail_at = std::env::var("FAKE_CORE_FAIL").ok();
     let fail_at = fail_at.as_deref();
     match args.first().map(String::as_str) {
-        Some("check") => check(std::env::var("FAKE_CORE_PC").as_deref() == Ok("weak")),
+        Some("check") => check(std::env::var("FAKE_CORE_PC").as_deref() == Ok("weak"), std::env::var("FAKE_CORE_PC").as_deref() == Ok("newcpu")),
         Some("fetch") => {
             let accepted = args.iter().any(|a| a == "--accept-license");
             if fail_at == Some("catalog") {

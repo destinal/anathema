@@ -11,14 +11,14 @@ use std::process::Command;
 /// The release is the folder $FAKE_RELEASE, always a draft.
 const FAKE_GH: &str = r#"#!/usr/bin/env bash
 cmd=$2; shift 3
-dir=; file=; patterns=()
+dir=; files=(); patterns=()
 while [ $# -gt 0 ]; do
     case $1 in
         --dir) dir=$2; shift 2 ;;
         --pattern) patterns+=("$2"); shift 2 ;;
         --repo|--json|--jq) shift 2 ;;
-        --clobber) shift ;;
-        *) file=$1; shift ;;
+        --clobber|--yes) shift ;;
+        *) files+=("$1"); shift ;;
     esac
 done
 case $cmd in
@@ -26,7 +26,8 @@ case $cmd in
     download)
         mkdir -p "$dir"
         if [ ${#patterns[@]} = 0 ]; then cp "$FAKE_RELEASE"/* "$dir/"; else for p in "${patterns[@]}"; do cp "$FAKE_RELEASE/$p" "$dir/"; done; fi ;;
-    upload) cp "$file" "$FAKE_RELEASE/" ;;
+    upload) cp "${files[@]}" "$FAKE_RELEASE/" ;;
+    delete-asset) rm "$FAKE_RELEASE/${files[0]}" ;;
 esac
 "#;
 
@@ -107,9 +108,88 @@ fn sign_sums_output_verifies_with_the_library() {
     }
     std::fs::write(release.join("SHA256SUMS"), &signed).unwrap();
 
+    // a file nobody listed would go out with no signed sum
+    std::fs::write(release.join("extra.zip"), b"added by hand").unwrap();
+    let out = run();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("extra.zip"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!release.join("SHA256SUMS.sig").exists());
+    std::fs::remove_file(release.join("extra.zip")).unwrap();
+
     // a file that is not the one listed is not signed for
     assert!(!release.join("SHA256SUMS.sig").exists());
     std::fs::write(release.join("a.tar.gz"), b"something else").unwrap();
     assert!(!run().status.success());
     assert!(!release.join("SHA256SUMS.sig").exists());
+}
+
+#[test]
+fn add_image_lists_every_file_of_the_release() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for d in ["bin", "release", "files"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let gh = root.join("bin/gh");
+    std::fs::write(&gh, FAKE_GH).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (release, files) = (root.join("release"), root.join("files"));
+
+    let stem = "anathema-online-installer-1.0.0";
+    let text = format!("{stem}-text-x86_64.img.zst");
+    let gui = format!("{stem}-x86_64.img.zst");
+    let pack = format!("{stem}-licenses.tar");
+    let zip = format!("{stem}-x86_64.img.zip");
+    // an empty zstd frame, an empty tar (two zero blocks) and an empty zip
+    let zst = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x00, 0x01, 0x00, 0x00];
+    std::fs::write(files.join(&text), zst).unwrap();
+    std::fs::write(files.join(&gui), zst).unwrap();
+    std::fs::write(files.join(&pack), [0u8; 1024]).unwrap();
+    let mut empty_zip = b"PK\x05\x06".to_vec();
+    empty_zip.resize(22, 0);
+    std::fs::write(files.join(&zip), empty_zip).unwrap();
+    std::fs::write(files.join("other.img.zst"), zst).unwrap();
+
+    let app = format!("{}  Anathema-app.zip", "a".repeat(64));
+    // the old sum of the image is replaced, the version stays on line 1
+    let before = format!("version: 1.0.0\n{app}\n{}  {gui}\n", "b".repeat(64));
+    std::fs::write(release.join("SHA256SUMS"), &before).unwrap();
+    std::fs::write(release.join("SHA256SUMS.sig"), b"stale").unwrap();
+
+    let path = format!("{}:{}", root.join("bin").display(), std::env::var("PATH").unwrap());
+    let run = |tag: &str, names: &[&str]| {
+        Command::new("bash")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/release/add-image.sh"))
+            .arg(tag)
+            .args(names.iter().map(|n| files.join(n)))
+            .env("PATH", &path)
+            .env("FAKE_RELEASE", &release)
+            .env("GH_CONFIG_DIR", root.join("no-gh-login"))
+            .env("GH_TOKEN", "invalid")
+            .env("ANATHEMA_REPO", "invalid.invalid/none")
+            .output()
+            .unwrap()
+    };
+
+    // one wrong name or version, or a broken file, and the release stays as it was
+    assert!(!run("installer-v1.0.0", &[&gui, "other.img.zst"]).status.success());
+    assert!(!run("installer-v1.0.1", &[&gui]).status.success());
+    let text_zip = format!("{stem}-text-x86_64.img.zip");
+    std::fs::write(files.join(&text_zip), b"not a zip").unwrap();
+    assert!(!run("installer-v1.0.0", &[&gui, &text_zip]).status.success());
+    assert_eq!(std::fs::read_to_string(release.join("SHA256SUMS")).unwrap(), before);
+    assert!(release.join("SHA256SUMS.sig").exists() && !release.join(&gui).exists());
+
+    let out = run("installer-v1.0.0", &[&text, &gui, &pack, &zip]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!release.join("SHA256SUMS.sig").exists());
+    let sums = std::fs::read_to_string(release.join("SHA256SUMS")).unwrap();
+    let lines: Vec<&str> = sums.lines().collect();
+    assert_eq!(lines[..2], ["version: 1.0.0", app.as_str()]);
+    let names: Vec<&str> = lines[2..].iter().map(|l| l.split_once("  ").unwrap().1).collect();
+    assert_eq!(names, [&text, &gui, &pack, &zip]);
+    assert!(!sums.contains(&"b".repeat(64)));
+    for n in names {
+        assert!(release.join(n).exists(), "{n}");
+    }
 }

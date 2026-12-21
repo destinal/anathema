@@ -4,7 +4,7 @@
 use crate::core::{self, CoreEvent, Running};
 use crate::eta::{self, Estimator};
 use crate::model::*;
-use crate::platform::{JoinError, Platform, Target};
+use crate::platform::{DriveError, JoinError, Platform, Target};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -24,7 +24,9 @@ pub enum Cmd {
     LicenceFetch,
     Disks,
     /// The user confirmed erasing this disk, having agreed to the licence with this digest.
-    InstallStart { disk: Disk, licence_sha256: String, macos: Option<u64> },
+    InstallStart { disk: Disk, licence_sha256: String, macos: Option<u64>, place: Place },
+    /// The user confirmed erasing a drive that holds only an unfinished installation of ours.
+    EraseUnfinished(Disk),
     InstallAccount(Account),
     /// after a failure: carry on from the stage that failed
     InstallRetry,
@@ -47,6 +49,8 @@ pub struct Shared {
     licence_sha: Mutex<String>,
     macos_size: Mutex<Option<u64>>,
     busy_net: AtomicBool,
+    /// the newest network command that arrived while another one was under way; it runs when that one ends
+    net_next: Mutex<Option<NetWork>>,
     busy_licence: AtomicBool,
     busy_hw: AtomicBool,
     busy_install: AtomicBool,
@@ -134,6 +138,7 @@ impl Backend {
             licence_sha: Mutex::new(String::new()),
             macos_size: Mutex::new(None),
             busy_net: AtomicBool::new(false),
+            net_next: Mutex::new(None),
             busy_licence: AtomicBool::new(false),
             busy_hw: AtomicBool::new(false),
             busy_install: AtomicBool::new(false),
@@ -155,6 +160,7 @@ impl Backend {
             s.hw.ram_mib = ram;
             s.hw.cpus = cpus;
             s.hw.on_battery = battery;
+            (s.hw.cpu_family, s.hw.cpu_model) = sh.platform.cpu_id().unzip();
             s.translator = tr;
             s.versions = versions;
             // known from the first moment, whichever way the network comes up
@@ -190,22 +196,33 @@ impl Backend {
     pub fn log(&self, level: &'static str, text: impl Into<String>) {
         self.sh.log(level, text);
     }
+    /// The person went on although "Check this PC" said macOS probably won't start: kept in the log and in the
+    /// state (the debug port's report), with the processor's family and model, so that a beta report says so.
+    pub fn continued_despite(&self, what: &str) {
+        let cpu = self.state(|s| match (s.hw.cpu_family, s.hw.cpu_model) {
+            (Some(f), Some(m)) => format!("processor family {f} model {m:#x}"),
+            _ => "processor family and model unknown".to_string(),
+        });
+        let line = format!("{what} ({cpu})");
+        self.sh.log("warn", format!("continued despite the warning on Check this PC: {line}"));
+        self.sh.set(|s| {
+            if !s.hw.continued_despite.contains(&line) {
+                s.hw.continued_despite.push(line);
+            }
+        });
+    }
 }
 
 fn run(sh: &Arc<Shared>, cmd: Cmd) {
     match cmd {
-        Cmd::NetAuto => net_auto_then_wifi(sh),
-        Cmd::NetDhcp(iface) => guarded(&sh.busy_net, || {
-            if !net_dhcp(sh, &iface) {
-                offline(sh, Some("The network did not give this PC an address. If your network needs fixed settings, enter them by hand.".into()));
-            }
-        }),
-        Cmd::NetStatic(iface, ip) => guarded(&sh.busy_net, || net_static(sh, &iface, ip)),
+        Cmd::NetAuto => net_command(sh, NetWork::Auto),
+        Cmd::NetDhcp(iface) => net_command(sh, NetWork::Dhcp(iface)),
+        Cmd::NetStatic(iface, ip) => net_command(sh, NetWork::Static(iface, ip)),
         // also looks again for adapters that cannot work as they are (a cable having worked, nobody looked yet)
         Cmd::WifiScan => wifi_prepare(sh),
         Cmd::WifiJoin(net, password) => {
             sh.secret(&password);
-            guarded(&sh.busy_net, || wifi_join(sh, net, &password))
+            net_command(sh, NetWork::Join(net, password))
         }
         Cmd::FetchB43(legacy) => fetch_b43(sh, legacy),
         Cmd::CheckApple => check_apple(sh),
@@ -218,15 +235,20 @@ fn run(sh: &Arc<Shared>, cmd: Cmd) {
                 s.disks_loaded = true;
             });
         }
-        Cmd::InstallStart { disk, licence_sha256, macos } => guarded(&sh.busy_install, || {
+        Cmd::InstallStart { disk, licence_sha256, macos, place } => guarded(&sh.busy_install, || {
             *sh.licence_sha.lock().unwrap() = licence_sha256;
             *sh.macos_size.lock().unwrap() = macos;
+            sh.set(|s| s.install.place = place);
             install(sh, Some(disk));
         }),
+        Cmd::EraseUnfinished(disk) => guarded(&sh.busy_install, || erase_unfinished(sh, disk)),
         Cmd::InstallRetry => guarded(&sh.busy_install, || install(sh, None)),
         Cmd::InstallAccount(a) => {
             sh.secret(&a.password);
-            sh.set(|s| s.install.user = a.user.clone());
+            sh.set(|s| {
+                s.install.user = a.user.clone();
+                s.install.full_name = a.full_name.clone();
+            });
             *sh.account.lock().unwrap() = Some(a);
             sh.account_cv.notify_all();
         }
@@ -244,6 +266,10 @@ fn run(sh: &Arc<Shared>, cmd: Cmd) {
             sh.log("info", if off { "shutting down" } else { "restarting" });
             if sh.target.lock().unwrap().is_some() {
                 teardown(sh, false);
+            }
+            if off {
+                // like menu 0 of the text installer: whatever was logged goes onto the stick before the power goes
+                save_log(sh, "poweroff");
             }
             sh.platform.power(off);
         }
@@ -303,19 +329,51 @@ fn online(sh: &Arc<Shared>, iface: &str, ip: Ipv4, manual: bool) {
     check_apple(sh);
 }
 
-/// The silent attempt: a cable and automatic addressing. Only when that fails does the wizard have work.
-/// The automatic attempt, and after it the look for Wi-Fi when it found no way out.
-/// The Wi-Fi scan runs after the network guard is released: it takes seconds, and while the guard is held every
-/// other network command (settings by hand, "try again") is dropped. A person who pressed "Use these settings"
-/// during the scan got no answer at all.
-fn net_auto_then_wifi(sh: &Arc<Shared>) {
-    let mut offline = false;
-    guarded(&sh.busy_net, || offline = net_auto(sh));
-    if offline {
+/// One piece of network work asked for by the user or by a cable being plugged in.
+enum NetWork {
+    Auto,
+    Dhcp(String),
+    Static(String, Ipv4),
+    Join(WifiNet, String),
+}
+
+/// Runs a network command; if another is under way (joining a Wi-Fi network takes seconds, longer with a wrong
+/// password), keeps it and runs it when that one ends. Only the newest is kept: it is what the person wants now.
+/// Before this, a command that arrived at such a moment was dropped without a word: choosing another network or
+/// sending settings by hand during a join did nothing.
+fn net_command(sh: &Arc<Shared>, work: NetWork) {
+    *sh.net_next.lock().unwrap() = Some(work);
+    let mut scan = false;
+    loop {
+        if sh.busy_net.swap(true, Ordering::SeqCst) {
+            // whoever holds the guard looks at net_next when it is done
+            break;
+        }
+        let next = sh.net_next.lock().unwrap().take();
+        match next {
+            Some(NetWork::Auto) => scan = net_auto(sh),
+            Some(NetWork::Dhcp(iface)) => {
+                if !net_dhcp(sh, &iface) {
+                    offline(sh, Some("The network did not give this PC an address. If your network needs fixed settings, enter them by hand.".into()));
+                }
+            }
+            Some(NetWork::Static(iface, ip)) => net_static(sh, &iface, ip),
+            Some(NetWork::Join(net, password)) => wifi_join(sh, net, &password),
+            None => {}
+        }
+        sh.busy_net.store(false, Ordering::SeqCst);
+        if sh.net_next.lock().unwrap().is_none() {
+            break;
+        }
+    }
+    if scan {
+        // The look for Wi-Fi after a failed automatic attempt runs with the guard released and after anything that
+        // was waiting: it takes seconds, and settings by hand or "try again" must be taken meanwhile.
         wifi_prepare(sh);
     }
 }
 
+/// The silent attempt: a cable and automatic addressing. Only when that fails does the wizard have work.
 /// True when it ended without a connection.
 fn net_auto(sh: &Arc<Shared>) -> bool {
     sh.set(|s| {
@@ -558,7 +616,10 @@ fn net_watch(sh: &Arc<Shared>) {
             NetPhase::Offline if link && !had_link => {
                 sh.log("info", "network: a cable was plugged in");
                 let sh = sh.clone();
-                std::thread::spawn(move || net_auto_then_wifi(&sh));
+                // never in place of something the person asked for a moment ago
+                if !sh.busy_net.load(Ordering::SeqCst) {
+                    std::thread::spawn(move || net_command(&sh, NetWork::Auto));
+                }
             }
             NetPhase::Online => {
                 let gone = active.as_ref().is_some_and(|a| !ifs.iter().any(|i| &i.name == a && i.carrier));
@@ -735,16 +796,20 @@ impl Run<'_> {
         let cmd = self.sh.platform.core();
         self.sh.log("info", format!("core: {} {}", cmd.program.file_name().unwrap_or_default().to_string_lossy(), args.join(" ")));
         // The stages that are running. An older core says only when a step begins, so a step ends the one before
-        // it. A newer core says when each ends (`step_end`) and runs steps side by side: from its first such event
-        // on, a stage ends only when the core says so, and several can be active at once.
+        // it. A newer core says when each ends (`step_end`) and runs steps side by side: there a stage ends only
+        // when the core says so, and several can be active at once. Such a core is known by the time in its first
+        // step already: it starts the kernel beside the extraction, before any step has ended.
         let mut open: Vec<&'static str> = vec![first];
         let mut current: &'static str = first;
         let mut explicit = false;
         self.begin(current);
         let r = core::run(&cmd, &args, stdin, &self.sh.core, &|l| self.sh.raw_event(l), &mut |e| match e {
-            CoreEvent::Step { id, title } => {
+            CoreEvent::Step { id, title, timed } => {
+                explicit |= timed;
                 self.sh.core_log("info", format!("== {title}"));
-                if let Some(stage) = eta::stage_of_step(&id) {
+                // the kernel made beside another step is not a stage of its own: the startup files come last
+                let beside = explicit && id == "kernel" && !open.is_empty();
+                if let Some(stage) = eta::stage_of_step(&id).filter(|_| !beside) {
                     if !open.contains(&stage) {
                         if !explicit {
                             for st in open.drain(..) {
@@ -776,6 +841,9 @@ impl Run<'_> {
             }
             CoreEvent::Progress { step, done, total, unit } => {
                 let stage = step.as_deref().and_then(eta::stage_of_step).unwrap_or(current);
+                if step.as_deref() == Some("kernel") && !open.contains(&stage) {
+                    return;
+                }
                 match step.as_deref() {
                     Some(part) => self.part_progress(stage, part, done, total, &unit),
                     None => self.progress(stage, done, total, &unit),
@@ -869,17 +937,19 @@ fn install(sh: &Arc<Shared>, disk: Option<Disk>) {
                 (s.install.elapsed, s.install.peak_ram_mib, s.install.peak_scratch_mib)
             });
             sh.log("info", format!("installation finished in {}; peak RAM in use {ram} MiB, peak build area {:.1} GiB", exact_duration(secs), scratch as f64 / 1024.0));
+            save_log(sh, "done");
         }
         Err(stage) if sh.stop.load(Ordering::SeqCst) => {
             sh.log("warn", format!("installation stopped by the user during \"{stage}\""));
             teardown(sh, false);
             sh.set(|s| s.install.phase = Phase::Stopped);
+            save_log(sh, "stopped");
         }
         Err(stage) => {
             let (code, text, hint) = run.last_error.lock().unwrap().take().unwrap_or_else(|| ("unknown".into(), "the installation stopped".into(), String::new()));
             sh.log("error", format!("installation failed in \"{stage}\": {text}"));
-            let erased = sh.target.lock().unwrap().is_some() || stage != "prepare-check";
             sh.set(|s| {
+                let erased = s.written.contains(&disk.key());
                 for st in s.install.stages.iter_mut().filter(|st| st.state == StageState::Active) {
                     st.state = StageState::Failed;
                 }
@@ -887,8 +957,26 @@ fn install(sh: &Arc<Shared>, disk: Option<Disk>) {
                 s.install.waiting_for_account = false;
                 s.install.failure = Some(Failure { stage, code, text, hint, disk_erased: erased });
             });
+            save_log(sh, "stopped");
         }
     }
+}
+
+/// Does something that may write to `disk`, and keeps the list of drives that may have been written to (`State::written`)
+/// right: the drive is in it from before the first write, also should this never come back.
+fn writing<T>(sh: &Arc<Shared>, disk: &Disk, f: impl FnOnce() -> Result<T, DriveError>) -> Result<T, DriveError> {
+    let earlier = sh.set(|s| {
+        let earlier = s.written.contains(&disk.key());
+        if !earlier {
+            s.written.push(disk.key());
+        }
+        earlier
+    });
+    let r = f();
+    if !earlier && r.as_ref().is_err_and(|e| !e.written) {
+        sh.set(|s| s.written.retain(|k| *k != disk.key()));
+    }
+    r
 }
 
 fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
@@ -906,13 +994,30 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
     } else {
         run.begin("prepare");
         let now = sh.platform.disks();
-        let same = now.iter().find(|d| d.id == disk.id).is_some_and(|d| d.same_as(disk) && d.refusal.is_none());
+        let place = sh.state.lock().unwrap().install.place.clone();
+        let same = now.iter().find(|d| d.id == disk.id).is_some_and(|d| {
+            d.same_as(disk)
+                && match &place {
+                    Place::Whole => d.refusal.is_none(),
+                    Place::Beside(r) => d.beside_refusal().is_none() && d.regions().contains(r),
+                }
+        });
         if !same {
-            return Err(fail("prepare-check", format!("The {} ({}) is not the one that was chosen any more: it was removed, replaced or changed. Nothing was erased.", disk.friendly(), disk.model), "Choose the drive again."));
+            // "Try again" after an attempt that got as far as writing ends here too: the drive is not what it was then
+            let erased = if sh.state.lock().unwrap().written.contains(&disk.key()) { "An earlier attempt may already have erased it." } else { "Nothing was erased." };
+            return Err(fail("prepare-check", format!("The {} ({}) is not the one that was chosen any more: it was removed, replaced or changed. {erased}", disk.friendly(), disk.model), "Choose the drive again."));
         }
-        let layout = layout_with(disk.size, *sh.macos_size.lock().unwrap()).ok_or_else(|| fail("prepare-check", "The drive is too small for the size that was chosen.".into(), ""))?;
+        let macos = *sh.macos_size.lock().unwrap();
+        let layout = match &place {
+            Place::Whole => layout_with(disk.size, macos),
+            Place::Beside(r) => layout_beside(r.size, macos),
+        }
+        .ok_or_else(|| fail("prepare-check", "The drive is too small for the size that was chosen.".into(), ""))?;
         sh.log("info", format!("layout: macOS {}, build area {}", human_size(layout.macos), human_size(layout.scratch)));
-        let t = sh.platform.prepare_target(disk, layout, &note).map_err(|e| fail("prepare", format!("The drive could not be prepared: {e}."), "The drive may already have been erased."))?;
+        let t = writing(sh, disk, || sh.platform.prepare_target(disk, layout, &place, &note)).map_err(|e| {
+            let written = sh.state.lock().unwrap().written.contains(&disk.key());
+            fail("prepare", format!("The drive could not be prepared: {}.", e.text), if written { "The drive may already have been erased." } else { "" })
+        })?;
         *sh.target.lock().unwrap() = Some(t.clone());
         run.end("prepare");
         t
@@ -971,7 +1076,7 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
     build.extend(["--aot-backend".to_string(), tr.backend.clone()]);
     // The volume goes straight onto its partition: no image in the build area (27 GB less of it), no copy
     // afterwards. The core sizes the container from the partition and reads samples back itself.
-    match sh.platform.volume_target(&target) {
+    match sh.platform.volume_target(&target).map_err(|e| fail("build", e, "The drive was removed or replaced during the installation. Connect it again and start over."))? {
         Some(dev) => build.extend(["--target".to_string(), dev.display().to_string()]),
         None => build.extend(["--size".to_string(), target.layout.macos.to_string()]),
     }
@@ -1001,9 +1106,59 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Copies the log onto the installer's USB drive, once an installation ended (done, stopped or failed) or the PC is
+/// switched off. The text is what the log screen shows: every password was cut out of it as it was written.
+fn save_log(sh: &Arc<Shared>, reason: &str) {
+    let text = {
+        let s = sh.state.lock().unwrap();
+        let raw: String = s.log.lines.iter().map(|l| format!("{:9.1} {:9} {:5} {}\n", l.t, format!("{:?}", l.source), l.level, l.text)).collect();
+        let serials: Vec<String> = s.disks.iter().map(|d| d.serial.clone()).chain(s.install.disk.iter().map(|d| d.serial.clone())).collect();
+        let ssids: Vec<String> = s.net.wifi.nets.iter().map(|n| n.ssid.clone()).chain(s.net.wifi.connected.clone()).chain(s.net.wifi.joining.clone()).collect();
+        mask_log(&raw, &serials, &ssids, &{
+            let mut v = vec![s.install.user.clone(), s.install.full_name.clone()];
+            v.extend(s.install.full_name.split_whitespace().map(|w| w.to_string()));
+            v
+        })
+    };
+    let r = sh.platform.save_log(reason, &text);
+    match &r {
+        Ok(name) => sh.log("info", format!("a copy of this log was saved to the installer's USB drive as logs/{name}")),
+        Err(e) => sh.log("warn", format!("the log could not be copied to the installer's USB drive: {e}")),
+    }
+    if reason != "poweroff" {
+        sh.set(|s| s.install.log_copy = Some(r));
+    }
+}
+
+/// Menu 9 of the text installer, as a command: erase a drive that holds only an unfinished installation of ours.
+fn erase_unfinished(sh: &Arc<Shared>, disk: Disk) {
+    sh.set(|s| s.start_over = StartOver::Running(disk.id.clone()));
+    sh.log("info", format!("erasing the unfinished installation on {} ({}) was confirmed on the screen", disk.model, human_size(disk.size)));
+    let note = |t: &str| sh.log("info", t.to_string());
+    match writing(sh, &disk, || sh.platform.erase_unfinished(&disk, &note)).map_err(|e| e.text) {
+        Ok(()) => {
+            let d = sh.platform.disks();
+            sh.set(|s| {
+                s.disks = d;
+                s.start_over = StartOver::Done(disk.id.clone());
+            });
+        }
+        Err(e) => {
+            sh.log("error", format!("erasing the unfinished installation failed: {e}"));
+            let d = sh.platform.disks();
+            sh.set(|s| {
+                s.disks = d;
+                s.start_over = StartOver::Failed(disk.id.clone(), e);
+            });
+        }
+    }
+}
+
 fn teardown_ok(sh: &Arc<Shared>, target: &Target) -> Result<(), String> {
     let note = |t: &str| sh.log("info", t.to_string());
     let r = sh.platform.finish_target(target, true, &note);
+    let entry = sh.platform.boot_entry();
+    sh.set(|s| s.install.boot_entry = entry);
     *sh.target.lock().unwrap() = None;
     r
 }

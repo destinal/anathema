@@ -11,7 +11,9 @@
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
-	<key>StartInterval</key>
-	<integer>30</integer>
+	<key>WatchPaths</key>
+	<array>
+		<string>/Library/Preferences/SystemConfiguration/NetworkInterfaces.plist</string>
+	</array>
 </dict>
 </plist>

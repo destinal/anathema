@@ -134,7 +134,69 @@ fn a_swapped_disk_is_not_erased() {
     let f = st.app.backend.state(|s| s.install.failure.clone()).unwrap();
     assert!(!f.disk_erased);
     assert!(f.text.contains("Nothing was erased"), "{}", f.text);
+    assert!(said_about_the_drive(&st).iter().all(|s| !s.contains("already") && !s.contains("no system")), "{:?}", said_about_the_drive(&st));
     assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0);
+}
+
+/// Starts an installation on the first drive that fails while the drive is prepared.
+fn failed_start(scenario: &str) -> Stage {
+    let mut st = stage(scenario);
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    assert!(st.click("Install…"));
+    st.step_dt(vec![], 2.5);
+    assert!(st.click("Erase and install"));
+    st.wait("the failure", |s| s.install.phase == Phase::Failed).unwrap();
+    st
+}
+
+/// Everything the installer says about whether the drive was erased, on every screen that says it.
+fn said_about_the_drive(st: &Stage) -> Vec<String> {
+    let f = st.app.snap.install.failure.clone();
+    let mut v = vec![st.app.failed_note().to_string(), st.app.stopped_note().to_string(), st.app.stop_question(), st.app.power_question().to_string(), anathema_installer::screens::failure_words(f.as_ref()).1];
+    v.extend(f.map(|f| format!("{} {}", f.text, f.hint)));
+    v
+}
+
+#[test]
+fn a_drive_that_was_not_written_to_is_never_called_erased() {
+    let mut st = failed_start("speed=900,prepare=early");
+    assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0);
+    for round in ["failed", "stopped"] {
+        assert!(!st.app.snap.install.failure.as_ref().unwrap().disk_erased);
+        for s in said_about_the_drive(&st) {
+            assert!(!s.contains("erased") && !s.contains("no system"), "{round}: {s}");
+        }
+        assert!(st.app.failed_note().starts_with("Nothing on the drive was changed") && st.app.stopped_note().starts_with("Nothing on the drive was changed"));
+        assert_eq!(st.app.power_question(), "Nothing on this PC has been changed.");
+        st.app.backend.send(Cmd::InstallStop);
+        st.wait("the stop", |s| s.install.phase == Phase::Stopped).unwrap();
+    }
+}
+
+#[test]
+fn a_drive_that_may_have_been_written_to_is_never_called_untouched() {
+    let untouched = |s: &str| s.contains("Nothing on") || s.contains("Nothing was") || s.contains("nothing on");
+    let check = |st: &Stage, when: &str| {
+        let f = st.app.snap.install.failure.clone().unwrap();
+        assert!(f.disk_erased, "{when}: {f:?}");
+        for s in said_about_the_drive(st) {
+            assert!(!untouched(&s), "{when}: {s}");
+        }
+    };
+    let mut st = failed_start("speed=900,prepare=late");
+    assert_eq!(st.sim.erased.load(Ordering::SeqCst), 1);
+    assert_eq!(st.app.snap.install.failure.as_ref().unwrap().hint, "The drive may already have been erased.");
+    check(&st, "after the first attempt");
+    // "Try again", and now the first look refuses the drive: that attempt writes nothing, but the one before it did
+    st.sim.swap_disk();
+    st.app.backend.send(Cmd::InstallRetry);
+    st.wait("the refusal", |s| s.install.phase == Phase::Failed && s.install.failure.as_ref().is_some_and(|f| f.code == "prepare-check")).unwrap();
+    assert_eq!(st.sim.erased.load(Ordering::SeqCst), 1);
+    check(&st, "after the second attempt");
+    st.app.backend.send(Cmd::InstallStop);
+    st.wait("the stop", |s| s.install.phase == Phase::Stopped).unwrap();
+    check(&st, "after the stop");
 }
 
 #[test]
@@ -399,6 +461,34 @@ fn settings_by_hand_work_while_wifi_is_still_being_scanned() {
     assert_eq!(st.app.backend.state(|s| s.net.ip.address.clone()), "10.20.0.57");
 }
 
+/// Settings by hand sent while the installer is still joining a Wi-Fi network are used when that attempt ends.
+/// (They were dropped without a word: the join held the network guard and nothing waited for it. The list and the
+/// Join button are switched off during a join, "Settings by hand" is not.)
+#[test]
+fn settings_by_hand_sent_during_a_wifi_join_are_used_next() {
+    let mut st = stage("net=nodhcp,speed=900,slowjoin");
+    st.wait("the attempt", |s| s.net.phase == NetPhase::Offline && !s.net.wifi.nets.is_empty()).unwrap();
+    assert!(st.click("Begin"));
+    assert!(st.click("FRITZ!Box 7590 KL"));
+    assert!(st.click("Password"));
+    // a wrong password: the join takes its time before it is refused
+    st.type_text("not the password");
+    assert!(st.click("Join"));
+    st.wait("the join to begin", |s| s.net.wifi.joining.is_some()).unwrap();
+    assert!(!st.widget("Join").unwrap().enabled, "a second Join cannot be sent during a join");
+    // the person gives up on Wi-Fi and enters the cable's settings
+    assert!(st.click("Back"));
+    assert!(st.click("Settings by hand"));
+    assert!(st.click("IP address"));
+    st.type_text("10.20.0.57");
+    assert!(st.click("Router"));
+    st.type_text("10.20.0.1");
+    assert!(st.app.backend.state(|s| s.net.wifi.joining.is_some()), "the join is still under way when the settings are sent");
+    assert!(st.click("Use these settings"));
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    assert_eq!(st.app.backend.state(|s| s.net.ip.address.clone()), "10.20.0.57");
+}
+
 /// The menu bar names the debug port only when the boot parameter opened it, and names the kind of connection.
 #[test]
 fn the_debug_note_is_there_only_when_the_parameter_opened_the_port() {
@@ -431,7 +521,8 @@ fn the_debug_note_is_there_only_when_the_parameter_opened_the_port() {
 }
 
 /// A newer core ends its steps itself and runs some side by side: two stages are active at once for a while, each
-/// ends when the core says so, and the installation finishes with every stage done.
+/// ends when the core says so, and the installation finishes with every stage done. The kernel it makes beside the
+/// extraction neither ends the unpacking nor opens the startup files, which come last.
 #[test]
 fn steps_that_run_side_by_side_are_followed() {
     let mut st = stage("speed=200,sidebyside");
@@ -445,6 +536,7 @@ fn steps_that_run_side_by_side_are_followed() {
         both |= active.contains(&"translate") && active.contains(&"assemble");
         // a stage behind the running ones is never left open
         assert!(!(active.contains(&"download") && active.contains(&"translate")), "{active:?}");
+        assert!(!(active.contains(&"boot") && active.len() > 1), "{active:?}");
         frames += 1;
         std::thread::sleep(std::time::Duration::from_millis(1));
         assert!(frames < 200_000, "the installation never ended");
@@ -457,6 +549,8 @@ fn steps_that_run_side_by_side_are_followed() {
     let log = log_text(&st);
     let (begun, done) = (log.find("stage: Putting the system together"), log.find("stage done: Preparing macOS for this PC"));
     assert!(both || matches!((begun, done), (Some(b), Some(d)) if b < d), "translating and putting together never ran at the same time");
+    let (startup, saved) = (log.find("stage: Preparing the startup files"), log.find("stage done: Saving macOS to the drive"));
+    assert!(matches!((saved, startup), (Some(v), Some(b)) if v < b), "the startup files were begun before the volume was written: {log}");
 }
 
 /// A PC that runs hot is slowed down by the installer itself, told so in plain words, and given back at full speed.
@@ -484,4 +578,330 @@ fn a_hot_pc_is_slowed_and_the_user_is_told() {
     assert!(slowed && told, "slowed {slowed}, told {told}");
     assert_eq!(st.sim.speed.load(Ordering::SeqCst), 100, "the PC was not given back at full speed");
     assert!(!i.cooling.active());
+}
+
+/// An Intel processor the macOS kernel has no entry for (12th generation and later): the installation would run to
+/// its end, erase the drive, and macOS would then start nothing. The installer warns on "Check this PC" and makes the
+/// safe choice the main button; it does not forbid going on.
+#[test]
+fn a_processor_the_kernel_does_not_know_gets_a_warning_and_a_safe_main_button() {
+    let mut st = stage("newcpu");
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    assert!(st.click("Begin"));
+    assert_eq!(st.app.screen, Screen::ThisPc);
+    st.wait("the hardware check", |s| s.hw.done).unwrap();
+    st.settle();
+    let warn = st.app.wont_start().expect("a warning for this processor");
+    assert!(warn.why.contains("doesn’t know this PC’s processor") && warn.why.contains("12th generation") && warn.why.contains("macOS won’t start"), "{}", warn.why);
+    assert!(warn.why.contains("i5-13400"), "the processor is named: {}", warn.why);
+    // there is no plain "Next": the two buttons are the safe one and the deliberate one
+    assert!(st.widget("Next").is_none());
+    assert!(st.widget("Shut down").is_some() && st.widget("Try anyway").is_some());
+    // looking at the warning changes nothing and records nothing
+    st.settle();
+    assert_eq!(st.app.screen, Screen::ThisPc);
+    assert!(!st.app.tried_anyway);
+    assert!(st.app.backend.state(|s| s.hw.continued_despite.is_empty()));
+    assert!(!log_text(&st).contains("continued despite"));
+}
+
+/// "Try anyway" goes on, the log and the state say so with the processor's family and model, and the erase question
+/// repeats the warning in one line.
+#[test]
+fn try_anyway_goes_on_is_recorded_and_the_erase_question_says_it_again() {
+    let mut st = stage("newcpu");
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    assert!(st.click("Begin"));
+    st.wait("the hardware check", |s| s.hw.done).unwrap();
+    st.settle();
+    assert!(st.click("Try anyway"));
+    assert_eq!(st.app.screen, Screen::Licence);
+    assert!(st.app.tried_anyway);
+    let log = log_text(&st);
+    assert!(log.contains("continued despite the warning on Check this PC") && log.contains("i5-13400") && log.contains("family 6 model 0xbf"), "{log}");
+    let kept = st.app.backend.state(|s| s.hw.continued_despite.clone());
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].contains("family 6 model 0xbf"), "{kept:?}");
+    st.wait("the licence", |s| matches!(s.licence, Licence::Ready { .. })).unwrap();
+    assert!(st.click("Agree"));
+    assert_eq!(st.app.screen, Screen::Disk);
+    st.wait("the disks", |s| s.disks_loaded).unwrap();
+    // the warning is still what the erase question will say
+    assert_eq!(st.app.wont_start().map(|w| w.short), Some("macOS probably won’t start on this PC’s processor.".to_string()));
+}
+
+/// The sample PC (a Haswell Intel) sees no warning and the plain "Next".
+#[test]
+fn a_known_processor_sees_no_warning() {
+    let mut st = stage("");
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    assert!(st.click("Begin"));
+    st.wait("the hardware check", |s| s.hw.done).unwrap();
+    st.settle();
+    assert!(st.app.wont_start().is_none());
+    assert!(st.widget("Try anyway").is_none());
+    assert!(st.click("Next"));
+    assert_eq!(st.app.screen, Screen::Licence);
+    assert!(st.app.backend.state(|s| s.hw.continued_despite.is_empty()));
+}
+
+#[test]
+fn a_full_name_the_core_would_refuse_is_refused_on_the_account_screen() {
+    let mut st = stage("speed=900");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    assert!(st.click("Install…"));
+    st.step_dt(vec![], 2.5);
+    assert!(st.click("Erase and install"));
+    assert_eq!(st.app.screen, Screen::Account);
+    assert!(st.click("Full name"));
+    // a control character, as a paste could bring one in
+    st.type_text("Ada\u{7}");
+    assert!(st.click("Password"));
+    st.type_text(PASSWORD);
+    assert!(st.click("Repeat password"));
+    st.type_text(PASSWORD);
+    assert!(st.click("Install"));
+    assert_eq!(st.app.screen, Screen::Account);
+    // counted as the core counts, in characters and not bytes: 81 are one too many, 80 are taken
+    assert!(st.click("Full name"));
+    st.key(Key::End, 0.05);
+    st.key(Key::Backspace, 0.05);
+    st.type_text(&"é".repeat(78));
+    assert!(st.click("Install"));
+    assert_eq!(st.app.screen, Screen::Account);
+    assert!(st.click("Full name"));
+    st.key(Key::End, 0.05);
+    st.key(Key::Backspace, 0.05);
+    assert!(st.click("Install"));
+    assert_eq!(st.app.screen, Screen::Install);
+}
+
+// ---- installing beside other systems, starting over, the log on the stick, a blank USB drive -------------------------
+
+/// A taller window, for the scenarios that list more drives than fit in 800 pixels.
+fn tall_stage(scenario: &str) -> Stage {
+    let mut st = Stage::new(scenario, 1280, 1600).expect("scenario");
+    st.app.backend.send(Cmd::NetAuto);
+    st.settle();
+    st
+}
+
+fn fill_account(st: &mut Stage) {
+    assert_eq!(st.app.screen, Screen::Account);
+    assert!(st.click("Full name"));
+    st.type_text("Ada Lovelace");
+    assert!(st.click("Password"));
+    st.type_text(PASSWORD);
+    assert!(st.click("Repeat password"));
+    st.type_text(PASSWORD);
+    assert!(st.click("Install"));
+    assert_eq!(st.app.screen, Screen::Install);
+}
+
+#[test]
+fn free_space_next_to_windows_is_offered_and_installing_there_erases_nothing() {
+    let mut st = stage("speed=900,room");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    // keeping what is there is the default; erasing is a deliberate second choice
+    let place = st.app.chosen_place();
+    let Place::Beside(region) = place else { panic!("expected beside, got {place:?}") };
+    assert_eq!(region.partition, None);
+    assert!(region.size >= REGION_MIN);
+    assert!(st.widget("Erase the whole drive and use all of it. Everything on it is deleted.").is_some());
+    assert!(st.click("Install…"));
+    let Dialog::Beside(d, r) = st.app.dialog.clone() else { panic!("{:?}", st.app.dialog) };
+    assert_eq!((d.id.as_str(), r), ("nvme0n1", region));
+    st.step_dt(vec![], 2.5);
+    assert!(st.click("Install next to it"));
+    fill_account(&mut st);
+    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    let i = st.app.backend.state(|s| s.install.clone());
+    assert_eq!(i.phase, Phase::Done, "{:?}", i.failure);
+    assert!(matches!(i.place, Place::Beside(_)));
+    assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0, "nothing was erased");
+    assert_eq!(st.sim.beside.load(Ordering::SeqCst), 1);
+    assert!(log_text(&st).contains("installing beside what is on"));
+    // the firmware took our entry at the end of its boot order: the Done screen names it in the boot menu
+    assert_eq!(i.boot_entry, Some(BootEntry::Listed { number: 4 }));
+    assert_eq!(after_beside_text(i.boot_entry.as_ref()), "Everything else on the drive was left as it was. macOS starts now. Later, pick it in your PC’s boot menu. The PC keeps starting what it always did.");
+}
+
+#[test]
+fn the_done_screen_says_what_the_firmware_really_took() {
+    for (scenario, expect, never) in [
+        ("speed=900,room,bootentry=once", "may be missing there", "Later, pick it in your PC’s boot menu."),
+        ("speed=900,room,bootentry=none", "couldn’t tell this PC to open macOS", "macOS starts now"),
+    ] {
+        let mut st = stage(scenario);
+        to_disk_screen(&mut st);
+        assert!(st.click("500 GB Samsung drive"));
+        assert!(st.click("Install…"));
+        st.step_dt(vec![], 2.5);
+        assert!(st.click("Install next to it"));
+        fill_account(&mut st);
+        st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+        let i = st.app.backend.state(|s| s.install.clone());
+        // a firmware that refuses our entry does not fail the installation
+        assert_eq!(i.phase, Phase::Done, "{scenario}: {:?}", i.failure);
+        let text = after_beside_text(i.boot_entry.as_ref());
+        assert!(text.starts_with("Everything else on the drive was left as it was.") && text.contains(expect) && !text.contains(never), "{scenario}: {text}");
+    }
+}
+
+#[test]
+fn a_place_that_is_gone_after_looking_again_is_never_turned_into_erasing_the_drive() {
+    let mut st = stage("speed=900,room");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    let Place::Beside(region) = st.app.chosen_place() else { panic!("expected beside") };
+    assert_eq!(st.app.beside_region.as_ref(), Some(&region));
+    // the free space that was chosen is not where it was any more (somebody used it, or the drive changed)
+    st.app.beside_region = Some(moved(&region));
+    st.step_dt(vec![], 0.1);
+    assert!(st.app.disk_choice.is_none(), "the drive is no longer chosen");
+    assert!(st.app.beside.is_none() && st.app.beside_region.is_none());
+    // and "Install…" opens no question at all, least of all the one that erases the whole drive
+    st.click("Install…");
+    assert!(matches!(st.app.dialog, Dialog::None), "{:?}", st.app.dialog);
+}
+
+fn moved(r: &anathema_installer::model::Region) -> anathema_installer::model::Region {
+    anathema_installer::model::Region { start: r.start + (1 << 30), size: r.size, partition: r.partition }
+}
+
+#[test]
+fn the_whole_drive_is_still_a_choice_and_asks_its_own_question() {
+    let mut st = stage("speed=900,room");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    assert!(st.click("Erase the whole drive and use all of it. Everything on it is deleted."));
+    assert_eq!(st.app.chosen_place(), Place::Whole);
+    assert!(st.click("Install…"));
+    assert!(matches!(st.app.dialog, Dialog::Erase(_)));
+}
+
+#[test]
+fn a_drive_without_enough_free_space_is_only_offered_as_a_whole_drive() {
+    let mut st = stage("speed=900");
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    assert_eq!(st.app.chosen_place(), Place::Whole);
+    assert!(st.widget("Erase the whole drive and use all of it. Everything on it is deleted.").is_none(), "nothing to choose between");
+    assert!(st.click("Install…"));
+    assert!(matches!(st.app.dialog, Dialog::Erase(_)));
+}
+
+#[test]
+fn an_unfinished_installation_can_be_erased_after_a_confirmation_and_nothing_else_is() {
+    let mut st = tall_stage("speed=900,unfinished");
+    to_disk_screen(&mut st);
+    let unfinished: Vec<String> = st.app.snap.disks.iter().filter(|d| d.is_unfinished()).map(|d| d.id.clone()).collect();
+    assert_eq!(unfinished, vec!["sdb"], "only the drive that holds nothing but our own partitions");
+    assert!(st.click("Start over…"));
+    let Dialog::StartOver(d) = st.app.dialog.clone() else { panic!("{:?}", st.app.dialog) };
+    assert_eq!(d.id, "sdb");
+    // the answer is not taken at once
+    assert!(st.click("Erase it"));
+    assert_eq!(st.sim.unfinished_erased.load(Ordering::SeqCst), 0, "a click straight after the question opens is not an answer");
+    st.step_dt(vec![], 2.5);
+    assert!(st.click("Erase it"));
+    st.wait("the erase", |s| matches!(s.start_over, StartOver::Done(_) | StartOver::Failed(..))).unwrap();
+    assert_eq!(st.app.backend.state(|s| s.start_over.clone()), StartOver::Done("sdb".into()));
+    assert_eq!(st.sim.unfinished_erased.load(Ordering::SeqCst), 1);
+    assert_eq!(st.sim.erased.load(Ordering::SeqCst), 0, "no whole-drive erase happened");
+    assert!(st.app.power_question().starts_with("What the installer already changed"), "{}", st.app.power_question());
+    assert!(log_text(&st).contains("erasing the unfinished installation on"));
+}
+
+#[test]
+fn a_finished_installation_with_a_damaged_boot_partition_is_not_called_unfinished() {
+    let mut st = tall_stage("speed=900,damaged");
+    to_disk_screen(&mut st);
+    assert!(st.widget("Start over…").is_none());
+    let d = st.app.snap.disks.iter().find(|d| d.id == "sdb").cloned().unwrap();
+    assert!(d.looks_damaged() && !d.is_unfinished(), "the card says so (screen 20i)");
+    // erasing the whole drive is still possible, and the question says that somebody's macOS goes
+    let lost = anathema_installer::screens::what_is_lost(&d).join(" ");
+    assert!(lost.contains("macOS, and everything stored in it") && !lost.contains("never finished"), "{lost}");
+}
+
+#[test]
+fn a_drive_with_unrecognised_data_is_not_called_empty_and_can_still_be_erased_after_the_question() {
+    use anathema_installer::screens::{contents, what_is_lost, UNRECOGNISED};
+    let of = |scenario: &str| {
+        let mut st = tall_stage(scenario);
+        to_disk_screen(&mut st);
+        let d = st.app.snap.disks.iter().find(|d| d.id == "sdb").cloned().unwrap();
+        (st, d)
+    };
+    let (_, empty) = of("speed=900");
+    assert_eq!(contents(&empty), "Empty");
+    assert!(what_is_lost(&empty).is_empty());
+    let (mut st, d) = of("speed=900,unrecognised");
+    assert_eq!(contents(&d), UNRECOGNISED);
+    assert!(what_is_lost(&d)[0].contains("may be encrypted"));
+    assert!(st.click(&d.friendly()));
+    st.step_dt(vec![], 0.1);
+    assert!(st.click("Install…"));
+    assert!(matches!(st.app.dialog, Dialog::Erase(_)), "{:?}", st.app.dialog);
+}
+
+#[test]
+fn only_a_blank_usb_drive_is_a_target_and_the_installer_stick_never() {
+    let mut st = tall_stage("speed=900,blankusb");
+    to_disk_screen(&mut st);
+    let by = |id: &str| st.app.snap.disks.iter().find(|d| d.id == id).cloned().unwrap();
+    assert_eq!(by("sde").refusal, None, "an empty USB drive is allowed");
+    assert_eq!(by("sdd").refusal, Some(Refusal::BootMedium), "the stick the installer started from never is");
+    assert!(st.click("128 GB Kingston USB drive"));
+    assert_eq!(st.app.chosen_place(), Place::Whole);
+    assert!(st.click("Install…"));
+    assert!(matches!(st.app.dialog, Dialog::Erase(_)));
+}
+
+#[test]
+fn the_log_is_copied_to_the_stick_when_it_ends_and_has_no_password_in_it() {
+    let mut st = stage("speed=900");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    st.wait("the copy", |s| s.install.log_copy.is_some()).unwrap();
+    let saved = st.sim.saved_logs.lock().unwrap().clone();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].0, "done");
+    assert!(saved[0].1.contains("installation finished"), "the log of the whole installation");
+    assert!(!saved[0].1.contains(PASSWORD), "no password in it");
+    let i = st.app.backend.state(|s| s.install.clone());
+    assert!(matches!(i.log_copy, Some(Ok(ref name)) if name.ends_with("-done.log")), "{:?}", i.log_copy);
+}
+
+#[test]
+fn a_stopped_installation_also_leaves_its_log_on_the_stick() {
+    let mut st = stage("speed=20");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    assert!(st.click("Stop installing"));
+    st.step_dt(vec![], 2.5);
+    assert!(st.click("Stop"));
+    st.wait("the stop", |s| s.install.phase == Phase::Stopped).unwrap();
+    assert!(st.app.stopped_note().starts_with("The drive was erased") && st.app.power_question().starts_with("The drive was erased"));
+    st.wait("the copy", |s| s.install.log_copy.is_some()).unwrap();
+    let saved = st.sim.saved_logs.lock().unwrap().clone();
+    assert_eq!(saved.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), vec!["stopped"]);
+    assert!(!saved[0].1.contains(PASSWORD));
+}
+
+#[test]
+fn a_pc_without_a_stick_finishes_all_the_same() {
+    let mut st = stage("speed=900,nostick");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    st.wait("the copy attempt", |s| s.install.log_copy.is_some()).unwrap();
+    let i = st.app.backend.state(|s| s.install.clone());
+    assert_eq!(i.phase, Phase::Done);
+    assert!(matches!(i.log_copy, Some(Err(_))));
+    assert!(log_text(&st).contains("the log could not be copied to the installer's USB drive"));
 }

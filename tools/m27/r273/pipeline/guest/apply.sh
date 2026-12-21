@@ -31,6 +31,10 @@ done
 
 say "== inst.sh: no Bluetooth controller in QEMU (bluetoothd hangs the session)"
 off $LD/com.apple.bluetoothd.plist
+# With nobody behind its name, ContextStoreAgent and sharingd look it up thousands of times a second, for good. The stub
+# (../../btstub) holds it and answers "nothing here". In /System, so that the name is there before WindowServer first asks.
+inst $W/anathema-btstub $MP/usr/local/sbin/anathema-btstub 755 0:0
+inst $W/com.anathema.btstub.plist $LD/com.anathema.btstub.plist 644 0:0
 
 say "== fix273b: system users and groups from the helper's dslocal (the host can't read the template's)"
 # Before the login user is made: the admin group only exists after this. The helper's own accounts (uid >= 500) are
@@ -114,6 +118,7 @@ if [ $AUTOLOGIN = 1 ]; then
 fi
 say "== boot-time fixes (anathema-bootfix)"
 inst $W/anathema-bootfix.sh $MP/usr/local/sbin/anathema-bootfix 755 0:0
+inst $W/anathema-datavol.sh $MP/usr/local/sbin/anathema-datavol 755 0:0
 inst $W/com.anathema.bootfix.plist $MP/Library/LaunchDaemons/com.anathema.bootfix.plist 644 0:0
 
 say "== no SMC: PerfPowerServices spins"
@@ -139,13 +144,12 @@ say "== fix56: no .AppleSetupDone, no /System/Installation (WindowServer lets wi
 /bin/rmdir $MP/System/Installation 2>/dev/null && say "removed System/Installation"
 [ -e $MP/var/db/.AppleSetupDone ] && /bin/rm -f $MP/var/db/.AppleSetupDone && say "removed .AppleSetupDone"
 
-say "== fix65: WindowServer QuartzCore switches (software render path without the ROI pass)"
+# without it the software renderer crashes in prepare_layers_roi; the other switches only forced full redraws (#314)
+say "== fix65: WindowServer QuartzCore switch"
 P=$LD/com.apple.WindowServer.plist
 /usr/libexec/PlistBuddy -c "Delete :EnvironmentVariables" $P 2>/dev/null
 /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables dict" $P
-for v in CA_DISABLE_DIRTY_REGIONS CA_DISABLE_BACKDROP_CACHE CA_DISABLE_WINDOW_FLATTENING CA_DISABLE_OCCLUSION_CULLING CA_ALWAYS_RENDER; do
-	/usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:$v string 1" $P
-done
+/usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:CA_DISABLE_OCCLUSION_CULLING string 1" $P
 
 say "== fix67: Installer Progress off"
 off $LD/com.apple.InstallerProgress.plist
@@ -192,6 +196,8 @@ F=$MP/usr/libexec/init_featureflags
 #!/bin/sh
 /usr/libexec/init_featureflags.real "$@"
 echo "m27: init_featureflags exited $? (ignored)" > /dev/console
+# a boot task is done before the first daemon starts: mount the Data volume here, so that mds finds it
+/usr/bin/timeout -k 5 30 /usr/local/sbin/anathema-datavol early
 exit 0
 X
 /usr/sbin/chown root:wheel $F && /bin/chmod 755 $F
@@ -263,7 +269,9 @@ say "installed ${NP#$MP/}"
 say "== networking: network services for new Ethernet ports"
 # a NIC that shows up after the first boot (a USB Ethernet dongle) gets an interface but no network
 # service, so configd leaves it down. networksetup -detectnewhardware adds the service and DHCP follows.
-# it does nothing when every port already has one, so run it at boot and every 30 s for hot plugs.
+# it does nothing when every port already has one, so run it at boot and when configd names an interface it has not seen
+# before (a dongle, Wi-Fi that comes up late): it then writes NetworkInterfaces.plist. A cable needs nothing, its port
+# has a service already.
 # measured: QEMU usb-net (CDC-ECM) came up as en1 with no service, this fixed it (DHCP, ping, HTTPS).
 DP=$MP/Library/LaunchDaemons/com.anathema.netdetect.plist
 /bin/cat > "$DP" <<'EOF'
@@ -280,8 +288,10 @@ DP=$MP/Library/LaunchDaemons/com.anathema.netdetect.plist
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
-	<key>StartInterval</key>
-	<integer>30</integer>
+	<key>WatchPaths</key>
+	<array>
+		<string>/Library/Preferences/SystemConfiguration/NetworkInterfaces.plist</string>
+	</array>
 </dict>
 </plist>
 EOF
@@ -318,6 +328,29 @@ EOF
 /usr/bin/plutil -lint "$FF/MenuBar.plist"
 say "installed ${FF#$MP/}/MenuBar.plist"
 
+say "== fix273sb: SkyBridge off (FuseBoard/enable_skybridge)"
+# 27.3 turns enable_skybridge on. Then WindowServer calls FUSBBeginTrackingProcess on its main thread for every new
+# client connection, and that waits on a synchronous runningboardd lookup. When runningboardd is slow (seen for up to
+# 6.8 s on real hardware), the whole WindowServer stalls: no pointer, the Apple menu hangs. Off, _WSInitialize logs
+# 'SkyBridge is not enabled.' and never registers the FuseBoard handlers. SkyLight's _WSInitialize is the flag's only
+# user in the 27.3 cache.
+/bin/cat > "$FF/FuseBoard.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>enable_skybridge</key>
+	<dict>
+		<key>Enabled</key>
+		<false/>
+	</dict>
+</dict>
+</plist>
+EOF
+/usr/sbin/chown 0:0 "$FF/FuseBoard.plist"; /bin/chmod 644 "$FF/FuseBoard.plist"
+/usr/bin/plutil -lint "$FF/FuseBoard.plist"
+say "installed ${FF#$MP/}/FuseBoard.plist"
+
 say "== fix273ksa: Keyboard Setup Assistant can't start"
 # It opens for any keyboard macOS can't identify (QEMU's, and many PC keyboards). At login it took the front, never
 # took the activation, and left the session with no active app: no menu bar and a beachball until something else
@@ -327,26 +360,47 @@ KSA=$MP/System/Library/CoreServices/KeyboardSetupAssistant.app
 [ -d "$KSA" ] && /bin/mv "$KSA" "$KSA.disabled-by-anathema"   # same name as usb/fix-usb/pay/apply.sh
 say "KeyboardSetupAssistant: $(/bin/ls -d "$MP"/System/Library/CoreServices/KeyboardSetupAssistant.app* 2>/dev/null)"
 
-say "== fix273sa: siriactionsd off for the user"
+say "== fix273sa: siriactionsd off for every account"
 # siriactionsd (Shortcuts) checks that its sandbox took effect and exits 1 when it didn't, which is always here
 # (sandbox_init is a no-op). launchd keeps respawning it, and ControlCenter's main thread blocks in a synchronous
 # VoiceShortcutClient call (menuBarWorkflows) while building its main menu, so it never places the clock or the
-# Control Center item. Disabled, the lookup fails at once and ControlCenter carries on. Shortcuts can't run anyway.
-DU=$MP/private/var/db/com.apple.xpc.launchd/disabled.501.plist
-/usr/bin/defaults write "${DU%.plist}" com.apple.siriactionsd -bool true
+# Control Center item. Without the job the lookup fails at once and ControlCenter carries on. Shortcuts can't run
+# anyway. The job file is moved instead of disabled in disabled.501.plist, which covers the first account only:
+# ControlCenter asks at each account's first login, so every further account had no clock.
+off $LA/com.apple.siriactionsd.plist
 # fix273dd: Tahoe stand-ins that call Swift/ObjC API 27.3 removed (weak imports bound to NULL, removed selectors) and
 # crash-loop from login on. None can work here anyway: they need an Apple Account, push or iCloud (Messages, FaceTime,
-# Find My), or only follow up on software updates, which are blocked. Disabled, clients get a failed lookup instead.
+# Find My), or only follow up on software updates, which are blocked. Off for every account, like siriactionsd, clients
+# get a failed lookup instead.
 # sirittsd (Siri voices; none are installed, and say doesn't use it) misses 17 Swift imports and 14 XPC handlers.
 # AirPlayUIAgent too: its only missing import (FigVirtualDisplayServerCGVDStart) has no same-signature 27.3 twin we
 # could vouch for, and the AirPlay receiver is off.
+# mobilerepaird checks Apple parts (battery, display, lid sensor through AppleAuthCP) and needs CoreRepairCore and
+# CoreRepairKit, which no x86 cache has: their imports are weak and bound to NULL, and it called one (pc 0) at every login.
 for j in com.apple.identityservicesd com.apple.imagent com.apple.findmy.findmylocateagent \
 	com.apple.icloud.searchpartyuseragent com.apple.SoftwareUpdateNotificationManager com.apple.AirPlayUIAgent \
-	com.apple.sirittsd; do
-	/usr/bin/defaults write "${DU%.plist}" $j -bool true
+	com.apple.sirittsd com.apple.mobilerepaird; do
+	off $LA/$j.plist
 done
-/usr/sbin/chown 0:0 "$DU"; /bin/chmod 644 "$DU"
-say "disabled.501: $(/usr/bin/plutil -p "$DU" | /usr/bin/tr -d '\n')"
+
+say "== CMFSyncAgent off: Control Center waits for it"
+# Control Center's main thread waits for calaccessd, that one for communicationtrustd, that one for CMFSyncAgent, and
+# CMFSyncAgent for dasd, which waits without a limit for a charging prediction ospredictiond never gives. So the clock
+# is missing or stands still. Off for every account, communicationtrustd's lookup fails at once and the rest carries on.
+# Not ospredictiond or dasd: with dasd running, axassetsd restarts five speech plugins every 7 minutes, for good (they
+# die without a container), at about 120 CPU seconds a round.
+off $LA/com.apple.cmfsyncagent.plist
+
+say "== fix273du: no 'disk not readable' alert"
+# A PC's Linux or Windows disks make DiskArbitrationAgent post "The disk you attached was not readable by this
+# computer" at every login (the stick turns the agent off for uid 501, installs turn it back on). Its Initialize...
+# button opens Disk Utility on that disk, and the alert takes SkyLight's secure cursor assertion (fix273cs).
+# DADisableUnreadableNotification turns off only this alert: eject and repair notices stay.
+DA=$MP/Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist
+/bin/mkdir -p "$(/usr/bin/dirname "$DA")"
+/usr/bin/defaults write "${DA%.plist}" DADisableUnreadableNotification -bool true
+/usr/sbin/chown 0:0 "$DA"; /bin/chmod 644 "$DA"
+say "diskarbitrationd: $(/usr/bin/plutil -p "$DA" | /usr/bin/tr -d '\n')"
 
 say "== checks"
 for f in sbin/launchd usr/lib/dyld System/Library/dyld/dyld_shared_cache_x86_64 \

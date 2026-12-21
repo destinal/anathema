@@ -20,6 +20,9 @@ Notes on the native-boot work for macOS 27.3 on real PCs and QEMU, newest areas 
   change clears it. fix273cs (gen_cache.py, SkyLight XSecureCursorPositionTakeAssertion always refused) removes the
   denials: apps become frontmost with keyboard focus. Second layer, open: the front app idles in its event loop and
   never gets the activation event or input, so the bar still doesn't draw.
+- The alert itself: fix273du (`guest/apply.sh`, `m27_apply.rs`, `anathema-rootapply`) sets
+  `DADisableUnreadableNotification` in diskarbitrationd's preferences, so disks macOS can't read (Linux, Windows,
+  unknown partition types) no longer raise it on installed systems. Eject and repair notices stay.
 - SMP: with the 1baa6de loader (msr 0x35 patches skipped on Intel) and xmark-273.bin keeping cpuid HTT, the installed
   system boots to the desktop at 2 and 4 cores in QEMU/KVM on a Haswell host (every AP TSC-synced). The stick default
   stays cpus=1 until real hardware and AMD are tested.
@@ -38,9 +41,14 @@ Five layers kept the 27.3 menu bar blank or partial. All are in the pipeline and
   imports 27.3 dropped weakly to NULL and crash-loops. They are remapped to surviving symbols.
 - fix273sa: siriactionsd exits 1 when its sandbox self-check fails (always, here) and ControlCenter's main thread
   blocks forever on a synchronous VoiceShortcutClient call to it while building its main menu, so no clock or Control
-  Center item. It is disabled for uid 501 in `disabled.501.plist`.
+  Center item. Its launchd job is moved to `com.apple.siriactionsd.plist.off`, so it is off for every account.
 
 If the right side of the bar is empty again, `sample` ControlCenter and look for a synchronous XPC wait.
+
+fix273sb (`guest/apply.sh`, `m27_apply.rs` and `anathema-rootapply`): with FuseBoard/enable_skybridge on (27.3's
+default), WindowServer asks runningboardd synchronously on its main thread for every new client. On a Lenovo 83JN
+runningboardd took up to 6.8 s and the pointer and the Apple menu froze for that long. A FeatureFlags override turns
+it off.
 
 ## Crash-looping daemons and Finder windows (2026-12-10)
 
@@ -55,6 +63,8 @@ A sweep of `launchctl print system` and `gui/501` for jobs with a bad last exit 
   - identityservicesd, imagent, findmylocateagent, searchpartyuseragent, SoftwareUpdateNotificationManager,
     AirPlayUIAgent and sirittsd (uid 501).
   - modelmanagerd (system).
+  - mobilerepaird (every account): it checks Apple parts and needs CoreRepairCore and CoreRepairKit, which no x86 cache
+    has, so it called a NULL import at every login.
 - Left alone: endpointsecurityd restarts every 31 s because there is no EndpointSecurity kext. Nothing depends on it.
 
 Finder crashed on Cmd+N, Cmd+F and the Computer window. Both causes were m27aot bugs:
@@ -75,8 +85,9 @@ One QEMU boot of a clean 26C62 pipeline install (1 vCPU, about an hour to the de
   The x86_64 CoreSpotlight does not implement it (the arm64 one does). The one sender,
   `-[SPCoreSpotlightTask _makeSIQueryWithQueryString:queryContext:]` in SpotlightDaemon, now gets nil (fix273sq,
   `gen_cache.py`). Not booted with the patch yet.
-- `say -o` still hangs. dasd and ospredictiond both run, and `com.apple.OSIntelligence.charging` is registered. Cause
-  not found.
+- `say -o` still hangs. dasd waits for `com.apple.OSIntelligence.charging`, which launchd holds for ospredictiond and
+  the process never opens; why is not known. With ospredictiond off, `say -o` returns but writes no sound: the speech
+  extension ends with "plugin has invalid sandbox or container: error 22".
 - Finder Cmd+N: not verified. PR #171/#173 fix the Finder freeze after login.
 
 ## First native boots (2026-12-10, Dell OptiPlex 9020, i5-4570, 16 GB, AMI UEFI)

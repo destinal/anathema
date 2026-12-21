@@ -39,7 +39,8 @@ const OFF_TPIDR: i32 = 784;
 const OFF_EXCL_ADDR: i32 = 792;
 const OFF_EXCL_VAL: i32 = 800;
 const OFF_EXCL_VAL2: i32 = 808;
-const OFF_NZCV: i32 = 840;
+const OFF_XWORDS: i32 = 816;
+const OFF_NZCV: i32 = 848;
 
 /// runtime functions lifted code calls (SysV): name, params, result
 const RT: &[(&str, &[Type], Option<Type>)] = &[
@@ -108,7 +109,9 @@ pub struct Output {
     pub insns_fallback: usize,
 }
 
-fn isa() -> Result<OwnedTargetIsa, String> {
+const TARGET: &str = "x86_64-apple-darwin";
+
+fn isa(target: &str) -> Result<OwnedTargetIsa, String> {
     let mut f = settings::builder();
     f.set("opt_level", "speed").map_err(|e| e.to_string())?;
     // not PIC: Cranelift then reaches colocated symbols rip-relative instead of through the GOT
@@ -117,7 +120,7 @@ fn isa() -> Result<OwnedTargetIsa, String> {
     f.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
     f.set("enable_verifier", if std::env::var_os("M27AOT_CL_VERIFY").is_some() { "true" } else { "false" }).map_err(|e| e.to_string())?;
     let flags = settings::Flags::new(f);
-    let mut b = cranelift_codegen::isa::lookup_by_name("x86_64-apple-darwin").map_err(|e| e.to_string())?;
+    let mut b = cranelift_codegen::isa::lookup_by_name(target).map_err(|e| e.to_string())?;
     // what clang's x86_64-apple-macos14.0 target assumes (and -mcx16)
     for k in ["has_sse3", "has_ssse3", "has_sse41", "has_cmpxchg16b"] {
         b.enable(k).map_err(|e| format!("{k}: {e}"))?;
@@ -142,7 +145,12 @@ fn sysv_sig(params: &[Type], ret: Option<Type>) -> Signature {
 /// Build the object for every unit this backend can lift; the rest is returned as fallback.
 /// `proto`: the C lifter as main.rs configured it (call-site hints, entries without room); each thread lifts with a copy.
 pub fn build(m: &Macho, p: &Program, jobs: usize, proto: &Lifter, typed: &(dyn Fn(&u64) -> bool + Sync)) -> Result<Output, String> {
-    let isa = isa()?;
+    build_for(TARGET, m, p, jobs, proto, typed)
+}
+
+/// `target`: a test in callsites.rs runs the code on Linux, where the calling convention is the same.
+pub(crate) fn build_for(target: &str, m: &Macho, p: &Program, jobs: usize, proto: &Lifter, typed: &(dyn Fn(&u64) -> bool + Sync)) -> Result<Output, String> {
+    let isa = isa(target)?;
     let builder = ObjectBuilder::new(isa.clone(), "m27aot-clif", cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?;
     let mut module = ObjectModule::new(builder);
     let usig = unit_sig();
@@ -180,6 +188,7 @@ pub fn build(m: &Macho, p: &Program, jobs: usize, proto: &Lifter, typed: &(dyn F
             sc.spawn(|| {
                 let mut lf = Lifter::new(m, p);
                 lf.hints = proto.hints.clone();
+                lf.wide = proto.wide.clone();
                 lf.noroom = proto.noroom.clone();
                 lf.refs = proto.refs.clone();
                 let mut fbc = FunctionBuilderContext::new();
@@ -2453,6 +2462,10 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     }
 
     fn insn(&mut self, pc: u64, word: u32, ins: &Insn) -> R<()> {
+        if let Some(&n) = self.lf.wide.get(&pc) {
+            let n = self.iconst(I64, n as i64);
+            self.cst(n, OFF_XWORDS);
+        }
         use Insn::*;
         match *ins {
             Adr { rd, imm } => {
@@ -3810,7 +3823,7 @@ pub fn bridges(
 ) -> Result<Vec<u8>, String> {
     use crate::bridge::{classify, Kind};
     use crate::glue as gl;
-    let isa = isa()?;
+    let isa = isa(TARGET)?;
     let builder = ObjectBuilder::new(isa.clone(), "m27aot-bridges", cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?;
     let mut module = ObjectModule::new(builder);
     let mut ctx = cranelift_codegen::Context::new();
@@ -3867,6 +3880,11 @@ pub fn bridges(
                 let t = b.slot(&ts);
                 let h = b.k32(how as i64);
                 b.call("aot_ssl_cipher", &[I64, I64, I32], None, &[b.c, t, h]);
+            }),
+            Kind::GssOid(args) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                let a = b.k32(args as i64);
+                b.call("aot_gss_oid", &[I64, I64, I32], None, &[b.c, t, a]);
             }),
             Kind::RegArg(r) => {
                 g.valist.push((i, format!("_{}", r.func)));

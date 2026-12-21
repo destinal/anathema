@@ -186,6 +186,16 @@ static const char *parse_type(const char *p, aty *t) {
     return p;
 }
 
+/* One argument of an encoding, with its offset. An array parameter is an address in C, but @encode gives the declared
+ * array; only a member of a struct or union is the array itself. Read as a value, it shifted the arguments of
+ * -[NSView getRectsExposedDuringLiveResize:count:] (NSRect[4]): Finder crashed on every double-click on its title bar. */
+static const char *parse_arg(const char *p, aty *t) {
+    int array = *skip_quals(p) == '[';
+    p = skip_digits(parse_type(p, t));
+    if (array) *t = (aty){.kind = K_INT, .size = 8, .align = 8};
+    return p;
+}
+
 /* Method encoding: ret, then args, each followed by an offset. */
 static int parse_sig(const char *enc, asig *s) {
     memset(s, 0, sizeof *s);
@@ -194,8 +204,7 @@ static int parse_sig(const char *enc, asig *s) {
     while (*p) {
         if (s->nargs >= MAXARG) return -1;
         aty *a = &s->args[s->nargs];
-        p = parse_type(p, a);
-        p = skip_digits(p);
+        p = parse_arg(p, a);
         if (a->kind == K_VOID) return -1;
         s->nargs++;
     }
@@ -922,6 +931,29 @@ static const varsel *find_varsel(const char *name) {
     return NULL;
 }
 
+/* Private variadic methods whose selector other classes use for plain ones, so they go by class as well (subclasses
+ * included). prequelite's queries (revisiond died in them): an NSString format, then its arguments. */
+static const struct { const char *cls; varsel v; } class_varsel[] = {
+    { "PQLConnection", { "execute:", 1, 1, 2 } },
+    { "PQLConnection", { "fetch:", 1, 1, 2 } },
+    { "PQLConnection", { "fetchObjectOfClass:sql:", 2, 2, 2 } },
+};
+
+static const varsel *find_class_varsel(u64 cls, const char *name) {
+    static const char *(*clsname)(u64);
+    static u64 (*superclass)(u64);
+    for (u64 i = 0; i < sizeof class_varsel / sizeof *class_varsel; i++) {
+        if (strcmp(class_varsel[i].v.sel, name)) continue;
+        if (!clsname) {
+            superclass = rt_sym("class_getSuperclass");
+            clsname = rt_sym("class_getName");
+        }
+        for (u64 c = cls; c; c = superclass(c))
+            if (!strcmp(clsname(c), class_varsel[i].cls)) return &class_varsel[i].v;
+    }
+    return NULL;
+}
+
 /* A method no table knows whose selector ends in "format:" and whose last argument is an object or a C string may take
  * variadic arguments for it: @encode does not say (storeuid: -[SSLogManager logLevel:inFunction:inFile:atLine:
  * withFormat:]). Whether this call has any shows in the format itself, see P_MAYFMT. Only for integer and pointer
@@ -935,7 +967,7 @@ static void maybe_fmt(plan *p, const char *sel, const char *enc) {
     for (int i = 0; i < s->nargs; i++) {
         if (s->args[i].kind != K_INT) return;
         last = skip_quals(q);
-        q = skip_digits(parse_type(q, &(aty){0}));
+        q = parse_arg(q, &(aty){0});
     }
     if (*last != '*' && (*last != '@' || last[1] == '?')) return;
     p->kind = P_MAYFMT;
@@ -957,7 +989,8 @@ static plan *make_plan(u64 cls, u64 sel) {
     p->sel = sel;
     p->kind = P_GENERIC;
     const char *sn = selname ? selname(sel) : NULL;
-    const varsel *vs = sn ? find_varsel(sn) : NULL;
+    const varsel *vs = sn ? find_class_varsel(cls, sn) : NULL;
+    if (!vs && sn) vs = find_varsel(sn);
     if (vs) {
         p->kind = !vs->fmt ? P_VAINT : vs->kind == 1 ? P_VACFMT : P_VAFMT;
         p->a = 2 + vs->fixed;
@@ -974,7 +1007,7 @@ static plan *make_plan(u64 cls, u64 sel) {
         for (int i = 0; *q && i < 8; i++) {
             if (!strncmp(skip_quals(q), "[1{__va_list_tag=", 17)) { p->kind = P_TAKESVA; p->a = i; break; }
             aty t;
-            q = skip_digits(parse_type(q, &t));
+            q = parse_arg(q, &t);
             if (t.kind != K_INT) break;
         }
         if (p->kind == P_TAKESVA) return p;
@@ -1527,6 +1560,29 @@ void aot_ssl_cipher(cpu_t *c, u64 target, u32 how) {
         if (arm && !CEXC(c))
             *arm = (uint16_t)v;
     }
+}
+
+/* gss_OID_desc is {u32 length; void *elements} under #pragma pack(2) on x86_64 only (gssapi.h): elements at offset 4
+ * there, at 8 on arm64. `args` has a bit for each argument that points at one. An arm64 one is replaced by a packed
+ * copy; GSS copies what it keeps, so the copy need not outlive the call.
+ * An OID the x86 library handed out or exports (GSS_C_NT_*) is packed already and comes through here too. The 8 bytes
+ * at offset 4 tell them apart: a pointer if packed; on arm64 the padding and the low half of the pointer, which is no
+ * user address above __PAGEZERO (4 GB) unless that half is below 0x8000, in the first pages of a 4 GB block. */
+void aot_gss_oid(cpu_t *c, u64 target, u32 args) {
+    u8 packed[8][12];
+    for (int i = 0; i < 8 && !aot_is_entry(target); i++) {
+        const u8 *oid = (const u8 *)c->x[i];
+        u64 at4;
+        if (!(args >> i & 1) || !oid)
+            continue;
+        memcpy(&at4, oid + 4, 8);
+        if (at4 >= 1ull << 32 && at4 < 1ull << 47)
+            continue;
+        memcpy(packed[i], oid, 4);
+        memcpy(packed[i] + 4, oid + 8, 8);
+        c->x[i] = (u64)packed[i];
+    }
+    aot_call_generic(c, target);
 }
 
 /* ---- CoreMIDI packet lists ----

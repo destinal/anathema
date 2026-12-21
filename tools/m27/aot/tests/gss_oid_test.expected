@@ -1,0 +1,7 @@
+add krb5: 0
+krb5 in the set: 0 1
+spnego in the set: 0 0
+krb5 from the stack: 0 1
+library's = ours: 1, = krb5: 0
+import name, our type: 0 1
+import name, library's type: 0 1

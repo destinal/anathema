@@ -18,6 +18,30 @@ pub enum JoinError {
     Other(String),
 }
 
+/// Why a step that changes a drive failed, and whether it may have written to the drive by then. An error made from a
+/// plain text counts as "may have": only a step that is known to come before the first write says otherwise, so a step
+/// nobody thought about never claims that the drive is untouched.
+#[derive(Debug)]
+pub struct DriveError {
+    pub text: String,
+    pub written: bool,
+}
+impl DriveError {
+    pub fn nothing_written(text: impl Into<String>) -> DriveError {
+        DriveError { text: text.into(), written: false }
+    }
+}
+impl From<String> for DriveError {
+    fn from(text: String) -> DriveError {
+        DriveError { text, written: true }
+    }
+}
+impl From<&str> for DriveError {
+    fn from(text: &str) -> DriveError {
+        text.to_string().into()
+    }
+}
+
 /// A disk that has been erased and laid out, with its build area mounted.
 #[derive(Clone, Debug)]
 pub struct Target {
@@ -27,6 +51,12 @@ pub struct Target {
     pub work: PathBuf,
     pub esp_dev: PathBuf,
     pub macos_dev: PathBuf,
+    /// where on the drive it went: the whole drive, or beside what was there
+    pub place: Place,
+    /// the partition numbers of boot partition, macOS partition and build area, and their unique ids: the finishing
+    /// step finds its own entries by these and touches nothing else
+    pub numbers: [u32; 3],
+    pub unique: [[u8; 16]; 3],
 }
 
 pub type Note<'a> = &'a (dyn Fn(&str) + Sync);
@@ -67,12 +97,17 @@ pub trait Platform: Send + Sync {
     fn disks(&self) -> Vec<Disk>;
     /// RAM in MiB, CPU threads, and whether it runs on battery (None: no battery).
     fn machine(&self) -> (u64, usize, Option<bool>);
+    /// The processor's CPUID family and model, when the platform can tell.
+    fn cpu_id(&self) -> Option<(u32, u32)> {
+        None
+    }
     fn mem_used_mib(&self) -> u64;
     fn core(&self) -> CoreCmd;
     /// The start-up self-test of the translator: which backends the image's m27aot has, and whether a C
     /// compiler is there. The installer always asks for Cranelift.
     /// Where the core writes the macOS volume itself (`build --target`); None when the installer copies an image.
-    fn volume_target(&self, target: &Target) -> Option<std::path::PathBuf>;
+    /// An error when that partition is not on the chosen drive any more.
+    fn volume_target(&self, target: &Target) -> Result<Option<std::path::PathBuf>, String>;
     /// Temperatures, fans, the processor's clock.
     fn sensors(&self) -> crate::cooling::Sensors;
     /// Lets the processor use at most this share of its speed (percent). False when this PC has no such control.
@@ -91,14 +126,25 @@ pub trait Platform: Send + Sync {
     fn temp_dir(&self) -> PathBuf;
 
     // ---- the target disk
-    /// Checks the disk is still the one that was chosen, wipes it, lays it out and mounts the build area.
-    fn prepare_target(&self, disk: &Disk, layout: Layout, note: Note) -> Result<Target, String>;
+    /// Checks the disk is still the one that was chosen, lays it out (wiping it, or only adding partitions beside
+    /// what is there) and mounts the build area.
+    fn prepare_target(&self, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, DriveError>;
+    /// Erases a drive that holds nothing but an unfinished installation of ours. Looks at the drive again first and
+    /// refuses anything else.
+    fn erase_unfinished(&self, disk: &Disk, note: Note) -> Result<(), DriveError>;
+    /// Copies the log to the installer's USB drive (a `logs` folder, one file per call). The name of the file it
+    /// wrote, or why not. The text has been cleaned of every password already.
+    fn save_log(&self, reason: &str, text: &str) -> Result<String, String>;
     /// Bytes of the build area in use.
     fn scratch_used(&self, target: &Target) -> u64;
     /// Puts the finished volume and boot files (the core's `out` folder) onto the disk.
     fn write_system(&self, target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + Sync), note: Note) -> Result<(), String>;
     /// Unmounts and destroys the build area. With `ok`, also marks the partitions bootable.
     fn finish_target(&self, target: &Target, ok: bool, note: Note) -> Result<(), String>;
+    /// What the last `finish_target` told the PC's firmware about the new system. None when it told it nothing.
+    fn boot_entry(&self) -> Option<crate::model::BootEntry> {
+        None
+    }
 
     // ---- the rest
     fn power(&self, off: bool);
