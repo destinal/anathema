@@ -26,7 +26,7 @@ class IOMemoryDescriptor;
 
 #define kAnaScanoutGetOps "AnaScanoutGetOps"
 #define kAnaScanoutVersionKey "AnaScanoutVersion"
-enum : uint32_t { kAnaScanoutMagic = 0x414e5343u /* 'ANSC' */, kAnaScanoutVersion = 2 };
+enum : uint32_t { kAnaScanoutMagic = 0x414e5343u /* 'ANSC' */, kAnaScanoutVersion = 3 };
 
 // AnaScanoutOps.flags
 enum : uint32_t {
@@ -109,17 +109,63 @@ struct AnaScanoutOps {
 	IOReturn (*hostVisible)(IOService *fb, uint64_t *base, uint64_t *len);
 	// Frame events (kAnaScanoutDoneEvents); fn NULL unregisters. NULL allowed.
 	IOReturn (*setEvents)(IOService *fb, AnaScanoutEventFn *fn, void *arg);
-	// Version 2. Whether the GPU is still drawing IOSurface sid: the display server's Metal reports a command buffer
-	// "scheduled" at submission, as on a Mac, and tells the provider which surfaces it writes until it is done. The
-	// accelerator holds a frame of a busy surface back (bounded) instead of showing a half-drawn or old picture. NULL or
-	// version 1: never busy (that Metal then waits for the GPU before it reports "scheduled").
-	bool (*busy)(IOService *fb, uint32_t sid);
+	// Version 3 (2 was a count per surface, never released). Whether the GPU still draws IOSurface sid for a frame: the
+	// display server's Metal reports a command buffer "scheduled" at submission, as on a Mac, and marks each surface it
+	// writes with the command buffer's submission number until it is done (AnaBusyMarks). The accelerator holds a frame of
+	// a busy surface back (bounded) instead of showing a half-drawn or old picture, and waits only for the work submitted
+	// before the frame: *mark 0 in: takes a mark (the newest number outstanding for sid, 0 if none) and says whether there
+	// is one; *mark not 0 in: whether a number <= *mark is still outstanding. Later frames' work into the same surface does
+	// not hold this one. NULL or version < 3: never busy (that Metal then waits for the GPU before it says "scheduled").
+	bool (*busy)(IOService *fb, uint32_t sid, uint64_t *mark);
 };
 // The busy op, if the table has one.
-static inline bool (*anaScanoutBusyOp(const AnaScanoutOps *o))(IOService *, uint32_t)
+static inline bool (*anaScanoutBusyOp(const AnaScanoutOps *o))(IOService *, uint32_t, uint64_t *)
 {
-	return o && o->version >= 2 && o->size >= offsetof(AnaScanoutOps, busy) + sizeof(void *) ? o->busy : nullptr;
+	return o && o->version >= 3 && o->size >= offsetof(AnaScanoutOps, busy) + sizeof(void *) ? o->busy : nullptr;
 }
+
+// The provider's side of the busy op: one mark per (surface, submission number) outstanding. Not locked: the provider
+// holds its own lock around every call. `now` and `stale` are mach_absolute_time units; a mark older than `stale` (a
+// server that died or lost an IDLE) counts as gone, so it cannot hold the display back for good.
+struct AnaBusyMarks {
+	enum : uint32_t { kN = 64 };
+	struct { uint32_t sid; uint64_t seq, at; } m[kN];
+	void reset() { for (auto &e : m) e = {}; }
+	bool live(uint32_t i, uint64_t now, uint64_t stale) const { return m[i].sid && now - m[i].at < stale; }
+	// false: no room (the caller waits for its GPU instead)
+	bool add(uint32_t sid, uint64_t seq, uint64_t now, uint64_t stale)
+	{
+		for (uint32_t i = 0; i < kN; i++)
+			if (!live(i, now, stale)) {
+				m[i] = {sid, seq, now};
+				return true;
+			}
+		return false;
+	}
+	void remove(uint32_t sid, uint64_t seq)
+	{
+		for (auto &e : m)
+			if (e.sid == sid && e.seq == seq) {
+				e = {};
+				return;
+			}
+	}
+	// the busy op (above)
+	bool busy(uint32_t sid, uint64_t *mark, uint64_t now, uint64_t stale) const
+	{
+		const uint64_t before = *mark;
+		bool any = false;
+		for (uint32_t i = 0; sid && i < kN; i++) {
+			if (m[i].sid != sid || !live(i, now, stale)) continue;
+			if (!before) {
+				any = true;
+				if (m[i].seq > *mark) *mark = m[i].seq;
+			} else if (m[i].seq <= before)
+				return true;
+		}
+		return any;
+	}
+};
 
 // What a consumer checks before it uses a table.
 static inline bool anaScanoutOpsValid(const AnaScanoutOps *o)

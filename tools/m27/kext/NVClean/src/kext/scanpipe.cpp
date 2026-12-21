@@ -47,6 +47,7 @@ struct ScanPipe {
     uint64_t flips, blankNs, blankMaxNs;
     uint64_t byCard, byTwin, kept;      // kept: frames not shown because their pages were stale
     struct { uint32_t sid; uint64_t at; } shown[8];     // the surfaces shown last
+    AnaBusyMarks busy;                  // the server's command buffers that still draw into surfaces (AGPU_TWIN_BUSY)
 };
 
 static ScanPipe *thePipe;                               // one display
@@ -327,7 +328,43 @@ IOReturn scan_events(ScanPipe *p, AnaScanoutEventFn *fn, void *arg)
     return kIOReturnSuccess;
 }
 
-void scan_server(const void *task) { theServer = task; }
+void scan_server(const void *task)
+{
+    ScanPipe *p = thePipe;
+    if (p) {
+        IOLockLock(p->lock);
+        p->busy.reset();                // a new server: the old one's marks mean nothing
+        IOLockUnlock(p->lock);
+    }
+    theServer = task;
+}
+
+// AGPU_TWIN_BUSY / IDLE: the display server reports a command buffer "scheduled" at submission and marks the surfaces it
+// draws into with its submission number until it is done; the accelerator holds a frame of a marked surface back
+// (AnaScanout.h busy op). A mark older than 1 s (a lost IDLE) is gone.
+static const uint64_t kBusyStaleNs = 1000000000ULL;
+IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool start)
+{
+    ScanPipe *p = thePipe;
+    if (!task || task != theServer) return kIOReturnNotPrivileged;
+    if (!seq) return kIOReturnBadArgument;
+    if (!p) return start ? kIOReturnNoResources : kIOReturnSuccess;   // no display pipe: the caller waits for its GPU
+    IOReturn rc = kIOReturnSuccess;
+    IOLockLock(p->lock);
+    if (!start) p->busy.remove(sid, seq);
+    else if (!p->busy.add(sid, seq, mk_now_ns(), kBusyStaleNs)) rc = kIOReturnNoResources;
+    IOLockUnlock(p->lock);
+    return rc;
+}
+
+bool scan_surface_busy(ScanPipe *p, uint32_t sid, uint64_t *mark)
+{
+    if (!p) return false;
+    IOLockLock(p->lock);
+    const bool b = p->busy.busy(sid, mark, mk_now_ns(), kBusyStaleNs);
+    IOLockUnlock(p->lock);
+    return b;
+}
 
 IOReturn scan_twin(const void *task, uint32_t sid, uint32_t op, nvc_accel_conn *from, uint64_t va, uint64_t size, uint32_t pitch,
                    uint64_t *state)

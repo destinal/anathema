@@ -70,6 +70,7 @@ class NVCleanFB : public IOFramebuffer {
     static IOReturn opScanoutMemory(IOService *fb, IOMemoryDescriptor **md);
     static IOReturn opShow(IOService *fb, AnaScanoutFrame *f);
     static bool opDone(IOService *fb, uint64_t seq);
+    static bool opBusy(IOService *fb, uint32_t sid, uint64_t *mark);
     static void opRelease(IOService *fb);
     static IOReturn opAnnounceMode(IOService *fb);
     static IOReturn opTiming(IOService *fb, AnaScanoutTiming *t);
@@ -443,11 +444,18 @@ IOReturn NVCleanFB::opSetEvents(IOService *fb, AnaScanoutEventFn *fn, void *arg)
     return f ? scan_events(f->s->pipe, fn, arg) : kIOReturnBadArgument;
 }
 
+bool NVCleanFB::opBusy(IOService *fb, uint32_t sid, uint64_t *mark)
+{
+    NVCleanFB *f = self(fb);
+    return f && scan_surface_busy(f->s->pipe, sid, mark);
+}
+
 // No hardware vertical blank yet: the accelerator runs its timer at the mode's refresh rate.
 const AnaScanoutOps NVCleanFB::scanoutOps = {
     kAnaScanoutMagic, kAnaScanoutVersion, sizeof(AnaScanoutOps),
     kAnaScanoutShowCopies | kAnaScanoutDoneEvents | kAnaScanoutDeviceMemory,
     opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, opTiming, nullptr, nullptr, nullptr, opSetEvents,
+    opBusy,
 };
 
 IOReturn NVCleanFB::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)

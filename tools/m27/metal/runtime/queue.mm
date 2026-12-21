@@ -586,6 +586,7 @@ static FrameTimes *frameTimes(AnaVk *vk)
 	// ...unless the display driver holds frames of these surfaces back until complete: says idle (twin.h
 	// anaSurfaceBusy), and "scheduled" comes at submission, as on a Mac
 	std::vector<uint32_t> _busySids;
+	uint64_t _busySeq;       // their marks' submission number: the display waits only for work submitted before a frame
 	BOOL _inRenderPass;
 }
 @synthesize inRenderPass = _inRenderPass;
@@ -1057,11 +1058,13 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		[AnaFence submitted:self.anaFenceTicket];
 	_gStart = hostTime();
 	bool early = _writtenSurfaces.count && !failed && anaSurfaceBusyUsable();
+	static std::atomic<uint64_t> gBusySeq{0};
+	if (early) _busySeq = ++gBusySeq;
 	if (early)
 		for (AnaTexture *t in _writtenSurfaces) {
 			IOSurfaceRef sf = t.iosurface;   // (a texture over a buffer: written back at completion, nothing to show)
 			if (!sf) continue;
-			if (!anaSurfaceBusy(IOSurfaceGetID(sf), true)) {
+			if (!anaSurfaceBusy(IOSurfaceGetID(sf), _busySeq, true)) {
 				early = false;
 				break;
 			}
@@ -1197,7 +1200,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		for (dispatch_block_t blk in _onComplete) // IOSurface write-back before anyone is told (R4.11.3)
 			blk();
 	for (uint32_t sid : _busySids) // the display may show them now
-		anaSurfaceBusy(sid, false);
+		anaSurfaceBusy(sid, _busySeq, false);
 	if (_ftSlot && !failed) [self frameTimesDone];
 	if (_deferScheduled) { // now the surfaces hold the frame: scheduled (see _deferScheduled)
 		{

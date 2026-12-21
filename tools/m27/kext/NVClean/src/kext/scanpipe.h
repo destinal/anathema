@@ -14,4 +14,5 @@ IOReturn scan_show(ScanPipe *p, AnaScanoutFrame *f);
 bool scan_done(ScanPipe *p, uint64_t seq);
 void scan_release(ScanPipe *p);
 IOReturn scan_events(ScanPipe *p, AnaScanoutEventFn *fn, void *arg);
+bool scan_surface_busy(ScanPipe *p, uint32_t sid, uint64_t *mark);   // AnaScanoutOps busy (scantwin.h scan_busy)
 #endif

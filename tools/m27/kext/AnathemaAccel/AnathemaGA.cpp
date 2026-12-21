@@ -135,8 +135,10 @@ struct DPState {
 	bool hvAsked;
 	uint64_t tpsStart, tpsCount;    // AnathemaPipeTransactionsPerSecond
 	volatile bool remap;            // map the scan-out memory again before the next copy
-	uintptr_t heldTx;               // the live transaction, held back while the GPU still draws its surface (busy op)
+	volatile uintptr_t heldTx;      // the live transaction, held back while the GPU still draws its surface (busy op);
+	                                // kShowing while it is being handed to the framebuffer
 	uint64_t heldAt;
+	uint64_t heldMark;              // the newest submission into its surface when it came (busy op)
 };
 class AnaDisplayPipe : public IOAccelDisplayPipe {
 	OSDeclareDefaultStructors(AnaDisplayPipe)
@@ -1031,7 +1033,8 @@ static bool dp_flip(DPState &p, void *sfc, IOMemoryDescriptor *md, uint32_t off,
 	dp_summary(t1);
 	return true;
 }
-static uint64_t gHeld, gHeldNs, gHeldOut;     // frames held for the GPU (dp_performTransaction)
+static uint64_t gHeld, gHeldNs, gHeldOut, gHeldLimit, gHeldLong, gSlow;  // frames held for the GPU (dp_performTransaction);
+                                          // of them at the bound, longer than 100 ms; completions over 300 ms
 static void dp_noteTiming(uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3)
 {
 	if (gSubmitAt && t0 > gSubmitAt) gSumQ += t0 - gSubmitAt;
@@ -1061,9 +1064,10 @@ static void dp_summary(uint64_t t3)
 	uint64_t da = 0, dm = 0;
 	if (gDoneN) absolutetime_to_nanoseconds(gDoneSum / gDoneN, &da);
 	absolutetime_to_nanoseconds(gDoneMax, &dm);
-	IOLog("anathema-dp: start to completion: %llu us each, worst %llu us (%llu transactions); %llu held for the GPU, %llu us "
-	      "each\n", da / 1000, dm / 1000, gDoneN, gHeld, gHeld ? gHeldNs / gHeld / 1000 : 0);
-	gHeld = gHeldNs = 0;
+	IOLog("anathema-dp: start to completion: %llu us each, worst %llu us (%llu transactions, %llu over 300 ms); %llu held "
+	      "for the GPU, %llu us each, %llu over 100 ms, %llu at the 250 ms bound\n", da / 1000, dm / 1000, gDoneN, gSlow,
+	      gHeld, gHeld ? gHeldNs / gHeld / 1000 : 0, gHeldLong, gHeldLimit);
+	gHeld = gHeldNs = gHeldLimit = gHeldLong = gSlow = 0;
 	gDoneN = gDoneSum = gDoneMax = 0;
 	gTxCount = gSumQ = gSumMap = gSumCopy = gSumFlush = gFlips = gFlipNs = gFlipWaits = gFlipWaitNs = 0;
 	gWinStart = t3;
@@ -1072,8 +1076,13 @@ static void dp_summary(uint64_t t3)
 static void dp_show(void *self, uintptr_t tx);
 
 // A frame whose surface the display server's GPU still draws (the busy op: its Metal reported "scheduled" at submission)
-// is held, and shown from isTransactionComplete once the drawing is done, at most 100 ms later: showing it now would put
-// a half-drawn or old picture on the screen. The transaction stays live meanwhile, so the family sends no other.
+// is held, and shown once the drawing submitted before it is done, at most 250 ms later (under the family's 300 ms
+// watchdog; a lost IDLE ends after 1 s in the provider anyway): showing it now would put a half-drawn or old picture on
+// the screen. The transaction stays live meanwhile, so the family sends no other. The poll shows it as soon as it may
+// go, and the family's isTransactionComplete if it asks first: an extra round trip through the family before the flip
+// cost time, and an interrupt signalled before any flip was sometimes lost (300 ms completions, the family's watchdog).
+static const uintptr_t kShowing = 1;
+static const uint64_t kHoldMaxNs = 250000000ull;
 static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uintptr_t, uintptr_t, uintptr_t)
 {
 	DPState &p = dps(self);
@@ -1081,38 +1090,49 @@ static uintptr_t dp_performTransaction(void *self, uintptr_t tx, uintptr_t, uint
 	p.heldTx = 0;
 	IOFramebuffer *fb = fam_pipe_getFramebuffer(self);
 	void *sfc = fam_tx_getPlaneIOSurface((void *)tx, 0, 0);
-	bool (*busy)(IOService *, uint32_t) = anaScanoutBusyOp(p.ops);
-	if (fb && fb == p.fb && sfc && busy && busy(fb, sfc_getSurfaceID(sfc))) {
+	bool (*busy)(IOService *, uint32_t, uint64_t *) = anaScanoutBusyOp(p.ops);
+	uint64_t mark = 0;      // (only work submitted before this frame holds it, not the next frames' into the same surface)
+	if (fb && fb == p.fb && sfc && busy && busy(fb, sfc_getSurfaceID(sfc), &mark) && mark) {
 		p.heldAt = p.perfAt;
+		p.heldMark = mark;
+		__sync_synchronize();
 		p.heldTx = tx;
+		if (p.txPoll) p.txPoll->setTimeoutUS(500);
 		return kIOReturnSuccess;
 	}
 	dp_show(self, tx);
 	return kIOReturnSuccess;
 }
-// whether the held frame may go now (its surface is done, or 100 ms are over); *still: it is busy
+// whether the held frame may go now (its surface is done, or the bound is over); *still: it is busy
 static bool dp_heldReady(DPState &p, uintptr_t tx, bool *still, uint64_t *ns)
 {
 	void *sfc = fam_tx_getPlaneIOSurface((void *)tx, 0, 0);
-	bool (*busy)(IOService *, uint32_t) = anaScanoutBusyOp(p.ops);
+	bool (*busy)(IOService *, uint32_t, uint64_t *) = anaScanoutBusyOp(p.ops);
 	absolutetime_to_nanoseconds(mach_absolute_time() - p.heldAt, ns);
-	*still = sfc && busy && p.fb && busy(p.fb, sfc_getSurfaceID(sfc));
-	return !*still || *ns >= 100000000ull;
+	uint64_t mark = p.heldMark;
+	*still = sfc && busy && p.fb && mark && busy(p.fb, sfc_getSurfaceID(sfc), &mark);
+	return !*still || *ns >= kHoldMaxNs;
 }
-// true once the held frame (if any) is handed over; on the family's thread (isTransactionComplete)
+// true once no frame is held any more (the held one handed over, here or on the other thread: the poll's or the
+// family's, whoever comes first takes it)
 static bool dp_showHeld(void *self, DPState &p)
 {
 	const uintptr_t tx = p.heldTx;
 	if (!tx) return true;
+	if (tx == kShowing) return false;
 	bool still;
 	uint64_t ns = 0;
 	if (!dp_heldReady(p, tx, &still, &ns)) return false;
+	if (!__sync_bool_compare_and_swap(&p.heldTx, tx, kShowing)) return false;
 	void *sfc = fam_tx_getPlaneIOSurface((void *)tx, 0, 0);
-	p.heldTx = 0;
 	gHeld++;
 	gHeldNs += ns;
-	if (still && gHeldOut++ < 8) IOLog("anathema-dp: surface %u still busy after 100 ms: shown anyway\n", sfc_getSurfaceID(sfc));
+	if (ns > 100000000ull) gHeldLong++;
+	if (still) gHeldLimit++;
+	if (still && gHeldOut++ < 8) IOLog("anathema-dp: surface %u still busy after 250 ms: shown anyway\n", sfc_getSurfaceID(sfc));
 	dp_show(self, tx);
+	__sync_synchronize();
+	p.heldTx = 0;
 	return true;
 }
 static void dp_show(void *self, uintptr_t tx)
@@ -1258,6 +1278,9 @@ static uintptr_t dp_isTransactionComplete(void *self, uintptr_t, uintptr_t, uint
 			gDoneN++;
 			gDoneSum += d;
 			if (d > gDoneMax) gDoneMax = d;
+			uint64_t dn = 0;
+			absolutetime_to_nanoseconds(d, &dn);
+			if (dn > 300000000ull) gSlow++;
 		}
 		return 1;
 	}
@@ -1270,12 +1293,8 @@ static void dp_txPoll(OSObject *pipe, IOTimerEventSource *t)
 	// asks until the framebuffer says the frame is shown or given up. No limit of its own: the family asks again every
 	// few ms (its watchdog, once 300 ms have passed), and a count started over on each of those never ran out
 	DPState &p = dps(pipe);
-	bool still;
-	uint64_t ns;
-	if (const uintptr_t tx = p.heldTx) {   // the family shows it, from isTransactionComplete
-		if (dp_heldReady(p, tx, &still, &ns)) fam_pipe_signalTransactionInterrupt(pipe, pipe);
-		else t->setTimeoutUS(500);
-	} else if (!dp_flipDone(p)) t->setTimeoutUS(500);
+	if (p.heldTx && !dp_showHeld(pipe, p)) t->setTimeoutUS(500);   // still held (or the family is handing it over)
+	else if (!dp_flipDone(p)) t->setTimeoutUS(500);
 	else fam_pipe_signalTransactionInterrupt(pipe, pipe);
 }
 // The framebuffer's frame-done event (kAnaScanoutDoneEvents): the family asks isTransactionComplete again at once

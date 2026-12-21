@@ -9,9 +9,9 @@
 
 static bool gVirtio;
 static bool gTwinsOff;     // plist SurfaceTwins false: the connection is there for the busy calls only
-static bool gBusyCalls;    // the driver takes ANVGPU_TWIN_BUSY / IDLE
+static bool gBusyCalls;    // the driver takes ANVGPU_TWIN_BUSY / IDLE (AGPU_TWIN_BUSY / IDLE)
 static_assert(sizeof(agpu_surface_twin) == sizeof(anvgpu_surface_twin) && AGPU_TWIN_SET == ANVGPU_TWIN_SET &&
-              AGPU_TWIN_CLEAR == ANVGPU_TWIN_CLEAR && AGPU_TWIN_SHOWN == ANVGPU_TWIN_SHOWN && AGPU_TWIN_IS_SET == ANVGPU_TWIN_IS_SET);
+              AGPU_TWIN_CLEAR == ANVGPU_TWIN_CLEAR && AGPU_TWIN_BUSY == ANVGPU_TWIN_BUSY && AGPU_TWIN_IDLE == ANVGPU_TWIN_IDLE && AGPU_TWIN_SHOWN == ANVGPU_TWIN_SHOWN && AGPU_TWIN_IS_SET == ANVGPU_TWIN_IS_SET);
 
 static io_connect_t virtioConn()
 {
@@ -25,7 +25,7 @@ static io_connect_t virtioConn()
 	if (!kr) kr = IOConnectCallScalarMethod(c, ANVGPU_GETPARAM, &in, 1, &v, &n);
 	if (!kr && v) {
 		in = ANVGPU_PARAM_SURFACE_BUSY, v = 0, n = 1;
-		gBusyCalls = !IOConnectCallScalarMethod(c, ANVGPU_GETPARAM, &in, 1, &v, &n) && v;
+		gBusyCalls = !IOConnectCallScalarMethod(c, ANVGPU_GETPARAM, &in, 1, &v, &n) && v >= 2;   // (1: unnumbered)
 		return c;
 	}
 	anaLog("surface twins: not with this virtio-gpu driver (0x%x)", kr);
@@ -65,6 +65,7 @@ static io_connect_t twinConn()
 			return;
 		}
 		anaLog("surface twins: the driver takes them");
+		gBusyCalls = (v & 0xffff) >= 4;   // 1.4: AGPU_TWIN_BUSY / IDLE
 		conn = c;
 	});
 	return conn;
@@ -103,11 +104,11 @@ bool anaSurfaceBusyUsable()
 	return on;
 }
 
-bool anaSurfaceBusy(uint32_t sid, bool start)
+bool anaSurfaceBusy(uint32_t sid, uint64_t seq, bool start)
 {
 	io_connect_t c = twinConn();
-	if (!c || !sid) return false;
-	struct agpu_surface_twin t = {sid, start ? (uint32_t)ANVGPU_TWIN_BUSY : (uint32_t)ANVGPU_TWIN_IDLE, 0, 0, 0, 0};
+	if (!c || !sid || !seq) return false;
+	struct agpu_surface_twin t = {sid, start ? (uint32_t)ANVGPU_TWIN_BUSY : (uint32_t)ANVGPU_TWIN_IDLE, seq, 0, 0, 0};
 	uint64_t state = 0;
 	uint32_t n = 1;
 	kern_return_t kr = IOConnectCallMethod(c, gVirtio ? (uint32_t)ANVGPU_SURFACE_TWIN : (uint32_t)AGPU_SURFACE_TWIN, nullptr, 0, &t, sizeof t, &state, &n, nullptr, nullptr);

@@ -136,7 +136,7 @@ public:
 	static IOReturn opScanoutMemory(IOService *s, IOMemoryDescriptor **md);
 	static IOReturn opShow(IOService *s, AnaScanoutFrame *f);
 	static bool opDone(IOService *s, uint64_t seq);
-	static bool opBusy(IOService *s, uint32_t sid);
+	static bool opBusy(IOService *s, uint32_t sid, uint64_t *mark);
 	static void opRelease(IOService *s);
 	static IOReturn opAnnounceMode(IOService *s);
 	static void opCopyBegin(IOService *s);
@@ -731,10 +731,10 @@ IOReturn AnathemaFB::opFlush(IOService *s)
 }
 
 // busy: the display server's GPU still draws into the surface (ANVGPU_TWIN_BUSY)
-bool AnathemaFB::opBusy(IOService *s, uint32_t sid)
+bool AnathemaFB::opBusy(IOService *s, uint32_t sid, uint64_t *mark)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
-	return fb && fb->hw.kind == kFBVirtio && virtioSurfaceBusy(&fb->hw, sid);
+	return fb && fb->hw.kind == kFBVirtio && virtioSurfaceBusy(&fb->hw, sid, mark);
 }
 
 // "AnathemaFBPipeShow" / show (the display pipe's frame): shown with no copy if it is a blob; kIOReturnUnsupported (and

@@ -160,6 +160,7 @@ uint64_t mk_now_ns(void) { return now(); }
 // the display pipe is not part of this check
 extern "C++" IOReturn scan_twin(const void *, uint32_t, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t, uint64_t *state) { *state = 0; return kIOReturnNotPrivileged; }
 extern "C++" void scan_twin_gone(const void *) {}
+extern "C++" IOReturn scan_busy(const void *, uint32_t, uint64_t, bool) { return kIOReturnNotPrivileged; }
 void mk_delay_us(uint64_t us) { usleep((useconds_t)us); }
 void mk_random(void *p, size_t n) { static std::atomic<uint8_t> x{1}; for (size_t i = 0; i < n; i++) ((uint8_t *)p)[i] = x++; }
 uint64_t mk_boot_arg(const char *name, uint64_t def) { return strcmp(name, "nvc_clientlog") && strcmp(name, "nvc_worklog") ? def : 1; }

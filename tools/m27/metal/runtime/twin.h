@@ -11,7 +11,8 @@ uint32_t anaTwinState(uint32_t sid);   // kTwin*: what the display driver says n
 uint32_t anaTwinSet(uint32_t sid, uint64_t va, uint64_t size, uint32_t pitch);
 void anaTwinClear(uint32_t sid);
 // "scheduled" at submission (plist ScheduledAtSubmit, default on): the display driver holds a frame of a surface back
-// while a command buffer that draws into it runs. Busy(sid, true) before the command buffer is reported scheduled, false
-// once its GPU work is done and the pages are written back; false from Busy(.., true): the caller waits as before.
+// while a command buffer that draws into it runs. Busy(sid, seq, true) before the command buffer is reported scheduled,
+// false once its GPU work is done and the pages are written back; seq: the command buffer's submission number (rising,
+// not 0; a frame waits only for marks with lower or equal numbers). false from Busy(.., true): the caller waits as before.
 bool anaSurfaceBusyUsable();
-bool anaSurfaceBusy(uint32_t sid, bool start);
+bool anaSurfaceBusy(uint32_t sid, uint64_t seq, bool start);
