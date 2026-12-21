@@ -182,6 +182,15 @@ AMFI_ROOT=
 if [ "${M27_AMFI_POLICY:-1}" != 1 ]; then log "no AnathemaAMFI (M27_AMFI_POLICY=0): dyld denies @rpath loads"
 elif [ -n "$KEXT_BUILD" ]; then log "AnathemaAMFI ($KEXT_BUILD build)"; kext_build AnathemaAMFI; AMFI_ROOT=net.summyt.anathema.amfi
 else log "no AnathemaAMFI ($KEXT_HOW): dyld denies @rpath loads, third-party apps do not start"; fi
+# AnathemaSandbox (kext/AnathemaSandbox, bundle id com.apple.security.sandbox): 27.3 ships Sandbox.kext for arm64 only,
+# and Apple's x86_64 Quarantine.kext links against it. $S/ext_ana comes before the KDK in kcbuild's search path, so ours
+# is the one taken and the real Quarantine.kext loads from the KDK. xcp3 no longer registers a sandbox stand-in and
+# AnathemaAMFI no longer has the quarantine one, so without these two the system has neither policy.
+# SANDBOX_KEXT=prebuilt .kext dir, else built.
+SBX_ROOTS="com.apple.security.sandbox com.apple.security.quarantine"
+if [ -n "${SANDBOX_KEXT:-}" ]; then cp -R "$SANDBOX_KEXT" "$S/ext_ana/AnathemaSandbox.kext"
+elif [ -n "$KEXT_BUILD" ]; then log "AnathemaSandbox ($KEXT_BUILD build) + Apple's Quarantine.kext"; kext_build AnathemaSandbox
+else die "no AnathemaSandbox.kext: SANDBOX_KEXT=path to $KEXT_HOW"; fi
 # the platform driver: 27.3 has no x86 AppleACPIPlatform/APIC/RTC, ours replaces them (kext/AnathemaACPIPlatform, with
 # Intel's ACPICA under its BSD licence, see THIRD_PARTY.md). Without it the kernel panics "Unable to find driver for
 # this platform", so it is required: ACPI_KEXT=prebuilt .kext dir, else built.
@@ -402,7 +411,7 @@ python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
   --drop-lib com.apple.driver.AppleEFINVRAM --drop-lib com.apple.driver.AppleBusPowerController \
   --codeless com.apple.driver.AppleMobileFileIntegrity --base 0xffffff8002000000 --out "$S/xkc_raw.bin" \
   $(cat "$REPO/tools/kc-roots.txt") com.apple.iokit.IOSurface com.apple.iokit.IOAcceleratorFamily2 com.apple.AppleGPUWrangler \
-  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel $USBMAP_ROOT $AMFI_ROOT $ACPI_ROOTS $NET_ROOTS $LAPTOP_ROOTS >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
+  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel $USBMAP_ROOT $AMFI_ROOT $SBX_ROOTS $ACPI_ROOTS $NET_ROOTS $LAPTOP_ROOTS >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
 # a symbol of one of our own kexts that nothing defines is a call to address 0 at run time (seen: a C header without
 # extern "C" for a C++ caller), and kcbuild only lists it: stop here (Apple's AMFI entries are expected)
 if grep -A200 '^UNRESOLVED' "$S/kcbuild.log" | grep -q "\['net\.summyt\."; then
