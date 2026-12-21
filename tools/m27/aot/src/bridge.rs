@@ -222,6 +222,11 @@ const CSIGS: &[(&str, &str)] = &[
     ("SLSCopyBestManagedDisplayForRect", "^viR"), ("CGSCopyBestManagedDisplayForRect", "^viR"),
     ("SLSCopyBestManagedDisplayForPoint", "^viP"), ("CGSCopyBestManagedDisplayForPoint", "^viP"),
     ("SLSSetWindowTransform", "iiIA"), ("CGSSetWindowTransform", "iiIA"),
+    // Dock: SLSSetDockRectWithOrientation(cid, rect, orientation, reason). On arm64 the Dock's rect is in d0..d3;
+    // untyped, SkyLight's x86_64 body read it from the stack (x6, x7 and two stale arm stack words), so WindowServer
+    // kept (0, 0, 0, 3.8e20) as the Dock rect and NotificationCenter laid its panel out off screen (y < -2^44).
+    // The ints in that order: the matching getter hands back 5 and 2, what the Dock passes in x1 and x2.
+    ("SLSSetDockRectWithOrientation", "iiRii"),
     // DesktopServicesPriv (Finder: Cmd+N, "New Finder Window"): NodeCreateNewNodeQuery(name, attrs, int, array,
     // compare fn, NodeClientContext). The 24-byte context is by reference on arm64 (x5) but a by-value copy on the
     // x86_64 stack, which the generic bridge fills with x6, x7 and [sp] (stale pointers: a call through garbage).
@@ -1594,6 +1599,7 @@ mod skylight_csig_tests {
             ("CGSCopyBestManagedDisplayForPoint", format!("^vi{PT}")),
             ("SLSSetWindowTransform", format!("iiI{a}")),
             ("CGSSetWindowTransform", format!("iiI{a}")),
+            ("SLSSetDockRectWithOrientation", format!("ii{RECT}ii")),
         ] {
             assert_eq!(csig(n).as_deref(), Some(e.as_str()), "{n}");
             assert!(matches!(classify(&format!("_{n}")), Kind::Csig(ref c) if *c == e), "{n}");
