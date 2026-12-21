@@ -40,6 +40,10 @@ Target: macOS 27.3, the final release (26C62). The QEMU column was re-booted on 
 
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
 
+### 2026-12-21
+
+- **SECURITY, a TIGHTENED check ([#415](https://github.com/summythq/anathema/pull/415), merge after [#269](https://github.com/summythq/anathema/pull/269)):** the csops entitlement gate is on by default. `csops` hands a program its DER entitlements only if it is `CS_SIGNED`, which with #269's platform mark means only trust-cache code, so an ad-hoc program that declares `com.apple.private.tcc.*` no longer gets TCC access from `tccd`. The loader turns the gate off by itself whenever the mark is off (`anx_tc_platform=0`, a kext collection without the marking code, an empty trust cache list) because then Apple's own programs would lose their entitlements too; `anx_ent_gate=0` turns it off by hand. Booted 27.3 (26C62) in QEMU on a trust-cache + sandbox-kext install: defaults: the probe was refused for all 8 services, login reached the desktop, Terminal opened TextEdit, 0 "Failed to setup responsibility", 10 m27aot crash lines; `anx_ent_gate=0`: the probe was granted, 10 crash lines; `anx_tc_platform=0`: the loader logged the gate as off, the desktop was reached and the probe was granted.
+
 ### 2026-12-20
 
 - m27aot: a signal handler of translated code overwrote x0-x18, the flags and v0-v31 of the code it had interrupted, in any translated program with a handler. Seen in sshd-session, which took 20, the number of SIGCHLD, for an address. The runtime now puts all of them back when a handler returns. `tests/signal_regs_test.c` in QEMU/KVM (26C62, 4 vCPUs): 10,513 and 10,297 wrong results in 20,000 signals each before, 0 after, with both code generators; leaving a handler with `siglongjmp` works too. Every translated program has to be rebuilt to get it. Not tested: Go programs, real hardware.

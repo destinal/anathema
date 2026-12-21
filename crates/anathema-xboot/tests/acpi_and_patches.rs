@@ -7,8 +7,8 @@ use anathema_xboot::patches::{
     patch_jmp_rel32, patch_pci_10bit_tags, patch_tsc_ratio_site, patch_xhci_intx, prepare_commpage_enter_blob,
     prepare_loadkexts_blob, relocate_marker_cave, relocate_marker_cave_in_place, relocate_placeholder, Patch,
     PatchOutcome, AMD_PATCHES, AMFI_STANDIN_PATCHES, COMMPAGE_ENTER_PLACEHOLDER, CSR_INTERNAL_PATCHES,
-    EARLY_VM_PATCHES, ENT_GATE_PATCHES, KEXTD_BUSY_PATCHES, LOADKEXTS_PLACEHOLDER, LOG_PA, MARKER_CAVE_MAX, NOKEXT_PATCHES,
-    vm_patches, LOCK_PANIC_TIMEOUT, LOCK_PANIC_TIMEOUT_PA, VM_LOCK_PANIC_PATCHES, VM_TIMEOUT_SHIFT, WORK_INTERVAL_PATCHES,
+    EARLY_VM_PATCHES, ent_gate, EntGate, ENT_GATE_PATCHES, KEXTD_BUSY_PATCHES, LOADKEXTS_PLACEHOLDER, LOG_PA, MARKER_CAVE_MAX, NOKEXT_PATCHES,
+    TC_MARK_DEFAULT_ON_TEXT, TC_SLOT_MARK, vm_patches, LOCK_PANIC_TIMEOUT, LOCK_PANIC_TIMEOUT_PA, VM_LOCK_PANIC_PATCHES, VM_TIMEOUT_SHIFT, WORK_INTERVAL_PATCHES,
 };
 
 #[test]
@@ -274,6 +274,82 @@ fn ent_gate_retightens_the_csops_entitlements_standin() {
     assert_eq!(raw, gated);
     // the CS_SIGNED immediate the gate hinges on, so a mis-edit to a different flag is caught
     assert_eq!(&gate.replace[1..6], &[0xe2, 0x00, 0x00, 0x00, 0x20]);
+}
+
+// a kext collection stand-in: some code, AnathemaAMFI's default-on log text, and its trust cache room in build.sh's
+// layout (mark, capacity, length, room) holding a list in trustcache.h's format ("ANTC", version 1, uuid, count,
+// reserved, count x 22-byte entries, 32-byte SHA-256 trailer; the loader does not check the hash)
+fn fake_kc(text: bool, entries: usize) -> Vec<u8> {
+    let mut kc = vec![0x90u8; 4096];
+    if text {
+        kc.extend_from_slice(b"AnathemaAMFI: programs in the trust cache (%u entries) are marked platform binaries (anx_tc_platform=0 turns it off)\0");
+    }
+    let mut list = Vec::new();
+    if entries > 0 {
+        list.extend_from_slice(b"ANTC");
+        list.extend_from_slice(&1u32.to_le_bytes());
+        list.extend_from_slice(&[7; 16]);
+        list.extend_from_slice(&(entries as u32).to_le_bytes());
+        list.extend_from_slice(&0u32.to_le_bytes());
+        for i in 0..entries {
+            list.extend_from_slice(&[i as u8 + 1; 20]);
+            list.extend_from_slice(&[2, 2]); // sha-256, apple
+        }
+        list.extend_from_slice(&[0xa5; 32]);
+    }
+    let cap = 4096usize;
+    kc.extend_from_slice(TC_SLOT_MARK);
+    kc.extend_from_slice(&(cap as u32).to_le_bytes());
+    kc.extend_from_slice(&(list.len() as u32).to_le_bytes());
+    let room = kc.len();
+    kc.resize(room + cap + 512, 0);
+    kc[room..room + list.len()].copy_from_slice(&list);
+    kc
+}
+
+#[test]
+fn ent_gate_on_by_default_and_off_whenever_the_platform_mark_is() {
+    let base = "-v keepsyms=1 serial=3 anxlog=1 anxcsrint=1";
+    let kc = fake_kc(true, 3);
+    assert!(kc.windows(TC_MARK_DEFAULT_ON_TEXT.len()).any(|w| w == TC_MARK_DEFAULT_ON_TEXT));
+    // default on: no argument, a marking kext with a list
+    assert_eq!(ent_gate(base, &kc), EntGate::On);
+    assert!(ent_gate(base, &kc).on());
+    for on in ["anx_ent_gate=1", "anx_ent_gate", "anx_tc_platform=1", "anx_tc_platform=0x1", "anx_ent_gate_x=0", "anx_tc_platform2=0"] {
+        assert_eq!(ent_gate(&format!("{base} {on}"), &kc), EntGate::On, "{on}");
+    }
+    // off switch
+    for off in ["anx_ent_gate=0", "anx_ent_gate=00", "anx_ent_gate=0x0", "anx_ent_gate=", "anx_ent_gate=no"] {
+        assert_eq!(ent_gate(&format!("{base} {off}"), &kc), EntGate::OffByArg, "{off}");
+    }
+    // the platform mark off by argument: AnathemaAMFI marks nothing, so the gate must not run
+    for off in ["anx_tc_platform=0", "anx_tc_platform=0x0", "anx_tc_platform=off", "anx_tc_platform=1 anx_tc_platform=0"] {
+        assert_eq!(ent_gate(&format!("{base} {off}"), &kc), EntGate::OffMarkByArg, "{off}");
+        assert!(!ent_gate(&format!("{base} {off} anx_ent_gate=1"), &kc).on(), "{off} wins over anx_ent_gate=1");
+    }
+    // no marking code (main without the trust cache, or the opt-in kexts before marking was on by default)
+    assert_eq!(ent_gate(base, &fake_kc(false, 3)), EntGate::OffNoMarkCode);
+    assert_eq!(ent_gate(base, &[0u8; 4096]), EntGate::OffNoMarkCode);
+    assert_eq!(ent_gate(base, &[]), EntGate::OffNoMarkCode);
+    // marking code but an empty room (nothing put in): it marks nothing
+    assert_eq!(ent_gate(base, &fake_kc(true, 0)), EntGate::OffNoList);
+    // a list cut short or with a bad magic
+    let mut bad = kc.clone();
+    let at = bad.windows(4).position(|w| w == b"ANTC").unwrap();
+    bad[at] = b'X';
+    assert_eq!(ent_gate(base, &bad), EntGate::OffNoList);
+    let mut short = kc.clone();
+    let len_at = short.windows(16).position(|w| w == TC_SLOT_MARK).unwrap() + 20;
+    short[len_at] -= 1;
+    assert_eq!(ent_gate(base, &short), EntGate::OffNoList);
+    // two rooms: which one the kext reads is unknown
+    let mut two = kc.clone();
+    two.extend_from_slice(&kc[4096..]);
+    assert_eq!(ent_gate(base, &two), EntGate::OffNoList);
+    // each state says why in the boot log
+    for g in [EntGate::On, EntGate::OffByArg, EntGate::OffMarkByArg, EntGate::OffNoMarkCode, EntGate::OffNoList] {
+        assert!(g.why().starts_with(if g.on() { "on:" } else { "off:" }));
+    }
 }
 
 #[test]
