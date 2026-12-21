@@ -230,7 +230,8 @@ mod set_executable_tests {
 /// Sign `path` with the built-in signer. `like` supplies identifier and entitlements to keep.
 /// Sign `path` with the built-in signer (ad hoc, no team id). `like` supplies identifier and entitlements to keep:
 /// the input's entitlements are carried over unless `ents` (a file) overrides them; the identifier is `ident`, else the
-/// input's, else `fallback` (the output's file name; for unsigned inputs only).
+/// input's, else `fallback` (the output's file name; for unsigned inputs only). The Info.plist the input's signature
+/// binds stays bound: it is the same file next to our build.
 fn rust_sign(path: &str, fallback: &str, ident: Option<String>, ents: Option<&str>, like: Option<&codesign::Identity>, linker_signed: bool) -> Result<(), String> {
     let buf = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let ents_bytes = match ents {
@@ -245,7 +246,12 @@ fn rust_sign(path: &str, fallback: &str, ident: Option<String>, ents: Option<&st
     let ident = ident
         .or_else(|| like.and_then(|l| l.ident.clone()))
         .unwrap_or_else(|| fallback.to_string());
-    let out = codesign::sign(buf, &codesign::SignOpts { ident: &ident, ents: ents_bytes.as_deref(), ents_der: der, linker_signed })?;
+    // a new signature on a file that has one (importcheck.py after it weakened an import) keeps the file's own binding
+    let info_plist = match like {
+        Some(l) => l.info_plist,
+        None => codesign::read_identity(&buf).info_plist,
+    };
+    let out = codesign::sign(buf, &codesign::SignOpts { ident: &ident, ents: ents_bytes.as_deref(), ents_der: der, info_plist, linker_signed })?;
     std::fs::write(path, out).map_err(|e| format!("{path}: {e}"))
 }
 
