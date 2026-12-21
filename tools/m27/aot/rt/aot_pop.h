@@ -34,7 +34,11 @@ static u64 aot_async_pop(aot_site *tab, u64 ret, u64 rbp, u64 slot, u64 lo) {
     if (lo < 8) lo = 8; /* translated by an m27aot that did not say */
     u64 frame = rbp - slot - 8;
     /* rbp is not a frame pointer of this stack: only the callee's own code is left to go by */
-    if (rbp <= slot || frame > 65536 || (frame & 7) || frame < lo) return lo;
+    if (rbp <= slot || frame > 65536 || (frame & 7)) return lo;
+    /* the caller's frame pointer is above its stack pointer, so no callee pops more than `frame`: a larger bound from
+     * the callee's code is wrong (it over-counted; WallpaperAgent's resume functions said 184 to a job loop at 112 that
+     * had given 8) and the site's own numbers decide */
+    if (frame < lo) lo = 8;
     aot_site *s = 0;
     for (u32 i = 0; i < AOT_SITES; i++) {
         aot_site *t = &tab[(ret / 4 + i) % AOT_SITES];

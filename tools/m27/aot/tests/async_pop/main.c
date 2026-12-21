@@ -25,5 +25,8 @@ int main(void){
  c+=aot_async_pop(t,0x4000,f+0x88+8,f,24)!=0;       /* settled site, signature says more: trap */
  c+=aot_async_pop(t,0x4000,f+0x88+8+4096,f,8)!=0;   /* larger than any call can be: trap */
  c+=aot_async_pop(t,0x4000,f-64,f,24)!=24;          /* rbp is no frame pointer: the signature */
+ /* a bound larger than the frame is wrong: the site's numbers win, and a fresh site takes the minimum */
+ memset(t,0,sizeof t); for(int i=0;i<3;i++) c+=aot_async_pop(t,0x5000,f+112+8,f,8)!=8;
+ c+=aot_async_pop(t,0x5000,f+112+8,f,184)!=8; c+=aot_async_pop(t,0x6000,f+112+8,f,152)!=8;
  printf("contradictions: %d wrong\n",c); bad+=c;
  printf("%d failed\n",bad); return bad!=0; }
