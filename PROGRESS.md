@@ -40,6 +40,11 @@ Target: macOS 27.3, the final release (26C62). The QEMU column was re-booted on 
 
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
 
+### 2026-12-21
+
+- **App containers are real (SECURITY: this tightens).** The libsecinit half of fix273m is gone: app-sandboxed programs ask secinitd for their sandbox and container again, and AnathemaSandbox keeps the container path of each process (from call 0, from call 66 for containermanagerd only; fork children inherit it) and answers call 4 with it, for root, the same user or a caller with the all-users entitlement. App extensions no longer die with "plugin has invalid sandbox or container: error 22". QEMU, 26C62, 10 to 15 min after login, without fix273pk in both: 116 such log lines and 37 extension crashes before, 0 and 0 after, 40 extensions running (34 before). TextEdit opens, edits and saves a file, also through the save panel; Calculator, Notes, Reminders, Maps and Calendar open with their containers. Not a wall yet: no profile is enforced (the evaluator is not written), a process names its own container in call 0, and extension tokens are still placeholders.
+- m27aot: our signature now binds the bundle's Info.plist (special slot 1), carried over from Apple's signature like the identifier and the entitlements. Without it secinitd could not tell a recompiled app's bundle id and refused it, and libsecinit ended the program before main (Notification Center, WallpaperAgent, every recompiled sandboxed app).
+
 ### 2026-12-20
 
 - m27aot: a signal handler of translated code overwrote x0-x18, the flags and v0-v31 of the code it had interrupted, in any translated program with a handler. Seen in sshd-session, which took 20, the number of SIGCHLD, for an address. The runtime now puts all of them back when a handler returns. `tests/signal_regs_test.c` in QEMU/KVM (26C62, 4 vCPUs): 10,513 and 10,297 wrong results in 20,000 signals each before, 0 after, with both code generators; leaving a handler with `siglongjmp` works too. Every translated program has to be rebuilt to get it. Not tested: Go programs, real hardware.
