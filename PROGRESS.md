@@ -40,6 +40,10 @@ Target: macOS 27.3, the final release (26C62). The QEMU column was re-booted on 
 
 Newest first. One line per milestone, finding or fix, with the date. Link commits or pull requests where you can.
 
+### 2026-12-21
+
+- **Relaxed check (boot debugging stack, not merged, not boot-tested):** the loader's remote console (xconsole, docs/xconsole.md) has no password, and by default it listens on every boot with writes allowed. While the loader runs, anyone who can send to COM1 or plug in a USB serial adapter can stop that boot and take it over: memory, files on the stick, the kernel's command line and patches, starting another EFI program. `off` in `\anathema\xconsole` turns listening off; `write=0` lets the console look but refuses writes. The console ends when boot services end; macOS can't reach it. The ACPI trace (`anacpi_trace`) is off unless that boot argument is given.
+
 ### 2026-12-20
 
 - m27aot: a signal handler of translated code overwrote x0-x18, the flags and v0-v31 of the code it had interrupted, in any translated program with a handler. Seen in sshd-session, which took 20, the number of SIGCHLD, for an address. The runtime now puts all of them back when a handler returns. `tests/signal_regs_test.c` in QEMU/KVM (26C62, 4 vCPUs): 10,513 and 10,297 wrong results in 20,000 signals each before, 0 after, with both code generators; leaving a handler with `siglongjmp` works too. Every translated program has to be rebuilt to get it. Not tested: Go programs, real hardware.
