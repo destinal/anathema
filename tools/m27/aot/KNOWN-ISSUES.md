@@ -104,5 +104,6 @@ more than another entry.
 | register-argument entry points of libobjc and libswiftCore | `main` | `regarg_test.m`, `regarg_swift_test.swift` |
 | comm page reads, `mach_vm_map`'s packed arguments, lazy loading, saturating shifts | `main` | `commpage_test.c`, `mach_vm_map_test.c`, `lazy_load_test.c`, `satshift_test.c` |
 | `aot_enter` popped 8 bytes for every async Swift function; on x86_64 the callee pops its whole stack argument area, so with 8 or more argument words the caller went on 16 bytes or more too low (sharingd returned to 0) | `main` | `async_pop.rs`, `cfg.rs` |
+| the async pop bound counted a Swift async prologue's frame record as stack arguments when its `sub sp` sat in an outlined helper called with `bl` (184 bytes for a resume function given 8), and aot_enter trusted a bound larger than the caller's frame; the job loop returned into its stack (WallpaperAgent: 17 crashes per login, black wallpaper) | `main` | `async_pop.rs`, `cfg.rs` |
 | crash reports could crash themselves | #82, #119 | |
 | a signal handler of translated code overwrote x0-x18, the flags and v0-v31 of the code it interrupted (sshd-session: 25 of 400 logins failed) | `main` | `signal_regs_test.c` |
