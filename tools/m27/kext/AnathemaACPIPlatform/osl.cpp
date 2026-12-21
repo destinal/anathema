@@ -175,38 +175,52 @@ void AcpiOsReleaseLock(ACPI_SPINLOCK h, ACPI_CPU_FLAGS flags) {
 }
 
 ACPI_STATUS AcpiOsReadPort(ACPI_IO_ADDRESS a, UINT32 *v, UINT32 width) {
+    bool trace = gAnTrace & kAnTraceMethods, shown = trace && anacpiTraceAccess('i', false, a, width, 0);
     *v = width <= 8 ? in8(a) : width <= 16 ? in16(a) : in32(a);
+    if (trace) anacpiTraceResult(shown, 'i', false, a, width, *v);
     return AE_OK;
 }
 ACPI_STATUS AcpiOsWritePort(ACPI_IO_ADDRESS a, UINT32 v, UINT32 width) {
+    bool trace = gAnTrace & kAnTraceMethods, shown = trace && anacpiTraceAccess('i', true, a, width, v);
     if (width <= 8) out8(a, v); else if (width <= 16) out16(a, v); else out32(a, v);
+    if (trace) anacpiTraceResult(shown, 'i', true, a, width, v);
     return AE_OK;
 }
 ACPI_STATUS AcpiOsReadMemory(ACPI_PHYSICAL_ADDRESS pa, UINT64 *v, UINT32 width) {
     volatile void *p = AcpiOsMapMemory(pa, width / 8);
     if (!p) return AE_NO_MEMORY;
+    bool trace = gAnTrace & kAnTraceMethods, shown = trace && anacpiTraceAccess('m', false, pa, width, 0);
     *v = width == 8 ? *(volatile uint8_t *)p : width == 16 ? *(volatile uint16_t *)p
        : width == 32 ? *(volatile uint32_t *)p : *(volatile uint64_t *)p;
+    if (trace) anacpiTraceResult(shown, 'm', false, pa, width, *v);
     AcpiOsUnmapMemory((void *)p, width / 8);
     return AE_OK;
 }
 ACPI_STATUS AcpiOsWriteMemory(ACPI_PHYSICAL_ADDRESS pa, UINT64 v, UINT32 width) {
     volatile void *p = AcpiOsMapMemory(pa, width / 8);
     if (!p) return AE_NO_MEMORY;
+    bool trace = gAnTrace & kAnTraceMethods, shown = trace && anacpiTraceAccess('m', true, pa, width, v);
     if (width == 8) *(volatile uint8_t *)p = v;
     else if (width == 16) *(volatile uint16_t *)p = v;
     else if (width == 32) *(volatile uint32_t *)p = v;
     else *(volatile uint64_t *)p = v;
+    if (trace) anacpiTraceResult(shown, 'm', true, pa, width, v);
     AcpiOsUnmapMemory((void *)p, width / 8);
     return AE_OK;
 }
 // AML only touches segment 0 on the machines we target: configuration mechanism 1.
 ACPI_STATUS AcpiOsReadPciConfiguration(ACPI_PCI_ID *id, UINT32 reg, UINT64 *v, UINT32 width) {
+    uint32_t at = id->Bus << 24 | id->Device << 19 | id->Function << 16 | reg;
+    bool trace = gAnTrace & kAnTraceMethods, shown = trace && anacpiTraceAccess('p', false, at, width, 0);
     *v = anacpiConfigRead(id->Bus, id->Device, id->Function, reg, width);
+    if (trace) anacpiTraceResult(shown, 'p', false, at, width, *v);
     return AE_OK;
 }
 ACPI_STATUS AcpiOsWritePciConfiguration(ACPI_PCI_ID *id, UINT32 reg, UINT64 v, UINT32 width) {
+    uint32_t at = id->Bus << 24 | id->Device << 19 | id->Function << 16 | reg;
+    bool trace = gAnTrace & kAnTraceMethods, shown = trace && anacpiTraceAccess('p', true, at, width, v);
     anacpiConfigWrite(id->Bus, id->Device, id->Function, reg, v, width);
+    if (trace) anacpiTraceResult(shown, 'p', true, at, width, v);
     return AE_OK;
 }
 
