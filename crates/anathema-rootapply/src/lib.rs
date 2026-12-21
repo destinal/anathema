@@ -715,6 +715,11 @@ impl Applier {
         self.t.mkdir_p(&s)?;
         let idx = fs::read(pay.join("Index.plist")).context("reading Index.plist")?;
         self.t.write_bytes(&format!("{s}/Index.plist"), &idx, 0o644, 0, None)?;
+        // macOS copies this folder into every new home: without it a later account gets the moving wallpaper, which
+        // needs a GPU and stays white here
+        let s = "/Library/User Template/Non_localized/Library/Application Support/com.apple.wallpaper/Store";
+        self.t.mkdir_p(s)?;
+        self.t.write_bytes(&format!("{s}/Index.plist"), &idx, 0o644, 0, Some(0))?;
 
         say("== fix273t: the home belongs to the user; container roots exist");
         self.t.chown_r(&uh, 501, 20);
