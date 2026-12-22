@@ -120,6 +120,7 @@ public:
 	// intrinsics.cpp, air_intrinsics.cpp, simd.cpp
 	Id call(llvm::CallInst *ci);
 	Id airCall(llvm::CallInst *ci, const std::string &name);
+	Id floatMath(const std::string &op, llvm::Type *t, const std::vector<Id> &a, llvm::Type *expType, const std::string &full);
 	Id simdCall(llvm::CallInst *ci, const std::string &name, const std::string &op, const std::string &rest);
 	Id simdEmulated(llvm::CallInst *ci, const std::string &name, const std::string &op, const std::string &rest);
 	Id laneId();

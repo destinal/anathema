@@ -4,6 +4,7 @@
 // costs little), integer, conversions, atomics, barriers, SIMD-group and quad-group operations.
 #include "internal.h"
 #include <map>
+#include <set>
 
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
@@ -233,27 +234,50 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 		if (as == 3) {
 			if (w != 32) throw Unsupported("64-bit threadgroup atomics");
 			ptr = wordPtr(3, b.op(spv::OpShiftRightLogical, tU32, {arg(0), b.cU32(2)}));
-			if (isFloat) throw Unsupported("float atomics on threadgroup memory");
 		} else if (wide(as)) {
 			curSlot = slotOf(pv);
 			Id a = checked(arg(0), w / 8, aop != "load");
 			curSlot = -1;
-			ptr = b.op(spv::OpConvertUToPtr, b.tPtr(spv::StorageClassPhysicalStorageBuffer, st), {a});
+			ptr = b.op(spv::OpConvertUToPtr, b.tPtr(spv::StorageClassPhysicalStorageBuffer, isFloat ? tU32 : st), {a});
 		} else
 			throw Unsupported("atomic on thread memory");
 		Id scope = b.cU32(local ? spv::ScopeWorkgroup : spv::ScopeQueueFamily);
 		info.usesAtomics = true;
 		auto order = [&](unsigned i) { return b.cU32(semantics(constArg(ci, i), local)); };
 		Id res = 0;
-		auto rmw = [&](spv::Op o) { res = b.op(o, st, {ptr, scope, order(2), arg(1)}); };
+		// float atomics work on the bits: a compare-and-swap loop for the arithmetic ones, since float atomics are an
+		// extension many devices lack (Intel before Xe) and memory is declared as words anyway
+		auto bits = [&](unsigned i) { return isFloat ? b.op(spv::OpBitcast, tU32, {arg(i)}) : arg(i); };
+		auto floatRmw = [&](auto next) {
+			Id pre = curLabel, head = b.newId(), loop = b.newId(), cont = b.newId(), done = b.newId(), seen = b.newId();
+			Id first = b.op(spv::OpAtomicLoad, tU32, {ptr, scope, b.cU32(0)});
+			b.opNoResult(spv::OpBranch, {head});
+			b.label(head);
+			Id old = b.op(spv::OpPhi, tU32, {first, pre, seen, cont});
+			b.opNoResult(spv::OpLoopMerge, {done, cont, spv::LoopControlMaskNone});
+			b.opNoResult(spv::OpBranch, {loop});
+			b.label(loop);
+			Id want = b.op(spv::OpBitcast, tU32, {next(b.op(spv::OpBitcast, mapType(vt), {old}))});
+			b.opWithId(spv::OpAtomicCompareExchange, tU32, seen, {ptr, scope, order(2), b.cU32(0), want, old});
+			b.opNoResult(spv::OpBranchConditional, {b.op(spv::OpIEqual, tBool, {seen, old}), done, cont});
+			b.label(cont);
+			b.opNoResult(spv::OpBranch, {head});
+			b.label(done);
+			curLabel = done;
+			res = seen;
+		};
+		if (isFloat) st = tU32;
+		auto rmw = [&](spv::Op o) { res = b.op(o, st, {ptr, scope, order(2), bits(1)}); };
 		auto body = [&] {
 			if (aop == "load") res = b.op(spv::OpAtomicLoad, st, {ptr, scope, order(1)});
-			else if (aop == "store") b.opNoResult(spv::OpAtomicStore, {ptr, scope, order(2), arg(1)});
+			else if (aop == "store") b.opNoResult(spv::OpAtomicStore, {ptr, scope, order(2), bits(1)});
 			else if (aop == "xchg") rmw(spv::OpAtomicExchange);
-			else if (aop == "add" && isFloat) {
-				b.extension("SPV_EXT_shader_atomic_float_add");
-				b.capability(spv::CapabilityAtomicFloat32AddEXT);
-				rmw(spv::OpAtomicFAddEXT);
+			else if (isFloat && (aop == "add" || aop == "sub" || aop == "min" || aop == "max")) {
+				Id v = arg(1);
+				floatRmw([&](Id old) {
+					if (aop == "min" || aop == "max") return b.op(spv::OpExtInst, mapType(vt), {b.glsl450(), aop == "min" ? NMin : NMax, old, v});
+					return b.op(aop == "add" ? spv::OpFAdd : spv::OpFSub, mapType(vt), {old, v});
+				});
 			} else if (aop == "add") rmw(spv::OpAtomicIAdd);
 			else if (aop == "sub") rmw(spv::OpAtomicISub);
 			else if (aop == "and") rmw(spv::OpAtomicAnd);
@@ -346,21 +370,50 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 	if (op == "min") return glsl(sgn ? SMin : UMin, {arg(0), arg(1)});
 	if (op == "max") return glsl(sgn ? SMax : UMax, {arg(0), arg(1)});
 	if (op == "clamp" && (sgn || uns)) return glsl(sgn ? SClamp : UClamp, {arg(0), arg(1), arg(2)});
-	if (op == "clz") {
-		// 31 - FindUMsb for 32-bit; clz(0) = width
+	if (op == "clz" || op == "ctz" || op == "popcount" || op == "reverse_bits" || op == "extract_bits" || op == "insert_bits") {
+		// Vulkan has these for 32-bit integers only: narrower ones run in 32 bits, 64-bit ones on their two halves
 		unsigned w = t->getScalarSizeInBits();
-		if (w != 32) throw Unsupported(full);
-		Id msb = glsl(FindUMsb, {arg(0)}); // -1 for 0
-		return b.op(spv::OpISub, ty(), {iconst(*this, t, 31), msb});
+		Type *i32 = Type::getInt32Ty(t->getContext());
+		if (auto *vt = dyn_cast<FixedVectorType>(t)) i32 = FixedVectorType::get(i32, vt->getNumElements());
+		Id I = mapType(i32), B = mapType(boolsLike(t));
+		auto k32 = [&](uint64_t v) { return iconst(*this, i32, v); };
+		auto isZero = [&](Id v) { return b.op(spv::OpIEqual, B, {v, k32(0)}); };
+		auto one = [&](Id v) { // of a 32-bit value; 32 for clz(0) and ctz(0)
+			if (op == "clz") return b.op(spv::OpISub, I, {k32(31), b.op(spv::OpExtInst, I, {b.glsl450(), FindUMsb, v})});
+			if (op == "ctz") return b.op(spv::OpSelect, I, {isZero(v), k32(32), b.op(spv::OpExtInst, I, {b.glsl450(), FindILsb, v})});
+			return b.op(op == "popcount" ? spv::OpBitCount : spv::OpBitReverse, I, {v});
+		};
+		bool field = op == "extract_bits" || op == "insert_bits";
+		if (w == 64) {
+			if (field) throw Unsupported(full + " on 64-bit integers");
+			Id lo = b.op(spv::OpUConvert, I, {arg(0)});
+			Id hi = b.op(spv::OpUConvert, I, {b.op(spv::OpShiftRightLogical, ty(), {arg(0), iconst(*this, t, 32)})});
+			auto wide64 = [&](Id v) { return b.op(spv::OpUConvert, ty(), {v}); };
+			if (op == "popcount") return wide64(b.op(spv::OpIAdd, I, {one(lo), one(hi)}));
+			if (op == "clz") return wide64(b.op(spv::OpSelect, I, {isZero(hi), b.op(spv::OpIAdd, I, {one(lo), k32(32)}), one(hi)}));
+			if (op == "ctz") return wide64(b.op(spv::OpSelect, I, {isZero(lo), b.op(spv::OpIAdd, I, {one(hi), k32(32)}), one(lo)}));
+			return b.op(spv::OpBitwiseOr, ty(), {b.op(spv::OpShiftLeftLogical, ty(), {wide64(one(lo)), iconst(*this, t, 32)}), wide64(one(hi))});
+		}
+		auto up = [&](Id v, bool sx) { return w == 32 ? v : b.op(sx ? spv::OpSConvert : spv::OpUConvert, I, {v}); };
+		auto down = [&](Id v) { return w == 32 ? v : b.op(spv::OpUConvert, ty(), {v}); };
+		if (field) {
+			unsigned at = op == "extract_bits" ? 1 : 2; // offset and count are scalars of any width
+			auto count = [&](unsigned i) { return ci->getArgOperand(i)->getType()->getScalarSizeInBits() == 32 ? arg(i) : b.op(spv::OpUConvert, tU32, {arg(i)}); };
+			Id off = count(at), cnt = count(at + 1);
+			if (at == 1) return down(b.op(sgn ? spv::OpBitFieldSExtract : spv::OpBitFieldUExtract, I, {up(arg(0), sgn), off, cnt}));
+			return down(b.op(spv::OpBitFieldInsert, I, {up(arg(0), false), up(arg(1), false), off, cnt}));
+		}
+		Id r = one(up(arg(0), false));
+		if (w < 32 && op == "clz") r = b.op(spv::OpISub, I, {r, k32(32 - w)});
+		if (w < 32 && op == "ctz") r = b.op(spv::OpExtInst, I, {b.glsl450(), UMin, r, k32(w)});
+		if (w < 32 && op == "reverse_bits") r = b.op(spv::OpShiftRightLogical, I, {r, k32(32 - w)});
+		return down(r);
 	}
-	if (op == "ctz") {
-		unsigned w = t->getScalarSizeInBits();
-		if (w != 32) throw Unsupported(full);
-		Id lsb = glsl(FindILsb, {arg(0)});
-		return sel(b.op(spv::OpIEqual, bt(), {arg(0), iconst(*this, t, 0)}), iconst(*this, t, 32), lsb);
+	if (op == "min3" || op == "max3" || op == "median3") {
+		uint32_t mn = sgn ? SMin : UMin, mx = sgn ? SMax : UMax;
+		if (op != "median3") return glsl(op == "min3" ? mn : mx, {glsl(op == "min3" ? mn : mx, {arg(0), arg(1)}), arg(2)});
+		return glsl(mx, {glsl(mn, {arg(0), arg(1)}), glsl(mn, {glsl(mx, {arg(0), arg(1)}), arg(2)})});
 	}
-	if (op == "popcount") return b.op(spv::OpBitCount, ty(), {arg(0)});
-	if (op == "reverse_bits") return b.op(spv::OpBitReverse, ty(), {arg(0)});
 	if (op == "rotate") {
 		unsigned w = t->getScalarSizeInBits();
 		Id k = b.op(spv::OpBitwiseAnd, ty(), {arg(1), iconst(*this, t, w - 1)});
@@ -369,16 +422,40 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 		// a shift by the full width is undefined in SPIR-V: k == 0 keeps x
 		return sel(b.op(spv::OpIEqual, bt(), {k, iconst(*this, t, 0)}), arg(0), b.op(spv::OpBitwiseOr, ty(), {l, r}));
 	}
-	if (op == "extract_bits") {
-		Id off = arg(1), cnt = arg(2);
-		if (ci->getArgOperand(1)->getType()->getScalarSizeInBits() != 32) {
-			off = b.op(spv::OpUConvert, tU32, {off});
-			cnt = b.op(spv::OpUConvert, tU32, {cnt});
+	if (t->isIntOrIntVectorTy(64) && (op == "mul_hi" || op == "add_sat" || op == "sub_sat" || op == "hadd" || op == "rhadd" || op == "abs_diff" || op == "mad_hi" || op == "mad_sat")) {
+		// no wider type: from the overflow rules
+		Id x = arg(0), y = arg(1), T = ty(), B = bt(), zero = iconst(*this, t, 0);
+		auto o2 = [&](spv::Op o, Id p, Id q) { return b.op(o, T, {p, q}); };
+		auto neg = [&](Id v) { return b.op(spv::OpSLessThan, B, {v, zero}); };
+		Id top = iconst(*this, t, sgn ? (uint64_t)INT64_MAX : UINT64_MAX), low = iconst(*this, t, sgn ? (uint64_t)INT64_MIN : 0);
+		auto addSat = [&](Id p, Id q) {
+			Id r = o2(spv::OpIAdd, p, q);
+			if (!sgn) return sel(b.op(spv::OpULessThan, B, {r, p}), top, r);
+			return sel(neg(o2(spv::OpBitwiseAnd, o2(spv::OpBitwiseXor, p, r), o2(spv::OpBitwiseXor, q, r))), sel(neg(p), low, top), r);
+		};
+		if (op == "add_sat") return addSat(x, y);
+		if (op == "sub_sat") {
+			Id r = o2(spv::OpISub, x, y);
+			if (!sgn) return sel(b.op(spv::OpULessThan, B, {x, y}), zero, r);
+			return sel(neg(o2(spv::OpBitwiseAnd, o2(spv::OpBitwiseXor, x, y), o2(spv::OpBitwiseXor, x, r))), sel(neg(x), low, top), r);
 		}
-		return b.op(sgn ? spv::OpBitFieldSExtract : spv::OpBitFieldUExtract, ty(), {arg(0), off, cnt});
+		if (op == "abs_diff") return sel(b.op(sgn ? spv::OpSGreaterThan : spv::OpUGreaterThan, B, {x, y}), o2(spv::OpISub, x, y), o2(spv::OpISub, y, x));
+		if (op == "hadd" || op == "rhadd") {
+			Id half = o2(sgn ? spv::OpShiftRightArithmetic : spv::OpShiftRightLogical, o2(spv::OpBitwiseXor, x, y), iconst(*this, t, 1));
+			return op == "hadd" ? o2(spv::OpIAdd, o2(spv::OpBitwiseAnd, x, y), half) : o2(spv::OpISub, o2(spv::OpBitwiseOr, x, y), half);
+		}
+		Id pair = b.op(sgn ? spv::OpSMulExtended : spv::OpUMulExtended, b.tStruct({T, T}, "mulext"), {x, y});
+		Id lo = b.op(spv::OpCompositeExtract, T, {pair, 0}), hi = b.op(spv::OpCompositeExtract, T, {pair, 1});
+		if (op == "mul_hi") return hi;
+		if (op == "mad_hi") return o2(spv::OpIAdd, hi, arg(2));
+		if (!sgn) return sel(b.op(spv::OpINotEqual, B, {hi, zero}), top, addSat(lo, arg(2)));
+		// the 128-bit sum fits in 64 bits when its high word is the sign of its low word
+		Id sum = o2(spv::OpIAdd, lo, arg(2)), sx = iconst(*this, t, 63);
+		Id carry = sel(b.op(spv::OpULessThan, B, {sum, lo}), iconst(*this, t, 1), zero);
+		Id h2 = o2(spv::OpIAdd, o2(spv::OpIAdd, hi, o2(spv::OpShiftRightArithmetic, arg(2), sx)), carry);
+		return sel(b.op(spv::OpIEqual, B, {h2, o2(spv::OpShiftRightArithmetic, sum, sx)}), sum, sel(neg(h2), low, top));
 	}
-	if (op == "insert_bits") return b.op(spv::OpBitFieldInsert, ty(), {arg(0), arg(1), arg(2), arg(3)});
-	if (op == "mul_hi" || op == "add_sat" || op == "sub_sat" || op == "hadd" || op == "rhadd" || op == "abs_diff" || op == "mad_hi") {
+	if (op == "mul_hi" || op == "add_sat" || op == "sub_sat" || op == "hadd" || op == "rhadd" || op == "abs_diff" || op == "mad_hi" || op == "mad_sat") {
 		// in twice the width (64-bit for 32-bit operands)
 		unsigned w = t->getScalarSizeInBits();
 		if (w > 32) throw Unsupported(full + " on 64-bit integers");
@@ -395,6 +472,10 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 			Id d = b.op(spv::OpISub, W, {x, y});
 			Id nd = b.op(spv::OpISub, W, {y, x});
 			r = b.op(spv::OpSelect, W, {b.op(sgn ? spv::OpSGreaterThan : spv::OpUGreaterThan, mapType(boolsLike(wt)), {x, y}), d, nd});
+		} else if (op == "mad_sat") {
+			r = b.op(spv::OpIAdd, W, {b.op(spv::OpIMul, W, {x, y}), widen(arg(2))}); // the exact sum fits in twice the width
+			std::vector<uint32_t> a{b.glsl450(), sgn ? SClamp : UClamp, r, iconst(*this, wt, sgn ? (uint64_t)-(int64_t)(1ull << (w - 1)) : 0), iconst(*this, wt, sgn ? (1ull << (w - 1)) - 1 : (1ull << w) - 1)};
+			r = b.op(spv::OpExtInst, W, a);
 		} else {
 			// saturating add/sub: clamp the wide result to the narrow range
 			r = b.op(op == "add_sat" ? spv::OpIAdd : spv::OpISub, W, {x, y});
@@ -414,6 +495,34 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 	// ---- float math (02 §9.1; precision: 03 §9) ----
 	if (!t->getScalarType()->isFloatingPointTy() && op != "frexp")
 		throw Unsupported("AIR intrinsic " + full);
+	std::vector<Id> operands;
+	for (unsigned i = 0; i < ci->arg_size(); i++) operands.push_back(arg(i));
+	return floatMath(op, t, operands, ci->arg_size() > 1 ? ci->getArgOperand(1)->getType() : nullptr, full);
+}
+
+// one float function on already translated operands; expType: the type of ldexp's exponent
+Id Translator::floatMath(const std::string &op, Type *t, const std::vector<Id> &operands, Type *expType, const std::string &full)
+{
+	auto arg = [&](unsigned i) { return operands.at(i); };
+	auto ty = [&] { return mapType(t); };
+	auto glsl = [&](uint32_t inst, std::vector<uint32_t> ops) {
+		std::vector<uint32_t> all{b.glsl450(), inst};
+		all.insert(all.end(), ops.begin(), ops.end());
+		return b.op(spv::OpExtInst, ty(), all);
+	};
+	auto sel = [&](Id c, Id x, Id y) { return b.op(spv::OpSelect, ty(), {c, x, y}); };
+	auto bt = [&] { return mapType(boolsLike(t)); };
+	auto math = [&](const char *name, std::vector<Id> a) { return floatMath(name, t, a, nullptr, full); };
+	// half functions through 32 bits: drivers' 16-bit versions are off by many ULP (and fma was rounded twice)
+	static const std::set<std::string> viaFloat = {"sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "atan2",
+		"exp", "exp2", "exp10", "log", "log2", "log10", "sinpi", "cospi", "tanpi", "pow", "powr", "fmod", "fma", "mad", "mix", "sqrt", "rsqrt"};
+	if (t->getScalarType()->isHalfTy() && viaFloat.count(op)) {
+		Type *f = Type::getFloatTy(t->getContext());
+		if (auto *vt = dyn_cast<FixedVectorType>(t)) f = FixedVectorType::get(f, vt->getNumElements());
+		std::vector<Id> wide;
+		for (Id o : operands) wide.push_back(b.op(spv::OpFConvert, mapType(f), {o}));
+		return b.op(spv::OpFConvert, ty(), {floatMath(op, f, wide, expType, full)});
+	}
 	Type *ft = t;
 	auto x = [&] { return arg(0); };
 	bool own = ft->getScalarType()->isFloatTy() && precise; // our own sequences where drivers miss MSL Table 8.1
@@ -475,7 +584,9 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 		}
 		Id xd = b.op(spv::OpFConvert, D, {x()});
 		Id r = fop(spv::OpFDiv, D, {one, b.op(spv::OpExtInst, D, {b.glsl450(), 31 /* Sqrt */, xd})});
-		return b.op(spv::OpFConvert, ty(), {r});
+		r = b.op(spv::OpFConvert, ty(), {r});
+		// zeros (+-inf) and negative numbers (NaN) said outright: Intel gave 0 for rsqrt(-1)
+		return sel(b.op(spv::OpFOrdEqual, bt(), {x(), F(0.0)}), fop(spv::OpFDiv, ty(), {F(1.0), x()}), sel(lt(x(), F(0.0)), F(NAN), r));
 	}
 	if (op == "rsqrt") return glsl(InverseSqrt, {x()});
 	if (op == "floor") return glsl(Floor, {x()});
@@ -490,7 +601,8 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 		return sel(up, b.op(spv::OpFAdd, ty(), {tr, glsl(FSign, {x()})}), tr);
 	}
 	if (op == "fract") // below 1.0 always: fract(-1e-10) is the largest float below 1 (03-T1-20)
-		return glsl(FMin, {b.op(spv::OpFSub, ty(), {x(), glsl(Floor, {x()})}), fconst(*this, ft, std::nextafter(1.0f, 0.0f))});
+		return sel(b.op(spv::OpIsNan, bt(), {x()}), x(), sel(b.op(spv::OpIsInf, bt(), {x()}), F(0.0), // (0 for an infinity, as on Apple's GPUs)
+		           glsl(FMin, {b.op(spv::OpFSub, ty(), {x(), glsl(Floor, {x()})}), F(ft->getScalarType()->isHalfTy() ? 0.99951171875 : std::nextafter(1.0f, 0.0f))})));
 	if (op == "sign") return glsl(FSign, {x()});
 	if ((op == "sin" || op == "cos" || op == "tan") && ft->getScalarType()->isFloatTy() && precise) {
 		// NVIDIA's sin/cos are off by up to thousands of ULP (MSL allows 4): octant reduction with pi/4 in three
@@ -546,6 +658,44 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 	if (op == "asin") return glsl(Asin, {x()});
 	if (op == "acos") return glsl(Acos, {x()});
 	if (op == "atan") return glsl(Atan, {x()});
+	// the hyperbolic functions and their inverses: lavapipe loses all of a small argument and overflows early
+	auto half2 = [&](Id c, Id d) { return b.op(spv::OpFDiv, ty(), {c, d}); };
+	auto atanhSeries = [&](Id v) { // |v| <= 0.3
+		Id z = mul(v, v), p = F(1.0 / 15);
+		for (double c : {1.0 / 13, 1.0 / 11, 1.0 / 9, 1.0 / 7, 1.0 / 5, 1.0 / 3}) p = fma3(p, z, F(c));
+		return fma3(mul(p, z), v, v);
+	};
+	auto log1p = [&](Id v) { return mul(F(2.0), atanhSeries(half2(v, add(F(2.0), v)))); }; // 0 <= v <= 0.85
+	if (own && (op == "sinh" || op == "cosh")) {
+		Id xv = x(), h = ownExp(mul(glsl(FAbs, {xv}), F(0.5)));     // e^(|x|/2): its square overflows only where the result does
+		Id big = mul(mul(F(0.5), h), h), rest = half2(half2(F(0.5), h), h);
+		if (op == "cosh") return add(big, rest);
+		Id z = mul(xv, xv);
+		Id small = fma3(mul(fma3(fma3(fma3(F(1.0 / 362880), z, F(1.0 / 5040)), z, F(1.0 / 120)), z, F(1.0 / 6)), z), xv, xv);
+		Id large = b.op(spv::OpFSub, ty(), {big, rest});
+		return sel(gt(glsl(FAbs, {xv}), F(1.0)), sel(lt(xv, F(0.0)), b.op(spv::OpFNegate, ty(), {large}), large), small);
+	}
+	if (own && op == "asinh") {
+		Id xv = x(), a = glsl(FAbs, {xv}), z = mul(a, a), s = glsl(Sqrt, {add(z, F(1.0))});
+		Id small = log1p(add(a, half2(z, add(F(1.0), s))));
+		Id large = sel(gt(a, F(1e4)), add(math("log", {a}), F(M_LN2)), math("log", {add(a, s)}));
+		Id r = sel(gt(a, F(0.5)), large, small);
+		r = sel(lt(xv, F(0.0)), b.op(spv::OpFNegate, ty(), {r}), r);
+		return sel(b.op(spv::OpFOrdEqual, bt(), {xv, F(0.0)}), xv, r);
+	}
+	if (own && op == "acosh") {
+		Id xv = x(), d = b.op(spv::OpFSub, ty(), {xv, F(1.0)});
+		Id small = log1p(add(d, glsl(Sqrt, {mul(d, add(d, F(2.0)))})));
+		Id mid = math("log", {add(xv, glsl(Sqrt, {mul(d, add(xv, F(1.0)))}))});
+		Id r = sel(gt(xv, F(1e4)), add(math("log", {xv}), F(M_LN2)), sel(gt(d, F(0.1)), mid, small));
+		return sel(b.op(spv::OpFOrdGreaterThanEqual, bt(), {xv, F(1.0)}), r, F(NAN));
+	}
+	if (own && op == "atanh") {
+		Id xv = x();
+		Id large = mul(F(0.5), math("log", {half2(add(F(1.0), xv), b.op(spv::OpFSub, ty(), {F(1.0), xv}))}));
+		Id a = glsl(FAbs, {xv});
+		return sel(gt(a, F(0.3)), sel(gt(a, F(1.0)), F(NAN), large), atanhSeries(xv));
+	}
 	if (op == "sinh") return glsl(Sinh, {x()});
 	if (op == "cosh") return glsl(Cosh, {x()});
 	if (own && op == "tanh") {
@@ -569,9 +719,9 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 			Id negx = lt(xx, F(0.0));
 			Id piSigned = sel(lt(y, F(0.0)), F(-M_PI), F(M_PI));
 			r = sel(negx, add(at, piSigned), at);
-			// x = 0: +-pi/2; both infinite: the driver's answer
+			// x = 0: +-pi/2; both infinite: +-pi/4 or +-3pi/4
 			r = sel(b.op(spv::OpFOrdEqual, bt(), {xx, F(0.0)}), mul(F(M_PI_2), glsl(FSign, {y})), r);
-			r = sel(b.op(spv::OpLogicalAnd, bt(), {b.op(spv::OpIsInf, bt(), {xx}), b.op(spv::OpIsInf, bt(), {y})}), glsl(Atan2, {y, xx}), r);
+			r = sel(b.op(spv::OpLogicalAnd, bt(), {b.op(spv::OpIsInf, bt(), {xx}), b.op(spv::OpIsInf, bt(), {y})}), mul(sel(negx, F(3 * M_PI_4), F(M_PI_4)), glsl(FSign, {y})), r);
 		} else
 			r = glsl(Atan2, {y, xx});
 		Type *ity = IntegerType::get(ft->getContext(), ft->getScalarSizeInBits());
@@ -584,22 +734,32 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 			Id vi = b.op(spv::OpBitcast, I, {v}), yi = b.op(spv::OpBitcast, I, {y});
 			return b.op(spv::OpBitcast, ty(), {b.op(spv::OpBitwiseOr, I, {vi, b.op(spv::OpBitwiseAnd, I, {yi, sgnBit})})});
 		};
+		Id nan = b.op(spv::OpLogicalOr, bt(), {b.op(spv::OpIsNan, bt(), {y}), b.op(spv::OpIsNan, bt(), {xx})});
 		Id special = sel(signX, withSignOfY(fconst(*this, ft, M_PI)), withSignOfY(fconst(*this, ft, 0.0)));
-		return sel(zeroY, special, r);
+		return sel(nan, F(NAN), sel(zeroY, special, r));
 	}
 	if (own && op == "exp") return ownExp(x());
-	if (own && op == "exp10") {
-		// e^(x ln10) with the product's rounding error carried: x ln10 = hi + lo, e^hi (1 + lo)
-		Id xv = x(), hi = mul(xv, F(2.302585092994046));
-		Id lo = fma3(xv, F(2.302585092994046), b.op(spv::OpFNegate, ty(), {hi}));
-		lo = fma3(xv, F(-8.7660917e-8), lo);
-		Id e = ownExp(hi);
-		return fma3(e, lo, e);
+	auto scale2 = [&](Id v, Id n) { // v * 2^n for a whole float n, in two exact factors
+		Type *ity = IntegerType::get(ft->getContext(), 32);
+		if (auto *vt = dyn_cast<FixedVectorType>(ft)) ity = FixedVectorType::get(ity, vt->getNumElements());
+		Id I = mapType(ity), ni = b.op(spv::OpConvertFToS, I, {n}), n1 = b.op(spv::OpShiftRightArithmetic, I, {ni, iconst(*this, ity, 1)});
+		auto p2 = [&](Id k) { return b.op(spv::OpBitcast, ty(), {b.op(spv::OpShiftLeftLogical, I, {b.op(spv::OpIAdd, I, {k, iconst(*this, ity, 127)}), iconst(*this, ity, 23)})}); };
+		return mul(mul(v, p2(n1)), p2(b.op(spv::OpISub, I, {ni, n1})));
+	};
+	if (own && op == "exp10") { // x = n log10(2) + r, log10(2) in two parts: 2^n 10^r (an Apple M5 is within 2 ULP)
+		Id xv = x(), c = glsl(NClamp, {xv, F(-46.0), F(39.0)}), n = glsl(RoundEven, {mul(c, F(3.321928094887362))});
+		Id r = fma3(n, F(-4.605038981195214e-6), fma3(n, F(-0.301025390625), c));
+		return sel(b.op(spv::OpIsNan, bt(), {xv}), xv, scale2(ownExp(mul(r, F(2.302585092994046))), n));
 	}
 	if (op == "exp") return glsl(Exp, {x()});
+	if (own && op == "exp2") { // x = n + r with r exact: 2^r 2^n (lavapipe's was 40 ULP off at x = -100)
+		Id xv = x(), c = glsl(NClamp, {xv, F(-151.0), F(129.0)}), n = glsl(RoundEven, {c});
+		return sel(b.op(spv::OpIsNan, bt(), {xv}), xv, scale2(ownExp(mul(b.op(spv::OpFSub, ty(), {c, n}), F(M_LN2))), n));
+	}
 	if (op == "exp2") return glsl(Exp2, {x()});
 	if (op == "exp10") return glsl(Exp2, {b.op(spv::OpFMul, ty(), {x(), fconst(*this, ft, std::log2(10.0))})});
-	if ((op == "log" || op == "log2" || op == "log10") && ft->getScalarType()->isFloatTy() && precise) {
+	bool wholePart = op == "log2.whole", fracPart = op == "log2.frac"; // for pow: log2 x = whole + frac, |frac| <= 1/2
+	if ((op == "log" || op == "log2" || op == "log10" || wholePart || fracPart) && ft->getScalarType()->isFloatTy() && precise) {
 		// drivers' log2 loses hundreds of ULP near 1 (NVIDIA 305, lavapipe 364; MSL allows 3): x = m * 2^e with m in
 		// [sqrt(1/2), sqrt(2)), log(m) = 2 atanh(s) with s = (m - 1) / (m + 1), a short odd series (|s| <= 0.1716)
 		Type *ity = IntegerType::get(ft->getContext(), 32);
@@ -626,11 +786,15 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 		Id r;
 		if (op == "log")
 			r = glsl(Fma, {ef, fconst(*this, ft, 0.693145751953125), glsl(Fma, {ef, fconst(*this, ft, 1.428606765330187e-06), lnm})});
+		else if (wholePart)
+			r = ef;
+		else if (fracPart)
+			r = fop(spv::OpFMul, ty(), {lnm, fconst(*this, ft, 1.4426950408889634)});
 		else if (op == "log2")
 			r = fop(spv::OpFAdd, ty(), {ef, fop(spv::OpFMul, ty(), {lnm, fconst(*this, ft, 1.4426950408889634)})});
 		else
 			r = glsl(Fma, {ef, fconst(*this, ft, 0.30102999566398120), fop(spv::OpFMul, ty(), {lnm, fconst(*this, ft, 0.43429448190325182)})});
-		Id driver = op == "log" ? glsl(Log, {xv}) : op == "log2" ? glsl(Log2, {xv}) : fop(spv::OpFMul, ty(), {glsl(Log2, {xv}), fconst(*this, ft, std::log10(2.0))});
+		Id driver = fracPart ? fconst(*this, ft, 0.0) : op == "log" ? glsl(Log, {xv}) : op == "log2" || wholePart ? glsl(Log2, {xv}) : fop(spv::OpFMul, ty(), {glsl(Log2, {xv}), fconst(*this, ft, std::log10(2.0))});
 		Id normal = b.op(spv::OpLogicalAnd, bt(), {b.op(spv::OpFOrdGreaterThanEqual, bt(), {xv, fconst(*this, ft, 1.17549435e-38)}),
 		                                         b.op(spv::OpFOrdLessThan, bt(), {xv, fconst(*this, ft, 3.4028234e38)})});
 		return sel(normal, r, driver);
@@ -664,13 +828,39 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 		Id m = sel(useCos, cosz, sinz);
 		return sel(b.op(spv::OpFOrdLessThan, bt(), {a, F2(0.0)}), b.op(spv::OpFNegate, ty(), {m}), m);
 	}
+	if (op == "tanpi" && own) return b.op(spv::OpFDiv, ty(), {math("sinpi", {x()}), math("cospi", {x()})}); // exact at whole numbers
 	if (op == "tanpi") return glsl(Tan, {b.op(spv::OpFMul, ty(), {x(), fconst(*this, ft, M_PI)})});
 	if (op == "pow" || op == "powr") {
-		// C99 Annex F pinned cases (03-T1-20): pow(1, y) = 1 and pow(x, 0) = 1 even for NaN; negative x: NaN
-		Id p = glsl(Exp2, {b.op(spv::OpFMul, ty(), {arg(1), glsl(Log2, {arg(0)})})});
-		Id one = fconst(*this, ft, 1.0);
-		Id c = b.op(spv::OpLogicalOr, bt(), {b.op(spv::OpFOrdEqual, bt(), {arg(0), one}), b.op(spv::OpFOrdEqual, bt(), {arg(1), fconst(*this, ft, 0.0)})});
-		return sel(c, one, p);
+		Id xv = arg(0), y = arg(1), ax = op == "pow" ? glsl(FAbs, {xv}) : xv, one = F(1.0), zero = F(0.0);
+		auto both = [&](Id p, Id q) { return b.op(spv::OpLogicalAnd, bt(), {p, q}); };
+		auto either = [&](Id p, Id q) { return b.op(spv::OpLogicalOr, bt(), {p, q}); };
+		auto eq = [&](Id p, Id q) { return b.op(spv::OpFOrdEqual, bt(), {p, q}); };
+		Id p;
+		if (own) { // y log2 x in two parts: a large y would blow up the logarithm's rounding error
+			Id w = math("log2.whole", {ax}), f = mul(y, math("log2.frac", {ax})), s = mul(y, w), sum = add(s, f);
+			Id lo = add(fma3(y, w, b.op(spv::OpFNegate, ty(), {s})), add(b.op(spv::OpFSub, ty(), {s, sum}), f));
+			lo = sel(lt(glsl(FAbs, {lo}), F(1.0)), lo, F(0.0)); // (infinities and NaN)
+			Id e = math("exp2", {sum}), more = mul(lo, F(M_LN2));
+			p = sel(b.op(spv::OpFOrdLessThan, bt(), {e, F(INFINITY)}), fma3(e, more, e), e);
+			// an infinite exponent: 0 or infinity by the size of the base (0 * inf above is NaN)
+			Id grows = b.op(spv::OpLogicalEqual, bt(), {gt(ax, one), gt(y, zero)});
+			p = sel(b.op(spv::OpIsInf, bt(), {y}), sel(b.op(spv::OpIsNan, bt(), {ax}), ax, sel(grows, F(INFINITY), zero)), p);
+		} else
+			p = glsl(Exp2, {mul(y, glsl(Log2, {ax}))});
+		if (op == "pow") {
+			// a negative base: x^y for a whole y (negative for an odd one, -0 included), NaN for the others
+			Id h = mul(y, F(0.5)), whole = eq(glsl(Trunc, {y}), y);
+			Id odd = both(whole, both(lt(glsl(FAbs, {y}), F(16777216.0)), b.op(spv::OpFOrdNotEqual, bt(), {glsl(Trunc, {h}), h})));
+			Type *ity = IntegerType::get(ft->getContext(), ft->getScalarSizeInBits());
+			if (auto *vt = dyn_cast<FixedVectorType>(ft)) ity = FixedVectorType::get(ity, vt->getNumElements());
+			Id minus = b.op(spv::OpSLessThan, bt(), {b.op(spv::OpBitcast, mapType(ity), {xv}), iconst(*this, ity, 0)});
+			p = sel(both(minus, odd), b.op(spv::OpFNegate, ty(), {p}), p);
+			Id bad = both(both(lt(xv, zero), gt(xv, F(-INFINITY))), b.op(spv::OpLogicalNot, bt(), {whole}));
+			p = sel(bad, F(NAN), p);
+			p = sel(both(eq(ax, one), b.op(spv::OpIsInf, bt(), {y})), one, p); // (-1)^inf
+		}
+		// C99 Annex F pinned cases (03-T1-20): pow(1, y) = 1 and pow(x, 0) = 1 even for NaN
+		return sel(either(eq(xv, one), eq(y, zero)), one, p);
 	}
 	if (op == "fmin") return glsl(NMin, {arg(0), arg(1)});
 	if (op == "fmax") return glsl(NMax, {arg(0), arg(1)});
@@ -685,7 +875,7 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 	if (op == "ldexp" && ft->getScalarType()->isFloatTy()) {
 		// x * 2^e as two exact power-of-two factors: GLSL's Ldexp is undefined past the range (lavapipe gave 0
 		// for ldexp(1, 128) instead of +inf, 03-T1-20)
-		Type *it = ci->getArgOperand(1)->getType();
+		Type *it = expType;
 		Id I = mapType(it);
 		auto sclamp = [&](Id v, int64_t lo, int64_t hi) {
 			return b.op(spv::OpExtInst, I, {b.glsl450(), SClamp, v, iconst(*this, it, (uint64_t)lo), iconst(*this, it, (uint64_t)hi)});
@@ -701,7 +891,15 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 		return fop(spv::OpFMul, ty(), {fop(spv::OpFMul, ty(), {x(), pow2(e1)}), pow2(e2)});
 	}
 	if (op == "ldexp") return glsl(Ldexp, {x(), arg(1)});
-	if (op == "fmod") return b.op(spv::OpFRem, ty(), {arg(0), arg(1)});
+	if (op == "fmod") {
+		// x - y trunc(x / y) in one rounding, then the quotient's own rounding put right; OpFRem lost the low bits
+		Id xv = arg(0), a = glsl(FAbs, {xv}), y = glsl(FAbs, {arg(1)});
+		Id r = fma3(b.op(spv::OpFNegate, ty(), {glsl(Trunc, {fop(spv::OpFDiv, ty(), {a, y})})}), y, a);
+		r = sel(lt(r, F(0.0)), add(r, y), r);
+		r = sel(b.op(spv::OpFOrdGreaterThanEqual, bt(), {r, y}), b.op(spv::OpFSub, ty(), {r, y}), r);
+		r = sel(b.op(spv::OpLogicalAnd, bt(), {b.op(spv::OpIsInf, bt(), {y}), lt(a, F(INFINITY))}), a, r);
+		return sel(lt(xv, F(0.0)), b.op(spv::OpFNegate, ty(), {r}), r);
+	}
 	if (op == "copysign") {
 		unsigned w = ft->getScalarSizeInBits();
 		Type *it = IntegerType::get(ft->getContext(), w);
@@ -711,7 +909,7 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 		Id r = b.op(spv::OpBitwiseOr, I, {b.op(spv::OpBitwiseAnd, I, {a, b.op(spv::OpNot, I, {sign})}), b.op(spv::OpBitwiseAnd, I, {c, sign})});
 		return b.op(spv::OpBitcast, ty(), {r});
 	}
-	if (op == "step") return glsl(Step, {arg(0), arg(1)});
+	if (op == "step") return sel(b.op(spv::OpFOrdGreaterThanEqual, bt(), {arg(1), arg(0)}), F(1.0), F(0.0)); // 0 with a NaN
 	if (op == "smoothstep") return glsl(SmoothStep, {arg(0), arg(1), arg(2)});
 	if (op == "dot") return b.op(spv::OpDot, ty(), {arg(0), arg(1)});
 	if (op == "length") return glsl(Length, {x()});
