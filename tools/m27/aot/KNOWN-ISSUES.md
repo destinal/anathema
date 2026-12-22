@@ -114,6 +114,7 @@ more than another entry.
 | crash reports could crash themselves | #82, #119 | |
 | a signal handler of translated code overwrote x0-x18, the flags and v0-v31 of the code it interrupted (sshd-session: 25 of 400 logins failed) | `main` | `signal_regs_test.c` |
 | simd matrices: `simd_inverse` (`__invert_f3` ...) crashed, methods like `-[SCNNode simdTransform]` have a blank @encode and lost their arguments | branch `agent/aot-difftest-2` | `difftest/cases/`: simd_msg.m, accel.m |
+| messages forwarded by a proxy (no method in its class) with struct arguments or results: typed by the receiver's methodSignatureForSelector: | branch `agent/aot-difftest-2` | `difftest/cases/`: objc_misc.m |
 | `float _Complex` libm functions (`cpowf`, `cabsf`): two registers on arm64, one on x86_64 | branch `agent/aot-difftest-2` | `difftest/cases/`: libc_cb.c |
 | CLS was wrong in the C backend | branch `agent/aot-difftest-2` | `difftest/cases/`: intops.c |
 | FJCVTZS (every JavaScript engine) was a trap | branch `agent/aot-difftest-2` | `difftest/cases/`: intops.c |
