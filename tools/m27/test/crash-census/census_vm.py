@@ -251,6 +251,9 @@ try:
         seen = seen + 1 if changed(finder, frame, (0.042, 0.0, 0.074, 0.034)) > 0.05 else 0
         if seen == 2:
             break
+    else:
+        # typing now would go to whatever is in front, and the report would still look valid
+        shot("no-terminal"); raise SystemExit("Terminal never came to the front: no census")
     note(f"Terminal in front after {time.monotonic() - t_open:.0f} s")
     finder.unlink()
     time.sleep(15)
