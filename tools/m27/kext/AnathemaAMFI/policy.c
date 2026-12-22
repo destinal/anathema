@@ -165,12 +165,13 @@ static int anx_policy_syscall(struct proc *p, int call, user_addr_t arg) {
  * of the blob being attached and take back what the policy leaves there; CS_PLATFORM_BINARY in it makes the blob, and
  * so the process that execs it, a platform binary, and CS_SIGNED (which exec copies to the process) is what lets the
  * kernel's csproc_get_blob / cs_identity_get see that blob at all (xnu-12377 bsd/kern/ubc_subr.c, kern_cs.c,
- * security/mac_vfs.c). The hook writes a fatal description only with an error (0 would panic), for the platform-only
- * refusal below, and only adds those bits and CS_HARD | CS_KILL, so a changed copy that keeps the signature dies on its
- * first changed page (anx_devid_attach above adds Developer ID / App Store bits and the category for code it verifies).
- * It refuses
+ * security/mac_vfs.c). The hook writes a fatal description only with an error (0 would panic), for a refusal (this
+ * one and the platform-only refusal below), and only adds those bits and CS_HARD | CS_KILL, so a changed copy that keeps
+ * the signature dies on its first changed page (anx_devid_attach above adds Developer ID / App Store bits and the
+ * category for code it verifies). It refuses
  * one kind of signature only, as a Mac does: Developer ID code holding restricted entitlements that no provisioning
- * profile allows (EPERM: ubc_cs_blob_add fails, so the exec does; anx_devid_refuse=0 lets it run unverified instead).
+ * profile allows (EPERM and a fatal description, so the exec fails: with the error alone xnu ran it on as unsigned
+ * code; anx_devid_refuse=0 lets it run unverified instead).
  * Slot: 304 (0x980) in xnu-12377's struct mac_policy_ops. 27.3 keeps that layout here: AnathemaSandbox's hooks at
  * the neighbouring slots 303 (vnode_notify_create), 305 (vnode_check_uipc_bind) and 306 (vnode_check_uipc_connect)
  * are called for exactly those operations on 27.3, and this hook sees real blobs (kern.anx_tc_sig_* below). */
@@ -299,24 +300,45 @@ static void anx_devid_profile(struct vnode *vp, struct cs_blob *blob, void *w, s
     if (path) IOFreeData(path, ANX_PATH_MAX);
 }
 
-/* 0, or EPERM when a Mac would refuse the exec (Developer ID code whose restricted entitlements no profile allows) */
-static int anx_devid_attach(struct vnode *vp, struct cs_blob *blob, unsigned int *cs_flags, unsigned int *signer_type) {
+/* A refusal has to stop the exec, not only the signature: the hook's fatal description (devid.h, anx_devid_exec_verdict
+ * says why). The kernel frees it with kfree_data(desc, len) (security/mac_vfs.c), so it is allocated with kalloc_data,
+ * as AMFI's is, and it must come with an error (with 0 the kernel panics). Without memory for it only the signature is
+ * refused and the program runs on as unsigned code (no CS_SIGNED, no entitlements). */
+extern void *kalloc_data_external(unsigned long size, int flags);
+#define ANX_Z_WAITOK_ZERO 0x4
+
+static void anx_fatal(char **desc, size_t *desc_len, const char *text) {
+    size_t n = 0;
+    char *d;
+    if (!desc || !desc_len || *desc_len || !text[0]) return;
+    while (text[n]) n++;
+    if (!(d = kalloc_data_external(n + 1, ANX_Z_WAITOK_ZERO))) return;
+    for (size_t i = 0; i <= n; i++) d[i] = text[i];
+    *desc = d, *desc_len = n + 1;
+}
+
+/* 0, or EPERM (with a fatal description) when a Mac would refuse the exec (Developer ID code whose restricted
+ * entitlements no profile allows); ENOMEM (also fatal) when there is no memory to check what could be Developer ID */
+static int anx_devid_attach(struct vnode *vp, struct cs_blob *blob, unsigned int *cs_flags, unsigned int *signer_type,
+                            char **fatal_desc, size_t *fatal_desc_len) {
     static int said;
     const uint8_t *sb = csblob_get_addr(blob);
     unsigned long n = csblob_get_size(blob), wn = anx_devid_work_size();
     struct anx_devid_result r;
+    char why[ANX_REFUSAL_MAX];
     const char *id;
     void *w;
+    int e;
     if (!anx_devid || !anx_roots.count || !anx_devid_has_cms(sb, n)) return 0;
-    /* no memory for the check: a signature whose certificates carry Apple's extensions (what could be Developer ID or
-     * App Store code, which the check can refuse) is refused, so it never runs with entitlements nobody judged; any
-     * other CMS signature (self-signed) runs unverified, as it would after the check. anx_devid_refuse=0 runs both */
+    /* no memory for the check: anx_devid_oom_verdict (refuses Apple-chained CMS only); anx_devid_refuse=0 runs both */
     if (!(w = IOMallocData(wn))) {
-        int refuse = anx_devid_refuse && anx_devid_cms_names_apple(sb, n);
-        if (refuse) __atomic_fetch_add(&anx_devid_denied, 1, __ATOMIC_RELAXED);
-        printf("AnathemaAMFI: CMS signature %s: no memory to verify it%s\n", csblob_get_identity(blob) ? csblob_get_identity(blob) :
-               "(no identifier)", refuse ? ", EXEC REFUSED" : ", runs unverified");
-        return refuse ? ENOMEM : 0;
+        id = csblob_get_identity(blob);
+        e = anx_devid_oom_verdict(sb, n, anx_devid_refuse, id, why, sizeof why);
+        if (e) __atomic_fetch_add(&anx_devid_denied, 1, __ATOMIC_RELAXED);
+        printf("AnathemaAMFI: CMS signature %s: no memory to verify it%s\n", id ? id : "(no identifier)",
+               e ? ", EXEC REFUSED" : ", runs unverified");
+        if (e) anx_fatal(fatal_desc, fatal_desc_len, why);
+        return e ? ENOMEM : 0;
     }
     anx_devid_check(sb, n, csblob_get_code_directory(blob), &anx_roots, w, &r);
     if (r.want_profile) anx_devid_profile(vp, blob, w, &r);
@@ -338,11 +360,10 @@ static int anx_devid_attach(struct vnode *vp, struct cs_blob *blob, unsigned int
                r.want_profile ? ", provisioning profile: " : "", r.want_profile ? anx_pf_reason(r.profile) : "",
                r.refuse ? (anx_devid_refuse ? ", EXEC REFUSED" : ", would be refused (anx_devid_refuse=0)") : "");
     }
-    if (r.refuse && anx_devid_refuse) {
-        __atomic_fetch_add(&anx_devid_denied, 1, __ATOMIC_RELAXED);
-        return EPERM;
-    }
-    return 0;
+    if (!(e = anx_devid_exec_verdict(&r, anx_devid_refuse, id, why, sizeof why))) return 0;
+    __atomic_fetch_add(&anx_devid_denied, 1, __ATOMIC_RELAXED);
+    anx_fatal(fatal_desc, fatal_desc_len, why);
+    return EPERM;
 }
 
 /* Platform-only entitlements on code that is not platform code (devid.c, anx_ents_platform_check): the exec is refused, as
@@ -359,29 +380,8 @@ static uint64_t anx_ent_refused;
 SYSCTL_INT(_kern, OID_AUTO, anx_ent_refuse, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_ent_refuse, 0, "refuse non-platform code claiming platform-only entitlements, boot argument anx_ent_refuse");
 SYSCTL_QUAD(_kern, OID_AUTO, anx_ent_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_ent_refused, "execs refused for platform-only entitlements");
 
-/* The refusal has to stop the exec, not only the signature. xnu ignores a failed load_code_signature unless code
- * signing is enforced globally (bsd/kern/mach_loader.c, parse_machfile), which it is not on x86_64 macOS, so the program
- * would run on as unsigned code: on a Mac AMFI's execve hook then kills it, we have no such hook. A fatal description is
- * what AMFI gives: mac_vnode_check_signature (security/mac_vfs.c) turns it into imgp->ip_cs_error and process_signature
- * (bsd/kern/kern_exec.c) fails the exec with a code signing exit reason. It must come with an error (with 0 the kernel
- * panics) and is freed there with kfree_data(desc, len), so it is allocated with kalloc_data, as AMFI's is. */
-extern void *kalloc_data_external(unsigned long size, int flags);
-#define ANX_Z_WAITOK_ZERO 0x4
-
-static void anx_fatal(char **desc, size_t *desc_len, const char *id, const char *what, const char *key) {
-    const char *parts[] = {"AnathemaAMFI: ", id, ": ", what, key};
-    size_t n = 1, i, k;
-    char *d;
-    if (!desc || !desc_len || *desc_len) return;
-    for (i = 0; i < 5; i++)
-        for (k = 0; parts[i][k]; k++) n++;
-    if (!(d = kalloc_data_external(n, ANX_Z_WAITOK_ZERO))) return; /* then only the signature is refused */
-    for (i = 0, n = 0; i < 5; i++)
-        for (k = 0; parts[i][k]; k++) d[n++] = parts[i][k];
-    d[n] = 0;
-    *desc = d, *desc_len = n + 1;
-}
-
+/* The refusal stops the exec with a fatal description, as #269's Developer ID refusal does (anx_fatal above; devid.h
+ * anx_devid_exec_verdict says why the error alone would let it run on as unsigned code). */
 static int anx_platform_keys_attach(struct vnode *vp, struct cs_blob *blob, char **fatal_desc, size_t *fatal_desc_len) {
     static int said;
     const uint8_t *sb = csblob_get_addr(blob);
@@ -408,11 +408,13 @@ static int anx_platform_keys_attach(struct vnode *vp, struct cs_blob *blob, char
         if (path) IOFreeData(path, ANX_PATH_MAX);
     }
     if (!anx_ent_refuse) return 0;
-    id = csblob_get_identity(blob);
-    anx_fatal(fatal_desc, fatal_desc_len, id ? id : "(no identifier)",
-              v < 0 ? "no memory to read its entitlements" : v == ANX_DV_ENT_PLATFORM ?
-              "not platform code, claims the platform-only entitlement " : anx_devid_reason(v),
-              v == ANX_DV_ENT_PLATFORM ? key : "");
+    {
+        char why[ANX_REFUSAL_MAX];
+        anx_refusal_text(why, sizeof why, csblob_get_identity(blob), v < 0 ? "no memory to read its entitlements" :
+                         v == ANX_DV_ENT_PLATFORM ? "not platform code, claims the platform-only entitlement " :
+                         anx_devid_reason(v), v == ANX_DV_ENT_PLATFORM ? key : "");
+        anx_fatal(fatal_desc, fatal_desc_len, why);
+    }
     return v < 0 ? ENOMEM : EPERM;
 }
 
@@ -438,7 +440,7 @@ static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct
     f = *cs_flags;
     if (!anx_tc_platform_mark(&anx_tc, cpu_type, h, &f)) {
         int e = anx_platform_keys_attach((struct vnode *)vp, blob, fatal_desc, fatal_desc_len);
-        return e ? e : anx_devid_attach((struct vnode *)vp, blob, cs_flags, signer_type);
+        return e ? e : anx_devid_attach((struct vnode *)vp, blob, cs_flags, signer_type, fatal_desc, fatal_desc_len);
     }
     *cs_flags = f;
     __atomic_fetch_add(&anx_tc_sig_marked, 1, __ATOMIC_RELAXED);

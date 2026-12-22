@@ -66,6 +66,9 @@ fn builds_runtime_stub_amfi_standin_and_fake_system_table() {
     // a collection without the takeover (main-era, or M27_AMFI_POLICY=0) is refused, with the way out named
     let why = amfi_pairing(&kc, true).unwrap_err();
     assert!(why.contains("does not take over") && why.contains("xkc.bin") && why.contains("BOOTX64.EFI"), "{why}");
+    // the way back, on a line of its own: the previous loader, or the install stick
+    let last = why.lines().last().unwrap();
+    assert!(why.lines().count() == 2 && last.contains("previous BOOTX64.EFI back") && last.contains("install stick"), "{why}");
     assert!(amfi_pairing(&kc, false).is_ok());
     kc[1000..1000 + AMFI_TAKE_OVER_TEXT.len()].copy_from_slice(AMFI_TAKE_OVER_TEXT);
     assert!(kc_takes_over_amfi(&kc));
@@ -361,4 +364,24 @@ mod amfi_trace {
         assert_eq!(adjust(0, std::ptr::null_mut()), 0);
         assert_eq!(other(), 0);
     }
+}
+
+/// The stick scripts make no stick this loader refuses: both build AnathemaAMFI into the collection (or stop), and both
+/// check the finished collection for the same takeover text the loader looks for.
+#[test]
+fn stick_scripts_check_the_amfi_takeover() {
+    let text = std::str::from_utf8(AMFI_TAKE_OVER_TEXT).unwrap();
+    let guard = format!("grep -aqF \"{text}\" \"$S/xkc.bin\" ||");
+    for (name, script) in [
+        ("70-stick.sh", include_str!("../../../tools/m27/r273/pipeline/70-stick.sh")),
+        ("70-stick-portable.sh", include_str!("../../../tools/m27/r273/pipeline/70-stick-portable.sh")),
+    ] {
+        let at = script.find(&guard).unwrap_or_else(|| panic!("{name}: no takeover check on xkc.bin"));
+        // the check comes after the collection is written and before anything is put on the stick
+        assert!(script[..at].contains("\"$S/xkc.bin\" <<'PY'") && script[at..].contains("# ---- 5. UEFI loader"), "{name}");
+        assert!(script.contains("M27_AMFI_POLICY=0: without AnathemaAMFI"), "{name}: M27_AMFI_POLICY=0 not refused");
+        assert!(script.contains("net.summyt.anathema.amfi"), "{name}: AnathemaAMFI is no root of the collection");
+    }
+    let portable = include_str!("../../../tools/m27/r273/pipeline/70-stick-portable.sh");
+    assert!(!portable.contains("no AnathemaAMFI ($KEXT_HOW)"), "70-stick-portable.sh goes on without a kext compiler");
 }

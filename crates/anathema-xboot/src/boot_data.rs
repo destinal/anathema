@@ -145,9 +145,12 @@ pub fn amfi_pairing(kc: &[u8], have_kc: bool) -> Result<&'static str, &'static s
     } else if !have_kc {
         Ok("no kext collection: every entitlement query is refused")
     } else {
+        // a loader copied by hand has no rollback: the last line says how to get back
         Err("this kext collection's AnathemaAMFI does not take over the AMFI interface (older than this loader, or \
              left out): this loader would refuse every entitlement query and macOS would not start. Install the kext \
-             collection that came with this loader (\\anathema\\xkc.bin), or put the previous BOOTX64.EFI back")
+             collection that came with this loader (\\anathema\\xkc.bin).\n\
+             To start macOS again: put the previous BOOTX64.EFI back (\\EFI\\BOOT\\BOOTX64.EFI on this disk's EFI \
+             partition), or start from the install stick.")
     }
 }
 

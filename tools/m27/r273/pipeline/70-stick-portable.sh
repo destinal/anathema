@@ -203,7 +203,7 @@ elif [ -n "$KEXT_BUILD" ]; then
   ANX_TRUST_CACHE=$TC; export ANX_TRUST_CACHE
   kext_build AnathemaAMFI; AMFI_ROOT=net.summyt.anathema.amfi
   unset ANX_TRUST_CACHE
-else log "no AnathemaAMFI ($KEXT_HOW): dyld denies @rpath loads, third-party apps do not start"; fi
+else die "no kext compiler for AnathemaAMFI ($KEXT_HOW): the loader refuses a kext collection without it, so this stick would not start macOS"; fi
 # the platform driver: 27.3 has no x86 AppleACPIPlatform/APIC/RTC, ours replaces them (kext/AnathemaACPIPlatform, with
 # Intel's ACPICA under its BSD licence, see THIRD_PARTY.md). Without it the kernel panics "Unable to find driver for
 # this platform", so it is required: ACPI_KEXT=prebuilt .kext dir, else built.
@@ -446,6 +446,10 @@ while i >= 0:
 open(sys.argv[2], 'wb').write(d); print('timing patched', n, file=sys.stderr)
 if n != 2: sys.exit('expected 2 IONDRV timing hits, got %d' % n)
 PY
+# the loader refuses a kext collection whose AnathemaAMFI does not take over the AMFI interface (anathema-xboot
+# boot_data.rs amfi_pairing, the same text): a stick with one would never start macOS, so none is made
+grep -aqF "AnathemaAMFI: takes over the AMFI interface" "$S/xkc.bin" ||
+  die "the kext collection has no AnathemaAMFI that takes over the AMFI interface: the loader would refuse this stick"
 
 # ---- 5. UEFI loader
 if [ -n "$LOADER" ]; then
