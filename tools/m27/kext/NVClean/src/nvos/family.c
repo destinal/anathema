@@ -49,8 +49,9 @@ static const nvc_regs turing = {
     .doorbell = 0xB80000 + 0x30090, .chan_class = 0xc46f, .sem64 = 1, .gp_get = 1, .snoop = 1, .ce_partner = 1,
 };
 
-/* Ampere and Ada: Turing's registers, but their own channel class (AMPERE_CHANNEL_GPFIFO_A); user channels are not
- * offered on them until someone with such a card checks them */
+/* Ampere and Ada: Turing's registers and page tables (RM picks the same functions for both: kbusBar1InstBlkBind_TU102,
+ * kbusSetBAR0WindowVidOffset_GM107), but their own channel class, AMPERE_CHANNEL_GPFIFO_A. clc56f.h publishes the same
+ * USERD (GP_GET at 0x88) and SEM_EXECUTE (64-bit payload) as Turing's clc46f.h. */
 static const nvc_regs ga10x = {
     .name = "Ampere/Ada",
     .bar1_block = 0xB80F40, .bar1_block2 = 0x1704, .bar1_high = 0,
@@ -59,7 +60,7 @@ static const nvc_regs ga10x = {
     .mode_mask = 0xb0000000u, .virt_bit = 0x80000000u, .phys_keep = 0,
     .bar0_window = 0x1700, .window_base = 0x00ffffffu, .window_clear = 0x03ffffffu,
     .mmu_ver = 2,
-    .doorbell = 0xB80000 + 0x30090, .chan_class = 0, .sem64 = 1, .gp_get = 1, .snoop = 1, .ce_partner = 1,
+    .doorbell = 0xB80000 + 0x30090, .doorbell_check = 1, .chan_class = 0xc56f, .sem64 = 1, .gp_get = 1, .snoop = 1, .ce_partner = 1,
 };
 
 static const nvc_regs gb20x = {
@@ -76,7 +77,7 @@ static const nvc_regs gb20x = {
      * 0xBB0090 (gpuGetRegBaseOffset_GB100 + NVC361_NOTIFY_CHANNEL_PENDING). At bare 0x30090 the first EXEC on a card
      * never started. BLACKWELL_CHANNEL_GPFIFO_B (clca6f.h) publishes only the 32-bit semaphore payload (completion
      * values are released as 32 bits and widened by the kernel), and only GP_PUT in USERD. */
-    .doorbell = 0xB80000 + 0x30090, .chan_class = 0xca6f, .sem64 = 0, .gp_get = 0, .snoop = 1, .ce_partner = 1,
+    .doorbell = 0xB80000 + 0x30090, .doorbell_check = 1, .chan_class = 0xca6f, .sem64 = 0, .gp_get = 0, .snoop = 1, .ce_partner = 1,
 };
 
 const nvc_regs *nvc_regs_for(int family)

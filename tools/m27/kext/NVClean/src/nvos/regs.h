@@ -24,6 +24,7 @@ typedef struct nvc_regs {
     int mmu_ver;                /* page table format: 2 (Turing) or 3 (Hopper and later) */
     /* the GPU user client's channels (accel.c) */
     NvU32 doorbell;             /* usermode NOTIFY_CHANNEL_PENDING: BAR0 offset the work-submit token is written to */
+    int doorbell_check;         /* a channel is made only when RM names the same doorbell */
     NvU32 chan_class;           /* GPFIFO channel class; 0: user channels not supported on this family yet */
     int sem64;                  /* host SEM_EXECUTE PAYLOAD_SIZE_64BIT published for that class */
     int gp_get;                 /* the GPU writes GP_GET back to USERD; 0: how far it read follows from completions */

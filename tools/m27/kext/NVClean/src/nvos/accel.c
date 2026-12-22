@@ -978,7 +978,7 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *cl
     mk_memset(&tok, 0, sizeof(tok));
     if (uControl(c, ch->hChan, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &tok, sizeof(tok))) goto fail;
     ch->token = tok.workSubmitToken;
-    if (nvc_r->mmu_ver == 3 && !doorbellCheck(ch)) goto fail;
+    if (nvc_r->doorbell_check && !doorbellCheck(ch)) goto fail;
 
     /* the prologue binds the engine objects to their subchannels (SET_OBJECT takes the class on Volta and later) */
     pro = (NvU32 *)(ch->cpu + CHAN_PROLOGUE);
