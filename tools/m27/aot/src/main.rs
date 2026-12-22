@@ -24,6 +24,7 @@ mod clif;
 mod glue;
 mod csig_db;
 mod swiftpk_db;
+mod swiftxi;
 mod cfg;
 mod codesign;
 mod decode;
