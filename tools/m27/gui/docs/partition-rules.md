@@ -42,6 +42,11 @@ the number down anywhere else: it is going down. A place is cut to whole MiB on 
 - A section of the minimum size or more, not named in 2, that is empty: no known signature, and the first MiB, the last
   MiB and sixteen places between read as zeros. A read that fails means "not empty".
 
+What may be chosen before the person has chosen anything: free space, and the whole of a drive that holds nothing at all
+(no table, no sections, zeros where it was looked at). Erasing a drive that holds anything, and replacing a section, even
+one that looks empty, start out unticked, and the installation can't go on until the person ticks something. A choice is
+dropped, not carried over, when the drive it was made for is another one or changed since.
+
 ## 5. Offered after a warning: deleting or replacing a section that isn't empty
 
 Any section not named in 2 may be marked for deletion. Free space and marked sections that touch become one place, and 3

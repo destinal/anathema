@@ -433,6 +433,11 @@ impl Disk {
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty() && self.systems.is_empty()
     }
+    /// Nothing at all: no table, no sections, and what was looked at reads as zeros. The only kind of drive that may be
+    /// chosen for erasing before the person has said so.
+    pub fn holds_nothing(&self) -> bool {
+        self.is_empty() && self.table.is_empty() && !self.unrecognised
+    }
     /// Who made it, when the model says so in a way we know ("Samsung SSD 970 EVO" does, "QEMU HARDDISK" does not).
     pub fn maker(&self) -> Option<&'static str> {
         const MAKERS: [(&str, &str); 44] = [

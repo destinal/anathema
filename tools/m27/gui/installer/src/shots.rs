@@ -295,7 +295,8 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         agree(st)?;
         st.app.go(Screen::Disk);
         st.wait("the disks", |s| s.disks_loaded)?;
-        st.app.disk_choice = Some("nvme0n1".into());
+        let d = st.app.backend.state(|s| s.disks[0].clone());
+        st.app.choose_disk(&d);
         Ok(())
     })?;
     shot("20-disk-erase-confirm", "", &|st| {
@@ -303,8 +304,9 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         agree(st)?;
         st.app.go(Screen::Disk);
         st.wait("the disks", |s| s.disks_loaded)?;
-        st.app.disk_choice = Some("nvme0n1".into());
         let d = st.app.backend.state(|s| s.disks[0].clone());
+        st.app.choose_disk(&d);
+        st.app.choose_place(&d, Some(Place::Whole));
         st.app.dialog = Dialog::Erase(Box::new(d));
         Ok(())
     })?;
@@ -313,7 +315,9 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         agree(st)?;
         st.app.go(Screen::Disk);
         st.wait("the disks", |s| s.disks_loaded)?;
-        st.app.disk_choice = Some("nvme0n1".into());
+        let d = st.app.backend.state(|s| s.disks[0].clone());
+        st.app.choose_disk(&d);
+        st.app.choose_place(&d, Some(Place::Whole));
         st.app.macos_size = Some(300_000_000_000);
         st.app.size_text = "300".into();
         st.app.dialog = Dialog::Size;

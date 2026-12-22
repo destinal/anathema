@@ -9,6 +9,8 @@ use egui::Key;
 use std::sync::atomic::Ordering;
 
 const PASSWORD: &str = "Tr0ub4dor&3-zebra";
+/// The choice that costs everything on the drive: never made beforehand on a drive that holds anything.
+const ERASE: &str = "Erase the whole drive and use all of it. Everything on it is deleted.";
 
 fn stage(scenario: &str) -> Stage {
     let mut st = Stage::new(scenario, 1280, 800).expect("scenario");
@@ -39,6 +41,7 @@ fn to_disk_screen(st: &mut Stage) {
 /// From the disk screen to the running installation.
 fn confirm_and_fill_account(st: &mut Stage) {
     assert!(st.click("500 GB Samsung drive"));
+    assert!(st.click(ERASE));
     assert!(st.click("Install…"));
     assert!(matches!(st.app.dialog, Dialog::Erase(_)));
     // the question has to be on the screen for a moment before "erase" is taken
@@ -99,6 +102,7 @@ fn nothing_starts_without_the_licence_or_the_confirmation() {
     st.app.go(Screen::Disk);
     st.wait("the disks", |s| s.disks_loaded).unwrap();
     assert!(st.click("500 GB Samsung drive"));
+    assert!(st.click(ERASE));
     // no agreement: the way on is shut
     assert!(!st.widget("Install…").unwrap().enabled);
     st.click("Install…");
@@ -125,6 +129,7 @@ fn a_swapped_disk_is_not_erased() {
     let mut st = stage("speed=900");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
+    assert!(st.click(ERASE));
     assert!(st.click("Install…"));
     // between the choice and the confirmation the disk is replaced by another with the same name
     st.sim.swap_disk();
@@ -143,6 +148,7 @@ fn failed_start(scenario: &str) -> Stage {
     let mut st = stage(scenario);
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
+    assert!(st.click(ERASE));
     assert!(st.click("Install…"));
     st.step_dt(vec![], 2.5);
     assert!(st.click("Erase and install"));
@@ -204,6 +210,7 @@ fn a_hasty_answer_does_not_erase() {
     let mut st = stage("speed=900");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
+    assert!(st.click(ERASE));
     assert!(st.click("Install…"));
     // Enter, Space and a click on the red button, all within the first second
     for _ in 0..3 {
@@ -372,6 +379,7 @@ fn a_shown_password_is_still_hidden_from_the_debug_port() {
     let mut st = stage("speed=4");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
+    assert!(st.click(ERASE));
     assert!(st.click("Install…"));
     st.step_dt(vec![], 2.5);
     assert!(st.click("Erase and install"));
@@ -642,10 +650,10 @@ fn free_space_next_to_windows_is_offered_and_installing_there_erases_nothing() {
     assert!(st.click("500 GB Samsung drive"));
     // keeping what is there is the default; erasing is a deliberate second choice
     let place = st.app.chosen_place();
-    let Place::Beside(region) = place else { panic!("expected beside, got {place:?}") };
+    let Some(Place::Beside(region)) = place else { panic!("expected beside, got {place:?}") };
     assert_eq!(region.partition, None);
     assert!(region.size >= REGION_MIN);
-    assert!(st.widget("Erase the whole drive and use all of it. Everything on it is deleted.").is_some());
+    assert!(st.widget(ERASE).is_some());
     assert!(st.click("Install…"));
     let Dialog::Beside(d, r) = st.app.dialog.clone() else { panic!("{:?}", st.app.dialog) };
     assert_eq!((d.id.as_str(), r), ("nvme0n1", region));
@@ -692,20 +700,119 @@ fn a_place_that_is_gone_after_looking_again_is_never_turned_into_erasing_the_dri
     let mut st = stage("speed=900,room");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
-    let Place::Beside(region) = st.app.chosen_place() else { panic!("expected beside") };
-    assert_eq!(st.app.beside_region.as_ref(), Some(&region));
+    let Some(Place::Beside(region)) = st.app.chosen_place() else { panic!("expected beside") };
+    assert!(region.partition.is_none(), "free space, which costs nothing");
     // the free space that was chosen is not where it was any more (somebody used it, or the drive changed)
-    st.app.beside_region = Some(moved(&region));
+    st.app.place = Some(Place::Beside(Region { start: region.start + (1 << 30), ..region }));
+    assert_eq!(st.app.chosen_place(), None);
     st.step_dt(vec![], 0.1);
-    assert!(st.app.disk_choice.is_none(), "the drive is no longer chosen");
-    assert!(st.app.beside.is_none() && st.app.beside_region.is_none());
+    assert!(st.app.disk_choice.is_none() && st.app.place.is_none(), "the drive is no longer chosen");
     // and "Install…" opens no question at all, least of all the one that erases the whole drive
     st.click("Install…");
     assert!(matches!(st.app.dialog, Dialog::None), "{:?}", st.app.dialog);
 }
 
-fn moved(r: &anathema_installer::model::Region) -> anathema_installer::model::Region {
-    anathema_installer::model::Region { start: r.start + (1 << 30), size: r.size, partition: r.partition }
+/// The list on the screen changes the way "Look again" changes it.
+fn change_disks(st: &mut Stage, f: impl Fn(&mut Vec<Disk>)) {
+    st.app.backend.sh.set(|s| f(&mut s.disks));
+    st.step_dt(vec![], 0.1);
+}
+
+#[test]
+fn a_choice_does_not_survive_a_change_of_the_drive_it_was_made_for() {
+    type Change = fn(&mut Vec<Disk>);
+    let changes: [(&str, Change); 4] = [
+        ("another drive under the same name", |d| d[0].serial = "OTHER".into()),
+        ("a section more", |d| {
+            let mut p = d[0].parts[3].clone();
+            p.number = 9;
+            d[0].parts.push(p);
+        }),
+        ("something in what looked different", |d| d[0].parts[2].fs = "BitLocker".into()),
+        ("the drive is gone", |d| {
+            d.remove(0);
+        }),
+    ];
+    for (what, change) in changes {
+        let mut st = stage("speed=900");
+        to_disk_screen(&mut st);
+        assert!(st.click("500 GB Samsung drive"));
+        assert!(st.click(ERASE));
+        assert_eq!(st.app.chosen_place(), Some(Place::Whole));
+        change_disks(&mut st, |_| {});
+        assert_eq!(st.app.chosen_place(), Some(Place::Whole), "the same list again changes nothing");
+        change_disks(&mut st, change);
+        assert_eq!((st.app.chosen_place(), st.app.disk_choice.clone()), (None, None), "{what}");
+        st.click("Install…");
+        assert!(matches!(st.app.dialog, Dialog::None), "{what}");
+    }
+    // with only one drive left the installer chooses the drive by itself, but not after a choice was dropped
+    let mut st = stage("speed=900,room");
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    to_disk_screen(&mut st);
+    assert!(st.click("500 GB Samsung drive"));
+    assert!(st.click(ERASE));
+    change_disks(&mut st, |d| {
+        d.truncate(1);
+        d[0].serial = "OTHER".into();
+    });
+    st.step_dt(vec![], 0.1);
+    assert_eq!((st.app.chosen_place(), st.app.disk_choice.clone()), (None, None), "never another place");
+}
+
+#[test]
+fn erasing_is_never_chosen_beforehand_on_a_drive_that_holds_anything() {
+    let mut seen = (0, 0, 0);
+    for scenario in ["", "room", "reasons", "unfinished", "damaged", "unrecognised", "blankusb"] {
+        let ids: Vec<String> = {
+            let mut st = tall_stage(&format!("speed=900,{scenario}"));
+            to_disk_screen(&mut st);
+            st.app.snap.disks.iter().filter(|d| d.refusal.is_none() || !d.regions().is_empty()).map(|d| d.id.clone()).collect()
+        };
+        for id in ids {
+            let mut st = tall_stage(&format!("speed=900,{scenario}"));
+            to_disk_screen(&mut st);
+            let d = st.app.snap.disks.iter().find(|d| d.id == id).cloned().unwrap();
+            assert!(st.click(&d.friendly()), "{scenario} {id}");
+            let install = st.widget("Install…").unwrap().enabled;
+            match st.app.chosen_place() {
+                Some(Place::Whole) => {
+                    assert!(d.holds_nothing() && install, "{scenario} {id}");
+                    seen.0 += 1;
+                }
+                Some(Place::Beside(r)) => {
+                    assert!(r.partition.is_none() && install, "{scenario} {id}");
+                    seen.1 += 1;
+                }
+                None => {
+                    assert!(!install && st.app.place_missing().is_some(), "{scenario} {id}: shut, with the reason beside it");
+                    st.click("Install…");
+                    st.key(Key::Enter, 0.1);
+                    assert!(matches!(st.app.dialog, Dialog::None), "{scenario} {id}");
+                    assert!(st.click(ERASE), "{scenario} {id}: and it can be chosen");
+                    assert_eq!((st.app.chosen_place(), st.app.place_missing()), (Some(Place::Whole), None));
+                    seen.2 += 1;
+                }
+            }
+        }
+    }
+    assert!(seen.0 >= 4 && seen.1 >= 1 && seen.2 >= 6, "every kind was there: {seen:?}");
+}
+
+#[test]
+fn an_empty_section_is_offered_but_not_chosen_beforehand() {
+    let mut st = stage("speed=900");
+    to_disk_screen(&mut st);
+    change_disks(&mut st, |d| {
+        let p = &mut d[0].parts[2];
+        (p.fs, p.label, p.blank) = (String::new(), String::new(), true);
+    });
+    assert!(st.click("500 GB Samsung drive"));
+    assert_eq!(st.app.chosen_place(), None);
+    let label = st.app.last_widgets.iter().find(|w| w.label.contains("in the empty section of")).map(|w| w.label.clone()).unwrap();
+    assert!(st.click(&label));
+    let Some(Place::Beside(r)) = st.app.chosen_place() else { panic!() };
+    assert_eq!(r.partition, Some(3));
 }
 
 #[test]
@@ -713,8 +820,8 @@ fn the_whole_drive_is_still_a_choice_and_asks_its_own_question() {
     let mut st = stage("speed=900,room");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click("Erase the whole drive and use all of it. Everything on it is deleted."));
-    assert_eq!(st.app.chosen_place(), Place::Whole);
+    assert!(st.click(ERASE));
+    assert_eq!(st.app.chosen_place(), Some(Place::Whole));
     assert!(st.click("Install…"));
     assert!(matches!(st.app.dialog, Dialog::Erase(_)));
 }
@@ -724,13 +831,14 @@ fn a_drive_without_enough_free_space_is_only_offered_as_a_whole_drive() {
     let mut st = stage("speed=900");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
-    assert_eq!(st.app.chosen_place(), Place::Whole);
+    assert_eq!(st.app.chosen_place(), None, "nothing is ticked");
+    assert!(!st.widget("Install…").unwrap().enabled);
     // both ways are on the screen, so that nobody has to guess that the other one exists; only one can be taken
     let grey: Vec<String> = st.app.last_widgets.iter().filter(|w| w.label.starts_with("Put macOS next to Windows and keep everything. Not possible yet") && !w.enabled).map(|w| w.label.clone()).collect();
     assert_eq!(grey.len(), 1);
     st.click(&grey[0]);
-    assert_eq!(st.app.chosen_place(), Place::Whole, "a click on the grey line changes nothing");
-    assert!(st.widget("Erase the whole drive and use all of it. Everything on it is deleted.").is_some());
+    assert_eq!(st.app.chosen_place(), None, "a click on the grey line changes nothing");
+    assert!(st.click(ERASE));
     assert!(st.click("Install…"));
     assert!(matches!(st.app.dialog, Dialog::Erase(_)));
 }
@@ -804,6 +912,8 @@ fn a_drive_with_unrecognised_data_is_not_called_empty_and_can_still_be_erased_af
     assert_eq!(contents(&d), UNRECOGNISED);
     assert!(what_is_lost(&d)[0].contains("may be encrypted"));
     assert!(st.click(&d.friendly()));
+    assert_eq!(st.app.chosen_place(), None);
+    assert!(st.click(ERASE));
     st.step_dt(vec![], 0.1);
     assert!(st.click("Install…"));
     assert!(matches!(st.app.dialog, Dialog::Erase(_)), "{:?}", st.app.dialog);
@@ -817,7 +927,7 @@ fn only_a_blank_usb_drive_is_a_target_and_the_installer_stick_never() {
     assert_eq!(by("sde").refusal, None, "an empty USB drive is allowed");
     assert_eq!(by("sdd").refusal, Some(Refusal::BootMedium), "the stick the installer started from never is");
     assert!(st.click("128 GB Kingston USB drive"));
-    assert_eq!(st.app.chosen_place(), Place::Whole);
+    assert_eq!(st.app.chosen_place(), Some(Place::Whole));
     assert!(st.click("Install…"));
     assert!(matches!(st.app.dialog, Dialog::Erase(_)));
 }

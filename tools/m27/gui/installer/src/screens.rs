@@ -60,7 +60,7 @@ impl App {
                 let ready = matches!(s.licence, Licence::Ready { .. });
                 Foot::default().back(true).button(Btn::Plain, "Disagree", ready, Act::Disagree).button(Btn::Plain, "Agree", ready, Act::Agree)
             }
-            Screen::Disk => Foot::default().link("Look again", Act::Rescan).back(true).button(Btn::Primary, "Install…", self.chosen_disk().is_some() && self.agreed_sha256.is_some(), Act::AskErase),
+            Screen::Disk => Foot::default().link("Look again", Act::Rescan).back(true).note(self.place_missing()).button(Btn::Primary, "Install…", self.chosen_place().is_some() && self.agreed_sha256.is_some(), Act::AskErase),
             Screen::Account => Foot::default().button(Btn::Primary, "Install", true, Act::SubmitAccount),
             Screen::Install => match s.install.phase {
                 Phase::Failed => {
@@ -728,8 +728,8 @@ impl App {
         }
 w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or Linux and leave everything as it is, or take a whole drive and erase it. Nothing changes until you confirm.");
         w::para(ui, Type::Small, INK2, format!("Next to another system it needs {} of free space in one piece. A whole drive needs {} or more.", human_size(offer::need_beside()), human_size(offer::need_whole())));
-        if usable == 1 && self.disk_choice.is_none() {
-            // with one candidate there is nothing to choose; installing still takes the confirmation
+        if usable == 1 && self.disk_choice.is_none() && !self.choice_dropped {
+            // with one candidate there is no drive to choose; installing still takes the confirmation
             if let Some(d) = disks.iter().find(|d| offered(d)) {
                 self.choose_disk(d);
             }
@@ -739,7 +739,7 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
         self.sync_place();
         let layout_now = self.chosen_layout();
         let place_now = self.chosen_place();
-        let mut new_beside = self.beside;
+        let mut new_place: Option<(Disk, Place)> = None;
         let mut picked: Option<Disk> = None;
         let mut start_over: Option<Disk> = None;
         let mut room: Option<Disk> = None;
@@ -771,8 +771,8 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
                         disk_map(ui, d, selected);
                         if let (true, Some(l)) = (selected, layout_now) {
                             let left = match &place_now {
-                                Place::Beside(reg) => reg.size - l.esp - l.macos,
-                                Place::Whole => d.size - l.esp - l.macos,
+                                Some(Place::Beside(reg)) => reg.size - l.esp - l.macos,
+                                _ => d.size - l.esp - l.macos,
                             };
                             w::text_nowrap(ui, Type::SysLabel, INK2, format!("After installing: macOS {}{SEP}free {}", human_size(l.macos), human_size(left)));
                         }
@@ -786,7 +786,7 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
                 }
                 // what a card cannot hold, because a card is one big button: the choices under the chosen drive
                 let no_room = say::no_room(d);
-                if selected && (!regions.is_empty() || no_room.is_some()) {
+                if selected && !d.holds_nothing() {
                     ui.horizontal(|ui| {
                         ui.add_space(S12);
                         ui.vertical(|ui| {
@@ -795,21 +795,21 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
                             if let Some(why) = &no_room {
                                 w::tick_off(ui, &format!("Put macOS next to {} and keep everything. Not possible yet: {}", say::who(d), lower_first(why)));
                             }
-                            for (i, reg) in regions.iter().enumerate() {
-                                let mut on = new_beside == Some(i);
+                            for reg in &regions {
+                                let mut on = matches!(&place_now, Some(Place::Beside(now)) if now == reg);
                                 let label = if reg.partition.is_some() {
                                     format!("Put macOS next to {}, in the empty section of {}. Everything else on the drive stays as it is.", say::who(d), human_size(reg.size))
                                 } else {
                                     format!("Put macOS next to {}, in the {} of free space. Everything on the drive stays as it is.", say::who(d), human_size(reg.size))
                                 };
                                 if w::tick(ui, &mut on, &label).clicked() {
-                                    new_beside = Some(i);
+                                    new_place = Some((d.clone(), Place::Beside(reg.clone())));
                                 }
                             }
                             if d.refusal.is_none() {
-                                let mut on = new_beside.is_none();
+                                let mut on = place_now == Some(Place::Whole);
                                 if w::tick(ui, &mut on, "Erase the whole drive and use all of it. Everything on it is deleted.").clicked() {
-                                    new_beside = None;
+                                    new_place = Some((d.clone(), Place::Whole));
                                 }
                             }
                         });
@@ -824,9 +824,8 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
                 }
             }
         });
-        if new_beside != self.beside {
-            self.beside = new_beside;
-            self.beside_region = None;
+        if let Some((d, place)) = new_place {
+            self.choose_place(&d, Some(place));
         }
         if let Some(d) = picked {
             self.choose_disk(&d);
@@ -839,7 +838,7 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
             self.dialog = Dialog::StartOver(Box::new(d));
         }
         match (self.chosen_disk(), self.chosen_layout(), self.chosen_place()) {
-            (Some(_), Some(l), place) => {
+            (Some(_), Some(l), Some(place)) => {
                 // one line and a way to change it: not a question of its own
                 let (total, room) = match &place {
                     Place::Beside(r) => (r.size, macos_room_beside(r.size)),

@@ -98,12 +98,18 @@ pub struct FootBtn {
 #[derive(Default)]
 pub struct Foot {
     pub links: Vec<(String, Act)>,
+    /// why the main button can't be pressed yet, beside the buttons
+    pub note: Option<&'static str>,
     pub buttons: Vec<FootBtn>,
 }
 
 impl Foot {
     pub fn link(mut self, label: &str, act: Act) -> Self {
         self.links.push((label.into(), act));
+        self
+    }
+    pub fn note(mut self, why: Option<&'static str>) -> Self {
+        self.note = why;
         self
     }
     pub fn back(self, enabled: bool) -> Self {
@@ -194,10 +200,12 @@ pub struct App {
     pub tried_anyway: bool,
     // drive
     pub disk_choice: Option<String>,
-    /// which stretch of free space of the chosen drive to install into; None is the whole drive
-    pub beside: Option<usize>,
-    /// the place `beside` stands for, kept as it was when chosen: a list that changed under the choice is noticed by it
-    pub beside_region: Option<Region>,
+    /// what was chosen on that drive; None: nothing yet, and then nothing can be started
+    pub place: Option<Place>,
+    /// the drive as it was when `place` was chosen: a list that changed under the choice is noticed by it
+    pub(crate) place_on: Option<Disk>,
+    /// a choice was dropped because the drive changed: the next one is made by hand, even with one drive to choose from
+    pub(crate) choice_dropped: bool,
     /// "Start over" was confirmed from this screen (so the dialog shows its progress, not the question)
     pub(crate) start_over_asked: bool,
     /// what macOS gets: None is the recommended size, Some(u64::MAX) as much as fits, otherwise bytes
@@ -255,8 +263,9 @@ impl App {
             agreed_sha256: None,
             tried_anyway: false,
             disk_choice: None,
-            beside: None,
-            beside_region: None,
+            place: None,
+            place_on: None,
+            choice_dropped: false,
             start_over_asked: false,
             macos_size: None,
             size_text: String::new(),
@@ -345,8 +354,9 @@ impl App {
                 self.sync_place();
                 if let Some(d) = self.chosen_disk() {
                     match self.chosen_place() {
-                        Place::Beside(r) => self.open(Dialog::Beside(Box::new(d), r), now),
-                        Place::Whole => self.open(Dialog::Erase(Box::new(d)), now),
+                        Some(Place::Beside(r)) => self.open(Dialog::Beside(Box::new(d), r), now),
+                        Some(Place::Whole) => self.open(Dialog::Erase(Box::new(d)), now),
+                        None => {}
                     }
                 }
             }
@@ -433,57 +443,58 @@ impl App {
         }
     }
 
-    /// Where on the chosen drive the installation goes: the whole drive, or a stretch of free space beside what is
-    /// there. A drive that cannot be erased (it has no whole-drive use) is only ever offered beside.
-    pub fn chosen_place(&self) -> Place {
-        let Some(d) = self.chosen_disk() else { return Place::Whole };
-        let regions = d.regions();
-        match self.beside {
-            Some(i) if i < regions.len() => Place::Beside(regions[i].clone()),
-            _ if d.refusal.is_some() && !regions.is_empty() => Place::Beside(regions[0].clone()),
-            _ => Place::Whole,
-        }
+    /// Where on the chosen drive the installation goes. None until the person has chosen: only what cannot cost anybody
+    /// anything is chosen beforehand (see `choose_disk`), and a choice counts only as long as the drive is the one, and
+    /// in the state, it was made for.
+    pub fn chosen_place(&self) -> Option<Place> {
+        let (d, on, place) = (self.chosen_disk()?, self.place_on.as_ref()?, self.place.as_ref()?);
+        let still = d.same_as(on)
+            && match place {
+                Place::Beside(r) => d.regions().contains(r),
+                Place::Whole => d.refusal.is_none() && d == *on,
+            };
+        still.then(|| place.clone())
     }
 
-    /// Keeps the choice of a place honest when the list of places changed under it (Look again, a drive that went):
-    /// the same place is found again wherever it moved to, and when it is gone the drive is no longer chosen. The
-    /// choice never turns into another place and never into erasing the whole drive.
+    pub(crate) fn choose_place(&mut self, d: &Disk, place: Option<Place>) {
+        self.place_on = place.is_some().then(|| d.clone());
+        self.place = place;
+    }
+
+    /// Keeps the choice of a place honest when the list of drives changed under it (Look again, a drive that went): when
+    /// the place, or the drive as it was, is gone, the drive is no longer chosen. The choice never turns into another
+    /// place and never into erasing the whole drive.
     pub(crate) fn sync_place(&mut self) {
-        let regions = self.chosen_disk().map(|d| d.regions()).unwrap_or_default();
-        let drop_choice = |s: &mut Self| {
-            s.beside = None;
-            s.beside_region = None;
-            s.disk_choice = None;
-        };
-        match (self.beside, self.beside_region.clone()) {
-            (Some(i), Some(r)) => {
-                if regions.get(i) != Some(&r) {
-                    match regions.iter().position(|x| *x == r) {
-                        Some(j) => self.beside = Some(j),
-                        None => drop_choice(self),
-                    }
-                }
-            }
-            (Some(i), None) => match regions.get(i) {
-                Some(r) => self.beside_region = Some(r.clone()),
-                None => drop_choice(self),
-            },
-            (None, _) => self.beside_region = None,
+        let gone = self.disk_choice.is_some() && self.chosen_disk().is_none();
+        if gone || (self.place.is_some() && self.chosen_place().is_none()) {
+            self.disk_choice = None;
+            self.place = None;
+            self.place_on = None;
+            self.choice_dropped = true;
         }
     }
 
-    /// The default for a drive that has just been chosen: beside what is there whenever that is possible, because
-    /// that keeps everything; erasing the whole drive is a deliberate second choice.
+    /// A drive has just been chosen. Free space is chosen with it, because using it costs nothing, and so is the whole
+    /// of an empty drive. On a drive that holds anything, erasing it or replacing a section, even one that looks empty, is
+    /// never chosen beforehand.
     pub(crate) fn choose_disk(&mut self, d: &Disk) {
         self.disk_choice = Some(d.id.clone());
-        self.beside = (!d.regions().is_empty()).then_some(0);
-        self.beside_region = d.regions().first().cloned();
+        let place = match d.regions().into_iter().find(|r| r.partition.is_none()) {
+            Some(r) => Some(Place::Beside(r)),
+            None => (d.refusal.is_none() && d.holds_nothing()).then_some(Place::Whole),
+        };
+        self.choose_place(d, place);
+    }
+
+    /// Why "Install…" can't be pressed although a drive is chosen.
+    pub fn place_missing(&self) -> Option<&'static str> {
+        (self.chosen_disk().is_some() && self.chosen_place().is_none()).then_some("First choose how to install on this drive.")
     }
 
     /// The most macOS can get in the chosen place, and what it gets when the person does not say.
     pub fn macos_limits(&self) -> Option<(u64, u64)> {
         let d = self.chosen_disk()?;
-        match self.chosen_place() {
+        match self.chosen_place()? {
             Place::Whole => Some((macos_room(d.size)?, macos_default(d.size)?)),
             Place::Beside(r) => Some((macos_room_beside(r.size)?, layout_beside(r.size, None)?.macos)),
         }
@@ -492,7 +503,7 @@ impl App {
     /// The layout the chosen drive gets with the size the user picked.
     pub fn chosen_layout(&self) -> Option<crate::model::Layout> {
         let d = self.chosen_disk()?;
-        match self.chosen_place() {
+        match self.chosen_place()? {
             Place::Whole => {
                 let want = match self.macos_size {
                     Some(u64::MAX) => macos_room(d.size),
@@ -664,6 +675,9 @@ impl App {
                 if w::button(&mut rui, b.kind, &b.label, b.enabled).clicked() {
                     clicked = Some(b.act);
                 }
+            }
+            if let Some(why) = f.note {
+                w::text_nowrap(&mut rui, Type::Small, INK2, why);
             }
             if enter_free && clicked.is_none() {
                 clicked = primary;
