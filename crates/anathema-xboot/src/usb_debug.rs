@@ -5,6 +5,7 @@ use anathema_xboot::dbc::{self, Mapped, Options, Pump};
 use anathema_xboot::xhci;
 use core::ptr::{read_volatile, write_volatile};
 use uefi::boot::{self, AllocateType, MemoryType};
+use uefi::mem::memory_map::MemoryMap;
 use uefi::println;
 
 const PORTS: usize = 4;
@@ -202,7 +203,21 @@ pub fn settle() -> bool {
         }
         None => println!("usb debug cable: nobody there, off"),
     }
-    chosen.is_some() && !s.options.loader_only
+    let Some(p) = s.ports[0].filter(|_| !s.options.loader_only) else { return false };
+    let mapped = kernel_map_end();
+    if p.bar + 0x1_0000 > mapped {
+        println!("usb debug cable: loader output only, the kernel cannot reach the controller at {:#x} (its map ends at {:#x})", p.bar, mapped);
+        return false;
+    }
+    true
+}
+
+/// Where the kernel's map of physical memory ends: as much as there is RAM, and 4 GiB for devices.
+fn kernel_map_end() -> u64 {
+    let ram = boot::memory_map(MemoryType::LOADER_DATA).map_or(0, |m| {
+        m.entries().filter(|d| (1..=7).contains(&d.ty.0) || d.ty == MemoryType::ACPI_RECLAIM).map(|d| d.page_count * 4096).sum()
+    });
+    ram + (4 << 30)
 }
 
 fn close(p: Port) {
