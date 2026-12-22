@@ -1409,6 +1409,7 @@ static inline int tlv_call(cpu_t *c, u64 target) {
  * returning a struct in memory on x86_64 (an NSRect) got self in rdi where x86 objc_msgSend_stret wants the result
  * pointer (GitLight: SIGSEGV at 0 in NSViewGetVisibleRect). aot_msgsend types it by the method as a direct call is. */
 void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);
+int aot_call_imp(cpu_t *c, u64 target); /* aot_abi.c: an ObjC method called by its IMP */
 static int msgsend_call(cpu_t *c, u64 target) {
     static struct { const char *name, *stret; int sup; u64 fn, st; } s[] = {
         { "objc_msgSend", "objc_msgSend_stret", 0, 0, 0 },
@@ -1465,6 +1466,7 @@ void aot_icall(cpu_t *c, u64 target) {
     }
     if (msgsend_call(c, target)) return;
     if (aot_regarg_call(c, target)) return;
+    if (aot_call_imp(c, target)) return;
     int sw;
     csig_cache *cc = icsig_for(target, &sw);
     if (cc) {
@@ -1494,6 +1496,7 @@ void aot_icall_sret(cpu_t *c, u64 target) {
         return;
     }
     if (aot_regarg_call(c, target)) return;
+    if (aot_call_imp(c, target)) return;
     int sw;
     csig_cache *cc = icsig_for(target, &sw);
     if (cc) {
