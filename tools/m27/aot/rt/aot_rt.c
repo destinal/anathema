@@ -1746,6 +1746,123 @@ u64 aot_tsd_base(void) {
 
 u64 aot_cntvct(void) { return mach_absolute_time(); }
 u64 aot_cntfrq(void) { return 1000000000ull; }
+
+/* The arm64 floating-point environment on the x86 one (#254 E8). Lifted FP code runs on SSE, so MXCSR holds the
+ * real rounding mode and exception flags; FPCR/FPSR reads and writes (mrs/msr, libsystem_m's fe* functions, which
+ * the arm program reaches through aot_fenv) convert to and from it. arm64 rounding modes RN/RP/RM/RZ are 0-3 in
+ * FPCR[23:22]; x86 has RN/RM/RP/RZ in MXCSR[14:13] and the x87 control word [11:10]: the middle two swap. Flags:
+ * arm IOC DZC OFC UFC IXC are FPSR bits 0-4 and IDC bit 7; x86 IE DE ZE OE UE PE are bits 0-5 of MXCSR and the
+ * x87 status word. Bits with no x86 counterpart (trap enables, DN, AHP, QC) stay in cpu_t: x86 exceptions stay
+ * masked, so asking for a trap gives none, rather than a SIGFPE inside x86 library code. */
+#define ARM_RMODE 0x00c00000u
+#define ARM_FZ 0x01000000u
+#define ARM_FLAGS 0x9fu
+#define ARM_TRAPS 0x9f00u
+#define MX_RC 0x6000u
+#define MX_FTZ_DAZ 0x8040u
+static u32 aot_mxcsr(void) {
+    u32 m;
+    __asm__ volatile("stmxcsr %0" : "=m"(m));
+    return m;
+}
+static void aot_set_mxcsr(u32 m) { __asm__ volatile("ldmxcsr %0" : : "m"(m)); }
+static u32 rc_swap(u32 r) { return ((r & 1) << 1) | ((r >> 1) & 1); }
+u64 aot_fpcr_get(cpu_t *c) {
+    u32 m = aot_mxcsr();
+    u64 v = c->fpcr & ~(u64)(ARM_RMODE | ARM_FZ);
+    v |= (u64)rc_swap((m & MX_RC) >> 13) << 22;
+    if (m & 0x8000)
+        v |= ARM_FZ;
+    return v;
+}
+void aot_fpcr_set(cpu_t *c, u64 v) {
+    c->fpcr = v;
+    u32 rc = rc_swap((u32)(v & ARM_RMODE) >> 22);
+    u32 m = aot_mxcsr() & ~(MX_RC | MX_FTZ_DAZ);
+    m |= rc << 13;
+    if (v & ARM_FZ)
+        m |= MX_FTZ_DAZ;
+    aot_set_mxcsr(m);
+    /* x86 libm's long double paths use the x87 unit: keep its rounding mode the same, as x86 fesetround does */
+    unsigned short cw;
+    __asm__ volatile("fnstcw %0" : "=m"(cw));
+    cw = (unsigned short)((cw & ~0x0c00u) | (rc << 10));
+    __asm__ volatile("fldcw %0" : : "m"(cw));
+}
+u64 aot_fpsr_get(cpu_t *c) {
+    unsigned short sw;
+    __asm__ volatile("fnstsw %0" : "=m"(sw));
+    u32 f = (aot_mxcsr() | sw) & 0x3f;
+    u64 v = c->fpsr & ~(u64)ARM_FLAGS;
+    v |= (f & 1) | ((f >> 1) & 0x1e);
+    /* x86 DE is set by any denormal operand; arm IDC only when FZ flushed one */
+    if ((f & 2) && (aot_mxcsr() & 0x8000))
+        v |= 0x80;
+    return v;
+}
+void aot_fpsr_set(cpu_t *c, u64 v) {
+    c->fpsr = v;
+    u32 f = (u32)(v & 1) | ((u32)(v & 0x1e) << 1) | ((u32)(v >> 6) & 2);
+    aot_set_mxcsr((aot_mxcsr() & ~0x3fu) | f);
+    /* the flags now live in MXCSR alone; the x87 ones would be ORed back in by aot_fpsr_get */
+    __asm__ volatile("fnclex");
+}
+/* libsystem_m's fe* functions with the arm64 constants and fenv_t ({ u64 fpsr, fpcr }), which differ from x86's
+ * (FE_INEXACT 0x10 vs 0x20, FE_UPWARD 0x400000 vs 0x800, fenv_t { x87 control, status, mxcsr }). */
+enum { AOT_FE_CLEAR, AOT_FE_GETFLAG, AOT_FE_RAISE, AOT_FE_SETFLAG, AOT_FE_TEST, AOT_FE_GETROUND, AOT_FE_SETROUND, AOT_FE_GETENV, AOT_FE_HOLD, AOT_FE_SETENV, AOT_FE_UPDATE };
+void aot_fenv(cpu_t *c, u32 which) {
+    u64 a = c->x[0], b = c->x[1], r = 0;
+    u32 e = (u32)b & ARM_FLAGS;
+    u64 *env = (u64 *)a;
+    switch (which) {
+    case AOT_FE_CLEAR:
+        aot_fpsr_set(c, aot_fpsr_get(c) & ~(u64)(a & ARM_FLAGS));
+        break;
+    case AOT_FE_GETFLAG:
+        *(unsigned short *)a = (unsigned short)(aot_fpsr_get(c) & e);
+        break;
+    case AOT_FE_RAISE:
+        aot_fpsr_set(c, aot_fpsr_get(c) | (a & ARM_FLAGS));
+        break;
+    case AOT_FE_SETFLAG:
+        aot_fpsr_set(c, (aot_fpsr_get(c) & ~(u64)e) | (*(const unsigned short *)a & e));
+        break;
+    case AOT_FE_TEST:
+        r = aot_fpsr_get(c) & a & ARM_FLAGS;
+        break;
+    case AOT_FE_GETROUND:
+        r = aot_fpcr_get(c) & ARM_RMODE;
+        break;
+    case AOT_FE_SETROUND:
+        if ((u32)a & ~ARM_RMODE) {
+            r = (u64)(u32)-1;
+            break;
+        }
+        aot_fpcr_set(c, (aot_fpcr_get(c) & ~(u64)ARM_RMODE) | (u32)a);
+        break;
+    case AOT_FE_GETENV:
+    case AOT_FE_HOLD:
+        env[0] = aot_fpsr_get(c);
+        env[1] = aot_fpcr_get(c);
+        if (which == AOT_FE_HOLD) {
+            aot_fpsr_set(c, env[0] & ~(u64)ARM_FLAGS);
+            aot_fpcr_set(c, env[1] & ~(u64)ARM_TRAPS);
+        }
+        break;
+    case AOT_FE_SETENV:
+    case AOT_FE_UPDATE: {
+        u64 raised = aot_fpsr_get(c) & ARM_FLAGS;
+        aot_fpsr_set(c, env[0] | (which == AOT_FE_UPDATE ? raised : 0));
+        aot_fpcr_set(c, env[1]);
+        break;
+    }
+    }
+    c->x[0] = r;
+}
+/* FE_DFL_ENV and FE_DFL_DISABLE_DENORMS_ENV in the arm64 layout: the linker points the arm image's binds of these
+ * names here (x86 libsystem_m has the x86 layout under the first name and lacks the second) */
+__attribute__((used, visibility("hidden"))) const u64 aot_fe_dfl_env[2] __asm__("__FE_DFL_ENV") = { 0, 0 };
+__attribute__((used, visibility("hidden"))) const u64 aot_fe_dfl_nodenorm_env[2] __asm__("__FE_DFL_DISABLE_DENORMS_ENV") = { 0, ARM_FZ };
 /* aot.h's inline FP helpers as functions, for m27aot's Cranelift backend (it cannot inline C) */
 u64 aot_x_frecpe(u64 x, u32 n) { return aot_frecpe(x, (int)n); }
 u64 aot_x_frsqrte(u64 x, u32 n) { return aot_frsqrte(x, (int)n); }

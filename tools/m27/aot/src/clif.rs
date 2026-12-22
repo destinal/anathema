@@ -33,8 +33,6 @@ use std::sync::Mutex;
 // cpu_t field offsets (rt/aot.h)
 const OFF_SP: i32 = 248;
 const OFF_V: i32 = 256;
-const OFF_FPCR: i32 = 768;
-const OFF_FPSR: i32 = 776;
 const OFF_TPIDR: i32 = 784;
 const OFF_EXCL_ADDR: i32 = 792;
 const OFF_EXCL_VAL: i32 = 800;
@@ -54,6 +52,10 @@ const RT: &[(&str, &[Type], Option<Type>)] = &[
     ("aot_tsd_base", &[], Some(I64)),
     ("aot_cntvct", &[], Some(I64)),
     ("aot_cntfrq", &[], Some(I64)),
+    ("aot_fpcr_get", &[I64], Some(I64)),
+    ("aot_fpcr_set", &[I64, I64], None),
+    ("aot_fpsr_get", &[I64], Some(I64)),
+    ("aot_fpsr_set", &[I64, I64], None),
     ("aot_dczva", &[I64], None),
     ("aot_crc32", &[I32, I64, I32, I32], Some(I32)),
     ("aot_pacga", &[I64, I64], Some(I64)),
@@ -1579,6 +1581,20 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let ge = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, d, half);
         self.b.ins().select(ge, up, tr)
     }
+    /// FRINTX / FRINTI: to an integer in the current rounding mode (fesetround, FPCR on MXCSR), which Cranelift's
+    /// `nearest` (always to even) ignores. Adding and taking away 2^52 (2^23) rounds in whatever mode MXCSR has;
+    /// values that large are integers already, and NaN goes through the add, which quiets it as FRINTX does.
+    fn rint_cur(&mut self, a: Value) -> Value {
+        let t = self.b.func.dfg.value_type(a);
+        let big = if t == F32 { self.b.ins().f32const(8388608.0) } else { self.b.ins().f64const(4503599627370496.0) };
+        let s = self.b.ins().fcopysign(big, a);
+        let r = self.b.ins().fadd(a, s);
+        let r = self.b.ins().fsub(r, s);
+        let r = self.b.ins().fcopysign(r, a);
+        let ax = self.b.ins().fabs(a);
+        let small = self.b.ins().fcmp(FloatCC::UnorderedOrLessThan, ax, big);
+        self.b.ins().select(small, r, a)
+    }
     fn vfp(&mut self, op: FOp, sz: u8, n: u8, rd: u8, rn: u8, rm: u8, idx: u8) -> R<()> {
         if self.vfp_whole(op, sz, n, rd, rn, rm, idx).is_some() {
             return Ok(());
@@ -1610,7 +1626,8 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 }
                 FOp::Abs => self.b.ins().fabs(a),
                 FOp::Neg => self.b.ins().fneg(a),
-                FOp::FrintN | FOp::FrintX => self.b.ins().nearest(a),
+                FOp::FrintN => self.b.ins().nearest(a),
+                FOp::FrintX => self.rint_cur(a),
                 FOp::FrintP => self.b.ins().ceil(a),
                 FOp::FrintM => self.b.ins().floor(a),
                 FOp::FrintZ => self.b.ins().trunc(a),
@@ -3215,7 +3232,8 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     1 => self.b.ins().fabs(a),
                     2 => self.b.ins().fneg(a),
                     3 => self.b.ins().sqrt(a),
-                    8 | 14 | 15 => self.b.ins().nearest(a),
+                    8 => self.b.ins().nearest(a),
+                    14 | 15 => self.rint_cur(a),
                     9 => self.b.ins().ceil(a),
                     10 => self.b.ins().floor(a),
                     11 => self.b.ins().trunc(a),
@@ -3598,8 +3616,8 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let v = match Self::sysreg(id) {
             (3, 3, 13, 0, 3) => self.rt("aot_tsd_base", &[]).unwrap(),
             (3, 3, 13, 0, 2) => self.cld(I64, OFF_TPIDR),
-            (3, 3, 4, 4, 0) => self.cld(I64, OFF_FPCR),
-            (3, 3, 4, 4, 1) => self.cld(I64, OFF_FPSR),
+            (3, 3, 4, 4, 0) => self.rt("aot_fpcr_get", &[self.c]).unwrap(),
+            (3, 3, 4, 4, 1) => self.rt("aot_fpsr_get", &[self.c]).unwrap(),
             (3, 3, 4, 2, 0) => {
                 let mut acc = self.iconst(I64, 0);
                 for k in 0..4 {
@@ -3630,10 +3648,12 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 self.cst(v, OFF_TPIDR);
             }
             (3, 3, 4, 4, 0) => {
-                self.cst(v, OFF_FPCR);
+                let c = self.c;
+                self.rt("aot_fpcr_set", &[c, v]);
             }
             (3, 3, 4, 4, 1) => {
-                self.cst(v, OFF_FPSR);
+                let c = self.c;
+                self.rt("aot_fpsr_set", &[c, v]);
             }
             (3, 3, 4, 2, 0) => {
                 let mut f = [v; 4];
@@ -3839,7 +3859,7 @@ pub fn bridges(
         if std::env::var_os("M27AOT_CL_BRIDGE_LOG").is_some() {
             eprintln!("m27aot-bridge: B_{i} {name} {}", format!("{kind:?}").split(['(', ' ', '{']).next().unwrap_or(""));
         }
-        if !matches!(kind, Kind::Generic | Kind::Chkstk | Kind::Tlv | Kind::RegArg(_) | Kind::VaList(..) | Kind::VaFmtVia(..) | Kind::SetJmp(_) | Kind::LongJmp(_)) {
+        if !matches!(kind, Kind::Generic | Kind::Chkstk | Kind::Tlv | Kind::Fenv(_) | Kind::RegArg(_) | Kind::VaList(..) | Kind::VaFmtVia(..) | Kind::SetJmp(_) | Kind::LongJmp(_)) {
             targets.insert((i, x.clone()));
         }
         let mut body: Box<dyn FnMut(&mut Br, &[Value])> = match kind {
@@ -3885,6 +3905,10 @@ pub fn bridges(
                 let t = b.slot(&ts);
                 let a = b.k32(args as i64);
                 b.call("aot_gss_oid", &[I64, I64, I32], None, &[b.c, t, a]);
+            }),
+            Kind::Fenv(k) => Box::new(move |b, _| {
+                let w = b.k32(k as i64);
+                b.call("aot_fenv", &[I64, I32], None, &[b.c, w]);
             }),
             Kind::RegArg(r) => {
                 g.valist.push((i, format!("_{}", r.func)));

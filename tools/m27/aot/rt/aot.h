@@ -191,6 +191,10 @@ u32 aot_svc(cpu_t *c);
 u64 aot_tsd_base(void);
 u64 aot_cntvct(void);
 u64 aot_cntfrq(void);
+u64 aot_fpcr_get(cpu_t *c);
+void aot_fpcr_set(cpu_t *c, u64 v);
+u64 aot_fpsr_get(cpu_t *c);
+void aot_fpsr_set(cpu_t *c, u64 v);
 extern const u32 aot_cp_zero; /* what a translated read of an arm64-only comm page field sees */
 void aot_dczva(u64 a);
 u32 aot_crc32(u32 crc, u64 v, u32 sz, u32 castagnoli);

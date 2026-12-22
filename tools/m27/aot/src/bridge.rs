@@ -391,6 +391,9 @@ pub enum Kind {
     /// a GSS-API call that takes a `gss_OID`: the struct is packed on x86_64 only (see GSS_OID). The number: a bit for
     /// each such argument (rt aot_gss_oid)
     GssOid(u8),
+    /// a libsystem_m fe* function: arm64's FE_* values and fenv_t differ from x86_64's, so the runtime implements it
+    /// (aot_fenv, on MXCSR). The number: which one, in FENV order
+    Fenv(u8),
 }
 
 /// Swift functions with narrow stack arguments whose parameters are known from the symbol's own name (swift-demangle) and
@@ -473,6 +476,21 @@ const SSL_CIPHER: &[(&str, u8)] = &[
     ("SSLGetNegotiatedCipher", 2),
     ("SSLGetSupportedCiphers", 0),
     ("SSLSetEnabledCiphers", 1),
+];
+
+/// The fenv.h functions in the order rt/aot_rt.c's aot_fenv numbers them
+const FENV: &[&str] = &[
+    "feclearexcept",
+    "fegetexceptflag",
+    "feraiseexcept",
+    "fesetexceptflag",
+    "fetestexcept",
+    "fegetround",
+    "fesetround",
+    "fegetenv",
+    "feholdexcept",
+    "fesetenv",
+    "feupdateenv",
 ];
 
 /// The reference counting calls the arm64 libobjc and libswiftCore export once per argument register
@@ -908,6 +926,9 @@ pub fn classify(name: &str) -> Kind {
     if let Some(&(_, args)) = GSS_OID.iter().find(|e| e.0 == b) {
         return Kind::GssOid(args);
     }
+    if let Some(k) = FENV.iter().position(|&f| f == b) {
+        return Kind::Fenv(k as u8);
+    }
     if returns_string(name) {
         return Kind::SretX8;
     }
@@ -1130,6 +1151,9 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
             }
             Kind::GssOid(args) => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_gss_oid(c, (u64)t_{i}, {args}); }}", quote(name));
+            }
+            Kind::Fenv(k) => {
+                let _ = writeln!(c, "void aot_fenv(cpu_t *c, u32 which); void B_{i}(cpu_t *c) {{ aot_fenv(c, {k}); }}");
             }
             Kind::RegArg(r) => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ {} }}", regarg_call(&format!("f_{i}"), &r));
@@ -1366,6 +1390,15 @@ mod csig_db_tests {
         assert_eq!(super::csig("vm_map").as_deref(), Some(want));
         assert!(matches!(super::classify("_mach_vm_map"), super::Kind::Csig(e) if e == want));
         assert!(super::emit(&[(0, "_mach_vm_map".into())]).1.contains("aot_call_csig(c, (u64)t_0, &cs_0)"));
+    }
+    #[test]
+    fn fenv() {
+        // the numbers are rt/aot_rt.c's AOT_FE_* order
+        assert!(matches!(super::classify("_feclearexcept"), super::Kind::Fenv(0)));
+        assert!(matches!(super::classify("_fesetround"), super::Kind::Fenv(6)));
+        assert!(matches!(super::classify("_feupdateenv"), super::Kind::Fenv(10)));
+        assert!(matches!(super::classify("_fegetfltrounds"), super::Kind::Generic));
+        assert!(super::emit(&[(3, "_fegetenv".into())]).1.contains("void aot_fenv(cpu_t *c, u32 which); void B_3(cpu_t *c) { aot_fenv(c, 7); }"));
     }
     #[test]
     fn sorted() {

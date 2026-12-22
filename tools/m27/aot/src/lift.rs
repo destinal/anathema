@@ -1768,8 +1768,8 @@ impl<'a> Lifter<'a> {
         match Self::sysreg(id) {
             (3, 3, 13, 0, 3) => setx(rt, "aot_tsd_base()"),
             (3, 3, 13, 0, 2) => setx(rt, "c->tpidr"),
-            (3, 3, 4, 4, 0) => setx(rt, "c->fpcr"),
-            (3, 3, 4, 4, 1) => setx(rt, "c->fpsr"),
+            (3, 3, 4, 4, 0) => setx(rt, "aot_fpcr_get(c)"),
+            (3, 3, 4, 4, 1) => setx(rt, "aot_fpsr_get(c)"),
             (3, 3, 4, 2, 0) => setx(rt, "((u64)N << 31) | ((u64)Z << 30) | ((u64)C << 29) | ((u64)V << 28)"),
             (3, 3, 14, 0, 1) | (3, 3, 14, 0, 2) | (3, 3, 14, 0, 6) | (3, 3, 14, 0, 5) => setx(rt, "aot_cntvct()"),
             (3, 3, 14, 0, 0) => setx(rt, "aot_cntfrq()"),
@@ -1783,8 +1783,8 @@ impl<'a> Lifter<'a> {
     fn msr(&mut self, pc: u64, word: u32, rt: u8, id: u16) -> String {
         match Self::sysreg(id) {
             (3, 3, 13, 0, 2) => format!("c->tpidr = {};", x(rt)),
-            (3, 3, 4, 4, 0) => format!("c->fpcr = {};", x(rt)),
-            (3, 3, 4, 4, 1) => format!("c->fpsr = {};", x(rt)),
+            (3, 3, 4, 4, 0) => format!("aot_fpcr_set(c, {});", x(rt)),
+            (3, 3, 4, 4, 1) => format!("aot_fpsr_set(c, {});", x(rt)),
             (3, 3, 4, 2, 0) => format!(
                 "N = ({v} >> 31) & 1; Z = ({v} >> 30) & 1; C = ({v} >> 29) & 1; V = ({v} >> 28) & 1;",
                 v = x(rt)
