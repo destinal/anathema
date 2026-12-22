@@ -208,7 +208,9 @@ try:
     idle(a.idle1, "idle1")
 
     # --- Terminal through Finder's Go to Folder, then the walk -------------------------------------------------------
-    q.click(W * 0.5, H * 0.5, W, H); time.sleep(3)
+    # a click on bare desktop makes Finder the front app; the screen's middle can hold a window restored at login
+    # (a Terminal from the boot that made the base: Go to Folder was then typed into its shell)
+    q.click(W * 0.75, H * 0.82, W, H); time.sleep(3)
     q.key("g", "meta_l", "shift"); time.sleep(8)
     q.type("/System/Applications/Utilities/Terminal.app", 0.15); time.sleep(4)
     q.key("ret"); time.sleep(12)
