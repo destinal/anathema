@@ -485,6 +485,13 @@ const SWIFT_ARGS: &[(&str, &str)] = &[
         "$s9WeatherUI32CurrentObservationViewAttributesV07currentD018todayDailyForecast11rainContent8location0M5Style11description11isDataDense29conditionGlyphForegroundColor05labelV00W4Font0oV00oX00sV00sX0011temperatureV00yX00yX6Weight019usesSoftTemperatureX0018highLowTemperatureV0018highLowTemperatureX00mV00mX00mxZ022showNumericOnlyHighLow15useVerticalText17showConditionText17showConditionIcon14symbolOverride019showSevereConditionT00M19DegreesSpacerHeight0M19NameTopSpacerHeight0S19IconTopSpacerHeight05valueX7Opacity16showOfflineLabelAcA0cdE5ModelV_AA0ijE5ModelVAA010RainInlinelE5ModelVSg0A4Core8LocationVAC08LocationN0OSSSb05SwiftB00V0VSgA25_A22_0X0VA25_A27_A25_A27_A25_A27_A27_0Z0VSgSbA25_A27_A25_A27_A29_S4bSSSgSb12CoreGraphics7CGFloatVA34_A34_A34_SbtcfC",
         "wwwww ww b wwwwwwwww wb b wwww d bbbb ww b dddd b",
     ),
+    // GameServices.AchievementDescription.init (gamed): Ref, three strings in x0..x6, two more strings, Int?, two Bools,
+    // Double?, Ref?, String?, a dictionary and the release state. Its one call stores Int?'s nil byte and the first Bool
+    // together and a constant for the state, whose type is private.
+    (
+        "$s12GameServices22AchievementDescriptionV4game2id7groupId5title010unachievedD008achievedD013maximumPoints8isHidden0N10Replayable13rarityPercent5image18activityIdentifier0T10Properties12releaseStateAcA3RefVyAA0A0_pG_S2SSgS3SSiSgS2bSdSgASyAA11ImageEntity_pGSgAVSDyS2SGSgAA07ReleaseX0OSgtcfC",
+        "w ww ww ww ww ww wb b b wb w ww w w",
+    ),
 ];
 
 /// The stack arguments of such a function as SWIFT_PK lists them: (x86 stack slot, arm stack offset, size). Both sides take
