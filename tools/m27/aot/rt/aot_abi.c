@@ -1749,8 +1749,11 @@ void aot_midi(cpu_t *c, u64 target, u32 how) {
 static inline u64 xi_to_x86(u64 v) { return v && v < XI_COUNT ? v << 1 : v; }
 static inline u64 xi_to_arm(u64 v) { return v && v < XI_LEAST && !(v & 1) ? v >> 1 : v; }
 
+static void xi_class_witnesses(u64 md);
+
 /* A call to a native Swift function with such a reference in argument registers (how bits 0-7) or result registers
- * (bits 8-11), known from its mangled name (swiftxi.rs). Another translated image uses the arm rule itself. */
+ * (bits 8-11), known from its mangled name (swiftxi.rs). Another translated image uses the arm rule itself.
+ * Bit 12: the result is the new metadata of a generic class of the program. */
 void aot_call_swiftxi(cpu_t *c, u64 target, u32 how) {
     if (aot_is_entry(target)) {
         aot_call_generic(c, target);
@@ -1761,6 +1764,7 @@ void aot_call_swiftxi(cpu_t *c, u64 target, u32 how) {
     aot_call_generic(c, target);
     for (int i = 0; i < 4; i++)
         if (how >> (8 + i) & 1) c->x[i] = xi_to_arm(c->x[i]);
+    if (how >> 12 & 1) xi_class_witnesses(c->x[0]);
 }
 
 /* The value witnesses of a type laid out as one reference, with the arm rule. libswiftCore's builtin tables ($sBoWV a
@@ -1850,3 +1854,11 @@ const swift_vwt aot_xi_Bo = XI_VWT(XI_BO);
 const swift_vwt aot_xi_BO = XI_VWT(XI_BUNK);
 const swift_vwt aot_xi_Bb = XI_VWT(XI_BB);
 #pragma GCC visibility pop
+/* The metadata of a non-generic class names its table in the image, where link.rs redirects it. That of a generic one
+ * (Box<Int>) is made at run time, with the runtime's own table: the same redirection, on the word before the metadata. */
+static void xi_class_witnesses(u64 md) {
+    static const swift_vwt *const arm[XI_N] = { &aot_xi_Bo, &aot_xi_BO, &aot_xi_Bb };
+    if (!md) return;
+    for (int k = 0; k < XI_N; k++)
+        if (M64(md - 8) == (u64)xi_native(k)) M64(md - 8) = (u64)arm[k];
+}

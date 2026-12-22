@@ -255,7 +255,12 @@ pub fn off() -> bool {
 
 /// The registers to convert for a call to native Swift function `name` (a Mach-O symbol, `_$s…`), if any.
 pub fn xi_call(name: &str) -> Option<XiCall> {
-    let s = name.strip_prefix('_').unwrap_or(name).strip_prefix("$s")?;
+    let s = name.strip_prefix('_').unwrap_or(name);
+    // the runtime gives every generic class libswiftCore's own witness table (rt aot_call_swiftxi, bit 12)
+    if matches!(s, "swift_allocateGenericClassMetadata" | "swift_allocateGenericClassMetadataWithLayoutString") {
+        return Some(XiCall { args: 0, res: 0x10 });
+    }
+    let s = s.strip_prefix("$s")?;
     // the entity's own suffix: a function (maybe throwing), an allocating init, a getter or setter (maybe static).
     // `KF` is tried after `F`: a K before F can be the last letter of a substitution (`AK`).
     let body = s.strip_suffix('Z').unwrap_or(s);

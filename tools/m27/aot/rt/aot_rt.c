@@ -840,8 +840,15 @@ static __attribute__((noinline)) void enter_signal(cpu_t *c, eframe *f) {
 }
 
 /* Called from aot_enter. */
+void (*aot_sw_door)(cpu_t *c, eframe *f);
+void aot_enter_arm(cpu_t *c, eframe *f) { enter_arm(c, f); }
 void aot_enter_c(eframe *f) {
     cpu_t *c = aot_cpu_fast();
+    /* bit 33 of the entry word: native Swift code hands values over here (aot_swhook.c) */
+    if (__builtin_expect(f->entry >> 33 & 1, 0) && aot_sw_door) {
+        aot_sw_door(c, f);
+        return;
+    }
     if (__builtin_expect(f->rsp[0] - aot_sigtramp < 128, 0)) enter_signal(c, f);
     else enter_arm(c, f);
 }

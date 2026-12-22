@@ -1,0 +1,302 @@
+// Where Swift values cross between a translated program and native x86_64 code, they change layout (aot_swlayout.h says why).
+//
+// Native code reaches the program's Swift values through functions of the program: the value witnesses of its types, and its
+// witnesses for protocols of native libraries (View.body, ==). m27aot finds those in the Swift metadata (swiftdoors.rs) and
+// marks their entries; a native call of one comes here (aot_enter_c). Values are turned into the arm64 layout on the way in
+// and back on the way out, so that native memory holds x86_64 layouts only. Calls within the program don't pass here.
+//
+// Only linked into programs that have such functions. M27AOT_SWIFT_LAYOUT=0 or the boot argument m27aot_swift=0 turns it off.
+#include "aot.h"
+#include "aot_swlayout.h"
+#include "aot_swtypes.h"
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef struct { u32 off, conf; u64 op; } aot_swdoor; // image offsets of the function and of its conformance; see swiftdoors.rs
+extern const aot_swdoor aot_swdoors[];
+extern const char aot_name[];
+void aot_enter_arm(cpu_t *c, eframe *f);
+extern void (*aot_sw_door)(cpu_t *c, eframe *f);
+int sysctlbyname(const char *, void *, size_t *, void *, size_t);
+u32 notify_register_check(const char *, int *);
+u32 notify_set_state(int, u64);
+
+enum { D_IB, D_DE, D_IC, D_AC, D_IT, D_AT, D_GS, D_SS, D_GT, D_PJ, D_IN, D_COPIES, D_NVW, D_SIG = 16 };
+typedef struct { const char *req, *proto; char self; const char *args; char result; const char *assoc; } swsig;
+static const swsig sigs[] = {
+#define S(...) {__VA_ARGS__},
+#include "aot_swsigs.h"
+#undef S
+};
+
+// ---- counters, for `notifyutil -g` from outside ----
+enum { N_CONVERTED, N_SKIPPED, N_REFUSED, N_ODD, N_COUNT };
+static const char *const count_name[N_COUNT] = {"converted", "skipped", "refused", "odd"};
+static u64 counts[N_COUNT];
+static swl_env env;
+
+// net.summyt.m27aot.swift.PID.converted ..., at most once a second (setting a state is a message to notifyd)
+static void publish(void) {
+    static u64 last;
+    static int tokens[N_COUNT], ready;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    u64 now = (u64)ts.tv_sec + 1, old = __atomic_load_n(&last, __ATOMIC_RELAXED);
+    if (now <= old || !__atomic_compare_exchange_n(&last, &old, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    if (pthread_mutex_trylock(&mu)) return;
+    if (!ready) {
+        ready = 1;
+        for (int i = 0; i < N_COUNT; i++) {
+            char n[80];
+            snprintf(n, sizeof n, "net.summyt.m27aot.swift.%d.%s", (int)getpid(), count_name[i]);
+            if (notify_register_check(n, &tokens[i])) ready = -1;
+        }
+    }
+    if (ready > 0) for (int i = 0; i < N_COUNT; i++) notify_set_state(tokens[i], __atomic_load_n(&counts[i], __ATOMIC_RELAXED));
+    pthread_mutex_unlock(&mu);
+}
+static void count(int k) {
+    __atomic_fetch_add(&counts[k], 1, __ATOMIC_RELAXED);
+    if (k != N_SKIPPED) publish();
+}
+
+// ---- the runtime behind the converter ----
+typedef struct { const void *md; u64 state; } md_resp;
+typedef struct { const char *s; size_t n; } name_t;
+static md_resp (*assoc_type)(size_t req, const void *wt, const void *self, const void *base, const void *which);
+static name_t (*type_name)(const void *md, _Bool qualified);
+static int verbose;
+
+static int listed(const uint32_t *l, size_t n, u32 h) {
+    size_t lo = 0;
+    while (lo < n) { size_t m = (lo + n) / 2; if (l[m] < h) lo = m + 1; else n = m; }
+    return l[lo] == h; // lo < the full length: the caller checks the last entry
+}
+#define LISTED(l, h) ((h) <= (l)[sizeof(l) / 4 - 1] && listed(l, sizeof(l) / 4, h))
+
+static int translated(const void *p) { // is p in an image that m27aot made?
+    Dl_info i;
+    if (!dladdr(p, &i) || !i.dli_fbase) return 0;
+    const u8 *h = i.dli_fbase, *lc = h + 32;
+    if (h == (const u8 *)IMG(0)) return 1;
+    u32 n;
+    for (memcpy(&n, h + 16, 4); n; n--) {
+        u32 cmd[2];
+        memcpy(cmd, lc, 8);
+        if (cmd[0] == 0x19 && !strncmp((const char *)lc + 8, "__XTEXT", 16)) return 1;
+        lc += cmd[1];
+    }
+    return 0;
+}
+
+static int owner(const void *desc, const void *md) {
+    if (translated(desc)) return SWL_PROGRAM;
+    name_t nm = type_name(md, 1);
+    u32 h = 0x811c9dc5, depth = 0;
+    for (size_t i = 0; i < nm.n; i++) { // without the type arguments
+        char ch = nm.s[i];
+        if (ch == '>' && depth) { depth--; continue; }
+        if (ch == '<') depth++;
+        if (!depth) h = (h ^ (u8)ch) * 0x01000193;
+    }
+    int r = nm.n > 4 && !memcmp(nm.s, "__C.", 4) ? SWL_FROZEN : LISTED(swt_frozen, h) ? SWL_FROZEN : LISTED(swt_resilient, h) ? SWL_RESILIENT : SWL_UNKNOWN;
+    if (verbose > 1) fprintf(stderr, "m27aot swift: owner of %.*s: %d\n", (int)nm.n, nm.s, r);
+    return r;
+}
+
+static const aot_swdoor *door_at(const void *fn) { // the door a witness table's function pointer leads to
+    const u8 *p = fn;
+    u64 w;
+    if (!aot_is_entry((u64)p)) return NULL;
+    if (p[0] == 0xeb) p += 2 + (i8)p[1];
+    if (p[0] == 0xe9) { i32 d; memcpy(&d, p + 1, 4); p += 5 + d; }
+    if (p[7] != 0x49 || p[8] != 0xba) return NULL; // lea r11, [rip + U]; movabs r10, word
+    memcpy(&w, p + 9, 8);
+    const aot_swdoor *d = &aot_swdoors[w >> 48];
+    return w >> 33 & 1 && (IMG(d->off) == (u64)fn || p == fn) ? d : NULL;
+}
+// A type of ours can only be given another form if every one of its witnesses comes here (some tables name native functions).
+static int can_wrap(const void *md) {
+    const u8 *vwt = ((const u8 *const *)md)[-1];
+    u32 flags;
+    memcpy(&flags, vwt + 80, 4);
+    for (int i = 0; i < (flags & 0x200000 ? D_COPIES : D_GT); i++) {
+        const void *fn;
+        memcpy(&fn, vwt + (i < 8 ? 8 * i : 88 + 8 * (i - 8)), 8);
+        const aot_swdoor *d = door_at(fn);
+        if (!d || d->op >= D_NVW) return 0;
+    }
+    return 1;
+}
+
+static void trial(int on) { CTRY(aot_cpu()) = (u64)on; }
+
+static int off(void) {
+    const char *e = getenv("M27AOT_SWIFT_LAYOUT");
+    if (e) { verbose = e[0] == 'v' ? 1 + (e[1] == 'v') : 0; return e[0] == '0'; }
+    char b[1024];
+    size_t n = sizeof b - 1;
+    if (sysctlbyname("kern.bootargs", b, &n, NULL, 0)) return 0;
+    b[n < sizeof b ? n : sizeof b - 1] = 0;
+    return strstr(b, "m27aot_swift=0") != NULL;
+}
+static int state; // 0 not looked yet, 1 on, -1 off
+static void start(void) {
+    env.native_object = dlsym(RTLD_DEFAULT, "$sBoN"), env.unknown_object = dlsym(RTLD_DEFAULT, "$sBON");
+    env.bridge_object = dlsym(RTLD_DEFAULT, "$sBbN"), env.raw_pointer = dlsym(RTLD_DEFAULT, "$sBpN");
+    *(void **)&env.type_by_name = dlsym(RTLD_DEFAULT, "swift_getTypeByMangledNameInContext");
+    *(void **)&assoc_type = dlsym(RTLD_DEFAULT, "swift_getAssociatedTypeWitness");
+    *(void **)&type_name = dlsym(RTLD_DEFAULT, "swift_getTypeName");
+    env.owner = owner, env.can_wrap = can_wrap, env.trial = trial, env.wrap = 1;
+    int ok = env.native_object && env.unknown_object && env.bridge_object && env.type_by_name && assoc_type && type_name;
+    __atomic_store_n(&state, !ok || off() ? -1 : 1, __ATOMIC_RELEASE);
+}
+
+static void refused(const void *md, int why) {
+    count(N_REFUSED);
+    if (!verbose) return;
+    name_t n = type_name(md, 1);
+    fprintf(stderr, "m27aot swift: refused (%d) %.*s\n", why, (int)n.n, n.s);
+}
+// v from one layout to the other, in place
+static void convert(const void *md, void *v, int from) {
+    const swl_type *t = swl_type_of(&env, md);
+    if (swl_is_same(t)) { count(N_SKIPPED); return; }
+    if (swl_convert(&env, t, v, from, !from) == SWL_REFUSED) refused(md, swl_reason(t));
+    else {
+        count(N_CONVERTED);
+        if (verbose > 1) { name_t n = type_name(md, 1); fprintf(stderr, "m27aot swift: converted to %s %.*s\n", from ? "arm64" : "x86_64", (int)n.n, n.s); }
+    }
+}
+
+// ---- one call through a door ----
+static u32 md_flags(const void *md) { u32 f; memcpy(&f, ((const u8 *const *)md)[-1] + 80, 4); return f; }
+#define NOT_BITWISE_TAKABLE 0x100000u
+#define NONINLINE 0x20000u
+#define NARGS 6
+
+// The arm64 form of a value that the callee only reads or consumes, in a temporary: its owner may be reading it meanwhile. A
+// value that can't be moved (weak references: their address is registered) is changed where it is and put back (undo).
+typedef struct { void *v; const void *md; int undo; u64 *arg; } view;
+#define VIEW(w, m, a) do { \
+        const swl_type *t_ = swl_type_of(&env, m); \
+        view *w_ = &(w); \
+        w_->v = (void *)*(a), w_->md = (m), w_->undo = 0, w_->arg = (a); \
+        if (swl_is_same(t_)) count(N_SKIPPED); \
+        else if (md_flags(m) & NOT_BITWISE_TAKABLE) convert(m, w_->v, SWL_X86), w_->undo = 1; \
+        else { \
+            size_t n_ = swl_size(t_); \
+            void *p_ = n_ <= 4096 ? __builtin_alloca_with_align(n_ + 16, 128) : (w_->undo = 2, malloc(n_ + 16)); \
+            if (!p_) abort(); \
+            memcpy(p_, w_->v, n_), convert(m, p_, SWL_X86), *w_->arg = (u64)p_; \
+        } \
+    } while (0)
+static void unview(view *w) {
+    if (w->undo == 1) convert(w->md, w->v, SWL_ARM);
+    if (w->undo == 2) free((void *)*w->arg);
+}
+
+static void value_witness(cpu_t *c, eframe *f, int op) {
+    static const u8 md_at[D_NVW] = {2, 1, 2, 2, 2, 2, 2, 3, 1, 1, 2, 2};
+    const void *md = (const void *)f->gpr[md_at[op]];
+    const swl_type *t = swl_type_of(&env, md);
+    if (!swl_wrapped(t)) { aot_enter_arm(c, f); return; }
+    count(N_CONVERTED);
+    if (op == D_COPIES) // which of the type's witnesses is it?
+        for (int i = D_IB; i <= D_AT; i++) {
+            const void *fn;
+            memcpy(&fn, ((const u8 *const *)md)[-1] + 8 * i, 8);
+            const aot_swdoor *d = door_at(fn);
+            if (d == &aot_swdoors[f->entry >> 48]) op = i;
+        }
+    void *a = (void *)f->gpr[0];
+    u32 flags = md_flags(md);
+    f->exc = 0, f->pop = 0, f->or12 = f->r12, f->or13 = f->r13, f->or14 = f->r14; // for the ones answered here
+    switch (op) {
+    case D_GS: f->orax = swl_get_single(t, a, (u32)f->gpr[1]); return;
+    case D_SS: swl_store_single(t, a, (u32)f->gpr[1], (u32)f->gpr[2]); return;
+    case D_GT: f->orax = swl_case(t, a); return;
+    case D_PJ: swl_project(t, a); return;
+    case D_IN: swl_inject(t, a, (u32)f->gpr[1]); return;
+    case D_IT:
+        if (flags & NOT_BITWISE_TAKABLE) break;
+        memcpy(a, (void *)f->gpr[1], swl_size(t));
+        f->orax = (u64)a;
+        return;
+    case D_IB:
+        if (flags & NONINLINE) { aot_enter_arm(c, f); return; } // the buffer holds a box
+    }
+    view w;
+    if (op == D_DE) {
+        VIEW(w, md, &f->gpr[0]);
+        aot_enter_arm(c, f);
+        if (w.undo == 2) unview(&w); // a destroyed value isn't put back
+        return;
+    }
+    if (op == D_AC || op == D_AT) convert(md, a, SWL_X86);
+    VIEW(w, md, &f->gpr[1]);
+    aot_enter_arm(c, f);
+    if (w.undo == 2 || op == D_IB || op == D_IC || op == D_AC) unview(&w); // a taken value isn't put back
+    convert(md, a, SWL_ARM);
+}
+
+static const void *symbol(const char *a, const char *b, const char *z) {
+    char n[256];
+    snprintf(n, sizeof n, "$s%s%s%s", a, b, z);
+    return dlsym(RTLD_DEFAULT, n);
+}
+
+static void witness(cpu_t *c, eframe *f, const aot_swdoor *d) {
+    const swsig *s = &sigs[d->op - D_SIG];
+    static struct { const void *base, *which; } syms[sizeof sigs / sizeof *sigs];
+    u32 n = (u32)strlen(s->args), i = (u32)(s - sigs);
+    const void *self = (const void *)f->gpr[n], *wt = (const void *)f->gpr[n + 1], *assoc = NULL;
+    // the table must be the one of the conformance this function is for: then the registers are what we think they are
+    if (((u64)wt & 7) || (u64)wt < 0x100000000ull || *(u64 *)wt != IMG(d->conf)) { count(N_ODD); aot_enter_arm(c, f); return; }
+    if (s->assoc[0]) {
+        if (!__atomic_load_n(&syms[i].which, __ATOMIC_ACQUIRE)) {
+            syms[i].base = symbol("", s->proto, "TL");
+            __atomic_store_n(&syms[i].which, symbol(s->assoc, s->proto, "PTl"), __ATOMIC_RELEASE);
+        }
+        if (syms[i].base && syms[i].which) assoc = assoc_type(0, wt, self, syms[i].base, syms[i].which).md;
+        if (!assoc) { count(N_ODD); aot_enter_arm(c, f); return; }
+    }
+    view w[NARGS + 1];
+    u32 nw = 0;
+    for (u32 k = 0; k < n; k++) {
+        if (s->args[k] == 'S') { VIEW(w[nw], self, &f->gpr[k]); nw++; }
+        if (s->args[k] == 'A') { VIEW(w[nw], assoc, &f->gpr[k]); nw++; }
+        if (s->args[k] == 'I') convert(assoc, (void *)f->gpr[k], SWL_X86);
+    }
+    void *me = (void *)f->r13, *out = (void *)f->rax;
+    if (s->self == 'b') { VIEW(w[nw], self, &f->r13); nw++; }
+    if (s->self == 'm') convert(self, me, SWL_X86);
+    u64 inout[NARGS];
+    memcpy(inout, f->gpr, sizeof inout);
+    aot_enter_arm(c, f);
+    if (s->self == 'm') convert(self, me, SWL_ARM);
+    if (s->self == 'b') f->or13 = (u64)me; // the caller expects its register back, not our temporary
+    for (u32 k = 0; k < n; k++) if (s->args[k] == 'I') convert(assoc, (void *)inout[k], SWL_ARM);
+    while (nw--) unview(&w[nw]);
+    if (s->result != '-' && !(s->result == 'S' && f->or12)) convert(s->result == 'S' ? self : assoc, out, SWL_ARM); // r12: it threw
+}
+
+static void door(cpu_t *c, eframe *f) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    int s = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    if (!s) pthread_once(&once, start), s = state;
+    if (s < 0 || CTRY(c)) { aot_enter_arm(c, f); return; }
+    const aot_swdoor *d = &aot_swdoors[f->entry >> 48];
+    if (d->op < D_NVW) value_witness(c, f, (int)d->op);
+    else witness(c, f, d);
+}
+__attribute__((constructor)) static void install(void) { aot_sw_door = door; }
+
+// for tests: what a native reader is given, and the counters
+swl_env *aot_sw_env(void) { return &env; }

@@ -59,6 +59,8 @@ pub struct In<'a> {
     pub eh_sect: [u64; 4],
     /// the thread-local variable descriptors: {offset from the image base, end}
     pub tlv_sect: [u64; 2],
+    /// Swift functions that convert values for native callers (swiftdoors.rs)
+    pub swdoors: Vec<u64>,
     pub variadic_sel: Vec<(&'static str, u8, u8, u8)>,
     /// imports the bridges reach: (index, x86 symbol name with its underscore)
     pub targets: Vec<(usize, String)>,
@@ -292,6 +294,8 @@ pub fn emit(g: &In) -> Result<Vec<u8>, String> {
     put_u64(&mut c, &mut csyms, "_aot_code_hi", &[g.code_hi]);
     put_u64(&mut c, &mut csyms, "_aot_eh_sect", &g.eh_sect);
     put_u64(&mut c, &mut csyms, "_aot_tlv_sect", &g.tlv_sect);
+    put_u64(&mut c, &mut csyms, "_aot_swdoors", &g.swdoors);
+    c.extend_from_slice(&[0; 8]);
     put_u64(&mut c, &mut csyms, "_aot_nvariadic_sel", &[g.variadic_sel.len() as u64]);
     csyms.push(("_aot_name".into(), c.len() as u64));
     c.extend_from_slice(g.name.as_bytes());

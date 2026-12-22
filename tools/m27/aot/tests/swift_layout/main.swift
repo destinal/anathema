@@ -99,6 +99,7 @@ func convert(_ t: Any.Type, _ v: [UInt8], _ from: Int32, _ to: Int32) -> (Int32,
 }
 
 setbuf(stdout, nil)
+swl_test_quiet()
 let trace = getenv("SWL_TRACE") != nil
 let mode = CommandLine.arguments[1]
 var lines: [String] = [], other: [String: String] = [:], fixture: [String] = []
@@ -200,7 +201,7 @@ knowAll()
 var logged = Set<String>(), log: UnsafeMutablePointer<FILE>?
 func note(_ s: String) { fputs(s, log); fflush(log) }
 if mode == "live" {
-    swl_test_live(CommandLine.arguments[3] == "through" ? 1 : 0)
+    swl_test_live(CommandLine.arguments[3] == "wrapped" ? 1 : 0)
     for l in ((try? String(contentsOfFile: CommandLine.arguments[4], encoding: .utf8)) ?? "").split(separator: "\n") { logged.insert(l.split(separator: " ").prefix(3).joined(separator: " ")) }
     log = fopen(CommandLine.arguments[4], "a")
 }

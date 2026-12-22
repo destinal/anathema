@@ -23,6 +23,7 @@ mod clif;
 #[cfg(feature = "cranelift")]
 mod glue;
 mod csig_db;
+mod swiftdoors;
 mod swiftpk_db;
 mod swiftxi;
 mod cfg;
@@ -109,7 +110,7 @@ fn resolve_inc_dir(rt_objs_dir: Option<&Path>, baked: &Path) -> Result<PathBuf, 
     ))
 }
 
-const RT_FILES: [&str; 5] = ["aot_rt.c", "aot_abi.c", "aot_eh.c", "aot_x86.s", "aot_cxx.cpp"];
+const RT_FILES: [&str; 7] = ["aot_rt.c", "aot_abi.c", "aot_eh.c", "aot_x86.s", "aot_cxx.cpp", "aot_swlayout.c", "aot_swhook.c"];
 
 /// The compiler command for one source file. `portable_inc` is the compiler's own header
 /// directory when no SDK may be used (the generated code only needs stdint.h and stddef.h).
@@ -861,6 +862,11 @@ fn real_main() -> Result<(), String> {
     let mut ents_s = String::from("\t.intel_syntax noprefix\n\t.text\n\t.globl _aot_stubs_lo\n\t.p2align 3\n_aot_stubs_lo:\n");
     let mut starts: Vec<(u64, usize, usize)> = p.entry_of.iter().map(|(&s, &(u, e))| (s, u, e)).collect();
     starts.sort();
+    // where native Swift code hands values over (rt/aot_swhook.c)
+    let doors = swiftdoors::find(&m, |f| p.entry_of.contains_key(&f) && !typed(&f));
+    eprintln!("m27aot: {} swift functions convert values for native callers", doors.len());
+    let door_table = doors.table();
+    let _ = writeln!(ft, "__attribute__((visibility(\"hidden\"))) const u64 aot_swdoors[] = {{ {} 0 }};", door_table.iter().map(|v| format!("{v:#x}, ")).collect::<String>());
     let _ = writeln!(ft, "__attribute__((visibility(\"hidden\"))) const aot_fent aot_ftab[] = {{");
     let (mut nplain, mut nbig) = (0, 0);
     for &(s, u, e) in &starts {
@@ -868,9 +874,9 @@ fn real_main() -> Result<(), String> {
         let _ = writeln!(ft, "  {{ 0x{:x}, U_{first:x}, {e} }},", s - m.base);
         // bit 32 of the entry word: the function is not async, so aot_enter returns with a plain `ret` whatever
         // follows the caller's call (see Program::returns_plainly)
-        let ew = p.entry_word(&m.imports, s, e);
+        let ew = p.entry_word(&m.imports, s, e) | doors.word(s);
         nplain += (ew >> 32 & 1) as usize;
-        nbig += (ew >> 40 > 1) as usize;
+        nbig += (ew >> 40 & 0xff > 1) as usize;
         let _ = writeln!(
             ents_s,
             "\t.globl _E_{s:x}\n\t.p2align 3\n_E_{s:x}:\n\tlea r11, [rip + _U_{first:x}]\n\tmov r10, {ew}\n\tjmp _aot_enter"
@@ -936,6 +942,10 @@ fn real_main() -> Result<(), String> {
         files.push(rtdir.join("aot_abi.c"));
         files.push(rtdir.join("aot_eh.c"));
         files.push(rtdir.join("aot_x86.s"));
+        if doors.len() > 0 {
+            files.push(rtdir.join("aot_swlayout.c"));
+            files.push(rtdir.join("aot_swhook.c"));
+        }
     }
     // arm64 libc++ strings use the alternate layout; give binaries that call libc++'s string
     // members definitions with that layout (rt/aot_cxx.cpp)
@@ -980,7 +990,7 @@ fn real_main() -> Result<(), String> {
         report_set(|r| r.rt_stamp = stamp_txt.trim().to_string());
         inc_dir = resolve_inc_dir(Some(&dir), &rtdir)?;
         for f in RT_FILES {
-            if f == "aot_cxx.cpp" && !need_cxx {
+            if (f == "aot_cxx.cpp" && !need_cxx) || (matches!(f, "aot_swlayout.c" | "aot_swhook.c") && doors.len() == 0) {
                 continue;
             }
             let o = dir.join(format!("{f}.o"));
@@ -1012,7 +1022,7 @@ fn real_main() -> Result<(), String> {
                 .map(|&(s, u, e)| glue::Entry {
                     start: s,
                     first: p.units[u].entries[0],
-                    word: p.entry_word(&m.imports, s, e),
+                    word: p.entry_word(&m.imports, s, e) | doors.word(s),
                     typed: if typed(&s) { Some(mtypes[&s].clone()) } else { None },
                 })
                 .collect(),
@@ -1022,6 +1032,7 @@ fn real_main() -> Result<(), String> {
             name: &name,
             eh_sect: [uw.0, uw.1, fr.0, fr.1],
             tlv_sect: m.tlv_descriptors(),
+            swdoors: door_table.clone(),
             variadic_sel: vsel.clone(),
             targets: vec![],
             generic: vec![],

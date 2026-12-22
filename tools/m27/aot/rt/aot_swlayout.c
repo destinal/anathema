@@ -33,7 +33,7 @@ typedef struct {
 typedef struct { const swl_type *t; u32 off; } kid_t;
 
 struct swl_type {
-    uint8_t kind, xmode, reason, pinned, loadable, same, dynamic, noninline, owner_unknown, spare_unknown, mixed, align;
+    uint8_t kind, xmode, reason, pinned, loadable, same, dynamic, noninline, owner_unknown, spare_unknown, wrapped, align;
     u32 size, first_diff;   // first_diff: the lowest XI number the two sides write differently
     u32 xoff, xbase;        // leaf: where the XIs are, and the first value (X_INT) they start at
     u32 nkids, nempty, nactive;
@@ -306,6 +306,68 @@ int swl_convert_copy(swl_env *e, const swl_type *t, void *dst, const void *src, 
     memmove(dst, src, t->size);
     return swl_convert(e, t, dst, from, to);
 }
+
+// ---- what the wrapped witnesses of a program type need: a value in x86_64 form, seen as an enum ----
+static void as_payload(swl_type *o, kid_t *k, const swl_type *t, u32 nempty) { // an Optional-like enum around t
+    u32 nx = min32(nempty, xi_count(t, SWL_X86)), rest = nempty - nx;
+    u32 tags = !rest ? 1 : t->size >= 4 ? 2 : ((rest + (1u << (8 * t->size)) - 1) >> (8 * t->size)) + 1;
+    memset(o, 0, sizeof *o);
+    k->t = t, k->off = 0, o->kids = k, o->nkids = 1, o->nempty = nempty, o->size = t->size;
+    o->s[SWL_X86].nx = nx, o->s[SWL_X86].xbytes = tags <= 1 ? 0 : tags <= 256 ? 1 : tags <= 65536 ? 2 : 4;
+}
+static u32 opt_case(const swl_type *t, const uint8_t *v, int sd) { // 0: the payload, else 1 + number of the empty case
+    const swl_type *p = t->kids[0].t;
+    const side_t *s = &t->s[sd];
+    u32 tag = s->xbytes ? (u32)rd(v + p->size, s->xbytes) : 0;
+    if (tag) return 1 + s->nx + (p->size >= 4 ? (u32)rd(v, 4) : (u32)(rd(v, p->size) | (u64)(tag - 1) << (8 * p->size)));
+    int64_t c = s->nx ? xi_get(p, v, sd) : -1;
+    return c < 0 || c >= s->nx ? 0 : (u32)c + 1;
+}
+static u32 multi_tag(const swl_type *t, const uint8_t *v, const side_t *s) {
+    u32 ps = t->size - s->xbytes, tag = s->ntag ? gather(v, ps, s->tagm, 0, 32) : 0;
+    return s->xbytes && s->ntag < 32 ? tag | (u32)rd(v + ps, s->xbytes) << s->ntag : tag;
+}
+unsigned swl_get_single(const swl_type *t, const void *v, unsigned nempty) {
+    swl_type o; kid_t k;
+    as_payload(&o, &k, t, nempty);
+    return nempty ? opt_case(&o, v, SWL_X86) : 0;
+}
+void swl_store_single(const swl_type *t, void *v, unsigned tag, unsigned nempty) {
+    swl_type o; kid_t k;
+    as_payload(&o, &k, t, nempty);
+    if (tag) opt_put_empty(&o, v, tag - 1, SWL_X86);
+    else if (o.s[SWL_X86].xbytes) wr((uint8_t *)v + t->size, 0, o.s[SWL_X86].xbytes);
+}
+unsigned swl_case(const swl_type *t, const void *v) {
+    const side_t *s = &t->s[SWL_X86];
+    if (t->kind == K_OPT) return opt_case(t, v, SWL_X86);
+    if (t->kind != K_MULTI) return 0;
+    u32 tag = multi_tag(t, v, s);
+    if (tag < t->nkids) return tag;
+    u32 c = gather(v, multi_payload_size(t, SWL_X86), s->common, 1, 32);
+    return t->nkids + (s->casebits < 32 ? c | (tag - t->nkids) << s->casebits : c);
+}
+void swl_project(const swl_type *t, void *v) { // leaves the payload of the case that v is in
+    const side_t *s = &t->s[SWL_X86];
+    if (t->kind != K_MULTI || !s->ncommon || multi_tag(t, v, s) >= t->nkids) return;
+    u32 ps = multi_payload_size(t, SWL_X86);
+    for (u32 i = 0; i < words(ps); i++) wr((uint8_t *)v + 8 * i, word_at(v, ps, i) & ~s->common[i], min32(ps - 8 * i, 8));
+}
+void swl_inject(const swl_type *t, void *v, unsigned c) { // v holds that case's payload
+    const side_t *s = &t->s[SWL_X86];
+    if (t->kind == K_OPT) {
+        if (c) opt_put_empty(t, v, c - 1, SWL_X86);
+        else if (s->xbytes) wr((uint8_t *)v + t->kids[0].t->size, 0, s->xbytes);
+    } else if (t->kind == K_MULTI) {
+        if (c >= t->nkids) { multi_put_empty(t, v, c - t->nkids, SWL_X86); return; }
+        u32 ps = multi_payload_size(t, SWL_X86);
+        for (u32 i = 0; i < words(ps); i++) wr((uint8_t *)v + 8 * i, word_at(v, ps, i) & ~s->common[i], min32(ps - 8 * i, 8));
+        scatter(v, ps, s->tagm, 0, c, 32);
+        if (s->xbytes) wr((uint8_t *)v + ps, s->ntag < 32 ? c >> s->ntag : 0, s->xbytes);
+    }
+}
+int swl_wrapped(const swl_type *t) { return t->wrapped; }
+
 int swl_is_same(const swl_type *t) { return t->same; }
 int swl_reason(const swl_type *t) { return t->kind == K_BAD ? t->reason : SWL_OK; }
 size_t swl_size(const swl_type *t) { return t->size; }
@@ -348,7 +410,10 @@ static swl_type *opaque_any(u32 tables) {
     return t;
 }
 
-static swl_type *product(u32 size, kid_t *kids, u32 n) {
+// program: a type of the translated program. No native code knows its layout, only its witness table, so its x86_64 side is
+// ours to choose: the arm64 structure (sizes, which field offers inhabitants, tag bits), with the fields' values by x86_64
+// rules. The wrapped witnesses (swl_wrapped) speak that form.
+static swl_type *product(u32 size, kid_t *kids, u32 n, int program) {
     swl_type *t = node(K_PROD, size);
     t->kids = kids, t->nkids = n, t->same = 1, t->active = zalloc(n * sizeof(u32));
     for (int s = 0; s < 2; s++) {
@@ -364,6 +429,10 @@ static swl_type *product(u32 size, kid_t *kids, u32 n) {
             if (xi_count(k, s) > t->s[s].xi) t->s[s].xi = xi_count(k, s), t->s[s].provider = i; // the first with the most
         }
     }
+    if (program && n) {
+        t->s[1].provider = t->s[0].provider, t->s[1].xi = t->s[0].xi, memcpy(t->s[1].spare, t->s[0].spare, 8 * words(size));
+        if (xi_count(kids[t->s[0].provider].t, SWL_X86) < t->s[0].xi) return bad(SWL_WITNESS);
+    }
     for (u32 i = 0; i < n; i++) {
         const swl_type *k = kids[i].t;
         t->loadable &= k->loadable, t->spare_unknown |= k->spare_unknown;
@@ -372,20 +441,23 @@ static swl_type *product(u32 size, kid_t *kids, u32 n) {
     if (t->s[0].xi || t->s[1].xi) {
         const swl_type *k = kids[t->s[SWL_ARM].provider].t;
         t->first_diff = t->s[0].provider == t->s[1].provider ? k->first_diff : 0;
-        t->owner_unknown = k->owner_unknown, t->mixed = k->mixed;
+        t->owner_unknown = k->owner_unknown;
         if (k->xmode == X_HIDDEN) t->xmode = X_HIDDEN;
     }
     return t;
 }
 
-static swl_type *single(const swl_type *p, u32 nempty) {
+static swl_type *single(const swl_type *p, u32 nempty, int program) {
     if (p->kind == K_BAD) return bad(p->reason);
-    if (p->mixed && nempty) return bad(SWL_MIXED);
     u32 nx[2], xb[2];
     for (int s = 0; s < 2; s++) {
         nx[s] = min32(nempty, xi_count(p, s));
         u32 rest = nempty - nx[s], tags = !rest ? 1 : p->size >= 4 ? 2 : ((rest + (1u << (8 * p->size)) - 1) >> (8 * p->size)) + 1;
         xb[s] = tags <= 1 ? 0 : tags <= 256 ? 1 : tags <= 65536 ? 2 : 4;
+    }
+    if (program) {
+        if (nx[1] < nx[0] || xi_count(p, 1) < xi_count(p, 0)) return bad(SWL_WITNESS);
+        nx[1] = nx[0], xb[1] = xb[0];
     }
     if (xb[0] != xb[1]) return bad(SWL_SIZE);
     swl_type *t = node(K_OPT, p->size + xb[0]);
@@ -400,6 +472,7 @@ static swl_type *single(const swl_type *p, u32 nempty) {
             set_bits(t->s[s].spare, 8 * p->size + log2up(tags), 8 * t->size);
         }
     }
+    if (program) t->s[1].xi = t->s[0].xi;
     int agree = nx[0] == nx[1] && nx[0] <= p->first_diff;
     t->same = p->same && agree;
     t->first_diff = p->first_diff == NEVER ? NEVER : p->first_diff > nx[0] ? p->first_diff - nx[0] : 0;
@@ -425,7 +498,7 @@ static void always_defined(const swl_type *t, uint8_t *mask) {
 }
 
 // dynamic: laid out by the runtime (a payload depends on a type parameter or a resilient type): no spare bits
-static swl_type *multi(kid_t *kids, u32 np, u32 nempty, int dynamic) {
+static swl_type *multi(kid_t *kids, u32 np, u32 nempty, int dynamic, int program) {
     u32 ps = 0, loadable = 1, same = 1, xb[2];
     for (u32 i = 0; i < np; i++) {
         const swl_type *k = kids[i].t;
@@ -462,6 +535,11 @@ static swl_type *multi(kid_t *kids, u32 np, u32 nempty, int dynamic) {
         for (u32 i = 0; i < n; i++) d->spare[i] = d->common[i] & ~d->tagm[i];
         if (extra) set_bits(d->spare, 8 * ps + extra, 8 * (ps + d->xbytes));
     }
+    if (program) { // the arm64 tag bits on both sides, if no payload uses them on x86_64
+        for (u32 i = 0; i < np; i++) for (u32 b = 0; b < 8 * kids[i].t->size; b++)
+            if ((sd[0].common[b / 64] >> (b % 64) & 1) && !(spare_of(kids[i].t, 1)[b / 64] >> (b % 64) & 1)) return bad(SWL_SPARE);
+        sd[1] = sd[0], xb[1] = xb[0];
+    }
     if (xb[0] != xb[1]) return bad(SWL_SIZE);
     swl_type *t = node(K_MULTI, ps + xb[0]);
     t->kids = kids, t->nkids = np, t->nempty = nempty, t->dynamic = (uint8_t)dynamic, t->loadable = (uint8_t)loadable;
@@ -489,18 +567,9 @@ static swl_type *multi(kid_t *kids, u32 np, u32 nempty, int dynamic) {
 
 // The type's owner decides whose rules its own bits follow, and the type's witness table confirms it: `witness_rule`
 // says which side's inhabitants the table writes (-1: neither).
-static int witness_rule(const swl_type *t, const void *md);
+static int witness_rule(swl_env *e, const swl_type *t, const void *md);
 
-// Does converting t rewrite the word its inhabitants are in?
-static int xi_word_moves(const swl_type *t) {
-    while (!t->same) {
-        if (t->kind == K_PROD) t = t->kids[t->s[SWL_ARM].provider].t;
-        else return t->kind == K_OPT;
-    }
-    return 0;
-}
-
-static swl_type *own(swl_env *e, swl_type *t, const void *md, int owner, int generic) {
+static swl_type *own(swl_env *e, swl_type *t, const void *md, int owner, int generic, int fixed) {
     if (t->kind == K_BAD) {
         if (owner != SWL_RESILIENT) return t;
         t = blob(0), t->xmode = X_HIDDEN; // native code's business; the caller sets the size
@@ -516,16 +585,17 @@ static swl_type *own(swl_env *e, swl_type *t, const void *md, int owner, int gen
     }
     // Witnesses the arm64 compiler wrote follow arm64 rules. Those of a generic type ask their arguments' witnesses, and
     // those of a generic class are the runtime's own, so they follow whatever their contents do.
-    int rule = t->first_diff != NEVER ? witness_rule(t, md) : owner == SWL_PROGRAM && !generic ? SWL_ARM : SWL_X86;
+    int rule = t->first_diff != NEVER ? witness_rule(e, t, md) : owner == SWL_PROGRAM && !generic ? SWL_ARM : SWL_X86;
     if (rule < 0 || (owner != SWL_PROGRAM && rule != SWL_X86)) return bad(SWL_WITNESS);
+    if (owner != SWL_PROGRAM) return t;
     if (rule == SWL_ARM) {
-        t->pinned = PIN_ARM, t->first_diff = NEVER;
-        if (e->through_program && t->kind == K_PROD) t->mixed = (uint8_t)xi_word_moves(t);
-        if (e->through_program && t->kind == K_OPT && xi_word_moves(t->kids[0].t)) return bad(SWL_MIXED);
-        if (!e->through_program) t->same = 1;
+        if (!e->wrap) t->same = 1;
         else if (t->kind == K_OPT) t->same = t->kids[0].t->same;
         else if (t->kind == K_MULTI) { t->same = 1; for (u32 i = 0; i < t->nkids; i++) t->same &= t->kids[i].t->same; }
-    }
+        if (t->same) t->pinned = PIN_ARM, t->first_diff = NEVER; // the program's witnesses serve native code as they are
+        else if (generic || (e->can_wrap && !e->can_wrap(md))) return bad(SWL_MIXED);
+        else t->wrapped = 1;
+    } else if (fixed) return bad(SWL_MIXED); // the witnesses pass some fields on to native ones and read others themselves
     return t;
 }
 
@@ -547,7 +617,7 @@ static vwt_t witness(const void *md) { vwt_t w; memcpy(&w, at_ptr(md, -8) + 64, 
 typedef struct frame { const void *md; struct frame *up; int depth, assumed; } frame;
 static const swl_type *type_of(swl_env *e, const void *md, frame *f);
 
-static int witness_rule(const swl_type *t, const void *md) {
+static int witness_rule(swl_env *e, const swl_type *t, const void *md) {
     typedef void store_t(void *v, u32 which, u32 empties, const void *md);
     store_t *store;
     ptr table = at_ptr(md, -8);
@@ -556,7 +626,9 @@ static int witness_rule(const swl_type *t, const void *md) {
     if (k >= xi_count(t, 0) || k >= xi_count(t, 1)) return SWL_X86; // no two rules to tell apart
     uint8_t *b = zalloc(3 * (t->size + 16));
     uint8_t *want[2] = {b + t->size + 16, b + 2 * (t->size + 16)};
+    if (e->trial) e->trial(1);
     store(b, k + 1, k + 1, md);
+    if (e->trial) e->trial(0);
     for (int side = 0; side < 2; side++) {
         xi_put(t, want[side], k, side);
         if (memcmp(b, want[side], t->size)) rule &= ~(1u << side);
@@ -599,7 +671,7 @@ static const swl_type *field_type(swl_env *e, ptr name, const void *desc, const 
             const swl_type *c = optional ? r->kids[0].t : r;
             if (c->kind != K_LEAF || c->xmode != X_REF || c->size != 8) return bad(SWL_KIND);
             swl_type *u = ref(SP_HEAP);
-            return optional ? single(u, 1) : u;
+            return optional ? single(u, 1, 0) : u;
         }
         // weak and unowned: null is the only pattern that is no value, and an Optional has used it
         swl_type *t = leaf(r->size, X_PTR, 0, 0, !optional, r->size > 8 ? SP_UNKNOWN : SP_NONE);
@@ -631,6 +703,11 @@ static const swl_type *field_type(swl_env *e, ptr name, const void *desc, const 
     int thin = thin_metatypes(md, 0);
     if (thin) return thin == 1 ? blob(0) : bad(SWL_KIND);
     return type_of(e, md, f);
+}
+
+// Does a field's type mention its context's type parameters? Without arguments the runtime can't name such a type.
+static int dependent(swl_env *e, ptr name, const void *desc) {
+    return !e->type_by_name((const char *)name, name_len(name), desc, NULL);
 }
 
 static int has_type(const swl_type *t, const void *md, int depth) {
@@ -668,11 +745,12 @@ static const swl_type *nominal(swl_env *e, const void *md, u64 kind, frame *f) {
     const void *desc = at_ptr(md, 8);
     vwt_t w = witness(md);
     const void *const *args = (const void *const *)((ptr)md + 16);
-    int owner = e->owner ? e->owner(desc) : SWL_FROZEN;
+    int owner = e->owner ? e->owner(desc, md) : SWL_FROZEN;
+    int generic = (at_u32(desc, 0) & 0x80) != 0, program = e->wrap && owner == SWL_PROGRAM && !generic, fixed = 0;
     swl_type *t = NULL;
     ptr fd = at_rel(desc, 16);
     if (kind == MD_OPTIONAL) {
-        t = single(type_of(e, args[0], f), 1), owner = SWL_FROZEN;
+        t = single(type_of(e, args[0], f), 1, 0), program = 0, owner = SWL_FROZEN;
     } else if (w.size < 8 && !fd) { // too small for a reference: same bytes on both sides
         t = blob((u32)w.size), t->xmode = X_HIDDEN, t->s[0].xi = t->s[1].xi = w.xi;
     } else if (!fd && !(kind == MD_ENUM && !(at_u32(desc, 20) & 0xffffff))) {
@@ -693,7 +771,9 @@ static const swl_type *nominal(swl_env *e, const void *md, u64 kind, frame *f) {
                 k[i].off = at_u32(md, 8 * vec + 4 * i);
                 k[i].t = nm ? field_type(e, nm, desc, args, f, NULL) : bad(SWL_NO_FIELDS);
             }
-            if (!t) t = product((u32)w.size, k, n);
+            for (u32 i = 0; i < n && !t && e->wrap && owner == SWL_PROGRAM && generic; i++)
+                if (!k[i].t->same && !dependent(e, at_rel(fd, 16 + rec * i + 4), desc)) fixed = 1;
+            if (!t) t = product((u32)w.size, k, n, program);
         }
     } else {
         u32 np = at_u32(desc, 20) & 0xffffff, dynamic = at_u32(desc, 20) >> 24, ne = at_u32(desc, 24);
@@ -718,16 +798,18 @@ static const swl_type *nominal(swl_env *e, const void *md, u64 kind, frame *f) {
             if (!in) t = bad(SWL_NO_TYPE);
             else if (!type_of(e, in, f)->same) t = bad(SWL_HEAP);
         }
+        for (u32 i = 0; i < np && !t && e->wrap && owner == SWL_PROGRAM && generic; i++)
+            if (!k[i].t->same && !(at_u32(fd, 16 + rec * i) & 1) && !dependent(e, at_rel(fd, 16 + rec * i + 4), desc)) fixed = 1;
         if (t) ;
         else if (unsure) t = bad(SWL_SPARE);
-        else if (np > 1) t = multi(k, np, ne, dynamic != 0);
-        else if (np == 1) t = ne ? single(k[0].t, ne) : product((u32)w.size, k, 1);
+        else if (np > 1) t = multi(k, np, ne, dynamic != 0, program);
+        else if (np == 1) t = ne ? single(k[0].t, ne, program) : product((u32)w.size, k, 1, program);
         else if (!w.xi && w.size) t = blob((u32)w.size); // a C enum: any integer may turn up
         else t = small_int((u32)w.size, total, total > 1 ? log2up(total) : 0);
     }
     if (kind != MD_OPTIONAL && (at_u32(desc, 0) & 0x80) && (w.flags & VW_NONPOD) && t->kind != K_BAD && owner != SWL_RESILIENT)
         if (args_hidden(e, desc, 28, args, t, f)) t = bad(SWL_HEAP);
-    t = own(e, t, md, owner, (at_u32(desc, 0) & 0x80) != 0);
+    t = own(e, t, md, owner, generic, fixed);
     if (t->xmode == X_HIDDEN && t->kind == K_LEAF) {
         swl_type *b = blob((u32)w.size);
         b->xmode = X_HIDDEN, b->s[0].xi = b->s[1].xi = w.xi, b->pinned = t->pinned;
@@ -748,8 +830,8 @@ static swl_type *class_ref(swl_env *e, const void *md, frame *f) {
         else off = 8 * (fl >> 16 & (1u << 12) ? -(long)at_u32(desc, 24) : (long)at_u32(desc, 28) - (long)at_u32(desc, 32));
         if (!off || args_hidden(e, desc, 44, (const void *const *)((ptr)md + off), NULL, f)) return bad(SWL_HEAP);
     }
-    int owner = e->owner ? e->owner(desc) : SWL_FROZEN;
-    return own(e, ref(SP_HEAP), md, owner == SWL_PROGRAM ? SWL_PROGRAM : SWL_FROZEN, 0); // a reference's layout is never hidden
+    int owner = e->owner ? e->owner(desc, md) : SWL_FROZEN;
+    return own(e, ref(SP_HEAP), md, owner == SWL_PROGRAM ? SWL_PROGRAM : SWL_FROZEN, 0, 0); // a reference's layout is never hidden
 }
 
 static const swl_type *build(swl_env *e, const void *md, frame *f) {
@@ -763,7 +845,7 @@ static const swl_type *build(swl_env *e, const void *md, frame *f) {
         u32 n = at_u32(md, 8);
         kid_t *k = zalloc(n * sizeof *k);
         for (u32 i = 0; i < n; i++) k[i].t = type_of(e, at_ptr(md, 24 + 16 * i), f), k[i].off = at_u32(md, 32 + 16 * i);
-        return product((u32)witness(md).size, k, n);
+        return product((u32)witness(md).size, k, n, 0);
     }
     case MD_FUNCTION:
         fl = at_u32(md, 8) >> 16 & 0xff;
@@ -902,9 +984,9 @@ const swl_type *swl_parse(swl_env *e, const char **s) {
     case 'u': { swl_type *t = leaf(a, X_PTR, 0, 0, b, SP_NONE); t->loadable = 0; return t; }
     case 'c': case 't': return class_any(a, c == 't' ? SP_HEAP : SP_NONE);
     case 'a': return opaque_any(a);
-    case 's': return product(a, k, n);
-    case 'o': return single(k[0].t, a);
-    case 'm': case 'd': return multi(k, n, a, c == 'd');
+    case 's': return product(a, k, n, 0);
+    case 'o': return single(k[0].t, a, 0);
+    case 'm': case 'd': return multi(k, n, a, c == 'd', 0);
     case '?': { swl_type *t = blob(a); t->xmode = X_HIDDEN; return t; }
     }
     return bad(SWL_KIND);
