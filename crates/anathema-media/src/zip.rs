@@ -110,7 +110,8 @@ impl<'a> Zip<'a> {
 
     pub fn read(&self, name: &str) -> Result<Vec<u8>> {
         let e = self.find(name).with_context(|| format!("{name} is not in the archive"))?.clone();
-        let mut v = Vec::with_capacity(e.size as usize);
+        // the size is what the archive says of itself: room for a usual member, more as the bytes come
+        let mut v = Vec::with_capacity(e.size.min(16 << 20) as usize);
         self.reader(&e)?.read_to_end(&mut v)?;
         Ok(v)
     }
