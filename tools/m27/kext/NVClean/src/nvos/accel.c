@@ -526,6 +526,16 @@ int nvc_accel_zcull_info(nvc_accel_conn *c, struct agpu_zcull_info *o)
     return AGPU_OK;     /* ctxsw_size 0: no zcull context switching (as nouveau reports without it) */
 }
 
+uint64_t nvc_accel_vram(void)
+{
+    nvc_accel_conn *c;
+    uint64_t v = 0;
+    if (nvc_accel_open(&c)) return 0;
+    if (nvc_accel_getparam(c, AGPU_PARAM_FB_SIZE, &v)) v = 0;
+    nvc_accel_close(c);
+    return v;
+}
+
 /* ---- connections ------------------------------------------------------------------------------------------------------ */
 int nvc_accel_open(nvc_accel_conn **out)
 {
@@ -1150,6 +1160,7 @@ void nvc_accel_chan_dump(nvc_accel_chan *ch, const char *why)
                u->s.fault[3], u->s.fault[2], u->s.fault[4], u->s.fault[5]);
         if (u->s.ramfc) {
             /* gb100/dev_ram.h: GP_BASE words 36 and 37, GP_GET 38. Current while the channel is off its PBDMA */
+            if (nvc_r->mmu_ver == 3)     /* the older layouts are not published: only the words */
             mk_log("stuck: saved host context at 0x%llx: GP_GET %u, GP_BASE 0x%08x 0x%08x", (unsigned long long)u->s.ramfc, u->s.fc[38],
                    u->s.fc[37], u->s.fc[36]);
             dumpWords("RAMFC", u->s.fc, 64);
