@@ -1829,27 +1829,156 @@ void aot_ffi_closure_alloc(cpu_t *c, u64 target) {
     aot_call_generic(c, target);
 }
 
-/* gss_OID_desc is {u32 length; void *elements} under #pragma pack(2) on x86_64 only (gssapi.h): elements at offset 4
- * there, at 8 on arm64. `args` has a bit for each argument that points at one. An arm64 one is replaced by a packed
- * copy; GSS copies what it keeps, so the copy need not outlive the call.
- * An OID the x86 library handed out or exports (GSS_C_NT_*) is packed already and comes through here too. The 8 bytes
- * at offset 4 tell them apart: a pointer if packed; on arm64 the padding and the low half of the pointer, which is no
- * user address above __PAGEZERO (4 GB) unless that half is below 0x8000, in the first pages of a 4 GB block. */
-void aot_gss_oid(cpu_t *c, u64 target, u32 args) {
-    u8 packed[8][12];
-    for (int i = 0; i < 8 && !aot_is_entry(target); i++) {
-        const u8 *oid = (const u8 *)c->x[i];
-        u64 at4;
-        if (!(args >> i & 1) || !oid)
-            continue;
-        memcpy(&at4, oid + 4, 8);
-        if (at4 >= 1ull << 32 && at4 < 1ull << 47)
-            continue;
-        memcpy(packed[i], oid, 4);
-        memcpy(packed[i] + 4, oid + 8, 8);
-        c->x[i] = (u64)packed[i];
+/* ---- GSS-API structs ----
+ * gssapi.h has them under #pragma pack(2) on x86_64 only: gss_OID_desc {u32 length; void *elements} has its elements at
+ * offset 4 there and at 8 on arm64, the OIDs of a gss_OID_set {size_t count; gss_OID elements} lie 12 or 16 bytes apart,
+ * and channel bindings and gss_iov_buffer_desc {u32 type; gss_buffer_desc} are packed too (gss_buffer_desc is the same).
+ * What arm code passes is replaced by a packed copy for the call (GSS copies what it keeps), and an OID or a set it gets
+ * back by one it can walk. Sets on this side always have the arm layout, whoever made them, so the functions that make,
+ * extend, search and free one are done here.
+ * An OID the x86 library exports (GSS_C_NT_*) is packed already and comes through here too. The 8 bytes at offset 4 tell
+ * them apart: a pointer if packed; on arm64 the padding and the low half of the pointer, which is no user address above
+ * __PAGEZERO (4 GB) unless that half is below 0x8000, in the first pages of a 4 GB block. */
+typedef struct { u32 len; u8 *el; } gss_oid;
+typedef struct { u64 count; gss_oid *el; } gss_set;
+enum { GSS_OID_IN = 1, GSS_SET_IN, GSS_OID_OUT, GSS_SET_OUT, GSS_CB_IN, GSS_IOV /* its count is the next argument */ };
+
+static gss_oid gss_read(const void *p) {
+    u64 at4;
+    gss_oid o;
+    memcpy(&at4, (const u8 *)p + 4, 8);
+    if (at4 >= 1ull << 32 && at4 < 1ull << 47) memcpy(&o.len, p, 4), o.el = (u8 *)at4;
+    else memcpy(&o, p, sizeof o);
+    return o;
+}
+static void gss_pack(u8 *to, gss_oid o) {
+    memcpy(to, &o.len, 4);
+    memcpy(to + 4, &o.el, 8);
+}
+static int gss_same(gss_oid a, gss_oid b) { return a.len == b.len && !memcmp(a.el, b.el, a.len); }
+static int gss_append(gss_set *s, gss_oid o) {
+    gss_oid *n = realloc(s->el, (s->count + 1) * sizeof *n);
+    u8 *e = malloc(o.len + 1);
+    if (n) s->el = n;
+    if (!n || !e) { free(e); return 0; }
+    memcpy(e, o.el, o.len);
+    n[s->count++] = (gss_oid){o.len, e};
+    return 1;
+}
+/* the library's OIDs are constants or interned: one copy of each, never freed */
+static gss_oid *gss_intern(const u8 *p) {
+    typedef struct ent { gss_oid o; struct ent *next; } ent;
+    static ent *_Atomic all;
+    gss_oid o = {0, NULL};
+    memcpy(&o.len, p, 4);
+    memcpy(&o.el, p + 4, 8);
+    for (ent *e = all; e; e = e->next)
+        if (gss_same(e->o, o)) return &e->o;
+    ent *n = malloc(sizeof *n + o.len);
+    if (!n) return NULL;
+    n->o = (gss_oid){o.len, memcpy(n + 1, o.el, o.len)};
+    n->next = all;
+    while (!__c11_atomic_compare_exchange_weak(&all, &n->next, n, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+    return &n->o;
+}
+
+/* args: 4 bits for each argument, GSS_OID_IN ... */
+void aot_gss(cpu_t *c, u64 target, u64 args) {
+    u64 *slot[16], old[16], out[16] = {0};
+    void *tmp[16] = {0};
+    if (aot_is_entry(target)) {
+        aot_call_generic(c, target);
+        return;
     }
+    for (int i = 0; i < 16; i++) {
+        slot[i] = i < 8 ? &c->x[i] : (u64 *)c->sp + (i - 8); /* those on the stack are all pointers, 8 bytes each */
+        u32 k = args >> 4 * i & 15;
+        if (!k || !(old[i] = *slot[i])) continue;
+        const u8 *p = (const u8 *)old[i];
+        if (k == GSS_OID_IN) {
+            if ((tmp[i] = malloc(12))) gss_pack(tmp[i], gss_read(p));
+        } else if (k == GSS_SET_IN) {
+            const gss_set *s = (const gss_set *)p;
+            u8 *t = tmp[i] = malloc(16 + 12 * s->count);
+            if (!t) continue;
+            u64 el = (u64)t + 16;
+            memcpy(t, &s->count, 8);
+            memcpy(t + 8, &el, 8);
+            for (u64 n = 0; n < s->count; n++) gss_pack(t + 16 + 12 * n, s->el[n]);
+        } else if (k == GSS_CB_IN) { /* {u32, buffer, u32, buffer, buffer} */
+            u8 *t = tmp[i] = malloc(56);
+            if (!t) continue;
+            memcpy(t, p, 4);
+            memcpy(t + 4, p + 8, 20);
+            memcpy(t + 24, p + 32, 32);
+        } else if (k == GSS_IOV) {
+            u32 n = (u32)(i < 7 ? c->x[i + 1] : *(u64 *)c->sp);
+            u8 *t = tmp[i] = malloc(20 * (u64)n + 1);
+            for (u32 j = 0; t && j < n; j++) memcpy(t + 20 * j, p + 24 * j, 4), memcpy(t + 20 * j + 4, p + 24 * j + 8, 16);
+        } else {
+            *slot[i] = (u64)&out[i];
+            continue;
+        }
+        if (tmp[i]) *slot[i] = (u64)tmp[i];
+    }
+    u64 sp = c->sp;
+    u32 niov[16] = {0};
+    for (int i = 0; i < 15; i++)
+        if ((args >> 4 * i & 15) == GSS_IOV) niov[i] = (u32)*slot[i + 1];
     aot_call_generic(c, target);
+    for (int i = 0; i < 16; i++) {
+        u32 k = args >> 4 * i & 15;
+        if (!k || !old[i]) continue;
+        if (i >= 8) ((u64 *)sp)[i - 8] = old[i];
+        if (k == GSS_IOV && tmp[i])
+            for (u32 j = 0; j < niov[i]; j++)
+                memcpy((u8 *)old[i] + 24 * j, (u8 *)tmp[i] + 20 * j, 4), memcpy((u8 *)old[i] + 24 * j + 8, (u8 *)tmp[i] + 20 * j + 4, 16);
+        if (k == GSS_OID_OUT) *(u64 *)old[i] = out[i] ? (u64)gss_intern((const u8 *)out[i]) : 0;
+        if (k == GSS_SET_OUT) {
+            gss_set *s = NULL;
+            if (out[i] && (s = calloc(1, sizeof *s))) {
+                u64 n = *(u64 *)out[i];
+                const u8 *e = *(const u8 **)(out[i] + 8);
+                for (u64 j = 0; j < n; j++, e += 12) {
+                    gss_oid o;
+                    memcpy(&o.len, e, 4);
+                    memcpy(&o.el, e + 4, 8);
+                    gss_append(s, o);
+                }
+            }
+            u32 (*rel)(u32 *, u64 *) = (u32 (*)(u32 *, u64 *))dlsym(RTLD_DEFAULT, "gss_release_oid_set");
+            u32 minor;
+            if (out[i] && rel) rel(&minor, &out[i]);
+            *(gss_set **)old[i] = s;
+        }
+        free(tmp[i]);
+    }
+}
+
+/* gss_create_empty_oid_set (0), gss_add_oid_set_member (1), gss_test_oid_set_member (2), gss_release_oid_set (3) */
+void aot_gss_set(cpu_t *c, u64 target, u32 how) {
+    u32 *minor = (u32 *)c->x[0], bad = 0;
+    if (aot_is_entry(target)) {
+        aot_call_generic(c, target);
+        return;
+    }
+    gss_set **ps = (gss_set **)c->x[how == 0 || how == 3 ? 1 : 2], *s = how == 0 || !ps ? NULL : how == 2 ? (gss_set *)ps : *ps;
+    int has = 0;
+    if (how == 1 || how == 2) {
+        gss_oid o = gss_read((const void *)c->x[1]);
+        for (u64 i = 0; s && i < s->count; i++) has |= gss_same(s->el[i], o);
+        if (how == 2) *(int *)c->x[3] = has;
+        else if (!has) bad = !s || !gss_append(s, o);
+    } else if (how == 0) {
+        bad = !(*ps = calloc(1, sizeof **ps));
+    } else if (s) {
+        for (u64 i = 0; i < s->count; i++) free(s->el[i].el);
+        free(s->el);
+        free(s);
+        *ps = NULL;
+    }
+    if (minor) *minor = bad ? ENOMEM : 0;
+    c->x[0] = bad ? 13u << 16 : 0; /* GSS_S_FAILURE */
 }
 
 /* ---- CoreMIDI packet lists ----

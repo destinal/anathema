@@ -400,9 +400,10 @@ pub enum Kind {
     /// a SecureTransport call with an `SSLCipherSuite` array or pointer: 16 bits wide on arm64, 32 on x86_64; the
     /// runtime (aot_ssl_cipher) converts through a buffer of the x86_64 width. The number: which arguments (see there)
     SslCipher(u8),
-    /// a GSS-API call that takes a `gss_OID`: the struct is packed on x86_64 only (see GSS_OID). The number: a bit for
-    /// each such argument (rt aot_gss_oid)
-    GssOid(u8),
+    /// a GSS-API call with structs that are packed on x86_64 only: 4 bits for each argument (see GSS, rt aot_gss)
+    Gss(u64),
+    /// a GSS-API function that makes, extends, searches or frees an OID set: done by the runtime (rt aot_gss_set)
+    GssSet(u8),
     /// a libsystem_m fe* function: arm64's FE_* values and fenv_t differ from x86_64's, so the runtime implements it
     /// (aot_fenv, on MXCSR). The number: which one, in FENV order
     Fenv(u8),
@@ -459,28 +460,48 @@ fn swift_stack(params: &str) -> Vec<(u16, u16, u16)> {
     out
 }
 
-/// GSS-API functions that take a `gss_OID`, with a bit for each argument that is one (bit n: argument n).
-/// `gss_OID_desc` ({u32 length; void *elements}) is under `#pragma pack(2)` on x86_64 only (gssapi.h): the pointer is at
-/// offset 4 there and at 8 on arm64. sshd-auth crashed on every connection in gss_test_oid_set_member. Signatures from
-/// Apple's published Heimdal. Not covered: OID sets a program builds or walks itself, channel bindings, OIDs the
-/// library returns (KNOWN-ISSUES E7).
-const GSS_OID: &[(&str, u8)] = &[
-    ("gss_add_cred", 1 << 3),
-    ("gss_add_oid_set_member", 1 << 1),
-    ("gss_canonicalize_name", 1 << 2),
-    ("gss_display_status", 1 << 3),
-    ("gss_import_name", 1 << 2),
-    ("gss_init_sec_context", 1 << 4),
-    ("gss_inquire_cred_by_mech", 1 << 2),
-    ("gss_inquire_cred_by_oid", 1 << 2),
-    ("gss_inquire_names_for_mech", 1 << 1),
-    ("gss_inquire_sec_context_by_oid", 1 << 2),
-    ("gss_oid_equal", 1 << 0 | 1 << 1),
-    ("gss_oid_to_name", 1 << 0),
-    ("gss_oid_to_str", 1 << 1),
-    ("gss_set_sec_context_option", 1 << 2),
-    ("gss_test_oid_set_member", 1 << 1),
+/// GSS-API functions with structs in memory (gssapi.h packs them on x86_64 only), a letter for each argument:
+/// o an OID, s an OID set, c channel bindings, i iov buffers (their count is the next argument); O and S: an OID and a
+/// set the function returns through a pointer. Seen in sshd-auth: signal 11 in gss_test_oid_set_member.
+const GSS: &[(&str, &str)] = &[
+    ("gss_accept_sec_context", "....c.O"),
+    ("gss_acquire_cred", "...s..S"),
+    ("gss_acquire_cred_with_password", "....s..S"),
+    ("gss_add_cred", "...o....S"),
+    ("gss_canonicalize_name", "..o"),
+    ("gss_display_mech_attr", ".o"),
+    ("gss_display_name", "...O"),
+    ("gss_display_status", "...o"),
+    ("gss_get_mic_iov", "...i"),
+    ("gss_get_mic_iov_length", "...i"),
+    ("gss_import_name", "..o"),
+    ("gss_indicate_mechs", ".S"),
+    ("gss_indicate_mechs_by_attrs", ".sssS"),
+    ("gss_init_sec_context", "....o..c.O"),
+    ("gss_inquire_attrs_for_mech", ".oSS"),
+    ("gss_inquire_context", ".....O"),
+    ("gss_inquire_cred", ".....S"),
+    ("gss_inquire_cred_by_mech", "..o"),
+    ("gss_inquire_cred_by_oid", "..o"),
+    ("gss_inquire_mechs_for_name", "..S"),
+    ("gss_inquire_names_for_mech", ".oS"),
+    ("gss_inquire_sec_context_by_oid", "..o"),
+    ("gss_oid_equal", "oo"),
+    ("gss_oid_to_name", "o"),
+    ("gss_oid_to_str", ".o"),
+    ("gss_release_iov_buffer", ".i"),
+    ("gss_set_sec_context_option", "..o"),
+    ("gss_unwrap_iov", "....i"),
+    ("gss_verify_mic_iov", "...i"),
+    ("gss_wrap_iov", ".....i"),
+    ("gss_wrap_iov_length", ".....i"),
 ];
+const GSS_SET: &[&str] = &["gss_create_empty_oid_set", "gss_add_oid_set_member", "gss_test_oid_set_member", "gss_release_oid_set"];
+
+/// Such a string as aot_gss takes it: the letter's place in "osOSci", from 1, 4 bits each
+fn gss_args(l: &str) -> u64 {
+    l.chars().enumerate().filter(|a| a.1 != '.').map(|(i, a)| ("osOSci".find(a).unwrap() as u64 + 1) << (4 * i)).sum()
+}
 
 /// SecureTransport functions that pass `SSLCipherSuite` values by address (Security/CipherSuite.h: uint16_t on arm64
 /// macOS, uint32_t on x86_64), with how aot_ssl_cipher converts them. By value (sec_protocol_options_add_tls_ciphersuite,
@@ -946,8 +967,11 @@ pub fn classify(name: &str) -> Kind {
     if let Some(&(_, how)) = SSL_CIPHER.iter().find(|e| e.0 == b) {
         return Kind::SslCipher(how);
     }
-    if let Some(&(_, args)) = GSS_OID.iter().find(|e| e.0 == b) {
-        return Kind::GssOid(args);
+    if let Some(&(_, args)) = GSS.iter().find(|e| e.0 == b) {
+        return Kind::Gss(gss_args(args));
+    }
+    if let Some(how) = GSS_SET.iter().position(|&f| f == b) {
+        return Kind::GssSet(how as u8);
     }
     if let Some(&(_, f)) = RT_FN.iter().find(|e| e.0 == b) {
         return Kind::Rt(f);
@@ -1140,7 +1164,7 @@ pub(crate) fn icsig_entries() -> Vec<(&'static str, String)> {
 pub fn emit(imports: &[(usize, String)]) -> (String, String) {
     let mut s = String::from("\t.intel_syntax noprefix\n\t.text\n");
     let mut c = String::from(
-        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_valist(cpu_t *c, u64 target, u32 k, u32 flavor);\nvoid aot_call_vafmt(cpu_t *c, u64 fn, u32 n, u32 flavor);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_sret_callbacks(cpu_t *c);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_longjmp(cpu_t *c, u32 how) __attribute__((noreturn));\nvoid aot_pthread_stack(cpu_t *c, u64 target, u32 how);\nvoid aot_get_imp(cpu_t *c, u64 target, u32 how);\nvoid aot_jit_call(cpu_t *c, u64 target, u32 how);\nvoid aot_midi(cpu_t *c, u64 target, u32 how);\nvoid aot_tlv(cpu_t *c);\nvoid aot_ssl_cipher(cpu_t *c, u64 target, u32 how);\nvoid aot_gss_oid(cpu_t *c, u64 target, u32 args);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
+        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_valist(cpu_t *c, u64 target, u32 k, u32 flavor);\nvoid aot_call_vafmt(cpu_t *c, u64 fn, u32 n, u32 flavor);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_sret_callbacks(cpu_t *c);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_longjmp(cpu_t *c, u32 how) __attribute__((noreturn));\nvoid aot_pthread_stack(cpu_t *c, u64 target, u32 how);\nvoid aot_get_imp(cpu_t *c, u64 target, u32 how);\nvoid aot_jit_call(cpu_t *c, u64 target, u32 how);\nvoid aot_midi(cpu_t *c, u64 target, u32 how);\nvoid aot_tlv(cpu_t *c);\nvoid aot_ssl_cipher(cpu_t *c, u64 target, u32 how);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
     );
     for (i, name) in imports {
         let kind = classify(name);
@@ -1175,8 +1199,11 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
             Kind::SslCipher(how) => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_ssl_cipher(c, (u64)t_{i}, {how}); }}", quote(name));
             }
-            Kind::GssOid(args) => {
-                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_gss_oid(c, (u64)t_{i}, {args}); }}", quote(name));
+            Kind::Gss(args) => {
+                let _ = writeln!(c, "void aot_gss(cpu_t *c, u64 target, u64 args); void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_gss(c, (u64)t_{i}, {args}ull); }}", quote(name));
+            }
+            Kind::GssSet(how) => {
+                let _ = writeln!(c, "void aot_gss_set(cpu_t *c, u64 target, u32 how); void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_gss_set(c, (u64)t_{i}, {how}); }}", quote(name));
             }
             Kind::Rt(f) => {
                 let _ = writeln!(c, "void {f}(cpu_t *c, u64 target); void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); {f}(c, (u64)t_{i}); }}", quote(name));
@@ -1664,10 +1691,11 @@ mod va_tests {
         assert!(FMT_FAMILY.windows(2).all(|w| w[0].0 < w[1].0));
         // CoreMIDI packet lists: arm64 spaces the packets out to 4 bytes
         assert!(matches!(classify("_MIDISend"), Kind::Midi(0)));
-        assert!(matches!(classify("_gss_test_oid_set_member"), Kind::GssOid(0b10)));
-        assert!(matches!(classify("_gss_oid_equal"), Kind::GssOid(0b11)));
-        assert!(matches!(classify("_gss_init_sec_context"), Kind::GssOid(0b10000)));
-        assert!(!matches!(classify("_gss_indicate_mechs"), Kind::GssOid(_)));
+        // GSS-API: OIDs, sets and channel bindings are packed on x86_64 only
+        assert!(matches!(classify("_gss_test_oid_set_member"), Kind::GssSet(2)));
+        assert!(matches!(classify("_gss_oid_equal"), Kind::Gss(0x11)));
+        assert!(matches!(classify("_gss_init_sec_context"), Kind::Gss(0x30_5001_0000)));
+        assert!(matches!(classify("_gss_wrap"), Kind::Generic));
         assert!(matches!(classify("_MIDIPacketListAdd"), Kind::Midi(2)));
         assert!(matches!(classify("_MIDIInputPortCreateWithBlock"), Kind::Midi(5)));
         assert!(matches!(classify("_MIDISendEventList"), Kind::Generic));
