@@ -170,6 +170,11 @@ def collect(out):
             hit = None
             if k:
                 hit = events.get(k) or next((e for (p2, q2), e in events.items() if q2 == k[1] and (p2 or "").startswith(prog[:15])), None)
+                # the kernel's name can differ from the report's altogether (Maps' report, serial "MapsAppKitBundle",
+                # one pid in r3-venus1): a report of the same pid with no serial line yet is the same crash
+                if not hit:
+                    same = [e for (_, q2), e in events.items() if q2 == k[1] and not e.get("serial") and e["kind"] != "corpse-dropped"]
+                    hit = same[0] if len(same) == 1 else None
             if hit:
                 hit["serial"] = s
             else:

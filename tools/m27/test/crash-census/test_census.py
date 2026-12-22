@@ -31,8 +31,11 @@ class CensusTest(unittest.TestCase):
         (sys_ / "Retired" / "mds-2026-12-21-100000.ips").write_text(ips("mds", 113, "SIGABRT", abort))
         (sys_ / "Finder-2026-12-21-100100.ips").write_text(
             ips("Finder", 400, "SIGSEGV", [{"imageIndex": 2, "imageOffset": 0x1234}]))
+        (sys_ / "Maps-2026-12-21-100200.ips").write_text(
+            ips("Maps", 1270, "SIGSEGV", [{"imageIndex": 1, "imageOffset": 0x99}]))
         (o / "serial.log").write_text(
             "boot\n"
+            "m27aot-crash[MapsAppKitBundle:1270 uid 501] SIGSEGV(11) pc c+2041b73a7 addr 0\n"
             "m27aot-crash[mds:113 uid 0] SIGABRT(6) pc c+36407f6 addr 7ff807c907f6 arm-lr a+16a3f4\n"
             "  [113] bt c+367ea9b < c+37183f8 < i+90a825\n"
             "m27aot-crash[icdd:430 uid 501] SIGSEGV(11) pc c+9025700 addr 0 arm-lr a+3944\n"
@@ -61,8 +64,10 @@ class CensusTest(unittest.TestCase):
         self.assertIn("Finder | SIGSEGV | Finder+1234", sigs)
         # a crash the kernel dropped (too many corpses) still counts
         self.assertTrue(any(e["kind"] == "corpse-dropped" and e["pid"] == 630 for e in evs))
-        self.assertEqual(len(evs), 5)
-        self.assertEqual(len(reports), 3)
+        # a serial line under another name than the report's, same pid: one crash
+        self.assertEqual([e["proc"] for e in evs if e["pid"] == 1270], ["Maps"])
+        self.assertEqual(len(evs), 6)
+        self.assertEqual(len(reports), 4)
         self.assertEqual(panics, [])
         hows = {(x["svc"], x["how"]) for x in exits}
         self.assertIn(("com.apple.icdd", "crashed"), hows)
