@@ -379,6 +379,9 @@ static void aot_crash(int sig, siginfo_t *si, void *uc_) {
     /* backtrace() from the handler loses the faulting frame: name it and walk its rbp chain */
     u64 shi = (u64)pthread_get_stackaddr_np(pthread_self());
     u64 slo = shi - pthread_get_stacksize_np(pthread_self());
+    stack_t alt;
+    if (!sigaltstack(NULL, &alt) && uc->uc_mcontext->__ss.__rsp - (u64)alt.ss_sp < alt.ss_size) /* it crashed in a handler */
+        slo = (u64)alt.ss_sp, shi = slo + alt.ss_size;
     u64 fr[14];
     int nf = 0;
     {
