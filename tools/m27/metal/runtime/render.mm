@@ -1388,11 +1388,11 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
                       beforeStages:(MTLRenderStages)b {}
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)s { [_cb fenceUpdated:(AnaFence *)f]; }
 - (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)s { [_cb fenceWaited:(AnaFence *)f]; }
-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u { if (r) [_cb keepObject:r]; }
-- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s { if (r) [_cb keepObject:r]; }
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u { [_cb useIndirect:r usage:u]; }
+- (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u stages:(MTLRenderStages)s { [_cb useIndirect:r usage:u]; }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained *)r count:(NSUInteger)n usage:(MTLResourceUsage)u
 {
-	for (NSUInteger i = 0; i < n; i++) if (r[i]) [_cb keepObject:r[i]];
+	for (NSUInteger i = 0; i < n; i++) [_cb useIndirect:r[i] usage:u];
 }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained *)r count:(NSUInteger)n usage:(MTLResourceUsage)u stages:(MTLRenderStages)s
 {

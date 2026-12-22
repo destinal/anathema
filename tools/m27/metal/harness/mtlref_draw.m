@@ -576,6 +576,34 @@ static void arguments(void)
 	}
 }
 
+// textures over a buffer, read and written only through an argument buffer: the buffer's bytes must be seen, and changed
+static void indirectLinear(void)
+{
+	for (int w = 0; w < 2; w++) {
+		if (!begin("args.linear.%s", w ? "write" : "read")) continue;
+		NSString *src = @"struct A { texture2d<float> r; texture2d<float, access::write> w; };\n"
+			"kernel void ab(const device A *a [[buffer(0)]], device float4 *o [[buffer(1)]], uint2 p [[thread_position_in_grid]]) { o[p.y * 4 + p.x] = a->r.read(p); }\n"
+			"kernel void aw(const device A *a [[buffer(0)]], uint2 p [[thread_position_in_grid]]) { a->w.write(float4(p.x, p.y, 1, 3) / 5, p); }\n";
+		id<MTLBuffer> back = buf(NULL, 1024);
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
+		td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+		id<MTLTexture> t = [back newTextureWithDescriptor:td offset:0 bytesPerRow:256];
+		if (!t) { note(@"no texture"); continue; }
+		for (int i = 0; i < 1024; i++) ((uint8_t *)back.contents)[i] = (uint8_t)(i * 7 + i / 256);
+		MTLResourceID ids[2] = {t.gpuResourceID, t.gpuResourceID};
+		id<MTLBuffer> o = buf(NULL, 256);
+		id<MTLComputePipelineState> p = kern(src, w ? @"aw" : @"ab");
+		if (!p) continue;
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+		[e setComputePipelineState:p]; [e setBuffer:buf(ids, 16) offset:0 atIndex:0]; [e setBuffer:o offset:0 atIndex:1];
+		[e useResource:t usage:w ? MTLResourceUsageWrite : MTLResourceUsageRead];
+		[e dispatchThreads:MTLSizeMake(4, 4, 1) threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];
+		[e endEncoding];
+		if (finish(cb)) emit("", w ? "u8:1" : "f32:1e-5", w ? back.contents : o.contents, w ? 1024 : 256);
+	}
+}
+
 void drawGroups(void)
 {
 	blending();
@@ -583,4 +611,5 @@ void drawGroups(void)
 	raster();
 	draws();
 	arguments();
+	indirectLinear();
 }

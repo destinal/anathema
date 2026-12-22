@@ -263,7 +263,7 @@ struct AnaSlot {
 - (void)waitForFence:(id<MTLFence>)f { [_cb fenceWaited:(AnaFence *)f]; }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u
 {
-	if ([(NSObject *)r isKindOfClass:[AnaBuffer class]]) [_cb keepBuffer:(AnaBuffer *)r];
+	[_cb useIndirect:r usage:u];
 }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained *)r count:(NSUInteger)n usage:(MTLResourceUsage)u
 {
@@ -978,6 +978,20 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder { return nil; }
 - (void)pushDebugGroup:(NSString *)s {}
 - (void)popDebugGroup {}
+// a resource the shaders reach through an argument buffer: like a bound one, a texture over a surface or a buffer takes
+// its contents from there first and gives them back when written
+- (void)useIndirect:(id<MTLResource>)r usage:(MTLResourceUsage)u
+{
+	if (!r) return;
+	if ([(NSObject *)r isKindOfClass:[AnaBuffer class]]) {
+		[self keepBuffer:(AnaBuffer *)r];
+		return;
+	}
+	[self keepObject:r];
+	if (![(NSObject *)r isKindOfClass:[AnaTexture class]] || !((AnaTexture *)r).hasSurface) return;
+	[self useTexture:(AnaTexture *)r];
+	if (u & MTLResourceUsageWrite) [self wroteTexture:(AnaTexture *)r];
+}
 - (void)useResidencySet:(id<MTLResidencySet>)s { [self keepObject:s]; }
 - (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained *)s count:(NSUInteger)n {}
 
