@@ -2046,7 +2046,7 @@ mod uefi_app {
         let hypervisor = unsafe { core::arch::x86_64::__cpuid(1) }.ecx & (1 << 31) != 0;
         let args = with_vm_lock_timeout(&args, hypervisor);
         // a command line set at the console's start stop replaces it as it is
-        let mut args = match xcon::with_state(|xb| {
+        let args = match xcon::with_state(|xb| {
             if xb.args_dirty {
                 xb.args_dirty = false;
                 xb.args.clone()
@@ -2075,7 +2075,7 @@ mod uefi_app {
         } else {
             fwcfg::Probe::NotQemu
         };
-        let (args, fwcfg_note) = fwcfg::with_scanout_arg(&args, &fwcfg_probe);
+        let (mut args, fwcfg_note) = fwcfg::with_scanout_arg(&args, &fwcfg_probe);
         println!("{}", fwcfg_note);
         let mut want_csr_internal = args.split_whitespace().any(|a| a == "anxcsrint=1");
         // \anathema\xwatchdog: panic this many seconds after the kernel starts, for runs that stall without one
