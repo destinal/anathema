@@ -6,7 +6,8 @@
 
 A program has a dozen functions with random signatures (narrow and wide integers, floats, structs and vectors by value and by
 pointer, varargs, callbacks) and bodies, some in a second image that is translated too, and prints a hash after each call.
-Undefined behaviour doesn't matter: it is the same arm64 code on both sides, so all that has to hold is that it is
+Undefined behaviour mostly doesn't matter: it is the same arm64 code on both sides. But the compiler may leave whatever a
+register holds as the result (a constant float out of an integer's range), and the program has to be
 deterministic: no addresses, no uninitialised memory, no NaN bits (arm64 and SSE have other default NaNs) in a hash,
 and no copysign, which could take the sign of one.
 A program that differs is cut down statement by statement and written to DIR (default ./mismatch) with its flags."""
@@ -46,6 +47,8 @@ typedef int16_t vs8 __attribute__((vector_size(16)));
 typedef float vf2 __attribute__((vector_size(8)));
 EXT uint64_t H; EXT int depth; EXT volatile int vol; EXT int64_t gi[16]; EXT double gd[16]; EXT uint8_t gb[64];
 EXT int va_int(int n, ...); EXT double va_mix(const char *f, ...);
+/* a conversion the compiler can't work out itself: out of range, it would take any register for the result */
+static inline double f2i(double d) { __asm__("" : "+w"(d)); return d; }
 static inline void hi(uint64_t v) { H = (H ^ v) * 1099511628211u; H ^= H >> 31; }
 static inline void hd(double d) { union { double d; uint64_t u; } x = {d}; volatile uint64_t u = x.u; hi((u & 0x7fffffffffffffffull) > 0x7ff0000000000000ull ? 7 : u); }
 '''
@@ -132,6 +135,9 @@ class G:
         c += [('gi[%s]' % self.idx(16), ('i', 'int64_t')), ('gd[%s]' % self.idx(16), ('f', 'double')), ('gb[%s]' % self.idx(64), ('i', 'uint8_t'))]
         return self.r.choice(c)
 
+    def conv(self, t, e, f):
+        return '(%s)f2i(%s)' % (t[1], e) if t[0] == 'i' and f[0] == 'f' else '(%s)%s' % (t[1], e)
+
     def ex(self, t, d):
         """An expression of type t."""
         r = self.r
@@ -152,13 +158,15 @@ class G:
             fl = t[1] in ('vf4', 'vd2', 'vf2')
             return '(%s %s %s)' % (a, r.choice('+-*' if fl else '+-*&|^'), b)
         x = r.random()
-        if d > 3 or x < 0.2: return '(%s)%s' % (t[1], self.scalar()[0])
+        if d > 3 or x < 0.2: return self.conv(t, *self.scalar())
         if x < 0.27: return self.lit(t)
         if x < 0.33:
             f = [f for f in self.funcs if f[1] and f[1][0] in 'if']
-            if f: return '(%s)%s' % (t[1], self.call(r.choice(f), d + 1))
+            if f:
+                f = r.choice(f)
+                return self.conv(t, self.call(f, d + 1), f[1])
         if x < 0.36: return '(%s)va_int(%s)' % (t[1], self.vaint(d))
-        if x < 0.39: return '(%s)%s' % (t[1], self.vamix(d))
+        if x < 0.39: return self.conv(t, self.vamix(d), ('f', 'double'))
         if x < 0.46: return '(%s ? %s : %s)' % (self.cond(d + 1), self.ex(t, d + 1), self.ex(t, d + 1))
         if t[0] == 'f':
             if x < 0.56: return '(%s)%s(%s)' % (t[1], r.choice(['sqrt', 'fabs', 'floor', 'ceil', 'trunc', 'round', 'rint', 'sqrtf', 'fabsf', 'floorf', 'roundf', 'nearbyint']), self.ex(t, d + 1))
@@ -166,7 +174,7 @@ class G:
             if x < 0.64: return '(%s)fma(%s, %s, %s)' % (t[1], self.ex(t, d + 1), self.ex(t, d + 1), self.ex(t, d + 1))
             if x < 0.72: return '(%s)%s' % (t[1], self.ex(('i', r.choice(INT)), d + 1))
             return '(%s %s %s)' % (self.ex(t, d + 1), r.choice('++--**/'), self.ex(t, d + 1))
-        if x < 0.52: return '(%s)%s' % (t[1], self.ex(('f', r.choice(FLT)), d + 1))
+        if x < 0.52: return self.conv(t, self.ex(('f', r.choice(FLT)), d + 1), ('f', ''))
         if x < 0.58:
             w = r.choice(['32', '64'])
             return '(%s)%s((uint%s_t)%s%s)' % (t[1], {'32': r.choice(['__builtin_clz', '__builtin_ctz', '__builtin_popcount', '__builtin_bswap32', '__builtin_bitreverse32']), '64': r.choice(['__builtin_clzll', '__builtin_ctzll', '__builtin_popcountll', '__builtin_bswap64', '__builtin_bitreverse64'])}[w], w, self.ex(('i', 'uint64_t'), d + 1), ' | 1')
@@ -340,7 +348,7 @@ class Test:
         x = os.path.join(self.d, 'x')
         os.makedirs(x)
         cc = ['clang++', '-std=c++17'] if self.g.cxx else ['clang', '-std=gnu11']
-        fl = self.g.flags.split() + ['-target', 'arm64-apple-macos14', '-w', '-Wno-c++11-narrowing', '-fno-strict-aliasing']
+        fl = self.g.flags.split() + ['-target', 'arm64-apple-macos14', '-w', '-Wno-c++11-narrowing', '-fno-strict-aliasing', '-fwrapv']
         p, ext = os.path.join(self.d, 'arm', 'p'), '.cpp' if self.g.cxx else '.c'
         with open(p + ext, 'w') as f: f.write(self.g.source())
         link = []
