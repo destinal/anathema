@@ -1145,10 +1145,17 @@ fn async_import(name: &str) -> bool {
 impl Program {
     /// The import a branch to `t` reaches when `t` is a stub (`adrp; ldr; br`).
     pub fn stub_import(&self, t: u64) -> Option<usize> {
-        (0..4).map(|k| t + 4 * k).find_map(|a| match (self.insns.get(&a).map(|x| &x.1), self.resolved.get(&a)) {
-            (Some(Insn::Br { .. }), Some(Resolved::Import(i))) => Some(*i),
-            _ => None,
-        })
+        // Only what a stub is made of on the way: the last function of __text can be a `ret` or a `b` right before the
+        // first stub, and was taken for it (its callers' x8 then made another import a struct-return one).
+        for a in (0..4).map(|k| t + 4 * k) {
+            match (self.insns.get(&a).map(|x| &x.1), self.resolved.get(&a)) {
+                (Some(Insn::Br { .. }), Some(Resolved::Import(i))) => return Some(*i),
+                (Some(Insn::Adrp { .. } | Insn::Adr { .. } | Insn::Ld { size: 3, .. } | Insn::AddSubImm { .. } | Insn::Hint { .. }), _)
+                    if a == t || !self.starts.contains(&a) => {}
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// True if the function at `entry` is certainly not a Swift async function: some way out of it is a `ret` or a
@@ -1718,6 +1725,14 @@ pub(crate) mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn a_short_function_before_the_first_stub_is_no_stub() {
+        // `ret` (or a tail call) as the last function of __text, then a stub: adrp, ldr, br
+        let p = Program::build(&image(&[RET, ADRP_X8_GOT, LDR_X8_SLOT, 0xd61f_0100]));
+        assert_eq!(p.stub_import(CODE + 4), Some(0));
+        assert_eq!(p.stub_import(CODE), None);
     }
 
     #[test]
