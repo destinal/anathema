@@ -147,7 +147,10 @@ impl Pbzx {
             thread::spawn(move || loop {
                 let job = job_rx.lock().map(|rx| rx.recv());
                 let Ok(Ok((seq, usize_, data))) = job else { return };
-                if res_tx.send((seq, decode(usize_, data))).is_err() {
+                // the xz decoder can panic on a damaged chunk (it does where overflow is checked): a worker that dies
+                // answers nothing and keeps its place in the window, and with more chunks behind it nobody moves again
+                let r = std::panic::catch_unwind(|| decode(usize_, data)).unwrap_or_else(|_| Err("pbzx chunk: the xz data is damaged".into()));
+                if res_tx.send((seq, r)).is_err() {
                     return;
                 }
             });
@@ -215,5 +218,41 @@ impl Read for Pbzx {
         out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
         self.pos += n;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "abcdefgh" 64 times, as `xz --check=crc32` packs it
+    const XZ: &str = "fd377a585a0000016922de360200210116000000742fe5a3e001ff00105d00309888983ecbe26f3b50fc639f05600000fb7f2eab000128800400000043742e163e300d8b020000000001595a";
+
+    #[test]
+    fn a_damaged_chunk_ends_the_stream() {
+        let xz: Vec<u8> = (0..XZ.len() / 2).map(|i| u8::from_str_radix(&XZ[2 * i..2 * i + 2], 16).unwrap()).collect();
+        // the chunk, then more stored ones than the reader keeps in flight
+        let stored = [&[0, 0, 0, 0, 0, 0, 0, 8].repeat(2)[..], b"01234567"].concat().repeat(8);
+        let stream = |xz: &[u8]| [&b"pbzx"[..], &(1u64 << 24).to_be_bytes(), &512u64.to_be_bytes(), &(xz.len() as u64).to_be_bytes(), xz, &stored].concat();
+        let read = |b: Vec<u8>| {
+            let (tx, rx) = channel();
+            thread::spawn(move || {
+                let mut out = vec![];
+                let _ = tx.send(Pbzx::new(io::Cursor::new(b), 1).unwrap().read_to_end(&mut out).map(|_| out));
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the reader never came back")
+        };
+        assert_eq!(read(stream(&xz)).unwrap(), [b"abcdefgh".repeat(64), b"01234567".repeat(8)].concat());
+        // the footer's index size at its largest, with the footer's checksum right: the decoder adds 1 to it
+        let mut bad = xz.clone();
+        bad[xz.len() - 12..xz.len() - 2].copy_from_slice(&[0x69, 0xcf, 0xf8, 0x88, 0xff, 0xff, 0xff, 0xff, 0x00, 0x01]);
+        let _ = read(stream(&bad));
+        for i in 0..xz.len() {
+            for v in [0, 0x7f, 0xff, xz[i] ^ 1, xz[i] ^ 0x80] {
+                let mut bad = xz.clone();
+                bad[i] = v;
+                let _ = read(stream(&bad)); // an error or the data, but an answer
+            }
+        }
     }
 }
