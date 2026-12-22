@@ -7,7 +7,7 @@
 line a program), funcs/ (a hash for every translated function) and logs/. Programs already in results.jsonl are skipped,
 so a stopped run goes on where it was. The translations themselves are deleted unless --keep.
 """
-import argparse, collections, hashlib, json, os, re, shutil, struct, subprocess, sys, threading, time, zlib
+import argparse, collections, fcntl, hashlib, json, os, re, shutil, struct, subprocess, sys, threading, time, zlib
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -179,6 +179,11 @@ def main():
     a.tool, a.arm, a.out = a.tool.resolve(), a.arm.resolve(), a.out.resolve()
     for d in ("work", "bin", "funcs", "logs"):
         (a.out / d).mkdir(parents=True, exist_ok=True)
+    lock = open(a.out / "lock", "w")   # two runs into one folder delete each other's files
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(f"another run is writing to {a.out}")
     have, missing = programs(a.arm, a.targets)
     res = a.out / "results.jsonl"
     done = {json.loads(l)["rel"] for l in open(res)} if res.exists() else set()
