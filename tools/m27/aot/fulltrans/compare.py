@@ -12,6 +12,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fulltrans import flat
 
 
+# the same in every program whatever it uses: m27aot's own list of known signatures
+COMMON = {"table: aot_icsig_cc", "table: aot_icsig_names", "table: aot_nicsig"}
+
+
 def load(run):
     return {r["rel"]: r for r in map(json.loads, open(run / "results.jsonl"))}
 
@@ -55,6 +59,8 @@ def causes(a, b, d):
         # the function table and the entry stubs name every function: they follow it
         if a["parts"].get(k) != b["parts"].get(k) and not (k == "entries by signature" and ta != tb):
             out.add(f"table: {k}")
+    if a["imports"] != b["imports"]:
+        out.add("binds other symbols")
     return out
 
 
@@ -89,7 +95,10 @@ def main():
               f"{s('functions')} functions, {s('code_bytes') / 1e6:.1f} MB code, {s('cpu') / 60:.0f} CPU min, peak {max((r['peak_mb'] for r in g), default=0)} MB")
     if A.keys() ^ B.keys():
         print(f"only in one run: {len(A.keys() - B.keys())} in A, {len(B.keys() - A.keys())} in B")
-    ra, rb = (json.load(open(r / "run.json"))["rt"] for r in (o.a, o.b))
+    ra, rb = (json.load(open(r / "run.json")) for r in (o.a, o.b))
+    if ra.get("format") != rb.get("format"):
+        sys.exit("the runs were recorded by different versions of fulltrans.py: do one again")
+    ra, rb = ra["rt"], rb["rt"]
     print("runtime objects that differ: " + (", ".join(k for k in sorted(ra.keys() | rb.keys()) if ra.get(k) != rb.get(k)) or "none"))
 
     err = lambda r: r.get("inspect_error") or r.get("message") or "?"
@@ -97,7 +106,9 @@ def main():
     section("fixed failures", [f"{r}: was {err(A[r])[:160]}" for r in both if not ok(A[r]) and ok(B[r])])
     section("fail in both", [f"{r}: {err(B[r])[:160]}" for r in both if not ok(A[r]) and not ok(B[r])])
     both = [r for r in both if ok(A[r]) and ok(B[r])]
-    traps = {r: delta(A[r]["unsupported"], B[r]["unsupported"]) for r in both}
+    # the report's kinds, and the trap calls in the code itself (an m27aot whose report misses some must not hide them)
+    kinds = lambda r: {**(r["unsupported"] or {}), "trap calls": r["traps"]}
+    traps = {r: delta(kinds(A[r]), kinds(B[r])) for r in both}
     up = lambda d: any(y > x for x, y in d.values())
     section("NEW TRAPS (instruction: before, after)", [f"{r}: {d}" for r, d in traps.items() if up(d)], True)
     section("fewer traps", [f"{r}: {d}" for r, d in traps.items() if d and not up(d)])
@@ -120,12 +131,14 @@ def main():
         section("NEW MISSING IMPORTS", [f"{r}: {sorted(mb[r] - ma[r])}" for r in both if mb[r] - ma[r]], True)
 
     # changed programs by cause
-    by, combos, rows = collections.defaultdict(list), collections.Counter(), []
+    by, rows, common = collections.defaultdict(list), [], 0
     for r in both:
         d = {}
         c = causes(A[r], B[r], d)
-        if not c:
+        if c <= COMMON:
+            common += bool(c)
             continue
+        c -= COMMON
         if "lifted code" in c:
             fa, fb = funcs(o.a, r), funcs(o.b, r)
             ch = sorted(k for k in fa.keys() & fb.keys() if fa[k] != fb[k])
@@ -133,12 +146,17 @@ def main():
             d["first"] = [f"{k:x}" for k in ch[:8]]
         for k in c:
             by[k].append(r)
-        combos[tuple(sorted(c))] += 1
         rows.append((r, d, sorted(c), B[r]["code_bytes"] - A[r]["code_bytes"]))
     print(f"\nCHANGED: {len(rows)} of {len(both)} programs; {sum(1 for x in rows if 'lifted code' in x[2])} in lifted code "
-          f"({sum(x[1].get('functions', (0,))[0] for x in rows)} functions), code size {sum(x[3] for x in rows):+d} bytes")
-    section("causes (programs)", [f"{len(v):5} {k}   e.g. {', '.join(x.rsplit('/', 1)[-1] for x in v[:4])}" for k, v in sorted(by.items(), key=lambda t: -len(t[1]))])
-    section("same causes together (programs)", [f"{n:5} {' + '.join(k)[:300]}" for k, n in combos.most_common()])
+          f"({sum(x[1].get('functions', (0,))[0] for x in rows)} functions), code size {sum(x[3] for x in rows):+d} bytes"
+          + (f"\nplus {common} that only carry a different list of known signatures" if common else ""))
+    lines = lambda v: [f"{len(p):5} {k}   e.g. {', '.join(x.rsplit('/', 1)[-1] for x in p[:4])}" for k, p in sorted(v.items(), key=lambda t: -len(t[1]))]
+    for t, f in (("causes outside the import bridges (programs)", lambda k: not k.startswith("bridge ")), ("import bridges (programs)", lambda k: k.startswith("bridge "))):
+        section(t, lines({k: v for k, v in by.items() if f(k)}))
+    typed = [(r, len(d.get("typed_new", [])), len(d.get("typed_gone", []))) for r, d, _, _ in rows]
+    section("entered by signature (+new -gone)", [f"{r}: +{x} -{y}" for r, x, y in sorted(typed, key=lambda t: -t[1] - t[2]) if x or y])
+    combos = collections.Counter(tuple(sorted({k.split(":")[0] if k.startswith("bridge ") else k for k in x[2]})) for x in rows)
+    section("same causes together (programs)", [f"{n:5} {' + '.join(k)}" for k, n in combos.most_common()])
     if o.list:
         section("changed programs", [f"{r}: {d} {c} {z:+d} bytes" for r, d, c, z in rows])
     sys.exit(1 if bad else 0)

@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import objread
 
+FORMAT = 2   # raise it when inspect() counts or hashes differently: results of two formats cannot be compared
 NUMBERS = {   # log line -> what it counts
     r"(\d+) resolved indirect": "resolved_indirect", r"cranelift: \d+ of \d+ units .*?, (\d+) units to C": "units_to_c",
     r"glue made without a C compiler \((\d+) bridges": "bridges", r"bridges, (\d+) generic\)": "generic_bridges",
@@ -49,7 +50,14 @@ def inspect(work, out, rec, funcs):
             glue.append((f.name, name, sect, code, rels))
             # the glue's own data, numbered in the order it was made: named by what it holds or points at
             if re.match(rb"_aotg_", name):
-                data[name] = b",".join(t for _, _, t in rels) or b"=" + objread.h8(code)
+                data[name] = [t for _, _, t in rels] or b"=" + objread.h8(code)
+    told = {}
+
+    def tell(n):
+        if n not in told:
+            v = data.get(n, n)
+            told[n] = v if isinstance(v, bytes) else b",".join(map(tell, v))
+        return told[n]
     table.sort()
     calls = {k.decode(): n for k, n in calls.items()}
     packed = b"".join(struct.pack("<QI8s", *t) for t in table)
@@ -63,10 +71,12 @@ def inspect(work, out, rec, funcs):
         s = name.decode("utf-8", "replace")
         if name in data or s in ("_aot_stubs_lo", "_aot_stubs_hi"):   # counted where it is used; another name of an entry
             continue
-        d = objread.digest(code, [(a, t, data.get(n, n)) for a, t, n in rels])
+        if re.match(r"_[ETS]_", s) and rels:   # the last stub's piece would run on into the padding
+            code = code[:rels[-1][0] + 4]
+        d = objread.digest(code, [(a, t, tell(n)) for a, t, n in rels])
         if m := re.match(r"_B_(\d+)(.*)", s):
             # by the import it calls, not by its number, so different programs can be compared
-            to = [data.get(n, n) for _, _, n in rels]
+            to = [tell(n) for _, _, n in rels]
             callee = next((n.decode("utf-8", "replace") for n in to if not re.match(rb"_aot_|_B_|=|sect:|abs", n)), "?")
             bridges[callee + m[2]].append(d)
         elif m := re.match(r"_(T|TE|E|S)_[0-9a-f]+$", s):
@@ -175,7 +185,10 @@ def main():
     todo = sorted((p for p in have if p[0] not in done and (not a.only or a.only in p[0])), key=lambda p: -p[1])
     # which rt went into the programs: the same for all, so said once
     rt = {f.name: objread.h8(*sorted(n + b"\0" + objread.digest(c, r) for n, _, c, r in objread.Obj(f).pieces())).hex() for f in sorted((a.tool / "rt").glob("*.o"))}
-    json.dump({"tool": hashlib.sha256((a.tool / "m27aot").read_bytes()).hexdigest(), "rt": rt, "missing": missing}, open(a.out / "run.json", "w"), indent=1)
+    run = a.out / "run.json"
+    if done and json.load(open(run)).get("format") != FORMAT:
+        sys.exit(f"{res} was written by another version of this script: remove {a.out} first")
+    json.dump({"format": FORMAT, "tool": hashlib.sha256((a.tool / "m27aot").read_bytes()).hexdigest(), "rt": rt, "missing": missing}, open(run, "w"), indent=1)
     print(f"{len(todo)} programs, {len(done)} done before, {len(missing)} not in {a.arm}", flush=True)
     t0, busy, left, cond = time.time(), 0, len(todo), threading.Condition()
     out, killed = open(res, "a"), set()

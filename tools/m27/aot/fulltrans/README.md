@@ -12,8 +12,11 @@ is not broken by that.
     ./compare.py run/a run/b                                # exit 1: new failures, traps or missing imports
     ./show.sh tool/a tool/b ARM usr/libexec/secinitd 100001234
 
+    ./test_compare.py                                       # the comparison notices each kind of damage
+
 ARM is the arm64 system as m27-extract leaves it (only the target programs are read). `--jobs` and `--mem` bound the work;
-a stopped run goes on where it was. Both runs should come from the same machine when times are compared; the other numbers
+a stopped run goes on where it was. 27.3's 1008 programs take
+about 5 minutes and 9 GB with 8 jobs on a fast 15-core computer; the biggest one alone takes 2.4 GB. Both runs should come from the same machine when times are compared; the other numbers
 do not depend on it.
 
 One line a program in `run/X/results.jsonl`:
