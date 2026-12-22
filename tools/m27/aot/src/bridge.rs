@@ -480,6 +480,7 @@ const RT_FN: &[(&str, &str)] = &[
     ("ffi_closure_alloc", "aot_ffi_closure_alloc"),
     ("ffi_prep_cif", "aot_ffi_prep_cif"),
     ("ffi_prep_cif_var", "aot_ffi_prep_cif_var"),
+    ("thread_get_state", "aot_thread_get_state"),
 ];
 
 /// The fenv.h functions in the order rt/aot_rt.c's aot_fenv numbers them

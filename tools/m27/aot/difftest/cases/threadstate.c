@@ -1,5 +1,6 @@
 // difftest: flags=-O1
-// E6: thread_get_state/thread_set_state with arm64's flavors, and task_info flavors that differ (E10).
+// E6: thread_get_state/thread_set_state with arm64's flavors, and task_info flavors that differ (E10). (The page size
+// is not compared: 4096 under Rosetta.)
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -25,5 +26,5 @@ int main(void) {
   task_power_info_v2_data_t p; n = TASK_POWER_INFO_V2_COUNT; r = task_info(mach_task_self(), TASK_POWER_INFO_V2, (task_info_t)&p, &n); printf("power %d count %d\n", r, n);
   struct task_basic_info_64 b; n = TASK_BASIC_INFO_64_COUNT; r = task_info(mach_task_self(), TASK_BASIC_INFO_64, (task_info_t)&b, &n); printf("basic64 %d count %d rss %d\n", r, n, b.resident_size > 100000 && b.resident_size < 1L << 34);
   mach_task_basic_info_data_t mb; n = MACH_TASK_BASIC_INFO_COUNT; r = task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&mb, &n); printf("mach basic %d count %d\n", r, n);
-  task_vm_info_data_t vi; n = TASK_VM_INFO_COUNT; r = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n); printf("vm %d page %d foot %d\n", r, vi.page_size, vi.phys_footprint > 10000);
+  task_vm_info_data_t vi; n = TASK_VM_INFO_COUNT; r = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n); printf("vm %d foot %d\n", r, vi.phys_footprint > 10000);
 }
