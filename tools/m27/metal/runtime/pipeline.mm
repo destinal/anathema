@@ -30,7 +30,7 @@ std::vector<uint8_t> anaFunctionAIR(id<MTLFunction> fn)
 air2spv::Options anaTranslatorOptions(AnaVk *vk)
 {
 	air2spv::Options opt;
-	opt.subgroupSize = vk->subgroup.subgroupSize;
+	opt.subgroupSize = vk->simd32 ? 32 : vk->subgroup.subgroupSize == 32 ? 1 : vk->subgroup.subgroupSize;
 	opt.float16 = vk->float16;
 	opt.int8 = vk->int8;
 	opt.float64 = vk->float64;
@@ -248,6 +248,10 @@ static std::vector<uint8_t> bytesOf(id bc)
 	ci.stage.module = _module;
 	ci.stage.pName = _entry.c_str();
 	ci.stage.pSpecializationInfo = &spec;
+	VkPipelineShaderStageRequiredSubgroupSizeCreateInfo lanes{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+	lanes.requiredSubgroupSize = 32;
+	if (_info.usesSimdgroup && !_info.simdEmulated && vk->simd32 && vk->subgroupSizeControl && vk->minSubgroup != vk->maxSubgroup)
+		ci.stage.pNext = &lanes;
 	ci.layout = vk->layout;
 	VkPipeline p = VK_NULL_HANDLE;
 	VkResult r = vk->compile([&] { return vk->vkCreateComputePipelines(vk->dev, vk->pipelineCache, 1, &ci, nullptr, &p); }, _entry.c_str());

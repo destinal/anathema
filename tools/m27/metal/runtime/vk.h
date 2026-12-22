@@ -48,6 +48,7 @@ public:
 	VkPhysicalDeviceSubgroupProperties subgroup{};
 	uint32_t minSubgroup = 0, maxSubgroup = 0;
 	bool float64 = false, float16 = false, int8 = false, int16 = false, storage8 = false, storage16 = false;
+	bool simd32 = false; // SIMD-groups can run on native 32-wide subgroups (see vk.mm)
 	bool zeroInitWorkgroup = false, subgroupSizeControl = false, fullSubgroups = false;
 	uint64_t maxBuffer = 0, heapBytes = 0;
 	VkPipelineLayout layout = VK_NULL_HANDLE; // 16 bytes of push constants + the bindless set (air2spv/abi.h)

@@ -172,6 +172,7 @@ bool AnaVk::init(std::string &why)
 	vkGetPhysicalDeviceProperties2(phys, &p2);
 	minSubgroup = ssc.minSubgroupSize;
 	maxSubgroup = ssc.maxSubgroupSize;
+	bool stage32 = (ssc.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
 	maxBuffer = m4.maxBufferSize;
 	driverName = drv.driverName;
 
@@ -233,6 +234,9 @@ bool AnaVk::init(std::string &why)
 	                                     localRead ? (void *)&elr : divisor ? (void *)&edv : hasRobust2 ? (void *)&er2 : nullptr};
 	e13.shaderZeroInitializeWorkgroupMemory = zeroInitWorkgroup = f13.shaderZeroInitializeWorkgroupMemory;
 	e13.subgroupSizeControl = subgroupSizeControl = f13.subgroupSizeControl;
+	// a reported size of 32 is no promise: Mesa's Intel driver reports 32 and runs 8 or 16 lanes unless a pipeline
+	// requires a size (pipeline.mm does). Without a way to be sure, SIMD-groups are emulated
+	simd32 = (minSubgroup == 32 && maxSubgroup == 32) || (subgroupSizeControl && stage32 && minSubgroup <= 32 && maxSubgroup >= 32);
 	e13.computeFullSubgroups = fullSubgroups = f13.computeFullSubgroups;
 	e13.maintenance4 = f13.maintenance4;
 	e13.synchronization2 = f13.synchronization2;
