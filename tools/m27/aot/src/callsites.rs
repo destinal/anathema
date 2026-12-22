@@ -229,6 +229,111 @@ pub fn boundary_calls(p: &Program, untyped: &dyn Fn(usize) -> bool) -> Vec<(u64,
     out
 }
 
+/// What the code before a call stores into its outgoing area, for swift_sig: the stores at sp since the last call or
+/// branch, the last one to each place. A frame of variable size pushes the arguments (`stp x8, x9, [sp, #-32]!`), and
+/// unoptimized code goes through a copy of sp.
+pub fn outgoing(p: &Program, call: u64) -> Vec<crate::swift_sig::Store> {
+    let mut from = call;
+    while call - from < 1600 {
+        match p.insns.get(&(from - 4)) {
+            None | Some((_, Insn::Bl { .. } | Insn::Blr { .. } | Insn::B { .. } | Insn::Br { .. } | Insn::Ret { .. } | Insn::Eret)) => break,
+            _ => from -= 4,
+        }
+    }
+    // places are relative to sp at `from`; what each register holds: a place, or a constant, which may stand for several
+    // arguments at once
+    let mut sp = 0i64;
+    let mut place: [Option<i64>; 33] = [None; 33];
+    let (mut fixed, mut vfixed) = ([false; 33], [false; 32]);
+    fixed[ZR as usize] = true;
+    let mut st: Vec<(i64, i64, bool, bool)> = vec![];
+    for a in (from..call).step_by(4) {
+        let ins = &p.insns[&a].1;
+        place[SP as usize] = Some(sp);
+        // (base, offset, writeback, bytes, registers, vector)
+        let store = match *ins {
+            Insn::St { size, rt, rn, addr: Addr::Imm { off, mode } } => Some((rn, off, mode, 1i64 << size, [Some(rt), None], false)),
+            Insn::VSt { size, rt, rn, addr: Addr::Imm { off, mode } } => Some((rn, off, mode, 1 << size, [Some(rt), None], true)),
+            Insn::Stp { sz, rt, rt2, rn, off, mode } => Some((rn, off, mode, 1 << sz, [Some(rt), Some(rt2)], false)),
+            Insn::VStp { sz, rt, rt2, rn, off, mode } => Some((rn, off, mode, 1 << sz, [Some(rt), Some(rt2)], true)),
+            _ => None,
+        };
+        if let Some((rn, off, mode, size, regs, v)) = store {
+            if let Some(at) = place[rn as usize] {
+                let mut to = if mode == Mode::Post { at } else { at + off };
+                for r in regs.into_iter().flatten() {
+                    st.retain(|s| s.0 < to || s.0 + s.1 > to + size);
+                    st.push((to, size, if v { vfixed[r as usize] } else { fixed[r as usize] }, v));
+                    to += size;
+                }
+                if mode != Mode::Offset {
+                    if rn == SP {
+                        sp = at + off;
+                    } else {
+                        place[rn as usize] = Some(at + off);
+                    }
+                }
+            }
+            continue;
+        }
+        let (mut w, mut vu) = (vec![], vec![]);
+        writes(ins, &mut w);
+        ins.vreg_uses(&mut |r| vu.push(r));
+        let moved = match *ins {
+            Insn::AddSubImm { sf: true, sub, set: false, rn, imm, .. } => place[rn as usize].map(|at| if sub { at - imm as i64 } else { at + imm as i64 }),
+            _ => None,
+        };
+        let constant = matches!(*ins, Insn::MovW { kind, .. } if kind != 3) || matches!(*ins, Insn::LogImm { rn: ZR, .. });
+        for r in w {
+            if r == SP {
+                match moved {
+                    Some(at) => sp = at,
+                    None => return vec![],
+                }
+            } else if r != ZR {
+                place[r as usize] = moved;
+                fixed[r as usize] = constant;
+            }
+        }
+        for r in vu {
+            vfixed[r as usize] = matches!(*ins, Insn::Movi { .. });
+        }
+    }
+    st.into_iter()
+        .filter(|s| (0..0x1000).contains(&(s.0 - sp)))
+        .map(|(at, size, fixed, fp)| crate::swift_sig::Store { off: (at - sp) as u16, size: size as u16, fixed, fp })
+        .collect()
+}
+
+/// Swift imports whose arguments may go to the stack: how many calls, the first, and what swift_sig makes of the name
+/// alone and of the name with those calls.
+pub fn swift_calls(m: &crate::macho::Macho, p: &Program) -> BTreeMap<String, SwiftCalls> {
+    use crate::swift_sig::*;
+    let sigs: Vec<Option<(Sig, Answer)>> = m.imports.iter().map(|i| signature(&i.name).map(|s| (from_name(&s), s)).filter(|x| x.0 != Answer::Plain).map(|(a, s)| (s, a))).collect();
+    let mut sites: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+    for &a in p.insns.keys() {
+        // the jump in the stub itself is no call
+        if let Some(i) = callee(p, a).filter(|&i| sigs[i].is_some() && m.sect_at(a).is_none_or(|s| s.ty() != 0x8)) {
+            sites.entry(i).or_default().push(a);
+        }
+    }
+    let one = |(i, calls): (usize, Vec<u64>)| {
+        let (sig, name) = sigs[i].as_ref().unwrap();
+        let st: Vec<_> = calls.iter().map(|&a| outgoing(p, a)).collect();
+        let all = from_calls(sig, &st);
+        (m.imports[i].name.clone(), SwiftCalls { calls: calls.len(), first: calls[0], stores: st.into_iter().next().unwrap(), by_name: name.clone(), all })
+    };
+    sites.into_iter().map(one).collect()
+}
+
+pub struct SwiftCalls {
+    pub calls: usize,
+    pub first: u64,
+    pub stores: Vec<crate::swift_sig::Store>,
+    pub by_name: crate::swift_sig::Answer,
+    pub all: crate::swift_sig::Answer,
+}
+
 /// boundary_calls at one call: the instructions since the last call, branch or change of sp before it.
 pub fn boundary_at(p: &Program, call: u64) -> Vec<Boundary> {
     // stores by base (sp or x29): (offset, bytes, copied: what it stores was loaded in the window, as a by-value copy of

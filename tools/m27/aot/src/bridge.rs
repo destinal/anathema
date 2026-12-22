@@ -189,6 +189,22 @@ const CSIGS: &[(&str, &str)] = &[
     ("audit_write_failure", "is^ciIIIIIii^v"), ("audit_write_failure_ex", "is^ciIIIIIii^v"),
     // UIKit's (UIGeometry.h), for Catalyst apps (Freeform, Books' TemplateUI): the 48-byte transform by value
     ("NSStringFromCGAffineTransform", "@A"),
+    // AVFoundationCF (Music, TV): a CMTime (24 bytes) goes by address on arm64 and on the stack on x86_64. Prototypes as
+    // in WebKit's AVFoundationCF soft links and the AVFoundation methods they stand for; --dump-boundary-calls shows the
+    // copies in the same registers.
+    ("AVCFAssetImageGeneratorCopyCGImageAtTime", "^v^vX^v^v"),
+    ("AVCFAssetImageGeneratorSetRequestedTimeToleranceAfter", "^v^vX"),
+    ("AVCFAssetImageGeneratorSetRequestedTimeToleranceBefore", "^v^vX"),
+    ("AVCFAssetReaderSetTimeRange", "^v^vY"),
+    ("AVCFPlayerItemSeekToTime", "^v^vX"),
+    ("AVCFPlayerItemSeekToTimeWithCompletionCallback", "^v^vX^v^v"),
+    ("AVCFPlayerItemSeekToTimeWithTolerance", "^v^vXXX"),
+    ("AVCFPlayerItemSeekToTimeWithToleranceAndCompletionCallback", "^v^vXXX^v^v"),
+    ("AVCFPlayerItemSetAdvanceTimeForOverlappedPlayback", "^v^vX"),
+    ("AVCFPlayerItemSetForwardPlaybackEndTime", "^v^vX"),
+    // IOHIDFamily's IOHIDEvent.h: range is the eighth integer, touch and options share the first arm stack word
+    // (UniversalControl, SidecarDisplayAgent)
+    ("IOHIDEventCreateDigitizerEvent", "^v^vQIIIIIdddddCCI"),
     // no "audit" in the name: launchd calls it when a network interface appears, and died (pid 1, so a
     // kernel panic) with its flags word taken for the sockaddr; x86 reads the token at 0x10(%rbp)
     ("sandbox_check_network", "iK^v^vi^v"),
@@ -291,9 +307,66 @@ fn expand(s: &str) -> String {
 fn csig(name: &str) -> Option<String> {
     let Some(&(_, s)) = CSIGS.iter().find(|(n, _)| *n == name) else {
         let db = crate::csig_db::CSIG_DB;
-        return db.binary_search_by(|e| e.0.cmp(name)).ok().map(|i| db[i].1.to_string());
+        return db.binary_search_by(|e| e.0.cmp(name)).ok().map(|i| db[i].1.to_string()).or_else(|| iorpc_sig(name));
     };
     Some(expand(s))
+}
+
+/// DriverKit's functions that take an `IORPC` by value (IORPC.h, 24 bytes): `OSMetaClassBase::Dispatch` and `Invoke`, and
+/// what iig generates, `X::_Dispatch(X *, IORPC)` and `X::Method_Invoke(IORPC, OSMetaClassBase *, handler, ...)`, both
+/// static. The other parameters are pointers and integers, read from the mangled name; anything else gives None.
+fn iorpc_sig(name: &str) -> Option<String> {
+    let (scope, params) = name.strip_prefix("_ZN").or(name.strip_prefix("__ZN"))?.split_once('E')?;
+    let method = ["8Dispatch", "6Invoke"].iter().any(|m| scope.ends_with(m));
+    if !method && !["_Dispatch", "_Invoke"].iter().any(|m| scope.ends_with(m)) {
+        return None;
+    }
+    let mut out = String::from(if method { "i^v" } else { "i" });
+    let (p, mut i, mut structs) = (params.as_bytes(), 0, 0);
+    // the end of the type at i: qualifiers and pointers, then a function, a substitution, a name or a letter
+    fn end(p: &[u8], mut i: usize) -> Option<usize> {
+        while matches!(p.get(i)?, b'P' | b'K') {
+            i += 1;
+        }
+        match p[i] {
+            b'F' => {
+                i += 1;
+                while *p.get(i)? != b'E' {
+                    i = end(p, i)?;
+                }
+                Some(i + 1)
+            }
+            b'S' => Some(i + 1 + p[i + 1..].iter().position(|&c| c == b'_')? + 1),
+            b'0'..=b'9' => {
+                let d = p[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+                Some(i + d + std::str::from_utf8(&p[i..i + d]).ok()?.parse::<usize>().ok()?).filter(|&e| e <= p.len())
+            }
+            c if c.is_ascii_lowercase() => Some(i + 1),
+            _ => None,
+        }
+    }
+    while i < p.len() {
+        let e = end(p, i)?;
+        match (p[i], &params[i..e]) {
+            (b'P', _) => out += "^v",
+            (_, "5IORPC") => {
+                out += "{IORPC=^v^vII}";
+                structs += 1;
+            }
+            (_, "b") => out += "B",
+            (_, "h") => out += "C",
+            (_, "a") => out += "c",
+            (_, "t") => out += "S",
+            (_, "s") => out += "s",
+            (_, "j") => out += "I",
+            (_, "i") => out += "i",
+            (_, "m" | "y") => out += "Q",
+            (_, "l" | "x") => out += "q",
+            _ => return None,
+        }
+        i = e;
+    }
+    (structs == 1).then_some(out)
 }
 
 fn base(name: &str) -> &str {
@@ -793,6 +866,28 @@ pub fn note_imports<'a>(names: impl IntoIterator<Item = &'a str>) {
     CLASSES.write().unwrap().extend(found);
 }
 
+static SWIFT_LAYOUTS: std::sync::RwLock<std::collections::BTreeMap<String, Option<&'static [(u16, u16, u16)]>>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// The packed stack arguments of a Swift import, if its name says it all (swift_sig.rs) or note_swift told.
+fn swift_layout(name: &str) -> Option<&'static [(u16, u16, u16)]> {
+    if !name.starts_with("$s") {
+        return None;
+    }
+    if let Some(l) = SWIFT_LAYOUTS.read().unwrap().get(name) {
+        return *l;
+    }
+    note_swift(name, &crate::swift_sig::signature(name).map_or(crate::swift_sig::Answer::Plain, |s| crate::swift_sig::from_name(&s)))
+}
+
+/// Settle how Swift import `name` is called (before lifting: classify() depends on it).
+pub fn note_swift(name: &str, a: &crate::swift_sig::Answer) -> Option<&'static [(u16, u16, u16)]> {
+    // one entry per name and the process ends with the program: nothing piles up
+    let l = if let crate::swift_sig::Answer::Packed(l) = a { Some(&*Box::leak(l.clone().into_boxed_slice())) } else { None };
+    SWIFT_LAYOUTS.write().unwrap().insert(base(name).to_string(), l);
+    l
+}
+
 /// The string arguments and result of C++ import `name`, if it has any the bridge has to convert.
 pub fn string_sig(name: &str) -> Option<crate::itanium::StrSig> {
     let classes = CLASSES.read().unwrap();
@@ -921,6 +1016,10 @@ pub fn classify(name: &str) -> Kind {
             Some(flavor) if k > 0 => Kind::VaListFmt(k, flavor),
             _ => Kind::TakesVaList(k),
         };
+    }
+    // before the tables: a callee that loads two Bools at once looks like one with a 2-byte argument to gen_swiftpk.py
+    if let Some(l) = swift_layout(b) {
+        return Kind::SwiftPk(l);
     }
     if let Ok(i) = crate::swiftpk_db::SWIFT_PK.binary_search_by(|e| e.0.cmp(b)) {
         return Kind::SwiftPk(crate::swiftpk_db::SWIFT_PK[i].1);
@@ -1662,6 +1761,30 @@ mod bundle_csig_tests {
     }
 
     /// secinitd's two token calls and the other extension issuers: typed, the token behind the scalars
+    #[test]
+    fn name_before_the_callees_table() {
+        let n = crate::swiftpk_db::SWIFT_PK.iter().find(|e| e.0.starts_with("$s12FindMyLocate6DeviceV")).unwrap();
+        assert_eq!(n.1[..3], [(2, 0, 4), (3, 4, 4), (4, 8, 1)]);
+        assert!(matches!(classify(&format!("_{}", n.0)), Kind::SwiftPk(l) if l[2..5] == [(2, 0, 1), (3, 1, 1), (4, 2, 1)]));
+    }
+
+    #[test]
+    fn iorpc_and_cmtime_by_value() {
+        const RPC: &str = "{IORPC=^v^vII}";
+        for (n, e) in [
+            ("__ZN15OSMetaClassBase8DispatchE5IORPC", format!("i^v{RPC}")),
+            ("__ZN9IOService9_DispatchEPS_5IORPC", format!("i^v{RPC}")),
+            ("__ZN9IOService22ConfigureReport_InvokeE5IORPCP15OSMetaClassBasePFiS2_P6OSDatajPjE", format!("i{RPC}^v^v")),
+            ("__ZN21IOTimerDispatchSource20TimerOccurred_InvokeE5IORPCP15OSMetaClassBasePFvS2_P8OSActionyEPK11OSMetaClass", format!("i{RPC}^v^v^v")),
+            ("_AVCFPlayerItemSeekToTime", "^v^v{CMTime=qiIq}".into()),
+            ("_IOHIDEventCreateDigitizerEvent", "^v^vQIIIIIdddddCCI".into()),
+        ] {
+            assert!(matches!(classify(n), Kind::Csig(s) if s == e), "{n}");
+        }
+        // a pointer to a function that takes one
+        assert!(matches!(classify("__ZN12IOUserClient15AsyncCompletionEP8OSActioniPKyjPFiP15OSMetaClassBase5IORPCE"), Kind::Generic));
+    }
+
     #[test]
     fn sandbox_token_last() {
         let k = "{audit_token_t=[8I]}";

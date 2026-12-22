@@ -1198,9 +1198,14 @@ static void xcall_words(cpu_t *c, u64 target, u64 *st, u64 n) {
 }
 
 /* A Swift call whose arm64 stack arguments are packed (narrow types past x7). pk holds n triples
- * (x86 stack slot, arm stack offset, size), from the callees' own loads (see gen_swiftpk.py). Slots not
- * listed copy the arm word at 8*(slot-2). */
+ * (x86 stack slot, arm stack offset or 0xff00 + n for xn, size), from the function's name (swift_sig.rs) or the
+ * callees' own loads (gen_swiftpk.py). Slots not listed copy the arm word at 8*(slot-2). A callee that was
+ * translated too takes the arm layout as it is. */
 void aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n) {
+    if (aot_is_entry(target)) {
+        aot_call_generic(c, target);
+        return;
+    }
     u64 st[64];
     u64 ns = 18;
     for (u32 i = 0; i < n; i++)
@@ -1211,7 +1216,11 @@ void aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n) {
     memcpy(&st[2], (void *)c->sp, (ns - 2) * 8);
     for (u32 i = 0; i < n; i++) {
         u64 v = 0;
-        memcpy(&v, (u8 *)c->sp + pk[3 * i + 1], pk[3 * i + 2]);
+        if (pk[3 * i] >= 64) continue;
+        if (pk[3 * i + 1] >= 0xff00)
+            v = c->x[pk[3 * i + 1] & 31];
+        else
+            memcpy(&v, (u8 *)c->sp + pk[3 * i + 1], pk[3 * i + 2]);
         st[pk[3 * i]] = v;
     }
     xcall_words(c, target, st, ns);

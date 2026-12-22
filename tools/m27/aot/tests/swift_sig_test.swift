@@ -1,0 +1,28 @@
+// Calls swift_sig_lib.swift's functions. The output of the arm64 program run on an Apple silicon Mac and of the translated
+// one has to be the same: tests/swift_sig_test.expected.
+import CoreGraphics
+import Foundation
+import PS
+
+struct E1: Error { var code = 7 }
+@inline(never) func opaque<T>(_ x: T) -> T { x }
+
+setvbuf(stdout, nil, _IONBF, 0)
+for i in 0..<3 {
+    let t = opaque(i) != 1, n = opaque(i * 1000 - 7), s = opaque("s\(i)")
+    bools(s, "two", "a string longer than fifteen bytes \(n)", t, !t, t, !t, t)
+    bar(conn: UInt32(i + 9), space: 5, display: s, theme: t ? .dark : .other, full: t, active: !t, rects: [.zero], logo: 24.5,
+        window: UInt32(50 + i), revealed: t, duration: 0.25, hidden: !t, user: t, rtl: i == 2 ? nil : !t)
+    optionals(1, 2, 3, 4, 5, 6, 7, n, t ? n : nil, i == 0 ? nil : t, t ? 1.5 : nil, t ? Int32(n) : nil, t ? s : nil, t ? nil : 200,
+              t ? CGPoint(x: n, y: 2) : nil, t ? nil : CGRect(x: 1, y: 2, width: 3, height: 4), Int16(n))
+    floats(1, 2, 3, 4, 5, 6, 7, Double(n), Float(n) / 2, 9.5, n, 11, CGRect(x: 1, y: n, width: 3, height: 4))
+    own(1, 2, n, Pair(a: Int32(n), b: t), Big(n), Three(i + 3), Pair(a: 5, b: !t), t, UInt16(i + 700), Int32(n), s, !t)
+    let o = Obj(s)
+    protocols(1, 2, 3, 4, 5, n, o, o, t, Int32(n), n, !t, E1(code: n))
+    generic(s, "b", "c", n, s, t, Int16(n), n + 1, "u")
+    closures(s, "b", n, t, { $0 + n }, !t, { t }, UInt32(i), Date(timeIntervalSince1970: Double(i)), Data(count: i), t)
+    var flag = t
+    let r = many(n, (Int32(n), t, 2.5), 0..<(i + 4), 1.5...Double(i + 2), "hello"[...], [1, 2, 3][1...], t, .seconds(i), Int8(i), &flag, Bool.self, !t)
+    print(r, flag)
+    CGRect(x: 1, y: 2, width: n, height: 4).method(s, "b", "c", t, !t, t, !t)
+}

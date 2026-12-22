@@ -1,0 +1,594 @@
+//! Where the arguments of an imported Swift function go beyond the registers, from its mangled name.
+//!
+//! Both swiftcc conventions hand out registers in argument order: x0..x7 and v0..v7 on arm64, six integer registers and
+//! xmm0..xmm7 on x86_64. What is left goes to the stack: arm64 (Apple's variant) packs it at its natural alignment,
+//! x86_64 gives each value 8 bytes. The generic bridge copies whole words, which is right only while every value there is
+//! 8 bytes wide.
+//!
+//! A type reaches the registers in pieces ("explosion"): a struct goes field by field, with neighbouring integers in one
+//! 8-byte unit merged; more than four pieces, or a layout the caller can't know (generic, an `any P`, a struct of a
+//! library built for library evolution that isn't @frozen), and the call passes an address instead.
+//!
+//! The layout of a type from a library without a public interface is unknown. Then the call sites decide, or nothing:
+//! of all layouts such types could have, the ones that account for the stores a caller makes into its outgoing area are
+//! kept, and the call is marshalled only if they agree.
+
+use crate::swift_demangle::{demangle, path, Note, N};
+use crate::swift_types_db as db;
+use std::collections::{BTreeSet, HashMap};
+
+/// One value in a register or on the stack: its size, and whether it is a floating-point number.
+pub type Piece = (u8, bool);
+/// (x86 stack slot, arm stack offset or REG + n for xn, size), as aot_call_swiftpk reads it.
+pub type Layout = Vec<(u16, u16, u16)>;
+pub const REG: u16 = 0xff00;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Arg {
+    Is(Piece),
+    /// one of these
+    OneOf(Vec<Vec<Piece>>),
+    /// a type of unknown layout
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sig {
+    pub args: Vec<Arg>,
+    /// words that may follow: type metadata and witness tables of a generic function
+    pub tail: u16,
+}
+
+/// A type's layout: known fields (offset, size, floating point), only its address, or not known.
+#[derive(Debug, Clone, PartialEq)]
+enum Lay {
+    Is { fields: Vec<(u32, u32, bool)>, size: u32, align: u32, spare: u32 },
+    Address,
+    OneOf(Vec<Vec<Piece>>),
+    Unknown(String),
+}
+
+/// A layout from letters: p a pointer to an object (or anything with many invalid values), q a plain address (0 is its
+/// only invalid value), w l h c integers of 8, 4, 2 and 1 bytes, b a Bool, d f floating-point numbers.
+fn letters(s: &str) -> Lay {
+    let (mut fields, mut at, mut align, mut spare) = (vec![], 0u32, 1, 0);
+    for c in s.chars() {
+        let (z, fp, x) = match c {
+            'p' => (8, false, 1 << 30),
+            'q' => (8, false, 1),
+            'w' => (8, false, 0),
+            'l' => (4, false, 0),
+            'h' => (2, false, 0),
+            'c' => (1, false, 0),
+            'b' => (1, false, 254),
+            'd' => (8, true, 0),
+            'f' => (4, true, 0),
+            _ => return Lay::Unknown(format!("letter {c}")),
+        };
+        at = at.next_multiple_of(z);
+        fields.push((at, z, fp));
+        at += z;
+        align = align.max(z);
+        spare = spare.max(x);
+    }
+    Lay::Is { fields, size: at, align, spare }
+}
+
+fn join(parts: Vec<Lay>) -> Lay {
+    let (mut fields, mut at, mut al, mut sp) = (vec![], 0u32, 1, 0);
+    let mut unknown = None;
+    for p in parts {
+        match p {
+            Lay::Is { fields: f, size, align, spare } => {
+                at = at.next_multiple_of(align);
+                fields.extend(f.into_iter().map(|(o, z, fp)| (at + o, z, fp)));
+                at += size;
+                al = al.max(align);
+                sp = sp.max(spare);
+            }
+            Lay::Address => return Lay::Address,
+            Lay::OneOf(_) => unknown = Some("a protocol in a tuple".into()),
+            Lay::Unknown(s) => unknown = Some(s),
+        }
+    }
+    unknown.map_or(Lay::Is { fields, size: at, align: al, spare: sp }, Lay::Unknown)
+}
+
+/// An Optional: nil is one of the payload's invalid values, or a byte behind it. The payload goes as whole numbers.
+fn optional(l: Lay) -> Lay {
+    let Lay::Is { size, align, spare, .. } = l else { return l };
+    let mut fields: Vec<_> = (0..size.div_ceil(8)).map(|k| (8 * k, (size - 8 * k).min(8), false)).collect();
+    let mut size = size;
+    if spare == 0 {
+        fields.push((size, 1, false));
+        size += 1;
+    }
+    Lay::Is { fields, size, align, spare: if spare == 0 { 254 } else { spare - 1 } }
+}
+
+/// `any P & Q` as a value: an address if it can hold anything, else the object and a witness table per Swift protocol.
+fn existential(protos: &[crate::swift_demangle::P], object: bool) -> Lay {
+    let names: Vec<String> = protos.iter().map(|p| path(p)).filter(|p| p != "Swift.Sendable" && p != "Swift.Copyable").collect();
+    if !object && names == ["Swift.Error"] {
+        return letters("p");
+    }
+    let tables = names.iter().filter(|n| !n.starts_with("__C.")).count();
+    let whole = letters(&"p".repeat(1 + tables));
+    let bound = |n: &String| match n.split_once('.') {
+        Some(("__C", _)) => Some(true),
+        _ if db::OBJECT_PROTOCOLS.binary_search(&n.as_str()).is_ok() => Some(true),
+        Some((m, _)) if m == "Swift" || db::RESILIENT.binary_search(&m).is_ok() => Some(false),
+        _ => None,
+    };
+    let b: Vec<_> = names.iter().map(bound).collect();
+    if object || b.contains(&Some(true)) {
+        whole
+    } else if b.contains(&None) {
+        Lay::OneOf(vec![vec![(8, false)], vec![(8, false); 1 + tables]])
+    } else {
+        Lay::Address
+    }
+}
+
+fn lay(t: &N) -> Lay {
+    match t {
+        N::Nominal('C', ..) | N::Builtin(_) => letters("p"),
+        N::Nominal(..) => named(&path(t), &[]),
+        N::Bound(n, args) => match &**n {
+            N::Nominal('C', ..) => letters("p"),
+            n => named(&path(n), args),
+        },
+        N::Tuple(v) => join(v.iter().map(|t| lay(t)).collect()),
+        N::Existential(p, object) => existential(p, *object),
+        N::Func('c', ..) => letters("pq"),
+        N::Func(..) => letters("p"),
+        N::Metatype(_) => letters("p"),
+        N::ExistentialMetatype(t) => match &**t {
+            N::Existential(p, _) => letters(&"p".repeat(1 + p.iter().filter(|p| !path(p).starts_with("__C.")).count())),
+            _ => letters("p"),
+        },
+        N::Generic => Lay::Address,
+        _ => Lay::Unknown(format!("{t:?}")),
+    }
+}
+
+fn named(name: &str, args: &[crate::swift_demangle::P]) -> Lay {
+    let l = match name {
+        "Swift.Optional" if args.len() == 1 => return optional(lay(&args[0])),
+        "Swift.Range" | "Swift.ClosedRange" if args.len() == 1 => return join(vec![lay(&args[0]), lay(&args[0])]),
+        "Swift.Bool" => "b",
+        "Swift.Int" | "Swift.UInt" | "Swift.Int64" | "Swift.UInt64" => "w",
+        "Swift.Int32" | "Swift.UInt32" | "Swift.Unicode.Scalar" => "l",
+        "Swift.Int16" | "Swift.UInt16" => "h",
+        "Swift.Int8" | "Swift.UInt8" => "c",
+        "Swift.Double" => "d",
+        "Swift.Float" => "f",
+        "Swift.String" | "Swift.Character" => "wp",
+        "Swift.Substring" => "wwwp",
+        "Swift.Array" | "Swift.ContiguousArray" | "Swift.Dictionary" | "Swift.Set" | "Swift.Unmanaged" | "Swift.Task" => "p",
+        "Swift.ArraySlice" => "pqww",
+        "Swift.Duration" => "ww",
+        "Swift.ObjectIdentifier" | "Swift.OpaquePointer" | "Swift.UnsafePointer" | "Swift.UnsafeMutablePointer" => "q",
+        "Swift.AutoreleasingUnsafeMutablePointer" | "Swift.UnsafeRawPointer" | "Swift.UnsafeMutableRawPointer" => "q",
+        "Swift.UnsafeBufferPointer" | "Swift.UnsafeMutableBufferPointer" => "ww",
+        "Swift.UnsafeRawBufferPointer" | "Swift.UnsafeMutableRawBufferPointer" => "ww",
+        "Swift.StaticString" => "wwc",
+        "Swift.AnyHashable" => return Lay::Address,
+        _ => match db::TYPES.binary_search_by(|e| e.0.cmp(name)) {
+            Ok(i) => db::TYPES[i].1,
+            // a type of a library with a public interface that doesn't say @frozen
+            Err(_) => match name.split_once('.') {
+                Some((m, _)) if m != "Swift" && db::RESILIENT.binary_search(&m).is_ok() => return Lay::Address,
+                _ => return Lay::Unknown(name.into()),
+            },
+        },
+    };
+    if l == "?" { Lay::Unknown(name.into()) } else { letters(l) }
+}
+
+/// The pieces a known layout is passed in.
+fn explode(l: Lay) -> Arg2 {
+    let fields = match l {
+        Lay::Is { fields, .. } => fields,
+        Lay::Address => return Ok(vec![(8, false)]),
+        Lay::OneOf(v) => return Err(Arg::OneOf(v)),
+        Lay::Unknown(s) => return Err(Arg::Unknown(s)),
+    };
+    let mut out: Vec<Piece> = vec![];
+    let mut i = 0;
+    while i < fields.len() {
+        let (from, z, fp) = fields[i];
+        let mut end = from + z;
+        i += 1;
+        while !fp && i < fields.len() && !fields[i].2 && fields[i].0 / 8 == from / 8 {
+            end = fields[i].0 + fields[i].1;
+            i += 1;
+        }
+        // the smallest aligned unit that holds the merged bytes
+        let mut unit = 1;
+        while from / unit * unit + unit < end {
+            unit *= 2;
+        }
+        out.push((unit as u8, fp));
+    }
+    Ok(if out.len() > 4 { vec![(8, false)] } else { out })
+}
+type Arg2 = Result<Vec<Piece>, Arg>;
+
+fn param(t: &N, out: &mut Vec<Arg>) {
+    match t {
+        N::Tuple(v) => v.iter().for_each(|t| param(t, out)),
+        N::InOut(_) => out.push(Arg::Is((8, false))),
+        // the type of a struct or enum is known without a value
+        N::Metatype(t) => match &**t {
+            N::Nominal('C', ..) | N::Generic => out.push(Arg::Is((8, false))),
+            N::Nominal('V' | 'O', ..) => {}
+            N::Bound(n, _) if matches!(**n, N::Nominal('V' | 'O', ..)) => {}
+            N::Bound(..) => out.push(Arg::Is((8, false))),
+            t => out.push(Arg::Unknown(format!("type of {t:?}"))),
+        },
+        t => match explode(lay(t)) {
+            Ok(v) => out.extend(v.into_iter().map(Arg::Is)),
+            Err(a) => out.push(a),
+        },
+    }
+}
+
+/// What the function an import names takes, in order. None: not a plain Swift function.
+pub fn signature(name: &str) -> Option<Sig> {
+    let n = demangle(name)?;
+    let (mut n, mut is_static, mut acc, mut thunk) = (&n, false, None, 0);
+    loop {
+        n = match &**n {
+            N::Static(e) => {
+                is_static = true;
+                e
+            }
+            N::Accessor(k, e) => {
+                acc = Some(*k);
+                e
+            }
+            N::Thunk(e) => {
+                thunk = 2;
+                e
+            }
+            _ => break,
+        }
+    }
+    let N::Entity(kind, ctx, t, generic) = &**n else { return None };
+    let (params, result, notes): (&N, &N, &[Note]) = match &**t {
+        N::Func(_, p, r, notes) if *kind != 'v' => (p, r, notes),
+        t => (&N::Empty, t, &[]),
+    };
+    if notes.contains(&Note::Async) {
+        return None;
+    }
+    let mut args = vec![];
+    // two or more results that go to memory: their addresses come first (a single one is in x8 and rax)
+    if let N::Tuple(v) = result {
+        if !matches!(acc, Some('s' | 'M' | 'r')) {
+            let l: Vec<Lay> = v.iter().map(|t| lay(t)).collect();
+            let sure = l.iter().filter(|l| **l == Lay::Address).count();
+            let may = l.iter().filter(|l| matches!(l, Lay::Unknown(_) | Lay::OneOf(_))).count();
+            let words = |n: usize| if n > 1 { vec![(8, false); n] } else { vec![] };
+            if may > 0 && sure + may > 1 {
+                args.push(Arg::OneOf((sure..=sure + may).map(words).collect()));
+            } else {
+                args.extend(words(sure).into_iter().map(Arg::Is));
+            }
+        }
+    }
+    match acc {
+        Some('M' | 'r') => args.push(Arg::Is((8, false))),
+        Some('s') => param(result, &mut args),
+        _ => {}
+    }
+    if *params != N::Empty {
+        param(params, &mut args);
+    }
+    // a struct's method takes the struct's own pieces last, unless it changes it: then its address is in x20, as an
+    // object always is
+    let of = if let N::Extension(e) = &**ctx { e } else { ctx };
+    if !is_static && !matches!(kind, 'C' | 'c') && !matches!(acc, Some('s' | 'M')) && matches!(**of, N::Nominal('V' | 'O' | 'a', ..) | N::Bound(..)) {
+        match lay(of) {
+            Lay::Address => {}
+            l => match explode(l) {
+                Ok(v) => args.push(Arg::OneOf(vec![v, vec![]])),
+                Err(a) => args.push(a),
+            },
+        }
+    }
+    let throws = notes.contains(&Note::Throws) as u16;
+    Some(Sig { args, tail: 4 + thunk + throws + (*generic).min(16) as u16 })
+}
+
+/// A store into the outgoing area before a call.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Store {
+    pub off: u16,
+    pub size: u16,
+    /// zero or a constant, which may cover several arguments
+    pub fixed: bool,
+    pub fp: bool,
+}
+
+/// Whether what the caller stores can be the argument of `size` bytes at `off`: a store of its own, or a wider one of a
+/// constant or a pair of words.
+fn covered(st: &[Store], off: u16, size: u16) -> bool {
+    st.iter().any(|s| s.off <= off && off + size <= s.off + s.size && (s.fixed || (s.off, s.size) == (off, size) || (s.size > 8 && size == 8)))
+}
+
+struct Solve<'a> {
+    sig: &'a Sig,
+    /// None: every type is known, nothing to check
+    st: Option<&'a [Store]>,
+    memo: HashMap<At, BTreeSet<Layout>>,
+}
+
+/// Where the next argument would go: which one, integer and FP registers used, the arm offset and the x86 slot.
+type At = (usize, u8, u8, u16, u16);
+
+const MAX_LAYOUTS: usize = 16;
+
+impl Solve<'_> {
+    /// Places one value. None: the caller doesn't store it.
+    fn place(&self, at: &mut At, (z, fp): Piece, out: &mut Layout) -> Option<()> {
+        let z = z as u16;
+        if fp {
+            if at.2 < 8 {
+                at.2 += 1;
+                return Some(());
+            }
+        } else if at.1 < 8 {
+            at.1 += 1;
+            if at.1 > 6 {
+                out.push((at.4, REG + at.1 as u16 - 1, 8));
+                at.4 += 1;
+            }
+            return Some(());
+        }
+        let off = at.3.next_multiple_of(z);
+        if self.st.is_some_and(|s| !covered(s, off, z)) {
+            return None;
+        }
+        out.push((at.4, off, z));
+        *at = (at.0, at.1, at.2, off + z, at.4 + 1);
+        Some(())
+    }
+
+    fn rest(&mut self, at: At) -> BTreeSet<Layout> {
+        if let Some(r) = self.memo.get(&at) {
+            return r.clone();
+        }
+        let mut found = BTreeSet::new();
+        let sig = self.sig;
+        match sig.args.get(at.0) {
+            None => {
+                let mut l = vec![];
+                let mut off = at.3.next_multiple_of(8);
+                let (mut n, mut slot) = (at.1, at.4);
+                for _ in 0..sig.tail {
+                    if n < 8 {
+                        n += 1;
+                        if n > 6 {
+                            l.push((slot, REG + n as u16 - 1, 8));
+                            slot += 1;
+                        }
+                    } else {
+                        l.push((slot, off, 8));
+                        off += 8;
+                        slot += 1;
+                    }
+                }
+                found.insert(l);
+            }
+            Some(Arg::Is(p)) => self.with(at, &[*p], &mut found),
+            Some(Arg::OneOf(v)) => v.iter().for_each(|v| self.with(at, v, &mut found)),
+            Some(Arg::Unknown(_)) => self.any(at, 4, vec![], &mut found),
+        }
+        self.memo.insert(at, found.clone());
+        found
+    }
+
+    fn with(&mut self, mut at: At, v: &[Piece], found: &mut BTreeSet<Layout>) {
+        let mut head = vec![];
+        if v.iter().all(|p| self.place(&mut at, *p, &mut head).is_some()) {
+            self.on(at, head, found);
+        }
+    }
+
+    fn on(&mut self, mut at: At, head: Layout, found: &mut BTreeSet<Layout>) {
+        at.0 += 1;
+        for l in self.rest(at) {
+            if found.len() <= MAX_LAYOUTS {
+                found.insert(head.iter().copied().chain(l).collect());
+            }
+        }
+    }
+
+    /// Every way up to `left` more pieces of an unknown type can go. In registers their width doesn't matter.
+    fn any(&mut self, at: At, left: u8, head: Layout, found: &mut BTreeSet<Layout>) {
+        self.on(at, head.clone(), found);
+        if left == 0 {
+            return;
+        }
+        for p in [(8, false), (4, false), (2, false), (1, false), (8, true), (4, true)] {
+            if p.0 < 8 && (if p.1 { at.2 < 8 } else { at.1 < 8 }) {
+                continue;
+            }
+            let (mut a, mut h) = (at, head.clone());
+            if self.place(&mut a, p, &mut h).is_some() {
+                self.any(a, left - 1, h, found);
+            }
+        }
+    }
+}
+
+/// True if copying x6, x7 and the arm stack word by word does the same.
+fn plain(l: &Layout) -> bool {
+    l.iter().all(|&(slot, off, z)| z == 8 && off == if slot < 2 { REG + 6 + slot } else { 8 * (slot - 2) })
+}
+
+/// A caller stores a value inside the arguments where the layout has none: the layout is wrong. The area is a multiple of
+/// 16 bytes, so nothing else is kept behind the last one there.
+fn stray(l: &Layout, args: usize, st: &[Store]) -> bool {
+    let end = l[..args].iter().filter(|e| e.1 < REG).map(|e| e.1 + e.2).max().unwrap_or(0).next_multiple_of(16);
+    let known = |s: &Store| l.iter().filter(|e| e.1 < REG).any(|e| if s.fixed { e.1 < s.off + s.size && s.off < e.1 + e.2 } else { e.1 == s.off });
+    st.iter().any(|s| s.off < end && !known(s))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answer {
+    /// the generic bridge does it right
+    Plain,
+    Packed(Layout),
+    /// not known: the types that stand in the way
+    Open(Vec<String>),
+}
+
+/// What the name alone says.
+pub fn from_name(sig: &Sig) -> Answer {
+    let unknown: Vec<String> = sig.args.iter().filter_map(|a| if let Arg::Unknown(s) = a { Some(s.clone()) } else { None }).collect();
+    let few = |p: &[Piece]| p.iter().filter(|p| !p.1).count();
+    if !unknown.is_empty() || sig.args.iter().any(|a| matches!(a, Arg::OneOf(v) if v.len() != 2 || !v[1].is_empty())) {
+        // four pieces at most each: with room left in the registers none of it matters
+        let (mut n, mut fp) = (0, 0);
+        for a in &sig.args {
+            let (i, f) = match a {
+                Arg::Is(p) => (few(&[*p]), 1 - few(&[*p])),
+                Arg::OneOf(v) => (v.iter().map(|v| few(v)).max().unwrap_or(0), v.iter().map(|v| v.len() - few(v)).max().unwrap_or(0)),
+                Arg::Unknown(_) => (4, 4),
+            };
+            n += i;
+            fp += f;
+        }
+        return if n <= 8 && fp <= 8 { Answer::Plain } else { Answer::Open(unknown) };
+    }
+    // a method that may or may not change its struct: the struct's pieces come last, and reading them does no harm
+    let args = sig.args.iter().flat_map(|a| if let Arg::OneOf(v) = a { v[0].iter().map(|p| Arg::Is(*p)).collect() } else { vec![a.clone()] }).collect();
+    let sig = Sig { args, tail: sig.tail };
+    let l = Solve { sig: &sig, st: None, memo: HashMap::new() }.rest((0, 0, 0, 0, 0)).pop_first().unwrap();
+    if plain(&l) { Answer::Plain } else { Answer::Packed(l) }
+}
+
+/// What the name and the stores before its calls say together.
+pub fn from_calls(sig: &Sig, sites: &[Vec<Store>]) -> Answer {
+    let mut all: Option<Layout> = None;
+    let open = match from_name(sig) {
+        Answer::Open(v) => Answer::Open(v),
+        a => return a,
+    };
+    for st in sites {
+        let found = Solve { sig, st: Some(st), memo: HashMap::new() }.rest((0, 0, 0, 0, 0));
+        if found.len() > MAX_LAYOUTS {
+            return open;
+        }
+        for l in found.into_iter().filter(|l| !stray(l, l.len() - sig.tail.min(l.len() as u16) as usize, st)) {
+            // the same words, one of them with fewer behind
+            all = Some(match all.take() {
+                None => l,
+                Some(a) if l.starts_with(&a) => l,
+                Some(a) if a.starts_with(&l) || plain(&a) && plain(&l) => a,
+                _ => return open,
+            });
+        }
+    }
+    match all {
+        None => open,
+        Some(l) if plain(&l) => Answer::Plain,
+        Some(l) => Answer::Packed(l),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lay_of(name: &str) -> Layout {
+        match from_name(&signature(name).unwrap()) {
+            Answer::Packed(l) => l,
+            a => panic!("{name}: {a:?}"),
+        }
+    }
+    fn st(v: &[(u16, u16)]) -> Vec<Store> {
+        v.iter().map(|&(off, size)| Store { off, size, fixed: false, fp: false }).collect()
+    }
+    const BAR: &str = "_$s8SkyLight22SLSMenuBarAgentManagerC8MenuBarsV0gD0V24frontmostAppConnectionID05spaceL007displayL010appearance15fullScreenSpace6active19selectedTitleBounds14appleLogoWidth011imageWindowL08revealed14revealDuration013hasHiddenUserrD00pq16AppearanceOnUserR017rightToLeftLayoutAGs6UInt32V_s6UInt64VSSSo18SLSAppearanceThemeVS2bSaySo6CGRectVG12CoreGraphics7CGFloatVAWSbA5_S3bSgtcfC";
+
+    /// SkyLight's MenuBar.init (MenuBarAgent's bar stayed hidden): a window ID and four Bools in one arm word. The theme's
+    /// type is private, so the name isn't enough, and the call settles it.
+    #[test]
+    fn menu_bar_from_its_call() {
+        let s = signature(BAR).unwrap();
+        assert_eq!(from_name(&s), Answer::Open(vec!["__C.SLSAppearanceTheme".into()]));
+        let Answer::Packed(l) = from_calls(&s, &[st(&[(0, 4), (4, 1), (5, 1), (6, 1), (7, 1)])]) else { panic!() };
+        assert_eq!(l[..7], [(0, REG + 6, 8), (1, REG + 7, 8), (2, 0, 4), (3, 4, 1), (4, 5, 1), (5, 6, 1), (6, 7, 1)]);
+        // no stores seen, or ones that fit no layout: no guess
+        assert!(matches!(from_calls(&s, &[vec![]]), Answer::Open(_)));
+        assert!(matches!(from_calls(&s, &[st(&[(0, 8), (8, 8)])]), Answer::Open(_)));
+    }
+
+    /// Structs of a library without an interface, passed in registers and by address, with five narrow values behind them.
+    /// "Everything but the last Bool is in registers" fits the first store alone.
+    #[test]
+    fn every_store_counts() {
+        let s = signature("$s2PS3ownyySi_S2iAA4PairVAA3BigVAA5ThreeVADSbs6UInt16Vs5Int32VSSSbtF").unwrap();
+        let Answer::Packed(l) = from_calls(&s, &[st(&[(0, 1), (2, 2), (4, 4), (8, 8), (16, 8), (24, 1)])]) else { panic!() };
+        assert_eq!(l[2..8], [(2, 0, 1), (3, 2, 2), (4, 4, 4), (5, 8, 8), (6, 16, 8), (7, 24, 1)]);
+    }
+
+    /// Two calls that say different things settle nothing.
+    #[test]
+    fn calls_that_disagree() {
+        let s = Sig { args: vec![Arg::Unknown("?".into()), Arg::Is((8, false)), Arg::Is((8, false)), Arg::Is((8, false)), Arg::Is((8, false)), Arg::Is((8, false)), Arg::Is((8, false)), Arg::Is((1, false)), Arg::Is((1, false)), Arg::Is((4, false))], tail: 4 };
+        let (a, b) = (st(&[(0, 1), (1, 1), (4, 4)]), st(&[(0, 1), (4, 4)]));
+        assert!(matches!(from_calls(&s, &[a.clone()]), Answer::Packed(_)));
+        assert!(matches!(from_calls(&s, &[b.clone()]), Answer::Packed(_)));
+        assert!(matches!(from_calls(&s, &[a, b]), Answer::Open(_)));
+    }
+
+    /// FindMyLocate.Device.init(String, String, String, Bool x 5): x6 and x7 hold the first two, one byte each for the rest.
+    #[test]
+    fn bools_a_byte_each() {
+        let l = lay_of("$s12FindMyLocate6DeviceV10identifier10deviceName03idsD2Id8isActive0j4ThisD00J9Companion0J13AutoMeCapable0J19InQuickSwitchCircleACSS_S2SS5btcfC");
+        assert_eq!(l[2..5], [(2, 0, 1), (3, 1, 1), (4, 2, 1)]);
+    }
+
+    /// The functions whose layout gen_swiftpk.py read from the callees: where the name alone is enough, it says the same.
+    #[test]
+    fn same_as_the_callees_read() {
+        // their callees load several Bools with one instruction, which the generator took for one wide argument
+        let merged = ["$s12FindMyLocate6DeviceV", "$s16WeatherAnalytics25LocationViewLoadErrorDataV"];
+        let mut known = 0;
+        for (n, pk) in crate::swiftpk_db::SWIFT_PK {
+            let Some(Answer::Packed(l)) = signature(n).map(|s| from_name(&s)) else { continue };
+            known += 1;
+            if !merged.iter().any(|m| n.starts_with(m)) {
+                assert!(pk.iter().all(|e| l.contains(e)), "{n}: {l:?}, not {pk:?}");
+            }
+        }
+        assert!(known >= 8, "{known}");
+    }
+
+    #[test]
+    fn types() {
+        // M.f(8 x Int, Int?, Bool?, Double?, Int32?, String?, CGPoint?, Date, Int16)
+        let l = lay_of("$s1M1fyySi_S7iSiSgSbSgSdSgs5Int32VSgSSSgSo7CGPointVSg10Foundation4DateVs5Int16VtF");
+        let want = [(2, 0, 8), (3, 8, 1), (4, 9, 1), (5, 16, 8), (6, 24, 1), (7, 32, 8), (8, 40, 8), (9, 48, 8), (10, 56, 8), (11, 64, 8), (12, 72, 1), (13, 80, 8), (14, 88, 2)];
+        assert_eq!(l[2..15], want);
+        // nine doubles, a Float and an Int: the two that don't fit come first on both stacks, x6 and x7 don't
+        let l = lay_of("$s1M1fyySd_S8dSfSitF");
+        assert_eq!(l[..2], [(0, 0, 8), (1, 8, 4)]);
+        // everything in registers, or whole words behind them
+        assert_eq!(from_name(&signature("$s1M1fyySi_SbtF").unwrap()), Answer::Plain);
+        assert_eq!(from_name(&signature("$s1M1fyySi_S8itF").unwrap()), Answer::Plain);
+        // async functions take their arguments differently and aren't called by name
+        assert_eq!(signature("$s1M1fyySi_S7iSbtYaF"), None);
+    }
+
+    #[test]
+    fn tables_are_sorted() {
+        assert!(db::TYPES.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(db::RESILIENT.windows(2).all(|w| w[0] < w[1]) && db::OBJECT_PROTOCOLS.windows(2).all(|w| w[0] < w[1]));
+    }
+}
