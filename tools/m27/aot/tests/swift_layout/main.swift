@@ -3,6 +3,9 @@
 // has its own.
 import CoreGraphics
 import Foundation
+#if LIVE
+import See
+#endif
 
 final class K { var v = 7; init() {} }
 final class L { var v = 9; init() {} }
@@ -34,7 +37,7 @@ struct G2<A, B> { var a: A; var b: B }
 enum GE<A, B> { case a(A), b(B), c, d }
 
 let k1 = K(), k2 = K(), l1 = L(), d1 = D(), o1 = NSObject(), ns1 = NSMutableString(string: "a long enough string to be an object")
-let arr = [1, 2, 3].map { $0 * CommandLine.arguments.count }, dict = ["a": arr[0]]
+let arr = [1, 2, 3].map { $0 * (CommandLine.arguments.count > 0 ? 3 : 0) }, dict = ["a": arr[0]]
 func nothing() {}
 let fn: () -> Void = nothing
 let cfn: @convention(c) () -> Void = { }
@@ -95,6 +98,7 @@ func convert(_ t: Any.Type, _ v: [UInt8], _ from: Int32, _ to: Int32) -> (Int32,
     return (r, why, Array(UnsafeRawBufferPointer(start: p, count: v.count)))
 }
 
+setbuf(stdout, nil)
 let trace = getenv("SWL_TRACE") != nil
 let mode = CommandLine.arguments[1]
 var lines: [String] = [], other: [String: String] = [:], fixture: [String] = []
@@ -119,6 +123,30 @@ func shape<V>(_ n: Int, _ j: Int, _ put: (UnsafeMutablePointer<V>) -> Void) {
     put(m.bindMemory(to: V.self, capacity: 1))
     let x = Array(UnsafeRawBufferPointer(start: m, count: size)), mine = x.withUnsafeBytes(text), t = V.self as Any.Type
     if mode == "dump" { lines.append("\(n) \(j) \(size) \(mine)"); return }
+    #if LIVE
+    // say: what native arm64 reads; live: what native x86_64 code reads in a translated program
+    func plain(_ s: String) -> String { s.replacingOccurrences(of: "0x[0-9a-f]+|pointerValue: [0-9]+", with: "0x", options: .regularExpression).replacingOccurrences(of: "\n", with: "|") }
+    if mode == "say" { lines.append("\(n) \(j) \(plain(seeNative(m, V.self, trusted: true)))"); return }
+    if mode == "live" {
+        guard let want = other["\(n) \(j)"] else { print("MISSING", n, j); return }
+        if trace { fputs("\(n) \(j) \(t) \(mine)\n", stderr) }
+        let ty = swl_type_of(swl_test_env(), unsafeBitCast(t, to: UnsafeRawPointer.self))
+        if trace { fputs("tree \(tree(t))\n", stderr) }
+        if swl_reason(ty) != 0 { T.vrefused += 1; return }
+        T.vsame += 1
+        let c = UnsafeMutableRawPointer.allocate(byteCount: size + 16, alignment: 16)
+        c.copyMemory(from: m, byteCount: size + 16)
+        var r: Int32 = 0, why: Int32 = 0
+        swl_test_convert(unsafeBitCast(t, to: UnsafeRawPointer.self), c, ARM, X86, &r, &why)
+        if r == 2 { T.vrefused += 1; return }
+        if r == 1 { T.vconv += 1 }
+        // The converted value is read here (if that crashes, so does the test); the raw one in a child.
+        let got = plain(seeNative(c, V.self, trusted: CommandLine.arguments[3] == "through")), raw = plain(seeNative(m, V.self, trusted: false))
+        if raw != want { T.vkept += 1; if raw.hasPrefix("CRASH") { T.exact += 1 } }
+        if got != want { T.bad += 1; if T.bad < 6 { print("BAD", n, j, t, "\n  want", want, "\n  raw ", raw, "\n  got ", got, "\n  tree", tree(t), "\n  arm ", mine) } }
+        return
+    }
+    #endif
     guard let line = other["\(n) \(j)"] else { if mode == "check" { print("MISSING", n, j); T.bad += 1 }; return }
     let f = line.split(separator: " "); if trace { fputs("\(n) \(j) \(V.self) \(line)\n", stderr) }
     if mode == "verify" { // the x86_64 values, converted to our layout there: native arm64 code reads them
@@ -161,7 +189,8 @@ func shape<V>(_ n: Int, _ j: Int, _ put: (UnsafeMutablePointer<V>) -> Void) {
 }
 
 knowAll()
-if mode == "dump" {
+if mode == "live" { swl_test_live(CommandLine.arguments[3] == "through" ? 1 : 0) }
+if mode == "dump" || mode == "say" {
     allShapes()
     try! lines.joined(separator: "\n").write(toFile: CommandLine.arguments[2], atomically: true, encoding: .utf8)
     print("dumped", lines.count)
@@ -171,6 +200,10 @@ if mode == "dump" {
         other["\(f[0]) \(f[1])"] = String(f[2])
     }
     allShapes()
+    if mode == "live" {
+        print("values \(T.vsame), refused \(T.vrefused): unconverted, native code misreads \(T.vkept) (\(T.exact) of them crash); converted \(T.vconv), still misread \(T.bad)")
+        exit(0)
+    }
     if mode == "verify" { print("read by native arm64 code: \(T.vsame) values, WRONG \(T.bad)"); exit(T.bad == 0 ? 0 : 1) }
     try! lines.joined(separator: "\n").write(toFile: CommandLine.arguments[2] + ".back", atomically: true, encoding: .utf8)
     let same = T.same.subtracting(T.conv).subtracting(T.refused.keys), conv = T.conv.subtracting(T.refused.keys)
@@ -183,8 +216,8 @@ if mode == "dump" {
         var at = Dictionary(uniqueKeysWithValues: addrs.keys.sorted().enumerated().map { ($1, UInt64(0x6000_0000_0000) + UInt64($0) << 12) })
         for (n, w) in addrs where w & 7 != 0 || w & ~low != 0 { at[n]! |= w & ~low } // a word with tag bits of its own
         let fake = { (s: String, size: Int) in bytes(s, size, { at[$0]! }).map { ($0 < 16 ? "0" : "") + String($0, radix: 16) }.joined() }
-        var o = ["# recorded by tests/swift_layout (oracle.sh): T tree, V arm64 bytes, x86_64 bytes; D: the type behind a metadata word"]
-        for (n, t) in [("anyInt.3", Int.self as Any.Type), ("anyKK.3", K??.self), ("px.3", Int.self), ("pk.3", K.self)] where at[n] != nil { o.append("D \(String(at[n]!, radix: 16)) \(tree(t))") }
+        var o = ["# recorded by tests/swift_layout (oracle.sh): T tree, V arm64 bytes, x86_64 bytes; D: a metadata word, is the value boxed, its type"]
+        for (n, t) in [("anyInt.3", Int.self as Any.Type), ("anyKK.3", K??.self), ("px.3", Int.self), ("pk.3", K.self), ("anyBig.3", Big.self)] where at[n] != nil { o.append("D \(String(at[n]!, radix: 16)) \(t == Big.self ? 1 : 0) \(tree(t))") }
         for l in fixture {
             let f = l.split(separator: " ")
             o.append(f[0] == "V" ? "V \(f[1] == "0" ? "-" : fake(String(f[2]), Int(f[1])!)) \(f[1] == "0" ? "-" : fake(String(f[3]), Int(f[1])!))" : l)

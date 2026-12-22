@@ -462,19 +462,33 @@ static swl_type *multi(kid_t *kids, u32 np, u32 nempty, int dynamic) {
     return t;
 }
 
-// The type's owner decides whose rules its own bits follow.
-static swl_type *own(swl_env *e, swl_type *t, int owner) {
+// The type's owner decides whose rules its own bits follow, and the type's witness table confirms it: `witness_rule`
+// says which side's inhabitants the table writes (-1: neither).
+static int witness_rule(const swl_type *t, const void *md);
+
+static swl_type *own(swl_env *e, swl_type *t, const void *md, int owner, int generic) {
+    if (t->kind == K_BAD) {
+        if (owner != SWL_RESILIENT) return t;
+        t = blob(0), t->xmode = X_HIDDEN; // native code's business; the caller sets the size
+    }
     if (owner == SWL_RESILIENT) {
-        if (t->kind == K_BAD) { t = blob(0); t->xmode = X_HIDDEN; } // native code's business; size is set by the caller
         t->pinned = PIN_X86, t->same = 1, t->first_diff = NEVER, t->owner_unknown = 0;
-    } else if (owner == SWL_PROGRAM && t->kind != K_BAD) {
-        t->pinned = PIN_ARM, t->first_diff = NEVER, t->owner_unknown = 0;
+        return t;
+    }
+    if (owner == SWL_UNKNOWN) {
+        if (!t->same) return bad(SWL_OWNER);
+        t->owner_unknown = t->first_diff != NEVER;
+        return t;
+    }
+    // Witnesses the arm64 compiler wrote follow arm64 rules. Those of a generic type ask their arguments' witnesses, and
+    // those of a generic class are the runtime's own, so they follow whatever their contents do.
+    int rule = t->first_diff != NEVER ? witness_rule(t, md) : owner == SWL_PROGRAM && !generic ? SWL_ARM : SWL_X86;
+    if (rule < 0 || (owner != SWL_PROGRAM && rule != SWL_X86)) return bad(SWL_WITNESS);
+    if (rule == SWL_ARM) {
+        t->pinned = PIN_ARM, t->first_diff = NEVER;
         if (!e->through_program) t->same = 1;
         else if (t->kind == K_OPT) t->same = t->kids[0].t->same;
         else if (t->kind == K_MULTI) { t->same = 1; for (u32 i = 0; i < t->nkids; i++) t->same &= t->kids[i].t->same; }
-    } else if (owner == SWL_UNKNOWN && t->kind != K_BAD) {
-        if (!t->same) return bad(SWL_OWNER);
-        t->owner_unknown = t->first_diff != NEVER;
     }
     return t;
 }
@@ -496,6 +510,24 @@ static vwt_t witness(const void *md) { vwt_t w; memcpy(&w, at_ptr(md, -8) + 64, 
 // argument), where all that matters is whether it needs converting: assume not, and check at the end.
 typedef struct frame { const void *md; struct frame *up; int depth, assumed; } frame;
 static const swl_type *type_of(swl_env *e, const void *md, frame *f);
+
+static int witness_rule(const swl_type *t, const void *md) {
+    typedef void store_t(void *v, u32 which, u32 empties, const void *md);
+    store_t *store;
+    ptr table = at_ptr(md, -8);
+    memcpy(&store, table + 56, 8); // storeEnumTagSinglePayload
+    u32 k = t->first_diff, rule = 3;
+    if (k >= xi_count(t, 0) || k >= xi_count(t, 1)) return SWL_X86; // no two rules to tell apart
+    uint8_t *b = zalloc(3 * (t->size + 16));
+    uint8_t *want[2] = {b + t->size + 16, b + 2 * (t->size + 16)};
+    store(b, k + 1, k + 1, md);
+    for (int side = 0; side < 2; side++) {
+        xi_put(t, want[side], k, side);
+        if (memcmp(b, want[side], t->size)) rule &= ~(1u << side);
+    }
+    free(b);
+    return rule & 2 ? SWL_X86 : rule & 1 ? SWL_ARM : -1;
+}
 
 static size_t name_len(ptr s) { // a mangled name may hold references, whose bytes may be 0
     ptr p = s;
@@ -659,7 +691,7 @@ static const swl_type *nominal(swl_env *e, const void *md, u64 kind, frame *f) {
     }
     if (kind != MD_OPTIONAL && (at_u32(desc, 0) & 0x80) && (w.flags & VW_NONPOD) && t->kind != K_BAD && owner != SWL_RESILIENT)
         if (args_hidden(e, desc, 28, args, t, f)) t = bad(SWL_HEAP);
-    t = own(e, t, owner);
+    t = own(e, t, md, owner, (at_u32(desc, 0) & 0x80) != 0);
     if (t->xmode == X_HIDDEN && t->kind == K_LEAF) {
         swl_type *b = blob((u32)w.size);
         b->xmode = X_HIDDEN, b->s[0].xi = b->s[1].xi = w.xi, b->pinned = t->pinned;
@@ -681,7 +713,7 @@ static swl_type *class_ref(swl_env *e, const void *md, frame *f) {
         if (!off || args_hidden(e, desc, 44, (const void *const *)((ptr)md + off), NULL, f)) return bad(SWL_HEAP);
     }
     int owner = e->owner ? e->owner(desc) : SWL_FROZEN;
-    return own(e, ref(SP_HEAP), owner == SWL_PROGRAM ? SWL_PROGRAM : SWL_FROZEN); // a reference's layout is never hidden
+    return own(e, ref(SP_HEAP), md, owner == SWL_PROGRAM ? SWL_PROGRAM : SWL_FROZEN, 0); // a reference's layout is never hidden
 }
 
 static const swl_type *build(swl_env *e, const void *md, frame *f) {
@@ -841,4 +873,9 @@ const swl_type *swl_parse(swl_env *e, const char **s) {
     }
     return bad(SWL_KIND);
 }
-void swl_seed(const void *md, const swl_type *t) { cache_add(md, t); } // tests: what a recorded metadata word stands for
+// tests: what a recorded metadata word stands for (boxed: an existential keeps such a value behind a pointer)
+void swl_seed(const void *md, const swl_type *t, int boxed) {
+    swl_type *c = zalloc(sizeof *c);
+    *c = *t, c->noninline = boxed != 0;
+    cache_add(md, c);
+}

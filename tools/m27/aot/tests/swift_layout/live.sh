@@ -1,0 +1,22 @@
+#!/bin/bash
+# The converter in a real translated program, on an Apple silicon Mac: live.sh WORKDIR M27AOT RT-OBJS [SHAPES] [SEED]
+# The arm64 program builds the values, m27aot translates it, and native x86_64 code (libSee, the Swift runtime) reads
+# them, before and after conversion. What the native arm64 program reads is the truth.
+set -e; export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES # values are read in forked children
+here=$(cd "$(dirname "$0")" && pwd); w=$1; aot=$2; rt=$3; mkdir -p "$w/gen"
+python3 "$here/gen.py" "$w/gen" "${4:-600}" "${5:-1}"
+cp "$here/main.swift" "$w/gen/main.swift"
+for a in arm64 x86_64; do
+    t=$a-apple-macos14; mkdir -p "$w/$a"
+    clang -target $t -O2 -Wall -I"$here" -c "$here/../../rt/aot_swlayout.c" -o "$w/$a/swl.o"
+    clang -target $t -O2 -Wall -I"$here" -c "$here/bridge.c" -o "$w/$a/bridge.o"
+    swiftc -O -swift-version 5 -enable-library-evolution -target $t -module-name See -parse-as-library -import-objc-header "$here/bridge.h" -emit-library \
+        -emit-module -emit-module-path "$w/$a/See.swiftmodule" "$here/see.swift" "$w/$a/swl.o" "$w/$a/bridge.o" -o "$w/$a/libSee.dylib" \
+        -Xlinker -install_name -Xlinker @rpath/libSee.dylib
+done
+swiftc -O -swift-version 5 -suppress-warnings -D LIVE -target arm64-apple-macos14 -num-threads 8 -module-name oracle -import-objc-header "$here/bridge.h" \
+    "$w"/gen/*.swift -I "$w/arm64" -L "$w/arm64" -lSee -Xlinker -rpath -Xlinker @executable_path -o "$w/arm64/oracle"
+"$w/arm64/oracle" say "$w/said.txt"
+"$aot" "$w/arm64/oracle" -o "$w/x86_64/oracle" --work "$w/work" --rt-objs "$rt" --backend cranelift 2>&1 | tail -3
+codesign -s - -f "$w/x86_64/oracle" 2>/dev/null
+for m in through outside; do echo "== $m"; "$w/x86_64/oracle" live "$w/said.txt" $m; done

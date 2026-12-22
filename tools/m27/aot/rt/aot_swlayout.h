@@ -34,8 +34,9 @@ enum {
 enum {
     SWL_FROZEN,      // both compilers know it: arm64 rules on one side, x86_64 rules on the other
     SWL_RESILIENT,   // only its own (native) module knows it: x86_64 rules on both sides
-    SWL_PROGRAM,     // the translated program's own type: native code asks its value witnesses, so arm64 rules for it on
-                     // both sides (its fields follow their own types, see through_program)
+    SWL_PROGRAM,     // the translated program's own type: native code asks its value witnesses, which are arm64 code, so arm64
+                     // rules on both sides (its fields follow their own types, see through_program). The witnesses are
+                     // tried, because those of generic types may follow either side.
     SWL_UNKNOWN
 };
 
