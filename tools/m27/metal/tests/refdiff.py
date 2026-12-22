@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # refdiff.py REFERENCE OURS [-v] [NAMEPART...]: compares two outputs of harness/mtlref (Apple's Metal, our layer) with the
-# tolerance each line carries and prints one line per difference. Exit status 1 when there are any.
-import sys, struct
+# tolerance each line carries (REFERENCE: tests/ref/mtlref.txt.gz, from an M5 Pro) and prints one line per difference. Exit status 1 when there are any.
+import gzip, sys
 import numpy as np
 
 def load(p):
     d, crash = {}, []
-    for l in open(p, errors="replace"):
+    for l in (gzip.open if p.endswith(".gz") else open)(p, "rt", errors="replace"):
         l = l.rstrip("\n")
         if l.startswith(("CRASH", "HANG")):
             crash.append(l)
