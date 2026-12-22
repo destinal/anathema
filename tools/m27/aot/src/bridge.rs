@@ -916,7 +916,7 @@ pub fn classify(name: &str) -> Kind {
         // one entry per name and the process ends with the program: nothing piles up
         return Kind::SwiftPk(Box::leak(swift_stack(p).into_boxed_slice()));
     }
-    if let Some(x) = crate::swiftxi::xi_call(name) {
+    if let Some(x) = crate::swiftxi::xi_call(name).filter(|_| !crate::swiftxi::off()) {
         return Kind::SwiftXi(x.how());
     }
     if let Some(&(_, n, e)) = CSIG_VA.iter().find(|e| e.0 == b) {

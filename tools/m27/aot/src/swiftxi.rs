@@ -246,6 +246,13 @@ fn words(tys: &[Ty]) -> Option<u8> {
     tys.iter().try_fold(0u8, |a, t| Some(a + t.words?))
 }
 
+/// M27AOT_NO_SWIFTXI=1 turns both parts off (no conversion around calls, the builtin tables bound as they are), to
+/// compare a program with and without them.
+pub fn off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("M27AOT_NO_SWIFTXI").is_some_and(|v| v == "1"))
+}
+
 /// The registers to convert for a call to native Swift function `name` (a Mach-O symbol, `_$s…`), if any.
 pub fn xi_call(name: &str) -> Option<XiCall> {
     let s = name.strip_prefix('_').unwrap_or(name).strip_prefix("$s")?;

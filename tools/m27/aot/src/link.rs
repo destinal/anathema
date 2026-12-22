@@ -607,7 +607,7 @@ pub fn link(li: LinkInput) -> Result<Vec<u8>, String> {
                 }
                 // libswiftCore's builtin value witnesses of a single reference, which the image's own metadata uses:
                 // arm-rule copies (rt/aot_abi.c), so a generic path agrees with the image's inlined Optionals
-                if let Some(&t) = ARM_RULE_VWT.iter().find(|e| e.0 == name).and_then(|e| obj_defs.get(e.1)) {
+                if let Some(&t) = ARM_RULE_VWT.iter().find(|e| e.0 == name && !crate::swiftxi::off()).and_then(|e| obj_defs.get(e.1)) {
                     fixups.insert(a, OutFix::Rebase((t as i64 + addend) as u64, 0));
                     continue;
                 }
