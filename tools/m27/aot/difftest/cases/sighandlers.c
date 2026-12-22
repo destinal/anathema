@@ -1,4 +1,4 @@
-// difftest: known="open: a forked child that traps (guard.c's handler) ends with SIGSEGV; traps.c does the same and works"
+// difftest:
 // Signals without looking at the registers: siginfo fields, masks, nested and restarted handlers, waiting for signals, the exit status of a crash (last).
 #include <errno.h>
 #include <pthread.h>

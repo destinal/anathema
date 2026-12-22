@@ -729,12 +729,12 @@ static inline cpu_t *aot_cpu_fast(void) {
 #define XSTACK_MIN 16
 #define XSTACK_MAX 128
 
-/* How many words can be read at p, which should be in [lo, hi): at least XSTACK_MIN (what was always
- * read), at most XSTACK_MAX, never past hi. */
+/* How many words can be read at p, which should be in [lo, hi): at most XSTACK_MAX, never past hi. On
+ * another stack (a coroutine's) XSTACK_MIN, what was always read. */
 static u64 readable_words(u64 p, u64 lo, u64 hi) {
     if (p < lo || p >= hi) return XSTACK_MIN;
     u64 n = (hi - p) / 8;
-    return n < XSTACK_MIN ? XSTACK_MIN : n > XSTACK_MAX ? XSTACK_MAX : n;
+    return n > XSTACK_MAX ? XSTACK_MAX : n;
 }
 
 /* The cpu_t of a live thread of this process, or null if it never ran lifted code: read from its TSD slot. */
@@ -805,8 +805,9 @@ void aot_thread_get_state(cpu_t *c, u64 target) {
     }
 }
 
-/* x86 -> arm, with the caller's registers in f. */
-static void enter_arm(cpu_t *c, eframe *f) {
+/* x86 -> arm, with the caller's registers in f. sig: a signal handler, whose arguments are all in registers. The words
+ * above its return address may not even be there: _sigtramp's frame can start right at the top of the sigaltstack. */
+static void enter_arm(cpu_t *c, eframe *f, int sig) {
     u64 save[12];
     for (int i = 0; i < 12; i++)
         save[i] = c->x[19 + i];
@@ -817,8 +818,7 @@ static void enter_arm(cpu_t *c, eframe *f) {
 
     for (int i = 0; i < 6; i++)
         c->x[i] = f->gpr[i];
-    c->x[6] = f->rsp[1];
-    c->x[7] = f->rsp[2];
+    if (!sig) c->x[6] = f->rsp[1], c->x[7] = f->rsp[2];
     c->x[8] = f->rax;
     c->x[20] = f->r13;
     c->x[21] = f->r12;
@@ -828,7 +828,7 @@ static void enter_arm(cpu_t *c, eframe *f) {
     u64 glo = 0, ghi = 0, go = aot_is_go();
     if (go && aot_go_enter(c, &glo, &ghi)) goto done; /* a fault handled by the runtime */
     u64 top = (u64)pthread_get_stackaddr_np(pthread_self());
-    u64 nw = readable_words((u64)&f->rsp[3], top - pthread_get_stacksize_np(pthread_self()), top);
+    u64 nw = sig ? 0 : readable_words((u64)&f->rsp[3], top - pthread_get_stacksize_np(pthread_self()), top);
     u64 sp = (c->sp - 128) & ~15ull;
     sp = (sp - nw * 8) & ~15ull;
     if (sp < c->stack_lo + (glo ? 1024 : 65536)) {
@@ -931,7 +931,7 @@ static __attribute__((noinline)) void enter_signal(cpu_t *c, eframe *f) {
         f->gpr[2] = (u64)&ac.uc;
     }
     if (c->sp > c->stack_lo + 65536 + 2 * SIGNAL_GAP) c->sp -= SIGNAL_GAP;
-    enter_arm(c, f);
+    enter_arm(c, f, 1);
     memcpy(c, regs, sizeof regs);
     c->nzcv = nzcv;
     c->excl_addr = ~0ull;
@@ -966,7 +966,7 @@ static __attribute__((noinline)) void enter_signal(cpu_t *c, eframe *f) {
 void aot_enter_c(eframe *f) {
     cpu_t *c = aot_cpu_fast();
     if (__builtin_expect(f->rsp[0] - aot_sigtramp < 128, 0)) enter_signal(c, f);
-    else enter_arm(c, f);
+    else enter_arm(c, f, 0);
 }
 
 /* ---- setjmp / longjmp for lifted code ----
