@@ -312,18 +312,31 @@ pub struct Store {
     pub fp: bool,
 }
 
+/// What the code before one call shows.
+#[derive(Debug, Clone, Default)]
+pub struct Site {
+    pub stores: Vec<Store>,
+    /// it sets v7: only then can FP arguments be on the stack
+    pub v7: bool,
+}
+
 /// Whether what the caller stores can be the argument of `size` bytes at `off`: a store of its own, or a wider one of a
-/// constant or a pair of words.
-fn covered(st: &[Store], off: u16, size: u16) -> bool {
-    st.iter().any(|s| s.off <= off && off + size <= s.off + s.size && (s.fixed || (s.off, s.size) == (off, size) || (s.size > 8 && size == 8)))
+/// constant or a pair of words. `merged`: also part of a wider one, as when it copies neighbouring Bools at once.
+fn covered(st: &[Store], off: u16, size: u16, merged: bool) -> bool {
+    st.iter().any(|s| s.off <= off && off + size <= s.off + s.size && (s.fixed || merged || (s.off, s.size) == (off, size) || (s.size > 8 && size == 8)))
 }
 
 struct Solve<'a> {
     sig: &'a Sig,
     /// None: every type is known, nothing to check
-    st: Option<&'a [Store]>,
-    memo: HashMap<At, BTreeSet<Layout>>,
+    st: Option<&'a Site>,
+    /// arguments of known types may share a store
+    merged: bool,
+    memo: HashMap<At, Found>,
 }
+
+/// Layouts, each with how many of its entries at the end stand for what comes after the arguments.
+type Found = BTreeSet<(Layout, usize)>;
 
 /// Where the next argument would go: which one, integer and FP registers used, the arm offset and the x86 slot.
 type At = (usize, u8, u8, u16, u16);
@@ -332,7 +345,7 @@ const MAX_LAYOUTS: usize = 16;
 
 impl Solve<'_> {
     /// Places one value. None: the caller doesn't store it.
-    fn place(&self, at: &mut At, (z, fp): Piece, out: &mut Layout) -> Option<()> {
+    fn place(&self, at: &mut At, (z, fp): Piece, known: bool, out: &mut Layout) -> Option<()> {
         let z = z as u16;
         if fp {
             if at.2 < 8 {
@@ -348,7 +361,7 @@ impl Solve<'_> {
             return Some(());
         }
         let off = at.3.next_multiple_of(z);
-        if self.st.is_some_and(|s| !covered(s, off, z)) {
+        if self.st.is_some_and(|s| !covered(&s.stores, off, z, known && self.merged) || fp && !known && !s.v7) {
             return None;
         }
         out.push((at.4, off, z));
@@ -356,7 +369,7 @@ impl Solve<'_> {
         Some(())
     }
 
-    fn rest(&mut self, at: At) -> BTreeSet<Layout> {
+    fn rest(&mut self, at: At) -> Found {
         if let Some(r) = self.memo.get(&at) {
             return r.clone();
         }
@@ -380,7 +393,8 @@ impl Solve<'_> {
                         slot += 1;
                     }
                 }
-                found.insert(l);
+                let n = l.len();
+                found.insert((l, n));
             }
             Some(Arg::Is(p)) => self.with(at, &[*p], &mut found),
             Some(Arg::OneOf(v)) => v.iter().for_each(|v| self.with(at, v, &mut found)),
@@ -390,24 +404,24 @@ impl Solve<'_> {
         found
     }
 
-    fn with(&mut self, mut at: At, v: &[Piece], found: &mut BTreeSet<Layout>) {
+    fn with(&mut self, mut at: At, v: &[Piece], found: &mut Found) {
         let mut head = vec![];
-        if v.iter().all(|p| self.place(&mut at, *p, &mut head).is_some()) {
+        if v.iter().all(|p| self.place(&mut at, *p, true, &mut head).is_some()) {
             self.on(at, head, found);
         }
     }
 
-    fn on(&mut self, mut at: At, head: Layout, found: &mut BTreeSet<Layout>) {
+    fn on(&mut self, mut at: At, head: Layout, found: &mut Found) {
         at.0 += 1;
-        for l in self.rest(at) {
+        for (l, tail) in self.rest(at) {
             if found.len() <= MAX_LAYOUTS {
-                found.insert(head.iter().copied().chain(l).collect());
+                found.insert((head.iter().copied().chain(l).collect(), tail));
             }
         }
     }
 
     /// Every way up to `left` more pieces of an unknown type can go. In registers their width doesn't matter.
-    fn any(&mut self, at: At, left: u8, head: Layout, found: &mut BTreeSet<Layout>) {
+    fn any(&mut self, at: At, left: u8, head: Layout, found: &mut Found) {
         self.on(at, head.clone(), found);
         if left == 0 {
             return;
@@ -417,7 +431,7 @@ impl Solve<'_> {
                 continue;
             }
             let (mut a, mut h) = (at, head.clone());
-            if self.place(&mut a, p, &mut h).is_some() {
+            if self.place(&mut a, p, false, &mut h).is_some() {
                 self.any(a, left - 1, h, found);
             }
         }
@@ -429,11 +443,16 @@ fn plain(l: &Layout) -> bool {
     l.iter().all(|&(slot, off, z)| z == 8 && off == if slot < 2 { REG + 6 + slot } else { 8 * (slot - 2) })
 }
 
-/// A caller stores a value inside the arguments where the layout has none: the layout is wrong. The area is a multiple of
-/// 16 bytes, so nothing else is kept behind the last one there.
-fn stray(l: &Layout, args: usize, st: &[Store]) -> bool {
-    let end = l[..args].iter().filter(|e| e.1 < REG).map(|e| e.1 + e.2).max().unwrap_or(0).next_multiple_of(16);
-    let known = |s: &Store| l.iter().filter(|e| e.1 < REG).any(|e| if s.fixed { e.1 < s.off + s.size && s.off < e.1 + e.2 } else { e.1 == s.off });
+/// A caller stores a value inside the arguments where the layout has none, or one that the arguments sharing it don't
+/// fill: the layout is wrong. The area is a multiple of 16 bytes, so nothing else is kept behind the last one there.
+fn stray(l: &Layout, tail: usize, st: &[Store]) -> bool {
+    let args: Vec<_> = l[..l.len() - tail].iter().filter(|e| e.1 < REG).collect();
+    let end = args.iter().map(|e| e.1 + e.2).max().unwrap_or(0).next_multiple_of(16);
+    let known = |s: &Store| {
+        let inside: Vec<_> = args.iter().filter(|e| e.1 < s.off + s.size && s.off < e.1 + e.2).collect();
+        let at = l.iter().any(|e| e.1 == s.off);
+        if s.fixed { !inside.is_empty() || at } else { at && (inside.len() < 2 || inside.iter().map(|e| e.2).sum::<u16>() == s.size) }
+    };
     st.iter().any(|s| s.off < end && !known(s))
 }
 
@@ -467,23 +486,40 @@ pub fn from_name(sig: &Sig) -> Answer {
     // a method that may or may not change its struct: the struct's pieces come last, and reading them does no harm
     let args = sig.args.iter().flat_map(|a| if let Arg::OneOf(v) = a { v[0].iter().map(|p| Arg::Is(*p)).collect() } else { vec![a.clone()] }).collect();
     let sig = Sig { args, tail: sig.tail };
-    let l = Solve { sig: &sig, st: None, memo: HashMap::new() }.rest((0, 0, 0, 0, 0)).pop_first().unwrap();
+    let l = Solve { sig: &sig, st: None, merged: false, memo: HashMap::new() }.rest((0, 0, 0, 0, 0)).pop_first().unwrap().0;
     if plain(&l) { Answer::Plain } else { Answer::Packed(l) }
 }
 
 /// What the name and the stores before its calls say together.
-pub fn from_calls(sig: &Sig, sites: &[Vec<Store>]) -> Answer {
+pub fn from_calls(sig: &Sig, sites: &[Site]) -> Answer {
     let mut all: Option<Layout> = None;
     let open = match from_name(sig) {
         Answer::Open(v) => Answer::Open(v),
         a => return a,
     };
     for st in sites {
-        let found = Solve { sig, st: Some(st), memo: HashMap::new() }.rest((0, 0, 0, 0, 0));
-        if found.len() > MAX_LAYOUTS {
-            return open;
+        // one store for several arguments only where one store each explains nothing
+        let mut fit = vec![];
+        for merged in [false, true] {
+            let found = Solve { sig, st: Some(st), merged, memo: HashMap::new() }.rest((0, 0, 0, 0, 0));
+            if found.len() > MAX_LAYOUTS {
+                return open;
+            }
+            fit = found.into_iter().filter(|(l, tail)| !stray(l, *tail, &st.stores)).collect();
+            if !fit.is_empty() {
+                break;
+            }
         }
-        for l in found.into_iter().filter(|l| !stray(l, l.len() - sig.tail.min(l.len() as u16) as usize, st)) {
+        // with a Bool or another narrow value among the stores, a layout whose arguments are all of them is right, and
+        // one that leaves some to chance is not
+        let all_of_them = |(l, tail): &(Layout, usize)| {
+            let args = &l[..l.len() - tail];
+            st.stores.iter().any(|s| s.size < 8) && st.stores.iter().all(|s| args.iter().any(|e| e.1 == s.off))
+        };
+        if fit.iter().any(all_of_them) {
+            fit.retain(all_of_them);
+        }
+        for (l, _) in fit {
             // the same words, one of them with fewer behind
             all = Some(match all.take() {
                 None => l,
@@ -510,8 +546,8 @@ mod tests {
             a => panic!("{name}: {a:?}"),
         }
     }
-    fn st(v: &[(u16, u16)]) -> Vec<Store> {
-        v.iter().map(|&(off, size)| Store { off, size, fixed: false, fp: false }).collect()
+    fn st(v: &[(u16, u16)]) -> Site {
+        Site { stores: v.iter().map(|&(off, size)| Store { off, size, fixed: false, fp: false }).collect(), v7: false }
     }
     const BAR: &str = "_$s8SkyLight22SLSMenuBarAgentManagerC8MenuBarsV0gD0V24frontmostAppConnectionID05spaceL007displayL010appearance15fullScreenSpace6active19selectedTitleBounds14appleLogoWidth011imageWindowL08revealed14revealDuration013hasHiddenUserrD00pq16AppearanceOnUserR017rightToLeftLayoutAGs6UInt32V_s6UInt64VSSSo18SLSAppearanceThemeVS2bSaySo6CGRectVG12CoreGraphics7CGFloatVAWSbA5_S3bSgtcfC";
 
@@ -524,7 +560,7 @@ mod tests {
         let Answer::Packed(l) = from_calls(&s, &[st(&[(0, 4), (4, 1), (5, 1), (6, 1), (7, 1)])]) else { panic!() };
         assert_eq!(l[..7], [(0, REG + 6, 8), (1, REG + 7, 8), (2, 0, 4), (3, 4, 1), (4, 5, 1), (5, 6, 1), (6, 7, 1)]);
         // no stores seen, or ones that fit no layout: no guess
-        assert!(matches!(from_calls(&s, &[vec![]]), Answer::Open(_)));
+        assert!(matches!(from_calls(&s, &[st(&[])]), Answer::Open(_)));
         assert!(matches!(from_calls(&s, &[st(&[(0, 8), (8, 8)])]), Answer::Open(_)));
     }
 
@@ -545,6 +581,26 @@ mod tests {
         assert!(matches!(from_calls(&s, &[a.clone()]), Answer::Packed(_)));
         assert!(matches!(from_calls(&s, &[b.clone()]), Answer::Packed(_)));
         assert!(matches!(from_calls(&s, &[a, b]), Answer::Open(_)));
+    }
+
+    /// GameServices' types are private. AchievementDescription.init (gamed): the caller copies the Int?'s nil byte and the
+    /// Bool behind it with one 2-byte store. Profile.init: a word and two Bool?s, no matter how many FP registers the
+    /// private types might fill.
+    #[test]
+    fn game_services() {
+        let s = signature("$s12GameServices22AchievementDescriptionV4game2id7groupId5title010unachievedD008achievedD013maximumPoints8isHidden0N10Replayable13rarityPercent5image18activityIdentifier0T10Properties12releaseStateAcA3RefVyAA0A0_pG_S2SSgS3SSiSgS2bSdSgASyAA11ImageEntity_pGSgAVSDyS2SGSgAA07ReleaseX0OSgtcfC").unwrap();
+        let mut at = st(&[(0, 8), (8, 8), (16, 8), (24, 8), (32, 2), (34, 1), (40, 8), (48, 1), (56, 8), (64, 8), (72, 8), (80, 8), (88, 8)]);
+        let Answer::Packed(l) = from_calls(&s, &[at.clone()]) else { panic!() };
+        let want = [(2, 0, 8), (3, 8, 8), (4, 16, 8), (5, 24, 8), (6, 32, 1), (7, 33, 1), (8, 34, 1), (9, 40, 8), (10, 48, 1), (11, 56, 8), (12, 64, 8), (13, 72, 8), (14, 80, 8), (15, 88, 8)];
+        assert_eq!(l[..16], [&[(0, REG + 6, 8), (1, REG + 7, 8)], &want[..]].concat());
+        // four bytes in one store, and only three of them arguments
+        at.stores[4].size = 4;
+        at.stores.remove(5);
+        assert!(matches!(from_calls(&s, &[at]), Answer::Open(_)));
+
+        let s = signature("$s12GameServices7ProfileV6player13subscriptions7contact8nickname0F4Name5image7artwork15isChallengeable29supportsMultiplayerActivitiesAcA3RefVyAA6Player_pG_AC13SubscriptionsVANyAA7Contact_pGSgSSSgAvNyAA11ImageEntity_pGSgAA7ArtworkVSgSbSgA1_tcfC").unwrap();
+        let Answer::Packed(l) = from_calls(&s, &[st(&[(0, 8), (8, 1), (9, 1)])]) else { panic!() };
+        assert_eq!(l[..5], [(0, REG + 6, 8), (1, REG + 7, 8), (2, 0, 8), (3, 8, 1), (4, 9, 1)]);
     }
 
     /// FindMyLocate.Device.init(String, String, String, Bool x 5): x6 and x7 hold the first two, one byte each for the rest.

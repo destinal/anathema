@@ -232,7 +232,7 @@ pub fn boundary_calls(p: &Program, untyped: &dyn Fn(usize) -> bool) -> Vec<(u64,
 /// What the code before a call stores into its outgoing area, for swift_sig: the stores at sp since the last call or
 /// branch, the last one to each place. A frame of variable size pushes the arguments (`stp x8, x9, [sp, #-32]!`), and
 /// unoptimized code goes through a copy of sp.
-pub fn outgoing(p: &Program, call: u64) -> Vec<crate::swift_sig::Store> {
+pub fn outgoing(p: &Program, call: u64) -> crate::swift_sig::Site {
     let mut from = call;
     while call - from < 1600 {
         match p.insns.get(&(from - 4)) {
@@ -288,7 +288,7 @@ pub fn outgoing(p: &Program, call: u64) -> Vec<crate::swift_sig::Store> {
             if r == SP {
                 match moved {
                     Some(at) => sp = at,
-                    None => return vec![],
+                    None => return Default::default(),
                 }
             } else if r != ZR {
                 place[r as usize] = moved;
@@ -299,10 +299,20 @@ pub fn outgoing(p: &Program, call: u64) -> Vec<crate::swift_sig::Store> {
             vfixed[r as usize] = matches!(*ins, Insn::Movi { .. });
         }
     }
-    st.into_iter()
+    let stores = st
+        .into_iter()
         .filter(|s| (0..0x1000).contains(&(s.0 - sp)))
         .map(|(at, size, fixed, fp)| crate::swift_sig::Store { off: (at - sp) as u16, size: size as u16, fixed, fp })
-        .collect()
+        .collect();
+    // no call keeps v7, so an argument there is set after the last one, maybe before a branch
+    let mut v7 = false;
+    for a in (1..=400).map(|n| call - 4 * n) {
+        match p.insns.get(&a) {
+            None | Some((_, Insn::Bl { .. } | Insn::Blr { .. })) => break,
+            Some((_, i)) => i.vreg_uses(&mut |r| v7 |= r == 7),
+        }
+    }
+    crate::swift_sig::Site { stores, v7 }
 }
 
 /// Swift imports whose arguments may go to the stack: how many calls, the first, and what swift_sig makes of the name
@@ -321,7 +331,7 @@ pub fn swift_calls(m: &crate::macho::Macho, p: &Program) -> BTreeMap<String, Swi
         let (sig, name) = sigs[i].as_ref().unwrap();
         let st: Vec<_> = calls.iter().map(|&a| outgoing(p, a)).collect();
         let all = from_calls(sig, &st);
-        (m.imports[i].name.clone(), SwiftCalls { calls: calls.len(), first: calls[0], stores: st.into_iter().next().unwrap(), by_name: name.clone(), all })
+        (m.imports[i].name.clone(), SwiftCalls { calls: calls.len(), first: calls[0], stores: st.into_iter().next().unwrap().stores, by_name: name.clone(), all })
     };
     sites.into_iter().map(one).collect()
 }
