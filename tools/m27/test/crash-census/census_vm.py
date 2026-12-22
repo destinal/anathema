@@ -31,6 +31,8 @@ ap.add_argument("--idle2", type=int, default=300, help="seconds of idle after th
 ap.add_argument("--mem", default="6144")
 ap.add_argument("--smp", default="4")
 ap.add_argument("--keep", action="store_true", help="keep the overlay and data disk")
+ap.add_argument("--shutdown-only", action="store_true",
+                help="no walk: log in, idle, shut down cleanly (with --keep: a clean base for apfs-edit layers)")
 a = ap.parse_args()
 
 out = Path(a.out).resolve()
@@ -217,6 +219,10 @@ try:
     # one line, nothing typed after it: under load the shell can come up after the typing, and a typed `sudo -v`
     # then threw the password and the next line away (sudo flushes the terminal's input before it asks); walk.sh
     # takes the password from the data disk itself
+    if a.shutdown_only:
+        q.type(f"sudo -S shutdown -h now < {vol}/pw", 0.12); q.key("ret")
+        proc.wait(timeout=600)
+        raise SystemExit("shut down (--shutdown-only)")
     q.type(f"sh {vol}/walk.sh {a.idle2} &", 0.12); q.key("ret")
     note("walk.sh started")
     # walk.sh opens 11 apps at about 45 s each (App Store last, 90 s); Control Center and Notification Center are
