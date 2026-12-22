@@ -113,6 +113,11 @@ const CSIGS: &[(&str, &str)] = &[
     // three arguments of mach_vm_map (vm_prot_t, vm_prot_t, vm_inherit_t) are 4-byte ints packed on the arm64
     // stack, one 8-byte slot each on x86_64 (logd's firehose buffers failed to map with KERN_INVALID_ARGUMENT)
     ("mach_vm_map", "iI^QQQiIQiiiI"),
+    // CommonCrypto is not among gen_csig_db.py's headers either: CCCryptorCreateWithMode's 10th and 11th arguments
+    // (int numRounds, CCModeOptions options) share one 8-byte arm64 stack slot, then cryptorRef; x86_64 gives each its
+    // own slot. Through the generic bridge the x86 side read options as cryptorRef and stored to it (Music, SIGBUS
+    // in CCCryptorCreateWithMode at launch)
+    ("CCCryptorCreateWithMode", "iIIII^v^vQ^vQiI^v"),
     ("CGRectApplyAffineTransform", "RRA"), ("CGRectCreateDictionaryRepresentation", "^vR"),
     ("CGPointEqualToPoint", "CPP"), ("CGSizeEqualToSize", "CSS"),
     ("CGContextFillRect", "v^vR"), ("CGContextStrokeRect", "v^vR"), ("CGContextClearRect", "v^vR"),
@@ -1446,6 +1451,14 @@ mod csig_db_tests {
             assert_eq!(super::csig(n), Some(format!("i{tok}{rest}")), "{n}");
         }
         assert_eq!(super::csig("TCCAccessPreflightWithAuditToken"), Some(format!("i^v{tok}^v")));
+    }
+    #[test]
+    fn cccryptor_create_with_mode() {
+        // 12 arguments: numRounds (int) and options (uint32) are packed into one arm64 stack slot before cryptorRef
+        let want = "iIIII^v^vQ^vQiI^v";
+        assert_eq!(super::csig("CCCryptorCreateWithMode").as_deref(), Some(want));
+        assert!(matches!(super::classify("_CCCryptorCreateWithMode"), super::Kind::Csig(e) if e == want));
+        assert!(super::emit(&[(0, "_CCCryptorCreateWithMode".into())]).1.contains("aot_call_csig(c, (u64)t_0, &cs_0)"));
     }
     #[test]
     fn mach_vm_map() {
