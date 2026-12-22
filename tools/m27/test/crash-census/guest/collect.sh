@@ -26,8 +26,12 @@ find /Library/Logs/DiagnosticReports /Users/*/Library/Logs/DiagnosticReports -na
         log show --last boot --style compact --info --debug --predicate "process == \"$p\"" 2>/dev/null | tail -60 > "$O/ctx/$p.txt"
     done
 # and always these, whose failures leave no report (no panel, screencapture's rc=1)
-for p in screencapture screencaptureui ControlCenter NotificationCenter; do
+for p in screencapture screencaptureui; do
     log show --last boot --style compact --info --debug --predicate "process == \"$p\"" 2>/dev/null | tail -60 > "$O/ctx/$p.txt"
+done
+# the menu-bar popovers (network, Control Center, clock) are ControlCenter's; keep what it and its hosts say, not only the end
+for p in ControlCenter NotificationCenter chronod; do
+    log show --last boot --style compact --info --predicate "process == \"$p\"" 2>/dev/null | tail -4000 > "$O/ctx/$p.txt"
 done
 echo "log-rc=$r lines=$(wc -l < "$O/log.txt") seconds=$i" > "$O/done.txt"
 sync

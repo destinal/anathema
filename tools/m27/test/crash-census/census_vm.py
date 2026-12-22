@@ -244,6 +244,8 @@ try:
 
     time.sleep(150)
     shot("walk-a")
+    panel("network", W * 0.823, (0.75, 0.05, 0.99, 0.45), 6)                 # the network item left of Control Center
+    time.sleep(10)
     panel("control-center", W * 0.86, (0.9, 0.05, 0.99, 0.45), 6)
     time.sleep(120)
     panel("notification-center", W * 0.934, (0.9, 0.05, 0.99, 0.6), 8)   # clock: Notification Center + widgets
