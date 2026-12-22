@@ -113,6 +113,11 @@ const CSIGS: &[(&str, &str)] = &[
     // three arguments of mach_vm_map (vm_prot_t, vm_prot_t, vm_inherit_t) are 4-byte ints packed on the arm64
     // stack, one 8-byte slot each on x86_64 (logd's firehose buffers failed to map with KERN_INVALID_ARGUMENT)
     ("mach_vm_map", "iI^QQQiIQiiiI"),
+    // CommonCrypto is not among gen_csig_db.py's headers either: CCCryptorCreateWithMode's 10th and 11th arguments
+    // (int numRounds, CCModeOptions options) share one 8-byte arm64 stack slot, then cryptorRef; x86_64 gives each its
+    // own slot. Through the generic bridge the x86 side read options as cryptorRef and stored to it (Music, SIGBUS
+    // in CCCryptorCreateWithMode at launch)
+    ("CCCryptorCreateWithMode", "iIIII^v^vQ^vQiI^v"),
     ("CGRectApplyAffineTransform", "RRA"), ("CGRectCreateDictionaryRepresentation", "^vR"),
     ("CGPointEqualToPoint", "CPP"), ("CGSizeEqualToSize", "CSS"),
     ("CGContextFillRect", "v^vR"), ("CGContextStrokeRect", "v^vR"), ("CGContextClearRect", "v^vR"),
@@ -339,6 +344,9 @@ pub enum Kind {
     /// pthread_get_stackaddr_np (0), pthread_get_stacksize_np (1): of its own thread, translated code is told the
     /// bounds of the arm stack it runs on (rt/aot_rt.c aot_pthread_stack)
     PthreadStack(u8),
+    /// gives the program a method's IMP (see classify): the runtime remembers the method's types for calls through it
+    /// (rt/aot_abi.c aot_get_imp; the `how` there)
+    GetImp(u8),
     /// a way to get executable memory (mmap, mprotect, vm_protect, mach_vm_protect, pthread_jit_write_protect_supported_np,
     /// SecTaskCopyValueForEntitlement): translated code cannot run what it writes, so the runtime refuses it
     /// (rt/aot_abi.c aot_jit_call; the `how` there)
@@ -387,14 +395,23 @@ pub enum Kind {
 
 /// Swift functions with narrow stack arguments whose parameters are known from the symbol's own name (swift-demangle) and
 /// the public definitions of the types in it, one letter per scalar: w a word (a pointer, half a String, a Color or Font,
-/// which hold one object each, or a value too big for registers, passed by address), b a Bool or the nil flag of an
-/// Optional, d a floating-point number on its own (CGFloat, Font.Weight). An Optional of a number goes as "wb".
+/// which hold one object each, or a value too big for registers, passed by address), i a 32-bit number (UInt32, Int32,
+/// a window ID), b a Bool, an Optional Bool or the nil flag of an Optional, d a floating-point number on its own (CGFloat,
+/// Font.Weight). An Optional of a number goes as "wb".
 const SWIFT_ARGS: &[(&str, &str)] = &[
     // WeatherUI.CurrentObservationViewAttributes.init: the four models, the location style, then from description on.
     // With the stack copied word by word, its Bools landed in pointers (swift_retain(0x101010000), every WeatherWidget).
     (
         "$s9WeatherUI32CurrentObservationViewAttributesV07currentD018todayDailyForecast11rainContent8location0M5Style11description11isDataDense29conditionGlyphForegroundColor05labelV00W4Font0oV00oX00sV00sX0011temperatureV00yX00yX6Weight019usesSoftTemperatureX0018highLowTemperatureV0018highLowTemperatureX00mV00mX00mxZ022showNumericOnlyHighLow15useVerticalText17showConditionText17showConditionIcon14symbolOverride019showSevereConditionT00M19DegreesSpacerHeight0M19NameTopSpacerHeight0S19IconTopSpacerHeight05valueX7Opacity16showOfflineLabelAcA0cdE5ModelV_AA0ijE5ModelVAA010RainInlinelE5ModelVSg0A4Core8LocationVAC08LocationN0OSSSb05SwiftB00V0VSgA25_A22_0X0VA25_A27_A25_A27_A25_A27_A27_0Z0VSgSbA25_A27_A25_A27_A29_S4bSSSgSb12CoreGraphics7CGFloatVA34_A34_A34_SbtcfC",
         "wwwww ww b wwwwwwwww wb b wwww d bbbb ww b dddd b",
+    ),
+    // SkyLight.SLSMenuBarAgentManager.MenuBars.MenuBar.init: frontmostAppConnectionID, spaceID, displayID, appearance,
+    // fullScreenSpace, active, selectedTitleBounds in x0..x7, appleLogoWidth and revealDuration in d0/d1, then imageWindowID
+    // (UInt32), revealed, hasHiddenUserMenuBar, the appearance Bool and rightToLeftLayout (Bool?) packed in one arm stack
+    // word. Copied as a word, WindowServer read revealed from the word behind it: MenuBarAgent's bar stayed hidden at y=-30.
+    (
+        "$s8SkyLight22SLSMenuBarAgentManagerC8MenuBarsV0gD0V24frontmostAppConnectionID05spaceL007displayL010appearance15fullScreenSpace6active19selectedTitleBounds14appleLogoWidth011imageWindowL08revealed14revealDuration013hasHiddenUserrD00pq16AppearanceOnUserR017rightToLeftLayoutAGs6UInt32V_s6UInt64VSSSo18SLSAppearanceThemeVS2bSaySo6CGRectVG12CoreGraphics7CGFloatVAWSbA5_S3bSgtcfC",
+        "w w ww w b b w d i b d b b b",
     ),
 ];
 
@@ -406,6 +423,7 @@ fn swift_stack(params: &str) -> Vec<(u16, u16, u16)> {
     for p in params.chars().filter(|c| *c != ' ') {
         let size = match p {
             'w' => 8,
+            'i' => 4,
             'b' => 1,
             'd' => {
                 fp += 1;
@@ -864,6 +882,10 @@ pub fn classify(name: &str) -> Kind {
     match b {
         "pthread_get_stackaddr_np" => return Kind::PthreadStack(0),
         "pthread_get_stacksize_np" => return Kind::PthreadStack(1),
+        "class_getMethodImplementation" => return Kind::GetImp(0),
+        "method_getImplementation" => return Kind::GetImp(1),
+        "method_setImplementation" => return Kind::GetImp(2),
+        "class_replaceMethod" => return Kind::GetImp(3),
         _ => {}
     }
     match b {
@@ -1071,7 +1093,7 @@ pub(crate) fn icsig_entries() -> Vec<(&'static str, String)> {
 pub fn emit(imports: &[(usize, String)]) -> (String, String) {
     let mut s = String::from("\t.intel_syntax noprefix\n\t.text\n");
     let mut c = String::from(
-        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_valist(cpu_t *c, u64 target, u32 k, u32 flavor);\nvoid aot_call_vafmt(cpu_t *c, u64 fn, u32 n, u32 flavor);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_sret_callbacks(cpu_t *c);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_longjmp(cpu_t *c, u32 how) __attribute__((noreturn));\nvoid aot_pthread_stack(cpu_t *c, u64 target, u32 how);\nvoid aot_jit_call(cpu_t *c, u64 target, u32 how);\nvoid aot_midi(cpu_t *c, u64 target, u32 how);\nvoid aot_tlv(cpu_t *c);\nvoid aot_ssl_cipher(cpu_t *c, u64 target, u32 how);\nvoid aot_gss_oid(cpu_t *c, u64 target, u32 args);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
+        "#include \"aot.h\"\ntypedef struct { u32 gp, fp; void *ov, *rs; } aot_va;\nvoid aot_call_vaint(cpu_t *c, u64 target, u32 nfixed);\nvoid aot_call_fmt(cpu_t *c, u64 target, u32 fixed, u32 fmtreg, u32 objc_fmt);\nvoid aot_call_valist(cpu_t *c, u64 target, u32 k, u32 flavor);\nvoid aot_call_vafmt(cpu_t *c, u64 fn, u32 n, u32 flavor);\nvoid aot_call_pairs(cpu_t *c, u64 target, u32 fixed, u32 dbl);\nvoid aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);\ntypedef struct csig_cache { const char *enc; void *sig; } csig_cache;\nvoid aot_call_csig(cpu_t *c, u64 target, csig_cache *cc);\nvoid aot_call_csig_va(cpu_t *c, u64 target, csig_cache *cc, u32 nfixed);\nvoid aot_fatal_call(cpu_t *c, const char *name);\nvoid aot_sret_callbacks(cpu_t *c);\nvoid aot_chkstk(cpu_t *c);\nvoid aot_longjmp(cpu_t *c, u32 how) __attribute__((noreturn));\nvoid aot_pthread_stack(cpu_t *c, u64 target, u32 how);\nvoid aot_get_imp(cpu_t *c, u64 target, u32 how);\nvoid aot_jit_call(cpu_t *c, u64 target, u32 how);\nvoid aot_midi(cpu_t *c, u64 target, u32 how);\nvoid aot_tlv(cpu_t *c);\nvoid aot_ssl_cipher(cpu_t *c, u64 target, u32 how);\nvoid aot_gss_oid(cpu_t *c, u64 target, u32 args);\nvoid aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n);\ntypedef struct { u64 w[3], arm; } aot_xstr;\nvoid aot_xstr_in(cpu_t *c, u32 reg, aot_xstr *s);\nvoid aot_xstr_out(aot_xstr *s, int back);\nu64 aot_xstr_ret(u64 s);\nu32 aot_xstr_static(cpu_t *c, u32 reg);\n",
     );
     for (i, name) in imports {
         let kind = classify(name);
@@ -1137,6 +1159,9 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
             }
             Kind::PthreadStack(how) => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_pthread_stack(c, (u64)t_{i}, {how}); }}", quote(name));
+            }
+            Kind::GetImp(how) => {
+                let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_get_imp(c, (u64)t_{i}, {how}); }}", quote(name));
             }
             Kind::Jit(how) => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_jit_call(c, (u64)t_{i}, {how}); }}", quote(name));
@@ -1326,6 +1351,14 @@ mod csig_db_tests {
         assert_eq!(super::csig("TCCAccessPreflightWithAuditToken"), Some(format!("i^v{tok}^v")));
     }
     #[test]
+    fn cccryptor_create_with_mode() {
+        // 12 arguments: numRounds (int) and options (uint32) are packed into one arm64 stack slot before cryptorRef
+        let want = "iIIII^v^vQ^vQiI^v";
+        assert_eq!(super::csig("CCCryptorCreateWithMode").as_deref(), Some(want));
+        assert!(matches!(super::classify("_CCCryptorCreateWithMode"), super::Kind::Csig(e) if e == want));
+        assert!(super::emit(&[(0, "_CCCryptorCreateWithMode".into())]).1.contains("aot_call_csig(c, (u64)t_0, &cs_0)"));
+    }
+    #[test]
     fn mach_vm_map() {
         // 11 arguments, the last three 4-byte ints: the typed bridge repacks them, the generic one copies whole words
         let want = "iI^QQQiIQiiiI";
@@ -1359,6 +1392,10 @@ mod csig_db_tests {
         assert_eq!(super::swift_stack("ww ww ww ww ww bb w"), *pk);
         // a nil flag directly behind its value, a word aligned again after it, numbers in registers left out
         assert_eq!(super::swift_stack("wwwwwwww wb d b w"), [(2, 0, 8), (3, 8, 1), (4, 9, 1), (5, 16, 8)]);
+        // MenuBarAgent's MenuBar.init: a window ID and four Bools share the first arm stack word, one x86 slot each
+        let mb = "_$s8SkyLight22SLSMenuBarAgentManagerC8MenuBarsV0gD0V24frontmostAppConnectionID05spaceL007displayL010appearance15fullScreenSpace6active19selectedTitleBounds14appleLogoWidth011imageWindowL08revealed14revealDuration013hasHiddenUserrD00pq16AppearanceOnUserR017rightToLeftLayoutAGs6UInt32V_s6UInt64VSSSo18SLSAppearanceThemeVS2bSaySo6CGRectVG12CoreGraphics7CGFloatVAWSbA5_S3bSgtcfC";
+        let super::Kind::SwiftPk(pk) = super::classify(mb) else { panic!("MenuBar.init copied word by word") };
+        assert_eq!(pk, [(2, 0, 4), (3, 4, 1), (4, 5, 1), (5, 6, 1), (6, 7, 1)]);
         for (n, p) in super::SWIFT_ARGS {
             assert!(!crate::swiftpk_db::SWIFT_PK.iter().any(|e| e.0 == *n), "{n} is in both tables");
             let super::Kind::SwiftPk(pk) = super::classify(&format!("_{n}")) else { panic!("{n}") };
@@ -1542,6 +1579,9 @@ mod va_tests {
         // a thread's own stack bounds: the arm stack's
         assert!(matches!(classify("_pthread_get_stackaddr_np"), Kind::PthreadStack(0)));
         assert!(matches!(classify("_pthread_get_stacksize_np"), Kind::PthreadStack(1)));
+        for (i, n) in ["_class_getMethodImplementation", "_method_getImplementation", "_method_setImplementation", "_class_replaceMethod"].iter().enumerate() {
+            assert!(matches!(classify(n), Kind::GetImp(k) if k as usize == i), "{n}");
+        }
         // executable memory: refused to translated code
         assert!(matches!(classify("_mmap"), Kind::Jit(0)));
         assert!(matches!(classify("_mach_vm_protect"), Kind::Jit(2)));
