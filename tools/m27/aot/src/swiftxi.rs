@@ -321,7 +321,7 @@ mod tests {
     }
 
     // The names and register layouts are from swiftc 6.4.4's IR for these declarations (both targets agree on the
-    // registers; the values in them differ): tests/swiftxi/sigs.swift.
+    // registers; the values in them differ).
     #[test]
     fn repro_library() {
         // nameKK(_: K??) -> String
@@ -390,7 +390,8 @@ mod vwt_tests {
         let rt = include_str!("../rt/aot_abi.c");
         for (native, ours) in crate::link::ARM_RULE_VWT {
             let ours = ours.strip_prefix('_').unwrap();
-            assert!(rt.contains(&format!("XI_TABLE(XI_{}, {ours})", match native { "_$sBoWV" => "BO", "_$sBOWV" => "BUNK", _ => "BB" })), "{ours}");
+            let k = match native { "_$sBoWV" => "XI_BO", "_$sBOWV" => "XI_BUNK", _ => "XI_BB" };
+            assert!(rt.contains(&format!("const swift_vwt {ours} = XI_VWT({k});")), "{ours}");
             assert!(rt.contains(&format!("\"{}\"", native.strip_prefix('_').unwrap())), "{native}");
         }
     }

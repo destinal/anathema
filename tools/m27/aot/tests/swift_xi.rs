@@ -27,6 +27,9 @@ fn extra_inhabitants_follow_the_arm_rule() {
         .arg(&bin));
     assert!(ok, "{out}");
     let (ok, out) = run(&mut Command::new(&bin));
+    // the copies answer as a real arm64 libswiftCore does (tests/swift_xi/arm64_ref.c)
+    let probe = Command::new(&bin).arg("probe").output().unwrap();
     let _ = std::fs::remove_file(&bin);
     assert!(ok, "{out}");
+    assert_eq!(String::from_utf8_lossy(&probe.stdout), include_str!("swift_xi/arm64.expected"));
 }

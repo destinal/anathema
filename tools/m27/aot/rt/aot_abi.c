@@ -1789,7 +1789,7 @@ _Static_assert(sizeof(swift_vwt) == 88, "ValueWitnessTable");
 /* The empty case of an Optional around such a value, arm rule (the runtime's getEnumTagSinglePayloadImpl and its
  * store twin for a payload of 8 bytes with XI_COUNT extra inhabitants: more empty cases than that would take a tag
  * byte after the payload). */
-unsigned aot_xi_arm_get_tag(const void *value, unsigned empty, const void *self) {
+static unsigned xi_arm_get_tag(const void *value, unsigned empty, const void *self) {
     if (empty > XI_COUNT && ((const u8 *)value)[8]) {
         u32 idx;
         memcpy(&idx, value, 4);
@@ -1797,10 +1797,10 @@ unsigned aot_xi_arm_get_tag(const void *value, unsigned empty, const void *self)
     }
     u64 v;
     memcpy(&v, value, 8);
-    return v < XI_COUNT ? (unsigned)v + 1 : 0;
+    return v < XI_LEAST ? (unsigned)v + 1 : 0; /* as arm64's: no check against the count */
 }
 
-void aot_xi_arm_store_tag(void *value, unsigned tag, unsigned empty, const void *self) {
+static void xi_arm_store_tag(void *value, unsigned tag, unsigned empty, const void *self) {
     int extra = empty > XI_COUNT;
     if (tag <= XI_COUNT) {
         if (extra) ((u8 *)value)[8] = 0;
@@ -1833,16 +1833,20 @@ static const swift_vwt *xi_native(int k) {
     return t;
 }
 
-#define XI_TABLE(K, sym)                                                                                                  \
-    static void *sym##_ib(void *d, void *s, const void *m) { return xi_native(K)->init_buffer(d, s, m); }                \
-    static void sym##_de(void *o, const void *m) { xi_native(K)->destroy(o, m); }                                        \
-    static void *sym##_ic(void *d, void *s, const void *m) { return xi_native(K)->init_copy(d, s, m); }                  \
-    static void *sym##_ac(void *d, void *s, const void *m) { return xi_native(K)->assign_copy(d, s, m); }                \
-    static void *sym##_it(void *d, void *s, const void *m) { return xi_native(K)->init_take(d, s, m); }                  \
-    static void *sym##_at(void *d, void *s, const void *m) { return xi_native(K)->assign_take(d, s, m); }                \
-    __attribute__((visibility("hidden"))) const swift_vwt sym = { sym##_ib, sym##_de, sym##_ic, sym##_ac, sym##_it,       \
-                                                                  sym##_at, aot_xi_arm_get_tag, aot_xi_arm_store_tag, 8, \
-                                                                  8, XI_FLAGS, XI_COUNT };
-XI_TABLE(XI_BO, aot_xi_Bo)
-XI_TABLE(XI_BUNK, aot_xi_BO)
-XI_TABLE(XI_BB, aot_xi_Bb)
+#define XI_COPIES(K)                                                                                       \
+    static void *K##_ib(void *d, void *s, const void *m) { return xi_native(K)->init_buffer(d, s, m); }   \
+    static void K##_de(void *o, const void *m) { xi_native(K)->destroy(o, m); }                           \
+    static void *K##_ic(void *d, void *s, const void *m) { return xi_native(K)->init_copy(d, s, m); }     \
+    static void *K##_ac(void *d, void *s, const void *m) { return xi_native(K)->assign_copy(d, s, m); }   \
+    static void *K##_it(void *d, void *s, const void *m) { return xi_native(K)->init_take(d, s, m); }     \
+    static void *K##_at(void *d, void *s, const void *m) { return xi_native(K)->assign_take(d, s, m); }
+XI_COPIES(XI_BO)
+XI_COPIES(XI_BUNK)
+XI_COPIES(XI_BB)
+#define XI_VWT(K) { K##_ib, K##_de, K##_ic, K##_ac, K##_it, K##_at, xi_arm_get_tag, xi_arm_store_tag, 8, 8, XI_FLAGS, XI_COUNT }
+/* named in link.rs ARM_RULE_VWT; a hidden symbol, bound to within the image only */
+#pragma GCC visibility push(hidden)
+const swift_vwt aot_xi_Bo = XI_VWT(XI_BO);
+const swift_vwt aot_xi_BO = XI_VWT(XI_BUNK);
+const swift_vwt aot_xi_Bb = XI_VWT(XI_BB);
+#pragma GCC visibility pop

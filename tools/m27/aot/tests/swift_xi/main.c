@@ -2,6 +2,7 @@
  * converts nested Optionals around a native Swift call. The native tables and the callee are played by this program. */
 #include "aot_abi.c"
 #include <stdarg.h>
+#include "probe.h"
 
 static const char *enc;
 static int failed;
@@ -58,7 +59,11 @@ void aot_call_generic(cpu_t *c, u64 target) {
     c->x[3] = 0x7f0012345670;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1) { /* for the comparison with arm64.expected */
+        PROBE("Bo", &aot_xi_Bo, 0); PROBE("BO", &aot_xi_BO, 0); PROBE("Bb", &aot_xi_Bb, 0);
+        return 0;
+    }
     /* the bridge: arguments x0 (K??), x2 (String?? word 1), x5 ([T]???) are converted; x1 is an Int that stays */
     cpu_t *c = aot_cpu();
     memset(mem, 0, sizeof mem);
