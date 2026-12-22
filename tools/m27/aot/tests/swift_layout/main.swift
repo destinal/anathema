@@ -62,8 +62,6 @@ func knowAll() {
     know("pT", pT); know("anyInt", anyInt); know("anyKK", anyKKnil); know("anyKKs", anyKKsome); know("anyBig", anyBig)
     know("weak", weakBox); know("boxInt", boxInt); know("boxKK", boxKK); know("metaP", metaP); know("cfs", cfs); know("subQ", subQ); know("nsQ", nsQ); know("blk", blk); know("set1", set1); know("gck", gck); know("empty", [Int]())
 }
-// Known limit: padding that still holds most of a known pointer is written by that pointer's name, and a one-byte tag in
-// the same word then changes with the address. Such a miss is always a tag next to padding, and goes away on a rerun.
 func text(_ b: UnsafeRawBufferPointer) -> String {
     var o: [String] = []
     for i in stride(from: 0, to: b.count, by: 8) {
@@ -124,7 +122,8 @@ func shape<V>(_ n: Int, _ j: Int, _ put: (UnsafeMutablePointer<V>) -> Void) {
     m.initializeMemory(as: UInt8.self, repeating: 0, count: size + 16)
     put(m.bindMemory(to: V.self, capacity: 1))
     let x = Array(UnsafeRawBufferPointer(start: m, count: size)), mine = x.withUnsafeBytes(text), t = V.self as Any.Type
-    if mode == "dump" { lines.append("\(n) \(j) \(size) \(mine)"); return }
+    let raw = { (b: [UInt8]) in b.isEmpty ? "-" : b.map { ($0 < 16 ? "0" : "") + String($0, radix: 16) }.joined() }
+    if mode == "dump" { lines.append("\(n) \(j) \(size) \(mine) \(raw(x))"); return }
     #if LIVE
     // say: what native arm64 reads; live: what native x86_64 code reads in a translated program
     func plain(_ s: String) -> String { s.replacingOccurrences(of: "0x[0-9a-f]+|pointerValue: [0-9]+", with: "0x", options: .regularExpression).replacingOccurrences(of: "\n", with: "|") }
@@ -162,9 +161,17 @@ func shape<V>(_ n: Int, _ j: Int, _ put: (UnsafeMutablePointer<V>) -> Void) {
         if why != 4 { print("SIZE", n, t, f[0], size, tree(t)); T.bad += 1 }
         return
     }
-    let a = bytes(String(f[1]), size, { addrs[$0]! }), arm = a.withUnsafeBytes(text)
+    var a = bytes(String(f[1]), size, { addrs[$0]! })
     var da = [UInt8](repeating: 0, count: size + 1), dx = da
-    swl_defined(swl_test_env(), ty, a, ARM, &da); swl_defined(swl_test_env(), ty, x, X86, &dx)
+    swl_defined(swl_test_env(), ty, x, X86, &dx)
+    // A word is a pointer only if all of it is defined. A tag next to padding that still holds an old pointer isn't one:
+    // it keeps the bytes it had, not the address its name has here.
+    let was = Array(f[2].utf8)
+    for w in stride(from: 0, to: size, by: 8) where dx[w ..< min(w + 8, size)].contains(where: { $0 != 0xff }) {
+        for i in w ..< min(w + 8, size) { a[i] = UInt8(String(decoding: was[2 * i ..< 2 * i + 2], as: UTF8.self), radix: 16)! }
+    }
+    let arm = a.withUnsafeBytes(text)
+    swl_defined(swl_test_env(), ty, a, ARM, &da)
     let equal = { (p: [UInt8], q: [UInt8], d: [UInt8]) in !(0 ..< size).contains { (p[$0] ^ q[$0]) & d[$0] != 0 } }
     let differ = !equal(a, x, da) || !equal(a, x, dx)
     if differ { T.differ.insert(n) }
