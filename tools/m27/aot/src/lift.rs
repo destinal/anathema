@@ -1224,6 +1224,10 @@ impl<'a> Lifter<'a> {
                     format!("{set}({rd}, c->v[{rn}].{get}[0]);")
                 }
             }
+            CvtFI { rd, rn, mode: 5, .. } => {
+                let (get, _) = fpacc(1);
+                format!("{{ extern u64 aot_x_jcvt(double); u64 r = aot_x_jcvt(c->v[{rn}].{get}[0]); {} N = C = V = 0; Z = r >> 32; }}", setr(false, rd, "(u32)r"))
+            }
             CvtFI { sf, ftype, rd, rn, signed, mode, fbits } => {
                 let (get, _) = fpacc(ftype);
                 let src = if ftype == 3 { format!("H2F(c->v[{rn}].h[0])") } else { format!("(double)c->v[{rn}].{get}[0]") };

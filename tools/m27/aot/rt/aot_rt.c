@@ -1868,6 +1868,14 @@ u64 aot_x_frecpe(u64 x, u32 n) { return aot_frecpe(x, (int)n); }
 u64 aot_x_frsqrte(u64 x, u32 n) { return aot_frsqrte(x, (int)n); }
 double aot_x_h2f(u32 h) { return H2F((u16)h); }
 u32 aot_x_d2h(double d) { return D2H(d); }
+/* FJCVTZS, JavaScript's ToInt32: towards zero, modulo 2^32, 0 for NaN and infinities. Bit 32: Z, set when the result
+ * is the value (not for -0). */
+u64 aot_x_jcvt(double d) {
+    if (d != d || d - d != 0) return 0;
+    double t = trunc(d), m = fmod(t, 4294967296.0);
+    u32 r = (u32)(i64)m;
+    return r | (u64)(t == d && (double)(i32)r == d && !(d == 0 && signbit(d))) << 32;
+}
 const u32 aot_cp_zero = 0;
 
 void aot_dczva(u64 a) { memset((void *)(a & ~63ull), 0, 64); }

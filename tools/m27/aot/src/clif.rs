@@ -69,6 +69,7 @@ const RT: &[(&str, &[Type], Option<Type>)] = &[
     ("aot_x_frsqrte", &[I64, I32], Some(I64)),
     ("aot_x_h2f", &[I32], Some(F64)),
     ("aot_x_d2h", &[F64], Some(I32)),
+    ("aot_x_jcvt", &[F64], Some(I64)),
 ];
 
 /// runtime functions only Go programs' units call (declared only for them, so other objects stay as they were)
@@ -3356,6 +3357,17 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     self.b.ins().fdemote(F32, a)
                 };
                 self.vset(rd, r)
+            }
+            CvtFI { rd, rn, mode: 5, .. } => {
+                let d = self.vget(rn, F64);
+                let r = self.rt("aot_x_jcvt", &[d]).unwrap();
+                let v = self.b.ins().ireduce(I32, r);
+                self.setw(rd, v);
+                let z = self.b.ins().ushr_imm(r, 32);
+                let z = self.b.ins().ireduce(I8, z);
+                let o = self.b.ins().iconst(I8, 0);
+                self.set_flags([o, z, o, o]);
+                self.lazy = None;
             }
             CvtFI { sf, ftype, rd, rn, signed, mode, fbits } => {
                 let t = self.ftype(ftype)?;

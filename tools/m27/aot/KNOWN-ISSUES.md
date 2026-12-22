@@ -114,3 +114,4 @@ more than another entry.
 | crash reports could crash themselves | #82, #119 | |
 | a signal handler of translated code overwrote x0-x18, the flags and v0-v31 of the code it interrupted (sshd-session: 25 of 400 logins failed) | `main` | `signal_regs_test.c` |
 | CLS was wrong in the C backend | branch `agent/aot-difftest-2` | `difftest/cases/`: intops.c |
+| FJCVTZS (every JavaScript engine) was a trap | branch `agent/aot-difftest-2` | `difftest/cases/`: intops.c |

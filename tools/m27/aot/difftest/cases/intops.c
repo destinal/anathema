@@ -32,7 +32,7 @@ N void ones(int64_t a) { U1(clz, w) U1(clz, x) U1(cls, w) U1(cls, x) U1(rbit, w)
   uint32_t c = (uint32_t)a; H(__crc32b(c, a)); H(__crc32h(c, a)); H(__crc32w(c, a >> 9)); H(__crc32d(c, a)); H(__crc32cb(c, a)); H(__crc32ch(c, a)); H(__crc32cw(c, a)); H(__crc32cd(c, a)); }
 #define FI(o, w, t) { uint64_t r; __asm__(#o " %" #w "0, %" #t "1" : "=r"(r) : "w"(d)); H(r); }
 #define ALL(o) FI(o##s, w, d) FI(o##s, x, d) FI(o##u, w, d) FI(o##u, x, d)
-N void conv(double d) { ALL(fcvtz) ALL(fcvtn) ALL(fcvta) ALL(fcvtm) ALL(fcvtp) float f = (float)d; H(f != f ? 2 : vreinterpret_u32_f32(vdup_n_f32(f))[0]); { uint64_t r; __asm__("fcvtzs %0, %s1, #7\n" : "=r"(r) : "w"(f)); H(r); __asm__("fcvtzu %w0, %d1, #31\n" : "=r"(r) : "w"(d)); H(r); } __fp16 q = (__fp16)d; H(db(q)); { double r; 
+N void conv(double d) { ALL(fcvtz) ALL(fcvtn) ALL(fcvta) ALL(fcvtm) ALL(fcvtp) FI(fjcvtzs, w, d) float f = (float)d; H(f != f ? 2 : vreinterpret_u32_f32(vdup_n_f32(f))[0]); { uint64_t r; __asm__("fcvtzs %0, %s1, #7\n" : "=r"(r) : "w"(f)); H(r); __asm__("fcvtzu %w0, %d1, #31\n" : "=r"(r) : "w"(d)); H(r); } __fp16 q = (__fp16)d; H(db(q)); { double r; 
 #define FR(o) __asm__(#o " %d0, %d1" : "=w"(r) : "w"(d)); H(db(r)); __asm__(#o " %s0, %s1" : "=w"(r) : "w"(f)); H(db((float)vget_lane_f32(vreinterpret_f32_f64(vdup_n_f64(r)), 0)));
   FR(frintn) FR(frinta) FR(frintm) FR(frintp) FR(frintz) FR(frinti) FR(frintx) FR(fsqrt) FR(fabs) FR(fneg) FR(frecpe) FR(frsqrte) FR(frecpx) } }
 #define F2(o) { double r; __asm__(#o " %d0, %d1, %d2" : "=w"(r) : "w"(a), "w"(b)); H(db(r)); float x = a, y = b, z; __asm__(#o " %s0, %s1, %s2" : "=w"(z) : "w"(x), "w"(y)); H(db(z)); }
