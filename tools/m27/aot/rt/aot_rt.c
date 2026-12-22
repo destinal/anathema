@@ -1452,7 +1452,8 @@ void aot_icall(cpu_t *c, u64 target) {
     }
     if (target == 0) {
         aot_err("m27aot[%s]: call through NULL, lr=arm+0x%llx\n", aot_name, (unsigned long long)(c->x[30] - IMG(0)));
-        aot_die();
+        fflush(stderr);
+        __asm__ volatile("callq *%0" : : "r"(target)); /* SIGSEGV at 0, as on arm64 */
     }
     if (tlv_call(c, target)) {
         aot_tlv(c);
@@ -1708,9 +1709,14 @@ void aot_fell(cpu_t *c, u64 pc) {
 }
 
 void aot_brk(cpu_t *c, u64 pc, u32 imm) {
-    aot_err("m27aot[%s]: brk #0x%x at arm 0x%llx (trap)\n", aot_name, imm, (unsigned long long)pc);
+    aot_err("m27aot[%s]: %s #0x%x at arm 0x%llx (trap)\n", aot_name, imm >> 16 ? "udf" : "brk", imm & 0xffff, (unsigned long long)pc);
     aot_dump(c);
-    aot_die();
+    fflush(stderr);
+    /* the signal the program (its handler, its parent) would get on arm64; again if a handler returns, as there */
+    for (;;) {
+        if (imm >> 16) __asm__ volatile("ud2");
+        else __asm__ volatile("int3");
+    }
 }
 
 /* arm64 Darwin svc #0x80: x16 = number (negative = mach trap), carry set on error. */

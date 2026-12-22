@@ -115,4 +115,5 @@ more than another entry.
 | a signal handler of translated code overwrote x0-x18, the flags and v0-v31 of the code it interrupted (sshd-session: 25 of 400 logins failed) | `main` | `signal_regs_test.c` |
 | CLS was wrong in the C backend | branch `agent/aot-difftest-2` | `difftest/cases/`: intops.c |
 | FJCVTZS (every JavaScript engine) was a trap | branch `agent/aot-difftest-2` | `difftest/cases/`: intops.c |
+| `brk`, `udf` and a call through NULL raised SIGABRT: now SIGTRAP, SIGILL and SIGSEGV | branch `agent/aot-difftest-2` | `difftest/cases/`: traps.c |
 | a `__text` whose last function has at most 3 instructions: it was taken for the stub right after it; when it returns a struct, every call of that stub's import passed x8 as a hidden first argument | branch `agent/aot-difftest-2` | `difftest/cases/`: short_last.c |
