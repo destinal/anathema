@@ -170,6 +170,10 @@ impl Macho {
         for _ in 0..ncmds {
             let cmd = rd32(&data, off);
             let sz = rd32(&data, off + 4) as usize;
+            // a size below its own header never moves on: 2^32 - 1 such commands were all kept
+            if sz < 8 || sz > data.len() - off {
+                return Err(format!("load command {cmd:#x} at {off:#x} has the impossible size {sz}"));
+            }
             let raw = data[off..off + sz].to_vec();
             match cmd {
                 LC_SEGMENT_64 => {
@@ -365,8 +369,10 @@ impl Macho {
             let (o, n) = (info[k].0 as usize, info[k].1 as usize);
             self.data.get(o..o + n).ok_or_else(|| format!("LC_DYLD_INFO: {what} info {o:#x}+{n:#x} is outside the file"))
         };
+        // every one of them needs 8 bytes of the file, 4-byte aligned
+        let max = self.data.len() / 4;
         let mut fixups = BTreeMap::new();
-        for a in rebases(stream(0, "rebase")?, &self.segs)? {
+        for a in rebases(stream(0, "rebase")?, &self.segs, max)? {
             let o = self.off_of(a).ok_or_else(|| format!("LC_DYLD_INFO: rebase of {a:#x}, which has no bytes in the file"))?;
             let v = rd64(&self.data, o);
             fixups.insert(a, Fixup::Rebase { target: v & 0x00ff_ffff_ffff_ffff, high8: (v >> 56) as u8 });
@@ -375,7 +381,7 @@ impl Macho {
         let mut index: std::collections::HashMap<(String, i32, bool), usize> = Default::default();
         // dyld binds the plain stream first, then the lazy one; a weak bind replaces what either put there
         for (k, what) in [(1, "bind"), (3, "lazy bind"), (2, "weak bind")] {
-            for b in binds(stream(k, what)?, &self.segs, what)? {
+            for b in binds(stream(k, what)?, &self.segs, what, max)? {
                 let name = b.name.strip_suffix("$LEGACYMAC").unwrap_or(&b.name).to_string();
                 let lib = if k == 2 { BIND_WEAK_LOOKUP } else { b.lib };
                 // A missing function behind a lazy pointer is only an error once it is called, and dyld_stub_binder
@@ -480,6 +486,7 @@ struct Ops<'a> {
     seg: Option<usize>,
     off: u64,
     what: &'a str,
+    max: usize,
 }
 
 impl Ops<'_> {
@@ -529,6 +536,14 @@ impl Ops<'_> {
     fn skip(&mut self, n: u64) {
         self.off = self.off.wrapping_add(n);
     }
+    /// A counted run of pointers: a file holds at most `max`, so a stream that names more is refused before any is kept
+    /// (a run may stay on one spot or cover a segment of any stated size, and its count is a free 64-bit number).
+    fn run(&self, count: u64, so_far: usize) -> Result<(), String> {
+        if count > (self.max.saturating_sub(so_far)) as u64 {
+            return self.err(&format!("{count} more pointers than the file has room for"));
+        }
+        Ok(())
+    }
     fn at(&self) -> Result<u64, String> {
         let Some(i) = self.seg else { return self.err("no segment set") };
         let s = &self.segs[i];
@@ -540,8 +555,8 @@ impl Ops<'_> {
 }
 
 /// The addresses a rebase stream names.
-fn rebases(b: &[u8], segs: &[Seg]) -> Result<Vec<u64>, String> {
-    let mut o = Ops { b, p: 0, segs, seg: None, off: 0, what: "rebase" };
+fn rebases(b: &[u8], segs: &[Seg], max: usize) -> Result<Vec<u64>, String> {
+    let mut o = Ops { b, p: 0, segs, seg: None, off: 0, what: "rebase", max };
     let mut out = vec![];
     while o.p < b.len() {
         let c = o.byte()?;
@@ -569,6 +584,7 @@ fn rebases(b: &[u8], segs: &[Seg]) -> Result<Vec<u64>, String> {
             0x80 => (o.uleb()?, o.uleb()?),
             _ => return o.err(&format!("unknown rebase opcode {c:#x}")),
         };
+        o.run(count, out.len())?;
         for _ in 0..count {
             out.push(o.at()?);
             o.skip(skip.wrapping_add(8));
@@ -586,8 +602,8 @@ struct InfoBind {
 }
 
 /// The binds a bind, weak bind or lazy bind stream names.
-fn binds(b: &[u8], segs: &[Seg], what: &str) -> Result<Vec<InfoBind>, String> {
-    let mut o = Ops { b, p: 0, segs, seg: None, off: 0, what };
+fn binds(b: &[u8], segs: &[Seg], what: &str, max: usize) -> Result<Vec<InfoBind>, String> {
+    let mut o = Ops { b, p: 0, segs, seg: None, off: 0, what, max };
     let mut out = vec![];
     let (mut name, mut lib, mut weak, mut addend) = (String::new(), 0i32, false, 0i64);
     let lazy = what == "lazy bind";
@@ -643,6 +659,7 @@ fn binds(b: &[u8], segs: &[Seg], what: &str) -> Result<Vec<InfoBind>, String> {
         if name.is_empty() {
             return o.err("bind without a symbol");
         }
+        o.run(count, out.len())?;
         for _ in 0..count {
             out.push(InfoBind { at: o.at()?, name: name.clone(), lib, weak, addend });
             o.skip(skip.wrapping_add(8));
@@ -759,10 +776,10 @@ mod dyld_info_tests {
         vec![seg("__PAGEZERO", 0, 0), seg("__TEXT", 0x1000, 0x1000), seg("__DATA", 0x2000, 0x200)]
     }
     fn at(b: &[u8]) -> Result<Vec<u64>, String> {
-        rebases(b, &segs())
+        rebases(b, &segs(), 0x100)
     }
     fn bound(b: &[u8], what: &str) -> Result<Vec<(u64, String, i32, bool, i64)>, String> {
-        Ok(binds(b, &segs(), what)?.into_iter().map(|b| (b.at, b.name, b.lib, b.weak, b.addend)).collect())
+        Ok(binds(b, &segs(), what, 0x100)?.into_iter().map(|b| (b.at, b.name, b.lib, b.weak, b.addend)).collect())
     }
 
     #[test]
@@ -790,6 +807,29 @@ mod dyld_info_tests {
         // each lazy entry ends in DONE, and zeros pad the end
         let b = [&[0x72, 0x10, 0x11, 0x40][..], b"_c\0", &[0x90, 0, 0x72, 0x18, 0x12, 0x40], b"_d\0", &[0x90, 0, 0, 0]].concat();
         assert_eq!(bound(&b, "lazy bind").unwrap(), [(0x2010, s("_c"), 1, false, 0), (0x2018, s("_d"), 2, false, 0)]);
+    }
+
+    #[test]
+    fn load_commands_without_a_size_are_refused() {
+        let mut f = vec![0u8; 64];
+        f[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        f[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // arm64
+        f[16..20].copy_from_slice(&u32::MAX.to_le_bytes()); // ncmds
+        for size in [0u32, 7, 33, u32::MAX] {
+            f[36..40].copy_from_slice(&size.to_le_bytes());
+            let e = Macho::parse(f.clone()).err().unwrap();
+            assert!(e.contains("impossible size"), "{e}");
+        }
+    }
+
+    #[test]
+    fn endless_runs_are_refused() {
+        // 2^63 pointers, each 2^64 - 8 bytes after the end of the last: all on one spot
+        let (n, stay) = ([0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 1], [0xf8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1]);
+        let e = at(&[&[0x22, 0x10, 0x80][..], &n, &stay].concat()).unwrap_err();
+        assert!(e.contains("room for"), "{e}");
+        let e = bound(&[&[0x11, 0x40][..], b"_a\0", &[0x72, 0x10, 0xc0], &n, &stay].concat(), "bind").unwrap_err();
+        assert!(e.contains("room for"), "{e}");
     }
 
     #[test]
