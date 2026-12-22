@@ -272,3 +272,48 @@ pub fn random_guid() -> std::io::Result<[u8; 16]> {
     b[8] = (b[8] & 0x3F) | 0x80;
     Ok(b)
 }
+
+/// The two attributes of a Windows disk that matter here, `DISK_ATTRIBUTE_OFFLINE` and `DISK_ATTRIBUTE_READ_ONLY`, so
+/// that tests can stand in for Windows.
+pub trait DiskAttributes {
+    fn get(&self) -> std::io::Result<u64>;
+    /// clears the attributes in `mask`, also for the next time the drive is plugged in
+    fn unset(&self, mask: u64) -> std::io::Result<()>;
+}
+
+/// Turns a disk that Windows keeps offline or read-only back on. Returns what it was. A disk that does not say is left
+/// alone; one that stays offline or read-only is an error.
+pub fn bring_online(d: &dyn DiskAttributes) -> std::io::Result<Vec<&'static str>> {
+    const NAMES: [(u64, &str); 2] = [(1, "offline"), (2, "read-only")];
+    let names = |a: u64| NAMES.iter().filter(|(bit, _)| a & bit != 0).map(|(_, n)| *n).collect::<Vec<_>>();
+    let Ok(was) = d.get() else { return Ok(Vec::new()) };
+    let was = was & 3;
+    if was != 0 {
+        d.unset(was)?;
+        let still = names(d.get()?);
+        if !still.is_empty() {
+            return Err(std::io::Error::other(format!("it is still {}", still.join(" and "))));
+        }
+    }
+    Ok(names(was))
+}
+
+#[cfg(windows)]
+impl DiskAttributes for std::fs::File {
+    fn get(&self) -> std::io::Result<u64> {
+        use windows_sys::Win32::System::Ioctl as io;
+        // GET_DISK_ATTRIBUTES: Version, Reserved1, Attributes
+        let b = crate::identity::ioctl(self, io::IOCTL_DISK_GET_DISK_ATTRIBUTES, &[], 16)?;
+        b.get(8..16).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes).ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+    }
+    fn unset(&self, mask: u64) -> std::io::Result<()> {
+        use windows_sys::Win32::System::Ioctl as io;
+        // SET_DISK_ATTRIBUTES: Version (its size), Persist, Reserved1[3], Attributes, AttributesMask, Reserved2[4]
+        let mut b = [0u8; 40];
+        b[0] = 40;
+        b[4] = 1;
+        b[16..24].copy_from_slice(&mask.to_le_bytes());
+        crate::identity::ioctl(self, io::IOCTL_DISK_SET_DISK_ATTRIBUTES, &b, 0)?;
+        crate::identity::ioctl(self, io::IOCTL_DISK_UPDATE_PROPERTIES, &[], 0).map(|_| ())
+    }
+}

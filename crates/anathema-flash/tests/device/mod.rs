@@ -141,40 +141,17 @@ impl Files {
         (result, events)
     }
 
-    fn check_moved_table(&self, f: &mut std::fs::File, size: u64, now: &[u8]) {
-        let last = size / 512 - 1;
-        let sealed = |h: &[u8]| {
-            let mut c = h[..92].to_vec();
-            c[16..20].fill(0);
-            gpt::crc32(&c) == u32::from_le_bytes(h[16..20].try_into().unwrap())
-        };
-        let u64_at = |h: &[u8], at: usize| u64::from_le_bytes(h[at..at + 8].try_into().unwrap());
-        let (is, was) = (&now[512..1024], &self.img[512..1024]);
-        assert!(sealed(is), "the first header does not add up");
-        assert_eq!((u64_at(is, 32), u64_at(is, 48)), (last, last - 33));
-        let others = |h: &[u8]| [&h[..16], &h[20..32], &h[40..48], &h[56..]].concat();
-        assert!(others(is) == others(was), "the first header changed in more than the place of the second table");
-        let back = read_at(f, size, size - gpt::BACK as u64, gpt::BACK);
-        let h = &back[gpt::BACK - 512..];
-        assert!(sealed(h), "the header at the end does not add up");
-        assert_eq!((u64_at(h, 24), u64_at(h, 32)), (last, 1));
-        assert!(back[..gpt::BACK - 512] == self.img[1024..gpt::FRONT], "the entries at the end differ");
-    }
-
     /// The drive at `path` (raw, `size` bytes) holds the image, and with `copy` the pack and both tables.
     pub fn check(&self, path: &str, size: u64, copy: bool) {
         let mut f = std::fs::File::open(path).unwrap();
         let len = self.img.len();
         if !copy {
+            // the table is made for the drive it is on, so Windows has nothing to change in it either
             let now = read_at(&mut f, size, 0, len);
-            let changed: Vec<usize> = (0..len.div_ceil(512)).filter(|i| now[i * 512..len.min(i * 512 + 512)] != self.img[i * 512..len.min(i * 512 + 512)]).collect();
-            // Once told to look again, Windows moves the second table of an image smaller than its drive to the drive's end
-            // and says so in the first header. Only that header may differ, only in those fields, and both must add up.
-            if cfg!(windows) && changed == [1] {
-                self.check_moved_table(&mut f, size, &now);
-                say("  Windows moved the second partition table to the end of the drive; every other byte is the image's");
-                return;
-            }
+            let (front, back) = own_table(&self.img, &now[..gpt::FRONT], size);
+            assert!(now[..gpt::FRONT] == front, "the partition table at the start differs");
+            assert!(read_at(&mut f, size, size - gpt::BACK as u64, gpt::BACK) == back, "the partition table at the end differs");
+            let changed: Vec<usize> = (gpt::FRONT / 512..len.div_ceil(512)).filter(|i| now[i * 512..len.min(i * 512 + 512)] != self.img[i * 512..len.min(i * 512 + 512)]).collect();
             assert!(changed.is_empty(), "the drive does not begin with the image: sectors {:?}", &changed[..changed.len().min(40)]);
             return;
         }
@@ -183,7 +160,8 @@ impl Files {
         let (at, plen) = gpt::find_pack(&front).expect("no pack partition in the table");
         assert_eq!((at, plen), (start, self.manifest.pack_len));
         let unique: [u8; 16] = front[1024 + 128 + 16..1024 + 128 + 32].try_into().unwrap();
-        let (want_front, want_back) = gpt::with_pack(&self.img[..gpt::FRONT], size, start, plen, unique).unwrap();
+        let (own, _) = own_table(&self.img, &front, size);
+        let (want_front, want_back) = gpt::with_pack(&own, size, start, plen, unique).unwrap();
         assert!(front == want_front, "the partition table at the start differs");
         assert!(read_at(&mut f, size, size - gpt::BACK as u64, gpt::BACK) == want_back, "the partition table at the end differs");
         assert!(read_at(&mut f, size, gpt::FRONT as u64, len - gpt::FRONT) == self.img[gpt::FRONT..], "the image differs");
@@ -192,6 +170,19 @@ impl Files {
             assert!(read_at(&mut f, size, start + b.at, b.len as usize) == self.pack_bytes[b.at as usize..][..b.len as usize], "a block of the pack differs");
         }
     }
+}
+
+/// The table a drive of `size` bytes should have for the image `img`, given the one it has: the image's, but for ids of its
+/// own and its own size. Panics when the ids are not random ones.
+pub fn own_table(img: &[u8], front: &[u8], size: u64) -> (Vec<u8>, Vec<u8>) {
+    let id = |at: usize| <[u8; 16]>::try_from(&front[at..at + 16]).unwrap();
+    let (disk, partition) = (id(512 + 56), id(1024 + 16));
+    for i in [disk, partition] {
+        assert_eq!((i[7] >> 4, i[8] >> 6), (4, 2), "not a random id: {i:02x?}");
+    }
+    assert_ne!(disk, partition);
+    assert!(id(512 + 56) != img[512 + 56..512 + 72] && partition != img[1024 + 16..1024 + 32], "the ids are the image's");
+    gpt::own(&img[..gpt::FRONT], img.len() as u64, size, disk, partition).unwrap()
 }
 
 /// Raw drives are read in whole units.

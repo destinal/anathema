@@ -307,7 +307,7 @@ fn write_drive(d: &mut dyn Target, size: u64, off: u64, data: &[u8]) -> io::Resu
 }
 
 /// Writes, forces it to the media and reads it back.
-fn write_checked(d: &mut dyn Target, size: u64, off: u64, data: &[u8], what: &str) -> Result<(), String> {
+pub(crate) fn write_checked(d: &mut dyn Target, size: u64, off: u64, data: &[u8], what: &str) -> Result<(), String> {
     let say = |e: io::Error| format!("writing {what}: {e}");
     write_drive(d, size, off, data).map_err(say)?;
     d.flush().map_err(say)?;

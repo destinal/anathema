@@ -304,6 +304,11 @@ fn gate_and_write(env: &Env, req: &WriteRequest, held: Result<Box<dyn Held>, Str
     };
     // asked again now that the writer's handle is open: the held drive was there all along, so that is what was opened
     still(out)?;
+    match open.online() {
+        Ok(was) if was.is_empty() => {}
+        Ok(was) => out.emit(Event::Log(format!("Windows had the drive {}; it is online now", was.join(" and ")))),
+        Err(e) => return Err(Failure::new("offline", format!("Windows keeps this drive offline: {e}"), "Nothing was written. Open Disk Management, right-click the drive, choose Online, then try again.")),
+    }
     open.clear().map_err(|e| busy(e.to_string()))?;
     match copy.as_mut().zip(size) {
         None => write::write_open(req.image, &image, dest.as_ref(), open, out)?,

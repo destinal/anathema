@@ -45,6 +45,51 @@ pub fn drive_len(image_len: u64, pack_len: u64) -> u64 {
     (pack_start(image_len) + pack_len + BACK as u64).next_multiple_of(1 << 20)
 }
 
+/// The start and the end of a drive of `drive` bytes that gets an image of `image` bytes beginning with `front`: the
+/// image's partition with ids of the drive's own, and the second table at the drive's end. The ids in the image are the
+/// same for every drive made from it, and Windows takes the second of two disks with one id offline.
+pub fn own(front: &[u8], image: u64, drive: u64, disk: [u8; 16], partition: [u8; 16]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if front.len() != FRONT {
+        return Err("the start of the image is not complete".into());
+    }
+    let (mut mbr, mut head, mut entries) = (front[..512].to_vec(), front[512..1024].to_vec(), front[1024..].to_vec());
+    if &head[..8] != b"EFI PART" || u32_at(&head, 12) != 92 || u64_at(&head, 24) != 1 || u64_at(&head, 72) != 2 || (u32_at(&head, 80), u32_at(&head, 84)) != (128, 128) {
+        return Err("the image has no partition table this program knows".into());
+    }
+    if sealed(&head) != head || crc32(&entries) != u32_at(&head, 88) {
+        return Err("the image's partition table is damaged".into());
+    }
+    let used: Vec<usize> = (0..128).filter(|i| entries[i * 128..i * 128 + 16] != [0; 16]).collect();
+    if used != [0] {
+        return Err("the image does not have exactly one partition".into());
+    }
+    if drive % SECTOR != 0 || drive < image.saturating_add(BACK as u64) {
+        return Err("there is no room behind the image".into());
+    }
+    let last = drive / SECTOR - 1;
+    entries[16..32].copy_from_slice(&partition);
+    head[32..40].copy_from_slice(&last.to_le_bytes());
+    head[48..56].copy_from_slice(&(last - 33).to_le_bytes());
+    head[56..72].copy_from_slice(&disk);
+    let sum = crc32(&entries);
+    head[88..92].copy_from_slice(&sum.to_le_bytes());
+    let mut other = head.clone();
+    other[24..32].copy_from_slice(&last.to_le_bytes());
+    other[32..40].copy_from_slice(&1u64.to_le_bytes());
+    other[72..80].copy_from_slice(&(last - 32).to_le_bytes());
+    mbr[446 + 12..446 + 16].copy_from_slice(&last.min(u32::MAX as u64).to_le_bytes()[..4]);
+    Ok(([mbr, sealed(&head), entries.clone()].concat(), [entries, sealed(&other)].concat()))
+}
+
+/// A header with its checksum put right.
+fn sealed(head: &[u8]) -> Vec<u8> {
+    let mut h = head.to_vec();
+    h[16..20].fill(0);
+    let c = crc32(&h[..92]);
+    h[16..20].copy_from_slice(&c.to_le_bytes());
+    h
+}
+
 /// The start and the end of the drive with the pack's partition added. `front` is the first [`FRONT`] bytes as the image
 /// left them, `drive` the size of the whole drive, `start` and `len` the pack's place in bytes, `unique` its random id.
 pub fn with_pack(front: &[u8], drive: u64, start: u64, len: u64, unique: [u8; 16]) -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -173,6 +218,35 @@ mod tests {
             assert_eq!(u32_at(h, 88), crc32(&back[..ENTRIES]));
         }
         assert!(with_pack(&front, drive, start, len, [9; 16]).is_err(), "not twice");
+    }
+
+    #[test]
+    fn a_drive_gets_ids_of_its_own_and_the_rest_of_the_table() {
+        let (image, drive) = (145_752_064, 15_502_147_584);
+        let old = image_front(image);
+        let (front, back) = own(&old, image, drive, [1; 16], [2; 16]).unwrap();
+        let last = drive / 512 - 1;
+        assert_eq!((front.len(), back.len()), (FRONT, BACK));
+        for (h, this, other, entries) in [(&front[512..1024], 1, last, 2), (&back[ENTRIES..], last, 1, last - 32)] {
+            assert_eq!(sealed(h), h);
+            assert_eq!((u64_at(h, 24), u64_at(h, 32), u64_at(h, 48), u64_at(h, 72)), (this, other, last - 33, entries));
+            assert_eq!((&h[56..72], u32_at(h, 88)), (&[1u8; 16][..], crc32(&back[..ENTRIES])));
+        }
+        assert_eq!(front[1024..], back[..ENTRIES]);
+        assert_eq!(front[1024 + 16..1024 + 32], [2; 16]);
+        // the partition's type, place and name are the image's
+        assert_eq!((&front[1024..1040], &front[1056..]), (&old[1024..1040], &old[1056..]));
+        // the copy of macOS goes on top of it
+        let (start, len) = (pack_start(image), 8 << 20);
+        let (both, _) = with_pack(&front, drive, start, len, [9; 16]).unwrap();
+        assert_eq!((&both[512 + 56..512 + 72], &both[1040..1056]), (&[1u8; 16][..], &[2u8; 16][..]));
+
+        let mut damaged = old.clone();
+        damaged[1100] ^= 1;
+        assert!(own(&damaged, image, drive, [1; 16], [2; 16]).is_err());
+        assert!(own(&old, image, image + 512, [1; 16], [2; 16]).is_err(), "over the image");
+        assert!(own(&both, image, drive, [1; 16], [2; 16]).is_err(), "two partitions");
+        assert!(own(&vec![0; FRONT], image, drive, [1; 16], [2; 16]).is_err());
     }
 
     #[test]

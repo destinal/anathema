@@ -136,8 +136,35 @@ fn run(faults: Faults) -> Ran {
 #[test]
 fn a_good_drive_gets_the_whole_image() {
     let r = run(Faults::default());
-    r.result.unwrap();
-    assert!(r.drive[..r.img.len()] == r.img[..]);
+    r.result.as_ref().unwrap();
+    is_the_image(&r);
+}
+
+/// The drive has the image, and tables of its own at both ends.
+fn is_the_image(r: &Ran) {
+    let (front, back) = device::own_table(&r.img, &r.drive, SIZE as u64);
+    assert!(r.drive[..gpt::FRONT] == front && r.drive[SIZE - gpt::BACK..] == back);
+    assert!(r.drive[gpt::FRONT..r.img.len()] == r.img[gpt::FRONT..]);
+}
+
+#[test]
+fn two_drives_from_one_image_have_different_ids() {
+    let ids = |r: Ran| [r.drive[512 + 56..512 + 72].to_vec(), r.drive[1024 + 16..1024 + 32].to_vec()];
+    let (a, b) = (ids(run(Faults::default())), ids(run(Faults::default())));
+    let all: std::collections::BTreeSet<_> = a.iter().chain(&b).collect();
+    assert_eq!(all.len(), 4);
+}
+
+/// Smaller than it says: what is written to its end is lost, or lands on the image.
+#[test]
+fn the_end_of_the_drive_is_checked_before_there_is_a_table() {
+    let end = SIZE - gpt::BACK;
+    let r = run(Faults { lost: Some(end - 4096..SIZE), ..Faults::default() });
+    let f = r.result.unwrap_err();
+    assert!(f.code == "readback" && f.hint.contains("smaller than it says"), "{f:?}");
+    assert!(r.drive[..MIB].iter().all(|b| *b == 0));
+    let r = run(Faults { bad: vec![end + 40], ..Faults::default() });
+    assert_eq!(r.result.unwrap_err().code, "readback");
 }
 
 #[test]
@@ -185,9 +212,10 @@ fn seal(d: &mut [u8]) {
 #[test]
 fn a_table_windows_moved_to_the_end_of_the_drive_passes() {
     let r = run(Faults { windows: Some(move_table), ..Faults::default() });
-    r.result.unwrap();
-    assert!(r.log.contains("moved the second partition table"), "{}", r.log);
-    assert!(r.drive[1024..r.img.len()] == r.img[1024..] && r.drive[..512] == r.img[..512]);
+    // the table was made for this drive, so there is nothing left to move
+    r.result.as_ref().unwrap();
+    assert!(!r.log.contains("moved the second partition table"), "{}", r.log);
+    is_the_image(&r);
 }
 
 #[test]

@@ -46,6 +46,11 @@ pub trait Target: Read + Write + Seek {
     fn identity(&self) -> Result<Identity, String>;
     /// size and logical sector size, in bytes, as this handle says it
     fn geometry(&self) -> io::Result<(u64, u64)>;
+    /// Windows can keep a drive offline or read-only. Ends that for this drive, through this handle, and says what it
+    /// was; an error when it stays that way.
+    fn online(&mut self) -> io::Result<Vec<&'static str>> {
+        Ok(Vec::new())
+    }
     /// Removes what keeps the drive from being overwritten. Destroys data, so only after `identity` was compared.
     fn clear(&mut self) -> io::Result<()> {
         Ok(())
@@ -124,6 +129,10 @@ impl Target for OpenDevice {
     }
     fn geometry(&self) -> io::Result<(u64, u64)> {
         platform::geometry(&self.f)
+    }
+    #[cfg(windows)]
+    fn online(&mut self) -> io::Result<Vec<&'static str>> {
+        platform::bring_online(&self.f)
     }
     #[cfg(windows)]
     fn clear(&mut self) -> io::Result<()> {
@@ -432,26 +441,85 @@ pub fn write_verified(image: &Path, want_sha: &str, dest: &dyn Dest, out: &mut d
 /// Writes the checked image through the open handle `w` of `dest` and reads it back through the same one.
 pub fn write_open(image: &Path, sc: &Scan, dest: &dyn Dest, mut w: Box<dyn Target>, out: &mut dyn Sink) -> Result<(), Failure> {
     let len = sc.raw_len;
-    let written = write_image(image, sc, dest, w.as_mut(), out)?;
+    let mut written = write_image(image, sc, dest, w.as_mut(), out)?;
     out.emit(Event::Progress { done: len, total: len, unit: "bytes" });
 
     out.emit(Event::Step { id: "readback", title: "Checking what was written".into() });
+    let own = own_table(w.as_mut(), dest, len, &mut written.head, out)?;
     verify(image, w.as_mut(), sc, dest, &written, out)?;
+    own.map_or(Ok(()), |o| o.second_table(w.as_mut()))?;
     write_first(w.as_mut(), dest.is_device(), &written.head, out)?;
     out.emit(Event::Progress { done: len, total: len, unit: "bytes" });
     w.finish();
     out.emit(Event::Log(format!("{len} bytes written to {} and read back identical", dest.name())));
+    shown(w.as_mut(), out);
     Ok(())
+}
+
+/// The table of one drive: the image's, with random ids and the second table at the drive's end.
+struct OwnTable {
+    size: u64,
+    back: Vec<u8>,
+}
+
+/// Puts a table of the drive's own into `head`, the image's first part, which is still to be written. The entries go to
+/// the drive's end now, before the image is read back: on a drive smaller than it says they are lost or land on the
+/// image. They are no table without their header, so nothing sees one yet. `None` when the image goes on as it is: to a
+/// file, and to a drive its table can't be made for.
+fn own_table(w: &mut dyn Target, dest: &dyn Dest, len: u64, head: &mut [u8], out: &mut dyn Sink) -> Result<Option<OwnTable>, Failure> {
+    if !dest.is_device() || head.len() < gpt::FRONT {
+        return Ok(None);
+    }
+    let made = w.geometry().map_err(|e| e.to_string()).and_then(|(size, sector)| {
+        if sector != gpt::SECTOR {
+            return Err(format!("it has sectors of {sector} bytes"));
+        }
+        let id = || platform::random_guid().map_err(|e| e.to_string());
+        gpt::own(&head[..gpt::FRONT], len, size, id()?, id()?).map(|(front, back)| (size, front, back))
+    });
+    let (size, front, back) = match made {
+        Ok(m) => m,
+        Err(why) => {
+            out.emit(Event::Log(format!("the drive gets the image's partition table as it is: {why}")));
+            return Ok(None);
+        }
+    };
+    let mut entries = back.clone();
+    entries[gpt::BACK - 512..].fill(0);
+    let own = OwnTable { size, back };
+    own.at_end(w, &entries)?;
+    head[..gpt::FRONT].copy_from_slice(&front);
+    Ok(Some(own))
+}
+
+impl OwnTable {
+    fn at_end(&self, w: &mut dyn Target, data: &[u8]) -> Result<(), Failure> {
+        macos::write_checked(w, self.size, self.size - gpt::BACK as u64, data, "the partition table at the end of the drive")
+            .map_err(|why| Failure::new("readback", format!("The end of the drive does not keep what is written to it ({why})."), "The drive may be failing, or smaller than it says. Use another one."))
+    }
+    fn second_table(&self, w: &mut dyn Target) -> Result<(), Failure> {
+        self.at_end(w, &self.back)
+    }
+}
+
+/// After a good write: does Windows show the drive? It starts a PC either way, so this is no failure.
+fn shown(w: &mut dyn Target, out: &mut dyn Sink) {
+    match w.online() {
+        Ok(was) if was.is_empty() => {}
+        Ok(was) => out.emit(Event::Log(format!("Windows had set the drive {}; it is online again", was.join(" and ")))),
+        Err(e) => out.emit(Event::Warn(format!("The drive is written and checked, but this Windows keeps it offline ({e}). To see it here, open Disk Management, right-click the drive and choose Online."))),
+    }
 }
 
 /// `write_open` followed by the copy of macOS. One handle does everything: the image, its read back, the pack and last
 /// the partition table. `size` is what `room_for_copy` said of that handle.
 pub fn write_open_with_copy(image: &Path, sc: &Scan, copy: &mut macos::PackCopy, dest: &dyn Dest, mut w: Box<dyn Target>, size: u64, out: &mut dyn Sink) -> Result<(), Failure> {
     let len = sc.raw_len;
-    let written = write_image(image, sc, dest, w.as_mut(), out)?;
+    let mut written = write_image(image, sc, dest, w.as_mut(), out)?;
     out.emit(Event::Progress { done: len, total: len, unit: "bytes" });
 
     out.emit(Event::Step { id: "readback", title: "Checking what was written".into() });
+    let own = own_table(w.as_mut(), dest, len, &mut written.head, out)?;
     verify(image, w.as_mut(), sc, dest, &written, out)?;
 
     // the image's first part stays zeros through the copy: the table is written once, with the copy in it
@@ -459,8 +527,15 @@ pub fn write_open_with_copy(image: &Path, sc: &Scan, copy: &mut macos::PackCopy,
     if added.is_ok() {
         out.emit(Event::Log(format!("{len} bytes written to {} and read back identical", dest.name())));
     }
+    if let (Err(_), Some(o)) = (&added, &own) {
+        // the drive stays an installer without the copy, and its first table names the one at the end
+        if let Err(f) = o.second_table(w.as_mut()) {
+            out.emit(Event::Log(f.text));
+        }
+    }
     // also after a failure: the installer may be on the drive. What `clear` holds is let go with `w`, after the table.
     w.finish();
+    shown(w.as_mut(), out);
     added
 }
 

@@ -1,6 +1,9 @@
 //! The copy of macOS on the drive: downloaded from a local server, put behind a small installer image, on files and on a
 //! drive kept in memory that can fail at any operation or be pulled out after any write.
 
+#[allow(dead_code)]
+mod device;
+
 use anathema_flash::disks::Disk;
 use anathema_flash::event::{Collect, Event, Failure, Sink};
 use anathema_flash::flow::{self, Env, Held, WriteRequest};
@@ -314,9 +317,10 @@ fn check_pack_on(d: &Sparse, f: &Fixture) {
     }
 }
 
-/// Exactly the installer image at the start and no second partition: what a write without the copy leaves.
+/// The installer image with a table of the drive's own and no second partition: what a write without the copy leaves.
 fn is_plain_installer(d: &Sparse, img: &[u8]) -> bool {
-    d.get(0, img.len()) == img
+    let (front, back) = device::own_table(img, &d.get(0, gpt::FRONT), SIZE);
+    d.get(0, gpt::FRONT) == front && d.get(SIZE - gpt::BACK as u64, gpt::BACK) == back && d.get(gpt::FRONT as u64, img.len() - gpt::FRONT) == img[gpt::FRONT..]
 }
 
 fn fetch(f: &Fixture, cache: &Path) -> Result<PathBuf, Failure> {
@@ -817,7 +821,7 @@ fn a_table_that_cannot_be_put_back_is_not_called_good() {
         let Err(e) = ran.result else { continue };
         let d = &mem.lock().unwrap().data;
         // the start was half written and nothing can be written any more
-        if d.get(0, gpt::FRONT) != r.img[..gpt::FRONT] {
+        if table_at(d, 1).is_none() {
             assert_eq!(e.code, "macos-table", "{}", e.text);
             assert!(!e.text.contains("good installer"), "{}", e.text);
             seen += 1;
@@ -845,7 +849,7 @@ fn a_drive_pulled_out_during_the_copy_has_no_table_or_a_whole_one() {
             Some(_) => with += 1,
         }
         for entries in front.into_iter().chain(table_at(d, SIZE / 512 - 1)) {
-            assert_eq!(entries[..128], r.img[1024..1152], "write {i}");
+            assert_eq!((&entries[..16], &entries[32..128]), (&r.img[1024..1040], &r.img[1056..1152]), "write {i}");
             assert_eq!(d.get(PARTITION.start as u64, PARTITION.len()), &r.img[PARTITION], "write {i}");
             assert!(entries[128..256].starts_with(&gpt::TYPE), "write {i}: the installer's own table during the copy");
             let pack = Pack::open(Part(d.get(start, r.f.manifest.pack_len as usize)), r.f.manifest.clone()).unwrap();
