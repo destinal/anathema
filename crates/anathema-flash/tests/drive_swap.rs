@@ -6,11 +6,12 @@ use anathema_flash::disks::Disk;
 use anathema_flash::event::{Collect, Event, Failure, Sink};
 use anathema_flash::flow::{self, Env, Held, WriteRequest};
 use anathema_flash::identity::{self, Identity};
+use anathema_flash::platform;
 use anathema_flash::safety::{self, Alike, Picked, Policy, Refusal};
 use anathema_flash::write::{Dest, FileDest, Target};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -90,7 +91,16 @@ impl Write for Open {
     }
 }
 
+impl Seek for Open {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.f.seek(to)
+    }
+}
+
 impl Target for Open {
+    fn geometry(&self) -> io::Result<(u64, u64)> {
+        platform::geometry(&self.f)
+    }
     fn identity(&self) -> Result<Identity, String> {
         self.computer.lock().unwrap().done.push("identity".into());
         Ok(self.is.clone())

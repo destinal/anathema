@@ -118,7 +118,7 @@ fn fake_env(path: PathBuf) -> Env<'static> {
 mod fake {
     use crate::identity::Identity;
     use crate::write::{Dest, FileDest, Target};
-    use std::io::{self, Read, Write};
+    use std::io::{self, Read, Seek, SeekFrom, Write};
 
     pub struct Stick {
         pub path: std::path::PathBuf,
@@ -139,6 +139,12 @@ mod fake {
 
     struct Open(Box<dyn Target>, Identity);
 
+    impl Seek for Open {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
     impl Read for Open {
         fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
             self.0.read(b)
@@ -155,6 +161,9 @@ mod fake {
     impl Target for Open {
         fn identity(&self) -> Result<Identity, String> {
             Ok(self.1.clone())
+        }
+        fn geometry(&self) -> io::Result<(u64, u64)> {
+            self.0.geometry()
         }
         fn sync(&mut self) -> io::Result<()> {
             self.0.sync()
@@ -183,6 +192,10 @@ pub fn list_disks(env: &Env, policy: &Policy, out: &mut dyn Sink) -> Result<(), 
         out.emit(Event::Disk { disk: v });
     }
     Ok(())
+}
+
+pub(crate) fn busy(e: String) -> Failure {
+    Failure::new("unmount", format!("Could not free the drive: {e}"), "Close any window showing it, then try again.")
 }
 
 pub fn refuse(r: Refusal) -> Failure {
@@ -245,7 +258,6 @@ pub fn write_disk(env: &Env, req: &WriteRequest, out: &mut dyn Sink) -> Result<(
     };
     still(out)?;
     out.emit(Event::Step { id: "unmount", title: "Freeing the drive".into() });
-    let busy = |e: String| Failure::new("unmount", format!("Could not free the drive: {e}"), "Close any window showing it, then try again.");
     (env.release)(d).map_err(busy)?;
     let dest = (env.dest)(d);
     let mut open = write::open(&image, dest.as_ref())?;
@@ -259,7 +271,11 @@ pub fn write_disk(env: &Env, req: &WriteRequest, out: &mut dyn Sink) -> Result<(
     }
     // asked again now that the writer's handle is open: the held drive was there all along, so that is what was opened
     still(out)?;
-    open.clear().map_err(|e| busy(e.to_string()))?;
+    match open.online() {
+        Ok(was) if was.is_empty() => {}
+        Ok(was) => out.emit(Event::Log(format!("Windows had the drive {}; it is online now", was.join(" and ")))),
+        Err(e) => return Err(Failure::new("offline", format!("Windows keeps this drive offline: {e}"), "Nothing was written. Open Disk Management, right-click the drive, choose Online, then try again.")),
+    }
     write::write_open(req.image, &image, dest.as_ref(), open, out)?;
     out.emit(Event::Next(NEXT_STEPS.iter().map(|s| s.to_string()).collect()));
     out.emit(Event::Done);

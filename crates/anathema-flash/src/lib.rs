@@ -21,6 +21,7 @@ pub mod identity;
 pub mod platform;
 pub mod safety;
 pub mod sums;
+pub mod table;
 pub mod write;
 
 pub use disks::Disk;

@@ -4,6 +4,7 @@ use anathema_flash::disks::{self, Disk};
 use anathema_flash::download::{self, Source};
 use anathema_flash::event::{Collect, Event};
 use anathema_flash::flow::{self, Env, WriteRequest};
+use anathema_flash::platform;
 use anathema_flash::safety::{self, Picked, Policy, Refusal};
 use anathema_flash::identity::Identity;
 use anathema_flash::write::{self, Dest, FileDest, Target};
@@ -12,7 +13,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::fs;
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 fn hex(b: &[u8]) -> String {
@@ -92,7 +93,16 @@ impl Read for OpenBad {
     }
 }
 
+impl Seek for OpenBad {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.f.seek(to)
+    }
+}
+
 impl Target for OpenBad {
+    fn geometry(&self) -> io::Result<(u64, u64)> {
+        platform::geometry(&self.f)
+    }
     fn identity(&self) -> Result<Identity, String> {
         Err("a test file".into())
     }
@@ -182,7 +192,16 @@ impl Write for OpenDrive {
     }
 }
 
+impl Seek for OpenDrive {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
 impl Target for OpenDrive {
+    fn geometry(&self) -> io::Result<(u64, u64)> {
+        platform::geometry(&self.0)
+    }
     fn identity(&self) -> Result<Identity, String> {
         Ok(self.1.clone())
     }

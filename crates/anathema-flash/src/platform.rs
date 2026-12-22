@@ -164,3 +164,114 @@ pub fn reread_table(f: &std::fs::File) {
     }
     let _ = f;
 }
+
+/// Size and logical sector size of an open drive, asked of the handle itself so that it is the drive being written. A
+/// plain file standing in for a drive has its length and 512-byte sectors.
+pub fn geometry(f: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    let m = f.metadata();
+    if let Ok(m) = &m {
+        if m.is_file() {
+            return Ok((m.len(), 512));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let (mut size, mut sector) = (0u64, 0i32);
+        // BLKGETSIZE64, BLKSSZGET
+        if unsafe { libc::ioctl(f.as_raw_fd(), 0x8008_1272_u32 as _, &mut size) } != 0 || unsafe { libc::ioctl(f.as_raw_fd(), 0x1268 as _, &mut sector) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok((size, sector as u64));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let (mut sector, mut count) = (0u32, 0u64);
+        // DKIOCGETBLOCKSIZE, DKIOCGETBLOCKCOUNT
+        if unsafe { libc::ioctl(f.as_raw_fd(), 0x4004_6418, &mut sector) } != 0 || unsafe { libc::ioctl(f.as_raw_fd(), 0x4008_6419, &mut count) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok((count.saturating_mul(sector as u64), sector as u64));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::{Ioctl::{DISK_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX}, IO::DeviceIoControl};
+        // room for the partition and detection data that follow the two fields read here
+        let mut buf = [0u64; 32];
+        let mut n = 0u32;
+        let ok = unsafe { DeviceIoControl(f.as_raw_handle() as _, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, std::ptr::null(), 0, buf.as_mut_ptr().cast(), std::mem::size_of_val(&buf) as u32, &mut n, std::ptr::null_mut()) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let g = unsafe { &*buf.as_ptr().cast::<DISK_GEOMETRY_EX>() };
+        return Ok((g.DiskSize as u64, g.Geometry.BytesPerSector as u64));
+    }
+    #[allow(unreachable_code)]
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// A new random GPT partition id (version 4) from the system's generator.
+pub fn random_guid() -> std::io::Result<[u8; 16]> {
+    let mut b = [0u8; 16];
+    #[cfg(unix)]
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut b)?;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+        let status = unsafe { BCryptGenRandom(std::ptr::null_mut(), b.as_mut_ptr(), b.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+        if status != 0 {
+            return Err(std::io::Error::other(format!("no random numbers from Windows ({status:#x})")));
+        }
+    }
+    // the first three fields of a GUID are stored little endian, so the version is in byte 7
+    b[7] = (b[7] & 0x0F) | 0x40;
+    b[8] = (b[8] & 0x3F) | 0x80;
+    Ok(b)
+}
+
+/// The two attributes of a Windows disk that matter here, `DISK_ATTRIBUTE_OFFLINE` and `DISK_ATTRIBUTE_READ_ONLY`, so
+/// that tests can stand in for Windows.
+pub trait DiskAttributes {
+    fn get(&self) -> std::io::Result<u64>;
+    /// clears the attributes in `mask`, also for the next time the drive is plugged in
+    fn unset(&self, mask: u64) -> std::io::Result<()>;
+}
+
+/// Turns a disk that Windows keeps offline or read-only back on. Returns what it was. A disk that does not say is left
+/// alone; one that stays offline or read-only is an error.
+pub fn bring_online(d: &dyn DiskAttributes) -> std::io::Result<Vec<&'static str>> {
+    const NAMES: [(u64, &str); 2] = [(1, "offline"), (2, "read-only")];
+    let names = |a: u64| NAMES.iter().filter(|(bit, _)| a & bit != 0).map(|(_, n)| *n).collect::<Vec<_>>();
+    let Ok(was) = d.get() else { return Ok(Vec::new()) };
+    let was = was & 3;
+    if was != 0 {
+        d.unset(was)?;
+        let still = names(d.get()?);
+        if !still.is_empty() {
+            return Err(std::io::Error::other(format!("it is still {}", still.join(" and "))));
+        }
+    }
+    Ok(names(was))
+}
+
+#[cfg(windows)]
+impl DiskAttributes for std::fs::File {
+    fn get(&self) -> std::io::Result<u64> {
+        use windows_sys::Win32::System::Ioctl as io;
+        // GET_DISK_ATTRIBUTES: Version, Reserved1, Attributes
+        let b = crate::identity::ioctl(self, io::IOCTL_DISK_GET_DISK_ATTRIBUTES, &[], 16)?;
+        b.get(8..16).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes).ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+    }
+    fn unset(&self, mask: u64) -> std::io::Result<()> {
+        use windows_sys::Win32::System::Ioctl as io;
+        // SET_DISK_ATTRIBUTES: Version (its size), Persist, Reserved1[3], Attributes, AttributesMask, Reserved2[4]
+        let mut b = [0u8; 40];
+        b[0] = 40;
+        b[4] = 1;
+        b[16..24].copy_from_slice(&mask.to_le_bytes());
+        crate::identity::ioctl(self, io::IOCTL_DISK_SET_DISK_ATTRIBUTES, &b, 0)?;
+        crate::identity::ioctl(self, io::IOCTL_DISK_UPDATE_PROPERTIES, &[], 0).map(|_| ())
+    }
+}
