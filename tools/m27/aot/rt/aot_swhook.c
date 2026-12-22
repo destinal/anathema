@@ -82,7 +82,8 @@ static void say(const char *what, const void *md, int n) {
         if (__atomic_exchange_n(s, md, __ATOMIC_RELAXED) == md) return;
     }
     char b[1024];
-    name_t t = type_name(md, 1);
+    name_t t = {"a class", 7}; // the runtime can't name one that isn't set up yet
+    if (*(const u64 *)md < 0x800) t = type_name(md, 1);
     int k = snprintf(b, sizeof b, "m27aot swift[%s:%d]: %s (%d) %.*s\n", aot_name, (int)getpid(), what, n, (int)(t.n > 800 ? 800 : t.n), t.s);
     if (k > (int)sizeof b - 1) k = sizeof b - 1;
     write(2, b, (size_t)k);
@@ -113,6 +114,7 @@ static int translated(const void *p) { // is p in an image that m27aot made?
 
 static int owner(const void *desc, const void *md) {
     if (translated(desc)) return SWL_PROGRAM;
+    if (*(const u64 *)md > 0x7ff) return SWL_FROZEN; // a class: only a reference to it matters
     name_t nm = type_name(md, 1);
     u32 h = 0x811c9dc5, depth = 0;
     for (size_t i = 0; i < nm.n; i++) { // without the type arguments

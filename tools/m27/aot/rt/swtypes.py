@@ -6,27 +6,38 @@ library evolution it asks the library about. The module interfaces of the SDK sa
 the names that swift_getTypeName gives, without type arguments."""
 import glob, os, re, sys
 
-frozen, resilient = set(), set()
-TYPE = re.compile(r'\b(struct|enum|class|actor|protocol|extension)\s+([\w`.]+)')
+frozen, resilient, abi = set(), set(), {} # abi: Module.Type as the interfaces write it -> as the runtime names it
+def plain(n): # Swift::Set.Swift::_Variant -> Swift.Set._Variant
+    first, *rest = n.split('.')
+    return '.'.join([first.replace('::', '.')] + [x.split('::')[-1] for x in rest])
+TYPE = re.compile(r'\b(struct|enum|class|actor|protocol|extension)\s+((?:[\w`.]|::)+)')
 OTHER = re.compile(r'\s*(@\S+(\([^)]*\))?\s+)*((public|package|open|final|static|mutating|override|convenience|required|nonisolated|prefix|postfix|indirect)\s+)*'
                    r'(func|var|let|init|case|subscript|typealias|associatedtype|import|get|set|deinit)\b')
-for f in sorted(glob.glob(sys.argv[1] + '/**/*.swiftmodule/arm64e-apple-macos.swiftinterface', recursive=True)):
+files = sorted(glob.glob(sys.argv[1] + '/**/*.swiftmodule/arm64e-apple-macos.swiftinterface', recursive=True))
+for again, f in [(a, f) for a in (0, 1) for f in files]: # extensions of a module's types may come before the module itself
     text = open(f, encoding='utf-8').read()
     flags = re.search(r'^// swift-module-flags:(.*)$', text, re.M).group(1)
     if '-enable-library-evolution' not in flags: continue
     m = re.search(r'-module-abi-name (\S+)', flags) or re.search(r'-module-name (\S+)', flags)
     module = m.group(1)
+    if module == '_Concurrency': module = 'Swift' # the compiler's own rule
+    real = re.search(r'-module-name (\S+)', flags).group(1)
     ctx, attrs = [], ''   # ctx: a type name per open brace, None for a brace that is no type's
     for line in text.split('\n'):
         if line.lstrip().startswith(('//', '#')): continue
         bare = re.sub(r'"(\\.|[^"\\])*"', '""', line)
         d = None if OTHER.match(bare) else TYPE.search(bare)
         if d:
-            kind, name = d.group(1), d.group(2).replace('`', '')
+            kind, name = d.group(1), plain(d.group(2).replace('`', ''))
             home = re.search(r'@_originallyDefinedIn\(module: "(\w+)"', attrs + line)
             outer = [c for c in ctx if c][-1:]
             full = name if kind == 'extension' else '.'.join(outer + [name]) if outer else (home.group(1) if home else module) + '.' + name
-            if kind in ('struct', 'enum'): (frozen if '@frozen' in attrs + line else resilient).add(full)
+            if kind == 'extension':
+                parts = full.split('.')
+                for i in range(len(parts), 1, -1):
+                    if '.'.join(parts[:i]) in abi: full = '.'.join([abi['.'.join(parts[:i])]] + parts[i:]); break
+            elif not outer: abi[real + '.' + name] = full
+            if again and kind in ('struct', 'enum'): (frozen if '@frozen' in attrs + line else resilient).add(full)
         opens = bare.count('{') - bare.count('}')
         if opens > 0: ctx += [full if d else None] + [None] * (opens - 1)
         elif opens < 0: del ctx[opens:]

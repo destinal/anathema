@@ -746,6 +746,13 @@ static int args_hidden(swl_env *e, const void *desc, u32 fixed, const void *cons
     return 0;
 }
 
+static int c_struct(const void *desc) {
+    ptr parent = at_rel(desc, 4); // an indirect reference has its low bit set
+    if ((uintptr_t)parent & 1) parent = at_ptr(parent - 1, 0);
+    ptr mod = parent && (at_u32(parent, 0) & 31) == 0 ? at_rel(parent, 8) : NULL;
+    return mod && !strcmp((const char *)mod, "__C");
+}
+
 static const swl_type *nominal(swl_env *e, const void *md, u64 kind, frame *f) {
     const void *desc = at_ptr(md, 8);
     vwt_t w = witness(md);
@@ -762,10 +769,7 @@ static const swl_type *nominal(swl_env *e, const void *md, u64 kind, frame *f) {
         t = bad(SWL_NO_FIELDS);
     } else if (kind == MD_STRUCT) {
         u32 n = at_u32(desc, 20), vec = at_u32(desc, 24);
-        ptr parent = at_rel(desc, 4); // an indirect reference has its low bit set
-        if ((uintptr_t)parent & 1) parent = at_ptr(parent - 1, 0);
-        ptr mod = parent && (at_u32(parent, 0) & 31) == 0 ? at_rel(parent, 8) : NULL;
-        if (mod && !strcmp((const char *)mod, "__C") && !w.xi) { // a C struct: no Swift enums inside, no spare bits
+        if (!w.xi && c_struct(desc)) { // a C struct: no Swift enums inside, no spare bits
             t = blob((u32)w.size);
         } else {
             kid_t *k = zalloc(n * sizeof *k);
@@ -796,7 +800,8 @@ static const swl_type *nominal(swl_env *e, const void *md, u64 kind, frame *f) {
             }
         }
         // an indirect box of a type that needs converting can't be reached; the box is opaque to us, so refuse
-        for (u32 i = 0; i < np && !t; i++) {
+        // (with wrap it stays in the form of the side that made it, as everything behind a pointer does)
+        for (u32 i = 0; i < np && !t && !e->wrap; i++) {
             ptr nm = at_rel(fd, 16 + rec * i + 4);
             if (!(at_u32(fd, 16 + rec * i) & 1) || !nm) continue;
             const void *in = e->type_by_name ? e->type_by_name((const char *)nm, name_len(nm), desc, args) : NULL;
@@ -912,6 +917,9 @@ static const swl_type *type_of(swl_env *e, const void *md, frame *up) {
     swl_type *n = (swl_type *)build(e, md, &f);
     vwt_t w = witness(md);
     if (n->kind != K_BAD && (n->size != w.size || (n->xmode != X_HIDDEN && xi_count(n, SWL_X86) != w.xi))) n = bad(SWL_WITNESS);
+    // C code laid out a C struct, the same way on both sides, and its unions and bit fields aren't among its Swift fields.
+    if (n->kind == K_BAD && (u64)at_ptr(md, 0) == MD_STRUCT && !(w.flags & VW_NONPOD) && c_struct(at_ptr(md, 8)))
+        n = blob((u32)w.size), n->xmode = X_HIDDEN, n->s[0].xi = n->s[1].xi = w.xi;
     if (n->kind != K_BAD && (f.assumed & 2) && !n->same) n = bad(SWL_HEAP); // the assumption was wrong
     if (n->kind == K_BAD) n->size = (u32)w.size;
     if (!n->md) n->md = md;
