@@ -136,8 +136,9 @@ extern char __aot_img[] __attribute__((visibility("hidden")));
 
 #define CLZ64(v) ({ u64 _v = (v); _v ? (u64)__builtin_clzll(_v) : 64; })
 #define CLZ32(v) ({ u32 _v = (v); _v ? (u32)__builtin_clz(_v) : 32; })
-#define CLS64(v) ({ u64 _v = (v); CLZ64(_v ^ (u64)((i64)_v >> 1)) - 1; })
-#define CLS32(v) ({ u32 _v = (v); CLZ32(_v ^ (u32)((i32)_v >> 1)) - 1; })
+/* its own name for v: CLZ64's _v would be initialized with itself */
+#define CLS64(v) ({ u64 _s = (v); CLZ64(_s ^ (u64)((i64)_s >> 1)) - 1; })
+#define CLS32(v) ({ u32 _s = (v); CLZ32(_s ^ (u32)((i32)_s >> 1)) - 1; })
 #define REV16_64(v) ({ u64 _v = (v); ((_v & 0x00ff00ff00ff00ffull) << 8) | ((_v >> 8) & 0x00ff00ff00ff00ffull); })
 #define REV16_32(v) ({ u32 _v = (v); ((_v & 0x00ff00ffu) << 8) | ((_v >> 8) & 0x00ff00ffu); })
 #define REV32_64(v) ({ u64 _v = (v); ((u64)__builtin_bswap32((u32)(_v >> 32)) << 32) | __builtin_bswap32((u32)_v); })
