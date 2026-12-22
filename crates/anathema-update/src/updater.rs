@@ -7,6 +7,7 @@ use crate::esp::EspOpener;
 use crate::manifest::{self, Manifest};
 use crate::revoked::Channel;
 use crate::state::*;
+use crate::trustlist;
 use ed25519_dalek::VerifyingKey;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -19,6 +20,8 @@ pub(crate) type Fs = fatfs::FileSystem<Box<dyn Dev>>;
 type Root<'a> = fatfs::Dir<'a, Box<dyn Dev>>;
 
 pub(crate) const PENDING: &str = "anathema/update-pending";
+/// the linked kext collection, which carries the install's trust cache (trustlist.rs)
+const KEXT_COLLECTION: &str = "anathema/xkc.bin";
 /// written by the loader after it put the old files back (anathema-xboot update.rs)
 const ROLLED_BACK: &str = "anathema/update-rolled-back";
 pub(crate) const SPOOL_MAX: u64 = 64 * 1024;
@@ -299,6 +302,29 @@ impl<'a> Updater<'a> {
         if exists(&fs.root_dir(), PENDING)? {
             return Err("Restart your Mac before installing another update.".into());
         }
+        // this install's list of system programs is inside the installed xkc.bin: an update's has none
+        let mut want: Vec<String> = m.files.iter().map(|f| f.sha256.clone()).collect();
+        for (i, t) in targets.iter().enumerate() {
+            if !t.path.eq_ignore_ascii_case(KEXT_COLLECTION) || !exists(&fs.root_dir(), &t.path)? {
+                continue;
+            }
+            let mut old = Vec::new();
+            fs.root_dir().open_file(&t.path).map_err(fe)?.read_to_end(&mut old).map_err(fe)?;
+            let staged_kc = wd.join(&m.files[i].name);
+            let mut new = fs::read(&staged_kc).map_err(fe)?;
+            match trustlist::carry(&old, &mut new) {
+                Ok(trustlist::Carried::List(n)) => {
+                    fs::write(&staged_kc, &new).map_err(fe)?;
+                    want[i] = sha_hex(&new);
+                    self.log(&format!("trust cache: {n} bytes carried into the new {}", t.path));
+                }
+                Ok(trustlist::Carried::Nothing) => self.log(&format!("trust cache: none in the installed {}", t.path)),
+                Err(e) => {
+                    self.log(&format!("trust cache: {e}"));
+                    return Err("This update cannot keep this Mac's list of system programs. Nothing was changed.".into());
+                }
+            }
+        }
         let total: u64 = m.files.iter().map(|f| f.size).sum();
         let st = fs.stats().map_err(fe)?;
         let free = st.free_clusters() as u64 * st.cluster_size() as u64;
@@ -309,7 +335,7 @@ impl<'a> Updater<'a> {
         let old_applied = fs::read(self.paths.applied()).ok();
         let mut begun: Vec<usize> = Vec::new();
         let mut swap_started = false;
-        let r = self.write_and_swap(&fs, m, wd, &targets, installed, &mut begun, &mut swap_started);
+        let r = self.write_and_swap(&fs, m, &want, wd, &targets, installed, &mut begun, &mut swap_started);
         let r = match r {
             Ok(()) => fs.unmount().map_err(fe),
             Err(e) => {
@@ -322,8 +348,8 @@ impl<'a> Updater<'a> {
             self.set("working", "apply", &m.version, "check", 0.9, "Checking the installed files.");
             let fs = open_fs(self.esp)?;
             let root = fs.root_dir();
-            for (f, t) in m.files.iter().zip(&targets) {
-                if sha_of_esp_file(&root, &t.path)? != f.sha256 {
+            for (w, t) in want.iter().zip(&targets) {
+                if sha_of_esp_file(&root, &t.path)? != *w {
                     return Err(format!("{} did not read back correctly.", t.path));
                 }
             }
@@ -361,6 +387,7 @@ impl<'a> Updater<'a> {
         &self,
         fs: &Fs,
         m: &Manifest,
+        want: &[String],
         wd: &Path,
         targets: &[Target],
         installed: &str,
@@ -371,7 +398,7 @@ impl<'a> Updater<'a> {
         root.create_dir("anathema").map_err(|e| format!("create anathema: {e}"))?;
         let n = m.files.len() as f64;
         // write each file next to its target as .new and read it back
-        for (i, (f, t)) in m.files.iter().zip(targets).enumerate() {
+        for (i, ((f, t), w)) in m.files.iter().zip(targets).zip(want).enumerate() {
             self.set("working", "apply", &m.version, "write", 0.3 + 0.4 * i as f64 / n, "Writing the update to the boot partition.");
             remove_if(&root, &t.new_())?;
             let mut out = root.create_file(&t.new_()).map_err(|e| format!("create {}: {e}", t.new_()))?;
@@ -387,7 +414,7 @@ impl<'a> Updater<'a> {
             }
             out.flush().map_err(fe)?;
             drop(out);
-            if sha_of_esp_file(&root, &t.new_())? != f.sha256 {
+            if sha_of_esp_file(&root, &t.new_())? != *w {
                 return Err(format!("{} did not read back correctly.", t.new_()));
             }
         }
