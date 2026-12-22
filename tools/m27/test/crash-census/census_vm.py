@@ -271,6 +271,10 @@ try:
         if k % 10 == 0:
             shot("wait")
     note("guest shut down" if proc.poll() is not None else "guest still running at the time limit")
+except (OSError, SystemExit) as e:
+    # QEMU gone (QMP closed) or no desktop: still copy out what the data disk has and clean up below
+    note(f"run ended early: {e!r}")
+    result["error"] = repr(e)
 finally:
     if proc.poll() is None:
         proc.terminate()
