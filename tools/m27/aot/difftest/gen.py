@@ -67,7 +67,7 @@ class G:
         self.cxx = r.random() < 0.35
         self.lib = r.random() < 0.4
         self.flags = ' '.join([r.choice(OPT), r.choice(EXTRA)]).strip()
-        if '-fstack-protector' in self.flags and self.cxx: self.flags = '-O2'
+        if '-mbranch' in self.flags and self.cxx: self.flags = '-O2'  # natively, unwinding fails on the signed return addresses
         self.structs, self.funcs, self.n = [], [], 0
         for i in range(r.randint(3, 7)): self.struct(i)
         for i in range(r.randint(6, 14)): self.func(i)
