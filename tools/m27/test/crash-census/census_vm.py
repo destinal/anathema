@@ -3,8 +3,8 @@
 
 Boots a fresh qcow2 overlay on the installed disk (the disk itself is only read), logs in, idles, opens Terminal and
 runs guest/walk.sh from a small FAT data disk (standard apps), clicks Control Center, Notification Center and the
-widgets, takes a screenshot, idles again, then runs guest/collect.sh with sudo (crash reports + unified log lines to
-the data disk) and shuts down. Afterwards everything is copied out of the data disk into OUT, next to the serial log,
+widgets and takes a screenshot by key. walk.sh itself then idles, runs guest/collect.sh with sudo (crash reports +
+unified log lines to the data disk) and shuts the guest down, so nothing typed depends on which window has the focus. Afterwards everything is copied out of the data disk into OUT, next to the serial log,
 the screenshots and run.json. census.py turns OUT into the census table.
 
 Start it through the PC's VM slot script (one VM per slot). The overlay, NVRAM copy and data disk are deleted at the end
