@@ -614,8 +614,13 @@ void Translator::emitBuiltins()
 			v = fitBuiltin(tgcount, t);
 		else if (r.role == "air.threads_per_grid")
 			v = fitBuiltin(grid, t);
-		else if (r.role == "air.thread_index_in_threadgroup")
-			v = fitScalarBuiltin(lindex, t);
+		else if (r.role == "air.thread_index_in_threadgroup") {
+			// counted in this (possibly partial) threadgroup's own shape
+			auto c = [&](Id v3, unsigned k) { return b.op(spv::OpCompositeExtract, tU32, {v3, k}); };
+			Id own = b.op(spv::OpIAdd, tU32, {b.op(spv::OpIMul, tU32, {b.op(spv::OpIAdd, tU32, {b.op(spv::OpIMul, tU32, {c(local, 2), c(tgThis, 1)}), c(local, 1)}),
+			                                                           c(tgThis, 0)}), c(local, 0)});
+			v = fitScalarBuiltin(b.op(spv::OpSelect, tU32, {nonuni, own, lindex}), t);
+		}
 		// SIMD-groups are runs of 32 consecutive linear indices on every device (spec 03 §7.3, §8.1)
 		else if (r.role == "air.thread_index_in_simdgroup")
 			v = fitScalarBuiltin(b.op(spv::OpBitwiseAnd, tU32, {lindex, b.cU32(31)}), t);

@@ -231,6 +231,13 @@ static void samplers(void)
 		for (NSString *kn in k == 3 || k == 4 ? @[ @"sm_f" ] : @[ @"sm_f", @"sm_grad" ])
 			if (run1(kern(kSrc, kn), MTLSizeMake(64, 1, 1), @[ t ], @[ s ], @[ o, cc ])) emit(kn.UTF8String, [kn isEqual:@"sm_grad"] ? "f32:0.8" : "f32:0.4", o.contents, 1024);
 	}
+	if (begin("samp.pixel.onelevel")) { // pixel coordinates on a texture without mipmaps
+		id<MTLTexture> one = [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];
+		float pc[256];
+		for (int i = 0; i < 256; i++) pc[i] = i % 4 > 1 ? 0 : c[i] * 5 + 3;
+		id s = samp(1, 0, 0, ^(MTLSamplerDescriptor *d) { d.normalizedCoordinates = NO; });
+		if (run1(kern(kSrc, @"sm_nolod"), MTLSizeMake(64, 1, 1), @[ one ], @[ s ], @[ o, buf(pc, sizeof pc) ])) emit("", "f32:0.05", o.contents, 1024);
+	}
 	// samplers in the shader
 	NSString *cs = @"kernel void k(texture2d<float> t [[texture(0)]], device float4 *o [[buffer(0)]], const device float4 *c [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
 		"  constexpr sampler a(address::repeat, filter::linear, mip_filter::linear), b(coord::pixel, address::clamp_to_edge, filter::nearest), z(address::clamp_to_zero, filter::nearest),\n"

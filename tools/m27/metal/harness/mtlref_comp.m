@@ -9,7 +9,7 @@ static NSString *const kSimd = @
 "  r[6] = simd_prefix_inclusive_product(v % P); r[7] = simd_prefix_exclusive_product(v % P); r[8] = quad_sum(v); r[9] = quad_min(v); r[10] = quad_max(v); r[11] = quad_product(v % P);\n"
 "  if (l % 3 == 1) { r[12] = simd_sum(v); r[13] = simd_max(v); r[14] = simd_prefix_exclusive_sum(v); r[15] = simd_broadcast_first(v); } else { r[12] = r[13] = r[14] = r[15] = T(1); } }\n"
 "kernel void shuf(const device T *a [[buffer(0)]], device T *o [[buffer(1)]], A) { T v = a[i]; device T *r = o + i * 16;\n"
-"  r[0] = simd_broadcast(v, 5); r[1] = simd_broadcast_first(v); r[2] = simd_shuffle(v, (l * 7 + 3) % n); r[3] = l + 2 < n ? simd_shuffle_down(v, 2) : (simd_shuffle_down(v, 2), T(0)); \n"
+"  r[0] = simd_broadcast(v, 5); r[1] = simd_broadcast_first(v); r[2] = simd_shuffle(v, (l * 7 + 3) % n); T w = simd_shuffle_down(v, 2); r[3] = l + 2 < n ? w : T(0);\n"
 "  T u = simd_shuffle_up(v, 3); r[4] = l >= 3 ? u : T(0); r[5] = simd_shuffle_xor(v, 6); r[6] = simd_shuffle_rotate_down(v, 5); r[7] = simd_shuffle_rotate_up(v, 9);\n"
 "  r[8] = quad_broadcast(v, 2); r[9] = quad_broadcast_first(v); r[10] = quad_shuffle(v, (q + 3) % 4); r[11] = quad_shuffle_xor(v, 3); r[12] = quad_shuffle_rotate_down(v, 1);\n"
 "  r[13] = simd_shuffle_and_fill_down(v, a[i + 1], 4); r[14] = simd_shuffle_and_fill_up(v, a[i + 1], 4); r[15] = quad_shuffle_and_fill_down(v, a[i + 1], 1); }\n";
