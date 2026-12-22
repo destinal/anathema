@@ -19,7 +19,7 @@ static int check(const swl_type *t, const uint8_t *in, const uint8_t *want, size
     int r = off ? SWL_SAME : swl_convert(&env, t, v, from, to);
     swl_defined(&env, t, want, to, m);
     if (r == SWL_REFUSED || n != swl_size(t)) return 1;
-    for (size_t i = 0; i < n; i++) if (v[i] != want[i] && m[i]) return 1;
+    for (size_t i = 0; i < n; i++) if ((v[i] ^ want[i]) & m[i]) return 1;
     for (int i = 0; i < 16; i++) if (v[n + i] != 0x5a) return 1;
     return 0;
 }
@@ -68,6 +68,8 @@ int main(int argc, char **argv) {
     uint64_t was[8];
     memcpy(was, big, sizeof was);
     expect("a refusal in one field leaves the others alone", swl_convert(&env, layout("(s 40 0 (o 1 (o 1 (h))) 8 (h) 16 (o 1 (o 1 (h))) 32 (o 2 (h)))"), big, SWL_ARM, SWL_X86) == SWL_REFUSED && !memcmp(was, big, sizeof was));
+    uint64_t small[2] = {1, 2ull << 62 | 0x0ffffffffffffff8}; // the small payload's enum, garbage behind it
+    expect("garbage behind a small payload doesn't reach the new side's spare bits", swl_convert(&env, layout("(m 1 (s 16 0 (i 8) 8 (h)) (s 16 0 (i 8) 8 (h)) (n 1 2))"), small, SWL_ARM, SWL_X86) != SWL_REFUSED && small[1] == (2ull << 62 | 0x00fffffffffffff8));
     char tags[4096] = "(m 0"; // 129 references: 7 spare bits hold the tag on arm64 only up to 128
     for (int i = 0; i < 129; i++) strcat(tags, " (h)");
     strcat(tags, ")");

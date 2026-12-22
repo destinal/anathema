@@ -72,6 +72,6 @@ int swl_convert_copy(swl_env *e, const swl_type *t, void *dst, const void *src, 
 // For tests: a layout as text and back, "(o 0 (opt 1 (heap)))" style. swl_parse advances *s.
 size_t swl_print(const swl_type *t, char *out, size_t cap);
 const swl_type *swl_parse(swl_env *e, const char **s);
-// For tests: ors 0xff into mask for every byte of v that carries meaning (padding and unused buffers don't).
+// For tests: sets the bits of mask that carry meaning in v (padding and unused buffers don't).
 void swl_defined(swl_env *e, const swl_type *t, const void *v, int side, uint8_t *mask);
 #endif

@@ -215,18 +215,19 @@ static int rewrite(swl_env *e, const swl_type *t, uint8_t *v, int from, int to, 
             return 0;
         }
         const swl_type *p = t->kids[tag].t;
-        if (!sf->ntag && !sg->ntag) return rewrite(e, p, v, from, to, write, depth + 1);
-        // The tag sits in the payload's spare bits: take it out, rewrite the payload, put it back.
+        if (!sf->ncommon && !sg->ncommon) return rewrite(e, p, v, from, to, write, depth + 1);
+        // The tag sits in the payload's spare bits: take it out, rewrite the payload, put it back. The other common spare
+        // bits are 0 in a valid value, but not in the undefined rest behind a small payload, so clear them for the new side.
         uint8_t small[128], *tmp = v;
         if (!write && !p->same) {
             if (ps > sizeof small) return SWL_DEEP;
             memcpy(tmp = small, v, ps);
         }
         if (tmp != v || write)
-            for (u32 i = 0; i < words(ps); i++) wr(tmp + 8 * i, word_at(tmp, ps, i) & ~sf->tagm[i], min32(ps - 8 * i, 8));
+            for (u32 i = 0; i < words(ps); i++) wr(tmp + 8 * i, word_at(tmp, ps, i) & ~sf->common[i], min32(ps - 8 * i, 8));
         r = rewrite(e, p, tmp, from, to, write, depth + 1);
         if (write) {
-            for (u32 i = 0; i < words(ps); i++) wr(v + 8 * i, word_at(v, ps, i) & ~sg->tagm[i], min32(ps - 8 * i, 8));
+            for (u32 i = 0; i < words(ps); i++) wr(v + 8 * i, word_at(v, ps, i) & ~sg->common[i], min32(ps - 8 * i, 8));
             scatter(v, ps, sg->tagm, 0, tag, 32);
             if (sg->xbytes) wr(v + ps, sg->ntag < 32 ? tag >> sg->ntag : 0, sg->xbytes);
         }
@@ -264,7 +265,7 @@ void swl_defined(swl_env *e, const swl_type *t, const void *val, int side, uint8
         if (p->kind == K_MULTI) {
             const side_t *q = &p->s[eff(p, sd)];
             u32 ps = p->size - q->xbytes;
-            for (u32 b = 0; b < ps; b++) if (q->common[b / 8] >> (b % 8 * 8) & 0xff) mask[b] = 0xff;
+            for (u32 b = 0; b < ps; b++) mask[b] |= (uint8_t)(q->common[b / 8] >> (b % 8 * 8));
             memset(mask + ps, 0xff, q->xbytes);
         }
         else memset(mask + p->xoff, 0xff, p->xmode == X_INT ? p->size : 8);
@@ -275,9 +276,9 @@ void swl_defined(swl_env *e, const swl_type *t, const void *val, int side, uint8
         if (s->xbytes && s->ntag < 32) tag |= (u32)rd(v + ps, s->xbytes) << s->ntag;
         memset(mask + ps, 0xff, s->xbytes);
         if (tag >= t->nkids) { memset(mask, 0xff, ps); return; }
-        for (u32 b = 0; b < ps; b++) if (s->tagm[b / 8] >> (b % 8 * 8) & 0xff) mask[b] = 0xff;
+        for (u32 b = 0; b < ps; b++) mask[b] |= (uint8_t)(s->common[b / 8] >> (b % 8 * 8));
         uint8_t *tmp = zalloc(ps);
-        for (u32 b = 0; b < ps; b++) tmp[b] = v[b] & (uint8_t)~(s->tagm[b / 8] >> (b % 8 * 8));
+        for (u32 b = 0; b < ps; b++) tmp[b] = v[b] & (uint8_t)~(s->common[b / 8] >> (b % 8 * 8));
         swl_defined(e, t->kids[tag].t, tmp, side, mask);
         free(tmp);
         return;
@@ -407,6 +408,22 @@ static swl_type *single(const swl_type *p, u32 nempty) {
     return t;
 }
 
+// Sets the bytes that every value of t, empty cases included, defines.
+static void always_defined(const swl_type *t, uint8_t *mask) {
+    if (t->kind == K_LEAF) memset(mask, 0xff, t->size);
+    if (t->kind == K_PROD) for (u32 i = 0; i < t->nkids; i++) always_defined(t->kids[i].t, mask + t->kids[i].off);
+    if (t->kind != K_OPT && t->kind != K_MULTI) return;
+    // the empty cases of a one-word enum write the whole word; of a bigger one, maybe just one field
+    uint8_t all[8], one[8];
+    if (t->size > 8) return;
+    memset(all, 0xff, 8);
+    for (u32 i = 0; i < t->nkids; i++) {
+        memset(one, 0, 8), always_defined(t->kids[i].t, one);
+        for (int b = 0; b < 8; b++) all[b] &= one[b];
+    }
+    for (u32 b = 0; b < t->size; b++) mask[b] |= all[b];
+}
+
 // dynamic: laid out by the runtime (a payload depends on a type parameter or a resilient type): no spare bits
 static swl_type *multi(kid_t *kids, u32 np, u32 nempty, int dynamic) {
     u32 ps = 0, loadable = 1, same = 1, xb[2];
@@ -457,6 +474,13 @@ static swl_type *multi(kid_t *kids, u32 np, u32 nempty, int dynamic) {
             multi_put_empty(t, a, c, 0), multi_put_empty(t, b, c, 1);
             same = !memcmp(a, b, t->size);
             free(a);
+        }
+        // Where a payload leaves bytes undefined, garbage may sit in bits that only the other side takes for spare.
+        for (u32 i = 0; i < np && same; i++) {
+            uint8_t *m = zalloc(8 * n);
+            always_defined(kids[i].t, m);
+            for (u32 b = 0; b < ps; b++) if (((sd[0].common[b / 8] ^ sd[1].common[b / 8]) >> (b % 8 * 8) & 0xff) && !m[b]) same = 0;
+            free(m);
         }
     }
     t->same = (uint8_t)same;

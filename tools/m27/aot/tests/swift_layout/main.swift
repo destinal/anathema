@@ -62,6 +62,8 @@ func knowAll() {
     know("pT", pT); know("anyInt", anyInt); know("anyKK", anyKKnil); know("anyKKs", anyKKsome); know("anyBig", anyBig)
     know("weak", weakBox); know("boxInt", boxInt); know("boxKK", boxKK); know("metaP", metaP); know("cfs", cfs); know("subQ", subQ); know("nsQ", nsQ); know("blk", blk); know("set1", set1); know("gck", gck); know("empty", [Int]())
 }
+// Known limit: padding that still holds most of a known pointer is written by that pointer's name, and a one-byte tag in
+// the same word then changes with the address. Such a miss is always a tag next to padding, and goes away on a rerun.
 func text(_ b: UnsafeRawBufferPointer) -> String {
     var o: [String] = []
     for i in stride(from: 0, to: b.count, by: 8) {
@@ -163,7 +165,7 @@ func shape<V>(_ n: Int, _ j: Int, _ put: (UnsafeMutablePointer<V>) -> Void) {
     let a = bytes(String(f[1]), size, { addrs[$0]! }), arm = a.withUnsafeBytes(text)
     var da = [UInt8](repeating: 0, count: size + 1), dx = da
     swl_defined(swl_test_env(), ty, a, ARM, &da); swl_defined(swl_test_env(), ty, x, X86, &dx)
-    let equal = { (p: [UInt8], q: [UInt8], d: [UInt8]) in !(0 ..< size).contains { p[$0] != q[$0] && d[$0] != 0 } }
+    let equal = { (p: [UInt8], q: [UInt8], d: [UInt8]) in !(0 ..< size).contains { (p[$0] ^ q[$0]) & d[$0] != 0 } }
     let differ = !equal(a, x, da) || !equal(a, x, dx)
     if differ { T.differ.insert(n) }
     let (r, _, got) = convert(t, a, ARM, X86), (r2, _, back) = convert(t, x, X86, ARM)
@@ -180,10 +182,10 @@ func shape<V>(_ n: Int, _ j: Int, _ put: (UnsafeMutablePointer<V>) -> Void) {
         T.bad += 1
         if T.badShapes.insert(n).inserted { print("BAD", n, j, t, "\n  tree", tree(t), "\n  arm ", arm, "\n  x86 ", mine, "\n  a>x ", got.withUnsafeBytes(text), "\n  x>a ", back.withUnsafeBytes(text)) }
     }
-    lines.append("\(n) \(j) \(size) \(back.withUnsafeBytes(text))")
+    let clean = { (b: [UInt8], d: [UInt8]) in (0 ..< size).map { b[$0] & d[$0] }.withUnsafeBytes(text) }
+    lines.append("\(n) \(j) \(size) \(clean(back, da))")
     if r == 0 { T.same.insert(n); T.vsame += 1 } else { T.conv.insert(n); if !differ { T.vkept += 1 } else { T.vconv += 1 } }
     if lastTree != n { lastTree = n; fixture.append("T \(tree(t))") }
-    let clean = { (b: [UInt8], d: [UInt8]) in (0 ..< size).map { d[$0] != 0 ? b[$0] : 0 }.withUnsafeBytes(text) }
     fixture.append("V \(size) \(clean(a, da)) \(clean(x, dx))")
 }
 
