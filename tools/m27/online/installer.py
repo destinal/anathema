@@ -198,6 +198,36 @@ def disks():
     return json.loads(output("lsblk", "--bytes", "--json", "--output", fields))["blockdevices"]
 
 
+UNKNOWN_DATA = "contains data we don't recognise, may be encrypted"
+EMPTY_TABLE = "still has a partition table, although no partitions are seen on it"
+
+
+def serial_ending(d):
+    """What tells two drives of the same model apart, and stays the same on every system."""
+    return f"serial ending {d['serial'].strip()[-6:]}"
+
+
+def way_out(usb):
+    """For someone who knows that nothing on the refused drive is needed, as after clearing its partitions."""
+    wipe = "overwrite the whole drive with zeros on another system"
+    if not usb:
+        wipe = "use the graphical installer, which can erase an internal drive with data after asking you, or " + wipe
+    return ("Check the serial number first: on another system this drive can have another name.\n"
+            f"    If nothing on it is needed any more, {wipe}. Everything on it is then lost for good.")
+
+
+def not_offered(d, why, usb):
+    print(f"  {d['name']}   {d['model']}   {d['size'] // GIB} GiB   {serial_ending(d)}   Not offered: {why}.\n    {way_out(usb)}")
+
+
+def looks_empty(path, size):
+    """reads_as_zeros(), and a drive that cannot be read is not called empty."""
+    try:
+        return reads_as_zeros(path, size)
+    except OSError:
+        return False
+
+
 def blank(d):
     path = "/dev/" + d["name"]
     require(not output("wipefs", "--no-act", "--noheadings", "--output", "TYPE", path),
@@ -229,9 +259,17 @@ def confirm_drive(d, seq):
 
 def select_disk(usb=False):
     live = live_disk() if usb else None
-    candidates = [d for d in disks() if eligible(d, usb, live)]
+    candidates = []
+    for d in disks():
+        if not eligible(d, usb, live):
+            if d["pttype"] and eligible(dict(d, pttype=None), usb, live):
+                not_offered(d, EMPTY_TABLE, usb)
+        elif looks_empty("/dev/" + d["name"], d["size"]):
+            candidates.append(d)
+        else:
+            not_offered(d, UNKNOWN_DATA, usb)
     for d in candidates:
-        print(f"  {d['name']}   {d['model']}   {d['size'] // GIB} GiB   serial ending {d['serial'][-6:]}")
+        print(f"  {d['name']}   {d['model']}   {d['size'] // GIB} GiB   {serial_ending(d)}")
     need = f"of at least {MIN_DISK // GIB + 1} GiB with 512-byte sectors"
     require(candidates, f"No empty USB drive {need}, other than the installer." if usb
             else f"No empty, non-removable SATA/NVMe drive {need}.")
@@ -437,7 +475,7 @@ def beside_candidates(disk_list, live=None, blank_check=None):
 
 
 def partition_is_blank(d, num):
-    """No signature, not in use, and its first MiB reads as zeros."""
+    """No signature, not in use, and it reads as empty: an encrypted volume has no signature either."""
     dev = partition("/dev/" + d["name"], num)
     name = Path(dev).name
     if output("wipefs", "--no-act", "--noheadings", "--output", "TYPE", dev):
@@ -445,7 +483,8 @@ def partition_is_blank(d, num):
     if (Path("/sys/class/block") / name / "holders").exists() and any((Path("/sys/class/block") / name / "holders").iterdir()):
         return False
     with open(dev, "rb") as f:
-        return not any(f.read(MIB))
+        size = f.seek(0, 2)
+    return looks_empty(dev, size)
 
 
 def kept_listing(d, t, region):

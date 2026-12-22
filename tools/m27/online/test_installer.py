@@ -1,4 +1,6 @@
 """No root, real disks, network, or Apple installer required."""
+import contextlib
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -167,6 +169,85 @@ STICK = {"name": "sdb", "serial": "stick-654321", "type": "disk", "tran": "usb",
 SYSFS = {("sdb1", "partition"): 1, ("sdb1", "start"): 2048, ("sdb1", "size"): 32768,
          ("sdb2", "partition"): 2, ("sdb2", "start"): 34816, ("sdb2", "size"): 3145728,
          ("sdb3", "partition"): 3, ("sdb3", "start"): 3180544, ("sdb3", "size"): 2000 * 1024 * 1024 * 2}
+
+
+class EmptyDriveTests(unittest.TestCase):
+    """Image files in the place of drives: what counts as empty, and what is only not recognised."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.size = i.MIN_DISK
+        self.img = str(Path(tmp.name) / "disk.img")
+        with open(self.img, "wb") as f:
+            f.truncate(self.size)
+        self.disk = dict(EMPTY, name=i.os.path.relpath(self.img, "/dev"), model="Test SSD")
+
+    def put(self, at, data):
+        with open(self.img, "r+b") as f:
+            f.seek(at)
+            f.write(data)
+
+    def choose(self, usb=False):
+        """What select_disk() returns or refuses with, and what it said."""
+        said = io.StringIO()
+        with patch.object(i, "disks", return_value=[self.disk]), patch.object(i, "eligible", return_value=True), \
+             patch.object(i, "live_disk", return_value="sdz"), patch.object(i.Path, "iterdir", lambda self: iter(())), \
+             patch.object(i, "output", return_value=""), \
+             patch("builtins.input", return_value=self.disk["name"]), contextlib.redirect_stdout(said):
+            try:
+                return i.select_disk(usb), said.getvalue()
+            except RuntimeError as err:
+                return str(err), said.getvalue()
+
+    def test_an_empty_drive_is_offered(self):
+        for usb in (False, True):
+            found, said = self.choose(usb)
+            self.assertEqual(found, self.disk)
+            self.assertIn("serial ending 123456", said)
+            self.assertNotIn("Not offered", said)
+
+    def test_data_without_a_signature_is_never_called_empty(self):
+        for at in (0, self.size - 4096, self.size // 17 * 5):  # from the start, only at the end, only in the middle
+            with self.subTest(at=at):
+                self.put(at, i.os.urandom(4096))
+                found, said = self.choose()
+                self.assertIn("No empty, non-removable", found)
+                self.assertIn("serial ending 123456   Not offered: contains data we don't recognise, may be encrypted", said)
+                self.assertLess(said.index("Check the serial number first"), said.index("overwrite the whole drive"))
+                self.assertIn("use the graphical installer", said)
+                # the graphical installer takes no usb drive with data either
+                self.assertNotIn("graphical", self.choose(usb=True)[1])
+                self.put(at, bytes(4096))
+        self.assertEqual(self.choose()[0], self.disk)
+
+    def test_the_same_goes_for_the_empty_partition_of_menu_8(self):
+        with patch.object(i, "partition", return_value=self.img), patch.object(i, "output", return_value=""):
+            self.assertTrue(i.partition_is_blank(self.disk, 2))
+            for at in (0, self.size // 17 * 9, self.size - 4096):
+                self.put(at, i.os.urandom(4096))
+                self.assertFalse(i.partition_is_blank(self.disk, 2), at)
+                self.put(at, bytes(4096))
+            with patch.object(i, "output", return_value="linux_raid_member\n"):
+                self.assertFalse(i.partition_is_blank(self.disk, 2))
+
+    def test_a_drive_that_cannot_be_read_is_not_empty(self):
+        self.assertFalse(i.looks_empty(self.img + ".gone", self.size))
+
+    def test_an_empty_partition_table_is_named_as_the_reason(self):
+        gpt = dict(EMPTY, model="Test SSD", pttype="gpt")
+        usb = dict(gpt, name="sdb", tran="usb", rm=True)
+        for disk, is_usb, shown in ((gpt, False, True), (usb, True, True), (dict(gpt, pttype="dos"), False, True),
+                                    (usb, False, False), (gpt, True, False),  # the other menu's drives
+                                    (dict(gpt, children=[{"name": "nvme0n1p1"}]), False, False), (dict(gpt, fstype="ntfs"), False, False),
+                                    (dict(gpt, serial=None), False, False), (dict(gpt, size=i.MIN_DISK - 1), False, False)):
+            said = io.StringIO()
+            with self.subTest(disk=disk, usb=is_usb), patch.object(i, "disks", return_value=[disk]), \
+                 patch.object(i, "live_disk", return_value="sdz"), contextlib.redirect_stdout(said):
+                with self.assertRaisesRegex(RuntimeError, "No empty"):
+                    i.select_disk(is_usb)
+                line = "serial ending 123456   Not offered: still has a partition table"
+                self.assertEqual(line in said.getvalue(), shown)
 
 
 class TailTests(unittest.TestCase):

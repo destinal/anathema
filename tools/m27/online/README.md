@@ -28,7 +28,15 @@ catalog after license review. The engine fetches the matching kernel kit (KDK) i
 **4** lists only empty, fixed SATA or NVMe devices with a serial number, 512-byte logical
 sectors and at least 103 GiB (a nominal 256 GB SSD is a practical choice). The installer
 refuses USB, hot-plug, read-only, partitioned, mounted or signature-bearing targets.
-A disk containing an empty GPT still counts as partitioned. Do not use a disk with data to keep.
+A disk containing an empty GPT still counts as partitioned and is listed as "still has a partition table", not offered.
+Do not use a disk with data to keep.
+A drive with no partitions and no signature is read at 18 places: if any of them holds data it is listed as "contains
+data we don't recognise, may be encrypted" and not offered, here and in menu **6**. That is also what an old drive looks like
+after its partitions were deleted: the files are still there. If you are sure nothing on it is needed, there are two ways on, and
+with both everything on the drive is lost for good. The graphical installer can erase an internal drive that holds data, after
+its own question (it takes no USB drive with data). Or overwrite the whole drive with zeros on another system, for example with
+`clean all` in Windows' `diskpart` (plain `clean` leaves the data); check twice that you picked the right drive, by its
+serial number: the installer shows the end of it, also for a drive it does not offer, and the name can differ on another system.
 
 Choose the device name, review the terms, type `AGREE` if you accept them and set the password
 for the `anathema` account. The final erase prompt includes the device name and the end of its
@@ -78,8 +86,8 @@ until one end-to-end run has passed.
 Menu **8** installs into unallocated space on an internal GPT disk (or into one empty partition you pick) and keeps
 everything else: Windows, Linux or data. It only adds partitions inside that space, never writes a new partition
 table, never moves, resizes or deletes existing partitions, and checks after the partitioning that every existing
-entry is identical. The only entry it ever deletes is the empty partition you chose (no filesystem signature, first
-MiB all zeros, not a boot, reserved or recovery partition). It lists the partitions that are kept before it asks for
+entry is identical. The only entry it ever deletes is the empty partition you chose (no filesystem signature, zeros
+at each of 18 places, not a boot, reserved or recovery partition). It lists the partitions that are kept before it asks for
 the confirmation phrase (`INSTALL BESIDE <disk> <serial tail>`). It needs about 101 GiB of free space (200 MiB boot
 partition, 40 GiB or more for macOS, 60 GiB of temporary build area that is removed again) and shares the macOS size
 choice with menu 4.
