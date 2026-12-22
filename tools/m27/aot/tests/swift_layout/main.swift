@@ -21,6 +21,11 @@ struct Unown { unowned let k: K }
 struct Unman { unowned(unsafe) let k: K }
 struct Fn { var f: () -> Void } // in a struct, so that generic code doesn't wrap the closure in a thunk
 struct CFn { var f: @convention(c) () -> Void }
+class Sub { }
+final class SubQ: Sub, Q { func q() {} }
+final class NSQ: NSObject, Q { func q() {} }
+final class GC<T: AnyObject> { var x: T; init(_ x: T) { self.x = x } }
+struct Block { var f: @convention(block) () -> Void }
 struct Mirror1 { var a: K; var b: K??; }
 struct Big { var a = 1, b = 2, c = 3, d = 4 }
 struct Phantom<T> { var x: Int }
@@ -36,6 +41,8 @@ let cfn: @convention(c) () -> Void = { }
 let px: any P = 5, pk: any P = K(), qk: any Q = K(), err: any Error = Err.e
 let anyT: Any.Type = String.self, kT: K.Type = K.self, pT: (any P).Type = (any P).self
 let anyInt: Any = 5, anyKKnil: Any = K??.none as Any, anyKKsome: Any = K??.some(.some(k1)) as Any, anyBig: Any = Big()
+let metaP: any P.Type = K.self, cfs = "a string kept as an object" as CFString, subQ: any Sub & Q = SubQ(), nsQ: any NSObject & Q = NSQ(), blk: @convention(block) () -> Void = { _ = k1 }
+let uuid = UUID(uuidString: "01020304-0506-0708-090A-0B0C0D0E0F10")!, set1: Set<Int> = [arr[0]], gck = GC(k1)
 let raw = UnsafeRawPointer(bitPattern: 0x7000_1234_5678)!
 let weakBox = Weak(k: k1), unownBox = Unown(k: k1), unmanBox = Unman(k: k1), rect = CGRect(x: 1, y: 2, width: 3, height: 4)
 let boxInt = Box(5), boxKK = Box<K??>(nil)
@@ -50,7 +57,7 @@ func knowAll() {
     know("k1", k1); know("k2", k2); know("l1", l1); know("d1", d1); know("o1", o1); know("ns1", ns1); know("arr", arr); know("dict", dict)
     know("nothing", Fn(f: nothing)); know("fn", fn); know("cfn", cfn); know("px", px); know("pk", pk); know("qk", qk); know("err", err); know("anyT", anyT); know("kT", kT)
     know("pT", pT); know("anyInt", anyInt); know("anyKK", anyKKnil); know("anyKKs", anyKKsome); know("anyBig", anyBig)
-    know("weak", weakBox); know("boxInt", boxInt); know("boxKK", boxKK); know("empty", [Int]())
+    know("weak", weakBox); know("boxInt", boxInt); know("boxKK", boxKK); know("metaP", metaP); know("cfs", cfs); know("subQ", subQ); know("nsQ", nsQ); know("blk", blk); know("set1", set1); know("gck", gck); know("empty", [Int]())
 }
 func text(_ b: UnsafeRawBufferPointer) -> String {
     var o: [String] = []

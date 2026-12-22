@@ -261,7 +261,12 @@ void swl_defined(swl_env *e, const swl_type *t, const void *val, int side, uint8
             const kid_t *k = &p->kids[p->kind == K_PROD ? p->s[eff(p, sd)].provider : 0];
             mask += k->off, p = k->t;
         }
-        if (p->kind == K_MULTI) memset(mask, 0xff, p->size);
+        if (p->kind == K_MULTI) {
+            const side_t *q = &p->s[eff(p, sd)];
+            u32 ps = p->size - q->xbytes;
+            for (u32 b = 0; b < ps; b++) if (q->common[b / 8] >> (b % 8 * 8) & 0xff) mask[b] = 0xff;
+            memset(mask + ps, 0xff, q->xbytes);
+        }
         else memset(mask + p->xoff, 0xff, p->xmode == X_INT ? p->size : 8);
         return;
     }
@@ -525,7 +530,7 @@ static const swl_type *field_type(swl_env *e, ptr name, const void *desc, const 
         if (form == 'u') { // a plain reference
             const swl_type *c = optional ? r->kids[0].t : r;
             if (c->kind != K_LEAF || c->xmode != X_REF || c->size != 8) return bad(SWL_KIND);
-            swl_type *u = ref(SP_UNKNOWN);
+            swl_type *u = ref(SP_HEAP);
             return optional ? single(u, 1) : u;
         }
         // weak and unowned: null is the only pattern that is no value, and an Optional has used it
@@ -700,9 +705,14 @@ static const swl_type *build(swl_env *e, const void *md, frame *f) {
         fl = at_u32(md, 8);
         if ((fl >> 24 & 0x3f) == 1) return ref(SP_HEAP); // any Error, a box
         if (fl & 0x80000000u) return opaque_any(fl & 0xffffff);
-        return class_any(fl & 0xffffff, fl & 0x40000000u ? SP_UNKNOWN : SP_NONE);
-    case MD_METATYPE: return ref(SP_NONE); // a metadata pointer has a heap reference's inhabitants
-    case MD_EXISTENTIAL_METATYPE: return class_any(at_u32(md, 16) & 0xffffff, SP_NONE);
+        if (fl & 0x40000000u) { // of a class: like that class, if it counts references Swift's way
+            ptr sup = at_ptr(md, 16);
+            int native = (u64)at_ptr(sup, 0) > 0x7ff && ((uintptr_t)at_ptr(sup, 32) & 3) && (at_u32(sup, 40) & 2);
+            return class_any(fl & 0xffffff, native ? SP_HEAP : SP_NONE);
+        }
+        return class_any(fl & 0xffffff, SP_NONE);
+    case MD_METATYPE: return ref(SP_HEAP); // a metadata pointer follows a heap reference's rules
+    case MD_EXISTENTIAL_METATYPE: return class_any(at_u32(md, 16) & 0xffffff, SP_HEAP);
     case MD_OPAQUE:
         if (md == e->native_object) return ref(SP_HEAP);
         if (md == e->unknown_object || md == e->bridge_object) return ref(SP_NONE);
@@ -760,7 +770,7 @@ const swl_type *swl_type_of(swl_env *e, const void *md) { return type_of(e, md, 
 
 // ---- text form, for the recorded tests ----
 // (i N) blob, (n SIZE COUNT) small integer, (h) native reference, (r) reference without spare bits, (p SIZE XI) pointer,
-// (c TABLES) class-bound existential, (a TABLES) opaque existential, (s SIZE OFF T ...) product, (o EMPTY T), (m EMPTY T ...),
+// (c TABLES) class-bound existential, (t TABLES) existential metatype, (a TABLES) opaque existential, (s SIZE OFF T ...) product, (o EMPTY T), (m EMPTY T ...),
 // (d EMPTY T ...) multi-payload laid out by the runtime, (x) refused, (? SIZE) unknown inhabitants, (u SIZE XI) weak/unowned
 static void put(char **o, char *end, const char *fmt, u64 v) {
     for (; *fmt; fmt++) {
@@ -781,7 +791,7 @@ static void print(const swl_type *t, char **o, char *end) {
         else if (t->xmode == X_INT) put(o, end, "(n %", t->size), put(o, end, " %)", t->xbase);
         else if (t->xmode == X_PTR && t->s[0].xi < 2 && !t->loadable) put(o, end, "(u %", t->size), put(o, end, " %)", t->s[0].xi);
         else if (t->xmode == X_PTR) put(o, end, "(p %", t->size), put(o, end, " %)", t->s[0].xi);
-        else if (t->size > 8) put(o, end, "(c %)", (t->size - 8) / 8);
+        else if (t->size > 8) put(o, end, t->s[0].spare[0] ? "(t %)" : "(c %)", (t->size - 8) / 8);
         else put(o, end, t->s[0].spare[0] ? "(h)" : "(r)", 0);
         return;
     case K_PROD: put(o, end, "(s %", t->size); break;
@@ -822,7 +832,7 @@ const swl_type *swl_parse(swl_env *e, const char **s) {
     case 'r': return ref(SP_NONE);
     case 'p': return leaf(a, X_PTR, 0, 0, b, SP_NONE);
     case 'u': { swl_type *t = leaf(a, X_PTR, 0, 0, b, SP_NONE); t->loadable = 0; return t; }
-    case 'c': return class_any(a, SP_NONE);
+    case 'c': case 't': return class_any(a, c == 't' ? SP_HEAP : SP_NONE);
     case 'a': return opaque_any(a);
     case 's': return product(a, k, n);
     case 'o': return single(k[0].t, a);

@@ -20,7 +20,7 @@ LEAVES = [  # type, values; every reference is a global of dump.swift, so that b
     ("any Error", ["err"]), ("Any.Type", ["anyT"]), ("K.Type", ["kT"]), ("Any", ["anyInt", "anyKKnil", "anyKKsome", "anyBig"]),
     ("UnsafeRawPointer", ["raw"]), ("Tri", [".x", ".z"]), ("One", [".only"]), ("Weak", ["weakBox"]), ("Unown", ["unownBox"]),
     ("Unman", ["unmanBox"]), ("CGRect", ["rect"]), ("Range<Int>", ["1..<2"]), ("Box<Int>", ["boxInt"]),
-    ("Mirror1", ["Mirror1(a: k1, b: nil)"]), ("ObjE", [".p", ".q"]), ("(any P).Type", ["pT"]),
+    ("Mirror1", ["Mirror1(a: k1, b: nil)"]), ("ObjE", [".p", ".q"]), ("any P.Type", ["metaP"]), ("CFString", ["cfs"]), ("(any Sub & Q)", ["subQ"]), ("(any NSObject & Q)", ["nsQ"]), ("Block", ["Block(f: blk)"]), ("Date", ["Date(timeIntervalSinceReferenceDate: 5)"]), ("UUID", ["uuid"]), ("Data", ["Data()", "Data([1, 2])"]), ("Set<Int>", ["set1"]), ("GC<K>", ["gck"]), ("(any P).Type", ["pT"]),
 ]
 REFS = [l for l in LEAVES if l[0] in ("K", "L", "D", "NSObject", "AnyObject", "String", "[Int]", "any Q", "any Error", "Box<Int>")]
 
@@ -84,7 +84,7 @@ add(("Phantom<%s>" % KK[0], ["Phantom<%s>(x: 1)" % KK[0]]))
 add(("Pack<Int, %s>" % KK[0], ["Pack<Int, %s>(content: (1, nil))" % KK[0], "Pack<Int, %s>(content: (1, .some(nil)))" % KK[0]]))
 
 def rnd(d):
-    if d <= 0: return R.choice(REFS) if R.random() < .55 else R.choice(LEAVES)
+    if d <= 0: return R.choice(REFS) if R.random() < .55 else R.choice(LEAVES[:-1])  # not (any P).Type: Mirror itself crashes on it inside an enum
     c = R.random()
     if c < .38: return opt(rnd(d - 1))
     if c < .53: return struct([rnd(d - 1) for _ in range(R.randint(1, 4))])
