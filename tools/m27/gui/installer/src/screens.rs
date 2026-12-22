@@ -725,7 +725,7 @@ impl App {
             w::notice(ui, Tone::Note, "No drives found.", "This PC shows no internal drive. If it has one, its storage may be set to RAID in the PC’s setup screen (BIOS): switch that to AHCI and start again, or choose Look again.", |_| {});
             return;
         }
-        w::para(ui, Type::Title, INK, format!("Choose where macOS goes: a whole drive of {} or more, which is erased, or {} of free space on a drive that has another system, which keeps everything else. Nothing changes until you confirm.", human_size(DISK_MIN), human_size(REGION_MIN)));
+        w::para(ui, Type::Title, INK, format!("Choose where macOS goes: a whole drive of {} or more, which is erased, or {} of free space on a drive that has another system, which keeps everything else. Nothing changes until you confirm.", human_size(space_needed(true)), human_size(space_needed(false))));
         if usable == 1 && self.disk_choice.is_none() {
             // with one candidate there is nothing to choose; installing still takes the confirmation
             if let Some(d) = disks.iter().find(|d| offered(d)) {
@@ -885,7 +885,7 @@ impl App {
                     self.macos_size = Some(v * 1_000_000_000);
                 }
             }
-            w::para(ui, Type::Small, MUTED, format!("macOS needs at least {min_gb} GB. The last {} of the drive is working space while installing, so macOS cannot have it; it is free again afterwards.", human_size(SCRATCH_SIZE)));
+            w::para(ui, Type::Small, MUTED, format!("macOS needs at least {min_gb} GB."));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let r = w::button(ui, Btn::Primary, "Done", !custom || typed.is_some());
                 if self.take_focus("Done") {

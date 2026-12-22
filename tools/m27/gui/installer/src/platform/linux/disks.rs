@@ -406,7 +406,7 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
             let reserved = crate::gpt::KEEP_TYPES.contains(&raw_kind.as_str());
             let size = (last - first + 1) * 512;
             // only worth reading for a partition big enough to hold an installation, and never a reserved one
-            let blank = !reserved && size >= REGION_MIN && fs.is_empty() && zero_ends(&f, first * 512, size) && zeros_at(&f, &places_between(size).iter().map(|at| first * 512 + at).collect::<Vec<_>>());
+            let blank = !reserved && size >= space_needed(false) && fs.is_empty() && zero_ends(&f, first * 512, size) && zeros_at(&f, &places_between(size).iter().map(|at| first * 512 + at).collect::<Vec<_>>());
             parts.push(Part { number: i as u32 + 1, start: first * 512, size, kind, name: pname, fs, label, reserved, blank, pending });
         }
     } else if head[510] == 0x55 && head[511] == 0xAA && head[446..510].chunks_exact(16).any(|e| e[4] != 0) && probe(&f, 0).0.is_empty() {
@@ -535,8 +535,8 @@ pub fn list() -> Vec<Disk> {
             Some(Refusal::ReadOnly)
         } else if sector != 512 {
             Some(Refusal::Sector(sector))
-        } else if size < DISK_MIN {
-            Some(Refusal::TooSmall { need: DISK_MIN })
+        } else if size < space_needed(true) {
+            Some(Refusal::TooSmall { need: space_needed(true) })
         } else if serial.is_empty() {
             Some(Refusal::NoSerial)
         } else if in_use(&name) {

@@ -644,7 +644,7 @@ fn free_space_next_to_windows_is_offered_and_installing_there_erases_nothing() {
     let place = st.app.chosen_place();
     let Place::Beside(region) = place else { panic!("expected beside, got {place:?}") };
     assert_eq!(region.partition, None);
-    assert!(region.size >= REGION_MIN);
+    assert!(region.size >= space_needed(false));
     assert!(st.widget("Erase the whole drive and use all of it. Everything on it is deleted.").is_some());
     assert!(st.click("Install…"));
     let Dialog::Beside(d, r) = st.app.dialog.clone() else { panic!("{:?}", st.app.dialog) };

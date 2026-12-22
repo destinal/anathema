@@ -347,9 +347,13 @@ pub struct Region {
     pub partition: Option<u32>,
 }
 
-/// The smallest stretch of free space an installation fits in: boot partition, the smallest macOS, the build area and
-/// a little to spare.
-pub const REGION_MIN: u64 = ESP_SIZE + MACOS_MIN + SCRATCH_SIZE + GIB;
+/// The space an installation needs, in bytes: on a drive that is erased for it (`whole_drive`), or as free space or an
+/// empty partition on a drive that keeps other things. A place is big enough exactly when its size is at least this.
+/// This is the one place that knows: screens, checks and texts ask here.
+pub const fn space_needed(whole_drive: bool) -> u64 {
+    // the partitions start on a megabyte; a whole drive also holds the partition table twice
+    ESP_SIZE + MACOS_MIN + if whole_drive { 4 * MIB } else { 2 * MIB }
+}
 
 /// The first and last sector the table itself leaves usable on a disk of this size (GPT, 128 entries).
 fn usable_bytes(size: u64) -> (u64, u64) {
@@ -381,13 +385,13 @@ impl Disk {
         for p in parts.iter().copied().chain(std::iter::once(&end_mark)) {
             let lo = cur.div_ceil(MIB) * MIB;
             let hi = p.start.min(hi_limit) / MIB * MIB;
-            if hi > lo && hi - lo >= REGION_MIN {
+            if hi > lo && hi - lo >= space_needed(false) {
                 out.push(Region { start: lo, size: hi - lo, partition: None });
             }
             cur = cur.max(p.start + p.size);
         }
         for p in &self.parts {
-            if !p.reserved && p.blank && p.size >= REGION_MIN && p.number > 0 {
+            if !p.reserved && p.blank && p.size >= space_needed(false) && p.number > 0 {
                 out.push(Region { start: p.start, size: p.size, partition: Some(p.number) });
             }
         }
@@ -499,68 +503,69 @@ impl Disk {
     }
 }
 
-/// Sizes of what the installer puts on the target (tools/m27/online/installer.py measured them).
+/// Sizes of what the installer puts on the target.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Layout {
     pub esp: u64,
+    /// what macOS has in the end
     pub macos: u64,
+    /// the build area: the last part of `macos` while installing, not beside it. The volume is written in front of it,
+    /// and at the end its room is macOS's free space.
     pub scratch: u64,
 }
 
 /// 512 MiB: continuing an interrupted installation needs a temporary loader and installer on it, and with the Wi-Fi
 /// pack 200 MiB left about 36 MB (destinal's review of the shared layout). The text installer follows after beta1.
 pub const ESP_SIZE: u64 = 512 * MIB;
-pub const MACOS_MIN: u64 = 40 * GIB;
+/// Room in front of the build area for the finished volume and what the core puts there on the way (@VOL@).
+pub const VOLUME_ROOM: u64 = 30 * GIB;
+/// The smallest build area (@SCR@).
+pub const SCRATCH_MIN: u64 = 18 * GIB;
+/// More than this the build area never gets: the most any engine used was 52.4 GiB (#351, before `--store target`).
+pub const SCRATCH_MAX: u64 = 64 * GIB;
+pub const MACOS_MIN: u64 = VOLUME_ROOM + SCRATCH_MIN;
 pub const MACOS_MAX: u64 = 512 * GIB;
-/// The build area. With the core writing the volume straight onto its partition, main's engine peaked at 52.4 GiB
-/// (the e2e of #351, 2026-12-19); 64 GiB leaves 18 % for the file system's own needs and room to be wrong, and a
-/// drive sold as 120 GB still fits. (An engine with the later fast-install commits peaked at 39.6 GiB.)
-pub const SCRATCH_SIZE: u64 = 64 * GIB;
-pub const DISK_MIN: u64 = ESP_SIZE + MACOS_MIN + SCRATCH_SIZE + 2 * GIB;
 
-/// The most macOS can get on a drive of this size: everything but the boot partition and the build area.
-pub fn macos_room(disk_size: u64) -> Option<u64> {
-    if disk_size < DISK_MIN {
-        return None;
+impl Layout {
+    /// `macos` bytes for macOS; the build area gets what the volume does not need of it.
+    fn of(macos: u64) -> Option<Layout> {
+        (macos >= MACOS_MIN).then(|| Layout { esp: ESP_SIZE, macos, scratch: (macos - VOLUME_ROOM).min(SCRATCH_MAX) })
     }
-    Some(((disk_size - ESP_SIZE - SCRATCH_SIZE - 4 * MIB) / GIB * GIB).min(MACOS_MAX))
+}
+
+/// The most macOS can get on a drive of this size: everything but the boot partition.
+pub fn macos_room(disk_size: u64) -> Option<u64> {
+    (disk_size >= space_needed(true)).then(|| ((disk_size - ESP_SIZE - 4 * MIB) / GIB * GIB).min(MACOS_MAX))
 }
 
 /// What macOS gets when the user does not say: about half of what fits, never under 64 GiB (when that fits) and
 /// never over 256 GiB, so a second system has room on a large drive and macOS has room on a small one.
+fn default_in(room: u64) -> u64 {
+    (room / 2 / GIB * GIB).clamp((64 * GIB).min(room), (256 * GIB).min(room))
+}
+
 pub fn macos_default(disk_size: u64) -> Option<u64> {
-    let room = macos_room(disk_size)?;
-    Some((room / 2 / GIB * GIB).clamp((64 * GIB).min(room), (256 * GIB).min(room)))
+    macos_room(disk_size).map(default_in)
 }
 
-/// The layout with macOS at `macos` bytes (the default when None). The build area is whatever is left behind it.
+fn layout_within(room: u64, macos: Option<u64>) -> Option<Layout> {
+    let macos = macos.unwrap_or(default_in(room)) / GIB * GIB;
+    if macos > room { None } else { Layout::of(macos) }
+}
+
+/// The layout with macOS at `macos` bytes (the default when None).
 pub fn layout_with(disk_size: u64, macos: Option<u64>) -> Option<Layout> {
-    let room = macos_room(disk_size)?;
-    let macos = macos.or_else(|| macos_default(disk_size))? / GIB * GIB;
-    if macos < MACOS_MIN || macos > room {
-        return None;
-    }
-    Some(Layout { esp: ESP_SIZE, macos, scratch: disk_size - ESP_SIZE - macos - 4 * MIB })
+    layout_within(macos_room(disk_size)?, macos)
 }
 
-/// The layout inside a stretch of `size` bytes of a drive that keeps other things (the room is the stretch itself, and
-/// the table needs no margin there). `macos` as for `layout_with`.
+/// The layout inside a stretch of `size` bytes of a drive that keeps other things. `macos` as for `layout_with`.
 pub fn layout_beside(size: u64, macos: Option<u64>) -> Option<Layout> {
-    if size < REGION_MIN {
-        return None;
-    }
-    let room = ((size - ESP_SIZE - SCRATCH_SIZE) / GIB * GIB).min(MACOS_MAX);
-    let default = (room / 2 / GIB * GIB).clamp((64 * GIB).min(room), (256 * GIB).min(room));
-    let macos = macos.unwrap_or(default) / GIB * GIB;
-    if !(MACOS_MIN..=room).contains(&macos) {
-        return None;
-    }
-    Some(Layout { esp: ESP_SIZE, macos, scratch: size - ESP_SIZE - macos })
+    layout_within(macos_room_beside(size)?, macos)
 }
 
 /// The most macOS can get in a stretch of this size.
 pub fn macos_room_beside(size: u64) -> Option<u64> {
-    (size >= REGION_MIN).then(|| ((size - ESP_SIZE - SCRATCH_SIZE) / GIB * GIB).min(MACOS_MAX))
+    (size >= space_needed(false)).then(|| ((size - ESP_SIZE - 2 * MIB) / GIB * GIB).min(MACOS_MAX))
 }
 
 pub fn layout_for(disk_size: u64) -> Option<Layout> {
@@ -820,7 +825,7 @@ impl Default for State {
 pub fn smallest_drive_gb() -> u64 {
     const SOLD: [u64; 9] = [32, 64, 120, 128, 240, 250, 256, 480, 500];
     // a drive sold as N GB holds a little less than N * 10^9 bytes once it is formatted; 2 % covers that
-    SOLD.iter().copied().find(|gb| gb * 1_000_000_000 * 98 / 100 >= DISK_MIN).unwrap_or(512)
+    SOLD.iter().copied().find(|gb| gb * 1_000_000_000 * 98 / 100 >= space_needed(true)).unwrap_or(512)
 }
 
 pub fn human_size(bytes: u64) -> String {
@@ -869,15 +874,31 @@ pub fn exact_duration(secs: f64) -> String {
 mod size_tests {
     use super::*;
 
-    /// The numbers the user is told: a drive sold as 120 GB (120,034,123,776 bytes is the usual one) is enough, and
-    /// the build area holds main's measured peak with room to spare.
+    /// What the user is told: a drive sold as 64 GB is enough, or about 52 GB (48.5 GiB) of free space.
     #[test]
-    fn a_120_gb_drive_is_enough_and_the_build_area_has_a_margin() {
-        assert_eq!(smallest_drive_gb(), 120);
-        assert!(macos_room(120_034_123_776).is_some_and(|m| m >= MACOS_MIN));
-        assert!(macos_room(100 * 1_000_000_000).is_none());
-        let peak = 524 * GIB / 10; // 52.4 GiB
-        assert!(SCRATCH_SIZE * 85 / 100 >= peak, "the build area keeps 15 % above the measured peak");
+    fn a_64_gb_drive_or_52_gb_of_free_space_is_enough() {
+        assert_eq!(smallest_drive_gb(), 64);
+        assert!(macos_room(64_023_257_088).is_some_and(|m| m >= MACOS_MIN));
+        assert!(macos_room(50 * 1_000_000_000).is_none());
+        assert!(space_needed(false) <= 50 * GIB);
+        for whole in [true, false] {
+            let need = space_needed(whole);
+            let layout = |size| if whole { layout_with(size, None) } else { layout_beside(size, None) };
+            assert!(layout(need).is_some(), "exactly the minimum is enough");
+            assert!(layout(need - 1).is_none(), "a byte less is not");
+        }
+    }
+
+    /// The build area lies inside macOS's space, always leaves the volume its room, and never gets less than it needs.
+    #[test]
+    fn the_build_area_and_the_volume_both_fit() {
+        for gib in 48..=512 {
+            let l = layout_beside(600 * GIB, Some(gib * GIB)).unwrap();
+            assert_eq!(l.macos, gib * GIB);
+            assert!(l.scratch >= SCRATCH_MIN && l.scratch <= SCRATCH_MAX, "{gib}");
+            assert!(l.macos - l.scratch >= VOLUME_ROOM, "{gib}");
+        }
+        assert!(layout_beside(600 * GIB, Some(MACOS_MIN - GIB)).is_none());
     }
 }
 
@@ -1018,7 +1039,7 @@ mod place_tests {
         let r = d.regions();
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].start, r[0].partition), (100 * GIB, None));
-        assert!(r[0].size >= REGION_MIN && r[0].start + r[0].size <= d.size - 34 * 512);
+        assert!(r[0].size >= space_needed(false) && r[0].start + r[0].size <= d.size - 34 * 512);
         assert_eq!(r[0].start % MIB, 0);
         assert_eq!(r[0].size % MIB, 0);
         assert_eq!(d.kept(&r[0]).len(), 2);
@@ -1026,11 +1047,10 @@ mod place_tests {
 
     #[test]
     fn too_little_free_space_offers_nothing() {
-        // 100 GiB of space left is not enough for 200 MiB + 40 + 64 + 1 GiB
-        let d = gpt_disk(vec![part(1, 0, 400, "Microsoft basic data", "", "NTFS")], 500 * GIB + MIB * 2);
+        let d = gpt_disk(vec![part(1, 0, 452, "Microsoft basic data", "", "NTFS")], 500 * GIB + MIB * 2);
         assert!(d.regions().is_empty());
-        let d = gpt_disk(vec![part(1, 0, 400, "Microsoft basic data", "", "NTFS")], 506 * GIB);
-        assert_eq!(d.regions().len(), 1, "106 GiB free is enough");
+        let d = gpt_disk(vec![part(1, 0, 400, "Microsoft basic data", "", "NTFS")], 449 * GIB);
+        assert_eq!(d.regions().len(), 1, "49 GiB free is enough");
     }
 
     #[test]
@@ -1061,7 +1081,7 @@ mod place_tests {
             assert!(d.regions().is_empty(), "{r:?}");
         }
         let mut d = gpt_disk(base, 600 * GIB);
-        d.refusal = Some(Refusal::TooSmall { need: DISK_MIN });
+        d.refusal = Some(Refusal::TooSmall { need: space_needed(true) });
         assert!(!d.regions().is_empty(), "too small to erase and install is judged by free space instead");
     }
 
@@ -1088,13 +1108,13 @@ mod place_tests {
     fn layouts_inside_a_region_leave_no_margin_and_respect_the_minimum() {
         let size = 150 * GIB;
         let l = layout_beside(size, None).unwrap();
-        assert_eq!(l.esp + l.macos + l.scratch, size);
-        assert!(l.scratch >= SCRATCH_SIZE);
+        assert!(l.esp + l.macos < size);
         assert!(l.macos >= MACOS_MIN);
-        assert!(layout_beside(REGION_MIN - MIB, None).is_none());
-        assert_eq!(layout_beside(REGION_MIN, Some(MACOS_MIN)).map(|l| l.macos), Some(MACOS_MIN));
-        assert!(layout_beside(REGION_MIN, Some(MACOS_MIN + 5 * GIB)).is_none(), "more than fits");
-        assert_eq!(macos_room_beside(REGION_MIN), Some(41 * GIB));
+        let min = space_needed(false);
+        assert!(layout_beside(min - MIB, None).is_none());
+        assert_eq!(layout_beside(min, Some(MACOS_MIN)).map(|l| l.macos), Some(MACOS_MIN));
+        assert!(layout_beside(min, Some(MACOS_MIN + GIB)).is_none(), "more than fits");
+        assert_eq!(macos_room_beside(min), Some(MACOS_MIN));
     }
 
     #[test]

@@ -974,7 +974,7 @@ impl App {
                     ui.spacing_mut().item_spacing.y = S12;
                     let what = if region.partition.is_some() { "the empty section" } else { "free space" };
                     match layout {
-                        Some(l) => w::para(ui, Type::Body, INK2, format!("macOS goes into {} of {what}: {} for macOS, and the rest is working space while installing, which is free again afterwards.", human_size(region.size), human_size(l.macos))),
+                        Some(l) => w::para(ui, Type::Body, INK2, format!("macOS goes into {} of {what}: {} for macOS{}.", human_size(region.size), human_size(l.macos), if region.size - l.esp - l.macos >= GIB { ", and the rest stays free" } else { "" })),
                         None => w::para(ui, Type::Body, INK2, format!("macOS goes into {} of {what}.", human_size(region.size))),
                     };
                     w::para(ui, Type::Body, INK2, "macOS starts now, once, when this is done. Later, pick it in your PC’s boot menu (F12 on most PCs). The PC keeps starting what it always did.");

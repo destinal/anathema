@@ -1052,7 +1052,9 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
     // The volume goes straight onto its partition: no image in the build area (27 GB less of it), no copy
     // afterwards. The core sizes the container from the partition and reads samples back itself.
     match sh.platform.volume_target(&target).map_err(|e| fail("build", e, "The drive was removed or replaced during the installation. Connect it again and start over."))? {
-        Some(dev) => build.extend(["--target".to_string(), dev.display().to_string()]),
+        // `--store target`: files go to their place in the volume as they are unpacked, so the build area needs little more
+        // than the download. The build area is the reserved tail of the target; the core never writes there.
+        Some(dev) => build.extend(["--target".to_string(), dev.display().to_string(), "--store".into(), "target".into(), "--target-reserve".into(), target.layout.scratch.to_string()]),
         None => build.extend(["--size".to_string(), target.layout.macos.to_string()]),
     }
     build.extend(["--installed".to_string(), "--aot".into(), "all".into(), "--jobs".into(), jobs.to_string(), "--user".into(), account.user.clone(), "--password-stdin".into()]);
