@@ -11,6 +11,8 @@ const DOOR: u64 = 1 << 33;
 const SIG: u64 = 16;
 /// A function that is several of the slots 0 and 2 to 5.
 const COPIES: u64 = 11;
+/// Slots 9 and 10 at once, taking the payload out of an enum and putting a case in: a function that does nothing.
+const NOTHING: u64 = 12;
 /// The address of two different kinds of function (merged code): it stays an ordinary entry.
 const MIXED: u64 = u64::MAX;
 
@@ -42,6 +44,25 @@ fn sigs() -> Vec<&'static str> {
     include_str!("../rt/aot_swsigs.h").lines().filter_map(|l| l.strip_prefix("S(\"")?.split('"').next()).collect()
 }
 
+/// The line of the J list in aot_swsigs.h for a native function that gets or gives values of a generic type.
+pub fn native_call(name: &str) -> Option<u32> {
+    if std::env::var_os("M27AOT_NO_SWIFTDOORS").is_some() {
+        return None;
+    }
+    let n = name.trim_start_matches('_');
+    let mut l = include_str!("../rt/aot_swsigs.h").lines().filter_map(|l| l.strip_prefix("J(\"")?.split('"').next());
+    l.position(|s| s == n).map(|k| k as u32)
+}
+
+/// The runtime's witnesses for types that the compiler describes with a layout string (compact value witnesses). They are x86
+/// code, but read the arm64 compiler's string: link.rs binds a table's slot to the wrapper in aot_swhook.c instead, which
+/// converts around the call. The names are (slot, x86 function) there.
+pub fn native_witness(name: &str) -> Option<String> {
+    let own = name.trim_start_matches('_').strip_prefix("swift_")?;
+    let n = own.strip_prefix("cvw_")?;
+    include_str!("../rt/aot_swhook.c").contains(&format!("CVW({n},")).then(|| ["_aot", own].join("_"))
+}
+
 /// `is_fn`: a function m27aot lifts and that the generic entry stub enters.
 pub fn find(m: &Macho, is_fn: impl Fn(u64) -> bool) -> Doors {
     let mut at: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
@@ -54,11 +75,21 @@ pub fn find(m: &Macho, is_fn: impl Fn(u64) -> bool) -> Doors {
             // One function may be the same witness of many types, or several of the copying and taking ones, which take the
             // same arguments: then the runtime looks up which one it is for the type at hand.
             let copies = |k: u64| k < 6 && k != 1 || k == COPIES;
-            if *e != (conf, kind) {
-                if !(copies(e.1) && copies(kind)) && e.1 != MIXED {
+            let nothing = |k: u64| matches!(k, 9 | 10 | NOTHING);
+            if e.1 != kind {
+                let k = if copies(e.1) && copies(kind) {
+                    COPIES
+                } else if nothing(e.1) && nothing(kind) {
+                    NOTHING
+                } else {
+                    MIXED
+                };
+                if k == MIXED && e.1 != MIXED {
                     eprintln!("m27aot: {f:#x} serves as different witnesses ({}, {kind}), it can't convert values", e.1);
                 }
-                *e = (0, if copies(e.1) && copies(kind) { COPIES } else { MIXED });
+                *e = (0, k);
+            } else if e.0 != conf {
+                e.0 = 0; // of several conformances
             }
         }
     };
@@ -81,6 +112,7 @@ pub fn find(m: &Macho, is_fn: impl Fn(u64) -> bool) -> Doors {
             let slot = vwt + if i < 8 { 8 * i } else { 24 + 8 * i };
             match m.fixups.get(&slot) {
                 Some(Fixup::Rebase { target, .. }) if is_fn(*target) => add(*target, 0, i),
+                Some(Fixup::Bind { import, .. }) if native_witness(&m.imports[*import].name).is_some() => {}
                 // the type stays as it is then (aot_swhook.c, can_wrap)
                 f => eprintln!("m27aot: witness {i} of the type at {target:#x} can't convert values: {f:x?}"),
             }

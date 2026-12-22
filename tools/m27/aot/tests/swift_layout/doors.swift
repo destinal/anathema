@@ -2,6 +2,7 @@
 // natively on arm64 (`doors`) and translated (`doors x86`, where a value is converted before native code gets it).
 import Foundation
 import See
+import SwiftUI
 final class K { var v = 7 }
 final class Box<T> { var x: T; init(_ x: T) { self.x = x } }
 struct Row: Equatable, Identifiable, Hashable {
@@ -48,3 +49,13 @@ see(Box(5) as Box<Int>??); see(Box<Int>??.some(nil)); see(Box<Int>??.none)
 @inline(never) func plainNative<T>(_ v: T) { withUnsafePointer(to: v) { print(plain(seeNative($0, T.self))) } }
 struct VB { var b: Box<Int> }
 plainNative(Box<Int>??.some(nil)); plainNative(Box<Int>??.none); plainNative(VB??.some(nil))
+// native SwiftUI keeps the program's closures and values and hands them back
+final class Store { var v: [Int]?? = nil }
+let store = Store()
+@inline(never) func bind() -> Binding<[Int]??> { Binding(get: { store.v }, set: { store.v = $0 }) }
+for v in [[Int]??.none, .some(nil), k] { let b = bind(); b.wrappedValue = v; print("binding", b.wrappedValue as Any, store.v as Any) }
+@inline(never) func state<T>(_ v: T) -> T { State(wrappedValue: v).wrappedValue }
+print("state", state([Int]??.none) as Any, state([Int]??.some(nil)) as Any, state(rows[1]))
+struct Leaf: View { var t: Text??; var body: some View { if let t { t } else { Text("none") } } }
+for v in [Text??.none, .some(nil), Text("x")] { _ = AnyView(v); _ = AnyView(Leaf(t: v)) }
+print("views made")

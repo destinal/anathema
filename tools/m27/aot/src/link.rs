@@ -611,6 +611,11 @@ pub fn link(li: LinkInput) -> Result<Vec<u8>, String> {
                     fixups.insert(a, OutFix::Rebase((t as i64 + addend) as u64, 0));
                     continue;
                 }
+                // the runtime's compact value witnesses in the image's value witness tables (rt/aot_swhook.c, when linked in)
+                if let Some(&t) = crate::swiftdoors::native_witness(&name).and_then(|n| obj_defs.get(n.as_str())) {
+                    fixups.insert(a, OutFix::Rebase((t as i64 + addend) as u64, 0));
+                    continue;
+                }
                 fixups.insert(a, OutFix::Bind(ImpKey { name, ord: imp.lib_ordinal, weak: imp.weak, addend: *addend }));
             }
         }

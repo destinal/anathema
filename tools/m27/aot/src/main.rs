@@ -865,6 +865,7 @@ fn real_main() -> Result<(), String> {
     // where native Swift code hands values over (rt/aot_swhook.c)
     let doors = swiftdoors::find(&m, |f| p.entry_of.contains_key(&f) && !typed(&f));
     eprintln!("m27aot: {} swift functions convert values for native callers", doors.len());
+    let sw_hooks = doors.len() > 0 || m.imports.iter().any(|i| swiftdoors::native_call(&i.name).is_some());
     let door_table = doors.table();
     let _ = writeln!(ft, "__attribute__((visibility(\"hidden\"))) const u64 aot_swdoors[] = {{ {} 0 }};", door_table.iter().map(|v| format!("{v:#x}, ")).collect::<String>());
     let _ = writeln!(ft, "__attribute__((visibility(\"hidden\"))) const aot_fent aot_ftab[] = {{");
@@ -942,7 +943,7 @@ fn real_main() -> Result<(), String> {
         files.push(rtdir.join("aot_abi.c"));
         files.push(rtdir.join("aot_eh.c"));
         files.push(rtdir.join("aot_x86.s"));
-        if doors.len() > 0 {
+        if sw_hooks {
             files.push(rtdir.join("aot_swlayout.c"));
             files.push(rtdir.join("aot_swhook.c"));
         }
@@ -990,7 +991,7 @@ fn real_main() -> Result<(), String> {
         report_set(|r| r.rt_stamp = stamp_txt.trim().to_string());
         inc_dir = resolve_inc_dir(Some(&dir), &rtdir)?;
         for f in RT_FILES {
-            if (f == "aot_cxx.cpp" && !need_cxx) || (matches!(f, "aot_swlayout.c" | "aot_swhook.c") && doors.len() == 0) {
+            if (f == "aot_cxx.cpp" && !need_cxx) || (matches!(f, "aot_swlayout.c" | "aot_swhook.c") && !sw_hooks) {
                 continue;
             }
             let o = dir.join(format!("{f}.o"));

@@ -21,18 +21,29 @@
 typedef struct { u32 off, conf; u64 op; } aot_swdoor; // image offsets of the function and of its conformance; see swiftdoors.rs
 extern const aot_swdoor aot_swdoors[];
 extern const char aot_name[];
+extern const u8 aot_stubs_hi[];
 void aot_enter_arm(cpu_t *c, eframe *f);
 extern void (*aot_sw_door)(cpu_t *c, eframe *f);
 int sysctlbyname(const char *, void *, size_t *, void *, size_t);
 u32 notify_register_check(const char *, int *);
 u32 notify_set_state(int, u64);
 
-enum { D_IB, D_DE, D_IC, D_AC, D_IT, D_AT, D_GS, D_SS, D_GT, D_PJ, D_IN, D_COPIES, D_NVW, D_SIG = 16 };
+enum { D_IB, D_DE, D_IC, D_AC, D_IT, D_AT, D_GS, D_SS, D_GT, D_PJ, D_IN, D_COPIES, D_NOTHING, D_NVW, D_SIG = 16 };
 typedef struct { const char *req, *proto; char self; const char *args; char result; const char *assoc; } swsig;
 static const swsig sigs[] = {
 #define S(...) {__VA_ARGS__},
+#define J(...)
 #include "aot_swsigs.h"
 #undef S
+#undef J
+};
+typedef struct { const char *name; char self; const char *args; char result, md; } swcall;
+static const swcall calls[] = {
+#define S(...)
+#define J(...) {__VA_ARGS__},
+#include "aot_swsigs.h"
+#undef S
+#undef J
 };
 
 // ---- counters, for `notifyutil -g` from outside ----
@@ -136,6 +147,7 @@ static const aot_swdoor *door_at(const void *fn) { // the door a witness table's
     const aot_swdoor *d = &aot_swdoors[w >> 48];
     return w >> 33 & 1 && (IMG(d->off) == (u64)fn || p == fn) ? d : NULL;
 }
+static int is_cvw(const void *fn);
 // A type of ours can only be given another form if every one of its witnesses comes here (some tables name native functions).
 static int can_wrap(const void *md) {
     const u8 *vwt = ((const u8 *const *)md)[-1];
@@ -145,7 +157,7 @@ static int can_wrap(const void *md) {
         const void *fn;
         memcpy(&fn, vwt + (i < 8 ? 8 * i : 88 + 8 * (i - 8)), 8);
         const aot_swdoor *d = door_at(fn);
-        if (!d || d->op >= D_NVW) return 0;
+        if ((!d || d->op >= D_NVW) && !is_cvw(fn)) return 0;
     }
     return 1;
 }
@@ -196,67 +208,115 @@ static u32 md_flags(const void *md) { u32 f; memcpy(&f, ((const u8 *const *)md)[
 
 // The arm64 form of a value that the callee only reads or consumes, in a temporary: its owner may be reading it meanwhile. A
 // value that can't be moved (weak references: their address is registered) is changed where it is and put back (undo).
-typedef struct { void *v; const void *md; int undo; u64 *arg; } view;
-#define VIEW(w, m, a) do { \
+typedef struct { void *v; const void *md; int undo, from; u64 *arg; void *at; } view;
+#define VIEW(w, m, a) VIEW_AS(w, m, a, SWL_X86)
+#define VIEW_AS(w, m, a, side) do { \
         const swl_type *t_ = swl_type_of(&env, m); \
         view *w_ = &(w); \
-        w_->v = (void *)*(a), w_->md = (m), w_->undo = 0, w_->arg = (a); \
+        w_->v = (void *)*(a), w_->md = (m), w_->undo = 0, w_->from = (side), w_->arg = (a), w_->at = w_->v; \
         if (swl_is_same(t_)) count(N_SKIPPED); \
-        else if (md_flags(m) & NOT_BITWISE_TAKABLE) convert(m, w_->v, SWL_X86), w_->undo = 1; \
+        else if (md_flags(m) & NOT_BITWISE_TAKABLE) convert(m, w_->v, side), w_->undo = 1; \
         else { \
             size_t n_ = swl_size(t_); \
             void *p_ = n_ <= 4096 ? __builtin_alloca_with_align(n_ + 16, 128) : (w_->undo = 2, malloc(n_ + 16)); \
             if (!p_) abort(); \
-            memcpy(p_, w_->v, n_), convert(m, p_, SWL_X86), *w_->arg = (u64)p_; \
+            memcpy(p_, w_->v, n_), convert(m, p_, side), w_->at = p_, *w_->arg = (u64)p_; \
         } \
     } while (0)
 static void unview(view *w) {
-    if (w->undo == 1) convert(w->md, w->v, SWL_ARM);
-    if (w->undo == 2) free((void *)*w->arg);
+    if (w->undo == 1) convert(w->md, w->v, !w->from);
+    if (w->undo == 2) free(w->at);
 }
 
-static void value_witness(cpu_t *c, eframe *f, int op) {
-    static const u8 md_at[D_NVW] = {2, 1, 2, 2, 2, 2, 2, 3, 1, 1, 2, 2};
-    const void *md = (const void *)f->gpr[md_at[op]];
+// A native call of one of a type's value witnesses: its arguments, and how to go on to the witness itself.
+typedef struct vcall { u64 *a, ret; void (*go)(struct vcall *); cpu_t *c; eframe *f; const void *fn; } vcall;
+
+static void value_witness(vcall *k, int op) {
+    static const u8 md_at[D_NVW] = {2, 1, 2, 2, 2, 2, 2, 3, 1, 1, 2, 2, 1};
+    const void *md = (const void *)k->a[md_at[op]];
+    if (op == D_NOTHING) { k->go(k); return; }
     const swl_type *t = swl_type_of(&env, md);
-    if (!swl_wrapped(t)) { aot_enter_arm(c, f); return; }
+    if (!swl_wrapped(t)) {
+        if (swl_reason(t)) refused(md, swl_reason(t));
+        k->go(k);
+        return;
+    }
     count(N_CONVERTED);
     if (op == D_COPIES) // which of the type's witnesses is it?
         for (int i = D_IB; i <= D_AT; i++) {
             const void *fn;
             memcpy(&fn, ((const u8 *const *)md)[-1] + 8 * i, 8);
             const aot_swdoor *d = door_at(fn);
-            if (d == &aot_swdoors[f->entry >> 48]) op = i;
+            if (d == &aot_swdoors[k->f->entry >> 48]) op = i;
         }
-    void *a = (void *)f->gpr[0];
+    void *v = (void *)k->a[0];
     u32 flags = md_flags(md);
-    f->exc = 0, f->pop = 0, f->or12 = f->r12, f->or13 = f->r13, f->or14 = f->r14; // for the ones answered here
     switch (op) {
-    case D_GS: f->orax = swl_get_single(t, a, (u32)f->gpr[1]); return;
-    case D_SS: swl_store_single(t, a, (u32)f->gpr[1], (u32)f->gpr[2]); return;
-    case D_GT: f->orax = swl_case(t, a); return;
-    case D_PJ: swl_project(t, a); return;
-    case D_IN: swl_inject(t, a, (u32)f->gpr[1]); return;
+    case D_GS: k->ret = swl_get_single(t, v, (u32)k->a[1]); return;
+    case D_SS: swl_store_single(t, v, (u32)k->a[1], (u32)k->a[2]); return;
+    case D_GT: k->ret = swl_case(t, v); return;
+    case D_PJ: swl_project(t, v); return;
+    case D_IN: swl_inject(t, v, (u32)k->a[1]); return;
     case D_IT:
         if (flags & NOT_BITWISE_TAKABLE) break;
-        memcpy(a, (void *)f->gpr[1], swl_size(t));
-        f->orax = (u64)a;
+        memmove(v, (void *)k->a[1], swl_size(t));
+        k->ret = (u64)v;
         return;
     case D_IB:
-        if (flags & NONINLINE) { aot_enter_arm(c, f); return; } // the buffer holds a box
+        if (flags & NONINLINE) { k->go(k); return; } // the buffer holds a box
     }
     view w;
     if (op == D_DE) {
-        VIEW(w, md, &f->gpr[0]);
-        aot_enter_arm(c, f);
+        VIEW(w, md, &k->a[0]);
+        k->go(k);
         if (w.undo == 2) unview(&w); // a destroyed value isn't put back
         return;
     }
-    if (op == D_AC || op == D_AT) convert(md, a, SWL_X86);
-    VIEW(w, md, &f->gpr[1]);
-    aot_enter_arm(c, f);
+    if (op == D_AC || op == D_AT) convert(md, v, SWL_X86);
+    VIEW(w, md, &k->a[1]);
+    k->go(k);
     if (w.undo == 2 || op == D_IB || op == D_IC || op == D_AC) unview(&w); // a taken value isn't put back
-    convert(md, a, SWL_ARM);
+    convert(md, v, SWL_ARM);
+}
+
+static void go_arm(vcall *k) { aot_enter_arm(k->c, k->f), k->ret = k->f->orax; }
+static void own_witness(cpu_t *c, eframe *f, int op) {
+    vcall k = {f->gpr, 0, go_arm, c, f, NULL};
+    f->exc = 0, f->pop = 0, f->or12 = f->r12, f->or13 = f->r13, f->or14 = f->r14; // for those answered without going on
+    value_witness(&k, op);
+    f->orax = k.ret;
+}
+
+// The runtime's compact value witnesses, with x86_64 values around the arm64 compiler's layout strings. Translated code that
+// calls one through a table has arm64 values already; its calls come from aot_xcall.
+static int started(void);
+extern const u8 aot_xcall_end[];
+static void go_native(vcall *k) { k->ret = ((u64 (*)(u64, u64, u64, u64))k->fn)(k->a[0], k->a[1], k->a[2], k->a[3]); }
+static u64 cvw(const void **real, const char *name, int op, u64 *a, const u8 *from) {
+    if (!*real && !(*real = dlsym(RTLD_DEFAULT, name))) abort();
+    vcall k = {a, 0, go_native, NULL, NULL, *real};
+    if ((from >= (const u8 *)aot_xcall && from < aot_xcall_end) || !started()) go_native(&k);
+    else value_witness(&k, op);
+    return k.ret;
+}
+#define CVWS CVW(initializeBufferWithCopyOfBuffer, D_IB) CVW(destroy, D_DE) CVW(initWithCopy, D_IC) CVW(assignWithCopy, D_AC) \
+    CVW(initWithTake, D_IT) CVW(assignWithTake, D_AT) CVW(enumFn_getEnumTag, D_GT) CVW(enumSimple_getEnumTag, D_GT) \
+    CVW(enumSimple_destructiveInjectEnumTag, D_IN) CVW(singlePayloadEnumGeneric_getEnumTag, D_GT) \
+    CVW(singlePayloadEnumGeneric_destructiveInjectEnumTag, D_IN) CVW(multiPayloadEnumGeneric_getEnumTag, D_GT) \
+    CVW(multiPayloadEnumGeneric_destructiveInjectEnumTag, D_IN)
+#define CVW(n, op) \
+    __attribute__((visibility("hidden"))) u64 aot_cvw_##n(u64 a, u64 b, u64 c, u64 d) { \
+        static const void *real; \
+        u64 v[4] = {a, b, c, d}; \
+        return cvw(&real, "swift_cvw_" #n, op, v, __builtin_return_address(0)); \
+    }
+CVWS
+#undef CVW
+static int is_cvw(const void *fn) {
+#define CVW(n, op) if (fn == (const void *)aot_cvw_##n) return 1;
+    CVWS
+#undef CVW
+    return 0;
 }
 
 static const void *symbol(const char *a, const char *b, const char *z) {
@@ -271,7 +331,8 @@ static void witness(cpu_t *c, eframe *f, const aot_swdoor *d) {
     u32 n = (u32)strlen(s->args), i = (u32)(s - sigs);
     const void *self = (const void *)f->gpr[n], *wt = (const void *)f->gpr[n + 1], *assoc = NULL;
     // the table must be the one of the conformance this function is for: then the registers are what we think they are
-    if (((u64)wt & 7) || (u64)wt < 0x100000000ull || *(u64 *)wt != IMG(d->conf)) { count(N_ODD); aot_enter_arm(c, f); return; }
+    // (conf 0: of one of several)
+    if (((u64)wt & 7) || (u64)wt < 0x100000000ull || (d->conf ? *(u64 *)wt != IMG(d->conf) : *(u64 *)wt - IMG(0) >= (u64)aot_stubs_hi - IMG(0))) { count(N_ODD); aot_enter_arm(c, f); return; }
     if (s->assoc[0]) {
         if (!__atomic_load_n(&syms[i].which, __ATOMIC_ACQUIRE)) {
             syms[i].base = symbol("", s->proto, "TL");
@@ -300,15 +361,79 @@ static void witness(cpu_t *c, eframe *f, const aot_swdoor *d) {
     if (s->result != '-' && !(s->result == 'S' && f->or12)) convert(s->result == 'S' ? self : assoc, out, SWL_ARM); // r12: it threw
 }
 
-static void door(cpu_t *c, eframe *f) {
+static int started(void) { // is it on?
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     int s = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
     if (!s) pthread_once(&once, start), s = state;
-    if (s < 0 || CTRY(c)) { aot_enter_arm(c, f); return; }
+    return s > 0;
+}
+static void door(cpu_t *c, eframe *f) {
+    if (!started() || CTRY(c)) { aot_enter_arm(c, f); return; }
     const aot_swdoor *d = &aot_swdoors[f->entry >> 48];
-    if (d->op < D_NVW) value_witness(c, f, (int)d->op);
+    if (d->op < D_NVW) own_witness(c, f, (int)d->op);
     else witness(c, f, d);
 }
+// ---- closures of the program that native code keeps and calls later ----
+// The context native code gets is a Swift object of ours, which owns the closure's own one.
+#define SWIFTCC __attribute__((swiftcall))
+typedef struct { const void *isa; u64 refs; const void *fn; void *ctx; const void *result, *arg; } closure;
+static void (*sw_release)(void *);
+static void (*sw_dealloc)(void *, size_t, size_t);
+static void *(*sw_alloc)(const void *, size_t, size_t);
+SWIFTCC static void closure_gone(__attribute__((swift_context)) closure *k) {
+    sw_release(k->ctx);
+    sw_dealloc(k, sizeof *k, 7);
+}
+// a heap local variable's metadata, as the Swift compiler makes them: destroyer, witness table; kind, first capture, layout
+static struct { void *destroy; const void *vwt; u64 kind; u32 first, zero; const void *layout; } closure_md = {(void *)closure_gone, NULL, 0x400, 16, 0, NULL};
+
+typedef SWIFTCC void closure_fn(__attribute__((swift_indirect_result)) void *, u64, u64, u64, u64, u64, u64, __attribute__((swift_context)) void *);
+SWIFTCC static void closure_call(__attribute__((swift_indirect_result)) void *out, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5,
+                                 __attribute__((swift_context)) closure *k) {
+    view w;
+    if (k->arg) VIEW(w, k->arg, &a0);
+    ((closure_fn *)k->fn)(out, a0, a1, a2, a3, a4, a5, k->ctx);
+    if (k->arg) unview(&w);
+    if (k->result) convert(k->result, out, SWL_ARM);
+}
+
+static void wrap_closure(u64 *a, const void *result, const void *arg) {
+    if (swl_is_same(swl_type_of(&env, result ? result : arg))) { count(N_SKIPPED); return; }
+    if (!sw_alloc) {
+        *(void **)&sw_release = dlsym(RTLD_DEFAULT, "swift_release"), *(void **)&sw_dealloc = dlsym(RTLD_DEFAULT, "swift_deallocObject");
+        closure_md.vwt = dlsym(RTLD_DEFAULT, "$sBoWV");
+        *(void **)&sw_alloc = dlsym(RTLD_DEFAULT, "swift_allocObject");
+    }
+    closure *k = sw_alloc(&closure_md.kind, sizeof *k, 7);
+    k->fn = (const void *)a[0], k->ctx = (void *)a[1], k->result = result, k->arg = arg;
+    a[0] = (u64)closure_call, a[1] = (u64)k;
+}
+
+// A call of native function `target`, line `how` of the J list.
+void aot_call_swiftin(cpu_t *c, u64 target, u32 how) {
+    const swcall *s = &calls[how];
+    if (aot_is_entry(target) || !started()) { aot_call_generic(c, target); return; }
+    u32 n = 0, nv = 0;
+    for (const char *p = s->args; *p; p++) n += 1 + ((*p >= 'a' && *p <= 'c') || *p == 'A');
+    const void *type[3] = {0}, *self = NULL;
+    for (u32 i = 0; i < 3; i++) type[i] = (const void *)(s->md == 'T' && n + i < 8 ? c->x[n + i] : 0);
+    if (s->md == 'N') self = (const void *)c->x[n], type[0] = ((const void *const *)self)[2]; // kind, descriptor, arguments
+    view w[8], me;
+    u64 *a = c->x;
+    for (const char *p = s->args; *p; p++, a++) {
+        if (*p >= '0' && *p <= '2') { VIEW_AS(w[nv], type[*p - '0'], a, SWL_ARM); nv++; }
+        if (*p >= 'a' && *p <= 'c') wrap_closure(a, type[*p - 'a'], NULL), a++;
+        if (*p == 'A') wrap_closure(a, NULL, type[0]), a++;
+    }
+    u64 x20 = c->x[20];
+    void *out = (void *)c->x[8];
+    if (s->self == 'b') VIEW_AS(me, self, &c->x[20], SWL_ARM);
+    aot_call_generic(c, target);
+    if (s->self == 'b') unview(&me), c->x[20] = x20;
+    while (nv--) unview(&w[nv]);
+    if (s->result != '-') convert(type[s->result - '0'], out, SWL_X86);
+}
+
 __attribute__((constructor)) static void install(void) { aot_sw_door = door; }
 
 // for tests: what a native reader is given, and the counters

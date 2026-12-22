@@ -585,7 +585,9 @@ static swl_type *own(swl_env *e, swl_type *t, const void *md, int owner, int gen
     }
     // Witnesses the arm64 compiler wrote follow arm64 rules. Those of a generic type ask their arguments' witnesses, and
     // those of a generic class are the runtime's own, so they follow whatever their contents do.
-    int rule = t->first_diff != NEVER ? witness_rule(e, t, md) : owner == SWL_PROGRAM && !generic ? SWL_ARM : SWL_X86;
+    // A non-generic type's witnesses copy and destroy by arm64 rules even where those about enum cases ask the runtime (a
+    // struct { NSObject?? } does): wrapped, the latter are answered here, so only the former count.
+    int rule = e->wrap && owner == SWL_PROGRAM && !generic && !t->same ? SWL_ARM : t->first_diff != NEVER ? witness_rule(e, t, md) : owner == SWL_PROGRAM && !generic ? SWL_ARM : SWL_X86;
     if (rule < 0 || (owner != SWL_PROGRAM && rule != SWL_X86)) return bad(SWL_WITNESS);
     if (owner != SWL_PROGRAM) return t;
     if (rule == SWL_ARM) {
@@ -717,7 +719,10 @@ static int has_type(const swl_type *t, const void *md, int depth) {
 }
 
 // A type argument that needs converting but isn't stored inline is behind a pointer (Array<T>, a generic class).
+// With wrap that is no reason to refuse: what is behind a pointer stays in the form of the side that made it (SwiftUI's own
+// storage behind a State is x86_64, an array of the program arm64), and the value itself is better converted than not.
 static int args_hidden(swl_env *e, const void *desc, u32 fixed, const void *const *args, const swl_type *t, frame *f) {
+    if (e->wrap) return 0;
     ptr g = (ptr)desc + fixed + 8, kinds = g + 8;
     u32 np = at_u16(g, 0), nreq = at_u16(g, 2), packs = at_u16(g, 6) & 1, shapes = 0, pack = 0;
     ptr shape = kinds + ((np + 3) & ~3u) + 12 * nreq;

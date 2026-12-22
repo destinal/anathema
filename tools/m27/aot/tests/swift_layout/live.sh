@@ -20,6 +20,20 @@ swiftc -O -swift-version 5 -suppress-warnings -D LIVE -target arm64-apple-macos1
 "$aot" "$w/arm64/oracle" -o "$w/x86_64/oracle" --work "$w/work" --rt-objs "$rt" --backend cranelift 2>&1 | grep -v 'patched\|have no room\|wrote' | sort | uniq -c | tail -12
 codesign -s - -f "$w/x86_64/oracle" 2>/dev/null
 # outside: the program's own types left alone, its witnesses as they are; wrapped: as the runtime hooks do it
+# the program's witnesses called by native code; once more with the compact value witnesses that Apple's own programs are built with
+for d in doors doorscvw; do
+    f=; [ $d = doorscvw ] && f="-target arm64-apple-macos26 -Xfrontend -enable-layout-string-value-witnesses -Xfrontend -enable-layout-string-value-witnesses-instantiation"
+    swiftc -O -swift-version 5 -suppress-warnings -target arm64-apple-macos14 $f -module-name doors -import-objc-header "$here/bridge.h" "$here/doors.swift" \
+        -I "$w/arm64" -L "$w/arm64" -lSee -Xlinker -rpath -Xlinker @executable_path -o "$w/arm64/$d" || continue
+    "$w/arm64/$d" > "$w/$d.want"
+    "$aot" "$w/arm64/$d" -o "$w/x86_64/$d" --work "$w/work.$d" --rt-objs "$rt" --backend cranelift 2>&1 | grep 'swift functions\|convert values' || true
+    echo "$d uses $(xcrun dyld_info -imports "$w/arm64/$d" | grep -c "swift_cvw\|swift_generic") compact witnesses"
+    codesign -s - -f "$w/x86_64/$d" 2>/dev/null
+    SWL_BT=1 M27AOT_SWIFT_LAYOUT=vv "$w/x86_64/$d" x86 > "$w/$d.got" 2> "$w/$d.err" || true
+    if diff "$w/$d.want" "$w/$d.got"; then echo "$d: all $(wc -l < "$w/$d.want") lines as native arm64"; else echo "$d: WRONG"; tail -30 "$w/$d.err"; fi
+    M27AOT_SWIFT_LAYOUT=0 "$w/x86_64/$d" x86 2>/dev/null | diff "$w/$d.want" - | grep -c '^<' | sed 's/$/ lines wrong with the hooks off/' || true
+done
+# outside: the program's own types left alone, its witnesses as they are; wrapped: as the runtime hooks do it
 # the program's witnesses called by native code
 swiftc -O -swift-version 5 -suppress-warnings -target arm64-apple-macos14 -module-name doors -import-objc-header "$here/bridge.h" "$here/doors.swift" \
     -I "$w/arm64" -L "$w/arm64" -lSee -Xlinker -rpath -Xlinker @executable_path -o "$w/arm64/doors"
