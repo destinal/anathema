@@ -7,7 +7,8 @@
 A program has a dozen functions with random signatures (narrow and wide integers, floats, structs and vectors by value and by
 pointer, varargs, callbacks) and bodies, some in a second image that is translated too, and prints a hash after each call.
 Undefined behaviour doesn't matter: it is the same arm64 code on both sides, so all that has to hold is that it is
-deterministic: no addresses, no uninitialised memory, no NaN bits (arm64 and SSE have other default NaNs) in a hash.
+deterministic: no addresses, no uninitialised memory, no NaN bits (arm64 and SSE have other default NaNs) in a hash,
+and no copysign, which could take the sign of one.
 A program that differs is cut down statement by statement and written to DIR (default ./mismatch) with its flags."""
 import argparse, concurrent.futures as cf, os, random, shutil, sys, threading, time
 
@@ -20,6 +21,8 @@ OPT = ['-O0', '-O1', '-O2', '-O2', '-O3', '-Os', '-Oz']
 EXTRA = ['', '', '-mcpu=apple-m1', '-mcpu=apple-m4', '-ffast-math', '-fno-vectorize -fno-slp-vectorize', '-mbranch-protection=standard',
          '-fno-omit-frame-pointer', '-fomit-frame-pointer', '-fstack-protector-all', '-march=armv8-a+nolse', '-fno-inline',
          '-mllvm -enable-machine-outliner=always', '-ffp-contract=off', '-march=armv8.6-a+fp16+bf16+i8mm']
+
+R_TYPES = INT + FLT + VEC
 
 HEAD = r'''#include <math.h>
 #include <setjmp.h>
@@ -159,7 +162,7 @@ class G:
         if x < 0.46: return '(%s ? %s : %s)' % (self.cond(d + 1), self.ex(t, d + 1), self.ex(t, d + 1))
         if t[0] == 'f':
             if x < 0.56: return '(%s)%s(%s)' % (t[1], r.choice(['sqrt', 'fabs', 'floor', 'ceil', 'trunc', 'round', 'rint', 'sqrtf', 'fabsf', 'floorf', 'roundf', 'nearbyint']), self.ex(t, d + 1))
-            if x < 0.60: return '(%s)%s(%s, %s)' % (t[1], r.choice(['fmin', 'fmax', 'copysign', 'fminf', 'fmaxf', 'fmod']), self.ex(t, d + 1), self.ex(t, d + 1))
+            if x < 0.60: return '(%s)%s(%s, %s)' % (t[1], r.choice(['fmin', 'fmax', 'fminf', 'fmaxf', 'fmod']), self.ex(t, d + 1), self.ex(t, d + 1))
             if x < 0.64: return '(%s)fma(%s, %s, %s)' % (t[1], self.ex(t, d + 1), self.ex(t, d + 1), self.ex(t, d + 1))
             if x < 0.72: return '(%s)%s' % (t[1], self.ex(('i', r.choice(INT)), d + 1))
             return '(%s %s %s)' % (self.ex(t, d + 1), r.choice('++--**/'), self.ex(t, d + 1))
@@ -273,6 +276,14 @@ class G:
         ps = ['%s a%d' % (self.tn(p), k) for k, p in enumerate(f[2])] + (['int64_t (*cb)(int32_t, double)'] if f[3] else [])
         return '%s %s(%s)' % (self.tn(f[1]) if f[1] else 'void', f[0], ', '.join(ps) or 'void')
 
+    def drop_unused(self):
+        """Takes out functions that nothing left refers to."""
+        while True:
+            text = str(self.calls) + ''.join(str(f[4]) + str(f[5]) for f in self.funcs)
+            used = [f for f in self.funcs if any('%s%s' % (f[0], c) in text for c in '(),')]
+            if len(used) == len(self.funcs): return
+            self.funcs[:] = used
+
     def source(self, lib=False):
         o = [HEAD]
         for i, fs in enumerate(self.structs):
@@ -321,6 +332,7 @@ class Test:
 
     def __init__(self, a, top, g):
         self.a, self.g, self.d = a, g, os.path.join(top, 'g%d' % g.seed)
+        self.kind = None  # did it crash: natively, translated
 
     def run(self, backend):
         shutil.rmtree(self.d, ignore_errors=True)
@@ -347,6 +359,7 @@ class Test:
             return 'translate: %s' % e
         got = R.run(os.path.join(x, 'p'), True, timeout=60)
         if got[:2] == want[:2]: return ''
+        self.kind = (want[0] == 'timeout' or want[0] > 127 or want[0] < 0, got[0] == 'timeout' or got[0] > 127 or got[0] < 0)
         t = R.diff(want, got, 6)
         if got[0] != want[0]: t += '\n  ' + '\n  '.join(l[:200] for l in got[2].decode(errors='replace').splitlines()[:4])
         return t
@@ -354,11 +367,11 @@ class Test:
     def bad(self, backend, first):
         try: t = self.run(backend)
         except R.Fail: return False
-        return bool(t) and t.startswith('translate') == first.startswith('translate')
+        return bool(t) and t.startswith('translate') == first.startswith('translate') and self.kind == self.was
 
     def reduce(self, backend, first, limit):
         """Drops calls, then statements, while the program still differs."""
-        g, end = self.g, time.time() + limit
+        g, end, self.was = self.g, time.time() + limit, self.kind
 
         def lists(b):
             yield b
@@ -391,6 +404,44 @@ class Test:
             again = False
             for f in g.funcs[::-1]:
                 for l in list(lists(f[4])): again |= shrink(l)
+        g.drop_unused()
+
+        def simpler(x):
+            """x with one parenthesised part after another replaced by a constant."""
+            i = 0
+            while time.time() < end:
+                i = x.find('(', i)
+                if i < 0: return
+                d = 0
+                for j in range(i, len(x)):
+                    d += (x[j] == '(') - (x[j] == ')')
+                    if not d: break
+                i += 1
+                if j - i > 3 and x[i:j] not in R_TYPES: yield i, x[:i - 1] + '(1)' + x[j + 1:]
+
+        def cut(get, put):
+            i = 0
+            while time.time() < end:
+                x = get()
+                for at, y in simpler(x):
+                    if at <= i: continue
+                    put(y)
+                    if self.bad(backend, first): break
+                    put(x)
+                else: return
+                i = at
+
+        for n, f in enumerate(g.funcs):
+            for l in list(lists(f[4])):
+                for s in l:
+                    for k, x in enumerate(s):
+                        if isinstance(x, str) and '(' in x:
+                            def put(y, s=s, k=k): s[k] = y
+                            cut(lambda s=s, k=k: s[k], put)
+            if f[1]:
+                def put(y, n=n): g.funcs[n] = g.funcs[n][:5] + (y,) + g.funcs[n][6:]
+                cut(lambda n=n: g.funcs[n][5], put)
+        g.drop_unused()
         for fl in ('-O0', '-O1', g.flags.split()[0]):
             old, g.flags = g.flags, fl
             if self.bad(backend, first): break

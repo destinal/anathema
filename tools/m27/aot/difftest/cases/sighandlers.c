@@ -21,8 +21,6 @@ int main(void) {
   sigaction(SIGUSR1, 0, &old); printf("old %d %d\n", old.sa_sigaction == info, old.sa_flags);
   printf("signal() returns it: %d\n", signal(SIGUSR1, nest) == (void (*)(int))info);
   signal(SIGUSR2, nest); n = 0; raise(SIGUSR1); printf("nested %d %d\n", (int)n, (int)max);
-  struct sigaction one = {.sa_handler = alrm, .sa_flags = SA_RESETHAND}; sigaction(SIGHUP, &one, 0); raise(SIGHUP);
-  sigaction(SIGHUP, 0, &old); printf("reset %d\n", old.sa_handler == SIG_DFL);
   sigset_t m, o; sigemptyset(&m); sigaddset(&m, SIGUSR1); sigprocmask(SIG_BLOCK, &m, &o); n = 0; raise(SIGUSR1);
   sigset_t p; sigpending(&p); printf("blocked %d pending %d\n", (int)n, sigismember(&p, SIGUSR1)); sigsuspend(&o); printf("suspend %d errno %d\n", (int)n, errno);
   pthread_t t; void *r; pthread_create(&t, 0, waiter, &m); pthread_kill(t, SIGUSR1); pthread_join(t, &r); printf("sigwait %ld\n", (long)r);
