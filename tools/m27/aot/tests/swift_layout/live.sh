@@ -21,6 +21,6 @@ swiftc -O -swift-version 5 -suppress-warnings -D LIVE -target arm64-apple-macos1
 codesign -s - -f "$w/x86_64/oracle" 2>/dev/null
 for m in outside through; do
     echo "== $m"; : > "$w/$m.log"
-    for _ in $(seq 400); do "$w/x86_64/oracle" live "$w/said.txt" $m "$w/$m.log" 2>/dev/null && break; done
+    for _ in $(seq 400); do "$w/x86_64/oracle" live "$w/said.txt" $m "$w/$m.log" 2>/dev/null && break; done 2>/dev/null
     awk '{ last[$1 " " $2 " " $3] = $4 } END { for (k in last) { split(k, f, " "); n[f[3] " " last[k]]++ } for (k in n) print n[k], k }' "$w/$m.log" | sort -k2
 done
