@@ -298,35 +298,10 @@ EOF
 /usr/sbin/chown 0:0 "$DP"; /bin/chmod 644 "$DP"
 say "installed ${DP#$MP/}"
 
-say "== fix273mb: legacy menu bar (MenuBar/MenuBarQFA and LiveActivitiesQFA off)"
-# With MenuBarQFA on, MenuBarAgent registers with _XRegisterMenuBarAgent and sets the session flag that makes
-# WindowServer drop every app's own menu bars ('SetMenuBars: ignoring menu bars from app'). The agent then has to
-# draw the bar itself, but its window (layer 24) never comes on screen here, so the bar stays blank. With both flags
-# off WindowServer draws the apps' menu bars the classic way and MenuBarAgent is not started. Tested on the 27.3
-# probe VM: the Finder and TextEdit menu bars draw, TextEdit gets a key window and takes typing.
 FF=$MP/Library/Preferences/FeatureFlags/Domain
 /bin/mkdir -p "$FF"
-/bin/cat > "$FF/MenuBar.plist" <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>MenuBarQFA</key>
-	<dict>
-		<key>Enabled</key>
-		<false/>
-	</dict>
-	<key>LiveActivitiesQFA</key>
-	<dict>
-		<key>Enabled</key>
-		<false/>
-	</dict>
-</dict>
-</plist>
-EOF
-/usr/sbin/chown 0:0 "$FF/MenuBar.plist"; /bin/chmod 644 "$FF/MenuBar.plist"
-/usr/bin/plutil -lint "$FF/MenuBar.plist"
-say "installed ${FF#$MP/}/MenuBar.plist"
+# earlier versions turned MenuBarAgent off here (fix273mb); m27aot now runs it, so a disk prepared by them gets it back
+/bin/rm -f "$FF/MenuBar.plist"
 
 say "== fix273sb: SkyBridge off (FuseBoard/enable_skybridge)"
 # 27.3 turns enable_skybridge on. Then WindowServer calls FUSBBeginTrackingProcess on its main thread for every new
