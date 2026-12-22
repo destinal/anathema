@@ -180,6 +180,19 @@ int main(int argc, char **argv) {
                 free(b);
             }
 
+    /* a CMS that ends right after what could start Apple's extension prefix (06 09, then its first bytes), in a buffer of
+     * exactly its size: with the sanitizers, a prefix read past the end fails the run */
+    for (size_t cut = 1; cut <= 10; cut++) {
+        static const unsigned char pfx[] = { 0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x06 };
+        size_t sz = 28 + cut;
+        unsigned char *b = malloc(sz);
+        be32_put(b, 0xfade0cc0u), be32_put(b + 4, (unsigned)sz), be32_put(b + 8, 1), be32_put(b + 12, 0x10000u), be32_put(b + 16, 20);
+        be32_put(b + 20, 0xfade0b01u), be32_put(b + 24, (unsigned)(8 + cut));
+        memcpy(b + 28, pfx, cut);
+        CHECK(anx_devid_cms_names_apple(b, sz) == (cut >= 9), "apple prefix cut to %zu", cut);
+        free(b);
+    }
+
     CHECK(anx_roots_load(&roots, rootsder, rn) == 1, "roots: %d", roots.count);
     CHECK(anx_roots_load(&none, rootsder, rn - 1) == -1 && none.count == 0, "a cut root loads");
     none.count = 0;

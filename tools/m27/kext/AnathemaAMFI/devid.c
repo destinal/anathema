@@ -739,7 +739,7 @@ int anx_devid_cms_names_apple(const u8 *sb, size_t len) {
     size_t n;
     const u8 *c = sb ? sb_slot(sb, len, CSSLOT_SIGNATURESLOT, CSMAGIC_BLOBWRAPPER, &n) : 0;
     if (!c || n <= 8) return 0;
-    for (const u8 *p = c + 8, *e = c + n; (size_t)(e - p) > sizeof OID_APPLE; p++)
+    for (const u8 *p = c + 8, *e = c + n; (size_t)(e - p) > sizeof OID_APPLE + 1; p++) /* tag, length, the prefix */
         if (p[0] == 0x06 && p[1] > sizeof OID_APPLE && eq(p + 2, sizeof OID_APPLE, OID_APPLE, sizeof OID_APPLE)) return 1;
     return 0;
 }
