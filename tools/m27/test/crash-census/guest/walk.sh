@@ -10,10 +10,10 @@ caffeinate -d -i -t 7200 &
 ( while sleep 60; do sudo -n -v 2>/dev/null; done ) &
 keep=$!
 log() { echo "$(date +%T) $*" >> "$L"; }
-app() { # app NAME [URL-or-file]
+app() { # app NAME [URL-or-file] [SECONDS]
     log "open $1"
     if [ -n "$2" ]; then open -a "$1" "$2"; else open -a "$1"; fi || log "open failed $1 rc=$?"
-    sleep 40
+    sleep "${3:-40}"
     [ "$1" = Finder ] || osascript -e "tell application \"$1\" to quit" >/dev/null 2>&1 || log "quit failed $1"
     sleep 5
 }
@@ -29,8 +29,12 @@ app Music
 app Photos
 app Maps
 app Weather
-app "App Store"
-if screencapture -x "$D/screencapture.png"; then log "screencapture ok"; else log "screencapture failed rc=$?"; fi
+# App Store stays longer: census_vm.py looks for its welcome sheet and clicks Continue
+app "App Store" "" 90
+# into the home folder first (a write by screencapture to the FAT disk is a different question), stderr kept
+if screencapture -x "$HOME/crash-census-shot.png" 2> "$D/screencapture.err"; then log "screencapture ok"
+else log "screencapture failed rc=$? $(head -c 300 "$D/screencapture.err" | tr '\n' ' ')"; fi
+[ -f "$HOME/crash-census-shot.png" ] && cp "$HOME/crash-census-shot.png" "$D/screencapture.png"
 log "walk end, idle $IDLE2 s"
 sleep "$IDLE2"
 log "collect"

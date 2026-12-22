@@ -277,6 +277,13 @@ def main():
         ptr = ", ".join(g["files"][:1] + [f"serial:{x}" for x in g["lines"][:1]])
         kinds = ", ".join(f"{k} {v}" for k, v in g["kinds"].most_common())
         md.append(f"| {i} | `{short(g['sig'], 90)}` | {g['proc']} | {g['count']} | {kinds} | `{short(g['first'], 60)}` | {g['layer']} | {ptr} |")
+    # what the walk could and could not exercise (census_vm.py run.json, walk.sh walk.txt)
+    run = json.loads((out / "run.json").read_text()) if (out / "run.json").exists() else {}
+    walk = (out / "data" / "walk.txt").read_text(errors="replace").splitlines() if (out / "data" / "walk.txt").exists() else []
+    md += ["", "## Walk", ""]
+    md += [f"- panel {p['panel']}: {p['changed']:.3f} of its area changed after the click" for p in run.get("panels", [])]
+    md.append(f"- Continue clicks on welcome sheets: {len(run.get('continue_clicks', []))}")
+    md += [f"- walk: {x}" for x in walk if "failed" in x or "screencapture" in x]
     md += ["", "## launchd exits and jetsam (unified log)", "", "| service + how | count |", "|---|---|"]
     for k, v in js["launchd"][:40]:
         md.append(f"| `{k}` | {v} |")

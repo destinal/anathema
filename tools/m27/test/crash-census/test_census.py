@@ -4,6 +4,7 @@ import json, tempfile, unittest
 from pathlib import Path
 
 import census
+import frames
 
 
 def ips(proc, pid, signal, frames, leb=None):
@@ -70,6 +71,37 @@ class CensusTest(unittest.TestCase):
     def test_abort_frames_skipped(self):
         r = census.parse_ips(self.out / "data" / "out" / "sys" / "mds-2026-12-21-100000.ips")
         self.assertEqual(r["frames"][0], "Foundation`-[NSString foo]+4")
+
+
+def frame(path, w, h, fill, rects=()):
+    px = bytearray(bytes(fill) * (w * h))
+    for x0, y0, x1, y1, rgb in rects:
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                px[3 * (y * w + x):3 * (y * w + x) + 3] = bytes(rgb)
+    Path(path).write_bytes(f"P6\n{w} {h}\n255\n".encode() + px)
+
+
+class FramesTest(unittest.TestCase):
+    def test_continue_button(self):
+        with tempfile.TemporaryDirectory() as d:
+            # a white sheet with a grey pill (white text in it) at 732..860 x 605..641, as App Store's at 1280x800
+            pill = [(400, 100, 880, 660, (255, 255, 255)), (732, 605, 860, 641, (210, 210, 210)),
+                    (770, 618, 776, 628, (250, 250, 250)), (790, 618, 796, 628, (250, 250, 250))]
+            frame(f"{d}/a.ppm", 1280, 800, (60, 90, 140), pill)
+            x, y = frames.continue_button(f"{d}/a.ppm")
+            self.assertTrue(732 < x < 860 and 605 < y < 641, (x, y))
+            # a white window with grey text labels only (Finder) has none
+            frame(f"{d}/b.ppm", 1280, 800, (60, 90, 140), [(400, 100, 1100, 700, (255, 255, 255)),
+                                                         (700, 480, 704, 492, (200, 200, 200))])
+            self.assertIsNone(frames.continue_button(f"{d}/b.ppm"))
+
+    def test_changed(self):
+        with tempfile.TemporaryDirectory() as d:
+            frame(f"{d}/a.ppm", 200, 100, (0, 0, 0))
+            frame(f"{d}/b.ppm", 200, 100, (0, 0, 0), [(100, 0, 200, 100, (255, 255, 255))])
+            self.assertEqual(frames.changed(f"{d}/a.ppm", f"{d}/b.ppm", (0.5, 0, 1, 1)), 1.0)
+            self.assertEqual(frames.changed(f"{d}/a.ppm", f"{d}/b.ppm", (0, 0, 0.5, 1)), 0.0)
 
 
 if __name__ == "__main__":

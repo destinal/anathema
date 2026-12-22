@@ -13,6 +13,9 @@ unless --keep is given.
 import argparse, json, os, shutil, socket, subprocess, sys, time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from frames import changed, continue_button, looks  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 ap = argparse.ArgumentParser()
 ap.add_argument("--target", required=True, help="installed disk (raw or qcow2); never written")
@@ -140,39 +143,11 @@ class Qmp:
         self.cmd("input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": ax(x, w)}},
                                              {"type": "abs", "data": {"axis": "y", "value": ax(y, h)}}])
 
-    def click(self, x, y, w, h):
+    def click(self, x, y, w, h, hold=0.1):
         self.move(x, y, w, h); time.sleep(0.2)
         for down in (True, False):
             self.cmd("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": "left"}}])
-            time.sleep(0.1)
-
-
-def ppm(path):
-    d = Path(path).read_bytes()
-    parts, pos = [], 0
-    while len(parts) < 4:
-        end = pos
-        while d[end:end + 1] not in (b" ", b"\n", b"\t"):
-            end += 1
-        if d[pos:pos + 1] == b"#":
-            end = d.index(b"\n", pos)
-        else:
-            parts.append(d[pos:end])
-        pos = end + 1
-    return int(parts[1]), int(parts[2]), d[pos:]
-
-
-def looks(path):
-    w, h, px = ppm(path)
-    step = max(1, (w * h) // 20000)
-    n = bright = colour = 0
-    for i in range(0, w * h, step):
-        r, g, b = px[3 * i], px[3 * i + 1], px[3 * i + 2]
-        bright += r + g + b
-        colour += max(r, g, b) - min(r, g, b)
-        n += 1
-    top = [px[3 * (y * w + x) + c] for y in range(4, 20, 4) for x in range(w // 4, 3 * w // 4, 16) for c in range(3)]
-    return {"brightness": bright / (3 * n), "colour": colour / n, "top": sum(top) / len(top), "w": w, "h": h}
+            time.sleep(hold)
 
 
 n = [0]
@@ -241,19 +216,49 @@ try:
     q.type(password); q.key("ret"); time.sleep(4)
     q.type(f"sh {vol}/walk.sh {a.idle2} &", 0.12); q.key("ret")
     note("walk.sh started")
-    # walk.sh opens 11 apps at about 45 s each; Control Center and Notification Center are clicked in between
+    # walk.sh opens 11 apps at about 45 s each (App Store last, 90 s); Control Center and Notification Center are
+    # clicked in between. Whether a panel opened is measured, not assumed: it was "nothing opened" in earlier runs.
+    t_walk = time.monotonic()
+    panels = result["panels"] = []
+
+    def panel(label, x, box, wait):
+        before = out / "before.ppm"
+        q.cmd("screendump", filename=str(before), format="ppm")
+        q.click(x, 14, W, H, hold=0.25); time.sleep(wait)
+        q.cmd("screendump", filename=str(frame), format="ppm")
+        shot(label)
+        c = changed(before, frame, box)
+        panels.append({"panel": label, "changed": c, "t": round(time.monotonic() - t_walk)})
+        note(f"{label}: {c:.3f} of the panel area changed")
+        before.unlink()
+        q.key("esc"); time.sleep(3)
+
     time.sleep(150)
     shot("walk-a")
-    q.click(W * 0.86, 14, W, H); time.sleep(6); shot("control-center")        # Control Center
-    q.key("esc"); time.sleep(3)
+    panel("control-center", W * 0.86, (0.9, 0.05, 0.99, 0.45), 6)
     time.sleep(120)
-    q.click(W * 0.934, 14, W, H); time.sleep(8); shot("notification-center")  # clock: Notification Center + widgets
-    q.key("esc"); time.sleep(3)
+    panel("notification-center", W * 0.934, (0.9, 0.05, 0.99, 0.6), 8)   # clock: Notification Center + widgets
     time.sleep(120)
-    q.click(W * 0.86, 14, W, H); time.sleep(6); shot("control-center-2")
-    q.key("esc"); time.sleep(3)
+    panel("control-center-2", W * 0.86, (0.9, 0.05, 0.99, 0.45), 6)
     q.key("3", "meta_l", "shift"); time.sleep(5)                               # a screenshot by key
     note("control center, notification center, screenshot key done")
+    # App Store's welcome sheet (walk.sh opens it about 460 s in): click its Continue once it shows; any other
+    # welcome sheet with a Continue on screen meanwhile gets the same click. At most 3 clicks, 15 s apart.
+    clicks = result["continue_clicks"] = []
+    while time.monotonic() - t_walk < 720 and len(clicks) < 3:
+        time.sleep(4)
+        q.cmd("screendump", filename=str(frame), format="ppm")
+        b = continue_button(frame)
+        if b is None:
+            continue
+        shot("continue-seen")
+        q.click(b[0], b[1], W, H); time.sleep(2)
+        q.cmd("screendump", filename=str(frame), format="ppm")
+        if continue_button(frame) == b:   # the first click only made the window key
+            q.click(b[0], b[1], W, H)
+        clicks.append({"x": b[0], "y": b[1], "t": round(time.monotonic() - t_walk)})
+        note(f"Continue clicked at {b[0]},{b[1]}")
+        time.sleep(8); shot("after-continue"); time.sleep(5)
     # the rest (end of the walk, idle, collection, shutdown) is walk.sh's; only screenshots from here on
     end = time.monotonic() + 300 + a.idle2 + 2400
     k = 0
