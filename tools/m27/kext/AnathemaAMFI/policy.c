@@ -165,9 +165,10 @@ static int anx_policy_syscall(struct proc *p, int call, user_addr_t arg) {
  * of the blob being attached and take back what the policy leaves there; CS_PLATFORM_BINARY in it makes the blob, and
  * so the process that execs it, a platform binary, and CS_SIGNED (which exec copies to the process) is what lets the
  * kernel's csproc_get_blob / cs_identity_get see that blob at all (xnu-12377 bsd/kern/ubc_subr.c, kern_cs.c,
- * security/mac_vfs.c). The hook never writes a fatal description (that panics with error 0) and only adds those bits
- * and CS_HARD | CS_KILL, so a changed copy that keeps the signature dies on its first changed page (anx_devid_attach
- * above adds Developer ID / App Store bits and the category for code it verifies). It refuses
+ * security/mac_vfs.c). The hook writes a fatal description only with an error (0 would panic), for the platform-only
+ * refusal below, and only adds those bits and CS_HARD | CS_KILL, so a changed copy that keeps the signature dies on its
+ * first changed page (anx_devid_attach above adds Developer ID / App Store bits and the category for code it verifies).
+ * It refuses
  * one kind of signature only, as a Mac does: Developer ID code holding restricted entitlements that no provisioning
  * profile allows (EPERM: ubc_cs_blob_add fails, so the exec does; anx_devid_refuse=0 lets it run unverified instead).
  * Slot: 304 (0x980) in xnu-12377's struct mac_policy_ops. 27.3 keeps that layout here: AnathemaSandbox's hooks at
@@ -358,7 +359,30 @@ static uint64_t anx_ent_refused;
 SYSCTL_INT(_kern, OID_AUTO, anx_ent_refuse, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_ent_refuse, 0, "refuse non-platform code claiming platform-only entitlements, boot argument anx_ent_refuse");
 SYSCTL_QUAD(_kern, OID_AUTO, anx_ent_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_ent_refused, "execs refused for platform-only entitlements");
 
-static int anx_platform_keys_attach(struct vnode *vp, struct cs_blob *blob) {
+/* The refusal has to stop the exec, not only the signature. xnu ignores a failed load_code_signature unless code
+ * signing is enforced globally (bsd/kern/mach_loader.c, parse_machfile), which it is not on x86_64 macOS, so the program
+ * would run on as unsigned code: on a Mac AMFI's execve hook then kills it, we have no such hook. A fatal description is
+ * what AMFI gives: mac_vnode_check_signature (security/mac_vfs.c) turns it into imgp->ip_cs_error and process_signature
+ * (bsd/kern/kern_exec.c) fails the exec with a code signing exit reason. It must come with an error (with 0 the kernel
+ * panics) and is freed there with kfree_data(desc, len), so it is allocated with kalloc_data, as AMFI's is. */
+extern void *kalloc_data_external(unsigned long size, int flags);
+#define ANX_Z_WAITOK_ZERO 0x4
+
+static void anx_fatal(char **desc, size_t *desc_len, const char *id, const char *what, const char *key) {
+    const char *parts[] = {"AnathemaAMFI: ", id, ": ", what, key};
+    size_t n = 1, i, k;
+    char *d;
+    if (!desc || !desc_len || *desc_len) return;
+    for (i = 0; i < 5; i++)
+        for (k = 0; parts[i][k]; k++) n++;
+    if (!(d = kalloc_data_external(n, ANX_Z_WAITOK_ZERO))) return; /* then only the signature is refused */
+    for (i = 0, n = 0; i < 5; i++)
+        for (k = 0; parts[i][k]; k++) d[n++] = parts[i][k];
+    d[n] = 0;
+    *desc = d, *desc_len = n + 1;
+}
+
+static int anx_platform_keys_attach(struct vnode *vp, struct cs_blob *blob, char **fatal_desc, size_t *fatal_desc_len) {
     static int said;
     const uint8_t *sb = csblob_get_addr(blob);
     unsigned long n = csblob_get_size(blob), wn = anx_devid_work_size();
@@ -383,7 +407,13 @@ static int anx_platform_keys_attach(struct vnode *vp, struct cs_blob *blob) {
                v == ANX_DV_ENT_PLATFORM ? key : "", anx_ent_refuse ? "EXEC REFUSED" : "would be refused (anx_ent_refuse=0)");
         if (path) IOFreeData(path, ANX_PATH_MAX);
     }
-    return !anx_ent_refuse ? 0 : v < 0 ? ENOMEM : EPERM;
+    if (!anx_ent_refuse) return 0;
+    id = csblob_get_identity(blob);
+    anx_fatal(fatal_desc, fatal_desc_len, id ? id : "(no identifier)",
+              v < 0 ? "no memory to read its entitlements" : v == ANX_DV_ENT_PLATFORM ?
+              "not platform code, claims the platform-only entitlement " : anx_devid_reason(v),
+              v == ANX_DV_ENT_PLATFORM ? key : "");
+    return v < 0 ? ENOMEM : EPERM;
 }
 
 static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct cs_blob *blob, unsigned int *cs_flags,
@@ -407,7 +437,7 @@ static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct
     h = csblob_get_cdhash(blob);
     f = *cs_flags;
     if (!anx_tc_platform_mark(&anx_tc, cpu_type, h, &f)) {
-        int e = anx_platform_keys_attach((struct vnode *)vp, blob);
+        int e = anx_platform_keys_attach((struct vnode *)vp, blob, fatal_desc, fatal_desc_len);
         return e ? e : anx_devid_attach((struct vnode *)vp, blob, cs_flags, signer_type);
     }
     *cs_flags = f;
