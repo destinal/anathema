@@ -242,10 +242,14 @@ try:
     q.cmd("screendump", filename=str(finder), format="ppm")
     q.key("o", "meta_l")
     t_open = time.monotonic()
+    seen = 0
     while time.monotonic() - t_open < 300:
         time.sleep(5)
         q.cmd("screendump", filename=str(frame), format="ppm")
-        if changed(finder, frame, (0.035, 0.0, 0.11, 0.034)) > 0.05:
+        # only the app name: with the File menu in the box its highlight from Cmd-O passed for Terminal (kpi run 1);
+        # twice in a row, so a passing change does not count
+        seen = seen + 1 if changed(finder, frame, (0.042, 0.0, 0.074, 0.034)) > 0.05 else 0
+        if seen == 2:
             break
     note(f"Terminal in front after {time.monotonic() - t_open:.0f} s")
     finder.unlink()
