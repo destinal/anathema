@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""Random C and C++ programs through run.py's comparison, and the smallest version of each one that differs.
+
+  gen.py --aot target/release/m27aot [--count N | --minutes M] [--seed S] [-j N] [--backends cranelift,c] [--out DIR]
+  gen.py --print SEED                the program of one seed
+
+A program has a dozen functions with random signatures (narrow and wide integers, floats, structs and vectors by value and by
+pointer, varargs, callbacks) and bodies, some in a second image that is translated too, and prints a hash after each call.
+Undefined behaviour doesn't matter: it is the same arm64 code on both sides, so all that has to hold is that it is
+deterministic: no addresses, no uninitialised memory, no NaN bits (arm64 and SSE have other default NaNs) in a hash.
+A program that differs is cut down statement by statement and written to DIR (default ./mismatch) with its flags."""
+import argparse, concurrent.futures as cf, os, random, shutil, sys, threading, time
+
+import run as R
+
+INT = ['int8_t', 'uint8_t', 'int16_t', 'uint16_t', 'int32_t', 'uint32_t', 'int64_t', 'uint64_t', 'bool']
+FLT = ['float', 'double']
+VEC = ['vi4', 'vf4', 'vd2', 'vu16', 'vs8', 'vf2']
+OPT = ['-O0', '-O1', '-O2', '-O2', '-O3', '-Os', '-Oz']
+EXTRA = ['', '', '-mcpu=apple-m1', '-mcpu=apple-m4', '-ffast-math', '-fno-vectorize -fno-slp-vectorize', '-mbranch-protection=standard',
+         '-fno-omit-frame-pointer', '-fomit-frame-pointer', '-fstack-protector-all', '-march=armv8-a+nolse', '-fno-inline',
+         '-mllvm -enable-machine-outliner=always', '-ffp-contract=off', '-march=armv8.6-a+fp16+bf16+i8mm']
+
+HEAD = r'''#include <math.h>
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef __cplusplus
+#define EXT extern "C" __attribute__((visibility("default")))
+#else
+#define EXT extern __attribute__((visibility("default")))
+#endif
+#define NOINL __attribute__((noinline))
+typedef int32_t vi4 __attribute__((vector_size(16)));
+typedef float vf4 __attribute__((vector_size(16)));
+typedef double vd2 __attribute__((vector_size(16)));
+typedef uint8_t vu16 __attribute__((vector_size(16)));
+typedef int16_t vs8 __attribute__((vector_size(16)));
+typedef float vf2 __attribute__((vector_size(8)));
+EXT uint64_t H; EXT int depth; EXT volatile int vol; EXT int64_t gi[16]; EXT double gd[16]; EXT uint8_t gb[64];
+EXT int va_int(int n, ...); EXT double va_mix(const char *f, ...);
+static inline void hi(uint64_t v) { H = (H ^ v) * 1099511628211u; H ^= H >> 31; }
+static inline void hd(double d) { union { double d; uint64_t u; } x = {d}; volatile uint64_t u = x.u; hi((u & 0x7fffffffffffffffull) > 0x7ff0000000000000ull ? 7 : u); }
+'''
+TAIL = r'''uint64_t H = 14695981039346656037u; int depth; volatile int vol; int64_t gi[16]; double gd[16]; uint8_t gb[64];
+int va_int(int n, ...) { va_list a; va_start(a, n); unsigned r = n; while (n-- > 0) r = r * 31 + va_arg(a, int); va_end(a); return r; }
+double va_mix(const char *f, ...) { va_list a, b; va_start(a, f); va_copy(b, a); double r = 0; for (; *f; f++) switch (*f) {
+  case 'i': r += va_arg(a, int); break; case 'l': r = r * 0.5 + (double)va_arg(a, int64_t); break; case 'd': { double d = va_arg(a, double); hd(d); r += d == d && fabs(d) < 1e30 ? d : 1; break; } }
+  hi(va_arg(b, int)); va_end(a); va_end(b); return r; }
+'''
+
+
+class G:
+    def __init__(self, seed):
+        self.seed = seed
+        r = self.r = random.Random(seed)
+        self.cxx = r.random() < 0.35
+        self.lib = r.random() < 0.4
+        self.flags = ' '.join([r.choice(OPT), r.choice(EXTRA)]).strip()
+        if '-fstack-protector' in self.flags and self.cxx: self.flags = '-O2'
+        self.structs, self.funcs, self.n = [], [], 0
+        for i in range(r.randint(3, 7)): self.struct(i)
+        for i in range(r.randint(6, 14)): self.func(i)
+        self.calls = []
+        for i in range(r.randint(10, 24)):
+            self.vars = {}
+            f = r.choice(self.funcs)
+            self.calls.append([self.call(f, 1, stmt=True) + ' printf("%d %%016llx\\n", (unsigned long long)H);' % i])
+
+    # types: ('i', name), ('f', name), ('v', name), ('s', index), ('p', type)
+    def struct(self, i):
+        r = self.r
+        fs = []
+        kind = r.random()
+        for k in range(r.choice([1, 2, 2, 3, 3, 4, 5, 8])):
+            if kind < 0.2: t = ('f', 'float')
+            elif kind < 0.35: t = ('f', 'double')
+            elif kind < 0.6: t = ('i', r.choice(INT))
+            elif self.structs and r.random() < 0.15: t = ('s', r.randrange(len(self.structs)))
+            elif r.random() < 0.05: t = ('v', r.choice(VEC))
+            else: t = r.choice([('i', r.choice(INT)), ('f', r.choice(FLT))])
+            fs.append((t, r.choice([0, 0, 0, 0, 2, 3]) if t[0] in 'if' else 0))
+        if kind < 0.35: fs = fs[:4]
+        self.structs.append(fs)
+
+    def tn(self, t):
+        return 'S%d' % t[1] if t[0] == 's' else self.tn(t[1]) + ' *' if t[0] == 'p' else t[1]
+
+    def ty(self, ptr=True):
+        r = self.r
+        x = r.random()
+        if x < 0.45: return ('i', r.choice(INT))
+        if x < 0.65: return ('f', r.choice(FLT))
+        if x < 0.85: return ('s', r.randrange(len(self.structs)))
+        if x < 0.92 or not ptr: return ('v', r.choice(VEC))
+        return ('p', r.choice([('i', r.choice(INT)), ('f', r.choice(FLT)), ('s', r.randrange(len(self.structs)))]))
+
+    def lit(self, t):
+        r = self.r
+        if t[0] == 'i':
+            v = r.choice([0, 1, 2, 3, 7, 8, 31, 63, 127, 128, 255, 256, 32767, 65535, 65536, 0x7fffffff, 0x80000000, 0xffffffff,
+                          0x7fffffffffffffff, 0x8000000000000000, r.getrandbits(8), r.getrandbits(16), r.getrandbits(32), r.getrandbits(64)])
+            return '(%s)%dull' % (t[1], v)
+        if t[0] == 'f':
+            return '(%s)%s' % (t[1], r.choice(['0.0', '1.0', '-1.0', '0.5', '-0.0', '1e10', '-3.25', '1e-3', '123456.789', '2147483648.0', '1e300', '-1e-300', '%.6f' % r.uniform(-1000, 1000)]))
+        if t[0] == 'v': return '(%s){%s}' % (t[1], ', '.join(self.lit(('i', 'int8_t') if t[1] in ('vi4', 'vu16', 'vs8') else ('f', 'float')) for _ in range(2)))
+        if t[0] == 's': return 'mk%d(%s)' % (t[1], self.lit(('i', 'int64_t')))
+
+    def paths(self, name, t, w=False):
+        """The scalars reachable from a variable."""
+        if t[0] in 'if': yield name, t
+        elif t[0] == 'v': yield '%s[%d]' % (name, self.r.randrange({'vi4': 4, 'vf4': 4, 'vd2': 2, 'vu16': 16, 'vs8': 8, 'vf2': 2}[t[1]])), \
+            (('f', 'float') if t[1] in ('vf4', 'vf2') else ('f', 'double') if t[1] == 'vd2' else ('i', {'vi4': 'int32_t', 'vu16': 'uint8_t', 'vs8': 'int16_t'}[t[1]]))
+        elif t[0] == 'p': yield from self.paths('(*%s)' % name, t[1])
+        else:
+            for k, (ft, n) in enumerate(self.structs[t[1]]):
+                yield from self.paths('%s.m%d%s' % (name, k, '[%s]' % self.idx(n) if n else ''), ft)
+
+    def idx(self, n):
+        ints = [v for v, t in self.vars.items() if t[0] == 'i' and t[1] != 'bool']
+        return '(unsigned)%s %% %d' % (self.r.choice(ints), n) if ints and self.r.random() < 0.5 else str(self.r.randrange(n))
+
+    def scalar(self, w=False):
+        c = [p for v, t in self.vars.items() for p in self.paths(v, t)]
+        c += [('gi[%s]' % self.idx(16), ('i', 'int64_t')), ('gd[%s]' % self.idx(16), ('f', 'double')), ('gb[%s]' % self.idx(64), ('i', 'uint8_t'))]
+        return self.r.choice(c)
+
+    def ex(self, t, d):
+        """An expression of type t."""
+        r = self.r
+        if t[0] == 'p':
+            c = [v for v, x in self.vars.items() if x == t[1]] 
+            q = [v for v, x in self.vars.items() if x == t]
+            if q and r.random() < 0.4: return r.choice(q)
+            return '&' + r.choice(c) if c else '(%s)scratch(%d)' % (self.tn(t), r.randrange(4))
+        same = [v for v, x in self.vars.items() if x == t]
+        if t[0] == 's':
+            if same and r.random() < 0.7 or d > 2: return r.choice(same) if same else self.lit(t)
+            f = [f for f in self.funcs if f[1] == t]
+            if f and r.random() < 0.5: return self.call(r.choice(f), d + 1)
+            return self.lit(t)
+        if t[0] == 'v':
+            if d > 2 or r.random() < 0.3: return r.choice(same) if same else self.lit(t)
+            a, b = self.ex(t, d + 1), self.ex(t, d + 1)
+            fl = t[1] in ('vf4', 'vd2', 'vf2')
+            return '(%s %s %s)' % (a, r.choice('+-*' if fl else '+-*&|^'), b)
+        x = r.random()
+        if d > 3 or x < 0.2: return '(%s)%s' % (t[1], self.scalar()[0])
+        if x < 0.27: return self.lit(t)
+        if x < 0.33:
+            f = [f for f in self.funcs if f[1] and f[1][0] in 'if']
+            if f: return '(%s)%s' % (t[1], self.call(r.choice(f), d + 1))
+        if x < 0.36: return '(%s)va_int(%s)' % (t[1], self.vaint(d))
+        if x < 0.39: return '(%s)%s' % (t[1], self.vamix(d))
+        if x < 0.46: return '(%s ? %s : %s)' % (self.cond(d + 1), self.ex(t, d + 1), self.ex(t, d + 1))
+        if t[0] == 'f':
+            if x < 0.56: return '(%s)%s(%s)' % (t[1], r.choice(['sqrt', 'fabs', 'floor', 'ceil', 'trunc', 'round', 'rint', 'sqrtf', 'fabsf', 'floorf', 'roundf', 'nearbyint']), self.ex(t, d + 1))
+            if x < 0.60: return '(%s)%s(%s, %s)' % (t[1], r.choice(['fmin', 'fmax', 'copysign', 'fminf', 'fmaxf', 'fmod']), self.ex(t, d + 1), self.ex(t, d + 1))
+            if x < 0.64: return '(%s)fma(%s, %s, %s)' % (t[1], self.ex(t, d + 1), self.ex(t, d + 1), self.ex(t, d + 1))
+            if x < 0.72: return '(%s)%s' % (t[1], self.ex(('i', r.choice(INT)), d + 1))
+            return '(%s %s %s)' % (self.ex(t, d + 1), r.choice('++--**/'), self.ex(t, d + 1))
+        if x < 0.52: return '(%s)%s' % (t[1], self.ex(('f', r.choice(FLT)), d + 1))
+        if x < 0.58:
+            w = r.choice(['32', '64'])
+            return '(%s)%s((uint%s_t)%s%s)' % (t[1], {'32': r.choice(['__builtin_clz', '__builtin_ctz', '__builtin_popcount', '__builtin_bswap32', '__builtin_bitreverse32']), '64': r.choice(['__builtin_clzll', '__builtin_ctzll', '__builtin_popcountll', '__builtin_bswap64', '__builtin_bitreverse64'])}[w], w, self.ex(('i', 'uint64_t'), d + 1), ' | 1')
+        if x < 0.61: return '(%s)(((__int128)%s * %s) >> %d)' % (t[1], self.ex(('i', r.choice(['int64_t', 'uint64_t'])), d + 1), self.ex(('i', 'int64_t'), d + 1), r.randrange(127))
+        if x < 0.64: return '(%s)__builtin_%s_overflow(%s, %s, &%s)' % (t[1], r.choice(['add', 'sub', 'mul']), self.ex(('i', 'int64_t'), d + 1), self.ex(('i', 'int32_t'), d + 1), 'ov%d' % r.randrange(2))
+        if x < 0.68: return '(%s)%s' % (t[1], self.cond(d + 1))
+        if x < 0.72: return '(%s)(%s%s)' % (t[1], r.choice(['~', '-']), self.ex(t, d + 1))
+        w = ('i', r.choice(['int32_t', 'uint32_t', 'int64_t', 'uint64_t', 'int16_t', 'int8_t']))
+        o = r.choice(['+', '-', '*', '&', '|', '^', '<<', '>>', '+', '-', '/', '%'])
+        b = self.ex(w, d + 1)
+        if o in ('<<', '>>'): b = '(%s & %d)' % (b, 63 if '64' in w[1] else 31)
+        if o in '/%': b = '(%s | 1)' % b
+        return '(%s)(%s %s %s)' % (t[1], self.ex(w, d + 1), o, b)
+
+    def vaint(self, d):
+        n = self.r.randint(0, 11)
+        return ', '.join([str(n)] + [self.ex(('i', self.r.choice(INT[:6])), d + 2) for _ in range(n)])
+
+    def vamix(self, d):
+        f = ''.join(self.r.choice('ild') for _ in range(self.r.randint(0, 12)))
+        t = {'i': ('i', 'int32_t'), 'l': ('i', 'int64_t'), 'd': ('f', 'double')}
+        return 'va_mix(%s)' % ', '.join(['"%s"' % ('i' + f)] + [self.ex(t[c], d + 2) for c in 'i' + f])
+
+    def cond(self, d):
+        r = self.r
+        if d > 3 or r.random() < 0.15: return '(%s != 0)' % self.scalar()[0]
+        if r.random() < 0.25: return '(%s %s %s)' % (self.cond(d + 1), r.choice(['&&', '||']), self.cond(d + 1))
+        t = r.choice([('i', r.choice(INT)), ('i', r.choice(INT)), ('f', r.choice(FLT))])
+        return '(%s %s %s)' % (self.ex(t, d + 1), r.choice(['<', '<=', '>', '>=', '==', '!=']), self.ex(t, d + 1))
+
+    def call(self, f, d, stmt=False):
+        r = self.r
+        args = [self.ex(p, d + 1) for p in f[2]]
+        if f[3]: args.append(r.choice(['cb0', 'cb1', 'cb2']))
+        s = '%s(%s)' % (r.choice([f[0], f[0], '(*p%s)' % f[0]]), ', '.join(args))
+        if not stmt: return s
+        return self.hash('({ %s t = %s; t; })' % (self.tn(f[1]), s), f[1]) if f[1] else s + ';'
+
+    def hash(self, e, t):
+        if t[0] == 'i': return 'hi((uint64_t)%s);' % e
+        if t[0] == 'f': return 'hd(%s);' % e
+        return 'h%s(%s);' % (t[1], e)
+
+    def block(self, d, n):
+        keep = dict(self.vars)
+        b = self.stmts(d, n)
+        self.vars = keep
+        return b
+
+    def stmts(self, d, n):
+        r = self.r
+        out = []
+        for _ in range(n):
+            x = r.random()
+            self.n += 1
+            if x < 0.2 or d == 0 and not self.vars:
+                t = self.ty()
+                e = self.ex(t, 0)
+                v = 'v%d' % self.n
+                if t[0] == 'p' and e.startswith('&') and False: continue
+                self.vars[v] = t
+                out.append(['%s %s = %s;' % (self.tn(t), v, e), 'decl'])
+            elif x < 0.5:
+                p, t = self.scalar()
+                op = r.choice(['=', '=', '+=', '-=', '*='] + ([] if t[0] == 'f' or t[1] == 'bool' else ['^=', '|=', '&=']))
+                out.append(['%s %s %s;' % (p, op, self.ex(t, 0))])
+            elif x < 0.58 and self.vars:
+                v = r.choice(list(self.vars))
+                t = self.vars[v]
+                if t[0] != 'p': out.append(['%s = %s;' % (v, self.ex(t, 0))])
+            elif x < 0.66: p = self.scalar(); out.append([self.hash(*p)])
+            elif x < 0.70 and self.funcs: out.append([self.call(r.choice(self.funcs), 1, True)])
+            elif d > 2: continue
+            else:
+                body = self.block(d + 1, r.randint(1, 4))
+                if x < 0.80:
+                    out.append(['if (%s) {' % self.cond(0), body, '}'])
+                    if r.random() < 0.5:
+                        out[-1][2:] = ['} else {', self.block(d + 1, r.randint(1, 3)), '}']
+                elif x < 0.89:
+                    i = 'i%d' % self.n
+                    out.append(['for (int %s = %d; %s < %d; %s += %d) { if (H & 256) hi(%s);' % (i, r.randint(-3, 3), i, r.randint(1, 40), i, r.randint(1, 3), i), body,
+                                r.choice(['', 'if (%s) break; ' % self.cond(1), 'if (%s) continue; ' % self.cond(1)]) + '}'])
+                elif x < 0.95 or not self.cxx:
+                    cs = ['switch ((int)%s & 15) {' % self.ex(('i', 'int32_t'), 1)]
+                    for k in r.sample(range(16), r.randint(3, 14)):
+                        cs += ['case %d: {' % k, self.block(3, r.randint(1, 2)), r.choice(['} break;', '} break;', '} // fall through'])]
+                    out.append(cs + ['}'])
+                else:
+                    out.append(['try {', body, 'if (%s) throw (int)%s; } catch (int e) { hi(e); } catch (double e) { hd(e); }' % (self.cond(1), self.ex(('i', 'int32_t'), 2))])
+        return out
+
+    def func(self, i):
+        r = self.r
+        ret = self.ty(False) if r.random() < 0.9 else None
+        ps = [self.ty() for _ in range(r.choice([0, 1, 2, 3, 4, 6, 8, 9, 10, 12, 15]))]
+        cb = r.random() < 0.15
+        self.vars = {'a%d' % k: p for k, p in enumerate(ps)}
+        body = self.stmts(0, r.randint(2, 8))
+        if cb: body.append(['hi(cb(%s, %s));' % (self.ex(('i', 'int32_t'), 1), self.ex(('f', 'double'), 1))])
+        if r.random() < 0.15: body.append(['{ int32_t q[24]; for (int k = 0; k < 24; k++) q[k] = (int32_t)(gi[k & 15] * (k * 2654435761u)); qsort(q, 24, 4, %s); for (int k = 0; k < 24; k++) hi(q[k]); }' % r.choice(['cmpi', 'cmpu'])])
+        if self.cxx and r.random() < 0.4: body.append(['if (%s) throw %s;' % (self.cond(1), self.ex(r.choice([('i', 'int32_t'), ('f', 'double')]), 2))])
+        rv = self.ex(ret, 0) if ret else ''
+        self.funcs.append(('f%d' % i, ret, ps, cb, body, rv, self.lib and r.random() < 0.5))
+
+    def proto(self, f):
+        ps = ['%s a%d' % (self.tn(p), k) for k, p in enumerate(f[2])] + (['int64_t (*cb)(int32_t, double)'] if f[3] else [])
+        return '%s %s(%s)' % (self.tn(f[1]) if f[1] else 'void', f[0], ', '.join(ps) or 'void')
+
+    def source(self, lib=False):
+        o = [HEAD]
+        for i, fs in enumerate(self.structs):
+            o.append('typedef struct { %s } S%d;' % (' '.join('%s m%d%s;' % (self.tn(t), k, '[%d]' % n if n else '') for k, (t, n) in enumerate(fs)), i))
+        for v, n in (('vi4', 4), ('vf4', 4), ('vd2', 2), ('vu16', 16), ('vs8', 8), ('vf2', 2)):
+            o.append('static NOINL void h%s(%s v) { for (int k = 0; k < %d; k++) %s(v[k]); }' % (v, v, n, 'hd' if v in ('vf4', 'vd2', 'vf2') else 'hi'))
+        for i, fs in enumerate(self.structs):
+            h, m = [], []
+            for k, (t, n) in enumerate(fs):
+                for q in range(n or 1):
+                    p = 'm%d%s' % (k, '[%d]' % q if n else '')
+                    h.append(self.hash('s.' + p, t))
+                    m.append('s.%s = %s;' % (p, 'mk%d(x + %d)' % (t[1], k) if t[0] == 's' else '(%s){(%s)(x + %d)}' % (t[1], 'float' if t[1] in ('vf4', 'vf2', 'vd2') else 'int8_t', k) if t[0] == 'v' else '(%s)(x * %d + %d)' % (t[1], q * 7 + 1, k)))
+            o.append('static NOINL void h%d(S%d s) { %s }\nstatic NOINL S%d mk%d(int64_t x) { S%d s; memset(&s, 0, sizeof s); %s return s; }' % (i, i, ' '.join(h), i, i, i, ' '.join(m)))
+        o.append('static uint64_t scr[4][64]; static NOINL void *scratch(int k) { return scr[k]; }\nstatic int64_t cb0(int32_t a, double b) { hi(a); return a + 1; } static int64_t cb1(int32_t a, double b) { hd(b); return gi[a & 15]; } static int64_t cb2(int32_t a, double b) { gd[a & 15] = b; return (int64_t)a << 20; }')
+        o.append('static int cmpi(const void *a, const void *b) { int32_t x = *(int32_t *)a, y = *(int32_t *)b; return x < y ? -1 : x > y; } static int cmpu(const void *a, const void *b) { uint32_t x = *(uint32_t *)a, y = *(uint32_t *)b; hi(1); return x < y ? 1 : x > y ? -1 : 0; }')
+        for f in self.funcs:
+            o.append('EXT %s; static %s = %s;' % (self.proto(f), self.proto(f).replace(' %s(' % f[0], ' (*volatile p%s)(' % f[0], 1), f[0]))
+        for f in self.funcs:
+            if f[6] == lib:
+                back = 'return %s;' % f[5] if f[1] else 'return;'
+                o.append('NOINL %s {\n  int64_t ov0 = 0, ov1 = 0; if (depth > 6) return%s; depth++;' % (self.proto(f), ' ' + self.zero(f[1]) if f[1] else ''))
+                o += self.flat(f[4], 1)
+                o.append('  hi(ov0 ^ ov1); %s\n}' % ('{ %s r = %s; depth--; return r; }' % (self.tn(f[1]), f[5]) if f[1] else 'depth--;'))
+        if not lib:
+            o.append(TAIL + 'int main(void) { int64_t ov0, ov1; setvbuf(stdout, 0, _IOLBF, 0); for (int i = 0; i < 16; i++) gi[i] = i * 0x123456789abcll - 5, gd[i] = i * 1.25 - 3; for (int i = 0; i < 64; i++) gb[i] = i * 37;')
+            for c in self.calls:
+                o.append('  ' + ('try { %s } catch (int e) { depth = 0; hi(e); printf("threw %%d\\n", e); } catch (double e) { depth = 0; hd(e); printf("threw d\\n"); }' % c[0] if self.cxx else c[0]))
+            o.append('  return (int)(H & 127);\n}')
+        return '\n'.join(o) + '\n'
+
+    def zero(self, t):
+        return '0' if t[0] in 'if' else 'mk%d(1)' % t[1] if t[0] == 's' else '(%s){0}' % t[1]
+
+    def flat(self, b, d):
+        o = []
+        for s in b:
+            for x in s:
+                if isinstance(x, list): o += self.flat(x, d + 1)
+                elif x != 'decl': o.append('  ' * d + x)
+        return o
+
+
+class Test:
+    """Builds and compares one program in its own directory."""
+
+    def __init__(self, a, top, g):
+        self.a, self.g, self.d = a, g, os.path.join(top, 'g%d' % g.seed)
+
+    def run(self, backend):
+        shutil.rmtree(self.d, ignore_errors=True)
+        os.makedirs(os.path.join(self.d, 'arm'))
+        x = os.path.join(self.d, 'x')
+        os.makedirs(x)
+        cc = ['clang++', '-std=c++17'] if self.g.cxx else ['clang', '-std=gnu11']
+        fl = self.g.flags.split() + ['-target', 'arm64-apple-macos14', '-w', '-Wno-c++11-narrowing', '-fno-strict-aliasing']
+        p, ext = os.path.join(self.d, 'arm', 'p'), '.cpp' if self.g.cxx else '.c'
+        with open(p + ext, 'w') as f: f.write(self.g.source())
+        link = []
+        if self.g.lib:
+            l = os.path.join(self.d, 'arm', 'libl.dylib')
+            with open(l + ext, 'w') as f: f.write(self.g.source(True))
+            R.sh(cc + fl + [l + ext, '-dynamiclib', '-undefined', 'dynamic_lookup', '-install_name', '@rpath/libl.dylib', '-o', l])
+            link = [l, '-Xlinker', '-rpath', '-Xlinker', '@executable_path']
+        R.sh(cc + fl + [p + ext, '-o', p] + link)
+        want = R.run(p, timeout=20)
+        if want[0] == 'timeout' or want[:2] != R.run(p, timeout=20)[:2]: return None
+        try:
+            if self.g.lib: R.translate(self.a.aot, self.a.rt, backend, l, os.path.join(x, 'libl.dylib'), os.path.join(self.d, 'w'))
+            self.log = R.translate(self.a.aot, self.a.rt, backend, p, os.path.join(x, 'p'), os.path.join(self.d, 'w'))
+        except R.Fail as e:
+            return 'translate: %s' % e
+        got = R.run(os.path.join(x, 'p'), True, timeout=60)
+        if got[:2] == want[:2]: return ''
+        t = R.diff(want, got, 6)
+        if got[0] != want[0]: t += '\n  ' + '\n  '.join(l[:200] for l in got[2].decode(errors='replace').splitlines()[:4])
+        return t
+
+    def bad(self, backend, first):
+        try: t = self.run(backend)
+        except R.Fail: return False
+        return bool(t) and t.startswith('translate') == first.startswith('translate')
+
+    def reduce(self, backend, first, limit):
+        """Drops calls, then statements, while the program still differs."""
+        g, end = self.g, time.time() + limit
+
+        def lists(b):
+            yield b
+            for s in b:
+                for x in s:
+                    if isinstance(x, list): yield from lists(x)
+
+        def shrink(l):
+            n, hit = max(len(l) // 2, 1), False
+            while l and time.time() < end:
+                i = len(l) - n
+                while i > -n and time.time() < end:
+                    lo = max(i, 0)
+                    cut = l[lo:i + n]
+                    del l[lo:i + n]
+                    if self.bad(backend, first): hit = True
+                    else: l[lo:lo] = cut
+                    i -= n
+                if n == 1: break
+                n //= 2
+            return hit
+
+        shrink(g.calls)
+        for f in g.funcs[::-1]:
+            keep = f[4][:]
+            f[4][:] = []
+            if not self.bad(backend, first): f[4][:] = keep
+        again = True
+        while again and time.time() < end:
+            again = False
+            for f in g.funcs[::-1]:
+                for l in list(lists(f[4])): again |= shrink(l)
+        for fl in ('-O0', '-O1', g.flags.split()[0]):
+            old, g.flags = g.flags, fl
+            if self.bad(backend, first): break
+            g.flags = old
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    if len(sys.argv) > 2 and sys.argv[1] == '--print':
+        g = G(int(sys.argv[2]))
+        print('// ' + g.flags + '\n' + g.source() + ('// ---- library\n' + g.source(True) if g.lib else ''))
+        return
+    R.options(p)
+    p.add_argument('--count', type=int, default=0)
+    p.add_argument('--minutes', type=float, default=0)
+    p.add_argument('--seed', type=int, default=int(time.time()))
+    p.add_argument('--out', default='mismatch')
+    p.add_argument('--reduce', type=float, default=240, help='seconds to spend on making one mismatch small')
+    p.add_argument('--stop', type=int, default=12, help='mismatches after which to stop')
+    a = p.parse_args()
+    top = R.setup(a)
+    os.makedirs(a.out, exist_ok=True)
+    stats, lock, end = {'ok': 0, 'skipped': 0, 'MISMATCH': 0, 'nobuild': 0}, threading.Lock(), time.time() + a.minutes * 60 if a.minutes else 0
+    seeds = iter(range(a.seed, a.seed + a.count) if a.count else iter(lambda: next(cnt), None))
+    cnt = iter(range(a.seed, 1 << 62))
+
+    def work():
+        while True:
+            with lock:
+                s = next(seeds, None)
+                if s is None or end and time.time() > end or stats['MISMATCH'] >= a.stop: return
+            for b in a.backends.split(','):
+                g = G(s)
+                t = Test(a, top, g)
+                try: r = t.run(b)
+                except R.Fail as e:
+                    r, k = str(e), 'nobuild'
+                    if stats['nobuild'] < 3: print('seed %d does not build (%s): %s' % (s, g.flags, r[:600]), flush=True)
+                else:
+                    k = 'skipped' if r is None else 'MISMATCH' if r else 'ok'
+                with lock: stats[k] += 1
+                if k == 'MISMATCH':
+                    fl = g.flags
+                    t.reduce(b, r, a.reduce)
+                    n = os.path.join(a.out, 'g%d-%s' % (s, b))
+                    ext = '.cpp' if g.cxx else '.c'
+                    small = t.run(b)
+                    for lib in ([False, True] if g.lib else [False]):
+                        with open(n + ('-lib' if lib else '') + ext, 'w') as f: f.write('// %s (was %s)\n' % (g.flags, fl) + g.source(lib))
+                    with lock: print('MISMATCH %s seed %d: %s%s%s -> %s\n%s\n  small: %s' % (b, s, fl, ' c++' if g.cxx else '', ' lib' if g.lib else '', n + ext, r, small), flush=True)
+                shutil.rmtree(t.d, ignore_errors=True)
+
+    ts = [threading.Thread(target=work) for _ in range(a.j)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    print('%d programs: %s' % (sum(stats.values()), ', '.join('%d %s' % (v, k) for k, v in stats.items())))
+    if not a.work: shutil.rmtree(top)
+
+
+if __name__ == '__main__':
+    main()
