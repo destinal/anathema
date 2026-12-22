@@ -119,6 +119,9 @@ fi
 say "== boot-time fixes (anathema-bootfix)"
 inst $W/anathema-bootfix.sh $MP/usr/local/sbin/anathema-bootfix 755 0:0
 inst $W/anathema-datavol.sh $MP/usr/local/sbin/anathema-datavol 755 0:0
+inst $W/anathema-metalcheck $MP/usr/local/sbin/anathema-metalcheck 755 0:0
+inst $W/anathema-nogpu.sh $MP/usr/local/sbin/anathema-nogpu 755 0:0
+inst $W/com.anathema.nogpu.plist $MP/System/Library/LaunchAgents/com.anathema.nogpu.plist 644 0:0
 inst $W/com.anathema.bootfix.plist $MP/Library/LaunchDaemons/com.anathema.bootfix.plist 644 0:0
 
 say "== no SMC: PerfPowerServices spins"

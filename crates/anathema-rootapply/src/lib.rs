@@ -18,6 +18,9 @@ const FUSEBOARD: &[u8] = include_bytes!("../data/FuseBoard.plist");
 // apply.sh takes these two from next to itself (see anathema-bootfix.sh for what the job does at boot)
 const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
 const DATAVOL_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-datavol.sh");
+const NOGPU_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-nogpu.sh");
+const NOGPU_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.nogpu.plist");
+const METALCHECK: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-metalcheck");
 const BOOTFIX_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.bootfix.plist");
 // Holds bluetoothd's service name while bluetoothd is off (tools/m27/r273/btstub has the source and the build).
 const BTSTUB: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-btstub");
@@ -534,6 +537,16 @@ impl Applier {
         say(&format!("installed {}", rel(np)));
         let np = "/usr/local/sbin/anathema-datavol";
         self.t.write_bytes(np, DATAVOL_SH.replace("\r\n", "\n").as_bytes(), 0o755, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        let np = "/usr/local/sbin/anathema-metalcheck";
+        self.t.write_bytes(np, METALCHECK, 0o755, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        let np = "/usr/local/sbin/anathema-nogpu";
+        self.t.write_bytes(np, NOGPU_SH.replace("\r\n", "\n").as_bytes(), 0o755, 0, Some(0))?;
+        say(&format!("installed {}", rel(np)));
+        // in /System: an agent in /Library starts later, and every new account is told of a new background item
+        let np = "/System/Library/LaunchAgents/com.anathema.nogpu.plist";
+        self.t.write_bytes(np, NOGPU_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
         say(&format!("installed {}", rel(np)));
         let np = "/Library/LaunchDaemons/com.anathema.bootfix.plist";
         self.t.write_bytes(np, BOOTFIX_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;

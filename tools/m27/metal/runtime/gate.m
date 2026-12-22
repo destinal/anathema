@@ -248,7 +248,9 @@ static BOOL optedIn(const char **why)
 			BOOL hw = vulkanHardware(&vk);
 			snprintf(line, sizeof line, "default mode, %s%s", vk, hw ? "" : ": turned away (anametal=1 or 2 to use it anyway)");
 			*why = line;
-			if (!hw) turnOffOnCPU(vk);
+			// a program that only asks (tools/m27/r273/metalcheck, at boot) leaves the turn-off to WindowServer: if pipes
+			// it already holds went off without it, it would not restart
+			if (!hw && !getenv("ANATHEMA_METAL_ASK")) turnOffOnCPU(vk);
 			return hw;
 		}
 		if (!ws) *why = "anametal=2 (no UI gate)"; // WindowServer: gpuDisplayPath's reason

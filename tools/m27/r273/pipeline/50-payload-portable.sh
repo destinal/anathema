@@ -30,6 +30,7 @@ cp "$WORK/aot/list.tsv" "$D/aot/"; cp -R "$WORK/aot/MenuBarAgent.app" "$D/aot/"
 python3 "$P/gen_wallpaper_index.py" "$D/Index.plist" >&2
 cp "$P/guest/apply.sh" "$D/apply.sh"
 cp "$P/guest/anathema-bootfix.sh" "$P/guest/anathema-datavol.sh" "$P/guest/com.anathema.bootfix.plist" "$D/"
+cp "$P/guest/anathema-metalcheck" "$P/guest/anathema-nogpu.sh" "$P/guest/com.anathema.nogpu.plist" "$D/"
 cp "$P/guest/anathema-btstub" "$P/guest/com.anathema.btstub.plist" "$D/"
 stage_bootlog "$D"
 if [ "${M27_BOOTLOG:-0}" = 1 ]; then
