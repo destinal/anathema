@@ -301,6 +301,21 @@ impl Table {
         }
     }
 
+    /// Lets the entry with this unique id end at the last sector of the entry `next`, which follows it directly and is
+    /// taken out. False, and nothing changed, when they are not such a pair.
+    pub fn absorb(&mut self, unique: [u8; 16], next: [u8; 16]) -> bool {
+        let used = self.used();
+        let find = |u| used.iter().find(|e| e.unique == u);
+        let (Some(a), Some(b)) = (find(unique), find(next)) else { return false };
+        if a.last + 1 != b.first {
+            return false;
+        }
+        let (at, last, gone) = ((a.number as usize - 1) * ENTRY, b.last, b.number);
+        self.entries[at + 40..at + 48].copy_from_slice(&last.to_le_bytes());
+        self.remove(gone);
+        true
+    }
+
     pub fn number_of(&self, unique: [u8; 16]) -> Option<u32> {
         self.used().into_iter().find(|e| e.unique == unique).map(|e| e.number)
     }
@@ -343,6 +358,21 @@ mod tests {
 
     fn ours(first: u64) -> [GptPart; 3] {
         [p(LINUX_GUID, first, first + 409_599, NAME_ESP, 0xA1), p(APFS_GUID, first + 409_600, first + 900_000, NAME_MACOS, 0xA2), p(LUKS_GUID, first + 900_001, first + 1_000_000, NAME_BUILD, 0xA3)]
+    }
+
+    #[test]
+    fn an_entry_absorbs_the_one_right_behind_it_and_nothing_else() {
+        let (front, back) = gpt(SECT, [9; 16], &[p(LINUX_GUID, 2048, 4095, "a", 1), p(LINUX_GUID, 4096, 8191, "b", 2), p(LINUX_GUID, 10240, 12287, "c", 3)]);
+        let mut t = Table::parse(&front, &back, SECT).unwrap();
+        let before = t.clone();
+        assert!(!t.absorb([2; 16], [3; 16]), "not neighbours");
+        assert!(!t.absorb([2; 16], [1; 16]), "the wrong way round");
+        assert!(!t.absorb([1; 16], [7; 16]), "no such entry");
+        assert!(t.write_bytes() == before.write_bytes());
+        assert!(t.absorb([1; 16], [2; 16]));
+        let used = t.used();
+        assert_eq!(used.iter().map(|e| (e.number, e.first, e.last)).collect::<Vec<_>>(), [(1, 2048, 8191), (3, 10240, 12287)]);
+        assert!(others_unchanged(&before, &t, &[1, 2], &[]));
     }
 
     #[test]

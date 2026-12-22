@@ -238,7 +238,7 @@ pub fn demo_disks() -> Vec<Disk> {
             table: "MBR".into(),
             parts: vec![part(1, 1, 57_240, "Linux", "", "ext4", "data")],
             systems: vec![],
-            refusal: Some(Refusal::TooSmall { need: DISK_MIN }),
+            refusal: Some(Refusal::TooSmall { need: space_needed(true) }),
             generation: "14".into(),
             loader: false,
             unrecognised: false,

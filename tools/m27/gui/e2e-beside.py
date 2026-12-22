@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The parity features of the graphical installer in QEMU: install beside another system, start over, the log on the stick.
 
-    e2e-beside.py STICK.img --out DIR beside      [--license-sha256 HEX] [--size-gib 150]
+    e2e-beside.py STICK.img --out DIR beside      [--license-sha256 HEX] [--size-gib 150 | --free-mib N] [--macos-gib N]
     e2e-beside.py STICK.img --out DIR stop-beside [--license-sha256 HEX]    (stop during the download, then start over)
     e2e-beside.py STICK.img --out DIR stop-whole  [--license-sha256 HEX]    (the same on a blank drive)
     e2e-beside.py STICK.img --out DIR swap-erase  [--license-sha256 HEX]    (another drive, same serial and size, plugged in after the erase question)
@@ -73,12 +73,15 @@ def make_gpt(path, size, parts, disk_guid=None):
         f.write(bytes(ent) + header(sectors - 1, 1, sectors - 33))
 
 
-def make_other_system(path, gib):
+def make_other_system(path, gib, free_mib=None):
     """A drive somebody else's PC starts from: an EFI system partition with a boot loader file, a Linux partition with
     data in it (ext4's magic number and random data in several places), and the rest free."""
     size = gib << 30
     esp = (2048, 2048 + (300 << 20) // 512 - 1)
     root = (esp[1] + 1, esp[1] + (16 << 30) // 512)
+    if free_mib:
+        # exactly this much free behind the last partition, on whole megabytes, and the backup table after it
+        size = (root[1] + 1) * 512 + (free_mib << 20) + (1 << 20)
     make_gpt(path, size, [(ESP_T, *esp, "EFI System Partition"), (LINUX_T, *root, "root")])
     fat = f"{path}@@{esp[0] * 512}"
     subprocess.run(["mformat", "-i", fat, "-F", "-T", str((esp[1] - esp[0] + 1)), "-v", "OTHEROS", "::"], check=True, env=ENV)
@@ -297,7 +300,7 @@ def region_tick(d, word):
 def beside(a):
     out = a.out
     other, bystander = out / "other.raw", out / "bystander.raw"
-    parts = make_other_system(other, a.size_gib)
+    parts = make_other_system(other, a.size_gib, a.free_mib)
     e2e.make_bystander(bystander, a.size_gib)
     before = {"sector0": sha_range(other, 0, 0), "parts": [sha_range(other, *p) for p in parts], "table": read_table(other),
               "bystander": digest_whole(bystander), "whole": digest_whole(other)}
@@ -366,6 +369,7 @@ def beside(a):
         "old Linux partition identical": after["parts"][1] == before["parts"][1],
         "bystander identical": after["bystander"] == before["bystander"],
         "our partitions present": [e[4] for e in ents1[2:]] == ["Anathema EFI", "Anathema macOS"] or [e[4] for e in ents1[2:]] == ["Anathema EFI", "Anathema macOS", "Anathema build"],
+        "macOS has its whole space, the build area's included": len(ents1) == 4 and ents1[3][3] - ents1[3][2] + 1 >= (a.macos_gib << 30) // 512,
         "nothing before or between old partitions moved": all(e1[2:4] == e0[2:4] for e0, e1 in zip(ents0, ents1)),
     }
     # the log on the stick: what is there, and no password in it
@@ -387,7 +391,9 @@ def beside(a):
     if not all(checks.values()) or not result["ok"]:
         raise SystemExit("BESIDE RUN FAILED: " + json.dumps({k: v for k, v in checks.items() if not v}))
     if not a.skip_boot:
+        # twice, each time as if macOS had been picked in the PC's boot menu
         boot_other(a, other, bystander=None, password=password, vars_from=out / "firmware-vars-after-install.fd")
+        boot_other(a, other, bystander=None, password=password, vars_from=out / "firmware-vars-after-install.fd", name="boot2")
     # and the old system's drive once more after the first start of the new one
     final = {"parts": [sha_range(other, *p) for p in parts], "sector0": sha_range(other, 0, 0)}
     print("after the first start of macOS: old partitions identical:", final["parts"] == before["parts"], "sector 0:", final["sector0"] == before["sector0"], flush=True)
@@ -395,9 +401,8 @@ def beside(a):
         raise SystemExit("THE OTHER SYSTEM'S PARTITIONS CHANGED DURING macOS'S FIRST START")
 
 
-def boot_other(a, disk, bystander, password, vars_from):
+def boot_other(a, disk, bystander, password, vars_from, name="boot"):
     """Start the drive alone with the firmware settings the installer left (its BootNext is in them)."""
-    name = "boot"
     # e2e.qemu copies the stock OVMF_VARS over the file it names: pass our saved copy in its place
     stock = argparse.Namespace(ovmf_code=a.ovmf_code, ovmf_vars=str(vars_from))
     bdir = a.out / name
@@ -625,6 +630,8 @@ def main():
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--license-sha256", required=True)
     ap.add_argument("--size-gib", type=int, default=150)
+    ap.add_argument("--free-mib", type=int, help="beside: leave exactly this much free on the drive (the minimum is model.rs, space_needed)")
+    ap.add_argument("--macos-gib", type=int, default=48, help="beside: what macOS must have at least in the end")
     ap.add_argument("--mem", type=int, default=6144)
     ap.add_argument("--smp", type=int, default=4)
     ap.add_argument("--boot-mem", type=int, default=6144)

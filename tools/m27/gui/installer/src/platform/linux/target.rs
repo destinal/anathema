@@ -19,6 +19,7 @@ pub const WORK: &str = "/run/anathema/work";
 pub const ESP_MNT: &str = "/run/anathema/esp";
 pub const LOG_DIR: &str = "anathema-install-log";
 const DM_NAME: &str = "anathema-build";
+const DM_VOLUME: &str = "anathema-volume";
 /// Where the loader's folder waits on the boot partition until the drive is complete (inside `anathema`). The firmware
 /// only ever looks for `\EFI\BOOT\BOOTX64.EFI`, so under this name nothing on the drive can be started.
 const LOADER_PENDING: &str = "loader-pending";
@@ -45,16 +46,17 @@ fn random(n: usize) -> Result<Vec<u8>, String> {
 
 // ---- GPT -------------------------------------------------------------------------------------------------
 
-/// Where the three partitions go: boot, macOS, and the build area in what is left of `first..=end` (sectors).
-/// All on 1 MiB boundaries.
+/// Where the three partitions go: boot, macOS, and the build area, which takes the last part of macOS's space until the
+/// installation is finished. All on 1 MiB boundaries, inside `first..=end` (sectors).
 pub fn layout_in(first: u64, end: u64, layout: &Layout, unique: [[u8; 16]; 3], final_types: bool) -> Vec<GptPart> {
     let mib = MIB / SECTOR;
     let esp_first = first.div_ceil(mib) * mib;
     let esp_last = esp_first + layout.esp / SECTOR - 1;
     let mac_first = (esp_last + 1).div_ceil(mib) * mib;
-    let mac_last = mac_first + layout.macos / SECTOR - 1;
-    let work_first = (mac_last + 1).div_ceil(mib) * mib;
-    let work_last = (end + 1) / mib * mib - 1;
+    let work_last = mac_first + layout.macos / SECTOR - 1;
+    let work_first = work_last + 1 - layout.scratch / SECTOR;
+    let mac_last = if final_types { work_last } else { work_first - 1 };
+    debug_assert!(work_last <= end);
     // until the installation is verified nothing on the disk claims to be bootable
     let mut v = vec![
         GptPart { kind: if final_types { ESP_GUID } else { LINUX_GUID }, unique: unique[0], first: esp_first, last: esp_last, name: NAME_ESP },
@@ -127,7 +129,8 @@ const DM_DEV_REMOVE: libc::c_ulong = 0xC138_FD04;
 const DM_DEV_SUSPEND: libc::c_ulong = 0xC138_FD06;
 const DM_TABLE_LOAD: libc::c_ulong = 0xC138_FD09;
 
-fn dm(cmd: libc::c_ulong, name: &str, table: Option<(u64, &str, &str)>) -> Result<u64, String> {
+/// `table`: one line per target, each (sectors, target, parameters), one behind the other.
+fn dm(cmd: libc::c_ulong, name: &str, table: &[(u64, &str, &str)]) -> Result<u64, String> {
     assert_eq!(std::mem::size_of::<DmIoctl>(), 312);
     let ctl = OpenOptions::new().read(true).write(true).open("/dev/mapper/control").map_err(err("/dev/mapper/control"))?;
     let mut buf = vec![0u8; 312 + 4096];
@@ -137,15 +140,19 @@ fn dm(cmd: libc::c_ulong, name: &str, table: Option<(u64, &str, &str)>) -> Resul
     io.data_size = (312 + 4096) as u32;
     io.data_start = 312;
     io.name[..name.len()].copy_from_slice(name.as_bytes());
-    if let Some((sectors, target, params)) = table {
-        io.target_count = 1;
+    io.target_count = table.len() as u32;
+    let (mut start, mut at) = (0u64, 0usize);
+    for (sectors, target, params) in table {
+        let rest = &mut rest[at..];
         // dm_target_spec: start, length, status, next, type[16], then the parameters
-        rest[0..8].copy_from_slice(&0u64.to_le_bytes());
+        rest[0..8].copy_from_slice(&start.to_le_bytes());
         rest[8..16].copy_from_slice(&sectors.to_le_bytes());
         rest[24..24 + target.len()].copy_from_slice(target.as_bytes());
         rest[40..40 + params.len()].copy_from_slice(params.as_bytes());
         let next = (40 + params.len() + 1).div_ceil(8) * 8;
         rest[20..24].copy_from_slice(&(next as u32).to_le_bytes());
+        start += sectors;
+        at += next;
     }
     let r = unsafe { libc::ioctl(ctl.as_raw_fd(), cmd as libc::Ioctl, buf.as_mut_ptr()) };
     // the key was in that buffer
@@ -157,18 +164,32 @@ fn dm(cmd: libc::c_ulong, name: &str, table: Option<(u64, &str, &str)>) -> Resul
     Ok(dev)
 }
 
-/// Opens `part` as an encrypted device with a key that exists nowhere else, and returns the device to use. The mapping is
-/// made from the open partition's device number, not from a name that another drive could have by now.
+/// Opens `part` as an encrypted device with a key that exists nowhere else, and returns the device to use.
 fn crypt_open(part: &File, key: &[u8]) -> Result<PathBuf, String> {
-    let st = part.metadata().map_err(err("the build partition"))?;
-    use std::os::unix::fs::MetadataExt;
-    let (major, minor) = (libc::major(st.rdev()), libc::minor(st.rdev()));
     let sectors = blk_size(part)? / SECTOR;
     let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-    let params = format!("aes-xts-plain64 {hex} 0 {major}:{minor} 0 1 allow_discards");
-    let _ = dm(DM_DEV_REMOVE, DM_NAME, None);
-    dm(DM_DEV_CREATE, DM_NAME, None)?;
-    let r = dm(DM_TABLE_LOAD, DM_NAME, Some((sectors, "crypt", &params))).and_then(|_| dm(DM_DEV_SUSPEND, DM_NAME, None));
+    let params = format!("aes-xts-plain64 {hex} 0 {} 0 1 allow_discards", dev_number(part)?);
+    dm_open(DM_NAME, &[(sectors, "crypt", &params)])
+}
+
+/// The volume as large as it will be at the end: the macOS partition as it is now, and behind it, where the build area is
+/// until then, a stretch that fails every read and write. The core sizes the volume from this and leaves its end alone.
+fn volume_open(part: &File, tail: u64) -> Result<PathBuf, String> {
+    let front = format!("{} 0", dev_number(part)?);
+    dm_open(DM_VOLUME, &[(blk_size(part)? / SECTOR, "linear", &front), (tail / SECTOR, "error", "")])
+}
+
+/// A mapping is made from the open partition's device number, not from a name that another drive could have by now.
+fn dev_number(part: &File) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+    let rdev = part.metadata().map_err(err("the partition"))?.rdev();
+    Ok(format!("{}:{}", libc::major(rdev), libc::minor(rdev)))
+}
+
+fn dm_open(name: &str, table: &[(u64, &str, &str)]) -> Result<PathBuf, String> {
+    let _ = dm(DM_DEV_REMOVE, name, &[]);
+    dm(DM_DEV_CREATE, name, &[])?;
+    let r = dm(DM_TABLE_LOAD, name, table).and_then(|_| dm(DM_DEV_SUSPEND, name, &[]));
     match r {
         Ok(dev) => {
             // the device number as the kernel encodes it for user space: minor in the low 8 bits and from bit 20
@@ -178,7 +199,7 @@ fn crypt_open(part: &File, key: &[u8]) -> Result<PathBuf, String> {
             Ok(p)
         }
         Err(e) => {
-            let _ = dm(DM_DEV_REMOVE, DM_NAME, None);
+            let _ = dm(DM_DEV_REMOVE, name, &[]);
             Err(e)
         }
     }
@@ -267,10 +288,10 @@ fn open_partition(drives: &dyn Drives, path: &Path, disk: &Disk, how: &OpenOptio
     Ok(part)
 }
 
-/// Where the core may write the macOS volume.
+/// Where the core may write the macOS volume: a device as large as the finished partition.
 pub fn volume_target(target: &Target) -> Result<PathBuf, String> {
-    open_partition(&ThisPc, &target.macos_dev, &target.disk, OpenOptions::new().read(true))?;
-    Ok(target.macos_dev.clone())
+    let part = open_partition(&ThisPc, &target.macos_dev, &target.disk, OpenOptions::new().read(true))?;
+    volume_open(&part, target.layout.scratch)
 }
 
 // ---- the steps ---------------------------------------------------------------------------------------------
@@ -359,8 +380,17 @@ fn open_chosen(drives: &dyn Drives, disk: &Disk, place: &Place) -> Result<(Disk,
 }
 
 fn prepare_on(drives: &dyn Drives, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, DriveError> {
-    let (cur, dev) = open_chosen(drives, disk, place).map_err(DriveError::nothing_written)?;
     let size = disk.size;
+    // the last look before anything is written: a place that is too small must not cost anybody the drive's contents
+    let (room, need) = match place {
+        Place::Whole => (size, space_needed(true)),
+        Place::Beside(region) => (region.size, space_needed(false)),
+    };
+    let laid_out = layout.esp + layout.macos + if *place == Place::Whole { 4 * MIB } else { 0 };
+    if room < need || room < laid_out || layout.macos < MACOS_MIN || layout.scratch < SCRATCH_MIN {
+        return Err(DriveError::nothing_written(format!("there is not enough room: macOS needs {}, and there are {}. Nothing was changed", human_size(need), human_size(room))));
+    }
+    let (cur, dev) = open_chosen(drives, disk, place).map_err(DriveError::nothing_written)?;
     let r = random(64).map_err(DriveError::nothing_written)?;
     let unique: [[u8; 16]; 3] = [r[0..16].try_into().unwrap(), r[16..32].try_into().unwrap(), r[32..48].try_into().unwrap()];
     let numbers = match place {
@@ -469,6 +499,7 @@ fn prepare_on(drives: &dyn Drives, disk: &Disk, layout: Layout, place: &Place, n
 /// Gives up the build area of an installation that was stopped: its mounts, and its key. Safe to call when there is
 /// nothing to release.
 pub fn release_build_area() {
+    let _ = dm(DM_DEV_REMOVE, DM_VOLUME, &[]);
     let mounted = |p: &str| fs::read_to_string("/proc/mounts").unwrap_or_default().lines().any(|l| l.split(' ').nth(1) == Some(p));
     if mounted(ESP_MNT) {
         let _ = run("umount", &[ESP_MNT]).or_else(|_| run("umount", &["-l", ESP_MNT]));
@@ -476,7 +507,7 @@ pub fn release_build_area() {
     if mounted(WORK) {
         let _ = run("umount", &[WORK]).or_else(|_| run("umount", &["-l", WORK]));
     }
-    let _ = dm(DM_DEV_REMOVE, DM_NAME, None);
+    let _ = dm(DM_DEV_REMOVE, DM_NAME, &[]);
 }
 
 /// True when the encrypted build area that is open right now lives on a partition of this drive.
@@ -762,8 +793,9 @@ pub fn write_system(target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + 
         note(&format!("the volume is on the drive; {checked} of its {blocks} pieces were read back and match"));
     } else {
         // the core wrote the volume onto the partition itself (build --target) and read samples of it back; here it
-        // is only checked that an APFS container really starts there
-        let dst = open_partition(&ThisPc, &target.macos_dev, &target.disk, OpenOptions::new().read(true))?;
+        // is only checked that an APFS container really starts there, through the device it was written to: the
+        // partition's own page cache may still hold what was there before
+        let dst = File::open(volume_target(target)?).map_err(err("the macOS volume"))?;
         let mut head = [0u8; 4096];
         dst.read_exact_at(&mut head, 0).map_err(err("reading the macOS partition"))?;
         if &head[32..36] != b"NXSB" {
@@ -849,8 +881,9 @@ pub fn finish(target: &Target, ok: bool, note: Note) -> Result<(), String> {
         note("closing the build area");
         keep(run("umount", &[WORK]).or_else(|_| run("umount", &["-l", WORK])));
     }
+    let _ = dm(DM_DEV_REMOVE, DM_VOLUME, &[]);
     // with the mapping gone its key is gone: what the build left behind cannot be read by anyone
-    let _ = dm(DM_DEV_REMOVE, DM_NAME, None);
+    let _ = dm(DM_DEV_REMOVE, DM_NAME, &[]);
     let finished = finish_on(&ThisPc, target, ok, note);
     match first_error {
         Some(e) => Err(e),
@@ -894,7 +927,10 @@ fn finish_on(drives: &dyn Drives, target: &Target, ok: bool, note: Note) -> Resu
         // the same partitions with the same ids, now as what they are; the build area is not among them
         table.retype(target.unique[0], ESP_GUID);
         table.retype(target.unique[1], APFS_GUID);
-        table.remove(build.number);
+        // the volume was made for the space of both: macOS takes over the build area as its free space
+        if !table.absorb(target.unique[1], target.unique[2]) {
+            return Err("the build area does not follow the macOS partition any more".into());
+        }
         // only our three entries may differ from what was there: on a drive that keeps other systems, those are
         // what matters
         if !gpt::others_unchanged(&before, &table, &[esp.number, mac.number, build.number], &[]) {
@@ -1010,13 +1046,13 @@ mod tests {
             assert!(x.last <= sectors - 34);
         }
         assert_eq!((p[0].last - p[0].first + 1) * 512, ESP_SIZE);
-        assert_eq!((p[1].last - p[1].first + 1) * 512, l.macos);
-        assert!((p[2].last - p[2].first + 1) * 512 >= SCRATCH_SIZE - 4 * MIB, "the build area is as large as promised");
+        assert_eq!((p[2].last - p[1].first + 1) * 512, l.macos, "the build area is the end of macOS's space");
+        assert_eq!((p[2].last - p[2].first + 1) * 512, l.scratch, "the build area is as large as promised");
         // finished: two partitions, the same places and ids, their real types
         let f = layout_parts(sectors, &l, [[1; 16], [2; 16], [3; 16]], true);
         assert_eq!(f.len(), 2);
         assert_eq!((f[0].first, f[0].last, f[0].unique), (p[0].first, p[0].last, p[0].unique));
-        assert_eq!((f[1].first, f[1].last, f[1].unique), (p[1].first, p[1].last, p[1].unique));
+        assert_eq!((f[1].first, f[1].last, f[1].unique), (p[1].first, p[2].last, p[1].unique), "macOS gets the build area back");
         assert_eq!((f[0].kind, f[1].kind), (ESP_GUID, APFS_GUID));
         assert_ne!(p[0].kind, ESP_GUID, "nothing claims to be bootable before the end");
     }
@@ -1024,7 +1060,7 @@ mod tests {
     #[test]
     fn a_written_table_reads_back_as_valid_gpt() {
         let sectors = 2_000_000u64;
-        let l = Layout { esp: 200 * MIB, macos: 400 * MIB, scratch: 0 };
+        let l = Layout { esp: 200 * MIB, macos: 400 * MIB, scratch: 100 * MIB };
         let parts = layout_parts(sectors, &l, [[1; 16], [2; 16], [3; 16]], false);
         let (front, back) = gpt(sectors, [9; 16], &parts);
         assert_eq!(front.len(), 34 * 512);
@@ -1128,7 +1164,7 @@ mod tests {
 
     const UNIQUE: [[u8; 16]; 3] = [[1; 16], [2; 16], [3; 16]];
     fn small() -> Layout {
-        Layout { esp: 200 * MIB, macos: 400 * MIB, scratch: 0 }
+        layout_with(SIZE, Some(MACOS_MIN)).unwrap()
     }
     fn chosen() -> Disk {
         Disk { id: "sdx".into(), model: "T".into(), serial: "S1".into(), size: SIZE, bus: Bus::Sata, rotational: false, table: "GPT".into(), parts: vec![], systems: vec![], refusal: None, generation: "5".into(), loader: false, unrecognised: false }
@@ -1164,6 +1200,27 @@ mod tests {
         let f = OpenOptions::new().write(true).open(b.dir.join("sdx")).unwrap();
         f.write_all_at(&copy(ours.0).0, 0).unwrap();
         f.write_all_at(&copy(ours.1).1, (sectors - 33) * SECTOR).unwrap();
+    }
+
+    /// A place that is too small is refused before the first write, whatever the screens let through.
+    #[test]
+    fn a_place_that_is_too_small_is_refused_with_nothing_written() {
+        let disk = chosen();
+        let b = Bench::new("small", &disk, ("6", SIZE, "S1"));
+        let before = b.state("sdx");
+        let need = space_needed(false);
+        let mut thin = small();
+        thin.scratch = SCRATCH_MIN - GIB;
+        for (layout, place) in [
+            (small(), Place::Beside(Region { start: 2 * GIB, size: need - MIB, partition: None })),
+            (Layout { macos: MACOS_MIN + GIB, ..small() }, Place::Beside(Region { start: 2 * GIB, size: need, partition: None })),
+            (thin, Place::Whole),
+            (Layout { macos: SIZE, ..small() }, Place::Whole),
+        ] {
+            let e = prepare_on(&b, &disk, layout, &place, &|_| {}).err().expect("refused");
+            assert!(!e.written && e.text.contains("not enough room"), "{}", e.text);
+            assert!(b.state("sdx") == before, "the drive was written to");
+        }
     }
 
     #[test]
