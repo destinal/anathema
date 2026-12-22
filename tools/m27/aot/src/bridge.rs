@@ -489,6 +489,10 @@ const SSL_CIPHER: &[(&str, u8)] = &[
 
 /// Imports whose arguments or results differ between the two in a way of their own, and the runtime function for each
 const RT_FN: &[(&str, &str)] = &[
+    ("ffi_call", "aot_ffi_call"),
+    ("ffi_closure_alloc", "aot_ffi_closure_alloc"),
+    ("ffi_prep_cif", "aot_ffi_prep_cif"),
+    ("ffi_prep_cif_var", "aot_ffi_prep_cif_var"),
     ("thread_get_state", "aot_thread_get_state"),
 ];
 
