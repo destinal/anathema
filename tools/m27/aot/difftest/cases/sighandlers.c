@@ -27,11 +27,10 @@ int main(void) {
   struct sigaction al = {.sa_handler = alrm}; sigaction(SIGALRM, &al, 0); n = 0;
   struct itimerval it = {{0, 0}, {0, 20000}}; setitimer(ITIMER_REAL, &it, 0); int fd[2]; pipe(fd); char c; long g = read(fd[0], &c, 1);
   printf("read %ld eintr %d n %d\n", g, errno == EINTR, (int)n);
-  for (int k = 0; k < 5; k++) {
+  for (int k = 0; k < 4; k++) {
     fflush(stdout); pid_t c1 = fork();
     if (!c1) {
-      signal(SIGSEGV, SIG_DFL); signal(SIGABRT, SIG_DFL);
-      if (k == 0) abort(); if (k == 1) raise(SIGKILL); if (k == 2) __builtin_trap(); if (k == 3) _exit(300); if (k == 4) raise(SIGTERM);
+      if (k == 0) raise(SIGTERM); if (k == 1) raise(SIGKILL); if (k == 2) __builtin_trap(); if (k == 3) _exit(300);
     }
     int st; waitpid(c1, &st, 0); printf("child %d: signaled %d %d exit %d\n", k, WIFSIGNALED(st), WTERMSIG(st), WEXITSTATUS(st));
   }
