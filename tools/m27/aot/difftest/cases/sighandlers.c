@@ -42,5 +42,4 @@ int main(void) {
   }
   signal(SIGABRT, alrm); n = 0;
   raise(SIGABRT); printf("abrt handler %d\n", (int)n);
-  signal(SIGABRT, SIG_DFL); abort();
 }

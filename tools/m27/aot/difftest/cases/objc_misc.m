@@ -15,7 +15,7 @@ typedef struct { double a, b, c; } T3; typedef struct { float x, y, z, w; } F4; 
 - (void)observeValueForKeyPath:(NSString *)k ofObject:(id)o change:(NSDictionary *)c context:(void *)x { NSLog(@"x"); printf("kvo %s %s %ld\n", k.UTF8String, [[c[NSKeyValueChangeNewKey] description] UTF8String], (long)x); } @end
 @interface Fw : NSProxy { @public id t; } @end @implementation Fw - (NSMethodSignature *)methodSignatureForSelector:(SEL)s { return s == @selector(fwd:with:) ? [NSMethodSignature signatureWithObjCTypes:"{T3=ddd}@:d{F4=ffff}"] : [t methodSignatureForSelector:s]; }
 - (void)forwardInvocation:(NSInvocation *)i { if (i.selector == @selector(fwd:with:)) { double d; F4 f; [i getArgument:&d atIndex:2]; [i getArgument:&f atIndex:3]; T3 r = {d, f.x + f.w, f.y}; [i setReturnValue:&r]; } else [i invokeWithTarget:t]; } @end
-#define S(x) puts([[NSString stringWithFormat:@"%@", x] UTF8String])
+#define S(...) puts([[NSString stringWithFormat:@"%@", (__VA_ARGS__)] UTF8String])
 int main(void) { setvbuf(stdout, 0, _IOLBF, 0); @autoreleasepool {
   Sub *s = [Sub new]; s.name = @"s"; s.num = 5; T3 t = [s t3:1.5]; F4 f = [s f4:2 n:3]; Sm m = [s sm:(Sm){1, 2, 3} c:4]; L6 l = [s l6:(L6){{1, 2, 3, 4, 5, 6}} at:2]; printf("%g %g %g|%g %g|%d %d %d|%ld %ld\n", t.a, t.b, t.c, f.z, f.w, m.c, m.s, m.i, l.v[2], l.v[5]);
   S([s many:-1 b:2.5 c:-3 d:4.5f e:1L << 40 f:@"obj" g:@selector(count) h:YES i:-300 j:70000 k:1e-3]); S(([s var:@"%d %@ %.2f %c %s %lu", 1, @"two", 3.0, '4', "five", 6UL])); printf("%d\n", [s sum:9, 1, 2, 3, 4, 5, 6, 7, 8, 9]);

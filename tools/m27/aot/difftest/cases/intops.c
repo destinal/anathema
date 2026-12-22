@@ -6,12 +6,15 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #pragma clang fp exceptions(ignore)
 #define N __attribute__((noinline)) static
 static const int64_t V[] = {0, 1, -1, 2, 7, 31, 32, 63, 64, 127, 128, 255, 256, 32767, 32768, 65535, INT_MAX, INT_MIN, UINT_MAX, 1L << 32, INT64_MAX, INT64_MIN, 0x123456789abcdef0, 0x8000000080000000};
 static const double F[] = {0.0, -0.0, 0.5, -0.5, 1.5, 2.5, -2.5, 0.49999999999999994, 2147483647.5, -2147483648.5, 4294967295.5, 9.2233720368547758e18, -9.3e18, 1.9e19, 1e300, -1e300, INFINITY, -INFINITY, NAN, 1e-310, 5e-324, 16777217.0, 0x1.fffffffffffffp1023};
-static uint64_t h = 1469598103934665603u; static void H(uint64_t v) { h = (h ^ v) * 1099511628211u; h ^= h >> 29; }
-static void P(const char *n) { printf("%s %016llx\n", n, (unsigned long long)h); h = 1469598103934665603u; }
+// a hash per place in the source (its __COUNTER__), so that a difference names the instruction
+static uint64_t hs[400]; static void hh(int k, uint64_t v) { hs[k] = (hs[k] ^ v) * 1099511628211u; hs[k] ^= hs[k] >> 29; }
+#define H(v) hh(__COUNTER__, v)
+static void P(const char *n) { printf("%s", n); for (int k = 0; k < 400; k++) if (hs[k]) printf(" %d:%08x", k, (unsigned)(hs[k] ^ hs[k] >> 32)); puts(""); memset(hs, 0, sizeof hs); }
 static uint64_t db(double d) { union { double d; uint64_t u; } x = {d}; return d != d ? 1 : x.u; }
 N void divs(int64_t a, int64_t b) { H(__builtin_choose_expr(1, ({ int64_t q; __asm__("sdiv %0, %1, %2" : "=r"(q) : "r"(a), "r"(b)); q; }), 0)); H(({ uint64_t q; __asm__("udiv %0, %1, %2" : "=r"(q) : "r"(a), "r"(b)); q; })); H(({ uint32_t q; __asm__("sdiv %w0, %w1, %w2" : "=r"(q) : "r"(a), "r"(b)); q; })); H(({ uint32_t q; __asm__("udiv %w0, %w1, %w2" : "=r"(q) : "r"(a), "r"(b)); q; })); }
 #define OP2(o, w) { uint64_t r; __asm__(#o " %" #w "0, %" #w "1, %" #w "2" : "=r"(r) : "r"(a), "r"(b)); H(r); }

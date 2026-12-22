@@ -12,7 +12,7 @@ A case is a line of cases.txt or a file in cases/ with a line "difftest: ..." ne
   sdkmin=N        the deployment target (default 14)
   backends=...    only these
   known=ID:text   fails today, see KNOWN-ISSUES.md; reported as "known", and as "FIXED?" once it matches
-Compared: stdout, the exit code or signal. A native run that isn't the same twice is "unstable" and a bug of the case.
+Compared: stdout, the exit code or signal. guard.c, linked into every program, turns a crash into exit code 128 + signal. A native run that isn't the same twice is "unstable" and a bug of the case.
 On a mismatch the case is also built for x86_64 and run, which tells whether the difference is the translator's: "plain
 x86_64 = native" (m27aot is wrong), "= translated" (Rosetta, the x86_64 libraries or the platform differ), "neither".
 Needs the Command Line Tools only (python 3.9)."""
@@ -70,6 +70,12 @@ def sh(cmd, cwd=None):
     return r.stdout
 
 
+def guard(arch, d):
+    o = os.path.join(d, 'guard.o')
+    sh(['clang', '-target', arch + '-apple-macos11', '-w', '-O1', '-c', os.path.join(HERE, 'guard.c'), '-o', o])
+    return o
+
+
 def build(c, arch, d, libs_only=False):
     """The program for one architecture in d, its libraries beside it."""
     os.makedirs(d, exist_ok=True)
@@ -90,7 +96,7 @@ def build(c, arch, d, libs_only=False):
             sh([EXT[os.path.splitext(s)[1]]] + tgt + ['-w', '-O1', '-dynamiclib', s, '-install_name', '@rpath/' + n, '-o', o] + keep)
         link += ['-L', d, '-l' + stem]
     if libs_only: return None
-    objs = []
+    objs = [guard(arch, d)]
     for s in c.objs:
         o = os.path.join(d, os.path.basename(s) + '.o')
         sh(['clang'] + tgt + ['-w', '-O2', '-c', s, '-o', o])
@@ -104,7 +110,7 @@ def build(c, arch, d, libs_only=False):
 
 
 def translate(aot, rt, backend, exe, out, work, opt=None):
-    cmd = [aot, exe, '-o', out, '--work', work, '--backend', backend, '--jobs', '2']
+    cmd = [aot, exe, '-o', out, '--work', work, '--backend', backend, '--jobs', '1']
     if rt: cmd += ['--rt-objs', rt]
     log = sh(cmd).decode(errors='replace')
     shutil.rmtree(work, ignore_errors=True)
@@ -137,6 +143,8 @@ def diff(a, b, n=14):
         if len(d) > n:  # both sides of a long one
             minus, plus = [l for l in d if l[0] == '-'], [l for l in d if l[0] == '+']
             d = minus[:max(n // 2, n - len(plus))] + plus[:max(n // 2, n - len(minus))] + d[n:]
+        if x and y and len(x) == len(y) and max(map(len, x)) > 200:  # long lines: only the words that differ
+            d = ['%s: %s -> %s' % (p.split()[0], u, v) for p, q in zip(x, y) for u, v in zip(p.split(), q.split()) if u != v]
         out += ['  ' + l[:220] for l in d[:n]] + (['  ... %d more' % (len(d) - n)] if len(d) > n else [])
     return '\n'.join(out)
 

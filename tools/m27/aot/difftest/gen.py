@@ -337,7 +337,7 @@ class Test:
             with open(l + ext, 'w') as f: f.write(self.g.source(True))
             R.sh(cc + fl + [l + ext, '-dynamiclib', '-undefined', 'dynamic_lookup', '-install_name', '@rpath/libl.dylib', '-o', l])
             link = [l, '-Xlinker', '-rpath', '-Xlinker', '@executable_path']
-        R.sh(cc + fl + [p + ext, '-o', p] + link)
+        R.sh(cc + fl + [p + ext, R.guard('arm64', os.path.join(self.d, 'arm')), '-o', p] + link)
         want = R.run(p, timeout=20)
         if want[0] == 'timeout' or want[:2] != R.run(p, timeout=20)[:2]: return None
         try:
