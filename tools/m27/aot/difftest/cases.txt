@@ -4,7 +4,7 @@
 ../tests/crypto_test.c flags="-O1 -march=armv8.2-a+crypto+sha2+aes"
 ../tests/fixedpoint_test.c
 ../tests/flags_test.c
-../tests/go_resume_test.c expected=go_resume_test.expected known="built with apple's clang 21 it crashes in the pretend scheduler, cause not found"   # plays go's runtime: only the translation runs
+../tests/go_resume_test.c
 ../tests/gss_oid_test.c flags="-O1 -framework GSS"
 ../tests/mach_vm_map_test.c flags=-O2
 ../tests/midi_packets_test.c flags="-O1 -framework CoreMIDI -framework CoreFoundation"
