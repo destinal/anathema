@@ -5,6 +5,8 @@
 # welcome, a crash dialog) can take the keyboard focus at any time. The host clicks Control Center, Notification Center
 # and the widgets while this runs (walk.txt has the times).
 D=$(dirname "$0"); L="$D/walk.txt"; IDLE2=${1:-300}
+# the sudo ticket for collect.sh and shutdown, from the password census_vm.py left on the data disk
+sudo -S -v < "$D/pw" 2>/dev/null; rc=$?; rm -f "$D/pw"
 caffeinate -d -i -t 7200 &
 # keep the sudo ticket of this terminal fresh for the collection at the end
 ( while sleep 60; do sudo -n -v 2>/dev/null; done ) &
@@ -17,7 +19,7 @@ app() { # app NAME [URL-or-file] [SECONDS]
     [ "$1" = Finder ] || osascript -e "tell application \"$1\" to quit" >/dev/null 2>&1 || log "quit failed $1"
     sleep 5
 }
-log "walk start"
+log "walk start (sudo rc=$rc)"
 printf 'crash census test document\n' > "$HOME/Documents/crash-census.txt"
 app Finder
 app Safari https://example.com

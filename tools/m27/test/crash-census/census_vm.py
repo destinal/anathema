@@ -73,6 +73,8 @@ for line in subprocess.run(["mdir", "-b", "-i", img, "::/"], capture_output=True
 for f in ("walk.sh", "collect.sh"):
     sh("mcopy", "-o", "-i", img, str(HERE / "guest" / f), f"::/{f}")
 password = Path(a.password_file).read_text().strip()
+# for walk.sh's `sudo -S -v`; walk.sh deletes it right after
+sh("mcopy", "-o", "-i", img, str(Path(a.password_file).resolve()), "::/pw")
 
 espdisk, rootboot = [], ",bootindex=0"
 if a.esp:
@@ -212,8 +214,9 @@ try:
     q.key("ret"); time.sleep(3)
     shot("terminal")
     vol = f"/Volumes/{a.volume}"
-    q.type("sudo -v", 0.12); q.key("ret"); time.sleep(4)
-    q.type(password); q.key("ret"); time.sleep(4)
+    # one line, nothing typed after it: under load the shell can come up after the typing, and a typed `sudo -v`
+    # then threw the password and the next line away (sudo flushes the terminal's input before it asks); walk.sh
+    # takes the password from the data disk itself
     q.type(f"sh {vol}/walk.sh {a.idle2} &", 0.12); q.key("ret")
     note("walk.sh started")
     # walk.sh opens 11 apps at about 45 s each (App Store last, 90 s); Control Center and Notification Center are
