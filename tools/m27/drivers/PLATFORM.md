@@ -73,9 +73,11 @@ only, so some do it: VectorKit died with it in every map. The loader hooks `user
 (`crates/anathema-xboot/src/ssealign.rs`), and `AnathemaACPIPlatform/ssealign` carries the access out with the program's own
 rights. Everything else faults as before.
 
-- Off with boot-arg `anssealign=0` or `sudo sysctl kern.anssealign=0`; `sysctl kern.anssealign_count` counts the accesses.
-- The kernel log names each program that does it (`AnathemaSSE: ...`). For a program made by m27aot check the address: a stack
-  the translator left 8 bytes off no longer crashes at the first `movaps`, it only shows up there.
+- Boot-arg `anssealign`, or `sudo sysctl kern.anssealign=`: 1 (default) carries out all, 2 all but those on the thread's stack,
+  0 none. `kern.anssealign_count` and `kern.anssealign_stack` count.
+- The kernel log names each program that does it (`AnathemaSSE: ...`). An operand on the stack mostly means a translator bug
+  that left the stack 8 bytes off: those are logged apart ("stack off by 8, likely a translator bug", with image and offset).
+  Test runs should use 2, so that such bugs still crash.
 - Not covered: VEX forms (`vmovaps`), `fxsave`, `cmpxchg16b`, MMX destinations, `fs:`/`gs:` operands.
 - Tests: `ssealign/tests/run.sh` (x86_64 Linux) compares every instruction with the processor and fuzzes the decoder.
 
