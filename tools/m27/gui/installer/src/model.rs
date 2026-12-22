@@ -639,12 +639,25 @@ impl Versions {
 }
 
 // ---- account ---------------------------------------------------------------------------------------------
+/// The tick on the account screen, and the warning it opens. Draft legal text for the owner's and aiyan's review.
+pub const IDENTITY_TICK: &str = "Generate a hardware identity (for software testing)";
+pub const IDENTITY_CAPTION: &str = "Generate a hardware identity?";
+pub const IDENTITY_WARNING: [&str; 4] = [
+    "When this is on, the installer generates a hardware identity for the installed system: a serial number, a board serial and similar values. They are presented to software running on the system, including network services.",
+    "It is for software testing purposes only. Using it may violate the terms of service of the services you use. The values are random and are not taken from any real device, but they could by chance match one.",
+    "By turning it on, you take on all responsibility for enabling and using it. The Anathema project accepts no liability for its use.",
+    "You can leave it off: the system then reports its own values. Choose Cancel to keep it off.",
+];
+pub const IDENTITY_CONFIRM: &str = "I understand, turn it on";
+
 #[derive(Clone, Debug, Default)]
 pub struct Account {
     pub full_name: String,
     pub user: String,
     pub password: String,
     pub keyboard: String,
+    /// generate a hardware identity for the installed system (off unless ticked and the warning confirmed)
+    pub identity: bool,
 }
 
 // ---- installation ----------------------------------------------------------------------------------------

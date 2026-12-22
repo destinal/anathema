@@ -931,7 +931,7 @@ impl App {
         }
         if !self.account_sent {
             self.account_sent = true;
-            self.backend.send(Cmd::InstallAccount(Account { full_name: self.full_name.trim().to_string(), user: self.user.clone(), password: self.password.clone(), keyboard: self.layout_id.clone() }));
+            self.backend.send(Cmd::InstallAccount(Account { full_name: self.full_name.trim().to_string(), user: self.user.clone(), password: self.password.clone(), keyboard: self.layout_id.clone(), identity: self.identity }));
         }
         self.go(Screen::Install);
     }
@@ -976,6 +976,16 @@ impl App {
             });
         });
         w::tick(ui, &mut self.show_password, "Show the passwords");
+        // off by default; turning it on goes through the warning (Dialog::Identity), turning it off does not
+        let mut want = self.identity;
+        if w::tick(ui, &mut want, IDENTITY_TICK).clicked() {
+            if want {
+                let now = ui.input(|i| i.time);
+                self.open(Dialog::Identity, now);
+            } else {
+                self.identity = false;
+            }
+        }
         w::rule(ui);
         let name = crate::keymap::find(&self.layout_id).map(|l| l.name).unwrap_or("English (US)");
         ui.horizontal(|ui| {

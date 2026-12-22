@@ -42,6 +42,7 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 
 ### 2026-12-21
 
+- Identity (branch agent/installer-identity, draft PR, needs owner + aiyan sign-off on the legal text): the PC's network ports (every PCI network function not behind Thunderbolt) are now marked `built-in`, so IOBuiltin is Yes and the first one is the primary interface, as on a real machine (it was No on en0). And an opt-in, off-by-default tick in the graphical installer, behind a warning the user must confirm, generates a random hardware identity once per install (`\anathema\xmacid`: model, board-id, serial, board serial, ROM), which the loader and AnathemaACPIPlatform present on every start; off changes nothing. Relaxes no security check. Unit and UI tests pass; not yet booted in a VM.
 - AnathemaFB takes QEMU's virtio-gpu without boot args (`anfb=0` turns it off) and turns its 3D side on when the device offers VIRGL (`anvgpu3d=0` turns it off); Intel, stdvga and other displays stay opt-in with `anfb`, NVIDIA stays with NVClean. 26C62 QEMU: Venus device with no args gave AnathemaFB, 3D published (capsets 1,2,4), `anvgpu-remap-test` PASS, desktop; `anfb=0` and stdvga stay on IONDRVFramebuffer; `anvgpu3d=0` and plain virtio-vga give display only; all reached the desktop. No macOS security check is relaxed; the 3D user client is now reachable by default on a virtio-gpu with 3D, behind the same root / WindowServer / console-user check.
 
 ### 2026-12-20

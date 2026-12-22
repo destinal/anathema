@@ -147,7 +147,7 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.app.full_name = "Ada Lovelace".into();
         st.app.user = "ada".into();
         if account {
-            st.app.backend.send(Cmd::InstallAccount(Account { full_name: "Ada Lovelace".into(), user: "ada".into(), password: "analytical".into(), keyboard: "gb".into() }));
+            st.app.backend.send(Cmd::InstallAccount(Account { full_name: "Ada Lovelace".into(), user: "ada".into(), password: "analytical".into(), keyboard: "gb".into(), identity: false }));
         }
         Ok(())
     };
@@ -446,7 +446,7 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.app.backend.send(Cmd::InstallStart { disk: d, licence_sha256: sha, macos: None, place: Place::Beside(r) });
         st.app.full_name = "Ada Lovelace".into();
         st.app.user = "ada".into();
-        st.app.backend.send(Cmd::InstallAccount(Account { full_name: "Ada Lovelace".into(), user: "ada".into(), password: "analytical".into(), keyboard: "gb".into() }));
+        st.app.backend.send(Cmd::InstallAccount(Account { full_name: "Ada Lovelace".into(), user: "ada".into(), password: "analytical".into(), keyboard: "gb".into(), identity: false }));
         st.app.screen = Screen::Install;
         st.wait("the end", |s| s.install.phase == Phase::Done)?;
         st.wait("the copy of the log", |s| s.install.log_copy.is_some())

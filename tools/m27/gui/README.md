@@ -71,6 +71,28 @@ The fake core (`installer/src/bin/anathema-fake-core.rs`) takes the real core's 
 streams recorded from real runs (`fakecore/*.rec`, made by `fakecore/make-recordings.py`). Its licence text,
 limitation list and sample PC are the shared mock's (`apps/shared/mock`).
 
+## Generated hardware identity (optional, off by default)
+
+The account screen has a tick, "Generate a hardware identity (for software testing)". It is off unless the user
+turns it on, and turning it on first shows this warning, which must be confirmed (Cancel or Escape leave it off):
+
+> When this is on, the installer generates a hardware identity for the installed system: a serial number, a board
+> serial and similar values. They are presented to software running on the system, including network services.
+> It is for software testing purposes only. Using it may violate the terms of service of the services you use. The
+> values are random and are not taken from any real device, but they could by chance match one. By turning it on,
+> you take on all responsibility for enabling and using it. The Anathema project accepts no liability for its use.
+> You can leave it off: the system then reports its own values. Choose Cancel to keep it off.
+
+On: once, at the end of the build, the installer makes random values (`crates/anathema-xboot/src/macid.rs`: a model,
+its board-id, a serial number, a board serial and a ROM value, in the documented field layout of such values) and
+writes them to the boot partition as `anathema/xmacid`. The loader reads that file on every start, so the values stay
+the same across starts; delete the file to go back. They are random, never copied from a real machine, and nothing
+checks them against any server. Because they are random, a collision with a real device cannot be ruled out, which
+is part of why this is opt-in. Off: nothing is generated or written, and the system reports what it always did (no
+serial number, model Anathema1,1).
+
+Either way, and with no option, the PC's own network ports are marked built-in (IOBuiltin), as on a real machine.
+
 ## The debug port
 
 Off unless the PC is started with `anathema.debug=PORT,TOKEN` or `anathema.debug=IP:PORT,TOKEN` on the kernel

@@ -905,3 +905,92 @@ fn a_pc_without_a_stick_finishes_all_the_same() {
     assert!(matches!(i.log_copy, Some(Err(_))));
     assert!(log_text(&st).contains("the log could not be copied to the installer's USB drive"));
 }
+
+/// From the disk screen to a filled-in account, without pressing Install.
+fn erase_and_fill_account(st: &mut Stage) {
+    assert!(st.click("500 GB Samsung drive"));
+    assert!(st.click("Install…"));
+    st.step_dt(vec![], 2.5);
+    assert!(st.click("Erase and install"));
+    assert_eq!(st.app.screen, Screen::Account);
+    assert!(st.click("Full name"));
+    st.type_text("Ada Lovelace");
+    assert!(st.click("Password"));
+    st.type_text(PASSWORD);
+    assert!(st.click("Repeat password"));
+    st.type_text(PASSWORD);
+}
+
+fn identity_files(st: &Stage) -> Vec<Option<String>> {
+    st.sim.identity_files.lock().unwrap().clone()
+}
+
+#[test]
+fn the_hardware_identity_is_off_and_cancel_keeps_it_off() {
+    let mut st = stage("speed=900");
+    to_disk_screen(&mut st);
+    erase_and_fill_account(&mut st);
+    assert!(!st.app.identity, "off by default");
+    assert!(st.click(IDENTITY_TICK));
+    assert_eq!(st.app.dialog, Dialog::Identity, "ticking opens the warning first");
+    assert!(!st.app.identity);
+    assert!(st.click("Cancel"));
+    assert_eq!(st.app.dialog, Dialog::None);
+    assert!(!st.app.identity, "Cancel leaves it unticked");
+    // Escape is a Cancel too
+    assert!(st.click(IDENTITY_TICK));
+    st.key(Key::Escape, 0.1);
+    assert_eq!(st.app.dialog, Dialog::None);
+    assert!(!st.app.identity);
+    assert!(st.click("Install"));
+    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    assert_eq!(st.app.backend.state(|s| s.install.phase), Phase::Done);
+    assert_eq!(identity_files(&st), vec![None], "off writes nothing");
+    assert!(!log_text(&st).contains("hardware identity was written"));
+}
+
+#[test]
+fn a_confirmed_hardware_identity_is_written_to_the_boot_files() {
+    let mut st = stage("speed=900");
+    to_disk_screen(&mut st);
+    erase_and_fill_account(&mut st);
+    assert!(st.click(IDENTITY_TICK));
+    // a hasty second click cannot confirm the warning
+    assert!(!st.click(IDENTITY_CONFIRM) || !st.app.identity);
+    st.step_dt(vec![], 2.5);
+    assert!(st.click(IDENTITY_CONFIRM));
+    assert!(st.app.identity);
+    assert_eq!(st.app.dialog, Dialog::None);
+    // unticking needs no warning, ticking again does
+    assert!(st.click(IDENTITY_TICK));
+    assert!(!st.app.identity && st.app.dialog == Dialog::None);
+    assert!(st.click(IDENTITY_TICK));
+    st.step_dt(vec![], 2.5);
+    assert!(st.click(IDENTITY_CONFIRM));
+    assert!(st.click("Install"));
+    st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+    assert_eq!(st.app.backend.state(|s| s.install.phase), Phase::Done);
+    let files = identity_files(&st);
+    assert_eq!(files.len(), 1);
+    let id = anathema_xboot::macid::MacId::parse(files[0].as_deref().expect("the file")).expect("well formed");
+    assert_eq!(id.model.id, "iMac20,1");
+    let log = log_text(&st);
+    assert!(log.contains("warning confirmed on the screen") && log.contains("hardware identity was written"), "{log}");
+    // the values themselves stay out of the log
+    assert!(!log.contains(&id.serial) && !log.contains(&id.mlb));
+}
+
+#[test]
+fn every_installation_gets_its_own_identity() {
+    let dir = std::env::temp_dir().join(format!("anx-identity-{}", std::process::id()));
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    anathema_installer::backend::write_identity(&a).unwrap();
+    anathema_installer::backend::write_identity(&b).unwrap();
+    let read = |d: &std::path::Path| std::fs::read_to_string(d.join("esp/anathema/xmacid")).unwrap();
+    let (ta, tb) = (read(&a), read(&b));
+    let (ia, ib) = (anathema_xboot::macid::MacId::parse(&ta).unwrap(), anathema_xboot::macid::MacId::parse(&tb).unwrap());
+    assert_ne!(ia.serial, ib.serial);
+    assert_ne!(ia.mlb, ib.mlb);
+    assert_ne!(ia.rom, ib.rom);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

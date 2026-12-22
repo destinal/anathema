@@ -1098,12 +1098,43 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
         return Err("build".into());
     }
 
+    // the generated hardware identity: only when it was ticked and its warning confirmed; otherwise nothing is
+    // written and the installed system reports its own values
+    if account.identity {
+        write_identity(&out).map_err(|e| fail("write", format!("The hardware identity could not be written: {e}."), ""))?;
+        sh.log("info", "a generated hardware identity was written to the boot partition (anathema/xmacid), as asked for on the screen");
+    }
+
     // 5. onto the disk
     run.begin("write");
     sh.platform.write_system(&target, &out, &|done, total| run.progress("write", done, total, "bytes"), &note).map_err(|e| fail("write", format!("Writing macOS to the drive failed: {e}."), "The drive may be faulty."))?;
     teardown_ok(sh, &target).map_err(|e| fail("write", format!("The drive could not be finished: {e}."), ""))?;
     run.end("write");
     Ok(())
+}
+
+/// Makes a new random hardware identity and puts it among the boot files (`esp/anathema/xmacid` of the core's output),
+/// where the loader reads it on every start. Random numbers from the kernel; the values are checked before they go.
+pub fn write_identity(out: &std::path::Path) -> Result<(), String> {
+    use anathema_xboot::macid::{generate, MacId, IMAC20_1};
+    let mut failed = false;
+    let mut next = || {
+        let mut b = [0u8; 8];
+        let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), 8, 0) };
+        failed |= n != 8;
+        u64::from_le_bytes(b)
+    };
+    let id = generate(&IMAC20_1, &mut next);
+    if failed {
+        return Err("no random numbers".into());
+    }
+    let text = id.render();
+    if MacId::parse(&text).as_ref() != Some(&id) {
+        return Err("the values came out malformed".into());
+    }
+    let dir = out.join("esp/anathema");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("xmacid"), text).map_err(|e| e.to_string())
 }
 
 /// Copies the log onto the installer's USB drive, once an installation ended (done, stopped or failed) or the PC is
