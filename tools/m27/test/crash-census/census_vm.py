@@ -295,6 +295,9 @@ dd = out / "data"
 dd.mkdir(exist_ok=True)
 cp = subprocess.run(["mcopy", "-s", "-n", "-i", img, "::/", str(dd)], capture_output=True, text=True)
 result["mcopy_rc"] = cp.returncode
+if (dd / "pw").exists():   # walk.sh deletes it; a run that never got there leaves it
+    (dd / "pw").unlink()
+    subprocess.run(["mdel", "-i", img, "::/pw"], capture_output=True)
 result["events"] = events
 result["collected"] = (dd / "out" / "done.txt").exists()
 (out / "run.json").write_text(json.dumps(result, indent=1))
