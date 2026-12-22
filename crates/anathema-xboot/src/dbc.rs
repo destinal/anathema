@@ -737,7 +737,10 @@ unsafe fn source(p: *const Pump, i: usize) -> (u64, u64, u64, u64) {
 #[inline(always)]
 unsafe fn collect<H: Hw>(h: &mut H, p: *mut Pump, all: bool) {
     let mut i = 0;
-    while i < 3 {
+    // the panic text only from the flush hooks: while the kernel saves it to NVRAM the buffer holds a packed copy, and
+    // a kprintf in that moment gets here too
+    let sources = if all { 3 } else { 2 };
+    while i < sources {
         let (data, len, at, waiting) = source(p, i);
         let read = (&raw mut (*p).read).cast::<u64>().add(i);
         let partial = (&raw mut (*p).partial).cast::<u64>().add(i);
@@ -872,6 +875,8 @@ pub const POLL_HOOKS: &[&str] = &[
 /// Where a panic or a restart passes: everything that is left goes out.
 pub const FLUSH_HOOKS: &[&str] = &[
     "_DebuggerWithContext",
+    // the panic text is complete here; this packs it in place for NVRAM
+    "_paniclog_flush_internal",
     "_kdp_raise_exception",
     "_panic_spin_forever",
     "_halt_all_cpus",

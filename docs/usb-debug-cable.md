@@ -6,10 +6,12 @@ specification section 7.6): with a USB 3 debug cable between two computers, the 
 other one as a small USB device. The loader uses it to send its own output, and then the kernel's log from the kernel's
 first steps on, a panic's text included.
 
-**Status:** checked with host tests against a simulated controller, not yet on hardware with a cable.
+**Status:** works in QEMU with a test-only model of the capability (26C62 kernel: the log from its first line, an early
+panic with its whole backtrace). Not yet tried on hardware with a cable.
 
 It is off unless you ask for it, and it only sends. The PC being tested accepts nothing over the cable: the pipe in
-that direction never gets a buffer.
+that direction never gets a buffer. Switched on, it shows the kernel's log, kernel addresses included, to whoever holds
+the other end.
 
 ## What you need
 
@@ -65,6 +67,8 @@ way.
   is switched off, the kernel is not changed, and the boot goes on as without the file.
 - If both computers were on before the cable's port was switched to debug, the link can be stuck. Pull the cable and
   put it back.
+- `loader output only, the kernel cannot reach the controller`: the firmware put the controller's registers above the
+  memory the kernel maps (RAM size plus 4 GiB). Look for "Above 4G decoding" in the firmware setup and switch it off.
 - With a kernel collection so large that the log area is off (`LOG AREA OFF`), only the loader's output is sent.
 
 ## How it works

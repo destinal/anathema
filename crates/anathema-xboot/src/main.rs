@@ -1672,7 +1672,8 @@ mod uefi_app {
         com1("anathema-xboot: ");
         com1(msg);
         com1("\n");
-        boot::stall(core::time::Duration::from_micros(10_000_000));
+        usb_debug::pause(10_000);
+        usb_debug::finish(false);
         Status::LOAD_ERROR
     }
 

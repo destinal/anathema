@@ -602,6 +602,10 @@ mod kernel {
         k.log("last words");
         k.s.panic_text[..9].copy_from_slice(b"panic(cpu");
         k.s.panic[1] += 9;
+        // a line of the log while the panic text is not to be read (packed for NVRAM)
+        k.s.pump.next = 0;
+        k.pump(false);
+        assert_eq!(k.s.pump.read[2], 0);
         k.s.pump.lock = 1;
         k.s.pump.ticks_per_ms = 1000;
         k.pump(true);
