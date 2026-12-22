@@ -82,7 +82,7 @@ struct ana_args {
 #define ANA_SAMPLER_PLAIN 0     // the client's sampler, compare disabled
 #define ANA_SAMPLER_COMPARE 1   // with the client's compare function
 #define ANA_SAMPLER_INTEGER 2   // nearest filters, integer border colour (integer textures)
-#define ANA_SAMPLER_UNCLAMPED 3 // + one of the above: without the LOD clamps (explicit-LOD samples ignore them in Metal)
+#define ANA_SAMPLER_UNCLAMPED 3 // + one of the above: without the LOD clamps (for calculate_unclamped_lod only: Apple's GPUs clamp explicit levels too)
 
 #ifdef __cplusplus
 static_assert(sizeof(ana_args) == ANA_ARGS_SIZE, "ana_args layout");

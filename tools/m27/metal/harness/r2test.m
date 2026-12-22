@@ -823,8 +823,8 @@ static void textureCases(void)
 		BOOL l1OK = near4(o, 10 / 255.f, 20 / 255.f, 30 / 255.f, 40 / 255.f, 1e-6f);
 		*(float *)lb.contents = 0;
 		ok = runKernel(k, MTLSizeMake(4, 1, 1), @[t], @[clamped], @[out, ub, lb]) && ok;
-		BOOL cOK = near4(o + 4, 1, 0, 0, 1, 1e-6f); // lodMinClamp 1 does not apply to level(0)
-		result("tex-sample", ok && nOK && lOK && l1OK && cOK, @"nearest %d linear %d level(1) %d explicit level ignores lodMinClamp %d (centre linear %.4f %.4f %.4f)", nOK,
+		BOOL cOK = near4(o + 4, 10 / 255.f, 20 / 255.f, 30 / 255.f, 40 / 255.f, 1e-6f); // lodMinClamp 1 applies to level(0) (seen on an M5)
+		result("tex-sample", ok && nOK && lOK && l1OK && cOK, @"nearest %d linear %d level(1) %d explicit level obeys lodMinClamp %d (centre linear %.4f %.4f %.4f)", nOK,
 		       lOK, l1OK, cOK, o[8], o[9], o[10]);
 	}
 	// constexpr samplers: linear clamp, pixel coordinates, repeat (02 §7.7, 03 §11.2-11.3)

@@ -718,8 +718,6 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 		levelMode = constInt(lodModeV) != 0; // 0: bias (implicit LOD in fragments), 1: level
 	bool explicitLod = tn.grad ? false : (levelMode || stage != Stage::Fragment);
 	uint32_t variant = compare ? ANA_SAMPLER_COMPARE : k != 'f' ? ANA_SAMPLER_INTEGER : ANA_SAMPLER_PLAIN;
-	if (explicitLod && !gather && !tn.grad)
-		variant += ANA_SAMPLER_UNCLAMPED;
 	Id it = imageType(k, compare ? 1 : 0, false, tn.dim, tn.arrayed);
 	Id img = loadImage(tex, false, it, keyOf(it), nu);
 	Id si = b.op(spv::OpSampledImage, b.tSampledImage(it), {img, loadSampler(smp, variant, snu)});
