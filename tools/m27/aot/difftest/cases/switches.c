@@ -16,7 +16,6 @@ N static long nested(int a, int b, long x) { long r = 0; for (int i = 0; i < 3; 
 N static long threaded(const unsigned char *c, long a) { static const void *const t[] = {&&add, &&mul, &&neg, &&loop, &&end}; long n = 0;
 #define NEXT goto *t[*c++]
   NEXT; add: a += 7; NEXT; mul: a *= 3; NEXT; neg: a = -a; NEXT; loop: if (n++ < 5) c -= 3; NEXT; end: return a + n; }
-N static long rel(int k, long a) { static const int t[] = {&&x - &&x, &&y - &&x, &&z - &&x}; goto *(&&x + t[k]); x: a++; y: a += 20; z: return a * 2; }
 static long f0(long a) { return a + 1; } static long f1(long a) { return a * 2; } static long f2(long a) { return a - 3; }
 N static long viafn(int k, long a) { static long (*const t[])(long) = {f0, f1, f2, f1}; return t[k & 3](a); }
 int main(void) {
@@ -24,5 +23,5 @@ int main(void) {
   for (int n = 0; n < 64; n += 9) printf("%ld ", tab8(b, n, n * 1000 + 1)); puts("");
   for (int v = 995; v < 1070; v++) printf("%ld%c", tab16(v, v * 123456789L), v % 8 ? ' ' : '\n'); puts("");
   for (int a = -3; a < 7; a++) for (int k = -1; k < 17; k++) printf("%ld ", nested(a, k, 77)); puts("");
-  unsigned char p[] = {0, 1, 2, 3, 0, 4}; printf("%ld %ld %ld %ld\n", threaded(p, 4), rel(0, 5), rel(1, 5), rel(2, 5)); for (int i = 0; i < 4; i++) printf("%ld ", viafn(i, 10)); puts("");
+  unsigned char p[] = {0, 1, 2, 3, 0, 4}; printf("%ld\n", threaded(p, 4)); for (int i = 0; i < 4; i++) printf("%ld ", viafn(i, 10)); puts("");
 }

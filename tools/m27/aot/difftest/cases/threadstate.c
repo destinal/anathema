@@ -1,6 +1,6 @@
 // difftest: flags=-O1
 // E6: thread_get_state/thread_set_state with arm64's flavors, and task_info flavors that differ (E10). (The page size
-// is not compared: 4096 under Rosetta.)
+// is not compared: 4096 under Rosetta. Nor is the pc, an address in the translated code.)
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -17,7 +17,7 @@ int main(void) {
   int r = thread_get_state(th, ARM_THREAD_STATE64, (thread_state_t)&s, &n);
   unsigned long pc = __darwin_arm_thread_state64_get_pc(s), sp = __darwin_arm_thread_state64_get_sp(s);
   char *top = pthread_get_stackaddr_np(t); size_t sz = pthread_get_stacksize_np(t);
-  printf("get %d count %d of %d pc in spin %d sp in stack %d\n", r, n, (int)ARM_THREAD_STATE64_COUNT, pc - (unsigned long)spin < 256, (char *)sp <= top && (char *)sp > top - sz);
+  printf("get %d count %d of %d pc %d sp in stack %d\n", r, n, (int)ARM_THREAD_STATE64_COUNT, pc != 0, (char *)sp <= top && (char *)sp > top - sz);
   arm_unified_thread_state_t u; memset(&u, 0, sizeof u); n = ARM_UNIFIED_THREAD_STATE_COUNT;
   r = thread_get_state(th, ARM_THREAD_STATE, (thread_state_t)&u, &n); printf("unified %d count %d flavor %d\n", r, n, u.ash.flavor);
   arm_neon_state64_t v; n = ARM_NEON_STATE64_COUNT; r = thread_get_state(th, ARM_NEON_STATE64, (thread_state_t)&v, &n); printf("neon %d count %d\n", r, n);

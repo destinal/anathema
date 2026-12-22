@@ -1,4 +1,4 @@
-// difftest: flags="-O1 -framework GSS -framework Kerberos -w"
+// difftest: flags="-O1 -framework GSS -framework Kerberos -w" known="E7:oid sets and krb5 structs of the library are not converted"
 // E7: OID sets a program walks and builds itself, OIDs the library returns, and krb5 structs, all packed on x86_64.
 #include <GSS/GSS.h>
 #include <Kerberos/krb5.h>

@@ -614,8 +614,7 @@ extern const u8 aot_stubs_lo[], aot_stubs_hi[]; /* the entry stubs of this image
 typedef struct { u32 off, stub; } aot_noroom_ent;
 extern const aot_noroom_ent aot_noroom[];
 extern const u32 aot_nnoroom;
-static void aot_sigill(int sig, siginfo_t *si, void *uc_) {
-    _STRUCT_X86_THREAD_STATE64 *r = &aot_real_uc(uc_)->uc_mcontext->__ss;
+static int aot_noroom_go(_STRUCT_X86_THREAD_STATE64 *r) {
     u64 off = r->__rip - IMG(0);
     u32 lo = 0, hi = aot_nnoroom;
     while (lo < hi) {
@@ -635,8 +634,12 @@ static void aot_sigill(int sig, siginfo_t *si, void *uc_) {
             aot_crash_line(b, k);
         }
         r->__rip = (u64)aot_stubs_lo + aot_noroom[lo].stub;
-        return;
+        return 1;
     }
+    return 0;
+}
+static void aot_sigill(int sig, siginfo_t *si, void *uc_) {
+    if (aot_noroom_go(&aot_real_uc(uc_)->uc_mcontext->__ss)) return;
     signal(sig, SIG_DFL);
     aot_crash(sig, si, uc_);
 }
@@ -903,6 +906,8 @@ static __attribute__((noinline)) void enter_signal(cpu_t *c, eframe *f) {
      * walk along the frame records works. */
     arm_context ac;
     ucontext_t *uc = (ucontext_t *)f->gpr[2];
+    /* a program's own SIGILL handler hears nothing of an entry without room */
+    if (uc && f->gpr[0] == SIGILL && aot_noroom_go(&uc->uc_mcontext->__ss)) return;
     if (uc) {
         memset(&ac, 0, sizeof ac);
         ac.real = uc;
@@ -938,6 +943,7 @@ static __attribute__((noinline)) void enter_signal(cpu_t *c, eframe *f) {
         r->__rdi = c->x[0], r->__rsi = c->x[1], r->__rdx = c->x[2], r->__rcx = c->x[3], r->__r8 = c->x[4], r->__r9 = c->x[5];
         r->__rsp = ((r->__rsp - 128 - 64) & ~15ull) - 24; /* x6, x7 and no return address: like the arm lr, it is not used */
         ((u64 *)r->__rsp)[0] = 0, ((u64 *)r->__rsp)[1] = c->x[6], ((u64 *)r->__rsp)[2] = c->x[7];
+        memcpy((u8 *)&uc->uc_mcontext->__fs + 168, c->v, 8 * 16); /* __fpu_xmm0 and on */
         r->__rip = ac.mc.ss.pc;
         return;
     }
