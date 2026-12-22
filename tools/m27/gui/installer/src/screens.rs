@@ -816,7 +816,7 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
                     });
                 }
                 // what each piece of the drive is, why it isn't offered, and how to make room
-                if (selected || !ok) && offer_details(d) && w::link(ui, room_link(d)).clicked() {
+                if selected && offer_details(d) && w::link(ui, room_link(d)).clicked() {
                     room = Some(d.clone());
                 }
                 if (d.is_unfinished() || d.stopped_beside()) && matches!(d.refusal, None | Some(Refusal::InUse)) && w::link(ui, "Start over…").clicked() {
@@ -865,7 +865,10 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
     /// Every piece of a drive with the reason it isn't offered, and the way to make room.
     pub(crate) fn room_dialog(&mut self, ctx: &egui::Context, escape: bool, d: &Disk) {
         let mut close = escape;
-        w::modal(ctx, "room", "Room for macOS on this drive", 680.0, |ui| {
+        // on a small screen the text scrolls, and Close stays where it can be reached
+        let tallest = ctx.content_rect().height() - 176.0;
+        w::modal(ctx, "room", "Room for macOS on this drive", 760.0, |ui| {
+            egui::ScrollArea::vertical().max_height(tallest).min_scrolled_height(tallest).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = S8;
             w::text(ui, Type::Item, INK, d.friendly());
             if let Some(why) = say::no_room(d) {
@@ -910,6 +913,7 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
                     }
                 }
             }
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let r = w::button(ui, Btn::Primary, "Close", true);
                 if self.take_focus("Close") {
@@ -1410,12 +1414,13 @@ fn lower_first(s: &str) -> String {
 }
 
 pub fn part_label(p: &Part) -> String {
+    let kind = if p.kind == "Microsoft basic data" { "Windows data" } else { p.kind.as_str() };
     let what = if !p.label.is_empty() && !p.fs.is_empty() {
         format!("{} ({})", p.label, p.fs)
     } else if !p.fs.is_empty() {
-        format!("{} ({})", if p.kind.is_empty() { "A section" } else { &p.kind }, p.fs)
+        format!("{} ({})", if p.kind.is_empty() { "A section" } else { kind }, p.fs)
     } else if !p.kind.is_empty() {
-        p.kind.clone()
+        kind.to_string()
     } else {
         format!("Section {} of the drive", p.number)
     };

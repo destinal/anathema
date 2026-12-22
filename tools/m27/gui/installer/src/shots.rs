@@ -420,7 +420,7 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
     // why a drive or a part of it isn't offered, and how to make room
     shot("20l-disk-no-room", "", &|st| pick(st, "nvme0n1").map(|_| ()))?;
     shot("20m-disk-reasons", "reasons", &|st| pick(st, "sda").map(|_| ()))?;
-    for (name, scenario, id) in [("20n-room-windows", "", "nvme0n1"), ("20o-room-bitlocker", "reasons", "nvme0n1"), ("20p-room-linux", "reasons", "sda"), ("20q-room-old-table", "reasons", "sdb"), ("20r-room-too-small", "", "sdc"), ("20s-room-whats-there", "room", "nvme0n1")] {
+    for (name, scenario, id) in [("20n-room-windows", "", "nvme0n1"), ("20o-room-bitlocker", "reasons", "nvme0n1"), ("20p-room-linux", "reasons", "sda"), ("20q-room-old-table", "reasons", "sdb"), ("20s-room-whats-there", "room", "nvme0n1")] {
         shot(name, scenario, &|st| {
             pick(st, id)?;
             let d = st.app.backend.state(|s| s.disks.iter().find(|d| d.id == id).cloned()).ok_or("no such drive")?;

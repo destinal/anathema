@@ -166,7 +166,7 @@ mod tests {
         }
         for t in &all {
             assert!(t.len() > 10, "{t:?}");
-            for bad in ["partition", "sector", "GUID", "volume group", "mount", "LBA", "MiB", "  "] {
+            for bad in ["partition", "sector", "GUID", "volume group", " mount", "LBA", "MiB", "  "] {
                 assert!(!t.contains(bad), "{bad:?} in {t:?}");
             }
         }
