@@ -8,6 +8,7 @@ A case is a line of cases.txt or a file in cases/ with a line "difftest: ..." ne
   lib=SRC:NAME    a dylib the program links, built for both architectures: the translated program gets the x86_64 one
   xlib=SRC:NAME   the same, but the translated program gets the arm64 one translated too
   obj=SRC         one more object file
+  expected=FILE   what to print, for a program that means nothing natively
   sdkmin=N        the deployment target (default 14)
   backends=...    only these
   known=ID:text   fails today, see KNOWN-ISSUES.md; reported as "known", and as "FIXED?" once it matches
@@ -26,6 +27,7 @@ class Case:
         self.src = src
         self.name = os.path.splitext(os.path.basename(src))[0]
         self.flags, self.libs, self.objs, self.min, self.backends, self.known = None, [], [], '14', None, None
+        self.expected = None
         for w in shlex.split(spec):
             k, _, v = w.partition('=')
             if k == 'flags': self.flags = shlex.split(v)
@@ -36,6 +38,7 @@ class Case:
             elif k == 'sdkmin': self.min = v
             elif k == 'backends': self.backends = v.split(',')
             elif k == 'known': self.known = v
+            elif k == 'expected': self.expected = os.path.join(os.path.dirname(src), v)
             else: raise SystemExit('%s: unknown field %r' % (src, w))
 
 
@@ -67,7 +70,7 @@ def sh(cmd, cwd=None):
     return r.stdout
 
 
-def build(c, arch, d):
+def build(c, arch, d, libs_only=False):
     """The program for one architecture in d, its libraries beside it."""
     os.makedirs(d, exist_ok=True)
     swift = c.src.endswith('.swift')
@@ -86,6 +89,7 @@ def build(c, arch, d):
                     or (i and lang[i - 1] == '-framework')]
             sh([EXT[os.path.splitext(s)[1]]] + tgt + ['-w', '-O1', '-dynamiclib', s, '-install_name', '@rpath/' + n, '-o', o] + keep)
         link += ['-L', d, '-l' + stem]
+    if libs_only: return None
     objs = []
     for s in c.objs:
         o = os.path.join(d, os.path.basename(s) + '.o')
@@ -140,8 +144,9 @@ def one(c, aot, rt, backends, top):
     todo = [b for b in backends if not c.backends or b in c.backends]
     try:
         arm = build(c, 'arm64', os.path.join(d, 'arm'))
-        want = run(arm)
-        again = run(arm)
+        if c.expected:
+            with open(c.expected, 'rb') as f: want = again = (0, f.read(), b'')
+        else: want, again = run(arm), run(arm)
     except Fail as e:
         return [(c, '-', 'build', str(e))]
     if want[:2] != again[:2]:
@@ -154,7 +159,7 @@ def one(c, aot, rt, backends, top):
             for s, n, xl in c.libs:
                 if xl: translate(aot, rt, b, os.path.join(d, 'arm', n), os.path.join(x, n), os.path.join(d, 'w-' + b))
                 else:
-                    if not os.path.exists(os.path.join(d, 'x86', c.name)): build(c, 'x86_64', os.path.join(d, 'x86'))
+                    if not os.path.exists(os.path.join(d, 'x86', n)): build(c, 'x86_64', os.path.join(d, 'x86'), True)
                     shutil.copy(os.path.join(d, 'x86', n), x)
             log = translate(aot, rt, b, arm, os.path.join(x, c.name), os.path.join(d, 'w-' + b))
         except Fail as e:

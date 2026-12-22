@@ -4,7 +4,7 @@
 ../tests/crypto_test.c flags="-O1 -march=armv8.2-a+crypto+sha2+aes"
 ../tests/fixedpoint_test.c
 ../tests/flags_test.c
-../tests/go_resume_test.c
+../tests/go_resume_test.c expected=go_resume_test.expected   # plays go's runtime: only the translation runs
 ../tests/gss_oid_test.c flags="-O1 -framework GSS"
 ../tests/mach_vm_map_test.c flags=-O2
 ../tests/midi_packets_test.c flags="-O1 -framework CoreMIDI -framework CoreFoundation"
@@ -27,7 +27,7 @@
 ../tests/valist_test.c flags="-O1 -framework CoreFoundation"
 ../tests/variadic_xlib_test.c xlib=variadic_xlib_lib.c:libvxlib.dylib
 ../tests/vinterp_test.c
-../tests/csig_db_test.m flags="-O2 -framework Foundation -framework AVFoundation"
+../tests/csig_db_test.m flags="-O2 -framework Foundation -framework AVFoundation -framework MapKit -framework CoreText -framework CoreMedia -framework CoreLocation"
 ../tests/objc_class_variadic_test.m flags="-O1 -framework Foundation" lib=objc_class_variadic_lib.m:libocv.dylib
 ../tests/objc_format_test.m flags="-O1 -framework Foundation" lib=objc_format_lib.m:libfl.dylib
 ../tests/objc_msgsend_pointer_test.m flags="-O1 -framework Foundation -framework AppKit"
@@ -46,4 +46,4 @@
 ../tests/cxx_wstring_test.cpp flags="-O1 -std=c++17"
 ../tests/long_double_test.cpp flags="-O1 -std=c++17"
 ../tests/regarg_swift_test.swift obj=regarg_swift_regs.c
-../tests/swift_pk_test.swift lib=swift_pk_lib.swift:libPK.dylib
+../tests/swift_pk_test.swift lib=swift_pk_lib.swift:libPK.dylib known="A8:a swift library no table knows"
