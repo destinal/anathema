@@ -1607,9 +1607,93 @@ void aot_ssl_cipher(cpu_t *c, u64 target, u32 how) {
 /* libffi: FFI_DEFAULT_ABI is FFI_SYSV (1) on arm64 and FFI_UNIX64 (2) on x86_64, where 1 is the first invalid one:
  * ffi_prep_cif failed with FFI_BAD_ABI and the call went through an empty cif. An ffi_closure is larger on x86_64, and
  * programs pass their own sizeof. */
+typedef struct ffi_type { size_t size; u16 align, type; struct ffi_type **elements; } ffi_type;
+typedef struct { /* as both sides have it, and arm64's one field more */
+    u32 abi, nargs;
+    ffi_type **args, *ret;
+    u32 bytes, flags, nfixed /* 0: not variadic */;
+} ffi_cif;
 void aot_ffi_prep_cif(cpu_t *c, u64 target) {
-    if (!aot_is_entry(target) && (u32)c->x[1] == 1) c->x[1] = 2;
+    if (!aot_is_entry(target)) {
+        if ((u32)c->x[1] == 1) c->x[1] = 2;
+        ((ffi_cif *)c->x[0])->nfixed = 0;
+    }
     aot_call_generic(c, target);
+}
+void aot_ffi_prep_cif_var(cpu_t *c, u64 target) {
+    ffi_cif *f = (ffi_cif *)c->x[0];
+    u32 n = (u32)c->x[2];
+    aot_ffi_prep_cif(c, target);
+    if (!aot_is_entry(target)) f->nfixed = n;
+}
+static void ffi_aty(const ffi_type *f, aty *t) {
+    static const struct { u8 kind, size, sgn; } k[] = {
+        {K_VOID, 0, 0}, {K_INT, 4, 1}, {K_FLOAT, 4, 0}, {K_DOUBLE, 8, 0}, {K_DOUBLE, 8, 0}, {K_INT, 1, 0}, {K_INT, 1, 1}, {K_INT, 2, 0},
+        {K_INT, 2, 1}, {K_INT, 4, 0}, {K_INT, 4, 1}, {K_INT, 8, 0}, {K_INT, 8, 1}, {K_STRUCT, 0, 0}, {K_INT, 8, 0}, {K_STRUCT, 0, 0},
+    };
+    memset(t, 0, sizeof *t);
+    if (f->type >= sizeof k / sizeof *k) { t->bad = 1; return; }
+    t->kind = k[f->type].kind;
+    t->size = t->align = k[f->type].size;
+    t->sgn = k[f->type].sgn;
+    if (t->kind != K_STRUCT) return;
+    u16 off = 0;
+    t->align = 1;
+    for (int i = 0; f->elements && (f->type == 15 ? i < 2 : f->elements[i] != NULL); i++) { /* 15: complex, one element */
+        aty e;
+        ffi_aty(f->elements[f->type == 15 ? 0 : i], &e);
+        t->bad |= e.bad;
+        off = (u16)((off + e.align - 1) & ~(e.align - 1));
+        if (e.kind == K_STRUCT)
+            for (int n = 0; n < e.nleaf; n++) add_leaf(t, off + e.l[n].off, e.l[n].kind, e.l[n].size);
+        else
+            add_leaf(t, off, e.kind, (u8)e.size);
+        off += e.size;
+        if (e.align > t->align) t->align = e.align;
+    }
+    t->size = (u16)((off + t->align - 1) & ~(t->align - 1));
+}
+/* ffi_call to a translated function: x86_64's libffi would pass structs, narrow stack arguments, variadic ones and the
+ * address of a struct result by its own convention, and the entry of a function doesn't know what comes. */
+void aot_ffi_call(cpu_t *c, u64 target) {
+    ffi_cif *f = (ffi_cif *)c->x[0];
+    u64 fn = c->x[1], *ret = (u64 *)c->x[2];
+    void **av = (void **)c->x[3];
+    void (*own)(cpu_t *, u32);
+    u32 entry;
+    if (aot_is_entry(target) || !(aot_is_entry(fn) || aot_find_fn(fn, &own, &entry))) {
+        aot_call_generic(c, target);
+        return;
+    }
+    aty rt;
+    ffi_aty(f->ret, &rt);
+    u64 sp = c->sp, need = 0, x8 = (u64)ret;
+    for (u32 i = 0; i < f->nargs; i++) need += (f->args[i]->size + 31) & ~15ull;
+    if (ty_unusable(&rt) || sp - 2 * need - 1024 < c->stack_lo + 65536) {
+        aot_err("m27aot: ffi_call with a signature that does not fit\n");
+        abort();
+    }
+    u64 scratch = (sp - 128) & ~15ull;
+    c->sp = (scratch - 2 * need) & ~15ull; /* the arguments, above them the copies of large structs */
+    armcur a = {0, 0, c->sp};
+    for (u32 i = 0; i < f->nargs; i++) {
+        aty t;
+        ffi_aty(f->args[i], &t);
+        if (f->nfixed && i >= f->nfixed) a.ngrn = a.nsrn = 8, a.nsaa = (a.nsaa + 7) & ~7ull;
+        arm_write(c, &a, &t, av[i], &scratch);
+    }
+    c->x[8] = x8;
+    aot_icall(c, fn);
+    c->sp = sp;
+    if (CEXC(c) || !ret || rt.kind == K_VOID) return;
+    if (rt.kind == K_INT) { /* widened to an ffi_arg */
+        u64 v = 0;
+        memcpy(&v, &c->x[0], rt.size);
+        if (rt.sgn) v = (u64)((i64)(v << (64 - 8 * rt.size)) >> (64 - 8 * rt.size));
+        *ret = v;
+    } else if (rt.size <= 16 || rt.nleaf <= 4) {
+        arm_get_ret(c, &rt, (u8 *)ret, x8);
+    }
 }
 void aot_ffi_closure_alloc(cpu_t *c, u64 target) {
     if (!aot_is_entry(target)) c->x[0] += 64;

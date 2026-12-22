@@ -16,6 +16,7 @@
 #include <cstdlib>
 [[noreturn]] void aot_cxx_throw(const char *what, ...);
 [[noreturn]] void aot_cxx_abort(const char *func);
+namespace std { using ::aot_cxx_abort; }
 #define _LIBCPP_VERBOSE_ABORT(...) ::aot_cxx_throw(__VA_ARGS__)
 #define abort() aot_cxx_abort(__func__) // Apple's length_error and out_of_range call plain abort()
 #include <cerrno>
