@@ -19,11 +19,10 @@ swiftc -O -swift-version 5 -suppress-warnings -D LIVE -target arm64-apple-macos1
 "$w/arm64/oracle" say "$w/said.txt"
 "$aot" "$w/arm64/oracle" -o "$w/x86_64/oracle" --work "$w/work" --rt-objs "$rt" --backend cranelift 2>&1 | grep -v 'patched\|have no room\|wrote' | sort | uniq -c | tail -12
 codesign -s - -f "$w/x86_64/oracle" 2>/dev/null
-# outside: the program's own types left alone, its witnesses as they are; wrapped: as the runtime hooks do it
 # the program's witnesses called by native code; once more with the compact value witnesses that Apple's own programs are built with
 for d in doors doorscvw; do
-    f=; [ $d = doorscvw ] && f="-target arm64-apple-macos26 -Xfrontend -enable-layout-string-value-witnesses -Xfrontend -enable-layout-string-value-witnesses-instantiation"
-    swiftc -O -swift-version 5 -suppress-warnings -target arm64-apple-macos14 $f -module-name doors -import-objc-header "$here/bridge.h" "$here/doors.swift" \
+    t=14 f=; [ $d = doorscvw ] && t=26 f="-enable-experimental-feature LayoutStringValueWitnesses -enable-experimental-feature LayoutStringValueWitnessesInstantiation -Xfrontend -enable-layout-string-value-witnesses -Xfrontend -enable-layout-string-value-witnesses-instantiation -Xfrontend -force-struct-type-layouts"
+    swiftc -O -swift-version 5 -suppress-warnings -target arm64-apple-macos$t $f -module-name doors -import-objc-header "$here/bridge.h" "$here/doors.swift" \
         -I "$w/arm64" -L "$w/arm64" -lSee -Xlinker -rpath -Xlinker @executable_path -o "$w/arm64/$d" || continue
     "$w/arm64/$d" > "$w/$d.want"
     "$aot" "$w/arm64/$d" -o "$w/x86_64/$d" --work "$w/work.$d" --rt-objs "$rt" --backend cranelift 2>&1 | grep 'swift functions\|convert values' || true
@@ -34,15 +33,6 @@ for d in doors doorscvw; do
     M27AOT_SWIFT_LAYOUT=0 "$w/x86_64/$d" x86 2>/dev/null | diff "$w/$d.want" - | grep -c '^<' | sed 's/$/ lines wrong with the hooks off/' || true
 done
 # outside: the program's own types left alone, its witnesses as they are; wrapped: as the runtime hooks do it
-# the program's witnesses called by native code
-swiftc -O -swift-version 5 -suppress-warnings -target arm64-apple-macos14 -module-name doors -import-objc-header "$here/bridge.h" "$here/doors.swift" \
-    -I "$w/arm64" -L "$w/arm64" -lSee -Xlinker -rpath -Xlinker @executable_path -o "$w/arm64/doors"
-"$w/arm64/doors" > "$w/doors.want"
-"$aot" "$w/arm64/doors" -o "$w/x86_64/doors" --work "$w/work2" --rt-objs "$rt" --backend cranelift 2>&1 | grep 'swift functions'
-codesign -s - -f "$w/x86_64/doors" 2>/dev/null
-SWL_BT=1 M27AOT_SWIFT_LAYOUT=vv "$w/x86_64/doors" x86 > "$w/doors.got" 2> "$w/doors.err" || true
-if diff "$w/doors.want" "$w/doors.got"; then echo "doors: all $(wc -l < "$w/doors.want") lines as native arm64"; else echo "doors: WRONG"; tail -30 "$w/doors.err"; fi
-M27AOT_SWIFT_LAYOUT=0 "$w/x86_64/doors" x86 2>/dev/null | diff "$w/doors.want" - | grep -c '^<' | sed 's/$/ lines wrong with the hooks off/' || true
 for m in outside wrapped; do
     [ $m = outside ] && on=0 || on=1
     echo "== $m"; : > "$w/$m.log"

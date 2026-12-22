@@ -3886,11 +3886,6 @@ pub fn bridges(
                 let a = b.k32(args as i64);
                 b.call("aot_gss_oid", &[I64, I64, I32], None, &[b.c, t, a]);
             }),
-            Kind::SwiftIn(how) => Box::new(move |b, _| {
-                let t = b.slot(&ts);
-                let a = b.k32(how as i64);
-                b.call("aot_call_swiftin", &[I64, I64, I32], None, &[b.c, t, a]);
-            }),
             Kind::SwiftXi(how) => Box::new(move |b, _| {
                 let t = b.slot(&ts);
                 let a = b.k32(how as i64);

@@ -27,23 +27,3 @@ S("$sSH13_rawHashValue4seedS2i_tFTq", "SH", 'b', ".", '-', "")
 S("$ss12IdentifiableP2id2IDQzvgTq", "s12Identifiable", 'b', "", 'A', "2ID")
 S("$sSE6encode2toys7Encoder_p_tKFTq", "SE", 'b', ".", '-', "")
 S("$sSe4fromxs7Decoder_p_tKcfCTq", "Se", '-', ".", 'S', "")
-// Native functions that translated code hands such values to, or gets them from.
-//   J(function, self, arguments, result, metadata)
-// self: 'b' if it is the address of a value whose type is the metadata (N), else '-'. Arguments: '.' one register, '0' '1' '2'
-// the address of a value of that type parameter, 'a' 'b' 'c' an escaping closure (two registers) that returns a 0, 1, 2 in
-// memory, 'A' one that gets the address of a 0. Result: a type parameter in memory, or '-'. metadata, after the arguments:
-// T the type parameters' own, N that of the generic struct, which holds them.
-J("$s7SwiftUI7AnyViewVyACxcAA0D0RzlufC", '-', "0", '-', 'T')
-J("$s7SwiftUI13AnyShapeStyleVyACxcAA0dE0RzlufC", '-', "0", '-', 'T')
-J("$s7SwiftUI7ForEachVA2A4ViewR0_rlE_2id7contentACyxq_q0_Gx_s7KeyPathCy7ElementQzq_Gq0_AKctcfC", '-', "..c", '-', 'T')
-J("$s7SwiftUI7ForEachVAA7Element_2IDQZRs_AA4ViewR0_s12IdentifiableADRpzrlE_7contentACyxq_q0_Gx_q0_AIctcfC", '-', ".b", '-', 'T')
-J("$s7SwiftUI14GeometryReaderV7contentACyxGxAA0C5ProxyVc_tcfC", '-', "a", '-', 'T')
-J("$s7SwiftUI12TimelineViewVA2A0D0R_rlE_7contentACyxq_Gx_q_AC7ContextVyxq__GctcfC", '-', ".b", '-', 'T')
-J("$s7SwiftUI7BindingV3get3setACyxGxyc_yxctcfC", '-', "aA", '-', 'T')
-J("$s7SwiftUI7BindingV12wrappedValuexvg", 'b', "", '0', 'N')
-J("$s7SwiftUI7BindingV12wrappedValuexvs", 'b', "0", '-', 'N')
-J("$s7SwiftUI5StateV12wrappedValuexvg", 'b', "", '0', 'N')
-J("$s7SwiftUI5StateV12wrappedValuexvs", 'b', "0", '-', 'N')
-J("$s7SwiftUI9LazyStateV12wrappedValuexvg", 'b', "", '0', 'N')
-J("$s7SwiftUI9LazyStateV12wrappedValuexvs", 'b', "0", '-', 'N')
-J("$s7SwiftUI12GestureStateV12wrappedValuexvg", 'b', "", '0', 'N')

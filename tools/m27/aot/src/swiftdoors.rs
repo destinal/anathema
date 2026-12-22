@@ -44,16 +44,6 @@ fn sigs() -> Vec<&'static str> {
     include_str!("../rt/aot_swsigs.h").lines().filter_map(|l| l.strip_prefix("S(\"")?.split('"').next()).collect()
 }
 
-/// The line of the J list in aot_swsigs.h for a native function that gets or gives values of a generic type.
-pub fn native_call(name: &str) -> Option<u32> {
-    if std::env::var_os("M27AOT_NO_SWIFTDOORS").is_some() {
-        return None;
-    }
-    let n = name.trim_start_matches('_');
-    let mut l = include_str!("../rt/aot_swsigs.h").lines().filter_map(|l| l.strip_prefix("J(\"")?.split('"').next());
-    l.position(|s| s == n).map(|k| k as u32)
-}
-
 /// The runtime's witnesses for types that the compiler describes with a layout string (compact value witnesses). They are x86
 /// code, but read the arm64 compiler's string: link.rs binds a table's slot to the wrapper in aot_swhook.c instead, which
 /// converts around the call. The names are (slot, x86 function) there.

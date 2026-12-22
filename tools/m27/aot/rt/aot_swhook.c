@@ -32,18 +32,8 @@ enum { D_IB, D_DE, D_IC, D_AC, D_IT, D_AT, D_GS, D_SS, D_GT, D_PJ, D_IN, D_COPIE
 typedef struct { const char *req, *proto; char self; const char *args; char result; const char *assoc; } swsig;
 static const swsig sigs[] = {
 #define S(...) {__VA_ARGS__},
-#define J(...)
 #include "aot_swsigs.h"
 #undef S
-#undef J
-};
-typedef struct { const char *name; char self; const char *args; char result, md; } swcall;
-static const swcall calls[] = {
-#define S(...)
-#define J(...) {__VA_ARGS__},
-#include "aot_swsigs.h"
-#undef S
-#undef J
 };
 
 // ---- counters, for `notifyutil -g` from outside ----
@@ -209,18 +199,17 @@ static u32 md_flags(const void *md) { u32 f; memcpy(&f, ((const u8 *const *)md)[
 // The arm64 form of a value that the callee only reads or consumes, in a temporary: its owner may be reading it meanwhile. A
 // value that can't be moved (weak references: their address is registered) is changed where it is and put back (undo).
 typedef struct { void *v; const void *md; int undo, from; u64 *arg; void *at; } view;
-#define VIEW(w, m, a) VIEW_AS(w, m, a, SWL_X86)
-#define VIEW_AS(w, m, a, side) do { \
+#define VIEW(w, m, a) do { \
         const swl_type *t_ = swl_type_of(&env, m); \
         view *w_ = &(w); \
-        w_->v = (void *)*(a), w_->md = (m), w_->undo = 0, w_->from = (side), w_->arg = (a), w_->at = w_->v; \
+        w_->v = (void *)*(a), w_->md = (m), w_->undo = 0, w_->from = SWL_X86, w_->arg = (a), w_->at = w_->v; \
         if (swl_is_same(t_)) count(N_SKIPPED); \
-        else if (md_flags(m) & NOT_BITWISE_TAKABLE) convert(m, w_->v, side), w_->undo = 1; \
+        else if (md_flags(m) & NOT_BITWISE_TAKABLE) convert(m, w_->v, SWL_X86), w_->undo = 1; \
         else { \
             size_t n_ = swl_size(t_); \
             void *p_ = n_ <= 4096 ? __builtin_alloca_with_align(n_ + 16, 128) : (w_->undo = 2, malloc(n_ + 16)); \
             if (!p_) abort(); \
-            memcpy(p_, w_->v, n_), convert(m, p_, side), w_->at = p_, *w_->arg = (u64)p_; \
+            memcpy(p_, w_->v, n_), convert(m, p_, SWL_X86), w_->at = p_, *w_->arg = (u64)p_; \
         } \
     } while (0)
 static void unview(view *w) {
@@ -372,66 +361,6 @@ static void door(cpu_t *c, eframe *f) {
     const aot_swdoor *d = &aot_swdoors[f->entry >> 48];
     if (d->op < D_NVW) own_witness(c, f, (int)d->op);
     else witness(c, f, d);
-}
-// ---- closures of the program that native code keeps and calls later ----
-// The context native code gets is a Swift object of ours, which owns the closure's own one.
-#define SWIFTCC __attribute__((swiftcall))
-typedef struct { const void *isa; u64 refs; const void *fn; void *ctx; const void *result, *arg; } closure;
-static void (*sw_release)(void *);
-static void (*sw_dealloc)(void *, size_t, size_t);
-static void *(*sw_alloc)(const void *, size_t, size_t);
-SWIFTCC static void closure_gone(__attribute__((swift_context)) closure *k) {
-    sw_release(k->ctx);
-    sw_dealloc(k, sizeof *k, 7);
-}
-// a heap local variable's metadata, as the Swift compiler makes them: destroyer, witness table; kind, first capture, layout
-static struct { void *destroy; const void *vwt; u64 kind; u32 first, zero; const void *layout; } closure_md = {(void *)closure_gone, NULL, 0x400, 16, 0, NULL};
-
-typedef SWIFTCC void closure_fn(__attribute__((swift_indirect_result)) void *, u64, u64, u64, u64, u64, u64, __attribute__((swift_context)) void *);
-SWIFTCC static void closure_call(__attribute__((swift_indirect_result)) void *out, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5,
-                                 __attribute__((swift_context)) closure *k) {
-    view w;
-    if (k->arg) VIEW(w, k->arg, &a0);
-    ((closure_fn *)k->fn)(out, a0, a1, a2, a3, a4, a5, k->ctx);
-    if (k->arg) unview(&w);
-    if (k->result) convert(k->result, out, SWL_ARM);
-}
-
-static void wrap_closure(u64 *a, const void *result, const void *arg) {
-    if (swl_is_same(swl_type_of(&env, result ? result : arg))) { count(N_SKIPPED); return; }
-    if (!sw_alloc) {
-        *(void **)&sw_release = dlsym(RTLD_DEFAULT, "swift_release"), *(void **)&sw_dealloc = dlsym(RTLD_DEFAULT, "swift_deallocObject");
-        closure_md.vwt = dlsym(RTLD_DEFAULT, "$sBoWV");
-        *(void **)&sw_alloc = dlsym(RTLD_DEFAULT, "swift_allocObject");
-    }
-    closure *k = sw_alloc(&closure_md.kind, sizeof *k, 7);
-    k->fn = (const void *)a[0], k->ctx = (void *)a[1], k->result = result, k->arg = arg;
-    a[0] = (u64)closure_call, a[1] = (u64)k;
-}
-
-// A call of native function `target`, line `how` of the J list.
-void aot_call_swiftin(cpu_t *c, u64 target, u32 how) {
-    const swcall *s = &calls[how];
-    if (aot_is_entry(target) || !started()) { aot_call_generic(c, target); return; }
-    u32 n = 0, nv = 0;
-    for (const char *p = s->args; *p; p++) n += 1 + ((*p >= 'a' && *p <= 'c') || *p == 'A');
-    const void *type[3] = {0}, *self = NULL;
-    for (u32 i = 0; i < 3; i++) type[i] = (const void *)(s->md == 'T' && n + i < 8 ? c->x[n + i] : 0);
-    if (s->md == 'N') self = (const void *)c->x[n], type[0] = ((const void *const *)self)[2]; // kind, descriptor, arguments
-    view w[8], me;
-    u64 *a = c->x;
-    for (const char *p = s->args; *p; p++, a++) {
-        if (*p >= '0' && *p <= '2') { VIEW_AS(w[nv], type[*p - '0'], a, SWL_ARM); nv++; }
-        if (*p >= 'a' && *p <= 'c') wrap_closure(a, type[*p - 'a'], NULL), a++;
-        if (*p == 'A') wrap_closure(a, NULL, type[0]), a++;
-    }
-    u64 x20 = c->x[20];
-    void *out = (void *)c->x[8];
-    if (s->self == 'b') VIEW_AS(me, self, &c->x[20], SWL_ARM);
-    aot_call_generic(c, target);
-    if (s->self == 'b') unview(&me), c->x[20] = x20;
-    while (nv--) unview(&w[nv]);
-    if (s->result != '-') convert(type[s->result - '0'], out, SWL_X86);
 }
 
 __attribute__((constructor)) static void install(void) { aot_sw_door = door; }
