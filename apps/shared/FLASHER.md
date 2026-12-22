@@ -77,6 +77,12 @@ time it is plugged in) before anything on it is changed. The same handle is clea
 that takes over the name at any moment is not touched. A drive without a serial number has to be the only removable one
 plugged in, and two drives with the same number are both refused.
 
+Every drive gets a partition table of its own: random disk and partition ids, and the second table at the end of the
+drive. Everything else is the image, byte for byte. (Windows takes the second of two disks with one id offline, and the
+ids in the image are the same for a whole release.) A drive that Windows keeps offline or read-only is brought back
+before it is cleared; `error` code `offline` means that it stayed so, and nothing was written. If Windows takes it offline
+after a good write, that is a `warn`.
+
 With `--macos` checking the copy takes minutes too, so `write` first lists the drives and takes hold of the picked one,
 then checks the image and the whole copy, and only then does the above. The handle it opens must also have 512-byte
 sectors and room for both before it is cleared. It gets the image, is read back, gets the copy and then the partition
