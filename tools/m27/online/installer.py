@@ -34,10 +34,14 @@ ROOT_MAX = 512 * GIB
 # "peak scratch" so this can be checked against real runs.
 SCRATCH = 60 * GIB
 MIN_DISK = ESP + ROOT_MIN + SCRATCH + 2 * GIB
+# The names our partitions carry from the moment they are made. The unfinished-install eraser only recognises these.
+PART_NAMES = ("Anathema EFI", "Anathema macOS", "Anathema build")
 WORK = Path("/run/anathema")
 MAPPER = "/dev/mapper/ana-build"
 CLANG = "/usr/bin/clang-19"
 LOG = Path("/run/anathema-install.log")
+LOADER_TEMP = "BOOTX64.LDR"  # what the loader is called on the drive until the install is complete
+GUI_LOADER_TEMP = "LOADER-PENDING"  # the same for the graphical installer: the loader's folder, inside `anathema`
 
 
 def require(ok, message):
@@ -283,8 +287,9 @@ def prepare(d, seq, root, usb=False):
     path = blank(d)
     confirm_drive(d, seq)
     # Reserve the final partitions before building. Keep them unbootable until verification.
-    run("sgdisk", "-o", "-n", "1:2048:+200M", "-t", "1:8300",
-        "-n", f"2:0:+{root // GIB}G", "-t", "2:8300", "-n", "3:0:0", "-t", "3:8309", path)
+    run("sgdisk", "-o", "-n", "1:2048:+200M", "-t", "1:8300", "-c", f"1:{PART_NAMES[0]}",
+        "-n", f"2:0:+{root // GIB}G", "-t", "2:8300", "-c", f"2:{PART_NAMES[1]}",
+        "-n", "3:0:0", "-t", "3:8309", "-c", f"3:{PART_NAMES[2]}", path)
     run("udevadm", "settle")
     parts = [partition(path, i) for i in (1, 2, 3)]
     for dev, expected in zip(parts, (ESP, root, None)):
@@ -462,7 +467,7 @@ def prepare_beside(d, seq, region, root):
     esp, mac, scratch = plan_layout(region, root)
     nums = new_numbers(before, region["partition"])
     cmd = ["sgdisk"] + (["-d", str(region["partition"])] if region["partition"] else [])
-    for n, (a, b), name in zip(nums, (esp, mac, scratch), ("Anathema EFI", "Anathema macOS", "Anathema build")):
+    for n, (a, b), name in zip(nums, (esp, mac, scratch), PART_NAMES):
         cmd += ["-n", f"{n}:{a}:{b}", "-t", f"{n}:8300", "-c", f"{n}:{name}"]
     run(*cmd, path)
     run("udevadm", "settle")
@@ -545,11 +550,26 @@ def populate(efi, out, disk, seq):
         f.truncate(ESP)
     run("mkfs.fat", "-F", "32", "-h", "2048", "-n", "ESP", fat)
     run("mcopy", "-s", "-i", fat, tree / "EFI", tree / "anathema", "::/")
+    # Loader last: until the partition table is final nothing on the drive may be bootable, so the loader goes on the
+    # drive under a name the firmware does not look for, and install_loader() renames it as the very last step.
+    run("mren", "-i", fat, "::EFI/BOOT/BOOTX64.EFI", "::EFI/BOOT/" + LOADER_TEMP)
     print("Writing and verifying the boot partition. Do not interrupt.")
     confirm_drive(disk, seq)
     t = time.monotonic()
     copy_verified(fat, efi, ESP)
     note(f"boot partition written and read back in {time.monotonic() - t:.0f} s")
+    return hashlib.sha256((tree / "EFI/BOOT/BOOTX64.EFI").read_bytes()).hexdigest()
+
+
+def install_loader(efi, digest, disk, seq):
+    """The last step of an install: the loader gets the name the firmware boots. One directory entry changes; the loader's
+    bytes were written and verified long before, and the partition table is final and synced."""
+    confirm_drive(disk, seq)
+    run("mren", "-i", efi, "::EFI/BOOT/" + LOADER_TEMP, "::EFI/BOOT/BOOTX64.EFI")
+    run("sync")
+    got = sp.run(["mtype", "-i", efi, "::EFI/BOOT/BOOTX64.EFI"], stdout=sp.PIPE, check=True).stdout
+    require(hashlib.sha256(got).hexdigest() == digest, "The loader on the boot partition does not match")
+    note("boot loader in place")
 
 
 def install(usb=False, tail=False, beside=False):
@@ -624,7 +644,7 @@ def install(usb=False, tail=False, beside=False):
             engine("build", "--cache", cache, "--out", out, "--assets", ASSETS, "--installed",
                    "--target", apfs, "--clang", CLANG, "--size", str(root), "--aot", "all",
                    "--jobs", str(max(2, os.cpu_count() or 2)), "--password-stdin", password=password)
-            populate(efi, out, disk, seq)
+            loader = populate(efi, out, disk, seq)
         finally:
             os.environ.pop("TMPDIR", None)
             run("umount", WORK)
@@ -633,10 +653,150 @@ def install(usb=False, tail=False, beside=False):
     confirm_drive(disk, seq)
     first, second, last = map(str, nums)
     run("sgdisk", "-d", last, "-t", second + ":af0a", "-t", first + ":ef00", "/dev/" + disk["name"])
+    run("udevadm", "settle")
     run("sync")
+    install_loader(efi, loader, disk, seq)
     if not (usb or tail):
         boot_entry("/dev/" + disk["name"], nums[0])
     note(f"done. peak RAM in use {PEAK['used_mib']} MiB, peak scratch {PEAK['scratch_gib']:.1f} GiB of {SCRATCH // GIB}. Shut down, remove the USB and select the new UEFI disk.")
+
+
+# --- an install that stopped halfway ---------------------------------------------------------------------------------
+# prepare() names the three partitions it makes and deletes the build one only when the install is complete, so a drive
+# whose whole table is exactly those partitions, build one still there, is an unfinished Anathema install. Only that,
+# with no other filesystems on it, is offered for erasing.
+UNFINISHED_TYPES = ("0FC63DAF-8483-4772-8E79-3D69D8477DE4", "CA7D7CCB-63ED-4C53-861C-1742536059CC")  # sgdisk 8300, 8309
+ALLOWED_SIGNATURES = ({"", "vfat"}, {"", "apfs"}, {""})  # boot partition, macOS partition, build area
+
+
+FINAL_TYPES = ("C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "7C3457EF-0000-11AA-AA11-00306543ECAC")  # ef00, af0a
+
+
+def has_final_table(t):
+    """Only our boot and macOS partition, typed for their purpose: what a finished install has, and one that was cut
+    just before its loader got its name."""
+    parts = t["parts"]
+    return ([p["name"] for p in parts] == list(PART_NAMES[:2]) and [p["num"] for p in parts] == [1, 2]
+            and [p["type"] for p in parts] == list(FINAL_TYPES))
+
+
+def is_unfinished(t, signatures, waiting=False):
+    """`t` is gpt(); `signatures` maps partition number to the set of filesystem types wipefs sees on it. Two states count:
+    the three partitions with the build one still there, and the final table with the loader seen `waiting` under its
+    temporary name. A final table without that proof is taken for a finished install: somebody's macOS.
+    The three partitions need no look at the loader: the build one goes in the same table write that gives the other two
+    their types, and macOS does not find its volume on a partition without the APFS type, so it never ran from there."""
+    parts = t["parts"]
+    if has_final_table(t):
+        return waiting and all(signatures.get(n, set()) <= allowed for n, allowed in zip((1, 2), ALLOWED_SIGNATURES))
+    if [p["name"] for p in parts] != list(PART_NAMES) or [p["num"] for p in parts] != [1, 2, 3]:
+        return False
+    if parts[0]["type"] not in UNFINISHED_TYPES or parts[1]["type"] not in UNFINISHED_TYPES or parts[2]["type"] not in UNFINISHED_TYPES:
+        return False
+    return all(signatures.get(n, set()) <= allowed for n, allowed in zip((1, 2, 3), ALLOWED_SIGNATURES))
+
+
+def partition_signatures(path):
+    kinds = output("wipefs", "--no-act", "--noheadings", "--output", "TYPE", path)
+    return {k for k in kinds.split() if k}
+
+
+def loader_state(dev):
+    """"finished" when the loader has the name the firmware boots. "waiting" when our folder is there and the loader is
+    seen under the name it keeps until an install's very last step (this installer's, or the graphical one's). None for
+    everything else: a boot partition that is damaged, cannot be read or was changed says nothing about the install."""
+    def names(folder):
+        r = sp.run(["mdir", "-b", "-i", dev, "::/" + folder], stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, errors="replace")
+        return {line.strip().rstrip("/").rsplit("/", 1)[-1].upper() for line in r.stdout.splitlines()} if r.returncode == 0 else set()
+    root, boot, ours = names(""), names("EFI/BOOT"), names("anathema")
+    if "BOOTX64.EFI" in boot:
+        return "finished"
+    if "XARGS.TXT" in ours and (LOADER_TEMP in boot or (GUI_LOADER_TEMP in ours and "EFI" not in root)):
+        return "waiting"
+    return None
+
+
+def unfinished_candidates(disk_list, live=None, table=None, signatures=None, loader=None):
+    """Fixed drives (or USB drives other than the installer) that hold nothing but an unfinished install of ours, each
+    with its generation from before it was looked at. Says so when one looks like ours but cannot be shown to be unfinished."""
+    table, signatures, loader = table or gpt, signatures or partition_signatures, loader or loader_state
+    found = []
+    for d in disk_list:
+        medium_ok = (d["tran"] in ("nvme", "sata", "ata") and not d["rm"] and not d["hotplug"]) or \
+                    (d["tran"] == "usb" and live is not None and d["name"] != live)
+        if not (d["type"] == "disk" and medium_ok and not d["ro"] and d["log-sec"] == 512
+                and bool((d["serial"] or "").strip()) and re.fullmatch(r"(sd[a-z]+|nvme\d+n\d+)", d["name"])
+                and d["pttype"] == "gpt" and not d["fstype"] and d["name"] != live):
+            continue
+        # nothing of it mounted: the build area is closed or released by erase() first
+        mounts = [m for c in d.get("children", []) for m in (c.get("mountpoints") or []) if m and not m.startswith("/run/anathema")]
+        if mounts:
+            continue
+        path = "/dev/" + d["name"]
+        try:
+            seq = generation(d)
+            t = table(path)
+            sig = {p["num"]: signatures(partition(path, p["num"])) for p in t["parts"]}
+            state = loader(partition(path, 1)) if has_final_table(t) else None
+        except (RuntimeError, OSError, sp.CalledProcessError, KeyError, ValueError):
+            continue
+        if is_unfinished(t, sig, state == "waiting"):
+            found.append((d, seq))
+        elif has_final_table(t) and state is None:
+            print(f"  {d['name']}   {d['model']}   serial ending {d['serial'].strip()[-6:]}   This looks like a finished install with a damaged boot partition. "
+                  "It is not offered, and nothing was changed.")
+    return found
+
+
+def clear_sample_places(path):
+    """The drive that was just erased reads as empty from now on, at the places the installers look at (the first and last
+    MiB and 16 between). Only its tables and signatures are gone, and what is left of the build area would look like data."""
+    with open(path, "r+b", buffering=0) as f:
+        size = f.seek(0, 2)
+        for at in [0, size - MIB] + [size // 17 * n // MIB * MIB for n in range(1, 17)]:
+            f.seek(at)
+            require(f.write(bytes(MIB)) == MIB, "Short write")
+        os.fsync(f.fileno())
+
+
+def release_build_area():
+    """An install that was killed can leave the build area mounted and its encrypted mapping open."""
+    if WORK.is_mount():
+        run("umount", WORK)
+    if Path(MAPPER).exists():
+        run("cryptsetup", "close", "ana-build")
+
+
+def erase_unfinished():
+    live = live_disk_or_none()
+    found = unfinished_candidates(disks(), live)
+    require(found, "No drive with an unfinished Anathema install was found. (Only a drive that holds nothing but our own "
+                   "partitions, with the build partition still there or the loader not in place yet, is offered.)")
+    for d, _seq in found:
+        print(f"  {d['name']}   {d['model']}   {d['size'] // GIB} GiB   serial ending {d['serial'][-6:]}   (unfinished Anathema install)")
+    choice = input("Drive to erase (Enter cancels) > ").strip()
+    matches = [(d, seq) for d, seq in found if d["name"] == choice]
+    require(len(matches) == 1, "No drive selected")
+    disk, seq = matches[0]
+    phrase = f"ERASE UNFINISHED {disk['name']} {disk['serial'][-6:]}"
+    print(f"Erase the unfinished install on {disk['model']} ({disk['size'] // GIB} GiB). Its partitions and all they hold are lost.")
+    require(input(f"Type {phrase} to begin > ") == phrase, "Cancelled")
+    path = "/dev/" + disk["name"]
+    confirm_drive(disk, seq)
+    # look again right before writing: the table must still be exactly what was offered
+    now = gpt(path)
+    require(is_unfinished(now, {p["num"]: partition_signatures(partition(path, p["num"])) for p in now["parts"]},
+                          has_final_table(now) and loader_state(partition(path, 1)) == "waiting"), "The drive changed, cancelled")
+    release_build_area()
+    for n in (1, 2, 3):
+        sp.run(["wipefs", "--all", "--quiet", partition(path, n)], check=False)
+    confirm_drive(disk, seq)
+    run("sgdisk", "--zap-all", path)
+    run("wipefs", "--all", "--quiet", path)
+    clear_sample_places(path)
+    run("udevadm", "settle")
+    run("sync")
+    note(f"erased the unfinished install on {disk['name']}. The drive is blank again: use menu 4 or 6.")
 
 
 def main():
@@ -649,7 +809,8 @@ def main():
             print("\n1  Hardware check     2  Configure network     3  Test HTTPS")
             print("4  Install on blank SSD    5  Check Apple package    6  Install on blank USB")
             print("7  Install on this USB's last partition (experimental)")
-            print("8  Install beside other systems, in free space (keeps everything else)    0  Power off")
+            print("8  Install beside other systems, in free space (keeps everything else)")
+            print("9  Erase an unfinished Anathema install    0  Power off")
             choice = input("Choose > ").strip()
             if choice == "1":
                 engine("check")
@@ -669,6 +830,8 @@ def main():
                 install(tail=True)
             elif choice == "8":
                 install(beside=True)
+            elif choice == "9":
+                erase_unfinished()
             elif choice == "5":
                 wait_online()
                 with tempfile.TemporaryDirectory(dir="/run") as tmp:

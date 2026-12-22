@@ -135,3 +135,23 @@ path to `qemu-system-x86_64`. No license acceptance or disk write occurs in the 
 ## Hardware coverage check
 
 `hwboot.py` boots the built image read-only in QEMU with NVMe, AHCI, xHCI, UAS and three NIC models, opens a rescue shell on the serial console and runs `hwcheck.sh`, which lists which storage, network, Wi-Fi, input and USB4 modules exist and which firmware files their modules declare but the image lacks. Run it under `~/m27/bin/slot`. The boot menu has a safe-graphics entry (`nomodeset`) and a PS/2 fallback entry (`i8042.*`).
+
+## When an install stops halfway (menu 9)
+
+The three partitions the installer makes are named `Anathema EFI`, `Anathema macOS` and `Anathema build` from the first
+moment, and the build one is deleted only when everything is done. A drive that stopped halfway therefore still has
+exactly those three, and menu 4 will not take it (it has a partition table). Menu **9** lists the drives whose whole
+table is exactly that, with nothing else on them (no filesystem except the boot partition's FAT and the macOS partition's
+APFS), and erases one after the phrase `ERASE UNFINISHED <disk> <serial tail>`. It also closes a build area that a killed
+install left mounted. A finished install, or any drive with other partitions, is never offered. After that the drive is
+blank again and menu 4 or 6 works. Menu 8 leftovers inside a shared disk are not covered: remove those three partitions
+by hand.
+
+## Power cuts
+
+The boot loader goes onto the drive as `EFI/BOOT/BOOTX64.LDR`, a name no firmware starts. The partition table is made final and
+synced, and only then is the loader renamed to `BOOTX64.EFI`, as the very last step, and read back. So a drive that lost power
+at any earlier moment is never bootable, and menu 9 recognises it (three of our partitions with the build one still there, or
+our two final partitions with the loader seen waiting under that other name) and erases it. If the boot partition is damaged,
+cannot be read or was changed, that proves nothing: the drive may be a finished install with your files on it, so menu 9 says
+so, does not offer it and changes nothing.
