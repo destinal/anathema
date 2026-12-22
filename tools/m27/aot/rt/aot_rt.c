@@ -351,10 +351,24 @@ static void aot_crash_console(int sig, siginfo_t *si, const u64 *fr, int nf) {
     }
 }
 
+/* The ucontext_t a handler of translated code gets (enter_signal): arm64's mcontext, and in front of it the real one. */
+typedef struct {
+    struct { u64 far; u32 esr, exc; } es;
+    struct { u64 x[29], fp, lr, sp, pc; u32 cpsr, pad; } ss;
+    struct { v128 v[32]; u32 fpsr, fpcr; u64 pad; } ns;
+} arm_mcontext;
+_Static_assert(sizeof(arm_mcontext) == 816, "mcontext64 of arm64");
+typedef struct { u64 pad; ucontext_t *real; ucontext_t uc; arm_mcontext mc; } arm_context;
+/* what a handler was called with, seen from this runtime's own ones, which a program may call on */
+static ucontext_t *aot_real_uc(void *uc) {
+    ucontext_t *u = uc;
+    return u->uc_mcsize == sizeof(arm_mcontext) ? ((arm_context *)((u8 *)u - offsetof(arm_context, uc)))->real : u;
+}
+
 /* Report crashes with the x86 pc relative to the image, so it can be looked up in the
  * link map (m27aot AOT_MAPFILE). */
 static void aot_crash(int sig, siginfo_t *si, void *uc_) {
-    ucontext_t *uc = uc_;
+    ucontext_t *uc = aot_real_uc(uc_);
     u64 pc = uc->uc_mcontext->__ss.__rip;
     /* SA_RESETHAND resets only the signal being handled: a second fault while reporting (SIGBUS inside a SIGSEGV
      * report, or another thread crashing at the same time) would enter again and walk the same state. Only the
@@ -601,7 +615,7 @@ typedef struct { u32 off, stub; } aot_noroom_ent;
 extern const aot_noroom_ent aot_noroom[];
 extern const u32 aot_nnoroom;
 static void aot_sigill(int sig, siginfo_t *si, void *uc_) {
-    _STRUCT_X86_THREAD_STATE64 *r = &((ucontext_t *)uc_)->uc_mcontext->__ss;
+    _STRUCT_X86_THREAD_STATE64 *r = &aot_real_uc(uc_)->uc_mcontext->__ss;
     u64 off = r->__rip - IMG(0);
     u32 lo = 0, hi = aot_nnoroom;
     while (lo < hi) {
@@ -830,6 +844,25 @@ static __attribute__((noinline)) void enter_signal(cpu_t *c, eframe *f) {
     u64 nzcv = c->nzcv, exc = CEXC(c), jmp = CJMP(c);
     memcpy(regs, c, sizeof regs);
     CEXC(c) = 0;
+    /* The handler's ucontext_t: arm64's registers as far as they are known. Lifted code keeps the newest values of some in
+     * x86 registers, and pc is the x86 one (dladdr finds the image either way); sp, fp and lr are the arm stack's, so a
+     * walk along the frame records works. */
+    arm_context ac;
+    ucontext_t *uc = (ucontext_t *)f->gpr[2];
+    if (uc) {
+        memset(&ac, 0, sizeof ac);
+        ac.real = uc;
+        ac.uc = *uc;
+        ac.uc.uc_mcsize = sizeof ac.mc;
+        ac.uc.uc_mcontext = (void *)&ac.mc;
+        ac.mc.es.far = uc->uc_mcontext->__es.__faultvaddr;
+        memcpy(ac.mc.ss.x, c->x, 31 * 8); /* fp and lr too */
+        ac.mc.ss.sp = c->sp;
+        ac.mc.ss.pc = uc->uc_mcontext->__ss.__rip;
+        ac.mc.ss.cpsr = (u32)nzcv << 28;
+        memcpy(ac.mc.ns.v, c->v, sizeof ac.mc.ns.v);
+        f->gpr[2] = (u64)&ac.uc;
+    }
     if (c->sp > c->stack_lo + 65536 + 2 * SIGNAL_GAP) c->sp -= SIGNAL_GAP;
     enter_arm(c, f);
     memcpy(c, regs, sizeof regs);
@@ -837,6 +870,29 @@ static __attribute__((noinline)) void enter_signal(cpu_t *c, eframe *f) {
     c->excl_addr = ~0ull;
     CEXC(c) = exc;
     CJMP(c) = jmp;
+    if (!uc) return;
+    uc->uc_sigmask = ac.uc.uc_sigmask;
+    _STRUCT_X86_THREAD_STATE64 *r = &uc->uc_mcontext->__ss;
+    if (ac.mc.ss.pc == r->__rip) return;
+    /* The handler wants to go on elsewhere. In a function of this image: call it with the registers it was given. */
+    void (*fn)(cpu_t *, u32);
+    u32 entry;
+    if (aot_find_fn(ac.mc.ss.pc, &fn, &entry)) {
+        memcpy(c->x, ac.mc.ss.x, 31 * 8);
+        c->sp = ac.mc.ss.sp;
+        memcpy(c->v, ac.mc.ns.v, sizeof ac.mc.ns.v);
+        r->__rdi = c->x[0], r->__rsi = c->x[1], r->__rdx = c->x[2], r->__rcx = c->x[3], r->__r8 = c->x[4], r->__r9 = c->x[5];
+        r->__rsp = ((r->__rsp - 128 - 64) & ~15ull) - 24; /* x6, x7 and no return address: like the arm lr, it is not used */
+        ((u64 *)r->__rsp)[0] = 0, ((u64 *)r->__rsp)[1] = c->x[6], ((u64 *)r->__rsp)[2] = c->x[7];
+        memcpy((u8 *)&uc->uc_mcontext->__fs + 168, c->v, 8 * 16); /* __fpu_xmm0 and on */
+        r->__rip = ac.mc.ss.pc;
+        return;
+    }
+    /* Anywhere else, past the faulting instruction for one, there is no x86 address for: going back to the fault would
+     * only repeat it for ever. */
+    aot_err("m27aot[%s]: a handler of signal %d set the pc to 0x%llx, inside a function: translated code cannot go on there\n",
+            aot_name, (int)f->gpr[0], (unsigned long long)ac.mc.ss.pc);
+    signal((int)f->gpr[0], SIG_DFL);
 }
 
 /* Called from aot_enter. */
