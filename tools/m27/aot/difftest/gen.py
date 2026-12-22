@@ -360,6 +360,7 @@ class Test:
         got = R.run(os.path.join(x, 'p'), True, timeout=60)
         if got[:2] == want[:2]: return ''
         self.kind = (want[0] == 'timeout' or want[0] > 127 or want[0] < 0, got[0] == 'timeout' or got[0] > 127 or got[0] < 0)
+        if any(R.run(p, timeout=20)[:2] != want[:2] for _ in range(4)): return None  # differs from itself now and then
         t = R.diff(want, got, 6)
         if got[0] != want[0]: t += '\n  ' + '\n  '.join(l[:200] for l in got[2].decode(errors='replace').splitlines()[:4])
         return t
@@ -417,7 +418,8 @@ class Test:
                     d += (x[j] == '(') - (x[j] == ')')
                     if not d: break
                 i += 1
-                if j - i > 3 and x[i:j] not in R_TYPES: yield i, x[:i - 1] + '(1)' + x[j + 1:]
+                # not the arguments of a call
+                if j - i > 3 and x[i:j] not in R_TYPES and not (i > 1 and (x[i - 2].isalnum() or x[i - 2] in '_)')): yield i, x[:i - 1] + '(1)' + x[j + 1:]
 
         def cut(get, put):
             i = 0
@@ -481,6 +483,7 @@ def main():
                     r, k = str(e), 'nobuild'
                     if stats['nobuild'] < 3: print('seed %d does not build (%s): %s' % (s, g.flags, r[:600]), flush=True)
                 else:
+                    if r is None: print('seed %d: unstable or too slow natively' % s, flush=True)
                     k = 'skipped' if r is None else 'MISMATCH' if r else 'ok'
                 with lock: stats[k] += 1
                 if k == 'MISMATCH':
