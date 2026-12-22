@@ -159,6 +159,10 @@ void Translator::emitStageInputs()
 			for (auto &l : opt.link)
 				if (l.key == mine.key)
 					src = &l;
+			if (!src && opt.unlinked) {
+				mine.location = (uint32_t)info.varyings.size();
+				src = &mine;
+			}
 			if (!src)
 				throw Unsupported("link: fragment input '" + mine.key + "' (" + (r.has("air.arg_name") ? mdString(r.keys.at("air.arg_name")[0]) : "") +
 				                  ") has no matching vertex output");

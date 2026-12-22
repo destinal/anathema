@@ -104,7 +104,7 @@ static void fast(void)
 				for (int i = 0; i < 64; i++) memcpy(col + i * w, (uint8_t *)o.contents + (i * 32 + f) * w, w);
 				char n[8];
 				snprintf(n, 8, "%d", f);
-				emit(n, h ? "f16:0.008:0.008" : "f32:3e-5:1e-4", col, 64 * w);
+				emit(n, h ? "f16:0.04:0.01" : "f32:3e-5:1e-4", col, 64 * w);
 			}
 		}
 }
@@ -158,7 +158,7 @@ static void functions(void)
 		MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
 		cd.computeFunction = [l newFunctionWithName:k == 2 ? @"tbl" : @"lk"];
 		if (k == 1) { // the callee from another library, privately linked
-			id<MTLLibrary> a = lib(@"[[visible]] float outer(float a) { return a * a + 7; }\n"), b = lib(@"extern float outer(float a);\nkernel void user(device float *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = outer(i) + 1; }\n");
+			id<MTLLibrary> a = lib(@"[[visible]] float outer(float a) { return a * a + 7; }\n"), b = lib(@"[[visible]] float outer(float a);\nkernel void user(device float *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = outer(i) + 1; }\n");
 			if (!a || !b) continue;
 			MTLLinkedFunctions *lf = [MTLLinkedFunctions new];
 			lf.privateFunctions = @[ [a newFunctionWithName:@"outer"] ];

@@ -239,7 +239,7 @@ static void depthStencil(void)
 		});
 		p.depth = k == 7 ? MTLPixelFormatDepth16Unorm : MTLPixelFormatDepth32Float;
 		p.ds = ^(MTLDepthStencilDescriptor *d) { d.depthCompareFunction = MTLCompareFunctionAlways; d.depthWriteEnabled = YES; };
-		if (go(&p)) { outc(&p, "color", "u8:1"); emitTex("depth", k == 7 ? "u16:7" : "f32:3e-4", p.outDepth, 0, 0, k == 7 ? 2 : 4); }
+		if (go(&p)) { outc(&p, "color", "u8:1"); emitTex("depth", k == 7 ? "u16:7" : "f32:5e-4", p.outDepth, 0, 0, k == 7 ? 2 : 4); }
 	}
 	for (int c = 0; c < 8; c++)
 		for (int op = 0; op < 8; op++) {

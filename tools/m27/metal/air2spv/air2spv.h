@@ -102,6 +102,7 @@ struct Options {
 	bool geometry = false, layerOutput = false, viewportOutput = false, clipDistance = false, stencilExport = false;
 	uint32_t samples = 1;
 	uint32_t alphaTargets = 0;         // fragment: [[color(n)]] (bit n) whose attachment keeps only alpha in its red channel        // shaderSignedZeroInfNanPreserveFloat32/16 (VK_KHR_shader_float_controls)
+	bool unlinked = false; // fragment inputs without a vertex function (harness/mlscan: does it translate at all?)
 	// fragment functions: the vertex function's outputs (KernelInfo::varyings of the vertex translation); inputs
 	// are matched by key, a missing key is a link error (spec 03 §14.4)
 	std::vector<IfaceVar> link;

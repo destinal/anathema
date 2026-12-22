@@ -137,14 +137,7 @@ Id Translator::simdCall(CallInst *ci, const std::string &full, const std::string
 		Id dv = shuffle(arg(0), src), fv = shuffle(arg(1), src);
 		return b.op(spv::OpSelect, ty, {in, dv, fv});
 	}
-	if ((o == "simd_sum" || o == "simd_product") && isF) {
-		// floats: a fixed butterfly (xor 16, 8, 4, 2, 1), the same order as the emulated path, so every device
-		// gives the same bits (03-T1-11)
-		Id v = arg(0);
-		for (uint32_t m = 16; m; m >>= 1)
-			v = b.op(o == "simd_sum" ? spv::OpFAdd : spv::OpFMul, ty, {v, shuffle(v, b.op(spv::OpBitwiseXor, tU32, {lane, b.cU32(m)}))});
-		return v;
-	}
+	// (floats too: a butterfly of our own over all 32 lanes read lanes that were not running in divergent code: NaNs)
 	if (o == "simd_sum") return reduce(spv::GroupOperationReduce, spv::OpGroupNonUniformFAdd, spv::OpGroupNonUniformIAdd, spv::OpNop, spv::OpNop);
 	if (o == "simd_product") return reduce(spv::GroupOperationReduce, spv::OpGroupNonUniformFMul, spv::OpGroupNonUniformIMul, spv::OpNop, spv::OpNop);
 	if (o == "simd_min") return reduce(spv::GroupOperationReduce, spv::OpGroupNonUniformFMin, spv::OpGroupNonUniformUMin, spv::OpGroupNonUniformSMin, spv::OpGroupNonUniformUMin);

@@ -64,7 +64,8 @@ static VkSamplerAddressMode addressMode(MTLSamplerAddressMode m, bool &border)
 		si.minLod = 0; // one level, min vs mag still chosen from lambda (R4.5.2)
 		si.maxLod = 0.25f;
 	}
-	if (@available(macOS 26, *)) { // Metal's sampler bias applies to explicit levels too, as Vulkan's mipLodBias does
+	const bool has26 = [desc respondsToSelector:@selector(reductionMode)]; // macOS 26's sampler properties
+	if (has26) { // Metal's sampler bias applies to explicit levels too, as Vulkan's mipLodBias does
 		const float most = vk->props.limits.maxSamplerLodBias;
 		si.mipLodBias = std::clamp(desc.lodBias, -most, most);
 	}
@@ -76,7 +77,7 @@ static VkSamplerAddressMode addressMode(MTLSamplerAddressMode m, bool &border)
 		si.mipLodBias = 0;
 	}
 	VkSamplerReductionModeCreateInfo red{VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO};
-	if (@available(macOS 26, *))
+	if (has26)
 		red.reductionMode = desc.reductionMode == MTLSamplerReductionModeMinimum   ? VK_SAMPLER_REDUCTION_MODE_MIN
 		                  : desc.reductionMode == MTLSamplerReductionModeMaximum ? VK_SAMPLER_REDUCTION_MODE_MAX
 		                                                                           : VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
@@ -367,6 +368,13 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 		const AnaFormat *f = anaFormat(t.format);
 		if (!f)
 			return fail([NSString stringWithFormat:@"colour attachment %u: pixel format %lu", i, (unsigned long)t.format]);
+		// a format the device cannot render to must not get as far as the driver (Venus's host side died of it)
+		VkFormatProperties fp{};
+		vk->vkGetPhysicalDeviceFormatProperties(vk->phys, f->vk, &fp);
+		if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
+			return fail([NSString stringWithFormat:@"colour attachment %u: pixel format %lu is not color renderable", i, (unsigned long)t.format]);
+		if (c.blendingEnabled && f->kind == 'f' && !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT))
+			return fail([NSString stringWithFormat:@"colour attachment %u: pixel format %lu is not blendable", i, (unsigned long)t.format]);
 		VkPipelineColorBlendAttachmentState &b = t.blend;
 		b.blendEnable = c.blendingEnabled && f->kind == 'f';
 		b.srcColorBlendFactor = blendFactor(c.sourceRGBBlendFactor);
@@ -717,6 +725,10 @@ struct AnaStage {
 		AnaTexture *t = (AnaTexture *)c.texture;
 		VkRenderingAttachmentInfo &a = colors[i];
 		a = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+		if (t && !(t.img->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+			anaLog("render pass: colour attachment %u (pixel format %lu) is not a render target on this device: left out", i, (unsigned long)t.pixelFormat);
+			t = nil;
+		}
 		if (!t)
 			continue;
 		ncolor = i + 1;

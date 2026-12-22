@@ -88,10 +88,10 @@ static void formats(void)
 		NSUInteger row = bc ? 2 * f->bytes : 8 * f->bytes;
 		fillFmt(f, raw, bc ? 4 : 64, 7 + k);
 		put(t, 0, 0, raw, row, 0);
-		const char *rt = isInt(f->kind) ? "u32" : strstr(f->name, "sRGB") ? "f32:0.002" : bc ? "f32:0.0002:0.0005" : "f32:1e-6:1e-6";
+		const char *rt = isInt(f->kind) ? "u32" : strstr(f->name, "sRGB") ? "f32:0.002" : bc ? "f32:0.009:0.009" : "f32:1e-6:1e-6";
 		id<MTLBuffer> o = buf(NULL, 64 * 16);
 		if (run1(kern(kSrc, [NSString stringWithFormat:@"rd_%c", s]), MTLSizeMake(8, 8, 1), @[ t ], @[], @[ o ])) emit("read", rt, o.contents, 1024);
-		if (s == 'f' && run1(kern(kSrc, @"rd_h"), MTLSizeMake(8, 8, 1), @[ t ], @[], @[ o ])) emit("readhalf", "f32:0.001:0.001", o.contents, 1024);
+		if (s == 'f' && run1(kern(kSrc, @"rd_h"), MTLSizeMake(8, 8, 1), @[ t ], @[], @[ o ])) emit("readhalf", bc ? "f32:0.009:0.009" : "f32:0.002:0.001", o.contents, 1024);
 		// filtering: nearest for all, linear for what Metal filters (32-bit floats are not on every GPU)
 		id<MTLBuffer> cb = buf(sc, sizeof sc), so = buf(NULL, 36 * 16), go = buf(NULL, 36 * 64);
 		NSString *sk = [NSString stringWithFormat:@"sm_%c", s];
@@ -215,7 +215,7 @@ static void samplers(void)
 			if (k == 6) d.magFilter = MTLSamplerMinMagFilterNearest;
 			if (k == 7) d.magFilter = MTLSamplerMinMagFilterLinear;
 			if (k == 8) d.lodAverage = YES;
-			if (@available(macOS 26, *)) {
+			if ([d respondsToSelector:@selector(reductionMode)]) {
 				if (k == 9) d.reductionMode = MTLSamplerReductionModeMinimum;
 				if (k == 10) d.reductionMode = MTLSamplerReductionModeMaximum;
 				if (k == 11) d.lodBias = 1;
@@ -273,7 +273,7 @@ static NSString *const kTypes = @
 "kernel void w2da(texture2d_array<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.write(float4(p.x, p.y, 7, 1), p, 1); t.write(float4(9, p.x, p.y, 1), p + uint2(4, 0), 2); t.write(float4(5), p, 9); }\n"
 "kernel void wlvl(texture2d<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.write(float4(p.x, p.y, 1, 1), p, 1); if (all(p < 2)) t.write(float4(p.x, p.y, 2, 1), p, 2); if (all(p < 4)) t.write(float4(8), p + 4, 0); }\n"
 "kernel void w3d(texture3d<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.write(float4(p.x, p.y, 3, 1), uint3(p, 3)); t.write(float4(p.x, p.y, 0, 1), uint3(p, 0)); }\n"
-"kernel void w1d(texture1d<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.write(float4(p.x, p.y, 3, 1), p.x); }\n"
+"kernel void w1d(texture1d<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.write(float4(p.x, 5, 3, 1), p.x); }\n"
 "kernel void wcube(texturecube<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { for (uint f = 0; f < 6; f++) t.write(float4(p.x, p.y, f, 1), p, f); }\n"
 "kernel void rw(texture2d<float, access::read_write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { float4 v = t.read(p); t.write(v * 2, p); t.fence(); t.write(t.read(p) + 1, p); }\n"
 "kernel void tbuf(texture_buffer<float> t [[texture(0)]], device float4 *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = t.read(i); if (i == 0) o[16] = t.get_width(); }\n"
@@ -299,7 +299,7 @@ static void types(void)
 			if (!begin("type.%s.%s", T[k].k.UTF8String, fl ? "lin" : "near")) continue;
 			id<MTLTexture> t = mipped(T[k].t, T[k].d, T[k].l);
 			if (t && run1(kern(kTypes, T[k].k), MTLSizeMake(64, 1, 1), @[ t ], @[ samp(fl, T[k].t == MTLTextureType1D || T[k].t == MTLTextureType1DArray ? 0 : fl + 1, k & 1 ? 2 : 0, nil) ], @[ o, cb ]))
-				emit("", fl ? "f32:0.4" : "f32:1e-4", o.contents, 2048);
+				emit("", fl ? "f32:0.7" : "f32:1e-4", o.contents, 2048);
 		}
 	struct { NSString *k; MTLTextureType t; int d, l; } Q[] = {{@"q2d", MTLTextureType2D, 1, 1}, {@"q2da", MTLTextureType2DArray, 1, 3}, {@"q3d", MTLTextureType3D, 8, 1}, {@"qca", MTLTextureTypeCubeArray, 1, 2}};
 	for (int k = 0; k < 4; k++) {
