@@ -807,7 +807,7 @@ done:
      * always returns plainly: an ordinary call can be followed by the same bytes (padding before the next call's stack
      * arguments; SwiftUI's confirmationDialog calls its message closure so). */
     f->pop = 0;
-    if (!(f->entry >> 32 & 1) && M32(f->rsp[0]) == 0x08ec8348) {
+    if (aot_async_ret(f->entry, f->rsp)) {
         u64 slot = (u64)f->rsp;
         f->pop = aot_async_pop(aot_sites, f->rsp[0], M64(slot - 8), slot, (f->entry >> 40 & 0xff) * 8);
         if (__builtin_expect(!f->pop, 0)) {
@@ -1290,7 +1290,7 @@ static int sret_cb_n;
 static pthread_mutex_t sret_cb_mu = PTHREAD_MUTEX_INITIALIZER;
 static void *sret_cb_call(int k, void *ret, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, u64 a8) {
     /* aot_enter_c's frame: x0..x5 from gpr, x6 x7 from rsp[1..2], the arm stack's arguments from rsp[3..], x8 from rax */
-    u64 stk[3 + 16] = {0};
+    u64 stk[3 + 16] = {0}; /* stk[0], the return address, stays 0: nothing for aot_async_ret to pop */
     stk[1] = a7;
     stk[2] = a8;
     eframe f;
@@ -1409,6 +1409,7 @@ static inline int tlv_call(cpu_t *c, u64 target) {
  * returning a struct in memory on x86_64 (an NSRect) got self in rdi where x86 objc_msgSend_stret wants the result
  * pointer (GitLight: SIGSEGV at 0 in NSViewGetVisibleRect). aot_msgsend types it by the method as a direct call is. */
 void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup);
+int aot_call_imp(cpu_t *c, u64 target); /* aot_abi.c: an ObjC method called by its IMP */
 static int msgsend_call(cpu_t *c, u64 target) {
     static struct { const char *name, *stret; int sup; u64 fn, st; } s[] = {
         { "objc_msgSend", "objc_msgSend_stret", 0, 0, 0 },
@@ -1465,6 +1466,7 @@ void aot_icall(cpu_t *c, u64 target) {
     }
     if (msgsend_call(c, target)) return;
     if (aot_regarg_call(c, target)) return;
+    if (aot_call_imp(c, target)) return;
     int sw;
     csig_cache *cc = icsig_for(target, &sw);
     if (cc) {
@@ -1494,6 +1496,7 @@ void aot_icall_sret(cpu_t *c, u64 target) {
         return;
     }
     if (aot_regarg_call(c, target)) return;
+    if (aot_call_imp(c, target)) return;
     int sw;
     csig_cache *cc = icsig_for(target, &sw);
     if (cc) {

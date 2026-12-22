@@ -33,6 +33,7 @@ mod uefi_app {
     use anathema_xboot::usbmap;
     use anathema_xboot::tco;
     use anathema_xboot::twin;
+    use anathema_xboot::rebar::{self, Config as _};
     use anathema_xboot::xhci;
     use anathema_xboot::macho::{
         fake_kc, parse_kernel, parse_xkc_header, patch_prelink_text_segment, rd32, rd64, sandbox_tables_va, KBASE,
@@ -2560,6 +2561,8 @@ mod uefi_app {
         );
 
         let mut fb_note = String::from("framebuffer: no graphics output protocol found");
+        // the boot framebuffer (address, bytes): the BAR1 shrink below must not cut it off
+        let mut gop_fb: Option<(u64, u64)> = None;
         checkpoint!("memory layout ready; querying graphics");
         let mut gop_note = String::new();
         // uefi framebuffer -> boot_args.Video so the kernel's console draws on the real screen
@@ -2611,6 +2614,9 @@ mod uefi_app {
                 let stride = info.stride();
                 let blt_only = info.pixel_format() == uefi::proto::console::gop::PixelFormat::BltOnly;
                 let fb = gop_framebuffer_base(blt_only, || gop.frame_buffer().as_mut_ptr() as u64);
+                if !blt_only {
+                    gop_fb = Some((fb, stride as u64 * hgt as u64 * 4));
+                }
                 if set_boot_args_video(
                     &mut ba,
                     fb,
@@ -2798,6 +2804,42 @@ mod uefi_app {
         } else {
             println!("usb handoff: no MCFG, skipped");
             hw.push_str("usb handoff: no MCFG, skipped\n");
+        }
+        // NVIDIA BAR1 over 256 MiB (resizable BAR on): macOS's PCI configurator cannot place a BAR over 1 GiB, so
+        // BAR1 is shrunk to 256 MiB at the same address (rebar.rs). Last thing before the hand-over: the firmware's
+        // boot screen is up and stays where it is. anxrebar=0 leaves BAR1 as the firmware set it.
+        {
+            let mut note = |s: &str| {
+                println!("{}", s);
+                com1(s);
+                com1("\n");
+                hw.push_str(s);
+                hw.push('\n');
+            };
+            if args.split_whitespace().any(|a| a == "anxrebar=0") {
+                note("rebar: off (anxrebar=0), NVIDIA BAR1 left as the firmware set it");
+            } else if let Some((ecam, first, last)) = acpi_find(b"MCFG").and_then(xhci::mcfg_segment0) {
+                let cards = unsafe { rebar::nvidia_displays(ecam, first, last) };
+                if cards.is_empty() {
+                    note("rebar: no NVIDIA display card");
+                }
+                for (b, d, f, at) in cards {
+                    let mut c = unsafe { rebar::Ecam::new(at) };
+                    let id = c.read32(0);
+                    // no timer callback may touch the card (the console draws through BAR1) while its decode is off;
+                    // nothing in shrink_bar1 allocates or calls the firmware
+                    let outcome = {
+                        let _tpl = unsafe { boot::raise_tpl(boot::Tpl::HIGH_LEVEL) };
+                        rebar::shrink_bar1(&mut c, gop_fb)
+                    };
+                    note(&alloc::format!(
+                        "rebar {:02x}:{:02x}.{} {:04x}:{:04x}: {}",
+                        b, d, f, id & 0xffff, id >> 16, rebar::describe(&outcome)
+                    ));
+                }
+            } else {
+                note("rebar: no MCFG, NVIDIA BAR1 not checked");
+            }
         }
         // opt-in hardware watchdog: a hung boot resets the machine, and so does a good one after the set time
         match fs.read(cstr16!("\\anathema\\watchdog")) {

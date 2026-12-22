@@ -3924,6 +3924,11 @@ pub fn bridges(
                 let h = b.k32(how as i64);
                 b.call("aot_pthread_stack", &[I64, I64, I32], None, &[b.c, t, h]);
             }),
+            Kind::GetImp(how) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                let h = b.k32(how as i64);
+                b.call("aot_get_imp", &[I64, I64, I32], None, &[b.c, t, h]);
+            }),
             Kind::Jit(how) => Box::new(move |b, _| {
                 let t = b.slot(&ts);
                 let h = b.k32(how as i64);
