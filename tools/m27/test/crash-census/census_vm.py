@@ -31,6 +31,10 @@ ap.add_argument("--idle2", type=int, default=300, help="seconds of idle after th
 ap.add_argument("--mem", default="6144")
 ap.add_argument("--smp", default="4")
 ap.add_argument("--keep", action="store_true", help="keep the overlay and data disk")
+ap.add_argument("--gpu", choices=["std", "venus"], default="std",
+                help="venus: virtio-gpu with Venus on the host's Intel GPU (Metal on in the guest), the way Anthem runs it")
+ap.add_argument("--qemu", default="/home/eduprey/anthem-work/qemu/build/qemu-system-x86_64",
+                help="QEMU with virtio-vga-gl and venus (--gpu venus only)")
 ap.add_argument("--shutdown-only", action="store_true",
                 help="no walk: log in, idle, shut down cleanly (with --keep: a clean base for apfs-edit layers)")
 a = ap.parse_args()
@@ -95,8 +99,26 @@ cmd = ["qemu-system-x86_64", "-name", f"anathema-{a.name}", "-machine", "q35,acc
        "-device", f"nvme,serial=CENSUSROOT01,drive=root{rootboot}",
        "-drive", f"if=none,id=data,format=raw,file={data},cache=unsafe", "-device", "nvme,serial=CENSUSDATA01,drive=data",
        "-netdev", "user,id=n0", "-device", "e1000e,netdev=n0", "-device", "virtio-rng-pci"]
-proc = subprocess.Popen(cmd)
-note("qemu started")
+env, viewer = dict(os.environ), None
+if a.gpu == "venus":
+    # the distribution QEMU has no venus: Anthem's build. gtk,gl=on made QMP screendump hang; egl-headless keeps a
+    # readable surface and a VNC viewer keeps the VM visible
+    cmd[0] = a.qemu
+    cmd[cmd.index("-vga") + 1] = "none"
+    cmd[cmd.index("-display") + 1] = "egl-headless,rendernode=/dev/dri/renderD128"
+    cmd[cmd.index("-machine") + 1] += ",memory-backend=mem"
+    cmd += ["-vnc", f"unix:{out / 'vnc.sock'}", "-object", f"memory-backend-memfd,id=mem,size={a.mem}M,share=on",
+            "-device", "virtio-vga-gl,id=vgpu,max_outputs=1,xres=1280,yres=800,blob=true,venus=on,hostmem=4G"]
+    env["VK_DRIVER_FILES"] = "/usr/share/vulkan/icd.d/intel_icd.json"
+proc = subprocess.Popen(cmd, env=env)
+note(f"qemu started (display {a.gpu})")
+if a.gpu == "venus":
+    for _ in range(100):
+        if (out / "vnc.sock").exists():
+            break
+        time.sleep(0.2)
+    viewer = subprocess.Popen(["vncviewer", "-Shared", str(out / "vnc.sock")], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL)
 
 
 class Qmp:
@@ -156,7 +178,7 @@ class Qmp:
 
 n = [0]
 nudge = [0]
-result = {"name": a.name, "target": str(a.target), "esp": a.esp, "idle1": a.idle1, "idle2": a.idle2}
+result = {"name": a.name, "target": str(a.target), "esp": a.esp, "gpu": a.gpu, "idle1": a.idle1, "idle2": a.idle2}
 try:
     q = Qmp(sock)
 
@@ -214,7 +236,20 @@ try:
     q.key("g", "meta_l", "shift"); time.sleep(8)
     q.type("/System/Applications/Utilities/Terminal.app", 0.15); time.sleep(4)
     q.key("ret"); time.sleep(12)
-    q.key("o", "meta_l"); time.sleep(45)
+    # wait for Terminal to come to the front (the app name next to the Apple menu changes from Finder's) instead
+    # of a fixed time: on a loaded host it opened after 45 s and the typed walk line went half to Finder (r3-vga1)
+    finder = out / "finder.ppm"
+    q.cmd("screendump", filename=str(finder), format="ppm")
+    q.key("o", "meta_l")
+    t_open = time.monotonic()
+    while time.monotonic() - t_open < 300:
+        time.sleep(5)
+        q.cmd("screendump", filename=str(frame), format="ppm")
+        if changed(finder, frame, (0.035, 0.0, 0.11, 0.034)) > 0.05:
+            break
+    note(f"Terminal in front after {time.monotonic() - t_open:.0f} s")
+    finder.unlink()
+    time.sleep(15)
     q.key("ret"); time.sleep(3)
     shot("terminal")
     vol = f"/Volumes/{a.volume}"
@@ -292,6 +327,8 @@ finally:
             proc.wait(timeout=30)
         except Exception:
             proc.kill()
+    if viewer is not None and viewer.poll() is None:
+        viewer.terminate()
     note("qemu ended")
 
 # --- copy the data disk out --------------------------------------------------------------------------------------------
@@ -306,7 +343,7 @@ result["events"] = events
 result["collected"] = (dd / "out" / "done.txt").exists()
 (out / "run.json").write_text(json.dumps(result, indent=1))
 if not a.keep:
-    for p in (overlay, data, nvram, frame, sock):
+    for p in (overlay, data, nvram, frame, sock, out / "vnc.sock"):
         if p.exists():
             p.unlink()
 print("census_vm.py done:", out, "collected" if result["collected"] else "NOT collected", flush=True)
