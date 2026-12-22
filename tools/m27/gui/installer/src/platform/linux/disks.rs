@@ -796,6 +796,31 @@ mod tests {
     }
 
     #[test]
+    fn a_table_that_preparing_would_refuse_is_not_called_usable() {
+        use crate::gpt::{gpt, GptPart, APFS_GUID, LINUX_GUID, NAME_ESP, NAME_MACOS};
+        let size: u64 = 64 * MIB;
+        let entry = |kind, first: u64, name, n: u8| GptPart { kind, unique: [n; 16], first, last: first + 2047, name };
+        let old = entry(LINUX_GUID, 2048, "somebody's", 1);
+        let copies = |a: &[GptPart], b: &[GptPart]| (gpt(size / 512, [9; 16], a).0, gpt(size / 512, [9; 16], b).1);
+        let path = std::env::temp_dir().join(format!("anathema-odd-{}", std::process::id()));
+        let judged = |(front, back): (Vec<u8>, Vec<u8>), at_end: u64| {
+            let f = File::create_new(&path).unwrap();
+            f.set_len(size).unwrap();
+            f.write_all_at(&front, 0).unwrap();
+            f.write_all_at(&back, size - 33 * 512 - at_end).unwrap();
+            let ok = gpt_adds_up(&File::open(&path).unwrap(), &front, size);
+            fs::remove_file(&path).unwrap();
+            ok
+        };
+        let one = [old.clone()];
+        assert!(judged(copies(&one, &one), 0));
+        assert!(!judged(copies(&one, &one), MIB), "copied from a smaller drive: the second copy isn't at the end");
+        assert!(!judged(copies(&one, &[entry(LINUX_GUID, 4096, "somebody's", 1)]), 0), "the copies differ");
+        let ours = |k| [old.clone(), entry(k, 8192, NAME_ESP, 2), entry(LINUX_GUID, 16384, NAME_MACOS, 3)];
+        assert!(judged(copies(&ours(APFS_GUID), &ours(LINUX_GUID)), 0), "a power cut between our own two writes stays usable, so Start over is offered");
+    }
+
+    #[test]
     fn partition_device_names() {
         assert_eq!(part_name("sda", 2), "sda2");
         assert_eq!(part_name("nvme0n1", 2), "nvme0n1p2");
