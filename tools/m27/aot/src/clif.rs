@@ -26,7 +26,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use cranelift_module::{DataId, FuncId, Linkage, Module, ModuleReloc};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -107,6 +107,9 @@ pub struct Output {
     pub why: HashMap<String, usize>,
     pub insns_done: usize,
     pub insns_fallback: usize,
+    /// instructions lifted as traps, and undecodable words nothing reaches, by kind (Lifter::unsup, dead_unsup)
+    pub unsup: BTreeMap<String, usize>,
+    pub dead_unsup: BTreeMap<String, usize>,
 }
 
 const TARGET: &str = "x86_64-apple-darwin";
@@ -182,6 +185,7 @@ pub(crate) fn build_for(target: &str, m: &Macho, p: &Program, jobs: usize, proto
     let results: Mutex<Vec<Done>> = Mutex::new(vec![]);
     let used: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
     let hinted: Mutex<BTreeSet<(usize, crate::bridge::Extra)>> = Mutex::new(BTreeSet::new());
+    let traps: Mutex<[BTreeMap<String, usize>; 2]> = Mutex::default();
     let verbose = std::env::var_os("M27AOT_CL_LOG").is_some();
     std::thread::scope(|sc| {
         for _ in 0..jobs.max(1) {
@@ -232,6 +236,12 @@ pub(crate) fn build_for(target: &str, m: &Macho, p: &Program, jobs: usize, proto
                 results.lock().unwrap().extend(mine);
                 used.lock().unwrap().extend(lf.used_imports.iter().copied());
                 hinted.lock().unwrap().extend(lf.hinted.iter().copied());
+                let mut t = traps.lock().unwrap();
+                for (all, mine) in t.iter_mut().zip([&lf.unsup, &lf.dead_unsup]) {
+                    for (k, n) in mine {
+                        *all.entry(k.clone()).or_default() += n;
+                    }
+                }
             });
         }
     });
@@ -240,6 +250,7 @@ pub(crate) fn build_for(target: &str, m: &Macho, p: &Program, jobs: usize, proto
     let mut module = module.into_inner().unwrap();
     let mut results = results.into_inner().unwrap();
     results.sort_by_key(|r| r.0);
+    let [unsup, dead_unsup] = traps.into_inner().unwrap();
     let mut out = Output {
         obj: vec![],
         fallback: vec![],
@@ -248,6 +259,8 @@ pub(crate) fn build_for(target: &str, m: &Macho, p: &Program, jobs: usize, proto
         why: HashMap::new(),
         insns_done: 0,
         insns_fallback: 0,
+        unsup,
+        dead_unsup,
     };
     for (k, r) in results {
         match r {

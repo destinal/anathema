@@ -769,6 +769,9 @@ fn real_main() -> Result<(), String> {
             c_units = o.fallback;
             lf.used_imports.extend(o.used_imports.iter().copied());
             lf.hinted.extend(o.hinted.iter().copied());
+            // the lines and the report below speak for both backends; without this every Cranelift build looked trap-free
+            lf.unsup.extend(o.unsup);
+            lf.dead_unsup.extend(o.dead_unsup);
             tm.mark("cranelift");
         }
         b => return Err(format!("unknown backend {b} (this m27aot has: c{})", if cfg!(feature = "cranelift") { ", cranelift" } else { "" })),
