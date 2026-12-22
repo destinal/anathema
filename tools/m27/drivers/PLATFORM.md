@@ -65,6 +65,20 @@ expect high idle power and heat. A proper fix is our own P-state / CPPC driver, 
 - Not checked: the kernel's non-monotonic-time panic (AMD_Vanilla patches it out) on boards whose TSCs disagree,
   and Zen 4 behaviour of apps that need AMD_Vanilla's mmap patches.
 
+## Misaligned SSE accesses of programs
+
+Legacy SSE instructions with a 128-bit memory operand (`movaps`, `addpd (mem)`, ...) fault on a real processor when the
+address is not a multiple of 16. Rosetta doesn't check that, and in macOS 27 Apple's x86_64 frameworks run under Rosetta
+only, so some do it: VectorKit died with it in every map. The loader hooks `user_trap` for general-protection faults
+(`crates/anathema-xboot/src/ssealign.rs`), and `AnathemaACPIPlatform/ssealign` carries the access out with the program's own
+rights. Everything else faults as before.
+
+- Off with boot-arg `anssealign=0` or `sudo sysctl kern.anssealign=0`; `sysctl kern.anssealign_count` counts the accesses.
+- The kernel log names each program that does it (`AnathemaSSE: ...`). For a program made by m27aot check the address: a stack
+  the translator left 8 bytes off no longer crashes at the first `movaps`, it only shows up there.
+- Not covered: VEX forms (`vmovaps`), `fxsave`, `cmpxchg16b`, MMX destinations, `fs:`/`gs:` operands.
+- Tests: `ssealign/tests/run.sh` (x86_64 Linux) compares every instruction with the processor and fuzzes the decoder.
+
 ## Laptops
 
 ### ACPI events
