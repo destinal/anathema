@@ -7,8 +7,8 @@ use anathema_xboot::patches::{
     patch_jmp_rel32, patch_pci_10bit_tags, patch_tsc_ratio_site, patch_xhci_intx, prepare_commpage_enter_blob,
     prepare_loadkexts_blob, relocate_marker_cave, relocate_marker_cave_in_place, relocate_placeholder, Patch,
     PatchOutcome, AMD_PATCHES, AMFI_STANDIN_PATCHES, COMMPAGE_ENTER_PLACEHOLDER, CSR_INTERNAL_PATCHES,
-    EARLY_VM_PATCHES, ent_gate, EntGate, ENT_GATE_PATCHES, KEXTD_BUSY_PATCHES, LOADKEXTS_PLACEHOLDER, LOG_PA, MARKER_CAVE_MAX, NOKEXT_PATCHES,
-    TC_MARK_DEFAULT_ON_TEXT, TC_SLOT_MARK, vm_patches, LOCK_PANIC_TIMEOUT, LOCK_PANIC_TIMEOUT_PA, VM_LOCK_PANIC_PATCHES, VM_TIMEOUT_SHIFT, WORK_INTERVAL_PATCHES,
+    EARLY_VM_PATCHES, KEXTD_BUSY_PATCHES, LOADKEXTS_PLACEHOLDER, LOG_PA, MARKER_CAVE_MAX, NOKEXT_PATCHES,
+    vm_patches, LOCK_PANIC_TIMEOUT, LOCK_PANIC_TIMEOUT_PA, VM_LOCK_PANIC_PATCHES, VM_TIMEOUT_SHIFT, WORK_INTERVAL_PATCHES,
 };
 
 #[test]
@@ -115,7 +115,6 @@ fn static_patch_tables_are_consistent_and_non_overlapping() {
         ("KEXTD_BUSY_PATCHES", KEXTD_BUSY_PATCHES),
         ("WORK_INTERVAL_PATCHES", WORK_INTERVAL_PATCHES),
         ("CSR_INTERNAL_PATCHES", CSR_INTERNAL_PATCHES),
-        ("ENT_GATE_PATCHES", ENT_GATE_PATCHES),
         ("VM_LOCK_PANIC_PATCHES", VM_LOCK_PANIC_PATCHES),
     ] {
         assert!(!table.is_empty(), "{name} should not be empty");
@@ -244,112 +243,6 @@ fn csr_internal_patch_stacks_on_the_csrctl_standin() {
     assert_eq!(apply_patch_in_buf(&mut buf, standin.va, opt_in), PatchOutcome::Applied);
     // mov edx, 0x12: allow-unrestricted-fs (0x2) | allow-apple-internal (0x10)
     assert_eq!(&buf[..5], &[0xba, 0x12, 0x00, 0x00, 0x00]);
-}
-
-// anx_ent_gate re-tightens the csops DER-entitlements op the AMFI stand-in opens. It must target the same
-// site, and its effect must be exactly the inverse of the stand-in: restore the kernel's native
-// `andl $CS_SIGNED,%edx ; je ENOENT` gate so only CS_SIGNED (platform/trust-cache) code reads its entitlements.
-#[test]
-fn ent_gate_retightens_the_csops_entitlements_standin() {
-    let gate = &ENT_GATE_PATCHES[0];
-    let standin = AMFI_STANDIN_PATCHES
-        .iter()
-        .find(|p| p.va == gate.va)
-        .expect("the ent gate re-tightens the same csops site the entitlements stand-in opens");
-    // the stand-in reads the kernel's je and leaves it nop'd; the gate must read that nop and restore the je
-    assert_eq!(gate.expect, standin.replace, "ent gate expect must be the stand-in's nop'd bytes");
-    assert_eq!(gate.replace, standin.expect, "ent gate must restore the kernel's original bytes");
-    // boot order on a kernel the stand-in already nop'd (the xkernel is patched the same on disk): the stand-in
-    // is a no-op (AlreadyApplied), then the gate restores the je
-    let mut buf = standin.replace.to_vec();
-    assert_eq!(apply_patch_in_buf(&mut buf, standin.va, standin), PatchOutcome::AlreadyApplied);
-    assert_eq!(apply_patch_in_buf(&mut buf, gate.va, gate), PatchOutcome::Applied);
-    // and on a kernel still holding the original je (no on-disk patch): stand-in nops it, then the gate restores
-    let mut raw = standin.expect.to_vec();
-    assert_eq!(apply_patch_in_buf(&mut raw, standin.va, standin), PatchOutcome::Applied);
-    assert_eq!(apply_patch_in_buf(&mut raw, gate.va, gate), PatchOutcome::Applied);
-    // both paths end at: andl $0x20000000,%edx (CS_SIGNED) ; je rel32 (to ENOENT)
-    let gated = [0x81, 0xe2, 0x00, 0x00, 0x00, 0x20, 0x0f, 0x84, 0xf3, 0x03, 0x00, 0x00];
-    assert_eq!(buf, gated);
-    assert_eq!(raw, gated);
-    // the CS_SIGNED immediate the gate hinges on, so a mis-edit to a different flag is caught
-    assert_eq!(&gate.replace[1..6], &[0xe2, 0x00, 0x00, 0x00, 0x20]);
-}
-
-// a kext collection stand-in: some code, AnathemaAMFI's default-on log text, and its trust cache room in build.sh's
-// layout (mark, capacity, length, room) holding a list in trustcache.h's format ("ANTC", version 1, uuid, count,
-// reserved, count x 22-byte entries, 32-byte SHA-256 trailer; the loader does not check the hash)
-fn fake_kc(text: bool, entries: usize) -> Vec<u8> {
-    let mut kc = vec![0x90u8; 4096];
-    if text {
-        kc.extend_from_slice(b"AnathemaAMFI: programs in the trust cache (%u entries) are marked platform binaries (anx_tc_platform=0 turns it off)\0");
-    }
-    let mut list = Vec::new();
-    if entries > 0 {
-        list.extend_from_slice(b"ANTC");
-        list.extend_from_slice(&1u32.to_le_bytes());
-        list.extend_from_slice(&[7; 16]);
-        list.extend_from_slice(&(entries as u32).to_le_bytes());
-        list.extend_from_slice(&0u32.to_le_bytes());
-        for i in 0..entries {
-            list.extend_from_slice(&[i as u8 + 1; 20]);
-            list.extend_from_slice(&[2, 2]); // sha-256, apple
-        }
-        list.extend_from_slice(&[0xa5; 32]);
-    }
-    let cap = 4096usize;
-    kc.extend_from_slice(TC_SLOT_MARK);
-    kc.extend_from_slice(&(cap as u32).to_le_bytes());
-    kc.extend_from_slice(&(list.len() as u32).to_le_bytes());
-    let room = kc.len();
-    kc.resize(room + cap + 512, 0);
-    kc[room..room + list.len()].copy_from_slice(&list);
-    kc
-}
-
-#[test]
-fn ent_gate_on_by_default_and_off_whenever_the_platform_mark_is() {
-    let base = "-v keepsyms=1 serial=3 anxlog=1 anxcsrint=1";
-    let kc = fake_kc(true, 3);
-    assert!(kc.windows(TC_MARK_DEFAULT_ON_TEXT.len()).any(|w| w == TC_MARK_DEFAULT_ON_TEXT));
-    // default on: no argument, a marking kext with a list
-    assert_eq!(ent_gate(base, &kc), EntGate::On);
-    assert!(ent_gate(base, &kc).on());
-    for on in ["anx_ent_gate=1", "anx_ent_gate", "anx_tc_platform=1", "anx_tc_platform=0x1", "anx_ent_gate_x=0", "anx_tc_platform2=0"] {
-        assert_eq!(ent_gate(&format!("{base} {on}"), &kc), EntGate::On, "{on}");
-    }
-    // off switch
-    for off in ["anx_ent_gate=0", "anx_ent_gate=00", "anx_ent_gate=0x0", "anx_ent_gate=", "anx_ent_gate=no"] {
-        assert_eq!(ent_gate(&format!("{base} {off}"), &kc), EntGate::OffByArg, "{off}");
-    }
-    // the platform mark off by argument: AnathemaAMFI marks nothing, so the gate must not run
-    for off in ["anx_tc_platform=0", "anx_tc_platform=0x0", "anx_tc_platform=off", "anx_tc_platform=1 anx_tc_platform=0"] {
-        assert_eq!(ent_gate(&format!("{base} {off}"), &kc), EntGate::OffMarkByArg, "{off}");
-        assert!(!ent_gate(&format!("{base} {off} anx_ent_gate=1"), &kc).on(), "{off} wins over anx_ent_gate=1");
-    }
-    // no marking code (main without the trust cache, or the opt-in kexts before marking was on by default)
-    assert_eq!(ent_gate(base, &fake_kc(false, 3)), EntGate::OffNoMarkCode);
-    assert_eq!(ent_gate(base, &[0u8; 4096]), EntGate::OffNoMarkCode);
-    assert_eq!(ent_gate(base, &[]), EntGate::OffNoMarkCode);
-    // marking code but an empty room (nothing put in): it marks nothing
-    assert_eq!(ent_gate(base, &fake_kc(true, 0)), EntGate::OffNoList);
-    // a list cut short or with a bad magic
-    let mut bad = kc.clone();
-    let at = bad.windows(4).position(|w| w == b"ANTC").unwrap();
-    bad[at] = b'X';
-    assert_eq!(ent_gate(base, &bad), EntGate::OffNoList);
-    let mut short = kc.clone();
-    let len_at = short.windows(16).position(|w| w == TC_SLOT_MARK).unwrap() + 20;
-    short[len_at] -= 1;
-    assert_eq!(ent_gate(base, &short), EntGate::OffNoList);
-    // two rooms: which one the kext reads is unknown
-    let mut two = kc.clone();
-    two.extend_from_slice(&kc[4096..]);
-    assert_eq!(ent_gate(base, &two), EntGate::OffNoList);
-    // each state says why in the boot log
-    for g in [EntGate::On, EntGate::OffByArg, EntGate::OffMarkByArg, EntGate::OffNoMarkCode, EntGate::OffNoList] {
-        assert!(g.why().starts_with(if g.on() { "on:" } else { "off:" }));
-    }
 }
 
 #[test]

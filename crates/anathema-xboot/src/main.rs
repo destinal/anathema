@@ -51,7 +51,7 @@ mod uefi_app {
         relocate_marker_cave_in_place, relocate_placeholder, COMMPAGE_ENTER_PLACEHOLDER,
         LOADKEXTS_PLACEHOLDER, MARKER_CAVE_MAX, Patch, PatchOutcome, AMD_BACK_PA, AMD_CAVE_PA, AMD_PATCHES,
         AMD_SITE_PA, CP2_PA, DEBUG_BUF_BASE_PA, DEBUG_BUF_INIT_VA, LOG_AREA_LEN, LOG_AREA_MAGIC, LOG_HDR_LEN, LOG_AREA_PA, LOG_PANIC_LEN, LOG_RING_LEN, LOG_SERIAL_LEN, KPUTC_CAVE_PA, KPUTC_SITE_BYTES, KPUTC_SITE_PA, PE_KPUTC_PA, build_kputc_cave, kputc_site_patch, MSGBUF_PA, MSG_MAGIC, CPUID_FAMILY_PA, CPUID_MODEL_PA, CPUID_STEPPING_PA, CP_INIT_PA,
-        CP_PA, CP_TEXT_INIT_PA, EARLY_VM_PATCHES, ent_gate, ENT_GATE_PATCHES, FIXED_LOCATOR_PA, AMFI_STANDIN_PATCHES, CSR_INTERNAL_PATCHES, KEXTD_BUSY_PATCHES, LOAD_INIT_PA, LOG_PA,
+        CP_PA, CP_TEXT_INIT_PA, EARLY_VM_PATCHES, FIXED_LOCATOR_PA, AMFI_STANDIN_PATCHES, CSR_INTERNAL_PATCHES, KEXTD_BUSY_PATCHES, LOAD_INIT_PA, LOG_PA,
         MARKER_MAGIC, NOKEXT_PATCHES, PLATFORM_UUID_DONE_PA, TSC_RATIO_SITE_PA, vm_patches, VM_MAP_EXEC_PA, WORK_INTERVAL_PATCHES,
     };
     use core::arch::asm;
@@ -2102,14 +2102,6 @@ mod uefi_app {
         }
         let xkc = parse_xkc_header(&kext_blob);
         checkpoint!("kext collection: {} bytes; header recognized: {}", kext_blob.len(), xkc.is_some());
-        // re-tighten the csops DER-entitlements op so only platform/trust-cache (CS_SIGNED) code reads its
-        // entitlements (ENT_GATE_PATCHES; TIGHTENS a check). On by default, off whenever the platform mark is.
-        let ent_gate_state = ent_gate(&args, &kext_blob);
-        let want_ent_gate = ent_gate_state.on();
-        println!("anx_ent_gate: {}", ent_gate_state.why());
-        com1("anathema-xboot: anx_ent_gate ");
-        com1(ent_gate_state.why());
-        com1("\n");
         let have_kext = xkc.is_some();
         let cp_blob: Vec<u8> = fs.read(cstr16!("\\anathema\\xcp.bin")).unwrap_or_default();
         let cp2_blob: Vec<u8> = fs.read(cstr16!("\\anathema\\xcp2.bin")).unwrap_or_default();
@@ -3056,30 +3048,6 @@ mod uefi_app {
                         com1("anathema-xboot: patch skipped (bytes differ): ");
                         com1(pt.why);
                         com1("\n");
-                    }
-                }
-            }
-            // the ent gate (decided above): re-tighten the csops entitlements stub after the lists loop (so it runs
-            // after AMFI_STANDIN_PATCHES nops/confirms the gate, then restores the kernel's native je).
-            if want_ent_gate {
-                for pt in ENT_GATE_PATCHES {
-                    let dst = core::slice::from_raw_parts_mut((pt.va - KBASE) as *mut u8, pt.expect.len());
-                    match apply_patch_in_buf(dst, pt.va, pt) {
-                        PatchOutcome::Applied => {
-                            com1("anathema-xboot: patched ");
-                            com1(pt.why);
-                            com1("\n");
-                        }
-                        PatchOutcome::AlreadyApplied => {
-                            com1("anathema-xboot: already patched in the kernel file: ");
-                            com1(pt.why);
-                            com1("\n");
-                        }
-                        PatchOutcome::SkippedBytesDiffer | PatchOutcome::OutOfBounds => {
-                            com1("anathema-xboot: patch skipped (bytes differ): ");
-                            com1(pt.why);
-                            com1("\n");
-                        }
                     }
                 }
             }
