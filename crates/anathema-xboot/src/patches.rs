@@ -878,8 +878,9 @@ fn rel32(from_next: u64, to: u64) -> [u8; 4] {
 
 /// putc stand-in for kprintf: appends `dil` to the serial ring at `ring_pa` (count at `count_pa`, ring length a power
 /// of two), then tail-calls the kernel's own PE_kputc if it is set. All addresses are physical; code runs at
-/// KBASE + pa, so the rip-relative offsets are the same. Clobbers only rax, rcx, rdx (caller-saved).
-pub fn build_kputc_cave(cave_pa: u64, count_pa: u64, ring_pa: u64, ring_len: u64, kputc_ptr_pa: u64) -> Vec<u8> {
+/// KBASE + pa, so the rip-relative offsets are the same. Clobbers only rax, rcx, rdx (caller-saved). `line_end` is a
+/// routine to call after each line feed (it must keep every register).
+pub fn build_kputc_cave(cave_pa: u64, count_pa: u64, ring_pa: u64, ring_len: u64, kputc_ptr_pa: u64, line_end: Option<u64>) -> Vec<u8> {
     let mut c: Vec<u8> = Vec::new();
     let at = |c: &Vec<u8>, extra: usize| cave_pa + (c.len() + extra) as u64;
     c.extend([0x48, 0x8b, 0x05]); // mov rax, [rip+count]
@@ -896,6 +897,11 @@ pub fn build_kputc_cave(cave_pa: u64, count_pa: u64, ring_pa: u64, ring_len: u64
     c.extend([0x48, 0x89, 0x05]); // mov [rip+count], rax
     let r = rel32(at(&c, 4), count_pa);
     c.extend(r);
+    if let Some(routine) = line_end {
+        c.extend([0x40, 0x80, 0xff, 0x0a, 0x75, 0x05, 0xe8]); // cmp dil, 10; jne past the call; call routine
+        let r = rel32(at(&c, 4), routine);
+        c.extend(r);
+    }
     c.extend([0x48, 0x8b, 0x05]); // mov rax, [rip+PE_kputc]
     let r = rel32(at(&c, 4), kputc_ptr_pa);
     c.extend(r);

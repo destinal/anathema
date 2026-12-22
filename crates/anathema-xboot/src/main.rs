@@ -14,7 +14,27 @@ fn main() -> uefi::Status {
 fn main() {}
 
 #[cfg(target_os = "uefi")]
+mod usb_debug;
+
+#[cfg(target_os = "uefi")]
 mod uefi_app {
+    // what goes to the screen also goes to the USB debug cable, if that is on
+    macro_rules! print {
+        ($($arg:tt)*) => {{
+            uefi::print!($($arg)*);
+            crate::usb_debug::print(format_args!($($arg)*));
+        }};
+    }
+    macro_rules! println {
+        () => { print!("\n") };
+        ($($arg:tt)*) => {{
+            uefi::println!($($arg)*);
+            crate::usb_debug::print(format_args!("{}\n", format_args!($($arg)*)));
+        }};
+    }
+
+    use crate::usb_debug;
+    use anathema_xboot::dbc;
     use alloc::string::String;
     use alloc::vec::Vec;
     use anathema_xboot::acpi::{
@@ -41,7 +61,7 @@ mod uefi_app {
     use anathema_xboot::report::{
         after_call_tramp, checkpoint_site, checkpoint_tramp, prologue_len, reset_tramp, sanitize, tail_lines, CHECKPOINTS, HDR_COUNTS, HDR_HOOKED,
         HDR_RING, HDR_SEQ, HDR_TRAMPS, HDR_WATCHDOG_DEADLINE, HDR_WATCHDOG_MSG, MAX_CHECKPOINTS, RESET_HOOKS, RING_LEN,
-        boot_context, previous_context, HDR_CONTEXT, watchdog, WATCHDOG_MSG,
+        boot_context, call_first, moved_prologue, previous_context, HDR_CONTEXT, watchdog, WATCHDOG_MSG,
     };
     use core::fmt::Write;
     use anathema_xboot::patches::{
@@ -59,7 +79,7 @@ mod uefi_app {
     use uefi::proto::media::file::{Directory, File, FileAttribute, FileHandle, FileInfo, FileMode};
     use uefi::mem::memory_map::MemoryMap;
     use uefi::prelude::*;
-    use uefi::{cstr16, print, println};
+    use uefi::cstr16;
 
     #[target_feature(enable = "rdrand")]
     unsafe fn rdrand64() -> u64 {
@@ -1425,6 +1445,7 @@ mod uefi_app {
     }
 
     fn com1(s: &str) {
+        usb_debug::com1(s);
         for b in s.bytes() {
             if b == b'\n' {
                 com1_byte(b'\r');
@@ -1472,6 +1493,9 @@ mod uefi_app {
         static anx_tramp_start: u8;
         static anx_tramp_end: u8;
     }
+
+    /// The USB debug cable's code in the kernel, behind the log area and like it part of the kernel image
+    const DBC_PA: u64 = LOG_AREA_PA + LOG_AREA_LEN;
 
     static mut TRAMP: *mut u8 = core::ptr::null_mut();
 
@@ -1785,6 +1809,13 @@ mod uefi_app {
             cstr16!("\\anathema\\early1.log"),
             cstr16!("\\anathema\\early2.log"),
         ];
+        // the boot log over a USB 3 debug cable (docs/usb-debug-cable.md): only with this file
+        if let Ok(file) = fs.read(cstr16!("\\anathema\\xdbc")) {
+            match acpi_find(b"MCFG").and_then(xhci::mcfg_segment0) {
+                Some(ecam) => usb_debug::start(ecam, dbc::options(core::str::from_utf8(&file).unwrap_or(""))),
+                None => println!("usb debug cable: no MCFG, off"),
+            }
+        }
         let mut early = if fs.try_exists(cstr16!("\\anathema\\xbootlog")).unwrap_or(false) {
             let files = paths.map(|path| fs.read(path).unwrap_or_default());
             Some(anathema_xboot::early::Journal::new(files.each_ref().map(Vec::as_slice)))
@@ -2159,6 +2190,20 @@ mod uefi_app {
             let o = (s.off + pa - s.pa) as usize;
             kernel_file.get(o..o + n)
         };
+        // the usb debug cable's controller is chosen here: without a cable on one, the kernel is left alone
+        let dbc_symbols = find_symbols(&kernel_file, &["_physmap_base", "_physmap_max"]);
+        let dbc_kernel = usb_debug::settle() && match (dbc::kernel_code(), &dbc_symbols[..]) {
+            (Some(_), [Some(_), Some(_)]) => true,
+            (code, _) => {
+                println!("usb debug cable: no kernel log, {}", if code.is_none() { "not an optimised build" } else { "no physmap symbols" });
+                false
+            }
+        };
+        let dbc_stub = |name: &str| {
+            let flush = dbc::FLUSH_HOOKS.contains(&name);
+            (dbc_kernel && (flush || dbc::POLL_HOOKS.contains(&name))).then_some(DBC_PA + dbc::KERNEL_STUBS + flush as u64 * dbc::STUB_LEN as u64)
+        };
+        let mut dbc_sites: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
         let mut report_hook_names: Vec<&str> = Vec::new();
         let mut cp_status: Vec<&str> = alloc::vec!["report mode off"; CHECKPOINTS.len()];
         let mut tramps: Vec<u8> = Vec::new();
@@ -2188,11 +2233,12 @@ mod uefi_app {
                     continue;
                 };
                 let tramp_pa = LOG_AREA_PA + HDR_TRAMPS + tramps.len() as u64;
-                let mut t = Vec::new();
+                let mut t = dbc_stub(CHECKPOINTS[i]).map(|s| call_first(tramp_pa, s)).unwrap_or_default();
                 // the watchdog runs in front of the interrupt entry's checkpoint
                 if CHECKPOINTS[i] == "_lapic_interrupt" && watchdog_secs.is_some() {
                     if let Some(panic_va) = find_symbols(&kernel_file, &["_panic"])[0] {
-                        t = watchdog(tramp_pa, LOG_AREA_PA + HDR_WATCHDOG_DEADLINE, LOG_AREA_PA + HDR_WATCHDOG_MSG, panic_va - KBASE);
+                        let at = tramp_pa + t.len() as u64;
+                        t.extend(watchdog(at, LOG_AREA_PA + HDR_WATCHDOG_DEADLINE, LOG_AREA_PA + HDR_WATCHDOG_MSG, panic_va - KBASE));
                         watchdog_hooked = true;
                     }
                 }
@@ -2207,6 +2253,31 @@ mod uefi_app {
                 cp_status[i] = "another loader patch already changed its start";
             }
             println!("report mode: {} checkpoints, {} panic reset hooks", cp_sites.len(), report_hook_names.len());
+        }
+        // the hooks of the usb debug cable that boot report mode does not have anyway
+        if dbc_kernel {
+            let names: Vec<&str> = dbc::POLL_HOOKS.iter().chain(dbc::FLUSH_HOOKS).copied().collect();
+            for (name, va) in names.iter().zip(find_symbols(&kernel_file, &names)) {
+                if report_mode && (CHECKPOINTS.contains(name) || RESET_HOOKS.contains(name)) {
+                    continue;
+                }
+                let site = va.and_then(|v| v.checked_sub(KBASE)).and_then(|pa| {
+                    let code = file_bytes(pa, 16)?;
+                    Some((pa, &code[..prologue_len(code)?]))
+                });
+                let (Some((pa, code)), Some(stub)) = (site, dbc_stub(name)) else {
+                    println!("usb debug cable: {} cannot be hooked", name);
+                    continue;
+                };
+                let tramp_pa = LOG_AREA_PA + HDR_TRAMPS + tramps.len() as u64;
+                let mut t = call_first(tramp_pa, stub);
+                t.extend(moved_prologue(tramp_pa + t.len() as u64, pa, code));
+                if HDR_TRAMPS + (tramps.len() + t.len()) as u64 <= LOG_HDR_LEN {
+                    tramps.extend(t);
+                    dbc_sites.push((pa, code.to_vec(), checkpoint_site(pa, code.len(), tramp_pa)));
+                }
+            }
+            println!("usb debug cable: {} more places in the kernel send its log", dbc_sites.len());
         }
         // a watchdog the checkpoint at _lapic_interrupt did not take in (no xreport, symbol or room) never fires
         let watchdog_secs = watchdog_secs.filter(|_| watchdog_hooked && cp_sites.iter().any(|c| CHECKPOINTS[c.0] == "_lapic_interrupt"));
@@ -2247,11 +2318,10 @@ mod uefi_app {
         for (j, &(pa, _)) in stops.iter().filter(|s| s.1 == b'R').enumerate() {
             let tramp_pa = LOG_AREA_PA + HDR_TRAMPS + tramps.len() as u64;
             // halt_all_cpus(boolean_t reboot): note a shutdown (reboot = 0) before the reset, the next start powers off
-            let mut t = if report_hook_names.get(j) == Some(&"_halt_all_cpus") {
-                anathema_xboot::report::halt_flag(tramp_pa, LOG_AREA_PA)
-            } else {
-                Vec::new()
-            };
+            let mut t = report_hook_names.get(j).and_then(|n| dbc_stub(n)).map(|s| call_first(tramp_pa, s)).unwrap_or_default();
+            if report_hook_names.get(j) == Some(&"_halt_all_cpus") {
+                t.extend(anathema_xboot::report::halt_flag(tramp_pa + t.len() as u64, LOG_AREA_PA));
+            }
             t.extend(reset_tramp(tramp_pa + t.len() as u64, (j + 1) as u8, LOG_AREA_PA));
             if HDR_TRAMPS + (tramps.len() + t.len()) as u64 > LOG_HDR_LEN {
                 println!("stop: no room for reset hook {}", j + 1);
@@ -2445,7 +2515,8 @@ mod uefi_app {
             )
         };
         print!("{}", log_area_note);
-        let ksize_end = if log_area { LOG_AREA_PA + LOG_AREA_LEN } else { ksize_end };
+        let dbc_kernel = dbc_kernel && log_area;
+        let ksize_end = if log_area { DBC_PA + if dbc_kernel { dbc::KERNEL_LEN } else { 0 } } else { ksize_end };
         let kaddr = 0x100000u64;
         println!(
             "boot data: args {:#x}, tree {:#x} ({} bytes), map {:#x}, end {:#x}",
@@ -2851,7 +2922,8 @@ mod uefi_app {
                 }
             }
         }
-        boot::stall(core::time::Duration::from_micros(4_000_000));
+        usb_debug::pause(4000);
+        usb_debug::finish(dbc_kernel);
         com1("anathema-xboot: exiting boot services\n");
 
         // nothing may allocate after exit_boot_services
@@ -2861,8 +2933,10 @@ mod uefi_app {
             LOG_AREA_PA + LOG_HDR_LEN + LOG_RING_LEN + LOG_PANIC_LEN,
             LOG_SERIAL_LEN,
             PE_KPUTC_PA,
+            dbc_kernel.then_some(DBC_PA + dbc::KERNEL_STUBS),
         );
         let mmap = unsafe { boot::exit_boot_services(Some(MemoryType::LOADER_DATA)) };
+        usb_debug::boot_services_gone();
         probe(1);
         let raw = mmap.buffer();
         let meta = mmap.meta();
@@ -3076,6 +3150,28 @@ mod uefi_app {
                         core::ptr::write_volatile((LOG_AREA_PA + HDR_HOOKED + *i as u64) as *mut u8, 1);
                     }
                 }
+                if dbc_kernel {
+                    let panic_buffer = if r64(DEBUG_BUF_BASE_PA) == panic_va { KBASE + DEBUG_BUF_BASE_PA } else { 0 };
+                    let pump = dbc::Pump {
+                        physmap_base: dbc_symbols[0].unwrap_or(0),
+                        physmap_max: dbc_symbols[1].unwrap_or(0),
+                        msgbuf: KBASE + MSGBUF_PA,
+                        panic: panic_buffer,
+                        kprintf_count: KBASE + LOG_AREA_PA + 8,
+                        kprintf_ring: KBASE + LOG_AREA_PA + LOG_HDR_LEN + LOG_RING_LEN + LOG_PANIC_LEN,
+                        kprintf_len: LOG_SERIAL_LEN,
+                        lowest: KBASE,
+                        ..Default::default()
+                    };
+                    if usb_debug::install_kernel_part(DBC_PA, pump) {
+                        for (pa, orig, site) in dbc_sites.iter() {
+                            let mem = core::slice::from_raw_parts_mut(*pa as *mut u8, orig.len());
+                            if mem == &orig[..] {
+                                mem.copy_from_slice(site);
+                            }
+                        }
+                    }
+                }
                 for (pa, site) in r_sites.iter() {
                     core::ptr::copy_nonoverlapping(site.as_ptr(), *pa as *mut u8, site.len());
                 }
@@ -3097,6 +3193,7 @@ mod uefi_app {
         }
         com1("anathema-xboot: kernel copied, jumping\n");
         unsafe { paint_band(4, 0x00ff_00ff); }
+        usb_debug::last_words();
         unsafe { handoff(pml4_pa, gdtr_pa, kern.entry_pa as u32, boot_args_pa as u32) }
     }
 }

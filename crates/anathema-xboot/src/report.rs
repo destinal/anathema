@@ -233,8 +233,23 @@ fn rel32(from_next: u64, to: u64) -> [u8; 4] {
 /// match. Keeps every register; flags are dead at a function entry.
 pub fn checkpoint_tramp(tramp_pa: u64, fn_pa: u64, prologue: &[u8], id: u8, area_pa: u64) -> Vec<u8> {
     let mut c: Vec<u8> = Vec::new();
-    let next = |c: &Vec<u8>, extra: usize| tramp_pa + (c.len() + extra) as u64;
     record(&mut c, tramp_pa, id, area_pa);
+    let r = moved_prologue(tramp_pa + c.len() as u64, fn_pa, prologue);
+    c.extend(r);
+    c
+}
+
+/// `call routine` at `at_pa`, in front of other trampoline code. The routine must keep every register.
+pub fn call_first(at_pa: u64, routine_pa: u64) -> Vec<u8> {
+    let mut c: Vec<u8> = alloc::vec![0xe8];
+    c.extend(rel32(at_pa + 5, routine_pa));
+    c
+}
+
+/// A function's moved first instructions, then the jump back behind them.
+pub fn moved_prologue(tramp_pa: u64, fn_pa: u64, prologue: &[u8]) -> Vec<u8> {
+    let mut c: Vec<u8> = Vec::new();
+    let next = |c: &Vec<u8>, extra: usize| tramp_pa + (c.len() + extra) as u64;
     let mut i = 0;
     while i < prologue.len() {
         if prologue[i] == 0xe8 {

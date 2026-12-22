@@ -442,7 +442,7 @@ fn kputc_cave_and_site_point_where_they_should() {
     let rel = |b: &[u8], at: usize, base: u64| {
         (base + at as u64 + 4).wrapping_add(i32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as i64 as u64)
     };
-    let cave = build_kputc_cave(0xc4_d200, 0x300_0008, 0x308_5000, 0x4_0000, 0x105_c990);
+    let cave = build_kputc_cave(0xc4_d200, 0x300_0008, 0x308_5000, 0x4_0000, 0x105_c990, None);
     assert_eq!(cave.len(), 51);
     assert_eq!(rel(&cave, 3, 0xc4_d200), 0x300_0008); // load count
     assert_eq!(u32::from_le_bytes(cave[11..15].try_into().unwrap()), 0x3_ffff); // ring mask
