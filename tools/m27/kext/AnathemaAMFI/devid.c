@@ -148,6 +148,7 @@ enum { PV_DICT = 1, PV_ARRAY, PV_STRING, PV_TRUE, PV_FALSE, PV_INT, PV_DATA, PV_
 #define PV_MAX 1024
 #define PV_ARENA 8192
 #define PV_DEPTH 16
+#define PV_KEY_MAX 1024     /* bytes of a dict key: each is compared with every key before it */
 #define DATA_MAX 8192
 struct pv {
     const u8 *s;
@@ -922,9 +923,9 @@ static int pv_get(const struct ptree *t, int d, const char *k) {
     while (k[n]) n++;
     return pv_get_n(t, d, (const u8 *)k, n);
 }
-/* appends c to p (*last: p's last child so far, -1 if none); a key already in the dict p is refused */
+/* appends c to p (*last: p's last child so far, -1 if none); a key already in the dict p, or an overlong one, is refused */
 static int pv_add(struct ptree *t, int p, int *last, int c, int is_key) {
-    if (is_key && pv_get_n(t, p, t->v[c].s, t->v[c].n) >= 0) return -1;
+    if (is_key && (t->v[c].n > PV_KEY_MAX || pv_get_n(t, p, t->v[c].s, t->v[c].n) >= 0)) return -1;
     if (*last < 0) t->v[p].child = c;
     else t->v[*last].next = c;
     *last = c;

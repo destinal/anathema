@@ -472,6 +472,9 @@ def main():
                                    "ENT_PLATFORM", 0, 0),
                                   ("xml_int64_min", plain.replace(b"<dict>", b"<dict><key>com.example.n</key><integer>-9223372036854775808</integer>"),
                                    "ENT_PROFILE", 0, 0),
+                                  # keys have a length limit: 1024 bytes are read, one more is not
+                                  ("xml_key_1024", plain.replace(b"<dict>", b"<dict><key>com.apple.security." + b"k" * 1005 + b"</key><true/>"), "OK", 6, S),
+                                  ("xml_key_1025", plain.replace(b"<dict>", b"<dict><key>com.apple.security." + b"k" * 1006 + b"</key><true/>"), "ENT_FORMAT", 0, 0),
                                   ("xml_int64_over", plain.replace(b"<dict>", b"<dict><key>com.example.n</key><integer>9223372036854775808</integer>"),
                                    "ENT_FORMAT", 0, 0)]:
         cases.append((nm, dict(chain=dev, signer=leaf, skey=lk, ents=unres, xml_raw=raw), st, cat, add, TEAM))
