@@ -1874,7 +1874,9 @@ mod uefi_app {
             Err(_) => return fail("cannot open the boot file system"),
         };
         let mut fs = FileSystem::new(fs_proto);
-        // \anathema\xconsole: the remote console (nothing happens without the file)
+        // \anathema\xconsole: the remote console. Without the file it is ON with the defaults (COM1 and USB serial,
+        // 115200, writes allowed): anyone on the serial line can take over the boot. Only `off` or `write=0` in the file
+        // closes it (owner's choice, 2026-12-21; see console/config.rs Config::default and PROGRESS "Relaxed check").
         let prev_fired = prev.as_ref().is_some_and(|p| {
             let m = &WATCHDOG_MSG[..WATCHDOG_MSG.len() - 1];
             p.panic.windows(m.len()).any(|w| w == m)
