@@ -255,7 +255,7 @@ try:
     q.key("3", "meta_l", "shift"); time.sleep(5)                               # a screenshot by key
     note("control center, notification center, screenshot key done")
     # the rest (end of the walk, idle, collection, shutdown) is walk.sh's; only screenshots from here on
-    end = time.monotonic() + 300 + a.idle2 + 1500
+    end = time.monotonic() + 300 + a.idle2 + 2400
     k = 0
     while proc.poll() is None and time.monotonic() < end:
         time.sleep(30)

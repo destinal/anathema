@@ -12,10 +12,18 @@ for u in /Users/*; do
     cp -R -X "$u/Library/Logs/DiagnosticReports/." "$O/user/$n/" 2>> "$O/errors.txt"
 done
 # log show can take minutes on a busy boot; stop it after 15 minutes so the run still ends
-log show --last boot --style compact --info --predicate 'eventMessage CONTAINS "crashed" OR eventMessage CONTAINS "EXC_" OR eventMessage CONTAINS "Service exited due to" OR eventMessage CONTAINS "exited with abnormal code" OR eventMessage CONTAINS[c] "jetsam" OR eventMessage CONTAINS[c] "too many corpses" OR eventMessage CONTAINS "Service only ran for"' > "$O/log.txt" 2>&1 &
+log show --last boot --style compact --info --predicate 'eventMessage CONTAINS "crashed" OR eventMessage CONTAINS "EXC_" OR eventMessage CONTAINS "Service exited due to" OR eventMessage CONTAINS "exited with abnormal code" OR eventMessage CONTAINS[c] "jetsam" OR eventMessage CONTAINS[c] "too many corpses" OR eventMessage CONTAINS "Service only ran for" OR eventMessage CONTAINS "Fatal error" OR eventMessage CONTAINS "uncaught exception"' > "$O/log.txt" 2>&1 &
 p=$!; i=0
 while kill -0 $p 2>/dev/null && [ $i -lt 900 ]; do sleep 1; i=$((i+1)); done
 kill $p 2>/dev/null && echo "log show timed out after $i s" >> "$O/errors.txt"
 wait $p
-echo "log-rc=$? lines=$(wc -l < "$O/log.txt") seconds=$i" > "$O/done.txt"
+r=$?
+# the last lines each crashed program logged (an assertion or exception text is often only there); 12 programs at most
+mkdir -p "$O/ctx"
+find /Library/Logs/DiagnosticReports /Users/*/Library/Logs/DiagnosticReports -name '*.ips' 2>/dev/null |
+    sed -E 's|.*/||; s/-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}.*//' | sort | uniq -c | sort -rn | head -12 |
+    while read -r c p; do
+        log show --last boot --style compact --info --debug --predicate "process == \"$p\"" 2>/dev/null | tail -60 > "$O/ctx/$p.txt"
+    done
+echo "log-rc=$r lines=$(wc -l < "$O/log.txt") seconds=$i" > "$O/done.txt"
 sync
