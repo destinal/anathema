@@ -24,6 +24,8 @@ sqrt(-1)       invalid
 fmax(1,nan)    none
 nan<1          invalid
 nan==1         none
+1>0&&nan>1     invalid
+1<0&&nan>1     none
 raise o|x      overflow inexact
 fpsr flags 14
 setflag o      overflow

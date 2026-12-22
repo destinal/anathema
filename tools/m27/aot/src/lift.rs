@@ -279,6 +279,11 @@ impl<'a> Lifter<'a> {
     }
 
     /// Flags leave the unit (return, tail call, call): store them for whoever runs next.
+    /// `fcmpe` raises invalid for a quiet NaN too: see clif.rs, cmpe
+    fn cmpe(&self, e: bool, a: &str, b: &str) -> String {
+        if e && self.p.fpflags { format!("{{ extern void aot_x_cmpe(double, double); aot_x_cmpe({a}, {b}); }} ") } else { String::new() }
+    }
+
     fn fsave(&self) -> &'static str {
         if self.fl { "FSAVE; " } else { "" }
     }
@@ -1195,17 +1200,19 @@ impl<'a> Lifter<'a> {
                 };
                 format!("{set}({rd}, {e});")
             }
-            Fcmp { ftype: 3, rn, rm, zero, .. } => {
+            Fcmp { ftype: 3, rn, rm, zero, e } => {
                 let b = if zero { "0.0".to_string() } else { format!("H2F(c->v[{rm}].h[0])") };
-                format!("FCMP(H2F(c->v[{rn}].h[0]), {b});")
+                let pre = self.cmpe(e, &format!("H2F(c->v[{rn}].h[0])"), &b);
+                format!("{pre}FCMP(H2F(c->v[{rn}].h[0]), {b});")
             }
             Fcsel { ftype: 3, rd, rn, rm, cond: cc } => {
                 format!("c->v[{rd}].q = (u16)({} ? c->v[{rn}].h[0] : c->v[{rm}].h[0]);", cond(cc))
             }
-            Fcmp { ftype, rn, rm, zero, .. } => {
+            Fcmp { ftype, rn, rm, zero, e } => {
                 let (get, _) = fpacc(ftype);
                 let b = if zero { "0.0".to_string() } else { format!("c->v[{rm}].{get}[0]") };
-                format!("FCMP(c->v[{rn}].{get}[0], {b});")
+                let pre = self.cmpe(e, &format!("c->v[{rn}].{get}[0]"), &b);
+                format!("{pre}FCMP(c->v[{rn}].{get}[0], {b});")
             }
             Fcsel { ftype, rd, rn, rm, cond: cc } => {
                 let (get, set) = fpacc(ftype);
@@ -1257,12 +1264,13 @@ impl<'a> Lifter<'a> {
                     format!("{set}({rd}, ({ct}){src});")
                 }
             }
-            Fccmp { ftype, rn, rm, cond: cc, nzcv, .. } => {
+            Fccmp { ftype, rn, rm, cond: cc, nzcv, e } => {
                 let (get, _) = fpacc(ftype);
                 let v = |r: u8| if ftype == 3 { format!("H2F(c->v[{r}].h[0])") } else { format!("c->v[{r}].{get}[0]") };
                 format!(
-                    "if ({}) {{ FCMP({}, {}); }} else {{ N = {}; Z = {}; C = {}; V = {}; }}",
+                    "if ({}) {{ {}FCMP({}, {}); }} else {{ N = {}; Z = {}; C = {}; V = {}; }}",
                     cond(cc),
+                    self.cmpe(e, &v(rn), &v(rm)),
                     v(rn),
                     v(rm),
                     (nzcv >> 3) & 1,
@@ -1845,7 +1853,7 @@ mod commpage_tests {
             tiny: vec![],
             data: vec![],
             eh: Default::default(),
-            go: false,
+            go: false, fpflags: false,
             resume: vec![],
         }
     }
@@ -1950,7 +1958,7 @@ mod eh_tests {
             tiny: vec![],
             data: vec![],
             eh,
-            go: false,
+            go: false, fpflags: false,
             resume: vec![],
         }
     }

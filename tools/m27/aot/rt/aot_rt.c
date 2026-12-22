@@ -1876,6 +1876,8 @@ u64 aot_x_jcvt(double d) {
     u32 r = (u32)(i64)m;
     return r | (u64)(t == d && (double)(i32)r == d && !(d == 0 && signbit(d))) << 32;
 }
+/* only for its flags: invalid for any NaN */
+void aot_x_cmpe(double a, double b) { __asm__ volatile("comisd %1, %0" : : "x"(a), "x"(b) : "cc"); }
 const u32 aot_cp_zero = 0;
 
 void aot_dczva(u64 a) { memset((void *)(a & ~63ull), 0, 64); }

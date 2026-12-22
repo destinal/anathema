@@ -70,6 +70,7 @@ const RT: &[(&str, &[Type], Option<Type>)] = &[
     ("aot_x_h2f", &[I32], Some(F64)),
     ("aot_x_d2h", &[F64], Some(I32)),
     ("aot_x_jcvt", &[F64], Some(I64)),
+    ("aot_x_cmpe", &[F64, F64], None),
 ];
 
 /// runtime functions only Go programs' units call (declared only for them, so other objects stay as they were)
@@ -1417,6 +1418,25 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             0 => Ok(F32),
             _ => Ok(F64),
         }
+    }
+    /// `fcmpe` (C's < and its kin) raises invalid for a quiet NaN too, which cranelift's compare (ucomisd) does not:
+    /// a compare by the runtime before it, when `when`, in programs that can see the flags.
+    fn cmpe(&mut self, e: bool, when: Option<Value>, a: Value, b: Value) {
+        if !e || !self.lf.p.fpflags {
+            return;
+        }
+        let wide = |x: &mut Self, v: Value| {
+            let v = if x.b.func.dfg.value_type(v) == F32 { x.b.ins().fpromote(F64, v) } else { v };
+            match when {
+                Some(c) => {
+                    let z = x.b.ins().f64const(0.0);
+                    x.b.ins().select(c, v, z)
+                }
+                None => v,
+            }
+        };
+        let (a, b) = (wide(self, a), wide(self, b));
+        self.rt("aot_x_cmpe", &[a, b]);
     }
     fn fcmp_flags(&mut self, a: Value, b: Value) {
         let n = self.b.ins().fcmp(FloatCC::LessThan, a, b);
@@ -3275,7 +3295,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 let r = self.fma(a, b, acc);
                 self.vset(rd, r)
             }
-            Fcmp { ftype: 3, rn, rm, zero, .. } => {
+            Fcmp { ftype: 3, rn, rm, zero, e } => {
                 let h = self.lane(rn, 1, 0);
                 let h = self.b.ins().uextend(I32, h);
                 let a = self.rt("aot_x_h2f", &[h]).unwrap();
@@ -3286,6 +3306,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     let h = self.b.ins().uextend(I32, h);
                     self.rt("aot_x_h2f", &[h]).unwrap()
                 };
+                self.cmpe(e, None, a, b);
                 self.fcmp_flags(a, b)
             }
             Fcsel { ftype: 3, rd, rn, rm, cond: cc } => {
@@ -3309,7 +3330,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 let h = self.b.ins().ireduce(I16, h);
                 self.vset(rd, h)
             }
-            Fcmp { ftype, rn, rm, zero, .. } => {
+            Fcmp { ftype, rn, rm, zero, e } => {
                 let t = self.ftype(ftype)?;
                 let a = self.vget(rn, t);
                 let b = if zero {
@@ -3321,12 +3342,14 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 } else {
                     self.vget(rm, t)
                 };
+                self.cmpe(e, None, a, b);
                 self.fcmp_flags(a, b)
             }
-            Fccmp { ftype, rn, rm, cond: cc, nzcv, .. } => {
+            Fccmp { ftype, rn, rm, cond: cc, nzcv, e } => {
                 let t = self.ftype(ftype)?;
                 let c = self.cond(cc);
                 let (a, b) = if ftype == 3 { (self.h2f(rn), self.h2f(rm)) } else { (self.vget(rn, t), self.vget(rm, t)) };
+                self.cmpe(e, Some(c), a, b);
                 let old: Vec<Value> = (0..4).map(|k| self.b.use_var(self.f[k])).collect();
                 self.fcmp_flags(a, b);
                 for k in 0..4 {

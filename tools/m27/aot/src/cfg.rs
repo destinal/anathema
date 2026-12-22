@@ -44,6 +44,8 @@ pub struct Program {
     /// A Go program (`__go_buildinfo`): Go saves return addresses (gobuf.pc, the morestack caller) and later branches
     /// to them, so every call's return site can be resumed (`resume`, Lifter::go_check, the runtime's aot_go_after).
     pub go: bool,
+    /// the program can look at the floating-point exception flags: `fcmpe` of a quiet NaN raises invalid only then
+    pub fpflags: bool,
     /// per unit, in Go programs: the return sites of its calls that are in the unit (labels the unit can be entered at)
     pub resume: Vec<Vec<u64>>,
 }
@@ -51,6 +53,11 @@ pub struct Program {
 /// True for a Go program: its build info section is there.
 pub fn is_go(m: &Macho) -> bool {
     m.segs.iter().flat_map(|s| s.sects.iter()).any(|s| s.name == "__go_buildinfo")
+}
+
+/// Does the program import a function that tells it the floating-point exception flags?
+fn reads_fpflags(m: &Macho) -> bool {
+    m.imports.iter().any(|i| matches!(i.name.as_str(), "_fetestexcept" | "_fegetexceptflag" | "_fegetenv" | "_feholdexcept"))
 }
 
 fn is_code_sect(flags: u32) -> bool {
@@ -103,6 +110,7 @@ impl Program {
             data: dic.iter().map(|&(a, l)| (a, a + l)).collect(),
             eh: crate::eh::EhInfo::parse(m),
             go: is_go(m),
+            fpflags: reads_fpflags(m),
             resume: vec![],
         };
         // Function starts.

@@ -98,6 +98,12 @@ int main(void) {
     clear();
     n = qnan == one;
     flags("nan==1");
+    clear();
+    n = one > zero && qnan > one;
+    flags("1>0&&nan>1");
+    clear();
+    n = one < zero && qnan > one;
+    flags("1<0&&nan>1");
     (void)d;
     (void)n;
 
