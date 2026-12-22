@@ -907,7 +907,12 @@ static __attribute__((noinline)) void enter_signal(cpu_t *c, eframe *f) {
     arm_context ac;
     ucontext_t *uc = (ucontext_t *)f->gpr[2];
     /* a program's own SIGILL handler hears nothing of an entry without room */
-    if (uc && f->gpr[0] == SIGILL && aot_noroom_go(&uc->uc_mcontext->__ss)) return;
+    if (uc && f->gpr[0] == SIGILL && aot_noroom_go(&uc->uc_mcontext->__ss)) {
+        f->exc = f->pop = 0; /* back to _sigtramp as from a handler that did nothing */
+        f->or12 = f->r12, f->or13 = f->r13, f->or14 = f->r14;
+        CEXC(c) = exc;
+        return;
+    }
     if (uc) {
         memset(&ac, 0, sizeof ac);
         ac.real = uc;

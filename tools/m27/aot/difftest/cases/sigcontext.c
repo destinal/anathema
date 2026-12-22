@@ -1,7 +1,7 @@
-// difftest: flags=-O1
+// difftest: flags=-O1 backends=cranelift
 // E5: a SA_SIGINFO handler's ucontext_t is arm64's: its size, the fault address, a frame record chain to walk, and going
 // on in a function of the program by setting the pc. (Moving the pc past the faulting instruction can't be translated:
-// the program then dies of the signal, with a message.)
+// the program then dies of the signal, with a message. The C backend keeps fp in a C variable: no chain there.)
 #include <signal.h>
 #include <setjmp.h>
 #include <stdio.h>
