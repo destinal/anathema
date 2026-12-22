@@ -580,7 +580,7 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 		}
 		Id lod = lodV && !isZero(lodV) ? u32of(lodV) : 0;
 		if (layer)
-			coord = append(coord, tn.coords, layer, tU32);
+			coord = append(coord, tn.cube ? 2 : tn.coords, layer, tU32); // a cube write has (x, y) and a face
 		b.capability(spv::CapabilityStorageImageWriteWithoutFormat);
 		guarded([&] {
 			Id img = loadImage(tex, true, st, keyOf(st), nu, false, lod);

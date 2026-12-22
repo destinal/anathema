@@ -321,6 +321,7 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	air2spv::Options opt = anaTranslatorOptions(vk);
 	std::vector<uint8_t> air = anaFunctionAIR(vf);
 	opt.linked = anaLinkedFunctions(desc.vertexLinkedFunctions, "vertex");
+	opt.samples = (uint32_t)std::max<NSUInteger>(1, desc.rasterSampleCount);
 	std::vector<uint32_t> spv;
 	std::string err;
 	_vsName = vf.name.UTF8String;

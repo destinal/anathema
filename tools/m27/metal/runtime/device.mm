@@ -274,6 +274,7 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 	}
 	_vk = vk;
 	_port = port;
+	anaHookArgumentEncoders();
 	IORegistryEntryGetRegistryEntryID(port, &_registryID);
 	// the driver's name, never the host GPU's (spec 04 §4.2: no vendor names that make clients refuse the device)
 	_name = [NSString stringWithFormat:@"Anathema Metal (Vulkan: %s)", vk->driverName.c_str()];
@@ -361,7 +362,9 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 - (uint32_t)peerIndex { return 0; }
 - (uint32_t)peerCount { return 0; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
-- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; } // tier 2 needs argument buffers (T3)
+// resources are 64-bit handles and addresses in client memory, read by the shaders themselves: tier 2 is what this is
+- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)args { return anaArgumentEncoder(self, args); }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; } // read_write textures: later
 // what the device can really render with (spec 01 §1.2: a browser needs the honest answer)
 - (BOOL)supportsTextureSampleCount:(NSUInteger)n
@@ -380,7 +383,7 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
 - (BOOL)supportsShaderBarycentricCoordinates { return NO; }
-- (NSUInteger)maxArgumentBufferSamplerCount { return 0; }
+- (NSUInteger)maxArgumentBufferSamplerCount { return 1024; }
 - (BOOL)shouldMaximizeConcurrentCompilation { return NO; }
 - (void)setShouldMaximizeConcurrentCompilation:(BOOL)v {}
 - (NSUInteger)maximumConcurrentCompilationTaskCount { return 1; }

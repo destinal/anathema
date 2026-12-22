@@ -118,6 +118,18 @@ struct Options {
 // the stage of a function (kernel, vertex, fragment); false if the module does not declare it as an entry
 bool functionStage(const void *bitcode, size_t size, const std::string &name, Stage &stage, std::string &error);
 
+// a member of an argument buffer (MTLArgumentEncoder): [[id(n)]] and where its value goes. Textures, samplers and
+// pointers are 8 bytes (abi.h handles, addresses), constants their own size
+struct ArgMember {
+	uint32_t id = 0, count = 1, offset = 0, stride = 8;
+	char kind = 'x'; // 't' texture, 's' sampler, 'b' buffer address, 'c' constant, 'x' something else
+	std::string typeName, name;
+	std::vector<ArgMember> pointee; // a pointer to another argument buffer: its members and size
+	uint32_t pointeeSize = 0;
+};
+bool argumentLayout(const void *bitcode, size_t size, const std::string &entry, uint32_t index, std::vector<ArgMember> &members,
+                    uint32_t &bytes, uint32_t &align, std::string &error);
+
 // the entry points of a module (kernels only at T1)
 bool listKernels(const void *bitcode, size_t size, std::vector<std::string> &names, std::string &error);
 

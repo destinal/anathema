@@ -28,7 +28,7 @@ static NSString *const kFast = @
 "  r[18] = fast::fract(x); r[19] = fast::floor(x); r[20] = fast::clamp(x, T(-1), T(1)); r[21] = fast::min(x, y); r[22] = fast::max(x, y); r[23] = fast::powr(p, y); r[24] = fast::exp10(x / 4); r[25] = fast::log10(p);\n"
 "  r[26] = fast::length(vec<T, 3>(x, y, 1)); r[27] = fast::normalize(vec<T, 3>(x, y, 1)).y; r[28] = fast::distance(vec<T, 2>(x, y), vec<T, 2>(y, x)); r[29] = x / y; r[30] = fast::round(x); r[31] = fast::rint(x); }\n"
 "kernel void vm(const device float *a [[buffer(0)]], const device float *b [[buffer(1)]], device T *o [[buffer(2)]], uint i [[thread_position_in_grid]]) { vec<T, 3> x(a[i], b[i], a[i] - b[i]), y(b[i], 1, a[i]); device T *r = o + i * 32;\n"
-"  vec<T, 3> c = cross(x, y), f = reflect(x, normalize(y)), g = refract(normalize(x), normalize(y), T(.8)), h = mix(x, y, T(.3)), s = smoothstep(T(-1), T(2), x), t = faceforward(x, y, c);\n"
+"  vec<T, 3> c = cross(x, y), f = reflect(x, normalize(y)), g = refract(normalize(x), normalize(y), T(.8)), h = mix(x, y, T(.3)), s = smoothstep(T(-1), T(2), x), t = faceforward(x, y, h);\n"
 "  matrix<T, 3, 3> m(x, y, c + T(1)); vec<T, 3> mv = m * x, vm = x * m; T d = determinant(m); matrix<T, 3, 3> tr = transpose(m); T co; T si = sincos(x.x, co); T fr = modf(x.x, co);\n"
 "  for (int k = 0; k < 3; k++) { r[k] = c[k]; r[3 + k] = f[k]; r[6 + k] = g[k]; r[9 + k] = h[k]; r[12 + k] = s[k]; r[15 + k] = t[k]; r[18 + k] = mv[k]; r[21 + k] = vm[k]; r[24 + k] = tr[1][k]; }\n"
 "  r[27] = d; r[28] = si; r[29] = fr; r[30] = co; int e; r[31] = frexp(x.y, e) + T(e); }\n";

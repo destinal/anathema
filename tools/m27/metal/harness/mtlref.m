@@ -6,6 +6,7 @@
 //   -l: make the device from the layer's library instead of asking the system; -s: skip the first START cases
 // Offscreen only. A crash is caught and ends the run with "CRASH <number> <name>" (tests/mtlref.sh goes on after it).
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <stdarg.h>
 #import "mtlref.h"
 
@@ -20,6 +21,8 @@ static void die(int sig)
 	char b[400];
 	int n = snprintf(b, sizeof b, "\n%s %d %s signal %d\n", sig == SIGALRM ? "HANG" : "CRASH", gNo, gName, sig);
 	write(1, b, n);
+	void *fr[24];
+	backtrace_symbols_fd(fr, backtrace(fr, 24), 2);
 	_exit(42);
 }
 

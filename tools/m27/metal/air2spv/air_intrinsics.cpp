@@ -530,6 +530,7 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 		(void)f32;
 		return r;
 	}
+	if (op == "get_simdgroup_size") return b.cInt(ty(), 32);
 	if (op == "get_num_samples") return b.op(t->isIntegerTy(32) ? spv::OpCopyObject : spv::OpUConvert, ty(), {b.cU32(opt.samples)});
 
 	// ---- float math (02 §9.1; precision: 03 §9) ----

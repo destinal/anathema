@@ -341,7 +341,7 @@ Id Translator::simdEmulated(CallInst *ci, const std::string &full, const std::st
 		uint64_t v = sgn ? (max ? (1ull << (w - 1)) : ((1ull << (w - 1)) - 1)) : (max ? 0 : (w == 64 ? ~0ull : (1ull << w) - 1));
 		return b.cInt(mapType(et), v);
 	};
-	Value *v0 = ci->getArgOperand(0);
+	Value *v0 = ci->arg_size() ? ci->getArgOperand(0) : nullptr;
 	if ((o == "simd_sum" || o == "simd_product") && isF) {
 		bool sum = o == "simd_sum";
 		return perElement(v0, [&](Id e, Type *et) {

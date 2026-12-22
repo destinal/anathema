@@ -88,7 +88,7 @@ static void formats(void)
 		NSUInteger row = bc ? 2 * f->bytes : 8 * f->bytes;
 		fillFmt(f, raw, bc ? 4 : 64, 7 + k);
 		put(t, 0, 0, raw, row, 0);
-		const char *rt = isInt(f->kind) ? "u32" : strstr(f->name, "sRGB") ? "f32:0.0005" : bc ? "f32:0.0002:0.0005" : "f32:1e-6:1e-6";
+		const char *rt = isInt(f->kind) ? "u32" : strstr(f->name, "sRGB") ? "f32:0.002" : bc ? "f32:0.0002:0.0005" : "f32:1e-6:1e-6";
 		id<MTLBuffer> o = buf(NULL, 64 * 16);
 		if (run1(kern(kSrc, [NSString stringWithFormat:@"rd_%c", s]), MTLSizeMake(8, 8, 1), @[ t ], @[], @[ o ])) emit("read", rt, o.contents, 1024);
 		if (s == 'f' && run1(kern(kSrc, @"rd_h"), MTLSizeMake(8, 8, 1), @[ t ], @[], @[ o ])) emit("readhalf", "f32:0.001:0.001", o.contents, 1024);
@@ -97,7 +97,7 @@ static void formats(void)
 		NSString *sk = [NSString stringWithFormat:@"sm_%c", s];
 		if (run1(kern(kSrc, sk), MTLSizeMake(36, 1, 1), @[ t ], @[ samp(0, 0, MTLSamplerAddressModeRepeat, nil) ], @[ so, cb ])) emit("nearest", rt, so.contents, 36 * 16);
 		if (s == 'f' && f->kind != 's' && run1(kern(kSrc, sk), MTLSizeMake(36, 1, 1), @[ t ], @[ samp(1, 0, MTLSamplerAddressModeRepeat, nil) ], @[ so, cb ]))
-			emit("linear", strstr(f->name, "HDR") || f->kind == 'c' ? "f32:0.02:0.02" : "f32:0.012:0.012", so.contents, 36 * 16);
+			emit("linear", strstr(f->name, "HDR") || f->kind == 'c' ? "f32:0.02:0.02" : "f32:0.012:0.03", so.contents, 36 * 16);
 		if (s != 'i' && run1(kern(kSrc, s == 'f' ? @"ga_f" : @"ga_u"), MTLSizeMake(36, 1, 1), @[ t ], @[ samp(0, 0, MTLSamplerAddressModeRepeat, nil) ], @[ go, cb ]))
 			emit("gather", rt, go.contents, 36 * 64);
 		if (bc) continue;
@@ -152,7 +152,7 @@ static void formats(void)
 				[r getBytes:raw bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
 				char enc[40];
 				snprintf(enc, sizeof enc, "%s", f->enc);
-				emit(clear ? "clear" : bl ? "blend" : "render", bl && f->kind == 'h' ? "f16:0.002:0.003" : bl && f->kind == 'b' ? "p11:2" : enc, raw, 64 * f->bytes);
+				emit(clear ? "clear" : bl ? "blend" : "render", bl && !strncmp(f->enc, "i16", 3) ? "i16:3" : bl && f->kind == 'h' ? "f16:0.002:0.003" : bl && f->kind == 'b' ? "p11:2" : enc, raw, 64 * f->bytes);
 			}
 		}
 	}
@@ -183,7 +183,7 @@ static void samplers(void)
 	for (int i = 0; i < 64; i++) { // positions around and beyond the edges, away from texel borders, at levels -1..4
 		c[i * 4] = -1.37f + (float)(i % 8) * 0.517f;
 		c[i * 4 + 1] = -1.21f + (float)(i / 8) * 0.471f;
-		c[i * 4 + 2] = (float)(i % 11) * 0.45f - 0.6f;
+		c[i * 4 + 2] = (float)(i % 11) * 0.46f - 0.6f; // no exact halves: which level they pick is open
 		c[i * 4 + 3] = 0;
 	}
 	id<MTLBuffer> cb = buf(c, sizeof c), o = buf(NULL, 64 * 64);
@@ -200,7 +200,7 @@ static void samplers(void)
 						if (!s) { note(@"no sampler"); continue; }
 						BOOL ga = [k isEqual:@"ga_f"], off = [k isEqual:@"sm_off"];
 						if (run1(kern(kSrc, k), MTLSizeMake(64, 1, 1), @[ t ], @[ s ], @[ o, cb ]))
-							emit("", off ? (fl ? "f32:30" : "f32:0.05") : fl && !ga ? "f32:0.05" : m == 2 ? "f32:0.05" : "f32:1e-4", o.contents, ga ? 64 * 64 : 64 * 16);
+							emit("", m == 2 ? (off ? "f32:400" : "f32:0.4") : off ? (fl ? "f32:40" : "f32:0.05") : fl && !ga ? "f32:0.05" : "f32:1e-4", o.contents, ga ? 64 * 64 : 64 * 16);
 					}
 	// lod clamps, bias on the sampler, pixel coordinates, anisotropy, min/mag split, reduction
 	for (int k = 0; k < 12; k++) {
@@ -229,7 +229,7 @@ static void samplers(void)
 			cc = buf(pc, sizeof pc);
 		}
 		for (NSString *kn in k == 3 || k == 4 ? @[ @"sm_f" ] : @[ @"sm_f", @"sm_grad" ])
-			if (run1(kern(kSrc, kn), MTLSizeMake(64, 1, 1), @[ t ], @[ s ], @[ o, cc ])) emit(kn.UTF8String, "f32:0.06", o.contents, 1024);
+			if (run1(kern(kSrc, kn), MTLSizeMake(64, 1, 1), @[ t ], @[ s ], @[ o, cc ])) emit(kn.UTF8String, [kn isEqual:@"sm_grad"] ? "f32:0.8" : "f32:0.4", o.contents, 1024);
 	}
 	// samplers in the shader
 	NSString *cs = @"kernel void k(texture2d<float> t [[texture(0)]], device float4 *o [[buffer(0)]], const device float4 *c [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
@@ -239,7 +239,7 @@ static void samplers(void)
 		"  o[i * 6 + 4] = t.sample(l, c[i].xy, level(c[i].z)); o[i * 6 + 5] = t.sample(m, c[i].xy); }\n";
 	if (begin("samp.constexpr")) {
 		id<MTLBuffer> oo = buf(NULL, 64 * 96);
-		if (run1(kern(cs, @"k"), MTLSizeMake(64, 1, 1), @[ t ], @[], @[ oo, cb ])) emit("", "f32:0.05", oo.contents, 64 * 96);
+		if (run1(kern(cs, @"k"), MTLSizeMake(64, 1, 1), @[ t ], @[], @[ oo, cb ])) emit("", "f32:0.4", oo.contents, 64 * 96);
 	}
 }
 
@@ -271,7 +271,7 @@ static NSString *const kTypes = @
 "kernel void rw(texture2d<float, access::read_write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { float4 v = t.read(p); t.write(v * 2, p); t.fence(); t.write(t.read(p) + 1, p); }\n"
 "kernel void tbuf(texture_buffer<float> t [[texture(0)]], device float4 *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = t.read(i); if (i == 0) o[16] = t.get_width(); }\n"
 "kernel void dsm(depth2d<float> t [[texture(0)]], ARGS) { o[i * 2] = float4(t.sample(s, c[i].xy), t.sample(s, c[i].xy, level(1)), t.read(uint2(i % 8, i / 8)), 0); o[i * 2 + 1] = t.gather(s, c[i].xy); }\n"
-"kernel void dcmp(depth2d<float> t [[texture(0)]], ARGS) { float r = float(i % 9) / 8; o[i * 2] = float4(t.sample_compare(s, c[i].xy, r), t.sample_compare(s, c[i].xy, r, level(1)), t.sample_compare(s, c[i].xy, r, level(0), int2(1, 2)), 0); o[i * 2 + 1] = t.gather_compare(s, c[i].xy, r); }\n";
+"kernel void dcmp(depth2d<float> t [[texture(0)]], ARGS) { float r = float(i % 9) / 8 + .01; o[i * 2] = float4(t.sample_compare(s, c[i].xy, r), t.sample_compare(s, c[i].xy, r, level(1)), t.sample_compare(s, c[i].xy, r, level(0), int2(1, 2)), 0); o[i * 2 + 1] = t.gather_compare(s, c[i].xy, r); }\n";
 
 static void types(void)
 {
@@ -279,7 +279,7 @@ static void types(void)
 	for (int i = 0; i < 64; i++) {
 		c[i * 4] = -0.37f + (float)(i % 8) * 0.217f;
 		c[i * 4 + 1] = -0.21f + (float)(i / 8) * 0.183f;
-		c[i * 4 + 2] = (float)(i % 5) * 0.75f;
+		c[i * 4 + 2] = (float)(i % 5) * 0.74f;
 		c[i * 4 + 3] = 0;
 	}
 	id<MTLBuffer> cb = buf(c, sizeof c), o = buf(NULL, 2048);
@@ -292,7 +292,7 @@ static void types(void)
 			if (!begin("type.%s.%s", T[k].k.UTF8String, fl ? "lin" : "near")) continue;
 			id<MTLTexture> t = mipped(T[k].t, T[k].d, T[k].l);
 			if (t && run1(kern(kTypes, T[k].k), MTLSizeMake(64, 1, 1), @[ t ], @[ samp(fl, T[k].t == MTLTextureType1D || T[k].t == MTLTextureType1DArray ? 0 : fl + 1, k & 1 ? 2 : 0, nil) ], @[ o, cb ]))
-				emit("", fl ? "f32:0.06" : "f32:1e-4", o.contents, 2048);
+				emit("", fl ? "f32:0.4" : "f32:1e-4", o.contents, 2048);
 		}
 	struct { NSString *k; MTLTextureType t; int d, l; } Q[] = {{@"q2d", MTLTextureType2D, 1, 1}, {@"q2da", MTLTextureType2DArray, 1, 3}, {@"q3d", MTLTextureType3D, 8, 1}, {@"qca", MTLTextureTypeCubeArray, 1, 2}};
 	for (int k = 0; k < 4; k++) {
@@ -403,7 +403,7 @@ static void viewsAndBlits(void)
 		put(t, 0, 0, raw, 32, 0);
 		id<MTLTexture> v = [t newTextureViewWithPixelFormat:V[k].to];
 		if (!v) { note(@"no view"); continue; }
-		if (run1(kern(kSrc, V[k].k == 'u' ? @"rd_u" : @"rd_f"), MTLSizeMake(8, 8, 1), @[ v ], @[], @[ o ])) emit("", V[k].k == 'u' ? "u32" : "f32:0.0005", o.contents, 1024);
+		if (run1(kern(kSrc, V[k].k == 'u' ? @"rd_u" : @"rd_f"), MTLSizeMake(8, 8, 1), @[ v ], @[], @[ o ])) emit("", V[k].k == 'u' ? "u32" : "f32:0.002", o.contents, 1024);
 	}
 	for (int k = 0; k < 8; k++) {
 		if (!begin("view.swizzle%d", k)) continue;

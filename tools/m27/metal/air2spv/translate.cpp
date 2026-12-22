@@ -142,6 +142,97 @@ ArgRole parseArgNode(const MDNode *n, unsigned first)
 	return r;
 }
 
+// ---- argument buffers (spec 02 §7.4, §7.5) ----------------------------------------------------------------
+
+// the layout node's members, flattened: `off` and `id` are where this (nested) struct starts
+static void argMembers(const MDNode *n, uint32_t off, uint32_t id, std::vector<ArgMember> &out, unsigned depth)
+{
+	if (depth > 16)
+		throw Unsupported("argument buffer nested too deeply");
+	auto str = [&](unsigned i) { return i < n->getNumOperands() ? mdString(n->getOperand(i)) : std::string(); };
+	auto num = [&](unsigned i) { return (uint32_t)mdInt(n->getOperand(i)); };
+	unsigned i = 0;
+	while (i < n->getNumOperands()) {
+		const MDNode *nested = nullptr;
+		if (str(i) == "air.struct_type_info") {
+			nested = cast<MDNode>(n->getOperand(i + 1));
+			i += 2;
+		}
+		if (i + 5 > n->getNumOperands())
+			throw Unsupported("malformed AIR: argument buffer layout");
+		const uint32_t mo = off + num(i), size = num(i + 1), len = num(i + 2);
+		ArgMember m;
+		m.typeName = str(i + 3);
+		m.name = str(i + 4);
+		i += 5;
+		if (str(i) != "air.indirect_argument")
+			throw Unsupported("argument buffer member '" + m.name + "' without an index");
+		const Metadata *arg = n->getOperand(i + 1);
+		i += 2;
+		if (auto *an = dyn_cast<MDNode>(arg)) {
+			ArgRole r = parseArgNode(an, 1);
+			const uint32_t first = (uint32_t)mdInt(r.keys.at("air.location_index")[0]);
+			m.count = std::max(1u, (uint32_t)mdInt(r.keys.at("air.location_index")[1]));
+			m.id = id + first;
+			m.offset = mo;
+			m.kind = r.role == "air.texture" ? 't' : r.role == "air.sampler" ? 's' : r.role == "air.buffer" || r.role == "air.indirect_buffer" ? 'b'
+			       : r.role == "air.indirect_constant" ? 'c' : 'x';
+			m.stride = m.kind == 'c' ? size : 8;
+			if (r.role == "air.indirect_buffer" && r.has("air.struct_type_info")) {
+				argMembers(cast<MDNode>(r.keys.at("air.struct_type_info")[0]), 0, 0, m.pointee, depth + 1);
+				m.pointeeSize = r.has("air.arg_type_size") ? (uint32_t)mdInt(r.keys.at("air.arg_type_size")[0]) : 0;
+			}
+			out.push_back(m);
+			continue;
+		}
+		if (!nested)
+			throw Unsupported("malformed AIR: argument buffer member '" + m.name + "'");
+		std::vector<ArgMember> one;
+		argMembers(nested, 0, 0, one, depth + 1);
+		uint32_t ids = 0;
+		for (auto &x : one) ids = std::max(ids, x.id + x.count);
+		const uint32_t base = (uint32_t)mdInt(arg);
+		for (uint32_t e = 0; e < std::max(1u, len); e++)
+			for (ArgMember x : one) {
+				x.offset += mo + e * size;
+				x.id += id + base + e * ids;
+				out.push_back(x);
+			}
+	}
+}
+
+bool argumentLayout(const void *bitcode, size_t size, const std::string &entry, uint32_t index, std::vector<ArgMember> &members,
+                    uint32_t &bytes, uint32_t &align, std::string &error)
+{
+	try {
+		LLVMContext ctx;
+		auto m = loadModule(ctx, bitcode, size);
+		for (const char *md : {"air.kernel", "air.vertex", "air.fragment"})
+			if (NamedMDNode *list = m->getNamedMetadata(md))
+				for (MDNode *n : list->operands()) {
+					if (n->getNumOperands() < 3 || !n->getOperand(0) || cast<ValueAsMetadata>(n->getOperand(0))->getValue()->getName() != entry)
+						continue;
+					for (const MDOperand &o : cast<MDNode>(n->getOperand(2))->operands()) {
+						auto *an = cast<MDNode>(o.get());
+						if (mdString(an->getOperand(1)) != "air.indirect_buffer")
+							continue;
+						ArgRole r = parseArgNode(an, 1);
+						if ((uint32_t)mdInt(r.keys.at("air.location_index")[0]) != index || !r.has("air.struct_type_info"))
+							continue;
+						members.clear();
+						argMembers(cast<MDNode>(r.keys.at("air.struct_type_info")[0]), 0, 0, members, 0);
+						bytes = r.has("air.arg_type_size") ? (uint32_t)mdInt(r.keys.at("air.arg_type_size")[0]) : 0;
+						align = r.has("air.arg_type_align_size") ? (uint32_t)mdInt(r.keys.at("air.arg_type_align_size")[0]) : 8;
+						return true;
+					}
+				}
+		error = "buffer " + std::to_string(index) + " of '" + entry + "' is not an argument buffer";
+	} catch (const Unsupported &u) {
+		error = u.what();
+	}
+	return false;
+}
+
 // ---- the translator ---------------------------------------------------------------------------------------
 
 Translator::Translator(Module &m, Function &f, const Options &o, KernelInfo &ki) : M(m), F(f), DL(m.getDataLayout()), opt(o), info(ki) {}
@@ -540,6 +631,8 @@ void Translator::emitBuiltins()
 				b.op(spv::OpCompositeExtract, tU32, {tgThis, 1})}), b.op(spv::OpCompositeExtract, tU32, {tgThis, 2})});
 			v = fitScalarBuiltin(b.op(spv::OpShiftRightLogical, tU32, {b.op(spv::OpIAdd, tU32, {n, b.cU32(31)}), b.cU32(5)}), t);
 		}
+		else if (r.role == "air.stage_in_grid_origin" || r.role == "air.stage_in_grid_size")
+			v = fitBuiltin(b.cNull(tV3), t); // zero without a stage-in region, and setStageInRegion: is not implemented
 		else if (r.role == "air.thread_index_in_quadgroup")
 			v = fitScalarBuiltin(b.op(spv::OpBitwiseAnd, tU32, {lindex, b.cU32(3)}), t);
 		else if (r.role == "air.quadgroup_index_in_threadgroup")

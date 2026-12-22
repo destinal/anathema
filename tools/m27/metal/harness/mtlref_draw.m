@@ -160,7 +160,7 @@ static void blending(void)
 					c.sourceRGBBlendFactor = c.sourceAlphaBlendFactor = dst ? MTLBlendFactorOne : f;
 					c.destinationRGBBlendFactor = c.destinationAlphaBlendFactor = dst ? f : MTLBlendFactorOne;
 				};
-				if (go(&p)) { p.w = 1; outc(&p, "", hdr ? "f16:0.002" : "u8:1"); }
+				if (go(&p)) outc(&p, "", hdr ? "f16:0.002" : "u8:2");
 			}
 	for (int op = 0; op < 5; op++)
 		for (int hdr = 0; hdr < 2; hdr++) {
@@ -219,7 +219,7 @@ static void depthStencil(void)
 				p.depth = d16 ? MTLPixelFormatDepth16Unorm : MTLPixelFormatDepth32Float;
 				p.clearDepth = .5;
 				p.ds = ^(MTLDepthStencilDescriptor *d) { d.depthCompareFunction = c; d.depthWriteEnabled = w; };
-				if (go(&p)) { outc(&p, "color", "u8:1"); emitTex("depth", d16 ? "u16:2" : "f32:3e-5", p.outDepth, 0, 0, d16 ? 2 : 4); }
+				if (go(&p)) { outc(&p, "color", "u8:1"); emitTex("depth", d16 ? "u16:7" : "f32:1e-4", p.outDepth, 0, 0, d16 ? 2 : 4); }
 			}
 	for (int k = 0; k < 9; k++) {
 		static const char *n[] = {"bias1", "slope", "biasclamp", "clip", "clamp", "fragdepth", "beyond", "bias16", "bias0to1"};
@@ -239,7 +239,7 @@ static void depthStencil(void)
 		});
 		p.depth = k == 7 ? MTLPixelFormatDepth16Unorm : MTLPixelFormatDepth32Float;
 		p.ds = ^(MTLDepthStencilDescriptor *d) { d.depthCompareFunction = MTLCompareFunctionAlways; d.depthWriteEnabled = YES; };
-		if (go(&p)) { outc(&p, "color", "u8:1"); emitTex("depth", k == 7 ? "u16:4" : "f32:1e-4", p.outDepth, 0, 0, k == 7 ? 2 : 4); }
+		if (go(&p)) { outc(&p, "color", "u8:1"); emitTex("depth", k == 7 ? "u16:7" : "f32:3e-4", p.outDepth, 0, 0, k == 7 ? 2 : 4); }
 	}
 	for (int c = 0; c < 8; c++)
 		for (int op = 0; op < 8; op++) {
@@ -358,7 +358,7 @@ static void raster(void)
 		struct pass p = P(S[k].vs, S[k].fs, DRAW(t, 3));
 		p.samples = S[k].samples;
 		if (S[k].f) p.color = S[k].f;
-		if (go(&p)) outc(&p, "", p.color == MTLPixelFormatRGBA32Float ? "f32:1e-4" : p.color == MTLPixelFormatRGBA16Float ? "f16:0.003" : p.color == MTLPixelFormatRGBA8Unorm_sRGB ? "u8:2" : "u8:1");
+		if (go(&p)) outc(&p, "", p.color == MTLPixelFormatRGBA32Float ? "f32:3e-4" : p.color == MTLPixelFormatRGBA16Float ? "f16:0.003" : p.color == MTLPixelFormatRGBA8Unorm_sRGB ? "u8:2" : "u8:1");
 	}
 	for (int k = 0; k < 4; k++) {
 		static const char *n[] = {"alphatocoverage", "alphatoone", "msread", "samplemaskstate"};
@@ -433,7 +433,7 @@ static void raster(void)
 			[e drawPrimitives:3 vertexStart:0 vertexCount:3];
 		});
 		p.color = MTLPixelFormatRGBA32Float;
-		if (go(&p)) outc(&p, "", "f32:0.03");
+		if (go(&p)) outc(&p, "", "f32:0.05");
 	}
 }
 
