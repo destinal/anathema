@@ -373,30 +373,6 @@ __attribute__((constructor)) static void aot_cxx_eh_init() {
     aot_eh_rbp_frames(nullptr, 0, nullptr, aot_cxx_eh_lo, aot_cxx_eh_hi);
 }
 
-namespace std {
-inline namespace __1 {
-inline namespace __fs {
-namespace filesystem {
-
-// filesystem_error's what() lives in its private _Storage; an explicit instantiation may name private members
-template <auto M> struct aot_fs_rob {
-  friend auto &aot_fs_storage(filesystem_error &e) { return e.*M; }
-};
-template struct aot_fs_rob<&filesystem_error::__storage_>;
-auto &aot_fs_storage(filesystem_error &e);
-
-filesystem_error::~filesystem_error() {}
-
-// libc++ src/filesystem/filesystem_error.cpp
-void filesystem_error::__create_what(int n) {
-  string w = string("filesystem error: ") + system_error::what();
-  if (n >= 1)
-    w = w + " [\"" + path1().c_str() + "\"]";
-  if (n >= 2)
-    w = w + " [\"" + path2().c_str() + "\"]";
-  __storage_->__what_ = std::move(w);
-}
-
 // __cxa_throw as if called by the caller of the frame at rbp: what that function called is left behind
 extern "C" [[noreturn]] void aot_cxa_throw_from(void *e, void *ti, void (*dtor)(void *), aot_u64 *rbp);
 __asm__(R"(
@@ -465,6 +441,30 @@ void aot_cxx_abort(const char *func) {
   if (!strncmp(func, "__throw_", 8))
     aot_cxx_throw("%s was thrown in -fno-exceptions mode with message \"basic_string\"", func + 8);
   abort();
+}
+
+namespace std {
+inline namespace __1 {
+inline namespace __fs {
+namespace filesystem {
+
+// filesystem_error's what() lives in its private _Storage; an explicit instantiation may name private members
+template <auto M> struct aot_fs_rob {
+  friend auto &aot_fs_storage(filesystem_error &e) { return e.*M; }
+};
+template struct aot_fs_rob<&filesystem_error::__storage_>;
+auto &aot_fs_storage(filesystem_error &e);
+
+filesystem_error::~filesystem_error() {}
+
+// libc++ src/filesystem/filesystem_error.cpp
+void filesystem_error::__create_what(int n) {
+  string w = string("filesystem error: ") + system_error::what();
+  if (n >= 1)
+    w = w + " [\"" + path1().c_str() + "\"]";
+  if (n >= 2)
+    w = w + " [\"" + path2().c_str() + "\"]";
+  __storage_->__what_ = std::move(w);
 }
 
 static void aot_fs_error_dtor(void *p) { ((filesystem_error *)p)->~filesystem_error(); }

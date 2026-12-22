@@ -1015,7 +1015,37 @@ static void maybe_fmt(plan *p, const char *sel, const char *enc) {
     p->b = *last == '@';
 }
 
-static plan *make_plan(u64 cls, u64 sel) {
+/* The encoding of a message the receiver's class has no method for, from the signature it gives the forwarding machinery,
+ * which asks for it next: a proxy (NSUndoManager's, NSXPCConnection's, a mock) of an object whose method takes or
+ * returns structs. Null if there is none. The caller frees it. */
+static char *forwarded_types(u64 self, u64 cls, u64 sel) {
+    static u64 (*send)(u64, u64, u64);
+    static u64 (*reg)(const char *);
+    static void *(*getmethod)(u64, u64);
+    if (!reg) {
+        send = rt_sym("objc_msgSend");
+        getmethod = rt_sym("class_getInstanceMethod");
+        reg = rt_sym("sel_registerName");
+    }
+    if (!getmethod(cls, reg("methodSignatureForSelector:"))) return NULL;
+    u64 s = send(self, reg("methodSignatureForSelector:"), sel);
+    if (!s) return NULL;
+    char *e = calloc(1, 4096);
+    size_t n = strlcpy(e, (const char *)send(s, reg("methodReturnType"), 0), 1024);
+    u64 args = send(s, reg("numberOfArguments"), 0);
+    for (u64 i = 0; i < args && n < 4000; i++) { /* an offset ends each type */
+        n += strlcpy(e + n, "0", 4096 - n);
+        n += strlcpy(e + n, (const char *)send(s, reg("getArgumentTypeAtIndex:"), i), 4096 - n);
+    }
+    if (n < 4000) {
+        e[n] = '0';
+        return e;
+    }
+    free(e);
+    return NULL;
+}
+
+static plan *make_plan(u64 self, u64 cls, u64 sel) {
     static void *(*getClassMethodish)(u64, u64);
     static const char *(*typeenc)(void *);
     static const char *(*selname)(u64);
@@ -1039,6 +1069,7 @@ static plan *make_plan(u64 cls, u64 sel) {
     }
     void *m = (cls && getClassMethodish) ? getClassMethodish(cls, sel) : NULL;
     const char *enc = m ? typeenc(m) : NULL;
+    if (!m && self && sn) enc = forwarded_types(self, cls, sel); /* kept: the plan is */
     if (enc && strstr(enc, "{__va_list_tag=")) {
         /* a va_list parameter (initWithFormat:arguments: and friends): the arm one is a pointer to the
            stack slots, the x86 one a pointer to a __va_list_tag. Find its register; every argument
@@ -1066,15 +1097,16 @@ static plan *make_plan(u64 cls, u64 sel) {
     return p;
 }
 
-static plan *get_plan(u64 cls, u64 sel) {
+/* self: the receiver, or 0 when the lookup does not start at its class */
+static plan *get_plan(u64 self, u64 cls, u64 sel) {
     u64 h = ((cls >> 4) ^ (sel >> 3) * 0x9E3779B97F4A7C15ull) >> 52;
     h &= NBUCKET - 1;
     for (plan *p = __atomic_load_n(&buckets[h], __ATOMIC_ACQUIRE); p; p = p->next)
         if (p->cls == cls && p->sel == sel) return p;
+    plan *p = make_plan(self, cls, sel); /* sends messages: not under the lock */
     pthread_mutex_lock(&plan_lock);
-    for (plan *p = buckets[h]; p; p = p->next)
-        if (p->cls == cls && p->sel == sel) { pthread_mutex_unlock(&plan_lock); return p; }
-    plan *p = make_plan(cls, sel);
+    for (plan *q = buckets[h]; q; q = q->next)
+        if (q->cls == cls && q->sel == sel) { pthread_mutex_unlock(&plan_lock); return q; }
     p->next = buckets[h];
     __atomic_store_n(&buckets[h], p, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&plan_lock);
@@ -1151,7 +1183,7 @@ void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup) {
             }
         }
     }
-    plan *p = own ? NULL : get_plan(cls, c->x[1]);
+    plan *p = own ? NULL : get_plan(sup ? 0 : self, cls, c->x[1]);
     memcpy(c->x, sx, sizeof sx);
     memcpy(c->v, sv, sizeof sv);
     static int trace = -1;

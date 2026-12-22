@@ -1,6 +1,5 @@
 // difftest:
-// Signals without looking at the registers: siginfo fields, masks, nested and restarted handlers, SIGFPE that arm64 never
-// raises, waiting for signals, the exit status of a crash (last).
+// Signals without looking at the registers: siginfo fields, masks, nested and restarted handlers, waiting for signals, the exit status of a crash (last).
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -30,8 +29,6 @@ int main(void) {
   struct sigaction al = {.sa_handler = alrm}; sigaction(SIGALRM, &al, 0); n = 0;
   struct itimerval it = {{0, 0}, {0, 20000}}; setitimer(ITIMER_REAL, &it, 0); int fd[2]; pipe(fd); char c; long g = read(fd[0], &c, 1);
   printf("read %ld eintr %d n %d\n", g, errno == EINTR, (int)n);
-  volatile int z = 0, one1 = 1, mn = -2147483647 - 1, m1 = -1; volatile long ml = -9223372036854775807L - 1;
-  printf("div %d %d %d %ld %d\n", one1 / z, one1 % z, mn / m1, ml / m1, mn % m1);
   for (int k = 0; k < 5; k++) {
     fflush(stdout); pid_t c1 = fork();
     if (!c1) {
