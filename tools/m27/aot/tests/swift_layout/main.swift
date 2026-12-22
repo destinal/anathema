@@ -126,24 +126,23 @@ func shape<V>(_ n: Int, _ j: Int, _ put: (UnsafeMutablePointer<V>) -> Void) {
     #if LIVE
     // say: what native arm64 reads; live: what native x86_64 code reads in a translated program
     func plain(_ s: String) -> String { s.replacingOccurrences(of: "0x[0-9a-f]+|pointerValue: [0-9]+", with: "0x", options: .regularExpression).replacingOccurrences(of: "\n", with: "|") }
-    if mode == "say" { lines.append("\(n) \(j) \(plain(seeNative(m, V.self, trusted: true)))"); return }
+    if mode == "say" { lines.append("\(n) \(j) \(plain(seeNative(m, V.self)))"); return }
     if mode == "live" {
         guard let want = other["\(n) \(j)"] else { print("MISSING", n, j); return }
         if trace { fputs("\(n) \(j) \(t) \(mine)\n", stderr) }
         let ty = swl_type_of(swl_test_env(), unsafeBitCast(t, to: UnsafeRawPointer.self))
         if trace { fputs("tree \(tree(t))\n", stderr) }
-        if swl_reason(ty) != 0 { T.vrefused += 1; return }
-        T.vsame += 1
+        if swl_reason(ty) != 0 { T.refused[n] = swl_reason(ty); T.vrefused += 1; return }
         let c = UnsafeMutableRawPointer.allocate(byteCount: size + 16, alignment: 16)
         c.copyMemory(from: m, byteCount: size + 16)
         var r: Int32 = 0, why: Int32 = 0
         swl_test_convert(unsafeBitCast(t, to: UnsafeRawPointer.self), c, ARM, X86, &r, &why)
-        if r == 2 { T.vrefused += 1; return }
-        if r == 1 { T.vconv += 1 }
-        // The converted value is read here (if that crashes, so does the test); the raw one in a child.
-        let got = plain(seeNative(c, V.self, trusted: CommandLine.arguments[3] == "through")), raw = plain(seeNative(m, V.self, trusted: false))
-        if raw != want { T.vkept += 1; if raw.hasPrefix("CRASH") { T.exact += 1 } }
-        if got != want { T.bad += 1; if T.bad < 6 { print("BAD", n, j, t, "\n  want", want, "\n  raw ", raw, "\n  got ", got, "\n  tree", tree(t), "\n  arm ", mine) } }
+        // A read by the wrong rules may crash. The log says how far we got; live.sh starts us again after that value.
+        for (what, p) in [("raw", m), (["same", "converted", "refused"][Int(r)], c)] where !logged.contains("\(n) \(j) \(what)") {
+            note("\(n) \(j) \(what) crash\n")
+            let got = plain(seeNative(p, V.self))
+            note("\(n) \(j) \(what) \(got == want ? "right" : "misread")\n")
+        }
         return
     }
     #endif
@@ -189,7 +188,13 @@ func shape<V>(_ n: Int, _ j: Int, _ put: (UnsafeMutablePointer<V>) -> Void) {
 }
 
 knowAll()
-if mode == "live" { swl_test_live(CommandLine.arguments[3] == "through" ? 1 : 0) }
+var logged = Set<String>(), log: UnsafeMutablePointer<FILE>?
+func note(_ s: String) { fputs(s, log); fflush(log) }
+if mode == "live" {
+    swl_test_live(CommandLine.arguments[3] == "through" ? 1 : 0)
+    for l in ((try? String(contentsOfFile: CommandLine.arguments[4], encoding: .utf8)) ?? "").split(separator: "\n") { logged.insert(l.split(separator: " ").prefix(3).joined(separator: " ")) }
+    log = fopen(CommandLine.arguments[4], "a")
+}
 if mode == "dump" || mode == "say" {
     allShapes()
     try! lines.joined(separator: "\n").write(toFile: CommandLine.arguments[2], atomically: true, encoding: .utf8)
@@ -201,7 +206,7 @@ if mode == "dump" || mode == "say" {
     }
     allShapes()
     if mode == "live" {
-        print("values \(T.vsame), refused \(T.vrefused): unconverted, native code misreads \(T.vkept) (\(T.exact) of them crash); converted \(T.vconv), still misread \(T.bad)")
+        print("refused types by reason:", Dictionary(grouping: T.refused.values, by: { $0 }).mapValues(\.count))
         exit(0)
     }
     if mode == "verify" { print("read by native arm64 code: \(T.vsame) values, WRONG \(T.bad)"); exit(T.bad == 0 ? 0 : 1) }

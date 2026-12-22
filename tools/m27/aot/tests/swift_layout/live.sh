@@ -2,7 +2,7 @@
 # The converter in a real translated program, on an Apple silicon Mac: live.sh WORKDIR M27AOT RT-OBJS [SHAPES] [SEED]
 # The arm64 program builds the values, m27aot translates it, and native x86_64 code (libSee, the Swift runtime) reads
 # them, before and after conversion. What the native arm64 program reads is the truth.
-set -e; export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES # values are read in forked children
+set -e
 here=$(cd "$(dirname "$0")" && pwd); w=$1; aot=$2; rt=$3; mkdir -p "$w/gen"
 python3 "$here/gen.py" "$w/gen" "${4:-600}" "${5:-1}"
 cp "$here/main.swift" "$w/gen/main.swift"
@@ -19,4 +19,8 @@ swiftc -O -swift-version 5 -suppress-warnings -D LIVE -target arm64-apple-macos1
 "$w/arm64/oracle" say "$w/said.txt"
 "$aot" "$w/arm64/oracle" -o "$w/x86_64/oracle" --work "$w/work" --rt-objs "$rt" --backend cranelift 2>&1 | tail -3
 codesign -s - -f "$w/x86_64/oracle" 2>/dev/null
-for m in through outside; do echo "== $m"; "$w/x86_64/oracle" live "$w/said.txt" $m; done
+for m in outside through; do
+    echo "== $m"; : > "$w/$m.log"
+    for _ in $(seq 400); do "$w/x86_64/oracle" live "$w/said.txt" $m "$w/$m.log" 2>/dev/null && break; done
+    awk '{ last[$1 " " $2 " " $3] = $4 } END { for (k in last) { split(k, f, " "); n[f[3] " " last[k]]++ } for (k in n) print n[k], k }' "$w/$m.log" | sort -k2
+done

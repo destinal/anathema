@@ -25,6 +25,7 @@ enum {
     SWL_SPARE,       // spare bits of a payload aren't known
     SWL_HEAP,        // values that would need converting sit behind a pointer (array buffer, box)
     SWL_OWNER,       // it matters whether the type is frozen, and nobody knows
+    SWL_MIXED,       // the program's witnesses and native code read the same word by different rules: no bytes suit both
     SWL_VALUE,       // the bytes aren't a valid value of the type
     SWL_DEEP,        // nesting limit
     SWL_NREASON

@@ -33,7 +33,7 @@ typedef struct {
 typedef struct { const swl_type *t; u32 off; } kid_t;
 
 struct swl_type {
-    uint8_t kind, xmode, reason, pinned, loadable, same, dynamic, noninline, owner_unknown, spare_unknown, align;
+    uint8_t kind, xmode, reason, pinned, loadable, same, dynamic, noninline, owner_unknown, spare_unknown, mixed, align;
     u32 size, first_diff;   // first_diff: the lowest XI number the two sides write differently
     u32 xoff, xbase;        // leaf: where the XIs are, and the first value (X_INT) they start at
     u32 nkids, nempty, nactive;
@@ -371,7 +371,7 @@ static swl_type *product(u32 size, kid_t *kids, u32 n) {
     if (t->s[0].xi || t->s[1].xi) {
         const swl_type *k = kids[t->s[SWL_ARM].provider].t;
         t->first_diff = t->s[0].provider == t->s[1].provider ? k->first_diff : 0;
-        t->owner_unknown = k->owner_unknown;
+        t->owner_unknown = k->owner_unknown, t->mixed = k->mixed;
         if (k->xmode == X_HIDDEN) t->xmode = X_HIDDEN;
     }
     return t;
@@ -379,6 +379,7 @@ static swl_type *product(u32 size, kid_t *kids, u32 n) {
 
 static swl_type *single(const swl_type *p, u32 nempty) {
     if (p->kind == K_BAD) return bad(p->reason);
+    if (p->mixed && nempty) return bad(SWL_MIXED);
     u32 nx[2], xb[2];
     for (int s = 0; s < 2; s++) {
         nx[s] = min32(nempty, xi_count(p, s));
@@ -466,6 +467,15 @@ static swl_type *multi(kid_t *kids, u32 np, u32 nempty, int dynamic) {
 // says which side's inhabitants the table writes (-1: neither).
 static int witness_rule(const swl_type *t, const void *md);
 
+// Does converting t rewrite the word its inhabitants are in?
+static int xi_word_moves(const swl_type *t) {
+    while (!t->same) {
+        if (t->kind == K_PROD) t = t->kids[t->s[SWL_ARM].provider].t;
+        else return t->kind == K_OPT;
+    }
+    return 0;
+}
+
 static swl_type *own(swl_env *e, swl_type *t, const void *md, int owner, int generic) {
     if (t->kind == K_BAD) {
         if (owner != SWL_RESILIENT) return t;
@@ -486,6 +496,8 @@ static swl_type *own(swl_env *e, swl_type *t, const void *md, int owner, int gen
     if (rule < 0 || (owner != SWL_PROGRAM && rule != SWL_X86)) return bad(SWL_WITNESS);
     if (rule == SWL_ARM) {
         t->pinned = PIN_ARM, t->first_diff = NEVER;
+        if (e->through_program && t->kind == K_PROD) t->mixed = (uint8_t)xi_word_moves(t);
+        if (e->through_program && t->kind == K_OPT && xi_word_moves(t->kids[0].t)) return bad(SWL_MIXED);
         if (!e->through_program) t->same = 1;
         else if (t->kind == K_OPT) t->same = t->kids[0].t->same;
         else if (t->kind == K_MULTI) { t->same = 1; for (u32 i = 0; i < t->nkids; i++) t->same &= t->kids[i].t->same; }
