@@ -133,10 +133,24 @@ void Translator::emitStageInputs()
 		} else if (stage == Stage::Fragment && r.role == "air.sample_id") {
 			b.capability(spv::CapabilitySampleRateShading);
 			v = fitScalarBuiltin(b.op(spv::OpBitcast, tU32, {builtinIn(spv::BuiltInSampleId, tI32)}), t);
-		} else if (stage == Stage::Fragment && r.role == "air.sample_mask") {
+		} else if (stage == Stage::Fragment && (r.role == "air.sample_mask_in" || r.role == "air.sample_mask")) {
 			Id arr = b.tArray(tI32, b.cU32(1));
 			Id m = builtinIn(spv::BuiltInSampleMask, arr);
 			v = fitScalarBuiltin(b.op(spv::OpBitcast, tU32, {b.op(spv::OpCompositeExtract, tI32, {m, 0})}), t);
+		} else if (stage == Stage::Fragment && (r.role == "air.primitive_id" || r.role == "air.render_target_array_index" || r.role == "air.viewport_array_index")) {
+			bool prim = r.role == "air.primitive_id", layer = r.role == "air.render_target_array_index";
+			if (!(prim ? opt.geometry : layer ? opt.layerOutput : opt.viewportOutput))
+				throw Unsupported("fragment function argument role '" + r.role + "' on this device");
+			b.capability(prim ? spv::CapabilityGeometry : layer ? spv::CapabilityShaderLayer : spv::CapabilityShaderViewportIndex);
+			Id var = b.variable(b.tPtr(spv::StorageClassInput, tI32), spv::StorageClassInput);
+			b.decorate(var, spv::DecorationBuiltIn, {(uint32_t)(prim ? spv::BuiltInPrimitiveId : layer ? spv::BuiltInLayer : spv::BuiltInViewportIndex)});
+			b.decorate(var, spv::DecorationFlat);
+			interface.push_back(var);
+			v = fitScalarBuiltin(b.op(spv::OpBitcast, tU32, {b.op(spv::OpLoad, tI32, {var})}), t);
+		} else if (r.role == "air.amplification_id") {
+			v = fitScalarBuiltin(b.cU32(0), t);
+		} else if (r.role == "air.amplification_count") {
+			v = fitScalarBuiltin(b.cU32(1), t);
 		} else if (stage == Stage::Fragment && r.role == "air.fragment_input") {
 			IfaceVar mine;
 			Id myType = ifaceType(t, mine);
@@ -230,6 +244,18 @@ void Translator::emitStageInputs()
 		} else if (stage == Stage::Vertex && role == "air.point_size") {
 			builtinOut(spv::BuiltInPointSize, b.tFloat(32));
 			info.writesPointSize = true;
+		} else if (stage == Stage::Vertex && (role == "air.render_target_array_index" || role == "air.viewport_array_index")) {
+			bool layer = role == "air.render_target_array_index";
+			if (!(layer ? opt.layerOutput : opt.viewportOutput))
+				throw Unsupported("vertex output '" + role + "' on this device");
+			b.capability(layer ? spv::CapabilityShaderLayer : spv::CapabilityShaderViewportIndex);
+			builtinOut(layer ? spv::BuiltInLayer : spv::BuiltInViewportIndex, tI32);
+		} else if (stage == Stage::Vertex && role == "air.clip_distance") {
+			if (!opt.clipDistance)
+				throw Unsupported("vertex output 'air.clip_distance' on this device");
+			b.capability(spv::CapabilityClipDistance);
+			auto *at = dyn_cast<ArrayType>(o.t);
+			builtinOut(spv::BuiltInClipDistance, b.tArray(b.tFloat(32), b.cU32(at ? (uint32_t)at->getNumElements() : 1)));
 		} else if (stage == Stage::Vertex && role == "air.vertex_output") {
 			IfaceVar iv;
 			iv.key = mdString(o.r.keys.at("@")[0]);
@@ -265,6 +291,13 @@ void Translator::emitStageInputs()
 		} else if (stage == Stage::Fragment && role == "air.depth") {
 			builtinOut(spv::BuiltInFragDepth, b.tFloat(32));
 			info.writesDepth = true;
+		} else if (stage == Stage::Fragment && role == "air.stencil") {
+			if (!opt.stencilExport)
+				throw Unsupported("fragment output 'air.stencil' on this device");
+			b.capability(spv::CapabilityStencilExportEXT);
+			b.extension("SPV_EXT_shader_stencil_export");
+			builtinOut(spv::BuiltInFragStencilRefEXT, tI32);
+			info.writesStencil = true;
 		} else if (stage == Stage::Fragment && role == "air.sample_mask") {
 			builtinOut(spv::BuiltInSampleMask, b.tArray(tI32, b.cU32(1)));
 		} else
@@ -289,6 +322,16 @@ void Translator::emitReturn(Value *rv)
 		Id outV;
 		if (role == "air.position" || role == "air.point_size" || role == "air.depth") {
 			outV = o.t->getScalarType()->isHalfTy() ? b.op(spv::OpFConvert, o.varType, {v}) : v;
+		} else if (role == "air.stencil" || role == "air.render_target_array_index" || role == "air.viewport_array_index") {
+			outV = b.op(spv::OpBitcast, tI32, {convertInt(v, o.t, Type::getInt32Ty(F.getContext()), false)});
+		} else if (role == "air.clip_distance") {
+			std::vector<uint32_t> parts{v};
+			if (auto *at = dyn_cast<ArrayType>(o.t)) {
+				parts.clear();
+				for (unsigned i = 0; i < at->getNumElements(); i++)
+					parts.push_back(b.op(spv::OpCompositeExtract, b.tFloat(32), {v, i}));
+			}
+			outV = b.op(spv::OpCompositeConstruct, o.varType, parts);
 		} else if (role == "air.sample_mask") {
 			outV = b.op(spv::OpCompositeConstruct, o.varType, {b.op(spv::OpBitcast, tI32, {convertInt(v, o.t, Type::getInt32Ty(F.getContext()), false)})});
 		} else if (role == "air.render_target") {
@@ -318,7 +361,9 @@ void Translator::stageModes()
 		if (earlyTests)
 			b.executionMode(fnId, spv::ExecutionModeEarlyFragmentTests);
 		for (auto &o : outputs)
-			if (o.r.role == "air.depth") {
+			if (o.r.role == "air.stencil")
+				b.executionMode(fnId, spv::ExecutionModeStencilRefReplacingEXT);
+			else if (o.r.role == "air.depth") {
 				b.executionMode(fnId, spv::ExecutionModeDepthReplacing);
 				if (o.r.has("air.depth_qualifier")) {
 					std::string q = mdString(o.r.keys.at("air.depth_qualifier")[0]);

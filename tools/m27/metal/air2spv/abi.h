@@ -73,11 +73,17 @@ struct ana_args {
 #define ANA_SPEC_TG_ARG_OFF 16   // + n: byte offset of the region of [[threadgroup(n)]] (n < 31)
 #define ANA_SPEC_CONST_SAMPLER 64 // + k: bindless index (group base) of KernelInfo::constSamplers[k]
 
-// Textures in shaders are 64-bit handles: the sampled-image index in the low word, the storage-image index in the
-// high word (ana_args.texture / texture_storage). Index 0 of both arrays is a null descriptor: unbound slots and
+// Textures in shaders are 64-bit handles: the sampled-image index in the low word, the storage word in the
+// high word (ana_args.texture / texture_storage; MTLResourceID in argument buffers is the same 64 bits). The storage word
+// is the index of level 0's storage image (each further level is the next index) with what a write must know in its top
+// bits (ANA_STORAGE_*). Index 0 of both arrays is a null descriptor: unbound slots and
 // views a texture does not have are 0, so every access to them is harmless (03 §10.4).
 // Samplers are the base index of a group of ANA_SAMPLER_VARIANTS consecutive VkSamplers made from one Metal sampler
 // (03 §10.6): the shader adds the variant it needs. Group 0 is the default sampler (nearest, clamp to edge; 03 §11.4).
+#define ANA_STORAGE_INDEX 0x00ffffffu
+#define ANA_STORAGE_LEVELS_SHIFT 24 // 4 bits: the view's levels - 1; writes to a level past them go nowhere
+#define ANA_STORAGE_ALPHA 0x10000000u // A8Unorm kept as R8: writes store alpha in red
+#define ANA_STORAGE_SWAP 0x20000000u // written through a red-first view of a blue-first format: red and blue change places
 #define ANA_SAMPLER_VARIANTS 6
 #define ANA_SAMPLER_PLAIN 0     // the client's sampler, compare disabled
 #define ANA_SAMPLER_COMPARE 1   // with the client's compare function

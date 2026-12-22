@@ -47,6 +47,7 @@ public:
 	VkPhysicalDeviceMemoryProperties memProps{};
 	VkPhysicalDeviceSubgroupProperties subgroup{};
 	uint32_t minSubgroup = 0, maxSubgroup = 0;
+	bool layerOutput = false, viewportOutput = false, stencilExport = false, minmaxFilter = false;
 	bool float64 = false, float16 = false, int8 = false, int16 = false, storage8 = false, storage16 = false;
 	bool simd32 = false; // SIMD-groups can run on native 32-wide subgroups (see vk.mm)
 	bool zeroInitWorkgroup = false, subgroupSizeControl = false, fullSubgroups = false;
@@ -87,8 +88,8 @@ public:
 	void writeTexelSlot(int kind, uint32_t slot, VkBufferView view);
 	VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
 	VkDescriptorSet descSet = VK_NULL_HANDLE;
-	uint32_t takeSlot(int kind); // kind 0 sampled, 1 storage, 2 sampler, 3/4 texel buffers; UINT32_MAX when full
-	void giveSlot(int kind, uint32_t slot);
+	uint32_t takeSlot(int kind, uint32_t count = 1); // kind 0 sampled, 1 storage, 2 sampler, 3/4 texel buffers; UINT32_MAX when full
+	void giveSlot(int kind, uint32_t slot, uint32_t count = 1);
 	// sampler groups kept for constexpr samplers, placed by their contents (render.mm): the first ones after group 0
 	uint32_t fixedSamplerGroups = 0;
 	void writeSlot(int kind, uint32_t slot, VkImageView view, VkSampler sampler, VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL);
@@ -170,6 +171,7 @@ private:
 	std::vector<VkCommandPool> pools;
 	std::mutex slotLock;
 	std::vector<uint32_t> slotFree[5];
+	std::map<uint32_t, std::vector<uint32_t>> slotRuns; // storage slots given back in runs, by length
 	uint32_t slotNext[5] = {0, 0, 0, 0, 0};
 };
 

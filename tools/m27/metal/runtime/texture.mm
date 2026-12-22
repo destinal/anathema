@@ -150,6 +150,20 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 	}
 }
 
+// the format shaders write `f` through: itself, or for the blue-first formats a device cannot store to, the red-first
+// one of the same size (the shader changes red and blue, ANA_STORAGE_SWAP); UNDEFINED when there is none
+static VkFormat anaStorageFormat(AnaVk *vk, VkFormat f)
+{
+	auto can = [&](VkFormat x) {
+		VkFormatProperties p{};
+		vk->vkGetPhysicalDeviceFormatProperties(vk->phys, x, &p);
+		return (p.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+	};
+	if (can(f)) return f;
+	VkFormat o = f == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : f == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED;
+	return o != VK_FORMAT_UNDEFINED && can(o) ? o : VK_FORMAT_UNDEFINED;
+}
+
 @implementation AnaTexture {
 	std::shared_ptr<AnaImage> _img;
 	MTLTextureType _type;
@@ -163,9 +177,10 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 	AnaTexture *_parent;
 	VkImageView _sampledView, _storageView;
 	uint32_t _sampledSlot, _storageSlot;
+	std::vector<VkImageView> _levelViews; // storage views of the levels after the first
 	uint32_t _loopSlot; // 0: not made yet
 	std::mutex _viewLock;
-	std::map<std::pair<uint32_t, uint32_t>, VkImageView> _attachViews; // (level, layer) -> single-subresource view
+	std::map<std::tuple<uint32_t, uint32_t, uint32_t>, VkImageView> _attachViews; // (level, layer, layers) -> attachment view
 	BOOL _framebufferOnly;
 	AnaBuffer *_linearBuf; // linear texture over a buffer
 	NSUInteger _linearOff, _linearBpr;
@@ -248,11 +263,15 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 	// it gets all the format allows. Keyed per usage before, a render target and a shader-read wrap of the same
 	// display surface (CompositorMetal vs CoreDisplay) were two images whose write-backs overwrote each other's
 	// frames (black and partial frames on the display pipe, results/blackpages-1)
+	VkFormat otherStore = VK_FORMAT_UNDEFINED; // shader writes go through a view of this format
 	bool wantAll = _usage == MTLTextureUsageUnknown || surf;
 	if ((wantAll || (_usage & MTLTextureUsageShaderRead)) && (ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
 		u |= VK_IMAGE_USAGE_SAMPLED_BIT;
-	if ((wantAll || (_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic))) && (ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && _samples == 1)
-		u |= VK_IMAGE_USAGE_STORAGE_BIT;
+	if ((wantAll || (_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic))) && _samples == 1) {
+		const VkFormat sf = _fmt->blockW == 1 && !_fmt->depth && !_fmt->stencil ? anaStorageFormat(vk, _fmt->vk) : VK_FORMAT_UNDEFINED;
+		if (sf != VK_FORMAT_UNDEFINED) u |= VK_IMAGE_USAGE_STORAGE_BIT;
+		otherStore = sf != VK_FORMAT_UNDEFINED && sf != _fmt->vk ? sf : VK_FORMAT_UNDEFINED;
+	}
 	if (wantAll || (_usage & MTLTextureUsageRenderTarget)) {
 		if ((_fmt->depth || _fmt->stencil) && (ff & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
 			u |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
@@ -296,7 +315,9 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 	VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
 	VkImageFormatListCreateInfo fl{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
 	VkFormat list[2] = {_fmt->vk, VK_FORMAT_UNDEFINED};
-	if (_usage & MTLTextureUsagePixelFormatView)
+	if (otherStore != VK_FORMAT_UNDEFINED) // the image's own format has no storage usage, only its views' (extended usage)
+		ii.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+	else if (_usage & MTLTextureUsagePixelFormatView)
 		ii.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
 	else if (_fmt->sibling != MTLPixelFormatInvalid && anaFormat(_fmt->sibling)) {
 		// sRGB <-> linear views are allowed without PixelFormatView (R4.4.4)
@@ -456,7 +477,8 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 {
 	AnaVk *vk = AnaVk::get();
 	vk->giveSlot(0, _sampledSlot);
-	vk->giveSlot(1, _storageSlot);
+	if (_storageSlot != UINT32_MAX) vk->giveSlot(1, _storageSlot & ANA_STORAGE_INDEX, (uint32_t)_levelViews.size() + 1);
+	for (VkImageView v : _levelViews) vk->vkDestroyImageView(vk->dev, v, nullptr);
 	vk->giveSlot(0, _loopSlot);
 	if (_sampledView) vk->vkDestroyImageView(vk->dev, _sampledView, nullptr);
 	if (_storageView) vk->vkDestroyImageView(vk->dev, _storageView, nullptr);
@@ -487,17 +509,17 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 	return v;
 }
 
-// a single level and layer, for render attachments and resolves
-- (VkImageView)attachmentView:(uint32_t)level layer:(uint32_t)layer
+// one level and a layer (or `count` of them, for layered passes), for render attachments and resolves
+- (VkImageView)attachmentView:(uint32_t)level layer:(uint32_t)layer count:(uint32_t)count
 {
 	std::lock_guard<std::mutex> g(_viewLock);
-	auto key = std::make_pair(level, layer);
+	auto key = std::make_tuple(level, layer, count);
 	auto it = _attachViews.find(key);
 	if (it != _attachViews.end())
 		return it->second;
 	VkImageAspectFlags asp = _fmt->depth || _fmt->stencil ? _img->aspects : VK_IMAGE_ASPECT_COLOR_BIT;
-	VkImageView v = [self makeView:VK_IMAGE_VIEW_TYPE_2D format:_fmt->vk aspects:asp levels:(uint32_t)_baseLevel + level count:1
-	                        layers:(uint32_t)_baseLayer + layer count:1 mapping:{} usage:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+	VkImageView v = [self makeView:count > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D format:_fmt->vk aspects:asp levels:(uint32_t)_baseLevel + level count:1
+	                        layers:(uint32_t)_baseLayer + layer count:count mapping:{} usage:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
 	                                                                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
 	                                                                     VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
 	                                                                     VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT];
@@ -561,11 +583,27 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 	VkImageViewType vt = viewTypeOf(_type);
 	if (vt == VK_IMAGE_VIEW_TYPE_CUBE || vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
 		vt = VK_IMAGE_VIEW_TYPE_2D_ARRAY; // cube writes go through a 2D-array view (03 §10.7)
-	_storageView = [self makeView:vt format:_fmt->vk aspects:VK_IMAGE_ASPECT_COLOR_BIT levels:(uint32_t)_baseLevel count:1
-	                       layers:(uint32_t)_baseLayer count:(uint32_t)_layers mapping:{} usage:VK_IMAGE_USAGE_STORAGE_BIT];
-	if (_storageView) {
-		_storageSlot = vk->takeSlot(1);
-		vk->writeSlot(1, _storageSlot, _storageView, VK_NULL_HANDLE);
+	// a view per level, in consecutive slots: shaders write to any level (abi.h)
+	const VkFormat f = anaStorageFormat(vk, _fmt->vk);
+	const uint32_t n = std::min<uint32_t>(16, (uint32_t)_levels);
+	std::vector<VkImageView> views;
+	for (uint32_t l = 0; l < n; l++) {
+		VkImageView v = [self makeView:vt format:f aspects:VK_IMAGE_ASPECT_COLOR_BIT levels:(uint32_t)_baseLevel + l count:1
+		                       layers:(uint32_t)_baseLayer count:(uint32_t)_layers mapping:{} usage:VK_IMAGE_USAGE_STORAGE_BIT];
+		if (!v) break;
+		views.push_back(v);
+	}
+	if (!views.empty()) {
+		const uint32_t s = vk->takeSlot(1, (uint32_t)views.size());
+		if (s == UINT32_MAX) {
+			for (VkImageView v : views) vk->vkDestroyImageView(vk->dev, v, nullptr);
+			return 0;
+		}
+		for (uint32_t l = 0; l < views.size(); l++) vk->writeSlot(1, s + l, views[l], VK_NULL_HANDLE);
+		_storageView = views[0];
+		_levelViews.assign(views.begin() + 1, views.end());
+		_storageSlot = s | (uint32_t)(views.size() - 1) << ANA_STORAGE_LEVELS_SHIFT | (_pf == MTLPixelFormatA8Unorm ? ANA_STORAGE_ALPHA : 0) |
+		               (f != _fmt->vk ? ANA_STORAGE_SWAP : 0);
 	}
 	return _storageSlot == UINT32_MAX ? 0 : _storageSlot;
 }
@@ -589,7 +627,7 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 - (BOOL)isSparse { return NO; }
 - (BOOL)allowGPUOptimizedContents { return YES; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
-- (MTLResourceID)gpuResourceID { MTLResourceID r; r._impl = ((uint64_t)self.sampledSlot << 32) | self.storageSlot; return r; }
+- (MTLResourceID)gpuResourceID { MTLResourceID r; r._impl = ((uint64_t)self.storageSlot << 32) | self.sampledSlot; return r; }
 - (id<MTLTexture>)rootResource { return _parent ? (id<MTLTexture>)_parent.rootResource : self; }
 - (id<MTLTexture>)parentTexture { return _parent; }
 - (NSUInteger)parentRelativeLevel { return _parent ? _baseLevel - _parent->_baseLevel : 0; }
@@ -642,12 +680,13 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 {
 	AnaVk *vk = self.anaDevice.vk;
 	NSUInteger tb = _fmt->bytes;
-	NSUInteger rowBytes = region.size.width * tb;
-	NSUInteger tight = rowBytes * region.size.height * region.size.depth;
+	NSUInteger rows = (region.size.height + _fmt->blockH - 1) / _fmt->blockH; // of texels, or of blocks
+	NSUInteger rowBytes = (region.size.width + _fmt->blockW - 1) / _fmt->blockW * tb;
+	NSUInteger tight = rowBytes * rows * region.size.depth;
 	if (!tight)
 		return YES;
 	if (!bpi)
-		bpi = bpr * region.size.height;
+		bpi = bpr * rows;
 	AnaAlloc st;
 	if (!vk->alloc(tight, true, st)) {
 		anaLog("texture copy: no staging memory");
@@ -655,8 +694,8 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 	}
 	if (up)
 		for (NSUInteger z = 0; z < region.size.depth; z++)
-			for (NSUInteger y = 0; y < region.size.height; y++)
-				memcpy((uint8_t *)st.map + (z * region.size.height + y) * rowBytes, (const uint8_t *)bytes + z * bpi + y * bpr, rowBytes);
+			for (NSUInteger y = 0; y < rows; y++)
+				memcpy((uint8_t *)st.map + (z * rows + y) * rowBytes, (const uint8_t *)bytes + z * bpi + y * bpr, rowBytes);
 	VkBufferImageCopy c{};
 	VkImageAspectFlags asp = _img->aspects;
 	if (asp == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
@@ -678,8 +717,8 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 	});
 	if (ok && !up)
 		for (NSUInteger z = 0; z < region.size.depth; z++)
-			for (NSUInteger y = 0; y < region.size.height; y++)
-				memcpy((uint8_t *)bytes + z * bpi + y * bpr, (const uint8_t *)st.map + (z * region.size.height + y) * rowBytes, rowBytes);
+			for (NSUInteger y = 0; y < rows; y++)
+				memcpy((uint8_t *)bytes + z * bpi + y * bpr, (const uint8_t *)st.map + (z * rows + y) * rowBytes, rowBytes);
 	vk->free(st);
 	return ok;
 }

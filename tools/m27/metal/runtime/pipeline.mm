@@ -39,6 +39,11 @@ air2spv::Options anaTranslatorOptions(AnaVk *vk)
 	opt.storage16 = vk->storage16;
 	opt.minLod = vk->features.shaderResourceMinLod;
 	opt.gatherExtended = vk->features.shaderImageGatherExtended;
+	opt.geometry = vk->features.geometryShader;
+	opt.layerOutput = vk->layerOutput;
+	opt.viewportOutput = vk->viewportOutput && vk->features.multiViewport;
+	opt.clipDistance = vk->features.shaderClipDistance;
+	opt.stencilExport = vk->stencilExport;
 	// debug (plist TranslatorOff = array of "float16", "int8", "int16", "float64"): translate as if the device lacked
 	// them (wider types instead), to find driver differences in the code we generate; "bounds": no range checks on
 	// buffer accesses

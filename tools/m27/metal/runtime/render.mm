@@ -64,11 +64,27 @@ static VkSamplerAddressMode addressMode(MTLSamplerAddressMode m, bool &border)
 		si.minLod = 0; // one level, min vs mag still chosen from lambda (R4.5.2)
 		si.maxLod = 0.25f;
 	}
+	if (@available(macOS 26, *)) { // Metal's sampler bias applies to explicit levels too, as Vulkan's mipLodBias does
+		const float most = vk->props.limits.maxSamplerLodBias;
+		si.mipLodBias = std::clamp(desc.lodBias, -most, most);
+	}
 	si.unnormalizedCoordinates = !desc.normalizedCoordinates;
 	if (si.unnormalizedCoordinates) {
 		si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
 		si.minLod = si.maxLod = 0;
 		si.anisotropyEnable = VK_FALSE;
+		si.mipLodBias = 0;
+	}
+	VkSamplerReductionModeCreateInfo red{VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO};
+	if (@available(macOS 26, *))
+		red.reductionMode = desc.reductionMode == MTLSamplerReductionModeMinimum   ? VK_SAMPLER_REDUCTION_MODE_MIN
+		                  : desc.reductionMode == MTLSamplerReductionModeMaximum ? VK_SAMPLER_REDUCTION_MODE_MAX
+		                                                                           : VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+	if (red.reductionMode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
+		if (vk->minmaxFilter)
+			si.pNext = &red; // not with comparison (the compare variant drops it)
+		else
+			anaLog("sampler reduction mode without samplerFilterMinmax: averaged");
 	}
 	// the variants the shaders pick from (abi.h, 03 §10.6): plain, compare, integer; then the same without LOD clamps
 	VkSampler v[ANA_SAMPLER_VARIANTS];
@@ -77,10 +93,12 @@ static VkSamplerAddressMode addressMode(MTLSamplerAddressMode m, bool &border)
 		uint32_t kind = i % ANA_SAMPLER_UNCLAMPED;
 		if (kind == ANA_SAMPLER_COMPARE && !x.unnormalizedCoordinates) {
 			x.compareEnable = VK_TRUE;
+			x.pNext = nullptr;
 			x.compareOp = (VkCompareOp)desc.compareFunction; // same numbering ([MTLDepthStencil.h])
 		}
 		if (kind == ANA_SAMPLER_INTEGER) { // integer formats: no filtering, integer border colours
 			x.magFilter = x.minFilter = VK_FILTER_NEAREST;
+			x.pNext = nullptr;
 			x.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
 			x.anisotropyEnable = VK_FALSE;
 			x.borderColor = x.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE ? VK_BORDER_COLOR_INT_OPAQUE_WHITE
@@ -229,6 +247,8 @@ static void anaDumpShader(const std::string &name, const std::vector<uint8_t> &a
 	anaLog("shader dumped: %s (%zu bytes AIR, %zu SPIR-V words)", base.c_str(), air.size(), spv.size());
 }
 
+static const uint32_t kMaxViewports = 16; // Metal's limit, and what multiViewport promises
+
 struct AnaColorTarget {
 	MTLPixelFormat format = MTLPixelFormatInvalid;
 	VkPipelineColorBlendAttachmentState blend{};
@@ -356,6 +376,17 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 		b.alphaBlendOp = (VkBlendOp)c.alphaBlendOperation;
 		// Metal: red 8, green 4, blue 2, alpha 1; Vulkan the reverse (R4.9.21)
 		MTLColorWriteMask m = c.writeMask;
+		if (t.format == MTLPixelFormatA8Unorm) { // alpha lives in the red channel: its factors, operation and mask go there
+			auto inRed = [](VkBlendFactor f) {
+				return f == VK_BLEND_FACTOR_DST_ALPHA ? VK_BLEND_FACTOR_DST_COLOR : f == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA ? VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR
+				     : f == VK_BLEND_FACTOR_CONSTANT_COLOR ? VK_BLEND_FACTOR_CONSTANT_ALPHA : f == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR ? VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA
+				     : f == VK_BLEND_FACTOR_SRC_ALPHA_SATURATE ? VK_BLEND_FACTOR_ONE : f;
+			};
+			b.srcColorBlendFactor = inRed(b.srcAlphaBlendFactor);
+			b.dstColorBlendFactor = inRed(b.dstAlphaBlendFactor);
+			b.colorBlendOp = b.alphaBlendOp;
+			m = (m & MTLColorWriteMaskAlpha) ? MTLColorWriteMaskRed : 0;
+		}
 		b.colorWriteMask = ((m & MTLColorWriteMaskRed) ? VK_COLOR_COMPONENT_R_BIT : 0) | ((m & MTLColorWriteMaskGreen) ? VK_COLOR_COMPONENT_G_BIT : 0) |
 		                   ((m & MTLColorWriteMaskBlue) ? VK_COLOR_COMPONENT_B_BIT : 0) | ((m & MTLColorWriteMaskAlpha) ? VK_COLOR_COMPONENT_A_BIT : 0);
 	}
@@ -515,7 +546,6 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
 	ia.topology = (VkPrimitiveTopology)key.topologyClass;
 	VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
-	vp.viewportCount = vp.scissorCount = 1;
 	VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
 	rs.depthClampEnable = key.depthClamp == MTLDepthClipModeClamp && vk->features.depthClamp;
 	rs.rasterizerDiscardEnable = !_rasterizes;
@@ -544,7 +574,7 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	cb.attachmentCount = ncolor;
 	cb.pAttachments = blends;
 	static const VkDynamicState dyn[] = {
-		VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
+		VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
 		VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
 		VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
 		VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
@@ -627,8 +657,8 @@ struct AnaStage {
 	VkPipeline _bound;
 	AnaStage _stage[2]; // vertex, fragment
 	uint32_t _rtW, _rtH;
-	MTLViewport _viewport;
-	MTLScissorRect _scissor;
+	std::vector<MTLViewport> _viewports;
+	std::vector<MTLScissorRect> _scissors;
 	MTLCullMode _cull;
 	MTLWinding _winding;
 	MTLTriangleFillMode _fill;
@@ -673,6 +703,7 @@ struct AnaStage {
 	VkRenderingAttachmentInfo colors[8];
 	uint32_t ncolor = 0;
 	uint32_t w = UINT32_MAX, h = UINT32_MAX;
+	const uint32_t passLayers = (uint32_t)std::max<NSUInteger>(1, d.renderTargetArrayLength); // [[render_target_array_index]]
 	auto dims = [&](AnaTexture *t, NSUInteger level) {
 		w = std::min<uint32_t>(w, (uint32_t)std::max<NSUInteger>(1, t.width >> level));
 		h = std::min<uint32_t>(h, (uint32_t)std::max<NSUInteger>(1, t.height >> level));
@@ -692,7 +723,8 @@ struct AnaStage {
 		if (c.loadAction == MTLLoadActionLoad)
 			[cb useTexture:t];
 		dims(t, c.level);
-		a.imageView = [t attachmentView:(uint32_t)c.level layer:(uint32_t)(t.textureType == MTLTextureType3D ? c.depthPlane : c.slice)];
+		a.imageView = [t attachmentView:(uint32_t)c.level layer:(uint32_t)(t.textureType == MTLTextureType3D ? c.depthPlane : c.slice)
+		                               count:passLayers];
 		_colorViews[i] = a.imageView;
 		_colorImgs[i] = t.img;
 		_passKey.color[i] = (int)t.format->vk;
@@ -701,16 +733,19 @@ struct AnaStage {
 		// Unknown and DontCare are kept as Store: always an outcome Metal allows (R4.7.38)
 		a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 		MTLClearColor cc = c.clearColor;
-		if (t.format->kind == 'f') {
+		if (t.pixelFormat == MTLPixelFormatA8Unorm) {
+			a.clearValue.color.float32[0] = (float)cc.alpha;
+		} else if (t.format->kind == 'f') {
 			a.clearValue.color.float32[0] = (float)cc.red;
 			a.clearValue.color.float32[1] = (float)cc.green;
 			a.clearValue.color.float32[2] = (float)cc.blue;
 			a.clearValue.color.float32[3] = (float)cc.alpha;
-		} else {
-			a.clearValue.color.uint32[0] = (uint32_t)(int64_t)cc.red;
-			a.clearValue.color.uint32[1] = (uint32_t)(int64_t)cc.green;
-			a.clearValue.color.uint32[2] = (uint32_t)(int64_t)cc.blue;
-			a.clearValue.color.uint32[3] = (uint32_t)(int64_t)cc.alpha;
+		} else { // saturated to the channel's 32-bit range (a negative colour of an unsigned format is 0)
+			const bool sint = t.format->kind == 'i';
+			const double in[4] = {cc.red, cc.green, cc.blue, cc.alpha};
+			for (int k = 0; k < 4; k++)
+				a.clearValue.color.uint32[k] = sint ? (uint32_t)(int32_t)std::clamp(in[k], -2147483648.0, 2147483647.0)
+				                                    : (uint32_t)std::clamp(in[k], 0.0, 4294967295.0);
 		}
 		AnaTexture *rt = (AnaTexture *)c.resolveTexture;
 		bool resolve = rt && (c.storeAction == MTLStoreActionMultisampleResolve || c.storeAction == MTLStoreActionStoreAndMultisampleResolve ||
@@ -718,7 +753,7 @@ struct AnaStage {
 		if (resolve && t.sampleCount > 1) {
 			[cb keepObject:rt];
 			a.resolveMode = t.format->kind == 'f' ? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-			a.resolveImageView = [rt attachmentView:(uint32_t)c.resolveLevel layer:(uint32_t)c.resolveSlice];
+			a.resolveImageView = [rt attachmentView:(uint32_t)c.resolveLevel layer:(uint32_t)c.resolveSlice count:passLayers];
 			a.resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
 			[_written addObject:rt];
 		}
@@ -730,7 +765,7 @@ struct AnaStage {
 		MTLRenderPassDepthAttachmentDescriptor *da = d.depthAttachment;
 		[cb keepObject:dt];
 		dims(dt, da.level);
-		depth.imageView = [dt attachmentView:(uint32_t)da.level layer:(uint32_t)da.slice];
+		depth.imageView = [dt attachmentView:(uint32_t)da.level layer:(uint32_t)da.slice count:passLayers];
 		depth.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		depth.loadOp = loadOp(da.loadAction);
 		depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -742,7 +777,7 @@ struct AnaStage {
 		MTLRenderPassStencilAttachmentDescriptor *sa = d.stencilAttachment;
 		[cb keepObject:stt];
 		dims(stt, sa.level);
-		stencil.imageView = [stt attachmentView:(uint32_t)sa.level layer:(uint32_t)sa.slice];
+		stencil.imageView = [stt attachmentView:(uint32_t)sa.level layer:(uint32_t)sa.slice count:passLayers];
 		stencil.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		stencil.loadOp = loadOp(sa.loadAction);
 		stencil.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -765,8 +800,8 @@ struct AnaStage {
 	_rtW = w;
 	_rtH = h;
 	// default encoder state (R4.7.30)
-	_viewport = {0, 0, (double)w, (double)h, 0, 1};
-	_scissor = {0, 0, w, h};
+	_viewports = {{0, 0, (double)w, (double)h, 0, 1}};
+	_scissors = {{0, 0, w, h}};
 	_cull = MTLCullModeNone;
 	_winding = MTLWindingClockwise;
 	_fill = MTLTriangleFillModeFill;
@@ -777,8 +812,7 @@ struct AnaStage {
 	_vkcb = [cb vkcb]; // after the attachments' uploads (prologue)
 	VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
 	ri.renderArea = {{0, 0}, {w, h}};
-	NSUInteger layers = d.renderTargetArrayLength;
-	ri.layerCount = (uint32_t)std::max<NSUInteger>(1, layers);
+	ri.layerCount = passLayers;
 	ri.colorAttachmentCount = ncolor;
 	ri.pColorAttachments = colors;
 	ri.pDepthAttachment = _hasDepth ? &depth : nullptr;
@@ -938,10 +972,20 @@ struct AnaStage {
 	for (NSUInteger k = 0; k < r.length; k++) [self bind:1 sampler:s[k] index:r.location + k];
 }
 
-- (void)setViewport:(MTLViewport)v { _viewport = v; _dirty = YES; }
-- (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n { if (n) [self setViewport:v[0]]; }
-- (void)setScissorRect:(MTLScissorRect)r { _scissor = r; _dirty = YES; }
-- (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n { if (n) [self setScissorRect:r[0]]; }
+- (void)setViewport:(MTLViewport)v { [self setViewports:&v count:1]; }
+- (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n
+{
+	if (!n) return;
+	_viewports.assign(v, v + std::min<NSUInteger>(n, kMaxViewports));
+	_dirty = YES;
+}
+- (void)setScissorRect:(MTLScissorRect)r { [self setScissorRects:&r count:1]; }
+- (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n
+{
+	if (!n) return;
+	_scissors.assign(r, r + std::min<NSUInteger>(n, kMaxViewports));
+	_dirty = YES;
+}
 - (void)setCullMode:(MTLCullMode)c { _cull = c; _dirty = YES; }
 - (void)setFrontFacingWinding:(MTLWinding)w { _winding = w; _dirty = YES; }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)f { _fill = f; }
@@ -1024,20 +1068,28 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 {
 	VkCommandBuffer cb = _vkcb;
 	if (_dirty) {
-		// Metal viewport (x, y, w, h) -> Vulkan (x, y + h, w, -h): y up in clip space (03 §15)
-		VkViewport v{(float)_viewport.originX, (float)(_viewport.originY + _viewport.height), (float)_viewport.width,
-		             (float)-_viewport.height, (float)std::clamp(_viewport.znear, 0.0, 1.0), (float)std::clamp(_viewport.zfar, 0.0, 1.0)};
-		_vk->vkCmdSetViewport(cb, 0, 1, &v);
-		// Metal clips to the viewport too (R4.7.32): scissor = scissor & viewport & render area
-		double x0 = std::max<double>(_scissor.x, std::max(0.0, std::min(_viewport.originX, _viewport.originX + _viewport.width)));
-		double y0 = std::max<double>(_scissor.y, std::max(0.0, std::min(_viewport.originY, _viewport.originY + _viewport.height)));
-		double x1 = std::min<double>(_scissor.x + _scissor.width, std::min<double>(_rtW, std::max(_viewport.originX, _viewport.originX + _viewport.width)));
-		double y1 = std::min<double>(_scissor.y + _scissor.height, std::min<double>(_rtH, std::max(_viewport.originY, _viewport.originY + _viewport.height)));
-		VkRect2D sc{{(int32_t)std::floor(x0), (int32_t)std::floor(y0)}, {(uint32_t)std::max(0.0, std::ceil(x1) - std::floor(x0)),
-		                                                                    (uint32_t)std::max(0.0, std::ceil(y1) - std::floor(y0))}};
-		if (x1 <= x0 || y1 <= y0)
-			sc.extent = {0, 0};
-		_vk->vkCmdSetScissor(cb, 0, 1, &sc);
+		// Metal viewport (x, y, w, h) -> Vulkan (x, y + h, w, -h): y up in clip space (03 §15); one per
+		// [[viewport_array_index]], and as many scissors (rectangles not set are the whole target)
+		VkViewport vv[kMaxViewports];
+		VkRect2D vs[kMaxViewports];
+		const uint32_t nv = _vk->features.multiViewport ? (uint32_t)std::max(_viewports.size(), _scissors.size()) : 1;
+		for (uint32_t i = 0; i < nv; i++) {
+			const MTLViewport m = i < _viewports.size() ? _viewports[i] : MTLViewport{0, 0, (double)_rtW, (double)_rtH, 0, 1};
+			const MTLScissorRect r = i < _scissors.size() ? _scissors[i] : MTLScissorRect{0, 0, _rtW, _rtH};
+			vv[i] = {(float)m.originX, (float)(m.originY + m.height), (float)m.width, (float)-m.height,
+			         (float)std::clamp(m.znear, 0.0, 1.0), (float)std::clamp(m.zfar, 0.0, 1.0)};
+			// Metal clips to the viewport too (R4.7.32): scissor = scissor & viewport & render area
+			double x0 = std::max<double>(r.x, std::max(0.0, std::min(m.originX, m.originX + m.width)));
+			double y0 = std::max<double>(r.y, std::max(0.0, std::min(m.originY, m.originY + m.height)));
+			double x1 = std::min<double>(r.x + r.width, std::min<double>(_rtW, std::max(m.originX, m.originX + m.width)));
+			double y1 = std::min<double>(r.y + r.height, std::min<double>(_rtH, std::max(m.originY, m.originY + m.height)));
+			vs[i] = {{(int32_t)std::floor(x0), (int32_t)std::floor(y0)}, {(uint32_t)std::max(0.0, std::ceil(x1) - std::floor(x0)),
+			                                                              (uint32_t)std::max(0.0, std::ceil(y1) - std::floor(y0))}};
+			if (x1 <= x0 || y1 <= y0)
+				vs[i].extent = {0, 0};
+		}
+		_vk->vkCmdSetViewportWithCount(cb, nv, vv);
+		_vk->vkCmdSetScissorWithCount(cb, nv, vs);
 		_vk->vkCmdSetCullMode(cb, (VkCullModeFlags)_cull);
 		_vk->vkCmdSetFrontFace(cb, _winding == MTLWindingClockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
 		bool depthTest = _hasDepth && _dss && (_dss.depthCompare != MTLCompareFunctionAlways || _dss.depthWrite);

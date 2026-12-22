@@ -68,7 +68,7 @@ struct KernelInfo {
 	std::vector<IfaceVar> varyings;      // vertex: outputs; fragment: inputs (with the vertex's locations)
 	std::vector<IfaceVar> renderTargets; // fragment: [[color(n)]] outputs
 	bool returnsVoid = false;            // vertex function without outputs: no rasterization
-	bool writesDepth = false, writesPointSize = false, usesDiscard = false;
+	bool writesDepth = false, writesPointSize = false, usesDiscard = false, writesStencil = false;
 	uint32_t fetchedTargets = 0;         // fragment: [[color(n)]] read by the function (bit n): set 1 input attachments
 	std::vector<BufferArg> buffers;
 	std::vector<ThreadgroupArg> threadgroupArgs;
@@ -97,6 +97,10 @@ struct Options {
 	bool infNanPreserve = true;
 	bool minLod = false;               // shaderResourceMinLod: min_lod_clamp on samples
 	bool gatherExtended = false;       // shaderImageGatherExtended: non-constant gather offsets
+	// graphics: geometryShader (SPIR-V's condition for a fragment's primitive id), shaderOutputLayer, shaderOutputViewportIndex,
+	// shaderClipDistance, VK_EXT_shader_stencil_export; the pipeline's sample count (get_sample_position)
+	bool geometry = false, layerOutput = false, viewportOutput = false, clipDistance = false, stencilExport = false;
+	uint32_t samples = 1;
 	uint32_t alphaTargets = 0;         // fragment: [[color(n)]] (bit n) whose attachment keeps only alpha in its red channel        // shaderSignedZeroInfNanPreserveFloat32/16 (VK_KHR_shader_float_controls)
 	// fragment functions: the vertex function's outputs (KernelInfo::varyings of the vertex translation); inputs
 	// are matched by key, a missing key is a link error (spec 03 §14.4)

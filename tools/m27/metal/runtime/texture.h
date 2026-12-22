@@ -42,9 +42,9 @@ struct AnaImage {
 - (const AnaFormat *)format;
 - (uint32_t)baseLevel;
 - (uint32_t)baseLayer;
-- (VkImageView)attachmentView:(uint32_t)level layer:(uint32_t)layer;
+- (VkImageView)attachmentView:(uint32_t)level layer:(uint32_t)layer count:(uint32_t)count;
 - (uint32_t)sampledSlot; // bindless indices (0: none, the null descriptor)
-- (uint32_t)storageSlot;
+- (uint32_t)storageSlot; // the storage word of abi.h: index, levels, how to write
 - (uint32_t)loopSlot; // sampledSlot's view for a pass that also renders to the image (feedback loop layout)
 - (BOOL)hasSurface;
 - (void)setAnaFramebufferOnly:(BOOL)f;

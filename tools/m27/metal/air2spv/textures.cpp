@@ -259,12 +259,20 @@ Id Translator::imageArray(Id imageType, unsigned binding, const std::string &key
 	return v;
 }
 
-Id Translator::loadImage(Id handle, bool storage, Id imageType, const std::string &key, bool nonUniform, bool texelBuffer)
+Id Translator::loadImage(Id handle, bool storage, Id imageType, const std::string &key, bool nonUniform, bool texelBuffer, Id level)
 {
 	// texture buffers: bindings 3 (uniform texel buffers) and 4 (storage texel buffers)
 	Id var = imageArray(imageType, (texelBuffer ? 3 : 0) + (storage ? 1 : 0), key);
 	Id h = storage ? b.op(spv::OpShiftRightLogical, tU64, {handle, b.cU64(32)}) : handle;
 	Id idx = b.op(spv::OpUConvert, tU32, {h});
+	if (storage && !texelBuffer) {
+		Id base = b.op(spv::OpBitwiseAnd, tU32, {idx, b.cU32(ANA_STORAGE_INDEX)});
+		if (level) { // levels past the view's: the null descriptor
+			Id last = b.op(spv::OpBitwiseAnd, tU32, {b.op(spv::OpShiftRightLogical, tU32, {idx, b.cU32(ANA_STORAGE_LEVELS_SHIFT)}), b.cU32(15)});
+			base = b.op(spv::OpSelect, tU32, {b.op(spv::OpULessThanEqual, tBool, {level, last}), b.op(spv::OpIAdd, tU32, {base, level}), b.cU32(0)});
+		}
+		idx = base;
+	}
 	Id ptr = b.op(spv::OpAccessChain, b.tPtr(spv::StorageClassUniformConstant, imageType), {var, idx});
 	Id img = b.op(spv::OpLoad, imageType, {ptr});
 	if (nonUniform) {
@@ -493,7 +501,8 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 			else
 				r = b.op(spv::OpSelect, tU32, {hasSampled, b.op(spv::OpImageQuerySamples, tU32, {img}), b.op(spv::OpImageQuerySamples, tU32, {simg})});
 		} else {
-			Id sz = tn.ms ? b.op(spv::OpImageQuerySize, sizeT, {img}) : b.op(spv::OpImageQuerySizeLod, sizeT, {img, lod});
+			// from level 0: a level past the last, and a null texture, answer 1 as on Apple's GPUs
+			Id sz = tn.ms ? b.op(spv::OpImageQuerySize, sizeT, {img}) : b.op(spv::OpImageQuerySizeLod, sizeT, {img, b.cU32(0)});
 			// storage views hold one level and show cubes as 2D arrays of 6 x n layers
 			unsigned sn = (tn.dim == spv::Dim1D ? 1 : tn.dim == spv::Dim3D ? 3 : 2) + (tn.arrayed || tn.cube ? 1 : 0);
 			Id ssz = b.op(spv::OpImageQuerySize, sn == 1 ? tU32 : b.tVec(tU32, sn), {simg});
@@ -507,6 +516,11 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 			if (what == "array_size" && tn.cube)
 				fromS = b.op(spv::OpUDiv, tU32, {fromS, b.cU32(6)});
 			r = b.op(spv::OpSelect, tU32, {hasSampled, comp(sz, n, i), fromS});
+			if (what != "array_size") {
+				if (!tn.ms && nargs > 1 && !isZero(A(1)))
+					r = b.op(spv::OpShiftRightLogical, tU32, {r, b.op(spv::OpExtInst, tU32, {b.glsl450(), 38 /* UMin */, lod, b.cU32(31)})});
+				r = b.op(spv::OpExtInst, tU32, {b.glsl450(), 41 /* UMax */, r, b.cU32(1)});
+			}
 		}
 		Type *rt = ci->getType();
 		if (rt->isIntegerTy(16))
@@ -543,24 +557,33 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 		(void)A(i++); // access
 		if (i != nargs)
 			throw Unsupported("unexpected operand layout of " + name);
-		if (lodV && !isZero(lodV))
-			info.notes.push_back("texture write to a non-zero level goes to the view's first level (" + name + ")");
 		Id st = imageType(k, 0, true, tn.cube ? spv::Dim2D : tn.dim, tn.arrayed || tn.cube);
 		Id texel = value(texelV);
 		Type *s = texelT->getScalarType();
 		if (k == 'f') {
 			if (s->isHalfTy()) texel = b.op(spv::OpFConvert, v4f, {texel});
+			Id word = b.op(spv::OpUConvert, tU32, {b.op(spv::OpShiftRightLogical, tU64, {tex, b.cU64(32)})});
+			Id v4b = b.tVec(tBool, 4);
+			auto flagged = [&](uint32_t bit, std::vector<uint32_t> order) {
+				Id on = b.op(spv::OpINotEqual, tBool, {b.op(spv::OpBitwiseAnd, tU32, {word, b.cU32(bit)}), b.cU32(0)});
+				std::vector<uint32_t> ops{texel, texel};
+				ops.insert(ops.end(), order.begin(), order.end());
+				texel = b.op(spv::OpSelect, v4f, {b.op(spv::OpCompositeConstruct, v4b, {on, on, on, on}), b.op(spv::OpVectorShuffle, v4f, ops), texel});
+			};
+			flagged(ANA_STORAGE_ALPHA, {3, 3, 3, 3});
+			flagged(ANA_STORAGE_SWAP, {2, 1, 0, 3});
 		} else {
 			if (s->getIntegerBitWidth() != 32)
 				texel = b.op(k == 's' ? spv::OpSConvert : spv::OpUConvert, b.tVec(b.tInt(32, k == 's'), 4), {texel});
 			else if (k == 's')
 				texel = b.op(spv::OpBitcast, b.tVec(b.tInt(32, true), 4), {texel});
 		}
+		Id lod = lodV && !isZero(lodV) ? u32of(lodV) : 0;
 		if (layer)
 			coord = append(coord, tn.coords, layer, tU32);
 		b.capability(spv::CapabilityStorageImageWriteWithoutFormat);
 		guarded([&] {
-			Id img = loadImage(tex, true, st, keyOf(st), nu);
+			Id img = loadImage(tex, true, st, keyOf(st), nu, false, lod);
 			b.opNoResult(spv::OpImageWrite, {img, coord, texel});
 		});
 		return 0;

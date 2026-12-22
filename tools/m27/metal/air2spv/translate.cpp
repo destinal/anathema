@@ -102,7 +102,7 @@ static const std::map<std::string, int> kArgKeys = {
 	{"air.location_count", 1},
 	// vertex and fragment interfaces (spec 02 §7.2)
 	{"air.center", 0}, {"air.centroid", 0}, {"air.perspective", 0}, {"air.no_perspective", 0}, {"air.flat", 0},
-	{"air.depth_qualifier", 1}, {"air.invariant", 0},
+	{"air.depth_qualifier", 1}, {"air.invariant", 0}, {"air.clip_distance_array_size", 1},
 };
 
 ArgRole parseArgNode(const MDNode *n, unsigned first)

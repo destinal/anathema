@@ -94,7 +94,7 @@ public:
 	std::map<std::string, Id> imageVars; // bindless array variables by image type
 	Id samplerVar = 0;
 	Id imageArray(Id imageType, unsigned binding, const std::string &key);
-	Id loadImage(Id handle, bool storage, Id imageType, const std::string &key, bool nonUniform, bool texelBuffer = false);
+	Id loadImage(Id handle, bool storage, Id imageType, const std::string &key, bool nonUniform, bool texelBuffer = false, Id level = 0);
 	Id loadSampler(Id handle, uint32_t variant, bool nonUniform);
 
 	// cfg.cpp
@@ -124,6 +124,7 @@ public:
 	Id simdCall(llvm::CallInst *ci, const std::string &name, const std::string &op, const std::string &rest);
 	Id simdEmulated(llvm::CallInst *ci, const std::string &name, const std::string &op, const std::string &rest);
 	Id laneId();
+	Id quadLane(const std::string &op, Id lane, Id delta, Id *inside);
 	Id laneCache = 0; // thread_index_in_simdgroup, computed in the entry block
 	Id tgThreadsThis = 0; // threads in this (possibly partial) threadgroup
 

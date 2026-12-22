@@ -492,6 +492,46 @@ Id Translator::airCall(CallInst *ci, const std::string &full)
 		return b.op(spv::OpUConvert, ty(), {r});
 	}
 
+	// ---- two results, the second through a pointer: sincos (cos), modf (the whole part), frexp (the exponent) ----
+	if ((op == "sincos" || op == "modf" || op == "frexp") && ci->arg_size() == 2 && t->getScalarType()->isFloatingPointTy()) {
+		Value *p = ci->getArgOperand(1);
+		unsigned as = p->getType()->getPointerAddressSpace();
+		if (op == "sincos") {
+			store(t, as, arg(1), floatMath("cos", t, {arg(0)}, nullptr, full), DL.getABITypeAlign(t).value());
+			return floatMath("sin", t, {arg(0)}, nullptr, full);
+		}
+		if (op == "modf") {
+			Id whole = glsl(Trunc, {arg(0)});
+			store(t, as, arg(1), whole, DL.getABITypeAlign(t).value());
+			Id frac = b.op(spv::OpSelect, ty(), {b.op(spv::OpIsInf, bt(), {arg(0)}), b.cNull(ty()), b.op(spv::OpFSub, ty(), {arg(0), whole})});
+			return floatMath("copysign", t, {frac, arg(0)}, nullptr, full);
+		}
+		Type *it = Type::getInt32Ty(t->getContext()), *f = Type::getFloatTy(t->getContext());
+		if (auto *vt = dyn_cast<FixedVectorType>(t)) {
+			it = FixedVectorType::get(it, vt->getNumElements());
+			f = FixedVectorType::get(f, vt->getNumElements());
+		}
+		Id v = t == f ? arg(0) : b.op(spv::OpFConvert, mapType(f), {arg(0)});
+		Id st = b.tStruct({mapType(f), mapType(it)}, "frexp");
+		Id r = b.op(spv::OpExtInst, st, {b.glsl450(), 52 /* FrexpStruct */, v});
+		store(it, as, arg(1), b.op(spv::OpCompositeExtract, mapType(it), {r, 1}), DL.getABITypeAlign(it).value());
+		Id m = b.op(spv::OpCompositeExtract, mapType(f), {r, 0});
+		return t == f ? m : b.op(spv::OpFConvert, ty(), {m});
+	}
+	if (op == "get_sample_position") { // the standard positions (MSL 6.11 and Vulkan's standardSampleLocations), in 1/16
+		static const uint8_t pos[] = {8, 8, /* 2 */ 12, 12, 4, 4, /* 4 */ 6, 2, 14, 6, 2, 10, 10, 14, /* 8 */ 9, 5, 7, 11, 13, 9, 5, 3, 3, 13, 1, 7, 11, 15, 15, 1};
+		uint32_t n = opt.samples == 2 || opt.samples == 4 || opt.samples == 8 ? opt.samples : 1;
+		Id f32 = b.tFloat(32), i = arg(0), r = 0;
+		for (uint32_t k = n; k-- > 0;) {
+			const uint8_t *q = pos + 2 * (n - 1 + k);
+			Id c = b.cComposite(ty(), {fconst(*this, Type::getFloatTy(t->getContext()), q[0] / 16.0), fconst(*this, Type::getFloatTy(t->getContext()), q[1] / 16.0)});
+			r = r ? b.op(spv::OpSelect, ty(), {b.op(spv::OpCompositeConstruct, b.tVec(tBool, 2), {b.op(spv::OpIEqual, tBool, {i, b.cU32(k)}), b.op(spv::OpIEqual, tBool, {i, b.cU32(k)})}), c, r}) : c;
+		}
+		(void)f32;
+		return r;
+	}
+	if (op == "get_num_samples") return b.op(t->isIntegerTy(32) ? spv::OpCopyObject : spv::OpUConvert, ty(), {b.cU32(opt.samples)});
+
 	// ---- float math (02 §9.1; precision: 03 §9) ----
 	if (!t->getScalarType()->isFloatingPointTy() && op != "frexp")
 		throw Unsupported("AIR intrinsic " + full);

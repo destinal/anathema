@@ -4,6 +4,7 @@
 #import "formats.h"
 
 #define F(m, v, b, k, ...) {MTLPixelFormat##m, VK_FORMAT_##v, b, 1, 1, k, __VA_ARGS__}
+#define C(m, v, b, s, ...) {MTLPixelFormat##m, VK_FORMAT_##v, b, 4, 4, 'f', false, false, s, __VA_ARGS__}
 static const AnaFormat kFormats[] = {
 	F(A8Unorm, R8_UNORM, 1, 'f', false, false, false, true), // stored as R8: alpha swizzle on reads, .aaaa on writes
 	F(R8Unorm, R8_UNORM, 1, 'f', false, false, false, false, MTLPixelFormatR8Unorm_sRGB),
@@ -57,8 +58,24 @@ static const AnaFormat kFormats[] = {
 	F(Stencil8, S8_UINT, 1, 'u', false, true, false, false),
 	F(Depth32Float_Stencil8, D32_SFLOAT_S8_UINT, 8, 'f', true, true, false, false),
 	F(X32_Stencil8, D32_SFLOAT_S8_UINT, 8, 'u', false, true, false, false),
+	// 4x4 blocks, on devices with textureCompressionBC (every desktop GPU; part of the Mac2 family)
+	C(BC1_RGBA, BC1_RGBA_UNORM_BLOCK, 8, false, true, MTLPixelFormatBC1_RGBA_sRGB),
+	C(BC1_RGBA_sRGB, BC1_RGBA_SRGB_BLOCK, 8, true, true, MTLPixelFormatBC1_RGBA),
+	C(BC2_RGBA, BC2_UNORM_BLOCK, 16, false, true, MTLPixelFormatBC2_RGBA_sRGB),
+	C(BC2_RGBA_sRGB, BC2_SRGB_BLOCK, 16, true, true, MTLPixelFormatBC2_RGBA),
+	C(BC3_RGBA, BC3_UNORM_BLOCK, 16, false, true, MTLPixelFormatBC3_RGBA_sRGB),
+	C(BC3_RGBA_sRGB, BC3_SRGB_BLOCK, 16, true, true, MTLPixelFormatBC3_RGBA),
+	C(BC4_RUnorm, BC4_UNORM_BLOCK, 8, false, false),
+	C(BC4_RSnorm, BC4_SNORM_BLOCK, 8, false, false),
+	C(BC5_RGUnorm, BC5_UNORM_BLOCK, 16, false, false),
+	C(BC5_RGSnorm, BC5_SNORM_BLOCK, 16, false, false),
+	C(BC6H_RGBFloat, BC6H_SFLOAT_BLOCK, 16, false, false),
+	C(BC6H_RGBUfloat, BC6H_UFLOAT_BLOCK, 16, false, false),
+	C(BC7_RGBAUnorm, BC7_UNORM_BLOCK, 16, false, true, MTLPixelFormatBC7_RGBAUnorm_sRGB),
+	C(BC7_RGBAUnorm_sRGB, BC7_SRGB_BLOCK, 16, true, true, MTLPixelFormatBC7_RGBAUnorm),
 };
 #undef F
+#undef C
 
 const AnaFormat *anaFormat(MTLPixelFormat f)
 {
