@@ -19,7 +19,7 @@ N void shifts(int64_t a, int64_t b) { OP2(lsl, w) OP2(lsl, x) OP2(lsr, w) OP2(ls
 #define FL(o, w) { uint64_t r, f; __asm__(#o " %" #w "0, %" #w "2, %" #w "3\n mrs %1, nzcv" : "=&r"(r), "=r"(f) : "r"(a), "r"(b) : "cc"); H(r); H(f); }
 #define FC(o, w, c) { uint64_t r, f; __asm__("cmp %x4, #" #c "\n" #o " %" #w "0, %" #w "2, %" #w "3\n mrs %1, nzcv" : "=&r"(r), "=r"(f) : "r"(a), "r"(b), "r"(a ^ b) : "cc"); H(r); H(f); }
 N void flags(int64_t a, int64_t b) { FL(adds, w) FL(adds, x) FL(subs, w) FL(subs, x) FL(ands, w) FL(ands, x) FL(bics, w) FL(bics, x) FC(adcs, w, 0) FC(adcs, x, 1) FC(sbcs, w, 1) FC(sbcs, x, 0) FC(adc, x, 5) FC(sbc, w, 5) }
-#define EX(e, s) { uint64_t r, f; __asm__("adds %0, %2, %w3, " #e " #" #s "\n mrs %1, nzcv" : "=&r"(r), "=r"(f) : "r"(a), "r"(b) : "cc"); H(r); H(f); __asm__("sub %0, %2, %w3, " #e " #" #s : "=r"(r) : "r"(a), "r"(b)); H(r); }
+#define EX(e, s) { uint64_t r, f; __asm__("adds %0, %2, %w3, " #e " #" #s "\n mrs %1, nzcv" : "=&r"(r), "=r"(f) : "r"(a), "r"(b) : "cc"); H(r); H(f); __asm__("sub %0, %1, %w2, " #e " #" #s : "=r"(r) : "r"(a), "r"(b)); H(r); }
 N void ext(int64_t a, int64_t b) { EX(uxtb, 0) EX(uxth, 1) EX(uxtw, 2) EX(sxtb, 3) EX(sxth, 4) EX(sxtw, 0) }
 #define CC(c) { uint64_t r; __asm__("cmp %w1, %w2\n csel %0, %1, %2, " #c "\n csinc %0, %0, %2, " #c : "=&r"(r) : "r"(a), "r"(b) : "cc"); H(r); __asm__("cmp %1, %2\n csneg %0, %1, %2, " #c "\n ccmp %0, #7, #9, " #c "\n csetm %w0, " #c "\n cinv %0, %0, vs" : "=&r"(r) : "r"(a), "r"(b) : "cc"); H(r); }
 N void conds(int64_t a, int64_t b) { CC(eq) CC(ne) CC(hs) CC(lo) CC(mi) CC(pl) CC(vs) CC(vc) CC(hi) CC(ls) CC(ge) CC(lt) CC(gt) CC(le) }

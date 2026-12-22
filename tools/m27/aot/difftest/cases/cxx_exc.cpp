@@ -30,12 +30,13 @@ struct Big { long v[9]; };
     case 7: std::vector<int>().at(3); break; case 8: (void)std::stoi("x"); break; case 9: std::optional<int>().value(); break;
     case 10: std::get<int>(std::variant<int, float>(1.f)); break; case 11: std::any_cast<int>(std::any(1.0)); break; case 12: throw nullptr;
     case 13: std::function<void()>()(); break; case 14: (void)std::map<int, int>().at(1); break; case 15: { Base b; (void)dynamic_cast<Dia &>(b); } break;
-    case 16: std::string("abc").substr(9); break; case 17: (void)new long[(size_t)1 << 60]; break; case 18: throw std::bad_function_call(); }
+    case 16: std::string("abc").substr(9); break; case 17: { volatile size_t huge = (size_t)1 << 60; (void)new long[huge]; }; break; case 18: throw std::bad_function_call(); }
   return k;
 }
 static int cmp(const void *a, const void *b) { if (*(int *)a == 13 || *(int *)b == 13) throw E1(13); return *(int *)a - *(int *)b; }
 [[gnu::noinline]] static double many(int k, double a, double b) { double x = a * b, y = a + b, z = a - b; long p = k * 3, q = k + 9; try { thrower(k); } catch (...) { return x + y * 2 + z * 3 + p + q; } return x; }
 int main() {
+  setvbuf(stdout, 0, _IOLBF, 0);
   for (int k = 0; k < 20; k++) {
     D d{"loop"};
     printf("%d: ", k);

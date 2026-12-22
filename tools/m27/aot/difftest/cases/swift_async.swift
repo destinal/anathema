@@ -1,4 +1,4 @@
-// difftest:
+// difftest: flags="-O -parse-as-library"
 // Swift concurrency: child tasks, groups, actors, streams, cancellation, continuations, throwing across awaits.
 import Foundation
 struct Oops: Error { let n: Int }; struct Wide: Sendable { var a = 1.0, b = 2, c = "wide", d: [Int] = [3], e = true, f = 4.5, g: UInt8 = 7 }

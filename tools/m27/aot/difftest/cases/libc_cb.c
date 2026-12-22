@@ -25,7 +25,7 @@ static int ci(const void *a, const void *b) { return *(int *)a - *(int *)b; }
 static int cr(void *t, const void *a, const void *b) { ++*(int *)t; return *(int *)b - *(int *)a; }
 static int cs(const void *a, const void *b) { return strcmp(a, b); }
 static void tw(const void *n, VISIT v, int l) { if (v == postorder || v == leaf) printf("%s ", *(char **)n); }
-static int files; static int nf(const char *p, const struct stat *s, int f, struct FTW *w) { files += f == FTW_F && s->st_size >= 0; return w->level > 1 ? FTW_SKIP_SUBTREE : 0; }
+static int files; static int nf(const char *p, const struct stat *s, int f, struct FTW *w) { files += f == FTW_F && s->st_size >= 0; return w->level > 5; }
 static int sel(const struct dirent *d) { return strncmp(d->d_name, "z", 1) == 0; }
 static void bye(void) { puts("atexit 1"); } static void once(void) { puts("once"); } static void dtor(void *p) { printf("key dtor %s\n", (char *)p); }
 static pthread_key_t key; static void *th(void *p) { pthread_setspecific(key, "v"); return (void *)((long)p * 2); }

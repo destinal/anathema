@@ -17,7 +17,7 @@ struct Rec: Codable, Hashable { var id: Int; var tags: [String]; var o: Double?;
 @inline(never) func typed(_ i: Int) throws(Err) -> Int { if i == 0 { throw Err(code: 9, why: "t") }; return i }
 @inline(never) func gen<T: Shape>(_ t: T) -> (T, Double) { (t.scaled(2), t.scaled(3).area) }
 @inline(never) func many(_ a: Int, _ b: Int8, _ c: Bool, _ d: Float, _ e: Double, _ f: String, _ g: UInt16, _ h: Int32, _ i: Int8, _ j: Bool, _ k: String, _ l: Double) -> String { "\(a) \(b) \(c) \(d) \(e) \(f) \(g) \(h) \(i) \(j) \(k) \(l)" }
-@inline(never) func pack<each T>(_ v: repeat each T) -> [String] { var o: [String] = []; repeat o.append("\(each v)"); return o }
+@inline(never) func pack<each T>(_ v: repeat each T) -> [String] { var o: [String] = []; repeat (o.append("\(each v)")); return o }
 extension Array where Element: Comparable { func top(_ n: Int) -> ArraySlice<Element> { sorted(by: >).prefix(n) } }
 setvbuf(stdout, nil, _IOLBF, 0)
 for e in [E.a, .b(-7), .c("x", 1.5), .d([1, 2]), .e(x: 9, y: true), .f(.b(1), .f(.a, .c("y", 0)))] { print(show(e), e) }
