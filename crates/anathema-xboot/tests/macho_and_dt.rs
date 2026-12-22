@@ -413,3 +413,40 @@ fn display_device_properties_add_the_platform_id_after_boot_display() {
     // without extras it is the old blob
     assert_eq!(display_device_properties(&dp, &[]), boot_display_device_properties_for(&dp));
 }
+
+#[test]
+fn the_generated_identity_goes_on_the_root_and_into_chosen_and_nothing_without_it() {
+    use anathema_xboot::dt::build_device_tree_with_identity;
+    use anathema_xboot::macid::{MacId, IMAC20_1};
+    let prop = |n: &ParsedDtNode, k: &str| n.props.iter().find(|(p, _)| p == k).map(|(_, v)| v.clone());
+    let chosen = |r: &ParsedDtNode| r.children.iter().find(|c| c.props[0].1 == b"chosen\0").map(|c| ParsedDtNode { props: c.props.clone(), children: vec![] }).unwrap();
+
+    let honest = parse_dt_node(&build_device_tree_with_identity(&[0; 64], &[0; 16], &[], None, 1, None, &[], &[], None), &mut 0);
+    assert_eq!(prop(&honest, "model").unwrap(), b"Anathema1,1\0");
+    for k in ["serial-number", "board-id"] {
+        assert!(prop(&honest, k).is_none(), "{k} without an identity");
+    }
+    let c = chosen(&honest);
+    assert!(prop(&c, "anathema-mlb").is_none() && prop(&c, "anathema-rom").is_none());
+
+    let id = MacId::parse("model=iMac20,1\nboard-id=Mac-CFF7D910A743CAAF\nserial=C07DM0Z1PN5T\nmlb=C070290120GHPHC1X3\nrom=0a1b2c3d4e5f\n");
+    // the MLB above is made up to be malformed (18 characters): no identity
+    assert!(id.is_none());
+    let mut n = 0x1234_5678_9abc_def1u64;
+    let id = anathema_xboot::macid::generate(&IMAC20_1, &mut || {
+        n = n.rotate_left(7).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        n
+    });
+    let dt = build_device_tree_with_identity(&[0; 64], &[0; 16], &[], None, 1, None, &[], &[], Some(&id));
+    let mut off = 0;
+    let root = parse_dt_node(&dt, &mut off);
+    assert_eq!(off, dt.len());
+    assert_eq!(root.props.iter().filter(|(p, _)| p == "model").count(), 1);
+    assert_eq!(prop(&root, "model").unwrap(), b"iMac20,1\0");
+    assert_eq!(prop(&root, "board-id").unwrap(), b"Mac-CFF7D910A743CAAF\0");
+    assert_eq!(prop(&root, "serial-number").unwrap(), format!("{}\0", id.serial).into_bytes());
+    assert_eq!(prop(&root, "compatible").unwrap(), b"ACPI\0");
+    let c = chosen(&root);
+    assert_eq!(prop(&c, "anathema-mlb").unwrap(), id.mlb.as_bytes());
+    assert_eq!(prop(&c, "anathema-rom").unwrap(), id.rom.to_vec());
+}

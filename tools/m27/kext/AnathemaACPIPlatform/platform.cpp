@@ -1,5 +1,7 @@
 // The ACPI platform expert: tables, CPUs, interrupt routing, device nubs, clock and power. Copyright Anathema.
 #include "anacpi.h"
+#include "identity.h"
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
@@ -163,7 +165,37 @@ void AnathemaPlatform::startCPUs() {
     IOLog("AnathemaACPI: %u CPUs, %u I/O APIC inputs\n", (unsigned)ncpus, ioapic ? (unsigned)ioapic->count : 0);
 }
 
+// Every PCI network function gets "built-in" as it is published, before any driver probes it (first-publish
+// notifications run ahead of matching): IONetworkInterface reads it when the driver attaches its interface.
+static bool markBuiltinNetwork(void *, void *, IOService *nub, IONotifier *) {
+    OSData *cc = OSDynamicCast(OSData, nub->getProperty("class-code"));
+    if (!cc || cc->getLength() < 4) return true;
+    uint32_t code;
+    memcpy(&code, cc->getBytesNoCopy(), 4);
+    if (!anBuiltinNetwork(code, nub->getProperty(kIOPCITunnelledKey) != NULL)) return true;
+    uint8_t zero = 0;
+    if (OSData *d = OSData::withBytes(&zero, 1)) { nub->setProperty("built-in", d); d->release(); }
+    IOLog("AnathemaACPI: %s (class %06x) is a built-in network port\n", nub->getName(), code);
+    return true;
+}
+
+// The serial number, only when the loader was given a generated identity: the kernel publishes the platform's
+// serial from IOPlatformSerialNumber (IOPlatformExpert::publishPlatformUUIDAndSerial), and the x86 base class has no
+// parser for the device tree's "serial-number", so it is set here, before NVRAM registration publishes it.
+static void publishSerial(IOService *dev) {
+    OSData *d = OSDynamicCast(OSData, dev->getProperty("serial-number"));
+    char serial[33];
+    if (!d || dev->getProperty(kIOPlatformSerialNumberKey)) return;
+    if (!anTextFromData((const uint8_t *)d->getBytesNoCopy(), d->getLength(), serial)) {
+        IOLog("AnathemaACPI: the device tree's serial-number is malformed; no serial\n");
+        return;
+    }
+    if (OSString *s = OSString::withCString(serial)) { dev->setProperty(kIOPlatformSerialNumberKey, s); s->release(); }
+    IOLog("AnathemaACPI: generated identity: serial number published\n");
+}
+
 bool AnathemaPlatform::start(IOService *provider) {
+    publishSerial(provider);
     ioapicName = OSSymbol::withCString("io-apic");
     nextMessagedVector = 0x70;
     if (!initACPI()) return false;
@@ -183,6 +215,9 @@ extern bool IOPCIPlatformInitialize(void);
 bool AnathemaPlatform::configure(IOService *) {
     startCPUs();
     IOPCIPlatformInitialize();      // before any PCI nub exists
+    static IONotifier *builtinNet;
+    if (!builtinNet)
+        builtinNet = addMatchingNotification(gIOFirstPublishNotification, serviceMatching("IOPCIDevice"), markBuiltinNetwork, this, NULL, 0);
     publishNamespace();
     startEvents();
     return true;
@@ -194,7 +229,15 @@ const char *AnathemaPlatform::excludeList(void) { return "()"; }
 // have to be here: IODTPlatformExpert takes the machine name from the device tree's "model" and the model name from its
 // "compatible", and ours is "ACPI" (this driver matches on it).
 bool AnathemaPlatform::getMachineName(char *name, int max) { strlcpy(name, "x86_64", max); return true; }
-bool AnathemaPlatform::getModelName(char *name, int max) { strlcpy(name, "Anathema1,1", max); return true; }
+// The device tree's "model" is Anathema1,1, or the model of a generated identity (\anathema\xmacid).
+bool AnathemaPlatform::getModelName(char *name, int max) {
+    IOService *dev = getProvider();
+    OSData *m = dev ? OSDynamicCast(OSData, dev->getProperty("model")) : NULL;
+    char model[33];
+    if (!m || !anTextFromData((const uint8_t *)m->getBytesNoCopy(), m->getLength(), model)) strlcpy(model, "Anathema1,1", sizeof(model));
+    strlcpy(name, model, max);
+    return true;
+}
 
 // ---- device nubs ----
 

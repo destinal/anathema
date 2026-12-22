@@ -179,6 +179,24 @@ pub fn build_device_tree_with_display_props(
     display_extra: &[(&str, &[u8])],
     extra: &[Vec<u8>],
 ) -> Vec<u8> {
+    build_device_tree_with_identity(random_seed, sysid, cfg_tables, boot_uuid, fsb_hz, display_dp, display_extra, extra, None)
+}
+
+/// `build_device_tree_with_display_props` with the optional generated identity (`macid`): its model, board-id and
+/// serial-number on the root, its MLB and ROM in /chosen. None leaves the honest values: model Anathema1,1, no serial.
+#[allow(clippy::too_many_arguments)]
+pub fn build_device_tree_with_identity(
+    random_seed: &[u8; 64],
+    sysid: &[u8; 16],
+    cfg_tables: &[([u8; 16], u64)],
+    boot_uuid: Option<&str>,
+    fsb_hz: u64,
+    display_dp: Option<&[u8]>,
+    display_extra: &[(&str, &[u8])],
+    extra: &[Vec<u8>],
+    identity: Option<&crate::macid::MacId>,
+) -> Vec<u8> {
+    let (id_root, id_chosen) = identity.map(|i| (i.root_props(), i.chosen_props())).unwrap_or_default();
     let memory_map = node(&[("name", b"memory-map\0")], &[]);
     let uuid_z = boot_uuid.map(|u| format!("{u}\0"));
     let mut chosen_props: Vec<(&str, &[u8])> =
@@ -186,6 +204,7 @@ pub fn build_device_tree_with_display_props(
     if let Some(u) = &uuid_z {
         chosen_props.push(("boot-uuid", u.as_bytes()));
     }
+    chosen_props.extend(id_chosen.iter().map(|(k, v)| (*k, &v[..])));
     // /product, /defaults and /chosen/manifest-properties: Image4 (which 27's apfs links) panics without them
     let manifest = node(&[("name", b"manifest-properties\0")], &[]);
     let chosen = node(&chosen_props, &[memory_map, manifest]);
@@ -215,14 +234,12 @@ pub fn build_device_tree_with_display_props(
     let options = node(&[("name", b"options\0"), ("platform-uuid", sysid)], &[]);
     let mut children = alloc::vec![chosen, efi, options, product, defaults];
     children.extend_from_slice(extra);
-    node(
-        &[
-            ("name", b"device-tree\0"),
-            ("compatible", b"ACPI\0"),
-            ("model", b"Anathema1,1\0"),
-        ],
-        &children,
-    )
+    let mut root: Vec<(&str, &[u8])> = alloc::vec![("name", b"device-tree\0"), ("compatible", b"ACPI\0")];
+    if !id_root.iter().any(|(k, _)| *k == "model") {
+        root.push(("model", b"Anathema1,1\0"));
+    }
+    root.extend(id_root.iter().map(|(k, v)| (*k, &v[..])));
+    node(&root, &children)
 }
 
 /// The `anathema-usb` node: per xHCI (PCI location `bus << 16 | dev << 8 | func`) the ports the kernel should create.
