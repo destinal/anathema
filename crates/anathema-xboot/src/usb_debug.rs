@@ -66,10 +66,17 @@ pub fn start((ecam, first, last): (u64, u8, u8), options: Options) {
     let t = unsafe { core::arch::x86_64::_rdtsc() };
     boot::stall(core::time::Duration::from_millis(5));
     s.ticks_per_ms = ((unsafe { core::arch::x86_64::_rdtsc() } - t) / 5).clamp(1, u32::MAX as u64) as u32;
+    let elapsed = || (unsafe { core::arch::x86_64::_rdtsc() } - t) / state().ticks_per_ms as u64;
     let mut n = 0;
-    for (b, d, f, _) in unsafe { xhci::functions(ecam, first, last) } {
+    // function 0 first: every other read is slow in a VM, and a device without it has no others
+    let present = |b, d, f| unsafe { rd32(xhci::cfg_addr(ecam, first, b, d, f)) } as u16 != u16::MAX;
+    let devices = (first..=last).flat_map(|b| (0..32u8).map(move |d| (b, d))).filter(|&(b, d)| present(b, d, 0));
+    for (b, d, f) in devices.flat_map(|(b, d)| (0..8u8).map(move |f| (b, d, f))) {
         if n == PORTS {
             break;
+        }
+        if unsafe { rd32(xhci::cfg_addr(ecam, first, b, d, f) + 8) } >> 8 != 0x0c_0330 {
+            continue;
         }
         match unsafe { open(xhci::cfg_addr(ecam, first, b, d, f), (b, d, f)) } {
             Ok(port) => {
@@ -81,7 +88,7 @@ pub fn start((ecam, first, last): (u64, u8, u8), options: Options) {
         }
     }
     if n == 0 {
-        println!("usb debug cable: no controller can do it, off");
+        println!("usb debug cable: no controller can do it, off (looked for {} ms)", elapsed());
         return;
     }
     let mut ms = 0;
@@ -90,7 +97,7 @@ pub fn start((ecam, first, last): (u64, u8, u8), options: Options) {
         ms += 5;
         poll();
     }
-    println!("usb debug cable: {} after {} ms", if ports().any(|p| dbc::configured(&mut p.hw())) { "connected" } else { "nobody there yet" }, ms);
+    println!("usb debug cable: {} after {} ms", if ports().any(|p| dbc::configured(&mut p.hw())) { "connected" } else { "nobody there yet" }, elapsed());
     print(format_args!("anathema-xboot: boot log over the USB debug cable\n"));
 }
 
