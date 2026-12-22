@@ -70,3 +70,6 @@ Each harness file's header says how it runs. The AIR fixtures are made in a gues
     r2test                    rendering cases (pipelines, textures, IOSurfaces, depth/stencil, blending, MSAA)
     mtlwin                    a triangle in a CAMetalLayer window
     tests/run.py              the same cases on the host: AIR -> SPIR-V -> spirv-val -> vkrun on a Vulkan device
+    tests/optable.py          one case per Metal function (math in float and half, integers of every width, packing), as
+                              MSL and as AIR, expected values from a real Mac's GPU (`tests/ref/ops.npz`)
+    tests/reference.sh        runs the cases on a Mac with Apple's own Metal and saves what it computed

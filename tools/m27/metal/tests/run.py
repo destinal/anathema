@@ -32,6 +32,8 @@ for name in sorted(os.listdir(cases)):
     cmd = [vkrun, "-d", device, "-s", str(ki["static_tg"])]
     if ki.get("simd_emulated"):
         cmd += ["-S"]
+    elif ki.get("simd") and sub == "32":
+        cmd += ["-g", "32"]
     if ki["const_bytes"]:
         cmd += ["-c", info + ".const"]
     try:

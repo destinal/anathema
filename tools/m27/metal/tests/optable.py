@@ -5,7 +5,7 @@
 # are both written here from the same row, so no compiler output has to be copied from anywhere: the AIR has the
 # shape of spec 02 §7 and §9 and is assembled with the host's llvm-as. The expected values are what Apple's Metal gave
 # (tests/ref/ops.npz, written by reference.sh on a real Mac); without them a case expects zeros and is only of use for
-# making them. REFDIR: take the values from an mtltest -o directory instead.
+# making them (--save REFDIR writes them). REFDIR: take the values from an mtltest -o directory instead.
 import os, subprocess, sys
 import numpy as np
 
@@ -48,7 +48,7 @@ for t in ("f32", "f16"):
     op(t + "_fmax", p + "fmax(a, b)", f"air.fmax.{t}", t, [t, t])
     op(t + "_step", "step(a, b)", f"air.step.{t}", t, [t, t])
     op(t + "_copysign", "copysign(a, b)", f"air.copysign.{t}", t, [t, t], 0, "nonan")
-    op(t + "_mix", "mix(a, b, c)", f"air.mix.{t}", t, [t] * 3, 4, "unit")
+    op(t + "_mix", "mix(a, b, c)", f"air.mix.{t}", t, [t] * 3, 256, "unit") # x + (y - x) * a and x * (1 - a) + y * a differ when they cancel
     op(t + "_clamp", p + "clamp(a, b, c)", f"air.clamp.{t}", t, [t] * 3, 0, "unit")
     op(t + "_fma", "fma(a, b, c)", f"air.fma.{t}", t, [t] * 3, 0, "unit")
     op(t + "_fmin3", p + "fmin3(a, b, c)", f"air.fmin3.{t}", t, [t] * 3, 0, "nonan")
@@ -153,6 +153,11 @@ def air(o):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--save":
+        os.makedirs(os.path.join(here, "ref"), exist_ok=True)
+        np.savez_compressed(os.path.join(here, "ref", "ops.npz"), **{
+            o["name"]: np.fromfile(os.path.join(sys.argv[2], f"op_{o['name']}.{len(o['args'])}"), NP[base(o["res"])]) for o in OPS})
+        sys.exit()
     cases, airdir = sys.argv[1:3]
     refdir = sys.argv[3] if len(sys.argv) > 3 else None
     npz = os.path.join(here, "ref", "ops.npz")
