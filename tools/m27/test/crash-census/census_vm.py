@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""census_vm.py: one crash-census boot of an installed Anathema disk in a visible QEMU VM.
+
+Boots a fresh qcow2 overlay on the installed disk (the disk itself is only read), logs in, idles, opens Terminal and
+runs guest/walk.sh from a small FAT data disk (standard apps), clicks Control Center, Notification Center and the
+widgets, takes a screenshot, idles again, then runs guest/collect.sh with sudo (crash reports + unified log lines to
+the data disk) and shuts down. Afterwards everything is copied out of the data disk into OUT, next to the serial log,
+the screenshots and run.json. census.py turns OUT into the census table.
+
+Start it through the PC's VM slot script (one VM per slot). The overlay, NVRAM copy and data disk are deleted at the end
+unless --keep is given.
+"""
+import argparse, json, os, shutil, socket, subprocess, sys, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ap = argparse.ArgumentParser()
+ap.add_argument("--target", required=True, help="installed disk (raw or qcow2); never written")
+ap.add_argument("--password-file", required=True, help="login password of the installed user")
+ap.add_argument("--data-template", required=True,
+                help="FAT data disk image that is known to auto-mount in the guest; copied, emptied, used")
+ap.add_argument("--volume", default="TCCDATA", help="label of the template's FAT volume (mount point name)")
+ap.add_argument("--out", required=True, help="output folder (created)")
+ap.add_argument("--esp", help="ESP image to boot from instead of the installed disk's own ESP")
+ap.add_argument("--name", default="census")
+ap.add_argument("--idle1", type=int, default=600, help="seconds of idle desktop before the walk")
+ap.add_argument("--idle2", type=int, default=300, help="seconds of idle after the walk")
+ap.add_argument("--mem", default="6144")
+ap.add_argument("--smp", default="4")
+ap.add_argument("--keep", action="store_true", help="keep the overlay and data disk")
+a = ap.parse_args()
+
+out = Path(a.out).resolve()
+out.mkdir(parents=True, exist_ok=True)
+shots = out / "shots"
+shots.mkdir(exist_ok=True)
+overlay, data, nvram, sock, frame = out / "overlay.qcow2", out / "data.raw", out / "vars.fd", out / "qmp.sock", out / "frame.ppm"
+events = []
+t_start = time.monotonic()
+
+
+def note(msg):
+    t = time.monotonic() - t_start
+    events.append([round(t), msg])
+    print(f"{t:7.0f} s  {msg}", flush=True)
+
+
+def sh(*cmd, **kw):
+    return subprocess.run(list(cmd), check=True, **kw)
+
+
+# --- disks -----------------------------------------------------------------------------------------------------------
+OVMF = [("/usr/share/edk2/x64/OVMF_CODE.4m.fd", "/usr/share/edk2/x64/OVMF_VARS.4m.fd"),
+        ("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd"),
+        ("/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_VARS.fd")]
+code, varsrc = next((c, v) for c, v in OVMF if os.path.exists(c) and os.path.exists(v))
+shutil.copyfile(varsrc, nvram)
+if overlay.exists():
+    overlay.unlink()
+fmt = "qcow2" if open(a.target, "rb").read(4) == b"QFI\xfb" else "raw"
+sh("qemu-img", "create", "-q", "-f", "qcow2", "-F", fmt, "-b", str(Path(a.target).resolve()), str(overlay))
+shutil.copyfile(a.data_template, data)
+img = f"{data}@@1M"
+# empty the copied data disk; mtools lists the root and every entry is removed by its own name
+for line in subprocess.run(["mdir", "-b", "-i", img, "::/"], capture_output=True, text=True).stdout.splitlines():
+    name = line.strip()
+    if name.startswith("::/") and name not in ("::/.", "::/.."):
+        subprocess.run(["mdeltree", "-i", img, name], capture_output=True)
+        subprocess.run(["mdel", "-i", img, name], capture_output=True)
+for f in ("walk.sh", "collect.sh"):
+    sh("mcopy", "-o", "-i", img, str(HERE / "guest" / f), f"::/{f}")
+password = Path(a.password_file).read_text().strip()
+
+espdisk, rootboot = [], ",bootindex=0"
+if a.esp:
+    espdisk = ["-drive", f"if=none,id=esp,format=raw,readonly=on,file={Path(a.esp).resolve()}",
+               "-device", "nvme,serial=CENSUSESP01,drive=esp,bootindex=0"]
+    rootboot = ""
+if sock.exists():
+    sock.unlink()
+cmd = ["qemu-system-x86_64", "-name", f"anathema-{a.name}", "-machine", "q35,accel=kvm,sata=off",
+       "-cpu", "Haswell-noTSX,stepping=3", "-m", a.mem, "-smp", a.smp, "-vga", "std", "-display", "gtk",
+       "-drive", f"if=pflash,format=raw,readonly=on,file={code}", "-drive", f"if=pflash,format=raw,file={nvram}",
+       "-qmp", f"unix:{sock},server,nowait", "-serial", f"file:{out / 'serial.log'}",
+       "-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0", "-device", "usb-tablet,bus=xhci.0",
+       "-no-reboot"] + espdisk + [
+       "-drive", f"if=none,id=root,format=qcow2,file={overlay},cache=unsafe",
+       "-device", f"nvme,serial=CENSUSROOT01,drive=root{rootboot}",
+       "-drive", f"if=none,id=data,format=raw,file={data},cache=unsafe", "-device", "nvme,serial=CENSUSDATA01,drive=data",
+       "-netdev", "user,id=n0", "-device", "e1000e,netdev=n0", "-device", "virtio-rng-pci"]
+proc = subprocess.Popen(cmd)
+note("qemu started")
+
+
+class Qmp:
+    def __init__(self, path):
+        for _ in range(300):
+            if os.path.exists(path):
+                break
+            time.sleep(0.1)
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.connect(str(path))
+        self.f = self.s.makefile("rw")
+        self.f.readline()
+        self.cmd("qmp_capabilities")
+
+    def cmd(self, name, **args):
+        self.f.write(json.dumps({"execute": name, "arguments": args}) + "\n")
+        self.f.flush()
+        while True:
+            r = json.loads(self.f.readline())
+            if "return" in r or "error" in r:
+                return r
+
+    def ev(self, k, down):
+        self.cmd("input-send-event", events=[{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": k}}}])
+
+    def key(self, code, *mods):
+        for m in mods:
+            self.ev(m, True); time.sleep(0.08)
+        self.ev(code, True); time.sleep(0.06); self.ev(code, False); time.sleep(0.06)
+        for m in reversed(mods):
+            self.ev(m, False); time.sleep(0.08)
+
+    def type(self, text, delay=0.05):
+        names = {" ": "spc", "-": "minus", "=": "equal", ".": "dot", ",": "comma", "/": "slash", "'": "apostrophe"}
+        shifted = {"_": "minus", "+": "equal", "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "&": "7", "*": "8",
+                   "(": "9", ")": "0", '"': "apostrophe", ">": "dot", "<": "comma", "|": "backslash", "~": "grave_accent"}
+        for ch in text:
+            if ch in shifted:
+                self.key(shifted[ch], "shift")
+            elif ch.isupper():
+                self.key(ch.lower(), "shift")
+            else:
+                self.key(names.get(ch, ch))
+            time.sleep(delay)
+
+    def move(self, x, y, w, h):
+        ax = lambda v, m: int(v / m * 32767)
+        self.cmd("input-send-event", events=[{"type": "abs", "data": {"axis": "x", "value": ax(x, w)}},
+                                             {"type": "abs", "data": {"axis": "y", "value": ax(y, h)}}])
+
+    def click(self, x, y, w, h):
+        self.move(x, y, w, h); time.sleep(0.2)
+        for down in (True, False):
+            self.cmd("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": "left"}}])
+            time.sleep(0.1)
+
+
+def ppm(path):
+    d = Path(path).read_bytes()
+    parts, pos = [], 0
+    while len(parts) < 4:
+        end = pos
+        while d[end:end + 1] not in (b" ", b"\n", b"\t"):
+            end += 1
+        if d[pos:pos + 1] == b"#":
+            end = d.index(b"\n", pos)
+        else:
+            parts.append(d[pos:end])
+        pos = end + 1
+    return int(parts[1]), int(parts[2]), d[pos:]
+
+
+def looks(path):
+    w, h, px = ppm(path)
+    step = max(1, (w * h) // 20000)
+    n = bright = colour = 0
+    for i in range(0, w * h, step):
+        r, g, b = px[3 * i], px[3 * i + 1], px[3 * i + 2]
+        bright += r + g + b
+        colour += max(r, g, b) - min(r, g, b)
+        n += 1
+    top = [px[3 * (y * w + x) + c] for y in range(4, 20, 4) for x in range(w // 4, 3 * w // 4, 16) for c in range(3)]
+    return {"brightness": bright / (3 * n), "colour": colour / n, "top": sum(top) / len(top), "w": w, "h": h}
+
+
+n = [0]
+nudge = [0]
+result = {"name": a.name, "target": str(a.target), "esp": a.esp, "idle1": a.idle1, "idle2": a.idle2}
+try:
+    q = Qmp(sock)
+
+    def shot(label):
+        n[0] += 1
+        q.cmd("screendump", filename=str(shots / f"{n[0]:02d}-{label}.png"), format="png")
+        time.sleep(0.3)
+
+    def idle(seconds, label):
+        # the pointer is nudged once a minute so the display neither sleeps nor locks; nothing is clicked
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            time.sleep(min(60, max(0, end - time.monotonic())))
+            nudge[0] ^= 1
+            q.move(W * 0.45 + nudge[0] * 4, H * 0.55, W, H)
+        shot(label)
+
+    # --- login --------------------------------------------------------------------------------------------------------
+    typed, desk, m = None, False, None
+    steady = 0
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 1500 and not desk:
+        time.sleep(15)
+        q.cmd("screendump", filename=str(frame), format="ppm")
+        m = looks(frame)
+        if typed is None:
+            steady = steady + 1 if 90 < m["brightness"] < 200 and m["colour"] < 12 else 0
+            if steady >= 2 or time.monotonic() - t0 > 480:
+                q.click(m["w"] * 0.49, m["h"] * 0.8975, m["w"], m["h"])
+                q.type(password); q.key("ret")
+                typed = time.monotonic()
+                note(f"login screen seen, password typed at {typed - t0:.0f} s")
+        elif m["top"] > 185 and m["colour"] > 25:
+            desk = True
+            note(f"desktop seen {time.monotonic() - typed:.0f} s after typing")
+        elif time.monotonic() - typed > 300:
+            desk = True
+            shot("assumed-desktop")
+            note("desktop assumed (dark screen)")
+    if not desk:
+        shot("no-desktop")
+        raise SystemExit("the desktop was not reached")
+    W, H = m["w"], m["h"]
+    result["login_s"] = round(typed - t0)
+    shot("desktop")
+
+    # --- idle ---------------------------------------------------------------------------------------------------------
+    note(f"idle {a.idle1} s")
+    idle(a.idle1, "idle1")
+
+    # --- Terminal through Finder's Go to Folder, then the walk -------------------------------------------------------
+    q.click(W * 0.5, H * 0.5, W, H); time.sleep(3)
+    q.key("g", "meta_l", "shift"); time.sleep(8)
+    q.type("/System/Applications/Utilities/Terminal.app", 0.15); time.sleep(4)
+    q.key("ret"); time.sleep(12)
+    q.key("o", "meta_l"); time.sleep(45)
+    q.key("ret"); time.sleep(3)
+    shot("terminal")
+    vol = f"/Volumes/{a.volume}"
+    q.type("sudo -v", 0.12); q.key("ret"); time.sleep(4)
+    q.type(password); q.key("ret"); time.sleep(4)
+    q.type(f"sh {vol}/walk.sh {a.idle2} &", 0.12); q.key("ret")
+    note("walk.sh started")
+    # walk.sh opens 11 apps at about 45 s each; Control Center and Notification Center are clicked in between
+    time.sleep(150)
+    shot("walk-a")
+    q.click(W * 0.86, 14, W, H); time.sleep(6); shot("control-center")        # Control Center
+    q.key("esc"); time.sleep(3)
+    time.sleep(120)
+    q.click(W * 0.934, 14, W, H); time.sleep(8); shot("notification-center")  # clock: Notification Center + widgets
+    q.key("esc"); time.sleep(3)
+    time.sleep(120)
+    q.click(W * 0.86, 14, W, H); time.sleep(6); shot("control-center-2")
+    q.key("esc"); time.sleep(3)
+    q.key("3", "meta_l", "shift"); time.sleep(5)                               # a screenshot by key
+    note("control center, notification center, screenshot key done")
+    # the rest (end of the walk, idle, collection, shutdown) is walk.sh's; only screenshots from here on
+    end = time.monotonic() + 300 + a.idle2 + 1500
+    k = 0
+    while proc.poll() is None and time.monotonic() < end:
+        time.sleep(30)
+        k += 1
+        if k % 10 == 0:
+            shot("wait")
+    note("guest shut down" if proc.poll() is not None else "guest still running at the time limit")
+finally:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=30)
+        except Exception:
+            proc.kill()
+    note("qemu ended")
+
+# --- copy the data disk out --------------------------------------------------------------------------------------------
+dd = out / "data"
+dd.mkdir(exist_ok=True)
+cp = subprocess.run(["mcopy", "-s", "-n", "-i", img, "::/", str(dd)], capture_output=True, text=True)
+result["mcopy_rc"] = cp.returncode
+result["events"] = events
+result["collected"] = (dd / "out" / "done.txt").exists()
+(out / "run.json").write_text(json.dumps(result, indent=1))
+if not a.keep:
+    for p in (overlay, data, nvram, frame, sock):
+        if p.exists():
+            p.unlink()
+print("census_vm.py done:", out, "collected" if result["collected"] else "NOT collected", flush=True)

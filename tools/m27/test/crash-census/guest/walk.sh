@@ -1,0 +1,41 @@
+#!/bin/sh
+# walk.sh [IDLE2]: the census app walk, typed into Terminal by census_vm.py right after `sudo -v`. Opens the standard
+# apps one after the other, gives each time to settle, quits it again (not Finder), idles IDLE2 seconds, then runs
+# collect.sh with sudo and shuts the guest down. Nothing has to be typed after the start: a first-run window (Spotlight's
+# welcome, a crash dialog) can take the keyboard focus at any time. The host clicks Control Center, Notification Center
+# and the widgets while this runs (walk.txt has the times).
+D=$(dirname "$0"); L="$D/walk.txt"; IDLE2=${1:-300}
+caffeinate -d -i -t 7200 &
+# keep the sudo ticket of this terminal fresh for the collection at the end
+( while sleep 60; do sudo -n -v 2>/dev/null; done ) &
+keep=$!
+log() { echo "$(date +%T) $*" >> "$L"; }
+app() { # app NAME [URL-or-file]
+    log "open $1"
+    if [ -n "$2" ]; then open -a "$1" "$2"; else open -a "$1"; fi || log "open failed $1 rc=$?"
+    sleep 40
+    [ "$1" = Finder ] || osascript -e "tell application \"$1\" to quit" >/dev/null 2>&1 || log "quit failed $1"
+    sleep 5
+}
+log "walk start"
+printf 'crash census test document\n' > "$HOME/Documents/crash-census.txt"
+app Finder
+app Safari https://example.com
+app TextEdit "$HOME/Documents/crash-census.txt"
+app Notes
+app Calendar
+app "System Settings"
+app Music
+app Photos
+app Maps
+app Weather
+app "App Store"
+if screencapture -x "$D/screencapture.png"; then log "screencapture ok"; else log "screencapture failed rc=$?"; fi
+log "walk end, idle $IDLE2 s"
+sleep "$IDLE2"
+log "collect"
+sudo -n sh "$D/collect.sh" || log "collect failed rc=$?"
+kill $keep
+log "done"
+sync
+sudo -n shutdown -h now
