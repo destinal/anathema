@@ -7,8 +7,13 @@ import PS
 struct E1: Error { var code = 7 }
 @inline(never) func opaque<T>(_ x: T) -> T { x }
 
+// Apple's own: uuid_t is a tuple of 16 bytes, each an argument, eight of them in one arm stack word
+@inline(never) func uuid(_ n: UInt8) -> UUID {
+    UUID(uuid: (n, 1, 2, 3, 4, 5, 6, 7, 8, n &+ 9, 10, 11, 12, 13, 14, n &+ 15))
+}
 setvbuf(stdout, nil, _IONBF, 0)
 for i in 0..<3 {
+    print(uuid(UInt8(opaque(i) * 16)))
     let t = opaque(i) != 1, n = opaque(i * 1000 - 7), s = opaque("s\(i)")
     bools(s, "two", "a string longer than fifteen bytes \(n)", t, !t, t, !t, t)
     bar(conn: UInt32(i + 9), space: 5, display: s, theme: t ? .dark : .other, full: t, active: !t, rects: [.zero], logo: 24.5,

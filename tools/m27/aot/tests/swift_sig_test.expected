@@ -1,3 +1,4 @@
+00010203-0405-0607-0809-0A0B0C0D0E0F
 bools s0 two a string longer than fifteen bytes -7 true false true false true
 bar 9 5 s0 dark true false 1 24.5 50 true 0.25 false true Optional(false)
 optionals 1 2 3 4 5 6 7 -7 Optional(-7) nil Optional(1.5) Optional(-7) Optional("s0") nil Optional((-7.0, 2.0)) nil -7
@@ -9,6 +10,7 @@ closures s0 b -7 true -3 false true 0 0.0 0 true
 many -7 (-7, true, 2.5) 0..<4 1.5...2.0 hello [2, 3] true 0.0 seconds 0 false false
 ("r-7", true) false
 method (1.0, 2.0, -7.0, 4.0) s0 b c true false true false
+10010203-0405-0607-0819-0A0B0C0D0E1F
 bools s1 two a string longer than fifteen bytes 993 false true false true false
 bar 10 5 s1 other false true 1 24.5 51 false 0.25 true false Optional(true)
 optionals 1 2 3 4 5 6 7 993 nil Optional(false) nil nil nil Optional(200) nil Optional((1.0, 2.0, 3.0, 4.0)) 993
@@ -20,6 +22,7 @@ closures s1 b 993 false 997 true false 1 1.0 1 false
 many 993 (993, false, 2.5) 0..<5 1.5...3.0 hello [2, 3] false 1.0 seconds 1 true true
 ("r993", false) true
 method (1.0, 2.0, 993.0, 4.0) s1 b c false true false true
+20010203-0405-0607-0829-0A0B0C0D0E2F
 bools s2 two a string longer than fifteen bytes 1993 true false true false true
 bar 11 5 s2 dark true false 1 24.5 52 true 0.25 false true nil
 optionals 1 2 3 4 5 6 7 1993 Optional(1993) Optional(true) Optional(1.5) Optional(1993) Optional("s2") nil Optional((1993.0, 2.0)) nil 1993
