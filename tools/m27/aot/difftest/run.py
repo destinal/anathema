@@ -134,6 +134,9 @@ def diff(a, b, n=14):
     if a[1] != b[1]:
         x, y = (s[1].decode(errors='replace').splitlines() for s in (a, b))
         d = [l for l in difflib.unified_diff(x, y, 'native', 'translated', n=0, lineterm='') if not l.startswith('@@')][2:]
+        if len(d) > n:  # both sides of a long one
+            minus, plus = [l for l in d if l[0] == '-'], [l for l in d if l[0] == '+']
+            d = minus[:max(n // 2, n - len(plus))] + plus[:max(n // 2, n - len(minus))] + d[n:]
         out += ['  ' + l[:220] for l in d[:n]] + (['  ... %d more' % (len(d) - n)] if len(d) > n else [])
     return '\n'.join(out)
 

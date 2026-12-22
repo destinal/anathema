@@ -1451,7 +1451,8 @@ void aot_icall(cpu_t *c, u64 target) {
     }
     if (target == 0) {
         aot_err("m27aot[%s]: call through NULL, lr=arm+0x%llx\n", aot_name, (unsigned long long)(c->x[30] - IMG(0)));
-        aot_die();
+        fflush(stderr);
+        __asm__ volatile("callq *%0" : : "r"(target)); /* SIGSEGV at 0, as on arm64 */
     }
     if (tlv_call(c, target)) {
         aot_tlv(c);
@@ -1705,9 +1706,14 @@ void aot_fell(cpu_t *c, u64 pc) {
 }
 
 void aot_brk(cpu_t *c, u64 pc, u32 imm) {
-    aot_err("m27aot[%s]: brk #0x%x at arm 0x%llx (trap)\n", aot_name, imm, (unsigned long long)pc);
+    aot_err("m27aot[%s]: %s #0x%x at arm 0x%llx (trap)\n", aot_name, imm >> 16 ? "udf" : "brk", imm & 0xffff, (unsigned long long)pc);
     aot_dump(c);
-    aot_die();
+    fflush(stderr);
+    /* the signal the program (its handler, its parent) would get on arm64; again if a handler returns, as there */
+    for (;;) {
+        if (imm >> 16) __asm__ volatile("ud2");
+        else __asm__ volatile("int3");
+    }
 }
 
 /* arm64 Darwin svc #0x80: x16 = number (negative = mach trap), carry set on error. */
@@ -1865,6 +1871,14 @@ u64 aot_x_frecpe(u64 x, u32 n) { return aot_frecpe(x, (int)n); }
 u64 aot_x_frsqrte(u64 x, u32 n) { return aot_frsqrte(x, (int)n); }
 double aot_x_h2f(u32 h) { return H2F((u16)h); }
 u32 aot_x_d2h(double d) { return D2H(d); }
+/* FJCVTZS, JavaScript's ToInt32: towards zero, modulo 2^32, 0 for NaN and infinities. Bit 32: Z, set when the result
+ * is the value (not for -0). */
+u64 aot_x_jcvt(double d) {
+    if (d != d || d - d != 0) return 0;
+    double t = trunc(d), m = fmod(t, 4294967296.0);
+    u32 r = (u32)(i64)m;
+    return r | (u64)(t == d && (double)(i32)r == d && !(d == 0 && signbit(d))) << 32;
+}
 const u32 aot_cp_zero = 0;
 
 void aot_dczva(u64 a) { memset((void *)(a & ~63ull), 0, 64); }

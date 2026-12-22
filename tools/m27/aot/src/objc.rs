@@ -167,6 +167,91 @@ pub fn unnamed_method_lists(m: &Macho) -> Vec<(u64, String, String)> {
     out
 }
 
+/// The signature of the block descriptor at `d` ({reserved 0, size, [copy, dispose,] signature}), if it looks like one:
+/// every block's encoding names itself as the first argument, `@?0`.
+fn block_signature(m: &Macho, d: u64) -> Option<String> {
+    if d & 7 != 0 || m.r64(d)? != 0 || !(32..1 << 16).contains(&m.r64(d + 8)?) {
+        return None;
+    }
+    [16, 32].iter().find_map(|&o| types_at(m, m.ptr_at(d + o)?).filter(|t| t.is_ascii() && t.contains("@?0")))
+}
+
+/// Block invoke function -> the block's signature. x86 code calls a block with the SysV convention, like a method: an
+/// NSRect argument was read from v0..v3, which held whatever was there (NSImage's drawing handler; TextKit's
+/// enumerateLineFragments blocks). A block is {isa, flags, invoke, descriptor, ...}: a global one lies in the data, one on
+/// the stack is put together by code that stores the invoke function and the descriptor next to each other.
+pub fn block_types(m: &Macho, p: &crate::cfg::Program) -> BTreeMap<u64, String> {
+    use crate::decode::{Addr, Insn, LogOp, Mode, SP, ZR};
+    let mut out = BTreeMap::new();
+    let mut add = |f: u64, d: u64| {
+        if p.starts.contains(&f) {
+            if let Some(t) = block_signature(m, d) {
+                out.insert(f, t);
+            }
+        }
+    };
+    for s in m.segs.iter().flat_map(|s| s.sects.iter()).filter(|s| matches!(s.name.as_str(), "__const" | "__data")) {
+        for a in (s.addr..(s.addr + s.size).saturating_sub(15)).step_by(8) {
+            if let (Some(f), Some(d)) = (m.ptr_at(a), m.ptr_at(a + 8)) {
+                add(f, d);
+            }
+        }
+    }
+    // The constants each register holds, in address order and without following branches: compilers hoist an address
+    // out of a loop at most, and a wrong pair is not a function next to a descriptor.
+    let mut r = [0u64; 32];
+    let mut stored: BTreeMap<(u8, i64), u64> = BTreeMap::new();
+    let mut w = vec![];
+    for (&a, (_, ins)) in &p.insns {
+        if p.starts.contains(&a) {
+            r = [0; 32];
+            stored.clear();
+        }
+        match *ins {
+            Insn::Stp { sz: 3, rt, rt2, rn, off, mode: Mode::Offset } if rt < 31 && rt2 < 31 => {
+                add(r[rt as usize], r[rt2 as usize]);
+                stored.insert((rn, off), r[rt as usize]);
+                stored.insert((rn, off + 8), r[rt2 as usize]);
+                add(*stored.get(&(rn, off - 8)).unwrap_or(&0), r[rt as usize]);
+                add(r[rt2 as usize], *stored.get(&(rn, off + 16)).unwrap_or(&0));
+            }
+            Insn::St { size: 3, rt, rn, addr: Addr::Imm { off, mode: Mode::Offset } } if rt < 31 => {
+                let v = r[rt as usize];
+                stored.insert((rn, off), v);
+                add(v, *stored.get(&(rn, off + 8)).unwrap_or(&0));
+                add(*stored.get(&(rn, off - 8)).unwrap_or(&0), v);
+            }
+            _ => {}
+        }
+        let val = match *ins {
+            Insn::Adrp { rd, imm } => Some((rd, ((a & !0xfff) as i64 + imm) as u64)),
+            Insn::Adr { rd, imm } => Some((rd, (a as i64 + imm) as u64)),
+            Insn::AddSubImm { sf: true, sub: false, set: false, rd, rn, imm } if rn != SP && rd != SP && r[rn as usize] != 0 => {
+                Some((rd, r[rn as usize] + imm as u64))
+            }
+            Insn::LogSh { sf: true, op: LogOp::Orr, inv: false, rd, rn: ZR, rm, amt: 0, .. } if rm < 31 => Some((rd, r[rm as usize])),
+            _ => None,
+        };
+        w.clear();
+        crate::cfg::writes(ins, &mut w);
+        for &d in &w {
+            if d < 31 {
+                r[d as usize] = 0;
+            }
+            stored.retain(|k, _| k.0 != d);
+        }
+        if let Some((d, v)) = val {
+            if d < 31 {
+                r[d as usize] = v;
+            }
+        }
+        if matches!(ins, Insn::Bl { .. } | Insn::Blr { .. }) {
+            r[..19].fill(0);
+        }
+    }
+    out
+}
+
 /// Does entering a function of this encoding from SysV need signature-driven marshalling?
 /// Structs/unions anywhere, long double, or more arguments than both ABIs keep in registers.
 pub fn needs_typed(enc: &str) -> bool {

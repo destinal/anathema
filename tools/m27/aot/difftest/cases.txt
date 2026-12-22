@@ -2,6 +2,7 @@
 ../tests/callsite_test.c flags=-O2 lib=callsite_lib.c:libcs.dylib
 ../tests/commpage_test.c flags=-O2
 ../tests/crypto_test.c flags="-O1 -march=armv8.2-a+crypto+sha2+aes"
+../tests/fenv_test.c flags="-O1 -ffp-model=strict"
 ../tests/fixedpoint_test.c
 ../tests/flags_test.c
 ../tests/go_resume_test.c expected=go_resume_test.expected   # plays go's runtime: only the translation runs

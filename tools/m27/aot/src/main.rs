@@ -704,8 +704,9 @@ fn real_main() -> Result<(), String> {
             refs.untracked.iter().take(8).collect::<Vec<_>>()
         );
     }
-    // typed entries: ObjC methods whose signature the register mapping can't carry
-    let mtypes = objc::method_types(&m);
+    // typed entries: ObjC methods and blocks whose signature the register mapping can't carry
+    let mut mtypes = objc::block_types(&m, &p);
+    mtypes.extend(objc::method_types(&m));
     // M27AOT_OBJC_LOG=1: the typed methods that only the method-list scan finds (no class or category names them)
     if std::env::var_os("M27AOT_OBJC_LOG").is_some() {
         let named = objc::named_method_types(&m);

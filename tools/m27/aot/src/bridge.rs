@@ -71,6 +71,18 @@ const SZ: &str = "{CGSize=dd}";
 /// carry no runtime type info, so their signatures are listed; from anxrun). R/P/S stand for
 /// CGRect/CGPoint/CGSize and K for audit_token_t.
 const CSIGS: &[(&str, &str)] = &[
+    // float _Complex: two s registers on arm64, both halves in one xmm on x86_64
+    ("cacosf", "{c=ff}{c=ff}"), ("cacoshf", "{c=ff}{c=ff}"), ("casinf", "{c=ff}{c=ff}"), ("casinhf", "{c=ff}{c=ff}"),
+    ("catanf", "{c=ff}{c=ff}"), ("catanhf", "{c=ff}{c=ff}"), ("ccosf", "{c=ff}{c=ff}"), ("ccoshf", "{c=ff}{c=ff}"),
+    ("cexpf", "{c=ff}{c=ff}"), ("clogf", "{c=ff}{c=ff}"), ("conjf", "{c=ff}{c=ff}"), ("cprojf", "{c=ff}{c=ff}"),
+    ("csinf", "{c=ff}{c=ff}"), ("csinhf", "{c=ff}{c=ff}"), ("csqrtf", "{c=ff}{c=ff}"), ("ctanf", "{c=ff}{c=ff}"),
+    ("ctanhf", "{c=ff}{c=ff}"), ("cpowf", "{c=ff}{c=ff}{c=ff}"), ("cabsf", "f{c=ff}"), ("cargf", "f{c=ff}"),
+    ("cimagf", "f{c=ff}"), ("crealf", "f{c=ff}"),
+    // simd_inverse: matrices of up to four 16-byte (w) or 8-byte (h) vectors in v registers on arm64, in memory on
+    // x86_64; the double3 and double4 columns by reference
+    ("__invert_f3", "{m=www}{m=www}"), ("__invert_f4", "{m=wwww}{m=wwww}"), ("__invert_d2", "{m=ww}{m=ww}"),
+    ("__invert_d3", "{m=dddddddddddd}{m=dddddddddddd}"), ("__invert_d4", "{m=dddddddddddddddd}{m=dddddddddddddddd}"),
+    ("__invert_h3", "{m=hhh}{m=hhh}"), ("__invert_h4", "{m=hhhh}{m=hhhh}"),
     // CoreMedia: X = CMTime (24 bytes), Y = CMTimeRange (48): by reference on arm64 (returned
     // through x8), on the stack on x86_64 (returned through a hidden first argument)
     ("CMTimeMake", "Xqi"), ("CMTimeMakeWithSeconds", "Xdi"), ("CMTimeMakeWithEpoch", "Xqiq"),
@@ -386,6 +398,8 @@ pub enum Kind {
     /// a libsystem_m fe* function: arm64's FE_* values and fenv_t differ from x86_64's, so the runtime implements it
     /// (aot_fenv, on MXCSR). The number: which one, in FENV order
     Fenv(u8),
+    /// handled by a runtime function of its own that takes the cpu state and the x86_64 function (see RT_FN)
+    Rt(&'static str),
 }
 
 /// Swift functions with narrow stack arguments whose parameters are known from the symbol's own name (swift-demangle) and
@@ -458,6 +472,13 @@ const SSL_CIPHER: &[(&str, u8)] = &[
     ("SSLGetNegotiatedCipher", 2),
     ("SSLGetSupportedCiphers", 0),
     ("SSLSetEnabledCiphers", 1),
+];
+
+/// Imports whose arguments or results differ between the two in a way of their own, and the runtime function for each
+const RT_FN: &[(&str, &str)] = &[
+    ("ffi_closure_alloc", "aot_ffi_closure_alloc"),
+    ("ffi_prep_cif", "aot_ffi_prep_cif"),
+    ("ffi_prep_cif_var", "aot_ffi_prep_cif"),
 ];
 
 /// The fenv.h functions in the order rt/aot_rt.c's aot_fenv numbers them
@@ -904,6 +925,9 @@ pub fn classify(name: &str) -> Kind {
     if let Some(&(_, args)) = GSS_OID.iter().find(|e| e.0 == b) {
         return Kind::GssOid(args);
     }
+    if let Some(&(_, f)) = RT_FN.iter().find(|e| e.0 == b) {
+        return Kind::Rt(f);
+    }
     if let Some(k) = FENV.iter().position(|&f| f == b) {
         return Kind::Fenv(k as u8);
     }
@@ -1129,6 +1153,9 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
             }
             Kind::GssOid(args) => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_gss_oid(c, (u64)t_{i}, {args}); }}", quote(name));
+            }
+            Kind::Rt(f) => {
+                let _ = writeln!(c, "void {f}(cpu_t *c, u64 target); void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); {f}(c, (u64)t_{i}); }}", quote(name));
             }
             Kind::Fenv(k) => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ aot_fenv(c, {k}); }}");
