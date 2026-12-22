@@ -34,6 +34,9 @@ pub fn unfinished_triple(parts: &[Part], table: &str) -> Option<Vec<usize>> {
     None
 }
 
+/// `Disk::table` of a drive whose GPT is damaged or arranged in a way the installer never changes (`gpt::Table::parse`).
+pub const GPT_ODD: &str = "GPT, not usable";
+
 pub const UNFINISHED: &str = "An unfinished Anathema installation";
 pub const MACOS: &str = "macOS 27.3";
 /// Apple's build the core pins.
@@ -351,47 +354,18 @@ pub struct Region {
 /// a little to spare.
 pub const REGION_MIN: u64 = ESP_SIZE + MACOS_MIN + SCRATCH_SIZE + GIB;
 
-/// The first and last sector the table itself leaves usable on a disk of this size (GPT, 128 entries).
-fn usable_bytes(size: u64) -> (u64, u64) {
-    (34 * 512, size.saturating_sub(34 * 512))
-}
-
 impl Disk {
-    /// The reason this drive may not be installed beside other systems, if there is one. A drive that is too small
-    /// for a whole install is judged by its free space instead, so that refusal does not count here.
+    /// The refusal that also keeps an installation from going next to what is on the drive.
     pub fn beside_refusal(&self) -> Option<Refusal> {
-        match &self.refusal {
-            Some(Refusal::TooSmall { .. }) | None => None,
-            Some(r) => Some(r.clone()),
+        match crate::offer::drive(self) {
+            Some(crate::offer::DriveWhy::Refused(r)) => Some(r),
+            _ => None,
         }
     }
 
-    /// Stretches of this drive an installation can go in without touching anything: free space, and empty
-    /// partitions of installable size. Empty unless the drive is internal, has a plain GPT and nothing refuses it.
+    /// The places an installation can go in next to what is on the drive (`offer.rs` has the rules).
     pub fn regions(&self) -> Vec<Region> {
-        if self.table != "GPT" || self.beside_refusal().is_some() || !matches!(self.bus, Bus::Nvme | Bus::Sata) {
-            return vec![];
-        }
-        let (lo_limit, hi_limit) = usable_bytes(self.size);
-        let mut parts: Vec<&Part> = self.parts.iter().collect();
-        parts.sort_by_key(|p| p.start);
-        let mut out = vec![];
-        let mut cur = lo_limit;
-        let end_mark = Part { number: 0, start: hi_limit, size: 0, kind: String::new(), name: String::new(), fs: String::new(), label: String::new(), reserved: false, blank: false, pending: false };
-        for p in parts.iter().copied().chain(std::iter::once(&end_mark)) {
-            let lo = cur.div_ceil(MIB) * MIB;
-            let hi = p.start.min(hi_limit) / MIB * MIB;
-            if hi > lo && hi - lo >= REGION_MIN {
-                out.push(Region { start: lo, size: hi - lo, partition: None });
-            }
-            cur = cur.max(p.start + p.size);
-        }
-        for p in &self.parts {
-            if !p.reserved && p.blank && p.size >= REGION_MIN && p.number > 0 {
-                out.push(Region { start: p.start, size: p.size, partition: Some(p.number) });
-            }
-        }
-        out
+        crate::offer::regions(self)
     }
 
     /// What stays exactly as it is when installing into `region`: every partition but the one being replaced.

@@ -564,7 +564,7 @@ def swapped(a, whole=True):
         run.to_disk_screen()
         run.pick_drive("OTHEROS000001")
         if not whole:
-            tick = next((w for w in d.widgets() if "free space" in w["label"]), None)
+            tick = next((w for w in d.widgets() if "free space" in w["label"] and w["enabled"]), None)
             if tick is not None:  # with one piece of free space the installer has chosen it already
                 d.click(x=tick["x"] + 12, y=tick["y"] + tick["h"] / 2)
                 time.sleep(1)

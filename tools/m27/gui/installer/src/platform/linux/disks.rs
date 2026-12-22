@@ -368,6 +368,12 @@ fn unrecognised(f: std::io::Result<File>, size: u64, table: &str, parts: &[Part]
     parts.is_empty() && !f.is_ok_and(|f| if no_table { blank_file(&f, size) } else { blank_between(&f, size) })
 }
 
+/// Both copies of the table are whole and agree, as `target.rs` demands before it changes one.
+fn gpt_adds_up(f: &File, front: &[u8], size: u64) -> bool {
+    let mut back = vec![0u8; 33 * 512];
+    size >= 100 * 512 && f.read_exact_at(&mut back, size - 33 * 512).is_ok() && crate::gpt::Table::parse_repairable(front, &back, size / 512).is_ok()
+}
+
 fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
     let Ok(f) = File::open(format!("/dev/{name}")) else { return (String::new(), vec![], vec![]) };
     let mut head = vec![0u8; 34 * 512];
@@ -378,7 +384,8 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
     let mut boot_names = vec![];
     let table;
     if &head[512..520] == b"EFI PART" {
-        table = "GPT".to_string();
+        // what preparing the drive would refuse is not offered in the first place, and the screen can say why
+        table = if gpt_adds_up(&f, &head, size) { "GPT" } else { GPT_ODD }.to_string();
         let n = u32::from_le_bytes([head[592], head[593], head[594], head[595]]).min(128) as usize;
         let esize = u32::from_le_bytes([head[596], head[597], head[598], head[599]]).max(128) as usize;
         let lba = u64::from_le_bytes(head[584..592].try_into().unwrap());
@@ -406,7 +413,7 @@ fn partitions(name: &str, size: u64) -> (String, Vec<Part>, Vec<String>) {
             let reserved = crate::gpt::KEEP_TYPES.contains(&raw_kind.as_str());
             let size = (last - first + 1) * 512;
             // only worth reading for a partition big enough to hold an installation, and never a reserved one
-            let blank = !reserved && size >= REGION_MIN && fs.is_empty() && zero_ends(&f, first * 512, size) && zeros_at(&f, &places_between(size).iter().map(|at| first * 512 + at).collect::<Vec<_>>());
+            let blank = !reserved && size >= crate::offer::need_beside() && fs.is_empty() && zero_ends(&f, first * 512, size) && zeros_at(&f, &places_between(size).iter().map(|at| first * 512 + at).collect::<Vec<_>>());
             parts.push(Part { number: i as u32 + 1, start: first * 512, size, kind, name: pname, fs, label, reserved, blank, pending });
         }
     } else if head[510] == 0x55 && head[511] == 0xAA && head[446..510].chunks_exact(16).any(|e| e[4] != 0) && probe(&f, 0).0.is_empty() {
@@ -535,8 +542,8 @@ pub fn list() -> Vec<Disk> {
             Some(Refusal::ReadOnly)
         } else if sector != 512 {
             Some(Refusal::Sector(sector))
-        } else if size < DISK_MIN {
-            Some(Refusal::TooSmall { need: DISK_MIN })
+        } else if size < crate::offer::need_whole() {
+            Some(Refusal::TooSmall { need: crate::offer::need_whole() })
         } else if serial.is_empty() {
             Some(Refusal::NoSerial)
         } else if in_use(&name) {

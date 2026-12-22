@@ -1,0 +1,174 @@
+//! What the drive screen says about places that are not offered, and how to make room: the rules of `offer.rs` in plain
+//! words.
+
+use crate::model::*;
+use crate::offer::{self, DriveWhy, Shrink, Stretch, Why, With};
+
+/// Free space that is called none at all: the small rests every partitioning program leaves.
+const NOTHING: u64 = GIB;
+
+/// Who has the drive now, for "next to Windows".
+pub fn who(d: &Disk) -> String {
+    let real: Vec<&str> = d.systems.iter().map(|s| s.as_str()).filter(|s| *s != UNFINISHED).collect();
+    if real.is_empty() { "what’s on it".into() } else { real.join(" and ") }
+}
+
+/// Why a refused drive can't be used at all, and what to do about it.
+pub fn refusal(r: &Refusal, size: u64) -> String {
+    match r {
+        Refusal::BootMedium => "This is the installer’s own USB drive.".into(),
+        Refusal::External => "This is a removable drive. macOS goes on a drive inside the PC, or on an empty USB drive.".into(),
+        Refusal::UsbNotEmpty => "This USB drive isn’t empty. The easiest way is to use a new, empty one. To use this one, first save what you need from it, then overwrite the whole drive with zeros on another computer. Deleting the files or formatting it isn’t enough.".into(),
+        Refusal::TooSmall { need } => format!("This drive is {} too small. macOS needs a drive of {} or larger.", human_size(need.saturating_sub(size)), human_size(*need)),
+        Refusal::ReadOnly => "This drive can’t be written to right now. It may have a write-protect switch, or it may be failing. Use another drive.".into(),
+        Refusal::Sector(n) => format!("This drive stores data in blocks of {n} bytes, and the installer can only use drives with blocks of 512. Use another drive."),
+        Refusal::InUse => "Something on this drive is in use. Restart the PC from the installer’s USB drive and try again.".into(),
+        Refusal::NoSerial => "This drive doesn’t report a serial number, so the installer can’t be sure it always has the right one. Use another drive.".into(),
+        Refusal::SameSerial => "Another drive here has the same serial number. Unplug one of the two, then choose Look again.".into(),
+    }
+}
+
+/// Why macOS can't go next to what is on this drive, in one or two sentences. None when it can, and when there is
+/// nothing on the drive to keep.
+pub fn no_room(d: &Disk) -> Option<String> {
+    Some(match offer::drive(d) {
+        Some(DriveWhy::Refused(r)) => refusal(&r, d.size),
+        Some(DriveWhy::NoTable) if d.parts.is_empty() && !d.unrecognised => return None,
+        Some(DriveWhy::NoTable) => "This drive isn’t divided into sections, so nothing can go next to what’s on it.".into(),
+        Some(DriveWhy::NotInternal) => "That only works on a normal hard disk or SSD inside the PC.".into(),
+        Some(DriveWhy::OldTable) => "The drive uses an old way of dividing itself up (MBR). That only works with the newer one (GPT).".into(),
+        Some(DriveWhy::OddTable) => "The drive’s list of sections is damaged or unusual, so the installer won’t change it.".into(),
+        None if d.parts.is_empty() || !offer::regions(d).is_empty() => return None,
+        None => {
+            let free: Vec<u64> = offer::stretches(d).iter().filter(|s| s.number.is_none() && s.size >= NOTHING).map(|s| s.size).collect();
+            let need = human_size(offer::need_beside());
+            match (free.iter().max(), free.len()) {
+                (None, _) => format!("There’s no free space, and macOS needs {need}."),
+                (Some(m), 1) => format!("There’s {} of free space, and macOS needs {need}.", human_size(*m)),
+                (Some(m), n) => format!("The free space is in {n} pieces. The largest is {}, and macOS needs {need} in one piece.", human_size(*m)),
+            }
+        }
+    })
+}
+
+/// One piece of a drive that is not offered: what it is, and why.
+pub fn why(s: &Stretch) -> Option<String> {
+    Some(match s.why? {
+        Why::Needed => "Needed to start or repair the PC. Never touched.".into(),
+        Why::HasData => "Has files on it.".into(),
+        Why::Locked => "Locked. Only the system it belongs to can open it.".into(),
+        Why::Unknown => "Has something on it we don’t recognise.".into(),
+        Why::TooSmall { missing } => format!("{} too small.", human_size(missing)),
+    })
+}
+
+/// How to make room, step by step. Empty when there is no way that leaves everything on the drive.
+pub fn steps(d: &Disk) -> Vec<(String, String)> {
+    let step = |t: &str, b: String| (t.to_string(), b);
+    let again = || step("Come back here", "Start the PC from this USB drive again. The free space is then offered on this screen.".into());
+    if !offer::regions(d).is_empty() {
+        return vec![];
+    }
+    if offer::drive(d) == Some(DriveWhy::OldTable) && d.systems.iter().any(|s| s == "Windows") {
+        return vec![
+            step("Save your files somewhere else first", "The next step changes how the PC starts Windows.".into()),
+            step("Let Windows convert the drive", "Windows 10 and 11 have a tool for this called mbr2gpt, which keeps your files. Search the web for “mbr2gpt” and follow Microsoft’s own page. Afterwards the PC has to be set to start with UEFI.".into()),
+            step("Come back here", "Start the PC from this USB drive again. This screen then says how much free space is needed.".into()),
+        ];
+    }
+    let Some(Shrink { number, mib, with }) = offer::shrink(d) else { return vec![] };
+    let p = d.parts.iter().find(|p| p.number == number);
+    let size = p.map(|p| human_size(p.size)).unwrap_or_default();
+    match with {
+        With::Windows { locked } => {
+            let mut v = vec![];
+            if locked {
+                v.push(step("In Windows, turn off BitLocker", "Search for “BitLocker” or “Device encryption” in Settings, turn it off and wait until it’s done. You can turn it on again later.".into()));
+            }
+            v.push(step("Open Disk Management", "In Windows, right-click the Start button and choose Disk Management.".into()));
+            v.push(step("Choose Shrink Volume", format!("Right-click the {size} section{}, choose Shrink Volume and type {mib} as the amount of space to shrink in MB. If Windows offers less than that, move large files to another drive and try again.", p.filter(|p| !p.label.is_empty()).map(|p| format!(" called “{}”", p.label)).unwrap_or_default())));
+            v.push(step("Leave the new space empty", "Don’t create a new volume in it. Then restart Windows once.".into()));
+            v.push(again());
+            v
+        }
+        With::Linux => vec![
+            step("Save your files somewhere else first", String::new()),
+            step("Start the PC from a Linux USB drive", "Linux can’t make its own section smaller while it’s running from it. Then open GParted.".into()),
+            step("Make the Linux section smaller", format!("Choose the {size} section, then Resize/Move, and type {} as the free space following. Leave the new space empty.", mib + p.map_or(0, |p| offer::free_behind(d, p) / MIB))),
+            again(),
+        ],
+    }
+}
+
+/// What to do when there are no steps that keep everything.
+pub fn otherwise(d: &Disk) -> &'static str {
+    match offer::drive(d) {
+        Some(DriveWhy::Refused(_)) => "Use another drive.",
+        _ if d.refusal.is_none() => "The sections on this drive can’t be made small enough to give macOS its room. You can use another drive, or save your files somewhere else and erase this one.",
+        _ => "The sections on this drive can’t be made small enough to give macOS its room. Use another drive.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disk(table: &str, parts: Vec<Part>, gib: u64) -> Disk {
+        Disk { id: "sda".into(), model: "Test".into(), serial: "S1".into(), size: gib * GIB, bus: Bus::Sata, rotational: false, table: table.into(), parts, systems: vec!["Windows".into()], refusal: None, generation: "1".into(), loader: false, unrecognised: false }
+    }
+    fn part(number: u32, start: u64, size: u64, fs: &str) -> Part {
+        Part { number, start, size, kind: "Microsoft basic data".into(), name: String::new(), fs: fs.into(), label: "Data".into(), reserved: false, blank: false, pending: false }
+    }
+
+    #[test]
+    fn a_full_windows_drive_says_how_much_is_missing_and_the_number_to_type() {
+        let d = disk("GPT", vec![part(1, MIB, 499 * GIB, "NTFS")], 500);
+        assert!(no_room(&d).unwrap().contains(&human_size(offer::need_beside())));
+        let s = steps(&d);
+        let mib = offer::shrink(&d).unwrap().mib;
+        assert!(s.iter().any(|(t, b)| t == "Choose Shrink Volume" && b.contains(&format!("type {mib} as"))), "{s:?}");
+        assert!(!s[0].0.contains("BitLocker"));
+        let d = disk("GPT", vec![part(1, MIB, 499 * GIB, "BitLocker")], 500);
+        assert!(steps(&d)[0].0.contains("turn off BitLocker"));
+    }
+
+    #[test]
+    fn free_space_in_pieces_is_explained() {
+        let d = disk("GPT", vec![part(1, 40 * GIB, 100 * GIB, "ext4"), part(2, 180 * GIB, 20 * GIB, "ext4")], 200);
+        let t = no_room(&d).unwrap();
+        assert!(t.contains("2 pieces") && t.contains(&human_size(40 * GIB)), "{t}");
+    }
+
+    #[test]
+    fn an_old_table_is_explained_and_a_usable_drive_needs_no_words() {
+        assert!(no_room(&disk("MBR", vec![part(1, MIB, 100 * GIB, "NTFS")], 500)).unwrap().contains("MBR"));
+        assert!(steps(&disk("MBR", vec![part(1, MIB, 100 * GIB, "NTFS")], 500))[1].1.contains("mbr2gpt"));
+        let roomy = disk("GPT", vec![part(1, MIB, 100 * GIB, "NTFS")], 500);
+        assert_eq!(no_room(&roomy), None);
+        assert!(steps(&roomy).is_empty());
+        assert_eq!(no_room(&disk("", vec![], 500)), None, "an empty drive has nothing to go next to");
+    }
+
+    /// Every reason there is, on a drive with every kind of piece: each has words, and none of them a word from the workshop.
+    #[test]
+    fn every_reason_has_plain_words() {
+        let mut all: Vec<String> = [Refusal::BootMedium, Refusal::External, Refusal::TooSmall { need: offer::need_whole() }, Refusal::ReadOnly, Refusal::Sector(4096), Refusal::InUse, Refusal::NoSerial, Refusal::SameSerial, Refusal::UsbNotEmpty].iter().map(|r| refusal(r, 60 * GIB)).collect();
+        for w in [Why::Needed, Why::HasData, Why::Locked, Why::Unknown, Why::TooSmall { missing: 5 * GIB }] {
+            all.push(why(&Stretch { start: 0, size: GIB, number: None, why: Some(w) }).unwrap());
+        }
+        for fs in ["NTFS", "BitLocker", "ext4", "XFS"] {
+            for table in ["GPT", "MBR", GPT_ODD, ""] {
+                let d = disk(table, vec![part(1, MIB, 499 * GIB, fs)], 500);
+                all.push(no_room(&d).unwrap());
+                all.extend(steps(&d).into_iter().map(|(t, b)| format!("{t}. {b}")));
+                all.push(otherwise(&d).into());
+            }
+        }
+        for t in &all {
+            assert!(t.len() > 10, "{t:?}");
+            for bad in ["partition", "sector", "GUID", "volume group", "mount", "LBA", "MiB", "  "] {
+                assert!(!t.contains(bad), "{bad:?} in {t:?}");
+            }
+        }
+    }
+}

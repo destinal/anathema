@@ -5,6 +5,7 @@
 use crate::app::{bullet, Act, App, Dialog, Foot, NetView, Screen};
 use crate::backend::Cmd;
 use crate::eta::Estimator;
+use crate::{offer, say};
 use crate::model::*;
 use crate::theme::*;
 use crate::widgets::{self as w, Btn, Field, Mark, Tone};
@@ -725,7 +726,8 @@ impl App {
             w::notice(ui, Tone::Note, "No drives found.", "This PC shows no internal drive. If it has one, its storage may be set to RAID in the PC’s setup screen (BIOS): switch that to AHCI and start again, or choose Look again.", |_| {});
             return;
         }
-        w::para(ui, Type::Title, INK, format!("Choose where macOS goes: a whole drive of {} or more, which is erased, or {} of free space on a drive that has another system, which keeps everything else. Nothing changes until you confirm.", human_size(DISK_MIN), human_size(REGION_MIN)));
+w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or Linux and leave everything as it is, or take a whole drive and erase it. Nothing changes until you confirm.");
+        w::para(ui, Type::Small, INK2, format!("Next to another system it needs {} of free space in one piece. A whole drive needs {} or more.", human_size(offer::need_beside()), human_size(offer::need_whole())));
         if usable == 1 && self.disk_choice.is_none() {
             // with one candidate there is nothing to choose; installing still takes the confirmation
             if let Some(d) = disks.iter().find(|d| offered(d)) {
@@ -740,6 +742,7 @@ impl App {
         let mut new_beside = self.beside;
         let mut picked: Option<Disk> = None;
         let mut start_over: Option<Disk> = None;
+        let mut room: Option<Disk> = None;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = S8;
             for d in &disks {
@@ -760,7 +763,7 @@ impl App {
                         });
                     });
                     if let Some(why) = d.refusal.as_ref().filter(|_| !ok) {
-                        w::text(ui, Type::Small, MUTED, refusal_text(why));
+                        w::text(ui, Type::Small, INK2, say::refusal(why, d.size));
                     } else {
                         if d.looks_damaged() {
                             w::text(ui, Type::Small, INK2, LOOKS_DAMAGED);
@@ -782,18 +785,22 @@ impl App {
                     picked = Some(d.clone());
                 }
                 // what a card cannot hold, because a card is one big button: the choices under the chosen drive
-                if selected && !regions.is_empty() {
+                let no_room = say::no_room(d);
+                if selected && (!regions.is_empty() || no_room.is_some()) {
                     ui.horizontal(|ui| {
                         ui.add_space(S12);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = S4;
                             w::text(ui, Type::Small, INK2, "How to install on this drive:");
+                            if let Some(why) = &no_room {
+                                w::tick_off(ui, &format!("Put macOS next to {} and keep everything. Not possible yet: {}", say::who(d), lower_first(why)));
+                            }
                             for (i, reg) in regions.iter().enumerate() {
                                 let mut on = new_beside == Some(i);
                                 let label = if reg.partition.is_some() {
-                                    format!("Use the empty section of {}. Everything else on the drive stays as it is.", human_size(reg.size))
+                                    format!("Put macOS next to {}, in the empty section of {}. Everything else on the drive stays as it is.", say::who(d), human_size(reg.size))
                                 } else {
-                                    format!("Use {} of free space. Everything on the drive stays as it is.", human_size(reg.size))
+                                    format!("Put macOS next to {}, in the {} of free space. Everything on the drive stays as it is.", say::who(d), human_size(reg.size))
                                 };
                                 if w::tick(ui, &mut on, &label).clicked() {
                                     new_beside = Some(i);
@@ -808,6 +815,10 @@ impl App {
                         });
                     });
                 }
+                // what each piece of the drive is, why it isn't offered, and how to make room
+                if (selected || !ok) && offer_details(d) && w::link(ui, room_link(d)).clicked() {
+                    room = Some(d.clone());
+                }
                 if (d.is_unfinished() || d.stopped_beside()) && matches!(d.refusal, None | Some(Refusal::InUse)) && w::link(ui, "Start over…").clicked() {
                     start_over = Some(d.clone());
                 }
@@ -819,6 +830,9 @@ impl App {
         }
         if let Some(d) = picked {
             self.choose_disk(&d);
+        }
+        if let Some(d) = room {
+            self.dialog = Dialog::Room(Box::new(d));
         }
         if let Some(d) = start_over {
             self.start_over_asked = false;
@@ -846,6 +860,69 @@ impl App {
             }
             _ => w::para(ui, Type::Small, MUTED, "The installer’s own USB drive is never offered. The list updates when you choose Look again."),
         };
+    }
+
+    /// Every piece of a drive with the reason it isn't offered, and the way to make room.
+    pub(crate) fn room_dialog(&mut self, ctx: &egui::Context, escape: bool, d: &Disk) {
+        let mut close = escape;
+        w::modal(ctx, "room", "Room for macOS on this drive", 680.0, |ui| {
+            ui.spacing_mut().item_spacing.y = S8;
+            w::text(ui, Type::Item, INK, d.friendly());
+            if let Some(why) = say::no_room(d) {
+                w::para(ui, Type::Body, INK2, format!("macOS can’t go next to {} yet. {why}", say::who(d)));
+            }
+            disk_map(ui, d, false);
+            let all = offer::stretches(d);
+            let (shown, small): (Vec<_>, Vec<_>) = all.iter().partition(|s| s.size >= GIB || s.why.is_none());
+            // the largest matter most; the list stays in the order of the drive
+            let mut sizes: Vec<u64> = shown.iter().map(|s| s.size).collect();
+            sizes.sort_unstable_by_key(|s| std::cmp::Reverse(*s));
+            let least = sizes.get(5).copied().unwrap_or(0);
+            let (shown, more): (Vec<_>, Vec<_>) = shown.into_iter().partition(|s| s.size >= least);
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for s in &shown {
+                    let name = match s.number.and_then(|n| d.parts.iter().find(|p| p.number == n)) {
+                        Some(p) => part_label(p),
+                        None => format!("Free space, {}", human_size(s.size)),
+                    };
+                    let why = if offer::drive(d).is_some() { String::new() } else { say::why(s).unwrap_or_else(|| "macOS can go here.".into()) };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = S8;
+                        w::text(ui, Type::Small, INK, name);
+                        w::text(ui, Type::Small, MUTED, why);
+                    });
+                }
+                let rest = small.iter().chain(&more).filter(|s| s.number.is_some()).count();
+                if rest > 0 {
+                    w::text(ui, Type::Small, MUTED, format!("And {rest} smaller {}.", if rest == 1 { "section" } else { "sections" }));
+                }
+            });
+            if say::no_room(d).is_some() {
+                w::rule(ui);
+                let steps = say::steps(d);
+                if steps.is_empty() {
+                    w::para(ui, Type::Body, INK, say::otherwise(d));
+                } else {
+                    w::text(ui, Type::Item, INK, "How to make room and keep everything");
+                    for (i, (title, body)) in steps.iter().enumerate() {
+                        w::numbered(ui, i + 1, title, body);
+                    }
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let r = w::button(ui, Btn::Primary, "Close", true);
+                if self.take_focus("Close") {
+                    r.request_focus();
+                }
+                if r.clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close {
+            self.dialog = Dialog::None;
+        }
     }
 
     /// How much of the drive macOS gets: recommended, as much as fits, or a size of one's own.
@@ -1318,19 +1395,18 @@ pub fn contents(d: &Disk) -> String {
     }
 }
 
-/// DESIGN.md 7.3, for internal drives.
-fn refusal_text(r: &Refusal) -> String {
-    match r {
-        Refusal::BootMedium => "This is the installer’s own USB drive.".into(),
-        Refusal::External => "This is a removable drive. macOS goes on an internal drive, or on an empty USB drive.".into(),
-        Refusal::UsbNotEmpty => "This USB drive isn’t empty. The easiest way is to use a new, empty one. To use this one, first save what you need from it, then overwrite the whole drive with zeros on another computer. Deleting the files or formatting it isn’t enough.".into(),
-        Refusal::TooSmall { need } => format!("Use a drive of {} or larger.", human_size(*need)),
-        Refusal::ReadOnly => "This drive can’t be written to right now. It may be read-only.".into(),
-        Refusal::Sector(_) => "This drive uses a sector size the installer can’t write.".into(),
-        Refusal::InUse => "This drive is in use.".into(),
-        Refusal::NoSerial => "This drive can’t be identified reliably.".into(),
-        Refusal::SameSerial => "Another drive here has the same serial number. Unplug one of the two, then choose Look again.".into(),
-    }
+/// A drive inside the PC that holds something has more to say than its card.
+fn offer_details(d: &Disk) -> bool {
+    !d.parts.is_empty() && !matches!(offer::drive(d), Some(offer::DriveWhy::Refused(_) | offer::DriveWhy::NotInternal))
+}
+
+fn room_link(d: &Disk) -> &'static str {
+    if offer::regions(d).is_empty() { "How to make room…" } else { "What’s on this drive…" }
+}
+
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
 }
 
 pub fn part_label(p: &Part) -> String {

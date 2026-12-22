@@ -62,6 +62,9 @@ pub struct Scenario {
     pub blank_usb: bool,
     /// the second drive has no partitions, but is full of data that nothing recognises
     pub unrecognised: bool,
+    /// every kind of drive that can't take macOS next to what is on it: Windows with BitLocker, free space in pieces, an
+    /// old partition table, 4096-byte blocks, a USB drive with files, a drive in use
+    pub reasons: bool,
     /// this PC was not started from a USB drive (a netboot): there is no stick to keep the log on
     pub no_stick: bool,
     /// the USB drive holds a copy of macOS
@@ -70,7 +73,7 @@ pub struct Scenario {
 
 impl Default for Scenario {
     fn default() -> Self {
-        Scenario { boot_entry: String::new(), net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false, room: false, unfinished: false, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, media: false }
+        Scenario { boot_entry: String::new(), net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false, room: false, unfinished: false, damaged: false, blank_usb: false, unrecognised: false, reasons: false, no_stick: false, media: false }
     }
 }
 
@@ -112,6 +115,7 @@ impl Scenario {
                 "unfinished" => sc.unfinished = true,
                 "damaged" => sc.damaged = true,
                 "unrecognised" => sc.unrecognised = true,
+                "reasons" => sc.reasons = true,
                 "blankusb" => sc.blank_usb = true,
                 "nostick" => sc.no_stick = true,
                 "media" => sc.media = true,
@@ -378,6 +382,18 @@ impl Platform for Sim {
             d[2].table = "GPT".into();
             d[2].parts = vec![part(1, 1, 200, "EFI system", "Anathema EFI", "", ""), part(2, 201, 61_440, "APFS", "Anathema macOS", "APFS", "")];
             d[2].systems = vec!["macOS".into()];
+        }
+        if self.sc.reasons {
+            d[0].parts[2].fs = "BitLocker".into();
+            d[0].parts[2].label = String::new();
+            d[1].parts = vec![part(1, 1, 512, "EFI system", "", "FAT32", ""), part(2, 60_000, 400_000, "Linux filesystem", "", "ext4", "ubuntu-root"), part(3, 540_000, 340_000, "Linux filesystem", "", "ext4", "home")];
+            d[2].table = "MBR".into();
+            d[2].parts = vec![part(1, 1, 1_500_000, "NTFS", "", "NTFS", "Old PC")];
+            d[2].systems = vec!["Windows".into()];
+            let other = |id: &str, model: &str, bus: Bus, size: u64, refusal: Refusal| Disk { id: id.into(), model: model.into(), serial: format!("S-{id}"), size, bus, rotational: false, table: String::new(), parts: vec![], systems: vec![], refusal: Some(refusal), generation: format!("3-{id}"), loader: false, unrecognised: true };
+            d.push(other("nvme1n1", "KIOXIA EXCERIA PLUS G3", Bus::Nvme, 1_000_204_886_016, Refusal::Sector(4096)));
+            d.push(other("sde", "Samsung Flash Drive FIT", Bus::Usb, 128_320_801_792, Refusal::UsbNotEmpty));
+            d.push(other("sdf", "Intel SSDSC2KW256G8", Bus::Sata, 256_060_514_304, Refusal::InUse));
         }
         d[2].unrecognised = self.sc.unrecognised;
         if self.sc.blank_usb {

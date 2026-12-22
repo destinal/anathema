@@ -724,9 +724,33 @@ fn a_drive_without_enough_free_space_is_only_offered_as_a_whole_drive() {
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
     assert_eq!(st.app.chosen_place(), Place::Whole);
-    assert!(st.widget("Erase the whole drive and use all of it. Everything on it is deleted.").is_none(), "nothing to choose between");
+    // both ways are on the screen, so that nobody has to guess that the other one exists; only one can be taken
+    let grey: Vec<String> = st.app.last_widgets.iter().filter(|w| w.label.starts_with("Put macOS next to Windows and keep everything. Not possible yet") && !w.enabled).map(|w| w.label.clone()).collect();
+    assert_eq!(grey.len(), 1);
+    st.click(&grey[0]);
+    assert_eq!(st.app.chosen_place(), Place::Whole, "a click on the grey line changes nothing");
+    assert!(st.widget("Erase the whole drive and use all of it. Everything on it is deleted.").is_some());
     assert!(st.click("Install…"));
     assert!(matches!(st.app.dialog, Dialog::Erase(_)));
+}
+
+#[test]
+fn the_way_to_make_room_is_one_click_away_and_names_the_number() {
+    let mut st = tall_stage("speed=900,reasons");
+    to_disk_screen(&mut st);
+    let windows = st.app.snap.disks.iter().find(|d| d.id == "nvme0n1").cloned().unwrap();
+    assert!(st.click(&windows.friendly()));
+    assert!(st.click("How to make room…"));
+    let Dialog::Room(d) = st.app.dialog.clone() else { panic!("{:?}", st.app.dialog) };
+    assert_eq!(d.id, "nvme0n1");
+    let steps = anathema_installer::say::steps(&d);
+    assert!(steps[0].0.contains("BitLocker"), "{steps:?}");
+    assert!(st.click("Close"));
+    assert!(matches!(st.app.dialog, Dialog::None));
+    // every drive has something to say: a place next to what is there, the reason there is none, or nothing to keep
+    for d in &st.app.snap.disks {
+        assert!(!d.regions().is_empty() || anathema_installer::say::no_room(d).is_some() || d.parts.is_empty(), "{}", d.model);
+    }
 }
 
 #[test]

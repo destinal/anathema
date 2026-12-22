@@ -51,6 +51,8 @@ pub enum Dialog {
     Beside(Box<Disk>, Region),
     /// erasing a drive that holds only an unfinished installation
     StartOver(Box<Disk>),
+    /// what is on a drive, why each piece isn't offered, and how to make room
+    Room(Box<Disk>),
     /// how much of the drive macOS gets
     Size,
     Stop,
@@ -796,6 +798,7 @@ impl App {
         match self.dialog.clone() {
             Dialog::None => {}
             Dialog::Keyboard => self.keyboard_dialog(ctx, escape),
+            Dialog::Room(d) => self.room_dialog(ctx, escape, &d),
             Dialog::Limits => {
                 let mut close = escape;
                 let limits = self.snap.hw.limitations.clone();
@@ -1142,7 +1145,7 @@ impl App {
                 Dialog::Disagree => "Read it again",
                 Dialog::Stop => "Keep installing",
                 Dialog::Keyboard => "Search",
-                Dialog::Limits | Dialog::About => "Close",
+                Dialog::Limits | Dialog::About | Dialog::Room(_) => "Close",
                 Dialog::Size => "Done",
                 Dialog::StartOver(_) if self.start_over_asked => "Close",
                 _ => "Cancel",
