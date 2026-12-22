@@ -72,6 +72,14 @@ time it is plugged in) before anything on it is changed. The same handle is clea
 that takes over the name at any moment is not touched. A drive without a serial number has to be the only removable one
 plugged in, and two drives with the same number are both refused.
 
+The drive gets the image byte for byte, except for the partition table: every drive has one of its own, with random disk
+and partition ids and its second copy at the end of the drive. (The ids in the image are the same for a whole release,
+and Windows keeps the second of two disks with the same id offline.) The table at the start goes on last, and the read
+back checks both tables and compares everything else with the signed image. More `error` codes from here: `sector` (a
+drive with sectors other than 512 bytes, which a PC can't start this image from) and `offline` (Windows keeps the drive
+offline or read-only and could not be told otherwise; the hint says what to do). Neither has changed the drive. When
+Windows takes the drive offline after a good write, that is a `warn`.
+
 ## Elevation
 
 Only `write` is elevated, and the app asks at the moment the person presses "Erase and write".

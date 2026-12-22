@@ -54,7 +54,7 @@ def main():
     total = part + 2 * MIB
     sectors = total // 512
     first, last = 2048, 2048 + part // 512 - 1
-    # ids from the image id, so the same build gives the same image
+    # ids from the image id, so the same build gives the same image; anathema-flash gives each drive its own (table.rs)
     seed = (a.id.encode() * 8)[:32]
     front, back = gpt(sectors, first, last, seed[:16], seed[16:])
     with open(a.out, "wb") as f:
