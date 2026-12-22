@@ -175,8 +175,25 @@ impl Program {
                 starts.insert(t);
             }
         }
+        let bases = p.label_bases(m, &starts);
+        for (l, _) in &bases {
+            starts.remove(l);
+        }
         p.starts = starts;
         p.resolve_indirect(m);
+        // a label whose function still has a jump to somewhere unknown may be where it goes
+        let back: Vec<u64> = bases
+            .into_iter()
+            .filter(|&(_, (s, e))| {
+                p.insns.range(s..e).any(|(&a, (_, i))| matches!(i, Insn::Br { .. }) && !p.resolved.contains_key(&a) && !p.tail_call(a))
+            })
+            .map(|(l, _)| l)
+            .collect();
+        if !back.is_empty() {
+            p.starts.extend(back);
+            p.data.retain(|&(s, e)| m.data_in_code.iter().any(|d| d.0 == s && d.0 + d.1 == e));
+            p.resolve_indirect(m);
+        }
         // jump tables and data-in-code are read at run time: never treat them as functions
         // (an entry jmp patched there would corrupt the data)
         let data = p.data.clone();
@@ -212,6 +229,46 @@ impl Program {
             self.units[u].labels.extend(resume[u].iter().copied());
         }
         self.resume = resume;
+    }
+
+    /// Labels inside a function whose address its own code loads from a constant: the base of a table of label
+    /// differences (`goto *(&&x + t[k])`). A pointer into code makes a function start (a table of label addresses needs
+    /// them), but one here would cut the function in two, and what its registers hold before the label (the table, the
+    /// base) would not be known behind it. With the function's bounds.
+    fn label_bases(&self, m: &Macho, starts: &BTreeSet<u64>) -> Vec<(u64, (u64, u64))> {
+        let funcs: BTreeSet<u64> = m.func_starts.iter().copied().collect();
+        let mut out = BTreeMap::new();
+        let mut page = [None::<u64>; 32];
+        for (&a, (_, ins)) in &self.insns {
+            if funcs.contains(&a) {
+                page = [None; 32];
+            }
+            match *ins {
+                Insn::Adrp { rd, imm } if rd < 31 => page[rd as usize] = Some(((a & !0xfff) as i64 + imm) as u64),
+                Insn::Ld { size: 3, sext: 0, rn, addr: Addr::Imm { off, mode: Mode::Offset }, .. } if rn < 31 => {
+                    let Some(slot) = page[rn as usize].map(|b| (b as i64 + off) as u64) else { continue };
+                    if !matches!(m.fixups.get(&slot), Some(Fixup::Rebase { .. })) || !m.sect_at(slot).is_some_and(|s| s.name == "__const") {
+                        continue;
+                    }
+                    let Some(l) = m.ptr_at(slot).filter(|l| starts.contains(l) && !funcs.contains(l)) else { continue };
+                    let (Some(&s), Some(&f)) = (funcs.range(..=l).next_back(), funcs.range(..=a).next_back()) else { continue };
+                    if s == f {
+                        out.insert(l, (s, funcs.range(s + 1..).next().copied().unwrap_or(u64::MAX)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // pointers to it from anywhere else: a table of label addresses, or data
+        let mut refs: HashMap<u64, u32> = HashMap::new();
+        for fx in m.fixups.values() {
+            if let Fixup::Rebase { target, .. } = fx {
+                if out.contains_key(target) {
+                    *refs.entry(*target).or_default() += 1;
+                }
+            }
+        }
+        out.into_iter().filter(|(l, _)| refs.get(l) == Some(&1)).collect()
     }
 
     fn range_end(&self, s: u64) -> u64 {
@@ -869,6 +926,12 @@ impl Program {
                         let slot = (c as i64 + off) as u64;
                         match m.fixups.get(&slot) {
                             Some(Fixup::Bind { import, addend: 0 }) => V::Got(*import),
+                            // the address of a label out of the constant pool: `goto *(&&x + t[k])` (interpreters,
+                            // with a table of label differences) has it for the base its entries are added to
+                            Some(Fixup::Rebase { .. }) if m.sect_at(slot).is_some_and(|s| s.name == "__const") => match m.ptr_at(slot) {
+                                Some(t) if self.insns.contains_key(&t) => V::Const(t),
+                                _ => V::Unk,
+                            },
                             _ => V::Unk,
                         }
                     }
@@ -1887,6 +1950,38 @@ pub(crate) mod tests {
             reserved3: 0,
         });
         Program::build(&m)
+    }
+
+    #[test]
+    fn goto_over_label_differences_takes_its_base_from_a_constant() {
+        // clang's `static const int t[] = {&&x - &&x, &&y - &&x, &&z - &&x}; goto *(&&x + t[k]);`
+        //   0: adrp x8, table  1: add x8, x8, #0x100  2: ldrsw x8, [x8, w0, sxtw #2]  3: adrp x9, slot
+        //   4: ldr x9, [x9, #0x120] (&&x)  5: add x8, x9, x8  6: br x8  7: x: mov w0, #1  8: y: nop  9: z: ret
+        let code = [0x9000_0028, 0x9104_0108, 0xb8a0_d908, 0x9000_0029, 0xf940_9129, 0x8b08_0128, 0xd61f_0100, 0x5280_0020, 0xd503_201f, RET];
+        let mut m = image(&code);
+        let (tab, slot, x) = (0x1_0000_4100u64, 0x1_0000_4120u64, CODE + 28);
+        for (i, d) in [0u32, 4, 8, 1 << 20].iter().enumerate() {
+            m.data[0x4100 + 4 * i..0x4104 + 4 * i].copy_from_slice(&d.to_le_bytes());
+        }
+        m.fixups.insert(slot, Fixup::Rebase { target: x, high8: 0 });
+        m.segs[1].sects.push(Sect {
+            seg: "__DATA_CONST".into(),
+            name: "__const".into(),
+            addr: tab,
+            size: 0x28,
+            offset: 0x4100,
+            align: 0,
+            flags: 0,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+        });
+        let p = Program::build(&m);
+        assert!(matches!(p.resolved.get(&(CODE + 24)), Some(Resolved::Table(t)) if *t == [x, x + 4, x + 8]));
+        assert!(!p.starts.contains(&x));
+        // with a second pointer to the label it may be reached some other way: it stays a function of its own
+        m.fixups.insert(slot + 0x100, Fixup::Rebase { target: x, high8: 0 });
+        assert!(Program::build(&m).starts.contains(&x));
     }
 
     #[test]
