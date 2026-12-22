@@ -1,0 +1,10 @@
+// difftest: flags="-O2 -fobjc-arc -framework AppKit" known="blocks called with structs by value: needs PR #429"
+// Blocks that AppKit calls with structs by value.
+#import <AppKit/AppKit.h>
+int main(void) { setvbuf(stdout, 0, _IOLBF, 0); @autoreleasepool {
+  float k = 3; NSImage *im = [NSImage imageWithSize:NSMakeSize(5, 6) flipped:NO drawingHandler:^BOOL(NSRect r) { printf("draw %g %g %g %g\n", r.origin.x, r.origin.y, r.size.width, r.size.height * k); [NSColor.redColor set]; NSRectFill(r); return YES; }]; printf("%d\n", im.TIFFRepresentation.length > 100);
+  NSTextStorage *ts = [[NSTextStorage alloc] initWithString:@"one two three four five six seven" attributes:@{NSFontAttributeName : [NSFont fontWithName:@"Menlo" size:10]}]; NSLayoutManager *lm = [NSLayoutManager new]; NSTextContainer *tc = [[NSTextContainer alloc] initWithSize:NSMakeSize(80, 1000)]; [lm addTextContainer:tc]; [ts addLayoutManager:lm]; __block int lines = 0;
+  [lm enumerateLineFragmentsForGlyphRange:NSMakeRange(0, lm.numberOfGlyphs) usingBlock:^(NSRect r, NSRect u, NSTextContainer *c, NSRange g, BOOL *stop) { printf("line %d: %.1f %.1f used %d container %d range %lu+%lu\n", lines++, r.origin.y / r.size.height, r.size.width, u.size.width <= r.size.width, c == tc, g.location, g.length); if (lines == 3) *stop = YES; }];
+  [lm enumerateEnclosingRectsForGlyphRange:NSMakeRange(0, 3) withinSelectedGlyphRange:NSMakeRange(NSNotFound, 0) inTextContainer:tc usingBlock:^(NSRect r, BOOL *stop) { printf("enclosing %d %d\n", r.size.width > 10, r.size.height > 5); }];
+  [ts.string enumerateSubstringsInRange:NSMakeRange(0, 13) options:NSStringEnumerationByWords usingBlock:^(NSString *s, NSRange a, NSRange b, BOOL *stop) { printf("%s %lu+%lu %lu+%lu\n", s.UTF8String, a.location, a.length, b.location, b.length); }];
+  NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 50, 50)]; NSArray *w = @[@1, @2]; NSIndexSet *ix = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(3, 4)]; [ix enumerateRangesUsingBlock:^(NSRange r, BOOL *s) { printf("range %lu+%lu\n", r.location, r.length); }]; (void)v; (void)w; } }
