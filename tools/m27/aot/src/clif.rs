@@ -3941,6 +3941,10 @@ pub fn bridges(
                 let a = b.k32(args as i64);
                 b.call("aot_gss_oid", &[I64, I64, I32], None, &[b.c, t, a]);
             }),
+            Kind::Rt(f) => Box::new(move |b, _| {
+                let t = b.slot(&ts);
+                b.call(f, &[I64, I64], None, &[b.c, t]);
+            }),
             Kind::Fenv(k) => Box::new(move |b, _| {
                 let w = b.k32(k as i64);
                 b.call("aot_fenv", &[I64, I32], None, &[b.c, w]);

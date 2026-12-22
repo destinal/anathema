@@ -734,18 +734,72 @@ static u64 readable_words(u64 p, u64 lo, u64 hi) {
     return n < XSTACK_MIN ? XSTACK_MIN : n > XSTACK_MAX ? XSTACK_MAX : n;
 }
 
-/* pthread_get_stackaddr_np / pthread_get_stacksize_np asked by translated code about its own thread: the stack that
- * code runs on is this thread's arm stack (aot_cpu), not the pthread stack. Go's cgo runtime checks that its g0 stack
+/* The cpu_t of a live thread of this process, or null if it never ran lifted code: read from its TSD slot. */
+static cpu_t *aot_cpu_of(u64 thread) {
+    u64 gs;
+    if (!aot_key_ready) return NULL;
+    __asm__("movq %%gs:0, %0" : "=r"(gs)); /* slot 0 is pthread_self(); the slots lie at one offset in every pthread_t */
+    u64 tsd = 0;
+    static u64 off;
+    if (!off) {
+        for (u64 o = 0; o < 0x200; o += 8) /* the first word of the TSD area holds the thread itself */
+            if (*(u64 *)(gs + o) == gs && *(u64 *)(gs + o + 8 * aot_key) == (u64)pthread_getspecific(aot_key)) { off = o; break; }
+        if (!off) return thread == (u64)pthread_self() ? pthread_getspecific(aot_key) : NULL;
+    }
+    tsd = thread + off;
+    return ((cpu_t **)tsd)[aot_key];
+}
+
+/* pthread_get_stackaddr_np / pthread_get_stacksize_np asked by translated code: the stack that
+ * code runs on is the thread's arm stack (aot_cpu), not the pthread stack. Go's cgo runtime checks that its g0 stack
  * lies inside these bounds (irbis-zen: "runtime/cgo: bad stack bounds"), and Rust derives its guard page from them.
- * The arm stack's lowest page is its guard, which pthread does not count either. Another thread is answered by
- * pthread: its arm stack, if it has one, belongs to code this call does not run on. how: 0 stackaddr (the top),
+ * The arm stack's lowest page is its guard, which pthread does not count either. A thread that has no
+ * arm stack is answered by pthread. A garbage collector asks for the others' to scan them (with thread_get_state). how: 0 stackaddr (the top),
  * 1 stacksize. */
 void aot_pthread_stack(cpu_t *c, u64 target, u32 how) {
-    if (!aot_is_entry(target) && c->x[0] == (u64)pthread_self()) {
-        c->x[0] = how ? c->stack_hi - c->stack_lo - 4096 : c->stack_hi;
+    cpu_t *t = aot_is_entry(target) ? NULL : aot_cpu_of(c->x[0]);
+    if (t) {
+        c->x[0] = how ? t->stack_hi - t->stack_lo - 4096 : t->stack_hi;
         return;
     }
     aot_call_generic(c, target);
+}
+
+/* thread_get_state with arm64's flavors, which mean other things to an x86_64 kernel (6 is x86_EXCEPTION_STATE64: a
+ * sampler read its 4 words as registers). The registers are the thread's arm ones as last stored, with sp in the stack
+ * aot_pthread_stack reports; pc is the real one. */
+void aot_thread_get_state(cpu_t *c, u64 target) {
+    u32 flavor = (u32)c->x[1], *out = (u32 *)c->x[2], *count = (u32 *)c->x[3];
+    int uni = flavor == 1; /* ARM_THREAD_STATE: {flavor, count, state} */
+    u32 need = flavor == 6 ? 68 : uni ? 70 : flavor == 17 ? 132 : flavor == 7 ? 4 : 0;
+    if (!need || aot_is_entry(target)) {
+        aot_call_generic(c, target);
+        return;
+    }
+    x86_thread_state64_t x;
+    mach_msg_type_number_t n = x86_THREAD_STATE64_COUNT;
+    if (*count < need) {
+        c->x[0] = KERN_INVALID_ARGUMENT;
+        return;
+    }
+    thread_act_t th = (thread_act_t)c->x[0];
+    kern_return_t r = thread_get_state(th, x86_THREAD_STATE64, (thread_state_t)&x, &n);
+    c->x[0] = (u64)(u32)r;
+    if (r) return;
+    pthread_t p = pthread_from_mach_thread_np(th);
+    cpu_t *t = p ? aot_cpu_of((u64)p) : NULL;
+    memset(out, 0, need * 4);
+    *count = need;
+    if (uni) *out++ = 6, *out++ = 68;
+    if (uni || flavor == 6) {
+        u64 s[34] = {0};
+        if (t) memcpy(s, t->x, 31 * 8), s[31] = t->sp, s[33] = (u32)t->nzcv << 28;
+        else s[29] = x.__rbp, s[31] = x.__rsp;
+        s[32] = x.__rip;
+        memcpy(out, s, sizeof s);
+    } else if (flavor == 17 && t) {
+        memcpy(out, t->v, sizeof t->v);
+    }
 }
 
 /* x86 -> arm, with the caller's registers in f. */

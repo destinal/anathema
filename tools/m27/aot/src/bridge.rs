@@ -394,6 +394,8 @@ pub enum Kind {
     /// a libsystem_m fe* function: arm64's FE_* values and fenv_t differ from x86_64's, so the runtime implements it
     /// (aot_fenv, on MXCSR). The number: which one, in FENV order
     Fenv(u8),
+    /// handled by a runtime function of its own that takes the cpu state and the x86_64 function (see RT_FN)
+    Rt(&'static str),
 }
 
 /// Swift functions with narrow stack arguments whose parameters are known from the symbol's own name (swift-demangle) and
@@ -476,6 +478,11 @@ const SSL_CIPHER: &[(&str, u8)] = &[
     ("SSLGetNegotiatedCipher", 2),
     ("SSLGetSupportedCiphers", 0),
     ("SSLSetEnabledCiphers", 1),
+];
+
+/// Imports whose arguments or results differ between the two in a way of their own, and the runtime function for each
+const RT_FN: &[(&str, &str)] = &[
+    ("thread_get_state", "aot_thread_get_state"),
 ];
 
 /// The fenv.h functions in the order rt/aot_rt.c's aot_fenv numbers them
@@ -926,6 +933,9 @@ pub fn classify(name: &str) -> Kind {
     if let Some(&(_, args)) = GSS_OID.iter().find(|e| e.0 == b) {
         return Kind::GssOid(args);
     }
+    if let Some(&(_, f)) = RT_FN.iter().find(|e| e.0 == b) {
+        return Kind::Rt(f);
+    }
     if let Some(k) = FENV.iter().position(|&f| f == b) {
         return Kind::Fenv(k as u8);
     }
@@ -1151,6 +1161,9 @@ pub fn emit(imports: &[(usize, String)]) -> (String, String) {
             }
             Kind::GssOid(args) => {
                 let _ = writeln!(c, "void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); aot_gss_oid(c, (u64)t_{i}, {args}); }}", quote(name));
+            }
+            Kind::Rt(f) => {
+                let _ = writeln!(c, "void {f}(cpu_t *c, u64 target); void B_{i}(cpu_t *c) {{ extern char t_{i}[] __asm__({}); {f}(c, (u64)t_{i}); }}", quote(name));
             }
             Kind::Fenv(k) => {
                 let _ = writeln!(c, "void aot_fenv(cpu_t *c, u32 which); void B_{i}(cpu_t *c) {{ aot_fenv(c, {k}); }}");
