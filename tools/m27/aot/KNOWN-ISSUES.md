@@ -9,6 +9,9 @@ requests and the hub.
 - A crash of a recompiled program belongs here until its cause is known to be elsewhere.
 - "Likely" means read from a crash report, not proven.
 
+`difftest/run.py` runs a program natively and translated on an arm64 Mac and compares; a row with a case there says so.
+`difftest/gen.py` does the same with random programs.
+
 ## Open
 
 ### Cause known
@@ -53,13 +56,13 @@ A public type whose width or layout differs between the two (the SDK's `TARGET_C
 |---|---|---|---|
 | E1 | `SSLCipherSuite`: uint16_t on arm64, uint32_t on x86_64 (Security/CipherSuite.h). SSLGetEnabledCiphers/SSLGetSupportedCiphers write 4-byte entries into an array sized for 2-byte ones | KeyEcho (a damaged heap at TLS setup) | converting bridge (aot_ssl_cipher), with SSLSetEnabledCiphers and SSLGetNegotiatedCipher; by value it needs nothing |
 | E2 | libapr's `apr_finfo_t` holds an `ino_t`: x86_64's plain `apr_stat`, `apr_dir_open/read/rewind`, `apr_file_info_get(_locked)` use the 32-bit one, their `$INODE64` exports the arm64 layout | anything using /usr/lib/libapr-1 (httpd) | x86names: the six bind their `$INODE64` exports |
-| E3 | `long double`: an 8-byte double in d0 on arm64, an 80-bit x87 value in memory/st(0) on x86_64. libm's `*l` and `c*l` functions, `strtold`/`wcstold`(`_l`), `%Lf` in printf/scanf formats, `xdr_quadruple`, libc++'s `stold` and `to_string(long double)` (rt/aot_cxx.cpp defines them with x86 `long double`) | ports from Linux and C++ code more than Mac-native code; `scanf("%Lf")`, `modfl`, `istream >> long double` store 16 bytes into 8 | open: convert in the bridges (a signature pass keeping `long double`), `%L` in the format conversion, fix the aot_cxx shims |
-| E4 | `MIDIPacketList`: arm64 aligns each `MIDIPacket` to 4 bytes, x86_64 packs them back to back (`MIDIPacketNext`) | MIDI apps on the packet-list API: every packet after the first misread when a length is not a multiple of 4 (3-byte note on/off) | open: repack at MIDIReadProc callbacks, MIDISend, MIDIReceived, MIDIPacketListAdd |
+| E3 | `long double`: an 8-byte double in d0 on arm64, an 80-bit x87 value in memory/st(0) on x86_64 | ports from Linux and C++ code | fixed on `main` (`long_double_test.cpp`, `difftest/cases/longdouble2.c`). Left over: `%La` prints the x87 form of the number |
+| E4 | `MIDIPacketList`: arm64 aligns each `MIDIPacket` to 4 bytes, x86_64 packs them | MIDI apps on the packet-list API | fixed on `main` (`midi_packets_test.c`) |
 | E5 | signal contexts: `mcontext` is 816 bytes of arm registers vs 712 of x86 ones; SA_SIGINFO handlers get the x86 one | crash reporters (register dumps), runtimes that read or rewrite pc/sp in a handler (Go: not checked) | open: a sigaction wrapper that builds an arm64 mcontext from cpu_t and writes it back |
 | E6 | thread-state flavors: 6 is ARM_THREAD_STATE64 on arm64, x86_EXCEPTION_STATE64 on x86_64; the kernel returns x86 registers either way | profilers, thread samplers, debuggers | open (with E5) |
 | E7 | GSS-API and MIT krb5/CCAPI structs under `#pragma pack(2)` on x86_64 only: `gss_OID_desc` 16 vs 12 bytes, OID sets, channel bindings, iov arrays; about 45 krb5 structs | sshd-auth: signal 11 in `gss_test_oid_set_member` on every connection, so Remote Login refused everyone; other Kerberos clients (curl Negotiate) with OIDs they build themselves | `gss_OID` arguments: converting bridge (aot_gss_oid). Open: OID sets a program builds or walks itself (ssh with GSSAPIAuthentication on), OIDs the library returns, channel bindings, iov arrays, krb5 structs |
 | E8 | `fenv.h`: different `FE_*` bit values and rounding modes, `fenv_t` contents | `fesetround` other than nearest silently fails, exception flags read wrong | open: remap and keep cpu_t's FPCR/FPSR in step with MXCSR |
-| E9 | `setjmp`/`longjmp` (a different question: not a width): an x86 `setjmp` saves x86 registers, not the arm state in cpu_t | libpng/libjpeg error paths, Lua, Tcl, Ruby | open: not handled anywhere; not tried at run time |
+| E9 | `setjmp`/`longjmp`: an x86 `setjmp` saves x86 registers, not the arm state in cpu_t | libpng/libjpeg error paths, Lua, Tcl, Ruby | fixed on `main` (`setjmp_test.c`) |
 | E10 | smaller ones: libffi's `FFI_DEFAULT_ABI` (1 vs 2) and closure sizes (only code calling /usr/lib/libffi directly); `task_power_info_v2` (104 vs 96 bytes) and `TASK_BASIC_INFO_64` = 18 on arm64; IOKit `IOByteCount` 8 vs 4 bytes in deprecated pointer APIs; `BOOL` is 1 byte on both but not normalized to 0/1 from x86 code; TEC plug-in structs; arm64-only Hypervisor/VZMac calls that bind to x86 functions of the same name | rare | notes only |
 
 Same on both (checked): `CGFloat`, `NSInteger`, `CFIndex`, `Boolean`, `wchar_t`, `pthread_*_t`, `os_unfair_lock`, `ucontext_t` itself, `unw_context_t`, `MIDIPacket`, `struct stat`/`dirent`/`statfs` (x86names maps them to `$INODE64`), `va_list` (converted).
@@ -74,6 +77,7 @@ Same on both (checked): `CGFloat`, `NSInteger`, `CFIndex`, `Boolean`, `wchar_t`,
 | D4 | `importcheck` reports 1,015 missing functions, but 933 of them are there: it doesn't look in `/Library/Apple` (MobileDevice, RemotePairing, Mercury, AirTrafficHost, DeviceInterface). Harmless at run time, since a weak import still binds, but those programs are changed and signed again for nothing and lose Apple's signature. Can be fixed in `importcheck.py` |
 | D5 | `corespotlightd` crashed in a loop on an unrecognized selector, `-[CSSearchQueryContext compiledRankingFactsConfiguration]` (found by aiyan on a clean 26C62, hub #900/#904). The sender is not translated code: it's the x86_64 SpotlightDaemon in the Rosetta cryptex's cache (`-[SPCoreSpotlightTask _makeSIQueryWithQueryString:queryContext:]`), and the x86_64 CoreSpotlight next to it doesn't implement that method (checked on a real 26C62 under Rosetta: x86_64 doesn't respond to it, arm64 does). So it is a mismatch inside Apple's x86_64 cache, not an m27aot problem. Fix: a checked cache patch that makes that one send return nil (#199) |
 | D6 | Menu-bar status items of other apps were never placed, because fix273mb kept MenuBarAgent (which places them in 27) off: with it on, its bar never came on screen. **Fixed**, two m27aot bugs: `SkyLight.SLSMenuBarAgentManager.MenuBars.MenuBar.init` got its window ID and four Bools from one packed arm stack word (WindowServer read "not revealed"), and MenuBarAgent's block for `-[NSViewBackingLayer setTransform:]` called AppKit's implementation by its IMP, whose 128-byte matrix was then read 16 bytes off (WindowServer: "inverse matrix failed", nothing drawn). fix273mb is gone. Still open, both in Control Center: its own popover crashes it (Swift value layout), and the network item's popover has no size |
+| D7 | The x86_64 libswiftCore has no `Float16` description (Swift has no `Float16` on x86_64 macOS): `print(Float16(1.1))` prints `Float16()` |
 
 ## Kinds of bugs to think of first
 
