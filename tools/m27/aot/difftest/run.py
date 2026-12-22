@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Differential test of m27aot on an arm64 Mac: the same arm64 program natively and translated (under Rosetta).
 
-  run.py --aot target/release/m27aot [--backends cranelift,c] [-j N] [--work DIR] [--keep] [name or glob]...
+  run.py --aot target/release/m27aot [--backends cranelift,c] [-j N] [--again N] [--work DIR] [--keep] [name or glob]...
 
 A case is a line of cases.txt or a file in cases/ with a line "difftest: ..." near its top. Fields, shell-quoted:
   flags=...       added to the compile and link of the program (default -O1; swift: -O)
@@ -19,6 +19,7 @@ Needs the Command Line Tools only (python 3.9)."""
 import argparse, concurrent.futures as cf, difflib, fnmatch, glob, os, shlex, shutil, signal, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+AGAIN = 1
 EXT = {'.c': 'clang', '.m': 'clang', '.s': 'clang', '.cpp': 'clang++', '.mm': 'clang++', '.swift': 'swiftc'}
 
 
@@ -127,6 +128,14 @@ def run(exe, x86=False, timeout=120):
         return 'timeout', e.stdout or b'', e.stderr or b''
 
 
+def runs(exe, want, n, timeout=120):
+    """The translated program n times (a race shows now and then): the first run that differs from want, or the last."""
+    for _ in range(n):
+        got = run(exe, True, timeout)
+        if got[:2] != want[:2]: break
+    return got
+
+
 def code(rc):
     if isinstance(rc, int) and rc < 0:
         try: return signal.Signals(-rc).name
@@ -176,7 +185,7 @@ def one(c, aot, rt, backends, top):
         except Fail as e:
             res.append((c, b, 'known' if c.known else 'translate', str(e)))
             continue
-        got = run(os.path.join(x, c.name), True)
+        got = runs(os.path.join(x, c.name), want, AGAIN)
         if got[:2] == want[:2]:
             res.append((c, b, 'FIXED?' if c.known else 'ok', c.known or ''))
             continue
@@ -200,11 +209,14 @@ def options(p):
     p.add_argument('--rt', help='runtime objects (m27aot --build-rt DIR); built here when missing')
     p.add_argument('--backends', default='cranelift')
     p.add_argument('-j', type=int, default=4)
+    p.add_argument('--again', type=int, default=1, help='run each translated program this often: races')
     p.add_argument('--work')
     p.add_argument('--keep', action='store_true')
 
 
 def setup(a):
+    global AGAIN
+    AGAIN = a.again
     a.aot = os.path.abspath(a.aot)
     top = os.path.abspath(a.work) if a.work else tempfile.mkdtemp(prefix='difftest.')
     os.makedirs(top, exist_ok=True)
