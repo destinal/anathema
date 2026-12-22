@@ -71,6 +71,13 @@ const SZ: &str = "{CGSize=dd}";
 /// carry no runtime type info, so their signatures are listed; from anxrun). R/P/S stand for
 /// CGRect/CGPoint/CGSize and K for audit_token_t.
 const CSIGS: &[(&str, &str)] = &[
+    // float _Complex: two s registers on arm64, both halves in one xmm on x86_64
+    ("cacosf", "{c=ff}{c=ff}"), ("cacoshf", "{c=ff}{c=ff}"), ("casinf", "{c=ff}{c=ff}"), ("casinhf", "{c=ff}{c=ff}"),
+    ("catanf", "{c=ff}{c=ff}"), ("catanhf", "{c=ff}{c=ff}"), ("ccosf", "{c=ff}{c=ff}"), ("ccoshf", "{c=ff}{c=ff}"),
+    ("cexpf", "{c=ff}{c=ff}"), ("clogf", "{c=ff}{c=ff}"), ("conjf", "{c=ff}{c=ff}"), ("cprojf", "{c=ff}{c=ff}"),
+    ("csinf", "{c=ff}{c=ff}"), ("csinhf", "{c=ff}{c=ff}"), ("csqrtf", "{c=ff}{c=ff}"), ("ctanf", "{c=ff}{c=ff}"),
+    ("ctanhf", "{c=ff}{c=ff}"), ("cpowf", "{c=ff}{c=ff}{c=ff}"), ("cabsf", "f{c=ff}"), ("cargf", "f{c=ff}"),
+    ("cimagf", "f{c=ff}"), ("crealf", "f{c=ff}"),
     // CoreMedia: X = CMTime (24 bytes), Y = CMTimeRange (48): by reference on arm64 (returned
     // through x8), on the stack on x86_64 (returned through a hidden first argument)
     ("CMTimeMake", "Xqi"), ("CMTimeMakeWithSeconds", "Xdi"), ("CMTimeMakeWithEpoch", "Xqiq"),
