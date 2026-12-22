@@ -367,6 +367,72 @@ fn dump_info(what: &str, path: &str) -> Result<(), String> {
         println!("entries {} maybe-async {maybe} more-than-8 {big}", p.entry_of.len());
         return Ok(());
     }
+    if what == "--dump-stack-args" {
+        // functions whose address the image takes (a data pointer, or adr / adrp+add in code) and that read arguments
+        // beyond x5: x6, x7, and their incoming stack loads (offset:bytes, f for a SIMD/FP load). Those are entered from
+        // x86_64 through aot_enter's word mapping; a narrow or unaligned stack load is the packed arm64 layout (A8).
+        let m = macho::Macho::parse(data)?;
+        let p = cfg::Program::build(&m);
+        let mut taken: std::collections::BTreeSet<u64> = m
+            .fixups
+            .values()
+            .filter_map(|f| if let macho::Fixup::Rebase { target, .. } = f { Some(*target) } else { None })
+            .filter(|t| p.entry_of.contains_key(t))
+            .collect();
+        // 32-bit relative pointers in data (Swift metadata, relative method lists), as link.rs retargets them
+        for sc in m.segs.iter().filter(|g| g.name != "__LINKEDIT").flat_map(|g| g.sects.iter()) {
+            if sc.flags & 0x8000_0400 != 0 || matches!(sc.flags & 0xff, 0x1 | 0xc | 0x12) {
+                continue;
+            }
+            let Some(fo) = m.off_of(sc.addr) else { continue };
+            let mut o = 0u64;
+            while o + 4 <= sc.size {
+                let (at, loc) = (fo + o as usize, sc.addr + o);
+                o += 4;
+                if m.fixups.contains_key(&(loc & !7)) || at + 4 > m.data.len() {
+                    continue;
+                }
+                let v = i32::from_le_bytes(m.data[at..at + 4].try_into().unwrap()) as i64;
+                let rel = if sc.ty() == 0x16 { m.base } else { loc };
+                let t = (rel as i64 + v) as u64;
+                if v != 0 && p.entry_of.contains_key(&t) {
+                    taken.insert(t);
+                }
+            }
+        }
+        let mut page = [None::<u64>; 32];
+        for (&a, (_, ins)) in &p.insns {
+            match *ins {
+                decode::Insn::Adrp { rd, imm } if rd < 32 => page[rd as usize] = Some(((a & !0xfff) as i64 + imm) as u64),
+                decode::Insn::Adr { imm, .. } => {
+                    taken.insert((a as i64 + imm) as u64);
+                }
+                decode::Insn::AddSubImm { sf: true, sub: false, set: false, rn, imm, .. } if rn < 32 => {
+                    if let Some(pg) = page[rn as usize] {
+                        taken.insert(pg + imm as u64);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (mut n, mut narrow) = (0, 0);
+        if std::env::var_os("M27AOT_ALL_ENTRIES").is_some() {
+            taken = p.entry_of.keys().copied().collect();
+        }
+        for s in taken.into_iter().filter(|t| p.entry_of.contains_key(t)) {
+            let a = p.arg_scan(&m.imports, s);
+            if !a.x6 && !a.x7 && a.loads.is_empty() {
+                continue;
+            }
+            let pk = a.loads.iter().any(|l| l.1 < 8 || l.0 % 8 != 0);
+            n += 1;
+            narrow += pk as usize;
+            let l: Vec<String> = a.loads.iter().map(|l| format!("{}:{}{}", l.0, l.1, if l.2 { "" } else { "f" })).collect();
+            println!("{s:#x}{}{}{} {}", if pk { " PACKED" } else { "" }, if a.x6 { " x6" } else { "" }, if a.x7 { " x7" } else { "" }, l.join(" "));
+        }
+        println!("taken functions reading past x5: {n}, with narrow or unaligned stack loads: {narrow}");
+        return Ok(());
+    }
     if what == "--dump-blocks" {
         // block invoke functions and their signatures (objc::block_types); * marks those entered by signature
         let m = macho::Macho::parse(data)?;
@@ -376,6 +442,65 @@ fn dump_info(what: &str, path: &str) -> Result<(), String> {
             println!("{inv:#x}{} {enc}", if objc::block_needs_typed(enc) { " *" } else { "" });
         }
         println!("blocks {}", b.len());
+        return Ok(());
+    }
+    if what == "--dump-packed-calls" {
+        // calls to imports whose outgoing stack arguments are packed: a store to [sp, #k] in the call's block with k
+        // not a multiple of 8, or narrow stores sharing one 8-byte word. The generic bridge copies words (A8).
+        let m = macho::Macho::parse(data)?;
+        let p = cfg::Program::build(&m);
+        use decode::{Addr, Insn, Mode};
+        let mut st: Vec<(i64, i64)> = vec![];
+        let mut per: std::collections::BTreeMap<String, (usize, String)> = Default::default();
+        for (&a, (_, ins)) in &p.insns {
+            if p.starts.contains(&a) {
+                st.clear();
+            }
+            match *ins {
+                Insn::St { size, rn: decode::SP, addr: Addr::Imm { off, mode: Mode::Offset }, .. }
+                | Insn::VSt { size, rn: decode::SP, addr: Addr::Imm { off, mode: Mode::Offset }, .. } => st.push((off, 1 << size)),
+                Insn::Stp { sz, rn: decode::SP, off, mode: Mode::Offset, .. } | Insn::VStp { sz, rn: decode::SP, off, mode: Mode::Offset, .. } => {
+                    st.push((off, 1 << sz));
+                    st.push((off + (1 << sz), 1 << sz));
+                }
+                Insn::Bl { off } => {
+                    let t = (a as i64 + off) as u64;
+                    if let Some(i) = p.stub_import(t) {
+                        // the outgoing area: the stores from [sp] on with no word left out (locals sit higher up)
+                        let mut run: Vec<(i64, i64)> = st.clone();
+                        run.sort();
+                        run.dedup();
+                        let mut end = 0;
+                        run.retain(|s| {
+                            let k = s.0 >= 0 && s.0 < (end + 7) / 8 * 8 + 8 && (s.0 > 0 || end == 0);
+                            if k {
+                                end = end.max(s.0 + s.1);
+                            }
+                            k && end > 0
+                        });
+                        let starts0 = run.first().is_some_and(|s| s.0 == 0);
+                        let bad: Vec<_> = run
+                            .iter()
+                            .filter(|s| starts0 && (s.1 < 8 && run.iter().any(|o| o != *s && o.0 / 8 == s.0 / 8) || s.0 % 8 != 0))
+                            .collect();
+                        if !bad.is_empty() {
+                            let e = per.entry(m.imports[i].name.clone()).or_default();
+                            e.0 += 1;
+                            if e.1.is_empty() {
+                                e.1 = format!("{a:#x} {:?}", run);
+                            }
+                        }
+                    }
+                    st.clear();
+                }
+                Insn::Blr { .. } | Insn::B { .. } | Insn::Br { .. } | Insn::Ret { .. } => st.clear(),
+                _ => {}
+            }
+        }
+        for (n, (k, ex)) in &per {
+            println!("{k}\t{n}\t{ex}");
+        }
+        println!("imports called with packed stack arguments: {}", per.len());
         return Ok(());
     }
     if what == "--dump-resolved" {
@@ -567,7 +692,7 @@ fn real_main() -> Result<(), String> {
                 build_rt_dir = Some(args[i + 1].clone());
                 i += 1
             }
-            "--dump-ents" | "--dump-ident" | "--arch" | "--dump-resolved" | "--dump-async" | "--dump-blocks" => {
+            "--dump-ents" | "--dump-ident" | "--arch" | "--dump-resolved" | "--dump-async" | "--dump-stack-args" | "--dump-packed-calls" | "--dump-blocks" => {
                 dump = Some((args[i].clone(), args[i + 1].clone()));
                 i += 1
             }
