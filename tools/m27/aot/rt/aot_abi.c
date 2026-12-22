@@ -13,12 +13,12 @@ void aot_err(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #include <stdlib.h>
 #include <string.h>
 
-enum { K_VOID, K_INT, K_FLOAT, K_DOUBLE, K_STRUCT };
+enum { K_VOID, K_INT, K_FLOAT, K_DOUBLE, K_STRUCT, K_VEC /* a 16-byte vector; as a leaf 8 bytes too */ };
 
 #define MAXLEAF 32
 typedef struct leaf {
     u16 off;
-    u8 kind; /* K_INT, K_FLOAT, K_DOUBLE */
+    u8 kind; /* K_INT, K_FLOAT, K_DOUBLE, K_VEC */
     u8 size;
 } leaf;
 
@@ -106,6 +106,9 @@ static const char *parse_type(const char *p, aty *t) {
     case 'f': t->kind = K_FLOAT; t->size = t->align = 4; break;
     case 'd': case 'D': t->kind = K_DOUBLE; t->size = t->align = 8; break;
     case 'v': t->kind = K_VOID; break;
+    /* not @encode's, which writes nothing at all for a vector: m27aot's own signatures (bridge.rs) and vec_fix */
+    case 'w': t->kind = K_VEC; t->size = t->align = 16; break;
+    case 'h': t->kind = K_VEC; t->size = t->align = 8; break;
     case '*': case '#': case ':': case '?':
         t->kind = K_INT; t->size = t->align = 8; break;
     case '@':
@@ -127,7 +130,8 @@ static const char *parse_type(const char *p, aty *t) {
         int n = atoi(p);
         p = skip_digits(p);
         aty el;
-        p = parse_type(p, &el);
+        if (*p == ']') parse_type("w", &el); /* the columns of a simd matrix: `{?=[4]}`, see vec_fix */
+        else p = parse_type(p, &el);
         if (*p == ']') p++;
         t->kind = K_STRUCT;
         t->align = el.align ? el.align : 1;
@@ -151,6 +155,12 @@ static const char *parse_type(const char *p, aty *t) {
         t->align = 1;
         if (*p == close) { p++; t->bad = 1; break; } /* opaque */
         p++;
+        if (*p == close && !is_union && p[-2] == '?') { /* `{?=}`: a simd_quatf, or a struct of a few vectors (vec_fix) */
+            p++;
+            t->kind = K_VEC;
+            t->size = t->align = 16;
+            break;
+        }
         u16 off = 0, maxsz = 0;
         while (*p && *p != close) {
             if (*p == '"') { p++; while (*p && *p != '"') p++; if (*p) p++; continue; }
@@ -196,18 +206,44 @@ static const char *parse_arg(const char *p, aty *t) {
     return p;
 }
 
+/* @encode writes nothing for a vector, so a struct of them shows only how many an array has: `{?=[4]}` is a
+ * simd_float4x4 as well as a float4x2 or a double4x4. The size the offsets around the argument leave for it says which.
+ * SceneKit's simdTransform, MDLTransform's matrix and ARKit's are all float4x4, which is what a return value (it has no
+ * size) is taken for. On arm64 up to four vectors travel in v registers, on x86_64 more than one goes in memory. */
+static void vec_fix(aty *t, int size) {
+    int blank = t->kind == K_VEC || (t->kind == K_STRUCT && t->nleaf && t->l[0].kind == K_VEC);
+    if (!blank || size <= 0 || size == t->size) return;
+    int n = t->kind == K_VEC ? size / 16 : t->nleaf, es = size / n;
+    if (n > 4 || es * n != size || (es != 8 && es != 16 && es != 32)) { t->bad |= 1; return; }
+    memset(t, 0, sizeof *t);
+    t->kind = K_STRUCT;
+    t->size = (u16)size;
+    t->align = es < 16 ? 8 : 16;
+    if (es == 32) /* double3 and double4 columns are no short vectors: memory on both sides */
+        for (int i = 0; i < 2 * n; i++) add_leaf(t, (u16)(16 * i), K_INT, 8);
+    else
+        for (int i = 0; i < n; i++) add_leaf(t, (u16)(es * i), K_VEC, (u8)es);
+}
+
 /* Method encoding: ret, then args, each followed by an offset. */
 static int parse_sig(const char *enc, asig *s) {
     memset(s, 0, sizeof *s);
     const char *p = parse_type(enc, &s->ret);
+    int total = atoi(p), prev = 0;
     p = skip_digits(p);
     while (*p) {
         if (s->nargs >= MAXARG) return -1;
         aty *a = &s->args[s->nargs];
         p = parse_arg(p, a);
         if (a->kind == K_VOID) return -1;
+        const char *d = p;
+        while (d > enc && d[-1] >= '0' && d[-1] <= '9') d--;
+        int off = atoi(d);
+        if (s->nargs) vec_fix(a - 1, off - prev);
+        prev = off;
         s->nargs++;
     }
+    if (s->nargs) vec_fix(&s->args[s->nargs - 1], total - prev);
     /* a struct over 16 bytes goes in memory on both sides, whatever its members are (SIUserCtxCreate's 1104-byte
      * argument has 138): only its size and alignment are used, so too many members is no fault there */
     if (ty_unusable(&s->ret)) return -1;
@@ -221,10 +257,10 @@ static int parse_sig(const char *enc, asig *s) {
 static int hfa(const aty *t, u8 *fk) {
     if (t->kind != K_STRUCT || t->nleaf == 0 || t->nleaf > 4) return 0;
     u8 k = t->l[0].kind;
-    if (k != K_FLOAT && k != K_DOUBLE) return 0;
+    if (k != K_FLOAT && k != K_DOUBLE && k != K_VEC) return 0;
     for (int i = 0; i < t->nleaf; i++)
         if (t->l[i].kind != k) return 0;
-    if (t->size != t->nleaf * (k == K_FLOAT ? 4 : 8)) return 0;
+    if (t->size != t->nleaf * t->l[0].size) return 0;
     *fk = k;
     return t->nleaf;
 }
@@ -252,7 +288,7 @@ static int packed_stack(const asig *s) {
     int gp = 0, fp = 0;
     for (int i = 0; i < s->nargs; i++) {
         const aty *t = &s->args[i];
-        if (t->kind == K_FLOAT || t->kind == K_DOUBLE) {
+        if (t->kind == K_FLOAT || t->kind == K_DOUBLE || t->kind == K_VEC) {
             if (++fp > 8 && t->size < 8) return 1;
         } else if (++gp > 8 && t->size < 8) {
             return 1;
@@ -268,6 +304,7 @@ typedef struct armcur {
     u64 nsaa;
 } armcur;
 
+/* A vector goes in v registers, or on the stack at its own alignment, like a float. */
 /* Read one argument of type t from arm state into buf (t->size bytes). */
 static void arm_read(cpu_t *c, armcur *a, const aty *t, u8 *buf) {
     u8 fk;
@@ -277,13 +314,13 @@ static void arm_read(cpu_t *c, armcur *a, const aty *t, u8 *buf) {
         u64 al = t->size; a->nsaa = (a->nsaa + al - 1) & ~(al - 1);
         memcpy(buf, (void *)a->nsaa, t->size); a->nsaa += t->size; return;
     }
-    if (t->kind == K_FLOAT || t->kind == K_DOUBLE) {
+    if (t->kind == K_FLOAT || t->kind == K_DOUBLE || t->kind == K_VEC) {
         if (a->nsrn < 8) { memcpy(buf, &c->v[a->nsrn++], t->size); return; }
         u64 al = t->size; a->nsaa = (a->nsaa + al - 1) & ~(al - 1);
         memcpy(buf, (void *)a->nsaa, t->size); a->nsaa += t->size; return;
     }
     if ((k = hfa(t, &fk))) {
-        int es = fk == K_FLOAT ? 4 : 8;
+        int es = t->l[0].size;
         if (a->nsrn + k <= 8) {
             for (int i = 0; i < k; i++) memcpy(buf + i * es, &c->v[a->nsrn + i], es);
             a->nsrn += k;
@@ -324,13 +361,13 @@ static void arm_write(cpu_t *c, armcur *a, const aty *t, const u8 *buf, u64 *scr
         u64 al = t->size; a->nsaa = (a->nsaa + al - 1) & ~(al - 1);
         memcpy((void *)a->nsaa, buf, t->size); a->nsaa += t->size; return;
     }
-    if (t->kind == K_FLOAT || t->kind == K_DOUBLE) {
+    if (t->kind == K_FLOAT || t->kind == K_DOUBLE || t->kind == K_VEC) {
         if (a->nsrn < 8) { c->v[a->nsrn].q = 0; memcpy(&c->v[a->nsrn++], buf, t->size); return; }
         u64 al = t->size; a->nsaa = (a->nsaa + al - 1) & ~(al - 1);
         memcpy((void *)a->nsaa, buf, t->size); a->nsaa += t->size; return;
     }
     if ((k = hfa(t, &fk))) {
-        int es = fk == K_FLOAT ? 4 : 8;
+        int es = t->l[0].size;
         if (a->nsrn + k <= 8) {
             for (int i = 0; i < k; i++) { c->v[a->nsrn + i].q = 0; memcpy(&c->v[a->nsrn + i], buf + i * es, es); }
             a->nsrn += k;
@@ -373,9 +410,9 @@ static void arm_set_ret(cpu_t *c, const aty *t, const u8 *buf, u64 x8) {
         c->x[0] = v;
         return;
     }
-    if (t->kind == K_FLOAT || t->kind == K_DOUBLE) { c->v[0].q = 0; memcpy(&c->v[0], buf, t->size); return; }
+    if (t->kind == K_FLOAT || t->kind == K_DOUBLE || t->kind == K_VEC) { c->v[0].q = 0; memcpy(&c->v[0], buf, t->size); return; }
     if ((k = hfa(t, &fk))) {
-        int es = fk == K_FLOAT ? 4 : 8;
+        int es = t->l[0].size;
         for (int i = 0; i < k; i++) { c->v[i].q = 0; memcpy(&c->v[i], buf + i * es, es); }
         return;
     }
@@ -394,9 +431,9 @@ static void arm_get_ret(cpu_t *c, const aty *t, u8 *buf, u64 x8) {
     int k;
     if (t->kind == K_VOID) return;
     if (t->kind == K_INT) { memcpy(buf, &c->x[0], t->size); return; }
-    if (t->kind == K_FLOAT || t->kind == K_DOUBLE) { memcpy(buf, &c->v[0], t->size); return; }
+    if (t->kind == K_FLOAT || t->kind == K_DOUBLE || t->kind == K_VEC) { memcpy(buf, &c->v[0], t->size); return; }
     if ((k = hfa(t, &fk))) {
-        int es = fk == K_FLOAT ? 4 : 8;
+        int es = t->l[0].size;
         for (int i = 0; i < k; i++) memcpy(buf + i * es, &c->v[i], es);
         return;
     }
@@ -415,6 +452,7 @@ typedef struct xcur {
 
 static void x86_put(xframe *f, xcur *x, const aty *t, const u8 *buf) {
     u8 cls[2];
+    if (t->kind == K_VEC && x->fp < 8) { memcpy(&f->xmm[x->fp++], buf, 16); return; }
     int n = x86_classes(t, cls);
     if (n) {
         int ni = 0, ns = 0;
@@ -445,6 +483,7 @@ static void x86_put(xframe *f, xcur *x, const aty *t, const u8 *buf) {
 
 static void x86_get(const eframe *f, xcur *x, const aty *t, u8 *buf) {
     u8 cls[2];
+    if (t->kind == K_VEC && x->fp < 8) { memcpy(buf, &f->xmm[x->fp++], 16); return; }
     int n = x86_classes(t, cls);
     if (n) {
         int ni = 0, ns = 0;
@@ -514,7 +553,8 @@ static void call_typed(cpu_t *c, u64 target, u64 stret_target, const asig *s) {
         return;
     }
     if (s->ret.kind == K_VOID) return;
-    if (!mem) {
+    if (s->ret.kind == K_VEC) memcpy(retbuf, &f.oxmm[0], 16);
+    else if (!mem) {
         u8 cls[2];
         int n = x86_classes(&s->ret, cls);
         u64 ints[2] = {f.orax, f.ordx};
@@ -1380,6 +1420,8 @@ void aot_enter_typed_c(eframe *f) {
         u8 fk;
         if (hfa(&s->ret, &fk)) arm_get_ret(c, &s->ret, (u8 *)sret, 0); /* HFA > 16 bytes: v0..v3 on arm, memory on x86 */
         f->orax = sret;
+    } else if (s->ret.kind == K_VEC) {
+        f->oxmm[0] = c->v[0];
     } else if (s->ret.kind != K_VOID) {
         arm_get_ret(c, &s->ret, retbuf, (u64)retbuf);
         u8 cls[2];

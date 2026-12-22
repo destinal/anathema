@@ -113,6 +113,7 @@ more than another entry.
 | Objective-C methods of Swift classes that no `__objc_classlist` entry names (a superclass from another module: the method list is in `__objc_data`; generic classes: only in the metadata pattern) were entered with the plain register mapping: an override returning a struct in memory on x86 (`-frame`, `NSEdgeInsets` insets) got the result address as `self` (App Store crashed in `-[NSView frame]` under `computedSafeAreaInsets` after Continue) | branch `agent/fix-appstore` | `objc::tests` |
 | crash reports could crash themselves | #82, #119 | |
 | a signal handler of translated code overwrote x0-x18, the flags and v0-v31 of the code it interrupted (sshd-session: 25 of 400 logins failed) | `main` | `signal_regs_test.c` |
+| simd matrices: `simd_inverse` (`__invert_f3` ...) crashed, methods like `-[SCNNode simdTransform]` have a blank @encode and lost their arguments | branch `agent/aot-difftest-2` | `difftest/cases/`: simd_msg.m, accel.m |
 | `float _Complex` libm functions (`cpowf`, `cabsf`): two registers on arm64, one on x86_64 | branch `agent/aot-difftest-2` | `difftest/cases/`: libc_cb.c |
 | CLS was wrong in the C backend | branch `agent/aot-difftest-2` | `difftest/cases/`: intops.c |
 | FJCVTZS (every JavaScript engine) was a trap | branch `agent/aot-difftest-2` | `difftest/cases/`: intops.c |

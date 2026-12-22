@@ -78,6 +78,11 @@ const CSIGS: &[(&str, &str)] = &[
     ("csinf", "{c=ff}{c=ff}"), ("csinhf", "{c=ff}{c=ff}"), ("csqrtf", "{c=ff}{c=ff}"), ("ctanf", "{c=ff}{c=ff}"),
     ("ctanhf", "{c=ff}{c=ff}"), ("cpowf", "{c=ff}{c=ff}{c=ff}"), ("cabsf", "f{c=ff}"), ("cargf", "f{c=ff}"),
     ("cimagf", "f{c=ff}"), ("crealf", "f{c=ff}"),
+    // simd_inverse: matrices of up to four 16-byte (w) or 8-byte (h) vectors in v registers on arm64, in memory on
+    // x86_64; the double3 and double4 columns by reference
+    ("__invert_f3", "{m=www}{m=www}"), ("__invert_f4", "{m=wwww}{m=wwww}"), ("__invert_d2", "{m=ww}{m=ww}"),
+    ("__invert_d3", "{m=dddddddddddd}{m=dddddddddddd}"), ("__invert_d4", "{m=dddddddddddddddd}{m=dddddddddddddddd}"),
+    ("__invert_h3", "{m=hhh}{m=hhh}"), ("__invert_h4", "{m=hhhh}{m=hhhh}"),
     // CoreMedia: X = CMTime (24 bytes), Y = CMTimeRange (48): by reference on arm64 (returned
     // through x8), on the stack on x86_64 (returned through a hidden first argument)
     ("CMTimeMake", "Xqi"), ("CMTimeMakeWithSeconds", "Xdi"), ("CMTimeMakeWithEpoch", "Xqiq"),
