@@ -14,6 +14,7 @@ pub mod patches;
 pub mod rebar;
 pub mod report;
 pub mod s3;
+pub mod ssealign;
 pub mod tco;
 pub mod twin;
 pub mod update;

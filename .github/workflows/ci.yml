@@ -181,6 +181,9 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: tools/m27/kext/AnathemaFB
         run: clang++ -std=gnu++17 -Wall -Wextra -Werror busymarks_test.cpp -o "$RUNNER_TEMP/busy-test" && "$RUNNER_TEMP/busy-test"
+      - name: Test the misaligned SSE emulation against the processor, and its decoder on random bytes
+        if: runner.os == 'Linux'
+        run: tools/m27/kext/AnathemaACPIPlatform/ssealign/tests/run.sh 5000 30
       - name: Updater (signed ESP updates)
         if: runner.os != 'Windows'
         run: cargo test --locked -p anathema-update
