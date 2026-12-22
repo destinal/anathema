@@ -71,8 +71,12 @@ def continue_button(path):
             else:
                 # a pill: mostly grey, some text in it, grey a few rows above and below its middle
                 cx = start + run // 2
+                j = 3 * (y * w + start - 25)
+                band = 95 <= px[j] <= 175 and abs(px[j] - px[j + 1]) < 8 and abs(px[j + 1] - px[j + 2]) < 8
+                # App Store's welcome sheet only: its Continue sits on a darker grey band. Maps' "Enable
+                # Notifications" and App Store's next "Turn On" look the same on white and must not be clicked.
                 if (90 <= run <= 220 and greys >= 0.6 * run and run - greys >= 3 and grey(start + 4, y - 6)
-                        and grey(start + 4, y + 6) and (best is None or run > best[2])):
+                        and grey(start + 4, y + 6) and band and (best is None or run > best[2])):
                     best = (cx, y, run)
                 run = greys = 0
     return None if best is None else (best[0], best[1])

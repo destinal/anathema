@@ -252,9 +252,9 @@ try:
     q.key("3", "meta_l", "shift"); time.sleep(5)                               # a screenshot by key
     note("control center, notification center, screenshot key done")
     # App Store's welcome sheet (walk.sh opens it about 460 s in): click its Continue once it shows; any other
-    # welcome sheet with a Continue on screen meanwhile gets the same click. At most 3 clicks, 15 s apart.
+    # welcome sheet looks different (white around its button) and is left alone. One click.
     clicks = result["continue_clicks"] = []
-    while time.monotonic() - t_walk < 720 and len(clicks) < 3:
+    while time.monotonic() - t_walk < 720 and not clicks:
         time.sleep(4)
         q.cmd("screendump", filename=str(frame), format="ppm")
         b = continue_button(frame)

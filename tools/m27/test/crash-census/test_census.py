@@ -86,11 +86,15 @@ class FramesTest(unittest.TestCase):
     def test_continue_button(self):
         with tempfile.TemporaryDirectory() as d:
             # a white sheet with a grey pill (white text in it) at 732..860 x 605..641, as App Store's at 1280x800
-            pill = [(400, 100, 880, 660, (255, 255, 255)), (732, 605, 860, 641, (210, 210, 210)),
+            pill = [(400, 100, 880, 660, (255, 255, 255)), (400, 474, 880, 660, (128, 128, 128)),
+                    (732, 605, 860, 641, (210, 210, 210)),
                     (770, 618, 776, 628, (250, 250, 250)), (790, 618, 796, 628, (250, 250, 250))]
             frame(f"{d}/a.ppm", 1280, 800, (60, 90, 140), pill)
             x, y = frames.continue_button(f"{d}/a.ppm")
             self.assertTrue(732 < x < 860 and 605 < y < 641, (x, y))
+            # the same pill on white (Maps' Enable Notifications, App Store's Turn On) is not clicked
+            frame(f"{d}/c.ppm", 1280, 800, (60, 90, 140), [pill[0]] + pill[2:])
+            self.assertIsNone(frames.continue_button(f"{d}/c.ppm"))
             # a white window with grey text labels only (Finder) has none
             frame(f"{d}/b.ppm", 1280, 800, (60, 90, 140), [(400, 100, 1100, 700, (255, 255, 255)),
                                                          (700, 480, 704, 492, (200, 200, 200))])
