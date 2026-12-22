@@ -13,7 +13,7 @@
 ../tests/neon_elem_test.c flags=-O2
 ../tests/neon_ldst_test.c
 ../tests/neon_test.c
-../tests/noroom_test.c known="a program's own SIGILL handler gets the traps of entries without room"
+../tests/noroom_test.c
 ../tests/packed_stack_test.c flags="-O2 -framework CoreFoundation -framework Accelerate"
 ../tests/satshift_test.c flags=-O2
 ../tests/setjmp_test.c
