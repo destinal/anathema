@@ -1211,19 +1211,21 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
         if matches!(i.place, Place::Beside(_)) {
             w::para(ui, Type::Small, INK2, &after_beside_text(i.boot_entry.as_ref()));
         }
+        // What to do if the PC does not start macOS, what may start from now on, and where help is: high enough to be
+        // read without scrolling. Beside another system the text above has already said what may start.
+        let after = if matches!(i.place, Place::Beside(_)) { String::new() } else { format!(" {}", crate::model::AFTER_WHOLE) };
+        let reminder = format!("If macOS doesn’t start: switch the PC on again and press its boot-menu key as it starts (F12 on most PCs; F8, F9, F11 or Esc on others), then choose this drive.{after} Still stuck? Take a photo of the screen and ask in the Anathema Discord: discord.gg/ZSQxYC8RT7.");
+        w::notice(ui, Tone::Note, "", &reminder, |_| {});
         if let Some(Ok(_)) = &i.log_copy {
             w::para(ui, Type::Small, MUTED, "A copy of the log is on the installer’s USB drive, in the folder called logs. It has no passwords in it.");
         }
-        // What will not work is said once more, plainly; then what to do if the PC does not start macOS, and where
-        // help is. Nothing here that only worries.
+        // What will not work is said once more, plainly. Nothing here that only worries.
         let rows: Vec<Row> = self.snap.hw.items.iter().map(describe).filter(|r| r.status == Support::Unsupported).collect();
         let mut miss: Vec<&str> = rows.iter().map(|r| r.short).collect();
         miss.dedup();
         if !miss.is_empty() {
             w::para(ui, Type::Small, INK2, format!("A reminder: {} won’t work in macOS on this PC yet.", join_and(&miss)));
         }
-        let reminder = "If macOS doesn’t start: switch the PC on again and press its boot-menu key as it starts (F12 on most PCs; F8, F9, F11 or Esc on others), then choose this drive. Still stuck? Take a photo of the screen and ask in the Anathema Discord: discord.gg/ZSQxYC8RT7.".to_string();
-        w::notice(ui, Tone::Note, "", &reminder, |_| {});
     }
 }
 

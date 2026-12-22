@@ -57,24 +57,25 @@ fn a_wrong_checksum_writes_nothing() {
     assert!(!to.exists(), "the drive was opened although the image was wrong");
 }
 
-/// A drive that is a file and misbehaves: it stores one byte wrong, or ends early when it is read.
+/// A drive that is a file and misbehaves: it has a place that stores a byte wrong, or ends early when it is read.
 struct Bad {
     path: PathBuf,
-    flip: bool,
+    flip: Option<u64>,
     ends_at: u64,
 }
 
 struct OpenBad {
     f: fs::File,
-    flip: bool,
+    flip: Option<u64>,
     ends_at: u64,
 }
 
 impl Write for OpenBad {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         let mut c = b.to_vec();
-        if std::mem::take(&mut self.flip) {
-            c[10] ^= 0x40;
+        let at = self.f.stream_position()?;
+        if let Some(i) = self.flip.and_then(|x| x.checked_sub(at)).filter(|i| *i < b.len() as u64) {
+            c[i as usize] ^= 0x40;
         }
         self.f.write_all(&c)?;
         Ok(b.len())
@@ -130,15 +131,18 @@ impl Dest for Bad {
 fn a_bad_drive_is_caught_by_the_read_back() {
     let dir = tempfile::tempdir().unwrap();
     let (img, sha) = image(dir.path(), 5_000_000);
-    let f = write::write_verified(&img, &sha, &Bad { path: dir.path().join("d.bin"), flip: true, ends_at: u64::MAX }, &mut Collect::default()).unwrap_err();
-    assert_eq!(f.code, "readback");
+    // in the first part, which is written last, in the middle and at the very end
+    for at in [10, 2_500_000, 4_999_999] {
+        let f = write::write_verified(&img, &sha, &Bad { path: dir.path().join("d.bin"), flip: Some(at), ends_at: u64::MAX }, &mut Collect::default()).unwrap_err();
+        assert_eq!(f.code, "readback", "byte {at}");
+    }
 }
 
 #[test]
 fn a_drive_shorter_than_the_image_fails_the_read_back() {
     let dir = tempfile::tempdir().unwrap();
     let (img, sha) = image(dir.path(), 5_000_000);
-    let f = write::write_verified(&img, &sha, &Bad { path: dir.path().join("d.bin"), flip: false, ends_at: 1_000_000 }, &mut Collect::default()).unwrap_err();
+    let f = write::write_verified(&img, &sha, &Bad { path: dir.path().join("d.bin"), flip: None, ends_at: 2_000_000 }, &mut Collect::default()).unwrap_err();
     assert_eq!(f.code, "io");
 }
 

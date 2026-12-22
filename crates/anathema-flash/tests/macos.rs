@@ -675,7 +675,7 @@ fn rig() -> Rig {
 
 struct Ran {
     result: Result<(), Failure>,
-    /// reads, writes and syncs, and how many of them and of the snapshots came before the image had been read back
+    /// reads, writes and syncs, and how many of them and of the snapshots came before the copy began
     ops: usize,
     image_ops: usize,
     image_snapshots: usize,
@@ -689,7 +689,7 @@ struct Watch(Shared, Arc<Mutex<(Vec<Event>, usize, usize)>>);
 impl Sink for Watch {
     fn emit(&mut self, e: Event) {
         let mut log = self.1.lock().unwrap();
-        if matches!(&e, Event::Log(t) if t.contains("read back identical")) {
+        if matches!(&e, Event::Step { id: "write-macos", .. }) {
             let m = self.0.lock().unwrap();
             log.1 = m.ops;
             log.2 = m.pulled.as_ref().map_or(0, Vec::len);
@@ -763,11 +763,10 @@ fn a_failure_after_the_image_leaves_a_plain_installer() {
                 match ran.result {
                     // harmless: a bit in a byte nobody needs, or a sync that was not one
                     Ok(()) => check_pack_on(d, &r.f),
-                    // pulled while the start of the table was being done: whether it changed cannot be read any more, and
-                    // the program does not claim to know
-                    Err(e) if gone && e.code == "macos-table" => {
-                        assert!(!e.text.contains("good installer"), "{what}: {}", e.text);
-                        assert_eq!(steps(&ran.events).last(), Some(&"table"), "{what}");
+                    // pulled: the installer's table cannot be written after the copy, and the program says so
+                    Err(e) if gone => {
+                        assert_eq!(e.code, "macos-table", "{what}: {}", e.text);
+                        assert!(!e.text.contains("good installer") && e.text.contains("does not start"), "{what}: {}", e.text);
                     }
                     Err(e) => {
                         assert_eq!(e.code, "macos", "{what}: {}", e.text);
@@ -782,6 +781,25 @@ fn a_failure_after_the_image_leaves_a_plain_installer() {
     }
     // the failures reached every step of the copy
     assert_eq!(failed_at.into_iter().collect::<Vec<_>>(), ["readback-macos", "table", "write-macos"]);
+}
+
+#[test]
+fn a_bit_flipped_while_the_image_goes_on_stops_before_the_copy() {
+    let r = rig();
+    let clean = run(&r, &drive(), SIZE, 512);
+    let mut caught = 0;
+    for at in 0..clean.image_ops {
+        let mem = drive();
+        mem.lock().unwrap().fault = Some((at, Fault::Flip));
+        let ran = run(&r, &mem, SIZE, 512);
+        // harmless where the zeros that hold the first part's place were hit: it is written again
+        let Err(e) = ran.result else { continue };
+        assert_eq!(e.code, "readback", "at {at}: {}", e.text);
+        assert_eq!(steps(&ran.events).last(), Some(&"readback"), "at {at}");
+        assert_eq!(mem.lock().unwrap().data.get(gpt::pack_start(r.img.len() as u64), 4096), drive().lock().unwrap().data.get(gpt::pack_start(r.img.len() as u64), 4096), "at {at}");
+        caught += 1;
+    }
+    assert!(caught >= 2, "{caught}");
 }
 
 #[test]
@@ -808,30 +826,33 @@ fn a_table_that_cannot_be_put_back_is_not_called_good() {
     assert!(seen > 0);
 }
 
-/// Not an error that is reported, but power lost or the drive pulled: what is on it then has to start.
+/// Not an error that is reported, but power lost or the drive pulled. Until the copy is whole the drive has no table (it
+/// does not start, and nothing on the computer that writes it sees one); a table found on it is always the final one.
 #[test]
-fn a_drive_pulled_out_after_any_write_still_boots() {
+fn a_drive_pulled_out_during_the_copy_has_no_table_or_a_whole_one() {
     let r = rig();
     let mem = drive();
     mem.lock().unwrap().pulled = Some(Vec::new());
     let ran = run(&r, &mem, SIZE, 512);
     ran.result.unwrap();
     let snapshots = mem.lock().unwrap().pulled.take().unwrap();
-    let mut with_copy = 0;
+    let start = gpt::pack_start(r.img.len() as u64);
+    let (mut without, mut with) = (0, 0);
     for (i, d) in snapshots.iter().enumerate().skip(ran.image_snapshots) {
-        // the firmware takes the table at the start, and the one at the end when that one does not add up
-        let entries = table_at(d, 1).or_else(|| table_at(d, SIZE / 512 - 1)).unwrap_or_else(|| panic!("no table after write {i}"));
-        assert_eq!(entries[..128], r.img[1024..1152], "write {i}");
-        assert_eq!(d.get(PARTITION.start as u64, PARTITION.len()), &r.img[PARTITION], "write {i}");
-        // a table that names the pack only ever names a whole one
-        if entries[128..256].starts_with(&gpt::TYPE) {
-            let start = gpt::pack_start(r.img.len() as u64);
+        let front = table_at(d, 1);
+        match &front {
+            None => without += 1,
+            Some(_) => with += 1,
+        }
+        for entries in front.into_iter().chain(table_at(d, SIZE / 512 - 1)) {
+            assert_eq!(entries[..128], r.img[1024..1152], "write {i}");
+            assert_eq!(d.get(PARTITION.start as u64, PARTITION.len()), &r.img[PARTITION], "write {i}");
+            assert!(entries[128..256].starts_with(&gpt::TYPE), "write {i}: the installer's own table during the copy");
             let pack = Pack::open(Part(d.get(start, r.f.manifest.pack_len as usize)), r.f.manifest.clone()).unwrap();
             assert!(r.f.manifest.blocks.iter().all(|b| pack.read(b).is_ok()), "write {i}");
-            with_copy += 1;
         }
     }
-    assert!(with_copy > 0 && snapshots.len() - ran.image_snapshots > 10);
+    assert!(without > 10 && with > 0, "{without} {with}");
 }
 
 #[test]

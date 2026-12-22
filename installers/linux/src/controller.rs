@@ -990,7 +990,12 @@ impl Flow {
             if code == Some("macos-pack") {
                 self.macos_path = None;
             }
-            self.write_run = Run::Failed(build_fail(self.write_err.take(), &x));
+            let mut fail = build_fail(self.write_err.take(), &x);
+            // what the helper logged, such as where the read back differed, goes with the details a person sends
+            if !self.write_act.logs.is_empty() {
+                fail.details = format!("{}\n{}", self.write_act.logs.join("\n"), fail.details).trim().to_string();
+            }
+            self.write_run = Run::Failed(fail);
         }
     }
 }

@@ -926,6 +926,7 @@ impl App {
                         w::para(ui, Type::Body, INK, format!("Remember: {} The drive is erased all the same.", warn.short));
                     }
                     w::para(ui, Type::Body, INK2, "This can’t be undone, and it starts as soon as you confirm. No other drive is touched.");
+                    w::para(ui, Type::Body, INK2, crate::model::AFTER_WHOLE);
                     buttons(ui, &mut |ui| {
                         // the safe choice is the default and sits on the right (5.13)
                         let r = w::button(ui, Btn::Primary, "Cancel", true);
@@ -980,7 +981,7 @@ impl App {
                         Some(l) => w::para(ui, Type::Body, INK2, format!("macOS goes into {} of {what}: {} for macOS, and the rest is working space while installing, which is free again afterwards.", human_size(region.size), human_size(l.macos))),
                         None => w::para(ui, Type::Body, INK2, format!("macOS goes into {} of {what}.", human_size(region.size))),
                     };
-                    w::para(ui, Type::Body, INK2, "macOS starts now, once, when this is done. Later, pick it in your PC’s boot menu (F12 on most PCs). The PC keeps starting what it always did.");
+                    w::para(ui, Type::Body, INK2, format!("macOS starts now, once, when this is done. Later, pick it in your PC’s boot menu (F12 on most PCs). {}", crate::model::AFTER_BESIDE));
                     if let Some(warn) = self.wont_start() {
                         w::para(ui, Type::Body, INK, format!("Remember: {} The installation goes ahead all the same.", warn.short));
                     }

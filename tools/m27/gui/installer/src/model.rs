@@ -322,13 +322,20 @@ pub enum BootEntry {
     None { why: String },
 }
 
+/// The installer only asks for one start of macOS (BootNext), but the drive now has a start-up file of its own, so a
+/// firmware that puts this drive ahead may open macOS from then on. Said after a whole-drive installation, where the
+/// other system is on another drive, and after one beside it on the same drive.
+pub const AFTER_WHOLE: &str = "After this, your PC may start macOS first. To keep your other system as the default, put its drive first in the BIOS boot order.";
+pub const AFTER_BESIDE: &str = "After this, your PC may start macOS first. To keep your other system as the default, put it first in the BIOS boot order.";
+
 /// What the Done screen says after an installation beside another system: only what the firmware really took.
 pub fn after_beside_text(entry: Option<&BootEntry>) -> String {
     let kept = "Everything else on the drive was left as it was.";
+    let first = AFTER_BESIDE;
     match entry {
-        Some(BootEntry::Listed { .. }) => format!("{kept} macOS starts now. Later, pick it in your PC’s boot menu. The PC keeps starting what it always did."),
-        Some(BootEntry::OnceOnly { .. }) => format!("{kept} macOS starts now, this one time. After that the PC starts what it always did. The installer couldn’t safely add macOS to this PC’s boot menu, so it may be missing there: press the boot-menu key as the PC starts (F12 on most PCs) and choose “Anathema” if it is listed. If it isn’t, add a boot entry for this drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord."),
-        _ => format!("{kept} The installer couldn’t tell this PC to open macOS, so it starts what it always did. To open macOS, press the boot-menu key as the PC starts (F12 on most PCs) and look for this drive; if that opens the other system, add a boot entry for the drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord."),
+        Some(BootEntry::Listed { .. }) => format!("{kept} macOS starts now. Later, pick it in your PC’s boot menu (F12 on most PCs). {first}"),
+        Some(BootEntry::OnceOnly { .. }) => format!("{kept} macOS starts now, this one time. The installer couldn’t safely add macOS to this PC’s boot menu, so it may be missing there: press the boot-menu key as the PC starts (F12 on most PCs) and choose “Anathema” if it is listed. If it isn’t, add a boot entry for this drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord. {first}"),
+        _ => format!("{kept} The installer couldn’t tell this PC to open macOS. To open macOS, press the boot-menu key as the PC starts (F12 on most PCs) and look for this drive; if that opens the other system, add a boot entry for the drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord. {first}"),
     }
 }
 

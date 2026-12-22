@@ -1,6 +1,11 @@
 //! Image to drive, then drive back to image. The image is hashed before the first byte is written (the caller names
-//! the digest it must have), hashed again while it is written, and then read back from the drive and hashed a third
-//! time. Only if all three agree is the drive reported as written.
+//! the digest it must have), hashed again while it is written, and then read back from the drive and compared. Only if
+//! all three agree is the drive reported as written.
+//!
+//! The image's first part, up to its first partition and so with its partition table, goes last: zeros until everything
+//! behind it was read back, and with the copy of macOS until that is on the drive and read back too. Windows sees a new
+//! table while a drive is being written and changes the drive under the writer (it moves the second table to the drive's
+//! end and says so in the first header).
 
 use crate::disks::Disk;
 use crate::event::{Event, Failure, Sink};
@@ -19,6 +24,8 @@ use std::time::{Duration, Instant};
 pub const CHUNK: usize = 4 << 20;
 /// Block devices take whole sectors; the last chunk of an image is padded to this.
 pub const SECTOR: usize = 4096;
+/// The read back compares, and reports, in blocks of this many bytes.
+const BLOCK: u64 = 1 << 20;
 
 /// Where the image goes. Real drives and files implement it; tests add ones that damage what they are given.
 pub trait Dest {
@@ -210,21 +217,71 @@ fn io_failure(what: &str, e: io::Error) -> Failure {
     Failure::new("io", format!("{what}: {e}"), hint)
 }
 
-/// Reads `want` bytes of `r` and returns their SHA-256.
-fn hash_prefix(r: &mut dyn Read, want: u64, mut on_bytes: impl FnMut(u64)) -> io::Result<String> {
-    let mut h = Sha256::new();
-    let mut left = want;
-    let mut buf = vec![0u8; CHUNK];
-    while left > 0 {
-        let n = r.read(&mut buf[..(left as usize).min(CHUNK)])?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the drive ended before the image did"));
-        }
-        h.update(&buf[..n]);
-        left -= n as u64;
-        on_bytes(n as u64);
+/// The SHA-256 of each [`BLOCK`] of the bytes from `at` on, cut at whole multiples of it.
+struct Blocks {
+    at: u64,
+    h: Sha256,
+    open: bool,
+    sums: Vec<[u8; 32]>,
+}
+
+impl Blocks {
+    fn from(at: u64) -> Blocks {
+        Blocks { at, h: Sha256::new(), open: false, sums: Vec::new() }
     }
-    Ok(hex(&h.finalize()))
+
+    fn add(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let n = (BLOCK - self.at % BLOCK).min(data.len() as u64) as usize;
+            self.h.update(&data[..n]);
+            self.open = true;
+            self.at += n as u64;
+            data = &data[n..];
+            if self.at % BLOCK == 0 {
+                self.close();
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        if std::mem::take(&mut self.open) {
+            self.sums.push(self.h.finalize_reset().into());
+        }
+    }
+
+    fn finish(mut self) -> Vec<[u8; 32]> {
+        self.close();
+        self.sums
+    }
+}
+
+/// How much of the image is written last: up to its first partition, from the table in `first`, the image's start. In
+/// whole sectors, and 1 MiB for an image without a table.
+fn head_len(first: &[u8]) -> usize {
+    let number = |at: usize, n: usize| first.get(at..at.checked_add(n)?).map(|b| b.iter().rev().fold(0u64, |v, x| v << 8 | *x as u64));
+    let partition = || {
+        if first.get(512..520)? != b"EFI PART" {
+            return None;
+        }
+        let entries = number(512 + 72, 8)?.checked_mul(512)?;
+        let (count, size) = (number(512 + 80, 4)?.min(128), number(512 + 84, 4)?);
+        (0..count)
+            .filter_map(|i| {
+                let e = usize::try_from(entries.checked_add(i.checked_mul(size)?)?).ok()?;
+                first.get(e..e.checked_add(16)?)?.iter().any(|b| *b != 0).then(|| number(e + 32, 8))?
+            })
+            .min()?
+            .checked_mul(512)
+    };
+    partition().unwrap_or(BLOCK).min(CHUNK as u64).max(gpt::FRONT as u64).next_multiple_of(SECTOR as u64) as usize
+}
+
+/// What `write_image` put on the drive, to compare with.
+struct Written {
+    /// the image's first part, held in memory: zeros on the drive until `verify` writes it
+    head: Vec<u8>,
+    /// the sums of everything behind it
+    sums: Vec<[u8; 32]>,
 }
 
 /// A reader that hashes and counts what passes through it.
@@ -375,11 +432,13 @@ pub fn write_verified(image: &Path, want_sha: &str, dest: &dyn Dest, out: &mut d
 /// Writes the checked image through the open handle `w` of `dest` and reads it back through the same one.
 pub fn write_open(image: &Path, sc: &Scan, dest: &dyn Dest, mut w: Box<dyn Target>, out: &mut dyn Sink) -> Result<(), Failure> {
     let len = sc.raw_len;
-    write_image(image, sc, dest, w.as_mut(), None, out)?;
+    let written = write_image(image, sc, dest, w.as_mut(), out)?;
     out.emit(Event::Progress { done: len, total: len, unit: "bytes" });
 
     out.emit(Event::Step { id: "readback", title: "Checking what was written".into() });
-    read_back(w.as_mut(), sc, dest, out)?;
+    verify(image, w.as_mut(), sc, dest, &written, out)?;
+    write_first(w.as_mut(), dest.is_device(), &written.head, out)?;
+    out.emit(Event::Progress { done: len, total: len, unit: "bytes" });
     w.finish();
     out.emit(Event::Log(format!("{len} bytes written to {} and read back identical", dest.name())));
     Ok(())
@@ -389,22 +448,24 @@ pub fn write_open(image: &Path, sc: &Scan, dest: &dyn Dest, mut w: Box<dyn Targe
 /// the partition table. `size` is what `room_for_copy` said of that handle.
 pub fn write_open_with_copy(image: &Path, sc: &Scan, copy: &mut macos::PackCopy, dest: &dyn Dest, mut w: Box<dyn Target>, size: u64, out: &mut dyn Sink) -> Result<(), Failure> {
     let len = sc.raw_len;
-    let mut installer = Vec::with_capacity(gpt::FRONT);
-    write_image(image, sc, dest, w.as_mut(), Some(&mut installer), out)?;
+    let written = write_image(image, sc, dest, w.as_mut(), out)?;
     out.emit(Event::Progress { done: len, total: len, unit: "bytes" });
 
     out.emit(Event::Step { id: "readback", title: "Checking what was written".into() });
-    read_back(w.as_mut(), sc, dest, out)?;
-    out.emit(Event::Log(format!("{len} bytes written to {} and read back identical", dest.name())));
+    verify(image, w.as_mut(), sc, dest, &written, out)?;
 
-    let added = copy.add_to(w.as_mut(), size, len, &installer, out);
-    // also after a failure: the installer is on the drive. What `clear` holds is let go with `w`, after the table.
+    // the image's first part stays zeros through the copy: the table is written once, with the copy in it
+    let added = copy.add_to(w.as_mut(), dest.is_device(), size, len, &written.head, out);
+    if added.is_ok() {
+        out.emit(Event::Log(format!("{len} bytes written to {} and read back identical", dest.name())));
+    }
+    // also after a failure: the installer may be on the drive. What `clear` holds is let go with `w`, after the table.
     w.finish();
     added
 }
 
-/// The image through `w`, up to the sync. `front` gets the image's own partition table.
-fn write_image(image: &Path, sc: &Scan, dest: &dyn Dest, w: &mut dyn Target, mut front: Option<&mut Vec<u8>>, out: &mut dyn Sink) -> Result<(), Failure> {
+/// The image through `w`, up to the sync, with zeros where its first part goes.
+fn write_image(image: &Path, sc: &Scan, dest: &dyn Dest, w: &mut dyn Target, out: &mut dyn Sink) -> Result<Written, Failure> {
     let len = sc.raw_len;
     out.emit(Event::Step { id: "write", title: format!("Writing to {}", dest.name()) });
     let mut src = open_image(image).map_err(|e| io_failure("opening the image", e))?;
@@ -412,16 +473,23 @@ fn write_image(image: &Path, sc: &Scan, dest: &dyn Dest, w: &mut dyn Target, mut
     let mut buf = vec![0u8; CHUNK];
     let (mut written, mut t) = (0u64, Throttle::new());
     out.emit(Event::Progress { done: 0, total: len, unit: "bytes" });
+    let (mut head, mut blocks) = (Vec::new(), Blocks::from(0));
     while written < len {
         let n = read_full(&mut src, &mut buf[..(len - written).min(CHUNK as u64) as usize]).map_err(|e| io_failure("reading the image", e))?;
         if n == 0 {
             return Err(Failure::new("image", "The image got shorter while it was being written.", "Download it again."));
         }
         h.update(&buf[..n]);
-        if let Some(front) = front.as_deref_mut() {
-            let more = gpt::FRONT.saturating_sub(front.len()).min(n);
-            front.extend_from_slice(&buf[..more]);
-        }
+        // the first chunk is whole unless the image ends in it
+        let held = if written == 0 {
+            head = buf[..head_len(&buf[..n]).min(n)].to_vec();
+            blocks = Blocks::from(head.len() as u64);
+            head.len()
+        } else {
+            0
+        };
+        blocks.add(&buf[held..n]);
+        buf[..held].fill(0);
         let mut upto = n;
         if dest.is_device() && n % SECTOR != 0 {
             upto = n.div_ceil(SECTOR) * SECTOR;
@@ -438,30 +506,130 @@ fn write_image(image: &Path, sc: &Scan, dest: &dyn Dest, w: &mut dyn Target, mut
     }
     w.flush().map_err(|e| io_failure("finishing the write", e))?;
     w.sync().map_err(|e| io_failure("flushing the drive", e))?;
-    Ok(())
+    Ok(Written { head, sums: blocks.finish() })
 }
 
-/// The image read from the drive again, through the same handle, and compared.
-fn read_back(w: &mut dyn Target, sc: &Scan, dest: &dyn Dest, out: &mut dyn Sink) -> Result<(), Failure> {
-    let len = sc.raw_len;
+/// `len` bytes at `at`, a multiple of [`SECTOR`], into the start of `buf`. A drive is read in whole sectors.
+fn read_at(w: &mut dyn Target, device: bool, at: u64, len: usize, buf: &mut [u8]) -> io::Result<()> {
+    w.seek(SeekFrom::Start(at))?;
+    let whole = if device { len.next_multiple_of(SECTOR) } else { len };
+    w.read_exact(&mut buf[..whole]).map_err(|e| match e.kind() {
+        io::ErrorKind::UnexpectedEof => io::Error::new(e.kind(), "the drive ended before the image did"),
+        _ => e,
+    })
+}
+
+/// The image read from the drive again, through the same handle, and compared: everything behind the first part.
+fn verify(image: &Path, w: &mut dyn Target, sc: &Scan, dest: &dyn Dest, written: &Written, out: &mut dyn Sink) -> Result<(), Failure> {
+    let (len, device) = (sc.raw_len, dest.is_device());
+    let head = written.head.as_slice();
+    let reading = |e| io_failure(&format!("reading back {}", dest.name()), e);
     w.to_start().map_err(|e| io_failure(&format!("going back to the start of {}", dest.name()), e))?;
-    let (mut done, mut t) = (0u64, Throttle::new());
-    let back = hash_prefix(w, len, |n| {
-        done += n;
+
+    let mut buf = vec![0u8; CHUNK];
+    let start = head.len() as u64;
+    let (mut done, mut blocks, mut t) = (start, Blocks::from(start), Throttle::new());
+    while done < len {
+        // ends on a chunk of the drive, so every read starts on a whole sector
+        let n = (CHUNK as u64 - done % CHUNK as u64).min(len - done) as usize;
+        read_at(w, device, done, n, &mut buf).map_err(reading)?;
+        blocks.add(&buf[..n]);
+        done += n as u64;
         if t.due() {
             out.emit(Event::Progress { done, total: len, unit: "bytes" });
         }
-    })
-    .map_err(|e| io_failure(&format!("reading back {}", dest.name()), e))?;
-    if back != sc.raw_sha {
-        return Err(Failure::new(
-            "readback",
-            "What is on the drive is not the image. The drive may be failing.",
-            "Do not use this drive. Try another one, or another USB port.",
-        ));
     }
-    out.emit(Event::Progress { done: len, total: len, unit: "bytes" });
+    let back = blocks.finish();
+    let wrong: Vec<usize> = (0..written.sums.len()).filter(|i| back.get(*i) != Some(&written.sums[*i])).collect();
+    if let Some(&first) = wrong.first() {
+        // the first of them again, next to the same part of the image
+        let from = if first == 0 { start } else { (start / BLOCK + first as u64) * BLOCK };
+        let n = ((from / BLOCK + 1) * BLOCK).min(len) - from;
+        let mut want = vec![0u8; n as usize];
+        let again = open_image(image).and_then(|mut src| {
+            io::copy(&mut src.by_ref().take(from), &mut io::sink())?;
+            src.read_exact(&mut want)
+        });
+        match again.and_then(|()| read_at(w, device, from, n as usize, &mut buf)) {
+            Ok(()) => report(out, from, &want, &buf[..n as usize], wrong.len()),
+            Err(e) => out.emit(Event::Log(format!("read back differs: {} blocks of 1 MiB, the first from byte {from}; it could not be looked at again: {e}", wrong.len()))),
+        }
+        return Err(differs());
+    }
     Ok(())
+}
+
+/// Writes the first part of the drive, which holds its partition table, and reads it back: the last thing written.
+pub(crate) fn write_first(w: &mut dyn Target, device: bool, head: &[u8], out: &mut dyn Sink) -> Result<(), Failure> {
+    let padded = if device { head.len().next_multiple_of(SECTOR) } else { head.len() };
+    let mut first = head.to_vec();
+    first.resize(padded, 0);
+    let writing = |e| io_failure("writing the partition table", e);
+    w.seek(SeekFrom::Start(0)).map_err(writing)?;
+    w.write_all(&first).map_err(writing)?;
+    w.flush().map_err(|e| io_failure("finishing the write", e))?;
+    w.sync().map_err(|e| io_failure("flushing the drive", e))?;
+    w.to_start().map_err(|e| io_failure("going back to the start of the drive", e))?;
+    let mut buf = vec![0u8; padded];
+    read_at(w, device, 0, head.len(), &mut buf).map_err(|e| io_failure("reading back the partition table", e))?;
+    let now = &buf[..head.len()];
+    if now != head {
+        if !w.geometry().is_ok_and(|(size, _)| only_table_moved(head, now, size)) {
+            let wrong = head.chunks(BLOCK as usize).zip(now.chunks(BLOCK as usize)).filter(|(a, b)| a != b).count();
+            report(out, 0, head, now, wrong);
+            return Err(differs());
+        }
+        out.emit(Event::Log("the system moved the second partition table to the end of the drive; every other byte is as written".into()));
+    }
+    Ok(())
+}
+
+/// Is `now` the first part of the image as `wrote` has it, but for what Windows does to a partition table on a drive
+/// larger than its image: the first header names the drive's last sector as the place of the second table, and what is
+/// usable up to it. Both headers must carry their right checksum.
+fn only_table_moved(wrote: &[u8], now: &[u8], size: u64) -> bool {
+    if wrote.len() < 1024 || now.len() != wrote.len() || size % 512 != 0 {
+        return false;
+    }
+    let (was, is) = (&wrote[512..1024], &now[512..1024]);
+    let number = |h: &[u8], at: usize| u64::from_le_bytes(h[at..at + 8].try_into().unwrap());
+    let sealed = |h: &[u8]| {
+        let mut c = h[..92].to_vec();
+        c[16..20].fill(0);
+        &h[..8] == b"EFI PART" && h[12..16] == 92u32.to_le_bytes() && h[16..20] == gpt::crc32(&c).to_le_bytes()
+    };
+    // all but the header's checksum, the place of the second table and the last usable sector
+    let others = |h: &[u8]| [&h[..16], &h[20..32], &h[40..48], &h[56..]].concat();
+    let last = (size / 512).saturating_sub(1);
+    wrote[..512] == now[..512]
+        && wrote[1024..] == now[1024..]
+        && others(was) == others(is)
+        && sealed(was)
+        && sealed(is)
+        && number(is, 32) == last
+        && number(is, 48) == last.saturating_sub(33)
+}
+
+/// Says in the log where `read` is not `wrote`, both from byte `base` of the drive, for a person to send on.
+fn report(out: &mut dyn Sink, base: u64, wrote: &[u8], read: &[u8], blocks: usize) {
+    let Some(i) = wrote.iter().zip(read).position(|(a, b)| a != b) else {
+        out.emit(Event::Log(format!("read back differs: {blocks} blocks of 1 MiB; a second read of the first one, from byte {base}, is right")));
+        return;
+    };
+    let at = base + i as u64;
+    out.emit(Event::Log(format!("read back differs: first difference at byte {at} (0x{at:x}), {blocks} blocks of 1 MiB differ")));
+    let from = (i & !15).saturating_sub(16);
+    let show = |b: &[u8]| b[from..(from + 48).min(b.len())].iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ");
+    out.emit(Event::Log(format!("written from byte {}: {}", base + from as u64, show(wrote))));
+    out.emit(Event::Log(format!("read    from byte {}: {}", base + from as u64, show(read))));
+}
+
+fn differs() -> Failure {
+    Failure::new(
+        "readback",
+        "What was read back from the drive is not what was written.",
+        "It can be the stick, the USB port, or another program or Windows changing the drive. Try again. If it happens again, use another port or another stick. The details say where it differs.",
+    )
 }
 
 fn read_full(r: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
@@ -474,4 +642,27 @@ fn read_full(r: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
         n += k;
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_part_ends_where_the_first_partition_starts() {
+        let mut d = vec![0u8; CHUNK];
+        assert_eq!(head_len(&d), 1 << 20, "no table");
+        assert_eq!(head_len(&[]), 1 << 20);
+        d[512..520].copy_from_slice(b"EFI PART");
+        for (at, v) in [(512 + 72, 2u64), (512 + 80, 128), (512 + 84, 128)] {
+            d[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
+        }
+        assert_eq!(head_len(&d), 1 << 20, "no partition");
+        for (i, lba, want) in [(1, 4096u64, 2 << 20), (0, 2048, 1 << 20), (2, 34, 20480), (3, 1 << 40, 20480)] {
+            let e = 1024 + i * 128;
+            d[e] = 1;
+            d[e + 32..e + 40].copy_from_slice(&lba.to_le_bytes());
+            assert_eq!(head_len(&d), want, "entry {i} at {lba}");
+        }
+    }
 }

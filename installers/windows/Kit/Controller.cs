@@ -625,7 +625,7 @@ public sealed class Controller : IDisposable
         }
         Problem = r.Declined
             ? new Problem { Message = ElevatedWriter.DeclinedText, Declined = true }
-            : FromResult(r, r.Success ? "The drive was not confirmed as written." : null);
+            : FromResult(r, r.Success ? "The drive was not confirmed as written." : null, Notes);
         Raise();
     }
 
@@ -673,9 +673,14 @@ public sealed class Controller : IDisposable
         "Open the boot menu (F12 on Dell and Lenovo, F11 on MSI and ASRock, F8 on ASUS, F9 on HP) and pick the USB drive.",
     };
 
-    private static Problem FromResult(FlashResult r, string? fallbackMessage)
+    /// <param name="notes">What the helper logged, such as where the read back differed: part of what a person sends.</param>
+    private static Problem FromResult(FlashResult r, string? fallbackMessage, IReadOnlyList<string>? notes = null)
     {
         var details = new StringBuilder();
+        foreach (var note in notes ?? Array.Empty<string>())
+        {
+            details.AppendLine(note);
+        }
         string message;
         string hint;
         if (r.StartError is not null)

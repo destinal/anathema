@@ -1,7 +1,7 @@
 //! A UEFI boot entry for the new installation, as the firmware's own variables. An entry for the new boot partition is
 //! added (or the one already made for it found again, by label and partition id, and reused with its number and its
-//! place), made the next boot only (BootNext), and put at the END of the boot order: what the PC starts by itself stays
-//! what it was, ours is never first, and the PC's boot menu lists macOS. Nothing else in the order is moved, and no
+//! place), made the next boot only (BootNext), and put at the END of the boot order: ours is never put first, and the
+//! PC's boot menu lists macOS. Nothing else in the order is moved, and no
 //! other system's entry is removed or rewritten. The removable path on the boot partition stays the fallback when the
 //! firmware forgets the entry.
 //!
@@ -10,6 +10,11 @@
 //! for the drive by itself, and neither is safe to stand behind: ours would come before the fallback, and a firmware
 //! that makes its drive entry anew puts it behind ours (OVMF was seen doing that once). Either way macOS would become
 //! the default.
+//!
+//! Leaving the order alone does not keep what the PC starts by itself. The new boot partition has the removable path, so
+//! a drive that nothing could start from before can be started now, and a firmware that puts that drive (or its own
+//! entry for it) ahead of the other system's opens macOS from the second start on. Seen in OVMF with two drives, the
+//! other system behind the target and starting only through the removable path. The screens say so.
 
 use crate::gpt::SECTOR;
 use crate::model::BootEntry;

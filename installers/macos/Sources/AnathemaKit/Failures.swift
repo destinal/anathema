@@ -52,6 +52,8 @@ public enum FailureMessages {
                   "If your Mac asks whether Anathema may access files on a removable volume, choose Allow, then try again. If it doesn\u{2019}t ask, restart the Mac.", .tryAgain),
         "unmount": ("The USB drive couldn\u{2019}t be released.", "Close anything using it, then try again.", .tryAgain),
         "io": ("The USB drive couldn\u{2019}t be written.", "Try a different drive or USB port.", .chooseAnotherDrive),
+        "readback": ("What was read back from the USB drive is not what was written.",
+                     "It can be the drive, the port, or another program changing it. Try again, then another USB port or drive. The details say where it differs.", .tryAgain),
         "system-disk": ("That is the drive this Mac runs from.", "Choose another USB drive. Nothing was written.", .chooseAnotherDrive),
         "internal-disk": ("That drive is built into a computer, not a removable USB drive.",
                           "Choose another USB drive. Nothing was written.", .chooseAnotherDrive),

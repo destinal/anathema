@@ -968,7 +968,7 @@ fn boot_next(target: &Target, esp: &gpt::Entry, note: Note) {
     let option = efi::load_option(efi::LABEL, esp.number, esp.first, esp.last + 1 - esp.first, target.unique[0], efi::LOADER_PATH);
     let result = with_efivars(|vars| efi::add_entry(vars, &option, target.unique[0])).unwrap_or(BootEntry::None { why: "this PC did not start in UEFI mode".into() });
     match &result {
-        BootEntry::Listed { number } => note(&format!("UEFI boot entry Boot{number:04X} set for the next start and listed at the end of the boot order; nothing else in the order was changed and the PC's default is as it was")),
+        BootEntry::Listed { number } => note(&format!("UEFI boot entry Boot{number:04X} set for the next start and listed at the end of the boot order; nothing else in the order was changed (a firmware that puts this drive first may still start macOS by default)")),
         BootEntry::OnceOnly { number, why } => note(&format!("UEFI boot entry Boot{number:04X} set for the next start only; the boot order was not changed ({why})")),
         BootEntry::None { why } => note(&format!("no UEFI boot entry was added ({why}); choose the new drive in the PC's boot menu")),
     }

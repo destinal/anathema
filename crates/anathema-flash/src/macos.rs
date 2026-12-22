@@ -4,11 +4,11 @@
 //! Nothing counts before its SHA-256 matched the manifest built into this program: a block is checked before it goes
 //! into the cache file, the whole file before the drive is touched, each block again before it is written and after it
 //! is read back. The pack's head, without which the installer ignores it, and the partition table, without which it does
-//! not find it, are written last.
+//! not find it, are written last: the table once, and until then the drive has none.
 
 use crate::event::{Event, Failure, Sink};
 use crate::platform;
-use crate::write::{Target, Throttle, CHUNK};
+use crate::write::{write_first, Target, Throttle, CHUNK};
 use anathema_mediapack::{gpt, At, Block, Manifest, Pack, HEAD};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, SeekFrom};
@@ -350,41 +350,40 @@ impl PackCopy {
         gpt::drive_len(image_len, self.pack.manifest().pack_len)
     }
 
-    /// Puts the pack behind the image of `image_len` bytes that is on `d` and names it in the partition table.
-    /// `installer` is how that image begins (its own table), taken from the image file and not from the drive. Whatever
-    /// fails, the drive stays the installer it was, and the failure says so.
-    pub(crate) fn add_to(&mut self, d: &mut dyn Target, size: u64, image_len: u64, installer: &[u8], out: &mut dyn Sink) -> Result<(), Failure> {
-        let plain = |why: String| {
-            Failure::new(
+    /// Puts the pack behind the image of `image_len` bytes that is on `d`, and then writes the partition table that
+    /// names both. `installer` is the image's first part (its own table), taken from the image file and not from the
+    /// drive; its place on the drive is still zeros, so nothing on this computer sees a table during the copy. Whatever
+    /// fails, `installer` is written there, and the failure says whether that worked.
+    pub(crate) fn add_to(&mut self, d: &mut dyn Target, device: bool, size: u64, image_len: u64, installer: &[u8], out: &mut dyn Sink) -> Result<(), Failure> {
+        let Err(why) = self.copy_to(d, device, size, image_len, installer, out) else {
+            out.emit(Event::Log("the drive carries a copy of macOS".into()));
+            return Ok(());
+        };
+        Err(match write_first(d, device, installer, out) {
+            Ok(()) => Failure::new(
                 "macos",
                 format!("The copy of macOS could not be added ({why}). The drive is still a good installer, only without the copy."),
                 "Use it as it is, and the PC being installed downloads macOS itself. Or write the drive again.",
-            )
-        };
+            ),
+            Err(again) => Failure::new(
+                "macos-table",
+                format!("The copy of macOS could not be added ({why}), and the installer's partition table could not be written after it ({}). The drive does not start like this.", again.text),
+                "Write the drive again, without the copy of macOS. If it keeps failing, use another port or another stick.",
+            ),
+        })
+    }
+
+    fn copy_to(&mut self, d: &mut dyn Target, device: bool, size: u64, image_len: u64, installer: &[u8], out: &mut dyn Sink) -> Result<(), String> {
         let start = gpt::pack_start(image_len);
-        self.blocks_to(d, size, start, out).map_err(plain)?;
+        self.blocks_to(d, size, start, out)?;
 
         out.emit(Event::Step { id: "table", title: "Adding the copy to the partition table".into() });
-        let (front, back) = gpt::with_pack(installer, size, start, self.pack.manifest().pack_len, self.unique).map_err(plain)?;
-        // the second copy first: the installer's own table at the start does not point to the end of the drive, so
-        // nothing changes before the start is written
-        write_checked(d, size, size - gpt::BACK as u64, &back, "the partition table at the end of the drive").map_err(plain)?;
-        if let Err(why) = write_checked(d, size, 0, &front, "the partition table at the start of the drive") {
-            let again = write_checked(d, size, 0, installer, "the installer's partition table");
-            // what is on the drive decides, not whether the write said it worked
-            let back_as_it_was = d.to_start().and_then(|()| read_drive(d, size, 0, installer.len())).is_ok_and(|now| now == installer);
-            return Err(if back_as_it_was {
-                plain(why)
-            } else {
-                Failure::new(
-                    "macos-table",
-                    format!("The partition table could not be written ({why}), and the one the installer had could not be put back ({}).", again.err().unwrap_or_else(|| "it does not read back".into())),
-                    "Write the drive again, without the copy of macOS. If it keeps failing, use another drive.",
-                )
-            });
-        }
-        out.emit(Event::Log("the drive carries a copy of macOS".into()));
-        Ok(())
+        let table = installer.len().min(gpt::FRONT);
+        let (mut front, back) = gpt::with_pack(&installer[..table], size, start, self.pack.manifest().pack_len, self.unique)?;
+        front.extend_from_slice(&installer[table..]);
+        // the second copy first: the start is what makes the drive one with a table
+        write_checked(d, size, size - gpt::BACK as u64, &back, "the partition table at the end of the drive")?;
+        write_first(d, device, &front, out).map_err(|f| f.text)
     }
 
     fn blocks_to(&mut self, d: &mut dyn Target, size: u64, start: u64, out: &mut dyn Sink) -> Result<(), String> {
@@ -413,7 +412,7 @@ impl PackCopy {
         for b in &m.blocks {
             let data = read_drive(d, size, start + b.at, b.len as usize).map_err(|e| format!("reading back {}: {e}", name(b)))?;
             if !b.is_right(&data) {
-                return Err(format!("{} did not read back as written; the drive may be failing", name(b)));
+                return Err(format!("{} did not read back as written; it can be the stick, the USB port, or another program or Windows changing the drive", name(b)));
             }
             done += b.len as u64;
             if t.due() || done == total {
