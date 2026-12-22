@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Interactive Linux console for installing 27.3 onto one empty, dedicated drive."""
+import contextlib
+import fcntl
 import getpass
 import hashlib
 import json
@@ -13,6 +15,7 @@ import tempfile
 import threading
 import time
 import warnings
+import zlib
 
 HERE = Path(__file__).resolve().parent
 ASSETS = HERE / "assets"
@@ -214,6 +217,28 @@ def confirm_drive(d, seq):
     require(generation(d) == seq, "Drive was removed or replaced")
 
 
+BLKGETDISKSEQ = 0x80081280
+
+
+def confirm_open(f, seq):
+    """confirm_drive() for a drive that is already open: what is written through `f` afterwards goes to the drive that was
+    asked here, whatever its name stands for by then."""
+    number = bytearray(8)
+    fcntl.ioctl(f, BLKGETDISKSEQ, number)
+    require(str(int.from_bytes(number, sys.byteorder)) == seq, "Drive was removed or replaced")
+
+
+@contextlib.contextmanager
+def held(d, seq):
+    """Keeps the chosen drive open while the commands in the block change it. They open it by name again, and that is safe
+    in here: the kernel gives a drive's name (and those of its partitions) to another drive only when nobody has the old
+    one open any more. A drive plugged in meanwhile gets another name, so a command finds the chosen drive or none. Only
+    open for reading and not exclusively, so partition tools and cryptsetup can claim the drive and re-read its table."""
+    with open("/dev/" + d["name"], "rb") as f:
+        confirm_open(f, seq)
+        yield
+
+
 def select_disk(usb=False):
     live = live_disk() if usb else None
     candidates = [d for d in disks() if eligible(d, usb, live)]
@@ -281,10 +306,10 @@ def prepare(d, seq, root, usb=False):
     require(d in disks() and eligible(d, usb, live), "Drive changed, cancelled")
     require(ROOT_MIN <= root <= root_room(d), "Unexpected macOS size")
     path = blank(d)
-    confirm_drive(d, seq)
     # Reserve the final partitions before building. Keep them unbootable until verification.
-    run("sgdisk", "-o", "-n", "1:2048:+200M", "-t", "1:8300",
-        "-n", f"2:0:+{root // GIB}G", "-t", "2:8300", "-n", "3:0:0", "-t", "3:8309", path)
+    with held(d, seq):
+        run("sgdisk", "-o", "-n", "1:2048:+200M", "-t", "1:8300",
+            "-n", f"2:0:+{root // GIB}G", "-t", "2:8300", "-n", "3:0:0", "-t", "3:8309", path)
     run("udevadm", "settle")
     parts = [partition(path, i) for i in (1, 2, 3)]
     for dev, expected in zip(parts, (ESP, root, None)):
@@ -402,13 +427,94 @@ def new_numbers(t, reuse=None):
 
 
 def unchanged(before, after, removed=None):
-    """Every partition that was there is still there, identical, except the one (empty) partition we replace."""
+    """Every partition that was there is still there, identical, except the one (empty) partition we replace, and the
+    usable range of the table (first and last usable LBA) is as it was."""
     now = {p["num"]: p for p in after["parts"]}
-    return all(now.get(p["num"]) == p for p in before["parts"] if p["num"] != removed)
+    return (before["first"] == after["first"] and before["last"] == after["last"]
+            and all(now.get(p["num"]) == p for p in before["parts"] if p["num"] != removed))
+
+
+def protective_mbr(sector):
+    """True for a pure protective MBR: signature 55AA, exactly one partition entry, of type 0xEE, and nothing else
+    (a hybrid MBR also lists real partitions, which sgdisk would silently drop when it saves)."""
+    if len(sector) != SECTOR or sector[510:512] != b"\x55\xaa":
+        return False
+    entries = [sector[446 + 16 * i:462 + 16 * i] for i in range(4)]
+    return entries[0][4] == 0xEE and all(e == bytes(16) for e in entries[1:])
+
+
+def read_sector0(path):
+    with open(path, "rb") as f:
+        return f.read(SECTOR)
+
+
+def put_back_sector0(path, seq, sector0):
+    if read_sector0(path) != sector0:
+        # Another drive would differ there too, so this handle is asked as well.
+        with open(path, "r+b", buffering=0) as f:
+            confirm_open(f, seq)
+            f.write(sector0)
+            os.fsync(f.fileno())
+        require(read_sector0(path) == sector0, "Sector 0 changed and could not be restored. Stopping.")
+        note("sector 0 was rewritten by the partition tool and has been restored")
+
+
+def change_table(d, seq, sector0, *changes):
+    """sgdisk on a drive whose sector 0 stays `sector0`, as it was before the install: other systems' boot code, and their
+    protective entry byte for byte, also where sgdisk would write another size. sgdisk rewrites it each time it saves, so
+    every change of a table that is kept goes through here."""
+    path = "/dev/" + d["name"]
+    with held(d, seq):
+        require(read_sector0(path) == sector0, "Something else changed sector 0 of the drive during the install. "
+                "It was left as it is now, and nothing more was changed. Stopping.")
+        try:
+            run("sgdisk", *changes, path)
+        except BaseException as err:  # it may have written before it failed, or before Ctrl-C
+            try:
+                put_back_sector0(path, seq, sector0)
+            except Exception as also:
+                raise RuntimeError(f"{str(err) or type(err).__name__} After that, sector 0 could not be checked or put back: {also}") from err
+            raise
+        put_back_sector0(path, seq, sector0)
+
+
+def table_problem(path):
+    """Why the partition table of this drive must not be changed, or None. sgdisk writes the backup copy of the table to
+    the very end of the drive. On a RAID member, or any drive whose table ends earlier, something else may live there."""
+    other = set(output("wipefs", "--no-act", "--noheadings", "--output", "TYPE", path).split()) - {"gpt", "PMBR"}
+    if other:
+        return f"the drive itself carries a signature ({', '.join(sorted(other))}), for example as a member of a RAID"
+    with open(path, "rb") as f:
+        last = f.seek(0, 2) // SECTOR - 1
+
+        def copy(lba):
+            """The header at `lba` and its entries, without the fields that differ between the copies; None if damaged."""
+            f.seek(lba * SECTOR)
+            h = f.read(SECTOR)
+            if len(h) != SECTOR or h[:8] != b"EFI PART":
+                return None
+            u32, u64 = (lambda at: int.from_bytes(h[at:at + 4], "little")), (lambda at: int.from_bytes(h[at:at + 8], "little"))
+            size, length = u32(12), u32(80) * u32(84)
+            if not 92 <= size <= SECTOR or not 0 < length <= MIB or u64(24) != lba \
+                    or zlib.crc32(h[:16] + bytes(4) + h[20:size]) != u32(16):
+                return None
+            f.seek(u64(72) * SECTOR)
+            entries = f.read(length)
+            return (u64(32), h[40:72], h[80:88], entries) if zlib.crc32(entries) == u32(88) else None
+
+        front, back = copy(1), copy(last)
+    if front is None:
+        return "the partition table is damaged"
+    if back is None or front[0] != last:
+        return ("the backup of the partition table is not at the end of the drive (a member of a RAID, a copy of a smaller "
+                "drive, or damage)")
+    if back[0] != 1 or front[1:] != back[1:]:
+        return "the two copies of the partition table differ"
+    return None
 
 
 def beside_candidates(disk_list, live=None, blank_check=None):
-    """(disk, table, regions) for each internal GPT disk with usable free space or an empty partition."""
+    """(disk, its generation, table, regions) for each internal GPT disk with usable free space or an empty partition."""
     found = []
     for d in disk_list:
         if not (d["type"] == "disk" and d["tran"] in ("nvme", "sata", "ata") and not d["rm"] and not d["hotplug"]
@@ -416,10 +522,17 @@ def beside_candidates(disk_list, live=None, blank_check=None):
                 and d["pttype"] == "gpt" and d["name"] != live
                 and re.fullmatch(r"(sd[a-z]+|nvme\d+n\d+)", d["name"])):
             continue
+        # taken now, before anyone chooses: a drive that comes in its place while the list is on the screen has another one
+        seq = generation(d)
         t = gpt("/dev/" + d["name"])
         regions = free_regions(t) + (empty_partitions(t, lambda n, d=d: blank_check(d, n)) if blank_check else [])
-        if regions:
-            found.append((d, t, regions))
+        if not regions:
+            continue
+        problem = f"the drive is marked as {d['fstype']}" if d["fstype"] else table_problem("/dev/" + d["name"])
+        if problem:
+            print(f"  {d['name']}   {d['model']}   serial ending {d['serial'].strip()[-6:]}   Not offered: {problem}.")
+            continue
+        found.append((d, seq, t, regions))
     return found
 
 
@@ -449,22 +562,28 @@ def kept_listing(d, t, region):
 
 def prepare_beside(d, seq, region, root):
     """Add our three partitions inside `region`. Existing entries are never rewritten, moved or resized: only
-    an empty partition the user picked is replaced. Returns the device names and the numbers used."""
+    an empty partition the user picked is replaced. Returns the device names, the numbers used and sector 0 as it was."""
     path = "/dev/" + d["name"]
     confirm_drive(d, seq)
+    problem = table_problem(path)
+    require(not problem, f"{d['name']} was not touched: {problem}.")
     before = gpt(path)
-    again = free_regions(before) + [r for r in [region] if r["partition"]]
-    require(any(r["start"] == region["start"] and r["sectors"] == region["sectors"] for r in again),
-            "The disk changed, cancelled")
+    mbr = read_sector0(path)
+    require(protective_mbr(mbr), "This disk has a hybrid or unusual MBR in sector 0, which would be rewritten. Not touching it.")
+    # the chosen space as the table has it now, not as it was listed
+    again = free_regions(before) + empty_partitions(before, lambda n: n == region["partition"])
+    require(region in again, "The disk changed, cancelled")
     if region["partition"]:
         require(partition_is_blank(d, region["partition"]), "The partition is not empty any more")
     require(ROOT_MIN <= root <= root_room({"size": region["sectors"] * SECTOR}), "Unexpected macOS size")
     esp, mac, scratch = plan_layout(region, root)
     nums = new_numbers(before, region["partition"])
-    cmd = ["sgdisk"] + (["-d", str(region["partition"])] if region["partition"] else [])
+    changes = ["-d", str(region["partition"])] if region["partition"] else []
     for n, (a, b), name in zip(nums, (esp, mac, scratch), ("Anathema EFI", "Anathema macOS", "Anathema build")):
-        cmd += ["-n", f"{n}:{a}:{b}", "-t", f"{n}:8300", "-c", f"{n}:{name}"]
-    run(*cmd, path)
+        changes += ["-n", f"{n}:{a}:{b}", "-t", f"{n}:8300", "-c", f"{n}:{name}"]
+    # The table and the empty partition were read since the check above. On a kernel that cannot say which drive is open,
+    # this stops here and not with the table already changed.
+    change_table(d, seq, mbr, *changes)
     run("udevadm", "settle")
     sp.run(["partx", "--add", path], check=False, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
     run("udevadm", "settle")
@@ -476,25 +595,28 @@ def prepare_beside(d, seq, region, root):
     for dev, expected in zip(parts, (ESP, root, None)):
         length = int(output("blockdev", "--getsize64", dev))
         require(length == expected if expected else length >= SCRATCH - 4 * GIB, "Unexpected partition size")
-    return parts, nums
+    return parts, nums, mbr
 
 
 def select_beside():
     found = beside_candidates(disks(), live_disk_or_none(), partition_is_blank)
     require(found, f"No internal GPT disk has at least {MIN_REGION // GIB + 1} GiB of free space or an empty partition.")
     options = []
-    for d, t, regions in found:
+    for d, seq, t, regions in found:
         for r in regions:
-            options.append((d, t, r))
-    for n, (d, t, r) in enumerate(options, 1):
+            options.append((d, seq, t, r))
+    for n, (d, seq, t, r) in enumerate(options, 1):
         what = (f"empty partition {r['partition']}" if r["partition"] else "free space")
         print(f"  {n}  {d['name']}  {d['model']}  {what}, {r['sectors'] * SECTOR // GIB} GiB at sector {r['start']}")
     pick = input("Where to install (number, Enter cancels) > ").strip()
     require(pick.isdigit() and 1 <= int(pick) <= len(options), "Nothing selected")
-    d, t, r = options[int(pick) - 1]
+    d, seq, t, r = options[int(pick) - 1]
+    require(protective_mbr(read_sector0("/dev/" + d["name"])),
+            f"{d['name']} has a hybrid or unusual MBR in sector 0 (for example for a BIOS-booting Linux). Writing the "
+            "partition table would rewrite it, so this disk is not touched.")
     print(f"\nKept exactly as they are on {d['name']}:")
     print("\n".join(kept_listing(d, t, r)) or "  (nothing)")
-    return d, t, r
+    return d, seq, r
 
 
 def live_disk_or_none():
@@ -546,9 +668,9 @@ def populate(efi, out, disk, seq):
     run("mkfs.fat", "-F", "32", "-h", "2048", "-n", "ESP", fat)
     run("mcopy", "-s", "-i", fat, tree / "EFI", tree / "anathema", "::/")
     print("Writing and verifying the boot partition. Do not interrupt.")
-    confirm_drive(disk, seq)
     t = time.monotonic()
-    copy_verified(fat, efi, ESP)
+    with held(disk, seq):
+        copy_verified(fat, efi, ESP)
     note(f"boot partition written and read back in {time.monotonic() - t:.0f} s")
 
 
@@ -559,11 +681,12 @@ def install(usb=False, tail=False, beside=False):
     region = None
     if tail:
         disk, target = tail_target()
+        seq = generation(disk)
     elif beside:
-        disk, _table, region = select_beside()
+        disk, seq, region = select_beside()
     else:
         disk = select_disk(usb)
-    seq = generation(disk)
+        seq = generation(disk)
     print("This experimental system relaxes macOS security checks. Use a disposable PC.")
     if beside:
         print("Only the chosen free space (or empty partition) is used. Other partitions are not touched.")
@@ -599,16 +722,23 @@ def install(usb=False, tail=False, beside=False):
         print(f"Erase {disk['model']} ({disk['size'] // GIB} GiB), including all data. macOS gets {root // GIB} GiB.")
     require(input(f"Type {phrase} to begin > ") == phrase, "Cancelled")
     if beside:
-        (efi, apfs, scratch), nums = prepare_beside(disk, seq, region, root)
+        (efi, apfs, scratch), nums, sector0 = prepare_beside(disk, seq, region, root)
     elif tail:
         (efi, apfs, scratch), nums = prepare_tail(disk, target, seq, root)
     else:
         efi, apfs, scratch = prepare(disk, seq, root, usb)
         nums = (1, 2, 3)
+    if not beside:  # beside other systems it is the one from before the first change
+        with held(disk, seq):
+            sector0 = read_sector0("/dev/" + disk["name"])
     WORK.mkdir(mode=0o700, exist_ok=True)
-    run("cryptsetup", "open", "--type", "plain", "--cipher", "aes-xts-plain64",
-        "--key-size", "512", "--key-file", "-", scratch, "ana-build", input=os.urandom(64))
+    with held(disk, seq):
+        run("cryptsetup", "open", "--type", "plain", "--cipher", "aes-xts-plain64",
+            "--key-size", "512", "--key-file", "-", scratch, "ana-build", input=os.urandom(64))
     try:
+        # opening writes nothing, mkfs does: look again. From here to its closing the build area holds the drive as
+        # held() does, so the engine can write to its partition by name, hours after the check before it.
+        confirm_drive(disk, seq)
         run("mkfs.ext4", "-q", "-m", "0", "-E", "nodiscard", MAPPER)
         run("mount", "-o", "nodev,nosuid", MAPPER, WORK)
         try:
@@ -630,9 +760,9 @@ def install(usb=False, tail=False, beside=False):
             run("umount", WORK)
     finally:
         run("cryptsetup", "close", "ana-build")
-    confirm_drive(disk, seq)
     first, second, last = map(str, nums)
-    run("sgdisk", "-d", last, "-t", second + ":af0a", "-t", first + ":ef00", "/dev/" + disk["name"])
+    change_table(disk, seq, sector0, "-d", last, "-t", second + ":af0a", "-t", first + ":ef00")
+    run("udevadm", "settle")
     run("sync")
     if not (usb or tail):
         boot_entry("/dev/" + disk["name"], nums[0])
