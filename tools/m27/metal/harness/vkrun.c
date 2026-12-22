@@ -205,7 +205,7 @@ int main(int argc, char **argv)
 	struct buf cbuf = {0};
 	if (constfile) {
 		size_t cs = 0;
-		uint8_t *cd = mf_read(".", constfile, &cs);
+		uint8_t *cd = mf_read(constfile[0] == '/' ? "" : ".", constfile, &cs); // mf_read joins DIR/NAME
 		if (!cd) { fprintf(stderr, "vkrun: cannot read %s\n", constfile); return 2; }
 		cbuf = mkbuf(cs);
 		memcpy(cbuf.map, cd, cs);

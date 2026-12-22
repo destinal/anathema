@@ -13,6 +13,8 @@
 //   tgmem SLOT BYTES                  setThreadgroupMemoryLength:atIndex:
 //   ptr DST DSTOFF SRC SRCOFF         before the dispatch: write the GPU address of buffer SRC + SRCOFF (8 bytes) into
 //                                     buffer DST at byte DSTOFF (pointers in memory, 03-T1-29)
+// KIND f32u and f16u compare with a tolerance of TOL units in the last place of want; two results below the smallest
+// normal number are equal (GPUs flush denormals)
 // KIND f32r compares floats with a relative tolerance: |got - want| <= TOL * max(1, |want|)
 #pragma once
 #include <stdint.h>
@@ -137,19 +139,33 @@ static double mf_half(uint16_t h)
 	return s ? -v : v;
 }
 
+// TOL units in the last place of want: MANT mantissa bits, EMIN the exponent of the smallest normal number
+static int mf_ulp(double x, double y, double tol, int mant, int emin)
+{
+	if (mf_feq(x, y, 0)) return 1;
+	if (x != x || y != y || isinf(x) || isinf(y)) return 0;
+	double tiny = ldexp(1, emin);
+	if (fabs(x) <= tiny && fabs(y) <= tiny) return 1;
+	int e;
+	frexp(fabs(y) < tiny ? tiny : y, &e);
+	return fabs(x - y) <= tol * ldexp(1, e - 1 - mant);
+}
+
 // compares one output; prints the first mismatches; returns the number of mismatching elements
 static long mf_compare(const struct mf_buffer *bf, const uint8_t *got, const char *label)
 {
 	long bad = 0;
 	size_t n = bf->want_size < bf->size ? bf->want_size : bf->size;
 	const char *k = bf->kind;
-	size_t es = !strcmp(k, "f16") ? 2 : (!strcmp(k, "i64") || !strcmp(k, "u64")) ? 8 : !strcmp(k, "bytes") ? 1 : 4;
+	size_t es = !strncmp(k, "f16", 3) ? 2 : (!strcmp(k, "i64") || !strcmp(k, "u64")) ? 8 : !strcmp(k, "bytes") ? 1 : 4;
 	for (size_t i = 0; i + es <= n; i += es) {
 		int ok;
 		double x = 0, y = 0;
 		if (!strcmp(k, "f32")) { float a, b; memcpy(&a, got + i, 4); memcpy(&b, bf->want + i, 4); x = a; y = b; ok = mf_feq(x, y, bf->tol); }
 		else if (!strcmp(k, "f32r")) { float a, b; memcpy(&a, got + i, 4); memcpy(&b, bf->want + i, 4); x = a; y = b; ok = mf_feq(x, y, bf->tol * (fabs(y) > 1 ? fabs(y) : 1)); }
 		else if (!strcmp(k, "f16")) { uint16_t a, b; memcpy(&a, got + i, 2); memcpy(&b, bf->want + i, 2); x = mf_half(a); y = mf_half(b); ok = mf_feq(x, y, bf->tol); }
+		else if (!strcmp(k, "f32u")) { float a, b; memcpy(&a, got + i, 4); memcpy(&b, bf->want + i, 4); x = a; y = b; ok = mf_ulp(x, y, bf->tol, 23, -126); }
+		else if (!strcmp(k, "f16u")) { uint16_t a, b; memcpy(&a, got + i, 2); memcpy(&b, bf->want + i, 2); x = mf_half(a); y = mf_half(b); ok = mf_ulp(x, y, bf->tol, 10, -14); }
 		else if (!strcmp(k, "i32")) { int32_t a, b; memcpy(&a, got + i, 4); memcpy(&b, bf->want + i, 4); x = a; y = b; ok = mf_feq(x, y, bf->tol); }
 		else if (!strcmp(k, "i64") || !strcmp(k, "u64")) { uint64_t a, b; memcpy(&a, got + i, 8); memcpy(&b, bf->want + i, 8); x = (double)a; y = (double)b; ok = a == b; }
 		else { ok = !memcmp(got + i, bf->want + i, es); uint32_t a = 0, b = 0; memcpy(&a, got + i, es); memcpy(&b, bf->want + i, es); x = a; y = b; }
