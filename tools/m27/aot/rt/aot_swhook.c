@@ -10,6 +10,7 @@
 #include "aot_swlayout.h"
 #include "aot_swtypes.h"
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,7 +72,21 @@ typedef struct { const void *md; u64 state; } md_resp;
 typedef struct { const char *s; size_t n; } name_t;
 static md_resp (*assoc_type)(size_t req, const void *wt, const void *self, const void *base, const void *which);
 static name_t (*type_name)(const void *md, _Bool qualified);
-static int verbose;
+static int verbose; // M27AOT_SWIFT_LAYOUT=v: each refused type once; vv: every conversion; a c after it: on the console too
+static int console = -1;
+static void say(const char *what, const void *md, int n) {
+    static const void *said[1024];
+    if (verbose < 2) {
+        const void **s = &said[((uintptr_t)md >> 4 ^ (uintptr_t)md >> 14) & 1023];
+        if (__atomic_exchange_n(s, md, __ATOMIC_RELAXED) == md) return;
+    }
+    char b[1024];
+    name_t t = type_name(md, 1);
+    int k = snprintf(b, sizeof b, "m27aot swift[%s:%d]: %s (%d) %.*s\n", aot_name, (int)getpid(), what, n, (int)(t.n > 800 ? 800 : t.n), t.s);
+    if (k > (int)sizeof b - 1) k = sizeof b - 1;
+    write(2, b, (size_t)k);
+    if (console >= 0) write(console, b, (size_t)k);
+}
 
 static int listed(const uint32_t *l, size_t n, u32 h) {
     size_t lo = 0;
@@ -106,7 +121,7 @@ static int owner(const void *desc, const void *md) {
         if (!depth) h = (h ^ (u8)ch) * 0x01000193;
     }
     int r = nm.n > 4 && !memcmp(nm.s, "__C.", 4) ? SWL_FROZEN : LISTED(swt_frozen, h) ? SWL_FROZEN : LISTED(swt_resilient, h) ? SWL_RESILIENT : SWL_UNKNOWN;
-    if (verbose > 1) fprintf(stderr, "m27aot swift: owner of %.*s: %d\n", (int)nm.n, nm.s, r);
+    if (verbose && r == SWL_UNKNOWN) say("no known layout", md, r);
     return r;
 }
 
@@ -139,7 +154,7 @@ static void trial(int on) { CTRY(aot_cpu()) = (u64)on; }
 
 static int off(void) {
     const char *e = getenv("M27AOT_SWIFT_LAYOUT");
-    if (e) { verbose = e[0] == 'v' ? 1 + (e[1] == 'v') : 0; return e[0] == '0'; }
+    if (e) { verbose = e[0] == 'v' ? 1 + (e[1] == 'v') : 0; if (strchr(e, 'c')) console = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC); return e[0] == '0'; }
     char b[1024];
     size_t n = sizeof b - 1;
     if (sysctlbyname("kern.bootargs", b, &n, NULL, 0)) return 0;
@@ -160,9 +175,7 @@ static void start(void) {
 
 static void refused(const void *md, int why) {
     count(N_REFUSED);
-    if (!verbose) return;
-    name_t n = type_name(md, 1);
-    fprintf(stderr, "m27aot swift: refused (%d) %.*s\n", why, (int)n.n, n.s);
+    if (verbose) say("refused", md, why);
 }
 // v from one layout to the other, in place
 static void convert(const void *md, void *v, int from) {
@@ -171,7 +184,7 @@ static void convert(const void *md, void *v, int from) {
     if (swl_convert(&env, t, v, from, !from) == SWL_REFUSED) refused(md, swl_reason(t));
     else {
         count(N_CONVERTED);
-        if (verbose > 1) { name_t n = type_name(md, 1); fprintf(stderr, "m27aot swift: converted to %s %.*s\n", from ? "arm64" : "x86_64", (int)n.n, n.s); }
+        if (verbose > 1) say(from ? "converted to arm64" : "converted to x86_64", md, 0);
     }
 }
 

@@ -55,6 +55,9 @@ pub fn find(m: &Macho, is_fn: impl Fn(u64) -> bool) -> Doors {
             // same arguments: then the runtime looks up which one it is for the type at hand.
             let copies = |k: u64| k < 6 && k != 1 || k == COPIES;
             if *e != (conf, kind) {
+                if !(copies(e.1) && copies(kind)) && e.1 != MIXED {
+                    eprintln!("m27aot: {f:#x} serves as different witnesses ({}, {kind}), it can't convert values", e.1);
+                }
                 *e = (0, if copies(e.1) && copies(kind) { COPIES } else { MIXED });
             }
         }
@@ -105,9 +108,6 @@ pub fn find(m: &Macho, is_fn: impl Fn(u64) -> bool) -> Doors {
                 add(f, c, SIG + k as u64);
             }
         }
-    }
-    for f in at.iter().filter(|e| e.1 .1 == MIXED).map(|e| e.0) {
-        eprintln!("m27aot: {f:#x} serves as different witnesses, it can't convert values");
     }
     at.retain(|_, e| e.1 != MIXED);
     while at.len() > 0xffff {
