@@ -585,8 +585,8 @@ Id Translator::floatMath(const std::string &op, Type *t, const std::vector<Id> &
 		Id xd = b.op(spv::OpFConvert, D, {x()});
 		Id r = fop(spv::OpFDiv, D, {one, b.op(spv::OpExtInst, D, {b.glsl450(), 31 /* Sqrt */, xd})});
 		r = b.op(spv::OpFConvert, ty(), {r});
-		// zeros (+-inf) and negative numbers (NaN) said outright: Intel gave 0 for rsqrt(-1)
-		return sel(b.op(spv::OpFOrdEqual, bt(), {x(), F(0.0)}), fop(spv::OpFDiv, ty(), {F(1.0), x()}), sel(lt(x(), F(0.0)), F(NAN), r));
+		// zeros (+-inf), negative numbers and NaN said outright: Intel gave 0 for rsqrt(-1)
+		return sel(b.op(spv::OpFOrdEqual, bt(), {x(), F(0.0)}), fop(spv::OpFDiv, ty(), {F(1.0), x()}), sel(b.op(spv::OpFOrdGreaterThan, bt(), {x(), F(0.0)}), r, F(NAN)));
 	}
 	if (op == "rsqrt") return glsl(InverseSqrt, {x()});
 	if (op == "floor") return glsl(Floor, {x()});

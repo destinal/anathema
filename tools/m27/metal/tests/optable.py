@@ -55,7 +55,7 @@ for t in ("f32", "f16"):
     op(t + "_fmax3", p + "fmax3(a, b, c)", f"air.fmax3.{t}", t, [t] * 3, 0, "nonan")
     op(t + "_fmedian3", p + "fmedian3(a, b, c)", f"air.fmedian3.{t}", t, [t] * 3, 0, "nonan")
 op("f32_ldexp", "ldexp(a, b)", "air.ldexp.f32", "f32", ["f32", "i32"], 0, "ldexp")
-op("v4_dot", "dot(a, b)", "air.dot.v4f32", "f32", ["v4f32", "v4f32"], 64, "unit")
+op("v4_dot", "dot(a, b)", "air.dot.v4f32", "f32", ["v4f32", "v4f32"], 1024, "unit") # the products cancel
 op("v4_length", "length(a)", "air.length.v4f32", "f32", ["v4f32"], 8, "unit")
 op("v4_normalize", "normalize(a)", "air.normalize.v4f32", "v4f32", ["v4f32"], 8, "unit")
 # integers, every width
