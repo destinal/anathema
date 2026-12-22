@@ -171,7 +171,7 @@ mod uefi_app {
         let threads = if max >= 0x8000_0008 { (__cpuid(0x8000_0008).ecx & 0xff) + 1 } else { 1 };
         let per_core = if max >= 0x8000_001e { (__cpuid(0x8000_001e).ebx >> 8 & 0xff) + 1 } else { 1 };
         // leaf 0x8000001d lists the caches like intel's leaf 4: take the one of the highest level
-        let (mut level, mut llc) = (0, 1);
+        let (mut level, mut llc) = (0, 0);
         if max >= 0x8000_001d {
             for i in 0..8 {
                 let eax = __cpuid_count(0x8000_001d, i).eax;

@@ -40,3 +40,11 @@ fn flat_topology_is_one_core_one_thread() {
     let p = amd_topology_patches(&AmdTopology::FLAT);
     assert_eq!(p.iter().filter(|x| x.replace.starts_with(&[0xb8, 1, 0, 1, 0])).count(), 2);
 }
+
+// qemu -cpu Haswell-noTSX -smp 4 on a ryzen: amd vendor, but no cpuid leaf 0x8000001d. the kernel divided by zero in
+// cpu_thread_alloc (cpu_threads.c:201) when it was told 4 cores
+#[test]
+fn no_cache_leaf_means_one_package_per_thread() {
+    assert_eq!(amd_topology(4, 1, 0), AmdTopology::FLAT);
+    assert_eq!(amd_topology(16, 2, 0), AmdTopology::FLAT);
+}

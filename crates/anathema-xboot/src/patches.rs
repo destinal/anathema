@@ -242,8 +242,13 @@ impl AmdTopology {
 
 /// Makes the counts consistent, so that none of the kernel's divisions can give zero.
 /// `threads`: CPUID 80000008 ECX[7:0]+1. `per_core`: 8000001E EBX[15:8]+1. `llc`: 8000001D EAX[25:14]+1 of the
-/// highest cache level.
+/// highest cache level, 0 when the processor has no such leaf (QEMU's Intel models on an AMD host). The kernel then
+/// finds no cache and counts one core per package whatever is patched in, and any larger count here makes its
+/// `maxSharingLLC / nPThreadsPerCore` a division by zero: every logical processor has to be its own package.
 pub fn amd_topology(threads: u32, per_core: u32, llc: u32) -> AmdTopology {
+    if llc == 0 {
+        return AmdTopology::FLAT;
+    }
     let threads = threads.max(1);
     let per_core = if threads % per_core.max(1) == 0 { per_core.max(1) } else { 1 };
     let llc = llc.clamp(1, threads);
