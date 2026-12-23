@@ -26,11 +26,11 @@ pub(super) struct Inside {
 }
 
 /// Would the instruction leave the loop, or does it want the registers in cpu_t?
-fn stays(n: &Names, ins: &Insn) -> bool {
+fn stays(fpsr: bool, ins: &Insn) -> bool {
     use Insn::*;
     match *ins {
         Bl { .. } | Br { .. } | Blr { .. } | Ret { .. } | Eret | Exc { .. } | Crypto { .. } | Mrs { .. } | Msr { .. } | MsrImm { .. } | Sys { .. } | Unsup(_) => false,
-        VInterp { word } => !n.fpsr && whole::has_form(word),
+        VInterp { word } => !fpsr && whole::has_form(word),
         _ => true,
     }
 }
@@ -58,8 +58,7 @@ pub(super) fn target(a: u64, ins: &Insn) -> Option<u64> {
 }
 
 /// The largest such loops of a unit, none inside another
-pub(super) fn regions(lf: &Lifter, n: &Names, u: &Unit) -> Vec<Region> {
-    let p = lf.p;
+pub(super) fn regions(p: &Program, u: &Unit, fpsr: bool) -> Vec<Region> {
     // (in Go programs a signal handler may read the registers in the middle of a loop, and calls resume at any label)
     if p.go {
         return vec![];
@@ -79,7 +78,7 @@ pub(super) fn regions(lf: &Lifter, n: &Names, u: &Unit) -> Vec<Region> {
         }
     }
     // an instruction that ends any region, by its address: the last one before each
-    let bad: BTreeSet<u64> = u.addrs.iter().copied().filter(|a| !stays(n, &p.insns[a].1)).collect();
+    let bad: BTreeSet<u64> = u.addrs.iter().copied().filter(|a| !stays(fpsr, &p.insns[a].1)).collect();
     let mut gap = BTreeSet::new();
     for w in u.addrs.windows(2) {
         if w[1] != w[0] + 4 {
@@ -169,5 +168,46 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             let r = &self.regions[i.at];
             t < r.head || t > r.last
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BLR_X8: u32 = 0xd63f_0100;
+    const RET: u32 = 0xd65f_03c0;
+    const SUB_X0: u32 = 0xd100_0400; // sub x0, x0, #1
+    const LDR_W1: u32 = 0xb840_4441; // ldr w1, [x2], #4
+    const FADD_V3: u32 = 0x4e24_d423; // fadd v3.4s, v1.4s, v4.4s
+    const CODE: u64 = 0x1_0000_0100;
+
+    fn b(words: i64) -> u32 {
+        0x1400_0000 | (words as u32 & 0x03ff_ffff)
+    }
+    fn cbnz_x0(words: i64) -> u32 {
+        0xb500_0000 | ((words as u32 & 0x7ffff) << 5)
+    }
+    /// (head, last, entered) as indices into the code, and the masks
+    fn of(code: &[u32]) -> Vec<(u64, u64, Vec<u64>, u64, u32)> {
+        let m = crate::cfg::tests::image(code);
+        let p = Program::build(&m);
+        let at = |a: u64| (a - CODE) / 4;
+        p.units.iter().flat_map(|u| regions(&p, u, false)).map(|r| (at(r.head), at(r.last), r.entered.iter().map(|&a| at(a)).collect(), r.wmask, r.vwrite)).collect()
+    }
+
+    #[test]
+    fn a_loop_next_to_a_call() {
+        assert_eq!(of(&[BLR_X8, SUB_X0, LDR_W1, FADD_V3, cbnz_x0(-3), RET]), [(1, 4, vec![], 0b111, 1 << 3)]);
+        // started in the middle, at its test
+        assert_eq!(of(&[BLR_X8, b(2), SUB_X0, LDR_W1, cbnz_x0(-2), RET]), [(2, 4, vec![3], 0b111, 0)]);
+    }
+
+    #[test]
+    fn a_loop_with_a_call_is_none_but_the_one_inside_it_is() {
+        assert_eq!(of(&[SUB_X0, BLR_X8, cbnz_x0(-2), RET]), []);
+        assert_eq!(of(&[BLR_X8, SUB_X0, LDR_W1, cbnz_x0(-1), cbnz_x0(-4), RET]), [(2, 3, vec![], 0b110, 0)]);
+        // without a call in either, the outer one has both
+        assert_eq!(of(&[BLR_X8, SUB_X0, LDR_W1, cbnz_x0(-1), cbnz_x0(-3), RET]), [(1, 4, vec![], 0b111, 0)]);
     }
 }

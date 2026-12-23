@@ -18,7 +18,7 @@ use crate::decode::{Addr, AtomOp, BarKind, Ext, ExcKind, FOp, IOp, Insn, LogOp, 
 use crate::lift::Lifter;
 use crate::macho::Macho;
 use cranelift_codegen::control::ControlPlane;
-use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::condcodes::{CondCode, FloatCC, IntCC};
 use cranelift_codegen::ir::types::*;
 use cranelift_codegen::ir::{
     self, AbiParam, AtomicRmwOp, Block, ExtFuncData, ExternalName, FuncRef, GlobalValue, GlobalValueData, InstBuilder,
@@ -469,7 +469,7 @@ fn lift_fn(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilderCo
     // way. All 32 were loaded and stored at every entry and exit, which made a small callback (a qsort comparator)
     // move half a kilobyte through memory per call.
     let (mut vread, mut vwrite) = (0u32, 0u32);
-    let mut regions = if std::env::var("M27AOT_CL_MODE").as_deref() == Ok("ebb") { vec![] } else { loops::regions(lf, n, u) };
+    let mut regions = if std::env::var("M27AOT_CL_MODE").as_deref() == Ok("ebb") { vec![] } else { loops::regions(lf.p, u, n.fpsr) };
     for _ in 0..4 {
         let (f, wrote, touched, vr, vw, grew) = lift_once(lf, n, u, fbc, wmask, fl, vread, vwrite, fc, fma3, &mut regions)?;
         if !grew && wrote & !wmask == 0 && touched == fl && vr & !vread == 0 && vw & !vwrite == 0 {
@@ -1332,6 +1332,13 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     // ---- conditions and flags
 
     fn not(&mut self, v: Value) -> Value {
+        // of an integer comparison: the opposite one, which a branch takes as it is
+        let d = &self.b.func.dfg;
+        if let ir::ValueDef::Result(i, _) = d.value_def(v) {
+            if let ir::InstructionData::IntCompare { opcode: ir::Opcode::Icmp, args, cond } = d.insts[i] {
+                return self.b.ins().icmp(cond.complement(), args[0], args[1]);
+            }
+        }
         self.b.ins().bxor_imm(v, 1)
     }
     fn cond(&mut self, cc: u8) -> Value {
