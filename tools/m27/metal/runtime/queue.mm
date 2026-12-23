@@ -660,6 +660,7 @@ static FrameTimes *frameTimes(AnaVk *vk)
 	std::vector<AnaAlloc> _uploads;
 	uint64_t _uploadUsed;
 	std::vector<AnaMemRef> _keep;
+	const void *_lately[64]; // see keptLately:
 	NSMutableArray *_objects;
 	NSMutableSet *_noCopy;
 	NSMutableArray *_scheduledHandlers, *_completedHandlers;
@@ -924,8 +925,19 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	return _uploads.back().addr + at;
 }
 
+// true when p was among the last objects kept: a command buffer names the same few again for every draw, and each entry
+// costs an atomic count now and another when it goes. What is remembered is alive (it is kept), so no address is reused.
+- (BOOL)keptLately:(const void *)p
+{
+	const void *&at = _lately[((uintptr_t)p >> 4) * 0x9e3779b97f4a7c15ull >> 58];
+	if (at == p) return YES;
+	at = p;
+	return NO;
+}
 - (void)keepBuffer:(AnaBuffer *)b
 {
+	if ([self keptLately:_retained ? (__bridge const void *)b : (const void *)b.mem.get()]) // what this list keeps: b itself or only its memory
+		return;
 	if ([b takeNeedsZero]) // a new Private buffer: zero before any segment of this command buffer (R4.3.6)
 		_vk->vkCmdFillBuffer([self prologueCb], b.mem->a.buf, 0, VK_WHOLE_SIZE, 0);
 	_keep.push_back(b.mem); // the Vulkan memory lives until completion, even unretained (R4.6.2)
@@ -936,7 +948,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 }
 - (void)keepObject:(id)o
 {
-	if (o && _retained) [_objects addObject:o];
+	if (o && _retained && ![self keptLately:(__bridge void *)o]) [_objects addObject:o];
 }
 - (void)encoderEnded { _encoderOpen = NO; }
 
