@@ -18,8 +18,8 @@ space, through the screens, to the Done screen, copies nothing else, and then pr
   - every old partition (the other system's EFI system partition included) is byte-identical, entry and contents
   - the second drive is byte-identical
   - the new partitions carry our names, and the install log is on the stick under logs/ without the password
-then it starts the drive alone with the firmware settings the installer left (the one-time boot entry) and waits for
-the macOS login window, as e2e.py does.
+then it starts the drive alone with the firmware settings the installer left (the one-time boot entry), logs in, lets
+macOS fill most of its free space, restart by itself and check the file, and compares the other system once more.
 """
 import argparse
 import hashlib
@@ -391,54 +391,20 @@ def beside(a):
     if not all(checks.values()) or not result["ok"]:
         raise SystemExit("BESIDE RUN FAILED: " + json.dumps({k: v for k, v in checks.items() if not v}))
     if not a.skip_boot:
-        # twice, each time as if macOS had been picked in the PC's boot menu
-        boot_other(a, other, bystander=None, password=password, vars_from=out / "firmware-vars-after-install.fd")
-        boot_other(a, other, bystander=None, password=password, vars_from=out / "firmware-vars-after-install.fd", name="boot2")
+        # twice, the second time after macOS restarted by itself; the first fills most of the free space, the old build area with it
+        e2e.use_disk(out / "use.img", password, a.use_mib)
+        vars_after = out / "firmware-vars-after-install.fd"
+        first = e2e.boot(a, out, target=other, vars_from=vars_after, use_path=out / "use.img")
+        second = e2e.boot(a, out, "boot2", target=other, vars_from=out / "boot-vars.fd", use_path=out / "use.img")
+        used = "WRITTEN" in first["use"] and "KEPT" in second["use"]
+        print("macOS kept what was written before it restarted:", used, flush=True)
     # and the old system's drive once more after the first start of the new one
     final = {"parts": [sha_range(other, *p) for p in parts], "sector0": sha_range(other, 0, 0)}
-    print("after the first start of macOS: old partitions identical:", final["parts"] == before["parts"], "sector 0:", final["sector0"] == before["sector0"], flush=True)
+    print("after macOS was used: old partitions identical:", final["parts"] == before["parts"], "sector 0:", final["sector0"] == before["sector0"], flush=True)
     if final["parts"] != before["parts"] or final["sector0"] != before["sector0"]:
-        raise SystemExit("THE OTHER SYSTEM'S PARTITIONS CHANGED DURING macOS'S FIRST START")
-
-
-def boot_other(a, disk, bystander, password, vars_from, name="boot"):
-    """Start the drive alone with the firmware settings the installer left (its BootNext is in them)."""
-    # e2e.qemu copies the stock OVMF_VARS over the file it names: pass our saved copy in its place
-    stock = argparse.Namespace(ovmf_code=a.ovmf_code, ovmf_vars=str(vars_from))
-    bdir = a.out / name
-    bdir.mkdir(exist_ok=True)
-    disks = ["-drive", f"if=none,id=target,format=raw,file={disk},cache=none,aio=native", "-device", "nvme,serial=OTHEROS000001,drive=target,bootindex=0",
-             "-netdev", "user,id=n0", "-device", "e1000e,netdev=n0"]
-    proc = e2e.qemu(stock, name, a.out, disks, False, a.boot_mem, a.boot_smp, os.getenv("CPU", "Haswell-noTSX,stepping=3"))
-    result = {"login_window_s": None, "desktop_s": None}
-    t0 = time.monotonic()
-    try:
-        q = e2e.Qmp(a.out / (name + "-qmp.sock"))
-        frame = bdir / "frame.ppm"
-        n, steady, typed = 0, 0, None
-        while time.monotonic() - t0 < a.seconds and proc.poll() is None:
-            time.sleep(15)
-            n += 1
-            t = int(time.monotonic() - t0)
-            q.shot(frame, "ppm")
-            m = e2e.looks_like(frame)
-            q.shot(bdir / f"{n:03d}-{t}s.png")
-            print(f"{name} {t:5d} s  brightness {m['brightness']:.0f}  colour {m['colour']:.0f}  top {m['top']:.0f}", flush=True)
-            if typed is None:
-                steady = steady + 1 if 90 < m["brightness"] < 200 and m["colour"] < 12 else 0
-                if steady >= 2:
-                    result["login_window_s"] = t
-                    break
-        log = (bdir / "serial.log").read_bytes() if (bdir / "serial.log").exists() else b""
-        result["serial"] = {"cluster_pageout": log.count(b"cluster_pageout"), "crashed": log.count(b"crashed:"), "panic": log.count(b"panic(cpu")}
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            proc.wait()
-        (a.out / (name + ".json")).write_text(json.dumps(result, indent=1) + "\n")
-    print(json.dumps(result, indent=1), flush=True)
-    if result["login_window_s"] is None:
-        raise SystemExit("the login window was not recognised: look at the screenshots in " + str(bdir))
+        raise SystemExit("THE OTHER SYSTEM'S PARTITIONS CHANGED WHILE macOS WAS USED")
+    if not a.skip_boot and not used:
+        raise SystemExit("macOS did not keep its file: see use.img and the screenshots in boot and boot2")
 
 
 def stop_then_start_over(a, whole, cut=None):
@@ -638,6 +604,7 @@ def main():
     ap.add_argument("--boot-smp", type=int, default=4)
     ap.add_argument("--seconds", type=int, default=900)
     ap.add_argument("--port", type=int, default=47411)
+    ap.add_argument("--use-mib", type=int, default=18000, help="beside: how much macOS writes at its first start (18000 fill the build area too, at the smallest size)")
     ap.add_argument("--skip-boot", action="store_true")
     ap.add_argument("--ovmf-code")
     ap.add_argument("--ovmf-vars")
