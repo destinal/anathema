@@ -351,6 +351,42 @@ int main(int argc, char **)
 		for (HgtSpace *x : {a, s, n, app}) hgtClose(h, x);
 		hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 	}
+	{   // a helper with one job every 15 ms can't keep the engine for itself (reviewer's J1): after another program's long job a desktop gets it at once if it is new or had one job of 60 ms,
+		// and soon if all its jobs take 60 ms; another program with long jobs gets it once the engine has stood idle for a while. Helper's job: tiny, or 2 ms
+		enum { NEW, ONE, STEADY, SMALL, HOG }; static const char *name[] = {"new", "had one job of 60 ms", "has had many of 60 ms", "had one of 5 ms", "had one of 2.9 s"};
+		for (int kind = NEW; kind <= HOG; kind++) for (uint32_t busy : {0u, 2000u}) {
+			Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; h->unchecked = false; r.s.verbose = false;
+			HgtSpace *a = hgtOpen(h, &e, {100, 501, {1}}), *s = hgtOpen(h, &e, {101, 501, {2}}), *w = hgtOpen(h, &e, {300, kind == HOG ? 502u : 88u, {3}});
+			{ Buf ca(r, a, 0x10000, 2), ka(r, a, 0x20000, 1), cs(r, s, 0x10000, 2), ks(r, s, 0x20000, 1), cw(r, w, 0x10000, 2), kw(r, w, 0x20000, 1);
+			  auto spin = [&](Buf &c, Buf &k, uint32_t us) { spinPage(k.p(), us); c.at = (uint32_t)(copyGroups(c.p(), 0x20000, 0, 200) - c.p()); CHECK(!c.go(&q)); };
+			  auto idle = [&] { while (!hgtIdle(h)) { hgtPump(h); r.s.t += 100000; } };
+			  auto help = [&] { if (busy) spin(cs, ks, busy); else { cs.at = 0; cs.store(0x10800, 1); CHECK(!cs.go(&q)); } };
+			  for (int i = 0; i < (kind == STEADY ? 20 : kind != NEW); i++) { spin(cw, kw, kind == SMALL ? 5000 : kind == HOG ? 2900000 : 60000); idle(); }
+			  help(); idle(); spin(ca, ka, 9500000); while (!hgtIdle(h)) { hgtPump(h); r.s.t += 1000000; }
+			  help(); cw.at = 0; cw.store(0x10800, 7); cw.p()[512] = 0; CHECK(!cw.go(&q)); const uint64_t t0 = r.s.t; uint64_t last = t0;
+			  while (cw.p()[512] != 7 && r.s.t - t0 < 20000000000ull) { if (r.s.t - last > 15000000) { last = r.s.t; help(); } hgtPump(h); r.s.t += 500000; }
+			  const uint64_t ms = (r.s.t - t0) / 1000000;
+			  if (v) printf("  helper with a job of %u us every 15 ms: a program that %s waits %lu ms\n", busy ? busy : 10, name[kind], ms);
+			  const uint32_t most[] = {10, 10, busy ? 300u : 200u, 10, busy ? 6100u : 200u};     // a tiny job counts as 0.5 to 1 ms: it is looked at no oftener
+			  CHECK(ms < most[kind]); idle(); }
+			for (HgtSpace *x : {a, s, w}) hgtClose(h, x);
+			hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+		}
+	}
+	{   // the other side of it: a desktop that draws 60 times a second, 3 ms each, keeps half of the time beside two programs with jobs of 2.9 s, though the engine stands idle between its pictures
+		Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; HgtSpace *a[2] = {hgtOpen(h, &e, {10, 501, {1}}), hgtOpen(h, &e, {11, 501, {2}})}, *b = hgtOpen(h, &e, {12, 88, {3}});
+		{ Buf c0(r, a[0], 0x10000, 1), c1(r, a[1], 0x10000, 1), k0(r, a[0], 0x20000, 1), k1(r, a[1], 0x20000, 1), cb(r, b, 0x10000, 1), kb(r, b, 0x20000, 1); Buf *c[2] = {&c0, &c1}; spinPage(k0.p(), 2900000); spinPage(k1.p(), 2900000); spinPage(kb.p(), 3000);
+		  const uint64_t t0 = r.s.t; uint64_t next = t0, frames = 0, hog = 0;
+		  while (r.s.t - t0 < 60000000000ull) {
+			for (int i = 0; i < 2; i++) if (a[i]->submitted - a[i]->completed < 2) { c[i]->at = (uint32_t)(copyGroups(c[i]->p(), 0x20000, 0, 200) - c[i]->p()); if (c[i]->go(&q)) break; hog++; }
+			if (r.s.t >= next && b->submitted == b->completed) { next = r.s.t + 16600000; frames++; cb.at = (uint32_t)(copyGroups(cb.p(), 0x20000, 0, 200) - cb.p()); cb.go(&q); }
+			hgtPump(h); r.s.t += 500000;
+		  }
+		  if (v) printf("  a desktop of 60 pictures a second beside two programs with jobs of 2.9 s: %lu pictures in 60 s, %lu long jobs\n", frames, hog);
+		  CHECK(frames > 1400 && hog > 8); r.run(); }
+		for (HgtSpace *s : {a[0], a[1], b}) hgtClose(h, s);
+		hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+	}
 	{   // checking outside the lock: a client whose batch is being read keeps its pages, others go on; its time is charged, also when the job is refused
 		Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; h->unchecked = false; r.s.verbose = false; HgtSpace *a = hgtOpen(h, &e, {10, 501, {1}}), *a2 = hgtOpen(h, &e, {10, 501, {1}}), *b = hgtOpen(h, &e, {11, 501, {2}});
 		{ Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1); HgtCheck *c, *c2; HgtBatch ba{0x10000, 24}; ca.store(0x10800, 1); ca.put({MI(OP_BATCH_END, 0), 0});

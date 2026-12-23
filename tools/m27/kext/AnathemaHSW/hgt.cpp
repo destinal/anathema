@@ -302,8 +302,11 @@ bool othersWait(Hgt *h)
 	return false;
 }
 
-// Has this program long jobs? Nobody knows of a new one: it goes at once, unless the last new one had
-bool isLong(const Hgt *h, const HgtProgram *p, uint64_t t) { return t < (p->ran ? p->longUntil : h->strictUntil); }
+// Has this program had long jobs lately, more than one now and then? Nobody knows of a new one: it goes at once, unless its user's last new one had
+bool isLong(const Hgt *h, const HgtProgram *p, uint64_t t)
+{
+	return p->ran ? p->longUntil > t + 10 * HGT_LONG_FEW_NS : t < h->strictUntil && (h->strictUser == p->who.uid || h->strictUser == HGT_ANY_USER);
+}
 
 // The chip can't be taken from a running job. So that programs with long ones, however many, get no more than half of its time while others
 // have short ones to do: after a long job the engine is kept for the short ones for as long as it took, but only while they have some
@@ -316,18 +319,27 @@ void ranFor(Hgt *h, HgtSpace *s, uint64_t t, uint64_t took)
 	p->endedAt = t;
 	p->ran = true;
 	s->jobNs = took > s->jobNs ? took : (s->jobNs * 3 + took) / 4;
+	h->keepBusy += took;
+	if (!isLong(h, p, t)) h->keepShort += took;
 	if (took <= HGT_LONG_NS) return;
-	p->longUntil = t + HGT_LONG_FOR_NS;
+	p->longUntil = (p->longUntil > t ? p->longUntil : t) + 10 * took;
+	if (p->longUntil > t + HGT_LONG_FOR_NS) p->longUntil = t + HGT_LONG_FOR_NS;
+	p->longNs = took > p->longNs ? took : (p->longNs * 3 + took) / 4;
+	h->keepFrom = t; h->keepBusy = h->keepShort = 0;
 	h->shortUntil = (h->shortUntil > t ? h->shortUntil : t) + took;
 	if (h->shortUntil > t + HGT_KEEP_NS) h->shortUntil = t + HGT_KEEP_NS;
-	if (first) h->strictUntil = h->shortUntil;
+	if (first) { h->strictUser = t < h->strictUntil && h->strictUser != p->who.uid ? HGT_ANY_USER : p->who.uid; h->strictUntil = h->shortUntil; }
 }
+// Kept for programs with short jobs: while they use it. What it stands idle meanwhile is counted, so tiny jobs now and then don't keep it
 bool keptForShort(Hgt *h, uint64_t t)
 {
 	if (t >= h->shortUntil) return false;
+	const int64_t idle = (int64_t)(t - h->keepFrom - h->keepBusy - (h->done != h->issued ? t - h->startNs : 0));
+	if (idle > (int64_t)(HGT_IDLE_NS + HGT_IDLE_PER_USE * h->keepShort)) return false;
 	for (const HgtProgram &p : h->program) if (p.refs && !isLong(h, &p, t) && (p.jobs || (p.ran && t - p.endedAt < HGT_NEXT_NS))) return true;
 	return false;
 }
+bool held(const Hgt *h, const HgtProgram *p, uint64_t t) { return isLong(h, p, t) && (!p->ran || t < h->keepFrom + HGT_KEEP_PER_JOB * p->longNs); }
 
 // Moves the job that goes next to the front of those that wait. A client keeps the engine for sliceUs, because a change costs more than
 // most jobs; then it is the turn of the one that has had the least time, not of the one that asked first: that could have asked 64 times.
@@ -343,7 +355,7 @@ bool choose(Hgt *h)
 	bool others = false;
 	for (uint32_t i = h->issued; i != h->put; i++) {
 		HgtSpace *s = at(h, i).s;
-		if (!s || (kept && !s->dead && isLong(h, s->prog, t))) continue;
+		if (!s || (kept && !s->dead && held(h, s->prog, t))) continue;
 		if (s == h->cur) { if (mine == h->put) mine = i; } else others = true;
 		if (!s->hold && (best == h->put || s->prog->used < at(h, best).s->prog->used)) best = i;
 	}

@@ -60,9 +60,13 @@ struct HgtProgram {
 	uint32_t refs, jobs, copy, checks;  // connections; jobs waiting or running; pages of copies; batches being checked
 	bool ran;                           // one of its jobs has ended
 	uint64_t used;                      // time on the engine and for checking its batches, to share it out evenly
-	uint64_t longUntil, endedAt;        // until then it counts as one with long jobs; when its last job ended
+	uint64_t longUntil, longNs;         // now + ten times what its long jobs took lately: the tenth of the time that they may take wears it off. How long one of them takes
+	uint64_t endedAt;                   // when its last job ended
 };
-static const uint64_t HGT_LONG_NS = 50000000, HGT_LONG_FOR_NS = 30ull * 1000000000, HGT_NEXT_NS = 20000000, HGT_KEEP_NS = 6ull * 1000000000;       // a long job; so long its program is known for it; so soon after a job the next one of its program is expected; so long the engine is kept at most
+static const uint64_t HGT_LONG_NS = 50000000, HGT_LONG_FEW_NS = 100000000, HGT_LONG_FOR_NS = 30ull * 1000000000;     // a long job; a program with no more of them lately isn't held back; so long it is known for them at most
+static const uint64_t HGT_NEXT_NS = 20000000, HGT_KEEP_NS = 6ull * 1000000000, HGT_IDLE_NS = 20000000;       // so soon after a job the next one of its program is expected; so long the engine is kept for short jobs at most, and so long idle
+enum { HGT_IDLE_PER_USE = 8, HGT_KEEP_PER_JOB = 4 };    // idle also for so many times what the short jobs used; nobody is held back for more than so many of its own long jobs
+static const uint32_t HGT_ANY_USER = ~0u;
 
 struct HgtSpace {
 	bool open, dead;                    // dead: it hung the engine; nothing more is taken from it
@@ -126,7 +130,9 @@ struct Hgt {
 	uint32_t checks;
 	HgtCheck check[HGT_CHECKS];
 	HgtProgram program[HGT_SPACES];
-	uint64_t shortUntil, strictUntil;   // the engine has done long jobs: until then those with short ones go first; and until then also before programs nobody knows yet
+	uint64_t shortUntil, strictUntil;   // the engine has done long jobs: until then those with short ones go first; and until then also before programs nobody knows yet,
+	uint32_t strictUser;                // of this user, whose last new one had a long job
+	uint64_t keepFrom, keepBusy, keepShort;     // the last long job's end; what the engine has worked since, and of that for programs with short jobs
 	bool up, lost;                      // lost: the engine no longer works; nothing runs until the next hgtStart
 	bool awake;                         // the chip has acknowledged forcewake: only then registers below 0x40000 are touched
 	bool swizzled;                      // TILECTL's swizzle bit was on when we came: put back when we go
