@@ -1,0 +1,145 @@
+// A Haswell render engine in a few hundred lines, for hgt's host tests: registers, GGTT, ring, contexts, page tables with
+// a directory that is read when it is loaded and a TLB that forgets nothing by itself. It is strict where the real chip
+// is only unreliable: what must not happen counts as a violation. SPDX-License-Identifier: MIT
+#pragma once
+#include "../hgt.h"
+#include "../hgt_regs.h"
+#include <map>
+#include <set>
+#include <vector>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+struct Sim {
+	std::map<uint32_t, uint32_t> reg;
+	std::vector<uint32_t> gtt = std::vector<uint32_t>(HGT_GGTT_END, 0xdead0000);
+	std::map<uint64_t, uint8_t *> mem;              // bus page -> host memory
+	std::map<uint32_t, uint32_t> tlb;               // va page -> entry
+	uint32_t pde[512] = {}, ctx = 0, gpr[16] = {};
+	uint64_t nextBus = 0x100000000ull, t = 0;
+	int violations = 0, privileged = 0, allocs = 0;
+	bool inBatch = false, dead = false, verbose = false, resetWorks = true;
+	uint32_t bb = 0;
+
+	void bad(const char *w) { violations++; printf("  violation: %s\n", w); }
+	uint32_t *phys(uint32_t e, uint32_t off)
+	{
+		uint64_t a = (e & 0xfffff000u) | (uint64_t)(e & 0x7f0) << 28;
+		auto i = mem.find(a);
+		if (!(e & 1) || i == mem.end()) { bad("access to memory the driver doesn't own"); static uint32_t junk[1024]; return junk; }
+		return (uint32_t *)(i->second + (off & 0xffc));
+	}
+	uint32_t *gg(uint32_t a) { return phys(gtt[a >> 12], a); }
+	uint32_t *pp(uint32_t a)
+	{
+		uint32_t p = a >> 12;
+		if (a >> 31) { bad("address over 2 GB"); p = 0; }
+		if (!tlb.count(p)) { uint32_t d = pde[p >> 10]; tlb[p] = *phys((d & 0xfffff000u) | (d & 0x7f0) | 1, (p & 1023) * 4); }
+		return phys(tlb[p], a);
+	}
+	void loadDir(uint32_t v)
+	{
+		reg[PP_DIR_BASE] = reg[PP_DIR_BASE_READ] = v;
+		for (int i = 0; i < 512; i++) pde[i] = gtt[(v >> 10) / 4 + i];
+	}
+	bool idle() { return dead ? false : (!(reg[RING_CTL] & 1) || (!inBatch && reg[RING_HEAD] == reg[RING_TAIL])); }
+	void image(uint32_t page, bool save)
+	{
+		uint32_t *d = gg(page << 12);
+		if (save) { memcpy(d + 8, gpr, sizeof gpr); d[2] = reg[PP_DIR_BASE_READ]; d[0] = 0x600d; return; }
+		if (d[0] != 0x600d) { bad("restored a register image nobody saved"); return; }
+		memcpy(gpr, d + 8, sizeof gpr);
+		if (d[2] != reg[PP_DIR_BASE_READ]) loadDir(d[2]);       // the image carries the directory along
+	}
+	void step()
+	{
+		if (dead || !(reg[RING_CTL] & 1) || reg[RING_MI_MODE] & STOP_RING) return;
+		if (!inBatch && reg[RING_HEAD] == reg[RING_TAIL]) return;
+		uint32_t ringLen = (reg[RING_CTL] & 0x1ff000) + 4096;
+		bool user = inBatch;
+		auto next = [&]() -> uint32_t {
+			if (user) { uint32_t v = *pp(bb); bb += 4; return v; }
+			uint32_t v = *gg(reg[RING_START] + reg[RING_HEAD]);
+			reg[RING_HEAD] = (reg[RING_HEAD] + 4) % ringLen;
+			return v;
+		};
+		uint32_t c = next(), op = c >> 23, r, a, v;
+		reg[RING_IPEHR] = c;
+		if (c == PIPE_CONTROL) {
+			uint32_t f = next(); a = next(); v = next(); uint32_t v2 = 0; (void)v2;
+			if (f & PC_TLB_INV) tlb.clear();
+			if (f & PC_QW_WRITE) { if (user && f & PC_GLOBAL_GTT) privileged++; else *(f & PC_GLOBAL_GTT ? gg(a) : pp(a)) = v; }
+			return;
+		}
+		switch (op) {
+		case OP_NOOP: case OP_ARB_ON_OFF: break;
+		case OP_USER_INTERRUPT: reg[GTIIR] |= 1; break;
+		case OP_BATCH_END: if (!user) bad("batch end in the ring"); inBatch = false; break;
+		case OP_BATCH_START: bb = next(); if (!user && !(c & MI_BATCH_PPGTT && c & MI_BATCH_NON_SECURE)) bad("privileged batch"); inBatch = true; break;
+		case OP_LRI: for (uint32_t n = ((c & 0xff) + 1) / 2; n--;) { r = next(); v = next(); if (r >= 0x2600 && r < 0x2640) gpr[(r - 0x2600) / 4] = v; else if (user) privileged++; else reg[r] = v; } break;
+		case OP_STORE_DW: next(); a = next(); v = next(); if (c & MI_GLOBAL_GTT) { if (user) { privileged++; break; } *gg(a) = v; } else *pp(a) = v; break;
+		case OP_SRM: case OP_LRM:
+			r = next(); a = next();
+			if (user && (c & MI_GLOBAL_GTT || r < 0x2600 || r >= 0x2640)) { privileged++; break; }
+			{ uint32_t *m = c & MI_GLOBAL_GTT ? gg(a) : pp(a), *g = r >= 0x2600 && r < 0x2640 ? &gpr[(r - 0x2600) / 4] : &reg[r]; if (op == OP_SRM) *m = *g; else *g = *m; }
+			break;
+		case OP_SET_CONTEXT:
+			a = next();
+			if (user) { privileged++; break; }
+			if (ctx) image(ctx, true);
+			ctx = a >> 12;
+			if (!(a & MI_RESTORE_INHIBIT)) image(ctx, false);
+			break;
+		default: printf("  unknown command %08x\n", c); dead = true;
+		}
+	}
+	uint32_t rd(uint32_t r)
+	{
+		if (r >= GSM) return gtt[(r - GSM) / 4];
+		if (!(reg[FORCEWAKE_ACK] & 1) && r != FORCEWAKE_ACK && r != THREAD_STATUS && r != GDRST) bad("register read without forcewake");
+		step();
+		if (r == RING_MI_MODE) return (reg[r] & 0xffff & ~MODE_IDLE) | (idle() || (reg[r] & STOP_RING && !dead) ? MODE_IDLE : 0);
+		if (r == RING_ACTHD) return inBatch ? bb : reg[RING_HEAD];
+		return reg[r];
+	}
+	void wr(uint32_t r, uint32_t v)
+	{
+		if (r >= GSM) { if ((r - GSM) / 4 < HGT_GGTT_FIRST) bad("wrote a GGTT entry of the display"); else gtt[(r - GSM) / 4] = v; return; }
+		if (r == FORCEWAKE_MT) { reg[FORCEWAKE_ACK] = (reg[FORCEWAKE_ACK] & ~(v >> 16)) | (v & v >> 16); return; }
+		if (r >= 0x40000 && r < 0x80000 && (r < 0x44010 || r > 0x4401c)) bad("wrote a display register");
+		if (r == GDRST) {
+			if (v & ~GRDOM_RENDER) bad("reset of more than the render engine");
+			if (!resetWorks) { reg[r] = v; return; }
+			reg[RING_CTL] = reg[RING_HEAD] = reg[RING_TAIL] = reg[RING_MI_MODE] = 0; ctx = 0; inBatch = dead = false; tlb.clear(); memset(gpr, 0, sizeof gpr); return;
+		}
+		bool masked = r == RING_MI_MODE || r == RING_INSTPM || r == GFX_MODE || r == GT_MODE || r == CACHE_MODE_0 || r == ROW_CHICKEN3 || r == HALF_SLICE_CHICKEN3;
+		if (masked) v = (reg[r] & ~(v >> 16)) | (v & v >> 16);
+		if (r == RING_INSTPM && v & SYNC_FLUSH) { if (!idle() && !(reg[RING_MI_MODE] & STOP_RING)) bad("sync flush on a busy ring"); tlb.clear(); v &= ~(SYNC_FLUSH | TLB_INVALIDATE); }
+		if (r == PP_DIR_BASE) { if (reg[RING_CTL] & 1) bad("directory loaded with the ring on"); if (ctx && ctx != (HGT_GGTT_FIRST + 1024)) bad("directory loaded while a client's registers are live"); loadDir(v); return; }
+		if (r == RING_START && reg[RING_CTL] & 1) bad("ring moved while on");
+		reg[r] = v;
+	}
+	static void log(void *c, const char *f, ...) { if (!((Sim *)c)->verbose) return; va_list a; va_start(a, f); printf("  hgt: "); vprintf(f, a); puts(""); va_end(a); }
+	HgtOps ops()
+	{
+		HgtOps o;
+		o.ctx = this;
+		o.rd = [](void *c, uint32_t r) { return ((Sim *)c)->rd(r); };
+		o.wr = [](void *c, uint32_t r, uint32_t v) { ((Sim *)c)->wr(r, v); };
+		o.now = [](void *c) { return ((Sim *)c)->t += 200; };
+		o.delay = [](void *c, uint32_t us) { Sim *s = (Sim *)c; s->t += us * 1000ull; for (int i = 0; i < 32; i++) s->step(); };
+		o.alloc = [](void *c, uint32_t n, HgtMem *m) {
+			Sim *s = (Sim *)c;
+			m->cpu = aligned_alloc(4096, n * 4096ul); memset(m->cpu, 0, n * 4096ul);
+			m->bus = new uint64_t[n]; m->pages = n; m->handle = nullptr;
+			for (uint32_t i = 0; i < n; i++) { s->mem[m->bus[i] = s->nextBus] = (uint8_t *)m->cpu + i * 4096ul; s->nextBus += 0x3000; }
+			s->allocs++;
+			return true;
+		};
+		o.free = [](void *c, HgtMem *m) { Sim *s = (Sim *)c; for (uint32_t i = 0; i < m->pages; i++) s->mem.erase(m->bus[i]); ::free(m->cpu); delete[] m->bus; s->allocs--; };
+		o.log = log;
+		return o;
+	}
+};

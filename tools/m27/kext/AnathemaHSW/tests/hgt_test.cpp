@@ -1,0 +1,110 @@
+// Host tests of hgt on the simulated chip:  c++ -std=gnu++17 -g -fsanitize=address,undefined hgt_test.cpp ../hgt.cpp -o t && ./t [-v]
+// SPDX-License-Identifier: MIT
+#include "sim.h"
+#include <memory>
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __func__, __LINE__, #c); fails++; } } while (0)
+
+struct Rig {
+	Sim s; HgtOps o; std::unique_ptr<Hgt> h{new Hgt()}; int rc;
+	Rig(bool v) { s.verbose = v; o = s.ops(); rc = hgtStart(h.get(), &o); }
+	void run() { for (int i = 0; i < 2000000 && !hgtIdle(h.get()); i++) { hgtPump(h.get()); s.t += 50000; } }
+};
+struct Buf {
+	Rig &r; HgtMem m{}; HgtSpace *sp; uint32_t va, at = 0;
+	Buf(Rig &r, HgtSpace *sp, uint32_t va, uint32_t pages) : r(r), sp(sp), va(va) { r.o.alloc(r.o.ctx, pages, &m); if (hgtMap(r.h.get(), sp, va, m.bus, pages)) fails++; }
+	~Buf() { r.o.free(r.o.ctx, &m); }
+	uint32_t *p() { return (uint32_t *)m.cpu; }
+	void put(std::initializer_list<uint32_t> l) { for (uint32_t v : l) p()[at++] = v; }
+	void store(uint32_t a, uint32_t v) { put({MI(OP_STORE_DW, 2), 0, a, v}); }
+	void copy(uint32_t from, uint32_t to) { put({MI(OP_LRM, 1), 0x2600, from, MI(OP_SRM, 1), 0x2600, to}); }
+	int go(uint64_t *seq) { put({MI(OP_BATCH_END, 0), 0}); HgtBatch b{va, at * 4}; at = 0; return hgtSubmit(r.h.get(), sp, &b, 1, seq); }
+};
+static HgtSpace *open(Rig &r) { int e; HgtSpace *s = hgtOpen(r.h.get(), &e); if (!s) { printf("open: %d\n", e); exit(1); } return s; }
+
+int main(int argc, char **)
+{
+	bool v = argc > 1;
+	{   // bring-up, the ring's own store, and nothing left behind
+		Rig r(v);
+		CHECK(!r.rc);
+		uint32_t dw[] = {MI(OP_STORE_DW, 2) | MI_GLOBAL_GTT, 0, hgtHwsGGTT() + HGT_HWS_TEST * 4, 0x600df00d};
+		CHECK(!hgtRunRing(r.h.get(), dw, 4));
+		CHECK(hgtHwsRead(r.h.get(), HGT_HWS_TEST) == 0x600df00d);
+		hgtStop(r.h.get());
+		CHECK(!r.s.allocs && !r.s.violations);
+		for (uint32_t i = 0; i < HGT_GGTT_END; i++) if (r.s.gtt[i] != (i < HGT_GGTT_FIRST ? 0xdead0000 : 0)) { CHECK(!"GGTT entries"); break; }
+	}
+	{   // two clients in turn, the same addresses, each its own memory and registers
+		Rig r(v);
+		HgtSpace *a = open(r), *b = open(r);
+		uint64_t q;
+		{
+			Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1), da(r, a, 0x400000, 2), db(r, b, 0x400000, 2);
+			for (uint32_t i = 1; i <= 1000; i++) {
+				if (i == 1) { ca.put({MI(OP_LRI, 1), 0x2608, 0xaaaa}); cb.put({MI(OP_SRM, 1), 0x2608, 0x400010}); }
+				else ca.put({MI(OP_SRM, 1), 0x2608, 0x400010});
+				ca.store(0x400000, i); ca.copy(0x400000, 0x401000);
+				cb.store(0x400000, ~i); cb.copy(0x400000, 0x401000);
+				if (ca.go(&q) || cb.go(&q)) { CHECK(!"submit"); break; }
+				r.run();
+				if (da.p()[1024] != i || db.p()[1024] != ~i) { CHECK(!"own memory"); break; }
+			}
+			CHECK(db.p()[4] == 0 && da.p()[4] == 0xaaaa);           // a new client doesn't see registers of the one before; they come back
+			CHECK(r.h->st.switches >= 1999 && !r.h->st.badDir && a->completed == 1000);
+			// what isn't mapped reads as nothing of anybody's
+			ca.store(0x7ff00000, 0x5ec2e7); ca.go(&q); cb.copy(0x7ff00000, 0x400000); cb.go(&q); r.run();
+			CHECK(db.p()[0] == 0);
+			// not allowed: GGTT writes, registers, another directory
+			ca.put({MI(OP_STORE_DW, 2) | MI_GLOBAL_GTT, 0, hgtHwsGGTT() + HGT_HWS_TEST * 4, 1, MI(OP_LRI, 1), PP_DIR_BASE, 0}); ca.go(&q); r.run();
+			CHECK(r.s.privileged == 2 && hgtHwsRead(r.h.get(), HGT_HWS_TEST) == 0);
+			hgtClose(r.h.get(), a); hgtClose(r.h.get(), b);
+		}
+		hgtStop(r.h.get());
+		CHECK(!r.s.allocs && !r.s.violations);
+	}
+	{   // a hang costs its client only; the other's waiting job runs
+		Rig r(v);
+		HgtSpace *a = open(r), *b = open(r);
+		uint64_t q;
+		{
+			Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1), db(r, b, 0x400000, 1);
+			ca.put({MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT, 0x10000});
+			HgtBatch again{0x10000, 8}; CHECK(!ca.go(&q)); CHECK(!hgtSubmit(r.h.get(), a, &again, 1, &q));
+			cb.store(0x400000, 77); CHECK(!cb.go(&q));
+			r.run();
+			CHECK(db.p()[0] == 77 && a->dead && !b->dead && r.h->st.resets == 1 && a->completed == 2);
+			CHECK(ca.go(&q) == HGT_EDEAD);
+			hgtClose(r.h.get(), a);
+			a = open(r);
+			Buf c2(r, a, 0x10000, 1); c2.store(0x10800, 5); CHECK(!c2.go(&q)); r.run(); CHECK(c2.p()[512] == 5);
+			// and a reset that doesn't work ends everything instead of hanging the kernel
+			r.s.resetWorks = false;
+			cb.put({MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT, 0x10000}); cb.go(&q); r.run();
+			CHECK(r.h->lost && b->dead && a->dead && c2.go(&q) == HGT_ELOST);
+			hgtClose(r.h.get(), a); hgtClose(r.h.get(), b);
+		}
+		hgtStop(r.h.get());
+		CHECK(!r.s.allocs && !r.s.violations);
+	}
+	{   // unmapped pages are out of the chip's reach once hgtQuiesce returns; new tables reach a client that is on the engine; ring wraps
+		Rig r(v);
+		HgtSpace *a = open(r);
+		uint64_t q;
+		{
+			Buf c(r, a, 0x10000, 1), d(r, a, 0x400000, 1);
+			for (int i = 0; i < 3000; i++) { c.store(0x400000, i); if (c.go(&q)) { CHECK(!"submit"); break; } if (i % 7 == 0) r.run(); }
+			r.run();
+			{ Buf e(r, a, 0x30000000, 1); c.store(0x30000000, 9); c.go(&q); r.run(); CHECK(e.p()[0] == 9);
+			  hgtUnmap(r.h.get(), a, 0x30000000, 1); hgtQuiesce(r.h.get(), a); }
+			c.store(0x30000000, 10); c.go(&q); r.run();
+			CHECK(hgtMap(r.h.get(), a, HGT_VA_SIZE - 4096, c.m.bus, 2) == HGT_EINVAL);
+			HgtBatch b{0x7ffffff8, 16}; CHECK(hgtSubmit(r.h.get(), a, &b, 1, &q) == HGT_EINVAL);
+			hgtClose(r.h.get(), a);
+		}
+		hgtStop(r.h.get());
+		CHECK(!r.s.allocs && !r.s.violations);
+	}
+	printf("%s\n", fails ? "hgt: FAILED" : "hgt: all passed");
+	return fails != 0;
+}

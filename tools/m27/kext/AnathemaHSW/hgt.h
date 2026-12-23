@@ -1,0 +1,104 @@
+// hgt: the 3D engine of Intel's Haswell graphics (Gen7.5 GT2), portable core: bring-up, GGTT, separate address spaces,
+// ring submission, hang detection and reset. No IOKit in here: the kext (hw glue in backend.cpp), the simulated chip
+// (tests/sim.h) and the vfio harness (tests/hgt_vfio.cpp) supply registers, memory and time through HgtOps.
+//
+// One client's work is on the ring at a time. A change of client waits until the engine is idle and stops it, saves the
+// old client's registers while its own page directory is still loaded, loads the new directory with the ring disabled,
+// and starts again (docs in README.md). Linux switched directories from inside a running ring, found that unstable on
+// Gen7 and gave up separate spaces; one space for everybody would let any program read any other's pictures.
+//
+// The caller serialises all calls (one lock). hgtPump() does the work; call it on an interrupt and from a timer.
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+struct HgtMem {                         // DMA memory, zeroed, write-back cached (the chip shares the CPU's last level cache)
+	void *cpu;
+	uint64_t *bus;                      // address of each 4 KB page as the chip sees it
+	uint32_t pages;
+	void *handle;                       // the supplier's
+};
+
+struct HgtOps {
+	void *ctx;
+	uint32_t (*rd)(void *ctx, uint32_t reg);
+	void (*wr)(void *ctx, uint32_t reg, uint32_t v);
+	uint64_t (*now)(void *ctx);         // ns
+	void (*delay)(void *ctx, uint32_t us);
+	bool (*alloc)(void *ctx, uint32_t pages, HgtMem *out);
+	void (*free)(void *ctx, HgtMem *m);
+	void (*log)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+};
+
+enum {
+	HGT_GGTT_FIRST = 65536,             // our entries: 256 MB up to 2 GB; below is the display's (AnathemaFB)
+	HGT_GGTT_END = 524288,
+	HGT_SPACES = 64,                    // clients at once; [0] is the kernel's own
+	HGT_RING_PAGES = 16,
+	HGT_CTX_PAGES = 17,                 // HSW_CXT_TOTAL_SIZE
+	HGT_JOBS = 256,                     // jobs waiting or running
+	HGT_JOB_BATCHES = 16,               // batches in one job
+};
+static const uint64_t HGT_VA_SIZE = 1ull << 31;       // addresses a client has
+
+enum { HGT_OK = 0, HGT_EINVAL = -1, HGT_ENOMEM = -2, HGT_EFULL = -3, HGT_EDEAD = -4, HGT_ELOST = -5 };
+
+struct HgtSpace {
+	bool used, dead;                    // dead: it hung the engine; nothing more is taken from it
+	uint32_t idx;
+	uint32_t pdPage;                    // GGTT entry where its 512 directory entries sit
+	uint32_t ctxGGTT;                   // its register image
+	HgtMem ctx, scratch, scratchPT;     // a scratch page of its own: a shared one would be a window between clients
+	HgtMem pt[512];
+	uint32_t hangs;
+	uint64_t submitted, completed;      // its own job numbers
+};
+
+struct HgtBatch { uint32_t va, bytes; };
+struct HgtJob {
+	HgtSpace *s;
+	uint64_t seq;                       // of the space
+	uint32_t crumb;                     // breadcrumb value, once on the ring
+	uint32_t n;
+	HgtBatch b[HGT_JOB_BATCHES];
+};
+
+struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir; };
+
+struct Hgt {
+	HgtOps ops;
+	bool up, lost;                      // lost: the chip no longer comes back from a reset
+	HgtMem ring, hws, scratch, golden;
+	uint32_t tail;                      // bytes, where we write next
+	uint32_t crumb;                     // last breadcrumb handed out
+	HgtSpace space[HGT_SPACES];
+	HgtSpace *cur;                      // whose directory and registers are loaded
+	HgtJob job[HGT_JOBS];               // ring of jobs: [done, put) in order; [done, issued) are on the hardware
+	uint32_t done, issued, put;
+	uint32_t hangMs, jobMs;             // no progress for so long: hung; a job running for so long in all: stopped too
+	uint64_t startNs, moveNs;           // of the oldest job on the ring; of the last sign of life
+	uint32_t lastSign[4];
+	uint32_t goldenDirs, goldenDir[4];  // where the register image holds the directory's address
+	HgtStats st;
+};
+
+bool hgtProbe(uint16_t device);                         // a chip we know
+int hgtStart(Hgt *h, const HgtOps *ops);                // h zeroed by the caller
+void hgtStop(Hgt *h);                                   // engine stopped, our GGTT entries empty, memory given back
+void hgtPump(Hgt *h);                                   // retires, detects hangs, feeds the ring
+bool hgtIdle(const Hgt *h);
+
+HgtSpace *hgtOpen(Hgt *h, int *err);
+void hgtClose(Hgt *h, HgtSpace *s);                     // drops what waits, waits for what runs (or resets the engine)
+int hgtMap(Hgt *h, HgtSpace *s, uint64_t va, const uint64_t *bus, uint32_t pages);
+int hgtUnmap(Hgt *h, HgtSpace *s, uint64_t va, uint32_t pages);
+// After it returns the chip can't reach pages unmapped before: call it before they are given back
+void hgtQuiesce(Hgt *h, HgtSpace *s);
+int hgtSubmit(Hgt *h, HgtSpace *s, const HgtBatch *b, uint32_t n, uint64_t *seq);
+
+// for tests: runs dwords on the ring itself (privileged), in the kernel's own context
+int hgtRunRing(Hgt *h, const uint32_t *dw, uint32_t n);
+uint32_t hgtHwsRead(Hgt *h, uint32_t dword);
+enum { HGT_HWS_CRUMB = 0x40, HGT_HWS_DIR = 0x42, HGT_HWS_TEST = 0x80 };    // dwords in the status page
+uint32_t hgtHwsGGTT(void);
