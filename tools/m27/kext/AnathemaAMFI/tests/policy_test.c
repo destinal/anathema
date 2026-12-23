@@ -46,8 +46,7 @@ void clock_get_calendar_microtime(unsigned long *s, unsigned int *u) { *s = 1766
 /* ---- what else policy.c refers to */
 const unsigned char anx_apple_roots[1];
 const unsigned int anx_apple_roots_len;
-const unsigned char anx_tc_slot[1];
-const unsigned int anx_tc_slot_size = sizeof anx_tc_slot;
+const struct anx_tc_room anx_tc_room;
 int anx_rules_platform_mark;
 int anx_amfi_take_over(void) { return 0; }
 void anx_qtn_register(void) {}
