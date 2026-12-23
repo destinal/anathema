@@ -5,7 +5,7 @@
 //! - `cpu_syscall_init`, the first thing a new processor calls once it runs in the kernel's address space: measure how
 //!   far the starting processor's counter is from the own one (the quickest of 64 exchanges) and move the own one if it
 //!   is further off than tsc::LIMIT. The boot processor goes past: the kernel's time is based on its counter.
-//! - `machine_delay_until`: the starting processor waits for the new one in steps of 100 us (`mp_wait_for_cpu_up`),
+//! - `delay_for_interval`: the starting processor waits for the new one in steps of 100 us (`mp_wait_for_cpu_up`),
 //!   all others stand still meanwhile. If a new processor has asked, answer it until it is satisfied, then wait on.
 //! If nobody answers within `limit` ticks, the new processor leaves its counter as it is.
 //!
@@ -45,7 +45,7 @@ core::arch::global_asm!(
     "sub rax, r8",
     "cmp rax, qword ptr [rip + anx_tscsync_limit]",
     "jb 20b",
-    "24: .byte 0xe9", // on to the moved start of machine_delay_until, its arguments still in rdi and rsi
+    "24: .byte 0xe9", // on to the moved start of delay_for_interval, its arguments still in edi and esi
     "anx_tscsync_j1: .long 0",
     // on the new processor
     "anx_tscsync_new:",
@@ -66,7 +66,7 @@ core::arch::global_asm!(
     "xor r15d, r15d", // writes so far
     "30: mov r9, 0x7fffffffffffffff", // half of the quickest exchange
     "xor r13d, r13d",                  // its offset: the starter's counter minus this one
-    "mov ebp, 64",
+    "mov ebp, 4096",
     "31: inc r12",
     "lfence",
     "rdtsc",
@@ -97,9 +97,13 @@ core::arch::global_asm!(
     "sub r11, rax",
     "mov r13, r11",
     "34: dec ebp",
-    "jnz 31b",
+    "jz 40f",
+    "cmp ebp, 4032", // 64 done: enough, unless even the quickest was slow (a VM whose host stopped one of the two)
+    "ja 31b",
+    "cmp r9, 1000",
+    "ja 31b",
     // close enough? the first time LIMIT and the measuring error, after a write only the error
-    "mov rcx, r9",
+    "40: mov rcx, r9",
     "test r15d, r15d",
     "jnz 35f",
     "add rcx, {limit}",
@@ -175,7 +179,7 @@ extern "C" {
 }
 
 /// The functions hooked, by symbol.
-pub const SITES: [&str; 2] = ["_machine_delay_until", "_cpu_syscall_init"];
+pub const SITES: [&str; 2] = ["_delay_for_interval", "_cpu_syscall_init"];
 
 /// The code for the log area at `pa` (64-byte aligned) and the two jumps to it. `starts`: address and first 16 bytes of
 /// each of SITES; None if one cannot be moved. `limit`: ticks after which either side gives up. `boot_apic`: CPUID leaf 1 EBX >> 24 of
