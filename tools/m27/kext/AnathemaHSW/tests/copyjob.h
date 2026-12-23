@@ -29,44 +29,8 @@ static inline void spinPage(uint32_t *page, uint32_t turns)
 	for (uint32_t i = 0; i < sizeof kSpin / 4; i++) page[COPY_KERNEL / 4 + i] = kSpin[i];
 	page[COPY_CURBE / 4] = turns;
 }
-// The same page with threads that each start a child and end; the child counts in buffer `count` (shaders/child.asm). offset, handle: see
-// shaders/spawn.asm. media: they end as threads of the media pipeline. alone: no parent, the counting program itself is what runs. early: it first says that it is done.
-// copyGroups(p, va, 0, groups, 0, 2)
-static inline void spawnPage(uint32_t *page, uint32_t count, uint32_t offset, uint32_t handle, bool media, bool alone, bool early = false)
-{
-	enum { CHILD = 0x100 };
-	copyPair(page, 0, count, count);
-	for (uint32_t i = 0; i < sizeof kSpawn / 4; i++) page[COPY_KERNEL / 4 + i] = kSpawn[i];
-	if (media) page[(COPY_KERNEL + sizeof kSpawn) / 4 - 1] = 0x82000000;
-	for (uint32_t i = 0; i < sizeof kChild / 4; i++) page[CHILD / 4 + i] = kChild[i];
-	if (early) for (uint32_t i = 0; i < sizeof kEarly / 4; i++) page[CHILD / 4 + i] = kEarly[i];
-	else if (alone) page[(CHILD + sizeof kChild) / 4 - 1] = 0x82000010;
-	for (int i = 0; i < 2; i++) page[COPY_FIRST / 4 + 8 + i * 8 + 5] = 0;       // around the level 3 cache, so that the CPU sees it at once, also when the engine hangs
-	page[COPY_CURBE / 4 + 1] = offset; page[COPY_CURBE / 4 + 2] = handle;
-	uint32_t *d = page + (COPY_FIRST + 0x80) / 4;
-	for (int i = 0; i < 8; i++) d[8 + i] = d[i];
-	d[8] = CHILD;
-	if (alone) d[0] = CHILD;
-}
-// One thread of the media pipeline, whose program may start others (order of the commands: i915's gen7_renderclear.c, MIT). No parser lets it through
-static inline uint32_t *mediaThread(uint32_t *p, uint32_t va)
-{
-	auto put = [&](uint32_t v) { *p++ = v; };
-	auto pipe = [&](uint32_t f) { put(PIPE_CONTROL); put(f); put(0); put(0); };
-	pipe(PC_RT_FLUSH | PC_DEPTH_FLUSH | PC_DC_FLUSH | PC_CS_STALL); pipe(PC_SCOREBOARD | PC_CS_STALL); pipe(PC_STATE_INV);
-	put(PIPELINE_SELECT | 1); put(0);
-	put(STATE_BASE_ADDRESS | 8); for (int i = 0; i < 5; i++) put(va | 1); put(0); put(1); put(0); put(1);
-	pipe(PC_SCOREBOARD | PC_CS_STALL); pipe(PC_STATE_INV);
-	put(MEDIA_VFE_STATE | 6); put(0); put(63 << 16 | 32 << 8); put(0); put(2 << 16 | 2); put(0); put(0); put(0);
-	put(MEDIA_CURBE_LOAD | 2); put(0); put(64); put(COPY_CURBE);
-	put(MEDIA_INTERFACE_DESCRIPTOR_LOAD | 2); put(0); put(64); put(COPY_FIRST + 0x80);
-	put(MEDIA_OBJECT | 7); put(0); put(1u << 31); put(0); put(0); put(0); put(0); put(0); put(0);
-	put(MEDIA_STATE_FLUSH); put(0);
-	pipe(PC_DC_FLUSH | PC_CS_STALL);
-	return p;
-}
 // Runs groups of a pair. copyPages: copies the first 256 bytes of each of n pages, with what copyPair wrote at va. Returns the end of what it wrote
-static inline uint32_t *copyGroups(uint32_t *p, uint32_t va, uint32_t which, uint32_t groups, uint32_t indirect = 0, uint32_t descs = 1)       // indirect: address of the three numbers
+static inline uint32_t *copyGroups(uint32_t *p, uint32_t va, uint32_t which, uint32_t groups, uint32_t indirect = 0)       // indirect: address of the three numbers
 {
 	auto put = [&](uint32_t v) { *p++ = v; };
 	auto pipe = [&](uint32_t f) { put(PIPE_CONTROL); put(f); put(0); put(0); };
@@ -77,7 +41,7 @@ static inline uint32_t *copyGroups(uint32_t *p, uint32_t va, uint32_t which, uin
 	pipe(PC_SCOREBOARD | PC_CS_STALL); pipe(PC_STATE_INV);
 	put(MEDIA_VFE_STATE | 6); put(0); put((EU_THREADS - 1) << 16 | 1 << 7 | 1 << 6 | 1 << 2); put(0); put(2); put(0); put(0); put(0);
 	put(MEDIA_CURBE_LOAD | 2); put(0); put(64); put(COPY_CURBE);
-	put(MEDIA_INTERFACE_DESCRIPTOR_LOAD | 2); put(0); put(32 * descs); put(COPY_FIRST + which * COPY_STEP + 0x80);
+	put(MEDIA_INTERFACE_DESCRIPTOR_LOAD | 2); put(0); put(32); put(COPY_FIRST + which * COPY_STEP + 0x80);
 	if (indirect) for (uint32_t i = 0; i < 3; i++) { put(MI(OP_LRM, 1)); put(0x2500 + i * 4); put(indirect + i * 4); }
 	put(GPGPU_WALKER | 9 | (indirect ? 1 << 10 : 0)); put(0); put(1 << 30); put(0); put(groups); put(0); put(1); put(0); put(1); put(0xffff); put(0xffffffff);
 	put(MEDIA_STATE_FLUSH); put(0);

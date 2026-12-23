@@ -13,10 +13,11 @@ echo "// shaders/clear_slm.asm and clear.asm"; one "$1" "$T/s" kClearSlm
 echo "#ifdef HGT_TESTS"
 echo "// From Linux's i915, gt/hsw_clear_kernel.c (source: shaders/clear_kernel/hsw.asm). Copyright (c) 2020 Intel Corporation; MIT, notice in hgt.cpp"
 echo "static const uint32_t kGrfFill[] = {"; grep -E '^\s0x' "$2"; echo "};"
-for k in slm_fill:kSlmFill slm_look:kSlmLook grf_look:kGrfLook arf_fill:kArfFill arf_look:kArfLook urb_fill:kUrbFill urb_look:kUrbLook copy:kCopy sum:kSum fill:kFill spin:kSpin spawn:kSpawn child:kChild; do
+for k in slm_fill:kSlmFill slm_look:kSlmLook grf_look:kGrfLook arf_fill:kArfFill arf_look:kArfLook urb_fill:kUrbFill urb_look:kUrbLook copy:kCopy sum:kSum fill:kFill spin:kSpin child:kChild end:kEnd vertex:kVertex; do
 	echo "// shaders/${k%:*}.asm"; one "$1" ${k%:*}.asm ${k#*:}
 done
-cat early.asm child.asm > "$T/s"
-echo "// shaders/early.asm and child.asm"; one "$1" "$T/s" kEarly
+for k in early:child:kEarly spawn:end:kSpawn spawn:fill:kSpawnFill spawn:vertex:kSpawnVertex; do
+	IFS=: read -r a b n <<< "$k"; cat $a.asm $b.asm > "$T/s"; echo "// shaders/$a.asm and $b.asm"; one "$1" "$T/s" $n
+done
 echo "#endif"; } > $O
 rm "$T/x" "$T/s"; rmdir "$T"

@@ -11,7 +11,7 @@
 #include "../hgt.h"
 #define HGT_TESTS
 #include "sim.h"
-#include "rectjob.h"
+#include "childjob.h"
 #include "eujob.h"
 #include <arpa/inet.h>
 #include <csignal>
@@ -538,38 +538,40 @@ static void irq()
 // thread whose code goes away would run zeros, which the manual warns of
 static void child()
 {
-	auto done = [] { printf(" (MI_MODE %x instdone %x sc %x row %x)", reg(RING_MI_MODE), reg(RING_INSTDONE), reg(0x7100), reg(0xe164)); };
-	struct { const char *what; bool media, alone; uint32_t offset, handle; bool change, early; } t[] = {
-		{"control: the counting program as a group of its own", false, true, 0, 0, false},
-		{"a group that says it is done and goes on", false, true, 0, 0, false, true},
-		{"a group that says it is done and goes on, and another program's job right after it", false, true, 0, 0, true, true},
-		{"media pipeline (the parser refuses it), payload of one register", true, false, 1 << 10, 0xffff, false},
-		{"media pipeline, no payload", true, false, 0, 0xffff, false},
-		{"compute, payload of one register", false, false, 1 << 10, 0xffff, false},
-		{"compute, no payload", false, false, 0, 0xffff, false},
-		{"compute, no payload, handle 0", false, false, 0, 0, false},
+	auto done = [] { printf(" (MI_MODE %x instdone %x row %x)", reg(RING_MI_MODE), reg(RING_INSTDONE), reg(0xe164)); };
+	static const char *name[] = {"the counting program as a group of its own", "a group that says it is done and goes on", "compute", "media pipeline", "pixel shader", "vertex shader"};
+	struct { ChildFrom from; bool spawn; uint32_t steps; bool change; } t[] = {
+		{CF_ALONE, false, 1000}, {CF_ALONE, false, 3000}, {CF_EARLY, false, 3000},
+		{CF_MEDIA, false, 1000}, {CF_MEDIA, true, 1000}, {CF_MEDIA, true, 3000},
+		{CF_COMPUTE, false, 1000}, {CF_COMPUTE, true, 1000}, {CF_COMPUTE, true, 3000},
+		{CF_PIXEL, false, 1000}, {CF_PIXEL, true, 1000}, {CF_PIXEL, true, 3000},
+		{CF_VERTEX, false, 1000}, {CF_VERTEX, true, 1000}, {CF_VERTEX, true, 3000},
+		{CF_MEDIA, true, 3000, true}, {CF_COMPUTE, true, 3000, true}, {CF_PIXEL, true, 3000, true}, {CF_VERTEX, true, 3000, true},
 	};
-	bool any = false;
+	bool outlived[6] = {};
+	h.unchecked = true;                                     // the parser refuses the media pipeline
 	for (auto &x : t) {
-		if (x.change && !any) continue;
-		HgtSpace *a = space(), *b = space(); h.unchecked = x.media;
-		{ Buf ca(a, 0x10000, 1), ta(a, 0x20000, 1), da(a, 0x400000, 1), cb(b, 0x10000, 1); const uint64_t resets = h.st.resets, again = h.st.reclears, hangs = h.st.hangs;
+		if (x.change && !outlived[x.from]) continue;
+		HgtSpace *a = space(), *b = space();
+		{ Buf ca(a, 0x10000, 2), ta(a, 0x20000, 1), da(a, 0x400000, 1), im(a, CJ_IMAGE, 4), cb(b, 0x10000, 1); const uint64_t resets = h.st.resets, again = h.st.reclears, hangs = h.st.hangs;
 		  for (HgtSpace *s : {&h.space[0], b}) if (hgtMap(&h, s, 0x20000, ta.m.bus, 1) || hgtMap(&h, s, 0x400000, da.m.bus, 1)) die("map");
-		  spawnPage((uint32_t *)ta.m.cpu, 0x400000, x.offset, x.handle, x.media, x.alone, x.early);
-		  uint32_t *p = (uint32_t *)ca.m.cpu; ca.at = (uint32_t)((x.media ? mediaThread(p, 0x20000) : copyGroups(p, 0x20000, 0, 1, 0, 2)) - p);
-		  double t0 = secs(), first = 0, last = 0; CHECK_QUIET(!ca.go()); while (!hgtIdle(&h)) { hgtPump(&h); if (da.p()[16] && !first) first = secs() - t0; if (da.p()[17] && !last) last = secs() - t0; }
-		  if (first) printf("  it counts from %.0f us on, to the end at %.0f us\n", first * 1e6, last * 1e6);
-		  uint32_t at = da.p()[16]; printf("  %s\n    over after %.0f us, counted to %u", x.what, (secs() - t0) * 1e6, at); done(); puts(h.st.hangs != hangs ? " HUNG" : "");
-		  if (!x.alone) { printf("    header"); for (int i = 32; i < 40; i++) printf(" %x", da.p()[i]); printf("; constants"); for (int i = 40; i < 44; i++) printf(" %x", da.p()[i]); puts(""); }
-		  if (x.change) { cb.store(0x10800, 5); cb.go(); run(); printf("    another program's job ran: %x; counted to %u; threads missed %lu times, resets %lu, the first one %s\n", cb.p()[512], da.p()[16], h.st.reclears - again, h.st.resets - resets, a->dead ? "is out" : "goes on"); }
-		  for (int i = 0; i < 200 && da.p()[17] != 0xd0d0; i++) { usleep(1000); if (i < 2) { printf("    %d ms later %u", i + 1, da.p()[16]); done(); puts(""); } if (i == 60 && !da.p()[16]) break; }
-		  printf("    in the end %u, %x\n", da.p()[16], da.p()[17]); fflush(stdout); any = x.early && !x.change && at < 1000 && da.p()[17] == 0xd0d0;      // it outlived its job
-		  if (x.alone && !x.early) CHECK(da.p()[17] == 0xd0d0 && at == 1000);
-		  if (!x.change && da.p()[16] && da.p()[17] != 0xd0d0) { printf("the child doesn't end: engine reset\n"); fails++; fflush(stdout); leaveChip(); _exit(1); }
+		  uint32_t *p = (uint32_t *)ca.m.cpu; ca.at = (uint32_t)(childJob(p, (uint32_t *)ta.m.cpu, x.from, x.spawn, x.steps) - p);
+		  volatile uint32_t *count = da.p() + (CJ_COUNT & 0xfff) / 4, *end = da.p() + (CJ_DONE & 0xfff) / 4;
+		  double t0 = secs(), first = 0, last = 0; CHECK_QUIET(!ca.go());
+		  auto look = [&] { if (*count && !first) first = secs() - t0; if (*end && !last) last = secs() - t0; };
+		  while (!hgtIdle(&h)) { hgtPump(&h); look(); }
+		  const double over = secs() - t0; const uint32_t at = *count;
+		  printf("  %s%s, %u steps: over after %.1f ms, counted to %u", name[x.from], x.from <= CF_EARLY ? "" : x.spawn ? " asks for a child" : ", no request", x.steps, over * 1e3, at); done(); puts(h.st.hangs != hangs ? " HUNG" : "");
+		  if (x.change) { cb.store(0x10800, 5); cb.go(); run(); printf("    another program's job ran: %x; counted to %u; threads missed %lu times, resets %lu, the first one %s\n", cb.p()[512], *count, h.st.reclears - again, h.st.resets - resets, a->dead ? "is out" : "goes on"); }
+		  for (int i = 0; i < 500 && !*end && (*count || i < 50); i++) { usleep(1000); look(); }
+		  printf("    counts from %.1f ms on, to the end at %.1f ms; %u %x\n", first * 1e3, last * 1e3, *count, *end); fflush(stdout);
+		  if (at && at < x.steps && *end && h.st.hangs == hangs) outlived[x.from] = true;
+		  if (x.from <= CF_EARLY) CHECK(*end == 0xd0d0 && at == x.steps); else CHECK(x.spawn || h.st.hangs == hangs);
+		  if (!x.change && *count && !*end && h.st.hangs == hangs) { printf("the child doesn't end: engine reset\n"); fails++; fflush(stdout); leaveChip(); _exit(1); }
 		  for (HgtSpace *s : {&h.space[0], b}) for (uint32_t va : {0x20000u, 0x400000u}) hgtUnmap(&h, s, va, 1);
 		  hgtClose(&h, a); hgtClose(&h, b); }
-		h.unchecked = false;
 	}
+	h.unchecked = false;
 }
 // A surface that goes around the caches (MOCS "uncached"): does the chip see what the CPU has written but not yet sent to memory?
 static void uncached()
