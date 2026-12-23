@@ -444,10 +444,15 @@ def beside(a):
             install_beside(run, result, password)
         else:
             carry_on(run, password)
-        last = 0
+        last, damaged_now = 0, False
         while True:
             st = d.state()
             i = st["install"]
+            if a.damage and not a.cut_first and not damaged_now and any(x["id"] == "unpack" and x["state"] == "Active" for x in i["stages"]):
+                # under a running installation: its file system has written down where the download is after a few seconds
+                time.sleep(8)
+                damage_the_download(other)
+                damaged_now = True
             if a.damage and i["phase"] == "Failed" and "damaged" in str(i["failure"]) and "damaged" not in result:
                 result["damaged"] = i["failure"]
                 run.shot("damaged")
@@ -465,6 +470,9 @@ def beside(a):
         run.shot("done")
         log = d.call("logs", since=0)["lines"]
         (out / "install.log").write_text("".join(f"{l['t']:9.1f} {l['source']:9} {l['level']:5} {l['text']}\n" for l in log))
+        if a.damage and a.cut_first:
+            # carrying on reads the whole download first
+            result["damaged"] = next((l["text"] for l in log if "will be fetched again" in l["text"] and " 0 are not" not in l["text"]), None)
         result.update({"ok": i["phase"] == "Done", "phase": i["phase"], "failure": i["failure"], "seconds": round(i["elapsed"], 1)})
         if result["ok"]:
             try:
@@ -507,7 +515,7 @@ def beside(a):
     print(json.dumps(result, indent=1), flush=True)
     (out / "beside.json").write_text(json.dumps(result, indent=1) + "\n")
     shutil.copyfile(run.nvram, out / "firmware-vars-after-install.fd")
-    if a.damage and "damaged" not in result:
+    if a.damage and not result.get("damaged"):
         raise SystemExit("the damaged download was not noticed: did the cut come too late?")
     if not all(checks.values()) or not result["ok"]:
         raise SystemExit("BESIDE RUN FAILED: " + json.dumps({k: v for k, v in checks.items() if not v}))
@@ -718,7 +726,7 @@ def main():
     ap.add_argument("--port", type=int, default=47411)
     ap.add_argument("--cut-first", metavar="STAGE", help="beside: cut the power in this stage first (login: before the login is typed; unpack, translate, volume), then \"Start over\" and install into the same space")
     ap.add_argument("--carry-on", action="store_true", help="with --cut-first: carry on instead of starting over")
-    ap.add_argument("--damage", action="store_true", help="with --cut-first unpack --carry-on: change a few bytes of the download on the drive in between")
+    ap.add_argument("--damage", action="store_true", help="change a few bytes of the download on the drive: with --cut-first unpack --carry-on in between, else while it is unpacked")
     ap.add_argument("--slow", action="store_true", help="the installer's drives are as slow as a hard disk (100 MB/s, 200 operations a second)")
     ap.add_argument("--use-mib", type=int, default=18000, help="beside: how much macOS writes at its first start (18000 fill the build area too, at the smallest size)")
     ap.add_argument("--skip-boot", action="store_true")
