@@ -290,6 +290,7 @@ static int client(double seconds)
 }
 int main(int argc, char **argv)
 {
+	setvbuf(stdout, nullptr, 1 /* _IOLBF */, 0);             // each line at once: a program that hangs and is killed has said what it knew
 	auto arg = [&](int i, int def) { return argc > i ? atoi(argv[i]) : def; };
 	if (argc > 2 && !strcmp(argv[1], "on")) { service = argv[2]; argc -= 2; argv += 2; }
 	if (argc > 2 && !strcmp(argv[1], "as")) { if (setreuid((uid_t)atoi(argv[2]), 0)) { printf("setreuid failed\n"); return 1; } argc -= 2; argv += 2; }
