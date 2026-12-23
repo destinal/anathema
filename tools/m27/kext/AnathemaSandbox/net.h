@@ -150,3 +150,9 @@ static int anx_w_listen(kauth_cred_t cred, void *flow, const struct sockaddr *at
     if (!anx_eval_on) return anx_h_skywalk_flow_check_listen((uint64_t)cred, (uint64_t)flow, (uint64_t)at, (uint64_t)type, (uint64_t)protocol, 0);
     return anx_net(ANX_OP_NETWORK_INBOUND, 0, at ? at->sa_family : -1, type, protocol, at, 0);
 }
+/* unix sockets: their file is the subject, as in the file hooks. The kernel has let go of the socket (uipc_usrreq.c) */
+static int anx_u_connect(kauth_cred_t cred, struct vnode *vp, void *label, socket_t so) {
+    if (!anx_eval_on) return anx_h_vnode_check_uipc_connect((uint64_t)cred, (uint64_t)vp, (uint64_t)label, (uint64_t)so, 0, 0);
+    static const int ops[] = { ANX_OP_NETWORK_OUTBOUND };
+    return anx_file(ops, 1, vp, 0, 0, 0);
+}

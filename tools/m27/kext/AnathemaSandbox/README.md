@@ -48,6 +48,7 @@ here. What is asked, and about what:
 | socket listen, receive | network-inbound | local = the socket's own address; no remote side. Receive only on a socket that is not connected (an open UDP port) |
 | socket send with an address | network-outbound | as connect; a send on a connected socket is not asked again |
 | flow connect, listen (Network.framework without a socket) | network-outbound, network-inbound | only the side the kernel names: remote for connect, local for listen |
+| unix socket connect, sendto | network-outbound | its file: path, vnode-type SOCKET. socket-domain and the like match nothing. A socketpair is not asked |
 
 `sysctl security.mac.sandbox.ops` counts, per operation, how often it was asked, how often the profile allows it whatever
 it is about (then nothing is fetched), how often the answer was no, and the time the asking took.
