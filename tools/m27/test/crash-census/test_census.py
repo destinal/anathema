@@ -1,10 +1,11 @@
 """Tests for census.py: a made-up census folder (two reports, a serial log, a unified log) is grouped by signature.
 cd tools/m27/test/crash-census && python3 -m unittest test_census"""
-import json, tempfile, unittest
+import json, shutil, subprocess, tempfile, unittest
 from pathlib import Path
 
 import census
 import frames
+import walkstart
 
 
 def ips(proc, pid, signal, frames, leb=None):
@@ -77,16 +78,6 @@ class CensusTest(unittest.TestCase):
         r = census.parse_ips(self.out / "data" / "out" / "sys" / "mds-2026-12-21-100000.ips")
         self.assertEqual(r["frames"][0], "Foundation`-[NSString foo]+4")
 
-
-def frame(path, w, h, fill, rects=()):
-    px = bytearray(bytes(fill) * (w * h))
-    for x0, y0, x1, y1, rgb in rects:
-        for y in range(y0, y1):
-            for x in range(x0, x1):
-                px[3 * (y * w + x):3 * (y * w + x) + 3] = bytes(rgb)
-    Path(path).write_bytes(f"P6\n{w} {h}\n255\n".encode() + px)
-
-
     def test_unfinished_run_is_void(self):
         """A boot that never got past the login screen has no crashes to show: that must not read as zero."""
         import contextlib, io, sys
@@ -108,8 +99,28 @@ def frame(path, w, h, fill, rects=()):
             self.assertEqual(rc, census.VOID_RC); self.assertIn("VOID", said); self.assertIn("desktop was not reached", said)
             self.assertIsNone(json.loads((stuck / "census.json").read_text())["total"])
             self.assertIn("VOID", (stuck / "census.md").read_text().splitlines()[2])
+            self.assertNotIn("|", (stuck / "census.md").read_text())            # no table that looks like a census
             self.assertEqual(run(good)[0], 0)
+            # the walk was finished, but not every app of its own list was tried
+            walk = 'app() {\n}\napp Finder\napp Safari https://example.com\napp "System Settings"\n'
+            log = "06:58:35 walk start (sudo rc=0)\n06:58:35 open Finder\n06:59:20 open Safari\n"
+            (good / "data" / "walk.sh").write_text(walk); (good / "data" / "walk.txt").write_text(log)
+            rc, said = run(good)
+            self.assertEqual(rc, census.VOID_RC); self.assertIn("only 2 of 3 apps", said)
+            # one that was tried and did not open is a result, and is named
+            (good / "data" / "walk.txt").write_text(log + "07:00:05 open System Settings\n07:00:06 open failed System Settings rc=1\n")
+            self.assertEqual(run(good)[0], 0)
+            self.assertIn("3 of 3 tried, NOT opened: System Settings rc=1", (good / "census.md").read_text())
             self.assertEqual(run("--compare", good / "census.json", stuck / "census.json")[0], census.VOID_RC)
+
+
+def frame(path, w, h, fill, rects=()):
+    px = bytearray(bytes(fill) * (w * h))
+    for x0, y0, x1, y1, rgb in rects:
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                px[3 * (y * w + x):3 * (y * w + x) + 3] = bytes(rgb)
+    Path(path).write_bytes(f"P6\n{w} {h}\n255\n".encode() + px)
 
 
 class FramesTest(unittest.TestCase):
@@ -136,6 +147,54 @@ class FramesTest(unittest.TestCase):
             frame(f"{d}/b.ppm", 200, 100, (0, 0, 0), [(100, 0, 200, 100, (255, 255, 255))])
             self.assertEqual(frames.changed(f"{d}/a.ppm", f"{d}/b.ppm", (0.5, 0, 1, 1)), 1.0)
             self.assertEqual(frames.changed(f"{d}/a.ppm", f"{d}/b.ppm", (0, 0, 0.5, 1)), 0.0)
+
+
+class Shell:
+    """A guest whose shell reads from `ready` s on. Keys typed before that are lost, or kept for later (keeps). A line that
+    arrives whole starts walk.sh 2 s later, which refuses a second start."""
+    def __init__(self, ready, keeps=False):
+        self.t, self.ready, self.keeps, self.typed, self.starts, self.notes = 0.0, ready, keeps, [], [], []
+
+    def monotonic(self): return self.t
+    def sleep(self, s): self.t += s
+
+    def type_line(self):
+        self.t += 4
+        self.typed.append(self.t)
+        if self.t - 4 >= self.ready: self.starts.append(self.t + 2)
+        elif self.keeps: self.starts.append(max(self.ready, self.t) + 2)
+
+    def began(self): return any(s <= self.t for s in self.starts)
+
+    def go(self): return walkstart.start_walk(self.type_line, lambda: None, self.began, self.notes.append, clock=self)
+
+
+class WalkStart(unittest.TestCase):
+    def test_a_good_run_keeps_its_clock(self):
+        g = Shell(0)
+        self.assertEqual(g.go(), 4)                    # counted from the typing, nothing before it
+        self.assertEqual((len(g.typed), g.notes), (1, ["walk.sh started"]))
+        self.assertLess(g.t, 4 + 150)                  # the watching fits into the wait that follows
+
+    def test_shell_comes_late(self):
+        for ready in (10, 60, 130):
+            g = Shell(ready)
+            self.assertEqual(g.go(), g.typed[-1]); self.assertGreater(len(g.typed), 1); self.assertGreaterEqual(g.typed[-1] - 4, ready)
+            self.assertIn("walk.sh did not start (try 1)", g.notes)
+
+    def test_shell_keeps_the_first_line(self):
+        g = Shell(60, keeps=True); g.go()
+        self.assertGreater(len(g.starts), 1)           # both lines run: walk.sh has to refuse the second
+
+    def test_walk_refuses_a_second_start(self):
+        src = Path(__file__).resolve().parent / "guest" / "walk.sh"
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copy(src, d); Path(d, "pw").write_text("x"); Path(d, "walk.began").mkdir()
+            r = subprocess.run(["sh", f"{d}/walk.sh", "1"], capture_output=True, timeout=20)
+            self.assertEqual(r.returncode, 0); self.assertTrue(Path(d, "pw").exists()); self.assertFalse(Path(d, "walk.txt").exists())
+
+    def test_never(self):
+        with self.assertRaisesRegex(SystemExit, "never started"): Shell(10**6).go()
 
 
 if __name__ == "__main__":

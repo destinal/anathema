@@ -14,6 +14,7 @@ import argparse, json, os, shutil, socket, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from walkstart import start_walk  # noqa: E402
 from frames import changed, continue_button, looks  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -268,11 +269,25 @@ try:
         q.type(f"sudo -S shutdown -h now < {vol}/pw", 0.12); q.key("ret")
         proc.wait(timeout=600)
         raise SystemExit("shut down (--shutdown-only)")
-    q.type(f"sh {vol}/walk.sh {a.idle2} &", 0.12); q.key("ret")
-    note("walk.sh started")
+    # began: walk.sh's first program is Finder, so the app name in the menu bar changes from Terminal's; or its mark on the data disk
+    term = out / "terminal.ppm"
+    q.cmd("screendump", filename=str(term), format="ppm")
+
+    def began():
+        q.cmd("screendump", filename=str(frame), format="ppm")
+        return changed(term, frame, (0.042, 0.0, 0.074, 0.034)) > 0.05 or \
+            subprocess.run(["mdir", "-b", "-i", img, "::/walk.began"], capture_output=True).returncode == 0
+
+    def type_line():
+        q.type(f"sh {vol}/walk.sh {a.idle2} &", 0.12); q.key("ret")
+    try:
+        t_walk = start_walk(type_line, lambda: q.key("u", "ctrl"), began, note)
+    except SystemExit:
+        shot("no-walk"); raise
+    finally:
+        term.unlink()
     # walk.sh opens 11 apps at about 45 s each (App Store last, 90 s); Control Center and Notification Center are
     # clicked in between. Whether a panel opened is measured, not assumed: it was "nothing opened" in earlier runs.
-    t_walk = time.monotonic()
     panels = result["panels"] = []
 
     def panel(label, x, box, wait):
@@ -287,7 +302,7 @@ try:
         before.unlink()
         q.key("esc"); time.sleep(3)
 
-    time.sleep(150)
+    time.sleep(max(0, t_walk + 150 - time.monotonic()))      # counted from the typing, as always
     shot("walk-a")
     panel("network", W * 0.823, (0.75, 0.05, 0.99, 0.45), 6)                 # the network item left of Control Center
     time.sleep(10)

@@ -236,12 +236,25 @@ def signature(ev):
 VOID_RC = 3
 
 
+def opened(out):
+    """(planned, tried, [not opened]) of the app walk: planned is what walk.sh of this very run lists, tried what its log says."""
+    d = Path(out) / "data"
+    try:
+        plan = re.findall(r'^app ("[^"]+"|\S+)', (d / "walk.sh").read_text(errors="replace"), re.M)
+        log = (d / "walk.txt").read_text(errors="replace")
+    except OSError:
+        return None
+    return len(plan), len(re.findall(r"^\S+ open (?!failed)", log, re.M)), re.findall(r"^\S+ open failed (.+)$", log, re.M)
+
+
 def void(out):
     """Why this run says nothing about crashes, or None. walk.sh writes done.txt as its last step, so without it the guest
     never logged in, never opened Terminal, hung or died: the few crashes seen until then are no census, and none is no zero."""
     out = Path(out)
     if (out / "data" / "out" / "done.txt").exists():
-        return None
+        w = opened(out)
+        # an app that was tried and did not open is a result; one that was never tried makes "no crash" meaningless
+        return f"only {w[1]} of {w[0]} apps were opened" if w and w[1] < w[0] else None
     try:
         run = json.loads((out / "run.json").read_text())
     except (OSError, ValueError):
@@ -296,8 +309,11 @@ def main():
           "groups": [{**g, "kinds": dict(g["kinds"])} for g in order],
           "launchd": collections.Counter(f"{x['svc']} {x['how']}" for x in exits).most_common()}
     (out / "census.json").write_text(json.dumps(js, indent=1))
+    if why:      # no table: it would look like a census with few crashes. census.json has what was seen
+        Path(a.md or out / "census.md").write_text(f"# Crash census {a.title}".rstrip() + f"\n\n**VOID, not a result**: {why}. Seen until then: {crash_total} crashes.\n")
+        print(f"VOID: {why} ({crash_total} crashes seen until then) -> {a.md or out / 'census.md'}")
+        sys.exit(VOID_RC)
     md = [f"# Crash census {a.title}".rstrip(), "",
-          *([f"**VOID, not a result**: {why}. Seen until then: {crash_total} crashes.", ""] if why else []),
           f"Crashes (events, joined on process+pid): **{crash_total}** in {len(order)} signatures. Report files: {len(reports)}. "
           f"Panics: {len(panics)}. Source folder: `{out.name}`.", "",
           "| # | signature | process | count | report kind | first frame | likely layer (guess) | pointer |",
@@ -312,14 +328,13 @@ def main():
     md += ["", "## Walk", ""]
     md += [f"- panel {p['panel']}: {p['changed']:.3f} of its area changed after the click" for p in run.get("panels", [])]
     md.append(f"- Continue clicks on welcome sheets: {len(run.get('continue_clicks', []))}")
+    if w := opened(out):
+        md.append(f"- apps: {w[1]} of {w[0]} tried" + (f", NOT opened: {'; '.join(w[2])}" if w[2] else ", all opened"))
     md += [f"- walk: {x}" for x in walk if "failed" in x or "screencapture" in x]
     md += ["", "## launchd exits and jetsam (unified log)", "", "| service + how | count |", "|---|---|"]
     for k, v in js["launchd"][:40]:
         md.append(f"| `{k}` | {v} |")
     Path(a.md or out / "census.md").write_text("\n".join(md) + "\n")
-    if why:
-        print(f"VOID: {why} ({crash_total} crashes seen until then) -> {a.md or out / 'census.md'}")
-        sys.exit(VOID_RC)
     print(f"{crash_total} crashes, {len(order)} signatures, {len(reports)} reports, {len(panics)} panics -> {a.md or out / 'census.md'}")
 
 

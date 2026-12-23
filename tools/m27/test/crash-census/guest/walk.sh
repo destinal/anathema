@@ -5,6 +5,8 @@
 # welcome, a crash dialog) can take the keyboard focus at any time. The host clicks Control Center, Notification Center
 # and the widgets while this runs (walk.txt has the times).
 D=$(dirname "$0"); L="$D/walk.txt"; IDLE2=${1:-300}
+# once only: census_vm.py types the line again when it sees no start, and a slow shell may have kept the first one
+mkdir "$D/walk.began" 2>/dev/null || exit 0
 # the sudo ticket for collect.sh and shutdown, from the password census_vm.py left on the data disk
 sudo -S -v < "$D/pw" 2>/dev/null; rc=$?; rm -f "$D/pw"
 caffeinate -d -i -t 7200 &
