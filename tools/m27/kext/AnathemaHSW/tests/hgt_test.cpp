@@ -186,9 +186,9 @@ int main(int argc, char **)
 		hgtStop(r.h.get());
 		CHECK(!r.s.allocs && !r.s.violations);
 	}
-	{   // how long a job may keep the engine: by progress, by time, and by whether somebody else waits
+	{   // how long a job may keep the engine: by time, and by whether somebody else waits
 		struct { uint32_t turns, groups; bool other; uint32_t from, to; bool stopped; } t[] = {
-			{0, 140, true, 500, 545, true}, {0, 140, false, 2000, 2045, true}, {0, 1000, true, 3000, 3030, true}, {0, 1000, false, 10000, 10050, true},
+			{0, 140, true, 3000, 3030, true}, {0, 140, false, 10000, 10050, true}, {0, 1000, true, 3000, 3030, true}, {0, 1000, false, 10000, 10050, true},
 			{400000, 140, true, 400, 420, false}, {1900000, 140, false, 1900, 1920, false}, {2900000, 1000, true, 2900, 2930, false}, {9000000, 1000, false, 9000, 9030, false},
 		};
 		for (auto &x : t) {
@@ -209,14 +209,14 @@ int main(int argc, char **)
 		  while (r.s.t - t0 < 1500000000) { hgtPump(r.h.get()); r.s.t += 500000; }
 		  cb.store(0x10800, 1); cb.go(&q); r.run(); CHECK(!a->dead && cb.p()[512] == 1);
 		  r.s.t += 5000000000; ca.at = n; ca.go(&q); cb.store(0x10800, 2); cb.go(&q); t0 = r.s.t; CHECK(hgtTryQuiesce(r.h.get(), b) && r.s.t - t0 < 100000 && cb.p()[512] == 1);
-		  CHECK(!hgtTryQuiesce(r.h.get(), a)); hgtClose(r.h.get(), a); CHECK(r.s.t - t0 < 210000000 && !r.h->st.bans); r.run(); CHECK(cb.p()[512] == 2 && !b->dead); }
+		  CHECK(!hgtTryQuiesce(r.h.get(), a)); hgtClose(r.h.get(), a); CHECK(r.s.t - t0 < 210000000); r.run(); CHECK(cb.p()[512] == 2 && !b->dead); }
 		hgtClose(r.h.get(), b); hgtStop(r.h.get()); CHECK(!r.s.allocs && !r.s.violations);
 	}
 	{   // more register loads than the ring holds: in parts, all done, in order, and the other client's job after it
 		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q; enum { N = 20000 }; r.h->unchecked = false;
 		{ Buf ca(r, a, 0x100000, 256), da(r, a, 0x400000, 20), cb(r, b, 0x10000, 1);
 		  for (uint32_t i = 0; i < N; i++) ca.put({MI(OP_LRI, 1), 0x2600, i * 3 + 1, MI(OP_SRM, 1), 0x2600, 0x400000 + i * 4});
-		  CHECK(!ca.go(&q)); cb.store(0x10800, 3); CHECK(!cb.go(&q)); r.run();
+		  CHECK(!ca.go(&q)); cb.store(0x10800, 3); CHECK(!cb.go(&q)); while (!hgtIdle(r.h.get())) { hgtPump(r.h.get()); r.s.t += 5000; }      // the simulated chip does a command each time it is looked at
 		  uint32_t bad = 0; for (uint32_t i = 0; i < N; i++) bad += da.p()[i] != i * 3 + 1;
 		  if (v) printf("  20000 register loads: %u of them wrong, the other's %u, dead %d, refused %lu\n", bad, cb.p()[512], a->dead, r.h->st.refused);
 		  CHECK(!bad && cb.p()[512] == 3 && !a->dead && !r.h->st.refused); }
@@ -235,39 +235,83 @@ int main(int argc, char **)
 		  CHECK(worst < 16000000); r.run(); CHECK(a->good == 60); }
 		hgtClose(r.h.get(), a); hgtClose(r.h.get(), b); hgtStop(r.h.get()); CHECK(!r.s.allocs && !r.s.violations);
 	}
-	{   // again and again: out, by user and code, whatever number it runs under; nobody else is hit
-		Rig r(v); Hgt *h = r.h.get(); int e;
-		auto who = [](uint32_t pid, uint32_t uid, uint8_t code) { HgtOwner o = {pid, uid, {}}; o.code[0] = code; o.code[19] = (uint8_t)(code >> 1); return o; };
-		auto open = [&](const HgtOwner &o) { return hgtOpen(h, &e, o); };
-		auto spins = [&](HgtSpace *a) { uint64_t q; Buf ca(r, a, 0x10000, 1), ta(r, a, 0x20000, 1); spinPage(ta.p(), 0); ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); ca.go(&q); r.run(); return a->dead; };
-		auto hangs = [&](const HgtOwner &o) { HgtSpace *a = open(o); if (!a) return false; bool d = spins(a); hgtClose(h, a); return d; };
-		auto may = [&](const HgtOwner &o) { HgtSpace *a = open(o); if (a) hgtClose(h, a); return a != nullptr; };
-		HgtSpace *otherUser = open(who(5, 88, 1)), *otherCode = open(who(6, 501, 2)), *twin = open(who(9, 501, 1)), *spare = open(who(12, 501, 1));
-		CHECK(hangs(who(10, 501, 1)) && hangs(who(11, 501, 1)) && may(who(13, 501, 1)) && hangs(who(12, 501, 1)));        // each time under another number
-		CHECK(h->st.bans == 1 && !h->st.userBans && spare->dead && !twin->dead && !otherUser->dead && !otherCode->dead);
-		CHECK(!may(who(10, 501, 1)) && e == HGT_ELOST && !may(who(14, 501, 1)) && may(who(14, 502, 1)) && may(who(14, 0, 1)) && may(who(14, 501, 2)) && may(who(12, 501, 2)));
-		CHECK(spins(twin) && !may(who(14, 501, 1)) && may(who(6, 501, 2)));         // the rest of its processes hang too: that isn't its user's other programs' fault
-		r.s.t += 601ull * 1000000000; CHECK(may(who(10, 501, 1)) && h->st.bans == 1);
-		// a new code each time: its user gets no connections for new programs for two minutes, not longer; for those that have worked it does, nobody else notices, and what the user has open goes on
-		auto good = [&](const HgtOwner &o) { uint64_t q; HgtSpace *a = open(o); if (!a) return false; { Buf c(r, a, 0x10000, 1); c.store(0x10800, 5); c.go(&q); r.run(); CHECK(c.p()[512] == 5); } hgtClose(h, a); return true; };
-		CHECK(good(who(80, 501, 60)));
-		int n = 0; for (uint8_t k = 10; k < 50 && hangs(who(100u + k, 501, k)); k++) n++;
-		CHECK(n >= 15 && n <= 19 && h->st.userBans == 1 && !may(who(90, 501, 3)) && good(who(81, 501, 60)) && may(who(90, 502, 3)) && may(who(90, 88, 1)) && !otherCode->dead);
-		{ uint64_t q; Buf ca(r, otherCode, 0x10000, 1); ca.store(0x10800, 77); CHECK(!ca.go(&q)); r.run(); CHECK(ca.p()[512] == 77); }
-		r.s.t += 121ull * 1000000000; CHECK(may(who(90, 501, 3)));
-		// gone in the middle of a job: only while others wait, and only again and again
-		r.s.t += 3600ull * 1000000000;
-		auto leaves = [&](bool wait) { uint64_t q; HgtSpace *a = open(who(200, 501, 50)); if (!a) return false;
-			{ Buf ca(r, a, 0x10000, 1), ta(r, a, 0x20000, 1), cb(r, otherCode, 0x10000, 1); spinPage(ta.p(), 0); ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); ca.go(&q); for (int i = 0; i < 1000 && h->cur != a; i++) { hgtPump(h); r.s.t += 1000000; } if (wait) { cb.store(0x10800, 1); cb.go(&q); } hgtPump(h); hgtLeave(h, a); r.run(); }
-			hgtClose(h, a); return true; };
-		n = 0; while (n < 60 && leaves(false)) n++;
-		CHECK(n == 60); n = 0; while (n < 60 && leaves(true)) n++;
-		CHECK(n >= 17 && n <= 20 && may(who(200, 501, 51)));
-		// more programs than the table has room for push out nobody who is out
-		for (uint32_t k = 0; k < 40; k++) hangs(who(1000 + k, 1000 + k, 9));
-		CHECK(!may(who(201, 501, 50)));
-		for (HgtSpace *s : {otherUser, otherCode, twin, spare}) hgtClose(h, s);
+	{   // a user's account: two jobs stopped after 3 s while others wait, then its programs get 100 ms, or twice what their long jobs took. Nobody is refused, no other user notices, and it wears off
+		Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; r.s.verbose = false; h->unchecked = false; uint32_t pid = 100;
+		HgtSpace *ws = hgtOpen(h, &e, {88, 88, {88}}), *user2 = hgtOpen(h, &e, {5, 502, {1}}), *calm = hgtOpen(h, &e, {6, 501, {2}}), *known = hgtOpen(h, &e, {7, 501, {3}});
+		auto job = [&](HgtSpace *a, uint32_t us, HgtSpace *waits) { const uint64_t t0 = r.s.t; bool sent = false; { Buf c(r, a, 0x10000, 1), k(r, a, 0x20000, 1), w(r, waits, 0x30000, 1); spinPage(k.p(), us); c.at = (uint32_t)(copyGroups(c.p(), 0x20000, 0, 140) - c.p()); CHECK(!c.go(&q));
+			for (int i = 0; i < 200000 && !hgtIdle(h); i++) { hgtPump(h); if (!sent && h->cur == a && h->issued != h->done) { w.store(0x30800, 1); sent = !w.go(&q); } r.s.t += 500000; } } return (r.s.t - t0) / 1000000; };
+		auto fresh = [&](uint32_t uid, uint32_t us, bool *stopped) { HgtSpace *a = hgtOpen(h, &e, {++pid, uid, {(uint8_t)pid}}); CHECK(a); const uint64_t ms = job(a, us, ws); *stopped = a->dead; hgtClose(h, a); return ms; };
+		bool stop; uint64_t ms;     // known has a long job first, so that one of 700 ms is nothing new
+		job(known, 2500000, ws); CHECK(!known->dead);
+		for (int i = 0; i < 2; i++) { ms = fresh(501, 0, &stop); CHECK(stop && ms > 2990 && ms < 3600); }
+		ms = fresh(501, 0, &stop); CHECK(stop && ms < 650 && h->st.reined == 1);     // at most half a second until it starts, and 100 ms
+		fresh(501, 90000, &stop); CHECK(!stop); fresh(501, 200000, &stop); CHECK(stop);
+		job(known, 700000, ws); CHECK(!known->dead); job(calm, 5000, ws); CHECK(!calm->dead);        // twice what it had; a short job
+		fresh(502, 1000000, &stop); CHECK(!stop); job(user2, 5000, ws); job(ws, 2500000, calm); CHECK(!user2->dead && !ws->dead);
+		// WindowServer has no account: stopped at 3 s, but never sooner, and it may come back at once
+		for (int i = 0; i < 6; i++) { HgtSpace *w = hgtOpen(h, &e, {89, 88, {88}}); CHECK(w); ms = job(w, 0, calm); CHECK(w->dead && ms > 2990 && ms < 3100); hgtClose(h, w); }
+		for (int i = 0; i < 30; i++) fresh(501, 0, &stop);      // however many: it's over after a minute and a half
+		r.s.t += 95ull * 1000000000; ms = fresh(501, 1000000, &stop); CHECK(!stop);
+		// a browser whose helper is killed ten times in the middle of a frame of 30 ms, or of an endless one: nobody is held to anything for it
+		auto killed = [&](uint32_t us) { HgtSpace *a = hgtOpen(h, &e, {++pid, 501, {77}}); CHECK(a); { Buf c(r, a, 0x10000, 1), k(r, a, 0x20000, 1), w(r, ws, 0x30000, 1); spinPage(k.p(), us); c.at = (uint32_t)(copyGroups(c.p(), 0x20000, 0, 140) - c.p()); c.go(&q); w.store(0x30800, 1); w.go(&q);
+			for (int i = 0; i < 40; i++) { hgtPump(h); r.s.t += 500000; } hgtLeave(h, a); const uint64_t t0 = r.s.t; r.run(); CHECK(r.s.t - t0 < 60000000); } hgtClose(h, a); };
+		r.s.t += 300ull * 1000000000; for (int i = 0; i < 10; i++) killed(i & 1 ? 0 : 30000);
+		fresh(501, 1000000, &stop); CHECK(!stop);
+		for (HgtSpace *s : {ws, user2, calm, known}) hgtClose(h, s);
 		CHECK(!hgtLeftovers(h)); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+	}
+	{   // what is on the ring can't be taken back: after forty tiny jobs as many long ones as it takes, while nobody waits. Whoever comes then waits 3 s, not that long for each of them; jobs of 700 ms aren't stopped
+		for (uint32_t us : {700000u, 2900000u}) for (uint32_t uid : {88u, 502u}) {
+			Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; HgtSpace *a = hgtOpen(h, &e, {10, 501, {1}}), *b = hgtOpen(h, &e, {11, uid, {2}}); r.s.verbose = false;
+			{ Buf ca(r, a, 0x10000, 1), ka(r, a, 0x20000, 1), cb(r, b, 0x10000, 1); auto go = [&](uint32_t n) { spinPage(ka.p(), n); ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); return ca.go(&q); };
+			  for (int i = 0; i < 40; i++) { go(1); for (int k = 0; k < 1000 && !hgtIdle(h); k++) { hgtPump(h); r.s.t += 20000; } }
+			  for (int i = 0; i < 60; i++) CHECK(!go(us));
+			  CHECK(h->issued - h->done <= HGT_RING_JOBS); const uint64_t t0 = r.s.t; cb.store(0x10800, 1); cb.go(&q); while (cb.p()[512] != 1 && r.s.t - t0 < 100000000000ull) { hgtPump(h); r.s.t += 500000; }
+			  if (v) printf("  after forty tiny jobs, jobs of %u ms: %s waits %lu ms, %s\n", us / 1000, uid == 88 ? "WindowServer" : "another user", (r.s.t - t0) / 1000000, a->dead ? "stopped" : "not stopped");
+			  CHECK(r.s.t - t0 < 3100000000ull && a->dead == (us > 1000000)); hgtLeave(h, a); r.run(); }
+			hgtClose(h, a); hgtClose(h, b); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+		}
+	}
+	{   // several programs with long jobs that all end in time, and a desktop with a frame of 5 ms every 16 ms: they get half of the time together, not half of it each; none is stopped
+		for (int n : {1, 4, 12}) for (uint32_t us : {400000u, 2900000u}) {        // of those with 2.9 s only the first two that nobody knows yet go through at once: 12 s of waiting is more than the account allows
+			Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; r.s.verbose = false; std::vector<HgtSpace *> a; std::vector<std::unique_ptr<Buf>> b; HgtSpace *d = hgtOpen(h, &e, {88, 88, {88}});
+			auto send = [&](HgtSpace *s, uint32_t t) { b.emplace_back(new Buf(r, s, 0x10000, 1)); b.emplace_back(new Buf(r, s, 0x20000, 1)); spinPage(b.back()->p(), t); Buf &c = *b[b.size() - 2]; c.at = (uint32_t)(copyGroups(c.p(), 0x20000, 0, 140) - c.p()); c.put({MI(OP_BATCH_END, 0), 0}); };
+			auto go = [&](HgtSpace *s, size_t i) { HgtBatch x{0x10000, b[i * 2]->at * 4}; CHECK(!hgtSubmit(h, s, &x, 1, &q)); };
+			send(d, 5000); for (int i = 0; i < n; i++) { a.push_back(hgtOpen(h, &e, {100u + i, 501, {(uint8_t)i}})); send(a.back(), us); }
+			const uint64_t t0 = r.s.t; uint64_t sent = 0, waits = 0; bool out = false; std::vector<uint64_t> had(n);
+			while (r.s.t - t0 < 200000000000ull) { for (int i = 0; i < n; i++) if (!a[i]->dead && a[i]->submitted == a[i]->completed) { go(a[i], i + 1); had[i]++; }
+				if (out && d->submitted == d->completed) { out = false; if (r.s.t - sent > 60000000) waits += r.s.t - sent; } if (!out && r.s.t - sent > 16000000) { sent = r.s.t; go(d, 0); out = true; } hgtPump(h); r.s.t += 500000; }
+			int dead = 0; uint64_t least = ~0ull; for (int i = 0; i < n; i++) { dead += a[i]->dead; least = std::min(least, had[i]); }
+			if (v) printf("  %d programs with jobs of %u ms beside a desktop: it waits %.0f %% of the time, %d stopped, the least job count of one %lu\n", n, us / 1000, (double)waits / (double)(r.s.t - t0) * 100, dead, least);
+			CHECK(waits < (r.s.t - t0) * 6 / 10 && (n > 2 && us > 400000 ? dead <= n - 2 : !dead && least > 1)); for (HgtSpace *s : a) hgtClose(h, s); hgtClose(h, d); b.clear(); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+		}
+	}
+	{   // the chip uses another client's directory for a job, though it had the right one when it was asked: from before the job, or from the middle of it. The job has failed before anything of it counts,
+		// also those behind it on the ring; its client is out, and the one whose memory it was; a third client goes on. (What the job wrote is written: only the chip could prevent that.)
+		for (int how = 0; how < 4; how++) {
+			Rig r(v); Hgt *h = r.h.get(); uint64_t q; r.s.verbose = false; HgtSpace *a = open(r), *b = open(r), *c = open(r); static uint32_t wrong; static int left, mode; static uint32_t from; left = 0;
+			{ Buf ca(r, a, 0x10000, 4), da(r, a, 0x40000, 1), db(r, b, 0x40000, 1), cb(r, b, 0x10000, 1), cc(r, c, 0x10000, 1), dc(r, c, 0x40000, 1);
+			  cc.store(0x40000, 3); cc.go(&q); r.run(); cb.store(0x40000, 2); cb.go(&q); r.run(); ca.store(0x40000, 1); ca.go(&q); r.run(); CHECK(da.p()[0] == 1 && db.p()[0] == 2 && a->good == 1); const uint64_t resets = h->st.resets;
+			  // 0: when the first batch starts; 1: after its first store; 2: when it has ended; 3: when the second one of the same turn starts, then the first job counts
+			  h->unchecked = false; wrong = b->pdPage * 4 << 10; left = how == 3 ? 2 : 1; mode = how; from = 0; static auto look = [](Sim *s) { const bool was = s->inBatch; s->step(); if (s->inBatch && !was && s->bbGG && s->reg[PP_DIR_BASE] != s->kernelDir) { from = s->bb; if (left > 1) left--, from = 0; } if (left && from && (mode == 0 || mode == 3 ? s->inBatch : mode == 1 ? s->bb >= from + 16 : !s->inBatch)) { left = 0; s->loadDir(wrong); s->left = wrong; s->tlb.clear(); } };
+			  h->ops.now = [](void *x) { look((Sim *)x); return ((Sim *)x)->t += 200; };
+			  h->ops.delay = [](void *x, uint32_t us) { ((Sim *)x)->t += us * 1000ull; for (int i = 0; i < 32; i++) look((Sim *)x); };
+			  h->ops.rd = [](void *x, uint32_t reg) { Sim *s = (Sim *)x; if (reg != RING_HEAD) look(s); const bool dead = s->dead; s->dead = true; const uint32_t v = s->rd(reg); s->dead = dead; return reg == RING_MI_MODE && !dead ? (v & ~MODE_IDLE) | (s->idle() || s->reg[reg] & STOP_RING ? MODE_IDLE : 0) : v; };
+			  const uint64_t was = a->good; for (uint32_t k = 0; k < 3; k++) { ca.at = 0; ca.sp = a; ca.va = 0x10000; HgtBatch x{0x10000 + k * 4096, 40}; uint32_t *p = ca.p() + k * 1024; const uint32_t w[] = {MI(OP_STORE_DW, 2), 0, 0x40000 + 8 * k, 7 + k, MI(OP_STORE_DW, 2), 0, 0x40004 + 8 * k, 7 + k, MI(OP_BATCH_END, 0), 0}; memcpy(p, w, sizeof w); CHECK(!hgtSubmit(h, a, &x, 1, &q)); }
+			  cc.at = 0; cc.store(0x40000, 33); cc.go(&q); r.run(); h->ops = r.o;
+			  if (v) printf("  a wrong directory, case %d: the first job wrote %u %u in its own memory, %u %u in the other's; jobs that count %lu, client %s, the other %s, runs seen %lu\n", how, da.p()[0], da.p()[1], db.p()[0], db.p()[1], a->good - was, a->dead ? "out" : "goes on", b->dead ? "out" : "goes on", h->st.wrongRuns);
+			  CHECK(!left && a->dead && b->dead && !c->dead && a->good - was == (how == 3 ? 1u : 0u) && h->st.wrongRuns == 1 && h->st.resets == resets + 1 && dc.p()[0] == 33 && a->completed == a->submitted); }
+			for (HgtSpace *s : {a, b, c}) hgtClose(h, s);
+			hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+		}
+	}
+	{   // the chip's word on the directory comes late, after the breadcrumb: waited for. And an old one of the same client from before doesn't pass for a new one
+		Rig r(v); Hgt *h = r.h.get(); uint64_t q; r.s.verbose = false; HgtSpace *a = open(r), *b = open(r); static Hgt *H; static bool never; static uint32_t keep, polls; H = h;
+		{ Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1); ca.store(0x10800, 1); ca.go(&q); r.run(); cb.store(0x10800, 1); cb.go(&q); r.run(); const uint64_t dirs = h->st.badDir;
+		  for (int n = 0; n < 2; n++) { never = n; keep = polls = 0;
+			h->ops.delay = [](void *c, uint32_t us) { volatile uint32_t *d = (volatile uint32_t *)H->hws.cpu + HGT_HWS_DIR; Sim *s = (Sim *)c; s->t += us * 1000ull; for (int i = 0; i < 32; i++) s->step(); if (s->ctx != H->space[1].ctxGGTT) return; if (*d) keep = *d, *d = 0; if (++polls > 100 && !never) *d = keep; };
+			ca.at = 0; ca.store(0x10800, 5u + n); ca.go(&q); r.run(); CHECK(a->dead == !!n && ca.p()[512] == (n ? 6u - 1 : 5u) && h->st.badDir == dirs + (n ? 2 : 0)); h->ops = r.o; cb.at = 0; cb.store(0x10800, 9); cb.go(&q); r.run(); CHECK(cb.p()[512] == 9); } }
+		hgtClose(h, a); hgtClose(h, b); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 	}
 	{   // the machine sleeps with jobs running and waiting; the chip comes back with nothing it knew
 		for (int spin = 0; spin < 2; spin++) {
@@ -309,8 +353,8 @@ int main(int argc, char **)
 		  }
 		  CHECK(got >= 3 && got < 10);
 		  uint32_t pages = 0; for (uint8_t u : h->copyUsed) pages += u; CHECK(pages <= HGT_USER_COPY && pages > HGT_USER_COPY / 2);
-		  v1.store(0x400000, 7); CHECK(!v1.go(&q)); uint64_t t0 = r.s.t; for (int i = 0; i < 5000 && d.p()[0] != 7; i++) { hgtPump(h); r.s.t += 1000000; }
-		  CHECK(r.s.t - t0 < 1700000000);                       // the job that ran, not the others
+		  v1.store(0x400000, 7); CHECK(!v1.go(&q)); uint64_t t0 = r.s.t; for (int i = 0; i < 50000 && d.p()[0] != 7; i++) { hgtPump(h); r.s.t += 100000; }
+		  if (v) printf("  the desktop's job behind the copies of others: %lu ms\n", (r.s.t - t0) / 1000000); CHECK(r.s.t - t0 < 1700000000);                       // the job that ran, not the others
 		  r.run(); uint32_t jobs = 1; HgtSpace *s = all[0]; b[0]->at = (uint32_t)(copyGroups(b[0]->p(), 0x20000, 0, 200) - b[0]->p()); CHECK(!b[0]->go(&q)); while (jobs < 1000 && !(e = (b[0]->put({MI(OP_BATCH_END, 0), 0}), b[0]->go(&q)))) jobs++;
 		  CHECK(e == HGT_EFULL && jobs == HGT_OWN_JOBS && !s->wantedAt); }
 		r.run(); CHECK(!hgtLeftovers(h));
@@ -424,16 +468,6 @@ int main(int argc, char **)
 			hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 		}
 	}
-	{   // a thread that works long shows no progress: the job of a program that never was stopped may take its 3 s while others wait; after a stop it has half a second
-		Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; HgtSpace *a = hgtOpen(h, &e, {10, 501, {1}}), *b = hgtOpen(h, &e, {11, 501, {2}});
-		for (int stopped = 0; stopped < 2; stopped++) {
-			{ Buf ca(r, a, 0x10000, 1), ka(r, a, 0x20000, 1), cb(r, b, 0x10000, 1); auto go = [&](uint32_t us) { spinPage(ka.p(), us); ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); CHECK(!ca.go(&q)); hgtPump(h); };
-			  go(2500000); cb.store(0x10800, 1); CHECK(!cb.go(&q)); const uint64_t t0 = r.s.t; r.run(); CHECK(a->dead == !!stopped && (r.s.t - t0 < 1000000000) == !!stopped);
-			  if (!stopped) { r.s.t += 1000000000; go(0); CHECK(h->cur == a); cb.at = 0; cb.store(0x10800, 1); CHECK(!cb.go(&q)); const uint64_t t1 = r.s.t; r.run(); CHECK(a->dead && r.s.t - t1 < 3300000000ull); } }
-			hgtClose(h, a); a = hgtOpen(h, &e, {12, 501, {1}}); CHECK(a);
-		}
-		hgtClose(h, a); hgtClose(h, b); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
-	}
 	{   // the chip once says another directory than the one loaded (bit 0 set, once in 10 million changes, x2): nothing has run, the engine is reset and the client goes on. Twice in a row: it is out
 		for (int times = 1; times < 3; times++) {
 			Rig r(v); Hgt *h = r.h.get(); uint64_t q; HgtSpace *a = open(r), *b = open(r); static int left; r.s.verbose = false;
@@ -481,8 +515,8 @@ int main(int argc, char **)
 				for (uint8_t k = 0; k < (kind == 0 ? 2 : kind == 1 ? 10 : 1); k++) if (r.s.t >= due[k]) { const uint32_t c = kind == 2 ? fresh + 10 : k; one(501, (uint8_t)(2 + (c >> 8)), (uint8_t)c, ~0u, ws, &in); if (in) { n++; fresh++; } due[k] = r.s.t + (kind == 0 ? k ? 270ull : 150ull : 1ull) * 1000000000; }
 				one(501, 1, (uint8_t)(step % 4), 1000, ws, &in); refused += !in; one(88, 88, 1, 1000, ws, &in); desk += !in; step++; r.s.t += 1000000000;
 			}
-			if (v) printf("  %s: %u jobs stopped, %.1f %% of the time lost, the longest wait of WindowServer %lu ms; the user's other programs refused %u of %lu times, WindowServer's %u; the user out %lu times\n", name[kind], n, 100.0 * (double)lost / (double)(r.s.t - start), worst / 1000000, refused, step, desk, h->st.userBans);
-			CHECK(!refused && !desk && worst < 3300000000ull && (kind == 2) == !!h->st.userBans && lost * 8 < r.s.t - start && !ws->dead);
+			if (v) printf("  %s: %u jobs stopped, %.1f %% of the time lost, the longest wait of WindowServer %lu ms; the user's other programs refused %u of %lu times, WindowServer's %u\n", name[kind], n, 100.0 * (double)lost / (double)(r.s.t - start), worst / 1000000, refused, step, desk);
+			CHECK(!refused && !desk && worst < 3300000000ull && lost * 8 < r.s.t - start && !ws->dead);
 			hgtClose(h, ws); CHECK(!hgtLeftovers(h)); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 		}
 	}

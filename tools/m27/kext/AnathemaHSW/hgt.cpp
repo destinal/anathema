@@ -253,6 +253,12 @@ bool waitCrumb(Hgt *h, uint32_t c, uint32_t us)
 	}
 	return true;
 }
+// What the chip stores in a dword that was 0. Its breadcrumb goes another way and may be there first
+uint32_t stored(Hgt *h, uint32_t dw)
+{
+	for (int i = 0; i < 1000 && !hws(h, dw); i++) h->ops.delay(h->ops.ctx, 1);
+	return hws(h, dw);
+}
 bool ringEmpty(Hgt *h) { return until(h, RING_MI_MODE, MODE_IDLE, MODE_IDLE, 2000) && (rd(h, RING_HEAD) & HEAD_ADDR) == h->tail; }
 
 // Everything after a reset, up to an engine running in the kernel's own space
@@ -301,7 +307,7 @@ HgtJob &at(Hgt *h, uint32_t i) { return h->job[h->order[i % HGT_JOBS]]; }
 
 bool othersWait(Hgt *h)
 {
-	if (h->cur && h->cur->hold) return true;
+	if (h->cur && h->cur->hold && !h->cur->leaving) return true;       // its own end isn't somebody else who waits
 	for (uint32_t i = h->issued; i != h->put; i++) { HgtSpace *s = at(h, i).s; if (s && s != h->cur && !s->dead) return true; }
 	const uint64_t t = h->ops.now(h->ops.ctx);              // turned away because others hold what it needs
 	for (const HgtSpace &s : h->space) if (s.open && s.wantedAt && &s != h->cur && t - s.wantedAt < 20000000) return true;
@@ -311,6 +317,7 @@ bool othersWait(Hgt *h)
 // Has this program had long jobs lately, more than one now and then? Nobody knows of a new one: it goes at once, unless its user's last new one had
 bool isLong(const Hgt *h, const HgtProgram *p, uint64_t t)
 {
+	if (p->jobs && p->since < t) t = p->ran ? p->since : t; // what is known of it isn't forgotten while it waits for its turn
 	return p->ran ? p->longUntil > t + 10 * HGT_LONG_FEW_NS : t < h->strictUntil && (h->strictUser == p->who.uid || h->strictUser == HGT_ANY_USER);
 }
 
@@ -323,7 +330,7 @@ void ranFor(Hgt *h, HgtSpace *s, uint64_t t, uint64_t took)
 	const bool first = !p->ran;
 	p->used += took;
 	p->user->used += took;
-	p->endedAt = p->user->endedAt = t;
+	p->endedAt = p->since = p->user->endedAt = t;
 	p->ran = true;
 	s->jobNs = took > s->jobNs ? took : (s->jobNs * 3 + took) / 4;
 	h->keepBusy += took;
@@ -338,7 +345,7 @@ void ranFor(Hgt *h, HgtSpace *s, uint64_t t, uint64_t took)
 	if (first) { h->strictUser = t < h->strictUntil && h->strictUser != p->who.uid ? HGT_ANY_USER : p->who.uid; h->strictUntil = h->shortUntil < t + HGT_HOLD_NS ? h->shortUntil : t + HGT_HOLD_NS; }
 }
 // Kept for programs with short jobs: while they use it. What it stands idle meanwhile is counted, so tiny jobs now and then don't keep it
-struct Kept { bool any; const HgtUser *one; uint64_t least; };     // one: the user of all of them, nullptr: of several; least: what the one of them used who had the least
+struct Kept { bool any, desk; const HgtUser *one; uint64_t least; };       // desk: WindowServer is one of them; one: the user of all of them, nullptr: of several; least: what the one of them used who had the least
 Kept keptForShort(Hgt *h, uint64_t t)
 {
 	Kept k = {};
@@ -348,6 +355,7 @@ Kept keptForShort(Hgt *h, uint64_t t)
 	for (const HgtProgram &p : h->program) if (p.refs && !isLong(h, &p, t) && (p.jobs || (p.ran && t - p.endedAt < HGT_NEXT_NS))) {
 		k.one = !k.any || k.one == p.user ? p.user : nullptr;
 		if (!k.any || p.user->used < k.least) k.least = p.user->used;
+		k.desk = k.desk || p.who.uid == HGT_DESKTOP;
 		k.any = true;
 	}
 	return k;
@@ -358,9 +366,12 @@ bool held(const Hgt *h, const Kept &k, const HgtProgram *p, uint64_t t)
 	if (!k.any || p->who.uid == HGT_DESKTOP || !isLong(h, p, t)) return false;
 	if (!p->ran) return true;                               // strictUntil is the limit
 	const uint64_t own = HGT_KEEP_PER_JOB * p->longNs;
-	return t < p->endedAt + (k.one != p->user && k.least < p->user->used ? own : own < HGT_HOLD_NS ? own : HGT_HOLD_NS);
+	// Another user's: counted from the last long job, whoever's it was, or several programs with long jobs would take turns while each one's own time runs
+	if (k.desk || (k.one != p->user && k.least < p->user->used)) return t < (p->endedAt > h->keepFrom ? p->endedAt : h->keepFrom) + own;
+	return t < p->endedAt + (own < HGT_HOLD_NS ? own : HGT_HOLD_NS);
 }
-bool before(const HgtProgram *a, const HgtProgram *b) { return a->user != b->user ? a->user->used < b->user->used : a->used < b->used; }
+// Two new ones of a user: whose job was there first, or somebody with a new program each time would always be first
+bool before(const HgtProgram *a, const HgtProgram *b) { return a->user == b->user && !a->ran && !b->ran ? false : a->user != b->user ? a->user->used < b->user->used : a->used < b->used; }
 
 // Moves the job that goes next to the front of those that wait. A client keeps the engine for sliceUs, because a change costs more than
 // most jobs; then it is the turn of the one that has had the least time, not of the one that asked first: that could have asked 64 times.
@@ -383,6 +394,7 @@ bool choose(Hgt *h)
 	if (h->cur && h->cur->hold) mine = h->put;
 	if (mine != h->put && (!others || spent <= slice)) best = mine;
 	const uint32_t n = h->issued - h->done;
+	if (n >= HGT_RING_JOBS) return false;                   // some may be long, whatever those before were
 	if (!empty && (best != mine || (others ? spent + (n + 1) * h->cur->jobNs > slice : n >= 2 && n * h->cur->jobNs > 2 * slice) || h->cur->jobNs > HGT_LONG_NS || !h->cur->prog->ran)) return false;
 	if (best == h->put) return false;
 	if (best != h->issued) h->st.kept++;
@@ -472,7 +484,7 @@ bool clearEU(Hgt *h, uint32_t tries)
 	return true;
 }
 
-void strike(Hgt *h, const HgtOwner &o, uint32_t points);
+void blame(Hgt *h, HgtUser *u, uint64_t ns);
 void wrongDir(Hgt *h, const HgtSpace *s)                    // every time: what there is to know about it
 {
 	const uint64_t t = h->ops.now(h->ops.ctx);
@@ -487,13 +499,13 @@ bool enter(Hgt *h, HgtSpace *s)
 	h->waitNs = 0;                                          // others have waited for the one who had it until now
 	if (h->cur && !leave(h)) {
 		LOG(h, "client %u: the engine didn't come to rest (head %x tail %x ipehr %x)", h->cur->idx, rd(h, RING_HEAD), h->tail, rd(h, RING_IPEHR));
-		if (h->cur->idx) { h->cur->dead = true; h->cur->hangs++; strike(h, h->cur->owner, HGT_PT_HANG); }
+		if (h->cur->idx) { h->cur->dead = true; h->cur->hangs++; blame(h, h->cur->prog ? h->cur->prog->user : nullptr, h->ops.now(h->ops.ctx) - t); }
 		if (!reset(h)) return false;
 		if (!leave(h)) return lose(h);
 	}
 	h->cur = nullptr;
 	if (s->idx && h->residue && h->residue != s && !h->keepResidue && !clearEU(h, 1)) {  // once more after a reset, then nobody gets the engine
-		if (h->residue != HGT_NOBODY) { LOG(h, "client %u (program %u) left something running", h->residue->idx, h->residue->owner.pid); h->residue->dead = true; h->residue->hangs++; strike(h, h->residue->owner, HGT_PT_HANG); }
+		if (h->residue != HGT_NOBODY) { LOG(h, "client %u (program %u) left something running", h->residue->idx, h->residue->owner.pid); h->residue->dead = true; h->residue->hangs++; blame(h, h->residue->prog ? h->residue->prog->user : nullptr, h->ops.now(h->ops.ctx) - t); }
 		if (!reset(h)) return false;
 		if (!leave(h) || !clearEU(h, 4)) return lose(h);
 		h->cur = nullptr;
@@ -502,6 +514,8 @@ bool enter(Hgt *h, HgtSpace *s)
 	s->stale = false;
 	if (!startEngine(h, s)) { LOG(h, "client %u: ring doesn't start", s->idx); if (!reset(h)) return false; h->cur = nullptr; stopEngine(h); if (!startEngine(h, s)) return lose(h); }
 	part(h, 5);
+	((volatile uint32_t *)h->hws.cpu)[HGT_HWS_DIR] = 0;     // the client may have had it before: an old value must not pass for the new one
+	barrier();
 	Out o = begin(h, JOB_DW);
 	flush(o);
 	invalidate(o);
@@ -512,7 +526,7 @@ bool enter(Hgt *h, HgtSpace *s)
 	end(h, o);
 	h->cur = s;
 	// Nothing of the client runs before the chip has said that it uses the client's own directory
-	if (!waitCrumb(h, h->crumb, 50000) || hws(h, HGT_HWS_DIR) != ppDir(s)) {
+	if (!waitCrumb(h, h->crumb, 50000) || stored(h, HGT_HWS_DIR) != ppDir(s)) {
 		// The ring itself has read it, after the restore of the client's registers, on an engine that was stopped when the directory was written
 		LOG(h, "client %u: directory %x instead of %x, head %x tail %x ipehr %x", s->idx, hws(h, HGT_HWS_DIR), ppDir(s), rd(h, RING_HEAD), h->tail, rd(h, RING_IPEHR));
 		wrongDir(h, s);
@@ -542,13 +556,18 @@ void issue(Hgt *h, HgtJob &j)
 	}
 	Out o = begin(h, JOB_DW + to - j.progDone);
 	invalidate(o);
-	srm(o, PP_DIR_BASE, o.hws + HGT_HWS_DIR * 4);
+	j.crumb = ++h->crumb;
+	j.dirs = HGT_HWS_JOBS + j.crumb % (2 * HGT_RING_JOBS) * 2;
+	((volatile uint32_t *)h->hws.cpu)[j.dirs] = ((volatile uint32_t *)h->hws.cpu)[j.dirs + 1] = 0;
+	srm(o, PP_DIR_BASE, o.hws + j.dirs * 4);
 	while (j.progDone < to) put(o, prog(j.progDone++));
 	for (uint32_t i = 0; h->unchecked && i < j.n; i++) { put(o, MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT | MI_BATCH_NON_SECURE); put(o, j.b[i].va); }
-	j.crumb = ++h->crumb;
+	flush(o);                                               // all of its threads have ended before the register is read again
+	srm(o, PP_DIR_BASE, o.hws + (j.dirs + 1) * 4);
 	crumb(o, j.crumb);
 	end(h, o);
 	j.ringEnd = h->tail;
+	h->issueNs = h->ops.now(h->ops.ctx);
 }
 
 // Is there room on the ring for it, with what is lost when it doesn't fit before the end?
@@ -581,85 +600,76 @@ void finish(Hgt *h, HgtJob &j)
 	j.s = nullptr;
 }
 
-bool same(const HgtBad &b, const HgtOwner &o, bool user)
+// The account of a user (hgt.h, HGT_LOST_*)
+uint64_t lost(Hgt *h, HgtUser *u, uint64_t t)
 {
-	if (!b.who.pid || b.user != user || b.who.uid != o.uid) return false;
-	for (uint32_t i = 0; !user && i < sizeof o.code; i++) if (b.who.code[i] != o.code[i]) return false;
-	return true;
+	const uint64_t n = (t - u->lostAt) / HGT_LOST_WEARS;
+	u->lost = n < u->lost ? u->lost - n : 0;
+	u->lostAt = u->lost ? u->lostAt + n * HGT_LOST_WEARS : t;
+	return u->lost;
+}
+void blame(Hgt *h, HgtUser *u, uint64_t ns)
+{
+	if (!u || u->uid == HGT_DESKTOP) return;
+	const uint64_t was = lost(h, u, h->ops.now(h->ops.ctx));
+	u->lost = was + ns < HGT_LOST_MOST ? was + ns : HGT_LOST_MOST;
+	if (was <= HGT_LOST_FREE && u->lost > HGT_LOST_FREE) LOG(h, "user %u: others lost %llu ms to its programs' jobs: until some of it has worn off they are stopped sooner while others wait", u->uid, (unsigned long long)(u->lost / 1000000));
+}
+// The longest that a job of this program is expected to take
+uint64_t expected(const Hgt *h, const HgtProgram *p, uint64_t t) { return p->ran && isLong(h, p, t) && 2 * p->longNs > HGT_USUAL_NS ? 2 * p->longNs : HGT_USUAL_NS; }
+// How long the job that runs may take while others wait
+uint64_t limit(Hgt *h, uint64_t t)
+{
+	const uint64_t most = h->jobMs * 1000000ull;
+	if (!h->cur || !h->cur->prog || h->cur->prog->user->uid == HGT_DESKTOP) return most;
+	if (h->cur->leaving) return HGT_LONG_NS;
+	if (lost(h, h->cur->prog->user, t) <= HGT_LOST_FREE) return most;
+	const uint64_t e = expected(h, h->cur->prog, t);
+	return e < most ? e : most;
 }
 
-HgtBad *bad(Hgt *h, const HgtOwner &o, bool user)
+// Nothing more of s runs, its results can't be trusted. Nobody else was on the ring
+void putOut(Hgt *h, HgtSpace *s)
 {
-	const uint64_t t = h->ops.now(h->ops.ctx);
-	for (HgtBad &b : h->bad) if (same(b, o, user)) {
-		const uint64_t n = (t - b.at) / HGT_PT_NS;
-		b.points = n < b.points ? b.points - (uint32_t)n : 0;
-		b.at = b.points ? b.at + n * HGT_PT_NS : t;
-		return &b;
-	}
-	return nullptr;
-}
-
-// Points for a program or its user; true: this put it out. A full table forgets the one with the fewest, never one that is out
-bool charge(Hgt *h, const HgtOwner &o, bool user, uint32_t points)
-{
-	const uint64_t t = h->ops.now(h->ops.ctx);
-	HgtBad *b = bad(h, o, user);
-	if (!b) {
-		for (HgtBad &x : h->bad) if (!(x.who.pid && t < x.until) && (!b || (b->who.pid && (!x.who.pid || x.points < b->points)))) b = &x;
-		if (!b) return false;
-		*b = HgtBad{o, user, 0, t, 0};
-	}
-	b->points += points;
-	if (t < b->until || b->points <= (uint32_t)(user ? HGT_PT_USER : HGT_PT_PROGRAM)) return false;
-	b->until = t + (user ? HGT_BAN_USER_NS : HGT_BAN_NS);
-	return true;
-}
-
-HgtKnown *known(Hgt *h, const HgtOwner &o)
-{
-	for (HgtKnown &k : h->known) if (k.who.pid && k.who.uid == o.uid && !__builtin_memcmp(k.who.code, o.code, sizeof o.code)) return &k;
-	return nullptr;
-}
-void works(Hgt *h, const HgtOwner &o)                       // one of its jobs has ended well
-{
-	if (!o.pid) return;
-	const HgtBad *b = bad(h, o, false);
-	if (b && b->points) return;
-	HgtKnown *k = known(h, o);
-	if (!k) for (HgtKnown &x : h->known) if (!k || (k->who.pid && (!x.who.pid || x.at < k->at))) k = &x;    // the one not seen for longest makes room
-	*k = HgtKnown{o, h->ops.now(h->ops.ctx)};
-}
-// Was a job of it stopped lately? Nobody's programs (pid 0) count as such
-bool suspect(Hgt *h, const HgtOwner &o) { const HgtBad *b = o.pid ? bad(h, o, false) : nullptr; return !o.pid || (b && b->points); }
-
-// A job of this program was stopped
-void strike(Hgt *h, const HgtOwner &o, uint32_t points)
-{
-	if (!o.pid) return;
-	if (HgtKnown *k = known(h, o)) *k = HgtKnown{};
-	if (!bad(h, o, false) && charge(h, o, true, points)) { h->st.userBans++; LOG(h, "user %u: jobs of one new program after another stopped: for %u s only its programs that have worked before get new connections", o.uid, (unsigned)(HGT_BAN_USER_NS / 1000000000)); }
-	if (charge(h, o, false, points)) { h->st.bans++; LOG(h, "program %u, code %02x%02x%02x%02x.. of user %u: too many jobs stopped: it gets no more of the engine", o.pid, o.code[0], o.code[1], o.code[2], o.code[3], o.uid); }
-	if (hgtBanned(h, o)) for (HgtSpace &s : h->space) if (s.open && s.owner.pid == o.pid) s.dead = true;     // its other connections; other processes with this code keep theirs until they hang too
+	s->dead = true;
+	for (uint32_t i = h->done; i != h->put; i++) if (at(h, i).s == s) finish(h, at(h, i));
+	h->done = h->issued;
+	reset(h);
 }
 
 void hang(Hgt *h, const char *why)
 {
 	HgtSpace *s = h->cur;
-	const uint64_t t = h->ops.now(h->ops.ctx);
-	LOG(h, "client %u (program %u) stopped after %llu ms, %llu without progress, others waited %llu: %s", s->idx, s->owner.pid, (unsigned long long)((t - h->startNs) / 1000000), (unsigned long long)((t - h->moveNs) / 1000000),
-	    (unsigned long long)(h->waitNs ? (t - h->waitNs) / 1000000 : 0), why);
-	LOG(h, "  acthd %x head %x tail %x ipehr %x bbaddr %x instdone %x fault %x", rd(h, RING_ACTHD), rd(h, RING_HEAD), rd(h, RING_TAIL),
-	    rd(h, RING_IPEHR), rd(h, RING_BBADDR), rd(h, RING_INSTDONE), rd(h, RING_FAULT));
-	h->st.hangs++;
+	const uint64_t t = h->ops.now(h->ops.ctx), waited = h->waitNs ? t - h->waitNs : 0;
+	if (h->st.hangs++ < 200 || !(h->st.hangs & 63)) {
+		LOG(h, "client %u (program %u of user %u) stopped after %llu ms, others waited %llu: %s", s->idx, s->owner.pid, s->owner.uid, (unsigned long long)((t - h->startNs) / 1000000), (unsigned long long)(waited / 1000000), why);
+		LOG(h, "  acthd %x head %x tail %x ipehr %x bbaddr %x instdone %x fault %x", rd(h, RING_ACTHD), rd(h, RING_HEAD), rd(h, RING_TAIL), rd(h, RING_IPEHR), rd(h, RING_BBADDR), rd(h, RING_INSTDONE), rd(h, RING_FAULT));
+	}
 	ranFor(h, s, t, t - h->startNs);
 	s->hangs++;
-	s->dead = true;                                         // its registers and its other jobs can't be trusted; nobody else was on the ring
-	if (!s->leaving) strike(h, s->owner, HGT_PT_HANG);
-	else if (h->waitNs) strike(h, s->owner, HGT_PT_LEFT);   // being killed is no fault; again and again while others wait is
-	for (uint32_t i = h->done; i != h->put; i++) if (at(h, i).s == s) finish(h, at(h, i));
-	h->done = h->issued;
-	reset(h);
+	if (s->prog) blame(h, s->prog->user, waited);
+	if (waited && s->prog && s->owner.uid != HGT_DESKTOP) { // whoever starts it anew at once waits until those with short jobs have had half a second
+		if (h->shortUntil < t + HGT_HOLD_NS) h->shortUntil = t + HGT_HOLD_NS;
+		h->strictUser = s->owner.uid; h->strictUntil = t + HGT_HOLD_NS;
+	}
+	putOut(h, s);
+}
+
+// Did the chip use the client's directory before the job and after it? If not, what the job wrote may be in another client's memory. That can't be undone: the job has failed, its
+// client is out, and so is the one whose directory it was, whose memory nobody can trust any more. False: that was so
+bool ranAtHome(Hgt *h, const HgtJob &j)
+{
+	const uint32_t want = ppDir(h->cur), before = stored(h, j.dirs), after = stored(h, j.dirs + 1);
+	if (before == want && after == want) return true;
+	h->st.badDir++; h->st.wrongRuns++;
+	LOG(h, "client %u RAN with directory %x, afterwards %x, not %x: its job has failed", h->cur->idx, before, after, want);
+	wrongDir(h, h->cur);
+	for (uint32_t i = h->done; i != h->issued; i++) for (uint32_t k = 0; k < 2; k++) {       // also those behind it on the ring
+		const uint32_t dir = hws(h, at(h, i).dirs + k) & ~(512 * 4096u - 1);
+		for (HgtSpace &x : h->space) if (x.open && x.idx && &x != h->cur && ppDir(&x) == dir) { if (!x.dead) LOG(h, "  that is client %u's (program %u): it is out, too", x.idx, x.owner.pid); x.dead = true; }
+	}
+	putOut(h, h->cur);
+	return false;
 }
 
 void dropSpace(Hgt *h, HgtSpace *s)
@@ -719,9 +729,7 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 	h->ops = *ops;
 	h->border = (uint32_t)(aperture >> 12);
 	if (aperture & 0x1fffff || h->border < 512 || h->border > HGT_GGTT_END - P_COPY - HGT_COPY_PAGES - 512) return HGT_EINVAL;
-	h->hangMs = 500; h->jobMs = 3000;
-	h->hangAloneMs = 2000; h->jobAloneMs = 10000;
-	h->leaveMs = 200;
+	h->jobMs = HGT_JOB_MS; h->jobAloneMs = HGT_JOB_ALONE_MS; h->leaveMs = HGT_LEAVE_MS;
 	h->looks = 500;
 	h->rest = 8;
 	h->sliceUs = 2000;
@@ -829,7 +837,7 @@ int hgtWake(Hgt *h)
 	if (!h->residue) h->residue = HGT_NOBODY;               // what the units hold after it is anybody's guess
 	if (!reset(h)) { hgtPump(h); return HGT_ELOST; }
 	if (uint32_t cap = rd(h, RP_STATE_CAP) & 0xff) clock(h, cap);
-	h->startNs = h->moveNs = h->wakeNs = h->ops.now(h->ops.ctx);
+	h->startNs = h->issueNs = h->wakeNs = h->ops.now(h->ops.ctx);
 	h->waitNs = 0;
 	hgtPump(h);
 	return HGT_OK;
@@ -842,35 +850,28 @@ bool hgtIdle(const Hgt *h) { return h->done == h->put; }
 static void retire(Hgt *h)
 {
 	while (h->done != h->issued && passed(h, at(h, h->done).crumb)) {
-		if (h->cur && hws(h, HGT_HWS_DIR) != ppDir(h->cur) && h->st.badDir++ < 50) { LOG(h, "client %u RAN with directory %x, not %x", h->cur->idx, hws(h, HGT_HWS_DIR), ppDir(h->cur)); wrongDir(h, h->cur); }
+		if (h->cur && !ranAtHome(h, at(h, h->done))) break;     // before anything of it counts
 		HgtJob &j = at(h, h->done);
 		h->ringDone = j.ringEnd;
-		if (j.progDone < j.progLen) { issue(h, j); h->moveNs = h->ops.now(h->ops.ctx); break; }        // nothing else was put behind it
+		if (j.progDone < j.progLen) { issue(h, j); break; }        // nothing else was put behind it
 		h->done++;
 		const uint64_t t = h->ops.now(h->ops.ctx), took = t - h->startNs;
 		if (j.s && j.seq > j.s->good) j.s->good = j.seq;
-		if (j.s && j.s->prog && !j.s->prog->ran) works(h, j.s->owner);
+		// longer than anybody could know, and others lost time to it
+		if (h->waitNs && j.s && j.s->prog && took > expected(h, j.s->prog, t)) { const uint64_t from = h->startNs > h->waitNs ? h->startNs : h->waitNs; if (t - from > HGT_USUAL_NS) blame(h, j.s->prog->user, t - from); }
 		ranFor(h, j.s, t, took);
 		finish(h, j);
 		h->st.jobs++;
-		h->startNs = h->moveNs = t;
+		h->startNs = t;
 	}
 	if (h->done != h->issued) {
-		uint64_t t = h->ops.now(h->ops.ctx);
-		static const uint32_t sign[HGT_SIGNS] = {RING_ACTHD, RING_HEAD, RING_IPEHR, CS_INVOCATION_COUNT, IA_VERTICES_COUNT, VS_INVOCATION_COUNT, HS_INVOCATION_COUNT, DS_INVOCATION_COUNT,
-		                                         GS_PRIMITIVES_COUNT, CL_INVOCATION_COUNT, PS_INVOCATION_COUNT, PS_DEPTH_COUNT};      // not RING_INSTDONE: it flickers while a shader turns in place
-		bool same = true;
-		if (t - h->startNs < 20000000) same = false;            // most are done by now: no need to look
-		else for (int i = 0; i < HGT_SIGNS; i++) { uint32_t v = rd(h, sign[i]); same = same && v == h->lastSign[i]; h->lastSign[i] = v; }
-		if (!same) h->moveNs = t;
+		const uint64_t t = h->ops.now(h->ops.ctx);
 		if (!othersWait(h)) h->waitNs = 0; else if (!h->waitNs) h->waitNs = t;
 		const bool gone = h->cur && h->cur->leaving;
-		auto over = [&](uint64_t from, uint32_t ms, uint32_t alone) {
-			if (t - from > (gone ? h->leaveMs : alone) * 1000000ull) return true;
-			return h->waitNs && t - (from > h->waitNs ? from : h->waitNs) > ms * 1000000ull;
-		};
-		if ((gone || !h->cur || suspect(h, h->cur->owner)) && over(h->moveNs, h->hangMs, h->hangAloneMs)) hang(h, "no progress");
-		else if (over(h->startNs, h->jobMs, h->jobAloneMs)) hang(h, gone ? "its program is gone" : "it ran too long");
+		auto waited = [&](uint64_t from) { return h->waitNs ? t - (from > h->waitNs ? from : h->waitNs) : 0; };
+		if (waited(h->startNs) > limit(h, t)) { if (!gone && limit(h, t) < h->jobMs * 1000000ull) h->st.reined++; hang(h, gone ? "its program is gone" : "it ran too long"); }
+		else if (waited(h->issueNs) > h->jobMs * 1000000ull) hang(h, "what it had on the ring took too long");       // however many jobs that is: nobody waits for one after the other
+		else if (t - h->startNs > (gone ? h->leaveMs : h->jobAloneMs) * 1000000ull) hang(h, gone ? "its program is gone" : "it ran too long");
 	} else h->waitNs = 0;
 }
 
@@ -894,7 +895,7 @@ void hgtPump(Hgt *h)
 			if (!enter(h, j.s)) continue;                   // its client is dead or the chip is lost: seen above
 		}
 		if (!room(h, j)) break;
-		if (h->issued == h->done) h->startNs = h->moveNs = h->ops.now(h->ops.ctx);
+		if (h->issued == h->done) h->startNs = h->ops.now(h->ops.ctx);
 		issue(h, j);
 		h->issued++;
 	}
@@ -905,26 +906,21 @@ void hgtPump(Hgt *h)
 	}
 }
 
-bool hgtBanned(Hgt *h, const HgtOwner &owner)
-{
-	const uint64_t t = h->ops.now(h->ops.ctx);
-	for (const HgtBad &b : h->bad) if (owner.pid && t < b.until && same(b, owner, b.user) && !(b.user && known(h, owner))) return true;
-	return false;
-}
-
 static HgtUser *userOf(Hgt *h, const HgtOwner &o)          // nobody's programs (pid 0) are each a user of their own
 {
 	HgtUser *u = nullptr;
-	for (HgtUser &x : h->user) if (o.pid && x.uid == o.uid && (x.refs || x.used)) return &x;
-	for (HgtUser &x : h->user) if (!x.refs && (!u || x.used < u->used)) u = &x;     // there is one: no more users than connections
+	for (HgtUser &x : h->user) if (o.pid && x.uid == o.uid && (x.refs || x.used || x.lost)) return &x;
+	const uint64_t t = h->ops.now(h->ops.ctx);
+	for (HgtUser &x : h->user) if (const uint64_t n = lost(h, &x, t); !x.refs && (!u || n < u->lost || (n == u->lost && x.used < u->used))) u = &x;     // there is one: no more users than connections
 	*u = HgtUser{};
 	u->uid = o.pid ? o.uid : HGT_ANY_USER;
+	u->lostAt = t;
 	return u;
 }
 
 HgtSpace *hgtOpen(Hgt *h, int *err, const HgtOwner &owner)
 {
-	*err = h->lost || !h->up || hgtBanned(h, owner) ? HGT_ELOST : HGT_EFULL;
+	*err = h->lost || !h->up ? HGT_ELOST : HGT_EFULL;
 	if (*err == HGT_ELOST) return nullptr;
 	uint32_t mine = 0, users = 0;
 	HgtProgram *p = nullptr, *none = nullptr;
@@ -1142,6 +1138,7 @@ int hgtCheckEnd(Hgt *h, HgtCheck *c, uint64_t *seq)
 	if (c->pages) s->compute = c->compute;
 	j.progAt = c->progAt; j.progLen = c->progLen; j.progDone = 0;
 	*seq = j.seq = ++s->submitted;
+	if (!p->jobs) p->since = t;
 	p->jobs++;
 	p->user->jobs++;
 	h->put++;

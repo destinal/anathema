@@ -49,7 +49,6 @@ public:
 	IOReturn newUserClient(task_t task, void *id, UInt32 type, OSDictionary *p, IOUserClient **out) override
 	{
 		if (kauth_cred_getuid(kauth_cred_get()) != 0) return kIOReturnNotPrivileged;
-		if (hswRefused()) return kIOReturnNotPermitted;        // 0xe00002e2, for nothing else: too many of its jobs were stopped (README)
 		return HSWGpuBase::newUserClient(task, id, type, p, out);
 	}
 };

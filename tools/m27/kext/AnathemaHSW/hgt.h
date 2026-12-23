@@ -59,6 +59,7 @@ struct HgtUser {
 	uint32_t uid, refs, jobs;           // refs: its processes. With none it is remembered until the place is needed, so that leaving pays no debts
 	uint64_t used, floor;               // time on the engine and for checking batches; HgtProgram.used of its process that had the engine last
 	uint64_t endedAt;                   // when its last job ended: from then on what it had more than others wears off
+	uint64_t lost, lostAt;              // time that others lost to its programs' jobs (HGT_LOST_*); right for this time
 };
 // A process and what it has of the engine, through all its connections
 struct HgtProgram {
@@ -68,7 +69,7 @@ struct HgtProgram {
 	bool ran;                           // one of its jobs has ended
 	uint64_t used;                      // time on the engine and for checking its batches, to share it out evenly
 	uint64_t longUntil, longNs;         // now + ten times what its long jobs took lately: the tenth of the time that they may take wears it off. How long one of them takes
-	uint64_t endedAt;                   // when its last job ended
+	uint64_t endedAt, since;            // when its last job ended; since when it has had a job waiting or running, or its last one's end
 };
 static const uint64_t HGT_LONG_NS = 50000000, HGT_LONG_FEW_NS = 100000000, HGT_LONG_FOR_NS = 30ull * 1000000000;     // a long job; a program with no more of them lately isn't held back; so long it is known for them at most
 static const uint64_t HGT_NEXT_NS = 20000000, HGT_KEEP_NS = 6ull * 1000000000, HGT_HOLD_NS = 500000000, HGT_IDLE_NS = 20000000;       // so soon after a job the next one of its program is expected; so long the engine is kept for short jobs at most, for those of the same user and before new programs, and so long idle
@@ -96,14 +97,11 @@ struct HgtSpace {
 	uint64_t good;                      // the last one that the chip finished
 };
 
-// Points for time taken from others, counted for a program (user and code). They wear off one by one. More than the limit: no new connection for a while.
-// A user gets them only for the FIRST stop of each program: what counts there is new programs again and again, not one or ten that keep hanging, which are
-// out by themselves. A user over the limit gets new connections only for programs that have worked before.
-enum { HGT_SIGNS = 12, HGT_BAD = 64, HGT_KNOWN = 64, HGT_PT_HANG = 8, HGT_PT_LEFT = 1, HGT_PT_PROGRAM = 16, HGT_PT_USER = 127 };     // three hangs within two minutes; sixteen programs that nobody had seen hang
-static const uint64_t HGT_PT_NS = 15ull * 1000000000, HGT_BAN_NS = 600ull * 1000000000, HGT_BAN_USER_NS = 120ull * 1000000000;
-struct HgtBad { HgtOwner who; bool user; uint32_t points; uint64_t at, until; };       // user: every program of this user. at: points are right for this time. until: out until then
-
-struct HgtKnown { HgtOwner who; uint64_t at; };         // a program that had a job done and wasn't stopped since; at: last seen
+// How long a job may take while others wait: HGT_JOB_MS. But each user has an account of the time that others lost to its programs' jobs that were stopped, or that
+// nobody could expect: longer than twice what the program's long jobs have taken lately, or than HGT_USUAL_NS if it had none. A second of it wears off in HGT_LOST_WEARS. With more than HGT_LOST_FREE
+// on it, the user's jobs are stopped when they take longer than that. Nobody is refused, and WindowServer has no such account
+static const uint64_t HGT_USUAL_NS = 100000000, HGT_LOST_FREE = 6ull * 1000000000, HGT_LOST_MOST = 9ull * 1000000000;       // two jobs stopped at the limit; it never grows over the second
+enum { HGT_LOST_WEARS = 30, HGT_JOB_MS = 3000, HGT_JOB_ALONE_MS = 10000, HGT_LEAVE_MS = 200, HGT_RING_JOBS = 4 };       // of a job alone; of one whose program is gone, alone; what is on the ring can't be taken back
 
 struct HgtBatch { uint32_t va, bytes; };
 struct HgtJob {
@@ -115,11 +113,12 @@ struct HgtJob {
 	uint32_t copyPage, copyPages;       // the checked copy of its batches, and behind it what the ring does
 	uint32_t progAt, progLen, progDone; // in dwords; a long one goes on the ring in parts, the next when the last is done
 	uint32_t ringEnd;
+	uint32_t dirs;                      // status page: the directory that the chip used before it, and after it
 };
 
 // parts of a change of client: old one off the ring; engine stopped; started for the clearing; clearing; stopped; started; new one's registers
 enum { HGT_PARTS = 7 };
-struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir, asleep, clears, clearNs, reclears, partNs[HGT_PARTS], bans, userBans, kept, refused, copied, parseNs; };     // asleep: refused register accesses; reclears: clears that had missed a thread or a half slice; kept: jobs taken before older ones of others
+struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir, asleep, clears, clearNs, reclears, partNs[HGT_PARTS], reined, wrongRuns, kept, refused, copied, parseNs; };     // reined: jobs stopped sooner because of their user's account; wrongRuns: jobs that ran, or may have, with a wrong directory; asleep: refused register accesses; reclears: clears that had missed a thread or a half slice; kept: jobs taken before older ones of others
 
 // A job's batches being copied and checked, which needs no lock: the parser reads only the client's pages, which stay while its space is `checking`
 struct HgtCheck {
@@ -165,15 +164,9 @@ struct Hgt {
 	HgtJob job[HGT_JOBS];
 	uint8_t order[HGT_JOBS];            // which job is where in the queue: [done, put) in order; [done, issued) are on the hardware
 	uint32_t done, issued, put;
-	// When a job is stopped: running for so long in all; and if its program was stopped lately, already without a sign of progress for so long: a
-	// thread that works long shows none, so for the others that says nothing (t1_15_atomics was stopped for it). The first two count from when somebody else
-	// began to wait; the Alone ones hold when nobody does; leaveMs is for a client that is gone.
-	uint32_t hangMs, jobMs, hangAloneMs, jobAloneMs, leaveMs;
-	uint64_t startNs, moveNs, waitNs;   // of the oldest job on the ring; of the last sign of life; since when somebody else waits (0: nobody)
-	uint32_t lastSign[HGT_SIGNS];
+	uint32_t jobMs, jobAloneMs, leaveMs;        // when a job is stopped: running for so long, counted from when somebody else began to wait; when nobody does; when its program is gone and nobody waits
+	uint64_t startNs, issueNs, waitNs;  // of the oldest job on the ring; when something last went there; since when somebody else waits (0: nobody)
 	uint64_t usedFloor;                 // HgtUser.used of whoever had the engine last: nobody saves up time while idle
-	HgtBad bad[HGT_BAD];                // programs whose jobs were stopped, and their users
-	HgtKnown known[HGT_KNOWN];
 	HgtSpace *twice;                    // its directory wasn't loaded right: it gets one more try
 	HgtSpace *residue;                  // whose data may still be in the execution units; HGT_NOBODY: of someone who is gone
 	bool keepResidue;                   // tests only: shows that there is something to clear
@@ -200,7 +193,6 @@ void hgtIrq(Hgt *h, bool on);                           // GTIMR, GTIER, GTIIR a
 bool hgtIdle(const Hgt *h);
 
 HgtSpace *hgtOpen(Hgt *h, int *err, const HgtOwner &owner = {});
-bool hgtBanned(Hgt *h, const HgtOwner &owner);          // its jobs were stopped again and again: it gets no space for a while
 bool hgtClose(Hgt *h, HgtSpace *s);                     // drops what waits, waits for what runs (or resets the engine); returns as hgtQuiesce
 int hgtMap(Hgt *h, HgtSpace *s, uint64_t va, const uint64_t *bus, uint32_t pages);
 int hgtUnmap(Hgt *h, HgtSpace *s, uint64_t va, uint32_t pages);
@@ -219,6 +211,6 @@ bool hgtReset(Hgt *h);                                  // for tests: resets the
 // for tests: runs dwords on the ring itself (privileged), in the kernel's own context
 int hgtRunRing(Hgt *h, const uint32_t *dw, uint32_t n);
 uint32_t hgtHwsRead(Hgt *h, uint32_t dword);
-enum { HGT_HWS_CRUMB = 0x40, HGT_HWS_DIR = 0x42, HGT_HWS_TEST = 0x80 };    // dwords in the status page
+enum { HGT_HWS_CRUMB = 0x40, HGT_HWS_DIR = 0x42, HGT_HWS_TEST = 0x80, HGT_HWS_JOBS = 0x100 };    // dwords in the status page
 uint32_t hgtHwsGGTT(const Hgt *h);
 uint32_t hgtLeftovers(Hgt *h);                          // GGTT entries and memory that belong to no client but are in use: 0
