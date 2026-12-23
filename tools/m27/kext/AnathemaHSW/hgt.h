@@ -65,7 +65,9 @@ struct HgtJob {
 	HgtBatch b[HGT_JOB_BATCHES];
 };
 
-struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir, asleep, clears, clearNs, reclears; };     // asleep: refused register accesses; reclears: clears that had missed a half slice
+// parts of a change of client: old one off the ring; engine stopped; started for the clearing; clearing; stopped; started; new one's registers
+enum { HGT_PARTS = 7 };
+struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir, asleep, clears, clearNs, reclears, partNs[HGT_PARTS], kept; };     // asleep: refused register accesses; reclears: clears that had missed a thread or a half slice; kept: jobs taken before older ones of others
 
 struct Hgt {
 	HgtOps ops;
@@ -78,14 +80,18 @@ struct Hgt {
 	uint32_t crumb;                     // last breadcrumb handed out
 	HgtSpace space[HGT_SPACES];
 	HgtSpace *cur;                      // whose directory and registers are loaded
-	HgtJob job[HGT_JOBS];               // ring of jobs: [done, put) in order; [done, issued) are on the hardware
+	HgtJob job[HGT_JOBS];
+	uint8_t order[HGT_JOBS];            // which job is where in the queue: [done, put) in order; [done, issued) are on the hardware
 	uint32_t done, issued, put;
 	uint32_t hangMs, jobMs;             // no progress for so long: hung; a job running for so long in all: stopped too
 	uint64_t startNs, moveNs;           // of the oldest job on the ring; of the last sign of life
 	uint32_t lastSign[4];
 	HgtSpace *residue;                  // whose data may still be in the execution units; HGT_NOBODY: of someone who is gone
 	bool keepResidue;                   // tests only: shows that there is something to clear
-	uint32_t mark, euBytes;
+	uint32_t mark, looks, rest;         // of the clearing job
+	uint32_t sliceUs;                   // so long a client may go on with its own jobs while another waits
+	uint64_t sliceNs;                   // when the current one got the engine
+	uint64_t partAt;
 	uint32_t goldenDirs, goldenDir[4];  // where the register image holds the directory's address
 	HgtStats st;
 };

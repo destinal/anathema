@@ -4,7 +4,7 @@
 // Rewritten for Anathema from Linux's i915 driver as OpenBSD carries it (openbsd/src f7752989, sys/dev/pci/drm/i915/gt):
 // ring start and stop, directory load and context switch (intel_ring_submission.c), page tables (gen6_ppgtt.c, intel_gtt.h),
 // flushes and breadcrumbs (gen6_engine_cs.c), stopping an engine (intel_engine_cs.c), reset (intel_reset.c), workarounds
-// (intel_workarounds.c, intel_clock_gating.c), forcewake (intel_uncore.c). The order of a client change is Anathema's.
+// (intel_workarounds.c, intel_clock_gating.c), forcewake (intel_uncore.c), clock (intel_rps.c). The order of a client change is Anathema's.
 // Those files are under MIT:
 //
 // Copyright (c) 2003-2023 Intel Corporation
@@ -114,6 +114,18 @@ void workarounds(Hgt *h)
 	wr(h, GFX_MODE, mEn(TLB_INVALIDATE_EXPLICIT | REPLAY_MODE));
 	wr(h, GT_MODE, WIZ_HASHING_MASK << 16 | WIZ_HASHING_16x4);
 	wr(h, RING_MI_MODE, mEn(ASYNC_FLIP_PERF_DISABLE));
+}
+
+// Asks for a clock. Without RP_CONTROL the request is ignored: the engine then stays at the step the firmware left (measured: 200 MHz, with 1250 asked for)
+void clock(Hgt *h, uint32_t step)
+{
+	wr(h, RP_DOWN_TIMEOUT, 50000);
+	wr(h, RP_IDLE_HYSTERSIS, 10);
+	wr(h, RP_UP_EI, 12500); wr(h, RP_UP_THRESHOLD, 11875);  // only for interrupts that stay off
+	wr(h, RP_DOWN_EI, 25000); wr(h, RP_DOWN_THRESHOLD, 21250);
+	wr(h, RP_CONTROL, RP_CONTROL_ON);
+	wr(h, RPNSWREQ, step << 24);
+	wr(h, RP_INTERRUPT_LIMITS, step << 24);
 }
 
 bool stopEngine(Hgt *h)
@@ -262,7 +274,25 @@ bool reset(Hgt *h)
 	return true;
 }
 
-HgtJob &at(Hgt *h, uint32_t i) { return h->job[i % HGT_JOBS]; }
+HgtJob &at(Hgt *h, uint32_t i) { return h->job[h->order[i % HGT_JOBS]]; }
+
+// The next job belongs to someone else than the current client. If that one has more waiting and hasn't had the engine for long,
+// its first is moved to the front: a change costs more than most jobs
+void keepClient(Hgt *h)
+{
+	if (!h->cur || h->ops.now(h->ops.ctx) - h->sliceNs > h->sliceUs * 1000ull) return;
+	for (uint32_t i = h->issued + 1; i != h->put; i++) {
+		if (at(h, i).s != h->cur) continue;
+		uint8_t j = h->order[i % HGT_JOBS];
+		for (; i != h->issued; i--) h->order[i % HGT_JOBS] = h->order[(i - 1) % HGT_JOBS];
+		h->order[i % HGT_JOBS] = j;
+		h->st.kept++;
+		return;
+	}
+}
+
+// Where the time of a change goes
+void part(Hgt *h, int i) { uint64_t t = h->ops.now(h->ops.ctx); h->st.partNs[i] += t - h->partAt; h->partAt = t; }
 
 // Leaves the current client: its registers go into its image while its own directory is loaded (a register image can hold
 // the directory's address: saved later it would hold the next client's), then the engine stops with the ring disabled.
@@ -275,20 +305,24 @@ bool leave(Hgt *h)
 	invalidate(o);
 	crumb(o, ++h->crumb);
 	end(h, o);
-	return waitCrumb(h, h->crumb, 50000) && ringEmpty(h) && stopEngine(h);
+	bool ended = waitCrumb(h, h->crumb, 50000) && ringEmpty(h);
+	part(h, 0);
+	ended = stopEngine(h) && ended;
+	part(h, 1);
+	return ended;
 }
 
-// Clears registers and shared local memory of the execution units, in the kernel's own space: no client can reach the job.
-// Before: the ring is disabled and nobody's registers are live. After: the same
+// Clears registers and shared local memory of the execution units and the URB, in the kernel's own space: no client can reach the
+// job. Before: the ring is disabled and nobody's registers are live. After: the same
 bool clearEU(Hgt *h)
 {
 	uint64_t t = h->ops.now(h->ops.ctx);
-	volatile uint32_t *marks = (volatile uint32_t *)((char *)h->eu.cpu + EU_MARKS);
-	bool all = false;
-	for (int i = 0; i < 4 && !all; i++) {
-		const HgtEU job = {kGrfFill, kSlmFill, sizeof kGrfFill, sizeof kSlmFill, 0, 0, ++h->mark};
-		uint32_t n = hgtEUJob((uint32_t *)h->eu.cpu, EU_VA, &job);
+	uint32_t seen = 0;
+	for (uint32_t i = 0; i < 4 && seen != EU_ALL; i++) {
+		if (!++h->mark) { h->mark = 1; __builtin_memset((char *)h->eu.cpu + EU_MARKS, 0, 4096); }      // a mark is used once
+		hgtClearJob((uint32_t *)h->eu.cpu, EU_VA, h->mark, h->looks << i * 2, h->rest);
 		if (!startEngine(h, &h->space[0])) return false;
+		part(h, 2);
 		Out o = begin(h, JOB_DW);
 		invalidate(o);
 		put(o, MI(OP_LRI, 3));                              // the client may have changed these two
@@ -299,15 +333,18 @@ bool clearEU(Hgt *h)
 		invalidate(o);
 		crumb(o, ++h->crumb);
 		end(h, o);
-		h->euBytes = n;
-		if (!waitCrumb(h, h->crumb, 100000) || !ringEmpty(h) || !stopEngine(h)) {
-			LOG(h, "clearing the execution units: no end (acthd %x ipehr %x instdone %x)", rd(h, RING_ACTHD), rd(h, RING_IPEHR), rd(h, RING_INSTDONE));
+		bool ended = waitCrumb(h, h->crumb, 100000) && ringEmpty(h);
+		part(h, 3);
+		if (!ended || !stopEngine(h)) {
+			seen = hgtClearSeen((const volatile uint32_t *)h->eu.cpu, h->mark);
+			LOG(h, "clearing the execution units: no end, %u threads and %u half slices seen (acthd %x ipehr %x instdone %x)", seen & 0xffff, seen >> 16, rd(h, RING_ACTHD), rd(h, RING_IPEHR), rd(h, RING_INSTDONE));
 			return false;
 		}
-		all = marks[0] == h->mark && marks[1] == h->mark;   // both half slices had the job
-		if (!all) h->st.reclears++;
+		part(h, 4);
+		seen = hgtClearSeen((const volatile uint32_t *)h->eu.cpu, h->mark);
+		if (seen != EU_ALL) h->st.reclears++;
 	}
-	if (!all) { LOG(h, "clearing the execution units: marks %x %x, not %x", marks[0], marks[1], h->mark); return false; }
+	if (seen != EU_ALL) { LOG(h, "clearing the execution units: reached %u of %u threads and %u of 2 half slices", seen & 0xffff, EU_THREADS, seen >> 16); return false; }
 	h->residue = nullptr;
 	h->st.clears++;
 	h->st.clearNs += h->ops.now(h->ops.ctx) - t;
@@ -317,6 +354,7 @@ bool clearEU(Hgt *h)
 bool enter(Hgt *h, HgtSpace *s)
 {
 	uint64_t t = h->ops.now(h->ops.ctx);
+	h->partAt = t;
 	if (h->cur && !leave(h)) {
 		LOG(h, "client %u: the engine didn't come to rest (head %x tail %x ipehr %x)", h->cur->idx, rd(h, RING_HEAD), h->tail, rd(h, RING_IPEHR));
 		if (h->cur->idx) { h->cur->dead = true; h->cur->hangs++; }
@@ -331,6 +369,7 @@ bool enter(Hgt *h, HgtSpace *s)
 	}
 	if (s->idx) h->residue = s;
 	if (!startEngine(h, s)) { LOG(h, "client %u: ring doesn't start", s->idx); if (!reset(h)) return false; h->cur = nullptr; stopEngine(h); if (!startEngine(h, s)) return lose(h); }
+	part(h, 5);
 	Out o = begin(h, JOB_DW);
 	flush(o);
 	invalidate(o);
@@ -348,8 +387,10 @@ bool enter(Hgt *h, HgtSpace *s)
 		if (reset(h) && !s->idx) lose(h);
 		return false;
 	}
+	part(h, 6);
 	h->st.switches++;
-	t = h->ops.now(h->ops.ctx) - t;
+	h->sliceNs = h->ops.now(h->ops.ctx);
+	t = h->sliceNs - t;
 	h->st.switchNs += t;
 	if (t > h->st.switchNsMax) h->st.switchNsMax = t;
 	return true;
@@ -422,6 +463,10 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 	if (aperture & 0x1fffff || h->border < 512 || h->border > HGT_GGTT_END - P_PD - HGT_SPACES * 512 - 512) return HGT_EINVAL;
 	h->hangMs = 1500;
 	h->jobMs = 10000;
+	h->looks = 500;
+	h->rest = 8;
+	h->sliceUs = 2000;
+	for (uint32_t i = 0; i < HGT_JOBS; i++) h->order[i] = (uint8_t)i;
 	if (!alloc(h, HGT_RING_PAGES, &h->ring) || !alloc(h, 1, &h->hws) || !alloc(h, 1, &h->scratch) || !alloc(h, HGT_CTX_PAGES, &h->golden) || !alloc(h, EU_PAGES, &h->eu)) { hgtStop(h); return HGT_ENOMEM; }
 	uint32_t clk = rd(h, LCPLL_CTL);
 	if (clk == ~0u || clk & LCPLL_OFF || !(clk & LCPLL_LOCK)) { LOG(h, "the chip's main clock is off (%x): nothing touched", clk); hgtStop(h); return HGT_ELOST; }
@@ -456,10 +501,11 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 	}
 	dropSpace(h, g);
 	if (e) { hgtStop(h); return e; }
-	uint32_t cap = rd(h, RP_STATE_CAP) & 0xff;              // the fastest non-turbo step, as long as the driver runs
-	if (cap) wr(h, RPNSWREQ, cap << 24);
+	uint32_t cap = rd(h, RP_STATE_CAP);
+	if (cap & 0xff) clock(h, cap & 0xff);                   // the fastest non-turbo step, as long as the driver runs
 	h->st = HgtStats{};
-	LOG(h, "engine up: ring head %x, directory %x, step %u", rd(h, RING_HEAD), rd(h, PP_DIR_BASE), cap);
+	h->ops.delay(h->ops.ctx, 1000);
+	LOG(h, "engine up: ring head %x, directory %x, clock step %u of %u (50 MHz each)", rd(h, RING_HEAD), rd(h, PP_DIR_BASE), rd(h, RPSTAT1) >> 7 & 0x7f, cap & 0xff);
 	return HGT_OK;
 }
 
@@ -469,7 +515,7 @@ void hgtStop(Hgt *h)
 		if (h->awake) {
 			stopEngine(h);
 			if (!resetEngine(h)) h->stuck = true;           // it forgets every address it had
-			else if (forcewake(h, true)) wr(h, RENDER_HWS_PGA, 0);
+			else if (forcewake(h, true)) { wr(h, RENDER_HWS_PGA, 0); uint32_t c = rd(h, RP_STATE_CAP) >> 16 & 0xff; if (c) wr(h, RPNSWREQ, c << 24); wr(h, RP_CONTROL, 0); }
 		}
 		if (h->stuck) LOG(h, "the engine doesn't answer: its memory stays taken");
 		for (uint32_t p = h->border + HGT_GUARD; p < HGT_GGTT_END; p++) ggtt(h, p, 0);
@@ -509,6 +555,7 @@ void hgtPump(Hgt *h)
 		else if (t - h->startNs > h->jobMs * 1000000ull) hang(h, "one job ran too long");
 	}
 	while (h->issued != h->put && !h->lost) {
+		if (at(h, h->issued).s && at(h, h->issued).s != h->cur) keepClient(h);
 		HgtJob &j = at(h, h->issued);
 		if (!j.s || j.s->dead) {                            // dropped, or its client hung: nothing of it runs any more
 			if (h->issued != h->done) break;                // keeps the order simple

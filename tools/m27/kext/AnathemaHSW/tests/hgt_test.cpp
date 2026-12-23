@@ -142,6 +142,30 @@ int main(int argc, char **)
 		CHECK(r.h->lost && r.h->st.asleep && !r.s.violations);
 		hgtStop(r.h.get());
 	}
+	{   // a client's jobs run in a row while others wait, but not for ever, and nobody's overtake each other
+		Rig r(v);
+		HgtSpace *a = open(r), *b = open(r);
+		uint64_t q, sw = 0;
+		{
+			Buf ca(r, a, 0x10000, 2), cb(r, b, 0x10000, 2);
+			for (uint32_t slice : {2000u, 0u}) {
+				r.h->sliceUs = slice; sw = r.h->st.switches; uint64_t kept = r.h->st.kept;
+				Buf busy(r, a, 0x20000, 1); busy.store(0x11000, 0); busy.go(&q);      // the rest is queued behind it
+				for (uint32_t i = 0; i < 40; i++) {
+					Buf &c = i & 1 ? cb : ca;                   // each job: the last one's number to the next place, then its own
+					uint32_t *p = c.p() + i * 8; const uint32_t t[] = {MI(OP_STORE_DW, 2), 0, 0x11000 + i / 2 * 4, i + 1, MI(OP_BATCH_END, 0), 0};
+					memcpy(p, t, sizeof t); HgtBatch bt{0x10000 + i * 32, 24}; if (hgtSubmit(r.h.get(), i & 1 ? b : a, &bt, 1, &q)) fails++;
+				}
+				r.run();
+				CHECK(r.h->st.switches - sw <= (slice ? 3u : 42u) && (slice ? r.h->st.kept > kept : r.h->st.kept == kept));
+				for (uint32_t i = 0; i < 40; i++) CHECK((i & 1 ? cb : ca).p()[1024 + i / 2] == i + 1);
+			}
+			CHECK(a->completed == a->submitted && b->completed == b->submitted);
+			hgtClose(r.h.get(), a); hgtClose(r.h.get(), b);
+		}
+		hgtStop(r.h.get());
+		CHECK(!r.s.allocs && !r.s.violations);
+	}
 	{   // unmapped pages are out of the chip's reach once hgtQuiesce returns; new tables reach a client that is on the engine; ring wraps
 		Rig r(v);
 		HgtSpace *a = open(r);

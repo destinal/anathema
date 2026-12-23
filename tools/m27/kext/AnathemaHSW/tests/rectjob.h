@@ -2,7 +2,7 @@
 // The commands' layouts are from Mesa's genxml/gen75.xml (MIT, Copyright (C) 2016 Intel Corporation). SPDX-License-Identifier: MIT
 #pragma once
 #include "copyjob.h"
-struct RectJob { uint32_t image, width, height, pitch, x0, y0, x1, y1; float red, green, blue, alpha; };
+struct RectJob { uint32_t image, width, height, pitch, x0, y0, x1, y1; float red, green, blue, alpha; bool keep = false; };       // keep: blended so that the image stays as it is
 enum { RECT_DW = 220 };
 // page: 4 KB of zeroed memory that the client has at va, for the state. Returns the end of the commands written to p
 static inline uint32_t *rectJob(uint32_t *p, uint32_t *page, uint32_t va, const RectJob &r)
@@ -22,6 +22,7 @@ static inline uint32_t *rectJob(uint32_t *p, uint32_t *page, uint32_t va, const 
 	s[0] = 1u << 29 | 0xc0 << 18; s[1] = r.image; s[2] = (r.height - 1) << 16 | (r.width - 1); s[3] = r.pitch - 1; s[7] = 4 << 25 | 5 << 22 | 6 << 19 | 7 << 16;
 	page[TABLE / 4] = SURF;
 	page[VIEWPORT / 4 + 1] = f(1);
+	page[BLEND / 4] = r.keep ? 1u << 31 | 0x11 << 20 | 1 << 15 | 0x11 << 5 | 1 : 0;
 	const uint32_t xy[3][2] = {{r.x1, r.y1}, {r.x0, r.y1}, {r.x0, r.y0}};
 	for (int i = 0; i < 3; i++) { page[VERTS / 4 + i * 2] = f((float)xy[i][0]); page[VERTS / 4 + i * 2 + 1] = f((float)xy[i][1]); }
 

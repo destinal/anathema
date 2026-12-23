@@ -1,6 +1,6 @@
 // hgt on the real chip from a Linux program, through vfio (the IOMMU keeps the chip inside this program's memory). As root,
 // 00:02.0 bound to vfio-pci:   c++ -std=gnu++17 -O2 hgt_vfio.cpp ../hgt.cpp ../hgt_eu.cpp -o hgt_vfio
-//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|reach|rect|residue|hang|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
+//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|mi|reach|rect|residue|cost|hang|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
 // sim: on the simulated chip instead. log: every register write (and each new register read) goes to tests/reglog.py on another
 // computer BEFORE it is made and waits for the answer there, so that the last line says what brought the PC down; fastlog
 // doesn't wait. look only reads, and nothing of the sleeping engine. However it ends (also by TERM, INT, HUP, QUIT, a closed
@@ -12,6 +12,7 @@
 #define HGT_TESTS
 #include "sim.h"
 #include "rectjob.h"
+#include "eujob.h"
 #include <arpa/inet.h>
 #include <csignal>
 #include <sys/socket.h>
@@ -279,26 +280,116 @@ static void priv()
 	}
 }
 
-// What one client leaves in the execution units and what the next finds there, first without clearing
+// What one client leaves behind and what the next finds, first without clearing
 static void residue()
 {
+	const uint32_t W = 0xabcdabcd, L = 0x51515151, U = 0xabc00000;
 	for (int cleared = 0; cleared < 2; cleared++) {
 		h.keepResidue = !cleared;
-		HgtSpace *a = space(), *b = space();
-		{ Buf ja(a, 0x100000, EU_PAGES), jb(b, 0x100000, EU_PAGES);
-		  const HgtEU fill = {kGrfFill, kSlmFill, sizeof kGrfFill, sizeof kSlmFill, 0xabcdabcd, 0x51515151, 0x11}, look = {kGrfLook, kSlmLook, sizeof kGrfLook, sizeof kSlmLook, 0xabcdabcd, 0x51515151, 0x22};
-		  uint64_t q; HgtBatch ba{0x100000, hgtEUJob((uint32_t *)ja.m.cpu, 0x100000, &fill)}, bb{0x100000, hgtEUJob((uint32_t *)jb.m.cpu, 0x100000, &look)};
-		  hgtSubmit(&h, a, &ba, 1, &q); hgtSubmit(&h, b, &bb, 1, &q); run();
-		  volatile uint32_t *ma = ja.p() + EU_MARKS / 4, *mb = jb.p() + EU_MARKS / 4, *out = jb.p() + EU_SURFACE / 4;
-		  uint32_t ran = 0, regs = 0, worst = 0; std::map<uint32_t, int> where;
-		  for (uint32_t i = 0; i < EU_THREADS; i++) { volatile uint32_t *r = out + (i / 16) * 16 * EU_SURFACE_WIDTH / 4 + (i % 16) * 16; if (r[2] != 0x600d) continue; ran++; regs += r[0]; if (r[0] > worst) worst = r[0]; where[r[1] & 0x7fff]++; }
-		  printf("  %s: the first left marks %x %x; the second finds %u of its registers (at most %u in one thread; %u jobs on %zu different threads), %u and %u dwords of its local memory (marks %x %x)\n", cleared ? "cleared" : "not cleared",
-		         ma[0], ma[1], regs, worst, ran, where.size(), mb[0], mb[2], mb[1], mb[3]);
-		  CHECK(ma[0] == 0x11 && ma[1] == 0x11 && mb[1] == 0x22 && mb[3] == 0x22 && ran == EU_THREADS && where.size() == EU_THREADS);
-		  if (cleared) CHECK(regs == 0 && mb[0] == 0 && mb[2] == 0); else CHECK(regs > 0 && mb[0] > 0 && mb[2] > 0);
+		printf("  -- %s\n", cleared ? "cleared" : "not cleared");
+		// registers and local memory; accumulators, flags and address registers; the URB
+		const HgtEU fill[3] = {{kGrfFill, kSlmFill, sizeof kGrfFill, sizeof kSlmFill, W, L, 0x11}, {kArfFill, kSlmFill, sizeof kArfFill, sizeof kSlmFill, W, L, 0x11}, {nullptr, kUrbFill, 0, sizeof kUrbFill, 0, U, 0, 127, 0}};
+		const HgtEU look[3] = {{kGrfLook, kSlmLook, sizeof kGrfLook, sizeof kSlmLook, W, L, 0x22}, {kArfLook, kSlmLook, sizeof kArfLook, sizeof kSlmLook, W, L, 0x22}, {nullptr, kUrbLook, 0, sizeof kUrbLook, 0, ~U & 0xfff00000, 0, 128, 0}};
+		for (int k = 0; k < 3; k++) {
+			HgtSpace *a = space(), *b = space();
+			{ Buf ja(a, 0x100000, EUJ_PAGES), jb(b, 0x100000, EUJ_PAGES);
+			  uint64_t q; HgtBatch ba{0x100000, euJob((uint32_t *)ja.m.cpu, 0x100000, &fill[k])}, bb{0x100000, euJob((uint32_t *)jb.m.cpu, 0x100000, &look[k])};
+			  hgtSubmit(&h, a, &ba, 1, &q); hgtSubmit(&h, b, &bb, 1, &q); run();
+			  volatile uint32_t *mb = jb.p() + EU_MARKS / 4, *out = jb.p() + EU_SURFACE / 4;
+			  if (k == 2) {
+				uint32_t n = 0; for (uint32_t i = 0; i < 128; i++) n += mb[i * 2];      // a look above 128 KB stops the engine
+				printf("  URB: the second finds %u of 32768 dwords (at 1, 64 and 127 KB: %x %x %x)\n", n, mb[3], mb[129], mb[255]);
+				if (cleared) CHECK(!n); else CHECK(n > 16384);
+			  } else {
+				uint32_t ran = 0, regs = 0, worst = 0; std::map<uint32_t, int> where;
+				for (uint32_t i = 0; i < EU_THREADS; i++) { volatile uint32_t *r = out + (i / 16) * 16 * EU_SURFACE_WIDTH / 4 + (i % 16) * 16; if (r[2] != 0x600d) continue; ran++; regs += r[0]; if (r[0] > worst) worst = r[0]; where[r[1] & 0x7fff]++; }
+				printf("  %s: the second finds %u (at most %u in one thread; %u jobs on %zu different threads), %u and %u dwords of local memory (marks %x %x)\n", k ? "accumulators, flags, address registers" : "registers",
+				       regs, worst, ran, where.size(), mb[0], mb[2], mb[1], mb[3]);
+				CHECK(mb[1] == 0x22 && mb[3] == 0x22 && ran == EU_THREADS && where.size() == EU_THREADS);
+				if (cleared) CHECK(regs == 0 && mb[0] == 0 && mb[2] == 0); else CHECK(regs > 0 && mb[0] > 0 && mb[2] > 0);
+			  }
+			  hgtClose(&h, a); hgtClose(&h, b); }
+		}
+		// the level 3 cache: 512 KB read and written by the first at addresses where the second has nothing
+		HgtSpace *a = space(), *b = space(), *c = space(), *d = space();
+		{ enum { N = 2048 };
+		  Buf ca(a, 0x10000, 1), cb(b, 0x10000, 1), ta(a, 0x20000, 1), tb(b, 0x20000, 1), da(a, 0x40000000, N), ea(a, 0x50000000, N), db(b, 0x60000000, 2 * N);
+		  for (uint32_t i = 0; i < N * 1024; i++) da.p()[i] = 0x5ec2e700 + i % 251 + 1;
+		  ta.pair(0, 0x40000000, 0x50000000); tb.pair(0, 0x40000000, 0x60000000); tb.pair(1, 0x50000000, 0x60000000 + N * 4096);
+		  ca.copy(ta, 0, N); ca.go(); cb.copy(tb, 0, N); cb.copy(tb, 1, N); cb.go(); run();
+		  uint32_t bad = 0, copied = 0; for (uint32_t p = 0; p < N; p++) for (uint32_t w = 0; w < 64; w++) { copied += ea.p()[p * 1024 + w] == da.p()[p * 1024 + w]; bad += db.p()[p * 1024 + w] || db.p()[(p + N) * 1024 + w]; }
+		  printf("  caches: the first copied %u of %u words, the second finds %u of them\n", copied, N * 64, bad); CHECK(copied == N * 64 && !bad);
+		  // the render cache and the 3D state: the first draws; the second draws "keep what is there" at the same addresses, over its own image
+		  Buf sa(a, 0x30000, 1), sb(b, 0x30000, 1), pa(a, 0x400000, 256), pb(b, 0x400000, 256);
+		  RectJob j = {0x400000, 512, 512, 2048, 0, 0, 512, 512, 1, 0, 0, 1}, keep = j; keep.keep = true;
+		  for (uint32_t i = 0; i < 256 * 1024; i++) pb.p()[i] = 0x01020300 + i % 200;
+		  ca.at = (uint32_t)(rectJob((uint32_t *)ca.m.cpu, (uint32_t *)sa.m.cpu, 0x30000, j) - (uint32_t *)ca.m.cpu); cb.at = (uint32_t)(rectJob((uint32_t *)cb.m.cpu, (uint32_t *)sb.m.cpu, 0x30000, keep) - (uint32_t *)cb.m.cpu);
+		  ca.go(); cb.go(); run();
+		  uint32_t wrong = 0; for (uint32_t i = 0; i < 256 * 1024; i++) wrong += pb.p()[i] != 0x01020300 + i % 200;
+		  printf("  render cache: %u pixels of the first's picture wrong, %u of the second's\n", rectWrong(pa.p(), j, 0xffff0000), wrong); CHECK(!rectWrong(pa.p(), j, 0xffff0000) && !wrong);
+		  // a new client's register image: the same whether the one before it drew or did nothing
+		  Buf cc(c, 0x10000, 1), cd(d, 0x10000, 1); cc.store(0x10800, 1); cc.go(); run(); hgtQuiesce(&h, c);
+		  ca.at = (uint32_t)(rectJob((uint32_t *)ca.m.cpu, (uint32_t *)sa.m.cpu, 0x30000, j) - (uint32_t *)ca.m.cpu); ca.go(); cd.store(0x10800, 1); cd.go(); run(); hgtQuiesce(&h, d);
+		  hgtQuiesce(&h, a);
+		  const uint32_t *ic = (const uint32_t *)c->ctx.cpu, *id = (const uint32_t *)d->ctx.cpu, *ia = (const uint32_t *)a->ctx.cpu; std::string which; uint32_t diff = 0, drew = 0;
+		  for (uint32_t i = 0; i < HGT_CTX_PAGES * 1024; i++) { drew += ia[i] != ic[i]; if (ic[i] != id[i] && !(i && ic[i - 1] == 0x2358) && diff++ < 12) { char t[60]; snprintf(t, sizeof t, " %x(%x):%08x/%08x", i, i ? ic[i - 1] : 0, ic[i], id[i]); which += t; } }
+		  printf("  register image: the one that drew differs in %u dwords from a new client's; that of a client after it in %u%s\n", drew, diff, which.c_str()); CHECK(drew > 20 && !diff);
+		  for (HgtSpace *x : {a, b, c, d}) hgtClose(&h, x); }
+		// the command streamer's registers: the first fills what a batch can fill, the second reads all that will be allowed
+		a = space(); b = space();
+		{ Buf ca(a, 0x10000, 1), cb(b, 0x10000, 1), da(a, 0x400000, 1), db(b, 0x400000, 1); std::vector<uint32_t> regs;
+		  for (auto r : {std::pair<uint32_t, uint32_t>{0x2290, 0x2294}, {0x2300, 0x2354}, {0x2400, 0x241c}, {0x2420, 0x2420}, {0x2430, 0x2440}, {0x2500, 0x2508}, {0x2600, 0x267c}, {0x5200, 0x521c}, {0x5240, 0x525c}, {0x5280, 0x528c}}) for (uint32_t x = r.first; x <= r.second; x += 4) regs.push_back(x);
+		  for (uint32_t i = 0; i < 16; i++) ca.put({MI(0x1a, 3), 0x081u << 20 | 0x20 << 10, 0x481u << 20 | 0x21 << 10, 0x100u << 20, 0x180u << 20 | i << 10 | 0x31});
+		  ca.put({MI(0xc, 2 << 6)});
+		  for (Buf *x : {&ca, &cb}) for (uint32_t i = 0; i < regs.size(); i++) x->put({MI(OP_SRM, 1), regs[i], 0x400000 + i * 4});
+		  ca.go(); cb.go(); run(); uint32_t left = 0; std::string which;
+		  for (uint32_t i = 0; i < regs.size(); i++) if (db.p()[i]) { left++; char t[60]; snprintf(t, sizeof t, " %x:%x/%x", regs[i], da.p()[i], db.p()[i]); which += t; }
+		  printf("  command streamer: %u of %zu registers aren't 0 for the second (register:first/second):%s\n", left, regs.size(), which.c_str()); CHECK(!left && da.p()[30]);
 		  hgtClose(&h, a); hgtClose(&h, b); }
 	}
 	printf("  %lu clears, %.1f us each, %lu done again\n", h.st.clears, h.st.clearNs / 1e3 / (h.st.clears + !h.st.clears), h.st.reclears);
+}
+
+static void urb()
+{
+	for (uint32_t n : {1u, 2u, 8u, 32u, 64u, 100u, 127u, 128u}) {
+		HgtSpace *b = space(); { Buf jb(b, 0x100000, EUJ_PAGES); uint64_t q, hangs = h.st.hangs; HgtEU look = {nullptr, kUrbLook, 0, sizeof kUrbLook, 0, ~0xabc00000 & 0xfff00000, 0, n, 0};
+		HgtBatch bb{0x100000, euJob((uint32_t *)jb.m.cpu, 0x100000, &look)}; hgtSubmit(&h, b, &bb, 1, &q); run(); printf("  %u groups: %s\n", n, h.st.hangs != hangs ? "hung" : "fine"); hgtClose(&h, b); }
+	}
+}
+
+// What a change of client costs, and where
+static void cost()
+{
+	HgtSpace *a = space(), *b = space();
+	{ Buf ca(a, 0x10000, 1), cb(b, 0x10000, 1);
+	  ca.store(0x10800, 1); cb.store(0x10800, 1); ca.go(); cb.go(); run(); cb.store(0x10800, 1); double t0 = secs(); cb.go(); run(); double one = secs() - t0;
+	  HgtStats s = h.st; h.st.switchNsMax = 0; t0 = secs();
+	  for (int i = 0; i < 1000; i++) { ca.store(0x10800, i); cb.store(0x10800, i); ca.go(); cb.go(); run(); }
+	  double T = secs() - t0; uint64_t n = h.st.switches - s.switches, c = h.st.clears - s.clears;
+	  static const char *const what[HGT_PARTS] = {"old one off the ring", "stop", "start to clear", "clearing job", "stop", "start", "new one's registers"};
+	  printf("  %lu changes in %.0f ms: %.1f us each (worst %.1f), of it clearing %.1f; a job without a change %.1f us; %lu clears done again\n", n, T * 1e3, (h.st.switchNs - s.switchNs) / 1e3 / n, h.st.switchNsMax / 1e3, (h.st.clearNs - s.clearNs) / 1e3 / (c + !c), one * 1e6, h.st.reclears - s.reclears);
+	  for (int i = 0; i < HGT_PARTS; i++) printf("    %-22s %7.1f us\n", what[i], (h.st.partNs[i] - s.partNs[i]) / 1e3 / n);
+	  printf("    clock: %u MHz\n", (reg(RPSTAT1) >> 7 & 0x7f) * 50);
+	  hgtClose(&h, a); hgtClose(&h, b); }
+}
+
+// MI_MATH and MI_PREDICATE, in a client's batch and on the ring: what they leave in the registers
+static void mi()
+{
+	enum { R2 = 0x2610, RESULT = 0x2418 };
+	const std::vector<uint32_t> math = {MI(0x1a, 3), 0x081u << 20 | 0x20 << 10, 0x481u << 20 | 0x21 << 10, 0x100u << 20, 0x180u << 20 | 2 << 10 | 0x31};      // R2 = 0 + LOAD1
+	const uint32_t T = hgtHwsGGTT(&h) + HGT_HWS_TEST * 4;
+	for (int ring = 0; ring < 2; ring++) {
+		HgtSpace *s = space();
+		{ Buf c(s, 0x10000, 1), d(s, 0x400000, 1); std::vector<uint32_t> dw; uint32_t at = ring ? T : 0x400000, g = ring ? MI_GLOBAL_GTT : 0; volatile uint32_t *r = ring ? (volatile uint32_t *)h.hws.cpu + HGT_HWS_TEST : d.p();
+		  auto reg = [&](uint32_t which, uint32_t k) { for (uint32_t v : {MI(OP_SRM, 1) | g, which, at + k * 4}) dw.push_back(v); };
+		  auto go = [&]() { if (ring) hgtRunRing(&h, dw.data(), dw.size()); else { for (uint32_t v : dw) c.put({v}); c.go(); run(); } dw.clear(); };
+		  reg(R2, 0); for (uint32_t v : math) dw.push_back(v); reg(R2, 1); reg(R2 + 4, 2); go();
+		  for (uint32_t op = 0; op < 4; op++) { dw.push_back(MI(0xc, 2 << 6 | op)); reg(RESULT, 3 + op); } go();
+		  printf("  %s: math %x -> %x %x; predicate for compare 0 to 3: %x %x %x %x\n", ring ? "ring  " : "client", r[0], r[1], r[2], r[3], r[4], r[5], r[6]);
+		  memset((void *)(h.hws.cpu ? (char *)h.hws.cpu + HGT_HWS_TEST * 4 : nullptr), 0, 64); hgtClose(&h, s); }
+	}
 }
 
 // Filled rectangles by the 3D pipeline: every pixel of the image checked. And the sum of 4096 numbers by three compute jobs
@@ -448,6 +539,9 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "priv")) priv();
 		else if (!strcmp(argv[i], "hang")) hang();
 		else if (!strcmp(argv[i], "residue")) residue();
+		else if (!strcmp(argv[i], "cost")) cost();
+		else if (!strcmp(argv[i], "urb")) urb();
+		else if (!strcmp(argv[i], "mi")) mi();
 		else if (!strcmp(argv[i], "reach")) reach();
 		else if (!strcmp(argv[i], "rect")) rect();
 		else if (!strcmp(argv[i], "busy")) busy();

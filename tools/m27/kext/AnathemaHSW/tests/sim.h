@@ -29,8 +29,8 @@ struct Sim {
 	bool inBatch = false, dead = false, verbose = false, resetWorks = true, wakes = true, resetting = false;
 	uint32_t bb = 0;
 	// the execution units: what the last job left in the registers of each thread and in both halves of local memory, and whose it is
-	uint32_t surfBase = 0, dynBase = 0, insBase = 0, desc = 0, curbe = 0, threads = 0, grf = 0, slm = 0, left = 1, kernelDir = (BORDER + 65536) * 4 << 10;
-	int clears = 0, lazy = 0;                       // lazy: so many jobs reach one half slice only
+	uint32_t surfBase = 0, dynBase = 0, insBase = 0, desc = 0, curbe = 0, cleared = 0, left = 1, kernelDir = (BORDER + 65536) * 4 << 10;
+	int clears = 0, lazy = 0;                       // lazy: so many jobs miss a hardware thread
 
 	std::map<void *, uint64_t *> live;              // what a driver that gave the chip up keeps for good
 	Sim() { reg[LCPLL_CTL] = 0x44000037; }
@@ -93,22 +93,25 @@ struct Sim {
 			switch (c & 0xffff0000) {
 			case STATE_BASE_ADDRESS: surfBase = d[2] & ~0xfffu; dynBase = d[3] & ~0xfffu; insBase = d[5] & ~0xfffu; break;
 			case PIPELINE_SELECT: case MEDIA_STATE_FLUSH: break;
-			case MEDIA_VFE_STATE: if ((d[2] >> 16) != EU_THREADS - 1) bad("not all threads"); threads = 0; break;
+			case MEDIA_VFE_STATE: if ((d[2] >> 16) != EU_THREADS - 1) bad("not all threads"); break;
 			case MEDIA_CURBE_LOAD: curbe = dynBase + d[3]; break;
 			case MEDIA_INTERFACE_DESCRIPTOR_LOAD: desc = dynBase + d[3]; break;
-			case MEDIA_OBJECT: if (at(insBase + at(desc)) != 0x00000001) bad("no program"); if (++threads == EU_THREADS) grf = d[7]; break;
 			case GPGPU_WALKER: {
-				uint32_t dd = desc + 32 * d[1], k = 0;
-				while (k < 16 && at(insBase + at(dd) + k * 4) == kCopy[k]) k++;
-				if (k == 16) {                                  // copyjob.h's
-					uint32_t t = surfBase + (at(dd + 12) & 0xffe0), from = at(surfBase + at(t) + 4), to = at(surfBase + at(t + 4) + 4);
-					for (uint32_t g = 0; g < d[4]; g++) for (uint32_t w = 0; w < 16; w++) { uint32_t o = g / 4 * 4096 + g % 4 * 64 + w * 4; *pp(to + o) = *pp(from + o); }
-					break;
-				}
-				uint32_t surf = surfBase + at(surfBase + (at(dd + 12) & 0xffe0)), out = at(surf + 4);
-				if (at(insBase + at(dd)) != kSlmFill[0] || (at(dd + 20) >> 16 & 31) != 16) bad("no program or no local memory");
-				slm = at(curbe); *pp(out) = at(curbe + 4);
-				if (lazy) { lazy--; slm = 0xbad; } else *pp(out + 4) = at(curbe + 4);
+				uint32_t dd = desc + 32 * d[1], code = insBase + at(dd), surfs = surfBase + (at(dd + 12) & 0xffe0), out = at(surfBase + at(surfs) + 4);
+				auto is = [&](const uint32_t *k, uint32_t bytes) { for (uint32_t i = 0; i < bytes / 4; i++) if (at(code + i * 4) != k[i]) return false; return true; };
+				if (is(kCopy, sizeof kCopy)) {                  // copyjob.h's
+					uint32_t to = at(surfBase + at(surfs + 4) + 4);
+					for (uint32_t g = 0; g < d[4]; g++) for (uint32_t w = 0; w < 16; w++) { uint32_t o = g / 4 * 4096 + g % 4 * 64 + w * 4; *pp(to + o) = *pp(out + o); }
+				} else if (is(kClearSlm, sizeof kClearSlm)) {   // hgt_eu.cpp's: first the two with local memory, then the rest
+					if ((at(dd + 20) >> 16 & 31) != 16 || d[4] != 2 || at(curbe)) bad("not all local memory");
+					for (uint32_t i = 0; i < 2; i++) *pp(out + i * 4) = *pp(out + 0xc00 + i * 4) = at(curbe + 4);
+					cleared = 1;
+				} else if (is(kClear, sizeof kClear)) {
+					if (!cleared || d[4] != EU_THREADS - 2 || at(curbe + 12) != d[4] - 1) bad("not every thread");
+					for (uint32_t i = lazy ? 3 : 2; i < EU_THREADS; i++) *pp(out + i * 4) = at(curbe + 4);
+					cleared = lazy ? 0 : 2;
+					if (lazy) lazy--;
+				} else bad("no program");
 				break; }
 			default: bad("unknown shader command");
 			}
@@ -123,8 +126,8 @@ struct Sim {
 		case 7: if (user) privileged++; break;
 		case OP_USER_INTERRUPT: reg[GTIIR] |= 1; break;
 		case OP_BATCH_END: if (!user) bad("batch end in the ring"); inBatch = false;
-			if (reg[PP_DIR_BASE] == kernelDir && threads == EU_THREADS && !grf && !slm) { left = 0; clears++; }
-			threads = 0; break;
+			if (reg[PP_DIR_BASE] == kernelDir && cleared == 2) { left = 0; clears++; }
+			cleared = 0; break;
 		case OP_BATCH_START: bb = next(); if (!user && !(c & MI_BATCH_PPGTT && c & MI_BATCH_NON_SECURE)) bad("privileged batch");
 			if (!user && reg[PP_DIR_BASE] != kernelDir) {
 				if (left && left != reg[PP_DIR_BASE]) bad("a client finds what another left in the execution units");
