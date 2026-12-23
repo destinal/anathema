@@ -3,7 +3,7 @@
 //! between them has the file under no name. A directory entry is 32 bytes inside one sector, which is written or not.
 //!
 //! [`Fat::take_over`] is for an update of files that are there, [`Fat::name`] for an installer whose file waits under
-//! another name. The partition must not be mounted, and nothing may hold parts of it in a cache of its own
+//! another name, [`Fat::mend`] for what an ordinary removal leaves when it is cut. The partition must not be mounted, and nothing may hold parts of it in a cache of its own
 //! that it will still write.
 
 #![no_std]
@@ -51,12 +51,16 @@ pub fn swaps(text: &str) -> Vec<Swap> {
     if !text.ends_with("\nend\n") {
         return Vec::new();
     }
-    text.lines().filter_map(|l| l.strip_prefix("swap=")?.parse().ok()).collect()
+    // all or none: with one line lost, the files that go back would not fit those that stay
+    let whole = text.starts_with("version=") && text.lines().all(|l| l == "end" || l.contains('='));
+    let all: Option<Vec<Swap>> = text.lines().filter_map(|l| l.strip_prefix("swap=")).map(|l| l.parse().ok()).collect();
+    all.filter(|_| whole).unwrap_or_default()
 }
 
 pub struct Fat<D> {
     d: D,
     cluster: u64,
+    clusters: u64,
     table: u64,
     data: u64,
     /// FAT32: the root folder's first cluster. FAT16: None, it has a place and length of its own.
@@ -68,6 +72,8 @@ pub struct Fat<D> {
 pub struct Entry {
     /// where it is on the partition
     at: u64,
+    /// the parts of its long name
+    long: Vec<u64>,
     pub name: String,
     short: [u8; 11],
     /// where its contents are: first cluster (two halves) and size, as they stand in the entry
@@ -157,12 +163,13 @@ impl<D: Disk> Fat<D> {
         let data = root16 + (roots * 32).div_ceil(SECTOR);
         let all = if n16(19) != 0 { n16(19) } else { n32(32) };
         // the number of clusters alone says which FAT it is
-        let root = match all.saturating_sub(data) / per_cluster {
+        let clusters = all.saturating_sub(data) / per_cluster;
+        let root = match clusters {
             0..=4084 => return Err("the boot partition is a FAT12, too small for this".into()),
             4085..=65524 => None,
             _ => Some(n32(44)),
         };
-        Ok(Fat { d, cluster: per_cluster * SECTOR, table: reserved * SECTOR, data: data * SECTOR, root, root16: (root16 * SECTOR, roots * 32) })
+        Ok(Fat { d, cluster: per_cluster * SECTOR, clusters, table: reserved * SECTOR, data: data * SECTOR, root, root16: (root16 * SECTOR, roots * 32) })
     }
 
     fn read(&mut self, at: u64, len: u64) -> Result<Vec<u8>, String> {
@@ -193,24 +200,30 @@ impl<D: Disk> Fat<D> {
     }
 
     fn entries(&mut self, folder: Option<u64>) -> Result<Vec<Entry>, String> {
-        let (mut all, mut long) = (vec![], Vec::<u16>::new());
+        let (mut all, mut long, mut parts) = (vec![], Vec::<u16>::new(), vec![]);
         for (start, len) in self.pieces(folder)? {
             for (i, e) in self.read(start, len)?.chunks_exact(32).enumerate() {
+                let at = start + 32 * i as u64;
                 match (e[0], e[11]) {
                     (0, _) => return Ok(all),
-                    (0xE5, _) => long.clear(),
+                    (0xE5, _) => {
+                        long.clear();
+                        parts.clear();
+                    }
                     (_, a) if a & 0x3F == LONG => {
                         // the parts of a long name stand before the entry, the last one first
                         let part = [&e[1..11], &e[14..26], &e[28..32]].concat();
+                        parts.push(at);
                         long.splice(0..0, part.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
                     }
                     (_, a) => {
                         let end = long.iter().position(|c| *c == 0 || *c == 0xFFFF).unwrap_or(long.len());
                         let name = if long.is_empty() { short_name(e) } else { String::from_utf16_lossy(&long[..end]) };
                         long.clear();
+                        let long = core::mem::take(&mut parts);
                         if a & LABEL == 0 {
                             let place = Place { high: [e[20], e[21]], low: [e[26], e[27]], size: [e[28], e[29], e[30], e[31]] };
-                            all.push(Entry { at: start + 32 * i as u64, name, short: e[..11].try_into().unwrap(), place, dir: a & DIR != 0 });
+                            all.push(Entry { at, long, name, short: e[..11].try_into().unwrap(), place, dir: a & DIR != 0 });
                         }
                     }
                 }
@@ -255,6 +268,53 @@ impl<D: Disk> Fat<D> {
 
     fn point(&mut self, e: &Entry, to: Place) -> Result<(), String> {
         self.change(e.at, &[(20, &to.high), (26, &to.low), (28, &to.size)])
+    }
+
+    /// Does the chain from `first` reach an end, over clusters that are in use?
+    fn is_whole(&mut self, first: u64) -> Result<bool, String> {
+        let (wide, mut c) = (self.root.is_some(), first);
+        let (len, end) = if wide { (4, 0x0FFF_FFF8) } else { (2, 0xFFF8) };
+        let (mut have, mut sector) = (u64::MAX, Vec::new());
+        for _ in 0..self.clusters {
+            if c < 2 || c >= self.clusters + 2 {
+                return Ok(false);
+            }
+            let at = self.table + c * len;
+            if at / SECTOR != have {
+                have = at / SECTOR;
+                sector = self.read(have * SECTOR, SECTOR)?;
+            }
+            let n = &sector[(at % SECTOR) as usize..][..len as usize];
+            c = n.iter().rev().fold(0, |a, b| a << 8 | u64::from(*b)) & 0x0FFF_FFFF;
+            if c >= end {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whoever removes a file gives its clusters free first and takes its name away afterwards. A cut in between leaves a
+    /// name that points to free space: the next file written gets that space, and loses it when the name is removed once
+    /// more. This takes such names away, among Anathema's own files. It has to come before anything else is written.
+    /// The names it took.
+    pub fn mend(&mut self) -> Result<Vec<String>, String> {
+        let mut done = vec![];
+        // on a shared boot partition the rest of EFI/BOOT is another system's, and a loader in use is never removed
+        for (folder, ours) in [("anathema", ""), ("EFI/BOOT", "BOOTX64.EFI."), ("EFI/Anathema", "BOOTX64.EFI.")] {
+            let Some(f) = self.look(folder, true)? else { continue };
+            for e in self.entries(Some(u64::from(f.place.first())))? {
+                let first = u64::from(e.place.first());
+                let mine = e.name.get(..ours.len()).is_some_and(|n| n.eq_ignore_ascii_case(ours));
+                if !e.dir && mine && first != 0 && !self.is_whole(first)? {
+                    // the entry itself first: without it the parts of the long name mean nothing
+                    for at in core::iter::once(e.at).chain(e.long.iter().copied()) {
+                        self.change(at, &[(0, &[0xE5])])?;
+                    }
+                    done.push(format!("{folder}/{}", e.name));
+                }
+            }
+        }
+        Ok(done)
     }
 
     /// What [`Fat::finish`] is to do for `path` to get the contents of `from`. Both must be there. Writes nothing.

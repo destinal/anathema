@@ -761,15 +761,15 @@ mod uefi_app {
         blog.extend_from_slice(b"copies: stopped before macOS\n");
         let _ = fs.write(cstr16!("\\anathema\\boot.log"), &blog);
         // an update waiting to be confirmed counts this start only if it goes on
-        let recount = |fs: &mut FileSystem, less: u32| {
-            let anathema_xboot::update::Outcome::Counted(n) = update else { return };
-            let path = cstr16!("\\anathema\\update-pending");
-            let new = fs.read(path).ok().and_then(|raw| anathema_xboot::update::recount(&raw, n.saturating_sub(less)));
-            if let Some(new) = new {
-                let _ = fs.write(path, new.as_bytes());
-            }
+        let recount = |less: u32| {
+            use anathema_xboot::update::{recount, Esp, Outcome, PENDING};
+            let Outcome::Counted(n) = update else { return };
+            with_volume(|v| {
+                let new = v.read(PENDING).and_then(|raw| recount(&raw, n.saturating_sub(less)));
+                new.is_some_and(|new| v.write(PENDING, new.as_bytes()))
+            });
         };
-        recount(fs, 1);
+        recount(1);
         let text = twin::screen(&places);
         let _ = uefi::system::with_stdout(|o| o.clear());
         print!("\n{}", text);
@@ -785,7 +785,7 @@ mod uefi_app {
             }
             boot::stall(core::time::Duration::from_millis(50));
         }
-        recount(fs, 0);
+        recount(0);
         let _ = writeln!(note, "copies: going on, C was pressed");
         note
     }
@@ -1792,6 +1792,13 @@ mod uefi_app {
             }
         }
         fn write(&mut self, path: &str, data: &[u8]) -> bool {
+            // the same length goes over the old contents, so that a cut leaves the one or the other: the count of starts
+            if !data.is_empty() && self.read(path).is_some_and(|old| old.len() == data.len()) {
+                let Some(mut file) = self.open(path, FileMode::ReadWrite).ok().and_then(FileHandle::into_regular_file) else {
+                    return false;
+                };
+                return file.write(data).is_ok() && file.flush().is_ok();
+            }
             // there is no truncate: delete, then create
             if self.exists(path) != Some(false) && !self.remove(path) {
                 return false;
@@ -1888,10 +1895,14 @@ mod uefi_app {
     }
 
     fn take_back(why: &mut String) -> bool {
-        // run() has the volume open and lets nobody else have it
+        with_volume(|v| anathema_xboot::update::take_back(v, why))
+    }
+
+    // run() has the volume open and lets nobody else have it
+    fn with_volume(f: impl FnOnce(&mut Volume) -> bool) -> bool {
         let device = protocol::<uefi::proto::loaded_image::LoadedImage>(boot::image_handle()).and_then(|i| i.device());
         let Some(mut fs) = device.and_then(protocol::<uefi::proto::media::fs::SimpleFileSystem>) else { return false };
-        fs.open_volume().is_ok_and(|root| anathema_xboot::update::take_back(&mut Volume(root), why))
+        fs.open_volume().is_ok_and(|root| f(&mut Volume(root)))
     }
 
     pub(super) fn run() -> Status {
@@ -1919,6 +1930,11 @@ mod uefi_app {
         println!("previous kernel log: {} bytes", prev_log.len());
 
         let mut update_note = String::new();
+        if with_volume(|v| anathema_xboot::update::mend(v, &mut update_note)) {
+            print!("{}", update_note);
+            com1(&update_note);
+            uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status::SUCCESS, None);
+        }
         let update = check_update(&mut update_note);
         let fs_proto = match boot::get_image_file_system(boot::image_handle()) {
             Ok(p) => p,
@@ -1927,7 +1943,7 @@ mod uefi_app {
         let mut fs = FileSystem::new(fs_proto);
         // Stay on the filesystem that loaded us. The UEFI filesystem writer flushes
         // each checkpoint. Never switch to a raw disk (but for the last
-        // writes before a reset, see take_back) or write after ExitBootServices.
+        // writes before a reset, see take_back and mend) or write after ExitBootServices.
         let paths = [
             cstr16!("\\anathema\\early0.log"),
             cstr16!("\\anathema\\early1.log"),

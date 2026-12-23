@@ -10,6 +10,8 @@
 //! without a name is a PC that starts nothing. So the files trade places by one sector each (crates/anathema-fat), and
 //! what is to be traded is written down before (`swap=` lines of [`ROLLED_BACK`]): the next start does the rest. The
 //! pending file is gone by then, because the loader that comes back may be one that would still rename and remove.
+//! The other files are written and removed the firmware's way, and a cut in that can leave a name that points to free
+//! space. [`mend`] comes before every other write, or the marker would share that space with a log.
 //! When anything is in doubt the boot goes on unchanged.
 
 use alloc::boxed::Box;
@@ -172,6 +174,23 @@ pub fn spare_stays<'a>(record: &[u8], targets: impl IntoIterator<Item = &'a str>
         && !targets.into_iter().any(|t| [KEXT_COLLECTION, KERNEL].iter().any(|k| t.eq_ignore_ascii_case(k)))
 }
 
+/// The very first at a start: finishes the removal of files that a power cut left half removed (anathema-fat). True: there
+/// were some, so reset the machine, the firmware may still hold what was there before.
+pub fn mend(esp: &mut impl Esp, log: &mut String) -> bool {
+    let Some(mut fat) = esp.disk().and_then(|d| Fat::open(d).ok()) else { return false };
+    match fat.mend() {
+        Ok(names) if names.is_empty() => false,
+        Ok(names) => {
+            let _ = writeln!(log, "half removed before a power cut, gone now: {}", names.join(", "));
+            true
+        }
+        Err(e) => {
+            let _ = writeln!(log, "{e}");
+            false
+        }
+    }
+}
+
 /// Run once per boot, before anything else is read from the ESP. `log` gets a line for the boot log.
 pub fn check(esp: &mut impl Esp, log: &mut String) -> Outcome {
     let Some(raw) = esp.read(PENDING) else { return half_back(esp, log) };
@@ -189,7 +208,7 @@ pub fn check(esp: &mut impl Esp, log: &mut String) -> Outcome {
         let _ = writeln!(log, "update {}: unconfirmed boot {n} of {MAX_TRIES}", p.version);
         return Outcome::Counted(n);
     }
-    roll_back(esp, &p, log)
+    roll_back(esp, &p, text, log)
 }
 
 fn with_tries(text: &str, n: u32) -> String {
@@ -215,6 +234,7 @@ pub fn undo_damaged(esp: &mut impl Esp, usable: impl Fn(&[u8]) -> bool, log: &mu
         (Some(p), Some(r)) => parse(p).is_some_and(|p| spare_stays(r.as_bytes(), p.targets)),
         _ => false,
     };
+    let counted = pending.is_some();
     let Some(raw) = pending.or(record) else { return Outcome::Nothing };
     let mut body: String = raw.strip_suffix("end\n").unwrap_or_default().into();
     if spare {
@@ -225,23 +245,25 @@ pub fn undo_damaged(esp: &mut impl Esp, usable: impl Fn(&[u8]) -> bool, log: &mu
         let _ = writeln!(log, "no usable earlier kext collection to go back to");
         return Outcome::Nothing;
     }
-    // as a pending file that is out of tries, so `check` finishes the job after a power cut
+    // as a pending file that is out of tries, so `check` finishes the job after a power cut. One that is there already is
+    // not written again: cut short, that would lose it, and as it is the next start ends up here once more.
     let mut text = with_tries(&body, MAX_TRIES);
     if !text.contains(DAMAGED) {
         text.push_str(DAMAGED);
     }
     text.push_str("end\n");
-    if !esp.write(PENDING, text.as_bytes()) {
+    if !counted && !esp.write(PENDING, text.as_bytes()) {
         let _ = writeln!(log, "cannot write {PENDING}: nothing put back");
         return Outcome::Failed;
     }
     match parse(&text) {
-        Some(p) => roll_back(esp, &p, log),
+        Some(p) => roll_back(esp, &p, &text, log),
         None => Outcome::Failed,
     }
 }
 
-fn roll_back(esp: &mut impl Esp, p: &Pending, log: &mut String) -> Outcome {
+/// `text`: the pending file `p` is from, as the next start has to find it if this one renames.
+fn roll_back(esp: &mut impl Esp, p: &Pending, text: &str, log: &mut String) -> Outcome {
     let _ = if p.damaged {
         writeln!(log, "the kext collection of {} is damaged: going back to {}", p.version, p.previous)
     } else {
@@ -291,7 +313,7 @@ fn roll_back(esp: &mut impl Esp, p: &Pending, log: &mut String) -> Outcome {
     if plan.is_empty() {
         // either a power cut after the last move, or there never was anything to go back to
         let finished = esp.exists(ROLLED_BACK) == Some(true);
-        return match clear(esp, p) {
+        return match clear(esp, p, false) {
             true if finished => Outcome::RolledBack,
             true => Outcome::Nothing,
             false => Outcome::Failed,
@@ -301,6 +323,9 @@ fn roll_back(esp: &mut impl Esp, p: &Pending, log: &mut String) -> Outcome {
         Ok(s) => s,
         Err(e) => {
             let _ = writeln!(log, "{e}: the files are renamed, keep the power on");
+            if esp.read(PENDING).as_deref() != Some(text.as_bytes()) && !esp.write(PENDING, text.as_bytes()) {
+                return Outcome::Failed;
+            }
             Vec::new()
         }
     };
@@ -326,7 +351,7 @@ fn roll_back(esp: &mut impl Esp, p: &Pending, log: &mut String) -> Outcome {
         }
     }
     // only a reset with the counter really gone, or every boot would reset again
-    if clear(esp, p) {
+    if clear(esp, p, !swaps.is_empty()) {
         Outcome::RolledBack
     } else {
         Outcome::Failed
@@ -395,11 +420,17 @@ pub fn take_back(esp: &mut impl Esp, log: &mut String) -> bool {
     true
 }
 
-fn clear(esp: &mut impl Esp, p: &Pending) -> bool {
-    // the .prev copies are used up, so what described them goes first
+fn clear(esp: &mut impl Esp, p: &Pending, noted: bool) -> bool {
+    // renamed: the .prev copies are used up, so what described them goes first. `noted`, to be done by take_back: the
+    // record goes last, because the pending file alone does not say that the spare collection goes back too
+    if noted {
+        esp.remove(PENDING);
+    }
     if !esp.read(UNDO).is_some_and(|r| spare_stays(&r, p.targets.iter().copied())) {
         esp.remove(UNDO);
     }
-    esp.remove(PENDING);
+    if !noted {
+        esp.remove(PENDING);
+    }
     esp.exists(PENDING) == Some(false)
 }

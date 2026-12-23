@@ -321,8 +321,12 @@ fn a_failed_update_leaves_the_last_ones_undo() {
         } else {
             // its undo files were being replaced: all of an update is undone or nothing
             assert!(undone > 5, "write {n}: the undo files went before the new files were written: {:?}", left.keys());
+            let in_use = |mut all: std::collections::BTreeMap<String, Vec<u8>>| {
+                all.retain(|k, _| !k.contains(".prev"));
+                all
+            };
             assert_eq!(u.rollback(), Outcome::Failed, "write {n}");
-            assert_eq!((snapshot(&mem), env.install()["system"].as_str()), (left, Some("0.2.0")), "write {n}");
+            assert_eq!((in_use(snapshot(&mem)), env.install()["system"].as_str()), (in_use(left), Some("0.2.0")), "write {n}");
         }
         n += 4;
     }

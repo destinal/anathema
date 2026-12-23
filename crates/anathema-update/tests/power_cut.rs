@@ -4,7 +4,7 @@
 mod common;
 use anathema_update::esp::EspOpener;
 use anathema_update::updater::{Outcome, Updater};
-use anathema_xboot::update::{take_back, undo_damaged, Esp, Outcome as Loader, MAX_TRIES, PENDING, ROLLED_BACK};
+use anathema_xboot::update::{mend, take_back, undo_damaged, Esp, Outcome as Loader, MAX_TRIES, PENDING, ROLLED_BACK};
 use common::*;
 use common::image::{start, Firmware, Image};
 use fatfs::FatType::{self, Fat16, Fat32};
@@ -208,6 +208,50 @@ fn no_cut_in_the_undo_of_a_loader_costs_the_spare_collection() {
     });
 }
 
+/// An unconfirmed update of the loader alone, and then the collection is found damaged: the earlier loader and the
+/// installer's spare collection go back together, whenever the power fails, and never does the way back get lost.
+#[test]
+fn no_cut_stops_a_loader_and_the_spare_collection_from_going_back() {
+    let (env, op) = (Env::new(), Opener::new(standard_image()));
+    let mut esp = Image(op.mem.clone());
+    let good = esp.read("anathema/xkc.bin").unwrap();
+    assert!(esp.write("anathema/xkc.bin.prev", &good));
+    assert!(esp.write("anathema/update-undo", b"version=0.1.0\nprevious=0.1.0\ntries=0\ntarget=anathema/xkc.bin\nend\n"));
+    let old = set(&snapshot(&op.mem));
+    let mut files = standard_update();
+    files.truncate(1);
+    let dir = env.staged("up");
+    write_update(&dir, &manifest_json("0.2.0", Some("0.1.0"), &files), &files);
+    assert_eq!(updater(&env, &op, "one").apply(dir.to_str().unwrap()), Outcome::Done);
+    assert_eq!(start(&mut Firmware(&op)), Loader::Counted(1));
+    assert!(esp.write("anathema/xkc.bin", b"damaged"));
+    let new = set(&snapshot(&op.mem));
+    // the loader up to the kernel: false, it stops
+    let boot = |esp: &mut dyn FnMut() -> (Loader, bool)| (0..8).find_map(|_| Some(esp()).filter(|(o, _)| *o != Loader::RolledBack).map(|(_, up)| up));
+    fn once(esp: &mut impl Esp, good: &[u8]) -> (Loader, bool) {
+        if start(esp) == Loader::RolledBack {
+            return (Loader::RolledBack, false);
+        }
+        if esp.read("anathema/xkc.bin").as_deref() == Some(good) {
+            return (Loader::Nothing, true);
+        }
+        let o = undo_damaged(esp, |kc| kc == good, &mut String::new());
+        (o, o == Loader::RolledBack && take_back(esp, &mut String::new()))
+    }
+    let before = op.mem.deep_clone();
+    op.log.lock().unwrap().clear();
+    assert_eq!(boot(&mut || once(&mut Firmware(&op), &good)), Some(true));
+    assert_eq!(set(&snapshot(&op.mem)), old);
+    cuts(&before, &op, &mut |at, m, _| {
+        whole_files(at, m, &old, &new);
+        assert_eq!(boot(&mut || once(&mut Image(m.clone()), &good)), Some(true), "{at}: the loader stops");
+        assert_eq!(set(&snapshot(m)), old, "{at}");
+        assert_eq!(updater(&Env::new(), &Opener::new(m.clone()), "two").confirm(), Outcome::Done, "{at}");
+        assert_eq!(set(&snapshot(m)), old, "{at}: after the helper");
+        assert!(!snapshot(m).keys().any(|k| k.contains(".prev") || k.contains("update-")), "{at}: {:?}", snapshot(m).keys());
+    });
+}
+
 /// The loader went back, or an update was cut half way, and the power goes again while the helper takes care of it:
 /// somebody still says so.
 #[test]
@@ -253,6 +297,49 @@ fn no_cut_loses_the_message(env: &Env, mut op: Opener, says: &str) {
         updater(&e, &Opener::new(m.clone()), "three").confirm();
         assert_eq!((e.status()["message"].as_str(), e.install()), (Some(says), last.clone()), "{at}");
     });
+}
+
+/// Removing a file is several writes, its space first and its name last. After a cut the name must not stay behind for a
+/// place that the next file gets; and another system's files are not ours to put right.
+#[test]
+fn a_removal_that_was_cut_is_finished_before_anything_is_written() {
+    const GONE: [&str; 3] = ["anathema/update-pending", "anathema/a longer name than eight.log", "EFI/BOOT/BOOTX64.EFI.prev"];
+    const OTHERS: &str = "EFI/BOOT/another system.efi";
+    for kind in [Fat16, Fat32] {
+        let mut files = vec![("anathema/xkc.bin", vec![1u8; 3000]), ("EFI/BOOT/BOOTX64.EFI", vec![2; 2000]), (OTHERS, vec![9; 1500])];
+        files.extend(GONE.map(|p| (p, vec![5; 200_000])));
+        let op = Opener::new(make_fat(kind, if kind == Fat16 { 16 } else { 36 }, &files.iter().map(|(p, d)| (*p, &d[..])).collect::<Vec<_>>()));
+        let before = op.mem.deep_clone();
+        for p in GONE.iter().chain([&OTHERS]) {
+            assert!(Firmware(&op).remove(p));
+        }
+        let (mut taken, mut left) = (0, 0);
+        cuts(&before, &op, &mut |at, m, _| {
+            let at = &format!("{kind:?}, {at}");
+            let mut esp = Image(m.clone());
+            let there = |esp: &mut Image| [&GONE[..], &[OTHERS]].concat().iter().map(|p| esp.exists(p).unwrap()).collect::<Vec<_>>();
+            let (was, mut log) = (there(&mut esp), String::new());
+            let mended = mend(&mut esp, &mut log);
+            let is = there(&mut esp);
+            assert_eq!((was != is, was[3]), (mended, is[3]), "{at}: {log}");
+            assert!(!mend(&mut esp, &mut String::new()), "{at}: a reset at every start");
+            taken += usize::from(mended);
+            left += usize::from(mended && is[..3].contains(&true));
+            for p in GONE.iter().zip(&is).filter(|(_, is)| **is).map(|(p, _)| p) {
+                assert_eq!(esp.read(p).unwrap(), vec![5; 200_000], "{at}: {p}");
+            }
+            // new files, and what is left of the old ones removed: no file loses its contents
+            assert!(esp.write("anathema/new 1", &[7; 100_000]) && esp.write("anathema/new 2", &[8; 100_000]), "{at}");
+            for p in GONE.iter().zip(&is).filter(|(_, is)| **is).map(|(p, _)| p) {
+                assert!(esp.remove(p), "{at}");
+            }
+            assert!(esp.write("anathema/new 3", &[6; 100_000]), "{at}");
+            for (p, d) in [("anathema/new 1", vec![7; 100_000]), ("anathema/new 2", vec![8; 100_000]), ("anathema/xkc.bin", vec![1; 3000]), ("EFI/BOOT/BOOTX64.EFI", vec![2; 2000])] {
+                assert!(esp.read(p) == Some(d), "{at}: {p} is damaged");
+            }
+        });
+        assert!(taken > 3 && left > 0, "{kind:?}: {taken} {left}");
+    }
 }
 
 /// For an installer: the last file gets its name by one write, and only a file that has no long name.

@@ -1,7 +1,17 @@
 use super::{Mem, Opener};
 use anathema_update::{blockdev::Dev, esp::EspOpener};
-use anathema_xboot::update::{check, take_back, Esp, Outcome};
-use std::io::{Read, Write};
+use anathema_xboot::update::{check, mend, take_back, Esp, Outcome};
+use std::io::{Read, Seek, SeekFrom, Write};
+
+/// As main.rs writes: the same length goes over what is there, all else is removed and created.
+fn put<D: Read + Write + Seek>(fs: &fatfs::FileSystem<D>, p: &str, data: &[u8]) -> bool {
+    let root = fs.root_dir();
+    let len = root.open_file(p).ok().and_then(|mut f| f.seek(SeekFrom::End(0)).ok());
+    if len.is_some_and(|l| l != data.len() as u64 || l == 0) && root.remove(p).is_err() {
+        return false;
+    }
+    root.create_file(p).is_ok_and(|mut f| f.write_all(data).is_ok())
+}
 
 /// The loader's view of the test image.
 pub struct Image(pub Mem);
@@ -25,8 +35,7 @@ impl Esp for Image {
     }
     fn write(&mut self, p: &str, data: &[u8]) -> bool {
         let fs = self.fs();
-        let Ok(mut f) = fs.root_dir().create_file(p) else { return false };
-        f.truncate().is_ok() && f.write_all(data).is_ok()
+        put(&fs, p, data)
     }
     fn remove(&mut self, p: &str) -> bool {
         self.fs().root_dir().remove(p).is_ok()
@@ -41,9 +50,23 @@ impl Esp for Image {
     }
 }
 
+/// Written at a start, whatever happens to an update: `snapshot` leaves them out.
+pub const LOGS: [&str; 2] = ["anathema/kernel-prev.log", "anathema/update.log"];
+
 /// One start of the loader as far as the update goes, with what it does before a reset.
 pub fn start(esp: &mut impl Esp) -> Outcome {
-    let (o, mut log) = (check(esp, &mut String::new()), String::new());
+    let (mut log, mut again) = (String::new(), String::new());
+    if mend(esp, &mut log) {
+        assert!(!mend(esp, &mut again), "a reset at every start: {log}{again}");
+    }
+    let (mut note, mut log) = (String::new(), String::new());
+    let o = check(esp, &mut note);
+    // main.rs writes its logs between the two, by removing and creating them
+    let mut rewrite = |p: &str, text: &str| assert!((esp.exists(p) == Some(false) || esp.remove(p)) && esp.write(p, text.as_bytes()), "{p}");
+    rewrite(LOGS[0], "no kernel log from a previous run found in RAM\n");
+    if !note.is_empty() {
+        rewrite(LOGS[1], &note);
+    }
     if o == Outcome::RolledBack {
         assert!(take_back(esp, &mut log), "{log}");
     }
@@ -72,7 +95,7 @@ impl Esp for Firmware<'_> {
     }
     fn write(&mut self, p: &str, data: &[u8]) -> bool {
         let fs = self.fs();
-        let ok = fs.root_dir().create_file(p).is_ok_and(|mut f| f.truncate().is_ok() && f.write_all(data).is_ok());
+        let ok = put(&fs, p, data);
         fs.unmount().unwrap();
         self.on_the_drive(ok)
     }

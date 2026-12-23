@@ -229,7 +229,7 @@ pub fn snapshot(mem: &Mem) -> BTreeMap<String, Vec<u8>> {
             let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
             if e.is_dir() {
                 walk(&e.to_dir(), &path, out);
-            } else {
+            } else if !image::LOGS.contains(&path.to_ascii_lowercase().as_str()) {
                 let mut v = Vec::new();
                 e.to_file().read_to_end(&mut v).unwrap();
                 out.insert(path.to_ascii_lowercase(), v);
