@@ -63,7 +63,8 @@ CASES = {
     "panic-at-once": dict(quirks="by-drive", plan="aa", want="OO", spoil="panic-1"),
     "panic-in-the-countdown": dict(quirks="by-drive", plan="aaa", want="OOO", spoil="panic-2"),
     "panic-out-of-memory": dict(quirks="by-drive", plan="aa", want="OO", spoil="panic-3"),
-    "panic-and-next-ignored": dict(quirks="by-drive+ignore-next", plan="aa", want="OO", spoil="panic-2"),
+    # the guard counts the restarts of a panic too: the menu then waits for a person
+    "panic-and-next-ignored": dict(quirks="by-drive+ignore-next", plan="aa", want="WW", spoil="panic-2"),
     # an update helper of beta1 wrote its loader over the menu: a firmware that picks our drive gets macOS, until the
     # choice is made again from the stick. (system-update.sh gives those installations no loader update.)
     "loader-over-the-menu": dict(quirks="by-drive", plan="aa", want="AA", spoil="old-updater"),
