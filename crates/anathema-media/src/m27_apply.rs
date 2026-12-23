@@ -680,6 +680,18 @@ pub fn bluetooth_off(t: &mut Tree) -> Result<()> {
     t.put(&format!("{LD}/com.anathema.btstub.plist"), BTSTUB_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)
 }
 
+/// Gives a restored app the front when AccessibilityUIServer had it first after a login; no menu bar otherwise. Source and
+/// build: tools/m27/r273/firstapp.
+pub const FIRSTAPP: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-first-app");
+
+pub const FIRSTAPP_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.first-app.plist");
+
+pub fn first_app(t: &mut Tree) -> Result<()> {
+    t.say("== the menu bar after a slow login with restored windows");
+    t.put("usr/local/sbin/anathema-first-app", FIRSTAPP, 0o755)?;
+    t.put(&format!("{LA}/com.anathema.first-app.plist"), FIRSTAPP_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)
+}
+
 /// coreaudiod only stayed up with this HAL plug-in out of the way (it is for Apple's own audio hardware).
 pub const VM_MACAUDIO: &str = "System/Library/Audio/Plug-Ins/HAL/MacAudio.driver";
 
@@ -776,6 +788,7 @@ pub fn apply(t: &mut Tree, cfg: &Cfg, now: f64) -> Result<()> {
     t.say("== dyld caches");
     install_caches(t, &cfg.payload)?;
     bluetooth_off(t)?;
+    first_app(t)?;
     if let Some(d) = &cfg.donor_dslocal {
         t.say("== fix273b: system users and groups from the donor dslocal");
         let n = copy_missing_dslocal(t, d)?;
@@ -1459,6 +1472,15 @@ mod tests {
             assert_eq!(t.mode_of("usr/local/sbin/anathema-btstub").unwrap(), 0o755);
             assert_eq!(t.mode_of(&format!("{LD}/com.anathema.btstub.plist")).unwrap(), 0o644);
         }
+    }
+
+    #[test]
+    fn first_app_is_a_login_job() {
+        let tmp = Tmp::new("firstapp");
+        let mut t = Tree::new(&tmp.0.join("root"));
+        first_app(&mut t).unwrap();
+        assert_eq!(t.mode_of("usr/local/sbin/anathema-first-app").unwrap(), 0o755);
+        assert_eq!(t.mode_of(&format!("{LA}/com.anathema.first-app.plist")).unwrap(), 0o644);
     }
 
     #[test]

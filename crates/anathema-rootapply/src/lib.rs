@@ -21,6 +21,9 @@ const BOOTFIX_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest
 // Holds bluetoothd's service name while bluetoothd is off (tools/m27/r273/btstub has the source and the build).
 const BTSTUB: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-btstub");
 const BTSTUB_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.btstub.plist");
+// Gives a restored app the front when AccessibilityUIServer had it first after a login: no menu bar otherwise (tools/m27/r273/firstapp).
+const FIRSTAPP: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-first-app");
+const FIRSTAPP_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.first-app.plist");
 // a boot task is done before the first daemon starts, so it also mounts the Data volume: mds aborts without it
 const FEATUREFLAGS: &str = "#!/bin/sh\n/usr/libexec/init_featureflags.real \"$@\"\necho \"m27: init_featureflags exited $? (ignored)\" > /dev/console\n/usr/bin/timeout -k 5 30 /usr/local/sbin/anathema-datavol early\nexit 0\n";
 
@@ -367,6 +370,14 @@ impl Applier {
         for (p, b, mode) in [
             ("/usr/local/sbin/anathema-btstub".to_string(), BTSTUB, 0o755),
             (format!("{ld}/com.anathema.btstub.plist"), BTSTUB_PLIST.replace("\r\n", "\n").as_bytes(), 0o644),
+        ] {
+            self.t.write_bytes(&p, b, mode, 0, Some(0))?;
+            say(&format!("installed {}", rel(&p)));
+        }
+        say("== the menu bar after a slow login with restored windows");
+        for (p, b, mode) in [
+            ("/usr/local/sbin/anathema-first-app".to_string(), FIRSTAPP, 0o755),
+            (format!("{la}/com.anathema.first-app.plist"), FIRSTAPP_PLIST.replace("\r\n", "\n").as_bytes(), 0o644),
         ] {
             self.t.write_bytes(&p, b, mode, 0, Some(0))?;
             say(&format!("installed {}", rel(&p)));

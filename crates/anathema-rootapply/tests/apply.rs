@@ -135,6 +135,15 @@ fn applies_like_apply_sh() {
     // renames, removals
     assert!(tree.join(format!("{ld}/com.apple.bluetoothd.plist.off")).exists());
     assert!(!tree.join(format!("{ld}/com.apple.bluetoothd.plist")).exists());
+    // the menu bar's helper: an x86_64 program that launchd starts once in every login on the screen, never again after it ended
+    let first = fs::read(tree.join("usr/local/sbin/anathema-first-app")).unwrap();
+    assert_eq!(first[..8], [0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]);
+    let job = Value::from_file(tree.join("System/Library/LaunchAgents/com.anathema.first-app.plist")).unwrap();
+    let job = job.as_dictionary().unwrap();
+    assert_eq!(job["ProgramArguments"].as_array().unwrap()[0].as_string(), Some("/usr/local/sbin/anathema-first-app"));
+    assert_eq!(job["LimitLoadToSessionType"].as_string(), Some("Aqua"));
+    assert_eq!(job["RunAtLoad"].as_boolean(), Some(true));
+    assert!(!job.contains_key("KeepAlive"));
     // the stub holds bluetoothd's name: an x86_64 program, the name launchd gives it is the one it listens on, not root
     let stub = fs::read(tree.join("usr/local/sbin/anathema-btstub")).unwrap();
     assert_eq!(stub[..8], [0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]);
@@ -265,6 +274,8 @@ fn applies_like_apply_sh() {
     assert!(m.contains_key("/System/Library/LaunchDaemons/com.apple.bluetoothd.plist.off"));
     assert_eq!(m["/usr/local/sbin/anathema-btstub"], (0, 0, 0o755));
     assert_eq!(m["/System/Library/LaunchDaemons/com.anathema.btstub.plist"], (0, 0, 0o644));
+    assert_eq!(m["/usr/local/sbin/anathema-first-app"], (0, 0, 0o755));
+    assert_eq!(m["/System/Library/LaunchAgents/com.anathema.first-app.plist"], (0, 0, 0o644));
     assert!(!m.contains_key("/private/var/db/.AppleSetupDone"));
     assert_eq!(m["/System/Library/CoreServices/MenuBarAgent.app/Contents/Info.plist"].0, 0);
     let _ = uuid;

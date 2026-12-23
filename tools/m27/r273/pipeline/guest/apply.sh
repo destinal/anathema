@@ -36,6 +36,10 @@ off $LD/com.apple.bluetoothd.plist
 inst $W/anathema-btstub $MP/usr/local/sbin/anathema-btstub 755 0:0
 inst $W/com.anathema.btstub.plist $LD/com.anathema.btstub.plist 644 0:0
 
+say "== the menu bar after a slow login with restored windows (../../firstapp)"
+inst $W/anathema-first-app $MP/usr/local/sbin/anathema-first-app 755 0:0
+inst $W/com.anathema.first-app.plist $LA/com.anathema.first-app.plist 644 0:0
+
 say "== fix273b: system users and groups from the helper's dslocal (the host can't read the template's)"
 # Before the login user is made: the admin group only exists after this. The helper's own accounts (uid >= 500) are
 # not copied, and admin's membership is reset to root (the user is added by fix37).

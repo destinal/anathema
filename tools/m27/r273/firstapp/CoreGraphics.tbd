@@ -1,0 +1,9 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ x86_64-macos ]
+install-name: '/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics'
+current-version: 1
+exports:
+  - targets: [ x86_64-macos ]
+    symbols: [ _CGWindowListCopyWindowInfo, _CGSessionCopyCurrentDictionary, _kCGWindowLayer, _kCGWindowOwnerPID, _kCGWindowOwnerName, _kCGWindowAlpha ]
+...
