@@ -635,6 +635,8 @@ void Translator::emitBuiltins()
 				b.op(spv::OpCompositeExtract, tU32, {tgThis, 1})}), b.op(spv::OpCompositeExtract, tU32, {tgThis, 2})});
 			v = fitScalarBuiltin(b.op(spv::OpShiftRightLogical, tU32, {b.op(spv::OpIAdd, tU32, {n, b.cU32(31)}), b.cU32(5)}), t);
 		}
+		else if (r.role == "air.stage_in")
+			v = stageInArg(r, t, gpos);
 		else if (r.role == "air.stage_in_grid_origin" || r.role == "air.stage_in_grid_size")
 			v = fitBuiltin(b.cNull(tV3), t); // zero without a stage-in region, and setStageInRegion: is not implemented
 		else if (r.role == "air.thread_index_in_quadgroup")
@@ -656,6 +658,7 @@ void Translator::emitFunction()
 	b.beginFunction(fnId, b.tVoid(), b.tFn(b.tVoid(), {}));
 	Id pre = b.newId();
 	b.label(pre);
+	curLabel = pre; // stage-in loads are range-checked with branches
 	if (privBytes) {
 		Id arr = b.tArray(tU32, b.cU32((privBytes + 3) / 4));
 		privWords = (privBytes + 3) / 4;

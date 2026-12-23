@@ -156,7 +156,7 @@ Id Translator::resourceArg(const ArgRole &r, Type *t, Argument *arg)
 }
 
 // decodes !air.sampler_states (02 §7.7, R-AIR-33: unknown codes are refused)
-static ConstSampler decodeSampler(const GlobalVariable *g)
+static ConstSampler decodeSampler(const GlobalVariable *g, std::vector<std::string> &notes)
 {
 	const Constant *init = g->getInitializer();
 	uint64_t w0 = 0, w1 = 0;
@@ -188,8 +188,12 @@ static ConstSampler decodeSampler(const GlobalVariable *g)
 	s.rAddress = addr(f(6, 3));
 	s.magFilter = f(9, 2);
 	s.minFilter = f(11, 2);
-	if (s.magFilter > 1 || s.minFilter > 1)
-		throw Unsupported("constexpr sampler: bicubic filtering (T4)");
+	if (s.magFilter > 2 || s.minFilter > 2)
+		throw Unsupported("constexpr sampler: filter code 3");
+	if (s.magFilter == 2 || s.minFilter == 2) { // few Vulkan devices filter cubically; smooth enough, and better than no pipeline
+		s.magFilter = std::min(s.magFilter, 1u), s.minFilter = std::min(s.minFilter, 1u);
+		notes.push_back("bicubic sampler '" + g->getName().str() + "' filters linearly");
+	}
 	s.mipFilter = f(13, 2);
 	if (s.mipFilter > 2)
 		throw Unsupported("constexpr sampler: mip filter code 3");
@@ -223,7 +227,7 @@ void Translator::collectSamplerStates()
 		if (constSamplerIdx.count(gv))
 			continue;
 		constSamplerIdx.emplace(gv, (uint32_t)info.constSamplers.size());
-		info.constSamplers.push_back(decodeSampler(gv));
+		info.constSamplers.push_back(decodeSampler(gv, info.notes));
 	}
 }
 

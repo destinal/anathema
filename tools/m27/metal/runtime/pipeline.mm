@@ -44,6 +44,8 @@ air2spv::Options anaTranslatorOptions(AnaVk *vk)
 	opt.viewportOutput = vk->viewportOutput && vk->features.multiViewport;
 	opt.clipDistance = vk->features.shaderClipDistance;
 	opt.stencilExport = vk->stencilExport;
+	opt.barycentric = vk->barycentric;
+	opt.fragmentSubgroups = (vk->subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) && (vk->subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT);
 	// debug (plist TranslatorOff = array of "float16", "int8", "int16", "float64"): translate as if the device lacked
 	// them (wider types instead), to find driver differences in the code we generate; "bounds": no range checks on
 	// buffer accesses
@@ -129,6 +131,14 @@ void anaDumpShader(const std::string &name, const std::vector<uint8_t> &air, con
 	}
 	air2spv::Options opt = anaTranslatorOptions(vk);
 	opt.linked = anaLinkedFunctions(desc.linkedFunctions, "compute");
+	if (MTLStageInputOutputDescriptor *si = desc.stageInputDescriptor)
+		for (NSUInteger i = 0; i < 31; i++) {
+			MTLAttributeDescriptor *a = si.attributes[i];
+			if (a.format == MTLAttributeFormatInvalid) continue;
+			MTLBufferLayoutDescriptor *l = si.layouts[a.bufferIndex];
+			opt.stageIn.push_back({(uint32_t)i, (uint32_t)a.format, (uint32_t)a.offset, (uint32_t)a.bufferIndex, (uint32_t)l.stride, (uint32_t)l.stepFunction,
+			                       (uint32_t)l.stepRate, (uint32_t)si.indexBufferIndex, si.indexType == MTLIndexTypeUInt32});
+		}
 	std::vector<uint32_t> spv;
 	std::string err;
 	_entry = fn.name.UTF8String;

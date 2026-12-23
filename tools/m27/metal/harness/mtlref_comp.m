@@ -55,6 +55,8 @@ static NSString *const kDisp = @
 "  o[k + 5] = ts.x | ts.y << 8 | ts.z << 16; o[k + 6] = tgs.x | tgs.y << 8 | tgs.z << 16; o[k + 7] = dt.x | dt.y << 8 | dt.z << 16; o[k + 8] = org.x | org.y << 8; o[k + 9] = gsz.x | gsz.y << 8; o[k + 10] = o[k + 11] = 1; }\n"
 "struct SI { float4 a [[attribute(0)]]; float2 b [[attribute(1)]]; };\n"
 "kernel void sin_(SI in [[stage_in]], device float4 *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = in.a + in.b.xyxy; }\n"
+"struct SJ { float3 a [[attribute(0)]]; uint2 b [[attribute(1)]]; float4 c [[attribute(2)]]; half2 d [[attribute(3)]]; int e [[attribute(4)]]; float4 f [[attribute(5)]]; float4 g [[attribute(6)]]; };\n"
+"kernel void sin2(SJ in [[stage_in]], device float4 *o [[buffer(0)]], uint2 p [[thread_position_in_grid]]) { uint i = (p.y * 4 + p.x) * 5; o[i] = float4(in.a, in.e); o[i + 1] = float4(float2(in.b), float2(in.d)); o[i + 2] = in.c; o[i + 3] = in.f; o[i + 4] = in.g; }\n"
 "kernel void tgm(threadgroup uint *m [[threadgroup(0)]], threadgroup float4 *n [[threadgroup(1)]], device float4 *o [[buffer(0)]], uint i [[thread_index_in_threadgroup]], uint g [[thread_position_in_grid]]) {\n"
 "  m[i] = g * 3; n[i] = float4(i); threadgroup_barrier(mem_flags::mem_threadgroup); o[g] = n[(i + 1) % 16] + m[(i + 5) % 16]; }\n";
 
@@ -224,6 +226,32 @@ static void dispatch(void)
 			id<MTLBuffer> o = buf(NULL, 128);
 			if (run1(p, MTLSizeMake(8, 1, 1), @[], @[], @[ o, buf(in, sizeof in) ])) emit("", "f32:1e-5", o.contents, 128);
 		}
+	}
+	for (int k = 0; k < 4; k++) { // every step function, narrow and packed formats, missing components
+		static const char *N[] = {"x", "y", "xindexed", "yindexed32"};
+		if (!begin("dispatch.stagein.%s", N[k])) continue;
+		MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+		cd.computeFunction = [lib(kDisp) newFunctionWithName:@"sin2"];
+		MTLStageInputOutputDescriptor *sd = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
+		static const MTLAttributeFormat F[7] = {MTLAttributeFormatShort2Normalized, MTLAttributeFormatUShort2, MTLAttributeFormatInt1010102Normalized, MTLAttributeFormatHalf2,
+			MTLAttributeFormatChar, MTLAttributeFormatUChar4Normalized_BGRA, MTLAttributeFormatUInt1010102Normalized};
+		static const int O[7] = {0, 4, 8, 12, 16, 20, 24};
+		for (int i = 0; i < 7; i++) sd.attributes[i].format = F[i], sd.attributes[i].offset = O[i], sd.attributes[i].bufferIndex = i == 3 ? 3 : 1;
+		sd.layouts[1].stride = 28; sd.layouts[1].stepFunction = MTLStepFunctionThreadPositionInGridX + k;
+		sd.layouts[3].stride = 28; sd.layouts[3].stepFunction = MTLStepFunctionThreadPositionInGridY;
+		sd.indexBufferIndex = 2;
+		sd.indexType = k == 3 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
+		cd.stageInputDescriptor = sd;
+		NSError *e = nil;
+		id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:cd options:0 reflection:nil error:&e];
+		if (!p) { note(e.localizedDescription); continue; }
+		uint8_t in[8 * 28];
+		for (int i = 0; i < 8 * 28; i++) in[i] = (uint8_t)(i * 37 + i / 7 * 11);
+		for (int i = 0; i < 8; i++) { __fp16 h[2] = {i * 1.5f, -i}; memcpy(in + i * 28 + 12, h, 4); }
+		uint16_t i16[4] = {5, 0, 7, 2};
+		uint32_t i32[4] = {6, 1, 3, 4};
+		id<MTLBuffer> o = buf(NULL, 16 * 80);
+		if (run1(p, MTLSizeMake(4, 4, 1), @[], @[], @[ o, buf(in, sizeof in), k == 3 ? buf(i32, sizeof i32) : buf(i16, sizeof i16), buf(in, sizeof in) ])) emit("", "f32:1e-5:1e-4", o.contents, 16 * 80);
 	}
 	if (begin("dispatch.tgmem")) {
 		id<MTLComputePipelineState> p = kern(kDisp, @"tgm");

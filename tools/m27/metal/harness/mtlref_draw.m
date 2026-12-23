@@ -22,6 +22,12 @@ static NSString *const kSrc = @
 "struct VSh { float4 pos [[position, shared]]; float4 col [[shared]]; };\n"
 "vertex VSh vssh(uint i [[vertex_id]], const device In *v [[buffer(0)]]) { VSh o; o.pos = v[i].pos; o.col = v[i].col; return o; }\n"
 "fragment float4 fs(V2 in [[stage_in]]) { return in.col; }\n"
+"struct VB { float4 pos [[position]]; bool odd [[flat]]; bool2 b2 [[flat]]; };\n"
+"vertex VB vsbool(uint i [[vertex_id]], const device float4 *p [[buffer(0)]]) { VB o; o.pos = p[i]; o.odd = (i / 3) & 1; o.b2 = bool2(i > 5, i < 3); return o; }\n"
+"fragment float4 fsbool(VB in [[stage_in]]) { return float4(in.odd ? 1 : .25, in.b2.x ? 1 : .25, in.b2.y ? 1 : .25, 1); }\n"
+"fragment float4 fsbary(V2 in [[stage_in]], float3 b [[barycentric_coord]]) { return float4(b, 1); }\n"
+"fragment float4 fsbarynp(V2 in [[stage_in]], float2 b [[barycentric_coord, center_no_perspective]]) { return float4(b, 0, 1); }\n"
+"fragment float4 fslane(V2 in [[stage_in]], uint l [[thread_index_in_simdgroup]], uint n [[threads_per_simdgroup]]) { return float4(l < n, n >= 4, 0, 1); }\n"
 "fragment float4 fsinfo(V2 in [[stage_in]], bool ff [[front_facing]], uint pid [[primitive_id]]) { return float4(in.pos.xy / 32, ff ? 1 : .25, float(pid + 1) / 16); }\n"
 "fragment float4 fspos(V2 in [[stage_in]]) { return in.pos; }\n"
 "fragment float4 fspt(V2 in [[stage_in]], float2 pc [[point_coord]]) { return float4(pc, 1, 1); }\n"
@@ -313,6 +319,16 @@ static void raster(void)
 			p.w = p.h = 32;
 			if (go(&p)) outc(&p, "", "u8:1");
 		}
+	for (int k = 0; k < 4; k++) { // perspective (w differs), strips (vertex order), bool values between the stages, SIMD lanes
+		static const char *N[] = {"bary", "bary.noperspective", "boolvarying", "lane"};
+		if (!begin("raster.%s", N[k])) continue;
+		struct pass p = P(k == 2 ? @"vsbool" : @"vs", @[ @"fsbary", @"fsbarynp", @"fsbool", @"fslane" ][k], ^(id<MTLRenderCommandEncoder> e) {
+			[e setVertexBuffer:vb offset:0 atIndex:0];
+			[e drawPrimitives:k == 2 ? MTLPrimitiveTypeTriangle : MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:24];
+		});
+		p.w = p.h = 32;
+		if (go(&p)) outc(&p, "", "u8:2");
+	}
 	static const char *tn[] = {"point", "line", "linestrip", "tri", "strip"};
 	for (int t = 0; t < 5; t++)
 		for (int k = 0; k < 6; k++) {

@@ -21,6 +21,11 @@ static const AnaFormat kFormats[] = {
 	F(R16Uint, R16_UINT, 2, 'u', false, false, false, false),
 	F(R16Sint, R16_SINT, 2, 'i', false, false, false, false),
 	F(R16Float, R16_SFLOAT, 2, 'f', false, false, false, false),
+	// packed 16-bit colours: no Mac2 GPU promises them, but apps for Apple silicon may bring them and every desktop GPU reads them
+	F(B5G6R5Unorm, R5G6B5_UNORM_PACK16, 2, 'f', false, false, false, false),
+	F(A1BGR5Unorm, R5G5B5A1_UNORM_PACK16, 2, 'f', false, false, false, true),
+	F(ABGR4Unorm, R4G4B4A4_UNORM_PACK16, 2, 'f', false, false, false, true),
+	F(BGR5A1Unorm, A1R5G5B5_UNORM_PACK16, 2, 'f', false, false, false, true),
 	F(RG8Unorm, R8G8_UNORM, 2, 'f', false, false, false, false, MTLPixelFormatRG8Unorm_sRGB),
 	F(RG8Unorm_sRGB, R8G8_SRGB, 2, 'f', false, false, true, false, MTLPixelFormatRG8Unorm),
 	F(RG8Snorm, R8G8_SNORM, 2, 'f', false, false, false, false),
