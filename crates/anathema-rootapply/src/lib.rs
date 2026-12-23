@@ -544,7 +544,6 @@ impl Applier {
         let np = "/usr/local/sbin/anathema-nogpu";
         self.t.write_bytes(np, NOGPU_SH.replace("\r\n", "\n").as_bytes(), 0o755, 0, Some(0))?;
         say(&format!("installed {}", rel(np)));
-        // in /System: for an agent in /Library every account gets a notice about a new background item
         let np = "/System/Library/LaunchAgents/com.anathema.nogpu.plist";
         self.t.write_bytes(np, NOGPU_PLIST.replace("\r\n", "\n").as_bytes(), 0o644, 0, Some(0))?;
         say(&format!("installed {}", rel(np)));
