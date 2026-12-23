@@ -1,13 +1,13 @@
 //! Time stamp counters that differ between processors, put right by the kernel's own start of each processor.
 //!
-//! tsc.rs has the why. xnu starts every other processor through `i386_start_cpu`, at boot and again after sleep (S3),
-//! where the counters restart from what the firmware leaves; it never sets a counter itself. Two hooks:
-//! - `i386_start_cpu` on the starting processor: raise a flag, let the original send INIT and SIPI, then answer with the
-//!   own counter until the new processor is satisfied or `limit` ticks have passed. Interrupts are off there and all the
-//!   kernel would do is wait for the new one.
-//! - `cpu_syscall_init` on the new processor, before it counts as running: with the flag up, measure the other counter (the
-//!   quickest of 64 exchanges) and move the own one if it is further off than tsc::LIMIT. The boot processor's counter,
-//!   which the kernel's time is based on, never moves.
+//! tsc.rs has the why. xnu starts the other processors one at a time, at boot and again after sleep (S3), where the
+//! counters restart from what the firmware leaves; it never sets a counter itself. Two hooks:
+//! - `cpu_syscall_init`, the first thing a new processor calls once it runs in the kernel's address space: measure how
+//!   far the starting processor's counter is from the own one (the quickest of 64 exchanges) and move the own one if it
+//!   is further off than tsc::LIMIT. The boot processor goes past: the kernel's time is based on its counter.
+//! - `machine_delay_until`: the starting processor waits for the new one in steps of 100 us (`mp_wait_for_cpu_up`),
+//!   all others stand still meanwhile. If a new processor has asked, answer it until it is satisfied, then wait on.
+//! If nobody answers within `limit` ticks, the new processor leaves its counter as it is.
 //!
 //! The kernel then prints its own "TSC sync for cpu N" with what is left. No firmware services are needed.
 
@@ -15,17 +15,13 @@ use crate::report::{moved_prologue, prologue_len};
 use alloc::vec::Vec;
 
 core::arch::global_asm!(
-    ".globl anx_tscsync_start, anx_tscsync_end, anx_tscsync_new, anx_tscsync_limit, anx_tscsync_j1, anx_tscsync_j2",
+    ".globl anx_tscsync_start, anx_tscsync_end, anx_tscsync_new, anx_tscsync_limit, anx_tscsync_boot, anx_tscsync_j1, anx_tscsync_j2",
     ".balign 64",
     "anx_tscsync_start:",
-    // on the processor that starts another one
-    "sub rsp, 8",
-    "mov dword ptr [rip + 80f], 0",
-    "mov qword ptr [rip + 82f], 0",
-    "mov qword ptr [rip + 83f], 0",
-    "mov dword ptr [rip + 81f], 1",
-    ".byte 0xe8", // call the moved start of i386_start_cpu
-    "anx_tscsync_j1: .long 0",
+    // whoever waits
+    "mov rax, qword ptr [rip + 82f]",
+    "cmp rax, qword ptr [rip + 83f]",
+    "je 24f",
     "rdtsc",
     "shl rdx, 32",
     "or rax, rdx",
@@ -41,7 +37,7 @@ core::arch::global_asm!(
     "mov qword ptr [rip + 83f], rcx",
     "jmp 20b",
     "21: cmp dword ptr [rip + 80f], 0",
-    "jne 22f",
+    "jne 24f",
     "pause",
     "rdtsc",
     "shl rdx, 32",
@@ -49,20 +45,23 @@ core::arch::global_asm!(
     "sub rax, r8",
     "cmp rax, qword ptr [rip + anx_tscsync_limit]",
     "jb 20b",
-    "22: mov dword ptr [rip + 81f], 0",
-    "add rsp, 8",
-    "ret",
+    "24: .byte 0xe9", // on to the moved start of machine_delay_until, its arguments still in rdi and rsi
+    "anx_tscsync_j1: .long 0",
     // on the new processor
     "anx_tscsync_new:",
-    "cmp dword ptr [rip + 81f], 1",
-    "jne 39f",
     "push rbx",
+    "mov eax, 1",
+    "cpuid",
+    "shr ebx, 24",
+    "cmp ebx, dword ptr [rip + anx_tscsync_boot]",
+    "je 39f",
     "push rbp",
     "push r12",
     "push r13",
     "push r14",
     "push r15",
-    "xor r12d, r12d", // exchanges so far
+    "mov dword ptr [rip + 80f], 0",
+    "mov r12, qword ptr [rip + 82f]", // exchanges so far, of all processors
     "xor r14d, r14d", // ticks a write loses
     "xor r15d, r15d", // writes so far
     "30: mov r9, 0x7fffffffffffffff", // half of the quickest exchange
@@ -149,12 +148,12 @@ core::arch::global_asm!(
     "pop r13",
     "pop r12",
     "pop rbp",
-    "pop rbx",
-    "39: .byte 0xe9", // on to the moved start of cpu_syscall_init; its argument is still in rdi
+    "39: pop rbx",
+    ".byte 0xe9", // on to the moved start of cpu_syscall_init; its argument is still in rdi
     "anx_tscsync_j2: .long 0",
     ".balign 64",
-    "81: .long 0", // 1: a processor is being started
-    "80: .long 0", // 1: it is satisfied
+    "80: .long 1", // 1: the new processor is satisfied
+    "anx_tscsync_boot: .long 0", // the boot processor's APIC id as CPUID leaf 1 gives it
     ".balign 64",
     "82: .quad 0", // number of the exchange asked for
     ".balign 64",
@@ -170,16 +169,18 @@ extern "C" {
     static anx_tscsync_end: u8;
     static anx_tscsync_new: u8;
     static anx_tscsync_limit: u8;
+    static anx_tscsync_boot: u8;
     static anx_tscsync_j1: u8;
     static anx_tscsync_j2: u8;
 }
 
 /// The functions hooked, by symbol.
-pub const SITES: [&str; 2] = ["_i386_start_cpu", "_cpu_syscall_init"];
+pub const SITES: [&str; 2] = ["_machine_delay_until", "_cpu_syscall_init"];
 
 /// The code for the log area at `pa` (64-byte aligned) and the two jumps to it. `starts`: address and first 16 bytes of
-/// each of SITES; None if one cannot be moved. `limit`: ticks after which either side gives up.
-pub fn build(pa: u64, starts: [(u64, &[u8]); 2], limit: u64) -> Option<(Vec<u8>, [Vec<u8>; 2])> {
+/// each of SITES; None if one cannot be moved. `limit`: ticks after which either side gives up. `boot_apic`: CPUID leaf 1 EBX >> 24 of
+/// the boot processor.
+pub fn build(pa: u64, starts: [(u64, &[u8]); 2], limit: u64, boot_apic: u32) -> Option<(Vec<u8>, [Vec<u8>; 2])> {
     let at = |p: *const u8| p as usize - core::ptr::addr_of!(anx_tscsync_start) as usize;
     let (len, entry, limit_at, j) = (
         at(core::ptr::addr_of!(anx_tscsync_end)),
@@ -189,6 +190,8 @@ pub fn build(pa: u64, starts: [(u64, &[u8]); 2], limit: u64) -> Option<(Vec<u8>,
     );
     let mut code = unsafe { core::slice::from_raw_parts(core::ptr::addr_of!(anx_tscsync_start), len) }.to_vec();
     code[limit_at..limit_at + 8].copy_from_slice(&limit.to_le_bytes());
+    let at_boot = at(core::ptr::addr_of!(anx_tscsync_boot));
+    code[at_boot..at_boot + 4].copy_from_slice(&boot_apic.to_le_bytes());
     let mut sites = [Vec::new(), Vec::new()];
     for (i, (fn_pa, first)) in starts.into_iter().enumerate() {
         let n = prologue_len(first)?;
