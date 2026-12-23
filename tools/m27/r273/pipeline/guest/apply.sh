@@ -326,6 +326,38 @@ EOF
 /usr/bin/plutil -lint "$FF/FuseBoard.plist"
 say "installed ${FF#$MP/}/FuseBoard.plist"
 
+say "== hybridsearchd off (GenerativeLearningPlatform)"
+# Apple's x86_64 HybridSearchRuntime (in the x86 cache, not translated) stops the program with "Not supported on
+# non-Apple silicon device" (HybridIndex.swift) at the first indexing request, and spotlightknowledged.updater sends one
+# at every run of its background tasks: 13 crash reports in half an hour. Its launchd job names its own off switch:
+# it is off when these three features are, and then the lookup fails at once.
+/bin/cat > "$FF/GenerativeLearningPlatform.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>MailIndexing</key>
+	<dict>
+		<key>Enabled</key>
+		<false/>
+	</dict>
+	<key>ObservationIndexing</key>
+	<dict>
+		<key>Enabled</key>
+		<false/>
+	</dict>
+	<key>PlatformDaemons</key>
+	<dict>
+		<key>Enabled</key>
+		<false/>
+	</dict>
+</dict>
+</plist>
+EOF
+/usr/sbin/chown 0:0 "$FF/GenerativeLearningPlatform.plist"; /bin/chmod 644 "$FF/GenerativeLearningPlatform.plist"
+/usr/bin/plutil -lint "$FF/GenerativeLearningPlatform.plist"
+say "installed ${FF#$MP/}/GenerativeLearningPlatform.plist"
+
 say "== fix273ksa: Keyboard Setup Assistant can't start"
 # It opens for any keyboard macOS can't identify (QEMU's, and many PC keyboards). At login it took the front, never
 # took the activation, and left the session with no active app: no menu bar and a beachball until something else
