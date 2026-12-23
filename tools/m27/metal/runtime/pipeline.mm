@@ -110,6 +110,7 @@ void anaDumpShader(const std::string &name, const std::vector<uint8_t> &air, con
 	NSUInteger _maxThreads;
 	std::mutex _lock;
 	std::map<std::vector<uint32_t>, VkPipeline> _variants;
+	std::string _spvHash; // names the pipeline from run to run
 	NSArray *_samplers; // constexpr samplers
 	std::vector<uint32_t> _samplerSlots;
 	VkPipelineLayout _layout;
@@ -152,6 +153,7 @@ void anaDumpShader(const std::string &name, const std::vector<uint8_t> &air, con
 		if (error) *error = anaError(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, @"%@: too many textures and samplers for this device", fn.name);
 		return nil;
 	}
+	_spvHash = AnaVk::pipelineKey({{spv.data(), spv.size() * 4}});
 	VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
 	smi.codeSize = spv.size() * 4;
 	smi.pCode = spv.data();
@@ -260,20 +262,31 @@ void anaDumpShader(const std::string &name, const std::vector<uint8_t> &air, con
 		ents.push_back({ANA_SPEC_CONST_SAMPLER + k, (uint32_t)data.size() * 4, 4});
 		data.push_back(_samplerSlots[k]);
 	}
-	VkSpecializationInfo spec{(uint32_t)ents.size(), ents.data(), data.size() * 4, data.data()};
-	VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-	ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-	ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-	ci.stage.module = _module;
-	ci.stage.pName = _entry.c_str();
-	ci.stage.pSpecializationInfo = &spec;
-	VkPipelineShaderStageRequiredSubgroupSizeCreateInfo lanes{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
-	lanes.requiredSubgroupSize = 32;
-	if (_info.usesSimdgroup && !_info.simdEmulated && vk->simd32 && vk->subgroupSizeControl && vk->minSubgroup != vk->maxSubgroup)
-		ci.stage.pNext = &lanes;
-	ci.layout = _layout;
+	auto create = [self, vk, ents, data](VkPipeline *out) { // on a compiler thread, perhaps after everybody stopped waiting
+		VkSpecializationInfo spec{(uint32_t)ents.size(), ents.data(), data.size() * 4, data.data()};
+		VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+		ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+		ci.stage.module = self->_module;
+		ci.stage.pName = self->_entry.c_str();
+		ci.stage.pSpecializationInfo = &spec;
+		VkPipelineShaderStageRequiredSubgroupSizeCreateInfo lanes{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+		lanes.requiredSubgroupSize = 32;
+		if (self->_info.usesSimdgroup && !self->_info.simdEmulated && vk->simd32 && vk->subgroupSizeControl && vk->minSubgroup != vk->maxSubgroup)
+			ci.stage.pNext = &lanes;
+		ci.layout = self->_layout;
+		return vk->vkCreateComputePipelines(vk->dev, vk->pipelineCache, 1, &ci, nullptr, out);
+	};
+	std::string id = AnaVk::pipelineKey({{_spvHash.data(), _spvHash.size()}, {data.data(), data.size() * 4}, {ents.data(), ents.size() * sizeof ents[0]}});
 	VkPipeline p = VK_NULL_HANDLE;
-	VkResult r = vk->compile([&] { return vk->vkCreateComputePipelines(vk->dev, vk->pipelineCache, 1, &ci, nullptr, &p); }, _entry.c_str());
+	VkResult r = vk->compile(create, _entry, id, &p, [self, key](VkPipeline late) {
+		std::lock_guard<std::mutex> g2(self->_lock);
+		VkPipeline &v = self->_variants[key];
+		if (v) // asked for again meanwhile
+			self.anaDevice.vk->vkDestroyPipeline(self.anaDevice.vk->dev, late, nullptr);
+		else
+			v = late;
+	});
 	if (r != VK_SUCCESS) {
 		if (err) *err = [NSString stringWithFormat:@"vkCreateComputePipelines: %d", r];
 		return VK_NULL_HANDLE;

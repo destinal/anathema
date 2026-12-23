@@ -112,7 +112,13 @@ public:
 	// creates pipelines asynchronously on the ring its submits go through, so one long host compile (8-10 s for
 	// CoreAnimation's generic shader) held up every later submit; a thread that only compiles gets a ring of its own.
 	// name is for the log: compiles over 100 ms are reported.
-	VkResult compile(const std::function<VkResult()> &create, const char *name);
+	// Nobody waits longer than the plist's CompileSeconds (120): the answer is VK_TIMEOUT then, the compile goes on, and
+	// late gets the pipeline when it is there. So create and late must own what they use. A pipeline that the driver's
+	// compiler refuses is remembered by its key (pipelineKey) and not tried again: in this process, and for the next ones
+	// if the driver said VK_ERROR_UNKNOWN (which is not for want of memory); a new driver has a new list.
+	using CompileFn = std::function<VkResult(VkPipeline *)>;
+	VkResult compile(CompileFn create, const std::string &name, const std::string &key, VkPipeline *out, std::function<void(VkPipeline)> late);
+	static std::string pipelineKey(std::initializer_list<std::pair<const void *, size_t>> parts); // SHA-256
 	void loadPipelineCache(); // the process's compiled pipelines from the last run (per-user cache folder)
 	void savePipelineCache();
 	std::atomic<uint32_t> compiling{0};

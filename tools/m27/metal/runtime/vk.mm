@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdarg>
 #include <map>
+#include <set>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -656,30 +657,109 @@ struct AnaCompiler { // never destroyed: its threads wait for work as long as th
 };
 static thread_local bool tCompilerThread;
 
-VkResult AnaVk::compile(const std::function<VkResult()> &create, const char *name)
+std::string AnaVk::pipelineKey(std::initializer_list<std::pair<const void *, size_t>> parts)
+{
+	CC_SHA256_CTX c;
+	CC_SHA256_Init(&c);
+	for (auto &p : parts) {
+		uint64_t n = p.second;
+		CC_SHA256_Update(&c, &n, sizeof n);
+		CC_SHA256_Update(&c, p.first, (CC_LONG)p.second);
+	}
+	std::string k(CC_SHA256_DIGEST_LENGTH, 0);
+	CC_SHA256_Final((unsigned char *)&k[0], &c);
+	return k;
+}
+
+// Refused pipelines: the keys, one after the other, beside the pipeline cache (whose name has the driver's UUID in it).
+struct AnaRefused {
+	std::mutex m;
+	std::set<std::string> now, kept; // this process; in the file
+	std::string path;
+};
+static const size_t kMaxRefused = 1024;
+
+static AnaRefused *refusedPipelines(AnaVk *vk)
+{
+	static AnaRefused *r = [vk] {
+		AnaRefused *n = new AnaRefused;
+		std::string p = pipelineCachePath(vk);
+		if (p.empty() || getenv("ANATHEMA_METAL_NO_PIPELINE_CACHE"))
+			return n;
+		n->path = p + ".refused";
+		int fd = open(n->path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		struct stat st;
+		if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 022)) {
+			std::string k(CC_SHA256_DIGEST_LENGTH, 0);
+			while (n->kept.size() < kMaxRefused && read(fd, &k[0], k.size()) == (ssize_t)k.size()) n->kept.insert(k);
+		}
+		if (fd >= 0) close(fd);
+		if (!n->kept.empty()) anaLog("%zu pipelines this driver refused before are not tried again (%s)", n->kept.size(), n->path.c_str());
+		return n;
+	}();
+	return r;
+}
+
+VkResult AnaVk::compile(CompileFn create, const std::string &name, const std::string &key, VkPipeline *out, std::function<void(VkPipeline)> late)
 {
 	static AnaCompiler *c = new AnaCompiler;
-	auto timed = [&]() {
+	static const double limit = [] {
+		NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:@"/Library/Preferences/net.summyt.anathema.metal.plist"];
+		if (const char *e = getenv("ANATHEMA_METAL_COMPILE_SECONDS")) return atof(e);
+		return [pl[@"CompileSeconds"] isKindOfClass:[NSNumber class]] ? [pl[@"CompileSeconds"] doubleValue] : 120.;
+	}();
+	AnaRefused *refused = refusedPipelines(this);
+	*out = VK_NULL_HANDLE;
+	{
+		std::lock_guard<std::mutex> g(refused->m);
+		if (refused->now.count(key) || refused->kept.count(key))
+			return VK_ERROR_UNKNOWN;
+	}
+	auto timed = [this, create, name, key, refused](VkPipeline *p) {
 		uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		++compiling;
-		VkResult r = create();
+		static const char *refuse = getenv("ANATHEMA_METAL_TEST_REFUSE"); // tests: part of a pipeline's name
+		VkResult r = refuse && name.find(refuse) != std::string::npos ? VK_ERROR_UNKNOWN : create(p);
 		--compiling;
 		uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000;
-		if (ms >= 100) anaLog("pipeline %s compiled in %llu ms", name, (unsigned long long)ms);
+		if (r != VK_SUCCESS)
+			anaLog("pipeline %s refused by the driver after %llu ms: %d", name.c_str(), (unsigned long long)ms, r);
+		else if (ms >= 100)
+			anaLog("pipeline %s compiled in %llu ms", name.c_str(), (unsigned long long)ms);
+		if (r == VK_ERROR_UNKNOWN || (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST && ms >= 1000)) {
+			std::lock_guard<std::mutex> g(refused->m);
+			refused->now.insert(key);
+			if (r == VK_ERROR_UNKNOWN && !refused->path.empty() && refused->kept.size() < kMaxRefused && refused->kept.insert(key).second) {
+				int fd = open(refused->path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+				if (fd >= 0) {
+					if (write(fd, key.data(), key.size()) != (ssize_t)key.size()) unlink(refused->path.c_str());
+					close(fd);
+				}
+			}
+		}
 		return r;
 	};
 	if (tCompilerThread)
-		return timed();
-	VkResult r = VK_ERROR_UNKNOWN;
-	bool finished = false;
+		return timed(out);
+	struct Job {
+		VkResult r = VK_ERROR_UNKNOWN;
+		VkPipeline p = VK_NULL_HANDLE;
+		bool finished = false, abandoned = false;
+	};
+	auto job = std::make_shared<Job>();
 	std::unique_lock<std::mutex> g(c->m);
-	c->q.push_back([&] {
-		VkResult x = timed();
-		std::lock_guard<std::mutex> g2(c->m);
-		r = x;
-		finished = true;
+	c->q.push_back([job, timed, late] {
+		VkPipeline p = VK_NULL_HANDLE;
+		VkResult x = timed(&p);
+		std::unique_lock<std::mutex> g2(c->m);
+		job->r = x;
+		job->p = p;
+		job->finished = true;
 		c->dirty = true;
 		c->done.notify_all();
+		bool abandoned = job->abandoned;
+		g2.unlock();
+		if (abandoned && x == VK_SUCCESS) late(p);
 	});
 	if (c->idle < c->q.size() && c->threads < 4) {
 		c->threads++;
@@ -697,6 +777,7 @@ VkResult AnaVk::compile(const std::function<VkResult()> &create, const char *nam
 					l.unlock();
 					uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 					job();
+					job = nullptr; // what it owns may be the last reference to a pipeline object
 					if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 > 1000000000ull)
 						savePipelineCache(); // worth keeping even if the process ends right after
 					l.lock();
@@ -710,8 +791,13 @@ VkResult AnaVk::compile(const std::function<VkResult()> &create, const char *nam
 		}).detach();
 	}
 	c->work.notify_one();
-	c->done.wait(g, [&] { return finished; });
-	return r;
+	if (!c->done.wait_for(g, std::chrono::duration<double>(limit), [&] { return job->finished; })) {
+		job->abandoned = true;
+		anaLog("pipeline %s: not compiled within %.0f s, drawn without it until it is", name.c_str(), limit);
+		return VK_TIMEOUT;
+	}
+	*out = job->p;
+	return job->r;
 }
 
 uint64_t AnaVk::zeroAddr()

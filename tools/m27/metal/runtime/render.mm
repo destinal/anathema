@@ -282,6 +282,7 @@ struct AnaColorTarget {
 	std::vector<uint32_t> _sampledIdx[2];
 	std::mutex _lock;
 	std::map<AnaRenderVariantKey, VkPipeline> _variants;
+	std::string _spvHash[2]; // of the vertex and the fragment function: names the pipeline from run to run
 }
 
 static VkShaderModule makeModule(AnaVk *vk, const std::vector<uint32_t> &spv)
@@ -331,6 +332,7 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	if (air.empty() || !air2spv::translate(air.data(), air.size(), _vsName, opt, spv, _vsInfo, err))
 		return fail([NSString stringWithFormat:@"%@: %s", vf.name, air.empty() ? "no AIR" : err.c_str()]);
 	_vs = makeModule(vk, spv);
+	_spvHash[0] = AnaVk::pipelineKey({{spv.data(), spv.size() * 4}});
 	_vsConst = constUpload(vk, _vsInfo.constantData);
 	if (!(_vsSamplers = anaConstSamplers(d, _vsInfo, _vsSamplerSlots)))
 		return fail(@"constexpr samplers of the vertex function");
@@ -353,6 +355,7 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 		}
 		anaDumpShader(_fsName, air, spv);
 		_fs = makeModule(vk, spv);
+		_spvHash[1] = AnaVk::pipelineKey({{spv.data(), spv.size() * 4}});
 		_fsConst = constUpload(vk, _fsInfo.constantData);
 		if (!(_fsSamplers = anaConstSamplers(d, _fsInfo, _fsSamplerSlots)))
 			return fail(@"constexpr samplers of the fragment function");
@@ -528,6 +531,25 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	auto it = _variants.find(key);
 	if (it != _variants.end())
 		return it->second;
+	std::string id = AnaVk::pipelineKey({{_spvHash[0].data(), _spvHash[0].size()}, {_spvHash[1].data(), _spvHash[1].size()}, {&key.topologyClass, sizeof key.topologyClass},
+	                                     {&key.fill, sizeof key.fill}, {&key.depthClamp, sizeof key.depthClamp}, {key.color.data(), sizeof key.color},
+	                                     {&key.depth, sizeof key.depth}, {&key.stencil, sizeof key.stencil}, {&_samples, sizeof _samples}});
+	std::string name = self.label.length ? self.label.UTF8String : _fsName.c_str();
+	VkPipeline p = VK_NULL_HANDLE;
+	AnaRenderVariantKey k = key;
+	VkResult r = self.anaDevice.vk->compile([self, k](VkPipeline *out) { return [self create:k pipeline:out]; }, name, id, &p, [self, k](VkPipeline late) {
+		std::lock_guard<std::mutex> g2(self->_lock);
+		self->_variants[k] = late;
+	});
+	if (r != VK_SUCCESS)
+		anaLog("vkCreateGraphicsPipelines (%s, %s): %d", _vsName.c_str(), _fsName.c_str(), r);
+	_variants[key] = p;
+	return p;
+}
+
+// on a compiler thread, perhaps after everybody stopped waiting
+- (VkResult)create:(const AnaRenderVariantKey &)key pipeline:(VkPipeline *)p
+{
 	AnaVk *vk = self.anaDevice.vk;
 	VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
 	// constexpr samplers: their bindless indices (abi.h ANA_SPEC_CONST_SAMPLER)
@@ -622,13 +644,7 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	gp.pColorBlendState = &cb;
 	gp.pDynamicState = &dsi;
 	gp.layout = _layout;
-	VkPipeline p = VK_NULL_HANDLE;
-	VkResult r = vk->compile([&] { return vk->vkCreateGraphicsPipelines(vk->dev, vk->pipelineCache, 1, &gp, nullptr, &p); },
-	                         self.label.length ? self.label.UTF8String : _fsName.c_str());
-	if (r != VK_SUCCESS)
-		anaLog("vkCreateGraphicsPipelines (%s, %s): %d", _vsName.c_str(), _fsName.c_str(), r);
-	_variants[key] = p;
-	return p;
+	return vk->vkCreateGraphicsPipelines(vk->dev, vk->pipelineCache, 1, &gp, nullptr, p);
 }
 @end
 
