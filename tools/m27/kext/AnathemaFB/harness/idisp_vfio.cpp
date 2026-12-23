@@ -8,7 +8,12 @@
 //                                             back, checks the refresh rate, underruns, vblank interrupts, the pipe's
 //                                             checksum (against FILE: i915's for the same picture), off and on; then shows
 //                                             the picture for eyes. Ends with everything off
-//   idisp_vfio dead 0000:00:02.0              the watchdog: a mode whose PLL is off, with and without a mode to go back to
+//   idisp_vfio frozen 0000:00:02.0            the watchdog: a mode whose frame counter seems to stand still (reads of it are
+//                                             faked, the clock runs: a pipe without a clock can hang the whole machine),
+//                                             with and without a mode to go back to
+//   trace as the first word                   every register access is printed BEFORE it is done, and waits for a byte on
+//                                             standard input: whoever reads the output has the last access on record when the
+//                                             machine hangs. "@W reg value", "@R reg" and "=value" after it, "@S step"
 // The checksum registers and their use are from i915 (intel_pipe_crc.c, intel_pipe_crc_regs.h; MIT, notice in idisp.cpp).
 #include "../idisp.h"
 #include "testpic.h"
@@ -31,10 +36,34 @@ static bool readOnly;
 static IDisp d;
 
 [[noreturn]] static void die(const char *what) { fprintf(stderr, "%s: %s\n", what, strerror(errno)); exit(1); }
-static uint32_t ioRd(void *, uint32_t r) { return *(volatile uint32_t *)(mmio + r); }
+static bool trace, frozen;
+static uint32_t frozenAt;
+
+// says what comes next and waits until that is recorded. Nobody there any more: no access either
+static void before(const char *fmt, ...)
+{
+	if (!trace) return;
+	va_list ap;
+	va_start(ap, fmt);
+	vprintf(fmt, ap);
+	va_end(ap);
+	fflush(stdout);
+	char k;
+	if (::read(0, &k, 1) != 1) _exit(3);
+}
+
+static uint32_t ioRd(void *, uint32_t r)
+{
+	before("@R %06x\n", r);
+	uint32_t v = *(volatile uint32_t *)(mmio + r);
+	if (trace) printf("=%08x\n", v);
+	if (frozen && r == 0x70040) return frozenAt;
+	return v;
+}
 static void ioWr(void *, uint32_t r, uint32_t v)
 {
 	if (readOnly) { fprintf(stderr, "write of %08x to %06x in read mode\n", v, r); exit(1); }
+	before("@W %06x %08x\n", r, v);
 	*(volatile uint32_t *)(mmio + r) = v;
 }
 static void ioDelay(void *, uint32_t us) { usleep(us); }
@@ -109,6 +138,7 @@ static void openDevice(const std::string &sys, const char *bdf, int *contOut)
 static uint32_t crc()
 {
 	const uint32_t P = (uint32_t)d.pipe * 0x1000, CTL = 0x60050 + P, RES = 0x60064 + P;
+	if (!d.on || !idClockOn(&d)) return 0;
 	ioWr(nullptr, CTL, 1u << 31 | 2u << 29);      // source: behind the panel fitter
 	(void)ioRd(nullptr, CTL);
 	uint32_t last = 0, same = 0, frame = ioRd(nullptr, 0x70040 + P);
@@ -140,6 +170,7 @@ static uint32_t i915Crc(const char *file, const FBMode &m, int pic)
 // what the chip holds against what was asked for
 static int readBack(const IDState &s)
 {
+	if (!d.on || !idClockOn(&d)) { puts("  the output isn't running"); return 99; }
 	const uint32_t T = (uint32_t)d.trans * 0x1000, P = (uint32_t)d.pipe * 0x1000, D = (uint32_t)d.ddi;
 	const struct { const char *name; uint32_t reg, want, mask; } all[] = {
 		{"PLL", 0x46040 + 0x20u * (uint32_t)d.wrpll, s.pll, ~0u}, {"PORT_CLK_SEL", 0x46100 + 4 * D, s.clkSel, ~0u},
@@ -247,6 +278,7 @@ static int setModes(int cont, int n, char **want)
 		if (!idModeOK(&d, m[i])) { printf("%s: over the limits\n", name); continue; }
 		uint32_t stride = (m[i].hActive * 4 + 63) & ~63u;
 		tried++;
+		before("@S mode %s\n", name);
 		draw(1, m[i], stride);
 		IDState s;
 		if (!idCompute(&d, m[i], IDSurface{GGTT, stride}, &s) || !idSetMode(&d, &s)) { printf("%s: FAILED\n", name); bad++; continue; }
@@ -254,7 +286,11 @@ static int setModes(int cont, int n, char **want)
 		uint32_t got = 0, vbl = 0, c1 = crc(), r1 = i915Crc(file, m[i], 1);
 		idRunning(&d, &got);
 		idIrqEnable(&d, true, true);              // the interrupt's status bits, polled: nothing takes the interrupt
+		before("@S %s: 2000 polls of the interrupt, not listed\n", name);
+		bool was = trace;
+		trace = false;
 		for (int t = 0; t < 2000; t++) { if (idIrq(&d) & kIDEvVblank) vbl++; usleep(1000); }
+		trace = was;
 		idIrqDisable(&d);
 		bool under = d.underrun || underrun();
 		idSetPower(&d, false);
@@ -265,7 +301,7 @@ static int setModes(int cont, int n, char **want)
 		uint32_t c2 = crc();
 		draw(0, m[i], stride);
 		uint32_t c0 = crc(), r0 = i915Crc(file, m[i], 0);
-		for (unsigned t = 0; t < show && !stop; t++) sleep(1);
+		for (unsigned t = 0; t < show * 4 && !stop; t++) { before("@S %s: shown for %u/4 s\n", name, t); usleep(250000); }
 		under = under || underrun();
 		uint32_t dhz = got > hz ? got - hz : hz - got;
 		bool ok = !regs && !regs2 && dhz < hz / 200 && !under && off && on && vbl > 100 && c1 && c1 == c2 && c0 && c0 != c1 &&
@@ -275,39 +311,49 @@ static int setModes(int cont, int n, char **want)
 		       c0, r1, r0);
 		bad += !ok;
 	}
+	before("@S all off\n");
 	idAllOff(&d);
 	printf("%d modes tried, %d bad%s, all off at the end %d\n", tried, bad, stop ? " (stopped)" : "", allOff());
 	return bad || !tried || stop;
 }
 
-static int deadMode(int cont)
+static int frozenMode(int cont)
 {
 	if (!screen(cont)) return 1;
 	FBMode m[FB_MAX_MODES];
 	uint32_t n = idEdidModes(d.sink.edid, d.sink.edidLen, m, FB_MAX_MODES);
 	uint32_t stride = (m[0].hActive * 4 + 63) & ~63u, i = 0;
 	while (i + 1 < n && m[i].hActive != 1024) i++;
-	IDState good, dead;
+	IDState good, other;
 	draw(1, m[0], stride);
-	if (!idCompute(&d, m[0], IDSurface{GGTT, stride}, &good) || !idCompute(&d, m[i], IDSurface{GGTT, 4096}, &dead)) return 1;
-	dead.pll &= ~(1u << 31);                      // never a clock out of the monitor's range: none at all
+	if (!idCompute(&d, m[0], IDSurface{GGTT, stride}, &good) || !idCompute(&d, m[i], IDSurface{GGTT, 4096}, &other)) return 1;
 	// nothing to go back to: the output must end off
-	bool set = idSetMode(&d, &dead), off = allOff();
-	printf("dead PLL, cold: %s, off %d\n", set ? "reported as set, BAD" : "refused", off);
+	before("@S frozen counter, cold\n");
+	frozen = true;
+	bool set = idSetMode(&d, &other), off = allOff();
+	frozen = false;
+	printf("frozen counter, cold: %s, off %d\n", set ? "reported as set, BAD" : "refused", off);
 	int bad = set || !off;
-	// a good mode as the firmware's: it must come back by itself, with the same registers and picture
+	// a good mode as the firmware's: it must come back by itself, with the same registers and picture. The counter runs
+	// again as soon as the good mode's PLL is back
 	if (!idSetMode(&d, &good)) { puts("the good mode doesn't come up"); idAllOff(&d); return 1; }
-	uint32_t before = crc();
+	uint32_t was = crc();
 	d.fw = d.cur;
 	d.fwMode = m[0];
 	d.cold = false;
-	set = idSetMode(&d, &dead);
+	before("@S frozen counter, with a mode before it\n");
+	IDIO real = d.io;
+	d.io.rd = [](void *c, uint32_t r) { frozen = r == 0x70040 && *(volatile uint32_t *)(mmio + 0x46040 + 0x20 * d.wrpll) != d.fw.pll; return ioRd(c, r); };
+	set = idSetMode(&d, &other);
+	d.io = real;
+	frozen = false;
 	int regs = readBack(good);
 	uint32_t after = crc(), hz = 0;
 	bool run = idRunning(&d, &hz);
-	printf("dead PLL, with a mode before it: %s, running %d at %u mHz, %d registers different, checksums %08x %08x, underrun %d\n",
-	       set ? "reported as set, BAD" : "refused", run, hz, regs, before, after, underrun());
-	bad += set || !run || regs || !before || before != after || underrun();
+	printf("frozen counter, with a mode before it: %s, running %d at %u mHz, %d registers different, checksums %08x %08x, underrun %d\n",
+	       set ? "reported as set, BAD" : "refused", run, hz, regs, was, after, underrun());
+	bad += set || !run || regs || !was || was != after || underrun();
+	before("@S all off\n");
 	idAllOff(&d);
 	printf("watchdog: %s, all off at the end %d\n", bad ? "BAD" : "OK", allOff());
 	return bad;
@@ -315,8 +361,9 @@ static int deadMode(int cont)
 
 int main(int c, char **v)
 {
-	bool read = c > 2 && !strcmp(v[1], "read"), set = c > 2 && !strcmp(v[1], "set"), dead = c > 2 && !strcmp(v[1], "dead");
-	if (!read && !set && !dead) { fprintf(stderr, "usage: idisp_vfio read|set|dead BDF [crc=FILE] [show=S] [WxH@HZ]...\n"); return 2; }
+	if (c > 1 && !strcmp(v[1], "trace")) { trace = true; c--; v++; }
+	bool read = c > 2 && !strcmp(v[1], "read"), set = c > 2 && !strcmp(v[1], "set"), ice = c > 2 && !strcmp(v[1], "frozen");
+	if (!read && !set && !ice) { fprintf(stderr, "usage: idisp_vfio [trace] read|set|frozen BDF [crc=FILE] [show=S] [WxH@HZ]...\n"); return 2; }
 	setvbuf(stdout, nullptr, _IOLBF, 0);
 	std::string sys = std::string("/sys/bus/pci/devices/") + v[2];
 	if (read) return readMode(sys);
@@ -324,6 +371,9 @@ int main(int c, char **v)
 	for (int s : {SIGINT, SIGTERM, SIGHUP, SIGALRM}) signal(s, onSignal);
 	alarm(600);
 	int cont;
+	before("@S open the device (vfio resets it)\n");
 	openDevice(sys, v[2], &cont);
-	return dead ? deadMode(cont) : setModes(cont, c - 3, v + 3);
+	int rc = ice ? frozenMode(cont) : setModes(cont, c - 3, v + 3);
+	before("@S exit\n");
+	return rc;
 }

@@ -155,7 +155,6 @@ public:
 	IOReturn setCursorImage(void *cursorImage) override;
 	IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override;
 	bool isConsoleDevice() override;
-	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 
 	// the display pipe's contract (AnaScanout.h); the "AnathemaFB*" platform functions run the same code
 	static const AnaScanoutOps scanoutOps;
@@ -407,17 +406,6 @@ IOReturn AnathemaFB::setInterruptState(void *interruptRef, UInt32 state)
 	for (IrqClient &c : irqClient)
 		if (interruptRef == &c) { c.on = state != 0; return kIOReturnSuccess; }
 	return IOFramebuffer::setInterruptState(interruptRef, state);
-}
-
-// The 3D driver of the same chip shares its one interrupt: "AnathemaIntelGTInterrupt" (fn, ctx) has fn(ctx) called in
-// the interrupt filter, with the chip's master bit off and our register lock held; fn = NULL ends it. Only while real
-// mode sets run here: otherwise this driver takes no interrupt and the other may have it.
-IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
-{
-	if (!name || !name->isEqualTo("AnathemaIntelGTInterrupt")) return IOFramebuffer::callPlatformFunction(name, wait, p1, p2, p3, p4);
-	if (!irqSource) return kIOReturnUnsupported;
-	intelGTInterrupt(&hw, (void (*)(void *))p1, p2);
-	return kIOReturnSuccess;
 }
 
 void AnathemaFB::free()
@@ -971,6 +959,14 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 		if (!p1) return kIOReturnBadArgument;
 		*(const AnaScanoutOps **)p1 = &scanoutOps;
 		if (p2) *(uint32_t *)p2 = kAnaScanoutVersion;
+		return kIOReturnSuccess;
+	}
+	// "AnathemaIntelGTInterrupt" (p1: void (*fn)(void *), p2: ctx): the 3D driver of the same Intel chip shares its one
+	// interrupt. fn(ctx) runs in the interrupt filter, with the chip's master bit off and our register lock held; no fn
+	// ends it. Unsupported unless real mode sets run here: then this driver takes no interrupt and the other may have it.
+	if (name->isEqualTo("AnathemaIntelGTInterrupt")) {
+		if (!irqSource) return kIOReturnUnsupported;
+		intelGTInterrupt(&hw, (void (*)(void *))p1, p2);
 		return kIOReturnSuccess;
 	}
 	// "AnathemaFBSurfaceBusy" (p1: uint32_t IOSurface id, p2: uint64_t mark, AnaBusyMarks.h): kIOReturnBusy while the
