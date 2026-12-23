@@ -594,7 +594,7 @@ impl App {
             v
         };
         if let Some(warn) = self.wont_start() {
-            w::notice(ui, Tone::Warn, "macOS probably won’t start on this PC.", &format!("{} Nothing has been changed so far. If you go on, the drive you choose later is erased.", warn.why), |_| {});
+            w::notice(ui, Tone::Warn, "macOS probably won’t start on this PC.", &format!("{} Nothing has been changed so far. If you go on, the drive you choose later will be erased.", warn.why), |_| {});
         } else if bad.is_empty() {
             w::para(ui, Type::Title, INK, "macOS should run on this PC. Nothing has been changed yet.");
         } else {
@@ -829,7 +829,7 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
                             }
                             if d.refusal.is_none() {
                                 let mut on = place_now == Some(Place::Whole);
-                                if w::tick(ui, &mut on, "Erase the whole drive and use all of it. Everything on it is deleted.").clicked() {
+                                if w::tick(ui, &mut on, "Erase the whole drive and use all of it. Everything on it will be deleted.").clicked() {
                                     new_place = Some((d.clone(), Place::Whole));
                                 }
                             }
@@ -943,12 +943,12 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
         match &plan {
             Ok(r) => {
                 let gone: Vec<String> = d.gone(r).iter().map(|p| part_label(p)).collect();
-                w::para(ui, Type::Body, INK, format!("Deleted: {}.", join_and(&gone.iter().map(|s| s.as_str()).collect::<Vec<_>>())));
-                w::para(ui, Type::Body, INK, format!("That makes {} for macOS, in one piece. {} other {} stay.", human_size(r.size), d.kept(r).len(), if d.kept(r).len() == 1 { "section" } else { "sections" }));
+                w::para(ui, Type::Body, INK, format!("Will be deleted: {}.", join_and(&gone.iter().map(|s| s.as_str()).collect::<Vec<_>>())));
+                w::para(ui, Type::Body, INK, format!("That will make {} for macOS, in one piece. {} other {} will stay.", human_size(r.size), d.kept(r).len(), if d.kept(r).len() == 1 { "section" } else { "sections" }));
             }
             Err(why) => {
                 w::para(ui, Type::Body, INK, say::no_plan(why));
-                w::para(ui, Type::Small, INK2, format!("macOS needs {} in one piece. Free space next to what you tick counts too.", human_size(offer::need_beside())));
+                w::para(ui, Type::Small, INK2, format!("macOS needs {} in one piece. Free space next to what you tick counts too.", human_size_needed(offer::need_beside())));
             }
         }
     }
@@ -970,7 +970,7 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
                 if let Some(note) = say::copies(&self.snap.disks, &disk) {
                     w::para(ui, Type::Body, INK, note);
                 }
-                w::para(ui, Type::Body, INK, "Deleted for good, with everything in them:");
+                w::para(ui, Type::Body, INK, "Will be deleted for good, with everything in them:");
                 ui.spacing_mut().item_spacing.y = S4;
                 for p in disk.gone(&region) {
                     bullet(ui, &format!("{}.", part_label(p)));
@@ -980,18 +980,18 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
                 }
                 ui.spacing_mut().item_spacing.y = S12;
                 let kept = what_is_kept(&disk, &region);
-                w::para(ui, Type::Body, INK2, if kept.is_empty() { "Nothing else is on this drive." } else { "These stay exactly as they are:" });
+                w::para(ui, Type::Body, INK2, if kept.is_empty() { "Nothing else is on this drive." } else { "These will stay exactly as they are:" });
                 ui.spacing_mut().item_spacing.y = S4;
                 for k in &kept {
                     bullet(ui, k);
                 }
                 ui.spacing_mut().item_spacing.y = S12;
-                w::para(ui, Type::Body, INK2, "A system that uses one of the deleted sections won’t start any more. No other drive is touched.");
+                w::para(ui, Type::Body, INK2, "A system that uses one of these sections won’t start any more. No other drive will be touched.");
                 if let Some(l) = layout {
-                    w::para(ui, Type::Body, INK2, format!("macOS gets {} of the {} this makes.", human_size(l.macos), human_size(region.size)));
+                    w::para(ui, Type::Body, INK2, format!("macOS will get {} of the {} this makes.", human_size(l.macos), human_size(region.size)));
                 }
                 if let Some(warn) = self.wont_start() {
-                    w::para(ui, Type::Body, INK, format!("Remember: {} The sections are deleted all the same.", warn.short));
+                    w::para(ui, Type::Body, INK, format!("Remember: {} The sections will be deleted all the same.", warn.short));
                 }
             });
             let r = Field::new(CONFIRM_FIELD).width(240.0).show(ui, &mut self.confirm_word);
@@ -1069,7 +1069,7 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
                 if steps.is_empty() {
                     w::para(ui, Type::Body, INK, say::otherwise(d));
                 } else {
-                    w::text(ui, Type::Item, INK, "How to make room and keep everything");
+                    w::text(ui, Type::Item, INK, if offer::drive(d) == Some(offer::DriveWhy::OddTable) { "What you can do" } else { "How to make room and keep everything" });
                     for (i, (title, body)) in steps.iter().enumerate() {
                         w::numbered(ui, i + 1, title, body);
                     }
@@ -1577,11 +1577,17 @@ pub fn contents(d: &Disk) -> String {
 
 /// A drive inside the PC that holds something has more to say than its card.
 fn offer_details(d: &Disk) -> bool {
-    !d.parts.is_empty() && !matches!(offer::drive(d), Some(offer::DriveWhy::Refused(_) | offer::DriveWhy::NotInternal))
+    let why = offer::drive(d);
+    // a damaged table may show no sections at all: what to do about it is said all the same
+    why == Some(offer::DriveWhy::OddTable) || !d.parts.is_empty() && !matches!(why, Some(offer::DriveWhy::Refused(_) | offer::DriveWhy::NotInternal))
 }
 
 fn room_link(d: &Disk) -> &'static str {
-    if offer::regions(d).is_empty() { "How to make room…" } else { "What’s on this drive…" }
+    if offer::drive(d) == Some(offer::DriveWhy::OddTable) {
+        "What you can do…"
+    } else if offer::regions(d).is_empty() {
+        "How to make room…"
+    } else { "What’s on this drive…" }
 }
 
 fn lower_first(s: &str) -> String {
