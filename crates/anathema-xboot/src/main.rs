@@ -2571,7 +2571,7 @@ mod uefi_app {
                 .map(|va| va.and_then(|v| v.checked_sub(KBASE)).and_then(|pa| Some((pa, file_bytes(pa, 16)?))))
                 .collect();
             let made = match at[..] {
-                [Some(a), Some(b)] => tsc_kernel::build(pa, [a, b], (t_tsc1 - t_tsc0) * 2, core::arch::x86_64::__cpuid(1).ebx >> 24),
+                [Some(a), Some(b)] => tsc_kernel::build(pa, [a, b], (t_tsc1 - t_tsc0) * 20, core::arch::x86_64::__cpuid(1).ebx >> 24),
                 _ => None,
             };
             tsc_note.push_str(match made {

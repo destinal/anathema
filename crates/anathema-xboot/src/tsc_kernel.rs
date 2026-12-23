@@ -66,7 +66,7 @@ core::arch::global_asm!(
     "xor r15d, r15d", // writes so far
     "30: mov r9, 0x7fffffffffffffff", // half of the quickest exchange
     "xor r13d, r13d",                  // its offset: the starter's counter minus this one
-    "mov ebp, 4096",
+    "mov ebp, 65536",
     "31: inc r12",
     "lfence",
     "rdtsc",
@@ -98,7 +98,7 @@ core::arch::global_asm!(
     "mov r13, r11",
     "34: dec ebp",
     "jz 40f",
-    "cmp ebp, 4032", // 64 done: enough, unless even the quickest was slow (a VM whose host stopped one of the two)
+    "cmp ebp, 65472", // 64 done: enough, unless even the quickest was slow (a VM whose host stopped one of the two)
     "ja 31b",
     "cmp r9, 1000",
     "ja 31b",
