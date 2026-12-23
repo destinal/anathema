@@ -1,7 +1,8 @@
 #!/bin/sh
 # anathema-nogpu: right drawing without a Metal device. Run by anathema-bootfix at boot (root, for the system's own jobs)
 # and by the agent com.anathema.nogpu at the start of every login, because a login does not take over the system's
-# environment.
+# environment. launchd takes nothing into a login's domain until its own start is done (45 s in a loaded 4 GB vm), so
+# Finder, Dock and apps that loginwindow reopens start without it: a reopened Safari loses layers until it is started again.
 #
 # Without a Metal device QuartzCore draws IOSurface contexts on the processor, and that path puts two or more
 # transparency layers drawn in one batch in the wrong place: they vanish (text or images in opacity groups on every web

@@ -712,7 +712,7 @@ pub fn system_fixes(t: &mut Tree, autologin: bool) -> Result<()> {
     t.put("usr/local/sbin/anathema-datavol", DATAVOL_SH.replace("\r\n", "\n").as_bytes(), 0o755)?;
     t.put("usr/local/sbin/anathema-metalcheck", METALCHECK, 0o755)?;
     t.put("usr/local/sbin/anathema-nogpu", NOGPU_SH.replace("\r\n", "\n").as_bytes(), 0o755)?;
-    // in /System: an agent in /Library starts later, and every new account is told of a new background item
+    // in /System: for an agent in /Library every account gets a notice about a new background item
     t.put("System/Library/LaunchAgents/com.anathema.nogpu.plist", NOGPU_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)?;
     t.put("Library/LaunchDaemons/com.anathema.bootfix.plist", BOOTFIX_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)
 }
