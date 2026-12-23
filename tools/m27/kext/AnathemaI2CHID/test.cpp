@@ -36,7 +36,7 @@ static void dl(void *, uint32_t) {}
 
 int main() {
     Fake f;
-    DWBus b = {rd, wr, dl, &f};
+    DWBus b = {rd, wr, dl, &f, nullptr};
     assert(dw_init(&b, 0x2c) && f.reg[DW_TAR / 4] == 0x2c && f.reg[DW_ENABLE / 4] == 1 && f.reg[DW_FS_HCNT / 4]);
 
     const uint8_t w[2] = {0x20, 0x00};
