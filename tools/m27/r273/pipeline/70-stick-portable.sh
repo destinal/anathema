@@ -353,6 +353,8 @@ fi
 # M27_WIFI_MT76=1 (with M27_WIFI) adds the MediaTek backend to whichever driver it is: MT7921 (14c3:7961, 0608 = AMD
 # RZ608) and MT7922 (14c3:7922, 0616 = AMD RZ616). Tested only on emulated cards too. MediaTek's firmware (2.2 MB) is
 # fetched and embedded the same way, and its licence is copied next to the stick.
+# M27_WIFI_RTW89=1 (with M27_WIFI) adds the Realtek backend: RTL8852CE (10ec:c852). Tested only on an emulated card too.
+# Realtek's firmware (2.7 MB) is fetched and embedded the same way; its licence and the driver's go next to the stick.
 [ "${M27_WIFI:-}" = 1 ] && M27_WIFI=intel   # as 70-stick.sh and the docs: 1 means intel
 case ${M27_WIFI:-} in
   "") ;;
@@ -382,6 +384,13 @@ case ${M27_WIFI:-} in
       cp "$MT76_FW_DIR/LICENCE.mediatek" "$S/LICENCE.mediatek"
       # two functions of the driver are MediaTek's under the Clear BSD licence: its notice goes with the binary too
       sed -n '2,/^ \*\/$/p' "$M27T/kext/AnathemaWiFi/src/mt76/mt76_clear.h" > "$S/NOTICE.mt76-BSD-3-Clause-Clear"
+    fi
+    if [ "${M27_WIFI_RTW89:-0}" = 1 ]; then
+      log "Realtek RTL8852CE firmware (linux-firmware, pinned)"
+      python3 -I "$M27T/drivers/wifi/fetch_firmware_rtw89.py" "$WORK/fw/rtw89" >&2 || die "Realtek firmware download failed"
+      export RTW89_FW_DIR=$WORK/fw/rtw89
+      cp "$RTW89_FW_DIR/LICENCE.rtlwifi_firmware.txt" "$S/LICENCE.rtlwifi_firmware.txt"
+      cp "$M27T/kext/AnathemaWiFi/src/rtw89/linux/LICENSE.BSD-3-Clause" "$S/LICENSE.rtw89-BSD-3-Clause"
     fi
     if [ "$M27_WIFI" = native ]; then
       log "AnxWiFi80211 ($KEXT_BUILD build)"; ANX_INTEL_SRC=$M27T/kext/AnathemaWiFi kext_build AnxWiFi80211

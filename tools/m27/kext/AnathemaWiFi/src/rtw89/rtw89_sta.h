@@ -83,8 +83,6 @@ int rtw_sta_channel_rule(int ch);
 
 /* 1 while the machine's switch keeps the radio off, as last seen (radio_switch() reports changes) */
 int rtw_sta_radio_off(void);
-/* the machine slept with the card without power: before the next rtw_sta_start() */
-void rtw_sta_resume(void);
 
 /* rtw89_lnx.c, for the OS layer; the card lock is held around all of them */
 void rtw_lnx_start(void);			/* before the two threads that call rtw_lnx_worker(0) and (1) */

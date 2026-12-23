@@ -1092,7 +1092,8 @@ static void put_caps(struct out *o, const struct ieee80211_supported_band *b, bo
 	const struct ieee80211_sta_he_cap *h = own_he(b);
 	if (ht && b->ht_cap.ht_supported) {
 		u8 e[26] = { 0 };
-		put_unaligned_le16(b->ht_cap.cap, e);
+		/* (rtw89 leaves the SM power save bits to the stack: 0 would tell the access point to send us one stream only; 3: no such saving) */
+		put_unaligned_le16(b->ht_cap.cap | 3 << 2, e);
 		e[2] = (u8)(b->ht_cap.ampdu_factor | b->ht_cap.ampdu_density << 2);
 		memcpy(e + 3, &b->ht_cap.mcs, 16);
 		put_elem(o, 45, e, sizeof e);
@@ -1790,13 +1791,6 @@ void rtw_sta_poll(void)
 
 int rtw_sta_radio_off(void) { return S.rfkill; }
 
-void rtw_sta_resume(void)
-{
-	ENTER();
-	if (S.registered && !S.started && S.drv->driver.pm)
-		S.drv->driver.pm->resume(&S.pdev.dev);
-	LEAVE();
-}
 
 int rtw_sta_scan(const struct rtw_sta_scan *q) { int r; ENTER(); r = scan_start(q); LEAVE(); return r; }
 void rtw_sta_scan_abort(void) { ENTER(); scan_stop(); LEAVE(); }

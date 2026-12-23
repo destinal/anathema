@@ -223,7 +223,7 @@ static void test_caps(void)
 	OK(!o.over);
 	e = cfg80211_find_elem(WLAN_EID_SUPP_RATES, buf, (int)o.n); OK(e && e->datalen == 8 && e->data[0] == 12 && e->data[7] == 108);
 	e = cfg80211_find_elem(45, buf, (int)o.n); OK(e && e->datalen == 26 && e->data[3] == 0xff && e->data[4] == 0xff && e->data[5] == 0 && (e->data[2] & 3) == 3);
-	OK(e && (get_unaligned_le16(e->data) & 0x0063) == 0x0063);		/* LDPC, 40 MHz, short guard interval 20 and 40 */
+	OK(e && get_unaligned_le16(e->data) == 0x19ef);	/* what Linux sends with this driver: LDPC, 40 MHz, short guard interval 20 and 40, no SM power saving (bits 2-3) */
 	e = cfg80211_find_elem(191, buf, (int)o.n); OK(e && e->datalen == 12 && get_unaligned_le16(e->data + 4) == 0xfffa);
 	OK(e && (get_unaligned_le32(e->data) & 0x3f) == (2 | 4 | 0x10 | 0x20));	/* 11454 octets, 160 MHz, LDPC, short interval at 80 */
 	he = find_ext(35, buf, (int)o.n, &n); OK(he && n >= 17 + 8);

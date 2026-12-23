@@ -17,3 +17,5 @@ nice -n 39 clang $F -c test/rtw89/test_$t.c -o "$O/test.o"
 nice -n 39 clang -fsanitize=address,undefined "$O"/{util,cam,efuse,regd,sar,ps,chan,ser,core,mac80211,mac,phy,fw,coex,pci,rtw8852c,rtw8852ce,rtw8852c_rfk,rtw8852c_rfk_table,rtw8852c_table,rtw89_lnx,rtw89_acpi,os_host,test}.o -lpthread -o "$O/test_$t"
 ASAN_OPTIONS=detect_leaks=0 "$O/test_$t"
 done
+# RTW89_TRACE_TO=file: the commands of one session, to compare with a trace of Linux
+[ -z "${RTW89_TRACE_TO:-}" ] || ASAN_OPTIONS=detect_leaks=0 RTW89_TRACE=$RTW89_TRACE_TO "$O/test_pci"

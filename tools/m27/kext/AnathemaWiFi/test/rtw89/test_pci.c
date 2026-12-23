@@ -14,7 +14,7 @@
 #include "../../src/rtw89/linux/phy.h"
 #include "../../src/rtw89/linux/rtw8852c.h"
 #include "os_host.h"
-int printf(const char *, ...); void exit(int) __attribute__((noreturn)); char *getenv(const char *); int usleep(unsigned);
+int printf(const char *, ...); int fprintf(void *, const char *, ...); void *fopen(const char *, const char *); int fclose(void *); void exit(int) __attribute__((noreturn)); char *getenv(const char *); int usleep(unsigned);
 int pthread_create(unsigned long *, const void *, void *(*)(void *), void *);
 
 static int bad, checks;
@@ -95,6 +95,17 @@ static void card_release(void)
 	}
 }
 
+/* RTW89_TRACE=file: every command in the form of our QEMU card's trace, to compare it with what Linux sends (byte for byte) */
+static void *trace;
+static void trace_command(const u8 *b, u32 len)
+{
+	static unsigned at;
+	u32 w = get_unaligned_le32(b);
+	fprintf(trace, "rtl8852ce %u.0: h2c %x.%02x.%02x len %u seq %u \nrtl8852ce: trace h2c %u:", ++at, w & 3, w >> 2 & 63, w >> 8 & 255, len - 8, w >> 24, len);
+	for (u32 i = 0; i < len; i++) fprintf(trace, "%s%02x", i % 4 ? "" : " ", b[i]);
+	fprintf(trace, "\n");
+}
+
 static void card_command(const u8 *b, u32 len)
 {
 	u32 dw0 = get_unaligned_le32(b), type = dw0 >> 24 & 15;
@@ -105,6 +116,7 @@ static void card_command(const u8 *b, u32 len)
 		FAULT("a command without firmware");
 	if (type == 13 && (R(0x1e0) >> 5 & 7) == 7) {
 		n.h2c++;
+		if (trace) trace_command(b, len);
 		if ((get_unaligned_le32(b + 4) & 0x3fff) != len)
 			FAULT("command header: %u bytes of %u", get_unaligned_le32(b + 4) & 0x3fff, len);
 		return;
@@ -371,7 +383,7 @@ static int probe(void)
 	memset(card, 0, sizeof card);
 	memset(txhw, 0, sizeof txhw); memset(rxhw, 0, sizeof rxhw);
 	nrel = relout = 0;
-	R(0x60) = 2;						/* (the radio switch: on) */
+	R(0x60) = 2; R(0xf0) = 1u << 12; /* cut B, as the QEMU card */						/* (the radio switch: on) */
 	R(0x04) = 1u << 17; R(0x08) = ~0u; R(0x0a) |= 0x20;
 	r = rtw_sta_probe(NULL, 0x10ec, 0xc852, 0x10ec, 0xc852, &ev, NULL);
 	return r;
@@ -421,7 +433,7 @@ static void test_download(void)
 	  printf("  firmware: %u bytes in order, %u skipped, %u of the file's %u left\n", n.fw_bytes, n.fw_gaps, (u32)(f->data + f->size - fwpos), f->size); }
 }
 
-static const u8 ap[6] = { 2, 0, 0, 0, 0, 1 };
+static u8 ap[6] = { 2, 0, 0, 0, 0, 1 };
 static u8 beacon[24 + 12 + 40] = { 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1,
 	[36] = 1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108, 221, 24, 0, 0x50, 0xf2, 2, 1, 1, 0, 0, 3, 0xa4, 0, 0, 0x27, 0xa4, 0, 0, 0x42, 0x43, 94, 0, 0x62, 0x32, 47, 0 };
 
@@ -533,6 +545,53 @@ static void test_receive(void)
 	printf("  %u frames in, %u wrong, the ring was full %u times\n", rx_got, rx_wrong, n.rx_full);
 }
 
+/* what Linux did in the reference run: up, two scans, WPA2 on channel 36, some data, away and down */
+static void finish_scan(void)
+{
+	for (int p = 0; p < 2; p++) {
+		for (int i = 0; i < 20000 && !(S.scan && dev->scanning); i++) usleep(100);
+		usleep(3000);
+		rtw_os_lock(); wiphy_lock(rtw_wiphy);
+		if (dev->scanning) rtw89_hw_scan_complete(dev, dev->scan_info.scanning_vif, false);
+		wiphy_unlock(rtw_wiphy); rtw_os_unlock();
+		for (int i = 0; i < 20000 && p == 0 && S.nlisten; i++) usleep(100);
+	}
+	for (int i = 0; i < 20000 && S.scanning; i++) usleep(100);
+}
+static void hear(struct rtw_sta_bss *b)
+{
+	struct sk_buff *s;
+	memcpy(b->bssid, ap, 6);
+	rtw_os_lock();
+	s = dev_alloc_skb(500);
+	skb_put_data(s, beacon, 72); skb_put_zero(s, 4);
+	memset(IEEE80211_SKB_RXCB(s), 0, sizeof(struct ieee80211_rx_status)); IEEE80211_SKB_RXCB(s)->freq = 5180; IEEE80211_SKB_RXCB(s)->signal = -45;
+	ieee80211_rx_napi(S.hw, NULL, s, NULL);
+	rtw_os_unlock();
+}
+static void trace_run(const char *file)
+{
+	static const u8 mac[6] = { 0x52, 0x54, 0x00, 0x88, 0x52, 0x0c }, tk[16] = { 1 }, gtk[16] = { 2 }, rsc[6] = { 0 };
+	static const u8 rates[] = { 1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108, 221, 24, 0, 0x50, 0xf2, 2, 1, 1, 0, 0, 3, 0xa4, 0, 0, 0x27, 0xa4, 0, 0, 0x42, 0x43, 0x5e, 0, 0x62, 0x32, 0x2f, 0 };
+	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 0x11, .ies = rates, .ies_len = sizeof rates };
+	struct rtw_sta_scan all = { 0 };
+	u8 body[300], eth[600] = { 2, 0, 0, 0, 0, 9, 0x52, 0x54, 0, 0x88, 0x52, 0x0c, 8, 0, 0x45 };
+	static const u8 open[6] = { 0, 0, 1, 0, 0, 0 };
+	memcpy(ap, "\x02\x61\x6e\x61\x74\x07", 6); memcpy(beacon + 10, ap, 6); memcpy(beacon + 16, ap, 6);	/* the QEMU card's network */
+	trace = fopen(file, "w");
+	OK(probe() == 0); OK(rtw_sta_start(mac) == 0);
+	for (int k = 0; k < 2; k++) { OK(rtw_sta_scan(&all) == 0); finish_scan(); }
+	hear(&b);
+	OK(rtw_sta_join(&b) == 0); OK(rtw_sta_tx_mgmt(0xb0, open, 6) == 0); OK(rtw_sta_authenticated() == 0);
+	OK(rtw_sta_assoc_body(body, sizeof body, (const u8 *)"anathema-5g-wpa", 15, (const u8 *)"\x30\x02\x01\x00", 4) > 0);
+	OK(rtw_sta_associated(1, rates, sizeof rates) == 0);
+	OK(rtw_sta_set_key(1, 0, tk, NULL) == 0); OK(rtw_sta_set_key(0, 1, gtk, rsc) == 0); OK(rtw_sta_authorize() == 0);
+	for (int i = 0; i < 300; i++) { rtw_sta_tx(eth, 600); usleep(1000); }
+	usleep(100000);
+	rtw_sta_leave(); rtw_sta_stop(); rtw_sta_remove(); gone(__LINE__);
+	fclose(trace); trace = NULL;
+}
+
 int main(void)
 {
 	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 1, .ies = beacon + 36, .ies_len = 36 };
@@ -545,6 +604,11 @@ int main(void)
 	make_efuse();
 	rtw_lnx_start(); host_threads();
 	pthread_create(&t, NULL, irq_thread_main, NULL);
+	if (getenv("RTW89_TRACE")) {
+		trace_run(getenv("RTW89_TRACE"));
+		printf("rtw89 trace: %d of %d checks failed, %u complaints\n", bad, checks, faults);
+		exit(bad || faults);
+	}
 	test_download();
 	for (int round = 0; round < 3; round++) {
 		r = rtw_sta_start(NULL);

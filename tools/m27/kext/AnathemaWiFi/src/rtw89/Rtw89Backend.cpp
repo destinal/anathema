@@ -16,6 +16,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -59,6 +61,7 @@ enum : uint32_t {
 	EV_AP_SEEN = 1u << 8,     /* a beacon or probe response from the AP we are with */
 	EV_CSA = 1u << 9,         /* the AP goes to another channel */
 	EV_RADIO = 1u << 10,      /* the machine's radio switch moved */
+	EV_WOKE = 1u << 11,       /* the machine slept, and the card with it */
 	EV_QUIT = 1u << 31,
 };
 
@@ -132,6 +135,8 @@ private:
 	WiFiBackendClient *client;
 	bool osUp = false, probed = false;
 	volatile bool up = false, awaitRadio = false;
+	IONotifier *sleepWake = nullptr;
+	bool slept = false;                                     /* went to sleep with the card in use */
 
 	/* under the card lock: the notes being written; the others are the interrupt thread's */
 	uint8_t *notes[2] = {};
@@ -206,6 +211,7 @@ private:
 	void fatal();
 	void radioMoved();
 	void ctlLoop();
+	static IOReturn onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t);
 	static void ctlMain(void *arg, wait_result_t);
 };
 
@@ -398,8 +404,7 @@ void Rtw89Backend::handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint8_t 
 	} else if ((sub == 0xc0 || sub == 0xa0) &&         /* deauthentication, disassociation: for us, or for all */
 	    (!memcmp(f + 4, mac, 6) || (f[4] & 1))) {
 		deauthReason = len >= 26 ? le16(f + 24) : 0;
-		LOG("%s from %02x:%02x:%02x:%02x:%02x:%02x, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated",
-		    f[10], f[11], f[12], f[13], f[14], f[15], deauthReason);
+		LOG("%s, reason %u", sub == 0xc0 ? "deauthenticated" : "disassociated", deauthReason);
 		post(EV_DEAUTH);
 	} else if (sub == 0xd0 && len >= 26) {
 		/* action frames that announce a channel switch: spectrum management (its elements follow), and the public one
@@ -563,11 +568,16 @@ bool Rtw89Backend::attach()
 		return false;
 	}
 	thread_deallocate(ctlThread);
+	sleepWake = registerPrioritySleepWakeInterest(onSleepWake, this);
+	if (!sleepWake)
+		LOG("no news of sleep and wake: the card will not work after a sleep");
 	return true;
 }
 
 Rtw89Backend::~Rtw89Backend()
 {
+	if (sleepWake)
+		sleepWake->remove();
 	if (ctlRunning) {
 		quitting = true;
 		post(EV_QUIT);
@@ -823,7 +833,7 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 		b = findBss(p);
 	}
 	if (!b) {
-		LOG("join: \"%.*s\" not found", p.ssidLen, (const char *)p.ssid);
+		LOG("join: network not found");
 		return kWiFiErrNotFound;
 	}
 	*cur = *b;
@@ -843,9 +853,8 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 		anx_wpa_default_ie(&wpa);
 		anx_wpa_reset(&wpa, cur->r.bssid, cur->ies, cur->r.iesLen);
 	}
-	LOG("joining \"%.*s\" %02x:%02x:%02x:%02x:%02x:%02x on channel %u (%s)", cur->r.ssidLen, (const char *)cur->r.ssid,
-	    cur->r.bssid[0], cur->r.bssid[1], cur->r.bssid[2], cur->r.bssid[3], cur->r.bssid[4], cur->r.bssid[5], cur->r.channel,
-	    p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
+	/* (no names or addresses in the log: it goes into bug reports) */
+	LOG("joining a network on channel %u (%s)", cur->r.channel, p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
 	bzero(inUse, sizeof inUse);
 	dropTx();
 	IOLockLock(evLock);
@@ -1117,6 +1126,27 @@ void Rtw89Backend::fatal()
 	client->wifiFatalError(kWiFiErrIO);
 }
 
+/* Asleep the card has no power: its firmware and all its registers are gone. So it is stopped before and given up entirely; on
+ * waking the front end hears of a fatal error, which it answers with powerOn(), and that begins with the card's reset. */
+IOReturn Rtw89Backend::onSleepWake(void *self, void *, UInt32 what, IOService *, void *arg, vm_size_t)
+{
+	Rtw89Backend *b = (Rtw89Backend *)self;
+	if (what == kIOMessageSystemWillSleep) {
+		b->slept = b->up || b->awaitRadio;
+		b->powerOff();
+		rtw_xnu_run(false);
+		b->unprobe();
+	} else if (what == kIOMessageSystemHasPoweredOn && b->slept) {
+		b->slept = false;
+		b->post(EV_WOKE);
+	} else {
+		return kIOReturnUnsupported;
+	}
+	if (arg)
+		((sleepWakeNote *)arg)->returnValue = 0;        /* done already */
+	return kIOReturnSuccess;
+}
+
 /* the machine's radio switch */
 void Rtw89Backend::radioMoved()
 {
@@ -1156,12 +1186,17 @@ void Rtw89Backend::ctlLoop()
 {
 	while (!quitting) {
 		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BEACON_MISS | EV_CSA |
-		    EV_RADIO, 1000);
+		    EV_RADIO | EV_WOKE, 1000);
 		if (quitting || (got & EV_QUIT))
 			break;
 		/* busy before looking at up, powerOff clears up before waiting for !busy: one of the two sees the other */
 		ctlBusy = true;
 		__sync_synchronize();
+		if ((got & EV_WOKE) && !up) {
+			ctlBusy = false;
+			client->wifiFatalError(kWiFiErrIO);
+			continue;
+		}
 		if (!up) {
 			if (awaitRadio)
 				radioMoved();
@@ -1271,8 +1306,7 @@ int Rtw89Backend::setMacAddress(const uint8_t m[6])
 		macDirty = up;                          /* the next scan or join restarts the firmware with it */
 	}
 	IOLockUnlock(evLock);
-	LOG("station address set to %02x:%02x:%02x:%02x:%02x:%02x%s", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-	    revert ? " (the card's own)" : "");
+	LOG("station address set%s", revert ? " to the card's own" : "");
 	return kWiFiOK;
 }
 
