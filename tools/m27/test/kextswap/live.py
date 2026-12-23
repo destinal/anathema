@@ -15,9 +15,14 @@ class SwapVm:
     def last_log(self, word, n=2): return " / ".join(l[max(l.rfind(word), 0):].strip() for l in self.v.g.sh(f"sudo dmesg | grep -a {word} | tail -{n}").stdout.strip().split("\n"))
     def regs(self): return self.v.q.cmd("human-monitor-command", **{"command-line": "info registers -a"})
 
-    def unload(self):
-        r = self.v.g.sh(f"sudo kmutil unload -b {self.bid} 2>&1", 180)
-        if self.loaded() != "not loaded": raise swap.Refused(f"macOS did not unload it: {r.stdout.strip()[-300:]} | kernel: {self.last_log(self.bid, 4)}")
+    def unload(self, wait=30):
+        """A driver's object is released some time after its stop(): "in use" is asked again for `wait` seconds before it counts."""
+        end = time.monotonic() + wait
+        while True:
+            r = self.v.g.sh(f"sudo kmutil unload -b {self.bid} 2>&1", 60)
+            if self.loaded() == "not loaded": return
+            if time.monotonic() > end: raise swap.Refused(f"macOS did not unload it in {wait} s: {r.stdout.strip()[-200:]} | kernel: {self.last_log(self.bid, 4)}")
+            time.sleep(2)
 
     def load(self):
         r = self.v.g.sh(f"sudo kmutil load -b {self.bid} 2>&1", 180)
