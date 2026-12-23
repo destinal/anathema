@@ -138,6 +138,7 @@ void anaDumpShader(const std::string &name, const std::vector<uint8_t> &air, con
 	NSDate *t0 = [NSDate date];
 	if (!air2spv::translate(air.data(), air.size(), _entry, opt, spv, _info, err)) {
 		// Metal's normal failure path, naming what is unsupported (spec 03 §1.3)
+		anaLog("compute pipeline: %s: %s (%zu linked functions)", _entry.c_str(), err.c_str(), opt.linked.size());
 		if (error) *error = anaError(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, @"%@: %s", fn.name, err.c_str());
 		return nil;
 	}

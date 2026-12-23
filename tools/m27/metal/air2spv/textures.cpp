@@ -8,6 +8,7 @@
 #include "abi.h"
 #include "internal.h"
 
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
@@ -266,6 +267,12 @@ Translator::Source Translator::sourceOf(const Value *v, const char *role)
 	Source s;
 	unsigned element = 0;
 	v = v->stripPointerCasts();
+	while (auto *ev = dyn_cast<ExtractValueInst>(v)) { // through a struct made here (Core Image's coreimage::sampler)
+		Value *in = FindInsertedValue(const_cast<Value *>(ev->getAggregateOperand()), ev->getIndices());
+		if (!in || in == v)
+			break;
+		v = in->stripPointerCasts();
+	}
 	if (auto *ev = dyn_cast<ExtractValueInst>(v); ev && ev->getNumIndices() == 1) { // array<texture, N>: a constant element
 		element = ev->getIndices()[0];
 		v = ev->getAggregateOperand();
