@@ -1774,6 +1774,13 @@ u64 aot_x_frecpe(u64 x, u32 n) { return aot_frecpe(x, (int)n); }
 u64 aot_x_frsqrte(u64 x, u32 n) { return aot_frsqrte(x, (int)n); }
 double aot_x_h2f(u32 h) { return H2F((u16)h); }
 u32 aot_x_d2h(double d) { return D2H(d); }
+/* for the FMA3 bodies of the C backend, whose own calls would become the instruction */
+double aot_fma_call(double a, double b, double c) { return __builtin_fma(a, b, c); }
+float aot_fmaf_call(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
+float aot_recpsf_call(float a, float b) { return FRECPSf(a, b); }
+double aot_recps_call(double a, double b) { return FRECPS(a, b); }
+float aot_rsqrtsf_call(float a, float b) { return FRSQRTSf(a, b); }
+double aot_rsqrts_call(double a, double b) { return FRSQRTS(a, b); }
 const u32 aot_cp_zero = 0;
 /* Which body a unit with fused multiply-adds in a loop runs: asked once, when the image is loaded (0 until then, which
  * is right everywhere). The FMA bit alone is not enough: the system has to save the AVX state too (OSXSAVE, and XMM and

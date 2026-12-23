@@ -1,6 +1,6 @@
 /* clif.rs both_bodies_fuse: a loop with every kind of fused operation, lifted twice in one unit (FMA3 instructions, or
- * calls to fma). Runs both bodies over special and random values: the same bits, but for a NaN's sign and payload
- * (KNOWN-ISSUES A7), and the multiply-adds what fma() says. */
+ * calls to fma). Runs both bodies over special and random values: the same bits, NaNs
+ * included, and the multiply-adds what fma() says. */
 #define _GNU_SOURCE
 #include "aot.h"
 #include <math.h>
@@ -8,6 +8,12 @@
 #include <string.h>
 void UNIT(cpu_t *c, u32 e);
 u32 aot_fma3;
+double aot_fma_call(double a, double b, double c) { return fma(a, b, c); }
+float aot_fmaf_call(float a, float b, float c) { return fmaf(a, b, c); }
+float aot_recpsf_call(float a, float b) { return FRECPSf(a, b); }
+double aot_recps_call(double a, double b) { return FRECPS(a, b); }
+float aot_rsqrtsf_call(float a, float b) { return FRSQRTSf(a, b); }
+double aot_rsqrts_call(double a, double b) { return FRSQRTS(a, b); }
 #define ROWS 20000
 #define OUT 48 /* words a row */
 static u32 in[ROWS][12], out[2][ROWS][OUT];
@@ -15,14 +21,7 @@ static u64 seed = 88172645463325252ull;
 static u64 rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; }
 static const u32 sp[] = {0, 0x80000000, 1, 0x80000001, 0x007fffff, 0x00800000, 0x3f800000, 0xbf800000, 0x3f800001, 0x7f7fffff, 0xff7fffff,
                          0x7f800000, 0xff800000, 0x7fc00000, 0x33800000, 0x40000000, 0x3f000000, 0x7ff00000, 0x3ff00000, 0xfff80000, 0x00100000};
-static int nan32(u32 v) { return (v & 0x7fffffff) > 0x7f800000; }
-static int nan64(u64 v) { return (v & ~0ull >> 1) > 0x7ffull << 52; }
-static int same(const u32 *a, const u32 *b, int d) {
-    u64 x, y;
-    if (!d) return *a == *b || (nan32(*a) && nan32(*b));
-    memcpy(&x, a, 8); memcpy(&y, b, 8);
-    return x == y || (nan64(x) && nan64(y));
-}
+static int same(const u32 *a, const u32 *b, int d) { return *a == *b && (!d || a[1] == b[1]); }
 int main(void) {
     __builtin_cpu_init();
     if (!__builtin_cpu_supports("fma")) { puts("no FMA here: skipped"); return 0; }

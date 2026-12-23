@@ -624,10 +624,38 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     }
     fn fma(&mut self, a: Value, b: Value, c: Value) -> Value {
         if self.fma3 {
-            return self.b.ins().fma(a, b, c);
+            return self.fma3(a, b, c);
         }
         let f = if self.b.func.dfg.value_type(a) == F32 { "fmaf" } else { "fma" };
         self.rt(f, &[a, b, c]).unwrap()
+    }
+    /// The FMA3 instruction, scalar or whole vector. It picks another NaN than fma() does (and drops the sign a negated
+    /// operand gives one), so a result with a NaN in it is made again as the plain body makes it, out of the way.
+    fn fma3(&mut self, a: Value, b: Value, c: Value) -> Value {
+        let t = self.b.func.dfg.value_type(a);
+        let r = self.b.ins().fma(a, b, c);
+        let nan = self.b.ins().fcmp(FloatCC::Unordered, r, r);
+        let nan = if t.is_vector() { self.b.ins().vany_true(nan) } else { nan };
+        let (cold, next) = (self.b.create_block(), self.b.create_block());
+        let out = self.b.append_block_param(next, t);
+        self.b.ins().brif(nan, cold, &[], next, &[r.into()]);
+        self.b.set_cold_block(cold);
+        self.b.switch_to_block(cold);
+        let call = if t.lane_type() == F32 { "fmaf" } else { "fma" };
+        let again = if t.is_vector() {
+            let mut v = r;
+            for i in 0..t.lane_count() as u8 {
+                let [x, y, z] = [a, b, c].map(|v| self.b.ins().extractlane(v, i));
+                let one = self.rt(call, &[x, y, z]).unwrap();
+                v = self.b.ins().insertlane(v, one, i);
+            }
+            v
+        } else {
+            self.rt(call, &[a, b, c]).unwrap()
+        };
+        self.b.ins().jump(next, &[again.into()]);
+        self.b.switch_to_block(next);
+        out
     }
     fn data_addr(&mut self, id: DataId) -> Value {
         let name = self.b.func.declare_imported_user_function(UserExternalName::new(1, id.as_u32()));
@@ -1567,9 +1595,10 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let acc = if fused { self.vfull(rd) } else { a };
         let acc = self.cast(vt, acc);
         let a = if op == FOp::Mls { self.b.ins().fneg(a) } else { a };
+        let fused = if fused { Some(self.fma3(a, b, acc)) } else { None };
         let i = self.b.ins();
         let r = match op {
-            FOp::Mla | FOp::Mls => i.fma(a, b, acc),
+            FOp::Mla | FOp::Mls => fused?,
             FOp::Add => i.fadd(a, b),
             FOp::Sub => i.fsub(a, b),
             FOp::Mul => i.fmul(a, b),

@@ -358,7 +358,8 @@ impl<'a> Lifter<'a> {
             }
             let _ = writeln!(out, "{head} if (aot_fma3) MUSTTAIL return {name}_fma3(c, e); MUSTTAIL return {name}_plain(c, e); }}");
             for (kind, attr) in [("fma3", "__attribute__((target(\"avx,fma\"), noinline)) "), ("plain", "__attribute__((noinline)) ")] {
-                out.push_str(&body.replacen(&head, &format!("static {attr}void {name}_{kind}(cpu_t *restrict c, u32 e) {{"), 1));
+                let one = body.replacen(&head, &format!("static {attr}void {name}_{kind}(cpu_t *restrict c, u32 e) {{"), 1);
+                out.push_str(&if kind == "fma3" { one.replace("__builtin_fma", "FMA3_fma").replace("FRECPS", "FMA3_RECPS").replace("FRSQRTS", "FMA3_RSQRTS") } else { one });
             }
             return;
         }

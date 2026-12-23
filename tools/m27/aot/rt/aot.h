@@ -321,6 +321,21 @@ static inline double FRSQRTS(double a, double b) {
     return __builtin_fma(-a, b, 1.5);
 }
 
+/* The same in a unit's FMA3 body: the instruction, and fma() again for a NaN, since the instruction picks another one. */
+double aot_fma_call(double a, double b, double c);
+float aot_fmaf_call(float a, float b, float c);
+float aot_recpsf_call(float a, float b);
+double aot_recps_call(double a, double b);
+float aot_rsqrtsf_call(float a, float b);
+double aot_rsqrts_call(double a, double b);
+#define FMA3_FN static inline __attribute__((target("avx,fma")))
+FMA3_FN double FMA3_fma(double a, double b, double c) { double r = __builtin_fma(a, b, c); return __builtin_expect(r != r, 0) ? aot_fma_call(a, b, c) : r; }
+FMA3_FN float FMA3_fmaf(float a, float b, float c) { float r = __builtin_fmaf(a, b, c); return __builtin_expect(r != r, 0) ? aot_fmaf_call(a, b, c) : r; }
+FMA3_FN float FMA3_RECPSf(float a, float b) { float r = FRECPSf(a, b); return __builtin_expect(r != r, 0) ? aot_recpsf_call(a, b) : r; }
+FMA3_FN double FMA3_RECPS(double a, double b) { double r = FRECPS(a, b); return __builtin_expect(r != r, 0) ? aot_recps_call(a, b) : r; }
+FMA3_FN float FMA3_RSQRTSf(float a, float b) { float r = FRSQRTSf(a, b); return __builtin_expect(r != r, 0) ? aot_rsqrtsf_call(a, b) : r; }
+FMA3_FN double FMA3_RSQRTS(double a, double b) { double r = FRSQRTS(a, b); return __builtin_expect(r != r, 0) ? aot_rsqrts_call(a, b) : r; }
+
 /* IEEE half <-> single/double, as FCVT does with FPCR.AHP = 0, DN = 0, round to nearest even. */
 static inline double H2F(u16 h) {
     u32 s = h >> 15, e = h >> 10 & 0x1f, f = h & 0x3ff;
