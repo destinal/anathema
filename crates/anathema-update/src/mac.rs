@@ -53,9 +53,15 @@ pub struct MacDisks;
 impl DiskSource for MacDisks {
     fn settle(&self, path: &str) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
-        /// sys/disk.h, _IO('d', 22): a File's flush does nothing, and the drive keeps writes in its own cache
+        /// sys/disk.h, _IO('d', 22): the drive keeps writes in its own cache
         const DKIOCSYNCHRONIZECACHE: libc::c_ulong = 0x2000_6416;
         let f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+        // /dev/diskN goes through the kernel's buffers, whoever wrote: without this they go out later, in any order, and
+        // the drive is told to keep what it has not got yet
+        // SAFETY: an open descriptor
+        if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         // SAFETY: an open descriptor, and a request without an argument
         if unsafe { libc::ioctl(f.as_raw_fd(), DKIOCSYNCHRONIZECACHE) } == 0 {
             return Ok(());
