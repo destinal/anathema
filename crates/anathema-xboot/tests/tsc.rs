@@ -42,11 +42,15 @@ fn whoever_is_behind_moves_never_whoever_is_ahead() {
 
 #[test]
 fn a_moved_counter_is_corrected_down_to_the_measuring_error() {
-    let moved = [true, false, false];
-    assert_eq!(refine(&[at(0), at(700), at(740)], &moved), [720, 0, 0]);
-    assert_eq!(refine(&[at(0), at(50), at(70)], &moved), [0, 0, 0]);
+    // a write that loses 720 ticks: the correction asks for them twice, once for the write to come
+    let (moved, mut lost) = ([true, false, false], [0; 3]);
+    assert_eq!(refine(&[at(0), at(700), at(740)], &moved, &mut lost), [1440, 0, 0]);
+    assert_eq!(lost, [720, 0, 0]);
+    assert_eq!(refine(&[at(0), at(50), at(70)], &moved, &mut lost), [0, 0, 0]);
+    // the next one lost 200 less
+    assert_eq!(refine(&[at(0), at(-200), at(-200)], &moved, &mut lost), [320, 0, 0]);
     let moved = [false, true, false];
-    assert_eq!(refine(&[at(0), at(-900), at(20)], &moved), [0, 910, 0]);
+    assert_eq!(refine(&[at(0), at(-900), at(20)], &moved, &mut [0; 3]), [0, 1820, 0]);
 }
 
 struct Fake<'a> {
@@ -102,6 +106,17 @@ fn threads_with_the_legions_counters_end_up_together() {
     assert!(writes >= 1 && note.contains("now together"), "{note}");
     assert_eq!(after[1..], [LEGION, LEGION + 25, LEGION + 75], "only the boot processor may move");
     assert!((after[0] - LEGION).abs() < LIMIT * 4, "{after:?}");
+}
+
+#[test]
+fn a_slow_write_is_made_up_for() {
+    // what KVM showed: each write loses 4,600 ticks, so corrections alone never got closer than that
+    for offsets in [[0, LEGION, LEGION], [LEGION, 0, 0], [0, 0, LEGION]] {
+        let (after, writes, note) = simulate(&offsets, 1_000_000);
+        let spread = after.iter().max().unwrap() - after.iter().min().unwrap();
+        assert!(spread < 100_000, "{after:?} after {writes} writes\n{note}");
+        assert!(note.contains("now together"), "{note}");
+    }
 }
 
 #[test]
