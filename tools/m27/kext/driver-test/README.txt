@@ -49,8 +49,8 @@ Part 3: the start with the new driver (10 minutes)
    Don't put the PC to sleep during this start.
 9. Wait a minute, then open a web page.
    If it opens, please also do these two things:
-   - Paste or type this line. It downloads for a minute and shows the speed ("Average Speed"). An error about the time at the
-     end is normal:
+   - Paste or type this line. It downloads for a minute and shows the speed ("Average Speed"). An error about the time
+     at the end is normal:
 
       curl -L -m 60 -o /dev/null https://github.com/dortania/KdkSupportPkg/releases/download/26C60/Kernel_Debug_Kit_27.3_build_26C60.dmg
 
@@ -86,8 +86,9 @@ To go back to the old setup later, type this and restart:
 
 What to send us
 ---------------
-- report.txt, and any other file that starts with "report" next to it. It is plain text, so you can read it first. It has your processor's name, the network card's details and
-  the driver's messages, and after a start that failed also that start's last messages. Network addresses are cut in half. Names and serial numbers are left out.
+- report.txt, and any other file next to it that starts with "report". It is plain text, so you can read it first.
+  It has your processor's name, the network card's details and the driver's messages, and after a start that failed
+  also that start's last messages. Network addresses are cut in half. Names and serial numbers are left out.
 - The speed that the download line showed.
 - One or two sentences: did it start, did web pages open, did the network come back after you pulled the cable?
 - The photo, if the start hung.
