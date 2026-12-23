@@ -191,6 +191,9 @@ pub trait Platform: Send + Sync {
     fn write_system(&self, target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + Sync), note: Note) -> Result<(), String>;
     /// Unmounts and destroys the build area. With `ok`, also marks the partitions bootable.
     fn finish_target(&self, target: &Target, ok: bool, note: Note) -> Result<(), String>;
+    /// Lets go of the target drive without changing anything on it: everything is flushed and unmounted, for a PC that is
+    /// about to be switched off or restarted with the installation unfinished.
+    fn let_go(&self, target: &Target, note: Note);
     /// What the last `finish_target` told the PC's firmware about the new system. None when it told it nothing.
     fn boot_entry(&self) -> Option<crate::model::BootEntry> {
         None

@@ -160,6 +160,10 @@ impl Sim {
     pub fn swap_disk(&self) {
         self.swapped.store(true, Ordering::SeqCst);
     }
+    /// Whether the simulated build area still holds what the engine put there.
+    pub fn build_area_is_there(&self) -> bool {
+        self.dir.join("work/cache").exists()
+    }
     /// What the last power request was (tests look at it).
     pub fn power_request(&self) -> Option<bool> {
         *self.power.lock().unwrap()
@@ -551,6 +555,10 @@ impl Platform for Sim {
         self.pause(0.6);
         let _ = std::fs::remove_dir_all(&target.work);
         Ok(())
+    }
+
+    fn let_go(&self, _target: &Target, note: Note) {
+        note("letting go of the drive; what is on it stays as it is");
     }
 
     fn power(&self, off: bool) {

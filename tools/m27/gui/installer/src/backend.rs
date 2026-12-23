@@ -44,6 +44,8 @@ pub struct Shared {
     account: Mutex<Option<Account>>,
     account_cv: Condvar,
     stop: AtomicBool,
+    /// the PC is being switched off or restarted: what is under way ends, and the drive keeps what is on it
+    leaving: AtomicBool,
     core: Running,
     target: Mutex<Option<Target>>,
     licence_sha: Mutex<String>,
@@ -133,6 +135,7 @@ impl Backend {
             account: Mutex::new(None),
             account_cv: Condvar::new(),
             stop: AtomicBool::new(false),
+            leaving: AtomicBool::new(false),
             core: Running::default(),
             target: Mutex::new(None),
             licence_sha: Mutex::new(String::new()),
@@ -269,8 +272,17 @@ fn run(sh: &Arc<Shared>, cmd: Cmd) {
         }
         Cmd::Power { off } => {
             sh.log("info", if off { "shutting down" } else { "restarting" });
-            if sh.target.lock().unwrap().is_some() {
-                teardown(sh, false);
+            // Switching the PC off is not giving up: only Stop and Start over may destroy an unfinished installation.
+            sh.leaving.store(true, Ordering::SeqCst);
+            sh.stop.store(true, Ordering::SeqCst);
+            sh.core.stop();
+            sh.account_cv.notify_all();
+            let t = Instant::now();
+            while sh.busy_install.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if let Some(t) = sh.target.lock().unwrap().take() {
+                sh.platform.let_go(&t, &|t: &str| sh.log("info", t.to_string()));
             }
             if off {
                 // like menu 0 of the text installer: whatever was logged goes onto the stick before the power goes
@@ -954,6 +966,7 @@ fn install(sh: &Arc<Shared>, disk: Option<Disk>) {
             sh.log("info", format!("installation finished in {}; peak RAM in use {ram} MiB, peak build area {:.1} GiB", exact_duration(secs), scratch as f64 / 1024.0));
             save_log(sh, "done");
         }
+        Err(stage) if sh.leaving.load(Ordering::SeqCst) => sh.log("info", format!("the PC goes off or restarts during \"{stage}\"; the drive keeps what is on it")),
         Err(stage) if sh.stop.load(Ordering::SeqCst) => {
             sh.log("warn", format!("installation stopped by the user during \"{stage}\""));
             teardown(sh, false);

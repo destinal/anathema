@@ -150,6 +150,34 @@ fn failed_start(scenario: &str) -> Stage {
     st
 }
 
+/// Switching off is not giving up: the build area is kept after a failure and in the middle of the work. Only Stop
+/// destroys it.
+#[test]
+fn switching_the_pc_off_keeps_an_unfinished_installation_and_stop_does_not() {
+    for (scenario, running) in [("speed=900,fail=aot", false), ("speed=60", true)] {
+        for power in [true, false] {
+            let mut st = stage(scenario);
+            to_disk_screen(&mut st);
+            confirm_and_fill_account(&mut st);
+            if running {
+                st.wait("the unpacking", |s| s.install.stages.iter().any(|x| x.id == "unpack" && x.state == StageState::Active)).unwrap();
+            } else {
+                st.wait("the failure", |s| s.install.phase == Phase::Failed).unwrap();
+            }
+            assert!(st.sim.build_area_is_there());
+            st.app.backend.send(if power { Cmd::Power { off: true } } else { Cmd::InstallStop });
+            for _ in 0..600 {
+                if st.sim.power_request().is_some() || st.app.backend.state(|s| s.install.phase == Phase::Stopped) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert_eq!(st.sim.power_request(), power.then_some(true));
+            assert_eq!(st.sim.build_area_is_there(), power, "{scenario}, power {power}");
+        }
+    }
+}
+
 /// Everything the installer says about whether the drive was erased, on every screen that says it.
 fn said_about_the_drive(st: &Stage) -> Vec<String> {
     let f = st.app.snap.install.failure.clone();

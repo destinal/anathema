@@ -277,6 +277,11 @@ impl Platform for Linux {
     fn finish_target(&self, target: &Target, ok: bool, note: Note) -> Result<(), String> {
         target::finish(target, ok, note)
     }
+    fn let_go(&self, _target: &Target, note: Note) {
+        note("letting go of the drive; what is on it stays as it is");
+        target::release_build_area();
+        unsafe { libc::sync() };
+    }
     fn boot_entry(&self) -> Option<BootEntry> {
         target::last_boot_entry()
     }
