@@ -39,7 +39,7 @@ fn release_script_output_verifies_with_the_library() {
     let out = Command::new("bash")
         .arg(&script)
         .args(["--notes"]).arg(p("notes.txt"))
-        .args(["--min-from", "0.2.1", "0.3.0"])
+        .args(["--min-from", "0.3.1", "0.4.0"])
         .arg(p("out")).arg(p("key.pem"))
         .arg(format!("{}=esp:EFI/BOOT/BOOTX64.EFI:loader", p("BOOTX64.EFI").display()))
         .arg(format!("{}=esp:anathema/xkc.bin:kexts", p("xkc.bin").display()))
@@ -53,8 +53,8 @@ fn release_script_output_verifies_with_the_library() {
     let sig = std::fs::read(p("out/manifest.json.sig")).unwrap();
     manifest::verify_signature(&mbytes, &sig, &pubkey).unwrap();
     let m = manifest::parse(&mbytes).unwrap();
-    assert_eq!(m.version, "0.3.0");
-    assert_eq!(m.min_from.as_deref(), Some("0.2.1"));
+    assert_eq!(m.version, "0.4.0");
+    assert_eq!(m.min_from.as_deref(), Some("0.3.1"));
     assert_eq!(m.notes, "Faster boots.");
     assert_eq!(m.files.len(), 2);
     assert_eq!(m.files[0].component, "loader");
@@ -185,7 +185,7 @@ fn system_release_script_records_a_macos_build() {
     std::fs::write(p("xkc.bin"), b"k").unwrap();
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/release/system-update.sh");
     let run = |extra: &[&str], out: &str| {
-        Command::new("bash").arg(&script).args(extra).arg("0.3.0").arg(p(out)).arg(&key)
+        Command::new("bash").arg(&script).args(extra).arg("0.4.0").arg(p(out)).arg(&key)
             .arg(format!("{}=esp:anathema/xkc.bin:kexts", p("xkc.bin").display())).output().unwrap()
     };
     let out = run(&["--macos-version", "27.3", "--macos-build", "26C62"], "out");
@@ -198,7 +198,8 @@ fn system_release_script_records_a_macos_build() {
     assert!(!run(&["--macos-version", "27.3", "--macos-build", "nope"], "o4").status.success());
 }
 
-/// Installs before 0.2.0 have no list of system programs, and the loader does not start a new collection without it.
+/// Installs before 0.2.0 have no list of system programs, and the loader does not start a new collection without it; the
+/// system volume of installs before 0.3.0 was made for the sandbox stand-ins, which new boot files no longer bring.
 #[cfg(unix)]
 #[test]
 fn boot_files_are_only_for_installs_that_can_start_them() {
@@ -219,11 +220,15 @@ fn boot_files_are_only_for_installs_that_can_start_them() {
         }
         Ok(manifest::parse(&std::fs::read(p("out/manifest.json")).unwrap()).unwrap().min_from)
     };
-    for target in ["esp:EFI/BOOT/BOOTX64.EFI:loader", "esp:anathema/xkc.bin:kexts", "esp:anathema/xkernel:kernel"] {
-        assert_eq!(min_from(&[], "0.2.1", target), Ok(Some("0.2.0".into())), "{target}");
+    // the one line that decides it (0.3.0: new installs only)
+    let text = std::fs::read_to_string(&script).unwrap();
+    let from = text.lines().find_map(|l| l.strip_prefix("BOOT_FROM=")).unwrap();
+    assert!(["0.2.0", "0.3.0"].contains(&from), "{from}");
+    for target in ["esp:EFI/BOOT/BOOTX64.EFI:loader", "esp:anathema/xkc.bin:kexts", "esp:anathema/xkernel:kernel", "esp:anathema/xcp3.bin"] {
+        assert_eq!(min_from(&[], "0.3.1", target), Ok(Some(from.into())), "{target}");
         assert_eq!(min_from(&["--min-from", "0.10.0"], "0.11.0", target), Ok(Some("0.10.0".into())));
-        assert!(min_from(&["--min-from", "0.1.9"], "0.3.0", target).unwrap_err().contains("needs 0.2.0 or newer"));
-        assert!(min_from(&[], "0.2.0", target).unwrap_err().contains("no install could take"));
+        assert!(min_from(&["--min-from", "0.1.9"], "0.4.0", target).unwrap_err().contains(&format!("needs {from} or newer")));
+        assert!(min_from(&[], from, target).unwrap_err().contains("no install could take"));
     }
     assert_eq!(min_from(&[], "0.2.0", "esp:anathema/xargs.txt:boot-args"), Ok(None));
 }
