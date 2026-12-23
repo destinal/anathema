@@ -486,6 +486,10 @@ def main():
         ("e_adhoc_sandbox", dict(empty_cms=True, ents=[("com.apple.security.app-sandbox", True)] + unres), "OK", "-"),
         # restricted but not platform-only: a Mac refuses these on ad-hoc code too; this check leaves them (see policy.c)
         ("e_adhoc_developer_key", dict(empty_cms=True, ents=[("com.apple.developer.icloud-services", ["CloudKit"])]), "OK", "-"),
+        # the one private key a Mac lets any program hold; the exact name only
+        ("e_adhoc_signing_identifier", dict(empty_cms=True, ents=unres + [("com.apple.private.signing-identifier", "x")]), "OK", "-"),
+        ("e_adhoc_signing_identifier_longer", dict(empty_cms=True, ents=[("com.apple.private.signing-identifier.x", "x")]),
+         "ENT_PLATFORM", "com.apple.private.signing-identifier.x"),
         ("e_adhoc_tcc", dict(empty_cms=True, ents=unres + [tcc]), "ENT_PLATFORM", tcc[0]),
         ("e_adhoc_rootless", dict(empty_cms=True, ents=[("com.apple.rootless.install", True)]), "ENT_PLATFORM",
          "com.apple.rootless.install"),

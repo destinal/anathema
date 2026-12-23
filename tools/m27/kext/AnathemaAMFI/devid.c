@@ -816,6 +816,8 @@ static int is(const u8 *k, size_t n, const char *s) {
 
 /* spec 13, 3.1, plus the rule of #413 and the entitlement groups: private Apple families only for platform code */
 static int ent_class(const u8 *k, size_t n) {
+    /* the one private key AMFI lists as unrestricted: a Mac runs any program that has it */
+    if (is(k, n, "com.apple.private.signing-identifier")) return ENT_UNRESTRICTED;
     if (starts(k, n, "com.apple.private.") || starts(k, n, "com.apple.rootless.") ||
         starts(k, n, "com.apple.system-task-ports") || is(k, n, "task_for_pid-allow") ||
         starts(k, n, "com.apple.keystore.") || starts(k, n, "com.apple.applekeystore."))
