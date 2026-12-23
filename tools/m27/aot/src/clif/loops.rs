@@ -1,0 +1,164 @@
+//! Loops without calls in units that have calls elsewhere. Such a unit keeps the arm registers in cpu_t between extended
+//! blocks (see `ebb` in lift_once), which is right around calls and slow in a loop: every step reads and writes each
+//! register it uses in memory. So a loop with nothing in it that needs them there is lifted as a leaf unit is: its
+//! registers are loaded once before it, live in SSA variables inside, and are stored on every edge that leaves.
+use super::*;
+use std::collections::BTreeSet;
+
+/// The code from a loop's head to its last branch back, in one piece.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Region {
+    pub head: u64,
+    pub last: u64,
+    /// integer and vector registers it writes: stored where it is left (made larger when lifting finds more)
+    pub wmask: u64,
+    pub vwrite: u32,
+}
+
+/// The state of the unit around the region that is being lifted
+pub(super) struct Inside {
+    pub at: usize,
+    /// the head's block for branches from inside; the label's own one loads the registers first
+    pub head: Block,
+    outer: (u64, u64, u32, u32, u32, u32),
+}
+
+/// Would the instruction leave the loop, or does it want the registers in cpu_t?
+fn stays(n: &Names, ins: &Insn) -> bool {
+    use Insn::*;
+    match *ins {
+        Bl { .. } | Br { .. } | Blr { .. } | Ret { .. } | Eret | Exc { .. } | Crypto { .. } | Mrs { .. } | Msr { .. } | MsrImm { .. } | Sys { .. } | Unsup(_) => false,
+        VInterp { word } => !n.fpsr && whole::has_form(word),
+        _ => true,
+    }
+}
+
+/// The vector registers an instruction may write (one too many is only stored again)
+fn vector_writes(word: u32, ins: &Insn) -> u32 {
+    use Insn::*;
+    match *ins {
+        VLd { rt, .. } => 1 << rt,
+        VLdp { rt, rt2, .. } => 1 << rt | 1 << rt2,
+        VSt { .. } | VStp { .. } | Fcmp { .. } | FmovToG { .. } => 0,
+        // structure loads: up to four registers from rt on
+        LdMul { .. } | LdRep { .. } | LdLane { .. } => (0..4).fold(0, |m, k| m | 1 << ((word + k) & 31)),
+        // the FP and Advanced SIMD data processing groups
+        _ if word >> 25 & 7 == 7 => 1 << (word & 31),
+        _ => 0,
+    }
+}
+
+pub(super) fn target(a: u64, ins: &Insn) -> Option<u64> {
+    match *ins {
+        Insn::B { off } | Insn::Bcond { off, .. } | Insn::Cbz { off, .. } | Insn::Tbz { off, .. } => Some((a as i64 + off) as u64),
+        _ => None,
+    }
+}
+
+/// The largest such loops of a unit, none inside another
+pub(super) fn regions(lf: &Lifter, n: &Names, u: &Unit) -> Vec<Region> {
+    let p = lf.p;
+    // (in Go programs a signal handler may read the registers in the middle of a loop, and calls resume at any label)
+    if p.go {
+        return vec![];
+    }
+    let mut from: Vec<(u64, u64)> = u.addrs.iter().filter_map(|&a| Some((a, target(a, &p.insns[&a].1)?))).filter(|&(_, t)| p.unit_of.get(&t) == Some(&u.id)).collect();
+    let mut back: Vec<(u64, u64)> = from.iter().filter(|&&(a, t)| t <= a).map(|&(a, t)| (t, a)).collect();
+    if back.is_empty() {
+        return vec![];
+    }
+    from.sort_by_key(|&(_, t)| t);
+    // labels reached by something else than a direct branch
+    let mut other: BTreeSet<u64> = u.entries.iter().copied().collect();
+    other.extend(u.labels.iter().copied().filter(|t| p.eh.pads.contains(t)));
+    for a in &u.addrs {
+        if let Some(crate::cfg::Resolved::Table(ts)) = p.resolved.get(a) {
+            other.extend(ts.iter().copied());
+        }
+    }
+    // an instruction that ends any region, by its address: the last one before each
+    let bad: BTreeSet<u64> = u.addrs.iter().copied().filter(|a| !stays(n, &p.insns[a].1)).collect();
+    let mut gap = BTreeSet::new();
+    for w in u.addrs.windows(2) {
+        if w[1] != w[0] + 4 {
+            gap.insert(w[0]);
+        }
+    }
+    back.sort_by_key(|&(h, l)| std::cmp::Reverse(l - h));
+    let mut out: Vec<Region> = vec![];
+    for (head, last) in back {
+        if out.iter().any(|r| head <= r.last && last >= r.head)
+            || bad.range(head..=last).next().is_some()
+            || gap.range(head..last).next().is_some()
+            || other.range(head + 4..=last).next().is_some()
+        {
+            continue;
+        }
+        let i = from.partition_point(|&(_, t)| t <= head);
+        if from[i..].iter().take_while(|&&(_, t)| t <= last).any(|&(a, _)| a < head || a > last) {
+            continue;
+        }
+        let (mut wmask, mut vwrite) = (0u64, 0u32);
+        for a in u.addrs[u.addrs.partition_point(|&a| a < head)..].iter().take_while(|&&a| a <= last) {
+            let (word, ins) = &p.insns[a];
+            let mut w = vec![];
+            crate::cfg::writes(ins, &mut w);
+            for r in w {
+                if (r as usize) < 32 && r != ZR || r == SP {
+                    wmask |= 1 << reg_slot(r);
+                }
+            }
+            vwrite |= vector_writes(*word, ins);
+        }
+        out.push(Region { head, last, wmask, vwrite });
+    }
+    out.sort_by_key(|r| r.head);
+    out
+}
+
+impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
+    /// At a region's head, in the block its label stands for: the registers come out of cpu_t once, and the loop goes
+    /// round a block of its own.
+    pub(super) fn enter_region(&mut self, at: usize) {
+        let r = self.regions[at].clone();
+        let outer = (self.wmask, self.wrote, self.vread, self.vwrite, self.vread_seen, self.vwrite_seen);
+        (self.wmask, self.wrote, self.vread, self.vwrite, self.vread_seen, self.vwrite_seen) = (r.wmask, 0, !0, r.vwrite, 0, 0);
+        self.ebb = false;
+        // what an earlier region loaded isn't in cpu_t any more
+        self.clean.clear();
+        self.vclean.clear();
+        self.reload();
+        let head = self.b.create_block();
+        self.inside = Some(Inside { at, head, outer });
+        self.switch_to(head);
+    }
+    /// After a region's last instruction
+    pub(super) fn leave_region(&mut self) {
+        if !self.terminated {
+            self.sync();
+        }
+        let i = self.inside.take().unwrap();
+        let r = &mut self.regions[i.at];
+        if self.wrote & !r.wmask != 0 || self.vwrite_seen & !r.vwrite != 0 {
+            self.regions_grew = true;
+        }
+        r.wmask |= self.wrote;
+        r.vwrite |= self.vwrite_seen;
+        let wrote = self.wrote;
+        (self.wmask, self.wrote, self.vread, self.vwrite, self.vread_seen, self.vwrite_seen) = i.outer;
+        self.wrote |= wrote;
+        self.ebb = true;
+        self.dirty = 0;
+        self.vdirty = 0;
+        self.cache = [None; 32];
+        self.vcache = [None; 32];
+        self.lazy = None;
+    }
+    /// Is t outside the region that is being lifted? Then the registers are stored on the way there.
+    pub(super) fn leaves(&self, t: u64) -> bool {
+        self.inside.as_ref().is_some_and(|i| {
+            let r = &self.regions[i.at];
+            t < r.head || t > r.last
+        })
+    }
+}

@@ -10,6 +10,7 @@
 //! Inside a unit, x0..x30, sp and NZCV live in SSA variables: loaded from `c` at entry and after each call, stored
 //! back (only those written and not known to be unchanged) before each call and exit. Vector registers stay in `c`.
 
+mod loops;
 mod whole;
 
 use crate::cfg::{Program, Resolved, Unit};
@@ -423,6 +424,10 @@ struct Fx<'a, 'b, 'c> {
     /// vector register values made of a scalar and zeros: the scalar, so that the next scalar operation takes it as it is
     scalar: HashMap<Value, Value>,
     terminated: bool,
+    /// EBB mode: the loops that are lifted as in a leaf unit (loops.rs), the one we are in, and whether a mask was too small
+    regions: Vec<loops::Region>,
+    inside: Option<loops::Inside>,
+    regions_grew: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -464,9 +469,10 @@ fn lift_fn(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilderCo
     // way. All 32 were loaded and stored at every entry and exit, which made a small callback (a qsort comparator)
     // move half a kilobyte through memory per call.
     let (mut vread, mut vwrite) = (0u32, 0u32);
+    let mut regions = if std::env::var("M27AOT_CL_MODE").as_deref() == Ok("ebb") { vec![] } else { loops::regions(lf, n, u) };
     for _ in 0..4 {
-        let (f, wrote, touched, vr, vw) = lift_once(lf, n, u, fbc, wmask, fl, vread, vwrite, fc, fma3)?;
-        if wrote & !wmask == 0 && touched == fl && vr & !vread == 0 && vw & !vwrite == 0 {
+        let (f, wrote, touched, vr, vw, grew) = lift_once(lf, n, u, fbc, wmask, fl, vread, vwrite, fc, fma3, &mut regions)?;
+        if !grew && wrote & !wmask == 0 && touched == fl && vr & !vread == 0 && vw & !vwrite == 0 {
             return Ok(f);
         }
         wmask |= wrote;
@@ -497,7 +503,8 @@ fn lift_once(
     vwrite: u32,
     fc: cranelift_codegen::isa::TargetFrontendConfig,
     fma3: bool,
-) -> R<(ir::Function, u64, bool, u32, u32)> {
+    regions: &mut Vec<loops::Region>,
+) -> R<(ir::Function, u64, bool, u32, u32, bool)> {
     let mut func = ir::Function::with_name_signature(UserFuncName::user(0, u.entries[0] as u32), unit_sig());
     func.dfg.alias_regions.insert(ir::AliasRegionData { user_id: 1, description: "cpu".into() });
     let b = FunctionBuilder::new(&mut func, fbc);
@@ -553,8 +560,13 @@ fn lift_once(
         run: None,
         scalar: HashMap::new(),
         terminated: false,
+        regions: if ebb { std::mem::take(regions) } else { vec![] },
+        inside: None,
+        regions_grew: false,
     };
     let r = fx.body();
+    *regions = std::mem::take(&mut fx.regions);
+    let grew = fx.regions_grew;
     let (wrote, touched, vr, vw) = (fx.wrote, fx.touched_flags, fx.vread_seen, fx.vwrite_seen);
     if r.is_err() {
         fx.lf.unsup = unsup_before.0;
@@ -577,7 +589,7 @@ fn lift_once(
     }
     fx.b.seal_all_blocks();
     fx.b.finalize(fc);
-    Ok((func, wrote, touched, vr, vw))
+    Ok((func, wrote, touched, vr, vw, grew))
 }
 
 impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
@@ -1075,6 +1087,11 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     // ---- control flow helpers
 
     fn label(&mut self, a: u64) -> Block {
+        if let Some(i) = &self.inside {
+            if self.regions[i.at].head == a {
+                return i.head;
+            }
+        }
         *self.labels.entry(a).or_insert_with(|| self.b.create_block())
     }
     /// before a jump to a block other predecessors also reach: registers back to c (EBB mode)
@@ -1131,7 +1148,11 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     /// a jump (not a call) to t
     fn jump_to(&mut self, t: u64, pc: u64) {
         if self.lf.p.unit_of.get(&t) == Some(&self.u.id) {
-            self.edge();
+            if self.leaves(t) {
+                self.sync();
+            } else {
+                self.edge();
+            }
             let blk = self.label(t);
             self.b.ins().jump(blk, &[]);
             self.terminated = true;
@@ -1155,7 +1176,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     fn branch_if(&mut self, cond: Value, t: u64, pc: u64) {
         self.edge();
         let next = self.b.create_block();
-        if self.lf.p.unit_of.get(&t) == Some(&self.u.id) {
+        if self.lf.p.unit_of.get(&t) == Some(&self.u.id) && !self.leaves(t) {
             let blk = self.label(t);
             self.b.ins().brif(cond, blk, &[], next, &[]);
         } else {
@@ -2817,6 +2838,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 prev = Some(a);
                 continue;
             }
+            if self.leaves(a) {
+                self.leave_region();
+            }
             if let Some(pv) = prev {
                 if pv + 4 != a && !self.terminated {
                     self.fell(pv);
@@ -2824,6 +2848,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             }
             if let Some(&blk) = self.labels.get(&a) {
                 self.switch_to(blk);
+            }
+            if let Ok(k) = self.regions.binary_search_by_key(&a, |r| r.head) {
+                self.enter_region(k);
             }
             prev = Some(a);
             if let Some(end) = self.fused_run(i) {
@@ -2833,6 +2860,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             }
             let (word, ins) = self.lf.p.insns[&a];
             self.insn(a, word, &ins).map_err(|e| format!("{e} at {a:x}"))?;
+        }
+        if self.inside.is_some() {
+            self.leave_region();
         }
         if let Some(pv) = prev {
             if !self.terminated {
