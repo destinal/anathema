@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // mtlref_tex.m: pixel formats, samplers, texture types, levels, views and blits.
 #import "mtlref.h"
+#import <IOSurface/IOSurface.h>
 
 static NSString *const kSrc = @
 "constexpr sampler near(filter::nearest);\n"
@@ -189,6 +190,33 @@ static void astcBlocks(uint8_t *p, int n, uint32_t seed)
 		if (i % 8 == 2) w[i * 4] = 0xfffffdfc, w[i * 4 + 1] = 0xffffffff; // one colour
 	}
 }
+// a surface of 4-byte pixels taken as RGBA32Uint of a quarter of the width (the TV app), read and written
+static void surfaceCases(void)
+{
+	if (!begin("surface.wide")) return;
+	IOSurfaceRef sf = IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth : @64, (id)kIOSurfaceHeight : @16, (id)kIOSurfaceBytesPerElement : @4, (id)kIOSurfacePixelFormat : @('BGRA')});
+	IOSurfaceLock(sf, 0, NULL);
+	const size_t bpr = IOSurfaceGetBytesPerRow(sf);
+	uint8_t *p = IOSurfaceGetBaseAddress(sf);
+	for (int y = 0; y < 16; y++) for (int x = 0; x < 256; x++) p[y * bpr + x] = (uint8_t)(x * 7 + y * 31);
+	IOSurfaceUnlock(sf, 0, NULL);
+	MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint width:16 height:16 mipmapped:NO];
+	d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	id<MTLTexture> t = [dev newTextureWithDescriptor:d iosurface:sf plane:0];
+	if (!t) { note(@"no texture"); return; }
+	id<MTLBuffer> o = buf(NULL, 16 * 16 * 16);
+	id<MTLComputePipelineState> k = kern(@"#include <metal_stdlib>\nusing namespace metal;\nkernel void f(texture2d<uint, access::read_write> t [[texture(0)]], device uint4 *o [[buffer(0)]], uint2 p "
+	                                      "[[thread_position_in_grid]]) { uint4 v = t.read(p); o[p.y * 16 + p.x] = v; t.write(v.wzyx ^ p.x, p); }", @"f");
+	if (run1(k, MTLSizeMake(16, 16, 1), @[ t ], @[], @[ o ])) {
+		emit("read", "u8", o.contents, 4096);
+		NSMutableData *m = [NSMutableData data];
+		IOSurfaceLock(sf, kIOSurfaceLockReadOnly, NULL);
+		for (int y = 0; y < 16; y++) [m appendBytes:p + y * bpr length:256];
+		IOSurfaceUnlock(sf, kIOSurfaceLockReadOnly, NULL);
+		emit("written", "u8", m.bytes, m.length);
+	}
+	CFRelease(sf);
+}
 static void astcRead(const char *part, id<MTLTexture> a, NSUInteger level, NSUInteger slice)
 {
 	id<MTLTexture> v = [a newTextureViewWithPixelFormat:a.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(level, 1) slices:NSMakeRange(slice, 1)];
@@ -341,6 +369,7 @@ static void samplers(void)
 				emit("", g ? "f32:1e-4" : fl ? "f32:40" : "f32:0.05", o.contents, g ? 64 * 64 : 1024);
 		}
 	astcCases();
+	surfaceCases();
 	for (int k = 0; k < 3; k++) { // an offset that is only known at run time (MPS's Lanczos)
 		if (!begin("samp.dynoffset.%s", k == 0 ? "near" : k == 1 ? "lin" : "pixel")) continue;
 		id<MTLTexture> one = [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];

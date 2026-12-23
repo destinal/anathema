@@ -723,6 +723,8 @@ static FrameTimes *frameTimes(AnaVk *vk)
 
 static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 
+- (void)setProtectionOptions:(NSUInteger)o {} // (protected content; WebKit sets 0)
+- (NSUInteger)protectionOptions { return 0; }
 - (void)dealloc
 {
 	--gLiveCommandBuffers;

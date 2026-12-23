@@ -640,10 +640,13 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 	if (gLogCalls) anaLog("new texture on surface %u plane %lu: %s", s ? IOSurfaceGetID(s) : 0, (unsigned long)p, d.description.UTF8String);
 	if (!s)
 		return nil;
-	// the surface's size and element size must match (R4.11.5)
+	// the texture must fit the surface's size (R4.11.5). A format of another size than the surface's elements counts by its bytes a row:
+	// TV takes a BGRA surface as RGBA32Uint of a quarter of the width
 	const AnaFormat *f = anaFormat(d.pixelFormat);
-	if (!f || IOSurfaceGetWidthOfPlane(s, p) < d.width || IOSurfaceGetHeightOfPlane(s, p) < d.height ||
-	    (IOSurfaceGetBytesPerElementOfPlane(s, p) && IOSurfaceGetBytesPerElementOfPlane(s, p) != f->bytes)) {
+	const size_t el = IOSurfaceGetBytesPerElementOfPlane(s, p);
+	const bool same = f && (!el || el == f->bytes);
+	if (!f || IOSurfaceGetHeightOfPlane(s, p) < d.height || (same ? IOSurfaceGetWidthOfPlane(s, p) < d.width
+	                                                              : f->blockW > 1 || d.width * f->bytes > IOSurfaceGetBytesPerRowOfPlane(s, p))) {
 		anaLog("newTextureWithDescriptor:iosurface: %lux%lu format %lu does not fit the surface (%zux%zu, %zu bytes per element)",
 		       (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, IOSurfaceGetWidthOfPlane(s, p),
 		       IOSurfaceGetHeightOfPlane(s, p), IOSurfaceGetBytesPerElementOfPlane(s, p));
