@@ -10,11 +10,11 @@ F="-DRTW_HOST_MMIO -std=gnu11 -g -O1 -fsanitize=address,undefined -fno-sanitize=
 for f in util cam efuse regd sar ps chan ser core mac80211 mac phy fw coex pci rtw8852c rtw8852ce rtw8852c_rfk rtw8852c_rfk_table rtw8852c_table; do
 	[ "$O/$f.o" -nt $R/linux/$f.c ] && [ "$O/$f.o" -nt $R/rtw89_os.h ] && [ "$O/$f.o" -nt $R/rtw89_80211.h ] || nice -n 39 clang $F -c $R/linux/$f.c -o "$O/$f.o"
 done
-for f in rtw89_lnx rtw89_acpi; do nice -n 39 clang $F -c $R/$f.c -o "$O/$f.o"; done
+for f in rtw89_lnx rtw89_acpi rtw89_watch; do nice -n 39 clang $F -c $R/$f.c -o "$O/$f.o"; done
 nice -n 39 clang -g -fsanitize=address -c test/rtw89/os_host.c -o "$O/os_host.o"
 for t in rtw89 pci; do
 nice -n 39 clang $F -c test/rtw89/test_$t.c -o "$O/test.o"
-nice -n 39 clang -fsanitize=address,undefined "$O"/{util,cam,efuse,regd,sar,ps,chan,ser,core,mac80211,mac,phy,fw,coex,pci,rtw8852c,rtw8852ce,rtw8852c_rfk,rtw8852c_rfk_table,rtw8852c_table,rtw89_lnx,rtw89_acpi,os_host,test}.o -lpthread -o "$O/test_$t"
+nice -n 39 clang -fsanitize=address,undefined "$O"/{util,cam,efuse,regd,sar,ps,chan,ser,core,mac80211,mac,phy,fw,coex,pci,rtw8852c,rtw8852ce,rtw8852c_rfk,rtw8852c_rfk_table,rtw8852c_table,rtw89_lnx,rtw89_acpi,rtw89_watch,os_host,test}.o -lpthread -o "$O/test_$t"
 ASAN_OPTIONS=detect_leaks=0 "$O/test_$t"
 done
 # RTW89_TRACE_TO=file: the commands of one session, to compare with a trace of Linux

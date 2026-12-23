@@ -11,7 +11,7 @@ F="-I$SRC/rtw89/include $F -std=gnu11 -fno-strict-aliasing -Wframe-larger-than=2
 for c in util cam efuse regd sar ps chan ser core mac80211 mac phy fw coex pci rtw8852c rtw8852ce rtw8852c_rfk rtw8852c_rfk_table rtw8852c_table; do
 	cc1 $SRC/rtw89/linux/$c.c r_$c
 done
-for c in rtw89_lnx rtw89_sta rtw89_acpi; do cc1 $SRC/rtw89/$c.c r_$c; done
+for c in rtw89_lnx rtw89_sta rtw89_acpi rtw89_watch; do cc1 $SRC/rtw89/$c.c r_$c; done
 F="$RF -I$SRC"
 cc1 "$B/rtw89_fw_blob.S" r_fw_blob
 cxx1 "$B/rtw89_fw_table.cpp" r_fw_table

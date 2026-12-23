@@ -21,6 +21,8 @@
 #define REORDER_MS 100			/* how long a missing frame is waited for */
 #define QUEUE_MAX 512			/* frames waiting for the driver */
 #define SEEN_MAX 48
+#define COMMAND_S 5			/* a firmware that fetches no command for so long is dead */
+bool rtw_commands_stuck(struct ieee80211_hw *hw, u32 *last);	/* rtw89_watch.c */
 
 enum { BA_NONE, BA_WANTED, BA_ASKED, BA_ON, BA_STOPPING, BA_NEVER };
 struct rx_ba { bool on; u16 head, size, stored; struct sk_buff *slot[REORDER]; };
@@ -49,6 +51,7 @@ static struct sta_ctx {
 	/* what the last beacons said about narrow resource units (cfg80211_bss_iter) */
 	struct seen { u8 bssid[6]; u16 freq; u8 ext[2 + 16]; u8 ext_len; } seen[SEEN_MAX]; u32 nseen;
 	struct rtw_sta_state st; bool rfkill;
+	u32 cmd_at; u64 cmd_alive;			/* where the firmware was in the command ring, and when it last moved or had none */
 } S;
 
 /* ---- the world table ---- */
@@ -1750,6 +1753,7 @@ int rtw_sta_start(const uint8_t mac[6])
 		goto out;
 	}
 	S.started = true;
+	S.cmd_alive = rtw_os_now_ns();
 	S.hw->ops->configure_filter(S.hw, 0, &flags, 0);
 	edca(NULL, 0);
 out:
@@ -1786,6 +1790,14 @@ void rtw_sta_poll(void)
 	/* (while it runs, the driver looks by itself every two seconds) */
 	if (S.registered && !S.dead && S.hw->ops->rfkill_poll)
 		S.hw->ops->rfkill_poll(S.hw);
+	if (S.started && !S.dead) {
+		if (!rtw_commands_stuck(S.hw, &S.cmd_at)) {
+			S.cmd_alive = rtw_os_now_ns();
+		} else if (rtw_os_now_ns() - S.cmd_alive > COMMAND_S * NSEC_PER_SEC) {
+			rtw_os_log("rtw89: the firmware has taken no command for %d seconds\n", COMMAND_S);
+			ieee80211_restart_hw(S.hw);
+		}
+	}
 	LEAVE();
 }
 

@@ -259,8 +259,21 @@ void rtw_os_kick(void);
 void rtw_os_lock(void) { IOLockLock(card.lock); }
 void rtw_os_unlock(void) { IOLockUnlock(card.lock); }
 
+/* (the firmware can send lines of its own, any number of them: at most 100 in ten seconds go into the system's log. The
+ * card lock is held) */
 void rtw_os_log(const char *f, ...)
 {
+	static uint64_t since;
+	static uint32_t lines;
+	uint64_t now = rtw_os_now_ns();
+	if (now - since > 10000000000ULL) {
+		if (lines > 100)
+			LOG("%u lines of the Realtek driver left out", lines - 100);
+		since = now;
+		lines = 0;
+	}
+	if (++lines > 100)
+		return;
 	va_list ap;
 	va_start(ap, f);
 	IOLogv(f, ap);

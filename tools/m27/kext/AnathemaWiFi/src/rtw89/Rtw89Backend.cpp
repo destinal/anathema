@@ -136,6 +136,7 @@ private:
 	bool osUp = false, probed = false;
 	volatile bool up = false, awaitRadio = false;
 	IONotifier *sleepWake = nullptr;
+	uint64_t polledAt = 0;
 	bool slept = false;                                     /* went to sleep with the card in use */
 
 	/* under the card lock: the notes being written; the others are the interrupt thread's */
@@ -1202,6 +1203,10 @@ void Rtw89Backend::ctlLoop()
 				radioMoved();
 			ctlBusy = false;
 			continue;
+		}
+		if (nowMs() - polledAt >= 1000) {
+			polledAt = nowMs();
+			rtw_sta_poll();                 /* (a firmware found dead is an EV_FW_ERROR: next time round) */
 		}
 		if (got & EV_FW_ERROR) {
 			fatal();

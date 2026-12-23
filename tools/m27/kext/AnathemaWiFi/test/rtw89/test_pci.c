@@ -38,6 +38,7 @@ static struct { u32 fw_bytes, fw_gaps, downloads, h2c, frames, kicks, rx_full, i
 static const u8 *fwpos; static bool fw_header;
 static int fw_fault;					/* 1: no path for commands, 2: bad checksum, 3: silent mailbox */
 static bool hold;					/* releases wait */
+static bool hung;					/* the firmware fetches no command any more */
 static struct { u16 seq; u8 qsel, macid; } rel[8192]; static u32 nrel, relout;
 static struct { u8 ch, qsel; u32 len, w[14]; u8 d[1700]; } sent[2048]; static u32 nsent;
 
@@ -161,7 +162,7 @@ static void card_tx(int ch)
 		FAULT("channel %d started while transmission is off", ch);
 		return;
 	}
-	while (txhw[ch] != host) {
+	while (txhw[ch] != host && !(ch == 12 && hung)) {
 		const u8 *bd = host_dma((u64)R(txr[ch].base + 4) << 32 | (R(txr[ch].base) + txhw[ch] * 8), 8), *b;
 		u16 len = bd ? get_unaligned_le16(bd) : 0, opt = bd ? get_unaligned_le16(bd + 2) : 0;
 		u32 size, off, np, got = 0;
@@ -357,9 +358,11 @@ static void ev_data(void *c, const u8 eth[14], const u8 *p, size_t len)
 	rx_got++;
 }
 static void ev_mgmt(void *c, const u8 *f, size_t len, int sig, int ch) { }
+static volatile u32 died;
+static void ev_fatal(void *c) { died++; }
 static volatile int space;
 static void ev_space(void *c) { space = 1; }
-static const struct rtw_sta_events ev = { .scan_done = ev_scan, .mgmt = ev_mgmt, .data = ev_data, .tx_space = ev_space };
+static const struct rtw_sta_events ev = { .scan_done = ev_scan, .mgmt = ev_mgmt, .data = ev_data, .tx_space = ev_space, .fatal = ev_fatal };
 
 static void make_efuse(void)
 {
@@ -445,22 +448,43 @@ static bool wait_until(volatile u32 *v, u32 want)
 	return *v >= want;
 }
 
+static int one_command(void)
+{
+	static const u8 raw[60];
+	struct sk_buff *s = rtw89_fw_h2c_alloc_skb_with_hdr(dev, 60);
+	int r;
+	skb_put_data(s, raw, 60);
+	rtw89_h2c_pkt_set_hdr(dev, s, FWCMD_TYPE_H2C, H2C_CAT_TEST, 1, 1, 0, 0, 60);
+	if ((r = rtw89_h2c_tx(dev, s, false)))
+		dev_kfree_skb_any(s);
+	return r;
+}
+
 static void test_commands(void)
 {
 	u32 before = n.h2c, sent_ok = 0;
-	u8 raw[64] = { 0 };
 	host_quiet = 1;
 	for (int i = 0; i < 1500; i++) {
-		struct sk_buff *s;
 		rtw_os_lock();
-		s = rtw89_fw_h2c_alloc_skb_with_hdr(dev, 60);
-		skb_put_data(s, raw, 60);
-		rtw89_h2c_pkt_set_hdr(dev, s, FWCMD_TYPE_H2C, H2C_CAT_TEST, 1, 1, 0, 0, 60);
-		if (rtw89_h2c_tx(dev, s, false) == 0) sent_ok++; else dev_kfree_skb_any(s);
+		sent_ok += one_command() == 0;
 		rtw_os_unlock();
 	}
 	host_quiet = 0;
 	OK(sent_ok == 1500 && n.h2c == before + 1500);			/* six times round the ring */
+	/* the watch: quiet with nothing to do, and while commands go through however many wait each time it looks; loud once none does */
+	for (int i = 0; i < 12; i++) {
+		rtw_os_lock(); hung = i & 1; rtw_os_delay_us(1000000);
+		for (int k = 0; k < 3; k++) one_command();
+		rtw_os_unlock();
+		if (i < 6) rtw_sta_poll();
+	}
+	rtw_os_lock(); hung = false; one_command(); rtw_os_unlock();
+	rtw_sta_poll(); OK(!died);
+	rtw_os_lock(); hung = true; one_command(); rtw_os_unlock();
+	for (int i = 0; i < 5; i++) { rtw_sta_poll(); OK(!died); rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); }
+	rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); rtw_sta_poll(); OK(died == 1);
+	rtw_sta_poll(); OK(died == 1);					/* said once */
+	hung = false;
 }
 
 static void test_transmit(void)

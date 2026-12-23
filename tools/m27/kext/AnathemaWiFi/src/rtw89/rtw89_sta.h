@@ -36,7 +36,7 @@ void rtw_sta_info(uint8_t mac[6], char fw[32], unsigned *bands);
 
 int rtw_sta_start(const uint8_t mac[6]);		/* MAC: NULL for the card's own */
 void rtw_sta_stop(void);
-void rtw_sta_poll(void);				/* every second or two: the radio switch */
+void rtw_sta_poll(void);				/* every second: the radio switch, and whether the firmware lives */
 
 struct rtw_sta_scan {
 	const uint8_t *channels;			/* IEEE numbers, 2.4 and 5 GHz; NCHANNELS 0: all that are allowed */
