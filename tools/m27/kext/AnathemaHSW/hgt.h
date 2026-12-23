@@ -93,6 +93,7 @@ struct Hgt {
 	uint32_t ringDone;                  // the chip has read up to here
 	HgtMem chunk[HGT_COPY_PAGES / 256], prog, page;     // copies of batches; the parser's ring part and page
 	uint8_t copyUsed[HGT_COPY_PAGES];
+	bool irq;                           // the engine says when a job is done: set with hgtIrq
 	bool unchecked;                     // tests only: clients' batches run as they are
 	uint32_t crumb;                     // last breadcrumb handed out
 	HgtSpace space[HGT_SPACES];
@@ -123,6 +124,7 @@ bool hgtProbe(uint16_t device);                         // a chip we know
 int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture);     // h zeroed by the caller; aperture: length of BAR 2
 void hgtStop(Hgt *h);                                   // engine stopped, our GGTT entries empty, memory given back
 void hgtPump(Hgt *h);                                   // retires, detects hangs, feeds the ring
+void hgtIrq(Hgt *h, bool on);                           // GTIMR, GTIER, GTIIR and the master bit are the caller's: whoever owns the device's interrupt
 bool hgtIdle(const Hgt *h);
 
 HgtSpace *hgtOpen(Hgt *h, int *err, uint32_t owner = 0);

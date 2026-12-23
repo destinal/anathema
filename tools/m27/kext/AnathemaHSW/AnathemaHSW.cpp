@@ -4,7 +4,8 @@
 //   anhsw=1        start the engine, check that it writes memory, keep it running
 //   anhswtest=N    then N seconds of two clients in turn, each checking its own memory (result in the log)
 //   anhswclient=1  then the AnathemaGPU user client, for our own tests as root only (gpu.cpp)
-// No interrupt yet: the worker looks every millisecond while there is work. Not covered: system sleep.
+// The device's one interrupt is AnathemaFB's when that sets modes (anfb=33): it calls us from its filter. Without it the worker looks
+// every millisecond while there is work. Not covered: system sleep.
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
@@ -12,6 +13,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
 #include "hgt.h"
@@ -38,6 +40,11 @@ private:
 	IOLock *lock;                   // around every call into hgt
 	bool ending, running;
 	IOService *gpu;
+	IOService *display;             // AnathemaFB, once it calls us on interrupts
+	thread_call_t wake;
+	volatile SInt32 irqs;
+	void hook(bool on);
+	static void onInterrupt(void *self);
 	HgtOps ops();
 	void selfTest(uint32_t seconds);
 	void halt();
@@ -140,6 +147,39 @@ bool AnathemaHSW::start(IOService *provider)
 	return true;
 }
 
+// Called by AnathemaFB in its interrupt filter, with the master bit off and its register lock held: no lock here, nothing slow
+void AnathemaHSW::onInterrupt(void *self)
+{
+	AnathemaHSW *me = (AnathemaHSW *)self;
+	auto r = [me](uint32_t a) { return (volatile uint32_t *)(me->mmio + a); };
+	uint32_t gt = *r(GTIIR), pm = *r(PMIIR);
+	if (gt) *r(GTIIR) = gt;
+	if (pm) *r(PMIIR) = pm;
+	if (gt & GT_RENDER_USER) { me->irqs++; thread_call_enter(me->wake); }
+}
+
+// Without our lock: AnathemaFB takes its own
+void AnathemaHSW::hook(bool on)
+{
+	if (on && !display) {
+		OSDictionary *d = IOService::serviceMatching("AnathemaFB");
+		IOService *fb = d ? IOService::copyMatchingService(d) : nullptr;
+		OSSafeReleaseNULL(d);
+		if (!fb) return;
+		if (!wake && !(wake = thread_call_allocate([](thread_call_param_t, thread_call_param_t) { hswWork(); }, nullptr))) { fb->release(); return; }
+		if (fb->callPlatformFunction("AnathemaIntelGTInterrupt", false, (void *)&onInterrupt, this, nullptr, nullptr) != kIOReturnSuccess) { fb->release(); return; }
+		display = fb;
+		IOLockLock(lock);
+		if (h && h->up) hgtIrq(h, true);
+		IOLockUnlock(lock);
+		HLOG("interrupts come through AnathemaFB");
+	} else if (!on) {
+		if (display) display->callPlatformFunction("AnathemaIntelGTInterrupt", false, nullptr, nullptr, nullptr, nullptr);
+		OSSafeReleaseNULL(display);                     // from here on nobody calls us
+		if (wake) { thread_call_cancel_wait(wake); thread_call_free(wake); wake = nullptr; }
+	}
+}
+
 // Engine stopped and reset, our GGTT entries empty, forcewake released. Bus mastering stays: the display part needs it
 void AnathemaHSW::halt()
 {
@@ -149,6 +189,9 @@ void AnathemaHSW::halt()
 		hswAccelUse(nullptr, 0);
 		ending = true;
 		while (running) { IOLockWakeup(lock, &ending, false); IOLockSleep(lock, &running, THREAD_UNINT); }
+		IOLockUnlock(lock);
+		hook(false);
+		IOLockLock(lock);
 		if (h && h->up) hgtStop(h);
 		IOLockUnlock(lock);
 	}
@@ -168,16 +211,24 @@ void AnathemaHSW::worker(void *arg, wait_result_t)
 	me->selfTest(seconds);
 	me->gpu = hswGpuPublish(me);
 	IOLockLock(me->lock);
-	uint64_t said = 0;
-	uint32_t before = 0;
+	uint64_t said = 0, asked = 0;
+	uint32_t before = 0, tries = 0;
+	SInt32 seen = 0;
 	while (!me->ending) {
 		uint64_t jobs = me->h->st.jobs + me->h->st.hangs;
 		hgtPump(me->h);
 		if (jobs != me->h->st.jobs + me->h->st.hangs) hswAccelDone();
 		if (nowNs(nullptr) - said > 60000000000ull && me->h->st.jobs) {
 			said = nowNs(nullptr);
-			HLOG("%llu jobs, %llu switches, clearing %llu us each, wrong directory %llu, hangs %llu, resets %llu", me->h->st.jobs, me->h->st.switches, me->h->st.clears ? me->h->st.clearNs / me->h->st.clears / 1000 : 0,
-			     me->h->st.badDir, me->h->st.hangs, me->h->st.resets);
+			HLOG("%llu jobs, %llu switches, clearing %llu us each, wrong directory %llu, hangs %llu, resets %llu, interrupts %d", me->h->st.jobs, me->h->st.switches, me->h->st.clears ? me->h->st.clearNs / me->h->st.clears / 1000 : 0,
+			     me->h->st.badDir, me->h->st.hangs, me->h->st.resets, (int)me->irqs);
+		}
+		if (!me->display && tries < 300 && nowNs(nullptr) - asked > 1000000000) {       // it may come up long after us
+			asked = nowNs(nullptr), tries++;
+			IOLockUnlock(me->lock);
+			me->hook(true);
+			IOLockLock(me->lock);
+			if (me->ending) break;
 		}
 		uint32_t clients = 0;
 		for (uint32_t i = 1; i < HGT_SPACES; i++) clients += me->h->space[i].open;
@@ -185,7 +236,8 @@ void AnathemaHSW::worker(void *arg, wait_result_t)
 		                                        me->h->st.jobs, me->h->st.hangs, me->h->st.resets, me->h->st.bans, me->h->st.refused);
 		before = clients;
 		uint64_t until;
-		clock_interval_to_deadline(hgtIdle(me->h) ? 100 : 1, kMillisecondScale, &until);
+		clock_interval_to_deadline(hgtIdle(me->h) ? 100 : me->irqs != seen ? 4 : 1, kMillisecondScale, &until);
+		seen = me->irqs;                                // they come: look less often by ourselves
 		IOLockSleepDeadline(me->lock, &me->ending, *(AbsoluteTime *)&until, THREAD_UNINT);
 	}
 	me->running = false;

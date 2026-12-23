@@ -117,6 +117,7 @@ void workarounds(Hgt *h)
 	wr(h, GFX_MODE, mEn(TLB_INVALIDATE_EXPLICIT | REPLAY_MODE));
 	wr(h, GT_MODE, WIZ_HASHING_MASK << 16 | WIZ_HASHING_16x4);
 	wr(h, RING_MI_MODE, mEn(ASYNC_FLIP_PERF_DISABLE));
+	wr(h, RING_IMR, h->irq ? ~GT_RENDER_USER : ~0u);
 }
 
 // The other half of the swizzling, once at bring-up. This bit is ours, the rest of TILECTL is the display's (agreed 2026-12-23): it only
@@ -672,6 +673,8 @@ void hgtStop(Hgt *h)
 	h->up = false;
 	h->cur = nullptr;
 }
+
+void hgtIrq(Hgt *h, bool on) { h->irq = on; if (h->up && !h->lost) { wr(h, RING_IMR, on ? ~GT_RENDER_USER : ~0u); rd(h, RING_IMR); } }
 
 bool hgtIdle(const Hgt *h) { return h->done == h->put; }
 

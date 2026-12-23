@@ -1,6 +1,6 @@
 // hgt on the real chip from a Linux program, through vfio (the IOMMU keeps the chip inside this program's memory). As root,
 // 00:02.0 bound to vfio-pci:   c++ -std=gnu++17 -O2 hgt_vfio.cpp ../hgt.cpp ../hgt_eu.cpp ../hgt_parse.cpp -o hgt_vfio
-//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|mi|reach|rect|residue|cost|hang|signs|loops|swizzle|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
+//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|mi|reach|rect|residue|cost|hang|irq|signs|loops|swizzle|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
 // sim: on the simulated chip instead. log: every register write (and each new register read) goes to tests/reglog.py on another
 // computer BEFORE it is made and waits for the answer there, so that the last line says what brought the PC down; fastlog
 // doesn't wait. look only reads, and nothing of the sleeping engine. However it ends (also by TERM, INT, HUP, QUIT, a closed
@@ -520,6 +520,18 @@ static void signs()
 		  hgtClose(&h, a); }
 	}
 }
+// The engine's interrupt as far as it can be seen without one: GTIIR takes the bit when a job is done, also after a reset. The device's MSI is off
+static void irq()
+{
+	const uint32_t imr = reg(GTIMR);
+	auto one = [&] { doWr(nullptr, GTIIR, GT_RENDER_USER); uint32_t before = reg(GTIIR); HgtSpace *a = space(); { Buf c(a, 0x10000, 1); c.store(0x10800, 1); c.go(); run(); uint32_t v = reg(GTIIR); hgtClose(&h, a); printf("  GTIIR %x, after a job %x\n", before, v); return (before & 1) << 1 | (v & 1); } };
+	hgtIrq(&h, true); CHECK(one() == 0);                    // masked in GTIMR
+	doWr(nullptr, GTIMR, imr & ~GT_RENDER_USER); CHECK(one() == 1); CHECK(one() == 1);
+	hgtIrq(&h, false); CHECK(one() == 0); hgtIrq(&h, true);
+	HgtSpace *a = space(); { Buf ca(a, 0x10000, 1), ta(a, 0x20000, 1); spinPage((uint32_t *)ta.m.cpu, 0); ca.at = (uint32_t)(copyGroups((uint32_t *)ca.m.cpu, 0x20000, 0, 140) - (uint32_t *)ca.m.cpu); ca.go(); run(); CHECK(a->dead); hgtClose(&h, a); }
+	CHECK(one() == 1);
+	doWr(nullptr, GTIMR, imr); doWr(nullptr, GTIIR, GT_RENDER_USER); hgtIrq(&h, false);
+}
 // Shaders without an end, which no parser can see: stopped by the clock, the other client's jobs all right
 static void loops()
 {
@@ -585,6 +597,7 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "store")) store();
 		else if (!strcmp(argv[i], "priv")) priv();
 		else if (!strcmp(argv[i], "hang")) hang();
+		else if (!strcmp(argv[i], "irq")) irq();
 		else if (!strcmp(argv[i], "signs")) signs();
 		else if (!strcmp(argv[i], "loops")) loops();
 		else if (!strcmp(argv[i], "swizzle")) { printf("  ARB_MODE %x TILECTL %x\n", reg(ARB_MODE), reg(TILECTL)); CHECK(!(reg(ARB_MODE) & ARB_MODE_SWIZZLE) && !(reg(TILECTL) & TILECTL_SWZCTL)); }

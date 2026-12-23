@@ -26,7 +26,7 @@ enum : uint32_t {
 	GT_DOMAIN_END = 0x40000,              // registers below it sleep with the engine (i915: __gen6_reg_read_fw_domains)
 	LCPLL_CTL = 0x130040, LCPLL_OFF = 1u << 31, LCPLL_LOCK = 1 << 30,
 	CACHE_MODE_1 = 0x7004, PIXEL_SUBSPAN_COLLECT_OPT_DISABLE = 1 << 6,
-	GAC_ECO_BITS = 0x14090, ECOBITS_PPGTT_CACHE64B = 3 << 8, GTIMR = 0x44014, GTIIR = 0x44018, GTIER = 0x4401c,
+	GAC_ECO_BITS = 0x14090, ECOBITS_PPGTT_CACHE64B = 3 << 8, GTIMR = 0x44014, GTIIR = 0x44018, GTIER = 0x4401c, PMIIR = 0x44028,
 	GT_RENDER_USER = 1, RP_STATE_CAP = 0x145998, GFX_FLSH_CNTL = 0x101008, GSM = 0x200000,
 };
 static inline uint32_t mEn(uint32_t b) { return b << 16 | b; }          // registers whose upper half says which bits to change
