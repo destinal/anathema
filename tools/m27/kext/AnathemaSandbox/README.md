@@ -44,6 +44,7 @@ here. What is asked, and about what:
 | hook | operation | subject and notes |
 |---|---|---|
 | socket connect | network-outbound | remote = the address given, local = the socket's own ("localhost" while not bound), socket-domain/-type/-protocol; control-name for a kernel control. "localhost" is any address of this computer's interfaces, not all of 127/8. AF_UNIX sockets are never asked about here (their file is) |
+| socket bind | network-bind | local = the address given (0.0.0.0 and :: are "localhost" too); no remote side |
 
 `sysctl security.mac.sandbox.ops` counts, per operation, how often it was asked, how often the profile allows it whatever
 it is about (then nothing is fetched), how often the answer was no, and the time the asking took.
