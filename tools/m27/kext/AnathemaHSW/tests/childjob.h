@@ -5,20 +5,22 @@
 enum ChildFrom { CF_ALONE, CF_EARLY, CF_COMPUTE, CF_MEDIA, CF_PIXEL, CF_VERTEX };
 enum { CJ_COUNT = 0x400040, CJ_DONE = 0x400050, CJ_IMAGE = 0x800000 };        // the client has a page at 0x400000 and four at CJ_IMAGE
 // page: 4 KB of zeroed memory that the client has at 0x20000. CF_ALONE: no parent, the counting program itself is the job; CF_EARLY: the same, and it first
-// says that it is done. spawn: false: the same job without the request. steps: how far the child counts, some 30 us each
-static inline uint32_t *childJob(uint32_t *p, uint32_t *page, ChildFrom from, bool spawn, uint32_t steps)
+// says that it is done. spawn: false: the same job without the request. steps: how far the child counts, some 30 us each. links: instead of that a relay of so
+// many children, each of which rests for `steps` turns (30 ns each), asks for the next and ends
+static inline uint32_t *childJob(uint32_t *p, uint32_t *page, ChildFrom from, bool spawn, uint32_t steps, uint32_t links = 0)
 {
-	enum { VA = 0x20000, CHILD = 0x100, DESC = 0x600, CURBE = 0x640, PARENT = 0x800 };
+	enum { VA = 0x20000, CHILD = 0x100, RELAY = 0xa00, DESC = 0x600, CURBE = 0x640, PARENT = 0x800 };
 	auto put = [&](uint32_t v) { *p++ = v; };
 	auto pipe = [&](uint32_t f) { put(PIPE_CONTROL); put(f); put(0); put(0); };
 	auto program = [&](uint32_t at, const uint32_t *k, uint32_t bytes) { for (uint32_t i = 0; i < bytes / 4; i++) page[at / 4 + i] = k[i]; };
 	const bool media = from == CF_MEDIA;
 	program(CHILD, kChild, sizeof kChild); page[CHILD / 4 + 11] = steps;
+	if (links) { program(RELAY, kRelay, sizeof kRelay); page[RELAY / 4 + 23] = steps ? steps : 1; page[RELAY / 4 + 35] = links; }
 	if (from == CF_ALONE) { program(PARENT, kChild, sizeof kChild); page[PARENT / 4 + 11] = steps; page[(PARENT + sizeof kChild) / 4 - 1] = 0x82000010; }
 	else if (from == CF_EARLY) { program(PARENT, kEarly, sizeof kEarly); page[PARENT / 4 + 8 + 11] = steps; }
 	else if (spawn && (from == CF_COMPUTE || media)) { program(PARENT, kSpawn, sizeof kSpawn); if (media) page[(PARENT + sizeof kSpawn) / 4 - 1] = 0x82000000; }
 	else { program(PARENT, kEnd, sizeof kEnd); if (media) page[(PARENT + sizeof kEnd) / 4 - 1] = 0x82000000; }
-	for (uint32_t i = 0; i < 2; i++) { uint32_t *d = page + DESC / 4 + i * 8; d[0] = i ? CHILD : PARENT; d[4] = 1 << 16; d[5] = 1; }
+	for (uint32_t i = 0; i < 2; i++) { uint32_t *d = page + DESC / 4 + i * 8; d[0] = i ? links ? (uint32_t)RELAY : (uint32_t)CHILD : (uint32_t)PARENT; d[4] = 1 << 16; d[5] = 1; }
 
 	pipe(PC_RT_FLUSH | PC_DEPTH_FLUSH | PC_DC_FLUSH | PC_CS_STALL); pipe(PC_SCOREBOARD | PC_CS_STALL); pipe(PC_STATE_INV | PC_INSN_INV | PC_CONST_INV);
 	put(PIPELINE_SELECT | (media ? 1 : 2)); put(0);
