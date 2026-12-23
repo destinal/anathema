@@ -40,6 +40,9 @@ using AnaMemRef = std::shared_ptr<AnaMem>;
 - (instancetype)initWithDevice:(AnaDevice *)device;
 @end
 
+@class AnaDevice;
+void anaWarmPipelines(AnaDevice *dev);                  // warm.mm
+void anaNoteRecipe(MTLRenderPipelineDescriptor *d);
 @interface AnaDevice : _MTLDevice <MTLDevice>
 @property(nonatomic, readonly) AnaVk *vk;
 - (instancetype)initWithAcceleratorPort:(io_connect_t)port;

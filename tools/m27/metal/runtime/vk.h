@@ -102,6 +102,8 @@ public:
 	VkResult compile(const std::function<VkResult()> &create, const char *name);
 	void loadPipelineCache(); // the process's compiled pipelines from the last run (per-user cache folder)
 	void savePipelineCache();
+	uint64_t warmed = 0;          // the list of pipelines (warm.mm) that is in the cache already
+	void compileHere(bool on);    // this thread compiles by itself from now on, behind nobody and holding nobody up
 	std::atomic<uint32_t> compiling{0};
 	int memShared = -1, memPrivate = -1;
 	std::string driverName;

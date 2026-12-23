@@ -553,9 +553,10 @@ bool AnaVk::init(std::string &why)
 struct AnaCacheHeader {
 	char magic[8];
 	uint64_t size;
-	unsigned char sha256[CC_SHA256_DIGEST_LENGTH];
+	unsigned char sha256[CC_SHA256_DIGEST_LENGTH]; // of what follows the header
+	uint64_t warmed;
 };
-static const char kCacheMagic[8] = {'a', 'n', 'a', 'v', 'k', 'p', 'c', '1'};
+static const char kCacheMagic[8] = {'a', 'n', 'a', 'v', 'k', 'p', 'c', '2'};
 
 static std::string pipelineCacheName(AnaVk *vk)
 {
@@ -649,8 +650,10 @@ void AnaVk::loadPipelineCache()
 			CC_SHA256(data.data() + sizeof h, (CC_LONG)h.size, d);
 			ok = !memcmp(d, h.sha256, sizeof d);
 		}
-		if (ok)
+		if (ok) {
 			data.erase(data.begin(), data.begin() + sizeof h);
+			warmed = h.warmed;
+		}
 		else {
 			anaLog("pipeline cache ignored: not ours, cut off or damaged (%s)", path.c_str());
 			data.clear();
@@ -693,6 +696,7 @@ void AnaVk::savePipelineCache()
 	AnaCacheHeader h;
 	memcpy(h.magic, kCacheMagic, sizeof h.magic);
 	h.size = n;
+	h.warmed = warmed;
 	CC_SHA256(data.data(), (CC_LONG)n, h.sha256);
 	bool ok = write(fd, &h, sizeof h) == (ssize_t)sizeof h && write(fd, data.data(), n) == (ssize_t)n;
 	close(fd);
@@ -711,6 +715,8 @@ struct AnaCompiler { // never destroyed: its threads wait for work as long as th
 	bool dirty = false; // compiled something since the cache was last saved
 };
 static thread_local bool tCompilerThread;
+
+void AnaVk::compileHere(bool on) { tCompilerThread = on; }
 
 VkResult AnaVk::compile(const std::function<VkResult()> &create, const char *name)
 {

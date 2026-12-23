@@ -291,6 +291,7 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 	// the driver's name, never the host GPU's (spec 04 §4.2: no vendor names that make clients refuse the device)
 	_name = [NSString stringWithFormat:@"Anathema Metal (Vulkan: %s)", vk->driverName.c_str()];
 	anaLog("device %s, registry id 0x%llx, Vulkan device %s", _name.UTF8String, _registryID, vk->props.deviceName);
+	anaWarmPipelines(self);
 	return self;
 }
 
@@ -679,12 +680,14 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error
 {
+	anaNoteRecipe(d);
 	return [[AnaRenderPipeline alloc] initWithDevice:self descriptor:d error:error];
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)error
 {
 	if (r) *r = nil;
+	anaNoteRecipe(d);
 	AnaRenderPipeline *p = [[AnaRenderPipeline alloc] initWithDevice:self descriptor:d error:error];
 	if (p && r && (o & ~(MTLPipelineOption)MTLPipelineOptionFailOnBinaryArchiveMiss)) { // reflection from the AIR metadata
 		air2spv::KernelInfo vs = p.vsInfo, fs = p.fsInfo;
