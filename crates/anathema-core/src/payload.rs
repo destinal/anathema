@@ -30,15 +30,13 @@ macro_rules! patch {
 
 /// 27.3 26C62 (cache 2faf0e8b-2109-3e8d-a587-e0885e369d8f): the file offsets gen_cache.py's symbol lookup gives for its
 /// sites, with the same expected bytes (tools/m27/r273/PORT-26C62.md). A new build needs new offsets here.
-const PATCHES: [Patch; 13] = [
+const PATCHES: [Patch; 11] = [
     patch!("", 127225696, [0x80, 0x3d, 0x16], [0x31, 0xc0, 0xc3], "fix40 CoreDisplay UseIOPresentment() -> false"),
     patch!("", 127452752, [0x80, 0xb8, 0x4c, 0x01, 0x00, 0x00, 0x01, 0x74, 0x0a], [0x80, 0xb8, 0x4c, 0x01, 0x00, 0x00, 0x01, 0x90, 0x90], "fix42 MetalDevice assert"),
     patch!("", 96375315, [0xe8, 0xc0, 0x30, 0xfa, 0xff, 0x41, 0x80, 0x7c, 0x24, 0x34, 0x01], [0x0f, 0x1f, 0x44, 0x00, 0x00, 0x41, 0x80, 0x7c, 0x24, 0x34, 0x01], "fix43 SkyLight display-state header decode"),
     patch!("", 96377426, [0x83, 0xbd, 0xf0, 0xfc, 0xff, 0xff, 0x05], [0x83, 0xbd, 0xf0, 0xfc, 0xff, 0xff, 0x7f], "fix45 mode gate"),
     patch!("", 96378826, [0x83, 0xbd, 0xd0, 0xfd, 0xff, 0xff, 0x04], [0x83, 0xbd, 0xd0, 0xfd, 0xff, 0xff, 0x7f], "fix45 record gate"),
     patch!("", 287489933, [0x0f, 0x84, 0x7b, 0x0f, 0x00, 0x00], [0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00], "fix63 ogl prepare_layers_roi assert"),
-    patch!("", 355342340, [0x55, 0x48, 0x89, 0xe5], [0x31, 0xc0, 0xc3, 0x90], "fix273m sandbox_init_with_parameters -> 0"),
-    patch!("", 355353202, [0x55, 0x48, 0x89, 0xe5], [0x31, 0xc0, 0xc3, 0x90], "fix273m sandbox_apply_bytecode -> 0"),
     patch!("", 239422004, [0x55, 0x48, 0x89, 0xe5], [0xc3, 0x48, 0x89, 0xe5], "fix273o TCCAccessLaunchDisclosurePromptIfNeeded -> ret"),
     patch!("", 133768188, [0x85, 0xc0, 0x75, 0x10], [0x85, 0xc0, 0xeb, 0x10], "fix273y libxpc _xpc_objc_main sandbox_check trap skipped"),
     patch!("", 99429317, [0x84, 0xc0, 0x74, 0x2e], [0x84, 0xc0, 0xeb, 0x2e], "fix273cs SkyLight XSecureCursorPositionTakeAssertion refused"),
@@ -468,6 +466,16 @@ pub fn make(inputs: &Path, aot_dir: &Path, out: &Path, account: &Path, app: Opti
 
 #[cfg(test)]
 mod tests {
+    /// libsystem_sandbox stays Apple's: its entry points answered 0 without doing anything (fix273m), so a daemon that
+    /// enters its own sandbox ran without one and was told it had it.
+    #[test]
+    fn the_sandbox_entry_points_are_not_patched() {
+        const LIBSYSTEM_SANDBOX: std::ops::Range<u64> = 0x152E_0000..0x152E_7816; // its __TEXT in 26C62's cache
+        for p in super::PATCHES.iter().filter(|p| p.file.is_empty()) {
+            assert!(!LIBSYSTEM_SANDBOX.contains(&p.at), "{} is in libsystem_sandbox", p.what);
+        }
+    }
+
     /// The Metal layer goes into the payload only when the assets have both parts: the package as an uncompressed tar
     /// for root-apply and the bundle as it is; no gpu/iop without --gpu.
     #[test]
