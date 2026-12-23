@@ -487,3 +487,35 @@ fn identical_strings_are_merged_across_objects() {
     assert_eq!(l.cstr(pc - 1), "xsame text\n", "an offset into a string keeps its offset");
     assert_eq!(l.lea_target(l.export("_fa")) + LOAD, pa);
 }
+
+/// Two builds of different size for one slot: same segments, `_kmod_info` first in `__DATA`; a slot too small is refused.
+#[test]
+fn slot_layout_is_fixed() {
+    use anathema_kc::kextld::{link_files_slot, parse_slot};
+    let d = tmpdir("slot");
+    let info = "extern int start(void); struct { long a[23]; void *s; } kmod_info = {{1}, (void *)start};";
+    let small = "int start(void) { return 0; }";
+    let big = "extern int printf(const char *, ...); static char room[9000]; int table[600] = {1, 2, 3};
+        int start(void) { room[table[1]]++; return printf(\"%p %d\", room, table[2]); }";
+    let slot = parse_slot("__TEXT=0x4000,__DATA=0x5000").unwrap();
+    let mut layouts = Vec::new();
+    for (n, src) in [("small", small), ("big", big)] {
+        if clang(&d, n, src, false, &[]).is_none() || clang(&d, "info", info, false, &[]).is_none() {
+            return;
+        }
+        let objs = [n, "info"].map(|o| d.join(format!("{o}.o")).display().to_string());
+        let (img, _) = link_files_slot(&objs, Some(&slot)).unwrap();
+        let m = Macho::parse(img).unwrap();
+        let segs: Vec<(String, u64, u64)> = m.segs.iter().filter(|s| s.name != "__LINKEDIT").map(|s| (s.name.clone(), s.vm, s.vs)).collect();
+        layouts.push((segs, m.find_sym("_kmod_info").unwrap()));
+        if n == "big" {
+            let e = link_files_slot(&objs, Some(&parse_slot("__TEXT=0x4000,__DATA=0x2000").unwrap())).err().unwrap();
+            assert!(e.to_string().contains("__DATA needs"), "{e}");
+        }
+    }
+    assert_eq!(layouts[0], layouts[1]);
+    assert_eq!(layouts[0].0, [("__TEXT".to_string(), 0, 0x4000), ("__DATA".to_string(), 0x4000, 0x5000)]);
+    assert_eq!(layouts[0].1, Some(0x4000));
+    assert!(parse_slot("__TEXT=0x123").is_err());
+    let _ = std::fs::remove_dir_all(&d);
+}
