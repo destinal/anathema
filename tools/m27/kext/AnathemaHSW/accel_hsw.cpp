@@ -16,7 +16,7 @@ static uint32_t gen;                                    // a stopped engine take
 static uint16_t devId;
 static bool stuck;
 static void (*notify)(void);
-enum { OUT_MAX = HGT_OWN_JOBS, VA_BITS = 31 };          // jobs one process may have waiting or running
+enum { OUT_MAX = HGT_OWN_JOBS, VA_BITS = 31, MAP_PIECE = 8192 };          // jobs one process may have waiting or running
 
 struct Locked { Locked() { hswLock(); } ~Locked() { hswUnlock(); } };
 static HgtSpace *space(const nvc_accel_conn *c) { return c && c->s && H && c->gen == gen ? c->s : nullptr; }
@@ -120,11 +120,19 @@ int nvc_accel_bo_at(nvc_accel_conn *, uint64_t, uint64_t, nvc_accel_conn *, nvc_
 static bool rangeOk(uint64_t va, uint64_t size) { return !((va | size) & 0xfff) && size && va < HGT_VA_SIZE && size <= HGT_VA_SIZE - va; }
 int nvc_accel_map(nvc_accel_conn *c, nvc_accel_bo *b, uint64_t off, uint64_t va, uint64_t size, uint32_t kind)
 {
-	Locked l;
-	HgtSpace *s = space(c);
-	if (!s) return AGPU_ENODEV;
 	if (kind || !rangeOk(va, size) || off & 0xfff || off >> 12 > b->n || size >> 12 > b->n - (off >> 12)) return AGPU_EINVAL;
-	return err(hgtMap(H, s, va, b->page + (off >> 12), (uint32_t)(size >> 12)));
+	const uint32_t n = (uint32_t)(size >> 12);
+	for (uint32_t at = 0, k; at < n; at += k) {             // in pieces: 1 GiB takes some 4 ms, and everybody needs the lock
+		k = n - at < MAP_PIECE ? n - at : (uint32_t)MAP_PIECE;
+		Locked l;
+		HgtSpace *s = space(c);
+		if (!s) return AGPU_ENODEV;                         // the driver has stopped: its space is gone, with everything in it
+		if (const int e = hgtMap(H, s, va + ((uint64_t)at << 12), b->page + (off >> 12) + at, k)) {
+			if (at) { hgtUnmap(H, s, va, at); quiet(c); }   // all or nothing: the caller gives the pages back
+			return err(e);
+		}
+	}
+	return AGPU_OK;
 }
 int nvc_accel_unmap(nvc_accel_conn *c, uint64_t va, uint64_t size)
 {

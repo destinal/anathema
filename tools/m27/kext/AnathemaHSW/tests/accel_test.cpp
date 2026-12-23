@@ -6,10 +6,10 @@
 #include "../accel_hsw.h"
 #include "../../NVClean/src/accel.h"
 #include <memory>
-static int fails, notified, locked;
+static int fails, notified, locked, locks;
 #define CHECK(c) do { if (!(c)) { printf("FAIL accel:%d %s\n", __LINE__, #c); fails++; } } while (0)
 static Sim *sim; static Hgt *h; static bool pump = true;
-void hswLock() { if (locked++) { printf("FAIL: the lock is taken twice\n"); abort(); } }
+void hswLock() { locks++; if (locked++) { printf("FAIL: the lock is taken twice\n"); abort(); } }
 void hswUnlock() { locked--; }
 void hswWork() { if (pump && h) { hswLock(); hgtPump(h); hswUnlock(); } }
 void hswSleepMs(uint32_t) { hswLock(); hgtPump(h); sim->t += 1000000; hswUnlock(); }
@@ -68,6 +68,11 @@ int main()
 		{ self = {90, 501, {9}}; Prog k; self = {}; CHECK(!nvc_accel_map(k.c, k.b, 0, 0x30000, 8192, 0)); spinPage(k.p() + 1024, 0); uint32_t n = (uint32_t)(copyGroups(k.p(), 0x11000, 0, 140) - k.p()); k.p()[n] = MI(OP_BATCH_END, 0); k.p()[n + 1] = 0; agpu_exec_push x = {0x10000, (n + 2) * 4, 0}; CHECK(!nvc_accel_chan_push(k.ch, &x, 1, &k.seq));
 		  hswSleepMs(5); CHECK(h->cur && h->cur->prog && h->issued != h->done); const uint64_t t0 = s->t, hangs = h->st.hangs; nvc_accel_leave(k.c); CHECK(nvc_accel_chan_push(k.ch, &x, 1, &q) == AGPU_ENODEV && nvc_accel_chan_error(k.ch));
 		  CHECK(!nvc_accel_unmap(k.c, 0x30000, 8192) && s->t - t0 < 260000000 && h->st.hangs == hangs + 1); for (HgtUser &u : h->user) CHECK(u.uid != 501 || !u.lost); }        // and nobody else waited
+		// 160 MB in one go: the lock is let go in between; and when the memory for tables runs out on the way, nothing of it stays mapped
+		{ std::vector<uint64_t> bus(40960, a.m.bus[1]); nvc_accel_bo *big; CHECK(!nvc_accel_bo_pages(a.c, bus.data(), bus.size(), 1, &big)); static int left; static bool (*real)(void *, uint32_t, HgtMem *); real = h->ops.alloc; left = 20;
+		  auto put = [&](uint32_t v) { const uint32_t d[] = {MI(OP_STORE_DW, 2), 0, 0x10000000, v, MI(OP_BATCH_END, 0), 0}; memcpy(a.p(), d, sizeof d); agpu_exec_push x = {0x10000, sizeof d, 0}; CHECK(!nvc_accel_chan_push(a.ch, &x, 1, &a.seq)); a.wait(); return a.p()[1024]; };
+		  h->ops.alloc = [](void *x, uint32_t n, HgtMem *m) { return left-- > 0 && real(x, n, m); }; a.p()[1024] = 5; CHECK(nvc_accel_map(a.c, big, 0, 0x10000000, 40960 * 4096ull, 0) == AGPU_ENOMEM); h->ops.alloc = real; CHECK(put(77) == 5);
+		  locks = 0; CHECK(!nvc_accel_map(a.c, big, 0, 0x10000000, 40960 * 4096ull, 0) && locks == 5 && put(78) == 78); CHECK(!nvc_accel_unmap(a.c, 0x10000000, 40960 * 4096ull)); nvc_accel_bo_free(a.c, big); }
 		// the driver stops while both are connected
 		hswLock(); hswAccelUse(nullptr, 0); hgtStop(h); hswUnlock(); h = nullptr;
 		CHECK(a.store(12) == AGPU_ENODEV && nvc_accel_chan_error(a.ch) && !nvc_accel_keep_pages());
