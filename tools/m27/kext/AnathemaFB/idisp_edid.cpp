@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Anathema's own code, no driver's source was used.
+//
 // EDID for idisp: every progressive mode a monitor lists (detailed, CTA-861 video codes, standard and established
 // timings) and what the link may carry. Timings are VESA DMT 1.13 and CTA-861's published tables.
 #include "idisp.h"

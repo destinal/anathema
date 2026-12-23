@@ -1,6 +1,8 @@
+// SPDX-License-Identifier: MIT
 // host test of idisp against i915's recorded registers and a simulated Haswell output:
 // c++ -std=gnu++17 -Wall -Wextra -Werror idisp_test.cpp idisp.cpp idisp_edid.cpp -o /tmp/t && /tmp/t
 #include "idisp.h"
+#include "idisp_gen9.h"
 #include <map>
 #include <stdarg.h>
 #include <stdio.h>
@@ -358,6 +360,20 @@ static void testIrq()
 	CHECK(s.r[0x4400C] == 0 && s.r[0x44004] == ~0u, "still on");
 }
 
+// Gen9's PLL maths only (i915's values; no hardware has run them), and that Gen9 is refused mode sets
+static void testGen9()
+{
+	IDGen9Pll o;
+	CHECK(idGen9Wrpll(148500, &o) && o.cfgcr1 == 0x80400173 && o.cfgcr2 == 0x3a5, "%08x %08x", o.cfgcr1, o.cfgcr2);
+	CHECK(kIDGen9HDMI[8][0] && kIDGen9HDMI[10][0], "buffer table");
+	Sim s;
+	IDisp d;
+	setup(&d, &s, false);
+	d.gen = kIDGen9;
+	IDState st = d.cur;
+	CHECK(!idCanSetModes(&d) && !idSetMode(&d, &st), "Gen9 would set a mode");
+}
+
 int main()
 {
 	FBMode m[FB_MAX_MODES];
@@ -368,6 +384,7 @@ int main()
 	testWatchdog(m, n);
 	testDP(m, n);
 	testIrq();
+	testGen9();
 	puts("idisp: ok");
 	return 0;
 }

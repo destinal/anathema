@@ -1,11 +1,14 @@
+// SPDX-License-Identifier: MIT
 // idisp: Intel display output, Haswell (Gen7.5). See idisp.h.
 //
 // Rewritten for Anathema from Linux's i915 driver as OpenBSD carries it (sys/dev/pci/drm/i915/display, revision
 // f775298): the PLL search (intel_dpll_mgr.c), DDI buffers and enable/disable order (intel_ddi.c,
-// intel_ddi_buf_trans.c, intel_display.c), watermarks (i9xx_wm.c), DisplayPort training (intel_dp_link_training.c) and
-// interrupts (intel_display_irq.c, intel_hotplug_irq.c). Those files carry this notice:
+// intel_ddi_buf_trans.c, intel_display.c), watermarks (i9xx_wm.c), DisplayPort training (intel_dp_link_training.c) interrupts
+// (intel_display_irq.c, intel_hotplug_irq.c), panel fitter (intel_pfit.c), display clock (intel_cdclk.c) and register
+// definitions (i915_reg.h, *_regs.h). GMBUS and AUX transfers are Anathema's, from the PRMs. Those files are under MIT:
 //
-// Copyright (c) 2006-2023 Intel Corporation
+// Copyright (c) 2006-2024 Intel Corporation
+// Copyright 2003 Tungsten Graphics, Inc., Cedar Park, Texas (i915_reg.h)
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 // documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
@@ -46,7 +49,7 @@ const uint32_t CLK_NONE = 7u << 29, CLK_WRPLL1 = 4u << 29;
 const uint32_t BUF_CTL = 0x64000, TP_CTL = 0x64040, TP_STATUS = 0x64044, BUF_TRANS = 0x64E00;
 const uint32_t BUF_IDLE = 1u << 7, BUF_BOARD = (1u << 16) | (1u << 4);
 const uint32_t TP_ENHANCED = 1u << 18, TP_PAT1 = 0, TP_PAT2 = 1u << 8, TP_IDLE = 2u << 8, TP_NORMAL = 3u << 8,
-               TP_PAT3 = 4u << 8, TP_PAT_MASK = 7u << 8, TP_IDLE_DONE = 1u << 25;
+               TP_PAT3 = 4u << 8, TP_IDLE_DONE = 1u << 25;
 // interrupts
 const uint32_t DEIMR = 0x44004, DEIIR = 0x44008, DEIER = 0x4400C, ERR_INT = 0x44040;
 const uint32_t SDEISR = 0xC4000, SDEIMR = 0xC4004, SDEIIR = 0xC4008, SDEIER = 0xC400C, SHOTPLUG = 0xC4030;

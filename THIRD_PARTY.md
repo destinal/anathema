@@ -190,6 +190,17 @@ ISC: Permission to use, copy, modify, and distribute this software for any purpo
 granted, provided that the above copyright notice and this permission notice appear in all copies. (The full text,
 with its disclaimer, is in each file.)
 
+## Linux i915, as OpenBSD carries it (AnathemaFB, Intel display)
+
+`tools/m27/kext/AnathemaFB/idisp.cpp` and `idisp_gen9.h` are a rewrite of parts of Linux's i915 display driver for
+Anathema, taken from OpenBSD's copy (revision f775298, `sys/dev/pci/drm/i915`). Files used, all under `display/` unless
+noted: `intel_dpll_mgr.c`, `intel_ddi.c`, `intel_ddi_buf_trans.c`, `intel_display.c`, `intel_dp_link_training.c`,
+`i9xx_wm.c`, `intel_display_irq.c`, `intel_hotplug_irq.c`, `intel_pfit.c`, `intel_cdclk.c`, the register headers
+`*_regs.h`, and `i915_reg.h`.
+Licence: MIT, Copyright (c) 2006-2024 Intel Corporation; `i915_reg.h` also Copyright 2003 Tungsten Graphics, Inc. Each
+file's own header was checked; the notice is kept at the top of `idisp.cpp`. Nothing was taken from `i915_module.c`, the
+GVT files or the DRM core. `idisp_test.cpp` compares with values that i915 programmed on a real PC.
+
 ## OpenBSD axen(4) (AnathemaAXEN)
 
 `tools/m27/kext/AnathemaAXEN/AnathemaAXEN.cpp` is a port of OpenBSD `sys/dev/usb/if_axen.c` revision 1.34 (ISC,

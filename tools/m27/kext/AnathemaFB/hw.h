@@ -2,7 +2,9 @@
 // Three backends: Intel Gen7.5 (Haswell) and Gen9 (Skylake, Kaby Lake, Coffee Lake, Comet Lake) in hw_intel.cpp,
 // QEMU's stdvga (Bochs DISPI) in hw_bochs.cpp, which exists so the framework can be exercised in a VM, and
 // virtio-gpu in hw_virtio.cpp (VMs: mode changes, later display-change events and more displays).
-// Written from Intel's public PRMs, QEMU's documented stdvga interface and the VIRTIO 1.2 specification. No GPL code.
+// Written from Intel's public PRMs, QEMU's documented stdvga interface and the VIRTIO 1.2 specification, except idisp (the
+// Intel mode sets), which is ported from MIT-licensed files of Linux's i915 driver as OpenBSD carries them: notice in
+// idisp.cpp, list in THIRD_PARTY.md. No GPL code.
 #pragma once
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -61,12 +63,14 @@ struct FBHW {
 	bool curVisible;
 
 	uint32_t flags;                // anfb boot-arg bits
+	void *intel;                   // Intel: the display unit's state (hw_intel.cpp)
 	void *virt;                    // virtio: device state, shared by every output (hw_virtio.cpp)
 	void *vhead;                   // virtio: this output's state
 	uint32_t head;                 // virtio: the output (scanout) this framebuffer shows
 };
 
-enum { kANFBEnable = 1, kANFBScaled = 2, kANFBNoCursor = 4, kANFBVerbose = 8, kANFBSleep = 16 };
+enum { kANFBEnable = 1, kANFBScaled = 2, kANFBNoCursor = 4, kANFBVerbose = 8, kANFBSleep = 16,
+       kANFBFirmware = 32 };           // Haswell: keep the firmware's timing, as Gen9 does
 
 // virtio-gpu's 3D side (VIRGL, contexts, blobs, the AnathemaVirtGPU user client): on where the device offers VIRGL;
 // boot-arg anvgpu3d=0 drives it as a display only, whatever the host offers (probe_policy.h, fb3DWay)
@@ -123,6 +127,12 @@ bool intelSetMode(FBHW *h, uint32_t idx);
 bool intelCursorImage(FBHW *h, const uint32_t *argb64x64);
 void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible);
 void intelStop(FBHW *h);
+void intelFree(FBHW *h);
+bool intelSetsModes(FBHW *h);      // real mode sets, power and interrupts (Haswell with an external monitor)
+bool intelPower(FBHW *h, bool on);
+void intelIrqEnable(FBHW *h, bool on);
+uint32_t intelIrq(FBHW *h);        // interrupt context; kIDEv* (idisp.h)
+int intelReplug(FBHW *h);
 
 // shared helpers (AnathemaFB.cpp)
 bool fbMapBar(FBHW *h, uint32_t barReg, IOMemoryMap **map, volatile uint8_t **va, IOPhysicalAddress *pa, uint64_t *len);

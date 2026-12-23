@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// The interface is Anathema's own; idisp.cpp behind it is ported from Linux's i915 (MIT, Intel Corporation), notice there.
+//
 // idisp: Intel display output as portable code: finds the output the firmware lit, reads its EDID, computes and sets
 // modes (PLL, DDI, DisplayPort training, watermarks), turns the output off and on, and handles vblank and hot plug
 // interrupts. No IOKit and no OS calls: the kext (hw_intel.cpp), the host tests (idisp_test.cpp) and the Linux vfio

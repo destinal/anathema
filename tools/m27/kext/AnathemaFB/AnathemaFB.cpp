@@ -22,6 +22,8 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <pexpert/pexpert.h>
 #include "virtio_gpu.h"
 #include "probe_policy.h"
+#include "idisp.h"
+#include <IOKit/IOFilterInterruptEventSource.h>
 #include "AnaScanout.h"   // a copy of AnathemaAccel/AnaScanout.h: the stick builds this folder alone
 
 // the display pipe hands its frame over as an AnaScanoutFrame; virtio-gpu reads it as a VPipeFrame
@@ -75,6 +77,18 @@ class AnathemaFB : public IOFramebuffer {
 	// they sit with it the way the framebuffers of one GPU do
 	AnathemaFB *heads[16];
 	uint32_t headCount;
+	// Intel with real mode sets: the display engine's interrupt gives vblanks (to IOFramebuffer, as they come) and hot
+	// plug (after half a second of quiet)
+	struct IrqClient { IOSelect type; IOFBInterruptProc proc; OSObject *target; void *ref; bool on; } irqClient[2];
+	IOFilterInterruptEventSource *irqSource;
+	IOTimerEventSource *plugTimer;
+	uint64_t vblanks, vblankAt;    // counted in the interrupt
+	bool displayOn;                // the power state has been 2 (on) once: state 1 before that is the start, not sleep
+	void startInterrupts();
+	void stopInterrupts();
+	static bool irqFilter(OSObject *owner, IOFilterInterruptEventSource *src);
+	static void irqAction(OSObject *owner, IOInterruptEventSource *src, int count);
+	static void plugSettled(OSObject *owner, IOTimerEventSource *t);
 	bool poweredOff;               // power state 0: system sleep (display sleep is state 1 and leaves the output on)
 	bool managed;                  // the family manages our power: from the first open (WindowServer) on
 	IONotifier *sleepWake;
@@ -131,6 +145,10 @@ public:
 	bool hasDDCConnect(IOIndex index) override { return hw.edidLen != 0; }
 	IOReturn getDDCBlock(IOIndex index, UInt32 block, IOSelect type, IOOptionBits options, UInt8 *data,
 	                     IOByteCount *length) override;
+	IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,
+	                                  void **interruptRef) override;
+	IOReturn unregisterInterrupt(void *interruptRef) override;
+	IOReturn setInterruptState(void *interruptRef, UInt32 state) override;
 	IOReturn setCursorImage(void *cursorImage) override;
 	IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override;
 	bool isConsoleDevice() override;
@@ -186,6 +204,7 @@ IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 	}
 	if (!ok) {
 		if (hw.kind == kFBVirtio) { virtioStop(&hw); virtioFree(&hw); }
+		intelFree(&hw);
 		FB_LOG("%04x:%04x left to IONDRV", vendor, hw.deviceID);
 		return nullptr;
 	}
@@ -248,6 +267,7 @@ bool AnathemaFB::start(IOService *provider)
 	if (hw.kind == kFBVirtio && hw.head == 0) startHeads(provider);
 	// virtio-gpu with 3D: the service Vulkan (Mesa's Venus) opens, under output 0
 	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
+	if (hw.intel && intelSetsModes(&hw)) startInterrupts();
 	sleepWake = registerSleepWakeInterest(systemPower, this);
 	FB_LOG("started: %u modes, current %ux%u", hw.modeCount, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH);
 	publishModeSize();
@@ -271,6 +291,7 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 void AnathemaFB::stop(IOService *provider)
 {
 	if (sleepWake) { sleepWake->remove(); sleepWake = nullptr; }
+	stopInterrupts();
 	for (uint32_t i = 0; i < headCount; i++) {
 		heads[i]->stop(provider);
 		heads[i]->detach(provider);
@@ -287,8 +308,107 @@ void AnathemaFB::stop(IOService *provider)
 	IOFramebuffer::stop(provider);
 }
 
+void AnathemaFB::startInterrupts()
+{
+	// MSI if the device offers it: index 0 is the legacy line, shared with others
+	int index = 0, type = 0;
+	for (int i = 0; hw.pci->getInterruptType(i, &type) == kIOReturnSuccess; i++)
+		if (type & kIOInterruptTypePCIMessaged) { index = i; break; }
+	IOWorkLoop *wl = getWorkLoop();
+	irqSource = IOFilterInterruptEventSource::filterInterruptEventSource(this, irqAction, irqFilter, hw.pci, index);
+	plugTimer = IOTimerEventSource::timerEventSource(this, plugSettled);
+	if (!wl || !irqSource || !plugTimer || wl->addEventSource(irqSource) != kIOReturnSuccess) {
+		FB_LOG("intel: no interrupt: no vblank or hot plug events");
+		OSSafeReleaseNULL(irqSource);
+		OSSafeReleaseNULL(plugTimer);
+		return;
+	}
+	wl->addEventSource(plugTimer);
+	irqSource->enable();
+	intelIrqEnable(&hw, true);
+	// two frames, to say in the log whether they arrive
+	IOSleep(100);
+	FB_LOG("intel: interrupt %d (%s): %llu vblanks in 100 ms", index, type & kIOInterruptTypePCIMessaged ? "MSI" : "line", vblanks);
+	setProperty("AnathemaFBVblankInterrupt", vblanks != 0);
+}
+
+void AnathemaFB::stopInterrupts()
+{
+	if (!irqSource) return;
+	intelIrqEnable(&hw, false);
+	irqSource->disable();
+	plugTimer->cancelTimeout();
+	if (IOWorkLoop *wl = getWorkLoop()) {
+		wl->removeEventSource(irqSource);
+		wl->removeEventSource(plugTimer);
+	}
+	OSSafeReleaseNULL(irqSource);
+	OSSafeReleaseNULL(plugTimer);
+}
+
+bool AnathemaFB::irqFilter(OSObject *owner, IOFilterInterruptEventSource *)
+{
+	AnathemaFB *fb = (AnathemaFB *)owner;
+	uint32_t ev = intelIrq(&fb->hw);
+	if (ev & kIDEvVblank) {
+		fb->vblanks++;
+		fb->vblankAt = mach_absolute_time();
+		const IrqClient &c = fb->irqClient[0];
+		if (c.proc && c.on) c.proc(c.target, c.ref);
+	}
+	return ev & kIDEvHotplug;
+}
+
+void AnathemaFB::irqAction(OSObject *owner, IOInterruptEventSource *, int)
+{
+	((AnathemaFB *)owner)->plugTimer->setTimeoutMS(500);
+}
+
+void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
+{
+	AnathemaFB *fb = (AnathemaFB *)owner;
+	int r = intelReplug(&fb->hw);
+	FB_LOG("intel: hot plug: %s", r == 1 ? "monitor unplugged (the output keeps running)" : r == 2 ? "the same monitor" : "another monitor");
+	if (r == 3) {
+		fb->setProperty("AnathemaFBModes", fb->hw.modeCount, 32);
+		const IrqClient &c = fb->irqClient[1];
+		if (c.proc && c.on) c.proc(c.target, c.ref);
+	}
+}
+
+IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,
+                                              void **interruptRef)
+{
+	int i = type == kIOFBVBLInterruptType ? 0 : type == kIOFBConnectInterruptType ? 1 : -1;
+	if (i < 0 || !irqSource) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
+	if (irqClient[i].proc) return kIOReturnBusy;
+	irqClient[i].type = type;
+	irqClient[i].target = target;
+	irqClient[i].ref = ref;
+	irqClient[i].on = true;
+	__sync_synchronize();
+	irqClient[i].proc = proc;
+	if (interruptRef) *interruptRef = &irqClient[i];
+	return kIOReturnSuccess;
+}
+
+IOReturn AnathemaFB::unregisterInterrupt(void *interruptRef)
+{
+	for (IrqClient &c : irqClient)
+		if (interruptRef == &c) { c.on = false; c.proc = nullptr; return kIOReturnSuccess; }
+	return IOFramebuffer::unregisterInterrupt(interruptRef);
+}
+
+IOReturn AnathemaFB::setInterruptState(void *interruptRef, UInt32 state)
+{
+	for (IrqClient &c : irqClient)
+		if (interruptRef == &c) { c.on = state != 0; return kIOReturnSuccess; }
+	return IOFramebuffer::setInterruptState(interruptRef, state);
+}
+
 void AnathemaFB::free()
 {
+	intelFree(&hw);
 	OSSafeReleaseNULL(refreshTimer);
 	OSSafeReleaseNULL(refreshLoop);
 	if (cursorTmp) IODelete(cursorTmp, uint32_t, kIOFBMaxCursorWidth * kIOFBMaxCursorWidth);
@@ -417,7 +537,8 @@ IOReturn AnathemaFB::getCurrentDisplayMode(IODisplayModeID *id, IOIndex *depth)
 
 IOReturn AnathemaFB::getStartupDisplayMode(IODisplayModeID *id, IOIndex *depth)
 {
-	if (id) *id = 1;
+	// with real mode sets the console keeps the firmware's mode; WindowServer then picks the monitor's own (mode 1)
+	if (id) *id = hw.intel && intelSetsModes(&hw) ? (IODisplayModeID)(hw.curMode + 1) : 1;
 	if (depth) *depth = 0;
 	return kIOReturnSuccess;
 }
@@ -487,6 +608,7 @@ void AnathemaFB::hardwareSleep()
 {
 	if (poweredOff) return;
 	if (hw.kind == kFBVirtio) virtioSleep(&hw);
+	if (hw.intel) { intelIrqEnable(&hw, false); intelPower(&hw, false); }
 	poweredOff = true;
 }
 
@@ -494,8 +616,10 @@ void AnathemaFB::hardwareWake()
 {
 	if (!poweredOff) return;
 	// Intel: the firmware does not light the display on an S3 resume, and this driver only takes over a running pipe
-	// (no PLL or link training yet, see IGPU.md), so there the picture does not come back
-	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) : false;
+	// unless it sets modes itself (idisp); otherwise the picture does not come back
+	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) :
+	          intelSetsModes(&hw) && intelPower(&hw, true);
+	if (hw.intel) intelIrqEnable(&hw, true);
 	poweredOff = false;
 	FB_LOG("wake: output %u, %ux%u %s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH, ok ? "set again" : "NOT restored");
 }
@@ -542,6 +666,14 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 		// back to drawing with the CPU (or asleep): a blob the display pipe flipped to is not what is drawn now
 		if (hw.kind == kFBVirtio && st != kIOWSAA_Accelerated && st != kIOWSAA_To_Accelerated) virtioPipeRelease(&hw);
 		return kIOReturnSuccess;
+	}
+	if (attribute == kIOPowerAttribute && value && !poweredOff && hw.intel && intelSetsModes(&hw)) {
+		// 1 is display sleep: the output goes off so the monitor sleeps too, 2 is on
+		if (value >= 2) displayOn = true;
+		if (displayOn) {
+			bool ok = intelPower(&hw, value >= 2);
+			FB_LOG("intel: display %s%s", value >= 2 ? "on" : "asleep", ok ? "" : ", but at the firmware's mode");
+		}
 	}
 	bool off = value == 0;
 	if (attribute != kIOPowerAttribute || off == poweredOff) return IOFramebuffer::setAttribute(attribute, value);
