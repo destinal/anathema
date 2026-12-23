@@ -74,3 +74,48 @@ static int anx_v_setattrlist(kauth_cred_t cred, struct vnode *vp, void *label, s
     if ((al->commonattr & ~ATTR_CMN_FNDRINFO) | al->volattr | al->dirattr | al->fileattr | al->forkattr) ops[n++] = ANX_OP_FILE_WRITE;
     return n ? anx_file(ops, n, vp, 0, 0, 0) : 0;
 }
+/* A second name (link) or a copy (clone) must not open what the first name keeps shut: 27.3 refuses it when the profile
+ * says no to one of these operations for the source and yes for the new name. The sets were found by trying every
+ * file, process and snapshot operation in turn; file-write-unlink, -setugid and the mount operations are not in it. */
+static const int anx_widen_link[] = { 14, 15, 16, 17, 18, 19, 20, 21, 22, 26, 27, 28, 29, 30, 32, 35, 36, 37, 38, 39, 40, 41, 43, 45,
+                                      58, 59, 60, 61, 125, 126, 203 };
+static const int anx_widen_clone[] = { ANX_OP_FILE_READ_DATA, ANX_OP_FILE_READ_METADATA, ANX_OP_FILE_READ_XATTR };
+static int anx_widens(const int *ops, int nops, struct vnode *vp, struct vnode *dvp, struct componentname *cnp) {
+    struct proc *p = current_proc();
+    struct anx_ctr *c;
+    struct anx_prof *f = anx_prof_get_for(p, &c, ops, nops);
+    if (!f) return 0;
+    int e = 0;
+    char *buf = IOMallocZeroData_external(2 * (ANX_PATH_MAX + ANX_DPATH_MAX)), who[20];
+    char *to = buf ? buf + ANX_PATH_MAX + ANX_DPATH_MAX : 0;
+    int n = buf ? anx_path_of(vp, buf, 0, 0) : -1, m = buf ? anx_path_of(dvp, to, cnp->cn_nameptr, cnp->cn_namelen) : -1;
+    struct anx_sbq a = { 0 }, b;
+    a.file = 1, a.vtype = anx_vtype(vp);
+    b = a;
+    if (n >= 0 && m >= 0) { /* no path: the questions before this one were refused for it when they needed it */
+        a.plen = anx_fold(buf, (uint32_t)n, buf + ANX_PATH_MAX), a.path = buf + ANX_PATH_MAX;
+        b.plen = anx_fold(to, (uint32_t)m, to + ANX_PATH_MAX), b.path = to + ANX_PATH_MAX;
+        for (int k = 0; k < nops && !e; k++) {
+            struct anx_sbr r, s;
+            if (anx_prof_always(f, ops + k, 1)) continue;
+            a.op = b.op = ops[k];
+            if (!anx_answer(p, f, c, &a, &r, vp, 0, 0) || anx_answer(p, f, c, &b, &s, dvp, 1, 0)) continue;
+            proc_selfname(who, sizeof who);
+            int enf = anx_enforcing(who);
+            anx_opc_add(ops[k], no, 1);
+            anx_report(who, proc_pid(p), ops[k], a.path, &r, enf, "a link or clone that would allow it");
+            e = enf ? r.err : 0;
+        }
+    }
+    if (buf) IOFreeData(buf, 2 * (ANX_PATH_MAX + ANX_DPATH_MAX));
+    anx_prof_put(f, c);
+    return e;
+}
+#define ANX_N(a) (int)(sizeof(a) / sizeof(a)[0])
+static int anx_v_link(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct vnode *vp, void *label, struct componentname *cnp) {
+    if (!anx_eval_on) return anx_h_vnode_check_link((uint64_t)cred, (uint64_t)dvp, (uint64_t)dlabel, (uint64_t)vp, (uint64_t)label, (uint64_t)cnp);
+    static const int to[] = { ANX_OP_FILE_LINK, ANX_OP_FILE_WRITE_CREATE };
+    int e = anx_file1(ANX_OP_FILE_LINK, vp);
+    if (!e && cnp) e = anx_file(to, 2, dvp, cnp->cn_nameptr, cnp->cn_namelen, anx_vtype(vp));
+    return e || !cnp ? e : anx_widens(anx_widen_link, ANX_N(anx_widen_link), vp, dvp, cnp);
+}

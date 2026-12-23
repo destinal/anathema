@@ -68,6 +68,7 @@ here. What is asked, and about what:
 | chown | file-write-owner | the file |
 | setting an acl | file-write-acl | the file |
 | setattrlist (utimensat too) | file-write-finderinfo for Finder info, file-write* for any other attribute | the file |
+| link | file-link (both names), file-write-create (the new one) | and refused when the profile says no to any file operation (nor execute, nor snapshot) for the file and yes for the new name: a link must not open what the first name keeps shut |
 
 `sysctl security.mac.sandbox.ops` counts, per operation, how often it was asked, how often the profile allows it whatever
 it is about (then nothing is fetched), how often the answer was no, and the time the asking took.

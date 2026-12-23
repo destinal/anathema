@@ -642,12 +642,11 @@ static void anx_report(const char *who, int pid, int op, const char *subj, const
             asker ? " asked by " : "", asker ? asker : "");
 }
 
-/* asks f (process p's profile) question q about subject subj; who is p's name. The errno to return: 0 unless
- * enforcing. */
-static int anx_decide(struct proc *p, const char *who, struct anx_prof *f, const struct anx_ctr *c, struct anx_sbq *q,
-                      const char *subj, const char *asker, struct vnode *vp, int parent, const char *iclass) {
+/* asks f (process p's profile) question q; the profile's own answer in *r, not counted as a denial. anx_decide: and
+ * reports a no about subject subj; who is p's name. The errno to return: 0 unless enforcing. */
+static int anx_answer(struct proc *p, struct anx_prof *f, const struct anx_ctr *c, struct anx_sbq *q, struct anx_sbr *r,
+                      struct vnode *vp, int parent, const char *iclass) {
     struct anx_cx cx = { p, c, q->path, q->plen, vp, parent, q->name, q->nlen, q->name_id, iclass, 0, 0, 0 };
-    struct anx_sbr r;
     struct anx_rews ws = { 0 };
     uint32_t work = ANX_SB_WORK;
     q->filter = anx_cx_filter;
@@ -657,9 +656,14 @@ static int anx_decide(struct proc *p, const char *who, struct anx_prof *f, const
     cx.ws = &ws, cx.work = &work;
     anx_inc(evals);
     anx_opc_add(q->op, asked, 1);
-    int d = anx_sb_check(0, &f->sbp, q, &r);
+    int d = anx_sb_check(0, &f->sbp, q, r);
     anx_ws_end(&ws);
-    if (!d) return 0;
+    return d;
+}
+static int anx_decide(struct proc *p, const char *who, struct anx_prof *f, const struct anx_ctr *c, struct anx_sbq *q,
+                      const char *subj, const char *asker, struct vnode *vp, int parent, const char *iclass) {
+    struct anx_sbr r;
+    if (!anx_answer(p, f, c, q, &r, vp, parent, iclass)) return 0;
     anx_opc_add(q->op, no, 1);
     int enf = anx_enforcing(who);
     anx_report(who, proc_pid(p), q->op, subj, &r, enf, asker);
@@ -2034,6 +2038,7 @@ static const void *const anx_ops[512] = {
     [279] = (const void *)anx_v_chown,
     [320] = (const void *)anx_v_setacl,
     [275] = (const void *)anx_v_setattrlist,
+    [264] = (const void *)anx_v_link,
 #pragma clang diagnostic pop
 };
 static struct anx_policy_conf anx_conf = { "Sandbox", "AnathemaSandbox (containers; profiles evaluated, report-only by default)", 0, 0,
