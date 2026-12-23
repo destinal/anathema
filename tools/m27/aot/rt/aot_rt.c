@@ -2103,13 +2103,32 @@ __attribute__((constructor)) static void aot_fma3_init(void) {
 
 void aot_dczva(u64 a) { memset((void *)(a & ~63ull), 0, 64); }
 
-u32 aot_crc32(u32 crc, u64 v, u32 sz, u32 castagnoli) {
-    u32 poly = castagnoli ? 0x82F63B78u : 0xEDB88320u;
-    for (u32 i = 0; i < (1u << sz); i++) {
-        crc ^= (u8)(v >> (8 * i));
-        for (int k = 0; k < 8; k++)
-            crc = (crc >> 1) ^ (poly & (0u - (crc & 1)));
+/* CRC32{B,H,W,X} and CRC32C{B,H,W,X}, eight bytes in one step of table lookups: crctab[p][k][b] is what byte b does to the
+ * register when k more bytes follow it. zlib's crc32 for arm64 is a loop of these (a tenth of what cwebp does). */
+static u32 crctab[2][8][256];
+static int crctab_made;
+static __attribute__((noinline, cold)) void crc_make(void) { /* twice at the same time writes the same */
+    for (int p = 0; p < 2; p++) {
+        u32 poly = p ? 0x82F63B78u : 0xEDB88320u;
+        for (u32 b = 0; b < 256; b++) {
+            u32 r = b;
+            for (int k = 0; k < 8; k++) r = (r >> 1) ^ (poly & (0u - (r & 1)));
+            crctab[p][0][b] = r;
+        }
+        for (int k = 1; k < 8; k++)
+            for (u32 b = 0; b < 256; b++) crctab[p][k][b] = crctab[p][k - 1][b] >> 8 ^ crctab[p][0][crctab[p][k - 1][b] & 255];
     }
+    __atomic_store_n(&crctab_made, 1, __ATOMIC_RELEASE);
+}
+u32 aot_crc32(u32 crc, u64 v, u32 sz, u32 castagnoli) {
+    if (__builtin_expect(!__atomic_load_n(&crctab_made, __ATOMIC_ACQUIRE), 0)) crc_make();
+    const u32 (*t)[256] = (const u32 (*)[256])crctab[castagnoli != 0];
+    if (sz == 3) {
+        v ^= crc;
+        return t[7][v & 255] ^ t[6][v >> 8 & 255] ^ t[5][v >> 16 & 255] ^ t[4][v >> 24 & 255] ^ t[3][v >> 32 & 255] ^ t[2][v >> 40 & 255] ^
+               t[1][v >> 48 & 255] ^ t[0][v >> 56];
+    }
+    for (u32 n = 1u << sz; n; n--, v >>= 8) crc = crc >> 8 ^ t[0][(crc ^ v) & 255];
     return crc;
 }
 
