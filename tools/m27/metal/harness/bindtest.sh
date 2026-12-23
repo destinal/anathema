@@ -43,8 +43,10 @@ KIND="i32 0" case_ bd_query 32 "texture 0 2d rgba8 8 6 1 3
 texture 2 2darray rgba8 5 5 3 1"
 case_ bd_write 0 "texture 0 2d rgba8 8 8 1 1
 texture 9 2d rgba8 8 8 1 2 @9"
-case_ bd_rw 0 "texture 0 2d rgba32f 8 8 1 1
-texture 1 2d rgba16f 8 8 1 1 @1"
+for f in rgba8 rgba16f; do # hasvk on Haswell loses the writes to rgba16f (any 64 and 128-bit format): the sampled view of the same texture is read before
+case_ bd_rw 0 "texture 0 2d $f 8 8 1 1
+texture 1 2d $f 8 8 1 1 @1"
+done
 A="texture 2 2d rgba8 8 8 1 1
 texture 3 2d rgba8 8 8 1 1
 texture 4 2d rgba8 8 8 1 1

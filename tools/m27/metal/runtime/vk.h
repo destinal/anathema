@@ -12,6 +12,8 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include "../air2spv/abi.h"
+#include "../air2spv/air2spv.h"
 #include "vkfuncs.h"
 
 struct AnaBlock;
@@ -71,6 +73,17 @@ public:
 	// VK_EXT_memory_budget: big allocations are also checked against what the driver says is left (on Venus the
 	// host's, which other VMs share); without it the host can run out first and Venus aborts in vn_relax (RT-1-42)
 	bool memoryBudget = false;
+	// a device without descriptor indexing: the slots above are places in tables here, and a pipeline's textures and
+	// samplers are descriptors of its own layout (air2spv KernelInfo::bindings), pushed for each draw and dispatch
+	bool fixedBindings = false;
+	uint32_t maxPush = 0;
+	struct Slot { VkImageView view; VkSampler sampler; VkBufferView texels; VkImageLayout layout; };
+	std::vector<Slot> slotTable[5];
+	VkPipelineLayout layoutFor(const std::vector<air2spv::Binding> &vs, const std::vector<air2spv::Binding> &fs); // `layout` unless fixedBindings; 0: too many
+	std::mutex layoutLock;
+	std::map<std::string, VkPipelineLayout> layouts; // by the descriptor types in order; kept for the device's life
+	struct StageBindings { const std::vector<air2spv::Binding> *bindings; const ana_args *args; const std::vector<uint32_t> *constSamplers; };
+	void pushBindings(VkCommandBuffer cb, VkPipelineBindPoint point, VkPipelineLayout l, const StageBindings *stages, int count);
 	VkDescriptorSetLayout fetchLayout = VK_NULL_HANDLE;
 	VkDescriptorPool fetchPool = VK_NULL_HANDLE;
 	std::mutex fetchLock;
@@ -88,6 +101,7 @@ public:
 	void writeTexelSlot(int kind, uint32_t slot, VkBufferView view);
 	VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
 	VkDescriptorSet descSet = VK_NULL_HANDLE;
+	void reserveSamplers();
 	uint32_t takeSlot(int kind, uint32_t count = 1); // kind 0 sampled, 1 storage, 2 sampler, 3/4 texel buffers; UINT32_MAX when full
 	void giveSlot(int kind, uint32_t slot, uint32_t count = 1);
 	// sampler groups kept for constexpr samplers, placed by their contents (render.mm): the first ones after group 0

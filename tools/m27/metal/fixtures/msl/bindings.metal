@@ -40,7 +40,7 @@ kernel void bd_write(texture2d<float> a [[texture(0)]], texture2d<float, access:
 {
     float4 t = a.read(g);
     w.write(t.wzyx, g);
-    if (all(g < 4)) w.write(t * 0.5, g, 1);
+    if (all(g < 4)) w.write(t * 0.4, g, 1); // 0.4: no texel lands halfway between two 8-bit values
     w.write(t, g, 7); // a level the texture does not have: goes nowhere
 }
 kernel void bd_rw(texture2d<float> a [[texture(0)]], texture2d<float, access::read_write> w [[texture(1)]], uint2 g [[thread_position_in_grid]])

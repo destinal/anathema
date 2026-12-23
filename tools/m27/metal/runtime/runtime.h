@@ -63,6 +63,8 @@ using AnaMemRef = std::shared_ptr<AnaMem>;
 @property(nonatomic, readonly) air2spv::KernelInfo info;
 @property(nonatomic, readonly) AnaMemRef constData;
 // the Vulkan pipeline for a threadgroup size and threadgroup memory lengths (cached; created on first use)
+@property(nonatomic, readonly) VkPipelineLayout layout;
+- (AnaVk::StageBindings)stageBindings:(const ana_args *)a; // fixed bindings (vk.h)
 - (VkPipeline)variantForSize:(MTLSize)tg tgmem:(const uint32_t *)lengths error:(NSString **)err;
 @end
 

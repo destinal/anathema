@@ -183,6 +183,7 @@ bool AnaVk::init(std::string &why)
 	VkPhysicalDeviceRobustness2FeaturesEXT fr2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
 	bool hasRobust2 = false, hasLocalRead = false, hasDivisor = false, hasLoopLayout = false, hasLoopState = false;
 	const char *prioExt = nullptr;
+	bool hasPush = false;
 	VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR fdv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_KHR};
 	VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR flr{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
 	{
@@ -193,6 +194,8 @@ bool AnaVk::init(std::string &why)
 		for (auto &e : ex)
 			if (!strcmp(e.extensionName, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME))
 				hasRobust2 = true;
+			else if (!strcmp(e.extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME))
+				hasPush = true;
 			else if (!strcmp(e.extensionName, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME))
 				hasLocalRead = true;
 			else if (!strcmp(e.extensionName, VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME))
@@ -276,6 +279,9 @@ bool AnaVk::init(std::string &why)
 	e12.shaderStorageImageArrayNonUniformIndexing = f12.shaderStorageImageArrayNonUniformIndexing;
 	bindless = f12.runtimeDescriptorArray && f12.descriptorBindingPartiallyBound && f12.descriptorBindingSampledImageUpdateAfterBind &&
 	           f12.descriptorBindingStorageImageUpdateAfterBind && f12.descriptorBindingUpdateUnusedWhilePending;
+	// without descriptor indexing: fixed bindings (vk.h). ANATHEMA_METAL_FIXED_BINDINGS: on any device, for tests
+	fixedBindings = (!bindless || getenv("ANATHEMA_METAL_FIXED_BINDINGS")) && hasPush && nullDescriptor;
+	if (fixedBindings) bindless = false;
 	bool texelBindless = f12.descriptorBindingUniformTexelBufferUpdateAfterBind && f12.descriptorBindingStorageTexelBufferUpdateAfterBind;
 	e12.descriptorBindingUniformTexelBufferUpdateAfterBind = f12.descriptorBindingUniformTexelBufferUpdateAfterBind;
 	e12.descriptorBindingStorageTexelBufferUpdateAfterBind = f12.descriptorBindingStorageTexelBufferUpdateAfterBind;
@@ -358,9 +364,10 @@ bool AnaVk::init(std::string &why)
 		if (prioExt && gp.globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR) qci.pNext = &gp;
 	}
 	VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e2};
-	const char *devExts[8];
+	const char *devExts[9];
 	uint32_t nde = 0;
 	if (hasRobust2) devExts[nde++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+	if (fixedBindings) devExts[nde++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
 	if (stencilExport) devExts[nde++] = VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME;
 	if (localRead) devExts[nde++] = VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
 	if (feedbackLoop) {
@@ -469,25 +476,30 @@ bool AnaVk::init(std::string &why)
 				}
 			} else
 				anaLog("no nullDescriptor: unbound textures are undefined");
-			VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-			si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-			si.maxLod = VK_LOD_CLAMP_NONE;
-			VkSampler ds = sampler(si);
-			for (uint32_t v = 0; v < ANA_SAMPLER_VARIANTS; v++) {
-				si.compareEnable = v % ANA_SAMPLER_UNCLAMPED == ANA_SAMPLER_COMPARE;
-				si.compareOp = VK_COMPARE_OP_NEVER;
-				writeSlot(2, v, VK_NULL_HANDLE, si.compareEnable ? sampler(si) : ds);
-			}
-			fixedSamplerGroups = std::min<uint32_t>(512, maxSamplers / ANA_SAMPLER_VARIANTS / 4);
-			slotNext[2] = ANA_SAMPLER_VARIANTS * (1 + fixedSamplerGroups);
+			reserveSamplers();
 		}
 	}
-	if (!setLayout)
+	if (fixedBindings) {
+		VkPhysicalDevicePushDescriptorPropertiesKHR pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+		VkPhysicalDeviceProperties2 pp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pp};
+		vkGetPhysicalDeviceProperties2(phys, &pp2);
+		maxPush = pp.maxPushDescriptors;
+		maxSampled = kMaxSampled;
+		maxStorage = kMaxStorage;
+		maxSamplers = kMaxSamplers;
+		maxTexel = kMaxTexelBuffers;
+		const uint32_t sizes[5] = {maxSampled, maxStorage, maxSamplers, maxTexel, maxTexel};
+		for (int k = 0; k < 5; k++) slotTable[k].assign(sizes[k], Slot{});
+		// the same reserved slots as in the bindless set: 0 is nothing, sampler group 0 the default sampler
+		slotNext[0] = slotNext[1] = slotNext[3] = slotNext[4] = 1;
+		reserveSamplers();
+		anaLog("no descriptor indexing: textures and samplers have fixed bindings (%u at most in a pipeline)", maxPush);
+	} else if (!setLayout)
 		anaLog("no bindless descriptor set (descriptor indexing missing): textures and samplers are unavailable");
 	VkPushConstantRange pcr{VK_SHADER_STAGE_ALL, 0, 16};
 	VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
 	// set 1: input attachments for framebuffer fetch (only with local read; pipelines without fetch never bind it)
-	if (setLayout && localRead) {
+	if ((setLayout || fixedBindings) && localRead) {
 		VkDescriptorSetLayoutBinding fb[8];
 		for (uint32_t i = 0; i < 8; i++) fb[i] = {i, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
 		VkDescriptorBindingFlags ff[8];
@@ -1124,6 +1136,114 @@ bool AnaVk::immediate(const std::function<void(VkCommandBuffer)> &rec)
 
 // ---- bindless descriptor slots ----
 
+// sampler group 0, the default sampler (03 §11.4), and the groups kept for constexpr samplers
+void AnaVk::reserveSamplers()
+{
+	VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+	si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+	si.maxLod = VK_LOD_CLAMP_NONE;
+	VkSampler ds = sampler(si);
+	for (uint32_t v = 0; v < ANA_SAMPLER_VARIANTS; v++) {
+		si.compareEnable = v % ANA_SAMPLER_UNCLAMPED == ANA_SAMPLER_COMPARE;
+		si.compareOp = VK_COMPARE_OP_NEVER;
+		writeSlot(2, v, VK_NULL_HANDLE, si.compareEnable ? sampler(si) : ds);
+	}
+	fixedSamplerGroups = std::min<uint32_t>(512, maxSamplers / ANA_SAMPLER_VARIANTS / 4);
+	slotNext[2] = ANA_SAMPLER_VARIANTS * (1 + fixedSamplerGroups);
+}
+
+static VkDescriptorType descriptorType(air2spv::Binding::Kind k)
+{
+	static const VkDescriptorType t[] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
+	                                     VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER};
+	return t[k];
+}
+
+VkPipelineLayout AnaVk::layoutFor(const std::vector<air2spv::Binding> &vs, const std::vector<air2spv::Binding> &fs)
+{
+	if (!fixedBindings)
+		return layout;
+	std::vector<VkDescriptorSetLayoutBinding> b;
+	std::string key;
+	for (auto *v : {&vs, &fs})
+		for (auto &x : *v) {
+			b.push_back({x.binding, descriptorType(x.kind), 1, VK_SHADER_STAGE_ALL, nullptr});
+			key += (char)('0' + x.kind);
+		}
+	if (b.size() > maxPush) {
+		anaLog("a pipeline with %zu textures and samplers, the device can push %u", b.size(), maxPush);
+		return VK_NULL_HANDLE;
+	}
+	std::lock_guard<std::mutex> g(layoutLock);
+	auto it = layouts.find(key);
+	if (it != layouts.end())
+		return it->second;
+	VkDescriptorSetLayoutCreateInfo di{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+	di.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+	di.bindingCount = (uint32_t)b.size();
+	di.pBindings = b.data();
+	VkDescriptorSetLayout sets[2] = {VK_NULL_HANDLE, fetchLayout};
+	VkPipelineLayout l = VK_NULL_HANDLE;
+	if (vkCreateDescriptorSetLayout(dev, &di, nullptr, &sets[0]) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	VkPushConstantRange pcr{VK_SHADER_STAGE_ALL, 0, 16};
+	VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+	li.setLayoutCount = fetchLayout ? 2 : 1;
+	li.pSetLayouts = sets;
+	li.pushConstantRangeCount = 1;
+	li.pPushConstantRanges = &pcr;
+	if (vkCreatePipelineLayout(dev, &li, nullptr, &l) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	return layouts[key] = l;
+}
+
+// what the argument blocks' handles mean (abi.h), looked up here instead of in the shader
+void AnaVk::pushBindings(VkCommandBuffer cb, VkPipelineBindPoint point, VkPipelineLayout l, const StageBindings *stages, int count)
+{
+	std::vector<VkDescriptorImageInfo> ii(maxPush);
+	std::vector<VkBufferView> bv(maxPush);
+	std::vector<VkWriteDescriptorSet> w;
+	{
+		std::lock_guard<std::mutex> g(slotLock);
+		for (int s = 0; s < count; s++)
+			for (const air2spv::Binding &x : *stages[s].bindings) {
+				const ana_args &a = *stages[s].args;
+				const bool bound = x.kind == air2spv::Binding::Sampler || x.index < ANA_MAX_TEXTURES;
+				uint32_t slot = 0;
+				switch (x.kind) {
+				case air2spv::Binding::Sampled:
+				case air2spv::Binding::UniformTexel:
+					slot = bound ? a.texture[x.index] : 0;
+					break;
+				case air2spv::Binding::StorageTexel:
+					slot = bound ? a.texture_storage[x.index] : 0;
+					break;
+				case air2spv::Binding::Storage: {
+					const uint32_t t = bound ? a.texture_storage[x.index] : 0;
+					if ((t & ANA_STORAGE_INDEX) && x.level <= ((t >> ANA_STORAGE_LEVELS_SHIFT) & 15)) slot = (t & ANA_STORAGE_INDEX) + x.level;
+					break;
+				}
+				case air2spv::Binding::Sampler:
+					slot = (x.defaultSampler ? 0 : x.constSampler ? (*stages[s].constSamplers)[x.index] : a.sampler[x.index] & ~ANA_SAMPLER_PIXEL) + x.variant;
+					break;
+				}
+				const size_t n = w.size();
+				const Slot e = slot < slotTable[x.kind].size() ? slotTable[x.kind][slot] : Slot{};
+				ii[n] = {e.sampler, e.view, e.view ? e.layout : VK_IMAGE_LAYOUT_GENERAL};
+				bv[n] = e.texels;
+				VkWriteDescriptorSet d{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+				d.dstBinding = x.binding;
+				d.descriptorCount = 1;
+				d.descriptorType = descriptorType(x.kind);
+				d.pImageInfo = &ii[n];
+				d.pTexelBufferView = &bv[n];
+				w.push_back(d);
+			}
+	}
+	if (!w.empty())
+		vkCmdPushDescriptorSetKHR(cb, point, l, 0, (uint32_t)w.size(), w.data());
+}
+
 uint32_t AnaVk::takeSlot(int kind, uint32_t count)
 {
 	std::lock_guard<std::mutex> g(slotLock);
@@ -1152,6 +1272,11 @@ void AnaVk::giveSlot(int kind, uint32_t s, uint32_t count)
 
 void AnaVk::writeSlot(int kind, uint32_t slot, VkImageView view, VkSampler sampler, VkImageLayout layout)
 {
+	if (fixedBindings && slot < slotTable[kind].size()) {
+		std::lock_guard<std::mutex> g(slotLock);
+		slotTable[kind][slot] = {view, sampler, VK_NULL_HANDLE, layout};
+		return;
+	}
 	if (!descSet || slot == UINT32_MAX)
 		return;
 	VkDescriptorImageInfo ii{sampler, view, layout};
@@ -1190,6 +1315,11 @@ VkSampler AnaVk::sampler(const VkSamplerCreateInfo &ci)
 
 void AnaVk::writeTexelSlot(int kind, uint32_t slot, VkBufferView view)
 {
+	if (fixedBindings && slot < slotTable[kind].size()) {
+		std::lock_guard<std::mutex> g(slotLock);
+		slotTable[kind][slot] = {VK_NULL_HANDLE, VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+		return;
+	}
 	if (!descSet || !maxTexel || slot == UINT32_MAX)
 		return;
 	VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};

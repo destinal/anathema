@@ -201,6 +201,10 @@ struct AnaSlot {
 		_vk->vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, _vk->layout, 0, 1, &_vk->descSet, 0, nullptr);
 		_setBound = YES;
 	}
+	if (_vk->fixedBindings) {
+		AnaVk::StageBindings b = [_pipe stageBindings:&a];
+		_vk->pushBindings(cb, VK_PIPELINE_BIND_POINT_COMPUTE, _pipe.layout, &b, 1);
+	}
 	if (ind) {
 		VkBuffer argsBuf = VK_NULL_HANDLE;
 		uint64_t argsOff = 0;
@@ -212,7 +216,7 @@ struct AnaSlot {
 		VkBufferCopy c{indOff, argsOff + ANA_ARGS_OFF_TGCOUNT, 12};
 		_vk->vkCmdCopyBuffer(cb, ind.mem->a.buf, argsBuf, 1, &c);
 		fullBarrier(_vk, cb);
-		_vk->vkCmdPushConstants(cb, _vk->layout, VK_SHADER_STAGE_ALL, 0, 8, &argsAddr);
+		_vk->vkCmdPushConstants(cb, _pipe.layout, VK_SHADER_STAGE_ALL, 0, 8, &argsAddr);
 		_vk->vkCmdDispatchIndirect(cb, ind.mem->a.buf, indOff);
 	} else {
 		// counts past the device's limit run as several dispatches, each with its group base in its argument
@@ -228,7 +232,7 @@ struct AnaSlot {
 					uint64_t argsAddr = [_cb upload:&a length:sizeof a];
 					if (!argsAddr)
 						return NO;
-					_vk->vkCmdPushConstants(cb, _vk->layout, VK_SHADER_STAGE_ALL, 0, 8, &argsAddr);
+					_vk->vkCmdPushConstants(cb, _pipe.layout, VK_SHADER_STAGE_ALL, 0, 8, &argsAddr);
 					_vk->vkCmdDispatch(cb, (uint32_t)std::min<uint64_t>(mx[0], n[0] - x), (uint32_t)std::min<uint64_t>(mx[1], n[1] - y),
 					                   (uint32_t)std::min<uint64_t>(mx[2], n[2] - z));
 				}

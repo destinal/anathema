@@ -98,6 +98,8 @@ struct AnaRenderVariantKey {
 - (VkPipeline)variant:(const AnaRenderVariantKey &)key;
 @property(nonatomic, readonly) air2spv::KernelInfo vsInfo, fsInfo;
 @property(nonatomic, readonly) AnaMemRef vsConst, fsConst;
+@property(nonatomic, readonly) VkPipelineLayout layout;
+- (AnaVk::StageBindings)stageBindings:(int)stage args:(const ana_args *)a; // fixed bindings (vk.h)
 - (const std::vector<uint32_t> &)sampledIndices:(int)stage; // the texture indices the vertex (0) / fragment (1) function has
 - (uint32_t)fetchedTargets; // [[color(n)]] the fragment function reads (bit n)
 - (BOOL)dynamicStrides;      // vertex layouts with MTLBufferLayoutStrideDynamic: strides bound per draw

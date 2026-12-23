@@ -44,6 +44,8 @@ air2spv::Options anaTranslatorOptions(AnaVk *vk)
 	opt.viewportOutput = vk->viewportOutput && vk->features.multiViewport;
 	opt.clipDistance = vk->features.shaderClipDistance;
 	opt.stencilExport = vk->stencilExport;
+	opt.fixedBindings = vk->fixedBindings;
+	opt.storageRead = !vk->fixedBindings || vk->features.shaderStorageImageReadWithoutFormat;
 	// debug (plist TranslatorOff = array of "float16", "int8", "int16", "float64"): translate as if the device lacked
 	// them (wider types instead), to find driver differences in the code we generate; "bounds": no range checks on
 	// buffer accesses
@@ -109,6 +111,7 @@ void anaDumpShader(const std::string &name, const std::vector<uint8_t> &air, con
 	std::map<std::vector<uint32_t>, VkPipeline> _variants;
 	NSArray *_samplers; // constexpr samplers
 	std::vector<uint32_t> _samplerSlots;
+	VkPipelineLayout _layout;
 }
 
 - (instancetype)initWithDevice:(AnaDevice *)d function:(id<MTLFunction>)fn descriptor:(MTLComputePipelineDescriptor *)desc
@@ -141,6 +144,10 @@ void anaDumpShader(const std::string &name, const std::vector<uint8_t> &air, con
 	anaDumpShader(_entry, air, spv);
 	if (!(_samplers = anaConstSamplers(d, _info, _samplerSlots))) {
 		if (error) *error = anaError(MTLLibraryErrorDomain, MTLLibraryErrorInternal, @"%@: constexpr samplers", fn.name);
+		return nil;
+	}
+	if (!(_layout = vk->layoutFor(_info.bindings, {}))) {
+		if (error) *error = anaError(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, @"%@: too many textures and samplers for this device", fn.name);
 		return nil;
 	}
 	VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -180,6 +187,8 @@ void anaDumpShader(const std::string &name, const std::vector<uint8_t> &air, con
 
 - (air2spv::KernelInfo)info { return _info; }
 - (AnaMemRef)constData { return _const; }
+- (VkPipelineLayout)layout { return _layout; }
+- (AnaVk::StageBindings)stageBindings:(const ana_args *)a { return {&_info.bindings, a, &_samplerSlots}; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return _maxThreads; }
 - (NSUInteger)threadExecutionWidth { return 32; } // R4.9.10
 - (NSUInteger)staticThreadgroupMemoryLength { return (_info.staticThreadgroupBytes + 15) & ~15u; }
@@ -260,7 +269,7 @@ void anaDumpShader(const std::string &name, const std::vector<uint8_t> &air, con
 	lanes.requiredSubgroupSize = 32;
 	if (_info.usesSimdgroup && !_info.simdEmulated && vk->simd32 && vk->subgroupSizeControl && vk->minSubgroup != vk->maxSubgroup)
 		ci.stage.pNext = &lanes;
-	ci.layout = vk->layout;
+	ci.layout = _layout;
 	VkPipeline p = VK_NULL_HANDLE;
 	VkResult r = vk->compile([&] { return vk->vkCreateComputePipelines(vk->dev, vk->pipelineCache, 1, &ci, nullptr, &p); }, _entry.c_str());
 	if (r != VK_SUCCESS) {
