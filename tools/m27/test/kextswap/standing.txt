@@ -15,5 +15,5 @@ AnathemaPS2     -
 AnathemaAXEN    -
 -               rp nic iwl-ax201
 -               rp nic mt7921
--               rp nic wcn6855,ap5=on,ap5-wpa=on
+-               rp nic wcn6855
 -               rp nic rtl8852ce
