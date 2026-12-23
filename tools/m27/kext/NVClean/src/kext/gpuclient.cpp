@@ -1271,6 +1271,9 @@ void NVCleanGPUClient::teardown()
         if (*pp == this) { *pp = nextClient; break; }
     IOLockUnlock(clientsLock);
     if (drew) scan_twin_gone(task);
+#ifdef AGPU_LEAVES
+    if (conn) nvc_accel_leave(conn);    // before anything here waits for its work
+#endif
     gsync_kick();
     IOLockLock(lock);
     while (active) IOLockSleep(lock, &active, THREAD_UNINT);

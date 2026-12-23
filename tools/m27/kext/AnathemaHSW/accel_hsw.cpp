@@ -2,6 +2,9 @@
 // its own; memory is system memory; a channel is a place in the client's queue: all channels of a connection run in order.
 // An EXEC's pushes are batches at 8-byte aligned addresses, each with its own MI_BATCH_BUFFER_END. SPDX-License-Identifier: MIT
 #include "accel_hsw.h"
+#ifndef AGPU_LEAVES
+#define AGPU_LEAVES
+#endif
 #include "../NVClean/src/accel.h"
 
 struct nvc_accel_conn { HgtSpace *s; uint32_t gen; bool vm; };
@@ -93,6 +96,7 @@ void nvc_accel_close(nvc_accel_conn *c)
 	if (HgtSpace *s = quiet(c)) hgtClose(H, s);
 	hswFree(c, sizeof *c);
 }
+void nvc_accel_leave(nvc_accel_conn *c) { Locked l; if (HgtSpace *s = space(c)) hgtLeave(H, s); }
 int nvc_accel_vm_init(nvc_accel_conn *c, uint64_t, uint64_t) { Locked l; if (!space(c)) return AGPU_ENODEV; c->vm = true; return AGPU_OK; }     // the kernel needs nothing there
 
 int nvc_accel_bo_vram(nvc_accel_conn *, uint64_t, uint64_t, uint32_t, nvc_accel_bo **) { return AGPU_ENOSPC; }         // there is none: system memory instead
@@ -193,6 +197,6 @@ int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint
 	return again ? AGPU_EBUSY : err(e);
 }
 uint64_t nvc_accel_chan_completed(nvc_accel_chan *ch) { Locked l; HgtSpace *s = space(ch->c); return s ? s->good : 0; }
-int nvc_accel_chan_error(nvc_accel_chan *ch) { Locked l; HgtSpace *s = space(ch->c); return !s || s->dead; }
+int nvc_accel_chan_error(nvc_accel_chan *ch) { Locked l; HgtSpace *s = space(ch->c); return !s || s->dead || s->leaving; }
 void nvc_accel_chan_dump(nvc_accel_chan *, const char *) {}     // hgt logged the registers when it stopped the client
 void nvc_accel_set_notify(void (*fn)(void)) { notify = fn; }

@@ -48,6 +48,9 @@ int nvc_accel_zcull_info(nvc_accel_conn *c, struct agpu_zcull_info *out);
 
 int nvc_accel_open(nvc_accel_conn **out);
 void nvc_accel_close(nvc_accel_conn *c);       /* frees everything the connection still has, channels first */
+#ifdef AGPU_LEAVES
+void nvc_accel_leave(nvc_accel_conn *c);       /* first of all when it closes: nobody waits for its work any more. Calls of it may still run */
+#endif
 int nvc_accel_vm_init(nvc_accel_conn *c, uint64_t kernel_addr, uint64_t kernel_size);
 
 /* Memory. VRAM: RM allocates it. System memory: the user client supplies wired pages (its own buffer, an IOSurface's
