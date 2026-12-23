@@ -40,6 +40,9 @@
     {"match": {"class": 3075, "progif": 48}, "status": "partial", "detail": "xHCI works; at most 15 ports"},
     {"match": {"class": 3075}, "status": "unknown", "detail": "older USB controller, not tried"}
   ],
+  "input": [
+    {"match": {"laptop": true}, "status": "partial", "detail": "should work, not tried on every laptop: keep a USB keyboard and mouse at hand"}
+  ],
   "not_working": [
     "No GPU acceleration",
     "No Wi-Fi or Bluetooth",

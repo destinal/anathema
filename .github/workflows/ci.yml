@@ -168,6 +168,13 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: tools/m27/kext/AnathemaPS2
         run: clang++ -std=gnu++17 -Wall -Wextra -Werror test.cpp -o "$RUNNER_TEMP/ps2-test" && "$RUNNER_TEMP/ps2-test"
+      - name: Test the I2C touchpad, AMD GPIO and interrupt routing code
+        if: runner.os == 'Linux'
+        working-directory: tools/m27/kext
+        run: |
+          for t in AnathemaI2CHID/test.cpp AnathemaAMDGPIO/test.cpp AnathemaACPIPlatform/tests/irq_test.cpp; do
+            clang++ -std=gnu++17 -Wall -Werror "$t" -o "$RUNNER_TEMP/input-test" && "$RUNNER_TEMP/input-test"
+          done
       - name: Test AnathemaAMFI's trust cache reader and AMFI call 0x5f
         if: runner.os == 'Linux'
         env:
