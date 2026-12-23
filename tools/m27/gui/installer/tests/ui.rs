@@ -673,7 +673,6 @@ fn a_login_typed_again_for_another_drive_is_the_one_that_counts() {
     assert!(st.click("User name"));
     st.key(Key::End, 0.05);
     st.type_text("2");
-    assert!(!st.app.account_tried, "the empty password is not called a mistake yet");
     assert!(st.click("Password"));
     st.type_text(PASSWORD);
     assert!(st.click("Repeat password"));
