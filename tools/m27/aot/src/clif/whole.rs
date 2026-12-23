@@ -16,8 +16,12 @@ enum Form {
     Insert { left: bool, size: u8, sh: u8 },
     /// [SU]HADD, [SU]RHADD, [SU]HSUB by opcode
     Halve { op: u32, u: bool, size: u8 },
-    /// SQRDMULH .4h .8h, by element or not (255)
-    Mulh { idx: u8 },
+    /// SQDMULH and SQRDMULH, by element or not (255)
+    Mulh { size: u8, rnd: bool, idx: u8 },
+    /// SQSHL, UQSHL and SQSHLU by an immediate; `from_u`, `to_u`: unsigned
+    ShlSat { size: u8, sh: u8, from_u: bool, to_u: bool },
+    /// CLZ, CLS
+    Lead { sign: bool, size: u8 },
     /// FADDP
     Pairs { sz: u8 },
 }
@@ -34,11 +38,14 @@ fn form(w: u32) -> Option<Form> {
             (0x10 | 0x11, true) | (0x12 | 0x13, _) if es < 2 => {
                 Some(Form::Narrow { size: es as u8, sh: right as u8, rnd: opc5 & 1 == 1, from_u: u && opc5 >= 0x12, to_u: u })
             }
+            (0x0c, true) | (0x0e, _) if es < 3 => Some(Form::ShlSat { size: es as u8, sh: left as u8, from_u: u && opc5 == 0x0e, to_u: u }),
             _ => None,
         };
     }
-    if w & 0x9f3e_0c00 == 0x0e20_0800 && size < 2 {
+    if w & 0x9f3e_0c00 == 0x0e20_0800 && size < 3 {
         return match (bits(16, 12), u) {
+            (0x04, _) => Some(Form::Lead { sign: !u, size }),
+            _ if size == 2 => None,
             (0x12, true) => Some(Form::Narrow { size, sh: 0, rnd: false, from_u: false, to_u: true }),
             (0x14, _) => Some(Form::Narrow { size, sh: 0, rnd: false, from_u: u, to_u: u }),
             _ => None,
@@ -48,12 +55,13 @@ fn form(w: u32) -> Option<Form> {
         return match (opc5, u) {
             (0 | 2 | 4, _) if size < 3 => Some(Form::Halve { op: opc5, u, size }),
             (0x1a, true) if size < 2 && (size == 0 || q == 1) => Some(Form::Pairs { sz: size }),
-            (0x16, true) if size == 1 => Some(Form::Mulh { idx: 255 }),
+            (0x16, _) if size == 1 || size == 2 => Some(Form::Mulh { size, rnd: u, idx: 255 }),
             _ => None,
         };
     }
-    if w & 0xbfc0_f400 == 0x0f40_d000 {
-        return Some(Form::Mulh { idx: (bits(11, 11) << 2 | bits(21, 20)) as u8 });
+    if w & 0xbf00_e400 == 0x0f00_c000 && (size == 1 || size == 2) {
+        let idx = bits(11, 11) << 2 | bits(21, 20);
+        return Some(Form::Mulh { size, rnd: bits(12, 12) == 1, idx: (if size == 1 { idx } else { idx >> 1 }) as u8 });
     }
     None
 }
@@ -418,10 +426,104 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 };
                 self.put(rd, q, r);
             }
-            Form::Mulh { idx } => {
-                let a = self.get(rn, I16X8);
-                let b = if idx == 255 { self.get(rm, I16X8) } else { self.splat_lane(rm & 15, 1, idx) };
-                let r = self.b.ins().sqmul_round_sat(a, b);
+            Form::Mulh { size, rnd, idx } => {
+                let vt = Self::vty(size);
+                let a = self.get(rn, vt);
+                let b = if idx == 255 { self.get(rm, vt) } else { self.splat_lane(if size == 1 { rm & 15 } else { rm }, size, idx) };
+                let r = if size == 1 && rnd {
+                    self.b.ins().sqmul_round_sat(a, b)
+                } else {
+                    // the doubled product's upper half: the product shifted by one bit less
+                    let bits = 8 << size;
+                    let mut half = |fx: &mut Self, hi: bool| {
+                        let (x, y) = (fx.widen(a, size, true, hi), fx.widen(b, size, true, hi));
+                        let p = fx.b.ins().imul(x, y);
+                        if !rnd {
+                            return p;
+                        }
+                        let k = fx.each(size + 1, 1 << (bits - 2));
+                        fx.b.ins().iadd(p, k)
+                    };
+                    let (lo, hi) = (half(self, false), half(self, true));
+                    if size == 1 {
+                        let (lo, hi) = (self.b.ins().sshr_imm(lo, 15), self.b.ins().sshr_imm(hi, 15));
+                        self.b.ins().snarrow(lo, hi)
+                    } else {
+                        let (lo, hi) = (self.b.ins().ushr_imm(lo, 31), self.b.ins().ushr_imm(hi, 31));
+                        let r = self.perm(lo, hi, Self::lanes(2, 4, |i| 2 * i));
+                        let r = self.cast(vt, r);
+                        // -1 times -1 is the only product that doesn't fit; what is there now is the smallest number
+                        let least = self.each(2, 1 << 31);
+                        let both = self.b.ins().icmp(IntCC::Equal, a, b);
+                        let min = self.b.ins().icmp(IntCC::Equal, a, least);
+                        let odd = self.b.ins().band(both, min);
+                        self.b.ins().bxor(r, odd)
+                    }
+                };
+                self.put(rd, q, r);
+            }
+            Form::ShlSat { size, sh, from_u, to_u } => {
+                let vt = Self::vty(size);
+                let mut x = self.get(rn, vt);
+                let bits = 8u32 << size;
+                let most = (1u64 << (if to_u { bits } else { bits - 1 })) - 1;
+                let z = self.each(size, 0);
+                let k = self.each(size, most >> sh);
+                // too large: more than fits, which becomes the largest; the numbers left over are shifted
+                let r = if from_u {
+                    let ok = self.b.ins().umin(x, k);
+                    let ok = self.b.ins().icmp(IntCC::Equal, ok, x);
+                    let over = self.b.ins().bnot(ok);
+                    let v = self.b.ins().ishl_imm(x, sh as i64);
+                    self.b.ins().bor(v, over)
+                } else {
+                    let m = self.each(size, most);
+                    if to_u {
+                        x = self.b.ins().smax(x, z);
+                    }
+                    // (for SQSHLU with no shift every number from 0 on fits; `k` is then -1 as a signed number)
+                    let v = self.b.ins().ishl_imm(x, sh as i64);
+                    if to_u && sh == 0 {
+                        v
+                    } else {
+                        let over = self.b.ins().icmp(IntCC::SignedGreaterThan, x, k);
+                        let v = self.b.ins().bitselect(over, m, v);
+                        if to_u {
+                            v
+                        } else {
+                            let least = self.each(size, 1 << (bits - 1));
+                            let low = self.b.ins().sshr_imm(least, sh as i64);
+                            let under = self.b.ins().icmp(IntCC::SignedGreaterThan, low, x);
+                            self.b.ins().bitselect(under, least, v)
+                        }
+                    }
+                };
+                self.put(rd, q, r);
+            }
+            Form::Lead { sign, size } => {
+                let vt = Self::vty(size);
+                let bits = 8u64 << size;
+                let mut x = self.get(rn, vt);
+                if sign {
+                    let s = self.b.ins().sshr_imm(x, 1);
+                    x = self.b.ins().bxor(x, s);
+                }
+                // every bit below the highest one set, then count the ones
+                for k in [1, 2, 4, 8, 16].into_iter().take_while(|&k| k < bits) {
+                    let s = self.b.ins().ushr_imm(x, k as i64);
+                    x = self.b.ins().bor(x, s);
+                }
+                let x = self.cast(I8X16, x);
+                let mut n = self.b.ins().popcnt(x);
+                n = self.cast(vt, n);
+                for k in [8, 16].into_iter().take_while(|&k| k < bits) {
+                    let s = self.b.ins().ushr_imm(n, k as i64);
+                    n = self.b.ins().iadd(n, s);
+                }
+                let m = self.each(size, 63);
+                let n = self.b.ins().band(n, m);
+                let all = self.each(size, if sign { bits - 1 } else { bits });
+                let r = self.b.ins().isub(all, n);
                 self.put(rd, q, r);
             }
             Form::Pairs { sz } => {
