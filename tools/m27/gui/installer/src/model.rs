@@ -1,7 +1,7 @@
 //! What the installer knows at any moment. The backend threads write it, the UI reads it once per frame, and the
 //! debug port serialises it: one state, three readers.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -330,7 +330,7 @@ pub fn after_beside_text(entry: Option<&BootEntry>) -> String {
 }
 
 /// Where an installation goes on the chosen drive.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Place {
     /// the whole drive, erased
     Whole,
@@ -339,7 +339,7 @@ pub enum Place {
 }
 
 /// A stretch of a drive an installation can go in, in bytes from the start of the drive, on 1 MiB boundaries.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Region {
     pub start: u64,
     pub size: u64,
@@ -504,7 +504,7 @@ impl Disk {
 }
 
 /// Sizes of what the installer puts on the target.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Layout {
     pub esp: u64,
     /// what macOS has in the end

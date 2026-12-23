@@ -14,6 +14,7 @@ pub mod gpt;
 pub mod keymap;
 pub mod model;
 pub mod platform;
+pub mod record;
 pub mod render;
 pub mod runner;
 pub mod screens;
