@@ -347,8 +347,9 @@ fn metal_layer_in_every_build_fix39_only_without_gpu() {
         fs::set_permissions(pkg.join("Library"), fs::Permissions::from_mode(0o700)).unwrap();
     }
     fs::create_dir_all(pay.join("gpu")).unwrap();
-    // build-vulkan.sh's own tar line (GNU tar), uncompressed as payload::metal_layer leaves it
-    let st = std::process::Command::new("tar").args(["-C", pkg.to_str().unwrap(), "--owner=0", "--group=0", "--numeric-owner", "-cf"]).arg(pay.join("gpu/vulkan.tar")).arg(".").status().unwrap();
+    // build-vulkan.sh's own tar line (GNU tar), uncompressed as payload::metal_layer leaves it. A Mac's tar would add the
+    // files' extended attributes as pax headers or ._ files, which GNU tar never writes and the reader refuses.
+    let st = std::process::Command::new("tar").env("COPYFILE_DISABLE", "1").args(["-C", pkg.to_str().unwrap(), "--format=ustar", "--owner=0", "--group=0", "--numeric-owner", "-cf"]).arg(pay.join("gpu/vulkan.tar")).arg(".").status().unwrap();
     assert!(st.success());
     put(&pay, "gpu/AnathemaMetal.bundle/Contents/Info.plist", b"info");
     put(&pay, "gpu/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetal", b"gate");
