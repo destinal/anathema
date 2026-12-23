@@ -109,6 +109,12 @@ public:
 	Id wordPtr(unsigned as, Id wordIndex);
 	Id gep(llvm::GEPOperator *g);
 	Id castInst(llvm::CastInst *c, Id src);
+	Id instructionRaw(llvm::Instruction *in);
+	// a device without shaderFloat16: half values are 32-bit floats holding 16-bit values, rounded after each operation
+	// (SpvBuilder::op turns the conversions into OpQuantizeToF16); their 16 bits are made only where they are seen
+	bool softHalf(llvm::Type *t) const { return !opt.float16 && t->getScalarType()->isHalfTy(); }
+	Id bitcast(Id v, llvm::Type *from, llvm::Type *to);
+	Id floatConst(llvm::Type *scalar, llvm::APFloat v); // the scalar constant, rounded to its type
 	Id convertInt(Id v, llvm::Type *from, llvm::Type *to, bool sign);
 	Id boolToInt(Id v, llvm::Type *t);
 	Id binaryInt(unsigned opcode, llvm::Type *t, Id x, Id y);

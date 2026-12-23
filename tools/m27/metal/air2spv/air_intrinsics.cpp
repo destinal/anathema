@@ -52,9 +52,7 @@ static Id fconst(Translator &T, Type *t, double v)
 {
 	Type *st = t->getScalarType();
 	APFloat af(v);
-	bool lost;
-	af.convert(st->getFltSemantics(), APFloat::rmNearestTiesToEven, &lost);
-	Id c = T.b.cFloatBits(T.mapType(st), af.bitcastToAPInt().getZExtValue());
+	Id c = T.floatConst(st, af);
 	if (auto *vt = dyn_cast<FixedVectorType>(t))
 		return T.b.cComposite(T.mapType(t), std::vector<Id>(vt->getNumElements(), c));
 	return c;
@@ -768,12 +766,12 @@ Id Translator::floatMath(const std::string &op, Type *t, const std::vector<Id> &
 		Type *ity = IntegerType::get(ft->getContext(), ft->getScalarSizeInBits());
 		if (auto *vt = dyn_cast<FixedVectorType>(ft)) ity = FixedVectorType::get(ity, vt->getNumElements());
 		Id I = mapType(ity);
-		Id signX = b.op(spv::OpSLessThan, bt(), {b.op(spv::OpBitcast, I, {xx}), iconst(*this, ity, 0)}); // x < 0 or -0
+		Id signX = b.op(spv::OpSLessThan, bt(), {bitcast(xx, ft, ity), iconst(*this, ity, 0)}); // x < 0 or -0
 		Id zeroY = b.op(spv::OpFOrdEqual, bt(), {y, fconst(*this, ft, 0.0)});
 		Id sgnBit = iconst(*this, ity, 1ull << (ft->getScalarSizeInBits() - 1));
 		auto withSignOfY = [&](Id v) {
-			Id vi = b.op(spv::OpBitcast, I, {v}), yi = b.op(spv::OpBitcast, I, {y});
-			return b.op(spv::OpBitcast, ty(), {b.op(spv::OpBitwiseOr, I, {vi, b.op(spv::OpBitwiseAnd, I, {yi, sgnBit})})});
+			Id vi = bitcast(v, ft, ity), yi = bitcast(y, ft, ity);
+			return bitcast(b.op(spv::OpBitwiseOr, I, {vi, b.op(spv::OpBitwiseAnd, I, {yi, sgnBit})}), ity, ft);
 		};
 		Id nan = b.op(spv::OpLogicalOr, bt(), {b.op(spv::OpIsNan, bt(), {y}), b.op(spv::OpIsNan, bt(), {xx})});
 		Id special = sel(signX, withSignOfY(fconst(*this, ft, M_PI)), withSignOfY(fconst(*this, ft, 0.0)));
@@ -894,7 +892,7 @@ Id Translator::floatMath(const std::string &op, Type *t, const std::vector<Id> &
 			Id odd = both(whole, both(lt(glsl(FAbs, {y}), F(16777216.0)), b.op(spv::OpFOrdNotEqual, bt(), {glsl(Trunc, {h}), h})));
 			Type *ity = IntegerType::get(ft->getContext(), ft->getScalarSizeInBits());
 			if (auto *vt = dyn_cast<FixedVectorType>(ft)) ity = FixedVectorType::get(ity, vt->getNumElements());
-			Id minus = b.op(spv::OpSLessThan, bt(), {b.op(spv::OpBitcast, mapType(ity), {xv}), iconst(*this, ity, 0)});
+			Id minus = b.op(spv::OpSLessThan, bt(), {bitcast(xv, ft, ity), iconst(*this, ity, 0)});
 			p = sel(both(minus, odd), b.op(spv::OpFNegate, ty(), {p}), p);
 			Id bad = both(both(lt(xv, zero), gt(xv, F(-INFINITY))), b.op(spv::OpLogicalNot, bt(), {whole}));
 			p = sel(bad, F(NAN), p);
@@ -946,9 +944,9 @@ Id Translator::floatMath(const std::string &op, Type *t, const std::vector<Id> &
 		Type *it = IntegerType::get(ft->getContext(), w);
 		if (auto *vt = dyn_cast<FixedVectorType>(ft)) it = FixedVectorType::get(it, vt->getNumElements());
 		Id I = mapType(it), sign = iconst(*this, it, 1ull << (w - 1));
-		Id a = b.op(spv::OpBitcast, I, {arg(0)}), c = b.op(spv::OpBitcast, I, {arg(1)});
+		Id a = bitcast(arg(0), ft, it), c = bitcast(arg(1), ft, it);
 		Id r = b.op(spv::OpBitwiseOr, I, {b.op(spv::OpBitwiseAnd, I, {a, b.op(spv::OpNot, I, {sign})}), b.op(spv::OpBitwiseAnd, I, {c, sign})});
-		return b.op(spv::OpBitcast, ty(), {r});
+		return bitcast(r, it, ft);
 	}
 	if (op == "step") return sel(b.op(spv::OpFOrdGreaterThanEqual, bt(), {arg(1), arg(0)}), F(1.0), F(0.0)); // 0 with a NaN
 	if (op == "smoothstep") return glsl(SmoothStep, {arg(0), arg(1), arg(2)});

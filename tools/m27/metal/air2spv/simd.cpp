@@ -220,7 +220,7 @@ Id Translator::simdEmulated(CallInst *ci, const std::string &full, const std::st
 		unsigned w = et->getPrimitiveSizeInBits();
 		if (et->isIntegerTy(1)) return b.op(spv::OpSelect, tU32, {v, b.cU32(1), b.cU32(0)});
 		if (w == 32) return et->isFloatingPointTy() ? b.op(spv::OpBitcast, tU32, {v}) : v;
-		if (w == 16) return b.op(spv::OpUConvert, tU32, {et->isFloatingPointTy() ? b.op(spv::OpBitcast, b.tInt(16), {v}) : v});
+		if (w == 16) return b.op(spv::OpUConvert, tU32, {et->isFloatingPointTy() ? bitcast(v, et, Type::getInt16Ty(et->getContext())) : v});
 		if (w == 8) return b.op(spv::OpUConvert, tU32, {v});
 		throw Unsupported(full + " on " + std::to_string(w) + "-bit values (emulated SIMD-groups)");
 	};
@@ -229,7 +229,7 @@ Id Translator::simdEmulated(CallInst *ci, const std::string &full, const std::st
 		if (et->isIntegerTy(1)) return b.op(spv::OpINotEqual, tBool, {u, b.cU32(0)});
 		if (w == 32) return et->isFloatingPointTy() ? b.op(spv::OpBitcast, mapType(et), {u}) : u;
 		Id n = b.op(spv::OpUConvert, b.tInt(w), {u});
-		return et->isFloatingPointTy() ? b.op(spv::OpBitcast, mapType(et), {n}) : n;
+		return et->isFloatingPointTy() ? bitcast(n, Type::getInt16Ty(et->getContext()), et) : n;
 	};
 	// applies fn(element value, element type) -> element result to each element of argument 0
 	auto perElement = [&](Value *v, std::function<Id(Id, Type *)> fn) -> Id {
@@ -318,10 +318,7 @@ Id Translator::simdEmulated(CallInst *ci, const std::string &full, const std::st
 	auto zeroOf = [&](Type *et) { return b.cNull(mapType(et)); };
 	auto oneOf = [&](Type *et) -> Id {
 		if (!et->isFloatingPointTy()) return b.cInt(mapType(et), 1);
-		APFloat one(1.0);
-		bool lost;
-		one.convert(et->getFltSemantics(), APFloat::rmNearestTiesToEven, &lost);
-		return b.cFloatBits(mapType(et), one.bitcastToAPInt().getZExtValue());
+		return floatConst(et, APFloat(1.0));
 	};
 	auto add = [&](Id a, Id c, Type *et) { return b.op(et->isFloatingPointTy() ? spv::OpFAdd : spv::OpIAdd, mapType(et), {a, c}); };
 	auto mul = [&](Id a, Id c, Type *et) { return b.op(et->isFloatingPointTy() ? spv::OpFMul : spv::OpIMul, mapType(et), {a, c}); };
@@ -329,7 +326,7 @@ Id Translator::simdEmulated(CallInst *ci, const std::string &full, const std::st
 	if (t->getScalarType()->isHalfTy() && (o == "simd_product" || o == "simd_prefix_inclusive_product" || o == "simd_prefix_exclusive_product"))
 		throw Unsupported(full + " on half (emulated)");
 	auto bigOf = [&](Type *et, bool max) -> Id {
-		if (et->isFloatingPointTy()) return b.cFloatBits(mapType(et), APFloat::getInf(et->getFltSemantics(), max).bitcastToAPInt().getZExtValue());
+		if (et->isFloatingPointTy()) return floatConst(et, APFloat::getInf(et->getFltSemantics(), max));
 		unsigned w = et->getIntegerBitWidth();
 		uint64_t v = sgn ? (max ? (1ull << (w - 1)) : ((1ull << (w - 1)) - 1)) : (max ? 0 : (w == 64 ? ~0ull : (1ull << w) - 1));
 		return b.cInt(mapType(et), v);

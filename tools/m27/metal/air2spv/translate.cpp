@@ -235,7 +235,7 @@ bool argumentLayout(const void *bitcode, size_t size, const std::string &entry, 
 
 // ---- the translator ---------------------------------------------------------------------------------------
 
-Translator::Translator(Module &m, Function &f, const Options &o, KernelInfo &ki) : M(m), F(f), DL(m.getDataLayout()), opt(o), info(ki) {}
+Translator::Translator(Module &m, Function &f, const Options &o, KernelInfo &ki) : M(m), F(f), DL(m.getDataLayout()), opt(o), info(ki) { b.softHalf = !o.float16; }
 
 Id Translator::mapType(Type *t)
 {
@@ -257,10 +257,8 @@ Id Translator::mapType(Type *t)
 			throw Unsupported("8/16-bit integer arithmetic without shaderInt8/Int16");
 		id = b.tInt(w);
 	} else if (t->isHalfTy()) {
-		if (!opt.float16)
-			throw Unsupported("half without shaderFloat16");
-		usesHalf = true;
-		id = b.tFloat(16);
+		usesHalf = opt.float16;
+		id = b.tFloat(opt.float16 ? 16 : 32);
 	} else if (t->isFloatTy())
 		id = b.tFloat(32);
 	else if (t->isDoubleTy())
@@ -318,7 +316,7 @@ Id Translator::constant(Constant *c)
 		return b.cInt(mapType(t), ci->getZExtValue());
 	}
 	if (auto *cf = dyn_cast<ConstantFP>(c))
-		return b.cFloatBits(mapType(t), cf->getValueAPF().bitcastToAPInt().getZExtValue());
+		return floatConst(t, cf->getValueAPF());
 	if (isa<ConstantPointerNull>(c))
 		return b.cInt(mapType(t), 0);
 	if (isa<PoisonValue>(c) || isa<UndefValue>(c))
