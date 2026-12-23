@@ -8,6 +8,7 @@ F := -arch x86_64 -mmacosx-version-min=15.0 -O1 -g0 -std=c++17 -fexceptions -fvi
 A := $(patsubst %,$(O)/%.o,spvbuilder translate passes cfg insts intrinsics air_intrinsics simd graphics textures)
 M := $(patsubst %,$(O)/m_%.o,calltimes twin vk object device buffer argenc pipeline queue sync reflection formats texture render)
 FW := -framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework QuartzCore -framework CoreGraphics
+CI := -framework CoreImage -framework CoreVideo
 all: $(R)/libanametal.dylib $(R)/mtlref $(R)/mtlref-native
 $(O)/%.o: $(S)/air2spv/%.cpp
 	@clang++ $(F) -c $< -o $@
@@ -18,9 +19,9 @@ $(R)/libanametal.dylib: $(A) $(M)
 	@ls -la $@
 H := $(wildcard $(S)/harness/mtlref*.m)
 $(R)/mtlref: $(H) $(S)/harness/mtlref.h
-	@clang -arch x86_64 -fobjc-arc -O1 -w -o $@ $(H) $(FW)
+	@clang -arch x86_64 -fobjc-arc -O1 -w -o $@ $(H) $(FW) $(CI)
 $(R)/mtlref-native: $(H) $(S)/harness/mtlref.h
-	@clang -arch arm64 -fobjc-arc -O1 -w -o $@ $(H) $(FW)
+	@clang -arch arm64 -fobjc-arc -O1 -w -o $@ $(H) $(FW) $(CI)
 -include $(A:.o=.d) $(M:.o=.d)
 cli: $(R)/air2spv
 $(R)/air2spv: $(A) $(S)/air2spv/cli.cpp

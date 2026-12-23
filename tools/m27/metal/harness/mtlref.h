@@ -35,3 +35,4 @@ void fillFmt(const struct fmt *f, void *p, size_t texels, uint32_t seed);
 void texGroups(void);
 void drawGroups(void);
 void computeGroups(void);
+void ciGroups(void);

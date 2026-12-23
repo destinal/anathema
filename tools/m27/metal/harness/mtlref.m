@@ -232,6 +232,7 @@ int main(int argc, char **argv)
 		texGroups();
 		drawGroups();
 		computeGroups();
+		ciGroups();
 		printf("# end %d\n", gNo + 1);
 		return 0;
 	}
