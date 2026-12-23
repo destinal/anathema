@@ -58,6 +58,7 @@ here. What is asked, and about what:
 | mmap with MAP_JIT | dynamic-code-generation | no subject; the caller sees EINVAL, as there. Other executable anonymous memory is not asked |
 | stat (not fstat) | file-read-metadata | the file |
 | readlink, and each lookup that follows a link | file-read-metadata | the link itself |
+| getattrlist | file-read-metadata | the file; the files of a getattrlistbulk are not asked about (the directory's open was) |
 
 `sysctl security.mac.sandbox.ops` counts, per operation, how often it was asked, how often the profile allows it whatever
 it is about (then nothing is fetched), how often the answer was no, and the time the asking took.
