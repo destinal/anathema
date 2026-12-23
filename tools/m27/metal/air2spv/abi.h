@@ -83,6 +83,10 @@ struct ana_args {
 // A sampler with pixel coordinates has ANA_SAMPLER_PIXEL set: Vulkan forbids texel offsets with unnormalized
 // coordinates (Intel's hardware samples nothing then), so the shader adds the offset to the coordinates instead.
 #define ANA_SAMPLER_PIXEL 0x80000000u
+// A sampler without a mip filter has ANA_SAMPLER_NOMIP set: its one level is a maxLod of 0.25 in Vulkan, and a MinLod
+// above that is undefined there (AMD's GPUs read the clamped level; Metal reads level 0), so the shader drops it.
+#define ANA_SAMPLER_NOMIP 0x40000000u
+#define ANA_SAMPLER_FLAGS (ANA_SAMPLER_PIXEL | ANA_SAMPLER_NOMIP)
 #define ANA_STORAGE_INDEX 0x00ffffffu
 #define ANA_STORAGE_LEVELS_SHIFT 24 // 4 bits: the view's levels - 1; writes to a level past them go nowhere
 #define ANA_STORAGE_ALPHA 0x10000000u // A8Unorm kept as R8: writes store alpha in red

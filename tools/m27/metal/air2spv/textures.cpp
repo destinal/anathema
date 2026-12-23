@@ -300,7 +300,7 @@ Id Translator::loadSampler(Id handle, uint32_t variant, bool nonUniform)
 		b.name(samplerVar, "ana_samplers");
 		interface.push_back(samplerVar);
 	}
-	Id idx = b.op(spv::OpIAdd, tU32, {b.op(spv::OpBitwiseAnd, tU32, {b.op(spv::OpUConvert, tU32, {handle}), b.cU32(~ANA_SAMPLER_PIXEL)}), b.cU32(variant)});
+	Id idx = b.op(spv::OpIAdd, tU32, {b.op(spv::OpBitwiseAnd, tU32, {b.op(spv::OpUConvert, tU32, {handle}), b.cU32(~ANA_SAMPLER_FLAGS)}), b.cU32(variant)});
 	Id ptr = b.op(spv::OpAccessChain, b.tPtr(spv::StorageClassUniformConstant, ts), {samplerVar, idx});
 	Id s = b.op(spv::OpLoad, ts, {ptr});
 	if (nonUniform) {
@@ -789,6 +789,8 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 			if (!opt.minLod)
 				throw Unsupported("min_lod_clamp without shaderResourceMinLod");
 			b.capability(spv::CapabilityMinLod);
+			Id flat = b.op(spv::OpINotEqual, b.tBool(), {b.op(spv::OpBitwiseAnd, tU32, {b.op(spv::OpUConvert, tU32, {smp}), b.cU32(ANA_SAMPLER_NOMIP)}), b.cU32(0)});
+			minLod = b.op(spv::OpSelect, f32, {flat, b.cFloatBits(f32, 0), minLod});
 		}
 	}
 	if (!gather && !tn.grad) {

@@ -127,7 +127,10 @@ static VkSamplerAddressMode addressMode(MTLSamplerAddressMode m, bool &border)
 {
 	AnaVk::get()->giveSlot(2, _slot); // the VkSamplers stay in the device's cache
 }
-- (uint32_t)slot { return _desc.normalizedCoordinates ? _slot : _slot | ANA_SAMPLER_PIXEL; } // as the shaders want it (abi.h)
+- (uint32_t)slot // as the shaders want it (abi.h)
+{
+	return _slot | (_desc.normalizedCoordinates ? 0 : ANA_SAMPLER_PIXEL) | (_desc.mipFilter == MTLSamplerMipFilterNotMipmapped ? ANA_SAMPLER_NOMIP : 0);
+}
 - (uint32_t)slotWithLodMin:(float)lo max:(float)hi
 {
 	if (lo == _desc.lodMinClamp && hi == _desc.lodMaxClamp)
