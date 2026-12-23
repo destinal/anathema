@@ -166,6 +166,58 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         out
     }
 
+    /// rint_cur for a whole vector: `nearest` would round to even whatever rounding mode the program has set
+    fn rint_whole(&mut self, a: Value) -> Value {
+        let t = self.b.func.dfg.value_type(a);
+        let (it, big, sign) = if t == F32X4 { (I32X4, 0x4b00_0000, 1 << 31) } else { (I64X2, 0x4330_0000_0000_0000, 1 << 63) };
+        let half = |v: u64| if t == F32X4 { v | v << 32 } else { v };
+        let (big, sign) = (self.vconst([half(big); 2]), self.vconst([half(sign); 2]));
+        let (big, sign, bits) = (self.cast(it, big), self.cast(it, sign), self.cast(it, a));
+        let sgn = self.b.ins().band(bits, sign);
+        let s = self.b.ins().bor(big, sgn);
+        let (s, bigf) = (self.cast(t, s), self.cast(t, big));
+        let r = self.b.ins().fadd(a, s);
+        let r = self.b.ins().fsub(r, s);
+        let r = self.b.ins().fabs(r);
+        let r = self.cast(it, r);
+        let r = self.b.ins().bor(r, sgn);
+        // numbers from 2^23 (2^52) on are integers and stay; a NaN takes the sum, which made it a quiet one
+        let ax = self.b.ins().fabs(a);
+        let large = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, ax, bigf);
+        let large = self.cast(it, large);
+        let r = self.b.ins().bitselect(large, bits, r);
+        self.cast(t, r)
+    }
+
+    /// The unsigned conversion from the signed one, `s`. (Cranelift's own takes 2^31 away from every lane, which rounds, so
+    /// its result depends on the rounding mode the program has set.)
+    fn cvtzu_whole(&mut self, a: Value, s: Value) -> Value {
+        let (big, zero, top) = (self.vconst([0x4f00_0000_4f00_0000; 2]), self.vconst([0; 2]), self.vconst([0x8000_0000_8000_0000; 2]));
+        let (big, zero, top) = (self.cast(F32X4, big), self.cast(I32X4, zero), self.cast(I32X4, top));
+        let low = self.b.ins().smax(s, zero);
+        // from 2^31 on the difference is exact
+        let d = self.b.ins().fsub(a, big);
+        let high = self.b.ins().fcvt_to_sint_sat(I32X4, d);
+        let high = self.b.ins().bxor(high, top);
+        let large = self.b.ins().fcmp(FloatCC::GreaterThanOrEqual, a, big);
+        let large = self.cast(I32X4, large);
+        self.b.ins().bitselect(large, high, low)
+    }
+    /// The larger or smaller lanes of vectors without a NaN. (Cranelift's own ends in x - 0, which is -0 for +0 when the
+    /// program has set rounding down.) The two orders give the same but for zeros of different signs: +0 is the larger.
+    fn max_whole(&mut self, max: bool, a: Value, b: Value) -> Value {
+        let t = self.b.func.dfg.value_type(a);
+        let it = if t == F32X4 { I32X4 } else { I64X2 };
+        let mut pick = |x: Value, y: Value| {
+            let c = self.b.ins().fcmp(if max { FloatCC::LessThan } else { FloatCC::GreaterThan }, x, y);
+            let (c, x, y) = (self.cast(it, c), self.cast(it, x), self.cast(it, y));
+            self.b.ins().bitselect(c, y, x)
+        };
+        let (x, y) = (pick(a, b), pick(b, a));
+        let r = if max { self.b.ins().band(x, y) } else { self.b.ins().bor(x, y) };
+        self.cast(t, r)
+    }
+
     /// Vector FP operations that vfp_whole leaves over. None: lane by lane.
     pub(super) fn fp_whole(&mut self, op: FOp, sz: u8, n: u8, rd: u8, rn: u8, rm: u8, idx: u8) -> Option<()> {
         if n < 2 || idx != 255 || (n as u32) << (sz + 2) < 8 {
@@ -174,6 +226,12 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         let q = (n as u32) << (sz + 2) == 16;
         let vt = if sz == 0 { F32X4 } else { F64X2 };
         let it = if sz == 0 { I32X4 } else { I64X2 };
+        // the whole-vector forms of these don't raise what arm64 raises for a NaN (invalid: converting any NaN, yes;
+        // the larger or smaller of a number and a quiet NaN, no)
+        // What is in the upper half of a register that isn't used raises flags too.
+        if self.lf.p.fpflags && (!q || matches!(op, FOp::Cvtzs | FOp::Cvtzu | FOp::Max | FOp::Min | FOp::Maxnm | FOp::Minnm)) {
+            return None;
+        }
         let r = match op {
             FOp::Eqz | FOp::Gtz | FOp::Gez | FOp::Ltz | FOp::Lez => {
                 let a = self.get(rn, vt);
@@ -195,7 +253,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             }
             FOp::FrintX => {
                 let a = self.get(rn, vt);
-                self.b.ins().nearest(a)
+                self.rint_whole(a)
             }
             FOp::Scvtf | FOp::Ucvtf if sz == 0 => {
                 let a = self.get(rn, it);
@@ -203,13 +261,14 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             }
             FOp::Cvtzs | FOp::Cvtzu if sz == 0 => {
                 let a = self.get(rn, vt);
-                if op == FOp::Cvtzs { self.b.ins().fcvt_to_sint_sat(it, a) } else { self.b.ins().fcvt_to_uint_sat(it, a) }
+                let r = self.b.ins().fcvt_to_sint_sat(it, a);
+                if op == FOp::Cvtzs { r } else { self.cvtzu_whole(a, r) }
             }
             // which NaN comes out differs from the scalar forms', so a NaN goes to those
             FOp::Max | FOp::Min | FOp::Maxnm | FOp::Minnm => {
                 let (a, b) = (self.get(rn, vt), self.get(rm, vt));
                 let max = matches!(op, FOp::Max | FOp::Maxnm);
-                let fast = if max { self.b.ins().fmax(a, b) } else { self.b.ins().fmin(a, b) };
+                let fast = self.max_whole(max, a, b);
                 let odd = self.b.ins().fcmp(FloatCC::Unordered, a, b);
                 let odd = self.b.ins().vany_true(odd);
                 self.unless(odd, fast, |fx| {
