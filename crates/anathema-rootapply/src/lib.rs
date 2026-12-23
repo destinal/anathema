@@ -13,7 +13,6 @@ pub use tree::{Data, Inode, MemFs, Meta, Node, Tree};
 
 const NECP: &[u8] = include_bytes!("../data/necp.plist");
 const NETDETECT: &[u8] = include_bytes!("../data/netdetect.plist");
-const MENUBAR: &[u8] = include_bytes!("../data/MenuBar.plist");
 const FUSEBOARD: &[u8] = include_bytes!("../data/FuseBoard.plist");
 // apply.sh takes these two from next to itself (see anathema-bootfix.sh for what the job does at boot)
 const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
@@ -591,12 +590,17 @@ impl Applier {
         self.t.chmod(&p, 0o600);
         say(&format!("fix37: {u} password set, uuid {uuid}"));
 
-        say("== fix39: CoreDisplay IOPresentment off");
-        let cd = "/Library/Preferences/com.apple.CoreDisplay";
-        self.defaults(cd, "useIOP", Value::Boolean(false))?;
-        self.defaults(cd, "useIOP_onIG", Value::Boolean(false))?;
-        self.t.chmod(&format!("{cd}.plist"), 0o644);
-        self.t.chown(&format!("{cd}.plist"), 0, 0);
+        // a --gpu payload (gpu/iop): IOPresentment stays on, for the display pipe
+        if self.pay.join("gpu/iop").is_file() {
+            say("== fix39 left out (--gpu: IOPresentment stays on)");
+        } else {
+            say("== fix39: CoreDisplay IOPresentment off");
+            let cd = "/Library/Preferences/com.apple.CoreDisplay";
+            self.defaults(cd, "useIOP", Value::Boolean(false))?;
+            self.defaults(cd, "useIOP_onIG", Value::Boolean(false))?;
+            self.t.chmod(&format!("{cd}.plist"), 0o644);
+            self.t.chown(&format!("{cd}.plist"), 0, 0);
+        }
 
         // .AppleSetupDone stays removed: WindowServer then lets windows order in before login, and
         // loginwindow still finds the local user, so no Setup Assistant runs
@@ -760,12 +764,8 @@ impl Applier {
         self.t.write_bytes(np, NETDETECT, 0o644, 0, Some(0))?;
         say(&format!("installed {}", rel(np)));
 
-        say("== fix273mb: legacy menu bar");
         let ff = "/Library/Preferences/FeatureFlags/Domain";
         self.t.mkdir_p(ff)?;
-        self.t.write_bytes(&format!("{ff}/MenuBar.plist"), MENUBAR, 0o644, 0, Some(0))?;
-        say(&format!("installed {}/MenuBar.plist", rel(ff)));
-
         // 27.3 turns enable_skybridge on, so WindowServer calls FUSBBeginTrackingProcess on its main thread for every
         // new client, blocking on a synchronous runningboardd lookup (up to 6.8 s stalls on real hardware).
         say("== fix273sb: SkyBridge off (FuseBoard/enable_skybridge)");
@@ -854,8 +854,70 @@ impl Applier {
             }
         }
 
+        // the Metal layer: the Vulkan package (Venus, lavapipe, the Khronos loader and its manifests in
+        // /usr/local/share/vulkan, where the loader looks) and the Metal bundle, root-owned
+        let gpu = pay.join("gpu");
+        if gpu.join("vulkan.tar").is_file() {
+            say("== metal: the Vulkan package and the Metal layer (AnathemaMetal.bundle)");
+            let n = self.untar_root(&gpu.join("vulkan.tar"))?;
+            say(&format!("metal: {n} entries of the Vulkan package"));
+            let b = gpu.join("AnathemaMetal.bundle");
+            let dir = "/System/Library/Extensions/AnathemaMetal.bundle";
+            let mut files = Vec::new();
+            files_under(&b, "", &mut files)?;
+            for r in files {
+                let exec = r.starts_with("Contents/MacOS/") || r.ends_with(".dylib");
+                self.t.place(&format!("{dir}/{r}"), if exec { 0o755 } else { 0o644 }, 0, Some(0), Content::Copy(b.join(&r)))?;
+            }
+            self.t.chown_r(dir, 0, 0);
+        }
+
         say("apply done");
         Ok(())
+    }
+
+    /// A tar (ustar, GNU long names) unpacked at /: files and directories root:wheel with the archive's modes,
+    /// symbolic links as they are. The number of entries.
+    fn untar_root(&mut self, tar: &Path) -> Result<usize> {
+        let d = fs::read(tar).with_context(|| format!("reading {}", tar.display()))?;
+        let oct = |b: &[u8]| -> Result<u64> {
+            let s = std::str::from_utf8(b)?.trim_matches(|c: char| c == '\0' || c == ' ');
+            Ok(if s.is_empty() { 0 } else { u64::from_str_radix(s, 8)? })
+        };
+        let cstr = |b: &[u8]| String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]).into_owned();
+        let (mut at, mut n, mut long) = (0usize, 0usize, None::<String>);
+        while at + 512 <= d.len() && d[at..at + 512].iter().any(|&c| c != 0) {
+            let h = &d[at..at + 512];
+            let size = oct(&h[124..136])? as usize;
+            let body = d.get(at + 512..at + 512 + size).context("tar entry runs past the end")?;
+            at += 512 + size.div_ceil(512) * 512;
+            let name = match long.take() {
+                Some(l) => l,
+                None if &h[257..262] == b"ustar" && h[345] != 0 => format!("{}/{}", cstr(&h[345..500]), cstr(&h[..100])),
+                None => cstr(&h[..100]),
+            };
+            let p = format!("/{}", name.trim_start_matches("./").trim_end_matches('/'));
+            let mode = (oct(&h[100..108])? & 0o7777) as u32;
+            match h[156] {
+                b'L' => long = Some(cstr(body)),
+                // a folder the system already has (/Library, /usr) keeps its own owner and mode
+                b'5' if p != "/" && !self.t.is_dir(&p) => {
+                    self.t.mkdir_p(&p)?;
+                    self.t.chmod(&p, mode);
+                    self.t.chown(&p, 0, 0);
+                }
+                b'5' => {}
+                b'2' => self.t.symlink(&p, &cstr(&h[157..257]))?,
+                b'0' | 0 => {
+                    self.t.place(&p, mode, 0, Some(0), Content::Bytes(body.to_vec()))?;
+                }
+                t => bail!("{}: tar entry type {:?} is not unpacked here", tar.display(), t as char),
+            }
+            if h[156] != b'L' {
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     /// The bundle (its translated programs are already in from the aot list), install.json, the updater's folders
@@ -967,7 +1029,7 @@ mod embedded_tests {
 
     #[test]
     fn embedded_files_have_unix_line_endings() {
-        for b in [super::NECP, super::NETDETECT, super::MENUBAR, super::FUSEBOARD] {
+        for b in [super::NECP, super::NETDETECT, super::FUSEBOARD] {
             assert!(!b.contains(&b'\r'));
         }
     }

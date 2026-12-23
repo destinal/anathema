@@ -771,6 +771,15 @@ fn real_main() -> Result<(), String> {
     }
     // typed entries: ObjC methods whose signature the register mapping can't carry
     let mtypes = objc::method_types(&m);
+    // M27AOT_OBJC_LOG=1: the typed methods that only the method-list scan finds (no class or category names them)
+    if std::env::var_os("M27AOT_OBJC_LOG").is_some() {
+        let named = objc::named_method_types(&m);
+        for (imp, enc, sel) in objc::unnamed_method_lists(&m) {
+            if !named.contains_key(&imp) && objc::needs_typed(&enc) {
+                eprintln!("m27aot-objc: {imp:#x} {sel} {enc}");
+            }
+        }
+    }
     let typed = |s: &u64| mtypes.get(s).is_some_and(|enc| objc::needs_typed(enc));
 
     // Lift.

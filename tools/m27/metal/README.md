@@ -30,7 +30,10 @@ without the plugin:
   host's lavapipe through Venus), or none it can use, every process is turned away and WindowServer tells the kernel
   (AnathemaVirtGPU selector `ANVGPU_METAL_CPU`) to take the plugin and the pipes off for the boot. CoreDisplay opens
   the display pipes before it asks for a Metal device, so that first WindowServer exits once and launchd starts one
-  that finds neither: the desktop is composited in software, as with `anametal=0`.
+  that finds neither: the desktop is composited in software, as with `anametal=0`. Where this bundle is not installed
+  at all (the installer's systems, pipeline builds without it), no gate runs: AnathemaGA looks for it when the first
+  display-pipe client opens and, without it, takes the plugin and the pipes off itself before WindowServer holds a
+  pipe (no restart).
 - `anametal=1`: only processes that opt in (`ANATHEMA_METAL=1` in their environment, or their name in that plist's
   array `Processes`), on any Vulkan device, lavapipe included. The desktop's own processes never get it.
 - `anametal=2`: every process, on any Vulkan device, except those named under `Never` or started with `ANATHEMA_METAL=0`.
@@ -49,6 +52,14 @@ picks lavapipe where both are there.
       VULKAN_LOADER_DIR=<its OUT>/pkg/Library/Anathema/Vulkan/lib tools/m27/metal/build-macos.sh
 
 Output: `out-macos/AnathemaMetal.bundle` (copy to `/System/Library/Extensions` in the guest) and the test programs.
+
+What ships: `tools/m27/metal/assets.sh DIR` runs both and puts `AnathemaMetal.bundle` and
+`anathema-vulkan-macos-x86_64.tar.gz` (about 12 MB and 23 MB, licence texts inside) into an assets folder.
+`anathema-core build` installs them in every system whose assets have them: the bundle in `/System/Library/Extensions`,
+the package at `/` (`/Library/Anathema/Vulkan`, and the loader's manifests in `/usr/local/share/vulkan`, where it looks).
+The GUI installer image takes them from its bundle or `tools/m27/gui/image/build.sh --metal DIR`. With a hardware Vulkan
+device processes get Metal; on a CPU device or none the gate turns Metal and the display pipes off for the boot
+(software desktop). WindowServer composites with Metal only in a `build --gpu` image (IOPresentment on).
 
 ## Tests
 

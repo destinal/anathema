@@ -900,7 +900,7 @@ typedef struct tentry {
     asig *sig;
 } tentry;
 
-enum { P_GENERIC, P_TYPED, P_VAINT, P_VAFMT, P_VACFMT, P_RETEXT, P_TAKESVA, P_MAYFMT };
+enum { P_GENERIC, P_TYPED, P_VAINT, P_VAFMT, P_VACFMT, P_RETEXT, P_TAKESVA, P_MAYFMT, P_GETIMP };
 typedef struct plan {
     u64 cls, sel;
     int kind;
@@ -975,7 +975,8 @@ static void maybe_fmt(plan *p, const char *sel, const char *enc) {
     p->b = *last == '@';
 }
 
-static plan *make_plan(u64 cls, u64 sel) {
+/* The plan of a method: of class cls and selector sel, or m itself when the caller has that (cls may then be 0). */
+static plan *make_plan(u64 cls, u64 sel, void *m) {
     static void *(*getClassMethodish)(u64, u64);
     static const char *(*typeenc)(void *);
     static const char *(*selname)(u64);
@@ -989,6 +990,11 @@ static plan *make_plan(u64 cls, u64 sel) {
     p->sel = sel;
     p->kind = P_GENERIC;
     const char *sn = selname ? selname(sel) : NULL;
+    if (sn && (!strcmp(sn, "methodForSelector:") || !strcmp(sn, "instanceMethodForSelector:"))) {
+        p->kind = P_GETIMP;
+        p->a = sn[0] == 'i';
+        return p;
+    }
     const varsel *vs = sn ? find_class_varsel(cls, sn) : NULL;
     if (!vs && sn) vs = find_varsel(sn);
     if (vs) {
@@ -997,7 +1003,7 @@ static plan *make_plan(u64 cls, u64 sel) {
         p->b = vs->fmt ? 1 + vs->fmt : 0;
         return p;
     }
-    void *m = (cls && getClassMethodish) ? getClassMethodish(cls, sel) : NULL;
+    if (!m && cls && getClassMethodish) m = getClassMethodish(cls, sel);
     const char *enc = m ? typeenc(m) : NULL;
     if (enc && strstr(enc, "{__va_list_tag=")) {
         /* a va_list parameter (initWithFormat:arguments: and friends): the arm one is a pointer to the
@@ -1034,7 +1040,7 @@ static plan *get_plan(u64 cls, u64 sel) {
     pthread_mutex_lock(&plan_lock);
     for (plan *p = buckets[h]; p; p = p->next)
         if (p->cls == cls && p->sel == sel) { pthread_mutex_unlock(&plan_lock); return p; }
-    plan *p = make_plan(cls, sel);
+    plan *p = make_plan(cls, sel, NULL);
     p->next = buckets[h];
     __atomic_store_n(&buckets[h], p, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&plan_lock);
@@ -1044,6 +1050,83 @@ static plan *get_plan(u64 cls, u64 sel) {
 static void ret_ext(cpu_t *c, const aty *t) {
     if (t->size == 1) c->x[0] = t->sgn ? (u64)(u32)(i32)(i8)c->x[0] : (u64)(u8)c->x[0];
     else if (t->size == 2) c->x[0] = t->sgn ? (u64)(u32)(i32)(i16)c->x[0] : (u64)(u16)c->x[0];
+}
+
+/* Methods that arm code calls through their IMP: a method swizzle calls the implementation it replaced, which is x86 code
+ * with nothing at the call (`ldr x3, [x20]; blr x3`) that tells its arguments, and no name dladdr knows. So the plan is kept
+ * from where the program got the IMP (aot_get_imp), for every IMP that a plain call would not do for. MenuBarAgent's block
+ * for -[NSViewBackingLayer setTransform:] calls AppKit's: that read its 128-byte matrix from x6, x7 and the arm stack, two
+ * words off, WindowServer could not invert it and drew no menu bar. */
+#define NIMP 256
+typedef struct impent { u64 imp; plan *p; struct impent *next; } impent;
+static impent *imps[NIMP];
+static unsigned imp_slot(u64 imp) { return (unsigned)((imp >> 4) * 2654435761u >> 16) % NIMP; }
+static impent *imp_find(u64 imp) {
+    for (impent *e = __atomic_load_n(&imps[imp_slot(imp)], __ATOMIC_ACQUIRE); e; e = e->next)
+        if (e->imp == imp) return e;
+    return NULL;
+}
+
+/* The IMP in x0, just returned by its getter. Finding its method can run arm code of this image (+resolveInstanceMethod:)
+ * on this cpu_t: x0 is put back. */
+static void imp_note(cpu_t *c, u64 cls, u64 sel, void *m) {
+    u64 imp = c->x[0];
+    /* the forwarder stands for methods of every type */
+    static u64 fwd;
+    if (!__atomic_load_n(&fwd, __ATOMIC_RELAXED)) {
+        u64 f = (u64)dlsym(RTLD_DEFAULT, "_objc_msgForward");
+        __atomic_store_n(&fwd, f ? f : 1, __ATOMIC_RELAXED);
+    }
+    if (!imp || !sel || imp == __atomic_load_n(&fwd, __ATOMIC_RELAXED) || aot_is_entry(imp)) return;
+    plan *p = make_plan(cls, sel, m);
+    c->x[0] = imp;
+    pthread_mutex_lock(&plan_lock);
+    impent *e = imp_find(imp);
+    if (e) __atomic_store_n(&e->p, p, __ATOMIC_RELEASE); /* a freed block trampoline comes back for another method */
+    else if (p->kind != P_GENERIC && (e = malloc(sizeof *e))) {
+        impent **h = &imps[imp_slot(imp)];
+        *e = (impent){ imp, p, *h };
+        __atomic_store_n(h, e, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&plan_lock);
+}
+
+/* The imports that give a program an IMP. how: 0 class_getMethodImplementation(cls, sel), 1 method_getImplementation(m),
+ * 2 method_setImplementation(m, imp) and 3 class_replaceMethod(cls, sel, imp, types), which return the former one. */
+void aot_get_imp(cpu_t *c, u64 target, u32 how) {
+    u64 cls = c->x[0], sel = c->x[1];
+    void *m = NULL;
+    if (how == 1 || how == 2) {
+        static u64 (*getname)(u64);
+        if (!getname) getname = rt_sym("method_getName");
+        m = (void *)cls;
+        cls = 0;
+        sel = m ? getname((u64)m) : 0;
+    }
+    aot_call_generic(c, target);
+    imp_note(c, cls, sel, m);
+}
+
+static void run_plan(cpu_t *c, u64 target, u64 stret_target, plan *p);
+
+/* A call through a pointer: made here (1) if the target is such an IMP. */
+int aot_call_imp(cpu_t *c, u64 target) {
+    impent *e = imp_find(target);
+    if (!e) return 0;
+    /* a block of this image behind an imp_implementationWithBlock trampoline: called straight, as aot_msgsend does */
+    static u64 (*getblock)(u64);
+    if (!getblock) getblock = rt_sym("imp_getBlock");
+    u64 b = getblock ? getblock(target) : 0;
+    void (*fn)(cpu_t *, u32);
+    u32 entry;
+    if (b && aot_find_fn(*(u64 *)(b + 16) /* Block_layout.invoke */, &fn, &entry)) {
+        c->x[1] = c->x[0];
+        c->x[0] = b;
+        fn(c, entry);
+        return 1;
+    }
+    run_plan(c, target, target, __atomic_load_n(&e->p, __ATOMIC_ACQUIRE));
+    return 1;
 }
 
 /* objc_msgSend (sup 0), objc_msgSendSuper2 (1) and objc_msgSendSuper (2) from lifted code. The supers get an
@@ -1131,7 +1214,20 @@ void aot_msgsend(cpu_t *c, u64 target, u64 stret_target, int sup) {
         own_fn(c, own_entry);
         return;
     }
+    run_plan(c, target, stret_target, p);
+}
+
+/* Call an x86 method (through objc_msgSend, or its IMP itself) the way its plan says. */
+static void run_plan(cpu_t *c, u64 target, u64 stret_target, plan *p) {
     switch (p->kind) {
+    case P_GETIMP: {
+        static u64 (*getclass)(u64);
+        if (!getclass) getclass = rt_sym("object_getClass");
+        u64 cls = p->a ? c->x[0] : getclass(c->x[0]), sel = c->x[2];
+        aot_call_generic(c, target);
+        imp_note(c, cls, sel, NULL);
+        return;
+    }
     case P_GENERIC:
         aot_call_generic(c, target);
         return;

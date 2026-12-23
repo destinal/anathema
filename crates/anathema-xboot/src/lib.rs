@@ -12,6 +12,7 @@ pub mod hwdump;
 pub mod macho;
 pub mod patches;
 pub mod platform_uuid;
+pub mod rebar;
 pub mod report;
 pub mod s3;
 pub mod tco;

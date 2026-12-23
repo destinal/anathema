@@ -424,6 +424,8 @@ for macOS guests; no source of theirs is in this repository except our patches t
 - LLVM 23.1.5 (https://llvm.org), Apache-2.0 WITH LLVM-exception, linked statically into lavapipe.
 
 The package carries their licence texts in `/Library/Anathema/Vulkan/LICENSES`; a copy of the package must keep them.
+Every system anathema-core builds from assets that have the package and the Metal bundle (`tools/m27/metal/assets.sh`)
+installs both, and the GUI installer image carries both in its assets, licence texts included.
 
 ## LLVM and SPIRV-Headers in the Metal layer (tools/m27/metal)
 

@@ -19,7 +19,8 @@ WebKit CFNetwork DiskArbitration ServiceManagement OpenDirectory LocalAuthentica
 NaturalLanguage AVKit IOBluetooth ScreenCaptureKit CoreSpotlight UniformTypeIdentifiers
 UserNotifications Quartz PDFKit ColorSync OSLog Speech MediaPlayer""".split()
 UMBRELLA = {"IOKit": "IOKitLib"}
-HEADERS = ["objc/runtime.h", "objc/message.h", "dispatch/dispatch.h", "mach/mach.h", "sys/stat.h", "math.h", "stdlib.h", "simd/simd.h"]
+HEADERS = ["objc/runtime.h", "objc/message.h", "dispatch/dispatch.h", "mach/mach.h", "sys/stat.h", "math.h", "stdlib.h", "simd/simd.h",
+           "CommonCrypto/CommonCrypto.h"]
 
 
 NARROW = {"c": 1, "C": 1, "B": 1, "s": 2, "S": 2, "i": 4, "I": 4, "f": 4}

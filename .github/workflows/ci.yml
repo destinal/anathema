@@ -182,6 +182,10 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: tools/m27/kext/AnathemaAccel
         run: clang++ -std=gnu++17 -Wall -Wextra -Werror test.cpp -o "$RUNNER_TEMP/accel-test" && "$RUNNER_TEMP/accel-test"
+      - name: Test the display pipe's busy marks
+        if: runner.os == 'Linux'
+        working-directory: tools/m27/kext/AnathemaFB
+        run: clang++ -std=gnu++17 -Wall -Wextra -Werror busymarks_test.cpp -o "$RUNNER_TEMP/busy-test" && "$RUNNER_TEMP/busy-test"
       - name: Updater (signed ESP updates)
         if: runner.os != 'Windows'
         run: cargo test --locked -p anathema-update

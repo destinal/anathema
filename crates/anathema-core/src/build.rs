@@ -28,6 +28,11 @@ pub struct Ctx {
     /// `--test-vm` (test machines only): the headless kexts, the boot marker and nocry-adbd, an unauthenticated
     /// root shell (assets/nocry-adbd)
     pub test_vm: bool,
+    /// `--gpu` (opt-in, QEMU's virtio-gpu 3D only): WindowServer composites with Metal through the display pipes.
+    /// IOPresentment stays on (no fix39, no fix40) and the CoreDisplay vendor byte patch goes in; the Metal layer itself
+    /// is in every build whose assets have it. The patch changes Apple's signed shared cache (signed again ad hoc, as the
+    /// other cache patches are).
+    pub gpu: bool,
 }
 
 /// Every build records this instead of the clock (a file that still has Apple's own mtime keeps it).
@@ -197,6 +202,7 @@ pub fn run(a: &Args) -> Result<()> {
         aot_backend: a.opt("aot-backend").unwrap_or(root::BACKENDS[0]).to_string(),
         aot_glue: String::new(),
         test_vm: a.flag("test-vm"),
+        gpu: a.flag("gpu"),
     };
     let mut ctx = ctx;
     ctx.clang = a.path("clang").or_else(|| Some(ctx.assets.join("clang").join("bin").join(executable("clang"))).filter(|p| p.is_file()));
@@ -425,6 +431,20 @@ pub fn run(a: &Args) -> Result<()> {
     let companion_build = crate::rt::commit(&ctx.assets.join("rt"));
     let companion_stamp = format!("{} {companion_build}", fingerprint(&companion));
     let root_params = format!("r{ROOT_REV} {account_stamp} {} {deterministic} {installer_stamp} {companion_stamp}{}{}", if from_entries { "entries" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
+    // the Metal layer goes into every system whose assets have it (the installers' do); without it apps get no Metal
+    let metal = payload::has_metal_layer(&ctx.assets);
+    if !metal {
+        ev::log(&format!("no Metal layer in the assets (assets/{} and assets/{}): the system gets no Metal", payload::GPU_VULKAN, payload::GPU_METAL));
+    }
+    let root_params = if metal { format!("{root_params} metal {} {}", fingerprint(&ctx.assets.join(payload::GPU_VULKAN)), fingerprint(&ctx.assets.join(payload::GPU_METAL))) } else { root_params };
+    let root_params = if ctx.gpu { format!("{root_params} gpu") } else { root_params };
+    if ctx.gpu {
+        for a in [payload::GPU_VULKAN, payload::GPU_METAL, "AnathemaFB.kext"] {
+            if !ctx.assets.join(a).exists() {
+                return fail("assets", format!("--gpu needs assets/{a}"), "tools/m27/metal/assets.sh puts the Metal layer in an assets folder");
+            }
+        }
+    }
     if ctx.test_vm && !ctx.assets.join("nocry-adbd").is_file() {
         return fail("assets", "--test-vm needs assets/nocry-adbd (tools/m27/adbd)", "");
     }
@@ -437,6 +457,12 @@ pub fn run(a: &Args) -> Result<()> {
             if ctx.test_vm {
                 payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
             }
+            if metal {
+                payload::metal_layer(&pay, &ctx.assets)?;
+            }
+            if ctx.gpu {
+                payload::gpu(&pay)?;
+            }
             return Ok(());
         }
         let base = ctx.out.join("base.jsonl");
@@ -444,6 +470,12 @@ pub fn run(a: &Args) -> Result<()> {
         payload::make(&inputs, &aot_dir, &pay, &account, app, &companion, &companion_build)?;
         if ctx.test_vm {
             payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
+        }
+        if metal {
+            payload::metal_layer(&pay, &ctx.assets)?;
+        }
+        if ctx.gpu {
+            payload::gpu(&pay)?;
         }
         let applied = ctx.out.join("apply.jsonl");
         let mut t = anathema_rootapply::Tree::new(&tree, anathema_rootapply::tree::load_manifest(&base)?);
@@ -687,6 +719,7 @@ mod tests {
             aot_backend: String::new(),
             aot_glue: String::new(),
             test_vm: false,
+            gpu: false,
         };
         let entry = |flags| tc::Entry { cdhash: [1; 20], hash_type: tc::HASH_SHA256, flags };
         let mut damaged = tc::encode(&[7; 16], &[entry(tc::FLAG_M27AOT)]).unwrap();
