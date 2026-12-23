@@ -4,6 +4,12 @@
 typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32; typedef unsigned long long u64;
 extern void (*const sweep_fn[])(void); extern const u32 sweep_word[], sweep_n;
 static char buf[1 << 16]; static int bn;
+/* m27aot translates some instructions another way in a program that reads FPSR: build with -DNO_FPSR to see the usual one */
+#ifdef NO_FPSR
+#define READ_FPSR "mov %3, xzr"
+#else
+#define READ_FPSR "mrs %3, fpsr"
+#endif
 #ifdef __linux__
 static long sys(long n, long a, long b, long c) { register long x8 __asm__("x8") = n, x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c; __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory"); return x0; }
 static void flush(void) { sys(64, 1, (long)buf, bn); bn = 0; }
@@ -49,7 +55,11 @@ static void fill(void) {
       }
 }
 static int main_(int argc, char **argv) {
-  /* sN as the first argument: other random inputs */
+  /* first arguments, in this order: rN = with rounding mode N (FPCR.RMode: 0 nearest, 1 up, 2 down, 3 to zero), f = the
+     exception flags count too, sN = other random inputs */
+  static u64 mode, flags;
+  if (argc > 1 && argv[1][0] == 'r' && argv[1][1] && !argv[1][2]) { mode = (u64)(argv[1][1] - '0') << 22; argc--, argv++; }
+  if (argc > 1 && argv[1][0] == 'f' && !argv[1][1]) { flags = 0x9f; argc--, argv++; }
   if (argc > 1 && argv[1][0] == 's') { for (char *p = argv[1] + 1; *p; p++) seed = seed * 31 + (u64)*p; argc--, argv++; }
   fill();
 #ifndef __linux__
@@ -72,14 +82,14 @@ static int main_(int argc, char **argv) {
       register u64 a1 __asm__("x1") = p[0].d[0], a2 __asm__("x2") = ptr ? (u64)mem : p[1].d[0], a3 __asm__("x3") = 24, a4 __asm__("x4") = 40;
       u64 fl, sr;
       __asm__ volatile(
-          "msr fpsr, xzr\n ldp q1, q2, [%4]\n ldr q3, [%4, #32]\n ldr q4, [%4, #8]\n clrex\n msr nzcv, %9\n blr %6\n"
-          "mrs %2, nzcv\n mrs %3, fpsr\n stp q1, q2, [%5]\n stp q3, q4, [%5, #32]"
+          "msr fpsr, xzr\n ldp q1, q2, [%4]\n ldr q3, [%4, #32]\n ldr q4, [%4, #8]\n clrex\n msr nzcv, %9\n msr fpcr, %10\n blr %6\n"
+          "mrs %2, nzcv\n " READ_FPSR "\n msr fpcr, xzr\n stp q1, q2, [%5]\n stp q3, q4, [%5, #32]"
           : "+r"(a1), "+r"(a2), "=&r"(fl), "=&r"(sr)
-          : "r"(p), "r"(o.v), "r"(f), "r"(a3), "r"(a4), "r"(p[2].d[1] << 28)
+          : "r"(p), "r"(o.v), "r"(f), "r"(a3), "r"(a4), "r"(p[2].d[1] << 28), "r"(mode)
           : "x30", "memory", "cc", "x0", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17",
             "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
             "v26", "v27", "v28", "v29", "v30", "v31");
-      o.x1 = a1; o.x2 = ptr ? a2 - (u64)mem : a2; o.nzcv = fl | (sr >> 27 & 1); /* and QC */
+      o.x1 = a1; o.x2 = ptr ? a2 - (u64)mem : a2; o.nzcv = fl | (sr >> 27 & 1) | (sr & flags) << 8; /* and QC */
       for (int j = 0; j < 96; j++) o.m[j] = mem[j];
       if (show == 2) { hex(p[0].d[0], 16); ch(' '); hex(p[1].d[1], 16); hex(p[1].d[0], 16); str(" -> "); for (int r = 0; r < 4; r++) { hex(o.v[r].d[1], 16); hex(o.v[r].d[0], 16); ch(' '); } hex(o.x1, 16); ch(' '); hex(o.x2, 16); ch(' '); hex(o.nzcv, 8); ch('\n'); }
       for (u32 b = 0; b < sizeof o; b++) { h ^= ((u8 *)&o)[b]; h *= 0x100000001b3ull; }
