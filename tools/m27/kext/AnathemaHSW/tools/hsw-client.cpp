@@ -142,7 +142,11 @@ static int usermem()
 	want("one page past the end of what is mapped", (e = import(m, size + 4096)) == 0xe00002e2, e);
 	mprotect(m, size, 1); want("memory it may only read", (e = import(m, size)) == 0xe00002e2, e); mprotect(m, size, 3);
 	int f = open("/usr/lib/dyld", 0); void *ro = mmap(nullptr, 4096, 1, 1 /* shared */, f, 0); want("a file it may only read", ro != (void *)-1 && (e = import(ro, 4096)) == 0xe00002e2, e);
-	want("another program's address space (a wild address)", (e = import((void *)0x7000000000ull, 4096)) == 0xe00002e2, e);
+	char name[] = "/tmp/hsw-usermem.XXXXXX"; int w = mkstemp(name); ftruncate(w, size); void *file = mmap(nullptr, size, 3, MAP_SHARED, w, 0);
+	want("a file that it may write, shared", w >= 0 && file != (void *)-1 && (e = import(file, size)) == 0xe00002e2, e); munmap(file, size);
+	file = mmap(nullptr, size, 3, MAP_PRIVATE, w, 0); want("the same file, private", (e = import(file, size)) == 0xe00002e2, e); munmap(file, size);
+	want("  and it can be deleted", !unlink(name)); close(w);
+	want("an address where nothing is", (e = import((void *)0x7000000000ull, 4096)) == 0xe00002e2, e);
 	want("its own memory", !(e = import(m, size)) && i.handle && !i.map_handle && i.size == size, e); const uint64_t h = i.handle;
 	want("  bound", !(e = bindAt(AGPU_VM_BIND_OP_MAP, (uint32_t)h, at, size)), e);
 	want("  the chip writes it", !(e = stores(0x600d0000)), e);

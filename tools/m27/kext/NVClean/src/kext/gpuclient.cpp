@@ -21,6 +21,9 @@
 #include <sys/systm.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
+#ifdef AGPU_USER_MEMORY
+#include <mach/vm_region.h>
+#endif
 #include "kext.h"
 #include "gpusync.h"
 #include "gpulimit.h"
@@ -225,10 +228,12 @@ struct Bo {
 
 static void boGone(Bo *b)
 {
-    if (b->buf && !nvc_accel_keep_pages()) { b->buf->complete(); b->buf->release(); }
 #ifdef AGPU_USER_MEMORY
-    if (b->user && !nvc_accel_keep_pages()) { b->user->complete(); b->user->release(); }
+    // A GPU that no longer answers keeps the pages for good, so they stay in the account, too
+    if ((b->buf || b->user) && nvc_accel_keep_pages()) { IOFree(b, sizeof(*b)); return; }
+    if (b->user) { b->user->complete(); b->user->release(); }
 #endif
+    if (b->buf && !nvc_accel_keep_pages()) { b->buf->complete(); b->buf->release(); }
     giveCost(b->account, b->cost);
     IOFree(b, sizeof(*b));
 }
@@ -635,6 +640,9 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
     if (!size || size > (1ULL << 40) || (align & (align - 1)) || !(i->domain & (AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_GART)))
         return kIOReturnBadArgument;
     if (!vmReady) return kIOReturnNotReady;
+#ifdef AGPU_USER_MEMORY
+    if (nvc_accel_keep_pages()) return kIOReturnNoDevice;       // as in boFromUser
+#endif
     // no AGPU_FEATURE_VRAM_MAP: what the CPU maps is system memory
     if ((i->domain & AGPU_BO_DOMAIN_MAPPABLE) && !(i->domain & AGPU_BO_DOMAIN_GART)) return kIOReturnUnsupported;
     b = (Bo *)IOMallocZero(sizeof(Bo));
@@ -694,6 +702,35 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
 
 #ifdef AGPU_USER_MEMORY                  // the largest range, in bytes; a driver that defines it has agpu_is_ram, too
 bool agpu_is_ram(uint64_t phys);
+// Public xnu, osfmk/mach/mach_vm.defs and osfmk/kern/kern_types.h: not in the SDK's headers for the kernel
+extern "C" kern_return_t mach_vm_region(vm_map_t, mach_vm_address_t *, mach_vm_size_t *, vm_region_flavor_t, vm_region_info_t, mach_msg_type_number_t *, mach_port_t *);
+extern "C" vm_map_t kernel_map;
+
+// Is all of it memory that no pager stands behind? A file's pages are not for the GPU: the kernel tells by the CPU's page tables
+// that a program's code was changed, and it lets nobody delete a file whose pages are held. Nor is what a driver shows by physical
+// address, whose owner can't release it then. Asked about the kernel's own mapping of md, as another thread of the program could
+// change what is at its addresses between this and prepare().
+static bool ownMemory(IOMemoryDescriptor *md)
+{
+    IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
+    if (!map) return false;
+    mach_vm_address_t at = map->getAddress();
+    const mach_vm_address_t end = at + md->getLength();
+    bool own = true;
+    while (own && at < end) {
+        mach_vm_address_t from = at;
+        mach_vm_size_t size = 0;
+        vm_region_extended_info_data_t info;
+        mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+        mach_port_t object;
+        own = !mach_vm_region(kernel_map, &from, &size, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&info, &count, &object) &&
+              from <= at && size && !info.external_pager && info.share_mode != SM_EMPTY;
+        at = from + size;
+    }
+    map->release();
+    return own;
+}
+
 // BO_FROM_USER: memory the program has already, among it the pages of an IOSurface it has mapped. What it may give the GPU is
 // what it could write itself: the range is looked up in its own address space, and prepare() fails for anything that isn't
 // there or that it may only read. So an IOSurface is never named: a program that holds none has no mapping of it. The pages stay
@@ -707,6 +744,7 @@ IOReturn NVCleanGPUClient::boFromUser(const agpu_bo_from_user *u, agpu_bo_info *
     if (!vmReady) return kIOReturnNotReady;
     // A connection can be handed to another program like any port: that one must not reach into the memory of who opened it
     if (current_task() != task) return kIOReturnNotPrivileged;
+    if (nvc_accel_keep_pages()) return kIOReturnNoDevice;       // they would be wired for good
     Bo *b = (Bo *)IOMallocZero(sizeof(Bo));
     if (!b) return kIOReturnNoMemory;
     b->size = size;
@@ -715,14 +753,16 @@ IOReturn NVCleanGPUClient::boFromUser(const agpu_bo_from_user *u, agpu_bo_info *
     // counted in full: the pages stay wired when the program has given them up
     if (!glimit_take(account, GL_SYSTEM, kObjectCost + size)) { IOFree(b, sizeof(*b)); return kIOReturnNoResources; }
     b->cost.system = kObjectCost + size;
-    b->user = IOMemoryDescriptor::withAddressRange(u->address, size, kIODirectionInOut, task);
-    if (!b->user) { boGone(b); return kIOReturnNoMemory; }
-    if (b->user->prepare(kIODirectionInOut) != kIOReturnSuccess) {
-        b->user->release();         // nothing to complete
-        b->user = nullptr;
+    // Persistent: it takes a reference on the memory at once. So prepare() gets what ownMemory saw, and the memory still has an
+    // owner when the program has unmapped it: xnu has one thread for memory without one, and that waits for pages that are held.
+    IOAddressRange range = { u->address, size };
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRanges(&range, 1, kIODirectionInOut | kIOMemoryPersistent, task);
+    if (!md || !ownMemory(md) || md->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        if (md) md->release();
         boGone(b);
         return kIOReturnNotPermitted;
     }
+    b->user = md;
     int e = AGPU_ENOMEM;
     uint64_t *pages = IONew(uint64_t, n);
     if (pages) {

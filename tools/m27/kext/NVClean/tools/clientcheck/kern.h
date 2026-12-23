@@ -84,7 +84,16 @@ public:
 #define OSTypeAlloc(T) (new (calloc(1, sizeof(T))) T())
 
 enum { kIODirectionOut = 2, kIODirectionInOut = 3, kIOMemoryMapperNone = 0x800, kIOMemoryKernelUserShared = 0x10000 };
+enum { kIOMapAnywhere = 1, kIOMapReadOnly = 0x1000, kIOMemoryPersistent = 0x20000 };
 enum { kIOMapDefaultCache = 0, kIOMapWriteCombineCache = 0x400 };
+struct IOAddressRange { uint64_t address, length; };
+class IOMemoryMap : public OSObject {           /* of a program's memory in the kernel */
+public:
+    uint8_t *at = nullptr;
+    uint64_t length = 0;
+    uint64_t getAddress() const { return (uint64_t)at; }
+    void free() override;           /* clientcheck.cpp */
+};
 class IOMemoryDescriptor : public OSObject {
 public:
     uint64_t phys = 0, length = 0;
@@ -92,7 +101,10 @@ public:
     int prepared = 0;
     int fd = -1;                    /* an IOBufferMemoryDescriptor's pages: a memory file, which every mapping of it maps again */
     uint8_t *range = nullptr;       /* a program's memory by address: prepare() makes bytes, a view that stays when the program unmaps it */
+    uint8_t *held = nullptr;        /* kIOMemoryPersistent: a view from the start, whatever the program puts there afterwards */
     static IOMemoryDescriptor *withAddressRange(uint64_t phys, uint64_t n, IOOptionBits, task_t);
+    static IOMemoryDescriptor *withAddressRanges(IOAddressRange *r, uint32_t n, IOOptionBits, task_t);
+    IOMemoryMap *createMappingInTask(task_t, uint64_t, IOOptionBits, uint64_t = 0, uint64_t = 0);
     static IOMemoryDescriptor *forUser(const void *p, uint64_t n);
     void free() override;
     IOReturn prepare(int how = 0) { if (range && !wireUser(how)) return kIOReturnError; prepared++; return kIOReturnSuccess; }
@@ -161,3 +173,15 @@ static inline int kauth_cred_get(void) { return 0; }
 static inline uid_t kauth_cred_getuid(int) { return test_uid; }
 static inline int proc_selfpid(void) { return 1; }
 static inline void proc_selfname(char *b, int n) { snprintf(b, (size_t)n, "check"); }
+/* mach/vm_region.h, and the kernel's own mappings (clientcheck.cpp) */
+typedef uint64_t mach_vm_address_t, mach_vm_size_t;
+typedef int kern_return_t, vm_region_flavor_t;
+typedef uint32_t mach_msg_type_number_t;
+#ifndef MACHSHIM_PORT
+typedef unsigned mach_port_t;
+#endif
+typedef struct vm_map *vm_map_t;
+typedef int *vm_region_info_t;
+struct vm_region_extended_info_data_t { uint8_t external_pager, share_mode; };
+enum { VM_REGION_EXTENDED_INFO = 13, VM_REGION_EXTENDED_INFO_COUNT = 1, SM_COW = 1, SM_PRIVATE = 2, SM_EMPTY = 3 };
+
