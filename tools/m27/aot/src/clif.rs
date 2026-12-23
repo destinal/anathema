@@ -42,6 +42,8 @@ const OFF_EXCL_VAL: i32 = 800;
 const OFF_EXCL_VAL2: i32 = 808;
 const OFF_XWORDS: i32 = 816;
 const OFF_NZCV: i32 = 848;
+/// what a load or store of a vector register moves, by size: 16 bytes as a vector (an I128 went through two integer registers)
+const FP_MEM: [Type; 5] = [I8, I16, I32, I64, I8X16];
 
 /// runtime functions lifted code calls (SysV): name, params, result
 const RT: &[(&str, &[Type], Option<Type>)] = &[
@@ -1441,6 +1443,10 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     /// c->v[r] = zero-extended value (i8..i64 or i128 or f32/f64)
     fn vset(&mut self, r: u8, v: Value) {
         let t = self.b.func.dfg.value_type(v);
+        if t == I8X16 {
+            self.vput(r, v);
+            return;
+        }
         if t == I128 {
             let o = self.vaddr(r);
             self.cst(v, o);
@@ -3179,21 +3185,21 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             // ---- scalar FP and vector moves
             VLd { size, rt, rn, addr } => {
                 let (a, wb) = self.mem_addr(rn, addr, pc);
-                let t = [I8, I16, I32, I64, I128][size as usize];
+                let t = FP_MEM[size as usize];
                 let v = self.b.ins().load(t, guest(), a, 0);
                 self.wb(wb);
                 self.vset(rt, v)
             }
             VSt { size, rt, rn, addr } => {
                 let (a, wb) = self.mem_addr(rn, addr, pc);
-                let t = [I8, I16, I32, I64, I128][size as usize];
+                let t = FP_MEM[size as usize];
                 let v = self.vget(rt, t);
                 self.b.ins().store(guest(), v, a, 0);
                 self.wb(wb)
             }
             VLdp { sz, rt, rt2, rn, off, mode } => {
                 let (a, wb) = self.mem_addr(rn, Addr::Imm { off, mode }, pc);
-                let t = [I8, I16, I32, I64, I128][sz as usize];
+                let t = FP_MEM[sz as usize];
                 let v1 = self.b.ins().load(t, guest(), a, 0);
                 let v2 = self.b.ins().load(t, guest(), a, 1 << sz);
                 self.wb(wb);
@@ -3202,7 +3208,7 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             }
             VStp { sz, rt, rt2, rn, off, mode } => {
                 let (a, wb) = self.mem_addr(rn, Addr::Imm { off, mode }, pc);
-                let t = [I8, I16, I32, I64, I128][sz as usize];
+                let t = FP_MEM[sz as usize];
                 let (v1, v2) = (self.vget(rt, t), self.vget(rt2, t));
                 self.b.ins().store(guest(), v1, a, 0);
                 self.b.ins().store(guest(), v2, a, 1 << sz);
