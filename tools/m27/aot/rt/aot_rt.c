@@ -1778,7 +1778,7 @@ const u32 aot_cp_zero = 0;
 /* Which body a unit with fused multiply-adds in a loop runs: asked once, when the image is loaded (0 until then, which
  * is right everywhere). The FMA bit alone is not enough: the system has to save the AVX state too (OSXSAVE, and XMM and
  * YMM in XCR0). M27AOT_FMA3=0 in the environment forces the bodies that call fma(), so tests can run both. */
-u32 aot_fma3;
+u32 aot_fma3 = 0;
 __attribute__((constructor)) static void aot_fma3_init(void) {
     u32 a = 1, b, c = 0, d, lo, hi;
     const u32 need = 1u << 12 | 1u << 27 | 1u << 28; /* FMA, OSXSAVE, AVX */
