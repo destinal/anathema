@@ -70,14 +70,16 @@ impl Program {
                 matches!(self.insns[a].1, Insn::Fp3 { .. } | Insn::VFp { op: FOp::Mla | FOp::Mls | FOp::Recps | FOp::Rsqrts, .. })
             })
             .collect();
+        // for tests that run single instructions (neon_sweep.py): every unit with one gets the second body
+        let all = std::env::var_os("M27AOT_FMA3_ALL").is_some();
         !fused.is_empty()
-            && u.addrs.iter().any(|&a| match self.insns[&a].1 {
+            && (all || u.addrs.iter().any(|&a| match self.insns[&a].1 {
                 Insn::B { off } | Insn::Bcond { off, .. } | Insn::Cbz { off, .. } | Insn::Tbz { off, .. } if off <= 0 => {
                     let t = a.wrapping_add_signed(off);
                     self.unit_of.get(&t) == Some(&u.id) && fused.iter().any(|f| (t..=a).contains(f))
                 }
                 _ => false,
-            })
+            }))
     }
     pub fn in_code(&self, a: u64) -> bool {
         self.code.iter().any(|&(s, e)| a >= s && a < e)
