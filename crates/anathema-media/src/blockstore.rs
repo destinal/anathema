@@ -98,6 +98,74 @@ fn meta_get<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
 }
 
+/// Writes a file only when it says something else, and never in place: without `meta` a cut would cost every block.
+fn keep(path: &Path, bytes: &[u8]) -> Result<()> {
+    if std::fs::read(path).is_ok_and(|old| old == bytes) {
+        return Ok(());
+    }
+    crate::durable::write(path, bytes)
+}
+
+/// The blocks `have` lists. A last line without its end was cut off: "12" may have been "1234".
+fn listed(have: &Path) -> Vec<usize> {
+    let text = String::from_utf8_lossy(&std::fs::read(have).unwrap_or_default()).into_owned();
+    text.split_inclusive('\n').filter_map(|l| l.strip_suffix('\n')?.parse().ok()).collect()
+}
+
+/// After a power cut: reads every block the store in `dir` lists and takes those that don't match Apple's list off it,
+/// so that they are fetched again. Gives (blocks kept, blocks dropped). A store that cannot be checked is emptied.
+pub fn recheck(dir: &Path, progress: &mut (dyn FnMut(u64, u64) + Send)) -> Result<(usize, usize)> {
+    let mut have = listed(&dir.join("have"));
+    have.sort_unstable();
+    have.dedup();
+    let (good, bad) = match recheck_blocks(dir, &have, progress) {
+        Ok(good) => {
+            let bad = have.len() - good.len();
+            (good, bad)
+        }
+        Err(_) => (vec![], have.len()),
+    };
+    if bad > 0 || !have.is_empty() {
+        let text: String = good.iter().map(|i| format!("{i}\n")).collect();
+        crate::durable::write(&dir.join("have"), text.as_bytes())?;
+    }
+    Ok((good.len(), bad))
+}
+
+fn recheck_blocks(dir: &Path, have: &[usize], progress: &mut (dyn FnMut(u64, u64) + Send)) -> Result<Vec<usize>> {
+    let meta = std::fs::read_to_string(dir.join("meta"))?;
+    let len: u64 = meta_get(&meta, "len").context("no length")?.parse()?;
+    let list = chunklist(&std::fs::read(dir.join("chunklist"))?, len)?;
+    let mut at = 0u64;
+    let blocks: Vec<(u64, usize)> = list.iter().map(|c| {
+        at += c.0 as u64;
+        (at - c.0 as u64, c.0 as usize)
+    }).collect();
+    let data = std::fs::File::open(dir.join("data"))?;
+    let total: u64 = have.iter().filter_map(|&i| blocks.get(i)).map(|b| b.1 as u64).sum();
+    let (next, done) = (std::sync::atomic::AtomicUsize::new(0), AtomicU64::new(0));
+    let (good, progress) = (Mutex::new(vec![]), Mutex::new(progress));
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get()).min(8) {
+            s.spawn(|| {
+                let mut buf = vec![];
+                while let Some(&i) = have.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Some(&(off, n)) = blocks.get(i) else { continue };
+                    buf.resize(n, 0);
+                    if crate::apfs_place::read_at(&data, &mut buf, off).is_ok() && Sha256::digest(&buf)[..] == list[i].1[..] {
+                        good.lock().unwrap().push(i);
+                    }
+                    let d = done.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+                    progress.lock().unwrap()(d, total);
+                }
+            });
+        }
+    });
+    let mut good = good.into_inner().unwrap();
+    good.sort_unstable();
+    Ok(good)
+}
+
 impl Store {
     /// Opens (or starts) the store in `dir` for `url`. `chunks` is Apple's chunk list when there is one; without
     /// it the blocks are [`PLAIN_BLOCK`] and only checked by what reads them. The server is asked for the size and
@@ -196,9 +264,9 @@ impl Store {
                 raw.extend(n.to_le_bytes());
                 raw.extend(h);
             }
-            std::fs::write(dir.join("chunklist"), raw)?;
+            keep(&dir.join("chunklist"), &raw)?;
         }
-        std::fs::write(dir.join("meta"), &meta)?;
+        keep(&dir.join("meta"), meta.as_bytes())?;
         let data = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("data"))?;
         crate::sparse::mark(&data).ok();
         if data.metadata()?.len() != len {
@@ -206,10 +274,15 @@ impl Store {
         }
         let blocks = bounds.len() - 1;
         let mut state = vec![State::Missing; blocks];
-        for i in std::fs::read_to_string(dir.join("have")).unwrap_or_default().lines().filter_map(|l| l.trim().parse::<usize>().ok()) {
+        for i in listed(&dir.join("have")) {
             if i < blocks {
                 state[i] = State::Have;
             }
+        }
+        if std::fs::read(dir.join("have")).is_ok_and(|t| t.last().is_some_and(|&c| c != b'\n')) {
+            // a line that was cut off would run into the next one
+            let whole: String = listed(&dir.join("have")).iter().map(|i| format!("{i}\n")).collect();
+            crate::durable::write(&dir.join("have"), whole.as_bytes())?;
         }
         let log = std::fs::OpenOptions::new().append(true).create(true).open(dir.join("have"))?;
         let avg = (len / blocks as u64).max(1);
@@ -617,6 +690,36 @@ mod tests {
         let s = Store::open(&dir, &url, Some(list(&d, 1000))).unwrap();
         assert_eq!(s.read_vec(0, 8000).unwrap(), *d);
         assert_eq!(s.stats().bytes, 16_000, "the damaged run was asked for twice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a power cut can leave: a listed block whose bytes are not there, and a last line that was cut off.
+    #[test]
+    fn after_a_cut_only_blocks_that_match_are_kept() {
+        let d = Arc::new(sample(20_000));
+        let (url, _) = serve(d.clone(), Arc::new(AtomicU64::new(100)), false);
+        let dir = tmp("cut");
+        let s = Store::open(&dir, &url, Some(list(&d, 1000))).unwrap();
+        s.ensure(&[(0, 20_000)], 1, &mut |_, _| {}).unwrap();
+        drop(s);
+        let f = std::fs::OpenOptions::new().write(true).open(dir.join("data")).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&f, &[0u8; 1000], 3000).unwrap();
+        let have: String = (0..12).map(|i| format!("{i}\n")).collect::<String>() + "1";
+        std::fs::write(dir.join("have"), have).unwrap();
+        assert_eq!(recheck(&dir, &mut |_, _| {}).unwrap(), (11, 1));
+        let s = Store::open(&dir, &url, Some(list(&d, 1000))).unwrap();
+        assert!(s.has(&[(0, 3000), (4000, 12_000)]) && !s.has(&[(3000, 4000)]) && !s.has(&[(12_000, 13_000)]));
+        assert_eq!(s.read_vec(0, 20_000).unwrap(), *d);
+        assert_eq!(s.stats().bytes, 9000, "the damaged block and the eight that were not listed");
+        drop(s);
+        // without Apple's list nothing can be believed
+        std::fs::remove_file(dir.join("chunklist")).unwrap();
+        assert_eq!(recheck(&dir, &mut |_, _| {}).unwrap(), (0, 20));
+        // a store that is opened after a cut without a check: the torn line does not become another number
+        std::fs::write(dir.join("have"), "0\n1").unwrap();
+        let s = Store::open(&dir, &url, Some(list(&d, 1000))).unwrap();
+        s.ensure(&[(5000, 6000)], 1, &mut |_, _| {}).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("have")).unwrap(), "0\n5\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
