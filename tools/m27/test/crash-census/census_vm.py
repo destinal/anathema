@@ -178,6 +178,7 @@ class Qmp:
 
 n = [0]
 nudge = [0]
+VOID_RC = 3       # no login, no desktop, no Terminal, or nothing collected: census.py says VOID and uses the same code
 result = {"name": a.name, "target": str(a.target), "esp": a.esp, "gpu": a.gpu, "idle1": a.idle1, "idle2": a.idle2}
 try:
     q = Qmp(sock)
@@ -340,7 +341,9 @@ finally:
 
 # --- copy the data disk out --------------------------------------------------------------------------------------------
 dd = out / "data"
-dd.mkdir(exist_ok=True)
+if dd.exists():
+    shutil.rmtree(dd)   # an earlier run's done.txt would make this one look complete
+dd.mkdir()
 cp = subprocess.run(["mcopy", "-s", "-n", "-i", img, "::/", str(dd)], capture_output=True, text=True)
 result["mcopy_rc"] = cp.returncode
 if (dd / "pw").exists():   # walk.sh deletes it; a run that never got there leaves it
@@ -354,3 +357,8 @@ if not a.keep:
         if p.exists():
             p.unlink()
 print("census_vm.py done:", out, "collected" if result["collected"] else "NOT collected", flush=True)
+if a.shutdown_only:
+    sys.exit(0 if "(--shutdown-only)" in result.get("error", "") else VOID_RC)
+if not result["collected"]:
+    print("VOID:", result.get("error", "the guest never finished the walk and the collection"), flush=True)
+    sys.exit(VOID_RC)

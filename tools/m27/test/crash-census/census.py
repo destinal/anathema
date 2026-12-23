@@ -233,6 +233,24 @@ def signature(ev):
     return f"{ev['proc']} | {ev['exc']} | {' < '.join(f) if f else ev['kind']}"
 
 
+VOID_RC = 3
+
+
+def void(out):
+    """Why this run says nothing about crashes, or None. walk.sh writes done.txt as its last step, so without it the guest
+    never logged in, never opened Terminal, hung or died: the few crashes seen until then are no census, and none is no zero."""
+    out = Path(out)
+    if (out / "data" / "out" / "done.txt").exists():
+        return None
+    try:
+        run = json.loads((out / "run.json").read_text())
+    except (OSError, ValueError):
+        return "no run.json: the VM run itself failed"
+    if run.get("error"):
+        return f"the run ended early: {run['error']}"
+    return "the guest never finished the walk and the collection" if "login_s" in run else "no login"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out", nargs="?")
@@ -242,6 +260,10 @@ def main():
     a = ap.parse_args()
     if a.compare:
         A, B = (json.loads(Path(p).read_text()) for p in a.compare)
+        bad = [f"{p}: VOID: {why}" for p, j in zip(a.compare, (A, B)) if (why := j.get("void") or void(Path(p).parent))]
+        if bad:
+            print("\n".join(bad))
+            sys.exit(VOID_RC)
         ca = {g["sig"]: g["count"] for g in A["groups"]}
         cb = {g["sig"]: g["count"] for g in B["groups"]}
         print(f"| signature | {Path(a.compare[0]).parent.name} | {Path(a.compare[1]).parent.name} |\n|---|---|---|")
@@ -269,11 +291,13 @@ def main():
             g["lines"].append(ev["serial"]["line"])
     order = sorted(groups.values(), key=lambda g: (-g["count"], g["sig"]))
     crash_total = sum(g["count"] for g in order if not any(k in ("stackshot", "analytics", "disk-writes", "cpu-resource", "wakeups") for k in g["kinds"]))
-    js = {"title": a.title, "total": crash_total, "panics": len(panics), "reports": len(reports),
+    why = void(out)
+    js = {"title": a.title, "void": why, "total": None if why else crash_total, "seen": crash_total, "panics": len(panics), "reports": len(reports),
           "groups": [{**g, "kinds": dict(g["kinds"])} for g in order],
           "launchd": collections.Counter(f"{x['svc']} {x['how']}" for x in exits).most_common()}
     (out / "census.json").write_text(json.dumps(js, indent=1))
     md = [f"# Crash census {a.title}".rstrip(), "",
+          *([f"**VOID, not a result**: {why}. Seen until then: {crash_total} crashes.", ""] if why else []),
           f"Crashes (events, joined on process+pid): **{crash_total}** in {len(order)} signatures. Report files: {len(reports)}. "
           f"Panics: {len(panics)}. Source folder: `{out.name}`.", "",
           "| # | signature | process | count | report kind | first frame | likely layer (guess) | pointer |",
@@ -293,6 +317,9 @@ def main():
     for k, v in js["launchd"][:40]:
         md.append(f"| `{k}` | {v} |")
     Path(a.md or out / "census.md").write_text("\n".join(md) + "\n")
+    if why:
+        print(f"VOID: {why} ({crash_total} crashes seen until then) -> {a.md or out / 'census.md'}")
+        sys.exit(VOID_RC)
     print(f"{crash_total} crashes, {len(order)} signatures, {len(reports)} reports, {len(panics)} panics -> {a.md or out / 'census.md'}")
 
 

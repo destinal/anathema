@@ -87,6 +87,31 @@ def frame(path, w, h, fill, rects=()):
     Path(path).write_bytes(f"P6\n{w} {h}\n255\n".encode() + px)
 
 
+    def test_unfinished_run_is_void(self):
+        """A boot that never got past the login screen has no crashes to show: that must not read as zero."""
+        import contextlib, io, sys
+        def run(*args):
+            sys.argv = ["census.py", *map(str, args)]
+            with contextlib.redirect_stdout(io.StringIO()) as o:
+                try:
+                    census.main()
+                    return 0, o.getvalue()
+                except SystemExit as e:
+                    return e.code, o.getvalue()
+        with tempfile.TemporaryDirectory() as t:
+            stuck, good = Path(t, "stuck"), Path(t, "good")
+            (stuck / "data").mkdir(parents=True); (good / "data" / "out").mkdir(parents=True)
+            (stuck / "serial.log").write_text("boot\n")
+            (stuck / "run.json").write_text(json.dumps({"error": "SystemExit('the desktop was not reached')", "collected": False}))
+            (good / "data" / "out" / "done.txt").write_text("done\n"); (good / "run.json").write_text('{"collected": true}')
+            rc, said = run(stuck)
+            self.assertEqual(rc, census.VOID_RC); self.assertIn("VOID", said); self.assertIn("desktop was not reached", said)
+            self.assertIsNone(json.loads((stuck / "census.json").read_text())["total"])
+            self.assertIn("VOID", (stuck / "census.md").read_text().splitlines()[2])
+            self.assertEqual(run(good)[0], 0)
+            self.assertEqual(run("--compare", good / "census.json", stuck / "census.json")[0], census.VOID_RC)
+
+
 class FramesTest(unittest.TestCase):
     def test_continue_button(self):
         with tempfile.TemporaryDirectory() as d:
