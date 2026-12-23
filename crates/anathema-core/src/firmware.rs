@@ -60,7 +60,7 @@ fn takes(rule: &str, vendor: u16, device: u16) -> bool {
 fn wanted<'a>(l: &'a List, pci: Option<&[(u16, u16)]>, driver: &dyn Fn(&str) -> bool) -> Vec<Want<'a>> {
     let mut names = BTreeSet::new();
     let mut cards = Vec::new();
-    for c in l.rows("cards").filter(|c| c["kexts"].as_array().into_iter().flatten().filter_map(Value::as_str).any(driver)) {
+    for c in l.rows("cards").filter(|c| c["on"] != false && c["kexts"].as_array().into_iter().flatten().filter_map(Value::as_str).any(driver)) {
         let ids: Vec<&str> = c["pci"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let here: Vec<String> = match pci {
             Some(p) => p.iter().filter(|(v, d)| ids.iter().any(|i| takes(i, *v, *d))).map(|(v, d)| format!("{v:04x}:{d:04x}")).collect(),
@@ -307,11 +307,13 @@ mod tests {
         assert!(wanted(&l, Some(&[(0x8086, 0x2723)]), &|k| k == "NVClean").is_empty(), "no Wi-Fi driver, no question");
         let two = wanted(&l, Some(&[(0x14c3, 0x0616), (0x17cb, 0x1103)]), &|_| true);
         assert_eq!(two.len(), 2, "two makers, two licences");
-        assert_eq!(names(&wanted(&l, None, &|_| true)).len(), l.rows("files").count(), "an unknown PC gets them all");
+        // an unknown PC gets the files of every generation that is on
+        let off = |f: &Value| !l.rows("cards").any(|c| c["on"] != false && c["files"].as_array().unwrap().contains(&f["file"]));
+        assert_eq!(names(&wanted(&l, None, &|_| true)).len(), l.rows("files").filter(|f| !off(f)).count());
         // an RTX 3070 and its sound function; an RTX 3060 and an RTX 4070, which the driver leaves alone, a GTX 1060; a GTX
-        // 1650's files wait until somebody has run the desktop on that generation (it shows its picture without them)
+        // 1650 and an RTX 2070, whose generations are off in the list
         assert_eq!(names(&wanted(&l, Some(&[(0x10de, 0x2484), (0x10de, 0x228b)]), &|_| true)), ["gsp_ga10x.bin", "ucodes_ga10x.bin"]);
-        assert!(wanted(&l, Some(&[(0x10de, 0x2503), (0x10de, 0x2786), (0x10de, 0x1c03), (0x10de, 0x1f82)]), &|_| true).is_empty());
+        assert!(wanted(&l, Some(&[(0x10de, 0x2503), (0x10de, 0x2786), (0x10de, 0x1c03), (0x10de, 0x1f82), (0x10de, 0x1f02)]), &|_| true).is_empty());
     }
 
     #[test]
@@ -329,6 +331,22 @@ mod tests {
         for x in l.rows("licences") {
             assert!(l.dir(x).starts_with("/private/var/db/"), "on the Data volume, root's");
             assert!(x["embedded"] != true || hash::sha256(NVIDIA_LICENCE.as_bytes()) == s(x, "sha256"));
+        }
+    }
+
+    /// One word in the list switches a generation on, and only that one.
+    #[test]
+    fn a_generation_is_switched_on_by_its_row() {
+        let cards = [(0x2188, "GTX 16"), (0x1f82, "GTX 16"), (0x1f02, "RTX 20"), (0x1e84, "RTX 20"), (0x2484, "RTX 30")];
+        for on in ["GTX 16", "RTX 20"] {
+            let mut l = List::ours();
+            for c in l.0["cards"].as_array_mut().unwrap().iter_mut().filter(|c| c["pci"][0].as_str().unwrap().starts_with("10de")) {
+                c["on"] = json!(c["cards"].as_str().unwrap().starts_with(on));
+            }
+            for (id, name) in cards {
+                let got = names(&wanted(&l, Some(&[(0x10de, id)]), &|_| true));
+                assert_eq!(got, if name == on { vec!["gsp_tu10x.bin", "ucodes_tu10x.bin"] } else { vec![] }, "{id:04x} with only {on} on");
+            }
         }
     }
 
