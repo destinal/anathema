@@ -14,6 +14,7 @@
 
 // ---- what NVClean's files ask of its OS layer (mk.h)
 void mk_log(const char *f, ...) { char b[256]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); IOLog("AnathemaHSW: %s\n", b); }
+void mk_trace_error(const char *f, ...) { char b[256]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); IOLog("AnathemaHSW: error: %s\n", b); }
 uint64_t mk_boot_arg(const char *name, uint64_t def) { uint64_t v = 0; return PE_parse_boot_argn(name, &v, sizeof v) ? v : def; }
 uint64_t mk_now_ns(void) { uint64_t t; absolutetime_to_nanoseconds(mach_absolute_time(), &t); return t; }
 uint64_t mk_memory_size(void) { uint64_t v = 0; size_t n = sizeof v; return sysctlbyname("hw.memsize", &v, &n, nullptr, 0) ? 4ull << 30 : v; }
