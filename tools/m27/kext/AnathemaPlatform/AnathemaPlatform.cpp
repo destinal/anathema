@@ -79,6 +79,10 @@ static bool isEC(IOACPIPlatformDevice *d) {
     return yes;
 }
 
+// None of these services has a stop(): macOS is told never to unload them (OSBundleAllowUserTerminate in Info.plist).
+// The firmware's own code calls the embedded controller's handler at any time, IOGraphics keeps the backlight, and
+// powerd takes a battery that goes away and comes back for a second one. A start() that fails does clean up.
+
 // ---------------------------------------------------------------- base: read the firmware again when it says so
 
 class AnathemaPolled : public IOService {
@@ -111,10 +115,15 @@ protected:
         period = anyway;
         loop = IOWorkLoop::workLoop();
         timer = loop ? IOTimerEventSource::timerEventSource(this, fired) : nullptr;
-        if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
+        if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) {
+            OSSafeReleaseNULL(timer);
+            OSSafeReleaseNULL(loop);
+            return false;
+        }
         timer->setTimeoutMS(first);
         return true;
     }
+    bool failed(IOService *provider) { IOService::stop(provider); return false; }
     static IOReturn interested(void *target, void *, UInt32 type, IOService *, void *, vm_size_t) {
         if (type == kIOACPIMessageDeviceNotification) ((AnathemaPolled *)target)->again();
         return kIOReturnSuccess;
@@ -183,9 +192,14 @@ class AnathemaEC : public IOService {
     }
 
 public:
+    void free() override {
+        if (lock) IOLockFree(lock);
+        IOService::free();
+    }
     bool start(IOService *provider) override {
         IOACPIPlatformDevice *d = acpiDevice(provider);
-        if (!d || !IOService::start(provider) || !(lock = IOLockAlloc())) return false;
+        if (!d || !IOService::start(provider)) return false;
+        if (!(lock = IOLockAlloc())) { IOService::stop(provider); return false; }
         dataPort = 0x62;
         commandPort = 0x66;
         OSObject *o = evaluate(d, "_CRS");
@@ -194,7 +208,7 @@ public:
         OSSafeReleaseNULL(o);
         IOReturn r = d->registerAddressSpaceHandler(kIOACPIAddressSpaceIDEmbeddedController, handle, this, 0);
         IOLog("AnathemaEC: ports 0x%x/0x%x, address space handler 0x%x\n", dataPort, commandPort, r);
-        if (r != kIOReturnSuccess) return false;
+        if (r != kIOReturnSuccess) { IOService::stop(provider); return false; }
         // tell the AML the space is there: many firmwares test this flag before touching the controller
         OSObject *args[2] = {OSNumber::withNumber(3, 32), OSNumber::withNumber(1, 32)};
         OSObject *res = evaluate(d, "_REG", args, 2);
@@ -325,8 +339,9 @@ public:
     bool start(IOService *provider) override {
         device = acpiDevice(provider);
         if (!device || !AnathemaPolled::start(provider)) return false;
+        if (!run(1000, 10000, 60000)) return failed(provider);
         registerService();
-        return run(1000, 10000, 60000);
+        return true;
     }
     IOReturn message(UInt32 type, IOService *provider, void *argument) override {
         // 0x80: the state changed; 0x81: the information (another battery, another full charge)
@@ -382,6 +397,7 @@ public:
         uint32_t on = 1;
         PE_parse_boot_argn("anlid_sleep", &on, sizeof(on));
         maySleep = on;
+        if (!run(1000, 1000, 0)) return failed(provider);
         static IOPMPowerState states[2] = {
             {kIOPMPowerStateVersion1, 0, 0, 0},
             {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
@@ -391,7 +407,7 @@ public:
         registerPowerDriver(this, states, 2);
         makeUsable();
         registerService();
-        return run(1000, 1000, 0);
+        return true;
     }
     // the lid may have moved during the sleep, and the root domain wants to hear where it is after every wake
     IOReturn setPowerState(unsigned long state, IOService *) override {
@@ -536,6 +552,14 @@ class AnathemaBacklight : public IODisplayParameterHandler {
     }
 
 public:
+    void free() override {
+        OSSafeReleaseNULL(keys);
+        OSSafeReleaseNULL(output);
+        OSSafeReleaseNULL(brightnessKey);
+        OSSafeReleaseNULL(powerKey);
+        IODisplayParameterHandler::free();
+    }
+    // takes over the caller's reference to the panel
     bool startPanel(IOService *provider, IOACPIPlatformDevice *panel) {
         brightnessKey = OSSymbol::withCString(kIODisplayBrightnessKey);
         powerKey = OSSymbol::withCString(kIODisplayPowerStateKey);
@@ -590,14 +614,22 @@ class AnathemaPanel : public IOService {
 public:
     bool start(IOService *provider) override {
         IOACPIPlatformDevice *panel = findDevice(hasBrightness);
-        if (!panel || !IOService::start(provider)) return false;
+        if (!panel || !IOService::start(provider)) { OSSafeReleaseNULL(panel); return false; }
         // the display adapter is the parent in the namespace; its _ADR is the device and function on PCI bus 0
         IORegistryEntry *adapter = panel->copyParentEntry(IORegistryEntry::getPlane("IOACPIPlane"));
         if (OSObject *address = adapter ? adapter->getProperty("_ADR") : nullptr) setProperty("AnathemaPanelAdapter", address);
         OSSafeReleaseNULL(adapter);
         AnathemaBacklight *b = OSTypeAlloc(AnathemaBacklight);
-        if (!b || !b->init() || !b->attach(this)) { OSSafeReleaseNULL(b); return false; }
-        if (!b->startPanel(this, panel)) { b->detach(this); b->release(); return false; }
+        if (!b || !b->init() || !b->attach(this)) {
+            OSSafeReleaseNULL(b);
+            OSSafeReleaseNULL(panel);
+            IOService::stop(provider);
+            return false;
+        }
+        bool ok = b->startPanel(this, panel);
+        if (!ok) b->detach(this);
+        b->release();           // attached, the registry holds it
+        if (!ok) { IOService::stop(provider); return false; }
         setName("backlight");
         registerService();
         return true;
