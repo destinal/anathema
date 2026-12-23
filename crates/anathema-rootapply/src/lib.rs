@@ -13,7 +13,6 @@ pub use tree::{Data, Inode, MemFs, Meta, Node, Tree};
 
 const NECP: &[u8] = include_bytes!("../data/necp.plist");
 const NETDETECT: &[u8] = include_bytes!("../data/netdetect.plist");
-const MENUBAR: &[u8] = include_bytes!("../data/MenuBar.plist");
 const FUSEBOARD: &[u8] = include_bytes!("../data/FuseBoard.plist");
 // apply.sh takes these two from next to itself (see anathema-bootfix.sh for what the job does at boot)
 const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
@@ -53,8 +52,11 @@ const UPDATER_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 </dict>
 </plist>
 "#;
-/// Names the whole system; system-vX.Y.Z releases compare to it.
-const SYSTEM_VERSION: &str = "0.1.0";
+/// Names the whole system; system-vX.Y.Z releases compare to it. 0.2.0: the first system whose kext collection's
+/// AnathemaAMFI takes over the AMFI interface (the trust cache, #269). Loaders from then on refuse a collection without
+/// that, so their updates must not be offered to 0.1.0 installs (beta1, which never relink xkc.bin): their manifests
+/// carry --min-from 0.2.0, and this number is how the updater tells the two apart.
+const SYSTEM_VERSION: &str = "0.2.0";
 const LOADER_MANIFEST: &str = include_str!("../../anathema-xboot/Cargo.toml");
 
 /// YYYY-MM-DD (UTC) of a Unix time.
@@ -774,12 +776,8 @@ impl Applier {
         self.t.write_bytes(np, NETDETECT, 0o644, 0, Some(0))?;
         say(&format!("installed {}", rel(np)));
 
-        say("== fix273mb: legacy menu bar");
         let ff = "/Library/Preferences/FeatureFlags/Domain";
         self.t.mkdir_p(ff)?;
-        self.t.write_bytes(&format!("{ff}/MenuBar.plist"), MENUBAR, 0o644, 0, Some(0))?;
-        say(&format!("installed {}/MenuBar.plist", rel(ff)));
-
         // 27.3 turns enable_skybridge on, so WindowServer calls FUSBBeginTrackingProcess on its main thread for every
         // new client, blocking on a synchronous runningboardd lookup (up to 6.8 s stalls on real hardware).
         say("== fix273sb: SkyBridge off (FuseBoard/enable_skybridge)");
@@ -1043,7 +1041,7 @@ mod embedded_tests {
 
     #[test]
     fn embedded_files_have_unix_line_endings() {
-        for b in [super::NECP, super::NETDETECT, super::MENUBAR, super::FUSEBOARD] {
+        for b in [super::NECP, super::NETDETECT, super::FUSEBOARD] {
             assert!(!b.contains(&b'\r'));
         }
     }
