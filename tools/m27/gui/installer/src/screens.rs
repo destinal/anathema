@@ -1020,20 +1020,32 @@ w::para(ui, Type::Title, INK, "Choose a drive. macOS can go next to Windows or L
     }
 
     fn account(&mut self, ui: &mut Ui) {
-        // the download is already running: say so, quietly
+        // the download is already running: say so, quietly. The line is there from the first picture on and as tall as its
+        // longest wording needs, so the fields under it never move away from under a click
         let i = &self.snap.install;
-        if let Some(st) = i.stages.iter().find(|s| s.id == "download") {
-            let media = self.snap.media.is_some();
-            let line = match (st.state, i.phase) {
-                (_, Phase::Failed) => format!("The {} has stopped. Finish here: the next screen says what happened.", if media { "copy" } else { "download" }),
-                (StageState::Done, _) => format!("macOS has been {}. Installing carries on as soon as you are done here.", if media { "copied from the USB drive" } else { "downloaded" }),
-                (StageState::Active, _) if st.total > 0 && media => format!("macOS is being copied from the USB drive in the meantime: {}. Keep the drive plugged in.", stage_detail(st)),
-                (StageState::Active, _) if st.total > 0 => format!("macOS is downloading in the meantime: {}.", stage_detail(st)),
-                _ if media => "The drive is being prepared, and macOS is copied from the USB drive in the meantime. Keep the USB drive plugged in.".to_string(),
-                _ => "The drive is being prepared, and the download starts in the meantime.".to_string(),
-            };
-            w::notice(ui, Tone::Note, "", &line, |_| {});
-        }
+        let media = self.snap.media.is_some();
+        let running = |detail: &str| {
+            if media {
+                format!("macOS is being copied from the USB drive in the meantime: {detail}. Keep the drive plugged in.")
+            } else {
+                format!("macOS is downloading in the meantime: {detail}.")
+            }
+        };
+        let failed = format!("The {} has stopped. Finish here: the next screen says what happened.", if media { "copy" } else { "download" });
+        let done = format!("macOS has been {}. Installing carries on as soon as you are done here.", if media { "copied from the USB drive" } else { "downloaded" });
+        let before = if media {
+            "The drive is being prepared, and macOS is copied from the USB drive in the meantime. Keep the USB drive plugged in.".to_string()
+        } else {
+            "The drive is being prepared, and the download starts in the meantime.".to_string()
+        };
+        let st = i.stages.iter().find(|s| s.id == "download");
+        let line = match (st.map(|s| s.state), i.phase) {
+            (_, Phase::Failed) => failed.clone(),
+            (Some(StageState::Done), _) => done.clone(),
+            (Some(StageState::Active), _) if st.is_some_and(|s| s.total > 0) => running(&stage_detail(st.unwrap())),
+            _ => before.clone(),
+        };
+        w::notice_reserved(ui, &line, &[&failed, &done, &before, &running("000.0 GB of 000.0 GB")]);
         w::para(ui, Type::Title, INK, "Choose a login for the installed Mac.");
         w::para(ui, Type::Body, INK2, "Keep it separate from your Apple Account and use a password you don’t use anywhere else.");
         let e = if self.account_tried { self.account_errors() } else { [None, None, None, (!self.password2.is_empty() && self.password != self.password2 && self.password2.len() >= self.password.len()).then_some("The two passwords don’t match.")] };
