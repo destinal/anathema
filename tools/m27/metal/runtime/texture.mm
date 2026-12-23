@@ -151,18 +151,29 @@ static void keepTwinned(const std::shared_ptr<AnaImage> &im)
 	}
 }
 
-// the format shaders write `f` through: itself, or for the blue-first formats a device cannot store to, the red-first
-// one of the same size (the shader changes red and blue, ANA_STORAGE_SWAP); UNDEFINED when there is none
-static VkFormat anaStorageFormat(AnaVk *vk, VkFormat f)
+// the format shaders write `f` through: itself, or one of the same size the device can store to, with what the shader
+// must do then (abi.h): red and blue change places, linear colours are encoded; UNDEFINED when there is none
+static VkFormat anaStorageFormat(AnaVk *vk, VkFormat f, uint32_t *flags = nullptr)
 {
 	auto can = [&](VkFormat x) {
 		VkFormatProperties p{};
 		vk->vkGetPhysicalDeviceFormatProperties(vk->phys, x, &p);
 		return (p.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
 	};
-	if (can(f)) return f;
-	VkFormat o = f == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : f == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED;
-	return o != VK_FORMAT_UNDEFINED && can(o) ? o : VK_FORMAT_UNDEFINED;
+	uint32_t fl = 0;
+	if (!can(f)) {
+		const VkFormat l = f == VK_FORMAT_R8_SRGB ? VK_FORMAT_R8_UNORM : f == VK_FORMAT_R8G8_SRGB ? VK_FORMAT_R8G8_UNORM
+		                 : f == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM : f == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : f;
+		if (l != f) fl |= ANA_STORAGE_SRGB;
+		f = l;
+	}
+	if (!can(f)) {
+		f = f == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : f == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_UNDEFINED;
+		fl |= ANA_STORAGE_SWAP;
+		if (f == VK_FORMAT_UNDEFINED || !can(f)) return VK_FORMAT_UNDEFINED;
+	}
+	if (flags) *flags = fl;
+	return f;
 }
 
 // Vulkan clears no block-compressed image (an NVIDIA card stops with "WIDTH CT Violation" on it): the zeroes are copied in, from
@@ -373,15 +384,15 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 	}
 	VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
 	VkImageFormatListCreateInfo fl{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
-	VkFormat list[2] = {_fmt->vk, VK_FORMAT_UNDEFINED};
+	VkFormat list[3] = {_fmt->vk, VK_FORMAT_UNDEFINED, otherStore};
 	if (otherStore != VK_FORMAT_UNDEFINED) // the image's own format has no storage usage, only its views' (extended usage)
 		ii.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
-	else if (_usage & MTLTextureUsagePixelFormatView)
+	if (_usage & MTLTextureUsagePixelFormatView)
 		ii.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
 	else if (_fmt->sibling != MTLPixelFormatInvalid && anaFormat(_fmt->sibling)) {
 		// sRGB <-> linear views are allowed without PixelFormatView (R4.4.4)
 		list[1] = anaFormat(_fmt->sibling)->vk;
-		fl.viewFormatCount = 2;
+		fl.viewFormatCount = otherStore != VK_FORMAT_UNDEFINED && otherStore != list[1] ? 3 : 2;
 		fl.pViewFormats = list;
 		ii.pNext = &fl;
 		ii.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -645,7 +656,8 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 	if (vt == VK_IMAGE_VIEW_TYPE_CUBE || vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
 		vt = VK_IMAGE_VIEW_TYPE_2D_ARRAY; // cube writes go through a 2D-array view (03 §10.7)
 	// a view per level, in consecutive slots: shaders write to any level (abi.h)
-	const VkFormat f = anaStorageFormat(vk, _fmt->vk);
+	uint32_t how = 0;
+	const VkFormat f = anaStorageFormat(vk, _fmt->vk, &how);
 	const uint32_t n = std::min<uint32_t>(16, (uint32_t)_levels);
 	std::vector<VkImageView> views;
 	for (uint32_t l = 0; l < n; l++) {
@@ -663,8 +675,7 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 		for (uint32_t l = 0; l < views.size(); l++) vk->writeSlot(1, s + l, views[l], VK_NULL_HANDLE);
 		_storageView = views[0];
 		_levelViews.assign(views.begin() + 1, views.end());
-		_storageSlot = s | (uint32_t)(views.size() - 1) << ANA_STORAGE_LEVELS_SHIFT | (_pf == MTLPixelFormatA8Unorm ? ANA_STORAGE_ALPHA : 0) |
-		               (f != _fmt->vk ? ANA_STORAGE_SWAP : 0);
+		_storageSlot = s | (uint32_t)(views.size() - 1) << ANA_STORAGE_LEVELS_SHIFT | (_pf == MTLPixelFormatA8Unorm ? ANA_STORAGE_ALPHA : 0) | how;
 	}
 	return _storageSlot == UINT32_MAX ? 0 : _storageSlot;
 }

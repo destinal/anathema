@@ -574,6 +574,24 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 				ops.insert(ops.end(), order.begin(), order.end());
 				texel = b.op(spv::OpSelect, v4f, {b.op(spv::OpCompositeConstruct, v4b, {on, on, on, on}), b.op(spv::OpVectorShuffle, v4f, ops), texel});
 			};
+			// sRGB: few devices store to those formats. A branch, so other textures don't pay for the powers
+			Id srgb = b.op(spv::OpINotEqual, tBool, {b.op(spv::OpBitwiseAnd, tU32, {word, b.cU32(ANA_STORAGE_SRGB)}), b.cU32(0)});
+			Id yes = b.newId(), after = b.newId(), before = curLabel, linear = texel;
+			b.opNoResult(spv::OpSelectionMerge, {after, spv::SelectionControlMaskNone});
+			b.opNoResult(spv::OpBranchConditional, {srgb, yes, after});
+			b.label(yes);
+			curLabel = yes;
+			auto all = [&](float x) { uint32_t u; memcpy(&u, &x, 4); Id c = b.cFloatBits(b.tFloat(32), u); return b.cComposite(v4f, {c, c, c, c}); };
+			auto glsl = [&](uint32_t f, std::vector<uint32_t> v) { v.insert(v.begin(), {b.glsl450(), f}); return b.op(spv::OpExtInst, v4f, v); };
+			Id c = glsl(81 /* NClamp */, {linear, all(0), all(1)});
+			Id low = b.op(spv::OpFMul, v4f, {c, all(12.92f)});
+			Id high = b.op(spv::OpFSub, v4f, {b.op(spv::OpFMul, v4f, {glsl(26 /* Pow */, {c, all(1 / 2.4f)}), all(1.055f)}), all(0.055f)});
+			Id enc = b.op(spv::OpSelect, v4f, {b.op(spv::OpFOrdLessThanEqual, v4b, {c, all(0.0031308f)}), low, high});
+			enc = b.op(spv::OpVectorShuffle, v4f, {enc, linear, 0, 1, 2, 7});
+			b.opNoResult(spv::OpBranch, {after});
+			b.label(after);
+			curLabel = after;
+			texel = b.op(spv::OpPhi, v4f, {enc, yes, linear, before});
 			flagged(ANA_STORAGE_ALPHA, {3, 3, 3, 3});
 			flagged(ANA_STORAGE_SWAP, {2, 1, 0, 3});
 		} else {
