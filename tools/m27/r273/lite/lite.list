@@ -135,6 +135,7 @@ test off user com.apple.cmio.ContinuityCaptureAgent           # [continuity] Con
 test off user com.apple.coreservices.useractivityd            # [continuity] Handoff activities | Handoff
 test off system com.apple.nearbyd                             # [continuity] nearby interaction (UWB) | nothing (no UWB)
 test off system com.apple.wifip2pd                            # [continuity] Wi-Fi peer to peer (AirDrop) | AirDrop
+test off system com.apple.usbmuxd                             # [continuity] iPhone over USB | iPhone sync/tethering over USB
 test off user com.apple.ThreadCommissionerService             # [continuity] Thread network commissioning | Matter/Thread
 lite off user com.apple.icdd                                  # [media] Image Capture devices (crashes 2x) | Image Capture, scanners/cameras
 test off user com.apple.photoanalysisd                        # [media] photo analysis | Photos people/scenes
@@ -187,6 +188,10 @@ lite off system com.apple.aslmanager                          # [diag] old ASL l
 
 # --- security daemons (relaxes security checks: listed in the commit and PROGRESS.md)
 lite off system com.apple.security.xprotectd                  # [security] XProtect malware scanning (respawns 60x in 10 min) | malware detection
+lite off system com.apple.XProtect.daemon.scan                # [security] XProtect scan, periodic | malware scan
+lite off system com.apple.XProtect.daemon.scan.startup        # [security] XProtect scan at boot | malware scan
+lite off user com.apple.XProtect.agent.scan                   # [security] XProtect scan, periodic | malware scan
+lite off user com.apple.XProtect.agent.scan.startup           # [security] XProtect scan at login | malware scan
 lite off system com.apple.endpointsecurity.endpointsecurityd  # [security] Endpoint Security (respawns 15x) | ES clients (third-party security tools)
 lite off system com.apple.alf                                 # [security] application firewall | the firewall
 lite off user com.apple.frauddefensed                         # [security] fraud defence | nothing needed

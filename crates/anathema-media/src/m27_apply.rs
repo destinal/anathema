@@ -667,7 +667,8 @@ pub enum ProfileItem {
     Pref { system: bool, domain: String, key: String, val: Value },
 }
 
-/// The light profiles. `Test` changes nothing a test could notice; `Lite` is every line and relaxes security checks.
+/// The light profiles made by switching jobs off. `Test` changes nothing a test could notice; `Lite` is every line and
+/// relaxes security checks. The third one, `lite-min`, goes the other way: see [`parse_keep`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Profile {
     Test,
@@ -752,6 +753,59 @@ pub fn parse_profile(text: &str, want: Profile) -> Result<Vec<ProfileItem>> {
             out.push(item);
         }
     }
+    Ok(out)
+}
+
+/// Where launchd finds its jobs: (system domain?, folder). Safari's agents are in the App cryptex, XProtect's scans and
+/// usbmuxd in /Library/Apple.
+pub const JOB_DIRS: [(bool, &str); 7] = [
+    (true, LD), (true, "Library/LaunchDaemons"), (true, "Library/Apple/System/Library/LaunchDaemons"), (false, LA), (false, "Library/LaunchAgents"),
+    (false, "Library/Apple/System/Library/LaunchAgents"), (false, "System/Cryptexes/App/System/Library/LaunchAgents"),
+];
+
+/// Every launchd job of a system, from the property lists under `root`: (system domain?, label).
+pub fn launchd_jobs(root: &Path) -> Result<Vec<(bool, String)>> {
+    let mut out = std::collections::BTreeSet::new();
+    for (system, dir) in JOB_DIRS {
+        let Ok(entries) = fs::read_dir(root.join(dir)) else { continue };
+        for e in entries {
+            let p = e?.path();
+            if p.extension().is_none_or(|x| x != "plist") {
+                continue;
+            }
+            // a file our parser does not take is still a job for launchd: its name is the label's by Apple's habit
+            let named = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let label = parse_any(&fs::read(&p)?).ok().and_then(|(v, _)| v.get("Label").and_then(|l| l.as_str()).map(str::to_string));
+            out.insert((system, label.unwrap_or(named)));
+        }
+    }
+    ensure!(out.len() > 100, "{}: only {} launchd jobs, that is no whole system", root.display(), out.len());
+    Ok(out.into_iter().collect())
+}
+
+/// `lite-min`, the smallest desktop (tools/m27/r273/lite/min.list): `keep system|user LABEL` names the jobs that stay and
+/// everything else in `jobs` goes off. The `pref` lines are lite's, without the first word. A kept job that the system
+/// does not have is an error, so the list cannot go stale unseen; a line `keep? ...` may be missing.
+pub fn parse_keep(text: &str, jobs: &[(bool, String)]) -> Result<Vec<ProfileItem>> {
+    let mut keep = std::collections::BTreeSet::new();
+    let mut out = vec![];
+    for (n, line) in text.lines().enumerate() {
+        let f: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
+        match f[..] {
+            [] => {}
+            [k @ ("keep" | "keep?"), dom @ ("system" | "user"), label] => {
+                let j = (dom == "system", label.to_string());
+                ensure!(k == "keep?" || jobs.contains(&j), "line {}: this system has no {dom} job {label}", n + 1);
+                keep.insert(j);
+            }
+            ["pref", ..] => out.extend(parse_profile(&format!("lite {line}"), Profile::Lite)?),
+            _ => bail!("line {}: {line:?}: keep system|user LABEL, or pref ...", n + 1),
+        }
+    }
+    for must in ["com.apple.WindowServer", "com.apple.loginwindow", "com.apple.MobileFileIntegrity", "com.apple.securityd", "com.apple.opendirectoryd"] {
+        ensure!(keep.contains(&(true, must.to_string())), "the list does not keep {must}");
+    }
+    out.extend(jobs.iter().filter(|j| !keep.contains(j)).map(|(system, label)| ProfileItem::Off { system: *system, label: label.clone() }));
     Ok(out)
 }
 
@@ -1699,6 +1753,24 @@ mod tests {
             assert!(parse_profile(bad, Profile::Lite).is_err(), "{bad} parsed");
         }
         assert!(parse_profile("lite off user com.apple.ReportCrash # [diag] x", Profile::Test).unwrap().is_empty());
+    }
+
+    #[test]
+    fn lite_min_keeps_only_its_list() {
+        let must = "keep system com.apple.WindowServer\nkeep system com.apple.loginwindow\nkeep system com.apple.MobileFileIntegrity\n\
+                    keep system com.apple.securityd\nkeep system com.apple.opendirectoryd # why\n";
+        let mut jobs: Vec<_> = ["WindowServer", "loginwindow", "MobileFileIntegrity", "securityd", "opendirectoryd", "mds"].map(|l| (true, format!("com.apple.{l}"))).into();
+        jobs.push((false, "com.apple.Finder".into()));
+        jobs.push((false, "com.apple.mds".into()));
+        let list = format!("{must}keep user com.apple.Finder\nkeep? system com.anathema.x\npref user com.apple.dock autohide bool true\n");
+        let items = parse_keep(&list, &jobs).unwrap();
+        let off: Vec<_> = items.iter().filter_map(|i| match i { ProfileItem::Off { system, label } => Some((*system, label.as_str())), _ => None }).collect();
+        assert_eq!(off, [(true, "com.apple.mds"), (false, "com.apple.mds")]);
+        assert_eq!(items.len(), 3);
+        assert!(parse_keep(&format!("{must}keep user com.apple.gone\n"), &jobs).is_err());
+        assert!(parse_keep("keep user com.apple.Finder\n", &jobs).is_err());
+        assert!(parse_keep(&format!("{must}off user com.apple.Finder\n"), &jobs).is_err());
+        assert!(launchd_jobs(Path::new("/nonexistent")).is_err());
     }
 
     #[test]

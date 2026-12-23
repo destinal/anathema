@@ -1,0 +1,96 @@
+# lite-min: the smallest macOS 27 desktop: Finder, Dock, menus and one app's window. The other way round than lite.list:
+# every launchd job of the system goes off that has no line here (anathema-media m27-profile --profile lite-min).
+#   keep system|user LABEL      # what needs it, or what was seen without it
+#   keep? system|user LABEL     the same, but the system may lack the job
+#   pref system|user DOMAIN KEY TYPE VALUE    as in lite.list
+# "seen:" = tried without the job on 27.3 (26C62) in QEMU. For test machines and small old PCs, never a default or a release.
+
+                                                                        # keep SCOPE LABEL # why
+keep system com.apple.logd                                               # log, crash reasons
+keep system com.apple.notifyd                                            # notify(3), everything waits for it
+keep system com.apple.cfprefsd.xpc.daemon                                # preferences
+keep system com.apple.distnoted.xpc.daemon                               # distributed notifications
+keep system com.apple.configd                                            # network, computer name
+keep system com.apple.opendirectoryd                                     # accounts, passwords
+keep system com.apple.diskarbitrationd                                   # disks, bootfix
+keep system com.apple.fseventsd                                          # Finder sees changed files
+keep system com.apple.UserEventAgent-System                              # launch events (network, sleep)
+keep system com.apple.kernelmanagerd                                     # kext requests, IOKit matching
+keep system com.apple.kernelmanager_helper                               # its helper
+keep system com.apple.securityd                                          # keychain, authorization
+keep system com.apple.securityd.system                                   # system keychain
+keep system com.apple.security.authhost                                  # password dialogs
+keep system com.apple.security.agent.login                               # password dialogs at login
+keep system com.apple.trustd                                             # certificates, code signatures
+keep system com.apple.trustdFileHelper                                   # its helper
+keep system com.apple.tccd.system                                        # privacy checks
+keep system com.apple.MobileFileIntegrity                                # amfid: signatures
+keep system com.apple.security.syspolicy                                 # Gatekeeper
+keep system com.apple.taskgated                                          # entitlements
+keep system com.apple.taskgated-helper                                   # its helper
+keep system com.apple.secinitd                                           # sandboxed programs start through it
+keep system com.apple.containermanagerd.system                           # containers of sandboxed programs
+keep system com.apple.runningboardd                                      # app life cycle
+keep system com.apple.coreservices.launchservicesd                       # which apps run
+keep system com.apple.lsd                                                # which app opens what
+keep system com.apple.coreservicesd                                      # Carbon, Finder
+keep system com.apple.coreservices.appleevents                           # apple events, open
+keep system com.apple.powerd                                             # power, display sleep, caffeinate
+keep system com.apple.hidd                                               # keyboard, mouse
+keep system com.apple.WindowServer                                       # the screen
+keep system com.apple.loginwindow                                        # login, session
+keep system com.apple.logind                                             # session records loginwindow asks for
+keep system com.apple.sessionlogoutd                                     # log out
+keep system com.apple.mobile.keybagd                                     # keybag, login
+keep system com.apple.mobile.usermanagerd                                # login asks it
+keep system com.apple.mobilegestalt.xpc                                  # model questions
+keep system com.apple.CoreAuthentication.daemon                          # login, password
+keep system com.apple.LocalAuthentication.userauthd                      # login, password
+keep system com.apple.displaypolicyd                                     # displays
+keep system com.apple.colorsyncd                                         # colour profiles
+keep system com.apple.colorsync.displayservices                          # colour profiles of displays
+keep system com.apple.iconservices.iconservicesagent                     # icons
+keep system com.apple.iconservices.iconservicesd                         # icons
+keep system com.apple.mDNSResponder.reloaded                             # names
+keep system com.apple.mDNSResponderHelper.reloaded                       # names
+keep system com.apple.xpc.smd                                            # login items, helpers
+keep system com.apple.ReportCrash.Root                                   # crash reports
+keep system com.apple.osanalytics.osanalyticshelper                      # crash reports
+keep system com.apple.CrashReporterSupportHelper                         # crash reports
+keep system com.apple.bsd.dirhelper                                      # temporary folders
+keep system com.apple.DesktopServicesHelper                              # Finder copies
+keep system com.openssh.sshd                                             # our shell
+keep system com.anathema.bootfix                                         # ours
+keep system com.anathema.btstub                                          # ours: WindowServer asks bluetoothd
+keep system com.anathema.necp                                            # ours
+keep? system com.anathema.bootmark                                       # ours
+keep? system com.anathema.test.awake                                     # ours
+keep user com.apple.Dock.agent                                           # Dock, Mission Control, wallpaper window
+keep user com.apple.Finder                                               # Finder
+keep user com.apple.MenuBarAgent                                         # menu bar
+keep user com.apple.UserEventAgent-Aqua                                  # launch events of the session
+keep user com.apple.UserEventAgent-LoginWindow                           # the same at the login screen
+keep user com.apple.cfprefsd.xpc.agent                                   # preferences
+keep user com.apple.distnoted.xpc.agent                                  # notifications between programs
+keep user com.apple.lsd                                                  # which app opens what
+keep user com.apple.pboard                                               # copy and paste
+keep user com.apple.secd                                                 # keychain
+keep user com.apple.trustd.agent                                         # certificates
+keep user com.apple.tccd                                                 # privacy checks
+keep user com.apple.secinitd                                             # sandboxed programs
+keep user com.apple.containermanagerd                                    # containers
+keep user com.apple.iconservices.iconservicesagent                       # icons
+keep user com.apple.coreservices.uiagent                                 # "app is damaged" and other questions
+keep user com.apple.csuseragent                                          # core services
+keep user com.apple.security.agent                                       # password dialogs
+keep user com.apple.security.authhost                                    # password dialogs
+keep user com.apple.ReportCrash                                          # crash reports
+keep system com.apple.corebrightnessd                                    # seen: WindowServer never lights the display without it (com.apple.backlightd)
+keep system com.apple.sysmond                                            # pgrep, Activity Monitor
+pref user com.apple.loginwindow LoginwindowLaunchesRelaunchApps bool false # no windows from last time
+pref user com.apple.loginwindow TALLogoutSavesState bool false           # the same
+pref user .GlobalPreferences NSQuitAlwaysKeepsWindows bool false         # the same
+pref user com.apple.universalaccess reduceTransparency bool true         # a light menu bar: black text on the black desktop else
+keep system com.apple.storagekitd                                        # seen: the login screen asks it for the wallpaper of the disk and waits for ever
+keep user com.apple.WindowManager.agent                                  # seen: the Dock crashes at each login (in WindowManager's library) and comes 40 s later
+pref user com.apple.loginwindow TALAppsToRelaunchAtLogin array empty     # no windows from last time
