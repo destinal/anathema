@@ -61,7 +61,7 @@ impl Mac {
             ("timeout", "shift; exec \"$@\"".into()),
             ("fsck_apfs", format!("echo \"fsck_apfs $*\" >> {d}/calls; rm -f {d}/damaged")),
             ("chown", "exit 0".into()),
-            ("mount_apfs", format!("echo \"mount_apfs $*\" >> {d}/calls; [ \"$1\" != -o ] || shift 2; case $2 in */spot) [ ! -e {d}/no-index ] || exit 1;; *.mnt) [ ! -e {d}/damaged ] || exit 1; mv {d}/vol/Store-V2 $2/;; esac; echo \"$1 on $2 (apfs, local, journaled)\" >> {d}/mounts")),
+            ("mount_apfs", format!("echo \"mount_apfs $*\" >> {d}/calls; [ \"$1\" != -o ] || shift 2; case $2 in */spot) [ ! -e {d}/no-index ] || exit 1;; *.mnt) [ -d $2 ] && [ ! -e {d}/damaged ] || exit 1; mv {d}/vol/Store-V2 $2/;; esac; echo \"$1 on $2 (apfs, local, journaled)\" >> {d}/mounts")),
             ("newfs_apfs", format!("echo \"newfs_apfs $*\" >> {d}/calls; case \"$*\" in *AnxIndex*) f=added-index;; *) f=added;; esac; [ ! -e {d}/full ] || exit 1; cat {d}/$f >> {d}/ioreg; [ ! -e {d}/hang ] || exec /bin/sleep 60")),
             (
                 "umount",
