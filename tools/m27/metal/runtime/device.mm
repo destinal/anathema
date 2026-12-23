@@ -208,6 +208,17 @@ static void anaIdentityLog(id self, const char *what, uint64_t value)
 {
 	static std::mutex lock;
 	static std::set<std::string> seen;
+	// CoreDisplay asks for the accelerator port with every other command buffer: known by its return addresses, because
+	// naming the callers takes 0.3 ms
+	static std::set<std::vector<void *>> places;
+	{
+		std::vector<void *> at(8);
+		at.resize((size_t)backtrace(at.data(), (int)at.size()));
+		at.push_back((__bridge void *)self);
+		std::lock_guard<std::mutex> g(lock);
+		if (places.size() > 4096 || !places.insert(at).second)
+			return;
+	}
 	std::string callers = anaCallers();
 	char key[64];
 	snprintf(key, sizeof key, "%p %s ", (__bridge void *)self, what);
