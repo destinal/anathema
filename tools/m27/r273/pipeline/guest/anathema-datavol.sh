@@ -43,19 +43,17 @@ internal() {
 }
 S=/.Spotlight-V100
 K=/var/db/anathema-index # the UUID of the volume, from before its first use until it is gone
-T=/var/db/anathema-index.mnt
+T=/private/var/empty # a folder that is always there: on a full disk none can be made
 left() { vols | awk -v c="$C" -v u="$(cat $K 2>/dev/null)" '
 	$1 ~ ("^" c "s[0-9]+$") && ((NF == 3 && $3 == "AnxIndex") || (length(u) > 1 && $2 == u)) { print $1 }'; }
 clear_index() { # DEVICE: nothing is left to read on it
 	umount -f "/dev/$1" >/dev/null 2>&1
-	mkdir -p $T && chmod 700 $T
 	mount_apfs -o nobrowse "/dev/$1" $T || { timeout 10 fsck_apfs -y "/dev/r$1" >/dev/null 2>&1; mount_apfs -o nobrowse "/dev/$1" $T; }
-	mount | grep -q "^/dev/$1 on .*/anathema-index.mnt (apfs" || { rmdir $T; return 1; }
+	mount | grep -q "^/dev/$1 on $T (apfs" || return 1
 	chflags -R 0 $T
 	find $T -mindepth 1 -delete || find $T -type f -exec sh -c 'for f; do : > "$f"; done' sh {} +
 	n=$(find $T -name .fseventsd -prune -o -type f -size +0c -print) && [ -z "$n" ]; r=$?
 	umount $T || umount -f $T
-	rmdir $T
 	return $r
 }
 # A start from an external drive: an index volume that an internal one left (the drive went into a USB case, another

@@ -36,6 +36,7 @@ impl Mac {
         let dir = std::env::temp_dir().join(format!("anx-datavol-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::create_dir_all(dir.join("empty.mnt")).unwrap();
         for (f, s) in [("calls", ""), ("log", ""), ("fstab", fstab), ("mounts", mounts), ("bootuuid", bootuuid)] {
             fs::write(dir.join(f), s).unwrap();
         }
@@ -55,6 +56,8 @@ impl Mac {
                 format!("[ \"$1\" = list ] && exit 0; echo \"diskutil $*\" >> {d}/calls; case $2 in deleteVolume) [ ! -e {d}/no-delete ] || exit 1; cp {d}/ioreg-without {d}/ioreg;; *) cat {d}/added >> {d}/ioreg;; esac"),
             ),
             ("chflags", "exit 0".into()),
+            // a disk without any room left
+            ("mkdir", format!("[ ! -e {d}/no-room ] || exit 1; exec /bin/mkdir \"$@\"")),
             ("timeout", "shift; exec \"$@\"".into()),
             ("fsck_apfs", format!("echo \"fsck_apfs $*\" >> {d}/calls; rm -f {d}/damaged")),
             ("chown", "exit 0".into()),
@@ -95,6 +98,7 @@ impl Mac {
                 .replace("/etc/fstab", &format!("{d}/fstab"))
                 .replace("/var/run/", &format!("{d}/"))
                 .replace("/var/db/", &format!("{d}/"))
+                .replace("/private/var/empty", &format!("{d}/empty.mnt"))
                 .replace("L=/System/", &format!("L={d}/System/"))
                 .replace("/usr/local/sbin/anathema-datavol", &format!("/bin/sh {d}/datavol"))
                 .replace("/.Spotlight-V100", &format!("{d}/spot"))
@@ -318,7 +322,7 @@ fn no_index_volume_on_an_external_start_drive() {
 #[test]
 fn a_left_index_volume_is_emptied_then_deleted() {
     let line = "UUID=CCCC-6 none apfs rw,noauto\n";
-    for flag in ["", "damaged", "no-delete", "renamed", "no-bootuuid", "two-data", "early-never-ran"] {
+    for flag in ["", "damaged", "no-room", "no-delete", "renamed", "no-bootuuid", "two-data", "early-never-ran"] {
         let name = if flag == "renamed" { "My Disk" } else { "AnxIndex" };
         let mut own = with_root(&[("disk3s5", "CCCC-5", "AnxData")]);
         if flag == "two-data" {
@@ -328,7 +332,7 @@ fn a_left_index_volume_is_emptied_then_deleted() {
         let m = Mac::new(&format!("left-{flag}"), &vols, ROOT, &format!("{line}UUID=DDDD-1 /x apfs rw\n"), if flag == "no-bootuuid" { "" } else { "CCCC-1" });
         m.drives(&drive("disk3s1", "External", "No"));
         let get = |f: &str| fs::read_to_string(m.dir.join(f)).unwrap();
-        if ["damaged", "no-delete"].contains(&flag) {
+        if ["damaged", "no-room", "no-delete"].contains(&flag) {
             fs::write(m.dir.join(flag), "").unwrap();
         }
         fs::write(m.dir.join("anathema-index"), "CCCC-6\n").unwrap();
