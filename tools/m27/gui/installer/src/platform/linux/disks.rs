@@ -241,7 +241,7 @@ const UNREADABLE: &str = "?unreadable";
 fn loader_waits(names: &[String]) -> bool {
     let has = |n: &str| names.iter().any(|x| x == n);
     let folder_waits = names.iter().any(|n| n.starts_with("ANATHEMA/LOADER")) && !has("EFI");
-    has("ANATHEMA") && (folder_waits || has("EFI/BOOT/BOOTX64.LDR")) && !has("EFI/BOOT/BOOTX64.EFI") && !has(UNREADABLE)
+    has("ANATHEMA") && (folder_waits || has("EFI/BOOT/BOOTX64.LDR")) && !has("EFI/BOOT/BOOTX64.EFI") && !has("EFI/ANATHEMA/BOOTX64.EFI") && !has(UNREADABLE)
 }
 
 /// The names in the root of a FAT32 volume and in its EFI folder, upper case: enough to tell whose boot files
@@ -317,8 +317,10 @@ fn fat32_boot_names(f: &File, off: u64) -> Vec<String> {
             let efi = entries(first);
             names.extend(efi.iter().filter(|(n, ..)| !n.starts_with('.')).map(|(n, ..)| format!("EFI/{n}")));
             // the loader is a file in EFI/BOOT: whether it is there says whether an installation was finished
-            if let Some((_, boot, true)) = efi.iter().find(|(n, _, d)| n == "BOOT" && *d) {
-                names.extend(entries(*boot).into_iter().filter(|(n, ..)| !n.starts_with('.')).map(|(n, ..)| format!("EFI/BOOT/{n}")));
+            for folder in ["BOOT", "ANATHEMA", "MICROSOFT"] {
+                if let Some((_, at, true)) = efi.iter().find(|(n, _, d)| n == folder && *d) {
+                    names.extend(entries(*at).into_iter().filter(|(n, ..)| !n.starts_with('.')).map(|(n, ..)| format!("EFI/{folder}/{n}")));
+                }
             }
         }
     }
@@ -572,7 +574,7 @@ pub fn list() -> Vec<Disk> {
         };
         let guid = File::open(format!("/dev/{name}")).map(|f| table_guid(&f, &table)).unwrap_or_default();
         let unrecognised = unrecognised(File::open(format!("/dev/{name}")), size, &table, &parts);
-        out.push(Disk { id: name.clone(), model, serial, size, bus, rotational: rd(format!("{base}/queue/rotational")) == "1", table: if table == "none" { String::new() } else { table }, parts, systems, refusal, generation: rd(format!("{base}/diskseq")), loader: boot_names.iter().any(|b| b == "EFI/BOOT/BOOTX64.EFI"), unrecognised, guid });
+        out.push(Disk { id: name.clone(), model, serial, size, bus, rotational: rd(format!("{base}/queue/rotational")) == "1", table: if table == "none" { String::new() } else { table }, parts, systems, refusal, generation: rd(format!("{base}/diskseq")), loader: boot_names.iter().any(|b| b == "EFI/BOOT/BOOTX64.EFI" || b == "EFI/ANATHEMA/BOOTX64.EFI"), unrecognised, guid });
     }
     if halves {
         refuse_other_halves(&mut out);

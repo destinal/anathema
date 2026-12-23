@@ -31,6 +31,8 @@ pub enum SimNet {
 pub struct Scenario {
     /// what the firmware takes at the end: "" (an entry at the end of the boot order), "once" or "none"
     pub boot_entry: String,
+    /// another system is in the PC: the loader goes to its own path
+    pub other: bool,
     pub net: SimNet,
     pub no_disks: bool,
     /// how many times faster than real the fake core runs
@@ -70,7 +72,7 @@ pub struct Scenario {
 
 impl Default for Scenario {
     fn default() -> Self {
-        Scenario { boot_entry: String::new(), net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false, room: false, unfinished: false, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, media: false }
+        Scenario { boot_entry: String::new(), other: false, net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false, room: false, unfinished: false, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, media: false }
     }
 }
 
@@ -105,6 +107,7 @@ impl Scenario {
                 "newcpu" => sc.new_cpu = true,
                 "leak" => sc.leak = true,
                 "bootentry" => sc.boot_entry = v.to_string(),
+                "other" => sc.other = true,
                 "sidebyside" => sc.side_by_side = true,
                 "hot" => sc.hot = true,
                 "nopack" => sc.no_pack = true,
@@ -145,6 +148,7 @@ pub struct Sim {
     /// "saved to the stick" as (reason, text)
     pub beside: std::sync::atomic::AtomicUsize,
     pub unfinished_erased: std::sync::atomic::AtomicUsize,
+    pub chosen: Mutex<crate::model::Start>,
     pub saved_logs: Mutex<Vec<(String, String)>>,
     /// the share of its speed the processor was last allowed (percent)
     pub speed: std::sync::atomic::AtomicUsize,
@@ -165,7 +169,7 @@ impl Sim {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("anathema-installer-sim-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::create_dir_all(&dir);
-        Sim { unplugged: AtomicBool::new(sc.battery), sc, no_link: AtomicBool::new(false), no_answer: AtomicBool::new(false), no_internet: dir.join("no-internet"), asking: Mutex::default(), wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), beside: std::sync::atomic::AtomicUsize::new(0), unfinished_erased: std::sync::atomic::AtomicUsize::new(0), saved_logs: Mutex::new(Vec::new()), speed: std::sync::atomic::AtomicUsize::new(100) }
+        Sim { unplugged: AtomicBool::new(sc.battery), sc, no_link: AtomicBool::new(false), no_answer: AtomicBool::new(false), no_internet: dir.join("no-internet"), asking: Mutex::default(), wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), beside: std::sync::atomic::AtomicUsize::new(0), unfinished_erased: std::sync::atomic::AtomicUsize::new(0), chosen: Default::default(), saved_logs: Mutex::new(Vec::new()), speed: std::sync::atomic::AtomicUsize::new(100) }
     }
     fn pause(&self, secs: f64) {
         // the UI's waiting states should be seen, but tests should not crawl
@@ -551,6 +555,36 @@ impl Platform for Sim {
         }
         progress(used, used);
         Ok(())
+    }
+    fn other_system(&self, _disk: &Disk, _place: &Place) -> crate::model::OtherSystem {
+        if self.sc.other {
+            crate::model::OtherSystem::Named { name: "Windows on Samsung SSD 870".into(), on: "Samsung SSD 870".into() }
+        } else {
+            crate::model::OtherSystem::None
+        }
+    }
+    fn vendor(&self) -> String {
+        "HP".into()
+    }
+    fn choose_start(&self, start: crate::model::Start) {
+        *self.chosen.lock().unwrap() = start;
+    }
+    fn outcome(&self) -> Option<crate::model::Outcome> {
+        self.sc.other.then(|| crate::model::Outcome { other: "Windows on Samsung SSD 870".into(), asked: *self.chosen.lock().unwrap(), kept: self.sc.boot_entry != "none", unread: false, old: false })
+    }
+    fn start_macos_once(&self, _disk: &Disk, note: Note) -> Result<(), String> {
+        note("macOS starts once");
+        Ok(())
+    }
+    fn boot_move_plan(&self, disk: &Disk) -> Result<crate::model::BootMovePlan, String> {
+        Ok(crate::model::BootMovePlan { list: vec!["1. UEFI OS (added by your PC)".into(), "2. Windows Boot Manager".into()], can_go_back: false, other: Some("Windows on Samsung SSD 870".into()), unclear: None, found: vec![format!("Anathema on {}.", disk.friendly()), "Also found: Windows on Samsung SSD 870.".into()] })
+    }
+    fn boot_move(&self, _disk: &Disk, start: Option<crate::model::Start>, note: Note) -> Result<String, String> {
+        note("the boot order was changed");
+        Ok(match start {
+            Some(asked) => crate::model::start_text(&crate::model::Outcome { other: "Windows on Samsung SSD 870".into(), asked, kept: true, unread: false, old: false }, "HP"),
+            None => "Done.".into(),
+        })
     }
     fn erase_unfinished(&self, disk: &Disk, note: Note) -> Result<(), DriveError> {
         let now = self.disks();
