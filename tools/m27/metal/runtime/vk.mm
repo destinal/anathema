@@ -283,8 +283,14 @@ bool AnaVk::init(std::string &why)
 	e12.shaderStorageImageArrayNonUniformIndexing = f12.shaderStorageImageArrayNonUniformIndexing;
 	bindless = f12.runtimeDescriptorArray && f12.descriptorBindingPartiallyBound && f12.descriptorBindingSampledImageUpdateAfterBind &&
 	           f12.descriptorBindingStorageImageUpdateAfterBind && f12.descriptorBindingUpdateUnusedWhilePending;
-	// without descriptor indexing: fixed bindings (vk.h). ANATHEMA_METAL_FIXED_BINDINGS: on any device, for tests
-	fixedBindings = (!bindless || getenv("ANATHEMA_METAL_FIXED_BINDINGS")) && hasPush && nullDescriptor;
+	// without descriptor indexing: fixed bindings (vk.h). ANATHEMA_METAL_FIXED_BINDINGS or the plist's FixedBindings: on any device, for tests
+	bool wantFixed = getenv("ANATHEMA_METAL_FIXED_BINDINGS");
+	if (CFPropertyListRef v = CFPreferencesCopyValue(CFSTR("FixedBindings"), CFSTR("/Library/Preferences/net.summyt.anathema.metal"),
+	                                                 kCFPreferencesAnyUser, kCFPreferencesCurrentHost)) {
+		wantFixed |= CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)v);
+		CFRelease(v);
+	}
+	fixedBindings = (!bindless || wantFixed) && hasPush && nullDescriptor;
 	if (fixedBindings) bindless = false;
 	bool texelBindless = f12.descriptorBindingUniformTexelBufferUpdateAfterBind && f12.descriptorBindingStorageTexelBufferUpdateAfterBind;
 	e12.descriptorBindingUniformTexelBufferUpdateAfterBind = f12.descriptorBindingUniformTexelBufferUpdateAfterBind;
