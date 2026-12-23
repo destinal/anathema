@@ -9,6 +9,7 @@
 #import "encoders.h"
 #include <algorithm>
 #include <cmath>
+#include <pthread.h>
 #include <set>
 
 // ---- sampler states ----
@@ -325,6 +326,7 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	if (!(self = [super initWithDevice:d]))
 		return nil;
 	AnaVk *vk = d.vk;
+	const uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	self.label = desc.label;
 	auto fail = [&](NSString *msg) {
 		if (error) *error = anaError(MTLLibraryErrorDomain, MTLLibraryErrorUnsupported, @"%@", msg);
@@ -494,7 +496,16 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 	                                                                                  : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	key.fill = (int)MTLTriangleFillModeFill;
 	key.depthClamp = (int)MTLDepthClipModeClip;
+	const uint64_t translated = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	[self variant:key];
+	const uint64_t done = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	if (done - started > 8000000) { // half a frame: worth knowing whose time it was
+		char thread[64] = "";
+		pthread_getname_np(pthread_self(), thread, sizeof thread);
+		anaLog("pipeline %s / %s made in %.1f ms (translated %.1f, compiled %.1f) on %s %s", _vsName.c_str(), self.label.length ? self.label.UTF8String : _fsName.c_str(),
+		       (done - started) / 1e6, (translated - started) / 1e6, (done - translated) / 1e6, pthread_main_np() ? "the main thread" : thread,
+		       dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL) ?: "");
+	}
 	return self;
 }
 
@@ -1405,7 +1416,13 @@ static MTLRenderPassColorAttachmentDescriptor *colorAttachment(MTLRenderPassColo
 		_variantKey.topologyClass = topologyClass;
 		_variantKey.fill = (int)_fill;
 		_variantKey.depthClamp = (int)_depthClip;
+		const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		_variant = [_pipe variant:_variantKey];
+		const uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+		if (ns > 4000000) // the draw had to wait: the pass is not what the pipeline was made for
+			anaLog("a draw waited %.1f ms for a variant of pipeline %s: colour formats %d %d %d, depth %d, stencil %d, topology %d, fill %d, clip %d", ns / 1e6,
+			       _pipe.fsInfo.name.c_str(), _variantKey.color[0], _variantKey.color[1], _variantKey.color[2], _variantKey.depth, _variantKey.stencil,
+			       _variantKey.topologyClass, _variantKey.fill, _variantKey.depthClamp);
 		_variantOf = _pipe;
 	}
 	const VkPipeline p = _variant;
