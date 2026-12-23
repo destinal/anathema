@@ -21,7 +21,7 @@ static int err(int e)
 {
 	switch (e) {
 	case HGT_OK: return AGPU_OK;
-	case HGT_EINVAL: return AGPU_EINVAL;
+	case HGT_EINVAL: case HGT_EREFUSED: return AGPU_EINVAL;
 	case HGT_ENOMEM: return AGPU_ENOMEM;
 	case HGT_EFULL: return AGPU_ENOSPC;
 	default: return AGPU_ENODEV;
@@ -152,7 +152,10 @@ int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint
 		while (s && !jobsFree(s) && !s->dead) { hswUnlock(); hswSleepMs(1); hswLock(); s = space(ch->c); }     // others filled the queue; every job ends
 		if (!s) { e = HGT_ELOST; break; }
 		for (; k < HGT_JOB_BATCHES && i < n; k++, i++) b[k] = HgtBatch{(uint32_t)p[i].va, p[i].va_len};
-		e = hgtSubmit(H, s, b, k, seq);
+		while ((e = hgtSubmit(H, s, b, k, seq)) == HGT_EFULL && !hgtIdle(H)) {      // the copies of others' batches take the room
+			hswUnlock(); hswSleepMs(1); hswLock();
+			if (!(s = space(ch->c))) { e = HGT_ELOST; break; }
+		}
 	}
 	hswUnlock();
 	hswWork();

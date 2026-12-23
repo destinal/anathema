@@ -28,6 +28,7 @@ struct Sim {
 	int violations = 0, privileged = 0, allocs = 0;
 	bool inBatch = false, dead = false, verbose = false, resetWorks = true, wakes = true, resetting = false;
 	uint32_t bb = 0;
+	bool bbGG = false;                              // the batch comes from the GGTT
 	// the execution units: what the last job left in the registers of each thread and in both halves of local memory, and whose it is
 	uint32_t surfBase = 0, dynBase = 0, insBase = 0, desc = 0, curbe = 0, cleared = 0, left = 1, kernelDir = (BORDER + 65536) * 4 << 10;
 	int clears = 0, lazy = 0;                       // lazy: so many jobs miss a hardware thread
@@ -72,7 +73,7 @@ struct Sim {
 		uint32_t ringLen = (reg[RING_CTL] & 0x1ff000) + 4096;
 		bool user = inBatch;
 		auto next = [&]() -> uint32_t {
-			if (user) { uint32_t v = *pp(bb); bb += 4; return v; }
+			if (user) { uint32_t v = bbGG ? *gg(bb) : *pp(bb); bb += 4; return v; }
 			uint32_t v = *gg(reg[RING_START] + reg[RING_HEAD]);
 			reg[RING_HEAD] = (reg[RING_HEAD] + 4) % ringLen;
 			return v;
@@ -121,20 +122,22 @@ struct Sim {
 		case OP_NOOP: case OP_ARB_ON_OFF: break;
 		case 0x23: next(); next(); if (user) privileged++; else bad("GGTT update"); break;
 		case 0x28: next(); next(); if (user) privileged++; break;
-		case 0x2a: next(); next(); if (user) privileged++; break;
+		case 0x2a: r = next(); a = next(); if (user) privileged++; else { auto g = [&](uint32_t x) -> uint32_t & { return x >= 0x2600 && x < 0x2640 ? gpr[(x - 0x2600) / 4] : reg[x]; }; g(a) = g(r); } break;
+		case 0x1a: for (uint32_t n = (c & 0x3f) + 1; n--;) next(); break;
+		case 0xc: break;
 		case 0x21: next(); next(); if (user) privileged++; else bad("store by index"); break;
 		case 7: if (user) privileged++; break;
 		case OP_USER_INTERRUPT: reg[GTIIR] |= 1; break;
 		case OP_BATCH_END: if (!user) bad("batch end in the ring"); inBatch = false;
 			if (reg[PP_DIR_BASE] == kernelDir && cleared == 2) { left = 0; clears++; }
 			cleared = 0; break;
-		case OP_BATCH_START: bb = next(); if (!user && !(c & MI_BATCH_PPGTT && c & MI_BATCH_NON_SECURE)) bad("privileged batch");
+		case OP_BATCH_START: bb = next(); bbGG = !(c & MI_BATCH_PPGTT); if (!user && !(c & MI_BATCH_NON_SECURE)) bad("privileged batch");
 			if (!user && reg[PP_DIR_BASE] != kernelDir) {
 				if (left && left != reg[PP_DIR_BASE]) bad("a client finds what another left in the execution units");
 				left = reg[PP_DIR_BASE];
 			}
 			inBatch = true; break;
-		case OP_LRI: for (uint32_t n = ((c & 0xff) + 1) / 2; n--;) { r = next(); v = next(); if (user) privileged++; else reg[r] = v; } break;
+		case OP_LRI: for (uint32_t n = ((c & 0xff) + 1) / 2; n--;) { r = next(); v = next(); if (user) privileged++; else if (r >= 0x2600 && r < 0x2640) gpr[(r - 0x2600) / 4] = v; else reg[r] = v; } break;
 		case OP_STORE_DW: next(); a = next(); v = next(); if (c & MI_GLOBAL_GTT) { if (user) { privileged++; break; } *gg(a) = v; } else *pp(a) = v; break;
 		case OP_SRM: case OP_LRM:
 			r = next(); a = next();
@@ -198,6 +201,7 @@ struct Sim {
 			return true;
 		};
 		o.free = [](void *c, HgtMem *m) { Sim *s = (Sim *)c; for (uint32_t i = 0; i < m->pages; i++) s->mem.erase(m->bus[i]); s->live.erase(m->cpu); ::free(m->cpu); delete[] m->bus; s->allocs--; };
+		o.read = [](void *c, uint64_t bus, void *to) { auto i = ((Sim *)c)->mem.find(bus); if (i == ((Sim *)c)->mem.end()) return false; memcpy(to, i->second, 4096); return true; };
 		o.log = log;
 		return o;
 	}

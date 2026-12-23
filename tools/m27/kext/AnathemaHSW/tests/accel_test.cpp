@@ -49,7 +49,8 @@ int main()
 		uint64_t high = 1ull << 39; nvc_accel_bo *x; CHECK(nvc_accel_bo_pages(a.c, &high, 1, 1, &x) == AGPU_EINVAL);
 		// a client that hangs: its last job never counts as finished, the other goes on
 		b.p()[0] = MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT; b.p()[1] = 0x10000;
-		agpu_exec_push loop = {0x10000, 8, 0}; uint64_t before = b.seq; CHECK(!nvc_accel_chan_push(b.ch, &loop, 1, &b.seq) && b.seq == before + 1);
+		agpu_exec_push loop = {0x10000, 8, 0}; uint64_t before = b.seq; CHECK(nvc_accel_chan_push(b.ch, &loop, 1, &b.seq) == AGPU_EINVAL && b.seq == before && !nvc_accel_chan_error(b.ch));     // the parser won't have it
+		h->unchecked = true; CHECK(!nvc_accel_chan_push(b.ch, &loop, 1, &b.seq) && b.seq == before + 1); h->unchecked = false;
 		CHECK(!a.store(11)); a.wait(); b.wait();
 		CHECK(a.p()[1024] == 11 && nvc_accel_chan_error(b.ch) && !nvc_accel_chan_error(a.ch) && nvc_accel_chan_completed(b.ch) == before);
 		// the driver stops while both are connected

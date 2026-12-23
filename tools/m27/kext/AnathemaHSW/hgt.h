@@ -28,6 +28,7 @@ struct HgtOps {
 	void (*delay)(void *ctx, uint32_t us);
 	bool (*alloc)(void *ctx, uint32_t pages, HgtMem *out);
 	void (*free)(void *ctx, HgtMem *m);
+	bool (*read)(void *ctx, uint64_t bus, void *to);    // copies a client's 4 KB page into the kernel's memory
 	void (*log)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 };
 
@@ -35,14 +36,15 @@ enum {
 	HGT_GUARD = 128,                    // entries above the display's range that we leave alone: it reads ahead
 	HGT_GGTT_END = 524288,
 	HGT_SPACES = 64,                    // clients at once; [0] is the kernel's own
-	HGT_RING_PAGES = 16,
+	HGT_RING_PAGES = 64,
 	HGT_CTX_PAGES = 17,                 // HSW_CXT_TOTAL_SIZE
 	HGT_JOBS = 256,                     // jobs waiting or running
 	HGT_JOB_BATCHES = 16,               // batches in one job
+	HGT_COPY_PAGES = 4096,              // 16 MB for the copies of all jobs' batches, in pieces of 1 MB
 };
 static const uint64_t HGT_VA_SIZE = 1ull << 31;       // addresses a client has
 
-enum { HGT_OK = 0, HGT_EINVAL = -1, HGT_ENOMEM = -2, HGT_EFULL = -3, HGT_EDEAD = -4, HGT_ELOST = -5 };
+enum { HGT_OK = 0, HGT_EINVAL = -1, HGT_ENOMEM = -2, HGT_EFULL = -3, HGT_EDEAD = -4, HGT_ELOST = -5, HGT_EREFUSED = -6 };
 
 struct HgtSpace {
 	bool used, dead;                    // dead: it hung the engine; nothing more is taken from it
@@ -62,12 +64,15 @@ struct HgtJob {
 	uint64_t seq;                       // of the space
 	uint32_t crumb;                     // breadcrumb value, once on the ring
 	uint32_t n;
-	HgtBatch b[HGT_JOB_BATCHES];
+	HgtBatch b[HGT_JOB_BATCHES];        // only if unchecked
+	uint32_t copyPage, copyPages;       // the checked copy of its batches, and behind it what the ring does
+	uint32_t progAt, progLen;           // in dwords
+	uint32_t ringEnd;
 };
 
 // parts of a change of client: old one off the ring; engine stopped; started for the clearing; clearing; stopped; started; new one's registers
 enum { HGT_PARTS = 7 };
-struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir, asleep, clears, clearNs, reclears, partNs[HGT_PARTS], kept; };     // asleep: refused register accesses; reclears: clears that had missed a thread or a half slice; kept: jobs taken before older ones of others
+struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir, asleep, clears, clearNs, reclears, partNs[HGT_PARTS], kept, refused, copied, parseNs; };     // asleep: refused register accesses; reclears: clears that had missed a thread or a half slice; kept: jobs taken before older ones of others
 
 struct Hgt {
 	HgtOps ops;
@@ -77,6 +82,10 @@ struct Hgt {
 	uint32_t border;                    // first GGTT entry above the CPU's aperture. Below it is the display's (AnathemaFB)
 	HgtMem ring, hws, scratch, golden, eu;  // eu: the job that clears what a client left in the execution units
 	uint32_t tail;                      // bytes, where we write next
+	uint32_t ringDone;                  // the chip has read up to here
+	HgtMem chunk[HGT_COPY_PAGES / 256], prog, page;     // copies of batches; the parser's ring part and page
+	uint8_t copyUsed[HGT_COPY_PAGES];
+	bool unchecked;                     // tests only: clients' batches run as they are
 	uint32_t crumb;                     // last breadcrumb handed out
 	HgtSpace space[HGT_SPACES];
 	HgtSpace *cur;                      // whose directory and registers are loaded

@@ -1,5 +1,5 @@
 // hgt on the real chip from a Linux program, through vfio (the IOMMU keeps the chip inside this program's memory). As root,
-// 00:02.0 bound to vfio-pci:   c++ -std=gnu++17 -O2 hgt_vfio.cpp ../hgt.cpp ../hgt_eu.cpp -o hgt_vfio
+// 00:02.0 bound to vfio-pci:   c++ -std=gnu++17 -O2 hgt_vfio.cpp ../hgt.cpp ../hgt_eu.cpp ../hgt_parse.cpp -o hgt_vfio
 //   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|mi|reach|rect|residue|cost|hang|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
 // sim: on the simulated chip instead. log: every register write (and each new register read) goes to tests/reglog.py on another
 // computer BEFORE it is made and waits for the answer there, so that the last line says what brought the PC down; fastlog
@@ -134,6 +134,7 @@ static void doWr(void *, uint32_t r, uint32_t v)
 }
 
 static uint64_t nextIova = 0x10000000;
+static std::map<uint64_t, void *> byBus;
 static HgtOps ops()
 {
 	HgtOps o;
@@ -149,11 +150,13 @@ static HgtOps ops()
 		d.argsz = sizeof d; d.flags = VFIO_DMA_MAP_FLAG_READ | VFIO_DMA_MAP_FLAG_WRITE; d.vaddr = (uint64_t)p; d.iova = nextIova; d.size = n * 4096ul;
 		if (p == MAP_FAILED || ioctl(cont, VFIO_IOMMU_MAP_DMA, &d)) { perror("dma map"); return false; }
 		m->cpu = p; m->pages = n; m->bus = new uint64_t[n]; m->handle = (void *)nextIova;
-		for (uint32_t i = 0; i < n; i++) m->bus[i] = nextIova + i * 4096ul;
+		for (uint32_t i = 0; i < n; i++) byBus[m->bus[i] = nextIova + i * 4096ul] = (char *)p + i * 4096ul;
 		nextIova += (n + 1) * 4096ul;                       // never the same address twice: a late access is a fault, not a silent write
 		return true;
 	};
+	o.read = [](void *, uint64_t bus, void *to) { auto i = byBus.find(bus); if (i == byBus.end()) return false; memcpy(to, i->second, 4096); return true; };
 	o.free = [](void *, HgtMem *m) {
+		for (uint32_t i = 0; i < m->pages; i++) byBus.erase(m->bus[i]);
 		vfio_iommu_type1_dma_unmap d = {};
 		d.argsz = sizeof d; d.iova = (uint64_t)m->handle; d.size = m->pages * 4096ul;
 		if (ioctl(cont, VFIO_IOMMU_UNMAP_DMA, &d)) perror("dma unmap");
@@ -535,6 +538,7 @@ int main(int argc, char **argv)
 	if (e) return 1;
 	for (int i = first; i < argc && !h.lost && !stop; i++) {
 		printf("== %s\n", argv[i]);
+		h.unchecked = !strcmp(argv[i], "priv") || !strcmp(argv[i], "hang") || !strcmp(argv[i], "busy") || getenv("UNCHECKED");      // what the parser refuses
 		if (!strcmp(argv[i], "store")) store();
 		else if (!strcmp(argv[i], "priv")) priv();
 		else if (!strcmp(argv[i], "hang")) hang();

@@ -89,6 +89,14 @@ HgtOps AnathemaHSW::ops()
 	o.delay = [](void *, uint32_t us) { IODelay(us); };
 	o.alloc = dmaAlloc;
 	o.free = dmaFree;
+	o.read = [](void *, uint64_t bus, void *to) {       // no mapping of the page is needed for this
+		IOMemoryDescriptor *d = IOMemoryDescriptor::withAddressRange(bus, 4096, kIODirectionOut | kIOMemoryMapperNone, nullptr);
+		if (!d) return false;
+		bool ok = d->prepare() == kIOReturnSuccess;
+		if (ok) { ok = d->readBytes(0, to, 4096) == 4096; d->complete(); }
+		d->release();
+		return ok;
+	};
 	o.log = logLine;
 	return o;
 }

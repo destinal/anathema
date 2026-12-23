@@ -8,7 +8,7 @@ static int fails;
 
 struct Rig {
 	Sim s; HgtOps o; std::unique_ptr<Hgt> h{new Hgt()}; int rc;
-	Rig(bool v) { s.verbose = v; o = s.ops(); rc = hgtStart(h.get(), &o, (uint64_t)BORDER << 12); }
+	Rig(bool v) { s.verbose = v; o = s.ops(); rc = hgtStart(h.get(), &o, (uint64_t)BORDER << 12); h->unchecked = true; }      // most tests want batches that no parser would let through
 	void run() { for (int i = 0; i < 2000000 && !hgtIdle(h.get()); i++) { hgtPump(h.get()); s.t += 50000; } }
 };
 struct Buf {
@@ -183,6 +183,38 @@ int main(int argc, char **)
 		}
 		hgtStop(r.h.get());
 		CHECK(!r.s.allocs && !r.s.violations);
+	}
+	{   // the parser between client and chip
+		Rig r(v);
+		r.h->unchecked = false;
+		HgtSpace *a = open(r), *b = open(r);
+		uint64_t q;
+		{
+			Buf ca(r, a, 0x10000, 4), da(r, a, 0x400000, 1), cb(r, b, 0x10000, 1);
+			ca.store(0x400000, 5); CHECK(!ca.go(&q));               // the batch is changed after the submit: the copy runs
+			ca.p()[3] = 6; r.run(); CHECK(da.p()[0] == 5);
+			ca.put({MI(OP_SRM, 1), GTIMR, 0x400000}); CHECK(ca.go(&q) == HGT_EREFUSED);
+			ca.store(0x10800, 1); ca.put({MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT, 0x10000}); CHECK(ca.go(&q) == HGT_EREFUSED && !a->dead);
+			HgtBatch none{0x7000000, 64}; CHECK(hgtSubmit(r.h.get(), a, &none, 1, &q) == HGT_EREFUSED);
+			// loads by the ring between the pieces: an indirect draw's register, copied by way of another, stored again
+			da.p()[1] = 0x1234; ca.store(0x400010, 9);
+			ca.put({MI(OP_LRM, 1), 0x2608, 0x400004, MI(0x2a, 1), 0x2608, 0x2430, MI(OP_LRI, 1), 0x243c, 77, MI(OP_SRM, 1), 0x2430, 0x400008, MI(OP_SRM, 1), 0x243c, 0x40000c});
+			CHECK(!ca.go(&q)); r.run(); CHECK(da.p()[2] == 0x1234 && da.p()[3] == 77 && da.p()[4] == 9);
+			// many jobs with many loads: ring and copies wrap round, everything comes back
+			for (uint32_t i = 0; i < 400; i++) {
+				uint32_t n = i % 7 * 100; for (uint32_t k = 0; k < n; k++) ca.put({MI(OP_LRI, 1), 0x2600, k});
+				ca.put({MI(OP_LRI, 1), 0x2604, i}); ca.put({MI(OP_SRM, 1), 0x2604, 0x400000 + 4 * i});
+				int e; while ((e = ca.go(&q)) == HGT_EFULL) { r.run(); break; } if (e && e != HGT_EFULL) { CHECK(!"submit"); break; }
+				if (i % 50 == 0) { cb.store(0x10800, i); cb.go(&q); }
+				if (i % 60 == 59) { r.run(); CHECK(da.p()[i] == i); }
+			}
+			r.run(); uint32_t used = 0; for (uint8_t u : r.h->copyUsed) used += u; CHECK(!used && !a->dead);
+			// an address the driver has taken back isn't read
+			hgtUnmap(r.h.get(), a, 0x10000, 4); CHECK(ca.go(&q) == HGT_EREFUSED);
+			hgtClose(r.h.get(), a); hgtClose(r.h.get(), b);
+		}
+		hgtStop(r.h.get());
+		CHECK(!r.s.allocs && !r.s.violations && !r.s.privileged);
 	}
 	printf("%s\n", fails ? "hgt: FAILED" : "hgt: all passed");
 	return fails != 0;
