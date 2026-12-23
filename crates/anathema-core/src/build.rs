@@ -836,11 +836,33 @@ pub(crate) fn release_store(cache: &Path) -> Result<bool> {
 
 /// Runs the extraction, then (only when it went through and `keep` is off) releases the store.
 fn extract_and_release(cache: &Path, keep: bool, extract: impl FnOnce() -> Result<()>) -> Result<()> {
-    extract()?;
+    if let Err(e) = extract() {
+        return Err(damaged_download(&cache.join(fetch::STORE_NAME), &cache.join(fetch::FETCHED), e));
+    }
     if !keep && release_store(cache)? {
         ev::log("removed the download store: the inputs hold everything the build needs from it (--keep-store keeps it)");
     }
     Ok(())
+}
+
+/// What to say about `e`, which stopped a step that reads the block store `store`. A block is checked when it arrives, but
+/// the drive (or bad memory on the way there) can damage it afterwards; then every try would end at the same place. So the
+/// blocks are read and checked again, those that are damaged come off the store's list, and `complete` goes, the file
+/// that says nothing is missing: the next fetch gets exactly them.
+pub(crate) fn damaged_download(store: &Path, complete: &Path, e: anyhow::Error) -> anyhow::Error {
+    use anathema_media::blockstore;
+    if crate::out_of_room(&e) || !blockstore::Store::is_store(store) {
+        return e;
+    }
+    ev::log(format!("{e:#}: checking the download"));
+    match blockstore::recheck(store, &mut |_, _| {}).and_then(|r| durable::remove(complete).map(|()| r)) {
+        Ok((kept, bad)) if bad > 0 => {
+            ev::log(format!("{bad} blocks of the download are damaged and will be fetched again, {kept} are good"));
+            fail::<()>("damaged", format!("part of the download was damaged on this drive ({bad} of {} pieces): {e:#}", bad + kept), "run the same commands again: only the damaged pieces are downloaded").unwrap_err()
+        }
+        Ok(_) => e,
+        Err(c) => e.context(format!("and the download could not be checked: {c:#}")),
+    }
 }
 
 /// Bytes of a partition or file (seeking to its end: a block device's metadata says 0).
@@ -1040,6 +1062,35 @@ mod tests {
         std::fs::write(&kext, b"two").unwrap();
         assert!(esp_runs());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Damage on the drive after a good download: the failed extraction has to take the block off the list, or each try
+    /// fails the same way while the fetch says that nothing is missing.
+    #[test]
+    fn a_block_damaged_on_the_drive_is_fetched_again() {
+        use anathema_media::blockstore::Store;
+        let cache = std::env::temp_dir().join(format!("anathema-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let (dir, complete) = (cache.join(fetch::STORE_NAME), cache.join(fetch::FETCHED));
+        let list: Vec<(u32, [u8; 32])> = (0..3u8).map(|i| (100, Sha256::digest([i; 100]).into())).collect();
+        // nothing listens there: the server is never asked
+        let open = || Store::open_offline(&dir, "http://127.0.0.1:1/x", 300, Some(list.clone())).unwrap();
+        for i in 0..3u8 {
+            open().put(i as u64 * 100, &[i; 100]).unwrap();
+        }
+        let code = |r: Result<()>| r.unwrap_err().downcast_ref::<crate::Fail>().map(|f| f.code);
+        let extract = || extract_and_release(&cache, false, || anyhow::bail!("corrupt deflate stream"));
+        // a failure with a good download is what it was
+        std::fs::write(&complete, "x").unwrap();
+        assert_eq!(code(extract()), None);
+        assert!(open().has(&[(0, 300)]));
+        let mut data = std::fs::read(dir.join("data")).unwrap();
+        data[150] ^= 1;
+        std::fs::write(dir.join("data"), data).unwrap();
+        std::fs::write(&complete, "x").unwrap();
+        assert_eq!(code(extract()), Some("damaged"));
+        assert!(!complete.exists() && !open().has(&[(100, 200)]) && open().has(&[(0, 100), (200, 300)]));
+        std::fs::remove_dir_all(&cache).unwrap();
     }
 
     #[test]
