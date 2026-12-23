@@ -9,6 +9,9 @@ use std::path::PathBuf;
 struct FileEsp(PathBuf);
 
 impl EspOpener for FileEsp {
+    fn settle(&self) -> Result<(), String> {
+        std::fs::File::open(&self.0).and_then(|f| f.sync_all()).map_err(|e| e.to_string())
+    }
     fn open(&self) -> Result<Box<dyn Dev>, String> {
         let f = std::fs::OpenOptions::new().read(true).write(true).open(&self.0).map_err(|e| e.to_string())?;
         Ok(Box::new(Aligned::new(f, None).map_err(|e| e.to_string())?))

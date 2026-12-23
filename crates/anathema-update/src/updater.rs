@@ -22,7 +22,7 @@ type Root<'a> = fatfs::Dir<'a, Box<dyn Dev>>;
 
 pub(crate) const PENDING: &str = "anathema/update-pending";
 /// the linked kext collection, which carries the install's trust cache (trustlist.rs)
-const KEXT_COLLECTION: &str = "anathema/xkc.bin";
+pub(crate) const KEXT_COLLECTION: &str = "anathema/xkc.bin";
 /// written by the loader after it put the old files back (anathema-xboot update.rs)
 const ROLLED_BACK: &str = "anathema/update-rolled-back";
 /// The pending file of the last good update, kept beside its `.prev` files: the loader goes back to them when it finds
@@ -47,6 +47,8 @@ pub struct Updater<'a> {
     pub owner_ok: &'a dyn Fn(u32) -> bool,
     /// whether the file that turns features on counts when this user id owns it
     pub features_owner_ok: &'a dyn Fn(u32) -> bool,
+    /// called before each change to the volume an update of programs makes: the tests cut the power there
+    pub before_write: &'a dyn Fn(),
 }
 
 #[cfg(target_os = "macos")]
@@ -251,7 +253,7 @@ impl Target {
 
 impl<'a> Updater<'a> {
     pub fn new(root: impl Into<PathBuf>, key: VerifyingKey, esp: &'a dyn EspOpener) -> Self {
-        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only }
+        Updater { paths: Paths::new(root), key, esp, session: boot_session(), build: os_build(), started_from: started_from(&boot_args()), runner: &ProcessRunner, launch_wait: Duration::from_secs(120), owner_ok: &crate::app::admin_or_root, features_owner_ok: &crate::app::root_only, before_write: &|| {} }
     }
 
     pub(crate) fn set(&self, state: &'static str, action: &'static str, version: &str, step: &'static str, progress: f64, msg: &str) {
@@ -311,6 +313,7 @@ impl<'a> Updater<'a> {
         if !staged.is_absolute() {
             return Err("The update location is not valid.".into());
         }
+        self.settle_programs()?;
         let install = read_install(&self.paths)?;
         let installed = install["system"].as_str().unwrap().to_string();
 
@@ -358,6 +361,9 @@ impl<'a> Updater<'a> {
         // one target per file, two for a loader that goes to both places. `from` is each one's file.
         let (mut targets, mut from, mut loaders) = (Vec::new(), Vec::new(), Vec::new());
         for (i, f) in m.files.iter().enumerate() {
+            if f.target == manifest::PROGRAMS_TARGET {
+                continue; // for the volume, once this update has started (programs.rs)
+            }
             let path = manifest::esp_path(&f.target)?;
             let places = if path == LOADER {
                 let new = fs::read(wd.join(&f.name)).map_err(fe)?;
@@ -377,9 +383,14 @@ impl<'a> Updater<'a> {
                 from.push(i);
             }
         }
+        let programs = m.files.iter().find(|f| f.target == manifest::PROGRAMS_TARGET).map(|f| wd.join(&f.name));
+        let mut plan = None;
         // this install's list of system programs is inside the installed xkc.bin: an update's has none
         let mut want: Vec<String> = m.files.iter().map(|f| f.sha256.clone()).collect();
         for (i, f) in m.files.iter().enumerate() {
+            if f.target == manifest::PROGRAMS_TARGET {
+                continue;
+            }
             let path = manifest::esp_path(&f.target)?;
             if !path.eq_ignore_ascii_case(KEXT_COLLECTION) || !exists(&fs.root_dir(), path)? {
                 continue;
@@ -390,6 +401,14 @@ impl<'a> Updater<'a> {
             let mut new = fs::read(&staged_kc).map_err(fe)?;
             match trustlist::carry(&old, &mut new) {
                 Ok(trustlist::Carried::List(n)) => {
+                    self.set("working", "apply", &m.version, "copy", 0.3, "Checking the programs of this Mac.");
+                    plan = self.plan(&m.version, programs.as_deref(), &old).map_err(|e| {
+                        self.log(&format!("programs: {e}"));
+                        format!("This update does not fit this Mac's programs ({e}). Nothing was changed.")
+                    })?;
+                    if let Some(p) = &plan {
+                        trustlist::put(&mut new, &p.list)?;
+                    }
                     fs::write(&staged_kc, &new).map_err(fe)?;
                     want[i] = sha_hex(&new);
                     self.log(&format!("trust cache: {n} bytes carried into the new {path}"));
@@ -401,6 +420,9 @@ impl<'a> Updater<'a> {
                 }
             }
         }
+        if programs.is_some() && plan.is_none() {
+            return Err("This update cannot keep this Mac's list of system programs. Nothing was changed.".into());
+        }
         let total: u64 = from.iter().map(|&i| m.files[i].size).sum();
         let st = fs.stats().map_err(fe)?;
         let free = st.free_clusters() as u64 * st.cluster_size() as u64;
@@ -408,6 +430,9 @@ impl<'a> Updater<'a> {
             return Err("There is not enough free space on the boot partition for this update.".into());
         }
 
+        if let Some(p) = &plan {
+            self.begin(p)?;
+        }
         let old_applied = fs::read(self.paths.applied()).ok();
         let mut begun: Vec<usize> = Vec::new();
         let mut swap_started = false;
@@ -435,6 +460,12 @@ impl<'a> Updater<'a> {
         if let Err(e) = r {
             self.log(&format!("apply error: {e}"));
             let restored = self.restore(&targets, &begun);
+            if restored.is_ok() {
+                // nothing is pending any more, so this drops the plan
+                if let Err(e) = self.settle_programs() {
+                    self.log(&format!("programs: {e}"));
+                }
+            }
             match old_applied {
                 Some(b) => {
                     let _ = write_atomic(&self.paths.applied(), &b, 0o644);
@@ -509,7 +540,7 @@ impl<'a> Updater<'a> {
         // cut short is undone too; `end` marks a complete file.
         let mut text = format!("version={}\nprevious={}\ntries=0\nsession={}\n", m.version, installed, self.session);
         // `target=` names are the manifest's, which every loader knows; `loader=` says where the loader really went
-        for f in &m.files {
+        for f in m.files.iter().filter(|f| f.target != manifest::PROGRAMS_TARGET) {
             text.push_str(&format!("target={}\n", manifest::esp_path(&f.target)?));
         }
         for p in loaders {
@@ -598,6 +629,7 @@ impl<'a> Updater<'a> {
     }
 
     fn rollback_inner(&self, version: &mut String) -> Result<String, String> {
+        self.settle_programs()?;
         let nothing = || "There is no update to undo.".to_string();
         let install = read_install(&self.paths)?;
         let new_install = install_after_rollback(&install).map_err(|_| nothing())?;
@@ -629,6 +661,9 @@ impl<'a> Updater<'a> {
         self.set("working", "rollback", version, "swap", 0.5, "Going back to the earlier version.");
         applied["undoing"] = json!(true);
         write_atomic(&self.paths.applied(), &serde_json::to_vec_pretty(&applied).map_err(fe)?, 0o644).map_err(fe)?;
+        // the programs first: the collection in use and the earlier one both list the old and the new ones
+        self.programs_undone(applied["version"].as_str().unwrap_or(""))?;
+        self.settle_programs()?;
         for t in &targets {
             // another system may have put its loader there since: that file and the old copy beside it stay
             if t.path == LOADER && exists(&root, LOADER)? && !holds_ours(&root, LOADER)? {
@@ -649,6 +684,7 @@ impl<'a> Updater<'a> {
         fs.unmount().map_err(fe)?;
         write_install(&self.paths, &new_install)?;
         let _ = fs::remove_file(self.paths.applied());
+        self.settle_programs()?;
         Ok(format!("Went back to version {version}. Restart to use it."))
     }
 
@@ -681,8 +717,15 @@ impl<'a> Updater<'a> {
                     }
                 }
                 let _ = fs::remove_file(self.paths.applied());
+                // the installer's spare copy goes with the programs that are here
+                if v != field("previous=") {
+                    self.programs_undone(&v)?;
+                }
             } else if !self.session.is_empty() && field("session=") == self.session {
                 return Ok(None); // no restart yet
+            }
+            if !rolled_back {
+                self.programs_started(&v)?;
             }
             remove_if(&root, ROLLED_BACK)?;
             if !rolled_back {
@@ -696,6 +739,13 @@ impl<'a> Updater<'a> {
             fs.unmount().map_err(fe)?;
             Ok(Some((v, rolled_back, damaged)))
         })();
+        if let Err(e) = self.settle_programs() {
+            self.log(&format!("programs: {e}"));
+            if !matches!(r, Err(_)) {
+                self.set("failed", "confirm", "", "check", 1.0, "Some system programs could not be replaced yet. Anathema tries again at the next start.");
+                return Outcome::Failed;
+            }
+        }
         match r {
             Ok(Some((v, true, damaged))) => {
                 self.log(&format!("update {v} {}, the loader undid it", if damaged { "has a damaged kext collection" } else { "did not start" }));
@@ -711,7 +761,11 @@ impl<'a> Updater<'a> {
             }
             Ok(Some((v, false, _))) => {
                 self.log(&format!("confirmed update {v}"));
-                self.set("confirmed", "confirm", &v, "check", 1.0, &format!("Update {v} started fine."));
+                let msg = match self.programs_kept_back(&v) {
+                    true => format!("Update {v} started, but its system programs could not be put in place, so the earlier ones stay."),
+                    false => format!("Update {v} started fine."),
+                };
+                self.set("confirmed", "confirm", &v, "check", 1.0, &msg);
                 Outcome::Done
             }
             Ok(None) => Outcome::Nothing,

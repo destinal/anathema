@@ -1,6 +1,7 @@
 //! The privileged updater behind Anathema.app. It applies signed system updates (loader, kext
 //! collection, kernel files) to the FAT32 EFI system partition of the running install. macOS 27
 //! cannot mount FAT here, so everything goes through the `fatfs` crate on the raw partition.
+//! An update can also replace system programs on the volume (`programs`).
 //! It also replaces Anathema.app itself (`app`), and leaves signed drivers and the wanted macOS build on the ESP
 //! for the installer (`drivers`).
 
@@ -8,7 +9,9 @@ pub mod app;
 pub mod blockdev;
 pub mod drivers;
 pub mod esp;
+pub mod macho;
 pub mod manifest;
+pub mod programs;
 pub mod revoked;
 pub mod state;
 pub mod trustlist;
