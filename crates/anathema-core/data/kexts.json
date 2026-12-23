@@ -1,0 +1,37 @@
+{
+  "about": [
+    "Every kext in tools/m27/kext, and whether the installer puts it into macOS. The core links from this list, the image scripts",
+    "check a bundle against it (anathema-core assets), and the tests fail when a kext of the repository is missing here.",
+    "ship: required = macOS doesn't start without it; always = in every installation, starts only for its own hardware;",
+    "carried = linked when a bundle has it, no bundle needs it; no = never linked (why says what is missing).",
+    "tested: pc = ran on somebody's PC; card = a real card in a virtual machine; model = only on an emulated device."
+  ],
+  "kexts": [
+    {"kext": "AnathemaAMFI", "id": "net.summyt.anathema.amfi", "ship": "required", "for": "programs' signatures and entitlements", "tested": "pc"},
+    {"kext": "AnathemaACPIPlatform", "id": "net.summyt.anathema.acpi", "ship": "required", "for": "the platform: interrupts, clock, power", "tested": "pc"},
+    {"kext": "AnathemaAccel", "id": "net.summyt.anathema.accel", "ship": "required", "for": "the display pipe without a graphics driver", "tested": "pc"},
+    {"kext": "AnathemaUSBMap", "id": "net.summyt.anathema.usbmap", "ship": "always", "for": "USB ports", "tested": "pc"},
+    {"kext": "AnathemaEM", "id": "net.summyt.anathema.em", "ship": "always", "net": true, "for": "Intel gigabit Ethernet: 82540EM to I219, I210, I350", "tested": "pc"},
+    {"kext": "AnathemaIGC", "id": "net.summyt.anathema.igc", "ship": "always", "net": true, "for": "Intel 2.5 gigabit Ethernet: I225, I226", "tested": "model"},
+    {"kext": "AnathemaRE", "id": "net.summyt.anathema.re", "ship": "always", "net": true, "for": "Realtek gigabit Ethernet: RTL8111, RTL8168", "tested": "model"},
+    {"kext": "AnathemaRGE", "id": "net.summyt.anathema.rge", "ship": "always", "net": true, "for": "Realtek 2.5 and 5 gigabit Ethernet: RTL8125, RTL8126", "tested": "pc"},
+    {"kext": "AnathemaALC", "id": "net.summyt.anathema.alc", "ship": "always", "net": true, "for": "Killer E2200 to E2500 and Atheros AR816x, AR817x Ethernet", "tested": "model"},
+    {"kext": "AnathemaBGE", "id": "net.summyt.anathema.bge", "ship": "always", "net": true, "for": "Broadcom gigabit Ethernet: BCM57765 family", "tested": "model"},
+    {"kext": "AnathemaAQ", "id": "net.summyt.anathema.aq", "ship": "always", "net": true, "for": "Aquantia 2.5 to 10 gigabit Ethernet", "tested": "model"},
+    {"kext": "AnathemaIX", "id": "net.summyt.anathema.ix", "ship": "always", "net": true, "for": "Intel 10 gigabit Ethernet: 82599, X540, X550", "tested": "model"},
+    {"kext": "AnathemaMSK", "id": "net.summyt.anathema.msk", "ship": "always", "net": true, "for": "Marvell Yukon 2 gigabit Ethernet", "tested": "model"},
+    {"kext": "AnathemaAXEN", "id": "net.summyt.anathema.axen", "ship": "always", "net": true, "for": "USB Ethernet adapters with an ASIX AX88178A or AX88179", "tested": "model"},
+    {"kext": "AnathemaHDA", "id": "net.summyt.anathema.hda", "ship": "always", "for": "sound on the mainboard (HD Audio)", "tested": "pc"},
+    {"kext": "AnathemaFB", "id": "net.summyt.anathema.fb", "ship": "always", "for": "displays of virtual machines", "tested": "model"},
+    {"kext": "AnathemaPS2", "id": "net.summyt.anathema.ps2", "ship": "always", "for": "laptop keyboards and PS/2 touchpads", "tested": "pc"},
+    {"kext": "AnathemaI2CHID", "id": "net.summyt.anathema.i2chid", "ship": "always", "for": "laptop touchpads on I2C", "tested": "pc"},
+    {"kext": "AnathemaAMDGPIO", "id": "net.summyt.anathema.amdgpio", "ship": "always", "for": "interrupts of AMD laptops' touchpads", "tested": "model"},
+    {"kext": "AnathemaGbE", "id": "net.summyt.anathema.gbe", "ship": "carried", "net": true, "for": "Intel gigabit Ethernet, the older driver", "tested": "model", "why": "AnathemaEM drives the same cards"},
+    {"kext": "AnathemaWiFi", "id": "net.summyt.anathema.wifi", "ship": "no", "net": true, "for": "Wi-Fi as an Ethernet interface: Intel, MediaTek, Qualcomm", "tested": "model", "why": "its firmware has to be fetched on the user's PC, and no real card has joined a network yet"},
+    {"kext": "AnxWiFi80211", "id": "net.summyt.anathema.io80211", "ship": "no", "net": true, "for": "Wi-Fi: Intel, MediaTek", "tested": "model", "why": "as AnathemaWiFi; both match the same cards, so never both"},
+    {"kext": "NVClean", "id": "net.summyt.anathema.nvclean", "ship": "no", "for": "NVIDIA graphics: Turing, Ampere, Blackwell", "tested": "pc", "why": "the installer doesn't fetch its firmware and Vulkan driver yet"},
+    {"kext": "AnathemaMetalNub", "id": "net.summyt.anathema.metalnub", "ship": "no", "for": "test route from programs to an NVIDIA card", "tested": "pc", "why": "NVClean needs no second route in an installation"},
+    {"kext": "AnathemaPlatform", "id": "net.summyt.anathema.platform", "ship": "no", "for": "laptop battery, lid and brightness", "tested": "model", "why": "needs the boot argument anacpi_events=1"},
+    {"kext": "AnathemaUSBConsole", "id": "net.summyt.anathema.usbconsole", "ship": "no", "for": "a console on a USB serial adapter", "tested": "model", "why": "a tool for developers"}
+  ]
+}

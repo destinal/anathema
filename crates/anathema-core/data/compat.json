@@ -1,5 +1,5 @@
 {
-  "source": "docs/hardware.md, 2026-12-10",
+  "source": "docs/hardware.md, 2026-12-23",
   "cpu": [
     {"match": {"vendor": "GenuineIntel", "family": 6, "model": [60, 69, 70, 63, 61, 71, 78, 94, 142, 158, 85, 165]}, "status": "supported", "detail": "Haswell to Cascade Lake boot to the desktop in QEMU"},
     {"match": {"vendor": "GenuineIntel", "family": 6, "model": [23, 26, 30, 31, 46, 37, 44, 47, 42, 45, 58, 62, 125, 126, 159]}, "status": "unknown", "detail": "only Haswell to Cascade Lake have been tried"},
@@ -17,13 +17,20 @@
   "network": [
     {"match": {"vendor": 6900, "device": [4096, 4161]}, "status": "supported", "detail": "virtio-net"},
     {"match": {"class": 640}, "status": "unsupported", "detail": "no Wi-Fi"},
-    {"match": {"vendor": 4697, "device": [49415]}, "status": "partial", "detail": "Realtek RTL8111/8168 family (AnathemaRE): driver is in the build, not tried on every board"},
-    {"match": {"vendor": 4486, "device": [17152, 17154]}, "status": "partial", "detail": "Realtek RTL8111/8168 family (AnathemaRE): driver is in the build, not tried on every board"},
-    {"match": {"vendor": 4332, "device": [9474, 9728, 33078, 33121, 33127, 33128, 33129]}, "status": "partial", "detail": "Realtek RTL8111/8168 family (AnathemaRE): driver is in the build, not tried on every board"},
-    {"match": {"vendor": 855, "device": [10]}, "status": "partial", "detail": "Realtek RTL8111/8168 family (AnathemaRE): driver is in the build, not tried on every board"},
-    {"match": {"vendor": 5868, "device": [278]}, "status": "partial", "detail": "Realtek RTL8111/8168 family (AnathemaRE): driver is in the build, not tried on every board"},
-    {"match": {"vendor": 32902, "device": [3404, 3405, 3406, 3407, 3411, 3413, 3525, 3526, 3527, 3528, 4110, 4297, 4307, 4328, 4330, 4331, 4335, 4336, 4342, 5378, 5379, 5386, 5409, 5414, 5427, 5428, 5429, 5433, 5434, 5435, 5465, 5466, 5487, 5488, 5499, 5536, 5537, 5538, 5539, 5559, 5560, 5561, 5563, 5564, 5565, 5566, 5590, 5591, 5592, 5599, 5600, 5601, 5602, 5603, 5620, 5621, 5625, 5626, 5627, 5628, 6684, 6685, 6686, 6687, 21770, 21771, 21772, 21773, 21774, 21775, 21776, 21777, 22432, 22433, 22451, 22452, 22455, 22456]}, "status": "partial", "detail": "Intel Gigabit (AnathemaEM): driver is in the build, not tried on every board"},
-    {"match": {"vendor": 32902, "device": [3487, 4699, 4700, 4701, 4702, 4703, 5618, 5619, 5623, 5624, 5629, 12544, 12545, 12546, 21762, 21763]}, "status": "partial", "detail": "Intel 2.5 Gigabit (AnathemaIGC): driver is in the build, not tried on every board"},
+    {"match": {"vendor": 32902, "device": [3404, 3405, 3406, 3407, 3411, 3413, 3525, 3526, 3527, 3528, 4110, 4297, 4307, 4328, 4330, 4331, 4335, 4336, 4342, 5378, 5379, 5386, 5409, 5414, 5427, 5428, 5429, 5433, 5434, 5435, 5465, 5466, 5487, 5488, 5499, 5536, 5537, 5538, 5539, 5559, 5560, 5561, 5563, 5564, 5565, 5566, 5590, 5591, 5592, 5599, 5600, 5601, 5602, 5603, 5620, 5621, 5625, 5626, 5627, 5628, 6684, 6685, 6686, 6687, 21770, 21771, 21772, 21773, 21774, 21775, 21776, 21777, 22432, 22433, 22451, 22452, 22455, 22456]}, "status": "partial", "detail": "Intel Gigabit (AnathemaEM): works on a user's Z390 board, not tried on every board"},
+    {"match": {"vendor": 32902, "device": [3487, 4699, 4700, 4701, 4702, 4703, 5618, 5619, 5623, 5624, 5629, 12544, 12545, 12546, 21762, 21763]}, "status": "partial", "detail": "Intel 2.5 Gigabit (AnathemaIGC): new, only tried on an emulated card, please report"},
+    {"match": {"vendor": 855, "device": [10]}, "status": "partial", "detail": "Realtek RTL8111/8168 family (AnathemaRE): only tried on emulated cards, please report"},
+    {"match": {"vendor": 4332, "device": [9474, 9728, 33078, 33121, 33127, 33128, 33129]}, "status": "partial", "detail": "Realtek RTL8111/8168 family (AnathemaRE): only tried on emulated cards, please report"},
+    {"match": {"vendor": 4486, "device": [17152, 17154]}, "status": "partial", "detail": "Realtek RTL8111/8168 family (AnathemaRE): only tried on emulated cards, please report"},
+    {"match": {"vendor": 4697, "device": [49415]}, "status": "partial", "detail": "Realtek RTL8111/8168 family (AnathemaRE): only tried on emulated cards, please report"},
+    {"match": {"vendor": 5868, "device": [278]}, "status": "partial", "detail": "Realtek RTL8111/8168 family (AnathemaRE): only tried on emulated cards, please report"},
+    {"match": {"vendor": 6505, "device": [4240, 4241, 4256, 4257, 57489, 57505, 57521]}, "status": "partial", "detail": "Killer E2x00 and Atheros AR816x/817x (AnathemaALC): new, only tried on an emulated card, please report"},
+    {"match": {"vendor": 5348, "device": [5762, 5766, 5808, 5809, 5811, 5812, 5813, 5815]}, "status": "partial", "detail": "Broadcom NetXtreme Gigabit (AnathemaBGE): new, only tried on an emulated card, please report"},
+    {"match": {"vendor": 7530, "device": [177, 1216, 1969, 2225, 2481, 4529, 4544, 4785, 4800, 5312, 13504, 32945, 34737, 34993, 35249, 37297, 37553, 37824, 38080, 53504, 53511, 53512, 53513]}, "status": "partial", "detail": "Aquantia 2.5 to 10 Gigabit (AnathemaAQ): new, only tried on an emulated card, please report"},
+    {"match": {"vendor": 32902, "device": [4347, 4348, 5404, 5416, 5453, 5463, 5472, 5475, 5585]}, "status": "partial", "detail": "Intel 10 Gigabit (AnathemaIX): new, only tried on an emulated card, please report"},
+    {"match": {"vendor": 4424, "device": [36864, 40448]}, "status": "partial", "detail": "Marvell Yukon 2 Gigabit (AnathemaMSK): new, only tried on an emulated card, please report"},
+    {"match": {"vendor": 4486, "device": [16385, 19200, 19202, 19203]}, "status": "partial", "detail": "Marvell Yukon 2 Gigabit (AnathemaMSK): new, only tried on an emulated card, please report"},
+    {"match": {"vendor": 4523, "device": [17216, 17217, 17218, 17219, 17220, 17221, 17222, 17223, 17232, 17233, 17234, 17235, 17236, 17237, 17238, 17239, 17242, 17248, 17249, 17250, 17251, 17252, 17253, 17254, 17255, 17256, 17257, 17258, 17259, 17260, 17261, 17264, 17280, 17281, 17282]}, "status": "partial", "detail": "Marvell Yukon 2 Gigabit (AnathemaMSK): new, only tried on an emulated card, please report"},
     {"match": {"vendor": 4332, "device": [33061, 33062, 12288]}, "status": "partial", "detail": "Realtek RTL8125/8126 2.5 and 5 Gigabit (AnathemaRGE): one real RTL8125B board works at 1 Gbit; 2.5 Gbit and the other chips only tried on an emulated card"},
     {"match": {"class": 512}, "status": "unsupported", "detail": "no driver for this Ethernet controller yet"}
   ],
@@ -34,7 +41,7 @@
   ],
   "audio": [
     {"match": {"vendor": 6900}, "status": "supported", "detail": "virtio-sound"},
-    {"match": {"class": 1027}, "status": "unsupported", "detail": "no HD Audio codec driver yet: no sound"}
+    {"match": {"class": 1027}, "status": "partial", "detail": "sound on the mainboard (AnathemaHDA): should work, heard on a user's Z390 board, not tried on every board"}
   ],
   "usb": [
     {"match": {"class": 3075, "progif": 48}, "status": "partial", "detail": "xHCI works; at most 15 ports"},
@@ -46,8 +53,8 @@
   "not_working": [
     "No GPU acceleration",
     "No Wi-Fi or Bluetooth",
-    "No driver for most Ethernet controllers",
-    "No sound on real hardware",
+    "Some Ethernet controllers have no driver, and most drivers have not met a real card yet",
+    "Sound works on some boards; programs may record silence",
     "Spotlight has no search window and `say` is silent",
     "Apple Account services do not work"
   ]

@@ -56,6 +56,12 @@ fn judge(rules: &Value, kind: &str, facts: &Value) -> (String, String) {
     ("unknown".into(), "not tried yet".into())
 }
 
+/// The verdict on a wired network controller.
+#[cfg(test)]
+pub fn network(vendor: u16, device: u16) -> (String, String) {
+    judge(&serde_json::from_str(COMPAT).unwrap(), "network", &json!({"class": 0x200, "vendor": vendor, "device": device}))
+}
+
 pub fn run() -> Result<()> {
     let hw = probe()?;
     let rules: Value = serde_json::from_str(COMPAT).context("compat.json")?;
@@ -200,8 +206,13 @@ mod tests {
         assert_eq!(nic.0, "partial");
         let re = judge(&rules, "network", &json!({"class": 0x200, "vendor": 0x10ec, "device": 0x8168}));
         assert_eq!(re.0, "partial");
-        let other = judge(&rules, "network", &json!({"class": 0x200, "vendor": 0x14e4, "device": 0x1682}));
+        let bcm = judge(&rules, "network", &json!({"class": 0x200, "vendor": 0x14e4, "device": 0x1682}));
+        assert_eq!(bcm.0, "partial");
+        let other = judge(&rules, "network", &json!({"class": 0x200, "vendor": 0x14e4, "device": 0x1657}));
         assert_eq!(other.0, "unsupported");
+        // an older table said "no sound" while the driver was in every installation
+        let sound = judge(&rules, "audio", &json!({"class": 0x403, "progif": 0, "vendor": 0x8086, "device": 0xa348}));
+        assert_eq!(sound.0, "partial");
         let sata = judge(&rules, "storage", &json!({"class": 0x104, "vendor": 0x8086, "device": 0x2822}));
         assert_eq!(sata.0, "supported");
     }
