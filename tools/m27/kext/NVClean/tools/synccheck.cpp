@@ -8,7 +8,10 @@
  * SPDX-License-Identifier: MIT
  */
 #include <stdio.h>
+#include <time.h>
+#include <initializer_list>
 #include "../src/kext/gpusync.h"
+#include <IOKit/IOLocks.h>
 
 int synccheck_wakeups, synccheck_sleeps;
 extern "C" void mk_random(void *buf, size_t n)       /* never the same twice: gsync_export tries again until a token is new */
@@ -96,6 +99,51 @@ int main()
             for (int k = 100000; k-- > 0;) gsync_unref(l[k]);
             CHECK(freedCount == 100000);
         }
+    }
+
+    /* waits before work: for a program's own objects as long as it takes; for another's a second if nobody has promised the point, ten else (here each time limit is one sleep) */
+    {
+        int me = 0, other = 0;
+        GFenceCtx *f = gsync_fence_ctx_create();
+        GSync *own = gsync_create(0, countFreed, &me), *theirs = gsync_create(0, countFreed, &other), *hears = gsync_create(0, countFreed, &me), *far = gsync_create(0, countFreed, &me);
+        auto wait = [&](GSync *x, uint64_t v, int *limited, int *forever) {
+            GSyncWaitPoint q[2] = { { x, v }, { own, 0 } };
+            const int n = synccheck_sleeps, e = synccheck_forever;
+            IOReturn rc = gsync_wait_work(q, 2, &me, nullptr);
+            *forever = synccheck_forever - e; *limited = synccheck_sleeps - n - *forever;
+            return rc;
+        };
+        int l, e;
+        CHECK(wait(theirs, 5, &l, &e) == kIOReturnSuccess && l == 1 && !e);
+        CHECK(gsync_bind(theirs, 5, f, 1) && wait(theirs, 5, &l, &e) == kIOReturnSuccess && l == 2 && !e);
+        CHECK(wait(theirs, 6, &l, &e) == kIOReturnSuccess && l == 1 && !e);
+        CHECK(wait(own, 1, &l, &e) == kIOReturnAborted && !l && e);
+        CHECK(!gsync_transfer(hears, 1, own, 1) && wait(hears, 1, &l, &e) == kIOReturnAborted && !l && e);
+        CHECK(!gsync_transfer(hears, 2, theirs, 9) && !gsync_transfer(far, 1, hears, 2) && wait(hears, 2, &l, &e) == kIOReturnSuccess && l == 1 && !e && wait(far, 1, &l, &e) == kIOReturnSuccess && l == 1 && !e);
+        gsync_fence_complete(f, 1);
+        CHECK(wait(theirs, 5, &l, &e) == kIOReturnSuccess && !l && !e);
+        gsync_fence_ctx_destroy(f);
+        freedCount = 0;
+        for (GSync *x : { far, hears, theirs, own }) gsync_unref(x);
+        CHECK(freedCount == 4);
+    }
+
+    /* tokens that nobody has: many exported objects don't make everybody wait for the lock */
+    {
+        enum { N = 100000 };
+        static GSync *all[N];
+        static uint8_t tok[N][16];
+        for (int k = 0; k < N; k++) { all[k] = gsync_create(0); gsync_export(all[k], tok[k]); }
+        timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        for (int k = 0; k < 1000; k++) { uint8_t none[16] = { (uint8_t)k, (uint8_t)(k >> 8), 0, 0, 0, 0, 0, 0, 1 }; CHECK(!gsync_import(none)); }
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        const double us = ((double)(b.tv_sec - a.tv_sec) * 1e9 + (double)(b.tv_nsec - a.tv_nsec)) / 1e6;
+        printf("synccheck: a token nobody has, among %d: %.2f us\n", N, us);
+        CHECK(us < 100);
+        for (int k = 0; k < N; k += 7) { GSync *x = gsync_import(tok[k]); CHECK(x == all[k]); gsync_unref(x); }
+        for (GSync *x : all) gsync_unref(x);
+        CHECK(!gsync_import(tok[5]));
     }
 
     gsync_fence_ctx_destroy(c);

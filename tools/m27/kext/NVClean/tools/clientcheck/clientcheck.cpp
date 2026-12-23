@@ -30,7 +30,20 @@
 #ifndef GPUCLIENT
 #define GPUCLIENT "../../src/kext/gpuclient.cpp"
 #endif
+#include "../../src/accel.h"
+#include "../../src/kext/gpusync.h"
+static bool deviceStuck;                // could not be stopped: may still use memory
+static bool noBind;                     // no memory for the next binds of a sync object to work
+static int keepPages(void) { return deviceStuck || nvc_accel_keep_pages(); }
+static int deviceReady(void) { return !deviceStuck && nvc_accel_ready(); }
+static bool bindSync(GSync *s, uint64_t point, GFenceCtx *c, uint64_t seq) { return !noBind && gsync_bind(s, point, c, seq); }
+#define nvc_accel_keep_pages keepPages
+#define nvc_accel_ready deviceReady
+#define gsync_bind bindSync
 #include GPUCLIENT
+#undef nvc_accel_keep_pages
+#undef nvc_accel_ready
+#undef gsync_bind
 #ifdef NVCLEAN_GPULIMIT_H
 #define LIMITS 1
 #else
@@ -844,6 +857,57 @@ static void execAndFree(int)
     CHECK(rc == (uint32_t)kIOReturnNoDevice);
     CHECK(!chanEnd((uint64_t)next) && !IOServiceClose(C));
 }
+static uint32_t refusedWith;
+static uint64_t newBo(uint32_t domain, uint64_t size);
+static bool settles(uint64_t want, GLimit k);
+// EXEC that names another program's object which nobody will ever signal: held for a second, not for ever
+static void foreignWait(int)
+{
+    uint32_t h = 0;
+    uint64_t in = 0, o = 0;
+    int32_t ch = 0;
+    agpu_token tok = {};
+    program = (task_t)3; unsigned other = openVm();
+    CHECK(!syncNew(&h)); in = h;
+    CHECK(!call(AGPU_SYNC_EXPORT, &in, 1, nullptr, 0, nullptr, 0, &tok, sizeof tok));
+    program = (task_t)2; unsigned mine = openVm();
+    CHECK(!call(AGPU_SYNC_IMPORT, nullptr, 0, &tok, sizeof tok, &o, 1) && !chanNew(&ch));
+    agpu_sync w = { AGPU_SYNC_TIMELINE, (uint32_t)o, 7 };
+    const uint64_t t0 = now();
+    CHECK(!execN((uint32_t)ch, nullptr, 0, &w, 1, nullptr, 0));
+    const uint64_t ms = (now() - t0) / 1000000;
+    CHECK(ms >= 990 && ms < 3000);
+    CHECK(!chanEnd((uint64_t)ch) && !IOServiceClose(mine)); C = other; CHECK(!IOServiceClose(other));
+}
+// no memory to remember what a job's end has to signal: it is signalled all the same
+static void noMemoryToBind(int)
+{
+    uint32_t h = 0;
+    int32_t ch = 0;
+    openVm();
+    CHECK(!syncNew(&h) && !chanNew(&ch));
+    agpu_sync s = { AGPU_SYNC_TIMELINE, h, 3 };
+    noBind = true;
+    CHECK(!execN((uint32_t)ch, nullptr, 0, nullptr, 0, &s, 1));
+    noBind = false;
+    agpu_sync_point p = { h, 0, 3 };
+    CHECK(!waitPoints(&p, 1, 2000000000ull));
+    CHECK(!chanEnd((uint64_t)ch) && !IOServiceClose(C));
+}
+// a device that couldn't be stopped keeps the memory it may still use: it stays in the account, and there is no more of it
+static void stuckDevice(int)
+{
+    openVm();
+    const uint64_t before = glimit_used(GL_SYSTEM), h = newBo(AGPU_BO_DOMAIN_GART, 1 << 20), k = newBo(AGPU_BO_DOMAIN_GART, 1 << 20);
+    CHECK(h && k && !boEnd(k) && settles(glimit_used(GL_SYSTEM), GL_SYSTEM));
+    const uint64_t with = glimit_used(GL_SYSTEM);
+    deviceStuck = true;
+    CHECK(with >= before + (1 << 20) && !boEnd(h) && glimit_used(GL_SYSTEM) + 8192 >= with);
+    for (int i = 0; i < 100; i++) CHECK(!newBo(AGPU_BO_DOMAIN_GART, 1 << 20) && refusedWith == (uint32_t)kIOReturnNotReady);
+    CHECK(glimit_used(GL_SYSTEM) + 8192 >= with);
+    fflush(stdout);
+    _exit(fails ? 1 : 0);                                   // what is kept is kept: nothing to look for afterwards
+}
 // a wait of a second that times out with work still out reports every channel (nvc_clientlog): while they are being freed
 static void *waitOut(void *h) { agpu_sync_point p = { (uint32_t)(uintptr_t)h, 0, 9 }; CHECK(waitPoints(&p, 1, 1000000000ull) == (uint32_t)kIOReturnTimeout); return nullptr; }
 static void dumpAndFree(int)
@@ -907,7 +971,6 @@ static void access(int)
 // ---- the limits ---------------------------------------------------------------------------------------------------------------
 // Two programs, the first with two connections. make and end one object on connection C; cost: what it takes of the kind.
 struct Thing { const char *name; GLimit kind; uint64_t (*make)(void); void (*end)(uint64_t h); int program, total; };
-static uint32_t refusedWith;
 static uint64_t newBo(uint32_t domain, uint64_t size)
 {
     agpu_bo_new n = {};
@@ -916,7 +979,8 @@ static uint64_t newBo(uint32_t domain, uint64_t size)
     return refusedWith ? 0 : n.info.handle;
 }
 static void endBo(uint64_t h) { CHECK(!boEnd(h)); }
-static bool settles(uint64_t want, GLimit k) { for (int i = 0; i < 2000; i++) { if (glimit_used(k) == want) return true; usleep(1000); } return false; }
+static bool settles(uint64_t want, GLimit k)
+{ for (int i = 0; i < 2000; i++) { if (glimit_used(k) == want) return true; usleep(1000); } return false; }
 static uint64_t bindVa;
 static uint32_t bindBo[8];              // by connection
 static void quota(const Thing &t)
@@ -1081,6 +1145,10 @@ int main(int argc, char **argv)
     int ask = inChild(twoAsk, 0);
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
         { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "holes in bindings", splits, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
+        { "a wait for another program", foreignWait, 0 }, { "no memory to bind", noMemoryToBind, 0 },
+#if LIMITS
+        { "a device that can't be stopped", stuckDevice, 0 },
+#endif
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
 #if LIMITS
         { "who may open", access, 0 }, { "the limits from the boot line", limitArgs, 0 }, { "the limits' edges", edges, 0 },

@@ -48,7 +48,7 @@ void gsync_fence_complete(GFenceCtx *c, uint64_t seq);
 uint64_t gsync_fence_completed(GFenceCtx *c);
 void gsync_fence_lost(GFenceCtx *c);
 bool gsync_fence_is_lost(GFenceCtx *c);
-bool gsync_bind(GSync *s, uint64_t point, GFenceCtx *c, uint64_t seq);  // false: no memory
+bool gsync_bind(GSync *s, uint64_t point, GFenceCtx *c, uint64_t seq);  // false: no memory: then nothing will signal it, the caller has to
 // Waits for seq on c (BO_WAIT, CTX idle): kIOReturnSuccess, kIOReturnTimeout, kIOReturnAborted (lost, or interrupted)
 IOReturn gsync_fence_wait(GFenceCtx *c, uint64_t seq, uint64_t timeout_ns);
 
@@ -59,6 +59,10 @@ struct GSyncWaitPoint { GSync *s; uint64_t value; };
 // kIOReturnAborted (thread interrupted: the task is being killed), kIOReturnNotAttached (closing).
 IOReturn gsync_wait(const GSyncWaitPoint *p, uint32_t n, uint32_t flags, uint64_t timeout_ns, uint32_t *first,
                     volatile bool *closing);
+// Before work starts: waits for all of them, in the kernel. mine: the arg that the program's own objects were created with. For those it waits as long as it takes. An
+// object that came from another program, or that hears from one through a transfer, can't hold it for ever: a point that no submitted work has promised counts as
+// reached after a second, any other after ten (as with a lost channel, whose points count as reached, too).
+IOReturn gsync_wait_work(const GSyncWaitPoint *p, uint32_t n, const void *mine, volatile bool *closing);
 // Wakes every waiter (a connection is closing; they re-check closing).
 void gsync_kick(void);
 

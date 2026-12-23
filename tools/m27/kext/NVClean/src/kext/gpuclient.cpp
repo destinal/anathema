@@ -39,6 +39,12 @@ static const uint32_t kSyncMax = 256, kPushMax = 512, kBindOpsMax = 4096, kHandl
 
 // What one object costs the kernel besides its pages, RM's own objects for it included: an estimate that errs upwards. It is what
 // keeps small objects from being free of charge.
+// Whether a program may say that its work writes a surface: nobody checks yet that it has that surface. A driver whose display waits for nothing leaves it out
+#ifdef AGPU_NO_SURFACE_FENCES
+static const uint64_t kSurfaceFences = 0;
+#else
+static const uint64_t kSurfaceFences = AGPU_FEATURE_SURFACE_WRITE_FENCE;
+#endif
 static const uint64_t kObjectCost = 4096;
 
 struct Cost { uint64_t system, video; };
@@ -222,7 +228,9 @@ struct Bo {
 
 static void boGone(Bo *b)
 {
-    if (b->buf && !nvc_accel_keep_pages()) { b->buf->complete(); b->buf->release(); }
+    // A device that couldn't be stopped may still use them: they stay wired for good, and in the account, or a program could take more and more
+    if (b->buf && nvc_accel_keep_pages()) b->cost.system = 0;
+    else if (b->buf) { b->buf->complete(); b->buf->release(); }
     giveCost(b->account, b->cost);
     IOFree(b, sizeof(*b));
 }
@@ -501,7 +509,7 @@ IOReturn NVCleanGPUClient::getParam(uint64_t p, uint64_t *v)
     case AGPU_PARAM_BIND_ALIGN: *v = 4096; return kIOReturnSuccess;
     case AGPU_PARAM_SURFACE_FENCE_BUDGET_NS: *v = kSurfaceFenceBudgetNs; return kIOReturnSuccess;
     case AGPU_PARAM_SURFACE_FENCE_PENALTY_NS: *v = kSfrPenaltyNs; return kIOReturnSuccess;
-    case AGPU_PARAM_FEATURES: *v = nvc_accel_features() | AGPU_FEATURE_SURFACE_WRITE_FENCE; return kIOReturnSuccess;
+    case AGPU_PARAM_FEATURES: *v = nvc_accel_features() | kSurfaceFences; return kIOReturnSuccess;
     default: return toIOReturn(nvc_accel_getparam(conn, p, v));
     }
 }
@@ -625,7 +633,7 @@ IOReturn NVCleanGPUClient::boNew(agpu_bo_new *a)
     int e;
     if (!size || size > (1ULL << 40) || (align & (align - 1)) || !(i->domain & (AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_GART)))
         return kIOReturnBadArgument;
-    if (!vmReady) return kIOReturnNotReady;
+    if (!vmReady || (!nvc_accel_ready() && !nvc_accel_mock())) return kIOReturnNotReady;
     // no AGPU_FEATURE_VRAM_MAP: what the CPU maps is system memory
     if ((i->domain & AGPU_BO_DOMAIN_MAPPABLE) && !(i->domain & AGPU_BO_DOMAIN_GART)) return kIOReturnUnsupported;
     b = (Bo *)IOMallocZero(sizeof(Bo));
@@ -825,7 +833,7 @@ IOReturn NVCleanGPUClient::vmBind(const agpu_vm_bind *a)
     const uint32_t chunk = a->op_count < 64 ? a->op_count : 64;
     agpu_vm_bind_op *ops = chunk ? IONew(agpu_vm_bind_op, chunk) : nullptr;
     if (chunk && !ops) rc = kIOReturnNoMemory;
-    if (!rc && wait.n) rc = gsync_wait(wait.p, wait.n, GSYNC_WAIT_ALL, UINT64_MAX, nullptr, &closing);
+    if (!rc && wait.n) rc = gsync_wait_work(wait.p, wait.n, account, &closing);
     for (uint32_t i = 0; !rc && i < a->op_count; i += chunk) {
         uint32_t n = a->op_count - i < chunk ? a->op_count - i : chunk;
         if (copyin((user_addr_t)(a->op_ptr + i * sizeof(agpu_vm_bind_op)), ops, n * sizeof(agpu_vm_bind_op))) { rc = kIOReturnBadArgument; break; }
@@ -891,6 +899,7 @@ IOReturn NVCleanGPUClient::surfaceWriteFence(const agpu_surface_write_fence *f, 
 {
     uint32_t i, sets = 0;
     IOReturn rc = kIOReturnSuccess;
+    if (!kSurfaceFences) return kIOReturnUnsupported;
     for (i = 0; i < n; i++) {
         uint32_t t = f[i].sync.flags & AGPU_SYNC_TYPE_MASK;
         if (!f[i].surface_id || f[i].plane || (f[i].sync.flags & ~AGPU_SYNC_TYPE_MASK) ||
@@ -1034,7 +1043,7 @@ IOReturn NVCleanGPUClient::execOn(Chan *c, const agpu_exec *e)
     // so this sleeps at most until earlier GPU work completes. Version 1 waits on the CPU; GPU semaphore acquires for
     // waits on this device's own channels come later without a change to the interface.
     const uint64_t t0 = mk_now_ns();
-    if (wait.n) rc = gsync_wait(wait.p, wait.n, GSYNC_WAIT_ALL, UINT64_MAX, nullptr, &closing);
+    if (wait.n) rc = gsync_wait_work(wait.p, wait.n, account, &closing);
     const uint64_t t1 = mk_now_ns();
     if (!rc && c->gone) rc = kIOReturnNoDevice;
     if (!rc) {
@@ -1052,7 +1061,10 @@ IOReturn NVCleanGPUClient::execOn(Chan *c, const agpu_exec *e)
         IOLockUnlock(c->lock);
     }
     if (!rc) {
-        for (uint32_t i = 0; i < sig.n; i++) gsync_bind(sig.s[i], sig.p[i].value, c->fence, seq);
+        for (uint32_t i = 0; i < sig.n; i++) if (!gsync_bind(sig.s[i], sig.p[i].value, c->fence, seq)) {     // no memory: then this call waits for the work
+            gsync_fence_wait(c->fence, seq, UINT64_MAX);
+            gsync_signal(sig.s[i], sig.p[i].value);
+        }
         pollKick(c, t1, t1 - t0);
     }
     wait.drop();

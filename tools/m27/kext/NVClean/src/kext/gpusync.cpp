@@ -22,6 +22,7 @@ struct GSync {
     GXfer *xfers;           // points of other syncs waiting for this one
     GSync *nextExported;
     bool exported;
+    bool foreign;           // a transfer from another program's object leads here
     uint8_t token[16];
     uint32_t nxfers;
     GSync *work;            // the list of a walk through transfers: signalLocked, unrefLocked, reaches
@@ -38,11 +39,30 @@ struct GFenceCtx {
 
 static IOLock *gs;
 static int gsEvent;
-static GSync *exportedList;
+#ifndef GSYNC_FOREIGN_NS        // tests: shorter
+#define GSYNC_FOREIGN_NS 1000000000ull, 10000000000ull
+#endif
+static const uint64_t kForeign[2] = { GSYNC_FOREIGN_NS };       // gsync_wait_work
+// Exported objects by token. Which list one is in depends on a secret, or a program could keep only those of its tokens that share a list and make everybody's
+// lookup long, under the lock that all of them need
+enum { kTokenLists = 1024 };
+static GSync *exportedBy[kTokenLists];
+static uint64_t tokenSecret[2];
+static GSync **listOf(const uint8_t token[16])
+{
+    uint64_t t[2];
+    memcpy(t, token, 16);
+    t[0] = (t[0] ^ tokenSecret[0]) * (tokenSecret[1] | 1);
+    t[0] = (t[0] ^ t[0] >> 32 ^ t[1]) * 0x9e3779b97f4a7c15ull;
+    return &exportedBy[t[0] >> 54];
+}
 
 bool gsync_init(void)
 {
-    if (!gs) gs = IOLockAlloc();
+    if (!gs) {
+        mk_random(tokenSecret, sizeof(tokenSecret));
+        gs = IOLockAlloc();
+    }
     return gs != nullptr;
 }
 
@@ -58,7 +78,7 @@ static void unrefLocked(GSync *s)
         s = dying;
         dying = s->work;
         if (s->exported) {
-            for (GSync **pp = &exportedList; *pp; pp = &(*pp)->nextExported)
+            for (GSync **pp = listOf(s->token); *pp; pp = &(*pp)->nextExported)
                 if (*pp == s) { *pp = s->nextExported; break; }
         }
         while (GXfer *x = s->xfers) {
@@ -186,6 +206,7 @@ IOReturn gsync_transfer(GSync *dst, uint64_t dstPoint, GSync *src, uint64_t srcP
         rc = kIOReturnNoResources;
     } else {
         src->nxfers++;
+        if (src->foreign || src->freedArg != dst->freedArg) dst->foreign = true;
         x->dst = dst; x->dstPoint = dstPoint; x->srcPoint = srcPoint;
         dst->refs++;
         x->next = src->xfers;
@@ -345,6 +366,30 @@ IOReturn gsync_wait(const GSyncWaitPoint *p, uint32_t n, uint32_t flags, uint64_
     return rc;
 }
 
+IOReturn gsync_wait_work(const GSyncWaitPoint *p, uint32_t n, const void *mine, volatile bool *closing)
+{
+    const uint64_t until[2] = { deadlineOf(kForeign[0]), deadlineOf(kForeign[1]) };
+    uint32_t late = 0;          // how many of the two have passed
+    IOReturn rc = kIOReturnSuccess;
+    IOLockLock(gs);
+    for (;;) {
+        bool own = false, foreign = false;
+        for (uint32_t i = 0; i < n; i++) {
+            GSync *s = p[i].s;
+            if (s->value >= p[i].value) continue;
+            if (!s->foreign && s->freedArg == mine) own = true;
+            else if (!late || (late == 1 && s->submitted >= p[i].value)) foreign = true;
+        }
+        if (!own && !foreign) break;
+        if (closing && *closing) { rc = kIOReturnNotAttached; break; }
+        int w = sleepUntil(foreign ? until[late] : UINT64_MAX);
+        if (w == THREAD_TIMED_OUT) late++;
+        else if (w == THREAD_INTERRUPTED) { rc = kIOReturnAborted; break; }
+    }
+    IOLockUnlock(gs);
+    return rc;
+}
+
 void gsync_kick(void) { IOLockLock(gs); wakeAll(); IOLockUnlock(gs); }
 
 void gsync_export(GSync *s, uint8_t token[16])
@@ -355,12 +400,13 @@ void gsync_export(GSync *s, uint8_t token[16])
         do {    // 128 random bits; a repeat is never expected, but a token must name exactly one object
             mk_random(s->token, sizeof(s->token));
             unique = true;
-            for (GSync *e = exportedList; e; e = e->nextExported)
+            for (GSync *e = *listOf(s->token); e; e = e->nextExported)
                 if (!memcmp(e->token, s->token, 16)) unique = false;
         } while (!unique);
         s->exported = true;
-        s->nextExported = exportedList;
-        exportedList = s;
+        GSync **list = listOf(s->token);
+        s->nextExported = *list;
+        *list = s;
     }
     memcpy(token, s->token, 16);
     IOLockUnlock(gs);
@@ -370,7 +416,7 @@ GSync *gsync_import(const uint8_t token[16])
 {
     GSync *found = nullptr;
     IOLockLock(gs);
-    for (GSync *e = exportedList; e; e = e->nextExported)
+    for (GSync *e = *listOf(token); e; e = e->nextExported)
         if (!memcmp(e->token, token, 16)) { found = e; found->refs++; break; }
     IOLockUnlock(gs);
     return found;
