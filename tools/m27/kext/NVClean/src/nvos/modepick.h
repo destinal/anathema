@@ -4,7 +4,7 @@
  *
  * The mode the monitor marks as preferred, else the largest picture (the first one listed of that size). For a fast
  * monitor that is often 60 Hz: the preferred mode is the EDID's first detailed timing, whatever its rate. nvc_hz=N asks
- * for another rate of the same size.
+ * for another rate of the same size. Interlaced and doublescan modes are never taken.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -25,6 +25,7 @@ static int nvc_mode_pick(const nvc_listed_mode *m, int n, NvU32 want_hz, int *mi
     NvU32 off = 1001;
     *missed = 0;
     for (i = 0; i < n; i++) {
+        if (m[i].laced) continue;
         if (m[i].preferred) { base = i; break; }
         if (base < 0 || (NvU64)m[i].w * m[i].h > (NvU64)m[base].w * m[base].h) base = i;
     }

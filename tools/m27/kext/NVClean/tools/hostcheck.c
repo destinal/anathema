@@ -201,6 +201,7 @@ int main(void)
         CHECK(nvc_mode_pick(fast, 7, 100, &missed) == 1 && missed);                 /* only at another size: not taken */
         CHECK(nvc_mode_pick(plain, 3, 0, &missed) == 1 && nvc_mode_pick(plain, 3, 60, &missed) == 2 && !missed);
         CHECK(nvc_mode_pick(tv, 3, 60, &missed) == 2 && !missed);                   /* not the interlaced one */
+        CHECK(nvc_mode_pick(tv + 1, 2, 0, &missed) == 1 && nvc_mode_pick(tv + 1, 1, 0, &missed) == -1);
     }
     if (fails) { fprintf(stderr, "hostcheck: %d failed\n", fails); return 1; }
     printf("hostcheck: family and register tables, nvc_mock hook, page table lookup, choice of the mode, GPU interface layouts ok\n");

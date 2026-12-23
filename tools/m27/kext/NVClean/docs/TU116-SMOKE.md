@@ -28,7 +28,7 @@ From the PR's head (build id must be `0d8fa2cccc49`; docs commits do not change 
 
 ```
 git fetch https://github.com/destinal/anathema agent/nvclean-blackwell && git checkout FETCH_HEAD
-cargo build --release -p anathema-kextld
+cargo build --release -p anathema-kc --bin anathema-kextld
 ANATHEMA_KEXTLD=$PWD/target/release/anathema-kextld tools/m27/kext/NVClean/build.sh   # host checks run first
 ```
 

@@ -107,7 +107,7 @@ never committed.
 ## Build (Debian or another Linux)
 
 ```
-cargo build --release -p anathema-kextld      # in the Anathema repository
+cargo build --release -p anathema-kc --bin anathema-kextld      # in the Anathema repository
 ANATHEMA_KEXTLD=/path/to/anathema-kextld ./build.sh
 ```
 
@@ -187,7 +187,7 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 | `nvc_timeout=S` | time limit for the whole start (default 100 s): then BAR1 goes back to physical mode and the boot screen works again |
 | `nvc_pause=MS` | wait before each numbered step of the display start (default 0, no wait; at most 5000). Steps count from the modesetting core's first VT-switch control, RM control `0x801e01`. A call seen twice before is not waited for again, and the waits end 35 s before the time limit could |
 | `nvc_60hz=1` | light 1920x1080 at 60 Hz instead of the monitor's preferred mode: 148.5 MHz, which needs no HDMI 2.0 scrambling. If the monitor does not list it, the standard timing is used if the modesetting core accepts it, else the preferred mode (with an error line in the record) |
-| `nvc_hz=N` | another refresh rate at the size of the preferred mode: the listed one nearest to N, within 1 Hz (`240` also takes 239.76). Without it the preferred mode is lit, which on a fast monitor is often 60 Hz. No such mode: the preferred one, with an error line; the record lists the rates |
+| `nvc_hz=N` | another refresh rate at the size of the preferred mode: the listed one nearest to N, within 1 Hz (`240` also takes 239.76), never an interlaced one; `nvc_60hz=1` comes first. Without it the preferred mode is lit, which on a fast monitor is often 60 Hz. No such mode: the preferred one, with an error line; the record lists the rates |
 | `nvc_stop=N` | end the display start after step N. A value of 0x1000 or more is a class or control number instead: stop after the first RM call with it (`nvc_stop=0x801e01`). The modesetting core undoes what it did and the boot screen comes back |
 | `nvc_pattern=S` | after the display is lit, a test picture for S seconds: colour bars, a grey ramp, a white edge and a moving square. Off by default |
 | `nvc_gputest=1` | after the display is up: test a channel, a semaphore, copies and a compute program, each checked, with the result in `/private/var/db/nvclean.gpu` (see "The GPU test"). `2`: also when the last test's boot died in it. Off by default |

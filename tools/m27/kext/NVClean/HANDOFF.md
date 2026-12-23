@@ -412,7 +412,7 @@ A build that is given to anyone else is made with `NVC_NO_FIRMWARE=1` (no firmwa
 In Debian or another Linux, from the repository root:
 
 ```
-cargo build --release -p anathema-kextld
+cargo build --release -p anathema-kc --bin anathema-kextld
 ANATHEMA_KEXTLD=$PWD/target/release/anathema-kextld tools/m27/kext/NVClean/build.sh
 ```
 

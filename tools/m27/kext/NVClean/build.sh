@@ -3,7 +3,7 @@
 #
 #   ./build.sh            -> $NVC_WORK/NVClean.kext   (NVC_WORK defaults to ~/nvw)
 #
-# Needs anathema-kextld (from the Anathema repository: cargo build --release -p anathema-kextld); point
+# Needs anathema-kextld (from the Anathema repository: cargo build --release -p anathema-kc --bin anathema-kextld); point
 # ANATHEMA_KEXTLD at it. NVIDIA's sources and MacKernelSDK are fetched at pinned versions into $NVC_WORK, the GSP
 # firmware from NVIDIA's driver package (tools/fetch_firmware.sh, checked by SHA-256). None of it is committed here.
 # SPDX-License-Identifier: MIT

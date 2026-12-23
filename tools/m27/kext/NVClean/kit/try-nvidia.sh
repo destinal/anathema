@@ -1,7 +1,7 @@
 #!/bin/sh
 # Tries our NVIDIA driver (NVClean) on an installed Anathema 0.1.0, 0.1.1 or 0.1.2 (macOS 27.3, 26C62), in macOS:
-#   sudo sh try-nvidia.sh           the next ONE start uses the driver: the card lights its monitor at 60 Hz, the processor
-#                                   draws, no program but root's may use the card. The start after that is the old one again,
+#   sudo sh try-nvidia.sh           the next ONE start uses the driver: the card lights its monitor in the mode the
+#                                   monitor prefers (often 60 Hz, also on fast ones), the processor draws, no program but root's may use the card. The start after that is the old one again,
 #                                   whatever happened.
 #   sudo sh try-nvidia.sh 240       the same with another refresh rate of the monitor
 #   sudo sh try-nvidia.sh report    writes report.txt next to this script
@@ -16,7 +16,7 @@ db=/private/var/db/nvclean
 say() { echo "try-nvidia: $*"; }
 stop() { say "$*; nothing was changed for the next start"; exit 1; }
 [ "$(id -u)" = 0 ] || { say "start it with sudo"; exit 1; }
-hz=60 what=${1:-try}
+hz= what=${1:-try}
 case $what in
 try | report | undo) ;;
 [1-9][0-9] | [1-9][0-9][0-9]) hz=$what what=try ;;
@@ -173,12 +173,12 @@ gone() { rm -f "$a/xkc-try.new" "$a/xkc-try.bin" "$a/xargs-try.txt"; }
 # kernel_stack_pages: NVIDIA's code needs deeper kernel stacks. nvc_sync: every line of the driver's record is on the drive
 # before it goes on, so that a start that hangs says where. The arguments first: alone they change nothing.
 # extra-args.txt is not in the kit: our rehearsals put a pretend card or a planned fault there.
-args="nvc_hz=$hz nvc_gpuclient=2 anametal=0 kernel_stack_pages=8 nvc_sync=1$([ ! -f "$here/extra-args.txt" ] || printf ' %s' "$(cat "$here/extra-args.txt")")"
+args="${hz:+nvc_hz=$hz }nvc_gpuclient=2 anametal=0 kernel_stack_pages=8 nvc_sync=1$([ ! -f "$here/extra-args.txt" ] || printf ' %s' "$(cat "$here/extra-args.txt")")"
 printf '%s %s' "$(tr -d '\r\n' <"$a/xargs.txt")" "$args" >"$w/xargs"
 cp "$w/xargs" "$a/xargs-try.txt" && cp "$made" "$a/xkc-try.new" && sync &&
     [ "$(sha "$a/xkc-try.new")" = "$(cat "$made.sha256")" ] && [ "$(sha "$a/xargs-try.txt")" = "$(sha "$w/xargs")" ] ||
     { gone; stop "the copy to the boot partition failed"; }
 mv "$a/xkc-try.new" "$a/xkc-try.bin" || { gone; stop "the copy to the boot partition failed"; }
 sync
-say "ready. Restart now: that ONE start lights the card's monitor at $hz Hz, the start after it is the old one."
+say "ready. Restart now: that ONE start lights the card's monitor${hz:+ at $hz Hz}, the start after it is the old one."
 say "No picture after 4 minutes? Press the reset button once."

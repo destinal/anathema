@@ -321,6 +321,66 @@ static NvU64 ms_since(NvU64 t0) { return (mk_now_ns() - t0) / 1000000; }
 /* Into the record's pinned section as well as the log: the record is what is left after a reset. */
 #define DLOG(...) do { mk_log(__VA_ARGS__); mk_trace_pin(__VA_ARGS__); } while (0)
 #define DFAIL(...) do { mk_log(__VA_ARGS__); mk_trace_pin_error(__VA_ARGS__); } while (0)
+/* Which mode is lit (modepick.h; nvc_60hz=1 comes before nvc_hz=N), with the rates the monitor offers in the record.
+ * 0: no valid mode, 1: the largest, 2: the preferred one, 3: 1080p60 for nvc_60hz, 4: the rate nvc_hz asked for */
+#define MAX_MODES 256
+static int choose_mode(struct NvKmsKapiDisplayMode *best)
+{
+    const int want60 = mk_boot_arg("nvc_60hz", 0) != 0;
+    const NvU32 want_hz = want60 ? 0 : (NvU32)mk_boot_arg("nvc_hz", 0);
+    nvc_listed_mode *m = mk_alloc(MAX_MODES * sizeof(*m));
+    struct NvKmsKapiDisplayMode mode;
+    NvBool valid, preferred;
+    int i, j, n = 0, at = 0, other = 0, pick, missed, found = 0;
+    char line[128] = "";
+
+    if (!m) return 0;
+    for (i = 0; ; i++) {
+        valid = preferred = NV_FALSE;
+        if (kapi.getDisplayMode(kdev, kdisplay, i, &mode, &valid, &preferred) <= 0) break;
+        if (!valid) continue;
+        if (want60 && !found && is_1080p60(&mode.timings)) { *best = mode; found = 3; }
+        if (n < MAX_MODES)
+            m[n++] = (nvc_listed_mode){ mode.timings.hVisible, mode.timings.vVisible, mode.timings.refreshRate, i, preferred,
+                                        mode.timings.flags.interlaced || mode.timings.flags.doubleScan };
+    }
+    pick = nvc_mode_pick(m, n, want_hz, &missed);
+    if (pick >= 0) {
+        for (i = 0; i < n; i++) {
+            if (m[i].w != m[pick].w || m[i].h != m[pick].h || m[i].laced) { other++; continue; }
+            for (j = 0; j < i && (m[j].w != m[i].w || m[j].h != m[i].h || m[j].laced || m[j].mhz != m[i].mhz); j++) ;
+            if (j == i && at < (int)sizeof(line) - 20)      /* not the same rate again with other blanking */
+                at += os_snprintf(line + at, sizeof(line) - at, " %u.%03u%s", m[i].mhz / 1000, m[i].mhz % 1000, m[i].preferred ? "*" : "");
+        }
+        DLOG("display: rates at %ux%u (* preferred):%s; %d other modes", m[pick].w, m[pick].h, line, other);
+        if (missed) DFAIL("display: nvc_hz=%u, but the monitor has no such mode at %ux%u: not used", want_hz, m[pick].w, m[pick].h);
+        if (!found && kapi.getDisplayMode(kdev, kdisplay, m[pick].index, best, &valid, &preferred) > 0)
+            found = want_hz && !missed ? 4 : m[pick].preferred ? 2 : 1;
+    }
+    if (want60 && found != 3) {
+        /* the monitor does not list it: the standard timing, if the modesetting core accepts it for this monitor */
+        cta_1080p60(&mode);
+        if (kapi.validateDisplayMode(kdev, kdisplay, &mode)) { *best = mode; found = 3; }
+        else DFAIL("display: nvc_60hz=1, but 1920x1080 at 60 Hz is not valid for this monitor: not used");
+    }
+    mk_free(m, MAX_MODES * sizeof(*m));
+    return found;
+}
+
+/* The card's outputs for the record, connected or not: nothing is asked of a monitor here. */
+static void log_outputs(const NvKmsKapiDisplay *displays, NvU32 n)
+{
+    struct NvKmsKapiStaticDisplayInfo st;
+    struct NvKmsKapiConnectorInfo conn;
+    NvU32 i;
+    for (i = 0; i < n; i++) {
+        mk_memset(&st, 0, sizeof(st));
+        mk_memset(&conn, 0, sizeof(conn));
+        if (kapi.getStaticDisplayInfo(kdev, displays[i], &st) && kapi.getConnectorInfo(kdev, st.connectorHandle, &conn))
+            DLOG("display: output 0x%x: %s, heads 0x%x", displays[i], NvKmsConnectorTypeString(conn.type), st.headMask);
+    }
+}
+
 /* A step: written to the record before it begins. After the start's time limit nothing new begins. */
 #define STEP(name) do { \
         nvc_stage("display: " name); \
@@ -431,24 +491,6 @@ done:
     return rc;
 }
 
-/* The monitor's modes for the record: every rate of the size that is lit, and how many other modes there are. */
-static void log_modes(const nvc_listed_mode *m, int n, int lit)
-{
-    char line[128];
-    int i, j, at = 0, other = 0;
-    line[0] = 0;
-    for (i = 0; i < n; i++) {
-        if (m[i].w != m[lit].w || m[i].h != m[lit].h || m[i].laced) { other++; continue; }
-        for (j = 0; j < i && (m[j].w != m[i].w || m[j].h != m[i].h || m[j].laced || m[j].mhz != m[i].mhz); j++) ;
-        if (j < i) continue;                            /* the same rate with other blanking */
-        if (at < (int)sizeof(line) - 20)
-            at += os_snprintf(line + at, sizeof(line) - at, " %u.%03u%s", m[i].mhz / 1000, m[i].mhz % 1000, m[i].preferred ? "*" : "");
-    }
-    DLOG("display: rates at %ux%u (* preferred):%s; %d modes of other sizes", m[lit].w, m[lit].h, line, other);
-}
-
-#define MAX_MODES 256
-
 int nvc_display_start(nvc_display *out)
 {
     struct NvKmsKapiAllocateDeviceParams ap;
@@ -456,7 +498,7 @@ int nvc_display_start(nvc_display *out)
     struct NvKmsKapiDynamicDisplayParams *dyn = NULL;
     struct NvKmsKapiStaticDisplayInfo st;
     struct NvKmsKapiConnectorInfo conn;
-    struct NvKmsKapiDisplayMode mode, best;
+    struct NvKmsKapiDisplayMode best;
     struct NvKmsKapiAllocateMemoryParams mp;
     struct NvKmsKapiCreateSurfaceParams sp;
     struct NvKmsKapiRequestedModeSetConfig *req = NULL;
@@ -465,9 +507,7 @@ int nvc_display_start(nvc_display *out)
     NvU32 ndisp = 16, i, pitch, align;
     NvU64 size, total, t0 = mk_now_ns();
     NvU8 compressible = 0;                  /* in: no compression wanted; out: what RM gave. Never NULL. */
-    int found = 0, rc = -1, want60 = mk_boot_arg("nvc_60hz", 0) != 0, nmodes = 0, pick = -1, missed = 0;
-    NvU32 want_hz = (NvU32)mk_boot_arg("nvc_hz", 0);
-    nvc_listed_mode *modes = NULL;
+    int found = 0, rc = -1;
 
     if (nvc_mock()) return nvc_mock_display_start(out);
     mk_memset(out, 0, sizeof(*out));
@@ -501,8 +541,7 @@ int nvc_display_start(nvc_display *out)
     dyn = mk_alloc(sizeof(*dyn));
     req = mk_alloc(sizeof(*req));
     reply = mk_alloc(sizeof(*reply));
-    modes = mk_alloc(MAX_MODES * sizeof(*modes));
-    if (!res || !dyn || !req || !reply || !modes) goto done;
+    if (!res || !dyn || !req || !reply) goto done;
     if (!kapi.getDeviceResourcesInfo(kdev, res)) { DFAIL("display: getDeviceResourcesInfo failed"); goto done; }
     DLOG("display: %u heads, %u connectors, pitch alignment %u, vidmem %u", res->numHeads, res->numConnectors,
            res->caps.pitchAlignment, res->caps.hasVideoMemory);
@@ -510,12 +549,7 @@ int nvc_display_start(nvc_display *out)
     /* the first connected display, its EDID and its preferred mode */
     STEP("reading the monitor (EDID)");
     if (!kapi.getDisplays(kdev, &ndisp, displays)) { DFAIL("display: getDisplays failed"); goto done; }
-    for (i = 0; i < ndisp; i++) {
-        mk_memset(&st, 0, sizeof(st));
-        mk_memset(&conn, 0, sizeof(conn));
-        if (kapi.getStaticDisplayInfo(kdev, displays[i], &st) && kapi.getConnectorInfo(kdev, st.connectorHandle, &conn))
-            DLOG("display: output 0x%x: %s, heads 0x%x", displays[i], NvKmsConnectorTypeString(conn.type), st.headMask);
-    }
+    log_outputs(displays, ndisp);
     for (i = 0; i < ndisp && !found; i++) {
         mk_memset(dyn, 0, sizeof(*dyn));
         dyn->handle = displays[i];
@@ -531,37 +565,13 @@ int nvc_display_start(nvc_display *out)
     mk_memcpy(out->edid, dyn->edid.buffer, out->edid_len);
     DLOG("display: monitor 0x%x on head %u, EDID %u bytes", kdisplay, khead, dyn->edid.bufferSize);
 
-    found = 0;
-    for (i = 0; ; i++) {
-        NvBool valid = NV_FALSE, preferred = NV_FALSE;
-        int r = kapi.getDisplayMode(kdev, kdisplay, i, &mode, &valid, &preferred);
-        if (r <= 0) break;
-        if (!valid) continue;
-        if (want60 && found != 3 && is_1080p60(&mode.timings)) { best = mode; found = 3; }
-        if (nmodes < MAX_MODES)
-            modes[nmodes++] = (nvc_listed_mode){ mode.timings.hVisible, mode.timings.vVisible, mode.timings.refreshRate, i, preferred,
-                                          mode.timings.flags.interlaced || mode.timings.flags.doubleScan };
-    }
-    pick = nvc_mode_pick(modes, nmodes, want_hz, &missed);
-    if (pick >= 0) log_modes(modes, nmodes, pick);
-    if (missed) DFAIL("display: nvc_hz=%u, but the monitor has no such mode at %ux%u: not used", want_hz, modes[pick].w, modes[pick].h);
-    if (pick >= 0 && found != 3) {
-        NvBool valid = NV_FALSE, preferred = NV_FALSE;
-        if (kapi.getDisplayMode(kdev, kdisplay, modes[pick].index, &best, &valid, &preferred) > 0 && valid)
-            found = modes[pick].preferred ? 2 : want_hz && !missed ? 4 : 1;
-    }
-    if (want60 && found != 3) {
-        /* the monitor does not list it: the standard timing, if the modesetting core accepts it for this monitor */
-        cta_1080p60(&mode);
-        if (kapi.validateDisplayMode(kdev, kdisplay, &mode)) { best = mode; found = 3; }
-        else DFAIL("display: nvc_60hz=1, but 1920x1080 at 60 Hz is not valid for this monitor: not used");
-    }
+    found = choose_mode(&best);
     if (!found) { DFAIL("display: no valid mode"); goto done; }
     mk_memset(&conn, 0, sizeof(conn));
     conn.type = NVKMS_CONNECTOR_TYPE_UNKNOWN;
     if (!kapi.getConnectorInfo(kdev, st.connectorHandle, &conn)) conn.type = NVKMS_CONNECTOR_TYPE_UNKNOWN;
     DLOG("display: %s mode %ux%u, %u.%03u Hz, %u kHz pixel clock, connector %s%s",
-         found == 3 ? "1080p60 (nvc_60hz)" : found == 4 ? "chosen (nvc_hz)" : found == 2 ? "preferred" : "largest",
+         found == 4 ? "chosen (nvc_hz)" : found == 3 ? "1080p60 (nvc_60hz)" : found == 2 ? "preferred" : "largest",
          best.timings.hVisible, best.timings.vVisible, best.timings.refreshRate / 1000, best.timings.refreshRate % 1000,
          best.timings.pixelClockHz / 1000, NvKmsConnectorTypeString(conn.type),
          conn.type == NVKMS_CONNECTOR_TYPE_HDMI && best.timings.pixelClockHz > 340000000 ?
@@ -720,7 +730,6 @@ done:
     if (dyn) mk_free(dyn, sizeof(*dyn));
     if (req) mk_free(req, sizeof(*req));
     if (reply) mk_free(reply, sizeof(*reply));
-    if (modes) mk_free(modes, MAX_MODES * sizeof(*modes));
     if (rc) {
         nvc_stage("display: undoing the display start");
         nvc_display_stop();

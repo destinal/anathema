@@ -5,8 +5,8 @@ This is NVClean, Anathema's own NVIDIA driver. It has drawn the macOS desktop on
 5060 Ti, but only inside virtual machines. A desktop RTX 3050 has never run it, and no RTX 30 card has run it on a real PC.
 You would be the first, so expect that it may not work.
 
-This first step is small on purpose: the card lights your DisplayPort monitor at 1920x1080, 60 Hz. The processor still
-draws everything, so nothing gets faster yet.
+This first step is small on purpose: the card lights your DisplayPort monitor in the mode the monitor itself prefers,
+1920x1080 at 60 Hz for yours. The processor still draws everything, so nothing gets faster yet.
 
 - The driver is used for ONE start. The start after that is the old one again, whether it worked or not.
 - Your macOS programs, your files and Windows are not touched. Nothing is written to the graphics card's own memory chip.
@@ -34,7 +34,7 @@ It asks for your macOS password. Then it
 
 When it worked, the last lines are:
 
-   try-nvidia: ready. Restart now: that ONE start lights the card's monitor at 60 Hz, the start after it is the old one.
+   try-nvidia: ready. Restart now: that ONE start lights the card's monitor, the start after it is the old one.
    try-nvidia: No picture after 4 minutes? Press the reset button once.
 
 If you see anything else, stop and send us the text. Your next start is the usual one.
@@ -65,8 +65,8 @@ messages with times. Names, serial numbers and network addresses are left out. I
 Then restart. You are back on the old setup.
 
 
-4. If 60 Hz was fine: 240 Hz
-----------------------------
+4. If that was fine: 240 Hz
+---------------------------
    sudo sh ~/Downloads/anathema-nvidia-test/try-nvidia.sh 240
 
 This time it takes a few seconds, nothing is downloaded again. Restart, look at the monitor's menu again, and write a
