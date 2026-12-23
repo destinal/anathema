@@ -20,6 +20,7 @@ enum : uint32_t {
 	HALF_SLICE_CHICKEN3 = 0xe184, SAMPLE_C_PERFORMANCE = 1 << 9, ROW_CHICKEN3 = 0xe49c, ROW3_L3_ATOMICS_DISABLE = 1 << 6,
 	GT_DOMAIN_END = 0x40000,              // registers below it sleep with the engine (i915: __gen6_reg_read_fw_domains)
 	LCPLL_CTL = 0x130040, LCPLL_OFF = 1u << 31, LCPLL_LOCK = 1 << 30,
+	CACHE_MODE_1 = 0x7004, PIXEL_SUBSPAN_COLLECT_OPT_DISABLE = 1 << 6,
 	GAC_ECO_BITS = 0x14090, ECOBITS_PPGTT_CACHE64B = 3 << 8, GTIMR = 0x44014, GTIIR = 0x44018, GTIER = 0x4401c,
 	GT_RENDER_USER = 1, RP_STATE_CAP = 0x145998, GFX_FLSH_CNTL = 0x101008, GSM = 0x200000,
 };
@@ -35,6 +36,13 @@ enum : uint32_t {
 	PC_DEPTH_FLUSH = 1, PC_SCOREBOARD = 1 << 1, PC_STATE_INV = 1 << 2, PC_CONST_INV = 1 << 3, PC_VF_INV = 1 << 4,
 	PC_DC_FLUSH = 1 << 5, PC_FLUSH_ENABLE = 1 << 7, PC_TEX_INV = 1 << 10, PC_INSN_INV = 1 << 11, PC_RT_FLUSH = 1 << 12,
 	PC_QW_WRITE = 1 << 14, PC_MEDIA_CLEAR = 1 << 16, PC_TLB_INV = 1 << 18, PC_CS_STALL = 1 << 20, PC_GLOBAL_GTT = 1 << 24,
+};
+enum : uint32_t {                                                         // for the execution units (hgt_eu.cpp)
+	STATE_BASE_ADDRESS = 0x61010000, PIPELINE_SELECT = 0x69040000, MEDIA_VFE_STATE = 0x70000000, MEDIA_CURBE_LOAD = 0x70010000,
+	MEDIA_INTERFACE_DESCRIPTOR_LOAD = 0x70020000, MEDIA_STATE_FLUSH = 0x70040000, MEDIA_OBJECT = 0x71000000, GPGPU_WALKER = 0x71050000,
+	// How the level 3 cache is shared out: 16 ways each for local memory, URB, read-only data and data. The same for everybody,
+	// as clients can't change it (values: Mesa's intel_l3_config.c and genxml/gen75.xml, MIT)
+	L3SQCREG1_VALUE = 0xc << 19 | 4 << 14, L3CNTLREG2_VALUE = 1 | 16 << 1 | 1 << 7 | 16 << 14 | 16 << 21, L3CNTLREG3_VALUE = 0,
 };
 static inline uint32_t hswPTE(uint64_t a) { return (uint32_t)a | (uint32_t)((a >> 28) & 0x7f0) | 2 << 1 | 1; }  // write-back, LLC
 static inline uint32_t hswPDE(uint64_t a) { return (uint32_t)a | (uint32_t)((a >> 28) & 0xff0) | 1; }

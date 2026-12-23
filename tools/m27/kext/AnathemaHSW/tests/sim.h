@@ -4,6 +4,8 @@
 #pragma once
 #include "../hgt.h"
 #include "../hgt_regs.h"
+#include "../hgt_eu.h"
+#include "../hgt_kernels.h"
 #include <map>
 #include <set>
 #include <vector>
@@ -25,6 +27,9 @@ struct Sim {
 	int violations = 0, privileged = 0, allocs = 0;
 	bool inBatch = false, dead = false, verbose = false, resetWorks = true, wakes = true, resetting = false;
 	uint32_t bb = 0;
+	// the execution units: what the last job left in the registers of each thread and in both halves of local memory, and whose it is
+	uint32_t surfBase = 0, dynBase = 0, insBase = 0, desc = 0, curbe = 0, threads = 0, grf = 0, slm = 0, left = 1, kernelDir = (BORDER + 65536) * 4 << 10;
+	int clears = 0, lazy = 0;                       // lazy: so many jobs reach one half slice only
 
 	std::map<void *, uint64_t *> live;              // what a driver that gave the chip up keeps for good
 	Sim() { reg[LCPLL_CTL] = 0x44000037; }
@@ -79,13 +84,45 @@ struct Sim {
 			if (f & PC_QW_WRITE) { if (user && (f & (PC_GLOBAL_GTT | 1 << 21 | 1 << 23) || a & 4)) privileged++; else *(f & PC_GLOBAL_GTT ? gg(a) : pp(a)) = v; }
 			return;
 		}
+		if (c >> 29 == 3) {
+			uint32_t d[16] = {c}, n = c >> 16 == PIPELINE_SELECT >> 16 ? 0 : (c & 0xff) + 1;
+			for (uint32_t i = 1; i <= n; i++) { uint32_t x = next(); if (i < 16) d[i] = x; }
+			if (!user) bad("a shader command in the ring");
+			auto at = [&](uint32_t va) { return *pp(va); };
+			switch (c & 0xffff0000) {
+			case STATE_BASE_ADDRESS: surfBase = d[2] & ~0xfffu; dynBase = d[3] & ~0xfffu; insBase = d[5] & ~0xfffu; break;
+			case PIPELINE_SELECT: case MEDIA_STATE_FLUSH: break;
+			case MEDIA_VFE_STATE: if ((d[2] >> 16) != EU_THREADS - 1) bad("not all threads"); threads = 0; break;
+			case MEDIA_CURBE_LOAD: curbe = dynBase + d[3]; break;
+			case MEDIA_INTERFACE_DESCRIPTOR_LOAD: desc = dynBase + d[3]; break;
+			case MEDIA_OBJECT: if (at(insBase + at(desc)) != 0x00000001) bad("no program"); if (++threads == EU_THREADS) grf = d[7]; break;
+			case GPGPU_WALKER: {
+				uint32_t dd = desc + 32 * d[1], surf = surfBase + at(surfBase + (at(dd + 12) & 0xffe0)), out = at(surf + 4);
+				if (at(insBase + at(dd)) != kSlmFill[0] || (at(dd + 20) >> 16 & 31) != 16) bad("no program or no local memory");
+				slm = at(curbe); *pp(out) = at(curbe + 4);
+				if (lazy) { lazy--; slm = 0xbad; } else *pp(out + 4) = at(curbe + 4);
+				break; }
+			default: bad("unknown shader command");
+			}
+			return;
+		}
 		switch (op) {
 		case OP_NOOP: case OP_ARB_ON_OFF: break;
+		case 0x23: next(); next(); if (user) privileged++; else bad("GGTT update"); break;
+		case 0x28: next(); next(); if (user) privileged++; break;
+		case 0x2a: next(); next(); if (user) privileged++; break;
 		case 0x21: next(); next(); if (user) privileged++; else bad("store by index"); break;
 		case 7: if (user) privileged++; break;
 		case OP_USER_INTERRUPT: reg[GTIIR] |= 1; break;
-		case OP_BATCH_END: if (!user) bad("batch end in the ring"); inBatch = false; break;
-		case OP_BATCH_START: bb = next(); if (!user && !(c & MI_BATCH_PPGTT && c & MI_BATCH_NON_SECURE)) bad("privileged batch"); inBatch = true; break;
+		case OP_BATCH_END: if (!user) bad("batch end in the ring"); inBatch = false;
+			if (reg[PP_DIR_BASE_READ] == kernelDir && threads == EU_THREADS && !grf && !slm) { left = 0; clears++; }
+			threads = 0; break;
+		case OP_BATCH_START: bb = next(); if (!user && !(c & MI_BATCH_PPGTT && c & MI_BATCH_NON_SECURE)) bad("privileged batch");
+			if (!user && reg[PP_DIR_BASE_READ] != kernelDir) {
+				if (left && left != reg[PP_DIR_BASE_READ]) bad("a client finds what another left in the execution units");
+				left = reg[PP_DIR_BASE_READ];
+			}
+			inBatch = true; break;
 		case OP_LRI: for (uint32_t n = ((c & 0xff) + 1) / 2; n--;) { r = next(); v = next(); if (r >= 0x2600 && r < 0x2640) gpr[(r - 0x2600) / 4] = v; else if (user) privileged++; else reg[r] = v; } break;
 		case OP_STORE_DW: next(); a = next(); v = next(); if (c & MI_GLOBAL_GTT) { if (user) { privileged++; break; } *gg(a) = v; } else *pp(a) = v; break;
 		case OP_SRM: case OP_LRM:

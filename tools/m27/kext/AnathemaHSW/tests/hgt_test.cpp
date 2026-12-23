@@ -63,6 +63,34 @@ int main(int argc, char **)
 		hgtStop(r.h.get());
 		CHECK(!r.s.allocs && !r.s.violations);
 	}
+	{   // what a client leaves in the execution units is cleared before the next one runs, but not for itself or the kernel
+		Rig r(v);
+		HgtSpace *a = open(r), *b = open(r);
+		uint64_t q;
+		{
+			Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1);
+			ca.store(0x10800, 1); ca.go(&q); r.run(); CHECK(r.s.clears == 1);      // the user of the chip before us
+			ca.store(0x10800, 1); ca.go(&q); r.run(); hgtQuiesce(r.h.get(), a);
+			ca.store(0x10800, 1); ca.go(&q); r.run(); CHECK(r.s.clears == 1);
+			r.s.lazy = 2;                                           // a clear that misses a half slice is done again
+			cb.store(0x10800, 1); cb.go(&q); r.run(); CHECK(r.s.clears == 2 && r.h->st.reclears == 2);
+			cb.put({MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT, 0x10000}); cb.go(&q); r.run(); CHECK(b->dead);
+			ca.store(0x10800, 2); ca.go(&q); r.run(); CHECK(r.s.clears == 3 && ca.p()[512] == 2);     // also after a hang
+			hgtClose(r.h.get(), a); a = open(r);                    // the same place, another client
+			Buf c2(r, a, 0x10000, 1); c2.store(0x10800, 3); c2.go(&q); r.run(); CHECK(r.s.clears == 4 && c2.p()[512] == 3);
+			CHECK(!r.s.violations);
+			r.s.lazy = 1000;                                        // one that never succeeds: nobody runs any more
+			hgtClose(r.h.get(), b); b = open(r);
+			Buf c3(r, b, 0x10000, 1); c3.store(0x10800, 4); c3.go(&q); r.run(); CHECK(r.h->lost && c3.p()[512] == 0);
+			hgtClose(r.h.get(), a); hgtClose(r.h.get(), b);
+		}
+		hgtStop(r.h.get());
+		CHECK(!r.s.allocs && !r.s.violations);
+		Rig n(v);                                                   // and the simulated chip does notice when it isn't done
+		n.h->keepResidue = true;
+		a = open(n); Buf c4(n, a, 0x10000, 1); c4.store(0x10800, 1); c4.go(&q); n.run(); CHECK(n.s.violations == 1);
+		hgtClose(n.h.get(), a); hgtStop(n.h.get());
+	}
 	{   // a hang costs its client only; the other's waiting job runs
 		Rig r(v);
 		HgtSpace *a = open(r), *b = open(r);

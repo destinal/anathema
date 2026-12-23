@@ -24,6 +24,8 @@
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 #include "hgt.h"
 #include "hgt_regs.h"
+#include "hgt_eu.h"
+#include "hgt_kernels.h"
 
 #define LOG(h, ...) (h)->ops.log((h)->ops.ctx, __VA_ARGS__)
 
@@ -33,6 +35,7 @@ enum : uint32_t {                       // our GGTT range, in pages above the bo
 	P_RING = HGT_GUARD + 16, P_HWS = P_RING + HGT_RING_PAGES + 16, P_SCRATCH = P_HWS + 1,
 	P_CTX = 1024,                       // 32 pages a client
 	P_PD = 65536,                       // 512 entries a client: directory entries, not mappings
+	EU_VA = 1 << 20,                    // the clearing job, in the kernel's own space
 	RING_BYTES = HGT_RING_PAGES * 4096, JOB_DW = 64 + 2 * HGT_JOB_BATCHES,
 };
 
@@ -102,6 +105,9 @@ void workarounds(Hgt *h)
 	wr(h, PREDICATE_RESULT_2, 0);                           // GT2: no lower slice
 	wr(h, SCRATCH1, SCRATCH1_L3_ATOMICS_DISABLE);           // L3 atomics hang the chip (i915: "L3 caching of data atomics doesn't work")
 	wr(h, ROW_CHICKEN3, mEn(ROW3_L3_ATOMICS_DISABLE));
+	wr(h, L3SQCREG1, L3SQCREG1_VALUE);
+	wr(h, L3CNTLREG2, L3CNTLREG2_VALUE);
+	wr(h, L3CNTLREG3, L3CNTLREG3_VALUE);
 	rmw(h, FF_THREAD_MODE, FF_VS_REF_CNT_FFME, 0);          // WaVSRefCountFullforceMissDisable
 	wr(h, HALF_SLICE_CHICKEN3, mEn(SAMPLE_C_PERFORMANCE));
 	wr(h, CACHE_MODE_0, mDis(HIZ_RAW_STALL_OPT_DISABLE));
@@ -272,6 +278,42 @@ bool leave(Hgt *h)
 	return waitCrumb(h, h->crumb, 50000) && ringEmpty(h) && stopEngine(h);
 }
 
+// Clears registers and shared local memory of the execution units, in the kernel's own space: no client can reach the job.
+// Before: the ring is disabled and nobody's registers are live. After: the same
+bool clearEU(Hgt *h)
+{
+	uint64_t t = h->ops.now(h->ops.ctx);
+	volatile uint32_t *marks = (volatile uint32_t *)((char *)h->eu.cpu + EU_MARKS);
+	bool all = false;
+	for (int i = 0; i < 4 && !all; i++) {
+		const HgtEU job = {kGrfFill, kSlmFill, sizeof kGrfFill, sizeof kSlmFill, 0, 0, ++h->mark};
+		uint32_t n = hgtEUJob((uint32_t *)h->eu.cpu, EU_VA, &job);
+		if (!startEngine(h, &h->space[0])) return false;
+		Out o = begin(h, JOB_DW);
+		invalidate(o);
+		put(o, MI(OP_LRI, 3));                              // the client may have changed these two
+		put(o, CACHE_MODE_0); put(o, 0xffff0000);
+		put(o, CACHE_MODE_1); put(o, 0xffff0000 | PIXEL_SUBSPAN_COLLECT_OPT_DISABLE);
+		put(o, MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT | MI_BATCH_NON_SECURE); put(o, EU_VA);
+		flush(o);
+		invalidate(o);
+		crumb(o, ++h->crumb);
+		end(h, o);
+		h->euBytes = n;
+		if (!waitCrumb(h, h->crumb, 100000) || !ringEmpty(h) || !stopEngine(h)) {
+			LOG(h, "clearing the execution units: no end (acthd %x ipehr %x instdone %x)", rd(h, RING_ACTHD), rd(h, RING_IPEHR), rd(h, RING_INSTDONE));
+			return false;
+		}
+		all = marks[0] == h->mark && marks[1] == h->mark;   // both half slices had the job
+		if (!all) h->st.reclears++;
+	}
+	if (!all) { LOG(h, "clearing the execution units: marks %x %x, not %x", marks[0], marks[1], h->mark); return false; }
+	h->residue = nullptr;
+	h->st.clears++;
+	h->st.clearNs += h->ops.now(h->ops.ctx) - t;
+	return true;
+}
+
 bool enter(Hgt *h, HgtSpace *s)
 {
 	uint64_t t = h->ops.now(h->ops.ctx);
@@ -282,6 +324,12 @@ bool enter(Hgt *h, HgtSpace *s)
 		if (!leave(h)) return lose(h);
 	}
 	h->cur = nullptr;
+	if (s->idx && h->residue && h->residue != s && !h->keepResidue && !clearEU(h)) {     // once more after a reset, then nobody gets the engine
+		if (!reset(h)) return false;
+		if (!leave(h) || !clearEU(h)) return lose(h);
+		h->cur = nullptr;
+	}
+	if (s->idx) h->residue = s;
 	if (!startEngine(h, s)) { LOG(h, "client %u: ring doesn't start", s->idx); if (!reset(h)) return false; h->cur = nullptr; stopEngine(h); if (!startEngine(h, s)) return lose(h); }
 	Out o = begin(h, JOB_DW);
 	flush(o);
@@ -374,13 +422,15 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 	if (aperture & 0x1fffff || h->border < 512 || h->border > HGT_GGTT_END - P_PD - HGT_SPACES * 512 - 512) return HGT_EINVAL;
 	h->hangMs = 1500;
 	h->jobMs = 10000;
-	if (!alloc(h, HGT_RING_PAGES, &h->ring) || !alloc(h, 1, &h->hws) || !alloc(h, 1, &h->scratch) || !alloc(h, HGT_CTX_PAGES, &h->golden)) { hgtStop(h); return HGT_ENOMEM; }
+	if (!alloc(h, HGT_RING_PAGES, &h->ring) || !alloc(h, 1, &h->hws) || !alloc(h, 1, &h->scratch) || !alloc(h, HGT_CTX_PAGES, &h->golden) || !alloc(h, EU_PAGES, &h->eu)) { hgtStop(h); return HGT_ENOMEM; }
 	uint32_t clk = rd(h, LCPLL_CTL);
 	if (clk == ~0u || clk & LCPLL_OFF || !(clk & LCPLL_LOCK)) { LOG(h, "the chip's main clock is off (%x): nothing touched", clk); hgtStop(h); return HGT_ELOST; }
 	if (!forcewake(h, true)) { LOG(h, "forcewake: no answer (ack %x threads %x)", rd(h, FORCEWAKE_ACK), rd(h, THREAD_STATUS)); hgtStop(h); return HGT_ELOST; }
 	h->up = true;
 	for (uint32_t p = h->border + HGT_GUARD; p < HGT_GGTT_END; p++) ggtt(h, p, hswPTE(h->scratch.bus[0]));     // an empty entry is a fault behind VT-d
 	int e = newSpace(h, 0);
+	if (!e) e = hgtMap(h, &h->space[0], EU_VA, h->eu.bus, EU_PAGES);
+	h->residue = HGT_NOBODY;                                // whoever used the chip before us
 	if (e) { hgtStop(h); return e; }
 	if (!reset(h)) { hgtStop(h); return HGT_ELOST; }
 	// Register state for new clients: what the chip has after a reset and our workarounds, never what another client left.
@@ -431,6 +481,7 @@ void hgtStop(Hgt *h)
 	drop(h, &h->hws);
 	drop(h, &h->scratch);
 	drop(h, &h->golden);
+	drop(h, &h->eu);
 	h->up = false;
 	h->cur = nullptr;
 }
@@ -509,6 +560,7 @@ bool hgtClose(Hgt *h, HgtSpace *s)
 	for (uint32_t k = 0; k < 512; k++) ggtt(h, s->pdPage + k, e);
 	for (uint32_t k = 0; k < HGT_CTX_PAGES; k++) ggtt(h, s->ctxGGTT + k, e);
 	ggttFlush(h);
+	if (h->residue == s) h->residue = HGT_NOBODY;           // the next client may get the same place
 	dropSpace(h, s);
 	return !h->stuck;
 }

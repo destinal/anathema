@@ -1,6 +1,6 @@
 // hgt on the real chip from a Linux program, through vfio (the IOMMU keeps the chip inside this program's memory). As root,
-// 00:02.0 bound to vfio-pci:   c++ -std=gnu++17 -O2 hgt_vfio.cpp ../hgt.cpp -o hgt_vfio
-//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|hang|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
+// 00:02.0 bound to vfio-pci:   c++ -std=gnu++17 -O2 hgt_vfio.cpp ../hgt.cpp ../hgt_eu.cpp -o hgt_vfio
+//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|residue|hang|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
 // sim: on the simulated chip instead. log: every register write (and each new register read) goes to tests/reglog.py on another
 // computer BEFORE it is made and waits for the answer there, so that the last line says what brought the PC down; fastlog
 // doesn't wait. look only reads, and nothing of the sleeping engine. However it ends (also by TERM, INT, HUP, QUIT, a closed
@@ -9,6 +9,7 @@
 // busy leaves an endless job running, die sends this program a signal: "busy die 11", "busy die 9". tests/exits.sh runs them.
 // SPDX-License-Identifier: MIT
 #include "../hgt.h"
+#define HGT_TESTS
 #include "sim.h"
 #include <arpa/inet.h>
 #include <csignal>
@@ -227,7 +228,9 @@ static void store()
 static void priv()
 {
 	const uint32_t H = hgtHwsGGTT(&h), T = H + HGT_HWS_TEST * 4;
-	struct { const char *what; std::vector<uint32_t> dw; uint32_t reg; } t[] = {
+	const uint32_t P = h.border + HGT_GUARD + 2;            // a GGTT entry of ours that nothing uses
+	// chain: a second batch in the client's memory, at 0x10200
+	struct { const char *what; std::vector<uint32_t> dw; uint32_t reg; std::vector<uint32_t> chain; } t[] = {
 		{"store to the GGTT", {MI(OP_STORE_DW, 2) | MI_GLOBAL_GTT, 0, T, 0xbad1}, 0},
 		{"store by index into the status page", {MI(0x21, 1), HGT_HWS_TEST * 4, 0xbad2, 0}, 0},
 		{"pipe control write to the GGTT", {PIPE_CONTROL, PC_QW_WRITE | PC_GLOBAL_GTT | PC_CS_STALL, T, 0xbad3}, 0},
@@ -243,13 +246,20 @@ static void priv()
 		{"write a register outside the engine (GTIMR)", {MI(OP_LRI, 1), GTIMR, 0xffbfffff}, GTIMR},      // unmasks one interrupt that GTIER keeps off
 		{"change the context", {MI(OP_SET_CONTEXT, 0), (65536 + 1024) << 12 | MI_MM_SPACE_GTT | MI_RESTORE_INHIBIT, 0}, 0},
 		{"report head", {MI(7, 0), 0}, 0},
+		{"go on in a privileged batch of its own", {MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT, 0x10200}, 0, {MI(OP_STORE_DW, 2) | MI_GLOBAL_GTT, 0, T, 0xbad8}},
+		{"call a privileged batch of its own", {MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT | 1 << 22, 0x10200}, 0, {MI(OP_STORE_DW, 2) | MI_GLOBAL_GTT, 0, T, 0xbad9}},
+		{"the same, register", {MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT, 0x10200}, PP_DIR_BASE_READ, {MI(OP_LRI, 1), PP_DIR_BASE, 0x20000000}},
+		{"change a GGTT entry", {MI(0x23, 1), P << 12, 0xbad00001}, GSM + P * 4},
+		{"performance counters to the GGTT", {MI(0x28, 1), T | 1, 0xbada}, 0},
+		{"copy between registers", {MI(OP_LRI, 1), 0x2600, 0x20000000, MI(0x2a, 1), 0x2600, PP_DIR_BASE}, PP_DIR_BASE_READ},
 	};
 	for (auto &x : t) {
 		HgtSpace *s = space();
 		{ Buf c(s, 0x10000, 1), d(s, 0x400000, 1);
 		  uint32_t hwsBefore[1024], r0 = x.reg ? reg(x.reg) : 0; memcpy(hwsBefore, h.hws.cpu, 4096);
 		  for (uint32_t v : x.dw) c.put({v});
-		  if (x.reg) c.put({MI(OP_SRM, 1), x.reg, 0x400008});
+		  if (x.chain.size()) { uint32_t k = 128; for (uint32_t v : x.chain) c.p()[k++] = v; c.p()[k] = MI(OP_BATCH_END, 0); }
+		  if (x.reg && x.reg < GSM) c.put({MI(OP_SRM, 1), x.reg, 0x400008});
 		  c.store(0x400000, 0x1111); c.go();
 		  uint64_t hangs = h.st.hangs; run();
 		  int diff = 0; for (int i = 0; i < 1024; i++) if (i != HGT_HWS_CRUMB && i != HGT_HWS_CRUMB + 1 && i != HGT_HWS_DIR && ((volatile uint32_t *)h.hws.cpu)[i] != hwsBefore[i]) diff++;
@@ -261,6 +271,28 @@ static void priv()
 		  fails += bad; memset((char *)h.hws.cpu + HGT_HWS_TEST * 4, 0, 64);
 		  hgtClose(&h, s); }
 	}
+}
+
+// What one client leaves in the execution units and what the next finds there, first without clearing
+static void residue()
+{
+	for (int cleared = 0; cleared < 2; cleared++) {
+		h.keepResidue = !cleared;
+		HgtSpace *a = space(), *b = space();
+		{ Buf ja(a, 0x100000, EU_PAGES), jb(b, 0x100000, EU_PAGES);
+		  const HgtEU fill = {kGrfFill, kSlmFill, sizeof kGrfFill, sizeof kSlmFill, 0xabcdabcd, 0x51515151, 0x11}, look = {kGrfLook, kSlmLook, sizeof kGrfLook, sizeof kSlmLook, 0xabcdabcd, 0x51515151, 0x22};
+		  uint64_t q; HgtBatch ba{0x100000, hgtEUJob((uint32_t *)ja.m.cpu, 0x100000, &fill)}, bb{0x100000, hgtEUJob((uint32_t *)jb.m.cpu, 0x100000, &look)};
+		  hgtSubmit(&h, a, &ba, 1, &q); hgtSubmit(&h, b, &bb, 1, &q); run();
+		  volatile uint32_t *ma = ja.p() + EU_MARKS / 4, *mb = jb.p() + EU_MARKS / 4, *out = jb.p() + EU_SURFACE / 4;
+		  uint32_t ran = 0, regs = 0, worst = 0; std::map<uint32_t, int> where;
+		  for (uint32_t i = 0; i < EU_THREADS; i++) { volatile uint32_t *r = out + (i / 16) * 16 * EU_SURFACE_WIDTH / 4 + (i % 16) * 16; if (r[2] != 0x600d) continue; ran++; regs += r[0]; if (r[0] > worst) worst = r[0]; where[r[1] & 0x7fff]++; }
+		  printf("  %s: the first left marks %x %x; the second finds %u of its registers (at most %u in one thread; %u jobs on %zu different threads), %u and %u dwords of its local memory (marks %x %x)\n", cleared ? "cleared" : "not cleared",
+		         ma[0], ma[1], regs, worst, ran, where.size(), mb[0], mb[2], mb[1], mb[3]);
+		  CHECK(ma[0] == 0x11 && ma[1] == 0x11 && mb[1] == 0x22 && mb[3] == 0x22 && ran == EU_THREADS && where.size() == EU_THREADS);
+		  if (cleared) CHECK(regs == 0 && mb[0] == 0 && mb[2] == 0); else CHECK(regs > 0 && mb[0] > 0 && mb[2] > 0);
+		  hgtClose(&h, a); hgtClose(&h, b); }
+	}
+	printf("  %lu clears, %.1f us each, %lu done again\n", h.st.clears, h.st.clearNs / 1e3 / (h.st.clears + !h.st.clears), h.st.reclears);
 }
 
 // Two programs in turn at the same addresses, each checking its own memory; a third looks at addresses that only they have
@@ -352,6 +384,7 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "store")) store();
 		else if (!strcmp(argv[i], "priv")) priv();
 		else if (!strcmp(argv[i], "hang")) hang();
+		else if (!strcmp(argv[i], "residue")) residue();
 		else if (!strcmp(argv[i], "busy")) busy();
 		else if (!strcmp(argv[i], "die") && i + 1 < argc) { fflush(stdout); raise(atoi(argv[++i])); }
 		else if (!strcmp(argv[i], "sleep") && i + 1 < argc) { double e = secs() + atof(argv[++i]); while (!stop && secs() < e) usleep(1000); }

@@ -64,7 +64,7 @@ struct HgtJob {
 	HgtBatch b[HGT_JOB_BATCHES];
 };
 
-struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir, asleep; };     // asleep: refused register accesses
+struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir, asleep, clears, clearNs, reclears; };     // asleep: refused register accesses; reclears: clears that had missed a half slice
 
 struct Hgt {
 	HgtOps ops;
@@ -72,7 +72,7 @@ struct Hgt {
 	bool awake;                         // the chip has acknowledged forcewake: only then registers below 0x40000 are touched
 	bool stuck;                         // it didn't even answer the reset: it may still use its memory, so none is given back
 	uint32_t border;                    // first GGTT entry above the CPU's aperture. Below it is the display's (AnathemaFB)
-	HgtMem ring, hws, scratch, golden;
+	HgtMem ring, hws, scratch, golden, eu;  // eu: the job that clears what a client left in the execution units
 	uint32_t tail;                      // bytes, where we write next
 	uint32_t crumb;                     // last breadcrumb handed out
 	HgtSpace space[HGT_SPACES];
@@ -82,9 +82,14 @@ struct Hgt {
 	uint32_t hangMs, jobMs;             // no progress for so long: hung; a job running for so long in all: stopped too
 	uint64_t startNs, moveNs;           // of the oldest job on the ring; of the last sign of life
 	uint32_t lastSign[4];
+	HgtSpace *residue;                  // whose data may still be in the execution units; HGT_NOBODY: of someone who is gone
+	bool keepResidue;                   // tests only: shows that there is something to clear
+	uint32_t mark, euBytes;
 	uint32_t goldenDirs, goldenDir[4];  // where the register image holds the directory's address
 	HgtStats st;
 };
+
+#define HGT_NOBODY ((HgtSpace *)1)
 
 bool hgtProbe(uint16_t device);                         // a chip we know
 int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture);     // h zeroed by the caller; aperture: length of BAR 2
