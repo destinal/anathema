@@ -23,10 +23,20 @@ static NSString *type(id t)
 	return s;
 }
 
+// pixels may differ by one: 0.6 * 0.5 is 76.5 in 8 bits
+static BOOL near(NSString *a, NSString *b)
+{
+	NSArray *x = [a componentsSeparatedByString:@" "], *y = [b componentsSeparatedByString:@" "];
+	if (x.count != 4 || y.count != 4 || !a.integerValue) return NO;
+	for (int i = 0; i < 4; i++)
+		if (labs([x[i] integerValue] - [y[i] integerValue]) > 1) return NO;
+	return YES;
+}
+
 static int failed, passed;
 static void check(const char *what, NSString *got, NSString *want)
 {
-	BOOL ok = [got isEqualToString:want];
+	BOOL ok = [got isEqualToString:want] || near(got, want);
 	ok ? passed++ : failed++;
 	printf("%s %s%s%s\n", ok ? "PASS" : "FAIL", what, ok ? "" : ": got ", ok ? "" : [NSString stringWithFormat:@"\n%@ want\n%@", got, want].UTF8String);
 }
