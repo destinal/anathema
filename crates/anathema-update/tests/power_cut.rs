@@ -342,6 +342,40 @@ fn a_removal_that_was_cut_is_finished_before_anything_is_written() {
     }
 }
 
+/// The second update was cut while it removed the undo files of the first. The next try writes its files into the space that
+/// became free, and must not lose it to a name that was still there.
+#[test]
+fn an_update_goes_in_after_one_that_was_cut_in_a_removal() {
+    let (env, op) = (Env::new(), Opener::new(standard_image()));
+    apply(&env, &op);
+    assert_eq!(updater(&env, &op, "two").confirm(), Outcome::Done);
+    let mut files = standard_update();
+    files.iter_mut().for_each(|f| f.data = if f.component == "loader" { fake_loader(21, 5000) } else { vec![22; f.data.len() + 900] });
+    let again = |e: &Env, op: &Opener| {
+        let dir = e.staged("up2");
+        write_update(&dir, &manifest_json("0.3.0", Some("0.1.0"), &files), &files);
+        updater(e, op, "two").apply(dir.to_str().unwrap())
+    };
+    let (before, first, install) = (op.mem.deep_clone(), set(&snapshot(&op.mem)), std::fs::read(env.install_path()).unwrap());
+    op.log.lock().unwrap().clear();
+    assert_eq!(again(&env, &op), Outcome::Done);
+    let (second, mut tried) = (set(&snapshot(&op.mem)), 0);
+    cuts(&before, &op, &mut |at, m, _| {
+        if Image(m.clone()).exists(PENDING) == Some(true) || !mend(&mut Image(m.deep_clone()), &mut String::new()) {
+            return;
+        }
+        tried += 1;
+        let (e, op) = (Env::new(), Opener::new(m.clone()));
+        std::fs::write(e.install_path(), &install).unwrap();
+        assert_eq!(again(&e, &op), Outcome::Done, "{at}: {}", e.status()["message"]);
+        assert_eq!(set(&snapshot(m)), second, "{at}");
+        assert_eq!(updater(&e, &op, "three").confirm(), Outcome::Done, "{at}");
+        assert_eq!(updater(&e, &op, "three").rollback(), Outcome::Done, "{at}: {}", e.status()["message"]);
+        assert_eq!(set(&snapshot(m)), first, "{at}");
+    });
+    assert!(tried > 2, "{tried}");
+}
+
 /// For an installer: the last file gets its name by one write, and only a file that has no long name.
 #[test]
 fn a_name_is_one_write() {
