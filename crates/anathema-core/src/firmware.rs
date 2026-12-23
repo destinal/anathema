@@ -304,10 +304,10 @@ mod tests {
         let two = wanted(&l, Some(&[(0x14c3, 0x0616), (0x17cb, 0x1103)]));
         assert_eq!(two.len(), 2, "two makers, two licences");
         assert_eq!(names(&wanted(&l, None)).len(), l.rows("files").count(), "an unknown PC gets them all");
-        // an RTX 3070 and its sound function, a GTX 1650, an RTX 3060 the driver doesn't take, a GTX 1060
+        // an RTX 3070 and its sound function; an RTX 3060 and an RTX 4070, which the driver leaves alone, a GTX 1060; a GTX
+        // 1650's files wait until somebody has run the desktop on that generation (it shows its picture without them)
         assert_eq!(names(&wanted(&l, Some(&[(0x10de, 0x2484), (0x10de, 0x228b)]))), ["gsp_ga10x.bin", "ucodes_ga10x.bin"]);
-        assert_eq!(names(&wanted(&l, Some(&[(0x10de, 0x1f82)]))), ["gsp_tu10x.bin", "ucodes_tu10x.bin"]);
-        assert!(wanted(&l, Some(&[(0x10de, 0x2503), (0x10de, 0x1c03)])).is_empty());
+        assert!(wanted(&l, Some(&[(0x10de, 0x2503), (0x10de, 0x2786), (0x10de, 0x1c03), (0x10de, 0x1f82)])).is_empty());
     }
 
     #[test]

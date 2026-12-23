@@ -50,8 +50,6 @@
     {"file": "qca6390-amss.bin", "path": "ath11k/QCA6390/hw2.0/amss.bin", "size": 3628672, "sha256": "8ab2a06422e3989012df423bb6a156fde2c3feb4cd5db4c5d3588f674dc872ff", "licence": "LICENSE.QualcommAtheros_ath10k"},
     {"file": "qca6390-m3.bin", "path": "ath11k/QCA6390/hw2.0/m3.bin", "size": 266684, "sha256": "1921d25edb52f90a7a0acc7275861e14399f904d579aae9f7ab1c4d28533fad6", "licence": "LICENSE.QualcommAtheros_ath10k"},
     {"file": "qca6390-board-2.bin", "path": "ath11k/QCA6390/hw2.0/board-2.bin", "size": 231980, "sha256": "4aa9f0fe15e9e2b6f9bb13b7187ed8ce035d9d46fb65fac5d5eba2c4e7edc091", "licence": "LICENSE.QualcommAtheros_ath10k"},
-    {"file": "gsp_tu10x.bin", "package": "nvidia", "member": "firmware/gsp_tu10x.bin", "size": 16692112, "sha256": "92af243e48c22325568ce24ef2edf5fa257b9bacc10a18fd38342cddeaf83fd8", "licence": "NVIDIA-Driver-License.txt"},
-    {"file": "ucodes_tu10x.bin", "package": "nvidia", "member": "firmware/ucodes_tu10x.bin", "size": 12532480, "sha256": "db482009e834e26e901bfdf1f3428d1ab54b59b645ea9b987d0f6f14f4567a4f", "licence": "NVIDIA-Driver-License.txt"},
     {"file": "gsp_ga10x.bin", "package": "nvidia", "member": "firmware/gsp_ga10x.bin", "size": 18266264, "sha256": "26a32926507e19e8c92911ed6a9b7981c9699c7a10bb78cc76b4f4abcbff84b6", "licence": "NVIDIA-Driver-License.txt"},
     {"file": "ucodes_ga10x.bin", "package": "nvidia", "member": "firmware/ucodes_ga10x.bin", "size": 56128512, "sha256": "b8f3d94d33cc284da4e0b758f069271818694b2ce8b50769d6a14b46df5d3cbf", "licence": "NVIDIA-Driver-License.txt"}
   ],
@@ -67,7 +65,6 @@
     {"pci": ["14c3:7922", "14c3:0616"], "files": ["WIFI_MT7922_patch_mcu_1_1_hdr.bin", "WIFI_RAM_CODE_MT7922_1.bin"]},
     {"pci": ["17cb:1103"], "files": ["wcn6855-amss.bin", "wcn6855-m3.bin", "wcn6855-board-2.bin", "wcn6855-regdb.bin"]},
     {"pci": ["17cb:1101"], "files": ["qca6390-amss.bin", "qca6390-m3.bin", "qca6390-board-2.bin"]},
-    {"pci": ["10de:1e00-21ff"], "files": ["gsp_tu10x.bin", "ucodes_tu10x.bin"]},
-    {"pci": ["10de:2480-24ff", "10de:2580-25ff", "10de:2b80-2bff", "10de:2c00-2c7f", "10de:2d00-2dff", "10de:2f00-2f7f"], "files": ["gsp_ga10x.bin", "ucodes_ga10x.bin"]}
+    {"pci": ["10de:2480-24ff", "10de:2580-25ff", "10de:2b80-2bff", "10de:2c00-2c7f", "10de:2d00-2dff", "10de:2f00-2fff"], "files": ["gsp_ga10x.bin", "ucodes_ga10x.bin"]}
   ]
 }

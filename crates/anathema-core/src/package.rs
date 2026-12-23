@@ -159,6 +159,6 @@ mod tests {
         })
         .unwrap();
         println!("{n} files in {:.0} s", t.elapsed().as_secs_f64());
-        assert_eq!(n, 5);
+        assert_eq!(n, mine.len() + 1);
     }
 }
