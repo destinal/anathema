@@ -7,7 +7,7 @@ F="-arch x86_64 -mkernel -fno-builtin -nostdinc -I$H -DKERNEL -DKERNEL_PRIVATE -
 CXX="-fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -Wno-unused-parameter"
 for f in AnathemaHSW hgt hgt_eu hgt_parse; do clang++ $F $CXX -c $f.cpp -o $f.o; done
 # the user client is NVClean's, under names of its own: both kexts can be in one collection
-N="-DNVCleanGPU=HSWGpuBase -DNVCleanGPUClient=AnathemaHSWClient -DNVCleanPanic=HSWPanicUnused -DAGPU_THIS_DRIVER=AGPU_DRIVER_HASWELL -DAGPU_CONNECTIONS=8,120 -DAGPU_USER_QUARTERS=3 -DAGPU_LEAVES -DAGPU_NO_SURFACE_FENCES"       # hgt.h has 127 places
+N="-DNVCleanGPU=HSWGpuBase -DNVCleanGPUClient=AnathemaHSWClient -DNVCleanPanic=HSWPanicUnused -DAGPU_THIS_DRIVER=AGPU_DRIVER_HASWELL -DAGPU_CONNECTIONS=8,120 -DAGPU_USER_MEMORY=0x40000000ull -DAGPU_USER_QUARTERS=3 -DAGPU_LEAVES -DAGPU_NO_SURFACE_FENCES"       # hgt.h has 127 places
 clang++ $F $CXX $N -Wno-unused-private-field -c gpu.cpp -o gpu.o
 clang++ $F $CXX $N -c accel_hsw.cpp -o accel.o
 for f in gpuclient gpusync gpulimit surffence; do clang++ $F $CXX $N -Wno-unused-private-field -c ../NVClean/src/kext/$f.cpp -o c_$f.o; done
