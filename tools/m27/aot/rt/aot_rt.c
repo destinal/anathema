@@ -2435,7 +2435,7 @@ static u64 fp_2(int es, int op, u64 a, u64 b) {
 }
 /* round to an integral value; mode 0 to even, 1 up, 2 down, 3 to zero, 4 to nearest with ties away */
 static double fp_round(double x, int mode) {
-    return mode == 0 ? __builtin_roundeven(x) : mode == 1 ? ceil(x) : mode == 2 ? floor(x) : mode == 3 ? trunc(x) : round(x);
+    return mode == 0 ? __builtin_roundeven(x) : mode == 1 ? ceil(x) : mode == 2 ? floor(x) : mode == 3 ? trunc(x) : ROUNDA(x);
 }
 /* to a saturated integer of nb bits */
 static u64 fp_toint(double x, int nb, int uns) {

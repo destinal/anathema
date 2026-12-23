@@ -1,5 +1,4 @@
-// difftest: flags="-O1 -w" backends=cranelift
-// (the C backend is built without -frounding-math: clang's ucvtf of 0 is -0 when rounding down)
+// difftest: flags="-O1 -w"
 // Vector conversions, roundings and maxima under each rounding mode (FPCR.RMode), and the exception flags of vectors
 // that use the lower half of their registers. m27aot translates these another way in a program that reads the flags, so
 // the flags are in their own case (rounding_vector_flags.c).
@@ -29,6 +28,15 @@ int main(void) {
             __asm__ volatile("frintx %0.2d, %1.2d" : "=w"(s) : "w"(d)); show("frintx.2d", m, BITSD(s));
             show("fcvtzs.4s", m, vreinterpretq_u32_s32(vcvtq_s32_f32(a)));
             show("fcvtzu.4s", m, vcvtq_u32_f32(a));
+            show("fcvtas.4s", m, vreinterpretq_u32_s32(vcvtaq_s32_f32(a)));
+            show("fcvtau.4s", m, vcvtaq_u32_f32(a));
+            show("fcvtnu.4s", m, vcvtnq_u32_f32(a));
+            __asm__ volatile("frinta %0.4s, %1.4s" : "=w"(r) : "w"(a)); show("frinta.4s", m, BITS(r));
+            uint64_t q[4];
+            __asm__ volatile("fcvtas %0, %s4\n fcvtau %w1, %s4\n fcvtas %w2, %d5\n fcvtau %3, %d5" : "=&r"(q[0]), "=&r"(q[1]), "=&r"(q[2]), "=&r"(q[3]) : "w"(a), "w"(d));
+            show("fcvta scalar", m, (uint32x4_t){(uint32_t)q[0], (uint32_t)q[1], (uint32_t)q[2], (uint32_t)q[3]});
+            show("fsub.4s", m, BITS(vsubq_f32(a, a)));
+            show("fmls.4s", m, BITS(vfmsq_f32(vmulq_f32(a, a), a, a)));
             show("ucvtf.4s", m, BITS(vcvtq_f32_u32(vreinterpretq_u32_f32(a))));
             show("scvtf.4s", m, BITS(vcvtq_f32_s32(vreinterpretq_s32_f32(a))));
             show("fmax.4s", m, BITS(vmaxq_f32(a, b)));
