@@ -6,6 +6,7 @@
 import json, os, subprocess, sys
 
 cases, airdir, air2spv, vkrun, device, sub = sys.argv[1:7]
+more = os.environ.get("AIR2SPV_FLAGS", "").split()  # e.g. --no-float16
 only = set(sys.argv[7:])
 tmp = os.path.join(cases, "_spv")
 os.makedirs(tmp, exist_ok=True)
@@ -18,7 +19,7 @@ for name in sorted(os.listdir(cases)):
     kernel, msl = lines["kernel"].strip(), lines["msl"].strip()
     air = os.path.join(airdir, "%s.%s.air" % (msl[:-6], kernel))
     spv, info = os.path.join(tmp, name + ".spv"), os.path.join(tmp, name + ".json")
-    t = subprocess.run([air2spv, air, kernel, "-o", spv, "-i", info, "--subgroup", sub], capture_output=True, text=True)
+    t = subprocess.run([air2spv, air, kernel, "-o", spv, "-i", info, "--subgroup", sub] + more, capture_output=True, text=True)
     if t.returncode:
         res["UNSUPPORTED"] += 1
         print("UNSUPPORTED %-22s %s" % (name, t.stderr.strip().split(": ", 2)[-1][:150]))
