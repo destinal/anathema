@@ -27,7 +27,7 @@ Every client has its own page directory, scratch page and register image. One cl
 - The engine's clock stays at its fastest non-turbo step while the driver runs, also when idle.
 - Interrupts come only through AnathemaFB when it sets modes (`anfb=33`), written but not yet run on the chip; else the worker looks every
   millisecond. No system sleep, no clock control.
-- A program that hangs the engine again and again can start itself anew under another process number: the ban goes by process.
+- 63 connections in all, and no limit for one user yet: one program can take them all.
 
 ## Seam with AnathemaFB (same PCI device)
 AnathemaFB has the GGTT entries below the length of BAR 2 and the display registers; AnathemaHSW the entries above it, except the first 128, and
@@ -43,9 +43,16 @@ Copying and checking runs at about 1.3 GB/s for short commands (host).
 ## Jobs that don't end
 Looked at in `hgtPump`. Stopped are jobs without progress for 0.5 s, or running for 3 s in all, counted from when somebody else began to wait; 2 s and 10 s
 when nobody does; 0.2 s when the program is gone. Progress: the ring's position and the chip's counts of vertices, pixels, primitives and threads started.
-The engine is reset, that client's connection is dead, nobody else had work on the ring. Three stopped jobs of one process within two minutes: it gets no
-connection for ten minutes. The engine is shared by time used, and no more than about 4 ms of work or two jobs lie on the ring.
+The engine is reset, that client's connection is dead, nobody else had work on the ring. The engine is shared by time used, and no more than about 4 ms of work or two jobs lie on the ring.
 macOS, 2026-12-23: 50 programs killed and 50 that left while their shader turned for ever: no memory, no GGTT entry and no connection left over.
+
+## Who gets no more connections
+A stopped job gives 8 points, one whose program left or was killed while others waited 1; a point wears off in 15 s. They count for the program, which is its
+real user and the hash of its signed code (unsigned: its file), so starting again under another process number changes nothing. More than 16: no new connection
+for ten minutes, and this process's other connections end. Other processes with the same code keep theirs until they hang too.
+A program that changes its code each time is caught by its user's points: more than 63 (eight hangs, of three programs at least), and that user gets no new connection
+for two minutes. What is open goes on, other users never notice, and a program that is out no longer counts for its user. So another user's program can't be
+locked out, and one program alone can't lock out its user's others; a user's own programs that work together against that user can, for two minutes at a time.
 
 ## What a change of client costs (HD 4600, `hgt_vfio cost`)
 About 95 us, 56 of them clearing. The 4.5 ms before were mostly the clock: the engine ignores a clock request while RP_CONTROL is off and ran at 200 MHz.

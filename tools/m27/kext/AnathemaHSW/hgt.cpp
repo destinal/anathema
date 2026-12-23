@@ -522,35 +522,64 @@ int approve(Hgt *h, HgtJob &j)
 
 void finish(Hgt *h, HgtJob &j) { for (uint32_t i = 0; i < j.copyPages; i++) h->copyUsed[j.copyPage + i] = 0; j.copyPages = 0; if (j.s && j.seq > j.s->completed) j.s->completed = j.seq; j.s = nullptr; }
 
-// One more job of this program was stopped. Too many in a short time: out, with all its connections
-void strike(Hgt *h, uint32_t owner)
+bool same(const HgtBad &b, const HgtOwner &o, bool user)
 {
-	if (!owner) return;
+	if (!b.who.pid || b.user != user || b.who.uid != o.uid) return false;
+	for (uint32_t i = 0; !user && i < sizeof o.code; i++) if (b.who.code[i] != o.code[i]) return false;
+	return true;
+}
+
+HgtBad *bad(Hgt *h, const HgtOwner &o, bool user)
+{
 	const uint64_t t = h->ops.now(h->ops.ctx);
-	auto *b = &h->bad[0];
-	for (auto &x : h->bad) { if (x.owner == owner) { b = &x; break; } if (x.at[HGT_STRIKES - 1] < b->at[HGT_STRIKES - 1]) b = &x; }
-	if (b->owner != owner) { *b = {}; b->owner = owner; }
-	for (uint32_t i = 1; i < HGT_STRIKES; i++) b->at[i - 1] = b->at[i];
-	b->at[HGT_STRIKES - 1] = t;
-	if (b->out || !b->at[0] || t - b->at[0] > HGT_STRIKE_NS) return;
-	b->out = true;
-	h->st.bans++;
-	LOG(h, "program %u: %u jobs stopped within %llu s: it gets no more of the engine", owner, HGT_STRIKES, (unsigned long long)((t - b->at[0]) / 1000000000));
-	for (HgtSpace &s : h->space) if (s.open && s.owner == owner) s.dead = true;
+	for (HgtBad &b : h->bad) if (same(b, o, user)) {
+		const uint64_t n = (t - b.at) / HGT_PT_NS;
+		b.points = n < b.points ? b.points - (uint32_t)n : 0;
+		b.at = b.points ? b.at + n * HGT_PT_NS : t;
+		return &b;
+	}
+	return nullptr;
+}
+
+// Points for a program or its user; true: this put it out. A full table forgets the one with the fewest, never one that is out
+bool charge(Hgt *h, const HgtOwner &o, bool user, uint32_t points)
+{
+	const uint64_t t = h->ops.now(h->ops.ctx);
+	HgtBad *b = bad(h, o, user);
+	if (!b) {
+		for (HgtBad &x : h->bad) if (!(x.who.pid && t < x.until) && (!b || (b->who.pid && (!x.who.pid || x.points < b->points)))) b = &x;
+		if (!b) return false;
+		*b = HgtBad{o, user, 0, t, 0};
+	}
+	b->points += points;
+	if (t < b->until || b->points <= (uint32_t)(user ? HGT_PT_USER : HGT_PT_PROGRAM)) return false;
+	b->until = t + (user ? HGT_BAN_USER_NS : HGT_BAN_NS);
+	return true;
+}
+
+// A job of this program was stopped
+void strike(Hgt *h, const HgtOwner &o, uint32_t points)
+{
+	if (!o.pid) return;
+	const HgtBad *was = bad(h, o, false);
+	if (!was || h->ops.now(h->ops.ctx) >= was->until) if (charge(h, o, true, points)) { h->st.userBans++; LOG(h, "user %u: too many jobs stopped, of several programs: no new connections for a while", o.uid); }
+	if (charge(h, o, false, points)) { h->st.bans++; LOG(h, "program %u, code %02x%02x%02x%02x.. of user %u: too many jobs stopped: it gets no more of the engine", o.pid, o.code[0], o.code[1], o.code[2], o.code[3], o.uid); }
+	if (hgtBanned(h, o)) for (HgtSpace &s : h->space) if (s.open && s.owner.pid == o.pid) s.dead = true;     // its other connections; other processes with this code keep theirs until they hang too
 }
 
 void hang(Hgt *h, const char *why)
 {
 	HgtSpace *s = h->cur;
 	const uint64_t t = h->ops.now(h->ops.ctx);
-	LOG(h, "client %u (program %u) stopped after %llu ms, %llu without progress, others waited %llu: %s", s->idx, s->owner, (unsigned long long)((t - h->startNs) / 1000000), (unsigned long long)((t - h->moveNs) / 1000000),
+	LOG(h, "client %u (program %u) stopped after %llu ms, %llu without progress, others waited %llu: %s", s->idx, s->owner.pid, (unsigned long long)((t - h->startNs) / 1000000), (unsigned long long)((t - h->moveNs) / 1000000),
 	    (unsigned long long)(h->waitNs ? (t - h->waitNs) / 1000000 : 0), why);
 	LOG(h, "  acthd %x head %x tail %x ipehr %x bbaddr %x instdone %x fault %x", rd(h, RING_ACTHD), rd(h, RING_HEAD), rd(h, RING_TAIL),
 	    rd(h, RING_IPEHR), rd(h, RING_BBADDR), rd(h, RING_INSTDONE), rd(h, RING_FAULT));
 	h->st.hangs++;
 	s->hangs++;
 	s->dead = true;                                         // its registers and its other jobs can't be trusted; nobody else was on the ring
-	if (!s->leaving) strike(h, s->owner);                   // a program that was killed has done nothing wrong
+	if (!s->leaving) strike(h, s->owner, HGT_PT_HANG);
+	else if (h->waitNs) strike(h, s->owner, HGT_PT_LEFT);   // being killed is no fault; again and again while others wait is
 	for (uint32_t i = h->done; i != h->put; i++) if (at(h, i).s == s) finish(h, at(h, i));
 	h->done = h->issued;
 	reset(h);
@@ -742,16 +771,14 @@ void hgtPump(Hgt *h)
 	}
 }
 
-bool hgtBanned(Hgt *h, uint32_t owner)
+bool hgtBanned(Hgt *h, const HgtOwner &owner)
 {
-	for (auto &x : h->bad) if (owner && x.owner == owner && x.out) {
-		if (h->ops.now(h->ops.ctx) - x.at[HGT_STRIKES - 1] < HGT_BAN_NS) return true;
-		x = {};                                             // numbers of programs are used again
-	}
+	const uint64_t t = h->ops.now(h->ops.ctx);
+	for (const HgtBad &b : h->bad) if (owner.pid && t < b.until && same(b, owner, b.user)) return true;
 	return false;
 }
 
-HgtSpace *hgtOpen(Hgt *h, int *err, uint32_t owner)
+HgtSpace *hgtOpen(Hgt *h, int *err, const HgtOwner &owner)
 {
 	*err = h->lost || !h->up || hgtBanned(h, owner) ? HGT_ELOST : HGT_EFULL;
 	if (*err == HGT_ELOST) return nullptr;

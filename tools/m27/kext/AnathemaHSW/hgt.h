@@ -46,6 +46,9 @@ static const uint64_t HGT_VA_SIZE = 1ull << 31;       // addresses a client has
 
 enum { HGT_OK = 0, HGT_EINVAL = -1, HGT_ENOMEM = -2, HGT_EFULL = -3, HGT_EDEAD = -4, HGT_ELOST = -5, HGT_EREFUSED = -6 };
 
+// The program behind a connection. A number is used again and a program can start itself anew: what stays is whose it is and its code
+struct HgtOwner { uint32_t pid, uid; uint8_t code[20]; };       // pid 0: nobody's. code: the signature's hash of the code
+
 struct HgtSpace {
 	bool open, dead;                    // dead: it hung the engine; nothing more is taken from it
 	uint32_t idx;
@@ -56,14 +59,17 @@ struct HgtSpace {
 	bool stale;                         // its directory has entries that the chip hasn't read: load it again before its next job
 	bool hold, leaving;                 // hold: nothing more goes on the ring, someone waits for its end. leaving: nobody waits for its results
 	uint32_t hangs;
-	uint32_t owner;                     // the program behind it (0: nobody's), for hgtBanned
+	HgtOwner owner;
 	uint64_t used, jobNs;               // time on the engine, to share it out evenly; how long its jobs take
 	uint64_t submitted, completed;      // its own job numbers. completed: nothing of it runs any more, also after a hang
 	uint64_t good;                      // the last one that the chip finished
 };
 
-enum { HGT_SIGNS = 12, HGT_STRIKES = 3, HGT_BAD = 32 };
-static const uint64_t HGT_STRIKE_NS = 120ull * 1000000000, HGT_BAN_NS = 600ull * 1000000000;    // so many hangs within the first: out for the second
+// Points for time taken from others, counted for a program (user and code) and for a user. They wear off one by one. More than the limit: no new
+// connection for a while. A program counts for its user only until it is out itself, so one program alone never shuts its user's others out.
+enum { HGT_SIGNS = 12, HGT_BAD = 64, HGT_PT_HANG = 8, HGT_PT_LEFT = 1, HGT_PT_PROGRAM = 16, HGT_PT_USER = 63 };     // three hangs within two minutes; eight of a user's programs together
+static const uint64_t HGT_PT_NS = 15ull * 1000000000, HGT_BAN_NS = 600ull * 1000000000, HGT_BAN_USER_NS = 120ull * 1000000000;
+struct HgtBad { HgtOwner who; bool user; uint32_t points; uint64_t at, until; };       // user: every program of this user. at: points are right for this time. until: out until then
 
 struct HgtBatch { uint32_t va, bytes; };
 struct HgtJob {
@@ -79,7 +85,7 @@ struct HgtJob {
 
 // parts of a change of client: old one off the ring; engine stopped; started for the clearing; clearing; stopped; started; new one's registers
 enum { HGT_PARTS = 7 };
-struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir, asleep, clears, clearNs, reclears, partNs[HGT_PARTS], bans, kept, refused, copied, parseNs; };     // asleep: refused register accesses; reclears: clears that had missed a thread or a half slice; kept: jobs taken before older ones of others
+struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir, asleep, clears, clearNs, reclears, partNs[HGT_PARTS], bans, userBans, kept, refused, copied, parseNs; };     // asleep: refused register accesses; reclears: clears that had missed a thread or a half slice; kept: jobs taken before older ones of others
 
 struct Hgt {
 	HgtOps ops;
@@ -107,7 +113,7 @@ struct Hgt {
 	uint64_t startNs, moveNs, waitNs;   // of the oldest job on the ring; of the last sign of life; since when somebody else waits (0: nobody)
 	uint32_t lastSign[HGT_SIGNS];
 	uint64_t usedFloor;                 // HgtSpace.used of whoever had the engine last: nobody saves up time while idle
-	struct { uint32_t owner; bool out; uint64_t at[HGT_STRIKES]; } bad[HGT_BAD];    // programs whose jobs were stopped, and when
+	HgtBad bad[HGT_BAD];                // programs whose jobs were stopped, and their users
 	HgtSpace *residue;                  // whose data may still be in the execution units; HGT_NOBODY: of someone who is gone
 	bool keepResidue;                   // tests only: shows that there is something to clear
 	uint32_t mark, looks, rest;         // of the clearing job
@@ -127,8 +133,8 @@ void hgtPump(Hgt *h);                                   // retires, detects hang
 void hgtIrq(Hgt *h, bool on);                           // GTIMR, GTIER, GTIIR and the master bit are the caller's: whoever owns the device's interrupt
 bool hgtIdle(const Hgt *h);
 
-HgtSpace *hgtOpen(Hgt *h, int *err, uint32_t owner = 0);
-bool hgtBanned(Hgt *h, uint32_t owner);                 // its jobs were stopped again and again: it gets no space for a while
+HgtSpace *hgtOpen(Hgt *h, int *err, const HgtOwner &owner = {});
+bool hgtBanned(Hgt *h, const HgtOwner &owner);          // its jobs were stopped again and again: it gets no space for a while
 bool hgtClose(Hgt *h, HgtSpace *s);                     // drops what waits, waits for what runs (or resets the engine); returns as hgtQuiesce
 int hgtMap(Hgt *h, HgtSpace *s, uint64_t va, const uint64_t *bus, uint32_t pages);
 int hgtUnmap(Hgt *h, HgtSpace *s, uint64_t va, uint32_t pages);

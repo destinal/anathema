@@ -12,7 +12,7 @@ void hswLock() { if (locked++) { printf("FAIL: the lock is taken twice\n"); abor
 void hswUnlock() { locked--; }
 void hswWork() { if (pump && h) { hswLock(); hgtPump(h); hswUnlock(); } }
 void hswSleepMs(uint32_t) { hswLock(); hgtPump(h); sim->t += 1000000; hswUnlock(); }
-uint32_t hswSelf() { return 0; }
+HgtOwner hswSelf() { return {}; }
 void *hswAlloc(size_t n) { return calloc(1, n); }
 void hswFree(void *p, size_t) { free(p); }
 

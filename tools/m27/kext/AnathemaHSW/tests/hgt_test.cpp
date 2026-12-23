@@ -234,18 +234,37 @@ int main(int argc, char **)
 		  CHECK(worst < 16000000); r.run(); CHECK(a->good == 60); }
 		hgtClose(r.h.get(), a); hgtClose(r.h.get(), b); hgtStop(r.h.get()); CHECK(!r.s.allocs && !r.s.violations);
 	}
-	{   // again and again: out, with its other connections, and back after ten minutes; nobody else is hit
-		Rig r(v); uint64_t q; int e; HgtSpace *other = hgtOpen(r.h.get(), &e, 5), *spare = hgtOpen(r.h.get(), &e, 7);
-		for (int k = 0; k < 3; k++) {
-			HgtSpace *a = hgtOpen(r.h.get(), &e, 7); CHECK(a && !spare->dead); if (!a) break;
-			{ Buf ca(r, a, 0x10000, 1), ta(r, a, 0x20000, 1); spinPage(ta.p(), 0); ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); ca.go(&q); r.run(); CHECK(a->dead); }
-			hgtClose(r.h.get(), a);
-		}
-		CHECK(spare->dead && !other->dead && r.h->st.bans == 1 && !hgtOpen(r.h.get(), &e, 7) && e == HGT_ELOST);
-		HgtSpace *c = hgtOpen(r.h.get(), &e, 8); CHECK(c); hgtClose(r.h.get(), c);
-		r.s.t += 601ull * 1000000000; c = hgtOpen(r.h.get(), &e, 7); CHECK(c);
-		for (HgtSpace *s : {c, spare, other}) if (s) hgtClose(r.h.get(), s);
-		CHECK(!hgtLeftovers(r.h.get())); hgtStop(r.h.get()); CHECK(!r.s.allocs && !r.s.violations);
+	{   // again and again: out, by user and code, whatever number it runs under; nobody else is hit
+		Rig r(v); Hgt *h = r.h.get(); int e;
+		auto who = [](uint32_t pid, uint32_t uid, uint8_t code) { HgtOwner o = {pid, uid, {}}; o.code[0] = code; o.code[19] = (uint8_t)(code >> 1); return o; };
+		auto open = [&](const HgtOwner &o) { return hgtOpen(h, &e, o); };
+		auto spins = [&](HgtSpace *a) { uint64_t q; Buf ca(r, a, 0x10000, 1), ta(r, a, 0x20000, 1); spinPage(ta.p(), 0); ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); ca.go(&q); r.run(); return a->dead; };
+		auto hangs = [&](const HgtOwner &o) { HgtSpace *a = open(o); if (!a) return false; bool d = spins(a); hgtClose(h, a); return d; };
+		auto may = [&](const HgtOwner &o) { HgtSpace *a = open(o); if (a) hgtClose(h, a); return a != nullptr; };
+		HgtSpace *otherUser = open(who(5, 88, 1)), *otherCode = open(who(6, 501, 2)), *twin = open(who(9, 501, 1)), *spare = open(who(12, 501, 1));
+		CHECK(hangs(who(10, 501, 1)) && hangs(who(11, 501, 1)) && may(who(13, 501, 1)) && hangs(who(12, 501, 1)));        // each time under another number
+		CHECK(h->st.bans == 1 && !h->st.userBans && spare->dead && !twin->dead && !otherUser->dead && !otherCode->dead);
+		CHECK(!may(who(10, 501, 1)) && e == HGT_ELOST && !may(who(14, 501, 1)) && may(who(14, 502, 1)) && may(who(14, 0, 1)) && may(who(14, 501, 2)) && may(who(12, 501, 2)));
+		CHECK(spins(twin) && !may(who(14, 501, 1)) && may(who(6, 501, 2)));         // the rest of its processes hang too: that isn't its user's other programs' fault
+		r.s.t += 601ull * 1000000000; CHECK(may(who(10, 501, 1)) && h->st.bans == 1);
+		// a new code each time: its user is out for two minutes, not longer, nobody else, and what the user has open goes on
+		int n = 0; for (uint8_t k = 10; k < 40 && hangs(who(100u + k, 501, k)); k++) n++;
+		CHECK(n >= 7 && n <= 10 && h->st.userBans == 1 && !may(who(90, 501, 3)) && may(who(90, 502, 3)) && may(who(90, 88, 1)) && !otherCode->dead);
+		{ uint64_t q; Buf ca(r, otherCode, 0x10000, 1); ca.store(0x10800, 77); CHECK(!ca.go(&q)); r.run(); CHECK(ca.p()[512] == 77); }
+		r.s.t += 121ull * 1000000000; CHECK(may(who(90, 501, 3)));
+		// gone in the middle of a job: only while others wait, and only again and again
+		r.s.t += 3600ull * 1000000000;
+		auto leaves = [&](bool wait) { uint64_t q; HgtSpace *a = open(who(200, 501, 50)); if (!a) return false;
+			{ Buf ca(r, a, 0x10000, 1), ta(r, a, 0x20000, 1), cb(r, otherCode, 0x10000, 1); spinPage(ta.p(), 0); ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); ca.go(&q); if (wait) { cb.store(0x10800, 1); cb.go(&q); } hgtPump(h); hgtLeave(h, a); r.run(); }
+			hgtClose(h, a); return true; };
+		n = 0; while (n < 60 && leaves(false)) n++;
+		CHECK(n == 60); n = 0; while (n < 60 && leaves(true)) n++;
+		CHECK(n >= 17 && n <= 20 && may(who(200, 501, 51)));
+		// more programs than the table has room for push out nobody who is out
+		for (uint32_t k = 0; k < 40; k++) hangs(who(1000 + k, 1000 + k, 9));
+		CHECK(!may(who(201, 501, 50)));
+		for (HgtSpace *s : {otherUser, otherCode, twin, spare}) hgtClose(h, s);
+		CHECK(!hgtLeftovers(h)); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 	}
 	{   // tiled memory isn't swizzled, whatever the driver before us left, also after a reset
 		Sim s; HgtOps o = s.ops(); std::unique_ptr<Hgt> h{new Hgt()}; s.reg[ARB_MODE] = ARB_MODE_SWIZZLE | 1; s.reg[TILECTL] = 0xf01;

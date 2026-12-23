@@ -16,6 +16,8 @@
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
+#include <sys/kauth.h>
+#include <sys/vnode.h>
 #include "hgt.h"
 #include "hgt_regs.h"
 #include "accel_hsw.h"
@@ -62,7 +64,23 @@ void hswSleepMs(uint32_t ms) { IOSleep(ms); }
 static SInt64 heldBytes, heldPages;                 // to see that nothing stays when the last client is gone
 void *hswAlloc(size_t n) { void *p = IOMallocZero(n); if (p) OSAddAtomic64((SInt64)n, &heldBytes); return p; }
 void hswFree(void *p, size_t n) { OSAddAtomic64(-(SInt64)n, &heldBytes); IOFree(p, n); }
-uint32_t hswSelf() { return (uint32_t)proc_selfpid(); }
+
+// Public xnu, bsd/sys/codesign.h, sys/proc_private.h (com.apple.kpi.private): not in the SDK's headers
+extern "C" { uint8_t *cs_get_cdhash(struct proc *); vnode_t proc_getexecutablevnode(proc_t); }
+HgtOwner hswSelf()
+{
+	HgtOwner o = {(uint32_t)proc_selfpid(), kauth_cred_getruid(kauth_cred_get()), {}};      // the real user: who started a set-uid program answers for it
+	proc_t p = proc_self();
+	if (const uint8_t *hash = cs_get_cdhash(p)) memcpy(o.code, hash, sizeof o.code);
+	else if (vnode_t v = proc_getexecutablevnode(p)) {      // not signed: its file, by number
+		struct vnode_attr a;
+		VATTR_INIT(&a); VATTR_WANTED(&a, va_fsid); VATTR_WANTED(&a, va_fileid);
+		if (!vnode_getattr(v, &a, vfs_context_current())) { memcpy(o.code, &a.va_fileid, 8); memcpy(o.code + 8, &a.va_fsid, 4); }
+		vnode_put(v);
+	}
+	proc_rele(p);
+	return o;
+}
 
 static uint64_t nowNs(void *) { uint64_t t; absolutetime_to_nanoseconds(mach_absolute_time(), &t); return t; }
 static void logLine(void *, const char *f, ...) __attribute__((format(printf, 2, 3)));
@@ -232,8 +250,8 @@ void AnathemaHSW::worker(void *arg, wait_result_t)
 		}
 		uint32_t clients = 0;
 		for (uint32_t i = 1; i < HGT_SPACES; i++) clients += me->h->space[i].open;
-		if (before && !clients && me->gpu) HLOG("no client left: %lld pages and %lld bytes held, %u entries or pages left over; %llu jobs, hangs %llu, resets %llu, out %llu, refused %llu", heldPages, heldBytes, hgtLeftovers(me->h),
-		                                        me->h->st.jobs, me->h->st.hangs, me->h->st.resets, me->h->st.bans, me->h->st.refused);
+		if (before && !clients && me->gpu) HLOG("no client left: %lld pages and %lld bytes held, %u entries or pages left over; %llu jobs, hangs %llu, resets %llu, out %llu, users out %llu, refused %llu", heldPages, heldBytes, hgtLeftovers(me->h),
+		                                        me->h->st.jobs, me->h->st.hangs, me->h->st.resets, me->h->st.bans, me->h->st.userBans, me->h->st.refused);
 		before = clients;
 		uint64_t until;
 		clock_interval_to_deadline(hgtIdle(me->h) ? 100 : me->irqs != seen ? 4 : 1, kMillisecondScale, &until);
