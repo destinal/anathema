@@ -568,18 +568,9 @@ static std::string pipelineCacheName(AnaVk *vk)
 	return p + ".vkcache";
 }
 
-// Which programs keep a cache on disk: WindowServer, root's, and those without the hardened runtime. The others (hardened
-// runtime, library validation, restricted, Apple's own) compile again at each start.
-extern "C" int csops(pid_t pid, unsigned int ops, void *addr, size_t size);
-static bool cacheIsOurs()
-{
-	if (geteuid() == 88 || geteuid() == 0)
-		return true;
-	uint32_t f = 0;
-	if (csops(getpid(), 0 /* CS_OPS_STATUS */, &f, sizeof f))
-		return false;
-	return !(f & (0x800 /* CS_RESTRICT */ | 0x2000 /* CS_REQUIRE_LV */ | 0x10000 /* CS_RUNTIME */ | 0x4000000 /* CS_PLATFORM_BINARY */));
-}
+// Only WindowServer (its user, 88, runs nothing else) and root's programs keep a cache on disk. All others compile again at
+// each start: Maps, which makes the most pipelines of its own of the apps measured, 160 ms instead of 44.
+static bool keepsCache() { return geteuid() == 88 || geteuid() == 0; }
 
 static bool hasAcl(int fd)
 {
@@ -599,7 +590,7 @@ static int cacheDir(std::string &path)
 	if (getenv("ANATHEMA_METAL_NO_PIPELINE_CACHE") || !n || n > sizeof dir)
 		return -1;
 	path = std::string(dir) + "net.summyt.anathema.metal";
-	if (!cacheIsOurs()) {
+	if (!keepsCache()) {
 		path = "none for this program";
 		return -1;
 	}
