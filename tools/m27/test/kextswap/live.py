@@ -2,7 +2,7 @@
 import contextlib, os, re, struct, time
 from pathlib import Path
 import swap
-from kmem import HostMem, phys, uuid_of
+from kmem import HostMem, RamFile, phys, uuid_of
 
 NOTES = Path(os.environ.get("HOT_DIR") or Path.home() / "anthem-work/kexthot") / "records"
 
@@ -84,7 +84,10 @@ class SwapVm:
         try:
             with contextlib.suppress(OSError, ValueError, TypeError):
                 if f and m.read(pa := int(f.read_text()), 24) == want: return pa
-            pa = swap.saved_copy(m.find, m.read, k)
+            pa = None
+            if f:                                          # a copy: the saved memory is a file, searched without copying it
+                with contextlib.suppress(swap.Refused): b = RamFile(self.v.out / "base-ram"); pa = swap.saved_copy(b.find, b.read, k)
+            if pa is None or m.read(pa, 24) != want: pa = swap.saved_copy(m.find, m.read, k)
         finally: m.close()
         if f: f.parent.mkdir(parents=True, exist_ok=True); f.write_text(str(pa))
         return pa

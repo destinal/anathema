@@ -61,6 +61,8 @@ pub struct Output {
     pub xkc: Vec<u8>,
     pub map: String,
     pub report: Report,
+    /// Only with `test_slots`: every address a kext could be linked against, for `relink`
+    pub names: String,
 }
 
 /// What kcbuild.py prints, line by line, in its order.
@@ -169,6 +171,115 @@ fn test_only(bid: &str, info: &Value, exe: Option<&[u8]>, cfg: &Config) -> Optio
         [String::new(), "_x86_64".into()].iter().any(|a: &String| truthy(info.get(&format!("{k}{a}")))) || cfg.set_true.iter().any(|(b, s)| b == bid && s == k)
     })?;
     ours.then(|| format!("{bid} has {key} in its Info.plist: it could be unloaded in a running system"))
+}
+
+/// One kext at its place: relocations applied, headers as the kernel wants them. `resolve` gives the address of the symbol with that
+/// index, `reserved` hears of vtable slots that name a padding method. Returns how many relocations there were (pointers, branches, own).
+fn settle(
+    bid: &str,
+    x: &mut Exe,
+    stub_va: u64,
+    no_start: bool,
+    resolve: &mut dyn FnMut(&Macho, u32) -> Result<u64>,
+    reserved: &mut dyn FnMut(u64, String, String),
+) -> Result<(u64, u64, u64)> {
+    let dy = x.m.dysymtab.ok_or_else(|| anyhow!("{bid}: no LC_DYSYMTAB"))?;
+    let (mut ext64, mut branch, mut rebase) = (0u64, 0u64, 0u64);
+    let (extoff, nextrel, locoff, nlocrel) = (dy[14] as usize, dy[15] as usize, dy[16] as usize, dy[17] as usize);
+    for i in 0..nextrel {
+        let at = extoff + 8 * i;
+        let rec = x.m.data.get(at..at + 8).ok_or_else(|| anyhow!("{}: relocation {i} outside the file", bid))?;
+        let ra = i32::from_le_bytes(rec[..4].try_into().unwrap());
+        let w = u32::from_le_bytes(rec[4..].try_into().unwrap());
+        let (sn, ty, ln, pc) = (w & 0xff_ffff, (w >> 28) & 0xf, (w >> 25) & 3, (w >> 24) & 1);
+        let s = resolve(&x.m, sn)?;
+        if ra < 0 {
+            bail!("{}: negative relocation address {ra}", bid);
+        }
+        let ra = ra as u64;
+        if ty == 0 && ln == 3 && pc == 0 {
+            if s == stub_va {
+                let name = x.m.sym_at(sn)?.name;
+                if let Some(class) = reserved_slot_class(&name) {
+                    reserved(ra, class, name);
+                }
+            }
+            let add = get64(&x.img, ra, "relocation")?;
+            put64(&mut x.img, ra, s.wrapping_add(add), "relocation")?;
+            ext64 += 1;
+        } else if ty == 2 && ln == 2 && pc == 1 {
+            let site = x.img.get_mut(ra as usize..ra as usize + 4).ok_or_else(|| anyhow!("{}: branch at {ra:#x} outside the image", bid))?;
+            let add = i32::from_le_bytes(site[..].try_into().unwrap()) as i128;
+            let p = (x.load + ra) as i128;
+            let v = if s != 0 { s as i128 + add - (p + 4) } else { 0 };
+            let v = i32::try_from(v).map_err(|_| anyhow!("{}: branch at {ra:#x} out of range", bid))?;
+            site.copy_from_slice(&v.to_le_bytes());
+            branch += 1;
+        } else {
+            bail!("unhandled ext reloc ({ty}, {ln}, {pc}) in {}", bid);
+        }
+    }
+    for i in 0..nlocrel {
+        let at = locoff + 8 * i;
+        let rec = x.m.data.get(at..at + 8).ok_or_else(|| anyhow!("{}: local relocation {i} outside the file", bid))?;
+        let ra = i32::from_le_bytes(rec[..4].try_into().unwrap());
+        let w = u32::from_le_bytes(rec[4..].try_into().unwrap());
+        let (ty, ln, pc) = ((w >> 28) & 0xf, (w >> 25) & 3, (w >> 24) & 1);
+        if !(ty == 0 && ln == 3 && pc == 0) || ra < 0 {
+            bail!("unhandled local reloc in {}", bid);
+        }
+        let v = get64(&x.img, ra as u64, "local relocation")?;
+        put64(&mut x.img, ra as u64, v.wrapping_add(x.load), "local relocation")?;
+        rebase += 1;
+    }
+
+    // header: segment and section addresses, drop linkedit, mark in-cache
+    let (load, size) = (x.load, x.size);
+    for sg in &x.m.segs {
+        let lc = sg.lc as u64;
+        if sg.name == "__LINKEDIT" {
+            put64(&mut x.img, lc + 24, load + size, "__LINKEDIT command")?;
+            for k in 1..4 {
+                put64(&mut x.img, lc + 24 + 8 * k, 0, "__LINKEDIT command")?;
+            }
+            continue;
+        }
+        let vm = sg.vm.checked_add(load).ok_or_else(|| anyhow!("{}: segment address overflows", bid))?;
+        put64(&mut x.img, lc + 24, vm, "segment command")?;
+    }
+    for sc in x.m.sects.iter().filter(|sc| sc.seg != "__LINKEDIT") {
+        let addr = sc.addr.checked_add(load).ok_or_else(|| anyhow!("{}: section address overflows", bid))?;
+        put64(&mut x.img, sc.lc as u64 + 32, addr, "section header")?;
+    }
+    // the symbol table lived in the __LINKEDIT just dropped. XNU's panic backtrace (panic_print_macho_symbol_name)
+    // still follows LC_SYMTAB from this header to linkedit.vmaddr + stroff - fileoff, i.e. past the image, and
+    // faulted in its %s: every panic with a kext frame nested until the machine reset. Empty, it prints
+    // "<kext> + <offset>" instead.
+    let ncmds = u32::from_le_bytes(x.m.data[16..20].try_into().unwrap());
+    let mut off = 32u64;
+    for _ in 0..ncmds {
+        let (c, s) = (get32(&x.img, off, "load command")?, get32(&x.img, off + 4, "load command")?);
+        if c == 2 {
+            put64(&mut x.img, off + 8, 0, "LC_SYMTAB")?;
+            put64(&mut x.img, off + 16, 0, "LC_SYMTAB")?;
+        }
+        off += s as u64;
+    }
+    let flags = x.img.get_mut(24..28).ok_or_else(|| anyhow!("{}: header outside the image", bid))?;
+    let fl = u32::from_le_bytes(flags[..].try_into().unwrap()) | MH_DYLIB_IN_CACHE;
+    flags.copy_from_slice(&fl.to_le_bytes());
+    if let Some(kv) = x.m.find_sym("_kmod_info")? {
+        x.kmod = kv + load;
+        let hdr_size = 32 + u32::from_le_bytes(x.m.data[20..24].try_into().unwrap()) as u64;
+        put64(&mut x.img, kv + 156, load, "kmod_info")?;
+        put64(&mut x.img, kv + 164, size, "kmod_info")?;
+        put64(&mut x.img, kv + 172, hdr_size, "kmod_info")?;
+        if no_start {
+            put64(&mut x.img, kv + 180, 0, "kmod_info")?;
+            put64(&mut x.img, kv + 188, 0, "kmod_info")?;
+        }
+    }
+    Ok((ext64, branch, rebase))
 }
 
 pub fn link(cfg: &Config) -> Result<Output> {
@@ -327,7 +438,6 @@ pub fn link(cfg: &Config) -> Result<Output> {
         let Some(x) = e.exe.as_mut() else { continue };
         let mut search = vec![e.bid.clone()];
         search.extend(deps_closure(&e.bid));
-        let dy = x.m.dysymtab.ok_or_else(|| anyhow!("{}: no LC_DYSYMTAB", e.bid))?;
         let mut cache: HashMap<String, u64> = HashMap::new();
         let mut resolve = |m: &Macho, i: u32| -> Result<u64> {
             let name = m.sym_at(i)?.name;
@@ -363,100 +473,10 @@ pub fn link(cfg: &Config) -> Result<Output> {
             cache.insert(name, addr);
             Ok(addr)
         };
-        let (extoff, nextrel, locoff, nlocrel) = (dy[14] as usize, dy[15] as usize, dy[16] as usize, dy[17] as usize);
-        for i in 0..nextrel {
-            let at = extoff + 8 * i;
-            let rec = x.m.data.get(at..at + 8).ok_or_else(|| anyhow!("{}: relocation {i} outside the file", e.bid))?;
-            let ra = i32::from_le_bytes(rec[..4].try_into().unwrap());
-            let w = u32::from_le_bytes(rec[4..].try_into().unwrap());
-            let (sn, ty, ln, pc) = (w & 0xff_ffff, (w >> 28) & 0xf, (w >> 25) & 3, (w >> 24) & 1);
-            let s = resolve(&x.m, sn)?;
-            if ra < 0 {
-                bail!("{}: negative relocation address {ra}", e.bid);
-            }
-            let ra = ra as u64;
-            if ty == 0 && ln == 3 && pc == 0 {
-                if s == stub_va {
-                    let name = x.m.sym_at(sn)?.name;
-                    if let Some(class) = reserved_slot_class(&name) {
-                        reserved.push((ei, ra, class, name));
-                    }
-                }
-                let add = get64(&x.img, ra, "relocation")?;
-                put64(&mut x.img, ra, s.wrapping_add(add), "relocation")?;
-                ext64 += 1;
-            } else if ty == 2 && ln == 2 && pc == 1 {
-                let site = x.img.get_mut(ra as usize..ra as usize + 4).ok_or_else(|| anyhow!("{}: branch at {ra:#x} outside the image", e.bid))?;
-                let add = i32::from_le_bytes(site[..].try_into().unwrap()) as i128;
-                let p = (x.load + ra) as i128;
-                let v = if s != 0 { s as i128 + add - (p + 4) } else { 0 };
-                let v = i32::try_from(v).map_err(|_| anyhow!("{}: branch at {ra:#x} out of range", e.bid))?;
-                site.copy_from_slice(&v.to_le_bytes());
-                branch += 1;
-            } else {
-                bail!("unhandled ext reloc ({ty}, {ln}, {pc}) in {}", e.bid);
-            }
-        }
-        for i in 0..nlocrel {
-            let at = locoff + 8 * i;
-            let rec = x.m.data.get(at..at + 8).ok_or_else(|| anyhow!("{}: local relocation {i} outside the file", e.bid))?;
-            let ra = i32::from_le_bytes(rec[..4].try_into().unwrap());
-            let w = u32::from_le_bytes(rec[4..].try_into().unwrap());
-            let (ty, ln, pc) = ((w >> 28) & 0xf, (w >> 25) & 3, (w >> 24) & 1);
-            if !(ty == 0 && ln == 3 && pc == 0) || ra < 0 {
-                bail!("unhandled local reloc in {}", e.bid);
-            }
-            let v = get64(&x.img, ra as u64, "local relocation")?;
-            put64(&mut x.img, ra as u64, v.wrapping_add(x.load), "local relocation")?;
-            rebase += 1;
-        }
-
-        // header: segment and section addresses, drop linkedit, mark in-cache
-        let (load, size) = (x.load, x.size);
-        for sg in &x.m.segs {
-            let lc = sg.lc as u64;
-            if sg.name == "__LINKEDIT" {
-                put64(&mut x.img, lc + 24, load + size, "__LINKEDIT command")?;
-                for k in 1..4 {
-                    put64(&mut x.img, lc + 24 + 8 * k, 0, "__LINKEDIT command")?;
-                }
-                continue;
-            }
-            let vm = sg.vm.checked_add(load).ok_or_else(|| anyhow!("{}: segment address overflows", e.bid))?;
-            put64(&mut x.img, lc + 24, vm, "segment command")?;
-        }
-        for sc in x.m.sects.iter().filter(|sc| sc.seg != "__LINKEDIT") {
-            let addr = sc.addr.checked_add(load).ok_or_else(|| anyhow!("{}: section address overflows", e.bid))?;
-            put64(&mut x.img, sc.lc as u64 + 32, addr, "section header")?;
-        }
-        // the symbol table lived in the __LINKEDIT just dropped. XNU's panic backtrace (panic_print_macho_symbol_name)
-        // still follows LC_SYMTAB from this header to linkedit.vmaddr + stroff - fileoff, i.e. past the image, and
-        // faulted in its %s: every panic with a kext frame nested until the machine reset. Empty, it prints
-        // "<kext> + <offset>" instead.
-        let ncmds = u32::from_le_bytes(x.m.data[16..20].try_into().unwrap());
-        let mut off = 32u64;
-        for _ in 0..ncmds {
-            let (c, s) = (get32(&x.img, off, "load command")?, get32(&x.img, off + 4, "load command")?);
-            if c == 2 {
-                put64(&mut x.img, off + 8, 0, "LC_SYMTAB")?;
-                put64(&mut x.img, off + 16, 0, "LC_SYMTAB")?;
-            }
-            off += s as u64;
-        }
-        let flags = x.img.get_mut(24..28).ok_or_else(|| anyhow!("{}: header outside the image", e.bid))?;
-        let fl = u32::from_le_bytes(flags[..].try_into().unwrap()) | MH_DYLIB_IN_CACHE;
-        flags.copy_from_slice(&fl.to_le_bytes());
-        if let Some(kv) = x.m.find_sym("_kmod_info")? {
-            x.kmod = kv + load;
-            let hdr_size = 32 + u32::from_le_bytes(x.m.data[20..24].try_into().unwrap()) as u64;
-            put64(&mut x.img, kv + 156, load, "kmod_info")?;
-            put64(&mut x.img, kv + 164, size, "kmod_info")?;
-            put64(&mut x.img, kv + 172, hdr_size, "kmod_info")?;
-            if cfg.no_start.contains(&e.bid) {
-                put64(&mut x.img, kv + 180, 0, "kmod_info")?;
-                put64(&mut x.img, kv + 188, 0, "kmod_info")?;
-            }
-        }
+        let n = settle(&e.bid, x, stub_va, cfg.no_start.contains(&e.bid), &mut resolve, &mut |ra, class, name| reserved.push((ei, ra, class, name)))?;
+        ext64 += n.0;
+        branch += n.1;
+        rebase += n.2;
     }
 
     // A kext built against an older SDK still names the padding slots (`_RESERVEDClassN`) that the class has
@@ -662,6 +682,23 @@ pub fn link(cfg: &Config) -> Result<Output> {
             map.push_str(&format!("{} {:#x} {:#x} {}\n", e.bid, x.load, x.size, x.path.display()));
         }
     }
+    let mut names = String::new();
+    if cfg.test_slots {
+        names.push_str(&format!("stub\t{stub_va:#x}\n"));
+        for e in &entries {
+            if let Some(x) = &e.exe {
+                names.push_str(&format!("kext\t{}\t{:#x}\t{:#x}\t{:#x}\t{}\n", e.bid, x.load, x.size, x.kmod, deps_closure(&e.bid).join(" ")));
+            }
+        }
+        for (bid, ex) in &exports_by {
+            for (n, a) in ex {
+                names.push_str(&format!("sym\t{bid}\t{n}\t{a:#x}\n"));
+            }
+        }
+        for (n, a) in &ksyms {
+            names.push_str(&format!("sym\t\t{n}\t{a:#x}\n"));
+        }
+    }
     let with_code = entries.iter().filter(|e| e.exe.is_some()).count();
     report.lines.push(format!("kexts selected: {} (with code: {with_code})", entries.len()));
     report.lines.push(format!(
@@ -680,5 +717,85 @@ pub fn link(cfg: &Config) -> Result<Output> {
             report.lines.push(format!("   {name} {}", py_str_list(&who)));
         }
     }
-    Ok(Output { xkc, map, report })
+    Ok(Output { xkc, map, report, names })
+}
+
+/// Another build of one kext in its slot of a test collection: `xkc` and `names` are what `link` made, everything outside the slot stays as
+/// it is. The same bytes as a whole new link, without reading 1 GB of kexts again.
+pub fn relink(xkc: &[u8], names: &str, bid: &str, exe: Vec<u8>) -> Result<Vec<u8>> {
+    let num = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).with_context(|| format!("names: {s}"));
+    let (mut stub_va, mut at, mut libs) = (0, None, Vec::new());
+    let mut syms: HashMap<&str, HashMap<&str, u64>> = HashMap::new();
+    let mut order: Vec<&str> = Vec::new();
+    for l in names.lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        match f[..] {
+            ["stub", a] => stub_va = num(a)?,
+            ["kext", b, load, size, kmod, deps] => {
+                order.push(b);
+                if b == bid {
+                    at = Some((num(load)?, num(size)?, num(kmod)?));
+                    libs = deps.split_whitespace().collect();
+                }
+            }
+            ["sym", b, n, a] => {
+                syms.entry(b).or_default().insert(n, num(a)?);
+            }
+            _ => bail!("names: {l}"),
+        }
+    }
+    let (load, size, kmod) = at.ok_or_else(|| anyhow!("{bid} is not in this collection"))?;
+    let exe = x86_64_slice(&exe).ok_or_else(|| anyhow!("{bid}: no x86_64 code"))?;
+    let m = Macho::parse(exe.clone())?;
+    let mut img = vec![0u8; size as usize];
+    for sg in m.segs.iter().filter(|sg| sg.name != "__LINKEDIT") {
+        ensure_fits(bid, sg.vm + sg.vs, size)?;
+        img[sg.vm as usize..(sg.vm + sg.fs) as usize].copy_from_slice(&exe[sg.fo as usize..(sg.fo + sg.fs) as usize]);
+    }
+    let own: HashMap<String, u64> = m.exports()?.into_iter().map(|(n, v)| (n, v + load)).collect();
+    let mut x = Exe { path: PathBuf::new(), m, load, size, img, kmod: 0 };
+    let mut missing: BTreeSet<String> = BTreeSet::new();
+    let elsewhere = |n: &str| order.iter().filter(|b| **b != bid).find_map(|b| syms.get(b).and_then(|s| s.get(n)).copied());
+    let mut resolve = |m: &Macho, i: u32| -> Result<u64> {
+        let n = m.sym_at(i)?.name;
+        let of = |b: &str| syms.get(b).and_then(|s| s.get(n.as_str())).copied();
+        let a = own.get(&n).copied().or_else(|| libs.iter().find_map(|b| of(b))).or_else(|| of("")).or_else(|| elsewhere(&n));
+        Ok(a.unwrap_or_else(|| {
+            missing.insert(n);
+            stub_va
+        }))
+    };
+    let mut reserved = Vec::new();
+    settle(bid, &mut x, stub_va, false, &mut resolve, &mut |ra, class, name| reserved.push((ra, class, name)))?;
+    if x.kmod != kmod {
+        bail!("{bid}: kmod_info at {:#x}, the slot has it at {kmod:#x}", x.kmod);
+    }
+    let base = get64(xkc, 8, "collection")?;
+    let mut tables: Vec<(u64, String)> = x.m.defined_symbols()?.into_iter().filter(|(n, _)| n.starts_with("__ZTV")).map(|(n, a)| (a, n)).collect();
+    tables.sort();
+    for (ra, class, name) in reserved {
+        let parent = format!("__ZTV{}{}", class.len(), class);
+        let own_tv = tables.iter().rev().find(|(a, _)| *a <= ra);
+        if let (Some((start, _)), Some(pva)) = (own_tv, own.get(&parent).copied().or_else(|| elsewhere(&parent))) {
+            let v = get64(xkc, 64 + pva + (ra - start) - base, "parent vtable")?;
+            if v != 0 {
+                put64(&mut x.img, ra, v, "reserved vtable slot")?;
+                missing.remove(&name);
+            }
+        }
+    }
+    if !missing.is_empty() {
+        bail!("{bid}: no such symbols in the kernel or its kexts: {}", missing.into_iter().collect::<Vec<_>>().join(" "));
+    }
+    let mut out = xkc.to_vec();
+    let o = (64 + load - base) as usize;
+    out.get_mut(o..o + size as usize).ok_or_else(|| anyhow!("{bid}: the slot lies outside the collection"))?.copy_from_slice(&x.img);
+    Ok(out)
+}
+
+fn ensure_fits(bid: &str, end: u64, size: u64) -> Result<()> {
+    if end > size {
+        bail!("{bid} needs {end:#x} bytes, its slot has {size:#x}");
+    }
+    Ok(())
 }

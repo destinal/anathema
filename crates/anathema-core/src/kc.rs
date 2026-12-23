@@ -431,6 +431,9 @@ fn build_with(ctx: &Ctx, out: &Path, kept: Option<&Path>, last: impl FnOnce(&mut
     let n = replace_all(&mut linked.xkc, &[0x48, 0xb8, 0x6c, 0x63, 0x65, 0x64, 0xaa, 0xaa, 0xaa, 0xaa], &[0x48, 0xb8, 0x6c, 0x63, 0x65, 0x64, 0, 0, 0, 0]);
     ensure!(n == 2, "expected 2 IONDRV timing sites, found {n}");
     fs::write(out.join("xkc.bin"), linked.xkc)?;
+    if !linked.names.is_empty() {
+        fs::write(out.join("xkc.names"), linked.names)?;
+    }
     fs::remove_dir_all(work)?;
     Ok(())
 }

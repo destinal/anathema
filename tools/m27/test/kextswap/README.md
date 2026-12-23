@@ -1,42 +1,48 @@
-# kextswap: another build of one of our kexts in a running test VM
+# kextswap: a changed kext in a running test VM
 
-Test VMs only. The host writes the new build into the memory of the stopped VM through QEMU's gdb socket. No kernel, kext, loader or image has
-code for it, so nothing here can reach a user's machine.
+Test VMs only. The host writes the new build into the memory of the stopped VM. No kernel, kext, loader or image has code for it, so nothing here can
+reach a user's machine; `anathema-kc` refuses a kext that is linked for a slot, or that can be unloaded, in every collection but a test one.
+
+    fleet/hot.sh OUT tools/m27/kext/AnathemaRGE --do 'kextswap/nic.sh AnathemaRGE'
+
+builds the kext from its source folder, puts it into a copy of a saved headless macOS, proves that this build runs (UUID read back from the kernel's
+memory) and runs the command. `hot.sh again OUT FOLDER` puts the next build into a VM that is held (`--hold MIN`). By hand: `hot.py plan|into`.
 
 ## How it works (macOS 27.3)
-1. The test collection holds the driver in a slot: linked with `ANATHEMA_KEXTLD_SLOT=__TEXT=0x40000,__DATA=0x8000` (fixed segment sizes, `kmod_info`
-   first in `__DATA`), with `OSBundleAllowUserLoad` and `OSMutableSegmentCopy` true in Info.plist. Without a key the kernel refuses the unload
-   ("unsupported by cache").
-2. For a new build the whole collection is linked again with only that kext changed. `Swap` refuses if anything outside the slot differs.
-3. `kmutil unload`, all CPUs stopped, slot compared with the old build, new build written to the slot and to the copy of `__DATA` that the kernel
-   puts back at every unload, read back, CPUs on, `kmutil load`, UUID compared.
+1. A slot: `anathema-kextld --slot` (`ANATHEMA_KEXTLD_SLOT=__TEXT=0x40000,__DATA=0x20000`) links a kext with fixed segment sizes and `kmod_info` first in
+   `__DATA`. The collection gets the kext with `OSBundleAllowUserLoad` and `OSMutableSegmentCopy`; without them the kernel never unloads it.
+2. The base collection holds a place holder (`Stub/`) in the slot: the driver's bundle id and Info.plist, no classes. At boot macOS loads it where the driver
+   would go, finds no class and starts nothing. It is unloaded once, then the VM is saved.
+3. For a new build the collection is linked once more with only that kext changed (`Swap` refuses if anything outside the slot differs). All CPUs stand still:
+   the slot is compared with the place holder, the new build goes into the slot and into the kernel's copy of `__DATA`, is read back, and `kmutil load`
+   starts the driver on a card no driver has touched since the firmware.
+So the driver needs no working `stop()` for the first build; only `again` unloads the build before.
 
-`SwapTest/` is a kext that only logs which build it is. Try a new setup with it first.
+## Which way a change goes (`hot.py plan` decides and says why)
+| change | way |
+|---|---|
+| code of a driver | into the running system: `use ...` |
+| Info.plist, libraries, or the driver outgrew its slot | a base of its own, booted once and saved; from then on as above |
+| AMFI, Sandbox, ACPIPlatform, USBMap, EM, GbE; a built `.kext` | `boot ...`: collection linked, headless boot (about 25 to 60 s), saved |
+| kernel patches, loader, boot arguments | `swap.sh ... loader:FILE args:+x=1`: a headless boot, saved |
 
-In a held warm copy whose state has the test collection:
+## standing.txt
+One saved VM with a card for each driver listed there: no boot at all as long as the drivers' Info.plist are the ones of this tree. Other hardware:
+`EXTRA='-device ...'` (and `QEMU=FILE`) in front; that is a base of its own.
 
-    fleet/warm.sh swapkext --out DIR --bid net.summyt.anathema.rge --old OLD/xkc.bin --new NEW/xkc.bin
-
-Then check that the driver runs (`ioclasscount CLASS`): the command only shows that the new build is loaded.
-
-## Enough for
-Trying a change in a driver's running code: data path, link handling, logging, a fix for something seen after start.
-
-## Not enough for (full boot)
-- probe order and matching at boot, drivers needed early (platform, storage, framebuffer), the driver's first start on a card the firmware left;
-- interrupts and power at start, sleep and wake;
-- a changed Info.plist: the kernel read it at boot and keeps it (the tool names the keys that differ);
-- the final proof before a pull request, and any speed figure.
-
-## Before a driver is swappable
-It has to pass "load, use, unload, load, use" with nothing written. Do that control again whenever a swap misbehaves, in a FRESH copy.
+## What a swap never proves (full boot)
+- the start at boot: matching and probe order, a driver that is needed early, other drivers starting at the same time, too little memory low down;
+- sleep and wake, shutdown; hardware the model does not have;
+- a changed Info.plist when the tool says "NOT taken over";
+- speed. A release and a pull request need a full boot of the image as users get it.
 
 ## Known
-- "in use" right after a stop can be a late release; `unload` asks again for 30 s.
-- AnathemaRGE isn't started by every other load, exactly alternating, with or without a swap. Unload and load once more. Cause unknown: the PCI device's
-  busy count is 0 before the load and 15 s of rest change nothing. Asking for a probe from user space (IOServiceRequestProbe) is refused, even to root (0xe00002c1).
-- In one VM the RTL8125's MSI-X vector 0 was empty after the first swaps and stayed so ("no MSI arrives" in the log). It did not come back in two other
-  copies (14 swaps with traffic, one of them in the same order). Cause unknown; if it shows, take a fresh copy and say so with the result.
-- A swap refused after the unload ("the slot does not hold ...") leaves the kext unloaded: `kmutil load -b ID` by hand.
-- A `start()` that never returns: the unload is refused and nothing gets the driver out again. Throw the copy away and start a new one.
-- `leftovers` lists pointers into an unloaded kext. It shows about 90 for a clean AnathemaRGE too, so a count alone proves nothing.
+- A driver that takes its interrupt without `configureInterrupts()` (RGE, RE, BGE, GbE, MSK, HDA) uses the vector macOS gave the card at boot. When no driver starts
+  for some time the MSI-X table is empty again and is not written anew at the first start: no interrupt, "watchdog timeout". The tool looks (`deaf`) and loads the driver
+  once more, which fills it. Drivers that call `configureInterrupts()` (IGC, ALC, AQ, EM, IX) are not hit.
+- A card directly on QEMU's `pcie.0` starts only at every other load once a driver has let go of it: IOPCIFamily wants to reset it and there is no port to do it
+  through. Put it behind a `pcie-root-port`, as on a PC.
+- "in use" right after a stop can be a late release; the unload is asked again for 30 s. A `start()` that never returns cannot be unloaded: take a new copy.
+- macOS does not see a card that is plugged in while it runs: every device has to be in the VM from the start. `bcm57766` and `yukon` cannot be saved.
+- `leftovers` lists pointers into an unloaded kext, about 90 for a clean AnathemaRGE too: a count alone proves nothing.
+- `SwapTest/` is a kext that only logs which build it is.

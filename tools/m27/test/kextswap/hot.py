@@ -124,7 +124,7 @@ def linker():
 
 def collection(out, trust, fill):
     """OUT/xkc.bin with the kexts that fill(folder) puts there."""
-    x = out / "xkc.bin"
+    x = out / "xkc.bin"         # beside it xkc.names, which anathema-kcslot needs to link one kext anew
     if x.is_file(): os.utime(x); return x
     w = out.with_name(out.name + f".{os.getpid()}"); (w / "kexts").mkdir(parents=True); fill(w / "kexts"); (w / "trustcache.bin").write_bytes(trust)
     kept = D / "kept"; first = lock("kept") if not (kept / "ready").is_file() else contextlib.nullcontext()       # the KDK's kexts, copied and patched once
@@ -184,12 +184,15 @@ def plan(disk, paths, boot=False):
     a += [k for b, k in full.items() if b not in slots]; slots.update({k.bid: k.slot() for k in a})
     base = D / "base" / (("standing" if full else "+".join(sorted(k.bid.rsplit(".", 1)[-1] for k in a))) + "-" + sha(trust, tool.encode(), *(k.key().encode() + slot_arg(slots[k.bid]).encode() for k in sorted(a, key=lambda k: k.bid)))[:12])
     with lock(base.name): b = collection(base, trust, lambda f: [k.put(f, stub(k, slots[k.bid])) for k in a])
-    r, old, done = [], b, []
+    r, old = [], b
     for k in [k for k in a if k.bid in exe]:       # one after the other: each step differs from the one before in one kext only
-        done.append(k); n = D / "new" / sha(base.name.encode(), *(q.bid.encode() + exe[q.bid].read_bytes() for q in done))[:16]
-        x = collection(n, trust, lambda f: [q.put(f, exe[q.bid] if q in done else stub(q, slots[q.bid])) for q in a]); swap.Swap(old, x, k.bid); r.append(f"kext:{k.bid}:{old}:{x}"); old = x
+        n = D / "new" / sha(str(old).encode(), k.bid.encode(), exe[k.bid].read_bytes())[:16]; x = n / "xkc.bin"
+        if not x.is_file():
+            n.mkdir(exist_ok=True); t = n / f"xkc.{os.getpid()}"
+            run([TARGET / "release/anathema-kcslot", old, base / "xkc.names", k.bid, exe[k.bid], t], n / "log"); os.replace(t, x)
+        os.utime(x); swap.Swap(old, x, k.bid); r.append(f"kext:{k.bid}:{old}:{x}"); old = x
     for e in exe.values(): e.unlink()
-    say("collections linked"); prune(D / "new", 40); prune(D / "base", 30); return f"use kc:{b} prep:{','.join(sorted(k.bid for k in a))} " + " ".join(r)
+    say("linked into its slot"); prune(D / "new", 40); prune(D / "base", 30); return f"use kc:{b} prep:{','.join(sorted(k.bid for k in a))} " + " ".join(r)
 
 
 def into(out, paths):
