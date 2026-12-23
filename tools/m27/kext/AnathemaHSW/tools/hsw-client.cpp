@@ -6,6 +6,7 @@
 // hsw-client wait              one thread waits for what another signals after mapping a buffer; a connection closed under a waiting thread
 // hsw-client frames SECONDS    60 small jobs a second, as a desktop would send them: how many came late, and the longest wait
 // hsw-client many              how many connections one process gets
+// hsw-client usermem           memory of the program's own (BO_FROM_USER): the chip writes it, also after the program unmapped it; what must be refused
 // hsw-client on NAME wait      the same with another driver's service, as NVCleanGPU, also one with a mock card, which has no memory
 // hsw-client as UID ...        the same as another real user (still privileged)
 // hsw-client [CLIENTS [SECONDS]]: AnathemaHSW's user client from a program in macOS, as root, booted with anhsw=1 anhswclient=1.
@@ -22,6 +23,8 @@ extern "C" {
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 typedef mach_port_t io_object_t;
 void *IOServiceMatching(const char *name);
 io_object_t IOServiceGetMatchingService(mach_port_t, void *);
@@ -122,6 +125,36 @@ static int race(double seconds)
 	printf("race: %llu accepted, %llu refused (%llu with another code, last 0x%x), %llu words changed, %llu times another page; last wait 0x%x; then a good one: 0x%x 0x%x %x\n", (unsigned long long)ok, (unsigned long long)refused, (unsigned long long)other, code,
 	       (unsigned long long)swaps, (unsigned long long)rebinds, w, e, w2, ((volatile uint32_t *)data)[1]);
 	return !(refused && !e && !w2 && ((volatile uint32_t *)data)[1] == 0x600d);
+}
+static int usermem()
+{
+	if (int e = begin()) return e;
+	int bad = 0; static const uint32_t none = 0; auto want = [&](const char *what, bool ok, const uint32_t &v = none) { bad += !ok; printf("%s %-60s 0x%x\n", ok ? "ok  " : "FAIL", what, v); };
+	const uint64_t size = 2 << 20, at = 0x20000000; agpu_bo_info i; uint32_t e;
+	auto import = [&](const void *p, uint64_t n) { agpu_bo_from_user u = {(uint64_t)p, n}; memset(&i, 0, sizeof i); return call(AGPU_BO_FROM_USER, &u, sizeof u, &i, sizeof i); };
+	uint32_t *c = bo(4096, 0x10000); if (!c) return 1;
+	auto stores = [&](uint32_t v) { uint32_t *p = c; for (uint32_t k = 0; k < 8; k++) p = store(p, (uint32_t)(at + k * (size / 8) + 4 * k), v + k); *p++ = MI(OP_BATCH_END, 0); *p++ = 0; uint32_t r = exec(0x10000, (uint32_t)((p - c) * 4)); return r ? r : wait(5); };
+	uint8_t *m = (uint8_t *)mmap(nullptr, size + 4096, 3, MAP_ANON | MAP_PRIVATE, -1, 0); if (m == (uint8_t *)-1) return 1;
+	munmap(m + size, 4096); memset(m, 0x11, size);
+	want("a range that isn't on a page", (e = import(m + 8, 4096)) == 0xe00002c2, e);
+	want("a length that isn't whole pages", (e = import(m, 100)) == 0xe00002c2, e);
+	want("one page past the end of what is mapped", (e = import(m, size + 4096)) == 0xe00002e2, e);
+	mprotect(m, size, 1); want("memory it may only read", (e = import(m, size)) == 0xe00002e2, e); mprotect(m, size, 3);
+	int f = open("/usr/lib/dyld", 0); void *ro = mmap(nullptr, 4096, 1, 1 /* shared */, f, 0); want("a file it may only read", ro != (void *)-1 && (e = import(ro, 4096)) == 0xe00002e2, e);
+	want("another program's address space (a wild address)", (e = import((void *)0x7000000000ull, 4096)) == 0xe00002e2, e);
+	want("its own memory", !(e = import(m, size)) && i.handle && !i.map_handle && i.size == size, e); const uint64_t h = i.handle;
+	want("  bound", !(e = bindAt(AGPU_VM_BIND_OP_MAP, (uint32_t)h, at, size)), e);
+	want("  the chip writes it", !(e = stores(0x600d0000)), e);
+	bool all = true; uint64_t others = 0; for (uint64_t k = 0; k < size / 4; k++) { uint32_t v = ((volatile uint32_t *)m)[k]; uint64_t s = k * 4 / (size / 8); if (k * 4 == s * (size / 8) + 4 * s) all = all && v == 0x600d0000 + s; else others += v != 0x11111111; }
+	want("  every word where it belongs, no other changed", all && !others, (uint32_t)others);
+	munmap(m, size); want("  the program unmapped it: the chip still writes it", !(e = stores(0x600d1000)), e);
+	uint8_t *n = (uint8_t *)mmap(nullptr, size, 3, MAP_ANON | MAP_PRIVATE, -1, 0); memset(n, 0x22, size); others = 0; e = stores(0x600d2000); for (uint64_t k = 0; k < size / 4; k++) others += ((volatile uint32_t *)n)[k] != 0x22222222;
+	want("  and none of that is in the program's new memory", !e && !others, (uint32_t)others);
+	want("  closed while bound", !(e = call(AGPU_BO_CLOSE, nullptr, 0, nullptr, 0, &h, 1)), e); want("  the chip still writes it", !(e = stores(0x600d3000)), e);
+	want("  unbound", !(e = bindAt(AGPU_VM_BIND_OP_UNMAP, 0, at, size)), e);
+	for (int k = 0; k < 200 && !bad; k++) { if ((e = import(n, size)) || (e = bindAt(AGPU_VM_BIND_OP_MAP, i.handle, at, size)) || (e = stores(k)) || (e = bindAt(AGPU_VM_BIND_OP_UNMAP, 0, at, size))) bad++; uint64_t x = i.handle; call(AGPU_BO_CLOSE, nullptr, 0, nullptr, 0, &x, 1); }
+	want("200 times more", !bad, e);
+	return bad;
 }
 static int edge()
 {
@@ -293,6 +326,7 @@ int main(int argc, char **argv)
 	auto arg = [&](int i, int def) { return argc > i ? atoi(argv[i]) : def; };
 	if (argc > 2 && !strcmp(argv[1], "on")) { service = argv[2]; argc -= 2; argv += 2; }
 	if (argc > 2 && !strcmp(argv[1], "as")) { if (setreuid((uid_t)atoi(argv[2]), 0)) { printf("setreuid failed\n"); return 1; } argc -= 2; argv += 2; }
+	if (argc > 1 && !strcmp(argv[1], "usermem")) { int r = usermem(); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
 	if (argc > 1 && !strcmp(argv[1], "wait")) { int r = waits(); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
 	if (argc > 1 && !strcmp(argv[1], "leave")) { int r = leaves(); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
 	if (argc > 1 && !strcmp(argv[1], "frames")) return frames(arg(2, 20));
