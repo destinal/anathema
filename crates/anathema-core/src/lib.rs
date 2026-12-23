@@ -125,7 +125,7 @@ pub fn default_cache() -> PathBuf {
 
 fn run(argv: &[String]) -> Result<i32> {
     let Some(cmd) = argv.first() else { bail!("{USAGE}") };
-    let a = Args::parse(&argv[1..], &["accept-license", "allow-fixed", "password-stdin", "test-autologin", "allow-dev-rt", "no-compress", "deterministic", "keep", "carry-meta", "test-vm", "installed", "full", "lazy", "keep-store", "aot-during-extract", "gpu"])?;
+    let a = Args::parse(&argv[1..], &["accept-license", "allow-fixed", "password-stdin", "test-autologin", "allow-dev-rt", "no-compress", "deterministic", "keep", "carry-meta", "test-vm", "installed", "full", "lazy", "keep-store", "aot-during-extract", "gpu", "discard"])?;
     match cmd.as_str() {
         "check" => check::run()?,
         "disks" => disks::run()?,
@@ -135,6 +135,8 @@ fn run(argv: &[String]) -> Result<i32> {
         "report" => report::run(&a)?,
         // development: the volume from the entry lists against the host tree (compare.rs)
         "compare-direct" => compare::run(&a)?,
+        // development: do two machines translate the same programs to the same bytes (root.rs)
+        "translate" => root::translate(&a)?,
         _ => bail!("{USAGE}"),
     }
     Ok(0)

@@ -385,12 +385,39 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
         let missing: Vec<&str> = crate::rt::FILES.into_iter().filter(|f| !rt.join(f).is_file()).collect();
         ensure!(missing.is_empty(), "the assets in {} lack the runtime objects {} (build them with `m27aot --build-rt {}`)", ctx.assets.display(), missing.join(", "), rt.display());
     }
+    let how = How { backend: &ctx.aot_backend, glue: &ctx.aot_glue, clang: ctx.clang.as_deref() };
+    let failed = translate_all(&tool, &rt, how, &queue, ctx.jobs, out);
+    if let Some(r) = failed.iter().find(|r| required.contains(*r)) {
+        bail!("m27aot could not build {r}, which the desktop needs (log in {})", out.display());
+    }
+    let mut list = fs::File::create(out.join("list.tsv"))?;
+    for (rel, _) in &queue {
+        if !failed.contains(rel) {
+            writeln!(list, "{rel}\t{}.x86", flat(rel))?;
+        }
+    }
+    ev::log(format!("{} recompiled, {} left out", queue.len() - failed.len(), failed.len()));
+    // the x86 cache the root ships lacks some of what the builds import: weaken those (importcheck)
+    let inputs = ctx.out.join("inputs");
+    let (caches, layers) = check_inputs(&inputs, ctx.store)?;
+    let inp = crate::importcheck::Inputs {
+        caches,
+        layers,
+        aot_paths: queue.iter().filter(|(r, _)| !failed.contains(r)).map(|(r, _)| r.clone()).collect(),
+        m27aot: tool.clone(),
+    };
+    crate::importcheck::run(out, &inp)?;
+    Ok(())
+}
+
+/// Runs m27aot on every program of `queue`, several at a time; the outputs are OUT/<flat path>.x86. Returns those that failed.
+fn translate_all(tool: &Path, rt: &Path, how: How, queue: &[(String, Loc)], jobs: usize, out: &Path) -> HashSet<String> {
     // one single-threaded m27aot per job: its Cranelift pass keeps ~1.5 of 2 threads busy and its CFG pass one, so
     // 8 x 1 finished the 1,072 programs of 26C62 about 10 % sooner than 4 x 2 (ANATHEMA_AOT_THREADS overrides). The
     // biggest programs need ~1.2 GiB each, so no more run at once than the free memory holds.
     let per = std::env::var("ANATHEMA_AOT_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(1);
     let by_memory = mem_available().map(|b| (b / AOT_MEM_EACH).max(1) as usize).unwrap_or(usize::MAX);
-    let workers = (ctx.jobs / per).max(1).min(by_memory).min(queue.len().max(1));
+    let workers = (jobs / per).max(1).min(by_memory).min(queue.len().max(1));
     // biggest programs first: the run ends with many small ones in parallel instead of one huge one alone
     // (ANATHEMA_AOT_ORDER=name: the old order). The outputs do not depend on the order.
     let mut order: Vec<usize> = (0..queue.len()).collect();
@@ -410,8 +437,7 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
                 let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
                 let (rel, src) = &queue[i];
                 let t = std::time::Instant::now();
-                let how = How { backend: &ctx.aot_backend, glue: &ctx.aot_glue, clang: ctx.clang.as_deref() };
-                let r = one(&tool, &rt, how, rel, src, out, ctx.jobs.div_ceil(workers));
+                let r = one(tool, rt, how, rel, src, out, jobs.div_ceil(workers));
                 times.lock().unwrap().push_str(&format!("{rel}\t{}\t{:.2}\n", src.len().unwrap_or(0), t.elapsed().as_secs_f64()));
                 {
                     let mut c = code.lock().unwrap();
@@ -433,27 +459,60 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
     // per-program wall times, for finding what the stage waits on
     let _ = fs::write(out.join("times.tsv"), times.into_inner().unwrap());
     ev::log(format!("recompiling took {:.0} s on {workers} workers of {per} threads", t_all.elapsed().as_secs_f64()));
-    let failed: HashSet<String> = done.into_inner().unwrap().2.into_iter().collect();
-    if let Some(r) = failed.iter().find(|r| required.contains(*r)) {
-        bail!("m27aot could not build {r}, which the desktop needs (log in {})", out.display());
+    done.into_inner().unwrap().2.into_iter().collect()
+}
+
+/// `translate`: the installer's translation step on its own, for programs in a plain folder: m27aot, then importcheck.
+/// Prints one line for each finished program, `sha256 bytes path`. Two machines that agree on the lines made the same
+/// files; `--discard` keeps none of them. TREE is laid out as the system volume, SYSTEM is the root that has the shared
+/// cache (`/` on an installed system), `--libraries` the one asked for other libraries when that is another.
+pub fn translate(a: &crate::Args) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let (tree, out) = (PathBuf::from(a.need("originals")?), PathBuf::from(a.need("out")?));
+    let (tool, rt) = (PathBuf::from(a.need("m27aot")?), PathBuf::from(a.need("rt")?));
+    let system = PathBuf::from(a.need("system")?);
+    let jobs: usize = match a.opt("jobs") {
+        Some(j) => j.parse().context("--jobs")?,
+        None => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4),
+    };
+    ensure!(jobs > 0, "--jobs is at least 1");
+    let mut queue = Vec::new();
+    for rel in fs::read_to_string(a.need("list")?)?.lines().filter(|l| !l.is_empty()) {
+        let src = Loc::whole(tree.join(rel));
+        ensure!(slice_of(&src.head(4096).with_context(|| rel.to_string())?) == Slice::ArmOnly, "{rel} is not an arm64 program");
+        queue.push((rel.to_string(), src));
     }
-    let mut list = fs::File::create(out.join("list.tsv"))?;
-    for (rel, _) in &queue {
-        if !failed.contains(rel) {
-            writeln!(list, "{rel}\t{}.x86", flat(rel))?;
+    queue.sort();
+    let all: HashSet<String> = queue.iter().map(|q| q.0.clone()).collect();
+    let how = How { backend: BACKENDS[0], glue: "cranelift", clang: None };
+    // a few at a time when nothing is kept: all of them are 4 GB
+    let batch = if a.flag("discard") { 64 } else { queue.len().max(1) };
+    let mut bad = 0;
+    for part in queue.chunks(batch) {
+        fs::create_dir_all(&out)?;
+        let failed = translate_all(&tool, &rt, how, part, jobs, &out);
+        let done: Vec<&String> = part.iter().map(|q| &q.0).filter(|r| !failed.contains(*r)).collect();
+        fs::write(out.join("list.tsv"), done.iter().map(|r| format!("{r}\t{}.x86\n", flat(r))).collect::<String>())?;
+        // the caches and folders check_inputs names
+        let cache = crate::importcheck::cache_files(&system.join("System/Library/dyld"));
+        ensure!(cache.iter().any(|c| c.0 == "dyld_shared_cache_x86_64"), "{} has no shared cache", system.display());
+        let layer = crate::importcheck::Layer::Dir(a.path("libraries").unwrap_or_else(|| system.clone()));
+        let inp = crate::importcheck::Inputs { caches: vec![cache], layers: vec![layer], aot_paths: all.clone(), m27aot: tool.clone() };
+        crate::importcheck::run(&out, &inp)?;
+        for rel in &done {
+            let p = out.join(format!("{}.x86", flat(rel)));
+            let b = fs::read(&p)?;
+            println!("{:x} {} {rel}", Sha256::digest(&b), b.len());
+            if a.flag("discard") {
+                fs::remove_file(&p)?;
+            }
+        }
+        bad += failed.len();
+        for rel in failed {
+            println!("FAILED 0 {rel}");
         }
     }
-    ev::log(format!("{} recompiled, {} left out", queue.len() - failed.len(), failed.len()));
-    // the x86 cache the root ships lacks some of what the builds import: weaken those (importcheck)
-    let inputs = ctx.out.join("inputs");
-    let (caches, layers) = check_inputs(&inputs, ctx.store)?;
-    let inp = crate::importcheck::Inputs {
-        caches,
-        layers,
-        aot_paths: queue.iter().filter(|(r, _)| !failed.contains(r)).map(|(r, _)| r.clone()).collect(),
-        m27aot: tool.clone(),
-    };
-    crate::importcheck::run(out, &inp)?;
+    ensure!(bad == 0, "{bad} programs could not be translated");
     Ok(())
 }
 
