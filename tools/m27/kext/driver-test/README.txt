@@ -28,6 +28,7 @@ Part 1: on the Windows PC (5 minutes and a 1.2 GB download)
 Part 2: on the PC with Anathema, in macOS (5 to 15 minutes)
 -----------------------------------------------------------
 5. Unplug the Anathema installer's USB drive if it is still in. Plug in the network cable and the TEST drive.
+   If TEST doesn't show up in Finder, restart with the drive plugged in.
    This file is on the TEST drive too: open it in macOS and copy the lines from it, then you don't have to type them.
 6. Open Terminal (Applications > Utilities), paste or type this line and press Return:
 
@@ -85,7 +86,7 @@ To go back to the old setup later, type this and restart:
 
 What to send us
 ---------------
-- report.txt. It is plain text, so you can read it first. It has your processor's name, the network card's details and
+- report.txt, and any other file that starts with "report" next to it. It is plain text, so you can read it first. It has your processor's name, the network card's details and
   the driver's messages. Network addresses are cut in half. Names and serial numbers are left out.
 - The speed that the download line showed.
 - One or two sentences: did it start, did web pages open, did the network come back after you pulled the cable?
