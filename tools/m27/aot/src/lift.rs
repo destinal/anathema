@@ -1175,7 +1175,7 @@ impl<'a> Lifter<'a> {
                     9 => format!("__builtin_ceil{}({a})", fsuf(ftype)),
                     10 => format!("__builtin_floor{}({a})", fsuf(ftype)),
                     11 => format!("__builtin_trunc{}({a})", fsuf(ftype)),
-                    12 => format!("__builtin_round{}({a})", fsuf(ftype)),
+                    12 => format!("ROUNDA{}({a})", fsuf(ftype)),
                     14 | 15 => format!("__builtin_rint{}({a})", fsuf(ftype)),
                     _ => return self.unsup(pc, word, "fp1"),
                 };
@@ -1257,9 +1257,9 @@ impl<'a> Lifter<'a> {
                 if fbits != 0 {
                     e = format!("{e} * 0x1p{fbits}");
                 }
-                let rnd = ["roundeven", "ceil", "floor", "trunc", "round"][mode as usize];
+                let rnd = ["__builtin_roundeven", "__builtin_ceil", "__builtin_floor", "", "ROUNDA"][mode as usize];
                 if mode != 3 {
-                    e = format!("__builtin_{rnd}({e})");
+                    e = format!("{rnd}({e})");
                 }
                 setr(sf, rd, &format!("{f}({e})"))
             }
@@ -1322,7 +1322,7 @@ impl<'a> Lifter<'a> {
                     FOp::FrintP => (format!("__builtin_ceil{f}({a})"), false),
                     FOp::FrintM => (format!("__builtin_floor{f}({a})"), false),
                     FOp::FrintZ => (format!("__builtin_trunc{f}({a})"), false),
-                    FOp::FrintA => (format!("__builtin_round{f}({a})"), false),
+                    FOp::FrintA => (format!("ROUNDA{f}({a})"), false),
                     FOp::FrintX => (format!("__builtin_rint{f}({a})"), false),
                     FOp::Sqrt => (format!("__builtin_sqrt{f}({a})"), false),
                     FOp::Eq => (mask(format!("{a} == {b}")), true),
