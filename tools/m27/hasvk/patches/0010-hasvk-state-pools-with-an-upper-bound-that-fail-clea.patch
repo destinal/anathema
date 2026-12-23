@@ -486,7 +486,7 @@ index 970e669..2ec902a 100644
  
     return VK_SUCCESS;
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index 2d18913..ad27d48 100644
+index 0abab31..57fc8b1 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
 @@ -1283,6 +1283,35 @@ get_properties(const struct anv_physical_device *pdevice,
@@ -534,7 +534,7 @@ index 2d18913..ad27d48 100644
  
     device->sync_syncobj_type = vk_drm_syncobj_get_type(fd);
     assert(device->sync_syncobj_type.features & VK_SYNC_FEATURE_CPU_WAIT);
-@@ -2480,10 +2511,10 @@ VkResult anv_CreateDevice(
+@@ -2482,10 +2513,10 @@ VkResult anv_CreateDevice(
                                        stderr, decode_flags, NULL,
                                        decode_get_bo, NULL, device);
  
@@ -548,7 +548,7 @@ index 2d18913..ad27d48 100644
     }
  
     anv_device_set_physical(device, physical_device);
-@@ -2545,20 +2576,17 @@ VkResult anv_CreateDevice(
+@@ -2547,20 +2578,17 @@ VkResult anv_CreateDevice(
           goto fail_queues;
        }
  
@@ -577,7 +577,7 @@ index 2d18913..ad27d48 100644
     }
  
     list_inithead(&device->memory_objects);
-@@ -2587,13 +2615,16 @@ VkResult anv_CreateDevice(
+@@ -2589,13 +2617,16 @@ VkResult anv_CreateDevice(
      */
     result = anv_state_pool_init(&device->general_state_pool, device,
                                  "general pool",
@@ -596,7 +596,7 @@ index 2d18913..ad27d48 100644
     if (result != VK_SUCCESS)
        goto fail_general_state_pool;
  
-@@ -2612,24 +2643,28 @@ VkResult anv_CreateDevice(
+@@ -2614,24 +2645,28 @@ VkResult anv_CreateDevice(
  
     result = anv_state_pool_init(&device->instruction_state_pool, device,
                                  "instruction pool",
@@ -630,7 +630,7 @@ index 2d18913..ad27d48 100644
                                     BINDING_TABLE_POOL_BLOCK_SIZE);
     }
     if (result != VK_SUCCESS)
-@@ -2673,6 +2708,17 @@ VkResult anv_CreateDevice(
+@@ -2675,6 +2710,17 @@ VkResult anv_CreateDevice(
                         .size = isl_extent3d(1, 1, 1) /* This shouldn't matter */);
     assert(device->null_surface_state.offset == 0);
  
@@ -648,7 +648,7 @@ index 2d18913..ad27d48 100644
     anv_scratch_pool_init(device, &device->scratch_pool);
  
     result = anv_genX(device->info, init_device_state)(device);
-@@ -2924,14 +2970,13 @@ anv_vma_free(struct anv_device *device,
+@@ -2926,14 +2972,13 @@ anv_vma_free(struct anv_device *device,
  
     pthread_mutex_lock(&device->vma_mutex);
  
@@ -667,7 +667,7 @@ index 2d18913..ad27d48 100644
        util_vma_heap_free(&device->vma_hi, addr_48b, size);
     }
  
-@@ -3542,6 +3587,10 @@ VkResult anv_CreateEvent(
+@@ -3544,6 +3589,10 @@ VkResult anv_CreateEvent(
  
     event->state = anv_state_pool_alloc(&device->dynamic_state_pool,
                                         sizeof(uint64_t), 8);
@@ -679,7 +679,7 @@ index 2d18913..ad27d48 100644
  
     *pEvent = anv_event_to_handle(event);
 diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
-index 59cdce4..bebc5d7 100644
+index 7128e55..9a6c007 100644
 --- a/src/intel/vulkan_hasvk/anv_image.c
 +++ b/src/intel/vulkan_hasvk/anv_image.c
 @@ -2172,10 +2172,12 @@ anv_layout_to_fast_clear_type(const struct intel_device_info * const devinfo,
@@ -698,7 +698,7 @@ index 59cdce4..bebc5d7 100644
  }
  
  static enum isl_channel_select
-@@ -2453,8 +2455,9 @@ anv_CreateImageView(VkDevice _device,
+@@ -2460,8 +2462,9 @@ anv_CreateImageView(VkDevice _device,
  
        if (iview->vk.usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
                               VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) {
@@ -710,7 +710,7 @@ index 59cdce4..bebc5d7 100644
  
           enum isl_aux_usage general_aux_usage =
              anv_layout_to_aux_usage(device->info, image, 1UL << iaspect_bit,
-@@ -2488,7 +2491,9 @@ anv_CreateImageView(VkDevice _device,
+@@ -2523,7 +2526,9 @@ anv_CreateImageView(VkDevice _device,
              anv_layout_to_aux_usage(device->info, image, 1UL << iaspect_bit,
                                      VK_IMAGE_USAGE_STORAGE_BIT,
                                      VK_IMAGE_LAYOUT_GENERAL);
@@ -721,7 +721,7 @@ index 59cdce4..bebc5d7 100644
           anv_image_fill_surface_state(device, image, 1ULL << iaspect_bit,
                                        &iview->planes[vplane].isl,
                                        ISL_SURF_USAGE_STORAGE_BIT,
-@@ -2501,8 +2506,8 @@ anv_CreateImageView(VkDevice _device,
+@@ -2536,8 +2541,8 @@ anv_CreateImageView(VkDevice _device,
              struct isl_view isl = iview->planes[vplane].isl;
              isl.usage &= ~ISL_SURF_USAGE_CUBE_BIT;
  
@@ -732,7 +732,7 @@ index 59cdce4..bebc5d7 100644
  
              anv_image_fill_surface_state(device, image, 1ULL << iaspect_bit,
                                           &isl,
-@@ -2514,8 +2519,8 @@ anv_CreateImageView(VkDevice _device,
+@@ -2549,8 +2554,8 @@ anv_CreateImageView(VkDevice _device,
           }
  
           if (isl_is_storage_image_format(device->info, format.isl_format)) {
@@ -743,7 +743,7 @@ index 59cdce4..bebc5d7 100644
  
              anv_image_fill_surface_state(device, image, 1ULL << iaspect_bit,
                                           &iview->planes[vplane].isl,
-@@ -2542,6 +2547,10 @@ anv_CreateImageView(VkDevice _device,
+@@ -2577,6 +2582,10 @@ anv_CreateImageView(VkDevice _device,
     *pView = anv_image_view_to_handle(iview);
  
     return VK_SUCCESS;
@@ -754,7 +754,7 @@ index 59cdce4..bebc5d7 100644
  }
  
  void
-@@ -2599,7 +2608,7 @@ anv_CreateBufferView(VkDevice _device,
+@@ -2639,7 +2648,7 @@ anv_CreateBufferView(VkDevice _device,
     ANV_FROM_HANDLE(anv_buffer, buffer, pCreateInfo->buffer);
     struct anv_buffer_view *view;
  
@@ -763,7 +763,7 @@ index 59cdce4..bebc5d7 100644
                            VK_OBJECT_TYPE_BUFFER_VIEW);
     if (!view)
        return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
-@@ -2621,19 +2630,19 @@ anv_CreateBufferView(VkDevice _device,
+@@ -2661,19 +2670,19 @@ anv_CreateBufferView(VkDevice _device,
     view->address = anv_address_add(buffer->address, pCreateInfo->offset);
  
     if (buffer_usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) {
@@ -788,7 +788,7 @@ index 59cdce4..bebc5d7 100644
  
        anv_fill_buffer_surface_state(device, view->storage_surface_state,
                                      format.isl_format, format.swizzle,
-@@ -2664,14 +2673,15 @@ anv_CreateBufferView(VkDevice _device,
+@@ -2704,14 +2713,15 @@ anv_CreateBufferView(VkDevice _device,
        isl_buffer_fill_image_param(&device->isl_dev,
                                    &view->lowered_storage_image_param,
                                    format.isl_format, view->range);
@@ -834,7 +834,7 @@ index ec4c0bb..1b03534 100644
     int rv_count = 0;
     struct intel_shader_reloc_value reloc_values[5];
 diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
-index 1de57c1..bd1bc2d 100644
+index 0d68265..5379832 100644
 --- a/src/intel/vulkan_hasvk/anv_private.h
 +++ b/src/intel/vulkan_hasvk/anv_private.h
 @@ -126,10 +126,10 @@ struct intel_perf_query_result;
@@ -989,7 +989,7 @@ index 1de57c1..bd1bc2d 100644
      bool                                        use_call_secondary;
  
 diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-index abbd05b..1bb86eb 100644
+index 8a31a7c..d3e82cc 100644
 --- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 +++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 @@ -151,8 +151,10 @@ genX(cmd_buffer_emit_state_base_address)(struct anv_cmd_buffer *cmd_buffer)

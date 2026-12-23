@@ -20,7 +20,7 @@ which an application wants addresses is limited to the size of the range.
  5 files changed, 134 insertions(+), 4 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index 661505a..8338076 100644
+index 7d114c5..463b441 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
 @@ -174,7 +174,7 @@ get_device_extensions(const struct anv_physical_device *device,
@@ -54,10 +54,10 @@ index 661505a..8338076 100644
      * because it's just a matter of setting the sampler address in the sample
      * message header.  However, we've not bothered to wire it up for vec4 so
 diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
-index 5192952..e974eba 100644
+index c0aea76..54c24fc 100644
 --- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
 +++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
-@@ -910,7 +910,7 @@ lower_load_constant(nir_builder *b, nir_intrinsic_instr *intrin,
+@@ -936,7 +936,7 @@ lower_load_constant(nir_builder *b, nir_intrinsic_instr *intrin,
                                        nir_intrinsic_base(intrin));
  
     nir_def *data;
@@ -66,7 +66,7 @@ index 5192952..e974eba 100644
        unsigned load_size = intrin->def.num_components *
                             intrin->def.bit_size / 8;
  
-@@ -1280,7 +1280,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+@@ -1312,7 +1312,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
        }
     }
  
@@ -198,7 +198,7 @@ index a7f5585..4817be8 100644
              anv_nir_ubo_addr_format(pdevice, stage->key.base.robust_flags));
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
 diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
-index 014e456..c7a45e2 100644
+index 0e3f5bd..8f5f505 100644
 --- a/src/intel/vulkan_hasvk/anv_private.h
 +++ b/src/intel/vulkan_hasvk/anv_private.h
 @@ -890,6 +890,11 @@ struct anv_physical_device {
@@ -222,7 +222,7 @@ index 014e456..c7a45e2 100644
  #define ANV_DESCRIPTOR_SET_PUSH_CONSTANTS   (UINT8_MAX - 4)
  #define ANV_DESCRIPTOR_SET_DESCRIPTORS      (UINT8_MAX - 3)
 diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-index 1bb86eb..63c288c 100644
+index d3e82cc..320c184 100644
 --- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 +++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 @@ -2186,6 +2186,21 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,

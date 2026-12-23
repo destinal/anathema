@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 14:57:42 -0700
+Subject: [PATCH] hasvk: fix gathers of the green channel of R32G32 images on
+ Haswell
+
+textureGather() of the green channel of R32G32_SFLOAT, _UINT and _SINT
+images returns the red channel.  The OpenGL drivers for this generation use
+another surface state for gathers; do the same: the pipeline gets a
+binding table entry of its own for each component that is gathered from an
+image, and it points to the other surface state where the view's swizzle
+makes that component the green channel.  Everything else keeps using the
+normal one, because the other format would return 1.0 instead of 1 for
+missing channels of integer images.
+
+The other format is a float format, so the sampler takes the border color
+from its float part.  Fill that in for the integer colors, too.
+---
+ src/intel/vulkan_hasvk/anv_device.c           |  6 +-
+ src/intel/vulkan_hasvk/anv_image.c            | 40 +++++++++++
+ .../anv_nir_apply_pipeline_layout.c           | 68 +++++++++++++++++++
+ src/intel/vulkan_hasvk/anv_private.h          | 38 +++++++++--
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c      |  4 ++
+ 5 files changed, 149 insertions(+), 7 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 2d18913..0abab31 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -2217,8 +2217,10 @@ anv_device_init_border_colors(struct anv_device *device)
+          [VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK] =       { .float32 = { 0.0, 0.0, 0.0, 1.0 } },
+          [VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE] =       { .float32 = { 1.0, 1.0, 1.0, 1.0 } },
+          [VK_BORDER_COLOR_INT_TRANSPARENT_BLACK] =    { .uint32 = { 0, 0, 0, 0 } },
+-         [VK_BORDER_COLOR_INT_OPAQUE_BLACK] =         { .uint32 = { 0, 0, 0, 1 } },
+-         [VK_BORDER_COLOR_INT_OPAQUE_WHITE] =         { .uint32 = { 1, 1, 1, 1 } },
++         [VK_BORDER_COLOR_INT_OPAQUE_BLACK] =         { .float32_bits = { 0, 0, 0, 1 },
++                                                    .uint32 = { 0, 0, 0, 1 } },
++         [VK_BORDER_COLOR_INT_OPAQUE_WHITE] =         { .float32_bits = { 1, 1, 1, 1 },
++                                                    .uint32 = { 1, 1, 1, 1 } },
+       };
+ 
+       device->border_colors =
+diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
+index 59cdce4..7128e55 100644
+--- a/src/intel/vulkan_hasvk/anv_image.c
++++ b/src/intel/vulkan_hasvk/anv_image.c
+@@ -2392,6 +2392,13 @@ anv_image_aspect_get_planes(VkImageAspectFlags aspect_mask)
+    return util_bitcount(aspect_mask);
+ }
+ 
++static enum isl_channel_select
++green_to_blue(enum isl_channel_select swizzle)
++{
++   return swizzle == ISL_CHANNEL_SELECT_GREEN ? ISL_CHANNEL_SELECT_BLUE :
++                                                swizzle;
++}
++
+ VkResult
+ anv_CreateImageView(VkDevice _device,
+                     const VkImageViewCreateInfo *pCreateInfo,
+@@ -2480,6 +2487,34 @@ anv_CreateImageView(VkDevice _device,
+                                       0,
+                                       &iview->planes[vplane].general_sampler_surface_state,
+                                       NULL);
++
++         if (device->info->verx10 == 75 &&
++             (format.isl_format == ISL_FORMAT_R32G32_FLOAT ||
++              format.isl_format == ISL_FORMAT_R32G32_SINT ||
++              format.isl_format == ISL_FORMAT_R32G32_UINT)) {
++            struct isl_view isl = iview->planes[vplane].isl;
++            iview->planes[vplane].gather_green_components =
++               (isl.swizzle.r == ISL_CHANNEL_SELECT_GREEN) << 0 |
++               (isl.swizzle.g == ISL_CHANNEL_SELECT_GREEN) << 1 |
++               (isl.swizzle.b == ISL_CHANNEL_SELECT_GREEN) << 2 |
++               (isl.swizzle.a == ISL_CHANNEL_SELECT_GREEN) << 3;
++            isl.format = ISL_FORMAT_R32G32_FLOAT_LD;
++            isl.swizzle.r = green_to_blue(isl.swizzle.r);
++            isl.swizzle.g = green_to_blue(isl.swizzle.g);
++            isl.swizzle.b = green_to_blue(isl.swizzle.b);
++            isl.swizzle.a = green_to_blue(isl.swizzle.a);
++
++            if (!alloc_surface_state(device, &iview->planes[vplane].gather_surface_state.state))
++               goto fail;
++
++            anv_image_fill_surface_state(device, image, 1ULL << iaspect_bit,
++                                         &isl,
++                                         ISL_SURF_USAGE_TEXTURE_BIT,
++                                         general_aux_usage, NULL,
++                                         0,
++                                         &iview->planes[vplane].gather_surface_state,
++                                         NULL);
++         }
+       }
+ 
+       /* NOTE: This one needs to go last since it may stomp isl_view.format */
+@@ -2569,6 +2604,11 @@ anv_DestroyImageView(VkDevice _device, VkImageView _iview,
+                              iview->planes[plane].general_sampler_surface_state.state);
+       }
+ 
++      if (iview->planes[plane].gather_surface_state.state.offset) {
++         anv_state_pool_free(&device->surface_state_pool,
++                             iview->planes[plane].gather_surface_state.state);
++      }
++
+       if (iview->planes[plane].storage_surface_state.state.offset) {
+          anv_state_pool_free(&device->surface_state_pool,
+                              iview->planes[plane].storage_surface_state.state);
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index 5192952..c0aea76 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -55,6 +55,12 @@ struct apply_pipeline_layout_state {
+       uint8_t *use_count;
+       uint8_t *surface_offsets;
+       uint8_t *sampler_offsets;
++
++      /* Haswell: the components textureGather() asks for, and a surface of
++       * its own for each, 0 if there is none
++       */
++      uint8_t *gather_components;
++      uint8_t (*gather_offsets)[4];
+    } set[MAX_SETS];
+ };
+ 
+@@ -111,6 +117,18 @@ add_tex_src_binding(struct apply_pipeline_layout_state *state,
+    add_deref_src_binding(state, tex->src[deref_src_idx].src);
+ }
+ 
++/* Whether the instruction may need the surface for gathers, see
++ * anv_image_view::gather_surface_state.  Format and swizzle of the view aren't
++ * known here, so this is any component of any color image.
++ */
++static bool
++tex_needs_gather_surface(const struct apply_pipeline_layout_state *state,
++                         const nir_tex_instr *tex)
++{
++   return state->pdevice->info.verx10 == 75 &&
++          tex->op == nir_texop_tg4 && !tex->is_shadow;
++}
++
+ static bool
+ get_used_bindings(UNUSED nir_builder *_b, nir_instr *instr, void *_state)
+ {
+@@ -150,6 +168,14 @@ get_used_bindings(UNUSED nir_builder *_b, nir_instr *instr, void *_state)
+       nir_tex_instr *tex = nir_instr_as_tex(instr);
+       add_tex_src_binding(state, tex, nir_tex_src_texture_deref);
+       add_tex_src_binding(state, tex, nir_tex_src_sampler_deref);
++
++      const int i = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
++      if (i >= 0 && tex_needs_gather_surface(state, tex)) {
++         const nir_variable *var =
++            nir_deref_instr_get_variable(nir_src_as_deref(tex->src[i].src));
++         state->set[var->data.descriptor_set].gather_components[var->data.binding] |=
++            BITFIELD_BIT(tex->component);
++      }
+       break;
+    }
+    default:
+@@ -978,6 +1004,9 @@ lower_tex_deref(nir_builder *b, nir_tex_instr *tex,
+    unsigned binding_offset;
+    if (deref_src_type == nir_tex_src_texture_deref) {
+       binding_offset = state->set[set].surface_offsets[binding];
++      if (tex_needs_gather_surface(state, tex) &&
++          state->set[set].gather_offsets[binding][tex->component] != 0)
++         binding_offset = state->set[set].gather_offsets[binding][tex->component];
+    } else {
+       assert(deref_src_type == nir_tex_src_sampler_deref);
+       binding_offset = state->set[set].sampler_offsets[binding];
+@@ -1263,6 +1292,9 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+       state.set[s].use_count = rzalloc_array(mem_ctx, uint8_t, count);
+       state.set[s].surface_offsets = rzalloc_array(mem_ctx, uint8_t, count);
+       state.set[s].sampler_offsets = rzalloc_array(mem_ctx, uint8_t, count);
++      state.set[s].gather_components = rzalloc_array(mem_ctx, uint8_t, count);
++      state.set[s].gather_offsets =
++         (uint8_t (*)[4])rzalloc_array(mem_ctx, uint8_t, count * 4);
+    }
+ 
+    nir_shader_instructions_pass(shader, get_used_bindings,
+@@ -1412,6 +1444,42 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+       }
+    }
+ 
++   /* The surfaces for gathers go last, so that they never take the place of
++    * another one.  Without room the green channel is wrong for some formats.
++    */
++   for (unsigned i = 0; i < used_binding_count; i++) {
++      unsigned set = infos[i].set, b = infos[i].binding;
++      const struct anv_descriptor_set_binding_layout *binding =
++            &layout->set[set].layout->binding[b];
++
++      if (!state.set[set].gather_components[b] ||
++          !(binding->data & ANV_DESCRIPTOR_SURFACE_STATE))
++         continue;
++
++      /* As many as there are for everything else, planes included */
++      const unsigned first = state.set[set].surface_offsets[b];
++      unsigned count = 0;
++      while (first + count < map->surface_count &&
++             map->surface_to_descriptor[first + count].set == set &&
++             map->surface_to_descriptor[first + count].index >= binding->descriptor_index &&
++             map->surface_to_descriptor[first + count].index <
++             binding->descriptor_index + binding->array_size)
++         count++;
++
++      u_foreach_bit(c, state.set[set].gather_components[b]) {
++         if (map->surface_count + count > MAX_BINDING_TABLE_SIZE)
++            break;
++
++         state.set[set].gather_offsets[b][c] = map->surface_count;
++         for (unsigned j = 0; j < count; j++) {
++            struct anv_pipeline_binding gather =
++               map->surface_to_descriptor[first + j];
++            gather.gather_component = 1 + c;
++            map->surface_to_descriptor[map->surface_count++] = gather;
++         }
++      }
++   }
++
+    nir_foreach_image_variable(var, shader) {
+       const uint32_t set = var->data.descriptor_set;
+       const uint32_t binding = var->data.binding;
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 1de57c1..0d68265 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -1892,11 +1892,19 @@ struct anv_pipeline_binding {
+    /** For a storage image, whether it requires a lowered surface */
+    uint8_t lowered_storage_surface;
+ 
+-   /** For a storage image, whether the sampler reads it: also makes the
+-    * struct 64 bits without holes, so that we can safely memcmp assuming POD
+-    * zero-initialization.
++   /** For a storage image, whether the sampler reads it */
++   uint8_t sampled_storage_surface : 1;
++
++   /** For a sampled image that only textureGather() reads, 1 + the component
++    * it asks for: Haswell needs another surface state for some formats.  0
++    * for everything else.
++    */
++   uint8_t gather_component : 3;
++
++   /** Pad to 64 bits so that there are no holes and we can safely memcmp
++    * assuming POD zero-initialization.
+     */
+-   uint8_t sampled_storage_surface;
++   uint8_t pad : 4;
+ };
+ 
+ struct anv_push_range {
+@@ -3486,6 +3494,19 @@ struct anv_image_view {
+        */
+       struct anv_surface_state general_sampler_surface_state;
+ 
++      /**
++       * RENDER_SURFACE_STATE for textureGather() of the green channel of
++       * R32G32 formats on Haswell: the sampler returns red there, unless it
++       * is asked for blue of R32G32_FLOAT_LD.  The other channels are right
++       * in the usual surface states, and an integer one only there.
++       */
++      struct anv_surface_state gather_surface_state;
++
++      /** Components (after the view's swizzle) that are the green channel and
++       * need gather_surface_state, 0 for other formats.
++       */
++      uint8_t gather_green_components;
++
+       /**
+        * RENDER_SURFACE_STATE when using image as a storage image. Separate
+        * states for vanilla (with the original format) and one which has been
+@@ -3585,7 +3606,14 @@ void anv_fill_buffer_surface_state(struct anv_device *device,
+  * all zeroes is the same in every bit-size.
+  */
+ struct hsw_border_color {
+-   float float32[4];
++   union {
++      float float32[4];
++      /* An integer color goes here, too: gathers of the green channel of
++       * R32G32_UINT and _SINT use a float format, see
++       * anv_image_view::gather_surface_state.
++       */
++      uint32_t float32_bits[4];
++   };
+    uint32_t _pad0[12];
+    uint32_t uint32[4];
+    uint32_t _pad1[108];
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index abbd05b..8a31a7c 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2276,6 +2276,10 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+          case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
+             if (desc->image_view) {
+                struct anv_surface_state sstate =
++                  binding->gather_component &&
++                  (desc->image_view->planes[binding->plane].gather_green_components &
++                   BITFIELD_BIT(binding->gather_component - 1)) ?
++                  desc->image_view->planes[binding->plane].gather_surface_state :
+                   (desc->layout == VK_IMAGE_LAYOUT_GENERAL) ?
+                   desc->image_view->planes[binding->plane].general_sampler_surface_state :
+                   desc->image_view->planes[binding->plane].optimal_sampler_surface_state;

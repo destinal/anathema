@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 14:57:42 -0700
+Subject: [PATCH] isl: keep blue of R32G32_FLOAT_LD as a shader channel select
+ on Haswell
+
+Gathering the green channel of R32G32 surfaces returns red on Haswell.  The
+way around it is a surface state with R32G32_FLOAT_LD, whose blue is that
+green channel.  crocus asks for it, but isl replaces blue by zero because
+the format has none, and gets zeros.
+
+Only gathers use this format on Haswell, so leave the swizzle alone there.
+---
+ src/intel/isl/isl_surface_state.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/intel/isl/isl_surface_state.c b/src/intel/isl/isl_surface_state.c
+index 05fc996..40308ae 100644
+--- a/src/intel/isl/isl_surface_state.c
++++ b/src/intel/isl/isl_surface_state.c
+@@ -215,6 +215,12 @@ isl_get_shader_channel_select(enum isl_format format,
+    if (format == ISL_FORMAT_FXT1)
+       return view_swizzle;
+ 
++   /* Blue of this format is what the sampler needs to be asked for to gather
++    * the green channel on Haswell.  Nothing else uses the format there.
++    */
++   if (GFX_VERx10 == 75 && format == ISL_FORMAT_R32G32_FLOAT_LD)
++      return view_swizzle;
++
+    /* Bspec 12486: RENDER_SURFACE_STATE::Shader Channel Select Red
+     *
+     *    "The output channel is undefined if the source is to a channel is not

@@ -1621,7 +1621,7 @@ index 1bac09b..dba352d 100644
  #include "anv_private.h"
  #include "anv_measure.h"
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index beca4bd..f2fb0d4 100644
+index 9888c96..f0ee784 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
 @@ -37,7 +37,10 @@
@@ -2139,7 +2139,7 @@ index beca4bd..f2fb0d4 100644
     instance->vk.physical_devices.destroy = anv_physical_device_destroy;
  
     VG(VALGRIND_CREATE_MEMPOOL(instance, 0, false));
-@@ -2401,6 +2512,42 @@ static VkResult anv_device_get_timestamp(struct vk_device *vk_device, uint64_t *
+@@ -2403,6 +2514,42 @@ static VkResult anv_device_get_timestamp(struct vk_device *vk_device, uint64_t *
     return VK_SUCCESS;
  }
  
@@ -2182,7 +2182,7 @@ index beca4bd..f2fb0d4 100644
  static VkResult
  anv_device_setup_context(struct anv_device *device,
                           const VkDeviceCreateInfo *pCreateInfo,
-@@ -2435,7 +2582,8 @@ anv_device_setup_context(struct anv_device *device,
+@@ -2437,7 +2584,8 @@ anv_device_setup_context(struct anv_device *device,
                              "kernel context creation failed");
     } else {
        assert(num_queues == 1);
@@ -2192,7 +2192,7 @@ index beca4bd..f2fb0d4 100644
           result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
     }
  
-@@ -2478,7 +2626,7 @@ anv_device_setup_context(struct anv_device *device,
+@@ -2480,7 +2628,7 @@ anv_device_setup_context(struct anv_device *device,
     return result;
  
  fail_context:
@@ -2201,7 +2201,7 @@ index beca4bd..f2fb0d4 100644
     return result;
  }
  
-@@ -2547,18 +2695,13 @@ VkResult anv_CreateDevice(
+@@ -2549,18 +2697,13 @@ VkResult anv_CreateDevice(
  
     anv_device_set_physical(device, physical_device);
  
@@ -2222,7 +2222,7 @@ index beca4bd..f2fb0d4 100644
  
     uint32_t num_queues = 0;
     for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; i++)
-@@ -2833,9 +2976,9 @@ VkResult anv_CreateDevice(
+@@ -2835,9 +2978,9 @@ VkResult anv_CreateDevice(
        anv_queue_finish(&device->queues[i]);
     vk_free(&device->vk.alloc, device->queues);
   fail_context_id:
@@ -2234,7 +2234,7 @@ index beca4bd..f2fb0d4 100644
   fail_device:
     vk_device_finish(&device->vk);
   fail_alloc:
-@@ -2899,12 +3042,12 @@ void anv_DestroyDevice(
+@@ -2901,12 +3044,12 @@ void anv_DestroyDevice(
        anv_queue_finish(&device->queues[i]);
     vk_free(&device->vk.alloc, device->queues);
  
@@ -2250,7 +2250,7 @@ index beca4bd..f2fb0d4 100644
     vk_device_finish(&device->vk);
     vk_free(&device->vk.alloc, device);
 diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
-index b58e414..2baf70f 100644
+index e2727c7..3775b0e 100644
 --- a/src/intel/vulkan_hasvk/anv_private.h
 +++ b/src/intel/vulkan_hasvk/anv_private.h
 @@ -940,6 +940,9 @@ struct anv_physical_device {

@@ -19,7 +19,7 @@ Ivy Bridge and Bay Trail keep relocations.
  2 files changed, 87 insertions(+), 38 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index ad27d48..661505a 100644
+index 57fc8b1..7d114c5 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
 @@ -207,7 +207,7 @@ get_device_extensions(const struct anv_physical_device *device,
@@ -139,7 +139,7 @@ index ad27d48..661505a 100644
        device->use_softpin &&
        !debug_get_bool_option("HASVK_DISABLE_SECONDARY_CMD_BUFFER_CALLS", false);
  
-@@ -2583,10 +2606,14 @@ VkResult anv_CreateDevice(
+@@ -2585,10 +2608,14 @@ VkResult anv_CreateDevice(
        util_vma_heap_init(&device->vma_cva,
                           physical_device->va.client_visible_heap.addr,
                           physical_device->va.client_visible_heap.size);
@@ -157,7 +157,7 @@ index ad27d48..661505a 100644
     }
  
     list_inithead(&device->memory_objects);
-@@ -2665,7 +2692,9 @@ VkResult anv_CreateDevice(
+@@ -2667,7 +2694,9 @@ VkResult anv_CreateDevice(
                                     physical_device->va.surface_state_pool.addr,
                                     bt_pool_offset,
                                     physical_device->va.binding_table_pool.size,
@@ -168,7 +168,7 @@ index ad27d48..661505a 100644
     }
     if (result != VK_SUCCESS)
        goto fail_surface_state_pool;
-@@ -2789,7 +2818,8 @@ VkResult anv_CreateDevice(
+@@ -2791,7 +2820,8 @@ VkResult anv_CreateDevice(
     pthread_mutex_destroy(&device->mutex);
   fail_vmas:
     if (!anv_use_relocations(physical_device)) {
@@ -178,7 +178,7 @@ index ad27d48..661505a 100644
        util_vma_heap_finish(&device->vma_cva);
        util_vma_heap_finish(&device->vma_lo);
     }
-@@ -2852,7 +2882,8 @@ void anv_DestroyDevice(
+@@ -2854,7 +2884,8 @@ void anv_DestroyDevice(
     anv_bo_cache_finish(&device->bo_cache);
  
     if (!anv_use_relocations(device->physical)) {
@@ -188,7 +188,7 @@ index ad27d48..661505a 100644
        util_vma_heap_finish(&device->vma_cva);
        util_vma_heap_finish(&device->vma_lo);
     }
-@@ -2949,12 +2980,22 @@ anv_vma_alloc(struct anv_device *device,
+@@ -2951,12 +2982,22 @@ anv_vma_alloc(struct anv_device *device,
  
     assert(client_address == 0);
  
@@ -213,7 +213,7 @@ index ad27d48..661505a 100644
     pthread_mutex_unlock(&device->vma_mutex);
  
 diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
-index bd1bc2d..014e456 100644
+index 5379832..0e3f5bd 100644
 --- a/src/intel/vulkan_hasvk/anv_private.h
 +++ b/src/intel/vulkan_hasvk/anv_private.h
 @@ -140,10 +140,13 @@ struct intel_perf_query_result;
@@ -267,7 +267,7 @@ index bd1bc2d..014e456 100644
     assert(pdevice->use_relocations);
     return true;
  #else
-@@ -2620,7 +2627,8 @@ extern const struct vk_command_buffer_ops anv_cmd_buffer_ops;
+@@ -2628,7 +2635,8 @@ extern const struct vk_command_buffer_ops anv_cmd_buffer_ops;
  static inline bool
  anv_cmd_buffer_is_chainable(struct anv_cmd_buffer *cmd_buffer)
  {

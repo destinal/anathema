@@ -30,7 +30,7 @@ index 4817be8..e64a91d 100644
  
  static VkResult
 diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
-index c7a45e2..b58e414 100644
+index 8f5f505..e2727c7 100644
 --- a/src/intel/vulkan_hasvk/anv_private.h
 +++ b/src/intel/vulkan_hasvk/anv_private.h
 @@ -876,6 +876,9 @@ struct anv_physical_device {
@@ -71,7 +71,7 @@ index 136cdf7..be779ae 100644
     }
  
 diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
-index 63c288c..2d23bfd 100644
+index 320c184..1386d55 100644
 --- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 +++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
 @@ -1646,6 +1646,11 @@ genX(cmd_buffer_config_l3)(struct anv_cmd_buffer *cmd_buffer,

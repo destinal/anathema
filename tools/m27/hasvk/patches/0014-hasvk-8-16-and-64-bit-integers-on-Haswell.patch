@@ -10,7 +10,7 @@ outputs stay without small types, floats without 16 and 64 bits.
  1 file changed, 9 insertions(+), 9 deletions(-)
 
 diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
-index 8338076..beca4bd 100644
+index 463b441..9888c96 100644
 --- a/src/intel/vulkan_hasvk/anv_device.c
 +++ b/src/intel/vulkan_hasvk/anv_device.c
 @@ -171,8 +171,8 @@ get_device_extensions(const struct anv_physical_device *device,
