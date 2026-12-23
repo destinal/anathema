@@ -1,5 +1,6 @@
 // Host tests of hgt on the simulated chip:  c++ -std=gnu++17 -g -fsanitize=address,undefined hgt_test.cpp ../hgt.cpp -o t && ./t [-v]
 // SPDX-License-Identifier: MIT
+#define HGT_TESTS
 #include "sim.h"
 #include <memory>
 static int fails;
@@ -17,7 +18,7 @@ struct Buf {
 	uint32_t *p() { return (uint32_t *)m.cpu; }
 	void put(std::initializer_list<uint32_t> l) { for (uint32_t v : l) p()[at++] = v; }
 	void store(uint32_t a, uint32_t v) { put({MI(OP_STORE_DW, 2), 0, a, v}); }
-	void copy(uint32_t from, uint32_t to) { put({MI(OP_LRM, 1), 0x2600, from, MI(OP_SRM, 1), 0x2600, to}); }
+	void copy(const Buf &tool, uint32_t which, uint32_t n) { at = (uint32_t)(copyPages(p() + at, tool.va, which, n) - p()); }
 	int go(uint64_t *seq) { put({MI(OP_BATCH_END, 0), 0}); HgtBatch b{va, at * 4}; at = 0; return hgtSubmit(r.h.get(), sp, &b, 1, seq); }
 };
 static HgtSpace *open(Rig &r) { int e; HgtSpace *s = hgtOpen(r.h.get(), &e); if (!s) { printf("open: %d\n", e); exit(1); } return s; }
@@ -40,20 +41,22 @@ int main(int argc, char **)
 		HgtSpace *a = open(r), *b = open(r);
 		uint64_t q;
 		{
-			Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1), da(r, a, 0x400000, 2), db(r, b, 0x400000, 2);
+			Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1), da(r, a, 0x400000, 2), db(r, b, 0x400000, 2), ta(r, a, 0x20000, 1), tb(r, b, 0x20000, 1);
+			copyPair(ta.p(), 0, 0x400000, 0x401000); copyPair(tb.p(), 0, 0x400000, 0x401000); copyPair(tb.p(), 1, 0x7ff00000, 0x400000);
 			for (uint32_t i = 1; i <= 1000; i++) {
-				if (i == 1) { ca.put({MI(OP_LRI, 1), 0x2608, 0xaaaa}); cb.put({MI(OP_SRM, 1), 0x2608, 0x400010}); }
-				else ca.put({MI(OP_SRM, 1), 0x2608, 0x400010});
-				ca.store(0x400000, i); ca.copy(0x400000, 0x401000);
-				cb.store(0x400000, ~i); cb.copy(0x400000, 0x401000);
+				if (i == 1) cb.put({MI(OP_SRM, 1), 0x2608, 0x400110});
+				else ca.put({MI(OP_SRM, 1), 0x2608, 0x400110});
+				ca.store(0x400000, i); ca.copy(ta, 0, 1);
+				cb.store(0x400000, ~i); cb.copy(tb, 0, 1);
+				if (i == 1) { ca.go(&q); r.run(); r.s.gpr[2] = 0xaaaa; cb.go(&q); r.run(); continue; }      // as if one of its programs had left it there
 				if (ca.go(&q) || cb.go(&q)) { CHECK(!"submit"); break; }
 				r.run();
 				if (da.p()[1024] != i || db.p()[1024] != ~i) { CHECK(!"own memory"); break; }
 			}
-			CHECK(db.p()[4] == 0 && da.p()[4] == 0xaaaa);           // a new client doesn't see registers of the one before; they come back
+			CHECK(db.p()[68] == 0 && da.p()[68] == 0xaaaa);           // a new client doesn't see registers of the one before; they come back
 			CHECK(r.h->st.switches >= 1999 && !r.h->st.badDir && a->completed == 1000);
 			// what isn't mapped reads as nothing of anybody's
-			ca.store(0x7ff00000, 0x5ec2e7); ca.go(&q); cb.copy(0x7ff00000, 0x400000); cb.go(&q); r.run();
+			ca.store(0x7ff00000, 0x5ec2e7); ca.go(&q); cb.copy(tb, 1, 1); cb.go(&q); r.run();
 			CHECK(db.p()[0] == 0);
 			// not allowed: GGTT writes, registers, another directory
 			ca.put({MI(OP_STORE_DW, 2) | MI_GLOBAL_GTT, 0, hgtHwsGGTT(r.h.get()) + HGT_HWS_TEST * 4, 1, MI(OP_LRI, 1), PP_DIR_BASE, 0}); ca.go(&q); r.run();

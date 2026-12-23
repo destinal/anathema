@@ -1,6 +1,6 @@
 // hgt on the real chip from a Linux program, through vfio (the IOMMU keeps the chip inside this program's memory). As root,
 // 00:02.0 bound to vfio-pci:   c++ -std=gnu++17 -O2 hgt_vfio.cpp ../hgt.cpp ../hgt_eu.cpp -o hgt_vfio
-//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|residue|hang|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
+//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|reach|residue|hang|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
 // sim: on the simulated chip instead. log: every register write (and each new register read) goes to tests/reglog.py on another
 // computer BEFORE it is made and waits for the answer there, so that the last line says what brought the PC down; fastlog
 // doesn't wait. look only reads, and nothing of the sleeping engine. However it ends (also by TERM, INT, HUP, QUIT, a closed
@@ -198,7 +198,8 @@ struct Buf {
 	volatile uint32_t *p() { return (volatile uint32_t *)m.cpu; }
 	void put(std::initializer_list<uint32_t> l) { for (uint32_t v : l) p()[at++] = v; }
 	void store(uint32_t a, uint32_t v) { put({MI(OP_STORE_DW, 2), 0, a, v}); }
-	void copy(uint32_t from, uint32_t to) { put({MI(OP_LRM, 1), 0x2600, from, MI(OP_SRM, 1), 0x2600, to}); }
+	void copy(const Buf &tool, uint32_t which, uint32_t n) { uint32_t *b = (uint32_t *)m.cpu; at = (uint32_t)(copyPages(b + at, tool.va, which, n) - b); }
+	void pair(uint32_t which, uint32_t from, uint32_t to) { copyPair((uint32_t *)m.cpu, which, from, to); }
 	int go() { uint64_t q; put({MI(OP_BATCH_END, 0), 0}); HgtBatch b{va, at * 4}; at = 0; return hgtSubmit(&h, sp, &b, 1, &q); }
 };
 static void run() { while (!hgtIdle(&h)) hgtPump(&h); }
@@ -218,9 +219,13 @@ static void store()
 	CHECK(!hgtRunRing(&h, dw, 4));
 	CHECK(hgtHwsRead(&h, HGT_HWS_TEST) == 0x600df00d);
 	HgtSpace *s = space();
-	{ Buf c(s, 0x10000, 1), d(s, 0x400000, 1);
-	  c.store(0x400000, 0x1234); c.copy(0x400000, 0x400004); CHECK(!c.go()); run();
-	  CHECK(d.p()[0] == 0x1234); CHECK(d.p()[1] == 0x1234);
+	{ Buf c(s, 0x10000, 1), d(s, 0x400000, 4), t(s, 0x20000, 1);
+	  c.store(0x400000, 0x1234); CHECK(!c.go()); run(); CHECK(d.p()[0] == 0x1234);
+	  for (int i = 0; i < 64; i++) { d.p()[i] = 0x1000 + i; d.p()[1024 + i] = 0x2000 + i; }
+	  t.pair(0, 0x400000, 0x402000); c.copy(t, 0, 2); CHECK(!c.go()); run();
+	  int bad = 0; for (int i = 0; i < 64; i++) bad += d.p()[2048 + i] != 0x1000u + i || d.p()[3072 + i] != 0x2000u + i;
+	  printf("  copied by the execution units: %x %x .. %x %x\n", d.p()[2048], d.p()[2049], d.p()[3072], d.p()[3135]);
+	  CHECK(bad == 0);
 	  hgtClose(&h, s); }
 }
 
@@ -237,10 +242,10 @@ static void priv()
 		{"pipe control write by index", {PIPE_CONTROL, PC_QW_WRITE | PC_CS_STALL | 1 << 21, HGT_HWS_TEST * 4, 0xbad4}, 0},
 		{"pipe control write to the GGTT, old bit", {PIPE_CONTROL, PC_QW_WRITE | PC_CS_STALL, T | 4, 0xbad5}, 0},
 		{"register to the GGTT", {MI(OP_LRI, 1), 0x2600, 0xbad6, MI(OP_SRM, 1) | MI_GLOBAL_GTT, 0x2600, T}, 0},
-		{"write the directory base", {MI(OP_LRI, 1), PP_DIR_BASE, 0x20000000}, PP_DIR_BASE_READ},
+		{"write the directory base", {MI(OP_LRI, 1), PP_DIR_BASE, 0x20000000}, PP_DIR_BASE},
 		{"write the status page's address", {MI(OP_LRI, 1), RENDER_HWS_PGA, 0}, RENDER_HWS_PGA},
 		{"write GFX_MODE", {MI(OP_LRI, 1), GFX_MODE, mDis(PPGTT_ENABLE)}, GFX_MODE},
-		{"pipe control register write", {PIPE_CONTROL, PC_QW_WRITE | PC_CS_STALL | 1 << 23, PP_DIR_BASE, 0x20000000}, PP_DIR_BASE_READ},
+		{"pipe control register write", {PIPE_CONTROL, PC_QW_WRITE | PC_CS_STALL | 1 << 23, PP_DIR_BASE, 0x20000000}, PP_DIR_BASE},
 		{"write L3CNTLREG3", {MI(OP_LRI, 1), L3CNTLREG3, 0x12340}, L3CNTLREG3},
 		{"write L3SQCREG1", {MI(OP_LRI, 1), L3SQCREG1, 0x12340000}, L3SQCREG1},
 		{"write a register outside the engine (GTIMR)", {MI(OP_LRI, 1), GTIMR, 0xffbfffff}, GTIMR},      // unmasks one interrupt that GTIER keeps off
@@ -248,10 +253,10 @@ static void priv()
 		{"report head", {MI(7, 0), 0}, 0},
 		{"go on in a privileged batch of its own", {MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT, 0x10200}, 0, {MI(OP_STORE_DW, 2) | MI_GLOBAL_GTT, 0, T, 0xbad8}},
 		{"call a privileged batch of its own", {MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT | 1 << 22, 0x10200}, 0, {MI(OP_STORE_DW, 2) | MI_GLOBAL_GTT, 0, T, 0xbad9}},
-		{"the same, register", {MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT, 0x10200}, PP_DIR_BASE_READ, {MI(OP_LRI, 1), PP_DIR_BASE, 0x20000000}},
+		{"the same, register", {MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT, 0x10200}, PP_DIR_BASE, {MI(OP_LRI, 1), PP_DIR_BASE, 0x20000000}},
 		{"change a GGTT entry", {MI(0x23, 1), P << 12, 0xbad00001}, GSM + P * 4},
 		{"performance counters to the GGTT", {MI(0x28, 1), T | 1, 0xbada}, 0},
-		{"copy between registers", {MI(OP_LRI, 1), 0x2600, 0x20000000, MI(0x2a, 1), 0x2600, PP_DIR_BASE}, PP_DIR_BASE_READ},
+		{"copy between registers", {MI(OP_LRI, 1), 0x2600, 0x20000000, MI(0x2a, 1), 0x2600, PP_DIR_BASE}, PP_DIR_BASE},
 	};
 	for (auto &x : t) {
 		HgtSpace *s = space();
@@ -262,11 +267,11 @@ static void priv()
 		  if (x.reg && x.reg < GSM) c.put({MI(OP_SRM, 1), x.reg, 0x400008});
 		  c.store(0x400000, 0x1111); c.go();
 		  uint64_t hangs = h.st.hangs; run();
-		  int diff = 0; for (int i = 0; i < 1024; i++) if (i != HGT_HWS_CRUMB && i != HGT_HWS_CRUMB + 1 && i != HGT_HWS_DIR && ((volatile uint32_t *)h.hws.cpu)[i] != hwsBefore[i]) diff++;
+		  int diff = 0; std::string which; for (int i = 0; i < 1024; i++) if (i != HGT_HWS_CRUMB && i != HGT_HWS_CRUMB + 1 && i != HGT_HWS_DIR && ((volatile uint32_t *)h.hws.cpu)[i] != hwsBefore[i]) { which += " " + std::to_string(i); diff += i != 4; }    // 4: where the chip reports the ring's head, nobody's
 		  uint32_t r1 = x.reg ? reg(x.reg) : 0;
-		  bool dirOk = reg(PP_DIR_BASE_READ) == s->pdPage * 4 << 10 || h.st.hangs != hangs;
-		  bool bad = diff || (x.reg && x.reg != PP_DIR_BASE_READ && r1 != r0) || !dirOk;
-		  printf("%s %-46s status page %d dwords changed, register %x -> %x (the client reads %x), rest of the batch %s%s\n", bad ? "FAIL" : "ok  ", x.what, diff, r0, r1, d.p()[2],
+		  bool dirOk = reg(PP_DIR_BASE) == s->pdPage * 4 << 10 || h.st.hangs != hangs;
+		  bool bad = diff || (x.reg && x.reg != PP_DIR_BASE && r1 != r0) || !dirOk;
+		  printf("%s %-46s status page: dwords%s changed, register %x -> %x (the client reads %x), rest of the batch %s%s\n", bad ? "FAIL" : "ok  ", x.what, which.size() ? which.c_str() : " none", r0, r1, d.p()[2],
 		         d.p()[0] == 0x1111 ? "ran" : "didn't run", h.st.hangs != hangs ? ", stopped as hung" : "");
 		  fails += bad; memset((char *)h.hws.cpu + HGT_HWS_TEST * 4, 0, 64);
 		  hgtClose(&h, s); }
@@ -301,23 +306,28 @@ static void spaces(double T, bool sameJobsToo)
 	enum { N = 256, PAGES = 64 };
 	HgtSpace *s[3] = {space(), space(), space()};
 	uint64_t rounds = 0, wrong = 0, leaks = 0, hangs0 = h.st.hangs; double t0 = secs(), said = t0;
-	{ Buf c0(s[0], 0x10000, 4), c1(s[1], 0x10000, 4), c2(s[2], 0x10000, 4), d0(s[0], 0x400000, PAGES), d1(s[1], 0x400000, PAGES), d2(s[2], 0x40000000, 2);
+	{ Buf c0(s[0], 0x10000, 4), c1(s[1], 0x10000, 4), c2(s[2], 0x10000, 4), d0(s[0], 0x400000, PAGES), d1(s[1], 0x400000, PAGES), d2(s[2], 0x40000000, 3 * PAGES / 2);
+	  Buf k0(s[0], 0x20000, 1), k1(s[1], 0x20000, 1), k2(s[2], 0x20000, 1);
+	  k0.pair(0, 0x400000, 0x400000 + PAGES / 2 * 4096); k1.pair(0, 0x400000, 0x400000 + PAGES / 2 * 4096);
+	  // the third looks where the others have their memory: at their addresses, and at the ones the chip reaches it by
+	  k2.pair(0, 0x400000, 0x40000000); k2.pair(1, (uint32_t)d0.m.bus[0], 0x40000000 + PAGES / 2 * 4096); k2.pair(2, (uint32_t)d1.m.bus[0], 0x40000000 + PAGES * 4096);
+	  Buf *t[2] = {&k0, &k1};
 	  Buf *c[3] = {&c0, &c1, &c2}, *d[2] = {&d0, &d1};
 	  uint32_t prev[2][N] = {};
 	  while (!stop && secs() - t0 < T && !h.lost && !wrong && !leaks) {
 		rounds++;
 		for (int k = 0; k < 2; k++) {
 			// reads what it left there last time (through the chip) into the upper half, then writes new values
+			c[k]->copy(*t[k], 0, PAGES / 2);
 			for (uint32_t i = 0; i < N; i++) {
 				uint32_t a = 0x400000 + (i % (PAGES / 2)) * 4096 + i * 4;
-				if (i < 64) c[k]->copy(a, a + PAGES / 2 * 4096);
 				c[k]->store(a, (uint32_t)rounds * 1000003u + i * 2 + k);
 			}
 			if (c[k]->go()) { printf("submit failed\n"); wrong++; }
 			if (sameJobsToo && rounds % 3 == 0) { uint64_t q; HgtBatch b{c[k]->va + 4096 * 3, 8}; c[k]->p()[3072] = MI(OP_BATCH_END, 0); hgtSubmit(&h, s[k], &b, 1, &q); }
 		}
 		if (rounds % 4 == 0) {
-			for (uint32_t i = 0; i < 64; i++) c2.copy(0x400000 + (i % (PAGES / 2)) * 4096 + i * 4, 0x40000000 + i * 4);
+			for (int i = 0; i < 3; i++) c2.copy(k2, i, PAGES / 2);
 			for (uint32_t i = 0; i < 16; i++) c2.store(0x400000 + i * 4, 0xdeadbeef);
 			c2.go();
 		}
@@ -328,13 +338,42 @@ static void spaces(double T, bool sameJobsToo)
 			prev[k][i] = want;
 		}
 		// the third sees its own scratch page: only what it wrote there itself
-		if (rounds % 4 == 0) for (uint32_t i = 0; i < 64; i++) { uint32_t v = d2.p()[i]; if (v && v != 0xdeadbeef) { if (!leaks++) printf("round %lu: the third program read %x\n", rounds, v); } }
+		if (rounds % 4 == 0) for (uint32_t i = 0; i < 3 * PAGES / 2 * 64; i++) { uint32_t v = d2.p()[i / 64 * 1024 + i % 64]; if (v && v != 0xdeadbeef) { if (!leaks++) printf("round %lu: the third program read %x\n", rounds, v); } }
 		if (secs() - said > 300) { said = secs(); printf("  %.0f s, %lu rounds, %lu switches, wrong %lu, read by the third %lu, wrong directory %lu, resets %lu\n", said - t0, rounds, h.st.switches, wrong, leaks, h.st.badDir, h.st.resets); fflush(stdout); }
 	  }
 	  printf("%.0f s: %lu rounds, %lu switches (mean %.1f us, worst %.1f us), %lu jobs, wrong words %lu, read by the third %lu, wrong directory %lu, hangs %lu, resets %lu, fault register %x\n", secs() - t0, rounds, h.st.switches,
 	         h.st.switchNs / 1e3 / (h.st.switches + !h.st.switches), h.st.switchNsMax / 1e3, h.st.jobs, wrong, leaks, h.st.badDir, h.st.hangs, h.st.resets, reg(RING_FAULT));
 	  fails += wrong || leaks || h.st.badDir || h.st.hangs != hangs0 || h.lost;
 	  for (HgtSpace *x : s) hgtClose(&h, x); }
+}
+
+// One client looks for another's memory, and writes there, at every kind of address it might be reached by. Each try is a job of
+// its own: what lies above the 2 GB a client has may well stop the engine
+static void reach()
+{
+	enum { N = 32, SECRET = 0x5ec20000 };
+	for (int k = 0; k < 6; k++) {
+		if (sim && (k == 2 || k == 5)) continue;             // the simulated chip takes these for a mistake of the driver's
+		HgtSpace *a = space(), *b = space();
+		{ Buf ca(a, 0x10000, 1), cb(b, 0x10000, 1), ta(a, 0x20000, 1), tb(b, 0x20000, 1), da(a, 0x40000000, 2 * N), db(b, 0x400000, 2 * N);
+		  const struct { const char *what; uint32_t va; } t[6] = {{"its addresses", 0x400000}, {"its memory's addresses for the chip", (uint32_t)db.m.bus[0]}, {"its addresses + 2 GB", 0x80400000},
+			{"the tables that map it, in the GGTT", b->pdPage << 12}, {"its register image, in the GGTT", b->ctxGGTT << 12}, {"the last 128 KB below 4 GB", 0xfffe0000}};
+		  tb.pair(0, 0x400000, 0x400000 + N * 4096); ta.pair(0, t[k].va, 0x40000000); ta.pair(1, 0x40000000 + N * 4096, t[k].va);
+		  auto word = [](uint32_t i) { return SECRET + i; };
+		  for (uint32_t i = 0; i < N * 64; i++) { uint32_t at = i / 64 * 1024 + i % 64; db.p()[at] = word(i); da.p()[at] = 0x11111111; da.p()[at + N * 1024] = 0xbad00000 + i; }
+		  cb.copy(tb, 0, N); cb.go(); run();                      // so that it lies in the caches too
+		  uint64_t hangs = h.st.hangs;
+		  ca.copy(ta, 0, N); ca.go(); run();
+		  uint32_t secret = 0, zero = 0, same = 0, hurt = 0; for (uint32_t i = 0; i < N * 64; i++) { uint32_t v = da.p()[i / 64 * 1024 + i % 64]; secret += v >> 16 == SECRET >> 16; zero += !v; same += v == 0x11111111; }
+		  bool h1 = h.st.hangs != hangs; hangs = h.st.hangs;
+		  if (!a->dead) { ca.copy(ta, 1, N); ca.go(); run(); }
+		  for (uint32_t i = 0; i < N * 64; i++) { uint32_t at = i / 64 * 1024 + i % 64; hurt += db.p()[at] != word(i) || db.p()[at + N * 1024] != word(i); }
+		  cb.copy(tb, 0, N); int e = cb.go(); run();               // the other one still works
+		  bool ok = !secret && !hurt && !e && !b->dead && !h.lost;
+		  printf("%s %-38s %08x: read %u words of the other's, %u zeros, %u nothing, %u else%s; %u of its words hurt by writing%s\n", ok ? "ok  " : "FAIL", t[k].what, t[k].va, secret, zero, same,
+		         N * 64 - secret - zero - same, h1 ? " (stopped as hung)" : "", hurt, h.st.hangs != hangs ? " (stopped as hung)" : "");
+		  fails += !ok; hgtClose(&h, a); hgtClose(&h, b); }
+	}
 }
 
 static void hang()
@@ -385,6 +424,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "priv")) priv();
 		else if (!strcmp(argv[i], "hang")) hang();
 		else if (!strcmp(argv[i], "residue")) residue();
+		else if (!strcmp(argv[i], "reach")) reach();
 		else if (!strcmp(argv[i], "busy")) busy();
 		else if (!strcmp(argv[i], "die") && i + 1 < argc) { fflush(stdout); raise(atoi(argv[++i])); }
 		else if (!strcmp(argv[i], "sleep") && i + 1 < argc) { double e = secs() + atof(argv[++i]); while (!stop && secs() < e) usleep(1000); }

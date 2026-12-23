@@ -336,7 +336,7 @@ bool enter(Hgt *h, HgtSpace *s)
 	invalidate(o);
 	setContext(o, s->ctxGGTT, MI_SAVE_EXT | MI_RESTORE_EXT);
 	invalidate(o);
-	srm(o, PP_DIR_BASE_READ, o.hws + HGT_HWS_DIR * 4);
+	srm(o, PP_DIR_BASE, o.hws + HGT_HWS_DIR * 4);
 	crumb(o, ++h->crumb);
 	end(h, o);
 	h->cur = s;
@@ -359,7 +359,7 @@ void issue(Hgt *h, HgtJob &j)
 {
 	Out o = begin(h, JOB_DW);
 	invalidate(o);
-	srm(o, PP_DIR_BASE_READ, o.hws + HGT_HWS_DIR * 4);
+	srm(o, PP_DIR_BASE, o.hws + HGT_HWS_DIR * 4);
 	for (uint32_t i = 0; i < j.n; i++) { put(o, MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT | MI_BATCH_NON_SECURE); put(o, j.b[i].va); }
 	j.crumb = ++h->crumb;
 	crumb(o, j.crumb);
@@ -459,7 +459,7 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 	uint32_t cap = rd(h, RP_STATE_CAP) & 0xff;              // the fastest non-turbo step, as long as the driver runs
 	if (cap) wr(h, RPNSWREQ, cap << 24);
 	h->st = HgtStats{};
-	LOG(h, "engine up: ring head %x, directory %x, step %u", rd(h, RING_HEAD), rd(h, PP_DIR_BASE_READ), cap);
+	LOG(h, "engine up: ring head %x, directory %x, step %u", rd(h, RING_HEAD), rd(h, PP_DIR_BASE), cap);
 	return HGT_OK;
 }
 

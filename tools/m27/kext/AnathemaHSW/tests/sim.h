@@ -6,6 +6,7 @@
 #include "../hgt_regs.h"
 #include "../hgt_eu.h"
 #include "../hgt_kernels.h"
+#include "copyjob.h"
 #include <map>
 #include <set>
 #include <vector>
@@ -52,17 +53,17 @@ struct Sim {
 	}
 	void loadDir(uint32_t v)
 	{
-		reg[PP_DIR_BASE] = reg[PP_DIR_BASE_READ] = v;
+		reg[PP_DIR_BASE] = v;
 		for (int i = 0; i < 512; i++) pde[i] = gtt[(v >> 10) / 4 + i];
 	}
 	bool idle() { return dead ? false : (!(reg[RING_CTL] & 1) || (!inBatch && reg[RING_HEAD] == reg[RING_TAIL])); }
 	void image(uint32_t page, bool save)
 	{
 		uint32_t *d = gg(page << 12);
-		if (save) { memcpy(d + 8, gpr, sizeof gpr); d[2] = reg[PP_DIR_BASE_READ]; d[0] = 0x600d; return; }
+		if (save) { memcpy(d + 8, gpr, sizeof gpr); d[2] = reg[PP_DIR_BASE]; d[0] = 0x600d; return; }
 		if (d[0] != 0x600d) { bad("restored a register image nobody saved"); return; }
 		memcpy(gpr, d + 8, sizeof gpr);
-		if (d[2] != reg[PP_DIR_BASE_READ]) loadDir(d[2]);       // the image carries the directory along
+		if (d[2] != reg[PP_DIR_BASE]) loadDir(d[2]);       // the image carries the directory along
 	}
 	void step()
 	{
@@ -97,7 +98,14 @@ struct Sim {
 			case MEDIA_INTERFACE_DESCRIPTOR_LOAD: desc = dynBase + d[3]; break;
 			case MEDIA_OBJECT: if (at(insBase + at(desc)) != 0x00000001) bad("no program"); if (++threads == EU_THREADS) grf = d[7]; break;
 			case GPGPU_WALKER: {
-				uint32_t dd = desc + 32 * d[1], surf = surfBase + at(surfBase + (at(dd + 12) & 0xffe0)), out = at(surf + 4);
+				uint32_t dd = desc + 32 * d[1], k = 0;
+				while (k < 16 && at(insBase + at(dd) + k * 4) == kCopy[k]) k++;
+				if (k == 16) {                                  // copyjob.h's
+					uint32_t t = surfBase + (at(dd + 12) & 0xffe0), from = at(surfBase + at(t) + 4), to = at(surfBase + at(t + 4) + 4);
+					for (uint32_t g = 0; g < d[4]; g++) for (uint32_t w = 0; w < 16; w++) { uint32_t o = g / 4 * 4096 + g % 4 * 64 + w * 4; *pp(to + o) = *pp(from + o); }
+					break;
+				}
+				uint32_t surf = surfBase + at(surfBase + (at(dd + 12) & 0xffe0)), out = at(surf + 4);
 				if (at(insBase + at(dd)) != kSlmFill[0] || (at(dd + 20) >> 16 & 31) != 16) bad("no program or no local memory");
 				slm = at(curbe); *pp(out) = at(curbe + 4);
 				if (lazy) { lazy--; slm = 0xbad; } else *pp(out + 4) = at(curbe + 4);
@@ -115,19 +123,19 @@ struct Sim {
 		case 7: if (user) privileged++; break;
 		case OP_USER_INTERRUPT: reg[GTIIR] |= 1; break;
 		case OP_BATCH_END: if (!user) bad("batch end in the ring"); inBatch = false;
-			if (reg[PP_DIR_BASE_READ] == kernelDir && threads == EU_THREADS && !grf && !slm) { left = 0; clears++; }
+			if (reg[PP_DIR_BASE] == kernelDir && threads == EU_THREADS && !grf && !slm) { left = 0; clears++; }
 			threads = 0; break;
 		case OP_BATCH_START: bb = next(); if (!user && !(c & MI_BATCH_PPGTT && c & MI_BATCH_NON_SECURE)) bad("privileged batch");
-			if (!user && reg[PP_DIR_BASE_READ] != kernelDir) {
-				if (left && left != reg[PP_DIR_BASE_READ]) bad("a client finds what another left in the execution units");
-				left = reg[PP_DIR_BASE_READ];
+			if (!user && reg[PP_DIR_BASE] != kernelDir) {
+				if (left && left != reg[PP_DIR_BASE]) bad("a client finds what another left in the execution units");
+				left = reg[PP_DIR_BASE];
 			}
 			inBatch = true; break;
-		case OP_LRI: for (uint32_t n = ((c & 0xff) + 1) / 2; n--;) { r = next(); v = next(); if (r >= 0x2600 && r < 0x2640) gpr[(r - 0x2600) / 4] = v; else if (user) privileged++; else reg[r] = v; } break;
+		case OP_LRI: for (uint32_t n = ((c & 0xff) + 1) / 2; n--;) { r = next(); v = next(); if (user) privileged++; else reg[r] = v; } break;
 		case OP_STORE_DW: next(); a = next(); v = next(); if (c & MI_GLOBAL_GTT) { if (user) { privileged++; break; } *gg(a) = v; } else *pp(a) = v; break;
 		case OP_SRM: case OP_LRM:
 			r = next(); a = next();
-			if (user && (c & MI_GLOBAL_GTT || r < 0x2600 || r >= 0x2640)) { privileged++; break; }
+			if (user && (c & MI_GLOBAL_GTT || op == OP_LRM)) { privileged++; break; }    // a client can read registers: seen on the real chip
 			{ uint32_t *m = c & MI_GLOBAL_GTT ? gg(a) : pp(a), *g = r >= 0x2600 && r < 0x2640 ? &gpr[(r - 0x2600) / 4] : &reg[r]; if (op == OP_SRM) *m = *g; else *g = *m; }
 			break;
 		case OP_SET_CONTEXT:
