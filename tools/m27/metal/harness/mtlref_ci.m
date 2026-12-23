@@ -38,7 +38,12 @@ static void show(const char *part, CIImage *im, CGRect r)
 	size_t k = 0;
 	while (k < d.length && b[k] == 0xa5) k++;
 	if (k == d.length) { note(@"nothing was rendered"); return; }
-	emit(part, "u8:2", d.bytes, d.length);
+	if (h < 16) { emit(part, "u8:2", d.bytes, d.length); return; }
+	// every third pixel of every third row: the reference stays small, and blocks of 2, 4 and 8 are still seen at every phase
+	NSMutableData *few = [NSMutableData data];
+	for (size_t y = 0; y < h; y += 3)
+		for (size_t x = 0; x < w; x += 3) [few appendBytes:b + (y * w + x) * 4 length:4];
+	emit(part, "u8:2", few.bytes, few.length);
 }
 
 static void filter(const char *name, NSDictionary *more, CGRect r)
