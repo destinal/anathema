@@ -173,6 +173,12 @@ fn main() {
         Some("check") => check(std::env::var("FAKE_CORE_PC").as_deref() == Ok("weak"), std::env::var("FAKE_CORE_PC").as_deref() == Ok("newcpu")),
         Some("fetch") => {
             let accepted = args.iter().any(|a| a == "--accept-license");
+            // as the real core: nothing is fetched twice, and a complete download needs no network
+            let here = opt(&args, "--cache").filter(|_| accepted).map(|c| std::path::Path::new(c).join("all-here"));
+            if here.as_ref().is_some_and(|f| f.exists()) {
+                emit(r#"{"event":"log","level":"info","text":"the download is complete already"}"#);
+                return;
+            }
             match opt(&args, "--media") {
                 Some(m) => emit(&serde_json::json!({"event": "log", "level": "info", "text": format!("fake core: taking macOS from {m}")}).to_string()),
                 None if std::env::var_os("FAKE_CORE_OFFLINE").is_some() => fail("network", "Apple's software catalog did not answer: no network", "check the network connection and try again"),
@@ -198,6 +204,26 @@ fn main() {
                 let _ = std::fs::create_dir_all(cache);
             }
             replay(FETCH, speed, fail_at);
+            if let Some(f) = here {
+                let _ = std::fs::write(f, "");
+            }
+        }
+        Some("account") => {
+            let mut password = String::new();
+            let _ = std::io::stdin().read_to_string(&mut password);
+            let password = password.trim();
+            if password.is_empty() {
+                fail("args", "the password must be at least 4 characters", "");
+            }
+            if std::env::var_os("FAKE_CORE_LEAK").is_some() {
+                // a core that misbehaves: the installer must still keep the password out of everything it shows
+                emit(&serde_json::json!({"event": "log", "level": "info", "text": format!("account password is {password}")}).to_string());
+                println!("plain text with the password {password} in it");
+                eprintln!("stderr with the password {password} in it");
+            }
+            let file = std::path::PathBuf::from(opt(&args, "--account").unwrap_or("account.json"));
+            let _ = std::fs::create_dir_all(file.parent().unwrap());
+            let _ = std::fs::write(&file, serde_json::json!({"user": opt(&args, "--user"), "full_name": opt(&args, "--full-name"), "shd": "FAKEHASH", "last": {"salt": "a5".repeat(32), "entropy": "c3".repeat(128)}}).to_string());
         }
         Some("build") => {
             let mut password = String::new();
@@ -208,11 +234,8 @@ fn main() {
                 }
             }
             let Some(out) = opt(&args, "--out") else { fail("usage", "build needs --out DIR", "") };
-            if std::env::var_os("FAKE_CORE_LEAK").is_some() {
-                // a core that misbehaves: the installer must still keep the password out of everything it shows
-                emit(&serde_json::json!({"event": "log", "level": "info", "text": format!("account password is {}", password.trim())}).to_string());
-                println!("plain text with the password {} in it", password.trim());
-                eprintln!("stderr with the password {} in it", password.trim());
+            if args.iter().any(|a| a == "--account-ready") && !std::path::Path::new(opt(&args, "--account").unwrap_or_default()).is_file() {
+                fail("account", "the account in the build folder is missing or damaged", "enter the account again");
             }
             // as the real core: Cranelift unless told otherwise, and it says which before any work
             let backend = opt(&args, "--aot-backend").unwrap_or("cranelift");
@@ -229,10 +252,13 @@ fn main() {
             let _ = std::fs::write(esp.join("anathema/xkc.bin"), b"fake kernel collection");
             let _ = std::fs::write(esp.join("anathema/xargs.txt"), format!("boot-uuid={uuid} -v\n"));
             let _ = std::fs::write(out.join("volume-uuid"), format!("{uuid}\n"));
+            if args.iter().any(|a| a == "--password-last") {
+                let _ = std::fs::write(out.join("login-place.json"), serde_json::json!({"file": [4096, 500], "salt": 20, "entropy": 100, "sum": ""}).to_string());
+            }
             let _ = std::fs::write(out.join("apfs.used"), "26700000000\n");
             let _ = std::fs::write(out.join("apfs.img"), b"fake volume");
         }
-        Some(c) => fail("usage", &format!("the fake core has no command {c}"), "check, fetch and build are replayed"),
+        Some(c) => fail("usage", &format!("the fake core has no command {c}"), "check, fetch, account and build are replayed"),
         None => fail("usage", "usage: anathema-fake-core check|fetch|build ...", ""),
     }
 }

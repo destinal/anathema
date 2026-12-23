@@ -113,6 +113,39 @@ pub fn mac_layout(id: &str) -> Option<(&'static str, &'static str, i64)> {
 pub struct Fixed {
     pub uuid: Option<String>,
     pub now: Option<f64>,
+    /// The login account, when the caller keeps it apart from the payload; else the payload's creds folder has it.
+    pub account: Option<Account>,
+}
+
+/// The login account as the system stores it: never the password.
+#[derive(Clone, Default, PartialEq)]
+pub struct Account {
+    pub user: String,
+    /// the person's own name ("Ada Lovelace"); empty: the account name stands for it
+    pub full_name: String,
+    /// ShadowHashData, base64
+    pub shd: String,
+    /// test machines only: turns autologin on
+    pub kcpassword: Option<Vec<u8>>,
+}
+
+/// Says whose account it is and nothing about the password.
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Account({})", self.user)
+    }
+}
+
+impl Account {
+    fn of_payload(payload: &Path) -> Result<Account> {
+        let creds = payload.join("creds");
+        Ok(Account {
+            user: fs::read_to_string(creds.join("user")).context("reading creds/user")?.trim().to_string(),
+            full_name: fs::read_to_string(creds.join("fullname")).unwrap_or_default().trim().to_string(),
+            shd: fs::read_to_string(creds.join("shd.b64")).context("reading creds/shd.b64")?,
+            kcpassword: fs::read(creds.join("kcpassword")).ok(),
+        })
+    }
 }
 
 fn uuid_v4() -> Result<String> {
@@ -204,12 +237,14 @@ pub fn run(args: &[String]) -> Result<()> {
 /// account, the dyld caches and the m27aot builds; a memory tree refers to those files instead of copying them, so
 /// they must stay until the image is written.
 pub fn apply(t: Tree, payload: &Path, dslocal: Option<&Path>, move_cache: bool, fixed: &Fixed) -> Result<Tree> {
-    let u = fs::read_to_string(payload.join("creds/user")).context("reading creds/user")?.trim().to_string();
+    let account = match &fixed.account {
+        Some(a) => a.clone(),
+        None => Account::of_payload(payload)?,
+    };
+    let u = account.user.clone();
     if u.is_empty() {
-        bail!("creds/user is empty");
+        bail!("the account has no name");
     }
-    // optional: the person's own name ("Ada Lovelace") beside the account name ("ada")
-    let real = fs::read_to_string(payload.join("creds/fullname")).unwrap_or_default().trim().to_string();
     // optional: the keyboard layout chosen in the installer ("de")
     let keyboard = fs::read_to_string(payload.join("creds/keyboard")).unwrap_or_default().trim().to_string();
     let mut a = Applier {
@@ -217,7 +252,7 @@ pub fn apply(t: Tree, payload: &Path, dslocal: Option<&Path>, move_cache: bool, 
         pay: payload.to_path_buf(),
         uh: format!("/Users/{u}"),
         u,
-        real,
+        account,
         keyboard,
         n: "/private/var/db/dslocal/nodes/Default".to_string(),
         ld: "/System/Library/LaunchDaemons".to_string(),
@@ -235,7 +270,7 @@ struct Applier {
     t: Tree,
     pay: PathBuf,
     u: String,
-    real: String,
+    account: Account,
     keyboard: String,
     uh: String,
     n: String,
@@ -337,7 +372,7 @@ impl Applier {
     }
 
     fn go(&mut self) -> Result<()> {
-        let real = self.real.clone();
+        let real = self.account.full_name.clone();
         let (u, uh, n, ld, la, cs) = (self.u.clone(), self.uh.clone(), self.n.clone(), self.ld.clone(), self.la.clone(), self.cs.clone());
         let pay = self.pay.clone();
         let ll = "/Library/Preferences/com.apple.loginwindow";
@@ -580,7 +615,7 @@ impl Applier {
 
         say("== fix37");
         let un = u.clone();
-        let shd = pl::b64_decode(&fs::read_to_string(pay.join("creds/shd.b64")).context("reading creds/shd.b64")?)?;
+        let shd = pl::b64_decode(&self.account.shd)?;
         self.edit(&p, |d| {
             d.insert("ShadowHashData".to_string(), Value::Array(vec![Value::Data(shd)]));
             d.insert("authentication_authority".to_string(), pl::strings(&[";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"]));
@@ -660,11 +695,12 @@ impl Applier {
         self.off(&format!("{ld}/com.apple.InstallerProgress.plist"))?;
 
         // installed systems stop at the login window; autologin is only for test VMs (--test-autologin)
-        if pay.join("creds/kcpassword").is_file() {
+        if let Some(kc) = self.account.kcpassword.clone() {
             say("== fix89: autologin (test VM)");
             self.defaults(ll, "autoLoginUser", Value::String(u.clone()))?;
             self.defaults(ll, "autoLoginUserScreenLocked", Value::Boolean(false))?;
-            self.inst(&pay.join("creds/kcpassword"), "/private/etc/kcpassword", 0o600, 0, 0)?;
+            self.t.write_bytes("/private/etc/kcpassword", &kc, 0o600, 0, Some(0))?;
+            say("installed private/etc/kcpassword");
         } else {
             // nothing logs the user in: no stale value or kcpassword (an earlier apply, a donor) survives either
             say("== autologin off: the boot stops at the login window");

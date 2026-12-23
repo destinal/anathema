@@ -663,6 +663,15 @@ impl<'a> Volume<'a> {
         Ok(pos)
     }
 
+    /// Where the file's bytes are, counted from the start of the container, when they lie in one piece there as they are.
+    pub fn one_piece(&self, ino: &Inode) -> Result<Option<u64>> {
+        let ex = self.extents(ino.private_id)?;
+        Ok(match ex[..] {
+            [(0, len, phys)] if phys != 0 && len >= ino.size && !ino.compressed() => Some(phys * self.c.bs as u64),
+            _ => None,
+        })
+    }
+
     pub fn write_file(&self, ino: &Inode, out: &mut dyn Write, progress: &mut dyn FnMut(u64)) -> Result<u64> {
         if ino.compressed() {
             if let Some(n) = self.write_external(ino, out)? {

@@ -2,7 +2,9 @@
 //! (real disks, real network), `sim` is a desktop stand-in for design work and tests, driven by a scenario.
 
 use crate::core::CoreCmd;
+use crate::login::Login;
 use crate::model::*;
+use crate::record::{Record, Why};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -57,6 +59,10 @@ pub struct Target {
     /// step finds its own entries by these and touches nothing else
     pub numbers: [u32; 3],
     pub unique: [[u8; 16]; 3],
+    /// where on the drive the build area is, in bytes: it stays there while its partition leaves the table at the end
+    pub build: (u64, u64),
+    /// `record::table_sum` of the partition table as it is now and as it will be when the installation is finished
+    pub tables: [String; 2],
 }
 
 pub type Note<'a> = &'a (dyn Fn(&str) + Sync);
@@ -162,7 +168,7 @@ pub trait Platform: Send + Sync {
     fn set_speed(&self, percent: u8) -> bool;
     /// How many jobs the build may run at most, when whoever started the PC set a limit (`anathema.jobs=N`).
     fn jobs_limit(&self) -> Option<usize>;
-    /// A folder on the target drive itself, outside the encrypted build area, where the log is written as the
+    /// A folder on the target drive itself, outside the build area, where the log is written as the
     /// installation goes: what a PC that switches itself off leaves behind.
     fn log_dir(&self, target: &Target) -> Option<std::path::PathBuf>;
     /// The end of the log an earlier, interrupted installation left on a drive of this PC.
@@ -182,6 +188,12 @@ pub trait Platform: Send + Sync {
     /// Checks the disk is still the one that was chosen, lays it out (wiping it, or only adding partitions beside
     /// what is there) and mounts the build area.
     fn prepare_target(&self, disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, DriveError>;
+    /// What the unfinished installation on `disk` wrote down about itself, and whether it may be carried on. Reads only.
+    fn unfinished(&self, disk: &Disk) -> Result<(Record, u64), Why>;
+    /// Keeps the record of the installation under way: flushed, beside the one before it.
+    fn write_record(&self, target: &Target, record: &Record, counter: u64) -> Result<(), String>;
+    /// Takes up the unfinished installation `record` was read from: checked again, its partitions mounted, nothing erased.
+    fn reopen_target(&self, disk: &Disk, record: &Record, note: Note) -> Result<Target, String>;
     /// Erases a drive that holds nothing but an unfinished installation of ours. Looks at the drive again first and
     /// refuses anything else.
     fn erase_unfinished(&self, disk: &Disk, note: Note) -> Result<(), DriveError>;
@@ -192,8 +204,12 @@ pub trait Platform: Send + Sync {
     fn scratch_used(&self, target: &Target) -> u64;
     /// Puts the finished volume and boot files (the core's `out` folder) onto the disk.
     fn write_system(&self, target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + Sync), note: Note) -> Result<(), String>;
-    /// Unmounts and destroys the build area. With `ok`, also marks the partitions bootable.
-    fn finish_target(&self, target: &Target, ok: bool, note: Note) -> Result<(), String>;
+    /// Unmounts and destroys the build area. With `login`, everything is on the drive: the partitions are marked bootable,
+    /// the password goes into the user record and the loader gets its name.
+    fn finish_target(&self, target: &Target, login: Option<&Login>, note: Note) -> Result<(), String>;
+    /// Lets go of the target drive without changing anything on it: everything is flushed and unmounted, for a PC that is
+    /// about to be switched off or restarted with the installation unfinished.
+    fn let_go(&self, target: &Target, note: Note);
     /// What the last `finish_target` told the PC's firmware about the new system. None when it told it nothing.
     fn boot_entry(&self) -> Option<crate::model::BootEntry> {
         None

@@ -126,7 +126,11 @@ fn kdk(cache: &Path, k: &Kdk) -> Result<PathBuf> {
         let _ = fs::remove_dir_all(&tree);
         match kdk_ranged(cache, k, ix, &tree) {
             Ok(()) => {
-                fs::write(&pin, k.sha256)?;
+                // the pin says the kit is whole, also after a power cut: so the kit is on the drive before it, and what it
+                // was made of goes after it
+                anathema_media::durable::flush_all(&tree)?;
+                anathema_media::durable::write(&pin, k.sha256.as_bytes())?;
+                let _ = fs::remove_dir_all(cache.join("kdk").join(format!("{}.store", k.build)));
                 return Ok(tree);
             }
             Err(e) => {
@@ -147,6 +151,44 @@ fn kdk(cache: &Path, k: &Kdk) -> Result<PathBuf> {
     Ok(tree)
 }
 
+/// Written once [`prefetch`] has everything: the kernel step needs no network from then on, and what it has used up is
+/// not fetched again.
+const PREFETCHED: &str = "kdk/fetched";
+
+/// Downloads the kernel's part of the KDK together with macOS, so that nothing is left to download once the download is
+/// over (an installation that is carried on without a network then gets to its end). The kernel step takes it from here.
+pub fn prefetch(cache: &Path) -> Result<()> {
+    let k = &KDK_27;
+    if fs::read_to_string(cache.join(PREFETCHED)).is_ok_and(|s| s == k.sha256) {
+        return Ok(());
+    }
+    let ix = anathema_media::chunkindex::find("kdk", k.url.rsplit('/').next().unwrap_or(""), k.size).context("the pinned KDK has no chunk index")?;
+    let plan = anathema_media::kdk::extract::index_plan(ix);
+    let store = kdk_store(&cache.join("kdk").join(format!("{}.store", k.build)), k.url, k.size, &plan)?;
+    ev::log(format!("downloading the kernel and kexts of Kernel Debug Kit {} ({:.2} GB)", k.build, plan.iter().map(|(a, b)| b - a).sum::<u64>() as f64 / 1e9));
+    store.ensure(&plan, crate::fetch::FETCH_CONNECTIONS, &mut |_, _| {})?;
+    drop(store);
+    anathema_media::durable::write(&cache.join(PREFETCHED), k.sha256.as_bytes())
+}
+
+/// After a restart: a kit that is whole stays, one that was half unpacked goes, and the downloaded blocks are read and
+/// checked again.
+pub fn recheck(cache: &Path) -> Result<()> {
+    let tree = cache.join("kdk").join(KDK_27.build);
+    if tree.join(MARKER).exists() && fs::read_to_string(tree.join(".anathema-pin")).is_ok_and(|s| s.trim() == KDK_27.sha256) {
+        return Ok(());
+    }
+    if tree.exists() {
+        fs::remove_dir_all(&tree).with_context(|| format!("removing {}", tree.display()))?;
+    }
+    let dir = cache.join("kdk").join(format!("{}.store", KDK_27.build));
+    let whole = if anathema_media::blockstore::Store::is_store(&dir) { anathema_media::blockstore::recheck(&dir, &mut |_, _| {}).is_ok_and(|(_, dropped)| dropped == 0) } else { false };
+    if !whole {
+        anathema_media::durable::remove(&cache.join(PREFETCHED))?;
+    }
+    Ok(())
+}
+
 /// The kernel and the kexts out of the KDK's needed chunks only (a resumable block store; each chunk checked
 /// against the pinned index's SHA-256). The store goes once the tree is there, like the dmg does.
 fn kdk_ranged(cache: &Path, k: &Kdk, ix: &anathema_media::chunkindex::Index, tree: &Path) -> Result<()> {
@@ -161,8 +203,6 @@ fn kdk_ranged(cache: &Path, k: &Kdk, ix: &anathema_media::chunkindex::Index, tre
     let r = extract::extract_indexed(store.clone(), ix, tree, &mut |_, _| {})?;
     let st = store.stats();
     ev::log(format!("{} files from the KDK; downloaded {:.2} GB in {} requests", r.files, st.bytes as f64 / 1e9, st.requests));
-    drop(store);
-    let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 

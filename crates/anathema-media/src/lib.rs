@@ -14,6 +14,7 @@ pub mod compress;
 pub mod lzvn_enc;
 pub mod download;
 pub mod dsc;
+pub mod durable;
 pub mod feed;
 pub mod hash;
 pub mod http;

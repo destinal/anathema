@@ -2,8 +2,8 @@
 //! the root, write the APFS image, link the kernel collection and lay out the EFI partition. Each step leaves a
 //! stamp in OUT/.done and is skipped on the next run while its inputs are the same.
 
-use crate::{direct, ev, fail, fetch, kc, payload, root, Args};
-use anathema_media::{apfs_tree, apfs_tree_write, m27};
+use crate::{direct, ev, fail, fetch, kc, login, payload, root, Args};
+use anathema_media::{apfs_tree, apfs_tree_write, durable, m27};
 use anyhow::{Context, Result};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -45,7 +45,7 @@ pub(crate) const TEST_NX_UUID: [u8; 16] = [0x4e, 0x41, 0x54, 0x49, 0x56, 0x45, 0
 pub(crate) const TEST_PREBOOT_UUID: [u8; 16] = [0x4e, 0x41, 0x54, 0x49, 0x56, 0x45, 0x40, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 3];
 
 /// An identifier that is the same every time this account builds this macOS, and different for another account
-/// (the account stamp covers the password's random salt, kept in OUT/creds).
+/// (the account stamp covers the password's random salt, kept in the account file).
 fn derived_uuid(account_stamp: &str, what: &str) -> [u8; 16] {
     let mut u = [0u8; 16];
     u.copy_from_slice(&Sha256::digest(format!("anathema {what} {} {account_stamp}", fetch::BUILD))[..16]);
@@ -73,9 +73,12 @@ impl Steps {
             ev::step_end(id, 0.0, true);
             return Ok(());
         }
-        let _ = std::fs::remove_file(&stamp);
+        durable::remove(&stamp)?;
         f().with_context(|| format!("step {id}"))?;
-        std::fs::write(&stamp, key)?;
+        // the stamp says "done" also after a power cut: all the step wrote goes to the drive before it, and what it wrote
+        // onto the target it has flushed itself
+        durable::flush_all(&self.done)?;
+        durable::write(&stamp, key.as_bytes())?;
         ev::step_end(id, t.elapsed().as_secs_f64(), false);
         Ok(())
     }
@@ -148,12 +151,12 @@ fn executable(name: &str) -> String {
 }
 
 /// The volume's tree from the host tree. Never a time read off the host, with or without --deterministic.
-fn host_tree(tree: &Path, manifest: &str) -> Result<(apfs_tree_write::Tree, apfs_tree::LoadStats)> {
+pub(crate) fn host_tree(tree: &Path, manifest: &str) -> Result<(apfs_tree_write::Tree, apfs_tree::LoadStats)> {
     apfs_tree::load_pinned(tree, &apfs_tree::parse_manifest(manifest)?, Some(BUILD_TIME_NS))
 }
 
 /// The volume's identifiers and times: derived from the account and build, or the fixed test ones.
-fn volume_opts(account_stamp: &str, deterministic: bool, size: u64) -> apfs_tree_write::Opts {
+pub(crate) fn volume_opts(account_stamp: &str, deterministic: bool, size: u64) -> apfs_tree_write::Opts {
     let id = |what: &str, test: [u8; 16]| if deterministic { test } else { derived_uuid(account_stamp, what) };
     apfs_tree_write::Opts {
         size: Some(size),
@@ -166,6 +169,22 @@ fn volume_opts(account_stamp: &str, deterministic: bool, size: u64) -> apfs_tree
         preboot: Some(id("preboot", TEST_PREBOOT_UUID)),
         gpt: false,
         time: Some(BUILD_TIME_NS),
+    }
+}
+
+/// `--account FILE`: where the login account is kept instead of OUT/account (the installer keeps it in RAM).
+fn account_file(a: &Args, out: &Path) -> PathBuf {
+    a.path("account").unwrap_or_else(|| out.join(payload::ACCOUNT))
+}
+
+/// `account --out DIR [--account FILE] --user NAME [--full-name TEXT] --password-stdin`: see [`payload::credentials`]; `build --account-ready` then needs no password.
+pub fn account(a: &Args) -> Result<()> {
+    let out = a.path("out").context("--out is required")?;
+    let mut password = String::new();
+    std::io::stdin().read_line(&mut password).context("reading the password")?;
+    match payload::credentials(&account_file(a, &out), a.opt("user").unwrap_or("anathema"), a.opt("full-name").unwrap_or(""), password.trim_end_matches(['\r', '\n']), false) {
+        Ok(_) => Ok(()),
+        Err(e) => fail("args", format!("{e:#}"), ""),
     }
 }
 
@@ -262,8 +281,10 @@ pub fn run(a: &Args) -> Result<()> {
     }
     // asked for before hours of work; a library caller hands it over, the program reads it from stdin so it never shows
     // in the process list
+    let ready = a.flag("account-ready");
     let mut password = String::new();
     match a.secret() {
+        _ if ready => {}
         Some(p) => password = p.to_string(),
         None => {
             if !a.flag("password-stdin") {
@@ -273,14 +294,22 @@ pub fn run(a: &Args) -> Result<()> {
         }
     }
     let password = password.trim_end_matches(['\r', '\n']);
-    let user = a.opt("user").unwrap_or("anathema").to_string();
-    let account = ctx.out.join("creds");
+    let user = a.opt("user").unwrap_or("anathema");
+    let account_file = account_file(a, &ctx.out);
     // --full-name: what the login window and the system call the person ("Ada Lovelace"); default: the account name
-    let account_stamp = match payload::credentials(&account, &user, a.opt("full-name").unwrap_or(""), password, a.flag("test-autologin")) {
-        Ok(s) => s,
-        Err(e) => return fail("args", format!("{e:#}"), ""),
+    // --account-ready: `account` made it earlier, nobody has the password any more
+    let stored = || match payload::stored_account(&account_file) {
+        Some(a) => Ok(a),
+        None => fail("account", "the stored account is missing or damaged", "enter the account again"),
     };
-    let keyboard_stamp = payload::keyboard(&account, a.opt("keyboard"))?;
+    let keyboard = payload::keyboard(a.opt("keyboard"));
+    let keyboard_stamp = keyboard.map(|k| format!(" keyboard {k}")).unwrap_or_default();
+    if ready {
+        // said now, not after the hours before it is needed
+        stored()?;
+    } else if let Err(e) = payload::credentials(&account_file, user, a.opt("full-name").unwrap_or(""), password, a.flag("test-autologin")) {
+        return fail("args", format!("{e:#}"), "");
+    }
     let source = match a.opt("source") {
         Some(s) => s.to_string(),
         // a whole package when there is one (fetch --full, or an older fetch), else the block store
@@ -352,6 +381,7 @@ pub fn run(a: &Args) -> Result<()> {
         }
     }
     let mut steps = Steps { done: ctx.out.join(".done"), key: env!("CARGO_PKG_VERSION").into() };
+    after_a_restart(&ctx.out, &ctx.cache)?;
     // the kernel collection holds the trust cache, which is made from the finished volume, so it is linked after the
     // volume; the Kernel Debug Kit it is made from (the long part) is fetched beside the extraction and translation
     let kdk_job = {
@@ -382,14 +412,16 @@ pub fn run(a: &Args) -> Result<()> {
         None => extract_params,
     };
     let placed_file = inputs.join("placed.json");
+    let restarted = durable::restarted(&ctx.out);
     if placing.is_some() && ctx.out.join(".done/extract").exists() {
         // the stamp is in OUT, the contents are on the target: something else may have been written there since
-        let intact = anathema_media::apfs_place::Placed::load(&placed_file).and_then(|p| p.intact(32)).unwrap_or(false);
+        let intact = anathema_media::apfs_place::Placed::load(&placed_file).and_then(|p| p.intact(if restarted { usize::MAX } else { 32 })).unwrap_or(false);
         if !intact {
             ev::log("the target no longer holds the files extracted onto it: extracting them again");
-            std::fs::remove_file(ctx.out.join(".done/extract"))?;
+            durable::remove(&ctx.out.join(".done/extract"))?;
         }
     }
+    durable::seen_this_start(&ctx.out)?;
     // the store is only read by this step: once it has gone through (every needed block read and checked) the
     // 10 GB of blocks go, unless --keep-store; a failed extraction keeps them for the next try
     let store_dir = (a.opt("source").is_none() && source == ctx.cache.join(fetch::STORE_NAME).display().to_string()).then(|| ctx.cache.join(fetch::STORE_NAME));
@@ -404,7 +436,13 @@ pub fn run(a: &Args) -> Result<()> {
     let early_ok = a.flag("aot-during-extract") && aot_mode != "none" && ctx.store == m27::Store::Tree && a.opt("aot-from").is_none() && !ctx.out.join(".done/aot").exists();
     extract_and_release(&ctx.cache, keep_store, || steps.run("extract", "Extracting macOS from Apple's installer", &extract_params, || {
         if consumed {
+            // the next fetch gets it again instead of saying that everything is here
+            durable::remove(&consumed_marker(&ctx.cache))?;
             return fail("fetch", "the download store was removed after an earlier extraction, and the inputs have to be extracted again", "run `anathema-core fetch --accept-license` again (build --keep-store keeps the store)");
+        }
+        if placing.is_some() {
+            // the volume is made of the files that are about to be written over
+            durable::remove(&ctx.out.join(".done/apfs"))?;
         }
         // m27-extract wants new folders; a half extracted part is started over
         for part in ["system", "cryptex-os", "cryptex-app", "cryptex-rosetta"] {
@@ -468,6 +506,12 @@ pub fn run(a: &Args) -> Result<()> {
     let aot_params = format!("{aot_params}{fma}");
     steps.run("aot", "Recompiling Apple's arm64 programs for this PC", &aot_params, || root::aot(&ctx, &aot_mode, aot_from.as_deref(), &aot_dir))?;
 
+    // the steps from here on put the account into the system; the ones before neither read it nor depend on it
+    let (account, account_stamp) = stored()?;
+    // --password-last: the volume gets a stand-in, and OUT/login-place.json says where the real bytes belong
+    let last = a.flag("password-last");
+    let (account, account_stamp) = if last { login::stand_in(&account, &ctx.out)? } else { (account, account_stamp) };
+    let user = account.user.clone();
     let tree = ctx.out.join("tree");
     let manifest = ctx.out.join("manifest.jsonl");
     let pay = ctx.out.join("payload");
@@ -477,6 +521,7 @@ pub fn run(a: &Args) -> Result<()> {
     let fixed = anathema_rootapply::Fixed {
         uuid: Some(if deterministic { TEST_USER_UUID.into() } else { apfs_tree_write::fmt_uuid(&derived_uuid(&account_stamp, "user")).to_uppercase() }),
         now: Some(BUILD_TIME_NS as f64 / 1e9),
+        account: Some(account),
     };
     let from_entries = ctx.image_from_entries;
     // opt-in: the installer's BSD flags and xattrs on the volume (only the entry-list path can carry them)
@@ -494,7 +539,9 @@ pub fn run(a: &Args) -> Result<()> {
     };
     let companion_build = crate::rt::commit(&ctx.assets.join("rt"));
     let companion_stamp = format!("{} {companion_build}", fingerprint(&companion));
-    let root_params = format!("r{ROOT_REV} {account_stamp} {} {deterministic} {installer_stamp} {companion_stamp}{}{}{keyboard_stamp}", if from_entries { "entries dcache" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
+    // from the entry lists the account goes in when the volume is written, not into the payload
+    let (root_account, volume_account) = if from_entries { ("", format!("{account_stamp} ")) } else { (account_stamp.as_str(), String::new()) };
+    let root_params = format!("r{ROOT_REV} {root_account} {} {deterministic} {installer_stamp} {companion_stamp}{}{}{keyboard_stamp}", if from_entries { "entries dcache" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
     // the Metal layer goes into every system whose assets have it (the installers' do); without it apps get no Metal
     let metal = payload::has_metal_layer(&ctx.assets);
     if !metal {
@@ -517,7 +564,7 @@ pub fn run(a: &Args) -> Result<()> {
         let _ = std::fs::remove_file(&manifest);
         if from_entries {
             // the root is put together in memory when the volume is written; only the payload goes to disk
-            payload::make(&inputs, &aot_dir, &pay, &account, app, &companion, &companion_build, true, ctx.gpu)?;
+            payload::make(&inputs, &aot_dir, &pay, app, &companion, &companion_build, keyboard, true, ctx.gpu)?;
             if ctx.test_vm {
                 payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
             }
@@ -531,7 +578,7 @@ pub fn run(a: &Args) -> Result<()> {
         }
         let base = ctx.out.join("base.jsonl");
         root::assemble(&inputs, &aot_dir, &tree, &base)?;
-        payload::make(&inputs, &aot_dir, &pay, &account, app, &companion, &companion_build, false, ctx.gpu)?;
+        payload::make(&inputs, &aot_dir, &pay, app, &companion, &companion_build, keyboard, false, ctx.gpu)?;
         if ctx.test_vm {
             payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
         }
@@ -558,7 +605,7 @@ pub fn run(a: &Args) -> Result<()> {
     // compress::compressible allows (text the system never maps); --no-compress writes them all plain
     let compress = !a.flag("no-compress");
     // "auto5": sized from the writer's block estimate + HEADROOM (3.25 GiB since auto5); no clock or random values
-    let apfs_params = format!("trust-cache1 {}{}{}", size_arg.as_deref().unwrap_or("auto5"), match (compress, target.is_some()) { (true, true) => " compress-lzvn8 allowlist2 fused", (true, false) => " compress-lzvn8 allowlist2", _ => "" }, target.as_ref().map(|t| format!(" onto {} reserving {reserve}", t.display())).unwrap_or_default());
+    let apfs_params = format!("trust-cache1 {volume_account}{}{}{}", size_arg.as_deref().unwrap_or("auto5"), match (compress, target.is_some()) { (true, true) => " compress-lzvn8 allowlist2 fused", (true, false) => " compress-lzvn8 allowlist2", _ => "" }, target.as_ref().map(|t| format!(" onto {} reserving {reserve}", t.display())).unwrap_or_default());
     steps.run("apfs", "Writing the macOS volume", &apfs_params, || {
         // a stale value must never describe a new image
         let _ = std::fs::remove_file(ctx.out.join("apfs.used"));
@@ -646,6 +693,11 @@ pub fn run(a: &Args) -> Result<()> {
                 r
             }
         };
+        if last {
+            let place = login::find(target.as_deref().unwrap_or(&apfs), &user)?;
+            durable::write(&ctx.out.join(login::PLACE), place.text().as_bytes())?;
+            ev::log("the account has a stand-in for its password; the real one goes in when the drive is finished");
+        }
         // the writer allocates linearly: everything from here to the end of the container is free space
         let used = ctx.out.join("apfs.used");
         let used_part = ctx.out.join("apfs.used.part");
@@ -680,6 +732,26 @@ pub fn run(a: &Args) -> Result<()> {
         kc::esp(&ctx, &kernel, &esp, uuid.trim())
     })?;
     ev::emit(json!({"event": "built", "out": ctx.out.display().to_string(), "user": user}));
+    Ok(())
+}
+
+/// The PC was started again since this build last ran: what finished steps left was flushed before their stamps, but the
+/// half done work of the others goes, because it is kept and recognised by name only.
+fn after_a_restart(out: &Path, cache: &Path) -> Result<()> {
+    if !durable::restarted(out) {
+        return durable::seen_this_start(out);
+    }
+    ev::log("this build was interrupted by a restart: carrying on after the last finished step");
+    let drop_dir = |d: PathBuf| match std::fs::remove_dir_all(&d) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("removing {}", d.display())),
+        _ => Ok(()),
+    };
+    if !out.join(".done/extract").exists() {
+        drop_dir(cache.join("work").join(fetch::BUILD))?;
+    }
+    if !out.join(".done/kernel").exists() {
+        kc::recheck(cache)?;
+    }
     Ok(())
 }
 
@@ -757,7 +829,7 @@ pub(crate) fn release_store(cache: &Path) -> Result<bool> {
         return Ok(false);
     }
     let id = anathema_media::blockstore::Store::identity(&dir)?;
-    std::fs::write(consumed_marker(cache), id)?;
+    durable::write(&consumed_marker(cache), id.as_bytes())?;
     std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
     Ok(true)
 }
@@ -794,6 +866,52 @@ pub(crate) fn dir_bytes(p: &Path) -> Result<u64> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// A stamp speaks for work that is on the drive; after a restart only the work of unfinished steps goes.
+    #[test]
+    fn a_restart_keeps_finished_steps_and_drops_half_done_ones() {
+        let d = std::env::temp_dir().join(format!("anathema-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (out, cache) = (d.join("out"), d.join("cache"));
+        let work = cache.join("work").join(fetch::BUILD);
+        let kit = cache.join("kdk").join(anathema_media::kdk::pin::KDK_27.build);
+        for p in [out.join(".done"), work.clone(), kit.clone()] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let runs = std::cell::Cell::new(0);
+        let steps = |params: &str, ok: bool| {
+            Steps { done: out.join(".done"), key: "k".into() }.run("kernel", "t", params, || {
+                runs.set(runs.get() + 1);
+                assert!(!out.join(".done/kernel").exists(), "no stamp while the step runs");
+                anyhow::ensure!(ok, "cut");
+                Ok(())
+            })
+        };
+        after_a_restart(&out, &cache).unwrap();
+        steps("a", true).unwrap();
+        steps("a", true).unwrap();
+        assert_eq!(runs.get(), 1);
+        after_a_restart(&out, &cache).unwrap();
+        assert!(work.exists(), "the same start of the PC: nothing was lost");
+        std::fs::write(out.join(".boot"), "an earlier start").unwrap();
+        if durable::restarted(&out) {
+            after_a_restart(&out, &cache).unwrap();
+            assert!(!work.exists() && kit.exists(), "the kernel step was finished, the extraction was not");
+            // and with the kernel step unfinished the half-unpacked kit goes, and so does the word that it was downloaded
+            std::fs::write(cache.join("kdk/fetched"), "x").unwrap();
+            std::fs::remove_file(out.join(".done/kernel")).unwrap();
+            std::fs::write(out.join(".boot"), "an earlier start").unwrap();
+            after_a_restart(&out, &cache).unwrap();
+            assert!(!kit.exists() && !cache.join("kdk/fetched").exists());
+            steps("a", true).unwrap();
+            runs.set(1);
+        }
+        // a step that is cut while it is made again for other parameters doesn't pass for the old one
+        assert!(steps("b", false).is_err());
+        steps("a", true).unwrap();
+        assert_eq!(runs.get(), 3);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn too_little_room_is_said_before_the_work() {

@@ -4,6 +4,7 @@
 
 use crate::backend::{Backend, Cmd};
 use crate::model::*;
+use crate::record::{Record, Why};
 use crate::theme::*;
 use crate::widgets::{self as w, Btn, Tone};
 use egui::{pos2, vec2, Align, Align2, Key, Layout, Rect, Sense, Stroke, StrokeKind, Ui};
@@ -55,6 +56,8 @@ pub enum Dialog {
     PutFirst(Box<Disk>),
     /// which system should start, asked before the last confirmation
     Which(Box<Disk>),
+    /// giving up an installation whose step keeps failing, to begin anew
+    StartAgain,
     /// how much of the drive macOS gets
     Size,
     Stop,
@@ -85,6 +88,14 @@ pub enum Act {
     Keyboard,
     Limits,
     ChooseAgain,
+    /// carry the unfinished installation on that Welcome offers
+    CarryOn,
+    /// erase it instead
+    StartOver,
+    /// leave it alone and install as if it were not there
+    LeaveUnfinished,
+    /// the step on the screen keeps failing
+    StartAgain,
     Size,
     About,
 }
@@ -144,6 +155,7 @@ pub struct Snap {
     pub vendor: String,
     pub written: Vec<DriveKey>,
     pub media: Option<std::path::PathBuf>,
+    pub unfinished: Vec<(DriveKey, Result<Record, Why>)>,
 }
 
 pub struct App {
@@ -177,6 +189,18 @@ pub struct App {
     pub(crate) body_bottom: f32,
     pub last_widgets: Vec<w::WidgetInfo>,
 
+    // welcome, when a drive holds an unfinished installation
+    /// the one that is offered, when it was picked on the drive screen; otherwise the first
+    pub(crate) resume_pick: Option<DriveKey>,
+    /// "Set up another drive"
+    pub(crate) resume_left: bool,
+    pub(crate) resume_password: String,
+    pub(crate) resume_tried: bool,
+    /// when the drives were last looked for, and since when
+    disks_asked: Option<(f64, f64)>,
+    repaint_in: Option<f64>,
+    /// the layout was chosen here, so the one of the unfinished installation is not taken over
+    pub(crate) layout_chosen: bool,
     // welcome
     pub(crate) kb_filter: String,
     pub(crate) kb_test: String,
@@ -248,6 +272,13 @@ impl App {
             entered: -1.0,
             body_bottom: 0.0,
             last_widgets: vec![],
+            resume_pick: None,
+            resume_left: false,
+            resume_password: String::new(),
+            resume_tried: false,
+            disks_asked: None,
+            repaint_in: None,
+            layout_chosen: false,
             kb_filter: String::new(),
             kb_test: String::new(),
             net_view: NetView::Main,
@@ -318,7 +349,8 @@ impl App {
                     self.go(Screen::Network)
                 }
             }
-            Screen::Network => self.go(self.after_network(Screen::ThisPc)),
+            // connected for the unfinished installation: back to it
+            Screen::Network => self.go(self.after_network(if self.offer().is_some() { Screen::Welcome } else { Screen::ThisPc })),
             Screen::ThisPc => self.go(Screen::Licence),
             Screen::Licence => self.go(Screen::Disk),
             Screen::Disk => self.go(Screen::Account),
@@ -369,7 +401,12 @@ impl App {
             }
             Act::SubmitAccount => self.submit_account(),
             Act::AskStop => self.open(Dialog::Stop, now),
-            Act::Retry => self.backend.send(Cmd::InstallRetry),
+            Act::Retry => {
+                if self.snap.install.failure.as_ref().is_some_and(|f| f.code == "account") {
+                    self.account_sent = false;
+                }
+                self.backend.send(Cmd::InstallRetry)
+            }
             Act::Restart => self.backend.send(Cmd::Power { off: false }),
             Act::PowerOff => self.backend.send(Cmd::Power { off: true }),
             Act::TryAnyway => {
@@ -395,7 +432,21 @@ impl App {
                 self.backend.send(Cmd::InstallStop);
                 // a new installation asks for its login again, and what is typed then counts
                 self.account_sent = false;
-                self.go(Screen::Disk);
+                // an installation that was carried on: the questions before the drive were not asked yet
+                self.go(if self.agreed_sha256.is_some() { Screen::Disk } else { Screen::Welcome });
+                self.disks_asked = None;
+            }
+            Act::CarryOn => self.carry_on(),
+            Act::StartOver => {
+                if let Some((d, _)) = self.offer() {
+                    self.start_over_asked = false;
+                    self.open(Dialog::StartOver(Box::new(d)), now);
+                }
+            }
+            Act::StartAgain => self.open(Dialog::StartAgain, now),
+            Act::LeaveUnfinished => {
+                self.resume_left = true;
+                self.resume_password.clear();
             }
         }
     }
@@ -720,21 +771,61 @@ impl App {
 
         self.last_widgets = w::registry_take(ctx);
         self.prev_focus_kind = self.last_widgets.iter().find(|i| i.focused).map(|i| i.kind);
+        if let Some(s) = self.repaint_in.take() {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(s));
+        }
         // the numbers move while a job runs; otherwise the screen is still and nothing is drawn
         if self.snap.install.phase == Phase::Running {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 
+    /// The unfinished installation that Welcome offers to carry on.
+    pub fn offer(&self) -> Option<(Disk, Record)> {
+        if self.resume_left {
+            return None;
+        }
+        let fits = |k: &DriveKey| self.resume_pick.as_ref().is_none_or(|p| p == k);
+        self.snap.unfinished.iter().filter(|(k, _)| fits(k)).find_map(|(k, r)| Some((self.snap.disks.iter().find(|d| d.key() == *k)?.clone(), r.as_ref().ok()?.clone())))
+    }
+
+    /// It has to download first, and there is no connection.
+    pub fn offer_needs_network(&self, r: &Record) -> bool {
+        !r.done.iter().any(|(id, _)| id == "download") && self.snap.media.is_none() && !self.snap.net.ready()
+    }
+
     /// Steps the user is spared: moving on when a wait ends by itself.
     fn automatic(&mut self, now: f64) {
+        // an unfinished installation is offered on the first screen; a drive can take a few seconds to appear
+        if self.screen == Screen::Welcome {
+            let (first, last) = *self.disks_asked.get_or_insert_with(|| {
+                self.backend.send(Cmd::Disks);
+                (now, now)
+            });
+            if now - first < 30.0 {
+                if now - last >= 3.0 {
+                    self.disks_asked = Some((first, now));
+                    self.backend.send(Cmd::Disks);
+                }
+                self.repaint_in = Some(3.0);
+            }
+            if let Some((_, r)) = self.offer() {
+                // its password was typed with this layout, and is typed again now
+                if !self.layout_chosen && !r.keyboard.is_empty() && crate::keymap::find(&r.keyboard).is_some() {
+                    self.layout_chosen = true;
+                    if self.layout_id != r.keyboard {
+                        (self.layout_id, self.layout_dirty) = (r.keyboard.clone(), true);
+                    }
+                }
+            }
+        }
         match self.screen {
             Screen::Network if self.net_waiting => {
                 if self.snap.net.ready() {
                     // let "Connected" be seen for a moment, then carry on
                     if now - self.entered > 0.9 {
                         self.net_waiting = false;
-                        self.go(self.after_network(Screen::ThisPc));
+                        self.next();
                     }
                 } else if self.snap.net.phase == NetPhase::Offline || !matches!(self.snap.net.apple, Reach::Unknown | Reach::Checking | Reach::Ok) {
                     self.net_waiting = false;
@@ -983,6 +1074,7 @@ impl App {
                     let sha = self.agreed_sha256.clone().unwrap_or_default();
                     self.backend.log("info", format!("erasing {} ({}) was confirmed on the screen", disk.model, human_size(disk.size)));
                     let macos = self.chosen_layout().map(|l| l.macos);
+                    self.account_sent = false; // the password of an earlier attempt is gone
                     self.backend.send(Cmd::InstallStart { disk: *disk, licence_sha256: sha, macos, place: Place::Whole });
                     self.dialog = Dialog::None;
                     self.go(Screen::Account);
@@ -1040,10 +1132,39 @@ impl App {
                     let sha = self.agreed_sha256.clone().unwrap_or_default();
                     self.backend.log("info", format!("installing beside what is on {} ({}), into {} at byte {}, was confirmed on the screen", disk.model, human_size(disk.size), human_size(region.size), region.start));
                     let macos = layout.map(|l| l.macos);
+                    self.account_sent = false; // the password of an earlier attempt is gone
                     self.backend.send(Cmd::InstallStart { disk: *disk, licence_sha256: sha, macos, place: Place::Beside(region) });
                     self.dialog = Dialog::None;
                     self.go(Screen::Account);
                 } else if close {
+                    self.dialog = Dialog::None;
+                }
+            }
+            Dialog::StartAgain => {
+                let mut close = escape;
+                let mut go = false;
+                if !armed {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                w::modal(ctx, "startagain", "Start over?", 540.0, |ui| {
+                    let drive = self.snap.install.disk.as_ref().map(|d| format!("your {}", d.friendly())).unwrap_or_else(|| "the drive".into());
+                    let fetched = if self.snap.media.is_some() { "copied" } else { "downloaded" };
+                    let beside = if self.written_beside().1 { " Everything else on the drive stays as it is." } else { "" };
+                    w::para(ui, Type::Body, INK2, format!("What was {fetched} and finished on {drive} is thrown away.{beside} You then choose a drive and begin from the start."));
+                    buttons(ui, &mut |ui| {
+                        let r = w::button(ui, Btn::Primary, "Cancel", true);
+                        if self.take_focus("Cancel") {
+                            r.request_focus();
+                        }
+                        close |= r.clicked();
+                        go |= w::button(ui, Btn::Danger, "Start over", armed).clicked();
+                    });
+                });
+                if go {
+                    self.resume_left = true;
+                    self.act(Act::ChooseAgain, 0.0);
+                }
+                if go || close {
                     self.dialog = Dialog::None;
                 }
             }
@@ -1396,7 +1517,7 @@ pub fn bullet(ui: &mut Ui, s: &str) {
 }
 
 pub fn snapshot(b: &Backend) -> Snap {
-    b.state(|s| Snap { net: s.net.clone(), hw: s.hw.clone(), licence: s.licence.clone(), disks: s.disks.clone(), disks_loaded: s.disks_loaded, install: s.install.clone(), versions: s.versions.clone(), translator: s.translator.clone(), start_over: s.start_over.clone(), boot_move: s.boot_move.clone(), other: s.other.clone(), vendor: s.vendor.clone(), written: s.written.clone(), media: s.media.clone() })
+    b.state(|s| Snap { net: s.net.clone(), hw: s.hw.clone(), licence: s.licence.clone(), disks: s.disks.clone(), disks_loaded: s.disks_loaded, install: s.install.clone(), versions: s.versions.clone(), translator: s.translator.clone(), start_over: s.start_over.clone(), boot_move: s.boot_move.clone(), other: s.other.clone(), vendor: s.vendor.clone(), written: s.written.clone(), media: s.media.clone(), unfinished: s.unfinished.clone() })
 }
 
 /// The first letter as a capital, for a phrase that starts a line.

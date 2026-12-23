@@ -5,6 +5,7 @@
 use crate::app::{bullet, Act, App, Dialog, Foot, NetView, Screen};
 use crate::backend::Cmd;
 use crate::model::*;
+use crate::record::Record;
 use crate::theme::*;
 use crate::widgets::{self as w, Btn, Field, Mark, Tone};
 use egui::{pos2, vec2, Align, Layout, Rect, Sense, Stroke, StrokeKind, Ui};
@@ -15,6 +16,7 @@ const SEP: &str = "  /  ";
 impl App {
     pub fn headline(&self) -> &'static str {
         match self.screen {
+            Screen::Welcome if self.offer().is_some() => "Pick up where it stopped.",
             Screen::Welcome => "macOS 27, on a PC.",
             Screen::Network if self.snap.media.is_some() && !self.snap.net.ready() => "Internet is optional.",
             Screen::Network => "Get online.",
@@ -34,6 +36,19 @@ impl App {
     pub(crate) fn foot(&self) -> Foot {
         let s = &self.snap;
         match self.screen {
+            Screen::Welcome if self.offer().is_some() => {
+                let r = self.offer().unwrap().1;
+                let foot = Foot::default().link("Set up another drive", Act::LeaveUnfinished);
+                if r.keeps_failing() {
+                    // starting over is what is suggested, carrying on is still possible
+                    let on = if self.offer_needs_network(&r) { Act::Next } else { Act::CarryOn };
+                    foot.button(Btn::Plain, "Carry on", true, on).button(Btn::Primary, "Start over…", true, Act::StartOver)
+                } else if self.offer_needs_network(&r) {
+                    foot.button(Btn::Plain, "Start over…", true, Act::StartOver).button(Btn::Primary, "Connect", true, Act::Next)
+                } else {
+                    foot.button(Btn::Plain, "Start over…", true, Act::StartOver).button(Btn::Primary, "Carry on", true, Act::CarryOn)
+                }
+            }
             Screen::Welcome => Foot::default().link("Known limitations", Act::Limits).button(Btn::Primary, "Begin", true, Act::Next),
             Screen::Network => match &self.net_view {
                 NetView::Manual => Foot::default().back(true).button(Btn::Primary, "Use these settings", true, Act::NetApplyManual),
@@ -64,6 +79,7 @@ impl App {
                 Phase::Failed => {
                     let f = failure_words(s.install.failure.as_ref());
                     match f.3 {
+                        Act::Retry if s.install.keeps_failing => Foot::default().button(Btn::Plain, "Try again", true, Act::Retry).button(Btn::Primary, "Start over…", true, Act::StartAgain),
                         Act::ChooseAgain => Foot::default().button(Btn::Primary, f.2, true, Act::ChooseAgain),
                         _ => Foot::default().button(Btn::Plain, "Give up", true, Act::AskStop).button(Btn::Primary, f.2, true, Act::Retry),
                     }
@@ -77,7 +93,10 @@ impl App {
 
     pub(crate) fn body(&mut self, ui: &mut Ui) {
         match self.screen {
-            Screen::Welcome => self.welcome(ui),
+            Screen::Welcome => match self.offer() {
+                Some((d, r)) => self.unfinished(ui, &d, &r),
+                None => self.welcome(ui),
+            },
             Screen::Network => self.network(ui),
             Screen::ThisPc => self.this_pc(ui),
             Screen::Licence => self.licence(ui),
@@ -86,6 +105,74 @@ impl App {
             Screen::Install => self.install(ui),
             Screen::Done => self.done(ui),
         }
+    }
+
+    // ---- welcome, with an unfinished installation on a drive ----------------------------------------------
+    fn unfinished(&mut self, ui: &mut Ui, d: &Disk, r: &Record) {
+        w::text(ui, Type::Lead, INK, UNFINISHED);
+        let beside = if matches!(r.place, Place::Beside(_)) { " Everything else on the drive stays as it is." } else { "" };
+        w::para(ui, Type::Body, INK2, format!("{MACOS} on your {} was not finished. It can go on from where it stopped.{beside}", d.friendly()));
+        if r.keeps_failing() {
+            w::notice(ui, Tone::Warn, &format!("It stopped {} times at the same step.", r.tries), "Carrying on will probably stop there again. Starting over with an empty drive is more likely to work.", |_| {});
+        } else if self.offer_needs_network(r) {
+            w::notice(ui, Tone::Note, "It needs the internet to go on.", "macOS is not completely downloaded yet, and this PC is not connected. What was downloaded is kept.", |_| {});
+        }
+        if r.account {
+            let name = if r.full_name.is_empty() || r.full_name == r.user { r.user.clone() } else { format!("{} ({})", r.full_name, r.user) };
+            let e = if self.resume_tried { password_error(&self.resume_password) } else { None };
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = S20;
+                let f = Field::new("Password").password(!self.show_password).error(e).width(300.0).show(ui, &mut self.resume_password);
+                if self.take_focus("Password") {
+                    f.request_focus();
+                }
+                ui.vertical(|ui| {
+                    ui.add_space(S16);
+                    w::para(ui, Type::Small, INK2, format!("For {name}. An unfinished drive doesn’t keep it, so enter it once more. It is what you will log in with."));
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = S16;
+                w::tick(ui, &mut self.show_password, "Show the password");
+                let layout = crate::keymap::find(&self.layout_id).map(|l| l.name).unwrap_or("English (US)");
+                if w::link(ui, &format!("Keyboard: {layout}")).clicked() {
+                    self.kb_filter.clear();
+                    self.dialog = Dialog::Keyboard;
+                }
+            });
+        }
+        w::rule(ui);
+        let stages = crate::backend::fresh_stages(self.snap.media.is_some());
+        let done = stages.iter().filter(|s| r.done.iter().any(|(id, _)| id == s.id)).count();
+        let rest = if r.finishing { "Only the last step is missing. It takes a few seconds.".to_string() } else { format!("{done} of {} steps {} done. The rest usually takes {}.", stages.len(), if done == 1 { "is" } else { "are" }, human_duration(Estimator::typical_after(self.snap.hw.cpus, &r.done))) };
+        w::text(ui, Type::SysLabelBold, INK, rest);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for mut s in stages {
+                if let Some((_, secs)) = r.done.iter().find(|(id, _)| id == s.id) {
+                    (s.state, s.secs) = (StageState::Done, *secs);
+                } else if s.id == r.at {
+                    s.state = StageState::Active;
+                }
+                let (mark, right, estimate) = stage_row(&s, Phase::Idle);
+                w::check_row(ui, mark, s.title, &right, estimate);
+            }
+        });
+    }
+
+    pub(crate) fn carry_on(&mut self) {
+        let Some((d, r)) = self.offer() else { return };
+        self.resume_tried = true;
+        if self.offer_needs_network(&r) || r.account && password_error(&self.resume_password).is_some() {
+            self.focus_request = Some("Password");
+            return;
+        }
+        self.backend.log("info", format!("carrying on with the unfinished installation on {} was chosen on the screen", d.model));
+        self.resume_tried = false;
+        self.account_sent = r.account;
+        self.backend.send(Cmd::CarryOn(d, std::mem::take(&mut self.resume_password)));
+        // it was cut before there was a login: that is asked for now
+        self.go(if r.account { Screen::Install } else { Screen::Account });
     }
 
     // ---- welcome (6.1) -------------------------------------------------------------------------------------
@@ -105,6 +192,9 @@ impl App {
             let (r, _) = ui.allocate_exact_size(vec2(155.0, size.y.max(112.0)), Sense::hover());
             art.paint(ui, pos2(r.center().x - size.x / 2.0, r.center().y - size.y / 2.0), 2.0);
         });
+        if let Some((d, why)) = self.snap.unfinished.iter().filter(|_| !self.resume_left).find_map(|(k, r)| Some((self.snap.disks.iter().find(|d| d.key() == *k)?, *r.as_ref().err()?))) {
+            w::notice(ui, Tone::Note, &format!("There is an unfinished installation on your {}.", d.friendly()), why.text(), |_| {});
+        }
         // the one thing this screen asks: it sits near the top, where it is seen at every screen size
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = S8;
@@ -161,6 +251,7 @@ impl App {
                     }
                     if resp.clicked() {
                         self.layout_id = l.id.to_string();
+                        self.layout_chosen = true;
                         self.layout_dirty = true;
                     }
                 }
@@ -741,6 +832,7 @@ impl App {
         let mut picked: Option<Disk> = None;
         let mut start_over: Option<Disk> = None;
         let mut put_first: Option<Disk> = None;
+        let mut carry_on: Option<DriveKey> = None;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = S8;
             for d in &disks {
@@ -815,8 +907,20 @@ impl App {
                         });
                     });
                 }
-                if (d.is_unfinished() || d.stopped_beside()) && matches!(d.refusal, None | Some(Refusal::InUse)) && w::link(ui, "Start over…").clicked() {
-                    start_over = Some(d.clone());
+                if (d.is_unfinished() || d.stopped_beside()) && matches!(d.refusal, None | Some(Refusal::InUse)) {
+                    let found = self.snap.unfinished.iter().find(|(k, _)| *k == d.key()).map(|(_, r)| r.as_ref().err().copied());
+                    if let Some(Some(why)) = found {
+                        w::para(ui, Type::Small, INK2, why.text());
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = S16;
+                        if found == Some(None) && w::link(ui, "Carry on…").clicked() {
+                            carry_on = Some(d.key());
+                        }
+                        if w::link(ui, "Start over…").clicked() {
+                            start_over = Some(d.clone());
+                        }
+                    });
                 }
                 // an installation that is there already: which system the PC starts can be changed without installing
                 if d.loader && d.systems.iter().any(|s| s == "macOS (Anathema)") && w::link(ui, "Change which system starts first…").clicked() {
@@ -830,6 +934,10 @@ impl App {
         }
         if let Some(d) = picked {
             self.choose_disk(&d);
+        }
+        if carry_on.is_some() {
+            (self.resume_pick, self.resume_left) = (carry_on, false);
+            self.go(Screen::Welcome);
         }
         if let Some(d) = start_over {
             self.start_over_asked = false;
@@ -943,13 +1051,7 @@ impl App {
         } else {
             None
         };
-        let pw = if self.password.chars().count() < 4 {
-            Some("Use at least 4 characters.")
-        } else if self.password.chars().any(|c| c.is_control()) {
-            Some("That has a character the login window can’t take.")
-        } else {
-            None
-        };
+        let pw = password_error(&self.password);
         let again = (self.password != self.password2).then_some("The two passwords don’t match.");
         [name, user, pw, again]
     }
@@ -961,7 +1063,8 @@ impl App {
         }
         if !self.account_sent {
             self.account_sent = true;
-            self.backend.send(Cmd::InstallAccount(Account { full_name: self.full_name.trim().to_string(), user: self.user.clone(), password: self.password.clone(), keyboard: self.layout_id.clone() }));
+            self.backend.send(Cmd::InstallAccount(Account { full_name: self.full_name.trim().to_string(), user: self.user.clone(), password: std::mem::take(&mut self.password), keyboard: self.layout_id.clone() }));
+            self.password2.clear();
         }
         self.go(Screen::Install);
     }
@@ -1046,11 +1149,14 @@ impl App {
                         f.1 = t.into();
                     }
                 }
+                if i.keeps_failing && f.3 == Act::Retry {
+                    f.1 = "It has stopped at the same step several times, and will probably do so again. Start over with an empty drive. If that stops here too, open Details below and ask on the Anathema Discord.".into();
+                }
                 // what it did to the drive belongs with the reason, where it is seen. (A drive that was changed under us
                 // has its own sentence about that.)
                 let code = i.failure.as_ref().map_or("", |f| f.code.as_str());
                 let body = match code {
-                    "prepare-check" => f.1,
+                    "prepare-check" | "carry-on" => f.1,
                     "prepare" | "disk" | "write" => format!("{} {}", self.failed_note(), f.1),
                     _ => format!("{} {}", f.1, self.failed_note()),
                 };
@@ -1290,6 +1396,16 @@ pub fn stage_detail(st: &Stage) -> String {
 
 /// DESIGN.md 7.1: a failure as the plain message, the next step, the button and what the button does. The core's
 /// own text, hint and code go to Details, never into these.
+fn password_error(p: &str) -> Option<&'static str> {
+    if p.chars().count() < 4 {
+        Some("Use at least 4 characters.")
+    } else if p.chars().any(char::is_control) {
+        Some("That has a character the login window can’t take.")
+    } else {
+        None
+    }
+}
+
 pub fn failure_words(f: Option<&Failure>) -> (&'static str, String, &'static str, Act) {
     let code = f.map(|f| f.code.as_str()).unwrap_or("");
     match code {
@@ -1303,6 +1419,7 @@ pub fn failure_words(f: Option<&Failure>) -> (&'static str, String, &'static str
         "assets" | "translator" => ("This installer is missing some files it needs.", "Make the installer’s USB drive again from a fresh download.".into(), "Shut down", Act::PowerOff),
         "prepare-check" if f.is_some_and(|f| f.disk_erased) => ("The drive was removed or changed.", "It may already have been erased. Choose the drive again.".into(), "Choose another drive", Act::ChooseAgain),
         "prepare-check" => ("The drive was removed or changed.", "Nothing was erased. Choose the drive again.".into(), "Choose another drive", Act::ChooseAgain),
+        "carry-on" => ("The unfinished installation couldn’t be opened.", f.map(|f| f.text.trim_start_matches("The unfinished installation could not be opened: ")).map(upper_first).unwrap_or_default() + " Nothing on the drive was changed.", "Back", Act::ChooseAgain),
         "prepare" | "disk" | "write" => ("Writing to the drive didn’t finish.", "Try again. If it fails twice, choose another drive. Details say what happened.".into(), "Try again", Act::Retry),
         "" | "failed" | "aot" | "core" => ("It stopped before it finished.", "Try again. It picks up where it stopped.".into(), "Try again", Act::Retry),
         _ => ("Something went wrong.", "Try again. If it keeps happening, open Details below and ask on the Anathema Discord.".into(), "Try again", Act::Retry),

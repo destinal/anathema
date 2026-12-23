@@ -317,7 +317,7 @@ pub(crate) fn x86_fma() -> bool {
 }
 
 /// Builds every listed arm64-only binary with m27aot, several at a time. OUT/list.tsv names the ones that built;
-/// a build that already exists is kept, so an interrupted step resumes.
+/// a build that already exists and matches its checksum is kept, so an interrupted step resumes.
 /// `from` holds results of an earlier m27aot run (the same flat `<path>.x86` names), used instead of recompiling.
 pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()> {
     fs::create_dir_all(out)?;
@@ -670,7 +670,8 @@ fn try_alone(failed: Vec<String>, mut again: impl FnMut(&str) -> Result<()>) -> 
 fn one(tool: &Path, rt: &Path, how: How, rel: &str, src: &Loc, out: &Path, jobs: usize) -> Result<()> {
     let name = flat(rel);
     let bin = out.join(format!("{name}.x86"));
-    if bin.exists() {
+    let sum = out.join(format!("{name}.sum"));
+    if built(&bin, &sum) {
         return Ok(());
     }
     // m27aot reads a file: a program in a pack is copied out for it, and removed again after
@@ -682,7 +683,19 @@ fn one(tool: &Path, rt: &Path, how: How, rel: &str, src: &Loc, out: &Path, jobs:
     if let Some(c) = &copied {
         let _ = fs::remove_file(c);
     }
-    r
+    r?;
+    // on the drive first, then its checksum: after a power cut a program counts only when both are there and agree
+    fs::File::open(&bin)?.sync_all()?;
+    anathema_media::durable::write(&sum, sum_of(&bin)?.as_bytes())
+}
+
+fn sum_of(bin: &Path) -> Result<String> {
+    Ok(anathema_media::hash::sha256_reader(fs::File::open(bin)?, &mut |_| {})?.to_string())
+}
+
+/// Whether an earlier run finished this program and it is still what it was then.
+fn built(bin: &Path, sum: &Path) -> bool {
+    bin.exists() && fs::read_to_string(sum).is_ok_and(|want| sum_of(bin).is_ok_and(|have| have == want))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -968,6 +981,20 @@ mod tests {
         fs::remove_file(macos.join(COMPANION_PROGRAMS[1])).unwrap();
         assert!(companion_programs(&assets, "all").is_err());
         fs::remove_dir_all(&assets).unwrap();
+    }
+
+    #[test]
+    fn a_program_counts_only_with_its_checksum() {
+        let d = std::env::temp_dir().join(format!("anathema-built-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let (bin, sum) = (d.join("a.x86"), d.join("a.sum"));
+        fs::write(&bin, "program").unwrap();
+        assert!(!built(&bin, &sum), "its existence says nothing");
+        fs::write(&sum, sum_of(&bin).unwrap()).unwrap();
+        assert!(built(&bin, &sum));
+        fs::write(&bin, "progra\0").unwrap();
+        assert!(!built(&bin, &sum));
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
