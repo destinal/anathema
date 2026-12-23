@@ -130,7 +130,8 @@ fn isa(target: &str, fma3: bool) -> Result<OwnedTargetIsa, String> {
         b.enable(k).map_err(|e| format!("{k}: {e}"))?;
     }
     // the second body of units with fused operations in a loop (with_fma3): only entered where aot_fma3 is set. All
-    // its vectors are 128 bits wide, so it leaves no upper halves behind for SSE code to pay for
+    // its vectors are 128 bits wide, so it leaves no upper halves behind for SSE code to pay for. It is itself a mix of
+    // VEX and SSE instructions (Cranelift has no VEX form for all it uses): with_fma3 sees to clean upper halves
     if fma3 {
         for k in ["has_avx", "has_fma"] {
             b.enable(k).map_err(|e| format!("{k}: {e}"))?;
@@ -145,8 +146,13 @@ type Code = (Vec<u8>, u32, Vec<ModuleReloc>);
 /// and one address for both, so entries, tail calls and crash reports see one unit; exceptions go by arm64 addresses.
 fn with_fma3(plain: Code, fma3: Code, flag: DataId) -> Code {
     let align = plain.1.max(fma3.1);
-    // mov eax, [rip + aot_fma3] (rax is free at entry); test eax, eax; je plain; jmp over the filling, if there is any
-    let mut b = vec![0x8b, 0x05, 0, 0, 0, 0, 0x85, 0xc0, 0x0f, 0x84, 0, 0, 0, 0, 0x66, 0x90];
+    // mov eax, [rip + aot_fma3] (rax is free at entry); test eax, eax; je plain; vzeroupper; jmp over the filling.
+    // vzeroupper: Haswell and Broadwell take about 80 cycles for every change between VEX and SSE code while an upper half
+    // is in use, and this body changes dozens of times in a loop: 40 to 80 times slower for whoever comes in with one
+    // (256-bit code without vzeroupper before us, a state the kernel put back whole after a signal). No caller keeps
+    // anything there: a call may change all of it.
+    let mut b = vec![0x8b, 0x05, 0, 0, 0, 0, 0x85, 0xc0, 0x0f, 0x84, 0, 0, 0, 0, 0xc5, 0xf8, 0x77, 0xeb, 0];
+    const HEAD: usize = 19;
     let mut relocs = vec![ModuleReloc { offset: 2, kind: Reloc::X86PCRel4, name: ModuleRelocTarget::user(1, flag.as_u32()), addend: -4 }];
     let mut put = |b: &mut Vec<u8>, c: Code| {
         b.resize(b.len().next_multiple_of(align as usize), 0xcc);
@@ -164,9 +170,7 @@ fn with_fma3(plain: Code, fma3: Code, flag: DataId) -> Code {
     let fast = put(&mut b, fma3);
     let slow = put(&mut b, plain);
     b[10..14].copy_from_slice(&((slow - 14) as u32).to_le_bytes());
-    if fast > 16 {
-        b[14..16].copy_from_slice(&[0xeb, u8::try_from(fast - 16).unwrap()]);
-    }
+    b[HEAD - 1] = u8::try_from(fast - HEAD).unwrap();
     (b, align, relocs)
 }
 
@@ -4614,7 +4618,7 @@ mod string_bridge_tests {
         for code in if kind == "-DANY" { &["clif.o"][..] } else { &["lift.c", "clif.o"] } {
             for step in [
                 Command::new(&cc)
-                    .args(["--target=x86_64-linux-gnu", "-O2", "-w", "-ffp-contract=off", "-no-pie", "-Wl,--unresolved-symbols=ignore-all", &unit, &kind, "-I"])
+                    .args(["--target=x86_64-linux-gnu", "-O2", "-w", if *code == "clif.o" { "-DUPPER" } else { "-UUPPER" }, "-ffp-contract=off", "-no-pie", "-Wl,--unresolved-symbols=ignore-all", &unit, &kind, "-I"])
                     .arg(root.join("rt"))
                     .args([root.join("tests/fused/main.c"), dir.join(code)])
                     .args(["-lm", "-o"])
