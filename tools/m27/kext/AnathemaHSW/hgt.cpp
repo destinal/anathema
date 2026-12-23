@@ -105,11 +105,14 @@ void workarounds(Hgt *h)
 	wr(h, ARB_MODE, mDis(ARB_MODE_SWIZZLE));                // i915 may have left it on; programs that compute tiled addresses count on off
 	rmw(h, SQ_CHICKEN_MBC, 0, SQ_CHICKEN_MBC_SQINTMOB);     // WaCatErrorRejectionIssue
 	wr(h, PREDICATE_RESULT_2, 0);                           // GT2: no lower slice
-	wr(h, SCRATCH1, SCRATCH1_L3_ATOMICS_DISABLE);           // L3 atomics hang the chip (i915: "L3 caching of data atomics doesn't work")
+	wr(h, SCRATCH1, SCRATCH1_L3_ATOMICS_DISABLE);           // off until the level 3 cache has a part for data: without one they can take the whole PC down
 	wr(h, ROW_CHICKEN3, mEn(ROW3_L3_ATOMICS_DISABLE));
 	wr(h, L3SQCREG1, L3SQCREG1_VALUE);
 	wr(h, L3CNTLREG2, L3CNTLREG2_VALUE);
 	wr(h, L3CNTLREG3, L3CNTLREG3_VALUE);
+	// As Mesa's hasvk does on Linux for a split with such a part, which ours has. Without it every atomic goes to memory: t1_15_atomics took 1.9 s instead of 0.1
+	if (rd(h, L3CNTLREG2) == L3CNTLREG2_VALUE && rd(h, L3CNTLREG3) == L3CNTLREG3_VALUE) { wr(h, SCRATCH1, 0); wr(h, ROW_CHICKEN3, mDis(ROW3_L3_ATOMICS_DISABLE)); }
+	else LOG(h, "the level 3 cache keeps another split (%x %x): atomics stay slow", rd(h, L3CNTLREG2), rd(h, L3CNTLREG3));
 	rmw(h, FF_THREAD_MODE, FF_VS_REF_CNT_FFME, 0);          // WaVSRefCountFullforceMissDisable
 	wr(h, HALF_SLICE_CHICKEN3, mEn(SAMPLE_C_PERFORMANCE));
 	wr(h, CACHE_MODE_0, mDis(HIZ_RAW_STALL_OPT_DISABLE));
