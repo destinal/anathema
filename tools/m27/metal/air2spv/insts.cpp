@@ -691,6 +691,9 @@ Id Translator::instruction(Instruction *in)
 Id Translator::instructionRaw(Instruction *in)
 {
 	Type *t = in->getType();
+	auto laneIndex = [&](Value *x) { // a one-bit index is a bool here, and SPIR-V takes only integers
+		return x->getType()->isIntegerTy(1) ? b.op(spv::OpSelect, tU32, {value(x), b.cU32(1), b.cU32(0)}) : value(x);
+	};
 	switch (in->getOpcode()) {
 	case Instruction::Add: case Instruction::Sub: case Instruction::Mul:
 	case Instruction::Shl: case Instruction::LShr: case Instruction::AShr:
@@ -834,13 +837,13 @@ Id Translator::instructionRaw(Instruction *in)
 		Id v = value(in->getOperand(0));
 		if (auto *ci = dyn_cast<ConstantInt>(in->getOperand(1)))
 			return b.op(spv::OpCompositeExtract, mapType(t), {v, (uint32_t)ci->getZExtValue()});
-		return b.op(spv::OpVectorExtractDynamic, mapType(t), {v, value(in->getOperand(1))});
+		return b.op(spv::OpVectorExtractDynamic, mapType(t), {v, laneIndex(in->getOperand(1))});
 	}
 	case Instruction::InsertElement: {
 		Id v = value(in->getOperand(0)), e = value(in->getOperand(1));
 		if (auto *ci = dyn_cast<ConstantInt>(in->getOperand(2)))
 			return b.op(spv::OpCompositeInsert, mapType(t), {e, v, (uint32_t)ci->getZExtValue()});
-		return b.op(spv::OpVectorInsertDynamic, mapType(t), {v, e, value(in->getOperand(2))});
+		return b.op(spv::OpVectorInsertDynamic, mapType(t), {v, e, laneIndex(in->getOperand(2))});
 	}
 	case Instruction::ShuffleVector: {
 		auto *sv = llvm::cast<ShuffleVectorInst>(in);
