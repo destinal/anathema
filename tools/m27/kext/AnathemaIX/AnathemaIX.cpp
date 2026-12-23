@@ -54,6 +54,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/pci_quiet.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -1101,6 +1102,7 @@ void AnathemaIX::stop(IOService *provider) {
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (linkIrq) { linkIrq->disable(); workLoop->removeEventSource(linkIrq); linkIrq->release(); linkIrq = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
+    anaPCIQuiet(pci);
     if (pci) pci->close(this);
     hw.hw_addr = NULL;
     super::stop(provider);
