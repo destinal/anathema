@@ -168,7 +168,7 @@ fn kdk_ranged(cache: &Path, k: &Kdk, ix: &anathema_media::chunkindex::Index, tre
     let mut prog = ev::Progress::new("bytes");
     store.ensure(&plan, crate::fetch::FETCH_CONNECTIONS, &mut |a, b| prog.at(a, b))?;
     ev::log(format!("unpacking Kernel Debug Kit {}", k.build));
-    let r = extract::extract_indexed(store.clone(), ix, tree, &mut |_, _| {})?;
+    let r = extract::extract_indexed(store.clone(), ix, tree, &mut |_, _| {}).map_err(|e| crate::build::damaged_download(&dir, &cache.join(PREFETCHED), e))?;
     let st = store.stats();
     ev::log(format!("{} files from the KDK; downloaded {:.2} GB in {} requests", r.files, st.bytes as f64 / 1e9, st.requests));
     Ok(())

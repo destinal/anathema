@@ -1365,6 +1365,7 @@ pub fn failure_words(f: Option<&Failure>) -> (&'static str, String, &'static str
         "network" => ("You appear to be offline.", format!("Connect to the internet, then try again.{kept}"), "Try again", Act::Retry),
         "timeout" => ("This step is taking too long.", "Check your connection, then try again.".into(), "Try again", Act::Retry),
         "fetch" => ("macOS couldn’t be downloaded from Apple.", format!("Check your internet connection, then try again.{kept}"), "Try again", Act::Retry),
+        "damaged" => ("Part of the download was damaged.", "Try again: only the damaged part is downloaded again. If this keeps happening, the drive or this PC’s memory may be faulty.".into(), "Try again", Act::Retry),
         "space" => ("There isn’t enough free space.", "The drive is smaller than this installation needs. Choose another drive.".into(), "Choose another drive", Act::ChooseAgain),
         "assets" | "translator" => ("This installer is missing some files it needs.", "Make the installer’s USB drive again from a fresh download.".into(), "Try again", Act::Retry),
         "prepare-check" if f.is_some_and(|f| f.disk_erased) => ("The drive was removed or changed.", "It may already have been erased. Choose the drive again.".into(), "Choose another drive", Act::ChooseAgain),

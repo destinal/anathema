@@ -235,7 +235,7 @@ fn fetch(a: &Args) -> Result<i32> {
 }
 
 /// Written once every block the build reads is in the store: which file they are of, and the license that was accepted.
-const FETCHED: &str = "fetched";
+pub(crate) const FETCHED: &str = "fetched";
 
 fn fetched_text(identity: &str, license: &str) -> String {
     format!("build {BUILD}\nstore {identity}\nlicense {license}\n")
