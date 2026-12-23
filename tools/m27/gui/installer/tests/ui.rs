@@ -4,6 +4,7 @@
 use anathema_installer::app::{Dialog, Screen};
 use anathema_installer::backend::Cmd;
 use anathema_installer::model::*;
+use anathema_installer::record::Why;
 use anathema_installer::shots::Stage;
 use egui::Key;
 use std::sync::atomic::Ordering;
@@ -201,12 +202,12 @@ fn an_unfinished_installation_is_carried_on_after_the_pc_was_off() {
             files.extend(std::fs::read_dir(&p).unwrap().flatten().map(|e| e.path()));
         } else {
             let text = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned();
-            assert!(!text.contains("FAKEHASH") && !text.contains(PASSWORD), "{p:?}");
+            assert!(!text.contains("FAKEHASH") && !text.contains(&"c3".repeat(9)) && !text.contains(PASSWORD), "{p:?}");
             seen += 1;
         }
     }
     let kept = serde_json::to_string(&st.sim.record.lock().unwrap().as_ref().unwrap().0).unwrap();
-    assert!(kept.contains("\"user\"") && !kept.contains(PASSWORD) && !kept.contains("FAKEHASH"), "{seen} files, {kept}");
+    assert!(kept.contains("\"user\"") && !kept.contains(PASSWORD) && !kept.contains("FAKEHASH") && !kept.contains(&"c3".repeat(9)), "{seen} files, {kept}");
     // the next start: another installer on the same PC
     let again = anathema_installer::backend::Backend::new(st.sim.clone(), std::sync::Arc::new(|| {}));
     let wait = |what: &str, f: &dyn Fn(&State) -> bool| {
@@ -231,6 +232,76 @@ fn an_unfinished_installation_is_carried_on_after_the_pc_was_off() {
     });
     assert_eq!(st.sim.erased.load(Ordering::SeqCst), 1);
     assert!(st.sim.record.lock().unwrap().is_none() && !st.sim.build_area_is_there());
+    assert!(st.sim.login_put.load(Ordering::SeqCst), "the password went in at the end");
+}
+
+fn offered(scenario: &str) -> Stage {
+    let mut st = stage(scenario);
+    st.wait("the record", |s| !s.unfinished.is_empty()).unwrap();
+    st.step(vec![]);
+    st.step(vec![]);
+    st
+}
+
+/// The installer looks for an unfinished installation by itself, offers it on the first screen, and wants the password.
+#[test]
+fn an_unfinished_installation_is_offered_first_and_needs_its_password() {
+    let mut st = offered("speed=900,resume=unpack");
+    assert_eq!((st.app.screen, st.app.headline(), st.app.layout_id.as_str()), (Screen::Welcome, "Pick up where it stopped.", "gb"));
+    assert!(st.widget("Begin").is_none() && st.widget("Start over…").is_some());
+    st.click("Carry on");
+    assert_eq!(st.app.screen, Screen::Welcome, "without a password nothing starts");
+    assert!(st.app.backend.state(|s| s.install.phase == Phase::Idle));
+    assert!(st.click("Password"));
+    st.type_text(PASSWORD);
+    assert!(st.click("Carry on"));
+    assert_eq!(st.app.screen, Screen::Install);
+    st.wait("the end", |s| s.install.phase == Phase::Done).unwrap();
+    st.step(vec![]);
+    assert_eq!((st.app.screen, st.sim.erased.load(Ordering::SeqCst)), (Screen::Done, 0));
+    assert!(st.sim.login_put.load(Ordering::SeqCst) && !log_text(&st).contains(PASSWORD));
+}
+
+#[test]
+fn an_installation_cut_before_there_was_a_login_asks_for_one() {
+    let mut st = offered("speed=900,resume=login");
+    assert!(st.widget("Password").is_none());
+    st.click("Carry on");
+    assert_eq!(st.app.screen, Screen::Account);
+    for (field, text) in [("Full name", "Ada Lovelace"), ("Password", PASSWORD), ("Repeat password", PASSWORD)] {
+        assert!(st.click(field));
+        st.type_text(text);
+    }
+    assert!(st.click("Install"));
+    st.wait("the end", |s| s.install.phase == Phase::Done).unwrap();
+}
+
+/// What can go on without a connection does; what cannot says so and leads to the network screen and back.
+#[test]
+fn only_a_missing_download_needs_the_internet() {
+    let st = offered("resume=download,net=none");
+    assert!(st.widget("Carry on").is_none() && st.widget("Connect").is_some());
+    let mut st = offered("resume=unpack,net=none,speed=900");
+    assert!(st.click("Password"));
+    st.type_text(PASSWORD);
+    st.click("Carry on");
+    st.wait("the end", |s| s.install.phase == Phase::Done).unwrap();
+}
+
+#[test]
+fn an_installation_that_cannot_be_carried_on_says_why_and_the_normal_way_is_open() {
+    for (scenario, why) in [("resume=clone", Why::OtherDrive), ("resume=old", Why::OtherInstaller), ("resume=table", Why::TableChanged)] {
+        let mut st = offered(scenario);
+        assert_eq!(st.app.snap.unfinished[0].1, Err(why));
+        assert!(st.widget("Carry on").is_none() && st.widget("Begin").is_some(), "{scenario}");
+        st.click("Begin");
+        assert_ne!(st.app.screen, Screen::Welcome);
+    }
+    // and one that could be is left alone when the person wants another drive
+    let mut st = offered("resume=unpack");
+    st.click("Set up another drive");
+    st.step(vec![]);
+    assert!(st.widget("Begin").is_some() && st.sim.record.lock().unwrap().is_some());
 }
 
 /// The third failure in the same stage changes what is suggested; "Try again" never erases the drive a second time.
@@ -240,10 +311,12 @@ fn three_failures_in_the_same_stage_suggest_starting_over() {
     to_disk_screen(&mut st);
     confirm_and_fill_account(&mut st);
     for attempt in 1..=3 {
-        st.wait("the failure", |s| s.install.phase == Phase::Failed).unwrap();
+        // (an attempt can be over before anyone looks: the log is what counts them)
+        st.wait("the failure", |s| s.install.phase == Phase::Failed && s.log.lines.iter().filter(|l| l.text.starts_with("installation failed in")).count() == attempt).unwrap();
         assert_eq!(st.app.backend.state(|s| s.install.keeps_failing), attempt == 3, "attempt {attempt}");
-        st.app.backend.send(Cmd::InstallRetry);
-        st.wait("the next attempt", |s| s.install.phase == Phase::Running).unwrap();
+        if attempt < 3 {
+            st.app.backend.send(Cmd::InstallRetry);
+        }
     }
     assert_eq!(st.sim.erased.load(Ordering::SeqCst), 1);
 }

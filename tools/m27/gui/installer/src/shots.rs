@@ -431,6 +431,48 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.app.backend.send(Cmd::EraseUnfinished(d));
         st.wait("the erase", |s| matches!(s.start_over, StartOver::Done(_)))
     })?;
+    // an installation that was cut short: Welcome offers to carry it on
+    for (name, scenario) in [("02a-unfinished", "resume=unpack"), ("02b-unfinished-no-login-yet", "resume=login"), ("02c-unfinished-offline", "resume=download,net=none"), ("02d-unfinished-keeps-failing", "resume=failing"), ("02e-unfinished-last-step", "resume=last"), ("02f-unfinished-copy", "resume=clone"), ("02g-unfinished-other-installer", "resume=old")] {
+        shot(name, scenario, &|st| {
+            if !scenario.contains("net=none") {
+                online(st)?;
+            } else {
+                st.wait("no connection", |s| s.net.phase == NetPhase::Offline)?;
+            }
+            st.wait("the record", |s| !s.unfinished.is_empty())
+        })?;
+    }
+    shot("02h-unfinished-short-password", "resume=unpack", &|st| {
+        online(st)?;
+        st.wait("the record", |s| !s.unfinished.is_empty())?;
+        st.app.resume_password = "ada".into();
+        st.app.resume_tried = true;
+        Ok(())
+    })?;
+    shot("20l-disk-unfinished-refused", "resume=table", &|st| pick(st, "sdb").map(|_| ()))?;
+    shot("20m-disk-unfinished-carry-on", "resume=unpack", &|st| pick(st, "sdb").map(|_| ()))?;
+    shot("25b-carried-on", "resume=unpack,speed=100", &|st| {
+        online(st)?;
+        st.wait("the record", |s| !s.unfinished.is_empty())?;
+        st.step(vec![]);
+        st.app.resume_password = "analytical".into();
+        st.app.act(crate::app::Act::CarryOn, 0.0);
+        st.wait("the work", |s| s.install.stages.iter().any(|x| x.id == "translate" && x.state == StageState::Active))
+    })?;
+    for (name, dialog) in [("28b-keeps-failing", false), ("28c-start-over", true)] {
+        shot(name, "resume=failing,speed=900,fail=aot", &|st| {
+            online(st)?;
+            st.wait("the record", |s| !s.unfinished.is_empty())?;
+            st.step(vec![]);
+            st.app.resume_password = "analytical".into();
+            st.app.act(crate::app::Act::CarryOn, 0.0);
+            st.wait("the failure", |s| s.install.phase == Phase::Failed)?;
+            if dialog {
+                st.app.dialog = Dialog::StartAgain;
+            }
+            Ok(())
+        })?;
+    }
     shot("20i-disk-damaged", "damaged", &|st| pick(st, "sdb").map(|_| ()))?;
     shot("20j-disk-unrecognised", "unrecognised", &|st| pick(st, "sdb").map(|_| ()))?;
     shot("20k-disk-unrecognised-confirm", "unrecognised", &|st| {

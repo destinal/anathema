@@ -2,7 +2,7 @@
 //! the root, write the APFS image, link the kernel collection and lay out the EFI partition. Each step leaves a
 //! stamp in OUT/.done and is skipped on the next run while its inputs are the same.
 
-use crate::{direct, ev, fail, fetch, kc, payload, root, Args};
+use crate::{direct, ev, fail, fetch, kc, login, payload, root, Args};
 use anathema_media::{apfs_tree, apfs_tree_write, durable, m27};
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -151,12 +151,12 @@ fn executable(name: &str) -> String {
 }
 
 /// The volume's tree from the host tree. Never a time read off the host, with or without --deterministic.
-fn host_tree(tree: &Path, manifest: &str) -> Result<(apfs_tree_write::Tree, apfs_tree::LoadStats)> {
+pub(crate) fn host_tree(tree: &Path, manifest: &str) -> Result<(apfs_tree_write::Tree, apfs_tree::LoadStats)> {
     apfs_tree::load_pinned(tree, &apfs_tree::parse_manifest(manifest)?, Some(BUILD_TIME_NS))
 }
 
 /// The volume's identifiers and times: derived from the account and build, or the fixed test ones.
-fn volume_opts(account_stamp: &str, deterministic: bool, size: u64) -> apfs_tree_write::Opts {
+pub(crate) fn volume_opts(account_stamp: &str, deterministic: bool, size: u64) -> apfs_tree_write::Opts {
     let id = |what: &str, test: [u8; 16]| if deterministic { test } else { derived_uuid(account_stamp, what) };
     apfs_tree_write::Opts {
         size: Some(size),
@@ -502,6 +502,9 @@ pub fn run(a: &Args) -> Result<()> {
 
     // the steps from here on put the account into the system; the ones before neither read it nor depend on it
     let (account, account_stamp) = stored()?;
+    // --password-last: the volume gets a stand-in, and OUT/login-place.json says where the real bytes belong
+    let last = a.flag("password-last");
+    let (account, account_stamp) = if last { login::stand_in(&account, &ctx.out)? } else { (account, account_stamp) };
     let user = account.user.clone();
     let tree = ctx.out.join("tree");
     let manifest = ctx.out.join("manifest.jsonl");
@@ -679,6 +682,11 @@ pub fn run(a: &Args) -> Result<()> {
                 r
             }
         };
+        if last {
+            let place = login::find(target.as_deref().unwrap_or(&apfs), &user)?;
+            durable::write(&ctx.out.join(login::PLACE), place.text().as_bytes())?;
+            ev::log("the account has a stand-in for its password; the real one goes in when the drive is finished");
+        }
         // the writer allocates linearly: everything from here to the end of the container is free space
         let used = ctx.out.join("apfs.used");
         let used_part = ctx.out.join("apfs.used.part");

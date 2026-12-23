@@ -285,8 +285,8 @@ impl Platform for Linux {
     fn write_system(&self, target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + Sync), note: Note) -> Result<(), String> {
         target::write_system(target, out, progress, note)
     }
-    fn finish_target(&self, target: &Target, ok: bool, note: Note) -> Result<(), String> {
-        target::finish(target, ok, note)
+    fn finish_target(&self, target: &Target, login: Option<&Login>, note: Note) -> Result<(), String> {
+        target::finish(target, login, note)
     }
     fn let_go(&self, _target: &Target, note: Note) {
         note("letting go of the drive; what is on it stays as it is");

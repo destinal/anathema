@@ -4,6 +4,7 @@
 use super::disks::{self, part_name};
 use crate::efi;
 use crate::gpt::{self, *};
+use crate::login::{self, Login};
 use crate::model::*;
 use crate::platform::{DriveError, Note, Target};
 use crate::record::{self, Record};
@@ -975,9 +976,9 @@ fn name_loader(drives: &dyn Drives, target: &Target, note: Note) -> Result<(), S
     Ok(())
 }
 
-/// Unmounts and destroys the build area. With `ok`, also gives the partitions their real types, which is what
-/// makes the drive bootable: until here nothing on it claimed to be.
-pub fn finish(target: &Target, ok: bool, note: Note) -> Result<(), String> {
+/// Unmounts and destroys the build area. With `login` (everything is on the drive), also gives the partitions their real
+/// types, which is what makes the drive bootable: until here nothing on it claimed to be.
+pub fn finish(target: &Target, login: Option<&Login>, note: Note) -> Result<(), String> {
     *BOOT_ENTRY.lock().unwrap() = None;
     unsafe { libc::sync() };
     let mut first_error = None;
@@ -995,7 +996,7 @@ pub fn finish(target: &Target, ok: bool, note: Note) -> Result<(), String> {
         keep(run("umount", &[WORK]).or_else(|_| run("umount", &["-l", WORK])));
     }
     let _ = dm(DM_DEV_REMOVE, DM_VOLUME, &[]);
-    let finished = finish_on(&ThisPc, target, ok, note);
+    let finished = finish_on(&ThisPc, target, login, note);
     match first_error {
         Some(e) => Err(e),
         None => finished,
@@ -1039,7 +1040,7 @@ fn final_table(target: &Target, now: &Table) -> Result<Table, String> {
 
 /// The part of `finish` that writes to the drive. Since `prepare` the drive was let go of and hours have passed: it is
 /// opened by name once more, so it is made sure once more that this is the same one.
-fn finish_on(drives: &dyn Drives, target: &Target, ok: bool, note: Note) -> Result<(), String> {
+fn finish_on(drives: &dyn Drives, target: &Target, login: Option<&Login>, note: Note) -> Result<(), String> {
     let mut first_error = None;
     let mut keep = |r: Result<(), String>| {
         if let Err(e) = r {
@@ -1052,14 +1053,18 @@ fn finish_on(drives: &dyn Drives, target: &Target, ok: bool, note: Note) -> Resu
     let ours = |i: usize| before.used().into_iter().find(|e| e.unique == target.unique[i]);
     let (start, len) = target.build;
     let record = (start + len - record::AREA, record::AREA);
-    if !ok {
+    let Some(login) = login else {
         if ours(2).is_none() {
             return Err("the build area's partition is not in the table any more".into());
         }
         give_back(&dev, target.build, note);
         // nothing there looks like a file system or an installation that could be carried on
         keep(zero(&dev, start, 4 * MIB).and_then(|_| zero(&dev, record.0, record.1)).and_then(|_| dev.sync_all().map_err(err("flushing"))));
-    } else {
+        let _ = dev.sync_all();
+        unsafe { libc::sync() };
+        return first_error.map_or(Ok(()), Err);
+    };
+    {
         note("marking the drive bootable");
         let (Some(esp), Some(mac)) = (ours(0), ours(1)) else {
             return Err("the boot or macOS partition is not in the table any more".into());
@@ -1084,8 +1089,18 @@ fn finish_on(drives: &dyn Drives, target: &Target, ok: bool, note: Note) -> Resu
             // a few megabytes at the front, so nothing there looks like a file system
             keep(zero(&dev, start, 4 * MIB).and_then(|_| dev.sync_all().map_err(err("flushing"))));
         }
-        // only a drive whose final table is written and flushed gets a loader a firmware can find
-        let named = if written.is_ok() { name_loader(drives, target, note) } else { Ok(()) };
+        // Only a drive whose final table is written and flushed gets a loader a firmware can find. The password goes in
+        // right before that and no earlier: from then on this is a finished installation, which has it like any other.
+        let macos = mac.first * SECTOR;
+        let named = if written.is_ok() {
+            let r = login.put(&dev, macos).and_then(|_| name_loader(drives, target, note));
+            if r.is_err() {
+                let _ = login.take_back(&dev, macos);
+            }
+            r
+        } else {
+            Ok(())
+        };
         let loader_in_place = written.is_ok() && named.is_ok();
         if loader_in_place {
             keep(zero(&dev, record.0, record.1).and_then(|_| dev.sync_all().map_err(err("flushing"))));
@@ -1440,9 +1455,10 @@ mod tests {
             for ok in [true, false] {
                 let disk = chosen();
                 let b = Bench::new(&format!("finish-{name}-{ok}"), &disk, other);
+                let login = login::tests::record(&File::options().write(true).open(b.dir.join("sdx")).unwrap(), MIB, MIB);
                 let (mine, theirs) = (b.state("sdx"), b.state("other"));
                 b.swap();
-                let e = finish_on(&b, &target(&disk), ok, &|_| {}).expect_err(name);
+                let e = finish_on(&b, &target(&disk), ok.then_some(&login), &|_| {}).expect_err(name);
                 assert!(e.contains("the drive changed while it was being installed to"), "{name}: {e}");
                 assert!(b.state("gone") == mine && b.state("sdx") == theirs, "{name}: something was written");
             }
@@ -1450,7 +1466,7 @@ mod tests {
         // and the drive that stayed is accepted
         let disk = chosen();
         let b = Bench::new("finish-same", &disk, ("6", SIZE, "S1"));
-        assert_eq!(finish_on(&b, &target(&disk), false, &|_| {}), Ok(()));
+        assert_eq!(finish_on(&b, &target(&disk), None, &|_| {}), Ok(()));
     }
 
     /// The build area holds the whole installation until the final table is on the drive: a table that cannot be made (or a
@@ -1475,15 +1491,18 @@ mod tests {
             f.write_all_at(&back, (sectors - 33) * SECTOR).unwrap();
             let at = good[2].first * SECTOR + MIB;
             f.write_all_at(b"the installation", at).unwrap();
+            let macos = good[1].first * SECTOR;
+            let login = login::tests::record(&f, macos, MIB);
             let mut target = target(&disk);
             if final_table_works {
                 let now = read_table(&f, sectors).unwrap();
                 target.tables = [record::table_sum(&now), record::table_sum(&final_table(&target, &now).unwrap())];
             }
-            let rec = Record { format: record::FORMAT, installer: "i".into(), macos_build: BUILD.into(), serial: disk.serial.clone(), model: disk.model.clone(), size: SIZE, tables: target.tables.to_vec(), unique: UNIQUE, numbers: [1, 2, 3], layout: l, place: Place::Whole, license: String::new(), keyboard: String::new(), user: String::new(), full_name: String::new(), account: false, done: vec![], at: "write".into(), tries: 1, finishing: true };
+            let rec = Record { format: record::FORMAT, installer: "i".into(), macos_build: BUILD.into(), serial: disk.serial.clone(), model: disk.model.clone(), size: SIZE, tables: target.tables.to_vec(), unique: UNIQUE, numbers: [1, 2, 3], layout: l, place: Place::Whole, license: String::new(), keyboard: String::new(), user: String::new(), full_name: String::new(), account: false, done: vec![], at: "write".into(), tries: 1, finishing: true, login: None };
             write_record_on(&b, &target, &rec, 1).unwrap();
             // (there is no boot partition to mount here, so it always ends with an error)
-            let e = finish_on(&b, &target, true, &|_| {}).unwrap_err();
+            let e = finish_on(&b, &target, Some(&login), &|_| {}).unwrap_err();
+            assert!(!login::tests::read(&f, macos, &login).1.contains(&login::tests::ENTROPY[0]), "a drive without a loader keeps nothing of the password");
             let mut got = [0u8; 16];
             f.read_exact_at(&mut got, at).unwrap();
             assert_eq!(read_table(&f, sectors).unwrap().used().len(), if final_table_works { 2 } else { 3 });
@@ -1507,7 +1526,7 @@ mod tests {
                 assert_eq!(found.check(&disk, &table, "i", BUILD), Ok(()));
                 let again = target_of(&disk, &found, &table).unwrap();
                 assert_eq!((again.build, &again.tables[1]), (target.build, &target.tables[1]));
-                assert_eq!([finish_on(&b, &again, true, &|_| {}).unwrap_err(), e].map(|e| e.ends_with("1 did not appear")), [true; 2], "only the loader is missing");
+                assert_eq!([finish_on(&b, &again, Some(&login), &|_| {}).unwrap_err(), e].map(|e| e.ends_with("1 did not appear")), [true; 2], "only the loader is missing");
             }
         }
     }

@@ -50,6 +50,9 @@ pub struct Record {
     pub tries: u32,
     /// everything is on the drive and checked: only the last step is left
     pub finishing: bool,
+    /// for that step: where the password belongs on the macOS partition (not what goes there)
+    #[serde(default)]
+    pub login: Option<crate::login::Place>,
 }
 
 /// Why an unfinished installation cannot be carried on.
@@ -141,8 +144,9 @@ impl Record {
     pub fn again(&mut self) {
         self.tries += 1;
     }
+    /// Not for the download: what stops that is the connection, and starting over would only throw away what is there.
     pub fn keeps_failing(&self) -> bool {
-        self.tries >= TRIES
+        self.tries >= TRIES && self.at != "download"
     }
 }
 
@@ -173,7 +177,7 @@ mod tests {
         Disk { id: "sdx".into(), model: "T".into(), serial: "S1".into(), size: SECTORS * 512, bus: Bus::Sata, rotational: false, table: "GPT".into(), parts: vec![], systems: vec![], refusal: None, generation: "5".into(), loader: false, unrecognised: false }
     }
     fn record() -> Record {
-        Record { format: FORMAT, installer: "i1".into(), macos_build: "26C62".into(), serial: "S1".into(), model: "T".into(), size: SECTORS * 512, tables: vec![table_sum(&table(4095))], unique: [[1; 16], [2; 16], [3; 16]], numbers: [1, 2, 3], layout: Layout { esp: GIB, macos: GIB, scratch: GIB }, place: Place::Whole, license: "l".into(), keyboard: "us".into(), user: "ada".into(), full_name: "Ada".into(), account: true, done: vec![("prepare".into(), 2.5)], at: "download".into(), tries: 1, finishing: false }
+        Record { format: FORMAT, installer: "i1".into(), macos_build: "26C62".into(), serial: "S1".into(), model: "T".into(), size: SECTORS * 512, tables: vec![table_sum(&table(4095))], unique: [[1; 16], [2; 16], [3; 16]], numbers: [1, 2, 3], layout: Layout { esp: GIB, macos: GIB, scratch: GIB }, place: Place::Whole, license: "l".into(), keyboard: "us".into(), user: "ada".into(), full_name: "Ada".into(), account: true, done: vec![("prepare".into(), 2.5)], at: "download".into(), tries: 1, finishing: false, login: None }
     }
 
     /// The write of the second record is cut after every possible number of bytes: always one of the two is found, whole.
@@ -232,9 +236,15 @@ mod tests {
             r.again();
             r.reached("prepare");
             r.reached("download");
-            assert_eq!((r.tries, r.keeps_failing()), (tries, tries == 3));
+            assert_eq!((r.tries, r.keeps_failing()), (tries, false), "the download");
         }
         r.reached("unpack");
         assert_eq!((r.at.as_str(), r.tries), ("unpack", 1), "it got further");
+        for tries in [2, 3] {
+            r.again();
+            r.reached("download");
+            r.reached("unpack");
+            assert_eq!((r.tries, r.keeps_failing()), (tries, tries == 3));
+        }
     }
 }

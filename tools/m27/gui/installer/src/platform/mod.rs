@@ -2,6 +2,7 @@
 //! (real disks, real network), `sim` is a desktop stand-in for design work and tests, driven by a scenario.
 
 use crate::core::CoreCmd;
+use crate::login::Login;
 use crate::model::*;
 use crate::record::{Record, Why};
 use std::path::{Path, PathBuf};
@@ -200,8 +201,9 @@ pub trait Platform: Send + Sync {
     fn scratch_used(&self, target: &Target) -> u64;
     /// Puts the finished volume and boot files (the core's `out` folder) onto the disk.
     fn write_system(&self, target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + Sync), note: Note) -> Result<(), String>;
-    /// Unmounts and destroys the build area. With `ok`, also marks the partitions bootable.
-    fn finish_target(&self, target: &Target, ok: bool, note: Note) -> Result<(), String>;
+    /// Unmounts and destroys the build area. With `login`, everything is on the drive: the partitions are marked bootable,
+    /// the password goes into the user record and the loader gets its name.
+    fn finish_target(&self, target: &Target, login: Option<&Login>, note: Note) -> Result<(), String>;
     /// Lets go of the target drive without changing anything on it: everything is flushed and unmounted, for a PC that is
     /// about to be switched off or restarted with the installation unfinished.
     fn let_go(&self, target: &Target, note: Note);

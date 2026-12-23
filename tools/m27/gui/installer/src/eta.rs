@@ -179,6 +179,11 @@ impl Estimator {
     }
 
     /// Before anything runs: what a PC with this many threads usually needs.
+    /// What an installation usually still needs when these stages are behind it.
+    pub fn typical_after(threads: usize, done: &[(String, f64)]) -> f64 {
+        let e = Estimator::new(threads);
+        STAGES.iter().filter(|s| !done.iter().any(|(id, _)| id == s.id)).map(|s| e.scaled(s)).sum()
+    }
     pub fn typical(threads: usize) -> f64 {
         let e = Estimator::new(threads);
         STAGES.iter().map(|s| e.scaled(s)).sum()

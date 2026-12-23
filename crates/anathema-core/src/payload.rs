@@ -216,8 +216,10 @@ fn resign(len: u64, read: &mut dyn FnMut(u64, &mut [u8]) -> Result<()>) -> Resul
 
 const KC_KEY: [u8; 11] = [0x7D, 0x89, 0x52, 0x23, 0xD2, 0xBC, 0xDD, 0xEA, 0xA3, 0xB9, 0x1F];
 const ITERATIONS: u32 = 45454;
+pub const SALT: usize = 32;
+pub const ENTROPY: usize = 128;
 
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub fn random<const N: usize>() -> Result<[u8; N]> {
     let mut b = [0u8; N];
     getrandom::getrandom(&mut b).map_err(|e| anyhow::anyhow!("random: {e}"))?;
     Ok(b)
@@ -282,27 +284,22 @@ pub fn credentials(file: &Path, user: &str, full_name: &str, password: &str, aut
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
     fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-    let old: Option<Vec<u8>> = fs::read(file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| unbase64(v["salt"].as_str()?)).filter(|s| s.len() == 32);
+    let old: Option<Vec<u8>> = fs::read(file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| unbase64(v["salt"].as_str()?)).filter(|s| s.len() == SALT);
     let salt = match old {
         Some(s) => s,
-        None => random::<32>()?.to_vec(),
+        None => random::<SALT>()?.to_vec(),
     };
-    let shadow = dict([(
-        "SALTED-SHA512-PBKDF2",
-        dict([
-            ("entropy", Value::Data(pbkdf2_sha512(password.as_bytes(), &salt, ITERATIONS, 128))),
-            ("iterations", Value::Integer((ITERATIONS as u64).into())),
-            ("salt", Value::Data(salt.clone())),
-        ]),
-    )]);
+    let entropy = pbkdf2_sha512(password.as_bytes(), &salt, ITERATIONS, ENTROPY);
     let account = Account {
         user: user.to_string(),
         full_name: full_name.trim().to_string(),
-        shd: base64(&bplist(&shadow)?),
+        shd: shadow(&salt, &entropy)?,
         kcpassword: autologin.then(|| kcpassword(password.as_bytes())),
     };
     let stamp = account_stamp(&account);
-    let text = serde_json::json!({"user": account.user, "full_name": account.full_name, "salt": base64(&salt), "shd": account.shd, "kcpassword": account.kcpassword.as_deref().map(base64), "stamp": stamp});
+    let text = serde_json::json!({"user": account.user, "full_name": account.full_name, "salt": base64(&salt), "shd": account.shd, "kcpassword": account.kcpassword.as_deref().map(base64), "stamp": stamp,
+        // for whoever puts them into a volume built with --password-last
+        "last": {"salt": hex(&salt), "entropy": hex(&entropy)}});
     anathema_media::durable::write_private(file, text.to_string().as_bytes())?;
     Ok((account, stamp))
 }
@@ -320,14 +317,27 @@ pub fn stored_account(file: &Path) -> Option<(Account, String)> {
     (stamp == text("stamp")?).then_some((account, stamp))
 }
 
-fn account_stamp(a: &Account) -> String {
+/// The blob macOS keeps for a password, in base64.
+pub fn shadow(salt: &[u8], entropy: &[u8]) -> Result<String> {
+    let v = dict([(
+        "SALTED-SHA512-PBKDF2",
+        dict([("entropy", Value::Data(entropy.to_vec())), ("iterations", Value::Integer((ITERATIONS as u64).into())), ("salt", Value::Data(salt.to_vec()))]),
+    )]);
+    Ok(base64(&bplist(&v)?))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn account_stamp(a: &Account) -> String {
     // the stamp of an account without a full name is what it was before there were full names
     let named = if a.full_name.is_empty() { String::new() } else { format!(" {}", a.full_name) };
     let digest = Sha256::digest(format!("{} {} {}{named}", a.user, a.kcpassword.is_some(), a.shd));
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-fn unbase64(s: &str) -> Option<Vec<u8>> {
+pub fn unbase64(s: &str) -> Option<Vec<u8>> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.decode(s).ok()
 }

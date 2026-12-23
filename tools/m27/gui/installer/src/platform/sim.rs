@@ -2,6 +2,7 @@
 //! as its scenario says and runs the fake core (src/bin/anathema-fake-core.rs), a replayed event stream.
 
 use super::*;
+use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -57,6 +58,10 @@ pub struct Scenario {
     pub room: bool,
     /// the second drive holds an unfinished installation of ours, and a blank USB drive is plugged in
     pub unfinished: bool,
+    /// the second drive holds an unfinished installation with a record: `resume=unpack` was cut there, `login` before there
+    /// was one, `failing` stopped three times, `last` lacks the last step, `beside` lies next to other things; `clone`,
+    /// `old` and `table` are refused
+    pub resume: String,
     /// the second drive holds a finished installation of ours whose boot partition cannot be read
     pub damaged: bool,
     pub blank_usb: bool,
@@ -72,7 +77,7 @@ pub struct Scenario {
 
 impl Default for Scenario {
     fn default() -> Self {
-        Scenario { boot_entry: String::new(), net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false, room: false, unfinished: false, damaged: false, blank_usb: false, unrecognised: false, no_stick: false, media: false, slow_join: false }
+        Scenario { boot_entry: String::new(), net: SimNet::Wired, no_disks: false, speed: 60.0, fail: None, prepare: String::new(), battery: false, weak_pc: false, new_cpu: false, leak: false, side_by_side: false, hot: false, no_pack: false, slow_scan: false, room: false, unfinished: false, resume: String::new(), damaged: false, blank_usb: false, unrecognised: false, no_stick: false, media: false, slow_join: false }
     }
 }
 
@@ -113,6 +118,7 @@ impl Scenario {
                 "nopack" => sc.no_pack = true,
                 "room" => sc.room = true,
                 "unfinished" => sc.unfinished = true,
+                "resume" => sc.resume = v.to_string(),
                 "damaged" => sc.damaged = true,
                 "unrecognised" => sc.unrecognised = true,
                 "blankusb" => sc.blank_usb = true,
@@ -144,7 +150,12 @@ pub struct Sim {
     pub speed: std::sync::atomic::AtomicUsize,
     /// the record on the simulated drive
     pub record: Mutex<Option<(Record, u64)>>,
+    /// the last `finish_target` had the password's bytes
+    pub login_put: AtomicBool,
 }
+
+/// the text the fake core shows
+const LICENCE: &str = include_str!("../../../../../../apps/shared/mock/license.txt");
 
 impl Sim {
     pub fn new(sc: Scenario) -> Sim {
@@ -152,7 +163,11 @@ impl Sim {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("anathema-installer-sim-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::create_dir_all(&dir);
-        Sim { sc, wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), beside: std::sync::atomic::AtomicUsize::new(0), unfinished_erased: std::sync::atomic::AtomicUsize::new(0), saved_logs: Mutex::new(Vec::new()), speed: std::sync::atomic::AtomicUsize::new(100), record: Mutex::new(None) }
+        let sim = Sim { sc, wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), beside: std::sync::atomic::AtomicUsize::new(0), unfinished_erased: std::sync::atomic::AtomicUsize::new(0), saved_logs: Mutex::new(Vec::new()), speed: std::sync::atomic::AtomicUsize::new(100), record: Mutex::new(None), login_put: AtomicBool::new(false) };
+        if !sim.sc.resume.is_empty() {
+            sim.preset();
+        }
+        sim
     }
     fn pause(&self, secs: f64) {
         // the UI's waiting states should be seen, but tests should not crawl
@@ -281,6 +296,31 @@ fn demo_wifi() -> Vec<WifiNet> {
         n("Müller WLAN", 33, WifiSecurity::Psk),
         n("DIRECT-9c-HP OfficeJet", 21, WifiSecurity::Psk),
     ]
+}
+
+impl Sim {
+    /// What an installation that was cut short would have left on the second drive.
+    fn preset(&self) {
+        let d = &demo_disks()[2];
+        let at = match self.sc.resume.as_str() {
+            "login" | "download" => "download",
+            "failing" => "translate",
+            "last" => "write",
+            _ => "unpack",
+        };
+        let secs = [2.0, 1123.0, 583.0, 914.0, 121.0, 263.0, 38.0, 9.0];
+        let before = crate::eta::STAGES.iter().position(|s| s.id == at).unwrap();
+        let done = crate::eta::STAGES.iter().zip(secs).take(before).map(|(s, t)| (s.id.to_string(), t)).collect();
+        let account = self.sc.resume != "login";
+        let text = |s: &str| if account { s.to_string() } else { String::new() };
+        let r = Record {
+            format: crate::record::FORMAT, installer: self.versions().id(), macos_build: BUILD.into(), serial: d.serial.clone(), model: d.model.clone(), size: d.size, tables: vec!["now".into()],
+            unique: [[1; 16], [2; 16], [3; 16]], numbers: [1, 2, 3], layout: layout_with(d.size, None).unwrap(), place: Place::Whole, license: Sha256::digest(LICENCE.as_bytes()).iter().map(|b| format!("{b:02x}")).collect(), keyboard: text("gb"), user: text("ada"), full_name: text("Ada Lovelace"),
+            account, done, at: at.into(), tries: if self.sc.resume == "failing" { 3 } else { 1 }, finishing: at == "write",
+            login: (at == "write").then(|| crate::login::Place { file: (4096, 500), salt: 20, entropy: 100, sum: String::new() }),
+        };
+        *self.record.lock().unwrap() = Some((r, 4));
+    }
 }
 
 impl Platform for Sim {
@@ -565,14 +605,21 @@ impl Platform for Sim {
             _ => BootEntry::Listed { number: 4 },
         })
     }
-    fn finish_target(&self, target: &Target, _ok: bool, note: Note) -> Result<(), String> {
+    fn finish_target(&self, target: &Target, login: Option<&Login>, note: Note) -> Result<(), String> {
         note("removing the build area");
+        self.login_put.store(login.is_some(), Ordering::SeqCst);
         self.pause(0.6);
         let _ = std::fs::remove_dir_all(&target.work);
         *self.record.lock().unwrap() = None;
         Ok(())
     }
     fn unfinished(&self, disk: &Disk) -> Result<(Record, u64), Why> {
+        match self.sc.resume.as_str() {
+            "clone" => return Err(Why::OtherDrive),
+            "old" => return Err(Why::OtherInstaller),
+            "table" => return Err(Why::TableChanged),
+            _ => {}
+        }
         let held = self.record.lock().unwrap().clone().ok_or(Why::NoRecord)?;
         if held.0.installer != self.versions().id() {
             return Err(Why::OtherInstaller);
@@ -593,7 +640,10 @@ impl Platform for Sim {
         self.pause(1.0);
         note("the build area is mounted again");
         let work = self.dir.join("work");
-        std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(work.join("cache")).map_err(|e| e.to_string())?;
+        if r.done.iter().any(|(id, _)| id == "download") {
+            std::fs::write(work.join("cache/all-here"), "").map_err(|e| e.to_string())?;
+        }
         Ok(Target { disk: disk.clone(), layout: r.layout, work, esp_dev: "/dev/sim-esp".into(), macos_dev: "/dev/sim-macos".into(), place: r.place.clone(), numbers: r.numbers, unique: r.unique, build: (0, r.layout.scratch), tables: ["now".into(), "final".into()] })
     }
 
