@@ -48,6 +48,8 @@ for n, (t, v) in ref.items():
     if n not in our:
         bad += 1; print("MISSING  %s%s" % (n, " (refused by the reference too)" if t == "refused" else "")); continue
     t2, v2 = our[n]
+    if v == "not asked":
+        continue
     if t == "refused" or t2 == "refused":
         if t == t2: good += 1
         else: bad += 1; print("REFUSED  %s by %s: %s" % (n, "ours" if t2 == "refused" else "the reference", (v2 if t2 == "refused" else v)[:200]))

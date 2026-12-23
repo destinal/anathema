@@ -8,7 +8,22 @@
 
 namespace air2spv {
 
+// a member of a struct that a buffer holds, as the AIR metadata describes it (reflection)
+struct StructField {
+	std::string name, typeName;
+	uint32_t offset = 0, size = 0, arrayLength = 0; // of one element; 0: no array
+	uint32_t argIndex = 0, argCount = 1;            // in an argument buffer: [[id(n)]] inside this struct
+	bool indexed = false;                           // it is one
+	char kind = 'v'; // 'v' value, and in argument buffers 't' texture, 's' sampler, 'b' pointer, 'f' function table, 'x' other handles
+	bool read = true, write = false;
+	uint32_t pointeeSize = 0, pointeeAlign = 0;
+	bool pointeeArgs = false;        // the pointer leads to another argument buffer
+	std::vector<StructField> fields; // of a nested struct, or of what a pointer leads to
+};
+
 struct BufferArg {
+	std::vector<StructField> fields;
+	bool argumentBuffer = false;
 	uint32_t index = 0;        // [[buffer(n)]]
 	uint32_t addressSpace = 1; // 1 device, 2 constant
 	bool read = false, write = false, unused = false;

@@ -202,6 +202,45 @@ static void argMembers(const MDNode *n, uint32_t off, uint32_t id, std::vector<A
 	}
 }
 
+// the same node as it is written, nested, for reflection; buffers without indices too
+void structFields(const MDNode *n, std::vector<StructField> &out, unsigned depth)
+{
+	auto str = [&](unsigned i) { return i < n->getNumOperands() ? mdString(n->getOperand(i)) : std::string(); };
+	auto num = [&](unsigned i) { return (uint32_t)mdInt(n->getOperand(i)); };
+	for (unsigned i = 0; depth < 8 && i < n->getNumOperands();) {
+		StructField f;
+		if (str(i) == "air.struct_type_info") {
+			structFields(cast<MDNode>(n->getOperand(i + 1)), f.fields, depth + 1);
+			i += 2;
+		}
+		if (i + 5 > n->getNumOperands()) return;
+		f.offset = num(i), f.size = num(i + 1), f.arrayLength = num(i + 2), f.typeName = str(i + 3), f.name = str(i + 4);
+		i += 5;
+		if (str(i) == "air.indirect_argument") {
+			f.indexed = true;
+			const Metadata *arg = n->getOperand(i + 1);
+			i += 2;
+			if (auto *an = dyn_cast<MDNode>(arg)) {
+				ArgRole r = parseArgNode(an, 1);
+				auto &loc = r.keys.at("air.location_index");
+				f.argIndex = (uint32_t)mdInt(loc[0]), f.argCount = std::max(1u, (uint32_t)mdInt(loc[1]));
+				const bool buf = r.role == "air.buffer" || r.role == "air.indirect_buffer";
+				f.kind = r.role == "air.texture" ? 't' : r.role == "air.sampler" ? 's' : buf ? 'b' : r.role == "air.visible_function_table" ? 'f' : r.role == "air.indirect_constant" ? 'v' : 'x';
+				f.write = r.has("air.read_write") || r.has("air.write");
+				f.read = !r.has("air.write");
+				if (buf) {
+					if (r.has("air.struct_type_info")) structFields(cast<MDNode>(r.keys.at("air.struct_type_info")[0]), f.fields, depth + 1);
+					if (r.has("air.arg_type_size")) f.pointeeSize = (uint32_t)mdInt(r.keys.at("air.arg_type_size")[0]);
+					if (r.has("air.arg_type_align_size")) f.pointeeAlign = (uint32_t)mdInt(r.keys.at("air.arg_type_align_size")[0]);
+					f.pointeeArgs = r.role == "air.indirect_buffer";
+				}
+			} else
+				f.argIndex = (uint32_t)mdInt(arg);
+		}
+		out.push_back(std::move(f));
+	}
+}
+
 bool argumentLayout(const void *bitcode, size_t size, const std::string &entry, uint32_t index, std::vector<ArgMember> &members,
                     uint32_t &bytes, uint32_t &align, std::string &error)
 {
