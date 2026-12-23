@@ -316,11 +316,12 @@ fn overrides(k27: &Path, out: &Path, extra: &[&str]) -> Result<Vec<(String, Path
 pub const TEST_VM_ROOTS: [&str; 3] = ["com.apple.iokit.IOSerialFamily", "com.apple.driver.AppleVirtIO", "com.apple.driver.ApplePVPanic"];
 
 pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
-    build_with(ctx, out, |_, _| Ok(()))
+    build_with(ctx, out, None, |_, _| Ok(()))
 }
 
-/// `last` may change what is linked: only the collections of test VMs do (tests::hot_collection).
-fn build_with(ctx: &Ctx, out: &Path, last: impl FnOnce(&mut Config, &Path) -> Result<()>) -> Result<()> {
+/// Only the collections of test VMs (tests::hot_collection) use the last two: `kept` is a folder that holds the patched copy of the
+/// KDK's kexts from one link to the next, `last` may change what is linked.
+fn build_with(ctx: &Ctx, out: &Path, kept: Option<&Path>, last: impl FnOnce(&mut Config, &Path) -> Result<()>) -> Result<()> {
     // without its list AnathemaAMFI marks nothing as a platform program: a kernel collection without one is not made,
     // and that is known before the KDK is touched
     let list = usable_trust_list(&ctx.out.join(crate::build::TRUST_CACHE)).context("AnathemaAMFI would go in without the trust cache")?;
@@ -335,9 +336,13 @@ fn build_with(ctx: &Ctx, out: &Path, last: impl FnOnce(&mut Config, &Path) -> Re
     let work = out.join("work");
     let _ = fs::remove_dir_all(&work);
     let ext = |t: &Path| t.join("System/Library/Extensions");
-    let ext27 = work.join("ext27");
-    copy_dir(&ext(&k27), &ext27)?;
-    ev::log(apfs_no_aks_wait(&ext27).map_err(|e| anyhow!(e))?);
+    let copies = kept.unwrap_or(&work);
+    let (ext27, ready) = (copies.join("ext27"), copies.join("ready"));
+    if !ready.is_file() {
+        let _ = fs::remove_dir_all(copies);
+        copy_dir(&ext(&k27), &ext27)?;
+        ev::log(apfs_no_aks_wait(&ext27).map_err(|e| anyhow!(e))?);
+    }
     let accel = work.join("accel");
     for k in ["AnathemaAccel.kext", "AnathemaACPIPlatform.kext", "AnathemaAMFI.kext"] {
         ensure!(ctx.assets.join(k).join("Contents/Info.plist").is_file(), "the assets lack the prebuilt {k} (build it with tools/m27/kext/*/build.sh on macOS)");
@@ -356,7 +361,16 @@ fn build_with(ctx: &Ctx, out: &Path, last: impl FnOnce(&mut Config, &Path) -> Re
     if have.iter().any(|(_, id)| id.ends_with(".hda")) {
         shim.push(AUDIO_ROOT);
     }
-    let ov = overrides(&ext27, &work.join("overrides"), &shim)?;
+    let ov = match fs::read_to_string(&ready) {
+        Ok(list) => list.lines().filter_map(|l| l.split_once('\t')).map(|(id, p)| (id.to_string(), PathBuf::from(p))).collect(),
+        Err(_) => {
+            let ov = overrides(&ext27, &copies.join("overrides"), &shim)?;
+            if kept.is_some() {
+                fs::write(&ready, ov.iter().map(|(id, p)| format!("{id}\t{}\n", p.display())).collect::<String>())?;
+            }
+            ov
+        }
+    };
 
     let mut roots: Vec<String> = KC_ROOTS.split_whitespace().filter(|l| !l.starts_with('#')).map(str::to_string).collect();
     roots.extend(EXTRA_ROOTS.map(str::to_string));
@@ -511,7 +525,7 @@ mod tests {
             aot_glue: String::new(),
             test_vm: std::env::var("HOT_VIRTIO").is_ok(),
         };
-        build_with(&ctx, &ctx.out, |cfg, _| {
+        build_with(&ctx, &ctx.out, Some(&e("HOT_KEPT")), |cfg, _| {
             let dir = e("HOT_KEXTS");
             for (bid, b) in anathema_kc::bundles::find_bundles(&[dir]) {
                 cfg.overrides.retain(|(o, _)| *o != bid);

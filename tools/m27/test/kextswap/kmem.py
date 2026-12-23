@@ -21,6 +21,15 @@ class Xkc:
 def infos(xml): return plistlib.loads(xml.rstrip(b"\0"))["_PrelinkInfoDictionary"]
 
 
+def uuid_of(b):
+    """The UUID in a Mach-O header."""
+    n, = struct.unpack_from("<I", b, 16); o = 32
+    for _ in range(min(n, 64)):
+        c, z = struct.unpack_from("<II", b, o)
+        if c == 0x1b: return b[o + 8:o + 24].hex()
+        o += z
+
+
 class Kext:
     def __init__(self, va, img, kmod, info):
         self.va, self.img, self.kmod, self.info = va, img, kmod, info; self.segs = []; self.uuid = None

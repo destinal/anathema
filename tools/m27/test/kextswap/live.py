@@ -1,7 +1,7 @@
 """live.py: swap.py's steps on a running VM (a warm.Vm: QMP `q`, ssh `g`, folder `out` with qemu.pid): a copy of a saved state or one that was booted."""
-import re, time
+import re, struct, time
 import swap
-from kmem import HostMem, phys
+from kmem import HostMem, phys, uuid_of
 
 
 class SwapVm:
@@ -14,18 +14,26 @@ class SwapVm:
     def last_log(self, word, n=2): return " / ".join(l[max(l.rfind(word), 0):].strip() for l in self.v.g.sh(f"sudo dmesg | grep -a {word} | tail -{n}").stdout.strip().split("\n"))
     def regs(self): return self.v.q.cmd("human-monitor-command", **{"command-line": "info registers -a"})
 
-    def unload(self, wait=30):
+    def here(self, k):
+        """(load tag, UUID) of the build in k's slot, read in the kernel's memory from the host: the tag is 0 while it is not loaded. kmutil says the same, seconds later."""
+        m = self.mem()
+        try: head = m.read(k.va & 0xffffffff, 4096); tag, = struct.unpack("<I", m.read((k.kmod & 0xffffffff) + 12, 4))
+        finally: m.close()
+        return tag, uuid_of(head)
+
+    def unload(self, k, wait=30):
         """A driver's object is released some time after its stop(): "in use" is asked again for `wait` seconds before it counts."""
         end = time.monotonic() + wait
         while True:
             r = self.v.g.sh(f"sudo kmutil unload -b {self.bid} 2>&1", 60)
-            if self.loaded() == "not loaded": return
+            if not self.here(k)[0]: return
             if time.monotonic() > end: raise swap.Refused(f"macOS did not unload it in {wait} s: {r.stdout.strip()[-200:]} | kernel: {self.last_log(self.bid, 4)}")
-            time.sleep(2)
+            time.sleep(1)
 
-    def load(self):
-        r = self.v.g.sh(f"sudo kmutil load -b {self.bid} 2>&1", 180)
-        if self.loaded() == "not loaded": raise RuntimeError(f"it did not load: rc {r.returncode} {r.stdout.strip()[-300:]} | kernel: {self.last_log(self.bid, 4)}")
+    def load(self, k):
+        r = self.v.g.sh(f"sudo kmutil load -b {self.bid} 2>&1", 180); tag, uuid = self.here(k)
+        if not tag: raise RuntimeError(f"it did not load: rc {r.returncode} {r.stdout.strip()[-300:]} | kernel: {self.last_log(self.bid, 4)}")
+        if uuid != k.uuid: raise RuntimeError(f"the kernel holds another build: {uuid}, not {k.uuid}")
 
     def mem(self):
         base = self.v.out / "base-ram"; return HostMem(int((self.v.out / "qemu.pid").read_text()), str(base.resolve()) if base.exists() else "/memfd:warm-ram")
@@ -55,16 +63,15 @@ class SwapVm:
             try: self.rec = swap.saved_copy(m.find, m.read, sw.old)
             finally: m.close()
         self.v.g.sh(f"logger -t kextswap 'TEST ONLY: the host puts another build of {self.bid} into the kernel'")
-        if self.loaded() != "not loaded": self.unload()
+        if self.here(sw.old)[0]: self.unload(sw.old)
         t1 = time.monotonic()
         for n in range(20):
             done = self.still(lambda m, r: swap.write(m, r, sw, self.rec))
             if done: break
-            if n == 3: self.load(); self.unload()        # never loaded, and the copy is paged out: an unload reads it
+            if n == 3: self.load(sw.old); self.unload(sw.old)        # never loaded, and the copy is paged out: an unload reads it
             time.sleep(0.2)
         if not done: raise RuntimeError("the kernel's saved copy stays out of memory, nothing written; load the old build again")
-        t2 = time.monotonic(); self.load(); now = self.loaded()
-        if f"{u[:8]}-{u[8:12]}-{u[12:16]}-{u[16:20]}-{u[20:]}".upper() not in now.upper(): raise RuntimeError(f"macOS reports another build: {now}")
+        t2 = time.monotonic(); self.load(sw.new)
         t3 = time.monotonic(); o = self.objects(sw)
         print(f"swapped {self.bid} -> {u[:8]}: {done}; unload {t1 - t0:.1f} s, write {t2 - t1:.1f} s, load {t3 - t2:.1f} s, first object {time.monotonic() - t3:.1f} s", flush=True)
         if o: print("driver objects: " + ", ".join(f"{k} {v}" for k, v in o.items()) + ("" if any(o.values()) else ": IT RUNS ON NO DEVICE (no such hardware in this VM, or its start failed: see dmesg)"), flush=True)

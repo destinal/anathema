@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """hot.py: a changed kext into a running test VM, for any kext of ours (TEST VMs ONLY; README.md).
   hot.py plan DISK PATH...        PATH = a kext's source folder (or a built .kext). Builds it, links it for its slot, links the collections and prints as
-                                  its last line how it gets into macOS: `use kc:BASE kext:ID:BASE:NEW` (into the running system) or `boot kc:FILE WHY`
+                                  its last line how it gets into macOS: `use kc:BASE prep:ID kext:ID:BASE:NEW` (into the running system; prep: unload the place holder once, before the VM is saved) or `boot kc:FILE WHY`
   hot.py into OUT PATH...         the same into a VM that is up (OUT = its folder), whose collection came from `plan`; again and again
   hot.py plan --boot DISK PATH... always the full boot
 Environment: HOT_DIR (work folder), HOT_TREE (tree of the image: its anathema-core links), HOT_ASSETS (the image's kexts), HOT_CACHE (KDK), SDK."""
@@ -57,7 +57,8 @@ class Kext:
         with lock(w.name):
             root = src.parent if (src.parent / "portable/build.sh").is_file() else src
             subprocess.run(["rsync", "-a", "--delete", "--exclude=.git", "--exclude=*.kext/", "--exclude=*.o", f"{root}/", f"{w}/src/"], check=True); there = w / "src" / src.relative_to(root)
-            run(["nice", "-n", "39", "bash", PORTABLE, there], w / "build.log", KEXTLD=HERE / "kextld-note", HOT_KEXTLD=KEXTLD, HOT_ARGS=args, PATH=f"{HERE}/cc:{os.environ['PATH']}")
+            own = "ANATHEMA_KEXTLD" in (there / "build.sh").read_text()          # NVClean brings its own compiler settings
+            run(["nice", "-n", "39", "bash", *([there / "build.sh"] if own else [PORTABLE, there])], w / "build.log", KEXTLD=HERE / "kextld-note", ANATHEMA_KEXTLD=HERE / "kextld-note", HOT_KEXTLD=KEXTLD, HOT_ARGS=args, PATH=f"{HERE}/cc:{os.environ['PATH']}")
             made = [Path(x) for x in glob.glob(f"{there}/*.kext")] or ([Path(os.environ["NVC_WORK"]) / "NVClean.kext"] if name == "NVClean" and os.environ.get("NVC_WORK") else [])
             if len(made) != 1 or not args.is_file(): raise Stop(f"{name}: want one .kext and one link step from its build.sh, got {made}, see {w}/build.log")
             self.bundle, self.link = made[0], args.read_text().split("\0")[:-1]
@@ -124,7 +125,8 @@ def collection(out, trust, fill):
     x = out / "xkc.bin"
     if x.is_file(): os.utime(x); return x
     w = out.with_name(out.name + f".{os.getpid()}"); (w / "kexts").mkdir(parents=True); fill(w / "kexts"); (w / "trustcache.bin").write_bytes(trust)
-    run(["nice", "-n", "5", linker(), "--exact", "kc::tests::hot_collection", "--ignored", "--nocapture"], w / "log", HOT_CACHE=CACHE, HOT_OUT=w, HOT_ASSETS=ASSETS, HOT_KEXTS=w / "kexts")
+    kept = D / "kept"; first = lock("kept") if not (kept / "ready").is_file() else contextlib.nullcontext()       # the KDK's kexts, copied and patched once
+    with first: run(["nice", "-n", "5", linker(), "--exact", "kc::tests::hot_collection", "--ignored", "--nocapture"], w / "log", HOT_CACHE=CACHE, HOT_OUT=w, HOT_ASSETS=ASSETS, HOT_KEXTS=w / "kexts", HOT_KEPT=kept)
     log = (w / "log").read_text(errors="replace")
     if "test result: ok. 1 passed" not in log: raise Stop(f"nothing was linked: {w}/log")
     lost = [l.strip() for l in log.partition("UNRESOLVED")[2].splitlines()[1:] if "net.summyt" in l]
@@ -160,7 +162,7 @@ def plan(disk, paths, boot=False):
         done.append(k); n = D / "new" / sha(base.name.encode(), *(q.bid.encode() + exe[q.bid].read_bytes() for q in done))[:16]
         x = collection(n, trust, lambda f: [q.put(f, exe[q.bid] if q in done else stub(q, slots[q.bid])) for q in a]); swap.Swap(old, x, k.bid); r.append(f"kext:{k.bid}:{old}:{x}"); old = x
     for e in exe.values(): e.unlink()
-    say("collections linked"); prune(D / "new", 40); prune(D / "base", 30); return f"use kc:{b} " + " ".join(r)
+    say("collections linked"); prune(D / "new", 40); prune(D / "base", 30); return f"use kc:{b} prep:{','.join(k.bid for k in a)} " + " ".join(r)
 
 
 def into(out, paths):
@@ -171,7 +173,7 @@ def into(out, paths):
     if l[0] != "use": raise Stop(" ".join(l[2:]) + ": it needs a new VM")
     if l[1] != f"kc:{now['base']}": raise Stop("this build has another Info.plist or no longer fits the slot: it needs a new VM (the usual command makes one)")
     v = warm.Vm(out).attach()
-    for i in l[2:]:
+    for i in l[3:]:
         _, bid, _, new = i.split(":"); a, b = Xkc(now["now"].get(bid, now["base"])).slot(bid), Xkc(new).slot(bid)
         if a.img == b.img: say(f"{bid} is this build already"); continue
         sw = swap.Swap.of(a, b, bid); SwapVm(v, bid).swap(sw); now["now"][bid] = new; (out / "hot.json").write_text(json.dumps(now))
