@@ -1399,7 +1399,14 @@ void aot_call_swiftpk(cpu_t *c, u64 target, const unsigned short *pk, u32 n) {
     xcall_words(c, target, st, ns);
 }
 
+/* The function behind an offset. Programs call the same few functions through pointers over and over (codecs, sort, virtual
+ * methods), so the ones found are kept in a small table in front of the search. An entry of it is one pointer to a constant,
+ * read and written whole: threads need no lock, and a pointer to another function's entry is just a miss. */
+#define LCACHE 1024
+static const aot_fent *lcache[LCACHE];
 static const aot_fent *aot_lookup(u64 off) {
+    const aot_fent **at = &lcache[(u32)(off >> 2) * 0x9e3779b1u >> 22], *f = __atomic_load_n(at, __ATOMIC_RELAXED);
+    if (__builtin_expect(f && f->off == off, 1)) return f;
     u64 lo = 0, hi = aot_nftab;
     while (lo < hi) {
         u64 mid = (lo + hi) / 2;
@@ -1408,8 +1415,10 @@ static const aot_fent *aot_lookup(u64 off) {
         else
             hi = mid;
     }
-    if (lo < aot_nftab && aot_ftab[lo].off == off)
+    if (lo < aot_nftab && aot_ftab[lo].off == off) {
+        __atomic_store_n(at, &aot_ftab[lo], __ATOMIC_RELAXED);
         return &aot_ftab[lo];
+    }
     return NULL;
 }
 
