@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// astc.h: ASTC LDR textures decoded by the CPU (no desktop GPU can read them; apps built for Apple silicon bring them)
+// astc.h: ASTC LDR textures decoded by the CPU (no desktop GPU can read them; apps built for Apple silicon bring them). Source of
+// everything about the format: the Khronos Data Format Specification 1.3, chapter 23
 #pragma once
 #include <cstddef>
 #include <cstdint>
