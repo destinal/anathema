@@ -501,26 +501,37 @@ impl Disk {
         if self.table != "GPT" || self.beside_refusal().is_some() || !matches!(self.bus, Bus::Nvme | Bus::Sata) {
             return vec![];
         }
-        let (lo_limit, hi_limit) = usable_bytes(self.size);
-        let mut parts: Vec<&Part> = self.parts.iter().collect();
-        parts.sort_by_key(|p| p.start);
-        let mut out = vec![];
-        let mut cur = lo_limit;
-        let end_mark = Part { number: 0, start: hi_limit, size: 0, kind: String::new(), name: String::new(), fs: String::new(), label: String::new(), reserved: false, blank: false, pending: false };
-        for p in parts.iter().copied().chain(std::iter::once(&end_mark)) {
-            let lo = cur.div_ceil(MIB) * MIB;
-            let hi = p.start.min(hi_limit) / MIB * MIB;
-            if hi > lo && hi - lo >= space_needed(false) {
-                out.push(Region { start: lo, size: hi - lo, partition: None });
-            }
-            cur = cur.max(p.start + p.size);
-        }
+        let mut out: Vec<Region> = self.gaps().filter(|(_, size)| *size >= space_needed(false)).map(|(start, size)| Region { start, size, partition: None }).collect();
         for p in &self.parts {
             if !p.reserved && p.blank && p.size >= space_needed(false) && p.number > 0 {
                 out.push(Region { start: p.start, size: p.size, partition: Some(p.number) });
             }
         }
         out
+    }
+
+    /// The stretches between and behind the partitions, (start, size) on 1 MiB boundaries, however small.
+    fn gaps(&self) -> impl Iterator<Item = (u64, u64)> {
+        let (mut cur, hi_limit) = usable_bytes(self.size);
+        let mut parts: Vec<(u64, u64)> = self.parts.iter().map(|p| (p.start, p.start + p.size)).collect();
+        parts.push((hi_limit, hi_limit));
+        parts.sort();
+        parts.into_iter().filter_map(move |(start, end)| {
+            let (lo, hi) = (cur.div_ceil(MIB) * MIB, start.min(hi_limit) / MIB * MIB);
+            cur = cur.max(end);
+            (hi > lo).then(|| (lo, hi - lo))
+        })
+    }
+
+    /// On a drive that could take macOS beside what it has, but for the room: what to say about it. Without this the only
+    /// choice shown is to erase the drive, and nothing tells how little may be missing.
+    pub fn too_little_free(&self) -> Option<String> {
+        if self.table != "GPT" || self.parts.is_empty() || self.beside_refusal().is_some() || !matches!(self.bus, Bus::Nvme | Bus::Sata) || !self.regions().is_empty() || self.is_unfinished() || self.stopped_beside() {
+            return None;
+        }
+        let largest = self.gaps().map(|g| g.1).max().unwrap_or(0) / GB;
+        let there = if largest == 0 { "It has none".to_string() } else { format!("Its largest free piece is {largest} GB") };
+        Some(format!("To keep what is on this drive, macOS needs {} of free space in one piece. {there}.", room_text(false)))
     }
 
     /// What stays exactly as it is when installing into `region`: every partition but the one being replaced.
@@ -980,6 +991,13 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
+const GB: u64 = 1_000_000_000;
+
+/// `space_needed` for people, rounded up: whoever makes exactly that much room must have enough.
+pub fn room_text(whole_drive: bool) -> String {
+    format!("{} GB", space_needed(whole_drive).div_ceil(GB))
+}
+
 /// "about 40 minutes", "about 1 hour 10 minutes", "less than a minute": never falsely exact.
 pub fn human_duration(secs: f64) -> String {
     let s = secs.max(0.0);
@@ -1163,6 +1181,23 @@ pub fn log_file_name(unix_secs: u64, reason: &str) -> String {
 #[cfg(test)]
 mod place_tests {
     use super::*;
+
+    #[test]
+    fn a_drive_with_too_little_free_space_says_how_much_is_missing() {
+        let free = |bytes: u64| {
+            let used = Part { number: 1, start: MIB, size: 100 * GIB, kind: "Linux filesystem".into(), name: String::new(), fs: "ext4".into(), label: String::new(), reserved: false, blank: false, pending: false };
+            gpt_disk(vec![used], 100 * GIB + MIB + bytes + MIB)
+        };
+        assert_eq!(free(space_needed(false)).too_little_free(), None);
+        assert_eq!(free(space_needed(false)).regions().len(), 1);
+        let short = free(space_needed(false) - 100 * MIB);
+        assert!(short.regions().is_empty());
+        assert_eq!(short.too_little_free().unwrap(), "To keep what is on this drive, macOS needs 53 GB of free space in one piece. Its largest free piece is 51 GB.");
+        assert!(free(0).too_little_free().unwrap().ends_with("It has none."));
+        // somebody who makes the room that is asked for has enough
+        assert!(!free(53 * GB / MIB * MIB).regions().is_empty());
+        assert_eq!(gpt_disk(vec![], 600 * GIB).too_little_free(), None, "an empty drive has nothing to keep");
+    }
 
     fn gpt_disk(parts: Vec<Part>, size: u64) -> Disk {
         Disk { id: "nvme0n1".into(), model: "Test".into(), serial: "S1".into(), size, bus: Bus::Nvme, rotational: false, table: "GPT".into(), parts, systems: vec![], refusal: None, generation: "1".into(), loader: false, unrecognised: false, guid: String::new() }

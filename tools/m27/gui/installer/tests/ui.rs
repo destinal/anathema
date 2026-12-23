@@ -111,7 +111,7 @@ fn nothing_starts_without_the_licence_or_the_confirmation() {
 fn the_installer_stick_and_small_disks_cannot_be_chosen() {
     let mut st = stage("speed=900");
     to_disk_screen(&mut st);
-    for label in ["31 GB SanDisk USB drive", "60 GB Kingston drive"] {
+    for label in ["31 GB SanDisk USB drive", "32 GB Kingston drive"] {
         let w = st.widget(label).unwrap_or_else(|| panic!("{label} is listed, with its reason"));
         assert!(!w.enabled, "{label}");
         st.click(label);

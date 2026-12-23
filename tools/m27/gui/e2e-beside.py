@@ -219,8 +219,10 @@ class Run:
         subprocess.run(["mcopy", "-o", "-i", f"{self.stick}@@1048576", str(line), "::anathema/cmdline.txt"], check=True, env=ENV)
         line.unlink()
         disks = ["-drive", f"if=none,id=stick,format=raw,file={self.stick}", "-device", "usb-storage,bus=xhci.0,drive=stick,bootindex=0"]
+        # a hard disk: every megabyte or smaller piece costs one of its few operations a second
+        slow = ",throttling.bps-total=100000000,throttling.iops-total=200,throttling.iops-size=1048576" if a.slow else ""
         for i, (file, serial, *hot) in enumerate(drives):
-            disks += ["-drive", f"if=none,id=d{i},format=raw,file={file},discard=unmap,detect-zeroes=unmap,cache=none,aio=native"]
+            disks += ["-drive", f"if=none,id=d{i},format=raw,file={file},discard=unmap,detect-zeroes=unmap,cache=none,aio=native" + slow]
             if hot:
                 # on a SCSI controller, so that QMP can unplug it and plug another drive in its place
                 disks += ["-device", "virtio-scsi-pci,id=scsi0", "-device", f"scsi-hd,id=nv{i},bus=scsi0.0,serial={serial},drive=d{i}"]
@@ -648,6 +650,7 @@ def main():
     ap.add_argument("--seconds", type=int, default=900)
     ap.add_argument("--port", type=int, default=47411)
     ap.add_argument("--cut-first", metavar="STAGE", help="beside: cut the power in this stage first (extract, translate, volume), then \"Start over\" and install into the same space")
+    ap.add_argument("--slow", action="store_true", help="the installer's drives are as slow as a hard disk (100 MB/s, 200 operations a second)")
     ap.add_argument("--use-mib", type=int, default=18000, help="beside: how much macOS writes at its first start (18000 fill the build area too, at the smallest size)")
     ap.add_argument("--skip-boot", action="store_true")
     ap.add_argument("--ovmf-code")
