@@ -53,6 +53,7 @@ typedef struct {
     void (*trial)(int on); // around a call that asks a witness for its own rule: no wrapping then
     // metadata of Builtin.NativeObject, UnknownObject, BridgeObject, RawPointer ($sBoN, $sBON, $sBbN, $sBpN)
     const void *native_object, *unknown_object, *bridge_object, *raw_pointer;
+    void (*odd)(const void *metadata, const swl_type *built); // for the log: a layout that the type's own witness table contradicts
     // 0: leave the inside of the program's own types alone, because their witnesses (translated arm64 code) copy and
     // destroy them. 1: convert it too, so that native code can go through it field by field: then native calls of the
     // witnesses of every type that is swl_wrapped have to convert (aot_swhook.c).
@@ -66,11 +67,13 @@ const swl_type *swl_type_of(swl_env *e, const void *metadata);
 // Is conversion never needed for this type? (The per-type cache a caller should keep.)
 int swl_is_same(const swl_type *t);
 int swl_reason(const swl_type *t);
+int swl_where(const swl_type *t);  // the line of aot_swlayout.c that refused it, for the log
 size_t swl_size(const swl_type *t);
 
 // A type of the program whose own witnesses (arm64 code) can't read the x86_64 form. The witnesses that native code gets to
 // see have to convert around them; those about enum cases are answered from the layout. Values are in x86_64 form.
 int swl_wrapped(const swl_type *t);
+int swl_convert_own(swl_env *e, const swl_type *t, void *v, int from, int to);     // between x86_64 and the form that those witnesses take
 unsigned swl_get_single(const swl_type *t, const void *v, unsigned nempty);          // getEnumTagSinglePayload
 void swl_store_single(const swl_type *t, void *v, unsigned tag, unsigned nempty);    // storeEnumTagSinglePayload
 unsigned swl_case(const swl_type *t, const void *v);                                 // getEnumTag

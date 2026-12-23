@@ -48,3 +48,17 @@ see(Box(5) as Box<Int>??); see(Box<Int>??.some(nil)); see(Box<Int>??.none)
 @inline(never) func plainNative<T>(_ v: T) { withUnsafePointer(to: v) { print(plain(seeNative($0, T.self))) } }
 struct VB { var b: Box<Int> }
 plainNative(Box<Int>??.some(nil)); plainNative(Box<Int>??.none); plainNative(VB??.some(nil))
+// generic types of the program: some fields the compiler knows, others go by the type argument
+struct Pair<A: Equatable>: Equatable { var a: A; var t: [Int]??; var n: Int; static func == (l: Pair, r: Pair) -> Bool { l.a == r.a && l.n == r.n && (l.t == nil) == (r.t == nil) } }
+struct Deep<A: Equatable> { var p: Pair<A>; var last: A }
+enum Either<A, B> { case a(A), b(B), none }
+@inline(never) func generic<A: Equatable>(_ a: A) {
+    for t in [[Int]??.none, .some(nil), k] {
+        see(Pair(a: a, t: t, n: 3)); see(Optional(Pair(a: a, t: t, n: 3))); see(Deep(p: Pair(a: a, t: t, n: 4), last: a))
+        give(Pair(a: a, t: t, n: 5)) { p in give(Pair(a: a, t: k, n: 5)) { q in print(equalNative(p, q, Pair<A>.self)) } }
+    }
+    see(Either<A, Int>.a(a)); see(Either<A, Row>.b(rows[1])); see(Either<A, Row>.none)
+}
+struct Whole { var p: Pair<Row>; var q: Pair<Int>? }
+generic(7); generic([1, 2]); generic(rows[0]); generic(rows[1]); generic(rows[2])
+see(Whole(p: Pair(a: rows[1], t: .some(nil), n: 1), q: Pair(a: 1, t: .some(nil), n: 2))); see(Whole(p: Pair(a: rows[2], t: k, n: 1), q: nil))

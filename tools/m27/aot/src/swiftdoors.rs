@@ -89,14 +89,33 @@ pub fn find(m: &Macho, is_fn: impl Fn(u64) -> bool) -> Doors {
         s.map(|s| (0..s.size / 4).map(|i| s.addr + 4 * i).collect()).unwrap_or_default()
     };
     // Metadata of the program's structs and enums that is laid out in the image: value witness table, kind, descriptor.
-    // (Generic types get theirs from the runtime; their witnesses ask those of the type arguments.)
     let descs: HashSet<u64> = records("__swift5_types").into_iter().filter_map(rel).collect();
+    let mut tables: Vec<u64> = Vec::new();
     for (&a, fx) in &m.fixups {
         let Fixup::Rebase { target, .. } = fx else { continue };
         if !descs.contains(target) || !matches!(m.r64(a - 8), Some(0x200 | 0x201)) {
             continue;
         }
-        let Some(Fixup::Rebase { target: vwt, .. }) = m.fixups.get(&(a - 16)) else { continue };
+        if let Some(Fixup::Rebase { target: vwt, .. }) = m.fixups.get(&(a - 16)) {
+            tables.push(*vwt);
+        }
+    }
+    // The metadata of a generic one is made at run time from a pattern: after the descriptor's seven words come the cache and
+    // the pattern, whose fourth word leads to the table.
+    for &d in &descs {
+        if !matches!(m.r32(d), Some(f) if f & 0x80 != 0 && matches!(f & 31, 17 | 18)) {
+            continue;
+        }
+        let Some(at) = rel(d + 32).map(|p| p + 12) else { continue };
+        tables.extend(match m.r32(at) {
+            Some(v) if v & 1 != 0 => match m.fixups.get(&at.wrapping_add((v & !1) as i32 as i64 as u64)) {
+                Some(Fixup::Rebase { target, .. }) => Some(*target),
+                _ => None,
+            },
+            _ => rel(at),
+        });
+    }
+    for vwt in &tables {
         let enums = m.r32(vwt + 80).is_some_and(|f| f & 0x20_0000 != 0);
         for i in 0..if enums { 11 } else { 8 } {
             let slot = vwt + if i < 8 { 8 * i } else { 24 + 8 * i };
@@ -104,7 +123,7 @@ pub fn find(m: &Macho, is_fn: impl Fn(u64) -> bool) -> Doors {
                 Some(Fixup::Rebase { target, .. }) if is_fn(*target) => add(*target, 0, i),
                 Some(Fixup::Bind { import, .. }) if native_witness(&m.imports[*import].name).is_some() => {}
                 // the type stays as it is then (aot_swhook.c, can_wrap)
-                f => eprintln!("m27aot: witness {i} of the type at {target:#x} can't convert values: {f:x?}"),
+                f => eprintln!("m27aot: slot {i} of the value witness table at {vwt:#x} can't convert values: {f:x?}"),
             }
         }
     }

@@ -117,15 +117,19 @@ static int owner(const void *desc, const void *md) {
     if (*(const u64 *)md > 0x7ff) return SWL_FROZEN; // a class: only a reference to it matters
     name_t nm = type_name(md, 1);
     u32 h = 0x811c9dc5, depth = 0;
-    for (size_t i = 0; i < nm.n; i++) { // without the type arguments
+    size_t i = 0;
+    if (nm.n > 14 && !memcmp(nm.s, "(extension in ", 14)) while (i < nm.n && nm.s[i++] != ':') {}
+    const char *own = nm.s + i;
+    for (; i < nm.n; i++) { // without the type arguments
         char ch = nm.s[i];
-        if (ch == '>' && depth) { depth--; continue; }
+        if (ch == '>' && depth) { if (nm.s[i - 1] != '-') depth--; continue; }
         if (ch == '<') depth++;
         if (!depth) h = (h ^ (u8)ch) * 0x01000193;
     }
-    int r = nm.n > 4 && !memcmp(nm.s, "__C.", 4) ? SWL_FROZEN : LISTED(swt_frozen, h) ? SWL_FROZEN : LISTED(swt_resilient, h) ? SWL_RESILIENT : SWL_UNKNOWN;
-    if (verbose && r == SWL_UNKNOWN) say("no known layout", md, r);
-    return r;
+    if (nm.n > 4 && !memcmp(own, "__C.", 4)) return SWL_FROZEN;
+    // A type the SDK doesn't list is internal to its library, or of a private one: the program asks that for its layout, as it
+    // does for resilient types. (A private library built without library evolution would be the exception.)
+    return LISTED(swt_frozen, h) ? SWL_FROZEN : SWL_RESILIENT;
 }
 
 static const aot_swdoor *door_at(const void *fn) { // the door a witness table's function pointer leads to
@@ -139,6 +143,7 @@ static const aot_swdoor *door_at(const void *fn) { // the door a witness table's
     const aot_swdoor *d = &aot_swdoors[w >> 48];
     return w >> 33 & 1 && (IMG(d->off) == (u64)fn || p == fn) ? d : NULL;
 }
+#define NOT_BITWISE_TAKABLE 0x100000u
 static int is_cvw(const void *fn);
 // A type of ours can only be given another form if every one of its witnesses comes here (some tables name native functions).
 static int can_wrap(const void *md) {
@@ -149,7 +154,10 @@ static int can_wrap(const void *md) {
         const void *fn;
         memcpy(&fn, vwt + (i < 8 ? 8 * i : 88 + 8 * (i - 8)), 8);
         const aot_swdoor *d = door_at(fn);
-        if ((!d || d->op >= D_NVW) && !is_cvw(fn)) return 0;
+        // The runtime's own functions for generic types do for either form: the move of one that can be moved bitwise, and
+        // the inhabitants of an enum with several payloads, which are in a tag byte.
+        if (!d && (i == D_IT ? !(flags & NOT_BITWISE_TAKABLE) : i == D_GS || i == D_SS) && !is_cvw(fn) && !translated(fn)) continue;
+        if ((!d || d->op >= D_NVW) && !is_cvw(fn)) { if (verbose) say("native code has a witness of ours that doesn't convert, slot", md, i); return 0; }
     }
     return 1;
 }
@@ -165,6 +173,7 @@ static int off(void) {
     b[n < sizeof b ? n : sizeof b - 1] = 0;
     return strstr(b, "m27aot_swift=0") != NULL;
 }
+static void odd(const void *md, const swl_type *t);
 static int state; // 0 not looked yet, 1 on, -1 off
 static void start(void) {
     env.native_object = dlsym(RTLD_DEFAULT, "$sBoN"), env.unknown_object = dlsym(RTLD_DEFAULT, "$sBON");
@@ -172,50 +181,60 @@ static void start(void) {
     *(void **)&env.type_by_name = dlsym(RTLD_DEFAULT, "swift_getTypeByMangledNameInContext");
     *(void **)&assoc_type = dlsym(RTLD_DEFAULT, "swift_getAssociatedTypeWitness");
     *(void **)&type_name = dlsym(RTLD_DEFAULT, "swift_getTypeName");
-    env.owner = owner, env.can_wrap = can_wrap, env.trial = trial, env.wrap = 1;
+    env.owner = owner, env.can_wrap = can_wrap, env.trial = trial, env.odd = odd, env.wrap = 1;
     int ok = env.native_object && env.unknown_object && env.bridge_object && env.type_by_name && assoc_type && type_name;
     __atomic_store_n(&state, !ok || off() ? -1 : 1, __ATOMIC_RELEASE);
 }
 
+static void odd(const void *md, const swl_type *t) {
+    char b[1200];
+    if (!verbose) return;
+    size_t n = swl_print(t, b, sizeof b - 2);
+    say("contradicts its witness table, extra inhabitants", md, (int)*(const u32 *)(((const u8 *const *)md)[-1] + 84));
+    b[n++] = '\n';
+    write(2, b, n);
+}
 static void refused(const void *md, int why) {
     count(N_REFUSED);
-    if (verbose) say("refused", md, why);
+    if (verbose) say("refused", md, 100 * swl_where(swl_type_of(&env, md)) + why); // the line, then the reason's two digits
 }
-// v from one layout to the other, in place
-static void convert(const void *md, void *v, int from) {
+// v from one layout to the other, in place; own: to or from the form for the type's own witnesses
+static void convert_as(const void *md, void *v, int from, int own) {
     const swl_type *t = swl_type_of(&env, md);
     if (swl_is_same(t)) { count(N_SKIPPED); return; }
-    if (swl_convert(&env, t, v, from, !from) == SWL_REFUSED) refused(md, swl_reason(t));
+    if ((own ? swl_convert_own : swl_convert)(&env, t, v, from, !from) == SWL_REFUSED) refused(md, swl_reason(t));
     else {
         count(N_CONVERTED);
         if (verbose > 1) say(from ? "converted to arm64" : "converted to x86_64", md, 0);
     }
 }
 
+static void convert(const void *md, void *v, int from) { convert_as(md, v, from, 0); }
+
 // ---- one call through a door ----
 static u32 md_flags(const void *md) { u32 f; memcpy(&f, ((const u8 *const *)md)[-1] + 80, 4); return f; }
-#define NOT_BITWISE_TAKABLE 0x100000u
 #define NONINLINE 0x20000u
 #define NARGS 6
 
 // The arm64 form of a value that the callee only reads or consumes, in a temporary: its owner may be reading it meanwhile. A
 // value that can't be moved (weak references: their address is registered) is changed where it is and put back (undo).
-typedef struct { void *v; const void *md; int undo, from; u64 *arg; void *at; } view;
-#define VIEW(w, m, a) do { \
+typedef struct { void *v; const void *md; int undo, own; void *at; } view;
+#define VIEW(w, m, a) VIEW_AS(w, m, a, 0)
+#define VIEW_AS(w, m, a, o) do { \
         const swl_type *t_ = swl_type_of(&env, m); \
         view *w_ = &(w); \
-        w_->v = (void *)*(a), w_->md = (m), w_->undo = 0, w_->from = SWL_X86, w_->arg = (a), w_->at = w_->v; \
+        w_->v = (void *)*(a), w_->md = (m), w_->undo = 0, w_->own = (o), w_->at = w_->v; \
         if (swl_is_same(t_)) count(N_SKIPPED); \
-        else if (md_flags(m) & NOT_BITWISE_TAKABLE) convert(m, w_->v, SWL_X86), w_->undo = 1; \
+        else if (md_flags(m) & NOT_BITWISE_TAKABLE) convert_as(m, w_->v, SWL_X86, o), w_->undo = 1; \
         else { \
             size_t n_ = swl_size(t_); \
             void *p_ = n_ <= 4096 ? __builtin_alloca_with_align(n_ + 16, 128) : (w_->undo = 2, malloc(n_ + 16)); \
             if (!p_) abort(); \
-            memcpy(p_, w_->v, n_), convert(m, p_, SWL_X86), w_->at = p_, *w_->arg = (u64)p_; \
+            memcpy(p_, w_->v, n_), convert_as(m, p_, SWL_X86, o), w_->at = p_, *(a) = (u64)p_; \
         } \
     } while (0)
 static void unview(view *w) {
-    if (w->undo == 1) convert(w->md, w->v, !w->from);
+    if (w->undo == 1) convert_as(w->md, w->v, SWL_ARM, w->own);
     if (w->undo == 2) free(w->at);
 }
 
@@ -258,16 +277,16 @@ static void value_witness(vcall *k, int op) {
     }
     view w;
     if (op == D_DE) {
-        VIEW(w, md, &k->a[0]);
+        VIEW_AS(w, md, &k->a[0], 1);
         k->go(k);
         if (w.undo == 2) unview(&w); // a destroyed value isn't put back
         return;
     }
-    if (op == D_AC || op == D_AT) convert(md, v, SWL_X86);
-    VIEW(w, md, &k->a[1]);
+    if (op == D_AC || op == D_AT) convert_as(md, v, SWL_X86, 1);
+    VIEW_AS(w, md, &k->a[1], 1);
     k->go(k);
     if (w.undo == 2 || op == D_IB || op == D_IC || op == D_AC) unview(&w); // a taken value isn't put back
-    convert(md, v, SWL_ARM);
+    convert_as(md, v, SWL_ARM, 1);
 }
 
 static void go_arm(vcall *k) { aot_enter_arm(k->c, k->f), k->ret = k->f->orax; }
