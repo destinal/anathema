@@ -17,8 +17,8 @@
  * there is none) and call 67 tells a process whether it has one. The container is not a wall yet: without the profile
  * evaluator nothing stops a process from reaching files outside it.
  * Profiles are evaluated (spec/14, phase 1; sbeval.h): call 0's compiled profile is parsed and kept per process (the
- * same bytes again = 0; a second, different one is EPERM when enforcing), and the file hooks (open, create, unlink,
- * rename, exec, truncate) and call 2's queries (mach-lookup, preferences, notifications: the daemons that own them
+ * same bytes again = 0; a second, different one is EPERM when enforcing), and the hooks of README.md's table (files,
+ * sockets, task ports, IOKit, executable memory) and call 2's queries (mach-lookup, preferences, notifications: the daemons that own them
  * ask) ask the process's profile. THIS TIGHTENS CHECKS, but by default only in words: REPORT-ONLY, a denial is logged
  * ("would deny", sysctl security.mac.sandbox.denies) and allowed. Boot args: ansb_enforce=1 returns the denials
  * (ansb_enforce_proc=NAME[,NAME...]: only for processes of these names); programs that test their own sandbox and exit without it
