@@ -362,7 +362,7 @@ def install(a, out):
             raise SystemExit(f"the translator is not Cranelift: {st['translator']}")
         shot("welcome")
         d.click("Begin")
-        d.wait(test=lambda s: s["ui"]["screen"] == "ThisPc" and s["hardware"]["done"])
+        d.wait(test=lambda s: s["ui"]["screen"] == "ThisPc" and s["hardware"]["done"] and any(w["label"] == "Next" for w in d.widgets()))
         shot("check")
         d.click("Next")
         st = d.wait(test=lambda s: s["ui"]["screen"] == "Licence" and s["licence"]["status"] == "ready", timeout=120)

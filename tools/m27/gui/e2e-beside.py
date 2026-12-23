@@ -257,7 +257,7 @@ class Run:
         d, a = self.d, self.a
         d.wait(test=lambda s: s["network"]["phase"] == "Online" and s["network"]["apple"] == "Ok", timeout=180)
         d.click("Begin")
-        d.wait(test=lambda s: s["ui"]["screen"] == "ThisPc" and s["hardware"]["done"])
+        d.wait(test=lambda s: s["ui"]["screen"] == "ThisPc" and s["hardware"]["done"] and any(w["label"] == "Next" for w in d.widgets()))
         d.click("Next")
         st = d.wait(test=lambda s: s["ui"]["screen"] == "Licence" and s["licence"]["status"] == "ready", timeout=120)
         if st["licence"]["sha256"] != a.license_sha256.lower():
