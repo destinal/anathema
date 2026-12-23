@@ -43,17 +43,20 @@ impl Mac {
         let all: String = vols.iter().map(|(d, u, n)| ioreg(d, u, n)).collect();
         fs::write(m.dir.join("ioreg"), all).unwrap();
         fs::write(m.dir.join("added"), ioreg("disk3s5", "CCCC-5", "AnxData")).unwrap();
+        fs::write(m.dir.join("added-index"), ioreg("disk3s6", "CCCC-6", "AnxIndex")).unwrap();
         let d = m.dir.display();
         for (tool, body) in [
             ("ioreg", format!("cat {d}/ioreg")),
             ("mount", format!("cat {d}/mounts")),
             ("sysctl", format!("cat {d}/bootuuid; [ -s {d}/bootuuid ]")),
             ("diskutil", format!("[ \"$1\" = list ] && exit 0; echo \"diskutil $*\" >> {d}/calls; cat {d}/added >> {d}/ioreg")),
-            ("mount_apfs", format!("echo \"mount_apfs $*\" >> {d}/calls; echo \"$1 on $2 (apfs, local, journaled)\" >> {d}/mounts")),
-            ("newfs_apfs", format!("echo \"newfs_apfs $*\" >> {d}/calls; cat {d}/added >> {d}/ioreg; [ ! -e {d}/hang ] || exec /bin/sleep 60")),
+            ("chown", "exit 0".into()),
+            ("mount_tmpfs", format!("[ ! -e {d}/no-tmpfs ] || exit 1; shift 4; echo \"mount_tmpfs $*\" >> {d}/calls; echo \"tmpfs on $1 (tmpfs, local, nobrowse)\" >> {d}/mounts")),
+            ("mount_apfs", format!("echo \"mount_apfs $*\" >> {d}/calls; [ \"$1\" != -o ] || shift 2; case $2 in */spot) [ ! -e {d}/no-index ] || exit 1;; esac; echo \"$1 on $2 (apfs, local, journaled)\" >> {d}/mounts")),
+            ("newfs_apfs", format!("echo \"newfs_apfs $*\" >> {d}/calls; case \"$*\" in *AnxIndex*) f=added-index;; *) f=added;; esac; [ ! -e {d}/full ] || exit 1; cat {d}/$f >> {d}/ioreg; [ ! -e {d}/hang ] || exec /bin/sleep 60")),
             (
                 "umount",
-                format!("echo \"umount $*\" >> {d}/calls; [ -e {d}/busy ] && exit 1; grep -v -e \"^$1 on \" -e \" on $1 (\" {d}/mounts > {d}/m2; mv {d}/m2 {d}/mounts"),
+                format!("echo \"umount $*\" >> {d}/calls; [ ! -d {d}/spot/.anx ] || rmdir {d}/spot/.anx; [ -e {d}/busy ] && exit 1; grep -v -e \"^$1 on \" -e \" on $1 (\" {d}/mounts > {d}/m2; mv {d}/m2 {d}/mounts"),
             ),
             ("defaults", "exit 1".into()),
             ("pmset", "exit 0".into()),
@@ -83,6 +86,7 @@ impl Mac {
                 .replace("/var/run/", &format!("{d}/"))
                 .replace("L=/System/", &format!("L={d}/System/"))
                 .replace("/usr/local/sbin/anathema-datavol", &format!("/bin/sh {d}/datavol"))
+                .replace("/.Spotlight-V100", &format!("{d}/spot"))
                 .replace("mkdir -p $M", ":");
             fs::write(self.dir.join(name), sh).unwrap();
         }
@@ -184,7 +188,7 @@ fn two_of_ours_mount_none() {
 #[test]
 fn early_needs_no_diskutil_and_bootfix_then_has_nothing_to_do() {
     let r = Mac::new("early", &with_root(&[]), ROOT, "", "CCCC-1").start("datavol", &["early"]);
-    assert_eq!(r.calls, format!("newfs_apfs -A -v AnxData /dev/disk3\nmount_apfs /dev/disk3s5 {DATA}\n"));
+    assert_eq!(r.calls.lines().take(2).collect::<Vec<_>>(), ["newfs_apfs -A -v AnxData /dev/disk3", &format!("mount_apfs /dev/disk3s5 {DATA}")]);
     let own = with_root(&[("disk3s5", "CCCC-5", "AnxData")]);
     assert_eq!(Mac::new("again", &own, &r.mounts, "", "CCCC-1").run().calls, "");
 }
@@ -193,7 +197,7 @@ fn early_needs_no_diskutil_and_bootfix_then_has_nothing_to_do() {
 fn a_volume_that_shows_up_late_is_not_added_again() {
     let m = Mac::new("late", &with_root(&[]), ROOT, "", "CCCC-1");
     fs::write(m.dir.join("late"), "").unwrap();
-    assert_eq!(m.start("datavol", &["early"]).calls, format!("mount_apfs /dev/disk3s5 {DATA}\n"));
+    assert_eq!(m.start("datavol", &["early"]).calls.lines().next().unwrap(), format!("mount_apfs /dev/disk3s5 {DATA}"));
 }
 
 #[test]
@@ -209,6 +213,53 @@ fn bootfix_mounts_what_a_stopped_newfs_apfs_left() {
     assert!(Command::new("/bin/kill").args(["-TERM", "--", &format!("-{}", c.id())]).status().unwrap().success());
     assert!(!c.wait().unwrap().success());
     assert_eq!(m.run().calls, format!("newfs_apfs -A -v AnxData /dev/disk3\nmount_apfs /dev/disk3s5 {DATA}\n"));
+}
+
+/// mds keeps the index of `/` only on a volume of its own; the ones it left on `/` go away once.
+#[test]
+fn spotlights_index_gets_a_volume_of_its_own() {
+    let own = [("disk3s5", "CCCC-5", "AnxData")];
+    let m = Mac::new("index", &with_root(&own), ROOT, "", "CCCC-1");
+    let (dir, d) = (m.dir.clone(), m.dir.display().to_string());
+    fs::create_dir_all(dir.join("spot/Store-V2/OLD")).unwrap();
+    assert!(m.command("datavol", &["early"]).status().unwrap().success());
+    let calls = fs::read_to_string(dir.join("calls")).unwrap();
+    assert_eq!(calls, format!("mount_apfs /dev/disk3s5 {DATA}\nnewfs_apfs -A -v AnxIndex /dev/disk3\nmount_apfs -o nobrowse /dev/disk3s6 {d}/spot\nmount_tmpfs {d}/spot/.anx\n"));
+    assert!(dir.join("spot.old/Store-V2/OLD").exists() && !dir.join("spot/Store-V2").exists());
+    // never in /Volumes, where everybody could read it
+    assert_eq!(fs::read_to_string(dir.join("fstab")).unwrap(), "UUID=CCCC-6 none apfs rw,noauto\n");
+    // later in the same start: nothing more to mount, the old indexes go
+    assert!(m.command("bootfix", &[]).status().unwrap().success());
+    assert!(!dir.join("spot.old").exists());
+    assert_eq!(fs::read_to_string(dir.join("calls")).unwrap(), calls);
+    fs::remove_dir_all(&dir).unwrap();
+
+    // the next start, and another Anathema's drive beside it
+    let vols = [&with_root(&own)[..], &[("disk2s6", "BBBB-6", "AnxIndex"), ("disk3s6", "CCCC-6", "AnxIndex")]].concat();
+    let line = "UUID=CCCC-6 none apfs rw,noauto\n";
+    let r = Mac::new("index-again", &vols, ROOT, line, "CCCC-1");
+    let d = r.dir.display().to_string();
+    let r = r.start("datavol", &["early"]);
+    assert_eq!(r.fstab, line);
+    assert_eq!(r.calls, format!("mount_apfs /dev/disk3s5 {DATA}\nmount_apfs -o nobrowse /dev/disk3s6 {d}/spot\nmount_tmpfs {d}/spot/.anx\n"));
+}
+
+/// Without that volume a start goes on as it did before there was one.
+#[test]
+fn no_volume_for_the_index_is_no_reason_to_stop() {
+    let two = [("disk3s6", "CCCC-6", "AnxIndex"), ("disk3s7", "CCCC-7", "AnxIndex")];
+    for (flag, more, said) in [("full", &[][..], "left it on /"), ("no-index", &[], "could not mount"), ("no-tmpfs", &[], "could not mount"), ("two", &two[..], "left it on /")] {
+        let vols = [&with_root(&[("disk3s5", "CCCC-5", "AnxData")])[..], more].concat();
+        let m = Mac::new(&format!("index-{flag}"), &vols, ROOT, "", "CCCC-1");
+        fs::write(m.dir.join(flag), "").unwrap();
+        fs::create_dir_all(m.dir.join("spot/Store-V2/OLD")).unwrap();
+        assert!(m.command("datavol", &["early"]).status().unwrap().success(), "{flag}");
+        let get = |f: &str| fs::read_to_string(m.dir.join(f)).unwrap();
+        assert!(get("mounts").contains(&format!("/dev/disk3s5 on {DATA}")) && !get("mounts").contains("/spot"), "{flag}");
+        assert!(m.dir.join("spot/Store-V2/OLD").exists() && !m.dir.join("spot.old").exists(), "{flag}");
+        assert!(get("log").contains(said), "{flag}: {}", get("log"));
+        fs::remove_dir_all(&m.dir).unwrap();
+    }
 }
 
 /// apply.sh over a system that has an older wrapper: new text, and Apple's program stays what .real is.

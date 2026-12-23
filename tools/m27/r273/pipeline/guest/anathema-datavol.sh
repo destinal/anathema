@@ -1,5 +1,6 @@
 #!/bin/sh
-# anathema-datavol: mounts the stand-in Data volume. Exit status 0: it is mounted.
+# anathema-datavol: mounts the stand-in Data volume, and early the volume for Spotlight's index. Exit status 0: Data is
+# mounted.
 #
 # 27's mds takes / as the boot volume only when /System/Volumes/Data is another filesystem, and aborts otherwise. The
 # stand-in is an empty volume named AnxData in the root container, not the real System/Data volume group.
@@ -21,7 +22,7 @@ vols() { # "disk1s5 UUID name", one line for each APFS volume of every drive
 		/^[ |]*"UUID" = "/ { split($0, f, "\""); u = f[4] }
 		END { out() }'
 }
-ours() { vols | awk -v c="$C" '$3 == "AnxData" && NF == 3 && $1 ~ ("^" c "s[0-9]+$") { print $1 }'; }
+ours() { vols | awk -v c="$C" -v v="${1:-AnxData}" '$3 == v && NF == 3 && $1 ~ ("^" c "s[0-9]+$") { print $1 }'; }
 
 # the container by the device mounted at /, and that volume must have the UUID the loader told the kernel to boot
 R=$(mount | sed -n 's|^/dev/\(disk[0-9]*s[0-9]*\) on / (apfs.*|\1|p')
@@ -34,6 +35,8 @@ B=$(sysctl -n kern.bootuuid 2>/dev/null)
 for D in $(vols | awk -v c="$C" '$3 == "AnxData" && NF == 3 && $1 !~ ("^" c "s[0-9]+$") { print $1 }'); do
 	say "left $D alone: an AnxData volume, but not in the container of / ($C)"
 done
+
+[ "$1" = early ] || rm -rf /.Spotlight-V100.old
 
 # older versions listed the volume in fstab. An install copied from a stick still names the stick's volume there, and
 # diskarbitrationd would mount that one here. Nothing needs the line: the mount below goes by device.
@@ -66,4 +69,34 @@ mount_apfs "/dev/$D" $M
 mount | grep -q "^/dev/$D on $M (apfs" || { say "could not mount $D at $M"; exit 1; }
 say "mounted $D at $M${1:+ ($1)}"
 # an mds that is already there has asked too soon
-[ "$1" = early ] || launchctl kickstart -k system/com.apple.metadata.mds >/dev/null 2>&1
+[ "$1" = early ] || { launchctl kickstart -k system/com.apple.metadata.mds >/dev/null 2>&1; exit 0; }
+
+# Spotlight's index of /. mds never writes the settings file in /.Spotlight-V100 while that folder lies on the volume
+# mounted at / itself, so it did not find its index again and built a new one at every start (about 110 MB each, never
+# removed). It accepts a volume of its own there. Only before mds runs; without it everything is as it was.
+S=/.Spotlight-V100
+n=0; while D=$(ours AnxIndex); [ -z "$D" ] && [ $n -lt 3 ]; do n=$((n+1)); sleep 1; done
+if [ -z "$D" ]; then
+	newfs_apfs -A -v AnxIndex "/dev/$C" >/dev/null 2>&1
+	n=0; while D=$(ours AnxIndex); [ -z "$D" ] && [ $n -lt 5 ]; do n=$((n+1)); sleep 1; done
+fi
+[ "$(echo "$D" | wc -l)" -eq 1 ] && [ -n "$D" ] || { say "no volume for Spotlight's index, or more than one: left it on /"; exit 0; }
+# diskarbitrationd never mounts it by itself: in /Volumes everybody could read it (no owners on an external drive), and
+# an index holds words out of everybody's files
+U=$(vols | awk -v d="$D" '$1 == d { print $2 }')
+grep -q "^UUID=$U none " /etc/fstab 2>/dev/null || echo "UUID=$U none apfs rw,noauto" >> /etc/fstab
+# the indexes that were left on /: put aside here, which is quick, and removed later in the start (anathema-bootfix)
+[ -d $S/Store-V2 ] && [ ! -e $S.old ] && mv $S $S.old
+mkdir -p $S
+mount_apfs -o nobrowse "/dev/$D" $S
+# Root and mds only, as macOS has it (308 is _mds_stores). The empty tmpfs below keeps the volume busy: diskarbitrationd
+# unmounts an external drive's volumes while nobody is logged in, and a PC's own drive counts as external.
+if mount | grep -q "^/dev/$D on $S (apfs" && chown 0:308 $S && chmod 710 $S && mkdir -p $S/.anx &&
+	mount_tmpfs -o nobrowse -s 1m $S/.anx; then
+	say "mounted $D at $S"
+else
+	umount $S >/dev/null 2>&1
+	rmdir $S && [ -d $S.old ] && mv $S.old $S
+	say "could not mount $D at $S: left Spotlight's index on /"
+fi
+exit 0
