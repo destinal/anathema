@@ -3,7 +3,7 @@
 
 use crate::{default_cache, ev, fail, Args};
 use anathema_media::kdk::{cpio, pbzx, xar::Xar};
-use anathema_media::{blockstore, download, hash, http, m27, readat::ReadAt};
+use anathema_media::{blockstore, download, durable, hash, http, m27, readat::ReadAt};
 use anyhow::{anyhow, bail, Context, Result};
 use plist::Value;
 use serde_json::json;
@@ -152,13 +152,40 @@ fn hex(b: &[u8]) -> String {
 pub fn run(a: &Args) -> Result<i32> {
     let cache = a.path("cache").unwrap_or_else(default_cache);
     std::fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
+    if durable::restarted(&cache) {
+        // whatever the list of blocks says, a power cut may have taken some of them
+        if blockstore::Store::is_store(&cache.join(STORE_NAME)) {
+            ev::step("checksum", "Checking the download");
+            let mut prog = ev::Progress::new("bytes");
+            let (kept, dropped) = blockstore::recheck(&cache.join(STORE_NAME), &mut |a, b| prog.at(a, b))?;
+            ev::log(format!("after a restart: {kept} downloaded blocks are good, {dropped} are not and will be fetched again"));
+            if dropped > 0 {
+                durable::remove(&cache.join(FETCHED))?;
+            }
+        }
+        // a whole package has no list of what was flushed
+        durable::remove(&cache.join("InstallAssistant.sha256"))?;
+    }
+    durable::seen_this_start(&cache)?;
+    if a.flag("accept-license") && !a.flag("full") && a.opt("license-sha256").is_some_and(|sha| all_here(&cache, sha)) {
+        // nothing is left to ask Apple for, so this works without a network
+        ev::log("the download is complete already");
+        ev::emit(json!({"event": "fetched", "path": cache.join(STORE_NAME).display().to_string(), "build": BUILD}));
+        return Ok(0);
+    }
     // the copy on the installer's USB drive, when there is a right one; else everything comes from Apple
     if let Some(path) = a.opt("media") {
         if a.flag("full") {
             ev::log("--full downloads the whole package: the copy on the drive holds only the parts the installer reads");
         } else {
             match crate::media::Media::embedded(Path::new(path)) {
-                Ok(m) => return crate::media::run(a, &cache, Arc::new(m)),
+                Ok(m) => {
+                    let code = crate::media::run(a, &cache, Arc::new(m))?;
+                    if code == 0 && blockstore::Store::is_store(&cache.join(STORE_NAME)) {
+                        note_all_here(&cache)?;
+                    }
+                    return Ok(code);
+                }
                 Err(e) => ev::log(format!("not using the copy of macOS at {path}: {e}")),
             }
         }
@@ -175,7 +202,11 @@ pub fn run(a: &Args) -> Result<i32> {
     // the parts of the package the build reads, block by block, unless the whole package is asked for (or there
     // is no chunk list to check blocks against)
     if !a.flag("full") && p.integrity.is_some() && !complete(&cache, p.size) {
-        return fetch_store(a, &cache, &p);
+        let code = fetch_store(a, &cache, &p)?;
+        if code == 0 && !a.flag("lazy") {
+            note_all_here(&cache)?;
+        }
+        return Ok(code);
     }
     let target = cache.join(PKG_NAME);
     if !complete(&cache, p.size) {
@@ -188,6 +219,26 @@ pub fn run(a: &Args) -> Result<i32> {
     }
     ev::emit(json!({"event": "fetched", "path": target.display().to_string(), "build": BUILD}));
     Ok(0)
+}
+
+/// Written once every block the build reads is in the store: which file they are of, and the license that was accepted.
+const FETCHED: &str = "fetched";
+
+fn fetched_text(identity: &str, license: &str) -> String {
+    format!("build {BUILD}\nstore {identity}\nlicense {license}\n")
+}
+
+fn note_all_here(cache: &Path) -> Result<()> {
+    let accepted = std::fs::read_to_string(cache.join("license-accepted.txt"))?;
+    let license = accepted.lines().find_map(|l| l.strip_prefix("sha256 ")).context("no license on record")?;
+    durable::write(&cache.join(FETCHED), fetched_text(&blockstore::Store::identity(&cache.join(STORE_NAME))?, license).as_bytes())
+}
+
+/// Whether an earlier fetch got everything under this very license, and it is still here or was used up by the build.
+fn all_here(cache: &Path, license: &str) -> bool {
+    let dir = cache.join(STORE_NAME);
+    let identity = if blockstore::Store::is_store(&dir) { blockstore::Store::identity(&dir).ok() } else { crate::build::consumed_identity(cache) };
+    identity.is_some_and(|id| std::fs::read_to_string(cache.join(FETCHED)).is_ok_and(|t| t == fetched_text(&id, license)))
 }
 
 /// The folder [`fetch_store`] keeps the package's blocks in (see `anathema_media::blockstore`).
@@ -411,6 +462,26 @@ fn os_free(_p: &Path) -> Option<u64> {
 
 #[cfg(test)]
 mod free_space_tests {
+    #[test]
+    fn a_complete_download_needs_no_network_under_the_same_license_only() {
+        use super::*;
+        let d = std::env::temp_dir().join(format!("anathema-allhere-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let store = d.join(STORE_NAME);
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("meta"), "url u\nlen 5\netag e\nlayout l\n").unwrap();
+        std::fs::write(store.join("data"), "12345").unwrap();
+        assert!(!all_here(&d, "sha"), "a store alone says nothing about being complete");
+        std::fs::write(d.join(FETCHED), fetched_text(&blockstore::Store::identity(&store).unwrap(), "sha")).unwrap();
+        assert!(all_here(&d, "sha") && !all_here(&d, "another"));
+        // used up by the build: still nothing to fetch
+        assert!(crate::build::release_store(&d).unwrap() && !store.exists());
+        assert!(all_here(&d, "sha"));
+        std::fs::remove_file(d.join(format!("{STORE_NAME}.consumed"))).unwrap();
+        assert!(!all_here(&d, "sha"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn free_space_is_reported() {
         let d = std::env::temp_dir();

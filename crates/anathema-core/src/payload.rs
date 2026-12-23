@@ -274,11 +274,13 @@ pub fn credentials(dir: &Path, user: &str, full_name: &str, password: &str, auto
     ensure!(password.chars().count() >= 4 && !password.chars().any(char::is_control), "the password must be at least 4 characters");
     ensure!(full_name.chars().count() <= 80 && !full_name.chars().any(char::is_control), "the full name must be one line of at most 80 characters");
     fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let salt = match fs::read(dir.join("salt")) {
         Ok(s) if s.len() == 32 => s,
         _ => {
             let s = random::<32>()?.to_vec();
-            fs::write(dir.join("salt"), &s)?;
+            private(&dir.join("salt"), &s)?;
             s
         }
     };
@@ -291,15 +293,15 @@ pub fn credentials(dir: &Path, user: &str, full_name: &str, password: &str, auto
         ]),
     )]);
     let blob = base64(&bplist(&shadow)?);
-    fs::write(dir.join("user"), format!("{user}\n"))?;
+    private(&dir.join("user"), format!("{user}\n").as_bytes())?;
     // the name the login window shows; without one it is the account name, as before
     let full = dir.join("fullname");
     if full_name.trim().is_empty() {
         let _ = fs::remove_file(&full);
     } else {
-        fs::write(&full, format!("{}\n", full_name.trim()))?;
+        private(&full, format!("{}\n", full_name.trim()).as_bytes())?;
     }
-    fs::write(dir.join("shd.b64"), &blob)?;
+    private(&dir.join("shd.b64"), blob.as_bytes())?;
     let kc = dir.join("kcpassword");
     let _ = fs::remove_file(&kc);
     if autologin {
@@ -309,10 +311,38 @@ pub fn credentials(dir: &Path, user: &str, full_name: &str, password: &str, auto
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         o.open(&kc)?.write_all(&kcpassword(password.as_bytes()))?;
     }
+    Ok(account_stamp(user, autologin, &blob, full_name))
+}
+
+/// Flushed, and for its owner (root, in the installer) only: the hash is as good as a list to try passwords against.
+fn private(path: &Path, bytes: &[u8]) -> Result<()> {
+    anathema_media::durable::write(path, bytes)?;
+    #[cfg(unix)]
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(())
+}
+
+/// `account`: the password becomes what macOS stores the moment it was entered, and nothing else of it is kept. The
+/// checksum comes last: with it the account is complete, and `build --account-ready` needs no password.
+pub fn store_account(dir: &Path, user: &str, full_name: &str, password: &str) -> Result<()> {
+    anathema_media::durable::remove(&dir.join("complete"))?;
+    let stamp = credentials(dir, user, full_name, password, false)?;
+    private(&dir.join("complete"), stamp.as_bytes())
+}
+
+/// The account [`store_account`] left in `dir`: its name and its stamp. None when it is not complete or was changed.
+pub fn stored_account(dir: &Path) -> Option<(String, String)> {
+    let read = |n: &str| fs::read_to_string(dir.join(n)).ok();
+    let (user, blob, want) = (read("user")?.trim_end().to_string(), read("shd.b64")?, read("complete")?);
+    let stamp = account_stamp(&user, false, &blob, &read("fullname").unwrap_or_default());
+    (stamp == want && !dir.join("kcpassword").exists()).then_some((user, stamp))
+}
+
+fn account_stamp(user: &str, autologin: bool, blob: &str, full_name: &str) -> String {
     // the stamp of an account without a full name is what it was before there were full names
     let named = if full_name.trim().is_empty() { String::new() } else { format!(" {}", full_name.trim()) };
     let digest = Sha256::digest(format!("{user} {autologin} {blob}{named}"));
-    Ok(digest.iter().take(8).map(|b| format!("{b:02x}")).collect())
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
 fn base64(d: &[u8]) -> String {
@@ -579,6 +609,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_stored_account_needs_no_password_and_holds_none() {
+        let d = std::env::temp_dir().join(format!("anathema-stored-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        assert!(stored_account(&d).is_none());
+        store_account(&d, "ada", "Ada Lovelace", "correct horse").unwrap();
+        let (user, stamp) = stored_account(&d).unwrap();
+        assert_eq!(user, "ada");
+        assert_eq!(stamp, credentials(&d, "ada", "Ada Lovelace", "correct horse", false).unwrap(), "the finished steps stay valid");
+        for e in fs::read_dir(&d).unwrap().flatten() {
+            assert!(!String::from_utf8_lossy(&fs::read(e.path()).unwrap()).contains("correct"), "{:?}", e.path());
+            #[cfg(unix)]
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&e.metadata().unwrap().permissions()) & 0o077, 0, "{:?}", e.path());
+        }
+        // changed or cut off: asked for again
+        fs::write(d.join("shd.b64"), "AAAA").unwrap();
+        assert!(stored_account(&d).is_none());
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     /// `build --password-stdin --user NAME` as far as it can run without Apple's packages: the account the build
     /// writes (creds/user, creds/shd.b64) is copied into the payload like `make` does, and root-apply puts the hash

@@ -3,7 +3,7 @@
 //! stamp in OUT/.done and is skipped on the next run while its inputs are the same.
 
 use crate::{direct, ev, fail, fetch, kc, payload, root, Args};
-use anathema_media::{apfs_tree, apfs_tree_write, m27};
+use anathema_media::{apfs_tree, apfs_tree_write, durable, m27};
 use anyhow::{Context, Result};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -73,9 +73,12 @@ impl Steps {
             ev::step_end(id, 0.0, true);
             return Ok(());
         }
-        let _ = std::fs::remove_file(&stamp);
+        durable::remove(&stamp)?;
         f().with_context(|| format!("step {id}"))?;
-        std::fs::write(&stamp, key)?;
+        // the stamp says "done" also after a power cut: all the step wrote goes to the drive before it, and what it wrote
+        // onto the target it has flushed itself
+        durable::flush_all(&self.done)?;
+        durable::write(&stamp, key.as_bytes())?;
         ev::step_end(id, t.elapsed().as_secs_f64(), false);
         Ok(())
     }
@@ -166,6 +169,17 @@ fn volume_opts(account_stamp: &str, deterministic: bool, size: u64) -> apfs_tree
         preboot: Some(id("preboot", TEST_PREBOOT_UUID)),
         gpt: false,
         time: Some(BUILD_TIME_NS),
+    }
+}
+
+/// `account --out DIR --user NAME [--full-name TEXT] --password-stdin`: see [`payload::store_account`].
+pub fn account(a: &Args) -> Result<()> {
+    let out = a.path("out").context("--out is required")?;
+    let mut password = String::new();
+    std::io::stdin().read_line(&mut password).context("reading the password")?;
+    match payload::store_account(&out.join("creds"), a.opt("user").unwrap_or("anathema"), a.opt("full-name").unwrap_or(""), password.trim_end_matches(['\r', '\n'])) {
+        Ok(()) => Ok(()),
+        Err(e) => fail("args", format!("{e:#}"), ""),
     }
 }
 
@@ -262,8 +276,10 @@ pub fn run(a: &Args) -> Result<()> {
     }
     // asked for before hours of work; a library caller hands it over, the program reads it from stdin so it never shows
     // in the process list
+    let ready = a.flag("account-ready");
     let mut password = String::new();
     match a.secret() {
+        _ if ready => {}
         Some(p) => password = p.to_string(),
         None => {
             if !a.flag("password-stdin") {
@@ -276,9 +292,18 @@ pub fn run(a: &Args) -> Result<()> {
     let user = a.opt("user").unwrap_or("anathema").to_string();
     let account = ctx.out.join("creds");
     // --full-name: what the login window and the system call the person ("Ada Lovelace"); default: the account name
-    let account_stamp = match payload::credentials(&account, &user, a.opt("full-name").unwrap_or(""), password, a.flag("test-autologin")) {
-        Ok(s) => s,
-        Err(e) => return fail("args", format!("{e:#}"), ""),
+    // --account-ready: `account` made it earlier, nobody has the password any more
+    let (user, account_stamp) = if ready {
+        match payload::stored_account(&account) {
+            Some(a) => a,
+            None => return fail("account", "the account in the build folder is missing or damaged", "enter the account again"),
+        }
+    } else {
+        let made = payload::credentials(&account, &user, a.opt("full-name").unwrap_or(""), password, a.flag("test-autologin"));
+        match made {
+            Ok(s) => (user, s),
+            Err(e) => return fail("args", format!("{e:#}"), ""),
+        }
     };
     let source = match a.opt("source") {
         Some(s) => s.to_string(),
@@ -344,6 +369,7 @@ pub fn run(a: &Args) -> Result<()> {
         }
     }
     let mut steps = Steps { done: ctx.out.join(".done"), key: env!("CARGO_PKG_VERSION").into() };
+    after_a_restart(&ctx.out, &ctx.cache)?;
     // the kernel collection depends on the KDK and the kexts only: built beside the extraction and translation, with
     // its own stamp (it does not wait for, or redo after, the steps before it)
     let (kernel_job, kc_params) = {
@@ -377,14 +403,16 @@ pub fn run(a: &Args) -> Result<()> {
         None => extract_params,
     };
     let placed_file = inputs.join("placed.json");
+    let restarted = durable::restarted(&ctx.out);
     if placing.is_some() && ctx.out.join(".done/extract").exists() {
         // the stamp is in OUT, the contents are on the target: something else may have been written there since
-        let intact = anathema_media::apfs_place::Placed::load(&placed_file).and_then(|p| p.intact(32)).unwrap_or(false);
+        let intact = anathema_media::apfs_place::Placed::load(&placed_file).and_then(|p| p.intact(if restarted { usize::MAX } else { 32 })).unwrap_or(false);
         if !intact {
             ev::log("the target no longer holds the files extracted onto it: extracting them again");
-            std::fs::remove_file(ctx.out.join(".done/extract"))?;
+            durable::remove(&ctx.out.join(".done/extract"))?;
         }
     }
+    durable::seen_this_start(&ctx.out)?;
     // the store is only read by this step: once it has gone through (every needed block read and checked) the
     // 10 GB of blocks go, unless --keep-store; a failed extraction keeps them for the next try
     let store_dir = (a.opt("source").is_none() && source == ctx.cache.join(fetch::STORE_NAME).display().to_string()).then(|| ctx.cache.join(fetch::STORE_NAME));
@@ -399,7 +427,13 @@ pub fn run(a: &Args) -> Result<()> {
     let early_ok = a.flag("aot-during-extract") && aot_mode != "none" && ctx.store == m27::Store::Tree && a.opt("aot-from").is_none() && !ctx.out.join(".done/aot").exists();
     extract_and_release(&ctx.cache, keep_store, || steps.run("extract", "Extracting macOS from Apple's installer", &extract_params, || {
         if consumed {
+            // the next fetch gets it again instead of saying that everything is here
+            durable::remove(&consumed_marker(&ctx.cache))?;
             return fail("fetch", "the download store was removed after an earlier extraction, and the inputs have to be extracted again", "run `anathema-core fetch --accept-license` again (build --keep-store keeps the store)");
+        }
+        if placing.is_some() {
+            // the volume is made of the files that are about to be written over
+            durable::remove(&ctx.out.join(".done/apfs"))?;
         }
         // m27-extract wants new folders; a half extracted part is started over
         for part in ["system", "cryptex-os", "cryptex-app", "cryptex-rosetta"] {
@@ -673,6 +707,26 @@ pub fn run(a: &Args) -> Result<()> {
     Ok(())
 }
 
+/// The PC was started again since this build last ran: what finished steps left was flushed before their stamps, but the
+/// half done work of the others goes, because it is kept and recognised by name only.
+fn after_a_restart(out: &Path, cache: &Path) -> Result<()> {
+    if !durable::restarted(out) {
+        return durable::seen_this_start(out);
+    }
+    ev::log("this build was interrupted by a restart: carrying on after the last finished step");
+    let drop_dir = |d: PathBuf| match std::fs::remove_dir_all(&d) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("removing {}", d.display())),
+        _ => Ok(()),
+    };
+    if !out.join(".done/extract").exists() {
+        drop_dir(cache.join("work").join(fetch::BUILD))?;
+    }
+    if !out.join(".done/kernel").exists() {
+        drop_dir(cache.join("kdk"))?;
+    }
+    Ok(())
+}
+
 /// What extraction leaves free on the target for what comes after it: the translated programs (3.3 GB), the
 /// compressed files (0.6 GB), other new files and the volume's metadata. Files that do not fit go to the scratch space.
 const PLACE_ROOM: u64 = 4608 << 20;
@@ -695,7 +749,7 @@ pub(crate) fn release_store(cache: &Path) -> Result<bool> {
         return Ok(false);
     }
     let id = anathema_media::blockstore::Store::identity(&dir)?;
-    std::fs::write(consumed_marker(cache), id)?;
+    durable::write(&consumed_marker(cache), id.as_bytes())?;
     std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
     Ok(true)
 }
@@ -732,6 +786,43 @@ pub(crate) fn dir_bytes(p: &Path) -> Result<u64> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// A stamp speaks for work that is on the drive; after a restart only the work of unfinished steps goes.
+    #[test]
+    fn a_restart_keeps_finished_steps_and_drops_half_done_ones() {
+        let d = std::env::temp_dir().join(format!("anathema-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (out, cache) = (d.join("out"), d.join("cache"));
+        let work = cache.join("work").join(fetch::BUILD);
+        for p in [out.join(".done"), work.clone(), cache.join("kdk/x")] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let runs = std::cell::Cell::new(0);
+        let steps = |params: &str, ok: bool| {
+            Steps { done: out.join(".done"), key: "k".into() }.run("kernel", "t", params, || {
+                runs.set(runs.get() + 1);
+                assert!(!out.join(".done/kernel").exists(), "no stamp while the step runs");
+                anyhow::ensure!(ok, "cut");
+                Ok(())
+            })
+        };
+        after_a_restart(&out, &cache).unwrap();
+        steps("a", true).unwrap();
+        steps("a", true).unwrap();
+        assert_eq!(runs.get(), 1);
+        after_a_restart(&out, &cache).unwrap();
+        assert!(work.exists(), "the same start of the PC: nothing was lost");
+        std::fs::write(out.join(".boot"), "an earlier start").unwrap();
+        if durable::restarted(&out) {
+            after_a_restart(&out, &cache).unwrap();
+            assert!(!work.exists() && cache.join("kdk/x").exists(), "the kernel step was finished, the extraction was not");
+        }
+        // a step that is cut while it is made again for other parameters doesn't pass for the old one
+        assert!(steps("b", false).is_err());
+        steps("a", true).unwrap();
+        assert_eq!(runs.get(), 3);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     /// Many small files with long names: the metadata-heavy case. The writer must fit in the size it is given.
     #[test]
