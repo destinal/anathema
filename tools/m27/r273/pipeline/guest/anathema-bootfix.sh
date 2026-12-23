@@ -25,7 +25,15 @@ launchctl print system/com.apple.loginwindow >/dev/null 2>&1 || pmset boot >/dev
 L=/System/Cryptexes/Rosetta/System/Library
 [ -e $L/dyld ] || { mkdir -p $L && ln -s /System/Library/dyld $L/dyld && say "linked $L/dyld"; }
 
-# 4. The Data volume, if the boot task did not mount it (see anathema-datavol).
 n=0; until diskutil list >/dev/null 2>&1 || [ $n -ge 60 ]; do n=$((n+1)); sleep 1; done
+
+# 4. The kernel makes low-priority threads sleep before each disk read while others read. It leaves that out for drives
+#    that schedule by priority themselves, which is every Apple SSD and no PC's drive (DK_FEATURE_PRIORITY in xnu's
+#    vfs_init_io_attributes), so parts of an app's first start wait here as on no Mac. Only when / is on an SSD: on a
+#    hard disk the sleeping helps.
+diskutil info / 2>/dev/null | grep -q "Solid State: *Yes" &&
+	sysctl debug.lowpri_throttle_enabled=0 >/dev/null 2>&1 && say "startup drive is an SSD: disk throttling off"
+
+# 5. The Data volume, if the boot task did not mount it (see anathema-datavol).
 /usr/local/sbin/anathema-datavol
 : > /var/run/anathema-bootfix.done

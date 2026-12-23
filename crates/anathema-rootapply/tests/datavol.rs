@@ -36,7 +36,7 @@ impl Mac {
         let dir = std::env::temp_dir().join(format!("anx-datavol-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("bin")).unwrap();
-        for (f, s) in [("calls", ""), ("log", ""), ("fstab", fstab), ("mounts", mounts), ("bootuuid", bootuuid)] {
+        for (f, s) in [("calls", ""), ("log", ""), ("fstab", fstab), ("mounts", mounts), ("bootuuid", bootuuid), ("drive", ""), ("sysctls", "")] {
             fs::write(dir.join(f), s).unwrap();
         }
         let m = Mac { dir };
@@ -47,8 +47,8 @@ impl Mac {
         for (tool, body) in [
             ("ioreg", format!("cat {d}/ioreg")),
             ("mount", format!("cat {d}/mounts")),
-            ("sysctl", format!("cat {d}/bootuuid; [ -s {d}/bootuuid ]")),
-            ("diskutil", format!("[ \"$1\" = list ] && exit 0; echo \"diskutil $*\" >> {d}/calls; cat {d}/added >> {d}/ioreg")),
+            ("sysctl", format!("case \"$*\" in *=*) echo \"$*\" >> {d}/sysctls;; *) cat {d}/bootuuid; [ -s {d}/bootuuid ];; esac")),
+            ("diskutil", format!("[ \"$1\" = list ] && exit 0; [ \"$1\" = info ] && exec cat {d}/drive; echo \"diskutil $*\" >> {d}/calls; cat {d}/added >> {d}/ioreg")),
             ("mount_apfs", format!("echo \"mount_apfs $*\" >> {d}/calls; echo \"$1 on $2 (apfs, local, journaled)\" >> {d}/mounts")),
             ("newfs_apfs", format!("echo \"newfs_apfs $*\" >> {d}/calls; cat {d}/added >> {d}/ioreg; [ ! -e {d}/hang ] || exec /bin/sleep 60")),
             (
@@ -209,6 +209,21 @@ fn bootfix_mounts_what_a_stopped_newfs_apfs_left() {
     assert!(Command::new("/bin/kill").args(["-TERM", "--", &format!("-{}", c.id())]).status().unwrap().success());
     assert!(!c.wait().unwrap().success());
     assert_eq!(m.run().calls, format!("newfs_apfs -A -v AnxData /dev/disk3\nmount_apfs /dev/disk3s5 {DATA}\n"));
+}
+
+#[test]
+fn throttling_goes_off_only_when_the_system_is_on_an_ssd() {
+    for (name, drive, want) in [
+        ("ssd", "   Device Location:           External\n   Solid State:               Yes\n", "debug.lowpri_throttle_enabled=0\n"),
+        ("hdd", "   Solid State:               No\n", ""),
+        ("usb", "   Solid State:               Info not available\n", ""),
+    ] {
+        let m = Mac::new(name, &with_root(&[]), ROOT, "", "CCCC-1");
+        fs::write(m.dir.join("drive"), drive).unwrap();
+        assert!(m.command("bootfix", &[]).status().unwrap().success());
+        assert_eq!(fs::read_to_string(m.dir.join("sysctls")).unwrap(), want, "{name}");
+        fs::remove_dir_all(&m.dir).unwrap();
+    }
 }
 
 /// apply.sh over a system that has an older wrapper: new text, and Apple's program stays what .real is.
