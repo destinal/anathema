@@ -14,3 +14,14 @@ static int anx_v_getattrlist(kauth_cred_t cred, struct vnode *vp, void *label, s
     if (!anx_eval_on) return anx_h_vnode_check_getattrlist((uint64_t)cred, (uint64_t)vp, (uint64_t)label, (uint64_t)al, 0, 0);
     return anx_file1(ANX_OP_FILE_READ_METADATA, vp);
 }
+/* access(2) with R_OK, W_OK, X_OK, and the "user access" attribute, one bit at a time. X_OK on a directory is a search,
+ * which no operation is about; F_OK and the extended bits (1 << 9 and up) are not asked about on 27.3 either. */
+static int anx_v_access(kauth_cred_t cred, struct vnode *vp, void *label, int mode) {
+    if (!anx_eval_on) return anx_h_vnode_check_access((uint64_t)cred, (uint64_t)vp, (uint64_t)label, (uint64_t)mode, 0, 0);
+    int ops[3], n = 0;
+    if (!vp) return 0;
+    if (mode & VREAD) ops[n++] = ANX_OP_FILE_READ_DATA; /* the kernel hands over R_OK << 6 and so on (mac_vfs.c) */
+    if (mode & VWRITE) ops[n++] = ANX_OP_FILE_WRITE_DATA;
+    if ((mode & VEXEC) && vnode_vtype(vp) != VDIR) ops[n++] = ANX_OP_PROCESS_EXEC;
+    return n ? anx_file(ops, n, vp, 0, 0, 0) : 0;
+}
