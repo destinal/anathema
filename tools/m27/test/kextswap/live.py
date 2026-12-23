@@ -79,17 +79,17 @@ class SwapVm:
 
     def record(self, k):
         """Where the kernel notes its copy of k's __DATA. The search takes seconds; all copies of one saved state have it at the same place, which is checked."""
-        m, f = self.mem(), None; want = struct.pack("<3Q", k.mutable()[0][5], *k.mutable()[0][1:3])
-        with contextlib.suppress(OSError): s = os.stat(self.v.out / "base-ram"); f = NOTES / f"{self.bid}-{s.st_ino}-{s.st_mtime_ns}"
+        m, f, copy = self.mem(), self.v.out / f"record-{self.bid}", False; want = struct.pack("<3Q", k.mutable()[0][5], *k.mutable()[0][1:3])
+        with contextlib.suppress(OSError): s = os.stat(self.v.out / "base-ram"); f, copy = NOTES / f"{self.bid}-{s.st_ino}-{s.st_mtime_ns}", True
         try:
             with contextlib.suppress(OSError, ValueError, TypeError):
-                if f and m.read(pa := int(f.read_text()), 24) == want: return pa
+                if m.read(pa := int(f.read_text()), 24) == want: return pa
             pa = None
-            if f:                                          # a copy: the saved memory is a file, searched without copying it
+            if copy:                                       # a copy: the saved memory is a file, searched without copying it
                 with contextlib.suppress(swap.Refused): b = RamFile(self.v.out / "base-ram"); pa = swap.saved_copy(b.find, b.read, k)
             if pa is None or m.read(pa, 24) != want: pa = swap.saved_copy(m.find, m.read, k)
         finally: m.close()
-        if f: f.parent.mkdir(parents=True, exist_ok=True); f.write_text(str(pa))
+        f.parent.mkdir(parents=True, exist_ok=True); f.write_text(str(pa))
         return pa
 
     def swap(self, sw):

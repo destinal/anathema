@@ -1,14 +1,19 @@
-# The standing base: one saved VM for all these drivers. KEXT, then its device (rp = behind a PCIe root port of its own; NICs get netdev, MAC and a
-# net of their own: line n has MAC 52:54:00:12:35:n and 10.0.(20+n).0/24). A driver whose Info.plist changed gets a base of its own by itself.
-# bcm57766 (AnathemaBGE) and yukon (AnathemaMSK) cannot be in a saved VM: EXTRA=... in front, a full boot each time.
+# The standing base: one saved VM for all these drivers. KEXT ("-" = none), then its device (rp = behind a PCIe root port of its own; NICs get netdev,
+# MAC and a net of their own: line n has MAC 52:54:00:12:35:n and 10.0.(20+n).0/24). A driver whose Info.plist changed gets a base of its own by itself.
+# The Wi-Fi cards are for AnathemaWiFi and AnxWiFi80211, which always get a base of their own (large, and other builds take other cards).
+# bcm57766, yukon and the Wi-Fi models can be saved with qemu branch khot-save only, and only while no driver uses them.
 AnathemaIGC     rp nic igc
 AnathemaRGE     rp nic rtl8125
 AnathemaRE      rp nic rtl8168
 AnathemaALC     rp nic ar8171
 AnathemaAQ      rp nic aqc107
-AnathemaBGE     -
-AnathemaMSK     -
+AnathemaBGE     rp nic bcm57766
+AnathemaMSK     rp nic yukon
 AnathemaHDA     -device intel-hda,id=hda -device hda-duplex,bus=hda.0
-AnathemaI2CHID  -device i2c-hid-touchpad
+AnathemaI2CHID  -device intel-lpss-i2c,id=i2c0,addr=0x15 -device i2c-hid-touchpad
 AnathemaPS2     -
 AnathemaAXEN    -
+-               rp nic iwl-ax201
+-               rp nic mt7921
+-               rp nic wcn6855,ap5=on,ap5-wpa=on
+-               rp nic rtl8852ce

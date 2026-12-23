@@ -160,7 +160,7 @@ def standing():
     f = D / "standing" / sha((HERE / "standing.txt").read_bytes())[:12]
     with lock("standing"):
         if not (f / "ok").is_file():
-            for name, _ in standing_lines(): b = Kext(HERE.parents[1] / "kext" / name).bundle; shutil.copytree(b, f / b.name, dirs_exist_ok=True)
+            for name in [n for n, _ in standing_lines() if n != "-"]: b = Kext(HERE.parents[1] / "kext" / name).bundle; shutil.copytree(b, f / b.name, dirs_exist_ok=True)
             (f / "ok").touch()
     a = [Kext(b) for b in sorted(f.glob("*.kext"))]; return {k.bid: k for k in a}
 

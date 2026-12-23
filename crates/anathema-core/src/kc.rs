@@ -527,6 +527,7 @@ mod tests {
             aot_backend: String::new(),
             aot_glue: String::new(),
             test_vm: std::env::var("HOT_VIRTIO").is_ok(),
+            gpu: false,
         };
         build_with(&ctx, &ctx.out, Some(&e("HOT_KEPT")), |cfg, _| {
             let dir = e("HOT_KEXTS");
