@@ -23,6 +23,26 @@ static u64 rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17
 static const u32 sp[] = {0, 0x80000000, 1, 0x80000001, 0x007fffff, 0x00800000, 0x3f800000, 0xbf800000, 0x3f800001, 0x7f7fffff, 0xff7fffff,
                          0x7f800000, 0xff800000, 0x7fc00000, 0x33800000, 0x40000000, 0x3f000000, 0x7ff00000, 0x3ff00000, 0xfff80000, 0x00100000};
 static int same(const u32 *a, const u32 *b, int d) { return *a == *b && (!d || a[1] == b[1]); }
+/* The FMA3 body mixes VEX and SSE code, which Haswell punishes while an upper half of a ymm register is in use, whatever is
+ * in it: come in as 256-bit code without vzeroupper leaves the registers, and ask XSAVE whether the unit cleaned them. */
+static int uppers_in_use(void) {
+    static u8 area[4096] __attribute__((aligned(64)));
+    __asm__ volatile("xsave64 %0" : "+m"(area) : "a"(7), "d"(0));
+    return area[512] >> 2 & 1;
+}
+static int unit_leaves_uppers(cpu_t *c) {
+    void *p = c;
+    __asm__ volatile("vzeroupper" ::: "memory");
+    if (uppers_in_use()) return 0; /* a processor that doesn't keep track */
+    __asm__ volatile("push %%rbp; mov %%rsp, %%rbp; and $-16, %%rsp; vpcmpeqd %%xmm0, %%xmm0, %%xmm0; vinsertf128 $1, %%xmm0, %%ymm0, %%ymm0\n\t"
+                     "xor %%esi, %%esi; call *%1; mov %%rbp, %%rsp; pop %%rbp"
+                     : "+D"(p) : "a"((void *)UNIT)
+                     : "rbx", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "memory", "cc",
+                       "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+    int n = uppers_in_use();
+    __asm__ volatile("vzeroupper" ::: "memory");
+    return n;
+}
 int main(void) {
     __builtin_cpu_init();
     if (!__builtin_cpu_supports("fma")) { puts("no FMA here: skipped"); return 0; }
@@ -39,6 +59,11 @@ int main(void) {
         UNIT(&c, 0);
         if (c.x[1] != (u64)out[m + 1]) { printf("body %d stopped early\n", m); return 1; }
     }
+#ifdef UPPER
+    memset(&c, 0, sizeof c);
+    c.x[0] = (u64)in; c.x[1] = (u64)out[1]; c.x[2] = ROWS;
+    if (unit_leaves_uppers(&c)) { puts("the FMA3 body ran with upper halves in use"); return 1; }
+#endif
     /* the 12 results of 16 bytes: is it doubles? */
     static const char dbl[12] = {0, 0, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0};
     int bad = 0;
