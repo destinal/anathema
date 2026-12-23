@@ -126,10 +126,11 @@ static int race(double seconds)
 	       (unsigned long long)swaps, (unsigned long long)rebinds, w, e, w2, ((volatile uint32_t *)data)[1]);
 	return !(refused && !e && !w2 && ((volatile uint32_t *)data)[1] == 0x600d);
 }
+static const uint32_t nothing = 0;
 static int usermem()
 {
 	if (int e = begin()) return e;
-	int bad = 0; static const uint32_t none = 0; auto want = [&](const char *what, bool ok, const uint32_t &v = none) { bad += !ok; printf("%s %-60s 0x%x\n", ok ? "ok  " : "FAIL", what, v); };
+	int bad = 0; auto want = [&](const char *what, bool ok, const uint32_t &v = nothing) { bad += !ok; printf("%s %-60s 0x%x\n", ok ? "ok  " : "FAIL", what, v); };
 	const uint64_t size = 2 << 20, at = 0x20000000; agpu_bo_info i; uint32_t e;
 	auto import = [&](const void *p, uint64_t n) { agpu_bo_from_user u = {(uint64_t)p, n}; memset(&i, 0, sizeof i); return call(AGPU_BO_FROM_USER, &u, sizeof u, &i, sizeof i); };
 	uint32_t *c = bo(4096, 0x10000); if (!c) return 1;
