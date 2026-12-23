@@ -123,9 +123,11 @@ class AnathemaAMDGPIO : public IOInterruptController {
 
 	void amdgpio_save();
 	void amdgpio_restore();
+	bool failed(IOService *provider);
 
 public:
 	bool start(IOService *provider) override;
+	void free() override;
 	IOReturn setPowerState(unsigned long state, IOService *) override;
 
 	IOReturn registerInterrupt(IOService *nub, int source, void *target,
@@ -149,6 +151,35 @@ public:
 
 OSDefineMetaClassAndStructors(AnathemaAMDGPIO, IOInterruptController)
 
+/*
+ * There is no stop(): the drivers of the devices on our pins keep a pointer to
+ * this object, so macOS is told never to unload it (OSBundleAllowUserTerminate
+ * in Info.plist).  A start that fails gives everything back here and in free().
+ */
+bool
+AnathemaAMDGPIO::failed(IOService *provider)
+{
+	IOService::stop(provider);
+	return false;
+}
+
+void
+AnathemaAMDGPIO::free()
+{
+	if (vectors) {
+		for (int i = 0; i < sc_npins; i++)
+			if (vectors[i].interruptLock)
+				IOLockFree(vectors[i].interruptLock);
+		IODelete(vectors, IOInterruptVector, sc_npins);
+		vectors = nullptr;
+	}
+	if (sc_lock)
+		IOSimpleLockFree(sc_lock);
+	OSSafeReleaseNULL(sc_name);
+	OSSafeReleaseNULL(sc_map);
+	IOInterruptController::free();
+}
+
 bool
 AnathemaAMDGPIO::start(IOService *provider)
 {
@@ -163,7 +194,7 @@ AnathemaAMDGPIO::start(IOService *provider)
 	if (acpi->evaluateInteger("_UID", &uid) != kIOReturnSuccess) {
 		IOLog("AnathemaAMDGPIO: %s: can't find uid\n",
 		    provider->getName());
-		return false;
+		return failed(provider);
 	}
 
 	switch (uid) {
@@ -173,44 +204,45 @@ AnathemaAMDGPIO::start(IOService *provider)
 	default:
 		IOLog("AnathemaAMDGPIO: %s: uid %u not supported\n",
 		    provider->getName(), (unsigned)uid);
-		return false;
+		return failed(provider);
 	}
 
 	sc_map = provider->mapDeviceMemoryWithIndex(0, kIOMapInhibitCache);
 	if (!sc_map) {
 		IOLog("AnathemaAMDGPIO: %s: can't map registers\n",
 		    provider->getName());
-		return false;
+		return failed(provider);
 	}
 	sc_base = (volatile uint8_t *)sc_map->getVirtualAddress();
 	sc_regs = { read4_cb, write4_cb, this };
 
 	sc_lock = IOSimpleLockAlloc();
 	vectors = IONew(IOInterruptVector, sc_npins);
+	if (vectors)
+		bzero(vectors, sc_npins * sizeof(IOInterruptVector));
 	if (!sc_lock || !vectors)
-		return false;
-	bzero(vectors, sc_npins * sizeof(IOInterruptVector));
+		return failed(provider);
 	for (int i = 0; i < sc_npins; i++)
 		if (!(vectors[i].interruptLock = IOLockAlloc()))
-			return false;
+			return failed(provider);
 
 	/* one name per controller: a machine may have more than one */
 	snprintf(name, sizeof(name), "AnathemaAMDGPIO@%llx",
 	    provider->getRegistryEntryID());
 	sc_name = OSSymbol::withCString(name);
 	if (!sc_name)
-		return false;
+		return failed(provider);
 
 	if (provider->registerInterrupt(0, this,
 	    getInterruptHandlerAddress(), nullptr) != kIOReturnSuccess) {
 		IOLog("AnathemaAMDGPIO: %s: can't establish interrupt\n",
 		    provider->getName());
-		return false;
+		return failed(provider);
 	}
 	if (getPlatform()->registerInterruptController(
 	    const_cast<OSSymbol *>(sc_name), this) != kIOReturnSuccess) {
 		provider->unregisterInterrupt(0);
-		return false;
+		return failed(provider);
 	}
 	setProperty("InterruptControllerName", const_cast<OSSymbol *>(sc_name));
 	provider->enableInterrupt(0);
