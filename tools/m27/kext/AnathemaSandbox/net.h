@@ -156,3 +156,8 @@ static int anx_u_connect(kauth_cred_t cred, struct vnode *vp, void *label, socke
     static const int ops[] = { ANX_OP_NETWORK_OUTBOUND };
     return anx_file(ops, 1, vp, 0, 0, 0);
 }
+static int anx_u_bind(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct componentname *cnp, struct vnode_attr *vap) {
+    if (!anx_eval_on) return anx_h_vnode_check_uipc_bind((uint64_t)cred, (uint64_t)dvp, (uint64_t)dlabel, (uint64_t)cnp, (uint64_t)vap, 0);
+    static const int ops[] = { ANX_OP_NETWORK_BIND };
+    return cnp ? anx_file(ops, 1, dvp, cnp->cn_nameptr, cnp->cn_namelen, VSOCK) : 0; /* file-write-create was asked by create */
+}
