@@ -75,14 +75,18 @@ class Qmp:
             if "return" in r or "error" in r:
                 return r
 
-    def key(self, code, shift=False):
+    def key(self, code, shift=False, command=False):
         ev = lambda k, down: self.cmd("input-send-event", events=[{"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": k}}}])
         # the modifier first and last, a moment apart: sent at the same instant, a guest can miss it
+        if command:
+            ev("meta_l", True); time.sleep(0.06)
         if shift:
             ev("shift", True); time.sleep(0.06)
         ev(code, True); time.sleep(0.05); ev(code, False); time.sleep(0.05)
         if shift:
             ev("shift", False); time.sleep(0.06)
+        if command:
+            ev("meta_l", False); time.sleep(0.06)
 
     def type(self, text):
         names = {" ": "spc", "-": "minus", "=": "equal", ".": "dot", ",": "comma", "/": "slash"}
@@ -396,14 +400,60 @@ def finish_install(a, out, result, proc, bystander, before):
     return result
 
 
-def boot(a, out, name="boot"):
+USE_SH = """v=/Volumes/ANAUSE; cd "$HOME" || exit 1
+exec >> $v/use.txt 2>&1
+echo "=== start $(cat $v/n) $(date) $(sw_vers -productVersion) $(sw_vers -buildVersion)"; df -k /System/Volumes/Data | tail -1
+if [ -f use.sum ]; then shasum -a 256 -c use.sum && echo KEPT
+else dd if=/dev/urandom of=use.bin bs=1048576 count=$(cat $v/mib) && shasum -a 256 use.bin > use.sum && echo WRITTEN; fi
+df -k /System/Volumes/Data | tail -1; echo "=== end $(cat $v/n)"; sync; sleep 5
+sudo -S shutdown -r now < $v/pw
+"""
+
+
+def use_disk(path, password, mib):
+    """A small FAT drive with a script that macOS runs in its Terminal; its answers come back in use.txt."""
+    with open(path, "xb") as f:
+        f.truncate(128 << 20)
+    subprocess.run(["sfdisk", "-q", str(path)], input=b"label: gpt\nstart=2048,type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7\n", check=True)
+    subprocess.run(["mformat", "-i", f"{path}@@1M", "-F", "-T", str(125 << 11), "-v", "ANAUSE", "::"], check=True)
+    for name, text in (("use.sh", USE_SH), ("pw", password + "\n"), ("mib", f"{mib}\n")):
+        subprocess.run(["mcopy", "-i", f"{path}@@1M", "-", f"::{name}"], input=text.encode(), check=True)
+
+
+def use(q, proc, bdir, size, path, seconds=3000):
+    """At the desktop: runs the script of `use_disk` in the Terminal and waits until macOS restarts by itself (QEMU ends
+    then). Returns the lines of this start."""
+    w, h = size
+    q.click(w * 0.75, h * 0.82, w, h); time.sleep(3)
+    q.key("g", True, True); time.sleep(8)
+    q.type("/System/Applications/Utilities/Terminal.app"); time.sleep(4)
+    q.key("ret"); time.sleep(12)
+    q.key("o", command=True)
+    time.sleep(75)
+    q.shot(bdir / "terminal.png")
+    q.type("sh /Volumes/ANAUSE/use.sh"); q.key("ret"); time.sleep(20)
+    q.shot(bdir / "terminal-running.png")
+    try:
+        proc.wait(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        q.shot(bdir / "terminal-late.png")
+    text = subprocess.run(["mtype", "-i", f"{path}@@1M", "::use.txt"], capture_output=True, text=True).stdout
+    return text.split("=== start ")[-1].splitlines() if text else []
+
+
+def boot(a, out, name="boot", target=None, vars_from=None, use_path=None):
     password = (out / "password").read_text().strip()
-    disks = ["-drive", f"if=none,id=target,format=raw,file={a.target},discard=unmap,cache=none,aio=native", "-device", "nvme,serial=ANATHEMAE2E01,drive=target,bootindex=0",
+    if vars_from:
+        a = argparse.Namespace(**{**vars(a), "ovmf_vars": str(vars_from)})
+    disks = ["-drive", f"if=none,id=target,format=raw,file={target or a.target},discard=unmap,cache=none,aio=native", "-device", "nvme,serial=ANATHEMAE2E01,drive=target,bootindex=0",
              "-netdev", "user,id=n0", "-device", "e1000e,netdev=n0"]
+    if use_path:
+        subprocess.run(["mcopy", "-o", "-i", f"{use_path}@@1M", "-", "::n"], input=f"{name}\n".encode(), check=True)
+        disks += ["-drive", f"if=none,id=use,format=raw,file={use_path}", "-device", "nvme,serial=ANATHEMAUSE01,drive=use"]
     bdir = out / name
     bdir.mkdir(exist_ok=True)
     # the machine the project's QEMU runs use for macOS
-    proc = qemu(a, name, out, disks, a.visible, a.boot_mem, a.boot_smp, os.getenv("CPU", "Haswell-noTSX,stepping=3"))
+    proc = qemu(a, name, out, disks, getattr(a, "visible", False), a.boot_mem, a.boot_smp, os.getenv("CPU", "Haswell-noTSX,stepping=3"))
     result = {"login_window_s": None, "desktop_s": None}
     t0 = time.monotonic()
     try:
@@ -433,6 +483,8 @@ def boot(a, out, name="boot"):
                 result["desktop_s"] = t
                 time.sleep(20)
                 q.shot(bdir / "desktop.png")
+                if use_path:
+                    result["use"] = use(q, proc, bdir, m["size"], use_path)
                 break
         log = (bdir / "serial.log").read_bytes() if (bdir / "serial.log").exists() else b""
         result["serial"] = {"cluster_pageout": log.count(b"cluster_pageout"), "crashed": log.count(b"crashed:"), "panic": log.count(b"panic(cpu")}
