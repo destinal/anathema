@@ -67,6 +67,9 @@ enum {
 enum {
     ANX_F_PATH = 0x01,
     ANX_F_XATTR = 0x03,
+    ANX_F_GLOBAL_NAME = 0x06,
+    ANX_F_LOCAL_NAME = 0x07,
+    ANX_F_XPC_SERVICE_NAME = 0x32,
     ANX_F_LOCAL = 0x08,
     ANX_F_REMOTE = 0x09,
     ANX_F_CONTROL_NAME = 0x0a,
@@ -867,6 +870,11 @@ static inline int anx_sb_net(const struct anx_sbp *p, const struct anx_sbsock *s
     return !anx_le16(n + 2) || anx_le16(n + 2) == a->port;
 }
 
+/* a name asked about as filter id `asked` is what filter id tests: its own kind, and the name of an XPC service is a
+ * global name too, not the other way round (27.3: (global-name "x") decides about XPC service x; launchd asks so for the
+ * services inside a framework) */
+static inline int anx_sb_names(int asked, int id) { return asked == id || (asked == ANX_F_XPC_SERVICE_NAME && id == ANX_F_GLOBAL_NAME); }
+
 /* one filter node: 1 match, 0 not, or ANX_FERR (deny with that errno) */
 static inline int anx_sb_filter(const struct anx_sbp *p, const struct anx_sbq *q, int id, int rx, uint16_t arg,
                                 struct anx_sbr *r) {
@@ -895,11 +903,11 @@ static inline int anx_sb_filter(const struct anx_sbp *p, const struct anx_sbq *q
         return rx ? anx_sbp_bitmask(p, arg, (uint64_t)q->vtype) : arg == q->vtype;
     }
     if (k == 'N') {
-        int have = q->name && q->name_id == id, m = 0;
+        int have = q->name && anx_sb_names(q->name_id, id), m = 0;
         for (int i = 0; !have && i < q->nmore; i++) have = q->more[i].id == id;
         if (!have) return 0;
         if (t < 4 || t > 7) goto ask;
-        if (q->name && q->name_id == id) m = anx_sb_string_filter(p, q, rx, arg, q->name, q->nlen, t, &r->unsure);
+        if (q->name && anx_sb_names(q->name_id, id)) m = anx_sb_string_filter(p, q, rx, arg, q->name, q->nlen, t, &r->unsure);
         for (int i = 0; !m && i < q->nmore; i++) {
             const char *s = q->more[i].s;
             uint32_t l = 0;
