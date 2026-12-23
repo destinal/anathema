@@ -28,7 +28,8 @@ Part 1: on the Windows PC (5 minutes and a 1.2 GB download)
 Part 2: on the PC with Anathema, in macOS (5 to 15 minutes)
 -----------------------------------------------------------
 5. Unplug the Anathema installer's USB drive if it is still in. Plug in the network cable and the TEST drive.
-6. Open Terminal (Applications > Utilities), type this line and press Return:
+   This file is on the TEST drive too: open it in macOS and copy the lines from it, then you don't have to type them.
+6. Open Terminal (Applications > Utilities), paste or type this line and press Return:
 
       sudo sh /Volumes/TEST/anathema-driver-test/try-driver.sh
 
@@ -47,13 +48,13 @@ Part 3: the start with the new driver (10 minutes)
    Don't put the PC to sleep during this start.
 9. Wait a minute, then open a web page.
    If it opens, please also do these two things:
-   - Type this line. It downloads for a minute and shows the speed ("Average Speed"). An error about the time at the
+   - Paste or type this line. It downloads for a minute and shows the speed ("Average Speed"). An error about the time at the
      end is normal:
 
       curl -L -m 60 -o /dev/null https://github.com/dortania/KdkSupportPkg/releases/download/26C60/Kernel_Debug_Kit_27.3_build_26C60.dmg
 
    - Pull the network cable out for ten seconds, put it back, wait ten seconds and open another web page.
-10. Whether it worked or not, type this line. It takes about a minute:
+10. Whether it worked or not, paste or type this line. It takes about a minute:
 
       sudo sh /Volumes/TEST/anathema-driver-test/try-driver.sh report
 
