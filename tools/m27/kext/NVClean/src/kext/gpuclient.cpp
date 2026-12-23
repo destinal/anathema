@@ -743,7 +743,9 @@ IOReturn NVCleanGPUClient::boFromUser(const agpu_bo_from_user *u, agpu_bo_info *
     const uint64_t size = u->size, n = size / 4096;
     if (!size || (size | u->address) & 4095 || size > AGPU_USER_MEMORY || u->address + size < u->address) return kIOReturnBadArgument;
     if (!vmReady) return kIOReturnNotReady;
-    // A connection can be handed to another program like any port: that one must not reach into the memory of who opened it
+    // The range is looked up in the memory of who opened the connection, so nobody else may ask. A second net: by the public source
+    // (IKOT_IOKIT_CONNECT without iko_op_movable_send) macOS lets no program hand its connection on, so this is tested on the build
+    // machine only.
     if (current_task() != task) return kIOReturnNotPrivileged;
     if (nvc_accel_keep_pages()) return kIOReturnNoDevice;       // they would be wired for good
     Bo *b = (Bo *)IOMallocZero(sizeof(Bo));
