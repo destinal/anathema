@@ -64,11 +64,13 @@ struct HgtJob {
 	HgtBatch b[HGT_JOB_BATCHES];
 };
 
-struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir; };
+struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir, asleep; };     // asleep: refused register accesses
 
 struct Hgt {
 	HgtOps ops;
-	bool up, lost;                      // lost: the chip no longer comes back from a reset
+	bool up, lost;                      // lost: the engine no longer works; nothing runs until the next hgtStart
+	bool awake;                         // the chip has acknowledged forcewake: only then registers below 0x40000 are touched
+	bool stuck;                         // it didn't even answer the reset: it may still use its memory, so none is given back
 	uint32_t border;                    // first GGTT entry above the CPU's aperture. Below it is the display's (AnathemaFB)
 	HgtMem ring, hws, scratch, golden;
 	uint32_t tail;                      // bytes, where we write next
@@ -91,11 +93,11 @@ void hgtPump(Hgt *h);                                   // retires, detects hang
 bool hgtIdle(const Hgt *h);
 
 HgtSpace *hgtOpen(Hgt *h, int *err);
-void hgtClose(Hgt *h, HgtSpace *s);                     // drops what waits, waits for what runs (or resets the engine)
+bool hgtClose(Hgt *h, HgtSpace *s);                     // drops what waits, waits for what runs (or resets the engine); returns as hgtQuiesce
 int hgtMap(Hgt *h, HgtSpace *s, uint64_t va, const uint64_t *bus, uint32_t pages);
 int hgtUnmap(Hgt *h, HgtSpace *s, uint64_t va, uint32_t pages);
-// After it returns the chip can't reach pages unmapped before: call it before they are given back
-void hgtQuiesce(Hgt *h, HgtSpace *s);
+// After it returns true the chip can't reach pages unmapped before: call it before they are given back. False: keep them for good
+bool hgtQuiesce(Hgt *h, HgtSpace *s);
 int hgtSubmit(Hgt *h, HgtSpace *s, const HgtBatch *b, uint32_t n, uint64_t *seq);
 
 // for tests: runs dwords on the ring itself (privileged), in the kernel's own context

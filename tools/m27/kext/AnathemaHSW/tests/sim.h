@@ -23,9 +23,12 @@ struct Sim {
 	uint32_t pde[512] = {}, ctx = 0, gpr[16] = {};
 	uint64_t nextBus = 0x100000000ull, t = 0;
 	int violations = 0, privileged = 0, allocs = 0;
-	bool inBatch = false, dead = false, verbose = false, resetWorks = true;
+	bool inBatch = false, dead = false, verbose = false, resetWorks = true, wakes = true, resetting = false;
 	uint32_t bb = 0;
 
+	std::map<void *, uint64_t *> live;              // what a driver that gave the chip up keeps for good
+	Sim() { reg[LCPLL_CTL] = 0x44000037; }
+	~Sim() { for (auto &m : live) { ::free(m.first); delete[] m.second; } }
 	void bad(const char *w) { violations++; printf("  violation: %s\n", w); }
 	uint32_t *phys(uint32_t e, uint32_t off)
 	{
@@ -103,7 +106,7 @@ struct Sim {
 	uint32_t rd(uint32_t r)
 	{
 		if (r >= GSM) return gtt[(r - GSM) / 4];
-		if (!(reg[FORCEWAKE_ACK] & 1) && r != FORCEWAKE_ACK && r != THREAD_STATUS && r != GDRST) bad("register read without forcewake");
+		if (r < GT_DOMAIN_END && r != GDRST && (!(reg[FORCEWAKE_ACK] & 1) || resetting)) bad("register of a sleeping engine read");
 		step();
 		if (r == RING_MI_MODE) return (reg[r] & 0xffff & ~MODE_IDLE) | (idle() || (reg[r] & STOP_RING && !dead) ? MODE_IDLE : 0);
 		if (r == RING_ACTHD) return inBatch ? bb : reg[RING_HEAD];
@@ -112,11 +115,13 @@ struct Sim {
 	void wr(uint32_t r, uint32_t v)
 	{
 		if (r >= GSM) { if ((r - GSM) / 4 < BORDER + HGT_GUARD) bad("wrote a GGTT entry of the display"); else gtt[(r - GSM) / 4] = v; return; }
+		if (r == FORCEWAKE_MT && !wakes) return;
+		if (r != FORCEWAKE_MT && r < GT_DOMAIN_END && (!(reg[FORCEWAKE_ACK] & 1) || resetting)) bad("register of a sleeping engine written");
 		if (r == FORCEWAKE_MT) { reg[FORCEWAKE_ACK] = (reg[FORCEWAKE_ACK] & ~(v >> 16)) | (v & v >> 16); return; }
 		if (r >= 0x40000 && r < 0x80000 && (r < 0x44010 || r > 0x4401c)) bad("wrote a display register");
 		if (r == GDRST) {
 			if (v & ~GRDOM_RENDER) bad("reset of more than the render engine");
-			if (!resetWorks) { reg[r] = v; return; }
+			if (!resetWorks) { reg[r] = v; resetting = true; return; }
 			reg[RING_CTL] = reg[RING_HEAD] = reg[RING_TAIL] = reg[RING_MI_MODE] = 0; ctx = 0; inBatch = dead = false; tlb.clear(); memset(gpr, 0, sizeof gpr); return;
 		}
 		if (r == GFX_FLSH_CNTL) gtlb.clear();
@@ -141,10 +146,10 @@ struct Sim {
 			m->cpu = aligned_alloc(4096, n * 4096ul); memset(m->cpu, 0, n * 4096ul);
 			m->bus = new uint64_t[n]; m->pages = n; m->handle = nullptr;
 			for (uint32_t i = 0; i < n; i++) { s->mem[m->bus[i] = s->nextBus] = (uint8_t *)m->cpu + i * 4096ul; s->nextBus += 0x3000; }
-			s->allocs++;
+			s->allocs++; s->live[m->cpu] = m->bus;
 			return true;
 		};
-		o.free = [](void *c, HgtMem *m) { Sim *s = (Sim *)c; for (uint32_t i = 0; i < m->pages; i++) s->mem.erase(m->bus[i]); ::free(m->cpu); delete[] m->bus; s->allocs--; };
+		o.free = [](void *c, HgtMem *m) { Sim *s = (Sim *)c; for (uint32_t i = 0; i < m->pages; i++) s->mem.erase(m->bus[i]); s->live.erase(m->cpu); ::free(m->cpu); delete[] m->bus; s->allocs--; };
 		o.log = log;
 		return o;
 	}

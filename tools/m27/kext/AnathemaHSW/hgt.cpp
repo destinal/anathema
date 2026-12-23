@@ -36,8 +36,16 @@ enum : uint32_t {                       // our GGTT range, in pages above the bo
 	RING_BYTES = HGT_RING_PAGES * 4096, JOB_DW = 64 + 2 * HGT_JOB_BATCHES,
 };
 
-uint32_t rd(Hgt *h, uint32_t r) { return h->ops.rd(h->ops.ctx, r); }
-void wr(Hgt *h, uint32_t r, uint32_t v) { h->ops.wr(h->ops.ctx, r, v); }
+// A register of an engine that sleeps or is being reset must not be touched: at best it reads as 0, at worst the read never
+// ends and takes the PC along. GDRST and FORCEWAKE_MT, which lead out of that state, go around this check.
+bool asleep(Hgt *h, uint32_t r)
+{
+	if (r >= GT_DOMAIN_END || h->awake) return false;
+	if (!h->st.asleep++) LOG(h, "register %x left alone: the engine sleeps", r);
+	return true;
+}
+uint32_t rd(Hgt *h, uint32_t r) { return asleep(h, r) ? 0 : h->ops.rd(h->ops.ctx, r); }
+void wr(Hgt *h, uint32_t r, uint32_t v) { if (!asleep(h, r)) h->ops.wr(h->ops.ctx, r, v); }
 void rmw(Hgt *h, uint32_t r, uint32_t clr, uint32_t set) { wr(h, r, (rd(h, r) & ~clr) | set); }
 void ggtt(Hgt *h, uint32_t page, uint32_t e) { wr(h, GSM + page * 4, e); }
 void ggttFlush(Hgt *h) { rd(h, GSM + (HGT_GGTT_END - 1) * 4); wr(h, GFX_FLSH_CNTL, 1); rd(h, GFX_FLSH_CNTL); }  // the chip forgets the entries it has read
@@ -56,16 +64,33 @@ bool until(Hgt *h, uint32_t r, uint32_t mask, uint32_t want, uint32_t us)
 }
 
 bool alloc(Hgt *h, uint32_t pages, HgtMem *m) { return m->cpu || h->ops.alloc(h->ops.ctx, pages, m); }
-void drop(Hgt *h, HgtMem *m) { if (m->cpu) h->ops.free(h->ops.ctx, m); *m = HgtMem{}; }
+void drop(Hgt *h, HgtMem *m) { if (m->cpu && !h->stuck) h->ops.free(h->ops.ctx, m); *m = HgtMem{}; }
 void copy(void *d, const void *s, size_t n) { uint64_t *a = (uint64_t *)d; const uint64_t *b = (const uint64_t *)s; for (n /= 8; n--;) *a++ = *b++; }
 void bind(Hgt *h, uint32_t page, const HgtMem *m) { for (uint32_t i = 0; i < m->pages; i++) ggtt(h, page + i, hswPTE(m->bus[i])); }
 
 bool forcewake(Hgt *h, bool on)
 {
-	if (!on) { wr(h, FORCEWAKE_MT, mDis(1)); return true; }
+	h->awake = false;
+	if (!on) { h->ops.wr(h->ops.ctx, FORCEWAKE_MT, mDis(1)); return true; }
+	if (rd(h, FORCEWAKE_ACK) == ~0u) return false;          // nobody there (power state D3, memory decoding off)
 	if (!h->up && !until(h, FORCEWAKE_ACK, 1, 0, 50000)) LOG(h, "forcewake: ack stuck on");
-	wr(h, FORCEWAKE_MT, mEn(1));
-	return until(h, FORCEWAKE_ACK, 1, 1, 50000) && until(h, THREAD_STATUS, 7, 0, 5000);
+	h->ops.wr(h->ops.ctx, FORCEWAKE_MT, mEn(1));
+	h->awake = until(h, FORCEWAKE_ACK, 1, 1, 50000) && until(h, THREAD_STATUS, 7, 0, 5000);
+	return h->awake;
+}
+
+// Resets the render engine. Until forcewake is acknowledged again only GDRST is read. False: it doesn't answer
+bool resetEngine(Hgt *h)
+{
+	bool ok = h->awake;
+	h->awake = false;
+	for (int i = 0; ok && i < 2; i++) {                     // the second waits for the first to have settled (i915)
+		h->ops.wr(h->ops.ctx, GDRST, GRDOM_RENDER);
+		uint64_t end = h->ops.now(h->ops.ctx) + 5000000;
+		while ((ok = !(h->ops.rd(h->ops.ctx, GDRST) & GRDOM_RENDER)) == false && h->ops.now(h->ops.ctx) < end) h->ops.delay(h->ops.ctx, 1);
+	}
+	h->ops.delay(h->ops.ctx, 50);
+	return ok;
 }
 
 // Lost by a reset of the render domain, so written after each one
@@ -212,17 +237,22 @@ bool bringUp(Hgt *h)
 	return true;
 }
 
+// Gives the engine up. One more reset, so that it no longer reaches any memory
+bool lose(Hgt *h)
+{
+	h->lost = true;
+	if (h->awake) { stopEngine(h); if (!resetEngine(h)) h->stuck = true; }     // asleep: it has been reset and not started
+	h->cur = nullptr;
+	return false;
+}
+
 bool reset(Hgt *h)
 {
 	h->st.resets++;
 	stopEngine(h);
-	for (int i = 0; i < 2; i++) {                           // the second waits for the first to have settled (i915)
-		wr(h, GDRST, GRDOM_RENDER);
-		if (!until(h, GDRST, GRDOM_RENDER, 0, 5000)) { LOG(h, "reset: no answer"); h->lost = true; return false; }
-	}
-	h->ops.delay(h->ops.ctx, 50);
+	if (!resetEngine(h)) { LOG(h, "reset: no answer"); h->lost = h->stuck = true; return false; }
 	((volatile uint32_t *)h->hws.cpu)[HGT_HWS_CRUMB] = h->crumb;
-	if (!forcewake(h, true) || !bringUp(h)) { h->lost = true; LOG(h, "reset: the engine doesn't come back"); return false; }
+	if (!forcewake(h, true) || !bringUp(h)) { LOG(h, "reset: the engine doesn't come back"); return lose(h); }
 	return true;
 }
 
@@ -248,10 +278,11 @@ bool enter(Hgt *h, HgtSpace *s)
 	if (h->cur && !leave(h)) {
 		LOG(h, "client %u: the engine didn't come to rest (head %x tail %x ipehr %x)", h->cur->idx, rd(h, RING_HEAD), h->tail, rd(h, RING_IPEHR));
 		if (h->cur->idx) { h->cur->dead = true; h->cur->hangs++; }
-		if (!reset(h) || !leave(h)) { h->lost = true; return false; }
+		if (!reset(h)) return false;
+		if (!leave(h)) return lose(h);
 	}
 	h->cur = nullptr;
-	if (!startEngine(h, s)) { LOG(h, "client %u: ring doesn't start", s->idx); if (!reset(h)) return false; h->cur = nullptr; stopEngine(h); if (!startEngine(h, s)) { h->lost = true; return false; } }
+	if (!startEngine(h, s)) { LOG(h, "client %u: ring doesn't start", s->idx); if (!reset(h)) return false; h->cur = nullptr; stopEngine(h); if (!startEngine(h, s)) return lose(h); }
 	Out o = begin(h, JOB_DW);
 	flush(o);
 	invalidate(o);
@@ -266,7 +297,7 @@ bool enter(Hgt *h, HgtSpace *s)
 		LOG(h, "client %u: directory %x instead of %x, head %x tail %x ipehr %x", s->idx, hws(h, HGT_HWS_DIR), ppDir(s), rd(h, RING_HEAD), h->tail, rd(h, RING_IPEHR));
 		h->st.badDir++;
 		s->dead = true;
-		if (!reset(h) || !s->idx) h->lost = true;
+		if (reset(h) && !s->idx) lose(h);
 		return false;
 	}
 	h->st.switches++;
@@ -344,6 +375,8 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 	h->hangMs = 1500;
 	h->jobMs = 10000;
 	if (!alloc(h, HGT_RING_PAGES, &h->ring) || !alloc(h, 1, &h->hws) || !alloc(h, 1, &h->scratch) || !alloc(h, HGT_CTX_PAGES, &h->golden)) { hgtStop(h); return HGT_ENOMEM; }
+	uint32_t clk = rd(h, LCPLL_CTL);
+	if (clk == ~0u || clk & LCPLL_OFF || !(clk & LCPLL_LOCK)) { LOG(h, "the chip's main clock is off (%x): nothing touched", clk); hgtStop(h); return HGT_ELOST; }
 	if (!forcewake(h, true)) { LOG(h, "forcewake: no answer (ack %x threads %x)", rd(h, FORCEWAKE_ACK), rd(h, THREAD_STATUS)); hgtStop(h); return HGT_ELOST; }
 	h->up = true;
 	for (uint32_t p = h->border + HGT_GUARD; p < HGT_GGTT_END; p++) ggtt(h, p, hswPTE(h->scratch.bus[0]));     // an empty entry is a fault behind VT-d
@@ -383,11 +416,12 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 void hgtStop(Hgt *h)
 {
 	if (h->up) {
-		stopEngine(h);
-		wr(h, GDRST, GRDOM_RENDER);                         // forgets every address it had
-		until(h, GDRST, GRDOM_RENDER, 0, 5000);
-		h->ops.delay(h->ops.ctx, 50);
-		wr(h, RENDER_HWS_PGA, 0);
+		if (h->awake) {
+			stopEngine(h);
+			if (!resetEngine(h)) h->stuck = true;           // it forgets every address it had
+			else if (forcewake(h, true)) wr(h, RENDER_HWS_PGA, 0);
+		}
+		if (h->stuck) LOG(h, "the engine doesn't answer: its memory stays taken");
 		for (uint32_t p = h->border + HGT_GUARD; p < HGT_GGTT_END; p++) ggtt(h, p, 0);
 		ggttFlush(h);
 		forcewake(h, false);
@@ -454,14 +488,15 @@ HgtSpace *hgtOpen(Hgt *h, int *err)
 	return nullptr;
 }
 
-void hgtQuiesce(Hgt *h, HgtSpace *s)
+bool hgtQuiesce(Hgt *h, HgtSpace *s)
 {
 	uint64_t want = s->submitted;
 	while (h->up && !h->lost && s->completed < want) { hgtPump(h); h->ops.delay(h->ops.ctx, 5); }
 	if (h->up && !h->lost && h->cur == s) enter(h, &h->space[0]);     // its directory and TLB entries are gone from the chip
+	return !h->stuck;
 }
 
-void hgtClose(Hgt *h, HgtSpace *s)
+bool hgtClose(Hgt *h, HgtSpace *s)
 {
 	for (uint32_t i = h->issued; i != h->put; i++) if (at(h, i).s == s) finish(at(h, i));
 	s->submitted = 0;
@@ -475,6 +510,7 @@ void hgtClose(Hgt *h, HgtSpace *s)
 	for (uint32_t k = 0; k < HGT_CTX_PAGES; k++) ggtt(h, s->ctxGGTT + k, e);
 	ggttFlush(h);
 	dropSpace(h, s);
+	return !h->stuck;
 }
 
 int hgtMap(Hgt *h, HgtSpace *s, uint64_t va, const uint64_t *bus, uint32_t pages)

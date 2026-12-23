@@ -82,10 +82,34 @@ int main(int argc, char **)
 			r.s.resetWorks = false;
 			cb.put({MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT, 0x10000}); cb.go(&q); r.run();
 			CHECK(r.h->lost && b->dead && a->dead && c2.go(&q) == HGT_ELOST);
-			hgtClose(r.h.get(), a); hgtClose(r.h.get(), b);
+			// it may still use its memory: nothing is given back, and none of its registers is touched
+			int before = r.s.allocs;
+			CHECK(!hgtQuiesce(r.h.get(), a) && !hgtClose(r.h.get(), a) && !hgtClose(r.h.get(), b));
+			CHECK(r.s.allocs == before);
+			hgtStop(r.h.get());
+			CHECK(r.s.allocs == before);
 		}
+		CHECK(!r.s.violations);
+	}
+	{   // a chip whose engine doesn't wake up, whose main clock is off, or that isn't there: given up without touching the engine
+		for (int k = 0; k < 4; k++) {
+			Sim s; HgtOps o = s.ops(); std::unique_ptr<Hgt> h{new Hgt()};
+			if (k == 0) s.wakes = false;
+			if (k == 1) s.reg[LCPLL_CTL] = 0x84000037;
+			if (k == 2) s.reg[LCPLL_CTL] = s.reg[FORCEWAKE_ACK] = ~0u;
+			if (k == 3) s.reg[LCPLL_CTL] = 0x04000037;
+			CHECK(hgtStart(h.get(), &o, (uint64_t)BORDER << 12) == HGT_ELOST);
+			CHECK(!s.allocs && !s.violations && !h->up);
+		}
+	}
+	{   // asleep between two jobs (nobody should, but another driver can release forcewake): refused, not read
+		Rig r(v);
+		r.h->awake = false; r.s.reg[FORCEWAKE_ACK] = 0;
+		int e; HgtSpace *a = hgtOpen(r.h.get(), &e); uint64_t q; HgtBatch b{0x10000, 8};
+		CHECK(a && !hgtSubmit(r.h.get(), a, &b, 1, &q));
+		r.run();
+		CHECK(r.h->lost && r.h->st.asleep && !r.s.violations);
 		hgtStop(r.h.get());
-		CHECK(!r.s.allocs && !r.s.violations);
 	}
 	{   // unmapped pages are out of the chip's reach once hgtQuiesce returns; new tables reach a client that is on the engine; ring wraps
 		Rig r(v);

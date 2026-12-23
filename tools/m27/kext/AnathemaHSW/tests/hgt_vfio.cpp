@@ -1,10 +1,12 @@
 // hgt on the real chip from a Linux program, through vfio (the IOMMU keeps the chip inside this program's memory). As root,
 // 00:02.0 bound to vfio-pci:   c++ -std=gnu++17 -O2 hgt_vfio.cpp ../hgt.cpp -o hgt_vfio
-//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|hang|spaces SECONDS ...
+//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|hang|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
 // sim: on the simulated chip instead. log: every register write (and each new register read) goes to tests/reglog.py on another
 // computer BEFORE it is made and waits for the answer there, so that the last line says what brought the PC down; fastlog
-// doesn't wait. look only reads. However it ends (also by TERM, INT, HUP, a crash of this program): engine stopped, bus master
-// off, forcewake released, before vfio resets the device. kill -9 can't be caught: don't.
+// doesn't wait. look only reads, and nothing of the sleeping engine. However it ends (also by TERM, INT, HUP, QUIT, a closed
+// terminal, a crash of this program): engine stopped, bus master off, forcewake released, before vfio resets the device. After
+// kill -9 the kernel does it: vfio takes bus mastering away and resets the chip when the program's files are closed.
+// busy leaves an endless job running, die sends this program a signal: "busy die 11", "busy die 9". tests/exits.sh runs them.
 // SPDX-License-Identifier: MIT
 #include "../hgt.h"
 #include "sim.h"
@@ -64,6 +66,7 @@ static void openDevice(const char *bdf)
 	if (mmio == MAP_FAILED) die("BAR 0");
 }
 
+static void busMaster(bool on);
 // ---- the write-ahead log
 static void tell(const char *f, ...) __attribute__((format(printf, 1, 2)));
 static void tell(const char *f, ...)
@@ -79,7 +82,8 @@ static void tell(const char *f, ...)
 		while ((l = recv(sock, r, sizeof r - 1, 0)) > 0) { r[l] = 0; if (strtoul(r, nullptr, 10) == seq) return; }
 	}
 	fprintf(stderr, "the log's receiver doesn't answer: no register is touched any more\n");
-	_exit(3);                                               // before the write; vfio stops the device
+	busMaster(false);
+	_exit(3);                                               // before the access; vfio resets the device
 }
 static void openLog(const char *s, bool wait)
 {
@@ -94,15 +98,29 @@ static void openLog(const char *s, bool wait)
 }
 static uint32_t rawRd(uint32_t r) { return sim ? sim->rd(r) : *(volatile uint32_t *)(mmio + r); }
 static void rawWr(uint32_t r, uint32_t v) { if (sim) sim->wr(r, v); else *(volatile uint32_t *)(mmio + r) = v; }
+// The last check before a register is touched, whoever asks: an engine that has not acknowledged forcewake, and everything of the
+// display's (a pipe without a clock most likely took the PC down on 2026-12-23), is left alone
+static bool acked; static int refused;
+static bool forbidden(uint32_t r)
+{
+	bool no = r < GT_DOMAIN_END ? !acked && r != GDRST && r != FORCEWAKE_MT : r < 0x100000 && (r < 0x44010 || r > 0x4401c);
+	if (no && !refused++) fprintf(stderr, "register %x refused\n", r);
+	return no;
+}
 static uint32_t doRd(void *, uint32_t r)
 {
 	static uint32_t last;
+	if (forbidden(r)) return 0;
 	if (sock >= 0 && r != last && r < GSM) tell("r %x", r);
 	last = r;
-	return rawRd(r);
+	uint32_t v = rawRd(r);
+	if (r == FORCEWAKE_ACK) acked = v & 1 && v != ~0u;
+	return v;
 }
 static void doWr(void *, uint32_t r, uint32_t v)
 {
+	if (r == FORCEWAKE_MT && v >> 16 & ~v & 1) acked = false;
+	if (forbidden(r)) return;
 	static uint32_t runNext, runEnd;                        // table entries: one line for up to 4096 in a row
 	if (sock >= 0) {
 		if (r < GSM) tell("w %x %x", r, v);
@@ -154,8 +172,20 @@ static void busMaster(bool on)
 static void leaveChip() { static bool done; if (done) return; done = true; if (h.up) hgtStop(&h); if (sock >= 0) tell("bus master off"); busMaster(false); if (sock >= 0) tell("end"); }
 static void onCrash(int sig)                                // our memory can't be trusted now: only the registers that stop it
 {
-	if (mmio) { rawWr(RING_MI_MODE, mEn(STOP_RING)); for (int i = 0; i < 100000 && !(rawRd(RING_MI_MODE) & MODE_IDLE); i++) {} rawWr(RING_CTL, 0); rawRd(RING_CTL); busMaster(false); rawWr(FORCEWAKE_MT, mDis(1)); rawRd(FORCEWAKE_ACK); }
-	const char m[] = "crashed; engine stopped\n"; if (write(2, m, sizeof m - 1)) {}
+	for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) signal(s, SIG_DFL);
+	bool stopped = !acked;
+	if (acked) {
+		doWr(nullptr, RING_MI_MODE, mEn(STOP_RING));
+		for (int i = 0; i < 50 && !(doRd(nullptr, RING_MI_MODE) & MODE_IDLE); i++) usleep(20);
+		doWr(nullptr, RING_CTL, 0);
+		doWr(nullptr, GDRST, GRDOM_RENDER);                 // an endless job doesn't stop for STOP_RING
+		for (int i = 0; i < 50 && !(stopped = !(doRd(nullptr, GDRST) & GRDOM_RENDER)); i++) usleep(100);
+	}
+	if (sock >= 0) tell("bus master off");
+	busMaster(false);
+	if (acked) doWr(nullptr, FORCEWAKE_MT, mDis(1));
+	if (sock >= 0) tell("end");
+	const char *m = stopped ? "crashed; engine stopped\n" : "crashed; the engine doesn't answer\n"; if (write(2, m, strlen(m))) {}
 	_exit(128 + sig);
 }
 
@@ -173,6 +203,13 @@ struct Buf {
 static void run() { while (!hgtIdle(&h)) hgtPump(&h); }
 static HgtSpace *space() { int e; HgtSpace *s = hgtOpen(&h, &e); if (!s) { printf("open %d\n", e); exit(1); } return s; }
 static uint32_t reg(uint32_t r) { return doRd(nullptr, r); }
+static void busy()                                          // leaves an endless job on the engine
+{
+	HgtSpace *a = space();
+	Buf *c = new Buf(a, 0x10000, 1);
+	c->put({MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT | MI_BATCH_NON_SECURE, 0x10000}); c->go();
+	printf("  endless job on the engine: head %x acthd %x\n", reg(RING_HEAD), reg(RING_ACTHD));
+}
 
 static void store()
 {
@@ -203,7 +240,7 @@ static void priv()
 		{"pipe control register write", {PIPE_CONTROL, PC_QW_WRITE | PC_CS_STALL | 1 << 23, PP_DIR_BASE, 0x20000000}, PP_DIR_BASE_READ},
 		{"write L3CNTLREG3", {MI(OP_LRI, 1), L3CNTLREG3, 0x12340}, L3CNTLREG3},
 		{"write L3SQCREG1", {MI(OP_LRI, 1), L3SQCREG1, 0x12340000}, L3SQCREG1},
-		{"write a display register (scratch 0x4f100)", {MI(OP_LRI, 1), 0x4f100, 0xbad7}, 0x4f100},
+		{"write a register outside the engine (GTIMR)", {MI(OP_LRI, 1), GTIMR, 0xffbfffff}, GTIMR},      // unmasks one interrupt that GTIER keeps off
 		{"change the context", {MI(OP_SET_CONTEXT, 0), (65536 + 1024) << 12 | MI_MM_SPACE_GTT | MI_RESTORE_INHIBIT, 0}, 0},
 		{"report head", {MI(7, 0), 0}, 0},
 	};
@@ -231,7 +268,7 @@ static void spaces(double T, bool sameJobsToo)
 {
 	enum { N = 256, PAGES = 64 };
 	HgtSpace *s[3] = {space(), space(), space()};
-	uint64_t rounds = 0, wrong = 0, leaks = 0; double t0 = secs(), said = t0;
+	uint64_t rounds = 0, wrong = 0, leaks = 0, hangs0 = h.st.hangs; double t0 = secs(), said = t0;
 	{ Buf c0(s[0], 0x10000, 4), c1(s[1], 0x10000, 4), c2(s[2], 0x10000, 4), d0(s[0], 0x400000, PAGES), d1(s[1], 0x400000, PAGES), d2(s[2], 0x40000000, 2);
 	  Buf *c[3] = {&c0, &c1, &c2}, *d[2] = {&d0, &d1};
 	  uint32_t prev[2][N] = {};
@@ -264,7 +301,7 @@ static void spaces(double T, bool sameJobsToo)
 	  }
 	  printf("%.0f s: %lu rounds, %lu switches (mean %.1f us, worst %.1f us), %lu jobs, wrong words %lu, read by the third %lu, wrong directory %lu, hangs %lu, resets %lu, fault register %x\n", secs() - t0, rounds, h.st.switches,
 	         h.st.switchNs / 1e3 / (h.st.switches + !h.st.switches), h.st.switchNsMax / 1e3, h.st.jobs, wrong, leaks, h.st.badDir, h.st.hangs, h.st.resets, reg(RING_FAULT));
-	  fails += wrong || leaks || h.st.badDir || h.st.hangs || h.lost;
+	  fails += wrong || leaks || h.st.badDir || h.st.hangs != hangs0 || h.lost;
 	  for (HgtSpace *x : s) hgtClose(&h, x); }
 }
 
@@ -293,13 +330,14 @@ int main(int argc, char **argv)
 		else if (!strncmp(argv[first], "fastlog=", 8)) openLog(argv[first] + 8, false);
 		else break;
 	}
-	for (int s : {SIGTERM, SIGINT, SIGHUP}) signal(s, [](int) { stop = 1; });
+	for (int s : {SIGTERM, SIGINT, SIGHUP, SIGQUIT}) signal(s, [](int) { stop = 1; });
+	signal(SIGPIPE, SIG_IGN);                               // ssh gone: finish, don't die
 	for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) signal(s, onCrash);
 	if (!sim) openDevice("0000:00:02.0");
 	atexit(leaveChip);
 	o = ops(); o.log = logLine;
 	if (first < argc && !strcmp(argv[first], "look")) {     // reads only
-		for (uint32_t r : std::vector<uint32_t>{FORCEWAKE_ACK, THREAD_STATUS, GDRST, RP_STATE_CAP, GFX_FLSH_CNTL, (uint32_t)GSM, (uint32_t)GSM + 65535 * 4, (uint32_t)GSM + 65536 * 4, (uint32_t)GSM + (HGT_GGTT_END - 1) * 4}) printf("  %06x = %08x\n", r, reg(r));
+		for (uint32_t r : std::vector<uint32_t>{FORCEWAKE_ACK, LCPLL_CTL, THREAD_STATUS, RP_STATE_CAP, GFX_FLSH_CNTL, (uint32_t)GSM, (uint32_t)GSM + 65535 * 4, (uint32_t)GSM + 65536 * 4, (uint32_t)GSM + (HGT_GGTT_END - 1) * 4}) printf("  %06x = %08x\n", r, reg(r));
 		return 0;
 	}
 	busMaster(true);
@@ -314,6 +352,9 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "store")) store();
 		else if (!strcmp(argv[i], "priv")) priv();
 		else if (!strcmp(argv[i], "hang")) hang();
+		else if (!strcmp(argv[i], "busy")) busy();
+		else if (!strcmp(argv[i], "die") && i + 1 < argc) { fflush(stdout); raise(atoi(argv[++i])); }
+		else if (!strcmp(argv[i], "sleep") && i + 1 < argc) { double e = secs() + atof(argv[++i]); while (!stop && secs() < e) usleep(1000); }
 		else if (!strcmp(argv[i], "image")) { uint32_t *g = (uint32_t *)h.golden.cpu; for (int k = 0; k < 256; k++) printf("%08x%s", g[k], k % 8 == 7 ? "\n" : " "); }
 		else if (!strcmp(argv[i], "spaces") && i + 1 < argc) spaces(atof(argv[++i]), true);
 		else { printf("unknown test\n"); fails++; }
@@ -322,6 +363,7 @@ int main(int argc, char **argv)
 	for (uint32_t i = 0; i < low.size(); i++) changed += low[i] != reg(GSM + i * 4);
 	CHECK(changed == 0);
 	if (sim) CHECK(sim->violations == 0);
+	CHECK(!refused);
 	printf("%s\n", fails ? "FAILED" : "PASSED");
 	return fails != 0;
 }
