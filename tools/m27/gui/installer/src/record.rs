@@ -177,7 +177,7 @@ mod tests {
         Table::parse(&front, &back, SECTORS).unwrap()
     }
     fn disk() -> Disk {
-        Disk { id: "sdx".into(), model: "T".into(), serial: "S1".into(), size: SECTORS * 512, bus: Bus::Sata, rotational: false, table: "GPT".into(), parts: vec![], systems: vec![], refusal: None, generation: "5".into(), loader: false, unrecognised: false }
+        Disk { id: "sdx".into(), model: "T".into(), serial: "S1".into(), size: SECTORS * 512, bus: Bus::Sata, rotational: false, table: "GPT".into(), parts: vec![], systems: vec![], refusal: None, generation: "5".into(), loader: false, unrecognised: false, guid: String::new() }
     }
     fn record() -> Record {
         Record { format: FORMAT, installer: "i1".into(), macos_build: "26C62".into(), serial: "S1".into(), model: "T".into(), size: SECTORS * 512, tables: vec![table_sum(&table(4095))], unique: [[1; 16], [2; 16], [3; 16]], numbers: [1, 2, 3], layout: Layout { esp: GIB, macos: GIB, scratch: GIB }, place: Place::Whole, license: "l".into(), start: Start::MacOs, keyboard: "us".into(), user: "ada".into(), full_name: "Ada".into(), account: true, done: vec![("prepare".into(), 2.5)], at: "download".into(), tries: 1, finishing: false, login: None }

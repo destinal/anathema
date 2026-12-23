@@ -2015,7 +2015,7 @@ mod tests {
                 let now = read_table(&f, sectors).unwrap();
                 target.tables = [record::table_sum(&now), record::table_sum(&final_table(&target, &now).unwrap())];
             }
-            let rec = Record { format: record::FORMAT, installer: "i".into(), macos_build: BUILD.into(), serial: disk.serial.clone(), model: disk.model.clone(), size: SIZE, tables: target.tables.to_vec(), unique: UNIQUE, numbers: [1, 2, 3], layout: l, place: Place::Whole, license: String::new(), keyboard: String::new(), user: String::new(), full_name: String::new(), account: false, done: vec![], at: "write".into(), tries: 1, finishing: true, login: None };
+            let rec = Record { format: record::FORMAT, installer: "i".into(), macos_build: BUILD.into(), serial: disk.serial.clone(), model: disk.model.clone(), size: SIZE, tables: target.tables.to_vec(), unique: UNIQUE, numbers: [1, 2, 3], layout: l, place: Place::Whole, license: String::new(), start: Start::MacOs, keyboard: String::new(), user: String::new(), full_name: String::new(), account: false, done: vec![], at: "write".into(), tries: 1, finishing: true, login: None };
             write_record_on(&b, &target, &rec, 1).unwrap();
             // (there is no boot partition to mount here, so it always ends with an error)
             let e = finish_on(&b, &target, Some(&login), &|_| {}).unwrap_err();
