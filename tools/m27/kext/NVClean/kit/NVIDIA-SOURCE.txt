@@ -1,0 +1,45 @@
+NVIDIA's code and microcode in NVClean.kext
+===========================================
+
+NVClean.kext is built from NVIDIA's open GPU kernel modules, https://github.com/NVIDIA/open-gpu-kernel-modules, tag
+620.70.06, used under the MIT licence below.
+
+That source has microcode for the card's small processors in it, as arrays in MIT-licensed files, and it is compiled into the
+driver. Some of the same bytes are also in NVIDIA's firmware files; the ones in this kit come from the source, from these files
+below src/:
+
+  nvidia/generated/g_bindata_kgspGetBinArchive*.c       (starting and stopping GSP)
+  nvidia/generated/g_bindata_ksec2GetBinArchive*.c      (clearing video memory)
+  nvidia/generated/g_bindata_spdmGetBinArchive*.c       (certificates)
+  common/nvswitch/kernel/inc/lr10/minion_production_ucode_lr10_{dbg,prod}.h
+  common/nvswitch/kernel/inc/soe/bin/g_soeuc_lr10_{dbg,prd}.h
+  common/nvswitch/kernel/ls10/tnvl_ls10.c
+  nvidia-modeset/src/shaders/g_*_shaders                (small programs of the display code, packed with xz)
+
+NVIDIA's GSP firmware itself (gsp_ga10x.bin, ucodes_ga10x.bin) is NOT in this kit. It is under NVIDIA's own licence: your PC
+fetches it from NVIDIA after you have accepted that licence. The text of the licence is inside anathema-core, to show it to you.
+
+
+
+Except where noted otherwise, the individual files within this package are
+licensed as MIT:
+
+    Copyright (c) 2021 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.

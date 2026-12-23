@@ -24,7 +24,7 @@ for i in "$out"/assets/*.kext/Contents/Info.plist; do
 done
 # the firmware is 18 and 56 MB: no build with it inside is small
 [ "$(wc -c <"$out/assets/NVClean.kext/Contents/MacOS/NVClean")" -lt 25000000 ] || { echo "NVClean.kext is too large: firmware inside?" >&2; exit 1; }
-cp "$lic"/* "$out/LICENSES/"
+cp "$lic"/* "$here/NVIDIA-SOURCE.txt" "$out/LICENSES/"
 install -m 755 "$here/try-nvidia.sh" "$out/try-nvidia.sh"
 driver=$(git -C "$repo" rev-parse HEAD)
 sed -e "s/@@DRIVER@@/$driver/" -e "s/@@CORE@@/$corec/" -e 's/$/\r/' "$here/README.txt" >"$out/README.txt"   # CRLF for Notepad
