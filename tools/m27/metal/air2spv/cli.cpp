@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // air2spv CLI: translate a kernel from an AIR file (bitcode or bitcode wrapper) to SPIR-V, for tests on Linux.
 //   air2spv FILE.air                         lists the kernels
+//   air2spv FILE.air --stitch FUNCTION       a [[stitchable]] function's result and arguments, one per line
 //   air2spv FILE.air KERNEL -o OUT.spv [-i OUT.json] [--subgroup N]
 #include "air2spv.h"
 #include <cstdio>
@@ -19,6 +20,26 @@ static std::string esc(const std::string &s)
 	return o;
 }
 
+static std::string show(const air2spv::StitchType &t)
+{
+	using T = air2spv::StitchType;
+	std::string s;
+	switch (t.kind) {
+	case T::Scalar: s = t.name; break;
+	case T::Vector: s = t.name + std::to_string(t.rows); break;
+	case T::Matrix: s = t.name + std::to_string(t.columns) + "x" + std::to_string(t.rows); break;
+	case T::Struct:
+		s = "struct " + t.name + " {";
+		for (auto &m : t.members) s += " " + m.name + "@" + std::to_string(m.offset) + " " + show(m.type) + ";";
+		return s + " } " + std::to_string(t.size);
+	case T::Pointer: s = "pointer(" + std::to_string(t.addressSpace) + ") to " + show(t.element[0]); break;
+	case T::Texture: s = t.name + "<" + show(t.element[0]) + ", " + t.access + ">"; break;
+	case T::Sampler: s = "sampler"; break;
+	default: s = "unknown";
+	}
+	return s;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
@@ -35,6 +56,16 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		for (auto &n : names) printf("%s\n", n.c_str());
+		return 0;
+	}
+	if (argc == 4 && !strcmp(argv[2], "--stitch")) {
+		air2spv::StitchInfo si;
+		if (!air2spv::stitchInfo(data.data(), data.size(), argv[3], si, err)) {
+			fprintf(stderr, "air2spv: %s\n", err.c_str());
+			return 1;
+		}
+		printf("%s\n", !si.stitchable ? "not stitchable" : si.returnsVoid ? "void" : show(si.result).c_str());
+		for (auto &a : si.args) printf("%s: %s\n", a.first.c_str(), show(a.second).c_str());
 		return 0;
 	}
 	std::string kernel = argv[2], out, info;

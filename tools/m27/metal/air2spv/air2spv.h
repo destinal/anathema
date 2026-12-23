@@ -140,6 +140,32 @@ struct Options {
 	std::vector<Linked> linked;
 };
 
+// what a [[stitchable]] function says about its return value and arguments (named metadata air.visible, the node
+// "air.stitching_info"): Metal's own reflection of such a function is made from it
+struct StitchType {
+	enum Kind { Scalar, Vector, Matrix, Struct, Pointer, Texture, Sampler, Other } kind = Other; // Pointer: also references
+	std::string name;                  // "float", "half" ... for a scalar, vector or matrix; a struct's or texture's own name
+	uint32_t size = 0, align = 0;
+	uint32_t columns = 1, rows = 1;    // vector: rows; matrix: both
+	uint32_t addressSpace = 0;         // of what a pointer points at
+	std::string access;                // texture: sample, read, write, read_write
+	struct Member;
+	std::vector<Member> members;       // struct
+	std::vector<StitchType> element;   // one: a pointer's target, a texture's sample type
+};
+struct StitchType::Member {
+	std::string name;
+	uint32_t offset = 0;
+	StitchType type;
+};
+struct StitchInfo {
+	bool stitchable = false; // false: a plain [[visible]] function, which reflects nothing
+	bool returnsVoid = false;
+	StitchType result;
+	std::vector<std::pair<std::string, StitchType>> args;
+};
+bool stitchInfo(const void *bitcode, size_t size, const std::string &name, StitchInfo &info, std::string &error);
+
 // the stage of a function (kernel, vertex, fragment); false if the module does not declare it as an entry
 bool functionStage(const void *bitcode, size_t size, const std::string &name, Stage &stage, std::string &error);
 

@@ -279,6 +279,7 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 	IORegistryEntryGetRegistryEntryID(port, &_registryID);
 	// the driver's name, never the host GPU's (spec 04 §4.2: no vendor names that make clients refuse the device)
 	_name = [NSString stringWithFormat:@"Anathema Metal (Vulkan: %s)", vk->driverName.c_str()];
+	anaHookStitchReflection();
 	anaLog("device %s, registry id 0x%llx, Vulkan device %s", _name.UTF8String, _registryID, vk->props.deviceName);
 	return self;
 }

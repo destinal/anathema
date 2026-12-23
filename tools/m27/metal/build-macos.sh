@@ -43,12 +43,12 @@ else
 	LLVMF="-I${LLVM_INC:?LLVM_INC=<a folder with only llvm/ and llvm-c/ headers>}" # compile check only
 fi
 objs=()
-for s in spvbuilder translate passes cfg insts intrinsics air_intrinsics simd graphics textures fntables; do
+for s in spvbuilder translate passes cfg insts intrinsics air_intrinsics simd graphics textures fntables stitch; do
 	clang++ $CXXF $LLVMF -c "$here/air2spv/$s.cpp" -o "$OUT/obj/$s.o" &
 	objs+=("$OUT/obj/$s.o")
 	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n
 done
-for s in calltimes twin vk object device buffer argenc pipeline queue sync reflection formats astc texture fntable render; do
+for s in calltimes twin vk object device buffer argenc pipeline queue sync reflection stitchrefl formats astc texture fntable render; do
 	clang++ -x objective-c++ -fobjc-arc $CXXF -c "$here/runtime/$s.mm" -o "$OUT/obj/$s.o" &
 	objs+=("$OUT/obj/$s.o")
 	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n
@@ -84,6 +84,8 @@ clang $T -O2 -fobjc-arc -Wall -c "$here/harness/rttest.m" -o "$OUT/obj/rttest.o"
 $LD -execute -o "$OUT/rttest" "$OUT/obj/rttest.o" -framework Foundation -framework Metal -framework QuartzCore -lobjc -lSystem
 clang $T -O2 -fobjc-arc -Wall -c "$here/harness/r2test.m" -o "$OUT/obj/r2test.o"
 $LD -execute -o "$OUT/r2test" "$OUT/obj/r2test.o" -framework Foundation -framework Metal -framework MetalPerformanceShaders -framework QuartzCore -framework IOSurface -lobjc -lSystem
+clang $T -O2 -fobjc-arc -Wall -Wno-deprecated-declarations -c "$here/harness/stitchtest.m" -o "$OUT/obj/stitchtest.o"
+$LD -execute -o "$OUT/stitchtest" "$OUT/obj/stitchtest.o" -framework Foundation -framework Metal -framework CoreImage -framework CoreGraphics -lobjc -lSystem
 clang $T -O2 -fobjc-arc -Wall -c "$here/harness/mtlwin.m" -o "$OUT/obj/mtlwin.o"
 $LD -execute -o "$OUT/mtlwin" "$OUT/obj/mtlwin.o" -framework Foundation -framework AppKit -framework Metal -framework QuartzCore -framework IOSurface -framework CoreGraphics -lobjc -lSystem
 clang $T -O2 -fobjc-arc -Wall -c "$here/harness/mtldevs.m" -o "$OUT/obj/mtldevs.o"
