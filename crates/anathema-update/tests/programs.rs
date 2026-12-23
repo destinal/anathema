@@ -443,6 +443,25 @@ fn undone_by_the_user_the_programs_go_back_too_whenever_the_power_fails() {
     });
 }
 
+/// The second update fails before it changed a file: the first is still in, programs and all, and can still be undone.
+#[test]
+fn an_update_that_fails_early_leaves_the_last_ones_undo() {
+    for n in [0, 1, 5] {
+        let mut m = updated();
+        let s = m.stage("0.3.0", 13, &[(A, a(2))]);
+        let mut op = Opener::new(m.esp.clone());
+        op.fail_at = Some(n);
+        assert_eq!(Updater::new(m.env.root(), key().verifying_key(), &op).apply(&s), Outcome::Failed);
+        assert_eq!(m.message(), "Could not write the update to the boot partition. Nothing was changed.");
+        m.no_leftovers();
+        m.boot(true);
+        assert_eq!((m.on_disk(A), m.on_disk(B), m.env.install()["system"].as_str()), (a(1), b(1), Some("0.2.0")), "write {n}");
+        assert_eq!(m.with(isize::MAX, |u| u.rollback()), Some(Outcome::Done), "write {n}: {}", m.message());
+        m.boot(true);
+        assert_eq!((m.on_disk(A), m.on_disk(B), m.kc()[0]), (a(0), b(0), 2), "write {n}");
+    }
+}
+
 #[test]
 fn damaged_later_the_loader_goes_back_and_the_programs_follow() {
     for harm in ["damaged", "cut", "swapped"] {

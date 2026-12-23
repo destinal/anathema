@@ -8,7 +8,7 @@ use crate::manifest::{self, Manifest};
 use crate::revoked::Channel;
 use crate::state::*;
 use crate::trustlist;
-use anathema_xboot::update::{is_ours, knows_two_places, started_from, LOADER, OWN_LOADER};
+use anathema_xboot::update::{is_ours, knows_two_places, spare_stays, started_from, LOADER, OWN_LOADER};
 use ed25519_dalek::VerifyingKey;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -28,7 +28,8 @@ const ROLLED_BACK: &str = "anathema/update-rolled-back";
 /// "undoing" in the record: not the user's undo, but an update that was not installed whole
 const CUT: &str = "cut";
 /// The pending file of the last good update, kept beside its `.prev` files: the loader goes back to them when it finds
-/// the kext collection damaged later on (anathema-xboot update.rs).
+/// the kext collection damaged later on (anathema-xboot update.rs). On a fresh install it names the installer's spare
+/// copy of the collection, and then it stays until an update brings another one ([`drop_record`]).
 const UNDO: &str = "anathema/update-undo";
 pub(crate) const SPOOL_MAX: u64 = 64 * 1024;
 
@@ -129,6 +130,21 @@ pub(crate) fn remove_if(root: &Root, path: &str) -> Result<(), String> {
         root.remove(path).map_err(|e| format!("remove {path}: {e}"))?;
     }
     Ok(())
+}
+
+/// Removes [`UNDO`] when `targets` are replaced or put back, but for the installer's spare copy, which stays unless they
+/// include the collection or the kernel. True: it stayed.
+fn drop_record<'a>(root: &Root, targets: impl Iterator<Item = &'a str>) -> Result<bool, String> {
+    if !exists(root, UNDO)? {
+        return Ok(false);
+    }
+    let mut record = Vec::new();
+    root.open_file(UNDO).map_err(fe)?.take(SPOOL_MAX).read_to_end(&mut record).map_err(fe)?;
+    if spare_stays(&record, targets) {
+        return Ok(true);
+    }
+    remove_if(root, UNDO)?;
+    Ok(false)
 }
 
 pub(crate) fn sha_of_esp_file(root: &Root, path: &str) -> Result<String, String> {
@@ -560,7 +576,7 @@ impl<'a> Updater<'a> {
         }
         // swap. Old undo files go first, for every target, so a restore only ever sees this update's.
         self.set("working", "apply", &m.version, "swap", 0.7, "Switching to the new version.");
-        remove_if(&root, UNDO)?;
+        drop_record(&root, targets.iter().map(|t| t.path.as_str()))?;
         for t in targets {
             remove_if(&root, &t.prev())?;
             remove_if(&root, &t.absent())?;
@@ -660,7 +676,7 @@ impl<'a> Updater<'a> {
         let root = fs.root_dir();
         remove_if(&root, PENDING)?;
         if undo {
-            remove_if(&root, UNDO)?;
+            drop_record(&root, targets.iter().map(|t| t.path.as_str()))?;
         }
         for t in targets {
             for f in which(t) {
@@ -788,7 +804,7 @@ impl<'a> Updater<'a> {
                 return Outcome::Failed;
             }
         }
-        let r = (|| -> Result<Option<(String, bool, bool)>, String> {
+        let r = (|| -> Result<Option<(String, bool, bool, bool)>, String> {
             let fs = open_fs(self.esp)?;
             let root = fs.root_dir();
             let (name, rolled_back) = if exists(&root, PENDING)? {
@@ -803,7 +819,9 @@ impl<'a> Updater<'a> {
             let field = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("").to_string();
             let v = field("version=");
             let damaged = field("reason=") == "damaged";
-            if rolled_back {
+            // the installer's spare copy (anathema-core kc.rs) replaces one file and undoes no update
+            let spare = damaged && v == field("previous=");
+            if rolled_back && !spare {
                 // the record first: if this is cut short, the marker is still there next boot
                 let install = read_install(&self.paths)?;
                 if install["system"].as_str() == Some(v.as_str()) {
@@ -812,19 +830,16 @@ impl<'a> Updater<'a> {
                     }
                 }
                 let _ = fs::remove_file(self.paths.applied());
-                // the installer's spare copy goes with the programs that are here
-                if v != field("previous=") {
-                    self.programs_undone(&v)?;
-                }
-            } else if !self.session.is_empty() && field("session=") == self.session {
+                self.programs_undone(&v)?;
+            } else if !rolled_back && !self.session.is_empty() && field("session=") == self.session {
                 return Ok(None); // no restart yet
             }
             if !rolled_back {
                 self.programs_started(&v)?;
                 remove_if(&root, ROLLED_BACK)?;
-                remove_if(&root, UNDO)?;
+                let spare_kept = drop_record(&root, text.lines().filter_map(|l| l.strip_prefix("target=")))?;
                 // the update works, so its counter must go whatever happens to the record
-                if root.rename(PENDING, &root, UNDO).is_err() {
+                if spare_kept || root.rename(PENDING, &root, UNDO).is_err() {
                     remove_if(&root, PENDING)?;
                 }
             }
@@ -833,10 +848,10 @@ impl<'a> Updater<'a> {
             if rolled_back {
                 self.end_of_the_way_back(&anathema_fat::swaps(&text))?;
             }
-            Ok(Some((v, rolled_back, damaged)))
+            Ok(Some((v, rolled_back, damaged, spare)))
         })();
         // cut short after the pending file went: the programs are still to come, and so is the message
-        let r = r.map(|o| o.or_else(|| self.programs_waiting().map(|v| (v, false, false))));
+        let r = r.map(|o| o.or_else(|| self.programs_waiting().map(|v| (v, false, false, false))));
         if let Err(e) = self.settle_programs() {
             self.log(&format!("programs: {e}"));
             if !matches!(r, Err(_)) {
@@ -845,19 +860,18 @@ impl<'a> Updater<'a> {
             }
         }
         match r {
-            Ok(Some((v, true, damaged))) => {
+            Ok(Some((v, true, damaged, spare))) => {
                 self.log(&format!("update {v} {}, the loader undid it", if damaged { "has a damaged kext collection" } else { "did not start" }));
                 let old = read_install(&self.paths).ok().and_then(|i| i["system"].as_str().map(String::from)).unwrap_or_default();
                 let msg = match damaged {
-                    // the installer's spare copy (anathema-core kc.rs), not an earlier version
-                    true if v == old => "A startup file was damaged, so Anathema put its spare copy back.".to_string(),
+                    true if spare => "A startup file was damaged, so Anathema put its spare copy back.".to_string(),
                     true => format!("The startup files of {v} were damaged, so Anathema went back to {old}."),
                     false => format!("Update {v} did not start, so Anathema went back to {old}."),
                 };
                 self.set("rolled-back", "rollback", &v, "check", 1.0, &msg);
                 self.forget_the_way_back()
             }
-            Ok(Some((v, false, _))) => {
+            Ok(Some((v, false, ..))) => {
                 self.log(&format!("confirmed update {v}"));
                 let msg = match self.programs_kept_back(&v) {
                     true => format!("Update {v} started, but its system programs could not be put in place, so the earlier ones stay."),

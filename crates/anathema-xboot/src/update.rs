@@ -25,6 +25,7 @@ pub const ROLLED_BACK: &str = "anathema/update-rolled-back";
 /// The pending file of the last update that started fine: what its `.prev` copies are.
 pub const UNDO: &str = "anathema/update-undo";
 pub const KEXT_COLLECTION: &str = "anathema/xkc.bin";
+const KERNEL: &str = "anathema/xkernel";
 pub const MAX_TRIES: u32 = 3;
 /// In a pending file and in [`ROLLED_BACK`]: undone for a damaged kext collection, not for failing to start.
 const DAMAGED: &str = "reason=damaged\n";
@@ -162,6 +163,15 @@ fn parse(text: &str) -> Option<Pending<'_>> {
     Some(Pending { version: version?, previous: previous?, tries: tries?, targets, loaders, damaged })
 }
 
+/// Whether `record` ([`UNDO`]) names the installer's spare copy of the kext collection (anathema-core kc.rs) and still holds
+/// after an update that replaced `targets`, or after undoing it. The spare is a copy of the installed collection, so it
+/// fits until an update brings another collection or kernel. The record of an update never outlives the next one: its
+/// `.prev` files belong together.
+pub fn spare_stays<'a>(record: &[u8], targets: impl IntoIterator<Item = &'a str>) -> bool {
+    core::str::from_utf8(record).ok().and_then(parse).is_some_and(|r| r.version == r.previous && r.targets == [KEXT_COLLECTION])
+        && !targets.into_iter().any(|t| [KEXT_COLLECTION, KERNEL].iter().any(|k| t.eq_ignore_ascii_case(k)))
+}
+
 /// Run once per boot, before anything else is read from the ESP. `log` gets a line for the boot log.
 pub fn check(esp: &mut impl Esp, log: &mut String) -> Outcome {
     let Some(raw) = esp.read(PENDING) else { return half_back(esp, log) };
@@ -196,18 +206,27 @@ pub fn recount(raw: &[u8], n: u32) -> Option<String> {
 /// The kext collection cannot be used (`usable` says so for a collection's bytes): puts the files from before the last
 /// update back, if their kext collection is still here and usable. The old set goes back as a whole, because the kernel,
 /// the loader and the collection belong together. `Nothing`: there is no such set, and nothing was changed.
+/// An unconfirmed update that left the installer's spare copy valid is undone together with putting that copy back.
 pub fn undo_damaged(esp: &mut impl Esp, usable: impl Fn(&[u8]) -> bool, log: &mut String) -> Outcome {
     // an update that is still unconfirmed, else the last good one
-    let raw = [PENDING, UNDO].iter().find_map(|f| esp.read(f).filter(|r| core::str::from_utf8(r).is_ok_and(|t| parse(t).is_some())));
-    let Some(raw) = raw else { return Outcome::Nothing };
-    let Some(body) = core::str::from_utf8(&raw).ok().and_then(|t| t.strip_suffix("end\n")) else { return Outcome::Nothing };
+    let mut whole = |f| esp.read(f).and_then(|r| String::from_utf8(r).ok()).filter(|t| parse(t).is_some());
+    let (pending, record) = (whole(PENDING), whole(UNDO));
+    let spare = match (&pending, &record) {
+        (Some(p), Some(r)) => parse(p).is_some_and(|p| spare_stays(r.as_bytes(), p.targets)),
+        _ => false,
+    };
+    let Some(raw) = pending.or(record) else { return Outcome::Nothing };
+    let mut body: String = raw.strip_suffix("end\n").unwrap_or_default().into();
+    if spare {
+        let _ = writeln!(body, "target={KEXT_COLLECTION}");
+    }
     let prev = format!("{KEXT_COLLECTION}.prev");
     if !body.lines().any(|l| l.strip_prefix("target=") == Some(KEXT_COLLECTION)) || !esp.read(&prev).is_some_and(|kc| usable(&kc)) {
         let _ = writeln!(log, "no usable earlier kext collection to go back to");
         return Outcome::Nothing;
     }
     // as a pending file that is out of tries, so `check` finishes the job after a power cut
-    let mut text = with_tries(body, MAX_TRIES);
+    let mut text = with_tries(&body, MAX_TRIES);
     if !text.contains(DAMAGED) {
         text.push_str(DAMAGED);
     }
@@ -272,7 +291,7 @@ fn roll_back(esp: &mut impl Esp, p: &Pending, log: &mut String) -> Outcome {
     if plan.is_empty() {
         // either a power cut after the last move, or there never was anything to go back to
         let finished = esp.exists(ROLLED_BACK) == Some(true);
-        return match clear(esp) {
+        return match clear(esp, p) {
             true if finished => Outcome::RolledBack,
             true => Outcome::Nothing,
             false => Outcome::Failed,
@@ -307,7 +326,7 @@ fn roll_back(esp: &mut impl Esp, p: &Pending, log: &mut String) -> Outcome {
         }
     }
     // only a reset with the counter really gone, or every boot would reset again
-    if clear(esp) {
+    if clear(esp, p) {
         Outcome::RolledBack
     } else {
         Outcome::Failed
@@ -376,9 +395,11 @@ pub fn take_back(esp: &mut impl Esp, log: &mut String) -> bool {
     true
 }
 
-fn clear(esp: &mut impl Esp) -> bool {
+fn clear(esp: &mut impl Esp, p: &Pending) -> bool {
     // the .prev copies are used up, so what described them goes first
-    esp.remove(UNDO);
+    if !esp.read(UNDO).is_some_and(|r| spare_stays(&r, p.targets.iter().copied())) {
+        esp.remove(UNDO);
+    }
     esp.remove(PENDING);
     esp.exists(PENDING) == Some(false)
 }

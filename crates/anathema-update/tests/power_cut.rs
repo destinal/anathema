@@ -4,7 +4,7 @@
 mod common;
 use anathema_update::esp::EspOpener;
 use anathema_update::updater::{Outcome, Updater};
-use anathema_xboot::update::{Esp, Outcome as Loader, MAX_TRIES, PENDING, ROLLED_BACK};
+use anathema_xboot::update::{take_back, undo_damaged, Esp, Outcome as Loader, MAX_TRIES, PENDING, ROLLED_BACK};
 use common::*;
 use common::image::{start, Firmware, Image};
 use fatfs::FatType::{self, Fat16, Fat32};
@@ -172,6 +172,39 @@ fn no_cut_in_the_loaders_undo_on(kind: FatType) {
         }
         assert_eq!(set(&snapshot(m)), old, "{at}: after the next starts");
         assert_eq!(updater(&Env::new(), &Opener::new(m.clone()), "two").confirm(), Outcome::Done, "{at}: nobody says it went back");
+    });
+}
+
+/// The installer's spare copy of the kext collection outlives an update of the loader alone, however its undo is cut.
+#[test]
+fn no_cut_in_the_undo_of_a_loader_costs_the_spare_collection() {
+    let (env, op) = (Env::new(), Opener::new(standard_image()));
+    let mut esp = Image(op.mem.clone());
+    let good = esp.read("anathema/xkc.bin").unwrap();
+    assert!(esp.write("anathema/xkc.bin.prev", &good));
+    assert!(esp.write("anathema/update-undo", b"version=0.1.0\nprevious=0.1.0\ntries=0\ntarget=anathema/xkc.bin\nend\n"));
+    let old = set(&snapshot(&op.mem));
+    let mut files = standard_update();
+    files.truncate(1);
+    let dir = env.staged("up");
+    write_update(&dir, &manifest_json("0.2.0", Some("0.1.0"), &files), &files);
+    assert_eq!(updater(&env, &op, "one").apply(dir.to_str().unwrap()), Outcome::Done);
+    let new = set(&snapshot(&op.mem));
+    assert!(old[0] != new[0] && old[1..] == new[1..]);
+    while start(&mut Firmware(&op)) != Loader::Counted(MAX_TRIES) {}
+    let before = op.mem.deep_clone();
+    op.log.lock().unwrap().clear();
+    assert_eq!(start(&mut Firmware(&op)), Loader::RolledBack);
+    cuts(&before, &op, &mut |at, m, _| {
+        whole_files(at, m, &old, &new);
+        let mut esp = Image(m.clone());
+        while start(&mut esp) != Loader::Nothing {}
+        assert_eq!(updater(&Env::new(), &Opener::new(m.clone()), "two").confirm(), Outcome::Done, "{at}");
+        assert_eq!(set(&snapshot(m)), old, "{at}");
+        assert!(esp.write("anathema/xkc.bin", b"damaged"));
+        assert_eq!(undo_damaged(&mut esp, |kc| kc == good, &mut String::new()), Loader::RolledBack, "{at}: the spare copy is lost");
+        assert!(take_back(&mut esp, &mut String::new()), "{at}");
+        assert_eq!(set(&snapshot(m)), old, "{at}: the spare copy");
     });
 }
 
