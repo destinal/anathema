@@ -2,15 +2,18 @@
 // drawbench: what recording a draw costs on the processor, in the mix WindowServer uses (counted on its six-window
 // drag: about 30 passes and 100 small indexed draws a command buffer, a texture for every other draw, vertex data at a
 // new offset of one buffer for every draw).
-//   drawbench [-l libanametal.dylib] [-n ROUNDS] [-m MODE] [-v LIBVULKAN DEVICENAMEPART [DRIVERLIB]]
-// -l: this layer from a file (else the system's device); -m: one mode only; -v: the same draws in plain Vulkan too.
+//   drawbench [-l libanametal.dylib] [-n ROUNDS] [-m MODE] [-r] [-p FILE] [-v LIBVULKAN DEVICENAMEPART [DRIVERLIB]]
+// -l: this layer from a file (else the system's device); -m: one mode only; -r: only record, never commit; -p: a
+// profile, one line per sample: IMAGE+OFFSET|SYMBOL of each frame, innermost first; -v: the same draws in plain Vulkan too.
 // Prints for every mode the median and the 10th and 90th percentile of nanoseconds a draw over ROUNDS command buffers,
 // each waited for; "commit" is commit to the return of waitUntilCompleted, "free" what giving the objects back takes.
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #include <dlfcn.h>
-#include <mach/mach_time.h>
+#include <stdatomic.h>
+#include <mach/mach.h>
+#include <pthread.h>
 
 void vkBench(const char *lib, const char *name, const char *driver, int rounds);
 
@@ -31,6 +34,62 @@ static NSString *const kSource = @"#include <metal_stdlib>\nusing namespace meta
 "vertex O vs(V v [[stage_in]], constant float4x4 &m [[buffer(1)]]) { O o; o.pos = m * float4(v.pos, 0, 1); o.uv = v.uv; o.c = v.c; return o; }\n"
 "fragment float4 fsTex(O i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, i.uv) * i.c; }\n"
 "fragment float4 fsTint(O i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float4 &k [[buffer(0)]]) { return t.sample(s, i.uv).aaaa * k; }\n";
+
+// a profiler of our own: sample(1) gets a few samples a second in a virtual machine, and SIGPROF arrives at the next
+// way into the kernel. A thread stops the main thread every 0.2 ms or so and walks its frames
+enum { kSamples = 20000, kDepth = 24 };
+static uint64_t gStacks[kSamples][kDepth];
+static int gSampled;
+static atomic_bool gProfiling;
+static pthread_t gProfiler;
+static mach_port_t gMain;
+static void *profiler(void *unused)
+{
+	while (gProfiling && gSampled < kSamples) {
+		usleep(200);
+		thread_suspend(gMain);
+		uint64_t at[kDepth] = {0};
+#ifdef __x86_64__
+		x86_thread_state64_t st;
+		mach_msg_type_number_t n = x86_THREAD_STATE64_COUNT;
+		if (!thread_get_state(gMain, x86_THREAD_STATE64, (thread_state_t)&st, &n)) {
+			uint64_t fp = st.__rbp, two[2];
+			vm_size_t got;
+			at[0] = st.__rip;
+			for (int k = 1; k < kDepth && fp && !vm_read_overwrite(mach_task_self(), fp, 16, (vm_address_t)two, &got); k++) {
+				at[k] = two[1];
+				if (two[0] <= fp) break;
+				fp = two[0];
+			}
+		}
+#endif
+		thread_resume(gMain);
+		memcpy(gStacks[gSampled++], at, sizeof at);
+	}
+	return NULL;
+}
+static void profile(bool on, const char *path)
+{
+	gProfiling = on;
+	if (on) {
+		gMain = mach_thread_self();
+		pthread_create(&gProfiler, NULL, profiler, NULL);
+		return;
+	}
+	pthread_join(gProfiler, NULL);
+	FILE *f = fopen(path, "w");
+	for (int i = 0; f && i < gSampled; i++) {
+		for (int k = 0; k < kDepth && gStacks[i][k]; k++) {
+			Dl_info d;
+			if (!dladdr((void *)gStacks[i][k], &d)) continue;
+			const char *img = strrchr(d.dli_fname, '/');
+			fprintf(f, "%s%s+%llx|%s", k ? "\t" : "", img ? img + 1 : d.dli_fname, gStacks[i][k] - (uint64_t)d.dli_fbase, d.dli_sname ? d.dli_sname : "?");
+		}
+		fprintf(f, "\n");
+	}
+	if (f) fclose(f);
+	fprintf(stderr, "%d samples\n", gSampled);
+}
 
 enum { kDraws = 128 };
 static id<MTLDevice> dev;
@@ -61,12 +120,15 @@ static id<MTLRenderPipelineState> mkPipe(id<MTLLibrary> l, NSString *fs)
 int main(int argc, char **argv)
 {
 	@autoreleasepool {
-		const char *layer = NULL, *only = NULL, *vk = NULL, *vkName = "", *vkDriver = NULL;
+		const char *layer = NULL, *only = NULL, *vk = NULL, *vkName = "", *vkDriver = NULL, *prof = NULL;
 		int rounds = 200;
+		bool recordOnly = false;
 		for (int i = 1; i < argc; i++) {
 			if (!strcmp(argv[i], "-l") && i + 1 < argc) layer = argv[++i];
 			else if (!strcmp(argv[i], "-n") && i + 1 < argc) rounds = MAX(10, atoi(argv[++i]));
 			else if (!strcmp(argv[i], "-m") && i + 1 < argc) only = argv[++i];
+			else if (!strcmp(argv[i], "-r")) recordOnly = true;
+			else if (!strcmp(argv[i], "-p") && i + 1 < argc) prof = argv[++i];
 			else if (!strcmp(argv[i], "-v") && i + 2 < argc) {
 				vk = argv[++i];
 				vkName = argv[++i];
@@ -125,6 +187,7 @@ int main(int argc, char **argv)
 			if (only && strcmp(only, modes[m])) continue;
 			const bool all = m == 7, ws = m == 10;
 			const int perPass = m == 8 ? 4 : ws ? 4 : kDraws;
+			if (prof) profile(true, NULL);
 			for (int r = -5; r < rounds; r++) {
 				uint64_t t0, t1, t2;
 				@autoreleasepool {
@@ -157,8 +220,10 @@ int main(int argc, char **argv)
 					}
 					[en endEncoding];
 					t1 = nowNs();
-					[cb commit];
-					[cb waitUntilCompleted];
+					if (!recordOnly) {
+						[cb commit];
+						[cb waitUntilCompleted];
+					}
 					if (cb.error) { fprintf(stderr, "%s: %s\n", modes[m], cb.error.localizedDescription.UTF8String); return 1; }
 					t2 = nowNs();
 				}
@@ -167,6 +232,7 @@ int main(int argc, char **argv)
 				vc[r] = (t2 - t1) / 1e3;
 				vf[r] = (nowNs() - t2) / 1e3;
 			}
+			if (prof) profile(false, prof);
 			qsort(vc, rounds, sizeof *vc, cmpD);
 			qsort(vf, rounds, sizeof *vf, cmpD);
 			benchReport("metal", modes[m], v, rounds, kDraws, vc[rounds / 2], vf[rounds / 2]);
