@@ -58,6 +58,7 @@ struct AnaImage {
 // from the buffer before each command buffer that uses it and copied back after one that writes it (hasSurface)
 - (void)setLinearBuffer:(AnaBuffer *)b offset:(NSUInteger)off bytesPerRow:(NSUInteger)bpr;
 - (dispatch_block_t)readbackSurfaceIn:(VkCommandBuffer)cb;
+- (void)surfaceReplaced;                   // a pass clears it: what the surface's pages hold is not wanted any more
 - (uint64_t)lastWriteBack;                 // the number of the last one recorded
 - (void)displayWaitsFor:(uint64_t)writeBack; // its command buffer is submitted and has marked the surface busy
 @end

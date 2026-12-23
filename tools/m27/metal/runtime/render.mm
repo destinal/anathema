@@ -790,6 +790,8 @@ static MTLRenderPassColorAttachmentDescriptor *colorAttachment(MTLRenderPassColo
 		[cb keepObject:t];
 		if (c.loadAction == MTLLoadActionLoad)
 			[cb useTexture:t];
+		else if (t.hasSurface)
+			[t surfaceReplaced];
 		dims(t, c.level);
 		a.imageView = [t attachmentView:(uint32_t)c.level layer:(uint32_t)(t.textureType == MTLTextureType3D ? c.depthPlane : c.slice)
 		                               count:passLayers];

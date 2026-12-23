@@ -1019,6 +1019,17 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 	im->lastSeed = seed;
 }
 
+// Without this a pass that loads the surface right after one that cleared it, before the first one's picture was in the
+// pages, brought the pages' old bytes into the image, over that picture.
+- (void)surfaceReplaced
+{
+	AnaImage *im = _img.get();
+	if (_linearBuf || !im->surface || im->writingBack)
+		return;
+	std::lock_guard<std::mutex> g(im->surfaceLock);
+	if (!im->twinSet)
+		im->lastSeed = IOSurfaceGetSeed(im->surface);
+}
 - (uint64_t)lastWriteBack { return _img->wbSeq; }
 - (void)displayWaitsFor:(uint64_t)writeBack
 {

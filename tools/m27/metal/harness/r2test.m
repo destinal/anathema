@@ -2130,13 +2130,14 @@ int main(int argc, char **argv)
 		}
 
 		if (want(only, @"writeback")) { // a surface used again while its last picture is still on the way into its pages: nobody waits, and no picture is lost
-			const int W = 4096, H = 4096;
+			const int W = 2048, H = 2048;
 			IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth : @(W), (id)kIOSurfaceHeight : @(H), (id)kIOSurfaceBytesPerElement : @4,
 			                                                             (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA') });
 			MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
 			td.usage = MTLTextureUsageRenderTarget;
 			id<MTLTexture> t = [dev newTextureWithDescriptor:td iosurface:s plane:0];
-			CFTimeInterval longest = 0, whole = 0;
+			CFTimeInterval longest = 0, whole = 0, at = 0;
+			int round = 0;
 			int wrong = 0, uses = 0, seen = -1;
 			for (int k = 1; k <= 6; k++) @autoreleasepool {
 				MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -2156,7 +2157,7 @@ int main(int argc, char **argv)
 					id<MTLCommandBuffer> c2 = [queue commandBuffer];
 					CFTimeInterval t0 = CACurrentMediaTime();
 					[[c2 renderCommandEncoderWithDescriptor:load] endEncoding];
-					longest = MAX(longest, CACurrentMediaTime() - t0);
+					if (CACurrentMediaTime() - t0 > longest) longest = CACurrentMediaTime() - t0, at = t0 - c0, round = k;
 					uses++;
 					usleep(200);
 				}
@@ -2168,7 +2169,39 @@ int main(int argc, char **argv)
 				IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
 			}
 			CFRelease(s);
-			result("writeback", t && uses > 6 && !wrong && longest < 0.003, @"the longest of %d uses meanwhile took %.2f ms (the picture itself up to %.0f ms); %d of 54 places wrong (the last: %d in round %d)", uses, longest * 1e3, whole * 1e3, wrong, seen / 1000, seen % 1000);
+			result("writeback", t && uses > 6 && !wrong && longest < whole / 8, @"the longest of %d uses meanwhile took %.2f ms, %.0f ms into round %d (the picture itself up to %.0f ms); %d of 54 places wrong (the last: %d in round %d)", uses, longest * 1e3, at * 1e3, round, whole * 1e3, wrong, seen / 1000, seen % 1000);
+		}
+
+		if (want(only, @"clearload")) { // a surface cleared for the first time and loaded by the next command buffer before the first is done
+			int wrong = 0;
+			for (int k = 1; k <= 8; k++) @autoreleasepool {
+				const int W = 1024, H = 1024;
+				IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth : @(W), (id)kIOSurfaceHeight : @(H), (id)kIOSurfaceBytesPerElement : @4,
+				                                                             (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA') });
+				IOSurfaceLock(s, 0, NULL);
+				memset(IOSurfaceGetBaseAddress(s), 0x11, IOSurfaceGetBytesPerRow(s) * H);
+				IOSurfaceUnlock(s, 0, NULL);
+				MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+				td.usage = MTLTextureUsageRenderTarget;
+				id<MTLTexture> t = [dev newTextureWithDescriptor:td iosurface:s plane:0];
+				id<MTLCommandBuffer> cb = nil;
+				for (int j = 0; j < 2; j++) {
+					MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+					rp.colorAttachments[0].texture = t;
+					rp.colorAttachments[0].loadAction = j ? MTLLoadActionLoad : MTLLoadActionClear;
+					rp.colorAttachments[0].clearColor = MTLClearColorMake(200 / 255., 200 / 255., 200 / 255., 1);
+					rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+					cb = [queue commandBuffer];
+					[[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+					[cb commit];
+				}
+				[cb waitUntilCompleted];
+				IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
+				for (int y = 0; y < H; y += 127) wrong += ((const uint8_t *)IOSurfaceGetBaseAddress(s))[y * IOSurfaceGetBytesPerRow(s) + 4 * y] != 200;
+				IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+				CFRelease(s);
+			}
+			result("clearload", !wrong, @"%d of 72 places show the old picture", wrong);
 		}
 
 		if (want(only, @"stagein")) { // vertex descriptor fetch + a constant buffer
