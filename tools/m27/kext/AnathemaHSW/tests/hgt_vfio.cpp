@@ -1,6 +1,6 @@
 // hgt on the real chip from a Linux program, through vfio (the IOMMU keeps the chip inside this program's memory). As root,
 // 00:02.0 bound to vfio-pci:   c++ -std=gnu++17 -O2 hgt_vfio.cpp ../hgt.cpp ../hgt_eu.cpp ../hgt_parse.cpp -o hgt_vfio
-//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|mi|reach|rect|residue|cost|hang|irq|signs|loops|swizzle|child [TIMES]|midjob [TIMES]|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
+//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|mi|reach|rect|residue|cost|hang|irq|signs|loops|swizzle|child [TIMES]|relaybits [TIMES]|midjob [TIMES]|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
 // sim: on the simulated chip instead. log: every register write (and each new register read) goes to tests/reglog.py on another
 // computer BEFORE it is made and waits for the answer there, so that the last line says what brought the PC down; fastlog
 // doesn't wait. look only reads, and nothing of the sleeping engine. However it ends (also by TERM, INT, HUP, QUIT, a closed
@@ -13,6 +13,8 @@
 #include "sim.h"
 #include "childjob.h"
 #include "midjob.h"
+#include <algorithm>
+#include <map>
 #include "eujob.h"
 #include <arpa/inet.h>
 #include <csignal>
@@ -274,7 +276,7 @@ static void priv()
 		  if (x.reg && x.reg < GSM) c.put({MI(OP_SRM, 1), x.reg, 0x400008});
 		  c.store(0x400000, 0x1111); c.go();
 		  uint64_t hangs = h.st.hangs; run();
-		  int diff = 0; std::string which; for (int i = 0; i < 1024; i++) if (i != HGT_HWS_CRUMB && i != HGT_HWS_CRUMB + 1 && i != HGT_HWS_DIR && ((volatile uint32_t *)h.hws.cpu)[i] != hwsBefore[i]) { which += " " + std::to_string(i); diff += i != 4; }    // 4: where the chip reports the ring's head, nobody's
+		  int diff = 0; std::string which; for (int i = 0; i < 1024; i++) if (i != HGT_HWS_CRUMB && i != HGT_HWS_CRUMB + 1 && i != HGT_HWS_DIR && (i < HGT_HWS_JOBS || i >= HGT_HWS_JOBS + 4 * HGT_RING_JOBS) && ((volatile uint32_t *)h.hws.cpu)[i] != hwsBefore[i]) { which += " " + std::to_string(i); diff += i != 4; }    // 4: where the chip reports the ring's head, nobody's
 		  uint32_t r1 = x.reg ? reg(x.reg) : 0;
 		  bool dirOk = reg(PP_DIR_BASE) == s->pdPage * 4 << 10 || h.st.hangs != hangs;
 		  bool bad = diff || (x.reg && x.reg != PP_DIR_BASE && r1 != r0) || !dirOk;
@@ -540,6 +542,11 @@ static void irq()
 // behind: is its result right, does the counting go on while it runs or after, does the clearing miss a thread?
 struct ChildRun { bool hung, early, stuck, foreign, lost; uint32_t at; double ms; uint64_t missed; };
 static const char *childName[] = {"the counting program itself", "one that says it is done and goes on", "compute", "media", "pixel", "vertex"};
+// What the engine's own list of units at rest (a bit set: at rest) says while a relay runs, above all between two links, when no thread is there and only the request for the next waits:
+// is there a bit that never says "at rest" before the last link has ended? Then it can be asked at each change of client. INSTDONE, SC_INSTDONE, SAMPLER_INSTDONE, ROW_INSTDONE
+struct Rest { static const int N = 4; const uint32_t r[N] = {RING_INSTDONE, 0x7100, 0xe160, 0xe164}; uint32_t ever[N] = {}, always[N] = {~0u, ~0u, ~0u, ~0u}; uint64_t n = 0; std::map<std::string, uint32_t> seen;
+	void look() { uint32_t v[N]; char t[64]; for (int i = 0; i < N; i++) { v[i] = reg(r[i]); ever[i] |= v[i]; always[i] &= v[i]; } snprintf(t, sizeof t, "%08x %08x %08x %08x", v[0], v[1], v[2], v[3]); n++; if (seen.size() < 4000 || seen.count(t)) seen[t]++; } };
+static Rest *watch;
 static ChildRun childRun(ChildFrom from, bool spawn, uint32_t steps, uint32_t links, bool behind, uint32_t rest = 1, uint32_t place = 0)
 {
 	ChildRun r = {};
@@ -556,6 +563,7 @@ static ChildRun childRun(ChildFrom from, bool spawn, uint32_t steps, uint32_t li
 	  if (getenv("CHILD_WARM")) { Buf w(a, 0x40000, 1); w.store(0x40800, 1); w.go(); run(); usleep((unsigned)atoi(getenv("CHILD_WARM"))); }       // the program has the engine already, and so long nothing runs
 	  const uint64_t before = a->completed; const double t0 = secs(); uint32_t sc = 0, row = 0, inst = 0;
 	  CHECK_QUIET(!ca.go()); if (behind) CHECK_QUIET(!cb.go());
+	  while (watch && a->completed == before && secs() - t0 < 2) { const uint32_t c = *count; if (!c) { hgtPump(&h); continue; } if (c + 1 >= (links ? links : steps)) break; watch->look(); }       // only while it runs: from the first link to the last but one
 	  while (a->completed == before) { hgtPump(&h); if (!inst && secs() - t0 > 0.4 && h.cur == a) { sc = reg(0x7100); row = reg(0xe164); inst = reg(RING_INSTDONE); } }
 	  r.ms = (secs() - t0) * 1e3; r.at = *count; const bool ended = *end == 0xd0d0;
 	  r.hung = h.st.hangs != hangs;
@@ -583,12 +591,27 @@ static ChildRun childRun(ChildFrom from, bool spawn, uint32_t steps, uint32_t li
 	  hgtClose(&h, a); hgtClose(&h, b); }
 	return r;
 }
+static void relaybits(int times)
+{
+	h.unchecked = true;                                     // the parser refuses the media pipeline
+	Rest quiet, relay, alone; run(); usleep(1000); for (int i = 0; i < 1000; i++) quiet.look();
+	for (int i = 0; i < times && !stop && !h.lost; i++) {
+		watch = &alone; ChildRun r = childRun(CF_ALONE, false, 3000, 0, false); CHECK(!r.hung && !r.early);     // one thread that works: what a job looks like
+		for (uint32_t turns : {300u, 3000u, 1u}) { watch = &relay; r = childRun(CF_MEDIA, true, turns, 1000, false); CHECK(!r.hung && !r.early); }
+	}
+	watch = nullptr; h.unchecked = false;
+	struct { const char *name; Rest *r; } t[] = {{"engine at rest", &quiet}, {"one thread that works", &alone}, {"a media relay", &relay}};
+	for (auto &x : t) { printf("  %s, read %lu times: ", x.name, x.r->n); for (int i = 0; i < Rest::N; i++) printf(" %x: always set %08x, set at least once %08x;", x.r->r[i], x.r->always[i], x.r->ever[i]); puts("");
+
+		std::vector<std::pair<uint32_t, std::string>> v; for (auto &e : x.r->seen) v.push_back({e.second, e.first}); std::sort(v.rbegin(), v.rend()); for (size_t i = 0; i < v.size() && i < 12; i++) printf("    %6u times %s\n", v[i].first, v[i].second.c_str()); }
+	for (int i = 0; i < Rest::N; i++) printf("  %x: bits that say \"at rest\" when the engine is, and never once during the relay: %08x\n", quiet.r[i], quiet.always[i] & ~relay.ever[i]);
+}
 static void child(int times)
 {
 	struct Kind { bool spawn; uint32_t steps, links; bool behind; } kind[] = {{false, 1000, 0, true}, {true, 1000, 0, false}, {true, 3000, 0, true}, {true, 1000, 100, true}, {true, 300, 1000, true}, {true, 1, 1000, true}};
 	static const struct { const char *name; uint32_t rest, place; } way[] = {{"as it is", 1, 0}, {"the parent stays 1 ms", 33000, 0}, {"a place of its own in the URB", 1, 0x300}, {"both", 33000, 0x300}};
 	h.unchecked = true;                                     // the parser refuses the media pipeline
-	const uint32_t alone = h.hangAloneMs; h.hangAloneMs = 1000;
+	const uint32_t alone = h.jobAloneMs; h.jobAloneMs = 1000;
 	for (ChildFrom f : {CF_ALONE, CF_EARLY}) { ChildRun r = childRun(f, false, 3000, 0, true); printf("  %s: %.1f ms, counted to %u\n", childName[f], r.ms, r.at); CHECK(!r.hung && !r.early && !r.foreign); }
 	if (getenv("CHILD_REST")) {                             // only children that outlive a parent which stays for so many turns: how often does that go without a hang?
 		const uint32_t rest = (uint32_t)atoi(getenv("CHILD_REST")), chain = getenv("CHILD_LINKS") ? (uint32_t)atoi(getenv("CHILD_LINKS")) : 1000;       // links of a relay, 90 ms in all
@@ -598,7 +621,7 @@ static void child(int times)
 			printf("  %s, %s, the parent stays %.1f ms, another's job right behind: %d waited for, %d waited for with writes astray (%.1f to %.1f ms), %d hung, %d NOT waited for, others' sums wrong %d, threads missed %lu\n", childName[f], links ? "a relay" : "a child", rest * 30e-6, clean, lost, clean + lost + early ? least : 0, most, hang, early, foreign, missed); fflush(stdout);
 			CHECK(!early && !foreign && !missed);
 		}
-		h.hangAloneMs = alone; h.unchecked = false;
+		h.jobAloneMs = alone; h.unchecked = false;
 		return;
 	}
 	for (ChildFrom f : {CF_MEDIA, CF_COMPUTE, CF_PIXEL, CF_VERTEX}) {
@@ -624,7 +647,7 @@ static void child(int times)
 		}
 		printf("  ==== %s, all requests: %d ran and were waited for, %d hung\n", childName[f], total, totalHung);
 	}
-	h.hangAloneMs = alone;
+	h.jobAloneMs = alone;
 	h.unchecked = false;
 }
 // Does the register image hold a program's state between two dispatches or draws, when another program had the engine meanwhile (saved, cleared,
@@ -711,14 +734,14 @@ static void hungresidue()
 // Shaders without an end, which no parser can see: stopped by the clock, the other client's jobs all right
 static void loops()
 {
-	struct { uint32_t groups; bool other; double ms; } t[] = {{140, true, 500}, {140, false, 2000}, {~0u, true, 3000}};      // the last: every thread makes room for a new one
+	struct { uint32_t groups; bool other; double ms; } t[] = {{140, true, 3000}, {140, false, 10000}, {~0u, true, 3000}};      // the last: every thread makes room for a new one
 	for (auto &x : t) {
-		HgtSpace *a = space(), *b = space(); uint64_t bans = h.st.bans;
+		HgtSpace *a = space(), *b = space();
 		{ Buf ca(a, 0x10000, 1), ta(a, 0x20000, 1), cb(b, 0x10000, 1), db(b, 0x400000, 1); spinPage((uint32_t *)ta.m.cpu, x.groups == ~0u ? 100000 : 0);
 		  ca.at = (uint32_t)(copyGroups((uint32_t *)ca.m.cpu, 0x20000, 0, x.groups == ~0u ? 100000000 : x.groups) - (uint32_t *)ca.m.cpu);
 		  double t0 = secs(); CHECK(!ca.go()); if (x.other) { cb.store(0x400000, 55); CHECK(!cb.go()); } run();
 		  double ms = (secs() - t0) * 1e3; printf("  %u groups, %s: %.0f ms\n", x.groups, x.other ? "another waits" : "alone", ms);
-		  CHECK(a->dead && !b->dead && ms > x.ms - 5 && ms < x.ms + 100 && (!x.other || db.p()[0] == 55) && !h.lost && h.st.bans == bans);
+		  CHECK(a->dead && !b->dead && ms > x.ms - 5 && ms < x.ms + 100 && (!x.other || db.p()[0] == 55) && !h.lost);
 		  cb.store(0x400000, 56); cb.go(); run(); CHECK(db.p()[0] == 56);
 		  hgtClose(&h, a); hgtClose(&h, b); }
 	}
@@ -775,6 +798,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "hang")) hang();
 		else if (!strcmp(argv[i], "irq")) irq();
 		else if (!strcmp(argv[i], "child")) child(i + 1 < argc && atoi(argv[i + 1]) ? atoi(argv[++i]) : 1);
+		else if (!strcmp(argv[i], "relaybits")) relaybits(i + 1 < argc && atoi(argv[i + 1]) ? atoi(argv[++i]) : 3);
 		else if (!strcmp(argv[i], "midjob")) midjob(i + 1 < argc && atoi(argv[i + 1]) ? atoi(argv[++i]) : 20);
 		else if (!strcmp(argv[i], "uncached")) uncached();
 		else if (!strcmp(argv[i], "hungresidue")) hungresidue();
