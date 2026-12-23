@@ -126,3 +126,10 @@ static int anx_v_clone(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struc
     if (!e && cnp) e = anx_file(to, 1, dvp, cnp->cn_nameptr, cnp->cn_namelen, anx_vtype(vp));
     return e || !cnp ? e : anx_widens(anx_widen_clone, ANX_N(anx_widen_clone), vp, dvp, cnp);
 }
+/* renamex_np RENAME_SWAP: both names go away and both are made anew */
+static int anx_v_swap(kauth_cred_t cred, struct vnode *a, void *la, struct vnode *b, void *lb) {
+    if (!anx_eval_on) return anx_h_vnode_check_swap((uint64_t)cred, (uint64_t)a, (uint64_t)la, (uint64_t)b, (uint64_t)lb, 0);
+    static const int ops[] = { ANX_OP_FILE_WRITE_UNLINK, ANX_OP_FILE_WRITE_CREATE };
+    int e = anx_file(ops, 2, a, 0, 0, 0);
+    return e ? e : anx_file(ops, 2, b, 0, 0, 0);
+}
