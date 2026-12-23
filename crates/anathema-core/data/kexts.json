@@ -22,7 +22,7 @@
     {"kext": "AnathemaAQ", "id": "net.summyt.anathema.aq", "ship": "always", "net": true, "for": "Aquantia 2.5 to 10 gigabit Ethernet", "tested": "model", "new": true},
     {"kext": "AnathemaIX", "id": "net.summyt.anathema.ix", "ship": "always", "net": true, "for": "Intel 10 gigabit Ethernet: 82599, X540, X550", "tested": "model", "new": true},
     {"kext": "AnathemaMSK", "id": "net.summyt.anathema.msk", "ship": "always", "net": true, "for": "Marvell Yukon 2 gigabit Ethernet", "tested": "model", "new": true},
-    {"kext": "AnathemaAXEN", "id": "net.summyt.anathema.axen", "ship": "no", "net": true, "for": "USB Ethernet adapters with an ASIX AX88178A or AX88179", "tested": "model", "why": "overwrites kernel memory on 26C62 with the emulated adapter: a panic within a minute, every time (2026-12-23)"},
+    {"kext": "AnathemaAXEN", "id": "net.summyt.anathema.axen", "ship": "no", "net": true, "for": "USB Ethernet adapters with an ASIX AX88178A or AX88179", "tested": "model", "why": "overwrites kernel memory on 26C62 with the emulated adapter: a panic within 91 s of power on in 15 of 15 VMs (2026-12-23)"},
     {"kext": "AnathemaHDA", "id": "net.summyt.anathema.hda", "ship": "always", "for": "sound on the mainboard (HD Audio)", "tested": "pc"},
     {"kext": "AnathemaFB", "id": "net.summyt.anathema.fb", "ship": "always", "for": "displays of virtual machines", "tested": "model"},
     {"kext": "AnathemaPS2", "id": "net.summyt.anathema.ps2", "ship": "no", "for": "laptop keyboards and PS/2 touchpads", "tested": "pc", "why": "its present version is on agent/laptop-input, which has to show first that a desktop starts as before"},
