@@ -299,9 +299,10 @@ int main(int argc, char **)
 		struct P { HgtSpace *s; HgtMem c, k; uint64_t sent; }; auto make = [&](uint32_t uid) { P p{}; p.s = hgtOpen(h, &e, {++pid, uid, {(uint8_t)pid, (uint8_t)(pid >> 8)}}); r.o.alloc(r.o.ctx, 2, &p.c); r.o.alloc(r.o.ctx, 1, &p.k); hgtMap(h, p.s, 0x10000, p.c.bus, 2); hgtMap(h, p.s, 0x20000, p.k.bus, 1); return p; };
 		auto go = [&](P &p, uint32_t us) { spinPage((uint32_t *)p.k.cpu, us); uint32_t *x = copyGroups((uint32_t *)p.c.cpu, 0x20000, 0, 140); *x++ = MI(OP_BATCH_END, 0); *x++ = 0; HgtBatch b{0x10000, (uint32_t)((char *)x - (char *)p.c.cpu)}; CHECK(!hgtSubmit(h, p.s, &b, 1, &q)); p.sent = r.s.t; };
 		auto idle = [](P &p) { return p.s->submitted == p.s->completed; }; auto end = [&](P &p) { hgtClose(h, p.s); r.o.free(r.o.ctx, &p.c); r.o.free(r.o.ctx, &p.k); };
-		P desk = make(88), bad = make(501), hog = make(501), fresh = make(501); uint64_t worst = 0; uint32_t hogs = 0, stops = 0; go(hog, 2500000); go(bad, 0); go(fresh, 5000);
+		P desk = make(88), bad = make(501), hog = make(501), fresh = make(501), calm = make(501); uint64_t worst = 0; uint32_t hogs = 0, stops = 0; go(hog, 2500000); go(bad, 0); go(fresh, 5000);
 		while (r.s.t < 120000000000ull) {
 			if (idle(desk) && r.s.t - desk.sent > 16000000) go(desk, 5000);
+			if (idle(calm) && r.s.t - calm.sent > 30000000) go(calm, 100);      // has used the least of all: nobody new starts from there
 			if (bad.s->dead) { end(bad); bad = make(501); go(bad, 0); stops++; }
 			if (idle(hog)) { hogs++; CHECK(!hog.s->dead); go(hog, 2500000); }
 			if (idle(fresh)) { worst = std::max(worst, r.s.t - fresh.sent); end(fresh); r.s.t += 50000000; fresh = make(501); go(fresh, 5000); }
@@ -309,7 +310,7 @@ int main(int argc, char **)
 		}
 		worst = std::max(worst, r.s.t - fresh.sent);
 		if (v) printf("  a bad program started anew %u times in 2 minutes: another new one waits %lu ms at most, one with jobs of 2.5 s gets %u of them done\n", stops, worst / 1000000, hogs);
-		CHECK(worst < 12000000000ull && hogs >= 5 && stops < 200); for (P *p : {&bad, &hog, &fresh, &desk}) end(*p); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+		CHECK(worst < 12000000000ull && hogs >= 5 && stops < 200); for (P *p : {&bad, &hog, &fresh, &desk, &calm}) end(*p); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 	}
 	{   // the chip uses another client's directory for a job, though it had the right one when it was asked: from before the job, or from the middle of it. The job has failed before anything of it counts,
 		// also those behind it on the ring; its client is out, and the one whose memory it was; a third client goes on. (What the job wrote is written: only the chip could prevent that.)
