@@ -356,6 +356,8 @@ pub fn aot(ctx: &Ctx, mode: &str, from: Option<&Path>, out: &Path) -> Result<()>
             let have = from.join(&name);
             if have.is_file() && matches!(slice_of(&head_of(&have)?), Slice::AsIs) {
                 fs::copy(&have, out.join(&name)).with_context(|| format!("copying {}", have.display()))?;
+                // a program without its checksum is made again (see one())
+                fs::write(out.join(format!("{}.sum", flat(rel))), sum_of(&out.join(&name))?)?;
                 taken += 1;
             }
         }
