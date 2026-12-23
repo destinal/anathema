@@ -24,6 +24,8 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../../../shared/pci_quiet.h"
+#include "../../../shared/thread_end.h"
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <sys/random.h>
@@ -199,6 +201,7 @@ public:
 	volatile bool txQuiet = false;                          /* ... and nothing may be sent until then */
 
 	thread_t ctlThread = nullptr;
+	volatile bool ctlDone = false;
 	volatile bool quitting = false;
 	volatile bool ctlBusy = false;
 
@@ -268,7 +271,7 @@ public:
 	static void ctlMain(void *arg, wait_result_t)
 	{
 		((QwxBackend *)arg)->ctlLoop();
-		((QwxBackend *)arg)->ctlThread = nullptr;
+		((QwxBackend *)arg)->ctlDone = true;
 		thread_terminate(current_thread());
 	}
 };
@@ -638,12 +641,12 @@ QwxBackend::~QwxBackend()
 	if (ctlThread) {
 		quitting = true;
 		post(EV_QUIT);
-		for (int i = 0; i < 3000 && ctlThread; i++)
-			IOSleep(10);
+		anaThreadEnd(&ctlThread, &ctlDone, "QwxBackend");
 	}
 	powerOff();
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
+	anaPCIQuiet(pci);               /* before the rings and buffers go */
 	OSSafeReleaseNULL(wl);
 	if (card) {
 		lock();

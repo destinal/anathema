@@ -31,6 +31,8 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../../../shared/pci_quiet.h"
+#include "../../../shared/thread_end.h"
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <sys/random.h>
@@ -232,6 +234,7 @@ public:
 
 	/* control thread */
 	thread_t ctlThread = nullptr;
+	volatile bool ctlDone = false;
 	volatile bool quitting = false;
 	Req req = REQ_NONE;
 	WiFiScanRequest scanReq{};
@@ -565,12 +568,12 @@ Mt76Backend::~Mt76Backend()
 	if (ctlThread) {
 		quitting = true;
 		post(EV_QUIT);
-		for (int i = 0; i < 200 && ctlThread; i++)
-			IOSleep(10);
+		anaThreadEnd(&ctlThread, &ctlDone, "Mt76Backend");
 	}
 	powerOff();
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
+	anaPCIQuiet(pci);               /* before the rings and buffers go */
 	OSSafeReleaseNULL(wl);
 	OSSafeReleaseNULL(target);
 	for (auto &r : rx) freeDma(r.bufs);
@@ -2863,7 +2866,7 @@ void Mt76Backend::groupRekey()
 void Mt76Backend::ctlMain(void *arg, wait_result_t)
 {
 	((Mt76Backend *)arg)->ctlLoop();
-	((Mt76Backend *)arg)->ctlThread = nullptr;
+	((Mt76Backend *)arg)->ctlDone = true;
 	thread_terminate(current_thread());
 }
 

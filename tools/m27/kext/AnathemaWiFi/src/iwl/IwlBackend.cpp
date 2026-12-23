@@ -31,6 +31,8 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../../../shared/pci_quiet.h"
+#include "../../../shared/thread_end.h"
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <sys/random.h>
@@ -213,6 +215,7 @@ public:
 
 	/* control thread and its requests */
 	thread_t ctlThread = nullptr;
+	volatile bool ctlDone = false;
 	volatile bool quitting = false;
 	Req req = REQ_NONE;
 	WiFiScanRequest scanReq{};
@@ -790,12 +793,12 @@ IwlBackend::~IwlBackend()
 	if (ctlThread) {
 		quitting = true;
 		post(EV_QUIT);
-		for (int i = 0; i < 200 && ctlThread; i++)
-			IOSleep(10);
+		anaThreadEnd(&ctlThread, &ctlDone, "IwlBackend");
 	}
 	powerOff();
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
+	anaPCIQuiet(pci);               /* before the rings and buffers go */
 	OSSafeReleaseNULL(wl);
 	OSSafeReleaseNULL(target);
 	OSSafeReleaseNULL(map);
@@ -3040,7 +3043,7 @@ void IwlBackend::dumpFwError()
 void IwlBackend::ctlMain(void *arg, wait_result_t)
 {
 	((IwlBackend *)arg)->ctlLoop();
-	((IwlBackend *)arg)->ctlThread = nullptr;
+	((IwlBackend *)arg)->ctlDone = true;
 	thread_terminate(current_thread());
 }
 
