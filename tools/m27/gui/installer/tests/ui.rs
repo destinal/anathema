@@ -849,7 +849,6 @@ fn a_button_held_down_for_a_while_is_still_pressed() {
     let mut st = stage("speed=900");
     to_disk_screen(&mut st);
     assert!(st.click("500 GB Samsung drive"));
-    assert!(st.click(ERASE));
     assert!(st.click("Install…"));
     st.step_dt(vec![], 2.5);
     let w = st.widget("Erase and install").unwrap();
@@ -868,7 +867,6 @@ fn the_login_fields_stay_where_they_are_while_the_download_goes_on() {
         st.settle();
         to_disk_screen(&mut st);
         assert!(st.click("500 GB Samsung drive"));
-        assert!(st.click(ERASE));
         assert!(st.click("Install…"));
         st.step_dt(vec![], 2.5);
         assert!(st.click("Erase and install"));
