@@ -321,8 +321,8 @@ void AnathemaHSW::worker(void *arg, wait_result_t)
 		if (gSlept) continue;
 		uint32_t clients = 0;
 		for (uint32_t i = 1; i < HGT_SPACES; i++) clients += me->h->space[i].open;
-		if (before && !clients && me->gpu) HLOG("no client left: %lld pages and %lld bytes held, %u entries or pages left over; %llu jobs, hangs %llu, resets %llu, stopped sooner %llu, in a wrong directory %llu (bit 0 read as set %llu), refused %llu", heldPages, heldBytes, hgtLeftovers(me->h),
-		                                        me->h->st.jobs, me->h->st.hangs, me->h->st.resets, me->h->st.reined, me->h->st.wrongRuns, me->h->st.oddDir, me->h->st.refused);
+		if (before && !clients && me->gpu) HLOG("no client left: %lld pages and %lld bytes held, %u entries or pages left over; %llu jobs, hangs %llu, resets %llu, stopped sooner %llu, in a wrong directory %llu (bit 0 read as set %llu), threads still to start %llu (asked again %llu), refused %llu", heldPages, heldBytes, hgtLeftovers(me->h),
+		                                        me->h->st.jobs, me->h->st.hangs, me->h->st.resets, me->h->st.reined, me->h->st.wrongRuns, me->h->st.oddDir, me->h->st.spawns, me->h->st.spawnWaits, me->h->st.refused);
 		before = clients;
 		uint64_t until;
 		clock_interval_to_deadline(hgtIdle(me->h) ? 100 : me->irqs != seen ? 4 : 1, kMillisecondScale, &until);

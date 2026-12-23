@@ -475,8 +475,8 @@ static void spaces(double T, bool sameJobsToo)
 		if (rounds % 4 == 0) for (uint32_t i = 0; i < 3 * PAGES / 2 * 64; i++) { uint32_t v = d2.p()[i / 64 * 1024 + i % 64]; if (v && v != 0xdeadbeef) { if (!leaks++) printf("round %lu: the third program read %x\n", rounds, v); } }
 		if (secs() - said > 300) { said = secs(); printf("  %.0f s, %lu rounds, %lu switches, wrong %lu, read by the third %lu, wrong directory %lu, resets %lu\n", said - t0, rounds, h.st.switches, wrong, leaks, h.st.badDir, h.st.resets); fflush(stdout); }
 	  }
-	  printf("%.0f s: %lu rounds, %lu switches (mean %.1f us, worst %.1f us), %lu jobs, wrong words %lu, read by the third %lu, wrong directory %lu, hangs %lu, resets %lu, fault register %x\n", secs() - t0, rounds, h.st.switches,
-	         h.st.switchNs / 1e3 / (h.st.switches + !h.st.switches), h.st.switchNsMax / 1e3, h.st.jobs, wrong, leaks, h.st.badDir, h.st.hangs, h.st.resets, reg(RING_FAULT));
+	  printf("%.0f s: %lu rounds, %lu switches (mean %.1f us, worst %.1f us), %lu jobs, wrong words %lu, read by the third %lu, wrong directory %lu (bit 0: %lu), threads still to start %lu (asked again %lu), hangs %lu, resets %lu, fault register %x\n", secs() - t0, rounds, h.st.switches,
+	         h.st.switchNs / 1e3 / (h.st.switches + !h.st.switches), h.st.switchNsMax / 1e3, h.st.jobs, wrong, leaks, h.st.badDir, h.st.oddDir, h.st.spawns, h.st.spawnWaits, h.st.hangs, h.st.resets, reg(RING_FAULT));
 	  fails += wrong || leaks || h.st.badDir || h.st.hangs != hangs0 || h.lost;
 	  for (HgtSpace *x : s) hgtClose(&h, x); }
 }
@@ -545,7 +545,9 @@ static const char *childName[] = {"the counting program itself", "one that says 
 // What the engine's own list of units at rest (a bit set: at rest) says while a relay runs, above all between two links, when no thread is there and only the request for the next waits:
 // is there a bit that never says "at rest" before the last link has ended? Then it can be asked at each change of client. INSTDONE, SC_INSTDONE, SAMPLER_INSTDONE, ROW_INSTDONE
 struct Rest { static const int N = 4; const uint32_t r[N] = {RING_INSTDONE, 0x7100, 0xe160, 0xe164}; uint32_t ever[N] = {}, always[N] = {~0u, ~0u, ~0u, ~0u}; uint64_t n = 0; std::map<std::string, uint32_t> seen;
-	void look() { uint32_t v[N]; char t[64]; for (int i = 0; i < N; i++) { v[i] = reg(r[i]); ever[i] |= v[i]; always[i] &= v[i]; } snprintf(t, sizeof t, "%08x %08x %08x %08x", v[0], v[1], v[2], v[3]); n++; if (seen.size() < 4000 || seen.count(t)) seen[t]++; } };
+	uint32_t v[N]; void read() { for (int i = 0; i < N; i++) v[i] = reg(r[i]); }
+	void look() { read(); keep(); }
+	void keep() { char t[64]; for (int i = 0; i < N; i++) { ever[i] |= v[i]; always[i] &= v[i]; } snprintf(t, sizeof t, "%08x %08x %08x %08x", v[0], v[1], v[2], v[3]); n++; if (seen.size() < 4000 || seen.count(t)) seen[t]++; } };
 static Rest *watch;
 static ChildRun childRun(ChildFrom from, bool spawn, uint32_t steps, uint32_t links, bool behind, uint32_t rest = 1, uint32_t place = 0)
 {
@@ -563,7 +565,7 @@ static ChildRun childRun(ChildFrom from, bool spawn, uint32_t steps, uint32_t li
 	  if (getenv("CHILD_WARM")) { Buf w(a, 0x40000, 1); w.store(0x40800, 1); w.go(); run(); usleep((unsigned)atoi(getenv("CHILD_WARM"))); }       // the program has the engine already, and so long nothing runs
 	  const uint64_t before = a->completed; const double t0 = secs(); uint32_t sc = 0, row = 0, inst = 0;
 	  CHECK_QUIET(!ca.go()); if (behind) CHECK_QUIET(!cb.go());
-	  while (watch && a->completed == before && secs() - t0 < 2) { const uint32_t c = *count; if (!c) { hgtPump(&h); continue; } if (c + 1 >= (links ? links : steps)) break; watch->look(); }       // only while it runs: from the first link to the last but one
+	  while (watch && a->completed == before && secs() - t0 < 2) { const uint32_t c = *count; if (!c) { hgtPump(&h); continue; } watch->read(); if (*count + 1 >= (links ? links : steps)) break; watch->keep(); }       // only while it runs: from the first link to the last but one, which hadn't begun when the registers had been read
 	  while (a->completed == before) { hgtPump(&h); if (!inst && secs() - t0 > 0.4 && h.cur == a) { sc = reg(0x7100); row = reg(0xe164); inst = reg(RING_INSTDONE); } }
 	  r.ms = (secs() - t0) * 1e3; r.at = *count; const bool ended = *end == 0xd0d0;
 	  r.hung = h.st.hangs != hangs;
@@ -604,7 +606,7 @@ static void relaybits(int times)
 	for (auto &x : t) { printf("  %s, read %lu times: ", x.name, x.r->n); for (int i = 0; i < Rest::N; i++) printf(" %x: always set %08x, set at least once %08x;", x.r->r[i], x.r->always[i], x.r->ever[i]); puts("");
 
 		std::vector<std::pair<uint32_t, std::string>> v; for (auto &e : x.r->seen) v.push_back({e.second, e.first}); std::sort(v.rbegin(), v.rend()); for (size_t i = 0; i < v.size() && i < 12; i++) printf("    %6u times %s\n", v[i].first, v[i].second.c_str()); }
-	for (int i = 0; i < Rest::N; i++) printf("  %x: bits that say \"at rest\" when the engine is, and never once during the relay: %08x\n", quiet.r[i], quiet.always[i] & ~relay.ever[i]);
+	for (int i = 0; i < Rest::N; i++) printf("  %x: bits that say \"at rest\" when the engine is, and never once during the relay: %08x; that say \"busy\" at rest and never then: %08x\n", quiet.r[i], quiet.always[i] & ~relay.ever[i], ~quiet.ever[i] & relay.always[i]);
 }
 static void child(int times)
 {

@@ -75,7 +75,8 @@ one is out too, as nobody can trust its memory any more. What remains:
 - A register that changes after the first look and changes back before the second goes unnoticed.
 - The register is what the chip says it uses. Whether its own copy of the directory is the same, no register tells; the evidence is `hgt_vfio spaces` and the mixed runs, 0 wrong words.
 Seen on the chip twice, at the check before the first job (once in 14 and once in 1.9 million changes): bit 0 set beside the right address, nothing had run, and the second time the register itself was right a
-moment later. Around a job such a reading is logged with its values and counted; it fails the job only if the address differs or the register still says it when asked.
+moment later. Around a job such a reading is logged with its values and counted; it fails the job only if the address differs or the register still says it when asked. From Linux it came six times in 1.8 million jobs (15:01 to 15:07),
+before or after a job, with the register right each time and 0 wrong words: counted as a fault it would have ended an honest program's connection every half minute.
 
 ## What one program may take
 A process gets 8 connections, 64 jobs and 9 MB of batch copies at a time, the processes of one user together three quarters of what there is (127 connections, 256
@@ -118,6 +119,9 @@ two links, so it has not been seen what the ring's flush would do between two of
 pixel; log c8d) that isn't proven: the child's counting never reached memory, its last write did, and the test didn't note whether that was there when the job ended. The job took 30.9 and 30.2 ms, as long as such a child
 runs. In a third run of this kind (pixel, log c8e) it was there. A hung job is stopped and
 counted like any other; the other program's job behind it was right every time, and the clearing never missed a thread. The clearing is the second net.
+Between two links of a relay no thread is there for the clearing to miss, only a request that waits. One bit of the engine's list of units at rest tells: INSTDONE (0x206c) bit 21 said "busy" in all of 1.28 million readings during media relays, 640,000 of them
+with no thread in any row, and "at rest" in all 1,000 of a resting engine (`hgt_vfio relaybits 20`, 2026-12-23). So the driver asks for it at each change of client, after the engine has stopped: still busy after 2 ms means that the engine is reset and the client
+before is out. In 833,271 changes it never came to that, and had to ask again twice. Not shown: that the bit still says so once the job counts as done, since no relay has ever outlived its job.
 
 ## What a change of client costs (HD 4600, `hgt_vfio cost`)
 About 95 us, 56 of them clearing. The 4.5 ms before were mostly the clock: the engine ignores a clock request while RP_CONTROL is off and ran at 200 MHz.

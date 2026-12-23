@@ -421,6 +421,12 @@ bool leave(Hgt *h)
 	bool ended = waitCrumb(h, h->crumb, 50000) && ringEmpty(h);
 	part(h, 0);
 	ended = stopEngine(h) && ended;
+	// A shader may have asked for a thread that hasn't started: then no thread is there for the clearing to miss, and it would start in the next client's time. One bit tells: on the HD 4600
+	// it said "busy" in all of 1.28 million readings between and during the links of a relay, half of them with no thread at all, and "at rest" in all of a resting engine (relaybits, 2026-12-23)
+	if (!(rd(h, RING_INSTDONE) & INSTDONE_SPAWNER)) {
+		h->st.spawnWaits++;
+		if (!until(h, RING_INSTDONE, INSTDONE_SPAWNER, INSTDONE_SPAWNER, 2000)) { h->st.spawns++; LOG(h, "client %u: a thread it asked for hasn't started yet (instdone %x)", h->cur ? h->cur->idx : 0, rd(h, RING_INSTDONE)); ended = false; }
+	}
 	part(h, 1);
 	return ended;
 }

@@ -344,6 +344,13 @@ int main(int argc, char **)
 			hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 		}
 	}
+	{   // a client's thread has been asked for and hasn't started when its job is over: nobody else gets the engine before it has been reset, and that client is out
+		Rig r(v); Hgt *h = r.h.get(); uint64_t q; r.s.verbose = false; HgtSpace *a = open(r), *b = open(r);
+		{ Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1); for (uint32_t i = 1; i < 4; i++) { ca.at = cb.at = 0; ca.store(0x10800, i); ca.go(&q); cb.store(0x10800, i); cb.go(&q); r.run(); } CHECK(!h->st.spawnWaits && !a->dead);
+		  ca.at = 0; ca.store(0x10800, 5); ca.go(&q); r.run(); const uint64_t resets = h->st.resets; r.s.spawner = true; cb.at = 0; cb.store(0x10800, 6); cb.go(&q); r.run();
+		  CHECK(ca.p()[512] == 5 && cb.p()[512] == 6 && a->dead && !b->dead && h->st.spawns == 1 && h->st.resets == resets + 1 && !r.s.spawner); }
+		hgtClose(h, a); hgtClose(h, b); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+	}
 	{   // bit 0 of the directory read as set around a job, once before it and once after it: the address is right and the register too when it's asked, so the job counts. If the register keeps saying it, it doesn't
 		for (int stays = 0; stays < 2; stays++) for (uint32_t n = 1; n < 3; n++) {
 			Rig r(v); Hgt *h = r.h.get(); uint64_t q; r.s.verbose = false; HgtSpace *a = open(r);

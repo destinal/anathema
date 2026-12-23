@@ -35,6 +35,7 @@ struct Sim {
 	bool bbGG = false;                              // the batch comes from the GGTT
 	// the execution units: what the last job left in the registers of each thread and in both halves of local memory, and whose it is
 	uint32_t surfBase = 0, dynBase = 0, insBase = 0, desc = 0, curbe = 0, cleared = 0, left = 1, kernelDir = (BORDER + 65536) * 4 << 10;
+	bool spawner = false;                           // a thread was asked for and hasn't started: only a reset ends that
 	int clears = 0, lazy = 0;                       // lazy: so many jobs miss a hardware thread
 
 	std::map<void *, uint64_t *> live;              // what a driver that gave the chip up keeps for good
@@ -140,6 +141,7 @@ struct Sim {
 			if (reg[PP_DIR_BASE] == kernelDir && cleared == 2) { left = 0; clears++; }
 			cleared = 0; break;
 		case OP_BATCH_START: bb = next(); bbGG = !(c & MI_BATCH_PPGTT); if (!user && !(c & MI_BATCH_NON_SECURE)) bad("privileged batch");
+			if (spawner && left && left != (reg[PP_DIR_BASE] & ~1u) && !user) bad("a thread that another asked for starts in this one's time");
 			if (!user && reg[PP_DIR_BASE] != kernelDir) {
 				if (left && left != (reg[PP_DIR_BASE] & ~1u)) bad("a client finds what another left in the execution units");
 				left = reg[PP_DIR_BASE] & ~1u;
@@ -170,6 +172,7 @@ struct Sim {
 		if (r < GT_DOMAIN_END && r != GDRST && (!(reg[FORCEWAKE_ACK] & 1) || resetting)) bad("register of a sleeping engine read");
 		step();
 		if (r == RING_MI_MODE) return (reg[r] & 0xffff & ~MODE_IDLE) | (idle() || (reg[r] & STOP_RING && !dead) ? MODE_IDLE : 0);
+		if (r == RING_INSTDONE) return ~1u & ~(spawner ? (uint32_t)INSTDONE_SPAWNER : 0);
 		if (r == RING_ACTHD) return inBatch ? bb : reg[RING_HEAD];
 		return reg[r];
 	}
@@ -183,7 +186,7 @@ struct Sim {
 		if (r == GDRST) {
 			if (v & ~GRDOM_RENDER) bad("reset of more than the render engine");
 			if (!resetWorks) { reg[r] = v; resetting = true; return; }
-			reg[RING_CTL] = reg[RING_HEAD] = reg[RING_TAIL] = reg[RING_MI_MODE] = 0; reg[SCRATCH1] = reg[ROW_CHICKEN3] = reg[L3SQCREG1] = reg[L3CNTLREG2] = reg[L3CNTLREG3] = 0; ctx = 0; inBatch = dead = false; busyUntil = 0; tlb.clear(); memset(gpr, 0, sizeof gpr); return;
+			reg[RING_CTL] = reg[RING_HEAD] = reg[RING_TAIL] = reg[RING_MI_MODE] = 0; reg[SCRATCH1] = reg[ROW_CHICKEN3] = reg[L3SQCREG1] = reg[L3CNTLREG2] = reg[L3CNTLREG3] = 0; ctx = 0; inBatch = dead = spawner = false; busyUntil = 0; tlb.clear(); memset(gpr, 0, sizeof gpr); return;
 		}
 		if (r == GFX_FLSH_CNTL) gtlb.clear();
 		bool masked = r == RING_MI_MODE || r == RING_INSTPM || r == GFX_MODE || r == ARB_MODE || r == GT_MODE || r == CACHE_MODE_0 || r == ROW_CHICKEN3 || r == HALF_SLICE_CHICKEN3;
