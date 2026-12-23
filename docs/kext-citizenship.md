@@ -57,12 +57,19 @@ terminated and the classes removed by then. A failed `start()` still cleans up.
 - [ ] Sleep: PCI and USB devices lose their state in S3. `setPowerState()` stops the chip, and sets it up from nothing on wake.
 - [ ] Ten rounds pass, and the numbers below are 0.
 
+## DMA memory below 4 GiB
+
+`inTaskWithPhysicalMask()` with a 32-bit mask keeps to it only for more than one page. A single page can come from anywhere
+(seen on 27.3 in a VM with 6 GB). Ask for two pages, and check the address you get.
+
 ## Ten rounds
 
 `tools/m27/test/kext-citizen/rounds.sh` runs in macOS as root, in a **test machine**: a bad driver panics it.
 
 1. Build a test collection: add `OSMutableSegmentCopy` = true to the Info.plist of the drivers under test. Never in an image
    for users.
+   Put PCI cards behind a `pcie-root-port`, as on a PC. macOS resets a card before it gives it to the next driver, and that
+   fails for a QEMU card directly on the root bus: then only every second load starts the driver.
 2. On the VM's host: `serve.py` (prints its port; the guest reaches it at the gateway of QEMU's user network).
 3. In macOS: `sudo nohup bash rounds.sh -c net -p PORT net.summyt.anathema.em AnathemaEM > /tmp/rounds.out 2>&1 &`
    (`-c audio` for sound, `-c none` for the others).
@@ -76,5 +83,5 @@ terminated and the classes removed by then. A failed `start()` still cleans up.
 | zones | none in every round | a leak of memory from shared kernel zones; other programs grow too, so compare with a run of another driver |
 | no `RESULT` line | | the machine panicked: read its serial console |
 
-A leak shows best in "its memory": the kernel counts every allocation for the driver that made it, and the account stays after
-the driver is gone. Wired memory of the whole machine moves by megabytes on its own and proves little.
+A leak of whole pages shows best in "its memory": the kernel counts them for the driver that asked, and the account stays after
+the driver is gone. Small allocations only show in the shared zones. Wired memory of the whole machine moves by megabytes on its own and proves little.

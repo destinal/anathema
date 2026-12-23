@@ -17,7 +17,7 @@ N=10; CHECK=none; PORT=
 while getopts n:c:p: o; do case $o in n) N=$OPTARG ;; c) CHECK=$OPTARG ;; p) PORT=$OPTARG ;; *) exit 2 ;; esac; done; shift $((OPTIND - 1))
 B=$1; C=$2; [ -n "$C" ] && [ "$(id -u)" = 0 ] || { sed -n '2,19p' "$0"; exit 2; }
 T=$(mktemp -d /tmp/rounds.XXXXXX); bad=0; again=0
-fail() { echo "  FAILED: $*"; bad=$((bad + 1)); }
+fail() { echo "  FAILED: $*"; bad=$((bad + 1)); [ -z "$HOLD" ] || { echo "HOLD $bad"; sleep "$HOLD"; }; }      # HOLD=30: time for the host to look at the card
 loaded() { kmutil showloaded --list-only -b "$B" 2>/dev/null | grep -qF "$B"; }
 there() { ioreg -r -c "$C" -d 1 | grep -q "class $C,"; }
 wait_for() { local i; for ((i = 0; i < $1; i++)); do eval "$2" && return 0; sleep 0.5; done; return 1; }
