@@ -1833,3 +1833,116 @@ void aot_midi(cpu_t *c, u64 target, u32 how) {
         return;
     }
 }
+
+/* ---- Swift extra inhabitants of a reference ----
+ * Swift stores the empty cases of an Optional around a reference (K??, [T]??, String??, an enum's cases without
+ * payload) as impossible pointer values. #k is k on arm64 and k << 1 on x86_64, which keeps the low bit for Objective-C
+ * tagged pointers (SwiftShims System.h: no reserved low bits on arm64, one on x86_64; both start pointers at 4 GB and
+ * cap the count at INT_MAX). #0 is 0 on both, so a plain T? agrees; #1 and up do not. */
+#define XI_COUNT 0x7fffffffu
+#define XI_LEAST 0x100000000ull
+
+static inline u64 xi_to_x86(u64 v) { return v && v < XI_COUNT ? v << 1 : v; }
+static inline u64 xi_to_arm(u64 v) { return v && v < XI_LEAST && !(v & 1) ? v >> 1 : v; }
+
+/* A call to a native Swift function with such a reference in argument registers (how bits 0-7) or result registers
+ * (bits 8-11), known from its mangled name (swiftxi.rs). Another translated image uses the arm rule itself. */
+void aot_call_swiftxi(cpu_t *c, u64 target, u32 how) {
+    if (aot_is_entry(target)) {
+        aot_call_generic(c, target);
+        return;
+    }
+    for (int i = 0; i < 8; i++)
+        if (how >> i & 1) c->x[i] = xi_to_x86(c->x[i]);
+    aot_call_generic(c, target);
+    for (int i = 0; i < 4; i++)
+        if (how >> (8 + i) & 1) c->x[i] = xi_to_arm(c->x[i]);
+}
+
+/* The value witnesses of a type laid out as one reference, with the arm rule. libswiftCore's builtin tables ($sBoWV a
+ * native object, $sBOWV an unknown (ObjC) object, $sBbWV a bridge object) are x86 code with the x86 rule, but the
+ * metadata of a translated program's own classes and single-reference structs points at them while the program's code
+ * inlines the arm rule: a VA?? (struct VA { var k: K }) built there read as `some` through the x86 runtime's generic
+ * path. link.rs binds those metadata to these copies instead. Copying and destroying a value is the same on both: they
+ * go to the native table's own witnesses. Swift's calling convention is C's for these signatures. */
+typedef struct swift_vwt {
+    void *(*init_buffer)(void *, void *, const void *);
+    void (*destroy)(void *, const void *);
+    void *(*init_copy)(void *, void *, const void *);
+    void *(*assign_copy)(void *, void *, const void *);
+    void *(*init_take)(void *, void *, const void *);
+    void *(*assign_take)(void *, void *, const void *);
+    unsigned (*get_tag)(const void *, unsigned, const void *);
+    void (*store_tag)(void *, unsigned, unsigned, const void *);
+    u64 size, stride;
+    u32 flags, xi_count;
+} swift_vwt;
+_Static_assert(sizeof(swift_vwt) == 88, "ValueWitnessTable");
+
+/* alignment 8 (mask 7), not POD (IsNonPOD 0x10000), inline, bitwise takable */
+#define XI_FLAGS 0x10007u
+
+/* The empty case of an Optional around such a value, arm rule (the runtime's getEnumTagSinglePayloadImpl and its
+ * store twin for a payload of 8 bytes with XI_COUNT extra inhabitants: more empty cases than that would take a tag
+ * byte after the payload). */
+static unsigned xi_arm_get_tag(const void *value, unsigned empty, const void *self) {
+    if (empty > XI_COUNT && ((const u8 *)value)[8]) {
+        u32 idx;
+        memcpy(&idx, value, 4);
+        return idx + XI_COUNT + 1;
+    }
+    u64 v;
+    memcpy(&v, value, 8);
+    return v < XI_LEAST ? (unsigned)v + 1 : 0; /* as arm64's: no check against the count */
+}
+
+static void xi_arm_store_tag(void *value, unsigned tag, unsigned empty, const void *self) {
+    int extra = empty > XI_COUNT;
+    if (tag <= XI_COUNT) {
+        if (extra) ((u8 *)value)[8] = 0;
+        if (tag == 0) return;
+        u64 v = tag - 1;
+        memcpy(value, &v, 8);
+        return;
+    }
+    u64 idx = tag - 1 - XI_COUNT;
+    memcpy(value, &idx, 8);
+    if (extra) ((u8 *)value)[8] = 1;
+}
+
+enum { XI_BO, XI_BUNK, XI_BB, XI_N };
+static const char *const xi_native_name[XI_N] = { "$sBoWV", "$sBOWV", "$sBbWV" };
+static const swift_vwt *xi_native_tab[XI_N];
+
+static const swift_vwt *xi_native(int k) {
+    const swift_vwt *t = __atomic_load_n(&xi_native_tab[k], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(t != 0, 1)) return t;
+    t = dlsym(RTLD_DEFAULT, xi_native_name[k]);
+    if (!t) {
+        aot_err("m27aot: %s not found, a Swift value cannot be copied\n", xi_native_name[k]);
+        abort();
+    }
+    if (t->size != 8 || t->stride != 8 || t->flags != XI_FLAGS || t->xi_count != XI_COUNT)
+        aot_err("m27aot: %s is size %llu stride %llu flags %x xi %u, the arm-rule copy says 8 8 %x %u\n", xi_native_name[k],
+                (unsigned long long)t->size, (unsigned long long)t->stride, t->flags, t->xi_count, XI_FLAGS, XI_COUNT);
+    __atomic_store_n(&xi_native_tab[k], t, __ATOMIC_RELEASE);
+    return t;
+}
+
+#define XI_COPIES(K)                                                                                       \
+    static void *K##_ib(void *d, void *s, const void *m) { return xi_native(K)->init_buffer(d, s, m); }   \
+    static void K##_de(void *o, const void *m) { xi_native(K)->destroy(o, m); }                           \
+    static void *K##_ic(void *d, void *s, const void *m) { return xi_native(K)->init_copy(d, s, m); }     \
+    static void *K##_ac(void *d, void *s, const void *m) { return xi_native(K)->assign_copy(d, s, m); }   \
+    static void *K##_it(void *d, void *s, const void *m) { return xi_native(K)->init_take(d, s, m); }     \
+    static void *K##_at(void *d, void *s, const void *m) { return xi_native(K)->assign_take(d, s, m); }
+XI_COPIES(XI_BO)
+XI_COPIES(XI_BUNK)
+XI_COPIES(XI_BB)
+#define XI_VWT(K) { K##_ib, K##_de, K##_ic, K##_ac, K##_it, K##_at, xi_arm_get_tag, xi_arm_store_tag, 8, 8, XI_FLAGS, XI_COUNT }
+/* named in link.rs ARM_RULE_VWT; a hidden symbol, bound to within the image only */
+#pragma GCC visibility push(hidden)
+const swift_vwt aot_xi_Bo = XI_VWT(XI_BO);
+const swift_vwt aot_xi_BO = XI_VWT(XI_BUNK);
+const swift_vwt aot_xi_Bb = XI_VWT(XI_BB);
+#pragma GCC visibility pop

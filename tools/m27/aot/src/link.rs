@@ -282,6 +282,10 @@ fn lazy_load_for_x86(m: &Macho, blob: &mut [u8], out: &mut [u8]) -> Result<(), S
     Err(format!("lazy load dylib info: chain at {got:#x} is longer than its {count} symbols"))
 }
 
+/// Value-witness tables whose extra inhabitants follow the x86 rule in libswiftCore, and their arm-rule copies in
+/// rt/aot_abi.c (see swiftxi.rs for the rule).
+pub const ARM_RULE_VWT: [(&str, &str); 3] = [("_$sBoWV", "_aot_xi_Bo"), ("_$sBOWV", "_aot_xi_BO"), ("_$sBbWV", "_aot_xi_Bb")];
+
 pub fn link(li: LinkInput) -> Result<Vec<u8>, String> {
     let m = li.m;
     let obj = &li.obj;
@@ -598,6 +602,12 @@ pub fn link(li: LinkInput) -> Result<Vec<u8>, String> {
                 // a name the runtime defines itself (rt/aot_cxx.cpp's alternate-layout libc++
                 // vtables and VTTs) points at that definition instead of the dylib's
                 if let Some(&t) = obj_defs.get(&name) {
+                    fixups.insert(a, OutFix::Rebase((t as i64 + addend) as u64, 0));
+                    continue;
+                }
+                // libswiftCore's builtin value witnesses of a single reference, which the image's own metadata uses:
+                // arm-rule copies (rt/aot_abi.c), so a generic path agrees with the image's inlined Optionals
+                if let Some(&t) = ARM_RULE_VWT.iter().find(|e| e.0 == name && !crate::swiftxi::off()).and_then(|e| obj_defs.get(e.1)) {
                     fixups.insert(a, OutFix::Rebase((t as i64 + addend) as u64, 0));
                     continue;
                 }
