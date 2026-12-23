@@ -124,16 +124,69 @@ static inline int anx_self_checker(const char *who) {
     return 0;
 }
 
-/* ansb_enforce_proc: is `who` one of the names in a comma list (an empty name matches nobody) */
-static inline int anx_in_names(const char *list, const char *who) {
-    while (*list) {
+/* ansb_enforce_proc: which name of a comma list `who` is, counted from 0, -1 for none (an empty name matches nobody).
+ * The kernel keeps 16 characters of a process name, so a longer name in the list matches by its first 16. */
+#define ANX_COMM_MAX 16
+static inline int anx_name_index(const char *list, const char *who) {
+    for (int i = 0; *list; i++) {
         const char *b = who;
         while (*b && *list == *b) list++, b++;
-        if (!*b && b != who && (!*list || *list == ',')) return 1;
+        if (!*b && b != who && (!*list || *list == ',' || b - who == ANX_COMM_MAX)) return i;
         while (*list && *list != ',') list++;
         if (*list) list++;
     }
-    return 0;
+    return -1;
+}
+static inline int anx_in_names(const char *list, const char *who) { return anx_name_index(list, who) >= 0; }
+
+/* the names of the list whose bit in `seen` is clear, comma-separated, into out; how many (names past the 64th have no bit) */
+static inline int anx_names_unseen(const char *list, uint64_t seen, char *out, size_t cap) {
+    size_t at = 0;
+    int n = 0;
+    for (int i = 0; *list && i < 64; i++) {
+        int want = !(seen >> i & 1) && *list != ',';
+        if (want && n++ && at + 1 < cap) out[at++] = ',';
+        for (; *list && *list != ','; list++)
+            if (want && at + 1 < cap) out[at++] = *list;
+        if (*list) list++;
+    }
+    if (cap) out[at] = 0;
+    return n;
+}
+
+/* A test that enforces nothing must not look like one that does: every ansb_ word of the boot arguments is looked at.
+ * say(cx, what, word, length) is called for an argument this kext doesn't have, for a list of names that didn't fit
+ * into `cap` bytes (taken = what the kernel handed over), and for a list without ansb_enforce=1. How many. */
+#define ANX_BA_UNKNOWN 0
+#define ANX_BA_CUT 1
+#define ANX_BA_NO_ENFORCE 2
+static inline int anx_bootargs_check(const char *ba, const char *taken, int enforce,
+                                     void (*say)(void *cx, int what, const char *w, uint32_t n), void *cx) {
+    static const char *const known[] = { "ansb_eval", "ansb_enforce", "ansb_enforce_proc", "ansb_enforce_self", "ansb_ext_bind", "ansb_spawnattr" };
+    static const char pre[] = "ansb_";
+    int bad = 0;
+    while (*ba) {
+        while (*ba == ' ' || *ba == '\t') ba++;
+        const char *w = ba;
+        while (*ba && *ba != ' ' && *ba != '\t') ba++;
+        uint32_t n = (uint32_t)(ba - w), name = 0, k = 0;
+        while (k < sizeof pre - 1 && k < n && w[k] == pre[k]) k++;
+        if (k != sizeof pre - 1) continue;
+        while (name < n && w[name] != '=') name++;
+        int hit = -1;
+        for (unsigned i = 0; i < sizeof known / sizeof *known && hit < 0; i++) {
+            for (k = 0; k < name && known[i][k] == w[k]; k++) {}
+            if (k == name && !known[i][k]) hit = (int)i;
+        }
+        if (hit < 0) say(cx, ANX_BA_UNKNOWN, w, n), bad++;
+        if (hit != 2) continue;
+        const char *v = w + name + (name < n);
+        uint32_t vn = (uint32_t)(ba - v);
+        for (k = 0; k < vn && taken[k] == v[k]; k++) {}
+        if (k < vn || taken[k]) say(cx, ANX_BA_CUT, w, n), bad++;
+        if (!enforce) say(cx, ANX_BA_NO_ENFORCE, w, n), bad++;
+    }
+    return bad;
 }
 
 /* ---- containers (spec/10) ---- */

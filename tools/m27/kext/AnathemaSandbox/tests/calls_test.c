@@ -10,7 +10,31 @@ static int fake_copyout(const void *k, uint64_t u, unsigned long len) {
     return 0;
 }
 
+static char said[512];
+static void say(void *cx, int what, const char *w, uint32_t n) {
+    (void)cx;
+    snprintf(said + strlen(said), sizeof said - strlen(said), "%d:%.*s;", what, (int)n, w);
+}
+/* boot arguments that would make a test enforce nothing without anybody noticing */
+static void bootargs(void) {
+    const char *l = "TextEdit,Preview,Notes";
+    char un[64];
+    assert(anx_name_index(l, "TextEdit") == 0 && anx_name_index(l, "Notes") == 2 && anx_name_index(l, "Note") == -1);
+    /* the kernel's name of QuickLookUIHelper has 16 characters */
+    assert(anx_in_names("QuickLookUIHelper,a", "QuickLookUIHelpe") && !anx_in_names("QuickLookUIHelper", "QuickLookUIHelp") && !anx_in_names("abcd", "abc"));
+    assert(anx_names_unseen(l, 2, un, sizeof un) == 2 && !strcmp(un, "TextEdit,Notes"));
+    assert(anx_names_unseen(l, 7, un, sizeof un) == 0 && !*un && anx_names_unseen(l, 0, un, 8) == 3 && strlen(un) == 7);
+    assert(anx_bootargs_check("-v ansb_enforce=1 debug=0x14e ansb_enforce_proc=TextEdit,Preview,Notes ansb_eval=1", l, 1, say, 0) == 0 && !*said);
+    /* a list that did not fit: 18 characters of it are left */
+    assert(anx_bootargs_check("ansb_enforce=1 ansb_enforce_proc=TextEdit,Preview,Notes", "TextEdit,Preview,N", 1, say, 0) == 1);
+    assert(!strcmp(said, "1:ansb_enforce_proc=TextEdit,Preview,Notes;"));
+    *said = 0;
+    assert(anx_bootargs_check("ansb_enforce_procs=x ansb_enforc=1 xansb_y=1 ansb_enforce_proc=Notes", "Notes", 0, say, 0) == 3);
+    assert(!strcmp(said, "0:ansb_enforce_procs=x;0:ansb_enforc=1;2:ansb_enforce_proc=Notes;"));
+}
+
 int main(void) {
+    bootargs();
     /* handled by the real dispatcher (or by us): not unsupported */
     int handled[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 0xa, 0xb, 0xc, 0x10, 0x28, 0x43, 0x57, 0x5c, 0x103, 0x108 };
     for (unsigned i = 0; i < sizeof handled / sizeof *handled; i++) assert(!anx_call_unsupported(handled[i]));

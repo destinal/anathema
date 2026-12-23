@@ -19,6 +19,9 @@ apply. Everything is written from the security clean room's specs and public xnu
 - Boot args: `ansb_enforce=1` returns the denials (`ansb_enforce_proc=NAME[,NAME...]` limits that to processes of these names);
   siriactionsd, which exits unless its own sandbox denies its profile cache, is enforced anyway (`ansb_enforce_self=0`
   leaves it in report mode);
+  a name of more than 16 characters matches by its first 16, all the kernel keeps. An `ansb_` argument this kext does not
+  know, a list that was cut, a list without `ansb_enforce=1`, and names no process with a profile had after three minutes
+  are said with `***` in the kernel log; the eval sysctl shows `NOT SEEN:` names;
   `ansb_eval=0` switches the evaluator off (the kext then answers exactly as before it).
 - Extensions (spec/14 §3, `ext.h`): call 5 issues a token signed with HMAC-SHA256 under a key drawn at every boot
   (the issuer's own profile must allow file-/mach-/iokit-/generic-issue-extension), call 6 checks the signature and the

@@ -223,20 +223,62 @@ static int anx_sbx_is_sandboxed(struct proc *q);
 /* ---- the evaluator's settings, counters and its log ---- */
 static int anx_eval_on = 1;     /* ansb_eval=0: no profile is parsed or asked */
 static int anx_enforce;         /* ansb_enforce=1: denials are returned */
-static char anx_enforce_proc[64]; /* ansb_enforce_proc=NAME[,NAME...]: ... only to processes of these names */
+static char anx_enforce_proc[256]; /* ansb_enforce_proc=NAME[,NAME...]: ... only to processes of these names */
 static struct {
     uint32_t profiles, parse_failed, applied, same, reinit, evals, would_deny, denied, unsure, no_path, call2, ext_full;
 } anx_st;
 static struct anx_log anx_D; /* one entry per (process name, operation, subject): sysctl security.mac.sandbox.denies */
 #define anx_inc(f) __atomic_fetch_add(&anx_st.f, 1, __ATOMIC_RELAXED)
 
+static void anx_scopy(char *d, size_t cap, const char *s, uint32_t n) {
+    size_t i = 0;
+    for (; i < n && i + 1 < cap; i++) d[i] = (s[i] >= 0x20 && s[i] < 0x7f) ? s[i] : '?';
+    d[i] = 0;
+}
 static int anx_streq0(const char *a, const char *b) {
     while (*a && *a == *b) a++, b++;
     return *a == *b;
 }
 static int anx_enforce_self = 1; /* ansb_enforce_self=0: programs that test their own sandbox stay in report mode */
+static uint64_t anx_names_seen; /* bit i: a process with the i-th name of ansb_enforce_proc ran a profile */
 static int anx_enforcing(const char *who) {
-    return (anx_enforce && (!anx_enforce_proc[0] || anx_in_names(anx_enforce_proc, who))) || (anx_enforce_self && anx_self_checker(who));
+    if (anx_enforce && !anx_enforce_proc[0]) return 1;
+    int i = anx_enforce ? anx_name_index(anx_enforce_proc, who) : -1;
+    if (i >= 0) {
+        uint64_t bit = i < 64 ? 1ull << i : 0;
+        if (bit && !(__atomic_fetch_or(&anx_names_seen, bit, __ATOMIC_RELAXED) & bit))
+            printf("AnathemaSandbox: ansb_enforce_proc: enforcing for %s from here on\n", who);
+        return 1;
+    }
+    return anx_enforce_self && anx_self_checker(who);
+}
+
+/* ansb_enforce_proc names that no process with a profile had after three minutes: said once, loudly */
+static void anx_names_overdue(void) {
+    static int said;
+    char un[sizeof anx_enforce_proc];
+    if (!anx_enforce || !anx_enforce_proc[0] || anx_now() < 180 || __atomic_load_n(&said, __ATOMIC_RELAXED)) return;
+    if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) return;
+    if (anx_names_unseen(anx_enforce_proc, __atomic_load_n(&anx_names_seen, __ATOMIC_RELAXED), un, sizeof un))
+        printf("AnathemaSandbox: *** ansb_enforce_proc: NOTHING ENFORCED SO FAR for %s: no process of that name ran a profile ***\n", un);
+}
+
+extern int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
+static void anx_bootarg_say(void *cx, int what, const char *w, uint32_t n) {
+    char b[280];
+    anx_scopy(b, sizeof b, w, n);
+    printf("AnathemaSandbox: *** boot argument \"%s\" %s ***\n", b,
+           what == ANX_BA_UNKNOWN ? "IS NOT KNOWN and does nothing" :
+           what == ANX_BA_CUT ? "IS TOO LONG and was cut: the list in \"ENFORCING for\" is what counts" :
+           "ENFORCES NOTHING without ansb_enforce=1");
+}
+static void anx_bootargs_say(void) {
+    size_t n = 1024;
+    char *b = IOMallocZeroData_external(n + 1);
+    if (!b) return;
+    if (!sysctlbyname("kern.bootargs", b, &n, 0, 0)) anx_bootargs_check(b, anx_enforce_proc, anx_enforce, anx_bootarg_say, 0);
+    else printf("AnathemaSandbox: kern.bootargs could not be read, boot arguments not checked\n");
+    IOFreeData(b, 1025);
 }
 
 /* the profile process p runs, with a reference on it and on its container (anx_prof_put), or NULL */
@@ -701,11 +743,6 @@ static const char anx_ent_spawnattrs[] = "com.apple.private.security.sandbox-spa
 static const char anx_ent_prof_macos[] = "com.apple.private.sandbox.profile:macos";
 static const char anx_ent_prof[] = "com.apple.private.sandbox.profile";
 
-static void anx_scopy(char *d, size_t cap, const char *s, uint32_t n) {
-    size_t i = 0;
-    for (; i < n && i + 1 < cap; i++) d[i] = (s[i] >= 0x20 && s[i] < 0x7f) ? s[i] : '?';
-    d[i] = 0;
-}
 static void anx_exec_line(struct proc *p, struct vnode *vp, const struct anx_spawnattr *a, const char *name, uint32_t nlen,
                           const char *ent, int app, int plat, const char *what, int e) {
     if (__atomic_fetch_sub(&anx_sa_lines, 1, __ATOMIC_RELAXED) <= 0) return;
@@ -946,6 +983,7 @@ static void anx_fork(void *cred, struct proc *child) {
     if (e) printf("AnathemaSandbox: no memory, pid %d does not inherit its parent's sandbox\n", proc_pid(child));
 }
 static void anx_exit(struct proc *p) {
+    anx_names_overdue();
     lck_mtx_lock(anx_Pl);
     anx_proc_del(&anx_P, proc_uniqueid(p));
     lck_mtx_unlock(anx_Pl);
@@ -1812,7 +1850,7 @@ SYSCTL_PROC(_security_mac_sandbox, OID_AUTO, denies, CTLTYPE_STRING | CTLFLAG_RD
             anx_sysctl_denies, "A", "AnathemaSandbox: what the profiles deny (count per process, operation, subject)");
 
 static int anx_sysctl_eval SYSCTL_HANDLER_ARGS {
-    char b[400];
+    char b[1024];
     const uint32_t *v = &anx_st.profiles;
     static const char *const names[] = { "profiles", "parse_failed", "applied", "same", "reinit", "evals", "would_deny",
                                          "denied", "unsure", "no_path", "call2", "ext_full" };
@@ -1820,6 +1858,11 @@ static int anx_sysctl_eval SYSCTL_HANDLER_ARGS {
     if (anx_enforce_proc[0]) {
         at = anx_cat(b, sizeof b, at, " (only ");
         at = anx_cat(b, sizeof b, at, anx_enforce_proc);
+        char un[sizeof anx_enforce_proc];
+        if (anx_names_unseen(anx_enforce_proc, __atomic_load_n(&anx_names_seen, __ATOMIC_RELAXED), un, sizeof un)) {
+            at = anx_cat(b, sizeof b, at, "; NOT SEEN: ");
+            at = anx_cat(b, sizeof b, at, un);
+        }
         at = anx_cat(b, sizeof b, at, ")");
     }
     for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
@@ -1863,6 +1906,7 @@ SYSCTL_PROC(_security_mac_sandbox, OID_AUTO, profile, CTLTYPE_OPAQUE | CTLFLAG_R
 
 /* mpo_policy_initbsd: sysctls exist from here on, before launchd */
 static void anx_initbsd(void *conf) {
+    anx_bootargs_say();
     sysctl_register_oid(&sysctl__security_mac_sandbox);
     sysctl_register_oid(&sysctl__security_mac_sandbox_sentinel);
     sysctl_register_oid(&sysctl__security_mac_sandbox_unimpl);
