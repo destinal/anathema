@@ -19,7 +19,7 @@
 #include <sys/kauth.h>
 #include <sys/vnode.h>
 #include <sys/random.h>
-#include <sys/signalvar.h>
+#include <sys/signal.h>
 #include "hgt.h"
 #include "hgt_regs.h"
 #include "accel_hsw.h"
