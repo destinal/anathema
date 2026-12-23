@@ -26,6 +26,8 @@ const MANY: u32 = 4096;
 const SLOW: i64 = 1000;
 /// How often the moved counters are measured again and corrected.
 const REFINE: u32 = 200;
+/// All of that takes no longer than this many times `patience`.
+const BUDGET: u64 = 5;
 
 /// The processor this runs on. Host tests put a simulated counter behind it.
 pub trait Cpu {
@@ -270,14 +272,18 @@ impl<'a, C: Cpu> Sync<'a, C> {
         }
         let mut lost = alloc::vec![Vec::new(); first.len()];
         let mut last = first;
+        let mut used = 0;
         for _ in 0..REFINE {
-            let Some(now) = self.shift(&moves).and_then(|_| self.measure_all(others)) else {
+            let shifted = self.shift(&moves);
+            let t0 = self.cpu.now(); // after the shift, which may have moved this very counter
+            let Some(now) = shifted.and_then(|_| self.measure_all(others)) else {
                 note.push_str("tsc: a processor stopped answering while the counters were being set\n");
                 return note;
             };
             last = now;
             moves = refine(&last, &moved, &mut lost);
-            if moves.iter().all(|d| *d == 0) {
+            used += self.cpu.now().wrapping_sub(t0);
+            if moves.iter().all(|d| *d == 0) || used > BUDGET * self.patience {
                 break;
             }
         }
