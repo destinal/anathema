@@ -12,7 +12,7 @@ typedef uint64_t mach_vm_address_t, mach_vm_size_t;
 #define kIOPropertyMatchKey "IOPropertyMatch"
 #define E(x) ((int)(0xe0000000u | (x)))
 enum { kIOReturnSuccess = 0, kIOReturnNoMemory = E(0x2bd), kIOReturnNoResources = E(0x2be), kIOReturnNoDevice = E(0x2c0),
- kIOReturnNotPrivileged = E(0x2c1), kIOReturnBadArgument = E(0x2c2), kIOReturnExclusiveAccess = E(0x2c5), kIOReturnUnsupported = E(0x2c7),
+ kIOReturnNotPrivileged = E(0x2c1), kIOReturnNotPermitted = E(0x2e2), kIOReturnBadArgument = E(0x2c2), kIOReturnExclusiveAccess = E(0x2c5), kIOReturnUnsupported = E(0x2c7),
  kIOReturnBusy = E(0x2d5), kIOReturnTimeout = E(0x2d6), kIOReturnNotReady = E(0x2d8), kIOReturnNotAttached = E(0x2d9),
  kIOReturnAborted = E(0x2eb), kIOReturnNotFound = E(0x2f0) };
 #undef E

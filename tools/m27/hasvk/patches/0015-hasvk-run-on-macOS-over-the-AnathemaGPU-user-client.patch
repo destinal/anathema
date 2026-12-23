@@ -20,7 +20,7 @@ IOKit's client calls.
  meson.options                                 |   7 +
  src/intel/vulkan_hasvk/anathema/AnathemaGPU.h | 337 +++++++++++
  .../vulkan_hasvk/anathema/anv_anathema.h      | 107 ++++
- .../anathema/anv_anathema_iokit.c             | 155 +++++
+ .../anathema/anv_anathema_iokit.c             | 163 ++++++
  .../vulkan_hasvk/anathema/anv_anathema_sync.c | 338 +++++++++++
  .../vulkan_hasvk/anathema/anv_gem_anathema.c  | 543 ++++++++++++++++++
  src/intel/vulkan_hasvk/anv_allocator.c        |   9 +
@@ -28,7 +28,7 @@ IOKit's client calls.
  src/intel/vulkan_hasvk/anv_device.c           | 391 +++++++++----
  src/intel/vulkan_hasvk/anv_private.h          |  32 ++
  src/intel/vulkan_hasvk/meson.build            |  31 +-
- 12 files changed, 1824 insertions(+), 129 deletions(-)
+ 12 files changed, 1832 insertions(+), 129 deletions(-)
  create mode 100644 src/intel/vulkan_hasvk/anathema/AnathemaGPU.h
  create mode 100644 src/intel/vulkan_hasvk/anathema/anv_anathema.h
  create mode 100644 src/intel/vulkan_hasvk/anathema/anv_anathema_iokit.c
@@ -521,10 +521,10 @@ index 0000000..6f6ca4a
 +#endif /* ANV_ANATHEMA_H */
 diff --git a/src/intel/vulkan_hasvk/anathema/anv_anathema_iokit.c b/src/intel/vulkan_hasvk/anathema/anv_anathema_iokit.c
 new file mode 100644
-index 0000000..09ad6fd
+index 0000000..b408434
 --- /dev/null
 +++ b/src/intel/vulkan_hasvk/anathema/anv_anathema_iokit.c
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,163 @@
 +/*
 + * Copyright 2026 Anathema contributors
 + * SPDX-License-Identifier: MIT
@@ -536,6 +536,8 @@ index 0000000..09ad6fd
 +#include <IOKit/IOKitLib.h>
 +#include <errno.h>
 +#include <mach/mach.h>
++
++#include "util/log.h"
 +
 +static int
 +to_errno(IOReturn ret)
@@ -556,6 +558,7 @@ index 0000000..09ad6fd
 +   case kIOReturnAborted:         errno = EINTR; break;
 +   case kIOReturnBusy:            errno = EBUSY; break;
 +   case kIOReturnNotPrivileged:   errno = EACCES; break;
++   case kIOReturnNotPermitted:    errno = EPERM; break;
 +   default:                       errno = EIO; break;
 +   }
 +   return -errno;
@@ -613,6 +616,11 @@ index 0000000..09ad6fd
 +   io_connect_t conn;
 +   IOReturn ret = IOServiceOpen(service, mach_task_self(), AGPU_CLIENT_TYPE, &conn);
 +   IOObjectRelease(service);
++   if (ret == kIOReturnNotPermitted) {
++      /* Otherwise this looks like a machine without the chip. */
++      mesa_loge("the kernel gives this program no GPU for now: jobs of it or "
++                "its user were stopped too often");
++   }
 +   if (ret != kIOReturnSuccess)
 +      return to_errno(ret);
 +
