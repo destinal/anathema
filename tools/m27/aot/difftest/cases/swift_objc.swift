@@ -1,4 +1,4 @@
-// difftest: known="a block called with an NSRect: needs PR #429"
+// difftest:
 // Swift against Foundation and AppKit types: subclasses, delegates, notifications, blocks, bridged collections.
 import AppKit
 @objc protocol Del { func got(_ s: String, _ n: Int32) -> Bool; @objc optional func maybe() }
