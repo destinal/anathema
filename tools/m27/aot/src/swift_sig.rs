@@ -319,20 +319,45 @@ pub fn signature(name: &str) -> Option<Sig> {
     Some(Sig { args, tail: 4 + thunk + throws + (*generic).min(16) as u16 })
 }
 
-/// The most stack words a call of `name` can have, 0 for what isn't a plain Swift function.
-pub fn most_words(name: &str) -> u32 {
+/// The least and the most stack words a call of `name` can have; (0, 0) for what isn't a plain Swift function.
+pub fn stack_words(name: &str) -> (u32, u32) {
     if !name.trim_start_matches('_').starts_with("$s") {
-        return 0;
+        return (0, 0);
     }
-    signature(name).map_or(0, |s| {
-        let most = |a: &Arg| match a {
-            Arg::Is(_) | Arg::Address(_) => 1,
-            Arg::OneOf(v) => v.iter().map(|v| v.len()).max().unwrap_or(0),
-            // more than four pieces and it goes by address
-            Arg::Unknown(_) => 4,
-        };
-        (s.args.iter().map(most).sum::<usize>() + s.tail as usize).saturating_sub(8) as u32
-    })
+    let Some(s) = signature(name) else { return (0, 0) };
+    let most = |a: &Arg| match a {
+        Arg::Is(_) | Arg::Address(_) => 1,
+        Arg::OneOf(v) => v.iter().map(|v| v.len()).max().unwrap_or(0),
+        // more than four pieces and it goes by address
+        Arg::Unknown(_) => 4,
+    };
+    let sure = Sig { args: s.args.iter().filter(|a| matches!(a, Arg::Is(_) | Arg::Address(_))).cloned().collect(), tail: 0 };
+    let least = named_layout(&sure).0.iter().filter(|e| e.1 < REG).map(|e| (e.1 + e.2).div_ceil(8)).max().unwrap_or(0);
+    if sure.args.len() == s.args.len() {
+        // only a generic function's metadata may follow
+        return (least as u32, least as u32 + s.tail as u32);
+    }
+    (least as u32, (s.args.iter().map(most).sum::<usize>() + s.tail as usize).saturating_sub(8) as u32)
+}
+
+/// A layout gen_swiftpk.py read from the first 2 KiB of a callee can lack arguments that are read later. The calls store
+/// all of them: if counting their stores off gives every argument of `table` its slot, the rest have theirs too. None:
+/// nothing to add, or it doesn't come out even.
+pub fn complete(table: &[(u16, u16, u16)], sites: &[Site]) -> Option<Layout> {
+    let mut at = std::collections::BTreeMap::new();
+    for s in sites.iter().flat_map(|s| &s.stores) {
+        // a pair in one store is two words
+        for (off, size) in (s.off..s.off + s.size).step_by(8).map(|o| (o, s.size.min(8))) {
+            let e = at.entry(off).or_insert(size);
+            *e = size.min(*e);
+        }
+    }
+    for &(_, off, size) in table.iter().filter(|e| e.1 < REG) {
+        at.insert(off, size);
+    }
+    let l: Layout = at.into_iter().zip(2..).map(|((off, size), slot)| (slot, off, size)).collect();
+    let even = l.windows(2).all(|w| w[0].1 + w[0].2 <= w[1].1) && l.iter().all(|e| e.1 % e.2 == 0);
+    (even && l.len() > table.len() && table.iter().all(|e| e.1 >= REG || l.contains(e))).then_some(l)
 }
 
 /// A store into the outgoing area before a call.
@@ -647,8 +672,21 @@ mod tests {
         let Answer::Packed(l) = from_calls(&s, &[st(&[(0, 1), (1, 1), (4, 4), (8, 1), (16, 8), (24, 8), (32, 8), (224, 8), (232, 8)])]) else { panic!() };
         assert_eq!(l[2..9], [(2, 0, 1), (3, 1, 1), (4, 4, 4), (5, 8, 1), (6, 16, 8), (7, 24, 8), (8, 32, 8)]);
         let n = "$s26AppleIntelligenceReporting0aB14InferenceEventV9subsystem17sessionIdentifier04stepH0017invocationRequestH006clientkH0012modelManagerkH06errors07useCaseH0013additionalUseQ11Identifiers015requestorBundleH0010onBehalfOfvH0017inferenceProviderH015requestPriority05assetvH06assets8metadata11spanContext9timestamp18monotonicTimestampACSS_10Foundation4UUIDVSgSSSgAA14UUIDIdentifierVSgA2ZSayAA0aB5Error_pGAA0absQ0VSgSayA6_GA_A_A_AA0K8PriorityOSgA_SayAA0aB5AssetVGAA0abC8MetadataOSgAA0abC11SpanContextVSgAW4DateVSg0B15PlatformLibrary18MonotonicTimestampVSgtcfC";
-        assert!(most_words(n) > crate::bridge::STACK_WORDS);
-        assert_eq!(most_words("_swift_retain"), 0);
+        let (least, most) = stack_words(n);
+        assert!(least >= 11 && most > crate::bridge::STACK_WORDS, "{least} {most}");
+        assert_eq!(stack_words("_swift_retain"), (0, 0));
+    }
+
+    /// Reminders' ListInfo.init: the table lacks the second half of a String? and the last argument.
+    #[test]
+    fn table_completed_by_the_calls() {
+        let (n, pk) = crate::swiftpk_db::SWIFT_PK.iter().find(|e| e.0.contains("TTRRemindersListViewModelC0D4InfoV")).unwrap();
+        let a = [(0, 1), (1, 1), (2, 2), (8, 8), (16, 2), (18, 1), (24, 8), (32, 1), (40, 16), (56, 1), (64, 8), (72, 8), (80, 4), (84, 1), (88, 8), (96, 8)];
+        let l = complete(pk, &[st(&a)]).unwrap();
+        assert!(l.contains(&(13, 48, 8)) && l.contains(&(23, 96, 8)) && l.len() == pk.len() + 2, "{n}: {l:?}");
+        // a store that no count explains, or nothing new
+        assert_eq!(complete(pk, &[st(&[(4, 1), (96, 8)])]), None);
+        assert_eq!(complete(&l, &[st(&a)]), None);
     }
 
     /// Two calls that say different things settle nothing.

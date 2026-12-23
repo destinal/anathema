@@ -791,7 +791,12 @@ fn real_main() -> Result<(), String> {
     // Lift.
     let mut lf = lift::Lifter::new(&m, &p);
     lf.hints = callsites::scan(&p, &|i| bridge::reg_arg(&m.imports[i].name).is_some());
-    lf.wide = callsites::wide_calls(&p, bridge::STACK_WORDS, &|i| bridge::may_be_wide(&m.imports[i].name), &|i| swift_sig::most_words(&m.imports[i].name));
+    lf.wide = callsites::wide_calls(&p, bridge::STACK_WORDS, &|i| bridge::may_be_wide(&m.imports[i].name), &|i| swift_sig::stack_words(&m.imports[i].name).1);
+    let cut = callsites::cut_calls(&p, &|i, a| bridge::words_given(i.map(|i| m.imports[i].name.as_str()), lf.wide.get(&a).copied()), &|i| swift_sig::stack_words(&m.imports[i].name));
+    for (a, i, n, g) in &cut {
+        let to = i.map_or("a function pointer", |i| m.imports[i].name.as_str());
+        eprintln!("m27aot: warning: the call at {a:#x} to {to} has {n} words of stack arguments, but an x86_64 callee gets {g}");
+    }
     // M27AOT_SRET_LOG=1: which rule gave each call its struct-return hint
     if std::env::var_os("M27AOT_SRET_LOG").is_some() {
         for (a, i, why) in callsites::sret_reasons(&p, &|i| bridge::reg_arg(&m.imports[i].name).is_some()) {

@@ -48,3 +48,28 @@ public final class Obj: Named, Any1 { public let name: String; public init(_ n: 
 extension CGRect {
     @inline(never) public func method(_ a: String, _ b: String, _ c: String, _ d: Bool, _ e: Bool, _ f: Bool, _ g: Bool) { print("method", self, a, b, c, d, e, f, g) }
 }
+
+// modelmanagerd's calls. RequestMetadata.init: more than 26 names and types before the Bools, so its own name refers to
+// one as `A_`.
+public struct Session { public var id: UUID, tag: String; public init(_ t: String) { id = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)); tag = t } }
+public struct Request {
+    public var text: String
+    @inline(never) public init(loggingIdentifier: String, clientData: Big, uuid: UUID, sessionID: Session, requiredAssetIDs: Set<String>?,
+                               excludedResourceTypes: Set<String>?, isInference: Bool, isStream: Bool, isInputStream: Bool, subrequestID: UInt32,
+                               allInputStreamed: Bool, useCaseID: String, reason: Theme?, attempt: Int, limit: Int) {
+        text = "\(loggingIdentifier) \(clientData) \(uuid) \(sessionID.tag) \(requiredAssetIDs?.count ?? -1) \(excludedResourceTypes?.count ?? -1) "
+            + "\(isInference) \(isStream) \(isInputStream) \(subrequestID) \(allInputStreamed) \(useCaseID) \(reason as Any) \(attempt) \(limit)"
+    }
+}
+// AppleIntelligenceInferenceEvent.init: more than 16 stack words. swiftc -Osize moves some of the stores to a function of
+// their own, so build the test that way too.
+public struct Event {
+    public var text: String
+    @inline(never) public init(subsystem: String, session: UUID?, step: String?, invocation: UUID?, client: UUID?, request: UUID?, errors: [String],
+                               useCase: String?, additional: [Theme], requestor: String?, onBehalfOf: String?, provider: String?, priority: Theme?,
+                               asset: String?, assets: [Int], metadata: Pair?, context: Big?, timestamp: Date?, monotonic: Date?) {
+        text = "\(subsystem) \(session as Any) \(step as Any) \(invocation as Any) \(client as Any) \(request as Any) \(errors) \(useCase as Any) \(additional) "
+            + "\(requestor as Any) \(onBehalfOf as Any) \(provider as Any) \(priority as Any) \(asset as Any) \(assets) \(metadata as Any) \(context as Any) "
+            + "\(timestamp?.timeIntervalSince1970 ?? -1) \(monotonic?.timeIntervalSince1970 ?? -1)"
+    }
+}

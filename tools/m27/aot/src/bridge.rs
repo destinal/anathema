@@ -1121,6 +1121,22 @@ pub fn may_sret(name: &str) -> bool {
 
 /// Stack argument words the generic bridge hands every callee (XSTACK_MIN in rt/aot_rt.c).
 pub const STACK_WORDS: u32 = 16;
+/// And the most it hands on where a call has more (XSTACK_MAX).
+pub const STACK_WORDS_MAX: u32 = 128;
+
+/// The stack argument words a call of `name` (None: not known, through a pointer) gets across, `wide` being what
+/// wide_calls found for it. None: a C function, typed or not (callsites::wide_calls says why those don't count).
+pub fn words_given(name: Option<&str>, wide: Option<u32>) -> Option<u32> {
+    let generic = wide.unwrap_or(0).clamp(STACK_WORDS, STACK_WORDS_MAX);
+    match name {
+        None => Some(generic),
+        Some(n) if !n.trim_start_matches('_').starts_with("$s") => None,
+        Some(n) => Some(match classify(n) {
+            Kind::SwiftPk(l) => l.iter().filter(|e| e.1 < crate::swift_sig::REG).map(|e| (e.1 + e.2).div_ceil(8)).max().unwrap_or(0) as u32,
+            _ => generic,
+        }),
+    }
+}
 
 /// Whether import `name` may take more than STACK_WORDS: a Swift function, where a String alone is two words. Not the
 /// metadata accessors (`Ma`), which take a few registers and are called everywhere, and not those with a layout of their

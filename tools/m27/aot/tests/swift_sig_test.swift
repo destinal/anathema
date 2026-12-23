@@ -30,4 +30,11 @@ for i in 0..<3 {
     let r = many(n, (Int32(n), t, 2.5), 0..<(i + 4), 1.5...Double(i + 2), "hello"[...], [1, 2, 3][1...], t, .seconds(i), Int8(i), &flag, Bool.self, !t)
     print(r, flag)
     CGRect(x: 1, y: 2, width: n, height: 4).method(s, "b", "c", t, !t, t, !t)
+    print("request", Request(loggingIdentifier: s, clientData: Big(n), uuid: uuid(9), sessionID: Session(s), requiredAssetIDs: t ? [s] : nil,
+        excludedResourceTypes: t ? nil : [s, "x"], isInference: t, isStream: !t, isInputStream: t, subrequestID: UInt32(i + 70000),
+        allInputStreamed: !t, useCaseID: "use case \(n)", reason: t ? nil : .dark, attempt: i, limit: n).text)
+    print("event", Event(subsystem: s, session: uuid(3), step: t ? s : nil, invocation: t ? nil : uuid(4), client: uuid(5), request: nil, errors: [s],
+        useCase: s, additional: [.dark], requestor: "r", onBehalfOf: t ? "o" : nil, provider: "p", priority: t ? .other : nil, asset: s, assets: [i, n],
+        metadata: Pair(a: Int32(n), b: t), context: t ? Big(n) : nil, timestamp: Date(timeIntervalSince1970: Double(i)),
+        monotonic: Date(timeIntervalSince1970: Double(n))).text)
 }

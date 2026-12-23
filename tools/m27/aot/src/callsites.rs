@@ -242,6 +242,25 @@ pub fn wide_calls(p: &Program, min: u32, swift: &dyn Fn(usize) -> bool, named: &
     out
 }
 
+/// Calls that store more stack words than the callee is handed (`given`), which loses arguments without a trace: the address,
+/// the import if it is one, the words stored and given. `named`: the least and the most words an import's name allows;
+/// what is stored behind them is the caller's own.
+pub fn cut_calls(p: &Program, given: &dyn Fn(Option<usize>, u64) -> Option<u32>, named: &dyn Fn(usize) -> (u32, u32)) -> Vec<(u64, Option<usize>, u32, u32)> {
+    let mut out = vec![];
+    for (&a, (_, ins)) in &p.insns {
+        let to = callee(p, a);
+        let leaves = to.is_some() || matches!(*ins, Insn::Blr { .. } | Insn::Br { .. }) && !p.resolved.contains_key(&a);
+        if let Some(g) = leaves.then(|| given(to, a)).flatten() {
+            let (least, most) = to.map_or((0, u32::MAX), named);
+            let n = stack_words(&stack_args(p, a)).clamp(least, most);
+            if n > g {
+                out.push((a, to, n, g));
+            }
+        }
+    }
+    out
+}
+
 /// What a call to an import shows about arguments the generic bridge's register-by-register mapping cannot carry. Only the
 /// callee's signature decides (bridge.rs CSIGS), so these are candidates for one, found at the call (`--dump-boundary-calls`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -364,7 +383,14 @@ pub fn swift_calls(m: &crate::macho::Macho, p: &Program) -> BTreeMap<String, Swi
     let one = |(i, calls): (usize, Vec<u64>)| {
         let (sig, name) = sigs[i].as_ref().unwrap();
         let st: Vec<_> = calls.iter().map(|&a| outgoing(p, a)).collect();
-        let all = from_calls(sig, &st);
+        let mut all = from_calls(sig, &st);
+        if let Answer::Open(_) = all {
+            let b = m.imports[i].name.trim_start_matches('_');
+            let table = crate::swiftpk_db::SWIFT_PK.iter().find(|e| e.0 == b);
+            if let Some(l) = table.and_then(|t| complete(t.1, &st)) {
+                all = Answer::Packed(l);
+            }
+        }
         (m.imports[i].name.clone(), SwiftCalls { calls: calls.len(), first: calls[0], stores: st.into_iter().next().unwrap().stores, by_name: name.clone(), all })
     };
     sites.into_iter().map(one).collect()
