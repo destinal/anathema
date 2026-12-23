@@ -715,8 +715,8 @@ void AnathemaAXEN::stop(IOService *provider) {
         netif = NULL;
     }
     enabled = false;
+    abortPipes();           /* waits for the completions, and the interrupt endpoint's sets the timer */
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
-    abortPipes();
     OSSafeReleaseNULL(pipeIn);
     OSSafeReleaseNULL(pipeOut);
     OSSafeReleaseNULL(pipeIntr);
