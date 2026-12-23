@@ -32,6 +32,7 @@ mod uefi_app {
     use anathema_xboot::fwvars;
     use anathema_xboot::usbmap;
     use anathema_xboot::tco;
+    use anathema_xboot::tsc;
     use anathema_xboot::twin;
     use anathema_xboot::xhci;
     use anathema_xboot::macho::{
@@ -569,6 +570,104 @@ mod uefi_app {
     fn protocol<P: uefi::proto::ProtocolPointer + ?Sized>(handle: uefi::Handle) -> Option<boot::ScopedProtocol<P>> {
         let params = boot::OpenProtocolParams { handle, agent: boot::image_handle(), controller: None };
         unsafe { boot::open_protocol::<P>(params, boot::OpenProtocolAttributes::GetProtocol) }.ok()
+    }
+
+    struct Core;
+
+    impl tsc::Cpu for Core {
+        fn now(&self) -> u64 {
+            // the fences keep the read between the messages around it
+            unsafe {
+                core::arch::x86_64::_mm_lfence();
+                let t = core::arch::x86_64::_rdtsc();
+                core::arch::x86_64::_mm_lfence();
+                t
+            }
+        }
+        fn shift(&self, delta: i64) {
+            // TSC_ADJUST adds, so nothing is lost while it is written; the counter itself has to be read and written
+            // back, with no interrupt in between
+            let by_adjust = self.adjust_msr().is_some();
+            unsafe {
+                asm!(
+                    "pushfq", "cli",
+                    "test {a:e}, {a:e}", "jz 2f",
+                    "mov ecx, 0x3b", "rdmsr", "jmp 3f",
+                    "2:", "mov ecx, 0x10", "lfence", "rdtsc",
+                    "3:", "shl rdx, 32", "or rax, rdx", "add rax, {d}", "mov rdx, rax", "shr rdx, 32", "wrmsr",
+                    "popfq",
+                    a = in(reg) by_adjust as u32, d = in(reg) delta,
+                    out("rax") _, out("rcx") _, out("rdx") _,
+                );
+            }
+        }
+        fn adjust_msr(&self) -> Option<u64> {
+            use core::arch::x86_64::{__cpuid, __cpuid_count};
+            if __cpuid(0).eax < 7 || __cpuid_count(7, 0).ebx & 2 == 0 {
+                return None;
+            }
+            let (lo, hi): (u32, u32);
+            unsafe { asm!("rdmsr", in("ecx") 0x3bu32, out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+            Some((hi as u64) << 32 | lo as u64)
+        }
+        fn apic_id(&self) -> u32 {
+            use core::arch::x86_64::{__cpuid, __cpuid_count};
+            match __cpuid(0).eax >= 0xb && __cpuid_count(0xb, 0).ebx != 0 {
+                true => __cpuid_count(0xb, 0).edx,
+                false => __cpuid(1).ebx >> 24,
+            }
+        }
+    }
+
+    static TSC_MAILBOX: tsc::Mailbox = tsc::Mailbox::new();
+
+    extern "efiapi" fn tsc_answer(_: *mut core::ffi::c_void) {
+        tsc::answer(&TSC_MAILBOX, &Core);
+    }
+
+    /// Compares the time stamp counters of all processors through the firmware's MP services and brings them together
+    /// if they differ (tsc.rs says why). The others run `tsc_answer` until `release`; none of it draws or allocates.
+    fn sync_counters(ticks_per_ms: u64) -> String {
+        use core::time::Duration;
+        use uefi::proto::pi::mp::MpServices;
+        let Some(mp) = boot::get_handle_for_protocol::<MpServices>().ok().and_then(protocol::<MpServices>) else {
+            return String::from("tsc: the firmware has no MP services, counters not compared\n");
+        };
+        let others = match mp.get_number_of_processors() {
+            Ok(n) if n.enabled > 1 => n.enabled - 1,
+            Ok(_) => return String::from("tsc: one processor, nothing to compare\n"),
+            Err(e) => return alloc::format!("tsc: MP services: {:?}, counters not compared\n", e.status()),
+        };
+        // with an event the call returns while the others run
+        let Ok(event) = (unsafe { boot::create_event(boot::EventType::empty(), boot::Tpl::APPLICATION, None, None) }) else {
+            return String::from("tsc: no event, counters not compared\n");
+        };
+        let waiter = unsafe { event.unsafe_clone() };
+        if let Err(e) = mp.startup_all_aps(false, tsc_answer, core::ptr::null_mut(), Some(event), Some(Duration::from_secs(10))) {
+            let _ = boot::close_event(waiter);
+            return alloc::format!("tsc: the other processors did not start: {:?}, counters not compared\n", e.status());
+        }
+        let mut sync = tsc::Sync::new(&TSC_MAILBOX, &Core, ticks_per_ms * 1000);
+        let here = sync.gather(others);
+        let mut note = String::new();
+        if here < others {
+            let _ = writeln!(note, "tsc: only {} of {} other processors came", here, others);
+        }
+        note.push_str(&sync.run(here));
+        TSC_MAILBOX.release();
+        // the firmware looks every 100 ms or so whether they are done; they must be out of our code before we go on
+        let done = (0..11_000).any(|_| {
+            let d = boot::check_event(&waiter).unwrap_or(false);
+            if !d {
+                boot::stall(Duration::from_millis(1));
+            }
+            d
+        });
+        if !done || !TSC_MAILBOX.empty() {
+            let _ = writeln!(note, "tsc: the firmware did not get the other processors back (event {}, all out {})", done, TSC_MAILBOX.empty());
+        }
+        let _ = boot::close_event(waiter);
+        note
     }
 
     // a device path's nodes as bytes, without the end node
@@ -2816,6 +2915,17 @@ mod uefi_app {
                 }
             }
             Err(_) => {}
+        }
+        // the kernel panics soon after it starts the other processors if their time stamp counters differ from the boot
+        // processor's. Late, because the loader's own timings run on the counter. anxtsc=0 leaves it out.
+        if args.split_whitespace().any(|a| a == "anxtsc=0") {
+            hw.push_str("tsc: counters not compared (anxtsc=0)\n");
+        } else {
+            checkpoint!("comparing the processors' time stamp counters");
+            let note = sync_counters((t_tsc1 - t_tsc0) / 100);
+            print!("{}", note);
+            com1(&note);
+            hw.push_str(&note);
         }
         hw.push_str(&acpi_note);
         hw.push_str(&fwcfg_note);
