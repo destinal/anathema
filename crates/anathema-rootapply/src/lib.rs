@@ -17,6 +17,7 @@ const NECP: &[u8] = include_bytes!("../data/necp.plist");
 const NETDETECT: &[u8] = include_bytes!("../data/netdetect.plist");
 const FUSEBOARD: &[u8] = include_bytes!("../data/FuseBoard.plist");
 const KEYBOARDS: &str = include_str!("../data/keyboards.tsv");
+const HYBRIDSEARCH: &[u8] = include_bytes!("../data/GenerativeLearningPlatform.plist");
 // apply.sh takes these two from next to itself (see anathema-bootfix.sh for what the job does at boot)
 const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
 const DATAVOL_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-datavol.sh");
@@ -886,6 +887,11 @@ impl Applier {
         say("== fix273sb: SkyBridge off (FuseBoard/enable_skybridge)");
         self.t.write_bytes(&format!("{ff}/FuseBoard.plist"), FUSEBOARD, 0o644, 0, Some(0))?;
         say(&format!("installed {}/FuseBoard.plist", rel(ff)));
+        // the x86_64 hybridsearchd stops at every indexing request ("Not supported on non-Apple silicon device"); its
+        // launchd job is off when these three features are: see guest/apply.sh
+        say("== hybridsearchd off (GenerativeLearningPlatform)");
+        self.t.write_bytes(&format!("{ff}/GenerativeLearningPlatform.plist"), HYBRIDSEARCH, 0o644, 0, Some(0))?;
+        say(&format!("installed {}/GenerativeLearningPlatform.plist", rel(ff)));
 
         say("== fix273ksa: Keyboard Setup Assistant can't start");
         let ksa = format!("{cs}/KeyboardSetupAssistant.app");
@@ -1153,7 +1159,7 @@ mod embedded_tests {
 
     #[test]
     fn embedded_files_have_unix_line_endings() {
-        for b in [super::NECP, super::NETDETECT, super::FUSEBOARD] {
+        for b in [super::NECP, super::NETDETECT, super::FUSEBOARD, super::HYBRIDSEARCH] {
             assert!(!b.contains(&b'\r'));
         }
     }

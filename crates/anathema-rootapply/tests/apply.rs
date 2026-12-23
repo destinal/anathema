@@ -236,6 +236,11 @@ fn applies_like_apply_sh() {
     let das: plist::Value = plist::from_bytes(&fs::read(tree.join("private/var/root/Library/Preferences/com.apple.duetactivityscheduler.plist")).unwrap()).unwrap();
     assert_eq!(das.as_dictionary().unwrap().get("pluggedInPredictionInterval").unwrap().as_real(), Some(0.0));
     assert!(fs::read_to_string(tree.join("Library/Preferences/FeatureFlags/Domain/FuseBoard.plist")).unwrap().contains("<key>enable_skybridge</key>"));
+    // hybridsearchd's job is off only when all three of its features are
+    let glp: plist::Value = plist::from_file(tree.join("Library/Preferences/FeatureFlags/Domain/GenerativeLearningPlatform.plist")).unwrap();
+    for k in ["PlatformDaemons", "ObservationIndexing", "MailIndexing"] {
+        assert_eq!(glp.as_dictionary().unwrap()[k].as_dictionary().unwrap()["Enabled"].as_boolean(), Some(false), "{k}");
+    }
     let moved = tree.join("System/Library/CoreServices/UAUPlugins.off/ScreenTimeUAU.bundle/Contents/file");
     assert!(moved.exists());
     assert!(!tree.join("System/Library/CoreServices/UAUPlugins/ScreenTimeUAU.bundle").exists());
