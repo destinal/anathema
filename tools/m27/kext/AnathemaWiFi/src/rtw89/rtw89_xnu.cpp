@@ -397,6 +397,11 @@ int rtw_os_firmware(const char *name, const uint8_t **p, size_t *n)
 {
 	for (const struct rtw89_fw_image *i = rtw89_fw_images; i->name; i++)
 		if (!strcmp(i->name, name)) {
+			static const char place[] = "ANATHEMA-FIRMWARE-GOES-HERE:";     /* fw_blob.py */
+			if (i->len > sizeof place && !memcmp(i->data, place, sizeof place - 1)) {
+				LOG("no firmware in this driver yet: run get-firmware first");
+				return -1;
+			}
 			*p = i->data;
 			*n = i->len;
 			return 0;
