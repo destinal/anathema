@@ -266,6 +266,28 @@ int main(int argc, char **)
 		for (HgtSpace *s : {otherUser, otherCode, twin, spare}) hgtClose(h, s);
 		CHECK(!hgtLeftovers(h)); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 	}
+	{   // the machine sleeps with jobs running and waiting; the chip comes back with nothing it knew
+		for (int spin = 0; spin < 2; spin++) {
+			Rig r(v); Hgt *h = r.h.get(); uint64_t q; HgtSpace *a = open(r), *b = open(r), *c = open(r);
+			{ Buf ca(r, a, 0x10000, 4), cb(r, b, 0x10000, 1), da(r, a, 0x400000, 2), ta(r, a, 0x20000, 1), cc(r, c, 0x10000, 1), tc(r, c, 0x20000, 1);
+			  h->unchecked = spin; copyPair(ta.p(), 0, 0x400000, 0x401000);
+			  ca.store(0x400000, 5); ca.copy(ta, 0, 1); CHECK(!ca.go(&q)); r.run(); CHECK(da.p()[1024] == 5);
+			  r.s.gpr[3] = 0xaaaa;                              // a's register
+			  if (spin) { spinPage(tc.p(), 0); cc.at = (uint32_t)(copyGroups(cc.p(), 0x20000, 0, 140) - cc.p()); CHECK(!cc.go(&q)); hgtPump(h); CHECK(h->cur == c); }
+			  ca.store(0x400000, 6); ca.copy(ta, 0, 1); CHECK(!ca.go(&q)); cb.store(0x10800, 7); CHECK(!cb.go(&q));
+			  hgtSleep(h); CHECK(c->dead == !!spin && !hgtIdle(h) && r.s.gtt.size());
+			  { int n = r.s.violations; for (int i = 0; i < 100; i++) { hgtPump(h); r.s.t += 50000; } CHECK(n == r.s.violations && !hgtIdle(h)); }
+			  r.s.reg.clear(); r.s.reg[LCPLL_CTL] = 0x44000037; for (uint32_t &e : r.s.gtt) e = 0xdead0000; r.s.gtlb.clear(); r.s.tlb.clear(); memset(r.s.gpr, 0x5a, sizeof r.s.gpr); memset(r.s.pde, 0x5a, sizeof r.s.pde); r.s.ctx = 0;
+			  CHECK(!hgtWake(h) && !hgtWake(h)); r.run();
+			  CHECK(da.p()[1024] == 6 && cb.p()[512] == 7 && !a->dead && !b->dead && !h->st.badDir && !r.s.violations);
+			  h->unchecked = true; ca.put({MI(OP_SRM, 1), 0x260c, 0x400110}); CHECK(!ca.go(&q)); r.run(); CHECK(da.p()[68] == 0xaaaa); }
+			for (HgtSpace *s : {a, b, c}) hgtClose(h, s);
+			CHECK(!hgtLeftovers(h)); for (uint32_t i = 0; i < BORDER + HGT_GUARD; i++) if (r.s.gtt[i] != 0xdead0000) { CHECK(!"the display's entries"); break; }
+			hgtSleep(h); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+		}
+		Rig r(v); Hgt *h = r.h.get(); uint64_t q; HgtSpace *a = open(r); { Buf ca(r, a, 0x10000, 1); hgtSleep(h); r.s.reg[LCPLL_CTL] = ~0u; ca.store(0x10800, 1); CHECK(hgtWake(h) == HGT_ELOST && a->dead && ca.go(&q) == HGT_ELOST); }
+		hgtClose(h, a); hgtStop(h);
+	}
 	{   // tiled memory isn't swizzled, whatever the driver before us left, also after a reset
 		Sim s; HgtOps o = s.ops(); std::unique_ptr<Hgt> h{new Hgt()}; s.reg[ARB_MODE] = ARB_MODE_SWIZZLE | 1; s.reg[TILECTL] = 0xf01;
 		CHECK(!hgtStart(h.get(), &o, (uint64_t)BORDER << 12) && s.reg[ARB_MODE] == 1 && s.reg[TILECTL] == 0xf00);

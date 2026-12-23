@@ -524,7 +524,8 @@ static void signs()
 static void irq()
 {
 	const uint32_t imr = reg(GTIMR);
-	auto one = [&] { doWr(nullptr, GTIIR, GT_RENDER_USER); uint32_t before = reg(GTIIR); HgtSpace *a = space(); { Buf c(a, 0x10000, 1); c.store(0x10800, 1); c.go(); run(); uint32_t v = reg(GTIIR); hgtClose(&h, a); printf("  GTIIR %x, after a job %x\n", before, v); return (before & 1) << 1 | (v & 1); } };
+	auto one = [&] { for (int i = 0; i < 2; i++) { doWr(nullptr, GTIIR, GT_RENDER_USER); reg(GTIIR); }       // a second one waits behind the first
+		uint32_t before = reg(GTIIR); HgtSpace *a = space(); { Buf c(a, 0x10000, 1); c.store(0x10800, 1); c.go(); run(); uint32_t v = reg(GTIIR); hgtClose(&h, a); printf("  GTIIR %x, after a job %x\n", before, v); return (before & 1) << 1 | (v & 1); } };
 	hgtIrq(&h, true); CHECK(one() == 0);                    // masked in GTIMR
 	doWr(nullptr, GTIMR, imr & ~GT_RENDER_USER); CHECK(one() == 1); CHECK(one() == 1);
 	hgtIrq(&h, false); CHECK(one() == 0); hgtIrq(&h, true);

@@ -92,6 +92,7 @@ struct Hgt {
 	bool up, lost;                      // lost: the engine no longer works; nothing runs until the next hgtStart
 	bool awake;                         // the chip has acknowledged forcewake: only then registers below 0x40000 are touched
 	bool swizzled;                      // TILECTL's swizzle bit was on when we came: put back when we go
+	bool slept;                         // between hgtSleep and hgtWake: the chip isn't touched, jobs wait
 	bool stuck;                         // it didn't even answer the reset: it may still use its memory, so none is given back
 	uint32_t border;                    // first GGTT entry above the CPU's aperture. Below it is the display's (AnathemaFB)
 	HgtMem ring, hws, scratch, golden, eu;  // eu: the job that clears what a client left in the execution units
@@ -129,6 +130,10 @@ struct Hgt {
 bool hgtProbe(uint16_t device);                         // a chip we know
 int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture);     // h zeroed by the caller; aperture: length of BAR 2
 void hgtStop(Hgt *h);                                   // engine stopped, our GGTT entries empty, memory given back
+// Around a system sleep, in which the chip loses every register and GGTT entry. What runs is finished first (or stopped after the usual
+// time), what waits runs after hgtWake; the clients notice nothing. In between only these two and hgtStop may be called
+void hgtSleep(Hgt *h);
+int hgtWake(Hgt *h);
 void hgtPump(Hgt *h);                                   // retires, detects hangs, feeds the ring
 void hgtIrq(Hgt *h, bool on);                           // GTIMR, GTIER, GTIIR and the master bit are the caller's: whoever owns the device's interrupt
 bool hgtIdle(const Hgt *h);

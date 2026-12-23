@@ -594,6 +594,23 @@ void dropSpace(Hgt *h, HgtSpace *s)
 	__builtin_memset((void *)s, 0, sizeof *s);              // 16 KB: a temporary would be the whole of a kernel stack
 }
 
+void bindSpace(Hgt *h, HgtSpace *s)                         // its register image and directory
+{
+	bind(h, s->ctxGGTT, &s->ctx);
+	for (uint32_t k = 0; k < 512; k++) ggtt(h, s->pdPage + k, hswPDE(s->pt[k].cpu ? s->pt[k].bus[0] : s->scratchPT.bus[0]));
+}
+
+// The engine stopped and reset, without an address of ours and at its lowest clock
+void off(Hgt *h)
+{
+	stopEngine(h);
+	if (!resetEngine(h)) { h->stuck = h->lost = true; return; }     // it forgets every address it had
+	if (!forcewake(h, true)) return;
+	wr(h, RENDER_HWS_PGA, 0);
+	if (uint32_t c = rd(h, RP_STATE_CAP) >> 16 & 0xff) wr(h, RPNSWREQ, c << 24);
+	wr(h, RP_CONTROL, 0);
+}
+
 int newSpace(Hgt *h, uint32_t i)
 {
 	HgtSpace *s = &h->space[i];
@@ -608,8 +625,7 @@ int newSpace(Hgt *h, uint32_t i)
 	}
 	for (uint32_t k = 0; k < 1024; k++) ((uint32_t *)s->scratchPT.cpu)[k] = hswPTE(s->scratch.bus[0]);
 	barrier();
-	bind(h, s->ctxGGTT, &s->ctx);
-	for (uint32_t k = 0; k < 512; k++) ggtt(h, s->pdPage + k, hswPDE(s->scratchPT.bus[0]));
+	bindSpace(h, s);
 	ggttFlush(h);
 	s->open = true;
 	s->jobNs = h->sliceUs * 250;                            // a guess until its first job is done
@@ -678,11 +694,7 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 void hgtStop(Hgt *h)
 {
 	if (h->up) {
-		if (h->awake) {
-			stopEngine(h);
-			if (!resetEngine(h)) h->stuck = true;           // it forgets every address it had
-			else if (forcewake(h, true)) { wr(h, RENDER_HWS_PGA, 0); uint32_t c = rd(h, RP_STATE_CAP) >> 16 & 0xff; if (c) wr(h, RPNSWREQ, c << 24); wr(h, RP_CONTROL, 0); }
-		}
+		if (h->awake) off(h);
 		if (h->stuck) LOG(h, "the engine doesn't answer: its memory stays taken");
 		if (h->swizzled) rmw(h, TILECTL, 0, TILECTL_SWZCTL);
 		h->swizzled = false;
@@ -701,6 +713,45 @@ void hgtStop(Hgt *h)
 	for (HgtMem &m : h->chunk) drop(h, &m);
 	h->up = false;
 	h->cur = nullptr;
+}
+
+static void retire(Hgt *h);
+void hgtSleep(Hgt *h)
+{
+	if (!h->up || h->slept) return;
+	if (!h->lost) {
+		if (h->cur && h->cur->idx) hgtQuiesce(h, h->cur);       // its registers are in its image, the kernel's space is loaded
+		while (!h->lost && h->issued != h->done) { retire(h); h->ops.delay(h->ops.ctx, 5); }
+	}
+	if (!h->lost && h->cur) { h->partAt = h->ops.now(h->ops.ctx); leave(h); h->cur = nullptr; }
+	if (h->awake) off(h);
+	forcewake(h, false);
+	h->awake = false;
+	h->slept = true;
+}
+
+int hgtWake(Hgt *h)
+{
+	if (!h->slept) return HGT_OK;
+	h->slept = false;
+	if (h->lost) return HGT_ELOST;
+	const uint32_t clk = rd(h, LCPLL_CTL);
+	bool ok = clk != ~0u && !(clk & LCPLL_OFF) && clk & LCPLL_LOCK;
+	h->up = false;                                          // as at the start: nobody holds forcewake
+	ok = ok && forcewake(h, true);
+	h->up = true;
+	if (!ok) { LOG(h, "after the sleep: no answer (clock %x)", clk); h->lost = true; hgtPump(h); return HGT_ELOST; }
+	for (uint32_t p = h->border + HGT_GUARD; p < HGT_GGTT_END; p++) ggtt(h, p, hswPTE(h->scratch.bus[0]));
+	for (uint32_t i = 0; i < HGT_COPY_PAGES / 256; i++) if (h->chunk[i].cpu) bind(h, h->border + P_COPY + i * 256, &h->chunk[i]);
+	for (HgtSpace &s : h->space) if (s.open) bindSpace(h, &s);
+	swizzleOff(h);
+	if (!h->residue) h->residue = HGT_NOBODY;               // what the units hold after it is anybody's guess
+	if (!reset(h)) { hgtPump(h); return HGT_ELOST; }
+	if (uint32_t cap = rd(h, RP_STATE_CAP) & 0xff) clock(h, cap);
+	h->startNs = h->moveNs = h->ops.now(h->ops.ctx);
+	h->waitNs = 0;
+	hgtPump(h);
+	return HGT_OK;
 }
 
 void hgtIrq(Hgt *h, bool on) { h->irq = on; if (h->up && !h->lost) { wr(h, RING_IMR, on ? ~GT_RENDER_USER : ~0u); rd(h, RING_IMR); } }
@@ -742,7 +793,7 @@ static void retire(Hgt *h)
 
 void hgtPump(Hgt *h)
 {
-	if (!h->up) return;
+	if (!h->up || h->slept) return;
 	retire(h);
 	while (h->issued != h->put && !h->lost) {
 		if (h->issued != h->done && at(h, h->issued - 1).progDone < at(h, h->issued - 1).progLen) break;

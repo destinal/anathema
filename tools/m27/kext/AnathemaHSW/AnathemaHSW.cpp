@@ -5,7 +5,7 @@
 //   anhswtest=N    then N seconds of two clients in turn, each checking its own memory (result in the log)
 //   anhswclient=1  then the AnathemaGPU user client, for our own tests as root only (gpu.cpp)
 // The device's one interrupt is AnathemaFB's when that sets modes (anfb=33): it calls us from its filter. Without it the worker looks
-// every millisecond while there is work. Not covered: system sleep.
+// every millisecond while there is work. A system sleep stops the engine; jobs that wait run afterwards.
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
@@ -34,13 +34,15 @@ public:
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
 	void systemWillShutdown(IOOptionBits what) override;
+	IOReturn setPowerState(unsigned long state, IOService *) override;
 private:
 	IOPCIDevice *pci;
 	IOMemoryMap *bar;
 	volatile uint8_t *mmio;
 	Hgt *h;                         // 1 MB: never on a stack
 	IOLock *lock;                   // around every call into hgt
-	bool ending, running;
+	bool ending, running, managed;
+	uint32_t rearm;                 // so many times more, once a second, AnathemaFB is asked to open the interrupt's mask: a sleep closes it, and it may wake after us
 	IOService *gpu;
 	IOService *display;             // AnathemaFB, once it calls us on interrupts
 	thread_call_t wake;
@@ -57,7 +59,8 @@ OSDefineMetaClassAndStructors(AnathemaHSW, IOService)
 // the one engine there is, for accel_hsw.cpp
 static IOLock *gLock;
 static bool *gWake;
-void hswLock() { IOLockLock(gLock); }
+static bool gSlept;                                 // the machine sleeps or is about to: programs' calls wait here until the engine is back
+void hswLock() { IOLockLock(gLock); while (gSlept) IOLockSleep(gLock, &gSlept, THREAD_UNINT); }
 void hswUnlock() { IOLockUnlock(gLock); }
 void hswWork() { IOLockWakeup(gLock, gWake, false); }
 void hswSleepMs(uint32_t ms) { IOSleep(ms); }
@@ -162,7 +165,36 @@ bool AnathemaHSW::start(IOService *provider)
 	running = true;
 	if (kernel_thread_start(worker, this, &t) != KERN_SUCCESS) { running = false; halt(); IOService::stop(provider); return false; }
 	thread_deallocate(t);
+	// Above the PCI device in the power tree: we stop before it loses its power and start when it is back
+	static IOPMPowerState states[2] = {{kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, {kIOPMPowerStateVersion1, kIOPMDeviceUsable, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0}};
+	PMinit();
+	provider->joinPMtree(this);
+	registerPowerDriver(this, states, 2);
+	managed = true;
+	makeUsable();
 	return true;
+}
+
+IOReturn AnathemaHSW::setPowerState(unsigned long state, IOService *)
+{
+	if (!lock) return kIOPMAckImplied;
+	IOLockLock(lock);
+	if (h && h->up && !ending && !state && !gSlept) {
+		gSlept = true;
+		const uint64_t t = nowNs(nullptr);
+		hgtSleep(h);
+		HLOG("the machine sleeps: engine off after %llu ms, %u jobs wait", (nowNs(nullptr) - t) / 1000000, h->put - h->done);
+	} else if (h && state && gSlept) {
+		const uint64_t t = nowNs(nullptr);
+		const int e = hgtWake(h);
+		HLOG("awake again: %s after %llu ms", e ? "the engine does NOT come back" : "engine on", (nowNs(nullptr) - t) / 1000000);
+		rearm = 10;
+		gSlept = false;
+		IOLockWakeup(lock, &gSlept, false);
+		IOLockWakeup(lock, &ending, false);
+	}
+	IOLockUnlock(lock);
+	return kIOPMAckImplied;
 }
 
 // Called by AnathemaFB in its interrupt filter, with the master bit off and its register lock held: no lock here, nothing slow
@@ -181,8 +213,12 @@ void AnathemaHSW::hook(bool on)
 {
 	if (on && !display) {
 		OSDictionary *d = IOService::serviceMatching("AnathemaFB");
-		IOService *fb = d ? IOService::copyMatchingService(d) : nullptr;
+		OSIterator *all = d ? IOService::getMatchingServices(d) : nullptr;     // one for each display: ours is on the same PCI device
 		OSSafeReleaseNULL(d);
+		IOService *fb = nullptr;
+		while (all && (fb = OSDynamicCast(IOService, all->getNextObject())) && fb->getProvider() != pci) {}
+		if (fb) fb->retain();
+		OSSafeReleaseNULL(all);
 		if (!fb) return;
 		if (!wake && !(wake = thread_call_allocate([](thread_call_param_t, thread_call_param_t) { hswWork(); }, nullptr))) { fb->release(); return; }
 		if (fb->callPlatformFunction("AnathemaIntelGTInterrupt", false, (void *)&onInterrupt, this, nullptr, nullptr) != kIOReturnSuccess) { fb->release(); return; }
@@ -204,21 +240,21 @@ void AnathemaHSW::halt()
 	if (gpu) { hswGpuGone(gpu); gpu = nullptr; }
 	if (lock) {
 		IOLockLock(lock);
-		hswAccelUse(nullptr, 0);
 		ending = true;
 		while (running) { IOLockWakeup(lock, &ending, false); IOLockSleep(lock, &running, THREAD_UNINT); }
+		if (h && h->up) hgtStop(h);
+		hswAccelUse(nullptr, 0);                        // only now, in the same breath: from here on programs' pages are given back without asking the chip
+		gSlept = false;
+		IOLockWakeup(lock, &gSlept, false);
 		IOLockUnlock(lock);
 		hook(false);
-		IOLockLock(lock);
-		if (h && h->up) hgtStop(h);
-		IOLockUnlock(lock);
 	}
 	lock = nullptr;
 	if (h) IOFree(h, sizeof(Hgt));
 	h = nullptr;
 	OSSafeReleaseNULL(bar);
 }
-void AnathemaHSW::stop(IOService *provider) { halt(); IOService::stop(provider); }
+void AnathemaHSW::stop(IOService *provider) { if (managed) PMstop(); managed = false; halt(); IOService::stop(provider); }
 void AnathemaHSW::systemWillShutdown(IOOptionBits what) { halt(); IOService::systemWillShutdown(what); }
 
 void AnathemaHSW::worker(void *arg, wait_result_t)
@@ -233,6 +269,12 @@ void AnathemaHSW::worker(void *arg, wait_result_t)
 	uint32_t before = 0, tries = 0;
 	SInt32 seen = 0;
 	while (!me->ending) {
+		if (gSlept) {
+			uint64_t until;
+			clock_interval_to_deadline(100, kMillisecondScale, &until);
+			IOLockSleepDeadline(me->lock, &me->ending, *(AbsoluteTime *)&until, THREAD_UNINT);
+			continue;
+		}
 		uint64_t jobs = me->h->st.jobs + me->h->st.hangs;
 		hgtPump(me->h);
 		if (jobs != me->h->st.jobs + me->h->st.hangs) hswAccelDone();
@@ -248,6 +290,14 @@ void AnathemaHSW::worker(void *arg, wait_result_t)
 			IOLockLock(me->lock);
 			if (me->ending) break;
 		}
+		if (me->display && me->rearm && nowNs(nullptr) - asked > 1000000000) {
+			asked = nowNs(nullptr), me->rearm--;
+			IOLockUnlock(me->lock);
+			me->display->callPlatformFunction("AnathemaIntelGTInterrupt", false, (void *)&onInterrupt, me, nullptr, nullptr);
+			IOLockLock(me->lock);
+			if (me->ending) break;
+		}
+		if (gSlept) continue;
 		uint32_t clients = 0;
 		for (uint32_t i = 1; i < HGT_SPACES; i++) clients += me->h->space[i].open;
 		if (before && !clients && me->gpu) HLOG("no client left: %lld pages and %lld bytes held, %u entries or pages left over; %llu jobs, hangs %llu, resets %llu, out %llu, users out %llu, refused %llu", heldPages, heldBytes, hgtLeftovers(me->h),

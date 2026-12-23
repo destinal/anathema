@@ -2,6 +2,8 @@
 // hsw-client edge              batches at the end of the address space, without an end, at bad addresses, bad pointers
 // hsw-client kill TIMES how    programs that are killed (how = kill) or exit without freeing anything (exit) while their shader runs without an end
 // hsw-client spin TURNS GROUPS TIMES   shaders that only turn; TURNS 0: without an end
+// hsw-client wait              one thread waits for what another signals after mapping a buffer; a connection closed under a waiting thread
+// hsw-client as UID ...        the same as another real user (still privileged)
 // hsw-client [CLIENTS [SECONDS]]: AnathemaHSW's user client from a program in macOS, as root, booted with anhsw=1 anhswclient=1.
 // Each client is a process of its own with the same addresses: adds up 4096 numbers with the execution units (4096, 256, 16, 1) and
 // checks the sum, over and over, and that addresses only the others use hold nothing of theirs. build: build_client.sh. MIT licence.
@@ -24,7 +26,7 @@ kern_return_t IOServiceClose(io_object_t);
 kern_return_t IOConnectCallMethod(mach_port_t, uint32_t, const uint64_t *, uint32_t, const void *, size_t, uint64_t *, uint32_t *, void *, size_t *);
 kern_return_t IOConnectMapMemory64(io_object_t, uint32_t, mach_port_t, uint64_t *, uint64_t *, uint32_t);
 pid_t fork(void); pid_t waitpid(pid_t, int *, int);
-int kill(pid_t, int); int pipe(int *); int usleep(unsigned);
+int kill(pid_t, int); int setreuid(uid_t, uid_t); int pipe(int *); int usleep(unsigned);
 int pthread_create(void **, const void *, void *(*)(void *), void *); int pthread_join(void *, void **);
 }
 static io_object_t C;
@@ -163,6 +165,36 @@ static int killed(int times, bool byKill)
 	printf("%d programs %s with a shader running: %d didn't start right, the longest took %.0f ms to go, %.1f s in all\n", times, byKill ? "killed" : "that just left", bad, worst * 1e3, now() - t0);
 	return bad;
 }
+static uint32_t waitFor(uint64_t value, double s)
+{
+	uint64_t first = 0; struct { agpu_sync_wait w; agpu_sync_point p; } w = {{(uint64_t)(s * 1e9), AGPU_SYNC_WAIT_ALL, 1}, {(uint32_t)sync1, 0, value}};
+	return call(AGPU_SYNC_WAIT, &w, sizeof w, nullptr, 0, nullptr, 0, &first, 1);
+}
+static uint32_t waitResult; static double waitTook;
+static void *waiter(void *s) { double t = now(); waitResult = waitFor(1, *(double *)s); waitTook = now() - t; return nullptr; }
+static int waits()
+{
+	double limit = 5; void *t; int bad = 0;
+	if (int e = begin()) return e;
+	pthread_create(&t, nullptr, waiter, &limit); usleep(100000);
+	double t0 = now(); bool mapped = bo(4096, 0x10000) != nullptr; double took = now() - t0;
+	agpu_sync_point p = {(uint32_t)sync1, 0, 1}; uint32_t e = call(AGPU_SYNC_SIGNAL, &p, sizeof p); pthread_join(t, nullptr);
+	bool ok = mapped && !e && !waitResult && took < 1 && waitTook < 1; bad += !ok;
+	printf("%s a buffer mapped in %.1f ms while another thread waits, whose wait ended with 0x%x after %.1f ms\n", ok ? "ok  " : "FAIL", took * 1e3, waitResult, waitTook * 1e3);
+	double worst = 0; int none = 0; limit = 20;
+	for (int i = 0; i < 100; i++) {                         // closed while one thread waits and another maps
+		if (i && begin()) return 1;
+		static volatile bool go; go = true;
+		void *m; pthread_create(&t, nullptr, waiter, &limit); if (!i) { p.value = 0; call(AGPU_SYNC_RESET, &p.handle, 4); }
+		pthread_create(&m, nullptr, [](void *) -> void * { while (go) { agpu_bo_new n; memset(&n, 0, sizeof n); n.info.domain = AGPU_BO_DOMAIN_GART | AGPU_BO_DOMAIN_MAPPABLE; n.info.size = 4096; uint64_t a = 0, l = 0;
+			if (call(AGPU_BO_NEW, &n, sizeof n, &n, sizeof n)) break; if (IOConnectMapMemory64(C, (uint32_t)n.info.map_handle, mach_task_self(), &a, &l, 1)) break; } return nullptr; }, nullptr);
+		usleep(500 + (unsigned)(i * 7919) % 5000); t0 = now(); IOServiceClose(C); took = now() - t0; go = false;
+		pthread_join(t, nullptr); pthread_join(m, nullptr); if (took > worst) worst = took; none += waitResult == 0;
+	}
+	ok = worst < 1 && !none; bad += !ok;
+	printf("%s 100 connections closed under a waiting and a mapping thread: at most %.1f ms, %d waits said all was well, the last 0x%x\n", ok ? "ok  " : "FAIL", worst * 1e3, none, waitResult);
+	return bad;
+}
 static int client(double seconds)
 {
 	io_object_t s = IOServiceGetMatchingService(0, IOServiceMatching("AnathemaHSWGPU"));
@@ -210,6 +242,8 @@ static int client(double seconds)
 int main(int argc, char **argv)
 {
 	auto arg = [&](int i, int def) { return argc > i ? atoi(argv[i]) : def; };
+	if (argc > 2 && !strcmp(argv[1], "as")) { if (setreuid((uid_t)atoi(argv[2]), 0)) { printf("setreuid failed\n"); return 1; } argc -= 2; argv += 2; }
+	if (argc > 1 && !strcmp(argv[1], "wait")) { int r = waits(); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
 	if (argc > 1 && !strcmp(argv[1], "race")) { int r = race(arg(2, 5)); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
 	if (argc > 1 && !strcmp(argv[1], "edge")) { int r = edge(); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
 	if (argc > 1 && !strcmp(argv[1], "spin")) return spin((uint32_t)arg(2, 0), (uint32_t)arg(3, 140), arg(4, 1));
