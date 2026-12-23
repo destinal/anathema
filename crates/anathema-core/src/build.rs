@@ -9,6 +9,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 pub struct Ctx {
     pub cache: PathBuf,
     pub out: PathBuf,
@@ -27,6 +28,11 @@ pub struct Ctx {
     /// `--test-vm` (test machines only): the headless kexts, the boot marker and nocry-adbd, an unauthenticated
     /// root shell (assets/nocry-adbd)
     pub test_vm: bool,
+    /// `--gpu` (opt-in, QEMU's virtio-gpu 3D only): WindowServer composites with Metal through the display pipes.
+    /// IOPresentment stays on (no fix39, no fix40) and the CoreDisplay vendor byte patch goes in; the Metal layer itself
+    /// is in every build whose assets have it. The patch changes Apple's signed shared cache (signed again ad hoc, as the
+    /// other cache patches are).
+    pub gpu: bool,
 }
 
 /// Every build records this instead of the clock (a file that still has Apple's own mtime keeps it).
@@ -61,13 +67,16 @@ impl Steps {
         self.key = key.clone();
         let stamp = self.done.join(id);
         ev::step(id, title);
+        let t = std::time::Instant::now();
         if std::fs::read_to_string(&stamp).is_ok_and(|s| s == key) {
             ev::log(format!("{id}: already done"));
+            ev::step_end(id, 0.0, true);
             return Ok(());
         }
         let _ = std::fs::remove_file(&stamp);
         f().with_context(|| format!("step {id}"))?;
         std::fs::write(&stamp, key)?;
+        ev::step_end(id, t.elapsed().as_secs_f64(), false);
         Ok(())
     }
 }
@@ -101,6 +110,19 @@ fn fingerprint(p: &Path) -> String {
     } else {
         format!("{}:{:?}", m.len(), m.modified().ok())
     }
+}
+
+/// What the kernel step is made from.
+fn kernel_params(assets: &Path, test_vm: bool) -> String {
+    format!("{}{} {} {} {}", kc::stamp(), if test_vm { " test-vm" } else { "" }, fingerprint(&assets.join("AnathemaAccel.kext")), fingerprint(&assets.join("AnathemaACPIPlatform.kext")), fingerprint(&assets.join("AnathemaAMFI.kext")) + " " + &fingerprint(&assets.join("AnathemaSandbox.kext")))
+        + &kc::OPTIONAL_KEXTS.iter().map(|(k, _)| fingerprint(&assets.join(k))).collect::<String>()
+}
+
+/// What the boot partition is made from. It holds a copy of the kernel collection, and the kernel step has its own
+/// stamps, so its parameters are here too. The volume uuid is part of the boot arguments: a new apfs volume needs a
+/// new esp.
+fn esp_params(assets: &Path, kernel_params: &str, vol_uuid: &str) -> String {
+    format!("{} {} {} {} {kernel_params}", fingerprint(&assets.join("BOOTX64.EFI")), fingerprint(&assets.join("anfb")), fingerprint(&assets.join("AnathemaFB.kext")), vol_uuid.trim())
 }
 
 /// Free space the live system gets in its volume (caches, logs, the account's first files).
@@ -180,6 +202,7 @@ pub fn run(a: &Args) -> Result<()> {
         aot_backend: a.opt("aot-backend").unwrap_or(root::BACKENDS[0]).to_string(),
         aot_glue: String::new(),
         test_vm: a.flag("test-vm"),
+        gpu: a.flag("gpu"),
     };
     let mut ctx = ctx;
     ctx.clang = a.path("clang").or_else(|| Some(ctx.assets.join("clang").join("bin").join(executable("clang"))).filter(|p| p.is_file()));
@@ -222,7 +245,8 @@ pub fn run(a: &Args) -> Result<()> {
     let password = password.trim_end_matches(['\r', '\n']);
     let user = a.opt("user").unwrap_or("anathema").to_string();
     let account = ctx.out.join("creds");
-    let account_stamp = match payload::credentials(&account, &user, password, a.flag("test-autologin")) {
+    // --full-name: what the login window and the system call the person ("Ada Lovelace"); default: the account name
+    let account_stamp = match payload::credentials(&account, &user, a.opt("full-name").unwrap_or(""), password, a.flag("test-autologin")) {
         Ok(s) => s,
         Err(e) => return fail("args", format!("{e:#}"), ""),
     };
@@ -284,12 +308,19 @@ pub fn run(a: &Args) -> Result<()> {
     }
     std::fs::create_dir_all(ctx.out.join(".done"))?;
     ev::log_to(&ctx.out.join("build.log"));
+    ev::media_progress();
     if let Some(free) = fetch::free_space(&ctx.out) {
         if free < 40 << 30 && !ctx.out.join(".done/apfs").exists() {
             ev::warn(format!("only {} GB free in {}: a full build needs about 90 GB", free >> 30, ctx.out.display()));
         }
     }
     let mut steps = Steps { done: ctx.out.join(".done"), key: env!("CARGO_PKG_VERSION").into() };
+    // the kernel collection holds the trust cache, which is made from the finished volume, so it is linked after the
+    // volume; the Kernel Debug Kit it is made from (the long part) is fetched beside the extraction and translation
+    let kdk_job = {
+        let ctx = ctx.clone();
+        std::thread::spawn(move || kc::fetch_kdk(&ctx))
+    };
 
     let inputs = ctx.out.join("inputs");
     let source_id = if source.starts_with("http") {
@@ -313,6 +344,14 @@ pub fn run(a: &Args) -> Result<()> {
     // 10 GB of blocks go, unless --keep-store; a failed extraction keeps them for the next try
     let store_dir = (a.opt("source").is_none() && source == ctx.cache.join(fetch::STORE_NAME).display().to_string()).then(|| ctx.cache.join(fetch::STORE_NAME));
     let keep_store = a.flag("keep-store") || store_dir.is_none();
+    let aot_dir = ctx.out.join("aot");
+    // translating while extracting: when both steps have to run, the programs go to m27aot as they come out of the
+    // installer (half the jobs, the extraction has the rest), the cryptexes first so it is known which they replace.
+    // The aot step then builds what is left; its outputs are the same either way.
+    // Opt-in (--aot-during-extract): on a CPU-bound machine (an NVMe disk, 8 jobs) it slowed the extraction from 233 to
+    // 417 s and the two steps took 759 s instead of ~550 s; it is for machines whose extraction waits on the disk
+    // (a SATA SSD or a virtual disk unpacked in 648-901 s), where the translators would otherwise sit idle.
+    let early_ok = a.flag("aot-during-extract") && aot_mode != "none" && ctx.store == m27::Store::Tree && a.opt("aot-from").is_none() && !ctx.out.join(".done/aot").exists();
     extract_and_release(&ctx.cache, keep_store, || steps.run("extract", "Extracting macOS from Apple's installer", &extract_params, || {
         if consumed {
             return fail("fetch", "the download store was removed after an earlier extraction, and the inputs have to be extracted again", "run `anathema-core fetch --accept-license` again (build --keep-store keeps the store)");
@@ -335,11 +374,29 @@ pub fn run(a: &Args) -> Result<()> {
             skip: root::ROSETTA_UNUSED.iter().map(|p| ("cryptex-rosetta".to_string(), p.to_string())).collect(),
             store: ctx.store,
             full_images: false,
+            cryptexes_first: early_ok,
+            on_file: None,
         };
-        m27::extract(&source, &inputs, &opts)
+        let mut opts = opts;
+        let early = if early_ok {
+            let (e, hook) = root::Early::start(&ctx, &aot_mode, &aot_dir, &inputs, (ctx.jobs / 2).max(1))?;
+            opts.on_file = Some(hook);
+            Some(e)
+        } else {
+            None
+        };
+        let r = m27::extract(&source, &inputs, &opts);
+        // the hook holds the translators' queue open: it goes first
+        drop(opts);
+        if let Some(e) = early {
+            let t = std::time::Instant::now();
+            // what has not started yet goes to the aot step, which uses all the jobs
+            let n = e.finish(true);
+            ev::log(format!("{n} programs recompiled while extracting ({:.0} s after the extraction for those still running)", t.elapsed().as_secs_f64()));
+        }
+        r
     }))?;
 
-    let aot_dir = ctx.out.join("aot");
     let aot_from = a.opt("aot-from").map(PathBuf::from);
     // AOT_REV: bumped when importcheck's output changes for the same inputs (2: re-signing keeps the identifier and
     // the entitlements; before, every weakened build lost them)
@@ -375,6 +432,20 @@ pub fn run(a: &Args) -> Result<()> {
     let companion_build = crate::rt::commit(&ctx.assets.join("rt"));
     let companion_stamp = format!("{} {companion_build}", fingerprint(&companion));
     let root_params = format!("r{ROOT_REV} {account_stamp} {} {deterministic} {installer_stamp} {companion_stamp}{}{}", if from_entries { "entries" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
+    // the Metal layer goes into every system whose assets have it (the installers' do); without it apps get no Metal
+    let metal = payload::has_metal_layer(&ctx.assets);
+    if !metal {
+        ev::log(&format!("no Metal layer in the assets (assets/{} and assets/{}): the system gets no Metal", payload::GPU_VULKAN, payload::GPU_METAL));
+    }
+    let root_params = if metal { format!("{root_params} metal {} {}", fingerprint(&ctx.assets.join(payload::GPU_VULKAN)), fingerprint(&ctx.assets.join(payload::GPU_METAL))) } else { root_params };
+    let root_params = if ctx.gpu { format!("{root_params} gpu") } else { root_params };
+    if ctx.gpu {
+        for a in [payload::GPU_VULKAN, payload::GPU_METAL, "AnathemaFB.kext"] {
+            if !ctx.assets.join(a).exists() {
+                return fail("assets", format!("--gpu needs assets/{a}"), "tools/m27/metal/assets.sh puts the Metal layer in an assets folder");
+            }
+        }
+    }
     if ctx.test_vm && !ctx.assets.join("nocry-adbd").is_file() {
         return fail("assets", "--test-vm needs assets/nocry-adbd (tools/m27/adbd)", "");
     }
@@ -387,6 +458,12 @@ pub fn run(a: &Args) -> Result<()> {
             if ctx.test_vm {
                 payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
             }
+            if metal {
+                payload::metal_layer(&pay, &ctx.assets)?;
+            }
+            if ctx.gpu {
+                payload::gpu(&pay)?;
+            }
             return Ok(());
         }
         let base = ctx.out.join("base.jsonl");
@@ -394,6 +471,12 @@ pub fn run(a: &Args) -> Result<()> {
         payload::make(&inputs, &aot_dir, &pay, &account, app, &companion, &companion_build)?;
         if ctx.test_vm {
             payload::test_vm(&pay, &ctx.assets.join("nocry-adbd"))?;
+        }
+        if metal {
+            payload::metal_layer(&pay, &ctx.assets)?;
+        }
+        if ctx.gpu {
+            payload::gpu(&pay)?;
         }
         let applied = ctx.out.join("apply.jsonl");
         let mut t = anathema_rootapply::Tree::new(&tree, anathema_rootapply::tree::load_manifest(&base)?);
@@ -422,7 +505,7 @@ pub fn run(a: &Args) -> Result<()> {
         Some(_) => return fail("args", "--target-reserve goes with --target", ""),
         None => 0,
     };
-    let apfs_params = format!("{}{}{}", size_arg.as_deref().unwrap_or("auto5"), if compress { " compress-lzvn8 allowlist2" } else { "" }, target.as_ref().map(|t| format!(" onto {} reserving {reserve}", t.display())).unwrap_or_default());
+    let apfs_params = format!("trust-cache1 {}{}{}", size_arg.as_deref().unwrap_or("auto5"), if compress { " compress-lzvn8 allowlist2" } else { "" }, target.as_ref().map(|t| format!(" onto {} reserving {reserve}", t.display())).unwrap_or_default());
     steps.run("apfs", "Writing the macOS volume", &apfs_params, || {
         // a stale value must never describe a new image
         let _ = std::fs::remove_file(ctx.out.join("apfs.used"));
@@ -435,6 +518,10 @@ pub fn run(a: &Args) -> Result<()> {
             ev::log(format!("{} inodes ({} with ownership from the installer)", t.inodes.len(), stats.from_manifest));
             t
         };
+        // before the files are compressed. Without a list nothing on the volume is a platform program, so Apple's own
+        // daemons would lose the keys AnathemaAMFI keeps for platform code: no list, no install
+        trust_cache(&ctx, &inputs, &aot_dir, &t, &volume_opts(&account_stamp, deterministic, 0).vol_uuid)
+            .context("the trust cache (the list of the system's programs) could not be made")?;
         let spill = ctx.out.join("compress.spill");
         if compress {
             let t0 = std::time::Instant::now();
@@ -475,7 +562,8 @@ pub fn run(a: &Args) -> Result<()> {
             None => {
                 let part = apfs.with_extension("img.part");
                 let r = apfs_tree_write::write(&t, &part, &opts)?;
-                if size + STICK_OVERHEAD > SMALLEST_STICK {
+                // a stick's limit: an installed volume goes onto its own disk
+                if !installed && size + STICK_OVERHEAD > SMALLEST_STICK {
                     ev::warn(format!("the stick needs {:.2} GB: more than the {:.1} GB of the smallest 32 GB stick", (size + STICK_OVERHEAD) as f64 / 1e9, SMALLEST_STICK as f64 / 1e9));
                 }
                 std::fs::rename(&part, &apfs)?;
@@ -502,22 +590,56 @@ pub fn run(a: &Args) -> Result<()> {
         Ok(())
     })?;
 
+    // the kernel step (the KDK's kernel and kexts, the kernel collection with the trust cache of the volume)
     let kernel = ctx.out.join("kernel");
-    let kc_params = format!("{}{} {} {} {}", kc::stamp(), if ctx.test_vm { " test-vm" } else { "" }, fingerprint(&ctx.assets.join("AnathemaAccel.kext")), fingerprint(&ctx.assets.join("AnathemaACPIPlatform.kext")), fingerprint(&ctx.assets.join("AnathemaAMFI.kext")) + " " + &fingerprint(&ctx.assets.join("AnathemaSandbox.kext")))
-        + &kc::OPTIONAL_KEXTS.iter().map(|(k, _)| fingerprint(&ctx.assets.join(k))).collect::<String>();
-    steps.run("kernel", "Preparing the kernel", &kc_params, || kc::build(&ctx, &kernel))?;
+    kdk_job.join().map_err(|_| anyhow::anyhow!("fetching the Kernel Debug Kit panicked"))??;
+    let kc_params = kernel_step(&ctx, &mut steps, &kernel)?;
 
     let esp = ctx.out.join("esp");
-    // the volume uuid is part of the boot arguments, so a new apfs volume needs a new esp
     let vol_uuid_now = std::fs::read_to_string(&uuid_file).unwrap_or_default();
-    let esp_params = format!("{} {} {} {}", fingerprint(&ctx.assets.join("BOOTX64.EFI")), fingerprint(&ctx.assets.join("anfb")), fingerprint(&ctx.assets.join("AnathemaFB.kext")), vol_uuid_now.trim());
-    let esp_params = format!("{esp_params}{fma}");
+    let esp_params = format!("{}{fma}", esp_params(&ctx.assets, &kc_params, &vol_uuid_now));
     steps.run("esp", "Laying out the boot partition", &esp_params, || {
         let _ = std::fs::remove_dir_all(&esp);
         let uuid = std::fs::read_to_string(&uuid_file)?;
         kc::esp(&ctx, &kernel, &esp, uuid.trim())
     })?;
     ev::emit(json!({"event": "built", "out": ctx.out.display().to_string(), "user": user}));
+    Ok(())
+}
+
+/// The kernel step: the kernel and the kernel collection, which carries the volume's trust list. Without a usable list
+/// it fails, and so does the build. Returns the step's parameters (the boot partition's step builds on them).
+fn kernel_step(ctx: &Ctx, steps: &mut Steps, kernel: &Path) -> Result<String> {
+    let kc_params = kernel_params(&ctx.assets, ctx.test_vm) + &fingerprint(&ctx.out.join(TRUST_CACHE));
+    steps.run("kernel", "Preparing the kernel", &kc_params, || kc::build(ctx, kernel))?;
+    Ok(kc_params)
+}
+
+/// The list of the programs on the volume, for AnathemaAMFI (kc::build puts it there).
+pub(crate) const TRUST_CACHE: &str = "trustcache.bin";
+
+/// Lists the programs of the finished system that are Apple's or our builds of Apple's, by the rules of the r273
+/// pipeline's step 81. RELAXES A SECURITY CHECK: they pass `anchor apple` and are platform programs to the kernel.
+fn trust_cache(ctx: &Ctx, inputs: &Path, aot_dir: &Path, t: &apfs_tree_write::Tree, volume: &[u8; 16]) -> Result<()> {
+    use anathema_media::trustcache as tc;
+    let bin = ctx.out.join(TRUST_CACHE);
+    // a list always belongs to the volume that is written now
+    let _ = std::fs::remove_file(&bin);
+    let ours = format!("Applications/{COMPANION_APP}/");
+    let aot = tc::read_aot_except(&aot_dir.join("list.tsv"), |rel| rel.starts_with(&ours))?;
+    let (entries, rows) = tc::build(&tc::ImageTree::new(t)?, &aot, Some(&root::AppleFiles::load(inputs)?), ctx.jobs.min(4))?;
+    let list = tc::encode(volume, &entries)?;
+    std::fs::write(ctx.out.join("trustcache.tsv"), tc::report(&rows))?;
+    std::fs::write(&bin, &list)?;
+    let count = |c: tc::Class| rows.iter().filter(|r| r.class == c).count();
+    ev::log(format!(
+        "trust cache: {} entries for volume {} ({} recompiled programs, {} of Apple's unchanged, {} of Apple's patched by this build)",
+        tc::decode(&list)?.1.len(),
+        tc::uuid_text(volume),
+        count(tc::Class::M27aot),
+        count(tc::Class::Apple),
+        count(tc::Class::ApplePatched)
+    ));
     Ok(())
 }
 
@@ -577,6 +699,50 @@ pub(crate) fn dir_bytes(p: &Path) -> Result<u64> {
 mod tests {
     use super::*;
 
+    /// No usable trust list, no kernel collection and no build: the kernel step fails before the KDK is touched, and
+    /// its stamp is not written (a rerun tries again)
+    #[test]
+    fn the_kernel_step_fails_without_a_usable_trust_list() {
+        use anathema_media::trustcache as tc;
+        let d = std::env::temp_dir().join(format!("anathema-kstep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("out/.done")).unwrap();
+        // a cache that cannot hold a KDK: should the list check ever come after the KDK, this fails without a download
+        std::fs::write(d.join("cache"), b"not a folder").unwrap();
+        let ctx = Ctx {
+            cache: d.join("cache/x"),
+            out: d.join("out"),
+            assets: d.join("assets"),
+            jobs: 1,
+            store: m27::Store::Tree,
+            image_from_entries: false,
+            clang: None,
+            aot_backend: String::new(),
+            aot_glue: String::new(),
+            test_vm: false,
+            gpu: false,
+        };
+        let entry = |flags| tc::Entry { cdhash: [1; 20], hash_type: tc::HASH_SHA256, flags };
+        let mut damaged = tc::encode(&[7; 16], &[entry(tc::FLAG_M27AOT)]).unwrap();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        for (what, list) in [
+            ("no list", None),
+            ("a damaged list", Some(damaged)),
+            ("a list that marks nothing", Some(tc::encode(&[7; 16], &[entry(tc::FLAG_APPLE | tc::FLAG_NO_PLATFORM)]).unwrap())),
+        ] {
+            let _ = std::fs::remove_file(ctx.out.join(TRUST_CACHE));
+            if let Some(l) = list {
+                std::fs::write(ctx.out.join(TRUST_CACHE), l).unwrap();
+            }
+            let mut steps = Steps { done: ctx.out.join(".done"), key: "k".into() };
+            let e = kernel_step(&ctx, &mut steps, &ctx.out.join("kernel")).expect_err(what);
+            assert!(format!("{e:#}").contains("without the trust cache"), "{what}: {e:#}");
+            assert!(!ctx.out.join(".done/kernel").exists() && !ctx.out.join("kernel").exists(), "{what}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// Many small files with long names: the metadata-heavy case. The writer must fit in the size it is given.
     #[test]
     fn the_estimated_container_holds_the_tree() {
@@ -626,6 +792,32 @@ mod tests {
         let second = write("second.img");
         std::fs::remove_dir_all(&d).unwrap();
         assert!(first == second, "two default writes differ");
+    }
+
+    /// The kernel collection is copied onto the boot partition: a changed kext has to lay that out again.
+    #[test]
+    fn a_changed_kext_reruns_the_esp_step() {
+        let d = std::env::temp_dir().join(format!("anathema-esp-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("done")).unwrap();
+        std::fs::create_dir_all(d.join("assets/AnathemaAccel.kext")).unwrap();
+        let kext = d.join("assets/AnathemaAccel.kext/binary");
+        let esp_runs = || {
+            let assets = d.join("assets");
+            let params = esp_params(&assets, &kernel_params(&assets, false), "uuid");
+            let mut ran = false;
+            Steps { done: d.join("done"), key: "k".into() }.run("esp", "esp", &params, || {
+                ran = true;
+                Ok(())
+            }).unwrap();
+            ran
+        };
+        std::fs::write(&kext, b"one").unwrap();
+        assert!(esp_runs());
+        assert!(!esp_runs());
+        std::fs::write(&kext, b"two").unwrap();
+        assert!(esp_runs());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

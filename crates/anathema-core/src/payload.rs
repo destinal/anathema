@@ -217,10 +217,11 @@ fn dict<const N: usize>(kv: [(&str, Value); N]) -> Value {
 /// Writes the login account into `dir`: the name, the PBKDF2 blob loginwindow checks the password against and, only
 /// for test machines, the autologin `kcpassword`. The salt is kept, so the same password gives the same blob and the
 /// returned stamp only changes when the account does. The password itself is not written anywhere.
-pub fn credentials(dir: &Path, user: &str, password: &str, autologin: bool) -> Result<String> {
+pub fn credentials(dir: &Path, user: &str, full_name: &str, password: &str, autologin: bool) -> Result<String> {
     let ok = user.starts_with(|c: char| c.is_ascii_alphabetic()) && user.len() <= 31 && user.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     ensure!(ok, "the user name must be ascii letters, digits or _, starting with a letter");
     ensure!(password.chars().count() >= 4 && !password.chars().any(char::is_control), "the password must be at least 4 characters");
+    ensure!(full_name.chars().count() <= 80 && !full_name.chars().any(char::is_control), "the full name must be one line of at most 80 characters");
     fs::create_dir_all(dir)?;
     let salt = match fs::read(dir.join("salt")) {
         Ok(s) if s.len() == 32 => s,
@@ -240,6 +241,13 @@ pub fn credentials(dir: &Path, user: &str, password: &str, autologin: bool) -> R
     )]);
     let blob = base64(&bplist(&shadow)?);
     fs::write(dir.join("user"), format!("{user}\n"))?;
+    // the name the login window shows; without one it is the account name, as before
+    let full = dir.join("fullname");
+    if full_name.trim().is_empty() {
+        let _ = fs::remove_file(&full);
+    } else {
+        fs::write(&full, format!("{}\n", full_name.trim()))?;
+    }
     fs::write(dir.join("shd.b64"), &blob)?;
     let kc = dir.join("kcpassword");
     let _ = fs::remove_file(&kc);
@@ -250,7 +258,9 @@ pub fn credentials(dir: &Path, user: &str, password: &str, autologin: bool) -> R
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         o.open(&kc)?.write_all(&kcpassword(password.as_bytes()))?;
     }
-    let digest = Sha256::digest(format!("{user} {autologin} {blob}"));
+    // the stamp of an account without a full name is what it was before there were full names
+    let named = if full_name.trim().is_empty() { String::new() } else { format!(" {}", full_name.trim()) };
+    let digest = Sha256::digest(format!("{user} {autologin} {blob}{named}"));
     Ok(digest.iter().take(8).map(|b| format!("{b:02x}")).collect())
 }
 
@@ -325,6 +335,77 @@ pub fn test_vm(out: &Path, adbd: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The Metal layer every system ships when the assets have it: the Vulkan package (tools/m27/virtio3d/build-vulkan.sh's
+/// tarball: Venus, lavapipe, the Khronos loader, /Library/Anathema/Vulkan and the loader's manifests in
+/// /usr/local/share/vulkan) and the Metal bundle (tools/m27/metal/build-macos.sh). With a hardware Vulkan device the
+/// gate gives processes Metal; on a CPU device or none it turns Metal and the display pipes off for the boot.
+pub const GPU_VULKAN: &str = "anathema-vulkan-macos-x86_64.tar.gz";
+pub const GPU_METAL: &str = "AnathemaMetal.bundle";
+/// fix40's site (CoreDisplay::UseIOPresentment, 26C62): `--gpu` gives it its own code back
+const FIX40_AT: u64 = 127225696;
+/// The CoreDisplay vendor byte (26C62): CoreDisplay classifies each framebuffer by its class name and keeps
+/// IOPresentment off when none is Intel, AMD, NVIDIA or Apple's paravirtual one. The byte is the constant its
+/// classifier answers for "none of them" (1, unknown); 2 makes that the integrated-GPU answer, so IOPresentment and
+/// display-pipe info follow CoreDisplay's preferences for an integrated GPU, without naming our classes after a GPU
+/// maker. Checked against the bytes around it, which are unique in the file.
+const VENDOR_AT: u64 = 128084084;
+const VENDOR_BEFORE: [u8; 8] = [0x48, 0x83, 0xf8, 0xff, 0x0f, 0x94, 0xc0, 0xb9];
+const VENDOR_AFTER: [u8; 13] = [0x00, 0x00, 0x00, 0x41, 0xbf, 0x08, 0x00, 0x00, 0x00, 0x44, 0x0f, 0x44, 0xf9];
+
+/// `--gpu` on the main cache `make` wrote: fix40 out, the vendor byte in, signed again. Changes Apple's signed code.
+fn gpu_cache(f: &mut fs::File) -> Result<()> {
+    gpu_bytes(f)?;
+    resign(f)
+}
+
+fn gpu_bytes(f: &mut fs::File) -> Result<()> {
+    let fix40 = PATCHES.iter().find(|p| p.file.is_empty() && p.at == FIX40_AT).context("fix40 is not in the patch list")?;
+    let mut have = vec![0u8; fix40.old.len()];
+    f.seek(SeekFrom::Start(FIX40_AT))?;
+    f.read_exact(&mut have)?;
+    ensure!(have == fix40.new || have == fix40.old, "main cache+{FIX40_AT}: unexpected bytes for fix40");
+    let mut ctx = [0u8; 22];
+    f.seek(SeekFrom::Start(VENDOR_AT - 8))?;
+    f.read_exact(&mut ctx)?;
+    ensure!(ctx[..8] == VENDOR_BEFORE && ctx[9..] == VENDOR_AFTER, "main cache+{VENDOR_AT}: not CoreDisplay's vendor classifier");
+    ensure!(ctx[8] == 1 || ctx[8] == 2, "main cache+{VENDOR_AT}: unexpected vendor byte {:#x}", ctx[8]);
+    // both sites checked before either is written
+    f.seek(SeekFrom::Start(FIX40_AT))?;
+    f.write_all(fix40.old)?;
+    f.seek(SeekFrom::Start(VENDOR_AT))?;
+    f.write_all(&[2])?;
+    Ok(())
+}
+
+/// Whether the assets hold the Metal layer (both parts); a build without it still works, without Metal.
+pub fn has_metal_layer(assets: &Path) -> bool {
+    assets.join(GPU_VULKAN).is_file() && assets.join(GPU_METAL).join("Contents/Info.plist").is_file()
+}
+
+/// For root-apply: the Vulkan package, unpacked from its gzip into gpu/vulkan.tar, and the Metal bundle
+/// (gpu/AnathemaMetal.bundle).
+pub fn metal_layer(out: &Path, assets: &Path) -> Result<()> {
+    let g = out.join("gpu");
+    let _ = fs::remove_dir_all(&g);
+    fs::create_dir_all(&g)?;
+    let gz = fs::File::open(assets.join(GPU_VULKAN)).with_context(|| format!("assets/{GPU_VULKAN}"))?;
+    let mut tar = fs::File::create(g.join("vulkan.tar"))?;
+    std::io::copy(&mut flate2::read::GzDecoder::new(gz), &mut tar).with_context(|| format!("unpacking assets/{GPU_VULKAN}"))?;
+    copy_dir(&assets.join(GPU_METAL), &g.join(GPU_METAL))?;
+    Ok(())
+}
+
+/// `--gpu`: the main cache for the GPU display path (`gpu_cache`), and the mark (gpu/iop) that has root-apply leave
+/// fix39 out.
+pub fn gpu(out: &Path) -> Result<()> {
+    ev::log("--gpu: IOPresentment left on, CoreDisplay vendor byte patch (the shared cache is signed again ad hoc)");
+    let mut f = OpenOptions::new().read(true).write(true).open(out.join("cache").join(MAIN)).context("the payload's main cache")?;
+    gpu_cache(&mut f)?;
+    fs::create_dir_all(out.join("gpu"))?;
+    fs::write(out.join("gpu/iop"), "")?;
+    Ok(())
+}
+
 fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to)?;
     for e in fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
@@ -346,7 +427,7 @@ pub fn make(inputs: &Path, aot_dir: &Path, out: &Path, account: &Path, app: Opti
     let _ = fs::remove_dir_all(out);
     fs::create_dir_all(out)?;
     fs::create_dir_all(out.join("creds"))?;
-    for name in ["user", "shd.b64", "kcpassword"] {
+    for name in ["user", "fullname", "shd.b64", "kcpassword"] {
         if account.join(name).exists() {
             fs::copy(account.join(name), out.join("creds").join(name))?;
         }
@@ -387,18 +468,93 @@ pub fn make(inputs: &Path, aot_dir: &Path, out: &Path, account: &Path, app: Opti
 
 #[cfg(test)]
 mod tests {
+    /// The Metal layer goes into the payload only when the assets have both parts: the package as an uncompressed tar
+    /// for root-apply and the bundle as it is; no gpu/iop without --gpu.
+    #[test]
+    fn metal_layer_from_the_assets() {
+        use std::io::Write;
+        let d = std::env::temp_dir().join(format!("anathema-metal-layer-{}", std::process::id()));
+        let (assets, out) = (d.join("assets"), d.join("pay"));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(assets.join("AnathemaMetal.bundle/Contents/MacOS")).unwrap();
+        assert!(!super::has_metal_layer(&assets));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(b"tar bytes").unwrap();
+        fs::write(assets.join(super::GPU_VULKAN), gz.finish().unwrap()).unwrap();
+        assert!(!super::has_metal_layer(&assets), "a bundle without Info.plist counted");
+        fs::write(assets.join("AnathemaMetal.bundle/Contents/Info.plist"), b"info").unwrap();
+        fs::write(assets.join("AnathemaMetal.bundle/Contents/MacOS/AnathemaMetal"), b"gate").unwrap();
+        assert!(super::has_metal_layer(&assets));
+        super::metal_layer(&out, &assets).unwrap();
+        assert_eq!(fs::read(out.join("gpu/vulkan.tar")).unwrap(), b"tar bytes");
+        assert_eq!(fs::read(out.join("gpu/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetal")).unwrap(), b"gate");
+        assert!(!out.join("gpu/iop").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// `--gpu`'s two bytes, on a sparse file with only those sites: fix40 back to CoreDisplay's code, the vendor byte
+    /// 1 -> 2; a second run changes nothing; a file without CoreDisplay's classifier there is refused untouched.
+    #[test]
+    fn gpu_bytes_restore_fix40_and_set_the_vendor_byte() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let p = std::env::temp_dir().join(format!("anathema-gpu-bytes-{}", std::process::id()));
+        let mut f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&p).unwrap();
+        f.set_len(super::VENDOR_AT + 64).unwrap();
+        f.seek(SeekFrom::Start(super::FIX40_AT)).unwrap();
+        f.write_all(&[0x31, 0xc0, 0xc3]).unwrap();
+        f.seek(SeekFrom::Start(super::VENDOR_AT - 8)).unwrap();
+        f.write_all(&super::VENDOR_BEFORE).unwrap();
+        f.write_all(&[1]).unwrap();
+        f.write_all(&super::VENDOR_AFTER).unwrap();
+        let read = |f: &mut fs::File, at: u64, n: usize| {
+            let mut b = vec![0u8; n];
+            f.seek(SeekFrom::Start(at)).unwrap();
+            f.read_exact(&mut b).unwrap();
+            b
+        };
+        for _ in 0..2 {
+            super::gpu_bytes(&mut f).unwrap();
+            assert_eq!(read(&mut f, super::FIX40_AT, 3), [0x80, 0x3d, 0x16]);
+            assert_eq!(read(&mut f, super::VENDOR_AT, 1), [2]);
+        }
+        f.seek(SeekFrom::Start(super::VENDOR_AT - 8)).unwrap();
+        f.write_all(&[0x90; 8]).unwrap();
+        f.seek(SeekFrom::Start(super::FIX40_AT)).unwrap();
+        f.write_all(&[0x31, 0xc0, 0xc3]).unwrap();
+        assert!(super::gpu_bytes(&mut f).is_err());
+        assert_eq!(read(&mut f, super::FIX40_AT, 3), [0x31, 0xc0, 0xc3], "nothing written when a site is wrong");
+        drop(f);
+        let _ = fs::remove_file(&p);
+    }
+
     #[test]
     fn no_autologin_unless_asked() {
         let d = std::env::temp_dir().join(format!("anathema-creds-{}", std::process::id()));
-        let a = super::credentials(&d, "alice", "correct horse", false).unwrap();
+        let a = super::credentials(&d, "alice", "", "correct horse", false).unwrap();
         assert!(!d.join("kcpassword").exists());
-        assert_eq!(super::credentials(&d, "alice", "correct horse", false).unwrap(), a);
-        assert_ne!(super::credentials(&d, "alice", "other pass", false).unwrap(), a);
-        super::credentials(&d, "alice", "correct horse", true).unwrap();
+        assert_eq!(super::credentials(&d, "alice", "", "correct horse", false).unwrap(), a);
+        assert_ne!(super::credentials(&d, "alice", "", "other pass", false).unwrap(), a);
+        super::credentials(&d, "alice", "", "correct horse", true).unwrap();
         assert!(d.join("kcpassword").exists());
-        super::credentials(&d, "alice", "correct horse", false).unwrap();
+        super::credentials(&d, "alice", "", "correct horse", false).unwrap();
         assert!(!d.join("kcpassword").exists());
-        assert!(super::credentials(&d, "alice", "abc", false).is_err());
+        assert!(super::credentials(&d, "alice", "", "abc", false).is_err());
+        // a full name is kept beside the account name and changes the stamp; taking it away removes it again
+        let named = super::credentials(&d, "alice", "Alice Liddell", "correct horse", false).unwrap();
+        assert_ne!(named, a);
+        assert_eq!(fs::read_to_string(d.join("fullname")).unwrap(), "Alice Liddell\n");
+        assert_eq!(super::credentials(&d, "alice", "", "correct horse", false).unwrap(), a);
+        assert!(!d.join("fullname").exists());
+        assert!(super::credentials(&d, "alice", "two\nlines", "correct horse", false).is_err());
+        // names are counted in characters, not bytes: 80 two-byte letters pass, 81 do not; nothing is cut or changed
+        for name in ["Zoë O’Brien-Núñez", "D'Arcy O'Neil", "李小龍", &"é".repeat(80)] {
+            super::credentials(&d, "alice", name, "correct horse", false).unwrap();
+            assert_eq!(fs::read_to_string(d.join("fullname")).unwrap(), format!("{name}\n"));
+        }
+        assert!(super::credentials(&d, "alice", &"é".repeat(81), "correct horse", false).is_err());
+        // spaces around the name are not part of it
+        super::credentials(&d, "alice", "  Ada Lovelace ", "correct horse", false).unwrap();
+        assert_eq!(fs::read_to_string(d.join("fullname")).unwrap(), "Ada Lovelace\n");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -414,7 +570,10 @@ mod tests {
         let ll = "Library/Preferences/com.apple.loginwindow.plist";
         for autologin in [false, true] {
             let (account, pay, tree) = (work.join(format!("account-{autologin}")), work.join(format!("pay-{autologin}")), work.join(format!("tree-{autologin}")));
-            credentials(&account, "mallory", "correct horse", autologin).unwrap();
+            // one of the two accounts has a full name: it must reach the record the login window reads
+            // with an accent, an apostrophe and a letter outside Latin-1, which the record must keep as they are
+            let full = if autologin { "" } else { "Zoë O’Brien-Núñez Šimić" };
+            credentials(&account, "mallory", full, "correct horse", autologin).unwrap();
             assert_eq!(fs::read_to_string(account.join("user")).unwrap(), "mallory\n");
             assert!(!fs::read_to_string(account.join("shd.b64")).unwrap().is_empty());
             assert_eq!(account.join("kcpassword").exists(), autologin);
@@ -461,9 +620,14 @@ mod tests {
             assert!(!tree.join("Applications/Anathema.app/Contents/_CodeSignature").exists());
             let info = fs::read_to_string(tree.join("Library/Anathema/install.json")).unwrap();
             assert!(info.contains(r#""build": "0123abcd""#), "{info}");
+            // 0.2.0 and up: installs whose AnathemaAMFI takes over the AMFI interface, which later loader updates need
+            assert!(info.contains(r#""system": "0.2.0""#) && info.contains(r#""kexts": "0.2.0""#), "{info}");
 
             // the record carries the PBKDF2 blob of exactly this password and salt
             let rec = Value::from_file(tree.join("private/var/db/dslocal/nodes/Default/users/mallory.plist")).unwrap();
+            let text = |k: &str| rec.as_dictionary().unwrap().get(k).unwrap().as_array().unwrap()[0].as_string().unwrap().to_string();
+            assert_eq!(text("name"), "mallory");
+            assert_eq!(text("realname"), if full.is_empty() { "mallory" } else { full }, "the login window's name");
             let shd = rec.as_dictionary().unwrap().get("ShadowHashData").unwrap().as_array().unwrap()[0].as_data().unwrap().to_vec();
             let shd = Value::from_reader(std::io::Cursor::new(shd)).unwrap();
             let p = shd.as_dictionary().unwrap().get("SALTED-SHA512-PBKDF2").unwrap().as_dictionary().unwrap();
