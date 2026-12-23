@@ -25,7 +25,10 @@ pub fn unfinished_triple(parts: &[Part], table: &str) -> Option<Vec<usize>> {
     let ours = |p: &Part, name: &str, kind: &str, fs: &[&str]| p.name == name && p.kind == kind && fs.contains(&p.fs.as_str());
     let esps: Vec<usize> = parts.iter().enumerate().filter(|(_, p)| p.pending && ours(p, crate::gpt::NAME_ESP, "EFI system", &["FAT32"])).map(|(i, _)| i).collect();
     let macs: Vec<usize> = parts.iter().enumerate().filter(|(_, p)| ours(p, crate::gpt::NAME_MACOS, "APFS", &["", "APFS"])).map(|(i, _)| i).collect();
-    if esps.len() == 1 && macs.len() == 1 && parts.iter().filter(|p| p.pending).count() == 1 {
+    // on a drive with other things the two have to stand next to each other, as they are made: a waiting boot partition
+    // left on its own must not be paired with the macOS of a finished installation
+    let pair = |e: usize, m: usize| parts.len() == 2 || parts[e].start + parts[e].size == parts[m].start;
+    if esps.len() == 1 && macs.len() == 1 && parts.iter().filter(|p| p.pending).count() == 1 && pair(esps[0], macs[0]) {
         return Some(vec![esps[0], macs[0]]);
     }
     None
@@ -279,6 +282,8 @@ pub enum Refusal {
     NoSerial,
     /// a USB drive whose serial number another attached drive has too
     SameSerial,
+    /// one member of a RAID, a cache or a volume that goes on on other drives (`group.rs`): erasing it destroys those too
+    Group,
     /// a USB drive that already holds something: only an empty one is offered as a target
     UsbNotEmpty,
 }
@@ -303,6 +308,14 @@ pub struct Disk {
     pub loader: bool,
     /// no partitions, but not zeros either: a whole-drive encrypted volume, or a drive whose start was damaged
     pub unrecognised: bool,
+    /// the drive's own id in its table (GPT) or its signature (MBR), empty without one: two drives with the same one are
+    /// copies of each other
+    pub guid: String,
+}
+
+/// The other drives here that are a copy of this one, or that it is a copy of.
+pub fn copies<'a>(all: &'a [Disk], d: &Disk) -> Vec<&'a Disk> {
+    all.iter().filter(|o| o.id != d.id && !d.guid.is_empty() && o.guid == d.guid).collect()
 }
 
 /// What the PC's firmware was told about the new system when the installation ended.
@@ -316,14 +329,129 @@ pub enum BootEntry {
     None { why: String },
 }
 
+/// The installer only asks for one start of macOS (BootNext), but the drive now has a start-up file of its own, so a
+/// firmware that puts this drive ahead may open macOS from then on. Said after a whole-drive installation, where the
+/// other system is on another drive, and after one beside it on the same drive.
+pub const AFTER_WHOLE: &str = "After this, your PC may start macOS first. To keep your other system as the default, put its drive first in the BIOS boot order.";
+pub const AFTER_BESIDE: &str = "After this, your PC may start macOS first. To keep your other system as the default, put it first in the BIOS boot order.";
+
 /// What the Done screen says after an installation beside another system: only what the firmware really took.
 pub fn after_beside_text(entry: Option<&BootEntry>) -> String {
     let kept = "Everything else on the drive was left as it was.";
+    let first = AFTER_BESIDE;
     match entry {
-        Some(BootEntry::Listed { .. }) => format!("{kept} macOS starts now. Later, pick it in your PC’s boot menu. The PC keeps starting what it always did."),
-        Some(BootEntry::OnceOnly { .. }) => format!("{kept} macOS starts now, this one time. After that the PC starts what it always did. The installer couldn’t safely add macOS to this PC’s boot menu, so it may be missing there: press the boot-menu key as the PC starts (F12 on most PCs) and choose “Anathema” if it is listed. If it isn’t, add a boot entry for this drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord."),
-        _ => format!("{kept} The installer couldn’t tell this PC to open macOS, so it starts what it always did. To open macOS, press the boot-menu key as the PC starts (F12 on most PCs) and look for this drive; if that opens the other system, add a boot entry for the drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord."),
+        Some(BootEntry::Listed { .. }) => format!("{kept} macOS starts now. Later, pick it in your PC’s boot menu (F12 on most PCs). {first}"),
+        Some(BootEntry::OnceOnly { .. }) => format!("{kept} macOS starts now, this one time. The installer couldn’t safely add macOS to this PC’s boot menu, so it may be missing there: press the boot-menu key as the PC starts (F12 on most PCs) and choose “Anathema” if it is listed. If it isn’t, add a boot entry for this drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord. {first}"),
+        _ => format!("{kept} The installer couldn’t tell this PC to open macOS. To open macOS, press the boot-menu key as the PC starts (F12 on most PCs) and look for this drive; if that opens the other system, add a boot entry for the drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord. {first}"),
     }
+}
+
+/// Another system in this PC, as far as it can be told: by its loader file, which is there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum OtherSystem {
+    #[default]
+    Looking,
+    None,
+    /// "Windows on Samsung SSD 870"
+    Named { name: String, on: String },
+    /// something that may be a system, and nothing that says what it is
+    Unclear { on: String, old: bool },
+}
+
+/// Which system starts when the PC is turned on: the person's choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum Start {
+    #[default]
+    Other,
+    MacOs,
+}
+
+/// What the PC kept of that choice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Outcome {
+    pub other: String,
+    pub asked: Start,
+    /// read back from the firmware
+    pub kept: bool,
+    /// `other` is a drive, not a system: one that could not be read, or with an old kind of system the menu can't start
+    pub unread: bool,
+    pub old: bool,
+}
+
+/// The key that opens the boot menu, by the maker the PC names itself.
+pub fn boot_menu_key(vendor: &str) -> Option<&'static str> {
+    let v = vendor.to_lowercase();
+    [("hewlett", "Esc, then F9"), ("hp", "Esc, then F9"), ("dell", "F12"), ("lenovo", "F12"), ("asrock", "F11"), ("asustek", "F8 (Esc on laptops)"), ("asus", "F8 (Esc on laptops)"), ("gigabyte", "F12"), ("micro-star", "F11"), ("msi", "F11"), ("acer", "F12"), ("intel", "F10")]
+        .iter()
+        .find(|(n, _)| v.split(|c: char| !c.is_alphanumeric() && c != '-').any(|w| w == *n) || v.starts_with(n) && n.len() > 3)
+        .map(|(_, k)| *k)
+}
+
+/// "press F12 as the PC starts", or the keys most PCs use when the maker is not one we know.
+pub fn press_key(vendor: &str) -> String {
+    match boot_menu_key(vendor) {
+        Some(k) => format!("press {k} as the PC starts"),
+        None => "press the boot-menu key as the PC starts (F12 on most PCs; F8, F9, F11 or Esc on others)".into(),
+    }
+}
+
+const FROM_FILE: &str = "Not listed there? Use “boot from file” in the BIOS and pick \\EFI\\Anathema\\BOOTX64.EFI on the “Anathema EFI” partition.";
+
+/// Said only when macOS is chosen to start: some boards go by their drive list, whatever the boot order says.
+pub fn anyway_line(other: &str) -> String {
+    format!("If your PC starts {other} anyway, put the drive with macOS first in the BIOS, or choose it in the boot menu (F12 on most PCs).")
+}
+
+/// Said where the menu has nothing of the other drive to start. `old`: it was read, and holds an old (MBR) system.
+pub fn unread_line(on: &str, old: bool) -> String {
+    if old {
+        format!("{on} has an older kind of system that Anathema’s menu can’t start. You can still choose it in the boot menu.")
+    } else {
+        format!("{on} couldn’t be read. A system on it can still be chosen in the boot menu.")
+    }
+}
+
+/// What the Done screen says about starting the two systems: only what the PC kept.
+pub fn start_text(o: &Outcome, vendor: &str) -> String {
+    let key = press_key(vendor);
+    if o.unread {
+        let then = match o.asked {
+            Start::Other => "its own menu then waits for you",
+            Start::MacOs => "macOS then starts by itself",
+        };
+        return format!("{} To open the boot menu, {key}. For macOS choose “Anathema” there; {then}. {FROM_FILE}", unread_line(&o.other, o.old));
+    }
+    let other = &o.other;
+    match (o.kept, o.asked) {
+        (true, Start::Other) => format!("The boot order is set so that {other} starts when you turn on this PC. For macOS, {key} and choose “Anathema”. {FROM_FILE} If macOS starts by itself all the same, start this installer again and choose “Change which system starts first”."),
+        (true, Start::MacOs) => format!("The boot order is set so that macOS starts when you turn on this PC. For {other}, {key} and choose it. {FROM_FILE} {}", anyway_line(other)),
+        (false, _) => format!("This PC did not keep the boot order, so which system starts is not certain. Set it in the BIOS boot order. To pick one at start, {key}. {FROM_FILE}"),
+    }
+}
+
+/// "Change which system starts first", or the way back: what was found and can be done.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BootMovePlan {
+    /// our loader is at its own path already, so the drive can be let start by itself again
+    pub can_go_back: bool,
+    /// the other system, when there is one to choose against
+    pub other: Option<String>,
+    /// a drive the menu has nothing to start on, and whether it was read
+    pub unclear: Option<(String, bool)>,
+    pub found: Vec<String>,
+    /// the boot list in plain words
+    pub list: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum BootMove {
+    #[default]
+    Idle,
+    Looking,
+    Plan(BootMovePlan),
+    Working,
+    Done(String),
+    Failed(String),
 }
 
 /// Where an installation goes on the chosen drive.
@@ -344,9 +472,13 @@ pub struct Region {
     pub partition: Option<u32>,
 }
 
-/// The smallest stretch of free space an installation fits in: boot partition, the smallest macOS, the build area and
-/// a little to spare.
-pub const REGION_MIN: u64 = ESP_SIZE + MACOS_MIN + SCRATCH_SIZE + GIB;
+/// The space an installation needs, in bytes: on a drive that is erased for it (`whole_drive`), or as free space or an
+/// empty partition on a drive that keeps other things. A place is big enough exactly when its size is at least this.
+/// This is the one place that knows: screens, checks and texts ask here.
+pub const fn space_needed(whole_drive: bool) -> u64 {
+    // the partitions start on a megabyte; a whole drive also holds the partition table twice
+    ESP_SIZE + MACOS_MIN + if whole_drive { 4 * MIB } else { 2 * MIB }
+}
 
 /// The first and last sector the table itself leaves usable on a disk of this size (GPT, 128 entries).
 fn usable_bytes(size: u64) -> (u64, u64) {
@@ -369,26 +501,37 @@ impl Disk {
         if self.table != "GPT" || self.beside_refusal().is_some() || !matches!(self.bus, Bus::Nvme | Bus::Sata) {
             return vec![];
         }
-        let (lo_limit, hi_limit) = usable_bytes(self.size);
-        let mut parts: Vec<&Part> = self.parts.iter().collect();
-        parts.sort_by_key(|p| p.start);
-        let mut out = vec![];
-        let mut cur = lo_limit;
-        let end_mark = Part { number: 0, start: hi_limit, size: 0, kind: String::new(), name: String::new(), fs: String::new(), label: String::new(), reserved: false, blank: false, pending: false };
-        for p in parts.iter().copied().chain(std::iter::once(&end_mark)) {
-            let lo = cur.div_ceil(MIB) * MIB;
-            let hi = p.start.min(hi_limit) / MIB * MIB;
-            if hi > lo && hi - lo >= REGION_MIN {
-                out.push(Region { start: lo, size: hi - lo, partition: None });
-            }
-            cur = cur.max(p.start + p.size);
-        }
+        let mut out: Vec<Region> = self.gaps().filter(|(_, size)| *size >= space_needed(false)).map(|(start, size)| Region { start, size, partition: None }).collect();
         for p in &self.parts {
-            if !p.reserved && p.blank && p.size >= REGION_MIN && p.number > 0 {
+            if !p.reserved && p.blank && p.size >= space_needed(false) && p.number > 0 {
                 out.push(Region { start: p.start, size: p.size, partition: Some(p.number) });
             }
         }
         out
+    }
+
+    /// The stretches between and behind the partitions, (start, size) on 1 MiB boundaries, however small.
+    fn gaps(&self) -> impl Iterator<Item = (u64, u64)> {
+        let (mut cur, hi_limit) = usable_bytes(self.size);
+        let mut parts: Vec<(u64, u64)> = self.parts.iter().map(|p| (p.start, p.start + p.size)).collect();
+        parts.push((hi_limit, hi_limit));
+        parts.sort();
+        parts.into_iter().filter_map(move |(start, end)| {
+            let (lo, hi) = (cur.div_ceil(MIB) * MIB, start.min(hi_limit) / MIB * MIB);
+            cur = cur.max(end);
+            (hi > lo).then(|| (lo, hi - lo))
+        })
+    }
+
+    /// On a drive that could take macOS beside what it has, but for the room: what to say about it. Without this the only
+    /// choice shown is to erase the drive, and nothing tells how little may be missing.
+    pub fn too_little_free(&self) -> Option<String> {
+        if self.table != "GPT" || self.parts.is_empty() || self.beside_refusal().is_some() || !matches!(self.bus, Bus::Nvme | Bus::Sata) || !self.regions().is_empty() || self.is_unfinished() || self.stopped_beside() {
+            return None;
+        }
+        let largest = self.gaps().map(|g| g.1).max().unwrap_or(0) / GB;
+        let there = if largest == 0 { "It has none".to_string() } else { format!("Its largest free piece is {largest} GB") };
+        Some(format!("To keep what is on this drive, macOS needs {} of free space in one piece. {there}.", room_text(false)))
     }
 
     /// What stays exactly as it is when installing into `region`: every partition but the one being replaced.
@@ -496,68 +639,72 @@ impl Disk {
     }
 }
 
-/// Sizes of what the installer puts on the target (tools/m27/online/installer.py measured them).
+/// Sizes of what the installer puts on the target.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Layout {
     pub esp: u64,
+    /// what macOS has in the end
     pub macos: u64,
+    /// the build area: the last part of `macos` while installing, not beside it. The volume is written in front of it,
+    /// and at the end its room is macOS's free space.
     pub scratch: u64,
 }
 
 /// 512 MiB: continuing an interrupted installation needs a temporary loader and installer on it, and with the Wi-Fi
 /// pack 200 MiB left about 36 MB (destinal's review of the shared layout). The text installer follows after beta1.
 pub const ESP_SIZE: u64 = 512 * MIB;
-pub const MACOS_MIN: u64 = 40 * GIB;
+/// Room in front of the build area for the finished volume and what the core puts there on the way: with 26C62 it wrote
+/// 28.4 GiB there, 24.7 GiB of them the volume. (When it is less the core puts more into the build area.)
+pub const VOLUME_ROOM: u64 = 30 * GIB;
+/// The smallest build area. A full 26C62 install used 14.2 GiB of it at most, while unpacking: 9.1 GiB of download, a
+/// decrypted image of 1.5 GiB and 3.6 GiB of unpacked programs (`--store target`, 2026-12-22). The rest, a fifth, is for the
+/// file system and for a later macOS that is larger.
+pub const SCRATCH_MIN: u64 = 18 * GIB;
+/// More than this the build area never gets: the most any engine used was 52.4 GiB (#351, before `--store target`).
+pub const SCRATCH_MAX: u64 = 64 * GIB;
+pub const MACOS_MIN: u64 = VOLUME_ROOM + SCRATCH_MIN;
 pub const MACOS_MAX: u64 = 512 * GIB;
-/// The build area. With the core writing the volume straight onto its partition, main's engine peaked at 52.4 GiB
-/// (the e2e of #351, 2026-12-19); 64 GiB leaves 18 % for the file system's own needs and room to be wrong, and a
-/// drive sold as 120 GB still fits. (An engine with the later fast-install commits peaked at 39.6 GiB.)
-pub const SCRATCH_SIZE: u64 = 64 * GIB;
-pub const DISK_MIN: u64 = ESP_SIZE + MACOS_MIN + SCRATCH_SIZE + 2 * GIB;
 
-/// The most macOS can get on a drive of this size: everything but the boot partition and the build area.
-pub fn macos_room(disk_size: u64) -> Option<u64> {
-    if disk_size < DISK_MIN {
-        return None;
+impl Layout {
+    /// `macos` bytes for macOS; the build area gets what the volume does not need of it.
+    fn of(macos: u64) -> Option<Layout> {
+        (macos >= MACOS_MIN).then(|| Layout { esp: ESP_SIZE, macos, scratch: (macos - VOLUME_ROOM).min(SCRATCH_MAX) })
     }
-    Some(((disk_size - ESP_SIZE - SCRATCH_SIZE - 4 * MIB) / GIB * GIB).min(MACOS_MAX))
+}
+
+/// The most macOS can get on a drive of this size: everything but the boot partition.
+pub fn macos_room(disk_size: u64) -> Option<u64> {
+    (disk_size >= space_needed(true)).then(|| ((disk_size - ESP_SIZE - 4 * MIB) / GIB * GIB).min(MACOS_MAX))
 }
 
 /// What macOS gets when the user does not say: about half of what fits, never under 64 GiB (when that fits) and
 /// never over 256 GiB, so a second system has room on a large drive and macOS has room on a small one.
+fn default_in(room: u64) -> u64 {
+    (room / 2 / GIB * GIB).clamp((64 * GIB).min(room), (256 * GIB).min(room))
+}
+
 pub fn macos_default(disk_size: u64) -> Option<u64> {
-    let room = macos_room(disk_size)?;
-    Some((room / 2 / GIB * GIB).clamp((64 * GIB).min(room), (256 * GIB).min(room)))
+    macos_room(disk_size).map(default_in)
 }
 
-/// The layout with macOS at `macos` bytes (the default when None). The build area is whatever is left behind it.
+fn layout_within(room: u64, macos: Option<u64>) -> Option<Layout> {
+    let macos = macos.unwrap_or(default_in(room)) / GIB * GIB;
+    if macos > room { None } else { Layout::of(macos) }
+}
+
+/// The layout with macOS at `macos` bytes (the default when None).
 pub fn layout_with(disk_size: u64, macos: Option<u64>) -> Option<Layout> {
-    let room = macos_room(disk_size)?;
-    let macos = macos.or_else(|| macos_default(disk_size))? / GIB * GIB;
-    if macos < MACOS_MIN || macos > room {
-        return None;
-    }
-    Some(Layout { esp: ESP_SIZE, macos, scratch: disk_size - ESP_SIZE - macos - 4 * MIB })
+    layout_within(macos_room(disk_size)?, macos)
 }
 
-/// The layout inside a stretch of `size` bytes of a drive that keeps other things (the room is the stretch itself, and
-/// the table needs no margin there). `macos` as for `layout_with`.
+/// The layout inside a stretch of `size` bytes of a drive that keeps other things. `macos` as for `layout_with`.
 pub fn layout_beside(size: u64, macos: Option<u64>) -> Option<Layout> {
-    if size < REGION_MIN {
-        return None;
-    }
-    let room = ((size - ESP_SIZE - SCRATCH_SIZE) / GIB * GIB).min(MACOS_MAX);
-    let default = (room / 2 / GIB * GIB).clamp((64 * GIB).min(room), (256 * GIB).min(room));
-    let macos = macos.unwrap_or(default) / GIB * GIB;
-    if !(MACOS_MIN..=room).contains(&macos) {
-        return None;
-    }
-    Some(Layout { esp: ESP_SIZE, macos, scratch: size - ESP_SIZE - macos })
+    layout_within(macos_room_beside(size)?, macos)
 }
 
 /// The most macOS can get in a stretch of this size.
 pub fn macos_room_beside(size: u64) -> Option<u64> {
-    (size >= REGION_MIN).then(|| ((size - ESP_SIZE - SCRATCH_SIZE) / GIB * GIB).min(MACOS_MAX))
+    (size >= space_needed(false)).then(|| ((size - ESP_SIZE - 2 * MIB) / GIB * GIB).min(MACOS_MAX))
 }
 
 pub fn layout_for(disk_size: u64) -> Option<Layout> {
@@ -671,6 +818,7 @@ pub struct Stage {
     pub secs: f64,
     /// seconds it is still expected to take
     pub left: f64,
+    /// what holds this stage up (`backend::NO_NET`), empty when nothing does
     pub note: String,
 }
 
@@ -702,6 +850,8 @@ pub struct Install {
     pub eta: Option<f64>,
     /// true while the estimate rests on typical numbers rather than this PC's
     pub eta_rough: bool,
+    /// What the screen says about the time left in the running step, when there is something sure to say.
+    pub step_time: Option<String>,
     pub fraction: f32,
     /// the download is done (or far enough) and the account is still missing
     pub waiting_for_account: bool,
@@ -722,11 +872,14 @@ pub struct Install {
     pub log_copy: Option<Result<String, String>>,
     /// what the firmware was told about the new system (None: nothing was tried, as for a USB drive)
     pub boot_entry: Option<BootEntry>,
+    /// what the person chose, when another system was found, and what the PC kept of it
+    pub start: Start,
+    pub outcome: Option<Outcome>,
 }
 
 impl Default for Install {
     fn default() -> Self {
-        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), full_name: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None, place: Place::Whole, log_copy: None, boot_entry: None }
+        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, step_time: None, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), full_name: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None, place: Place::Whole, log_copy: None, boot_entry: None, start: Start::Other, outcome: None }
     }
 }
 
@@ -787,6 +940,10 @@ pub enum StartOver {
 // ---- everything ------------------------------------------------------------------------------------------
 pub struct State {
     pub start_over: StartOver,
+    pub boot_move: BootMove,
+    pub other: OtherSystem,
+    /// the maker the PC names itself, for the boot menu key
+    pub vendor: String,
     /// The drives this installer may have written to since it started. A drive is in here before the first step that
     /// could write, and goes out again only when it is known that nothing was written. Every sentence about whether a
     /// drive was erased asks this list.
@@ -799,6 +956,8 @@ pub struct State {
     pub install: Install,
     pub translator: Translator,
     pub versions: Versions,
+    /// The installer's USB drive, when it holds a copy of macOS: nothing has to be downloaded.
+    pub media: Option<std::path::PathBuf>,
     pub log: Log,
     /// raw events of the core, as the debug port relays them
     pub events: VecDeque<(u64, String)>,
@@ -807,7 +966,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { start_over: StartOver::Idle, written: vec![], net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), log: Log::default(), events: VecDeque::new(), next_event: 0 }
+        State { start_over: StartOver::Idle, boot_move: BootMove::Idle, other: OtherSystem::Looking, vendor: String::new(), written: vec![], net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), media: None, log: Log::default(), events: VecDeque::new(), next_event: 0 }
     }
 }
 
@@ -815,7 +974,7 @@ impl Default for State {
 pub fn smallest_drive_gb() -> u64 {
     const SOLD: [u64; 9] = [32, 64, 120, 128, 240, 250, 256, 480, 500];
     // a drive sold as N GB holds a little less than N * 10^9 bytes once it is formatted; 2 % covers that
-    SOLD.iter().copied().find(|gb| gb * 1_000_000_000 * 98 / 100 >= DISK_MIN).unwrap_or(512)
+    SOLD.iter().copied().find(|gb| gb * 1_000_000_000 * 98 / 100 >= space_needed(true)).unwrap_or(512)
 }
 
 pub fn human_size(bytes: u64) -> String {
@@ -830,6 +989,13 @@ pub fn human_size(bytes: u64) -> String {
     } else {
         format!("{:.0} KB", (b / 1e3).max(1.0))
     }
+}
+
+const GB: u64 = 1_000_000_000;
+
+/// `space_needed` for people, rounded up: whoever makes exactly that much room must have enough.
+pub fn room_text(whole_drive: bool) -> String {
+    format!("{} GB", space_needed(whole_drive).div_ceil(GB))
 }
 
 /// "about 40 minutes", "about 1 hour 10 minutes", "less than a minute": never falsely exact.
@@ -864,15 +1030,31 @@ pub fn exact_duration(secs: f64) -> String {
 mod size_tests {
     use super::*;
 
-    /// The numbers the user is told: a drive sold as 120 GB (120,034,123,776 bytes is the usual one) is enough, and
-    /// the build area holds main's measured peak with room to spare.
+    /// What the user is told: a drive sold as 64 GB is enough, or about 52 GB (48.5 GiB) of free space.
     #[test]
-    fn a_120_gb_drive_is_enough_and_the_build_area_has_a_margin() {
-        assert_eq!(smallest_drive_gb(), 120);
-        assert!(macos_room(120_034_123_776).is_some_and(|m| m >= MACOS_MIN));
-        assert!(macos_room(100 * 1_000_000_000).is_none());
-        let peak = 524 * GIB / 10; // 52.4 GiB
-        assert!(SCRATCH_SIZE * 85 / 100 >= peak, "the build area keeps 15 % above the measured peak");
+    fn a_64_gb_drive_or_52_gb_of_free_space_is_enough() {
+        assert_eq!(smallest_drive_gb(), 64);
+        assert!(macos_room(64_023_257_088).is_some_and(|m| m >= MACOS_MIN));
+        assert!(macos_room(50 * 1_000_000_000).is_none());
+        assert!(space_needed(false) <= 50 * GIB);
+        for whole in [true, false] {
+            let need = space_needed(whole);
+            let layout = |size| if whole { layout_with(size, None) } else { layout_beside(size, None) };
+            assert!(layout(need).is_some(), "exactly the minimum is enough");
+            assert!(layout(need - 1).is_none(), "a byte less is not");
+        }
+    }
+
+    /// The build area lies inside macOS's space, always leaves the volume its room, and never gets less than it needs.
+    #[test]
+    fn the_build_area_and_the_volume_both_fit() {
+        for gib in 48..=512 {
+            let l = layout_beside(600 * GIB, Some(gib * GIB)).unwrap();
+            assert_eq!(l.macos, gib * GIB);
+            assert!(l.scratch >= SCRATCH_MIN && l.scratch <= SCRATCH_MAX, "{gib}");
+            assert!(l.macos - l.scratch >= VOLUME_ROOM, "{gib}");
+        }
+        assert!(layout_beside(600 * GIB, Some(MACOS_MIN - GIB)).is_none());
     }
 }
 
@@ -1000,8 +1182,25 @@ pub fn log_file_name(unix_secs: u64, reason: &str) -> String {
 mod place_tests {
     use super::*;
 
+    #[test]
+    fn a_drive_with_too_little_free_space_says_how_much_is_missing() {
+        let free = |bytes: u64| {
+            let used = Part { number: 1, start: MIB, size: 100 * GIB, kind: "Linux filesystem".into(), name: String::new(), fs: "ext4".into(), label: String::new(), reserved: false, blank: false, pending: false };
+            gpt_disk(vec![used], 100 * GIB + MIB + bytes + MIB)
+        };
+        assert_eq!(free(space_needed(false)).too_little_free(), None);
+        assert_eq!(free(space_needed(false)).regions().len(), 1);
+        let short = free(space_needed(false) - 100 * MIB);
+        assert!(short.regions().is_empty());
+        assert_eq!(short.too_little_free().unwrap(), "To keep what is on this drive, macOS needs 53 GB of free space in one piece. Its largest free piece is 51 GB.");
+        assert!(free(0).too_little_free().unwrap().ends_with("It has none."));
+        // somebody who makes the room that is asked for has enough
+        assert!(!free(53 * GB / MIB * MIB).regions().is_empty());
+        assert_eq!(gpt_disk(vec![], 600 * GIB).too_little_free(), None, "an empty drive has nothing to keep");
+    }
+
     fn gpt_disk(parts: Vec<Part>, size: u64) -> Disk {
-        Disk { id: "nvme0n1".into(), model: "Test".into(), serial: "S1".into(), size, bus: Bus::Nvme, rotational: false, table: "GPT".into(), parts, systems: vec![], refusal: None, generation: "1".into(), loader: false, unrecognised: false }
+        Disk { id: "nvme0n1".into(), model: "Test".into(), serial: "S1".into(), size, bus: Bus::Nvme, rotational: false, table: "GPT".into(), parts, systems: vec![], refusal: None, generation: "1".into(), loader: false, unrecognised: false, guid: String::new() }
     }
     fn part(number: u32, start_gib: u64, gib: u64, kind: &str, name: &str, fs: &str) -> Part {
         Part { number, start: start_gib * GIB, size: gib * GIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: String::new(), reserved: kind == "EFI system" || kind == "Microsoft reserved" || kind == "Windows recovery", blank: false, pending: false }
@@ -1013,7 +1212,7 @@ mod place_tests {
         let r = d.regions();
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].start, r[0].partition), (100 * GIB, None));
-        assert!(r[0].size >= REGION_MIN && r[0].start + r[0].size <= d.size - 34 * 512);
+        assert!(r[0].size >= space_needed(false) && r[0].start + r[0].size <= d.size - 34 * 512);
         assert_eq!(r[0].start % MIB, 0);
         assert_eq!(r[0].size % MIB, 0);
         assert_eq!(d.kept(&r[0]).len(), 2);
@@ -1021,11 +1220,10 @@ mod place_tests {
 
     #[test]
     fn too_little_free_space_offers_nothing() {
-        // 100 GiB of space left is not enough for 200 MiB + 40 + 64 + 1 GiB
-        let d = gpt_disk(vec![part(1, 0, 400, "Microsoft basic data", "", "NTFS")], 500 * GIB + MIB * 2);
+        let d = gpt_disk(vec![part(1, 0, 452, "Microsoft basic data", "", "NTFS")], 500 * GIB + MIB * 2);
         assert!(d.regions().is_empty());
-        let d = gpt_disk(vec![part(1, 0, 400, "Microsoft basic data", "", "NTFS")], 506 * GIB);
-        assert_eq!(d.regions().len(), 1, "106 GiB free is enough");
+        let d = gpt_disk(vec![part(1, 0, 400, "Microsoft basic data", "", "NTFS")], 449 * GIB);
+        assert_eq!(d.regions().len(), 1, "49 GiB free is enough");
     }
 
     #[test]
@@ -1050,13 +1248,13 @@ mod place_tests {
         let mut d = gpt_disk(base.clone(), 600 * GIB);
         d.bus = Bus::Virtual;
         assert!(d.regions().is_empty(), "the text installer takes nvme and sata only");
-        for r in [Refusal::BootMedium, Refusal::External, Refusal::ReadOnly, Refusal::Sector(4096), Refusal::InUse, Refusal::NoSerial, Refusal::SameSerial] {
+        for r in [Refusal::BootMedium, Refusal::External, Refusal::ReadOnly, Refusal::Sector(4096), Refusal::InUse, Refusal::NoSerial, Refusal::SameSerial, Refusal::Group] {
             let mut d = gpt_disk(base.clone(), 600 * GIB);
             d.refusal = Some(r.clone());
             assert!(d.regions().is_empty(), "{r:?}");
         }
         let mut d = gpt_disk(base, 600 * GIB);
-        d.refusal = Some(Refusal::TooSmall { need: DISK_MIN });
+        d.refusal = Some(Refusal::TooSmall { need: space_needed(true) });
         assert!(!d.regions().is_empty(), "too small to erase and install is judged by free space instead");
     }
 
@@ -1083,13 +1281,13 @@ mod place_tests {
     fn layouts_inside_a_region_leave_no_margin_and_respect_the_minimum() {
         let size = 150 * GIB;
         let l = layout_beside(size, None).unwrap();
-        assert_eq!(l.esp + l.macos + l.scratch, size);
-        assert!(l.scratch >= SCRATCH_SIZE);
+        assert!(l.esp + l.macos < size);
         assert!(l.macos >= MACOS_MIN);
-        assert!(layout_beside(REGION_MIN - MIB, None).is_none());
-        assert_eq!(layout_beside(REGION_MIN, Some(MACOS_MIN)).map(|l| l.macos), Some(MACOS_MIN));
-        assert!(layout_beside(REGION_MIN, Some(MACOS_MIN + 5 * GIB)).is_none(), "more than fits");
-        assert_eq!(macos_room_beside(REGION_MIN), Some(41 * GIB));
+        let min = space_needed(false);
+        assert!(layout_beside(min - MIB, None).is_none());
+        assert_eq!(layout_beside(min, Some(MACOS_MIN)).map(|l| l.macos), Some(MACOS_MIN));
+        assert!(layout_beside(min, Some(MACOS_MIN + GIB)).is_none(), "more than fits");
+        assert_eq!(macos_room_beside(min), Some(MACOS_MIN));
     }
 
     #[test]

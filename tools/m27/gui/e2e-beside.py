@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The parity features of the graphical installer in QEMU: install beside another system, start over, the log on the stick.
 
-    e2e-beside.py STICK.img --out DIR beside      [--license-sha256 HEX] [--size-gib 150]
+    e2e-beside.py STICK.img --out DIR beside      [--license-sha256 HEX] [--size-gib 150 | --free-mib N] [--macos-gib N]
     e2e-beside.py STICK.img --out DIR stop-beside [--license-sha256 HEX]    (stop during the download, then start over)
     e2e-beside.py STICK.img --out DIR stop-whole  [--license-sha256 HEX]    (the same on a blank drive)
     e2e-beside.py STICK.img --out DIR swap-erase  [--license-sha256 HEX]    (another drive, same serial and size, plugged in after the erase question)
@@ -18,8 +18,8 @@ space, through the screens, to the Done screen, copies nothing else, and then pr
   - every old partition (the other system's EFI system partition included) is byte-identical, entry and contents
   - the second drive is byte-identical
   - the new partitions carry our names, and the install log is on the stick under logs/ without the password
-then it starts the drive alone with the firmware settings the installer left (the one-time boot entry) and waits for
-the macOS login window, as e2e.py does.
+then it starts the drive alone with the firmware settings the installer left (the one-time boot entry), logs in, lets
+macOS fill most of its free space, restart by itself and check the file, and compares the other system once more.
 """
 import argparse
 import hashlib
@@ -73,12 +73,15 @@ def make_gpt(path, size, parts, disk_guid=None):
         f.write(bytes(ent) + header(sectors - 1, 1, sectors - 33))
 
 
-def make_other_system(path, gib):
+def make_other_system(path, gib, free_mib=None):
     """A drive somebody else's PC starts from: an EFI system partition with a boot loader file, a Linux partition with
     data in it (ext4's magic number and random data in several places), and the rest free."""
     size = gib << 30
     esp = (2048, 2048 + (300 << 20) // 512 - 1)
     root = (esp[1] + 1, esp[1] + (16 << 30) // 512)
+    if free_mib:
+        # exactly this much free behind the last partition, on whole megabytes, and the backup table after it
+        size = (root[1] + 1) * 512 + (free_mib << 20) + (1 << 20)
     make_gpt(path, size, [(ESP_T, *esp, "EFI System Partition"), (LINUX_T, *root, "root")])
     fat = f"{path}@@{esp[0] * 512}"
     subprocess.run(["mformat", "-i", fat, "-F", "-T", str((esp[1] - esp[0] + 1)), "-v", "OTHEROS", "::"], check=True, env=ENV)
@@ -216,8 +219,10 @@ class Run:
         subprocess.run(["mcopy", "-o", "-i", f"{self.stick}@@1048576", str(line), "::anathema/cmdline.txt"], check=True, env=ENV)
         line.unlink()
         disks = ["-drive", f"if=none,id=stick,format=raw,file={self.stick}", "-device", "usb-storage,bus=xhci.0,drive=stick,bootindex=0"]
+        # a hard disk: every megabyte or smaller piece costs one of its few operations a second
+        slow = ",throttling.bps-total=100000000,throttling.iops-total=200,throttling.iops-size=1048576" if a.slow else ""
         for i, (file, serial, *hot) in enumerate(drives):
-            disks += ["-drive", f"if=none,id=d{i},format=raw,file={file},discard=unmap,detect-zeroes=unmap,cache=none,aio=native"]
+            disks += ["-drive", f"if=none,id=d{i},format=raw,file={file},discard=unmap,detect-zeroes=unmap,cache=none,aio=native" + slow]
             if hot:
                 # on a SCSI controller, so that QMP can unplug it and plug another drive in its place
                 disks += ["-device", "virtio-scsi-pci,id=scsi0", "-device", f"scsi-hd,id=nv{i},bus=scsi0.0,serial={serial},drive=d{i}"]
@@ -294,10 +299,52 @@ def region_tick(d, word):
     return next(w for w in d.widgets() if w["kind"] in ("tick", "check", "choice", "radio") and word in w["label"])
 
 
+def choose_beside(run):
+    """Picks the drive with the other system and its free space, and answers the question."""
+    d = run.d
+    run.pick_drive("OTHEROS000001")
+    tick = next(w for w in d.widgets() if "free space" in w["label"])
+    d.click(x=tick["x"] + 12, y=tick["y"] + tick["h"] / 2)
+    time.sleep(1)
+    d.click("Install…")
+    time.sleep(2.8)
+    d.click("Install next to it")
+
+
+def cut_while(a, drives, stage, password):
+    """An installation that ends with the PC losing its power half a minute into `stage`."""
+    run = Run(a, "cut", drives)
+    try:
+        run.to_disk_screen()
+        choose_beside(run)
+        run.account(password)
+        run.d.wait(test=lambda s: s["install"]["failure"] or any(x["id"] == stage and x["state"] == "Active" for x in s["install"]["stages"]), timeout=7200)
+        time.sleep(30)
+        run.shot("before-the-cut")
+        run.proc.kill()
+        run.proc.wait()
+    finally:
+        run.finish()
+
+
+def start_over(run):
+    d = run.d
+    run.shot("disk-unfinished")
+    d.click("Start over…")
+    time.sleep(2.8)
+    run.shot("start-over-question")
+    d.click("Erase it")
+    d.wait(test=lambda s: s["ui"]["dialog"] == "StartOver" and any(w["label"].startswith("Done") or w["label"] == "Close" for w in d.widgets()), timeout=180)
+    time.sleep(1)
+    run.shot("start-over-done")
+    d.click("Close")
+    time.sleep(1)
+
+
 def beside(a):
     out = a.out
     other, bystander = out / "other.raw", out / "bystander.raw"
-    parts = make_other_system(other, a.size_gib)
+    parts = make_other_system(other, a.size_gib, a.free_mib)
     e2e.make_bystander(bystander, a.size_gib)
     before = {"sector0": sha_range(other, 0, 0), "parts": [sha_range(other, *p) for p in parts], "table": read_table(other),
               "bystander": digest_whole(bystander), "whole": digest_whole(other)}
@@ -306,11 +353,21 @@ def beside(a):
     pwf = out / "password"
     pwf.touch(mode=0o600)
     pwf.write_text(password + "\n")
-    run = Run(a, "install", [(other, "OTHEROS000001"), (bystander, "BYSTANDER0001")])
-    d = run.d
+    drives = [(other, "OTHEROS000001"), (bystander, "BYSTANDER0001")]
     result = {"ok": False}
+    if a.cut_first:
+        cut_while(a, drives, a.cut_first, password)
+        result["table_after_cut"] = entry_names(other)
+    run = Run(a, "install", drives)
+    d = run.d
     try:
         run.to_disk_screen()
+        if a.cut_first:
+            start_over(run)
+            t = read_table(other)
+            result["start over gave the old table back"] = t == before["table"]
+            if t != before["table"]:
+                raise SystemExit(f"after \"Start over\" the table is not the old one: {t}")
         st = d.state()
         offered = {x["serial"]: x["refusal"] for x in st["disks"]}
         result["offered"] = offered
@@ -366,6 +423,7 @@ def beside(a):
         "old Linux partition identical": after["parts"][1] == before["parts"][1],
         "bystander identical": after["bystander"] == before["bystander"],
         "our partitions present": [e[4] for e in ents1[2:]] == ["Anathema EFI", "Anathema macOS"] or [e[4] for e in ents1[2:]] == ["Anathema EFI", "Anathema macOS", "Anathema build"],
+        "macOS has its whole space, the build area's included": len(ents1) == 4 and ents1[3][3] - ents1[3][2] + 1 >= (a.macos_gib << 30) // 512,
         "nothing before or between old partitions moved": all(e1[2:4] == e0[2:4] for e0, e1 in zip(ents0, ents1)),
     }
     # the log on the stick: what is there, and no password in it
@@ -387,53 +445,20 @@ def beside(a):
     if not all(checks.values()) or not result["ok"]:
         raise SystemExit("BESIDE RUN FAILED: " + json.dumps({k: v for k, v in checks.items() if not v}))
     if not a.skip_boot:
-        boot_other(a, other, bystander=None, password=password, vars_from=out / "firmware-vars-after-install.fd")
+        # twice, the second time after macOS restarted by itself; the first fills most of the free space, the old build area with it
+        e2e.use_disk(out / "use.img", password, a.use_mib)
+        vars_after = out / "firmware-vars-after-install.fd"
+        first = e2e.boot(a, out, target=other, vars_from=vars_after, use_path=out / "use.img", menu=True)
+        second = e2e.boot(a, out, "boot2", target=other, vars_from=out / "boot-vars.fd", use_path=out / "use.img", menu=True)
+        used = "WRITTEN" in first["use"] and "KEPT" in second["use"]
+        print("macOS kept what was written before it restarted:", used, flush=True)
     # and the old system's drive once more after the first start of the new one
     final = {"parts": [sha_range(other, *p) for p in parts], "sector0": sha_range(other, 0, 0)}
-    print("after the first start of macOS: old partitions identical:", final["parts"] == before["parts"], "sector 0:", final["sector0"] == before["sector0"], flush=True)
+    print("after macOS was used: old partitions identical:", final["parts"] == before["parts"], "sector 0:", final["sector0"] == before["sector0"], flush=True)
     if final["parts"] != before["parts"] or final["sector0"] != before["sector0"]:
-        raise SystemExit("THE OTHER SYSTEM'S PARTITIONS CHANGED DURING macOS'S FIRST START")
-
-
-def boot_other(a, disk, bystander, password, vars_from):
-    """Start the drive alone with the firmware settings the installer left (its BootNext is in them)."""
-    name = "boot"
-    # e2e.qemu copies the stock OVMF_VARS over the file it names: pass our saved copy in its place
-    stock = argparse.Namespace(ovmf_code=a.ovmf_code, ovmf_vars=str(vars_from))
-    bdir = a.out / name
-    bdir.mkdir(exist_ok=True)
-    disks = ["-drive", f"if=none,id=target,format=raw,file={disk},cache=none,aio=native", "-device", "nvme,serial=OTHEROS000001,drive=target,bootindex=0",
-             "-netdev", "user,id=n0", "-device", "e1000e,netdev=n0"]
-    proc = e2e.qemu(stock, name, a.out, disks, False, a.boot_mem, a.boot_smp, os.getenv("CPU", "Haswell-noTSX,stepping=3"))
-    result = {"login_window_s": None, "desktop_s": None}
-    t0 = time.monotonic()
-    try:
-        q = e2e.Qmp(a.out / (name + "-qmp.sock"))
-        frame = bdir / "frame.ppm"
-        n, steady, typed = 0, 0, None
-        while time.monotonic() - t0 < a.seconds and proc.poll() is None:
-            time.sleep(15)
-            n += 1
-            t = int(time.monotonic() - t0)
-            q.shot(frame, "ppm")
-            m = e2e.looks_like(frame)
-            q.shot(bdir / f"{n:03d}-{t}s.png")
-            print(f"{name} {t:5d} s  brightness {m['brightness']:.0f}  colour {m['colour']:.0f}  top {m['top']:.0f}", flush=True)
-            if typed is None:
-                steady = steady + 1 if 90 < m["brightness"] < 200 and m["colour"] < 12 else 0
-                if steady >= 2:
-                    result["login_window_s"] = t
-                    break
-        log = (bdir / "serial.log").read_bytes() if (bdir / "serial.log").exists() else b""
-        result["serial"] = {"cluster_pageout": log.count(b"cluster_pageout"), "crashed": log.count(b"crashed:"), "panic": log.count(b"panic(cpu")}
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            proc.wait()
-        (a.out / (name + ".json")).write_text(json.dumps(result, indent=1) + "\n")
-    print(json.dumps(result, indent=1), flush=True)
-    if result["login_window_s"] is None:
-        raise SystemExit("the login window was not recognised: look at the screenshots in " + str(bdir))
+        raise SystemExit("THE OTHER SYSTEM'S PARTITIONS CHANGED WHILE macOS WAS USED")
+    if not a.skip_boot and not used:
+        raise SystemExit("macOS did not keep its file: see use.img and the screenshots in boot and boot2")
 
 
 def stop_then_start_over(a, whole, cut=None):
@@ -506,17 +531,8 @@ def stop_then_start_over(a, whole, cut=None):
     run2 = Run(a, "startover", [(target, "OTHEROS000001"), (bystander, "BYSTANDER0001")])
     d = run2.d
     try:
-        st = run2.to_disk_screen()
-        run2.shot("disk-unfinished")
-        d.click("Start over…")
-        time.sleep(2.8)
-        run2.shot("start-over-question")
-        d.click("Erase it")
-        d.wait(test=lambda s: s["ui"]["dialog"] == "StartOver" and any(w["label"].startswith("Done") or w["label"] == "Close" for w in d.widgets()), timeout=180)
-        time.sleep(1)
-        run2.shot("start-over-done")
-        d.click("Close")
-        time.sleep(1)
+        run2.to_disk_screen()
+        start_over(run2)
         run2.shot("disk-after")
         st = d.state()
         result["offered_after"] = [(x["serial"], x["refusal"]) for x in st["disks"]]
@@ -625,12 +641,17 @@ def main():
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--license-sha256", required=True)
     ap.add_argument("--size-gib", type=int, default=150)
+    ap.add_argument("--free-mib", type=int, help="beside: leave exactly this much free on the drive (the minimum is model.rs, space_needed)")
+    ap.add_argument("--macos-gib", type=int, default=48, help="beside: what macOS must have at least in the end")
     ap.add_argument("--mem", type=int, default=6144)
     ap.add_argument("--smp", type=int, default=4)
     ap.add_argument("--boot-mem", type=int, default=6144)
     ap.add_argument("--boot-smp", type=int, default=4)
     ap.add_argument("--seconds", type=int, default=900)
     ap.add_argument("--port", type=int, default=47411)
+    ap.add_argument("--cut-first", metavar="STAGE", help="beside: cut the power in this stage first (extract, translate, volume), then \"Start over\" and install into the same space")
+    ap.add_argument("--slow", action="store_true", help="the installer's drives are as slow as a hard disk (100 MB/s, 200 operations a second)")
+    ap.add_argument("--use-mib", type=int, default=18000, help="beside: how much macOS writes at its first start (18000 fill the build area too, at the smallest size)")
     ap.add_argument("--skip-boot", action="store_true")
     ap.add_argument("--ovmf-code")
     ap.add_argument("--ovmf-vars")
