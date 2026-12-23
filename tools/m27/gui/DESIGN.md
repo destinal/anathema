@@ -13,6 +13,7 @@ window, which says one thing and asks for at most one decision.
 | Step | Headline on the desk | What it says | What it asks | Skipped by itself |
 |---|---|---|---|---|
 | Welcome | macOS 27, on a PC. | what happens, how long, what is erased, that it is early research | keyboard layout (applies at once) | |
+| Welcome, with an unfinished installation on a drive | Pick up where it stopped. | which drive, the steps done and to come, how long the rest usually takes | the account's password, then Carry on; or Start over, or another drive | |
 | Network | Get online. | connected or not, in plain words | only when the cable fails: Wi-Fi, manual IPv4 | yes: a working cable never shows it |
 | Check this PC | Will it run here? | each part with a Works / Partly / Not yet chip | nothing | |
 | License | Apple's terms. | Apple's license text for the build, scrollable | Agree or Disagree (Return does neither) | |
@@ -123,8 +124,8 @@ tools/m27/gui/
   behind `platform::Platform`. `sim` is a pretend PC with scenarios (`--sim net=wifi,fail=aot`), so every state
   of every screen can be reached on a desktop and in tests. `linux` is the boot image.
 - **The core is a subprocess**, as in every other front end: `check`, `fetch` (licence preview, exit 3),
-  `fetch --accept-license --license-sha256`, `build --installed --password-stdin`. The password goes to its
-  stdin and nowhere else.
+  `fetch --accept-license --license-sha256`, `account --password-stdin` (the hash, into RAM), `build --installed --account-ready
+  --password-last`. The password goes to its stdin and nowhere else.
 - **The fake core** takes the same commands and replays streams recorded from real runs (a range fetch of
   10.1 GB and a build, on the owner's PC), at any speed, with failures on request. Apple's licence text is
   replaced by a placeholder in the recordings.
@@ -169,7 +170,7 @@ Kept from the text installer:
 - The licence is shown in full and accepted by the user's own click; its SHA-256 is passed to the download
   (`--license-sha256`), which refuses a licence that changed. Nothing accepts it for them: in automated tests
   the debug client clicks Agree only when the digest equals the one the owner accepted for 26C62.
-- The build area is not encrypted, so an interrupted installation can be carried on. Nothing personal goes into it: the account’s password and its hash stay in RAM, and “Carry on” asks for the password once more.
+- The build area is not encrypted, so an interrupted installation can be carried on. Whoever has the drive meanwhile can read Apple's files and the names of the account. The password, its hash and Wi-Fi passwords are never on an unfinished drive (section 6a).
 
 Changed, as the owner asked:
 
@@ -186,9 +187,8 @@ New, from the Dell (someone stepped on the keyboard mid-install):
   dropped. A test feeds random keys, clicks and text through five whole (fake) installations and requires each to
   end as it would have.
 - Ctrl+Alt+Del, SysRq and the console's own shortcuts are off in the image; the core has no terminal.
-- **Resume** is not built (after beta1). Today an interrupted installation starts over: the build area's key
-  lives in memory only. What is built is that the drive is never left startable half-made, and that the next
-  start knows what it is looking at (below).
+- **An interrupted installation can be carried on** (section 6a), and until it is finished the drive cannot be
+  started.
 
 New, from the Dell's first run (the PC switched itself off 84 % in, most likely from heat; its log died with
 its memory):
@@ -223,6 +223,30 @@ its memory):
   two-step patience as Stop. Wake-on-LAN is switched on for every wired card as soon as it is up, so a PC that
   is off, by the installer's doing or its own, can be started again over the network.
 - `anathema.jobs=N` at start-up caps the translation jobs: a slower, cooler run, for telling heat from a fault.
+
+## 6a. Carrying on after a power cut
+
+- **What counts as finished.** A downloaded block counts after it was checked against Apple's list and flushed; after a
+  restart every one is read and checked again. A build step counts when all it wrote is flushed and then its stamp.
+  What is only half there is made again from the start of its step.
+- **The record** (`record.rs`) is in the last megabyte of the build area, behind the file system: which drive and table,
+  which installer, what was chosen, the stages done, how many attempts ended at the same one. Two slots with a checksum each,
+  written in turn, so a cut while writing leaves the one before. Reading it mounts and writes nothing.
+- **Refused, with nothing written:** no whole record, another version of the installer or of macOS, another drive (serial
+  number, size, model: an exact copy too), a partition table that changed. Welcome and the drive screen say which, and
+  "Start over…" stays. It is checked for the screen and again through the open drive before the first write.
+- **The password goes in last.** The volume is built with a stand-in where macOS keeps the hash
+  (`build --password-last`, `login.rs` on both sides); the engine writes down where that is. The real salt and hash are in RAM and
+  are written there after the final partition table, directly before the loader gets its name. If the loader cannot be named they
+  are taken out again. A cut between the two leaves them on the drive: about a second, accepted, because from then on it is a
+  finished installation, which holds them like any other. The user record is one plain block and APFS has no checksum over file contents.
+- **The password is asked for once more**, because it is nowhere. Nothing can be compared with it: what is entered is what the
+  person logs in with. No finished step depends on it, so none is done again.
+- **Order at the end:** boot files under the waiting name, record "only the last step is missing", final table, build area given back,
+  password, loader's name, record removed, boot entry. Each part can be done again after a cut in it.
+- **The internet** is asked for only when the download is not complete.
+- **No endless loop:** nothing carries on by itself. After three attempts that ended in the same step "Start over…" is what is
+  suggested. Not for the download: what stops that is the connection.
 
 ## 7. Network
 
