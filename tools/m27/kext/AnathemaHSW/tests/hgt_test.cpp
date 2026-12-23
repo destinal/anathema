@@ -260,6 +260,13 @@ int main(int argc, char **)
 		for (HgtSpace *s : {ws, user2, calm, known}) hgtClose(h, s);
 		CHECK(!hgtLeftovers(h)); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 	}
+	{   // a program that takes memory back while its own long job runs waits for itself: nobody else loses time, so nothing is counted and nothing stopped. The whole machine waits 3 s for a job before it sleeps
+		Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; r.s.verbose = false; HgtSpace *a = hgtOpen(h, &e, {10, 501, {1}});
+		{ Buf ca(r, a, 0x10000, 1), ka(r, a, 0x20000, 1); auto go = [&](uint32_t us) { spinPage(ka.p(), us); ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); CHECK(!ca.go(&q)); };
+		  go(5000000); while (!hgtTryQuiesce(h, a)) { hgtPump(h); r.s.t += 1000000; } CHECK(!a->dead && a->good == 1 && !a->prog->user->lost);
+		  go(5000000); const uint64_t t0 = r.s.t; hgtSleep(h); CHECK(r.s.t - t0 < 3200000000ull && a->dead); CHECK(!hgtWake(h)); }
+		hgtClose(h, a); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+	}
 	{   // what is on the ring can't be taken back: after forty tiny jobs as many long ones as it takes, while nobody waits. Whoever comes then waits 3 s, not that long for each of them; jobs of 700 ms aren't stopped
 		for (uint32_t us : {700000u, 2900000u}) for (uint32_t uid : {88u, 502u}) {
 			Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; HgtSpace *a = hgtOpen(h, &e, {10, 501, {1}}), *b = hgtOpen(h, &e, {11, uid, {2}}); r.s.verbose = false;

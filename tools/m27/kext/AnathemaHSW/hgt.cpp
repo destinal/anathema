@@ -307,7 +307,7 @@ HgtJob &at(Hgt *h, uint32_t i) { return h->job[h->order[i % HGT_JOBS]]; }
 
 bool othersWait(Hgt *h)
 {
-	if (h->cur && h->cur->hold && !h->cur->leaving) return true;       // its own end isn't somebody else who waits
+	if (h->toSleep) return true;                            // the whole machine. A client that waits for its own job isn't somebody else
 	for (uint32_t i = h->issued; i != h->put; i++) { HgtSpace *s = at(h, i).s; if (s && s != h->cur && !s->dead) return true; }
 	const uint64_t t = h->ops.now(h->ops.ctx);              // turned away because others hold what it needs
 	for (const HgtSpace &s : h->space) if (s.open && s.wantedAt && &s != h->cur && t - s.wantedAt < 20000000) return true;
@@ -811,6 +811,7 @@ static bool rest(Hgt *h, HgtSpace *s);
 void hgtSleep(Hgt *h)
 {
 	if (!h->up || h->slept) return;
+	h->toSleep = true;
 	if (!h->lost) {
 		if (h->cur && h->cur->idx) while (!rest(h, h->cur)) h->ops.delay(h->ops.ctx, 5);      // its registers are in its image, the kernel's space is loaded
 		while (!h->lost && h->issued != h->done) { retire(h); h->ops.delay(h->ops.ctx, 5); }
@@ -818,7 +819,7 @@ void hgtSleep(Hgt *h)
 	if (!h->lost && h->cur) { h->partAt = h->ops.now(h->ops.ctx); leave(h); h->cur = nullptr; }
 	if (h->awake) off(h);
 	forcewake(h, false);
-	h->awake = false;
+	h->awake = h->toSleep = false;
 	h->slept = true;
 }
 

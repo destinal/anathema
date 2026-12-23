@@ -146,6 +146,7 @@ struct Hgt {
 	bool up, lost;                      // lost: the engine no longer works; nothing runs until the next hgtStart
 	bool awake;                         // the chip has acknowledged forcewake: only then registers below 0x40000 are touched
 	bool swizzled;                      // TILECTL's swizzle bit was on when we came: put back when we go
+	bool toSleep;                       // in hgtSleep: what runs has to end soon
 	bool slept;                         // between hgtSleep and hgtWake: the chip isn't touched, jobs wait
 	bool stuck;                         // it didn't even answer the reset: it may still use its memory, so none is given back
 	uint32_t border;                    // first GGTT entry above the CPU's aperture. Below it is the display's (AnathemaFB)
