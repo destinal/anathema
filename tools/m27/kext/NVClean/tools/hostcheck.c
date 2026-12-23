@@ -7,6 +7,7 @@
  *   - the family each PMC_BOOT_42 gives, and that a Turing card is told by its device ID without a register read,
  *   - that Ampere and Ada are refused unless nvc_untested=1,
  *   - the GPU interface's structures (AnathemaGPU.h) have nouveau's and AnathemaVirtGPU's layouts,
+ *   - which of a monitor's modes is lit (src/nvos/modepick.h), nvc_hz=N included,
  *   - the nvc_mock test hook (src/nvos/mock.c): off unless nvc_mock=1 is given, its BAR1 test offsets, its stage names.
  *
  * SPDX-License-Identifier: MIT
@@ -49,6 +50,7 @@ void mk_trace_pin(const char *fmt, ...) { (void)fmt; }
 #define NVC_HOSTCHECK
 #include "../src/nvos/family.c"
 #include "../src/nvos/mock.c"
+#include "../src/nvos/modepick.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "hostcheck: FAILED %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
@@ -185,7 +187,22 @@ int main(void)
         CHECK(!nvc_lookup3(pt_rd, pdb, 0xa00000, &fb));                             /* a page in system memory */
         CHECK(!nvc_lookup3(pt_rd, pdb, 1ULL << 40, &fb));
     }
+    {   /* a fast monitor whose EDID begins with 60 Hz, one that marks nothing as preferred, and a television */
+        const nvc_listed_mode fast[] = { { 640, 480, 59940, 0, 0, 0 }, { 1920, 1080, 60000, 1, 1, 0 }, { 1920, 1080, 239760, 4, 0, 0 },
+                                  { 1920, 1080, 240000, 5, 0, 0 }, { 1920, 1080, 240500, 6, 0, 0 },
+                                  { 1920, 1080, 143981, 7, 0, 0 }, { 1280, 720, 100000, 8, 0, 0 } };
+        const nvc_listed_mode plain[] = { { 1280, 720, 60000, 0, 0, 0 }, { 1920, 1080, 74973, 1, 0, 0 }, { 1920, 1080, 60000, 2, 0, 0 } };
+        const nvc_listed_mode tv[] = { { 1920, 1080, 50000, 0, 1, 0 }, { 1920, 1080, 60000, 1, 0, 1 }, { 1920, 1080, 59940, 2, 0, 0 } };
+        int missed = 7;
+        CHECK(nvc_mode_pick(fast, 0, 60, &missed) == -1 && !missed);
+        CHECK(nvc_mode_pick(fast, 7, 0, &missed) == 1 && !missed);                  /* the preferred one, not the fastest */
+        CHECK(nvc_mode_pick(fast, 7, 240, &missed) == 3 && !missed);                /* the nearest, not the first within reach */
+        CHECK(nvc_mode_pick(fast, 7, 144, &missed) == 5 && !missed);
+        CHECK(nvc_mode_pick(fast, 7, 100, &missed) == 1 && missed);                 /* only at another size: not taken */
+        CHECK(nvc_mode_pick(plain, 3, 0, &missed) == 1 && nvc_mode_pick(plain, 3, 60, &missed) == 2 && !missed);
+        CHECK(nvc_mode_pick(tv, 3, 60, &missed) == 2 && !missed);                   /* not the interlaced one */
+    }
     if (fails) { fprintf(stderr, "hostcheck: %d failed\n", fails); return 1; }
-    printf("hostcheck: family and register tables, nvc_mock hook, page table lookup, GPU interface layouts ok\n");
+    printf("hostcheck: family and register tables, nvc_mock hook, page table lookup, choice of the mode, GPU interface layouts ok\n");
     return 0;
 }

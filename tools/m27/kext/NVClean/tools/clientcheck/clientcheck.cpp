@@ -901,12 +901,13 @@ static void limitArgs(int)
 // ---- who may open it --------------------------------------------------------------------------------------------------------
 static void access(int)
 {
-    // the console user's programs by default (AnathemaMetal opens it in apps); nvc_gpuclient=0: root and WindowServer only
+    // the console user's programs by default (AnathemaMetal opens it in apps); nvc_gpuclient=0: root and WindowServer only, 2: root only
     const int64_t U = -1;
     const struct { uid_t uid; bool console; int64_t arg; bool may; } t[] = {
         { 0, false, U, true }, { 88, false, U, true }, { 0, true, 0, true }, { 88, false, 0, true },
         { 501, true, U, true }, { 501, false, U, false }, { 89, true, U, true },
-        { 501, true, 0, false }, { 501, false, 1, false }, { 501, true, 1, true }, { 501, true, 2, true } };
+        { 501, true, 0, false }, { 501, false, 1, false }, { 501, true, 1, true }, { 501, true, 3, true },
+        { 0, false, 2, true }, { 88, false, 2, false }, { 501, true, 2, false } };
     for (auto &x : t) {
         unsigned c = 0;
         test_uid = x.uid; test_console = x.console; clientArg = x.arg;

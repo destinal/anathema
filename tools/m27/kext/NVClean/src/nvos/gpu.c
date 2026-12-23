@@ -537,6 +537,9 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
      * on GSP Turing it times out and RM takes the UUID GSP reported. NVIDIA's Linux driver makes the same call. */
     nvc_stage("GPU UUID");
     rm_get_gpu_uuid_raw(NULL, nv);
+    /* what a report about a card has to say first; the UUID is one board's own and stays out */
+    mk_trace_pin("card: 10de:%04x, subsystem %04x:%04x, PMC_BOOT_42 0x%08x (chip 0x%x), VBIOS %s", desc->device, desc->subvendor,
+                 desc->subdevice, desc->boot42, (desc->boot42 >> 20) & 0x3ff, nv->cached_gpu_info.vbios_version);
     nvc_check_after_start(d);
     if (desc->headless) {
         mk_trace_pin("no outputs: BAR1 stays RM's, GPU clients can run");
