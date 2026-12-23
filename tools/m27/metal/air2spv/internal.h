@@ -32,6 +32,7 @@ struct Unsupported : std::runtime_error {
 struct ArgRole;
 std::string mdString(const llvm::Metadata *m);
 void lowerFunctionTables(llvm::LLVMContext &ctx, llvm::Module &m, const std::vector<Options::Linked> &linked); // fntables.cpp
+void structFields(const llvm::MDNode *n, std::vector<StructField> &out, unsigned depth); // reflection
 ArgRole parseArgNode(const llvm::MDNode *n, unsigned first);
 std::string typeName(llvm::Type *t);
 std::unique_ptr<llvm::Module> loadModule(llvm::LLVMContext &ctx, const void *data, size_t size);

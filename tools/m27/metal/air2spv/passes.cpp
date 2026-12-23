@@ -239,6 +239,8 @@ void Translator::scan()
 		ba.bufferSize = num("air.buffer_size");
 		ba.typeName = str("air.arg_type_name");
 		ba.argName = str("air.arg_name");
+		ba.argumentBuffer = r.role == "air.indirect_buffer";
+		if (r.has("air.struct_type_info")) structFields(cast<MDNode>(r.keys.at("air.struct_type_info")[0]), ba.fields, 0);
 		info.buffers.push_back(ba);
 	}
 

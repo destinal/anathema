@@ -153,6 +153,70 @@ id<MTLArgumentEncoder> anaArgumentEncoder(AnaDevice *d, NSArray<MTLArgumentDescr
 	return [[AnaArgumentEncoder alloc] initWithDevice:d layout:l];
 }
 
+// SPI that VFX (Weather's sky) uses: an encoder for a struct type of the reflection, by way of a layout object
+@interface AnaStructLayout : AnaObject
+@end
+@implementation AnaStructLayout {
+@public
+	std::shared_ptr<AnaArgLayout> _l;
+}
+@end
+
+static void structMembers(MTLStructType *st, uint32_t base, uint32_t id, std::vector<air2spv::ArgMember> &out, int depth = 0)
+{
+	for (MTLStructMember *sm in st.members) {
+		air2spv::ArgMember m;
+		m.name = sm.name.UTF8String ?: "";
+		m.id = id + (uint32_t)sm.argumentIndex;
+		m.offset = base + (uint32_t)sm.offset;
+		MTLDataType t = sm.dataType;
+		MTLStructType *inner = sm.structType, *pointee = sm.pointerType.elementStructType;
+		uint32_t idStep = 1;
+		if (MTLArrayType *a = t == MTLDataTypeArray ? sm.arrayType : nil) {
+			t = a.elementType;
+			m.count = (uint32_t)a.arrayLength;
+			m.stride = (uint32_t)a.stride;
+			idStep = (uint32_t)std::max<NSUInteger>(1, a.argumentIndexStride);
+			inner = a.elementStructType;
+			pointee = a.elementPointerType.elementStructType;
+		}
+		if (t == MTLDataTypeStruct) {
+			for (uint32_t k = 0; k < m.count; k++) structMembers(inner, m.offset + k * m.stride, m.id + k * idStep, out, depth);
+			continue;
+		}
+		uint32_t size = 8, align = 8;
+		if (t == MTLDataTypeTexture) m.kind = 't';
+		else if (t == MTLDataTypeSampler) m.kind = 's';
+		else if (t == MTLDataTypeVisibleFunctionTable) m.kind = 'f';
+		else if (t == MTLDataTypePointer) {
+			m.kind = 'b';
+			if (pointee && depth < 4) structMembers(pointee, 0, 0, m.pointee, depth + 1); // (a struct may point to its own kind)
+			for (auto &p : m.pointee) m.pointeeSize = std::max(m.pointeeSize, p.offset + p.count * p.stride);
+		} else {
+			dataSize(t, size, align);
+			m.kind = size ? 'c' : 'x';
+			if (!size) size = 8;
+		}
+		if (m.count == 1 || !m.stride) m.stride = size;
+		out.push_back(m);
+	}
+}
+
+id anaStructLayout(AnaDevice *d, MTLStructType *st)
+{
+	if (![st isKindOfClass:[MTLStructType class]]) return nil;
+	AnaStructLayout *o = [[AnaStructLayout alloc] initWithDevice:d];
+	o->_l = std::make_shared<AnaArgLayout>();
+	structMembers(st, 0, 0, o->_l->members);
+	for (auto &m : o->_l->members) o->_l->bytes = std::max<decltype(o->_l->bytes)>(o->_l->bytes, m.offset + m.count * m.stride);
+	o->_l->align = 16;
+	return o;
+}
+id<MTLArgumentEncoder> anaLayoutEncoder(AnaDevice *d, id layout)
+{
+	return [layout isKindOfClass:[AnaStructLayout class]] ? [[AnaArgumentEncoder alloc] initWithDevice:d layout:((AnaStructLayout *)layout)->_l] : nil;
+}
+
 // Metal's own function objects make argument encoders from reflection only its compiled GPU binaries carry, and assert
 // without it. For functions of our device the layout is read from their AIR instead; other devices keep Metal's.
 static id functionEncoder(id<MTLFunction> f, NSUInteger index)

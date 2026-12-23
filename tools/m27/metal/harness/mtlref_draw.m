@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // mtlref_draw.m: render state and draws.
 #import "mtlref.h"
+#include <objc/message.h>
 
 static NSString *const kSrc = @
 "struct In { packed_float4 pos, col; };\n"
@@ -545,10 +546,19 @@ static void arguments(void)
 	id<MTLTexture> t0 = small(1), t1 = small(2), t2 = small(3);
 	float k[8] = {0, 0, 0, 0, .5f, .25f, .75f, 1};
 	id<MTLBuffer> kb = buf(k, 32);
-	for (int c = 0; c < 2; c++) {
-		if (!begin("args.encoder.%s", c ? "kernel" : "fragment")) continue;
+	for (int c = 0; c < 3; c++) {
+		if (!begin("args.encoder.%s", c == 2 ? "layout" : c ? "kernel" : "fragment")) continue;
 		id<MTLFunction> fn = [lib(kSrc) newFunctionWithName:c ? @"karg" : @"fsarg"];
 		id<MTLArgumentEncoder> ae = [fn newArgumentEncoderWithBufferIndex:c ? 0 : 3];
+		if (c == 2) { // from the reflection's struct type, as VFX does it (SPI; an Apple GPU's device asserts here, so ours only: must equal args.encoder.kernel)
+			if (![NSStringFromClass([dev class]) hasPrefix:@"Ana"]) { note(@"not asked"); continue; }
+			MTLComputePipelineReflection *r = nil;
+			[dev newComputePipelineStateWithFunction:fn options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo reflection:&r error:nil];
+			MTLStructType *st = nil;
+			for (id<MTLBufferBinding> b in r.bindings) if (b.type == MTLBindingTypeBuffer && b.index == 0) st = b.bufferStructType;
+			id lay = ((id (*)(id, SEL, id))objc_msgSend)(dev, @selector(newIndirectArgumentBufferLayoutWithStructType:), st);
+			ae = lay ? ((id (*)(id, SEL, id))objc_msgSend)(dev, @selector(newIndirectArgumentEncoderWithLayout:), lay) : nil;
+		}
 		if (!ae) { note(@"no argument encoder"); continue; }
 		id<MTLBuffer> ab = buf(NULL, ae.encodedLength + 256);
 		[ae setArgumentBuffer:ab offset:256];

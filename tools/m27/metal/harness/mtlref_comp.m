@@ -195,6 +195,84 @@ static void functions(void)
 	}
 }
 
+static NSString *const kRefl = @"#include <metal_stdlib>\nusing namespace metal;\n"
+"struct In { float3 a; half2 h[3]; bool b; };\n"
+"struct U { float4x4 m; packed_float3 p; float q; In in; In arr[2]; uint2 u; float ar[5]; float grid[2][3]; atomic_int at; enum E : int { A, B } e; packed_ushort2 us; half3x3 hm; uchar4 c4; long l; };\n"
+"struct A { texture2d<float> t [[id(0)]]; sampler s [[id(1)]]; device U *u [[id(2)]]; constant float *f; array<texture2d<half, access::write>, 4> ts; float k; In in; depth2d<float> dt; };\n"
+"kernel void rf(constant U &u [[buffer(0)]], device In *v [[buffer(1)]], constant A &a [[buffer(2)]], device float4 *o [[buffer(3)]], constant A *as [[buffer(4)]], constant float3 &f3 [[buffer(5)]], device atomic_uint *fa [[buffer(6)]],\n"
+"  threadgroup float4 *tg [[threadgroup(0)]], texturecube_array<ushort> tc [[texture(3)]], array<texture2d<float>, 3> tt [[texture(5)]], sampler sm [[sampler(2)]], uint i [[thread_position_in_grid]]) {\n"
+"  tg[0] = i; atomic_fetch_add_explicit(fa, 1u, memory_order_relaxed); o[i] = u.m[0] + v[i].a.xyzz + a.t.sample(a.s, float2(0), level(0)) + a.k + as[1].k + a.u->q + a.f[1] + f3.xyzz + u.grid[1][2] + tg[0] + float4(tc.read(uint2(0), 0, 0)) + tt[1].sample(sm, float2(0), level(0)); }\n"
+"struct VO { float4 p [[position]]; };\n"
+"vertex VO rv(constant U &u [[buffer(4)]], uint i [[vertex_id]]) { return {u.m[i]}; }\n"
+"fragment float4 rfr(constant In *c [[buffer(1)]], texture2d_ms<float> m [[texture(0)]]) { return c[1].a.xyzz + m.read(uint2(0), 0); }\n";
+
+// what pipeline reflection says, as text: apps set uniforms by the names and offsets in it (SceneKit, VFX, MaterialX)
+static void descType(NSMutableString *o, MTLDataType t, MTLStructType *st, MTLArrayType *ar, MTLPointerType *pt, MTLTextureReferenceType *tr, int depth)
+{
+	[o appendFormat:@"%lu", (unsigned long)t];
+	if (st) {
+		[o appendString:@"{"];
+		for (MTLStructMember *m in depth < 5 ? st.members : @[]) {
+			[o appendFormat:@"%@@%lu#%lu:", m.name, (unsigned long)m.offset, (unsigned long)m.argumentIndex];
+			descType(o, m.dataType, m.structType, m.arrayType, m.pointerType, m.textureReferenceType, depth + 1);
+			[o appendString:[st memberByName:m.name].offset == m.offset ? @" " : @"! "];
+		}
+		[o appendString:@"}"];
+	}
+	if (ar) {
+		[o appendFormat:@"[%lu,%lu,%lu]", (unsigned long)ar.arrayLength, (unsigned long)ar.stride, (unsigned long)ar.argumentIndexStride];
+		descType(o, ar.elementType, ar.elementStructType, ar.elementArrayType, ar.elementPointerType, ar.elementTextureReferenceType, depth + 1);
+	}
+	if (pt) {
+		[o appendFormat:@"*(%lu,%lu,%lu,%d)", (unsigned long)pt.access, (unsigned long)pt.alignment, (unsigned long)pt.dataSize, pt.elementIsArgumentBuffer];
+		descType(o, pt.elementType, pt.elementStructType, pt.elementArrayType, nil, nil, depth + 1);
+	}
+	if (tr) [o appendFormat:@"T(%lu,%lu,%lu,%d)", (unsigned long)tr.textureDataType, (unsigned long)tr.textureType, (unsigned long)tr.access, tr.isDepthTexture];
+}
+static void descBindings(const char *part, NSArray<id<MTLBinding>> *bs)
+{
+	for (id<MTLBinding> b in bs) {
+		NSMutableString *o = [NSMutableString stringWithFormat:@"%@ type %ld index %lu access %lu used %d arg %d ", b.name, (long)b.type, (unsigned long)b.index, (unsigned long)b.access, b.isUsed, b.isArgument];
+		if (b.type == MTLBindingTypeBuffer) {
+			id<MTLBufferBinding> x = (id)b;
+			[o appendFormat:@"align %lu size %lu ", (unsigned long)x.bufferAlignment, (unsigned long)x.bufferDataSize];
+			descType(o, x.bufferDataType, x.bufferStructType, nil, x.bufferPointerType, nil, 0);
+		} else if (b.type == MTLBindingTypeThreadgroupMemory) {
+			id<MTLThreadgroupBinding> x = (id)b;
+			[o appendFormat:@"align %lu size %lu", (unsigned long)x.threadgroupMemoryAlignment, (unsigned long)x.threadgroupMemoryDataSize];
+		} else if (b.type == MTLBindingTypeTexture) {
+			id<MTLTextureBinding> x = (id)b;
+			[o appendFormat:@"texture %lu data %lu depth %d length %lu", (unsigned long)x.textureType, (unsigned long)x.textureDataType, x.isDepthTexture, (unsigned long)x.arrayLength];
+		}
+		fprintf(stderr, "%s.%s: %s\n", part, b.name.UTF8String, o.UTF8String);
+		char n[64];
+		snprintf(n, sizeof n, "%s.%s", part, b.name.UTF8String);
+		emit(n, "u8", o.UTF8String, strlen(o.UTF8String));
+	}
+}
+static void reflection(void)
+{
+	if (begin("reflect.kernel")) {
+		MTLComputePipelineReflection *r = nil;
+		NSError *e = nil;
+		id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:[lib(kRefl) newFunctionWithName:@"rf"] options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo reflection:&r error:&e];
+		if (!p) note(e.localizedDescription);
+		descBindings("", r.bindings);
+	}
+	if (begin("reflect.render")) {
+		id<MTLLibrary> l = lib(kRefl);
+		MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+		d.vertexFunction = [l newFunctionWithName:@"rv"], d.fragmentFunction = [l newFunctionWithName:@"rfr"];
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+		MTLRenderPipelineReflection *r = nil;
+		NSError *e = nil;
+		id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo reflection:&r error:&e];
+		if (!p) note(e.localizedDescription);
+		descBindings("v", r.vertexBindings);
+		descBindings("f", r.fragmentBindings);
+	}
+}
+
 static void tables(void) // two tables of different types in an argument buffer, by encoder and by gpuResourceID
 {
 	for (int k = 0; k < 2; k++) {
@@ -242,6 +320,7 @@ static void tables(void) // two tables of different types in an argument buffer,
 static void dispatch(void)
 {
 	tables();
+	reflection();
 	for (int k = 0; k < 4; k++) {
 		static const char *n[] = {"threads", "groups", "indirect", "odd3d"};
 		if (!begin("dispatch.%s", n[k])) continue;

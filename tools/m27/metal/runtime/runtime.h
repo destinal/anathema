@@ -69,6 +69,8 @@ using AnaMemRef = std::shared_ptr<AnaMem>;
 MTLComputePipelineReflection *anaComputeReflection(const air2spv::KernelInfo &info);
 MTLRenderPipelineReflection *anaRenderReflection(const air2spv::KernelInfo &vs, const air2spv::KernelInfo *fs);
 void anaHookArgumentEncoders(void); // argenc.mm: functions of our device make our argument encoders
+id anaStructLayout(AnaDevice *d, MTLStructType *st);
+id<MTLArgumentEncoder> anaLayoutEncoder(AnaDevice *d, id layout);
 id<MTLArgumentEncoder> anaArgumentEncoder(AnaDevice *d, NSArray<MTLArgumentDescriptor *> *args);
 std::vector<uint8_t> anaFunctionAIR(id<MTLFunction> fn); // -[MTLFunction bitcodeData] (PROBE.md §2)
 air2spv::Options anaTranslatorOptions(AnaVk *vk);

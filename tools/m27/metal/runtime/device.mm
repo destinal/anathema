@@ -377,6 +377,8 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
 // resources are 64-bit handles and addresses in client memory, read by the shaders themselves: tier 2 is what this is
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
+- (id)newIndirectArgumentBufferLayoutWithStructType:(MTLStructType *)st NS_RETURNS_RETAINED { return anaStructLayout(self, st); }
+- (id)newIndirectArgumentEncoderWithLayout:(id)l NS_RETURNS_RETAINED { return anaLayoutEncoder(self, l); }
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)args { return anaArgumentEncoder(self, args); }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; } // read_write textures: later
 // what the device can really render with (spec 01 §1.2: a browser needs the honest answer)
