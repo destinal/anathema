@@ -31,6 +31,7 @@ Every client has its own page directory, scratch page and register image. One cl
 - The engine's clock stays at its fastest non-turbo step while the driver runs, also when idle.
 - Interrupts come only through AnathemaFB when it sets modes (`anfb=33`); else the worker looks every millisecond.
 - A running shader can't be interrupted: whoever waits, waits until it ends or until the limit (3 s).
+- Surface write fences are off (`AGPU_NO_SURFACE_FENCES`): nobody checks yet that a program has the surface it names. Before the display waits for them, that check is needed.
 
 ## Seam with AnathemaFB (same PCI device)
 AnathemaFB has the GGTT entries below the length of BAR 2 and the display registers; AnathemaHSW the entries above it, except the first 128, and
@@ -44,21 +45,34 @@ runs the copy, still without privilege. Anything not on the list, a register out
 Copying and checking runs at about 1.3 GB/s for short commands (host), without the driver's lock, and the time counts as the program's.
 
 ## Jobs that don't end
-Looked at in `hgtPump`. Stopped are jobs that run for 3 s in all, counted from when somebody else began to wait; 10 s when nobody does; 0.2 s when the program is gone. If a job of the
-same program was stopped in the last two minutes, already after 0.5 s (2 s alone) without progress: the ring's position and the chip's counts of vertices, pixels, primitives and threads
-started. For others that says nothing, since a thread that works long shows none. (`t1_15_atomics`, a correct test, was stopped for it: it took 1.9 s because the driver kept atomics out of the level 3 cache. They are on
-since 2026-12-23, only after the cache has taken a split with a part for data, and it takes no longer than a trivial test.)
-The engine is reset, that client's connection is dead, nobody else had work on the ring. The engine is shared by time used, and no more than about 4 ms of work or two jobs lie on the ring.
-macOS, 2026-12-23: 50 programs killed and 50 that left while their shader turned for ever: no memory, no GGTT entry and no connection left over.
+Looked at in `hgtPump`. Stopped is what runs for 3 s, counted from when somebody else began to wait or from when something last went on the ring: that holds for a job and for all that the program
+has on the ring together, four jobs at most, since what is there can't be taken back. When nobody waits a job has 10 s. When its program is gone: 50 ms if others wait, else 0.2 s.
+The engine is reset, that client's connection is dead, nobody else had work on the ring.
 
-## Who gets no more connections
-First the program: a stopped job gives it 8 points, one whose program left or was killed while others waited 1; a point wears off in 15 s. A program is its real user and the hash of its
-signed code (unsigned: its file), so starting again under another process number changes nothing. More than 16: no new connection for ten minutes, and this process's other connections end.
-Other processes with the same code keep theirs until they hang too.
-Its user only for a new program each time: only the FIRST stop of each program counts for the user. More than 127 (sixteen such programs in a short time): for two minutes only programs that
-have worked before (a job done, not stopped since; the last 64) get new connections. What is open goes on; other users, WindowServer among them, never notice.
-Who is refused gets kIOReturnNotPermitted (0xe00002e2), which means nothing else here.
-The rule before counted every stop for the user. In a mixed run of two hours two bad programs, 38 stops in the first hour, locked out everything else of that user again and again.
+**Nobody is refused.** Instead each user has an account of the time that others lost to its programs' jobs that were stopped, or that nobody could expect: longer than 100 ms and longer than twice what
+the program's long jobs have taken lately. A second of it wears off in half a minute, and it holds 9 s at most. With more than 6 s on it (two jobs stopped at the limit) a job of that user's gets only what could be
+expected: 100 ms, or twice what its program's long jobs took. After a stopped job the engine is kept for short jobs for half a second. WindowServer (uid 88) has no account: a job of its own is stopped after 3 s,
+and it may connect again at once. When the chip fails and not a job, only the time that this took is counted.
+- What a user's other programs notice while its account is over the limit: those with short jobs, or with long ones known from before, nothing. One that nobody knows is stopped if a job of its takes more
+  than 100 ms while others wait. That ends 90 s after the last bad job at the latest. A bad program that keeps on can keep it so for its own user, never for another.
+- What an attacker can still do: make each picture of the desktop wait for one job of up to 100 ms, as any program may; half of the time with jobs of up to 3 s that end in time; a stop of 3 s now
+  and then, 3 % of the time. The figures by strategy: `DESIGN.md` 11 (host simulator).
+Before 2026-12-23 programs and users were refused for minutes by a count of points. Sixty programs that hung one after another still took the whole engine, one bad program could keep its user's others out
+for as long as it liked, and WindowServer could put itself out.
+
+The limit of 3 s was raised from 0.5 s without progress because of `t1_15_atomics`, a correct test that took 1.9 s: the driver kept atomics out of the level 3 cache. They are on since 2026-12-23, only
+after the cache has taken a split with a part for data, and it takes no longer than a trivial test. The 3 s stay all the same: i915 gives 2.5 to 5 s on this chip, a job that is stopped costs its program the
+connection, and what a bad program can take in all is bounded by the account and no longer by the limit of one job.
+macOS, 2026-12-23, with the rules before these: 50 programs killed and 50 that left while their shader turned for ever: no memory, no GGTT entry and no connection left over.
+
+## A directory that is wrong after the check
+The ring stores the directory register before each job and again after it, when all of its threads have ended. Both words are cleared beforehand and waited for. If one isn't the client's own, the job has failed
+before anything of it counts: its client is out with everything it had queued, the engine is reset, the units are cleared before the next client, and if the register named another client's directory, that
+one is out too, as nobody can trust its memory any more. What remains:
+- What the job wrote into another program's memory is written, and what it read is in the reader's memory. That can only be noticed, not undone.
+- A register that changes after the first look and changes back before the second goes unnoticed.
+- The register is what the chip says it uses. Whether its own copy of the directory is the same, no register tells; the evidence is `hgt_vfio spaces` and the mixed runs, 0 wrong words.
+Not seen on the chip so far, except once in 14 million changes at the check before the first job, where nothing had run.
 
 ## What one program may take
 A process gets 8 connections, 64 jobs and 9 MB of batch copies at a time, the processes of one user together three quarters of what there is (127 connections, 256
@@ -74,9 +88,13 @@ least goes next; nobody saves up time while idle, and what a user had more than 
 
 After a job of more than 50 ms the engine is kept for programs with short jobs as long as that one took, 6 s at most: programs with long jobs, however many, get half of the
 time then. It is kept only while the short jobs use it: once it has stood idle for 20 ms and 8 times what they used, the others get it. A tiny job counts as up to 1 ms, as
-the engine is looked at no oftener. Held back is who had more than 100 ms of long jobs lately (a tenth of the time wears off), counted from its own last job: for four times
-as long as one of its long jobs takes if another user waits who had less, else for half a second at most. A new program is held back for half a second at most, if another
-new one of the same user has just had a long job. WindowServer never is.
+the engine is looked at no oftener. Held back is who had more than 100 ms of long jobs lately (a tenth of the time wears off, but not while it waits): for four times as long as one of its
+long jobs takes if WindowServer waits, or another user who had less, counted from the last long job, whoever's it was, so that several programs can't take turns; else, counted from its own last job, for half a
+second at most. A new program is held back for half a second at most, if another new one of the same user has just had a long job or one was stopped. WindowServer never is.
+What a program used counts for those of its user that come after it, so a new one each time isn't always the first.
+
+Before its work starts a program may wait for sync objects of others. One that came from another program holds it for a second at most if no submitted work has promised the point, for ten else;
+then the work starts, as if the point were reached.
 
 ## System sleep
 Before it, what runs is finished or stopped, the clients' registers are saved, the engine is reset and let go. After it, all GGTT entries, clock and registers are
