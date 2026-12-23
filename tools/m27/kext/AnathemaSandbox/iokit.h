@@ -71,3 +71,7 @@ static int anx_i_filter(kauth_cred_t cred, void *entry) {
     if (f) anx_prof_put(f, c);
     return f != 0;
 }
+static int anx_i_set(kauth_cred_t cred, void *entry, void *props) {
+    if (!anx_eval_on) return anx_h_iokit_check_set_properties((uint64_t)cred, (uint64_t)entry, (uint64_t)props, 0, 0, 0);
+    return anx_iokit(ANX_OP_IOKIT_SET_PROPERTIES, entry, -1, 0, props);
+}
