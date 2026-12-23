@@ -96,9 +96,11 @@ void __attribute__((format(printf, 2, 3))) ioLog(void *, const char *fmt, ...)
 // back on stop. A 3D driver that owns the GGTT will do these two bindings instead.
 const int CUR_PAGES = (FB_CURSOR_DIM * FB_CURSOR_DIM * 4) / 4096;
 // The display engine reads ahead over the ends of a surface. Behind an IOMMU (a VM's passed-through chip, VT-d) a read
-// through an unmapped entry is a fault, so real mode sets put valid entries around the screen and the cursor: i915's
-// vtd_guard, 128 pages and 2 (i9xx_plane.c, intel_cursor.c; the surfaces also sit on 256 and 64 KB there, as here).
-const uint32_t SCREEN_GUARD = 128, CUR_GUARD = 2;
+// through an unmapped entry is a fault, so real mode sets put valid entries around the screen and the cursor. For the
+// screen i915's vtd_guard of 128 pages (i9xx_plane.c) is enough. For the cursor i915 has 2 (intel_cursor.c), but all its
+// other entries are valid too: measured on an HD 4600 (harness, "cursor"), the cursor's read-ahead goes 128 KB from its
+// base, 28 pages behind its own 4. With 60 it has all of the last 256 KB of the aperture.
+const uint32_t SCREEN_GUARD = 128, CUR_GUARD = 60;
 uint64_t gSavedPTE[CUR_PAGES + 2 * CUR_GUARD];
 
 void ggttWrite(FBHW *h, uint32_t page, uint64_t pte)
@@ -144,7 +146,7 @@ uint32_t curGuard(FBHW *h) { return I(h)->setsModes ? CUR_GUARD : 0; }
 bool ggttBindCursor(FBHW *h)
 {
 	uint32_t g = curGuard(h);
-	h->curGGTT = (uint32_t)(h->apertureLen - 32 * 4096);
+	h->curGGTT = (uint32_t)(h->apertureLen - (g ? 64 : 32) * 4096);
 	for (uint32_t i = 0; i < CUR_PAGES + 2 * g; i++) gSavedPTE[i] = ggttRead(h, h->curGGTT / 4096 - g + i);
 	return ggttBind(h, h->curGGTT, h->curBuf, CUR_PAGES, g);
 }

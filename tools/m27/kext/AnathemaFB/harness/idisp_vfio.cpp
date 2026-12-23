@@ -8,6 +8,9 @@
 //                                             back, checks the refresh rate, underruns, vblank interrupts, the pipe's
 //                                             checksum (against FILE: i915's for the same picture), off and on; then shows
 //                                             the picture for eyes. Ends with everything off
+//   idisp_vfio cursor 0000:00:02.0 BEFORE AFTER [X Y]  the hardware cursor for 6 s with so many valid GGTT entries before
+//                                             and behind its 4 pages and none elsewhere: the IOMMU's faults in the kernel
+//                                             log say whether that is enough
 //   idisp_vfio frozen 0000:00:02.0            the watchdog: a mode whose frame counter seems to stand still (reads of it are
 //                                             faked, the clock runs: a pipe without a clock can hang the whole machine),
 //                                             with and without a mode to go back to
@@ -28,6 +31,7 @@
 #include <string>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #include <x86intrin.h>
 
@@ -359,11 +363,47 @@ static int frozenMode(int cont)
 	return bad;
 }
 
+static double uptime()
+{
+	timespec t;
+	clock_gettime(CLOCK_BOOTTIME, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static int cursorTest(int cont, int before, int after, int x, int y)
+{
+	if (!screen(cont)) return 1;
+	// everything the screen doesn't use leads nowhere: what an earlier run left valid would hide a fault
+	for (uint32_t i = 0; i < 0x10000; i++) if (i < 0x8000 - 128 || i >= 0x8000 + bytes / 4096 + 128) ioWr(nullptr, 0x200000 + i * 4, 0xf0000001);
+	FBMode m[FB_MAX_MODES];
+	idEdidModes(d.sink.edid, d.sink.edidLen, m, FB_MAX_MODES);
+	uint32_t stride = (m[0].hActive * 4 + 63) & ~63u;
+	IDState s;
+	draw(0, m[0], stride);
+	if (!idCompute(&d, m[0], IDSurface{GGTT, stride}, &s) || !idSetMode(&d, &s)) return 1;
+	const uint32_t base = 0xFF00000;             // its picture: the screen's first pages
+	for (int i = -before; i < 4 + after; i++) ioWr(nullptr, 0x200000 + (uint32_t)((int)(base / 4096) + i) * 4, (uint32_t)(0x10000000 + (i & 3) * 4096) | 1);
+	ioWr(nullptr, 0x101008, 1);
+	uint32_t P = (uint32_t)d.pipe * 0x1000;
+	printf("T0 %.2f\n", uptime());
+	sleep(4);
+	printf("T1 %.2f cursor on at %d,%d, %d valid entries before it, %d behind\n", uptime(), x, y, before, after);
+	ioWr(nullptr, 0x70080 + P, 0x27);
+	auto pos = [](int v) { return v < 0 ? 0x8000u | (uint32_t)-v : (uint32_t)v; };
+	ioWr(nullptr, 0x70088 + P, pos(y) << 16 | pos(x));
+	ioWr(nullptr, 0x70084 + P, base);
+	sleep(6);
+	printf("T2 %.2f cursor off, underrun %d\n", uptime(), underrun());
+	idAllOff(&d);
+	return 0;
+}
+
 int main(int c, char **v)
 {
 	if (c > 1 && !strcmp(v[1], "trace")) { trace = true; c--; v++; }
-	bool read = c > 2 && !strcmp(v[1], "read"), set = c > 2 && !strcmp(v[1], "set"), ice = c > 2 && !strcmp(v[1], "frozen");
-	if (!read && !set && !ice) { fprintf(stderr, "usage: idisp_vfio [trace] read|set|frozen BDF [crc=FILE] [show=S] [WxH@HZ]...\n"); return 2; }
+	bool read = c > 2 && !strcmp(v[1], "read"), set = c > 2 && !strcmp(v[1], "set"), ice = c > 2 && !strcmp(v[1], "frozen"),
+	     cur = c > 4 && !strcmp(v[1], "cursor");
+	if (!read && !set && !ice && !cur) { fprintf(stderr, "usage: idisp_vfio [trace] read|set|frozen BDF [crc=FILE] [show=S] [WxH@HZ]...\n"); return 2; }
 	setvbuf(stdout, nullptr, _IOLBF, 0);
 	std::string sys = std::string("/sys/bus/pci/devices/") + v[2];
 	if (read) return readMode(sys);
@@ -373,7 +413,7 @@ int main(int c, char **v)
 	int cont;
 	before("@S open the device (vfio resets it)\n");
 	openDevice(sys, v[2], &cont);
-	int rc = ice ? frozenMode(cont) : setModes(cont, c - 3, v + 3);
+	int rc = cur ? cursorTest(cont, atoi(v[3]), atoi(v[4]), c > 6 ? atoi(v[5]) : 300, c > 6 ? atoi(v[6]) : 300) : ice ? frozenMode(cont) : setModes(cont, c - 3, v + 3);
 	before("@S exit\n");
 	return rc;
 }
