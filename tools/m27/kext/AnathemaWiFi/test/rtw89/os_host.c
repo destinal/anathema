@@ -18,6 +18,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;	/* one for all: whoever wakes looks again */
 static uint64_t skipped, generation;
 static __thread int have_lock;
+unsigned host_logs; char host_last[512];
 size_t host_mem; int host_quiet; uint8_t host_cfg[4096];
 void rtw_lnx_worker(int wiphy);
 
@@ -26,11 +27,12 @@ void rtw_os_unlock(void) { have_lock = 0; pthread_mutex_unlock(&lock); }
 void rtw_os_log(const char *f, ...)
 {
 	va_list ap;
-	if (host_quiet)
-		return;
 	va_start(ap, f);
-	vfprintf(stderr, f, ap);
+	vsnprintf(host_last, sizeof host_last, f, ap);
 	va_end(ap);
+	host_logs++;
+	if (!host_quiet)
+		fputs(host_last, stderr);
 }
 void *rtw_os_alloc(size_t n) { __atomic_add_fetch(&host_mem, n, __ATOMIC_RELAXED); return malloc(n); }
 void rtw_os_free(void *p, size_t n) { __atomic_sub_fetch(&host_mem, n, __ATOMIC_RELAXED); free(p); }
@@ -69,19 +71,50 @@ int rtw_os_wait(void *chan, uint64_t ns)
 }
 void rtw_os_wake(void *chan) { (void)chan; generation++; pthread_cond_broadcast(&cv); }
 void *rtw_os_self(void) { static __thread char me; return &me; }
+static struct { uint64_t bus; size_t n; char *p; } dma[4096];
+int host_dma_fail; unsigned host_dma_blocks;		/* FAIL: count down to an allocation that fails, 0 never */
 void *rtw_os_dma_alloc(size_t n, uint64_t *bus, void **handle)
 {
-	static uint64_t next = 0x10000000;
-	void *p = aligned_alloc(4096, (n + 4095) & ~4095ull);
-	memset(p, 0, (n + 4095) & ~4095ull);
-	*bus = next;
-	next += (n + 8191) & ~4095ull;
-	*handle = p;
-	return p;
+	static uint64_t next = 0x10000000;		/* never the same address again: old ones are noticed */
+	unsigned i = 0;
+	if (host_dma_fail && !--host_dma_fail)
+		return NULL;
+	while (dma[i].p)
+		if (++i == 4096)
+			return NULL;
+	n = (n + 4095) & ~4095ull;
+	dma[i].p = aligned_alloc(4096, n);
+	memset(dma[i].p, 0, n);
+	*bus = dma[i].bus = next;
+	dma[i].n = n;
+	next += n + 4096;
+	if (next > 0xf0000000)
+		next = 0x10000000;
+	host_dma_blocks++;
+	*handle = &dma[i];
+	return dma[i].p;
 }
-void rtw_os_dma_free(void *handle) { free(handle); }
-void *rtw_os_bar(void *os) { (void)os; return NULL; }
-size_t rtw_os_bar_len(void *os) { (void)os; return 0; }
+void rtw_os_dma_free(void *handle)
+{
+	unsigned i = (unsigned)((__typeof__(&dma[0]))handle - dma);
+	memset(dma[i].p, 0xdb, dma[i].n);
+	free(dma[i].p);
+	dma[i].p = NULL;
+	host_dma_blocks--;
+}
+void *host_dma(uint64_t bus, size_t n)
+{
+	for (unsigned i = 0; i < 4096; i++)
+		if (dma[i].p && bus >= dma[i].bus && bus + n <= dma[i].bus + dma[i].n)
+			return dma[i].p + (bus - dma[i].bus);
+	return NULL;
+}
+int host_locked(void) { return have_lock; }
+char host_bar[1 << 20];
+void *rtw_os_bar(void *os) { (void)os; return host_bar; }
+size_t rtw_os_bar_len(void *os) { (void)os; return sizeof host_bar; }
+__attribute__((weak)) uint32_t host_mmio_read(const volatile void *a, int size) { (void)a; (void)size; abort(); }
+__attribute__((weak)) void host_mmio_write(volatile void *a, int size, uint32_t v) { (void)a; (void)size; (void)v; abort(); }
 uint32_t rtw_os_cfg_read(void *os, int off, int size) { uint32_t v = 0; (void)os; memcpy(&v, host_cfg + off, (size_t)size); return v; }
 void rtw_os_cfg_write(void *os, int off, int size, uint32_t v) { (void)os; memcpy(host_cfg + off, &v, (size_t)size); }
 const char *host_fw_dir;
@@ -108,7 +141,8 @@ int rtw_os_firmware(const char *name, const uint8_t **p, size_t *n)
 	*n = (size_t)len;
 	return 0;
 }
-void rtw_os_kick(void) {}
+volatile int host_kicked;
+void rtw_os_kick(void) { host_kicked = 1; }
 
 static void *worker(void *a)
 {

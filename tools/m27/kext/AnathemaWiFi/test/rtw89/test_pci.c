@@ -1,0 +1,565 @@
+/*
+ * test_pci.c: the RTL8852CE driver over a made-up card at the level of its registers and rings: switching it on, the firmware
+ * download, commands, transmission and reception with rings that fill up and wrap, and all of it taken down again. The card
+ * is strict: it finds memory by bus address only and complains about every descriptor or register access it can't make sense
+ * of. Where a register's place matters it is written here as a number, not taken from the driver.
+ *
+ * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
+ */
+#include "../../src/rtw89/rtw89_sta.c"
+#include "../../src/rtw89/linux/core.h"
+#include "../../src/rtw89/linux/fw.h"
+#include "../../src/rtw89/linux/mac.h"
+#include "../../src/rtw89/linux/pci.h"
+#include "../../src/rtw89/linux/phy.h"
+#include "../../src/rtw89/linux/rtw8852c.h"
+#include "os_host.h"
+int printf(const char *, ...); void exit(int) __attribute__((noreturn)); char *getenv(const char *); int usleep(unsigned);
+int pthread_create(unsigned long *, const void *, void *(*)(void *), void *);
+
+static int bad, checks;
+#define OK(c) do { checks++; if (!(c)) { bad++; printf("FAIL %s:%d: %s\n", __func__, __LINE__, #c); } } while (0)
+static unsigned faults;
+#define FAULT(f, ...) do { if (faults++ < 30) printf("card: " f "\n", ##__VA_ARGS__); } while (0)
+#define dev ((struct rtw89_dev *)S.hw->priv)
+
+/* ---- the card ---- */
+#define R(a) (*(u32 *)(card + (a)))
+static u8 card[1 << 20] __aligned(4);
+static u8 efuse[2048];
+/* the transmit channels 0-12 and the two receive queues: number of descriptors, indexes, address */
+static const struct { u16 num, idx, base; } txr[13] = {
+	{ 0x1024, 0x1058, 0x1230 }, { 0x1026, 0x105c, 0x1238 }, { 0x1028, 0x1060, 0x1240 }, { 0x102a, 0x1064, 0x1248 },
+	{ 0x102c, 0x1068, 0x1250 }, { 0x102e, 0x106c, 0x1258 }, { 0x1030, 0x1070, 0x1260 }, { 0x1032, 0x1074, 0x1268 },
+	{ 0x1034, 0x1078, 0x1270 }, { 0x1036, 0x107c, 0x1278 }, { 0x1438, 0x11d0, 0x1458 }, { 0x143a, 0x11d4, 0x1460 },
+	{ 0x1038, 0x1080, 0x1280 } }, rxr[2] = { { 0x1210, 0x1218, 0x1220 }, { 0x1212, 0x121c, 0x1228 } };
+static u32 txhw[13], rxhw[2];
+static struct { u32 fw_bytes, fw_gaps, downloads, h2c, frames, kicks, rx_full, irqs, releases; } n;
+static const u8 *fwpos; static bool fw_header;
+static int fw_fault;					/* 1: no path for commands, 2: bad checksum, 3: silent mailbox */
+static bool hold;					/* releases wait */
+static struct { u16 seq; u8 qsel, macid; } rel[8192]; static u32 nrel, relout;
+static struct { u8 ch, qsel; u32 len; u8 d[1700]; } sent[2048]; static u32 nsent;
+
+static u16 num(u32 a) { return *(u16 *)(card + a); }
+static void irq_raise(u32 haxi) { R(0x10b4) |= haxi; }
+static bool irq_line(void)
+{
+	u32 top = (R(0x10b4) & R(0x10b0) ? 1u << 29 : 0) | (R(0x1a4) & R(0x1a0) ? 1u << 24 : 0) | (R(0x1ac) & R(0x1a8) ? 1u << 25 : 0);
+	R(0x30b4) = top;
+	return top & R(0x30b0);
+}
+
+/* one buffer into receive queue Q: 0 frames and events, 1 release reports. TYPE: the descriptor's packet type */
+static bool card_rx(int q, u32 type, u32 dw1, u32 dw3, const void *p, u32 len)
+{
+	u32 host = R(rxr[q].idx) & 0xfff, next = (rxhw[q] + 1) % num(rxr[q].num);
+	const u8 *bd; u8 *buf; u16 size, opt; u32 lo, desc[4];
+	if (!(R(0x1000) & 1u << 15) || R(0x1000) & 1u << 17)
+		return false;
+	if (next == host) {
+		n.rx_full++;
+		irq_raise(1u << 19);
+		return false;
+	}
+	if (!(bd = host_dma((u64)R(rxr[q].base + 4) << 32 | (R(rxr[q].base) + rxhw[q] * 8), 8))) {
+		FAULT("receive queue %d: descriptor %u isn't in memory", q, rxhw[q]);
+		return false;
+	}
+	size = get_unaligned_le16(bd); opt = get_unaligned_le16(bd + 2); lo = get_unaligned_le32(bd + 4);
+	if (20 + len > size || !(buf = host_dma((u64)(opt >> 6 & 0xff) << 32 | lo, size))) {
+		FAULT("receive queue %d: buffer %u, %u bytes at %x for %u", q, rxhw[q], size, lo, 20 + len);
+		return false;
+	}
+	memset(buf, 0xee, size);
+	put_unaligned_le32(1u << 15 | 1u << 14 | (20 + len), buf);
+	desc[0] = len | type << 24; desc[1] = dw1; desc[2] = 0; desc[3] = dw3;
+	memcpy(buf + 4, desc, 16);
+	memcpy(buf + 20, p, len);
+	rxhw[q] = next;
+	R(rxr[q].idx) = host | next << 16;
+	irq_raise(q ? 1u << 2 : 1u << 0);
+	return true;
+}
+
+static void card_release(void)
+{
+	while (!hold && relout != nrel) {
+		u32 w[8], k = 0;
+		for (; k < 8 && relout + k != nrel; k++)
+			w[k] = (u32)rel[(relout + k) % 8192].seq << 16 | (u32)rel[(relout + k) % 8192].qsel << 8 | rel[(relout + k) % 8192].macid;
+		if (!card_rx(1, 7, 0, 0, w, 4 * k))
+			return;
+		relout += k;
+		n.releases += k;
+	}
+}
+
+static void card_command(const u8 *b, u32 len)
+{
+	u32 dw0 = get_unaligned_le32(b), type = dw0 >> 24 & 15;
+	if ((dw0 & 0x3fff) != len - 16)
+		FAULT("command: says %u bytes, has %u", dw0 & 0x3fff, len - 16);
+	b += 16; len -= 16;
+	if (type == 13 && !(R(0x1e0) >> 1 & 1) && !fw_header)
+		FAULT("a command without firmware");
+	if (type == 13 && (R(0x1e0) >> 5 & 7) == 7) {
+		n.h2c++;
+		if ((get_unaligned_le32(b + 4) & 0x3fff) != len)
+			FAULT("command header: %u bytes of %u", get_unaligned_le32(b + 4) & 0x3fff, len);
+		return;
+	}
+	const struct rtw89_fw_suit *s = rtw89_fw_suit_get(dev, RTW89_FW_NORMAL);
+	if (type == 13) {				/* the header of the firmware file */
+		if (fw_header || len < 8 + 32 || memcmp(b + 8, s->data, 16))
+			FAULT("firmware header: %u bytes", len);
+		fw_header = true;
+		fwpos = s->data + (len - 8);
+		if (fw_fault != 4)
+			R(0x1e0) |= 4;
+		return;
+	}
+	if (type != 14 || !(R(0x1e0) & 4) || (R(0x1e0) >> 5 & 7) == 7) {
+		FAULT("packet type %u in state %x", type, R(0x1e0));
+		return;
+	}
+	/* a piece of a section: the next bytes of the file, or a part of it further on */
+	while (fwpos + len <= s->data + s->size && memcmp(fwpos, b, len)) {
+		fwpos++;
+		n.fw_gaps++;
+	}
+	if (fwpos + len > s->data + s->size) {
+		FAULT("firmware: %u bytes that aren't in the file", len);
+		fwpos = s->data;
+		return;
+	}
+	fwpos += len;
+	n.fw_bytes += len;
+}
+
+static void card_tx(int ch)
+{
+	u32 host = R(txr[ch].idx) & 0xfff, count = num(txr[ch].num);
+	n.kicks++;
+	if (host >= count) {
+		FAULT("channel %d: index %u of %u", ch, host, count);
+		return;
+	}
+	if (!(R(0x1000) & 1u << 7) || R(0x1000) & 1u << 17) {
+		FAULT("channel %d started while transmission is off", ch);
+		return;
+	}
+	while (txhw[ch] != host) {
+		const u8 *bd = host_dma((u64)R(txr[ch].base + 4) << 32 | (R(txr[ch].base) + txhw[ch] * 8), 8), *b;
+		u16 len = bd ? get_unaligned_le16(bd) : 0, opt = bd ? get_unaligned_le16(bd + 2) : 0;
+		u32 size, off, np, got = 0;
+		if (!bd || !(opt & 1u << 14) || !(b = host_dma((u64)(opt >> 6 & 0xff) << 32 | get_unaligned_le32(bd + 4), len)) || len < 16) {
+			FAULT("channel %d: descriptor %u, %u bytes, options %x", ch, txhw[ch], len, opt);
+			return;
+		}
+		txhw[ch] = (txhw[ch] + 1) % count;
+		if (ch == 12) {
+			card_command(b, len);
+			continue;
+		}
+		u32 w0 = get_unaligned_le32(b), w1 = get_unaligned_le32(b + 4), w2 = get_unaligned_le32(b + 8);
+		size = w2 & 0x3fff; np = w1 >> 26; off = 32 + (w0 >> 22 & 1 ? 24 : 0);
+		u16 seq = get_unaligned_le16(b + off);
+		if (!(w0 & 1u << 7) || (int)(w0 >> 16 & 15) != ch || !(seq & 0x8000) || !np || off + 8 + 6 * np != len || size > 1700)
+			FAULT("channel %d: page %08x %08x %08x, number %x, %u bytes", ch, w0, w1, w2, seq, len);
+		u32 at = nsent % 2048;
+		for (u32 i = 0; i < np; i++) {
+			const u8 *a = b + off + 8 + 6 * i;
+			u16 lo = get_unaligned_le16(a); u32 l = lo & 0x7ff;
+			const u8 *p = host_dma((u64)(lo >> 11 & 15) << 32 | get_unaligned_le16(a + 2) | (u32)get_unaligned_le16(a + 4) << 16, l);
+			if (!p || !l || (lo >> 15 != (i == np - 1)) || got + l > sizeof sent[0].d) {
+				FAULT("channel %d: piece %u of %u, %u bytes", ch, i, np, l);
+				return;
+			}
+			memcpy(sent[at].d + got, p, l);
+			got += l;
+		}
+		if (got != size)
+			FAULT("channel %d: frame of %u bytes, pieces of %u", ch, size, got);
+		sent[at].ch = (u8)ch; sent[at].qsel = w2 >> 17 & 63; sent[at].len = got;
+		nsent++; n.frames++;
+		if (nrel - relout >= 8192) {
+			FAULT("more than 8192 frames not released");
+			return;
+		}
+		rel[nrel % 8192].seq = seq & 0x7fff; rel[nrel % 8192].qsel = w2 >> 17 & 63; rel[nrel % 8192].macid = w2 >> 24 & 127;
+		nrel++;
+	}
+	R(txr[ch].idx) = host | txhw[ch] << 16;
+	card_release();
+}
+
+static void card_wrote(u32 a, u32 old)
+{
+	for (int c = 0; c < 13; c++)
+		if (a == txr[c].idx) {
+			card_tx(c);
+			return;
+		}
+	for (int q = 0; q < 2; q++)
+		if (a == rxr[q].idx) {
+			if ((R(a) & 0xfff) >= num(rxr[q].num))
+				FAULT("receive queue %d: index %u", q, R(a) & 0xfff);
+			R(a) = (R(a) & 0xffff) | rxhw[q] << 16;
+			card_release();
+			return;
+		}
+	switch (a) {
+	case 0x04: R(a) &= ~(1u << 8); R(a) |= 1u << 17; break;		/* on at once */
+	case 0x270:							/* the serial bus to the crystal: done; the efuse behind it is empty */
+		if (R(a) >> 31) {
+			u32 v = R(a) & 0x7fffffff, mode = v >> 24 & 3, off = v & 0xff;
+			if (mode == XTAL_SI_NORMAL_READ)
+				v = (v & 0xffff00ff) | (off == XTAL_SI_READ_VAL ? 0xff00 : off == XTAL_SI_CTRL ? XTAL_SI_RDY << 8 : 0);
+			R(a) = v;
+		}
+		break;
+	case 0x88:
+		if (~old & R(a) & 2) {					/* the processor starts */
+			n.downloads++; fw_header = false; fwpos = NULL;
+			if ((R(0x1e0) & 1) && fw_fault != 1)
+				R(0x1e0) |= 2;
+		}
+		if (old & ~R(a) & 2)
+			R(0x1e0) = 0;
+		break;
+	case 0x7160:							/* mailbox: what the card can do */
+		if (!(R(a) & 0xff) || fw_fault == 3)
+			break;
+		if ((R(0x1e0) >> 5 & 7) != 7)
+			FAULT("a mailbox question without firmware");
+		if ((R(0x7140) & 0x7f) == RTW89_FWCMD_H2CREG_FUNC_GET_FEATURE) {
+			R(0x7150) = RTW89_FWCMD_C2HREG_FUNC_PHY_CAP | 4u << 8 | 2u << 16;
+			R(0x7154) = 2 | 3u << 8; R(0x7158) = 0; R(0x715c) = 2u << 8 | 2u << 16;
+			R(0x7164) = 1;
+		}
+		R(a) = 0;
+		break;
+	case 0x1a4: case 0x1ac: case 0x10b4: R(a) = old & ~R(a); break;	/* write one to clear */
+	case 0x1014: if (R(a)) for (int c = 0; c < 13; c++) if (c != 10 && c != 11) { txhw[c] = 0; R(txr[c].idx) = 0; } R(a) = 0; break;
+	case 0x11c4: if (R(a)) for (int c = 10; c < 12; c++) { txhw[c] = 0; R(txr[c].idx) = 0; } R(a) = 0; break;
+	case 0x1200: if (R(a)) for (int q = 0; q < 2; q++) { rxhw[q] = 0; R(rxr[q].idx) = 0; } R(a) = 0; break;
+	}
+}
+
+/* what is always finished at once: the memories set up, queues empty, schedulers ready, calibrations through (PHY at 0x10000) */
+static const struct { u32 at, set, clear; } done[] = {
+	{ 0x8d00, 3, 0 }, { 0x9100, 3, 0 }, { 0x9804, 1u << 31, 0 }, { 0x9824, 1u << 31, 0 }, { 0x981c, 1u << 31, 0 }, { 0x983c, 1u << 31, 0 },
+	{ 0x8430, ~0u, 0 }, { 0x8434, ~0u, 0 }, { 0x9e10, 1u << 31, 0 }, { 0xce34, 0, 1u << 8 }, { 0xce3c, 0, 3 }, { 0xdaf0, 1u << 29, 0 },
+	{ 0x1000, 0, 1u << 3 }, { 0x1174c, 1u << 26 | 0xfffff, 3u << 24 }, { 0x18080, 4, ~4u }, { 0x1bff8, 0x55, 0xaa }, { 0x1c0fc, 1, 0 }, { 0x1c1fc, 1, 0 }, { 0x1c0c8, 8, 0 },
+	{ 0x1c040, 1u << 31, 0 }, { 0x1c064, 1u << 31, 0 }, { 0x1c05c, 1u << 31, 0 }, { 0x1c080, 1u << 31, 0 }, { 0x1c140, 1u << 31, 0 }, { 0x1c164, 1u << 31, 0 },
+	{ 0x1c15c, 1u << 31, 0 }, { 0x1c180, 1u << 31, 0 } };
+static u32 polled_at, polls;
+u32 host_mmio_read(const volatile void *p, int size)
+{
+	u32 a = (u32)((const volatile char *)p - host_bar), v;
+	if (!host_locked())
+		FAULT("read of %x without the lock", a);
+	if (a >= sizeof card || a % (u32)size) {
+		FAULT("read of %d bytes at %x", size, a);
+		return ~0u;
+	}
+	if ((a & ~3u) == polled_at) polls++; else polled_at = a & ~3u, polls = 0;
+	if ((a & ~3u) == 0x30) {
+		u32 at = R(0x30) >> 16 & 0x7ff;
+		R(0x30) = (R(0x30) & 0x7ff0000) | 1u << 29 | efuse[at];
+	} else if ((a & ~3u) == 0x1e0 && fw_header && (R(0x1e0) & 4) && polls > 2 && (R(0x1e0) >> 5 & 7) != 7) {
+		R(0x1e0) = (R(0x1e0) & ~0xe0u) | (fw_fault == 2 ? 2u : 7u) << 5;
+	} else if ((a & ~3u) == 0x179c) {		/* pages: all free */
+		R(0x179c) = R(0x1794) & 0x1fff;
+	} else if ((a & ~3u) == 0x17a8 || (a >= 0x1750 && a < 0x178c)) {
+		R(a & ~3u) = 0x200u << 16 | (a >= 0x17a8 ? 0x200 : 0);
+	} else if ((a & ~3u) == 0x30b4) {
+		irq_line();
+	}
+	for (unsigned i = 0; i < ARRAY_SIZE(done); i++)
+		if ((a & ~3u) == done[i].at)
+			R(done[i].at) = (R(done[i].at) & ~done[i].clear) | done[i].set;
+	v = 0;
+	memcpy(&v, card + a, (size_t)size);
+	return v;
+}
+
+void host_mmio_write(volatile void *p, int size, u32 v)
+{
+	u32 a = (u32)((volatile char *)p - host_bar), old;
+	if (!host_locked())
+		FAULT("write of %x without the lock", a);
+	if (a >= sizeof card || a % (u32)size) {
+		FAULT("write of %d bytes at %x", size, a);
+		return;
+	}
+	old = R(a & ~3u);
+	memcpy(card + a, &v, (size_t)size);
+	card_wrote(a & ~3u, old);
+}
+
+/* the interrupt thread, as in rtw89_xnu.cpp */
+static volatile bool irqs_on = true;
+static void *irq_thread_main(void *x)
+{
+	for (;;) {
+		rtw_os_lock();
+		bool line = irqs_on && irq_line();
+		if (line || host_kicked) {
+			int r;
+			host_kicked = 0;
+			n.irqs += line;
+			r = rtw_lnx_interrupt(line);
+			while (r & RTW_LNX_MORE) {
+				rtw_os_unlock();
+				rtw_os_lock();
+				r = rtw_lnx_interrupt(0);
+			}
+		}
+		/* the firmware's answers to commands that are waited for */
+		if (S.hw && S.registered) {
+			struct rtw89_completion_data ok = { .err = false };
+			int c = atomic_read(&dev->mac.fw_ofld_wait.cond);
+			if (c != RTW89_WAIT_COND_IDLE)
+				rtw89_complete_cond(&dev->mac.fw_ofld_wait, (unsigned)c, &ok);
+		}
+		rtw_os_unlock();
+		usleep(20);
+	}
+	return x;
+}
+
+/* ---- the tests ---- */
+static void ev_scan(void *c, int e) { }
+static u32 rx_got, rx_wrong; static u32 rx_next;
+static void ev_data(void *c, const u8 eth[14], const u8 *p, size_t len)
+{
+	u32 i = len >= 4 ? get_unaligned_le32(p) : ~0u;
+	bool good = i >= rx_next && len >= 4;
+	for (size_t k = 4; k < len; k++)
+		good &= p[k] == (u8)(i * 7 + k);
+	rx_wrong += !good;
+	rx_next = i + 1;
+	rx_got++;
+}
+static void ev_mgmt(void *c, const u8 *f, size_t len, int sig, int ch) { }
+static volatile int space;
+static void ev_space(void *c) { space = 1; }
+static const struct rtw_sta_events ev = { .scan_done = ev_scan, .mgmt = ev_mgmt, .data = ev_data, .tx_space = ev_space };
+
+static void make_efuse(void)
+{
+	static const u8 mac[6] = { 0x00, 0xe0, 0x4c, 0x12, 0x34, 0x56 };
+	u32 o = 4, at = offsetof(struct rtw8852c_efuse, e.mac_addr);
+	memset(efuse, 0xff, sizeof efuse);
+	for (u32 k = at / 8; k <= (at + 5) / 8; k++) {
+		efuse[o++] = (u8)(0x30 | k >> 4); efuse[o++] = (u8)(k << 4);
+		for (u32 i = 0; i < 8; i++, o++)
+			if (k * 8 + i >= at && k * 8 + i < at + 6)
+				efuse[o] = mac[k * 8 + i - at];
+	}
+	at = offsetof(struct rtw8852c_efuse, rfe_type);
+	efuse[o++] = (u8)(0x30 | at / 8 >> 4); efuse[o++] = (u8)(at / 8 << 4 | (0xf & ~(1u << (at % 8 / 2))));
+	efuse[o + at % 2] = 1;
+}
+
+static int probe(void)
+{
+	int r;
+	memset(card, 0, sizeof card);
+	memset(txhw, 0, sizeof txhw); memset(rxhw, 0, sizeof rxhw);
+	nrel = relout = 0;
+	R(0x60) = 2;						/* (the radio switch: on) */
+	R(0x04) = 1u << 17; R(0x08) = ~0u; R(0x0a) |= 0x20;
+	r = rtw_sta_probe(NULL, 0x10ec, 0xc852, 0x10ec, 0xc852, &ev, NULL);
+	return r;
+}
+
+
+/* everything the driver had is given back */
+static void gone(int line)
+{
+	rtw_os_lock();
+	bool ok = rtw_skb_outstanding() == 0;
+	rtw_skb_free_all();
+	ok &= host_dma_blocks == 0;
+	if (!ok) printf("  left behind: %u packets, %u blocks\n", rtw_skb_outstanding(), host_dma_blocks);
+	rtw_os_unlock();
+	checks++;
+	if (!ok) { bad++; printf("FAIL line %d: something was not given back\n", line); }
+}
+
+static void test_download(void)
+{
+	host_quiet = 1;
+	for (fw_fault = 1; fw_fault <= 4; fw_fault++) {
+		int r = probe();
+		OK(r == (fw_fault == 2 ? -22 : -110));
+		if (!r) rtw_sta_remove();
+		gone(__LINE__);
+	}
+	fw_fault = 0;
+	/* no memory for the first, second, ... ring or buffer */
+	int k = 1, r = -1, survived = 0;
+	for (; k < 400; k++) {
+		host_dma_fail = k;
+		r = probe();
+		if (r == 0) { survived++; rtw_sta_remove(); }
+		gone(__LINE__);
+		if (host_dma_fail) break;
+	}
+	OK(r == 0 && k > 20 && k < 400);
+	printf("  probe needs %d blocks of memory; without one it fails cleanly, without %d of them it goes on\n", k - 1, survived - 1);
+	host_dma_fail = 0;
+	host_quiet = 0;
+	memset(&n, 0, sizeof n);
+	OK(probe() == 0);
+	OK(n.downloads == 1 && n.fw_bytes > 300000 && !faults);
+	{ const struct rtw89_fw_suit *f = rtw89_fw_suit_get(dev, RTW89_FW_NORMAL);
+	  printf("  firmware: %u bytes in order, %u skipped, %u of the file's %u left\n", n.fw_bytes, n.fw_gaps, (u32)(f->data + f->size - fwpos), f->size); }
+}
+
+static const u8 ap[6] = { 2, 0, 0, 0, 0, 1 };
+static u8 beacon[24 + 12 + 40] = { 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1,
+	[36] = 1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108, 221, 24, 0, 0x50, 0xf2, 2, 1, 1, 0, 0, 3, 0xa4, 0, 0, 0x27, 0xa4, 0, 0, 0x42, 0x43, 94, 0, 0x62, 0x32, 47, 0 };
+
+static bool wait_until(volatile u32 *v, u32 want)
+{
+	for (int i = 0; i < 30000 && *v < want; i++)
+		usleep(100);
+	return *v >= want;
+}
+
+static void test_commands(void)
+{
+	u32 before = n.h2c, sent_ok = 0;
+	u8 raw[64] = { 0 };
+	host_quiet = 1;
+	for (int i = 0; i < 1500; i++) {
+		struct sk_buff *s;
+		rtw_os_lock();
+		s = rtw89_fw_h2c_alloc_skb_with_hdr(dev, 60);
+		skb_put_data(s, raw, 60);
+		rtw89_h2c_pkt_set_hdr(dev, s, FWCMD_TYPE_H2C, H2C_CAT_TEST, 1, 1, 0, 0, 60);
+		if (rtw89_h2c_tx(dev, s, false) == 0) sent_ok++; else dev_kfree_skb_any(s);
+		rtw_os_unlock();
+	}
+	host_quiet = 0;
+	OK(sent_ok == 1500 && n.h2c == before + 1500);			/* six times round the ring */
+}
+
+static void test_transmit(void)
+{
+	u8 eth[1514] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
+	u32 from = nsent, next = 0, refused = 0, released;
+	int i;
+	/* 1000 frames of every size while no release report comes: the driver stops by itself, and the queue says it is full */
+	hold = true; space = 0;
+	for (i = 0; i < 1500; i++) {
+		put_unaligned_le32((u32)i, eth + 40);
+		u32 len = 60 + (u32)i % 1455;
+		for (u32 k = 44; k < len; k++) eth[k] = (u8)(i + k);
+		int r = rtw_sta_tx(eth, len);
+		OK(r == 0 || r == -EBUSY);
+		if (r) { refused++; break; }
+	}
+	for (int k = 0, last = -1; k < 200 && last != (int)nsent; k++) { last = (int)nsent; usleep(3000); }
+	printf("  %d frames taken, %u on the air without one release, then full\n", i, nsent - from);
+	OK(refused && nsent - from < 1024 && nsent - from > 100 && faults == 0);
+	released = n.releases;
+	rtw_os_lock(); hold = false; card_release(); rtw_os_unlock();
+	for (int k = 0; k < 30000 && !space; k++) usleep(100);
+	OK(space);
+	for (int tries = 0; i < 6000; ) {
+		put_unaligned_le32((u32)i, eth + 40);
+		u32 len = 60 + (u32)i % 1455;
+		for (u32 k = 44; k < len; k++) eth[k] = (u8)(i + k);
+		int r = rtw_sta_tx(eth, len);
+		if (r == 0) { i++; tries = 0; } else if (r == -EBUSY && tries++ < 20000) usleep(50); else { OK(!"stuck"); break; }
+		/* what was sent, in order and whole (no more than the ring of records behind) */
+		rtw_os_lock();
+		while (from != nsent) {
+			const u8 *d = sent[from % 2048].d;
+			if (d[0] == 0x88 && !(d[4] & 1)) {
+				u32 l = 60 + next % 1455;
+				bool ok = get_unaligned_le32(d + 26 + 8 + 26) == next && sent[from % 2048].len == 26 + 8 + l - 14;
+				for (u32 k = 44; ok && k < l; k++) ok = d[26 + 8 - 14 + k] == (u8)(next + k);
+				if (!ok) { OK(!"frame out of order or damaged"); printf("  frame %u: %u\n", next, get_unaligned_le32(d + 60)); rtw_os_unlock(); return; }
+				next++;
+			}
+			from++;
+		}
+		rtw_os_unlock();
+	}
+	for (int k = 0; k < 30000 && relout != nrel; k++) usleep(100);
+	usleep(20000);
+	for (; from != nsent; from++) next += sent[from % 2048].d[0] == 0x88;
+	OK(next == 6000 && n.releases > released && relout == nrel);
+	printf("  %u data frames out, %u release reports, %u interrupts\n", next, n.releases, n.irqs);
+}
+
+static void test_receive(void)
+{
+	u8 f[1600] = { 0x88, 0x02, 0, 0, 0x00, 0xe0, 0x4c, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9 };
+	u32 i = 0, full = 0;
+	memcpy(f + 26, "\xaa\xaa\x03\0\0\0\x08\0", 8);
+	rx_next = rx_got = rx_wrong = 0;
+	/* 5000 frames in bursts larger than the ring of 256 */
+	while (i < 5000) {
+		rtw_os_lock();
+		for (u32 k = 0; k < 400 && i < 5000; k++) {
+			u32 len = 4 + i % 1500;
+			put_unaligned_le16((u16)(i << 4), f + 22);
+			put_unaligned_le32(i, f + 34);
+			for (u32 b = 4; b < len; b++) f[34 + b] = (u8)(i * 7 + b);
+			if (!card_rx(0, 0, 4u << 16, 1u, f, 34 + len + 4)) { full++; break; }
+			i++;
+		}
+		rtw_os_unlock();
+		usleep(100);
+	}
+	OK(wait_until(&rx_got, 5000)); OK(rx_wrong == 0 && full);
+	printf("  %u frames in, %u wrong, the ring was full %u times\n", rx_got, rx_wrong, n.rx_full);
+}
+
+int main(void)
+{
+	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 1, .ies = beacon + 36, .ies_len = 36 };
+	unsigned long t;
+	int r;
+	host_fw_dir = getenv("RTW89_FW");
+	if (!host_fw_dir)
+		return 0;
+	make_efuse();
+	rtw_lnx_start(); host_threads();
+	pthread_create(&t, NULL, irq_thread_main, NULL);
+	test_download();
+	for (int round = 0; round < 3; round++) {
+		r = rtw_sta_start(NULL);
+		if (r) printf("  start: %d; last register %x, %u times; last word: %s", r, polled_at, polls, host_last);
+		OK(r == 0);
+		if (r) break;
+		if (round == 1) { test_commands(); }
+		if (round == 2) {
+			memcpy(b.bssid, ap, 6);
+			rtw_os_lock();
+			struct sk_buff *s = dev_alloc_skb(500);
+			skb_put_data(s, beacon, 72); skb_put_zero(s, 4);
+			memset(IEEE80211_SKB_RXCB(s), 0, sizeof(struct ieee80211_rx_status)); IEEE80211_SKB_RXCB(s)->freq = 5180;
+			ieee80211_rx_napi(S.hw, NULL, s, NULL);
+			rtw_os_unlock();
+			OK((r = rtw_sta_join(&b)) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_authorize() == 0);
+			test_transmit(); test_receive();
+			/* and out of the middle of it all */
+			hold = true;
+			u8 eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
+			for (int i = 0; i < 100; i++) rtw_sta_tx(eth, 60);
+		}
+		rtw_sta_stop();
+		hold = false;
+	}
+	rtw_sta_remove(); gone(__LINE__);
+	printf("rtw89 pci: %d checks, %d failed, %u complaints of the card\n", checks, bad, faults);
+	exit(bad || faults);
+}

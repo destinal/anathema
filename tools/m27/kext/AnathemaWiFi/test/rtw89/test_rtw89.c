@@ -389,7 +389,11 @@ static void test_join(void)
 	/* the last word: were the channel to vanish from the table, nothing more goes out */
 	{ struct ieee80211_channel *c = channel_at(5300); c->flags |= IEEE80211_CHAN_DISABLED;
 	  OK(rtw_sta_tx_mgmt(IEEE80211_STYPE_ACTION, body, 30) == -ENOTCONN && nframes == f0 + 1); c->flags &= ~IEEE80211_CHAN_DISABLED; }
+	got_data = 0; rx(air(0x0208, me, ap, ap, 3, "\xaa\xaa\x03\0\0\0\x88\x8e\x02", 9, 0, 5180)); OK(got_data == 0);
 	OK(rtw_sta_authenticated() == 0);
+	/* the first message of the key agreement follows the association response at once; nothing else is let in that early */
+	rx(air(0x0208, me, ap, ap, 4, "\xaa\xaa\x03\0\0\0\x88\x8e\x02", 9, 0, 5180)); OK(got_data == 1 && last_byte == 2);
+	rx(air(0x0208, me, ap, ap, 5, "\xaa\xaa\x03\0\0\0\x08\0\x02", 9, 0, 5180)); OK(got_data == 1);
 	n = rtw_sta_assoc_body(body, sizeof body, (const u8 *)"net", 3, (const u8 *)"\x30\x02\x01\x00", 4);
 	OK(n > 100 && cfg80211_find_elem(48, body + 4, n - 4) && cfg80211_find_elem(191, body + 4, n - 4) && cfg80211_find_elem(221, body + 4, n - 4));
 	OK(rtw_sta_assoc_body(body, 50, (const u8 *)"net", 3, NULL, 0) == -ENOSPC);
@@ -400,8 +404,10 @@ static void test_join(void)
 	OK(rtw_sta_authorize() == 0);
 	f0 = nframes; OK(rtw_sta_tx(eth, 60) == 0);
 	for (int i = 0; i < 10000 && nframes < f0 + 2; i++) usleep(100);
-	/* ... and the driver asks for a block ack agreement for its TID */
-	OK(nframes == f0 + 2 && frame[(f0 + 1) % 64].d[0] == 0xd0 && frame[(f0 + 1) % 64].d[24] == 3 && frame[(f0 + 1) % 64].d[25] == 0 && (frame[(f0 + 1) % 64].d[27] >> 2 & 15) == 5);
+	/* ... and the driver asks for a block ack agreement for its TID; the two leave by different threads, in either order */
+	{ unsigned q = frame[f0 % 64].d[0] == 0xd0 ? f0 : f0 + 1; const u8 *d = frame[q % 64].d;
+	  OK(nframes == f0 + 2 && d[0] == 0xd0 && d[24] == 3 && d[25] == 0 && (d[27] >> 2 & 15) == 5);
+	  f0 = q == f0 ? f0 + 1 : f0; }
 	{ const u8 *d = frame[f0 % 64].d; struct rtw89_tx_desc_info *i = &frame[f0 % 64].di;
 	  OK(d[0] == 0x88 && d[1] == 0x41 && !memcmp(d + 16, eth, 6) && d[24] == 5 && !memcmp(d + 26, "\xaa\xaa\x03\0\0\0\x08\0", 8));
 	  OK(i->sec_en && i->sec_seq[0] == 1 && !i->is_bmc && i->pkt_size == 26 + 8 + 46); }

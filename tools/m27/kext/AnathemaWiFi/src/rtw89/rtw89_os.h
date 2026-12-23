@@ -671,12 +671,22 @@ dma_addr_t dma_map_single(struct device *d, void *p, size_t n, enum dma_data_dir
 #define dma_mapping_error(d, a) ((a) == 0)
 #define dma_sync_single_for_cpu(d, a, n, dir) rmb()
 #define dma_sync_single_for_device(d, a, n, dir) wmb()
+#ifdef RTW_HOST_MMIO				/* the host tests: a made-up card behind the registers */
+u32 host_mmio_read(const volatile void *a, int size); void host_mmio_write(volatile void *a, int size, u32 v);
+#define readb(a) ((u8)host_mmio_read(a, 1))
+#define readw(a) ((u16)host_mmio_read(a, 2))
+#define readl(a) host_mmio_read(a, 4)
+#define writeb(v, a) host_mmio_write(a, 1, v)
+#define writew(v, a) host_mmio_write(a, 2, v)
+#define writel(v, a) host_mmio_write(a, 4, v)
+#else
 #define readb(a) (*(const volatile u8 *)(a))
 #define readw(a) (*(const volatile u16 *)(a))
 #define readl(a) (*(const volatile u32 *)(a))
 #define writeb(v, a) ((void)(*(volatile u8 *)(a) = (v)))
 #define writew(v, a) ((void)(*(volatile u16 *)(a) = (v)))
 #define writel(v, a) ((void)(*(volatile u32 *)(a) = (v)))
+#endif
 #define NAPI_POLL_WEIGHT 64
 struct napi_struct { int (*poll)(struct napi_struct *, int); struct list_head entry; u8 on, scheduled, running; };
 #define netif_napi_add(dev, n, p) rtw_napi_add(n, p)
