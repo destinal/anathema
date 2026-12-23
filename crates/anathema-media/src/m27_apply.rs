@@ -735,6 +735,11 @@ pub fn menu_bar(t: &mut Tree) -> Result<()> {
     // the same wait by another way: Control Center, calaccessd, communicationtrustd, CMFSyncAgent, dasd (see guest/apply.sh)
     t.say("== CMFSyncAgent off: Control Center waits for it");
     t.off(&format!("{LA}/com.apple.cmfsyncagent.plist"))?;
+    // dasd asks ospredictiond once and waits for good, cloudd waits for dasd and every iCloud question for cloudd: the
+    // answer dasd stores itself on a Mac, where Apple's Sandbox refuses it the lookup (see guest/apply.sh)
+    t.say("== dasd: no question to ospredictiond");
+    t.defaults_write(DAS_PREFS, "pluggedInPredictionInterval", Value::Real(0.0), 0o600)?;
+    t.set(DAS_PREFS, Some(0), Some(0), Some(0o600));
     // it needs Apple's repair frameworks, which no x86 cache has, and called a NULL import at every login
     t.say("== mobilerepaird off for every account");
     t.off(&format!("{LA}/com.apple.mobilerepaird.plist"))?;
@@ -746,6 +751,7 @@ pub fn menu_bar(t: &mut Tree) -> Result<()> {
     Ok(())
 }
 
+const DAS_PREFS: &str = "private/var/root/Library/Preferences/com.apple.duetactivityscheduler.plist";
 const DA_PREFS: &str = "Library/Preferences/SystemConfiguration/com.apple.DiskArbitration.diskarbitrationd.plist";
 
 /// launchd daemons of Apple silicon hardware a PC does not have (see apply), mirrored in guest/apply.sh.
@@ -1321,6 +1327,9 @@ mod tests {
         assert!(!t.exists("private/var/db/com.apple.xpc.launchd/disabled.501.plist"));
         let (da, _) = t.read_plist(DA_PREFS).unwrap();
         assert!(matches!(da.get("DADisableUnreadableNotification"), Some(Value::Bool(true))));
+        let das = parse_any(&fs::read(t.p(DAS_PREFS)).unwrap()).unwrap().0;
+        assert!(matches!(das.get("pluggedInPredictionInterval"), Some(Value::Real(x)) if *x == 0.0));
+        assert_eq!(t.mode_of(DAS_PREFS).unwrap(), 0o600);
         assert_eq!(t.meta[DA_PREFS]["mode"].as_u64(), Some(0o644));
         // a second pass (KSA, siriactionsd and cmfsyncagent already moved) changes nothing and doesn't fail
         menu_bar(&mut t).unwrap();
