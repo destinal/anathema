@@ -10,6 +10,8 @@ The backend also drives the Wi-Fi 5 generation, Wireless-AC 9260, 9560, 9462 and
 Built with `QWX_FW_DIR`, it also drives the Qualcomm WCN6855 and QCA6390 (chip backend `src/qwx`).
 With `M27_WIFI_MT76=1` on the stick build (or `MT76_FW_DIR=dir` for `build.sh`) it also drives MediaTek's MT7921 and
 MT7922 (AMD RZ608 and RZ616), with the backend in `src/mt76`; see [MediaTek](../AnxWiFi80211/README.md#mediatek-mt7921-and-mt7922).
+With `M27_WIFI_RTW89=1` (or `RTW89_FW_DIR=dir`) it also drives Realtek's RTL8852CE, with the backend in `src/rtw89`; see
+[Realtek](../AnxWiFi80211/README.md#realtek-rtl8852ce).
 
 This is the bring-up and fallback driver: no IO80211Family or airportd involved, so it is the first step on a new
 card, a way online when the native interface doesn't come up, and the smallest front end to copy when porting
