@@ -446,8 +446,8 @@ def beside(a):
         # twice, the second time after macOS restarted by itself; the first fills most of the free space, the old build area with it
         e2e.use_disk(out / "use.img", password, a.use_mib)
         vars_after = out / "firmware-vars-after-install.fd"
-        first = e2e.boot(a, out, target=other, vars_from=vars_after, use_path=out / "use.img")
-        second = e2e.boot(a, out, "boot2", target=other, vars_from=out / "boot-vars.fd", use_path=out / "use.img")
+        first = e2e.boot(a, out, target=other, vars_from=vars_after, use_path=out / "use.img", menu=True)
+        second = e2e.boot(a, out, "boot2", target=other, vars_from=out / "boot-vars.fd", use_path=out / "use.img", menu=True)
         used = "WRITTEN" in first["use"] and "KEPT" in second["use"]
         print("macOS kept what was written before it restarted:", used, flush=True)
     # and the old system's drive once more after the first start of the new one

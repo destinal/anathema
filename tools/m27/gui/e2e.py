@@ -441,7 +441,7 @@ def use(q, proc, bdir, size, path, seconds=3000):
     return text.split("=== start ")[-1].splitlines() if text else []
 
 
-def boot(a, out, name="boot", target=None, vars_from=None, use_path=None):
+def boot(a, out, name="boot", target=None, vars_from=None, use_path=None, menu=False):
     password = (out / "password").read_text().strip()
     if vars_from:
         a = argparse.Namespace(**{**vars(a), "ovmf_vars": str(vars_from)})
@@ -459,6 +459,12 @@ def boot(a, out, name="boot", target=None, vars_from=None, use_path=None):
     try:
         q = Qmp(out / (name + "-qmp.sock"))
         frame = bdir / "frame.ppm"
+        if menu:
+            # the start menu: any arrow stops its countdown, and macOS is the last system in it
+            for _ in range(40):
+                q.key("down"); time.sleep(0.5)
+            q.shot(bdir / "menu.png")
+            q.key("ret")
         n, steady, typed = 0, 0, None
         while time.monotonic() - t0 < a.seconds and proc.poll() is None:
             time.sleep(15)
