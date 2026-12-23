@@ -10,7 +10,7 @@
 
 namespace {
 enum : uint32_t {                       // offsets in the buffer
-	KERNEL1 = 0x1000, KERNEL2 = 0x1800, DESC = 0x2000, TABLE = 0x2080, SURF = 0x20c0, CURBE = 0x2100, SLM_GROUPS = 2, REST = EU_THREADS - SLM_GROUPS,
+	KERNEL1 = 0x1000, KERNEL2 = 0x1800, DESC = 0x2000, CURBE = 0x2100, SLM_GROUPS = 2, REST = EU_THREADS - SLM_GROUPS,
 	HALVES = 0xc00,                     // in the marks
 };
 static_assert(sizeof kClear <= KERNEL2 - KERNEL1 && sizeof kClearSlm <= DESC - KERNEL2, "programs");
@@ -24,8 +24,9 @@ struct Cs {
 };
 } // namespace
 
-uint32_t hgtClearJob(uint32_t *b, uint32_t va, uint32_t mark, uint32_t looks, uint32_t rest)
+uint32_t hgtClearJob(uint32_t *batch, uint32_t *b, uint32_t va, uint32_t mark, uint32_t looks, uint32_t rest, uint32_t random)
 {
+	const uint32_t TABLE = (random % 64) * 32, SURF = 0x800 + (random >> 6) % 64 * 32;
 	auto at = [b](uint32_t off) { return b + off / 4; };
 	for (uint32_t i = 0; i < sizeof kClear / 4; i++) at(KERNEL1)[i] = kClear[i];
 	for (uint32_t i = 0; i < sizeof kClearSlm / 4; i++) at(KERNEL2)[i] = kClearSlm[i];
@@ -39,7 +40,7 @@ uint32_t hgtClearJob(uint32_t *b, uint32_t va, uint32_t mark, uint32_t looks, ui
 	uint32_t *c = at(CURBE);
 	c[0] = 0; c[1] = mark; c[2] = looks; c[3] = REST - 1; c[4] = rest;
 
-	Cs o{b};
+	Cs o{batch};
 	o.flush(); o.invalidate();
 	o.put(PIPELINE_SELECT | 2); o.put(0);
 	o.put(STATE_BASE_ADDRESS | 8);
@@ -54,7 +55,7 @@ uint32_t hgtClearJob(uint32_t *b, uint32_t va, uint32_t mark, uint32_t looks, ui
 	o.put(MEDIA_STATE_FLUSH); o.put(0);
 	o.flush();
 	o.put(MI(OP_BATCH_END, 0)); o.put(0);
-	return (uint32_t)(o.p - b) * 4;
+	return (uint32_t)(o.p - batch) * 4;
 }
 
 uint32_t hgtClearSeen(const volatile uint32_t *b, uint32_t mark)

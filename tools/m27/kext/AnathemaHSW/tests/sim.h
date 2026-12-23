@@ -123,7 +123,8 @@ struct Sim {
 			return;
 		}
 		switch (op) {
-		case OP_NOOP: case OP_ARB_ON_OFF: break;
+		case OP_NOOP: if (user && !c && (bb & 0xfff)) for (uint32_t *x = bbGG ? gg(bb) : pp(bb); (bb & 0xfff) && !*x; x++) bb += 4; break;      // the rest of the page at once
+		case OP_ARB_ON_OFF: break;
 		case 0x23: next(); next(); if (user) privileged++; else bad("GGTT update"); break;
 		case 0x28: next(); next(); if (user) privileged++; break;
 		case 0x2a: r = next(); a = next(); if (user) privileged++; else { auto g = [&](uint32_t x) -> uint32_t & { return x >= 0x2600 && x < 0x2640 ? gpr[(x - 0x2600) / 4] : reg[x]; }; g(a) = g(r); } break;
@@ -206,6 +207,7 @@ struct Sim {
 		};
 		o.free = [](void *c, HgtMem *m) { Sim *s = (Sim *)c; for (uint32_t i = 0; i < m->pages; i++) s->mem.erase(m->bus[i]); s->live.erase(m->cpu); ::free(m->cpu); delete[] m->bus; s->allocs--; };
 		o.read = [](void *c, uint64_t bus, void *to) { auto i = ((Sim *)c)->mem.find(bus); if (i == ((Sim *)c)->mem.end()) return false; memcpy(to, i->second, 4096); return true; };
+		o.random = [](void *) { static uint64_t x = 88172645463325252ull; x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x; };
 		o.log = log;
 		return o;
 	}

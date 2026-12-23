@@ -29,25 +29,40 @@ struct HgtOps {
 	bool (*alloc)(void *ctx, uint32_t pages, HgtMem *out);
 	void (*free)(void *ctx, HgtMem *m);
 	bool (*read)(void *ctx, uint64_t bus, void *to);    // copies a client's 4 KB page into the kernel's memory
+	uint64_t (*random)(void *ctx);
 	void (*log)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 };
 
 enum {
 	HGT_GUARD = 128,                    // entries above the display's range that we leave alone: it reads ahead
 	HGT_GGTT_END = 524288,
-	HGT_SPACES = 64,                    // clients at once; [0] is the kernel's own
+	HGT_SPACES = 128,                   // clients at once; [0] is the kernel's own
 	HGT_RING_PAGES = 64,
 	HGT_CTX_PAGES = 17,                 // HSW_CXT_TOTAL_SIZE
 	HGT_JOBS = 256,                     // jobs waiting or running
 	HGT_JOB_BATCHES = 16,               // batches in one job
-	HGT_COPY_PAGES = 4096,              // 16 MB for the copies of all jobs' batches, in pieces of 1 MB
+	HGT_COPY_PAGES = 12288,             // 48 MB for the copies of all jobs' batches, in pieces of 1 MB, each taken when first needed
+	HGT_CHECKS = 4,                     // batches being checked at once
+	// What one process and what one user's processes together may have of each: something is always left for other users
+	HGT_OWN_SPACES = 8, HGT_OWN_JOBS = 64, HGT_OWN_COPY = 2304,
+	HGT_USER_SPACES = HGT_SPACES * 3 / 4, HGT_USER_JOBS = HGT_JOBS * 3 / 4, HGT_USER_COPY = HGT_COPY_PAGES * 3 / 4, HGT_USER_CHECKS = HGT_CHECKS - 1,
 };
 static const uint64_t HGT_VA_SIZE = 1ull << 31;       // addresses a client has
 
-enum { HGT_OK = 0, HGT_EINVAL = -1, HGT_ENOMEM = -2, HGT_EFULL = -3, HGT_EDEAD = -4, HGT_ELOST = -5, HGT_EREFUSED = -6 };
+enum { HGT_OK = 0, HGT_EINVAL = -1, HGT_ENOMEM = -2, HGT_EFULL = -3, HGT_EDEAD = -4, HGT_ELOST = -5, HGT_EREFUSED = -6, HGT_EAGAIN = -7 };
 
 // The program behind a connection. A number is used again and a program can start itself anew: what stays is whose it is and its code
 struct HgtOwner { uint32_t pid, uid; uint8_t code[20]; };       // pid 0: nobody's. code: the signature's hash of the code
+
+// A process and what it has of the engine, through all its connections
+struct HgtProgram {
+	HgtOwner who;
+	uint32_t refs, jobs, copy, checks;  // connections; jobs waiting or running; pages of copies; batches being checked
+	bool ran;                           // one of its jobs has ended
+	uint64_t used;                      // time on the engine and for checking its batches, to share it out evenly
+	uint64_t longUntil, activeAt;       // until then it counts as one with long jobs; when it last had to do with the engine
+};
+static const uint64_t HGT_LONG_NS = 50000000, HGT_LONG_FOR_NS = 30ull * 1000000000, HGT_ACTIVE_NS = 100000000;      // a long job; so long its program is known for it; so long after its last job a program counts as busy
 
 struct HgtSpace {
 	bool open, dead;                    // dead: it hung the engine; nothing more is taken from it
@@ -60,7 +75,11 @@ struct HgtSpace {
 	bool hold, leaving;                 // hold: nothing more goes on the ring, someone waits for its end. leaving: nobody waits for its results
 	uint32_t hangs;
 	HgtOwner owner;
-	uint64_t used, jobNs;               // time on the engine, to share it out evenly; how long its jobs take
+	HgtProgram *prog;
+	bool checking;                      // a job of it is between hgtCheckBegin and hgtCheckEnd
+	uint32_t room;                      // pages that its next copy needs, after it has run out of them
+	uint64_t wantedAt;                  // when it was last turned away because of others: it waits, though it has nothing in the queue
+	uint64_t jobNs;                     // how long its jobs take
 	uint64_t submitted, completed;      // its own job numbers. completed: nothing of it runs any more, also after a hang
 	uint64_t good;                      // the last one that the chip finished
 };
@@ -87,18 +106,36 @@ struct HgtJob {
 enum { HGT_PARTS = 7 };
 struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir, asleep, clears, clearNs, reclears, partNs[HGT_PARTS], bans, userBans, kept, refused, copied, parseNs; };     // asleep: refused register accesses; reclears: clears that had missed a thread or a half slice; kept: jobs taken before older ones of others
 
+// A job's batches being copied and checked, which needs no lock: the parser reads only the client's pages, which stay while its space is `checking`
+struct HgtCheck {
+	HgtSpace *s;                        // nullptr: free
+	HgtBatch b[HGT_JOB_BATCHES];
+	uint32_t n, at, pages;              // its part of the copies' memory
+	HgtMem prog, page;                  // the parser's ring part and page
+	uint32_t end, progAt, progLen, badVa, badCmd;
+	const char *why;
+	int e;
+	uint64_t ns;
+};
+
 struct Hgt {
 	HgtOps ops;
+	bool closing;                       // set by the caller before hgtStop: nothing new is checked. Then it waits until checks is 0
+	uint32_t checks;
+	HgtCheck check[HGT_CHECKS];
+	HgtProgram program[HGT_SPACES];
+	uint64_t shortUntil;                // the engine has just done a long job: until then those with short ones go first
 	bool up, lost;                      // lost: the engine no longer works; nothing runs until the next hgtStart
 	bool awake;                         // the chip has acknowledged forcewake: only then registers below 0x40000 are touched
 	bool swizzled;                      // TILECTL's swizzle bit was on when we came: put back when we go
 	bool slept;                         // between hgtSleep and hgtWake: the chip isn't touched, jobs wait
 	bool stuck;                         // it didn't even answer the reset: it may still use its memory, so none is given back
 	uint32_t border;                    // first GGTT entry above the CPU's aperture. Below it is the display's (AnathemaFB)
-	HgtMem ring, hws, scratch, golden, eu;  // eu: the job that clears what a client left in the execution units
+	HgtMem ring, hws, scratch, golden, eu, euBatch;     // eu, euBatch: the job that clears what a client left in the execution units; its commands
+	uint32_t euPde, euVa;                   // where it is now in the kernel's own space: at another place each time
 	uint32_t tail;                      // bytes, where we write next
 	uint32_t ringDone;                  // the chip has read up to here
-	HgtMem chunk[HGT_COPY_PAGES / 256], prog, page;     // copies of batches; the parser's ring part and page
+	HgtMem chunk[HGT_COPY_PAGES / 256];                 // copies of batches
 	uint8_t copyUsed[HGT_COPY_PAGES];
 	bool irq;                           // the engine says when a job is done: set with hgtIrq
 	bool unchecked;                     // tests only: clients' batches run as they are
@@ -113,7 +150,7 @@ struct Hgt {
 	uint32_t hangMs, jobMs, hangAloneMs, jobAloneMs, leaveMs;
 	uint64_t startNs, moveNs, waitNs;   // of the oldest job on the ring; of the last sign of life; since when somebody else waits (0: nobody)
 	uint32_t lastSign[HGT_SIGNS];
-	uint64_t usedFloor;                 // HgtSpace.used of whoever had the engine last: nobody saves up time while idle
+	uint64_t usedFloor;                 // HgtProgram.used of whoever had the engine last: nobody saves up time while idle
 	HgtBad bad[HGT_BAD];                // programs whose jobs were stopped, and their users
 	HgtSpace *residue;                  // whose data may still be in the execution units; HGT_NOBODY: of someone who is gone
 	bool keepResidue;                   // tests only: shows that there is something to clear
@@ -147,8 +184,14 @@ int hgtUnmap(Hgt *h, HgtSpace *s, uint64_t va, uint32_t pages);
 bool hgtQuiesce(Hgt *h, HgtSpace *s);
 bool hgtTryQuiesce(Hgt *h, HgtSpace *s);                // the same without waiting. False: not yet, call again soon; until then nothing more of s starts
 void hgtLeave(Hgt *h, HgtSpace *s);                     // before hgtClose: drops what waits; what runs is stopped soon
-int hgtSubmit(Hgt *h, HgtSpace *s, const HgtBatch *b, uint32_t n, uint64_t *seq);
+// A job in three steps, the middle one without the caller's lock, so that a long batch keeps nobody else waiting. Begin: HGT_EFULL: later
+// again. End, always after a Begin that went well: HGT_EAGAIN: at once again from Begin, with more room
+int hgtCheckBegin(Hgt *h, HgtSpace *s, const HgtBatch *b, uint32_t n, HgtCheck **out);
+void hgtCheck(Hgt *h, HgtCheck *c);
+int hgtCheckEnd(Hgt *h, HgtCheck *c, uint64_t *seq);
+int hgtSubmit(Hgt *h, HgtSpace *s, const HgtBatch *b, uint32_t n, uint64_t *seq);      // the three in one
 
+bool hgtReset(Hgt *h);                                  // for tests: resets the idle engine
 // for tests: runs dwords on the ring itself (privileged), in the kernel's own context
 int hgtRunRing(Hgt *h, const uint32_t *dw, uint32_t n);
 uint32_t hgtHwsRead(Hgt *h, uint32_t dword);

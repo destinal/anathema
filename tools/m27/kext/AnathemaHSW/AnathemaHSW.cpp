@@ -18,6 +18,7 @@
 #include <sys/proc.h>
 #include <sys/kauth.h>
 #include <sys/vnode.h>
+#include <sys/random.h>
 #include "hgt.h"
 #include "hgt_regs.h"
 #include "accel_hsw.h"
@@ -130,6 +131,7 @@ HgtOps AnathemaHSW::ops()
 		d->release();
 		return ok;
 	};
+	o.random = [](void *) { uint64_t v; read_random(&v, sizeof v); return v; };
 	o.log = logLine;
 	return o;
 }
@@ -241,11 +243,17 @@ void AnathemaHSW::halt()
 	if (lock) {
 		IOLockLock(lock);
 		ending = true;
+		gSlept = false;                                 // calls that waited for the end of a sleep go on, and see that it is over
+		IOLockWakeup(lock, &gSlept, false);
+		if (h) h->closing = true;
+		while (h && h->checks) {
+			uint64_t until;
+			clock_interval_to_deadline(1, kMillisecondScale, &until);
+			IOLockSleepDeadline(lock, &ending, *(AbsoluteTime *)&until, THREAD_UNINT);
+		}
 		while (running) { IOLockWakeup(lock, &ending, false); IOLockSleep(lock, &running, THREAD_UNINT); }
 		if (h && h->up) hgtStop(h);
 		hswAccelUse(nullptr, 0);                        // only now, in the same breath: from here on programs' pages are given back without asking the chip
-		gSlept = false;
-		IOLockWakeup(lock, &gSlept, false);
 		IOLockUnlock(lock);
 		hook(false);
 	}

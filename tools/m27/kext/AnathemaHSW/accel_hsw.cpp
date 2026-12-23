@@ -13,7 +13,7 @@ static uint32_t gen;                                    // a stopped engine take
 static uint16_t devId;
 static bool stuck;
 static void (*notify)(void);
-enum { OUT_MAX = 64, VA_BITS = 31 };                    // jobs one connection may have waiting or running, of HGT_JOBS
+enum { OUT_MAX = HGT_OWN_JOBS, VA_BITS = 31 };          // jobs one process may have waiting or running
 
 struct Locked { Locked() { hswLock(); } ~Locked() { hswUnlock(); } };
 static HgtSpace *space(const nvc_accel_conn *c) { return c && c->s && H && c->gen == gen ? c->s : nullptr; }
@@ -147,9 +147,7 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *, 
 void nvc_accel_chan_free(nvc_accel_conn *, nvc_accel_chan *ch) { hswFree(ch, sizeof *ch); }
 static uint32_t jobsFree(const HgtSpace *s)
 {
-	uint64_t out = s->submitted - s->completed;
-	uint32_t mine = out < OUT_MAX ? (uint32_t)(OUT_MAX - out) : 0, all = HGT_JOBS - (H->put - H->done);
-	return mine < all ? mine : all;
+	return s->prog->jobs < OUT_MAX ? OUT_MAX - s->prog->jobs : 0;
 }
 uint32_t nvc_accel_chan_room(nvc_accel_chan *ch) { Locked l; HgtSpace *s = space(ch->c); return s ? jobsFree(s) * HGT_JOB_BATCHES : 0; }
 int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint32_t n, uint64_t *seq)
@@ -162,12 +160,18 @@ int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint
 	for (uint32_t i = 0; !e && i < n;) {
 		HgtBatch b[HGT_JOB_BATCHES];
 		uint32_t k = 0;
-		while (s && !jobsFree(s) && !s->dead) { hswUnlock(); hswSleepMs(1); hswLock(); s = space(ch->c); }     // others filled the queue; every job ends
-		if (!s) { e = HGT_ELOST; break; }
 		for (; k < HGT_JOB_BATCHES && i < n; k++, i++) b[k] = HgtBatch{(uint32_t)p[i].va, p[i].va_len};
-		while ((e = hgtSubmit(H, s, b, k, seq)) == HGT_EFULL && !hgtIdle(H)) {      // the copies of others' batches take the room
-			hswUnlock(); hswSleepMs(1); hswLock();
+		for (;;) {
+			Hgt *h = H;                                 // stays until its last check has ended, also when the driver stops
+			HgtCheck *check;
 			if (!(s = space(ch->c))) { e = HGT_ELOST; break; }
+			e = hgtCheckBegin(h, s, b, k, &check);
+			if (e == HGT_EFULL) { hswUnlock(); hswSleepMs(1); hswLock(); continue; }       // too many jobs, its own or others'; every job ends
+			if (e) break;
+			hswUnlock();
+			hgtCheck(h, check);
+			hswLock();
+			if ((e = hgtCheckEnd(h, check, seq)) != HGT_EAGAIN) break;
 		}
 	}
 	hswUnlock();

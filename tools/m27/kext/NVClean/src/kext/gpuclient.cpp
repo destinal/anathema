@@ -398,6 +398,9 @@ bool gpuclient_init(void)
 // The limits, from the machine and the card, at the first connection that can ask RM. Video memory is RM's heap: what is left
 // of it above the total is for the driver and RM (the screen, channels' own state). Counts: RM's own memory for a channel or a
 // connection is in no account, so their number is what bounds it.
+#ifndef AGPU_CONNECTIONS                 // of one program, and of all
+#define AGPU_CONNECTIONS 32, 256
+#endif
 static bool limitsKnown(void) { uint64_t program, total; glimit_get(GL_CLIENTS, &program, &total); return total != 0; }
 static bool setLimits(nvc_accel_conn *conn)
 {
@@ -408,7 +411,7 @@ static bool setLimits(nvc_accel_conn *conn)
     // nvc_lim_sys, nvc_lim_vram, nvc_lim_chan, nvc_lim_conn for one program, the same with _all for all programs.
     static const char *const one[GL_KINDS] = { "nvc_lim_sys", "nvc_lim_vram", "nvc_lim_chan", "nvc_lim_conn" };
     static const char *const all[GL_KINDS] = { "nvc_lim_sys_all", "nvc_lim_vram_all", "nvc_lim_chan_all", "nvc_lim_conn_all" };
-    const uint64_t def[GL_KINDS][2] = { { ram / 4, ram / 2 }, { heap / 4 * 3, heap / 8 * 7 }, { 16, 256 }, { 32, 256 } };
+    const uint64_t def[GL_KINDS][2] = { { ram / 4, ram / 2 }, { heap / 4 * 3, heap / 8 * 7 }, { 16, 256 }, { AGPU_CONNECTIONS } };
     uint64_t lim[GL_KINDS][2];
     for (int k = 0; k < GL_KINDS; k++) {
         const uint64_t unit = k == GL_SYSTEM || k == GL_VIDEO ? 1ull << 20 : 1;

@@ -33,11 +33,10 @@
 namespace {
 
 enum : uint32_t {                       // our GGTT range, in pages above the border
-	P_RING = HGT_GUARD + 16, P_HWS = P_RING + HGT_RING_PAGES + 16, P_SCRATCH = P_HWS + 1,
+	P_RING = HGT_GUARD + 16, P_HWS = P_RING + HGT_RING_PAGES + 16, P_SCRATCH = P_HWS + 1, P_EUBATCH = P_SCRATCH + 8,
 	P_CTX = 1024,                       // 32 pages a client
 	P_PD = 65536,                       // 512 entries a client: directory entries, not mappings
 	P_COPY = 131072,
-	EU_VA = 1 << 20,                    // the clearing job, in the kernel's own space
 	RING_BYTES = HGT_RING_PAGES * 4096, JOB_DW = 64 + 2 * HGT_JOB_BATCHES, PART_DW = 8192,
 };
 
@@ -165,7 +164,7 @@ bool startEngine(Hgt *h, HgtSpace *s)
 	wr(h, RING_HWSTAM, ~0u);
 	rd(h, RENDER_HWS_PGA);
 	wr(h, RING_INSTPM, mEn(TLB_INVALIDATE | SYNC_FLUSH));
-	if (!until(h, RING_INSTPM, SYNC_FLUSH, 0, 2000)) LOG(h, "TLB invalidation didn't finish");
+	if (!until(h, RING_INSTPM, SYNC_FLUSH, 0, 2000)) { LOG(h, "TLB invalidation didn't finish"); return false; }     // entries of the client before: leads to a reset
 	wr(h, RING_START, (h->border + P_RING) << 12);
 	wr(h, PP_DIR_DCLV, ~0u);                                // all 512 entries
 	wr(h, PP_DIR_BASE, ppDir(s));
@@ -258,6 +257,7 @@ bool bringUp(Hgt *h)
 	bind(h, h->border + P_RING, &h->ring);
 	bind(h, h->border + P_HWS, &h->hws);
 	bind(h, h->border + P_SCRATCH, &h->scratch);
+	bind(h, h->border + P_EUBATCH, &h->euBatch);
 	ggttFlush(h);
 	h->cur = nullptr;
 	stopEngine(h);
@@ -297,6 +297,31 @@ bool othersWait(Hgt *h)
 {
 	if (h->cur && h->cur->hold) return true;
 	for (uint32_t i = h->issued; i != h->put; i++) { HgtSpace *s = at(h, i).s; if (s && s != h->cur && !s->dead) return true; }
+	const uint64_t t = h->ops.now(h->ops.ctx);              // turned away because others hold what it needs
+	for (const HgtSpace &s : h->space) if (s.open && s.wantedAt && &s != h->cur && t - s.wantedAt < 20000000) return true;
+	return false;
+}
+
+// Has this program long jobs? One that nobody knows yet may have
+bool isLong(const HgtProgram *p, uint64_t t) { return !p->ran || t < p->longUntil; }
+
+// The chip can't be taken from a running job. So that programs with long ones, however many, get no more than half of its time while others
+// have short ones to do: after a long job the engine is kept for the short ones for as long as it took, unless there are none
+void ranFor(Hgt *h, HgtSpace *s, uint64_t t, uint64_t took)
+{
+	if (!s || !s->prog) return;
+	s->prog->used += took;
+	s->prog->activeAt = t;
+	s->prog->ran = true;
+	s->jobNs = took > s->jobNs ? took : (s->jobNs * 3 + took) / 4;
+	if (took <= HGT_LONG_NS) return;
+	s->prog->longUntil = t + HGT_LONG_FOR_NS;
+	h->shortUntil = t + took;
+}
+bool keptForShort(Hgt *h, uint64_t t)
+{
+	if (t >= h->shortUntil) return false;
+	for (const HgtProgram &p : h->program) if (p.refs && !isLong(&p, t) && (p.jobs || t - p.activeAt < HGT_ACTIVE_NS)) return true;
 	return false;
 }
 
@@ -308,25 +333,26 @@ bool choose(Hgt *h)
 {
 	const bool empty = h->issued == h->done;
 	while (empty && h->issued != h->put && !at(h, h->issued).s) h->issued++, h->done++;       // dropped
-	const uint64_t slice = h->sliceUs * 1000ull, spent = h->ops.now(h->ops.ctx) - h->sliceNs;
+	const uint64_t t = h->ops.now(h->ops.ctx), slice = h->sliceUs * 1000ull, spent = t - h->sliceNs;
+	const bool kept = keptForShort(h, t);
 	uint32_t best = h->put, mine = h->put;
 	bool others = false;
 	for (uint32_t i = h->issued; i != h->put; i++) {
 		HgtSpace *s = at(h, i).s;
-		if (!s) continue;
+		if (!s || (kept && !s->dead && isLong(s->prog, t))) continue;
 		if (s == h->cur) { if (mine == h->put) mine = i; } else others = true;
-		if (!s->hold && (best == h->put || s->used < at(h, best).s->used)) best = i;
+		if (!s->hold && (best == h->put || s->prog->used < at(h, best).s->prog->used)) best = i;
 	}
 	if (h->cur && h->cur->hold) mine = h->put;
 	if (mine != h->put && (!others || spent <= slice)) best = mine;
 	const uint32_t n = h->issued - h->done;
-	if (!empty && (best != mine || (others ? spent + (n + 1) * h->cur->jobNs > slice : n >= 2 && n * h->cur->jobNs > 2 * slice))) return false;
+	if (!empty && (best != mine || (others ? spent + (n + 1) * h->cur->jobNs > slice : n >= 2 && n * h->cur->jobNs > 2 * slice) || h->cur->jobNs > HGT_LONG_NS || !h->cur->prog->ran)) return false;
 	if (best == h->put) return false;
 	if (best != h->issued) h->st.kept++;
 	uint8_t j = h->order[best % HGT_JOBS];
 	for (uint32_t i = best; i != h->issued; i--) h->order[i % HGT_JOBS] = h->order[(i - 1) % HGT_JOBS];
 	h->order[h->issued % HGT_JOBS] = j;
-	h->usedFloor = at(h, h->issued).s->used;
+	h->usedFloor = at(h, h->issued).s->prog->used;
 	return true;
 }
 
@@ -352,14 +378,33 @@ bool leave(Hgt *h)
 }
 
 // Clears registers and shared local memory of the execution units and the URB, in the kernel's own space: no client can reach the
-// job. Before: the ring is disabled and nobody's registers are live. After: the same
-bool clearEU(Hgt *h)
+// job. Its commands lie in the GGTT, where no thread can write; what its threads read and write lies at another place each time, and so do
+// the marks' value and table. Before: the ring is disabled and nobody's registers are live. After: the same.
+// tries: 1 the first time. A hardware thread that isn't reached has something of the client on it that didn't end with its job (never seen
+// on a real chip in 4 million clearings): the caller resets the engine, which ends it
+bool clearEU(Hgt *h, uint32_t tries)
 {
 	uint64_t t = h->ops.now(h->ops.ctx);
 	uint32_t seen = 0;
-	for (uint32_t i = 0; i < 4 && seen != EU_ALL; i++) {
-		if (!++h->mark) { h->mark = 1; __builtin_memset((char *)h->eu.cpu + EU_MARKS, 0, 4096); }      // a mark is used once
-		hgtClearJob((uint32_t *)h->eu.cpu, EU_VA, h->mark, h->looks << i * 2, h->rest);
+	for (uint32_t i = 0; i < tries && seen != EU_ALL; i++) {
+		const uint64_t r = h->ops.random(h->ops.ctx);
+		do h->mark = (uint32_t)h->ops.random(h->ops.ctx); while (!h->mark);
+		if (h->euVa) hgtUnmap(h, &h->space[0], h->euVa, EU_PAGES);
+		h->euVa = (uint32_t)(((r & 0x3ff) % 511 + 1) << 22 | ((r >> 10 & 0x3ff) % (1024 - EU_PAGES + 1)) << 12);       // within one page table, which moves along
+		HgtSpace *k = &h->space[0];
+		HgtMem &pt = k->pt[h->euPde];
+		if ((h->euVa >> 22) != h->euPde) {
+			ggtt(h, k->pdPage + h->euPde, hswPDE(k->scratchPT.bus[0]));
+			k->pt[h->euVa >> 22] = pt; pt = HgtMem{};
+			h->euPde = h->euVa >> 22;
+			ggtt(h, k->pdPage + h->euPde, hswPDE(k->pt[h->euPde].bus[0]));
+			ggttFlush(h);
+		}
+		hgtMap(h, k, h->euVa, h->eu.bus, EU_PAGES);
+		__builtin_memset(h->eu.cpu, 0, EU_PAGES * 4096);
+		const uint32_t bytes = hgtClearJob((uint32_t *)h->euBatch.cpu, (uint32_t *)h->eu.cpu, h->euVa, h->mark, h->looks << i * 2, h->rest, (uint32_t)(r >> 20));
+		if (bytes > 4096) return false;
+		barrier();
 		if (!startEngine(h, &h->space[0])) return false;
 		part(h, 2);
 		Out o = begin(h, JOB_DW);
@@ -367,7 +412,7 @@ bool clearEU(Hgt *h)
 		put(o, MI(OP_LRI, 3));                              // the client may have changed these two
 		put(o, CACHE_MODE_0); put(o, 0xffff0000);
 		put(o, CACHE_MODE_1); put(o, 0xffff0000 | PIXEL_SUBSPAN_COLLECT_OPT_DISABLE);
-		put(o, MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT | MI_BATCH_NON_SECURE); put(o, EU_VA);
+		put(o, MI(OP_BATCH_START, 0) | MI_BATCH_NON_SECURE); put(o, (h->border + P_EUBATCH) << 12);
 		flush(o);
 		invalidate(o);
 		crumb(o, ++h->crumb);
@@ -390,20 +435,23 @@ bool clearEU(Hgt *h)
 	return true;
 }
 
+void strike(Hgt *h, const HgtOwner &o, uint32_t points);
 bool enter(Hgt *h, HgtSpace *s)
 {
 	uint64_t t = h->ops.now(h->ops.ctx);
 	h->partAt = t;
+	h->waitNs = 0;                                          // others have waited for the one who had it until now
 	if (h->cur && !leave(h)) {
 		LOG(h, "client %u: the engine didn't come to rest (head %x tail %x ipehr %x)", h->cur->idx, rd(h, RING_HEAD), h->tail, rd(h, RING_IPEHR));
-		if (h->cur->idx) { h->cur->dead = true; h->cur->hangs++; }
+		if (h->cur->idx) { h->cur->dead = true; h->cur->hangs++; strike(h, h->cur->owner, HGT_PT_HANG); }
 		if (!reset(h)) return false;
 		if (!leave(h)) return lose(h);
 	}
 	h->cur = nullptr;
-	if (s->idx && h->residue && h->residue != s && !h->keepResidue && !clearEU(h)) {     // once more after a reset, then nobody gets the engine
+	if (s->idx && h->residue && h->residue != s && !h->keepResidue && !clearEU(h, 1)) {  // once more after a reset, then nobody gets the engine
+		if (h->residue != HGT_NOBODY) { LOG(h, "client %u (program %u) left something running", h->residue->idx, h->residue->owner.pid); h->residue->dead = true; h->residue->hangs++; strike(h, h->residue->owner, HGT_PT_HANG); }
 		if (!reset(h)) return false;
-		if (!leave(h) || !clearEU(h)) return lose(h);
+		if (!leave(h) || !clearEU(h, 4)) return lose(h);
 		h->cur = nullptr;
 	}
 	if (s->idx) h->residue = s;
@@ -471,56 +519,18 @@ bool fetch(void *c, uint32_t va, uint32_t *to)              // through the kerne
 	uint64_t bus = (e & 0xfffff000u) | (uint64_t)(e & 0x7f0) << 28;
 	return e && bus != b->s->scratch.bus[0] && b->h->ops.read(b->h->ops.ctx, bus, to);
 }
-uint32_t *chunk(void *c, uint32_t n)
-{
-	Hgt *h = *(Hgt **)c;
-	if (n >= HGT_COPY_PAGES / 256) return nullptr;
-	if (!h->chunk[n].cpu) {
-		if (!alloc(h, 256, &h->chunk[n])) return nullptr;
-		bind(h, h->border + P_COPY + n * 256, &h->chunk[n]);
-		ggttFlush(h);
-	}
-	return (uint32_t *)h->chunk[n].cpu;
-}
+uint32_t *chunk(void *c, uint32_t n) { Hgt *h = *(Hgt **)c; return n < HGT_COPY_PAGES / 256 ? (uint32_t *)h->chunk[n].cpu : nullptr; }    // hgtCheckBegin took those it needs
 
-// Copies and checks the job's batches into the longest free stretch of the copies' memory
-int approve(Hgt *h, HgtJob &j)
+void copyBack(Hgt *h, HgtProgram *p, uint32_t at, uint32_t pages) { for (uint32_t i = 0; i < pages; i++) h->copyUsed[at + i] = 0; p->copy -= pages; }
+void finish(Hgt *h, HgtJob &j)
 {
-	uint32_t at = 0, len = 0, busy = 0;
-	for (uint32_t i = 0, k = 0; i < HGT_COPY_PAGES; i++) { if (h->copyUsed[i]) { k = 0; busy++; } else if (++k > len) { len = k; at = i + 1 - k; } }
-	const uint32_t tail = (HP_PROG_MAX * 4 + 4095) / 4096 + 1, most = HP_COPY_MAX / 1024;
-	if (len <= tail + 1) return HGT_EFULL;
-	bool all = len - tail >= most;
-	struct { Hgt *h; HgtSpace *s; } both = {h, j.s};
-	HgtParse p;
-	p.ctx = &both; p.fetch = fetch; p.chunk = chunk;
-	p.first = at * 1024; p.limit = p.first + (all ? most : len - tail) * 1024;
-	p.base = (h->border + P_COPY) << 12;
-	p.prog = (uint32_t *)h->prog.cpu; p.page = (uint32_t *)h->page.cpu;
-	uint64_t t = h->ops.now(h->ops.ctx);
-	hgtParseBegin(&p);
-	int e = HP_OK;
-	for (uint32_t i = 0; !e && i < j.n; i++) e = hgtParseBatch(&p, j.b[i].va, j.b[i].bytes);
-	if (!e) e = hgtParseEnd(&p);
-	j.progAt = (p.at + 1023) & ~1023u; j.progLen = p.progLen;
-	for (uint32_t i = 0; !e && i < p.progLen; i++) {
-		uint32_t d = j.progAt + i, *c = chunk(&both, d / HP_CHUNK);
-		if (!c) e = HP_NOMEM; else c[d % HP_CHUNK] = p.prog[i];
-	}
-	h->st.parseNs += h->ops.now(h->ops.ctx) - t;
-	if (e == HP_LONG && !all && busy && p.at >= p.limit) return HGT_EFULL;     // others' jobs are in the way
-	if (e == HP_NOMEM || (e && !p.why)) return HGT_ENOMEM;
-	if (e) {
-		if (h->st.refused++ < 50) LOG(h, "client %u: batch refused at %x: %s (command %x)", j.s->idx, p.badVa, p.why, p.badCmd);
-		return HGT_EREFUSED;
-	}
-	h->st.copied += (p.at - p.first) * 4;
-	j.copyPage = at; j.copyPages = (j.progAt + j.progLen + 1023) / 1024 - at;
-	for (uint32_t i = 0; i < j.copyPages; i++) h->copyUsed[at + i] = 1;
-	return HGT_OK;
+	if (!j.s) return;
+	copyBack(h, j.s->prog, j.copyPage, j.copyPages);
+	j.copyPages = 0;
+	j.s->prog->jobs--;
+	if (j.seq > j.s->completed) j.s->completed = j.seq;
+	j.s = nullptr;
 }
-
-void finish(Hgt *h, HgtJob &j) { for (uint32_t i = 0; i < j.copyPages; i++) h->copyUsed[j.copyPage + i] = 0; j.copyPages = 0; if (j.s && j.seq > j.s->completed) j.s->completed = j.seq; j.s = nullptr; }
 
 bool same(const HgtBad &b, const HgtOwner &o, bool user)
 {
@@ -576,6 +586,7 @@ void hang(Hgt *h, const char *why)
 	LOG(h, "  acthd %x head %x tail %x ipehr %x bbaddr %x instdone %x fault %x", rd(h, RING_ACTHD), rd(h, RING_HEAD), rd(h, RING_TAIL),
 	    rd(h, RING_IPEHR), rd(h, RING_BBADDR), rd(h, RING_INSTDONE), rd(h, RING_FAULT));
 	h->st.hangs++;
+	ranFor(h, s, t, t - h->startNs);
 	s->hangs++;
 	s->dead = true;                                         // its registers and its other jobs can't be trusted; nobody else was on the ring
 	if (!s->leaving) strike(h, s->owner, HGT_PT_HANG);
@@ -587,6 +598,7 @@ void hang(Hgt *h, const char *why)
 
 void dropSpace(Hgt *h, HgtSpace *s)
 {
+	if (s->prog && !--s->prog->refs) *s->prog = HgtProgram{};
 	for (uint32_t i = 0; i < 512; i++) drop(h, &s->pt[i]);
 	drop(h, &s->scratchPT);
 	drop(h, &s->scratch);
@@ -648,7 +660,7 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 	h->rest = 8;
 	h->sliceUs = 2000;
 	for (uint32_t i = 0; i < HGT_JOBS; i++) h->order[i] = (uint8_t)i;
-	if (!alloc(h, HGT_RING_PAGES, &h->ring) || !alloc(h, 1, &h->hws) || !alloc(h, 1, &h->scratch) || !alloc(h, HGT_CTX_PAGES, &h->golden) || !alloc(h, EU_PAGES, &h->eu) || !alloc(h, HP_PROG_MAX / 1024, &h->prog) || !alloc(h, 1, &h->page)) { hgtStop(h); return HGT_ENOMEM; }
+	if (!alloc(h, HGT_RING_PAGES, &h->ring) || !alloc(h, 1, &h->hws) || !alloc(h, 1, &h->scratch) || !alloc(h, HGT_CTX_PAGES, &h->golden) || !alloc(h, EU_PAGES, &h->eu) || !alloc(h, 1, &h->euBatch)) { hgtStop(h); return HGT_ENOMEM; }
 	uint32_t clk = rd(h, LCPLL_CTL);
 	if (clk == ~0u || clk & LCPLL_OFF || !(clk & LCPLL_LOCK)) { LOG(h, "the chip's main clock is off (%x): nothing touched", clk); hgtStop(h); return HGT_ELOST; }
 	if (!forcewake(h, true)) { LOG(h, "forcewake: no answer (ack %x threads %x)", rd(h, FORCEWAKE_ACK), rd(h, THREAD_STATUS)); hgtStop(h); return HGT_ELOST; }
@@ -656,7 +668,9 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 	for (uint32_t p = h->border + HGT_GUARD; p < HGT_GGTT_END; p++) ggtt(h, p, hswPTE(h->scratch.bus[0]));     // an empty entry is a fault behind VT-d
 	swizzleOff(h);
 	int e = newSpace(h, 0);
-	if (!e) e = hgtMap(h, &h->space[0], EU_VA, h->eu.bus, EU_PAGES);
+	h->euPde = 1;
+	if (!e) e = hgtMap(h, &h->space[0], 1 << 22, h->eu.bus, EU_PAGES);
+	h->euVa = 1 << 22;
 	h->residue = HGT_NOBODY;                                // whoever used the chip before us
 	if (e) { hgtStop(h); return e; }
 	if (!reset(h)) { hgtStop(h); return HGT_ELOST; }
@@ -708,19 +722,20 @@ void hgtStop(Hgt *h)
 	drop(h, &h->scratch);
 	drop(h, &h->golden);
 	drop(h, &h->eu);
-	drop(h, &h->prog);
-	drop(h, &h->page);
+	drop(h, &h->euBatch);
+	for (HgtCheck &c : h->check) { drop(h, &c.prog); drop(h, &c.page); }
 	for (HgtMem &m : h->chunk) drop(h, &m);
 	h->up = false;
 	h->cur = nullptr;
 }
 
 static void retire(Hgt *h);
+static bool rest(Hgt *h, HgtSpace *s);
 void hgtSleep(Hgt *h)
 {
 	if (!h->up || h->slept) return;
 	if (!h->lost) {
-		if (h->cur && h->cur->idx) hgtQuiesce(h, h->cur);       // its registers are in its image, the kernel's space is loaded
+		if (h->cur && h->cur->idx) while (!rest(h, h->cur)) h->ops.delay(h->ops.ctx, 5);      // its registers are in its image, the kernel's space is loaded
 		while (!h->lost && h->issued != h->done) { retire(h); h->ops.delay(h->ops.ctx, 5); }
 	}
 	if (!h->lost && h->cur) { h->partAt = h->ops.now(h->ops.ctx); leave(h); h->cur = nullptr; }
@@ -767,7 +782,8 @@ static void retire(Hgt *h)
 		if (j.progDone < j.progLen) { issue(h, j); h->moveNs = h->ops.now(h->ops.ctx); break; }        // nothing else was put behind it
 		h->done++;
 		const uint64_t t = h->ops.now(h->ops.ctx), took = t - h->startNs;
-		if (j.s) { if (j.seq > j.s->good) j.s->good = j.seq; j.s->used += took; j.s->jobNs = (j.s->jobNs * 3 + took) / 4; }
+		if (j.s && j.seq > j.s->good) j.s->good = j.seq;
+		ranFor(h, j.s, t, took);
 		finish(h, j);
 		h->st.jobs++;
 		h->startNs = h->moveNs = t;
@@ -833,8 +849,24 @@ HgtSpace *hgtOpen(Hgt *h, int *err, const HgtOwner &owner)
 {
 	*err = h->lost || !h->up || hgtBanned(h, owner) ? HGT_ELOST : HGT_EFULL;
 	if (*err == HGT_ELOST) return nullptr;
-	for (uint32_t i = 1; i < HGT_SPACES; i++)
-		if (!h->space[i].open) { if ((*err = newSpace(h, i))) return nullptr; h->space[i].owner = owner; return &h->space[i]; }
+	uint32_t mine = 0, users = 0;
+	HgtProgram *p = nullptr, *none = nullptr;
+	for (HgtProgram &x : h->program) {
+		if (!x.refs) { if (!none) none = &x; continue; }
+		if (!owner.pid || x.who.uid != owner.uid || !x.who.pid) continue;
+		users += x.refs;
+		if (x.who.pid == owner.pid && !__builtin_memcmp(x.who.code, owner.code, sizeof owner.code)) { p = &x; mine = x.refs; }
+	}
+	if (mine >= HGT_OWN_SPACES || users >= HGT_USER_SPACES) return nullptr;
+	if (!p) p = none;
+	if (!p) return nullptr;
+	for (uint32_t i = 1; i < HGT_SPACES; i++) if (!h->space[i].open) {
+		if ((*err = newSpace(h, i))) return nullptr;
+		h->space[i].owner = p->who = owner;
+		h->space[i].prog = p;
+		p->refs++;
+		return &h->space[i];
+	}
 	return nullptr;
 }
 
@@ -847,6 +879,11 @@ bool hgtQuiesce(Hgt *h, HgtSpace *s)
 // Only the client whose directory is loaded reaches anything, and only with what is on the ring: jobs that still wait begin
 // with a TLB invalidation of their own
 bool hgtTryQuiesce(Hgt *h, HgtSpace *s)
+{
+	if (s->checking) { s->hold = true; return false; }      // the parser reads its pages. Never at hgtClose: a call of the client still runs
+	return rest(h, s);
+}
+static bool rest(Hgt *h, HgtSpace *s)
 {
 	if (h->up && !h->lost && h->cur == s) {
 		retire(h);
@@ -898,7 +935,7 @@ int hgtMap(Hgt *h, HgtSpace *s, uint64_t va, const uint64_t *bus, uint32_t pages
 	bool fresh = false;
 	for (uint32_t d = first >> 10; d <= last >> 10; d++) {
 		if (s->pt[d].cpu) continue;
-		if (!alloc(h, 1, &s->pt[d])) return HGT_ENOMEM;
+		if (!alloc(h, 1, &s->pt[d])) { if (fresh) { ggttFlush(h); if (h->cur == s) s->stale = true; } return HGT_ENOMEM; }
 		copy(s->pt[d].cpu, s->scratchPT.cpu, 4096);
 		barrier();
 		ggtt(h, s->pdPage + d, hswPDE(s->pt[d].bus[0]));
@@ -923,25 +960,118 @@ int hgtUnmap(Hgt *h, HgtSpace *s, uint64_t va, uint32_t pages)
 	return HGT_OK;
 }
 
-int hgtSubmit(Hgt *h, HgtSpace *s, const HgtBatch *b, uint32_t n, uint64_t *seq)
+int hgtCheckBegin(Hgt *h, HgtSpace *s, const HgtBatch *b, uint32_t n, HgtCheck **out)
 {
-	if (h->lost || !h->up) return HGT_ELOST;
+	if (h->lost || !h->up || h->closing) return HGT_ELOST;
 	if (s->dead) return HGT_EDEAD;
 	if (n > HGT_JOB_BATCHES) return HGT_EINVAL;
-	for (uint32_t i = 0; i < n; i++) if (b[i].va & 7 || !b[i].bytes || b[i].va >= HGT_VA_SIZE || b[i].bytes > HGT_VA_SIZE - b[i].va) return HGT_EINVAL;
-	if (h->put - h->done >= HGT_JOBS) return HGT_EFULL;
+	uint64_t bytes = 0;
+	for (uint32_t i = 0; i < n; i++) {
+		if (b[i].va & 7 || !b[i].bytes || b[i].va >= HGT_VA_SIZE || b[i].bytes > HGT_VA_SIZE - b[i].va) return HGT_EINVAL;
+		bytes += b[i].bytes;
+	}
+	HgtProgram *p = s->prog, users = {};
+	for (const HgtProgram &x : h->program) if (x.refs && (&x == p || (p->who.pid && x.who.pid && x.who.uid == p->who.uid))) { users.jobs += x.jobs; users.copy += x.copy; users.checks += x.checks; }
+	const uint64_t t = h->ops.now(h->ops.ctx);
+	p->activeAt = t;
+	if (s->checking || s->hold || p->checks || p->jobs >= HGT_OWN_JOBS) return HGT_EFULL;
+	// Room for the copy and what the ring does: first as much as the batches themselves have, and four times as much each time that isn't enough
+	uint32_t pages = s->room ? s->room : bytes / 4096 + 8 < HGT_OWN_COPY ? (uint32_t)(bytes / 4096) + 8 : (uint32_t)HGT_OWN_COPY;
+	if (h->unchecked) pages = 0;
+	if (pages > HGT_OWN_COPY - p->copy) return HGT_EFULL;   // its own jobs have it
+	s->wantedAt = t;                                        // what it lacks from here on, others have
+	HgtCheck *c = nullptr;
+	for (HgtCheck &x : h->check) if (!x.s) c = &x;
+	if (!c || h->put - h->done + h->checks >= HGT_JOBS) return HGT_EFULL;
+	if (p->who.pid && (users.jobs >= HGT_USER_JOBS || users.checks >= HGT_USER_CHECKS || users.copy + pages > HGT_USER_COPY)) return HGT_EFULL;
+	uint32_t at = 0;
+	for (uint32_t i = 0, k = 0; k < pages; i++) { if (i == HGT_COPY_PAGES) return HGT_EFULL; k = h->copyUsed[i] ? 0 : k + 1; at = i + 1 - k; }
+	if (!alloc(h, HP_PROG_MAX / 1024, &c->prog) || !alloc(h, 1, &c->page)) return HGT_ENOMEM;
+	for (uint32_t i = at / 256; pages && i <= (at + pages - 1) / 256; i++) if (!h->chunk[i].cpu) {
+		if (!alloc(h, 256, &h->chunk[i])) return HGT_ENOMEM;
+		bind(h, h->border + P_COPY + i * 256, &h->chunk[i]);
+		ggttFlush(h);
+	}
+	for (uint32_t i = 0; i < pages; i++) h->copyUsed[at + i] = 1;
+	s->wantedAt = 0;
+	s->checking = true;
+	p->copy += pages; p->checks++; h->checks++;
+	c->s = s; c->n = n; c->at = at; c->pages = pages;
+	for (uint32_t i = 0; i < n; i++) c->b[i] = b[i];
+	*out = c;
+	return HGT_OK;
+}
+
+void hgtCheck(Hgt *h, HgtCheck *c)
+{
+	c->e = HGT_OK; c->why = nullptr; c->end = c->progAt = c->at * 1024; c->progLen = 0; c->ns = 0;
+	if (!c->pages) return;
+	struct { Hgt *h; HgtSpace *s; } both = {h, c->s};
+	const uint32_t room = c->pages * 1024;
+	HgtParse p;
+	p.ctx = &both; p.fetch = fetch; p.chunk = chunk;
+	p.first = c->at * 1024; p.limit = p.first + (room < HP_COPY_MAX ? room : (uint32_t)HP_COPY_MAX);
+	p.base = (h->border + P_COPY) << 12;
+	p.prog = (uint32_t *)c->prog.cpu; p.page = (uint32_t *)c->page.cpu;
+	const uint64_t t = h->ops.now(h->ops.ctx);
+	hgtParseBegin(&p);
+	int e = HP_OK;
+	for (uint32_t i = 0; !e && i < c->n; i++) e = hgtParseBatch(&p, c->b[i].va, c->b[i].bytes);
+	if (!e) e = hgtParseEnd(&p);
+	c->end = p.at;
+	c->progAt = (p.at + 1023) & ~1023u; c->progLen = p.progLen;
+	const bool most = c->pages == HGT_OWN_COPY;
+	if (!e && c->progAt + c->progLen > (c->at + c->pages) * 1024) e = HP_LONG;
+	for (uint32_t i = 0; !e && i < p.progLen; i++) { const uint32_t d = c->progAt + i; chunk(&both, d / HP_CHUNK)[d % HP_CHUNK] = p.prog[i]; }
+	if (e == HP_NOMEM || (e == HP_LONG && !most)) c->e = HGT_EAGAIN;           // over the end of its room
+	else if (e) { c->e = HGT_EREFUSED; c->why = p.why ? p.why : "copy too long"; c->badVa = p.badVa; c->badCmd = p.badCmd; }
+	c->ns = h->ops.now(h->ops.ctx) - t;
+}
+
+int hgtCheckEnd(Hgt *h, HgtCheck *c, uint64_t *seq)
+{
+	HgtSpace *s = c->s;
+	HgtProgram *p = s->prog;
+	c->s = nullptr;
+	s->checking = false;
+	p->checks--; h->checks--;
+	if (!p->jobs && p->used < h->usedFloor) p->used = h->usedFloor;            // nobody saves up time while idle
+	p->used += c->ns;
+	h->st.parseNs += c->ns;
+	int e = c->e;
+	if (h->lost || h->closing) e = HGT_ELOST; else if (s->dead) e = HGT_EDEAD;
+	const uint32_t keep = e ? 0 : c->pages ? (c->progAt + c->progLen + 1023) / 1024 - c->at : 0;
+	copyBack(h, p, c->at + keep, c->pages - keep);
+	s->room = 0;
+	if (e == HGT_EAGAIN) s->room = c->pages * 4 < HGT_OWN_COPY ? c->pages * 4 : (uint32_t)HGT_OWN_COPY;
+	if (e == HGT_EREFUSED && h->st.refused++ < 50) LOG(h, "client %u: batch refused at %x: %s (command %x)", s->idx, c->badVa, c->why, c->badCmd);
+	if (e) return e;
+	h->st.copied += (c->end - c->at * 1024) * 4;
 	HgtJob &j = at(h, h->put);
 	j.s = s;
-	j.n = n;
-	for (uint32_t i = 0; i < n; i++) j.b[i] = b[i];
-	j.copyPages = j.progAt = j.progLen = j.progDone = 0;
-	if (!h->unchecked) if (int e = approve(h, j)) { j.s = nullptr; return e; }
-	if (s->submitted == s->completed && s->used < h->usedFloor) s->used = h->usedFloor;
+	j.n = c->n;
+	for (uint32_t i = 0; i < c->n; i++) j.b[i] = c->b[i];
+	j.copyPage = c->at; j.copyPages = keep;
+	j.progAt = c->progAt; j.progLen = c->progLen; j.progDone = 0;
 	*seq = j.seq = ++s->submitted;
+	p->jobs++;
 	h->put++;
 	hgtPump(h);
 	return HGT_OK;
 }
+
+int hgtSubmit(Hgt *h, HgtSpace *s, const HgtBatch *b, uint32_t n, uint64_t *seq)
+{
+	HgtCheck *c;
+	for (;;) {
+		int e = hgtCheckBegin(h, s, b, n, &c);
+		if (e) return e;
+		hgtCheck(h, c);
+		if ((e = hgtCheckEnd(h, c, seq)) != HGT_EAGAIN) return e;
+	}
+}
+
+bool hgtReset(Hgt *h) { return hgtIdle(h) && reset(h); }
 
 int hgtRunRing(Hgt *h, const uint32_t *dw, uint32_t n)
 {

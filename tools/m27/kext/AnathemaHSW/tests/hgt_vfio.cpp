@@ -196,6 +196,7 @@ static void onCrash(int sig)                                // our memory can't 
 }
 
 #define CHECK(c) do { bool ok_ = (c); printf("%s %s\n", ok_ ? "ok  " : "FAIL", #c); fails += !ok_; } while (0)
+#define CHECK_QUIET(c) do { if (!(c)) CHECK(c); } while (0)
 struct Buf {
 	HgtMem m{}; HgtSpace *sp; uint32_t va, at = 0;
 	Buf(HgtSpace *sp, uint32_t va, uint32_t pages) : sp(sp), va(va) { if (!o.alloc(o.ctx, pages, &m) || hgtMap(&h, sp, va, m.bus, pages)) die("buffer"); }
@@ -533,6 +534,68 @@ static void irq()
 	CHECK(one() == 1);
 	doWr(nullptr, GTIMR, imr); doWr(nullptr, GTIIR, GT_RENDER_USER); hgtIrq(&h, false);
 }
+// Does a thread that a shader starts itself outlive the job? It counts in memory; its code stays mapped at the same place in every space, as a
+// thread whose code goes away would run zeros, which the manual warns of
+static void child()
+{
+	static uint32_t reached; reached = 0;
+	auto done = [] { printf("    MI_MODE %x instdone %x sc %x sampler %x row %x\n", reg(RING_MI_MODE), reg(RING_INSTDONE), reg(0x7100), reg(0xe160), reg(0xe164)); };
+	for (int stage = 0; stage < 2; stage++) {
+		HgtSpace *a = space(), *b = space();
+		{ Buf ca(a, 0x10000, 1), ta(a, 0x20000, 1), da(a, 0x400000, 1), cb(b, 0x10000, 1); const uint64_t resets = h.st.resets, again = h.st.reclears;
+		  for (HgtSpace *s : {&h.space[0], b}) { CHECK(!hgtMap(&h, s, 0x20000, ta.m.bus, 1)); CHECK(!hgtMap(&h, s, 0x400000, da.m.bus, 1)); }
+		  spawnPage((uint32_t *)ta.m.cpu, 0x400000);
+		  printf("  before:\n"); done();
+		  ca.at = (uint32_t)(copyGroups((uint32_t *)ca.m.cpu, 0x20000, 0, 1, 0, 2) - (uint32_t *)ca.m.cpu);
+		  double t = secs(); CHECK(!ca.go()); run();
+		  const uint32_t at = da.p()[16];
+		  printf("  the job is over after %.0f us; the child is at %u%s\n", (secs() - t) * 1e6, at, h.st.hangs ? " (it hung)" : ""); done();
+		  if (stage) { cb.store(0x10800, 5); cb.go(); run(); printf("  another program's job ran: %x; the child is at %u; clears done again %lu, resets %lu\n", cb.p()[512], da.p()[16], h.st.reclears - again, h.st.resets - resets); }
+		  for (int i = 0; i < 100 && da.p()[17] != 0xd0d0; i++) { usleep(1000); if (i < 3 || i == 99) { printf("    %d ms later: %u\n", i + 1, da.p()[16]); done(); } }
+		  reached = da.p()[16]; printf("  in the end: %u, %x\n", reached, da.p()[17]);
+		  if (!stage && reached && da.p()[17] != 0xd0d0) { printf("the child doesn't end: engine reset\n"); fails++; fflush(stdout); leaveChip(); _exit(1); }
+		  for (HgtSpace *s : {&h.space[0], b}) for (uint32_t va : {0x20000u, 0x400000u}) hgtUnmap(&h, s, va, 1);
+		  hgtClose(&h, a); hgtClose(&h, b); }
+		if (!reached) break;
+	}
+}
+// A surface that goes around the caches (MOCS "uncached"): does the chip see what the CPU has written but not yet sent to memory?
+static void uncached()
+{
+	HgtSpace *a = space();
+	{ enum { N = 64 }; Buf c(a, 0x10000, 1), t(a, 0x20000, 1), from(a, 0x400000, N), to(a, 0x500000, N); uint32_t old = 0, fresh = 0;
+	  for (int round = 0; round < 50; round++) for (uint32_t mocs : {0u, 2u, 3u}) {
+		t.pair(0, 0x400000, 0x500000); ((uint32_t *)t.m.cpu)[(COPY_FIRST + 0x20) / 4 + 5] = mocs << 16;
+		for (uint32_t i = 0; i < N * 1024; i++) from.p()[i] = 0x5ec2e700;
+		for (uint32_t i = 0; i < N * 4096; i += 64) __builtin_ia32_clflush((char *)from.m.cpu + i);
+		__builtin_ia32_mfence();
+		for (uint32_t i = 0; i < N * 1024; i++) from.p()[i] = 0;
+		c.copy(t, 0, N); CHECK_QUIET(!c.go()); run();
+		uint32_t o = 0; for (uint32_t p = 0; p < N; p++) for (uint32_t w = 0; w < 64; w++) o += to.p()[p * 1024 + w] == 0x5ec2e700; if (mocs == 2) old += o; else fresh += o;
+	  }
+	  printf("  old contents seen through an uncached surface: %u of %u words; through cached ones: %u\n", old, 50 * N * 64, fresh); CHECK(!old && !fresh); }
+	hgtClose(&h, a);
+}
+// Level 3 lines of a program whose job was stopped before they were written back: does the next one find them, or does its memory change?
+static void hungresidue()
+{
+	for (int round = 0; round < 3; round++) {
+		HgtSpace *a = space(), *b = space();
+		{ enum { N = 128 };                                 // 512 KB; the copy touches the first 256 bytes of each page
+		  Buf ca(a, 0x10000, 2), ta(a, 0x20000, 1), sa(a, 0x30000, 1), da(a, 0x40000000, N), ea(a, 0x50000000, N), cb(b, 0x10000, 2), tb(b, 0x20000, 1), eb(b, 0x50000000, N), ob(b, 0x60000000, 2 * N);
+		  for (uint32_t i = 0; i < N * 1024; i++) { da.p()[i] = 0x5ec2e700 + i % 251; eb.p()[i] = 0x600d0000 + i % 199; }
+		  ta.pair(0, 0x40000000, 0x50000000); spinPage((uint32_t *)sa.m.cpu, 0); tb.pair(0, 0x50000000, 0x60000000); tb.pair(1, 0x40000000, 0x60000000 + N * 4096);
+		  ca.copy(ta, 0, N); ca.at = (uint32_t)(copyGroups((uint32_t *)ca.m.cpu + ca.at, 0x30000, 0, 140) - (uint32_t *)ca.m.cpu);
+		  for (uint32_t i = 0; i < ca.at; i++) if (ca.p()[i] == PIPE_CONTROL) ca.p()[i + 1] = ca.p()[i + 1] & ~PC_DC_FLUSH;
+		  ca.go(); run(); CHECK(a->dead);
+		  uint32_t reached = 0; for (uint32_t p = 0; p < N; p++) for (uint32_t w = 0; w < 64; w++) reached += ea.p()[p * 1024 + w] == da.p()[p * 1024 + w];
+		  cb.copy(tb, 0, N); cb.copy(tb, 1, N); cb.go(); run();
+		  uint32_t foreign = 0, changed = 0; for (uint32_t p = 0; p < N; p++) for (uint32_t w = 0; w < 64; w++) foreign += ob.p()[p * 1024 + w] != 0x600d0000 + (p * 1024 + w) % 199 || ob.p()[(p + N) * 1024 + w];
+		  for (uint32_t i = 0; i < N * 1024; i++) changed += eb.p()[i] != 0x600d0000 + i % 199;
+		  printf("  of the first's %u words %u had reached memory when it was stopped; the second reads %u wrong, %u of its own were changed\n", N * 64, reached, foreign, changed); CHECK(!foreign && !changed);
+		  hgtClose(&h, a); hgtClose(&h, b); }
+	}
+}
 // Shaders without an end, which no parser can see: stopped by the clock, the other client's jobs all right
 static void loops()
 {
@@ -599,6 +662,9 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "priv")) priv();
 		else if (!strcmp(argv[i], "hang")) hang();
 		else if (!strcmp(argv[i], "irq")) irq();
+		else if (!strcmp(argv[i], "child")) child();
+		else if (!strcmp(argv[i], "uncached")) uncached();
+		else if (!strcmp(argv[i], "hungresidue")) hungresidue();
 		else if (!strcmp(argv[i], "signs")) signs();
 		else if (!strcmp(argv[i], "loops")) loops();
 		else if (!strcmp(argv[i], "swizzle")) { printf("  ARB_MODE %x TILECTL %x\n", reg(ARB_MODE), reg(TILECTL)); CHECK(!(reg(ARB_MODE) & ARB_MODE_SWIZZLE) && !(reg(TILECTL) & TILECTL_SWZCTL)); }

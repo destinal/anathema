@@ -75,8 +75,9 @@ int main(int argc, char **)
 			ca.store(0x10800, 1); ca.go(&q); r.run(); CHECK(r.s.clears == 1);      // the user of the chip before us
 			ca.store(0x10800, 1); ca.go(&q); r.run(); hgtQuiesce(r.h.get(), a);
 			ca.store(0x10800, 1); ca.go(&q); r.run(); CHECK(r.s.clears == 1);
-			r.s.lazy = 2;                                           // a clear that misses a half slice is done again
-			cb.store(0x10800, 1); cb.go(&q); r.run(); CHECK(r.s.clears == 2 && r.h->st.reclears == 2);
+			const uint64_t resets = r.h->st.resets; r.s.lazy = 2;   // a thread that isn't reached: something of a's is still on it. a is out, the engine reset
+			cb.store(0x10800, 1); cb.go(&q); r.run(); CHECK(r.s.clears == 2 && r.h->st.reclears == 2 && a->dead && r.h->st.resets == resets + 1 && !b->dead && cb.p()[512] == 1);
+			hgtClose(r.h.get(), a); a = open(r); hgtMap(r.h.get(), a, 0x10000, ca.m.bus, 1); ca.sp = a;
 			cb.put({MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT, 0x10000}); cb.go(&q); r.run(); CHECK(b->dead);
 			ca.store(0x10800, 2); ca.go(&q); r.run(); CHECK(r.s.clears == 3 && ca.p()[512] == 2);     // also after a hang
 			hgtClose(r.h.get(), a); a = open(r);                    // the same place, another client
@@ -207,7 +208,7 @@ int main(int argc, char **)
 		  uint32_t n = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); ca.at = n; ca.go(&q); uint64_t t0 = r.s.t;
 		  while (r.s.t - t0 < 1500000000) { hgtPump(r.h.get()); r.s.t += 500000; }
 		  cb.store(0x10800, 1); cb.go(&q); r.run(); CHECK(!a->dead && cb.p()[512] == 1);
-		  ca.at = n; ca.go(&q); cb.store(0x10800, 2); cb.go(&q); t0 = r.s.t; CHECK(hgtTryQuiesce(r.h.get(), b) && r.s.t - t0 < 100000 && cb.p()[512] == 1);
+		  r.s.t += 5000000000; ca.at = n; ca.go(&q); cb.store(0x10800, 2); cb.go(&q); t0 = r.s.t; CHECK(hgtTryQuiesce(r.h.get(), b) && r.s.t - t0 < 100000 && cb.p()[512] == 1);
 		  CHECK(!hgtTryQuiesce(r.h.get(), a)); hgtClose(r.h.get(), a); CHECK(r.s.t - t0 < 210000000 && !r.h->st.bans); r.run(); CHECK(cb.p()[512] == 2 && !b->dead); }
 		hgtClose(r.h.get(), b); hgtStop(r.h.get()); CHECK(!r.s.allocs && !r.s.violations);
 	}
@@ -255,7 +256,7 @@ int main(int argc, char **)
 		// gone in the middle of a job: only while others wait, and only again and again
 		r.s.t += 3600ull * 1000000000;
 		auto leaves = [&](bool wait) { uint64_t q; HgtSpace *a = open(who(200, 501, 50)); if (!a) return false;
-			{ Buf ca(r, a, 0x10000, 1), ta(r, a, 0x20000, 1), cb(r, otherCode, 0x10000, 1); spinPage(ta.p(), 0); ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); ca.go(&q); if (wait) { cb.store(0x10800, 1); cb.go(&q); } hgtPump(h); hgtLeave(h, a); r.run(); }
+			{ Buf ca(r, a, 0x10000, 1), ta(r, a, 0x20000, 1), cb(r, otherCode, 0x10000, 1); spinPage(ta.p(), 0); ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); ca.go(&q); for (int i = 0; i < 1000 && h->cur != a; i++) { hgtPump(h); r.s.t += 1000000; } if (wait) { cb.store(0x10800, 1); cb.go(&q); } hgtPump(h); hgtLeave(h, a); r.run(); }
 			hgtClose(h, a); return true; };
 		n = 0; while (n < 60 && leaves(false)) n++;
 		CHECK(n == 60); n = 0; while (n < 60 && leaves(true)) n++;
@@ -287,6 +288,78 @@ int main(int argc, char **)
 		}
 		Rig r(v); Hgt *h = r.h.get(); uint64_t q; HgtSpace *a = open(r); { Buf ca(r, a, 0x10000, 1); hgtSleep(h); r.s.reg[LCPLL_CTL] = ~0u; ca.store(0x10800, 1); CHECK(hgtWake(h) == HGT_ELOST && a->dead && ca.go(&q) == HGT_ELOST); }
 		hgtClose(h, a); hgtStop(h);
+	}
+	{   // what one program may take: connections, jobs, memory for copies. Whoever is turned away because of others counts as waiting
+		Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; h->unchecked = false; r.s.verbose = false;
+		auto who = [](uint32_t pid, uint32_t uid) { HgtOwner o = {pid, uid, {}}; o.code[0] = (uint8_t)pid; return o; };
+		std::vector<HgtSpace *> all; uint32_t of = 0;
+		while (HgtSpace *s = hgtOpen(h, &e, who(100, 501))) all.push_back(s), of++;
+		CHECK(of == HGT_OWN_SPACES && e == HGT_EFULL);
+		for (uint32_t p = 101; p < 200; p++) while (HgtSpace *s = hgtOpen(h, &e, who(p, 501))) all.push_back(s);
+		HgtSpace *desk = hgtOpen(h, &e, who(88, 88)); CHECK(all.size() == HGT_USER_SPACES && desk);
+		{ Buf v1(r, desk, 0x10000, 1), d(r, desk, 0x400000, 1); std::vector<std::unique_ptr<Buf>> b; uint32_t got = 0, n = 0;
+		  const uint32_t call = 0x31u << 23 | 1 << 22 | MI_BATCH_PPGTT | MI_BATCH_NON_SECURE;
+		  for (HgtSpace *s : all) {                             // 8 MB of copy a job, from 40 KB of the client's
+			Buf *c = new Buf(r, s, 0x10000, 2), *k = new Buf(r, s, 0x20000, 1), *z = new Buf(r, s, 0x40000, 8); for (Buf *x : {c, k, z}) b.emplace_back(x);
+			spinPage(k->p(), 1500000); z->p()[8191] = MI(OP_BATCH_END, 0);
+			c->at = (uint32_t)(copyGroups(c->p(), 0x20000, 0, 200) - c->p()); for (int i = 0; i < 250; i++) c->put({call, 0x40000});
+			e = c->go(&q); got += !e; n++; CHECK(!e || e == HGT_EFULL); if (n > 60) break;
+		  }
+		  CHECK(got >= 3 && got < 10);
+		  uint32_t pages = 0; for (uint8_t u : h->copyUsed) pages += u; CHECK(pages <= HGT_USER_COPY && pages > HGT_USER_COPY / 2);
+		  v1.store(0x400000, 7); CHECK(!v1.go(&q)); uint64_t t0 = r.s.t; for (int i = 0; i < 5000 && d.p()[0] != 7; i++) { hgtPump(h); r.s.t += 1000000; }
+		  CHECK(r.s.t - t0 < 1700000000);                       // the job that ran, not the others
+		  r.run(); uint32_t jobs = 1; HgtSpace *s = all[0]; b[0]->at = (uint32_t)(copyGroups(b[0]->p(), 0x20000, 0, 200) - b[0]->p()); CHECK(!b[0]->go(&q)); while (jobs < 1000 && !(e = (b[0]->put({MI(OP_BATCH_END, 0), 0}), b[0]->go(&q)))) jobs++;
+		  CHECK(e == HGT_EFULL && jobs == HGT_OWN_JOBS && !s->wantedAt); }
+		r.run(); CHECK(!hgtLeftovers(h));
+		{ // the same as others see it: the one turned away counts as waiting, so the limit is the short one
+		  Buf c(r, all[0], 0x10000, 1), k(r, all[0], 0x20000, 1), w(r, desk, 0x10000, 1); r.s.t += 60000000000ull; spinPage(k.p(), 9000000); c.at = (uint32_t)(copyGroups(c.p(), 0x20000, 0, 200) - c.p()); CHECK(!c.go(&q));
+		  for (int i = 0; i < 1000 && h->cur != all[0]; i++) { hgtPump(h); r.s.t += 1000000; } memset(h->copyUsed, 1, sizeof h->copyUsed); uint64_t t0 = r.s.t; uint32_t n = 0; w.store(0x10800, 3); uint32_t at = w.at;
+		  while ((w.at = at, e = w.go(&q)) == HGT_EFULL && n++ < 20000) { hgtPump(h); r.s.t += 1000000; if (all[0]->dead) memset(h->copyUsed, 0, sizeof h->copyUsed); }
+		  CHECK(!e && all[0]->dead && r.s.t - t0 < 3100000000ull); r.run(); }
+		memset(h->copyUsed, 0, sizeof h->copyUsed);
+		for (HgtSpace *s : all) hgtClose(h, s);
+		hgtClose(h, desk); CHECK(!hgtLeftovers(h)); for (HgtProgram &p : h->program) CHECK(!p.refs && !p.jobs && !p.copy && !p.checks);
+		hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+	}
+	{   // jobs just under the limit, from two programs: the one with short jobs gets half of the time, not one turn between two long jobs
+		Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; HgtSpace *a[2] = {hgtOpen(h, &e, {10, 501, {1}}), hgtOpen(h, &e, {11, 501, {2}})}, *b = hgtOpen(h, &e, {12, 88, {3}});
+		{ Buf c0(r, a[0], 0x10000, 1), c1(r, a[1], 0x10000, 1), k0(r, a[0], 0x20000, 1), k1(r, a[1], 0x20000, 1), cb(r, b, 0x10000, 1); Buf *c[2] = {&c0, &c1}; spinPage(k0.p(), 2900000); spinPage(k1.p(), 2900000);
+		  uint64_t t0 = r.s.t, frames = 0, worst = 0, sent = 0, hog = 0;
+		  while (r.s.t - t0 < 60000000000ull) {
+			for (int i = 0; i < 2; i++) if (a[i]->submitted - a[i]->completed < 2) { c[i]->at = (uint32_t)(copyGroups(c[i]->p(), 0x20000, 0, 200) - c[i]->p()); if (c[i]->go(&q)) break; hog++; }
+			if (b->submitted == b->completed) { if (sent) { frames++; if (r.s.t - sent > worst) worst = r.s.t - sent; } sent = r.s.t; cb.store(0x10800, 1); cb.go(&q); }
+			hgtPump(h); r.s.t += 1000000;
+		  }
+		  if (v) printf("  beside two programs with jobs of 2.9 s: %lu short jobs in 60 s, the slowest after %lu ms; %lu long ones\n", frames, worst / 1000000, hog);
+		  CHECK(frames > 5000 && worst < 6000000000ull && hog > 8 && !a[0]->dead && !a[1]->dead); r.run(); }
+		for (HgtSpace *s : {a[0], a[1], b}) hgtClose(h, s);
+		hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+	}
+	{   // checking outside the lock: a client whose batch is being read keeps its pages, others go on; its time is charged, also when the job is refused
+		Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; h->unchecked = false; r.s.verbose = false; HgtSpace *a = hgtOpen(h, &e, {10, 501, {1}}), *a2 = hgtOpen(h, &e, {10, 501, {1}}), *b = hgtOpen(h, &e, {11, 501, {2}});
+		{ Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1); HgtCheck *c, *c2; HgtBatch ba{0x10000, 24}; ca.store(0x10800, 1); ca.put({MI(OP_BATCH_END, 0), 0});
+		  CHECK(!hgtCheckBegin(h, a, &ba, 1, &c) && hgtCheckBegin(h, a, &ba, 1, &c2) == HGT_EFULL && hgtCheckBegin(h, a2, &ba, 1, &c2) == HGT_EFULL && !hgtTryQuiesce(h, a));
+		  cb.store(0x10800, 2); CHECK(!cb.go(&q)); r.run(); CHECK(cb.p()[512] == 2);
+		  hgtCheck(h, c); CHECK(!hgtCheckEnd(h, c, &q) && hgtTryQuiesce(h, a)); r.run(); CHECK(ca.p()[512] == 1 && a->prog == a2->prog);
+		  uint64_t used = a->prog->used; ca.at = 0; ca.put({MI(3, 0)}); CHECK(ca.go(&q) == HGT_EREFUSED && a->prog->used > used && !a->prog->copy);
+		  CHECK(!hgtCheckBegin(h, a, &ba, 1, &c)); h->closing = true; hgtCheck(h, c); CHECK(hgtCheckEnd(h, c, &q) == HGT_ELOST && !h->checks && hgtCheckBegin(h, a, &ba, 1, &c) == HGT_ELOST); }
+		for (HgtSpace *s : {a, a2, b}) hgtClose(h, s);
+		CHECK(!hgtLeftovers(h)); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+	}
+	{   // no memory in the middle of a map: what was mapped before counts, and the directory is read again
+		Rig r(v); Hgt *h = r.h.get(); uint64_t q; HgtSpace *a = open(r); static int left; static bool (*real)(void *, uint32_t, HgtMem *); real = r.o.alloc;
+		{ Buf c(r, a, 0x10000, 1), d(r, a, 0x20000, 2); c.store(0x20000, 1); c.go(&q); r.run(); left = 1; h->ops.alloc = [](void *x, uint32_t n, HgtMem *m) { return left-- > 0 && real(x, n, m); };
+		  CHECK(hgtMap(h, a, 0x7ff000, d.m.bus, 2) == HGT_ENOMEM); h->ops.alloc = real; CHECK(!hgtMap(h, a, 0x7ff000, d.m.bus, 1)); c.store(0x7ff000, 9); c.go(&q); r.run(); CHECK(d.p()[0] == 9); }
+		hgtClose(h, a); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+	}
+	{   // the clearing job lies somewhere else each time, its commands where no client's thread can write, and the TLB must have been emptied
+		Rig r(v); Hgt *h = r.h.get(); uint64_t q; HgtSpace *a = open(r), *b = open(r); std::set<uint32_t> places, marks;
+		{ Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1); for (int i = 0; i < 100; i++) { Buf &c = i & 1 ? ca : cb; c.store(0x10800, 1); c.go(&q); r.run(); places.insert(h->euVa); marks.insert(h->mark); } }
+		CHECK(places.size() > 95 && marks.size() == 100 && h->st.clears >= 100 && !h->st.reclears); uint32_t tables = 0; for (HgtMem &m : h->space[0].pt) tables += m.cpu != nullptr; CHECK(tables == 1);
+		h->ops.rd = [](void *c, uint32_t reg) { uint32_t x = ((Sim *)c)->rd(reg); return reg == RING_INSTPM ? x | SYNC_FLUSH : x; };
+		{ Buf ca(r, h->cur == a ? b : a, 0x10000, 1); ca.store(0x10800, 5); ca.go(&q); for (int i = 0; i < 1000 && !hgtIdle(h); i++) hgtPump(h); CHECK(ca.p()[512] == 0 && h->lost); }
+		h->ops.rd = r.o.rd; hgtClose(h, a); hgtClose(h, b); hgtStop(h);
 	}
 	{   // tiled memory isn't swizzled, whatever the driver before us left, also after a reset
 		Sim s; HgtOps o = s.ops(); std::unique_ptr<Hgt> h{new Hgt()}; s.reg[ARB_MODE] = ARB_MODE_SWIZZLE | 1; s.reg[TILECTL] = 0xf01;
