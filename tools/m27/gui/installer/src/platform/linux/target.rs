@@ -1150,8 +1150,18 @@ fn scan(target: &Disk, place: &Place) -> Scan {
                     add(KNOWN.len(), &label, &label, path);
                 }
             }
-            if found.len() == before && fs::read(at.join("EFI/BOOT/BOOTX64.EFI")).is_ok_and(|b| !crate::bootmove::is_our_loader(&b)) {
-                unclear.get_or_insert_with(|| (d.friendly(), false));
+            if found.len() == before {
+                match by_its_fallback_file(fs::read(at.join("EFI/BOOT/BOOTX64.EFI")).ok().as_deref(), d.bus == Bus::Usb) {
+                    Fallback::Nothing => {}
+                    Fallback::Unclear => {
+                        unclear.get_or_insert_with(|| (d.friendly(), false));
+                    }
+                    // last of all: a system that says what it is comes before it, unless the PC starts this one now
+                    Fallback::System => {
+                        let loader = efi::Loader { label: format!("System on {}", d.friendly()), partition: e.number, first_lba: e.first, sectors: e.sectors, unique: e.unique, path: efi::LOADER_PATH.into(), mbr: e.mbr };
+                        found.push((KNOWN.len() + 1, Found { name: loader.label.clone(), on: d.friendly(), loader }));
+                    }
+                }
             }
             let _ = run("umount", &[&at.display().to_string()]);
         }
@@ -1210,6 +1220,27 @@ fn mbr_has_replaced_the_gpt(first: &[u8; 512]) -> bool {
     // a boot sector of a file system has no such table: its flags are neither 0 nor 0x80
     let table = (0..4).all(|i| matches!(first[446 + 16 * i], 0 | 0x80));
     first[510..512] == [0x55, 0xaa] && table && !kinds.is_empty() && !kinds.contains(&0xee)
+}
+
+/// What a boot partition is that has no loader with a name.
+#[derive(Debug, PartialEq)]
+enum Fallback {
+    Nothing,
+    /// something starts from it, and it may be gone tomorrow
+    Unclear,
+    /// a system that starts by the removable path alone. Its file is there, so the menu can hand over to it like to
+    /// any other: without that, a firmware that picks our drive would stop at the menu every time
+    System,
+}
+
+/// `file`: what is at the removable path. On a USB drive it may as well be a live system that is only here for today.
+fn by_its_fallback_file(file: Option<&[u8]>, usb: bool) -> Fallback {
+    match file {
+        Some(b) if !b.starts_with(b"MZ") || crate::bootmove::is_our_loader(b) || crate::bootmove::is_menu(b) => Fallback::Nothing,
+        Some(_) if usb => Fallback::Unclear,
+        Some(_) => Fallback::System,
+        None => Fallback::Nothing,
+    }
 }
 
 /// Whether the system on a GPT drive starts in BIOS mode: a partition for the BIOS start (Linux with GRUB) and no EFI
@@ -1396,6 +1427,15 @@ mod tests {
         fs::write(&path, &d).unwrap();
         assert!(!gpt::has_4k_table(&File::open(&path).unwrap()));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_system_with_only_the_removable_path_is_offered_like_any_other() {
+        assert_eq!(by_its_fallback_file(Some(b"MZ a system"), false), Fallback::System);
+        assert_eq!(by_its_fallback_file(Some(b"MZ a live system"), true), Fallback::Unclear);
+        assert_eq!(by_its_fallback_file(Some(b"MZ anathema-start-menu 1"), false), Fallback::Nothing, "ours");
+        assert_eq!(by_its_fallback_file(Some(b"no program"), false), Fallback::Nothing);
+        assert_eq!(by_its_fallback_file(None, false), Fallback::Nothing);
     }
 
     #[test]
