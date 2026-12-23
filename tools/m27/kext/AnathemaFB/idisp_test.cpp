@@ -71,6 +71,7 @@ struct Sim {
 	uint8_t dpcd[0x700] = {};
 	std::string log;
 	int badOrder = 0;
+	uint32_t edidPin = 0, edidAt = 0;      // the DDC pins the monitor answers on, 0: none
 
 	uint32_t get(uint32_t a) { auto i = r.find(a); return i == r.end() ? 0 : i->second; }
 	uint32_t mode() { return (get(0x60400) >> 24) & 7; }
@@ -102,6 +103,8 @@ struct Sim {
 		case 0x70040: return (uint32_t)frames;
 		case 0x70048: return (uint32_t)(us - (frames - (uint32_t)frames) * 1e6 / (hz() > 0 ? hz() : 60));
 		case 0xC4000: return 1u << 21;
+		case 0xC5108: return edidPin && get(0xC5100) == edidPin && ((get(0xC5104) >> 1) & 0x7f) == 0x50 ? 1u << 11 : 1u << 10;
+		case 0xC510C: { uint32_t v; memcpy(&v, kEdid + edidAt % 128, 4); edidAt += 4; return v; }
 		}
 		return get(a);
 	}
@@ -135,6 +138,7 @@ struct Sim {
 		if (a == 0x60400 && !(v >> 31) && get(0x70008) >> 31) badOrder++;
 		if (a == 0x44008 || a == 0xC4008 || a == 0x44040) { r[a] = get(a) & ~v; return; }
 		if (a == 0xC4030) { r[a] = (v & ~3u) | (get(a) & 3 & ~v); return; }
+		if (a == 0xC5104) edidAt = 0;
 		r[a] = v;
 		if (a == 0xE4110 && v >> 31) aux();
 	}
@@ -362,6 +366,49 @@ static void testCold(const FBMode *m, uint32_t n)
 	CHECK(!idSetMode(&d, &st) && !(s.get(0x64100) >> 31) && !(s.get(0x70008) >> 31), "a dead mode is left on");
 }
 
+// a driver died in the middle of a mode set: the pipe runs, its plane doesn't. Nothing of that may be left on when the
+// cold start begins, and no clock may go away under something that still runs
+static void testHalfDead(const FBMode *m, uint32_t n)
+{
+	Sim s;
+	IDisp d = {};
+	d.io = simIO(&s);
+	firmware(&s, false);
+	s.edidPin = 5;
+	s.r[0x70180] = 0;
+	CHECK(!idProbe(&d), "a pipe without a picture isn't a firmware mode");
+	CHECK(idColdStart(&d) && d.ddi == 1 && d.link == kIDDVI && d.sink.edidLen == 128 && !d.on, "%s", s.log.c_str());
+	CHECK(!(s.get(0x70008) >> 31) && !(s.get(0x60400) >> 31) && !(s.get(0x64100) >> 31) && !(s.get(0x46060) >> 31) &&
+	      s.get(0x46104) >> 29 == 7 && !s.get(0x46140), "something is left on");
+	CHECK(s.badOrder == 0, "%d writes in the wrong order", s.badOrder);
+	IDState st;
+	CHECK(idCanSetModes(&d) && idCompute(&d, pick(m, n, 1440, 60), IDSurface{0x8000000, 5760}, &st) && idSetMode(&d, &st) && s.runs(),
+	      "%s", s.log.c_str());
+	CHECK(s.badOrder == 0, "%d writes in the wrong order", s.badOrder);
+	// a laptop panel in that state isn't touched
+	s.r[0x7F008] = 1u << 31;
+	std::map<uint32_t, uint32_t> before = s.r;
+	CHECK(!idColdStart(&d) && s.r[0x7F008] == before[0x7F008] && s.r[0x70008] == before[0x70008], "touched");
+	s.r[0x7F008] = 0;
+	s.r[0x130040] = 0x80000000;                    // the display clock's PLL is off
+	CHECK(!idColdStart(&d) && s.r[0x70008] == before[0x70008], "started without a clock");
+}
+
+// what makes a mode set a guess keeps the firmware's timing
+static void testKeepFirmware()
+{
+	Sim s;
+	IDisp d;
+	setup(&d, &s, false);
+	s.edidPin = 5;
+	CHECK(idReadSink(&d) && !d.sink.otherPin && idCanSetModes(&d), "the usual pins");
+	s.edidPin = 4;                                 // another port's pins answer: maybe another monitor
+	CHECK(idReadSink(&d) && d.sink.edidLen == 128 && d.sink.otherPin && !idCanSetModes(&d), "%d", d.sink.otherPin);
+	setup(&d, &s, false);
+	s.r[0x61400] = 0xA1000000; s.r[0x71008] = 0xC0000000; s.r[0x71180] = 0x98000000;    // the firmware lit two monitors
+	CHECK(idProbe(&d) && d.pipe == 0 && d.pipes == 2 && !idCanSetModes(&d), "%d pipes", d.pipes);
+}
+
 static void testIrq()
 {
 	Sim s;
@@ -404,6 +451,8 @@ int main()
 	testWatchdog(m, n);
 	testDP(m, n);
 	testCold(m, n);
+	testHalfDead(m, n);
+	testKeepFirmware();
 	testIrq();
 	testGen9();
 	puts("idisp: ok");

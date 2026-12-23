@@ -43,7 +43,8 @@ const uint32_t WM_PIPE[3] = {0x45100, 0x45104, 0x45200}, WM_LP[3] = {0x45108, 0x
                WM_SPR[3] = {0x45120, 0x45124, 0x45128}, LINETIME = 0x45270, SSKPD = 0x145D10;
 // clocks, power
 const uint32_t LCPLL = 0x130040, FUSE_STRAP = 0x42014, WRPLL[2] = {0x46040, 0x46060}, PORT_CLK_SEL = 0x46100,
-               TRANS_CLK_SEL = 0x46140, WELL_DRIVER = 0x45404, FBC_CTL = 0x43208, VGA_CTL = 0x41000;
+               TRANS_CLK_SEL = 0x46140, WELL_DRIVER = 0x45404, FBC_CTL = 0x43208, VGA_CTL = 0x41000,
+               SPLL = 0x46020;
 const uint32_t CLK_NONE = 7u << 29, CLK_WRPLL1 = 4u << 29;
 // per port
 const uint32_t BUF_CTL = 0x64000, TP_CTL = 0x64040, TP_STATUS = 0x64044, BUF_TRANS = 0x64E00;
@@ -482,7 +483,7 @@ bool outputOn(IDisp *d, IDState *s)
 	if (!idRunning(d, &mHz)) { LOG(d, "pipe %c: no vblank", 'A' + d->pipe); return false; }
 	for (int i = 0; i < 3; i++) { wr(d, WM_SPR[i], s->wmSpr[i]); wr(d, WM_LP[i], s->wmLP[i]); }
 	usleep_(d, 20000);
-	bool under = rd(d, ERR_INT) & (1u << (3 * d->pipe));
+	bool under = d->underrun = rd(d, ERR_INT) & (1u << (3 * d->pipe));
 	LOG(d, "pipe %c on port %c: %ux%u at %u.%03u Hz, %u kHz%s", 'A' + d->pipe, 'A' + d->ddi, (s->htotal & 0x1fff) + 1,
 	    (s->vtotal & 0x1fff) + 1, mHz / 1000, mHz % 1000, s->pclkKHz, under ? ", FIFO UNDERRUN" : "");
 	return true;
@@ -625,8 +626,53 @@ static void readLimits(IDisp *d)
 {
 	uint32_t lc = rd(d, LCPLL);
 	d->cdclkKHz = (rd(d, FUSE_STRAP) & (1u << 24)) || !(lc & (3u << 26)) ? 450000 : 540000;
-	if (lc & (1u << 21)) d->cdclkKHz = 0;         // running from the FCLK while in a low power state: not ours to handle
+	// off, not locked, or the display runs from the FCLK: a low power state that is not ours to end
+	if ((lc & (3u << 30 | 3u << 21)) != 1u << 30) d->cdclkKHz = 0;
 	idHswLatencies(rd(d, SSKPD), rd(d, SSKPD + 4), d->memLat);
+}
+
+// for a chip in a state nobody knows, a driver that died in the middle of a mode set for example. The order is
+// outputOff()'s, for everything at once: planes, pipes, transcoders, ports, their clocks, PLLs. The laptop panel (its
+// power has an order of its own) and the PCH's VGA link are left out.
+void idAllOff(IDisp *d)
+{
+	if (d->gen != kIDHaswell || d->ultULX) return;
+	bool any = false;
+	for (int i = 2; i >= 0; i--) if (rd(d, WM_LP[i]) & ON) wr(d, WM_LP[i], rd(d, WM_LP[i]) & ~ON);
+	if (rd(d, FBC_CTL) & ON) rmw(d, FBC_CTL, ON, 0);
+	for (uint32_t p = 0; p < 0x3000; p += 0x1000) {
+		if (!(rd(d, CONF + p) & ON)) continue;
+		any = true;
+		wr(d, CURCNTR + p, 0);
+		wr(d, CURBASE + p, 0);
+		if (rd(d, SPR_CTL + p) & ON) { wr(d, SPR_CTL + p, 0); wr(d, SPR_SURF + p, 0); }
+		rmw(d, PLANE_CTL + p, ON, 0);
+		wr(d, PLANE_SURF + p, rd(d, PLANE_SURF + p));
+	}
+	if (any) usleep_(d, 45000);
+	for (uint32_t t = 0; t < 3; t++) {
+		uint32_t o = t * 0x1000;
+		if (rd(d, CONF + o) & ON) {
+			rmw(d, CONF + o, ON, 0);
+			if (!wait(d, CONF + o, 1u << 30, 0, 100000)) LOG(d, "pipe %c doesn't stop", 'A' + (int)t);
+		}
+		if (rd(d, FUNC_CTL + o) & ON) rmw(d, FUNC_CTL + o, ON | (7u << 28) | (7u << 24), 0);
+		wr(d, PF_CTL + t * 0x800, 0);
+		wr(d, PF_SIZE + t * 0x800, 0);
+		wr(d, TRANS_CLK_SEL + 4 * t, 0);
+	}
+	for (uint32_t p = 1; p <= 3; p++) {
+		uint32_t b = BUF_CTL + p * 0x100;
+		if (rd(d, b) & ON) {
+			rmw(d, b, ON, 0);
+			if (rd(d, TP_CTL + p * 0x100) & ON) rmw(d, TP_CTL + p * 0x100, ON, 0);
+			if (!wait(d, b, BUF_IDLE, BUF_IDLE, 1000)) LOG(d, "port %c doesn't go idle", 'A' + (int)p);
+		}
+		wr(d, PORT_CLK_SEL + 4 * p, CLK_NONE);
+	}
+	post(d, PORT_CLK_SEL);
+	for (uint32_t w : WRPLL) if (rd(d, w) & ON) rmw(d, w, ON, 0);
+	d->on = false;
 }
 
 bool idColdStart(IDisp *d)
@@ -635,6 +681,13 @@ bool idColdStart(IDisp *d)
 	rmw(d, WELL_DRIVER, 0, ON);
 	if (!wait(d, WELL_DRIVER, 1u << 30, 1u << 30, 20000)) { LOG(d, "display power well doesn't come on"); return false; }
 	readLimits(d);
+	if (!d->cdclkKHz) { LOG(d, "the display clock is off (LCPLL %08x)", rd(d, LCPLL)); return false; }
+	if (rd(d, CONF + 0xF000) & ON || rd(d, BUF_CTL) & ON || rd(d, BUF_CTL + 0x400) & ON || rd(d, SPLL) & ON) {
+		LOG(d, "a laptop panel or VGA is half on: left alone");
+		return false;
+	}
+	idAllOff(d);
+	d->pipes = 0;
 	d->pipe = d->trans = 0;
 	d->cold = true;
 	d->fw = d->cur = IDState{};
@@ -648,7 +701,7 @@ bool idColdStart(IDisp *d)
 		static const int links[2] = {kIDDP, kIDDVI};
 		for (int link : links) {
 			d->link = link;
-			if (idReadSink(d)) { LOG(d, "monitor on port %c, %s", 'A' + port, link == kIDDP ? "DisplayPort" : "HDMI or DVI"); return true; }
+			if (idReadSink(d) && !d->sink.otherPin) { LOG(d, "monitor on port %c, %s", 'A' + port, link == kIDDP ? "DisplayPort" : "HDMI or DVI"); return true; }
 		}
 	}
 	return false;
@@ -658,17 +711,18 @@ bool idProbe(IDisp *d)
 {
 	static const int order[4] = {3, 0, 1, 2};      // a laptop panel first
 	d->pipe = d->trans = -1;
+	d->pipes = 0;
 	for (int t : order) {
 		uint32_t to = t == 3 ? 0xF000 : (uint32_t)t * 0x1000, func = rd(d, FUNC_CTL + to);
 		if (func == 0xffffffff || !(func & ON) || !(rd(d, CONF + to) & ON)) continue;
 		uint32_t in = (func >> 12) & 7;
 		int p = t < 3 ? t : in == 5 ? 1 : in == 6 ? 2 : 0;
-		if (!(rd(d, PLANE_CTL + (uint32_t)p * 0x1000) & ON)) continue;
+		d->pipes++;
+		if (d->pipe >= 0 || !(rd(d, PLANE_CTL + (uint32_t)p * 0x1000) & ON)) continue;
 		d->pipe = p;
 		d->trans = t;
 		d->ddi = t == 3 ? 0 : (int)((func >> 28) & 7);
 		d->link = (int)((func >> 24) & 7);
-		break;
 	}
 	if (d->pipe < 0) return false;
 	d->on = true;
@@ -694,24 +748,36 @@ bool idReadSink(IDisp *d)
 		if (!aux(d, 9, 0, d->sink.dpcd, 16)) { LOG(d, "dp: no answer from the monitor"); return false; }
 		if (!edidOn(d, 0)) return false;
 	} else {
-		// the usual wiring is B on 5, C on 4, D on 6; a board may differ, so the other pins come after it
-		static const uint8_t pins[3][6] = {{5, 4, 6, 1, 2, 3}, {4, 5, 6, 1, 2, 3}, {6, 4, 5, 1, 2, 3}};
-		const uint8_t *pin = pins[d->ddi >= 1 && d->ddi <= 3 ? d->ddi - 1 : 0];
-		int i = 0;
-		while (i < 6 && !edidOn(d, pin[i])) i++;
-		if (i == 6) return false;
+		// the usual wiring is B on 5, C on 4, D on 6. A board may differ: then any pin, best the monitor whose own size
+		// is on screen
+		static const uint8_t usual[3] = {5, 4, 6};
+		uint32_t pin = d->ddi >= 1 && d->ddi <= 3 ? usual[d->ddi - 1] : 0;
+		if (!pin || !edidOn(d, pin)) {
+			IDSink first = IDSink{};
+			uint32_t firstPin = 0;
+			for (pin = 1; pin <= 6; pin++) {
+				if (!edidOn(d, pin)) continue;
+				FBMode m;
+				if (idEdidModes(d->sink.edid, d->sink.edidLen, &m, 1) && m.hActive == d->fwMode.hActive &&
+				    m.vActive == d->fwMode.vActive) break;
+				if (!firstPin) { firstPin = pin; first = d->sink; }
+			}
+			if (pin > 6) { pin = firstPin; d->sink = first; }
+			if (!pin) return false;
+			d->sink.otherPin = true;
+		}
 		idEdidSink(&d->sink);
 		// a DisplayPort-to-HDMI adapter names itself at 0x40: one without its own limit is good for 165 MHz
 		uint8_t id[32];
 		static const char name[] = "DP-HDMI ADAPTOR\x04";
-		if (gmbusRead(d, pin[i], 0x40, 0, id, 32)) {
+		if (gmbusRead(d, pin, 0x40, 0, id, 32)) {
 			bool adapter = true;
 			for (int k = 0; k < 16; k++) adapter = adapter && id[k] == (uint8_t)name[k];
 			uint32_t max = (id[16] & 0xf0) == 0xa0 && id[29] ? id[29] * 2500u : 165000;
 			if (adapter && max < d->sink.maxTMDSkHz) d->sink.maxTMDSkHz = max;
 			if (adapter) LOG(d, "DisplayPort adapter, up to %u kHz", max);
 		}
-		LOG(d, "EDID %u bytes on GMBUS pin %u, %s, up to %u kHz", d->sink.edidLen, pin[i], d->sink.hdmi ? "HDMI" : "DVI",
+		LOG(d, "EDID %u bytes on GMBUS pin %u, %s, up to %u kHz", d->sink.edidLen, pin, d->sink.hdmi ? "HDMI" : "DVI",
 		    d->sink.maxTMDSkHz);
 		return true;
 	}
@@ -723,7 +789,7 @@ bool idReadSink(IDisp *d)
 
 bool idCanSetModes(const IDisp *d)
 {
-	return d->gen == kIDHaswell && !d->ultULX && d->trans >= 0 && d->trans < 3 && d->ddi >= 1 && d->ddi <= 3 &&
+	return d->gen == kIDHaswell && !d->ultULX && d->pipes < 2 && !d->sink.otherPin && d->trans >= 0 && d->trans < 3 && d->ddi >= 1 && d->ddi <= 3 &&
 	       (d->link == kIDHDMI || d->link == kIDDVI || d->link == kIDDP) && d->cdclkKHz && d->memLat[0];
 }
 

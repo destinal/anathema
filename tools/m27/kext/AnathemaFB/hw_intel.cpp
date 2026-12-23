@@ -1,10 +1,11 @@
 // Intel display engine, Gen7.5 (Haswell) and Gen9 (Skylake .. Comet Lake): the kext's side of idisp.
 //
-// Haswell with an external HDMI, DVI or DisplayPort monitor: idisp sets every mode the monitor's EDID lists, turns the
-// output off and on, and reports vblanks and hot plug. The screen is then our own memory, mapped into the GGTT in the
-// middle of the CPU's aperture; the firmware's framebuffer stays as it is, and a mode without a vblank goes back to it.
+// Haswell with an external HDMI, DVI or DisplayPort monitor and anfb bit 5 (anfb=33): idisp sets every mode the
+// monitor's EDID lists, turns the output off and on, and reports vblanks and hot plug. The screen is then our own memory,
+// mapped into the GGTT in the middle of the CPU's aperture; the firmware's framebuffer stays as it is, and a mode without
+// a vblank goes back to it. Where nothing runs (a chip passed through to a VM) idisp starts the output itself.
 //
-// Everything else (laptop panels, VGA, Gen9, anfb bit 5) keeps what the firmware (GOP) left running: no PLL, DDI buffer
+// Everything else (no bit 5, laptop panels, VGA, Gen9) keeps what the firmware (GOP) left running: no PLL, DDI buffer
 // or transcoder timing is touched. There this driver
 //   - finds the active pipe / transcoder / port and reads the native timing back
 //   - reads the monitor's EDID over GMBUS (HDMI, DVI, VGA) or DP AUX
@@ -69,7 +70,11 @@ void __attribute__((format(printf, 2, 3))) ioLog(void *, const char *fmt, ...)
 // cursor just under its end, which nothing uses while no graphics driver is running. The cursor's old entries are put
 // back on stop. A 3D driver that owns the GGTT will do these two bindings instead.
 const int CUR_PAGES = (FB_CURSOR_DIM * FB_CURSOR_DIM * 4) / 4096;
-uint64_t gSavedPTE[CUR_PAGES];
+// The display engine reads ahead over the ends of a surface. Behind an IOMMU (a VM's passed-through chip, VT-d) a read
+// through an unmapped entry is a fault, so real mode sets put valid entries around the screen and the cursor: i915's
+// vtd_guard, 128 pages and 2 (i9xx_plane.c, intel_cursor.c; the surfaces also sit on 256 and 64 KB there, as here).
+const uint32_t SCREEN_GUARD = 128, CUR_GUARD = 2;
+uint64_t gSavedPTE[CUR_PAGES + 2 * CUR_GUARD];
 
 void ggttWrite(FBHW *h, uint32_t page, uint64_t pte)
 {
@@ -88,30 +93,41 @@ uint64_t ggttRead(FBHW *h, uint32_t page)
 	return rd32(h, off) | ((uint64_t)rd32(h, off + 4) << 32);
 }
 
-bool ggttBind(FBHW *h, uint32_t ggtt, IOMemoryDescriptor *md, uint32_t pages)
+bool ggttBind(FBHW *h, uint32_t ggtt, IOMemoryDescriptor *md, uint32_t pages, uint32_t guard)
 {
-	uint32_t first = ggtt / 4096;
-	for (uint32_t i = 0; i < pages; i++) {
-		uint64_t pa = md->getPhysicalSegment((IOByteCount)i * 4096, nullptr, kIOMemoryMapperNone);
+	uint32_t first = ggtt / 4096 - guard;
+	for (uint32_t i = 0; i < pages + 2 * guard; i++) {
+		uint32_t p = i < guard ? 0 : i - guard < pages ? i - guard : pages - 1;
+		uint64_t pa = md->getPhysicalSegment((IOByteCount)p * 4096, nullptr, kIOMemoryMapperNone);
 		if (!pa || pa >> 39) return false;
 		// Haswell: address 38:32 in bits 10:4, valid, uncached. Gen9: present, writable, PAT 0
 		ggttWrite(h, first + i, h->kind == kFBIntelHSW ? (uint32_t)pa | ((pa >> 28) & 0x7f0) | 1 : pa | 3);
 	}
-	(void)ggttRead(h, first + pages - 1);
+	(void)ggttRead(h, first + pages + 2 * guard - 1);
 	wr32(h, GFX_FLSH_CNTL, 1);
 	return true;
 }
 
+void ggttUnbind(FBHW *h, uint32_t ggtt, uint32_t pages, uint32_t guard)
+{
+	for (uint32_t i = 0; i < pages + 2 * guard; i++) ggttWrite(h, ggtt / 4096 - guard + i, 0);
+	wr32(h, GFX_FLSH_CNTL, 1);
+}
+
+uint32_t curGuard(FBHW *h) { return I(h)->setsModes ? CUR_GUARD : 0; }
+
 bool ggttBindCursor(FBHW *h)
 {
+	uint32_t g = curGuard(h);
 	h->curGGTT = (uint32_t)(h->apertureLen - 32 * 4096);
-	for (int i = 0; i < CUR_PAGES; i++) gSavedPTE[i] = ggttRead(h, h->curGGTT / 4096 + i);
-	return ggttBind(h, h->curGGTT, h->curBuf, CUR_PAGES);
+	for (uint32_t i = 0; i < CUR_PAGES + 2 * g; i++) gSavedPTE[i] = ggttRead(h, h->curGGTT / 4096 - g + i);
+	return ggttBind(h, h->curGGTT, h->curBuf, CUR_PAGES, g);
 }
 
 void ggttUnbindCursor(FBHW *h)
 {
-	for (int i = 0; i < CUR_PAGES; i++) ggttWrite(h, h->curGGTT / 4096 + i, gSavedPTE[i]);
+	uint32_t g = curGuard(h);
+	for (uint32_t i = 0; i < CUR_PAGES + 2 * g; i++) ggttWrite(h, h->curGGTT / 4096 - g + i, gSavedPTE[i]);
 	wr32(h, GFX_FLSH_CNTL, 1);
 }
 
@@ -157,7 +173,12 @@ bool intelProbe(FBHW *h)
 	in->d.io = IDIO{h, ioRd, ioWr, ioDelay, ioLog};
 	in->d.gen = h->kind == kFBIntelHSW ? kIDHaswell : kIDGen9;
 	in->d.ultULX = h->kind == kFBIntelHSW && (h->deviceID & 0xff00) == 0x0a00;
-	if (!idProbe(&in->d)) { FB_LOG("intel: the firmware left no pipe running"); return false; }
+	if (!idProbe(&in->d)) {
+		// nothing on screen: a chip handed to a VM. Turning it on writes registers, so that waits for start()
+		in->d.cold = h->kind == kFBIntelHSW && !in->d.ultULX && (h->flags & kANFBModes);
+		FB_LOG("intel: the firmware left no pipe running%s", in->d.cold ? ": starting one" : "");
+		return in->d.cold;
+	}
 	h->pipe = in->d.pipe;
 	h->trans = in->d.trans;
 	h->ddi = in->d.ddi;
@@ -227,11 +248,11 @@ static void listModes(FBHW *h)
 	uint32_t n = idEdidModes(in->d.sink.edid, in->d.sink.edidLen, all, FB_MAX_MODES - 1);
 	const FBMode &fw = h->native;
 	h->modeCount = 0;
-	in->fwMode = ~0u;
+	in->fwMode = in->d.cold ? 0 : ~0u;              // cold: the firmware has none
 	for (uint32_t i = 0; i < n; i++) {
 		if (!idModeOK(&in->d, all[i]) || (uint64_t)strideFor(all[i]) * all[i].srcH > h->apertureLen / 4) continue;
 		uint32_t a = all[i].refreshMilliHz(), b = fw.refreshMilliHz();
-		if (!fw.scaled && all[i].hActive == fw.hActive && all[i].vActive == fw.vActive && (a > b ? a - b : b - a) < 500)
+		if (!fw.scaled && all[i].hActive == fw.hActive && all[i].vActive == fw.vActive && (a > b ? a - b : b - a) < 500 && !in->d.cold)
 			in->fwMode = h->modeCount;
 		h->modes[h->modeCount++] = all[i];
 	}
@@ -245,21 +266,26 @@ static void listModes(FBHW *h)
 static bool startModeSets(FBHW *h)
 {
 	Intel *in = I(h);
-	if (!idCanSetModes(&in->d) || (h->flags & kANFBFirmware) || !in->d.sink.edidLen) return false;
+	if (!(h->flags & kANFBModes)) return false;
+	if (!idCanSetModes(&in->d) || !in->d.sink.edidLen) {
+		FB_LOG("intel: anfb bit 5 without effect here (%d pipes, port %c, link %d, EDID %u bytes): the firmware's timing stays",
+		       in->d.pipes, 'A' + in->d.ddi, in->d.link, in->d.sink.edidLen);
+		return false;
+	}
 	listModes(h);
-	if (h->modeCount < 2) return false;
+	if (h->modeCount < (in->d.cold ? 1u : 2u)) return false;
 	for (uint32_t i = 0; i < h->modeCount; i++) {
 		uint64_t b = (uint64_t)strideFor(h->modes[i]) * h->modes[i].srcH;
 		if (b > in->fbBytes) in->fbBytes = b;
 	}
 	in->fbBytes = round_page(in->fbBytes);
 	in->fbGGTT = (uint32_t)(h->apertureLen / 2);
-	if (h->surfOffset + h->surfMax > in->fbGGTT) return false;
+	if (h->surfOffset + h->surfMax > in->fbGGTT - SCREEN_GUARD * 4096) return false;
 	in->fb = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIOMapInhibitCache, in->fbBytes, 0x7FFFFFF000ULL);
 	if (!in->fb) { FB_LOG("intel: no memory for the screen (%llu bytes)", in->fbBytes); return false; }
 	// the CPU only writes it through the aperture from here on: nothing of it may stay in the caches
 	in->fb->performOperation(kIOMemoryIncoherentIOFlush, 0, in->fbBytes);
-	if (!ggttBind(h, in->fbGGTT, in->fb, (uint32_t)(in->fbBytes / 4096))) { FB_LOG("intel: screen memory out of the GGTT's reach"); return false; }
+	if (!ggttBind(h, in->fbGGTT, in->fb, (uint32_t)(in->fbBytes / 4096), SCREEN_GUARD)) { FB_LOG("intel: screen memory out of the GGTT's reach"); return false; }
 	in->fwSurf = h->surfOffset;
 	in->fwMax = h->surfMax;
 	in->fwStride = h->stride;
@@ -267,14 +293,37 @@ static bool startModeSets(FBHW *h)
 	return true;
 }
 
+static bool setReal(FBHW *h, uint32_t idx);
+
 bool intelStart(FBHW *h)
 {
 	Intel *in = I(h);
-	idReadSink(&in->d);
+	if (in->d.cold) {
+		if (!idColdStart(&in->d)) { FB_LOG("intel: no monitor to start"); return false; }
+		h->pipe = in->d.pipe;
+		h->trans = in->d.trans;
+		h->ddi = in->d.ddi;
+		h->ddiMode = in->d.link;
+	} else {
+		idReadSink(&in->d);
+	}
 	h->edidLen = in->d.sink.edidLen;
 	memcpy(h->edid, in->d.sink.edid, sizeof(h->edid));
 	if (!h->edidLen) FB_LOG("intel: no EDID");
 	in->setsModes = startModeSets(h);
+	if (in->d.cold) {
+		// the screen must be there before IOFramebuffer starts: the monitor's own mode, or the first that comes up
+		bool up = false;
+		for (uint32_t i = 0; in->setsModes && !up && i < h->modeCount && i < 4; i++) up = setReal(h, i);
+		if (!up) {
+			FB_LOG("intel: no mode comes up");
+			in->setsModes = false;
+			if (in->fb) ggttUnbind(h, in->fbGGTT, (uint32_t)(in->fbBytes / 4096), SCREEN_GUARD);
+			OSSafeReleaseNULL(in->fb);
+			return false;
+		}
+		h->native = h->modes[h->curMode];
+	}
 	if (!in->setsModes) {
 		OSSafeReleaseNULL(in->fb);
 		FBMode pref = {};
@@ -330,15 +379,24 @@ static bool setReal(FBHW *h, uint32_t idx)
 	Intel *in = I(h);
 	const FBMode &m = h->modes[idx];
 	uint32_t stride = strideFor(m), was = h->curMode;
-	bool wasOurs = in->ours;
-	IDState st;
+	bool wasOurs = in->ours, wasOn = in->d.on;
+	IDState st, old = in->d.cur;
 	if (!idCompute(&in->d, m, IDSurface{in->fbGGTT, stride}, &st)) return false;
 	showing(h, true, idx, stride);
 	if (!wasOurs || was != idx) fbClearSurface(h, (uint64_t)stride * m.srcH);
 	h->curVisible = false;
 	if (idSetMode(&in->d, &st)) return true;
-	showing(h, false, in->fwMode, in->fwStride);
+	if (!in->d.cold) { showing(h, false, in->fwMode, in->fwStride); return false; }
+	// no firmware mode to go back to: the one before
+	showing(h, true, was, strideFor(h->modes[was]));
+	if (wasOn && !idSetMode(&in->d, &old)) FB_LOG("intel: the mode before doesn't come back either: the output is off");
 	return false;
+}
+
+// idisp has given up on the current mode: it shows the firmware's, or, where there is none, nothing
+static void gaveUp(FBHW *h)
+{
+	if (!I(h)->d.cold) showing(h, false, I(h)->fwMode, I(h)->fwStride);
 }
 
 bool intelSetsModes(FBHW *h) { return I(h) && I(h)->setsModes; }
@@ -349,10 +407,10 @@ bool intelPower(FBHW *h, bool on)
 	Intel *in = I(h);
 	if (!in || !in->setsModes) return true;
 	h->curVisible = false;
-	if (on && in->fb) ggttBind(h, in->fbGGTT, in->fb, (uint32_t)(in->fbBytes / 4096));   // gone after a system sleep
-	if (on && h->hwCursor) ggttBind(h, h->curGGTT, h->curBuf, CUR_PAGES);
+	if (on && in->fb) ggttBind(h, in->fbGGTT, in->fb, (uint32_t)(in->fbBytes / 4096), SCREEN_GUARD);   // gone after a system sleep
+	if (on && h->hwCursor) ggttBind(h, h->curGGTT, h->curBuf, CUR_PAGES, curGuard(h));
 	if (idSetPower(&in->d, on)) return true;
-	showing(h, false, in->fwMode, in->fwStride);
+	gaveUp(h);
 	return false;
 }
 
@@ -376,7 +434,7 @@ int intelReplug(FBHW *h)
 		in->d.sink = old;
 		if (in->d.on && in->d.link == kIDDP) {     // a DisplayPort receiver lost its training with the cable
 			IDState st = in->d.cur;
-			if (!idSetMode(&in->d, &st)) showing(h, false, in->fwMode, in->fwStride);
+			if (!idSetMode(&in->d, &st)) gaveUp(h);
 		}
 		return 2;
 	}
@@ -465,7 +523,10 @@ void intelStop(FBHW *h)
 		if (in->ours && idRestoreFirmware(&in->d)) showing(h, false, in->fwMode, in->fwStride);
 	}
 	// memory the pipe may still read stays
-	if (!in->ours) OSSafeReleaseNULL(in->fb);
+	if (in->fb && (!in->ours || !in->d.on)) {
+		ggttUnbind(h, in->fbGGTT, (uint32_t)(in->fbBytes / 4096), SCREEN_GUARD);
+		OSSafeReleaseNULL(in->fb);
+	}
 }
 
 void intelFree(FBHW *h)

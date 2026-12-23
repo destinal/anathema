@@ -4,6 +4,8 @@
 //   anfb=1  take over (Intel: firmware mode + EDID + hardware cursor)
 //   anfb=3  also offer scaled resolutions
 //   +4      no hardware cursor
+//   +32     Haswell with an external HDMI, DVI or DP monitor: set the monitor's own modes (idisp) instead of keeping the
+//           firmware's: anfb=33. Vblank and hot plug interrupts, the monitor sleeps with the display.
 //   +16     Intel: let the machine sleep although the display does not come back after it (for tests over the network)
 // virtio-gpu: its 3D user client (Vulkan through Venus) comes up where the device offers VIRGL; anvgpu3d=0 turns it off.
 // Any probe failure (unknown chip, no running pipe, tiled plane) leaves the device to IONDRV.

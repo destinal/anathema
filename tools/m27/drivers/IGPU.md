@@ -59,8 +59,14 @@ Build into a stick with `M27_FB=1 ./70-stick.sh` (`M27_ANFB=` sets the value, de
 | 1 | take over the display |
 | 2 | also offer scaled resolutions |
 | 4 | no hardware cursor |
+| 16 | Intel: let the machine sleep although the display doesn't come back (network tests) |
+| 32 | Haswell, external HDMI, DVI or DP monitor: real mode sets (`idisp`), so `anfb=33` |
 
-v1 **adopts the firmware's setup**: it never touches a PLL, the DDI buffers or the transcoder timing.
+Without bit 32 it **adopts the firmware's setup**: it never touches a PLL, the DDI buffers or the transcoder timing.
+With it (`idisp.h`, `idisp.cpp`, ported from i915's MIT files) every mode of the monitor's EDID is offered and set with its
+own PLL and timing, vblanks and hot plug come as interrupts, the output goes off with display sleep, and a mode
+without a vblank goes back to the firmware's. Laptop panels, VGA, Haswell ULT, Gen9 and two monitors lit by the
+firmware keep the firmware's timing.
 
 | Feature | Haswell | Gen9 (SKL, KBL, CFL, CML) |
 | --- | --- | --- |

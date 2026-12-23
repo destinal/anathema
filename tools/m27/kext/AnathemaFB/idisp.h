@@ -30,6 +30,7 @@ struct IDSink {
 	bool     hdmi;             // has an HDMI vendor block: AVI infoframes and up to maxTMDS
 	bool     fullRangeSel;     // takes the quantization range from the AVI infoframe
 	uint32_t maxTMDSkHz;       // 165 MHz unless the monitor (and the adapter) says more
+	bool     otherPin;         // the EDID answered on another port's DDC pins: maybe another monitor's
 	uint8_t  dpcd[16];         // DisplayPort receiver capabilities, dpcd[0] = 0: none read
 };
 
@@ -65,11 +66,13 @@ struct IDisp {
 	uint32_t cdclkKHz;
 	uint16_t memLat[5];               // memory latency per watermark level, 0.1 us
 	uint32_t lanesKeep;               // DDI_BUF_CTL bits of the board: lane reversal, DDI A's 4 lanes
+	int pipes;                        // how many were running at the start
 	FBMode fwMode;
 	IDState fw;                       // as the firmware left it
 	IDState cur;                      // running now
 	IDSink sink;
 	bool on;
+	bool underrun;                    // the FIFO ran empty in the frames after the last mode set
 	bool cold;                        // nothing was running: no firmware mode to go back to
 	bool cursor;                      // watermarks cover a 64 pixel cursor
 	uint32_t irqBits, irqHpd;         // enabled interrupt bits: DEIMR, SDEIMR
@@ -95,10 +98,12 @@ uint8_t idVic(const FBMode &m);                                                 
 
 // ---- the output
 bool idProbe(IDisp *d);                    // finds the running output, reads its state back; writes nothing
-bool idColdStart(IDisp *d);                // nothing runs (after another driver, passthrough): finds a port with a monitor;
-                                           // writes power well and hot plug detection, reads the sink too
+bool idColdStart(IDisp *d);                // no usable output runs (after another driver, passthrough): turns off what is half
+                                           // on, finds a port with a monitor and reads it; no mode is set yet
+void idAllOff(IDisp *d);                   // every pipe, port B..D and their PLLs off, whoever set them
 bool idReadSink(IDisp *d);                 // EDID, adapter, DPCD
-bool idCanSetModes(const IDisp *d);        // false: firmware timing only (eDP, FDI, MST, Gen9, ULT)
+bool idCanSetModes(const IDisp *d);        // false: firmware timing only (eDP, FDI, MST, Gen9, ULT,
+                                           // two pipes running, no certain EDID)
 bool idModeOK(const IDisp *d, const FBMode &m);
 bool idCompute(const IDisp *d, const FBMode &m, const IDSurface &s, IDState *out);
 bool idSetMode(IDisp *d, IDState *s);      // false: the output didn't run and the firmware's mode is back
