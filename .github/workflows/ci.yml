@@ -168,6 +168,9 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: tools/m27/kext/AnathemaPS2
         run: clang++ -std=gnu++17 -Wall -Wextra -Werror test.cpp -o "$RUNNER_TEMP/ps2-test" && "$RUNNER_TEMP/ps2-test"
+      - name: Test the drivers' off switch (anx_off)
+        if: runner.os == 'Linux'
+        run: clang++ -std=c++17 -Wall -Wextra -Werror tools/m27/kext/shared/tests/anx_off_test.cpp -o "$RUNNER_TEMP/off-test" && "$RUNNER_TEMP/off-test"
       - name: Test AnathemaAMFI's trust cache reader and AMFI call 0x5f
         if: runner.os == 'Linux'
         env:

@@ -82,11 +82,15 @@ const NET_UNDEFER: [&str; 2] = ["com.apple.driver.usb.cdc", "com.apple.driver.us
 /// kernel memory more every minute, and a device tree that stays busy. The kernel does not need that device, it has RDRAND.
 const VIRTIO_PCI_MATCH: &str = "0x10001af4&0xfffcffff 0x10041af4 0x10061af4&0xfffeffff 0x10081af4&0xfff8ffff \
      0x10401af4&0xfffcffff 0x10451af4 0x10461af4&0xfffeffff 0x10481af4&0xfff8ffff 0x10501af4&0xfff0ffff 0x10601af4&0xffe0ffff";
+const IONDRV_WAIT: [u8; 10] = [0x48, 0xb8, 0x6c, 0x63, 0x65, 0x64, 0xaa, 0xaa, 0xaa, 0xaa];
+const IONDRV_NO_WAIT: [u8; 10] = [0x48, 0xb8, 0x6c, 0x63, 0x65, 0x64, 0, 0, 0, 0];
+/// In the kernel step's folder: the collection without the drivers no real PC has run (kexts.json, "new").
+const TRIED_COLLECTION: &str = "xkc-tried.bin";
 const AUDIO_ROOT: &str = "com.apple.iokit.IOAudioFamily";
 const AHCI: &str = "com.apple.driver.AppleAHCIPort";
 
 /// What decides the kernel step's output, for its stamp.
-const LINK_REV: u32 = 7;
+const LINK_REV: u32 = 8;
 
 pub fn stamp() -> String {
     // bump LINK_REV whenever the link options in `build` change
@@ -399,9 +403,23 @@ pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
     }
     keystore_answered(&linked.report.lines)?;
     // IONDRV waits on a timestamp that never comes
-    let n = replace_all(&mut linked.xkc, &[0x48, 0xb8, 0x6c, 0x63, 0x65, 0x64, 0xaa, 0xaa, 0xaa, 0xaa], &[0x48, 0xb8, 0x6c, 0x63, 0x65, 0x64, 0, 0, 0, 0]);
+    let n = replace_all(&mut linked.xkc, &IONDRV_WAIT, &IONDRV_NO_WAIT);
     ensure!(n == 2, "expected 2 IONDRV timing sites, found {n}");
     fs::write(out.join("xkc.bin"), linked.xkc)?;
+    // a new driver whose card this PC has: the same collection once more without the new drivers, for `esp`
+    let _ = fs::remove_file(out.join(TRIED_COLLECTION));
+    let untried = kexts::untried(&ctx.assets, ctx.pci.as_deref());
+    if !untried.is_empty() {
+        ev::log(format!("not on a real PC yet: {}. A second collection goes along without the new drivers", untried.join(", ")));
+        let mut cfg = cfg;
+        cfg.roots.retain(|r| !have.iter().any(|k| k.new && k.id == *r));
+        let mut linked = link(&cfg).context("linking the collection without the new drivers")?;
+        keystore_answered(&linked.report.lines)?;
+        let n = replace_all(&mut linked.xkc, &IONDRV_WAIT, &IONDRV_NO_WAIT);
+        ensure!(n == 2, "expected 2 IONDRV timing sites in the second collection, found {n}");
+        fs::write(out.join(TRIED_COLLECTION), linked.xkc)?;
+        fs::write(out.join("untried"), untried.join(","))?;
+    }
     fs::remove_dir_all(work)?;
     Ok(())
 }
@@ -442,6 +460,16 @@ fn spare_collection(a: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A PC with the card of a new driver: the loader's net under updates (anathema-xboot's update.rs) holds the first starts.
+/// If three of them do not reach macOS, it puts the collection without the new drivers in place. At the first one that
+/// does, the companion's helper turns the file into `update-undo`, and that collection is the spare.
+fn way_back(a: &Path, tried: &Path, untried: &str) -> Result<()> {
+    fs::copy(tried, a.join("xkc.bin.prev"))?;
+    let v = anathema_rootapply::SYSTEM_VERSION;
+    fs::write(a.join("update-pending"), format!("version={v}\nprevious={v}\ntries=0\ntarget=anathema/xkc.bin\nnew-drivers={untried}\nend\n"))?;
+    Ok(())
+}
+
 /// Lays out the EFI partition's files under `esp`.
 pub fn esp(ctx: &Ctx, kernel: &Path, esp: &Path, volume_uuid: &str) -> Result<()> {
     let a = esp.join("anathema");
@@ -451,7 +479,13 @@ pub fn esp(ctx: &Ctx, kernel: &Path, esp: &Path, volume_uuid: &str) -> Result<()
     for f in ["xkernel", "xkc.bin"] {
         fs::copy(kernel.join(f), a.join(f))?;
     }
-    spare_collection(&a)?;
+    let tried = kernel.join(TRIED_COLLECTION);
+    // without the helper nothing would ever confirm a good start, and the loader would go back after three of them
+    if tried.is_file() && ctx.assets.join("Anathema.app/Contents/MacOS/anathema-update-helper").is_file() {
+        way_back(&a, &tried, &fs::read_to_string(kernel.join("untried"))?)?;
+    } else {
+        spare_collection(&a)?;
+    }
     for (name, data) in [("xcp.bin", XCP), ("xcp2.bin", XCP2), ("xcp3.bin", XCP3), ("xmark.bin", XMARK)] {
         fs::write(a.join(name), data)?;
     }
@@ -511,6 +545,32 @@ mod tests {
         assert_eq!(undo_damaged(&mut Dir(d.clone()), |kc| kc == b"good", &mut log), Outcome::RolledBack, "{log}");
         assert_eq!(fs::read(a.join("xkc.bin")).unwrap(), b"good");
         assert!(!a.join("xkc.bin.prev").exists() && !a.join("update-undo").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A new driver that stops every start costs three of them; then the loader starts macOS without the new drivers
+    #[test]
+    fn a_new_driver_that_stops_the_start_is_left_out_after_three() {
+        use anathema_xboot::update::{check, undo_damaged, Outcome};
+        let d = std::env::temp_dir().join(format!("anx-untried-{}", std::process::id()));
+        let a = d.join("anathema");
+        fs::create_dir_all(&a).unwrap();
+        fs::write(a.join("xkc.bin"), b"with the new driver").unwrap();
+        fs::write(d.join("tried"), b"without").unwrap();
+        way_back(&a, &d.join("tried"), "AnathemaMSK").unwrap();
+        let (mut esp, mut log) = (Dir(d.clone()), String::new());
+        for n in 1..=3 {
+            assert_eq!(check(&mut esp, &mut log), Outcome::Counted(n), "{log}");
+            assert_eq!(fs::read(a.join("xkc.bin")).unwrap(), b"with the new driver");
+        }
+        assert_eq!(check(&mut esp, &mut log), Outcome::RolledBack, "{log}");
+        assert_eq!(fs::read(a.join("xkc.bin")).unwrap(), b"without");
+        assert_eq!(check(&mut esp, &mut log), Outcome::Nothing, "once is enough: {log}");
+        // a damaged collection goes the same way at once
+        fs::remove_file(a.join("update-rolled-back")).unwrap();
+        fs::write(a.join("xkc.bin"), b"damaged").unwrap();
+        way_back(&a, &d.join("tried"), "AnathemaMSK").unwrap();
+        assert_eq!(undo_damaged(&mut esp, |kc| kc == b"without", &mut log), Outcome::RolledBack, "{log}");
         fs::remove_dir_all(&d).unwrap();
     }
 

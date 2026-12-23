@@ -32,6 +32,8 @@ pub struct Kext {
     pub ship: Ship,
     /// sits on Apple's networking stack
     pub net: bool,
+    /// no real PC has run it yet
+    pub new: bool,
     /// why it is not in every installation
     pub why: String,
 }
@@ -55,7 +57,7 @@ fn parse(text: &str) -> Result<Vec<Kext>> {
             Some("no") => Ship::No,
             o => bail!("{name}: ship is {o:?}"),
         };
-        Ok(Kext { id: s(e, "id"), ship, net: e["net"] == true, why: s(e, "why"), name })
+        Ok(Kext { id: s(e, "id"), ship, net: e["net"] == true, new: e["new"] == true, why: s(e, "why"), name })
     }).collect()
 }
 
@@ -87,6 +89,28 @@ pub fn left_out(assets: &Path) -> Result<Vec<String>> {
     }
     out.sort();
     Ok(out)
+}
+
+/// The cards a kext in the assets matches by PCI id, (vendor, device).
+fn cards(assets: &Path, k: &Kext) -> Vec<(u16, u16)> {
+    let Ok(p) = plist::Value::from_file(assets.join(k.folder()).join("Contents/Info.plist")) else { return Vec::new() };
+    let people = p.as_dictionary().and_then(|d| d.get("IOKitPersonalities")).and_then(|v| v.as_dictionary());
+    let keys = |q: &plist::Dictionary| ["IOPCIMatch", "IOPCIPrimaryMatch"].iter().filter_map(|m| q.get(*m)?.as_string().map(str::to_string)).collect::<Vec<_>>();
+    people
+        .into_iter()
+        .flat_map(|d| d.values())
+        .filter_map(|q| q.as_dictionary())
+        .flat_map(keys)
+        .flat_map(|m| m.split_whitespace().filter_map(|i| u32::from_str_radix(i.trim_start_matches("0x"), 16).ok()).collect::<Vec<_>>())
+        .map(|i| (i as u16, (i >> 16) as u16))
+        .collect()
+}
+
+/// The new drivers that will start on this PC, whose cards are `pci`; on a PC nobody could ask (None) that is all of
+/// them. A USB adapter's driver is never among them: the adapter can be pulled out.
+pub fn untried(assets: &Path, pci: Option<&[(u16, u16)]>) -> Vec<&'static str> {
+    let here = |k: &Kext| cards(assets, k).iter().any(|c| pci.is_none_or(|p| p.contains(c)));
+    linkable().filter(|k| k.new && has(assets, k) && here(k)).map(|k| k.name.as_str()).collect()
 }
 
 /// `assets --assets DIR`: may an installer image be made with these? For the scripts that package one.
@@ -217,6 +241,33 @@ mod tests {
         fs::remove_dir_all(d.join("AnathemaIGC.kext")).unwrap();
         assert!(check(&d).unwrap_err().to_string().contains("AnathemaIGC.kext is missing"));
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_new_driver_counts_only_where_its_card_is() {
+        let d = std::env::temp_dir().join(format!("anathema-untried-{}", std::process::id()));
+        for k in ["AnathemaMSK", "AnathemaIX", "AnathemaAXEN", "AnathemaEM"] {
+            fs::create_dir_all(d.join(format!("{k}.kext/Contents"))).unwrap();
+            fs::copy(repo().join(k).join("Info.plist"), d.join(format!("{k}.kext/Contents/Info.plist"))).unwrap();
+        }
+        assert_eq!(untried(&d, Some(&[(0x8086, 0x15bc), (0x11ab, 0x4380)])), ["AnathemaMSK"]);
+        assert!(untried(&d, Some(&[(0x8086, 0x15bc)])).is_empty(), "EM has run on a real card");
+        assert_eq!(untried(&d, None), ["AnathemaIX", "AnathemaMSK"], "an unknown PC; a USB adapter can be pulled out");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A driver nobody has run on a real PC says so everywhere, and can be switched off.
+    #[test]
+    fn new_drivers_say_so_and_can_be_switched_off() {
+        for k in all().iter().filter(|k| k.new) {
+            assert_eq!(k.ship, Ship::Always, "{}: \"new\" is for drivers people get", k.name);
+            let src = fs::read_to_string(repo().join(&k.name).join(format!("{}.cpp", k.name))).unwrap();
+            let off = format!("anxOff(\"{}\")", k.id.rsplit('.').next().unwrap());
+            assert!(src.contains(&off), "{} doesn't ask {off}", k.name);
+            for (vendor, device) in pci_ids(&k.name) {
+                assert!(crate::check::network(vendor, device).1.contains(": new, "), "{vendor:04x}:{device:04x}: compat.json doesn't say new");
+            }
+        }
     }
 
     #[test]
