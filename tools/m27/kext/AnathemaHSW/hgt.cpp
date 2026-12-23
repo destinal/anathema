@@ -370,8 +370,7 @@ bool held(const Hgt *h, const Kept &k, const HgtProgram *p, uint64_t t)
 	if (k.desk || (k.one != p->user && k.least < p->user->used)) return t < (p->endedAt > h->keepFrom ? p->endedAt : h->keepFrom) + own;
 	return t < p->endedAt + (own < HGT_HOLD_NS ? own : HGT_HOLD_NS);
 }
-// Two new ones of a user: whose job was there first, or somebody with a new program each time would always be first
-bool before(const HgtProgram *a, const HgtProgram *b) { return a->user == b->user && !a->ran && !b->ran ? false : a->user != b->user ? a->user->used < b->user->used : a->used < b->used; }
+bool before(const HgtProgram *a, const HgtProgram *b) { return a->user != b->user ? a->user->used < b->user->used : a->used < b->used; }
 
 // Moves the job that goes next to the front of those that wait. A client keeps the engine for sliceUs, because a change costs more than
 // most jobs; then it is the turn of the one that has had the least time, not of the one that asked first: that could have asked 64 times.
@@ -621,7 +620,7 @@ uint64_t expected(const Hgt *h, const HgtProgram *p, uint64_t t) { return p->ran
 uint64_t limit(Hgt *h, uint64_t t)
 {
 	const uint64_t most = h->jobMs * 1000000ull;
-	if (!h->cur || !h->cur->prog || h->cur->prog->user->uid == HGT_DESKTOP) return most;
+	if (!h->cur || !h->cur->prog) return most;
 	if (h->cur->leaving) return HGT_LONG_NS;
 	if (lost(h, h->cur->prog->user, t) <= HGT_LOST_FREE) return most;
 	const uint64_t e = expected(h, h->cur->prog, t);

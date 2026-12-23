@@ -27,6 +27,7 @@ struct Sim {
 	uint64_t nextBus = 0x100000000ull, t = 0, busyUntil = 0;
 	bool busyMoves = false;                         // the job starts new threads meanwhile
 	int violations = 0, privileged = 0, allocs = 0;
+	bool mute = false;                              // the chip's word on its directory at a change of client is lost
 	bool inBatch = false, dead = false, verbose = false, resetWorks = true, wakes = true, resetting = false;
 	uint32_t bb = 0;
 	bool bbGG = false;                              // the batch comes from the GGTT
@@ -148,7 +149,7 @@ struct Sim {
 		case OP_SRM: case OP_LRM:
 			r = next(); a = next();
 			if (user && (c & MI_GLOBAL_GTT || op == OP_LRM)) { privileged++; break; }    // a client can read registers: seen on the real chip
-			{ uint32_t *m = c & MI_GLOBAL_GTT ? gg(a) : pp(a), *g = r >= 0x2600 && r < 0x2640 ? &gpr[(r - 0x2600) / 4] : &reg[r]; if (op == OP_SRM) *m = *g; else *g = *m; }
+			{ if (mute && r == PP_DIR_BASE && (a & 0xfff) == HGT_HWS_DIR * 4) break; uint32_t *m = c & MI_GLOBAL_GTT ? gg(a) : pp(a), *g = r >= 0x2600 && r < 0x2640 ? &gpr[(r - 0x2600) / 4] : &reg[r]; if (op == OP_SRM) *m = *g; else *g = *m; }
 			break;
 		case OP_SET_CONTEXT:
 			a = next();

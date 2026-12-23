@@ -3,7 +3,8 @@
 // The chip keeps a client's batch from writing registers and the GGTT, but lets it read any register; and it ignores loads of the
 // registers that indirect draws need. So the copy is cut at each load: the kernel's ring does that one between two pieces.
 // It doesn't see what shaders do. Known: a shader that asks for a child thread can hang the engine (compute, pixel, vertex; about half of the
-// tries), with batches that look like any other; such a job is stopped by the clock. If it doesn't hang, the job waits for the child.
+// tries), with batches that look like any other; such a job is stopped by the clock. In the runs that didn't hang
+// the job waited for the child, as far as they could show it (README).
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <stdint.h>
