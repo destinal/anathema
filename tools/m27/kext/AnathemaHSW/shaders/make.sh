@@ -15,5 +15,8 @@ echo "// From Linux's i915, gt/hsw_clear_kernel.c (source: shaders/clear_kernel/
 echo "static const uint32_t kGrfFill[] = {"; grep -E '^\s0x' "$2"; echo "};"
 for k in slm_fill:kSlmFill slm_look:kSlmLook grf_look:kGrfLook arf_fill:kArfFill arf_look:kArfLook urb_fill:kUrbFill urb_look:kUrbLook copy:kCopy sum:kSum fill:kFill spin:kSpin spawn:kSpawn child:kChild; do
 	echo "// shaders/${k%:*}.asm"; one "$1" ${k%:*}.asm ${k#*:}
-done; echo "#endif"; } > $O
+done
+cat early.asm child.asm > "$T/s"
+echo "// shaders/early.asm and child.asm"; one "$1" "$T/s" kEarly
+echo "#endif"; } > $O
 rm "$T/x" "$T/s"; rmdir "$T"

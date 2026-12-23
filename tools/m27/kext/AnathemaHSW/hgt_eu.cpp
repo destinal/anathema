@@ -54,6 +54,10 @@ uint32_t hgtClearJob(uint32_t *batch, uint32_t *b, uint32_t va, uint32_t mark, u
 	o.walk(1, REST);
 	o.put(MEDIA_STATE_FLUSH); o.put(0);
 	o.flush();
+	o.put(STATE_BASE_ADDRESS | 8);                          // these stay in the next client's register image: always the same there
+	for (int i = 0; i < 5; i++) o.put(1);
+	o.put(0); o.put(1); o.put(0); o.put(1);
+	o.invalidate();
 	o.put(MI(OP_BATCH_END, 0)); o.put(0);
 	return (uint32_t)(o.p - batch) * 4;
 }

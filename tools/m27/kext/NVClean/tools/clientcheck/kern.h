@@ -107,6 +107,7 @@ public:
 };
 
 class IOUserClient;
+#define kOSBooleanFalse ((OSObject *)nullptr)
 class IOService : public OSObject {
     int inactive = 0;
 public:
@@ -115,6 +116,7 @@ public:
     virtual void detach(IOService *) {}
     bool terminate(int = 0) { inactive = 1; return true; }
     bool isInactive() const { return inactive; }
+    bool setProperty(const char *, OSObject *) { return true; }
     virtual IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) { return kIOReturnUnsupported; }
     virtual IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) { return kIOReturnUnsupported; }
 };

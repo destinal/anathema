@@ -538,25 +538,37 @@ static void irq()
 // thread whose code goes away would run zeros, which the manual warns of
 static void child()
 {
-	static uint32_t reached; reached = 0;
-	auto done = [] { printf("    MI_MODE %x instdone %x sc %x sampler %x row %x\n", reg(RING_MI_MODE), reg(RING_INSTDONE), reg(0x7100), reg(0xe160), reg(0xe164)); };
-	for (int stage = 0; stage < 2; stage++) {
-		HgtSpace *a = space(), *b = space();
-		{ Buf ca(a, 0x10000, 1), ta(a, 0x20000, 1), da(a, 0x400000, 1), cb(b, 0x10000, 1); const uint64_t resets = h.st.resets, again = h.st.reclears;
-		  for (HgtSpace *s : {&h.space[0], b}) { CHECK(!hgtMap(&h, s, 0x20000, ta.m.bus, 1)); CHECK(!hgtMap(&h, s, 0x400000, da.m.bus, 1)); }
-		  spawnPage((uint32_t *)ta.m.cpu, 0x400000);
-		  printf("  before:\n"); done();
-		  ca.at = (uint32_t)(copyGroups((uint32_t *)ca.m.cpu, 0x20000, 0, 1, 0, 2) - (uint32_t *)ca.m.cpu);
-		  double t = secs(); CHECK(!ca.go()); run();
-		  const uint32_t at = da.p()[16];
-		  printf("  the job is over after %.0f us; the child is at %u%s\n", (secs() - t) * 1e6, at, h.st.hangs ? " (it hung)" : ""); done();
-		  if (stage) { cb.store(0x10800, 5); cb.go(); run(); printf("  another program's job ran: %x; the child is at %u; clears done again %lu, resets %lu\n", cb.p()[512], da.p()[16], h.st.reclears - again, h.st.resets - resets); }
-		  for (int i = 0; i < 100 && da.p()[17] != 0xd0d0; i++) { usleep(1000); if (i < 3 || i == 99) { printf("    %d ms later: %u\n", i + 1, da.p()[16]); done(); } }
-		  reached = da.p()[16]; printf("  in the end: %u, %x\n", reached, da.p()[17]);
-		  if (!stage && reached && da.p()[17] != 0xd0d0) { printf("the child doesn't end: engine reset\n"); fails++; fflush(stdout); leaveChip(); _exit(1); }
+	auto done = [] { printf(" (MI_MODE %x instdone %x sc %x row %x)", reg(RING_MI_MODE), reg(RING_INSTDONE), reg(0x7100), reg(0xe164)); };
+	struct { const char *what; bool media, alone; uint32_t offset, handle; bool change, early; } t[] = {
+		{"control: the counting program as a group of its own", false, true, 0, 0, false},
+		{"a group that says it is done and goes on", false, true, 0, 0, false, true},
+		{"a group that says it is done and goes on, and another program's job right after it", false, true, 0, 0, true, true},
+		{"media pipeline (the parser refuses it), payload of one register", true, false, 1 << 10, 0xffff, false},
+		{"media pipeline, no payload", true, false, 0, 0xffff, false},
+		{"compute, payload of one register", false, false, 1 << 10, 0xffff, false},
+		{"compute, no payload", false, false, 0, 0xffff, false},
+		{"compute, no payload, handle 0", false, false, 0, 0, false},
+	};
+	bool any = false;
+	for (auto &x : t) {
+		if (x.change && !any) continue;
+		HgtSpace *a = space(), *b = space(); h.unchecked = x.media;
+		{ Buf ca(a, 0x10000, 1), ta(a, 0x20000, 1), da(a, 0x400000, 1), cb(b, 0x10000, 1); const uint64_t resets = h.st.resets, again = h.st.reclears, hangs = h.st.hangs;
+		  for (HgtSpace *s : {&h.space[0], b}) if (hgtMap(&h, s, 0x20000, ta.m.bus, 1) || hgtMap(&h, s, 0x400000, da.m.bus, 1)) die("map");
+		  spawnPage((uint32_t *)ta.m.cpu, 0x400000, x.offset, x.handle, x.media, x.alone, x.early);
+		  uint32_t *p = (uint32_t *)ca.m.cpu; ca.at = (uint32_t)((x.media ? mediaThread(p, 0x20000) : copyGroups(p, 0x20000, 0, 1, 0, 2)) - p);
+		  double t0 = secs(), first = 0, last = 0; CHECK_QUIET(!ca.go()); while (!hgtIdle(&h)) { hgtPump(&h); if (da.p()[16] && !first) first = secs() - t0; if (da.p()[17] && !last) last = secs() - t0; }
+		  if (first) printf("  it counts from %.0f us on, to the end at %.0f us\n", first * 1e6, last * 1e6);
+		  uint32_t at = da.p()[16]; printf("  %s\n    over after %.0f us, counted to %u", x.what, (secs() - t0) * 1e6, at); done(); puts(h.st.hangs != hangs ? " HUNG" : "");
+		  if (!x.alone) { printf("    header"); for (int i = 32; i < 40; i++) printf(" %x", da.p()[i]); printf("; constants"); for (int i = 40; i < 44; i++) printf(" %x", da.p()[i]); puts(""); }
+		  if (x.change) { cb.store(0x10800, 5); cb.go(); run(); printf("    another program's job ran: %x; counted to %u; threads missed %lu times, resets %lu, the first one %s\n", cb.p()[512], da.p()[16], h.st.reclears - again, h.st.resets - resets, a->dead ? "is out" : "goes on"); }
+		  for (int i = 0; i < 200 && da.p()[17] != 0xd0d0; i++) { usleep(1000); if (i < 2) { printf("    %d ms later %u", i + 1, da.p()[16]); done(); puts(""); } if (i == 60 && !da.p()[16]) break; }
+		  printf("    in the end %u, %x\n", da.p()[16], da.p()[17]); fflush(stdout); any = x.early && !x.change && at < 1000 && da.p()[17] == 0xd0d0;      // it outlived its job
+		  if (x.alone && !x.early) CHECK(da.p()[17] == 0xd0d0 && at == 1000);
+		  if (!x.change && da.p()[16] && da.p()[17] != 0xd0d0) { printf("the child doesn't end: engine reset\n"); fails++; fflush(stdout); leaveChip(); _exit(1); }
 		  for (HgtSpace *s : {&h.space[0], b}) for (uint32_t va : {0x20000u, 0x400000u}) hgtUnmap(&h, s, va, 1);
 		  hgtClose(&h, a); hgtClose(&h, b); }
-		if (!reached) break;
+		h.unchecked = false;
 	}
 }
 // A surface that goes around the caches (MOCS "uncached"): does the chip see what the CPU has written but not yet sent to memory?
