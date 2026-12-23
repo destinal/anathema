@@ -100,8 +100,17 @@ struct Options {
 	// graphics: geometryShader (SPIR-V's condition for a fragment's primitive id), shaderOutputLayer, shaderOutputViewportIndex,
 	// shaderClipDistance, VK_EXT_shader_stencil_export; the pipeline's sample count (get_sample_position)
 	bool geometry = false, layerOutput = false, viewportOutput = false, clipDistance = false, stencilExport = false;
+	bool barycentric = false, fragmentSubgroups = false; // VK_KHR_fragment_shader_barycentric; subgroups in fragment shaders
 	uint32_t samples = 1;
 	uint32_t alphaTargets = 0;         // fragment: [[color(n)]] (bit n) whose attachment keeps only alpha in its red channel        // shaderSignedZeroInfNanPreserveFloat32/16 (VK_KHR_shader_float_controls)
+	// kernels: the pipeline's stage-in descriptor, one entry per attribute, buffer layout included (Metal's enumerations)
+	struct StageInAttr {
+		uint32_t location = 0, format = 0, offset = 0, buffer = 0; // MTLAttributeFormat
+		uint32_t stride = 0, step = 0, rate = 1;                   // MTLStepFunction
+		uint32_t indexBuffer = 0;
+		bool index32 = false;
+	};
+	std::vector<StageInAttr> stageIn;
 	bool unlinked = false; // fragment inputs without a vertex function (harness/mlscan: does it translate at all?)
 	// fragment functions: the vertex function's outputs (KernelInfo::varyings of the vertex translation); inputs
 	// are matched by key, a missing key is a link error (spec 03 §14.4)

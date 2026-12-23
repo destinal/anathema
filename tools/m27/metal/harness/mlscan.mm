@@ -54,7 +54,7 @@ int main(int argc, char **argv)
 			else if (!strcmp(kind, "other")) err = "function type " + std::to_string((long)f.functionType);
 			else {
 				air2spv::Options o;
-				o.unlinked = o.minLod = o.gatherExtended = o.geometry = o.layerOutput = o.viewportOutput = o.clipDistance = o.stencilExport = o.float64 = true;
+				o.unlinked = o.minLod = o.gatherExtended = o.geometry = o.layerOutput = o.viewportOutput = o.clipDistance = o.stencilExport = o.float64 = o.barycentric = o.fragmentSubgroups = true;
 				std::vector<uint32_t> spv;
 				air2spv::KernelInfo ki;
 				if (air2spv::translate([bc bytes], [bc length], f.name.UTF8String, o, spv, ki, err)) { ok++; lo++; continue; }

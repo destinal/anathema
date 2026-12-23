@@ -47,7 +47,7 @@ public:
 	VkPhysicalDeviceMemoryProperties memProps{};
 	VkPhysicalDeviceSubgroupProperties subgroup{};
 	uint32_t minSubgroup = 0, maxSubgroup = 0;
-	bool layerOutput = false, viewportOutput = false, stencilExport = false, minmaxFilter = false;
+	bool layerOutput = false, viewportOutput = false, stencilExport = false, barycentric = false, minmaxFilter = false;
 	bool float64 = false, float16 = false, int8 = false, int16 = false, storage8 = false, storage16 = false;
 	bool simd32 = false; // SIMD-groups can run on native 32-wide subgroups (see vk.mm)
 	bool zeroInitWorkgroup = false, subgroupSizeControl = false, fullSubgroups = false;

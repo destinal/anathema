@@ -77,6 +77,7 @@ public:
 	std::vector<Output> outputs;
 	void parseOutputs(const llvm::MDNode *list);
 	void emitStageInputs();
+	Id stageInArg(const ArgRole &r, llvm::Type *t, Id gpos); // kernels
 	void emitReturn(llvm::Value *v);
 	void stageModes();
 	Id ifaceType(llvm::Type *t, IfaceVar &iv);       // 32-bit-component type for an interface value

@@ -69,6 +69,23 @@ Id Translator::call(CallInst *ci)
 		case Intrinsic::abs: return ext(SAbs, {arg(0)});
 		case Intrinsic::ctpop: return b.op(spv::OpBitCount, mapType(t), {arg(0)});
 		case Intrinsic::bitreverse: return b.op(spv::OpBitReverse, mapType(t), {arg(0)});
+		case Intrinsic::fshl: case Intrinsic::fshr: { // (a:b) shifted, the upper or the lower half kept
+			const unsigned w = t->getScalarSizeInBits();
+			const bool left = ci->getIntrinsicID() == Intrinsic::fshl;
+			Id ty = mapType(t), bits = b.cInt(mapType(t->getScalarType()), w), mask = b.cInt(mapType(t->getScalarType()), w - 1);
+			if (auto *vt = dyn_cast<FixedVectorType>(t)) {
+				bits = b.cComposite(ty, std::vector<Id>(vt->getNumElements(), bits));
+				mask = b.cComposite(ty, std::vector<Id>(vt->getNumElements(), mask));
+			}
+			Id n = b.op(spv::OpBitwiseAnd, ty, {arg(2), mask}), one = b.op(spv::OpISub, ty, {bits, mask});
+			// the other half moves by w - n: in two steps, for a shift by w is undefined
+			Id rest = b.op(spv::OpISub, ty, {mask, n});
+			Id hi = left ? b.op(spv::OpShiftLeftLogical, ty, {arg(0), n})
+			             : b.op(spv::OpShiftLeftLogical, ty, {b.op(spv::OpShiftLeftLogical, ty, {arg(0), one}), rest});
+			Id lo = left ? b.op(spv::OpShiftRightLogical, ty, {b.op(spv::OpShiftRightLogical, ty, {arg(1), one}), rest})
+			             : b.op(spv::OpShiftRightLogical, ty, {arg(1), n});
+			return b.op(spv::OpBitwiseOr, ty, {hi, lo});
+		}
 		case Intrinsic::copysign: {
 			// |x| with y's sign bit
 			unsigned w = t->getScalarSizeInBits();
