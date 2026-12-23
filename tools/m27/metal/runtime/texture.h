@@ -101,13 +101,14 @@ struct AnaRenderVariantKey {
 - (instancetype)initWithDevice:(AnaDevice *)d descriptor:(MTLRenderPipelineDescriptor *)desc error:(NSError **)error;
 - (VkPipeline)variant:(const AnaRenderVariantKey &)key;
 @property(nonatomic, readonly) air2spv::KernelInfo vsInfo, fsInfo;
-@property(nonatomic, readonly) AnaMemRef vsConst, fsConst;
+- (uint64_t)constAddr:(int)stage; // of the function's constant data; 0: none
+- (uint32_t)usedBuffers:(int)stage; // the [[buffer(n)]] (bit n) the vertex (0) / fragment (1) function has
 - (const std::vector<uint32_t> &)sampledIndices:(int)stage; // the texture indices the vertex (0) / fragment (1) function has
 - (uint32_t)fetchedTargets; // [[color(n)]] the fragment function reads (bit n)
 - (BOOL)dynamicStrides;      // vertex layouts with MTLBufferLayoutStrideDynamic: strides bound per draw
 - (uint32_t)staticStrideOf:(uint32_t)binding; // UINT32_MAX for a dynamic one
 // the Metal buffer indices the pipeline's vertex input reads (Vulkan binding = Metal index)
-@property(nonatomic, readonly) std::vector<uint32_t> vertexBindings;
+- (const std::vector<uint32_t> &)vertexBindings;
 @property(nonatomic, readonly) MTLPixelFormat depthFormat, stencilFormat;
 @property(nonatomic, readonly) BOOL rasterizes;
 @end

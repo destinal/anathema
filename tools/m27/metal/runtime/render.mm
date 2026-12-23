@@ -282,6 +282,7 @@ struct AnaColorTarget {
 	std::set<uint32_t> _dynStrideSet;                                // those bindings
 	std::vector<uint32_t> _vertexBindings;
 	std::vector<uint32_t> _sampledIdx[2];
+	uint32_t _usedBuffers[2];
 	std::mutex _lock;
 	std::map<AnaRenderVariantKey, VkPipeline> _variants;
 }
@@ -358,6 +359,9 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 		if (!(_fsSamplers = anaConstSamplers(d, _fsInfo, _fsSamplerSlots)))
 			return fail(@"constexpr samplers of the fragment function");
 	}
+	for (int s = 0; s < 2; s++)
+		for (auto &b : (s ? _fsInfo : _vsInfo).buffers)
+			if (b.index < ANA_MAX_BUFFERS) _usedBuffers[s] |= 1u << b.index;
 	for (int s = 0; s < 2; s++)
 		for (auto &t : (s ? _fsInfo : _vsInfo).textures)
 			for (uint32_t k = 0; !t.unused && k < t.count && t.index + k < ANA_MAX_TEXTURES; k++) _sampledIdx[s].push_back(t.index + k);
@@ -504,9 +508,9 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 			return _dynStrideSet.count(binding) ? UINT32_MAX : b.stride;
 	return 0;
 }
-- (AnaMemRef)vsConst { return _vsConst; }
-- (AnaMemRef)fsConst { return _fsConst; }
-- (std::vector<uint32_t>)vertexBindings { return _vertexBindings; }
+- (uint64_t)constAddr:(int)stage { const AnaMemRef &m = stage ? _fsConst : _vsConst; return m ? m->a.addr : 0; }
+- (uint32_t)usedBuffers:(int)stage { return _usedBuffers[stage]; }
+- (const std::vector<uint32_t> &)vertexBindings { return _vertexBindings; }
 - (MTLPixelFormat)depthFormat { return _depthFormat; }
 - (MTLPixelFormat)stencilFormat { return _stencilFormat; }
 - (BOOL)rasterizes { return _rasterizes; }
@@ -632,9 +636,7 @@ static AnaMemRef constUpload(AnaVk *vk, const std::vector<uint8_t> &bytes)
 // ---- the render command encoder ----
 
 struct AnaBinding {
-	AnaBuffer *buf = nil; // nil with addr set: setBytes data in the command buffer's upload memory
-	uint64_t offset = 0, addr = 0;
-	uint32_t len = 0;
+	AnaBuffer *buf = nil; // nil with vkbuf set: setBytes data in the command buffer's upload memory
 	VkBuffer vkbuf = VK_NULL_HANDLE; // for vertex input
 	uint64_t vkoff = 0;
 	uint32_t stride = 0; // setVertexBuffer:offset:attributeStride: (dynamic-stride layouts)
@@ -642,16 +644,15 @@ struct AnaBinding {
 
 struct AnaStage {
 	AnaBinding buffers[ANA_MAX_BUFFERS];
-	uint32_t textures[ANA_MAX_TEXTURES], storage[ANA_MAX_TEXTURES];
-	uint32_t samplers[ANA_MAX_SAMPLERS];
-	__unsafe_unretained AnaTexture *texObj[ANA_MAX_TEXTURES]; // kept alive by the command buffer
-	AnaStage()
-	{
-		for (auto &t : texObj) t = nil;
-		for (auto &t : textures) t = 0; // the null descriptors and the default sampler (abi.h)
-		for (auto &t : storage) t = 0;
-		for (auto &s : samplers) s = 0;
-	}
+	ana_args args{}; // textures and samplers: 0 = the null descriptors and the default sampler (abi.h)
+	__unsafe_unretained AnaTexture *texObj[ANA_MAX_TEXTURES] = {}; // kept alive by the command buffer
+	// The function's argument block as last uploaded, and what changed since. A block is uploaded again only when the
+	// function has something that changed: CoreAnimation moves only the offset of its vertex data between most draws.
+	uint64_t block = 0;
+	uint32_t staleBuffers = 0; // bit n: [[buffer(n)]]
+	uint64_t staleTextures[ANA_MAX_TEXTURES / 64] = {};
+	bool stale = true; // anything else
+	bool staleTexture(uint32_t i) const { return staleTextures[i / 64] >> (i % 64) & 1; }
 };
 
 @interface AnaRenderEncoder : AnaObject <MTLRenderCommandEncoder>
@@ -669,6 +670,7 @@ struct AnaStage {
 	AnaRenderPipeline *_pipe;
 	VkPipeline _bound;
 	AnaStage _stage[2]; // vertex, fragment
+	uint64_t _pushed[2]; // the push constants in effect: the two stages' argument blocks
 	uint32_t _rtW, _rtH;
 	std::vector<MTLViewport> _viewports;
 	std::vector<MTLScissorRect> _scissors;
@@ -816,6 +818,8 @@ struct AnaStage {
 	}
 	_rtW = w;
 	_rtH = h;
+	for (AnaStage &st : _stage)
+		for (uint64_t &a : st.args.buffer_addr) a = _vk->zeroAddr();
 	// default encoder state (R4.7.30)
 	_viewports = {{0, 0, (double)w, (double)h, 0, 1}};
 	_scissors = {{0, 0, w, h}};
@@ -865,15 +869,23 @@ struct AnaStage {
 	_pipe = (AnaRenderPipeline *)p;
 	[_cb keepObject:p];
 }
+- (void)setArg:(int)s buffer:(NSUInteger)i addr:(uint64_t)addr len:(uint32_t)len
+{
+	ana_args &a = _stage[s].args;
+	if (!addr) addr = _vk->zeroAddr();
+	if (a.buffer_addr[i] == addr && a.buffer_len[i] == len) return;
+	a.buffer_addr[i] = addr;
+	a.buffer_len[i] = len;
+	_stage[s].staleBuffers |= 1u << i;
+}
 - (void)bind:(int)s buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)i
 {
 	if (i >= ANA_MAX_BUFFERS) return;
 	AnaBuffer *b = (AnaBuffer *)buffer;
 	AnaBinding &x = _stage[s].buffers[i];
 	x.buf = b;
-	x.offset = offset;
-	x.addr = b ? b.gpuAddress + offset : 0;
-	x.len = b && offset <= b.length ? (uint32_t)std::min<uint64_t>(UINT32_MAX, b.length - offset) : 0;
+	[self setArg:s buffer:i addr:b ? b.gpuAddress + offset : 0
+	         len:b && offset <= b.length ? (uint32_t)std::min<uint64_t>(UINT32_MAX, b.length - offset) : 0];
 	x.vkbuf = b ? b.mem->a.buf : VK_NULL_HANDLE;
 	x.vkoff = offset;
 	if (b) [_cb keepBuffer:b];
@@ -885,8 +897,7 @@ struct AnaStage {
 	x.buf = nil;
 	VkBuffer vb;
 	uint64_t off;
-	x.addr = [_cb upload:bytes length:length buffer:&vb offset:&off]; // copied now (R4.7.4)
-	x.len = (uint32_t)length;
+	[self setArg:s buffer:i addr:[_cb upload:bytes length:length buffer:&vb offset:&off] len:(uint32_t)length]; // copied now (R4.7.4)
 	x.vkbuf = vb;
 	x.vkoff = off;
 }
@@ -899,9 +910,14 @@ struct AnaStage {
 	}
 	if (i >= ANA_MAX_TEXTURES) return;
 	AnaTexture *x = (AnaTexture *)t;
-	_stage[s].textures[i] = x ? x.sampledSlot : 0;
-	_stage[s].storage[i] = x ? x.storageSlot : 0;
-	_stage[s].texObj[i] = x;
+	AnaStage &st = _stage[s];
+	const uint32_t slot = x ? x.sampledSlot : 0, storage = x ? x.storageSlot : 0;
+	if (st.texObj[i] != x || st.args.texture[i] != slot || st.args.texture_storage[i] != storage) {
+		st.args.texture[i] = slot;
+		st.args.texture_storage[i] = storage;
+		st.texObj[i] = x;
+		st.staleTextures[i / 64] |= 1ull << (i % 64);
+	}
 	if (x) {
 		[_cb keepObject:x];
 		if (x.hasSurface) {
@@ -914,8 +930,14 @@ struct AnaStage {
 - (void)bind:(int)s sampler:(id<MTLSamplerState>)st index:(NSUInteger)i
 {
 	if (i >= ANA_MAX_SAMPLERS) return;
-	_stage[s].samplers[i] = st ? ((AnaSamplerState *)st).slot : 0;
+	[self setArg:s sampler:i slot:st ? ((AnaSamplerState *)st).slot : 0];
 	if (st) [_cb keepObject:st];
+}
+- (void)setArg:(int)s sampler:(NSUInteger)i slot:(uint32_t)slot
+{
+	if (_stage[s].args.sampler[i] == slot) return;
+	_stage[s].args.sampler[i] = slot;
+	_stage[s].stale = true;
 }
 
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self bind:0 buffer:b offset:o index:i]; }
@@ -973,12 +995,12 @@ struct AnaStage {
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i
 {
 	[self bind:0 sampler:s index:i];
-	if (s && i < ANA_MAX_SAMPLERS) _stage[0].samplers[i] = [(AnaSamplerState *)s slotWithLodMin:a max:b];
+	if (s && i < ANA_MAX_SAMPLERS) [self setArg:0 sampler:i slot:[(AnaSamplerState *)s slotWithLodMin:a max:b]];
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s lodMinClamp:(float)a lodMaxClamp:(float)b atIndex:(NSUInteger)i
 {
 	[self bind:1 sampler:s index:i];
-	if (s && i < ANA_MAX_SAMPLERS) _stage[1].samplers[i] = [(AnaSamplerState *)s slotWithLodMin:a max:b];
+	if (s && i < ANA_MAX_SAMPLERS) [self setArg:1 sampler:i slot:[(AnaSamplerState *)s slotWithLodMin:a max:b]];
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)s withRange:(NSRange)r
 {
@@ -1128,23 +1150,29 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 	_vk->vkCmdSetPrimitiveRestartEnable(cb, prim == MTLPrimitiveTypeLineStrip || prim == MTLPrimitiveTypeTriangleStrip);
 }
 
-- (uint64_t)argsFor:(int)s constData:(const AnaMemRef &)cd
+// the address of the stage's argument block; 0: out of memory
+- (uint64_t)argsFor:(int)s
 {
-	ana_args a{};
-	uint64_t zero = _vk->zeroAddr();
-	for (int i = 0; i < ANA_MAX_BUFFERS; i++) {
-		a.buffer_addr[i] = _stage[s].buffers[i].addr ? _stage[s].buffers[i].addr : zero;
-		a.buffer_len[i] = _stage[s].buffers[i].len;
+	AnaStage &st = _stage[s];
+	const std::vector<uint32_t> &sampled = [_pipe sampledIndices:s];
+	const uint64_t constAddr = [_pipe constAddr:s];
+	bool stale = st.stale || !st.block || st.args.const_addr != constAddr || (st.staleBuffers & [_pipe usedBuffers:s]);
+	for (size_t k = 0; k < sampled.size() && !stale; k++)
+		stale = st.staleTexture(sampled[k]);
+	if (!stale)
+		return st.block;
+	st.args.const_addr = constAddr;
+	uint64_t at = [_cb upload:&st.args length:sizeof st.args];
+	if (at && _loop) { // the pass's own targets are read through their feedback-loop descriptors from the split on
+		ana_args *a = (ana_args *)[_cb uploadPointerFor:at];
+		for (uint32_t i = 0; i < ANA_MAX_TEXTURES; i++)
+			if (st.texObj[i] && [self isTarget:st.texObj[i]]) a->texture[i] = st.texObj[i].loopSlot;
 	}
-	for (int i = 0; i < ANA_MAX_TEXTURES; i++) {
-		a.texture[i] = _loop && _stage[s].texObj[i] && [self isTarget:_stage[s].texObj[i]] ? _stage[s].texObj[i].loopSlot : _stage[s].textures[i];
-		a.texture_storage[i] = _stage[s].storage[i];
-	}
-	for (int i = 0; i < ANA_MAX_SAMPLERS; i++)
-		a.sampler[i] = _stage[s].samplers[i];
-	if (cd)
-		a.const_addr = cd->a.addr;
-	return [_cb upload:&a length:sizeof a];
+	st.block = at;
+	st.stale = false;
+	st.staleBuffers = 0;
+	for (auto &t : st.staleTextures) t = 0;
+	return at;
 }
 
 // framebuffer fetch (fragment functions reading [[color(n)]]): the pass's colour attachments as input attachments
@@ -1250,6 +1278,7 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 	if (loop && !_loop) {
 		[self loopLayout:YES];
 		_loop = YES;
+		_stage[0].stale = _stage[1].stale = true; // see argsFor:
 		if (_vk->feedbackLoop) _vk->vkCmdSetAttachmentFeedbackLoopEnableEXT(_vkcb, VK_IMAGE_ASPECT_COLOR_BIT);
 	}
 	for (auto &a : _riColors) a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -1302,10 +1331,14 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 	[self flushState:prim];
 	if (_pipe.fetchedTargets && ![self prepareFetch])
 		return NO;
-	uint64_t pc[2] = {[self argsFor:0 constData:_pipe.vsConst], [self argsFor:1 constData:_pipe.fsConst]};
+	uint64_t pc[2] = {[self argsFor:0], [self argsFor:1]};
 	if (!pc[0] || !pc[1])
 		return NO;
-	_vk->vkCmdPushConstants(cb, _vk->layout, VK_SHADER_STAGE_ALL, 0, 16, pc);
+	if (pc[0] != _pushed[0] || pc[1] != _pushed[1]) {
+		_vk->vkCmdPushConstants(cb, _vk->layout, VK_SHADER_STAGE_ALL, 0, 16, pc);
+		_pushed[0] = pc[0];
+		_pushed[1] = pc[1];
+	}
 	for (uint32_t bi : _pipe.vertexBindings) {
 		AnaBinding &x = _stage[0].buffers[bi];
 		VkBuffer vb = x.vkbuf;
