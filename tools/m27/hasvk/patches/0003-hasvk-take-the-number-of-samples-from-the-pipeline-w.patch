@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 08:56:29 -0700
+Subject: [PATCH] hasvk: take the number of samples from the pipeline without
+ attachments on gfx7
+
+3DSTATE_MULTISAMPLE got one sample for a render pass without attachments,
+whatever the pipeline said.
+
+Fixes dEQP-VK.query_pool.occlusion_query.no_attachments_multisample on
+Haswell (found 2 samples of 8).
+---
+ src/intel/vulkan_hasvk/gfx7_cmd_buffer.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
+index ef653ab..44e8e5c 100644
+--- a/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/gfx7_cmd_buffer.c
+@@ -253,9 +253,13 @@ genX(cmd_buffer_flush_dynamic_state)(struct anv_cmd_buffer *cmd_buffer)
+       anv_batch_emit_merge(&cmd_buffer->batch, dwords, pipeline->gfx7.wm);
+    }
+ 
+-   if ((cmd_buffer->state.gfx.dirty & ANV_CMD_DIRTY_RENDER_TARGETS) ||
++   /* Without attachments only the pipeline knows the number of samples. */
++   if ((cmd_buffer->state.gfx.dirty & (ANV_CMD_DIRTY_RENDER_TARGETS |
++                                       ANV_CMD_DIRTY_PIPELINE)) ||
+        BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_MS_SAMPLE_LOCATIONS)) {
+-      const uint32_t samples = MAX2(1, cmd_buffer->state.gfx.samples);
++      const uint32_t samples = cmd_buffer->state.gfx.samples ?
++                               cmd_buffer->state.gfx.samples :
++                               pipeline->rasterization_samples;
+       const struct vk_sample_locations_state *sl = dyn->ms.sample_locations;
+       genX(emit_multisample)(&cmd_buffer->batch, samples,
+                              sl->per_pixel == samples ? sl : NULL);
