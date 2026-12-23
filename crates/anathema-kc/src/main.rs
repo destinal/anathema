@@ -83,6 +83,13 @@ fn parse(args: &[String]) -> Result<(Config, PathBuf)> {
                     _ => bail!("--kpi wants warn or error, got {value}"),
                 }
             }
+            "test-slots" => {
+                c.test_slots = match value.as_str() {
+                    "yes" => true,
+                    "no" => false,
+                    _ => bail!("--test-slots wants yes or no, got {value}"),
+                }
+            }
             other => bail!("unknown option --{other}"),
         }
         i += 1;

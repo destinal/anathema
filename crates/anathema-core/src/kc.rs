@@ -316,6 +316,11 @@ fn overrides(k27: &Path, out: &Path, extra: &[&str]) -> Result<Vec<(String, Path
 pub const TEST_VM_ROOTS: [&str; 3] = ["com.apple.iokit.IOSerialFamily", "com.apple.driver.AppleVirtIO", "com.apple.driver.ApplePVPanic"];
 
 pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
+    build_with(ctx, out, |_, _| Ok(()))
+}
+
+/// `last` may change what is linked: only the collections of test VMs do (tests::hot_collection).
+fn build_with(ctx: &Ctx, out: &Path, last: impl FnOnce(&mut Config, &Path) -> Result<()>) -> Result<()> {
     // without its list AnathemaAMFI marks nothing as a platform program: a kernel collection without one is not made,
     // and that is known before the KDK is touched
     let list = usable_trust_list(&ctx.out.join(crate::build::TRUST_CACHE)).context("AnathemaAMFI would go in without the trust cache")?;
@@ -374,7 +379,7 @@ pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
         undefer.extend(NET_UNDEFER.map(str::to_string));
     }
     let kernel_path = out.join("xkernel");
-    let cfg = Config {
+    let mut cfg = Config {
         kernel: kernel_path,
         ext: vec![accel, ext27],
         overrides: ov,
@@ -401,6 +406,7 @@ pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
         undefer,
         ..Default::default()
     };
+    last(&mut cfg, &work)?;
     ev::log("linking the kernel collection");
     let mut linked = link(&cfg).context("linking the kexts")?;
     for l in &linked.report.lines {
@@ -486,6 +492,42 @@ pub fn esp(ctx: &Ctx, kernel: &Path, esp: &Path, volume_uuid: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No test: tools/m27/test/kextswap/hot.py links the collections of test VMs with it. The kexts in HOT_KEXTS (a
+    /// folder) come in place of those in HOT_ASSETS, or as well, and can be unloaded. Not in any program of ours.
+    #[test]
+    #[ignore]
+    fn hot_collection() {
+        let e = |k: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set")));
+        let ctx = Ctx {
+            cache: e("HOT_CACHE"),
+            out: e("HOT_OUT"),
+            assets: e("HOT_ASSETS"),
+            jobs: 4,
+            store: anathema_media::m27::Store::Tree,
+            image_from_entries: false,
+            clang: None,
+            aot_backend: String::new(),
+            aot_glue: String::new(),
+            test_vm: std::env::var("HOT_VIRTIO").is_ok(),
+        };
+        build_with(&ctx, &ctx.out, |cfg, _| {
+            let dir = e("HOT_KEXTS");
+            for (bid, b) in anathema_kc::bundles::find_bundles(&[dir]) {
+                cfg.overrides.retain(|(o, _)| *o != bid);
+                cfg.overrides.push((bid.clone(), b.path));
+                for k in ["OSBundleAllowUserLoad", "OSMutableSegmentCopy"] {
+                    cfg.set_true.push((bid.clone(), k.to_string()));
+                }
+                if !cfg.roots.contains(&bid) {
+                    cfg.roots.push(bid);
+                }
+            }
+            cfg.test_slots = true;
+            Ok(())
+        })
+        .unwrap();
+    }
 
     struct Dir(std::path::PathBuf);
     impl anathema_xboot::update::Esp for Dir {

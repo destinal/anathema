@@ -220,6 +220,9 @@ struct Global {
     weak: bool,
 }
 
+/// In the string table of every kext linked for a slot; `link` refuses such a kext in any collection that is not a test one.
+pub const SLOT_MARK: &[u8] = b"ANATHEMA_TEST_SLOT\0";
+
 /// Fixed segment sizes for a kext that test tools replace in a running system (tools/m27/test/kextswap): every build
 /// linked for the same slot has its segments at the same addresses and `_kmod_info` at the start of `__DATA`.
 pub type Slot = Vec<(String, u64)>;
@@ -777,6 +780,9 @@ fn link(mut objs: Vec<Obj>, slot: Option<&Slot>) -> Result<(Vec<u8>, Report)> {
     }
     let symoff = locoff + le.len();
     let mut strtab: Vec<u8> = b" \0".to_vec();
+    if slot.is_some() {
+        strtab.extend_from_slice(SLOT_MARK);
+    }
     let mut add_str = |s: &str| -> u32 {
         let o = strtab.len() as u32;
         strtab.extend_from_slice(s.as_bytes());

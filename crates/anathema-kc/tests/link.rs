@@ -346,3 +346,34 @@ fn acpi_legacy_platform_slots_use_kernel_dt_overrides_only_for_anathema() {
         }
     }
 }
+
+/// A kext that is linked for a slot or can be unloaded gets into a test collection only.
+#[test]
+fn slots_only_in_test_collections() {
+    let d = temp_dir("slots");
+    let keys = "<key>OSBundleAllowUserLoad</key><true/>";
+    let mut marked = build_kext(&spec_a());
+    marked.extend_from_slice(anathema_kc::kextld::SLOT_MARK);
+    for (id, exe, extra, set, want) in [
+        ("net.summyt.a", build_kext(&spec_a()), "", None, None),
+        ("net.summyt.a", marked, "", None, Some("test slot")),
+        ("net.summyt.a", build_kext(&spec_a()), keys, None, Some("OSBundleAllowUserLoad")),
+        ("com.apple.security.sandbox", build_kext(&spec_a()), keys, None, Some("OSBundleAllowUserLoad")),
+        ("net.summyt.a", build_kext(&spec_a()), "", Some("OSMutableSegmentCopy"), Some("OSMutableSegmentCopy")),
+        ("com.apple.a", build_kext(&spec_a()), keys, None, None), // Apple's own have the key
+    ] {
+        let ext = d.join("ext");
+        let _ = fs::remove_dir_all(&ext);
+        bundle(&ext, "A", id, Some(&exe), &[], extra);
+        let mut c = cfg(&d, vec![ext], &[id]);
+        c.set_true.extend(set.map(|k: &str| (id.to_string(), k.to_string())));
+        match (link(&c), want) {
+            (Ok(_), None) => {}
+            (Err(e), Some(w)) => assert!(e.to_string().contains(w), "{e}"),
+            (r, _) => panic!("{id} {extra} {set:?}: {:?}", r.map(|_| "linked")),
+        }
+        c.test_slots = true;
+        link(&c).unwrap();
+    }
+    let _ = fs::remove_dir_all(&d);
+}

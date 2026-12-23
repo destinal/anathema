@@ -5,6 +5,7 @@
 //! for its EFI runtime stub and AMFI stand-in.
 
 use crate::bundles::{find_bundles, read_info, rel, Bundle};
+use crate::kextld::SLOT_MARK;
 use crate::kpi;
 use crate::macho::{kernel_symbols, x86_64_slice, Macho};
 use crate::plistxml::document;
@@ -48,6 +49,9 @@ pub struct Config {
     pub prefer_last: Vec<String>,
     /// bundle ids whose personalities lose IOMatchDefer
     pub undefer: Vec<String>,
+    /// a collection for test VMs: our kexts may be linked for a slot and be unloaded (tools/m27/test/kextswap). Everywhere
+    /// else such a kext is an error, so that none gets into a release
+    pub test_slots: bool,
     /// fail on imports outside the kext's KPI sets and libraries instead of only listing them
     pub kpi_error: bool,
 }
@@ -155,6 +159,18 @@ fn get32(img: &[u8], at: u64, what: &str) -> Result<u32> {
     Ok(u32::from_le_bytes(img.get(at..at + 4).ok_or_else(|| anyhow!("{what} at {at:#x} is outside the image"))?.try_into().unwrap()))
 }
 
+/// Why this kext of ours may only be in a test collection.
+fn test_only(bid: &str, info: &Value, exe: Option<&[u8]>, cfg: &Config) -> Option<String> {
+    if exe.is_some_and(|e| e.windows(SLOT_MARK.len()).any(|w| w == SLOT_MARK)) {
+        return Some(format!("{bid} is linked for a test slot (ANATHEMA_KEXTLD_SLOT)"));
+    }
+    let ours = bid.starts_with("net.summyt.") || bid == "com.apple.security.sandbox";
+    let key = ["OSBundleAllowUserLoad", "OSMutableSegmentCopy"].into_iter().find(|k| {
+        [String::new(), "_x86_64".into()].iter().any(|a: &String| truthy(info.get(&format!("{k}{a}")))) || cfg.set_true.iter().any(|(b, s)| b == bid && s == k)
+    })?;
+    ours.then(|| format!("{bid} has {key} in its Info.plist: it could be unloaded in a running system"))
+}
+
 pub fn link(cfg: &Config) -> Result<Output> {
     let kdata = std::fs::read(&cfg.kernel).with_context(|| format!("reading {}", cfg.kernel.display()))?;
     let kslice = x86_64_slice(&kdata).ok_or_else(|| anyhow!("{} has no x86_64 kernel", cfg.kernel.display()))?;
@@ -242,6 +258,9 @@ pub fn link(cfg: &Config) -> Result<Output> {
             continue;
         };
         let raw = std::fs::read(&ep).with_context(|| format!("reading {}", ep.display()))?;
+        if let Some(why) = test_only(bid, &b.info, Some(&raw), cfg).filter(|_| !cfg.test_slots) {
+            bail!("{why}; that is for the collections of test VMs only");
+        }
         let Some(s) = x86_64_slice(&raw) else {
             report.lines.push(format!("no x86_64 slice: {bid}"));
             entries.push(Entry { bid: bid.clone(), bundle: bi, exe: None });
