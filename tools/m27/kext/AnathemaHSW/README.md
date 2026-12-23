@@ -6,7 +6,8 @@ natively. Off unless booted with `anhsw=1`.
 - macOS: eight programs at once at the same addresses, each adding numbers with the execution units and drawing filled rectangles with the 3D pipeline, all right.
 
 **The user client is for our own test programs only**: root, and `anhsw=1 anhswclient=1`. `anhswclient=2` RELAXES that check, for our test VM only: WindowServer's
-user (88) may open it too, no other user. It is set by hand in that VM's boot arguments, never by the installer or the loader, and the log says so at start. Batches are copied and checked since 2026-12-23
+user (88) may open it too, no other user: as user 88 altogether, or as macOS starts WindowServer, with effective user 88, real 0 and saved 0 (`hsw_user.h`). In both
+cases it counts as user 88 for its share of the engine and of memory, never as root. It is set by hand in that VM's boot arguments, never by the installer or the loader, and the log says so at start. Batches are copied and checked since 2026-12-23
 (below), on the chip from Linux and in macOS; opening it to other programs is a decision still to be made.
 
 - `hgt.h`, `hgt.cpp`, `hgt_regs.h`: portable core (bring-up, page tables, ring, change of client, hang detection, reset)

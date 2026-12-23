@@ -82,9 +82,10 @@ void hswFree(void *p, size_t n) { OSAddAtomic64(-(SInt64)n, &heldBytes); IOFree(
 
 // Public xnu, bsd/sys/codesign.h, sys/proc_private.h (com.apple.kpi.private): not in the SDK's headers
 extern "C" { uint8_t *cs_get_cdhash(struct proc *); vnode_t proc_getexecutablevnode(proc_t); }
+uint32_t hswUserOf(kauth_cred_t c) { return hswUserId(kauth_cred_getuid(c), kauth_cred_getruid(c), kauth_cred_getsvuid(c)); }        // also for gpulimit.cpp: AGPU_USER_ID in build.sh
 HgtOwner hswSelf()
 {
-	HgtOwner o = {(uint32_t)proc_selfpid(), kauth_cred_getruid(kauth_cred_get()), {}};      // the real user: who started a set-uid program answers for it
+	HgtOwner o = {(uint32_t)proc_selfpid(), hswUserOf(kauth_cred_get()), {}};
 	proc_t p = proc_self();
 	if (!p) return o;                                       // it exits already, see hswLeaving()
 	if (const uint8_t *hash = cs_get_cdhash(p)) memcpy(o.code, hash, sizeof o.code);

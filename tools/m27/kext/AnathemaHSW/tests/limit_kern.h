@@ -12,6 +12,6 @@ static inline void *IOMallocZero(size_t n) { return calloc(1, n); }
 static inline void IOFree(void *p, size_t) { free(p); }
 static inline void task_reference(task_t) {}
 static inline void task_deallocate(task_t) {}
-extern uint32_t testUser;
-static inline int kauth_cred_get() { return 0; }
-static inline uint32_t kauth_cred_getruid(int) { return testUser; }
+typedef const uint32_t *kauth_cred_t;            // effective, real, saved
+extern uint32_t testUser[3];
+static inline kauth_cred_t kauth_cred_get() { return testUser; }

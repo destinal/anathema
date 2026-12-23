@@ -53,7 +53,7 @@ public:
 	IOReturn newUserClient(task_t task, void *id, UInt32 type, OSDictionary *p, IOUserClient **out) override
 	{
 		const kauth_cred_t c = kauth_cred_get();
-		if (!hswMayOpen(mk_boot_arg("anhswclient", 0), kauth_cred_getuid(c), kauth_cred_getruid(c))) return kIOReturnNotPrivileged;
+		if (!hswMayOpen(mk_boot_arg("anhswclient", 0), kauth_cred_getuid(c), kauth_cred_getruid(c), kauth_cred_getsvuid(c))) return kIOReturnNotPrivileged;
 		return HSWGpuBase::newUserClient(task, id, type, p, out);
 	}
 };
