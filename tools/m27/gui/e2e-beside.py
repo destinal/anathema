@@ -297,6 +297,48 @@ def region_tick(d, word):
     return next(w for w in d.widgets() if w["kind"] in ("tick", "check", "choice", "radio") and word in w["label"])
 
 
+def choose_beside(run):
+    """Picks the drive with the other system and its free space, and answers the question."""
+    d = run.d
+    run.pick_drive("OTHEROS000001")
+    tick = next(w for w in d.widgets() if "free space" in w["label"])
+    d.click(x=tick["x"] + 12, y=tick["y"] + tick["h"] / 2)
+    time.sleep(1)
+    d.click("Install…")
+    time.sleep(2.8)
+    d.click("Install next to it")
+
+
+def cut_while(a, drives, stage, password):
+    """An installation that ends with the PC losing its power half a minute into `stage`."""
+    run = Run(a, "cut", drives)
+    try:
+        run.to_disk_screen()
+        choose_beside(run)
+        run.account(password)
+        run.d.wait(test=lambda s: s["install"]["failure"] or any(x["id"] == stage and x["state"] == "Active" for x in s["install"]["stages"]), timeout=7200)
+        time.sleep(30)
+        run.shot("before-the-cut")
+        run.proc.kill()
+        run.proc.wait()
+    finally:
+        run.finish()
+
+
+def start_over(run):
+    d = run.d
+    run.shot("disk-unfinished")
+    d.click("Start over…")
+    time.sleep(2.8)
+    run.shot("start-over-question")
+    d.click("Erase it")
+    d.wait(test=lambda s: s["ui"]["dialog"] == "StartOver" and any(w["label"].startswith("Done") or w["label"] == "Close" for w in d.widgets()), timeout=180)
+    time.sleep(1)
+    run.shot("start-over-done")
+    d.click("Close")
+    time.sleep(1)
+
+
 def beside(a):
     out = a.out
     other, bystander = out / "other.raw", out / "bystander.raw"
@@ -309,11 +351,21 @@ def beside(a):
     pwf = out / "password"
     pwf.touch(mode=0o600)
     pwf.write_text(password + "\n")
-    run = Run(a, "install", [(other, "OTHEROS000001"), (bystander, "BYSTANDER0001")])
-    d = run.d
+    drives = [(other, "OTHEROS000001"), (bystander, "BYSTANDER0001")]
     result = {"ok": False}
+    if a.cut_first:
+        cut_while(a, drives, a.cut_first, password)
+        result["table_after_cut"] = entry_names(other)
+    run = Run(a, "install", drives)
+    d = run.d
     try:
         run.to_disk_screen()
+        if a.cut_first:
+            start_over(run)
+            t = read_table(other)
+            result["start over gave the old table back"] = t == before["table"]
+            if t != before["table"]:
+                raise SystemExit(f"after \"Start over\" the table is not the old one: {t}")
         st = d.state()
         offered = {x["serial"]: x["refusal"] for x in st["disks"]}
         result["offered"] = offered
@@ -477,17 +529,8 @@ def stop_then_start_over(a, whole, cut=None):
     run2 = Run(a, "startover", [(target, "OTHEROS000001"), (bystander, "BYSTANDER0001")])
     d = run2.d
     try:
-        st = run2.to_disk_screen()
-        run2.shot("disk-unfinished")
-        d.click("Start over…")
-        time.sleep(2.8)
-        run2.shot("start-over-question")
-        d.click("Erase it")
-        d.wait(test=lambda s: s["ui"]["dialog"] == "StartOver" and any(w["label"].startswith("Done") or w["label"] == "Close" for w in d.widgets()), timeout=180)
-        time.sleep(1)
-        run2.shot("start-over-done")
-        d.click("Close")
-        time.sleep(1)
+        run2.to_disk_screen()
+        start_over(run2)
         run2.shot("disk-after")
         st = d.state()
         result["offered_after"] = [(x["serial"], x["refusal"]) for x in st["disks"]]
@@ -604,6 +647,7 @@ def main():
     ap.add_argument("--boot-smp", type=int, default=4)
     ap.add_argument("--seconds", type=int, default=900)
     ap.add_argument("--port", type=int, default=47411)
+    ap.add_argument("--cut-first", metavar="STAGE", help="beside: cut the power in this stage first (extract, translate, volume), then \"Start over\" and install into the same space")
     ap.add_argument("--use-mib", type=int, default=18000, help="beside: how much macOS writes at its first start (18000 fill the build area too, at the smallest size)")
     ap.add_argument("--skip-boot", action="store_true")
     ap.add_argument("--ovmf-code")
