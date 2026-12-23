@@ -3,6 +3,7 @@
 // hsw-client kill TIMES how    programs that are killed (how = kill) or exit without freeing anything (exit) while their shader runs without an end
 // hsw-client spin TURNS GROUPS TIMES   shaders that only turn; TURNS 0: without an end
 // hsw-client wait              one thread waits for what another signals after mapping a buffer; a connection closed under a waiting thread
+// hsw-client many              how many connections one process gets
 // hsw-client as UID ...        the same as another real user (still privileged)
 // hsw-client [CLIENTS [SECONDS]]: AnathemaHSW's user client from a program in macOS, as root, booted with anhsw=1 anhswclient=1.
 // Each client is a process of its own with the same addresses: adds up 4096 numbers with the execution units (4096, 256, 16, 1) and
@@ -244,6 +245,7 @@ int main(int argc, char **argv)
 	auto arg = [&](int i, int def) { return argc > i ? atoi(argv[i]) : def; };
 	if (argc > 2 && !strcmp(argv[1], "as")) { if (setreuid((uid_t)atoi(argv[2]), 0)) { printf("setreuid failed\n"); return 1; } argc -= 2; argv += 2; }
 	if (argc > 1 && !strcmp(argv[1], "wait")) { int r = waits(); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
+	if (argc > 1 && !strcmp(argv[1], "many")) { int n = 0; while (n < 200 && !begin()) n++; printf("%d connections\n%s\n", n, n == 8 ? "PASSED" : "FAILED"); return n != 8; }
 	if (argc > 1 && !strcmp(argv[1], "race")) { int r = race(arg(2, 5)); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
 	if (argc > 1 && !strcmp(argv[1], "edge")) { int r = edge(); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
 	if (argc > 1 && !strcmp(argv[1], "spin")) return spin((uint32_t)arg(2, 0), (uint32_t)arg(3, 140), arg(4, 1));
