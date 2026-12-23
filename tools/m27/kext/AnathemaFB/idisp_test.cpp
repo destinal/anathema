@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // host test of idisp against i915's recorded registers and a simulated Haswell output:
-// c++ -std=gnu++17 -Wall -Wextra -Werror idisp_test.cpp idisp.cpp idisp_edid.cpp -o /tmp/t && /tmp/t
+// ./test.sh, or c++ -std=gnu++17 -Wall -Wextra -Werror idisp_test.cpp idisp.cpp idisp_edid.cpp -o /tmp/t && /tmp/t
 #include "idisp.h"
 #include "idisp_gen9.h"
 #include <map>
@@ -208,7 +208,8 @@ static void testPll()
 	}
 	IDPll o;
 	CHECK(idHswWrpll(106500000, &o) && o.kHz == 106578, "i915 says 106578, not %u", o.kHz);
-	CHECK(!idHswWrpll(400000000, &o), "over the limit");
+	o = IDPll{1, 1};
+	CHECK(!idHswWrpll(400000000, &o) && !o.ctl && !o.kHz, "over the limit");
 }
 
 static void testEdid(FBMode *m, uint32_t *n)
@@ -432,6 +433,8 @@ static void testGen9()
 {
 	IDGen9Pll o;
 	CHECK(idGen9Wrpll(148500, &o) && o.cfgcr1 == 0x80400173 && o.cfgcr2 == 0x3a5, "%08x %08x", o.cfgcr1, o.cfgcr2);
+	o = IDGen9Pll{1, 1};
+	CHECK(!idGen9Wrpll(1000, &o) && !o.cfgcr1 && !o.cfgcr2, "a clock no divider reaches");
 	CHECK(kIDGen9HDMI[8][0] && kIDGen9HDMI[10][0], "buffer table");
 	Sim s;
 	IDisp d;

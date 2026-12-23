@@ -20,6 +20,7 @@ static inline bool idGen9Wrpll(uint32_t kHz, IDGen9Pll *out)
 	};
 	static const uint64_t centre[3] = {8400000000ULL, 9000000000ULL, 9600000000ULL};
 	uint64_t afe = (uint64_t)kHz * 5000, best = ~0ULL;
+	*out = IDGen9Pll{};                               // a refused clock leaves no values behind
 	uint32_t p = 0, c = 0;
 	for (int odd = 0; odd < 2 && !p; odd++)
 		for (uint32_t k = 0; k < 3; k++)

@@ -509,6 +509,7 @@ bool idHswWrpll(uint32_t clockHz, IDPll *out)
 	};
 	const uint64_t LC = 2700, LC2K = LC * 2000;
 	uint64_t f = clockHz / 100, budget = 1000;
+	*out = IDPll{};
 	if (clockHz < 20000000 || clockHz > 300000000) return false;
 	for (uint32_t c : exact) if (c == clockHz) budget = 0;
 	for (const auto &c : loose) if (c.hz == clockHz) budget = c.ppm;
@@ -809,8 +810,8 @@ bool idModeOK(const IDisp *d, const FBMode &m)
 
 bool idCompute(const IDisp *d, const FBMode &m, const IDSurface &surf, IDState *s)
 {
-	if (!idModeOK(d, m) || surf.ggtt & 0xfff || surf.stride & 63 || surf.stride < m.srcW * 4) return false;
 	*s = IDState{};
+	if (!idModeOK(d, m) || surf.ggtt & 0xfff || surf.stride & 63 || surf.stride < m.srcW * 4) return false;
 	s->pclkKHz = m.pclkKHz;
 	uint32_t ht = m.hActive + m.hBlank, vt = m.vActive + m.vBlank, hs = m.hActive + m.hSyncOff, vs = m.vActive + m.vSyncOff;
 	s->htotal = s->hblank = (ht - 1) << 16 | (uint32_t)(m.hActive - 1);
