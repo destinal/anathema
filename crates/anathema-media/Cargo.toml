@@ -37,7 +37,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
