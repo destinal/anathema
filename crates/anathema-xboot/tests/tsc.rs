@@ -169,3 +169,29 @@ fn a_processor_that_never_answers_ends_the_run_without_a_write() {
     assert!(note.contains("stopped answering"), "{note}");
     assert_eq!(shifts.load(SeqCst), 0);
 }
+
+/// The hooks in place and their jumps, on two processors' worth of threads: what cannot run here is only the write.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_kernel_hooks_call_and_resume_both_functions() {
+    use anathema_xboot::tsc_kernel::build;
+    // push rbp; mov rbp, rsp; push rbx; push rax ...
+    let start = [0x55u8, 0x48, 0x89, 0xe5, 0x53, 0x50, 0x89, 0xfb, 0, 0, 0, 0, 0, 0, 0, 0];
+    let (code, sites) = build(0x600_1000, [(0x40_e8f0, &start), (0x3e_5ac0, &start)], 1000).unwrap();
+    let target = |from: u64, b: &[u8]| (from as i64 + 5 + i32::from_le_bytes(b[1..5].try_into().unwrap()) as i64) as u64;
+    assert_eq!((sites[0][0], target(0x40_e8f0, &sites[0])), (0xe9, 0x600_1000));
+    let new = target(0x3e_5ac0, &sites[1]) - 0x600_1000;
+    assert!(new > 0 && (new as usize) < code.len());
+    // both moved starts are the original five bytes and a jump back behind them
+    let (a, b) = (code.len() - 20, code.len() - 10);
+    for (at, back) in [(a, 0x40_e8f5), (b, 0x3e_5ac5)] {
+        assert_eq!(code[at..at + 5], start[..5]);
+        assert_eq!((code[at + 5], target(0x600_1000 + at as u64 + 5, &code[at + 5..])), (0xe9, back));
+    }
+    // the call and the last jump of the code go there
+    for (op, to) in [(0xe8u8, a), (0xe9, b)] {
+        let hit = (0..a - 5).any(|i| code[i] == op && target(0x600_1000 + i as u64, &code[i..]) == 0x600_1000 + to as u64);
+        assert!(hit, "{op:x}");
+    }
+    assert!(build(0x600_1000, [(0x40_e8f0, &[0x0f; 16]), (0x3e_5ac0, &start)], 1000).is_none());
+}

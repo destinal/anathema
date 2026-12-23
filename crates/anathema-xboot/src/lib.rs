@@ -18,6 +18,8 @@ pub mod s3;
 pub mod tco;
 pub mod trustlist;
 pub mod tsc;
+#[cfg(target_arch = "x86_64")]
+pub mod tsc_kernel;
 pub mod twin;
 pub mod update;
 pub mod usbmap;

@@ -38,6 +38,7 @@ mod uefi_app {
     use anathema_xboot::tco;
     use anathema_xboot::trustlist;
     use anathema_xboot::tsc;
+    use anathema_xboot::tsc_kernel;
     use anathema_xboot::twin;
     use anathema_xboot::rebar::{self, Config as _};
     use anathema_xboot::xhci;
@@ -2543,6 +2544,7 @@ mod uefi_app {
         // R tokens: a 5-byte jmp at the function into a reset routine in the log area, so short functions keep their
         // neighbours intact (a longer inline stub once overwrote panic-path code after the 16-byte PEHaltRestart)
         let mut r_sites: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut tsc_sites: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
         for (j, &(pa, _)) in stops.iter().filter(|s| s.1 == b'R').enumerate() {
             let tramp_pa = LOG_AREA_PA + HDR_TRAMPS + tramps.len() as u64;
             // halt_all_cpus(boolean_t reboot): note a shutdown (reboot = 0) before the reset, the next start powers off
@@ -2558,6 +2560,32 @@ mod uefi_app {
             }
             tramps.extend(t);
             r_sites.push((pa, checkpoint_site(pa, 5, tramp_pa)));
+        }
+        // the processors' time stamp counters, put right by the kernel's own start of each of them (tsc_kernel.rs)
+        let mut tsc_note = String::new();
+        if args.split_whitespace().any(|a| a == "anxtsc=2") {
+            let len = (HDR_TRAMPS as usize + tramps.len()).next_multiple_of(64) - HDR_TRAMPS as usize;
+            let pa = LOG_AREA_PA + HDR_TRAMPS + len as u64;
+            let at: Vec<Option<(u64, &[u8])>> = find_symbols(&kernel_file, &tsc_kernel::SITES)
+                .into_iter()
+                .map(|va| va.and_then(|v| v.checked_sub(KBASE)).and_then(|pa| Some((pa, file_bytes(pa, 16)?))))
+                .collect();
+            let made = match at[..] {
+                [Some(a), Some(b)] => tsc_kernel::build(pa, [a, b], tsc_ratio.max(1) as u64 * fsb_hz),
+                _ => None,
+            };
+            tsc_note.push_str(match made {
+                Some((code, sites)) if HDR_TRAMPS + (len + code.len()) as u64 <= LOG_HDR_LEN => {
+                    tramps.resize(len, 0xcc);
+                    tramps.extend(code);
+                    for ((pa, first), site) in at.iter().flatten().zip(sites) {
+                        tsc_sites.push((*pa, first[..site.len()].to_vec(), site));
+                    }
+                    "tsc: the kernel compares each processor's counter as it starts and corrects it\n"
+                }
+                _ => "tsc: kernel hooks not placed (symbol, first instructions or room)\n",
+            });
+            print!("{}", tsc_note);
         }
         let probe = |stage: u8| {
             if stage == stop_stage {
@@ -3161,6 +3189,8 @@ mod uefi_app {
         // processor's. Late, because the loader's own timings run on the counter. anxtsc=0 leaves it out.
         if args.split_whitespace().any(|a| a == "anxtsc=0") {
             hw.push_str("tsc: counters not compared (anxtsc=0)\n");
+        } else if !tsc_note.is_empty() {
+            hw.push_str(&tsc_note);
         } else {
             checkpoint!("comparing the processors' time stamp counters");
             let note = sync_counters((t_tsc1 - t_tsc0) / 100);
@@ -3429,6 +3459,15 @@ mod uefi_app {
                         mem.copy_from_slice(site);
                         core::ptr::write_volatile((LOG_AREA_PA + HDR_HOOKED + *i as u64) as *mut u8, 1);
                     }
+                }
+                // both or neither: one alone would wait for the other
+                let same = |(pa, orig, _): &(u64, Vec<u8>, Vec<u8>)| core::slice::from_raw_parts(*pa as *const u8, orig.len()) == &orig[..];
+                if tsc_sites.iter().all(same) {
+                    for (pa, _, site) in tsc_sites.iter() {
+                        core::ptr::copy_nonoverlapping(site.as_ptr(), *pa as *mut u8, site.len());
+                    }
+                } else {
+                    com1("anathema-xboot: tsc hooks skipped (bytes differ)\n");
                 }
                 for (pa, site) in r_sites.iter() {
                     core::ptr::copy_nonoverlapping(site.as_ptr(), *pa as *mut u8, site.len());

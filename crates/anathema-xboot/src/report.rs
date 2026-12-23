@@ -235,6 +235,15 @@ pub fn checkpoint_tramp(tramp_pa: u64, fn_pa: u64, prologue: &[u8], id: u8, area
     let mut c: Vec<u8> = Vec::new();
     let next = |c: &Vec<u8>, extra: usize| tramp_pa + (c.len() + extra) as u64;
     record(&mut c, tramp_pa, id, area_pa);
+    let here = next(&c, 0);
+    c.extend(moved_prologue(here, fn_pa, prologue));
+    c
+}
+
+/// The instructions `prologue_len` counted, for `at_pa` instead of `fn_pa`, and the jump back to what follows them.
+pub fn moved_prologue(at_pa: u64, fn_pa: u64, prologue: &[u8]) -> Vec<u8> {
+    let mut c: Vec<u8> = Vec::new();
+    let next = |c: &Vec<u8>, extra: usize| at_pa + (c.len() + extra) as u64;
     let mut i = 0;
     while i < prologue.len() {
         if prologue[i] == 0xe8 {
