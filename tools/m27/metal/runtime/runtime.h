@@ -11,6 +11,12 @@
 #include "../air2spv/air2spv.h"
 #include "vk.h"
 
+// device.mm: the heap a buffer or texture was made from (nil, 0, NO when it stands alone)
+id<MTLHeap> anaHeapOf(id resource);
+NSUInteger anaHeapOffset(id resource);
+BOOL anaIsAliasable(id resource);
+void anaMakeAliasable(id resource);
+
 // Metal.framework's private device base class (PROBE.md: Metal accepts only its subclasses)
 @interface _MTLDevice : NSObject <MTLDevice>
 @end
@@ -62,6 +68,10 @@ using AnaMemRef = std::shared_ptr<AnaMem>;
 
 MTLComputePipelineReflection *anaComputeReflection(const air2spv::KernelInfo &info);
 MTLRenderPipelineReflection *anaRenderReflection(const air2spv::KernelInfo &vs, const air2spv::KernelInfo *fs);
+void anaHookArgumentEncoders(void); // argenc.mm: functions of our device make our argument encoders
+id anaStructLayout(AnaDevice *d, MTLStructType *st);
+id<MTLArgumentEncoder> anaLayoutEncoder(AnaDevice *d, id layout);
+id<MTLArgumentEncoder> anaArgumentEncoder(AnaDevice *d, NSArray<MTLArgumentDescriptor *> *args);
 std::vector<uint8_t> anaFunctionAIR(id<MTLFunction> fn); // -[MTLFunction bitcodeData] (PROBE.md §2)
 air2spv::Options anaTranslatorOptions(AnaVk *vk);
 // a pipeline descriptor's linked functions (functions + privateFunctions) for the translator; WHAT names the stage in the log

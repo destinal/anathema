@@ -70,3 +70,12 @@ Each harness file's header says how it runs. The AIR fixtures are made in a gues
     r2test                    rendering cases (pipelines, textures, IOSurfaces, depth/stencil, blending, MSAA)
     mtlwin                    a triangle in a CAMetalLayer window
     tests/run.py              the same cases on the host: AIR -> SPIR-V -> spirv-val -> vkrun on a Vulkan device
+    tests/optable.py          one case per Metal function (math in float and half, integers of every width, packing), as
+                              MSL and as AIR, expected values from a real Mac's GPU (`tests/ref/ops.npz`)
+    mtlref                    a few hundred small results of formats, samplers, texture types, blending, depth, stencil, raster
+                              rules, draws, argument buffers, SIMD-groups, fast math, heaps, Core Image's filters; `tests/refdiff.py tests/ref/mtlref.txt.gz OUT`
+                              compares them with a real Mac's
+    tests/rosetta/run.sh      the same on a Mac alone: Apple's device and our layer (x86_64 under Rosetta, lavapipe) side by side
+    astccheck                 (Mac) our ASTC decoder against an Apple GPU's, random blocks of all 14 sizes; how to build it is in tests/astccheck.mm
+    mlscan FILE.metallib...   which compiled libraries do not load, which of their functions the translator refuses
+    tests/reference.sh        runs the cases on a Mac with Apple's own Metal and saves what it computed

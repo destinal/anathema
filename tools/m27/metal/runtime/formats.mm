@@ -4,6 +4,11 @@
 #import "formats.h"
 
 #define F(m, v, b, k, ...) {MTLPixelFormat##m, VK_FORMAT_##v, b, 1, 1, k, __VA_ARGS__}
+#define C(m, v, b, s, ...) {MTLPixelFormat##m, VK_FORMAT_##v, b, 4, 4, 'f', false, false, s, __VA_ARGS__}
+// ASTC, decoded to RGBA8 on every device: NVIDIA and AMD cards do not have it, and uploading it through Venus hung the GPU of an
+// Intel UHD 630 that does (i915 resets, 2026-12-22). The HDR profile's formats (222 to 235) are refused
+#define A(w, h) {MTLPixelFormatASTC_##w##x##h##_LDR, VK_FORMAT_R8G8B8A8_UNORM, 16, w, h, 'f', false, false, false, true, MTLPixelFormatASTC_##w##x##h##_sRGB, true}, \
+	{MTLPixelFormatASTC_##w##x##h##_sRGB, VK_FORMAT_R8G8B8A8_SRGB, 16, w, h, 'f', false, false, true, true, MTLPixelFormatASTC_##w##x##h##_LDR, true}
 static const AnaFormat kFormats[] = {
 	F(A8Unorm, R8_UNORM, 1, 'f', false, false, false, true), // stored as R8: alpha swizzle on reads, .aaaa on writes
 	F(R8Unorm, R8_UNORM, 1, 'f', false, false, false, false, MTLPixelFormatR8Unorm_sRGB),
@@ -16,6 +21,11 @@ static const AnaFormat kFormats[] = {
 	F(R16Uint, R16_UINT, 2, 'u', false, false, false, false),
 	F(R16Sint, R16_SINT, 2, 'i', false, false, false, false),
 	F(R16Float, R16_SFLOAT, 2, 'f', false, false, false, false),
+	// packed 16-bit colours: no Mac2 GPU promises them, but apps for Apple silicon may bring them and every desktop GPU reads them
+	F(B5G6R5Unorm, R5G6B5_UNORM_PACK16, 2, 'f', false, false, false, false),
+	F(A1BGR5Unorm, R5G5B5A1_UNORM_PACK16, 2, 'f', false, false, false, true),
+	F(ABGR4Unorm, R4G4B4A4_UNORM_PACK16, 2, 'f', false, false, false, true),
+	F(BGR5A1Unorm, A1R5G5B5_UNORM_PACK16, 2, 'f', false, false, false, true),
 	F(RG8Unorm, R8G8_UNORM, 2, 'f', false, false, false, false, MTLPixelFormatRG8Unorm_sRGB),
 	F(RG8Unorm_sRGB, R8G8_SRGB, 2, 'f', false, false, true, false, MTLPixelFormatRG8Unorm),
 	F(RG8Snorm, R8G8_SNORM, 2, 'f', false, false, false, false),
@@ -57,8 +67,26 @@ static const AnaFormat kFormats[] = {
 	F(Stencil8, S8_UINT, 1, 'u', false, true, false, false),
 	F(Depth32Float_Stencil8, D32_SFLOAT_S8_UINT, 8, 'f', true, true, false, false),
 	F(X32_Stencil8, D32_SFLOAT_S8_UINT, 8, 'u', false, true, false, false),
+	// 4x4 blocks, on devices with textureCompressionBC (every desktop GPU; part of the Mac2 family)
+	C(BC1_RGBA, BC1_RGBA_UNORM_BLOCK, 8, false, true, MTLPixelFormatBC1_RGBA_sRGB),
+	C(BC1_RGBA_sRGB, BC1_RGBA_SRGB_BLOCK, 8, true, true, MTLPixelFormatBC1_RGBA),
+	C(BC2_RGBA, BC2_UNORM_BLOCK, 16, false, true, MTLPixelFormatBC2_RGBA_sRGB),
+	C(BC2_RGBA_sRGB, BC2_SRGB_BLOCK, 16, true, true, MTLPixelFormatBC2_RGBA),
+	C(BC3_RGBA, BC3_UNORM_BLOCK, 16, false, true, MTLPixelFormatBC3_RGBA_sRGB),
+	C(BC3_RGBA_sRGB, BC3_SRGB_BLOCK, 16, true, true, MTLPixelFormatBC3_RGBA),
+	C(BC4_RUnorm, BC4_UNORM_BLOCK, 8, false, false),
+	C(BC4_RSnorm, BC4_SNORM_BLOCK, 8, false, false),
+	C(BC5_RGUnorm, BC5_UNORM_BLOCK, 16, false, false),
+	C(BC5_RGSnorm, BC5_SNORM_BLOCK, 16, false, false),
+	C(BC6H_RGBFloat, BC6H_SFLOAT_BLOCK, 16, false, false),
+	C(BC6H_RGBUfloat, BC6H_UFLOAT_BLOCK, 16, false, false),
+	C(BC7_RGBAUnorm, BC7_UNORM_BLOCK, 16, false, true, MTLPixelFormatBC7_RGBAUnorm_sRGB),
+	C(BC7_RGBAUnorm_sRGB, BC7_SRGB_BLOCK, 16, true, true, MTLPixelFormatBC7_RGBAUnorm),
+	A(4, 4), A(5, 4), A(5, 5), A(6, 5), A(6, 6), A(8, 5), A(8, 6), A(8, 8), A(10, 5), A(10, 6), A(10, 8), A(10, 10), A(12, 10), A(12, 12),
 };
 #undef F
+#undef C
+#undef A
 
 const AnaFormat *anaFormat(MTLPixelFormat f)
 {

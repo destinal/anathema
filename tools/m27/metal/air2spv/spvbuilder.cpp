@@ -346,6 +346,13 @@ Id SpvBuilder::localVariable(Id ptrType, Id init)
 
 Id SpvBuilder::op(spv::Op o, Id type, const std::vector<uint32_t> &operands)
 {
+	if (softHalf && o == spv::OpFConvert) {
+		if (typeInfo[type].second == 64)
+			doubles.insert(next);
+		else if (!doubles.count(operands[0]))
+			o = spv::OpQuantizeToF16;
+	} else if (softHalf && typeInfo.count(type) && typeInfo[type].second == 64)
+		doubles.insert(next);
 	Id id = newId();
 	std::vector<uint32_t> ops{type, id};
 	ops.insert(ops.end(), operands.begin(), operands.end());

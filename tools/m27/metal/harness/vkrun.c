@@ -3,7 +3,7 @@
 // (manifest.h) and the binding contract of air2spv/abi.h, then compares the outputs. Used on Linux (host lavapipe,
 // NVIDIA) and in the macOS guest (lavapipe, Venus) as the "native Vulkan" baseline for timings.
 //   vkrun [-d DEVICE] [-n ITERATIONS] [-s STATIC_TG_BYTES] [-c CONSTFILE] [-e ENTRY] [-S] MANIFEST KERNEL.spv
-//   (-S: the kernel emulates SIMD-groups, reserve its scratch)
+//   (-g N: require subgroups of N lanes; -S: the kernel emulates SIMD-groups, reserve its scratch)
 // Exit status 0 when every output matches. Prints "PASS"/"FAIL", and with -n the time per dispatch.
 #include <vulkan/vulkan.h>
 #include <stdio.h>
@@ -73,6 +73,7 @@ int main(int argc, char **argv)
 {
 	const char *want = NULL, *constfile = NULL, *entry = NULL, *dump = NULL;
 	int iters = 0, simdScratch = 0;
+	uint32_t lanes = 0;
 	uint32_t staticTg = 0;
 	int ai = 1;
 	for (; ai < argc && argv[ai][0] == '-'; ai++) {
@@ -82,6 +83,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[ai], "-c")) constfile = argv[++ai];
 		else if (!strcmp(argv[ai], "-e")) entry = argv[++ai];
 		else if (!strcmp(argv[ai], "-S")) simdScratch = 1;
+		else if (!strcmp(argv[ai], "-g")) lanes = (uint32_t)atoi(argv[++ai]);
 		else if (!strcmp(argv[ai], "-o")) dump = argv[++ai];
 	}
 	if (argc - ai < 2) {
@@ -205,7 +207,7 @@ int main(int argc, char **argv)
 	struct buf cbuf = {0};
 	if (constfile) {
 		size_t cs = 0;
-		uint8_t *cd = mf_read(".", constfile, &cs);
+		uint8_t *cd = mf_read(constfile[0] == '/' ? "" : ".", constfile, &cs); // mf_read joins DIR/NAME
 		if (!cd) { fprintf(stderr, "vkrun: cannot read %s\n", constfile); return 2; }
 		cbuf = mkbuf(cs);
 		memcpy(cbuf.map, cd, cs);
@@ -271,6 +273,9 @@ int main(int argc, char **argv)
 	cpi.stage.module = sm;
 	cpi.stage.pName = entry ? entry : m.kernel;
 	cpi.stage.pSpecializationInfo = &spec;
+	VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+	rs.requiredSubgroupSize = lanes;
+	if (lanes) cpi.stage.pNext = &rs; // as the runtime does: a reported size of 32 may still run 8 lanes (Intel)
 	cpi.layout = pl;
 	VkPipeline pipe;
 	double t0 = now();

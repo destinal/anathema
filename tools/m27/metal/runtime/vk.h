@@ -48,7 +48,9 @@ public:
 	VkPhysicalDeviceMemoryProperties memProps{};
 	VkPhysicalDeviceSubgroupProperties subgroup{};
 	uint32_t minSubgroup = 0, maxSubgroup = 0;
+	bool layerOutput = false, viewportOutput = false, stencilExport = false, barycentric = false, minmaxFilter = false;
 	bool float64 = false, float16 = false, int8 = false, int16 = false, storage8 = false, storage16 = false;
+	bool simd32 = false; // SIMD-groups can run on native 32-wide subgroups (see vk.mm)
 	bool zeroInitWorkgroup = false, subgroupSizeControl = false, fullSubgroups = false;
 	uint64_t maxBuffer = 0, heapBytes = 0;
 	VkPipelineLayout layout = VK_NULL_HANDLE; // 16 bytes of push constants + the bindless set (air2spv/abi.h)
@@ -87,8 +89,8 @@ public:
 	void writeTexelSlot(int kind, uint32_t slot, VkBufferView view);
 	VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
 	VkDescriptorSet descSet = VK_NULL_HANDLE;
-	uint32_t takeSlot(int kind); // kind 0 sampled, 1 storage, 2 sampler, 3/4 texel buffers; UINT32_MAX when full
-	void giveSlot(int kind, uint32_t slot);
+	uint32_t takeSlot(int kind, uint32_t count = 1); // kind 0 sampled, 1 storage, 2 sampler, 3/4 texel buffers; UINT32_MAX when full
+	void giveSlot(int kind, uint32_t slot, uint32_t count = 1);
 	// sampler groups kept for constexpr samplers, placed by their contents (render.mm): the first ones after group 0
 	uint32_t fixedSamplerGroups = 0;
 	void writeSlot(int kind, uint32_t slot, VkImageView view, VkSampler sampler, VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL);
@@ -127,6 +129,8 @@ public:
 	static constexpr uint64_t kRecycleStep = 1ull << 20, kRecycleMax = 128ull << 20;
 	bool takeRecycled(uint64_t n, AnaAlloc &out);
 	void giveRecycled(AnaAlloc &a);
+	bool dropRecycled(uint64_t before); // frees them all if none was used since (CLOCK_UPTIME_RAW ns); false: none left
+	uint64_t recUsedAt = 0;             // under uploadLock
 	std::vector<AnaAlloc> recPool; // under uploadLock
 	uint64_t recPooled = 0;
 	std::atomic<uint32_t> recMade{0}, recReused{0}; // logs
@@ -143,6 +147,11 @@ public:
 	// submissions: every one signals the next value of the device timeline; completion = value reached
 	uint64_t submit(VkCommandBuffer cb); // 0 on failure (device lost)
 	bool wait(uint64_t value, uint64_t timeoutNs = UINT64_MAX);
+	uint64_t lastSubmitted()
+	{
+		std::lock_guard<std::mutex> g(submitLock);
+		return timelineNext;
+	}
 	uint64_t completed();
 	// waits for a submission: Done; Lost (the driver said so); Stuck: the whole timeline made no progress for limitNs.
 	// Work still moving, even other queues' ahead of it, is never Stuck.
@@ -177,7 +186,9 @@ private:
 	std::vector<VkCommandPool> pools;
 	std::mutex slotLock;
 	std::vector<uint32_t> slotFree[5];
+	std::map<uint32_t, std::vector<uint32_t>> slotRuns; // storage slots given back in runs, by length
 	uint32_t slotNext[5] = {0, 0, 0, 0, 0};
 };
 
+void anaSweepLater(); // texture.mm: a second later, what is kept for reuse and was not used goes
 void anaLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

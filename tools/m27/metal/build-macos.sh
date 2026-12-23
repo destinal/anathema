@@ -2,7 +2,7 @@
 # build-macos.sh: the Metal layer for x86_64 macOS, cross-built on Linux with LLVM clang and ld64.lld.
 #   out/AnathemaMetal.bundle (the gate) with Contents/Frameworks/libanametal.dylib (translator + LLVM's bitcode reader
 #   and the passes it uses, statically, + the Vulkan runtime; Vulkan itself is loaded at run time),
-#   out/mtltest (the test runner), out/airgen (fixture generator), out/vkrun (the native Vulkan baseline)
+#   out/mtltest (the test runner), out/mtlref (compared with a Mac by tests/refdiff.py), out/airgen (fixture generator), out/vkrun (the native Vulkan baseline)
 # Inputs (environment):
 #   SDK            macOS SDK (default ~/m27/sdk/MacOSX.sdk, the full one: tools/m27 fetches it)
 #   LLVM_MACOS     static LLVM 23 for x86_64-apple-macos: the llvm/ folder tools/m27/virtio3d/build-vulkan.sh makes
@@ -43,12 +43,12 @@ else
 	LLVMF="-I${LLVM_INC:?LLVM_INC=<a folder with only llvm/ and llvm-c/ headers>}" # compile check only
 fi
 objs=()
-for s in spvbuilder translate passes cfg insts intrinsics air_intrinsics simd graphics textures; do
+for s in spvbuilder translate passes cfg insts intrinsics air_intrinsics simd graphics textures fntables; do
 	clang++ $CXXF $LLVMF -c "$here/air2spv/$s.cpp" -o "$OUT/obj/$s.o" &
 	objs+=("$OUT/obj/$s.o")
 	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n
 done
-for s in calltimes twin vk object device buffer pipeline queue sync reflection formats texture render; do
+for s in calltimes twin vk object device buffer argenc pipeline queue sync reflection formats astc texture fntable render; do
 	clang++ -x objective-c++ -fobjc-arc $CXXF -c "$here/runtime/$s.mm" -o "$OUT/obj/$s.o" &
 	objs+=("$OUT/obj/$s.o")
 	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n
@@ -90,6 +90,11 @@ clang $T -O2 -fobjc-arc -Wall -c "$here/harness/mtldevs.m" -o "$OUT/obj/mtldevs.
 $LD -execute -o "$OUT/mtldevs" "$OUT/obj/mtldevs.o" -framework Foundation -framework Metal -lobjc -lSystem
 clang $T -O2 -fobjc-arc -Wall -c "$here/harness/sevtest.m" -o "$OUT/obj/sevtest.o"
 $LD -execute -o "$OUT/sevtest" "$OUT/obj/sevtest.o" -framework Foundation -framework Metal -framework QuartzCore -lobjc -lSystem
+clang++ $CXXF $LLVMF -x objective-c++ -fobjc-arc -c "$here/harness/mlscan.mm" -o "$OUT/obj/mlscan.o"
+AIRO=(); for s in spvbuilder translate passes cfg insts intrinsics air_intrinsics simd graphics textures fntables; do AIRO+=("$OUT/obj/$s.o"); done
+$LD -execute -o "$OUT/mlscan" "$OUT/obj/mlscan.o" "${AIRO[@]}" -L"$("$LLVM_MACOS/bin/llvm-config" --libdir)" $LLVMLIBS $LLVMSYS -framework Foundation -framework Metal -lobjc -lc++ -lSystem
+for p in mtlref mtlref_tex mtlref_draw mtlref_comp mtlref_ci; do clang $T -O1 -fobjc-arc -c "$here/harness/$p.m" -o "$OUT/obj/$p.o"; done
+$LD -execute -o "$OUT/mtlref" "$OUT"/obj/mtlref.o "$OUT"/obj/mtlref_{tex,draw,comp,ci}.o -framework Foundation -framework Metal -framework CoreImage -framework CoreGraphics -framework CoreVideo -lobjc -lSystem
 clang $T -O2 -fobjc-arc -c "$here/fixtures/airgen.m" -o "$OUT/obj/airgen.o"
 $LD -execute -o "$OUT/airgen" "$OUT/obj/airgen.o" -framework Foundation -framework Metal -lobjc -lSystem
 if [ -n "${VULKAN_LOADER_DIR:-}" ]; then

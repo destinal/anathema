@@ -156,7 +156,7 @@ Id Translator::resourceArg(const ArgRole &r, Type *t, Argument *arg)
 }
 
 // decodes !air.sampler_states (02 §7.7, R-AIR-33: unknown codes are refused)
-static ConstSampler decodeSampler(const GlobalVariable *g)
+static ConstSampler decodeSampler(const GlobalVariable *g, std::vector<std::string> &notes)
 {
 	const Constant *init = g->getInitializer();
 	uint64_t w0 = 0, w1 = 0;
@@ -188,8 +188,12 @@ static ConstSampler decodeSampler(const GlobalVariable *g)
 	s.rAddress = addr(f(6, 3));
 	s.magFilter = f(9, 2);
 	s.minFilter = f(11, 2);
-	if (s.magFilter > 1 || s.minFilter > 1)
-		throw Unsupported("constexpr sampler: bicubic filtering (T4)");
+	if (s.magFilter > 2 || s.minFilter > 2)
+		throw Unsupported("constexpr sampler: filter code 3");
+	if (s.magFilter == 2 || s.minFilter == 2) { // few Vulkan devices filter cubically; smooth enough, and better than no pipeline
+		s.magFilter = std::min(s.magFilter, 1u), s.minFilter = std::min(s.minFilter, 1u);
+		notes.push_back("bicubic sampler '" + g->getName().str() + "' filters linearly");
+	}
 	s.mipFilter = f(13, 2);
 	if (s.mipFilter > 2)
 		throw Unsupported("constexpr sampler: mip filter code 3");
@@ -223,7 +227,7 @@ void Translator::collectSamplerStates()
 		if (constSamplerIdx.count(gv))
 			continue;
 		constSamplerIdx.emplace(gv, (uint32_t)info.constSamplers.size());
-		info.constSamplers.push_back(decodeSampler(gv));
+		info.constSamplers.push_back(decodeSampler(gv, info.notes));
 	}
 }
 
@@ -259,12 +263,20 @@ Id Translator::imageArray(Id imageType, unsigned binding, const std::string &key
 	return v;
 }
 
-Id Translator::loadImage(Id handle, bool storage, Id imageType, const std::string &key, bool nonUniform, bool texelBuffer)
+Id Translator::loadImage(Id handle, bool storage, Id imageType, const std::string &key, bool nonUniform, bool texelBuffer, Id level)
 {
 	// texture buffers: bindings 3 (uniform texel buffers) and 4 (storage texel buffers)
 	Id var = imageArray(imageType, (texelBuffer ? 3 : 0) + (storage ? 1 : 0), key);
 	Id h = storage ? b.op(spv::OpShiftRightLogical, tU64, {handle, b.cU64(32)}) : handle;
 	Id idx = b.op(spv::OpUConvert, tU32, {h});
+	if (storage && !texelBuffer) {
+		Id base = b.op(spv::OpBitwiseAnd, tU32, {idx, b.cU32(ANA_STORAGE_INDEX)});
+		if (level) { // levels past the view's: the null descriptor
+			Id last = b.op(spv::OpBitwiseAnd, tU32, {b.op(spv::OpShiftRightLogical, tU32, {idx, b.cU32(ANA_STORAGE_LEVELS_SHIFT)}), b.cU32(15)});
+			base = b.op(spv::OpSelect, tU32, {b.op(spv::OpULessThanEqual, tBool, {level, last}), b.op(spv::OpIAdd, tU32, {base, level}), b.cU32(0)});
+		}
+		idx = base;
+	}
 	Id ptr = b.op(spv::OpAccessChain, b.tPtr(spv::StorageClassUniformConstant, imageType), {var, idx});
 	Id img = b.op(spv::OpLoad, imageType, {ptr});
 	if (nonUniform) {
@@ -288,7 +300,7 @@ Id Translator::loadSampler(Id handle, uint32_t variant, bool nonUniform)
 		b.name(samplerVar, "ana_samplers");
 		interface.push_back(samplerVar);
 	}
-	Id idx = b.op(spv::OpIAdd, tU32, {b.op(spv::OpUConvert, tU32, {handle}), b.cU32(variant)});
+	Id idx = b.op(spv::OpIAdd, tU32, {b.op(spv::OpBitwiseAnd, tU32, {b.op(spv::OpUConvert, tU32, {handle}), b.cU32(~ANA_SAMPLER_FLAGS)}), b.cU32(variant)});
 	Id ptr = b.op(spv::OpAccessChain, b.tPtr(spv::StorageClassUniformConstant, ts), {samplerVar, idx});
 	Id s = b.op(spv::OpLoad, ts, {ptr});
 	if (nonUniform) {
@@ -493,7 +505,8 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 			else
 				r = b.op(spv::OpSelect, tU32, {hasSampled, b.op(spv::OpImageQuerySamples, tU32, {img}), b.op(spv::OpImageQuerySamples, tU32, {simg})});
 		} else {
-			Id sz = tn.ms ? b.op(spv::OpImageQuerySize, sizeT, {img}) : b.op(spv::OpImageQuerySizeLod, sizeT, {img, lod});
+			// from level 0: a level past the last, and a null texture, answer 1 as on Apple's GPUs
+			Id sz = tn.ms ? b.op(spv::OpImageQuerySize, sizeT, {img}) : b.op(spv::OpImageQuerySizeLod, sizeT, {img, b.cU32(0)});
 			// storage views hold one level and show cubes as 2D arrays of 6 x n layers
 			unsigned sn = (tn.dim == spv::Dim1D ? 1 : tn.dim == spv::Dim3D ? 3 : 2) + (tn.arrayed || tn.cube ? 1 : 0);
 			Id ssz = b.op(spv::OpImageQuerySize, sn == 1 ? tU32 : b.tVec(tU32, sn), {simg});
@@ -507,6 +520,11 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 			if (what == "array_size" && tn.cube)
 				fromS = b.op(spv::OpUDiv, tU32, {fromS, b.cU32(6)});
 			r = b.op(spv::OpSelect, tU32, {hasSampled, comp(sz, n, i), fromS});
+			if (what != "array_size") {
+				if (!tn.ms && nargs > 1 && !isZero(A(1)))
+					r = b.op(spv::OpShiftRightLogical, tU32, {r, b.op(spv::OpExtInst, tU32, {b.glsl450(), 38 /* UMin */, lod, b.cU32(31)})});
+				r = b.op(spv::OpExtInst, tU32, {b.glsl450(), 41 /* UMax */, r, b.cU32(1)});
+			}
 		}
 		Type *rt = ci->getType();
 		if (rt->isIntegerTy(16))
@@ -543,24 +561,51 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 		(void)A(i++); // access
 		if (i != nargs)
 			throw Unsupported("unexpected operand layout of " + name);
-		if (lodV && !isZero(lodV))
-			info.notes.push_back("texture write to a non-zero level goes to the view's first level (" + name + ")");
 		Id st = imageType(k, 0, true, tn.cube ? spv::Dim2D : tn.dim, tn.arrayed || tn.cube);
 		Id texel = value(texelV);
 		Type *s = texelT->getScalarType();
 		if (k == 'f') {
 			if (s->isHalfTy()) texel = b.op(spv::OpFConvert, v4f, {texel});
+			Id word = b.op(spv::OpUConvert, tU32, {b.op(spv::OpShiftRightLogical, tU64, {tex, b.cU64(32)})});
+			Id v4b = b.tVec(tBool, 4);
+			auto flagged = [&](uint32_t bit, std::vector<uint32_t> order) {
+				Id on = b.op(spv::OpINotEqual, tBool, {b.op(spv::OpBitwiseAnd, tU32, {word, b.cU32(bit)}), b.cU32(0)});
+				std::vector<uint32_t> ops{texel, texel};
+				ops.insert(ops.end(), order.begin(), order.end());
+				texel = b.op(spv::OpSelect, v4f, {b.op(spv::OpCompositeConstruct, v4b, {on, on, on, on}), b.op(spv::OpVectorShuffle, v4f, ops), texel});
+			};
+			// sRGB: few devices store to those formats. A branch, so other textures don't pay for the powers
+			Id srgb = b.op(spv::OpINotEqual, tBool, {b.op(spv::OpBitwiseAnd, tU32, {word, b.cU32(ANA_STORAGE_SRGB)}), b.cU32(0)});
+			Id yes = b.newId(), after = b.newId(), before = curLabel, linear = texel;
+			b.opNoResult(spv::OpSelectionMerge, {after, spv::SelectionControlMaskNone});
+			b.opNoResult(spv::OpBranchConditional, {srgb, yes, after});
+			b.label(yes);
+			curLabel = yes;
+			auto all = [&](float x) { uint32_t u; memcpy(&u, &x, 4); Id c = b.cFloatBits(b.tFloat(32), u); return b.cComposite(v4f, {c, c, c, c}); };
+			auto glsl = [&](uint32_t f, std::vector<uint32_t> v) { v.insert(v.begin(), {b.glsl450(), f}); return b.op(spv::OpExtInst, v4f, v); };
+			Id c = glsl(81 /* NClamp */, {linear, all(0), all(1)});
+			Id low = b.op(spv::OpFMul, v4f, {c, all(12.92f)});
+			Id high = b.op(spv::OpFSub, v4f, {b.op(spv::OpFMul, v4f, {glsl(26 /* Pow */, {c, all(1 / 2.4f)}), all(1.055f)}), all(0.055f)});
+			Id enc = b.op(spv::OpSelect, v4f, {b.op(spv::OpFOrdLessThanEqual, v4b, {c, all(0.0031308f)}), low, high});
+			enc = b.op(spv::OpVectorShuffle, v4f, {enc, linear, 0, 1, 2, 7});
+			b.opNoResult(spv::OpBranch, {after});
+			b.label(after);
+			curLabel = after;
+			texel = b.op(spv::OpPhi, v4f, {enc, yes, linear, before});
+			flagged(ANA_STORAGE_ALPHA, {3, 3, 3, 3});
+			flagged(ANA_STORAGE_SWAP, {2, 1, 0, 3});
 		} else {
 			if (s->getIntegerBitWidth() != 32)
 				texel = b.op(k == 's' ? spv::OpSConvert : spv::OpUConvert, b.tVec(b.tInt(32, k == 's'), 4), {texel});
 			else if (k == 's')
 				texel = b.op(spv::OpBitcast, b.tVec(b.tInt(32, true), 4), {texel});
 		}
+		Id lod = lodV && !isZero(lodV) ? u32of(lodV) : 0;
 		if (layer)
-			coord = append(coord, tn.coords, layer, tU32);
+			coord = append(coord, tn.cube ? 2 : tn.coords, layer, tU32); // a cube write has (x, y) and a face
 		b.capability(spv::CapabilityStorageImageWriteWithoutFormat);
 		guarded([&] {
-			Id img = loadImage(tex, true, st, keyOf(st), nu);
+			Id img = loadImage(tex, true, st, keyOf(st), nu, false, lod);
 			b.opNoResult(spv::OpImageWrite, {img, coord, texel});
 		});
 		return 0;
@@ -718,18 +763,9 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 		levelMode = constInt(lodModeV) != 0; // 0: bias (implicit LOD in fragments), 1: level
 	bool explicitLod = tn.grad ? false : (levelMode || stage != Stage::Fragment);
 	uint32_t variant = compare ? ANA_SAMPLER_COMPARE : k != 'f' ? ANA_SAMPLER_INTEGER : ANA_SAMPLER_PLAIN;
-	if (explicitLod && !gather && !tn.grad)
-		variant += ANA_SAMPLER_UNCLAMPED;
 	Id it = imageType(k, compare ? 1 : 0, false, tn.dim, tn.arrayed);
 	Id img = loadImage(tex, false, it, keyOf(it), nu);
-	Id si = b.op(spv::OpSampledImage, b.tSampledImage(it), {img, loadSampler(smp, variant, snu)});
-	if (nu || snu) {
-		b.capability(spv::CapabilityShaderNonUniform);
-		b.decorate(si, spv::DecorationNonUniform);
-	}
 	coord = normalizedCoord(img, coord);
-	if (layer)
-		coord = append(coord, tn.coords, b.op(spv::OpConvertUToF, f32, {layer}), f32);
 
 	// image operands, in the order of their mask bits
 	uint32_t mask = 0;
@@ -739,9 +775,9 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 	if (offPresentV && constInt(offPresentV) && offV && !isZero(offV)) {
 		offset = value(offV);
 		constOffset = isa<Constant>(offV);
-		if (!constOffset && !gather)
-			throw Unsupported("non-constant texel offset on a sample (03 §10.6)");
-		if (!constOffset) {
+		if (!constOffset && !gather && tn.grad)
+			throw Unsupported("non-constant texel offset on a sample with gradients (03 §10.6)");
+		if (!constOffset && gather) {
 			if (!opt.gatherExtended)
 				throw Unsupported("non-constant gather offset without shaderImageGatherExtended");
 			b.capability(spv::CapabilityImageGatherExtended);
@@ -753,6 +789,8 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 			if (!opt.minLod)
 				throw Unsupported("min_lod_clamp without shaderResourceMinLod");
 			b.capability(spv::CapabilityMinLod);
+			Id flat = b.op(spv::OpINotEqual, b.tBool(), {b.op(spv::OpBitwiseAnd, tU32, {b.op(spv::OpUConvert, tU32, {smp}), b.cU32(ANA_SAMPLER_NOMIP)}), b.cU32(0)});
+			minLod = b.op(spv::OpSelect, f32, {flat, b.cFloatBits(f32, 0), minLod});
 		}
 	}
 	if (!gather && !tn.grad) {
@@ -771,34 +809,95 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 		opnds.push_back(f32of(dxV));
 		opnds.push_back(f32of(dyV));
 	}
-	if (offset) {
-		mask |= constOffset ? spv::ImageOperandsConstOffsetMask : spv::ImageOperandsOffsetMask;
-		opnds.push_back(offset);
-	}
-	if (minLod) { mask |= spv::ImageOperandsMinLodMask; opnds.push_back(minLod); }
+	if (layer)
+		layer = b.op(spv::OpConvertUToF, f32, {layer});
 
-	std::vector<uint32_t> ops{si, coord};
-	Id rType = b.tVec(compType(k), 4);
-	spv::Op o;
-	if (gather) {
-		if (compare) {
-			o = spv::OpImageDrefGather;
-			ops.push_back(dref);
-		} else {
-			o = spv::OpImageGather;
-			ops.push_back(compV ? b.cU32((uint32_t)constInt(compV)) : b.cU32(0));
+	Id rType = compare && !gather ? f32 : b.tVec(compType(k), 4);
+	if (offset && !constOffset && !gather) {
+		// Vulkan takes only constant offsets on samples: moved by hand instead, in texels of the level that is read
+		// (rounded; MPS's Lanczos reads level 0)
+		const Id tc = tn.coords == 1 ? f32 : b.tVec(f32, tn.coords), tu = tn.coords == 1 ? tU32 : b.tVec(tU32, tn.coords);
+		Id by = b.op(spv::OpConvertSToF, tc, {offset});
+		b.capability(spv::CapabilityImageQuery);
+		Id level = b.cU32(0);
+		if (!(explicitLod && lodV && isZero(lodV) && !minLodV)) {
+			Id l = lod;
+			if (!l) {
+				Id q = b.op(spv::OpSampledImage, b.tSampledImage(it), {img, loadSampler(smp, variant, snu)});
+				if (nu || snu) b.decorate(q, spv::DecorationNonUniform);
+				l = b.op(spv::OpCompositeExtract, f32, {b.op(spv::OpImageQueryLod, b.tVec(f32, 2), {q, coord}), 0u});
+			}
+			l = b.op(spv::OpExtInst, f32, {b.glsl450(), 40 /* FMax */, l, b.cFloatBits(f32, 0)});
+			level = b.op(spv::OpConvertFToU, tU32, {b.op(spv::OpExtInst, f32, {b.glsl450(), 1 /* Round */, l})});
+			level = b.op(spv::OpExtInst, tU32, {b.glsl450(), 38 /* UMin */, level, b.op(spv::OpISub, tU32, {b.op(spv::OpImageQueryLevels, tU32, {img}), b.cU32(1)})});
 		}
-	} else if (compare) {
-		o = explicitLod || tn.grad ? spv::OpImageSampleDrefExplicitLod : spv::OpImageSampleDrefImplicitLod;
-		ops.push_back(dref);
-		rType = f32;
-	} else
-		o = explicitLod || tn.grad ? spv::OpImageSampleExplicitLod : spv::OpImageSampleImplicitLod;
-	if (mask) {
-		ops.push_back(mask);
-		ops.insert(ops.end(), opnds.begin(), opnds.end());
+		Id size = b.op(spv::OpImageQuerySizeLod, tn.coords + tn.arrayed == 1 ? tU32 : b.tVec(tU32, tn.coords + tn.arrayed), {img, level});
+		if (tn.arrayed)
+			size = tn.coords == 1 ? b.op(spv::OpCompositeExtract, tU32, {size, 0u}) : b.op(spv::OpVectorShuffle, tu, {size, size, 0u, 1u});
+		Id scaled = fop(spv::OpFDiv, tc, {by, b.op(spv::OpConvertUToF, tc, {size})});
+		if (!cs) { // pixel coordinates (abi.h): the offset as it is
+			Id px = b.op(spv::OpINotEqual, b.tBool(), {b.op(spv::OpBitwiseAnd, tU32, {b.op(spv::OpUConvert, tU32, {smp}), b.cU32(ANA_SAMPLER_PIXEL)}), b.cU32(0)});
+			if (tn.coords > 1) px = b.op(spv::OpCompositeConstruct, b.tVec(b.tBool(), tn.coords), std::vector<uint32_t>(tn.coords, px));
+			scaled = b.op(spv::OpSelect, tc, {px, by, scaled});
+		}
+		coord = fop(spv::OpFAdd, tc, {coord, scaled});
+		offset = 0;
 	}
-	Id r = b.op(o, rType, ops);
+	// the instruction itself; addOffset: the offset goes into the (pixel) coordinates
+	auto sample = [&](bool addOffset) {
+		Id c = coord;
+		uint32_t m = mask;
+		std::vector<uint32_t> tail = opnds;
+		if (offset && addOffset) {
+			Id tc = tn.coords == 1 ? f32 : b.tVec(f32, tn.coords);
+			c = fop(spv::OpFAdd, tc, {c, b.op(spv::OpConvertSToF, tc, {offset})});
+		} else if (offset) {
+			m |= constOffset ? spv::ImageOperandsConstOffsetMask : spv::ImageOperandsOffsetMask;
+			tail.push_back(offset);
+		}
+		if (minLod) { m |= spv::ImageOperandsMinLodMask; tail.push_back(minLod); }
+		if (layer)
+			c = append(c, tn.coords, layer, f32);
+		// made here: a sampled image is only valid in the block that made it
+		Id si = b.op(spv::OpSampledImage, b.tSampledImage(it), {img, loadSampler(smp, variant, snu)});
+		if (nu || snu) {
+			b.capability(spv::CapabilityShaderNonUniform);
+			b.decorate(si, spv::DecorationNonUniform);
+		}
+		std::vector<uint32_t> ops{si, c};
+		spv::Op o;
+		if (gather) {
+			o = compare ? spv::OpImageDrefGather : spv::OpImageGather;
+			ops.push_back(compare ? dref : b.cU32(compV ? (uint32_t)constInt(compV) : 0));
+		} else if (compare) {
+			o = explicitLod || tn.grad ? spv::OpImageSampleDrefExplicitLod : spv::OpImageSampleDrefImplicitLod;
+			ops.push_back(dref);
+		} else
+			o = explicitLod || tn.grad ? spv::OpImageSampleExplicitLod : spv::OpImageSampleImplicitLod;
+		if (m) {
+			ops.push_back(m);
+			ops.insert(ops.end(), tail.begin(), tail.end());
+		}
+		return b.op(o, rType, ops);
+	};
+	if (!offset || cs || compare)
+		return finish(sample(false), k, rType);
+	// a sampler with pixel coordinates cannot take the offset, and only the sampler's handle tells (abi.h)
+	Id pixel = b.op(spv::OpINotEqual, b.tBool(), {b.op(spv::OpBitwiseAnd, tU32, {b.op(spv::OpUConvert, tU32, {smp}), b.cU32(ANA_SAMPLER_PIXEL)}), b.cU32(0)});
+	Id yes = b.newId(), no = b.newId(), after = b.newId();
+	b.opNoResult(spv::OpSelectionMerge, {after, spv::SelectionControlMaskNone});
+	b.opNoResult(spv::OpBranchConditional, {pixel, yes, no});
+	b.label(yes);
+	curLabel = yes;
+	Id r1 = sample(true);
+	b.opNoResult(spv::OpBranch, {after});
+	b.label(no);
+	curLabel = no;
+	Id r2 = sample(false);
+	b.opNoResult(spv::OpBranch, {after});
+	b.label(after);
+	curLabel = after;
+	Id r = b.op(spv::OpPhi, rType, {r1, yes, r2, no});
 	return finish(r, k, rType);
 }
 

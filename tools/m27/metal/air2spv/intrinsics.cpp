@@ -69,16 +69,34 @@ Id Translator::call(CallInst *ci)
 		case Intrinsic::abs: return ext(SAbs, {arg(0)});
 		case Intrinsic::ctpop: return b.op(spv::OpBitCount, mapType(t), {arg(0)});
 		case Intrinsic::bitreverse: return b.op(spv::OpBitReverse, mapType(t), {arg(0)});
+		case Intrinsic::fshl: case Intrinsic::fshr: { // (a:b) shifted, the upper or the lower half kept
+			const unsigned w = t->getScalarSizeInBits();
+			const bool left = ci->getIntrinsicID() == Intrinsic::fshl;
+			Id ty = mapType(t), bits = b.cInt(mapType(t->getScalarType()), w), mask = b.cInt(mapType(t->getScalarType()), w - 1);
+			if (auto *vt = dyn_cast<FixedVectorType>(t)) {
+				bits = b.cComposite(ty, std::vector<Id>(vt->getNumElements(), bits));
+				mask = b.cComposite(ty, std::vector<Id>(vt->getNumElements(), mask));
+			}
+			Id n = b.op(spv::OpBitwiseAnd, ty, {arg(2), mask}), one = b.op(spv::OpISub, ty, {bits, mask});
+			// the other half moves by w - n: in two steps, for a shift by w is undefined
+			Id rest = b.op(spv::OpISub, ty, {mask, n});
+			Id hi = left ? b.op(spv::OpShiftLeftLogical, ty, {arg(0), n})
+			             : b.op(spv::OpShiftLeftLogical, ty, {b.op(spv::OpShiftLeftLogical, ty, {arg(0), one}), rest});
+			Id lo = left ? b.op(spv::OpShiftRightLogical, ty, {b.op(spv::OpShiftRightLogical, ty, {arg(1), one}), rest})
+			             : b.op(spv::OpShiftRightLogical, ty, {arg(1), n});
+			return b.op(spv::OpBitwiseOr, ty, {hi, lo});
+		}
 		case Intrinsic::copysign: {
 			// |x| with y's sign bit
 			unsigned w = t->getScalarSizeInBits();
-			Id it = b.tInt(w);
-			if (auto *vt = dyn_cast<FixedVectorType>(t)) it = b.tVec(it, vt->getNumElements());
+			Type *ity = IntegerType::get(t->getContext(), w);
+			if (auto *vt = dyn_cast<FixedVectorType>(t)) ity = FixedVectorType::get(ity, vt->getNumElements());
+			Id it = mapType(ity);
 			Id sign = splatConst(b, b.cInt(b.tInt(w), 1ull << (w - 1)), it, t);
-			Id x = b.op(spv::OpBitcast, it, {arg(0)}), y = b.op(spv::OpBitcast, it, {arg(1)});
+			Id x = bitcast(arg(0), t, ity), y = bitcast(arg(1), t, ity);
 			Id r = b.op(spv::OpBitwiseOr, it, {b.op(spv::OpBitwiseAnd, it, {x, b.op(spv::OpNot, it, {sign})}),
 			                                  b.op(spv::OpBitwiseAnd, it, {y, sign})});
-			return b.op(spv::OpBitcast, mapType(t), {r});
+			return bitcast(r, ity, t);
 		}
 		case Intrinsic::memcpy: case Intrinsic::memmove: case Intrinsic::memset: {
 			auto *len = dyn_cast<ConstantInt>(ci->getArgOperand(2));

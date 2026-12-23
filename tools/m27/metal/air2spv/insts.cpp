@@ -45,6 +45,58 @@ Id Translator::sextOdd(Id v, Type *t)
 
 // ---- memory ------------------------------------------------------------------------------------------------
 
+// i16 (or its vector) for half (or its vector)
+static Type *halfBits(Type *t)
+{
+	Type *i16 = Type::getInt16Ty(t->getContext());
+	auto *vt = dyn_cast<FixedVectorType>(t);
+	return vt ? (Type *)FixedVectorType::get(i16, vt->getNumElements()) : i16;
+}
+
+Id Translator::floatConst(Type *st, APFloat v)
+{
+	bool lost;
+	v.convert(st->getFltSemantics(), APFloat::rmNearestTiesToEven, &lost);
+	if (softHalf(st))
+		v.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven, &lost);
+	return b.cFloatBits(mapType(st), v.bitcastToAPInt().getZExtValue());
+}
+
+Id Translator::bitcast(Id v, Type *from, Type *to)
+{
+	// a soft half's bits: packHalf2x16 of (x, 0), and back, element by element
+	auto each = [&](Type *t, Id x, Id rt, auto fn) {
+		auto *vt = dyn_cast<FixedVectorType>(t);
+		if (!vt)
+			return fn(x);
+		std::vector<uint32_t> parts;
+		for (unsigned i = 0; i < vt->getNumElements(); i++)
+			parts.push_back(fn(b.op(spv::OpCompositeExtract, mapType(vt->getElementType()), {x, i})));
+		return b.op(spv::OpCompositeConstruct, rt, parts);
+	};
+	Id f32 = b.tFloat(32), v2 = b.tVec(f32, 2);
+	if (softHalf(from) && softHalf(to))
+		return v;
+	if (softHalf(from)) {
+		Type *it = halfBits(from);
+		v = each(from, v, mapType(it), [&](Id x) {
+			Id p = b.op(spv::OpExtInst, tU32, {b.glsl450(), 58 /* PackHalf2x16 */, b.op(spv::OpCompositeConstruct, v2, {x, b.cFloatBits(f32, 0)})});
+			return b.op(spv::OpUConvert, b.tInt(16), {p});
+		});
+		return it == to ? v : b.op(spv::OpBitcast, mapType(to), {v});
+	}
+	if (softHalf(to)) {
+		Type *it = halfBits(to);
+		if (it != from)
+			v = b.op(spv::OpBitcast, mapType(it), {v});
+		return each(it, v, mapType(to), [&](Id x) {
+			Id u = b.op(spv::OpExtInst, v2, {b.glsl450(), 62 /* UnpackHalf2x16 */, b.op(spv::OpUConvert, tU32, {x})});
+			return b.op(spv::OpCompositeExtract, f32, {u, 0});
+		});
+	}
+	return b.op(spv::OpBitcast, mapType(to), {v});
+}
+
 Id Translator::wordPtr(unsigned as, Id idx)
 {
 	// out-of-range indices are clamped (spec 03 §3.3, §5.4: never corrupt other memory or fault)
@@ -103,6 +155,8 @@ Id Translator::loadWords(Type *t, unsigned as, Id off)
 	if (t->isIntegerTy(1))
 		return b.op(spv::OpINotEqual, tBool, {raw, b.cInt(b.tInt(8), 0)});
 	Id ty = mapType(t);
+	if (softHalf(t))
+		return bitcast(raw, Type::getInt16Ty(t->getContext()), t);
 	return ty == b.tInt(bits) ? raw : b.op(spv::OpBitcast, ty, {raw});
 }
 
@@ -134,6 +188,8 @@ void Translator::storeWords(Type *t, unsigned as, Id off, Id v)
 	Id raw = v;
 	if (t->isIntegerTy(1))
 		raw = b.op(spv::OpSelect, b.tInt(8), {v, b.cInt(b.tInt(8), 1), b.cInt(b.tInt(8), 0)});
+	else if (softHalf(t))
+		raw = bitcast(v, t, Type::getInt16Ty(t->getContext()));
 	else if (mapType(t) != b.tInt(bits))
 		raw = b.op(spv::OpBitcast, b.tInt(bits), {v});
 	Id idx = b.op(spv::OpShiftRightLogical, tU32, {off, b.cU32(2)});
@@ -236,6 +292,8 @@ Id Translator::load(Type *t, unsigned as, Id addr, uint64_t align)
 {
 	if (!wide(as))
 		return loadWords(t, as, addr);
+	if (softHalf(t))
+		return bitcast(load(halfBits(t), as, addr, align), halfBits(t), t);
 	if (auto *st = dyn_cast<StructType>(t)) {
 		const StructLayout *sl = DL.getStructLayout(st);
 		std::vector<uint32_t> parts;
@@ -291,6 +349,10 @@ void Translator::store(Type *t, unsigned as, Id addr, Id v, uint64_t align)
 		throw Unsupported("a store to constant memory");
 	if (!wide(as)) {
 		storeWords(t, as, addr, v);
+		return;
+	}
+	if (softHalf(t)) {
+		store(halfBits(t), as, addr, bitcast(v, t, halfBits(t)), align);
 		return;
 	}
 	if (auto *st = dyn_cast<StructType>(t)) {
@@ -454,7 +516,7 @@ Id Translator::castInst(CastInst *c, Id src)
 			APFloat af(d);
 			bool lost;
 			af.convert(st->getFltSemantics(), APFloat::rmTowardZero, &lost);
-			Id sc = b.cFloatBits(mapType(st), af.bitcastToAPInt().getZExtValue());
+			Id sc = floatConst(st, af);
 			if (auto *vt = dyn_cast<FixedVectorType>(from))
 				return b.cComposite(ft, std::vector<Id>(vt->getNumElements(), sc));
 			return sc;
@@ -492,7 +554,7 @@ Id Translator::castInst(CastInst *c, Id src)
 			return src;
 		if (from->isPointerTy() && to->isPointerTy())
 			return src;
-		return b.op(spv::OpBitcast, ty, {src});
+		return bitcast(src, from, to);
 	case Instruction::PtrToInt:
 	case Instruction::IntToPtr: {
 		unsigned fw = from->isPointerTy() ? (wide(from->getPointerAddressSpace()) ? 64 : 32) : from->getIntegerBitWidth();
@@ -614,7 +676,24 @@ Id Translator::binaryInt(unsigned opc, Type *t, Id x, Id y)
 
 Id Translator::instruction(Instruction *in)
 {
+	Id r = instructionRaw(in);
+	if (!r || !softHalf(in->getType()))
+		return r;
+	switch (in->getOpcode()) {
+	case Instruction::FAdd: case Instruction::FSub: case Instruction::FMul: case Instruction::FDiv: case Instruction::FRem:
+	case Instruction::UIToFP: case Instruction::SIToFP: case Instruction::Call:
+		return b.op(spv::OpQuantizeToF16, mapType(in->getType()), {r});
+	default:
+		return r;
+	}
+}
+
+Id Translator::instructionRaw(Instruction *in)
+{
 	Type *t = in->getType();
+	auto laneIndex = [&](Value *x) { // a one-bit index is a bool here, and SPIR-V takes only integers
+		return x->getType()->isIntegerTy(1) ? b.op(spv::OpSelect, tU32, {value(x), b.cU32(1), b.cU32(0)}) : value(x);
+	};
 	switch (in->getOpcode()) {
 	case Instruction::Add: case Instruction::Sub: case Instruction::Mul:
 	case Instruction::Shl: case Instruction::LShr: case Instruction::AShr:
@@ -758,13 +837,13 @@ Id Translator::instruction(Instruction *in)
 		Id v = value(in->getOperand(0));
 		if (auto *ci = dyn_cast<ConstantInt>(in->getOperand(1)))
 			return b.op(spv::OpCompositeExtract, mapType(t), {v, (uint32_t)ci->getZExtValue()});
-		return b.op(spv::OpVectorExtractDynamic, mapType(t), {v, value(in->getOperand(1))});
+		return b.op(spv::OpVectorExtractDynamic, mapType(t), {v, laneIndex(in->getOperand(1))});
 	}
 	case Instruction::InsertElement: {
 		Id v = value(in->getOperand(0)), e = value(in->getOperand(1));
 		if (auto *ci = dyn_cast<ConstantInt>(in->getOperand(2)))
 			return b.op(spv::OpCompositeInsert, mapType(t), {e, v, (uint32_t)ci->getZExtValue()});
-		return b.op(spv::OpVectorInsertDynamic, mapType(t), {v, e, value(in->getOperand(2))});
+		return b.op(spv::OpVectorInsertDynamic, mapType(t), {v, e, laneIndex(in->getOperand(2))});
 	}
 	case Instruction::ShuffleVector: {
 		auto *sv = llvm::cast<ShuffleVectorInst>(in);

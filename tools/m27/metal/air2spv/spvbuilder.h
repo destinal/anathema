@@ -4,6 +4,7 @@
 #pragma once
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 #define SPV_ENABLE_UTILITY_CODE
@@ -69,6 +70,7 @@ public:
 	void label(Id id);
 	void endFunction();
 	// an instruction with a result (type, result id first) or without
+	bool softHalf = false; // no 16-bit floats: conversions to and from half become a rounding of the 32-bit value
 	Id op(spv::Op o, Id type, const std::vector<uint32_t> &operands);
 	void opNoResult(spv::Op o, const std::vector<uint32_t> &operands);
 	// position-addressed instructions, for operands only known later (OpPhi)
@@ -93,6 +95,7 @@ private:
 	Words extImports, entries, modes, debug, annotations, globals, functions;
 	std::map<std::string, Id> typeCache, constCache;
 	std::map<Id, std::pair<char, unsigned>> typeInfo; // 'i','f','v' -> width (vector: of its component)
+	std::set<Id> doubles; // with softHalf: values of 64-bit floats, whose conversion to 32 bits is a real one
 	Words fnHeader, fnVars, fnBody;
 	bool inFunction = false, firstLabelSeen = false;
 };

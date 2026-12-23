@@ -38,8 +38,11 @@ void anaLog(const char *fmt, ...)
 		fprintf(stderr, "anametal: %s\n", buf);
 }
 
-static const char *kLoaders[] = {"/Library/Anathema/Vulkan/lib/libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib", "libvulkan.1.dylib"};
-static const char *kLavapipe = "/Library/Anathema/Vulkan/lib/libvulkan_lvp.dylib";
+#ifndef ANA_VULKAN_LIB // a test build (tests/rosetta.sh) names another folder; never an environment variable
+#define ANA_VULKAN_LIB "/Library/Anathema/Vulkan/lib"
+#endif
+static const char *kLoaders[] = {ANA_VULKAN_LIB "/libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib", "libvulkan.1.dylib"};
+static const char *kLavapipe = ANA_VULKAN_LIB "/libvulkan_lvp.dylib";
 
 AnaVk *AnaVk::get(std::string *why)
 {
@@ -173,6 +176,7 @@ bool AnaVk::init(std::string &why)
 	vkGetPhysicalDeviceProperties2(phys, &p2);
 	minSubgroup = ssc.minSubgroupSize;
 	maxSubgroup = ssc.maxSubgroupSize;
+	bool stage32 = (ssc.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
 	maxBuffer = m4.maxBufferSize;
 	driverName = drv.driverName;
 
@@ -200,6 +204,10 @@ bool AnaVk::init(std::string &why)
 				hasLoopState = true;
 			else if (!strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
 				memoryBudget = true;
+			else if (!strcmp(e.extensionName, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME))
+				stencilExport = true;
+			else if (!strcmp(e.extensionName, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME))
+				barycentric = true;
 			else if (!strcmp(e.extensionName, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME))
 				prioExt = VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME;
 			else if (!strcmp(e.extensionName, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) && !prioExt)
@@ -234,6 +242,9 @@ bool AnaVk::init(std::string &why)
 	                                     localRead ? (void *)&elr : divisor ? (void *)&edv : hasRobust2 ? (void *)&er2 : nullptr};
 	e13.shaderZeroInitializeWorkgroupMemory = zeroInitWorkgroup = f13.shaderZeroInitializeWorkgroupMemory;
 	e13.subgroupSizeControl = subgroupSizeControl = f13.subgroupSizeControl;
+	// a reported size of 32 is no promise: Mesa's Intel driver reports 32 and runs 8 or 16 lanes unless a pipeline
+	// requires a size (pipeline.mm does). Without a way to be sure, SIMD-groups are emulated
+	simd32 = (minSubgroup == 32 && maxSubgroup == 32) || (subgroupSizeControl && stage32 && minSubgroup <= 32 && maxSubgroup >= 32);
 	e13.computeFullSubgroups = fullSubgroups = f13.computeFullSubgroups;
 	e13.maintenance4 = f13.maintenance4;
 	e13.synchronization2 = f13.synchronization2;
@@ -260,6 +271,9 @@ bool AnaVk::init(std::string &why)
 	e12.descriptorBindingStorageImageUpdateAfterBind = f12.descriptorBindingStorageImageUpdateAfterBind;
 	e12.descriptorBindingUpdateUnusedWhilePending = f12.descriptorBindingUpdateUnusedWhilePending;
 	e12.samplerMirrorClampToEdge = f12.samplerMirrorClampToEdge;
+	e12.shaderOutputLayer = layerOutput = f12.shaderOutputLayer;
+	e12.shaderOutputViewportIndex = viewportOutput = f12.shaderOutputViewportIndex;
+	e12.samplerFilterMinmax = minmaxFilter = f12.samplerFilterMinmax;
 	// handles that are not straight from an argument may differ per invocation (air2spv textures.cpp)
 	e12.shaderSampledImageArrayNonUniformIndexing = f12.shaderSampledImageArrayNonUniformIndexing;
 	e12.shaderStorageImageArrayNonUniformIndexing = f12.shaderStorageImageArrayNonUniformIndexing;
@@ -291,6 +305,7 @@ bool AnaVk::init(std::string &why)
 		e.fillModeNonSolid = h.fillModeNonSolid;
 		e.largePoints = h.largePoints;
 		e.multiViewport = h.multiViewport;
+		e.geometryShader = h.geometryShader; // only for [[primitive_id]] in fragment functions
 		e.sampleRateShading = h.sampleRateShading;
 		e.samplerAnisotropy = h.samplerAnisotropy;
 		e.imageCubeArray = h.imageCubeArray;
@@ -302,7 +317,8 @@ bool AnaVk::init(std::string &why)
 		e.shaderStorageImageWriteWithoutFormat = h.shaderStorageImageWriteWithoutFormat;
 		e.shaderStorageImageReadWithoutFormat = h.shaderStorageImageReadWithoutFormat;
 		e.shaderImageGatherExtended = h.shaderImageGatherExtended;
-		e.textureCompressionBC = h.textureCompressionBC;
+		// not on a CPU device: lavapipe crashed in its own shader code reading them (guest and Rosetta, mtlref fmt.BC*)
+		e.textureCompressionBC = h.textureCompressionBC && props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;
 		e.occlusionQueryPrecise = h.occlusionQueryPrecise;
 		e.alphaToOne = h.alphaToOne;
 		e.shaderResourceMinLod = h.shaderResourceMinLod;
@@ -344,19 +360,30 @@ bool AnaVk::init(std::string &why)
 		                        : !strcmp(getprogname(), "WindowServer") ? VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
 		if (prioExt && gp.globalPriority != VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR) qci.pNext = &gp;
 	}
+	VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR};
+	if (barycentric) {
+		VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &bary};
+		vkGetPhysicalDeviceFeatures2(phys, &q);
+		barycentric = bary.fragmentShaderBarycentric;
+		bary.pNext = e2.pNext;
+		if (barycentric) e2.pNext = &bary;
+	}
 	VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e2};
-	const char *devExts[6];
+	const char *devExts[9];
 	uint32_t nde = 0;
 	if (hasRobust2) devExts[nde++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+	if (barycentric) devExts[nde++] = VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME;
+	if (stencilExport) devExts[nde++] = VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME;
 	if (localRead) devExts[nde++] = VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME;
 	if (feedbackLoop) {
 		devExts[nde++] = VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME;
 		devExts[nde++] = VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME;
 	}
 	if (divisor) devExts[nde++] = VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
+	// last, so the retry below can drop it again
+	if (qci.pNext) devExts[nde++] = prioExt;
 	dci.enabledExtensionCount = nde;
 	dci.ppEnabledExtensionNames = devExts;
-	if (qci.pNext) devExts[nde++] = prioExt;
 	dci.queueCreateInfoCount = 1;
 	dci.pQueueCreateInfos = &qci;
 	r = vkCreateDevice(phys, &dci, nullptr, &dev);
@@ -369,6 +396,9 @@ bool AnaVk::init(std::string &why)
 	}
 	if (r == VK_SUCCESS && qci.pNext) globalPriority = gp.globalPriority;
 	anaLog("memory budget query: %s", memoryBudget ? "VK_EXT_memory_budget" : "none (heap size only)");
+	std::string enabled;
+	for (uint32_t i = 0; i < dci.enabledExtensionCount; i++) enabled += std::string(i ? " " : "") + devExts[i];
+	anaLog("device extensions enabled: %s", enabled.c_str());
 	anaLog("queue global priority: %s (%s)", qci.pNext ? (gp.globalPriority == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR ? "high" : "low") : "default",
 	       prioExt ? prioExt : "no global priority extension");
 	if (r != VK_SUCCESS) {
@@ -1144,17 +1174,17 @@ void AnaVk::collectLater()
 
 // ---- bindless descriptor slots ----
 
-uint32_t AnaVk::takeSlot(int kind)
+uint32_t AnaVk::takeSlot(int kind, uint32_t count)
 {
 	std::lock_guard<std::mutex> g(slotLock);
-	auto &freeList = slotFree[kind];
+	auto &freeList = count > 1 ? slotRuns[count] : slotFree[kind]; // runs (the levels of a storage texture) come back whole
 	if (!freeList.empty()) {
 		uint32_t s = freeList.back();
 		freeList.pop_back();
 		return s;
 	}
 	uint32_t limit = kind == 0 ? maxSampled : kind == 1 ? maxStorage : kind == 2 ? maxSamplers : maxTexel;
-	uint32_t n = kind == 2 ? ANA_SAMPLER_VARIANTS : 1; // a sampler takes its group of variants
+	uint32_t n = kind == 2 ? ANA_SAMPLER_VARIANTS : count; // a sampler takes its group of variants
 	if (slotNext[kind] + n > limit)
 		return UINT32_MAX;
 	uint32_t s = slotNext[kind];
@@ -1162,12 +1192,12 @@ uint32_t AnaVk::takeSlot(int kind)
 	return s;
 }
 
-void AnaVk::giveSlot(int kind, uint32_t s)
+void AnaVk::giveSlot(int kind, uint32_t s, uint32_t count)
 {
 	if (s == UINT32_MAX || s == 0)
 		return;
 	std::lock_guard<std::mutex> g(slotLock);
-	slotFree[kind].push_back(s);
+	(count > 1 ? slotRuns[count] : slotFree[kind]).push_back(s);
 }
 
 void AnaVk::writeSlot(int kind, uint32_t slot, VkImageView view, VkSampler sampler, VkImageLayout layout)
@@ -1189,13 +1219,14 @@ void AnaVk::writeSlot(int kind, uint32_t slot, VkImageView view, VkSampler sampl
 VkSampler AnaVk::sampler(const VkSamplerCreateInfo &ci)
 {
 	VkSamplerCreateInfo k = ci;
-	k.pNext = nullptr; // no chained structures are used
+	int32_t reduction = 0; // the one chained structure that is used
+	if (auto *r = (const VkSamplerReductionModeCreateInfo *)ci.pNext) reduction = (int32_t)r->reductionMode;
 	std::vector<uint8_t> key;
 	auto put = [&](const void *p, size_t n) { key.insert(key.end(), (const uint8_t *)p, (const uint8_t *)p + n); };
 	put(&k.flags, 4); put(&k.magFilter, 4); put(&k.minFilter, 4); put(&k.mipmapMode, 4); put(&k.addressModeU, 4);
 	put(&k.addressModeV, 4); put(&k.addressModeW, 4); put(&k.mipLodBias, 4); put(&k.anisotropyEnable, 4);
 	put(&k.maxAnisotropy, 4); put(&k.compareEnable, 4); put(&k.compareOp, 4); put(&k.minLod, 4); put(&k.maxLod, 4);
-	put(&k.borderColor, 4); put(&k.unnormalizedCoordinates, 4);
+	put(&k.borderColor, 4); put(&k.unnormalizedCoordinates, 4); put(&reduction, 4);
 	std::lock_guard<std::mutex> g(samplerLock);
 	auto it = samplers.find(key);
 	if (it != samplers.end())
@@ -1251,6 +1282,7 @@ bool AnaVk::takeRecycled(uint64_t n, AnaAlloc &out)
 			recPool[best] = recPool.back();
 			recPool.pop_back();
 			recPooled -= out.size;
+			recUsedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 			recReused++;
 			return true;
 		}
@@ -1269,11 +1301,26 @@ void AnaVk::giveRecycled(AnaAlloc &a)
 		if (recPooled + a.size <= kRecycleMax) {
 			recPool.push_back(a);
 			recPooled += a.size;
+			recUsedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 			a = AnaAlloc();
+			anaSweepLater();
 			return;
 		}
 	}
 	free(a);
+}
+
+bool AnaVk::dropRecycled(uint64_t before)
+{
+	std::vector<AnaAlloc> gone;
+	{
+		std::lock_guard<std::mutex> g(uploadLock);
+		if (recUsedAt >= before) return !recPool.empty();
+		gone.swap(recPool);
+		recPooled = 0;
+	}
+	for (auto &a : gone) free(a);
+	return false;
 }
 
 void AnaVk::giveUpload(AnaAlloc &a)
@@ -1286,7 +1333,7 @@ void AnaVk::giveUpload(AnaAlloc &a)
 			return;
 		}
 	}
-	free(a);
+	giveRecycled(a); // the pixels of a surface: as big again in the next frame
 }
 
 VkDescriptorSet AnaVk::takeFetchSet()

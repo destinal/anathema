@@ -73,16 +73,33 @@ struct ana_args {
 #define ANA_SPEC_TG_ARG_OFF 16   // + n: byte offset of the region of [[threadgroup(n)]] (n < 31)
 #define ANA_SPEC_CONST_SAMPLER 64 // + k: bindless index (group base) of KernelInfo::constSamplers[k]
 
-// Textures in shaders are 64-bit handles: the sampled-image index in the low word, the storage-image index in the
-// high word (ana_args.texture / texture_storage). Index 0 of both arrays is a null descriptor: unbound slots and
+// Textures in shaders are 64-bit handles: the sampled-image index in the low word, the storage word in the
+// high word (ana_args.texture / texture_storage; MTLResourceID in argument buffers is the same 64 bits). The storage word
+// is the index of level 0's storage image (each further level is the next index) with what a write must know in its top
+// bits (ANA_STORAGE_*). Index 0 of both arrays is a null descriptor: unbound slots and
 // views a texture does not have are 0, so every access to them is harmless (03 §10.4).
 // Samplers are the base index of a group of ANA_SAMPLER_VARIANTS consecutive VkSamplers made from one Metal sampler
 // (03 §10.6): the shader adds the variant it needs. Group 0 is the default sampler (nearest, clamp to edge; 03 §11.4).
+// A sampler with pixel coordinates has ANA_SAMPLER_PIXEL set: Vulkan forbids texel offsets with unnormalized
+// coordinates (Intel's hardware samples nothing then), so the shader adds the offset to the coordinates instead.
+#define ANA_SAMPLER_PIXEL 0x80000000u
+// A sampler without a mip filter has ANA_SAMPLER_NOMIP set: its one level is a maxLod of 0.25 in Vulkan, and a MinLod
+// above that is undefined there (AMD's GPUs read the clamped level; Metal reads level 0), so the shader drops it.
+#define ANA_SAMPLER_NOMIP 0x40000000u
+#define ANA_SAMPLER_FLAGS (ANA_SAMPLER_PIXEL | ANA_SAMPLER_NOMIP)
+#define ANA_STORAGE_INDEX 0x00ffffffu
+#define ANA_STORAGE_LEVELS_SHIFT 24 // 4 bits: the view's levels - 1; writes to a level past them go nowhere
+#define ANA_STORAGE_ALPHA 0x10000000u // A8Unorm kept as R8: writes store alpha in red
+#define ANA_STORAGE_SWAP 0x20000000u // written through a red-first view of a blue-first format: red and blue change places
+#define ANA_STORAGE_SRGB 0x40000000u // an sRGB format written through a linear view: the shader encodes red, green and blue
 #define ANA_SAMPLER_VARIANTS 6
 #define ANA_SAMPLER_PLAIN 0     // the client's sampler, compare disabled
 #define ANA_SAMPLER_COMPARE 1   // with the client's compare function
 #define ANA_SAMPLER_INTEGER 2   // nearest filters, integer border colour (integer textures)
-#define ANA_SAMPLER_UNCLAMPED 3 // + one of the above: without the LOD clamps (explicit-LOD samples ignore them in Metal)
+#define ANA_SAMPLER_UNCLAMPED 3 // + one of the above: without the LOD clamps (for calculate_unclamped_lod only: Apple's GPUs clamp explicit levels too)
+
+// a visible function table's buffer: the entries' count (u32) at 0, the entries (u64) from here
+#define ANA_FNTABLE_ENTRIES 16
 
 #ifdef __cplusplus
 static_assert(sizeof(ana_args) == ANA_ARGS_SIZE, "ana_args layout");

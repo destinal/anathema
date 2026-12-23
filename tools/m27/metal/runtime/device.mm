@@ -4,6 +4,7 @@
 // (spec 04 §4.2) and makes buffers, queues, pipelines and synchronization objects.
 #import "runtime.h"
 #import "texture.h"
+#include "calltimes.h"
 #import <IOKit/IOKitLib.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -207,6 +208,17 @@ static void anaIdentityLog(id self, const char *what, uint64_t value)
 {
 	static std::mutex lock;
 	static std::set<std::string> seen;
+	// CoreDisplay asks for the accelerator port with every other command buffer: known by its return addresses, because
+	// naming the callers takes 0.3 ms
+	static std::set<std::vector<void *>> places;
+	{
+		std::vector<void *> at(8);
+		at.resize((size_t)backtrace(at.data(), (int)at.size()));
+		at.push_back((__bridge void *)self);
+		std::lock_guard<std::mutex> g(lock);
+		if (places.size() > 4096 || !places.insert(at).second)
+			return;
+	}
 	std::string callers = anaCallers();
 	char key[64];
 	snprintf(key, sizeof key, "%p %s ", (__bridge void *)self, what);
@@ -274,6 +286,7 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 	}
 	_vk = vk;
 	_port = port;
+	anaHookArgumentEncoders();
 	IORegistryEntryGetRegistryEntryID(port, &_registryID);
 	// the driver's name, never the host GPU's (spec 04 §4.2: no vendor names that make clients refuse the device)
 	_name = [NSString stringWithFormat:@"Anathema Metal (Vulkan: %s)", vk->driverName.c_str()];
@@ -345,6 +358,18 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 	return _vk->heapBytes;
 }
 - (NSUInteger)currentAllocatedSize { return (NSUInteger)_vk->allocated.load(); }
+// how the working set splits into the GPU's own memory and the computer's. With both zero Core Image rendered nothing
+// at all and gave nil pictures
+- (uint64_t)dedicatedMemorySize { return self.hasUnifiedMemory ? 0 : self.recommendedMaxWorkingSetSize; }
+- (uint64_t)sharedMemorySize
+{
+	if (self.hasUnifiedMemory)
+		return self.recommendedMaxWorkingSetSize;
+	uint64_t mem = 0;
+	size_t len = sizeof mem;
+	sysctlbyname("hw.memsize", &mem, &len, nullptr, 0);
+	return mem / 2;
+}
 - (BOOL)hasUnifiedMemory
 {
 	return _vk->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU || _vk->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
@@ -361,7 +386,11 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 - (uint32_t)peerIndex { return 0; }
 - (uint32_t)peerCount { return 0; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
-- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; } // tier 2 needs argument buffers (T3)
+// resources are 64-bit handles and addresses in client memory, read by the shaders themselves: tier 2 is what this is
+- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
+- (id)newIndirectArgumentBufferLayoutWithStructType:(MTLStructType *)st NS_RETURNS_RETAINED { return anaStructLayout(self, st); }
+- (id)newIndirectArgumentEncoderWithLayout:(id)l NS_RETURNS_RETAINED { return anaLayoutEncoder(self, l); }
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)args { return anaArgumentEncoder(self, args); }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; } // read_write textures: later
 // what the device can really render with (spec 01 §1.2: a browser needs the honest answer)
 - (BOOL)supportsTextureSampleCount:(NSUInteger)n
@@ -372,15 +401,15 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 	return (l.framebufferColorSampleCounts & l.framebufferDepthSampleCounts & n) != 0;
 }
 - (BOOL)supportsRaytracing { return NO; }
-- (BOOL)supportsFunctionPointers { return NO; }
+- (BOOL)supportsFunctionPointers { return YES; } // in kernels (fntables.cpp); render pipelines have none yet
 - (BOOL)supportsDynamicLibraries { return NO; }
 - (BOOL)supports32BitFloatFiltering { return NO; }
 - (BOOL)supports32BitMSAA { return NO; }
-- (BOOL)supportsBCTextureCompression { return NO; }
+- (BOOL)supportsBCTextureCompression { return _vk->features.textureCompressionBC; }
 - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
 - (BOOL)areRasterOrderGroupsSupported { return NO; }
 - (BOOL)supportsShaderBarycentricCoordinates { return NO; }
-- (NSUInteger)maxArgumentBufferSamplerCount { return 0; }
+- (NSUInteger)maxArgumentBufferSamplerCount { return 1024; }
 - (BOOL)shouldMaximizeConcurrentCompilation { return NO; }
 - (void)setShouldMaximizeConcurrentCompilation:(BOOL)v {}
 - (NSUInteger)maximumConcurrentCompilationTaskCount { return 1; }
@@ -421,6 +450,41 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 - (NSUInteger)maxTextureDimensionCube { return 16384; }
 - (NSUInteger)maxTextureLayers { return 2048; }
 - (NSUInteger)maxTextureBufferWidth { return 1u << 28; }
+// the rest of the limits Apple's devices state (_MTLDevice answers 0 to all of them when a subclass gives none). Core Image divides
+// by the surface alignment (SIGFPE); the others are Metal's own numbers for Mac2, which this layer's bindings hold
+// copied row by row, any pitch works. Core Image makes no texture on a surface whose pitch is not a multiple of these,
+// and without an accelerator IOSurface pads rows to 32 only: with 64 here every narrow result (a 1x1 average) was nil
+- (NSUInteger)iosurfaceTextureAlignmentBytes { return 16; }
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return 16; }
+- (NSUInteger)deviceLinearTextureAlignmentBytes { return 256; }
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes { return 256; }
+- (NSUInteger)linearTextureAlignmentBytes { return 256; }
+- (NSUInteger)linearTextureArrayAlignmentBytes { return 256; }
+- (NSUInteger)minConstantBufferAlignmentBytes { return 32; }
+- (NSUInteger)minBufferNoCopyAlignmentBytes { return 4096; }
+- (NSUInteger)maxColorAttachments { return 8; }
+- (NSUInteger)maxViewportCount { return 16; }
+- (NSUInteger)maxVertexAttributes { return 31; }
+- (NSUInteger)maxVertexBuffers { return 31; }
+- (NSUInteger)maxVertexTextures { return 128; }
+- (NSUInteger)maxVertexSamplers { return 16; }
+- (NSUInteger)maxVertexInlineDataSize { return 4096; }
+- (NSUInteger)maxFragmentBuffers { return 31; }
+- (NSUInteger)maxFragmentTextures { return 128; }
+- (NSUInteger)maxFragmentSamplers { return 16; }
+- (NSUInteger)maxFragmentInlineDataSize { return 4096; }
+- (NSUInteger)maxComputeBuffers { return 31; }
+- (NSUInteger)maxComputeTextures { return 128; }
+- (NSUInteger)maxComputeSamplers { return 16; }
+- (NSUInteger)maxComputeInlineDataSize { return 4096; }
+- (NSUInteger)maxComputeLocalMemorySizes { return 31; }
+- (NSUInteger)maxComputeThreadgroupMemory { return self.maxThreadgroupMemoryLength; }
+- (NSUInteger)maxComputeThreadgroupMemoryAlignmentBytes { return 16; }
+- (NSUInteger)maxTotalComputeThreadsPerThreadgroup { return std::min(1024u, _vk->props.limits.maxComputeWorkGroupInvocations); }
+- (NSUInteger)maxFunctionConstantIndices { return 65536; }
+- (NSUInteger)maxInterpolants { return 32; }
+- (NSUInteger)maxInterpolatedComponents { return 124; }
+- (NSUInteger)maxVisibilityQueryOffset { return 262136; }
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)fs { return (NSInteger)fs >= 10000 && (NSInteger)fs <= 10005; }
 
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options
@@ -568,6 +632,7 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 // ---- not in T1: fail cleanly (nil, logged once by the caller-visible log) ----
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d
 {
+	if (gLogCalls) anaLog("new texture: %s", d.description.UTF8String);
 	if (d.storageMode == MTLStorageModeMemoryless)
 		anaLog("memoryless texture: allocated as Private");
 	if (d.textureType == MTLTextureTypeTextureBuffer) { // its own buffer
@@ -583,17 +648,22 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)p
 {
+	if (gLogCalls) anaLog("new texture on surface %u plane %lu: %s", s ? IOSurfaceGetID(s) : 0, (unsigned long)p, d.description.UTF8String);
 	if (!s)
 		return nil;
-	// the surface's size and element size must match (R4.11.5)
+	// the texture must fit the surface's size (R4.11.5). A format of another size than the surface's elements counts by its bytes a row:
+	// TV takes a BGRA surface as RGBA32Uint of a quarter of the width
 	const AnaFormat *f = anaFormat(d.pixelFormat);
-	if (!f || IOSurfaceGetWidthOfPlane(s, p) < d.width || IOSurfaceGetHeightOfPlane(s, p) < d.height ||
-	    (IOSurfaceGetBytesPerElementOfPlane(s, p) && IOSurfaceGetBytesPerElementOfPlane(s, p) != f->bytes)) {
+	const size_t el = IOSurfaceGetBytesPerElementOfPlane(s, p);
+	const bool same = f && (!el || el == f->bytes);
+	if (!f || IOSurfaceGetHeightOfPlane(s, p) < d.height || (same ? IOSurfaceGetWidthOfPlane(s, p) < d.width
+	                                                              : f->blockW > 1 || d.width * f->bytes > IOSurfaceGetBytesPerRowOfPlane(s, p))) {
 		anaLog("newTextureWithDescriptor:iosurface: %lux%lu format %lu does not fit the surface (%zux%zu, %zu bytes per element)",
 		       (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, IOSurfaceGetWidthOfPlane(s, p),
 		       IOSurfaceGetHeightOfPlane(s, p), IOSurfaceGetBytesPerElementOfPlane(s, p));
 		return nil;
 	}
+	if (gLogCalls) anaLog("surface pitch %zu, %zux%zu", IOSurfaceGetBytesPerRowOfPlane(s, p), IOSurfaceGetWidthOfPlane(s, p), IOSurfaceGetHeightOfPlane(s, p));
 	static std::atomic<int> made{0};
 	int n = ++made;
 	if (n <= 8 || (n & (n - 1)) == 0) // the first few and then every power of two: a pool that keeps making them is visible
@@ -645,7 +715,33 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 // ---- heaps (R4.3.x): accounting only. Each resource is its own allocation (no sub-allocation, no aliasing: a
 // placement heap's offsets are recorded but resources never share memory) ----
 @interface AnaHeap : AnaObject <MTLHeap>
+- (void)giveBack:(uint64_t)n;
 @end
+// a resource's part of its heap: keeps the heap alive, and gives the room back when the resource goes or becomes aliasable
+// (Core Image and MPS recycle heaps for ever; a heap that only filled up refused them after a while)
+@interface AnaHeapShare : NSObject {
+@public
+	AnaHeap *heap;
+	NSUInteger offset;
+	std::atomic<uint64_t> size;
+	std::atomic<bool> aliasable;
+}
+@end
+@implementation AnaHeapShare
+- (void)dealloc { [heap giveBack:size.exchange(0)]; }
+@end
+static const char kHeapShare = 0;
+static AnaHeapShare *shareOf(id r) { return objc_getAssociatedObject(r, &kHeapShare); }
+id<MTLHeap> anaHeapOf(id r) { AnaHeapShare *s = shareOf(r); return s ? s->heap : nil; }
+NSUInteger anaHeapOffset(id r) { AnaHeapShare *s = shareOf(r); return s ? s->offset : 0; }
+BOOL anaIsAliasable(id r) { AnaHeapShare *s = shareOf(r); return s && s->aliasable; }
+void anaMakeAliasable(id r)
+{
+	if (AnaHeapShare *s = shareOf(r)) {
+		s->aliasable = true;
+		[s->heap giveBack:s->size.exchange(0)];
+	}
+}
 @implementation AnaHeap {
 	MTLHeapDescriptor *_desc;
 	std::atomic<uint64_t> _used;
@@ -681,6 +777,21 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 	// resources take the heap's storage mode (Metal requires them to match)
 	return (o & ~(MTLResourceOptions)MTLResourceStorageModeMask) | ((NSUInteger)_desc.storageMode << MTLResourceStorageModeShift);
 }
+- (void)giveBack:(uint64_t)n { _used -= n; }
+// r (nil if it could not be made) as a resource of this heap that holds n bytes of it (0 in a placement heap)
+- (id)share:(id)r size:(uint64_t)n offset:(NSUInteger)offset
+{
+	if (!r) {
+		[self giveBack:n];
+		return nil;
+	}
+	AnaHeapShare *s = [AnaHeapShare new];
+	s->heap = self;
+	s->offset = offset;
+	s->size = n;
+	objc_setAssociatedObject(r, &kHeapShare, s, OBJC_ASSOCIATION_RETAIN);
+	return r;
+}
 - (BOOL)take:(uint64_t)n
 {
 	uint64_t u = _used.load();
@@ -693,30 +804,32 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
 	MTLSizeAndAlign sa = [self.anaDevice heapBufferSizeAndAlignWithLength:length options:options];
-	if (_desc.type != MTLHeapTypePlacement && ![self take:sa.size])
+	uint64_t n = _desc.type == MTLHeapTypePlacement ? 0 : sa.size;
+	if (![self take:n])
 		return nil;
-	return [self.anaDevice newBufferWithLength:length options:[self optionsFor:options]];
+	return [self share:[self.anaDevice newBufferWithLength:length options:[self optionsFor:options]] size:n offset:0];
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset
 {
 	if (offset + length > _desc.size)
 		return nil;
-	return [self.anaDevice newBufferWithLength:length options:[self optionsFor:options]];
+	return [self share:[self.anaDevice newBufferWithLength:length options:[self optionsFor:options]] size:0 offset:offset];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d
 {
 	MTLSizeAndAlign sa = [self.anaDevice heapTextureSizeAndAlignWithDescriptor:d];
-	if (_desc.type != MTLHeapTypePlacement && ![self take:sa.size])
+	uint64_t n = _desc.type == MTLHeapTypePlacement ? 0 : sa.size;
+	if (![self take:n])
 		return nil;
 	MTLTextureDescriptor *x = [d copy];
 	x.storageMode = _desc.storageMode;
-	return [self.anaDevice newTextureWithDescriptor:x];
+	return [self share:[self.anaDevice newTextureWithDescriptor:x] size:n offset:0];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset
 {
 	MTLTextureDescriptor *x = [d copy];
 	x.storageMode = _desc.storageMode;
-	return [self.anaDevice newTextureWithDescriptor:x];
+	return [self share:[self.anaDevice newTextureWithDescriptor:x] size:0 offset:offset];
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
 @end

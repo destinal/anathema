@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // mtltest: runs test cases (manifest.h) through the public Metal API on the system default device: compiles the MSL
 // with newLibraryWithSource:, makes the buffers, dispatches, compares. The same cases run through vkrun as SPIR-V.
-//   mtltest [-n ITERATIONS] CASEDIR/case.mf...      prints PASS/FAIL per case; exit status = failures
+//   mtltest [-n ITERATIONS] [-o OUTDIR] CASEDIR/case.mf...   prints PASS/FAIL per case; exit status = failures
+//   -o: also writes each output buffer to OUTDIR/<case directory>.<slot>. On a Mac with Apple's own Metal that is the
+//   reference tests/run.py --ref compares our layer with (tests/reference.sh).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <mach/mach_time.h>
@@ -28,10 +30,11 @@ static void encodeCase(id<MTLComputeCommandEncoder> enc, struct manifest *m, __s
 	else [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 }
 
-static int runCase(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, int iters)
+static int runCase(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, int iters, NSString *outdir)
 {
 	struct manifest m;
 	if (mf_load(&m, path)) return 1;
+	NSString *name = @(m.dir).lastPathComponent;
 	char mslPath[1100];
 	snprintf(mslPath, sizeof mslPath, "%s/%s", m.dir, m.msl);
 	NSError *e = nil;
@@ -73,8 +76,12 @@ static int runCase(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, i
 	}
 	long bad = 0;
 	for (int i = 0; i < m.nbuf; i++)
-		if (m.buf[i].mode & MF_OUT) bad += mf_compare(&m.buf[i], bufs[i].contents, m.kernel);
-	printf("%s %s on %s (library %.1f ms, pipeline %.1f ms)\n", bad ? "FAIL" : "PASS", m.kernel, dev.name.UTF8String, tLib * 1e3, tPso * 1e3);
+		if (m.buf[i].mode & MF_OUT) {
+			bad += mf_compare(&m.buf[i], bufs[i].contents, name.UTF8String);
+			if (outdir && ![[NSData dataWithBytes:bufs[i].contents length:m.buf[i].size] writeToFile:[outdir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.%d", name, m.buf[i].slot]] atomically:YES])
+				printf("cannot write the outputs of %s\n", name.UTF8String);
+		}
+	printf("%s %s on %s (library %.1f ms, pipeline %.1f ms)\n", bad ? "FAIL" : "PASS", name.UTF8String, dev.name.UTF8String, tLib * 1e3, tPso * 1e3);
 	if (iters > 0) {
 		// steady state: N dispatches in one command buffer (a Serial encoder: a barrier after each)
 		cb = [q commandBuffer];
@@ -94,12 +101,16 @@ int main(int argc, char **argv)
 {
 	@autoreleasepool {
 		int iters = 0, ai = 1, fails = 0;
-		if (argc > 2 && !strcmp(argv[1], "-n")) { iters = atoi(argv[2]); ai = 3; }
+		NSString *outdir = nil;
+		for (; ai + 1 < argc && argv[ai][0] == '-'; ai += 2) {
+			if (!strcmp(argv[ai], "-n")) iters = atoi(argv[ai + 1]);
+			else if (!strcmp(argv[ai], "-o")) outdir = @(argv[ai + 1]);
+		}
 		id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
 		if (!dev) { printf("FAIL: no Metal device (is ANATHEMA_METAL=1 set and the accelerator published?)\n"); return 100; }
 		id<MTLCommandQueue> q = [dev newCommandQueue];
 		for (int i = ai; i < argc; i++)
-			fails += runCase(dev, q, argv[i], iters);
+			fails += runCase(dev, q, argv[i], iters, outdir);
 		printf("%d of %d cases failed\n", fails, argc - ai);
 		return fails;
 	}

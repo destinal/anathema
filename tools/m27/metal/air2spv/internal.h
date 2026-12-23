@@ -31,6 +31,8 @@ struct Unsupported : std::runtime_error {
 
 struct ArgRole;
 std::string mdString(const llvm::Metadata *m);
+void lowerFunctionTables(llvm::LLVMContext &ctx, llvm::Module &m, const std::vector<Options::Linked> &linked); // fntables.cpp
+void structFields(const llvm::MDNode *n, std::vector<StructField> &out, unsigned depth); // reflection
 ArgRole parseArgNode(const llvm::MDNode *n, unsigned first);
 std::string typeName(llvm::Type *t);
 std::unique_ptr<llvm::Module> loadModule(llvm::LLVMContext &ctx, const void *data, size_t size);
@@ -77,6 +79,7 @@ public:
 	std::vector<Output> outputs;
 	void parseOutputs(const llvm::MDNode *list);
 	void emitStageInputs();
+	Id stageInArg(const ArgRole &r, llvm::Type *t, Id gpos); // kernels
 	void emitReturn(llvm::Value *v);
 	void stageModes();
 	Id ifaceType(llvm::Type *t, IfaceVar &iv);       // 32-bit-component type for an interface value
@@ -94,7 +97,7 @@ public:
 	std::map<std::string, Id> imageVars; // bindless array variables by image type
 	Id samplerVar = 0;
 	Id imageArray(Id imageType, unsigned binding, const std::string &key);
-	Id loadImage(Id handle, bool storage, Id imageType, const std::string &key, bool nonUniform, bool texelBuffer = false);
+	Id loadImage(Id handle, bool storage, Id imageType, const std::string &key, bool nonUniform, bool texelBuffer = false, Id level = 0);
 	Id loadSampler(Id handle, uint32_t variant, bool nonUniform);
 
 	// cfg.cpp
@@ -109,6 +112,12 @@ public:
 	Id wordPtr(unsigned as, Id wordIndex);
 	Id gep(llvm::GEPOperator *g);
 	Id castInst(llvm::CastInst *c, Id src);
+	Id instructionRaw(llvm::Instruction *in);
+	// a device without shaderFloat16: half values are 32-bit floats holding 16-bit values, rounded after each operation
+	// (SpvBuilder::op turns the conversions into OpQuantizeToF16); their 16 bits are made only where they are seen
+	bool softHalf(llvm::Type *t) const { return !opt.float16 && t->getScalarType()->isHalfTy(); }
+	Id bitcast(Id v, llvm::Type *from, llvm::Type *to);
+	Id floatConst(llvm::Type *scalar, llvm::APFloat v); // the scalar constant, rounded to its type
 	Id convertInt(Id v, llvm::Type *from, llvm::Type *to, bool sign);
 	Id boolToInt(Id v, llvm::Type *t);
 	Id binaryInt(unsigned opcode, llvm::Type *t, Id x, Id y);
@@ -120,9 +129,11 @@ public:
 	// intrinsics.cpp, air_intrinsics.cpp, simd.cpp
 	Id call(llvm::CallInst *ci);
 	Id airCall(llvm::CallInst *ci, const std::string &name);
+	Id floatMath(const std::string &op, llvm::Type *t, const std::vector<Id> &a, llvm::Type *expType, const std::string &full);
 	Id simdCall(llvm::CallInst *ci, const std::string &name, const std::string &op, const std::string &rest);
 	Id simdEmulated(llvm::CallInst *ci, const std::string &name, const std::string &op, const std::string &rest);
 	Id laneId();
+	Id quadLane(const std::string &op, Id lane, Id delta, Id *inside);
 	Id laneCache = 0; // thread_index_in_simdgroup, computed in the entry block
 	Id tgThreadsThis = 0; // threads in this (possibly partial) threadgroup
 
