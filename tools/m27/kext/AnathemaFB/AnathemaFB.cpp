@@ -349,7 +349,17 @@ IODeviceMemory *AnathemaFB::getApertureRange(IOPixelAperture aperture)
 
 IODeviceMemory *AnathemaFB::getVRAMRange()
 {
-	return vramRange(hw.surfMax);
+	IODeviceMemory *d = vramRange(hw.surfMax);
+	// WindowServer maps this without a cache mode of its own and so gets the object's. For memory the kernel doesn't
+	// manage that is uncached: every store is a bus write of its own. A mapping with a cache mode sets it for the whole
+	// object, so one page mapped here makes WindowServer's write-combined. virtio-gpu's is ordinary memory, cached as it is.
+	if (!d || hw.kind == kFBVirtio) return d;
+	IOMemoryMap *m = d->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache, 0, PAGE_SIZE);
+	static bool said;
+	if (!said) FB_LOG("screen memory handed out %s", m ? "write-combined" : "uncached: it could not be mapped write-combined");
+	said = true;
+	OSSafeReleaseNULL(m);
+	return d;
 }
 
 // What CoreDisplay asks about the mode while it sets up the display pipe ("Invalid end point size", spec 14): only
