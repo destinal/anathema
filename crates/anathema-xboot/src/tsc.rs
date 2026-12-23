@@ -19,10 +19,13 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::
 pub const LIMIT: i64 = 500;
 /// The boot processor and this many others.
 pub const MAX_OTHERS: usize = 511;
-/// Exchanges per processor; the quickest one counts.
+/// Exchanges per processor; the quickest one counts. More, up to MANY, while that one is still slower than SLOW: the
+/// host of a VM may have stopped one of the two for a while.
 const ROUNDS: u32 = 64;
+const MANY: u32 = 4096;
+const SLOW: i64 = 1000;
 /// How often the moved counters are measured again and corrected.
-const REFINE: u32 = 12;
+const REFINE: u32 = 200;
 
 /// The processor this runs on. Host tests put a simulated counter behind it.
 pub trait Cpu {
@@ -135,9 +138,10 @@ pub fn plan(cpus: &[Reading]) -> Vec<i64> {
 }
 
 /// Corrections for the counters that moved, against those that did not. Reading a counter and writing it back takes time
-/// that is then missing (thousands of ticks in a VM), and the correction would lose the same again: `lost` learns it per
-/// processor and is added on. A difference within the measuring error is left.
-pub fn refine(cpus: &[Reading], moved: &[bool], lost: &mut [i64]) -> Vec<i64> {
+/// that is then missing, and the correction would lose the same again: `lost` keeps what each write of a processor lost,
+/// and the middle one is added on. In a VM on a busy host it is thousands of ticks and varies, hence the middle and the
+/// many tries. A difference within the measuring error is left.
+pub fn refine(cpus: &[Reading], moved: &[bool], lost: &mut [Vec<i64>]) -> Vec<i64> {
     let still = || cpus.iter().zip(moved).filter(|(_, m)| !**m).map(|(c, _)| c.offset);
     let (Some(low), Some(high)) = (still().min(), still().max()) else { return alloc::vec![0; cpus.len()] };
     let aim = low + (high - low) / 2;
@@ -151,8 +155,14 @@ pub fn refine(cpus: &[Reading], moved: &[bool], lost: &mut [i64]) -> Vec<i64> {
             if !*m || missing.abs() <= c.unsure.max(sure) {
                 return 0;
             }
-            *lost += missing;
-            missing + *lost
+            let middle = |l: &Vec<i64>| l.get(l.len().saturating_sub(1) / 2).copied().unwrap_or(0);
+            let this = middle(lost) + missing;
+            lost.insert(lost.partition_point(|l| *l < this), this);
+            // 0 would mean "nothing to do", but a write that moves by 0 still loses its share
+            match missing + middle(lost) {
+                0 => 1,
+                d => d,
+            }
         })
         .collect()
 }
@@ -203,7 +213,10 @@ impl<'a, C: Cpu> Sync<'a, C> {
         let (apic, msr) = (self.mb.apic.load(Relaxed), self.mb.msr.load(Relaxed));
         let adjust = self.mb.has_msr.load(Relaxed).then_some(msr);
         let mut best = (0, i64::MAX);
-        for _ in 0..ROUNDS {
+        for n in 0..MANY {
+            if n >= ROUNDS && best.1 <= SLOW {
+                break;
+            }
             let (before, after) = self.ask(who, 0)?;
             let got = offset_of(before, self.mb.counter.load(Relaxed), after);
             if got.1 < best.1 {
@@ -255,7 +268,7 @@ impl<'a, C: Cpu> Sync<'a, C> {
             }
             let _ = if *d == 0 { writeln!(note) } else { writeln!(note, ", moved by {:+}", d) };
         }
-        let mut lost = alloc::vec![0; first.len()];
+        let mut lost = alloc::vec![Vec::new(); first.len()];
         let mut last = first;
         for _ in 0..REFINE {
             let Some(now) = self.shift(&moves).and_then(|_| self.measure_all(others)) else {
