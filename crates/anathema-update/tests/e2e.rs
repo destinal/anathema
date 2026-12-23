@@ -289,6 +289,46 @@ fn failure_injection_leaves_the_esp_untouched() {
     assert!(failed > 10);
 }
 
+/// An update that fails before it changed a file leaves the one before it as it was, and that one can still be undone. Only
+/// once the new files are written do its undo files go.
+#[test]
+fn a_failed_update_leaves_the_last_ones_undo() {
+    let mem0 = standard_image();
+    let before = snapshot(&mem0);
+    let (mut undone, mut n) = (0, 0);
+    loop {
+        let env = Env::new();
+        let mem = mem0.deep_clone();
+        let mut op = Opener::new(mem.clone());
+        let u = updater(&env, &op);
+        assert_eq!(u.apply(&stage(&env, "0.2.0", None)), Outcome::Done);
+        assert_eq!(u.confirm(), Outcome::Done);
+        let first = snapshot(&mem);
+        assert!(first.keys().any(|k| k.ends_with(".prev")));
+        op.fail_at = Some(op.writes.load(Ordering::SeqCst) + n);
+        assert_eq!(updater(&env, &op).apply(&stage(&env, "0.3.0", None)), Outcome::Failed, "write {n}");
+        if !env.status()["message"].as_str().unwrap().contains("Nothing was changed") {
+            break;
+        }
+        op.fail_at = None;
+        let left = snapshot(&mem);
+        assert!(!left.keys().any(|k| k.ends_with(".new") || k.ends_with("update-pending")), "write {n}: {:?}", left.keys());
+        let u = updater(&env, &op);
+        if left == first {
+            assert_eq!(u.rollback(), Outcome::Done, "write {n}: {}", env.status()["message"]);
+            assert_eq!((snapshot(&mem), env.install()["system"].as_str()), (before.clone(), Some("0.1.0")), "write {n}");
+            undone += 1;
+        } else {
+            // its undo files were being replaced: all of an update is undone or nothing
+            assert!(undone > 5, "write {n}: the undo files went before the new files were written: {:?}", left.keys());
+            assert_eq!(u.rollback(), Outcome::Failed, "write {n}");
+            assert_eq!((snapshot(&mem), env.install()["system"].as_str()), (left, Some("0.2.0")), "write {n}");
+        }
+        n += 4;
+    }
+    assert!(undone > 5, "{undone} of {n}");
+}
+
 /// A wrong read-back (flaky storage) after the swap restores the old files.
 #[test]
 fn swap_failure_message_mentions_restore() {

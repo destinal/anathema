@@ -25,11 +25,11 @@ pub(crate) const PENDING: &str = "anathema/update-pending";
 pub(crate) const KEXT_COLLECTION: &str = "anathema/xkc.bin";
 /// written by the loader after it put the old files back (anathema-xboot update.rs)
 const ROLLED_BACK: &str = "anathema/update-rolled-back";
+/// "undoing" in the record: not the user's undo, but an update that was not installed whole
+const CUT: &str = "cut";
 /// The pending file of the last good update, kept beside its `.prev` files: the loader goes back to them when it finds
 /// the kext collection damaged later on (anathema-xboot update.rs).
 const UNDO: &str = "anathema/update-undo";
-/// "undoing" in the record: not the user's undo, but an update that was not installed whole
-const CUT: &str = "cut";
 pub(crate) const SPOOL_MAX: u64 = 64 * 1024;
 
 pub struct Updater<'a> {
@@ -490,7 +490,7 @@ impl<'a> Updater<'a> {
         });
         if let Err(e) = r {
             self.log(&format!("apply error: {e}"));
-            let restored = if swap_started { self.restore(&m.version, &targets, &mut || ()) } else { self.drop_undo(&targets) };
+            let restored = if swap_started { self.restore(&m.version, &targets, &mut || ()) } else { self.drop_new(&targets) };
             if restored.is_ok() {
                 // nothing is pending any more, so this drops the plan
                 if let Err(e) = self.settle_programs() {
@@ -646,12 +646,24 @@ impl<'a> Updater<'a> {
 
     /// The record that there is something to undo goes first, then the undo files.
     fn drop_undo(&self, targets: &[Target]) -> Result<(), String> {
+        self.drop_files(targets, true, |t| vec![t.prev(), t.absent(), t.prev_new(), t.new_()])
+    }
+
+    /// What an update that changed no file yet has written. The undo files are still the last update's, which can go
+    /// on being undone.
+    fn drop_new(&self, targets: &[Target]) -> Result<(), String> {
+        self.drop_files(targets, false, |t| vec![t.prev_new(), t.new_()])
+    }
+
+    fn drop_files(&self, targets: &[Target], undo: bool, which: fn(&Target) -> Vec<String>) -> Result<(), String> {
         let fs = open_fs(self.esp)?;
         let root = fs.root_dir();
         remove_if(&root, PENDING)?;
-        remove_if(&root, UNDO)?;
+        if undo {
+            remove_if(&root, UNDO)?;
+        }
         for t in targets {
-            for f in [t.prev(), t.absent(), t.prev_new(), t.new_()] {
+            for f in which(t) {
                 remove_if(&root, &f)?;
             }
         }
