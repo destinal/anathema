@@ -2,6 +2,7 @@
 #pragma once
 #include "hgt.h"
 void hswAccelUse(Hgt *h, uint16_t device);              // the running engine, nullptr: it is going away. With the lock held
+bool hswRefused();                                      // is the calling program, or its user, out because of stopped jobs?
 HgtOwner hswSelf();                                     // the calling program
 enum { HSW_STAYS, HSW_CALLED, HSW_GOES };                // CALLED: a signal that ends most programs waits for this call to return; it may also have a handler
 int hswLeaving();                                       // does the calling program end?

@@ -29,6 +29,7 @@ static int err(int e)
 }
 
 void hswAccelUse(Hgt *h, uint16_t device) { if (H && !h) stuck = stuck || H->stuck; H = h; devId = device; gen++; }
+bool hswRefused() { const HgtOwner o = hswSelf(); Locked l; return H && H->up && !H->lost && hgtBanned(H, o); }
 void hswAccelDone() { if (notify) notify(); }
 
 int nvc_accel_ready(void) { Locked l; return H && H->up && !H->lost; }

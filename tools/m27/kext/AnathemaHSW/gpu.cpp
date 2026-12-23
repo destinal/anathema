@@ -10,6 +10,7 @@
 #include "../NVClean/src/kext/scantwin.h"
 #include "../NVClean/src/accel.h"
 #include "gpu.h"
+#include "accel_hsw.h"
 
 // ---- what NVClean's files ask of its OS layer (mk.h)
 void mk_log(const char *f, ...) { char b[256]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); IOLog("AnathemaHSW: %s\n", b); }
@@ -48,6 +49,7 @@ public:
 	IOReturn newUserClient(task_t task, void *id, UInt32 type, OSDictionary *p, IOUserClient **out) override
 	{
 		if (kauth_cred_getuid(kauth_cred_get()) != 0) return kIOReturnNotPrivileged;
+		if (hswRefused()) return kIOReturnNotPermitted;        // 0xe00002e2, for nothing else: too many of its jobs were stopped (README)
 		return HSWGpuBase::newUserClient(task, id, type, p, out);
 	}
 };

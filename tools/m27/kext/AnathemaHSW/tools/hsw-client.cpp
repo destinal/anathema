@@ -63,7 +63,7 @@ static int begin()
 {
 	io_object_t s = IOServiceGetMatchingService(0, IOServiceMatching(service)); uint64_t zero = 0;
 	if (!s) { printf("no %s\n", service); return 2; }
-	if (uint32_t e = (uint32_t)IOServiceOpen(s, mach_task_self(), AGPU_CLIENT_TYPE, &C)) { printf("open: 0x%x\n", e); return 3; }
+	if (uint32_t e = (uint32_t)IOServiceOpen(s, mach_task_self(), AGPU_CLIENT_TYPE, &C)) { printf("open: 0x%x%s\n", e, e == 0xe00002e2 ? ": refused, as too many jobs of this program or user were stopped" : ""); return 3; }
 	if (service[0] == 'A') {
 	agpu_vm_init vi = {1ull << 30, 1 << 20}; MUST(call(AGPU_VM_INIT, &vi, sizeof vi));
 	agpu_channel_alloc ca; memset(&ca, 0, sizeof ca); ca.tt_ctxdma_handle = AGPU_ENGINE_RUNLIST_GR; MUST(call(AGPU_CHANNEL_ALLOC, &ca, sizeof ca, &ca, sizeof ca));
@@ -248,7 +248,7 @@ static int client(double seconds)
 {
 	io_object_t s = IOServiceGetMatchingService(0, IOServiceMatching("AnathemaHSWGPU"));
 	if (!s) { printf("no AnathemaHSWGPU\n"); return 2; }
-	MUST(IOServiceOpen(s, mach_task_self(), AGPU_CLIENT_TYPE, &C));
+	if (uint32_t e = (uint32_t)IOServiceOpen(s, mach_task_self(), AGPU_CLIENT_TYPE, &C)) { printf("client %d: open: 0x%x%s\n", me, e, e == 0xe00002e2 ? ": refused, as too many jobs of this program or user were stopped" : ""); return 3; }
 	uint64_t p = AGPU_PARAM_PCI_DEVICE, dev = 0, sync = 0, zero = 0;
 	MUST(call(AGPU_GETPARAM, nullptr, 0, nullptr, 0, &p, 1, &dev, 1));
 	agpu_vm_init vi = {1ull << 30, 1 << 20}; MUST(call(AGPU_VM_INIT, &vi, sizeof vi));
