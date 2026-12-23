@@ -706,7 +706,8 @@ bool agpu_is_ram(uint64_t phys);
 extern "C" kern_return_t mach_vm_region(vm_map_t, mach_vm_address_t *, mach_vm_size_t *, vm_region_flavor_t, vm_region_info_t, mach_msg_type_number_t *, mach_port_t *);
 extern "C" vm_map_t kernel_map;
 
-// Is all of it memory that no pager stands behind? A file's pages are not for the GPU: the kernel tells by the CPU's page tables
+// Is all of it memory that no pager stands behind? Pages of a file itself are not for the GPU (a private mapping of one passes once
+// the program has written every page of it: those are copies of its own by then): the kernel tells by the CPU's page tables
 // that a program's code was changed, and it lets nobody delete a file whose pages are held. Nor is what a driver shows by physical
 // address, whose owner can't release it then. Asked about the kernel's own mapping of md, as another thread of the program could
 // change what is at its addresses between this and prepare().
