@@ -46,7 +46,8 @@ void clock_get_calendar_microtime(unsigned long *s, unsigned int *u) { *s = 1766
 /* ---- what else policy.c refers to */
 const unsigned char anx_apple_roots[1];
 const unsigned int anx_apple_roots_len;
-const struct anx_tc_room anx_tc_room;
+const unsigned char anx_tc_slot[1];
+const unsigned int anx_tc_slot_size = sizeof anx_tc_slot;
 int anx_rules_platform_mark;
 int anx_amfi_take_over(void) { return 0; }
 void anx_qtn_register(void) {}
@@ -120,6 +121,27 @@ int main(int argc, char **argv) {
     hook(dir, cases, "devid_private", EPERM, 0, "com.apple.private.tcc.allow");
     hook(dir, cases, "devid_restricted", EPERM, 0, "com.apple.developer.web-browser");
     hook(dir, cases, "devid_signing_identifier", 0, 6, 0);
+    /* no platform mark (no list, or a damaged one): Apple's own daemons hold these keys too, so nobody is refused */
+    hook(dir, cases, "adhoc_private", 0, 0, 0);
+    anx_rules_platform_mark = 1;
+    hook(dir, cases, "adhoc", 0, 0, 0);
+    hook(dir, cases, "adhoc_unrestricted", 0, 0, 0);
+    hook(dir, cases, "adhoc_private", EPERM, 0, "claims the platform-only entitlement com.apple.private.tcc.allow");
+    hook(dir, cases, "devid_private", EPERM, 0, "claims the platform-only entitlement com.apple.private.tcc.allow");
+    hook(dir, cases, "devid_restricted", EPERM, 0, "com.apple.developer.web-browser");
+    hook(dir, cases, "devid_signing_identifier", 0, 6, 0);
+    hook(dir, cases, "devid_ok", 0, 6, 0);
+    no_memory = 1; /* code whose entitlements nobody could read does not run */
+    hook(dir, cases, "adhoc_unrestricted", ENOMEM, 0, "no memory");
+    hook(dir, cases, "adhoc", 0, 0, 0);
+    no_memory = 0;
+    no_data = 1;
+    hook(dir, cases, "adhoc_private", EPERM, 0, 0);
+    no_data = 0;
+    anx_ent_refuse = 0; /* only logs */
+    hook(dir, cases, "adhoc_private", 0, 0, 0);
+    anx_ent_refuse = 1;
+    anx_rules_platform_mark = 0;
     no_memory = 1;
     hook(dir, cases, "devid_ok", ENOMEM, 0, "no memory");
     hook(dir, cases, "adhoc", 0, 0, 0);
