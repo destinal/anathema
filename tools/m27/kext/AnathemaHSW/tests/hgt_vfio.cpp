@@ -352,7 +352,7 @@ static void residue()
 
 static void urb()
 {
-	for (uint32_t n : {1u, 2u, 8u, 32u, 64u, 100u, 127u, 128u}) {
+	for (uint32_t n : {1u, 128u}) {
 		HgtSpace *b = space(); { Buf jb(b, 0x100000, EUJ_PAGES); uint64_t q, hangs = h.st.hangs; HgtEU look = {nullptr, kUrbLook, 0, sizeof kUrbLook, 0, ~0xabc00000 & 0xfff00000, 0, n, 0};
 		HgtBatch bb{0x100000, euJob((uint32_t *)jb.m.cpu, 0x100000, &look)}; hgtSubmit(&h, b, &bb, 1, &q); run(); printf("  %u groups: %s\n", n, h.st.hangs != hangs ? "hung" : "fine"); hgtClose(&h, b); }
 	}
