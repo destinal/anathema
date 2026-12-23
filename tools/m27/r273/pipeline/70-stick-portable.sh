@@ -266,15 +266,18 @@ if [ "${M27_NET_RE:-0}" = 1 ]; then
   log "AnathemaRE ($KEXT_BUILD build)"; kext_build AnathemaRE
   NET_ROOTS="$NET_ROOTS net.summyt.anathema.re"
 fi
-# M27_NET_RGE=1 (experimental, needs M27_NET=1; tested only on QEMU's rtl8125 model): AnathemaRGE, a port of OpenBSD's
-# rge(4) for the Realtek RTL8125A/B/D. Realtek's MAC and PHY microcode is compiled in: kext/AnathemaRGE/fetch_firmware.py
-# downloads OpenBSD's rgemcode.h at a pinned revision (hash checked; RGE_MCODE=path for a local copy) when the kext is
-# built, and Realtek's notice is copied next to the stick. The RTL8125CP is left to Apple's AppleEthernetRL, which
-# M27_NET=1 already carries.
-if [ "${M27_NET_RGE:-0}" = 1 ]; then
-  [ "${M27_NET:-0}" = 1 ] || die "M27_NET_RGE=1 needs M27_NET=1 (AnathemaRGE sits on IONetworkingFamily)"
+# AnathemaRGE, a port of OpenBSD's rge(4) for the Realtek RTL8125A/B/BP/D and RTL8126 (one real
+# RTL8125B board at 1 Gbit, the rest on QEMU's rtl8125 model). On every M27_NET=1 stick: Apple's AppleEthernetRL matches those chips too but refuses every revision except the
+# RTL8125CP, so without this one they have no en0. AnathemaRGE's probe reads the revision and leaves the CP to Apple's.
+# Realtek's MAC and PHY microcode is compiled in: kext/AnathemaRGE/fetch_firmware.py downloads OpenBSD's rgemcode.h at a
+# pinned revision (hash checked; RGE_MCODE=path for a local copy) when the kext is built, and Realtek's notice is copied
+# next to the stick. M27_NET_RGE=0 leaves it out.
+if [ "${M27_NET:-0}" != 1 ]; then
+  [ "${M27_NET_RGE:-0}" != 1 ] || die "M27_NET_RGE=1 needs M27_NET=1 (AnathemaRGE sits on IONetworkingFamily)"
+elif [ "${M27_NET_RGE:-1}" = 1 ]; then
   log "AnathemaRGE ($KEXT_BUILD build)"; kext_build AnathemaRGE
   cp "$S/AnathemaRGE_src/rge-license" "$S/LICENCE.rge_firmware"
+  grep -q 'Realtek Semiconductor' "$S/LICENCE.rge_firmware" || die "no Realtek notice for AnathemaRGE's microcode (rge-license)"
   NET_ROOTS="$NET_ROOTS net.summyt.anathema.rge"
 fi
 # M27_NET_IX=1 (experimental, needs M27_NET=1; tested only on QEMU's emulated X550/X540/82599, no real card yet): AnathemaIX,
