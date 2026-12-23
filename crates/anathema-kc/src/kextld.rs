@@ -220,13 +220,35 @@ struct Global {
     weak: bool,
 }
 
+/// Fixed segment sizes for a kext that test tools replace in a running system (tools/m27/test/kextswap): every build
+/// linked for the same slot has its segments at the same addresses and `_kmod_info` at the start of `__DATA`.
+pub type Slot = Vec<(String, u64)>;
+
+/// `__TEXT=0x40000,__DATA=0x20000`
+pub fn parse_slot(s: &str) -> Result<Slot> {
+    s.split(',')
+        .map(|p| {
+            let (n, v) = p.split_once('=').with_context(|| format!("slot {p}: want SEGMENT=SIZE"))?;
+            let v = u64::from_str_radix(v.trim_start_matches("0x"), 16).with_context(|| format!("slot {p}: size is not hex"))?;
+            if v == 0 || v % PAGE != 0 {
+                bail!("slot {p}: size is not a multiple of {PAGE:#x}");
+            }
+            Ok((n.to_string(), v))
+        })
+        .collect()
+}
+
 pub fn link_files(paths: &[String]) -> Result<(Vec<u8>, Report)> {
+    link_files_slot(paths, None)
+}
+
+pub fn link_files_slot(paths: &[String], slot: Option<&Slot>) -> Result<(Vec<u8>, Report)> {
     let mut objs = Vec::new();
     for p in paths {
         let d = std::fs::read(p).with_context(|| format!("reading {p}"))?;
         objs.push(Obj::parse(p, d)?);
     }
-    link(objs)
+    link(objs, slot)
 }
 
 pub fn link_objects(inputs: Vec<(String, Vec<u8>)>) -> Result<(Vec<u8>, Report)> {
@@ -234,10 +256,19 @@ pub fn link_objects(inputs: Vec<(String, Vec<u8>)>) -> Result<(Vec<u8>, Report)>
     for (p, d) in inputs {
         objs.push(Obj::parse(&p, d)?);
     }
-    link(objs)
+    link(objs, None)
 }
 
-fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
+fn link(mut objs: Vec<Obj>, slot: Option<&Slot>) -> Result<(Vec<u8>, Report)> {
+    if slot.is_some() {
+        // the kernel keeps the address of kmod_info: the object that defines it goes first
+        let i = objs
+            .iter()
+            .position(|o| o.syms.iter().any(|s| s.name == "_kmod_info" && s.n_type & N_TYPE == N_SECT))
+            .context("slot: no object defines _kmod_info")?;
+        let o = objs.remove(i);
+        objs.insert(0, o);
+    }
     // ---- globals: strong beats weak (C++ inline functions and vtables come weak from every object), two strong
     // definitions are an error. Tentative definitions (commons) are kept apart.
     let mut globals: HashMap<String, Global> = HashMap::new();
@@ -424,8 +455,9 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
             "__DATA" => DATA_ORDER,
             _ => &[],
         };
-        let class = if is_zerofill(o.flags) { 3 } else if o.name == "__got" && o.seg == "__DATA" { 2 } else if order.contains(&o.name.as_str()) { 0 } else { 1 };
-        (seg, class, order.iter().position(|n| *n == o.name).unwrap_or(usize::MAX))
+        let class = if slot.is_some() && o.seg == "__DATA" && o.name == "__data" { 0 } else if is_zerofill(o.flags) { 3 } else if o.name == "__got" && o.seg == "__DATA" { 2 } else if order.contains(&o.name.as_str()) { 0 } else { 1 };
+        let first = slot.is_some() && o.seg == "__DATA" && o.name == "__data";
+        (seg, class, if first { 0 } else { order.iter().position(|n| *n == o.name).map_or(usize::MAX, |i| i + 1) })
     };
     let mut order: Vec<usize> = (0..outs.len()).collect();
     order.sort_by_key(|&i| (rank(&outs[i]), i));
@@ -454,7 +486,14 @@ fn link(objs: Vec<Obj>) -> Result<(Vec<u8>, Report)> {
             }
             members.push(i);
         }
-        let vmsize = align(cur - vm, PAGE).max(PAGE);
+        let mut vmsize = align(cur - vm, PAGE).max(PAGE);
+        if let Some(slot) = slot {
+            let (_, size) = slot.iter().find(|(n, _)| n == sname).with_context(|| format!("slot: no size given for {sname}"))?;
+            if vmsize > *size {
+                bail!("slot: {sname} needs {vmsize:#x} bytes, the slot has {size:#x}");
+            }
+            vmsize = *size;
+        }
         seg_layout.push((sname.clone(), vm, vmsize, align(file_end - vm, PAGE), members));
         cur = vm + vmsize;
     }
