@@ -7,7 +7,7 @@
 //!   is further off than tsc::LIMIT. The boot processor goes past: the kernel's time is based on its counter.
 //! - `delay_for_interval`: the starting processor waits for the new one in steps of 100 us (`mp_wait_for_cpu_up`),
 //!   all others stand still meanwhile. If a new processor has asked, answer it until it is satisfied, then wait on.
-//! If nobody answers within `limit` ticks, the new processor leaves its counter as it is.
+//! If nobody answers within `limit` ticks, the new processor leaves its counter as it is, and so do all later ones.
 //!
 //! The kernel then prints its own "TSC sync for cpu N" with what is left. No firmware services are needed.
 
@@ -55,6 +55,8 @@ core::arch::global_asm!(
     "shr ebx, 24",
     "cmp ebx, dword ptr [rip + anx_tscsync_boot]",
     "je 39f",
+    "cmp dword ptr [rip + 85f], 0", // nobody answered an earlier one
+    "jne 39f",
     "push rbp",
     "push r12",
     "push r13",
@@ -82,7 +84,8 @@ core::arch::global_asm!(
     "sub rax, r10",
     "cmp rax, qword ptr [rip + anx_tscsync_limit]",
     "jb 32b",
-    "jmp 38f", // nobody answers: leave the counter as it is
+    "mov dword ptr [rip + 85f], 1", // nobody answers: leave the counter as it is, and don't make the others wait
+    "jmp 38f",
     "33: mov r11, qword ptr [rip + 84f]",
     "lfence",
     "rdtsc",
@@ -156,6 +159,7 @@ core::arch::global_asm!(
     ".byte 0xe9", // on to the moved start of cpu_syscall_init; its argument is still in rdi
     "anx_tscsync_j2: .long 0",
     ".balign 64",
+    "85: .long 0", // 1: a processor asked in vain
     "80: .long 1", // 1: the new processor is satisfied
     "anx_tscsync_boot: .long 0", // the boot processor's APIC id as CPUID leaf 1 gives it
     ".balign 64",
