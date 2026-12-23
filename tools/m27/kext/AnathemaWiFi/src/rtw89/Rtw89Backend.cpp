@@ -136,7 +136,7 @@ private:
 	bool osUp = false, probed = false;
 	volatile bool up = false, awaitRadio = false;
 	IONotifier *sleepWake = nullptr;
-	uint64_t polledAt = 0;
+	uint64_t polledAt = 0, sayAt = 0;                       /* 30 s after the link came up: how it does */
 	bool slept = false;                                     /* went to sleep with the card in use */
 
 	/* under the card lock: the notes being written; the others are the interrupt thread's */
@@ -737,6 +737,7 @@ int Rtw89Backend::doScan(const WiFiScanRequest &q)
 		return kWiFiOK;                 /* only channels that are not allowed */
 	struct rtw_sta_scan s = { q.channels, q.nChannels, q.ssid, q.ssidLen, q.passive };
 	clearEvents(EV_SCAN_DONE);
+	uint64_t t0 = nowMs();
 	scanning = true;
 	r = rtw_sta_scan(&s);
 	if (r) {
@@ -755,6 +756,18 @@ int Rtw89Backend::doScan(const WiFiScanRequest &q)
 		}
 	}
 	scanning = false;
+	/* (counts only: names and addresses of networks have no place in the log) */
+	int seen = 0, five = 0, best = -128;
+	for (int i = 0; i < kMaxScan; i++)
+		if (bss[i].valid && bss[i].seenAt >= t0) {
+			seen++;
+			five += bss[i].r.band == kWiFiBand5GHz;
+			best = bss[i].r.rssi > best ? bss[i].r.rssi : best;
+		}
+	if (seen)
+		LOG("scan: %d networks, %d of them on 5 GHz, strongest %d dBm", seen, five, best);
+	else
+		LOG("scan: no network");
 	return got & EV_SCAN_DONE ? wifiErr(scanError == -125 ? 0 : scanError) : got ? kWiFiErrIO : kWiFiErrTimeout;
 }
 
@@ -787,6 +800,7 @@ void Rtw89Backend::setLink(uint32_t state, int reason)
 	linkState = state;
 	if (state == kLinkKeying)
 		keyingSince = nowMs();
+	sayAt = state == kLinkUp ? nowMs() + 30000 : 0;
 	client->wifiLinkChanged(state, reason);
 }
 
@@ -1206,6 +1220,15 @@ void Rtw89Backend::ctlLoop()
 		}
 		if (nowMs() - polledAt >= 1000) {
 			polledAt = nowMs();
+			if (sayAt && polledAt >= sayAt && linkState == kLinkUp) {
+				struct rtw_sta_state s;
+				sayAt = 0;
+				rtw_sta_get(&s);
+				LOG("after 30 s: channel %u, %u MHz wide, %d dBm, sending at %u.%u Mbit/s; since its start %llu frames sent, %llu of them without "
+				    "an answer; %llu received, %llu dropped, %llu replayed; %llu beacons", cur->r.channel, s.width_mhz,
+				    s.signal, s.tx_rate_100k / 10, s.tx_rate_100k % 10, s.tx_ok + s.tx_fail, s.tx_fail, s.rx_frames,
+				    s.rx_dropped, s.rx_replayed, s.beacons);
+			}
 			rtw_sta_poll();                 /* (a firmware found dead is an EV_FW_ERROR: next time round) */
 		}
 		if (got & EV_FW_ERROR) {
