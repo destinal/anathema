@@ -70,6 +70,7 @@ void hswSleepMs(uint32_t ms) { IOSleep(ms); }
 int hswLeaving()
 {
 	proc_t p = proc_self();
+	if (!p) return HSW_GOES;                                // xnu gives none any more once another thread has begun the exit, and releasing none is a panic (leave, 2026-12-23)
 	const bool exits = proc_exiting(p);
 	proc_rele(p);
 	if (exits || proc_issignal(proc_selfpid(), sigmask(SIGKILL))) return HSW_GOES;
@@ -85,6 +86,7 @@ HgtOwner hswSelf()
 {
 	HgtOwner o = {(uint32_t)proc_selfpid(), kauth_cred_getruid(kauth_cred_get()), {}};      // the real user: who started a set-uid program answers for it
 	proc_t p = proc_self();
+	if (!p) return o;                                       // it exits already, see hswLeaving()
 	if (const uint8_t *hash = cs_get_cdhash(p)) memcpy(o.code, hash, sizeof o.code);
 	else if (vnode_t v = proc_getexecutablevnode(p)) {      // not signed: its file, by number
 		struct vnode_attr a;

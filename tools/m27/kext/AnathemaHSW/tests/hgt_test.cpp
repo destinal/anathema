@@ -354,7 +354,8 @@ int main(int argc, char **)
 		  CHECK(got >= 3 && got < 10);
 		  uint32_t pages = 0; for (uint8_t u : h->copyUsed) pages += u; CHECK(pages <= HGT_USER_COPY && pages > HGT_USER_COPY / 2);
 		  v1.store(0x400000, 7); CHECK(!v1.go(&q)); uint64_t t0 = r.s.t; for (int i = 0; i < 50000 && d.p()[0] != 7; i++) { hgtPump(h); r.s.t += 100000; }
-		  if (v) printf("  the desktop's job behind the copies of others: %lu ms\n", (r.s.t - t0) / 1000000); CHECK(r.s.t - t0 < 1700000000);                       // the job that ran, not the others
+		  if (v) printf("  the desktop's job behind the copies of others: %lu ms\n", (r.s.t - t0) / 1000000);
+		  CHECK(r.s.t - t0 < 1700000000);                       // the job that ran, not the others
 		  r.run(); uint32_t jobs = 1; HgtSpace *s = all[0]; b[0]->at = (uint32_t)(copyGroups(b[0]->p(), 0x20000, 0, 200) - b[0]->p()); CHECK(!b[0]->go(&q)); while (jobs < 1000 && !(e = (b[0]->put({MI(OP_BATCH_END, 0), 0}), b[0]->go(&q)))) jobs++;
 		  CHECK(e == HGT_EFULL && jobs == HGT_OWN_JOBS && !s->wantedAt); }
 		r.run(); CHECK(!hgtLeftovers(h));
