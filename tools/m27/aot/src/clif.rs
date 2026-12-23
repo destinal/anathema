@@ -1087,10 +1087,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     // ---- control flow helpers
 
     fn label(&mut self, a: u64) -> Block {
-        if let Some(i) = &self.inside {
-            if self.regions[i.at].head == a {
-                return i.head;
-            }
+        if self.inside.is_some() && !self.leaves(a) {
+            let i = self.inside.as_mut().unwrap();
+            return *i.blocks.entry(a).or_insert_with(|| self.b.create_block());
         }
         *self.labels.entry(a).or_insert_with(|| self.b.create_block())
     }
@@ -2846,7 +2845,8 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     self.fell(pv);
                 }
             }
-            if let Some(&blk) = self.labels.get(&a) {
+            if self.labels.contains_key(&a) {
+                let blk = self.label(a);
                 self.switch_to(blk);
             }
             if let Ok(k) = self.regions.binary_search_by_key(&a, |r| r.head) {

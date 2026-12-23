@@ -10,6 +10,8 @@ use std::collections::BTreeSet;
 pub(super) struct Region {
     pub head: u64,
     pub last: u64,
+    /// labels behind the head that code outside jumps to (compilers start many loops at their test, in the middle)
+    pub entered: Vec<u64>,
     /// integer and vector registers it writes: stored where it is left (made larger when lifting finds more)
     pub wmask: u64,
     pub vwrite: u32,
@@ -18,8 +20,8 @@ pub(super) struct Region {
 /// The state of the unit around the region that is being lifted
 pub(super) struct Inside {
     pub at: usize,
-    /// the head's block for branches from inside; the label's own one loads the registers first
-    pub head: Block,
+    /// its labels' blocks for branches from inside; the ones the labels stand for elsewhere load the registers first
+    pub blocks: HashMap<u64, Block>,
     outer: (u64, u64, u32, u32, u32, u32),
 }
 
@@ -90,14 +92,12 @@ pub(super) fn regions(lf: &Lifter, n: &Names, u: &Unit) -> Vec<Region> {
         if out.iter().any(|r| head <= r.last && last >= r.head)
             || bad.range(head..=last).next().is_some()
             || gap.range(head..last).next().is_some()
-            || other.range(head + 4..=last).next().is_some()
         {
             continue;
         }
+        let mut entered: BTreeSet<u64> = other.range(head + 4..=last).copied().collect();
         let i = from.partition_point(|&(_, t)| t <= head);
-        if from[i..].iter().take_while(|&&(_, t)| t <= last).any(|&(a, _)| a < head || a > last) {
-            continue;
-        }
+        entered.extend(from[i..].iter().take_while(|&&(_, t)| t <= last).filter(|&&(a, _)| a < head || a > last).map(|&(_, t)| t));
         let (mut wmask, mut vwrite) = (0u64, 0u32);
         for a in u.addrs[u.addrs.partition_point(|&a| a < head)..].iter().take_while(|&&a| a <= last) {
             let (word, ins) = &p.insns[a];
@@ -110,7 +110,7 @@ pub(super) fn regions(lf: &Lifter, n: &Names, u: &Unit) -> Vec<Region> {
             }
             vwrite |= vector_writes(*word, ins);
         }
-        out.push(Region { head, last, wmask, vwrite });
+        out.push(Region { head, last, entered: entered.into_iter().collect(), wmask, vwrite });
     }
     out.sort_by_key(|r| r.head);
     out
@@ -128,9 +128,18 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.clean.clear();
         self.vclean.clear();
         self.reload();
-        let head = self.b.create_block();
-        self.inside = Some(Inside { at, head, outer });
-        self.switch_to(head);
+        self.inside = Some(Inside { at, blocks: HashMap::new(), outer });
+        let head = self.label(r.head);
+        self.b.ins().jump(head, &[]);
+        for a in r.entered {
+            let from_outside = self.labels[&a];
+            self.b.switch_to_block(from_outside);
+            self.reload();
+            let blk = self.label(a);
+            self.b.ins().jump(blk, &[]);
+        }
+        self.b.switch_to_block(head);
+        self.fresh();
     }
     /// After a region's last instruction
     pub(super) fn leave_region(&mut self) {
