@@ -227,7 +227,7 @@ impl Backend {
                 let sh = s2.clone();
                 // here and not in the thread: the login typed for this installation may already be the next command
                 if matches!(cmd, Cmd::InstallStart { .. }) {
-                    *sh.account.lock().unwrap() = None;
+                    *sh.account.lock().unwrap() = Given::Nothing;
                 }
                 let name = match &cmd {
                     Cmd::InstallStart { .. } | Cmd::InstallRetry | Cmd::CarryOn(..) => "install",

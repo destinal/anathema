@@ -144,7 +144,7 @@ impl App {
         w::rule(ui);
         let stages = crate::backend::fresh_stages(self.snap.media.is_some());
         let done = stages.iter().filter(|s| r.done.iter().any(|(id, _)| id == s.id)).count();
-        let rest = if r.finishing { "Only the last step is missing. It takes a few seconds.".to_string() } else { format!("{done} of {} steps {} done. The rest usually takes {}.", stages.len(), if done == 1 { "is" } else { "are" }, human_duration(Estimator::typical_after(self.snap.hw.cpus, &r.done))) };
+        let rest = if r.finishing { "Only the last step is missing. It takes a few seconds.".to_string() } else { format!("{done} of {} steps {} done. The rest usually takes {}.", stages.len(), if done == 1 { "is" } else { "are" }, human_duration(crate::eta::Estimator::typical_after(self.snap.hw.cpus, &r.done))) };
         w::text(ui, Type::SysLabelBold, INK, rest);
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;

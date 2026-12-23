@@ -4,7 +4,7 @@
 use super::disks::{self, part_name};
 use crate::efi;
 use crate::gpt::{self, *};
-use crate::login::{self, Login};
+use crate::login::Login;
 use crate::model::*;
 use crate::platform::{DriveError, Note, Target};
 use crate::record::{self, Record};
@@ -1574,6 +1574,7 @@ fn vendor_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::login;
 
     /// A cut while the loader gets its name leaves the waiting copy, and a part of the new one: both files are whole in
     /// the end, also when the cut came after it.

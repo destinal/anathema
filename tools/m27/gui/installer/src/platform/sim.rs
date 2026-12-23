@@ -342,7 +342,7 @@ impl Sim {
         let text = |s: &str| if account { s.to_string() } else { String::new() };
         let r = Record {
             format: crate::record::FORMAT, installer: self.versions().id(), macos_build: BUILD.into(), serial: d.serial.clone(), model: d.model.clone(), size: d.size, tables: vec!["now".into()],
-            unique: [[1; 16], [2; 16], [3; 16]], numbers: [1, 2, 3], layout: layout_with(d.size, None).unwrap(), place: Place::Whole, license: Sha256::digest(LICENCE.as_bytes()).iter().map(|b| format!("{b:02x}")).collect(), keyboard: text("gb"), user: text("ada"), full_name: text("Ada Lovelace"),
+            unique: [[1; 16], [2; 16], [3; 16]], numbers: [1, 2, 3], layout: layout_with(d.size, None).unwrap(), place: Place::Whole, license: Sha256::digest(LICENCE.as_bytes()).iter().map(|b| format!("{b:02x}")).collect(), start: Start::default(), keyboard: text("gb"), user: text("ada"), full_name: text("Ada Lovelace"),
             account, done, at: at.into(), tries: if self.sc.resume == "failing" { 3 } else { 1 }, finishing: at == "write",
             login: (at == "write").then(|| crate::login::Place { file: (4096, 500), salt: 20, entropy: 100, sum: String::new() }),
         };
