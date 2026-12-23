@@ -387,6 +387,41 @@ int main(int argc, char **)
 		for (HgtSpace *s : {a[0], a[1], b}) hgtClose(h, s);
 		hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 	}
+	{   // reviewer's fourth look: many processes of one user don't get more than one does, and their long jobs, each now and then, don't hold another user back: pictures of 5 and 60 ms
+		for (uint32_t uid : {88u, 502u}) for (uint32_t mine : {5000u, 60000u}) {
+			enum { N = 32 }; Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; const uint32_t theirs = mine == 5000 ? 48000 : 60000; std::vector<HgtSpace *> a; std::vector<std::unique_ptr<Buf>> c, k;
+			HgtSpace *d = hgtOpen(h, &e, {1, uid, {1}}); for (uint32_t i = 0; i < N; i++) a.push_back(hgtOpen(h, &e, {100 + i, 501, {(uint8_t)(i + 2)}}));
+			{ Buf cd(r, d, 0x10000, 1), kd(r, d, 0x20000, 1); spinPage(kd.p(), mine);
+			  for (HgtSpace *s : a) { c.emplace_back(new Buf(r, s, 0x10000, 1)); k.emplace_back(new Buf(r, s, 0x20000, 1)); spinPage(k.back()->p(), theirs); }
+			  auto go = [&](Buf &x) { x.at = (uint32_t)(copyGroups(x.p(), 0x20000, 0, 200) - x.p()); CHECK(!x.go(&q)); };
+			  const uint64_t t0 = r.s.t; uint64_t sent = 0, worst = 0, frames = 0; uint32_t turn = 0;
+			  while (r.s.t - t0 < 20000000000ull) {
+				if (d->submitted == d->completed && r.s.t - sent > 16000000) { go(cd); sent = r.s.t; frames++; } else if (d->submitted != d->completed && r.s.t - sent > worst) worst = r.s.t - sent;
+				if (mine == 5000) { for (uint32_t i = 0; i < N; i++) if (a[i]->submitted == a[i]->completed) go(*c[i]); }
+				else { uint32_t busy = 0; for (HgtSpace *s : a) busy += s->submitted != s->completed; if (busy < 2 && a[turn]->submitted == a[turn]->completed) go(*c[turn]); if (busy < 2) turn = (turn + 1) % N; }
+				hgtPump(h); r.s.t += 500000;
+			  }
+			  if (v) printf("  user %u, pictures of %u ms beside 32 processes of another with jobs of %u ms: %lu in 20 s, the slowest %lu ms\n", uid, mine / 1000, theirs / 1000, frames, worst / 1000000);
+			  CHECK(worst < (mine == 5000 ? 120000000u : 400000000u) && frames > (mine == 5000 ? 250u : 60u)); r.run(); c.clear(); k.clear(); }
+			hgtClose(h, d); for (HgtSpace *s : a) hgtClose(h, s);
+			for (HgtUser &u : h->user) CHECK(!u.refs && !u.jobs);
+			hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+		}
+	}
+	{   // after a user's long job, a new program of the same user waits half a second at most for one with short jobs; WindowServer doesn't, also if it had a long job itself
+		for (int desk = 0; desk < 2; desk++) {
+			Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; HgtSpace *a = hgtOpen(h, &e, {100, 501, {1}}), *s = hgtOpen(h, &e, {101, 501, {2}}), *w = hgtOpen(h, &e, {1, desk ? 88u : 501u, {3}});
+			{ Buf ca(r, a, 0x10000, 1), ka(r, a, 0x20000, 1), cs(r, s, 0x10000, 1), ks(r, s, 0x20000, 1), cw(r, w, 0x10000, 1), kw(r, w, 0x20000, 1);
+			  auto go = [&](Buf &c, Buf &k, uint32_t us) { spinPage(k.p(), us); c.at = (uint32_t)(copyGroups(c.p(), 0x20000, 0, 200) - c.p()); CHECK(!c.go(&q)); };
+			  if (desk) { go(cw, kw, 1500000); r.run(); } go(cs, ks, 1000); r.run(); go(ca, ka, 6500000); r.run();
+			  go(cs, ks, 4000); go(cw, kw, 3000); const uint64_t t0 = r.s.t; uint64_t last = t0;
+			  while (w->submitted != w->completed && r.s.t - t0 < 20000000000ull) { if (s->submitted == s->completed && r.s.t - last > 18000000) { last = r.s.t; go(cs, ks, 4000); } hgtPump(h); r.s.t += 500000; }
+			  if (v) printf("  after a long job, %s waits %lu ms\n", desk ? "WindowServer, which had one itself," : "a new program of the same user", (r.s.t - t0) / 1000000);
+			  CHECK(r.s.t - t0 < (desk ? 20000000u : 530000000u)); r.run(); }
+			for (HgtSpace *x : {a, s, w}) hgtClose(h, x);
+			hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+		}
+	}
 	{   // checking outside the lock: a client whose batch is being read keeps its pages, others go on; its time is charged, also when the job is refused
 		Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; h->unchecked = false; r.s.verbose = false; HgtSpace *a = hgtOpen(h, &e, {10, 501, {1}}), *a2 = hgtOpen(h, &e, {10, 501, {1}}), *b = hgtOpen(h, &e, {11, 501, {2}});
 		{ Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1); HgtCheck *c, *c2; HgtBatch ba{0x10000, 24}; ca.store(0x10800, 1); ca.put({MI(OP_BATCH_END, 0), 0});

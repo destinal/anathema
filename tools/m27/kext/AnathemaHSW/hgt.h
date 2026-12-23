@@ -54,9 +54,16 @@ enum { HGT_OK = 0, HGT_EINVAL = -1, HGT_ENOMEM = -2, HGT_EFULL = -3, HGT_EDEAD =
 // The program behind a connection. A number is used again and a program can start itself anew: what stays is whose it is and its code
 struct HgtOwner { uint32_t pid, uid; uint8_t code[20]; };       // pid 0: nobody's. code: the signature's hash of the code
 
+// The engine is shared between users first and then between a user's processes: else whoever starts more processes gets more. WindowServer is a user of its own
+struct HgtUser {
+	uint32_t uid, refs, jobs;           // refs: its processes. With none it is remembered until the place is needed, so that leaving pays no debts
+	uint64_t used, floor;               // time on the engine and for checking batches; HgtProgram.used of its process that had the engine last
+	uint64_t endedAt;                   // when its last job ended: from then on what it had more than others wears off
+};
 // A process and what it has of the engine, through all its connections
 struct HgtProgram {
 	HgtOwner who;
+	HgtUser *user;
 	uint32_t refs, jobs, copy, checks;  // connections; jobs waiting or running; pages of copies; batches being checked
 	bool ran;                           // one of its jobs has ended
 	uint64_t used;                      // time on the engine and for checking its batches, to share it out evenly
@@ -64,9 +71,9 @@ struct HgtProgram {
 	uint64_t endedAt;                   // when its last job ended
 };
 static const uint64_t HGT_LONG_NS = 50000000, HGT_LONG_FEW_NS = 100000000, HGT_LONG_FOR_NS = 30ull * 1000000000;     // a long job; a program with no more of them lately isn't held back; so long it is known for them at most
-static const uint64_t HGT_NEXT_NS = 20000000, HGT_KEEP_NS = 6ull * 1000000000, HGT_IDLE_NS = 20000000;       // so soon after a job the next one of its program is expected; so long the engine is kept for short jobs at most, and so long idle
+static const uint64_t HGT_NEXT_NS = 20000000, HGT_KEEP_NS = 6ull * 1000000000, HGT_HOLD_NS = 500000000, HGT_IDLE_NS = 20000000;       // so soon after a job the next one of its program is expected; so long the engine is kept for short jobs at most, for those of the same user and before new programs, and so long idle
 enum { HGT_IDLE_PER_USE = 8, HGT_KEEP_PER_JOB = 4 };    // idle also for so many times what the short jobs used; nobody is held back for more than so many of its own long jobs
-static const uint32_t HGT_ANY_USER = ~0u;
+static const uint32_t HGT_ANY_USER = ~0u, HGT_DESKTOP = 88;      // _windowserver: never held back, as nobody sees anything without it
 
 struct HgtSpace {
 	bool open, dead;                    // dead: it hung the engine; nothing more is taken from it
@@ -130,6 +137,7 @@ struct Hgt {
 	uint32_t checks;
 	HgtCheck check[HGT_CHECKS];
 	HgtProgram program[HGT_SPACES];
+	HgtUser user[HGT_SPACES];
 	uint64_t shortUntil, strictUntil;   // the engine has done long jobs: until then those with short ones go first; and until then also before programs nobody knows yet,
 	uint32_t strictUser;                // of this user, whose last new one had a long job
 	uint64_t keepFrom, keepBusy, keepShort;     // the last long job's end; what the engine has worked since, and of that for programs with short jobs
@@ -158,7 +166,7 @@ struct Hgt {
 	uint32_t hangMs, jobMs, hangAloneMs, jobAloneMs, leaveMs;
 	uint64_t startNs, moveNs, waitNs;   // of the oldest job on the ring; of the last sign of life; since when somebody else waits (0: nobody)
 	uint32_t lastSign[HGT_SIGNS];
-	uint64_t usedFloor;                 // HgtProgram.used of whoever had the engine last: nobody saves up time while idle
+	uint64_t usedFloor;                 // HgtUser.used of whoever had the engine last: nobody saves up time while idle
 	HgtBad bad[HGT_BAD];                // programs whose jobs were stopped, and their users
 	HgtSpace *residue;                  // whose data may still be in the execution units; HGT_NOBODY: of someone who is gone
 	bool keepResidue;                   // tests only: shows that there is something to clear

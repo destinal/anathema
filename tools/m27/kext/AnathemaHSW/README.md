@@ -62,10 +62,14 @@ jobs, 48 MB). A submission beyond that waits; if others hold what it lacks, it c
 have nothing yet. That makes it harder, not impossible, for a user's programs to shut out that user's others: 33 processes can hold all of a user's 96 connections (9 of
 them take 72, the rest one each); jobs and copies likewise. Other users, WindowServer among them, keep their share. A program that ends doesn't wait for room, however it ends.
 
+The engine's time is shared between users first (WindowServer is one of its own), then between a user's processes, so more processes don't get more. Who has used the
+least goes next; nobody saves up time while idle, and what a user had more than others wears off. A program waits for a job that runs, however long that is (limits above).
+
 After a job of more than 50 ms the engine is kept for programs with short jobs as long as that one took, 6 s at most: programs with long jobs, however many, get half of the
 time then. It is kept only while the short jobs use it: once it has stood idle for 20 ms and 8 times what they used, the others get it. A tiny job counts as up to 1 ms, as
-the engine is looked at no oftener. Held back is who had more than 100 ms of long jobs lately (a tenth of the time wears off), for no more than four times as long as one
-of its own long jobs takes; and a new program if another new one of the same user has just had a long job.
+the engine is looked at no oftener. Held back is who had more than 100 ms of long jobs lately (a tenth of the time wears off), counted from its own last job: for four times
+as long as one of its long jobs takes if another user waits who had less, else for half a second at most. A new program is held back for half a second at most, if another
+new one of the same user has just had a long job. WindowServer never is.
 
 ## System sleep
 Before it, what runs is finished or stopped, the clients' registers are saved, the engine is reset and let go. After it, all GGTT entries, clock and registers are

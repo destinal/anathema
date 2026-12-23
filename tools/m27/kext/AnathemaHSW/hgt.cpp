@@ -316,7 +316,8 @@ void ranFor(Hgt *h, HgtSpace *s, uint64_t t, uint64_t took)
 	HgtProgram *p = s->prog;
 	const bool first = !p->ran;
 	p->used += took;
-	p->endedAt = t;
+	p->user->used += took;
+	p->endedAt = p->user->endedAt = t;
 	p->ran = true;
 	s->jobNs = took > s->jobNs ? took : (s->jobNs * 3 + took) / 4;
 	h->keepBusy += took;
@@ -328,18 +329,32 @@ void ranFor(Hgt *h, HgtSpace *s, uint64_t t, uint64_t took)
 	h->keepFrom = t; h->keepBusy = h->keepShort = 0;
 	h->shortUntil = (h->shortUntil > t ? h->shortUntil : t) + took;
 	if (h->shortUntil > t + HGT_KEEP_NS) h->shortUntil = t + HGT_KEEP_NS;
-	if (first) { h->strictUser = t < h->strictUntil && h->strictUser != p->who.uid ? HGT_ANY_USER : p->who.uid; h->strictUntil = h->shortUntil; }
+	if (first) { h->strictUser = t < h->strictUntil && h->strictUser != p->who.uid ? HGT_ANY_USER : p->who.uid; h->strictUntil = h->shortUntil < t + HGT_HOLD_NS ? h->shortUntil : t + HGT_HOLD_NS; }
 }
 // Kept for programs with short jobs: while they use it. What it stands idle meanwhile is counted, so tiny jobs now and then don't keep it
-bool keptForShort(Hgt *h, uint64_t t)
+struct Kept { bool any; const HgtUser *one; uint64_t least; };     // one: the user of all of them, nullptr: of several; least: what the one of them used who had the least
+Kept keptForShort(Hgt *h, uint64_t t)
 {
-	if (t >= h->shortUntil) return false;
+	Kept k = {};
+	if (t >= h->shortUntil) return k;
 	const int64_t idle = (int64_t)(t - h->keepFrom - h->keepBusy - (h->done != h->issued ? t - h->startNs : 0));
-	if (idle > (int64_t)(HGT_IDLE_NS + HGT_IDLE_PER_USE * h->keepShort)) return false;
-	for (const HgtProgram &p : h->program) if (p.refs && !isLong(h, &p, t) && (p.jobs || (p.ran && t - p.endedAt < HGT_NEXT_NS))) return true;
-	return false;
+	if (idle > (int64_t)(HGT_IDLE_NS + HGT_IDLE_PER_USE * h->keepShort)) return k;
+	for (const HgtProgram &p : h->program) if (p.refs && !isLong(h, &p, t) && (p.jobs || (p.ran && t - p.endedAt < HGT_NEXT_NS))) {
+		k.one = !k.any || k.one == p.user ? p.user : nullptr;
+		if (!k.any || p.user->used < k.least) k.least = p.user->used;
+		k.any = true;
+	}
+	return k;
 }
-bool held(const Hgt *h, const HgtProgram *p, uint64_t t) { return isLong(h, p, t) && (!p->ran || t < h->keepFrom + HGT_KEEP_PER_JOB * p->longNs); }
+// Is this program held back for them? For long only if they are of another user who has had less; counted from its own last job, not from anybody's
+bool held(const Hgt *h, const Kept &k, const HgtProgram *p, uint64_t t)
+{
+	if (!k.any || p->who.uid == HGT_DESKTOP || !isLong(h, p, t)) return false;
+	if (!p->ran) return true;                               // strictUntil is the limit
+	const uint64_t own = HGT_KEEP_PER_JOB * p->longNs;
+	return t < p->endedAt + (k.one != p->user && k.least < p->user->used ? own : own < HGT_HOLD_NS ? own : HGT_HOLD_NS);
+}
+bool before(const HgtProgram *a, const HgtProgram *b) { return a->user != b->user ? a->user->used < b->user->used : a->used < b->used; }
 
 // Moves the job that goes next to the front of those that wait. A client keeps the engine for sliceUs, because a change costs more than
 // most jobs; then it is the turn of the one that has had the least time, not of the one that asked first: that could have asked 64 times.
@@ -350,14 +365,14 @@ bool choose(Hgt *h)
 	const bool empty = h->issued == h->done;
 	while (empty && h->issued != h->put && !at(h, h->issued).s) h->issued++, h->done++;       // dropped
 	const uint64_t t = h->ops.now(h->ops.ctx), slice = h->sliceUs * 1000ull, spent = t - h->sliceNs;
-	const bool kept = keptForShort(h, t);
+	const Kept kept = keptForShort(h, t);
 	uint32_t best = h->put, mine = h->put;
 	bool others = false;
 	for (uint32_t i = h->issued; i != h->put; i++) {
 		HgtSpace *s = at(h, i).s;
-		if (!s || (kept && !s->dead && held(h, s->prog, t))) continue;
+		if (!s || (!s->dead && held(h, kept, s->prog, t))) continue;
 		if (s == h->cur) { if (mine == h->put) mine = i; } else others = true;
-		if (!s->hold && (best == h->put || s->prog->used < at(h, best).s->prog->used)) best = i;
+		if (!s->hold && (best == h->put || before(s->prog, at(h, best).s->prog))) best = i;
 	}
 	if (h->cur && h->cur->hold) mine = h->put;
 	if (mine != h->put && (!others || spent <= slice)) best = mine;
@@ -368,7 +383,7 @@ bool choose(Hgt *h)
 	uint8_t j = h->order[best % HGT_JOBS];
 	for (uint32_t i = best; i != h->issued; i--) h->order[i % HGT_JOBS] = h->order[(i - 1) % HGT_JOBS];
 	h->order[h->issued % HGT_JOBS] = j;
-	h->usedFloor = at(h, h->issued).s->prog->used;
+	{ HgtProgram *p = at(h, h->issued).s->prog; h->usedFloor = p->user->used; p->user->floor = p->used; }
 	return true;
 }
 
@@ -544,6 +559,7 @@ void finish(Hgt *h, HgtJob &j)
 	copyBack(h, j.s->prog, j.copyPage, j.copyPages);
 	j.copyPages = 0;
 	j.s->prog->jobs--;
+	j.s->prog->user->jobs--;
 	if (j.seq > j.s->completed) j.s->completed = j.seq;
 	j.s = nullptr;
 }
@@ -614,7 +630,7 @@ void hang(Hgt *h, const char *why)
 
 void dropSpace(Hgt *h, HgtSpace *s)
 {
-	if (s->prog && !--s->prog->refs) *s->prog = HgtProgram{};
+	if (s->prog && !--s->prog->refs) { s->prog->user->refs--; *s->prog = HgtProgram{}; }
 	for (uint32_t i = 0; i < 512; i++) drop(h, &s->pt[i]);
 	drop(h, &s->scratchPT);
 	drop(h, &s->scratch);
@@ -861,6 +877,16 @@ bool hgtBanned(Hgt *h, const HgtOwner &owner)
 	return false;
 }
 
+static HgtUser *userOf(Hgt *h, const HgtOwner &o)          // nobody's programs (pid 0) are each a user of their own
+{
+	HgtUser *u = nullptr;
+	for (HgtUser &x : h->user) if (o.pid && x.uid == o.uid && (x.refs || x.used)) return &x;
+	for (HgtUser &x : h->user) if (!x.refs && (!u || x.used < u->used)) u = &x;     // there is one: no more users than connections
+	*u = HgtUser{};
+	u->uid = o.pid ? o.uid : HGT_ANY_USER;
+	return u;
+}
+
 HgtSpace *hgtOpen(Hgt *h, int *err, const HgtOwner &owner)
 {
 	*err = h->lost || !h->up || hgtBanned(h, owner) ? HGT_ELOST : HGT_EFULL;
@@ -879,6 +905,7 @@ HgtSpace *hgtOpen(Hgt *h, int *err, const HgtOwner &owner)
 	for (uint32_t i = 1; i < HGT_SPACES; i++) if (!h->space[i].open) {
 		if ((*err = newSpace(h, i))) return nullptr;
 		h->space[i].owner = p->who = owner;
+		if (!p->refs) { p->user = userOf(h, owner); p->user->refs++; }
 		h->space[i].prog = p;
 		p->refs++;
 		return &h->space[i];
@@ -1052,8 +1079,16 @@ int hgtCheckEnd(Hgt *h, HgtCheck *c, uint64_t *seq)
 	c->s = nullptr;
 	s->checking = false;
 	p->checks--; h->checks--;
-	if (!p->jobs && p->used < h->usedFloor) p->used = h->usedFloor;            // nobody saves up time while idle
+	HgtUser *u = p->user;
+	const uint64_t t = h->ops.now(h->ops.ctx), rest = t - u->endedAt;
+	if (!u->jobs) {                                         // nobody saves up time while idle, and a debt wears off
+		u->used = u->used > rest ? u->used - rest : 0;
+		if (u->used < h->usedFloor) u->used = h->usedFloor;
+		u->endedAt = t;
+	}
+	if (!p->jobs && p->used < u->floor) p->used = u->floor;
 	p->used += c->ns;
+	u->used += c->ns;
 	h->st.parseNs += c->ns;
 	int e = c->e;
 	if (h->lost || h->closing) e = HGT_ELOST; else if (s->dead) e = HGT_EDEAD;
@@ -1073,6 +1108,7 @@ int hgtCheckEnd(Hgt *h, HgtCheck *c, uint64_t *seq)
 	j.progAt = c->progAt; j.progLen = c->progLen; j.progDone = 0;
 	*seq = j.seq = ++s->submitted;
 	p->jobs++;
+	p->user->jobs++;
 	h->put++;
 	hgtPump(h);
 	return HGT_OK;
