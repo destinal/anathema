@@ -24,7 +24,8 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::{CallConv, OwnedTargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
-use cranelift_module::{DataId, FuncId, Linkage, Module, ModuleReloc};
+use cranelift_codegen::binemit::Reloc;
+use cranelift_module::{DataId, FuncId, Linkage, Module, ModuleReloc, ModuleRelocTarget};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -111,7 +112,7 @@ pub struct Output {
 
 const TARGET: &str = "x86_64-apple-darwin";
 
-fn isa(target: &str) -> Result<OwnedTargetIsa, String> {
+fn isa(target: &str, fma3: bool) -> Result<OwnedTargetIsa, String> {
     let mut f = settings::builder();
     f.set("opt_level", "speed").map_err(|e| e.to_string())?;
     // not PIC: Cranelift then reaches colocated symbols rip-relative instead of through the GOT
@@ -125,7 +126,45 @@ fn isa(target: &str) -> Result<OwnedTargetIsa, String> {
     for k in ["has_sse3", "has_ssse3", "has_sse41", "has_cmpxchg16b"] {
         b.enable(k).map_err(|e| format!("{k}: {e}"))?;
     }
+    // the second body of units with fused operations in a loop (with_fma3): only entered where aot_fma3 is set. All
+    // its vectors are 128 bits wide, so it leaves no upper halves behind for SSE code to pay for
+    if fma3 {
+        for k in ["has_avx", "has_fma"] {
+            b.enable(k).map_err(|e| format!("{k}: {e}"))?;
+        }
+    }
     b.finish(flags).map_err(|e| e.to_string())
+}
+
+type Code = (Vec<u8>, u32, Vec<ModuleReloc>);
+
+/// One function out of a unit's two bodies: `if (aot_fma3) goto the FMA3 one; else the one that calls fma()`. One symbol
+/// and one address for both, so entries, tail calls and crash reports see one unit; exceptions go by arm64 addresses.
+fn with_fma3(plain: Code, fma3: Code, flag: DataId) -> Code {
+    let align = plain.1.max(fma3.1);
+    // mov eax, [rip + aot_fma3] (rax is free at entry); test eax, eax; je plain; jmp over the filling, if there is any
+    let mut b = vec![0x8b, 0x05, 0, 0, 0, 0, 0x85, 0xc0, 0x0f, 0x84, 0, 0, 0, 0, 0x66, 0x90];
+    let mut relocs = vec![ModuleReloc { offset: 2, kind: Reloc::X86PCRel4, name: ModuleRelocTarget::user(1, flag.as_u32()), addend: -4 }];
+    let mut put = |b: &mut Vec<u8>, c: Code| {
+        b.resize(b.len().next_multiple_of(align as usize), 0xcc);
+        let at = b.len();
+        b.extend(c.0);
+        relocs.extend(c.2.into_iter().map(|mut r| {
+            r.offset += at as u32;
+            if let ModuleRelocTarget::FunctionOffset(_, o) = &mut r.name {
+                *o += at as u32;
+            }
+            r
+        }));
+        at
+    };
+    let fast = put(&mut b, fma3);
+    let slow = put(&mut b, plain);
+    b[10..14].copy_from_slice(&((slow - 14) as u32).to_le_bytes());
+    if fast > 16 {
+        b[14..16].copy_from_slice(&[0xeb, u8::try_from(fast - 16).unwrap()]);
+    }
+    (b, align, relocs)
 }
 
 fn unit_sig() -> Signature {
@@ -150,7 +189,8 @@ pub fn build(m: &Macho, p: &Program, jobs: usize, proto: &Lifter, typed: &(dyn F
 
 /// `target`: a test in callsites.rs runs the code on Linux, where the calling convention is the same.
 pub(crate) fn build_for(target: &str, m: &Macho, p: &Program, jobs: usize, proto: &Lifter, typed: &(dyn Fn(&u64) -> bool + Sync)) -> Result<Output, String> {
-    let isa = isa(target)?;
+    let isa3 = isa(target, true)?;
+    let isa = isa(target, false)?;
     let builder = ObjectBuilder::new(isa.clone(), "m27aot-clif", cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?;
     let mut module = ObjectModule::new(builder);
     let usig = unit_sig();
@@ -173,12 +213,13 @@ pub(crate) fn build_for(target: &str, m: &Macho, p: &Program, jobs: usize, proto
         .map_err(|e| e.to_string())?;
     let img = module.declare_data("__aot_img", Linkage::Import, false, false).map_err(|e| e.to_string())?;
     let cp_zero = module.declare_data("aot_cp_zero", Linkage::Import, false, false).map_err(|e| e.to_string())?;
+    let fma3_flag = module.declare_data("aot_fma3", Linkage::Import, false, false).map_err(|e| e.to_string())?;
     let module = Mutex::new(module);
     let names = Names { module: &module, typed, unit, bridge, rt, img, cp_zero };
 
     // build and compile in parallel; define in the module (single-threaded) afterwards, in unit order
     let next = AtomicUsize::new(0);
-    type Done = (usize, Result<(Vec<u8>, u32, Vec<ModuleReloc>), String>);
+    type Done = (usize, Result<Code, String>);
     let results: Mutex<Vec<Done>> = Mutex::new(vec![]);
     let used: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
     let hinted: Mutex<BTreeSet<(usize, crate::bridge::Extra)>> = Mutex::new(BTreeSet::new());
@@ -205,18 +246,23 @@ pub(crate) fn build_for(target: &str, m: &Macho, p: &Program, jobs: usize, proto
                         eprintln!("progress {k}/{}", p.units.len());
                     }
                     // a panic inside Cranelift costs one unit (it goes to C), not the run
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lift_fn(&mut lf, &names, u, &mut fbc, isa.frontend_config()).and_then(|f| {
-                        ctx.clear();
-                        ctx.func = f;
-                        let code = ctx
-                            .compile(&*isa, &mut ControlPlane::default())
-                            .map_err(|e| format!("codegen: {:?}", e.inner))?;
-                        let bytes = code.code_buffer().to_vec();
-                        let align = code.buffer.min_alignment.max(16);
-                        let rs = code.buffer.relocs().to_vec();
-                        let relocs: Vec<ModuleReloc> = rs.iter().map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, names.unit[k])).collect();
-                        Ok((bytes, align, relocs))
-                    })))
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let mut body = |fma3: bool| -> R<Code> {
+                            let isa = if fma3 { &isa3 } else { &isa };
+                            let f = lift_fn(&mut lf, &names, u, &mut fbc, isa.frontend_config(), fma3)?;
+                            ctx.clear();
+                            ctx.func = f;
+                            let code = ctx
+                                .compile(&**isa, &mut ControlPlane::default())
+                                .map_err(|e| format!("codegen: {:?}", e.inner))?;
+                            let bytes = code.code_buffer().to_vec();
+                            let align = code.buffer.min_alignment.max(16);
+                            let rs = code.buffer.relocs().to_vec();
+                            Ok((bytes, align, rs.iter().map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, names.unit[k])).collect()))
+                        };
+                        let plain = body(false)?;
+                        Ok(if p.fused_in_loop(u) { with_fma3(plain, body(true)?, fma3_flag) } else { plain })
+                    }))
                     .unwrap_or_else(|_| {
                         fbc = FunctionBuilderContext::new();
                         ctx = cranelift_codegen::Context::new();
@@ -317,6 +363,8 @@ struct Fx<'a, 'b, 'c> {
     lazy: Option<Lazy>,
     funcs: HashMap<(u32, u32), FuncRef>,
     img_gv: Option<GlobalValue>,
+    /// the body that runs only where the processor has FMA3
+    fma3: bool,
     terminated: bool,
 }
 
@@ -338,7 +386,7 @@ fn guest() -> MemFlagsData {
 
 type R<T> = Result<T, String>;
 
-fn lift_fn(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilderContext, fc: cranelift_codegen::isa::TargetFrontendConfig) -> R<ir::Function> {
+fn lift_fn(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilderContext, fc: cranelift_codegen::isa::TargetFrontendConfig, fma3: bool) -> R<ir::Function> {
     // first try: what cfg says the unit writes, no flags. If the unit turned out to write more, or to use the
     // flags, once more with that known (the C backend decides the flags the same way)
     let mut wmask = 0u64;
@@ -360,7 +408,7 @@ fn lift_fn(lf: &mut Lifter, n: &Names<'_>, u: &Unit, fbc: &mut FunctionBuilderCo
     // move half a kilobyte through memory per call.
     let (mut vread, mut vwrite) = (0u32, 0u32);
     for _ in 0..4 {
-        let (f, wrote, touched, vr, vw) = lift_once(lf, n, u, fbc, wmask, fl, vread, vwrite, fc)?;
+        let (f, wrote, touched, vr, vw) = lift_once(lf, n, u, fbc, wmask, fl, vread, vwrite, fc, fma3)?;
         if wrote & !wmask == 0 && touched == fl && vr & !vread == 0 && vw & !vwrite == 0 {
             return Ok(f);
         }
@@ -391,6 +439,7 @@ fn lift_once(
     vread: u32,
     vwrite: u32,
     fc: cranelift_codegen::isa::TargetFrontendConfig,
+    fma3: bool,
 ) -> R<(ir::Function, u64, bool, u32, u32)> {
     let mut func = ir::Function::with_name_signature(UserFuncName::user(0, u.entries[0] as u32), unit_sig());
     func.dfg.alias_regions.insert(ir::AliasRegionData { user_id: 1, description: "cpu".into() });
@@ -441,6 +490,7 @@ fn lift_once(
         lazy: None,
         funcs: HashMap::new(),
         img_gv: None,
+        fma3,
         terminated: false,
     };
     let r = fx.body();
@@ -571,6 +621,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.b.inst_results(call).first().copied()
     }
     fn fma(&mut self, a: Value, b: Value, c: Value) -> Value {
+        if self.fma3 {
+            return self.b.ins().fma(a, b, c);
+        }
         let f = if self.b.func.dfg.value_type(a) == F32 { "fmaf" } else { "fma" };
         self.rt(f, &[a, b, c]).unwrap()
     }
@@ -1488,12 +1541,13 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         // (FMAX/FMIN stay lane by lane: the vector forms give another NaN than arm64 for fmax v, v, v with a NaN lane)
         let binary = matches!(op, FOp::Add | FOp::Sub | FOp::Mul | FOp::Div | FOp::Eq | FOp::Gt | FOp::Ge);
         let unary = matches!(op, FOp::Abs | FOp::Neg | FOp::Sqrt | FOp::FrintP | FOp::FrintM | FOp::FrintZ | FOp::FrintN);
-        if !binary && !unary {
+        let fused = self.fma3 && matches!(op, FOp::Mla | FOp::Mls);
+        if !binary && !unary && !fused {
             return None;
         }
         let a = self.vfull(rn);
         let a = self.cast(vt, a);
-        let b = if !binary {
+        let b = if unary {
             a
         } else if idx == 255 {
             let b = self.vfull(rm);
@@ -1504,8 +1558,12 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             let e = self.b.ins().extractlane(b, idx);
             self.b.ins().splat(vt, e)
         };
+        let acc = if fused { self.vfull(rd) } else { a };
+        let acc = self.cast(vt, acc);
+        let a = if op == FOp::Mls { self.b.ins().fneg(a) } else { a };
         let i = self.b.ins();
         let r = match op {
+            FOp::Mla | FOp::Mls => i.fma(a, b, acc),
             FOp::Add => i.fadd(a, b),
             FOp::Sub => i.fsub(a, b),
             FOp::Mul => i.fmul(a, b),
@@ -3823,7 +3881,7 @@ pub fn bridges(
 ) -> Result<Vec<u8>, String> {
     use crate::bridge::{classify, Kind};
     use crate::glue as gl;
-    let isa = isa(TARGET)?;
+    let isa = isa(TARGET, false)?;
     let builder = ObjectBuilder::new(isa.clone(), "m27aot-bridges", cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?;
     let mut module = ObjectModule::new(builder);
     let mut ctx = cranelift_codegen::Context::new();
@@ -4183,5 +4241,67 @@ mod string_bridge_tests {
         // nothing of it for a constructor without strings
         let o = object(&[(0, "__ZNSt3__16localeC1Ev".into())], &[]);
         assert!(!has(&o, "_aot_xstr_in") && has(&o, "_B_0"));
+    }
+
+    /// A loop with every kind of fused operation: one symbol with two bodies, from both backends, run with the processor's
+    /// FMA3 allowed and not. tests/fused/main.c; needs clang and a processor with FMA3.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn both_bodies_fuse() {
+        use std::process::Command;
+        use super::{build_for, Lifter, Program};
+        const LOOP: [u32; 29] = [
+            0xacc10801, 0x3cc10403, 0x4ea31c64, 0x4e22cc24, 0x4ea31c65, 0x0ea2cc25, 0x4ea31c66, 0x4fa21826, // ldp ldr; fmla 4s, fmls 2s, fmla 4s[3]
+            0x4ea31c67, 0x4e62cc27, 0x4ea31c70, 0x4fc25830, 0x1f020c31, 0x1f428c32, 0x1f220c33, 0x1f628c34, // fmla 2d, fmls 2d[1], fmadd fmsub fnmadd fnmsub
+            0x4e22fc35, 0x4ee2fc36, 0x4ea31c77, 0x5fa21037, // frecps, frsqrts, fmla s[1]
+            0xac811424, 0xac811c26, 0xac814430, 0xac814c32, 0xac815434, 0xac815c36, 0xf1000442, 0x54fffca1, 0xd65f03c0, // stp, subs, b.ne, ret
+        ];
+        let m = crate::cfg::tests::image(&LOOP);
+        let p = Program::build(&m);
+        assert!(p.fused_in_loop(&p.units[0]));
+        // the same without the branch back: one body
+        let mut once = LOOP;
+        once[27] = 0xd503201f;
+        let once = crate::cfg::tests::image(&once);
+        let once = Program::build(&once);
+        assert!(!once.fused_in_loop(&once.units[0]));
+
+        let cc = std::env::var("M27AOT_CC").unwrap_or_else(|_| "clang".into());
+        if Command::new(&cc).arg("--version").output().is_err() {
+            eprintln!("no {cc}: skipped");
+            return;
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = std::env::temp_dir().join(format!("m27aot-fused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lf = Lifter::new(&m, &p);
+        let mut c = String::from("#include \"aot.h\"\n");
+        lf.lift_unit(&p.units[0], &mut c);
+        assert!(c.contains("_fma3(c, e)"));
+        std::fs::write(dir.join("lift.c"), c).unwrap();
+        let o = build_for("x86_64-unknown-linux-gnu", &m, &p, 1, &lf, &|_| false).unwrap();
+        assert!(o.fallback.is_empty(), "{:?}", o.why);
+        std::fs::write(dir.join("clif.o"), o.obj).unwrap();
+        let unit = format!("-DUNIT=U_{:x}", p.units[0].entries[0]);
+        let mut fails = vec![];
+        for code in ["lift.c", "clif.o"] {
+            for step in [
+                Command::new(&cc)
+                    .args(["--target=x86_64-linux-gnu", "-O2", "-w", "-ffp-contract=off", "-no-pie", "-Wl,--unresolved-symbols=ignore-all", &unit, "-I"])
+                    .arg(root.join("rt"))
+                    .args([root.join("tests/fused/main.c"), dir.join(code)])
+                    .args(["-lm", "-o"])
+                    .arg(dir.join("t")),
+                &mut Command::new(dir.join("t")),
+            ] {
+                let o = step.output().unwrap();
+                if !o.status.success() {
+                    fails.push(format!("{code}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
+                    break;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(fails.is_empty(), "{fails:#?}");
     }
 }

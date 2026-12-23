@@ -1775,6 +1775,20 @@ u64 aot_x_frsqrte(u64 x, u32 n) { return aot_frsqrte(x, (int)n); }
 double aot_x_h2f(u32 h) { return H2F((u16)h); }
 u32 aot_x_d2h(double d) { return D2H(d); }
 const u32 aot_cp_zero = 0;
+/* Which body a unit with fused multiply-adds in a loop runs: asked once, when the image is loaded (0 until then, which
+ * is right everywhere). The FMA bit alone is not enough: the system has to save the AVX state too (OSXSAVE, and XMM and
+ * YMM in XCR0). M27AOT_FMA3=0 in the environment forces the bodies that call fma(), so tests can run both. */
+u32 aot_fma3;
+__attribute__((constructor)) static void aot_fma3_init(void) {
+    u32 a = 1, b, c = 0, d, lo, hi;
+    const u32 need = 1u << 12 | 1u << 27 | 1u << 28; /* FMA, OSXSAVE, AVX */
+    __asm__("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+    if ((c & need) != need) return;
+    __asm__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    if ((lo & 6) != 6) return;
+    const char *e = getenv("M27AOT_FMA3");
+    aot_fma3 = !(e && *e == '0');
+}
 
 void aot_dczva(u64 a) { memset((void *)(a & ~63ull), 0, 64); }
 

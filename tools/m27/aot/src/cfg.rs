@@ -58,6 +58,27 @@ fn is_code_sect(flags: u32) -> bool {
 }
 
 impl Program {
+    /// A fused multiply-add between a backward branch of the unit and its target: worth a second body with FMA3
+    /// instructions, since a call to fma() costs a loop ten times what the operation does.
+    pub fn fused_in_loop(&self, u: &Unit) -> bool {
+        use crate::decode::FOp;
+        let fused: Vec<u64> = u
+            .addrs
+            .iter()
+            .copied()
+            .filter(|a| {
+                matches!(self.insns[a].1, Insn::Fp3 { .. } | Insn::VFp { op: FOp::Mla | FOp::Mls | FOp::Recps | FOp::Rsqrts, .. })
+            })
+            .collect();
+        !fused.is_empty()
+            && u.addrs.iter().any(|&a| match self.insns[&a].1 {
+                Insn::B { off } | Insn::Bcond { off, .. } | Insn::Cbz { off, .. } | Insn::Tbz { off, .. } if off <= 0 => {
+                    let t = a.wrapping_add_signed(off);
+                    self.unit_of.get(&t) == Some(&u.id) && fused.iter().any(|f| (t..=a).contains(f))
+                }
+                _ => false,
+            })
+    }
     pub fn in_code(&self, a: u64) -> bool {
         self.code.iter().any(|&(s, e)| a >= s && a < e)
     }

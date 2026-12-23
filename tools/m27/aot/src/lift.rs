@@ -349,6 +349,19 @@ impl<'a> Lifter<'a> {
             self.lift_unit_body(u, &mut body);
         }
         self.fl = false;
+        if self.p.fused_in_loop(u) && ["__builtin_fma", "FRECPS", "FRSQRTS"].iter().any(|f| body.contains(f)) {
+            // two bodies, as clif.rs with_fma3: the first instructions choose. vzeroupper is clang's business
+            let name = format!("U_{:x}", u.entries[0]);
+            let head = format!("void {name}(cpu_t *restrict c, u32 e) {{");
+            for (kind, attr) in [("fma3", "__attribute__((target(\"avx,fma\"), noinline)) "), ("plain", "__attribute__((noinline)) ")] {
+                let _ = writeln!(out, "static {attr}void {name}_{kind}(cpu_t *restrict c, u32 e);");
+            }
+            let _ = writeln!(out, "{head} if (aot_fma3) MUSTTAIL return {name}_fma3(c, e); MUSTTAIL return {name}_plain(c, e); }}");
+            for (kind, attr) in [("fma3", "__attribute__((target(\"avx,fma\"), noinline)) "), ("plain", "__attribute__((noinline)) ")] {
+                out.push_str(&body.replacen(&head, &format!("static {attr}void {name}_{kind}(cpu_t *restrict c, u32 e) {{"), 1));
+            }
+            return;
+        }
         out.push_str(&body);
     }
 
