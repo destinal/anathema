@@ -1,9 +1,11 @@
 {
   "about": [
-    "Firmware the Wi-Fi drivers read from the installed system, DIR/FILE. Never in the repository, a bundle or a download of ours:",
+    "Firmware the Wi-Fi and NVIDIA drivers read from the installed system, DIR/FILE. Never in the repository, a bundle or a download of ours:",
     "the person's own PC fetches the files of its cards from linux-firmware after the licence was shown and accepted.",
     "The kexts are built with these sizes and hashes (tools/m27/kext/shared/fw_pins.py) and take nothing else.",
-    "cards: which files a PCI id may need; the driver picks among them by the chip's revision and radio."
+    "cards: which files a PCI id (or a range of them) may need; the driver picks among them by the chip's revision and radio.",
+    "packages: files that only come inside a maker's driver package, which is fetched whole, checked and deleted again.",
+    "An embedded licence is shown from data/, and has to be the one inside the package."
   ],
   "dir": "/private/var/db/anathema/firmware",
   "tag": "20261124",
@@ -14,7 +16,11 @@
   "licences": [
     {"name": "LICENCE.iwlwifi_firmware", "path": "LICENSES/LICENCE.iwlwifi_firmware", "sha256": "16d5040c7cf851fc693b7542e20870935b99802533ea1bfd231c377a2305e5c5"},
     {"name": "LICENCE.mediatek", "path": "LICENSES/LICENCE.mediatek", "sha256": "a90d3f66704d85889945fec5525ea77622549da83aced1aac99828383f8f1805"},
-    {"name": "LICENSE.QualcommAtheros_ath10k", "path": "LICENSES/LICENSE.QualcommAtheros_ath10k", "sha256": "337a55102138d7baa143ee4a4c6c91693e0113fece35d380b2a12109e8c23b3f", "notices": [{"path": "ath11k/WCN6855/hw2.0/Notice.txt", "sha256": "770720d03de70ff503c6d9bb6f6932fc7833d078647fe8352c6d5d49d44bbc5f"}, {"path": "ath11k/QCA6390/hw2.0/Notice.txt", "sha256": "2facd28901420b9b58248ec3c17d4ea4693165b72f36106d5537ea4bb9380f1b"}]}
+    {"name": "LICENSE.QualcommAtheros_ath10k", "path": "LICENSES/LICENSE.QualcommAtheros_ath10k", "sha256": "337a55102138d7baa143ee4a4c6c91693e0113fece35d380b2a12109e8c23b3f", "notices": [{"path": "ath11k/WCN6855/hw2.0/Notice.txt", "sha256": "770720d03de70ff503c6d9bb6f6932fc7833d078647fe8352c6d5d49d44bbc5f"}, {"path": "ath11k/QCA6390/hw2.0/Notice.txt", "sha256": "2facd28901420b9b58248ec3c17d4ea4693165b72f36106d5537ea4bb9380f1b"}]},
+    {"name": "NVIDIA-Driver-License.txt", "embedded": true, "sha256": "c692fb14ad4f499c6aee1b9e144e6905148c420e6225b17cb2937366c1e507ad", "dir": "/private/var/db/nvclean"}
+  ],
+  "packages": [
+    {"name": "nvidia", "file": "NVIDIA-Linux-x86_64-620.70.06.run", "sources": ["https://download.nvidia.com/XFree86/Linux-x86_64/620.70.06/NVIDIA-Linux-x86_64-620.70.06.run", "https://us.download.nvidia.com/XFree86/Linux-x86_64/620.70.06/NVIDIA-Linux-x86_64-620.70.06.run"], "size": 549763565, "sha256": "29118e3abd08c07559bcca3d9c76238d039490af0362a2e5bcfcbe7204afd4b1", "payload": 160500}
   ],
   "files": [
     {"file": "iwlwifi-cc-a0-77.ucode", "path": "intel/iwlwifi/iwlwifi-cc-a0-77.ucode", "size": 1368100, "sha256": "19db22bb74427b2be3490ea3dcd19f1a4f1821233c9bfdec822be5a10cf8d335", "licence": "LICENCE.iwlwifi_firmware"},
@@ -43,7 +49,11 @@
     {"file": "wcn6855-regdb.bin", "path": "ath11k/WCN6855/hw2.0/regdb.bin", "size": 24310, "sha256": "e1b774b1feda4cab01f5a26089124059539fc31544ac34129dce45c8ff26d645", "licence": "LICENSE.QualcommAtheros_ath10k"},
     {"file": "qca6390-amss.bin", "path": "ath11k/QCA6390/hw2.0/amss.bin", "size": 3628672, "sha256": "8ab2a06422e3989012df423bb6a156fde2c3feb4cd5db4c5d3588f674dc872ff", "licence": "LICENSE.QualcommAtheros_ath10k"},
     {"file": "qca6390-m3.bin", "path": "ath11k/QCA6390/hw2.0/m3.bin", "size": 266684, "sha256": "1921d25edb52f90a7a0acc7275861e14399f904d579aae9f7ab1c4d28533fad6", "licence": "LICENSE.QualcommAtheros_ath10k"},
-    {"file": "qca6390-board-2.bin", "path": "ath11k/QCA6390/hw2.0/board-2.bin", "size": 231980, "sha256": "4aa9f0fe15e9e2b6f9bb13b7187ed8ce035d9d46fb65fac5d5eba2c4e7edc091", "licence": "LICENSE.QualcommAtheros_ath10k"}
+    {"file": "qca6390-board-2.bin", "path": "ath11k/QCA6390/hw2.0/board-2.bin", "size": 231980, "sha256": "4aa9f0fe15e9e2b6f9bb13b7187ed8ce035d9d46fb65fac5d5eba2c4e7edc091", "licence": "LICENSE.QualcommAtheros_ath10k"},
+    {"file": "gsp_tu10x.bin", "package": "nvidia", "member": "firmware/gsp_tu10x.bin", "size": 16692112, "sha256": "92af243e48c22325568ce24ef2edf5fa257b9bacc10a18fd38342cddeaf83fd8", "licence": "NVIDIA-Driver-License.txt"},
+    {"file": "ucodes_tu10x.bin", "package": "nvidia", "member": "firmware/ucodes_tu10x.bin", "size": 12532480, "sha256": "db482009e834e26e901bfdf1f3428d1ab54b59b645ea9b987d0f6f14f4567a4f", "licence": "NVIDIA-Driver-License.txt"},
+    {"file": "gsp_ga10x.bin", "package": "nvidia", "member": "firmware/gsp_ga10x.bin", "size": 18266264, "sha256": "26a32926507e19e8c92911ed6a9b7981c9699c7a10bb78cc76b4f4abcbff84b6", "licence": "NVIDIA-Driver-License.txt"},
+    {"file": "ucodes_ga10x.bin", "package": "nvidia", "member": "firmware/ucodes_ga10x.bin", "size": 56128512, "sha256": "b8f3d94d33cc284da4e0b758f069271818694b2ce8b50769d6a14b46df5d3cbf", "licence": "NVIDIA-Driver-License.txt"}
   ],
   "cards": [
     {"pci": ["8086:2723"], "files": ["iwlwifi-cc-a0-77.ucode"]},
@@ -56,6 +66,8 @@
     {"pci": ["14c3:7961", "14c3:0608"], "files": ["WIFI_MT7961_patch_mcu_1_2_hdr.bin", "WIFI_RAM_CODE_MT7961_1.bin"]},
     {"pci": ["14c3:7922", "14c3:0616"], "files": ["WIFI_MT7922_patch_mcu_1_1_hdr.bin", "WIFI_RAM_CODE_MT7922_1.bin"]},
     {"pci": ["17cb:1103"], "files": ["wcn6855-amss.bin", "wcn6855-m3.bin", "wcn6855-board-2.bin", "wcn6855-regdb.bin"]},
-    {"pci": ["17cb:1101"], "files": ["qca6390-amss.bin", "qca6390-m3.bin", "qca6390-board-2.bin"]}
+    {"pci": ["17cb:1101"], "files": ["qca6390-amss.bin", "qca6390-m3.bin", "qca6390-board-2.bin"]},
+    {"pci": ["10de:1e00-21ff"], "files": ["gsp_tu10x.bin", "ucodes_tu10x.bin"]},
+    {"pci": ["10de:2480-24ff", "10de:2580-25ff", "10de:2b80-2bff", "10de:2c00-2c7f", "10de:2d00-2dff", "10de:2f00-2f7f"], "files": ["gsp_ga10x.bin", "ucodes_ga10x.bin"]}
   ]
 }

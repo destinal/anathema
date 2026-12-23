@@ -887,8 +887,11 @@ impl Applier {
         }
 
         // firmware the person fetched under its maker's licence (anathema-core firmware): the drivers read it from there
-        let fw = pay.join("firmware");
-        if fw.join("dir").is_file() {
+        for n in 0.. {
+            let fw = pay.join("firmware").join(n.to_string());
+            if !fw.join("dir").is_file() {
+                break;
+            }
             let dir = std::fs::read_to_string(fw.join("dir"))?;
             let mut files = Vec::new();
             files_under(&fw.join("files"), "", &mut files)?;

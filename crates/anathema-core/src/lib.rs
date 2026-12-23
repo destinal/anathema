@@ -17,6 +17,7 @@ mod importcheck;
 mod inputs;
 mod direct;
 mod kc;
+mod package;
 mod payload;
 mod report;
 mod root;

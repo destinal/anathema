@@ -358,8 +358,10 @@ fn metal_layer_in_every_build_fix39_only_without_gpu() {
     put(&pay, "creds/shd.b64", b"AQID\nBA==\n");
     put(&pay, "Index.plist", b"idx");
 
-    put(&pay, "firmware/dir", b"/private/var/db/anathema/firmware");
-    put(&pay, "firmware/files/iwlwifi-cc-a0-77.ucode", b"intel");
+    put(&pay, "firmware/0/dir", b"/private/var/db/anathema/firmware");
+    put(&pay, "firmware/0/files/iwlwifi-cc-a0-77.ucode", b"intel");
+    put(&pay, "firmware/1/dir", b"/private/var/db/nvclean");
+    put(&pay, "firmware/1/files/gsp_ga10x.bin", b"gsp");
     let cd = "Library/Preferences/com.apple.CoreDisplay.plist";
     for gpu in [false, true] {
         if gpu {
@@ -385,6 +387,7 @@ fn metal_layer_in_every_build_fix39_only_without_gpu() {
         assert_eq!((e("/Library/Anathema/Vulkan/lib/libvulkan.1.dylib")["uid"].as_u64(), e("/Library/Anathema/Vulkan/lib/libvulkan.1.dylib")["mode"].as_u64().map(|m| m & 0o7777)), (Some(0), Some(0o755)));
         assert_eq!(e("/usr/local/share/vulkan/icd.d/anathema_venus_icd.x86_64.json")["uid"].as_u64(), Some(0));
         assert_eq!(e("/System/Library/Extensions/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetal")["mode"].as_u64().map(|m| m & 0o7777), Some(0o755));
+        assert_eq!(fs::read(tree.join("private/var/db/nvclean/gsp_ga10x.bin")).unwrap(), b"gsp");
         let fw = "/private/var/db/anathema/firmware";
         assert_eq!(fs::read(tree.join("private/var/db/anathema/firmware/iwlwifi-cc-a0-77.ucode")).unwrap(), b"intel");
         for (p, mode) in [(fw.to_string(), 0o755), (format!("{fw}/iwlwifi-cc-a0-77.ucode"), 0o644)] {
