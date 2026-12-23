@@ -925,7 +925,7 @@ impl Program {
                     V::Const(c) => {
                         let slot = (c as i64 + off) as u64;
                         match m.fixups.get(&slot) {
-                            Some(Fixup::Bind { import, addend: 0 }) => V::Got(*import),
+                            Some(Fixup::Bind { import, addend: 0 }) if !m.writable(slot) => V::Got(*import),
                             // the address of a label out of the constant pool: `goto *(&&x + t[k])` (interpreters,
                             // with a table of label differences) has it for the base its entries are added to
                             Some(Fixup::Rebase { .. }) if m.sect_at(slot).is_some_and(|s| s.name == "__const") => match m.ptr_at(slot) {
@@ -941,8 +941,9 @@ impl Program {
             }
             // `nop; ldr x16, slot; br x16`: what the linker makes of adrp + ldr when the slot is near
             Insn::Ld { size: 3, sext: 0, rt, addr: Addr::Lit { off }, .. } => {
-                let v = match m.fixups.get(&((a as i64 + off) as u64)) {
-                    Some(Fixup::Bind { import, addend: 0 }) => V::Got(*import),
+                let slot = (a as i64 + off) as u64;
+                let v = match m.fixups.get(&slot) {
+                    Some(Fixup::Bind { import, addend: 0 }) if !m.writable(slot) => V::Got(*import),
                     _ => V::Unk,
                 };
                 set(r, rt, v)
@@ -1725,6 +1726,28 @@ pub(crate) mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn a_function_pointer_variable_that_starts_as_an_import_is_no_import() {
+        // `int (*op)(int) = toupper;` in __data: the program may store another function there
+        let mut m = image(&[ADRP_X8_GOT, LDR_X8_SLOT, BLR_X8, RET]);
+        let slot = *m.fixups.iter().find(|f| matches!(f.1, Fixup::Bind { .. })).unwrap().0;
+        assert!(matches!(Program::build(&m).resolved.get(&(CODE + 8)), Some(Resolved::Import(0))));
+        m.segs[1].name = "__DATA".into();
+        m.segs[1].sects.push(Sect {
+            seg: "__DATA".into(),
+            name: "__data".into(),
+            addr: slot & !0xff,
+            size: 0x100,
+            offset: 0,
+            align: 0,
+            flags: 0,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+        });
+        assert!(Program::build(&m).resolved.is_empty());
     }
 
     #[test]

@@ -122,3 +122,4 @@ more than another entry.
 | `brk`, `udf` and a call through NULL raised SIGABRT: now SIGTRAP, SIGILL and SIGSEGV | branch `agent/aot-difftest-2` | `difftest/cases/`: traps.c |
 | a program's own SIGILL handler got the traps of entries without room | branch `agent/aot-difftest-2` | `noroom_test.c` under difftest |
 | a `__text` whose last function has at most 3 instructions: it was taken for the stub right after it; when it returns a struct, every call of that stub's import passed x8 as a hidden first argument | branch `agent/aot-difftest-2` | `difftest/cases/`: short_last.c |
+| a function pointer variable that starts out as an import (`int (*op)(int) = toupper;`): calls through it always went to that import, whatever the program stored there later | branch `agent/aot-difftest-2` | `difftest/cases/`: fnptr_var.c |
