@@ -58,9 +58,14 @@ locked out, and one program alone can't lock out its user's others; a user's own
 
 ## What one program may take
 A process gets 8 connections, 64 jobs and 9 MB of batch copies at a time, the processes of one user together three quarters of what there is (127 connections, 256
-jobs, 48 MB). A submission beyond that waits; if others hold what it lacks, it counts as waiting for the engine. The last quarter of a
-user's share is for processes that have nothing yet. After a job of more than 50 ms the engine is kept for programs with short jobs as long as that one took, while they have
-some to run: programs with long jobs, however many, get half of the time then. A new program goes at once, unless the last new one had a long job.
+jobs, 48 MB). A submission beyond that waits; if others hold what it lacks, it counts as waiting for the engine. The last quarter of a user's share is for processes that
+have nothing yet. That makes it harder, not impossible, for a user's programs to shut out that user's others: 33 processes can hold all of a user's 96 connections (9 of
+them take 72, the rest one each); jobs and copies likewise. Other users, WindowServer among them, keep their share. A program that ends doesn't wait for room, however it ends.
+
+After a job of more than 50 ms the engine is kept for programs with short jobs as long as that one took, 6 s at most: programs with long jobs, however many, get half of the
+time then. It is kept only while the short jobs use it: once it has stood idle for 20 ms and 8 times what they used, the others get it. A tiny job counts as up to 1 ms, as
+the engine is looked at no oftener. Held back is who had more than 100 ms of long jobs lately (a tenth of the time wears off), for no more than four times as long as one
+of its own long jobs takes; and a new program if another new one of the same user has just had a long job.
 
 ## System sleep
 Before it, what runs is finished or stopped, the clients' registers are saved, the engine is reset and let go. After it, all GGTT entries, clock and registers are

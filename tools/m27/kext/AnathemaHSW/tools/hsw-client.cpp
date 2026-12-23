@@ -1,6 +1,7 @@
 // hsw-client race SECONDS      one thread submits a batch while two others rewrite it, unmap it and free it
 // hsw-client edge              batches at the end of the address space, without an end, at bad addresses, bad pointers
 // hsw-client kill TIMES how    programs that are killed (how = kill) or exit without freeing anything (exit) while their shader runs without an end
+// hsw-client leave             programs that end in five ways while their call waits for room, which they or others have taken: how long it takes them
 // hsw-client spin TURNS GROUPS TIMES   shaders that only turn; TURNS 0: without an end
 // hsw-client wait              one thread waits for what another signals after mapping a buffer; a connection closed under a waiting thread
 // hsw-client frames SECONDS    60 small jobs a second, as a desktop would send them: how many came late, and the longest wait
@@ -157,6 +158,35 @@ static int spin(uint32_t turns, uint32_t groups, int times)
 	uint32_t w = e ? 0 : wait(30); printf("spin %u turns, %u groups, %d times: submit 0x%x, wait 0x%x after %.0f ms\n", turns, groups, times, e, w, (now() - t) * 1e3);
 	return w || e;
 }
+// Programs that end while EXEC waits for room. own: it has all of its 64 jobs itself; else two others have what is left for it of the user's
+static int leaves()
+{
+	static const char *how[] = {"SIGTERM", "SIGKILL", "exit() of another thread", "a crash of another thread", "SIGABRT"}; int bad = 0;
+	for (int own = 1; own >= 0; own--) {
+		pid_t other[2] = {}; int p[2]; char c;
+		for (int i = 0; i < 2 && !own; i++) { if (pipe(p)) return 1; if (!(other[i] = fork())) { if (begin()) _exit(1); for (int k = 0; k < 64; k++) if (spinJob(100000, 80000)) _exit(1); c = 1; if (write(p[1], &c, 1)) {} usleep(500000000); _exit(0); } close(p[1]); if (read(p[0], &c, 1) != 1) { printf("the others didn't start\n"); bad++; } close(p[0]); }
+		for (int h = 0; h < 5; h++) {
+			int said[2], order[2]; if (pipe(said) || pipe(order)) return 1;
+			static int listen; listen = order[0];
+			pid_t v = fork();
+			if (!v) {
+				void *t; close(said[0]); close(order[1]); static int kind; kind = h;
+				if (h == 2 || h == 3) pthread_create(&t, nullptr, [](void *) -> void * { char x; if (read(listen, &x, 1)) {} if (kind == 2) _exit(0); *(volatile int *)8 = 1; return nullptr; }, nullptr);
+				if (begin()) _exit(1);
+				for (;;) { c = 1; if (write(said[1], &c, 1) != 1 || spinJob(100000, 80000)) _exit(1); }
+			}
+			close(said[1]); close(order[0]);
+			static volatile int jobs; jobs = 0; static int from; from = said[0]; void *t; pthread_create(&t, nullptr, [](void *) -> void * { char x; while (read(from, &x, 1) == 1) jobs = jobs + 1; return nullptr; }, nullptr);
+			int last = -1; for (int i = 0; i < 100 && !(jobs && jobs == last); i++) { last = jobs; usleep(400000); }       // no further call for 0.4 s: it waits
+			double t0 = now(); if (h == 2 || h == 3) { if (write(order[1], &c, 1)) {} } else kill(v, h == 0 ? 15 : h == 1 ? 9 : 6);
+			int st; waitpid(v, &st, 0); double took = now() - t0; close(order[1]); pthread_join(t, nullptr); close(said[0]);
+			bool ok = took < 0.8 && last > (own ? 60 : 10); bad += !ok;
+			printf("%s %s, waiting for room that %s: gone after %.0f ms (call %d, status 0x%x)\n", ok ? "ok  " : "FAIL", how[h], own ? "its own jobs have" : "others have", took * 1e3, last, st);
+		}
+		for (pid_t o : other) if (o) { int st; kill(o, 9); waitpid(o, &st, 0); }
+	}
+	return bad;
+}
 static int frames(double seconds)
 {
 	if (int e = begin()) return e;
@@ -264,6 +294,7 @@ int main(int argc, char **argv)
 	if (argc > 2 && !strcmp(argv[1], "on")) { service = argv[2]; argc -= 2; argv += 2; }
 	if (argc > 2 && !strcmp(argv[1], "as")) { if (setreuid((uid_t)atoi(argv[2]), 0)) { printf("setreuid failed\n"); return 1; } argc -= 2; argv += 2; }
 	if (argc > 1 && !strcmp(argv[1], "wait")) { int r = waits(); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
+	if (argc > 1 && !strcmp(argv[1], "leave")) { int r = leaves(); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
 	if (argc > 1 && !strcmp(argv[1], "frames")) return frames(arg(2, 20));
 	if (argc > 1 && !strcmp(argv[1], "many")) { int n = 0; while (n < 200 && !begin()) n++; printf("%d connections\n%s\n", n, n == 8 ? "PASSED" : "FAILED"); return n != 8; }
 	if (argc > 1 && !strcmp(argv[1], "race")) { int r = race(arg(2, 5)); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }

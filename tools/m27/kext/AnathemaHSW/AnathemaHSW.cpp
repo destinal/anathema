@@ -66,7 +66,15 @@ void hswLock() { IOLockLock(gLock); while (gSlept) IOLockSleep(gLock, &gSlept, T
 void hswUnlock() { IOLockUnlock(gLock); }
 void hswWork() { IOLockWakeup(gLock, gWake, false); }
 void hswSleepMs(uint32_t ms) { IOSleep(ms); }
-bool hswKilled() { return proc_issignal(proc_selfpid(), sigmask(SIGKILL)) != 0; }
+// A signal is taken when the call returns, not before. Once the exit has begun (exit(), a crash, a signal another thread took) xnu tells of none
+int hswLeaving()
+{
+	proc_t p = proc_self();
+	const bool exits = proc_exiting(p);
+	proc_rele(p);
+	if (exits || proc_issignal(proc_selfpid(), sigmask(SIGKILL))) return HSW_GOES;
+	return proc_issignal(proc_selfpid(), sigmask(SIGTERM) | sigmask(SIGINT) | sigmask(SIGHUP) | sigmask(SIGQUIT) | sigmask(SIGABRT)) ? HSW_CALLED : HSW_STAYS;
+}
 static SInt64 heldBytes, heldPages;                 // to see that nothing stays when the last client is gone
 void *hswAlloc(size_t n) { void *p = IOMallocZero(n); if (p) OSAddAtomic64((SInt64)n, &heldBytes); return p; }
 void hswFree(void *p, size_t n) { OSAddAtomic64(-(SInt64)n, &heldBytes); IOFree(p, n); }

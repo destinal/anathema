@@ -13,7 +13,7 @@ void hswUnlock() { locked--; }
 void hswWork() { if (pump && h) { hswLock(); hgtPump(h); hswUnlock(); } }
 void hswSleepMs(uint32_t) { hswLock(); hgtPump(h); sim->t += 1000000; hswUnlock(); }
 HgtOwner hswSelf() { return {}; }
-static bool killedNow; bool hswKilled() { return killedNow; }
+static int leavingNow; int hswLeaving() { return leavingNow; }
 void *hswAlloc(size_t n) { return calloc(1, n); }
 void hswFree(void *p, size_t) { free(p); }
 
@@ -42,7 +42,14 @@ int main()
 		{ std::vector<std::unique_ptr<Prog>> v; for (int i = 0; i < 6; i++) v.emplace_back(new Prog());
 		  pump = false; for (int i = 0; i < 6; i++) for (int k = 0; k < 3; k++) CHECK(!v[i]->store(100 + i, 512));
 		  pump = true; for (int i = 0; i < 6; i++) { v[i]->wait(); CHECK(v[i]->p()[1024] == 100u + i); } }
-		{ memset(h->copyUsed, 1, sizeof h->copyUsed); killedNow = true; agpu_exec_push x = {0x10000, 24, 0}; uint64_t q; CHECK(nvc_accel_chan_push(a.ch, &x, 1, &q) == AGPU_ENODEV); killedNow = false; memset(h->copyUsed, 0, sizeof h->copyUsed); }     // turned away and killed: it doesn't wait
+		// turned away while it ends: it doesn't wait. With only a signal it may ask again, unless a part runs already; with room it isn't turned away
+		{ agpu_exec_push x = {0x10000, 24, 0}; uint64_t q; memset(h->copyUsed, 1, sizeof h->copyUsed);
+		  leavingNow = HSW_GOES; CHECK(nvc_accel_chan_push(a.ch, &x, 1, &q) == AGPU_ENODEV); leavingNow = HSW_CALLED; CHECK(nvc_accel_chan_push(a.ch, &x, 1, &q) == AGPU_EBUSY); memset(h->copyUsed, 0, sizeof h->copyUsed);
+		  CHECK(!a.store(21)); a.wait(); CHECK(a.p()[1024] == 21);
+		  std::vector<agpu_exec_push> two(32, x); pump = false; memset(h->copyUsed, 1, sizeof h->copyUsed); memset(h->copyUsed + 512, 0, 8);      // room for the first of two jobs
+		  CHECK(nvc_accel_chan_push(a.ch, two.data(), 32, &q) == AGPU_ENODEV && h->put - h->done == 1 && nvc_accel_chan_room(a.ch) == ~0u);
+		  leavingNow = 0; CHECK(nvc_accel_chan_room(a.ch) == 63 * 16); memset(h->copyUsed, 0, 512); memset(h->copyUsed + 520, 0, sizeof h->copyUsed - 520);
+		  pump = true; a.seq = q; a.wait(); CHECK(!nvc_accel_chan_error(a.ch) && !a.store(23)); a.wait(); CHECK(a.p()[1024] == 23); }
 		CHECK(nvc_accel_chan_push(a.ch, nullptr, 0, &a.seq) == 0 && nvc_accel_chan_completed(a.ch) == a.seq);
 		// refused: odd and high addresses, kinds, more than the buffer, pages an entry can't name
 		agpu_exec_push bad[] = {{0x10004, 24, 0}, {1ull << 31, 24, 0}, {(1ull << 31) - 8, 24, 0}, {0x100010000ull, 24, 0}};

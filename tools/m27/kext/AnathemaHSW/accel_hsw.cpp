@@ -149,12 +149,19 @@ static uint32_t jobsFree(const HgtSpace *s)
 {
 	return s->prog->jobs < OUT_MAX ? OUT_MAX - s->prog->jobs : 0;
 }
-uint32_t nvc_accel_chan_room(nvc_accel_chan *ch) { Locked l; HgtSpace *s = space(ch->c); return s ? jobsFree(s) * HGT_JOB_BATCHES : 0; }
+uint32_t nvc_accel_chan_room(nvc_accel_chan *ch)
+{
+	Locked l;
+	HgtSpace *s = space(ch->c);
+	if (s && s->prog->jobs && hswLeaving()) return ~0u;     // the user client waits until there is room: nvc_accel_chan_push turns it away instead
+	return s ? jobsFree(s) * HGT_JOB_BATCHES : 0;
+}
 int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint32_t n, uint64_t *seq)
 {
 	hswLock();
 	HgtSpace *s = space(ch->c);
 	int e = s ? HGT_OK : HGT_ELOST;
+	bool again = false, begun = false;
 	for (uint32_t i = 0; !e && i < n; i++) if (p[i].va & 7 || p[i].va >= HGT_VA_SIZE || p[i].va_len > HGT_VA_SIZE - p[i].va) e = HGT_EINVAL;
 	if (!e) *seq = s->submitted;
 	for (uint32_t i = 0; !e && i < n;) {
@@ -166,7 +173,11 @@ int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint
 			HgtCheck *check;
 			if (!(s = space(ch->c))) { e = HGT_ELOST; break; }
 			e = hgtCheckBegin(h, s, b, k, &check);
-			if (e == HGT_EFULL && hswKilled()) { e = HGT_ELOST; break; }        // its connection waits for this call
+			if (e == HGT_EFULL) if (const int l = hswLeaving()) {               // its end waits for this call. With a handler for the signal it may ask again,
+				again = l == HSW_CALLED && !begun;                              // unless a part of it runs already
+				e = HGT_ELOST;
+				break;
+			}
 			if (e == HGT_EFULL) { hswUnlock(); hswSleepMs(1); hswLock(); continue; }       // too many jobs, its own or others'; every job ends
 			if (e) break;
 			hswUnlock();
@@ -174,10 +185,11 @@ int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint
 			hswLock();
 			if ((e = hgtCheckEnd(h, check, seq)) != HGT_EAGAIN) break;
 		}
+		begun = true;
 	}
 	hswUnlock();
 	hswWork();
-	return err(e);
+	return again ? AGPU_EBUSY : err(e);
 }
 uint64_t nvc_accel_chan_completed(nvc_accel_chan *ch) { Locked l; HgtSpace *s = space(ch->c); return s ? s->good : 0; }
 int nvc_accel_chan_error(nvc_accel_chan *ch) { Locked l; HgtSpace *s = space(ch->c); return !s || s->dead; }
