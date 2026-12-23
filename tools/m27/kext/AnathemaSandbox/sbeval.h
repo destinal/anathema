@@ -31,6 +31,10 @@ enum {
     ANX_OP_FILE_WRITE_CREATE = 36,
     ANX_OP_FILE_WRITE_DATA = 37,
     ANX_OP_FILE_WRITE_UNLINK = 44,
+    ANX_OP_IOKIT_GET_PROPERTIES = 65,
+    ANX_OP_IOKIT_OPEN_USER_CLIENT = 68,
+    ANX_OP_IOKIT_OPEN_SERVICE = 69,
+    ANX_OP_IOKIT_SET_PROPERTIES = 70,
     ANX_OP_MACH_LOOKUP = 100,
     ANX_OP_MACH_PRIV_TASK_PORT = 103,
     ANX_OP_MACH_TASK_INSPECT = 107,
@@ -55,6 +59,10 @@ enum {
     ANX_F_EXTENSION = 0x17,
     ANX_F_VNODE_TYPE = 0x1d,
     ANX_F_TARGET = 0x0e,
+    ANX_F_IOKIT_CLASS = 0x11,
+    ANX_F_IOKIT_PROPERTY = 0x12,
+    ANX_F_IOKIT_CONNECTION = 0x13,
+    ANX_F_IOKIT_CLIENT_TYPE = 0x4d,
     ANX_F_PROFILE_FLAG = 0x5d,
     ANX_F_STATE_FLAG = 0x55,
 };
@@ -127,6 +135,11 @@ struct anx_sbsock {
     int domain, type, protocol;
     struct anx_sbside side[2]; /* 0 local, 1 remote */
 };
+/* one more name of the subject: an IOKit object goes by each of its classes, a property by its own name too */
+struct anx_sbname {
+    int id;
+    const char *s;
+};
 struct anx_sbq {
     int op;
     const struct anx_sbsock *sock; /* socket subject, or NULL */
@@ -138,6 +151,8 @@ struct anx_sbq {
     int name_id;      /* name subject: the filter id it answers (global-name 6, preference-domain 0x1c, ...) */
     const char *name;
     uint32_t nlen;
+    const struct anx_sbname *more; /* nmore of them; a filter matches when any name with its id does */
+    int nmore;
     int num_id;       /* number subject: its filter id, 0: none */
     uint64_t num;
     /* the target process (filter target 0x0e): bit v set when it relates to the acting process as target value v
@@ -854,9 +869,19 @@ static inline int anx_sb_filter(const struct anx_sbp *p, const struct anx_sbq *q
         return rx ? anx_sbp_bitmask(p, arg, (uint64_t)q->vtype) : arg == q->vtype;
     }
     if (k == 'N') {
-        if (!q->name || q->name_id != id) return 0;
-        if (t == 4 || t == 5 || t == 6 || t == 7) return anx_sb_string_filter(p, q, rx, arg, q->name, q->nlen, t, &r->unsure);
-        goto ask;
+        int have = q->name && q->name_id == id, m = 0;
+        for (int i = 0; !have && i < q->nmore; i++) have = q->more[i].id == id;
+        if (!have) return 0;
+        if (t < 4 || t > 7) goto ask;
+        if (q->name && q->name_id == id) m = anx_sb_string_filter(p, q, rx, arg, q->name, q->nlen, t, &r->unsure);
+        for (int i = 0; !m && i < q->nmore; i++) {
+            const char *s = q->more[i].s;
+            uint32_t l = 0;
+            if (q->more[i].id != id) continue;
+            while (s[l]) l++;
+            m = anx_sb_string_filter(p, q, rx, arg, s, l, t, &r->unsure);
+        }
+        return m;
     }
     if (k == 'U') {
         if (!q->num_id || q->num_id != id) return 0;

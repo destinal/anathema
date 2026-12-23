@@ -8,7 +8,8 @@ clang $F -c sandbox.c -o s.o
 clang $F -c unimpl.c -o u.o
 clang $F -c info.c -o i.o
 clang $F -c kmod_glue.c -o k.o
-clang++ -arch x86_64 -mmacosx-version-min=12.0 -nostdlib -Xlinker -kext -Xlinker -export_dynamic s.o u.o i.o k.o -o AnathemaSandbox
-rm -f s.o u.o i.o k.o
+clang++ $F -fno-exceptions -fno-rtti -c ioclass.cpp -o c.o
+clang++ -arch x86_64 -mmacosx-version-min=12.0 -nostdlib -Xlinker -kext -Xlinker -export_dynamic s.o u.o i.o k.o c.o -o AnathemaSandbox
+rm -f s.o u.o i.o k.o c.o
 rm -rf AnathemaSandbox.kext && mkdir -p AnathemaSandbox.kext/Contents/MacOS
 cp Info.plist AnathemaSandbox.kext/Contents/ && mv AnathemaSandbox AnathemaSandbox.kext/Contents/MacOS/

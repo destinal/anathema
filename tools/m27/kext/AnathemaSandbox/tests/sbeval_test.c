@@ -228,8 +228,37 @@ static void net_test(void) {
     assert(!net1(9, 0, REC(IP, 0, 0), 0) && !net1(0x0b, 0, 0, 0, 0, 0)); /* no socket in the question: no match */
 }
 
+/* a subject with several names: any one with the filter's id matches */
+static void names_test(void) {
+    static struct pb x;
+    const struct anx_sbname io[] = { { 0x11, "RootDomainUserClient" }, { 0x11, "IOUserClient" }, { 0x11, "IOService" }, { 0x13, "RootDomainUserClient" }, { 0x12, "model" } };
+    static const struct { int id; const char *want; int hit; } c[] = { { 0x11, "RootDomainUserClient", 1 }, { 0x11, "IOService", 1 }, { 0x11, "model", 0 }, { 0x13, "IOService", 0 },
+        { 0x13, "RootDomainUserClient", 1 }, { 0x12, "model", 1 }, { 0x12, "IOService", 0 }, { 0x06, "model", 0 }, { 0x11, "IOPMrootDomain", 0 } };
+    for (unsigned k = 0; k < sizeof c / sizeof c[0]; k++) {
+        uint8_t g[80];
+        uint32_t len;
+        int l = (int)strlen(c[k].want);
+        struct anx_sbp p;
+        struct anx_sbp_why w;
+        struct anx_sbr r;
+        struct anx_sbq q = { 0 };
+        g[0] = (uint8_t)(0x40 + l - 1), memcpy(g + 1, c[k].want, (size_t)l); /* a literal: the bytes, the end, accept (§1.7) */
+        g[l + 1] = 0x0f, g[l + 2] = 0x00, g[l + 3] = 0x0f, g[l + 4] = 0x0a;
+        pb_init(&x, 0);
+        pb_filter(&x, 0, c[k].id, pb_obj(&x, g, l + 5, 1), 1, 2);
+        pb_ret(&x, 1, ANX_A_DENY, 0);
+        pb_ret(&x, 2, 0, 0);
+        uint8_t *b = pb_link(&x, &len);
+        if (anx_sbp_parse(&p, b, len, &w)) printf("%s at %#x\n", w.msg, w.at), assert(0);
+        q.op = ANX_OP_IOKIT_OPEN_USER_CLIENT, q.more = io, q.nmore = 5;
+        if (k & 1) q.name = io[0].s, q.name_id = 0x11, q.nlen = (uint32_t)strlen(io[0].s);
+        if (anx_sb_check(0, &p, &q, &r) != c[k].hit) printf("names case %u\n", k), assert(0);
+    }
+}
+
 int main(void) {
     net_test();
+    names_test();
     static struct pb b;
     const char *why;
     /* ---- profile A ---- */

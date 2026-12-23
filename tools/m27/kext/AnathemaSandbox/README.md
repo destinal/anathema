@@ -51,6 +51,7 @@ here. What is asked, and about what:
 | unix socket connect, sendto | network-outbound | its file: path, vnode-type SOCKET. socket-domain and the like match nothing. A socketpair is not asked |
 | unix socket bind | network-bind | the file it makes, vnode-type SOCKET; file-write-create is asked too |
 | get / expose a task port | mach-task-name, -inspect, -read, mach-priv-task-port by flavor | target = how the process relates to the asking one. A process's own name, inspect and read port are not asked about, its control port is |
+| IOKit open | iokit-open-service about the service, then iokit-open-user-client about the user client | iokit-registry-entry-class and iokit-user-client-class = its class or any it inherits from; iokit-connection = the user client's own class; iokit-user-client-type only for iokit-open-service (there it matches nothing for the user client) |
 
 `sysctl security.mac.sandbox.ops` counts, per operation, how often it was asked, how often the profile allows it whatever
 it is about (then nothing is fetched), how often the answer was no, and the time the asking took.
