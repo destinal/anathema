@@ -233,6 +233,15 @@ static void test_caps(void)
 	OK(hbit(he + 6, 2) && hbit(he + 6, 3) && !hbit(he + 6, 4));		/* 40 and 80 MHz, 160 MHz, not 80+80 */
 	OK(hbit(he + 6, 13) && hbit(he + 6, 32));				/* LDPC; SU beamformee */
 	OK((he[6 + 9] >> 6) == 2);						/* nominal padding 16 us: bits 78 and 79 */
+	/* the whole element for a two-stream 160 MHz station, bit by bit as in 9.4.2.248. MAC: HTC; 16 us padding of trigger frames (10-11);
+	 * acknowledging all, buffer reports (17, 19); A-MPDU exponent +2 (27-28); OPS, A-MSDU in A-MPDU (37, 38); HT and VHT trigger frames (47).
+	 * PHY: widths (2, 3); class A, LDPC, 1x LTF (12-14); NDP 4x, STBC both ways, Doppler (17-20); DCM 16-QAM and 2 streams out, 16-QAM in
+	 * (24-28); beamformee, 4 streams at both widths (32, 34-39); Ng 16 (46, 47); codebooks, triggered feedback, extended range (48-50, 53);
+	 * no PPE thresholds (55); power boost, 4x LTF with 0.8 us, Nc 2 (57-59); extended range, 20 and 80 in 160 MHz, DCM on 996 tones
+	 * (64, 66-68, 70-71); long SIG-B, 1024-QAM on small units, full width as MU (72, 74-77), 16 us (78-79) */
+	static const u8 want[25] = { 0x01, 0x08, 0x0a, 0x10, 0x60, 0x80, 0x0c, 0x70, 0x1e, 0x1f, 0x6d, 0xc0, 0x27, 0x0e, 0x9d, 0xbd, 0x00,
+		0xfa, 0xff, 0xfa, 0xff, 0xfa, 0xff, 0xfa, 0xff };
+	OK(n == 25 && !memcmp(he, want, 25));
 	OK(get_unaligned_le16(he + 17) == 0xfffa && get_unaligned_le16(he + 21) == 0xfffa);	/* two streams, MCS 0-11 */
 }
 
@@ -368,12 +377,68 @@ static u8 ies80[] = { 1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108, 5, 4, 0, 2, 0
 	45, 26, 0x6f, 0, 0x17, 0xff, 0xff, [28 + 28] = 61, 22, 36, 5, [28 + 28 + 24] = 191, 12, 0x32, 0, 0x80, 3, 0xfa, 0xff, 0, 0, 0xfa, 0xff, 0, 0,
 	192, 5, 1, 42, 50, 0, 0, 221, 24, 0, 0x50, 0xf2, 2, 1, 1, 0, 0, 3, 0xa4, 0, 0, 0x27, 0xa4, 0, 0, 0x42, 0x43, 94, 0, 0x62, 0x32, 47, 0 };
 
+/* the last command of this class and function since FROM whose octet AT is V (AT < 0: any) */
+static const u8 *find_cmd(unsigned from, u8 cls, u8 func, int at, u8 v)
+{
+	for (unsigned i = ncmd; i-- > from; )
+		if (cmd[i % 512].cat == H2C_CAT_MAC && cmd[i % 512].cls == cls && cmd[i % 512].func == func && (at < 0 || cmd[i % 512].d[8 + at] == v))
+			return cmd[i % 512].d + 8;
+	return NULL;
+}
+
+/* what the card's address and key memories are told. An entry: word 2 bit 0 valid, our address in octets 16-21, the access point's in
+ * 22-27, word 8 station number, word 9 association number, word 10 which of its seven keys are valid and where the first three are */
+static void test_cams(unsigned from, const u8 *key)
+{
+	const u8 *a = find_cmd(from, H2C_CL_MAC_ADDR_CAM_UPDATE, H2C_FUNC_MAC_ADDR_CAM_UPD, -1, 0), *k0, *k1;
+	OK(a != NULL);
+	if (!a) return;
+	OK((a[8] & 1) && !memcmp(a + 16, me, 6) && !memcmp(a + 22, ap, 6));
+	OK((get_unaligned_le32(a + 36) & 0xfff) == 5);
+	OK(hweight8(a[40]) == 2);						/* pairwise and group */
+	OK(a[41] != a[42] || a[41] != a[43]);
+	k0 = find_cmd(from, H2C_CL_MAC_SEC_CAM, H2C_FUNC_MAC_SEC_UPD, 0, 0); k1 = find_cmd(from, H2C_CL_MAC_SEC_CAM, H2C_FUNC_MAC_SEC_UPD, 0, 1);
+	OK(k0 && k1);								/* two entries, 0 and 1, both CCMP-128 with the key as it is */
+	if (!k0 || !k1) return;
+	OK((k0[4] & 15) == RTW89_SEC_KEY_TYPE_CCMP128 && (k1[4] & 15) == RTW89_SEC_KEY_TYPE_CCMP128);
+	OK(!memcmp(k0 + 8, key, 16) && !memcmp(k1 + 8, key, 16));
+}
+
+/* the power limits in the card's registers, 40 octets for one antenna and 40 for two, in half dBm: not above any single region's */
+static void test_power(const char *what)
+{
+	static const u8 regions[] = { RTW89_FCC, RTW89_ETSI, RTW89_MKK };
+	const struct rtw89_regd *own = dev->regulatory.regd;
+	struct rtw89_regd one = *own;
+	s8 ww[80], r[80]; int most = -128, least = 127, above = 0;
+	OK(own->txpwr_regd[RTW89_BAND_2G] == RTW89_WW && own->txpwr_regd[RTW89_BAND_5G] == RTW89_WW);
+	rtw_os_lock(); wiphy_lock(rtw_wiphy);
+	rtw89_core_set_chip_txpwr(dev);
+	memcpy(ww, (u8 *)regs + 0xd2ec, 80);
+	for (unsigned k = 0; k < 3; k++) {
+		one.txpwr_regd[RTW89_BAND_2G] = one.txpwr_regd[RTW89_BAND_5G] = regions[k];
+		dev->regulatory.regd = &one;
+		rtw89_core_set_chip_txpwr(dev);
+		memcpy(r, (u8 *)regs + 0xd2ec, 80);
+		for (int i = 0; i < 80; i++)
+			above += ww[i] > r[i];
+	}
+	dev->regulatory.regd = own;
+	rtw89_core_set_chip_txpwr(dev);
+	OK(!memcmp(ww, (u8 *)regs + 0xd2ec, 80));
+	wiphy_unlock(rtw_wiphy); rtw_os_unlock();
+	for (int i = 0; i < 80; i++)
+		if (ww[i]) { most = max_t(int, most, ww[i]); least = min_t(int, least, ww[i]); }
+	printf("  %s: limits from %d.%d to %d.%d dBm, %d of 240 above a region's own\n", what, least / 2, least % 2 * 5, most / 2, most % 2 * 5, above);
+	OK(above == 0 && most > 10 && most <= 46);
+}
+
 static void test_join(void)
 {
 	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 0x11, .ies = ies80, .ies_len = sizeof ies80 };
 	u8 beacon[12 + sizeof ies80] = { 0 }, body[512], key[16] = { 1, 2, 3 }, eth[64] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45, 0xb8 };
 	u8 addba[9] = { 3, 0, 7, 0x03, 0x10, 0, 0, 0x00, 0x64 };		/* TID 0, 64 frames, from 1600 */
-	int n; unsigned f0, before;
+	int n; unsigned f0, before, c0 = ncmd;
 	memcpy(b.bssid, ap, 6); memcpy(beacon + 12, ies80, sizeof ies80);
 	OK(rtw_sta_tx_mgmt(IEEE80211_STYPE_PROBE_REQ, body, 10) == -ENOTCONN);	/* no channel, no transmission */
 	OK(rtw_sta_tx(eth, 60) == -ENOTCONN);
@@ -402,6 +467,7 @@ static void test_join(void)
 	OK(rtw_sta_tx(eth, 60) == -ENOTCONN);					/* the port is closed */
 	OK(rtw_sta_set_key(1, 0, key, NULL) == 0 && rtw_sta_set_key(0, 1, key, NULL) == 0);
 	OK(rtw_sta_authorize() == 0);
+	rtw_os_lock(); test_cams(c0, key); rtw_os_unlock(); test_power("channel 36, 160 MHz");
 	f0 = nframes; OK(rtw_sta_tx(eth, 60) == 0);
 	for (int i = 0; i < 10000 && nframes < f0 + 2; i++) usleep(100);
 	/* ... and the driver asks for a block ack agreement for its TID; the two leave by different threads, in either order */
@@ -430,6 +496,10 @@ static void test_join(void)
 	rtw_sta_leave(); OK(!S.sta && !S.ctx && S.vif && !S.assoc);
 	OK(rtw_sta_tx(eth, 60) == -ENOTCONN);
 	OK(rtw_sta_join(&b) == 0); rtw_sta_leave();				/* and again */
+	{ static u8 ies24[] = { 1, 8, 0x82, 0x84, 0x8b, 0x96, 12, 18, 24, 36, 50, 4, 48, 72, 96, 108, 3, 1, 11 }; u8 bc24[12 + sizeof ies24] = { 0 };
+	  b.channel = 11; b.ies = ies24; b.ies_len = sizeof ies24; memcpy(bc24 + 12, ies24, sizeof ies24);
+	  rx(air(0x0080, (const u8 *)"\xff\xff\xff\xff\xff\xff", ap, ap, 2, bc24, sizeof bc24, 0, 2462));
+	  OK(rtw_sta_join(&b) == 0); test_power("channel 11, 20 MHz"); rtw_sta_leave(); }
 }
 
 int main(void)

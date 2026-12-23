@@ -39,7 +39,7 @@ static const u8 *fwpos; static bool fw_header;
 static int fw_fault;					/* 1: no path for commands, 2: bad checksum, 3: silent mailbox */
 static bool hold;					/* releases wait */
 static struct { u16 seq; u8 qsel, macid; } rel[8192]; static u32 nrel, relout;
-static struct { u8 ch, qsel; u32 len; u8 d[1700]; } sent[2048]; static u32 nsent;
+static struct { u8 ch, qsel; u32 len, w[14]; u8 d[1700]; } sent[2048]; static u32 nsent;
 
 static u16 num(u32 a) { return *(u16 *)(card + a); }
 static void irq_raise(u32 haxi) { R(0x10b4) |= haxi; }
@@ -181,6 +181,7 @@ static void card_tx(int ch)
 		}
 		if (got != size)
 			FAULT("channel %d: frame of %u bytes, pieces of %u", ch, size, got);
+		memcpy(sent[at].w, b, w0 >> 22 & 1 ? 56 : 32);
 		sent[at].ch = (u8)ch; sent[at].qsel = w2 >> 17 & 63; sent[at].len = got;
 		nsent++; n.frames++;
 		if (nrel - relout >= 8192) {
@@ -424,6 +425,7 @@ static const u8 ap[6] = { 2, 0, 0, 0, 0, 1 };
 static u8 beacon[24 + 12 + 40] = { 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 1,
 	[36] = 1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108, 221, 24, 0, 0x50, 0xf2, 2, 1, 1, 0, 0, 3, 0xa4, 0, 0, 0x27, 0xa4, 0, 0, 0x42, 0x43, 94, 0, 0x62, 0x32, 47, 0 };
 
+#define S_MACID(d) ((u32)rtw89_sta_get_link_inst((struct rtw89_sta *)S.sta->drv_priv, 0)->mac_id)
 static bool wait_until(volatile u32 *v, u32 want)
 {
 	for (int i = 0; i < 30000 && *v < want; i++)
@@ -452,6 +454,7 @@ static void test_commands(void)
 static void test_transmit(void)
 {
 	u8 eth[1514] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
+	u64 last_pn = 0;
 	u32 from = nsent, next = 0, refused = 0, released;
 	int i;
 	/* 1000 frames of every size while no release report comes: the driver stops by itself, and the queue says it is full */
@@ -485,6 +488,12 @@ static void test_transmit(void)
 				u32 l = 60 + next % 1455;
 				bool ok = get_unaligned_le32(d + 26 + 8 + 26) == next && sent[from % 2048].len == 26 + 8 + l - 14;
 				for (u32 k = 44; ok && k < l; k++) ok = d[26 + 8 - 14 + k] == (u8)(next + k);
+				/* the packet number, in words 4 and 5, is one more each time; encrypt: key found by the station's entry, CCMP */
+				const u32 *w = sent[from % 2048].w;
+				u64 pn = (w[4] >> 16 & 0xff) | (w[4] >> 24) << 8 | (u64)w[5] << 16;
+				ok &= pn > last_pn && pn <= last_pn + 3 && (w[1] & 15) == RTW89_SEC_KEY_TYPE_CCMP128 && (d[1] & 0x40) && (w[0] >> 24 & 31) == 1;
+				ok &= !(w[2] >> 24 & 127) == !S_MACID(dev);
+				last_pn = pn;
 				if (!ok) { OK(!"frame out of order or damaged"); printf("  frame %u: %u\n", next, get_unaligned_le32(d + 60)); rtw_os_unlock(); return; }
 				next++;
 			}
@@ -501,9 +510,9 @@ static void test_transmit(void)
 
 static void test_receive(void)
 {
-	u8 f[1600] = { 0x88, 0x02, 0, 0, 0x00, 0xe0, 0x4c, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9 };
+	u8 f[1640] = { 0x88, 0x42, 0, 0, 0x00, 0xe0, 0x4c, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9 };
 	u32 i = 0, full = 0;
-	memcpy(f + 26, "\xaa\xaa\x03\0\0\0\x08\0", 8);
+	f[29] = 0x20; memcpy(f + 34, "\xaa\xaa\x03\0\0\0\x08\0", 8);
 	rx_next = rx_got = rx_wrong = 0;
 	/* 5000 frames in bursts larger than the ring of 256 */
 	while (i < 5000) {
@@ -511,9 +520,10 @@ static void test_receive(void)
 		for (u32 k = 0; k < 400 && i < 5000; k++) {
 			u32 len = 4 + i % 1500;
 			put_unaligned_le16((u16)(i << 4), f + 22);
-			put_unaligned_le32(i, f + 34);
-			for (u32 b = 4; b < len; b++) f[34 + b] = (u8)(i * 7 + b);
-			if (!card_rx(0, 0, 4u << 16, 1u, f, 34 + len + 4)) { full++; break; }
+			f[26] = (u8)(i + 1); f[27] = (u8)((i + 1) >> 8);		/* the packet number; the card leaves it and the checksum in place */
+			put_unaligned_le32(i, f + 42);
+			for (u32 b = 4; b < len; b++) f[42 + b] = (u8)(i * 7 + b);
+			if (!card_rx(0, 0, 4u << 16, 1u | 1u << 2, f, 42 + len + 8 + 4)) { full++; break; }
 			i++;
 		}
 		rtw_os_unlock();
@@ -526,6 +536,7 @@ static void test_receive(void)
 int main(void)
 {
 	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 1, .ies = beacon + 36, .ies_len = 36 };
+	static const u8 key[16] = { 7, 7 };
 	unsigned long t;
 	int r;
 	host_fw_dir = getenv("RTW89_FW");
@@ -549,7 +560,7 @@ int main(void)
 			memset(IEEE80211_SKB_RXCB(s), 0, sizeof(struct ieee80211_rx_status)); IEEE80211_SKB_RXCB(s)->freq = 5180;
 			ieee80211_rx_napi(S.hw, NULL, s, NULL);
 			rtw_os_unlock();
-			OK((r = rtw_sta_join(&b)) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_authorize() == 0);
+			OK((r = rtw_sta_join(&b)) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
 			test_transmit(); test_receive();
 			/* and out of the middle of it all */
 			hold = true;

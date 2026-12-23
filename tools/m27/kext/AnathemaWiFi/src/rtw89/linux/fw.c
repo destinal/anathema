@@ -1637,8 +1637,9 @@ int rtw89_fw_recognize_elements(struct rtw89_dev *rtwdev)
 			return ret;
 
 		if (handler->name)
-			rtw89_info(rtwdev, "Firmware element %s version: %4ph\n",
-				   handler->name, hdr->ver);
+			/* ANX: no %ph here */
+			rtw89_info(rtwdev, "Firmware element %s version: %02x %02x %02x %02x\n",
+				   handler->name, hdr->ver[0], hdr->ver[1], hdr->ver[2], hdr->ver[3]);
 
 		unrecognized_elements &= ~BIT(elem_id);
 next:
