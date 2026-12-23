@@ -13,7 +13,6 @@ pub use tree::{Data, Inode, MemFs, Meta, Node, Tree};
 
 const NECP: &[u8] = include_bytes!("../data/necp.plist");
 const NETDETECT: &[u8] = include_bytes!("../data/netdetect.plist");
-const MENUBAR: &[u8] = include_bytes!("../data/MenuBar.plist");
 const FUSEBOARD: &[u8] = include_bytes!("../data/FuseBoard.plist");
 // apply.sh takes these two from next to itself (see anathema-bootfix.sh for what the job does at boot)
 const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
@@ -762,12 +761,8 @@ impl Applier {
         self.t.write_bytes(np, NETDETECT, 0o644, 0, Some(0))?;
         say(&format!("installed {}", rel(np)));
 
-        say("== fix273mb: legacy menu bar");
         let ff = "/Library/Preferences/FeatureFlags/Domain";
         self.t.mkdir_p(ff)?;
-        self.t.write_bytes(&format!("{ff}/MenuBar.plist"), MENUBAR, 0o644, 0, Some(0))?;
-        say(&format!("installed {}/MenuBar.plist", rel(ff)));
-
         // 27.3 turns enable_skybridge on, so WindowServer calls FUSBBeginTrackingProcess on its main thread for every
         // new client, blocking on a synchronous runningboardd lookup (up to 6.8 s stalls on real hardware).
         say("== fix273sb: SkyBridge off (FuseBoard/enable_skybridge)");
@@ -1031,7 +1026,7 @@ mod embedded_tests {
 
     #[test]
     fn embedded_files_have_unix_line_endings() {
-        for b in [super::NECP, super::NETDETECT, super::MENUBAR, super::FUSEBOARD] {
+        for b in [super::NECP, super::NETDETECT, super::FUSEBOARD] {
             assert!(!b.contains(&b'\r'));
         }
     }
