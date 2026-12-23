@@ -64,3 +64,13 @@ static int anx_v_setacl(kauth_cred_t cred, struct vnode *vp, void *label) {
     if (!anx_eval_on) return anx_h_vnode_check_setacl((uint64_t)cred, (uint64_t)vp, (uint64_t)label, 0, 0, 0);
     return anx_file1(ANX_OP_FILE_WRITE_ACL, vp);
 }
+/* setattrlist: Finder info has its own operation, every other attribute (times, mode, owner too) is file-write*; the
+ * kernel asks the flags hook as well when flags are among them */
+static int anx_v_setattrlist(kauth_cred_t cred, struct vnode *vp, void *label, struct attrlist *al) {
+    if (!anx_eval_on) return anx_h_vnode_check_setattrlist((uint64_t)cred, (uint64_t)vp, (uint64_t)label, (uint64_t)al, 0, 0);
+    int ops[2], n = 0;
+    if (!al || !vp) return 0;
+    if (al->commonattr & ATTR_CMN_FNDRINFO) ops[n++] = ANX_OP_FILE_WRITE_FINDERINFO;
+    if ((al->commonattr & ~ATTR_CMN_FNDRINFO) | al->volattr | al->dirattr | al->fileattr | al->forkattr) ops[n++] = ANX_OP_FILE_WRITE;
+    return n ? anx_file(ops, n, vp, 0, 0, 0) : 0;
+}

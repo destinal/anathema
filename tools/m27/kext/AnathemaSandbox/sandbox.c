@@ -2033,6 +2033,7 @@ static const void *const anx_ops[512] = {
     [280] = (const void *)anx_v_utimes,
     [279] = (const void *)anx_v_chown,
     [320] = (const void *)anx_v_setacl,
+    [275] = (const void *)anx_v_setattrlist,
 #pragma clang diagnostic pop
 };
 static struct anx_policy_conf anx_conf = { "Sandbox", "AnathemaSandbox (containers; profiles evaluated, report-only by default)", 0, 0,
