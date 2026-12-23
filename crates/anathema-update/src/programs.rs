@@ -458,6 +458,11 @@ impl Updater<'_> {
         self.drop_next()
     }
 
+    /// The update that has started, but whose programs are not all in place yet.
+    pub(crate) fn programs_waiting(&self) -> Option<String> {
+        self.record("next.json").ok().flatten().filter(|r| r.stage == Stage::Started).map(|r| r.version)
+    }
+
     /// Whether the update `version` left its programs where they were although it was installed.
     pub(crate) fn programs_kept_back(&self, version: &str) -> bool {
         self.record("last.json").ok().flatten().is_some_and(|r| r.version == version && r.stage == Stage::Old && !r.programs.is_empty())

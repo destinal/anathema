@@ -7,7 +7,8 @@ use anathema_update::esp::EspOpener;
 use anathema_update::trustlist;
 use anathema_update::updater::{Outcome, Updater};
 use anathema_xboot::trustlist::can_replace;
-use anathema_xboot::update::{check, undo_damaged, Esp, Outcome as Loader};
+use anathema_xboot::update::{take_back, undo_damaged, Esp, Outcome as Loader};
+use common::image::{start, Image};
 use common::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -154,37 +155,6 @@ impl EspOpener for Disk<'_> {
     }
 }
 
-struct Image(Mem);
-impl Image {
-    fn fs(&self) -> fatfs::FileSystem<Mem> {
-        fatfs::FileSystem::new(self.0.clone(), fatfs::FsOptions::new()).unwrap()
-    }
-}
-impl Esp for Image {
-    fn read(&mut self, p: &str) -> Option<Vec<u8>> {
-        let fs = self.fs();
-        let mut out = Vec::new();
-        let r = fs.root_dir().open_file(p).ok()?.read_to_end(&mut out);
-        r.ok().map(|_| out)
-    }
-    fn exists(&mut self, p: &str) -> Option<bool> {
-        Some(self.fs().root_dir().open_file(p).is_ok())
-    }
-    fn write(&mut self, p: &str, data: &[u8]) -> bool {
-        let fs = self.fs();
-        let Ok(mut f) = fs.root_dir().create_file(p) else { return false };
-        f.truncate().is_ok() && f.write_all(data).is_ok()
-    }
-    fn remove(&mut self, p: &str) -> bool {
-        self.fs().root_dir().remove(p).is_ok()
-    }
-    fn rename(&mut self, from: &str, to: &str) -> bool {
-        let fs = self.fs();
-        let root = fs.root_dir();
-        root.rename(from, &root, to).is_ok()
-    }
-}
-
 struct Mac {
     env: Env,
     esp: Mem,
@@ -246,13 +216,16 @@ impl Mac {
         self.boots += 1;
         let (mut esp, mut log) = (Image(self.esp.clone()), String::new());
         for _ in 0..8 {
-            if check(&mut esp, &mut log) == Loader::RolledBack {
+            if start(&mut esp) == Loader::RolledBack {
                 continue;
             }
             if esp.read("anathema/xkc.bin").is_some_and(|k| can_replace(&k)) {
                 break;
             }
-            assert_ne!(undo_damaged(&mut esp, can_replace, &mut log), Loader::Failed, "{log}");
+            match undo_damaged(&mut esp, can_replace, &mut log) {
+                Loader::RolledBack => assert!(take_back(&mut esp, &mut log), "{log}"),
+                o => assert_ne!(o, Loader::Failed, "{log}"),
+            }
         }
         let there: Vec<(String, usize)> = snapshot(&self.esp).into_iter().map(|(n, d)| (n, d.len())).collect();
         let kc = Image(self.esp.clone()).read("anathema/xkc.bin").unwrap_or_default();
@@ -411,6 +384,7 @@ fn power_cuts_after_the_first_start() {
         (0..2).for_each(|_| m.boot(true));
         assert_eq!((m.on_disk(A), m.on_disk(B)), (a(1), b(1)));
         assert_eq!(listed(&m.kc()), hs(&[&a(0), &a(1), &b(0), &b(1), &c()]));
+        assert_eq!(m.message(), "Update 0.2.0 started fine.");
         m.no_leftovers();
     });
     assert!(n > 20 && half.get() > 0, "{n} writes, {} with half of the programs", half.get());
@@ -494,6 +468,24 @@ fn damaged_later_the_loader_goes_back_and_the_programs_follow() {
         m.boot(true);
         m.no_leftovers();
     }
+}
+
+/// The loader went back; the power goes again while the helper brings the programs back and takes note of it.
+#[test]
+fn power_cuts_on_the_way_back_lose_neither_programs_nor_the_message() {
+    let mut start = updated();
+    let mut kc = start.kc();
+    kc[3000 + 16 + 24 + 40] ^= 1;
+    assert!(Image(start.esp.clone()).write("anathema/xkc.bin", &kc));
+    start.boot(false);
+    let n = every_cut(&start, |u| { let _ = u.process_queue(); }, |mut m, _| {
+        m.boot(true);
+        assert_eq!((m.kc()[0], m.on_disk(A), m.on_disk(B)), (2, a(0), b(0)));
+        assert_eq!(m.message(), "The startup files of 0.2.0 were damaged, so Anathema went back to 0.1.0.");
+        m.boot(true);
+        m.no_leftovers();
+    });
+    assert!(n > 10, "{n}");
 }
 
 #[test]

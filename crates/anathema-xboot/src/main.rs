@@ -1728,6 +1728,39 @@ mod uefi_app {
     // the boot volume for anathema_xboot::update. raw protocol calls, because FileSystem has no real rename.
     struct Volume(Directory);
 
+    struct BootDisk(boot::ScopedProtocol<uefi::proto::media::block::BlockIO>);
+
+    impl BootDisk {
+        fn open() -> Option<BootDisk> {
+            let device = protocol::<uefi::proto::loaded_image::LoadedImage>(boot::image_handle())?.device()?;
+            let mut io = protocol::<uefi::proto::media::block::BlockIO>(device)?;
+            // what the firmware wrote stays before what is written here
+            (io.media().block_size() == 512 && !io.media().is_read_only() && io.flush_blocks().is_ok()).then_some(BootDisk(io))
+        }
+        fn buffer(&self, len: usize) -> Result<uefi::mem::AlignedBuffer, String> {
+            uefi::mem::AlignedBuffer::from_size_align(len, self.0.media().io_align().max(1) as usize).map_err(|_| "no memory".into())
+        }
+    }
+
+    impl anathema_fat::Disk for BootDisk {
+        fn read(&mut self, at: u64, into: &mut [u8]) -> Result<(), String> {
+            let mut buf = self.buffer(into.len())?;
+            let data = unsafe { core::slice::from_raw_parts_mut(buf.ptr_mut().cast::<u8>(), into.len()) };
+            data.fill(0);
+            let id = self.0.media().media_id();
+            self.0.read_blocks(id, at / 512, data).map_err(|e| alloc::format!("{}", e.status()))?;
+            into.copy_from_slice(data);
+            Ok(())
+        }
+        fn write(&mut self, at: u64, from: &[u8]) -> Result<(), String> {
+            let mut buf = self.buffer(from.len())?;
+            let data = unsafe { core::slice::from_raw_parts_mut(buf.ptr_mut().cast::<u8>(), from.len()) };
+            data.copy_from_slice(from);
+            let id = self.0.media().media_id();
+            self.0.write_blocks(id, at / 512, data).and_then(|_| self.0.flush_blocks()).map_err(|e| alloc::format!("{}", e.status()))
+        }
+    }
+
     impl Volume {
         fn open(&mut self, path: &str, mode: FileMode) -> uefi::Result<FileHandle> {
             let name = uefi::CString16::try_from(path.replace('/', "\\").as_str()).map_err(|_| Status::INVALID_PARAMETER)?;
@@ -1791,6 +1824,9 @@ mod uefi_app {
             };
             file.set_info(info).is_ok() && file.flush().is_ok()
         }
+        fn disk(&mut self) -> Option<alloc::boxed::Box<dyn anathema_fat::Disk + '_>> {
+            Some(alloc::boxed::Box::new(BootDisk::open()?))
+        }
     }
 
     // which of the two loader places the firmware started, for the update helper
@@ -1841,9 +1877,21 @@ mod uefi_app {
         com1(&note);
         if done == Outcome::RolledBack {
             boot::stall(core::time::Duration::from_secs(5));
-            uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status::SUCCESS, None);
+            let mut why = String::new();
+            if take_back(&mut why) {
+                uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status::SUCCESS, None);
+            }
+            print!("{}", why);
+            com1(&why);
         }
         fail_for(&trustlist::stop_message(fault), 60)
+    }
+
+    fn take_back(why: &mut String) -> bool {
+        // run() has the volume open and lets nobody else have it
+        let device = protocol::<uefi::proto::loaded_image::LoadedImage>(boot::image_handle()).and_then(|i| i.device());
+        let Some(mut fs) = device.and_then(protocol::<uefi::proto::media::fs::SimpleFileSystem>) else { return false };
+        fs.open_volume().is_ok_and(|root| anathema_xboot::update::take_back(&mut Volume(root), why))
     }
 
     pub(super) fn run() -> Status {
@@ -1878,7 +1926,8 @@ mod uefi_app {
         };
         let mut fs = FileSystem::new(fs_proto);
         // Stay on the filesystem that loaded us. The UEFI filesystem writer flushes
-        // each checkpoint. Never switch to a raw disk or write after ExitBootServices.
+        // each checkpoint. Never switch to a raw disk (but for the last
+        // writes before a reset, see take_back) or write after ExitBootServices.
         let paths = [
             cstr16!("\\anathema\\early0.log"),
             cstr16!("\\anathema\\early1.log"),
@@ -1918,7 +1967,12 @@ mod uefi_app {
         }
         if update == anathema_xboot::update::Outcome::RolledBack {
             boot::stall(core::time::Duration::from_micros(2_000_000));
-            uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status::SUCCESS, None);
+            let mut why = String::new();
+            if take_back(&mut why) {
+                uefi::runtime::reset(uefi::runtime::ResetType::COLD, Status::SUCCESS, None);
+            }
+            print!("{}", why);
+            com1(&why);
         }
         // switch the machine off: macos cannot (its shutdown ends in the _halt_all_cpus reset hook, no acpi s5).
         // a) \anathema\xpoweroff: deleted first, so a failed delete never turns into a power-off on every start;
