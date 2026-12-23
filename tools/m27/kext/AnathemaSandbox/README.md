@@ -57,6 +57,7 @@ here. What is asked, and about what:
 | mmap of a file with PROT_EXEC (every dylib) | file-map-executable | the file. Making an existing mapping executable is not asked |
 | mmap with MAP_JIT | dynamic-code-generation | no subject; the caller sees EINVAL, as there. Other executable anonymous memory is not asked |
 | stat (not fstat) | file-read-metadata | the file |
+| readlink, and each lookup that follows a link | file-read-metadata | the link itself |
 
 `sysctl security.mac.sandbox.ops` counts, per operation, how often it was asked, how often the profile allows it whatever
 it is about (then nothing is fetched), how often the answer was no, and the time the asking took.

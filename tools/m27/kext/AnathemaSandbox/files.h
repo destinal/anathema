@@ -6,3 +6,7 @@ static int anx_v_stat(kauth_cred_t cred, kauth_cred_t file, struct vnode *vp, vo
     if (!anx_eval_on) return anx_h_vnode_check_stat((uint64_t)cred, (uint64_t)file, (uint64_t)vp, (uint64_t)label, 0, 0);
     return anx_file1(ANX_OP_FILE_READ_METADATA, vp);
 }
+/* readlink, and every lookup that follows the link */
+static int anx_v_readlink(kauth_cred_t cred, struct vnode *vp, void *label) {
+    return anx_eval_on ? anx_file1(ANX_OP_FILE_READ_METADATA, vp) : 0;
+}
