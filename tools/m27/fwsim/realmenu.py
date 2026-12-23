@@ -65,6 +65,10 @@ CASES = {
     "panic-and-next-ignored": dict(quirks="by-drive+ignore-next", plan="aa", want="OO", spoil="panic-2"),
     "loader-over-the-menu": dict(quirks="by-drive", plan="aa", want="OO", spoil="old-updater"),
 }
+# by-drive goes by port when it sees a PC for the first time: ours has to be there first, or the menu never runs
+for c in CASES.values():
+    if "by-drive" in c["quirks"]:
+        c.setdefault("layout", "two-ours-first")
 run.SYSTEMS["opencore-named"] = (["EFI/OC/OpenCore.efi"], ("OpenCore", "EFI/OC/OpenCore.efi"))
 
 
@@ -271,8 +275,13 @@ def main():
             continue
         want = [{"W": "W"}.get(w, w) for w in c["want"]]
         ok = [x[0] for x in out] == want and not re.search(r"system: ([2-9]|\d\d)", str(out[-1][2]))
+        # where ours is started first, the other system can only come up through a restart by our menu, or not at all
+        unused = "by-drive" in c["quirks"] and any(w == "O" and not n and l in "ae" for (w, n, _), l in zip(out, c["plan"]))
+        ok = ok and not (unused and not name.startswith("panic-at-once"))
         bad += not ok
         print(f"{'ok   ' if ok else 'WRONG'} {name}: plan {c['plan']}, wanted {' '.join(want)}, got {' '.join(w + (f'+{n}' if n else '') for w, n, _ in out)}", flush=True)
+        if unused:
+            print("        the menu did not run in every start it should have")
         for i, (_, _, said) in enumerate(out):
             if said:
                 print(f"        start {i + 1}: {' / '.join(said)}", flush=True)
