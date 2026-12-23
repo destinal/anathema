@@ -120,6 +120,68 @@ mod clock {
     }
 }
 
+/// Seen on a Dell (Aptio, UEFI 2.31): the firmware's text console reports an error while a program holds the graphics
+/// output exclusively. ConOut's functions are replaced by ones that ask who has it open, at every call.
+mod text {
+    use super::*;
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use uefi::proto::console::gop::GraphicsOutput;
+    use uefi::table::system_table_raw;
+    use uefi::Identify;
+    use uefi_raw::protocol::console::SimpleTextOutputProtocol as Out;
+    use uefi_raw::table::boot::BootServices;
+
+    static mut REAL: Option<(unsafe extern "efiapi" fn(*mut Out, *const u16) -> Status, unsafe extern "efiapi" fn(*mut Out, usize) -> Status, unsafe extern "efiapi" fn(*mut Out) -> Status)> = None;
+    static REFUSED: AtomicU32 = AtomicU32::new(0);
+    const EXCLUSIVE: u32 = 0x20;
+
+    fn taken() -> bool {
+        let Some(st) = system_table_raw() else { return false };
+        let bs = unsafe { st.as_ref() }.boot_services.cast::<BootServices>();
+        if bs.is_null() {
+            return false;
+        }
+        let yes = boot::find_handles::<GraphicsOutput>().unwrap_or_default().into_iter().any(|h| unsafe {
+            let (mut list, mut n) = (core::ptr::null_mut(), 0usize);
+            if ((*bs).open_protocol_information)(h.as_ptr(), &GraphicsOutput::GUID, &mut list, &mut n) != Status::SUCCESS || list.is_null() {
+                return false;
+            }
+            let held = core::slice::from_raw_parts(list, n).iter().any(|e| e.attributes & EXCLUSIVE != 0);
+            let _ = ((*bs).free_pool)(list.cast());
+            held
+        });
+        if yes && REFUSED.fetch_add(1, Relaxed) < 3 {
+            say!("TEXT refused: somebody holds the graphics output exclusively");
+        }
+        yes
+    }
+
+    unsafe extern "efiapi" fn string(this: *mut Out, s: *const u16) -> Status {
+        if taken() { Status::DEVICE_ERROR } else { (REAL.unwrap().0)(this, s) }
+    }
+    unsafe extern "efiapi" fn attribute(this: *mut Out, a: usize) -> Status {
+        if taken() { Status::DEVICE_ERROR } else { (REAL.unwrap().1)(this, a) }
+    }
+    unsafe extern "efiapi" fn clear(this: *mut Out) -> Status {
+        if taken() { Status::DEVICE_ERROR } else { (REAL.unwrap().2)(this) }
+    }
+
+    pub fn install() {
+        let Some(st) = system_table_raw() else { return };
+        unsafe {
+            let out = st.as_ref().stdout.cast::<Out>();
+            if out.is_null() || (*(&raw const REAL)).is_some() {
+                return;
+            }
+            REAL = Some((core::mem::transmute((*out).output_string), (*out).set_attribute, (*out).clear_screen));
+            (*out).output_string = core::mem::transmute(string as unsafe extern "efiapi" fn(*mut Out, *const u16) -> Status);
+            (*out).set_attribute = attribute;
+            (*out).clear_screen = clear;
+        }
+        say!("TEXT console watched");
+    }
+}
+
 struct Pc {
     quirks: Vec<String>,
     d: Drives,
@@ -497,6 +559,9 @@ impl Pc {
             // Fast Boot: only the drive that is started from gets its drivers
             if self.has("fast-boot") {
                 self.d.only(t.partition);
+            }
+            if self.has("text-needs-gop") {
+                text::install();
             }
             // a board with no console to read from, or to write to
             if let Some(mut st) = uefi::table::system_table_raw() {
