@@ -44,7 +44,8 @@ pub struct Program {
     /// A Go program (`__go_buildinfo`): Go saves return addresses (gobuf.pc, the morestack caller) and later branches
     /// to them, so every call's return site can be resumed (`resume`, Lifter::go_check, the runtime's aot_go_after).
     pub go: bool,
-    /// the program can look at the floating-point exception flags: `fcmpe` of a quiet NaN raises invalid only then
+    /// the program can look at the floating-point exception flags (an import, or `mrs xN, fpsr`): `fcmpe` of a quiet NaN
+    /// raises invalid only then
     pub fpflags: bool,
     /// per unit, in Go programs: the return sites of its calls that are in the unit (labels the unit can be entered at)
     pub resume: Vec<Vec<u64>>,
@@ -126,7 +127,8 @@ impl Program {
         }
         // SQADD, UQADD, SQSUB and UQSUB are lowered without FPSR.QC, the "something saturated" flag. A program that reads
         // FPSR gets them from the interpreter, which sets it as the other saturating instructions do.
-        if insns.values().any(|x: &(u32, Insn)| matches!(x.1, Insn::Mrs { id: FPSR, .. })) {
+        let reads_fpsr = insns.values().any(|x: &(u32, Insn)| matches!(x.1, Insn::Mrs { id: FPSR, .. }));
+        if reads_fpsr {
             for x in insns.values_mut() {
                 if matches!(x.1, Insn::VInt { op: IOp::Sqadd | IOp::Uqadd | IOp::Sqsub | IOp::Uqsub, .. }) {
                     x.1 = Insn::VInterp { word: x.0 };
@@ -145,7 +147,7 @@ impl Program {
             data: dic.iter().map(|&(a, l)| (a, a + l)).collect(),
             eh: crate::eh::EhInfo::parse(m),
             go: is_go(m),
-            fpflags: reads_fpflags(m),
+            fpflags: reads_fpsr || reads_fpflags(m),
             resume: vec![],
         };
         // Function starts.
