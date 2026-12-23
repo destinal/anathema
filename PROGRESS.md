@@ -6,7 +6,7 @@ Anyone, human or agent, may commit changes to this file directly to `main`, with
 
 ## Where it stands
 
-Updated 2026-12-21.
+Updated 2026-12-23.
 
 Target: macOS 27.3, the final release (26C62). The QEMU column was re-booted on 26C62 on 2026-12-15 (loader, kernel and desktop). The Dell column was re-run on 26C62 on 2026-12-20, installed by the graphical installer (test13). The HP and Ryzen columns were last booted on the 27.3 release candidate (26C5056a). ✅ works · 🟡 partly or slow · ❌ not working yet · untested · ➖ does not apply
 
@@ -19,7 +19,7 @@ Target: macOS 27.3, the final release (26C62). The QEMU column was re-booted on 
 | Ethernet and internet | ✅ | ✅ | ✅ | untested |
 | Audio | 🟡 | untested | untested | untested |
 | Sleep and wake (S3) | ✅ headless, or with AnathemaFB | untested | untested | untested |
-| Graphics acceleration (Metal) | ❌ | ❌ software rendering | 🟡 | untested |
+| Graphics acceleration (Metal) | ❌ | ❌ software rendering | 🟡 | 🟡 single programs, GTX 1650 |
 | Multi-core | 🟡 | ✅ 4 cores, one install | ✅ | 🟡 12 threads, one boot |
 | Wi-Fi (Intel AX200, AX201, AX101, AX203, AX210, AX211, 9260, 9560, 9462) | 🟡 emulated cards | ➖ | untested | untested |
 | Wi-Fi (Qualcomm WCN6855, QCA6390) | 🟡 emulated cards | ➖ | untested | untested |
@@ -33,7 +33,7 @@ Target: macOS 27.3, the final release (26C62). The QEMU column was re-booted on 
 - **QEMU** combines results from several runs. The [26C62 build](#2026-12-15) reached Finder, Dock and the menu bar clock with four CPUs. The single-CPU `full5` test used the earlier build with [1,008 recompiled programs](tools/m27/r273/pipeline/aot_targets.txt). The last two rows describe image contents. Individual apps still have [known issues](tools/m27/aot/KNOWN-ISSUES.md), including missing menu-bar status items.
 - **Dell** results come from a native 26C62 install by the graphical installer (test13, 2026-12-20), beside an existing Linux on internal SATA. Its first boot reached the login window and the desktop on all cores, with Finder, the Dock, System Settings and Safari online. The kernel paused for about two minutes early in that boot. A Dell XPS 8700 (i7-4790K) also reached the desktop login from a test10 install, without `cpus=1`.
 - **HP** results cover [Coffee Lake recovery (PR #57)](https://github.com/summythq/anathema/pull/57), including partial Metal on UHD 630. Desktop login and the 27-only build were outside that test.
-- **Ryzen A520MHP** reached the desktop on a locally repaired 26C5056a image installed on a 75 GB SATA partition. The USB loader used the console fallback from `4d5fa89` and first booted with `cpus=1`. Later boots reached the desktop with 2, 4 and all 12 threads, one boot each. See the [native test](#2026-12-17) for details.
+- **Ryzen A520MHP** reached the desktop on a locally repaired 26C5056a image installed on a 75 GB SATA partition. The USB loader used the console fallback from `4d5fa89` and first booted with `cpus=1`. Later boots reached the desktop with 2, 4 and all 12 threads, one boot each. See the [native test](#2026-12-17) for details. Metal there means [test programs on the GTX 1650](#2026-12-23), not the desktop.
 - **Ryzen B550** reached WindowServer for about 90 seconds on an earlier image. A separate beta1 USB boot stopped on a UEFI console write before kernel handoff. See [hardware reports](docs/hardware.md#tested-machines).
 
 ## Log
@@ -42,10 +42,12 @@ Newest first. One line per milestone, finding or fix, with the date. Link commit
 
 ### 2026-12-23
 
+- [#464](https://github.com/summythq/anathema/pull/464) [Ryzen 5 5500 / A520MHP](docs/hardware.md#tested-machines) with a GTX 1650 (TU116), native, 26C5056a, NVClean build `e8c5e9b21160` with AnathemaMetalNub and `anametal=1`: Metal for single programs through NVK, 150 of 150 checks in one boot (39 compute programs, 43 interface checks, 54 of drawing and textures, a picture, a window, speed). The desktop is still drawn by the processor, and only programs that ask for it get a Metal device. The test window ran at 15.6 frames a second; the same size offscreen takes 0.73 ms. Normal apps, long runs, sleep and 26C62 are untested. The installer turns no security check off, but it writes ad hoc signed files into `/System/Library/Extensions`, on a system volume that is already unsealed. [Details](tools/m27/kext/NVClean/docs/METAL-TU116.md)
 - The NVMe drive macOS starts from now counts as a built-in one, as on a Mac: grey icon, "Internal" in Disk Utility, and its volumes stay where they are at logout. The loader names the drive in the device tree and AnathemaACPIPlatform sets `built-in` on it. All other drives stay as they were, also a start from USB or from a port for plugging (Thunderbolt, ExpressCard). `anxinternal=0` turns it off. 26C62 in QEMU, two full boots with logout, sleep and restart, with and without; no real PC yet. New: other partitions of the start drive, a Windows one for example, are now mounted before the login too (NTFS read-only, as before).
 
 ### 2026-12-22
 
+- [#440](https://github.com/summythq/anathema/pull/440) [Ryzen 5 5500 / A520MHP](docs/hardware.md#tested-machines) with a GTX 1650 (TU116), native, 26C5056a, NVClean: Vulkan through NVK passed 33 of 33 checks on each of two builds, one boot each (`0115a4f4c01d`, and `e8c5e9b21160` with `main` merged in): copies, semaphores, fills, sparse memory, images, a compute shader and a draw. On the second one `agpu-smoke`, which uses the driver's GPU interface directly, passed 168 of 168; its `fault` part was not run. [Details](tools/m27/kext/NVClean/docs/VULKAN-TU116.md)
 - [#473](https://github.com/summythq/anathema/pull/473) VMs only: Apple's AppleVirtIO no longer takes QEMU's virtio random number device, on which it kept one processor busy and used up memory for ever. 26C62 in QEMU, collection built from main with this change: kernel_task 4 to 11 % with the device attached (104 % before, on an older image), wired memory flat; a boot without the device is fine too. Still open: the same driver spins on virtio-net, virtio-serial and virtio-balloon, as before, so leave those out of a VM.
 - [#471](https://github.com/summythq/anathema/pull/471) AnathemaACPIPlatform makes its `IOPlatformDevice` nubs through the metaclass (`OSTypeAlloc`), so it no longer imports a constructor that is in no KPI set. 26C62 in QEMU, collection built from main with this kext: desktop, Terminal, clean shutdown, 0 panics. Not run on a real PC.
 - [#470](https://github.com/summythq/anathema/pull/470) m27aot: `CPCopyBundleIdentifierAndTeamFromAuditToken` gets the audit token as its first argument. gamed (Game Center) had crashed at every connection, for example after Continue in App Store. 26C62 in QEMU, warm VM pair, only gamed replaced: 5 crashes and no connection without it, 0 crashes and 4 connections with it. Only gamed changes of 1,008 programs. App Store and Games still crash.
