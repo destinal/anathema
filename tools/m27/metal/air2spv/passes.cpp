@@ -273,6 +273,12 @@ void Translator::scan()
 				StringRef n = f->getName();
 				if (n.starts_with("air.wg.barrier") || n.starts_with("air.mem_barrier"))
 					info.usesBarrier = true;
+				if (n.starts_with("air.fence_texture") || n.starts_with("air.fence_depth"))
+					textureFences = true;
+				if (n.starts_with("air.wg.barrier") || n.starts_with("air.mem_barrier")) { // flag 4: mem_texture
+					auto *flags = ci->arg_size() ? dyn_cast<ConstantInt>(ci->getArgOperand(0)) : nullptr;
+					textureFences |= !flags || (flags->getZExtValue() & 4);
+				}
 				if (n.starts_with("air.simd") || n.starts_with("air.quad"))
 					info.usesSimdgroup = true;
 				if (n.starts_with("air.atomic"))

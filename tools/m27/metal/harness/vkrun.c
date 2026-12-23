@@ -3,7 +3,7 @@
 // (manifest.h) and the binding contract of air2spv/abi.h, then compares the outputs. Used on Linux (host lavapipe,
 // NVIDIA) and in the macOS guest (lavapipe, Venus) as the "native Vulkan" baseline for timings.
 //   vkrun [-d DEVICE] [-n ITERATIONS] [-s STATIC_TG_BYTES] [-c CONSTFILE] [-e ENTRY] [-S] MANIFEST KERNEL.spv
-//   (-g N: require subgroups of N lanes; -S: the kernel emulates SIMD-groups, reserve its scratch)
+//   (-b OUT.json.bind: air2spv's constexpr samplers and fixed bindings, for manifests with textures; -g N: require subgroups of N lanes; -S: the kernel emulates SIMD-groups, reserve its scratch)
 // Exit status 0 when every output matches. Prints "PASS"/"FAIL", and with -n the time per dispatch.
 #include <vulkan/vulkan.h>
 #include <stdio.h>
@@ -12,6 +12,7 @@
 #include <time.h>
 #include "../air2spv/abi.h"
 #include "manifest.h"
+#include "vktex.h"
 
 #define CK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { fprintf(stderr, "vkrun: %s = %d (line %d)\n", #x, r_, __LINE__); exit(3); } } while (0)
 
@@ -71,7 +72,7 @@ static double now(void)
 
 int main(int argc, char **argv)
 {
-	const char *want = NULL, *constfile = NULL, *entry = NULL, *dump = NULL;
+	const char *bindfile = NULL, *want = NULL, *constfile = NULL, *entry = NULL, *dump = NULL;
 	int iters = 0, simdScratch = 0;
 	uint32_t lanes = 0;
 	uint32_t staticTg = 0;
@@ -81,6 +82,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[ai], "-n")) iters = atoi(argv[++ai]);
 		else if (!strcmp(argv[ai], "-s")) staticTg = (uint32_t)atoi(argv[++ai]);
 		else if (!strcmp(argv[ai], "-c")) constfile = argv[++ai];
+		else if (!strcmp(argv[ai], "-b")) bindfile = argv[++ai];
 		else if (!strcmp(argv[ai], "-e")) entry = argv[++ai];
 		else if (!strcmp(argv[ai], "-S")) simdScratch = 1;
 		else if (!strcmp(argv[ai], "-g")) lanes = (uint32_t)atoi(argv[++ai]);
@@ -159,6 +161,20 @@ int main(int argc, char **argv)
 	e2.features.shaderInt64 = 1;
 	e2.features.shaderInt16 = f2.features.shaderInt16;
 	e2.features.shaderFloat64 = f2.features.shaderFloat64;
+	static struct vt tex;
+	const char *ext[3];
+	uint32_t next = 0;
+	VkPhysicalDeviceRobustness2FeaturesEXT r2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+	int textures = m.ntex || m.nsmp;
+	if (textures) {
+		tex.fixed = vt_isfixed(bindfile);
+		vt_features(tex.fixed, &f12, &e12, &f2.features, &e2.features);
+		r2.nullDescriptor = 1;
+		r2.pNext = e13.pNext;
+		e13.pNext = &r2;
+		ext[next++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+		if (tex.fixed) ext[next++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+	}
 	float prio = 1;
 	VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
 	uint32_t qfn = 8;
@@ -171,10 +187,20 @@ int main(int argc, char **argv)
 	VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e2};
 	dci.queueCreateInfoCount = 1;
 	dci.pQueueCreateInfos = &qci;
+	dci.enabledExtensionCount = next;
+	dci.ppEnabledExtensionNames = ext;
 	CK(vkCreateDevice(phys, &dci, NULL, &dev));
 	VkQueue q;
 	vkGetDeviceQueue(dev, qci.queueFamilyIndex, 0, &q);
 
+	if (textures) {
+		tex.phys = phys;
+		tex.dev = dev;
+		tex.q = q;
+		tex.family = qci.queueFamilyIndex;
+		vt_bindfile(&tex, bindfile, 0);
+		vt_init(&tex, &m);
+	}
 	// buffers and the argument block
 	struct buf bufs[40];
 	struct buf args = mkbuf(sizeof(struct ana_args) + 4096 * 31);
@@ -204,6 +230,7 @@ int main(int argc, char **argv)
 		uint64_t a64 = bufs[si].addr + m.ptrs[k].srcoff;
 		memcpy((uint8_t *)bufs[di].map + m.ptrs[k].dstoff, &a64, 8);
 	}
+	vt_args(&tex, a);
 	struct buf cbuf = {0};
 	if (constfile) {
 		size_t cs = 0;
@@ -223,9 +250,10 @@ int main(int argc, char **argv)
 	a->flags = m.threads ? ANA_ARGS_NONUNIFORM : 0;
 
 	// threadgroup memory: the kernel's own, then each [[threadgroup(n)]] region 16-byte aligned (spec 03 §5.1)
-	uint32_t specData[3 + 2 + 31 + 3], tgTotal = staticTg;
-	VkSpecializationMapEntry ents[3 + 2 + 31 + 3];
+	uint32_t specData[3 + 2 + 31 + 3 + 8], tgTotal = staticTg;
+	VkSpecializationMapEntry ents[3 + 2 + 31 + 3 + 8];
 	int ne = 0;
+	for (int i = 0; i < tex.ncsmp[0]; i++) { specData[ne] = vt_constslot(0, i); ents[ne] = (VkSpecializationMapEntry){ANA_SPEC_CONST_SAMPLER + i, ne * 4, 4}; ne++; }
 	// a threadgroup deeper than the device allows per axis runs flat (the kernel derives its position from the index)
 	uint32_t wg[3] = {m.tg[0], m.tg[1], m.tg[2]};
 	if (wg[0] > props.limits.maxComputeWorkGroupSize[0] || wg[1] > props.limits.maxComputeWorkGroupSize[1] ||
@@ -265,6 +293,8 @@ int main(int argc, char **argv)
 	VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
 	pli.pushConstantRangeCount = 1;
 	pli.pPushConstantRanges = &pcr;
+	pli.setLayoutCount = textures;
+	pli.pSetLayouts = &tex.layout;
 	VkPipelineLayout pl;
 	CK(vkCreatePipelineLayout(dev, &pli, NULL, &pl));
 	VkComputePipelineCreateInfo cpi = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
@@ -301,6 +331,7 @@ int main(int argc, char **argv)
 	CK(vkBeginCommandBuffer(cb, &bbi));
 	vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
 	vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, &args.addr);
+	if (textures) vt_bind(&tex, cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl);
 	vkCmdDispatch(cb, groups[0], groups[1], groups[2]);
 	CK(vkEndCommandBuffer(cb));
 	VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -313,6 +344,7 @@ int main(int argc, char **argv)
 	for (int i = 0; i < m.nbuf; i++)
 		if (m.buf[i].mode & MF_OUT)
 			bad += mf_compare(&m.buf[i], bufs[i].map, m.kernel);
+	bad += vt_check(&tex, &m, dump);
 	printf("%s %s on %s\n", bad ? "FAIL" : "PASS", m.kernel, props.deviceName);
 	if (dump) // the outputs, slot order, for analysis (ULP errors)
 		for (int i = 0; i < m.nbuf; i++)
@@ -328,6 +360,7 @@ int main(int argc, char **argv)
 		CK(vkBeginCommandBuffer(cb, &bbi));
 		vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
 		vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, &args.addr);
+		if (textures) vt_bind(&tex, cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl);
 		VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
 		for (int r = 0; r < reps; r++) {
 			vkCmdDispatch(cb, groups[0], groups[1], groups[2]);

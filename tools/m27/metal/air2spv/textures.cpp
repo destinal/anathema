@@ -12,6 +12,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -259,8 +260,76 @@ Id Translator::imageArray(Id imageType, unsigned binding, const std::string &key
 	return v;
 }
 
+// where a texture or sampler operand comes from; refused when it is not an argument of the function (or a constexpr sampler)
+Translator::Source Translator::sourceOf(const Value *v, const char *role)
+{
+	Source s;
+	unsigned element = 0;
+	v = v->stripPointerCasts();
+	if (auto *ev = dyn_cast<ExtractValueInst>(v); ev && ev->getNumIndices() == 1) { // array<texture, N>: a constant element
+		element = ev->getIndices()[0];
+		v = ev->getAggregateOperand();
+	}
+	if (auto *l = dyn_cast<LoadInst>(v)) { // the same, passed byval: the copy in thread memory holds only handles
+		APInt off(DL.getIndexTypeSizeInBits(l->getPointerOperandType()), 0);
+		auto *a = dyn_cast<Argument>(l->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, off, true));
+		if (a && byvalOff.count(a) && roles[a->getArgNo()].role == role && off.getZExtValue() % 8 == 0 &&
+		    off.getZExtValue() < DL.getTypeAllocSize(a->getParamByValType())) {
+			auto &loc = roles[a->getArgNo()].keys.at("air.location_index");
+			s.slot = (int)(cast<ConstantInt>(cast<ConstantAsMetadata>(loc[0])->getValue())->getZExtValue() + off.getZExtValue() / 8);
+			return s;
+		}
+	}
+	if (auto *a = dyn_cast<Argument>(v); a && !byvalOff.count(a) && roles[a->getArgNo()].role == role) {
+		auto &loc = roles[a->getArgNo()].keys.at("air.location_index");
+		s.slot = (int)(cast<ConstantInt>(cast<ConstantAsMetadata>(loc[0])->getValue())->getZExtValue() + element);
+		return s;
+	}
+	if (auto *g = dyn_cast<GlobalVariable>(v); g && constSamplerIdx.count(g)) {
+		s.constant = (int)constSamplerIdx.at(g);
+		return s;
+	}
+	auto *c = dyn_cast<CallInst>(v);
+	if (isa<ConstantPointerNull>(v) || isa<UndefValue>(v) ||
+	    (c && c->getCalledFunction() && (c->getCalledFunction()->getName() == "air.get_read_sampler" || c->getCalledFunction()->getName().starts_with("air.get_null_")))) {
+		s.null = true;
+		return s;
+	}
+	throw Unsupported(std::string("a ") + (role + 4) + " that is not straight from an argument, on a device without descriptor indexing");
+}
+
+// the variable of one fixed descriptor, loaded; the same descriptor may be seen through several image types
+Id Translator::fixedDescriptor(Binding want, Id type)
+{
+	auto same = [&](const Binding &x) {
+		return x.kind == want.kind && x.index == want.index && x.level == want.level && x.variant == want.variant &&
+		       x.constSampler == want.constSampler && x.defaultSampler == want.defaultSampler;
+	};
+	auto it = std::find_if(info.bindings.begin(), info.bindings.end(), same);
+	if (it == info.bindings.end()) {
+		want.binding = opt.firstBinding + (uint32_t)info.bindings.size();
+		info.bindings.push_back(want);
+	} else
+		want.binding = it->binding;
+	Id &v = fixedVars[{want.binding, type}];
+	if (!v) {
+		v = b.variable(b.tPtr(spv::StorageClassUniformConstant, type), spv::StorageClassUniformConstant);
+		b.decorate(v, spv::DecorationDescriptorSet, {0});
+		b.decorate(v, spv::DecorationBinding, {want.binding});
+		interface.push_back(v);
+	}
+	return b.op(spv::OpLoad, type, {v});
+}
+
 Id Translator::loadImage(Id handle, bool storage, Id imageType, const std::string &key, bool nonUniform, bool texelBuffer, Id level)
 {
+	if (opt.fixedBindings) {
+		Binding want;
+		want.kind = texelBuffer ? (storage ? Binding::StorageTexel : Binding::UniformTexel) : storage ? Binding::Storage : Binding::Sampled;
+		want.index = texSrc.null ? ANA_MAX_TEXTURES : (uint32_t)texSrc.slot; // past the last slot: always a null descriptor
+		want.level = level ? texLevel : 0;
+		return fixedDescriptor(want, imageType);
+	}
 	// texture buffers: bindings 3 (uniform texel buffers) and 4 (storage texel buffers)
 	Id var = imageArray(imageType, (texelBuffer ? 3 : 0) + (storage ? 1 : 0), key);
 	Id h = storage ? b.op(spv::OpShiftRightLogical, tU64, {handle, b.cU64(32)}) : handle;
@@ -288,6 +357,15 @@ Id Translator::loadImage(Id handle, bool storage, Id imageType, const std::strin
 Id Translator::loadSampler(Id handle, uint32_t variant, bool nonUniform)
 {
 	Id ts = b.tSampler();
+	if (opt.fixedBindings) {
+		Binding want;
+		want.kind = Binding::Sampler;
+		want.constSampler = smpSrc.constant >= 0;
+		want.defaultSampler = smpSrc.null;
+		want.index = smpSrc.null ? 0 : (uint32_t)(want.constSampler ? smpSrc.constant : smpSrc.slot);
+		want.variant = variant;
+		return fixedDescriptor(want, ts);
+	}
 	if (!samplerVar) {
 		b.capability(spv::CapabilityRuntimeDescriptorArray);
 		samplerVar = b.variable(b.tPtr(spv::StorageClassUniformConstant, b.tRuntimeArray(ts, 0)), spv::StorageClassUniformConstant);
@@ -342,9 +420,24 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 	Value *texV = A(0);
 	Id tex = value(texV);
 	bool nu = !uniform(texV);
+	if (opt.fixedBindings) {
+		texSrc = sourceOf(texV, "air.texture");
+		smpSrc = Source();
+		smpSrc.null = true;
+		texLevel = 0;
+	}
 
 	Id f32 = b.tFloat(32);
 	Id v4f = b.tVec(f32, 4);
+	// read_write textures are read through the storage view, which sees this dispatch's writes. A device that needs the
+	// format in the shader for that reads the sampled view: MSL promises to see earlier writes only after a fence
+	auto storageRead = [&](int64_t access) {
+		if (access != 3 || opt.storageRead)
+			return access == 3;
+		if (textureFences)
+			throw Unsupported("a read_write texture with fences, on a device without format-less storage image reads");
+		return false;
+	};
 	// the u32 form of an integer coordinate-like operand (16-bit with .i16)
 	auto u32of = [&](Value *v) {
 		Id x = value(v);
@@ -441,7 +534,7 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 			char k = classOf(texelT);
 			Id rType = b.tVec(compType(k), 4);
 			Id r;
-			if (access == 3) {
+			if (storageRead(access)) {
 				b.capability(spv::CapabilityStorageImageReadWithoutFormat);
 				r = b.op(spv::OpImageRead, rType, {img(k, true).second, coord});
 			} else
@@ -579,6 +672,12 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 				texel = b.op(spv::OpBitcast, b.tVec(b.tInt(32, true), 4), {texel});
 		}
 		Id lod = lodV && !isZero(lodV) ? u32of(lodV) : 0;
+		if (lod && opt.fixedBindings) {
+			auto *c = dyn_cast<ConstantInt>(lodV);
+			if (!c)
+				throw Unsupported("a texture write to a level known only at run time, on a device without descriptor indexing");
+			texLevel = (uint32_t)std::min<uint64_t>(c->getZExtValue(), 15);
+		}
 		if (layer)
 			coord = append(coord, tn.cube ? 2 : tn.coords, layer, tU32); // a cube write has (x, y) and a face
 		b.capability(spv::CapabilityStorageImageWriteWithoutFormat);
@@ -651,7 +750,7 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 		if (layer)
 			coord = append(coord, tn.coords, layer, tU32);
 		char k = classOf(texelT);
-		bool storage = access == 3;
+		bool storage = storageRead(access);
 		Id it = imageType(k, 0, storage, tn.dim, tn.arrayed);
 		Id rType = b.tVec(compType(k), 4);
 		Id r;
@@ -676,6 +775,7 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 		throw Unsupported("texture operation " + name);
 	Value *smpV = A(1);
 	Id smp = value(smpV);
+	if (opt.fixedBindings) smpSrc = sourceOf(smpV, "air.sampler");
 	bool snu = !uniform(smpV);
 	const ConstSampler *cs = nullptr;
 	if (auto *g = dyn_cast<GlobalVariable>(smpV->stripPointerCasts()))

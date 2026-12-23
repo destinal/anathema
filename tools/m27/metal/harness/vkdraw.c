@@ -4,12 +4,16 @@
 // back and compares every pixel away from the edges with the exact interpolation of Metal's triangle.
 //   vkdraw [-d DEVICE] [-n ITERATIONS] [-e ENTRY_VS ENTRY_FS] [-t SIZE] VS.spv FS.spv
 //   (-t: native texture-sampling baseline: tests/native/texquad.vert/.frag, linear sampling of a SIZE^2 RGBA8 texture)
+//   vkdraw -m MANIFEST VS.json.bind FS.json.bind [-o DUMP] [-x EXPECT] -e ENTRY_VS ENTRY_FS VS.spv FS.spv
+//   a four-vertex strip with the manifest's textures (vktex.h), bound by index or with fixed bindings
 #include <vulkan/vulkan.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#include "vktex.h"
 
 #define CK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { fprintf(stderr, "vkdraw: %s = %d (line %d)\n", #x, r_, __LINE__); exit(3); } } while (0)
 static int W = 64, H = 64;
@@ -172,12 +176,16 @@ static int runLinearProbe(VkPhysicalDevice phys, VkDevice dev, VkQueue q)
 int main(int argc, char **argv)
 {
 	const char *want = NULL, *evs = "tri_vs", *efs = "tri_fs";
+	const char *mfile = NULL, *vbind = NULL, *fbind = NULL, *dump = NULL, *expect = NULL;
 	int iters = 0, ai = 1;
 	for (; ai < argc && argv[ai][0] == '-'; ai++) {
 		if (!strcmp(argv[ai], "-d")) want = argv[++ai];
 		else if (!strcmp(argv[ai], "-n")) iters = atoi(argv[++ai]);
 		else if (!strcmp(argv[ai], "-e")) { evs = argv[++ai]; efs = argv[++ai]; }
 		else if (!strcmp(argv[ai], "-t")) { texSize = atoi(argv[++ai]); W = H = texSize; }
+		else if (!strcmp(argv[ai], "-m")) { mfile = argv[++ai]; vbind = argv[++ai]; fbind = argv[++ai]; }
+		else if (!strcmp(argv[ai], "-o")) dump = argv[++ai];
+		else if (!strcmp(argv[ai], "-x")) expect = argv[++ai];
 		else if (!strcmp(argv[ai], "-L")) linearProbe = 1;
 	}
 	if (!linearProbe && argc - ai < 2) { fprintf(stderr, "usage: vkdraw [-d DEVICE] [-n N] [-e VS FS] [-t SIZE] VS.spv FS.spv | vkdraw -L\n"); return 2; }
@@ -218,6 +226,20 @@ int main(int argc, char **argv)
 	e11.shaderDrawParameters = 1;
 	VkPhysicalDeviceFeatures2 e2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &e11};
 	e2.features.shaderInt64 = 1;
+	static struct vt tex;
+	static struct manifest m;
+	const char *ext[2] = {VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+	VkPhysicalDeviceRobustness2FeaturesEXT r2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, NULL, 0, 0, 1};
+	if (mfile) {
+		if (mf_load(&m, mfile)) return 2;
+		tex.fixed = vt_isfixed(vbind) || vt_isfixed(fbind);
+		VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+		VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
+		vkGetPhysicalDeviceFeatures2(phys, &f2);
+		vt_features(tex.fixed, &f12, &e12, &f2.features, &e2.features);
+		e2.features.vertexPipelineStoresAndAtomics = f2.features.vertexPipelineStoresAndAtomics;
+		e13.pNext = &r2;
+	}
 	float prio = 1;
 	VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
 	qci.queueCount = 1;
@@ -225,6 +247,10 @@ int main(int argc, char **argv)
 	VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &e2};
 	dci.queueCreateInfoCount = 1;
 	dci.pQueueCreateInfos = &qci;
+	if (mfile) {
+		dci.enabledExtensionCount = tex.fixed ? 2 : 1;
+		dci.ppEnabledExtensionNames = ext;
+	}
 	CK(vkCreateDevice(phys, &dci, NULL, &dev));
 	VkQueue q;
 	vkGetDeviceQueue(dev, 0, 0, &q);
@@ -268,6 +294,17 @@ int main(int argc, char **argv)
 	((uint32_t *)((char *)args.map + 248))[0] = 64;
 	((uint32_t *)((char *)args.map + 248))[1] = 64;
 	uint64_t pc[2] = {args.addr, args.addr};
+	if (mfile) { // the same textures for both stages
+		tex.phys = phys;
+		tex.dev = dev;
+		tex.q = q;
+		vt_bindfile(&tex, vbind, 0);
+		vt_bindfile(&tex, fbind, 1);
+		vt_init(&tex, &m);
+		args = mkbuf(sizeof(struct ana_args));
+		vt_args(&tex, (struct ana_args *)args.map);
+		pc[0] = pc[1] = args.addr;
+	}
 
 	VkPushConstantRange pr = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
 	VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -328,6 +365,10 @@ int main(int argc, char **argv)
 		pli.setLayoutCount = 1;
 		pli.pSetLayouts = &dsl;
 	}
+	if (mfile) {
+		pli.setLayoutCount = 1;
+		pli.pSetLayouts = &tex.layout;
+	}
 	VkPipelineLayout layout;
 	CK(vkCreatePipelineLayout(dev, &pli, NULL, &layout));
 	VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
@@ -337,9 +378,17 @@ int main(int argc, char **argv)
 	st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
 	st[1].module = module(argv[ai + 1]);
 	st[1].pName = efs;
+	uint32_t cslot[2][8];
+	VkSpecializationMapEntry cent[8];
+	VkSpecializationInfo cspec[2];
+	for (int s = 0; s < 2; s++) {
+		for (int i = 0; i < 8; i++) { cslot[s][i] = vt_constslot(s, i); cent[i] = (VkSpecializationMapEntry){ANA_SPEC_CONST_SAMPLER + i, 4 * i, 4}; }
+		cspec[s] = (VkSpecializationInfo){tex.ncsmp[s], cent, 32, cslot[s]};
+		if (tex.ncsmp[s]) st[s].pSpecializationInfo = &cspec[s];
+	}
 	VkPipelineVertexInputStateCreateInfo vin = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
 	VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	ia.topology = mfile ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
 	vp.viewportCount = vp.scissorCount = 1;
 	VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
@@ -430,7 +479,8 @@ int main(int argc, char **argv)
 		vkCmdPushConstants(c, layout, pr.stageFlags, 0, 16, pc);
 		if (dset)
 			vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &dset, 0, NULL);
-		vkCmdDraw(c, 3, 1, 0, 0);
+		if (mfile) vt_bind(&tex, c, VK_PIPELINE_BIND_POINT_GRAPHICS, layout);
+		vkCmdDraw(c, mfile ? 4 : 3, 1, 0, 0);
 		vkCmdEndRendering(c);
 		vkCmdPipelineBarrier2(c, &di);
 	}
@@ -447,6 +497,22 @@ int main(int argc, char **argv)
 	CK(vkQueueWaitIdle(q));
 	double t = now() - t0;
 
+	if (mfile) {
+		FILE *f = dump ? fopen(dump, "wb") : NULL;
+		if (f) { fwrite(out.map, 1, W * H * 4, f); fclose(f); }
+		size_t n = 0;
+		uint8_t *e = expect ? mf_read(".", expect, &n) : NULL;
+		int off = 0, black = 0;
+		for (int i = 0; i < W * H * 4; i++) {
+			const uint8_t *o = out.map;
+			if (e && n == (size_t)(W * H * 4)) off += abs(o[i] - e[i]) > 2;
+			if (i % 4 == 3) black += !o[i - 1] && !o[i - 2] && !o[i - 3];
+		}
+		int ok = (!expect || (e && n == (size_t)(W * H * 4) && !off)) && black < W * H / 4;
+		printf("%s textured strip on %s: %d values off, %d black pixels\n", ok ? "PASS" : "FAIL", props.deviceName, off, black);
+		if (iters) printf("time %d draws+passes: %.3f us per pass\n", iters, t / iters * 1e6);
+		return !ok;
+	}
 	if (texSize) { // timing run: the centre pixel must hold the gradient's middle
 		const uint8_t *cp = (const uint8_t *)out.map + 4 * ((H / 2) * W + W / 2);
 		int ok = abs(cp[0] - 127) <= 2 && abs(cp[1] - 127) <= 2 && cp[3] == 255;

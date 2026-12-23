@@ -13,6 +13,10 @@
 //   tgmem SLOT BYTES                  setThreadgroupMemoryLength:atIndex:
 //   ptr DST DSTOFF SRC SRCOFF         before the dispatch: write the GPU address of buffer SRC + SRCOFF (8 bytes) into
 //                                     buffer DST at byte DSTOFF (pointers in memory, 03-T1-29)
+//   texture SLOT TYPE FORMAT W H D LEVELS [EXPECT]   vkrun only: a texture with a fixed pattern in every level (vktex.h); TYPE
+//                                     2d|2darray|3d|cube|buffer, FORMAT rgba8|rgba16f|rgba32f|r32f|r32ui|depth32f; compared
+//                                     with FILE when done (all levels, tightly packed) if named
+//   sampler SLOT FILTER ADDRESS       vkrun only: nearest|linear (min, mag, mip), clamp|repeat
 // KIND f32u and f16u compare with a tolerance of TOL units in the last place of want; two results below the smallest
 // normal number are equal (GPUs flush denormals)
 // KIND f32r compares floats with a relative tolerance: |got - want| <= TOL * max(1, |want|)
@@ -43,6 +47,10 @@ struct manifest {
 	uint32_t tgmem[31];
 	struct { int dst, src; unsigned long dstoff, srcoff; } ptrs[16];
 	int nptr;
+	struct mf_texture { int slot; char type[16], format[16], expect[512]; uint32_t w, h, d, levels; } tex[16];
+	int ntex;
+	struct { int slot, linear, repeat; } smp[16];
+	int nsmp;
 };
 
 static uint8_t *mf_read(const char *dir, const char *name, size_t *size)
@@ -87,6 +95,13 @@ static int mf_load(struct manifest *m, const char *path)
 		else if (!strcmp(a, "ptr") && m->nptr < 16) {
 			sscanf(line, "%*s %d %lu %d %lu", &m->ptrs[m->nptr].dst, &m->ptrs[m->nptr].dstoff, &m->ptrs[m->nptr].src, &m->ptrs[m->nptr].srcoff);
 			m->nptr++;
+		} else if (!strcmp(a, "texture") && m->ntex < 16) {
+			struct mf_texture *t = &m->tex[m->ntex++];
+			sscanf(line, "%*s %d %15s %15s %u %u %u %u %511s", &t->slot, t->type, t->format, &t->w, &t->h, &t->d, &t->levels, t->expect);
+		} else if (!strcmp(a, "sampler") && m->nsmp < 16) {
+			sscanf(line, "%*s %d %511s %511s", &m->smp[m->nsmp].slot, b, c);
+			m->smp[m->nsmp].linear = !strcmp(b, "linear");
+			m->smp[m->nsmp++].repeat = !strcmp(c, "repeat");
 		} else if (!strcmp(a, "tgmem")) {
 			unsigned n = 0;
 			sscanf(line, "%*s %d %u", &slot, &n);

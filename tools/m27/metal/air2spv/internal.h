@@ -93,6 +93,18 @@ public:
 	std::map<const llvm::GlobalVariable *, uint32_t> constSamplerIdx;
 	std::map<std::string, Id> imageVars; // bindless array variables by image type
 	Id samplerVar = 0;
+	// fixed bindings: the argument the current operation's texture and sampler come from (set by textureCall)
+	struct Source {
+		int slot = -1;      // [[texture(n)]] or [[sampler(n)]]
+		int constant = -1;  // position in KernelInfo::constSamplers
+		bool null = false;  // no texture; the default sampler
+	};
+	Source texSrc, smpSrc;
+	uint32_t texLevel = 0; // the constant level of a write
+	Source sourceOf(const llvm::Value *v, const char *role);
+	Id fixedDescriptor(Binding want, Id type);
+	std::map<std::pair<uint32_t, Id>, Id> fixedVars; // (binding, type) -> variable
+	bool textureFences = false; // the function orders its texture accesses (fence(), a barrier with mem_texture)
 	Id imageArray(Id imageType, unsigned binding, const std::string &key);
 	Id loadImage(Id handle, bool storage, Id imageType, const std::string &key, bool nonUniform, bool texelBuffer = false, Id level = 0);
 	Id loadSampler(Id handle, uint32_t variant, bool nonUniform);

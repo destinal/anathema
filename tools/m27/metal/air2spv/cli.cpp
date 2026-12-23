@@ -47,6 +47,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--no-bounds")) opt.boundsChecks = false;
 		else if (!strcmp(argv[i], "--no-float64")) opt.float64 = false;
 		else if (!strcmp(argv[i], "--no-float16")) opt.float16 = false;
+		else if (!strcmp(argv[i], "--fixed")) opt.fixedBindings = true;
+		else if (!strcmp(argv[i], "--no-storage-read")) opt.storageRead = false;
 		else if (!strcmp(argv[i], "--vs") && i + 2 < argc) { // fragment: link against this vertex function
 			std::ifstream vin(argv[i + 1], std::ios::binary);
 			std::vector<char> vd((std::istreambuf_iterator<char>(vin)), {});
@@ -57,6 +59,7 @@ int main(int argc, char **argv)
 				return 1;
 			}
 			opt.link = vki.varyings;
+			opt.firstBinding = (uint32_t)vki.bindings.size();
 			i += 2;
 		}
 	}
@@ -94,9 +97,25 @@ int main(int argc, char **argv)
 		list("vertex_inputs", ki.vertexInputs);
 		list("varyings", ki.varyings);
 		list("render_targets", ki.renderTargets);
+		if (opt.fixedBindings) {
+			j << ",\"bindings\":[";
+			for (size_t i = 0; i < ki.bindings.size(); i++) {
+				auto &x = ki.bindings[i];
+				j << (i ? "," : "") << "{\"binding\":" << x.binding << ",\"kind\":" << (int)x.kind << ",\"index\":" << x.index << ",\"level\":" << x.level
+				  << ",\"variant\":" << x.variant << ",\"const\":" << x.constSampler << ",\"default\":" << x.defaultSampler << "}";
+			}
+			j << "]";
+		}
 		j << ",\"stage\":" << (int)ki.stage << ",\"depth\":" << ki.writesDepth << ",\"discard\":" << ki.usesDiscard << "}\n";
 		std::ofstream o(info);
 		o << j.str();
+		if (!ki.constSamplers.empty() || !ki.bindings.empty()) { // for the Linux harness (harness/vktex.h)
+			std::ofstream t(info + ".bind");
+			for (auto &c : ki.constSamplers)
+				t << "constsampler " << c.minFilter << " " << c.magFilter << " " << c.mipFilter << " " << c.sAddress << " " << c.tAddress << " " << c.rAddress << " " << c.compare << "\n";
+			for (auto &x : ki.bindings)
+				t << "binding " << x.binding << " " << (int)x.kind << " " << x.index << " " << x.level << " " << x.variant << " " << x.constSampler << " " << x.defaultSampler << "\n";
+		}
 		if (!ki.constantData.empty()) {
 			std::ofstream c(info + ".const", std::ios::binary);
 			c.write((const char *)ki.constantData.data(), ki.constantData.size());
