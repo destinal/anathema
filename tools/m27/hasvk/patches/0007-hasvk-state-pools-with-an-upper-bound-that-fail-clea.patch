@@ -24,7 +24,7 @@ Test: hasvk's unit test StatePool.Full, new here.
  src/intel/vulkan_hasvk/anv_batch_chain.c      |   9 +-
  src/intel/vulkan_hasvk/anv_descriptor_set.c   |  16 ++
  src/intel/vulkan_hasvk/anv_device.c           | 101 +++++++---
- src/intel/vulkan_hasvk/anv_image.c            |  44 +++--
+ src/intel/vulkan_hasvk/anv_image.c            |  48 +++--
  src/intel/vulkan_hasvk/anv_pipeline_cache.c   |  12 +-
  src/intel/vulkan_hasvk/anv_private.h          |  91 +++++----
  src/intel/vulkan_hasvk/genX_cmd_buffer.c      |  10 +-
@@ -37,7 +37,7 @@ Test: hasvk's unit test StatePool.Full, new here.
  .../vulkan_hasvk/tests/state_pool_full.c      | 123 ++++++++++++
  .../vulkan_hasvk/tests/state_pool_no_free.c   |   2 +-
  .../vulkan_hasvk/tests/state_pool_padding.c   |   2 +-
- 17 files changed, 478 insertions(+), 140 deletions(-)
+ 17 files changed, 480 insertions(+), 142 deletions(-)
  create mode 100644 src/intel/vulkan_hasvk/tests/state_pool_full.c
 
 diff --git a/src/intel/vulkan_hasvk/anv_allocator.c b/src/intel/vulkan_hasvk/anv_allocator.c
@@ -679,7 +679,7 @@ index 2d18913..ad27d48 100644
  
     *pEvent = anv_event_to_handle(event);
 diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
-index 67de668..bebc5d7 100644
+index 59cdce4..bebc5d7 100644
 --- a/src/intel/vulkan_hasvk/anv_image.c
 +++ b/src/intel/vulkan_hasvk/anv_image.c
 @@ -2172,10 +2172,12 @@ anv_layout_to_fast_clear_type(const struct intel_device_info * const devinfo,
@@ -721,6 +721,17 @@ index 67de668..bebc5d7 100644
           anv_image_fill_surface_state(device, image, 1ULL << iaspect_bit,
                                        &iview->planes[vplane].isl,
                                        ISL_SURF_USAGE_STORAGE_BIT,
+@@ -2501,8 +2506,8 @@ anv_CreateImageView(VkDevice _device,
+             struct isl_view isl = iview->planes[vplane].isl;
+             isl.usage &= ~ISL_SURF_USAGE_CUBE_BIT;
+ 
+-            iview->planes[vplane].sampled_storage_surface_state.state =
+-               alloc_surface_state(device);
++            if (!alloc_surface_state(device, &iview->planes[vplane].sampled_storage_surface_state.state))
++               goto fail;
+ 
+             anv_image_fill_surface_state(device, image, 1ULL << iaspect_bit,
+                                          &isl,
 @@ -2514,8 +2519,8 @@ anv_CreateImageView(VkDevice _device,
           }
  

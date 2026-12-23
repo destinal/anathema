@@ -212,7 +212,7 @@ static int call(unsigned i, uint32_t sel, const uint64_t *in, uint32_t nin, cons
 		switch (in[0]) {
 		case AGPU_PARAM_ABI_VERSION: *out = AGPU_ABI_VERSION; return 0;
 		case AGPU_PARAM_DRIVER: *out = AGPU_DRIVER_HASWELL; return 0;
-		case AGPU_PARAM_FEATURES: *out = AGPU_FEATURE_SYNC_TIMELINE | AGPU_FEATURE_SYNC_EXPORT | AGPU_FEATURE_SYNC_TRANSFER | AGPU_FEATURE_WAIT_SUBMITTED | AGPU_FEATURE_ASYNC_BIND | AGPU_FEATURE_EXEC; return 0;
+		case AGPU_PARAM_FEATURES: *out = AGPU_FEATURE_SYNC_TIMELINE | AGPU_FEATURE_SYNC_EXPORT | AGPU_FEATURE_SYNC_TRANSFER | AGPU_FEATURE_WAIT_SUBMITTED | AGPU_FEATURE_ASYNC_BIND | AGPU_FEATURE_EXEC | AGPU_FEATURE_USER_MEMORY; return 0;
 		case AGPU_PARAM_VA_BITS: *out = 31; return 0;
 		case AGPU_PARAM_SYNC_MAX: *out = 256; return 0;
 		case 0x10b: {                                   /* bit 6 swizzling: i915 turns it on when both memory channels are alike */
@@ -290,6 +290,19 @@ static int call(unsigned i, uint32_t sel, const uint64_t *in, uint32_t nin, cons
 		if (++nBoNow > nBoPeak) nBoPeak = nBoNow;
 		rc = 0; break;
 	}
+	case AGPU_BO_FROM_USER: {
+		const struct agpu_bo_from_user *q = is; struct agpu_bo_info *o = os;
+		struct drm_i915_gem_userptr g = { .user_ptr = q->address, .user_size = q->size, .flags = I915_USERPTR_PROBE };
+		uint32_t h = 1;
+		if (!c->vm) { rc = kIOReturnNotReady; break; }
+		while (h < c->boTop && c->bo[h].used) h++;
+		if (h == MAXBO || (q->address | q->size) & 4095 || xioctl(c->fd, DRM_IOCTL_I915_GEM_USERPTR, &g)) { rc = kIOReturnBadArgument; break; }
+		if (h == c->boTop) c->boTop++;
+		c->bo[h] = (struct Bo){ .gem = g.handle, .size = q->size, .used = true };
+		*o = (struct agpu_bo_info){ .handle = h, .size = q->size, .domain = AGPU_BO_DOMAIN_GART | AGPU_BO_DOMAIN_USER };
+		if (++nBoNow > nBoPeak) nBoPeak = nBoNow;
+		rc = 0; break;
+	}
 	case AGPU_BO_CLOSE: {
 		uint32_t h = (uint32_t)in[0];
 		if (!nin || !h || h >= c->boTop || !c->bo[h].used) { rc = kIOReturnBadArgument; break; }
@@ -310,6 +323,14 @@ static int call(unsigned i, uint32_t sel, const uint64_t *in, uint32_t nin, cons
 		static pthread_mutex_t sm = PTHREAD_MUTEX_INITIALIZER;
 		pthread_mutex_lock(&sm);
 		rc = 0;
+		{       /* HSW_BUSY=N: every Nth job is turned away as busy, up to 8 times, as the kernel does while a signal is pending */
+			static int busyEvery = -1; static uint32_t left; static uint64_t calls, busy;
+			if (busyEvery < 0) { const char *v = getenv("HSW_BUSY"); busyEvery = v ? atoi(v) : 0; }
+			if (busyEvery) {
+				if (left) { if (--left) rc = kIOReturnBusy; }
+				else if (!(++calls % busyEvery)) { left = 1 + ++busy % 8; rc = kIOReturnBusy; if (!(busy & (busy - 1))) fprintf(stderr, "standin: busy %lu\n", busy); }
+			}
+		}
 		for (uint32_t k = 0; !rc && k < e->push_count; k++) rc = submit(c, &p[k], e, !k, k + 1 == e->push_count);
 		pthread_mutex_unlock(&sm);
 		break;

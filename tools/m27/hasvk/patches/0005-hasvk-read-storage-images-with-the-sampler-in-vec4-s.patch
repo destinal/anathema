@@ -27,7 +27,7 @@ Seen with dEQP-VK.memory.pipeline_barrier.graphics.all.1024_vertex_buffer_stride
  create mode 100644 src/intel/vulkan_hasvk/anv_nir_lower_vec4_images.c
 
 diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
-index 7ac4a92..67de668 100644
+index 7ac4a92..59cdce4 100644
 --- a/src/intel/vulkan_hasvk/anv_image.c
 +++ b/src/intel/vulkan_hasvk/anv_image.c
 @@ -2497,6 +2497,22 @@ anv_CreateImageView(VkDevice _device,
@@ -38,8 +38,8 @@ index 7ac4a92..67de668 100644
 +            struct isl_view isl = iview->planes[vplane].isl;
 +            isl.usage &= ~ISL_SURF_USAGE_CUBE_BIT;
 +
-+            if (!alloc_surface_state(device, &iview->planes[vplane].sampled_storage_surface_state.state))
-+               goto fail;
++            iview->planes[vplane].sampled_storage_surface_state.state =
++               alloc_surface_state(device);
 +
 +            anv_image_fill_surface_state(device, image, 1ULL << iaspect_bit,
 +                                         &isl,
