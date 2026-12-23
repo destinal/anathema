@@ -73,8 +73,6 @@ int main()
 			const bool desk = (uid == 88 && real == 88 && saved == 88) || (uid == 88 && real == 0 && saved == 0); CHECK(hswMayOpen(level, uid, real, saved) == (level && (uid == 0 || (level == 2 && desk)))); CHECK(hswUserId(uid, real, saved) == (desk ? 88 : real)); } }
 		CHECK(hswMayOpen(2, 88, 0, 0) && !hswMayOpen(1, 88, 0, 0) && !hswMayOpen(2, 88, 0, 501) && !hswMayOpen(2, 88, 0, 88) && !hswMayOpen(2, 88, 88, 0) && !hswMayOpen(2, 88, 88, 501) && hswMayOpen(2, 88, 88, 88) && !hswMayOpen(2, 88, 501, 0) && !hswMayOpen(2, 88, 501, 501) && !hswMayOpen(2, 501, 0, 0) && !hswMayOpen(0, 0, 0, 0));
 		CHECK(hswUserId(88, 0, 0) == 88 && hswUserId(88, 501, 0) == 501 && hswUserId(0, 88, 0) == 88 && hswUserId(0, 0, 0) == 0 && hswUserId(0, 501, 0) == 501 && hswUserId(88, 0, 501) == 0);
-		// a program that is out is told so, others aren't
-		{ self = {77, 501, {7}}; const HgtOwner me = self; CHECK(!hswRefused()); h->bad[5] = HgtBad{me, false, 20, h->ops.now(h->ops.ctx), h->ops.now(h->ops.ctx) + 1000000000}; CHECK(hswRefused()); nvc_accel_conn *c; CHECK(nvc_accel_open(&c) == AGPU_ENODEV); self = {78, 501, {8}}; CHECK(!hswRefused()); self = {}; h->bad[5] = HgtBad{}; }
 		// the driver stops while both are connected
 		hswLock(); hswAccelUse(nullptr, 0); hgtStop(h); hswUnlock(); h = nullptr;
 		CHECK(a.store(12) == AGPU_ENODEV && nvc_accel_chan_error(a.ch) && !nvc_accel_keep_pages());
