@@ -42,8 +42,9 @@ const OFF_EXCL_VAL: i32 = 800;
 const OFF_EXCL_VAL2: i32 = 808;
 const OFF_XWORDS: i32 = 816;
 const OFF_NZCV: i32 = 848;
-/// what a load or store of a vector register moves, by size: 16 bytes as a vector (an I128 went through two integer registers)
-const FP_MEM: [Type; 5] = [I8, I16, I32, I64, I8X16];
+/// what a load or store of a vector register moves, by size: in a vector register from 4 bytes on (16 bytes went through
+/// two integer registers)
+const FP_MEM: [Type; 5] = [I8, I16, F32, F64, I8X16];
 
 /// runtime functions lifted code calls (SysV): name, params, result
 const RT: &[(&str, &[Type], Option<Type>)] = &[
@@ -315,6 +316,41 @@ pub(crate) fn build_for(target: &str, m: &Macho, p: &Program, jobs: usize, proto
     Ok(out)
 }
 
+/// Several fused operations with one look for NaNs behind them. They are built twice: `cold` is the second time, for the
+/// path that a NaN takes, where fma() makes every result. Only vector registers depend on the results, so the integer
+/// instructions are built once, and what comes from them or from memory is kept in `inputs` for the second time.
+struct Run {
+    cold: bool,
+    /// results that no later result of the run shows a NaN of
+    results: Vec<Value>,
+    inputs: std::collections::VecDeque<Value>,
+    /// vector registers it writes, and what those it read before that held
+    written: u32,
+    old: [Option<Value>; 32],
+}
+
+enum RunKind {
+    Fused,
+    /// other floating point and vector operations on vector registers alone, and loads into them
+    Vector,
+    /// integer registers and flags from integer registers and memory
+    Int,
+}
+
+fn run_kind(ins: &Insn) -> Option<RunKind> {
+    use Insn::*;
+    Some(match ins {
+        Fp3 { ftype: 0 | 1, .. } | VFp { op: FOp::Mla | FOp::Mls | FOp::Recps | FOp::Rsqrts, .. } => RunKind::Fused,
+        VFp { op: FOp::Recpe | FOp::Rsqrte, .. } => return None,
+        VFp { .. } | FmovI { .. } | FmovR { .. } | Fp1 { ftype: 0 | 1, .. } | Fp2 { ftype: 0 | 1, .. } | Movi { .. } | VDupE { .. } => RunKind::Vector,
+        VLog { .. } | VArith { .. } | VInt { .. } | VMulE { .. } | VOrrI { .. } | VShl { .. } | VExt { .. } | VPerm { .. } | VRev { .. } => RunKind::Vector,
+        InsE { .. } | DupS { .. } | FPair { .. } => RunKind::Vector,
+        VLd { .. } | VLdp { .. } | FmovFromG { top: false, ftype: 0 | 1, .. } => RunKind::Vector,
+        AddSubImm { .. } | AddSubSh { .. } | AddSubExt { .. } | LogImm { .. } | LogSh { .. } | Bfm { .. } | Madd { .. } | Adrp { .. } => RunKind::Int,
+        _ => return None,
+    })
+}
+
 /// Lifting state of one unit.
 struct Fx<'a, 'b, 'c> {
     lf: &'a mut Lifter<'c>,
@@ -367,6 +403,12 @@ struct Fx<'a, 'b, 'c> {
     img_gv: Option<GlobalValue>,
     /// the body that runs only where the processor has FMA3
     fma3: bool,
+    /// where it hands the operands of a fused operation to aot_nan
+    abc: Option<ir::StackSlot>,
+    /// the run of instructions with one NaN check (fused_run) that is being built
+    run: Option<Run>,
+    /// vector register values made of a scalar and zeros: the scalar, so that the next scalar operation takes it as it is
+    scalar: HashMap<Value, Value>,
     terminated: bool,
 }
 
@@ -493,6 +535,9 @@ fn lift_once(
         funcs: HashMap::new(),
         img_gv: None,
         fma3,
+        abc: None,
+        run: None,
+        scalar: HashMap::new(),
         terminated: false,
     };
     let r = fx.body();
@@ -632,30 +677,171 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     /// The FMA3 instruction, scalar or whole vector. It picks another NaN than fma() does (and drops the sign a negated
     /// operand gives one), so a result with a NaN in it is made again as the plain body makes it, out of the way.
     fn fma3(&mut self, a: Value, b: Value, c: Value) -> Value {
+        if self.run.as_ref().is_some_and(|r| r.cold) {
+            return self.fma_again(a, b, c);
+        }
         let t = self.b.func.dfg.value_type(a);
         let r = self.b.ins().fma(a, b, c);
-        let nan = self.b.ins().fcmp(FloatCC::Unordered, r, r);
-        let nan = if t.is_vector() { self.b.ins().vany_true(nan) } else { nan };
+        if self.run.is_some() {
+            // a NaN operand makes the result one, in the same lane: of a chain only the last result needs the look
+            let from = [a, b, c].map(|v| self.fneg_arg(v));
+            let run = self.run.as_mut().unwrap();
+            run.results.retain(|v| !from.contains(v));
+            run.results.push(r);
+            return r;
+        }
         let (cold, next) = (self.b.create_block(), self.b.create_block());
         let out = self.b.append_block_param(next, t);
-        self.b.ins().brif(nan, cold, &[], next, &[r.into()]);
+        self.look(&[r], cold);
+        self.b.ins().jump(next, &[r.into()]);
+        self.b.seal_block(cold);
         self.b.set_cold_block(cold);
         self.b.switch_to_block(cold);
-        let call = if t.lane_type() == F32 { "fmaf" } else { "fma" };
-        let again = if t.is_vector() {
-            let mut v = r;
-            for i in 0..t.lane_count() as u8 {
-                let [x, y, z] = [a, b, c].map(|v| self.b.ins().extractlane(v, i));
-                let one = self.rt(call, &[x, y, z]).unwrap();
-                v = self.b.ins().insertlane(v, one, i);
-            }
-            v
-        } else {
-            self.rt(call, &[a, b, c]).unwrap()
-        };
+        let again = self.fma_again(a, b, c);
         self.b.ins().jump(next, &[again.into()]);
+        self.b.seal_block(next);
         self.b.switch_to_block(next);
         out
+    }
+    /// `v`, or what it is the negative of
+    fn fneg_arg(&self, v: Value) -> Value {
+        let d = &self.b.func.dfg;
+        match d.value_def(v) {
+            ir::ValueDef::Result(i, _) if d.insts[i].opcode() == ir::Opcode::Fneg => d.inst_args(i)[0],
+            _ => v,
+        }
+    }
+    /// Go to `cold` if one of the results has a NaN in it, or on in a new block. One compare looks at two of them.
+    fn look(&mut self, results: &[Value], cold: Block) {
+        let mut any: Option<Value> = None;
+        let mut go = |fx: &mut Self, c: Value| {
+            let next = fx.b.create_block();
+            fx.b.ins().brif(c, cold, &[], next, &[]);
+            fx.b.seal_block(next);
+            fx.b.switch_to_block(next);
+        };
+        for t in [F32, F64, F32X4, F64X2] {
+            let of: Vec<Value> = results.iter().copied().filter(|&v| self.b.func.dfg.value_type(v) == t).collect();
+            for p in of.chunks(2) {
+                let c = self.b.ins().fcmp(FloatCC::Unordered, p[0], p[p.len() - 1]);
+                if t.is_vector() {
+                    let c = self.cast(I8X16, c);
+                    any = Some(any.map_or(c, |a| self.b.ins().bor(a, c)));
+                } else {
+                    go(self, c);
+                }
+            }
+        }
+        if let Some(a) = any {
+            let c = self.b.ins().vany_true(a);
+            go(self, c);
+        }
+    }
+    /// rt/aot_fma.h: a, b, c in memory, and no register changed
+    fn fma_again(&mut self, a: Value, b: Value, c: Value) -> Value {
+        let t = self.b.func.dfg.value_type(a);
+        let slot = *self.abc.get_or_insert_with(|| self.b.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 48, 4)));
+        for (i, v) in [a, b, c].into_iter().enumerate() {
+            self.b.ins().stack_store(I64, v, slot, 16 * i as i32);
+        }
+        let mut sig = sysv_sig(&[I64, I32], None);
+        sig.call_conv = CallConv::PreserveAll;
+        let f = self.named_ref("aot_nan", sig);
+        let at = self.b.ins().stack_addr(I64, slot, 0);
+        let lanes = self.iconst(I32, t.lane_count() as i64 + if t.lane_type() == F64 { 8 } else { 0 });
+        self.b.ins().call(f, &[at, lanes]);
+        self.b.ins().stack_load(I64, t, slot, 0)
+    }
+    /// What an instruction of a run takes from memory or integer registers: read the first time only.
+    fn input<const N: usize>(&mut self, get: impl FnOnce(&mut Self) -> [Value; N]) -> [Value; N] {
+        if let Some(run) = self.run.as_mut().filter(|r| r.cold) {
+            return std::array::from_fn(|_| run.inputs.pop_front().unwrap());
+        }
+        let v = get(self);
+        if let Some(run) = &mut self.run {
+            run.inputs.extend(v);
+        }
+        v
+    }
+    /// The end of the run of instructions from `i` on that can share one look for NaNs: two fused operations or more, and
+    /// between them nothing that shows a result to anyone (stores, compares, moves to integer registers) or calls.
+    fn fused_run(&self, i: usize) -> Option<usize> {
+        if !self.fma3 {
+            return None;
+        }
+        let at = &self.u.addrs;
+        let (mut n, mut end) = (0, i);
+        for k in i..at.len().min(i + 64) {
+            let pc = at[k];
+            if k > i && (at[k - 1] + 4 != pc || self.labels.contains_key(&pc)) || self.lf.wide.contains_key(&pc) {
+                break;
+            }
+            match run_kind(&self.lf.p.insns[&pc].1) {
+                Some(RunKind::Fused) => (n, end) = (n + 1, k + 1),
+                None => break,
+                _ if n == 0 => break,
+                _ => {}
+            }
+        }
+        (n > 1).then_some(end)
+    }
+    /// Instructions i..end with one look for NaNs: see Run.
+    fn fused(&mut self, i: usize, end: usize) -> R<()> {
+        let u = self.u;
+        let build = |fx: &mut Self, cold: bool| -> R<()> {
+            for &a in &u.addrs[i..end] {
+                let (word, ins) = fx.lf.p.insns[&a];
+                if !cold || !matches!(run_kind(&ins), Some(RunKind::Int)) {
+                    fx.insn(a, word, &ins).map_err(|e| format!("{e} at {a:x}"))?;
+                }
+            }
+            Ok(())
+        };
+        self.run = Some(Run { cold: false, results: vec![], inputs: Default::default(), written: 0, old: [None; 32] });
+        build(self, false)?;
+        let mut run = self.run.take().unwrap();
+        let (cold, next) = (self.b.create_block(), self.b.create_block());
+        self.look(&run.results, cold);
+        self.b.seal_block(cold);
+        self.b.set_cold_block(cold);
+        let regs: Vec<usize> = (0..32).filter(|&r| run.written & (1 << r) != 0).collect();
+        let fast = self.vcache;
+        let from = self.b.current_block().unwrap();
+        self.b.switch_to_block(cold);
+        for &r in &regs {
+            self.vcache[r] = run.old[r];
+            if let (false, Some(v)) = (self.ebb, run.old[r]) {
+                self.b.def_var(self.vv[r], v);
+            }
+        }
+        run.cold = true;
+        self.run = Some(run);
+        build(self, true)?;
+        self.run = None;
+        // the registers' values from either side (SSA mode: the variables do that). Scalars meet as scalars
+        let (mut a, mut b, mut out) = (vec![], vec![], vec![]);
+        if self.ebb {
+            for &r in &regs {
+                let (x, y) = (fast[r].ok_or("fused run")?, self.vcache[r].ok_or("fused run")?);
+                let ty = |v: &Value| self.b.func.dfg.value_type(*v);
+                let (x, y) = match (self.scalar.get(&x), self.scalar.get(&y)) {
+                    (Some(p), Some(q)) if ty(p) == ty(q) => (*p, *q),
+                    _ => (x, y),
+                };
+                out.push((r, self.b.append_block_param(next, self.b.func.dfg.value_type(x))));
+                a.push(x.into());
+                b.push(y.into());
+            }
+        }
+        self.b.ins().jump(next, &b);
+        self.b.switch_to_block(from);
+        self.b.ins().jump(next, &a);
+        self.b.seal_block(next);
+        self.b.switch_to_block(next);
+        for (r, v) in out {
+            self.vset(r as u8, v);
+        }
+        Ok(())
     }
     fn data_addr(&mut self, id: DataId) -> Value {
         let name = self.b.func.declare_imported_user_function(UserExternalName::new(1, id.as_u32()));
@@ -1387,12 +1573,26 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         }
     }
     fn cast(&mut self, t: Type, v: Value) -> Value {
-        if self.b.func.dfg.value_type(v) == t {
+        let d = &self.b.func.dfg;
+        if d.value_type(v) == t {
             return v;
+        }
+        // there and back is the value itself, which the chains of a run (fma3) and `scalar` go by
+        if let ir::ValueDef::Result(i, _) = d.value_def(v) {
+            if d.insts[i].opcode() == ir::Opcode::Bitcast && d.value_type(d.inst_args(i)[0]) == t {
+                return d.inst_args(i)[0];
+            }
         }
         self.b.ins().bitcast(t, MemFlagsData::new().with_endianness(ir::Endianness::Little), v)
     }
     fn vfull(&mut self, r: u8) -> Value {
+        let v = self.vfull_now(r);
+        if let Some(run) = self.run.as_mut().filter(|n| !n.cold && n.written & (1 << r) == 0) {
+            run.old[r as usize] = Some(v);
+        }
+        v
+    }
+    fn vfull_now(&mut self, r: u8) -> Value {
         if !self.ebb {
             self.vread_seen |= 1 << r;
             return self.b.use_var(self.vv[r as usize]);
@@ -1406,6 +1606,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
     }
     fn vput(&mut self, r: u8, v: Value) {
         let v = self.cast(I8X16, v);
+        if let Some(run) = &mut self.run {
+            run.written |= 1 << r;
+        }
         if !self.ebb {
             self.vwrite_seen |= 1 << r;
             self.b.def_var(self.vv[r as usize], v);
@@ -1421,6 +1624,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         }
         let (r, sub) = (((off - OFF_V) / 16) as u8, (off - OFF_V) % 16);
         let f = self.vfull(r);
+        if let Some(&v) = self.scalar.get(&f).filter(|&&v| sub == 0 && self.b.func.dfg.value_type(v) == t) {
+            return v;
+        }
         if t == I128 {
             let d = self.cast(I64X2, f);
             let lo = self.b.ins().extractlane(d, 0);
@@ -1489,6 +1695,10 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 self.b.ins().scalar_to_vector(I64X2, w)
             }
         };
+        let full = self.cast(I8X16, full);
+        if t.is_float() {
+            self.scalar.insert(full, v);
+        }
         self.vput(r, full);
     }
     fn vget(&mut self, r: u8, t: Type) -> Value {
@@ -1536,6 +1746,10 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             return;
         };
         let t = self.b.func.dfg.value_type(v0);
+        if vals.len() == 1 && t.is_float() {
+            self.vset(rd, v0);
+            return;
+        }
         if vals.iter().any(|&v| self.b.func.dfg.value_type(v) != t) || vals.len() as u32 * t.bytes() > 16 {
             // lanes of different widths: one after another through a stack slot
             let ss = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
@@ -1621,6 +1835,11 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         }
         self.vput(rd, r);
         Some(())
+    }
+    fn vconst(&mut self, v: [u64; 2]) -> Value {
+        let bytes: Vec<u8> = v.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let k = self.b.func.dfg.constants.insert(bytes.into());
+        self.b.ins().vconst(I8X16, k)
     }
     fn hi0(&mut self, q: bool, rd: u8) {
         if !q {
@@ -1789,13 +2008,30 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.put_lanes(rd, &out);
         Ok(())
     }
+    /// Whole-vector multiply. x86 has none for bytes: even and odd ones apart, as 16-bit lanes. (One by one, the 16 bytes
+    /// of a factor that a loop doesn't change took every integer register over the loop.)
+    fn vmul(&mut self, a: Value, b: Value) -> Value {
+        if self.b.func.dfg.value_type(a) != I8X16 {
+            return self.b.ins().imul(a, b);
+        }
+        let (a, b) = (self.cast(I16X8, a), self.cast(I16X8, b));
+        let low = self.vconst([0x00ff_00ff_00ff_00ff; 2]);
+        let low = self.cast(I16X8, low);
+        let even = self.b.ins().imul(a, b);
+        let even = self.b.ins().band(even, low);
+        let ah = self.b.ins().band_not(a, low);
+        let bh = self.b.ins().ushr_imm(b, 8);
+        let odd = self.b.ins().imul(ah, bh);
+        let r = self.b.ins().bor(even, odd);
+        self.cast(I8X16, r)
+    }
     fn vint(&mut self, op: IOp, size: u8, q: bool, rd: u8, rn: u8, rm: u8) -> R<()> {
         let t = [I8, I16, I32, I64][size as usize];
         let n = (if q { 16 } else { 8 }) >> size;
         // the whole-vector forms Cranelift has
         let simd = match op {
             IOp::Add | IOp::Sub | IOp::Cmeq | IOp::Cmgt | IOp::Cmhi | IOp::Smax | IOp::Smin | IOp::Umax | IOp::Umin => size < 3 || matches!(op, IOp::Add | IOp::Sub | IOp::Cmeq | IOp::Cmgt),
-            IOp::Mul | IOp::Mla | IOp::Mls => size == 1 || size == 2,
+            IOp::Mul | IOp::Mla | IOp::Mls => size < 3,
             _ => false,
         };
         if simd {
@@ -1812,9 +2048,9 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 IOp::Smax => self.b.ins().smax(a, b),
                 IOp::Smin => self.b.ins().smin(a, b),
                 IOp::Umax => self.b.ins().umax(a, b),
-                IOp::Mul => self.b.ins().imul(a, b),
+                IOp::Mul => self.vmul(a, b),
                 IOp::Mla | IOp::Mls => {
-                    let p = self.b.ins().imul(a, b);
+                    let p = self.vmul(a, b);
                     let od = self.vaddr(rd);
                     let d = self.cld(vt, od);
                     if op == IOp::Mla {
@@ -2523,7 +2759,12 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
         self.terminated = true;
         self.dead();
         let mut prev: Option<u64> = None;
-        for &a in &u.addrs {
+        let mut done = 0;
+        for (i, &a) in u.addrs.iter().enumerate() {
+            if i < done {
+                prev = Some(a);
+                continue;
+            }
             if let Some(pv) = prev {
                 if pv + 4 != a && !self.terminated {
                     self.fell(pv);
@@ -2532,9 +2773,14 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             if let Some(&blk) = self.labels.get(&a) {
                 self.switch_to(blk);
             }
+            prev = Some(a);
+            if let Some(end) = self.fused_run(i) {
+                self.fused(i, end)?;
+                done = end;
+                continue;
+            }
             let (word, ins) = self.lf.p.insns[&a];
             self.insn(a, word, &ins).map_err(|e| format!("{e} at {a:x}"))?;
-            prev = Some(a);
         }
         if let Some(pv) = prev {
             if !self.terminated {
@@ -3213,10 +3459,12 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
             }
             // ---- scalar FP and vector moves
             VLd { size, rt, rn, addr } => {
-                let (a, wb) = self.mem_addr(rn, addr, pc);
-                let t = FP_MEM[size as usize];
-                let v = self.b.ins().load(t, guest(), a, 0);
-                self.wb(wb);
+                let v = self.input(|fx| {
+                    let (a, wb) = fx.mem_addr(rn, addr, pc);
+                    let v = fx.b.ins().load(FP_MEM[size as usize], guest(), a, 0);
+                    fx.wb(wb);
+                    [v]
+                })[0];
                 self.vset(rt, v)
             }
             VSt { size, rt, rn, addr } => {
@@ -3227,11 +3475,14 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 self.wb(wb)
             }
             VLdp { sz, rt, rt2, rn, off, mode } => {
-                let (a, wb) = self.mem_addr(rn, Addr::Imm { off, mode }, pc);
-                let t = FP_MEM[sz as usize];
-                let v1 = self.b.ins().load(t, guest(), a, 0);
-                let v2 = self.b.ins().load(t, guest(), a, 1 << sz);
-                self.wb(wb);
+                let [v1, v2] = self.input(|fx| {
+                    let (a, wb) = fx.mem_addr(rn, Addr::Imm { off, mode }, pc);
+                    let t = FP_MEM[sz as usize];
+                    let v1 = fx.b.ins().load(t, guest(), a, 0);
+                    let v2 = fx.b.ins().load(t, guest(), a, 1 << sz);
+                    fx.wb(wb);
+                    [v1, v2]
+                });
                 self.vset(rt, v1);
                 self.vset(rt2, v2)
             }
@@ -3244,25 +3495,18 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                 self.wb(wb)
             }
             Movi { q, rd, imm } => {
-                let o = self.vaddr(rd);
-                let v = self.iconst(I64, imm as i64);
-                self.cst(v, o);
-                let hi = if q { v } else { self.iconst(I64, 0) };
-                self.cst(hi, o + 8);
+                let v = self.vconst([imm, if q { imm } else { 0 }]);
+                self.vput(rd, v);
             }
             FmovI { ftype, rd, imm } => {
-                let v = match ftype {
-                    3 => self.iconst(I16, imm as u16 as i64),
-                    0 => self.iconst(I32, imm as u32 as i64),
-                    _ => self.iconst(I64, imm as i64),
-                };
-                self.vset(rd, v)
+                let v = self.vconst([if ftype == 3 { imm as u16 as u64 } else if ftype == 0 { imm as u32 as u64 } else { imm }, 0]);
+                self.vput(rd, v)
             }
             FmovR { ftype, rd, rn } => {
                 let t = match ftype {
                     3 => I16,
-                    0 => I32,
-                    _ => I64,
+                    0 => F32,
+                    _ => F64,
                 };
                 let v = self.vget(rn, t);
                 self.vset(rd, v)
@@ -3293,11 +3537,8 @@ impl<'a, 'b, 'c> Fx<'a, 'b, 'c> {
                     let v = self.x(rn);
                     let o = self.vaddr(rd);
                     self.cst(v, o + 8);
-                } else if ftype == 0 || !sf {
-                    let v = self.w(rn);
-                    self.vset(rd, v)
                 } else {
-                    let v = self.x(rn);
+                    let v = self.input(|fx| [fx.rv(sf && ftype != 0, rn)])[0];
                     self.vset(rd, v)
                 }
             }
@@ -4283,23 +4524,43 @@ mod string_bridge_tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn both_bodies_fuse() {
-        use std::process::Command;
-        use super::{build_for, Lifter, Program};
+        use super::Program;
         const LOOP: [u32; 29] = [
             0xacc10801, 0x3cc10403, 0x4ea31c64, 0x4e22cc24, 0x4ea31c65, 0x0ea2cc25, 0x4ea31c66, 0x4fa21826, // ldp ldr; fmla 4s, fmls 2s, fmla 4s[3]
             0x4ea31c67, 0x4e62cc27, 0x4ea31c70, 0x4fc25830, 0x1f020c31, 0x1f428c32, 0x1f220c33, 0x1f628c34, // fmla 2d, fmls 2d[1], fmadd fmsub fnmadd fnmsub
             0x4e22fc35, 0x4ee2fc36, 0x4ea31c77, 0x5fa21037, // frecps, frsqrts, fmla s[1]
             0xac811424, 0xac811c26, 0xac814430, 0xac814c32, 0xac815434, 0xac815c36, 0xf1000442, 0x54fffca1, 0xd65f03c0, // stp, subs, b.ne, ret
         ];
-        let m = crate::cfg::tests::image(&LOOP);
-        let p = Program::build(&m);
-        assert!(p.fused_in_loop(&p.units[0]));
+        // One look for NaNs behind several operations: loads and integer instructions between them, results that go into the
+        // next operation, a register read before it is written, scalars. `bl` (never reached): registers live in cpu_t
+        const RUNS: [u32; 37] = [
+            0x3dc00803, 0x3dc00001, 0x4ea31c64, 0x3dc00402, 0x4e22cc24, 0x4ea41c85, 0x0ea2cc25, 0x3cc20c06, 0x91004000, // ldr ldr mov ldr; fmla 4s; mov; fmls 2s; ldr! add
+            0x4fa21826, 0x4ea31c67, 0x4e62cc27, 0x4ea71cf0, 0x4fc25830, 0x1f020c31, 0x1f420c32, 0x1f220e33, 0x9e670058, // fmla 4s[3], 2d, fmls 2d[1], fmadd s d, fnmadd; fmov d24, x2
+            0x1f78c834, 0x1e61c294, 0x4e22fcb5, 0x1e201019, 0x4ee2fc36, 0x4ea31c77, 0x5fa21337, 0x1f114ef7, // fnmsub fsqrt frecps fmov frsqrts mov; fmla s[1]; fmadd
+            0xac811424, 0xac811c26, 0xac814430, 0xac814c32, 0xac815434, 0xac815c36, 0xf1000442, 0x54fffbe1, 0xb4000042, 0x97ffffdd, 0xd65f03c0,
+        ];
+        let mut leaf = RUNS;
+        leaf[35] = 0xd503201f;
+        let mut fails = vec![];
+        for (k, code) in [&LOOP[..], &RUNS[..], &leaf[..]].into_iter().enumerate() {
+            fuse(k, code, &mut fails);
+        }
+        assert!(fails.is_empty(), "{fails:#?}");
         // the same without the branch back: one body
         let mut once = LOOP;
         once[27] = 0xd503201f;
         let once = crate::cfg::tests::image(&once);
         let once = Program::build(&once);
         assert!(!once.fused_in_loop(&once.units[0]));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn fuse(k: usize, code: &[u32], fails: &mut Vec<String>) {
+        use std::process::Command;
+        use super::{build_for, Lifter, Program};
+        let m = crate::cfg::tests::image(code);
+        let p = Program::build(&m);
+        assert!(p.fused_in_loop(&p.units[0]));
 
         let cc = std::env::var("M27AOT_CC").unwrap_or_else(|_| "clang".into());
         if Command::new(&cc).arg("--version").output().is_err() {
@@ -4307,7 +4568,7 @@ mod string_bridge_tests {
             return;
         }
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let dir = std::env::temp_dir().join(format!("m27aot-fused-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("m27aot-fused-{k}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut lf = Lifter::new(&m, &p);
         let mut c = String::from("#include \"aot.h\"\n");
@@ -4318,7 +4579,6 @@ mod string_bridge_tests {
         assert!(o.fallback.is_empty(), "{:?}", o.why);
         std::fs::write(dir.join("clif.o"), o.obj).unwrap();
         let unit = format!("-DUNIT=U_{:x}", p.units[0].entries[0]);
-        let mut fails = vec![];
         for code in ["lift.c", "clif.o"] {
             for step in [
                 Command::new(&cc)
@@ -4331,12 +4591,11 @@ mod string_bridge_tests {
             ] {
                 let o = step.output().unwrap();
                 if !o.status.success() {
-                    fails.push(format!("{code}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
+                    fails.push(format!("{k} {code}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
                     break;
                 }
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(fails.is_empty(), "{fails:#?}");
     }
 }

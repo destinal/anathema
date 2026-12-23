@@ -1781,6 +1781,7 @@ float aot_recpsf_call(float a, float b) { return FRECPSf(a, b); }
 double aot_recps_call(double a, double b) { return FRECPS(a, b); }
 float aot_rsqrtsf_call(float a, float b) { return FRSQRTSf(a, b); }
 double aot_rsqrts_call(double a, double b) { return FRSQRTS(a, b); }
+#include "aot_fma.h"
 const u32 aot_cp_zero = 0;
 /* Which body a unit with fused multiply-adds in a loop runs: asked once, when the image is loaded (0 until then, which
  * is right everywhere). The FMA bit alone is not enough: the system has to save the AVX state too (OSXSAVE, and XMM and

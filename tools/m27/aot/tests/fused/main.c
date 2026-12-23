@@ -14,6 +14,7 @@ float aot_recpsf_call(float a, float b) { return FRECPSf(a, b); }
 double aot_recps_call(double a, double b) { return FRECPS(a, b); }
 float aot_rsqrtsf_call(float a, float b) { return FRSQRTSf(a, b); }
 double aot_rsqrts_call(double a, double b) { return FRSQRTS(a, b); }
+#include "aot_fma.h"
 #define ROWS 20000
 #define OUT 48 /* words a row */
 static u32 in[ROWS][12], out[2][ROWS][OUT];
