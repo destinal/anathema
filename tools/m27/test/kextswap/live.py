@@ -105,7 +105,7 @@ class SwapVm:
             time.sleep(0.2)
         if not done: raise RuntimeError("the kernel's saved copy stays out of memory, nothing written; load the old build again")
         t2 = time.monotonic(); self.load(sw.new)
-        t3 = time.monotonic(); o = self.objects(sw)
+        t3 = time.monotonic(); later = os.environ.get("HOT_NO_CARD") == "1"; o = {} if later else self.objects(sw)       # HOT_NO_CARD=1: the card is plugged in afterwards
         print(f"swapped {self.bid} -> {u[:8]}: {done}; unload {t1 - t0:.1f} s, write {t2 - t1:.1f} s, load {t3 - t2:.1f} s, first object {time.monotonic() - t3:.1f} s", flush=True)
         if any(o.values()) and (d := self.deaf()):
             self.unload(sw.new); self.load(sw.new); o = self.objects(sw); left = self.deaf()

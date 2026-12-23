@@ -41,10 +41,10 @@ class Swap:
 
 def saved_copy(find, read, k):
     """Physical address of the kernel's record of its copy: address of the segment command, address, size, pointer to the copy. `find` searches RAM."""
-    s = k.mutable()[0]; hits = [p for p in find(struct.pack("<3Q", s[5], s[1], s[2]))]
-    hits = [p for p in hits if struct.unpack("<Q", read(p + 24, 8))[0] >> 47 == 0x1ffff]
-    if len(hits) != 1: raise Refused(f"{len(hits)} records of a saved copy: has the kext OSMutableSegmentCopy in Info.plist?")
-    return hits[0]
+    s = k.mutable()[0]            # the first that fits: write() compares what it points to with the old build before anything is changed
+    for p in find(struct.pack("<3Q", s[5], s[1], s[2])):
+        if struct.unpack("<Q", read(p + 24, 8))[0] >> 47 == 0x1ffff: return p
+    raise Refused("no record of a saved copy: has the kext OSMutableSegmentCopy in Info.plist?")
 
 
 def kernel_cr3(regs, mem, va):

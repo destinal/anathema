@@ -95,8 +95,8 @@ class HostMem:
         if self.f.write(d) != len(d): raise RuntimeError(f"short write at {pa:#x}")
 
     def find(self, pat):
-        for a, b, f in self.maps:
-            for o in range(a, b, 1 << 26):
+        for a, b, f in reversed(self.maps):                 # from the end, as RamFile
+            for o in reversed(range(a, b, 1 << 26)):
                 self.f.seek(o); d = self.f.read(min((1 << 26) + len(pat), b - o)); i = d.find(pat)
                 while 0 <= i < 1 << 26: yield phys(f + o - a + i, self.size); i = d.find(pat, i + 1)
 
@@ -108,8 +108,10 @@ class RamFile:
     def __init__(self, path): f = open(path, "rb"); self.m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
     def read(self, pa, n): o = off(pa, len(self.m)); return self.m[o:o + n]
     def find(self, pat):
-        i = self.m.find(pat)
-        while i >= 0: yield phys(i, len(self.m)); i = self.m.find(pat, i + 1)
+        """From the end: what the kernel sets up early lies there (all records so far in the last 64 MB of 2 GB)."""
+        for o in range((len(self.m) - 1) >> 26 << 26, -1, -1 << 26):
+            end = min(o + (1 << 26) + len(pat), len(self.m)); i = self.m.find(pat, o, end)
+            while i >= 0: yield phys(i, len(self.m)); i = self.m.find(pat, i + 1, end)
 
 
 def walk(mem, cr3, va):
