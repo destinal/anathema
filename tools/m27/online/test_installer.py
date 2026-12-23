@@ -169,6 +169,37 @@ SYSFS = {("sdb1", "partition"): 1, ("sdb1", "start"): 2048, ("sdb1", "size"): 32
          ("sdb3", "partition"): 3, ("sdb3", "start"): 3180544, ("sdb3", "size"): 2000 * 1024 * 1024 * 2}
 
 
+class FirmwareTests(unittest.TestCase):
+    TERMS = [{"event": "firmware-licence", "name": n, "sha256": i.hashlib.sha256(n.encode()).hexdigest(), "text": n,
+              "files": ["x"], "bytes": 1368100, "cards": [c]} for n, c in (("INTEL", "8086:2723"), ("NV", "10de:2484"))]
+
+    def core(self, lines, code):
+        done = i.sp.CompletedProcess([], code, stdout="\n".join(lines))
+        with patch.object(i.sp, "run", return_value=done) as run, \
+             patch.object(i.tempfile, "TemporaryDirectory", return_value=tempfile.TemporaryDirectory()):
+            terms = i.firmware_terms()
+        self.assertNotIn("--accept-licence", run.call_args.args[0], "asking accepts nothing")
+        return terms
+
+    def test_the_core_shows_and_the_person_decides_for_each_maker(self):
+        lines = [json.dumps(t) for t in self.TERMS] + ["plain text", '{"event":"error","code":"licence","text":"2 of 2"}']
+        terms = self.core(lines, 3)
+        self.assertEqual(terms, self.TERMS)
+        shown = []
+        for answers, want in ((["", "AGREE", "", ""], ["INTEL"]), (["", "agree", "", "AGREE"], ["NV"]), ([""] * 4, [])):
+            with patch.object(i, "firmware_terms", return_value=terms), patch("builtins.input", side_effect=answers), \
+                 patch.object(i, "run", side_effect=lambda *a, input, **k: shown.append(input)), patch("builtins.print"):
+                self.assertEqual(i.ask_firmware(), [t["sha256"] for t in terms if t["name"] in want])
+        self.assertEqual(shown, ["INTEL", "NV"] * 3, "both texts were shown before each answer")
+
+    def test_no_card_or_no_answer_is_no_question(self):
+        self.assertEqual(self.core(['{"event":"log","text":"no card"}'], 0), [])
+        with patch("builtins.print"):
+            self.assertEqual(self.core(['{"event":"error","text":"offline"}'], 1), [])
+        with self.assertRaises(Exception):
+            self.core([json.dumps(dict(self.TERMS[0], text="other words"))], 3)
+
+
 class TailTests(unittest.TestCase):
     def target(self, disk=STICK, sysfs=SYSFS, holders=()):
         with patch.object(i, "output", return_value="/dev/sdb2"), \
