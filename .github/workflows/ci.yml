@@ -173,6 +173,11 @@ jobs:
         env:
           ANX_SANITIZE: "1"
         run: bash tools/m27/kext/AnathemaAMFI/tests/run.sh
+      - name: Test AnathemaSandbox (the profile evaluator, extensions, and the kext on a fake kernel)
+        if: runner.os == 'Linux'
+        env:
+          ANX_SANITIZE: "1"
+        run: bash tools/m27/kext/AnathemaSandbox/tests/run.sh
       - name: Test the framebuffer driver's probe policy
         if: runner.os == 'Linux'
         working-directory: tools/m27/kext/AnathemaFB
@@ -234,6 +239,9 @@ jobs:
       - name: Build the Intel Ethernet driver
         if: runner.os == 'macOS'
         run: bash tools/m27/kext/AnathemaGbE/build.sh
+      - name: Build the sandbox policy (AnathemaSandbox)
+        if: runner.os == 'macOS'
+        run: bash tools/m27/kext/AnathemaSandbox/build.sh
       - name: Build the PS/2 driver
         if: runner.os == 'macOS'
         run: bash tools/m27/kext/AnathemaPS2/build.sh
