@@ -1128,6 +1128,7 @@ struct ResEntry {
 	int refsBase;                    // host blob: its object's references before any task mapped it (0: unknown)
 	int refsAtMap;                   // host blob: its object's references with the client's one mapping (0: unknown)
 	bool kept;                       // host blob: a mapping of it may have outlived its release: never reuse the range
+	bool memory;                     // host blob: a Vulkan memory object of the host's (blob_id), not a page for a command ring
 };
 
 class AnathemaVirtGPUUserClient : public IOUserClient {
@@ -1516,6 +1517,7 @@ IOReturn AnathemaVirtGPUUserClient::createBlob(const anvgpu_create_blob *a, anvg
 		b.blobFlags = a->blob_flags;
 		b.nr = nr;
 		b.blobId = a->blob_id;
+		e->memory = a->blob_id != 0;
 		b.size = a->size;
 		bool ok = vgCommand(g, &b, sizeof b, sizeof(Hdr), OK_NODATA, "create blob", nullptr, entries,
 		                    (uint64_t)nr * sizeof(MemEntry));
@@ -1746,6 +1748,12 @@ IOReturn AnathemaVirtGPUUserClient::mapRes(uint32_t h, uint64_t *addr, uint64_t 
 		uint32_t cache = (uint32_t)e->hostMd->getTag();
 		IOOptionBits opt = kIOMapAnywhere | (cache == MAP_CACHE_WC ? kIOMapWriteCombineCache :
 		                                     cache == MAP_CACHE_UNCACHED ? kIOMapInhibitCache : kIOMapCopybackCache);
+		// There is no cached mapping of these pages: xnu's pmap_enter puts the no-cache bit into every entry for a page
+		// that is not RAM (pmap_get_cache_attributes), so what asks for "cached" is uncached wherever the host's processor
+		// goes by the guest's page tables (AMD; Intel's takes the host's word). Write-combined is the best to be had:
+		// writes go in at full speed, reads with streaming loads. Only for memory objects: Vulkan has a submission between
+		// writing them and their use, and that goes through a ring, whose pages stay uncached and push the writes out.
+		if (e->memory && cache == MAP_CACHE_CACHED) opt = kIOMapAnywhere | kIOMapWriteCombineCache;
 		e->map = e->hostMd->createMappingInTask(task, 0, opt);
 		// What the mapping should add is one reference. Counted from the base, not just measured now: a blob mapped
 		// again after a mapping of it was kept (unmap, map) would otherwise count the kept reference as its own, and
