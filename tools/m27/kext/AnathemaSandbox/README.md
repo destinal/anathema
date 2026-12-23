@@ -63,6 +63,7 @@ here. What is asked, and about what:
 | getxattr; listxattr | file-read-xattr; file-read-metadata | the file, and xattr = the name (getxattr) |
 | setxattr, removexattr | file-write-xattr | the file, and xattr = the name; also for com.apple.FinderInfo |
 | chmod | file-write-mode | the file. file-write-setugid is not asked: 27.3 does not refuse chmod 4755 for it |
+| chflags, and attribute "flags" | file-write-flags | the file |
 
 `sysctl security.mac.sandbox.ops` counts, per operation, how often it was asked, how often the profile allows it whatever
 it is about (then nothing is fetched), how often the answer was no, and the time the asking took.
