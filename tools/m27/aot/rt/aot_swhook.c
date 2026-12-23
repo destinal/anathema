@@ -240,13 +240,22 @@ static void unview(view *w) {
 // A native call of one of a type's value witnesses: its arguments, and how to go on to the witness itself.
 typedef struct vcall { u64 *a, ret; void (*go)(struct vcall *); cpu_t *c; eframe *f; const void *fn; } vcall;
 
+static const u8 md_at[D_NVW] = {2, 1, 2, 2, 2, 2, 2, 3, 1, 1, 2, 2, 1};
+
+// Most calls are for types with nothing to convert, over and over. The pairs of door and type found to be so, each one word:
+// metadata is never freed and stays below 1 << 47, and what the converter says about a type never changes.
+static u64 nothing[512];
+static u64 *nothing_at(u64 dn, u64 md) { return &nothing[(md >> 4 ^ dn * 37) % (sizeof nothing / sizeof *nothing)]; }
+static int is_nothing(u64 dn, u64 md) { return __atomic_load_n(nothing_at(dn, md), __ATOMIC_RELAXED) == (md ^ dn << 48); }
+static void set_nothing(u64 dn, u64 md) { __atomic_store_n(nothing_at(dn, md), md ^ dn << 48, __ATOMIC_RELAXED); }
+
 static void value_witness(vcall *k, int op) {
-    static const u8 md_at[D_NVW] = {2, 1, 2, 2, 2, 2, 2, 3, 1, 1, 2, 2, 1};
     const void *md = (const void *)k->a[md_at[op]];
     if (op == D_NOTHING) { k->go(k); return; }
     const swl_type *t = swl_type_of(&env, md);
     if (!swl_wrapped(t)) {
         if (swl_reason(t)) refused(md, swl_reason(t));
+        else if (k->f) set_nothing(k->f->entry >> 48, (u64)md); // f: through a door
         k->go(k);
         return;
     }
@@ -350,6 +359,12 @@ static void witness(cpu_t *c, eframe *f, const aot_swdoor *d) {
         if (syms[i].base && syms[i].which) assoc = assoc_type(0, wt, self, syms[i].base, syms[i].which).md;
         if (!assoc) { count(N_ODD); aot_enter_arm(c, f); return; }
     }
+    // same for all of them: a conformance and its type settle the associated type
+    if (swl_is_same(swl_type_of(&env, self)) && (!assoc || (d->conf && swl_is_same(swl_type_of(&env, assoc))))) {
+        set_nothing(f->entry >> 48, (u64)self);
+        aot_enter_arm(c, f);
+        return;
+    }
     view w[NARGS + 1];
     u32 nw = 0;
     for (u32 k = 0; k < n; k++) {
@@ -378,7 +393,15 @@ static int started(void) { // is it on?
 }
 static void door(cpu_t *c, eframe *f) {
     if (!started() || CTRY(c)) { aot_enter_arm(c, f); return; }
+    // where a witness of each signature has its type: after its arguments
+    static const u8 self_at[] = {
+#define S(req, proto, self, args, result, assoc) sizeof(args) - 1,
+#include "aot_swsigs.h"
+#undef S
+    };
     const aot_swdoor *d = &aot_swdoors[f->entry >> 48];
+    u64 md = f->gpr[d->op < D_NVW ? md_at[d->op] : self_at[d->op - D_SIG]];
+    if (is_nothing(f->entry >> 48, md)) { aot_enter_arm(c, f); return; } // a table that isn't this conformance's: nothing to do either
     if (d->op < D_NVW) own_witness(c, f, (int)d->op);
     else witness(c, f, d);
 }
