@@ -14,7 +14,6 @@ pub use tree::{Data, Inode, MemFs, Meta, Node, Tree};
 const NECP: &[u8] = include_bytes!("../data/necp.plist");
 const NETDETECT: &[u8] = include_bytes!("../data/netdetect.plist");
 const FUSEBOARD: &[u8] = include_bytes!("../data/FuseBoard.plist");
-const MENUBAR: &[u8] = include_bytes!("../data/MenuBar.plist");
 const KEYBOARDS: &str = include_str!("../data/keyboards.tsv");
 // apply.sh takes these two from next to itself (see anathema-bootfix.sh for what the job does at boot)
 const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
@@ -53,7 +52,7 @@ const UPDATER_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 "#;
 /// Names the whole system; system-vX.Y.Z releases compare to it. It is the version of the installer that ships these
 /// files, or a fresh install would be offered an older update (a test in anathema-flash compares the two).
-pub const SYSTEM_VERSION: &str = "0.1.2";
+pub const SYSTEM_VERSION: &str = "0.2.0";
 const LOADER_MANIFEST: &str = include_str!("../../anathema-xboot/Cargo.toml");
 
 /// YYYY-MM-DD (UTC) of a Unix time.
