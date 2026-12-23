@@ -32,9 +32,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "anathema-fat"
+version = "0.1.0"
+
+[[package]]
 name = "anathema-installer"
 version = "0.1.2"
 dependencies = [
+ "anathema-fat",
  "anathema-mediapack",
  "drm",
  "egui",

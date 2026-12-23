@@ -47,4 +47,6 @@ default-features = false
 features = ["x11", "wayland"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# files of the boot partition change by one sector, so that no power cut loses one
+anathema-fat = { path = "../../../../crates/anathema-fat" }
 drm = "0.14"
