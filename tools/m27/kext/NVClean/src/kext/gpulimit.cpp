@@ -6,6 +6,11 @@
 #include "../mk.h"
 #ifdef AGPU_USER_QUARTERS             // so many quarters of the total for one user's programs together; undefined: no limit for a user
 #include <sys/kauth.h>
+#ifdef AGPU_USER_ID                  // the driver's own rule for whose program it is; else the real user
+uint32_t AGPU_USER_ID(kauth_cred_t);
+#else
+#define AGPU_USER_ID kauth_cred_getruid
+#endif
 #endif
 
 struct GAccount {
@@ -99,7 +104,7 @@ GAccount *glimit_open(task_t task)
     if (!fresh) return nullptr;
     fresh->task = task;
 #ifdef AGPU_USER_QUARTERS
-    fresh->uid = kauth_cred_getruid(kauth_cred_get());      // the opening program calls
+    fresh->uid = AGPU_USER_ID(kauth_cred_get());      // the opening program calls
 #endif
     if (task) task_reference(task);
     IOLockLock(gl);
