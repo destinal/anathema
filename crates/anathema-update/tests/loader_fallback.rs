@@ -1,44 +1,9 @@
 //! The helper and the loader agree on the ESP: the real loader check runs on the image the real helper wrote.
 mod common;
 use anathema_update::updater::{Outcome, Updater};
-use anathema_xboot::update::{check, Esp, Outcome as Loader};
+use anathema_xboot::update::Outcome as Loader;
+use common::image::{start, Image};
 use common::*;
-use std::io::{Read, Write};
-
-/// The loader's view of the test image.
-struct Image(Mem);
-
-impl Image {
-    fn fs(&self) -> fatfs::FileSystem<Mem> {
-        fatfs::FileSystem::new(self.0.clone(), fatfs::FsOptions::new()).unwrap()
-    }
-}
-
-impl Esp for Image {
-    fn read(&mut self, p: &str) -> Option<Vec<u8>> {
-        let fs = self.fs();
-        let mut f = fs.root_dir().open_file(p).ok()?;
-        let mut out = Vec::new();
-        f.read_to_end(&mut out).ok()?;
-        Some(out)
-    }
-    fn exists(&mut self, p: &str) -> Option<bool> {
-        Some(self.fs().root_dir().open_file(p).is_ok())
-    }
-    fn write(&mut self, p: &str, data: &[u8]) -> bool {
-        let fs = self.fs();
-        let Ok(mut f) = fs.root_dir().create_file(p) else { return false };
-        f.truncate().is_ok() && f.write_all(data).is_ok()
-    }
-    fn remove(&mut self, p: &str) -> bool {
-        self.fs().root_dir().remove(p).is_ok()
-    }
-    fn rename(&mut self, from: &str, to: &str) -> bool {
-        let fs = self.fs();
-        let root = fs.root_dir();
-        root.rename(from, &root, to).is_ok()
-    }
-}
 
 fn updater<'a>(env: &Env, op: &'a Opener, session: &str) -> Updater<'a> {
     let mut u = Updater::new(env.root(), key().verifying_key(), op);
@@ -62,11 +27,10 @@ fn an_update_that_never_boots_is_undone_and_reported() {
     apply(&env, &op, "0.2.0");
 
     let mut esp = Image(mem.clone());
-    let mut log = String::new();
     for n in 1..=3 {
-        assert_eq!(check(&mut esp, &mut log), Loader::Counted(n), "{log}");
+        assert_eq!(start(&mut esp), Loader::Counted(n));
     }
-    assert_eq!(check(&mut esp, &mut log), Loader::RolledBack, "{log}");
+    assert_eq!(start(&mut esp), Loader::RolledBack);
 
     let u = updater(&env, &op, "after-fallback");
     assert_eq!(u.confirm(), Outcome::Done);
@@ -92,9 +56,9 @@ fn only_a_restart_confirms_an_update() {
     assert_eq!(updater(&env, &op, "before-restart").confirm(), Outcome::Nothing);
     assert!(snapshot(&mem).contains_key("anathema/update-pending"));
 
-    assert_eq!(check(&mut Image(mem.clone()), &mut String::new()), Loader::Counted(1));
+    assert_eq!(start(&mut Image(mem.clone())), Loader::Counted(1));
     assert_eq!(updater(&env, &op, "after-restart").confirm(), Outcome::Done);
     assert_eq!(env.status()["state"], "confirmed");
     assert!(!snapshot(&mem).contains_key("anathema/update-pending"));
-    assert_eq!(check(&mut Image(mem.clone()), &mut String::new()), Loader::Nothing);
+    assert_eq!(start(&mut Image(mem.clone())), Loader::Nothing);
 }

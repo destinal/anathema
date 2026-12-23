@@ -16,6 +16,8 @@ path = "src/main.rs"
 [dependencies]
 # the loader's own rules for which file on the boot partition is ours
 anathema-xboot = { path = "../anathema-xboot" }
+# files change by one sector, so that no power cut loses one
+anathema-fat = { path = "../anathema-fat" }
 base64 = "0.22"
 ed25519-dalek = "2"
 fatfs = "0.3"
