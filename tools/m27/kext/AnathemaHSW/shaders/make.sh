@@ -8,7 +8,7 @@ echo "#pragma once"
 echo "#include <stdint.h>"
 echo "// From Linux's i915, gt/hsw_clear_kernel.c (source: shaders/clear_kernel/hsw.asm). Copyright (c) 2020 Intel Corporation; MIT, notice in hgt.cpp"
 echo "static const uint32_t kGrfFill[] = {"; grep -E '^\s0x' "$2"; echo "};"
-for k in slm_fill:kSlmFill slm_look:kSlmLook grf_look:kGrfLook copy:kCopy sum:kSum; do
+for k in slm_fill:kSlmFill slm_look:kSlmLook grf_look:kGrfLook copy:kCopy sum:kSum fill:kFill; do
 	"$1" -g hsw -t c_literal ${k%:*}.asm -o "$T/x"
 	[ $k = slm_look:kSlmLook ] && echo "#ifdef HGT_TESTS"
 	echo "// shaders/${k%:*}.asm"; echo "static const uint32_t ${k#*:}[] = {"; grep -E '^\s0x' "$T/x"; echo "};"

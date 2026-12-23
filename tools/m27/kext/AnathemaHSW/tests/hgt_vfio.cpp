@@ -1,6 +1,6 @@
 // hgt on the real chip from a Linux program, through vfio (the IOMMU keeps the chip inside this program's memory). As root,
 // 00:02.0 bound to vfio-pci:   c++ -std=gnu++17 -O2 hgt_vfio.cpp ../hgt.cpp ../hgt_eu.cpp -o hgt_vfio
-//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|reach|residue|hang|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
+//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|reach|rect|residue|hang|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
 // sim: on the simulated chip instead. log: every register write (and each new register read) goes to tests/reglog.py on another
 // computer BEFORE it is made and waits for the answer there, so that the last line says what brought the PC down; fastlog
 // doesn't wait. look only reads, and nothing of the sleeping engine. However it ends (also by TERM, INT, HUP, QUIT, a closed
@@ -11,6 +11,7 @@
 #include "../hgt.h"
 #define HGT_TESTS
 #include "sim.h"
+#include "rectjob.h"
 #include <arpa/inet.h>
 #include <csignal>
 #include <sys/socket.h>
@@ -300,6 +301,29 @@ static void residue()
 	printf("  %lu clears, %.1f us each, %lu done again\n", h.st.clears, h.st.clearNs / 1e3 / (h.st.clears + !h.st.clears), h.st.reclears);
 }
 
+// Filled rectangles by the 3D pipeline: every pixel of the image checked. And the sum of 4096 numbers by three compute jobs
+static void rect()
+{
+	if (sim) { printf("  the simulated chip can't draw\n"); return; }
+	HgtSpace *s = space();
+	{ Buf c(s, 0x10000, 1), t(s, 0x20000, 1), k(s, 0x30000, 1), px(s, 0x400000, 256), num(s, 0x800000, 8);
+	  const RectJob j[] = {{0x400000, 256, 256, 1024, 0, 0, 256, 256, 1, 0, 0, 1}, {0x400000, 256, 128, 1024, 17, 33, 201, 99, 0, 1, 0, 1}, {0x400000, 640, 400, 2560, 1, 1, 639, 399, 0, 0, 1, 1}, {0x400000, 64, 64, 256, 63, 63, 64, 64, 1, 1, 1, 0}};
+	  const uint32_t colour[] = {0xffff0000, 0xff00ff00, 0xff0000ff, 0x00ffffff};
+	  for (int i = 0; i < 4; i++) {
+		memset((void *)px.m.cpu, 0, 256 * 4096); uint32_t *b = (uint32_t *)c.m.cpu;
+		c.at = (uint32_t)(rectJob(b, (uint32_t *)t.m.cpu, 0x20000, j[i]) - b); uint64_t hangs = h.st.hangs; c.go(); double t0 = secs(); run();
+		uint32_t bad = rectWrong(px.p(), j[i], colour[i]);
+		printf("%s rectangle %u,%u to %u,%u in %ux%u: %u pixels wrong, %.0f us%s\n", bad ? "FAIL" : "ok  ", j[i].x0, j[i].y0, j[i].x1, j[i].y1, j[i].width, j[i].height, bad, (secs() - t0) * 1e6, h.st.hangs != hangs ? " (stopped as hung)" : "");
+		fails += bad != 0; if (s->dead) return;
+	  }
+	  uint32_t want = 0; for (uint32_t i = 0; i < 4096; i++) want += num.p()[i] = i * 77777;
+	  uint32_t *kp = (uint32_t *)k.m.cpu, *b = (uint32_t *)c.m.cpu, *q = b;
+	  copyPair(kp, 0, 0x800000, 0x804000, true); copyPair(kp, 1, 0x804000, 0x805000, true); copyPair(kp, 2, 0x805000, 0x806000, true);
+	  q = copyGroups(q, 0x30000, 0, 256); q = copyGroups(q, 0x30000, 1, 16); q = copyGroups(q, 0x30000, 2, 1); c.at = (uint32_t)(q - b); c.go(); run();
+	  printf("  sum of 4096 numbers: %u, right is %u\n", num.p()[0x1800], want); CHECK(num.p()[0x1800] == want);
+	  hgtClose(&h, s); }
+}
+
 // Two programs in turn at the same addresses, each checking its own memory; a third looks at addresses that only they have
 static void spaces(double T, bool sameJobsToo)
 {
@@ -425,6 +449,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "hang")) hang();
 		else if (!strcmp(argv[i], "residue")) residue();
 		else if (!strcmp(argv[i], "reach")) reach();
+		else if (!strcmp(argv[i], "rect")) rect();
 		else if (!strcmp(argv[i], "busy")) busy();
 		else if (!strcmp(argv[i], "die") && i + 1 < argc) { fflush(stdout); raise(atoi(argv[++i])); }
 		else if (!strcmp(argv[i], "sleep") && i + 1 < argc) { double e = secs() + atof(argv[++i]); while (!stop && secs() < e) usleep(1000); }
