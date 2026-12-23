@@ -65,6 +65,9 @@ jobs, 48 MB). A submission beyond that waits; if others hold what it lacks, it c
 have nothing yet. That makes it harder, not impossible, for a user's programs to shut out that user's others: 33 processes can hold all of a user's 96 connections (9 of
 them take 72, the rest one each); jobs and copies likewise. Other users, WindowServer among them, keep their share. A program that ends doesn't wait for room, however it ends.
 
+Memory for buffers, channels and connections of the user client: a quarter of the PC's memory for a program, half for all, and of each total three quarters for one user's programs together, so that WindowServer, another
+user, always finds some.
+
 The engine's time is shared between users first (WindowServer is one of its own), then between a user's processes, so more processes don't get more. Who has used the
 least goes next; nobody saves up time while idle, and what a user had more than others wears off. A program waits for a job that runs, however long that is (limits above).
 
