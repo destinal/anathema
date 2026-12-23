@@ -24,7 +24,8 @@ struct Sim {
 	std::map<uint32_t, uint32_t> gtlb;              // GGTT entries the chip has read
 	std::map<uint32_t, uint32_t> tlb;               // va page -> entry
 	uint32_t pde[512] = {}, ctx = 0, gpr[16] = {};
-	uint64_t nextBus = 0x100000000ull, t = 0;
+	uint64_t nextBus = 0x100000000ull, t = 0, busyUntil = 0;
+	bool busyMoves = false;                         // the job starts new threads meanwhile
 	int violations = 0, privileged = 0, allocs = 0;
 	bool inBatch = false, dead = false, verbose = false, resetWorks = true, wakes = true, resetting = false;
 	uint32_t bb = 0;
@@ -70,6 +71,7 @@ struct Sim {
 	{
 		if (dead || !(reg[RING_CTL] & 1) || reg[RING_MI_MODE] & STOP_RING) return;
 		if (!inBatch && reg[RING_HEAD] == reg[RING_TAIL]) return;
+		if (t < busyUntil) { reg[CS_INVOCATION_COUNT] += busyMoves; return; }
 		uint32_t ringLen = (reg[RING_CTL] & 0x1ff000) + 4096;
 		bool user = inBatch;
 		auto next = [&]() -> uint32_t {
@@ -112,6 +114,8 @@ struct Sim {
 					for (uint32_t i = lazy ? 3 : 2; i < EU_THREADS; i++) *pp(out + i * 4) = at(curbe + 4);
 					cleared = lazy ? 0 : 2;
 					if (lazy) lazy--;
+				} else if (is(kSpin, sizeof kSpin)) {           // a turn is a microsecond
+					uint32_t n = at(curbe); busyUntil = n ? t + n * 1000ull : ~0ull; busyMoves = d[4] > EU_THREADS;
 				} else bad("no program");
 				break; }
 			default: bad("unknown shader command");
@@ -173,7 +177,7 @@ struct Sim {
 		if (r == GDRST) {
 			if (v & ~GRDOM_RENDER) bad("reset of more than the render engine");
 			if (!resetWorks) { reg[r] = v; resetting = true; return; }
-			reg[RING_CTL] = reg[RING_HEAD] = reg[RING_TAIL] = reg[RING_MI_MODE] = 0; ctx = 0; inBatch = dead = false; tlb.clear(); memset(gpr, 0, sizeof gpr); return;
+			reg[RING_CTL] = reg[RING_HEAD] = reg[RING_TAIL] = reg[RING_MI_MODE] = 0; ctx = 0; inBatch = dead = false; busyUntil = 0; tlb.clear(); memset(gpr, 0, sizeof gpr); return;
 		}
 		if (r == GFX_FLSH_CNTL) gtlb.clear();
 		bool masked = r == RING_MI_MODE || r == RING_INSTPM || r == GFX_MODE || r == ARB_MODE || r == GT_MODE || r == CACHE_MODE_0 || r == ROW_CHICKEN3 || r == HALF_SLICE_CHICKEN3;

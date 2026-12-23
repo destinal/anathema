@@ -47,16 +47,23 @@ static const uint64_t HGT_VA_SIZE = 1ull << 31;       // addresses a client has
 enum { HGT_OK = 0, HGT_EINVAL = -1, HGT_ENOMEM = -2, HGT_EFULL = -3, HGT_EDEAD = -4, HGT_ELOST = -5, HGT_EREFUSED = -6 };
 
 struct HgtSpace {
-	bool used, dead;                    // dead: it hung the engine; nothing more is taken from it
+	bool open, dead;                    // dead: it hung the engine; nothing more is taken from it
 	uint32_t idx;
 	uint32_t pdPage;                    // GGTT entry where its 512 directory entries sit
 	uint32_t ctxGGTT;                   // its register image
 	HgtMem ctx, scratch, scratchPT;     // a scratch page of its own: a shared one would be a window between clients
 	HgtMem pt[512];
+	bool stale;                         // its directory has entries that the chip hasn't read: load it again before its next job
+	bool hold, leaving;                 // hold: nothing more goes on the ring, someone waits for its end. leaving: nobody waits for its results
 	uint32_t hangs;
+	uint32_t owner;                     // the program behind it (0: nobody's), for hgtBanned
+	uint64_t used, jobNs;               // time on the engine, to share it out evenly; how long its jobs take
 	uint64_t submitted, completed;      // its own job numbers. completed: nothing of it runs any more, also after a hang
 	uint64_t good;                      // the last one that the chip finished
 };
+
+enum { HGT_SIGNS = 9, HGT_STRIKES = 3, HGT_BAD = 32 };
+static const uint64_t HGT_STRIKE_NS = 120ull * 1000000000, HGT_BAN_NS = 600ull * 1000000000;    // so many hangs within the first: out for the second
 
 struct HgtBatch { uint32_t va, bytes; };
 struct HgtJob {
@@ -72,12 +79,13 @@ struct HgtJob {
 
 // parts of a change of client: old one off the ring; engine stopped; started for the clearing; clearing; stopped; started; new one's registers
 enum { HGT_PARTS = 7 };
-struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir, asleep, clears, clearNs, reclears, partNs[HGT_PARTS], kept, refused, copied, parseNs; };     // asleep: refused register accesses; reclears: clears that had missed a thread or a half slice; kept: jobs taken before older ones of others
+struct HgtStats { uint64_t jobs, switches, switchNs, switchNsMax, resets, hangs, badDir, asleep, clears, clearNs, reclears, partNs[HGT_PARTS], bans, kept, refused, copied, parseNs; };     // asleep: refused register accesses; reclears: clears that had missed a thread or a half slice; kept: jobs taken before older ones of others
 
 struct Hgt {
 	HgtOps ops;
 	bool up, lost;                      // lost: the engine no longer works; nothing runs until the next hgtStart
 	bool awake;                         // the chip has acknowledged forcewake: only then registers below 0x40000 are touched
+	bool swizzled;                      // TILECTL's swizzle bit was on when we came: put back when we go
 	bool stuck;                         // it didn't even answer the reset: it may still use its memory, so none is given back
 	uint32_t border;                    // first GGTT entry above the CPU's aperture. Below it is the display's (AnathemaFB)
 	HgtMem ring, hws, scratch, golden, eu;  // eu: the job that clears what a client left in the execution units
@@ -92,9 +100,13 @@ struct Hgt {
 	HgtJob job[HGT_JOBS];
 	uint8_t order[HGT_JOBS];            // which job is where in the queue: [done, put) in order; [done, issued) are on the hardware
 	uint32_t done, issued, put;
-	uint32_t hangMs, jobMs;             // no progress for so long: hung; a job running for so long in all: stopped too
-	uint64_t startNs, moveNs;           // of the oldest job on the ring; of the last sign of life
-	uint32_t lastSign[4];
+	// When a job is stopped: no sign of progress for so long, or running for so long in all. The first two count from when somebody else
+	// began to wait; the Alone ones hold when nobody does; leaveMs is for a client that is gone.
+	uint32_t hangMs, jobMs, hangAloneMs, jobAloneMs, leaveMs;
+	uint64_t startNs, moveNs, waitNs;   // of the oldest job on the ring; of the last sign of life; since when somebody else waits (0: nobody)
+	uint32_t lastSign[HGT_SIGNS];
+	uint64_t usedFloor;                 // HgtSpace.used of whoever had the engine last: nobody saves up time while idle
+	struct { uint32_t owner; bool out; uint64_t at[HGT_STRIKES]; } bad[HGT_BAD];    // programs whose jobs were stopped, and when
 	HgtSpace *residue;                  // whose data may still be in the execution units; HGT_NOBODY: of someone who is gone
 	bool keepResidue;                   // tests only: shows that there is something to clear
 	uint32_t mark, looks, rest;         // of the clearing job
@@ -113,12 +125,15 @@ void hgtStop(Hgt *h);                                   // engine stopped, our G
 void hgtPump(Hgt *h);                                   // retires, detects hangs, feeds the ring
 bool hgtIdle(const Hgt *h);
 
-HgtSpace *hgtOpen(Hgt *h, int *err);
+HgtSpace *hgtOpen(Hgt *h, int *err, uint32_t owner = 0);
+bool hgtBanned(Hgt *h, uint32_t owner);                 // its jobs were stopped again and again: it gets no space for a while
 bool hgtClose(Hgt *h, HgtSpace *s);                     // drops what waits, waits for what runs (or resets the engine); returns as hgtQuiesce
 int hgtMap(Hgt *h, HgtSpace *s, uint64_t va, const uint64_t *bus, uint32_t pages);
 int hgtUnmap(Hgt *h, HgtSpace *s, uint64_t va, uint32_t pages);
 // After it returns true the chip can't reach pages unmapped before: call it before they are given back. False: keep them for good
 bool hgtQuiesce(Hgt *h, HgtSpace *s);
+bool hgtTryQuiesce(Hgt *h, HgtSpace *s);                // the same without waiting. False: not yet, call again soon; until then nothing more of s starts
+void hgtLeave(Hgt *h, HgtSpace *s);                     // before hgtClose: drops what waits; what runs is stopped soon
 int hgtSubmit(Hgt *h, HgtSpace *s, const HgtBatch *b, uint32_t n, uint64_t *seq);
 
 // for tests: runs dwords on the ring itself (privileged), in the kernel's own context
@@ -126,3 +141,4 @@ int hgtRunRing(Hgt *h, const uint32_t *dw, uint32_t n);
 uint32_t hgtHwsRead(Hgt *h, uint32_t dword);
 enum { HGT_HWS_CRUMB = 0x40, HGT_HWS_DIR = 0x42, HGT_HWS_TEST = 0x80 };    // dwords in the status page
 uint32_t hgtHwsGGTT(const Hgt *h);
+uint32_t hgtLeftovers(Hgt *h);                          // GGTT entries and memory that belong to no client but are in use: 0

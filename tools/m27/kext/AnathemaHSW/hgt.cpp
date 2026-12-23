@@ -119,6 +119,19 @@ void workarounds(Hgt *h)
 	wr(h, RING_MI_MODE, mEn(ASYNC_FLIP_PERF_DISABLE));
 }
 
+// The other half of the swizzling, once at bring-up. This bit is ours, the rest of TILECTL is the display's (agreed 2026-12-23): it only
+// shows linear surfaces (AnathemaFB refuses a tiled one of the firmware's). A framebuffer that a fence shows as linear would change under
+// its owner, so with a fence in use the bit stays
+void swizzleOff(Hgt *h)
+{
+	const uint32_t t = rd(h, TILECTL);
+	if (!(t & TILECTL_SWZCTL)) return;
+	for (uint32_t i = 0; i < FENCES; i++) if (rd(h, FENCE0 + i * 8) & FENCE_VALID) { LOG(h, "TILECTL (%x) swizzles tiled memory and fence %u is in use: left on", t, i); return; }
+	h->swizzled = true;
+	wr(h, TILECTL, t & ~TILECTL_SWZCTL);
+	LOG(h, "TILECTL %x -> %x: tiled memory isn't swizzled", t, rd(h, TILECTL));
+}
+
 // Asks for a clock. Without RP_CONTROL the request is ignored: the engine then stays at the step the firmware left (measured: 200 MHz, with 1250 asked for)
 void clock(Hgt *h, uint32_t step)
 {
@@ -279,19 +292,41 @@ bool reset(Hgt *h)
 
 HgtJob &at(Hgt *h, uint32_t i) { return h->job[h->order[i % HGT_JOBS]]; }
 
-// The next job belongs to someone else than the current client. If that one has more waiting and hasn't had the engine for long,
-// its first is moved to the front: a change costs more than most jobs
-void keepClient(Hgt *h)
+bool othersWait(Hgt *h)
 {
-	if (!h->cur || h->ops.now(h->ops.ctx) - h->sliceNs > h->sliceUs * 1000ull) return;
-	for (uint32_t i = h->issued + 1; i != h->put; i++) {
-		if (at(h, i).s != h->cur) continue;
-		uint8_t j = h->order[i % HGT_JOBS];
-		for (; i != h->issued; i--) h->order[i % HGT_JOBS] = h->order[(i - 1) % HGT_JOBS];
-		h->order[i % HGT_JOBS] = j;
-		h->st.kept++;
-		return;
+	if (h->cur && h->cur->hold) return true;
+	for (uint32_t i = h->issued; i != h->put; i++) { HgtSpace *s = at(h, i).s; if (s && s != h->cur && !s->dead) return true; }
+	return false;
+}
+
+// Moves the job that goes next to the front of those that wait. A client keeps the engine for sliceUs, because a change costs more than
+// most jobs; then it is the turn of the one that has had the least time, not of the one that asked first: that could have asked 64 times.
+// What is on the ring can't be taken back, so while others wait only as much goes there as fits into the slice, and also else not
+// much more than two jobs or two slices: somebody may come. False: nothing now
+bool choose(Hgt *h)
+{
+	const bool empty = h->issued == h->done;
+	while (empty && h->issued != h->put && !at(h, h->issued).s) h->issued++, h->done++;       // dropped
+	const uint64_t slice = h->sliceUs * 1000ull, spent = h->ops.now(h->ops.ctx) - h->sliceNs;
+	uint32_t best = h->put, mine = h->put;
+	bool others = false;
+	for (uint32_t i = h->issued; i != h->put; i++) {
+		HgtSpace *s = at(h, i).s;
+		if (!s) continue;
+		if (s == h->cur) { if (mine == h->put) mine = i; } else others = true;
+		if (!s->hold && (best == h->put || s->used < at(h, best).s->used)) best = i;
 	}
+	if (h->cur && h->cur->hold) mine = h->put;
+	if (mine != h->put && (!others || spent <= slice)) best = mine;
+	const uint32_t n = h->issued - h->done;
+	if (!empty && (best != mine || (others ? spent + (n + 1) * h->cur->jobNs > slice : n >= 2 && n * h->cur->jobNs > 2 * slice))) return false;
+	if (best == h->put) return false;
+	if (best != h->issued) h->st.kept++;
+	uint8_t j = h->order[best % HGT_JOBS];
+	for (uint32_t i = best; i != h->issued; i--) h->order[i % HGT_JOBS] = h->order[(i - 1) % HGT_JOBS];
+	h->order[h->issued % HGT_JOBS] = j;
+	h->usedFloor = at(h, h->issued).s->used;
+	return true;
 }
 
 // Where the time of a change goes
@@ -371,6 +406,7 @@ bool enter(Hgt *h, HgtSpace *s)
 		h->cur = nullptr;
 	}
 	if (s->idx) h->residue = s;
+	s->stale = false;
 	if (!startEngine(h, s)) { LOG(h, "client %u: ring doesn't start", s->idx); if (!reset(h)) return false; h->cur = nullptr; stopEngine(h); if (!startEngine(h, s)) return lose(h); }
 	part(h, 5);
 	Out o = begin(h, JOB_DW);
@@ -479,14 +515,35 @@ int approve(Hgt *h, HgtJob &j)
 
 void finish(Hgt *h, HgtJob &j) { for (uint32_t i = 0; i < j.copyPages; i++) h->copyUsed[j.copyPage + i] = 0; j.copyPages = 0; if (j.s && j.seq > j.s->completed) j.s->completed = j.seq; j.s = nullptr; }
 
+// One more job of this program was stopped. Too many in a short time: out, with all its connections
+void strike(Hgt *h, uint32_t owner)
+{
+	if (!owner) return;
+	const uint64_t t = h->ops.now(h->ops.ctx);
+	auto *b = &h->bad[0];
+	for (auto &x : h->bad) { if (x.owner == owner) { b = &x; break; } if (x.at[HGT_STRIKES - 1] < b->at[HGT_STRIKES - 1]) b = &x; }
+	if (b->owner != owner) { *b = {}; b->owner = owner; }
+	for (uint32_t i = 1; i < HGT_STRIKES; i++) b->at[i - 1] = b->at[i];
+	b->at[HGT_STRIKES - 1] = t;
+	if (b->out || !b->at[0] || t - b->at[0] > HGT_STRIKE_NS) return;
+	b->out = true;
+	h->st.bans++;
+	LOG(h, "program %u: %u jobs stopped within %llu s: it gets no more of the engine", owner, HGT_STRIKES, (unsigned long long)((t - b->at[0]) / 1000000000));
+	for (HgtSpace &s : h->space) if (s.open && s.owner == owner) s.dead = true;
+}
+
 void hang(Hgt *h, const char *why)
 {
 	HgtSpace *s = h->cur;
-	LOG(h, "client %u stopped: %s. acthd %x head %x tail %x ipehr %x bbaddr %x instdone %x fault %x", s->idx, why, rd(h, RING_ACTHD), rd(h, RING_HEAD), rd(h, RING_TAIL),
+	const uint64_t t = h->ops.now(h->ops.ctx);
+	LOG(h, "client %u (program %u) stopped after %llu ms, %llu without progress, others waited %llu: %s", s->idx, s->owner, (unsigned long long)((t - h->startNs) / 1000000), (unsigned long long)((t - h->moveNs) / 1000000),
+	    (unsigned long long)(h->waitNs ? (t - h->waitNs) / 1000000 : 0), why);
+	LOG(h, "  acthd %x head %x tail %x ipehr %x bbaddr %x instdone %x fault %x", rd(h, RING_ACTHD), rd(h, RING_HEAD), rd(h, RING_TAIL),
 	    rd(h, RING_IPEHR), rd(h, RING_BBADDR), rd(h, RING_INSTDONE), rd(h, RING_FAULT));
 	h->st.hangs++;
 	s->hangs++;
 	s->dead = true;                                         // its registers and its other jobs can't be trusted; nobody else was on the ring
+	if (!s->leaving) strike(h, s->owner);                   // a program that was killed has done nothing wrong
 	for (uint32_t i = h->done; i != h->put; i++) if (at(h, i).s == s) finish(h, at(h, i));
 	h->done = h->issued;
 	reset(h);
@@ -518,7 +575,8 @@ int newSpace(Hgt *h, uint32_t i)
 	bind(h, s->ctxGGTT, &s->ctx);
 	for (uint32_t k = 0; k < 512; k++) ggtt(h, s->pdPage + k, hswPDE(s->scratchPT.bus[0]));
 	ggttFlush(h);
-	s->used = true;
+	s->open = true;
+	s->jobNs = h->sliceUs * 250;                            // a guess until its first job is done
 	return HGT_OK;
 }
 
@@ -531,8 +589,9 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 	h->ops = *ops;
 	h->border = (uint32_t)(aperture >> 12);
 	if (aperture & 0x1fffff || h->border < 512 || h->border > HGT_GGTT_END - P_COPY - HGT_COPY_PAGES - 512) return HGT_EINVAL;
-	h->hangMs = 1500;
-	h->jobMs = 10000;
+	h->hangMs = 500; h->jobMs = 3000;
+	h->hangAloneMs = 2000; h->jobAloneMs = 10000;
+	h->leaveMs = 200;
 	h->looks = 500;
 	h->rest = 8;
 	h->sliceUs = 2000;
@@ -543,6 +602,7 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 	if (!forcewake(h, true)) { LOG(h, "forcewake: no answer (ack %x threads %x)", rd(h, FORCEWAKE_ACK), rd(h, THREAD_STATUS)); hgtStop(h); return HGT_ELOST; }
 	h->up = true;
 	for (uint32_t p = h->border + HGT_GUARD; p < HGT_GGTT_END; p++) ggtt(h, p, hswPTE(h->scratch.bus[0]));     // an empty entry is a fault behind VT-d
+	swizzleOff(h);
 	int e = newSpace(h, 0);
 	if (!e) e = hgtMap(h, &h->space[0], EU_VA, h->eu.bus, EU_PAGES);
 	h->residue = HGT_NOBODY;                                // whoever used the chip before us
@@ -574,8 +634,6 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 	uint32_t cap = rd(h, RP_STATE_CAP);
 	if (cap & 0xff) clock(h, cap & 0xff);                   // the fastest non-turbo step, as long as the driver runs
 	h->st = HgtStats{};
-	// TILECTL's half of the swizzling isn't in the range agreed with the display's driver: only looked at
-	if (rd(h, TILECTL) & TILECTL_SWZCTL) LOG(h, "TILECTL (%x) still swizzles tiled memory", rd(h, TILECTL));
 	h->ops.delay(h->ops.ctx, 1000);
 	LOG(h, "engine up: ring head %x, directory %x, clock step %u of %u (50 MHz each)", rd(h, RING_HEAD), rd(h, PP_DIR_BASE), rd(h, RPSTAT1) >> 7 & 0x7f, cap & 0xff);
 	return HGT_OK;
@@ -590,6 +648,8 @@ void hgtStop(Hgt *h)
 			else if (forcewake(h, true)) { wr(h, RENDER_HWS_PGA, 0); uint32_t c = rd(h, RP_STATE_CAP) >> 16 & 0xff; if (c) wr(h, RPNSWREQ, c << 24); wr(h, RP_CONTROL, 0); }
 		}
 		if (h->stuck) LOG(h, "the engine doesn't answer: its memory stays taken");
+		if (h->swizzled) rmw(h, TILECTL, 0, TILECTL_SWZCTL);
+		h->swizzled = false;
 		for (uint32_t p = h->border + HGT_GUARD; p < HGT_GGTT_END; p++) ggtt(h, p, 0);
 		ggttFlush(h);
 		forcewake(h, false);
@@ -609,38 +669,51 @@ void hgtStop(Hgt *h)
 
 bool hgtIdle(const Hgt *h) { return h->done == h->put; }
 
-void hgtPump(Hgt *h)
+static void retire(Hgt *h)
 {
-	if (!h->up) return;
 	while (h->done != h->issued && passed(h, at(h, h->done).crumb)) {
 		if (h->cur && hws(h, HGT_HWS_DIR) != ppDir(h->cur) && !h->st.badDir++) LOG(h, "client %u ran with directory %x, not %x", h->cur->idx, hws(h, HGT_HWS_DIR), ppDir(h->cur));
 		HgtJob &j = at(h, h->done++);
 		h->ringDone = j.ringEnd;
-		if (j.s && j.seq > j.s->good) j.s->good = j.seq;
+		const uint64_t t = h->ops.now(h->ops.ctx), took = t - h->startNs;
+		if (j.s) { if (j.seq > j.s->good) j.s->good = j.seq; j.s->used += took; j.s->jobNs = (j.s->jobNs * 3 + took) / 4; }
 		finish(h, j);
 		h->st.jobs++;
-		h->startNs = h->moveNs = h->ops.now(h->ops.ctx);
+		h->startNs = h->moveNs = t;
 	}
 	if (h->done != h->issued) {
 		uint64_t t = h->ops.now(h->ops.ctx);
-		uint32_t s[4] = {rd(h, RING_ACTHD), rd(h, RING_HEAD), rd(h, RING_INSTDONE), rd(h, RING_IPEHR)};
+		static const uint32_t sign[HGT_SIGNS] = {RING_ACTHD, RING_HEAD, RING_INSTDONE, RING_IPEHR, CS_INVOCATION_COUNT, IA_VERTICES_COUNT, VS_INVOCATION_COUNT, PS_INVOCATION_COUNT, PS_DEPTH_COUNT};
 		bool same = true;
-		for (int i = 0; i < 4; i++) { same = same && s[i] == h->lastSign[i]; h->lastSign[i] = s[i]; }
+		for (int i = 0; i < HGT_SIGNS; i++) { uint32_t v = rd(h, sign[i]); same = same && v == h->lastSign[i]; h->lastSign[i] = v; }
 		if (!same) h->moveNs = t;
-		if (t - h->moveNs > h->hangMs * 1000000ull) hang(h, "no progress");
-		else if (t - h->startNs > h->jobMs * 1000000ull) hang(h, "one job ran too long");
-	}
+		if (!othersWait(h)) h->waitNs = 0; else if (!h->waitNs) h->waitNs = t;
+		const bool gone = h->cur && h->cur->leaving;
+		auto over = [&](uint64_t from, uint32_t ms, uint32_t alone) {
+			if (t - from > (gone ? h->leaveMs : alone) * 1000000ull) return true;
+			return h->waitNs && t - (from > h->waitNs ? from : h->waitNs) > ms * 1000000ull;
+		};
+		if (over(h->moveNs, h->hangMs, h->hangAloneMs)) hang(h, "no progress");
+		else if (over(h->startNs, h->jobMs, h->jobAloneMs)) hang(h, gone ? "its program is gone" : "it ran too long");
+	} else h->waitNs = 0;
+}
+
+void hgtPump(Hgt *h)
+{
+	if (!h->up) return;
+	retire(h);
 	while (h->issued != h->put && !h->lost) {
-		if (at(h, h->issued).s && at(h, h->issued).s != h->cur) keepClient(h);
+		if (!choose(h)) break;
 		HgtJob &j = at(h, h->issued);
-		if (!j.s || j.s->dead) {                            // dropped, or its client hung: nothing of it runs any more
+		if (j.s->dead) {                                    // its client hung: nothing of it runs any more
 			if (h->issued != h->done) break;                // keeps the order simple
 			finish(h, j);
 			h->issued++, h->done++;
 			continue;
 		}
-		if (j.s != h->cur) {
+		if (j.s != h->cur || j.s->stale) {
 			if (h->issued != h->done) break;
+			if (j.s == h->cur && !enter(h, &h->space[0])) continue;
 			if (!enter(h, j.s)) continue;                   // its client is dead or the chip is lost: seen above
 		}
 		if (!room(h, j)) break;
@@ -649,38 +722,73 @@ void hgtPump(Hgt *h)
 		h->issued++;
 	}
 	if (h->lost) {
-		for (HgtSpace &s : h->space) s.dead = s.used;
+		for (HgtSpace &s : h->space) s.dead = s.open;
 		while (h->done != h->put) finish(h, at(h, h->done++));
 		h->issued = h->done;
 	}
 }
 
-HgtSpace *hgtOpen(Hgt *h, int *err)
+bool hgtBanned(Hgt *h, uint32_t owner)
 {
-	*err = h->lost || !h->up ? HGT_ELOST : HGT_EFULL;
+	for (auto &x : h->bad) if (owner && x.owner == owner && x.out) {
+		if (h->ops.now(h->ops.ctx) - x.at[HGT_STRIKES - 1] < HGT_BAN_NS) return true;
+		x = {};                                             // numbers of programs are used again
+	}
+	return false;
+}
+
+HgtSpace *hgtOpen(Hgt *h, int *err, uint32_t owner)
+{
+	*err = h->lost || !h->up || hgtBanned(h, owner) ? HGT_ELOST : HGT_EFULL;
 	if (*err == HGT_ELOST) return nullptr;
 	for (uint32_t i = 1; i < HGT_SPACES; i++)
-		if (!h->space[i].used) return (*err = newSpace(h, i)) ? nullptr : &h->space[i];
+		if (!h->space[i].open) { if ((*err = newSpace(h, i))) return nullptr; h->space[i].owner = owner; return &h->space[i]; }
 	return nullptr;
 }
 
 bool hgtQuiesce(Hgt *h, HgtSpace *s)
 {
-	uint64_t want = s->submitted;
-	while (h->up && !h->lost && s->completed < want) { hgtPump(h); h->ops.delay(h->ops.ctx, 5); }
-	if (h->up && !h->lost && h->cur == s) enter(h, &h->space[0]);     // its directory and TLB entries are gone from the chip
+	while (!hgtTryQuiesce(h, s)) h->ops.delay(h->ops.ctx, 5);
 	return !h->stuck;
+}
+
+// Only the client whose directory is loaded reaches anything, and only with what is on the ring: jobs that still wait begin
+// with a TLB invalidation of their own
+bool hgtTryQuiesce(Hgt *h, HgtSpace *s)
+{
+	if (h->up && !h->lost && h->cur == s) {
+		retire(h);
+		if (h->cur == s && h->issued != h->done) { s->hold = true; return false; }
+		if (h->cur == s) enter(h, &h->space[0]);            // its directory and TLB entries are gone from the chip
+	}
+	s->hold = false;
+	return true;
+}
+
+void hgtLeave(Hgt *h, HgtSpace *s)
+{
+	for (uint32_t i = h->issued; i != h->put; i++) if (at(h, i).s == s) finish(h, at(h, i));
+	s->leaving = true;
+}
+
+uint32_t hgtLeftovers(Hgt *h)
+{
+	uint32_t n = 0;
+	const uint32_t e = hswPTE(h->scratch.bus[0]);
+	if (!h->up || h->lost) return 0;
+	for (uint32_t i = 1; i < HGT_SPACES; i++) {
+		if (h->space[i].open) continue;
+		for (uint32_t k = 0; k < HGT_CTX_PAGES; k++) n += rd(h, GSM + (h->border + P_CTX + i * 32 + k) * 4) != e;
+		for (uint32_t k = 0; k < 512; k++) n += rd(h, GSM + (h->border + P_PD + i * 512 + k) * 4) != e;
+	}
+	for (uint32_t i = 0; h->done == h->put && i < HGT_COPY_PAGES; i++) n += h->copyUsed[i];
+	return n;
 }
 
 bool hgtClose(Hgt *h, HgtSpace *s)
 {
-	for (uint32_t i = h->issued; i != h->put; i++) if (at(h, i).s == s) finish(h, at(h, i));
-	s->submitted = 0;
-	for (uint32_t i = h->done; i != h->issued; i++) if (at(h, i).s == s && at(h, i).seq > s->submitted) s->submitted = at(h, i).seq;
-	uint32_t ms = h->hangMs;
-	if (h->hangMs > 200) h->hangMs = 200;                   // nobody waits for the result any more
+	hgtLeave(h, s);
 	hgtQuiesce(h, s);
-	h->hangMs = ms;
 	uint32_t e = hswPTE(h->scratch.bus[0]);
 	for (uint32_t k = 0; k < 512; k++) ggtt(h, s->pdPage + k, e);
 	for (uint32_t k = 0; k < HGT_CTX_PAGES; k++) ggtt(h, s->ctxGGTT + k, e);
@@ -708,8 +816,7 @@ int hgtMap(Hgt *h, HgtSpace *s, uint64_t va, const uint64_t *bus, uint32_t pages
 	barrier();
 	if (fresh) {
 		ggttFlush(h);
-		// The chip read the directory when it was loaded: a client that is on it must load it again
-		if (h->cur == s) hgtQuiesce(h, s);
+		if (h->cur == s) s->stale = true;                   // the chip read the directory when it was loaded
 	}
 	return HGT_OK;
 }
@@ -737,6 +844,7 @@ int hgtSubmit(Hgt *h, HgtSpace *s, const HgtBatch *b, uint32_t n, uint64_t *seq)
 	for (uint32_t i = 0; i < n; i++) j.b[i] = b[i];
 	j.copyPages = j.progAt = j.progLen = 0;
 	if (!h->unchecked) if (int e = approve(h, j)) { j.s = nullptr; return e; }
+	if (s->submitted == s->completed && s->used < h->usedFloor) s->used = h->usedFloor;
 	*seq = j.seq = ++s->submitted;
 	h->put++;
 	hgtPump(h);

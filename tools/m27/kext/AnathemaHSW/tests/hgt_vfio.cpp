@@ -1,6 +1,6 @@
 // hgt on the real chip from a Linux program, through vfio (the IOMMU keeps the chip inside this program's memory). As root,
 // 00:02.0 bound to vfio-pci:   c++ -std=gnu++17 -O2 hgt_vfio.cpp ../hgt.cpp ../hgt_eu.cpp ../hgt_parse.cpp -o hgt_vfio
-//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|mi|reach|rect|residue|cost|hang|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
+//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|mi|reach|rect|residue|cost|hang|signs|loops|swizzle|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
 // sim: on the simulated chip instead. log: every register write (and each new register read) goes to tests/reglog.py on another
 // computer BEFORE it is made and waits for the answer there, so that the last line says what brought the PC down; fastlog
 // doesn't wait. look only reads, and nothing of the sleeping engine. However it ends (also by TERM, INT, HUP, QUIT, a closed
@@ -286,6 +286,7 @@ static void priv()
 // What one client leaves behind and what the next finds, first without clearing
 static void residue()
 {
+	const uint64_t refusedBefore = h.st.refused;
 	const uint32_t W = 0xabcdabcd, L = 0x51515151, U = 0xabc00000;
 	for (int cleared = 0; cleared < 2; cleared++) {
 		h.keepResidue = !cleared;
@@ -335,7 +336,7 @@ static void residue()
 		  ca.at = (uint32_t)(rectJob((uint32_t *)ca.m.cpu, (uint32_t *)sa.m.cpu, 0x30000, j) - (uint32_t *)ca.m.cpu); ca.go(); cd.store(0x10800, 1); cd.go(); run(); hgtQuiesce(&h, d);
 		  hgtQuiesce(&h, a);
 		  const uint32_t *ic = (const uint32_t *)c->ctx.cpu, *id = (const uint32_t *)d->ctx.cpu, *ia = (const uint32_t *)a->ctx.cpu; std::string which; uint32_t diff = 0, drew = 0;
-		  for (uint32_t i = 0; i < HGT_CTX_PAGES * 1024; i++) { drew += ia[i] != ic[i]; if (ic[i] != id[i] && !(i && ic[i - 1] == 0x2358) && diff++ < 12) { char t[60]; snprintf(t, sizeof t, " %x(%x):%08x/%08x", i, i ? ic[i - 1] : 0, ic[i], id[i]); which += t; } }
+		  for (uint32_t i = 0; i < HGT_CTX_PAGES * 1024; i++) { drew += ia[i] != ic[i]; if (ic[i] != id[i] && !(i && (ic[i - 1] == 0x2358 || (ic[i - 1] == 0x2150 && !h.unchecked))) && diff++ < 12) { char t[60]; snprintf(t, sizeof t, " %x(%x):%08x/%08x", i, i ? ic[i - 1] : 0, ic[i], id[i]); which += t; } }
 		  printf("  register image: the one that drew differs in %u dwords from a new client's; that of a client after it in %u%s\n", drew, diff, which.c_str()); CHECK(drew > 20 && !diff);
 		  for (HgtSpace *x : {a, b, c, d}) hgtClose(&h, x); }
 		// the command streamer's registers: the first fills what a batch can fill, the second reads all that will be allowed
@@ -350,6 +351,7 @@ static void residue()
 		  printf("  command streamer: %u of %zu registers aren't 0 for the second (register:first/second):%s\n", left, regs.size(), which.c_str()); CHECK(!left && da.p()[30]);
 		  hgtClose(&h, a); hgtClose(&h, b); }
 	}
+	CHECK(h.st.refused == refusedBefore);                   // every job of this test was one that a program could have sent
 	printf("  %lu clears, %.1f us each, %lu done again\n", h.st.clears, h.st.clearNs / 1e3 / (h.st.clears + !h.st.clears), h.st.reclears);
 }
 
@@ -504,6 +506,37 @@ static void reach()
 	}
 }
 
+// Which registers move while a shader works: with 140 threads that all stay, and with new ones all the time. And how long a turn is
+static void signs()
+{
+	for (uint32_t groups : {140u, 6000u}) {
+		HgtSpace *a = space();
+		{ Buf ca(a, 0x10000, 1), ta(a, 0x20000, 1); spinPage((uint32_t *)ta.m.cpu, 4000000);
+		  ca.at = (uint32_t)(copyGroups((uint32_t *)ca.m.cpu, 0x20000, 0, groups) - (uint32_t *)ca.m.cpu);
+		  const uint32_t r[] = {RING_ACTHD, RING_HEAD, RING_INSTDONE, RING_IPEHR, CS_INVOCATION_COUNT, 0x2358, 0x206c, 0x7100, 0xe160, 0xe164};
+		  std::map<uint32_t, std::set<uint32_t>> seen; double t = secs(); CHECK(!ca.go());
+		  while (!hgtIdle(&h)) { for (uint32_t x : r) seen[x].insert(reg(x)); hgtPump(&h); usleep(500); }
+		  printf("  %u groups of 4 million turns: %.1f ms, %s; values seen:", groups, (secs() - t) * 1e3, a->dead ? "stopped" : "finished"); for (auto &x : seen) printf(" %x:%zu", x.first, x.second.size()); puts("");
+		  hgtClose(&h, a); }
+	}
+}
+// Shaders without an end, which no parser can see: stopped by the clock, the other client's jobs all right
+static void loops()
+{
+	struct { uint32_t groups; bool other; double ms; } t[] = {{140, true, 500}, {140, false, 2000}, {~0u, true, 3000}};      // the last: every thread makes room for a new one
+	for (auto &x : t) {
+		HgtSpace *a = space(), *b = space(); uint64_t bans = h.st.bans;
+		{ Buf ca(a, 0x10000, 1), ta(a, 0x20000, 1), cb(b, 0x10000, 1), db(b, 0x400000, 1); spinPage((uint32_t *)ta.m.cpu, x.groups == ~0u ? 100000 : 0);
+		  ca.at = (uint32_t)(copyGroups((uint32_t *)ca.m.cpu, 0x20000, 0, x.groups == ~0u ? 100000000 : x.groups) - (uint32_t *)ca.m.cpu);
+		  double t0 = secs(); CHECK(!ca.go()); if (x.other) { cb.store(0x400000, 55); CHECK(!cb.go()); } run();
+		  double ms = (secs() - t0) * 1e3; printf("  %u groups, %s: %.0f ms\n", x.groups, x.other ? "another waits" : "alone", ms);
+		  CHECK(a->dead && !b->dead && ms > x.ms - 5 && ms < x.ms + 100 && (!x.other || db.p()[0] == 55) && !h.lost && h.st.bans == bans);
+		  cb.store(0x400000, 56); cb.go(); run(); CHECK(db.p()[0] == 56);
+		  hgtClose(&h, a); hgtClose(&h, b); }
+	}
+	spaces(2, true);
+}
+
 static void hang()
 {
 	HgtSpace *a = space(), *b = space();
@@ -548,10 +581,13 @@ int main(int argc, char **argv)
 	if (e) return 1;
 	for (int i = first; i < argc && !h.lost && !stop; i++) {
 		printf("== %s\n", argv[i]);
-		h.unchecked = !strcmp(argv[i], "priv") || !strcmp(argv[i], "hang") || !strcmp(argv[i], "busy") || !strcmp(argv[i], "residue") || getenv("UNCHECKED");      // what the parser refuses
+		h.unchecked = !strcmp(argv[i], "priv") || !strcmp(argv[i], "hang") || !strcmp(argv[i], "busy") || getenv("UNCHECKED");      // what the parser refuses
 		if (!strcmp(argv[i], "store")) store();
 		else if (!strcmp(argv[i], "priv")) priv();
 		else if (!strcmp(argv[i], "hang")) hang();
+		else if (!strcmp(argv[i], "signs")) signs();
+		else if (!strcmp(argv[i], "loops")) loops();
+		else if (!strcmp(argv[i], "swizzle")) { printf("  ARB_MODE %x TILECTL %x\n", reg(ARB_MODE), reg(TILECTL)); CHECK(!(reg(ARB_MODE) & ARB_MODE_SWIZZLE) && !(reg(TILECTL) & TILECTL_SWZCTL)); }
 		else if (!strcmp(argv[i], "residue")) residue();
 		else if (!strcmp(argv[i], "cost")) cost();
 		else if (!strcmp(argv[i], "urb")) urb();

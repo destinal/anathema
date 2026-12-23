@@ -22,6 +22,13 @@ static inline void copyPair(uint32_t *page, uint32_t which, uint32_t from, uint3
 		s[7] = 4 << 25 | 5 << 22 | 6 << 19 | 7 << 16;
 	}
 }
+// The same page with groups that only turn: copyGroups(p, va, 0, groups) runs them. More than 140 of them: new ones start all the time
+static inline void spinPage(uint32_t *page, uint32_t turns)
+{
+	copyPair(page, 0, 0x400000, 0x400000);
+	for (uint32_t i = 0; i < sizeof kSpin / 4; i++) page[COPY_KERNEL / 4 + i] = kSpin[i];
+	page[COPY_CURBE / 4] = turns;
+}
 // Runs groups of a pair. copyPages: copies the first 256 bytes of each of n pages, with what copyPair wrote at va. Returns the end of what it wrote
 static inline uint32_t *copyGroups(uint32_t *p, uint32_t va, uint32_t which, uint32_t groups, uint32_t indirect = 0)       // indirect: address of the three numbers
 {

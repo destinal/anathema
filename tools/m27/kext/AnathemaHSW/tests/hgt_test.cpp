@@ -157,7 +157,8 @@ int main(int argc, char **)
 					memcpy(p, t, sizeof t); HgtBatch bt{0x10000 + i * 32, 24}; if (hgtSubmit(r.h.get(), i & 1 ? b : a, &bt, 1, &q)) fails++;
 				}
 				r.run();
-				CHECK(r.h->st.switches - sw <= (slice ? 3u : 42u) && (slice ? r.h->st.kept > kept : r.h->st.kept == kept));
+				if (v) printf("  slice %u: %lu changes, %lu taken early\n", slice, r.h->st.switches - sw, r.h->st.kept - kept);
+				CHECK(slice ? r.h->st.switches - sw <= 3 && r.h->st.kept > kept : r.h->st.switches - sw <= 42);
 				for (uint32_t i = 0; i < 40; i++) CHECK((i & 1 ? cb : ca).p()[1024 + i / 2] == i + 1);
 			}
 			CHECK(a->completed == a->submitted && b->completed == b->submitted);
@@ -184,13 +185,66 @@ int main(int argc, char **)
 		hgtStop(r.h.get());
 		CHECK(!r.s.allocs && !r.s.violations);
 	}
+	{   // how long a job may keep the engine: by progress, by time, and by whether somebody else waits
+		struct { uint32_t turns, groups; bool other; uint32_t from, to; bool stopped; } t[] = {
+			{0, 140, true, 500, 520, true}, {0, 140, false, 2000, 2020, true}, {0, 1000, true, 3000, 3030, true}, {0, 1000, false, 10000, 10050, true},
+			{400000, 140, true, 400, 420, false}, {1900000, 140, false, 1900, 1920, false}, {2900000, 1000, true, 2900, 2930, false}, {9000000, 1000, false, 9000, 9030, false},
+		};
+		for (auto &x : t) {
+			Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q;
+			{ Buf ca(r, a, 0x10000, 1), ta(r, a, 0x20000, 1), cb(r, b, 0x10000, 1); spinPage(ta.p(), x.turns);
+			  ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, x.groups) - ca.p()); CHECK(!ca.go(&q)); uint64_t t0 = r.s.t;
+			  if (x.other) { cb.store(0x10800, 9); CHECK(!cb.go(&q)); }
+			  while (!hgtIdle(r.h.get())) { hgtPump(r.h.get()); r.s.t += 500000; }
+			  uint64_t ms = (r.s.t - t0) / 1000000; if (v) printf("  %u turns, %u groups, %s: %lu ms, %s\n", x.turns, x.groups, x.other ? "another waits" : "alone", ms, a->dead ? "stopped" : "finished");
+			  CHECK(ms >= x.from && ms <= x.to && a->dead == x.stopped && !b->dead && (!x.other || cb.p()[512] == 9)); }
+			hgtClose(r.h.get(), a); hgtClose(r.h.get(), b); hgtStop(r.h.get()); CHECK(!r.s.allocs && !r.s.violations);
+		}
+	}
+	{   // somebody comes late to a long job: it still gets its half second. A client that is gone doesn't. An unmap doesn't wait for jobs that wait
+		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q;
+		{ Buf ca(r, a, 0x10000, 1), ta(r, a, 0x20000, 1), cb(r, b, 0x10000, 1); spinPage(ta.p(), 1900000);
+		  uint32_t n = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); ca.at = n; ca.go(&q); uint64_t t0 = r.s.t;
+		  while (r.s.t - t0 < 1500000000) { hgtPump(r.h.get()); r.s.t += 500000; }
+		  cb.store(0x10800, 1); cb.go(&q); r.run(); CHECK(!a->dead && cb.p()[512] == 1);
+		  ca.at = n; ca.go(&q); cb.store(0x10800, 2); cb.go(&q); t0 = r.s.t; CHECK(hgtTryQuiesce(r.h.get(), b) && r.s.t - t0 < 100000 && cb.p()[512] == 1);
+		  CHECK(!hgtTryQuiesce(r.h.get(), a)); hgtClose(r.h.get(), a); CHECK(r.s.t - t0 < 210000000 && !r.h->st.bans); r.run(); CHECK(cb.p()[512] == 2 && !b->dead); }
+		hgtClose(r.h.get(), b); hgtStop(r.h.get()); CHECK(!r.s.allocs && !r.s.violations);
+	}
+	{   // whoever fills the queue doesn't make others wait for all of it
+		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q;
+		{ Buf ca(r, a, 0x10000, 1), ta(r, a, 0x20000, 1), cb(r, b, 0x10000, 1); spinPage(ta.p(), 5000);
+		  uint32_t n = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p());
+		  for (int k = 0; k < 60; k++) { ca.at = n; CHECK(!ca.go(&q)); }
+		  uint64_t t0 = r.s.t, worst = 0;
+		  for (uint32_t k = 1; k < 6; k++) {
+			while (r.s.t - t0 < 40000000 * k) { hgtPump(r.h.get()); r.s.t += 100000; }
+			uint64_t t1 = r.s.t; cb.store(0x10800, k); cb.go(&q); while (cb.p()[512] != k) { hgtPump(r.h.get()); r.s.t += 100000; } if (r.s.t - t1 > worst) worst = r.s.t - t1; }
+		  if (v) printf("  a full queue of 5 ms jobs: the other waits %lu us at most\n", worst / 1000);
+		  CHECK(worst < 16000000); r.run(); CHECK(a->good == 60); }
+		hgtClose(r.h.get(), a); hgtClose(r.h.get(), b); hgtStop(r.h.get()); CHECK(!r.s.allocs && !r.s.violations);
+	}
+	{   // again and again: out, with its other connections, and back after ten minutes; nobody else is hit
+		Rig r(v); uint64_t q; int e; HgtSpace *other = hgtOpen(r.h.get(), &e, 5), *spare = hgtOpen(r.h.get(), &e, 7);
+		for (int k = 0; k < 3; k++) {
+			HgtSpace *a = hgtOpen(r.h.get(), &e, 7); CHECK(a && !spare->dead); if (!a) break;
+			{ Buf ca(r, a, 0x10000, 1), ta(r, a, 0x20000, 1); spinPage(ta.p(), 0); ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); ca.go(&q); r.run(); CHECK(a->dead); }
+			hgtClose(r.h.get(), a);
+		}
+		CHECK(spare->dead && !other->dead && r.h->st.bans == 1 && !hgtOpen(r.h.get(), &e, 7) && e == HGT_ELOST);
+		HgtSpace *c = hgtOpen(r.h.get(), &e, 8); CHECK(c); hgtClose(r.h.get(), c);
+		r.s.t += 601ull * 1000000000; c = hgtOpen(r.h.get(), &e, 7); CHECK(c);
+		for (HgtSpace *s : {c, spare, other}) if (s) hgtClose(r.h.get(), s);
+		CHECK(!hgtLeftovers(r.h.get())); hgtStop(r.h.get()); CHECK(!r.s.allocs && !r.s.violations);
+	}
 	{   // tiled memory isn't swizzled, whatever the driver before us left, also after a reset
-		Sim s; HgtOps o = s.ops(); std::unique_ptr<Hgt> h{new Hgt()}; s.reg[ARB_MODE] = ARB_MODE_SWIZZLE | 1;
-		CHECK(!hgtStart(h.get(), &o, (uint64_t)BORDER << 12) && s.reg[ARB_MODE] == 1);
+		Sim s; HgtOps o = s.ops(); std::unique_ptr<Hgt> h{new Hgt()}; s.reg[ARB_MODE] = ARB_MODE_SWIZZLE | 1; s.reg[TILECTL] = 0xf01;
+		CHECK(!hgtStart(h.get(), &o, (uint64_t)BORDER << 12) && s.reg[ARB_MODE] == 1 && s.reg[TILECTL] == 0xf00);
 		s.reg[ARB_MODE] |= ARB_MODE_SWIZZLE; h->unchecked = true; int e; HgtSpace *a = hgtOpen(h.get(), &e); uint64_t q; HgtMem m; o.alloc(o.ctx, 1, &m); hgtMap(h.get(), a, 0x10000, m.bus, 1);
 		((uint32_t *)m.cpu)[0] = MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT; ((uint32_t *)m.cpu)[1] = 0x10000; HgtBatch b{0x10000, 8}; hgtSubmit(h.get(), a, &b, 1, &q);
 		for (int i = 0; i < 2000000 && !hgtIdle(h.get()); i++) { hgtPump(h.get()); s.t += 50000; }
-		CHECK(a->dead && s.reg[ARB_MODE] == 1); hgtClose(h.get(), a); o.free(o.ctx, &m); hgtStop(h.get()); CHECK(!s.violations);
+		CHECK(a->dead && s.reg[ARB_MODE] == 1); hgtClose(h.get(), a); o.free(o.ctx, &m); hgtStop(h.get()); CHECK(!s.violations && s.reg[TILECTL] == 0xf01);
+		*h = Hgt{}; s.reg[FENCE0 + 7 * 8] = FENCE_VALID; CHECK(!hgtStart(h.get(), &o, (uint64_t)BORDER << 12) && s.reg[TILECTL] == 0xf01); hgtStop(h.get()); CHECK(s.reg[TILECTL] == 0xf01);
 	}
 	{   // the parser between client and chip
 		Rig r(v);
