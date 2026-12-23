@@ -3080,7 +3080,8 @@ mod uefi_app {
         }
         checkpoint!("USB handoff stage complete; leaving boot services next");
         drop(early);
-        println!("leaving boot services (pausing 4 s)");
+        let pause_us = anathema_xboot::boot_data::pause_before_kernel_us(hypervisor);
+        println!("leaving boot services (pausing {} s)", pause_us / 1_000_000);
         if !args.split_whitespace().any(|arg| arg == "-v") {
             if let Ok(mask) = fs.read(cstr16!("\\anathema\\xlogo.raw")) {
                 if show_boot_graphic(&mask) {
@@ -3091,7 +3092,9 @@ mod uefi_app {
                 }
             }
         }
-        boot::stall(core::time::Duration::from_micros(4_000_000));
+        if pause_us > 0 {
+            boot::stall(core::time::Duration::from_micros(pause_us));
+        }
         com1("anathema-xboot: exiting boot services\n");
 
         // nothing may allocate after exit_boot_services

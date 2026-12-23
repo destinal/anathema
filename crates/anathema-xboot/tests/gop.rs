@@ -26,3 +26,9 @@ fn gop_mode_file_is_parsed() {
     assert_eq!(parse_gop_mode("x900"), None);
     assert_eq!(parse_gop_mode(""), None);
 }
+
+#[test]
+fn a_vm_does_not_wait_for_a_reader() {
+    assert_eq!(anathema_xboot::boot_data::pause_before_kernel_us(true), 0);
+    assert_eq!(anathema_xboot::boot_data::pause_before_kernel_us(false), 4_000_000);
+}
