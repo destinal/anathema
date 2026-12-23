@@ -1,0 +1,1264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 08:17:12 -0700
+Subject: [PATCH] hasvk: state pools with an upper bound that fail cleanly
+
+A state pool that grew past its address range ran into its neighbour's
+addresses, and an allocation that failed was used anyway.  Each pool now has
+the size of its range as a limit.  When it is reached, or when there is no
+memory:
+
+ - anv_block_pool_alloc() returns an error and leaves the pool usable;
+ - objects (image and buffer views, events, shaders, descriptor sets,
+   binding table blocks) fail with an out of memory error;
+ - a stream hands out a fallback state, so that recording can go on, and
+   vkEndCommandBuffer() returns VK_ERROR_OUT_OF_DEVICE_MEMORY.
+
+The ranges move from defines to anv_physical_device::va, because hardware
+with smaller addresses needs other ones.  No functional change for the
+ranges themselves.
+
+Test: hasvk's unit test StatePool.Full, new here.
+---
+ src/intel/vulkan_hasvk/anv_allocator.c        | 187 +++++++++++++-----
+ src/intel/vulkan_hasvk/anv_batch_chain.c      |   9 +-
+ src/intel/vulkan_hasvk/anv_descriptor_set.c   |  16 ++
+ src/intel/vulkan_hasvk/anv_device.c           | 101 +++++++---
+ src/intel/vulkan_hasvk/anv_image.c            |  44 +++--
+ src/intel/vulkan_hasvk/anv_pipeline_cache.c   |  12 +-
+ src/intel/vulkan_hasvk/anv_private.h          |  91 +++++----
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c      |  10 +-
+ src/intel/vulkan_hasvk/meson.build            |   1 +
+ .../tests/block_pool_grow_first.c             |   7 +-
+ .../vulkan_hasvk/tests/block_pool_no_free.c   |   8 +-
+ src/intel/vulkan_hasvk/tests/hasvk_tests.cpp  |   1 +
+ src/intel/vulkan_hasvk/tests/state_pool.c     |   2 +-
+ .../tests/state_pool_free_list_only.c         |   2 +-
+ .../vulkan_hasvk/tests/state_pool_full.c      | 123 ++++++++++++
+ .../vulkan_hasvk/tests/state_pool_no_free.c   |   2 +-
+ .../vulkan_hasvk/tests/state_pool_padding.c   |   2 +-
+ 17 files changed, 478 insertions(+), 140 deletions(-)
+ create mode 100644 src/intel/vulkan_hasvk/tests/state_pool_full.c
+
+diff --git a/src/intel/vulkan_hasvk/anv_allocator.c b/src/intel/vulkan_hasvk/anv_allocator.c
+index 2e14981..1c80241 100644
+--- a/src/intel/vulkan_hasvk/anv_allocator.c
++++ b/src/intel/vulkan_hasvk/anv_allocator.c
+@@ -31,6 +31,9 @@
+ 
+ #include "util/anon_file.h"
+ #include "util/futex.h"
++#include "util/os_time.h"
++#include "util/timespec.h"
++#include "util/u_atomic.h"
+ 
+ #ifdef HAVE_VALGRIND
+ #define VG_NOACCESS_READ(__ptr) ({                       \
+@@ -138,6 +141,31 @@ struct anv_state_table_cleanup {
+ #define ANV_STATE_TABLE_CLEANUP_INIT ((struct anv_state_table_cleanup){0})
+ #define ANV_STATE_ENTRY_SIZE (sizeof(struct anv_free_entry))
+ 
++static void
++anv_block_state_wake(struct anv_block_state *state)
++{
++#if UTIL_FUTEX_SUPPORTED
++   futex_wake(&state->end, INT32_MAX);
++#endif
++}
++
++/* Waits for another thread to provide new space.  If that fails it wakes us up
++ * but leaves state->end as it was, so we may go to sleep just after that and
++ * have to look again on our own.
++ */
++static void
++anv_block_state_wait(struct anv_block_state *state, uint32_t end)
++{
++#if UTIL_FUTEX_SUPPORTED
++   struct timespec abs_timeout;
++   timespec_from_nsec(&abs_timeout, os_time_get_nano() + 10000000);
++   futex_wait(&state->end, end, &abs_timeout);
++#else
++   if (p_atomic_read(&state->end) == end)
++      os_time_sleep(20);
++#endif
++}
++
+ static VkResult
+ anv_state_table_expand_range(struct anv_state_table *table, uint32_t size);
+ 
+@@ -308,9 +336,9 @@ anv_state_table_add(struct anv_state_table *table, uint32_t *idx,
+ 
+          old.u64 = __sync_lock_test_and_set(&table->state.u64, new.u64);
+          if (old.next != state.next)
+-            futex_wake(&table->state.end, INT32_MAX);
++            anv_block_state_wake(&table->state);
+       } else {
+-         futex_wait(&table->state.end, state.end, NULL);
++         anv_block_state_wait(&table->state, state.end);
+          continue;
+       }
+    }
+@@ -368,6 +396,7 @@ anv_block_pool_init(struct anv_block_pool *pool,
+                     struct anv_device *device,
+                     const char *name,
+                     uint64_t start_address,
++                    uint32_t max_size,
+                     uint32_t initial_size)
+ {
+    VkResult result;
+@@ -377,6 +406,7 @@ anv_block_pool_init(struct anv_block_pool *pool,
+    pool->use_relocations = anv_use_relocations(device->physical);
+    pool->nbos = 0;
+    pool->size = 0;
++   pool->max_size = max_size;
+    pool->center_bo_offset = 0;
+    pool->start_address = intel_canonical_address(pool->device->info,start_address);
+    pool->map = NULL;
+@@ -679,7 +709,10 @@ anv_block_pool_grow(struct anv_block_pool *pool, struct anv_block_state *state,
+    while (size < back_required + front_required)
+       size *= 2;
+ 
++   if (!pool->use_relocations)
++      size = MIN2(size, pool->max_size);
+    assert(size > pool->size);
++   assert(size >= back_required + front_required);
+ 
+    /* We compute a new center_bo_offset such that, when we double the size
+     * of the pool, we maintain the ratio of how much is used by each side.
+@@ -735,10 +768,11 @@ done:
+    }
+ }
+ 
+-static uint32_t
++static VkResult
+ anv_block_pool_alloc_new(struct anv_block_pool *pool,
+                          struct anv_block_state *pool_state,
+-                         uint32_t block_size, uint32_t *padding)
++                         uint32_t block_size, uint32_t *offset,
++                         uint32_t *padding)
+ {
+    struct anv_block_state state, old, new;
+ 
+@@ -747,9 +781,24 @@ anv_block_pool_alloc_new(struct anv_block_pool *pool,
+       *padding = 0;
+ 
+    while (1) {
+-      state.u64 = __sync_fetch_and_add(&pool_state->u64, block_size);
++      state.u64 = p_atomic_read(&pool_state->u64);
++      do {
++         /* Checked before anything is taken: next must never move beyond what
++          * the pool can become.
++          */
++         if (!pool->use_relocations &&
++             (uint64_t)state.next + block_size > pool->max_size)
++            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         old.u64 = state.u64;
++         new.u64 = old.u64;
++         new.next += block_size;
++         state.u64 = __sync_val_compare_and_swap(&pool_state->u64,
++                                                 old.u64, new.u64);
++      } while (state.u64 != old.u64);
++
+       if (state.next + block_size <= state.end) {
+-         return state.next;
++         *offset = state.next;
++         return VK_SUCCESS;
+       } else if (state.next <= state.end) {
+          if (!pool->use_relocations && state.next < state.end) {
+             /* We need to grow the block pool, but still have some leftover
+@@ -758,6 +807,13 @@ anv_block_pool_alloc_new(struct anv_block_pool *pool,
+              */
+             uint32_t leftover = state.end - state.next;
+ 
++            /* The allocation itself comes after the leftover space. */
++            if ((uint64_t)state.end + block_size > pool->max_size) {
++               old.u64 = __sync_lock_test_and_set(&pool_state->u64, state.u64);
++               anv_block_state_wake(pool_state);
++               return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++            }
++
+             /* If there is some leftover space in the pool, the caller must
+              * deal with it.
+              */
+@@ -775,28 +831,40 @@ anv_block_pool_alloc_new(struct anv_block_pool *pool,
+          new.next = state.next + block_size;
+          do {
+             new.end = anv_block_pool_grow(pool, pool_state, block_size);
++            if (new.end == 0) {
++               /* No memory.  Give back what we took, so that the next one to
++                * come tries again.
++                */
++               state.next -= padding ? *padding : 0;
++               old.u64 = __sync_lock_test_and_set(&pool_state->u64, state.u64);
++               anv_block_state_wake(pool_state);
++               return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++            }
+          } while (new.end < new.next);
+ 
+          old.u64 = __sync_lock_test_and_set(&pool_state->u64, new.u64);
+          if (old.next != state.next)
+-            futex_wake(&pool_state->end, INT32_MAX);
+-         return state.next;
++            anv_block_state_wake(pool_state);
++         *offset = state.next;
++         return VK_SUCCESS;
+       } else {
+-         futex_wait(&pool_state->end, state.end, NULL);
++         anv_block_state_wait(pool_state, state.end);
+          continue;
+       }
+    }
+ }
+ 
+-int32_t
+-anv_block_pool_alloc(struct anv_block_pool *pool,
+-                     uint32_t block_size, uint32_t *padding)
++VkResult
++anv_block_pool_alloc(struct anv_block_pool *pool, uint32_t block_size,
++                     int32_t *offset, uint32_t *padding)
+ {
+-   uint32_t offset;
+-
+-   offset = anv_block_pool_alloc_new(pool, &pool->state, block_size, padding);
++   uint32_t front_offset;
++   VkResult result = anv_block_pool_alloc_new(pool, &pool->state, block_size,
++                                              &front_offset, padding);
++   if (result == VK_SUCCESS)
++      *offset = front_offset;
+ 
+-   return offset;
++   return result;
+ }
+ 
+ /* Allocates a block out of the back of the block pool.
+@@ -808,20 +876,25 @@ anv_block_pool_alloc(struct anv_block_pool *pool,
+  * If you ever use anv_block_pool_alloc_back, then you will have to do
+  * gymnastics with the block pool's BO when doing relocations.
+  */
+-int32_t
++VkResult
+ anv_block_pool_alloc_back(struct anv_block_pool *pool,
+-                          uint32_t block_size)
++                          uint32_t block_size, int32_t *offset)
+ {
+-   int32_t offset = anv_block_pool_alloc_new(pool, &pool->back_state,
+-                                             block_size, NULL);
++   uint32_t back_offset;
++   VkResult result = anv_block_pool_alloc_new(pool, &pool->back_state,
++                                              block_size, &back_offset, NULL);
++   if (result != VK_SUCCESS)
++      return result;
+ 
+    /* The offset we get out of anv_block_pool_alloc_new() is actually the
+     * number of bytes downwards from the middle to the end of the block.
+     * We need to turn it into a (negative) offset from the middle to the
+     * start of the block.
+     */
+-   assert(offset >= 0);
+-   return -(offset + block_size);
++   assert((int32_t)back_offset >= 0);
++   *offset = -(int32_t)(back_offset + block_size);
++
++   return VK_SUCCESS;
+ }
+ 
+ VkResult
+@@ -830,6 +903,7 @@ anv_state_pool_init(struct anv_state_pool *pool,
+                     const char *name,
+                     uint64_t base_address,
+                     int32_t start_offset,
++                    uint32_t max_size,
+                     uint32_t block_size)
+ {
+    /* We don't want to ever see signed overflow */
+@@ -839,11 +913,12 @@ anv_state_pool_init(struct anv_state_pool *pool,
+ 
+    VkResult result = anv_block_pool_init(&pool->block_pool, device, name,
+                                          base_address + start_offset,
+-                                         initial_size);
++                                         max_size, initial_size);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+    pool->start_offset = start_offset;
++   pool->fallback = ANV_STATE_NULL;
+ 
+    result = anv_state_table_init(&pool->table, device, 64);
+    if (result != VK_SUCCESS) {
+@@ -872,15 +947,14 @@ anv_state_pool_finish(struct anv_state_pool *pool)
+    anv_block_pool_finish(&pool->block_pool);
+ }
+ 
+-static uint32_t
++static VkResult
+ anv_fixed_size_state_pool_alloc_new(struct anv_fixed_size_state_pool *pool,
+                                     struct anv_block_pool *block_pool,
+                                     uint32_t state_size,
+                                     uint32_t block_size,
+-                                    uint32_t *padding)
++                                    int32_t *offset, uint32_t *padding)
+ {
+    struct anv_block_state block, old, new;
+-   uint32_t offset;
+ 
+    /* We don't always use anv_block_pool_alloc(), which would set *padding to
+     * zero for us. So if we have a pointer to padding, we must zero it out
+@@ -893,23 +967,31 @@ anv_fixed_size_state_pool_alloc_new(struct anv_fixed_size_state_pool *pool,
+     * Instead, we just grab whole (potentially large) blocks.
+     */
+    if (state_size >= block_size)
+-      return anv_block_pool_alloc(block_pool, state_size, padding);
++      return anv_block_pool_alloc(block_pool, state_size, offset, padding);
+ 
+  restart:
+    block.u64 = __sync_fetch_and_add(&pool->block.u64, state_size);
+ 
+    if (block.next < block.end) {
+-      return block.next;
++      *offset = block.next;
++      return VK_SUCCESS;
+    } else if (block.next == block.end) {
+-      offset = anv_block_pool_alloc(block_pool, block_size, padding);
+-      new.next = offset + state_size;
+-      new.end = offset + block_size;
++      VkResult result = anv_block_pool_alloc(block_pool, block_size,
++                                             offset, padding);
++      if (result != VK_SUCCESS) {
++         /* The next one to come tries again. */
++         old.u64 = __sync_lock_test_and_set(&pool->block.u64, block.u64);
++         anv_block_state_wake(&pool->block);
++         return result;
++      }
++      new.next = *offset + state_size;
++      new.end = *offset + block_size;
+       old.u64 = __sync_lock_test_and_set(&pool->block.u64, new.u64);
+       if (old.next != block.next)
+-         futex_wake(&pool->block.end, INT32_MAX);
+-      return offset;
++         anv_block_state_wake(&pool->block);
++      return VK_SUCCESS;
+    } else {
+-      futex_wait(&pool->block.end, block.end, NULL);
++      anv_block_state_wait(&pool->block, block.end);
+       goto restart;
+    }
+ }
+@@ -1086,14 +1168,18 @@ anv_state_pool_alloc_no_vg(struct anv_state_pool *pool,
+    }
+ 
+    uint32_t padding;
+-   offset = anv_fixed_size_state_pool_alloc_new(&pool->buckets[bucket],
+-                                                &pool->block_pool,
+-                                                alloc_size,
+-                                                pool->block_size,
+-                                                &padding);
++   VkResult result =
++      anv_fixed_size_state_pool_alloc_new(&pool->buckets[bucket],
++                                          &pool->block_pool,
++                                          alloc_size,
++                                          pool->block_size,
++                                          &offset, &padding);
++   if (result != VK_SUCCESS)
++      return ANV_STATE_NULL;
++
+    /* Every time we allocate a new state, add it to the state pool */
+    uint32_t idx;
+-   UNUSED VkResult result = anv_state_table_add(&pool->table, &idx, 1);
++   result = anv_state_table_add(&pool->table, &idx, 1);
+    assert(result == VK_SUCCESS);
+ 
+    state = anv_state_table_get(&pool->table, idx);
+@@ -1137,10 +1223,13 @@ anv_state_pool_alloc_back(struct anv_state_pool *pool)
+    }
+ 
+    int32_t offset;
+-   offset = anv_block_pool_alloc_back(&pool->block_pool,
+-                                      pool->block_size);
++   VkResult result = anv_block_pool_alloc_back(&pool->block_pool,
++                                               pool->block_size, &offset);
++   if (result != VK_SUCCESS)
++      return ANV_STATE_NULL;
++
+    uint32_t idx;
+-   UNUSED VkResult result = anv_state_table_add(&pool->table, &idx, 1);
++   result = anv_state_table_add(&pool->table, &idx, 1);
+    assert(result == VK_SUCCESS);
+ 
+    state = anv_state_table_get(&pool->table, idx);
+@@ -1205,6 +1294,7 @@ anv_state_stream_init(struct anv_state_stream *stream,
+    stream->block_size = block_size;
+ 
+    stream->block = ANV_STATE_NULL;
++   stream->failed = false;
+ 
+    /* Ensure that next + whatever > block_size.  This way the first call to
+     * state_stream_alloc fetches a new block.
+@@ -1244,8 +1334,15 @@ anv_state_stream_alloc(struct anv_state_stream *stream,
+       if (block_size < size)
+          block_size = round_to_power_of_two(size);
+ 
+-      stream->block = anv_state_pool_alloc_no_vg(stream->state_pool,
+-                                                 block_size, PAGE_SIZE);
++      struct anv_state block =
++         anv_state_pool_alloc_no_vg(stream->state_pool, block_size, PAGE_SIZE);
++      if (block.alloc_size == 0) {
++         stream->failed = true;
++         assert(size <= stream->state_pool->fallback.alloc_size);
++         return stream->state_pool->fallback;
++      }
++
++      stream->block = block;
+       util_dynarray_append(&stream->all_blocks, stream->block);
+       VG(VALGRIND_MAKE_MEM_NOACCESS(stream->block.map, block_size));
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_batch_chain.c b/src/intel/vulkan_hasvk/anv_batch_chain.c
+index 835f2d3..1bac09b 100644
+--- a/src/intel/vulkan_hasvk/anv_batch_chain.c
++++ b/src/intel/vulkan_hasvk/anv_batch_chain.c
+@@ -817,13 +817,20 @@ anv_cmd_buffer_alloc_dynamic_state(struct anv_cmd_buffer *cmd_buffer,
+ VkResult
+ anv_cmd_buffer_new_binding_table_block(struct anv_cmd_buffer *cmd_buffer)
+ {
++   struct anv_state new_block = anv_binding_table_pool_alloc(cmd_buffer->device);
++   if (new_block.alloc_size == 0) {
++      anv_batch_set_error(&cmd_buffer->batch, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      return vk_error(cmd_buffer, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   }
++
+    struct anv_state *bt_block = u_vector_add(&cmd_buffer->bt_block_states);
+    if (bt_block == NULL) {
++      anv_binding_table_pool_free(cmd_buffer->device, new_block);
+       anv_batch_set_error(&cmd_buffer->batch, VK_ERROR_OUT_OF_HOST_MEMORY);
+       return vk_error(cmd_buffer, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+ 
+-   *bt_block = anv_binding_table_pool_alloc(cmd_buffer->device);
++   *bt_block = new_block;
+ 
+    /* The bt_next state is a rolling state (we update it as we suballocate
+     * from it) which is relative to the start of the binding table block.
+diff --git a/src/intel/vulkan_hasvk/anv_descriptor_set.c b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+index 970e669..2ec902a 100644
+--- a/src/intel/vulkan_hasvk/anv_descriptor_set.c
++++ b/src/intel/vulkan_hasvk/anv_descriptor_set.c
+@@ -1086,6 +1086,11 @@ static void
+ anv_descriptor_pool_free_state(struct anv_descriptor_pool *pool,
+                                struct anv_state state)
+ {
++   /* This one is shared by all that found the state pool full. */
++   if (state.offset ==
++       pool->surface_state_stream.state_pool->fallback.offset)
++      return;
++
+    assert(state.alloc_size);
+    /* Put the buffer view surface state back on the free list. */
+    struct surface_state_free_list_entry *entry = state.map;
+@@ -1108,6 +1113,11 @@ anv_descriptor_set_layout_size(const struct anv_descriptor_set_layout *layout,
+           buffer_view_count * sizeof(struct anv_buffer_view);
+ }
+ 
++static void
++anv_descriptor_set_destroy(struct anv_device *device,
++                           struct anv_descriptor_pool *pool,
++                           struct anv_descriptor_set *set);
++
+ static VkResult
+ anv_descriptor_set_create(struct anv_device *device,
+                           struct anv_descriptor_pool *pool,
+@@ -1126,6 +1136,7 @@ anv_descriptor_set_create(struct anv_device *device,
+       anv_descriptor_set_layout_descriptor_buffer_size(layout, var_desc_count);
+ 
+    set->desc_surface_state = ANV_STATE_NULL;
++   pool->surface_state_stream.failed = false;
+ 
+    if (descriptor_buffer_size) {
+       uint64_t pool_vma_offset =
+@@ -1216,6 +1227,11 @@ anv_descriptor_set_create(struct anv_device *device,
+ 
+    list_addtail(&set->pool_link, &pool->desc_sets);
+ 
++   if (pool->surface_state_stream.failed) {
++      anv_descriptor_set_destroy(device, pool, set);
++      return vk_error(pool, VK_ERROR_OUT_OF_POOL_MEMORY);
++   }
++
+    *out_set = set;
+ 
+    return VK_SUCCESS;
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 2d18913..ad27d48 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -1283,6 +1283,35 @@ get_properties(const struct anv_physical_device *pdevice,
+    }
+ }
+ 
++static void
++anv_physical_device_init_va_ranges(struct anv_physical_device *device)
++{
++   uint64_t next;
++
++#define VA_RANGE(range, size_)                                             \
++   device->va.range = (struct anv_va_range) { .addr = next, .size = size_ }; \
++   next += device->va.range.size
++
++   const uint64_t GiB = 1ull << 30;
++
++   /* Keep the page with address zero out of the allocator. */
++   next = 2ull << 20;
++   VA_RANGE(general_state_pool, GiB - next);
++   VA_RANGE(low_heap, GiB);
++   next += GiB;
++   VA_RANGE(dynamic_state_pool, GiB);
++   VA_RANGE(binding_table_pool, GiB);
++   VA_RANGE(surface_state_pool, GiB);
++   VA_RANGE(instruction_state_pool, GiB);
++   VA_RANGE(client_visible_heap, 4 * GiB);
++   /* Leave the last 4GiB out of the high vma range, so that no state base
++    * address + size can overflow 48 bits.  For more information see the
++    * comment about Wa32bitGeneralStateOffset in anv_allocator.c
++    */
++   VA_RANGE(high_heap, device->gtt_size - (1ull << 32) - next);
++#undef VA_RANGE
++}
++
+ static uint64_t
+ anv_compute_sys_heap_size(struct anv_physical_device *device,
+                           uint64_t available_ram)
+@@ -1758,6 +1787,8 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+ 
+    assert(device->supports_48bit_addresses == !device->use_relocations);
+    device->use_softpin = !device->use_relocations;
++   if (device->use_softpin)
++      anv_physical_device_init_va_ranges(device);
+ 
+    device->sync_syncobj_type = vk_drm_syncobj_get_type(fd);
+    assert(device->sync_syncobj_type.features & VK_SYNC_FEATURE_CPU_WAIT);
+@@ -2480,10 +2511,10 @@ VkResult anv_CreateDevice(
+                                       stderr, decode_flags, NULL,
+                                       decode_get_bo, NULL, device);
+ 
+-      device->decoder_ctx.dynamic_base = DYNAMIC_STATE_POOL_MIN_ADDRESS;
+-      device->decoder_ctx.surface_base = SURFACE_STATE_POOL_MIN_ADDRESS;
++      device->decoder_ctx.dynamic_base = physical_device->va.dynamic_state_pool.addr;
++      device->decoder_ctx.surface_base = physical_device->va.surface_state_pool.addr;
+       device->decoder_ctx.instruction_base =
+-         INSTRUCTION_STATE_POOL_MIN_ADDRESS;
++         physical_device->va.instruction_state_pool.addr;
+    }
+ 
+    anv_device_set_physical(device, physical_device);
+@@ -2545,20 +2576,17 @@ VkResult anv_CreateDevice(
+          goto fail_queues;
+       }
+ 
+-      /* keep the page with address zero out of the allocator */
+       util_vma_heap_init(&device->vma_lo,
+-                         LOW_HEAP_MIN_ADDRESS, LOW_HEAP_SIZE);
++                         physical_device->va.low_heap.addr,
++                         physical_device->va.low_heap.size);
+ 
+-      util_vma_heap_init(&device->vma_cva, CLIENT_VISIBLE_HEAP_MIN_ADDRESS,
+-                         CLIENT_VISIBLE_HEAP_SIZE);
++      util_vma_heap_init(&device->vma_cva,
++                         physical_device->va.client_visible_heap.addr,
++                         physical_device->va.client_visible_heap.size);
+ 
+-      /* Leave the last 4GiB out of the high vma range, so that no state
+-       * base address + size can overflow 48 bits. For more information see
+-       * the comment about Wa32bitGeneralStateOffset in anv_allocator.c
+-       */
+-      util_vma_heap_init(&device->vma_hi, HIGH_HEAP_MIN_ADDRESS,
+-                         physical_device->gtt_size - (1ull << 32) -
+-                         HIGH_HEAP_MIN_ADDRESS);
++      util_vma_heap_init(&device->vma_hi,
++                         physical_device->va.high_heap.addr,
++                         physical_device->va.high_heap.size);
+    }
+ 
+    list_inithead(&device->memory_objects);
+@@ -2587,13 +2615,16 @@ VkResult anv_CreateDevice(
+     */
+    result = anv_state_pool_init(&device->general_state_pool, device,
+                                 "general pool",
+-                                0, GENERAL_STATE_POOL_MIN_ADDRESS, 16384);
++                                0, physical_device->va.general_state_pool.addr,
++                                physical_device->va.general_state_pool.size,
++                                16384);
+    if (result != VK_SUCCESS)
+       goto fail_batch_bo_pool;
+ 
+    result = anv_state_pool_init(&device->dynamic_state_pool, device,
+                                 "dynamic pool",
+-                                DYNAMIC_STATE_POOL_MIN_ADDRESS, 0, 16384);
++                                physical_device->va.dynamic_state_pool.addr, 0,
++                                physical_device->va.dynamic_state_pool.size, 16384);
+    if (result != VK_SUCCESS)
+       goto fail_general_state_pool;
+ 
+@@ -2612,24 +2643,28 @@ VkResult anv_CreateDevice(
+ 
+    result = anv_state_pool_init(&device->instruction_state_pool, device,
+                                 "instruction pool",
+-                                INSTRUCTION_STATE_POOL_MIN_ADDRESS, 0, 16384);
++                                physical_device->va.instruction_state_pool.addr, 0,
++                                physical_device->va.instruction_state_pool.size, 16384);
+    if (result != VK_SUCCESS)
+       goto fail_dynamic_state_pool;
+ 
+    result = anv_state_pool_init(&device->surface_state_pool, device,
+                                 "surface state pool",
+-                                SURFACE_STATE_POOL_MIN_ADDRESS, 0, 4096);
++                                physical_device->va.surface_state_pool.addr, 0,
++                                physical_device->va.surface_state_pool.size, 4096);
+    if (result != VK_SUCCESS)
+       goto fail_instruction_state_pool;
+ 
+    if (!anv_use_relocations(physical_device)) {
+-      int64_t bt_pool_offset = (int64_t)BINDING_TABLE_POOL_MIN_ADDRESS -
+-                               (int64_t)SURFACE_STATE_POOL_MIN_ADDRESS;
++      int64_t bt_pool_offset =
++         (int64_t)physical_device->va.binding_table_pool.addr -
++         (int64_t)physical_device->va.surface_state_pool.addr;
+       assert(INT32_MIN < bt_pool_offset && bt_pool_offset < 0);
+       result = anv_state_pool_init(&device->binding_table_pool, device,
+                                    "binding table pool",
+-                                   SURFACE_STATE_POOL_MIN_ADDRESS,
++                                   physical_device->va.surface_state_pool.addr,
+                                    bt_pool_offset,
++                                   physical_device->va.binding_table_pool.size,
+                                    BINDING_TABLE_POOL_BLOCK_SIZE);
+    }
+    if (result != VK_SUCCESS)
+@@ -2673,6 +2708,17 @@ VkResult anv_CreateDevice(
+                        .size = isl_extent3d(1, 1, 1) /* This shouldn't matter */);
+    assert(device->null_surface_state.offset == 0);
+ 
++   /* The largest states that come from streams are the pieces in which
++    * vkCmdUpdateBuffer() copies its data, less than a block.
++    */
++   device->dynamic_state_pool.fallback =
++      anv_state_pool_alloc(&device->dynamic_state_pool,
++                           MAX2(device->dynamic_state_pool.block_size, 65536),
++                           64);
++   device->surface_state_pool.fallback =
++      anv_state_pool_alloc(&device->surface_state_pool,
++                           device->surface_state_pool.block_size, 64);
++
+    anv_scratch_pool_init(device, &device->scratch_pool);
+ 
+    result = anv_genX(device->info, init_device_state)(device);
+@@ -2924,14 +2970,13 @@ anv_vma_free(struct anv_device *device,
+ 
+    pthread_mutex_lock(&device->vma_mutex);
+ 
+-   if (addr_48b >= LOW_HEAP_MIN_ADDRESS &&
+-       addr_48b <= LOW_HEAP_MAX_ADDRESS) {
++   if (anv_va_range_contains(&device->physical->va.low_heap, addr_48b)) {
+       util_vma_heap_free(&device->vma_lo, addr_48b, size);
+-   } else if (addr_48b >= CLIENT_VISIBLE_HEAP_MIN_ADDRESS &&
+-              addr_48b <= CLIENT_VISIBLE_HEAP_MAX_ADDRESS) {
++   } else if (anv_va_range_contains(&device->physical->va.client_visible_heap,
++                                    addr_48b)) {
+       util_vma_heap_free(&device->vma_cva, addr_48b, size);
+    } else {
+-      assert(addr_48b >= HIGH_HEAP_MIN_ADDRESS);
++      assert(anv_va_range_contains(&device->physical->va.high_heap, addr_48b));
+       util_vma_heap_free(&device->vma_hi, addr_48b, size);
+    }
+ 
+@@ -3542,6 +3587,10 @@ VkResult anv_CreateEvent(
+ 
+    event->state = anv_state_pool_alloc(&device->dynamic_state_pool,
+                                        sizeof(uint64_t), 8);
++   if (event->state.alloc_size == 0) {
++      vk_object_free(&device->vk, pAllocator, event);
++      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   }
+    *(uint64_t *)event->state.map = VK_EVENT_RESET;
+ 
+    *pEvent = anv_event_to_handle(event);
+diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
+index 7ac4a92..1a8f68b 100644
+--- a/src/intel/vulkan_hasvk/anv_image.c
++++ b/src/intel/vulkan_hasvk/anv_image.c
+@@ -2172,10 +2172,12 @@ anv_layout_to_fast_clear_type(const struct intel_device_info * const devinfo,
+ }
+ 
+ 
+-static struct anv_state
+-alloc_surface_state(struct anv_device *device)
++static bool
++alloc_surface_state(struct anv_device *device, struct anv_state *state)
+ {
+-   return anv_state_pool_alloc(&device->surface_state_pool, 64, 64);
++   *state = anv_state_pool_alloc(&device->surface_state_pool, 64, 64);
++
++   return state->alloc_size != 0;
+ }
+ 
+ static enum isl_channel_select
+@@ -2453,8 +2455,9 @@ anv_CreateImageView(VkDevice _device,
+ 
+       if (iview->vk.usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
+                              VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) {
+-         iview->planes[vplane].optimal_sampler_surface_state.state = alloc_surface_state(device);
+-         iview->planes[vplane].general_sampler_surface_state.state = alloc_surface_state(device);
++         if (!alloc_surface_state(device, &iview->planes[vplane].optimal_sampler_surface_state.state) ||
++             !alloc_surface_state(device, &iview->planes[vplane].general_sampler_surface_state.state))
++            goto fail;
+ 
+          enum isl_aux_usage general_aux_usage =
+             anv_layout_to_aux_usage(device->info, image, 1UL << iaspect_bit,
+@@ -2488,7 +2491,9 @@ anv_CreateImageView(VkDevice _device,
+             anv_layout_to_aux_usage(device->info, image, 1UL << iaspect_bit,
+                                     VK_IMAGE_USAGE_STORAGE_BIT,
+                                     VK_IMAGE_LAYOUT_GENERAL);
+-         iview->planes[vplane].storage_surface_state.state = alloc_surface_state(device);
++         if (!alloc_surface_state(device, &iview->planes[vplane].storage_surface_state.state))
++            goto fail;
++
+          anv_image_fill_surface_state(device, image, 1ULL << iaspect_bit,
+                                       &iview->planes[vplane].isl,
+                                       ISL_SURF_USAGE_STORAGE_BIT,
+@@ -2498,8 +2503,8 @@ anv_CreateImageView(VkDevice _device,
+                                       NULL);
+ 
+          if (isl_is_storage_image_format(device->info, format.isl_format)) {
+-            iview->planes[vplane].lowered_storage_surface_state.state =
+-               alloc_surface_state(device);
++            if (!alloc_surface_state(device, &iview->planes[vplane].lowered_storage_surface_state.state))
++               goto fail;
+ 
+             anv_image_fill_surface_state(device, image, 1ULL << iaspect_bit,
+                                          &iview->planes[vplane].isl,
+@@ -2526,6 +2531,10 @@ anv_CreateImageView(VkDevice _device,
+    *pView = anv_image_view_to_handle(iview);
+ 
+    return VK_SUCCESS;
++
++fail:
++   anv_DestroyImageView(_device, anv_image_view_to_handle(iview), pAllocator);
++   return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ }
+ 
+ void
+@@ -2578,7 +2587,7 @@ anv_CreateBufferView(VkDevice _device,
+    ANV_FROM_HANDLE(anv_buffer, buffer, pCreateInfo->buffer);
+    struct anv_buffer_view *view;
+ 
+-   view = vk_object_alloc(&device->vk, pAllocator, sizeof(*view),
++   view = vk_object_zalloc(&device->vk, pAllocator, sizeof(*view),
+                           VK_OBJECT_TYPE_BUFFER_VIEW);
+    if (!view)
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+@@ -2600,19 +2609,19 @@ anv_CreateBufferView(VkDevice _device,
+    view->address = anv_address_add(buffer->address, pCreateInfo->offset);
+ 
+    if (buffer_usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) {
+-      view->surface_state = alloc_surface_state(device);
++      if (!alloc_surface_state(device, &view->surface_state))
++         goto fail;
+ 
+       anv_fill_buffer_surface_state(device, view->surface_state,
+                                     format.isl_format, format.swizzle,
+                                     ISL_SURF_USAGE_TEXTURE_BIT,
+                                     view->address, view->range, format_bs);
+-   } else {
+-      view->surface_state = (struct anv_state){ 0 };
+    }
+ 
+    if (buffer_usage & VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT) {
+-      view->storage_surface_state = alloc_surface_state(device);
+-      view->lowered_storage_surface_state = alloc_surface_state(device);
++      if (!alloc_surface_state(device, &view->storage_surface_state) ||
++          !alloc_surface_state(device, &view->lowered_storage_surface_state))
++         goto fail;
+ 
+       anv_fill_buffer_surface_state(device, view->storage_surface_state,
+                                     format.isl_format, format.swizzle,
+@@ -2643,14 +2652,15 @@ anv_CreateBufferView(VkDevice _device,
+       isl_buffer_fill_image_param(&device->isl_dev,
+                                   &view->lowered_storage_image_param,
+                                   format.isl_format, view->range);
+-   } else {
+-      view->storage_surface_state = (struct anv_state){ 0 };
+-      view->lowered_storage_surface_state = (struct anv_state){ 0 };
+    }
+ 
+    *pView = anv_buffer_view_to_handle(view);
+ 
+    return VK_SUCCESS;
++
++fail:
++   anv_DestroyBufferView(_device, anv_buffer_view_to_handle(view), pAllocator);
++   return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ }
+ 
+ void
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline_cache.c b/src/intel/vulkan_hasvk/anv_pipeline_cache.c
+index ec4c0bb..1b03534 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline_cache.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline_cache.c
+@@ -106,12 +106,18 @@ anv_shader_bin_create(struct anv_device *device,
+ 
+    shader->kernel =
+       anv_state_pool_alloc(&device->instruction_state_pool, kernel_size, 64);
++   if (shader->kernel.alloc_size == 0) {
++      vk_pipeline_cache_object_finish(&shader->base);
++      vk_free(&device->vk.alloc, shader);
++      return NULL;
++   }
+    memcpy(shader->kernel.map, kernel_data, kernel_size);
+    shader->kernel_size = kernel_size;
+ 
+-   uint64_t shader_data_addr = INSTRUCTION_STATE_POOL_MIN_ADDRESS +
+-                               shader->kernel.offset +
+-                               prog_data_in->const_data_offset;
++   uint64_t shader_data_addr =
++      device->physical->va.instruction_state_pool.addr +
++      shader->kernel.offset +
++      prog_data_in->const_data_offset;
+ 
+    int rv_count = 0;
+    struct intel_shader_reloc_value reloc_values[5];
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 7f8e73c..61efbbf 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -126,10 +126,10 @@ struct intel_perf_query_result;
+  * =========================
+  *
+  * When the anv driver is determining the virtual graphics addresses of memory
+- * objects itself using the softpin mechanism, the following memory ranges
+- * will be used.
++ * objects itself using the softpin mechanism, the memory ranges of
++ * anv_physical_device::va will be used (anv_physical_device_init_va_ranges).
+  *
+- * Three special considerations to notice:
++ * Special considerations to notice:
+  *
+  * (1) the dynamic state pool is located within the same 4 GiB as the low
+  * heap. This is to work around a VF cache issue described in a comment in
+@@ -145,37 +145,24 @@ struct intel_perf_query_result;
+  * various reasons. This healthy margin prevents reads from wrapping around
+  * 48-bit addresses.
+  */
+-#define GENERAL_STATE_POOL_MIN_ADDRESS     0x000000200000ULL /* 2 MiB */
+-#define GENERAL_STATE_POOL_MAX_ADDRESS     0x00003fffffffULL
+-#define LOW_HEAP_MIN_ADDRESS               0x000040000000ULL /* 1 GiB */
+-#define LOW_HEAP_MAX_ADDRESS               0x00007fffffffULL
+-#define DYNAMIC_STATE_POOL_MIN_ADDRESS     0x0000c0000000ULL /* 3 GiB */
+-#define DYNAMIC_STATE_POOL_MAX_ADDRESS     0x0000ffffffffULL
+-#define BINDING_TABLE_POOL_MIN_ADDRESS     0x000100000000ULL /* 4 GiB */
+-#define BINDING_TABLE_POOL_MAX_ADDRESS     0x00013fffffffULL
+-#define SURFACE_STATE_POOL_MIN_ADDRESS     0x000140000000ULL /* 5 GiB */
+-#define SURFACE_STATE_POOL_MAX_ADDRESS     0x00017fffffffULL
+-#define INSTRUCTION_STATE_POOL_MIN_ADDRESS 0x000180000000ULL /* 6 GiB */
+-#define INSTRUCTION_STATE_POOL_MAX_ADDRESS 0x0001bfffffffULL
+-#define CLIENT_VISIBLE_HEAP_MIN_ADDRESS    0x0001c0000000ULL /* 7 GiB */
+-#define CLIENT_VISIBLE_HEAP_MAX_ADDRESS    0x0002bfffffffULL
+-#define HIGH_HEAP_MIN_ADDRESS              0x0002c0000000ULL /* 11 GiB */
+-
+-#define GENERAL_STATE_POOL_SIZE     \
+-   (GENERAL_STATE_POOL_MAX_ADDRESS - GENERAL_STATE_POOL_MIN_ADDRESS + 1)
+-#define LOW_HEAP_SIZE               \
+-   (LOW_HEAP_MAX_ADDRESS - LOW_HEAP_MIN_ADDRESS + 1)
+-#define DYNAMIC_STATE_POOL_SIZE     \
+-   (DYNAMIC_STATE_POOL_MAX_ADDRESS - DYNAMIC_STATE_POOL_MIN_ADDRESS + 1)
+-#define BINDING_TABLE_POOL_SIZE     \
+-   (BINDING_TABLE_POOL_MAX_ADDRESS - BINDING_TABLE_POOL_MIN_ADDRESS + 1)
++struct anv_va_range {
++   uint64_t addr;
++   uint64_t size;
++};
++
++static inline uint64_t
++anv_va_range_end(const struct anv_va_range *range)
++{
++   return range->addr + range->size;
++}
++
++static inline bool
++anv_va_range_contains(const struct anv_va_range *range, uint64_t addr)
++{
++   return addr >= range->addr && addr < anv_va_range_end(range);
++}
++
+ #define BINDING_TABLE_POOL_BLOCK_SIZE (65536)
+-#define SURFACE_STATE_POOL_SIZE     \
+-   (SURFACE_STATE_POOL_MAX_ADDRESS - SURFACE_STATE_POOL_MIN_ADDRESS + 1)
+-#define INSTRUCTION_STATE_POOL_SIZE \
+-   (INSTRUCTION_STATE_POOL_MAX_ADDRESS - INSTRUCTION_STATE_POOL_MIN_ADDRESS + 1)
+-#define CLIENT_VISIBLE_HEAP_SIZE               \
+-   (CLIENT_VISIBLE_HEAP_MAX_ADDRESS - CLIENT_VISIBLE_HEAP_MIN_ADDRESS + 1)
+ 
+ /* Allowing different clear colors requires us to perform a depth resolve at
+  * the end of certain render passes. This is because while slow clears store
+@@ -567,6 +554,11 @@ struct anv_block_pool {
+ 
+    uint64_t size;
+ 
++   /* With softpin the pool never grows beyond this, so it can't run into the
++    * addresses of its neighbour.
++    */
++   uint32_t max_size;
++
+    /* The address where the start of the pool is pinned. The various bos that
+     * are created as the pool grows will have addresses in the range
+     * [start_address, start_address + BLOCK_POOL_MEMFD_SIZE).
+@@ -669,6 +661,11 @@ struct anv_state_pool {
+    union anv_free_list back_alloc_free_list;
+ 
+    struct anv_fixed_size_state_pool buckets[ANV_STATE_BUCKETS];
++
++   /* What a stream hands out when the pool is full, so that recording can go
++    * on until there is a place to return the error from.
++    */
++   struct anv_state fallback;
+ };
+ 
+ struct anv_state_reserved_pool {
+@@ -691,6 +688,11 @@ struct anv_state_stream {
+ 
+    /* List of all blocks allocated from this pool */
+    struct util_dynarray all_blocks;
++
++   /* The pool was full: some states are anv_state_pool::fallback, so nothing
++    * that was built with them may be used.
++    */
++   bool failed;
+ };
+ 
+ /* The block_pool functions exported for testing only.  The block pool should
+@@ -700,12 +702,14 @@ VkResult anv_block_pool_init(struct anv_block_pool *pool,
+                              struct anv_device *device,
+                              const char *name,
+                              uint64_t start_address,
++                             uint32_t max_size,
+                              uint32_t initial_size);
+ void anv_block_pool_finish(struct anv_block_pool *pool);
+-int32_t anv_block_pool_alloc(struct anv_block_pool *pool,
+-                             uint32_t block_size, uint32_t *padding);
+-int32_t anv_block_pool_alloc_back(struct anv_block_pool *pool,
+-                                  uint32_t block_size);
++VkResult anv_block_pool_alloc(struct anv_block_pool *pool,
++                              uint32_t block_size,
++                              int32_t *offset, uint32_t *padding);
++VkResult anv_block_pool_alloc_back(struct anv_block_pool *pool,
++                                   uint32_t block_size, int32_t *offset);
+ void* anv_block_pool_map(struct anv_block_pool *pool, int32_t offset, uint32_t
+ size);
+ 
+@@ -714,6 +718,7 @@ VkResult anv_state_pool_init(struct anv_state_pool *pool,
+                              const char *name,
+                              uint64_t base_address,
+                              int32_t start_offset,
++                             uint32_t max_size,
+                              uint32_t block_size);
+ void anv_state_pool_finish(struct anv_state_pool *pool);
+ struct anv_state anv_state_pool_alloc(struct anv_state_pool *pool,
+@@ -863,6 +868,18 @@ struct anv_physical_device {
+ 
+     bool                                        use_relocations;
+     bool                                        use_softpin;
++
++    /** Addresses used with softpin, see "anv Virtual Memory Layout" */
++    struct {
++       struct anv_va_range                      general_state_pool;
++       struct anv_va_range                      low_heap;
++       struct anv_va_range                      dynamic_state_pool;
++       struct anv_va_range                      binding_table_pool;
++       struct anv_va_range                      surface_state_pool;
++       struct anv_va_range                      instruction_state_pool;
++       struct anv_va_range                      client_visible_heap;
++       struct anv_va_range                      high_heap;
++    } va;
+     bool                                        always_use_bindless;
+     bool                                        use_call_secondary;
+ 
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index 7e29d78..b3ed6e0 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -151,8 +151,10 @@ genX(cmd_buffer_emit_state_base_address)(struct anv_cmd_buffer *cmd_buffer)
+          /* With softpin, we use fixed addresses so we actually know how big
+           * our base addresses are.
+           */
+-         sba.DynamicStateBufferSize    = DYNAMIC_STATE_POOL_SIZE / 4096;
+-         sba.InstructionBufferSize     = INSTRUCTION_STATE_POOL_SIZE / 4096;
++         sba.DynamicStateBufferSize    =
++            device->physical->va.dynamic_state_pool.size / 4096;
++         sba.InstructionBufferSize     =
++            device->physical->va.instruction_state_pool.size / 4096;
+       }
+       sba.GeneralStateBufferSizeModifyEnable    = true;
+       sba.IndirectObjectBufferSizeModifyEnable  = true;
+@@ -1499,6 +1501,10 @@ genX(EndCommandBuffer)(
+ {
+    ANV_FROM_HANDLE(anv_cmd_buffer, cmd_buffer, commandBuffer);
+ 
++   if (cmd_buffer->surface_state_stream.failed ||
++       cmd_buffer->dynamic_state_stream.failed)
++      anv_batch_set_error(&cmd_buffer->batch, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++
+    if (anv_batch_has_error(&cmd_buffer->batch))
+       return cmd_buffer->batch.status;
+ 
+diff --git a/src/intel/vulkan_hasvk/meson.build b/src/intel/vulkan_hasvk/meson.build
+index d71fa53..4e654c3 100644
+--- a/src/intel/vulkan_hasvk/meson.build
++++ b/src/intel/vulkan_hasvk/meson.build
+@@ -265,6 +265,7 @@ if with_tests and host_machine.cpu_family().startswith('x86')
+ 
+     'tests/state_pool.c',
+     'tests/state_pool_free_list_only.c',
++    'tests/state_pool_full.c',
+     'tests/state_pool_no_free.c',
+     'tests/state_pool_padding.c',
+     'tests/block_pool_no_free.c',
+diff --git a/src/intel/vulkan_hasvk/tests/block_pool_grow_first.c b/src/intel/vulkan_hasvk/tests/block_pool_grow_first.c
+index 76dced0..c5ac91f 100644
+--- a/src/intel/vulkan_hasvk/tests/block_pool_grow_first.c
++++ b/src/intel/vulkan_hasvk/tests/block_pool_grow_first.c
+@@ -43,11 +43,14 @@ void block_pool_grow_first_test(void)
+    anv_device_set_physical(&device, &physical_device);
+    pthread_mutex_init(&device.mutex, NULL);
+    anv_bo_cache_init(&device.bo_cache, &device);
+-   anv_block_pool_init(&pool, &device, "test", 4096, initial_size);
++   anv_block_pool_init(&pool, &device, "test", 4096,
++                       BLOCK_POOL_MEMFD_SIZE, initial_size);
+    ASSERT(pool.size == initial_size);
+ 
+    uint32_t padding;
+-   int32_t offset = anv_block_pool_alloc(&pool, block_size, &padding);
++   int32_t offset;
++   ASSERT(anv_block_pool_alloc(&pool, block_size,
++                               &offset, &padding) == VK_SUCCESS);
+ 
+    /* Pool will have grown at least space to fit the new allocation. */
+    ASSERT(pool.size > initial_size);
+diff --git a/src/intel/vulkan_hasvk/tests/block_pool_no_free.c b/src/intel/vulkan_hasvk/tests/block_pool_no_free.c
+index 5272887..c0bba21 100644
+--- a/src/intel/vulkan_hasvk/tests/block_pool_no_free.c
++++ b/src/intel/vulkan_hasvk/tests/block_pool_no_free.c
+@@ -47,13 +47,15 @@ static void *alloc_blocks(void *_job)
+    int32_t block, *data;
+ 
+    for (unsigned i = 0; i < BLOCKS_PER_THREAD; i++) {
+-      block = anv_block_pool_alloc(job->pool, block_size, NULL);
++      ASSERT(anv_block_pool_alloc(job->pool, block_size,
++                                  &block, NULL) == VK_SUCCESS);
+       data = anv_block_pool_map(job->pool, block, block_size);
+       *data = block;
+       ASSERT(block >= 0);
+       job->blocks[i] = block;
+ 
+-      block = anv_block_pool_alloc_back(job->pool, block_size);
++      ASSERT(anv_block_pool_alloc_back(job->pool, block_size,
++                                       &block) == VK_SUCCESS);
+       data = anv_block_pool_map(job->pool, block, block_size);
+       *data = block;
+       ASSERT(block < 0);
+@@ -119,7 +121,7 @@ static void run_test()
+    anv_device_set_physical(&device, &physical_device);
+    pthread_mutex_init(&device.mutex, NULL);
+    anv_bo_cache_init(&device.bo_cache, &device);
+-   anv_block_pool_init(&pool, &device, "test", 4096, 4096);
++   anv_block_pool_init(&pool, &device, "test", 4096, BLOCK_POOL_MEMFD_SIZE, 4096);
+ 
+    for (unsigned i = 0; i < NUM_THREADS; i++) {
+       jobs[i].pool = &pool;
+diff --git a/src/intel/vulkan_hasvk/tests/hasvk_tests.cpp b/src/intel/vulkan_hasvk/tests/hasvk_tests.cpp
+index d397aa9..bc198b1 100644
+--- a/src/intel/vulkan_hasvk/tests/hasvk_tests.cpp
++++ b/src/intel/vulkan_hasvk/tests/hasvk_tests.cpp
+@@ -11,6 +11,7 @@
+ 
+ HASVK_C_TEST(StatePool, Regular, state_pool_test);
+ HASVK_C_TEST(StatePool, FreeListOnly, state_pool_free_list_only_test);
++HASVK_C_TEST(StatePool, Full, state_pool_full_test);
+ HASVK_C_TEST(StatePool, NoFree, state_pool_no_free_test);
+ HASVK_C_TEST(StatePool, Padding, state_pool_padding_test);
+ 
+diff --git a/src/intel/vulkan_hasvk/tests/state_pool.c b/src/intel/vulkan_hasvk/tests/state_pool.c
+index 0fe0d3c..0584d1e 100644
+--- a/src/intel/vulkan_hasvk/tests/state_pool.c
++++ b/src/intel/vulkan_hasvk/tests/state_pool.c
+@@ -45,7 +45,7 @@ void state_pool_test(void)
+ 
+    const unsigned num_runs = 64;
+    for (unsigned i = 0; i < num_runs; i++) {
+-      anv_state_pool_init(&state_pool, &device, "test", 4096, 0, 256);
++      anv_state_pool_init(&state_pool, &device, "test", 4096, 0, BLOCK_POOL_MEMFD_SIZE, 256);
+ 
+       /* Grab one so a zero offset is impossible */
+       anv_state_pool_alloc(&state_pool, 16, 16);
+diff --git a/src/intel/vulkan_hasvk/tests/state_pool_free_list_only.c b/src/intel/vulkan_hasvk/tests/state_pool_free_list_only.c
+index 47082ff..3c6e0ee 100644
+--- a/src/intel/vulkan_hasvk/tests/state_pool_free_list_only.c
++++ b/src/intel/vulkan_hasvk/tests/state_pool_free_list_only.c
+@@ -42,7 +42,7 @@ void state_pool_free_list_only_test(void)
+    anv_device_set_physical(&device, &physical_device);
+    pthread_mutex_init(&device.mutex, NULL);
+    anv_bo_cache_init(&device.bo_cache, &device);
+-   anv_state_pool_init(&state_pool, &device, "test", 4096, 0, 4096);
++   anv_state_pool_init(&state_pool, &device, "test", 4096, 0, BLOCK_POOL_MEMFD_SIZE, 4096);
+ 
+    /* Grab one so a zero offset is impossible */
+    anv_state_pool_alloc(&state_pool, 16, 16);
+diff --git a/src/intel/vulkan_hasvk/tests/state_pool_full.c b/src/intel/vulkan_hasvk/tests/state_pool_full.c
+new file mode 100644
+index 0000000..7e72dc5
+--- /dev/null
++++ b/src/intel/vulkan_hasvk/tests/state_pool_full.c
+@@ -0,0 +1,123 @@
++/*
++ * Copyright 2026 Anathema contributors
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
++ * IN THE SOFTWARE.
++ */
++
++#include <pthread.h>
++
++#include "anv_private.h"
++#include "test_common.h"
++
++/* A state pool that has reached the end of its addresses says so, to every
++ * thread, and never hands out memory outside of them or twice.
++ */
++
++#define NUM_THREADS 8
++#define POOL_SIZE (1024 * 1024)
++#define STATE_SIZE 256
++
++struct job {
++   pthread_t thread;
++   struct anv_state_pool *pool;
++   uint32_t *used;
++   uint32_t count;
++};
++
++static void *
++alloc_states(void *_job)
++{
++   struct job *job = _job;
++
++   while (true) {
++      struct anv_state state =
++         anv_state_pool_alloc(job->pool, STATE_SIZE, STATE_SIZE);
++      if (state.alloc_size == 0)
++         break;
++
++      ASSERT(state.map != NULL);
++      ASSERT(state.offset >= 0 && state.offset + STATE_SIZE <= POOL_SIZE);
++      ASSERT(state.offset % STATE_SIZE == 0);
++      ASSERT(p_atomic_inc_return(&job->used[state.offset / STATE_SIZE]) == 1);
++      memset(state.map, 1, STATE_SIZE);
++      job->count++;
++   }
++
++   /* It stays that way, also for states of other sizes. */
++   ASSERT(anv_state_pool_alloc(job->pool, STATE_SIZE, 64).alloc_size == 0);
++   ASSERT(anv_state_pool_alloc(job->pool, 65536, 64).alloc_size == 0);
++
++   return NULL;
++}
++
++void state_pool_full_test(void);
++
++void state_pool_full_test(void)
++{
++   for (unsigned run = 0; run < 64; run++) {
++      struct anv_physical_device physical_device = {
++         .use_softpin = true,
++      };
++      struct anv_device device = {};
++      struct anv_state_pool pool;
++      static uint32_t used[POOL_SIZE / STATE_SIZE];
++      struct job jobs[NUM_THREADS] = {};
++
++      memset(used, 0, sizeof(used));
++      anv_device_set_physical(&device, &physical_device);
++      pthread_mutex_init(&device.mutex, NULL);
++      anv_bo_cache_init(&device.bo_cache, &device);
++      ASSERT(anv_state_pool_init(&pool, &device, "test", 4096, 0,
++                                 POOL_SIZE, 4096) == VK_SUCCESS);
++
++      for (unsigned i = 0; i < NUM_THREADS; i++) {
++         jobs[i].pool = &pool;
++         jobs[i].used = used;
++         pthread_create(&jobs[i].thread, NULL, alloc_states, &jobs[i]);
++      }
++
++      uint32_t count = 0;
++      for (unsigned i = 0; i < NUM_THREADS; i++) {
++         pthread_join(jobs[i].thread, NULL);
++         count += jobs[i].count;
++      }
++
++      /* Next to nothing is wasted: threads that wait for space may make the
++       * pool look full a few blocks early.
++       */
++      ASSERT(count >= POOL_SIZE / STATE_SIZE / 2);
++
++      /* Streams go on with the fallback and remember it. */
++      struct anv_state_stream stream;
++      pool.fallback = (struct anv_state) {
++         .offset = 0, .alloc_size = 4096,
++         .map = anv_block_pool_map(&pool.block_pool, 0, 4096),
++      };
++      anv_state_stream_init(&stream, &pool, 4096);
++      ASSERT(!stream.failed);
++      ASSERT(anv_state_stream_alloc(&stream, 128, 64).map == pool.fallback.map);
++      ASSERT(stream.failed);
++      anv_state_stream_finish(&stream);
++
++      anv_state_pool_finish(&pool);
++      anv_bo_cache_finish(&device.bo_cache);
++      pthread_mutex_destroy(&device.mutex);
++   }
++}
+diff --git a/src/intel/vulkan_hasvk/tests/state_pool_no_free.c b/src/intel/vulkan_hasvk/tests/state_pool_no_free.c
+index e8bbb74..79588ec 100644
+--- a/src/intel/vulkan_hasvk/tests/state_pool_no_free.c
++++ b/src/intel/vulkan_hasvk/tests/state_pool_no_free.c
+@@ -62,7 +62,7 @@ static void run_test()
+    anv_device_set_physical(&device, &physical_device);
+    pthread_mutex_init(&device.mutex, NULL);
+    anv_bo_cache_init(&device.bo_cache, &device);
+-   anv_state_pool_init(&state_pool, &device, "test", 4096, 0, 64);
++   anv_state_pool_init(&state_pool, &device, "test", 4096, 0, BLOCK_POOL_MEMFD_SIZE, 64);
+ 
+    pthread_barrier_init(&barrier, NULL, NUM_THREADS);
+ 
+diff --git a/src/intel/vulkan_hasvk/tests/state_pool_padding.c b/src/intel/vulkan_hasvk/tests/state_pool_padding.c
+index 72754e3..3917461 100644
+--- a/src/intel/vulkan_hasvk/tests/state_pool_padding.c
++++ b/src/intel/vulkan_hasvk/tests/state_pool_padding.c
+@@ -37,7 +37,7 @@ void state_pool_padding_test(void)
+    anv_device_set_physical(&device, &physical_device);
+    pthread_mutex_init(&device.mutex, NULL);
+    anv_bo_cache_init(&device.bo_cache, &device);
+-   anv_state_pool_init(&state_pool, &device, "test", 4096, 0, 4096);
++   anv_state_pool_init(&state_pool, &device, "test", 4096, 0, BLOCK_POOL_MEMFD_SIZE, 4096);
+ 
+    /* Get the size of the underlying block_pool */
+    struct anv_block_pool *bp = &state_pool.block_pool;

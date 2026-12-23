@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 08:17:32 -0700
+Subject: [PATCH] intel/dev: device info from the PCI ID and revision alone
+
+For drivers over a kernel interface that can't be asked for the topology.
+On Haswell the ID says it all.
+---
+ src/intel/dev/intel_device_info.c | 29 +++++++++++++++++++++++++++++
+ src/intel/dev/intel_device_info.h |  2 ++
+ 2 files changed, 31 insertions(+)
+
+diff --git a/src/intel/dev/intel_device_info.c b/src/intel/dev/intel_device_info.c
+index 7ecc2c7..1500382 100644
+--- a/src/intel/dev/intel_device_info.c
++++ b/src/intel/dev/intel_device_info.c
+@@ -2080,6 +2080,35 @@ intel_device_info_calc_engine_prefetch(const struct intel_device_info *devinfo,
+    return 512;
+ }
+ 
++/* For kernel drivers that we don't know: what depends on the kernel is left to
++ * the caller, except for what follows from the PCI ID.
++ */
++bool
++intel_get_device_info_from_pci_info(int pci_id, int pci_revision_id,
++                                    struct intel_device_info *devinfo)
++{
++   if (!intel_device_info_init_common(pci_id, false, devinfo))
++      return false;
++
++   devinfo->pci_device_id = pci_id;
++   devinfo->pci_revision_id = pci_revision_id;
++   devinfo->revision = pci_revision_id;
++   devinfo->mem_alignment = 4096;
++   devinfo->subslice_total = MAX2(devinfo->subslice_total, 1);
++
++   init_max_scratch_ids(devinfo);
++
++   for (enum intel_engine_class engine = INTEL_ENGINE_CLASS_RENDER;
++        engine < ARRAY_SIZE(devinfo->engine_class_prefetch); engine++)
++      devinfo->engine_class_prefetch[engine] =
++            intel_device_info_calc_engine_prefetch(devinfo, engine);
++
++   intel_device_info_init_was(devinfo);
++   intel_device_info_apply_workarounds(devinfo);
++
++   return true;
++}
++
+ static void
+ intel_device_info_update_after_hwconfig(struct intel_device_info *devinfo)
+ {
+diff --git a/src/intel/dev/intel_device_info.h b/src/intel/dev/intel_device_info.h
+index 6cfac9c..992bd60 100644
+--- a/src/intel/dev/intel_device_info.h
++++ b/src/intel/dev/intel_device_info.h
+@@ -188,6 +188,8 @@ intel_vram_all_mappable(const struct intel_device_info *devinfo)
+ bool intel_get_device_info_from_fd(int fh, struct intel_device_info *devinfo, int min_ver, int max_ver);
+ bool intel_get_device_info_from_pci_id(int pci_id,
+                                        struct intel_device_info *devinfo);
++bool intel_get_device_info_from_pci_info(int pci_id, int pci_revision_id,
++                                         struct intel_device_info *devinfo);
+ bool intel_get_device_info_for_build(int pci_id,
+                                      struct intel_device_info *devinfo);
+ 

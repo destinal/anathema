@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 08:16:52 -0700
+Subject: [PATCH] hasvk: bypass L3 for 64 and 128-bit typed storage surfaces on
+ Haswell
+
+A compute shader that samples an image (texelFetch) and then writes the
+same texels through a storage image loses the writes when the image has 64
+or 128-bit texels. Every texel keeps its old value. 32-bit formats and
+images that the shader doesn't sample are not affected.
+
+Reproducer, with the image in GENERAL layout, one 8x8x1 workgroup:
+
+   vec4 a = texelFetch(tex_a, p, 0);
+   vec4 w = texelFetch(tex_w, p, 0);     /* the image img_w writes */
+   imageStore(img_w, p, w * 0.5 + a.yxwz * 0.5);
+
+Measured on HD 4600 (8086:0412, rev 06):
+
+   format of w   result
+   r32f, r32ui   written
+   rgba8         written
+   rgba16f       lost, at 8x8, 16x16 and 64x64
+   rgba32f       lost, at 8x8, 16x16 and 64x64
+
+The same shader binary writes correctly if tex_w or img_w is bound to
+another image. A full memory barrier after the dispatch, reading back twice
+and evicting the caches in between change nothing, so the data never
+reaches memory. With L3 off in MOCS for all surfaces the writes land. It is
+enough to do that for the storage surface: the sampled one can stay in L3.
+
+The cause as far as it was observed is the L3; no text in the PRM or
+known workaround was found for it (not searched exhaustively). Ivy Bridge
+was not tested.
+---
+ src/intel/vulkan_hasvk/anv_image.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_image.c b/src/intel/vulkan_hasvk/anv_image.c
+index d91b900..7ac4a92 100644
+--- a/src/intel/vulkan_hasvk/anv_image.c
++++ b/src/intel/vulkan_hasvk/anv_image.c
+@@ -2346,7 +2346,15 @@ anv_image_fill_surface_state(struct anv_device *device,
+                           .aux_address = anv_address_physical(device->info, aux_address),
+                           .clear_address = anv_address_physical(device->info, clear_address),
+                           .use_clear_address = !anv_address_is_null(clear_address),
+-                          .mocs = anv_mocs(device, state_inout->address.bo,
++                          /* On Haswell typed writes of 64 and 128-bit texels are lost
++                           * where the sampler has brought the same lines into L3, so
++                           * storage surfaces of those formats bypass L3 (but
++                           * not the last level cache).
++                           */
++                          .mocs = device->info->verx10 == 75 &&
++                                  view_usage == ISL_SURF_USAGE_STORAGE_BIT &&
++                                  isl_format_get_layout(view.format)->bpb >= 64 ?
++                                  2 << 1 : anv_mocs(device, state_inout->address.bo,
+                                            view_usage),
+                           .x_offset_sa = tile_x_sa,
+                           .y_offset_sa = tile_y_sa);

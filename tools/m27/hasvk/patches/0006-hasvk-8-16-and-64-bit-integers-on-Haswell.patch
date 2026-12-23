@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 08:17:26 -0700
+Subject: [PATCH] hasvk: 8, 16 and 64-bit integers on Haswell
+
+The compiler lowers them already.  Push constants and shader inputs and
+outputs stay without small types, floats without 16 and 64 bits.
+---
+ src/intel/vulkan_hasvk/anv_device.c | 18 +++++++++---------
+ 1 file changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 8338076..beca4bd 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -171,8 +171,8 @@ get_device_extensions(const struct anv_physical_device *device,
+       (device->sync_syncobj_type.features & VK_SYNC_FEATURE_CPU_WAIT) != 0;
+ 
+    *ext = (struct vk_device_extension_table) {
+-      .KHR_8bit_storage                      = device->info.ver >= 8,
+-      .KHR_16bit_storage                     = device->info.ver >= 8 && !device->instance->drirc.performance.no_16bit,
++      .KHR_8bit_storage                      = device->info.verx10 >= 75,
++      .KHR_16bit_storage                     = device->info.verx10 >= 75 && !device->instance->drirc.performance.no_16bit,
+       .KHR_bind_memory2                      = true,
+       .KHR_buffer_device_address             = device->has_a64_buffer_access || device->has_a32_window,
+       .KHR_calibrated_timestamps             = device->has_reg_timestamp,
+@@ -385,15 +385,15 @@ get_features(const struct anv_physical_device *pdevice,
+       .shaderCullDistance                       = true,
+       .shaderFloat64                            = pdevice->info.ver >= 8 &&
+                                                   pdevice->info.has_64bit_float,
+-      .shaderInt64                              = pdevice->info.ver >= 8,
+-      .shaderInt16                              = pdevice->info.ver >= 8,
++      .shaderInt64                              = pdevice->info.ver >= 8 || pdevice->has_a32_window,
++      .shaderInt16                              = pdevice->info.verx10 >= 75,
+       .shaderResourceMinLod                     = false,
+       .variableMultisampleRate                  = true,
+       .inheritedQueries                         = true,
+ 
+       /* Vulkan 1.1 */
+-      .storageBuffer16BitAccess            = pdevice->info.ver >= 8 && !pdevice->instance->drirc.performance.no_16bit,
+-      .uniformAndStorageBuffer16BitAccess  = pdevice->info.ver >= 8 && !pdevice->instance->drirc.performance.no_16bit,
++      .storageBuffer16BitAccess            = pdevice->info.verx10 >= 75 && !pdevice->instance->drirc.performance.no_16bit,
++      .uniformAndStorageBuffer16BitAccess  = pdevice->info.verx10 >= 75 && !pdevice->instance->drirc.performance.no_16bit,
+       .storagePushConstant16               = pdevice->info.ver >= 8,
+       .storageInputOutput16                = false,
+       .multiview                           = true,
+@@ -408,13 +408,13 @@ get_features(const struct anv_physical_device *pdevice,
+       /* Vulkan 1.2 */
+       .samplerMirrorClampToEdge            = true,
+       .drawIndirectCount                   = true,
+-      .storageBuffer8BitAccess             = pdevice->info.ver >= 8,
+-      .uniformAndStorageBuffer8BitAccess   = pdevice->info.ver >= 8,
++      .storageBuffer8BitAccess             = pdevice->info.verx10 >= 75,
++      .uniformAndStorageBuffer8BitAccess   = pdevice->info.verx10 >= 75,
+       .storagePushConstant8                = pdevice->info.ver >= 8,
+       .shaderBufferInt64Atomics            = false,
+       .shaderSharedInt64Atomics            = false,
+       .shaderFloat16                       = pdevice->info.ver >= 8 && !pdevice->instance->drirc.performance.no_16bit,
+-      .shaderInt8                          = pdevice->info.ver >= 8,
++      .shaderInt8                          = pdevice->info.verx10 >= 75,
+ 
+       .descriptorIndexing                                 = false,
+       .shaderInputAttachmentArrayDynamicIndexing          = false,

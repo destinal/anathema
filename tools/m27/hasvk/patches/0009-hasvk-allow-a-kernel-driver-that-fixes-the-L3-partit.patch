@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 08:17:36 -0700
+Subject: [PATCH] hasvk: allow a kernel driver that fixes the L3 partitioning
+
+Where it does (physical_device->fixed_l3_config), use that split for every
+pipeline and don't write the L3 registers.  Nothing sets it yet.
+---
+ src/intel/vulkan_hasvk/anv_pipeline.c    |  4 +++-
+ src/intel/vulkan_hasvk/anv_private.h     | 10 ++++++++++
+ src/intel/vulkan_hasvk/genX_blorp_exec.c |  2 +-
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c |  5 +++++
+ src/intel/vulkan_hasvk/genX_gpu_memcpy.c |  5 +++--
+ src/intel/vulkan_hasvk/genX_state.c      |  5 +++++
+ 6 files changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index f92fae1..c19d1e0 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -1806,7 +1806,9 @@ anv_pipeline_setup_l3_config(struct anv_pipeline *pipeline, bool needs_slm)
+    const struct intel_l3_weights w =
+       intel_get_default_l3_weights(devinfo, true, needs_slm);
+ 
+-   pipeline->l3_config = intel_get_l3_config(devinfo, w);
++   pipeline->l3_config = pipeline->device->physical->fixed_l3_config ?
++                         pipeline->device->physical->fixed_l3_config :
++                         intel_get_l3_config(devinfo, w);
+ }
+ 
+ static VkResult
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 3644b56..9da0e10 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -876,6 +876,9 @@ struct anv_physical_device {
+     bool                                        use_relocations;
+     bool                                        use_softpin;
+ 
++    /** The one L3 partitioning there is, or NULL if we choose it ourselves */
++    const struct intel_l3_config *              fixed_l3_config;
++
+     /** Addresses used with softpin, see "anv Virtual Memory Layout" */
+     struct {
+        struct anv_va_range                      general_state_pool;
+@@ -1117,6 +1120,13 @@ anv_use_relocations(const struct anv_physical_device *pdevice)
+ #endif
+ }
+ 
++static inline const struct intel_l3_config *
++anv_get_default_l3_config(const struct anv_physical_device *pdevice)
++{
++   return pdevice->fixed_l3_config ? pdevice->fixed_l3_config :
++          intel_get_default_l3_config(&pdevice->info);
++}
++
+ static inline struct anv_state_pool *
+ anv_binding_table_pool(struct anv_device *device)
+ {
+diff --git a/src/intel/vulkan_hasvk/genX_blorp_exec.c b/src/intel/vulkan_hasvk/genX_blorp_exec.c
+index 136cdf7..be779ae 100644
+--- a/src/intel/vulkan_hasvk/genX_blorp_exec.c
++++ b/src/intel/vulkan_hasvk/genX_blorp_exec.c
+@@ -317,7 +317,7 @@ genX(blorp_exec)(struct blorp_batch *batch,
+ 
+    if (!cmd_buffer->state.current_l3_config) {
+       const struct intel_l3_config *cfg =
+-         intel_get_default_l3_config(cmd_buffer->device->info);
++         anv_get_default_l3_config(cmd_buffer->device->physical);
+       genX(cmd_buffer_config_l3)(cmd_buffer, cfg);
+    }
+ 
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index bf239d5..95a957e 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -1646,6 +1646,11 @@ genX(cmd_buffer_config_l3)(struct anv_cmd_buffer *cmd_buffer,
+    if (cfg == cmd_buffer->state.current_l3_config)
+       return;
+ 
++   if (cmd_buffer->device->physical->fixed_l3_config) {
++      cmd_buffer->state.current_l3_config = cfg;
++      return;
++   }
++
+    if (INTEL_DEBUG(DEBUG_L3)) {
+       mesa_logd("L3 config transition: ");
+       intel_dump_l3_config(cfg, stderr);
+diff --git a/src/intel/vulkan_hasvk/genX_gpu_memcpy.c b/src/intel/vulkan_hasvk/genX_gpu_memcpy.c
+index 521abc5..313886d 100644
+--- a/src/intel/vulkan_hasvk/genX_gpu_memcpy.c
++++ b/src/intel/vulkan_hasvk/genX_gpu_memcpy.c
+@@ -226,7 +226,8 @@ genX(emit_so_memcpy_init)(struct anv_memcpy_state *state,
+    state->batch = batch;
+    state->device = device;
+ 
+-   const struct intel_l3_config *cfg = intel_get_default_l3_config(device->info);
++   const struct intel_l3_config *cfg =
++      anv_get_default_l3_config(device->physical);
+    genX(emit_l3_config)(batch, device, cfg);
+ 
+    anv_batch_emit(batch, GENX(PIPELINE_SELECT), ps) {
+@@ -277,7 +278,7 @@ genX(cmd_buffer_so_memcpy)(struct anv_cmd_buffer *cmd_buffer,
+ 
+    if (!cmd_buffer->state.current_l3_config) {
+       const struct intel_l3_config *cfg =
+-         intel_get_default_l3_config(cmd_buffer->device->info);
++         anv_get_default_l3_config(cmd_buffer->device->physical);
+       genX(cmd_buffer_config_l3)(cmd_buffer, cfg);
+    }
+ 
+diff --git a/src/intel/vulkan_hasvk/genX_state.c b/src/intel/vulkan_hasvk/genX_state.c
+index 9f4c974..7321f90 100644
+--- a/src/intel/vulkan_hasvk/genX_state.c
++++ b/src/intel/vulkan_hasvk/genX_state.c
+@@ -141,6 +141,11 @@ genX(emit_l3_config)(struct anv_batch *batch,
+ {
+    UNUSED const struct intel_device_info *devinfo = device->info;
+ 
++   if (device->physical->fixed_l3_config) {
++      assert(cfg == device->physical->fixed_l3_config);
++      return;
++   }
++
+ #if GFX_VER >= 8
+ 
+ #define L3_ALLOCATION_REG GENX(L3CNTLREG)

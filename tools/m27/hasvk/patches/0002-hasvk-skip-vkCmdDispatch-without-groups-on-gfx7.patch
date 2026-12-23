@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 08:16:52 -0700
+Subject: [PATCH] hasvk: skip vkCmdDispatch() without groups on gfx7
+
+A GPGPU_WALKER with a group count of zero hangs the GPU on Haswell (seen on
+HD 4600, 8086:0412).  vkCmdDispatchIndirect() already predicates the walker
+for this case, the direct path sent it as it was.
+---
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index ef6fd44..7e29d78 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -4616,6 +4616,13 @@ void genX(CmdDispatchBase)(
+    struct anv_compute_pipeline *pipeline = cmd_buffer->state.compute.pipeline;
+    const struct elk_cs_prog_data *prog_data = get_cs_prog_data(pipeline);
+ 
++   /* Haswell's GPGPU_WALKER hangs if there is nothing to do.
++    * (vkCmdDispatchIndirect() has a predicate for that.)
++    */
++   if (GFX_VER == 7 &&
++       (groupCountX == 0 || groupCountY == 0 || groupCountZ == 0))
++      return;
++
+    anv_cmd_buffer_push_base_group_id(cmd_buffer, baseGroupX,
+                                      baseGroupY, baseGroupZ);
+ 

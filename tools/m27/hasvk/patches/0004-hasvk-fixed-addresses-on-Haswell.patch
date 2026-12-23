@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 08:17:16 -0700
+Subject: [PATCH] hasvk: fixed addresses on Haswell
+
+Give every buffer a fixed address below 2 GiB, as hasvk does on Gen8 below
+2^48, so that Haswell needs no relocations.  Kernel drivers without
+relocations can run it, and buffer device addresses become possible.
+
+On i915 the address space is shared by everything: the bottom 256 MiB
+(scan-out) and the top 16 MiB (rings, contexts) are left alone.
+
+Not chained on Gen7.5: neither command buffers of one submission nor called
+secondaries, both need MI_BATCH_BUFFER_START written the Gen8 way.
+Ivy Bridge and Bay Trail keep relocations.
+---
+ src/intel/vulkan_hasvk/anv_device.c  | 99 ++++++++++++++++++++--------
+ src/intel/vulkan_hasvk/anv_private.h | 26 +++++---
+ 2 files changed, 87 insertions(+), 38 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index ad27d48..661505a 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -207,7 +207,7 @@ get_device_extensions(const struct anv_physical_device *device,
+       .KHR_maintenance6                      = true,
+       .KHR_multiview                         = true,
+       .KHR_performance_query =
+-         !anv_use_relocations(device) && device->perf &&
++         device->info.ver >= 8 && !anv_use_relocations(device) && device->perf &&
+          (intel_perf_has_hold_preemption(device->perf) ||
+           INTEL_DEBUG(DEBUG_NO_OACONFIG)) &&
+          device->use_call_secondary,
+@@ -763,7 +763,7 @@ get_properties_1_2(const struct anv_physical_device *pdevice,
+    else {
+       p->conformanceVersion = (VkConformanceVersion) {
+          .major = 1,
+-         .minor = pdevice->use_softpin ? 3 : 2,
++         .minor = pdevice->info.ver >= 8 && pdevice->use_softpin ? 3 : 2,
+          .subminor = 0,
+          .patch = 0,
+       };
+@@ -976,7 +976,7 @@ get_properties(const struct anv_physical_device *pdevice,
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+       .apiVersion = ANV_API_VERSION,
+ #else
+-      .apiVersion = (pdevice->use_softpin || pdevice->instance->drirc.performance.report_vk_1_3_version) ?
++      .apiVersion = ((pdevice->info.ver >= 8 && pdevice->use_softpin) || pdevice->instance->drirc.performance.report_vk_1_3_version) ?
+          ANV_API_VERSION_1_3 : ANV_API_VERSION_1_2,
+ #endif /* VK_USE_PLATFORM_ANDROID_KHR */
+       .driverVersion = vk_get_driver_version(),
+@@ -1292,23 +1292,41 @@ anv_physical_device_init_va_ranges(struct anv_physical_device *device)
+    device->va.range = (struct anv_va_range) { .addr = next, .size = size_ }; \
+    next += device->va.range.size
+ 
+-   const uint64_t GiB = 1ull << 30;
+-
+-   /* Keep the page with address zero out of the allocator. */
+-   next = 2ull << 20;
+-   VA_RANGE(general_state_pool, GiB - next);
+-   VA_RANGE(low_heap, GiB);
+-   next += GiB;
+-   VA_RANGE(dynamic_state_pool, GiB);
+-   VA_RANGE(binding_table_pool, GiB);
+-   VA_RANGE(surface_state_pool, GiB);
+-   VA_RANGE(instruction_state_pool, GiB);
+-   VA_RANGE(client_visible_heap, 4 * GiB);
+-   /* Leave the last 4GiB out of the high vma range, so that no state base
+-    * address + size can overflow 48 bits.  For more information see the
+-    * comment about Wa32bitGeneralStateOffset in anv_allocator.c
+-    */
+-   VA_RANGE(high_heap, device->gtt_size - (1ull << 32) - next);
++   if (device->supports_48bit_addresses) {
++      const uint64_t GiB = 1ull << 30;
++
++      /* Keep the page with address zero out of the allocator. */
++      next = 2ull << 20;
++      VA_RANGE(general_state_pool, GiB - next);
++      VA_RANGE(low_heap, GiB);
++      next += GiB;
++      VA_RANGE(dynamic_state_pool, GiB);
++      VA_RANGE(binding_table_pool, GiB);
++      VA_RANGE(surface_state_pool, GiB);
++      VA_RANGE(instruction_state_pool, GiB);
++      VA_RANGE(client_visible_heap, 4 * GiB);
++      /* Leave the last 4GiB out of the high vma range, so that no state base
++       * address + size can overflow 48 bits.  For more information see the
++       * comment about Wa32bitGeneralStateOffset in anv_allocator.c
++       */
++      VA_RANGE(high_heap, device->gtt_size - (1ull << 32) - next);
++   } else {
++      const uint64_t MiB = 1ull << 20;
++
++      /* i915 has a single address space for everything on this hardware.  It
++       * keeps the pictures that are being displayed in the mappable part at
++       * the bottom and its rings and contexts at the top.
++       */
++      next = 256 * MiB;
++      VA_RANGE(general_state_pool, 16 * MiB);
++      VA_RANGE(dynamic_state_pool, 128 * MiB);
++      VA_RANGE(binding_table_pool, 128 * MiB);
++      VA_RANGE(surface_state_pool, 128 * MiB);
++      VA_RANGE(instruction_state_pool, 128 * MiB);
++      VA_RANGE(low_heap, 1024 * MiB - next);
++      VA_RANGE(client_visible_heap, (1024 - 16) * MiB);
++      device->va.high_heap = (struct anv_va_range) { 0 };
++   }
+ #undef VA_RANGE
+ }
+ 
+@@ -1719,7 +1737,7 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+       goto fail_base;
+    }
+ 
+-   device->use_relocations = device->info.ver < 8 ||
++   device->use_relocations = device->info.verx10 < 75 ||
+                              device->info.platform == INTEL_PLATFORM_CHV;
+ 
+    if (!device->use_relocations &&
+@@ -1785,7 +1803,8 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+    if (result != VK_SUCCESS)
+       goto fail_base;
+ 
+-   assert(device->supports_48bit_addresses == !device->use_relocations);
++   assert(device->supports_48bit_addresses == !device->use_relocations ||
++          device->info.verx10 == 75);
+    device->use_softpin = !device->use_relocations;
+    if (device->use_softpin)
+       anv_physical_device_init_va_ranges(device);
+@@ -1803,7 +1822,11 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+    device->always_use_bindless =
+       debug_get_bool_option("HASVK_ALWAYS_BINDLESS", false);
+ 
++   /* The return jump of a called secondary is written by the GPU, which needs
++    * batch chaining (see anv_device::can_chain_batches).
++    */
+    device->use_call_secondary =
++      device->info.ver >= 8 &&
+       device->use_softpin &&
+       !debug_get_bool_option("HASVK_DISABLE_SECONDARY_CMD_BUFFER_CALLS", false);
+ 
+@@ -2583,10 +2606,14 @@ VkResult anv_CreateDevice(
+       util_vma_heap_init(&device->vma_cva,
+                          physical_device->va.client_visible_heap.addr,
+                          physical_device->va.client_visible_heap.size);
++      if (!physical_device->supports_48bit_addresses)
++         device->vma_cva.alloc_high = false;
+ 
+-      util_vma_heap_init(&device->vma_hi,
+-                         physical_device->va.high_heap.addr,
+-                         physical_device->va.high_heap.size);
++      if (physical_device->va.high_heap.size) {
++         util_vma_heap_init(&device->vma_hi,
++                            physical_device->va.high_heap.addr,
++                            physical_device->va.high_heap.size);
++      }
+    }
+ 
+    list_inithead(&device->memory_objects);
+@@ -2665,7 +2692,9 @@ VkResult anv_CreateDevice(
+                                    physical_device->va.surface_state_pool.addr,
+                                    bt_pool_offset,
+                                    physical_device->va.binding_table_pool.size,
+-                                   BINDING_TABLE_POOL_BLOCK_SIZE);
++                                   physical_device->supports_48bit_addresses ?
++                                   BINDING_TABLE_POOL_BLOCK_SIZE :
++                                   BINDING_TABLE_POOL_SMALL_BLOCK_SIZE);
+    }
+    if (result != VK_SUCCESS)
+       goto fail_surface_state_pool;
+@@ -2789,7 +2818,8 @@ VkResult anv_CreateDevice(
+    pthread_mutex_destroy(&device->mutex);
+  fail_vmas:
+    if (!anv_use_relocations(physical_device)) {
+-      util_vma_heap_finish(&device->vma_hi);
++      if (device->physical->va.high_heap.size)
++         util_vma_heap_finish(&device->vma_hi);
+       util_vma_heap_finish(&device->vma_cva);
+       util_vma_heap_finish(&device->vma_lo);
+    }
+@@ -2852,7 +2882,8 @@ void anv_DestroyDevice(
+    anv_bo_cache_finish(&device->bo_cache);
+ 
+    if (!anv_use_relocations(device->physical)) {
+-      util_vma_heap_finish(&device->vma_hi);
++      if (device->physical->va.high_heap.size)
++         util_vma_heap_finish(&device->vma_hi);
+       util_vma_heap_finish(&device->vma_cva);
+       util_vma_heap_finish(&device->vma_lo);
+    }
+@@ -2949,12 +2980,22 @@ anv_vma_alloc(struct anv_device *device,
+ 
+    assert(client_address == 0);
+ 
+-   if (!(alloc_flags & ANV_BO_ALLOC_32BIT_ADDRESS))
++   if (device->physical->va.high_heap.size &&
++       !(alloc_flags & ANV_BO_ALLOC_32BIT_ADDRESS))
+       addr = util_vma_heap_alloc(&device->vma_hi, size, align);
+ 
+    if (addr == 0)
+       addr = util_vma_heap_alloc(&device->vma_lo, size, align);
+ 
++   if (addr == 0 && !device->physical->supports_48bit_addresses) {
++      /* Take what client visible addresses need least: they start at the
++       * bottom.
++       */
++      device->vma_cva.alloc_high = true;
++      addr = util_vma_heap_alloc(&device->vma_cva, size, align);
++      device->vma_cva.alloc_high = false;
++   }
++
+ done:
+    pthread_mutex_unlock(&device->vma_mutex);
+ 
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 61efbbf..52f4758 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -140,10 +140,13 @@ struct intel_perf_query_result;
+  * to cover both binding tables (16 bit offsets) and surface states (32 bit
+  * offsets).
+  *
+- * (3) the last 4 GiB of the address space is withheld from the high
+- * heap. Various hardware units will read past the end of an object for
+- * various reasons. This healthy margin prevents reads from wrapping around
+- * 48-bit addresses.
++ * (3) with 48-bit addresses, the last 4 GiB of the address space is withheld
++ * from the high heap. Various hardware units will read past the end of an
++ * object for various reasons. This healthy margin prevents reads from
++ * wrapping around 48-bit addresses.
++ *
++ * (4) Haswell has 31-bit addresses, so its ranges are much smaller, there is
++ * no high heap and the low heap may continue in the client visible one.
+  */
+ struct anv_va_range {
+    uint64_t addr;
+@@ -163,6 +166,10 @@ anv_va_range_contains(const struct anv_va_range *range, uint64_t addr)
+ }
+ 
+ #define BINDING_TABLE_POOL_BLOCK_SIZE (65536)
++/* Every command buffer has a block, so with 31-bit addresses it has to be
++ * smaller.  It must hold the tables of all stages of one draw.
++ */
++#define BINDING_TABLE_POOL_SMALL_BLOCK_SIZE (8192)
+ 
+ /* Allowing different clear colors requires us to perform a depth resolve at
+  * the end of certain render passes. This is because while slow clears store
+@@ -431,8 +438,8 @@ anv_bo_unwrap(struct anv_bo *bo)
+ static inline bool
+ anv_bo_is_pinned(struct anv_bo *bo)
+ {
+-#if defined(GFX_VERx10) && GFX_VERx10 < 80
+-   /* Haswell and earlier never use softpin */
++#if defined(GFX_VERx10) && GFX_VERx10 < 75
++   /* Ivy Bridge and Bay Trail never use softpin */
+    assert(!(bo->flags & EXEC_OBJECT_PINNED));
+    assert(!bo->has_fixed_address);
+    return false;
+@@ -1092,8 +1099,8 @@ struct anv_device {
+ static inline bool
+ anv_use_relocations(const struct anv_physical_device *pdevice)
+ {
+-#if defined(GFX_VERx10) && GFX_VERx10 < 80
+-   /* Haswell and earlier never use softpin */
++#if defined(GFX_VERx10) && GFX_VERx10 < 75
++   /* Ivy Bridge and Bay Trail never use softpin */
+    assert(pdevice->use_relocations);
+    return true;
+ #else
+@@ -2615,7 +2622,8 @@ extern const struct vk_command_buffer_ops anv_cmd_buffer_ops;
+ static inline bool
+ anv_cmd_buffer_is_chainable(struct anv_cmd_buffer *cmd_buffer)
+ {
+-   return !anv_use_relocations(cmd_buffer->device->physical) &&
++   return cmd_buffer->device->can_chain_batches &&
++          !anv_use_relocations(cmd_buffer->device->physical) &&
+       !(cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
+ }
+ 

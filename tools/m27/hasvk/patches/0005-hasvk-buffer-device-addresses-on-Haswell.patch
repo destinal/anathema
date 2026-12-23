@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anathema <noreply@example.invalid>
+Date: Wed, 23 Dec 2026 08:17:26 -0700
+Subject: [PATCH] hasvk: buffer device addresses on Haswell
+
+Haswell's data port has no messages with 64-bit addresses.  With fixed
+addresses everything whose address a shader can get lies in one range of
+less than 1 GiB, which one raw buffer surface can cover.  So global loads,
+stores and atomics become SSBO ones on that surface, which gets an entry in
+the binding table of the shaders that need it.
+
+Accesses outside of the range read zeros and write nothing.  Memory for
+which an application wants addresses is limited to the size of the range.
+---
+ src/intel/vulkan_hasvk/anv_device.c           |   9 +-
+ .../anv_nir_apply_pipeline_layout.c           |   4 +-
+ src/intel/vulkan_hasvk/anv_pipeline.c         | 104 ++++++++++++++++++
+ src/intel/vulkan_hasvk/anv_private.h          |   6 +
+ src/intel/vulkan_hasvk/genX_cmd_buffer.c      |  15 +++
+ 5 files changed, 134 insertions(+), 4 deletions(-)
+
+diff --git a/src/intel/vulkan_hasvk/anv_device.c b/src/intel/vulkan_hasvk/anv_device.c
+index 661505a..8338076 100644
+--- a/src/intel/vulkan_hasvk/anv_device.c
++++ b/src/intel/vulkan_hasvk/anv_device.c
+@@ -174,7 +174,7 @@ get_device_extensions(const struct anv_physical_device *device,
+       .KHR_8bit_storage                      = device->info.ver >= 8,
+       .KHR_16bit_storage                     = device->info.ver >= 8 && !device->instance->drirc.performance.no_16bit,
+       .KHR_bind_memory2                      = true,
+-      .KHR_buffer_device_address             = device->has_a64_buffer_access,
++      .KHR_buffer_device_address             = device->has_a64_buffer_access || device->has_a32_window,
+       .KHR_calibrated_timestamps             = device->has_reg_timestamp,
+       .KHR_copy_commands2                    = true,
+       .KHR_create_renderpass2                = true,
+@@ -446,7 +446,7 @@ get_features(const struct anv_physical_device *pdevice,
+       .separateDepthStencilLayouts         = true,
+       .hostQueryReset                      = true,
+       .timelineSemaphore                   = true,
+-      .bufferDeviceAddress                 = pdevice->has_a64_buffer_access,
++      .bufferDeviceAddress                 = pdevice->has_a64_buffer_access || pdevice->has_a32_window,
+       .bufferDeviceAddressCaptureReplay    = pdevice->has_a64_buffer_access,
+       .bufferDeviceAddressMultiDevice      = false,
+       .vulkanMemoryModel                   = true,
+@@ -1836,6 +1836,11 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+    device->has_a64_buffer_access = device->info.ver >= 8 &&
+                                    device->use_softpin;
+ 
++   /* Haswell has no such messages, but all its addresses that shaders can get
++    * fit into one raw buffer surface (anv_nir_lower_global_to_window).
++    */
++   device->has_a32_window = device->info.verx10 == 75 && device->use_softpin;
++
+    /* We've had bindless samplers since Ivy Bridge (forever in Vulkan terms)
+     * because it's just a matter of setting the sampler address in the sample
+     * message header.  However, we've not bothered to wire it up for vec4 so
+diff --git a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+index d1da8df..58cfbcd 100644
+--- a/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
++++ b/src/intel/vulkan_hasvk/anv_nir_apply_pipeline_layout.c
+@@ -910,7 +910,7 @@ lower_load_constant(nir_builder *b, nir_intrinsic_instr *intrin,
+                                       nir_intrinsic_base(intrin));
+ 
+    nir_def *data;
+-   if (!anv_use_relocations(state->pdevice)) {
++   if (state->pdevice->has_a64_buffer_access) {
+       unsigned load_size = intrin->def.num_components *
+                            intrin->def.bit_size / 8;
+ 
+@@ -1270,7 +1270,7 @@ anv_nir_apply_pipeline_layout(nir_shader *shader,
+       }
+    }
+ 
+-   if (state.uses_constants && anv_use_relocations(pdevice)) {
++   if (state.uses_constants && !pdevice->has_a64_buffer_access) {
+       state.constants_offset = map->surface_count;
+       map->surface_to_descriptor[map->surface_count].set =
+          ANV_DESCRIPTOR_SET_SHADER_CONSTANTS;
+diff --git a/src/intel/vulkan_hasvk/anv_pipeline.c b/src/intel/vulkan_hasvk/anv_pipeline.c
+index 573fa82..f92fae1 100644
+--- a/src/intel/vulkan_hasvk/anv_pipeline.c
++++ b/src/intel/vulkan_hasvk/anv_pipeline.c
+@@ -461,6 +461,106 @@ shared_type_info(const struct glsl_type *type, unsigned *size, unsigned *align)
+    *align = comp_size * (length == 3 ? 4 : length);
+ }
+ 
++/* Haswell's shaders have no messages with 64-bit addresses.  Client visible
++ * addresses are all in one range, no larger than a raw buffer surface can be,
++ * so memory is accessed through a surface of that range.  What isn't in it
++ * reads as zero and isn't written.
++ */
++struct lower_global_state {
++   struct anv_pipeline_bind_map *map;
++   uint64_t window_addr;
++};
++
++static bool
++lower_global_to_window(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
++{
++   const struct lower_global_state *state = data;
++   struct anv_pipeline_bind_map *map = state->map;
++   unsigned addr_src;
++
++   switch (intrin->intrinsic) {
++   case nir_intrinsic_load_global:
++   case nir_intrinsic_load_global_constant:
++   case nir_intrinsic_global_atomic:
++   case nir_intrinsic_global_atomic_swap:
++      addr_src = 0;
++      break;
++   case nir_intrinsic_store_global:
++      addr_src = 1;
++      break;
++   default:
++      return false;
++   }
++
++   if (map->surface_count == 0 ||
++       map->surface_to_descriptor[map->surface_count - 1].set !=
++       ANV_DESCRIPTOR_SET_ADDRESS_WINDOW) {
++      map->surface_to_descriptor[map->surface_count++] =
++         (struct anv_pipeline_binding) {
++            .set = ANV_DESCRIPTOR_SET_ADDRESS_WINDOW,
++         };
++   }
++
++   b->cursor = nir_before_instr(&intrin->instr);
++
++   nir_def *surface = nir_imm_int(b, map->surface_count - 1);
++   nir_def *offset = nir_iadd_imm(b, nir_u2u32(b, intrin->src[addr_src].ssa),
++                                  -(int64_t)state->window_addr);
++   nir_def *def = NULL;
++
++   switch (intrin->intrinsic) {
++   case nir_intrinsic_load_global:
++   case nir_intrinsic_load_global_constant:
++      def = nir_load_ssbo(b, intrin->def.num_components, intrin->def.bit_size,
++                          surface, offset,
++                          .access = nir_intrinsic_access(intrin),
++                          .align_mul = nir_intrinsic_align_mul(intrin),
++                          .align_offset = nir_intrinsic_align_offset(intrin));
++      break;
++   case nir_intrinsic_store_global:
++      nir_store_ssbo(b, intrin->src[0].ssa, surface, offset,
++                     .write_mask = nir_intrinsic_write_mask(intrin),
++                     .access = nir_intrinsic_access(intrin),
++                     .align_mul = nir_intrinsic_align_mul(intrin),
++                     .align_offset = nir_intrinsic_align_offset(intrin));
++      break;
++   case nir_intrinsic_global_atomic:
++      def = nir_ssbo_atomic(b, intrin->def.bit_size, surface, offset,
++                            intrin->src[1].ssa,
++                            .access = nir_intrinsic_access(intrin),
++                            .atomic_op = nir_intrinsic_atomic_op(intrin));
++      break;
++   case nir_intrinsic_global_atomic_swap:
++      def = nir_ssbo_atomic_swap(b, intrin->def.bit_size, surface, offset,
++                                 intrin->src[1].ssa, intrin->src[2].ssa,
++                                 .access = nir_intrinsic_access(intrin),
++                                 .atomic_op = nir_intrinsic_atomic_op(intrin));
++      break;
++   default:
++      UNREACHABLE("checked above");
++   }
++
++   if (def)
++      nir_def_rewrite_uses(&intrin->def, def);
++   nir_instr_remove(&intrin->instr);
++
++   return true;
++}
++
++static bool
++anv_nir_lower_global_to_window(nir_shader *nir,
++                               const struct anv_physical_device *pdevice,
++                               struct anv_pipeline_bind_map *map)
++{
++   struct lower_global_state state = {
++      .map = map,
++      .window_addr = pdevice->va.client_visible_heap.addr,
++   };
++
++   return nir_shader_intrinsics_pass(nir, lower_global_to_window,
++                                     nir_metadata_control_flow, &state);
++}
++
+ static void
+ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+                        void *mem_ctx,
+@@ -508,6 +608,10 @@ anv_pipeline_lower_nir(struct anv_pipeline *pipeline,
+               pdevice, stage->key.base.robust_flags,
+               layout, &stage->bind_map);
+ 
++   if (pdevice->has_a32_window)
++      NIR_PASS(_, nir, anv_nir_lower_global_to_window, pdevice,
++               &stage->bind_map);
++
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo,
+             anv_nir_ubo_addr_format(pdevice, stage->key.base.robust_flags));
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
+diff --git a/src/intel/vulkan_hasvk/anv_private.h b/src/intel/vulkan_hasvk/anv_private.h
+index 52f4758..3644b56 100644
+--- a/src/intel/vulkan_hasvk/anv_private.h
++++ b/src/intel/vulkan_hasvk/anv_private.h
+@@ -890,6 +890,11 @@ struct anv_physical_device {
+     bool                                        always_use_bindless;
+     bool                                        use_call_secondary;
+ 
++    /** True if client visible addresses are accessed through a surface that
++     * covers all of them: ANV_DESCRIPTOR_SET_ADDRESS_WINDOW
++     */
++    bool                                        has_a32_window;
++
+     /** True if we can access buffers using A64 messages */
+     bool                                        has_a64_buffer_access;
+     /** True if we can use bindless access for samplers */
+@@ -1883,6 +1888,7 @@ anv_descriptor_set_write_template(struct anv_device *device,
+                                   const struct vk_descriptor_update_template *template,
+                                   const void *data);
+ 
++#define ANV_DESCRIPTOR_SET_ADDRESS_WINDOW   (UINT8_MAX - 6)
+ #define ANV_DESCRIPTOR_SET_NULL             (UINT8_MAX - 5)
+ #define ANV_DESCRIPTOR_SET_PUSH_CONSTANTS   (UINT8_MAX - 4)
+ #define ANV_DESCRIPTOR_SET_DESCRIPTORS      (UINT8_MAX - 3)
+diff --git a/src/intel/vulkan_hasvk/genX_cmd_buffer.c b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+index b3ed6e0..bf239d5 100644
+--- a/src/intel/vulkan_hasvk/genX_cmd_buffer.c
++++ b/src/intel/vulkan_hasvk/genX_cmd_buffer.c
+@@ -2186,6 +2186,21 @@ emit_binding_table(struct anv_cmd_buffer *cmd_buffer,
+          bt_map[s] = surface_state.offset + state_offset;
+          break;
+ 
++      case ANV_DESCRIPTOR_SET_ADDRESS_WINDOW: {
++         const struct anv_va_range *window =
++            &cmd_buffer->device->physical->va.client_visible_heap;
++
++         surface_state = anv_cmd_buffer_alloc_surface_state(cmd_buffer);
++         anv_fill_buffer_surface_state(cmd_buffer->device, surface_state,
++                                       ISL_FORMAT_RAW, ISL_SWIZZLE_IDENTITY,
++                                       ISL_SURF_USAGE_STORAGE_BIT,
++                                       anv_address_from_u64(cmd_buffer->device->info,
++                                                            window->addr),
++                                       window->size, 1);
++         bt_map[s] = surface_state.offset + state_offset;
++         break;
++      }
++
+       case ANV_DESCRIPTOR_SET_SHADER_CONSTANTS: {
+          struct anv_state surface_state =
+             anv_cmd_buffer_alloc_surface_state(cmd_buffer);
