@@ -4153,6 +4153,7 @@ mod string_bridge_tests {
             name: "t",
             eh_sect: [0; 4],
             tlv_sect: [0; 2],
+            swdoors: vec![],
             variadic_sel: vec![],
             targets: vec![],
             generic: vec![],

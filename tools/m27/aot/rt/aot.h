@@ -76,6 +76,8 @@ int aot_eh_unwind(cpu_t *c, u64 key);
  * caller's return site is one too: Go's gogo sets lr. */
 #define AOT_JUMP 1ull
 #define CJMP(c) (((u64 *)(c))[-2])
+/* set while aot_swlayout.c asks a value witness of the program what its own rule is: aot_swhook.c stays out of that call */
+#define CTRY(c) (((u64 *)(c))[-3])
 #define AOT_RESUME 0xffffffffu
 /* key: the call's address - image base, bit 0 set when the site has no landing pad; ret: its return site.
  * 1: land on the pad, 2: go on at the return site, 0: return. */
