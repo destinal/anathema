@@ -15,7 +15,7 @@
     {"kext": "AnathemaUSBMap", "id": "net.summyt.anathema.usbmap", "ship": "always", "for": "USB ports", "tested": "pc"},
     {"kext": "AnathemaEM", "id": "net.summyt.anathema.em", "ship": "always", "net": true, "for": "Intel gigabit Ethernet: 82540EM to I219, I210, I350", "tested": "pc"},
     {"kext": "AnathemaIGC", "id": "net.summyt.anathema.igc", "ship": "always", "net": true, "for": "Intel 2.5 gigabit Ethernet: I225, I226", "tested": "model"},
-    {"kext": "AnathemaRE", "id": "net.summyt.anathema.re", "ship": "always", "net": true, "for": "Realtek gigabit Ethernet: RTL8111, RTL8168", "tested": "model"},
+    {"kext": "AnathemaRE", "id": "net.summyt.anathema.re", "ship": "always", "net": true, "for": "Realtek gigabit Ethernet: RTL8111, RTL8168", "tested": "pc"},
     {"kext": "AnathemaRGE", "id": "net.summyt.anathema.rge", "ship": "always", "net": true, "for": "Realtek 2.5 and 5 gigabit Ethernet: RTL8125, RTL8126", "tested": "pc"},
     {"kext": "AnathemaALC", "id": "net.summyt.anathema.alc", "ship": "always", "net": true, "for": "Killer E2200 to E2500 and Atheros AR816x, AR817x Ethernet", "tested": "model", "new": true},
     {"kext": "AnathemaBGE", "id": "net.summyt.anathema.bge", "ship": "always", "net": true, "for": "Broadcom gigabit Ethernet: BCM57765 family", "tested": "model", "new": true},
