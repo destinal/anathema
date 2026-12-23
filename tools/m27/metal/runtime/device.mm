@@ -388,7 +388,7 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 	return (l.framebufferColorSampleCounts & l.framebufferDepthSampleCounts & n) != 0;
 }
 - (BOOL)supportsRaytracing { return NO; }
-- (BOOL)supportsFunctionPointers { return NO; }
+- (BOOL)supportsFunctionPointers { return YES; } // in kernels (fntables.cpp); render pipelines have none yet
 - (BOOL)supportsDynamicLibraries { return NO; }
 - (BOOL)supports32BitFloatFiltering { return NO; }
 - (BOOL)supports32BitMSAA { return NO; }

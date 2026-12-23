@@ -43,12 +43,12 @@ else
 	LLVMF="-I${LLVM_INC:?LLVM_INC=<a folder with only llvm/ and llvm-c/ headers>}" # compile check only
 fi
 objs=()
-for s in spvbuilder translate passes cfg insts intrinsics air_intrinsics simd graphics textures; do
+for s in spvbuilder translate passes cfg insts intrinsics air_intrinsics simd graphics textures fntables; do
 	clang++ $CXXF $LLVMF -c "$here/air2spv/$s.cpp" -o "$OUT/obj/$s.o" &
 	objs+=("$OUT/obj/$s.o")
 	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n
 done
-for s in calltimes twin vk object device buffer argenc pipeline queue sync reflection formats astc texture render; do
+for s in calltimes twin vk object device buffer argenc pipeline queue sync reflection formats astc texture fntable render; do
 	clang++ -x objective-c++ -fobjc-arc $CXXF -c "$here/runtime/$s.mm" -o "$OUT/obj/$s.o" &
 	objs+=("$OUT/obj/$s.o")
 	[ "$(jobs -r | wc -l)" -ge "${JOBS:-8}" ] && wait -n
@@ -91,7 +91,7 @@ $LD -execute -o "$OUT/mtldevs" "$OUT/obj/mtldevs.o" -framework Foundation -frame
 clang $T -O2 -fobjc-arc -Wall -c "$here/harness/sevtest.m" -o "$OUT/obj/sevtest.o"
 $LD -execute -o "$OUT/sevtest" "$OUT/obj/sevtest.o" -framework Foundation -framework Metal -framework QuartzCore -lobjc -lSystem
 clang++ $CXXF $LLVMF -x objective-c++ -fobjc-arc -c "$here/harness/mlscan.mm" -o "$OUT/obj/mlscan.o"
-AIRO=(); for s in spvbuilder translate passes cfg insts intrinsics air_intrinsics simd graphics textures; do AIRO+=("$OUT/obj/$s.o"); done
+AIRO=(); for s in spvbuilder translate passes cfg insts intrinsics air_intrinsics simd graphics textures fntables; do AIRO+=("$OUT/obj/$s.o"); done
 $LD -execute -o "$OUT/mlscan" "$OUT/obj/mlscan.o" "${AIRO[@]}" -L"$("$LLVM_MACOS/bin/llvm-config" --libdir)" $LLVMLIBS $LLVMSYS -framework Foundation -framework Metal -lobjc -lc++ -lSystem
 for p in mtlref mtlref_tex mtlref_draw mtlref_comp mtlref_ci; do clang $T -O1 -fobjc-arc -c "$here/harness/$p.m" -o "$OUT/obj/$p.o"; done
 $LD -execute -o "$OUT/mtlref" "$OUT"/obj/mtlref.o "$OUT"/obj/mtlref_{tex,draw,comp,ci}.o -framework Foundation -framework Metal -framework CoreImage -framework CoreGraphics -framework CoreVideo -lobjc -lSystem

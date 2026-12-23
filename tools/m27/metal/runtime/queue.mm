@@ -9,6 +9,7 @@
 // host waits for events) and a serial completion queue (completion in commit order, R4.6.22); scheduled handlers
 // run on a queue of their own so they can call back into Metal (R4.6.23).
 #import "runtime.h"
+#import "fntable.h"
 #include <thread>
 #include <mach/mach_time.h>
 #include <condition_variable>
@@ -122,6 +123,11 @@ struct AnaSlot {
 	_slots[i].addr = b ? b.gpuAddress + offset : 0;
 	_slots[i].len = b && offset <= b.length ? (uint32_t)std::min<uint64_t>(UINT32_MAX, b.length - offset) : 0;
 	if (b) [_cb keepBuffer:b];
+}
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i { [self setBuffer:((AnaFunctionTable *)t).buffer offset:0 atIndex:i]; }
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained *)t withBufferRange:(NSRange)r
+{
+	for (NSUInteger k = 0; k < r.length; k++) [self setVisibleFunctionTable:t[k] atBufferIndex:r.location + k];
 }
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)s atIndex:(NSUInteger)i
 {
