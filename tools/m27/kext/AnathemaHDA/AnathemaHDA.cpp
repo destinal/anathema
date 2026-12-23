@@ -3,6 +3,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/audio/IOAudioBlitterLibDispatch.h>
 #include <kern/clock.h>
+#include "../shared/pci_quiet.h"
 
 OSDefineMetaClassAndStructors(AnathemaHDADevice, IOAudioDevice)
 OSDefineMetaClassAndStructors(AnathemaHDAEngine, IOAudioEngine)
@@ -731,7 +732,10 @@ void AnathemaHDADevice::stop(IOService *provider)
 	if (regs) {
 		w8(HDA_CORBCTL, 0);
 		w8(HDA_RIRBCTL, 0);
+		// free() gives the rings back: their DMA engines stop at the end of what they are doing
+		WAIT_FOR(!((r8(HDA_CORBCTL) & HDA_CORBCTL_CORBRUN) | (r8(HDA_RIRBCTL) & HDA_RIRBCTL_RIRBDMAEN)));
 	}
+	anaPCIQuiet(pci);
 }
 
 void AnathemaHDADevice::free()
