@@ -30,6 +30,9 @@ pub enum Arg {
     OneOf(Vec<Vec<Piece>>),
     /// a type of unknown layout
     Unknown(String),
+    /// a type its library's public interface doesn't mark @frozen, or doesn't show at all: an address, unless the calls say
+    /// otherwise
+    Address(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +189,19 @@ fn named(name: &str, args: &[crate::swift_demangle::P]) -> Lay {
     if l == "?" { Lay::Unknown(name.into()) } else { letters(l) }
 }
 
+/// The type that makes `t` an address only because nothing says it is @frozen.
+fn guessed(t: &N) -> Option<String> {
+    let name = match t {
+        N::Bound(n, args) if path(n) == "Swift.Optional" && args.len() == 1 => return guessed(&args[0]),
+        N::Bound(n, _) if !matches!(**n, N::Nominal('C', ..)) => path(n),
+        N::Nominal(k, ..) if *k != 'C' => path(t),
+        _ => return None,
+    };
+    let unlisted = db::TYPES.binary_search_by(|e| e.0.cmp(&name)).is_err();
+    let resilient = name.split_once('.').is_some_and(|(m, _)| m != "Swift" && db::RESILIENT.binary_search(&m).is_ok());
+    (unlisted && resilient).then_some(name)
+}
+
 /// The pieces a known layout is passed in.
 fn explode(l: Lay) -> Arg2 {
     let fields = match l {
@@ -228,6 +244,7 @@ fn param(t: &N, out: &mut Vec<Arg>) {
             t => out.push(Arg::Unknown(format!("type of {t:?}"))),
         },
         t => match explode(lay(t)) {
+            Ok(v) if v == [(8, false)] && guessed(t).is_some() => out.push(Arg::Address(guessed(t).unwrap())),
             Ok(v) => out.extend(v.into_iter().map(Arg::Is)),
             Err(a) => out.push(a),
         },
@@ -398,6 +415,7 @@ impl Solve<'_> {
             }
             Some(Arg::Is(p)) => self.with(at, &[*p], &mut found),
             Some(Arg::OneOf(v)) => v.iter().for_each(|v| self.with(at, v, &mut found)),
+            Some(Arg::Address(_)) => self.with(at, &[(8, false)], &mut found),
             Some(Arg::Unknown(_)) => self.any(at, 4, vec![], &mut found),
         }
         self.memo.insert(at, found.clone());
@@ -477,35 +495,66 @@ pub fn from_name(sig: &Sig) -> Answer {
                 Arg::Is(p) => (few(&[*p]), 1 - few(&[*p])),
                 Arg::OneOf(v) => (v.iter().map(|v| few(v)).max().unwrap_or(0), v.iter().map(|v| v.len() - few(v)).max().unwrap_or(0)),
                 Arg::Unknown(_) => (4, 4),
+                Arg::Address(_) => (1, 0),
             };
             n += i;
             fp += f;
         }
         return if n <= 8 && fp <= 8 { Answer::Plain } else { Answer::Open(unknown) };
     }
+    let l = named_layout(sig).0;
+    if plain(&l) { Answer::Plain } else { Answer::Packed(l) }
+}
+
+/// The layout when every type is known, and how many of its entries are the tail.
+fn named_layout(sig: &Sig) -> (Layout, usize) {
     // a method that may or may not change its struct: the struct's pieces come last, and reading them does no harm
     let args = sig.args.iter().flat_map(|a| if let Arg::OneOf(v) = a { v[0].iter().map(|p| Arg::Is(*p)).collect() } else { vec![a.clone()] }).collect();
     let sig = Sig { args, tail: sig.tail };
-    let l = Solve { sig: &sig, st: None, merged: false, memo: HashMap::new() }.rest((0, 0, 0, 0, 0)).pop_first().unwrap().0;
-    if plain(&l) { Answer::Plain } else { Answer::Packed(l) }
+    let l = Solve { sig: &sig, st: None, merged: false, memo: HashMap::new() }.rest((0, 0, 0, 0, 0)).pop_first().unwrap();
+    l
+}
+
+/// The caller stores a narrow value among the arguments where the layout has none that narrow: the layout is wrong. Wider
+/// stores say nothing, a caller may keep something of its own there.
+fn refuted((l, tail): &(Layout, usize), st: &[Store]) -> bool {
+    let args: Vec<_> = l[..l.len() - tail].iter().filter(|e| e.1 < REG).collect();
+    let end = args.iter().map(|e| e.1 + e.2).max().unwrap_or(0).next_multiple_of(8);
+    st.iter().any(|s| s.size < 8 && s.off < end && !args.iter().any(|e| s.off <= e.1 && e.1 + e.2 <= s.off + s.size))
 }
 
 /// What the name and the stores before its calls say together.
 pub fn from_calls(sig: &Sig, sites: &[Site]) -> Answer {
     let mut all: Option<Layout> = None;
-    let open = match from_name(sig) {
-        Answer::Open(v) => Answer::Open(v),
-        a => return a,
+    let guesses = || sig.args.iter().filter_map(|a| if let Arg::Address(s) = a { Some(s.clone()) } else { None });
+    let (open, sigs) = match from_name(sig) {
+        Answer::Open(v) => (Answer::Open(v), vec![sig.clone()]),
+        a => {
+            let l = named_layout(sig);
+            if !sites.iter().any(|s| refuted(&l, &s.stores)) {
+                return a;
+            }
+            // one type taken for an address isn't one (ActivityKit's ActivityProtectionType is a byte)
+            let without = |i: usize| {
+                let mut sig = sig.clone();
+                let Arg::Address(s) = &sig.args[i] else { return None };
+                sig.args[i] = Arg::Unknown(s.clone());
+                Some(sig)
+            };
+            (Answer::Open(guesses().collect()), (0..sig.args.len()).filter_map(without).collect())
+        }
     };
     for st in sites {
         // one store for several arguments only where one store each explains nothing
         let mut fit = vec![];
         for merged in [false, true] {
-            let found = Solve { sig, st: Some(st), merged, memo: HashMap::new() }.rest((0, 0, 0, 0, 0));
-            if found.len() > MAX_LAYOUTS {
-                return open;
+            for sig in &sigs {
+                let found = Solve { sig, st: Some(st), merged, memo: HashMap::new() }.rest((0, 0, 0, 0, 0));
+                if found.len() > MAX_LAYOUTS {
+                    return open;
+                }
+                fit.extend(found.into_iter().filter(|(l, tail)| !stray(l, *tail, &st.stores)));
             }
-            fit = found.into_iter().filter(|(l, tail)| !stray(l, *tail, &st.stores)).collect();
             if !fit.is_empty() {
                 break;
             }
@@ -601,6 +650,21 @@ mod tests {
         let s = signature("$s12GameServices7ProfileV6player13subscriptions7contact8nickname0F4Name5image7artwork15isChallengeable29supportsMultiplayerActivitiesAcA3RefVyAA6Player_pG_AC13SubscriptionsVANyAA7Contact_pGSgSSSgAvNyAA11ImageEntity_pGSgAA7ArtworkVSgSbSgA1_tcfC").unwrap();
         let Answer::Packed(l) = from_calls(&s, &[st(&[(0, 8), (8, 1), (9, 1)])]) else { panic!() };
         assert_eq!(l[..5], [(0, REG + 6, 8), (1, REG + 7, 8), (2, 0, 8), (3, 8, 1), (4, 9, 1)]);
+    }
+
+    /// ActivityKit's ActivityRequest.init (mediaremoteagent): ActivityProtectionType isn't in the public interface, and the
+    /// name alone makes it an address. Its call stores a byte for it, behind two Bools in one store.
+    #[test]
+    fn name_refuted_by_the_call() {
+        let s = signature("$s11ActivityKit0A0C7RequestV10attributes7content12sceneTargets010alertSceneG019presentationOptions0E14SourceRequests11isEphemeral0N9Unbounded0N9Momentary0N9Important15protectionClass9startDateAEyx_Gx_AA0A7ContentVy0W5StateQzGSDyAA0a12PresentationK0V0aY11DestinationOAA0I6TargetOADOGA3_AYSayAA0awL0OADOGS4bAA0a10ProtectionT0OSg10Foundation0V0VtcfC").unwrap();
+        let Answer::Packed(l) = from_name(&s) else { panic!() };
+        assert_eq!(l[2..5], [(2, 0, 1), (3, 1, 1), (4, 8, 8)]);
+        let call = st(&[(0, 2), (2, 1), (8, 8), (16, 8), (24, 8)]);
+        let Answer::Packed(l) = from_calls(&s, &[call]) else { panic!() };
+        assert_eq!(l[2..8], [(2, 0, 1), (3, 1, 1), (4, 2, 1), (5, 8, 8), (6, 16, 8), (7, 24, 8)]);
+        // stores the name explains, and a word of the caller's own, change nothing
+        let by_name = from_name(&s);
+        assert_eq!(from_calls(&s, &[st(&[(0, 1), (1, 1), (8, 8), (16, 8), (72, 8)])]), by_name);
     }
 
     /// FindMyLocate.Device.init(String, String, String, Bool x 5): x6 and x7 hold the first two, one byte each for the rest.

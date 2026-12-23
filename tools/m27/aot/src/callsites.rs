@@ -319,7 +319,7 @@ pub fn outgoing(p: &Program, call: u64) -> crate::swift_sig::Site {
 /// alone and of the name with those calls.
 pub fn swift_calls(m: &crate::macho::Macho, p: &Program) -> BTreeMap<String, SwiftCalls> {
     use crate::swift_sig::*;
-    let sigs: Vec<Option<(Sig, Answer)>> = m.imports.iter().map(|i| signature(&i.name).map(|s| (from_name(&s), s)).filter(|x| x.0 != Answer::Plain).map(|(a, s)| (s, a))).collect();
+    let sigs: Vec<Option<(Sig, Answer)>> = m.imports.iter().map(|i| signature(&i.name).map(|s| (from_name(&s), s)).filter(|(a, s)| *a != Answer::Plain || s.args.iter().any(|a| matches!(a, Arg::Address(_)))).map(|(a, s)| (s, a))).collect();
     let mut sites: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
     for &a in p.insns.keys() {
         // the jump in the stub itself is no call
