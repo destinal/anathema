@@ -168,6 +168,9 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: tools/m27/kext/AnathemaPS2
         run: clang++ -std=gnu++17 -Wall -Wextra -Werror test.cpp -o "$RUNNER_TEMP/ps2-test" && "$RUNNER_TEMP/ps2-test"
+      - name: Test what the kexts share (the firmware reader's hash, table and card list)
+        if: runner.os == 'Linux'
+        run: CC=clang bash tools/m27/kext/shared/tests/run.sh
       - name: Test AnathemaAMFI's trust cache reader and AMFI call 0x5f
         if: runner.os == 'Linux'
         env:
