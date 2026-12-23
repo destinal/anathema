@@ -1512,7 +1512,8 @@ fn write_to(tree: &Tree, f: File, o: &Opts, in_place: bool, reserve: u64, comp: 
                     Data::Slice(path, off) => {
                         use std::io::{Seek, SeekFrom};
                         let mut fh = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-                        let len = fh.metadata()?.len();
+                        // not the metadata's length: a file placed on the target is a slice of a partition, whose is 0
+                        let len = target_len(&fh)?;
                         ensure!(off.checked_add(ino.size).is_some_and(|e| e <= len), "{}: {} bytes at {off} run past its end ({len})", path.display(), ino.size);
                         fh.seek(SeekFrom::Start(*off))?;
                         copy_stream(&out, &mut pending, &mut alloc, &mut (&mut fh).take(ino.size), ino.size, true, &mut p)?

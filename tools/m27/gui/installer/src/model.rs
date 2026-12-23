@@ -517,9 +517,12 @@ pub struct Layout {
 /// 512 MiB: continuing an interrupted installation needs a temporary loader and installer on it, and with the Wi-Fi
 /// pack 200 MiB left about 36 MB (destinal's review of the shared layout). The text installer follows after beta1.
 pub const ESP_SIZE: u64 = 512 * MIB;
-/// Room in front of the build area for the finished volume and what the core puts there on the way (@VOL@).
+/// Room in front of the build area for the finished volume and what the core puts there on the way: with 26C62 it wrote
+/// 28.4 GiB there, 24.7 GiB of them the volume. (When it is less the core puts more into the build area.)
 pub const VOLUME_ROOM: u64 = 30 * GIB;
-/// The smallest build area (@SCR@).
+/// The smallest build area. A full 26C62 install used 14.2 GiB of it at most, while unpacking: 9.1 GiB of download, a
+/// decrypted image of 1.5 GiB and 3.6 GiB of unpacked programs (`--store target`, 2026-12-22). The rest, a fifth, is for the
+/// file system and for a later macOS that is larger.
 pub const SCRATCH_MIN: u64 = 18 * GIB;
 /// More than this the build area never gets: the most any engine used was 52.4 GiB (#351, before `--store target`).
 pub const SCRATCH_MAX: u64 = 64 * GIB;

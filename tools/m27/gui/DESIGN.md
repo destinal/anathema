@@ -171,6 +171,12 @@ Kept from the text installer:
   (`--license-sha256`), which refuses a licence that changed. Nothing accepts it for them: in automated tests
   the debug client clicks Agree only when the digest equals the one the owner accepted for 26C62.
 - The build area is not encrypted, so an interrupted installation can be carried on. Whoever has the drive meanwhile can read Apple's files and the names of the account. The password, its hash and Wi-Fi passwords are never on an unfinished drive (section 6a).
+- **The build area lies inside macOS's own space,** at its end, so 48.5 GiB of free space are enough (`space_needed` in
+  `model.rs`, the one place with the number). While installing the table shows it as a partition of its own, so an
+  unfinished installation is recognised as before. The core gets a device as large as the finished partition whose
+  end fails every read and write (device mapper `error`), and is told to leave that end alone (`--target-reserve`).
+  The final table lets the macOS partition end where the build area did: macOS finds free space there. A place that is
+  too small is refused before the first write.
 
 Changed, as the owner asked:
 
