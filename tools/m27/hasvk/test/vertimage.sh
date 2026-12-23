@@ -14,5 +14,6 @@ v 5 rgba8i iimage2D c.xy "imageSize(im),0,0"
 v 6 rgba16ui uimageCube c "imageSize(im),0,0"
 v 7 r32f imageBuffer n "imageSize(im),0,0,0"
 v 8 r32i iimage1D c.x "imageSize(im),0,0,0"
+g vs_9 --target-env vulkan1.2 "$s/vertubo.vert"
 [ $# -gt 0 ] || set -- cc -O1 -g -w
 "$@" -I"$o" -o "$o/vertimage" "$s/vertimage.c" ${LIBVK:--lvulkan}
