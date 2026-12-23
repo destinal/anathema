@@ -459,6 +459,12 @@ IOReturn NVCleanGPU::newUserClient(task_t owningTask, void *securityID, UInt32 t
 bool NVCleanGPUClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties)
 {
     if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
+    // Without these the family holds one lock over every call, and maps a buffer only when no call runs: a program that waits in
+    // SYNC_WAIT for what its other thread signals after mapping a buffer would hang for good. This class has its own locks: `lock`
+    // for the tables, `active` for calls that run while the connection closes, `closing` in clientMemoryForType. (Public xnu, iokit/IOKit/IOKitKeys.h; not in the SDK's headers.)
+    setProperty("IOUserClientDefaultLocking", kOSBooleanFalse);
+    setProperty("IOUserClientDefaultLockingSetProperties", kOSBooleanFalse);
+    setProperty("IOUserClientDefaultLockingSingleThreadExternalMethod", kOSBooleanFalse);
     task = owningTask;
     if (task) task_reference(task);
     lock = IOLockAlloc();
