@@ -4,6 +4,8 @@
 // while the desktop stood still (rtx 3050 ti in a vm). warmlist.h says what WindowServer makes in a login: the names of two
 // functions of its own libraries and the state of the descriptor. A thread in the background makes them all while the login screen
 // is up; what counts is that the driver's compiler ran, its result is then in the pipeline cache and on disk (vk.mm).
+// Two first logins each, rtx 3050 ti: 2.9 and 3.7 s on the main thread without, 0.7 and 0.5 with, the longest 1.1 and 1.8 s
+// without, 0.09 and 0.06 with. Only 26 of the 180 lines find their functions by name so far, the slow ones among them.
 // Making the list: plist PipelineRecipes = true, then the lines "recipe ..." of WindowServer's log.
 #import "encoders.h"
 #import "texture.h"
