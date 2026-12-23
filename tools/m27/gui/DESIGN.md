@@ -214,9 +214,11 @@ its memory):
   on the debug port).
 - **A half-made drive cannot be started.** Firmware starts `\EFI\BOOT\BOOTX64.EFI` from any FAT partition it can
   read and does not always look at partition types, so the guarantee is the loader's name, not the types. The
-  loader's folder is written as `anathema\loader-pending` and is renamed to `\EFI` as the very last step, after the
-  final partition table is written and flushed (`target.rs`, `name_loader`). A cut before the final table leaves the
-  build area in the table; a cut between the table and the rename leaves the loader's folder under its waiting name. The
+  loader (beside another system: the start menu, and the loader in `\EFI\Anathema`) is written as `BOOTX64.LDR` and gets
+  its name as the very last step, after the final partition table is written and flushed (`fat.rs`): one sector of the
+  folder is written to the partition itself, because Linux's rename takes several writes and a cut between them lost the
+  loader (`test-loader-cuts.py` cuts after every one). A cut before the final table leaves the
+  build area in the table; a cut between the table and the rename leaves the loader under its waiting name. The
   drive screen shows both as "An unfinished Anathema installation" and erases the drive like any other, after the
   same question. A final table without the waiting folder is never called unfinished: a finished installation with a
   damaged boot partition looks the same, so the screen says that instead and offers no "Start over". (Until 2026-12-19 the loader was copied under its real name before the final table: a cut in those

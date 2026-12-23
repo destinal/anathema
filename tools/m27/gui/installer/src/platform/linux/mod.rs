@@ -1,6 +1,7 @@
 //! The real PC: the boot image this installer is the only program of.
 
 pub mod disks;
+mod fat;
 mod sensors;
 pub mod net;
 pub mod target;

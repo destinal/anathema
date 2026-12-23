@@ -6,10 +6,11 @@
 TEST-PROGRAM is the installer crate's unit test program (`cargo test --no-run -p anathema-installer --lib`). Needs root for
 a loop device, dm-log-writes and mounts; it uses nothing but files in DIR.
 
-A boot partition like the one at the end of an installation is made in a file, and `place_loader` runs on it while
+A boot partition like the one at the end of an installation is made in a file, and `fat::name_loader` runs on it while
 dm-log-writes keeps every write in its order. Then, for every point in that list, the partition is put together as a cut
-there leaves it (a write that was not flushed may also be missing: see `lost`) and `place_loader` runs again, as "Carry on"
-does. The loader and the start menu have to be whole after that, every time."""
+there leaves it, also with any one of the writes since the last flush missing (the drive's own cache), and `name_loader`
+runs again, as "Carry on" does. The loader and the start menu have to be whole after that, every time. With Linux's rename
+in its place (until 2026-12-23) one cut in seven left no loader."""
 import hashlib, os, struct, subprocess, sys
 from pathlib import Path
 
@@ -37,8 +38,8 @@ class Mounted:
         run("umount", str(self.at))
 
 
-def place(test, at):
-    return subprocess.run([test, "--ignored", "--exact", "platform::linux::target::tests::place_loader_here"], capture_output=True, text=True, env={**os.environ, "ANATHEMA_TEST_ESP": str(at)})
+def place(test, dev):
+    return subprocess.run([test, "--ignored", "--exact", "platform::linux::fat::tests::name_loader_here"], capture_output=True, text=True, env={**os.environ, "ANATHEMA_TEST_ESP": str(dev)})
 
 
 def content(name, size):
@@ -72,21 +73,20 @@ def main():
     for f, size in ((base, SIZE), (log, 4 * SIZE)):
         with open(f, "xb") as h:
             h.truncate(size)
-    run("mkfs.vfat", "-n", "EFI", str(base))
+    run("mkfs.vfat", "-F", "32", "-s", "1", "-n", "EFI", str(base))
     dev, ldev = loop(base), loop(log)
     try:
         with Mounted(dev, mnt):
             for f, size in FILES.items():
-                p = mnt / "anathema/loader-pending" / f
+                p = mnt / "EFI" / f.replace("BOOTX64.EFI", "BOOTX64.LDR")
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(content(f, size))
         os.sync()
         before = base.read_bytes()
         run("dmsetup", "create", NAME, "--table", f"0 {SIZE // 512} log-writes {dev} {ldev}")
         try:
-            with Mounted(f"/dev/mapper/{NAME}", mnt):
-                r = place(test, mnt)
-                assert r.returncode == 0, r.stdout + r.stderr
+            r = place(test, f"/dev/mapper/{NAME}")
+            assert r.returncode == 0 and "menu: true" in r.stdout, r.stdout + r.stderr
         finally:
             run("dmsetup", "remove", "--retry", NAME)
     finally:
@@ -100,6 +100,7 @@ def main():
         if flags & 1:
             since = i
         cuts += [(i + 1, j) for j in range(since, i) if data and entries[j][1] and not entries[j][2] & 3]
+    assert any(data for _, data, _ in entries), "nothing was written"
     bad = []
     for n, lost in cuts:
         image = bytearray(before)
@@ -108,16 +109,19 @@ def main():
                 image[at:at + len(data)] = data
         cut = d / "cut.img"
         cut.write_bytes(image)
+        r = place(test, cut)
         dev = loop(cut)
         try:
+            run("fsck.vfat", "-n", dev)
             with Mounted(dev, mnt):
-                r = place(test, mnt)
                 got = {f: (mnt / "EFI" / f).read_bytes() == content(f, s) if (mnt / "EFI" / f).exists() else None for f, s in FILES.items()}
+                got["nothing waits"] = not list(mnt.glob("EFI/*/*.LDR"))
         except (subprocess.CalledProcessError, OSError) as e:
-            r, got = None, {"error": str(e)}
+            got = {"error": False}
+            print(e, getattr(e, "stdout", ""))
         finally:
             run("losetup", "-d", dev)
-        if r is None or r.returncode or not all(got.values()):
+        if r.returncode or not all(got.values()):
             bad.append((n, lost))
             print(f"cut after write {n}" + (f", write {lost} lost" if lost is not None else "") + f": the loader is not whole: {got}", flush=True)
     plain = sum(l is None for _, l in cuts)

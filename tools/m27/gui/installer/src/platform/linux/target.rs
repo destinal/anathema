@@ -23,7 +23,7 @@ pub const LOG_DIR: &str = "anathema-install-log";
 const DM_VOLUME: &str = "anathema-volume";
 /// Where the loader's folder waits on the boot partition until the drive is complete (inside `anathema`). The firmware
 /// only ever looks for `\EFI\BOOT\BOOTX64.EFI`, so under this name nothing on the drive can be started.
-const LOADER_PENDING: &str = "loader-pending";
+const LOADER_WAITS: &str = "BOOTX64.LDR";
 const SECTOR: u64 = 512;
 
 fn err<E: std::fmt::Display>(what: &str) -> impl Fn(E) -> String + '_ {
@@ -568,7 +568,24 @@ pub fn reopen(disk: &Disk, expected: &Record, installer: &str, note: Note) -> Re
         return Err("the build area is gone".into());
     }
     let held = open_partition(&ThisPc, &target.esp_dev, disk, OpenOptions::new().read(true))?;
-    mount_esp(&target.esp_dev).map_err(|e| format!("the boot partition cannot be opened: {e}"))?;
+    if r.finishing {
+        mount_esp(&target.esp_dev).map_err(|e| format!("the boot partition cannot be opened: {e}"))?;
+    } else {
+        // Only the log counts there yet. A cut while files were written may have left folders that can't even be deleted
+        let log = |n: &str| fs::read(Path::new(ESP_MNT).join(LOG_DIR).join(n)).unwrap_or_default();
+        let kept = mount_esp(&target.esp_dev).map(|_| ["installer.log", "kernel.log"].map(|n| (n, log(n)))).unwrap_or_default();
+        if esp_mounted() {
+            run("umount", &[ESP_MNT])?;
+        }
+        note("making the boot partition anew");
+        run("mkfs.vfat", &["-n", "EFI", &target.esp_dev.display().to_string()])?;
+        mount_esp(&target.esp_dev).map_err(|e| format!("the boot partition cannot be opened: {e}"))?;
+        let dir = Path::new(ESP_MNT).join(LOG_DIR);
+        fs::create_dir_all(&dir).map_err(err("the log folder"))?;
+        for (n, text) in kept.iter().filter(|(n, _)| !n.is_empty()) {
+            let _ = fs::write(dir.join(n), text);
+        }
+    }
     drop(held);
     Ok(target)
 }
@@ -930,7 +947,7 @@ pub fn write_system(target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + 
     // The loader does not get its name here. A firmware starts `\EFI\BOOT\BOOTX64.EFI` from any FAT partition it can
     // read, whatever the partition table calls it: with the loader in place and the table not yet final, a PC that
     // lost power in those seconds started the macOS kernel, which then waited for a root device for ever (seen in
-    // QEMU, 2026-12-19). So the loader's folder waits under another name, and `finish` gives it its real one as the
+    // QEMU, 2026-12-19). So it waits under another name in its folder, and `finish` gives it its real one as the
     // very last step, after the final partition table is on the drive.
     let efi = Path::new(mnt).join("EFI");
     if efi.exists() {
@@ -938,23 +955,24 @@ pub fn write_system(target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + 
     }
     let data = copy_tree(&tree.join("anathema"), &Path::new(mnt).join("anathema"))?;
     unsafe { libc::sync() };
-    let bytes = data + copy_tree(&tree.join("EFI"), &Path::new(mnt).join("anathema").join(LOADER_PENDING))?;
-    unsafe { libc::sync() };
     // with another system in this PC the loader goes to its own path: a firmware makes an entry of its own for a drive
     // that has a file at the removable path, and many put that entry first
     let other = scan(&target.disk, &target.place);
     // the boot entries, minutes from now, have to fit the files written here
     *BESIDE.lock().unwrap() = Some((target.unique[0], other.clone()));
-    if !matches!(other, Scan::None) {
-        // the loader moves beside the menu; the menu takes the removable path and has the person's choice
-        let pending = Path::new(mnt).join("anathema").join(LOADER_PENDING);
+    let beside = !matches!(other, Scan::None);
+    fs::create_dir_all(efi.join("BOOT")).map_err(err("the loader's folder"))?;
+    if beside {
+        fs::create_dir_all(efi.join("Anathema")).map_err(err("the loader's folder"))?;
+    }
+    let bytes = data + fs::copy(tree.join("EFI/BOOT/BOOTX64.EFI"), efi.join(if beside { "Anathema" } else { "BOOT" }).join(LOADER_WAITS)).map_err(err("placing the loader"))?;
+    if beside {
+        // the loader is beside the menu; the menu takes the removable path and has the person's choice
         let menu = menu_program()?;
-        fs::create_dir_all(pending.join("Anathema")).map_err(err("the loader's folder"))?;
-        fs::rename(pending.join("BOOT/BOOTX64.EFI"), pending.join("Anathema/BOOTX64.EFI")).map_err(err("placing the loader"))?;
-        fs::write(pending.join("Anathema/menu.efi"), &menu).map_err(err("placing the start menu"))?;
-        fs::write(pending.join("BOOT/BOOTX64.EFI"), &menu).map_err(err("placing the start menu"))?;
+        fs::write(efi.join("Anathema/menu.efi"), &menu).map_err(err("placing the start menu"))?;
+        fs::write(efi.join("BOOT").join(LOADER_WAITS), &menu).map_err(err("placing the start menu"))?;
         for folder in ["BOOT", "Anathema"] {
-            fs::write(pending.join(folder).join(crate::bootmove::HIDE_FROM_OPENCORE), "Disabled").map_err(err("placing the start menu"))?;
+            fs::write(efi.join(folder).join(crate::bootmove::HIDE_FROM_OPENCORE), "Disabled").map_err(err("placing the start menu"))?;
         }
         let settings = match &other {
             Scan::Named(o) => crate::bootmove::settings(&o.loader, &o.name, *CHOSEN.lock().unwrap() == Start::MacOs),
@@ -965,53 +983,19 @@ pub fn write_system(target: &Target, out: &Path, progress: &(dyn Fn(u64, u64) + 
         unsafe { libc::sync() };
         note("another system is in this PC: the start menu is in place of the loader, and starts what was chosen");
     }
+    unsafe { libc::sync() };
     note(&format!("boot files written: {} (the loader is not named yet)", human_size(bytes)));
     Ok(())
 }
 
-/// The last step of an installation: the loader's folder gets the name a firmware looks for. Before this the drive
-/// starts nothing; after it everything it needs is there. True: the start menu is in the loader's place.
+/// The last step of an installation (see `fat`). Before this the drive starts nothing; after it everything it needs is
+/// there. True: the start menu is in the loader's place.
 fn name_loader(drives: &dyn Drives, target: &Target, note: Note) -> Result<bool, String> {
     wait_for(&target.esp_dev)?;
-    fs::create_dir_all(ESP_MNT).map_err(err(ESP_MNT))?;
-    let held = open_partition(drives, &target.esp_dev, &target.disk, OpenOptions::new().read(true))?;
-    run("mount", &["-t", "vfat", "-o", "nodev,nosuid,noexec,flush", &target.esp_dev.display().to_string(), ESP_MNT])?;
-    drop(held);
-    let r = place_loader(Path::new(ESP_MNT));
-    let u = run("umount", &[ESP_MNT]).or_else(|_| run("umount", &["-l", ESP_MNT]));
-    unsafe { libc::sync() };
-    let menu = r?;
-    u?;
+    let dev = open_partition(drives, &target.esp_dev, &target.disk, OpenOptions::new().read(true).write(true))?;
+    let menu = super::fat::name_loader(&dev)?;
     note("the loader is in place: the drive can start macOS now");
     Ok(menu)
-}
-
-/// Copied and flushed, and only then is the waiting copy taken away. Linux's FAT writes a renamed folder's new entry
-/// without its place first and takes the old name away before it fills that in: a cut between the two (0.2 s, seen in
-/// QEMU) left the loader under no name at all. Now a cut anywhere leaves the waiting copy whole, and this starts over.
-fn place_loader(esp: &Path) -> Result<bool, String> {
-    let (pending, efi) = (esp.join("anathema").join(LOADER_PENDING), esp.join("EFI"));
-    if pending.exists() {
-        if efi.exists() {
-            fs::remove_dir_all(&efi).map_err(err("a half-written loader"))?;
-        }
-        copy_tree(&pending, &efi).map_err(|e| format!("naming the loader: {e}"))?;
-        unsafe { libc::sync() };
-    }
-    if !["BOOT/BOOTX64.EFI", "Anathema/BOOTX64.EFI"].iter().any(|f| fs::metadata(efi.join(f)).is_ok_and(|m| m.len() > 0)) {
-        return Err("the loader is not on the boot partition".to_string());
-    }
-    // out of the way in one go: half a waiting copy would be taken for a whole one. What is left under this name is not
-    // needed by anything, so failing to delete it is no failure
-    let placed = esp.join("anathema/loader-placed");
-    let _ = fs::remove_dir_all(&placed);
-    if pending.exists() {
-        fs::rename(&pending, &placed).map_err(err("the loader's waiting copy"))?;
-        unsafe { libc::sync() };
-        let _ = fs::remove_dir_all(&placed);
-        unsafe { libc::sync() };
-    }
-    Ok(efi.join("Anathema/menu.efi").exists())
 }
 
 /// Unmounts and destroys the build area. With `login` (everything is on the drive), also gives the partitions their real
@@ -1575,42 +1559,6 @@ fn vendor_name() -> String {
 mod tests {
     use super::*;
     use crate::login;
-
-    /// `place_loader` on a boot partition that is mounted already. For test-loader-cuts.py, which repeats it from what a cut
-    /// after every single write leaves on the drive.
-    #[test]
-    #[ignore = "needs a mounted boot partition: test-loader-cuts.py"]
-    fn place_loader_here() {
-        place_loader(Path::new(&std::env::var("ANATHEMA_TEST_ESP").unwrap())).unwrap();
-    }
-
-    /// A cut while the loader gets its name leaves the waiting copy, and a part of the new one: both files are whole in
-    /// the end, also when the cut came after it.
-    #[test]
-    fn a_loader_that_was_half_placed_is_placed_again() {
-        let d = std::env::temp_dir().join(format!("anathema-place-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        let put = |f: &str, text: &str| {
-            fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
-            fs::write(d.join(f), text).unwrap();
-        };
-        fs::create_dir_all(&d).unwrap();
-        assert!(place_loader(&d).is_err(), "no loader at all");
-        for f in ["BOOT/BOOTX64.EFI", "Anathema/menu.efi", "Anathema/BOOTX64.EFI"] {
-            put(&format!("anathema/{LOADER_PENDING}/{f}"), f);
-        }
-        put("EFI/BOOT/BOOTX64.EFI", "BO");
-        for _ in 0..2 {
-            assert!(place_loader(&d).unwrap(), "the menu is there");
-            for f in ["BOOT/BOOTX64.EFI", "Anathema/menu.efi", "Anathema/BOOTX64.EFI"] {
-                assert_eq!(fs::read_to_string(d.join("EFI").join(f)).unwrap(), f);
-            }
-            assert_eq!(fs::read_dir(d.join("anathema")).unwrap().count(), 0);
-        }
-        fs::remove_dir_all(d.join("EFI/Anathema")).unwrap();
-        assert!(!place_loader(&d).unwrap(), "a loader without a menu");
-        fs::remove_dir_all(&d).unwrap();
-    }
 
     #[test]
     fn a_linux_that_starts_in_bios_mode_from_a_gpt_drive_is_not_missed() {
