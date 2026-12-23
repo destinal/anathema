@@ -30,5 +30,5 @@ It has to pass "load, use, unload, load, use" with nothing written. Do that cont
 - AnathemaRGE often isn't started by the first load after an unload, with or without a swap; unload and load once more. Cause unknown.
 - In one VM the RTL8125's MSI-X vector 0 was empty after a swap and stayed so (interrupts never arrive, "no MSI arrives" in the log). Cause unknown:
   check it before you blame the driver.
-- A `start()` that never returns: the unload is refused. Take a new copy.
+- A `start()` that never returns: the unload is refused and nothing gets the driver out again. Throw the copy away and start a new one.
 - `leftovers` lists pointers into an unloaded kext. It shows about 90 for a clean AnathemaRGE too, so a count alone proves nothing.
