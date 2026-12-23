@@ -570,12 +570,18 @@ pub fn vm_patches(hypervisor: bool) -> &'static [Patch] {
 // framebuffer first of all, is uncached on amd. Byte 10 of both replacements is PA6 (edx imm32 byte 2).
 pub const PAT_PA6_OFF: usize = 10;
 pub const PAT_WC: u8 = 0x01;
-/// The boot argument that leaves amd_vanilla's value as it is (entry 6 uncached), for a PC that has trouble without it.
-pub const PAT_UC_ARG: &str = "anxpatwc=0";
 
-/// Whether PAT entry 6 becomes write-combining: always, unless `anxpatwc=0` is among the boot arguments.
+/// Whether PAT entry 6 becomes write-combining: `anxpatwc=1` yes, `anxpatwc=0` no (amd_vanilla's value, for a PC that has
+/// trouble without it). Without either: yes, unless AnathemaRadeon is told to take the card (`radeon=STAGE`, not `off`).
+/// Radeon cards were seen to hang with another driver where write-combined and cached mappings of the same memory met,
+/// and ours has not been tried with it.
 pub fn want_pat_wc(args: &str) -> bool {
-    !args.split_whitespace().any(|a| a == PAT_UC_ARG)
+    let value = |key: &str| args.split_whitespace().find_map(|a| a.strip_prefix(key));
+    match value("anxpatwc=") {
+        Some("0") => false,
+        Some("1") => true,
+        _ => matches!(value("radeon="), None | Some("off") | Some("")),
+    }
 }
 
 /// Makes PA6 write-combining in a "fix PAT" site that holds the patch's replacement; false if it does not.

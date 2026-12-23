@@ -2134,7 +2134,7 @@ mod uefi_app {
                 && (fs.read(cstr16!("\\anathema\\xpatch-amd")).is_ok()
                     || fs.read(cstr16!("\\anathema\\xpatch-spoof")).is_ok()));
         // PAT entry 6 write-combining in the amd "fix PAT" patches, as xnu itself has it on intel; intel cpus keep the
-        // kernel's own code. anxpatwc=0 goes back to amd_vanilla's value
+        // kernel's own code. anxpatwc=0 or a radeon driver of ours: amd_vanilla's value
         let want_pat_wc = is_amd && anathema_xboot::patches::want_pat_wc(&args);
         // core, thread and cache counts for the kernel; \\anathema\\xamdflat reports every thread as its own package
         let topo = if !is_amd {
@@ -3067,7 +3067,7 @@ mod uefi_app {
             let _ = writeln!(hw, "pat: {}", if want_pat_wc {
                 "0x0001010600070106, entry 6 write-combining as xnu wants it (anxpatwc=0 turns it off)"
             } else {
-                "0x0007010600070106, entry 6 uncached (anxpatwc=0)"
+                "0x0007010600070106, entry 6 uncached (anxpatwc=0 or radeon=)"
             });
         }
         let blog = alloc::format!(

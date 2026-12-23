@@ -25,3 +25,11 @@ fn write_combining_is_the_default_and_one_argument_turns_it_off() {
     assert!(want_pat_wc("anxpatwc=01 xanxpatwc=0"));
     assert!(!want_pat_wc("-v anxpatwc=0 keepsyms=1"));
 }
+
+#[test]
+fn our_radeon_driver_keeps_the_old_value_until_it_was_tried() {
+    assert!(!want_pat_wc("-v radeon=gfx"));
+    assert!(want_pat_wc("radeon=off -v"));
+    assert!(want_pat_wc("radeon=gfx anxpatwc=1"));
+    assert!(!want_pat_wc("radeon=off anxpatwc=0"));
+}
