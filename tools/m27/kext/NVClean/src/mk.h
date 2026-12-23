@@ -281,6 +281,7 @@ void nvc_display_stop(void);
 uint64_t nvc_display_second(void);          /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */
 int nvc_display_flip(int second);
 int nvc_display_flip_pending(void);
+void nvc_display_flip_forget(void);
 int nvc_display_memory(uint32_t *hClient, uint32_t *hMem, uint64_t *size);   /* RM handles of the lit surface; 0: none */
 
 /* The GPU tests (gputest.c): start their own threads if nvc_gputest is 1 to 4, once the display is up. */
