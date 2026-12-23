@@ -30,6 +30,9 @@ pub const KEXT_COLLECTION: &str = "anathema/xkc.bin";
 pub const MAX_TRIES: u32 = 3;
 /// In a pending file and in [`ROLLED_BACK`]: undone for a damaged kext collection, not for failing to start.
 const DAMAGED: &str = "reason=damaged\n";
+/// In a pending file the installer wrote: no update, but drivers in the collection that no real PC has run yet. Its
+/// `.prev` is the collection without them. The helper reads the line in [`ROLLED_BACK`] too.
+pub const NEW_DRIVERS: &str = "new-drivers=";
 /// The fallback path every firmware tries. On a shared boot partition the file there can be another system's, so it
 /// is only touched when [`is_ours`] says so. In a manifest and on a `target=` line this name means "our loader".
 pub const LOADER: &str = "EFI/BOOT/BOOTX64.EFI";
@@ -126,6 +129,7 @@ struct Pending<'a> {
     /// where the helper put the new loader, empty from a helper that only knew [`LOADER`]
     loaders: Vec<&'a str>,
     damaged: bool,
+    new_drivers: Option<&'a str>,
 }
 
 fn allowed(path: &str) -> bool {
@@ -161,7 +165,8 @@ fn parse(text: &str) -> Option<Pending<'_>> {
         return None;
     }
     let damaged = body.lines().any(|l| l == DAMAGED.trim_end());
-    Some(Pending { version: version?, previous: previous?, tries: tries?, targets, loaders, damaged })
+    let new_drivers = body.lines().find_map(|l| l.strip_prefix(NEW_DRIVERS));
+    Some(Pending { version: version?, previous: previous?, tries: tries?, targets, loaders, damaged, new_drivers })
 }
 
 /// The very first at a start: finishes the removal of files that a power cut left half removed (anathema-fat). True: there
@@ -246,6 +251,8 @@ pub fn undo_damaged(esp: &mut impl Esp, usable: impl Fn(&[u8]) -> bool, log: &mu
 fn roll_back(esp: &mut impl Esp, p: &Pending, text: &str, log: &mut String) -> Outcome {
     let _ = if p.damaged {
         writeln!(log, "the kext collection of {} is damaged: going back to {}", p.version, p.previous)
+    } else if let Some(d) = p.new_drivers {
+        writeln!(log, "{} did not start {MAX_TRIES} times with new drivers ({d}): going on without them", p.version)
     } else {
         writeln!(log, "update {} did not start {MAX_TRIES} times: going back to {}", p.version, p.previous)
     };
@@ -310,6 +317,9 @@ fn roll_back(esp: &mut impl Esp, p: &Pending, text: &str, log: &mut String) -> O
         }
     };
     let mut marker = format!("version={}\nprevious={}\n{}", p.version, p.previous, if p.damaged { DAMAGED } else { "" });
+    if let Some(d) = p.new_drivers {
+        let _ = writeln!(marker, "{NEW_DRIVERS}{d}");
+    }
     for s in &swaps {
         let _ = writeln!(marker, "swap={s}");
     }
