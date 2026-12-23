@@ -891,6 +891,16 @@ pub fn finish(target: &Target, ok: bool, note: Note) -> Result<(), String> {
     }
 }
 
+/// The build area's blocks are handed back to the drive (TRIM): an SSD gets its spare room back, and what was there is gone
+/// for good. A drive that cannot do this says so and nothing is lost by it.
+fn give_back(dev: &File, build: &gpt::Entry, note: Note) {
+    const BLKDISCARD: libc::c_ulong = 0x1277;
+    let range = [build.first * SECTOR, (build.last + 1 - build.first) * SECTOR];
+    if unsafe { libc::ioctl(dev.as_raw_fd(), BLKDISCARD as libc::Ioctl, &range) } == 0 {
+        note("the build area was given back to the drive");
+    }
+}
+
 /// The part of `finish` that writes to the drive. Since `prepare` the drive was let go of and hours have passed: it is
 /// opened by name once more, so it is made sure once more that this is the same one.
 fn finish_on(drives: &dyn Drives, target: &Target, ok: bool, note: Note) -> Result<(), String> {
@@ -907,19 +917,10 @@ fn finish_on(drives: &dyn Drives, target: &Target, ok: bool, note: Note) -> Resu
     let Some(build) = ours(&table, 2) else {
         return Err("the build area's partition is not in the table any more".into());
     };
-    // The build area's blocks are handed back to the drive (TRIM): an SSD gets its spare room back, and what was
-    // there is gone for good. A drive that cannot do this says so and nothing is lost by it.
-    {
-        const BLKDISCARD: libc::c_ulong = 0x1277;
-        let range = [build.first * SECTOR, (build.last + 1 - build.first) * SECTOR];
-        if unsafe { libc::ioctl(dev.as_raw_fd(), BLKDISCARD as libc::Ioctl, &range) } == 0 {
-            note("the build area was given back to the drive");
-        }
-    }
-    if ok {
+    if !ok {
+        give_back(&dev, &build, note);
+    } else {
         note("marking the drive bootable");
-        // a few megabytes at the front of the old build area, so nothing there looks like a file system
-        keep(zero(&dev, build.first * SECTOR, 4 * MIB));
         let before = table.clone();
         let (Some(esp), Some(mac)) = (ours(&table, 0), ours(&table, 1)) else {
             return Err("the boot or macOS partition is not in the table any more".into());
@@ -942,6 +943,13 @@ fn finish_on(drives: &dyn Drives, target: &Target, ok: bool, note: Note) -> Resu
         });
         let _ = dev.sync_all();
         unsafe { libc::sync() };
+        // The build area is emptied only now that nothing needs it any more. Before this was the other way round: a cut (or
+        // a table that could not be written) between the two left neither the build area nor a drive that starts.
+        if written.is_ok() {
+            give_back(&dev, &build, note);
+            // a few megabytes at the front, so nothing there looks like a file system
+            keep(zero(&dev, build.first * SECTOR, 4 * MIB).and_then(|_| dev.sync_all().map_err(err("flushing"))));
+        }
         // only a drive whose final table is written and flushed gets a loader a firmware can find
         let named = if written.is_ok() { name_loader(drives, target, note) } else { Ok(()) };
         let loader_in_place = written.is_ok() && named.is_ok();
@@ -1301,6 +1309,37 @@ mod tests {
         let disk = chosen();
         let b = Bench::new("finish-same", &disk, ("6", SIZE, "S1"));
         assert_eq!(finish_on(&b, &target(&disk), false, &|_| {}), Ok(()));
+    }
+
+    /// The build area holds the whole installation until the final table is on the drive: a table that cannot be made (or a
+    /// cut before it) must leave it as it is, so that the installation can still be finished.
+    #[test]
+    fn the_build_area_is_emptied_only_after_the_final_table_is_written() {
+        let target = |disk: &Disk| Target { disk: disk.clone(), layout: small(), work: "/nonexistent".into(), esp_dev: "/nonexistent/1".into(), macos_dev: "/nonexistent/2".into(), place: Place::Whole, numbers: [1, 2, 3], unique: UNIQUE };
+        let sectors = SIZE / SECTOR;
+        let l = small();
+        let good = layout_parts(sectors, &l, UNIQUE, false);
+        for final_table_works in [false, true] {
+            let disk = chosen();
+            let b = Bench::new(&format!("order-{final_table_works}"), &disk, ("6", SIZE, "S1"));
+            let mut parts = layout_parts(sectors, &l, UNIQUE, false);
+            if !final_table_works {
+                // the build area does not follow macOS: it cannot be joined to it
+                parts[1].last -= MIB / SECTOR;
+            }
+            let f = OpenOptions::new().read(true).write(true).open(b.dir.join("sdx")).unwrap();
+            let (front, back) = gpt(sectors, [9; 16], &parts);
+            f.write_all_at(&front, 0).unwrap();
+            f.write_all_at(&back, (sectors - 33) * SECTOR).unwrap();
+            let at = good[2].first * SECTOR + MIB;
+            f.write_all_at(b"the installation", at).unwrap();
+            // (there is no boot partition to mount here, so it always ends with an error)
+            finish_on(&b, &target(&disk), true, &|_| {}).unwrap_err();
+            let mut got = [0u8; 16];
+            f.read_exact_at(&mut got, at).unwrap();
+            assert_eq!(read_table(&f, sectors).unwrap().used().len(), if final_table_works { 2 } else { 3 });
+            assert_eq!(&got == b"the installation", !final_table_works);
+        }
     }
 
     #[test]
