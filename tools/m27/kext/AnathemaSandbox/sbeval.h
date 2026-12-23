@@ -32,6 +32,9 @@ enum {
     ANX_OP_FILE_WRITE_DATA = 37,
     ANX_OP_FILE_WRITE_UNLINK = 44,
     ANX_OP_MACH_LOOKUP = 100,
+    ANX_OP_NETWORK_INBOUND = 115,
+    ANX_OP_NETWORK_BIND = 116,
+    ANX_OP_NETWORK_OUTBOUND = 117,
     ANX_OP_PROCESS_EXEC = 125,
     ANX_OP_USER_PREF_READ = 198,
     ANX_OP_USER_PREF_WRITE = 200,
@@ -40,6 +43,11 @@ enum {
 /* filter ids the evaluator itself computes (§1.6) */
 enum {
     ANX_F_PATH = 0x01,
+    ANX_F_LOCAL = 0x08,
+    ANX_F_REMOTE = 0x09,
+    ANX_F_CONTROL_NAME = 0x0a,
+    ANX_F_SOCKET_DOMAIN = 0x0b,
+    ANX_F_SOCKET_TYPE = 0x0c,
     ANX_F_EXTENSION = 0x17,
     ANX_F_VNODE_TYPE = 0x1d,
     ANX_F_TARGET = 0x0e,
@@ -105,8 +113,19 @@ struct anx_rews {
 };
 
 /* one question */
+/* a socket subject (§1.7 network record, §2.7): its domain, type and protocol as socket(2) has them, and its two sides */
+struct anx_sbside {
+    uint8_t fam;   /* 4 or 6; 0: this question does not know that side, which matches no filter */
+    uint8_t local; /* "localhost": 0.0.0.0, :: or an address of one of this computer's interfaces, not only 127.0.0.1 */
+    uint16_t port; /* host order, 0 when not bound */
+};
+struct anx_sbsock {
+    int domain, type, protocol;
+    struct anx_sbside side[2]; /* 0 local, 1 remote */
+};
 struct anx_sbq {
     int op;
+    const struct anx_sbsock *sock; /* socket subject, or NULL */
     const char *path; /* file subject: the normalized path (NULL: none) */
     uint32_t plen;
     int vtype;        /* vnode type 1..7 as §1.7's constants (= xnu's enum vtype), 0: not known */
@@ -790,6 +809,19 @@ static inline int anx_sb_profile_flag(const struct anx_sbp *p, uint16_t arg, uin
     return 0;
 }
 
+/* local (8) and remote (9): 4 bytes: 1 IPv4, 2 IPv6, 4 "tcp", 8 "udp" (neither: any); localhost only; the port (0 any).
+ * The filter id says which side. Seen in what 27.3's compiler makes of (remote ip), (remote tcp4 "*:80"), ...; on 27.3
+ * "tcp" is every stream socket and "udp" every datagram one (an ICMP one too). */
+static inline int anx_sb_net(const struct anx_sbp *p, const struct anx_sbsock *s, int id, uint16_t arg) {
+    const struct anx_sbside *a = &s->side[id == ANX_F_REMOTE];
+    uint32_t at = a->fam ? anx_sbp_data(p, arg, 4) : 0;
+    if (!at) return 0;
+    const uint8_t *n = p->b + at;
+    if (!(n[0] & (a->fam == 4 ? 1 : 2)) || (n[1] && !a->local)) return 0;
+    if ((n[0] & 12) && !(n[0] & (s->type == 1 ? 4 : s->type == 2 ? 8 : 0))) return 0;
+    return !anx_le16(n + 2) || anx_le16(n + 2) == a->port;
+}
+
 /* one filter node: 1 match, 0 not, or ANX_FERR (deny with that errno) */
 static inline int anx_sb_filter(const struct anx_sbp *p, const struct anx_sbq *q, int id, int rx, uint16_t arg,
                                 struct anx_sbr *r) {
@@ -805,7 +837,13 @@ static inline int anx_sb_filter(const struct anx_sbp *p, const struct anx_sbq *q
             if ((q->target_rel >> v & 1) && anx_sbp_bitmask(p, arg, (uint64_t)v)) return 1;
         return 0;
     }
-    if (k == 'S' || k == 'T') return 0; /* no socket questions, and no other target-process filter, are asked yet */
+    if (k == 'S') {
+        if (!q->sock) return 0;
+        if (id == ANX_F_LOCAL || id == ANX_F_REMOTE) return rx ? 0 : anx_sb_net(p, q->sock, id, arg);
+        int v = id == ANX_F_SOCKET_DOMAIN ? q->sock->domain : id == ANX_F_SOCKET_TYPE ? q->sock->type : q->sock->protocol;
+        return rx ? v >= 0 && anx_sbp_bitmask(p, arg, (uint64_t)v) : arg == v;
+    }
+    if (k == 'T') return 0; /* no other target-process filter is asked yet */
     if (id == ANX_F_PATH) return anx_sb_string_filter(p, q, rx, arg, q->path, q->plen, t, &r->unsure);
     if (id == ANX_F_VNODE_TYPE) {
         if (!q->vtype) goto ask;

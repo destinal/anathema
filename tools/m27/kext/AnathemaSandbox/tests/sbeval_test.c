@@ -194,7 +194,42 @@ static int answer_no(void *cx, const struct anx_sbp *p, int id, int rx, uint16_t
 
 enum { N_ALLOW = 100, N_DENY = 101, N_DENY13 = 102, N_DELEGATE = 103 };
 
+/* network records and the socket filters: one filter, match -> deny */
+static int net1(int id, int rx, const void *obj, int n, uint16_t arg, const struct anx_sbsock *s) {
+    static struct pb x;
+    uint32_t len;
+    struct anx_sbp p;
+    struct anx_sbp_why w;
+    struct anx_sbr r;
+    struct anx_sbq q = { 0 };
+    pb_init(&x, 0);
+    pb_filter(&x, 0, id | (rx ? 0x80 : 0), obj ? pb_obj(&x, obj, n, 0) : arg, 1, 2);
+    pb_ret(&x, 1, ANX_A_DENY, 0);
+    pb_ret(&x, 2, 0, 0);
+    uint8_t *b = pb_link(&x, &len);
+    if (anx_sbp_parse(&p, b, len, &w)) printf("%s at %#x\n", w.msg, w.at), assert(0);
+    q.op = ANX_OP_NETWORK_OUTBOUND, q.sock = s;
+    return anx_sb_check(0, &p, &q, &r);
+}
+static void net_test(void) {
+    /* a TCP socket bound to nothing (local side 0.0.0.0:0) connecting to 192.0.2.1:80, and one to [::1]:631 */
+    const struct anx_sbsock far = { 2, 1, 6, { { 4, 1, 0 }, { 4, 0, 80 } } }, lo6 = { 30, 2, 17, { { 6, 1, 0 }, { 6, 1, 631 } } }, none = { 2, 1, 6, { { 0, 0, 0 }, { 4, 0, 80 } } };
+#define REC(k, h, port) (const uint8_t[]){ k, h, (port) & 255, (port) >> 8 }, 4, 0
+    const uint8_t V4 = 1, V6 = 2, IP = 3, TCP = 4, UDP = 8;
+    assert(net1(9, 0, REC(V4, 0, 0), &far) && !net1(9, 0, REC(V6, 0, 0), &far) && net1(9, 0, REC(IP, 0, 80), &far));
+    assert(!net1(9, 0, REC(IP, 0, 81), &far) && !net1(9, 0, REC(IP, 1, 0), &far) && net1(9, 0, REC(IP, 1, 631), &lo6));
+    assert(!net1(9, 0, REC(V4, 0, 0), &lo6) && net1(9, 0, REC(IP | TCP, 0, 0), &far) && !net1(9, 0, REC(IP | UDP, 0, 0), &far));
+    assert(net1(9, 0, REC(IP | UDP, 0, 0), &lo6) && !net1(9, 0, REC(IP | TCP, 0, 0), &lo6) && net1(9, 0, REC(V6 | UDP, 1, 631), &lo6));
+    assert(net1(8, 0, REC(V4, 1, 0), &far) && !net1(8, 0, REC(IP, 0, 80), &far) && !net1(8, 0, REC(IP, 0, 0), &none));
+    assert(net1(9, 0, (const uint8_t[]){ 0x05, 0, 80, 0 }, 4, 0, &far)); /* (remote tcp4 "*:80") as the compiler writes it */
+    assert(net1(0x0b, 0, 0, 0, 2, &far) && !net1(0x0b, 0, 0, 0, 30, &far) && net1(0x0c, 0, 0, 0, 1, &far) && net1(0x0d, 0, 0, 0, 17, &lo6));
+    const uint8_t mask[] = { 1, 0, 4, 0, 0, 0, 0, 0x40 }; /* bit 30 */
+    assert(net1(0x0b, 1, mask, 8, 0, &lo6) && !net1(0x0b, 1, mask, 8, 0, &far));
+    assert(!net1(9, 0, REC(IP, 0, 0), 0) && !net1(0x0b, 0, 0, 0, 0, 0)); /* no socket in the question: no match */
+}
+
 int main(void) {
+    net_test();
     static struct pb b;
     const char *why;
     /* ---- profile A ---- */

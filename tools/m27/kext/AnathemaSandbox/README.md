@@ -11,7 +11,7 @@ apply. Everything is written from the security clean room's specs and public xnu
   and regex data) and walks it for one operation. Byte-identical profiles share one copy; a process keeps its profile
   over fork and exec; the same profile again is 0, a different one is EPERM when enforcing (`procs.h`).
 - Hooks that ask it: `vnode_check_open` (file-read-data / file-write-data), `create`, `unlink`, `rename`, `exec`,
-  `truncate`. Call 2 with an operation asks the TARGET process's profile (mach-lookup for launchd, preferences for
+  `truncate`, and those of the table below. Call 2 with an operation asks the TARGET process's profile (mach-lookup for launchd, preferences for
   cfprefsd, notifications for notifyd: those daemons enforce the answer).
 - Report-only by default: a denial is logged and allowed. Each first (process name, operation, path) prints
   `AnathemaSandbox: would deny(errno) proc(pid) operation path | node N of own flags ... unsure ...`, rate-limited;
@@ -35,6 +35,18 @@ apply. Everything is written from the security clean room's specs and public xnu
   compute), base (a delegation with no base profile), and the other bits in `sbeval.h`.
 - `sysctl -b security.mac.sandbox.profile` returns the last profile loaded (or the one of `profile_pid`). It is built
   from Apple's SBPL: keep such dumps on the test machine, never commit one.
+
+### The other hooks
+
+Each was compared with genuine 27.3 from outside: a program confined by one rule at a time does the operation, there and
+here. What is asked, and about what:
+
+| hook | operation | subject and notes |
+|---|---|---|
+| socket connect | network-outbound | remote = the address given, local = the socket's own ("localhost" while not bound), socket-domain/-type/-protocol; control-name for a kernel control. "localhost" is any address of this computer's interfaces, not all of 127/8. AF_UNIX sockets are never asked about here (their file is) |
+
+`sysctl security.mac.sandbox.ops` counts, per operation, how often it was asked, how often the profile allows it whatever
+it is about (then nothing is fetched), how often the answer was no, and the time the asking took.
 
 ## Built-in and platform profiles
 
