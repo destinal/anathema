@@ -250,6 +250,16 @@ static void lookup_test(void) {
     }
 }
 
+/* names compared whatever their case */
+static void fold_test(void) {
+    static const struct { int id; const char *want; } c[] = { { 0x1c, "com.apple.hitoolbox" }, { 0x19, "com.apple.hitoolbox" }, { 0x2d, "com.apple.hitoolbox" }, { 6, "com.apple.HIToolbox" }, { 0x1b, "com.apple.HIToolbox" }, { 0x23, "com.apple.HIToolbox" } };
+    for (unsigned k = 0; k < sizeof c / sizeof c[0]; k++) {
+        char s[] = "com.apple.HIToolbox";
+        anx_sb_fold_name(c[k].id, s);
+        assert(!strcmp(s, c[k].want));
+    }
+}
+
 /* the directories a path passes through and leaves with ".." */
 static void left_test(void) {
     static const struct { const char *path, *left; } c[] = { { "/D/dd/../f", "/D/dd/" }, { "/D/dd/e/../../f", "/D/dd/e/" }, { "/D/dd/../dd/../f", "/D/dd/ /D/dd/../dd/" }, { "/D/dd/..", "/D/dd/" },
@@ -295,6 +305,7 @@ int main(void) {
     names_test();
     lookup_test();
     left_test();
+    fold_test();
     static struct pb b;
     const char *why;
     /* ---- profile A ---- */
