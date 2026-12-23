@@ -87,6 +87,7 @@ struct ana_args {
 #define ANA_STORAGE_LEVELS_SHIFT 24 // 4 bits: the view's levels - 1; writes to a level past them go nowhere
 #define ANA_STORAGE_ALPHA 0x10000000u // A8Unorm kept as R8: writes store alpha in red
 #define ANA_STORAGE_SWAP 0x20000000u // written through a red-first view of a blue-first format: red and blue change places
+#define ANA_STORAGE_SRGB 0x40000000u // an sRGB format written through a linear view: the shader encodes red, green and blue
 #define ANA_SAMPLER_VARIANTS 6
 #define ANA_SAMPLER_PLAIN 0     // the client's sampler, compare disabled
 #define ANA_SAMPLER_COMPARE 1   // with the client's compare function
