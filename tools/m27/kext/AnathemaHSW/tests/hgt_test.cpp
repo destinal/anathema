@@ -446,6 +446,15 @@ int main(int argc, char **)
 			hgtClose(h, a); hgtClose(h, b); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 		}
 	}
+	{   // atomics in the level 3 cache are on, also after a reset and a sleep, but only if it has taken the split with a part for data
+		for (int bad = 0; bad < 2; bad++) {
+			Rig r(false); Hgt *h = r.h.get(); auto on = [&] { return !(r.s.reg[SCRATCH1] & SCRATCH1_L3_ATOMICS_DISABLE) && !(r.s.reg[ROW_CHICKEN3] & ROW3_L3_ATOMICS_DISABLE); };
+			CHECK(on()); static bool lie; lie = bad;
+			h->ops.rd = [](void *c, uint32_t reg) { uint32_t x = ((Sim *)c)->rd(reg); return lie && reg == L3CNTLREG2 ? x & ~(0x3fu << 21) : x; };
+			r.s.reg[SCRATCH1] = 0; r.s.reg[ROW_CHICKEN3] = 0; CHECK(hgtReset(h) && on() == !bad); hgtSleep(h); CHECK(!hgtWake(h) && on() == !bad);
+			hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+		}
+	}
 	{   // the mixed run x2 of 2026-12-23, two hours in: a program with endless shaders every 150 s, another stopped every 270 s, both the same user's, whose other programs come and go. None of those is ever
 		// refused, nor WindowServer. Then ten bad programs, each starting again as soon as it can, for ten minutes: the same. Then somebody with a new program each time, for ten minutes
 		static const char *name[] = {"two bad programs, two hours", "ten bad programs, ten minutes", "a new program each time, ten minutes"};

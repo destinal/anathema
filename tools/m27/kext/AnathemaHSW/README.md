@@ -46,7 +46,8 @@ Copying and checking runs at about 1.3 GB/s for short commands (host), without t
 ## Jobs that don't end
 Looked at in `hgtPump`. Stopped are jobs that run for 3 s in all, counted from when somebody else began to wait; 10 s when nobody does; 0.2 s when the program is gone. If a job of the
 same program was stopped in the last two minutes, already after 0.5 s (2 s alone) without progress: the ring's position and the chip's counts of vertices, pixels, primitives and threads
-started. For others that says nothing, since a thread that works long shows none (a correct test, `t1_15_atomics`, was stopped for it when others waited).
+started. For others that says nothing, since a thread that works long shows none. (`t1_15_atomics`, a correct test, was stopped for it: it took 1.9 s because the driver kept atomics out of the level 3 cache. They are on
+since 2026-12-23, only after the cache has taken a split with a part for data, and it takes no longer than a trivial test.)
 The engine is reset, that client's connection is dead, nobody else had work on the ring. The engine is shared by time used, and no more than about 4 ms of work or two jobs lie on the ring.
 macOS, 2026-12-23: 50 programs killed and 50 that left while their shader turned for ever: no memory, no GGTT entry and no connection left over.
 
@@ -82,7 +83,7 @@ Before it, what runs is finished or stopped, the clients' registers are saved, t
 set anew and the waiting jobs run; programs notice nothing but the time. Seen in a VM (the chip loses everything there too): 4 sleeps, 3 under three working clients.
 
 ## Threads that outlive their job
-The manual says that the thread spawner keeps no books of child threads, so this was tried on the chip (`hgt_vfio child`, 2026-12-23), also with another program's job right behind. In no run did a job end before its last child had. Requests that ran, and that hung the engine:
+The manual says that the thread spawner keeps no books of child threads, so this was tried on the chip (`hgt_vfio child`, 2026-12-23), also with another program's job right behind. Requests that ran, and that hung the engine:
 
 | from | one child | a relay: each child asks for the next and ends at once |
 |---|---|---|
@@ -92,7 +93,9 @@ The manual says that the thread spawner keeps no books of child threads, so this
 | vertex | 34, 37 | 0, 76 |
 
 Whether a single child runs depends on what was before: right after other work it nearly always hangs, after 100 ms of idling 47 of 48 ran. A relay from the last three hangs at its first or second link, even with
-two links, so it has not been seen what the ring's flush would do between two of them. In three runs the job waited for the child, but the child's counting never reached memory; its last write did. A hung job is stopped and
+two links, so it has not been seen what the ring's flush would do between two of them. In no run was a job seen to end before its last child, but for two of them (one compute, one
+pixel; log c8d) that isn't proven: the child's counting never reached memory, its last write did, and the test didn't note whether that was there when the job ended. The job took 30.9 and 30.2 ms, as long as such a child
+runs. In a third run of this kind (pixel, log c8e) it was there. A hung job is stopped and
 counted like any other; the other program's job behind it was right every time, and the clearing never missed a thread. The clearing is the second net.
 
 ## What a change of client costs (HD 4600, `hgt_vfio cost`)

@@ -2,6 +2,7 @@
 // an unmap, an engine that goes away under open connections. SPDX-License-Identifier: MIT
 #define HGT_TESTS
 #include "sim.h"
+#define AGPU_LEAVES
 #include "../accel_hsw.h"
 #include "../../NVClean/src/accel.h"
 #include <memory>
@@ -63,6 +64,10 @@ int main()
 		h->unchecked = true; CHECK(!nvc_accel_chan_push(b.ch, &loop, 1, &b.seq) && b.seq == before + 1); h->unchecked = false;
 		CHECK(!a.store(11)); a.wait(); b.wait();
 		CHECK(a.p()[1024] == 11 && nvc_accel_chan_error(b.ch) && !nvc_accel_chan_error(a.ch) && nvc_accel_chan_completed(b.ch) == before);
+		// killed while its shader turns for ever: stopped soon, before anything waits for it (its buffers are unmapped first), and that's no hang of its own
+		{ self = {90, 501, {9}}; Prog k; self = {}; CHECK(!nvc_accel_map(k.c, k.b, 0, 0x30000, 8192, 0)); spinPage(k.p() + 1024, 0); uint32_t n = (uint32_t)(copyGroups(k.p(), 0x11000, 0, 140) - k.p()); k.p()[n] = MI(OP_BATCH_END, 0); k.p()[n + 1] = 0; agpu_exec_push x = {0x10000, (n + 2) * 4, 0}; CHECK(!nvc_accel_chan_push(k.ch, &x, 1, &k.seq));
+		  hswSleepMs(5); CHECK(h->cur && h->cur->prog && h->issued != h->done); const uint64_t t0 = s->t, hangs = h->st.hangs; nvc_accel_leave(k.c); CHECK(nvc_accel_chan_push(k.ch, &x, 1, &q) == AGPU_ENODEV && nvc_accel_chan_error(k.ch));
+		  CHECK(!nvc_accel_unmap(k.c, 0x30000, 8192) && s->t - t0 < 260000000 && h->st.hangs == hangs + 1); for (HgtBad &b : h->bad) CHECK(b.who.pid != 90 || !b.points); }        // and nobody else waited
 		// a program that is out is told so, others aren't
 		{ self = {77, 501, {7}}; const HgtOwner me = self; CHECK(!hswRefused()); h->bad[5] = HgtBad{me, false, 20, h->ops.now(h->ops.ctx), h->ops.now(h->ops.ctx) + 1000000000}; CHECK(hswRefused()); nvc_accel_conn *c; CHECK(nvc_accel_open(&c) == AGPU_ENODEV); self = {78, 501, {8}}; CHECK(!hswRefused()); self = {}; h->bad[5] = HgtBad{}; }
 		// the driver stops while both are connected
