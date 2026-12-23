@@ -379,9 +379,10 @@ bool AnaVk::init(std::string &why)
 		devExts[nde++] = VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME;
 	}
 	if (divisor) devExts[nde++] = VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
+	// last, so the retry below can drop it again
+	if (qci.pNext) devExts[nde++] = prioExt;
 	dci.enabledExtensionCount = nde;
 	dci.ppEnabledExtensionNames = devExts;
-	if (qci.pNext) devExts[nde++] = prioExt;
 	dci.queueCreateInfoCount = 1;
 	dci.pQueueCreateInfos = &qci;
 	r = vkCreateDevice(phys, &dci, nullptr, &dev);
@@ -394,6 +395,9 @@ bool AnaVk::init(std::string &why)
 	}
 	if (r == VK_SUCCESS && qci.pNext) globalPriority = gp.globalPriority;
 	anaLog("memory budget query: %s", memoryBudget ? "VK_EXT_memory_budget" : "none (heap size only)");
+	std::string enabled;
+	for (uint32_t i = 0; i < dci.enabledExtensionCount; i++) enabled += std::string(i ? " " : "") + devExts[i];
+	anaLog("device extensions enabled: %s", enabled.c_str());
 	anaLog("queue global priority: %s (%s)", qci.pNext ? (gp.globalPriority == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR ? "high" : "low") : "default",
 	       prioExt ? prioExt : "no global priority extension");
 	if (r != VK_SUCCESS) {
