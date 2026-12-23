@@ -42,6 +42,8 @@ pub struct Entry {
     pub first: u64,
     /// entry index, with bit 32 = returns plainly (main.rs)
     pub word: u64,
+    /// the word of a second entry, for the Swift metadata that names the function as a witness (D_ stub, swiftdoors.rs)
+    pub door: Option<u64>,
     /// ObjC type encoding when it is entered by signature (T_ stub)
     pub typed: Option<String>,
 }
@@ -186,21 +188,24 @@ pub fn emit(g: &In) -> Result<Vec<u8>, String> {
     let (pe, pt, pb) = (g.parts & 1 != 0, g.parts & 2 != 0, g.parts & 4 != 0);
     let mut tsyms: Vec<(String, u64)> = if pe { vec![("_aot_stubs_lo".into(), 0)] } else { vec![] };
     let mut stub_off: HashMap<u64, u64> = HashMap::new();
-    for e in g.entries.iter().filter(|_| pe) {
+    for (e, word, second) in g.entries.iter().filter(|_| pe).flat_map(|e| [(e, Some(e.word), false), (e, e.door, true)]) {
+        let Some(word) = word else { continue };
         align(&mut t, 8, 0x90);
-        stub_off.insert(e.start, t.len() as u64);
-        tsyms.push((format!("_E_{:x}", e.start), t.len() as u64));
+        if !second {
+            stub_off.insert(e.start, t.len() as u64);
+        }
+        tsyms.push((format!("_{}_{:x}", if second { 'D' } else { 'E' }, e.start), t.len() as u64));
         // lea r11, [rip + _U_first]
         t.extend_from_slice(&[0x4c, 0x8d, 0x1d]);
         trel.push((t.len() as u64, format!("_U_{:x}", e.first), R_SIGNED));
         t.extend_from_slice(&[0; 4]);
         // mov r10, word (sign-extended imm32 when it fits, as the assembler picks)
-        if e.word <= 0x7fff_ffff {
+        if word <= 0x7fff_ffff {
             t.extend_from_slice(&[0x49, 0xc7, 0xc2]);
-            t.extend_from_slice(&(e.word as u32).to_le_bytes());
+            t.extend_from_slice(&(word as u32).to_le_bytes());
         } else {
             t.extend_from_slice(&[0x49, 0xba]);
-            t.extend_from_slice(&e.word.to_le_bytes());
+            t.extend_from_slice(&word.to_le_bytes());
         }
         // jmp _aot_enter
         t.push(0xe9);
@@ -403,7 +408,7 @@ pub fn emit(g: &In) -> Result<Vec<u8>, String> {
     }
     let hidden = SymbolScope::Linkage;
     for (n, off) in &tsyms {
-        let global = n.starts_with("_E_") || n.starts_with("_T_") || n.starts_with("_B_") || n.starts_with("_aot_stubs") || regarg_names.contains(n.as_str());
+        let global = n.starts_with("_E_") || n.starts_with("_D_") || n.starts_with("_T_") || n.starts_with("_B_") || n.starts_with("_aot_stubs") || regarg_names.contains(n.as_str());
         w.def(n, text, toff + off, SymbolKind::Text, if global { SymbolScope::Dynamic } else { hidden });
     }
     for (n, off) in &csyms {

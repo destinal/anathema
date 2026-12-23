@@ -41,6 +41,7 @@ mod rtsyms;
 mod variadic_db;
 mod x86names;
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -864,8 +865,13 @@ fn real_main() -> Result<(), String> {
     let mut starts: Vec<(u64, usize, usize)> = p.entry_of.iter().map(|(&s, &(u, e))| (s, u, e)).collect();
     starts.sort();
     // where native Swift code hands values over (rt/aot_swhook.c)
-    let doors = swiftdoors::find(&m, |f| p.entry_of.contains_key(&f) && !typed(&f));
-    eprintln!("m27aot: {} swift functions convert values for native callers", doors.len());
+    let mut doors = swiftdoors::find(&m, |f| p.entry_of.contains_key(&f) && !typed(&f));
+    // whose address the code computes, to hand it to somebody
+    for f in entries::code_refs(&p, &doors.functions()).sites.into_values().collect::<BTreeSet<u64>>() {
+        doors.share(f);
+    }
+    let redirect = doors.redirect();
+    eprintln!("m27aot: {} swift functions convert values for native callers; {} pointers lead to a second entry of a shared one", doors.len(), redirect.len());
     let door_table = doors.table();
     let _ = writeln!(ft, "__attribute__((visibility(\"hidden\"))) const u64 aot_swdoors[] = {{ {} 0 }};", door_table.iter().map(|v| format!("{v:#x}, ")).collect::<String>());
     let _ = writeln!(ft, "__attribute__((visibility(\"hidden\"))) const aot_fent aot_ftab[] = {{");
@@ -882,6 +888,10 @@ fn real_main() -> Result<(), String> {
             ents_s,
             "\t.globl _E_{s:x}\n\t.p2align 3\n_E_{s:x}:\n\tlea r11, [rip + _U_{first:x}]\n\tmov r10, {ew}\n\tjmp _aot_enter"
         );
+        if let Some(d) = doors.second(s) {
+            let w = ew | d;
+            let _ = writeln!(ents_s, "\t.globl _D_{s:x}\n\t.p2align 3\n_D_{s:x}:\n\tlea r11, [rip + _U_{first:x}]\n\tmov r10, {w}\n\tjmp _aot_enter");
+        }
     }
     eprintln!("m27aot: {} entries, {nplain} return plainly, {nbig} async ones pop more than 8 bytes", starts.len());
     let _ = writeln!(ft, "}};");
@@ -1024,6 +1034,7 @@ fn real_main() -> Result<(), String> {
                     start: s,
                     first: p.units[u].entries[0],
                     word: p.entry_word(&m.imports, s, e) | doors.word(s),
+                    door: doors.second(s).map(|d| p.entry_word(&m.imports, s, e) | d),
                     typed: if typed(&s) { Some(mtypes[&s].clone()) } else { None },
                 })
                 .collect(),
@@ -1111,7 +1122,7 @@ fn real_main() -> Result<(), String> {
 
     tm.mark("merge");
     let stamp = if stamp { Some(xlate_stamp(&backend, &m.data, &report_stamp())) } else { None };
-    let out = link::link(link::LinkInput { m: &m, obj, patch, default_ord: -2, plan, nsites, stamp })?;
+    let out = link::link(link::LinkInput { m: &m, obj, patch, default_ord: -2, plan, nsites, stamp, redirect })?;
     tm.mark("link");
     // never a partial -o: the whole output is made and signed in --work, then renamed into place
     let out_name = Path::new(&output).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.clone());

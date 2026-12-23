@@ -242,6 +242,8 @@ pub struct LinkInput<'a> {
     pub plan: crate::entries::Plan,
     /// addresses of entries without room that lifted code computes (for the report)
     pub nsites: usize,
+    /// pointers for the second entry of a function (swiftdoors.rs): where, to which function, relative or not
+    pub redirect: Vec<(u64, u64, bool)>,
     /// `--stamp`: the contents of a `__ANATHEMA,__xlate` section in a segment of its own after __XDATA
     pub stamp: Option<Vec<u8>>,
 }
@@ -721,6 +723,16 @@ pub fn link(li: LinkInput) -> Result<Vec<u8>, String> {
         li.nsites
     );
     eprintln!("m27aot: patched {patched} arm entries");
+    for &(at, f, relative) in &li.redirect {
+        let to = *sym_addr.get(&format!("_D_{f:x}")).ok_or_else(|| format!("no second entry for {f:#x}"))?;
+        if relative {
+            let v = i32::try_from(to as i64 - at as i64).map_err(|_| format!("relative pointer at {at:#x} cannot reach {to:#x}"))?;
+            let fo = m.off_of(at).ok_or("relative pointer outside file")?;
+            out[fo..fo + 4].copy_from_slice(&v.to_le_bytes());
+        } else if let Some(OutFix::Rebase(t, _)) = fixups.get_mut(&at) {
+            *t = to;
+        }
+    }
 
     // Segment table for the new image.
     struct NSeg {
