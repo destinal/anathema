@@ -254,8 +254,9 @@ impl Mac {
             }
             assert_ne!(undo_damaged(&mut esp, can_replace, &mut log), Loader::Failed, "{log}");
         }
-        let kc = self.kc();
-        assert!(can_replace(&kc), "the loader does not start this list: {log}");
+        let there: Vec<(String, usize)> = snapshot(&self.esp).into_iter().map(|(n, d)| (n, d.len())).collect();
+        let kc = Image(self.esp.clone()).read("anathema/xkc.bin").unwrap_or_default();
+        assert!(can_replace(&kc), "boot {}: the loader does not start this list: {log}{there:?}", self.boots);
         let list = listed(&kc);
         for p in [A, B, C] {
             assert!(list.contains(&cdhash(&self.on_disk(p))), "boot {}: {p} is not on the list\n{log}", self.boots);
@@ -317,6 +318,7 @@ fn every_cut(start: &Mac, run: impl Fn(&Updater), then: impl Fn(Mac, bool)) -> u
     for n in 0.. {
         let m = start.copy();
         let done = m.with(n, &run).is_some();
+        eprintln!("power cut before write {n}");
         then(m, done);
         if done {
             return n as usize;
@@ -460,7 +462,7 @@ fn undone_by_the_user_the_programs_go_back_too_whenever_the_power_fails() {
         assert_eq!((m.on_disk(A), m.on_disk(B)), (a(0), b(0)));
         assert_eq!((m.kc()[0], m.env.install()["system"].as_str()), (2, Some("0.1.0")));
         m.no_leftovers();
-        // the undone version's programs go with the next update
+        assert_eq!(listed(&m.kc()), hs(&[&a(0), &b(0), &c()]), "the undone programs are off the list at once");
         let s = m.stage("0.3.0", 13, &[(A, a(2))]);
         assert_eq!(m.with(isize::MAX, |u| u.apply(&s)), Some(Outcome::Done), "{}", m.message());
         assert_eq!(listed(&m.kc()), hs(&[&a(0), &a(2), &b(0), &c()]));

@@ -15,11 +15,11 @@
 use crate::macho::{self, CdHash, Signed};
 use crate::state::{log_line, write_atomic};
 use crate::trustlist::{self, List, KINDS, LAST_UPDATE};
-use crate::updater::{exists, fe, open_fs, private_dir, remove_if, Updater, KEXT_COLLECTION, PENDING};
+use crate::updater::{copy_checked, exists, fe, open_fs, private_dir, remove_if, whole, Updater, KEXT_COLLECTION, PENDING};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const INDEX: &str = "programs.json";
@@ -223,6 +223,10 @@ impl Updater<'_> {
     }
 
     fn drop_next(&self) -> Result<(), String> {
+        // a copy of a collection that a power cut left there
+        let fs = open_fs(self.esp)?;
+        remove_if(&fs.root_dir(), PREV_LISTED)?;
+        fs.unmount().map_err(fe)?;
         (self.before_write)();
         match fs::remove_file(self.record_path("next.json")) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(fe(e)),
@@ -378,6 +382,36 @@ impl Updater<'_> {
         Ok(())
     }
 
+    /// The user undoes `version` and its programs are back: the earlier collection, about to be the one in use, loses the
+    /// undone programs' hashes. Everything on the disk is on both lists, so there is no moment without.
+    pub(crate) fn forget_undone(&self, version: &str) -> Result<(), String> {
+        let Some(r) = self.record("last.json")?.filter(|r| r.version == version && r.stage == Stage::Old) else { return Ok(()) };
+        let stay: BTreeSet<CdHash> = r.programs.iter().flat_map(|p| hashes(&p.old)).collect();
+        let undone: Vec<CdHash> = r.programs.iter().flat_map(|p| hashes(&p.new)).filter(|h| !stay.contains(h)).collect();
+        let mut list = {
+            let fs = open_fs(self.esp)?;
+            let root = fs.root_dir();
+            // an undo that was cut short after this: the collection is in place already
+            if whole(&root, KEXT_COLLECTION).and_then(|b| trustlist::read(&b)).is_some_and(|l| !undone.iter().any(|h| l.has(h))) {
+                return Ok(());
+            }
+            // cut short in `earlier_gets`, PREV may be torn, with the finished copy beside it
+            [PREV, PREV_LISTED].iter().find_map(|p| whole(&root, p).and_then(|b| trustlist::read(&b)))
+                .ok_or("the earlier kext collection is damaged")?
+        };
+        for p in &r.programs {
+            // one that something else changed keeps what it has
+            if !signed(&self.paths.system(&p.path)).is_some_and(|s| hashes(&p.old).iter().all(|h| s.has(h))) {
+                return Ok(());
+            }
+        }
+        for h in &undone {
+            list.entries.remove(h);
+        }
+        list.entries.values_mut().for_each(|e| e.1 &= !LAST_UPDATE);
+        self.earlier_gets(&list)
+    }
+
     /// Finishes what a power cut or a restart left to do. Safe to call at any time, and again.
     pub(crate) fn settle_programs(&self) -> Result<(), String> {
         if let Some(r) = self.record("last.json")?.filter(|r| r.stage == Stage::GoingBack) {
@@ -433,15 +467,7 @@ impl Updater<'_> {
     fn earlier_gets(&self, list: &List) -> Result<(), String> {
         let fs = open_fs(self.esp)?;
         let root = fs.root_dir();
-        // whole, as far as the boot partition's own records say, or nothing
-        let load = |p: &str| -> Option<Vec<u8>> {
-            let mut f = root.open_file(p).ok()?;
-            let len = f.seek(SeekFrom::End(0)).ok()?;
-            f.seek(SeekFrom::Start(0)).ok()?;
-            let mut b = Vec::new();
-            f.read_to_end(&mut b).ok()?;
-            (b.len() as u64 == len).then_some(b)
-        };
+        let load = |p: &str| whole(&root, p);
         let has = |b: &Option<Vec<u8>>| b.as_ref().and_then(|b| trustlist::read(b));
         let prev = load(PREV);
         if has(&prev).as_ref() != Some(list) {
@@ -458,8 +484,7 @@ impl Updater<'_> {
             }
             // PREV is only taken away once the copy is whole, so a copy beside a broken or missing one is good
             if has(&load(PREV_LISTED)).as_ref() == Some(list) {
-                remove_if(&root, PREV)?;
-                root.rename(PREV_LISTED, &root, PREV).map_err(fe)?;
+                copy_checked(&root, PREV_LISTED, PREV)?;
             }
         }
         remove_if(&root, PREV_LISTED)?;

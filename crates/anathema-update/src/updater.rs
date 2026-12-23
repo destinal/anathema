@@ -143,6 +143,31 @@ pub(crate) fn sha_of_esp_file(root: &Root, path: &str) -> Result<String, String>
     Ok(hex(&h.finalize()))
 }
 
+/// A file of the boot partition, if it is all there. Cut off while it was removed, it can keep its name and size.
+pub(crate) fn whole(root: &Root, p: &str) -> Option<Vec<u8>> {
+    // seeking to the end would say how much is left of it, the folder says how much there was
+    let (dir, name) = p.rsplit_once('/')?;
+    let entry = root.open_dir(dir).ok()?.iter().flatten().find(|e| e.is_file() && e.file_name().eq_ignore_ascii_case(name))?;
+    let mut b = Vec::new();
+    entry.to_file().read_to_end(&mut b).ok()?;
+    (b.len() as u64 == entry.len()).then_some(b)
+}
+
+/// A rename on FAT takes the old name away before it writes the new one, so a power cut there loses the file. What the
+/// machine cannot start without is copied instead: `from` stays until the caller has no more use for it.
+pub(crate) fn copy_checked(root: &Root, from: &str, to: &str) -> Result<(), String> {
+    let data = whole(root, from).ok_or_else(|| format!("{from} cannot be read"))?;
+    remove_if(root, to)?;
+    let mut f = root.create_file(to).map_err(|e| format!("create {to}: {e}"))?;
+    f.write_all(&data).map_err(|e| format!("write {to}: {e}"))?;
+    f.flush().map_err(fe)?; // only now it has its size
+    drop(f);
+    if whole(root, to).as_ref() != Some(&data) {
+        return Err(format!("{to} did not read back correctly"));
+    }
+    Ok(())
+}
+
 fn holds_ours(root: &Root, path: &str) -> Result<bool, String> {
     if !exists(root, path)? {
         return Ok(false);
@@ -534,6 +559,7 @@ impl<'a> Updater<'a> {
         for t in targets {
             remove_if(&root, &t.prev())?;
             remove_if(&root, &t.absent())?;
+            remove_if(&root, &format!("{}.new", t.prev()))?;
         }
         remove_if(&root, ROLLED_BACK)?;
         // what the loader counts boots against (anathema-xboot update.rs). Written before the first move, so a swap
@@ -557,7 +583,13 @@ impl<'a> Updater<'a> {
         *swap_started = true;
         for (i, t) in targets.iter().enumerate() {
             begun.push(i);
-            if exists(&root, &t.path)? {
+            if t.path == KEXT_COLLECTION && exists(&root, &t.path)? {
+                // under another name until it is whole: the loader would put a torn one back
+                let copy = format!("{}.new", t.prev());
+                copy_checked(&root, &t.path, &copy)?;
+                root.rename(&copy, &root, &t.prev()).map_err(|e| format!("rename {copy}: {e}"))?;
+                remove_if(&root, &t.path)?;
+            } else if exists(&root, &t.path)? {
                 root.rename(&t.path, &root, &t.prev()).map_err(|e| format!("rename {}: {e}", t.path))?;
             } else {
                 root.create_file(&t.absent()).map_err(fe)?.flush().map_err(fe)?;
@@ -580,6 +612,7 @@ impl<'a> Updater<'a> {
         };
         for t in targets {
             note(remove_if(&root, &t.new_()));
+            note(remove_if(&root, &format!("{}.new", t.prev())));
         }
         for &i in begun {
             let t = &targets[i];
@@ -661,16 +694,28 @@ impl<'a> Updater<'a> {
         self.set("working", "rollback", version, "swap", 0.5, "Going back to the earlier version.");
         applied["undoing"] = json!(true);
         write_atomic(&self.paths.applied(), &serde_json::to_vec_pretty(&applied).map_err(fe)?, 0o644).map_err(fe)?;
+        // these write to the boot partition themselves, and an open view of it would go stale
+        drop(root);
+        fs.unmount().map_err(fe)?;
         // the programs first: the collection in use and the earlier one both list the old and the new ones
         self.programs_undone(applied["version"].as_str().unwrap_or(""))?;
         self.settle_programs()?;
+        self.forget_undone(applied["version"].as_str().unwrap_or(""))?;
+        let fs = open_fs(self.esp)?;
+        let root = fs.root_dir();
         for t in &targets {
             // another system may have put its loader there since: that file and the old copy beside it stay
             if t.path == LOADER && exists(&root, LOADER)? && !holds_ours(&root, LOADER)? {
                 self.log(&format!("{LOADER} is not Anathema's loader, left alone"));
                 continue;
             }
-            if exists(&root, &t.prev())? {
+            if t.path == KEXT_COLLECTION && exists(&root, &t.prev())? {
+                // one that is not whole was being removed: its copy is in place already
+                if whole(&root, &t.prev()).is_some() {
+                    copy_checked(&root, &t.prev(), &t.path)?;
+                }
+                remove_if(&root, &t.prev())?;
+            } else if exists(&root, &t.prev())? {
                 remove_if(&root, &t.path)?;
                 root.rename(&t.prev(), &root, &t.path).map_err(|e| format!("restore {}: {e}", t.path))?;
             } else if exists(&root, &t.absent())? {
