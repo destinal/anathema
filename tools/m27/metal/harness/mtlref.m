@@ -100,6 +100,15 @@ BOOL finish(id<MTLCommandBuffer> cb)
 	[cb commit];
 	[cb waitUntilCompleted];
 	if (cb.status == MTLCommandBufferStatusCompleted) return YES;
+	id<MTLCommandBuffer> empty = [queue commandBuffer]; // a lost device answers nothing any more: like a crash, the next process goes on
+	[empty commit];
+	[empty waitUntilCompleted];
+	if (empty.status != MTLCommandBufferStatusCompleted) {
+		fflush(stdout);
+		printf("\nCRASH %d %s device lost\n", gNo, gName);
+		fflush(stdout);
+		_exit(43);
+	}
 	note(cb.error.localizedDescription ?: @"command buffer failed");
 	return NO;
 }
