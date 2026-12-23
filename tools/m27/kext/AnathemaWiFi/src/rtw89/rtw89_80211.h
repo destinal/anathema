@@ -145,7 +145,9 @@ struct ieee80211_eht_mcs_nss_supp_20mhz_only { union { struct { u8 rx_tx_mcs7_ma
 struct ieee80211_eht_mcs_nss_supp_bw { union { struct { u8 rx_tx_mcs9_max_nss, rx_tx_mcs11_max_nss, rx_tx_mcs13_max_nss; }; u8 rx_tx_max_nss[3]; }; };
 struct ieee80211_eht_mcs_nss_supp { union { struct ieee80211_eht_mcs_nss_supp_20mhz_only only_20mhz; struct { struct ieee80211_eht_mcs_nss_supp_bw _80, _160, _320; } bw; }; };
 struct ieee80211_sta_eht_cap { bool has_eht; struct ieee80211_eht_cap_elem_fixed eht_cap_elem; struct ieee80211_eht_mcs_nss_supp eht_mcs_nss_supp; u8 eht_ppe_thres[32]; };
-/* HE MAC and PHY Capabilities Information, 9.4.2.248: field X at bit N of the element is in octet N / 8 */
+/* HE MAC and PHY Capabilities Information, 9.4.2.248: field X at bit N of the element is in octet N / 8.
+ * Checked 2026-12-23 against two other BSD-licensed readings of the standard: every HE name against FreeBSD's
+ * sys/net80211/ieee80211.h, HT and VHT against that and hostap's ieee802_11_defs.h (test/rtw89 has the numbers) */
 #define IEEE80211_HE_MAC_CAP0_HTC_HE 0x01
 #define IEEE80211_HE_MAC_CAP1_TF_MAC_PAD_DUR_16US 0x08
 #define IEEE80211_HE_MAC_CAP2_ALL_ACK 0x02
@@ -159,7 +161,7 @@ struct ieee80211_sta_eht_cap { bool has_eht; struct ieee80211_eht_cap_elem_fixed
 #define IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G 0x04
 #define IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G 0x08
 #define IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_80PLUS80_MHZ_IN_5G 0x10
-#define IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_MASK_ALL 0xfe
+#define IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_MASK_ALL 0x1e
 #define IEEE80211_HE_PHY_CAP1_DEVICE_CLASS_A 0x10
 #define IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD 0x20
 #define IEEE80211_HE_PHY_CAP1_HE_LTF_AND_GI_FOR_HE_PPDUS_0_8US 0x40
@@ -197,7 +199,7 @@ struct ieee80211_sta_eht_cap { bool has_eht; struct ieee80211_eht_cap_elem_fixed
 #define IEEE80211_HE_PHY_CAP9_RX_1024_QAM_LESS_THAN_242_TONE_RU 0x08
 #define IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_COMP_SIGB 0x10
 #define IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_NON_COMP_SIGB 0x20
-#define IEEE80211_HE_PHY_CAP9_NOMINAL_PKT_PADDING_16US 0x80
+#define IEEE80211_HE_PHY_CAP9_NOMINAL_PKT_PADDING_16US 2	/* the field's value, not its bits */
 #define IEEE80211_HE_PHY_CAP9_NOMINAL_PKT_PADDING_MASK 0xc0
 #define IEEE80211_PPE_THRES_NSS_MASK 0x07
 #define IEEE80211_PPE_THRES_RU_INDEX_BITMASK_MASK 0x78
@@ -206,7 +208,7 @@ struct ieee80211_sta_eht_cap { bool has_eht; struct ieee80211_eht_cap_elem_fixed
 #define IEEE80211_HE_6GHZ_CAP_MAX_AMPDU_LEN_EXP 0x0038
 #define IEEE80211_HE_6GHZ_CAP_MAX_MPDU_LEN 0x00c0
 #define IEEE80211_HE_OPERATION_ER_SU_DISABLE 0x00010000
-/* EHT, 9.4.2.323. The 8852C has none of it: no code that uses these runs on it, and no test has checked them */
+/* EHT, 9.4.2.323. The 8852C has none of it: no code that uses these runs on it. Only partly checked */
 #define IEEE80211_EHT_MAC_CAP0_MAX_MPDU_LEN_MASK 0xc0
 #define IEEE80211_EHT_PHY_CAP0_320MHZ_IN_6GHZ 0x02
 #define IEEE80211_EHT_PHY_CAP0_NDP_4_EHT_LFT_32_GI 0x08

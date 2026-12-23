@@ -681,7 +681,7 @@ struct napi_struct { int (*poll)(struct napi_struct *, int); struct list_head en
 #define netif_napi_del(n) ((void)(n))
 #define alloc_netdev_dummy(n) kzalloc_obj(struct net_device)
 #define free_netdev(d) kfree(d)
-void rtw_napi_add(struct napi_struct *n, int (*poll)(struct napi_struct *, int));
+void rtw_napi_add(struct napi_struct *n, int (*poll)(struct napi_struct *, int)); void rtw_napi_forget(void);
 bool napi_schedule(struct napi_struct *n); void napi_enable(struct napi_struct *n); void napi_disable(struct napi_struct *n);
 void napi_synchronize(struct napi_struct *n); bool napi_complete_done(struct napi_struct *n, int work);
 #define napi_is_scheduled(n) ((n)->scheduled)
