@@ -6,6 +6,7 @@
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
 #include "rtw89_80211.h"
+#include "rtw89_sta.h"
 
 /* ---- bitmaps, bytes, sorting ---- */
 static unsigned long next_bit(const unsigned long *p, unsigned long n, unsigned long from, unsigned long flip)
@@ -690,22 +691,27 @@ void napi_disable(struct napi_struct *n)
 		(void)WAIT(n, !n->running, 0ULL);
 }
 
-void rtw_lnx_interrupt(void)
+/* one round, so that the caller can give up the card lock and hand on what came in before the next */
+int rtw_lnx_interrupt(int hard)
 {
+	int r = 0;
 	irq_thread = rtw_os_self();
-	if (irq.hard && irq.hard(0, irq.arg) == IRQ_WAKE_THREAD && irq.thread)
+	if (hard && irq.hard && irq.hard(0, irq.arg) == IRQ_WAKE_THREAD && irq.thread)
 		irq.thread(0, irq.arg);
-	for (unsigned i = 0; i < nnapi; i++)
-		while (i < nnapi && napis[i]->on && napis[i]->scheduled) {
-			struct napi_struct *n = napis[i];
-			n->running = 1;
-			n->poll(n, NAPI_POLL_WEIGHT);
-			n->running = 0;
-			rtw_os_wake(n);
-			rtw_os_unlock();		/* let transmission have a turn */
-			rtw_os_lock();
-		}
+	for (unsigned i = 0; i < nnapi; i++) {
+		struct napi_struct *n = napis[i];
+		if (!n->on || !n->scheduled)
+			continue;
+		n->running = 1;
+		if (n->poll(n, NAPI_POLL_WEIGHT))
+			r |= RTW_LNX_WORK;
+		n->running = 0;
+		rtw_os_wake(n);
+		if (i < nnapi && n->on && n->scheduled)
+			r |= RTW_LNX_MORE;
+	}
 	irq_thread = NULL;
+	return r;
 }
 
 /* ---- PCI capabilities ---- */

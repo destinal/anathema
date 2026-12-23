@@ -926,7 +926,9 @@ void ieee80211_rx_napi(struct ieee80211_hw *hw, struct ieee80211_sta *sta, struc
 		rx_mgmt(s);
 		return;
 	}
-	if (!ieee80211_is_data(fc) || !S.joined || !S.assoc || !ether_addr_equal(h->addr2, S.sta->addr) ||
+	/* (from the authentication on: the first EAPOL frame follows the association response at once, before associated() is
+	 * through. to_host() lets nothing else pass until rtw_sta_authorize()) */
+	if (!ieee80211_is_data(fc) || !S.joined || S.state < IEEE80211_STA_AUTH || !ether_addr_equal(h->addr2, S.sta->addr) ||
 	    ieee80211_has_tods(fc) || !ieee80211_has_fromds(fc) ||
 	    (!(h->addr1[0] & 1) && !ether_addr_equal(h->addr1, S.vif->addr)) || ether_addr_equal(h->addr3, S.vif->addr)) {
 		kfree_skb(s);				/* not for us, or our own broadcast on its way back */
@@ -1780,8 +1782,19 @@ void rtw_sta_stop(void)
 void rtw_sta_poll(void)
 {
 	ENTER();
-	if (S.started && !S.dead && S.hw->ops->rfkill_poll)
+	/* (while it runs, the driver looks by itself every two seconds) */
+	if (S.registered && !S.dead && S.hw->ops->rfkill_poll)
 		S.hw->ops->rfkill_poll(S.hw);
+	LEAVE();
+}
+
+int rtw_sta_radio_off(void) { return S.rfkill; }
+
+void rtw_sta_resume(void)
+{
+	ENTER();
+	if (S.registered && !S.started && S.drv->driver.pm)
+		S.drv->driver.pm->resume(&S.pdev.dev);
 	LEAVE();
 }
 

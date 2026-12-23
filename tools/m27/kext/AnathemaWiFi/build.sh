@@ -37,6 +37,8 @@ HAVE=
 [ -z "${QWX_FW_DIR:-}" ] || { . $SRC/qwx/build.inc; HAVE=-DANX_HAVE_QWX; }
 # MT76_FW_DIR=dir with fetch_firmware_mt76.py's files: MediaTek MT7921 and MT7922
 [ -z "${MT76_FW_DIR:-}" ] || { . $SRC/mt76/build.inc; HAVE="$HAVE -DANX_HAVE_MT76"; }
+# RTW89_FW_DIR=dir with fetch_firmware_rtw89.py's file: Realtek RTL8852CE
+[ -z "${RTW89_FW_DIR:-}" ] || { . $SRC/rtw89/build.inc; HAVE="$HAVE -DANX_HAVE_RTW89"; }
 CXX="$CXX $HAVE"; cxx1 $SRC/backend_select.cpp select
 cxx1 AnathemaWiFi.cpp frontend
 cc1 anx_sysctl.c sysctl

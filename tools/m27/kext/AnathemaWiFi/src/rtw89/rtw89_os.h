@@ -46,6 +46,7 @@ typedef __PTRDIFF_TYPE__ rtw_ssize_t;
 #define noinline __attribute__((noinline))
 #undef __always_inline
 #define __always_inline inline __attribute__((always_inline))
+#undef __counted_by
 #define __counted_by(m)
 #define __counted_by_le(m)
 #define __nonstring
@@ -659,7 +660,7 @@ enum { IRQ_NONE, IRQ_HANDLED, IRQ_WAKE_THREAD };
 int devm_request_threaded_irq(struct device *d, int irq, irq_handler_t h, irq_handler_t t, unsigned long f, const char *n, void *arg);
 void devm_free_irq(struct device *d, int irq, void *arg);
 #define synchronize_irq(i) ((void)(i))
-void rtw_lnx_interrupt(void);	/* from the interrupt thread; runs NAPI too */
+/* (rtw_lnx_interrupt() is in rtw89_sta.h, for the OS layer) */
 enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE, DMA_FROM_DEVICE };
 #define DMA_BIT_MASK(n) ((n) == 64 ? ~0ULL : (1ULL << (n)) - 1)
 #define dma_set_mask_and_coherent(d, m) 0	/* everything the OS layer hands out lies below 4 GB */

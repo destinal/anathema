@@ -81,7 +81,18 @@ void rtw_sta_get(struct rtw_sta_state *s);
 /* 0: channel CH may not be used, 1: listening only until an access point was heard, 2: free (the project's world table) */
 int rtw_sta_channel_rule(int ch);
 
-/* rtw89_lnx.c, for the OS layer */
+/* 1 while the machine's switch keeps the radio off, as last seen (radio_switch() reports changes) */
+int rtw_sta_radio_off(void);
+/* the machine slept with the card without power: before the next rtw_sta_start() */
+void rtw_sta_resume(void);
+
+/* rtw89_lnx.c, for the OS layer; the card lock is held around all of them */
+void rtw_lnx_start(void);			/* before the two threads that call rtw_lnx_worker(0) and (1) */
+void rtw_lnx_worker(int wiphy);			/* returns after rtw_lnx_stop() */
+void rtw_lnx_stop(void);
+/* from the interrupt thread, HARD: an interrupt came, or may have. One round of reception and transmission reports */
+enum { RTW_LNX_MORE = 1, RTW_LNX_WORK = 2 };	/* call it again (HARD 0); there was something to do */
+int rtw_lnx_interrupt(int hard);
 unsigned rtw_skb_outstanding(void);
 void rtw_skb_free_all(void);
 
