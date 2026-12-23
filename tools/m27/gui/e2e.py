@@ -242,7 +242,7 @@ def install(a, out):
     bystander = out / "bystander.raw"
     make_bystander(bystander, a.size_gib)
     before = digest(bystander)
-    port = a.port
+    port = local_port(a.port)
     disks = ["-drive", f"if=none,id=stick,readonly=on,format=raw,file={stick}", "-device", "usb-storage,bus=xhci.0,drive=stick,bootindex=0",
              "-drive", f"if=none,id=target,format=raw,file={a.target},discard=unmap,detect-zeroes=unmap,cache=none,aio=native", "-device", "nvme,serial=ANATHEMAE2E01,drive=target",
              # the bystander is written to if the installer writes to it: no snapshot, no read-only flag
@@ -396,6 +396,16 @@ def finish_install(a, out, result, proc, bystander, before):
     return result
 
 
+def local_port(want=0):
+    """A free local port, or `want` if nobody has it: two tests on one computer must not share one."""
+    with socket.socket() as s:
+        try:
+            s.bind(("127.0.0.1", want))
+        except OSError as e:
+            sys.exit(f"local port {want} is taken ({e.strerror}): another installer test is probably running here; leave --port out to get a free one")
+        return s.getsockname()[1]
+
+
 def boot(a, out, name="boot"):
     password = (out / "password").read_text().strip()
     disks = ["-drive", f"if=none,id=target,format=raw,file={a.target},discard=unmap,cache=none,aio=native", "-device", "nvme,serial=ANATHEMAE2E01,drive=target,bootindex=0",
@@ -462,7 +472,7 @@ def main():
     ap.add_argument("--boot-mem", type=int, default=8192)
     ap.add_argument("--boot-smp", type=int, default=4)
     ap.add_argument("--seconds", type=int, default=900, help="how long the first start may take")
-    ap.add_argument("--port", type=int, default=47411, help="local port forwarded to the installer's debug port")
+    ap.add_argument("--port", type=int, default=0, help="local port forwarded to the installer's debug port (0 = a free one)")
     ap.add_argument("--visible", action="store_true", help="show the guest in a window (it takes no keyboard or mouse unless clicked)")
     ap.add_argument("--skip-boot", action="store_true")
     ap.add_argument("--stop-test", action="store_true", help="stop the installation during the download instead of finishing it")

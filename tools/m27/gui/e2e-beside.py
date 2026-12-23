@@ -630,11 +630,12 @@ def main():
     ap.add_argument("--boot-mem", type=int, default=6144)
     ap.add_argument("--boot-smp", type=int, default=4)
     ap.add_argument("--seconds", type=int, default=900)
-    ap.add_argument("--port", type=int, default=47411)
+    ap.add_argument("--port", type=int, default=0, help="local port for the debug port (0 = a free one)")
     ap.add_argument("--skip-boot", action="store_true")
     ap.add_argument("--ovmf-code")
     ap.add_argument("--ovmf-vars")
     a = ap.parse_args()
+    a.port = e2e.local_port(a.port)
     if not a.ovmf_code:
         found = next(((c, v) for c, v in e2e.OVMF if os.path.exists(c) and os.path.exists(v)), None)
         if not found:
