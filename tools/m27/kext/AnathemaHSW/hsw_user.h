@@ -4,7 +4,7 @@
 #pragma once
 #include <stdint.h>
 enum { HSW_DESKTOP = 88 };
-static inline bool hswIsDesktop(uint32_t uid, uint32_t real, uint32_t saved) { return uid == HSW_DESKTOP && (real == HSW_DESKTOP || (!real && !saved)); }
+static inline bool hswIsDesktop(uint32_t uid, uint32_t real, uint32_t saved) { return uid == HSW_DESKTOP && real == saved && (real == HSW_DESKTOP || !real); }
 static inline uint32_t hswUserId(uint32_t uid, uint32_t real, uint32_t saved) { return hswIsDesktop(uid, real, saved) ? (uint32_t)HSW_DESKTOP : real; }
 // Who may open it: root; at anhswclient=2, for our test VM only, WindowServer as well. Nobody else at any level
 enum { HSW_CLIENT_ROOT = 1, HSW_CLIENT_DESKTOP = 2 };
