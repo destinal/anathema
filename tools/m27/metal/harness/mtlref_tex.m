@@ -238,6 +238,16 @@ static void samplers(void)
 		id s = samp(1, 0, 0, ^(MTLSamplerDescriptor *d) { d.normalizedCoordinates = NO; });
 		if (run1(kern(kSrc, @"sm_nolod"), MTLSizeMake(64, 1, 1), @[ one ], @[ s ], @[ o, buf(pc, sizeof pc) ])) emit("", "f32:0.05", o.contents, 1024);
 	}
+	for (int fl = 0; fl < 2; fl++) // pixel coordinates with texel offsets, on texel corners and centres (MPS's median, blurs, convolutions)
+		for (int g = 0; g < 2; g++) {
+			if (!begin("samp.pixel.offset.%s%s", fl ? "lin" : "near", g ? ".gather" : "")) continue;
+			id<MTLTexture> one = [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];
+			float pc[256] = {0};
+			for (int i = 0; i < 64; i++) pc[i * 4] = i % 8 + (g ? 0.75f : fl ? 0.5f : 0), pc[i * 4 + 1] = i / 8 + (g ? 0.75f : fl ? 0.25f : 0);
+			id s = samp(fl, 0, 0, ^(MTLSamplerDescriptor *d) { d.normalizedCoordinates = NO; });
+			if (run1(kern(kSrc, g ? @"ga_f" : @"sm_off"), MTLSizeMake(64, 1, 1), @[ one ], @[ s ], @[ o, buf(pc, sizeof pc) ]))
+				emit("", g ? "f32:1e-4" : fl ? "f32:40" : "f32:0.05", o.contents, g ? 64 * 64 : 1024);
+		}
 	// samplers in the shader
 	NSString *cs = @"kernel void k(texture2d<float> t [[texture(0)]], device float4 *o [[buffer(0)]], const device float4 *c [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
 		"  constexpr sampler a(address::repeat, filter::linear, mip_filter::linear), b(coord::pixel, address::clamp_to_edge, filter::nearest), z(address::clamp_to_zero, filter::nearest),\n"

@@ -80,6 +80,9 @@ struct ana_args {
 // views a texture does not have are 0, so every access to them is harmless (03 §10.4).
 // Samplers are the base index of a group of ANA_SAMPLER_VARIANTS consecutive VkSamplers made from one Metal sampler
 // (03 §10.6): the shader adds the variant it needs. Group 0 is the default sampler (nearest, clamp to edge; 03 §11.4).
+// A sampler with pixel coordinates has ANA_SAMPLER_PIXEL set: Vulkan forbids texel offsets with unnormalized
+// coordinates (Intel's hardware samples nothing then), so the shader adds the offset to the coordinates instead.
+#define ANA_SAMPLER_PIXEL 0x80000000u
 #define ANA_STORAGE_INDEX 0x00ffffffu
 #define ANA_STORAGE_LEVELS_SHIFT 24 // 4 bits: the view's levels - 1; writes to a level past them go nowhere
 #define ANA_STORAGE_ALPHA 0x10000000u // A8Unorm kept as R8: writes store alpha in red
