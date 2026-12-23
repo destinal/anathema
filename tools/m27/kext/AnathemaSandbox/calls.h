@@ -109,13 +109,16 @@ static inline int anx_builtin_known(const char *name) {
 /* call 22's answer for a name */
 static inline int anx_call22_answer(const char *name) { return anx_builtin_known(name) ? 0 : ANX_ENOENT; }
 
-/* Programs that test their own sandbox and exit when it lets through what their profile denies. siriactionsd (the
- * Shortcuts service) applies com.apple.siriactionsd.sb with call 0, then opens its compiled-profile cache directory
- * and exits 1 when that works ("sandbox not properly applied"; launchd restarts it every 10 s and Control Center's
- * controls crash without its VoiceShortcuts service). Report mode cannot serve them, so the evaluator enforces their
- * own profile from the start (ansb_enforce_self=0: report mode for them too). */
+/* Programs whose own profile is enforced from the start, also in report mode (ansb_enforce_self=0: report mode for
+ * them too), because they do not work without its refusals.
+ * siriactionsd (the Shortcuts service) tests its own sandbox: it applies com.apple.siriactionsd.sb with call 0, then
+ * opens its compiled-profile cache directory and exits 1 when that works ("sandbox not properly applied"; launchd
+ * restarts it every 10 s and Control Center's controls crash without its VoiceShortcuts service).
+ * dasd asks com.apple.OSIntelligence.charging once at its start and waits for the answer for good; ospredictiond never
+ * serves that name on a computer without a battery. com.apple.dasd.sb does not allow the lookup, so on a Mac dasd gets
+ * an error at once. Let through, it hangs, cloudd waits for it, and no app hears that there is no iCloud account. */
 static inline int anx_self_checker(const char *who) {
-    static const char *const names[] = { "siriactionsd" };
+    static const char *const names[] = { "siriactionsd", "dasd" };
     for (unsigned i = 0; i < sizeof names / sizeof *names; i++) {
         const char *a = names[i], *b = who;
         while (*a && *a == *b) a++, b++;

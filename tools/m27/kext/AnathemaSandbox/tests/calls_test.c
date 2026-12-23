@@ -54,6 +54,8 @@ int main(void) {
     /* siriactionsd exits unless its own profile denies its cache directory: it is enforced even in report mode */
     assert(anx_self_checker("siriactionsd") && !anx_self_checker("siriactionsd2") && !anx_self_checker("siri"));
     assert(!anx_self_checker("TextEdit") && !anx_self_checker(""));
+    /* dasd waits for good for a service its own profile refuses it: enforced too */
+    assert(anx_self_checker("dasd") && !anx_self_checker("das") && !anx_self_checker("dasdd"));
     /* ansb_enforce_proc's names: whole names only */
     assert(anx_in_names("TextEdit", "TextEdit") && !anx_in_names("TextEdit", "TextEdi") && !anx_in_names("TextEdit", "TextEdit2"));
     assert(anx_in_names("TextEdit,Preview", "Preview") && anx_in_names("TextEdit,Preview", "TextEdit") && !anx_in_names("TextEdit,Preview", "view"));

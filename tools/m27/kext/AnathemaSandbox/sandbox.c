@@ -22,7 +22,7 @@
  * ask) ask the process's profile. THIS TIGHTENS CHECKS, but by default only in words: REPORT-ONLY, a denial is logged
  * ("would deny", sysctl security.mac.sandbox.denies) and allowed. Boot args: ansb_enforce=1 returns the denials
  * (ansb_enforce_proc=NAME[,NAME...]: only for processes of these names); programs that test their own sandbox and exit without it
- * (siriactionsd, calls.h anx_self_checker) are enforced from the start, ansb_enforce_self=0 leaves them in report mode;
+ * (siriactionsd) or hang without it (dasd; both calls.h anx_self_checker) are enforced from the start, ansb_enforce_self=0 leaves them in report mode;
  * ansb_eval=0 turns the evaluator off (the behaviour before it). There is no platform profile and no built-in profile (both live inside Apple's Sandbox.kext; README.md).
  * Everything it answers without implementing it is logged (unimpl.c): the syscall calls, the MAC hooks it registers
  * logging stubs for (hooks.h; each returns 0, what the kernel computes when no policy has the hook) and the five
@@ -1953,7 +1953,7 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
            "unimplemented calls logged (sysctl security.mac.sandbox.unimpl)\n",
            e ? "NOT registered" : "registered", e, stubs, anx_eval_on ? (anx_enforce ? "ENFORCING" : "report-only") : "off",
            anx_enforce_proc[0] ? " for " : "", anx_enforce_proc,
-           anx_enforce_self ? ", enforcing for programs that test their own sandbox (siriactionsd)" : "");
+           anx_enforce_self ? ", enforcing for programs that don't work without their own sandbox (siriactionsd, dasd)" : "");
     printf("AnathemaSandbox: exec spawn attribute %s\n", !anx_eval_on ? "ignored (evaluator off)" : anx_spawnattr_on ?
            "applied (app sandbox: stashed for secinitd; built-in names applied; other names kill the exec, EINVAL)" :
            "logged only (ansb_spawnattr=0)");
