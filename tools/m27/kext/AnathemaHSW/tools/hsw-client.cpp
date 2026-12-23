@@ -1,3 +1,7 @@
+// hsw-client race SECONDS      one thread submits a batch while two others rewrite it, unmap it and free it
+// hsw-client edge              batches at the end of the address space, without an end, at bad addresses, bad pointers
+// hsw-client kill TIMES how    programs that are killed (how = kill) or exit without freeing anything (exit) while their shader runs without an end
+// hsw-client spin TURNS GROUPS TIMES   shaders that only turn; TURNS 0: without an end
 // hsw-client [CLIENTS [SECONDS]]: AnathemaHSW's user client from a program in macOS, as root, booted with anhsw=1 anhswclient=1.
 // Each client is a process of its own with the same addresses: adds up 4096 numbers with the execution units (4096, 256, 16, 1) and
 // checks the sum, over and over, and that addresses only the others use hold nothing of theirs. build: build_client.sh. MIT licence.
@@ -20,6 +24,8 @@ kern_return_t IOServiceClose(io_object_t);
 kern_return_t IOConnectCallMethod(mach_port_t, uint32_t, const uint64_t *, uint32_t, const void *, size_t, uint64_t *, uint32_t *, void *, size_t *);
 kern_return_t IOConnectMapMemory64(io_object_t, uint32_t, mach_port_t, uint64_t *, uint64_t *, uint32_t);
 pid_t fork(void); pid_t waitpid(pid_t, int *, int);
+int kill(pid_t, int); int pipe(int *); int usleep(unsigned);
+int pthread_create(void **, const void *, void *(*)(void *), void *); int pthread_join(void *, void **);
 }
 static io_object_t C;
 static int me;
@@ -29,16 +35,133 @@ static uint32_t call(uint32_t sel, const void *si, size_t sil, void *so = nullpt
 	return (uint32_t)IOConnectCallMethod(C, sel, in, nin, si, sil, out, out ? &n : nullptr, so, so ? &l : nullptr);
 }
 #define MUST(x) do { uint32_t e_ = (x); if (e_) { printf("client %d: line %d: 0x%x\n", me, __LINE__, e_); return 1; } } while (0)
+static uint32_t lastBo;
+static uint32_t bindAt(uint32_t op, uint32_t handle, uint64_t va, uint64_t size)
+{
+	agpu_vm_bind_op o = {op, 0, handle, 0, va, 0, size};
+	agpu_vm_bind b; memset(&b, 0, sizeof b); b.op_count = 1; b.op_ptr = (uint64_t)&o;
+	return call(AGPU_VM_BIND, &b, sizeof b);
+}
 static uint32_t *bo(uint64_t size, uint64_t va)
 {
 	agpu_bo_new n; memset(&n, 0, sizeof n); n.info.domain = AGPU_BO_DOMAIN_GART | AGPU_BO_DOMAIN_MAPPABLE; n.info.size = size;
 	uint64_t a = 0, l = 0;
 	if (uint32_t e = call(AGPU_BO_NEW, &n, sizeof n, &n, sizeof n)) { printf("client %d: BO_NEW 0x%x\n", me, e); return nullptr; }
 	if (int e = IOConnectMapMemory64(C, (uint32_t)n.info.map_handle, mach_task_self(), &a, &l, 1)) { printf("client %d: map 0x%x\n", me, e); return nullptr; }
-	agpu_vm_bind_op op = {AGPU_VM_BIND_OP_MAP, 0, n.info.handle, 0, va, 0, size};
-	agpu_vm_bind b; memset(&b, 0, sizeof b); b.op_count = 1; b.op_ptr = (uint64_t)&op;
-	if (uint32_t e = call(AGPU_VM_BIND, &b, sizeof b)) { printf("client %d: VM_BIND 0x%x\n", me, e); return nullptr; }
+	lastBo = n.info.handle;
+	if (uint32_t e = bindAt(AGPU_VM_BIND_OP_MAP, n.info.handle, va, size)) { printf("client %d: VM_BIND 0x%x\n", me, e); return nullptr; }
 	return (uint32_t *)a;
+}
+static uint32_t channel; static uint64_t sync1, point;
+static int begin()
+{
+	io_object_t s = IOServiceGetMatchingService(0, IOServiceMatching("AnathemaHSWGPU")); uint64_t zero = 0;
+	if (!s) { printf("no AnathemaHSWGPU\n"); return 2; }
+	if (uint32_t e = (uint32_t)IOServiceOpen(s, mach_task_self(), AGPU_CLIENT_TYPE, &C)) { printf("open: 0x%x\n", e); return 3; }
+	agpu_vm_init vi = {1ull << 30, 1 << 20}; MUST(call(AGPU_VM_INIT, &vi, sizeof vi));
+	agpu_channel_alloc ca; memset(&ca, 0, sizeof ca); ca.tt_ctxdma_handle = AGPU_ENGINE_RUNLIST_GR; MUST(call(AGPU_CHANNEL_ALLOC, &ca, sizeof ca, &ca, sizeof ca));
+	channel = (uint32_t)ca.channel;
+	MUST(call(AGPU_SYNC_CREATE, nullptr, 0, nullptr, 0, &zero, 1, &sync1, 1));
+	return 0;
+}
+static uint32_t exec(uint64_t va, uint32_t bytes, uint64_t pushAt = 0, uint64_t sigAt = 0)
+{
+	agpu_exec_push push = {va, bytes, 0}; agpu_sync sig = {AGPU_SYNC_TIMELINE, (uint32_t)sync1, point + 1};
+	agpu_exec e; memset(&e, 0, sizeof e); e.channel = channel; e.push_count = 1; e.push_ptr = pushAt ? pushAt : (uint64_t)&push; e.sig_count = 1; e.sig_ptr = sigAt ? sigAt : (uint64_t)&sig;
+	uint32_t r = call(AGPU_EXEC, &e, sizeof e); if (!r) point++; return r;
+}
+static uint32_t wait(double s)
+{
+	uint64_t first = 0; struct { agpu_sync_wait w; agpu_sync_point p; } w = {{(uint64_t)(s * 1e9), AGPU_SYNC_WAIT_ALL, 1}, {(uint32_t)sync1, 0, point}};
+	return call(AGPU_SYNC_WAIT, &w, sizeof w, nullptr, 0, nullptr, 0, &first, 1);
+}
+static double now() { return (double)mach_absolute_time() / 1e9; }
+static uint32_t *store(uint32_t *p, uint32_t va, uint32_t v) { const uint32_t t[] = {MI(OP_STORE_DW, 2), 0, va, v}; for (uint32_t x : t) *p++ = x; return p; }
+
+static volatile uint32_t *raceCmd; static volatile bool raceEnd; static uint64_t swaps, rebinds;
+static void *rewrite(void *)                            // allowed, forbidden and senseless commands in turn, in the middle of the batch
+{
+	for (uint32_t i = 0; !raceEnd; i++) { static const uint32_t w[] = {0, 0x11000001, 0x18800100, 0xffffffff, 0x7a000002, 0x05000000}; raceCmd[600 + i * 7 % 400] = w[i % 6]; if (i % 64 == 0) for (int k = 600; k < 1000; k++) raceCmd[k] = 0; swaps++; }
+	return nullptr;
+}
+static uint32_t raceBo;
+static void *rebind(void *)                             // takes the batch's page away and puts another one there, and frees the first
+{
+	while (!raceEnd) {
+		bindAt(AGPU_VM_BIND_OP_UNMAP, 0, 0x11000, 4096); usleep(50);
+		agpu_bo_new n; memset(&n, 0, sizeof n); n.info.domain = AGPU_BO_DOMAIN_GART | AGPU_BO_DOMAIN_MAPPABLE; n.info.size = 4096;
+		if (call(AGPU_BO_NEW, &n, sizeof n, &n, sizeof n)) continue;
+		bindAt(AGPU_VM_BIND_OP_MAP, n.info.handle, 0x11000, 4096); usleep(200);
+		uint64_t h = raceBo; raceBo = n.info.handle; call(AGPU_BO_CLOSE, nullptr, 0, nullptr, 0, &h, 1); rebinds++;
+	}
+	return nullptr;
+}
+static int race(double seconds)
+{
+	if (int e = begin()) return e;
+	uint32_t *cmd = bo(4096, 0x10000), *data = bo(4096, 0x400000), *more = bo(4096, 0x11000);
+	if (!cmd || !data || !more) return 1;
+	raceBo = lastBo;
+	uint32_t *p = store(cmd, 0x400000, 1); (void)p; raceCmd = cmd;       // no end: the batch goes on into the page that comes and goes
+	void *t[2]; pthread_create(&t[0], nullptr, rewrite, nullptr); pthread_create(&t[1], nullptr, rebind, nullptr);
+	uint64_t ok = 0, refused = 0, other = 0; uint32_t code = 0; double end = now() + seconds;
+	while (now() < end) { uint32_t e = exec(0x10000, 8192); if (!e) ok++; else if (++refused && e != 0xe00002c2) { other++; code = e; } if (ok % 16 == 15) wait(5); }
+	raceEnd = true; for (void *x : t) pthread_join(x, nullptr);
+	uint32_t w = wait(5);
+	for (int k = 4; k < 1024; k++) cmd[k] = 0;
+	p = store(cmd, 0x400004, 0x600d); *p++ = MI(OP_BATCH_END, 0); *p++ = 0;
+	uint32_t e = exec(0x10000, 64), w2 = wait(5);
+	printf("race: %llu accepted, %llu refused (%llu with another code, last 0x%x), %llu words changed, %llu times another page; last wait 0x%x; then a good one: 0x%x 0x%x %x\n", (unsigned long long)ok, (unsigned long long)refused, (unsigned long long)other, code,
+	       (unsigned long long)swaps, (unsigned long long)rebinds, w, e, w2, ((volatile uint32_t *)data)[1]);
+	return !(refused && !e && !w2 && ((volatile uint32_t *)data)[1] == 0x600d);
+}
+static int edge()
+{
+	if (int e = begin()) return e;
+	uint32_t *data = bo(4096, 0x400000), *last = bo(4096, 0x7ffff000), *c = bo(4096, 0x10000); int bad = 0;
+	if (!data || !last || !c) return 1;
+	auto want = [&](const char *what, uint32_t e, bool ok) { bool right = (e == 0) == ok; bad += !right; printf("%s %-52s 0x%x\n", right ? "ok  " : "FAIL", what, e); };
+	uint32_t *p = store(last + 1016, 0x400000, 0x1a57); *p++ = MI(OP_BATCH_END, 0); *p++ = 0;
+	want("a batch at the last page, its end near the last word", exec(0x7ffffFe0, 24), true); want("  runs", wait(5), true); want("  and has stored", ((volatile uint32_t *)data)[0] != 0x1a57, true);
+	last[1023] = 0; p = store(last + 1019, 0x400000, 1); want("a batch that runs off the end of the space", exec(0x7fffffe0, 32), false);
+	want("a batch longer than the space", exec(0x7ffff000, 8192), false);
+	want("a batch where nothing is mapped", exec(0x30000000, 64), false);
+	want("a batch above 2 GB", exec(0x80000000ull, 64), false); want("a batch above 4 GB", exec(0x100010000ull, 64), false); want("an odd address", exec(0x10004, 64), false); want("no length", exec(0x10000, 0), false);
+	for (int k = 0; k < 1024; k++) c[k] = 0;
+	want("a batch without an end, then nothing mapped", exec(0x10000, 65536), false);
+	c[0] = MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT; c[1] = 0x10000; want("a loop", exec(0x10000, 64), false);
+	c[1] = 0x50000000; want("goes on where nothing is mapped", exec(0x10000, 64), false);
+	c[0] = MI(OP_BATCH_END, 0); c[1] = 0;
+	want("the list of batches at a bad pointer", exec(0x10000, 64, 0x1000), false); want("  at a kernel address", exec(0x10000, 64, 0xffffff8000200000ull), false); want("the syncs at a bad pointer", exec(0x10000, 64, 0, 0x1000), false);
+	uint64_t h = 0; want("bind of nothing", bindAt(AGPU_VM_BIND_OP_MAP, 0, 0x20000, 4096), false); want("bind over the end", bindAt(AGPU_VM_BIND_OP_MAP, lastBo, 0x7ffff000, 8192), false); (void)h;
+	p = store(c, 0x400000, 0x600d); *p++ = MI(OP_BATCH_END, 0); *p++ = 0; want("a good one afterwards", exec(0x10000, 64), true); want("  runs", wait(5), true); want("  and has stored", ((volatile uint32_t *)data)[0] != 0x600d, true);
+	return bad;
+}
+static int spinJob(uint32_t turns, uint32_t groups)
+{
+	static uint32_t *cmd, *page; if (!cmd) { cmd = bo(4096, 0x10000); page = bo(4096, 0x20000); if (!cmd || !page) return 1; }
+	spinPage(page, turns); uint32_t *q = copyGroups(cmd, 0x20000, 0, groups); *q++ = MI(OP_BATCH_END, 0); *q++ = 0;
+	return (int)exec(0x10000, (uint32_t)((char *)q - (char *)cmd));
+}
+static int spin(uint32_t turns, uint32_t groups, int times)
+{
+	if (int e = begin()) return e;
+	double t = now(); int e = 0; for (int i = 0; i < times && !e; i++) e = spinJob(turns, groups);
+	uint32_t w = e ? 0 : wait(30); printf("spin %u turns, %u groups, %d times: submit 0x%x, wait 0x%x after %.0f ms\n", turns, groups, times, e, w, (now() - t) * 1e3);
+	return w || e;
+}
+static int killed(int times, bool byKill)
+{
+	int bad = 0; double t0 = now(), worst = 0;
+	for (int i = 0; i < times; i++) {
+		int p[2]; if (pipe(p)) return 1;
+		pid_t c = fork();
+		if (!c) { char ok = !begin() && bo(1 << 20, 0x1000000) && !spinJob(0, i & 1 ? 100000 : 140); if (write(p[1], &ok, 1)) {} usleep(byKill ? 100000000 : 2000); _exit(0); }
+		char ok = 0; if (read(p[0], &ok, 1) != 1 || !ok) bad++; close(p[0]); close(p[1]);
+		usleep(1000 + (i * 7919) % 30000); double t = now(); if (byKill) kill(c, 9); int st; waitpid(c, &st, 0); t = now() - t; if (t > worst) worst = t;
+	}
+	printf("%d programs %s with a shader running: %d didn't start right, the longest took %.0f ms to go, %.1f s in all\n", times, byKill ? "killed" : "that just left", bad, worst * 1e3, now() - t0);
+	return bad;
 }
 static int client(double seconds)
 {
@@ -86,6 +209,11 @@ static int client(double seconds)
 }
 int main(int argc, char **argv)
 {
+	auto arg = [&](int i, int def) { return argc > i ? atoi(argv[i]) : def; };
+	if (argc > 1 && !strcmp(argv[1], "race")) { int r = race(arg(2, 5)); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
+	if (argc > 1 && !strcmp(argv[1], "edge")) { int r = edge(); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
+	if (argc > 1 && !strcmp(argv[1], "spin")) return spin((uint32_t)arg(2, 0), (uint32_t)arg(3, 140), arg(4, 1));
+	if (argc > 1 && !strcmp(argv[1], "kill")) { int r = killed(arg(2, 50), argc < 4 || strcmp(argv[3], "exit")); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
 	int n = argc > 1 ? atoi(argv[1]) : 1, bad = 0; double s = argc > 2 ? atof(argv[2]) : 2;
 	for (me = 0; me < n && me < 16; me++) if (!fork()) { int r = client(s); fflush(stdout); _exit(r); }
 	for (int st; waitpid(-1, &st, 0) > 0;) bad += st != 0;

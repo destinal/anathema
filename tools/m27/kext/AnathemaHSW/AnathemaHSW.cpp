@@ -13,6 +13,7 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#include <sys/proc.h>
 #include "hgt.h"
 #include "hgt_regs.h"
 #include "accel_hsw.h"
@@ -51,8 +52,10 @@ void hswLock() { IOLockLock(gLock); }
 void hswUnlock() { IOLockUnlock(gLock); }
 void hswWork() { IOLockWakeup(gLock, gWake, false); }
 void hswSleepMs(uint32_t ms) { IOSleep(ms); }
-void *hswAlloc(size_t n) { return IOMallocZero(n); }
-void hswFree(void *p, size_t n) { IOFree(p, n); }
+static SInt64 heldBytes, heldPages;                 // to see that nothing stays when the last client is gone
+void *hswAlloc(size_t n) { void *p = IOMallocZero(n); if (p) OSAddAtomic64((SInt64)n, &heldBytes); return p; }
+void hswFree(void *p, size_t n) { OSAddAtomic64(-(SInt64)n, &heldBytes); IOFree(p, n); }
+uint32_t hswSelf() { return (uint32_t)proc_selfpid(); }
 
 static uint64_t nowNs(void *) { uint64_t t; absolutetime_to_nanoseconds(mach_absolute_time(), &t); return t; }
 static void logLine(void *, const char *f, ...) __attribute__((format(printf, 2, 3)));
@@ -68,6 +71,7 @@ static bool dmaAlloc(void *, uint32_t pages, HgtMem *m)
 	if (!ok) { if (bus) IOFree(bus, pages * sizeof(uint64_t)); d->release(); return false; }
 	for (uint32_t i = 0; i < pages; i++) { IOByteCount n; bus[i] = d->getPhysicalSegment(i * 4096ull, &n, kIOMemoryMapperNone); }
 	bzero(d->getBytesNoCopy(), pages * 4096ull);
+	OSAddAtomic64(pages, &heldPages);
 	m->cpu = d->getBytesNoCopy(); m->bus = bus; m->pages = pages; m->handle = d;
 	return true;
 }
@@ -76,6 +80,7 @@ static void dmaFree(void *, HgtMem *m)
 	IOBufferMemoryDescriptor *d = (IOBufferMemoryDescriptor *)m->handle;
 	d->complete();
 	d->release();
+	OSAddAtomic64(-(SInt64)m->pages, &heldPages);
 	IOFree(m->bus, m->pages * sizeof(uint64_t));
 }
 
@@ -164,6 +169,7 @@ void AnathemaHSW::worker(void *arg, wait_result_t)
 	me->gpu = hswGpuPublish(me);
 	IOLockLock(me->lock);
 	uint64_t said = 0;
+	uint32_t before = 0;
 	while (!me->ending) {
 		uint64_t jobs = me->h->st.jobs + me->h->st.hangs;
 		hgtPump(me->h);
@@ -173,6 +179,11 @@ void AnathemaHSW::worker(void *arg, wait_result_t)
 			HLOG("%llu jobs, %llu switches, clearing %llu us each, wrong directory %llu, hangs %llu, resets %llu", me->h->st.jobs, me->h->st.switches, me->h->st.clears ? me->h->st.clearNs / me->h->st.clears / 1000 : 0,
 			     me->h->st.badDir, me->h->st.hangs, me->h->st.resets);
 		}
+		uint32_t clients = 0;
+		for (uint32_t i = 1; i < HGT_SPACES; i++) clients += me->h->space[i].open;
+		if (before && !clients && me->gpu) HLOG("no client left: %lld pages and %lld bytes held, %u entries or pages left over; %llu jobs, hangs %llu, resets %llu, out %llu, refused %llu", heldPages, heldBytes, hgtLeftovers(me->h),
+		                                        me->h->st.jobs, me->h->st.hangs, me->h->st.resets, me->h->st.bans, me->h->st.refused);
+		before = clients;
 		uint64_t until;
 		clock_interval_to_deadline(hgtIdle(me->h) ? 100 : 1, kMillisecondScale, &until);
 		IOLockSleepDeadline(me->lock, &me->ending, *(AbsoluteTime *)&until, THREAD_UNINT);

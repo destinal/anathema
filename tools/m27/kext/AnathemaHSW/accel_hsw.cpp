@@ -73,12 +73,25 @@ int nvc_accel_open(nvc_accel_conn **out)
 	if (!H) return AGPU_ENODEV;
 	nvc_accel_conn *c = (nvc_accel_conn *)hswAlloc(sizeof *c);
 	if (!c) return AGPU_ENOMEM;
-	if (!(c->s = hgtOpen(H, &e))) { hswFree(c, sizeof *c); return err(e); }
+	if (!(c->s = hgtOpen(H, &e, hswSelf()))) { hswFree(c, sizeof *c); return err(e); }
 	c->gen = gen;
 	*out = c;
 	return AGPU_OK;
 }
-void nvc_accel_close(nvc_accel_conn *c) { Locked l; if (HgtSpace *s = space(c)) hgtClose(H, s); hswFree(c, sizeof *c); }
+// Waits until the chip no longer reaches what c had, without keeping the lock meanwhile: others go on submitting
+static HgtSpace *quiet(nvc_accel_conn *c)
+{
+	HgtSpace *s;
+	while ((s = space(c)) && !hgtTryQuiesce(H, s)) { hswUnlock(); hswSleepMs(1); hswLock(); }
+	return s;
+}
+void nvc_accel_close(nvc_accel_conn *c)
+{
+	Locked l;
+	if (HgtSpace *s = space(c)) hgtLeave(H, s);
+	if (HgtSpace *s = quiet(c)) hgtClose(H, s);
+	hswFree(c, sizeof *c);
+}
 int nvc_accel_vm_init(nvc_accel_conn *c, uint64_t, uint64_t) { Locked l; if (!space(c)) return AGPU_ENODEV; c->vm = true; return AGPU_OK; }     // the kernel needs nothing there
 
 int nvc_accel_bo_vram(nvc_accel_conn *, uint64_t, uint64_t, uint32_t, nvc_accel_bo **) { return AGPU_ENOSPC; }         // there is none: system memory instead
@@ -116,7 +129,7 @@ int nvc_accel_unmap(nvc_accel_conn *c, uint64_t va, uint64_t size)
 	if (!s) return AGPU_OK;                                 // nothing reaches anything any more, or nvc_accel_keep_pages
 	if (!rangeOk(va, size)) return AGPU_EINVAL;
 	int e = hgtUnmap(H, s, va, (uint32_t)(size >> 12));
-	hgtQuiesce(H, s);                                       // the pages may be given back as soon as this returns
+	quiet(c);                                               // the pages may be given back as soon as this returns
 	hswAccelDone();
 	return err(e);
 }

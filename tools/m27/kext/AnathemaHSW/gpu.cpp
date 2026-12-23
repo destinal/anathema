@@ -1,7 +1,6 @@
 // AnathemaHSW's AnathemaGPU interface: NVClean's user client (NVClean/src/kext/gpuclient.cpp, with its limits, sync objects and
 // surface fences, built unchanged under other class names: build.sh) on accel_hsw.cpp.
-// For our own test programs only: root, and boot arguments anhsw=1 anhswclient=1. A batch isn't checked yet, and the chip lets
-// any batch read registers (README.md): no other program may ever get this before there is a parser.
+// For our own test programs only: root, and boot arguments anhsw=1 anhswclient=1, until it is decided otherwise.
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOUserClient.h>
 #include <sys/kauth.h>
@@ -64,7 +63,7 @@ IOService *hswGpuPublish(IOService *owner)
 	g->begin(nullptr, nullptr);
 	g->setProperty(AGPU_SERVICE_PROPERTY, AGPU_ABI_MAJOR, 32);
 	g->registerService();
-	mk_log("user client for our own tests, root only (anhswclient=1). Batches are not checked");
+	mk_log("user client for our own tests, root only (anhswclient=1). Batches are copied and checked");
 	return g;
 }
 void hswGpuGone(IOService *g) { if (g) { ((AnathemaHSWGPU *)g)->end(); g->terminate(); g->release(); } }
