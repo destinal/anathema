@@ -30,7 +30,6 @@ Every client has its own page directory, scratch page and register image. One cl
 - The engine's clock stays at its fastest non-turbo step while the driver runs, also when idle.
 - Interrupts come only through AnathemaFB when it sets modes (`anfb=33`); else the worker looks every millisecond.
 - A running shader can't be interrupted: whoever waits, waits until it ends or until the limit (0.5 s without progress, 3 s in all).
-- No child thread was ever seen to run on the chip (below), so what one would do is not known.
 
 ## Seam with AnathemaFB (same PCI device)
 AnathemaFB has the GGTT entries below the length of BAR 2 and the display registers; AnathemaHSW the entries above it, except the first 128, and
@@ -59,17 +58,19 @@ locked out, and one program alone can't lock out its user's others; a user's own
 
 ## What one program may take
 A process gets 8 connections, 64 jobs and 9 MB of batch copies at a time, the processes of one user together three quarters of what there is (127 connections, 256
-jobs, 48 MB). A submission beyond that waits; if others hold what it lacks, it counts as waiting for the engine. After a job of more than 50 ms the engine is kept
-for programs with short jobs as long as that one took, if there are any: programs with long jobs, however many, get half of the time then.
+jobs, 48 MB). A submission beyond that waits; if others hold what it lacks, it counts as waiting for the engine. The last quarter of a
+user's share is for processes that have nothing yet. After a job of more than 50 ms the engine is kept for programs with short jobs as long as that one took, while they have
+some to run: programs with long jobs, however many, get half of the time then. A new program goes at once, unless the last new one had a long job.
 
 ## System sleep
 Before it, what runs is finished or stopped, the clients' registers are saved, the engine is reset and let go. After it, all GGTT entries, clock and registers are
 set anew and the waiting jobs run; programs notice nothing but the time. Seen in a VM (the chip loses everything there too): 4 sleeps, 3 under three working clients.
 
 ## Threads that outlive their job
-The manual says that the thread spawner keeps no books of child threads. Tried on the chip (`hgt_vfio child`): a compute thread that says it is done and goes on for
-30 ms (its job ends only when it does), and one that asks for a child (none runs; the engine hangs and is stopped). A media thread's request does nothing; that pipeline is
-refused by the parser.
+The manual says that the thread spawner keeps no books of child threads, so this was tried on the chip (`hgt_vfio child`). Compute, media, pixel and vertex shaders
+can start a child thread. In every run the job ended only when the child had, 95 ms later if it counted that long, also when the client's batch had no flush at the end: the ring's
+own flush waits for it. The same for a thread that tells the spawner it is done and goes on. About half of the requests from compute, pixel and vertex shaders hang the
+engine instead; that job is stopped and counted like any other. The clearing above is the second net.
 
 ## What a change of client costs (HD 4600, `hgt_vfio cost`)
 About 95 us, 56 of them clearing. The 4.5 ms before were mostly the clock: the engine ignores a clock request while RP_CONTROL is off and ran at 200 MHz.
