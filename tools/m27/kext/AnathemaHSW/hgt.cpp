@@ -103,6 +103,7 @@ void workarounds(Hgt *h)
 {
 	rmw(h, GAC_ECO_BITS, 0, ECOBITS_PPGTT_CACHE64B);
 	rmw(h, GAM_ECOCHK, 0, ECOCHK_PPGTT_WB | ECOCHK_ARB_PRIO_SOL);
+	wr(h, ARB_MODE, mDis(ARB_MODE_SWIZZLE));                // i915 may have left it on; programs that compute tiled addresses count on off
 	rmw(h, SQ_CHICKEN_MBC, 0, SQ_CHICKEN_MBC_SQINTMOB);     // WaCatErrorRejectionIssue
 	wr(h, PREDICATE_RESULT_2, 0);                           // GT2: no lower slice
 	wr(h, SCRATCH1, SCRATCH1_L3_ATOMICS_DISABLE);           // L3 atomics hang the chip (i915: "L3 caching of data atomics doesn't work")
@@ -573,6 +574,8 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 	uint32_t cap = rd(h, RP_STATE_CAP);
 	if (cap & 0xff) clock(h, cap & 0xff);                   // the fastest non-turbo step, as long as the driver runs
 	h->st = HgtStats{};
+	// TILECTL's half of the swizzling isn't in the range agreed with the display's driver: only looked at
+	if (rd(h, TILECTL) & TILECTL_SWZCTL) LOG(h, "TILECTL (%x) still swizzles tiled memory", rd(h, TILECTL));
 	h->ops.delay(h->ops.ctx, 1000);
 	LOG(h, "engine up: ring head %x, directory %x, clock step %u of %u (50 MHz each)", rd(h, RING_HEAD), rd(h, PP_DIR_BASE), rd(h, RPSTAT1) >> 7 & 0x7f, cap & 0xff);
 	return HGT_OK;

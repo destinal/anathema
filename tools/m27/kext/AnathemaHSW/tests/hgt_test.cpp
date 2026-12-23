@@ -184,6 +184,14 @@ int main(int argc, char **)
 		hgtStop(r.h.get());
 		CHECK(!r.s.allocs && !r.s.violations);
 	}
+	{   // tiled memory isn't swizzled, whatever the driver before us left, also after a reset
+		Sim s; HgtOps o = s.ops(); std::unique_ptr<Hgt> h{new Hgt()}; s.reg[ARB_MODE] = ARB_MODE_SWIZZLE | 1;
+		CHECK(!hgtStart(h.get(), &o, (uint64_t)BORDER << 12) && s.reg[ARB_MODE] == 1);
+		s.reg[ARB_MODE] |= ARB_MODE_SWIZZLE; h->unchecked = true; int e; HgtSpace *a = hgtOpen(h.get(), &e); uint64_t q; HgtMem m; o.alloc(o.ctx, 1, &m); hgtMap(h.get(), a, 0x10000, m.bus, 1);
+		((uint32_t *)m.cpu)[0] = MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT; ((uint32_t *)m.cpu)[1] = 0x10000; HgtBatch b{0x10000, 8}; hgtSubmit(h.get(), a, &b, 1, &q);
+		for (int i = 0; i < 2000000 && !hgtIdle(h.get()); i++) { hgtPump(h.get()); s.t += 50000; }
+		CHECK(a->dead && s.reg[ARB_MODE] == 1); hgtClose(h.get(), a); o.free(o.ctx, &m); hgtStop(h.get()); CHECK(!s.violations);
+	}
 	{   // the parser between client and chip
 		Rig r(v);
 		r.h->unchecked = false;

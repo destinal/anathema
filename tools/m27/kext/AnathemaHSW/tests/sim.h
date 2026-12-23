@@ -176,7 +176,7 @@ struct Sim {
 			reg[RING_CTL] = reg[RING_HEAD] = reg[RING_TAIL] = reg[RING_MI_MODE] = 0; ctx = 0; inBatch = dead = false; tlb.clear(); memset(gpr, 0, sizeof gpr); return;
 		}
 		if (r == GFX_FLSH_CNTL) gtlb.clear();
-		bool masked = r == RING_MI_MODE || r == RING_INSTPM || r == GFX_MODE || r == GT_MODE || r == CACHE_MODE_0 || r == ROW_CHICKEN3 || r == HALF_SLICE_CHICKEN3;
+		bool masked = r == RING_MI_MODE || r == RING_INSTPM || r == GFX_MODE || r == ARB_MODE || r == GT_MODE || r == CACHE_MODE_0 || r == ROW_CHICKEN3 || r == HALF_SLICE_CHICKEN3;
 		if (masked) v = (reg[r] & ~(v >> 16)) | (v & v >> 16);
 		if (r == RING_INSTPM && v & SYNC_FLUSH) { if (!idle() && !(reg[RING_MI_MODE] & STOP_RING)) bad("sync flush on a busy ring"); tlb.clear(); v &= ~(SYNC_FLUSH | TLB_INVALIDATE); }
 		if (r == PP_DIR_BASE) { if (reg[RING_CTL] & 1) bad("directory loaded with the ring on"); if (ctx && ctx != (BORDER + 1024)) bad("directory loaded while a client's registers are live"); loadDir(v); return; }
