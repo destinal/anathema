@@ -19,6 +19,8 @@ static NSString *const kSrc = @
 "vertex VP vsv(uint i [[vertex_id]], uint n [[instance_id]], const device In *v [[buffer(0)]]) { VP o; o.pos = v[i].pos; o.col = v[i].col * float(n + 1) / 3; o.vp = n; return o; }\n"
 "struct VC { float4 pos [[position]]; float4 col; float cd [[clip_distance]][2]; };\n"
 "vertex VC vsc(uint i [[vertex_id]], const device In *v [[buffer(0)]]) { VC o; o.pos = v[i].pos; o.col = v[i].col; o.cd[0] = v[i].pos.x + .3; o.cd[1] = .4 - v[i].pos.y; return o; }\n"
+"struct VSh { float4 pos [[position, shared]]; float4 col [[shared]]; };\n"
+"vertex VSh vssh(uint i [[vertex_id]], const device In *v [[buffer(0)]]) { VSh o; o.pos = v[i].pos; o.col = v[i].col; return o; }\n"
 "fragment float4 fs(V2 in [[stage_in]]) { return in.col; }\n"
 "fragment float4 fsinfo(V2 in [[stage_in]], bool ff [[front_facing]], uint pid [[primitive_id]]) { return float4(in.pos.xy / 32, ff ? 1 : .25, float(pid + 1) / 16); }\n"
 "fragment float4 fspos(V2 in [[stage_in]]) { return in.pos; }\n"
@@ -348,7 +350,7 @@ static void raster(void)
 	}
 	struct { const char *n; NSString *vs, *fs; int samples; MTLPixelFormat f; } S[] = {
 		{"interp", @"vs", @"fs", 1}, {"position", @"vs", @"fspos", 1, MTLPixelFormatRGBA32Float}, {"derivs", @"vs", @"fsder", 1}, {"discard", @"vs", @"fsdisc", 1}, {"flat", @"vsf", @"fsflat", 1},
-		{"clipdist", @"vsc", @"fs", 1}, {"msaa4", @"vs", @"fs", 4}, {"msaa2", @"vs", @"fs", 2}, {"msaa4.f16", @"vs", @"fs", 4, MTLPixelFormatRGBA16Float}, {"msaa4.srgb", @"vs", @"fs", 4, MTLPixelFormatRGBA8Unorm_sRGB},
+		{"clipdist", @"vsc", @"fs", 1}, {"shared", @"vssh", @"fs", 1}, {"msaa4", @"vs", @"fs", 4}, {"msaa2", @"vs", @"fs", 2}, {"msaa4.f16", @"vs", @"fs", 4, MTLPixelFormatRGBA16Float}, {"msaa4.srgb", @"vs", @"fs", 4, MTLPixelFormatRGBA8Unorm_sRGB},
 		{"maskout", @"vs", @"fsmask", 4}, {"maskin", @"vs", @"fssmask", 4}, {"persample", @"vsf", @"fssample", 4}, {"samplepos", @"vs", @"fsspos", 4}, {"centroid", @"vsf", @"fsflat", 4}, {"msaa8", @"vs", @"fs", 8}};
 	for (unsigned k = 0; k < sizeof S / sizeof *S; k++) {
 		if (!begin("raster.%s", S[k].n)) continue;

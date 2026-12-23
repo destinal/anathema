@@ -5,6 +5,8 @@
 
 #define F(m, v, b, k, ...) {MTLPixelFormat##m, VK_FORMAT_##v, b, 1, 1, k, __VA_ARGS__}
 #define C(m, v, b, s, ...) {MTLPixelFormat##m, VK_FORMAT_##v, b, 4, 4, 'f', false, false, s, __VA_ARGS__}
+// ASTC is left out on purpose: uploading it through Venus hung the GPU of an Intel UHD 630 (i915 resets, 2026-12-22), and
+// NVIDIA and AMD cards do not have it. Weather brings ASTC 8x8: it needs decoding on the CPU.
 static const AnaFormat kFormats[] = {
 	F(A8Unorm, R8_UNORM, 1, 'f', false, false, false, true), // stored as R8: alpha swizzle on reads, .aaaa on writes
 	F(R8Unorm, R8_UNORM, 1, 'f', false, false, false, false, MTLPixelFormatR8Unorm_sRGB),

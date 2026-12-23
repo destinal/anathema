@@ -753,9 +753,9 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 	if (offPresentV && constInt(offPresentV) && offV && !isZero(offV)) {
 		offset = value(offV);
 		constOffset = isa<Constant>(offV);
-		if (!constOffset && !gather)
-			throw Unsupported("non-constant texel offset on a sample (03 §10.6)");
-		if (!constOffset) {
+		if (!constOffset && !gather && tn.grad)
+			throw Unsupported("non-constant texel offset on a sample with gradients (03 §10.6)");
+		if (!constOffset && gather) {
 			if (!opt.gatherExtended)
 				throw Unsupported("non-constant gather offset without shaderImageGatherExtended");
 			b.capability(spv::CapabilityImageGatherExtended);
@@ -789,6 +789,36 @@ Id Translator::textureCall(CallInst *ci, const std::string &name)
 		layer = b.op(spv::OpConvertUToF, f32, {layer});
 
 	Id rType = compare && !gather ? f32 : b.tVec(compType(k), 4);
+	if (offset && !constOffset && !gather) {
+		// Vulkan takes only constant offsets on samples: moved by hand instead, in texels of the level that is read
+		// (rounded; MPS's Lanczos reads level 0)
+		const Id tc = tn.coords == 1 ? f32 : b.tVec(f32, tn.coords), tu = tn.coords == 1 ? tU32 : b.tVec(tU32, tn.coords);
+		Id by = b.op(spv::OpConvertSToF, tc, {offset});
+		b.capability(spv::CapabilityImageQuery);
+		Id level = b.cU32(0);
+		if (!(explicitLod && lodV && isZero(lodV) && !minLodV)) {
+			Id l = lod;
+			if (!l) {
+				Id q = b.op(spv::OpSampledImage, b.tSampledImage(it), {img, loadSampler(smp, variant, snu)});
+				if (nu || snu) b.decorate(q, spv::DecorationNonUniform);
+				l = b.op(spv::OpCompositeExtract, f32, {b.op(spv::OpImageQueryLod, b.tVec(f32, 2), {q, coord}), 0u});
+			}
+			l = b.op(spv::OpExtInst, f32, {b.glsl450(), 40 /* FMax */, l, b.cFloatBits(f32, 0)});
+			level = b.op(spv::OpConvertFToU, tU32, {b.op(spv::OpExtInst, f32, {b.glsl450(), 1 /* Round */, l})});
+			level = b.op(spv::OpExtInst, tU32, {b.glsl450(), 38 /* UMin */, level, b.op(spv::OpISub, tU32, {b.op(spv::OpImageQueryLevels, tU32, {img}), b.cU32(1)})});
+		}
+		Id size = b.op(spv::OpImageQuerySizeLod, tn.coords + tn.arrayed == 1 ? tU32 : b.tVec(tU32, tn.coords + tn.arrayed), {img, level});
+		if (tn.arrayed)
+			size = tn.coords == 1 ? b.op(spv::OpCompositeExtract, tU32, {size, 0u}) : b.op(spv::OpVectorShuffle, tu, {size, size, 0u, 1u});
+		Id scaled = fop(spv::OpFDiv, tc, {by, b.op(spv::OpConvertUToF, tc, {size})});
+		if (!cs) { // pixel coordinates (abi.h): the offset as it is
+			Id px = b.op(spv::OpINotEqual, b.tBool(), {b.op(spv::OpBitwiseAnd, tU32, {b.op(spv::OpUConvert, tU32, {smp}), b.cU32(ANA_SAMPLER_PIXEL)}), b.cU32(0)});
+			if (tn.coords > 1) px = b.op(spv::OpCompositeConstruct, b.tVec(b.tBool(), tn.coords), std::vector<uint32_t>(tn.coords, px));
+			scaled = b.op(spv::OpSelect, tc, {px, by, scaled});
+		}
+		coord = fop(spv::OpFAdd, tc, {coord, scaled});
+		offset = 0;
+	}
 	// the instruction itself; addOffset: the offset goes into the (pixel) coordinates
 	auto sample = [&](bool addOffset) {
 		Id c = coord;

@@ -18,6 +18,8 @@ static NSString *const kSrc = @
 "  o[i] = t.sample(s, c[i].xy); }\n"
 "kernel void sm_off(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], device float4 *o [[buffer(0)]], const device float4 *c [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
 "  o[i] = t.sample(s, c[i].xy, level(c[i].z), int2(1, -2)) * 1000 + t.sample(s, c[i].xy, level(c[i].z), int2(-8, 7)); }\n"
+"kernel void sm_dynoff(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], device float4 *o [[buffer(0)]], const device float4 *c [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
+"  o[i] = t.sample(s, c[i].xy, level(0), int2(i % 5, 3 - int(i % 7))); }\n"
 "kernel void sm_grad(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], device float4 *o [[buffer(0)]], const device float4 *c [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
 "  float g = exp2(c[i].z) / 8; o[i] = t.sample(s, c[i].xy, gradient2d(float2(g, 0), float2(0, g / 2))); }\n"
 "kernel void sm_gradmin(texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], device float4 *o [[buffer(0)]], const device float4 *c [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
@@ -248,6 +250,30 @@ static void samplers(void)
 			if (run1(kern(kSrc, g ? @"ga_f" : @"sm_off"), MTLSizeMake(64, 1, 1), @[ one ], @[ s ], @[ o, buf(pc, sizeof pc) ]))
 				emit("", g ? "f32:1e-4" : fl ? "f32:40" : "f32:0.05", o.contents, g ? 64 * 64 : 1024);
 		}
+	for (int k = 0; k < 3; k++) { // ASTC: blocks of one colour (void extent), where the device has it (not on Intel Macs)
+		static const struct { const char *n; MTLPixelFormat f; int w; } A[] = {{"8x8", MTLPixelFormatASTC_8x8_LDR, 8}, {"8x8.srgb", MTLPixelFormatASTC_8x8_sRGB, 8}, {"4x4", MTLPixelFormatASTC_4x4_LDR, 4}};
+		if (!begin("astc.%s", A[k].n)) continue;
+		if (![dev supportsFamily:MTLGPUFamilyApple2]) { note(@"no ASTC"); continue; }
+		id<MTLTexture> a = [dev newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:A[k].f width:2 * A[k].w height:2 * A[k].w mipmapped:NO]];
+		if (!a) { note(@"no texture"); continue; }
+		uint8_t bl[64];
+		for (int i = 0; i < 4; i++) {
+			uint16_t col[4] = {(uint16_t)(i * 0x5555), 0x4000, (uint16_t)(0xffff - i * 0x3333), (uint16_t)(0xffff - i * 0x1111)};
+			memset(bl + i * 16, 0xff, 8);
+			bl[i * 16] = 0xfc, bl[i * 16 + 1] = 0xfd;
+			memcpy(bl + i * 16 + 8, col, 8);
+		}
+		[a replaceRegion:MTLRegionMake2D(0, 0, 2 * A[k].w, 2 * A[k].w) mipmapLevel:0 withBytes:bl bytesPerRow:32];
+		if (run1(kern(kSrc, @"rd_f"), MTLSizeMake(8, 8, 1), @[ a ], @[], @[ o ])) emit("", "f32:0.005", o.contents, 1024);
+	}
+	for (int k = 0; k < 3; k++) { // an offset that is only known at run time (MPS's Lanczos)
+		if (!begin("samp.dynoffset.%s", k == 0 ? "near" : k == 1 ? "lin" : "pixel")) continue;
+		id<MTLTexture> one = [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];
+		float pc[256] = {0};
+		for (int i = 0; i < 64; i++) pc[i * 4] = (i % 8 + 0.5f) / (k < 2 ? one.width : 1), pc[i * 4 + 1] = (i / 8 + 0.25f) / (k < 2 ? one.height : 1);
+		id s = samp(k == 1, 0, k == 1 ? 2 : 0, ^(MTLSamplerDescriptor *d) { d.normalizedCoordinates = k < 2; });
+		if (run1(kern(kSrc, @"sm_dynoff"), MTLSizeMake(64, 1, 1), @[ one ], @[ s ], @[ o, buf(pc, sizeof pc) ])) emit("", k == 1 ? "f32:0.05" : "f32:1e-4", o.contents, 1024);
+	}
 	// samplers in the shader
 	NSString *cs = @"kernel void k(texture2d<float> t [[texture(0)]], device float4 *o [[buffer(0)]], const device float4 *c [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
 		"  constexpr sampler a(address::repeat, filter::linear, mip_filter::linear), b(coord::pixel, address::clamp_to_edge, filter::nearest), z(address::clamp_to_zero, filter::nearest),\n"
