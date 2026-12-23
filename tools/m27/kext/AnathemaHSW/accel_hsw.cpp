@@ -36,7 +36,7 @@ int nvc_accel_mock(void) { return 0; }
 int nvc_accel_keep_pages(void) { Locked l; return stuck || (H && H->stuck); }
 uint64_t nvc_accel_features(void)
 {
-	return AGPU_FEATURE_SYNC_TIMELINE | AGPU_FEATURE_SYNC_EXPORT | AGPU_FEATURE_SYNC_TRANSFER | AGPU_FEATURE_WAIT_SUBMITTED | AGPU_FEATURE_ASYNC_BIND | AGPU_FEATURE_EXEC;
+	return AGPU_FEATURE_SYNC_TIMELINE | AGPU_FEATURE_SYNC_EXPORT | AGPU_FEATURE_SYNC_TRANSFER | AGPU_FEATURE_WAIT_SUBMITTED | AGPU_FEATURE_ASYNC_BIND | AGPU_FEATURE_EXEC | AGPU_FEATURE_USER_MEMORY;
 }
 int nvc_accel_device_info(nvc_accel_conn *, struct agpu_device_info *o)
 {

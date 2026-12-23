@@ -32,6 +32,9 @@ int mk_thread_start(mk_thread_fn *fn, void *arg)
 	thread_deallocate(t);
 	return 0;
 }
+// Public xnu, osfmk/x86_64/pmap.h (not in the SDK's headers): is the page in one of the ranges of memory the machine started with?
+extern "C" boolean_t pmap_valid_page(ppnum_t);
+bool agpu_is_ram(uint64_t phys) { return !(phys >> 39) && pmap_valid_page((ppnum_t)(phys >> 12)); }
 // the display is AnathemaFB's: no twins
 IOReturn scan_twin(const void *, uint32_t, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t, uint64_t *) { return kIOReturnUnsupported; }
 void scan_twin_gone(const void *) {}

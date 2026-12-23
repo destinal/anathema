@@ -37,6 +37,7 @@ typedef struct task *task_t;
 #define kIOReturnBusy            ((IOReturn)0xe00002d5)
 #define kIOReturnTimeout         ((IOReturn)0xe00002d6)
 #define kIOReturnNotReady        ((IOReturn)0xe00002d8)
+#define kIOReturnNotPermitted    ((IOReturn)0xe00002e2)
 #define kIOReturnNotAttached     ((IOReturn)0xe00002d9)
 #define kIOReturnAborted         ((IOReturn)0xe00002eb)
 #define kIOReturnNotFound        ((IOReturn)0xe00002f0)
@@ -90,11 +91,14 @@ public:
     uint8_t *bytes = nullptr;
     int prepared = 0;
     int fd = -1;                    /* an IOBufferMemoryDescriptor's pages: a memory file, which every mapping of it maps again */
+    uint8_t *range = nullptr;       /* a program's memory by address: prepare() makes bytes, a view that stays when the program unmaps it */
     static IOMemoryDescriptor *withAddressRange(uint64_t phys, uint64_t n, IOOptionBits, task_t);
     static IOMemoryDescriptor *forUser(const void *p, uint64_t n);
     void free() override;
-    IOReturn prepare(int = 0) { prepared++; return kIOReturnSuccess; }
-    IOReturn complete(int = 0) { prepared--; return kIOReturnSuccess; }
+    IOReturn prepare(int how = 0) { if (range && !wireUser(how)) return kIOReturnError; prepared++; return kIOReturnSuccess; }
+    IOReturn complete(int = 0) { prepared--; if (range) unwireUser(); return kIOReturnSuccess; }
+    bool wireUser(int how);         /* clientcheck.cpp */
+    void unwireUser();
     uint64_t getLength() const { return length; }
     uint64_t readBytes(uint64_t off, void *to, uint64_t n) { memcpy(to, bytes + off, n); return n; }
     uint64_t getPhysicalSegment(uint64_t off, uint64_t *, IOOptionBits) { return (uint64_t)bytes + off; }
@@ -150,6 +154,7 @@ public:
 extern uid_t test_uid;
 extern bool test_console;
 extern int test_tasks;
+task_t current_task(void);
 static inline void task_reference(task_t) { __atomic_add_fetch(&test_tasks, 1, __ATOMIC_RELAXED); }
 static inline void task_deallocate(task_t) { __atomic_sub_fetch(&test_tasks, 1, __ATOMIC_RELAXED); }
 static inline int kauth_cred_get(void) { return 0; }

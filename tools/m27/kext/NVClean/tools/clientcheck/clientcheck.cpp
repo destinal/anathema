@@ -138,13 +138,34 @@ int IOLockSleepDeadline(IOLock *l, void *, uint64_t d, int)
 void IOSleep(unsigned ms) { usleep(ms * 20); }       // only bounded polls use it: 50 times as fast here
 void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *d) { *d = now() + (uint64_t)n * scale; }
 
-IOMemoryDescriptor *IOMemoryDescriptor::withAddressRange(uint64_t phys, uint64_t n, IOOptionBits, task_t)
+IOMemoryDescriptor *IOMemoryDescriptor::withAddressRange(uint64_t phys, uint64_t n, IOOptionBits, task_t t)
 {
     IOMemoryDescriptor *d = OSTypeAlloc(IOMemoryDescriptor);
     d->phys = phys; d->length = n;
+    if (t) d->range = (uint8_t *)phys;
     allocs++;
     return d;
 }
+// The kernel's side of a program's own memory: only what the program may write itself can be wired for writing, and what is
+// wired stays when the program unmaps it. (mremap of size 0 makes a second view of shared memory.)
+static std::atomic<long> wired{0};
+bool IOMemoryDescriptor::wireUser(int how)
+{
+    char line[512], perm[8];
+    uint64_t from = 0, to = 0, at = (uint64_t)range, end = at + length;
+    CHECK(how == kIODirectionInOut);
+    FILE *f = fopen("/proc/self/maps", "r");
+    while (at < end && fgets(line, sizeof line, f))
+        if (sscanf(line, "%lx-%lx %7s", &from, &to, perm) == 3 && from <= at && at < to) { if (perm[0] != 'r' || perm[1] != 'w') break; at = to; }
+    fclose(f);
+    if (at < end) return false;
+    bytes = (uint8_t *)mremap(range, 0, length, MREMAP_MAYMOVE);
+    CHECK(bytes != MAP_FAILED);
+    wired += (long)length;
+    return true;
+}
+void IOMemoryDescriptor::unwireUser() { munmap(bytes, length); bytes = nullptr; wired -= (long)length; }
+task_t current_task(void) { return program; }
 IOMemoryDescriptor *IOMemoryDescriptor::forUser(const void *p, uint64_t n)
 {
     IOMemoryDescriptor *d = withAddressRange(0, n, 0, TASK_NULL);
@@ -882,6 +903,64 @@ static void limitArgs(int)
     CHECK(!IOServiceClose(a));
 }
 
+// ---- a program's own memory (AnathemaHSW): USERMEM=1 -------------------------------------------------------------------------
+#ifdef AGPU_USER_MEMORY
+static bool device;                     // the next pages are a device's
+bool agpu_is_ram(uint64_t) { return !device; }
+static uint32_t import(const void *p, uint64_t size, agpu_bo_info *i)
+{
+    agpu_bo_from_user u = { (uint64_t)p, size };
+    memset(i, 0, sizeof *i);
+    size_t l = sizeof *i;
+    return call(AGPU_BO_FROM_USER, nullptr, 0, &u, sizeof u, nullptr, 0, i, l);
+}
+static uint8_t *pages(uint64_t size, int prot = PROT_READ | PROT_WRITE) { void *p = mmap(nullptr, size, prot, MAP_SHARED | MAP_ANONYMOUS, -1, 0); CHECK(p != MAP_FAILED); return (uint8_t *)p; }
+static void userMemory(int)
+{
+    const uint64_t at = 0x60000000, size = 1 << 20;
+    agpu_bo_info i;
+    bootArgs[0] = { "nvc_lim_sys", 8 };         // MiB
+    openVm();
+    const long none = allocs;
+    uint8_t *p = pages(2 * size), *ro = pages(size, PROT_READ);
+    CHECK(!munmap(p + size, size));             // nothing after it
+    CHECK(import(p + 1, 4096, &i) == (uint32_t)kIOReturnBadArgument);
+    CHECK(import(p, 4095, &i) == (uint32_t)kIOReturnBadArgument);
+    CHECK(import(p, 0, &i) == (uint32_t)kIOReturnBadArgument);
+    CHECK(import(p, AGPU_USER_MEMORY + 4096, &i) == (uint32_t)kIOReturnBadArgument);
+    CHECK(import((void *)~4095ull, 8192, &i) == (uint32_t)kIOReturnBadArgument);
+    CHECK(import(ro, size, &i) == (uint32_t)kIOReturnNotPermitted);             // what it may only read
+    CHECK(import(p, size + 4096, &i) == (uint32_t)kIOReturnNotPermitted);       // past its end
+    device = true; CHECK(import(p, size, &i) == (uint32_t)kIOReturnBadArgument); device = false;
+    program = (task_t)3; CHECK(import(p, size, &i) == (uint32_t)kIOReturnNotPrivileged); program = (task_t)2;   // a connection that was handed on
+    CHECK(!wired && allocs == none);
+
+    // the pages are held for as long as the GPU can reach them, whatever becomes of the program's mapping and handle
+    memset(p, 0x5a, size);
+    CHECK(!import(p, size, &i) && i.handle && !i.map_handle && i.size == size && i.domain == (AGPU_BO_DOMAIN_GART | AGPU_BO_DOMAIN_USER));
+    uint32_t h = i.handle;
+    CHECK(wired == (long)size && !bindAt(h, at, size));
+    CHECK(bindAt(h, at + size, size + 4096) == (uint32_t)kIOReturnBadArgument);     // more than there is
+    CHECK(!munmap(p, size) && !boEnd(h) && wired == (long)size);
+    CHECK(!unbindAt(at, size / 2) && wired == (long)size);
+    CHECK(!unbindAt(at + size / 2, size / 2) && !wired);
+
+    // counted in full, so that wiring has a limit
+    p = pages(size);
+    uint32_t hs[16], n = 0, rc = 0;
+    while (n < 16 && !(rc = import(p, size, &i))) hs[n++] = i.handle;
+    CHECK(n >= 6 && n < 8 && rc == (uint32_t)kIOReturnNoResources && wired == (long)(n * size));
+    CHECK(!boEnd(hs[--n]) && !import(p, size, &i));
+    hs[n++] = i.handle;
+    while (n > 2) CHECK(!boEnd(hs[--n]));
+
+    // and everything goes with the connection, also what is bound and what was closed while bound
+    CHECK(!bindAt(hs[0], at, size) && !bindAt(hs[1], at + size, size) && !boEnd(hs[1]) && wired == 2 * (long)size);
+    CHECK(!IOServiceClose(C));
+    CHECK(within([] { return !wired; }));
+}
+#endif
+
 // ---- who may open it --------------------------------------------------------------------------------------------------------
 static void access(int)
 {
@@ -1086,6 +1165,9 @@ int main(int argc, char **argv)
         { "who may open", access, 0 }, { "the limits from the boot line", limitArgs, 0 }, { "the limits' edges", edges, 0 },
         { "limit 0", quotas, 0 }, { "limit 1", quotas, 1 }, { "limit 2", quotas, 2 }, { "limit 3", quotas, 3 }, { "limit 4", quotas, 4 }, { "limit 5", quotas, 5 },
         { "limit 6", quotas, 6 }, { "limit 7", quotas, 7 },
+#ifdef AGPU_USER_MEMORY
+        { "a program's own memory", userMemory, 0 },
+#endif
 #endif
     };
     int part[32], np = 0;
