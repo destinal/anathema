@@ -1039,7 +1039,7 @@ int hgtUnmap(Hgt *h, HgtSpace *s, uint64_t va, uint32_t pages)
 int hgtCheckBegin(Hgt *h, HgtSpace *s, const HgtBatch *b, uint32_t n, HgtCheck **out)
 {
 	if (h->lost || !h->up || h->closing) return HGT_ELOST;
-	if (s->dead) return HGT_EDEAD;
+	if (s->dead || s->leaving) return HGT_EDEAD;
 	if (n > HGT_JOB_BATCHES) return HGT_EINVAL;
 	uint64_t bytes = 0;
 	for (uint32_t i = 0; i < n; i++) {
@@ -1124,7 +1124,7 @@ int hgtCheckEnd(Hgt *h, HgtCheck *c, uint64_t *seq)
 	u->used += c->ns;
 	h->st.parseNs += c->ns;
 	int e = c->e;
-	if (h->lost || h->closing) e = HGT_ELOST; else if (s->dead) e = HGT_EDEAD;
+	if (h->lost || h->closing) e = HGT_ELOST; else if (s->dead || s->leaving) e = HGT_EDEAD;
 	const uint32_t keep = e ? 0 : c->pages ? (c->progAt + c->progLen + 1023) / 1024 - c->at : 0;
 	copyBack(h, p, c->at + keep, c->pages - keep);
 	s->room = 0;
