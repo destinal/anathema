@@ -65,7 +65,8 @@ for as long as it liked, and WindowServer could put itself out.
 The limit of 3 s was raised from 0.5 s without progress because of `t1_15_atomics`, a correct test that took 1.9 s: the driver kept atomics out of the level 3 cache. They are on since 2026-12-23, only
 after the cache has taken a split with a part for data, and it takes no longer than a trivial test. The 3 s stay all the same: i915 gives 2.5 to 5 s on this chip, a job that is stopped costs its program the
 connection, and what a bad program can take in all is bounded by the account and no longer by the limit of one job.
-macOS, 2026-12-23, with the rules before these: 50 programs killed and 50 that left while their shader turned for ever: no memory, no GGTT entry and no connection left over.
+macOS, 2026-12-23: mixed run of 45 minutes with these rules: 1,304 programs killed, 102 endless shaders of one user (73 stopped after 100 ms because of the account), 6 system sleeps; nobody else's job was stopped.
+Eight programs that hang at once, each started again at once, for a minute: 248 stops, an honest program of the same user passed. With the rules before these: 50 programs killed and 50 that left while their shader turned for ever: no memory, no GGTT entry and no connection left over.
 
 ## A directory that is wrong after the check
 The ring stores the directory register before each job and again after it, when all of its threads have ended. Both words are cleared beforehand and waited for. If one isn't the client's own, the job has failed
@@ -82,6 +83,7 @@ moment later. Around a job such a reading is logged with its values and counted;
 | Linux, `spaces` 90 s | 688,695 | 4 | 13 | 17 of 17 | 0 |
 | Linux, `spaces` 150 s | 1,080,165 | 2 | 3 | 5 of 5 | 0 |
 | macOS, checks with four sleeps | 1,108,641 | 0 | 11 | 11 of 11 | 0 sums |
+| macOS, 45 min mixed run | 6,689,823 | 937 in all; the first 50, which the log keeps: 0 | 50 | 937 of 937 | 0 sums |
 
 We take it for a value read while it changes; what changes there isn't known. Never another bit, never another address. Counted as a fault it would have ended an honest program's connection every ten seconds or so in the two Linux runs.
 
