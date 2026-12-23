@@ -126,3 +126,12 @@ static int anx_s_bind(kauth_cred_t cred, socket_t so, void *label, const struct 
     if (!anx_eval_on) return anx_h_socket_check_bind((uint64_t)cred, (uint64_t)so, (uint64_t)label, (uint64_t)to, 0, 0);
     return anx_net(ANX_OP_NETWORK_BIND, so, 0, 0, 0, to, 0);
 }
+/* receive: only a socket that is neither connected nor of a connected kind gets here (recv on an open UDP port) */
+static int anx_s_listen(kauth_cred_t cred, socket_t so, void *label) {
+    if (!anx_eval_on) return anx_h_socket_check_listen((uint64_t)cred, (uint64_t)so, (uint64_t)label, 0, 0, 0);
+    return anx_net(ANX_OP_NETWORK_INBOUND, so, 0, 0, 0, 0, 0);
+}
+static int anx_s_receive(kauth_cred_t cred, socket_t so, void *label) {
+    if (!anx_eval_on) return anx_h_socket_check_receive((uint64_t)cred, (uint64_t)so, (uint64_t)label, 0, 0, 0);
+    return anx_net(ANX_OP_NETWORK_INBOUND, so, 0, 0, 0, 0, 0);
+}
