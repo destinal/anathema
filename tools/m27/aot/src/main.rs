@@ -313,7 +313,7 @@ fn rust_sign(path: &str, fallback: &str, ident: Option<String>, ents: Option<&st
     let ident = ident
         .or_else(|| like.and_then(|l| l.ident.clone()))
         .unwrap_or_else(|| fallback.to_string());
-    // Automator Application Stub is the one program of 27.3 that Apple ships without one. Its requirement would be its
+    // Automator Application Stub is the one program of 27.3 that comes without one (it is only signed by the linker). Its requirement would be its
     // cdhash, so every new translation would be another program to the keychain. Not for `--sign`, which signs our own
     // helpers too: those are on no list and would never satisfy it.
     let given = (keep_reqs && like.is_some() && orig.reqs.is_none()).then(|| codesign::system_requirement(&ident));
