@@ -59,6 +59,7 @@ enum Either<A, B> { case a(A), b(B), none }
     }
     see(Either<A, Int>.a(a)); see(Either<A, Row>.b(rows[1])); see(Either<A, Row>.none)
 }
+see(CFString??.some(nil)); see(CFString??.none); see("x" as CFString as CFString??)
 struct Whole { var p: Pair<Row>; var q: Pair<Int>? }
 generic(7); generic([1, 2]); generic(rows[0]); generic(rows[1]); generic(rows[2])
 see(Whole(p: Pair(a: rows[1], t: .some(nil), n: 1), q: Pair(a: 1, t: .some(nil), n: 2))); see(Whole(p: Pair(a: rows[2], t: k, n: 1), q: nil))

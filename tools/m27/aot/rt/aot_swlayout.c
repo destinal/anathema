@@ -903,7 +903,11 @@ static const swl_type *build(swl_env *e, const void *md, frame *f) {
     u32 fl;
     switch (kind) {
     case MD_STRUCT: case MD_ENUM: case MD_OPTIONAL: return nominal(e, md, kind, f);
-    case MD_FOREIGN_CLASS: case MD_OBJC_CLASS: return ref(SP_NONE);
+    case MD_FOREIGN_CLASS: case MD_OBJC_CLASS: { // a C or Objective-C class; its metadata, and so its witnesses, may be the program's
+        swl_type *t = ref(SP_NONE);
+        if (e->wrap && witness_rule(e, t, md) == SWL_ARM) t->pinned = PIN_ARM, t->first_diff = NEVER;
+        return t;
+    }
     case MD_TUPLE: {
         u32 n = at_u32(md, 8);
         kid_t *k = zalloc(n * sizeof *k);
