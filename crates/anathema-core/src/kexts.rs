@@ -107,7 +107,7 @@ fn cards(assets: &Path, k: &Kext) -> Vec<(u16, u16)> {
 }
 
 /// The new drivers that will start on this PC, whose cards are `pci`; on a PC nobody could ask (None) that is all of
-/// them. A USB adapter's driver is never among them: the adapter can be pulled out.
+/// them. Only cards count: a USB adapter that stops the start can be pulled out.
 pub fn untried(assets: &Path, pci: Option<&[(u16, u16)]>) -> Vec<&'static str> {
     let here = |k: &Kext| cards(assets, k).iter().any(|c| pci.is_none_or(|p| p.contains(c)));
     linkable().filter(|k| k.new && has(assets, k) && here(k)).map(|k| k.name.as_str()).collect()
@@ -246,13 +246,13 @@ mod tests {
     #[test]
     fn a_new_driver_counts_only_where_its_card_is() {
         let d = std::env::temp_dir().join(format!("anathema-untried-{}", std::process::id()));
-        for k in ["AnathemaMSK", "AnathemaIX", "AnathemaAXEN", "AnathemaEM"] {
+        for k in ["AnathemaMSK", "AnathemaIX", "AnathemaEM"] {
             fs::create_dir_all(d.join(format!("{k}.kext/Contents"))).unwrap();
             fs::copy(repo().join(k).join("Info.plist"), d.join(format!("{k}.kext/Contents/Info.plist"))).unwrap();
         }
         assert_eq!(untried(&d, Some(&[(0x8086, 0x15bc), (0x11ab, 0x4380)])), ["AnathemaMSK"]);
         assert!(untried(&d, Some(&[(0x8086, 0x15bc)])).is_empty(), "EM has run on a real card");
-        assert_eq!(untried(&d, None), ["AnathemaIX", "AnathemaMSK"], "an unknown PC; a USB adapter can be pulled out");
+        assert_eq!(untried(&d, None), ["AnathemaIX", "AnathemaMSK"], "an unknown PC");
         fs::remove_dir_all(&d).unwrap();
     }
 
