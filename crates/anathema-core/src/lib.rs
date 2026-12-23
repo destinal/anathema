@@ -135,6 +135,7 @@ fn run(argv: &[String]) -> Result<i32> {
         "build" => build::run(&a)?,
         "write-stick" => stick::run(&a)?,
         "report" => report::run(&a)?,
+        "collection" => kc::try_once(&a)?,
         // maintainers: writes crates/anathema-mediapack/data/macos.txt
         "media-manifest" => media_manifest::run(&a)?,
         // development: the volume from the entry lists against the host tree (compare.rs)

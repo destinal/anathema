@@ -48,18 +48,19 @@ const OVERRIDES: [&str; 5] = [
 ];
 /// Prebuilt kexts the assets may carry. Each one found is linked into the collection with its bundle id as a root; a stick
 /// for hardware that needs none of them just leaves them out. (asset folder, bundle id)
-pub const OPTIONAL_KEXTS: [(&str, &str); 7] = [
+pub const OPTIONAL_KEXTS: [(&str, &str); 8] = [
     ("AnathemaUSBMap.kext", "net.summyt.anathema.usbmap"),
     ("AnathemaGbE.kext", "net.summyt.anathema.gbe"),
     ("AnathemaEM.kext", "net.summyt.anathema.em"),
     ("AnathemaIGC.kext", "net.summyt.anathema.igc"),
     ("AnathemaRE.kext", "net.summyt.anathema.re"),
+    ("AnathemaRGE.kext", "net.summyt.anathema.rge"),
     ("AnathemaHDA.kext", "net.summyt.anathema.hda"),
     ("AnathemaFB.kext", "net.summyt.anathema.fb"),
 ];
 /// Our Ethernet drivers: any one of them in the assets adds Apple's networking stack. GbE and EM match the same Intel
 /// cards, so a bundle carries one of the two.
-const NET_DRIVERS: [&str; 4] = ["net.summyt.anathema.gbe", "net.summyt.anathema.em", "net.summyt.anathema.igc", "net.summyt.anathema.re"];
+const NET_DRIVERS: [&str; 5] = ["net.summyt.anathema.gbe", "net.summyt.anathema.em", "net.summyt.anathema.igc", "net.summyt.anathema.re", "net.summyt.anathema.rge"];
 /// The networking stack (with the entitlement shim below) and Apple's own drivers: RTL8125, USB adapters, VirtIO.
 const NET_ROOTS: [&str; 5] = [
     "com.apple.iokit.IONetworkingFamily",
@@ -89,8 +90,10 @@ fn kdk(cache: &Path, k: &Kdk) -> Result<PathBuf> {
     }
     // with a pinned chunk index only the kernel's and the kexts' chunks are downloaded (0.24 of 1.26 GB for 26C60);
     // if that fails in any way, the whole dmg as before
+    // a dmg somebody already put there (no network: `collection` on the machine itself) is used without asking the server
     let name = k.url.rsplit('/').next().unwrap_or("");
-    if let Some(ix) = anathema_media::chunkindex::find("kdk", name, k.size) {
+    let dmg = cache.join("kdk").join(format!("{}.dmg", k.build));
+    if let Some(ix) = anathema_media::chunkindex::find("kdk", name, k.size).filter(|_| !dmg.is_file()) {
         let _ = fs::remove_dir_all(&tree);
         match kdk_ranged(cache, k, ix, &tree) {
             Ok(()) => {
@@ -103,8 +106,9 @@ fn kdk(cache: &Path, k: &Kdk) -> Result<PathBuf> {
             }
         }
     }
-    let dmg = cache.join("kdk").join(format!("{}.dmg", k.build));
-    ev::log(format!("downloading Kernel Debug Kit {} from {}", k.build, k.url));
+    if !dmg.is_file() {
+        ev::log(format!("downloading Kernel Debug Kit {} from {}", k.build, k.url));
+    }
     let mut prog = ev::Progress::new("bytes");
     download::download_verified(k.url, &dmg, k.size, k.sha256, &mut |a, b| prog.at(a, b))?;
     let _ = fs::remove_dir_all(&tree);
@@ -184,6 +188,17 @@ fn patch_kernel(thin: &[u8]) -> Result<Vec<u8>> {
         d[o..o + new.len()].copy_from_slice(new);
     }
     Ok(d)
+}
+
+/// AnathemaRGE has Realtek's microcode compiled in, which may be passed on only together with Realtek's notice: a bundle
+/// whose kext lacks it is not built (AnathemaRGE/build.sh puts it there).
+fn realtek_notice(assets: &Path) -> Result<()> {
+    let kext = assets.join("AnathemaRGE.kext");
+    if kext.join("Contents/Info.plist").is_file() {
+        let t = fs::read_to_string(kext.join("Contents/Resources/rge-license")).unwrap_or_default();
+        ensure!(t.contains("Realtek Semiconductor"), "{} lacks Contents/Resources/rge-license, Realtek's notice for the microcode in it: build it with tools/m27/kext/AnathemaRGE/build.sh", kext.display());
+    }
+    Ok(())
 }
 
 fn copy_dir(from: &Path, to: &Path) -> Result<()> {
@@ -297,6 +312,31 @@ fn overrides(k27: &Path, out: &Path, extra: &[&str]) -> Result<Vec<(String, Path
 /// `--test-vm`: what the engine's headless sticks add for a shell over the VirtIO console (M27_HEADLESS).
 pub const TEST_VM_ROOTS: [&str; 3] = ["com.apple.iokit.IOSerialFamily", "com.apple.driver.AppleVirtIO", "com.apple.driver.ApplePVPanic"];
 
+/// `collection`: a driver tried on an installed system without reinstalling. The loader takes xkc-try.bin for one start
+/// (docs/boot-report.md), so a collection that doesn't start costs one restart.
+pub fn try_once(a: &crate::Args) -> Result<()> {
+    let out = PathBuf::from(a.need("out")?);
+    let ctx = Ctx {
+        cache: a.path("cache").unwrap_or_else(crate::default_cache),
+        out: out.clone(),
+        assets: crate::build::assets_dir(a)?,
+        jobs: 1,
+        store: anathema_media::m27::Store::Tree,
+        image_from_entries: false,
+        clang: None,
+        aot_backend: String::new(),
+        aot_glue: String::new(),
+        test_vm: false,
+    };
+    let work = out.join("collection-work");
+    build(&ctx, &work)?;
+    let file = out.join("xkc-try.bin");
+    fs::copy(work.join("xkc.bin"), &file)?;
+    fs::remove_dir_all(&work)?;
+    ev::emit(serde_json::json!({"event": "collection", "path": file.display().to_string(), "sha256": hash::sha256(&fs::read(&file)?)}));
+    Ok(())
+}
+
 pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
     fs::create_dir_all(out)?;
     let k27 = kdk(&ctx.cache, &KDK_27)?;
@@ -318,6 +358,7 @@ pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
         copy_dir(&ctx.assets.join(k), &accel.join(k))?;
     }
     let have: Vec<(&str, &str)> = OPTIONAL_KEXTS.iter().copied().filter(|(k, _)| ctx.assets.join(k).join("Contents/Info.plist").is_file()).collect();
+    realtek_notice(&ctx.assets)?;
     for (k, _) in &have {
         copy_dir(&ctx.assets.join(k), &accel.join(k))?;
     }
