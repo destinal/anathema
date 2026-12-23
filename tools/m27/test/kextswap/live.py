@@ -1,8 +1,7 @@
-"""live.py: swap.py's steps on a running copy of a saved state (a warm.Vm: QMP `q`, ssh `g`, folder `out` with gdb.sock and base-ram)."""
+"""live.py: swap.py's steps on a running VM (a warm.Vm: QMP `q`, ssh `g`, folder `out` with qemu.pid): a copy of a saved state or one that was booted."""
 import re, time
 import swap
-from kmem import RamFile, phys
-from vmio import Gdb
+from kmem import HostMem, phys
 
 
 class SwapVm:
@@ -28,29 +27,48 @@ class SwapVm:
         r = self.v.g.sh(f"sudo kmutil load -b {self.bid} 2>&1", 180)
         if self.loaded() == "not loaded": raise RuntimeError(f"it did not load: rc {r.returncode} {r.stdout.strip()[-300:]} | kernel: {self.last_log(self.bid, 4)}")
 
+    def mem(self):
+        base = self.v.out / "base-ram"; return HostMem(int((self.v.out / "qemu.pid").read_text()), str(base.resolve()) if base.exists() else "/memfd:warm-ram")
+
     def still(self, f):
-        """f(gdb, registers) while every CPU stands still."""
-        self.v.q.cmd("stop")
+        """f(memory, registers) while every CPU stands still."""
+        self.v.q.cmd("stop"); m = self.mem()
         try:
-            r = self.regs(); d = Gdb(self.v.out / "gdb.sock")
-            try: return f(d, r)
-            finally: d.close()
-        finally: self.v.q.cmd("cont")
+            if self.v.q.cmd("query-status")["running"]: raise RuntimeError("the VM did not stop")
+            return f(m, self.regs())
+        finally: m.close(); self.v.q.cmd("cont")
+
+    def objects(self, sw, wait=12):
+        """{class: number of objects} of the classes in the driver's personalities, once one is there or `wait` s are over. Objects mean that it took a device."""
+        cl = sorted({p.get("IOClass", "") for p in sw.new.info.get("IOKitPersonalities", {}).values()} - {""})
+        if not cl: return {}
+        end = time.monotonic() + wait
+        while True:
+            r = {a: int(b) for a, b in re.findall(r"(\S+) = (\d+)", self.v.g.sh(f"ioclasscount {' '.join(cl)} 2>/dev/null").stdout)}
+            if any(r.values()) or time.monotonic() > end: return r
+            time.sleep(0.5)
 
     def swap(self, sw):
-        t0 = time.monotonic()
-        if self.rec is None: ram = RamFile(self.v.out / "base-ram"); self.rec = swap.saved_copy(ram.find, ram.read, sw.old)
+        t0 = time.monotonic(); u = sw.new.uuid; done = None
+        if self.rec is None:
+            m = self.mem()
+            try: self.rec = swap.saved_copy(m.find, m.read, sw.old)
+            finally: m.close()
         self.v.g.sh(f"logger -t kextswap 'TEST ONLY: the host puts another build of {self.bid} into the kernel'")
-        self.unload(); t1 = time.monotonic(); done = None
-        for _ in range(20):
-            done = self.still(lambda d, r: swap.write(d, r, sw, self.rec))
+        if self.loaded() != "not loaded": self.unload()
+        t1 = time.monotonic()
+        for n in range(20):
+            done = self.still(lambda m, r: swap.write(m, r, sw, self.rec))
             if done: break
+            if n == 3: self.load(); self.unload()        # never loaded, and the copy is paged out: an unload reads it
             time.sleep(0.2)
         if not done: raise RuntimeError("the kernel's saved copy stays out of memory, nothing written; load the old build again")
-        t2 = time.monotonic(); self.load(); now = self.loaded(); u = sw.new.uuid
+        t2 = time.monotonic(); self.load(); now = self.loaded()
         if f"{u[:8]}-{u[8:12]}-{u[12:16]}-{u[16:20]}-{u[20:]}".upper() not in now.upper(): raise RuntimeError(f"macOS reports another build: {now}")
-        print(f"swapped {self.bid} -> {u[:8]}: {done}; unload {t1 - t0:.1f} s, write {t2 - t1:.1f} s, load {time.monotonic() - t2:.1f} s", flush=True)
-        if sw.info: print(f"NOT taken over (the kernel read Info.plist at boot): {', '.join(sw.info)}")
+        t3 = time.monotonic(); o = self.objects(sw)
+        print(f"swapped {self.bid} -> {u[:8]}: {done}; unload {t1 - t0:.1f} s, write {t2 - t1:.1f} s, load {t3 - t2:.1f} s, first object {time.monotonic() - t3:.1f} s", flush=True)
+        if o: print("driver objects: " + ", ".join(f"{k} {v}" for k, v in o.items()) + ("" if any(o.values()) else ": IT RUNS ON NO DEVICE (no such hardware in this VM, or its start failed: see dmesg)"), flush=True)
+        if sw.info: print(f"NOT taken over (the kernel read Info.plist at boot): {', '.join(sw.info)}", flush=True)
 
     def leftovers(self, k):
         """After an unload, all CPUs standing still: who still points into the kext's code? {symbol+offset: [physical addresses]}. What lies in the

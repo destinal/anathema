@@ -1,0 +1,6 @@
+#!/bin/bash
+# stands in for anathema-kextld while hot.py runs a kext's build.sh: links as always and keeps the objects for the second link (some build.sh delete them)
+set -e; n=$#; a=("$@"); d=$HOT_ARGS.d; mkdir -p "$d"; : > "$HOT_ARGS"; j=0
+for ((i = 0; i < n; i++)); do case ${a[i]} in -o) i=$((i + 1)) ;; -*) ;;
+    *) j=$((j + 1)); cp --reflink=auto "${a[i]}" "$d/$j.o"; printf '%s\0' "$d/$j.o" >> "$HOT_ARGS" ;; esac; done
+ANATHEMA_KEXTLD_SLOT= exec "$HOT_KEXTLD" "$@"

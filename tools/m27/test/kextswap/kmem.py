@@ -65,6 +65,35 @@ def off(pa, size):
     return pa if pa < low else pa - (1 << 32) + low
 
 
+class HostMem:
+    """The memory of a VM on this machine, by physical address, read and written from the host: at once, where QEMU's gdb socket gives 1 KB
+    a time. For writing all its CPUs must stand still. `ram`: the file or memfd that QEMU got as the VM's memory."""
+    def __init__(self, pid, ram):
+        m = [l.split(None, 5) for l in open(f"/proc/{pid}/maps").read().splitlines()]
+        m = [(*(int(x, 16) for x in l[0].split("-")), int(l[2], 16)) for l in m if len(l) == 6 and l[5].strip().removesuffix(" (deleted)") == ram]
+        if not m: raise RuntimeError(f"no memory of {ram} in process {pid}")
+        self.maps, self.size = m, sum(b - a for a, b, _ in m); self.f = open(f"/proc/{pid}/mem", "r+b", 0)
+
+    def at(self, pa, n):
+        o = off(pa, self.size)
+        for a, b, f in self.maps:
+            if f <= o and o + n <= f + b - a: return a + o - f
+        raise RuntimeError(f"{pa:#x} is not in the VM's memory")
+
+    def read(self, pa, n): self.f.seek(self.at(pa, n)); return self.f.read(n)
+    def write(self, pa, d):
+        self.f.seek(self.at(pa, len(d)))
+        if self.f.write(d) != len(d): raise RuntimeError(f"short write at {pa:#x}")
+
+    def find(self, pat):
+        for a, b, f in self.maps:
+            for o in range(a, b, 1 << 26):
+                self.f.seek(o); d = self.f.read(min((1 << 26) + len(pat), b - o)); i = d.find(pat)
+                while 0 <= i < 1 << 26: yield phys(f + o - a + i, self.size); i = d.find(pat, i + 1)
+
+    def close(self): self.f.close()
+
+
 class RamFile:
     """A saved state's RAM, by physical address."""
     def __init__(self, path): f = open(path, "rb"); self.m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)

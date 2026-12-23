@@ -23,6 +23,17 @@ class Swap:
         s, e = o.va, o.va + len(o.img)
         if a.at(a.base, s - a.base) != b.at(b.base, s - b.base) or a.at(e, a.base + a.total - e) != b.at(e, b.base + b.total - e): raise Refused("the collections differ outside the slot")
         if [k for k in a.infos if k != bid and a.infos[k] != b.infos.get(k)]: raise Refused("other kexts' Info.plist differ")
+        self.rest()
+
+    @classmethod
+    def of(cls, o, n, bid):
+        """From one build in the slot to another, each from a collection that was compared with the same base."""
+        s = cls.__new__(cls); s.bid, s.old, s.new = bid, o, n
+        if (o.va, len(o.img), o.kmod, [x[:5] for x in o.segs]) != (n.va, len(n.img), n.kmod, [x[:5] for x in n.segs]): raise Refused("the slot moved")
+        s.rest(); return s
+
+    def rest(self):
+        o, n = self.old, self.new
         # the kernel read Info.plist at boot and keeps that: what changed there does not come with the swap
         self.info = sorted(k for k in set(o.info) | set(n.info) if o.info.get(k) != n.info.get(k))
         self.data_old, self.data_new = o.mutable()[0], n.mutable()[0]
