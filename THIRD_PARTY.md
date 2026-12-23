@@ -174,6 +174,29 @@ MediaTek's firmware (`WIFI_MT7961_patch_mcu_1_2_hdr.bin`, `WIFI_RAM_CODE_MT7961_
 repository. A build with `M27_WIFI_MT76=1` embeds it in the kext; a built kext or stick that is handed out must carry
 MediaTek's licence (`LICENCE.mediatek`, for use only with MediaTek chipsets).
 
+## Linux rtw89 (Wi-Fi driver, Realtek RTL8852CE)
+
+`tools/m27/kext/AnathemaWiFi/src/rtw89/linux/` is Realtek's rtw89 from **Linux v7.3.8** (commit 5c9866169944),
+`drivers/net/wireless/realtek/rtw89`. Every file says `SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause` and is used
+under **BSD-3-Clause**, with its own header kept; the full terms are in `LICENSE.BSD-3-Clause` beside them. The first
+commit of each is Realtek's text unmodified, so git shows what was changed:
+
+- `core.c`, `mac80211.c` (rtw89's own, not the GPL-only mac80211 stack), `mac.c`, `phy.c`, `fw.c`, `cam.c`, `efuse.c`,
+  `regd.c`, `sar.c`, `coex.c`, `ps.c`, `chan.c`, `ser.c`, `util.c`, `pci.c`;
+- `rtw8852c.c`, `rtw8852ce.c`, `rtw8852c_rfk.c`, `rtw8852c_rfk_table.c`, `rtw8852c_table.c`;
+- `core.h`, `mac.h`, `phy.h`, `fw.h`, `cam.h`, `chan.h`, `pci.h`, `txrx.h`, `reg.h`, `coex.h`, `ps.h`, `sar.h`, `ser.h`,
+  `util.h`, `efuse.h`, `debug.h`, `acpi.h`, `wow.h`, `led.h`, `rtw8852c.h`, `rtw8852c_rfk.h`, `rtw8852c_rfk_table.h`,
+  `rtw8852c_table.h`.
+
+Copyright (c) 2019-2026 Realtek Corporation. A built kext contains this code, so a copy that is handed out must come with
+the notice, conditions and disclaimer. Nothing from mac80211, cfg80211 or any other GPL-only part of Linux was read or
+used: the names these files expect from there are declared in this project's own `src/rtw89` layer, after IEEE 802.11 and
+the way rtw89 uses them.
+
+Realtek's firmware (`rtw89/rtw8852c_fw-2.bin` in linux-firmware) is not in this repository. A build with `RTW89_FW_DIR`
+embeds it in the kext; a built kext or stick that is handed out must carry Realtek's licence
+(`LICENCE.rtlwifi_firmware.txt`).
+
 ## OpenBSD crypto and net80211 (Wi-Fi drivers)
 
 From OpenBSD src (revision fd468ffb9b9db155b7099c592c3b9cdec4838a11), each file with its own header kept:
