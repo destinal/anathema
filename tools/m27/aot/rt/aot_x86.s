@@ -91,13 +91,15 @@ _aot_xcall:
 	sub rsp, rax
 	mov rsi, [rbx+96]
 	xor edx, edx
+	test rcx, rcx
+	je 2f
+	# two words at a time: of an odd number the last one brings a word along that nobody reads (the room is there)
 1:
+	movups xmm0, [rsi+rdx*8]
+	movaps [rsp+rdx*8], xmm0
+	add rdx, 2
 	cmp rdx, rcx
-	jae 2f
-	mov rax, [rsi+rdx*8]
-	mov [rsp+rdx*8], rax
-	inc rdx
-	jmp 1b
+	jb 1b
 2:
 	movdqu xmm0, [rbx+112]
 	movdqu xmm1, [rbx+128]
