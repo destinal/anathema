@@ -252,9 +252,9 @@ pub fn demo_disks() -> Vec<Disk> {
         },
         Disk {
             id: "sdc".into(),
-            model: "Kingston SA400S37 60GB".into(),
+            model: "Kingston SNS4151S332G 32GB".into(),
             serial: "50026B7783A1C2F0".into(),
-            size: 60_022_480_896,
+            size: 32_017_047_552,
             bus: Bus::Sata,
             rotational: false,
             table: "MBR".into(),
