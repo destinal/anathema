@@ -299,7 +299,7 @@ HgtJob &at(Hgt *h, uint32_t i) { return h->job[h->order[i % HGT_JOBS]]; }
 
 bool othersWait(Hgt *h)
 {
-	if (h->cur && h->cur->hold) return true;
+	if (h->cur && h->cur->hold && !h->cur->leaving) return true;       // its own end isn't somebody else who waits
 	for (uint32_t i = h->issued; i != h->put; i++) { HgtSpace *s = at(h, i).s; if (s && s != h->cur && !s->dead) return true; }
 	const uint64_t t = h->ops.now(h->ops.ctx);              // turned away because others hold what it needs
 	for (const HgtSpace &s : h->space) if (s.open && s.wantedAt && &s != h->cur && t - s.wantedAt < 20000000) return true;
