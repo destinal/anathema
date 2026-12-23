@@ -7,7 +7,8 @@
 // (intel_workarounds.c, intel_clock_gating.c), forcewake (intel_uncore.c). The order of a client change is Anathema's.
 // Those files are under MIT:
 //
-// Copyright (c) 2008-2023 Intel Corporation
+// Copyright (c) 2003-2023 Intel Corporation
+// Copyright 2003 Tungsten Graphics, Inc., Cedar Park, Texas (i915_reg.h)
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 // documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
