@@ -25,7 +25,8 @@ The rest of `some` is not supported, but for one case (first gap below); i915 ha
 `max_concurrent.device` wants 32 devices and a program gets 16 channels, two fail on i915, too (`create_instance_layer_name_abuse`, `device_memory_budget_multi_instance`), one is fixed since (`instance_extension_dependencies`).
 Two conformance runs side by side while a third program was killed 25 times in the middle of drawing: the same results. 362,518 jobs in that boot: no batch refused, no hang, no DMA fault.
 
-Known gaps: storage images read in vertex shaders (Mesa's vec4 backend); views of blocks of compressed 3D images; events set by the CPU while a command buffer waits (hasvk has no event waits on gfx7); NaN in `sign`,
+Known gaps: 8 and 16-bit types in vertex, tessellation and geometry shaders abort in the compiler although patch 0008 offers them (found with uniform buffers); tessellation, geometry shaders, transform feedback and
+conditional rendering have not run in the conformance tests; storage images read in vertex shaders (Mesa's vec4 backend); views of blocks of compressed 3D images; events set by the CPU while a command buffer waits (hasvk has no event waits on gfx7); NaN in `sign`,
 subnormal halves; no IOSurface or host memory import, so no windows; bit-6 swizzling of tiled memory must be off (AnathemaHSW turns it off) or reported by parameter 0x10b.
 
 ## Tests
