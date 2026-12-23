@@ -416,6 +416,16 @@ static VkFormat anaStorageFormat(AnaVk *vk, VkFormat f)
 	// one layout for the image's whole life; new textures read as zero (deterministic, like new buffers). A reused one is
 	// in that layout already and is overwritten from its buffer before any use
 	AnaStepTimer clearStep(anaStepClear());
+	const bool blocks = (asp & VK_IMAGE_ASPECT_COLOR_BIT) && _fmt->blockW > 1;
+	AnaAlloc zeros;
+	if (!reused && blocks) { // compressed images can't be cleared: their blocks are copied from a buffer of zeros
+		const uint64_t n = (uint64_t)((img->extent.width + _fmt->blockW - 1) / _fmt->blockW) * ((img->extent.height + _fmt->blockH - 1) / _fmt->blockH) * img->extent.depth * _fmt->bytes;
+		if (!vk->alloc(n, true, zeros)) {
+			anaLog("newTexture: no memory to clear a compressed texture (%llu bytes)", (unsigned long long)n);
+			return nil;
+		}
+		memset(zeros.map, 0, n);
+	}
 	if (!reused) vk->immediate([&](VkCommandBuffer cb) {
 		VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
 		b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -426,7 +436,17 @@ static VkFormat anaStorageFormat(AnaVk *vk, VkFormat f)
 		b.subresourceRange = {asp, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
 		vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
 		VkImageSubresourceRange r{asp, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
-		if (asp & VK_IMAGE_ASPECT_COLOR_BIT) {
+		if (blocks) {
+			std::vector<VkBufferImageCopy> c;
+			for (uint32_t m = 0; m < img->levels; m++)
+				for (uint32_t l = 0; l < img->layers; l++) {
+					VkBufferImageCopy x{};
+					x.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, l, 1};
+					x.imageExtent = {std::max(img->extent.width >> m, 1u), std::max(img->extent.height >> m, 1u), std::max(img->extent.depth >> m, 1u)};
+					c.push_back(x);
+				}
+			vk->vkCmdCopyBufferToImage(cb, zeros.buf, image, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)c.size(), c.data());
+		} else if (asp & VK_IMAGE_ASPECT_COLOR_BIT) {
 			VkClearColorValue z{};
 			vk->vkCmdClearColorImage(cb, image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &r);
 		} else {
@@ -436,6 +456,7 @@ static VkFormat anaStorageFormat(AnaVk *vk, VkFormat f)
 		VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
 		vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
 	});
+	if (zeros.buf) vk->free(zeros);
 	_img = img;
 	if (surf) {
 		std::lock_guard<std::mutex> g(gSurfaceImagesLock);

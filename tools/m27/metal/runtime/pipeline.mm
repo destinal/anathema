@@ -45,6 +45,7 @@ air2spv::Options anaTranslatorOptions(AnaVk *vk)
 	opt.clipDistance = vk->features.shaderClipDistance;
 	opt.stencilExport = vk->stencilExport;
 	opt.fixedBindings = vk->fixedBindings;
+	opt.framebufferFetch = vk->localRead;
 	opt.storageRead = !vk->fixedBindings || vk->features.shaderStorageImageReadWithoutFormat;
 	// debug (plist TranslatorOff = array of "float16", "int8", "int16", "float64"): translate as if the device lacked
 	// them (wider types instead), to find driver differences in the code we generate; "bounds": no range checks on

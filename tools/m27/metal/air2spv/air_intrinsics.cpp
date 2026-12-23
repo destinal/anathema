@@ -642,7 +642,8 @@ Id Translator::floatMath(const std::string &op, Type *t, const std::vector<Id> &
 	if (op == "fract") // below 1.0 always: fract(-1e-10) is the largest float below 1 (03-T1-20)
 		return sel(b.op(spv::OpIsNan, bt(), {x()}), x(), sel(b.op(spv::OpIsInf, bt(), {x()}), F(0.0), // (0 for an infinity, as on Apple's GPUs)
 		           glsl(FMin, {b.op(spv::OpFSub, ty(), {x(), glsl(Floor, {x()})}), F(ft->getScalarType()->isHalfTy() ? 0.99951171875 : std::nextafter(1.0f, 0.0f))})));
-	if (op == "sign") return glsl(FSign, {x()});
+	if (op == "sign") // 0 for a NaN; FSign leaves that open, and Mesa on Haswell gives 1 or -1
+		return sel(b.op(spv::OpIsNan, bt(), {x()}), F(0.0), glsl(FSign, {x()}));
 	if ((op == "sin" || op == "cos" || op == "tan") && ft->getScalarType()->isFloatTy() && precise) {
 		// NVIDIA's sin/cos are off by up to thousands of ULP (MSL allows 4): octant reduction with pi/4 in three
 		// parts (Cody-Waite) and the classic single-precision minimax polynomials; |x| > 8192 keeps the driver's

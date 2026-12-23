@@ -245,6 +245,10 @@ bool AnaVk::init(std::string &why)
 	// a reported size of 32 is no promise: Mesa's Intel driver reports 32 and runs 8 or 16 lanes unless a pipeline
 	// requires a size (pipeline.mm does). Without a way to be sure, SIMD-groups are emulated
 	simd32 = (minSubgroup == 32 && maxSubgroup == 32) || (subgroupSizeControl && stage32 && minSubgroup <= 32 && maxSubgroup >= 32);
+	// and with all we translate SIMD-group functions to: hasvk on Haswell has the size, but no arithmetic, and its compiler aborts on it
+	const VkSubgroupFeatureFlags simdOps = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+	                                       VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+	simd32 = simd32 && (subgroup.supportedOperations & simdOps) == simdOps && (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT);
 	e13.computeFullSubgroups = fullSubgroups = f13.computeFullSubgroups;
 	e13.maintenance4 = f13.maintenance4;
 	e13.synchronization2 = f13.synchronization2;

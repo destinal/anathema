@@ -195,6 +195,8 @@ void Translator::emitStageInputs()
 			// (set 1, binding n, InputAttachmentIndex n) the runtime binds to the pass's colour attachment n, read with
 			// dynamic rendering local read (VK_KHR_dynamic_rendering_local_read)
 			uint32_t loc = (uint32_t)mdNum(r.keys.at("@")[0]);
+			if (!opt.framebufferFetch) // there is no set 1 then: a driver may crash on a pipeline that names it (hasvk does)
+				throw Unsupported("framebuffer fetch without dynamic rendering local read");
 			if (loc >= 8)
 				throw Unsupported("framebuffer fetch of [[color(" + std::to_string(loc) + ")]]");
 			IfaceVar iv;

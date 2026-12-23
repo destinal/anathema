@@ -111,6 +111,7 @@ struct Options {
 	// bindings) instead of an index into the bindless arrays. Handles from anywhere else than an argument are refused
 	bool fixedBindings = false;
 	uint32_t firstBinding = 0;         // fragment functions: the number of bindings the vertex function took
+	bool framebufferFetch = true;      // VK_KHR_dynamic_rendering_local_read; without it functions that read [[color(n)]] are refused
 	bool storageRead = true;           // shaderStorageImageReadWithoutFormat; without it read_write textures are read through
 	                                   // the sampled view (as good as MSL promises while the function has no texture fence)
 	bool minLod = false;               // shaderResourceMinLod: min_lod_clamp on samples
