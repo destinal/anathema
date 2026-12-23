@@ -307,7 +307,7 @@ void dropSpace(Hgt *h, HgtSpace *s)
 	drop(h, &s->scratchPT);
 	drop(h, &s->scratch);
 	drop(h, &s->ctx);
-	*s = HgtSpace{};
+	__builtin_memset((void *)s, 0, sizeof *s);              // 16 KB: a temporary would be the whole of a kernel stack
 }
 
 int newSpace(Hgt *h, uint32_t i)

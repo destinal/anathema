@@ -516,3 +516,12 @@ Chips that only Broadcom's `wl` driver supports are named as not supported.
 
 **Not taken:** firmware for ipw2100, ipw2200, zd1211rw and cassini is in no linux-firmware release; these four
 drivers are built but their adapters will not start (listed as known gaps by the build check).
+
+## Linux i915, as OpenBSD carries it (AnathemaHSW, Haswell 3D engine)
+
+`tools/m27/kext/AnathemaHSW/hgt.cpp` and `hgt_regs.h` are a rewrite of parts of Linux's i915 driver for Anathema, taken from
+OpenBSD's copy (openbsd/src f7752989, `sys/dev/pci/drm/i915`). Files used: `gt/intel_ring_submission.c`, `gt/gen6_ppgtt.c`,
+`gt/gen6_engine_cs.c`, `gt/intel_engine_cs.c`, `gt/intel_ggtt.c`, `gt/intel_gtt.h`, `gt/intel_gt.c`, `gt/intel_reset.c`,
+`gt/intel_workarounds.c`, `gt/intel_engine_regs.h`, `gt/intel_gt_regs.h`, `gt/intel_gpu_commands.h`, `intel_clock_gating.c`,
+`intel_uncore.c` and `i915_reg.h`. Licence: MIT, Copyright (c) 2003-2023 Intel Corporation and others; the notice is at the
+top of `hgt.cpp`. Nothing was taken from `i915_module.c` or the GVT files.

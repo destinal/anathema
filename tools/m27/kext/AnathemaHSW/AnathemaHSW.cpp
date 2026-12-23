@@ -1,0 +1,181 @@
+// AnathemaHSW: the 3D engine of Intel's Haswell graphics in macOS. This file is the IOKit side of hgt (hgt.h): registers,
+// memory, time and one worker thread. The display part of the same PCI device is AnathemaFB's; who owns which registers
+// and GGTT entries is agreed in README.md. Off without the boot argument.
+//   anhsw=1        start the engine, check that it writes memory, keep it running
+//   anhswtest=N    then N seconds of two clients in turn, each checking its own memory (result in the log)
+// No interrupt yet: the worker looks every millisecond while there is work. Not covered: system sleep.
+// SPDX-License-Identifier: MIT
+#include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/pci/IOPCIDevice.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <pexpert/pexpert.h>
+#include "hgt.h"
+#include "hgt_regs.h"
+
+#define HLOG(f, ...) IOLog("AnathemaHSW: " f "\n", ##__VA_ARGS__)
+
+class AnathemaHSW : public IOService {
+	OSDeclareDefaultStructors(AnathemaHSW)
+public:
+	IOService *probe(IOService *provider, SInt32 *score) override;
+	bool start(IOService *provider) override;
+	void stop(IOService *provider) override;
+	void systemWillShutdown(IOOptionBits what) override;
+private:
+	IOPCIDevice *pci;
+	IOMemoryMap *bar;
+	volatile uint8_t *mmio;
+	Hgt *h;                         // 1 MB: never on a stack
+	IOLock *lock;                   // around every call into hgt
+	bool ending, running;
+	HgtOps ops();
+	void selfTest(uint32_t seconds);
+	void halt();
+	static void worker(void *self, wait_result_t);
+};
+OSDefineMetaClassAndStructors(AnathemaHSW, IOService)
+
+static uint64_t nowNs(void *) { uint64_t t; absolutetime_to_nanoseconds(mach_absolute_time(), &t); return t; }
+static void logLine(void *, const char *f, ...) __attribute__((format(printf, 2, 3)));
+static void logLine(void *, const char *f, ...) { char b[256]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); HLOG("%s", b); }
+
+static bool dmaAlloc(void *, uint32_t pages, HgtMem *m)
+{
+	// 39 bits: what a page table entry of this chip can name
+	IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut, pages * 4096ull, 0x7ffffff000ull);
+	if (!d) return false;
+	uint64_t *bus = (uint64_t *)IOMalloc(pages * sizeof(uint64_t));
+	bool ok = bus && d->prepare() == kIOReturnSuccess;
+	if (!ok) { if (bus) IOFree(bus, pages * sizeof(uint64_t)); d->release(); return false; }
+	for (uint32_t i = 0; i < pages; i++) { IOByteCount n; bus[i] = d->getPhysicalSegment(i * 4096ull, &n, kIOMemoryMapperNone); }
+	bzero(d->getBytesNoCopy(), pages * 4096ull);
+	m->cpu = d->getBytesNoCopy(); m->bus = bus; m->pages = pages; m->handle = d;
+	return true;
+}
+static void dmaFree(void *, HgtMem *m)
+{
+	IOBufferMemoryDescriptor *d = (IOBufferMemoryDescriptor *)m->handle;
+	d->complete();
+	d->release();
+	IOFree(m->bus, m->pages * sizeof(uint64_t));
+}
+
+HgtOps AnathemaHSW::ops()
+{
+	HgtOps o;
+	o.ctx = (void *)mmio;
+	o.rd = [](void *c, uint32_t r) { return *(volatile uint32_t *)((volatile uint8_t *)c + r); };
+	o.wr = [](void *c, uint32_t r, uint32_t v) { *(volatile uint32_t *)((volatile uint8_t *)c + r) = v; };
+	o.now = nowNs;
+	o.delay = [](void *, uint32_t us) { IODelay(us); };
+	o.alloc = dmaAlloc;
+	o.free = dmaFree;
+	o.log = logLine;
+	return o;
+}
+
+IOService *AnathemaHSW::probe(IOService *provider, SInt32 *score)
+{
+	uint32_t on = 0;
+	IOPCIDevice *d = OSDynamicCast(IOPCIDevice, provider);
+	if (!d || !PE_parse_boot_argn("anhsw", &on, sizeof on) || !on || !hgtProbe(d->configRead16(kIOPCIConfigDeviceID))) return nullptr;
+	return IOService::probe(provider, score);
+}
+
+bool AnathemaHSW::start(IOService *provider)
+{
+	if (!IOService::start(provider)) return false;
+	pci = OSDynamicCast(IOPCIDevice, provider);
+	IODeviceMemory *aperture = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+	pci->setMemoryEnable(true);
+	bar = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+	lock = IOLockAlloc();
+	h = (Hgt *)IOMalloc(sizeof(Hgt));
+	if (!aperture || !bar || bar->getLength() < 0x400000 || !lock || !h) { HLOG("BARs or memory missing"); halt(); IOService::stop(provider); return false; }
+	bzero((void *)h, sizeof(Hgt));
+	mmio = (volatile uint8_t *)bar->getVirtualAddress();
+	pci->setBusMasterEnable(true);
+	HgtOps o = ops();
+	int e = hgtStart(h, &o, aperture->getLength());
+	if (e) { HLOG("the engine doesn't start (%d); left alone", e); halt(); IOService::stop(provider); return false; }
+	thread_t t;
+	running = true;
+	if (kernel_thread_start(worker, this, &t) != KERN_SUCCESS) { running = false; halt(); IOService::stop(provider); return false; }
+	thread_deallocate(t);
+	return true;
+}
+
+// Engine stopped and reset, our GGTT entries empty, forcewake released. Bus mastering stays: the display part needs it
+void AnathemaHSW::halt()
+{
+	if (lock) {
+		IOLockLock(lock);
+		ending = true;
+		while (running) { IOLockWakeup(lock, &ending, false); IOLockSleep(lock, &running, THREAD_UNINT); }
+		if (h && h->up) hgtStop(h);
+		IOLockUnlock(lock);
+		IOLockFree(lock);
+	}
+	lock = nullptr;
+	if (h) IOFree(h, sizeof(Hgt));
+	h = nullptr;
+	OSSafeReleaseNULL(bar);
+}
+void AnathemaHSW::stop(IOService *provider) { halt(); IOService::stop(provider); }
+void AnathemaHSW::systemWillShutdown(IOOptionBits what) { halt(); IOService::systemWillShutdown(what); }
+
+void AnathemaHSW::worker(void *arg, wait_result_t)
+{
+	AnathemaHSW *me = (AnathemaHSW *)arg;
+	uint32_t seconds = 0;
+	PE_parse_boot_argn("anhswtest", &seconds, sizeof seconds);
+	me->selfTest(seconds);
+	IOLockLock(me->lock);
+	while (!me->ending) {
+		hgtPump(me->h);
+		uint64_t until;
+		clock_interval_to_deadline(hgtIdle(me->h) ? 100 : 1, kMillisecondScale, &until);
+		IOLockSleepDeadline(me->lock, &me->ending, *(AbsoluteTime *)&until, THREAD_UNINT);
+	}
+	me->running = false;
+	IOLockWakeup(me->lock, &me->running, false);
+	IOLockUnlock(me->lock);
+}
+
+void AnathemaHSW::selfTest(uint32_t seconds)
+{
+	IOLockLock(lock);
+	const uint32_t dw[] = {MI(OP_STORE_DW, 2) | MI_GLOBAL_GTT, 0, hgtHwsGGTT(h) + HGT_HWS_TEST * 4, 0x600df00d};
+	int e = hgtRunRing(h, dw, 4);
+	HLOG("store from the ring: %d, memory says %x (%s)", e, hgtHwsRead(h, HGT_HWS_TEST), hgtHwsRead(h, HGT_HWS_TEST) == 0x600df00d ? "right" : "WRONG");
+	HgtSpace *s[2] = {};
+	HgtMem code[2] = {}, data[2] = {};
+	bool ok = !e && seconds;
+	for (int k = 0; ok && k < 2; k++)
+		ok = (s[k] = hgtOpen(h, &e)) && dmaAlloc(nullptr, 1, &code[k]) && dmaAlloc(nullptr, 2, &data[k]) && !hgtMap(h, s[k], 0x10000, code[k].bus, 1) && !hgtMap(h, s[k], 0x400000, data[k].bus, 2);
+	uint64_t end = nowNs(nullptr) + seconds * 1000000000ull, rounds = 0, wrong = 0, seq;
+	uint32_t before[2] = {};
+	while (ok && !ending && !wrong && !h->lost && nowNs(nullptr) < end) {
+		rounds++;
+		for (uint32_t k = 0; k < 2; k++) {              // the word from last time to the second page, then a new one
+			const uint32_t b[] = {MI(OP_LRM, 1), 0x2600, 0x400000, MI(OP_SRM, 1), 0x2600, 0x401000, MI(OP_STORE_DW, 2), 0, 0x400000, (uint32_t)rounds * 2 + k, MI(OP_BATCH_END, 0), 0};
+			memcpy(code[k].cpu, b, sizeof b);
+			HgtBatch batch{0x10000, sizeof b};
+			if (hgtSubmit(h, s[k], &batch, 1, &seq)) wrong++;
+		}
+		while (!hgtIdle(h)) hgtPump(h);
+		for (uint32_t k = 0; k < 2; k++) {
+			volatile uint32_t *d = (volatile uint32_t *)data[k].cpu;
+			if (d[0] != (uint32_t)rounds * 2 + k || d[1024] != before[k]) { wrong++; HLOG("round %llu client %u: %x and %x", rounds, k, d[0], d[1024]); }
+			before[k] = (uint32_t)rounds * 2 + k;
+		}
+		if (!(rounds & 63)) { IOLockUnlock(lock); IOSleep(1); IOLockLock(lock); }
+	}
+	if (seconds) HLOG("two clients in turn: %llu rounds, %llu switches, worst %llu us, wrong %llu, wrong directory %llu, hangs %llu, resets %llu%s", rounds, h->st.switches, h->st.switchNsMax / 1000, wrong, h->st.badDir,
+	                  h->st.hangs, h->st.resets, ok ? "" : " (not set up)");
+	for (int k = 0; k < 2; k++) { if (s[k]) hgtClose(h, s[k]); if (code[k].cpu) dmaFree(nullptr, &code[k]); if (data[k].cpu) dmaFree(nullptr, &data[k]); }
+	IOLockUnlock(lock);
+}

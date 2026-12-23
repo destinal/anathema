@@ -73,7 +73,7 @@ static void tell(const char *f, ...)
 	int n = snprintf(b, sizeof b, "%u ", ++seq);
 	va_start(a, f); n += vsnprintf(b + n, sizeof b - n, f, a); va_end(a);
 	for (int t = 0; t < 20; t++) {
-		if (send(sock, b, n, 0) < 0) perror("log");
+		if (send(sock, b, n, 0) < 0) usleep(1000);
 		if (!ack) return;
 		char r[32]; ssize_t l;
 		while ((l = recv(sock, r, sizeof r - 1, 0)) > 0) { r[l] = 0; if (strtoul(r, nullptr, 10) == seq) return; }
