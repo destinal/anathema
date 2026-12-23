@@ -165,6 +165,8 @@ int main(int argc, char **argv)
 			surf[i] = [dev newTextureWithDescriptor:td iosurface:s plane:0];
 			CFRelease(s);
 		}
+		IOSurfaceRef big = IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth : @1024, (id)kIOSurfaceHeight : @700, (id)kIOSurfaceBytesPerElement : @4,
+		                                                               (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA') });
 		id<MTLBuffer> vb = [dev newBufferWithLength:kDraws * 128 options:0], ib = [dev newBufferWithLength:64 options:0], mb = [dev newBufferWithLength:256 options:0];
 		for (int i = 0; i < kDraws; i++) {
 			float *f = (float *)((char *)vb.contents + 128 * i);
@@ -181,11 +183,13 @@ int main(int argc, char **argv)
 		// same: the draw alone; offs: vertex data at another offset; bytes: and 64 bytes of constants; tex, surf: and
 		// another texture (over an IOSurface); pipe: and another pipeline; scis: and another scissor; all: the four;
 		// pass: a pass for every 4 draws; loop: every draw reads what the last one drew (a barrier, glass); ws: the mix
-		static const char *const modes[] = {"same", "offs", "bytes", "tex", "surf", "pipe", "scis", "all", "pass", "loop", "ws"};
+		// wrap, target: the mix, and in every command buffer one 1024x700 IOSurface wrapped anew and drawn, or one new
+		// 512x512 render target (what WindowServer does for flattened layers and glass)
+		static const char *const modes[] = {"same", "offs", "bytes", "tex", "surf", "pipe", "scis", "all", "pass", "loop", "ws", "wrap", "target"};
 		double *v = malloc(rounds * sizeof *v), *vc = malloc(rounds * sizeof *v), *vf = malloc(rounds * sizeof *v);
 		for (int m = 0; m < (int)(sizeof modes / sizeof *modes); m++) {
 			if (only && strcmp(only, modes[m])) continue;
-			const bool all = m == 7, ws = m == 10;
+			const bool all = m == 7, ws = m >= 10;
 			const int perPass = m == 8 ? 4 : ws ? 4 : kDraws;
 			if (prof) profile(true, NULL);
 			for (int r = -5; r < rounds; r++) {
@@ -219,6 +223,24 @@ int main(int argc, char **argv)
 						[en drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:ib indexBufferOffset:0];
 					}
 					[en endEncoding];
+					if (m >= 11) {
+						MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:m == 11 ? 1024 : 512 height:m == 11 ? 700 : 512 mipmapped:NO];
+						d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+						d.storageMode = m == 11 ? MTLStorageModeShared : MTLStorageModePrivate;
+						id<MTLTexture> x = m == 11 ? [dev newTextureWithDescriptor:d iosurface:big plane:0] : [dev newTextureWithDescriptor:d];
+						MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+						p.colorAttachments[0].texture = m == 11 ? target : x;
+						p.colorAttachments[0].loadAction = MTLLoadActionLoad;
+						p.colorAttachments[0].storeAction = MTLStoreActionStore;
+						en = [cb renderCommandEncoderWithDescriptor:p];
+						[en setRenderPipelineState:tex];
+						[en setVertexBuffer:vb offset:0 atIndex:0];
+						[en setVertexBuffer:mb offset:0 atIndex:1];
+						[en setFragmentTexture:m == 11 ? x : t[0] atIndex:0];
+						[en setFragmentSamplerState:smp atIndex:0];
+						[en drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:ib indexBufferOffset:0];
+						[en endEncoding];
+					}
 					t1 = nowNs();
 					if (!recordOnly) {
 						[cb commit];

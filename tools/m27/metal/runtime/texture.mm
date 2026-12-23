@@ -18,7 +18,7 @@
 struct RecImage {
 	VkImage image;
 	VkDeviceMemory mem;
-	uint64_t bytes;
+	uint64_t bytes, at; // at: when it came (anaNow)
 };
 using RecKey = std::tuple<int, uint32_t, uint32_t, uint32_t, uint32_t>; // vk format, usage, create flags, width, height
 static std::mutex gRecImagesLock;
@@ -26,6 +26,10 @@ static std::multimap<RecKey, RecImage> gRecImages;
 static uint64_t gRecImageBytes;
 static constexpr uint64_t kRecImageMax = 128ull << 20;
 static std::atomic<uint32_t> gRecImageMade{0}, gRecImageReused{0};
+
+static uint64_t anaNow() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+static bool dropImages(uint64_t before); // the kept images that came before then; false: none are left
 
 static int anaStepClear()
 {
@@ -45,10 +49,11 @@ AnaImage::~AnaImage()
 	if (recycle && image && mem && !surface) {
 		std::lock_guard<std::mutex> g(gRecImagesLock);
 		if (gRecImageBytes + bytes <= kRecImageMax) {
-			gRecImages.insert({recKey(this), {image, mem, bytes}});
+			gRecImages.insert({recKey(this), {image, mem, bytes, anaNow()}});
 			gRecImageBytes += bytes;
 			image = VK_NULL_HANDLE;
 			mem = VK_NULL_HANDLE;
+			anaSweepLater();
 		}
 	}
 	if (image) vk->vkDestroyImage(vk->dev, image, nullptr);
@@ -94,6 +99,73 @@ static VkComponentSwizzle swz(MTLTextureSwizzle s)
 
 static std::mutex gSurfaceImagesLock;
 static std::map<std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInteger, NSUInteger>, std::weak_ptr<AnaImage>> gSurfaceImages;
+
+// Images of surfaces nobody has a texture of any more, for a second: CoreAnimation wraps the surface of a flattened layer
+// anew in every frame, and each time the image was made, filled from the pages and thrown away (six windows, one of them
+// dragged: half the time WindowServer took to record a frame). Under gSurfaceImagesLock
+struct KeptSurface { std::shared_ptr<AnaImage> im; uint64_t at; };
+static std::vector<KeptSurface> gKeptSurfaces; // oldest use first
+static constexpr uint64_t kKeptSurfaceMax = 256ull << 20, kKeptNs = 1000000000ull;
+
+// what must go for it is returned: images are destroyed outside the lock
+static std::vector<KeptSurface> keepSurfaceImage(const std::shared_ptr<AnaImage> &im)
+{
+	std::vector<KeptSurface> gone;
+	auto it = std::find_if(gKeptSurfaces.begin(), gKeptSurfaces.end(), [&](const KeptSurface &k) { return k.im == im; });
+	if (it != gKeptSurfaces.end()) gKeptSurfaces.erase(it);
+	gKeptSurfaces.push_back({im, anaNow()});
+	uint64_t sum = 0;
+	for (auto &k : gKeptSurfaces) sum += k.im->bytes;
+	while (sum > kKeptSurfaceMax && gKeptSurfaces.size() > 1) {
+		sum -= gKeptSurfaces.front().im->bytes;
+		gone.push_back(gKeptSurfaces.front());
+		gKeptSurfaces.erase(gKeptSurfaces.begin());
+	}
+	anaSweepLater();
+	return gone;
+}
+
+static bool dropImages(uint64_t before)
+{
+	std::vector<KeptSurface> gone;
+	std::vector<RecImage> images;
+	bool left;
+	{
+		std::lock_guard<std::mutex> g(gSurfaceImagesLock);
+		auto it = std::find_if(gKeptSurfaces.begin(), gKeptSurfaces.end(), [&](const KeptSurface &k) { return k.at >= before; });
+		gone.assign(gKeptSurfaces.begin(), it);
+		gKeptSurfaces.erase(gKeptSurfaces.begin(), it);
+		left = !gKeptSurfaces.empty();
+	}
+	{
+		std::lock_guard<std::mutex> g(gRecImagesLock);
+		for (auto it = gRecImages.begin(); it != gRecImages.end();)
+			if (it->second.at < before) {
+				images.push_back(it->second);
+				gRecImageBytes -= it->second.bytes;
+				it = gRecImages.erase(it);
+			} else
+				++it;
+		left |= !gRecImages.empty();
+	}
+	AnaVk *vk = AnaVk::get();
+	left |= vk->dropRecycled(before);
+	for (auto &i : images) {
+		vk->vkDestroyImage(vk->dev, i.image, nullptr);
+		vk->vkFreeMemory(vk->dev, i.mem, nullptr);
+	}
+	return left;
+}
+
+void anaSweepLater() // an idle process gives its memory back
+{
+	static std::atomic<bool> pending{false};
+	if (pending.exchange(true)) return;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)kKeptNs), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		pending = false;
+		if (dropImages(anaNow() - kKeptNs)) anaSweepLater();
+	});
+}
 
 // ---- surfaces the display shows from video memory (twin.h) ----
 // Their images are kept: the pages no longer have the picture, so a texture made later must find the image. At most
@@ -357,6 +429,7 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 	// an IOSurface wrapped again (CoreAnimation and WindowServer make a new texture per use) shares the image the
 	// earlier texture made: no new VkImage, no clear-and-wait, and the surface's seed is tracked once
 	std::tuple<uint32_t, uint32_t, int, uint32_t, NSUInteger, NSUInteger, NSUInteger> skey;
+	std::vector<KeptSurface> gone;
 	if (surf) {
 		skey = {IOSurfaceGetID(surf), (uint32_t)plane, (int)_fmt->vk, (uint32_t)u, _width, _height, _levels};
 		std::lock_guard<std::mutex> g(gSurfaceImagesLock);
@@ -364,8 +437,18 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 		if (it != gSurfaceImages.end())
 			if (auto shared = it->second.lock()) {
 				_img = shared;
+				gone = keepSurfaceImage(shared);
 				return self;
 			}
+		// kept ones of another kind that nobody uses would only be in the way below
+		for (auto k = gKeptSurfaces.begin(); k != gKeptSurfaces.end();)
+			if (k->im.use_count() == 1 && IOSurfaceGetID(k->im->surface) == IOSurfaceGetID(surf) && k->im->plane == plane) {
+				for (auto e = gSurfaceImages.begin(); e != gSurfaceImages.end();)
+					e = e->second.lock() == k->im ? gSurfaceImages.erase(e) : std::next(e);
+				gone.push_back(*k);
+				k = gKeptSurfaces.erase(k);
+			} else
+				++k;
 		// another live image of the same surface under a different key (format, size, levels): they do not see each
 		// other's GPU writes until a write-back and re-upload; worth knowing when a client does that
 		for (auto &e : gSurfaceImages)
@@ -412,7 +495,9 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 	ii.usage = u;
 	ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	bool reused = false;
-	if (_linearInit && !surf && img->levels == 1 && img->layers == 1 && img->samples == 1 && img->extent.depth == 1) {
+	// render targets and the like too: WindowServer makes and drops one in nearly every frame, and the driver's memory
+	// calls for it took 0.5 to 1 ms
+	if (_type == MTLTextureType2D && !surf && img->levels == 1 && img->layers == 1 && img->samples == 1 && img->extent.depth == 1) {
 		img->recycle = true;
 		img->createFlags = (uint32_t)ii.flags;
 		std::lock_guard<std::mutex> g(gRecImagesLock);
@@ -429,7 +514,7 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 	if (img->recycle) {
 		const uint32_t k = reused ? ++gRecImageReused : ++gRecImageMade;
 		if (!reused && (k & (k - 1)) == 0) // 1, 2, 4, ...: a pool that does not fit the client shows here
-			anaLog("linear texture images: %u made, %u used again (%llu KiB kept)", k, gRecImageReused.load(),
+			anaLog("texture images: %u made, %u used again (%llu KiB kept)", k, gRecImageReused.load(),
 			       (unsigned long long)(gRecImageBytes >> 10));
 	}
 	if (!reused) {
@@ -464,6 +549,10 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 		{
 			ANA_STEP("texture: vkAllocateMemory");
 			got = vk->vkAllocateMemory(vk->dev, &mai, nullptr, &img->mem) == VK_SUCCESS;
+			if (!got) { // what is kept for later goes first
+				dropImages(UINT64_MAX);
+				got = vk->vkAllocateMemory(vk->dev, &mai, nullptr, &img->mem) == VK_SUCCESS;
+			}
 		}
 		if (!got) {
 			anaLog("newTexture: out of memory (%llu bytes)", (unsigned long long)req.size);
@@ -479,8 +568,8 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 	}
 	VkImage image = img->image;
 	VkImageAspectFlags asp = img->aspects;
-	// one layout for the image's whole life; new textures read as zero (deterministic, like new buffers). A reused one is
-	// in that layout already and is overwritten from its buffer before any use
+	// one layout for the image's whole life; new textures read as zero (deterministic, like new buffers), also when the
+	// image had another life before. One over a buffer is in that layout already and is overwritten before any use
 	AnaStepTimer clearStep(anaStepClear());
 	const auto clear = [&](VkCommandBuffer cb) {
 		VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -506,13 +595,15 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 	};
 	// nobody has to wait for it: every command buffer that uses the image is submitted after it. (WindowServer makes a
 	// texture in nearly every frame, and the wait was for all the GPU still had to do, the frame before included.)
-	if (!reused) vk->later(clear, img);
+	if (!reused || !_linearInit) vk->later(clear, img);
 	_img = img;
 	if (surf) {
 		std::lock_guard<std::mutex> g(gSurfaceImagesLock);
 		for (auto it = gSurfaceImages.begin(); it != gSurfaceImages.end();) // drop the dead ones as we go
 			it = it->second.expired() ? gSurfaceImages.erase(it) : std::next(it);
 		gSurfaceImages[skey] = img;
+		auto more = keepSurfaceImage(img);
+		gone.insert(gone.end(), more.begin(), more.end());
 	}
 	return self;
 }
@@ -770,10 +861,13 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 	if (!tight)
 		return YES;
 	AnaAlloc st;
-	if (!vk->alloc(tight, true, st)) {
+	if (!vk->takeRecycled(tight, st)) {
 		anaLog("texture copy: no staging memory");
 		return NO;
 	}
+	auto mem = std::make_shared<AnaMem>(st);
+	mem->recycled = true;
+	auto keep = std::make_shared<std::pair<AnaMemRef, std::shared_ptr<AnaImage>>>(mem, _img); // until the GPU has copied
 	if (astc)
 		for (NSUInteger z = 0; z < region.size.depth; z++)
 			anaAstcDecode(_fmt, (const uint8_t *)bytes + z * bpi, bpr, region.size.width, region.size.height, (uint8_t *)st.map + z * rows * rowBytes);
@@ -791,7 +885,7 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 	c.imageExtent = {(uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)(is3D ? region.size.depth : 1)};
 	VkImage image = _img->image;
 	VkBuffer sb = st.buf;
-	bool ok = vk->immediate([&](VkCommandBuffer cb) {
+	const auto copy = [&](VkCommandBuffer cb) {
 		if (up)
 			vk->vkCmdCopyBufferToImage(cb, sb, image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
 		else
@@ -799,12 +893,14 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 		VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT};
 		vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
 		                         nullptr, 0, nullptr);
-	});
+	};
+	// into the texture: the client's bytes are copied already and every later use is submitted later, so nobody waits for
+	// what the GPU still has to do (WindowServer brings small textures in this way while it records a frame)
+	const bool ok = up ? vk->later(copy, keep) : vk->immediate(copy);
 	if (ok && !up)
 		for (NSUInteger z = 0; z < region.size.depth; z++)
 			for (NSUInteger y = 0; y < rows; y++)
 				memcpy((uint8_t *)bytes + z * bpi + y * bpr, (const uint8_t *)st.map + (z * rows + y) * rowBytes, rowBytes);
-	vk->free(st);
 	return ok;
 }
 

@@ -932,7 +932,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	size_t at = (_uploadUsed + 255) & ~(size_t)255;
 	if (_uploads.empty() || at + n > _uploads.back().size) {
 		AnaAlloc a;
-		if (!(n <= AnaVk::kUploadBlock ? _vk->takeUpload(a) : _vk->alloc(n, true, a))) {
+		if (!(n <= AnaVk::kUploadBlock ? _vk->takeUpload(a) : _vk->takeRecycled(n, a))) {
 			anaLog("upload of %zu bytes: out of memory", n);
 			return 0;
 		}

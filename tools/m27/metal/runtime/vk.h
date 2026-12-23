@@ -129,6 +129,8 @@ public:
 	static constexpr uint64_t kRecycleStep = 1ull << 20, kRecycleMax = 128ull << 20;
 	bool takeRecycled(uint64_t n, AnaAlloc &out);
 	void giveRecycled(AnaAlloc &a);
+	bool dropRecycled(uint64_t before); // frees them all if none was used since (CLOCK_UPTIME_RAW ns); false: none left
+	uint64_t recUsedAt = 0;             // under uploadLock
 	std::vector<AnaAlloc> recPool; // under uploadLock
 	uint64_t recPooled = 0;
 	std::atomic<uint32_t> recMade{0}, recReused{0}; // logs
@@ -188,4 +190,5 @@ private:
 	uint32_t slotNext[5] = {0, 0, 0, 0, 0};
 };
 
+void anaSweepLater(); // texture.mm: a second later, what is kept for reuse and was not used goes
 void anaLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

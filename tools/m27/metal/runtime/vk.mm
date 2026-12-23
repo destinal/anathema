@@ -1282,6 +1282,7 @@ bool AnaVk::takeRecycled(uint64_t n, AnaAlloc &out)
 			recPool[best] = recPool.back();
 			recPool.pop_back();
 			recPooled -= out.size;
+			recUsedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 			recReused++;
 			return true;
 		}
@@ -1300,11 +1301,26 @@ void AnaVk::giveRecycled(AnaAlloc &a)
 		if (recPooled + a.size <= kRecycleMax) {
 			recPool.push_back(a);
 			recPooled += a.size;
+			recUsedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 			a = AnaAlloc();
+			anaSweepLater();
 			return;
 		}
 	}
 	free(a);
+}
+
+bool AnaVk::dropRecycled(uint64_t before)
+{
+	std::vector<AnaAlloc> gone;
+	{
+		std::lock_guard<std::mutex> g(uploadLock);
+		if (recUsedAt >= before) return !recPool.empty();
+		gone.swap(recPool);
+		recPooled = 0;
+	}
+	for (auto &a : gone) free(a);
+	return false;
 }
 
 void AnaVk::giveUpload(AnaAlloc &a)
@@ -1317,7 +1333,7 @@ void AnaVk::giveUpload(AnaAlloc &a)
 			return;
 		}
 	}
-	free(a);
+	giveRecycled(a); // the pixels of a surface: as big again in the next frame
 }
 
 VkDescriptorSet AnaVk::takeFetchSet()
