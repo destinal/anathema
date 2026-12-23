@@ -179,6 +179,7 @@ struct Hgt {
 	uint32_t mark, looks, rest;         // of the clearing job
 	uint32_t sliceUs;                   // so long a client may go on with its own jobs while another waits
 	uint64_t sliceNs;                   // when the current one got the engine
+	uint64_t resetNs, wakeNs;           // the last reset and the last wake from a system sleep, 0: none
 	uint64_t partAt;
 	uint32_t goldenDirs, goldenDir[4];  // where the register image holds the directory's address
 	HgtStats st;

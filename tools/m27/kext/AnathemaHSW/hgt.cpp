@@ -284,6 +284,7 @@ bool lose(Hgt *h)
 bool reset(Hgt *h)
 {
 	h->st.resets++;
+	h->resetNs = h->ops.now(h->ops.ctx);
 	stopEngine(h);
 	if (!resetEngine(h)) { LOG(h, "reset: no answer"); h->lost = h->stuck = true; return false; }
 	((volatile uint32_t *)h->hws.cpu)[HGT_HWS_CRUMB] = h->crumb;
@@ -467,6 +468,13 @@ bool clearEU(Hgt *h, uint32_t tries)
 }
 
 void strike(Hgt *h, const HgtOwner &o, uint32_t points);
+void wrongDir(Hgt *h, const HgtSpace *s)                    // every time: what there is to know about it
+{
+	const uint64_t t = h->ops.now(h->ops.ctx);
+	auto ago = [t](uint64_t at) { return at ? (long long)((t - at) / 1000) : -1ll; };
+	LOG(h, "  the register now %x, dclv %x, crumb %s; us since the last change %lld, reset %lld, wake %lld (-1: none); change %llu, wrong before %llu; client's first try %s", rd(h, PP_DIR_BASE), rd(h, PP_DIR_DCLV),
+	    passed(h, h->crumb) ? "there" : "missing", ago(h->sliceNs), ago(h->resetNs), ago(h->wakeNs), (unsigned long long)h->st.switches, (unsigned long long)h->st.badDir, h->twice == s ? "no" : "yes");
+}
 bool enter(Hgt *h, HgtSpace *s)
 {
 	uint64_t t = h->ops.now(h->ops.ctx);
@@ -500,7 +508,9 @@ bool enter(Hgt *h, HgtSpace *s)
 	h->cur = s;
 	// Nothing of the client runs before the chip has said that it uses the client's own directory
 	if (!waitCrumb(h, h->crumb, 50000) || hws(h, HGT_HWS_DIR) != ppDir(s)) {
+		// The ring itself has read it, after the restore of the client's registers, on an engine that was stopped when the directory was written
 		LOG(h, "client %u: directory %x instead of %x, head %x tail %x ipehr %x", s->idx, hws(h, HGT_HWS_DIR), ppDir(s), rd(h, RING_HEAD), h->tail, rd(h, RING_IPEHR));
+		wrongDir(h, s);
 		h->st.badDir++;
 		if (h->twice == s) s->dead = true;                  // its image is as it was, and it has done nothing wrong: once more, from a reset
 		h->twice = s;
@@ -814,7 +824,7 @@ int hgtWake(Hgt *h)
 	if (!h->residue) h->residue = HGT_NOBODY;               // what the units hold after it is anybody's guess
 	if (!reset(h)) { hgtPump(h); return HGT_ELOST; }
 	if (uint32_t cap = rd(h, RP_STATE_CAP) & 0xff) clock(h, cap);
-	h->startNs = h->moveNs = h->ops.now(h->ops.ctx);
+	h->startNs = h->moveNs = h->wakeNs = h->ops.now(h->ops.ctx);
 	h->waitNs = 0;
 	hgtPump(h);
 	return HGT_OK;
@@ -827,7 +837,7 @@ bool hgtIdle(const Hgt *h) { return h->done == h->put; }
 static void retire(Hgt *h)
 {
 	while (h->done != h->issued && passed(h, at(h, h->done).crumb)) {
-		if (h->cur && hws(h, HGT_HWS_DIR) != ppDir(h->cur) && !h->st.badDir++) LOG(h, "client %u ran with directory %x, not %x", h->cur->idx, hws(h, HGT_HWS_DIR), ppDir(h->cur));
+		if (h->cur && hws(h, HGT_HWS_DIR) != ppDir(h->cur) && h->st.badDir++ < 50) { LOG(h, "client %u RAN with directory %x, not %x", h->cur->idx, hws(h, HGT_HWS_DIR), ppDir(h->cur)); wrongDir(h, h->cur); }
 		HgtJob &j = at(h, h->done);
 		h->ringDone = j.ringEnd;
 		if (j.progDone < j.progLen) { issue(h, j); h->moveNs = h->ops.now(h->ops.ctx); break; }        // nothing else was put behind it

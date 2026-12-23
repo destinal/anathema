@@ -33,6 +33,7 @@ kern_return_t IOServiceClose(io_object_t);
 kern_return_t IOConnectCallMethod(mach_port_t, uint32_t, const uint64_t *, uint32_t, const void *, size_t, uint64_t *, uint32_t *, void *, size_t *);
 kern_return_t IOConnectMapMemory64(io_object_t, uint32_t, mach_port_t, uint64_t *, uint64_t *, uint32_t);
 pid_t fork(void); pid_t waitpid(pid_t, int *, int);
+int mkstemp(char *); int ftruncate(int, long long); int unlink(const char *);
 int kill(pid_t, int); int setreuid(uid_t, uid_t); int pipe(int *); int usleep(unsigned);
 int pthread_create(void **, const void *, void *(*)(void *), void *); int pthread_join(void *, void **);
 }
@@ -142,7 +143,7 @@ static int usermem()
 	want("one page past the end of what is mapped", (e = import(m, size + 4096)) == 0xe00002e2, e);
 	mprotect(m, size, 1); want("memory it may only read", (e = import(m, size)) == 0xe00002e2, e); mprotect(m, size, 3);
 	int f = open("/usr/lib/dyld", 0); void *ro = mmap(nullptr, 4096, 1, 1 /* shared */, f, 0); want("a file it may only read", ro != (void *)-1 && (e = import(ro, 4096)) == 0xe00002e2, e);
-	char name[] = "/tmp/hsw-usermem.XXXXXX"; int w = mkstemp(name); ftruncate(w, size); void *file = mmap(nullptr, size, 3, MAP_SHARED, w, 0);
+	char name[] = "/tmp/hsw-usermem.XXXXXX"; int w = mkstemp(name); ftruncate(w, size); void *file = mmap(nullptr, size, 3, 1 /* shared */, w, 0);
 	want("a file that it may write, shared", w >= 0 && file != (void *)-1 && (e = import(file, size)) == 0xe00002e2, e); munmap(file, size);
 	file = mmap(nullptr, size, 3, MAP_PRIVATE, w, 0); want("the same file, private", (e = import(file, size)) == 0xe00002e2, e); munmap(file, size);
 	want("  and it can be deleted", !unlink(name)); close(w);
@@ -328,6 +329,7 @@ static int client(double seconds)
 }
 int main(int argc, char **argv)
 {
+	setvbuf(stdout, nullptr, 1 /* _IOLBF */, 0);             // each line at once: a program that hangs and is killed has said what it knew
 	auto arg = [&](int i, int def) { return argc > i ? atoi(argv[i]) : def; };
 	if (argc > 2 && !strcmp(argv[1], "on")) { service = argv[2]; argc -= 2; argv += 2; }
 	if (argc > 2 && !strcmp(argv[1], "as")) { if (setreuid((uid_t)atoi(argv[2]), 0)) { printf("setreuid failed\n"); return 1; } argc -= 2; argv += 2; }

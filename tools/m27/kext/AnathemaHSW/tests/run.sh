@@ -8,5 +8,8 @@ ${CXX:-c++} $F accel_test.cpp ../accel_hsw.cpp ../hgt.cpp ../hgt_eu.cpp ../hgt_p
 ${CXX:-c++} $F parse_test.cpp ../hgt_parse.cpp -o "$B/parse_test"
 "$B/hgt_test" "$@"
 "$B/accel_test"
+mkdir -p "$B/inc/IOKit" "$B/inc/sys"; for h in IOKit/IOLib IOKit/IOLocks IOKit/IOUserClient sys/kauth; do echo '#include "limit_kern.h"' > "$B/inc/$h.h"; done
+${CXX:-c++} $F -DAGPU_USER_QUARTERS=3 -I"$B/inc" -I. limit_test.cpp -o "$B/limit_test"
+"$B/limit_test"
 
 "$B/parse_test" 5

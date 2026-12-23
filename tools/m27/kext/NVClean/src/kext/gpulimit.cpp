@@ -4,11 +4,17 @@
 #include <IOKit/IOLocks.h>
 #include "gpulimit.h"
 #include "../mk.h"
+#ifdef AGPU_USER_QUARTERS             // so many quarters of the total for one user's programs together; undefined: no limit for a user
+#include <sys/kauth.h>
+#endif
 
 struct GAccount {
     GAccount *next;
     task_t task;            // referenced: no other program gets its address while the account is there
     uint64_t used[GL_KINDS];
+#ifdef AGPU_USER_QUARTERS
+    uint32_t uid;           // the real user: who started a set-uid program answers for it
+#endif
 };
 
 static IOLock *gl;
@@ -60,6 +66,12 @@ static bool takeLocked(GAccount *a, GLimit what, uint64_t n)
 {
     const bool program = !room(a->used[what], perProgram[what], n);
     if (program || !room(used[what], inTotal[what], n)) { tellRefused(a, what, n, program); return false; }
+#ifdef AGPU_USER_QUARTERS
+    // Two programs of one user could take all there is and leave WindowServer, another user, none
+    uint64_t users = 0;
+    for (GAccount *x = accounts; x; x = x->next) if (x->uid == a->uid) users += x->used[what];
+    if (!room(users, inTotal[what] / 4 * AGPU_USER_QUARTERS, n)) { tellRefused(a, what, n, false); return false; }
+#endif
     a->used[what] += n;
     used[what] += n;
     return true;
@@ -86,6 +98,9 @@ GAccount *glimit_open(task_t task)
     GAccount *fresh = (GAccount *)IOMallocZero(sizeof(GAccount)), *a, *gone = nullptr;
     if (!fresh) return nullptr;
     fresh->task = task;
+#ifdef AGPU_USER_QUARTERS
+    fresh->uid = kauth_cred_getruid(kauth_cred_get());      // the opening program calls
+#endif
     if (task) task_reference(task);
     IOLockLock(gl);
     for (a = accounts; a && a->task != task; a = a->next) ;

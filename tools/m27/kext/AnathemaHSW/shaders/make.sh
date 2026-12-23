@@ -16,8 +16,8 @@ echo "static const uint32_t kGrfFill[] = {"; grep -E '^\s0x' "$2"; echo "};"
 for k in slm_fill:kSlmFill slm_look:kSlmLook grf_look:kGrfLook arf_fill:kArfFill arf_look:kArfLook urb_fill:kUrbFill urb_look:kUrbLook copy:kCopy sum:kSum fill:kFill spin:kSpin child:kChild relay:kRelay curbe:kCurbe push:kPush end:kEnd vertex:kVertex; do
 	echo "// shaders/${k%:*}.asm"; one "$1" ${k%:*}.asm ${k#*:}
 done
-for k in early:child:kEarly spawn:end:kSpawn spawn:fill:kSpawnFill spawn:vertex:kSpawnVertex; do
-	IFS=: read -r a b n <<< "$k"; cat $a.asm $b.asm > "$T/s"; echo "// shaders/$a.asm and $b.asm"; one "$1" "$T/s" $n
+for k in early::child:kEarly spawn:rest:end:kSpawn spawn:rest:fill:kSpawnFill spawn:rest:vertex:kSpawnVertex; do
+	IFS=: read -r a m b n <<< "$k"; cat $a.asm ${m:+$m.asm} $b.asm > "$T/s"; echo "// shaders/$a.asm, ${m:+$m.asm, }$b.asm"; one "$1" "$T/s" $n
 done
 echo "#endif"; } > $O
 rm "$T/x" "$T/s"; rmdir "$T"
