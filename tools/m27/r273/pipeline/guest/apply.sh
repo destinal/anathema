@@ -381,6 +381,17 @@ say "== CMFSyncAgent off: Control Center waits for it"
 # die without a container), at about 120 CPU seconds a round.
 off $LA/com.apple.cmfsyncagent.plist
 
+say "== dasd: no question to ospredictiond"
+# At its first start dasd asks com.apple.OSIntelligence.charging how long the Mac stays plugged in, without a time limit.
+# Apple's Sandbox refuses dasd that lookup, so on a Mac the answer is an error at once; dasd stores 0 and never asks again
+# (seen on 26C62). Our sandbox stand-in lets the lookup through, ospredictiond never opens the service on a PC without a
+# battery, and dasd's scheduler hangs. cloudd registers its tasks there before it listens, so every CloudKit call hangs with it: apps that
+# sync through iCloud never hear "no account" (an empty city list in Weather). Store the 0 dasd would have stored itself.
+DAS=$MP/private/var/root/Library/Preferences/com.apple.duetactivityscheduler
+[ -d "$(/usr/bin/dirname "$DAS")" ] || /bin/mkdir -p -m 700 "$(/usr/bin/dirname "$DAS")"
+/usr/bin/defaults write "$DAS" pluggedInPredictionInterval -float 0
+/usr/sbin/chown 0:0 "$DAS.plist"; /bin/chmod 600 "$DAS.plist"
+
 say "== fix273du: no 'disk not readable' alert"
 # A PC's Linux or Windows disks make DiskArbitrationAgent post "The disk you attached was not readable by this
 # computer" at every login (the stick turns the agent off for uid 501, installs turn it back on). Its Initialize...

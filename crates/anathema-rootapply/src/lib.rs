@@ -915,6 +915,15 @@ impl Applier {
         say("== CMFSyncAgent off: Control Center waits for it");
         self.off(&format!("{la}/com.apple.cmfsyncagent.plist"))?;
 
+        // dasd asks ospredictiond once and waits without a limit; Apple's Sandbox refuses it that lookup, ours doesn't.
+        // cloudd waits for dasd, and every iCloud question for cloudd. The 0 is what dasd stores itself: see guest/apply.sh.
+        say("== dasd: no question to ospredictiond");
+        let das = "/private/var/root/Library/Preferences/com.apple.duetactivityscheduler";
+        self.t.mkdir_p(&dirname(das))?;
+        self.defaults(das, "pluggedInPredictionInterval", Value::Real(0.0))?;
+        self.t.chown(&format!("{das}.plist"), 0, 0);
+        self.t.chmod(&format!("{das}.plist"), 0o600);
+
         // A PC's Linux or Windows disks raise "The disk you attached was not readable" at every login, and the alert
         // takes SkyLight's secure cursor assertion (fix273cs). Only that alert goes: eject and repair notices stay.
         say("== fix273du: no 'disk not readable' alert");
