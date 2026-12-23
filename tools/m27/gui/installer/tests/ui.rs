@@ -265,6 +265,9 @@ fn an_unfinished_installation_is_offered_first_and_needs_its_password() {
 #[test]
 fn an_installation_cut_before_there_was_a_login_asks_for_one() {
     let mut st = offered("speed=900,resume=login");
+    // the download was cut: without the network it would offer to connect first
+    st.wait("the network", |s| s.net.ready()).unwrap();
+    st.step(vec![]);
     assert!(st.widget("Password").is_none());
     st.click("Carry on");
     assert_eq!(st.app.screen, Screen::Account);
