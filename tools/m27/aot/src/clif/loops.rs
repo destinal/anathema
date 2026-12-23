@@ -64,7 +64,7 @@ pub(super) fn regions(p: &Program, u: &Unit, fpsr: bool) -> Vec<Region> {
         return vec![];
     }
     let mut from: Vec<(u64, u64)> = u.addrs.iter().filter_map(|&a| Some((a, target(a, &p.insns[&a].1)?))).filter(|&(_, t)| p.unit_of.get(&t) == Some(&u.id)).collect();
-    let mut back: Vec<(u64, u64)> = from.iter().filter(|&&(a, t)| t <= a).map(|&(a, t)| (t, a)).collect();
+    let mut back: Vec<(u64, u64)> = from.iter().filter(|&&(a, t)| t < a).map(|&(a, t)| (t, a)).collect();
     if back.is_empty() {
         return vec![];
     }
@@ -207,6 +207,8 @@ mod tests {
     fn a_loop_with_a_call_is_none_but_the_one_inside_it_is() {
         assert_eq!(of(&[SUB_X0, BLR_X8, cbnz_x0(-2), RET]), []);
         assert_eq!(of(&[BLR_X8, SUB_X0, LDR_W1, cbnz_x0(-1), cbnz_x0(-4), RET]), [(2, 3, vec![], 0b110, 0)]);
+        // `b .`, where a program stops for good, is none
+        assert_eq!(of(&[BLR_X8, b(0), RET]), []);
         // without a call in either, the outer one has both
         assert_eq!(of(&[BLR_X8, SUB_X0, LDR_W1, cbnz_x0(-1), cbnz_x0(-3), RET]), [(1, 4, vec![], 0b111, 0)]);
     }
