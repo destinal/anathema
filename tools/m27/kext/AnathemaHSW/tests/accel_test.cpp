@@ -68,6 +68,9 @@ int main()
 		{ self = {90, 501, {9}}; Prog k; self = {}; CHECK(!nvc_accel_map(k.c, k.b, 0, 0x30000, 8192, 0)); spinPage(k.p() + 1024, 0); uint32_t n = (uint32_t)(copyGroups(k.p(), 0x11000, 0, 140) - k.p()); k.p()[n] = MI(OP_BATCH_END, 0); k.p()[n + 1] = 0; agpu_exec_push x = {0x10000, (n + 2) * 4, 0}; CHECK(!nvc_accel_chan_push(k.ch, &x, 1, &k.seq));
 		  hswSleepMs(5); CHECK(h->cur && h->cur->prog && h->issued != h->done); const uint64_t t0 = s->t, hangs = h->st.hangs; nvc_accel_leave(k.c); CHECK(nvc_accel_chan_push(k.ch, &x, 1, &q) == AGPU_ENODEV && nvc_accel_chan_error(k.ch));
 		  CHECK(!nvc_accel_unmap(k.c, 0x30000, 8192) && s->t - t0 < 260000000 && h->st.hangs == hangs + 1); for (HgtBad &b : h->bad) CHECK(b.who.pid != 90 || !b.points); }        // and nobody else waited
+		// who may open it: root; at level 2 also WindowServer's user, not a program that only borrows its rights or lends them; an ordinary user never, and at any other number root only
+		for (uint64_t level : {0ull, 1ull, 2ull, 3ull, 1ull << 32}) for (uint32_t uid : {0u, 88u, 89u, 501u}) for (uint32_t real : {0u, 88u, 501u}) CHECK(hswMayOpen(level, uid, real) == (level && (!uid || (level == 2 && uid == 88 && real == 88))));
+		CHECK(hswMayOpen(1, 0, 0) && !hswMayOpen(1, 88, 88) && !hswMayOpen(1, 501, 501) && hswMayOpen(2, 88, 88) && !hswMayOpen(2, 501, 501) && !hswMayOpen(0, 0, 0));
 		// a program that is out is told so, others aren't
 		{ self = {77, 501, {7}}; const HgtOwner me = self; CHECK(!hswRefused()); h->bad[5] = HgtBad{me, false, 20, h->ops.now(h->ops.ctx), h->ops.now(h->ops.ctx) + 1000000000}; CHECK(hswRefused()); nvc_accel_conn *c; CHECK(nvc_accel_open(&c) == AGPU_ENODEV); self = {78, 501, {8}}; CHECK(!hswRefused()); self = {}; h->bad[5] = HgtBad{}; }
 		// the driver stops while both are connected
