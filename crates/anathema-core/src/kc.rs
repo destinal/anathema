@@ -2,7 +2,7 @@
 //! kpatch_csvalid.py, gen_kext_overrides.py and gen_ahci_override.py).
 
 use crate::build::Ctx;
-use crate::ev;
+use crate::{ev, kexts};
 use anathema_kc::link::{link, Config};
 use anathema_kc::macho::{x86_64_slice, Macho};
 use anathema_media::kdk::extract::{extract, MARKER};
@@ -67,20 +67,6 @@ const OVERRIDES: [&str; 5] = [
     "com.apple.AppleGraphicsDeviceControl",
     "com.apple.iokit.IOAcceleratorFamily2",
 ];
-/// Prebuilt kexts the assets may carry. Each one found is linked into the collection with its bundle id as a root; a stick
-/// for hardware that needs none of them just leaves them out. (asset folder, bundle id)
-pub const OPTIONAL_KEXTS: [(&str, &str); 7] = [
-    ("AnathemaUSBMap.kext", "net.summyt.anathema.usbmap"),
-    ("AnathemaGbE.kext", "net.summyt.anathema.gbe"),
-    ("AnathemaEM.kext", "net.summyt.anathema.em"),
-    ("AnathemaIGC.kext", "net.summyt.anathema.igc"),
-    ("AnathemaRE.kext", "net.summyt.anathema.re"),
-    ("AnathemaHDA.kext", "net.summyt.anathema.hda"),
-    ("AnathemaFB.kext", "net.summyt.anathema.fb"),
-];
-/// Our Ethernet drivers: any one of them in the assets adds Apple's networking stack. GbE and EM match the same Intel
-/// cards, so a bundle carries one of the two.
-const NET_DRIVERS: [&str; 4] = ["net.summyt.anathema.gbe", "net.summyt.anathema.em", "net.summyt.anathema.igc", "net.summyt.anathema.re"];
 /// The networking stack (with the entitlement shim below) and Apple's own drivers: RTL8125, USB adapters, VirtIO.
 const NET_ROOTS: [&str; 5] = [
     "com.apple.iokit.IONetworkingFamily",
@@ -100,7 +86,7 @@ const AUDIO_ROOT: &str = "com.apple.iokit.IOAudioFamily";
 const AHCI: &str = "com.apple.driver.AppleAHCIPort";
 
 /// What decides the kernel step's output, for its stamp.
-const LINK_REV: u32 = 6;
+const LINK_REV: u32 = 7;
 
 pub fn stamp() -> String {
     // bump LINK_REV whenever the link options in `build` change
@@ -339,16 +325,21 @@ pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
         copy_dir(&ctx.assets.join(k), &accel.join(k))?;
     }
     put_trust_cache(&list, &accel.join("AnathemaAMFI.kext/Contents/MacOS/AnathemaAMFI"))?;
-    let have: Vec<(&str, &str)> = OPTIONAL_KEXTS.iter().copied().filter(|(k, _)| ctx.assets.join(k).join("Contents/Info.plist").is_file()).collect();
-    for (k, _) in &have {
-        copy_dir(&ctx.assets.join(k), &accel.join(k))?;
+    // each one found is linked with its bundle id as a root; all of them start only for their own hardware
+    let have: Vec<&kexts::Kext> = kexts::linkable().filter(|k| ctx.assets.join(k.folder()).join("Contents/Info.plist").is_file()).collect();
+    kexts::no_rivals(&have.iter().map(|k| k.name.as_str()).collect())?;
+    for l in kexts::left_out(&ctx.assets)? {
+        ev::warn(l);
     }
-    let net = have.iter().any(|(_, id)| NET_DRIVERS.contains(id));
+    for k in &have {
+        copy_dir(&ctx.assets.join(k.folder()), &accel.join(k.folder()))?;
+    }
+    let net = have.iter().any(|k| k.net);
     let mut shim: Vec<&str> = Vec::new();
     if net {
         shim.push("com.apple.iokit.IONetworkingFamily");
     }
-    if have.iter().any(|(_, id)| id.ends_with(".hda")) {
+    if have.iter().any(|k| k.name == "AnathemaHDA") {
         shim.push(AUDIO_ROOT);
     }
     let ov = overrides(&ext27, &work.join("overrides"), &shim)?;
@@ -359,14 +350,14 @@ pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
         roots.extend(TEST_VM_ROOTS.map(str::to_string));
         ev::log("test machine: IOSerialFamily, AppleVirtIO, ApplePVPanic in the collection");
     }
-    for (_, id) in &have {
-        roots.push(id.to_string());
-        ev::log(format!("optional driver in the collection: {id}"));
+    for k in &have {
+        roots.push(k.id.clone());
+        ev::log(format!("optional driver in the collection: {}", k.id));
     }
     if net {
         roots.extend(NET_ROOTS.map(str::to_string));
     }
-    if have.iter().any(|(_, id)| id.ends_with(".hda")) {
+    if have.iter().any(|k| k.name == "AnathemaHDA") {
         roots.push(AUDIO_ROOT.to_string());
     }
     let mut undefer: Vec<String> = UNDEFER.map(str::to_string).to_vec();

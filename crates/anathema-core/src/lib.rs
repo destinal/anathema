@@ -16,6 +16,7 @@ mod importcheck;
 mod inputs;
 mod direct;
 mod kc;
+mod kexts;
 mod payload;
 mod report;
 mod root;
@@ -33,6 +34,7 @@ const USAGE: &str = "usage: anathema-core <command>
   fetch --accept-license [--license-sha256 HEX] [--cache DIR] [--full] [--lazy]
   build --cache DIR --out DIR --password-stdin [--assets DIR] [--source PKG|URL] [--aot all|minimal|none] [--aot-backend cranelift|c] [--aot-glue clang|cranelift] [--aot-from DIR] [--jobs N] [--size BYTES] [--user NAME] [--full-name TEXT] [--test-autologin] [--allow-dev-rt] [--installed] [--keep-store] [--aot-during-extract] [--target PARTITION [--target-reserve BYTES] [--store target]] [--gpu]
   write-stick --disk image:PATH --confirm image:PATH --out DIR
+  assets [--assets DIR]   before an installer image is made: does the bundle have every kext of data/kexts.json?
   report [--out DIR] [--esp MOUNTPOINT] [--zip FILE]
   licenses                the third party notices (ship them as LICENSES/THIRD_PARTY.txt with this program)
 write-stick makes an image file; anathema-flash puts one on a USB drive";
@@ -132,6 +134,7 @@ fn run(argv: &[String]) -> Result<i32> {
         "fetch" => return fetch::run(&a),
         "build" => build::run(&a)?,
         "write-stick" => stick::run(&a)?,
+        "assets" => kexts::check(&build::assets_dir(&a)?)?,
         "report" => report::run(&a)?,
         // development: the volume from the entry lists against the host tree (compare.rs)
         "compare-direct" => compare::run(&a)?,
