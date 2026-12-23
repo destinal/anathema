@@ -327,9 +327,49 @@ def cut_while(a, drives, stage, password):
         run.finish()
 
 
-def start_over(run):
+def unfinished_offered(run):
+    """The first screen offers the unfinished installation, once the drives were looked at."""
     d = run.d
-    run.shot("disk-unfinished")
+    d.wait(test=lambda s: s["network"]["phase"] == "Online" and s["network"]["apple"] == "Ok" and s["disks"], timeout=240)
+    time.sleep(3)
+    run.shot("unfinished")
+    labels = [w["label"] for w in d.widgets()]
+    if "Start over…" not in labels or "Carry on" not in labels:
+        raise SystemExit(f"the first screen does not offer the unfinished installation: {labels}")
+
+
+def carry_on(run, password):
+    d = run.d
+    if any(w["label"] == "Password" for w in d.widgets()):
+        d.click("Password"); d.type(password)
+        time.sleep(1)
+    d.click("Carry on")
+    time.sleep(2)
+    if d.state()["ui"]["screen"] == "Account":
+        run.account(password)
+    d.wait(test=lambda s: s["ui"]["screen"] == "Install", timeout=60)
+
+
+def damage_the_download(disk):
+    """Changes 64 bytes of the download on the build area, as a drive that keeps data badly does."""
+    build = next(e for e in read_table(disk)[3] if e[4] == "Anathema build")
+    fs = f"{disk}?offset={build[2] * 512}"
+    ask = lambda q: subprocess.run(["debugfs", "-R", q, fs], capture_output=True, text=True).stdout
+    store = "InstallAssistant.pkg.store"
+    size = int(ask(f"stat /cache/{store}/data").split("Size: ")[1].split()[0])
+    block = size * 6 // 10 // 4096
+    at = build[2] * 512 + int(ask(f"bmap /cache/{store}/data {block}").split()[-1]) * 4096
+    with open(disk, "r+b") as f:
+        f.seek(at)
+        old = f.read(64)
+        f.seek(at)
+        f.write(bytes(b ^ 0x5A for b in old))
+    print(f"damaged 64 bytes of the download at {block * 4096} of {size}", flush=True)
+
+
+def start_over(run):
+    """From the first screen, which offers the unfinished installation."""
+    d = run.d
     d.click("Start over…")
     time.sleep(2.8)
     run.shot("start-over-question")
@@ -339,6 +379,28 @@ def start_over(run):
     run.shot("start-over-done")
     d.click("Close")
     time.sleep(1)
+
+
+def install_beside(run, result, password):
+    d = run.d
+    run.to_disk_screen()
+    st = d.state()
+    offered = {x["serial"]: x["refusal"] for x in st["disks"]}
+    result["offered"] = offered
+    run.pick_drive("OTHEROS000001")
+    run.shot("disk-beside")
+    tick = next(w for w in d.widgets() if "free space" in w["label"])
+    d.click(x=tick["x"] + 12, y=tick["y"] + tick["h"] / 2)
+    time.sleep(1)
+    run.shot("disk-beside-chosen")
+    d.click("Install…")
+    time.sleep(2.8)
+    run.shot("beside-confirm")
+    asked = d.state()["ui"].get("dialog_drive") or {}
+    if asked.get("serial") != "OTHEROS000001" or asked.get("replaces_partition") is not None:
+        raise SystemExit(f"the beside question is not about free space on the other-system drive: {asked}")
+    d.click("Install next to it")
+    run.account(password)
 
 
 def beside(a):
@@ -358,37 +420,33 @@ def beside(a):
     if a.cut_first:
         cut_while(a, drives, a.cut_first, password)
         result["table_after_cut"] = entry_names(other)
+        if a.damage:
+            damage_the_download(other)
     run = Run(a, "install", drives)
     d = run.d
     try:
-        run.to_disk_screen()
         if a.cut_first:
+            unfinished_offered(run)
+        if a.cut_first and not a.carry_on:
             start_over(run)
             t = read_table(other)
             result["start over gave the old table back"] = t == before["table"]
             if t != before["table"]:
                 raise SystemExit(f"after \"Start over\" the table is not the old one: {t}")
-        st = d.state()
-        offered = {x["serial"]: x["refusal"] for x in st["disks"]}
-        result["offered"] = offered
-        run.pick_drive("OTHEROS000001")
-        run.shot("disk-beside")
-        tick = next(w for w in d.widgets() if "free space" in w["label"])
-        d.click(x=tick["x"] + 12, y=tick["y"] + tick["h"] / 2)
-        time.sleep(1)
-        run.shot("disk-beside-chosen")
-        d.click("Install…")
-        time.sleep(2.8)
-        run.shot("beside-confirm")
-        asked = d.state()["ui"].get("dialog_drive") or {}
-        if asked.get("serial") != "OTHEROS000001" or asked.get("replaces_partition") is not None:
-            raise SystemExit(f"the beside question is not about free space on the other-system drive: {asked}")
-        d.click("Install next to it")
-        run.account(password)
+        if not a.carry_on:
+            install_beside(run, result, password)
+        else:
+            carry_on(run, password)
         last = 0
         while True:
             st = d.state()
             i = st["install"]
+            if a.damage and i["phase"] == "Failed" and "damaged" in str(i["failure"]) and "damaged" not in result:
+                result["damaged"] = i["failure"]
+                run.shot("damaged")
+                d.click("Try again")
+                d.wait(test=lambda s: s["install"]["phase"] == "Running", timeout=60)
+                continue
             if st["ui"]["screen"] == "Done" or i["phase"] in ("Done", "Failed", "Stopped") or i["failure"]:
                 break
             if time.monotonic() - last > 300:
@@ -442,6 +500,8 @@ def beside(a):
     print(json.dumps(result, indent=1), flush=True)
     (out / "beside.json").write_text(json.dumps(result, indent=1) + "\n")
     shutil.copyfile(run.nvram, out / "firmware-vars-after-install.fd")
+    if a.damage and "damaged" not in result:
+        raise SystemExit("the damaged download was not noticed: did the cut come too late?")
     if not all(checks.values()) or not result["ok"]:
         raise SystemExit("BESIDE RUN FAILED: " + json.dumps({k: v for k, v in checks.items() if not v}))
     if not a.skip_boot:
@@ -650,6 +710,8 @@ def main():
     ap.add_argument("--seconds", type=int, default=900)
     ap.add_argument("--port", type=int, default=47411)
     ap.add_argument("--cut-first", metavar="STAGE", help="beside: cut the power in this stage first (extract, translate, volume), then \"Start over\" and install into the same space")
+    ap.add_argument("--carry-on", action="store_true", help="with --cut-first: carry on instead of starting over")
+    ap.add_argument("--damage", action="store_true", help="with --cut-first extract --carry-on: change a few bytes of the download on the drive in between")
     ap.add_argument("--slow", action="store_true", help="the installer's drives are as slow as a hard disk (100 MB/s, 200 operations a second)")
     ap.add_argument("--use-mib", type=int, default=18000, help="beside: how much macOS writes at its first start (18000 fill the build area too, at the smallest size)")
     ap.add_argument("--skip-boot", action="store_true")
