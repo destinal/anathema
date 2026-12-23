@@ -27,6 +27,15 @@ pub enum Cmd {
     InstallStart { disk: Disk, licence_sha256: String, macos: Option<u64>, place: Place },
     /// The user confirmed erasing a drive that holds only an unfinished installation of ours.
     EraseUnfinished(Disk),
+    /// look at what "Put my other system first" would do, do it (or undo it)
+    BootPlan(Disk),
+    BootMove(Disk, Option<Start>),
+    /// look for other systems that will be there after installing to this place
+    OtherLook(Disk, Place),
+    /// which system should start when the PC is turned on
+    StartChoice(Start),
+    /// restart, with macOS asked for this once
+    StartMacos(Disk),
     InstallAccount(Account),
     /// after a failure: carry on from the stage that failed
     InstallRetry,
@@ -154,6 +163,8 @@ impl Backend {
             Some(p) => sh.log("error", format!("self-test: the translator is not usable: {p}")),
         }
         let versions = sh.platform.versions();
+        let vendor = sh.platform.vendor();
+        sh.set(|s| s.vendor = vendor);
         let pack = sh.platform.wifi_pack();
         sh.log("info", format!("{}; kexts, loader and companion app from bundle {}; engine {} holds {}; installer {} ({}, {}); image {}", versions.line(), versions.bundle, versions.engine_commit, versions.engine_contains, versions.installer, versions.installer_commit, versions.built, if versions.image_id.is_empty() { "none" } else { &versions.image_id }));
         if versions.safe_mode {
@@ -254,6 +265,53 @@ fn run(sh: &Arc<Shared>, cmd: Cmd) {
             install(sh, Some(disk));
         }),
         Cmd::EraseUnfinished(disk) => guarded(&sh.busy_install, || erase_unfinished(sh, disk)),
+        Cmd::BootPlan(disk) => guarded(&sh.busy_install, || {
+            sh.set(|s| s.boot_move = BootMove::Looking);
+            let r = sh.platform.boot_move_plan(&disk);
+            if let Err(e) = &r {
+                sh.log("warn", format!("put my other system first: {e}"));
+            }
+            sh.set(|s| s.boot_move = r.map(BootMove::Plan).unwrap_or_else(BootMove::Failed));
+        }),
+        Cmd::BootMove(disk, start) => guarded(&sh.busy_install, || {
+            sh.set(|s| s.boot_move = BootMove::Working);
+            sh.log("info", format!("changing which system starts first ({start:?}) on {} was confirmed on the screen", disk.model));
+            let note = |t: &str| sh.log("info", t.to_string());
+            let r = sh.platform.boot_move(&disk, start, &note);
+            if let Err(e) = &r {
+                sh.log("error", format!("changing which system starts first failed: {e}"));
+            }
+            save_log(sh, "boot-order");
+            let disks = sh.platform.disks();
+            sh.set(|s| {
+                s.disks = disks;
+                s.boot_move = r.map(BootMove::Done).unwrap_or_else(BootMove::Failed);
+            });
+        }),
+        Cmd::OtherLook(disk, place) => {
+            sh.set(|s| s.other = OtherSystem::Looking);
+            let found = sh.platform.other_system(&disk, &place);
+            sh.log("info", format!("other systems: {found:?}"));
+            sh.set(|s| s.other = found);
+        }
+        Cmd::StartMacos(disk) => guarded(&sh.busy_install, || {
+            let note = |t: &str| sh.log("info", t.to_string());
+            match sh.platform.start_macos_once(&disk, &note) {
+                Ok(()) => {
+                    save_log(sh, "start-macos");
+                    sh.platform.power(false);
+                }
+                Err(e) => {
+                    sh.log("error", format!("starting macOS once: {e}"));
+                    sh.set(|s| s.boot_move = BootMove::Failed(format!("macOS could not be asked for: {e}")));
+                }
+            }
+        }),
+        Cmd::StartChoice(start) => {
+            sh.platform.choose_start(start);
+            sh.log("info", format!("which system should start was chosen: {start:?}"));
+            sh.set(|s| s.install.start = start);
+        }
         Cmd::InstallRetry => guarded(&sh.busy_install, || install(sh, None)),
         Cmd::InstallAccount(a) => {
             sh.secret(&a.password);
@@ -1312,7 +1370,8 @@ fn teardown_ok(sh: &Arc<Shared>, target: &Target) -> Result<(), String> {
     let note = |t: &str| sh.log("info", t.to_string());
     let r = sh.platform.finish_target(target, true, &note);
     let entry = sh.platform.boot_entry();
-    sh.set(|s| s.install.boot_entry = entry);
+    let outcome = sh.platform.outcome();
+    sh.set(|s| { s.install.boot_entry = entry; s.install.outcome = outcome; });
     *sh.target.lock().unwrap() = None;
     r
 }

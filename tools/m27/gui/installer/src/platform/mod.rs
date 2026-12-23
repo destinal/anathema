@@ -199,6 +199,32 @@ pub trait Platform: Send + Sync {
         None
     }
 
+    /// Another system that will still be there after installing to `disk` at `place`, found by its loader file.
+    fn other_system(&self, _disk: &Disk, _place: &Place) -> OtherSystem {
+        OtherSystem::None
+    }
+    /// The maker the PC names itself.
+    fn vendor(&self) -> String {
+        String::new()
+    }
+    /// Which system the person wants to start, told before the installation is finished.
+    fn choose_start(&self, _start: Start) {}
+    /// What the last `finish_target` made of that choice. None when there was no other system.
+    fn outcome(&self) -> Option<Outcome> {
+        None
+    }
+    /// Asks the firmware for one start of the installation on this drive.
+    fn start_macos_once(&self, _disk: &Disk, _note: Note) -> Result<(), String> {
+        Err("this platform starts nothing".into())
+    }
+    fn boot_move_plan(&self, _disk: &Disk) -> Result<BootMovePlan, String> {
+        Err("this platform has no boot settings".into())
+    }
+    /// Puts the chosen system first on an installation that is there already (`None`: the way back).
+    fn boot_move(&self, _disk: &Disk, _start: Option<Start>, _note: Note) -> Result<String, String> {
+        Err("this platform has no boot settings".into())
+    }
+
     // ---- the rest
     fn power(&self, off: bool);
     /// Lines of the kernel log after `seq`, with the next `seq`.

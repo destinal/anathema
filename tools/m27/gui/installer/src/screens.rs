@@ -734,11 +734,13 @@ impl App {
         // after "Look again" the places can be different: a choice whose place is gone is dropped, never turned into
         // another place or into erasing the whole drive
         self.sync_place();
+        self.look_for_others();
         let layout_now = self.chosen_layout();
         let place_now = self.chosen_place();
         let mut new_beside = self.beside;
         let mut picked: Option<Disk> = None;
         let mut start_over: Option<Disk> = None;
+        let mut put_first: Option<Disk> = None;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = S8;
             for d in &disks {
@@ -813,6 +815,10 @@ impl App {
                 if (d.is_unfinished() || d.stopped_beside()) && matches!(d.refusal, None | Some(Refusal::InUse)) && w::link(ui, "Start over…").clicked() {
                     start_over = Some(d.clone());
                 }
+                // an installation that is there already: which system the PC starts can be changed without installing
+                if d.loader && d.systems.iter().any(|s| s == "macOS (Anathema)") && w::link(ui, "Change which system starts first…").clicked() {
+                    put_first = Some(d.clone());
+                }
             }
         });
         if new_beside != self.beside {
@@ -825,6 +831,12 @@ impl App {
         if let Some(d) = start_over {
             self.start_over_asked = false;
             self.dialog = Dialog::StartOver(Box::new(d));
+        }
+        if let Some(d) = put_first {
+            self.start_choice = Start::Other;
+            self.backend.sh.set(|s| s.boot_move = BootMove::Looking);
+            self.backend.send(Cmd::BootPlan(d.clone()));
+            self.dialog = Dialog::PutFirst(Box::new(d));
         }
         match (self.chosen_disk(), self.chosen_layout(), self.chosen_place()) {
             (Some(_), Some(l), place) => {
@@ -1168,12 +1180,15 @@ impl App {
             w::numbered(ui, 2, "Give the first start a few minutes.", "macOS sets itself up the first time. The screen may stay on the progress bar for a while.");
             w::numbered(ui, 3, &format!("Log in as {user}."), "Use the password you chose here.");
         });
-        if matches!(i.place, Place::Beside(_)) {
+        if let Some(o) = &i.outcome {
+            // another system is in this PC: what starts, as the firmware kept it
+            w::notice(ui, Tone::Note, "", &start_text(o, &self.snap.vendor), |_| {});
+        } else if matches!(i.place, Place::Beside(_)) {
             w::para(ui, Type::Small, INK2, &after_beside_text(i.boot_entry.as_ref()));
         }
         // What to do if the PC does not start macOS, what may start from now on, and where help is: high enough to be
         // read without scrolling. Beside another system the text above has already said what may start.
-        let after = if matches!(i.place, Place::Beside(_)) { String::new() } else { format!(" {}", crate::model::AFTER_WHOLE) };
+        let after = if i.outcome.is_some() || matches!(i.place, Place::Beside(_)) { "" } else { " No other system was found on this PC." };
         let reminder = format!("If macOS doesn’t start: switch the PC on again and press its boot-menu key as it starts (F12 on most PCs; F8, F9, F11 or Esc on others), then choose this drive.{after} Still stuck? Take a photo of the screen and ask in the Anathema Discord: discord.gg/ZSQxYC8RT7.");
         w::notice(ui, Tone::Note, "", &reminder, |_| {});
         if let Some(Ok(_)) = &i.log_copy {

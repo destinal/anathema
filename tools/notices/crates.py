@@ -23,7 +23,12 @@ BINARIES = [
     # the graphical installer and the program that starts it
     ("tools/m27/gui/Cargo.toml", "anathema-installer", "x86_64-unknown-linux-musl", ""),
     ("tools/m27/gui/stub/Cargo.toml", "anathema-stub", "x86_64-unknown-uefi", ""),
+    # the start menu of a PC with another system
+    ("tools/m27/gui/chooser/Cargo.toml", "anathema-start-menu", "x86_64-unknown-uefi", ""),
 ]
+# (what and where, licence file) of the fonts that are compiled into those programs without coming in a crate
+FONTS = [("Martian Mono 87 (Martian Mono at 87 percent width), SIL OFL 1.1: in the graphical installer, and as bitmaps in "
+          "the start menu", "tools/m27/gui/installer/assets/fonts/OFL-martian-mono.txt")]
 LICENCE_FILE = re.compile(r"^(licen[sc]e|copying|copyright|notice|unlicense)", re.I)
 
 
@@ -107,6 +112,10 @@ def main():
     s += "".join(f"- {n}: {e}\n" for n, (e, _) in sorted(deps.items()))
     for body, who in sorted(bodies.items(), key=lambda kv: kv[1]):
         s += f"\n### {', '.join(who)}\n\n{body}\n"
+    s += "\n## Fonts\n"
+    for what, path in FONTS:
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            s += f"\n### {what}\n\n" + f.read().replace("\r\n", "\n").strip("\n") + "\n"
     if "--check" in sys.argv:
         with open(OUT, encoding="utf-8") as f:
             if f.read().replace("\r\n", "\n") != s:

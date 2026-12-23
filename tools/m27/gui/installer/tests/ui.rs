@@ -1211,6 +1211,37 @@ fn an_unexplained_failure_without_a_network_asks_for_one() {
     assert!(offline_retry(Some(&f("media"))).is_none(), "that one says it already");
 }
 
+/// With another system in the PC the person says which one starts, before the last confirmation, and the Done screen
+/// says what the PC kept of it.
+#[test]
+fn another_system_is_named_and_the_person_chooses_which_one_starts() {
+    for (pick_mac, never) in [(false, "starts when you turn on this PC. For Windows"), (true, "so that Windows on Samsung SSD 870 starts")] {
+        let mut st = stage("speed=900,room,other");
+        to_disk_screen(&mut st);
+        assert!(st.click("500 GB Samsung drive"));
+        st.wait("the look for other systems", |s| matches!(s.other, anathema_installer::model::OtherSystem::Named { .. })).unwrap();
+        st.settle();
+        assert!(st.click("Install…"));
+        assert!(matches!(st.app.dialog, Dialog::Which(_)), "{:?}", st.app.dialog);
+        assert_eq!(st.app.start_choice, anathema_installer::model::Start::Other, "keeping what starts today is preselected");
+        if pick_mac {
+            assert!(st.click("macOS. Pick Windows on Samsung SSD 870 in the boot menu when you want it."));
+        }
+        assert!(st.click("Continue"));
+        assert!(matches!(st.app.dialog, Dialog::Beside(..)), "{:?}", st.app.dialog);
+        st.step_dt(vec![], 2.5);
+        assert!(st.click("Install next to it"));
+        fill_account(&mut st);
+        st.wait("the end", |s| s.install.phase != Phase::Running).unwrap();
+        let i = st.app.backend.state(|s| s.install.clone());
+        let o = i.outcome.expect("an outcome");
+        assert_eq!(o.asked == anathema_installer::model::Start::MacOs, pick_mac);
+        let said = anathema_installer::model::start_text(&o, "HP");
+        assert!(said.contains("press Esc, then F9 as the PC starts") && !said.contains(never), "{said}");
+        assert_eq!(said.contains("If your PC starts Windows on Samsung SSD 870 anyway"), pick_mac, "only with macOS first: {said}");
+    }
+}
+
 #[test]
 fn a_copy_of_the_chosen_drive_is_pointed_out() {
     use anathema_installer::screens::copy_note;
