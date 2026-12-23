@@ -113,10 +113,10 @@ bool gRecycle = [] {
 	return (MTLHazardTrackingMode)((_options & MTLResourceHazardTrackingModeMask) >> MTLResourceHazardTrackingModeShift);
 }
 - (NSUInteger)allocatedSize { return (_length + 15) & ~(NSUInteger)15; }
-- (id<MTLHeap>)heap { return nil; }
-- (NSUInteger)heapOffset { return 0; }
-- (BOOL)isAliasable { return NO; }
-- (void)makeAliasable {}
+- (id<MTLHeap>)heap { return anaHeapOf(self); }
+- (NSUInteger)heapOffset { return anaHeapOffset(self); }
+- (BOOL)isAliasable { return anaIsAliasable(self); }
+- (void)makeAliasable { anaMakeAliasable(self); }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
 {
 	MTLPurgeableState old = _purgeable ? _purgeable : MTLPurgeableStateNonVolatile;

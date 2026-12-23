@@ -693,7 +693,33 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 // ---- heaps (R4.3.x): accounting only. Each resource is its own allocation (no sub-allocation, no aliasing: a
 // placement heap's offsets are recorded but resources never share memory) ----
 @interface AnaHeap : AnaObject <MTLHeap>
+- (void)giveBack:(uint64_t)n;
 @end
+// a resource's part of its heap: keeps the heap alive, and gives the room back when the resource goes or becomes aliasable
+// (Core Image and MPS recycle heaps for ever; a heap that only filled up refused them after a while)
+@interface AnaHeapShare : NSObject {
+@public
+	AnaHeap *heap;
+	NSUInteger offset;
+	std::atomic<uint64_t> size;
+	std::atomic<bool> aliasable;
+}
+@end
+@implementation AnaHeapShare
+- (void)dealloc { [heap giveBack:size.exchange(0)]; }
+@end
+static const char kHeapShare = 0;
+static AnaHeapShare *shareOf(id r) { return objc_getAssociatedObject(r, &kHeapShare); }
+id<MTLHeap> anaHeapOf(id r) { AnaHeapShare *s = shareOf(r); return s ? s->heap : nil; }
+NSUInteger anaHeapOffset(id r) { AnaHeapShare *s = shareOf(r); return s ? s->offset : 0; }
+BOOL anaIsAliasable(id r) { AnaHeapShare *s = shareOf(r); return s && s->aliasable; }
+void anaMakeAliasable(id r)
+{
+	if (AnaHeapShare *s = shareOf(r)) {
+		s->aliasable = true;
+		[s->heap giveBack:s->size.exchange(0)];
+	}
+}
 @implementation AnaHeap {
 	MTLHeapDescriptor *_desc;
 	std::atomic<uint64_t> _used;
@@ -729,6 +755,21 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 	// resources take the heap's storage mode (Metal requires them to match)
 	return (o & ~(MTLResourceOptions)MTLResourceStorageModeMask) | ((NSUInteger)_desc.storageMode << MTLResourceStorageModeShift);
 }
+- (void)giveBack:(uint64_t)n { _used -= n; }
+// r (nil if it could not be made) as a resource of this heap that holds n bytes of it (0 in a placement heap)
+- (id)share:(id)r size:(uint64_t)n offset:(NSUInteger)offset
+{
+	if (!r) {
+		[self giveBack:n];
+		return nil;
+	}
+	AnaHeapShare *s = [AnaHeapShare new];
+	s->heap = self;
+	s->offset = offset;
+	s->size = n;
+	objc_setAssociatedObject(r, &kHeapShare, s, OBJC_ASSOCIATION_RETAIN);
+	return r;
+}
 - (BOOL)take:(uint64_t)n
 {
 	uint64_t u = _used.load();
@@ -741,30 +782,32 @@ static void anaQuestion(id self, const char *what, const char *arg, BOOL answer)
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
 	MTLSizeAndAlign sa = [self.anaDevice heapBufferSizeAndAlignWithLength:length options:options];
-	if (_desc.type != MTLHeapTypePlacement && ![self take:sa.size])
+	uint64_t n = _desc.type == MTLHeapTypePlacement ? 0 : sa.size;
+	if (![self take:n])
 		return nil;
-	return [self.anaDevice newBufferWithLength:length options:[self optionsFor:options]];
+	return [self share:[self.anaDevice newBufferWithLength:length options:[self optionsFor:options]] size:n offset:0];
 }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset
 {
 	if (offset + length > _desc.size)
 		return nil;
-	return [self.anaDevice newBufferWithLength:length options:[self optionsFor:options]];
+	return [self share:[self.anaDevice newBufferWithLength:length options:[self optionsFor:options]] size:0 offset:offset];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d
 {
 	MTLSizeAndAlign sa = [self.anaDevice heapTextureSizeAndAlignWithDescriptor:d];
-	if (_desc.type != MTLHeapTypePlacement && ![self take:sa.size])
+	uint64_t n = _desc.type == MTLHeapTypePlacement ? 0 : sa.size;
+	if (![self take:n])
 		return nil;
 	MTLTextureDescriptor *x = [d copy];
 	x.storageMode = _desc.storageMode;
-	return [self.anaDevice newTextureWithDescriptor:x];
+	return [self share:[self.anaDevice newTextureWithDescriptor:x] size:n offset:0];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset
 {
 	MTLTextureDescriptor *x = [d copy];
 	x.storageMode = _desc.storageMode;
-	return [self.anaDevice newTextureWithDescriptor:x];
+	return [self share:[self.anaDevice newTextureWithDescriptor:x] size:0 offset:offset];
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
 @end

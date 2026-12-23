@@ -237,8 +237,38 @@ static void dispatch(void)
 	}
 }
 
+// heaps used over and over, as Core Image and MPS do: what is released or made aliasable is room again
+static void heaps(void)
+{
+	for (int k = 0; k < 3; k++) {
+		if (!begin("heap.%s", (const char *[]){"released", "aliased", "full"}[k])) continue;
+		MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+		hd.size = 4 << 20;
+		hd.storageMode = MTLStorageModePrivate;
+		id<MTLHeap> h = [dev newHeapWithDescriptor:hd];
+		if (!h) { note(@"no heap"); continue; }
+		uint32_t r[6] = {0};
+		NSMutableArray *keep = [NSMutableArray array];
+		for (int i = 0; i < 40; i++) @autoreleasepool {
+			MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:512 height:512 mipmapped:NO];
+			td.storageMode = MTLStorageModePrivate;
+			id<MTLTexture> t = [h newTextureWithDescriptor:td];
+			if (!t) continue;
+			r[0]++;
+			r[1] += t.heap == h;
+			if (k) [keep addObject:t];
+			if (k == 1) { [t makeAliasable]; r[2] += t.isAliasable; }
+		}
+		r[0] = k == 2 ? r[0] <= 4 : r[0]; // how much a texture takes is the device's business
+		r[1] = r[1] > 0;
+		if (k == 0) r[3] = h.usedSize == 0;
+		emit("", "u32", r, sizeof r);
+	}
+}
+
 void computeGroups(void)
 {
+	heaps();
 	simd();
 	fast();
 	functions();

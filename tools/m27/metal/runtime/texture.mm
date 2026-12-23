@@ -647,11 +647,11 @@ static VkFormat anaStorageFormat(AnaVk *vk, VkFormat f)
 - (MTLStorageMode)storageMode { return (MTLStorageMode)((_options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift); }
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
 - (MTLResourceOptions)resourceOptions { return _options; }
-- (id<MTLHeap>)heap { return nil; }
-- (NSUInteger)heapOffset { return 0; }
+- (id<MTLHeap>)heap { return anaHeapOf(self); }
+- (NSUInteger)heapOffset { return anaHeapOffset(self); }
 - (NSUInteger)allocatedSize { return (NSUInteger)_img->bytes; }
-- (void)makeAliasable {}
-- (BOOL)isAliasable { return NO; }
+- (void)makeAliasable { anaMakeAliasable(self); }
+- (BOOL)isAliasable { return anaIsAliasable(self); }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
 
 // ---- views ----

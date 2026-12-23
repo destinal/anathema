@@ -11,6 +11,12 @@
 #include "../air2spv/air2spv.h"
 #include "vk.h"
 
+// device.mm: the heap a buffer or texture was made from (nil, 0, NO when it stands alone)
+id<MTLHeap> anaHeapOf(id resource);
+NSUInteger anaHeapOffset(id resource);
+BOOL anaIsAliasable(id resource);
+void anaMakeAliasable(id resource);
+
 // Metal.framework's private device base class (PROBE.md: Metal accepts only its subclasses)
 @interface _MTLDevice : NSObject <MTLDevice>
 @end
