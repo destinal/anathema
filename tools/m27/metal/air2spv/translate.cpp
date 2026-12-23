@@ -176,7 +176,7 @@ static void argMembers(const MDNode *n, uint32_t off, uint32_t id, std::vector<A
 			m.count = std::max(1u, (uint32_t)mdInt(r.keys.at("air.location_index")[1]));
 			m.id = id + first;
 			m.offset = mo;
-			m.kind = r.role == "air.texture" ? 't' : r.role == "air.sampler" ? 's' : r.role == "air.buffer" || r.role == "air.indirect_buffer" ? 'b'
+			m.kind = r.role == "air.visible_function_table" ? 'f' : r.role == "air.texture" ? 't' : r.role == "air.sampler" ? 's' : r.role == "air.buffer" || r.role == "air.indirect_buffer" ? 'b'
 			       : r.role == "air.indirect_constant" ? 'c' : 'x';
 			m.stride = m.kind == 'c' ? size : 8;
 			if (r.role == "air.indirect_buffer" && r.has("air.struct_type_info")) {
@@ -401,6 +401,7 @@ void Translator::run(std::vector<uint32_t> &out)
 		if (mdInt(n->getOperand(0)) != (int64_t)i)
 			throw Unsupported("malformed AIR: argument node order");
 		roles.push_back(parseArgNode(n, 1));
+		if (roles.back().role == "air.visible_function_table") roles.back().role = "air.buffer"; // fntables.cpp
 	}
 
 	// fast math: the compile options say whether IEEE semantics are required (03 §9)
@@ -791,6 +792,7 @@ bool translate(const void *bitcode, size_t size, const std::string &entry, const
 		auto m = loadModule(ctx, bitcode, size);
 		if (!opt.linked.empty())
 			linkVisibleFunctions(ctx, *m, opt.linked);
+		lowerFunctionTables(ctx, *m, opt.linked);
 		Function *f = m->getFunction(entry);
 		if (!f || f->isDeclaration())
 			throw Unsupported("no function named '" + entry + "'");

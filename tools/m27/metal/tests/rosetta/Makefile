@@ -5,8 +5,8 @@ D := $(R)/deps
 O := $(R)/obj
 VK := $(D)/Library/Anathema/Vulkan/lib
 F := -arch x86_64 -mmacosx-version-min=15.0 -O1 -g0 -std=c++17 -fexceptions -fvisibility=hidden -w -MMD -I$(D)/include -I$(D) -DANA_VULKAN_LIB='"$(VK)"' -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS
-A := $(patsubst %,$(O)/%.o,spvbuilder translate passes cfg insts intrinsics air_intrinsics simd graphics textures)
-M := $(patsubst %,$(O)/m_%.o,calltimes twin vk object device buffer argenc pipeline queue sync reflection formats astc texture render)
+A := $(patsubst %,$(O)/%.o,spvbuilder translate passes cfg insts intrinsics air_intrinsics simd graphics textures fntables)
+M := $(patsubst %,$(O)/m_%.o,calltimes twin vk object device buffer argenc pipeline queue sync reflection formats astc texture fntable render)
 FW := -framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework QuartzCore -framework CoreGraphics
 CI := -framework CoreImage -framework CoreVideo
 all: $(R)/libanametal.dylib $(R)/mtlref $(R)/mtlref-native

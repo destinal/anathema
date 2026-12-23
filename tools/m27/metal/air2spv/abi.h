@@ -93,6 +93,9 @@ struct ana_args {
 #define ANA_SAMPLER_INTEGER 2   // nearest filters, integer border colour (integer textures)
 #define ANA_SAMPLER_UNCLAMPED 3 // + one of the above: without the LOD clamps (for calculate_unclamped_lod only: Apple's GPUs clamp explicit levels too)
 
+// a visible function table's buffer: the entries' count (u32) at 0, the entries (u64) from here
+#define ANA_FNTABLE_ENTRIES 16
+
 #ifdef __cplusplus
 static_assert(sizeof(ana_args) == ANA_ARGS_SIZE, "ana_args layout");
 static_assert(__builtin_offsetof(ana_args, buffer_len) == ANA_ARGS_OFF_LEN, "ana_args layout");

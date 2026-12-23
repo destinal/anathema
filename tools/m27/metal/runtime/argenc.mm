@@ -42,7 +42,7 @@ struct AnaArgLayout {
 		if (i >= m.id && i < m.id + m.count) {
 			const size_t o = _off + m.offset + (i - m.id) * m.stride;
 			if (m.kind != k || !base || o + m.stride > _buf.length) {
-				anaLog("argument encoder: index %lu ('%s') is not a %s, or no room for it", (unsigned long)i, m.name.c_str(), k == 't' ? "texture" : k == 's' ? "sampler" : k == 'b' ? "buffer" : "constant");
+				anaLog("argument encoder: index %lu ('%s') is not a %s, or no room for it", (unsigned long)i, m.name.c_str(), k == 't' ? "texture" : k == 's' ? "sampler" : k == 'b' ? "buffer" : k == 'f' ? "function table" : "constant");
 				return nullptr;
 			}
 			if (out) *out = &m;
@@ -90,8 +90,11 @@ struct AnaArgLayout {
 - (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)b atIndex:(NSUInteger)i {}
 - (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __unsafe_unretained *)b withRange:(NSRange)r {}
 - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)a atIndex:(NSUInteger)i {}
-- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atIndex:(NSUInteger)i {}
-- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained *)t withRange:(NSRange)r {}
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atIndex:(NSUInteger)i { [self put:t ? t.gpuResourceID._impl : 0 at:i kind:'f']; }
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained *)t withRange:(NSRange)r
+{
+	for (NSUInteger k = 0; k < r.length; k++) [self setVisibleFunctionTable:t[k] atIndex:r.location + k];
+}
 - (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)t atIndex:(NSUInteger)i {}
 - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __unsafe_unretained *)t withRange:(NSRange)r {}
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)s atIndex:(NSUInteger)i {}
@@ -131,6 +134,7 @@ id<MTLArgumentEncoder> anaArgumentEncoder(AnaDevice *d, NSArray<MTLArgumentDescr
 		uint32_t size = 8, align = 8;
 		switch (a.dataType) {
 		case MTLDataTypeTexture: m.kind = 't'; break;
+		case MTLDataTypeVisibleFunctionTable: m.kind = 'f'; break;
 		case MTLDataTypeSampler: m.kind = 's'; break;
 		case MTLDataTypePointer: m.kind = 'b'; break;
 		default:

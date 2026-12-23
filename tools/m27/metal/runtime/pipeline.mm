@@ -3,6 +3,7 @@
 // (PROBE.md §2); air2spv translates it once per pipeline state; Vulkan pipelines are made per threadgroup size and
 // threadgroup memory lengths (specialization constants, air2spv/abi.h) and cached.
 #import "runtime.h"
+#import "fntable.h"
 #import "texture.h"
 #include <atomic>
 #include <map>
@@ -111,6 +112,7 @@ void anaDumpShader(const std::string &name, const std::vector<uint8_t> &air, con
 	std::map<std::vector<uint32_t>, VkPipeline> _variants;
 	NSArray *_samplers; // constexpr samplers
 	std::vector<uint32_t> _samplerSlots;
+	std::vector<std::string> _linked; // the functions its tables may hold, in the translator's order
 }
 
 - (instancetype)initWithDevice:(AnaDevice *)d function:(id<MTLFunction>)fn descriptor:(MTLComputePipelineDescriptor *)desc
@@ -131,6 +133,7 @@ void anaDumpShader(const std::string &name, const std::vector<uint8_t> &air, con
 	}
 	air2spv::Options opt = anaTranslatorOptions(vk);
 	opt.linked = anaLinkedFunctions(desc.linkedFunctions, "compute");
+	for (auto &l : opt.linked) _linked.push_back(l.name);
 	if (MTLStageInputOutputDescriptor *si = desc.stageInputDescriptor)
 		for (NSUInteger i = 0; i < 31; i++) {
 			MTLAttributeDescriptor *a = si.attributes[i];
@@ -194,6 +197,12 @@ void anaDumpShader(const std::string &name, const std::vector<uint8_t> &air, con
 - (NSUInteger)threadExecutionWidth { return 32; } // R4.9.10
 - (NSUInteger)staticThreadgroupMemoryLength { return (_info.staticThreadgroupBytes + 15) & ~15u; }
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)d { return 0; }
+- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)f { return anaFunctionHandle(self.anaDevice, _linked, f.name); }
+- (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)n { return anaFunctionHandle(self.anaDevice, _linked, n); }
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)d
+{
+	return [[AnaFunctionTable alloc] initWithDevice:self.anaDevice count:d.functionCount];
+}
 - (BOOL)supportIndirectCommandBuffers { return NO; }
 - (BOOL)shaderValidationEnabled { return NO; }
 - (MTLShaderValidation)shaderValidation { return MTLShaderValidationDefault; }

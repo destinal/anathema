@@ -46,7 +46,10 @@ static NSString *const kFc = @
 static NSString *const kLink = @
 "[[visible]] float add2(float a, float b) { return a + 2 * b; }\n[[visible]] float mul3(float a, float b) { return a * b * 3; }\n"
 "kernel void lk(device float *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = add2(i, 1) + mul3(i, 2); }\n"
-"using fn_t = float(float, float);\nkernel void tbl(visible_function_table<fn_t> t [[buffer(1)]], device float *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = t[i % 2](i, 5); }\n";
+"using fn_t = float(float, float);\nkernel void tbl(visible_function_table<fn_t> t [[buffer(1)]], device float *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = t[i % 2](i, 5); }\n"
+"[[visible]] float3 vec1(float3 a, thread int &n) { n += 2; return a.zyx * n; }\n[[visible]] float3 vec2(float3 a, thread int &n) { for (int i = 0; i < 3; i++) n += i; return a + n; }\n"
+"struct TA { int first; visible_function_table<fn_t> a; visible_function_table<float3(float3, thread int &)> b; };\n"
+"kernel void tba(constant TA &t [[buffer(1)]], device float *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { int n = i; float3 v = float3(i, 1, 2); for (uint k = 0; k < t.b.size(); k++) v = t.b[(k + i) % t.b.size()](v, n); o[i] = t.a[(i + t.first) % 2](v.x + v.y * 2, v.z) + n + t.a.size() * 100; }\n";
 
 static NSString *const kDisp = @
 "kernel void pos(device uint *o [[buffer(0)]], uint3 g [[thread_position_in_grid]], uint3 t [[thread_position_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]], uint ti [[thread_index_in_threadgroup]],\n"
@@ -192,8 +195,53 @@ static void functions(void)
 	}
 }
 
+static void tables(void) // two tables of different types in an argument buffer, by encoder and by gpuResourceID
+{
+	for (int k = 0; k < 2; k++) {
+		if (!begin("linked.table.%s", k ? "bindless" : "argbuf")) continue;
+		NSError *e = nil;
+		id<MTLLibrary> l = lib(kLink);
+		if (!l) continue;
+		NSMutableArray *f = [NSMutableArray array];
+		for (NSString *n in @[ @"vec1", @"add2", @"vec2", @"mul3" ]) [f addObject:[l newFunctionWithName:n]];
+		MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+		cd.computeFunction = [l newFunctionWithName:@"tba"];
+		cd.linkedFunctions = [MTLLinkedFunctions new];
+		cd.linkedFunctions.functions = f;
+		id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:cd options:0 reflection:nil error:&e];
+		if (!p) { note(e.localizedDescription); continue; }
+		MTLVisibleFunctionTableDescriptor *td = [MTLVisibleFunctionTableDescriptor new];
+		td.functionCount = 2;
+		id<MTLVisibleFunctionTable> a = [p newVisibleFunctionTableWithDescriptor:td], b = [p newVisibleFunctionTableWithDescriptor:td];
+		if (!a || !b) { note(@"no function table"); continue; }
+		for (int i = 0; i < 2; i++) [a setFunction:[p functionHandleWithFunction:f[i * 2 + 1]] atIndex:i], [b setFunction:[p functionHandleWithFunction:f[i * 2]] atIndex:i];
+		id<MTLBuffer> o = buf(NULL, 64), args = buf(NULL, 256);
+		if (k) {
+			struct { int first; MTLResourceID a, b; } t = {1, a.gpuResourceID, b.gpuResourceID};
+			memcpy(args.contents, &t, sizeof t);
+		} else {
+			id<MTLArgumentEncoder> en = [cd.computeFunction newArgumentEncoderWithBufferIndex:1];
+			[en setArgumentBuffer:args offset:0];
+			*(int *)[en constantDataAtIndex:0] = 1;
+			[en setVisibleFunctionTable:a atIndex:1];
+			[en setVisibleFunctionTable:b atIndex:2];
+		}
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+		[en setComputePipelineState:p];
+		[en setBuffer:o offset:0 atIndex:0];
+		[en setBuffer:args offset:0 atIndex:1];
+		[en useResource:a usage:MTLResourceUsageRead];
+		[en useResource:b usage:MTLResourceUsageRead];
+		[en dispatchThreads:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+		[en endEncoding];
+		if (finish(cb)) emit("", "f32:1e-5:1e-5", o.contents, 64);
+	}
+}
+
 static void dispatch(void)
 {
+	tables();
 	for (int k = 0; k < 4; k++) {
 		static const char *n[] = {"threads", "groups", "indirect", "odd3d"};
 		if (!begin("dispatch.%s", n[k])) continue;
