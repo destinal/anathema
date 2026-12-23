@@ -664,10 +664,9 @@ pub const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/gues
 /// Mounts the Data stand-in volume, from [`FEATUREFLAGS`] before any daemon starts and from [`BOOTFIX_SH`] if that failed.
 pub const DATAVOL_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-datavol.sh");
 
-/// Without a Metal device, sets what QuartzCore needs to draw right on the processor: at boot from [`BOOTFIX_SH`], and at
-/// every login by [`NOGPU_PLIST`].
+/// Without a Metal device, leaves a launchd job that gives every login what QuartzCore needs to draw right on the
+/// processor. Run at boot by [`BOOTFIX_SH`].
 pub const NOGPU_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-nogpu.sh");
-pub const NOGPU_PLIST: &str = include_str!("../../../tools/m27/r273/pipeline/guest/com.anathema.nogpu.plist");
 
 /// Asked by [`NOGPU_SH`]: has a process a Metal device (exit status 0 yes, 1 no)? Source and build: tools/m27/r273/metalcheck.
 pub const METALCHECK: &[u8] = include_bytes!("../../../tools/m27/r273/pipeline/guest/anathema-metalcheck");
@@ -711,7 +710,6 @@ pub fn system_fixes(t: &mut Tree, autologin: bool) -> Result<()> {
     t.put("usr/local/sbin/anathema-datavol", DATAVOL_SH.replace("\r\n", "\n").as_bytes(), 0o755)?;
     t.put("usr/local/sbin/anathema-metalcheck", METALCHECK, 0o755)?;
     t.put("usr/local/sbin/anathema-nogpu", NOGPU_SH.replace("\r\n", "\n").as_bytes(), 0o755)?;
-    t.put("System/Library/LaunchAgents/com.anathema.nogpu.plist", NOGPU_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)?;
     t.put("Library/LaunchDaemons/com.anathema.bootfix.plist", BOOTFIX_PLIST.replace("\r\n", "\n").as_bytes(), 0o644)
 }
 
@@ -1498,8 +1496,6 @@ mod tests {
         assert_eq!(t.mode_of("usr/local/sbin/anathema-metalcheck").unwrap(), 0o755);
         assert_eq!(t.mode_of("usr/local/sbin/anathema-nogpu").unwrap(), 0o755);
         assert!(sh.contains("\n/usr/local/sbin/anathema-nogpu\n"));
-        let a = pl("System/Library/LaunchAgents/com.anathema.nogpu.plist");
-        assert!(matches!(a.get("RunAtLoad"), Some(Value::Bool(true))));
         assert!(!sh.contains('\r'));
         assert_eq!(t.mode_of("usr/local/sbin/anathema-bootfix").unwrap(), 0o755);
     }
