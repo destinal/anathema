@@ -28,6 +28,8 @@ pub struct Ctx {
     /// `--test-vm` (test machines only): the headless kexts, the boot marker and nocry-adbd, an unauthenticated
     /// root shell (assets/nocry-adbd)
     pub test_vm: bool,
+    /// `--installed`, so this PC is the one macOS will run on: its PCI functions. None: another PC, or not known
+    pub pci: Option<Vec<(u16, u16)>>,
     /// `--gpu` (opt-in, QEMU's virtio-gpu 3D only): WindowServer composites with Metal through the display pipes.
     /// IOPresentment stays on (no fix39, no fix40) and the CoreDisplay vendor byte patch goes in; the Metal layer itself
     /// is in every build whose assets have it. The patch changes Apple's signed shared cache (signed again ad hoc, as the
@@ -206,6 +208,7 @@ pub fn run(a: &Args) -> Result<()> {
         aot_backend: a.opt("aot-backend").unwrap_or(root::BACKENDS[0]).to_string(),
         aot_glue: String::new(),
         test_vm: a.flag("test-vm"),
+        pci: if a.flag("installed") { crate::check::pci() } else { None },
         gpu: a.flag("gpu"),
     };
     let mut ctx = ctx;
@@ -705,7 +708,7 @@ fn placed_room(target: u64, scratch: Option<u64>) -> Option<String> {
 /// The kernel step: the kernel and the kernel collection, which carries the volume's trust list. Without a usable list
 /// it fails, and so does the build. Returns the step's parameters (the boot partition's step builds on them).
 fn kernel_step(ctx: &Ctx, steps: &mut Steps, kernel: &Path) -> Result<String> {
-    let kc_params = kernel_params(&ctx.assets, ctx.test_vm) + &fingerprint(&ctx.out.join(TRUST_CACHE));
+    let kc_params = kernel_params(&ctx.assets, ctx.test_vm) + &format!(" {:?} ", crate::kexts::untried(&ctx.assets, ctx.pci.as_deref())) + &fingerprint(&ctx.out.join(TRUST_CACHE));
     steps.run("kernel", "Preparing the kernel", &kc_params, || kc::build(ctx, kernel))?;
     Ok(kc_params)
 }
@@ -823,6 +826,7 @@ mod tests {
             aot_backend: String::new(),
             aot_glue: String::new(),
             test_vm: false,
+            pci: None,
             gpu: false,
         };
         let entry = |flags| tc::Entry { cdhash: [1; 20], hash_type: tc::HASH_SHA256, flags };

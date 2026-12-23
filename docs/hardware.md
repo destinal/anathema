@@ -46,7 +46,7 @@ The Dell controller (`8086:8c31`) logged a 15-port limit. Try another physical p
 
 ### Ethernet
 
-An installation carries the drivers that [kexts.json](../crates/anathema-core/data/kexts.json) marks `always`; each starts only for its own hardware. EM (a user's Z390 board) and RGE (a user's RTL8125B board) have run on a real card. RE, IGC, ALC, BGE, AQ, IX, MSK and AXEN have only met emulated cards, so reports are welcome.
+An installation carries the drivers that [kexts.json](../crates/anathema-core/data/kexts.json) marks `always`; the others have a `why`. Of the network drivers in it, EM (a user's Z390 board) and RGE (a user's RTL8125B board) have run on a real card; RE, IGC, ALC, BGE, AQ, IX, MSK and AXEN have only met emulated cards, so reports are welcome. If a new driver keeps macOS from starting three times in a row, the loader starts it without the new ones; `anx_off=msk` in the boot arguments leaves one out by hand.
 
 The rest of this section is about building a stick by hand. On Linux, [portable step 70](../tools/m27/r273/pipeline/70-stick-portable.sh) needs `M27_KEXT_LINUX=1` and the SDK kernel headers to build the network drivers. Set `M27_NET=1` to include networking. The table lists portable builder options. Check the actual collection before comparing hardware reports.
 

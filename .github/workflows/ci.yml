@@ -175,6 +175,9 @@ jobs:
           for t in AnathemaI2CHID/test.cpp AnathemaAMDGPIO/test.cpp AnathemaACPIPlatform/tests/irq_test.cpp; do
             clang++ -std=gnu++17 -Wall -Werror "$t" -o "$RUNNER_TEMP/input-test" && "$RUNNER_TEMP/input-test"
           done
+      - name: Test the drivers' off switch (anx_off)
+        if: runner.os == 'Linux'
+        run: clang++ -std=c++17 -Wall -Wextra -Werror tools/m27/kext/shared/tests/anx_off_test.cpp -o "$RUNNER_TEMP/off-test" && "$RUNNER_TEMP/off-test"
       - name: Test AnathemaAMFI's trust cache reader and AMFI call 0x5f
         if: runner.os == 'Linux'
         env:

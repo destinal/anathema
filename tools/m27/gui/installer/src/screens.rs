@@ -1466,6 +1466,8 @@ pub fn describe(i: &CheckItem) -> Row {
     let plain = i.name.split(" [").next().unwrap_or(&i.name).trim();
     let bare_id = plain.len() == 9 && plain.as_bytes().get(4) == Some(&b':');
     let named = |kind: &str| if !bare_id { plain.to_string() } else if v.is_empty() { kind.to_string() } else { format!("{v} {}", kind.to_lowercase()) };
+    // the core's word for a driver of ours that no real PC has run yet (data/kexts.json)
+    let new = low.contains(": new, ");
     let secure_boot_on = plain.to_lowercase().ends_with(" on");
     let (label, short, name): (&'static str, &'static str, String) = match i.item.as_str() {
         "cpu" => ("Processor", "the processor", processor_name(plain)),
@@ -1501,6 +1503,7 @@ pub fn describe(i: &CheckItem) -> Row {
         ("network", Unsupported, true) => "Wi-Fi won’t work in macOS on this PC yet. Plan on an Ethernet cable.",
         ("network", Unknown, true) => "We don’t know yet whether this Wi-Fi works in macOS. Plan on an Ethernet cable.",
         ("network", Supported, false) => "Works in macOS.",
+        ("network", Partial, false) if new => "New: nobody has tried this one on a real PC yet. Please tell us whether it works.",
         ("network", Partial, false) => "Should work in macOS. It hasn’t been tried on every PC yet.",
         ("network", Unsupported, false) => "Won’t work in macOS yet. A USB Ethernet adapter may help.",
         ("network", Unknown, false) => "We don’t know yet whether this works in macOS.",
@@ -1522,6 +1525,7 @@ pub fn describe(i: &CheckItem) -> Row {
     let chip = match (i.item.as_str(), i.status) {
         ("secure-boot", Supported) => Some("Good"),
         ("secure-boot", Partial | Unsupported) => Some("Turn off"),
+        ("network", Partial) if new => Some("New"),
         _ => None,
     };
     let technical = if matches!(i.item.as_str(), "ram" | "firmware" | "secure-boot") { String::new() } else { format!("{}\n{}: {}", i.name, i.item, if i.detail.is_empty() { "-" } else { &i.detail }) };
@@ -1558,6 +1562,21 @@ mod tests {
             d.serial = serial.into();
             assert!(which_drive(&d).ends_with(&format!("serial ending {shown}")), "{serial}");
         }
+    }
+
+    /// The words come from the core's own table: a card it calls new is called new here
+    #[test]
+    fn a_card_with_a_new_driver_says_new() {
+        let table: serde_json::Value = serde_json::from_str(include_str!("../../../../../crates/anathema-core/data/compat.json")).unwrap();
+        let mut seen = 0;
+        for rule in table["network"].as_array().unwrap() {
+            let detail = rule["detail"].as_str().unwrap();
+            let row = describe(&CheckItem { item: "network".into(), name: "11ab:4380".into(), status: if rule["status"] == "partial" { Support::Partial } else { Support::Unsupported }, detail: detail.into() });
+            let new = detail.contains(": new, ");
+            assert_eq!(row.chip == Some("New") && row.detail.starts_with("New: "), new, "{detail}");
+            seen += new as u32;
+        }
+        assert!(seen >= 5, "only {seen} rows of the table say new");
     }
 
     #[test]
