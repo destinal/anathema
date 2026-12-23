@@ -61,6 +61,9 @@ public final class FlashController {
     /// The write stopped after the installer itself was written and checked.
     public private(set) var copyWriteFailed = false
 
+    /// "Erase and write" was pressed and the drives are being looked at once more.
+    public private(set) var checking = false
+
     private var askedMacOS = false
     private var copyRun: FlashRun?
     private var currentRun: FlashRun?
@@ -75,7 +78,7 @@ public final class FlashController {
 
     /// Enough typed to press "Erase and write".
     public var canErase: Bool {
-        guard stage == .confirm, let selected else { return false }
+        guard stage == .confirm, !checking, !writing, let selected else { return false }
         return Safety.nameMatches(typed: typedName, drive: selected)
     }
 
@@ -83,7 +86,9 @@ public final class FlashController {
 
     private struct Summary {
         var exit: ExitInfo?
-        var error: (code: String, text: String, hint: String)?
+        var error: (code: String, text: String, hint: String, details: String)?
+        /// the last step it announced
+        var step = ""
         var done = false
         var fetched: Image?
         var next: [String] = []
@@ -102,7 +107,8 @@ public final class FlashController {
                 case .event(let e):
                     onEvent(e)
                     switch e {
-                    case .error(let code, let text, let hint): s.error = (code, text, hint)
+                    case .error(let code, let text, let hint, let details, _): s.error = (code, text, hint, details)
+                    case .step(let id, _): s.step = id
                     case .done: s.done = true
                     case .fetched(let path, let sha, let version): s.fetched = Image(path: path, sha256: sha, version: version)
                     case .next(let steps): s.next = steps
@@ -122,8 +128,16 @@ public final class FlashController {
     private func failure(from s: Summary) -> UserFailure {
         guard let exit = s.exit else { return FailureMessages.failure(code: nil) }
         if exit.adminRefused { return FailureMessages.failure(code: "admin", exitCode: exit.code, stderrTail: exit.stderrTail) }
-        if let e = s.error { return FailureMessages.failure(code: e.code, text: e.text, hint: e.hint, exitCode: exit.code, stderrTail: exit.stderrTail) }
-        return FailureMessages.failure(code: nil, exitCode: exit.code, stderrTail: exit.stderrTail)
+        var f = s.error.map { FailureMessages.failure(code: $0.code, text: $0.text, hint: $0.hint, details: $0.details, exitCode: exit.code, stderrTail: exit.stderrTail) }
+            ?? FailureMessages.failure(code: nil, exitCode: exit.code, stderrTail: exit.stderrTail)
+        // it ended without saying why: the drive was cleared when the write step was announced
+        if s.error == nil, ["write", "readback", "write-macos", "readback-macos", "table"].contains(s.step) { f.todo = Texts.stoppedWhileWriting }
+        // what a person sends starts with what it ran on
+        var head = ["Anathema \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")", "macOS \(ProcessInfo.processInfo.operatingSystemVersionString)"]
+        if let d = selected { head.append("\(Safety.name(for: d)) \(Safety.formatSize(d.size))") }
+        if !s.step.isEmpty { head.append("step: \(s.step)") }
+        f.details = head.joined(separator: ", ") + "\n" + f.details
+        return f
     }
 
     private func keepAwake(_ reason: String) -> NSObjectProtocol {
@@ -274,7 +288,11 @@ public final class FlashController {
     /// "Erase and write": looks at the drives once more, then writes with administrator rights.
     public func erase() async {
         guard let runner, canErase, let picked = selected, image != nil else { return }
+        checking = true
         let s = await collect(runner.run(["disks", "--json"]))
+        checking = false
+        // Back was pressed, or another drive chosen, while the list was read
+        guard stage == .confirm, selected == picked else { return }
         let current = s.exit?.code == 0 ? s.drives : []
         guard Safety.recheck(selected: picked, current: current) == .same else {
             drives = Safety.listed(current)
@@ -291,7 +309,7 @@ public final class FlashController {
 
     /// Also the way back after a declined administrator prompt: nothing was written, the confirmation still stands.
     public func runWrite() async {
-        guard let runner, let picked = selected, let image,
+        guard !writing, let runner, let picked = selected, let image,
               Safety.nameMatches(typed: typedName, drive: picked) else { return }
         stage = .write
         failure = nil
@@ -316,7 +334,9 @@ public final class FlashController {
             stage = .done
         } else {
             var f = failure(from: s)
-            adminRefused = s.exit?.adminRefused == true
+            // what the helper logged, such as where the read back differed, goes with the details a person sends
+            if !writeActivity.logs.isEmpty { f.details = (writeActivity.logs + [f.details]).joined(separator: "\n") }
+            adminRefused = s.exit?.adminRefused == true || s.error?.code == "admin"
             // The downloaded copy was refused: choosing the drive again fetches it again.
             if s.error?.code == "macos-pack" { macOSPath = nil }
             // `macos` only: after `macos-table` the drive is not a good installer.

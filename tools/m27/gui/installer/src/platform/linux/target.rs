@@ -1004,7 +1004,7 @@ fn boot_next(target: &Target, esp: &gpt::Entry, note: Note) {
     let option = efi::load_option(efi::LABEL, esp.number, esp.first, esp.last + 1 - esp.first, target.unique[0], efi::LOADER_PATH);
     let result = with_efivars(|vars| efi::add_entry(vars, &option, target.unique[0])).unwrap_or(BootEntry::None { why: "this PC did not start in UEFI mode".into() });
     match &result {
-        BootEntry::Listed { number } => note(&format!("UEFI boot entry Boot{number:04X} set for the next start and listed at the end of the boot order; nothing else in the order was changed and the PC's default is as it was")),
+        BootEntry::Listed { number } => note(&format!("UEFI boot entry Boot{number:04X} set for the next start and listed at the end of the boot order; nothing else in the order was changed (a firmware that puts this drive first may still start macOS by default)")),
         BootEntry::OnceOnly { number, why } => note(&format!("UEFI boot entry Boot{number:04X} set for the next start only; the boot order was not changed ({why})")),
         BootEntry::None { why } => note(&format!("no UEFI boot entry was added ({why}); choose the new drive in the PC's boot menu")),
     }
@@ -1167,7 +1167,7 @@ mod tests {
         layout_with(SIZE, Some(MACOS_MIN)).unwrap()
     }
     fn chosen() -> Disk {
-        Disk { id: "sdx".into(), model: "T".into(), serial: "S1".into(), size: SIZE, bus: Bus::Sata, rotational: false, table: "GPT".into(), parts: vec![], systems: vec![], refusal: None, generation: "5".into(), loader: false, unrecognised: false }
+        Disk { id: "sdx".into(), model: "T".into(), serial: "S1".into(), size: SIZE, bus: Bus::Sata, rotational: false, table: "GPT".into(), parts: vec![], systems: vec![], refusal: None, generation: "5".into(), loader: false, unrecognised: false, guid: String::new() }
     }
     /// The same drive plugged in again, one that only has the same serial number, and one that only has another size.
     const OTHERS: [(&str, (&str, u64, &str)); 3] = [("again", ("6", SIZE, "S1")), ("serial", ("5", SIZE, "S2")), ("size", ("5", SIZE + GIB, "S1"))];

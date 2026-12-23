@@ -96,6 +96,8 @@ else
 	exit 1
 fi
 [ ! -d "$stage/bundle/LICENSES" ] || cp -a "$stage/bundle/LICENSES" "$stage/ours/opt/anathema/"
+# this checkout's programs, the installer too; a bundle can carry an older list
+install -D -m 644 "$repo/THIRD_PARTY_CRATES.txt" "$stage/ours/opt/anathema/LICENSES/THIRD_PARTY_CRATES.txt"
 install -m 755 "$work/target-aot/$t/release/m27aot" "$assets/m27aot"
 if [ -n "$libcxx" ]; then export M27AOT_LIBCXX_INC=$libcxx; fi
 "$work/target-aot/release/m27aot" --build-rt "$assets/rt" --sdkfree

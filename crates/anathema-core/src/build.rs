@@ -280,6 +280,7 @@ pub fn run(a: &Args) -> Result<()> {
         Ok(s) => s,
         Err(e) => return fail("args", format!("{e:#}"), ""),
     };
+    let keyboard_stamp = payload::keyboard(&account, a.opt("keyboard"))?;
     let source = match a.opt("source") {
         Some(s) => s.to_string(),
         // a whole package when there is one (fetch --full, or an older fetch), else the block store
@@ -483,8 +484,9 @@ pub fn run(a: &Args) -> Result<()> {
     if carry && !from_entries {
         return fail("args", "--carry-meta needs --image-from entries", "");
     }
-    // ROOT_REV 2: System/x86Support is left out of the volume; 3: no clock or random values; 4: the disk installer; 5: the companion app; 6: the Bluetooth stub
-    const ROOT_REV: u32 = 6;
+    // ROOT_REV 2: System/x86Support is left out of the volume; 3: no clock or random values; 4: the disk installer; 5: the companion app; 6: the Bluetooth stub; 7: app
+    // extensions, no screen saver; 8: a light screen saver, the still picture for every account
+    const ROOT_REV: u32 = 8;
     let installer_stamp = if installed {
         "installed".to_string()
     } else {
@@ -492,7 +494,7 @@ pub fn run(a: &Args) -> Result<()> {
     };
     let companion_build = crate::rt::commit(&ctx.assets.join("rt"));
     let companion_stamp = format!("{} {companion_build}", fingerprint(&companion));
-    let root_params = format!("r{ROOT_REV} {account_stamp} {} {deterministic} {installer_stamp} {companion_stamp}{}{}", if from_entries { "entries dcache" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
+    let root_params = format!("r{ROOT_REV} {account_stamp} {} {deterministic} {installer_stamp} {companion_stamp}{}{}{keyboard_stamp}", if from_entries { "entries dcache" } else { "tree" }, if carry { " carry" } else { "" }, if ctx.test_vm { " test-vm" } else { "" });
     // the Metal layer goes into every system whose assets have it (the installers' do); without it apps get no Metal
     let metal = payload::has_metal_layer(&ctx.assets);
     if !metal {
