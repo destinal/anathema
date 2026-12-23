@@ -632,8 +632,163 @@ static void indirectLinear(void)
 	}
 }
 
+// ---- one encoder through a random run of state changes ----
+// A layer that leaves out what it takes for unchanged shows here: every draw fills a cell of the target with a colour
+// that depends on the pipeline, the buffers, offsets, bytes, textures, scissor, cull mode and depth state of that moment.
+static NSString *const kStates = @
+"struct V { float2 p [[attribute(0)]]; float4 c [[attribute(1)]]; };\n"
+"struct O { float4 p [[position]]; float4 c [[flat]]; };\n"
+"vertex O sv(V v [[stage_in]], constant float4 &m [[buffer(3)]]) { return {float4(v.p * m.xy + m.zw, .5, 1), v.c}; }\n"
+"vertex O sv2(V v [[stage_in]], constant float4 &m [[buffer(3)]], constant float4 &k [[buffer(5)]]) { return {float4(v.p * m.xy + m.zw, k.w, 1), k}; }\n"
+"fragment float4 f0(O i [[stage_in]]) { return i.c; }\n"
+"fragment float4 f1(O i [[stage_in]], constant float4 &k [[buffer(0)]]) { return k; }\n"
+"fragment float4 f2(O i [[stage_in]], texture2d<float> a [[texture(0)]], constant float4 &k [[buffer(2)]]) { return a.read(uint2(1, 1)) + k; }\n"
+"fragment float4 f3(O i [[stage_in]], texture2d<float> a [[texture(5)]], texture2d<float> b [[texture(0)]], sampler s [[sampler(1)]]) { return a.read(uint2(0, 1)) * float4(1, 1, 0, 1) + b.sample(s, float2(1.25, .5)) * float4(0, 0, 1, 0); }\n";
+
+static void states(void)
+{
+	enum { kCells = 64, kPipes = 10 };
+	static id<MTLRenderPipelineState> pipes[kPipes];
+	static id<MTLTexture> texs[6];
+	static id<MTLSamplerState> smps[2];
+	static id<MTLDepthStencilState> dss[3];
+	static id<MTLBuffer> vb, vb2, ib, kb;
+	for (int seed = 0; seed < 32; seed++) {
+		if (!begin("states.%d", seed)) continue;
+		if (!vb) {
+			id<MTLLibrary> l = lib(kStates);
+			for (int k = 0; k < kPipes; k++) {
+				MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+				d.vertexFunction = [l newFunctionWithName:k & 1 ? @"sv2" : @"sv"];
+				d.fragmentFunction = [l newFunctionWithName:@[ @"f0", @"f1", @"f2", @"f3" ][k / 2 % 4]];
+				MTLVertexDescriptor *v = [MTLVertexDescriptor vertexDescriptor];
+				const int at = k == 4 ? 7 : 1; // one with its vertex data at another index, two with strides from the encoder
+				v.attributes[0].format = MTLVertexFormatFloat2;
+				v.attributes[1].format = MTLVertexFormatUChar4Normalized;
+				v.attributes[1].offset = 8;
+				v.attributes[0].bufferIndex = v.attributes[1].bufferIndex = at;
+				v.layouts[at].stride = k >= 8 ? MTLBufferLayoutStrideDynamic : 16;
+				d.vertexDescriptor = v;
+				d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+				d.colorAttachments[0].blendingEnabled = k % 3 == 2; // adds
+				d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+				d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+				NSError *e = nil;
+				if (!(pipes[k] = [dev newRenderPipelineStateWithDescriptor:d error:&e])) { note(e.localizedDescription); return; }
+			}
+			for (int k = 0; k < 6; k++) {
+				uint8_t px[4][4];
+				for (int i = 0; i < 4; i++) { px[i][0] = 20 * k + 5 * i; px[i][1] = 200 - 30 * k; px[i][2] = 11 * i + 9 * k; px[i][3] = 255; }
+				texs[k] = tex(MTLTextureType2D, MTLPixelFormatRGBA8Unorm, 2, 2, 1, 1, 1, 1, MTLTextureUsageShaderRead);
+				put(texs[k], 0, 0, px, 8, 16);
+			}
+			for (int k = 0; k < 2; k++) {
+				MTLSamplerDescriptor *d = [MTLSamplerDescriptor new];
+				d.sAddressMode = k ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
+				smps[k] = [dev newSamplerStateWithDescriptor:d];
+			}
+			for (int k = 0; k < 3; k++) {
+				MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
+				d.depthCompareFunction = k == 1 ? MTLCompareFunctionLess : MTLCompareFunctionAlways;
+				d.depthWriteEnabled = k == 2;
+				dss[k] = [dev newDepthStencilStateWithDescriptor:d];
+			}
+			// vb: a cell's 4 corners, 16 bytes each; vb2: the same 32 apart (its first bytes at 16)
+			vb = buf(NULL, kCells * 64);
+			vb2 = buf(NULL, kCells * 128 + 16);
+			for (int c = 0; c < kCells; c++)
+				for (int i = 0; i < 4; i++) {
+					struct { float p[2]; uint8_t c[4]; uint32_t pad; } v = {{-1 + (c % 8 + (i & 1)) / 4.f, -1 + (c / 8 + (i >> 1)) / 4.f}, {3 * c, 255 - 2 * c, 40 + c, 255}, 0};
+					memcpy((char *)vb.contents + 64 * c + 16 * i, &v, 16);
+					v.c[0] ^= 0x80;
+					memcpy((char *)vb2.contents + 16 + 128 * c + 32 * i, &v, 16);
+				}
+			// 16 bit triangles, a strip, the other way round, then the same in 32 bit
+			const uint16_t i16[] = {0, 1, 2, 2, 1, 3, 0, 1, 2, 3, 0, 2, 1, 1, 2, 3};
+			uint32_t i32[16];
+			for (int i = 0; i < 16; i++) i32[i] = i16[i];
+			ib = buf(NULL, 32 + 64);
+			memcpy(ib.contents, i16, 32);
+			memcpy((char *)ib.contents + 32, i32, 64);
+			kb = buf(NULL, 16 * 16);
+			for (int i = 0; i < 64; i++) ((float *)kb.contents)[i] = (i % 4 == 3 ? 128 : (i * 37) % 90) / 255.f;
+		}
+		__block uint32_t r = 2166136261u ^ (seed * 7919u);
+		uint32_t (^rnd)(uint32_t) = ^(uint32_t n) { r ^= r << 13; r ^= r >> 17; r ^= r << 5; return r % n; };
+		id<MTLTexture> t = tex(MTLTextureType2D, MTLPixelFormatRGBA8Unorm, 64, 64, 1, 1, 1, 1, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+		id<MTLTexture> z = tex(MTLTextureType2D, MTLPixelFormatDepth32Float, 64, 64, 1, 1, 1, 1, MTLTextureUsageRenderTarget);
+		id<MTLCommandBuffer> cb = seed & 1 ? [queue commandBufferWithUnretainedReferences] : [queue commandBuffer];
+		int cell = 0;
+		for (int pass = 0; pass < 2; pass++) {
+			MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
+			p.colorAttachments[0].texture = t;
+			p.colorAttachments[0].loadAction = pass ? MTLLoadActionLoad : MTLLoadActionClear;
+			p.colorAttachments[0].storeAction = MTLStoreActionStore;
+			p.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+			p.depthAttachment.texture = z;
+			p.depthAttachment.loadAction = pass ? MTLLoadActionLoad : MTLLoadActionClear;
+			p.depthAttachment.storeAction = MTLStoreActionStore;
+			id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:p];
+			const float unit[4] = {1, 1, 0, 0};
+			// everything has a value first: what a draw reads unset is not defined
+			[en setRenderPipelineState:pipes[0]];
+			[en setVertexBuffer:vb offset:0 attributeStride:16 atIndex:1];
+			[en setVertexBuffer:vb offset:0 atIndex:7];
+			[en setVertexBytes:unit length:16 atIndex:3];
+			[en setVertexBuffer:kb offset:0 atIndex:5];
+			[en setFragmentBuffer:kb offset:16 atIndex:0];
+			[en setFragmentBuffer:kb offset:32 atIndex:2];
+			[en setFragmentTexture:texs[0] atIndex:0];
+			[en setFragmentTexture:texs[1] atIndex:5];
+			[en setFragmentSamplerState:smps[0] atIndex:1];
+			BOOL wide = NO;
+			uint32_t bytes = 0; // bit n: fragment buffer 2n holds bytes
+			for (int d = 0; d < 48; d++) {
+				for (uint32_t k = rnd(4); k; k--)
+					switch (rnd(16)) {
+					case 0: case 1: [en setRenderPipelineState:pipes[rnd(kPipes)]]; break;
+					case 2: [en setVertexBuffer:kb offset:16 * rnd(8) atIndex:5]; break;
+					case 3: [en setVertexBufferOffset:16 * rnd(8) atIndex:5]; break;
+					case 4: { uint32_t at = rnd(2); if (!(bytes >> at & 1)) [en setFragmentBufferOffset:16 * rnd(8) atIndex:at * 2]; break; } // no offset into bytes
+					case 5: { float b[4] = {rnd(90) / 255.f, rnd(90) / 255.f, rnd(90) / 255.f, 1}; uint32_t at = rnd(2); [en setFragmentBytes:b length:16 atIndex:at * 2]; bytes |= 1u << at; break; }
+					case 6: [en setFragmentTexture:texs[rnd(6)] atIndex:rnd(2) * 5]; break;
+					case 7: { id<MTLTexture> two[2] = {texs[rnd(6)], texs[rnd(6)]}; [en setFragmentTextures:two withRange:NSMakeRange(rnd(2) * 4, 2)]; break; }
+					case 8: [en setFragmentSamplerState:smps[rnd(2)] atIndex:rnd(2)]; break;
+					case 9: { uint32_t x = rnd(5), y = rnd(5); [en setScissorRect:(MTLScissorRect){x, y, 64 - x - rnd(4), 64 - y - rnd(4)}]; break; }
+					case 10: [en setCullMode:rnd(3) ? MTLCullModeNone : MTLCullModeBack]; break;
+					case 11: [en setDepthStencilState:dss[rnd(3)]]; break;
+					case 12: { float m[4] = {1, 1, (int)rnd(3) / 32.f - 1 / 32.f, 0}; [en setVertexBytes:m length:16 atIndex:3]; break; }
+					case 13: [en setFrontFacingWinding:rnd(2) ? MTLWindingClockwise : MTLWindingCounterClockwise]; break;
+					case 15: { uint32_t at = rnd(2); [en setFragmentBuffer:kb offset:16 * rnd(8) atIndex:at * 2]; bytes &= ~(1u << at); break; }
+					case 14: [en setViewport:(MTLViewport){(double)rnd(3), 0, 64, 64, 0, 1}]; break;
+					}
+				const int c = cell++ * 11 % kCells;
+				const BOOL turn = rnd(6) == 0;
+				if (turn) {
+					wide = !wide;
+					[en setVertexBuffer:wide ? vb2 : vb offset:wide ? 16 : 0 attributeStride:wide ? 32 : 16 atIndex:1];
+				}
+				// a pipeline with a fixed stride reads the wide buffer 16 apart: skewed cells, the same on every device
+				if (turn || rnd(4)) // else the last draw's cell again
+					[en setVertexBufferOffset:wide ? 16 + 128 * c : 64 * c attributeStride:wide ? 32 : 16 atIndex:1];
+				if (rnd(3)) [en setVertexBufferOffset:64 * c atIndex:7];
+				switch (rnd(5)) {
+				case 0: [en drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:ib indexBufferOffset:0]; break;
+				case 1: [en drawIndexedPrimitives:MTLPrimitiveTypeTriangleStrip indexCount:4 indexType:MTLIndexTypeUInt16 indexBuffer:ib indexBufferOffset:12]; break;
+				case 2: [en drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt32 indexBuffer:ib indexBufferOffset:32 + 40]; break;
+				case 3: [en drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4]; break;
+				case 4: [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:1 vertexCount:3]; break;
+				}
+			}
+			[en endEncoding];
+		}
+		if (finish(cb)) emitTex("color", "u8:1", t, 0, 0, 4);
+	}
+}
+
 void drawGroups(void)
 {
+	states();
 	blending();
 	depthStencil();
 	raster();
