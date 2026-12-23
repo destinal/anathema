@@ -2119,8 +2119,6 @@ mod uefi_app {
             .and_then(|b| core::str::from_utf8(&b).ok().and_then(|t| t.trim().parse().ok()))
             .filter(|&n: &u64| (10..=7200).contains(&n));
         let want_tsc_patch = fs.read(cstr16!("\\anathema\\xpatch-tsc")).is_ok();
-        // \anathema\xpat-wc: PAT entry 6 write-combining in the amd "fix PAT" patches (framebuffer no longer uncached)
-        let want_pat_wc = fs.read(cstr16!("\\anathema\\xpat-wc")).is_ok();
         // "AuthenticAMD": the intel kernel needs its cpu identification patched on amd processors
         let is_amd = {
             let r = core::arch::x86_64::__cpuid(0);
@@ -2135,6 +2133,9 @@ mod uefi_app {
             || (!intel_unknown
                 && (fs.read(cstr16!("\\anathema\\xpatch-amd")).is_ok()
                     || fs.read(cstr16!("\\anathema\\xpatch-spoof")).is_ok()));
+        // PAT entry 6 write-combining in the amd "fix PAT" patches, as xnu itself has it on intel; intel cpus keep the
+        // kernel's own code. anxpatwc=0 goes back to amd_vanilla's value
+        let want_pat_wc = is_amd && anathema_xboot::patches::want_pat_wc(&args);
         // core, thread and cache counts for the kernel; \\anathema\\xamdflat reports every thread as its own package
         let topo = if !is_amd {
             None
@@ -3062,11 +3063,11 @@ mod uefi_app {
         hw.push('\n');
         hw.push_str(&nosmt_note);
         hw.push_str(&gop_note);
-        if want_pat_wc {
-            let _ = writeln!(hw, "pat: \\anathema\\xpat-wc: {}", if want_amd_patch {
-                "the amd fix PAT patches write PAT 0x0001010600070106 (PA6 write-combining)"
+        if is_amd {
+            let _ = writeln!(hw, "pat: {}", if want_pat_wc {
+                "0x0001010600070106, entry 6 write-combining as xnu wants it (anxpatwc=0 turns it off)"
             } else {
-                "no amd patches, xnu's own pat_init makes PA6 write-combining anyway"
+                "0x0007010600070106, entry 6 uncached (anxpatwc=0)"
             });
         }
         let blog = alloc::format!(

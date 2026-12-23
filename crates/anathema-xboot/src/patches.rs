@@ -565,11 +565,18 @@ pub fn vm_patches(hypervisor: bool) -> &'static [Patch] {
     }
 }
 
-// \anathema\xpat-wc: the "fix PAT" value above is Linux's PAT layout (PA1/PA5 WC, PA6 UC-), but xnu's pat_init sets
-// PA6 to WC and its pmap maps VM_WIMG_WCOMB pages (PAT+PCD) through entry 6, so with it every write-combined mapping,
-// the framebuffer first of all, is uncached. Byte 10 of both replacements is PA6 (edx imm32 byte 2).
+// The "fix PAT" value above is Linux's PAT layout (PA1/PA5 WC, PA6 UC-), but xnu's pat_init sets PA6 to WC and its pmap
+// maps VM_WIMG_WCOMB pages (PAT+PCD) through entry 6: with amd_vanilla's value every write-combined mapping, the
+// framebuffer first of all, is uncached on amd. Byte 10 of both replacements is PA6 (edx imm32 byte 2).
 pub const PAT_PA6_OFF: usize = 10;
 pub const PAT_WC: u8 = 0x01;
+/// The boot argument that leaves amd_vanilla's value as it is (entry 6 uncached), for a PC that has trouble without it.
+pub const PAT_UC_ARG: &str = "anxpatwc=0";
+
+/// Whether PAT entry 6 becomes write-combining: always, unless `anxpatwc=0` is among the boot arguments.
+pub fn want_pat_wc(args: &str) -> bool {
+    !args.split_whitespace().any(|a| a == PAT_UC_ARG)
+}
 
 /// Makes PA6 write-combining in a "fix PAT" site that holds the patch's replacement; false if it does not.
 pub fn pat_pa6_wc(site: &mut [u8], pt: &Patch) -> bool {

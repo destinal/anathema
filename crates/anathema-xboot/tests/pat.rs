@@ -1,4 +1,4 @@
-use anathema_xboot::patches::{pat_pa6_wc, Patch, AMD_PATCHES};
+use anathema_xboot::patches::{pat_pa6_wc, want_pat_wc, Patch, AMD_PATCHES};
 
 #[test]
 fn pat_wc_turns_only_pa6_into_write_combining() {
@@ -16,4 +16,12 @@ fn pat_wc_turns_only_pa6_into_write_combining() {
         assert!(!pat_pa6_wc(&mut other, p));
         assert_eq!(other, p.expect);
     }
+}
+
+#[test]
+fn write_combining_is_the_default_and_one_argument_turns_it_off() {
+    assert!(want_pat_wc(""));
+    assert!(want_pat_wc("-v keepsyms=1 anxpatwc=1"));
+    assert!(want_pat_wc("anxpatwc=01 xanxpatwc=0"));
+    assert!(!want_pat_wc("-v anxpatwc=0 keepsyms=1"));
 }
