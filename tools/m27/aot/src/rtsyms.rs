@@ -85,7 +85,7 @@ mod tests {
     #[test]
     fn the_list_is_what_the_runtime_defines() {
         let rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("rt");
-        let text: Vec<String> = crate::RT_FILES.iter().map(|f| std::fs::read_to_string(rt.join(f)).unwrap()).collect();
+        let text: Vec<String> = crate::RT_FILES.iter().chain(&["aot_fma.h"]).map(|f| std::fs::read_to_string(rt.join(f)).unwrap()).collect();
         let defines = |name: &str| {
             text.iter().flat_map(|t| t.lines()).any(|l| {
                 if l.starts_with(&format!("_{name}:")) {

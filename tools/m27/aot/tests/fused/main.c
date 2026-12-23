@@ -46,6 +46,7 @@ int main(void) {
         for (int k = 0; k < OUT; k += 1 + dbl[k / 4])
             if (!same(&out[0][r][k], &out[1][r][k], dbl[k / 4]))
                 printf("row %d result %d word %d: fma() %08x, FMA3 %08x\n", r, k / 4, k % 4, out[0][r][k], out[1][r][k]), bad++;
+#ifndef ANY /* a made-up program: only the two bodies are compared */
         float a[4], b[4], d[4], f[4];
         double da[2], db[2], dd[2], df[2];
         memcpy(a, in[r], 16); memcpy(b, in[r] + 4, 16); memcpy(d, in[r] + 8, 16);
@@ -54,6 +55,7 @@ int main(void) {
         for (int i = 0; i < 2; i++) df[i] = fma(da[i], db[i], dd[i]);
         for (int i = 0; i < 4; i++) bad += !same((u32 *)&f[i], &out[1][r][i], 0);
         for (int i = 0; i < 2; i++) bad += !same((u32 *)&df[i], &out[1][r][12 + 2 * i], 1);
+#endif
     }
     printf("%d wrong\n", bad);
     return bad != 0;

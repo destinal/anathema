@@ -4543,7 +4543,37 @@ mod string_bridge_tests {
         leaf[35] = 0xd503201f;
         let mut fails = vec![];
         for (k, code) in [&LOOP[..], &RUNS[..], &leaf[..]].into_iter().enumerate() {
-            fuse(k, code, &mut fails);
+            fuse(k, code, "FIXED", &mut fails);
+        }
+        // made-up programs of fused and other operations on ten registers, loads among them
+        const OPS: [u32; 26] = [
+            0x4e20cc00, 0x4ea0cc00, 0x4e60cc00, 0x4ee0cc00, 0x0e20cc00, 0x4f801000, 0x4fc05000, 0x5fc01000, // fmla fmls by vector and by element
+            0x1f000000, 0x1f400000, 0x1f208000, 0x1f608000, 0x1f008000, 0x1f600000, 0x4e20fc00, 0x4ee0fc00, // fmadd fmsub fnmadd fnmsub, frecps frsqrts
+            0x4e20d400, 0x4ee0d400, 0x6e60dc00, 0x1e602800, 0x1e200800, 0x4ea01c00, 0x4e201c00, 0x6ea08400, // fadd fsub fmul, mov and sub cmeq
+            0x3dc00400, 0xfd400c00, // ldr q, d
+        ];
+        let runs: usize = std::env::var("M27AOT_FUSED_RUNS").map_or(4, |n| n.parse().unwrap());
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as u32 % n
+        };
+        for k in 0..runs {
+            let mut c = vec![0x3dc00800, 0x3dc00001, 0x3dc00402]; // ldr q0, q1, q2 [x0]
+            for _ in 0..8 + rnd(40) {
+                let op = OPS[rnd(OPS.len() as u32) as usize];
+                c.push(match op {
+                    0x3dc00400 | 0xfd400c00 => op | rnd(10),
+                    _ => op | rnd(10) | rnd(10) << 5 | rnd(10) << 16 | if op >> 24 == 0x1f { rnd(10) << 10 } else { 0 },
+                });
+            }
+            c.extend([0x9100c000, 0xac810420, 0xac810c22, 0xac811424, 0xac811c26, 0xac812428, 0xac810420, 0xf1000442]); // add x0, #48; stp q0-q9, q0-q1; subs
+            c.push(0x54000001 | (0u32.wrapping_sub(c.len() as u32) & 0x7ffff) << 5); // b.ne
+            let call = 0x9400_0000 | (0u32.wrapping_sub(c.len() as u32 + 1) & 0x3ff_ffff);
+            c.extend([0xb4000042, if k % 2 == 0 { 0xd503201f } else { call }, 0xd65f03c0]); // cbz x2, ret; nop or bl (never reached)
+            fuse(100 + k, &c, "ANY", &mut fails);
         }
         assert!(fails.is_empty(), "{fails:#?}");
         // the same without the branch back: one body
@@ -4555,7 +4585,7 @@ mod string_bridge_tests {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn fuse(k: usize, code: &[u32], fails: &mut Vec<String>) {
+    fn fuse(k: usize, code: &[u32], kind: &str, fails: &mut Vec<String>) {
         use std::process::Command;
         use super::{build_for, Lifter, Program};
         let m = crate::cfg::tests::image(code);
@@ -4579,10 +4609,12 @@ mod string_bridge_tests {
         assert!(o.fallback.is_empty(), "{:?}", o.why);
         std::fs::write(dir.join("clif.o"), o.obj).unwrap();
         let unit = format!("-DUNIT=U_{:x}", p.units[0].entries[0]);
-        for code in ["lift.c", "clif.o"] {
+        let kind = format!("-D{kind}");
+        // (clang swaps the operands of fadd as it likes, so which of two NaNs it gives is up to it in any body)
+        for code in if kind == "-DANY" { &["clif.o"][..] } else { &["lift.c", "clif.o"] } {
             for step in [
                 Command::new(&cc)
-                    .args(["--target=x86_64-linux-gnu", "-O2", "-w", "-ffp-contract=off", "-no-pie", "-Wl,--unresolved-symbols=ignore-all", &unit, "-I"])
+                    .args(["--target=x86_64-linux-gnu", "-O2", "-w", "-ffp-contract=off", "-no-pie", "-Wl,--unresolved-symbols=ignore-all", &unit, &kind, "-I"])
                     .arg(root.join("rt"))
                     .args([root.join("tests/fused/main.c"), dir.join(code)])
                     .args(["-lm", "-o"])
