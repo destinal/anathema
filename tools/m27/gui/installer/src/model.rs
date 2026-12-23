@@ -17,7 +17,7 @@ pub fn unfinished_triple(parts: &[Part], table: &str) -> Option<Vec<usize>> {
         // a name that is also used by a finished (differently typed) partition is fine, but two unfinished ones are not
         (hits.len() == 1).then(|| hits[0])
     };
-    if let (Some(e), Some(m), Some(b)) = (find(crate::gpt::NAME_ESP, crate::gpt::OLD_NAMES[0], &["", "FAT32"]), find(crate::gpt::NAME_MACOS, crate::gpt::OLD_NAMES[1], &["", "APFS"]), find(crate::gpt::NAME_BUILD, crate::gpt::OLD_NAMES[2], &[""])) {
+    if let (Some(e), Some(m), Some(b)) = (find(crate::gpt::NAME_ESP, crate::gpt::OLD_NAMES[0], &["", "FAT32"]), find(crate::gpt::NAME_MACOS, crate::gpt::OLD_NAMES[1], &["", "APFS"]), find(crate::gpt::NAME_BUILD, crate::gpt::OLD_NAMES[2], &["", "ext4"])) {
         return Some(vec![e, m, b]);
     }
     // the table already final, but the loader's folder still under its waiting name: the cut came in the last second
@@ -432,7 +432,7 @@ impl Disk {
         match self.parts.len() {
             3 if numbered(3) && (names(new_names) || names(crate::gpt::OLD_NAMES)) => {
                 let unfinished_kind = ["Linux filesystem", "Encrypted Linux"];
-                ours(&self.parts[0], &unfinished_kind, &["", "FAT32"]) && ours(&self.parts[1], &unfinished_kind, &["", "APFS"]) && ours(&self.parts[2], &unfinished_kind, &[""])
+                ours(&self.parts[0], &unfinished_kind, &["", "FAT32"]) && ours(&self.parts[1], &unfinished_kind, &["", "APFS"]) && ours(&self.parts[2], &unfinished_kind, &["", "ext4"])
             }
             2 => self.has_final_table() && self.parts[0].pending,
             _ => false,
@@ -618,6 +618,10 @@ impl Versions {
     pub fn line(&self) -> String {
         format!("Anathema {} (engine {}), {} ({})", self.release, self.engine_short(), self.macos, self.macos_build)
     }
+    /// Which installer exactly this is: only the same one can carry on what it started.
+    pub fn id(&self) -> String {
+        [&self.release, &self.bundle, &self.engine_commit, &self.installer_commit, &self.image_id].map(String::as_str).join(" ")
+    }
     /// For the screens: no commit ids outside the About window.
     pub fn plain_line(&self) -> String {
         format!("Anathema {}, {} ({})", self.release_words(), self.macos, self.macos_build)
@@ -730,11 +734,13 @@ pub struct Install {
     pub log_copy: Option<Result<String, String>>,
     /// what the firmware was told about the new system (None: nothing was tried, as for a USB drive)
     pub boot_entry: Option<BootEntry>,
+    /// three attempts ended in the same stage: starting over is what is suggested now
+    pub keeps_failing: bool,
 }
 
 impl Default for Install {
     fn default() -> Self {
-        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), full_name: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None, place: Place::Whole, log_copy: None, boot_entry: None }
+        Install { keeps_failing: false, phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), full_name: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None, place: Place::Whole, log_copy: None, boot_entry: None }
     }
 }
 
@@ -804,6 +810,8 @@ pub struct State {
     pub licence: Licence,
     pub disks: Vec<Disk>,
     pub disks_loaded: bool,
+    /// by the drive's key: the unfinished installations found, and whether each can be carried on
+    pub unfinished: Vec<(DriveKey, Result<crate::record::Record, crate::record::Why>)>,
     pub install: Install,
     pub translator: Translator,
     pub versions: Versions,
@@ -817,7 +825,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { start_over: StartOver::Idle, written: vec![], net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, install: Install::default(), translator: Translator::default(), versions: Versions::default(), media: None, log: Log::default(), events: VecDeque::new(), next_event: 0 }
+        State { start_over: StartOver::Idle, written: vec![], net: NetState::default(), hw: HwCheck::default(), licence: Licence::Idle, disks: vec![], disks_loaded: false, unfinished: vec![], install: Install::default(), translator: Translator::default(), versions: Versions::default(), media: None, log: Log::default(), events: VecDeque::new(), next_event: 0 }
     }
 }
 
@@ -1131,8 +1139,12 @@ mod place_tests {
         p[1].fs = "NTFS".into();
         assert!(!gpt_disk(p, 200 * GIB).is_unfinished());
         let mut p = ours3(new);
-        p[2].fs = "ext4".into();
+        p[2].fs = "XFS".into();
         assert!(!gpt_disk(p, 200 * GIB).is_unfinished());
+        // the build area as it is made now, and an encrypted one of an earlier installer
+        let mut p = ours3(new);
+        (p[2].fs, p[2].kind) = ("ext4".into(), "Linux filesystem".into());
+        assert!(gpt_disk(p, 200 * GIB).is_unfinished());
         let mut p = ours3(new);
         p[0].name = "Backup".into();
         assert!(!gpt_disk(p, 200 * GIB).is_unfinished());
@@ -1182,7 +1194,7 @@ mod place_tests {
         // a partition of someone else with one of our names is not ours
         let mut p = windows();
         p.extend(ours3());
-        p[4].fs = "ext4".into();
+        p[4].fs = "Btrfs".into();
         assert!(!gpt_disk(p, 600 * GIB).stopped_beside());
         let mut p = windows();
         p.extend(ours3());

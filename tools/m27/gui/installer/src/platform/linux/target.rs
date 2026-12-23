@@ -1,4 +1,4 @@
-//! Everything that writes to the chosen drive: wiping what was on it, the partition table, the encrypted build
+//! Everything that writes to the chosen drive: wiping what was on it, the partition table, the build
 //! area, the finished volume and boot files. Each step checks what it is about to write to.
 
 use super::disks::{self, part_name};
@@ -6,6 +6,7 @@ use crate::efi;
 use crate::gpt::{self, *};
 use crate::model::*;
 use crate::platform::{DriveError, Note, Target};
+use crate::record::{self, Record};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -15,10 +16,9 @@ use std::process::Command;
 
 pub const WORK: &str = "/run/anathema/work";
 /// Where the target's boot partition is mounted from the moment the drive is prepared: the log is written there as
-/// the installation goes, because the build area is encrypted with a key that only lives in memory.
+/// the installation goes.
 pub const ESP_MNT: &str = "/run/anathema/esp";
 pub const LOG_DIR: &str = "anathema-install-log";
-const DM_NAME: &str = "anathema-build";
 const DM_VOLUME: &str = "anathema-volume";
 /// Where the loader's folder waits on the boot partition until the drive is complete (inside `anathema`). The firmware
 /// only ever looks for `\EFI\BOOT\BOOTX64.EFI`, so under this name nothing on the drive can be started.
@@ -63,7 +63,7 @@ pub fn layout_in(first: u64, end: u64, layout: &Layout, unique: [[u8; 16]; 3], f
         GptPart { kind: if final_types { APFS_GUID } else { LINUX_GUID }, unique: unique[1], first: mac_first, last: mac_last, name: NAME_MACOS },
     ];
     if !final_types {
-        v.push(GptPart { kind: LUKS_GUID, unique: unique[2], first: work_first, last: work_last, name: NAME_BUILD });
+        v.push(GptPart { kind: LINUX_GUID, unique: unique[2], first: work_first, last: work_last, name: NAME_BUILD });
     }
     v
 }
@@ -106,7 +106,7 @@ fn write_gpt(dev: &File, sectors: u64, parts: &[GptPart], disk_guid: [u8; 16]) -
     Ok(())
 }
 
-// ---- the encrypted build area: dm-crypt through the device mapper's own ioctls --------------------------------
+// ---- the volume's device: the device mapper's own ioctls -------------------------------------------------------
 
 #[repr(C)]
 struct DmIoctl {
@@ -155,21 +155,11 @@ fn dm(cmd: libc::c_ulong, name: &str, table: &[(u64, &str, &str)]) -> Result<u64
         at += next;
     }
     let r = unsafe { libc::ioctl(ctl.as_raw_fd(), cmd as libc::Ioctl, buf.as_mut_ptr()) };
-    // the key was in that buffer
     let dev = unsafe { &*(buf.as_ptr() as *const DmIoctl) }.dev;
-    buf.iter_mut().for_each(|b| *b = 0);
     if r != 0 {
         return Err(format!("device mapper: {}", std::io::Error::last_os_error()));
     }
     Ok(dev)
-}
-
-/// Opens `part` as an encrypted device with a key that exists nowhere else, and returns the device to use.
-fn crypt_open(part: &File, key: &[u8]) -> Result<PathBuf, String> {
-    let sectors = blk_size(part)? / SECTOR;
-    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-    let params = format!("aes-xts-plain64 {hex} 0 {} 0 1 allow_discards", dev_number(part)?);
-    dm_open(DM_NAME, &[(sectors, "crypt", &params)])
 }
 
 /// The volume as large as it will be at the end: the macOS partition as it is now, and behind it, where the build area is
@@ -356,7 +346,7 @@ fn dev_of(disk: &str, n: u32) -> PathBuf {
 }
 
 /// Checks the drive is still the one that was chosen, lays out the three partitions (wiping the drive, or only adding
-/// them beside what is there) and mounts the encrypted build area.
+/// them beside what is there) and mounts the build area.
 pub fn prepare(disk: &Disk, layout: Layout, place: &Place, note: Note) -> Result<Target, DriveError> {
     prepare_on(&ThisPc, disk, layout, place, note)
 }
@@ -467,57 +457,177 @@ fn prepare_on(drives: &dyn Drives, disk: &Disk, layout: Layout, place: &Place, n
         }
     }
 
-    // the drive is let go of here: the kernel cannot claim a partition for the encrypted mapping while the whole
-    // drive is held exclusively
+    // What is left on the build area of whatever was there before goes: an old record would be taken for this one's.
+    // The record's place is behind the file system, which is made that much smaller.
+    let build = (parts[2].first * SECTOR, (parts[2].last + 1 - parts[2].first) * SECTOR);
+    give_back(&dev, build, note);
+    zero(&dev, build.0, 4 * MIB)?;
+    zero(&dev, build.0 + build.1 - record::AREA, record::AREA)?;
+    dev.sync_all().map_err(err("flushing"))?;
+    let table = read_table(&dev, size / SECTOR)?;
+    let mut target = Target { disk: disk.clone(), layout, work: WORK.into(), esp_dev: dev_of(&disk.id, numbers[0]), macos_dev: dev_of(&disk.id, numbers[1]), place: place.clone(), numbers, unique, build, tables: Default::default() };
+    target.tables = [record::table_sum(&table), record::table_sum(&final_table(&target, &table)?)];
+    // the drive is let go of here: a partition cannot be mounted while the whole drive is held exclusively
     drop(dev);
-    note("opening the encrypted build area");
-    let key = random(64)?;
-    let build = open_partition(drives, &dev_of(&disk.id, numbers[2]), disk, OpenOptions::new().read(true))?;
-    let mapped = crypt_open(&build, &key)?;
-    drop(build);
-    run("mke2fs", &["-q", "-t", "ext4", "-m", "0", "-E", "nodiscard,lazy_itable_init=1,lazy_journal_init=1", "-F", &mapped.display().to_string()])?;
+    note("making the build area");
+    let node = dev_of(&disk.id, numbers[2]);
+    let held = open_partition(drives, &node, disk, OpenOptions::new().read(true))?;
+    let kib = (build.1 - record::AREA) / 1024;
+    run("mke2fs", &["-q", "-t", "ext4", "-m", "0", "-E", "nodiscard,lazy_itable_init=1,lazy_journal_init=1", "-F", &node.display().to_string(), &format!("{kib}k")])?;
+    mount_work(&node)?;
+    drop(held);
+    // The boot partition is made now, not at the end: the installer's log goes there while it works. Written through at
+    // once (flush), so a PC that goes off without warning leaves the log up to its last seconds.
+    note("making the boot partition (the log of this installation is kept on it)");
+    let held = open_partition(drives, &target.esp_dev, disk, OpenOptions::new().read(true))?;
+    run("mkfs.vfat", &["-n", "EFI", &target.esp_dev.display().to_string()])?;
+    mount_esp(&target.esp_dev)?;
+    drop(held);
+    fs::create_dir_all(Path::new(ESP_MNT).join(LOG_DIR)).map_err(err("the log folder"))?;
+    Ok(target)
+}
+
+/// The build area is readable by whoever has the drive: nothing personal belongs in it (the account is in RAM).
+fn mount_work(node: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(WORK).map_err(err(WORK))?;
     // with discard: what the build deletes is given back to the drive (and, in a test VM, to the host)
-    run("mount", &["-t", "ext4", "-o", "noatime,nodev,nosuid,discard", &mapped.display().to_string(), WORK])?;
+    run("mount", &["-t", "ext4", "-o", "noatime,nodev,nosuid,discard", &node.display().to_string(), WORK])?;
+    fs::set_permissions(WORK, fs::Permissions::from_mode(0o700)).map_err(err("the build area"))?;
     for d in ["cache", "out", "tmp"] {
         fs::create_dir_all(Path::new(WORK).join(d)).map_err(err("the build area"))?;
     }
-    // The boot partition is made now, not at the end: it is the one place on this drive that can be read without a
-    // key, and the installer's log goes there while it works. Written through at once (flush), so a PC that goes
-    // off without warning leaves the log up to its last seconds.
-    note("making the boot partition (the log of this installation is kept on it)");
-    let esp = dev_of(&disk.id, numbers[0]).display().to_string();
-    let held = open_partition(drives, Path::new(&esp), disk, OpenOptions::new().read(true))?;
-    run("mkfs.vfat", &["-n", "EFI", &esp])?;
-    fs::create_dir_all(ESP_MNT).map_err(err(ESP_MNT))?;
-    run("mount", &["-t", "vfat", "-o", "nodev,nosuid,noexec,flush", &esp, ESP_MNT])?;
-    drop(held);
-    fs::create_dir_all(Path::new(ESP_MNT).join(LOG_DIR)).map_err(err("the log folder"))?;
-    Ok(Target { disk: disk.clone(), layout, work: WORK.into(), esp_dev: dev_of(&disk.id, numbers[0]), macos_dev: dev_of(&disk.id, numbers[1]), place: place.clone(), numbers, unique })
+    Ok(())
 }
 
-/// Gives up the build area of an installation that was stopped: its mounts, and its key. Safe to call when there is
+fn mount_esp(node: &Path) -> Result<(), String> {
+    fs::create_dir_all(ESP_MNT).map_err(err(ESP_MNT))?;
+    run("mount", &["-t", "vfat", "-o", "nodev,nosuid,noexec,flush", &node.display().to_string(), ESP_MNT])
+}
+
+// ---- carrying an unfinished installation on ---------------------------------------------------------------
+
+/// Writes the record beside the one before it, through the drive (its partition is mounted), and flushes it.
+pub fn write_record(target: &Target, r: &Record, counter: u64) -> Result<(), String> {
+    write_record_on(&ThisPc, target, r, counter)
+}
+fn write_record_on(drives: &dyn Drives, target: &Target, r: &Record, counter: u64) -> Result<(), String> {
+    let (at, bytes) = r.slot(counter)?;
+    let dev = open_drive(drives, &target.disk, OpenOptions::new().read(true).write(true))?;
+    dev.write_all_at(&bytes, target.build.0 + target.build.1 - record::AREA + at).map_err(err("the notes about this installation"))?;
+    dev.sync_data().map_err(err("flushing"))
+}
+
+/// What an unfinished installation on `disk` wrote down about itself, whether or not it may be carried on. Reads only.
+pub fn read_record(disk: &Disk) -> Option<(Record, u64, Table)> {
+    let dev = open_drive(&ThisPc, disk, OpenOptions::new().read(true)).ok()?;
+    record_on(&dev, disk)
+}
+fn record_on(dev: &File, disk: &Disk) -> Option<(Record, u64, Table)> {
+    // the build area while it is in the table; after that the same bytes are the end of the macOS partition
+    let last = &disk.parts[*disk.unfinished_parts()?.last()?];
+    let mut area = vec![0u8; 2 * record::SLOT];
+    dev.read_exact_at(&mut area, (last.start + last.size).checked_sub(record::AREA)?).ok()?;
+    let (r, counter) = Record::read(&area)?;
+    let sectors = disk.size / SECTOR;
+    // the two copies may differ, when the cut came between writing them
+    let t = read_table(dev, sectors).ok().or_else(|| {
+        let (mut front, mut back) = (vec![0u8; 34 * 512], vec![0u8; 33 * 512]);
+        dev.read_exact_at(&mut front, 0).ok()?;
+        dev.read_exact_at(&mut back, (sectors - 33) * SECTOR).ok()?;
+        Table::parse_repairable(&front, &back, sectors).ok()
+    })?;
+    Some((r, counter, t))
+}
+
+/// Takes the drive of an unfinished installation up again: the same partitions, nothing erased. Everything the record is
+/// checked against is read again through the drive that is then opened for writing.
+pub fn reopen(disk: &Disk, expected: &Record, installer: &str, note: Note) -> Result<Target, String> {
+    // what a crashed installer left running or mounted
+    end_leftover_engine(note);
+    release_build_area();
+    let (cur, dev) = open_unfinished(&ThisPc, disk)?;
+    let (r, _, _) = record_on(&dev, &cur).ok_or("the notes about how far it got cannot be read any more")?;
+    let (table, mended) = read_table_repairing(&dev, disk.size / SECTOR).map_err(|e| e.text)?;
+    if mended {
+        note("the two copies of the partition table differed after the cut: the second one was made to match");
+    }
+    if r != *expected {
+        return Err("the drive changed since it was looked at".into());
+    }
+    r.check(&cur, &table, installer, BUILD).map_err(|w| w.text().to_string())?;
+    let target = target_of(disk, &r, &table)?;
+    drop(dev);
+    if table.used().iter().any(|e| e.unique == target.unique[2]) {
+        let node = dev_of(&disk.id, target.numbers[2]);
+        let held = open_partition(&ThisPc, &node, disk, OpenOptions::new().read(true))?;
+        mount_work(&node).map_err(|e| format!("the build area cannot be opened: {e}"))?;
+        drop(held);
+    } else if !r.finishing {
+        return Err("the build area is gone".into());
+    }
+    let held = open_partition(&ThisPc, &target.esp_dev, disk, OpenOptions::new().read(true))?;
+    mount_esp(&target.esp_dev).map_err(|e| format!("the boot partition cannot be opened: {e}"))?;
+    drop(held);
+    Ok(target)
+}
+
+/// The target as it was when the record was made, and the table still says the same.
+fn target_of(disk: &Disk, r: &Record, table: &Table) -> Result<Target, String> {
+    let used = table.used();
+    let find = |i: usize| used.iter().find(|e| e.unique == r.unique[i] && e.number == r.numbers[i]);
+    let (Some(_), Some(mac)) = (find(0), find(1)) else { return Err("the boot or macOS partition is not in the table any more".into()) };
+    let build = (mac.first * SECTOR + r.layout.macos - r.layout.scratch, r.layout.scratch);
+    if find(2).is_some_and(|b| (b.first * SECTOR, (b.last + 1 - b.first) * SECTOR) != build) {
+        return Err("the build area is not where it was".into());
+    }
+    let mut target = Target { disk: disk.clone(), layout: r.layout, work: WORK.into(), esp_dev: dev_of(&disk.id, r.numbers[0]), macos_dev: dev_of(&disk.id, r.numbers[1]), place: r.place.clone(), numbers: r.numbers, unique: r.unique, build, tables: Default::default() };
+    let now = record::table_sum(table);
+    let last = if find(2).is_some() { record::table_sum(&final_table(&target, table)?) } else { now.clone() };
+    target.tables = [now, last];
+    Ok(target)
+}
+
+/// An engine whose installer crashed would go on writing beside the new one.
+fn end_leftover_engine(note: Note) {
+    let running = || -> Vec<i32> {
+        let dir = fs::read_dir("/proc").into_iter().flatten().flatten();
+        dir.filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, fs::read_link(e.path().join("exe")).ok()?))).filter(|(_, exe)| matches!(exe.file_name().and_then(|n| n.to_str()), Some("anathema-core" | "m27aot"))).map(|(pid, _)| pid).collect()
+    };
+    for attempt in 0..50 {
+        let pids = running();
+        if pids.is_empty() {
+            return;
+        }
+        if attempt == 0 {
+            note(&format!("ending {} programs a crashed installer left running", pids.len()));
+        }
+        for p in pids {
+            unsafe { libc::kill(p, libc::SIGKILL) };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Gives up the build area of an installation that was stopped: its mounts. Safe to call when there is
 /// nothing to release.
 pub fn release_build_area() {
     let _ = dm(DM_DEV_REMOVE, DM_VOLUME, &[]);
-    let mounted = |p: &str| fs::read_to_string("/proc/mounts").unwrap_or_default().lines().any(|l| l.split(' ').nth(1) == Some(p));
-    if mounted(ESP_MNT) {
+    if mount_of(ESP_MNT).is_some() {
         let _ = run("umount", &[ESP_MNT]).or_else(|_| run("umount", &["-l", ESP_MNT]));
     }
-    if mounted(WORK) {
+    if mount_of(WORK).is_some() {
         let _ = run("umount", &[WORK]).or_else(|_| run("umount", &["-l", WORK]));
     }
-    let _ = dm(DM_DEV_REMOVE, DM_NAME, &[]);
 }
 
-/// True when the encrypted build area that is open right now lives on a partition of this drive.
+fn mount_of(place: &str) -> Option<String> {
+    fs::read_to_string("/proc/mounts").unwrap_or_default().lines().map(|l| l.split(' ').collect::<Vec<_>>()).filter(|l| l.get(1) == Some(&place)).last().map(|l| l[0].to_string())
+}
+
+/// True when the build area that is open right now lives on a partition of this drive.
 fn build_area_is_on(disk: &str) -> bool {
-    let Ok(dir) = fs::read_dir("/sys/block") else { return false };
-    dir.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("dm-")).any(|e| {
-        let base = e.path();
-        fs::read_to_string(base.join("dm/name")).is_ok_and(|n| n.trim() == DM_NAME)
-            && fs::read_dir(base.join("slaves")).is_ok_and(|d| d.flatten().any(|s| slave_is_on(&s.file_name().to_string_lossy(), disk)))
-    })
+    mount_of(WORK).is_some_and(|d| slave_is_on(d.trim_start_matches("/dev/"), disk))
 }
 
 /// `nvme0n1p3` and `sda3` are on `nvme0n1` and `sda`, but `sdaa3` is not on `sda`.
@@ -531,6 +641,7 @@ fn slave_is_on(slave: &str, disk: &str) -> bool {
 /// Menu 9 of the text installer: erase a drive that holds nothing but an unfinished installation of ours. It is looked at
 /// again right before anything is written, and anything that is not exactly that is refused.
 pub fn erase_unfinished(disk: &Disk, note: Note) -> Result<(), DriveError> {
+    end_leftover_engine(note);
     erase_unfinished_on(&ThisPc, disk, note)
 }
 
@@ -594,6 +705,7 @@ fn erase_unfinished_on(drives: &dyn Drives, disk: &Disk, note: Note) -> Result<(
         }
         note(&format!("removing the unfinished installation on {} ({} partitions); the other {} are not touched", disk.model, triple.len(), cur.parts.len() - triple.len()));
         for (_, start, len) in &gone {
+            give_back(&dev, (*start, *len), note);
             zero(&dev, *start, (*len).min(4 * MIB))?;
             if *len > 8 * MIB {
                 zero(&dev, start + len - MIB, MIB)?;
@@ -614,6 +726,7 @@ fn erase_unfinished_on(drives: &dyn Drives, disk: &Disk, note: Note) -> Result<(
     note(&format!("erasing the unfinished installation on {} ({} partitions)", disk.model, cur.parts.len()));
     let old = partitions_in(&dev, size / SECTOR);
     for p in &cur.parts {
+        give_back(&dev, (p.start, p.size), note);
         zero(&dev, p.start, p.size.min(4 * MIB))?;
         if p.size > 8 * MIB {
             zero(&dev, p.start + p.size - MIB, MIB)?;
@@ -645,7 +758,7 @@ impl Excl for OpenOptions {
 }
 
 pub fn esp_mounted() -> bool {
-    fs::read_to_string("/proc/mounts").unwrap_or_default().lines().any(|l| l.split(' ').nth(1) == Some(ESP_MNT))
+    mount_of(ESP_MNT).is_some()
 }
 
 /// The end of the log an interrupted installation left on the boot partition of one of this PC's drives. Looked for
@@ -877,13 +990,11 @@ pub fn finish(target: &Target, ok: bool, note: Note) -> Result<(), String> {
         // the log stays on the boot partition, finished or not: it is what a bug report needs
         keep(run("umount", &[ESP_MNT]).or_else(|_| run("umount", &["-l", ESP_MNT])));
     }
-    if Path::new(WORK).exists() && fs::read_to_string("/proc/mounts").unwrap_or_default().lines().any(|l| l.split(' ').nth(1) == Some(WORK)) {
+    if mount_of(WORK).is_some() {
         note("closing the build area");
         keep(run("umount", &[WORK]).or_else(|_| run("umount", &["-l", WORK])));
     }
     let _ = dm(DM_DEV_REMOVE, DM_VOLUME, &[]);
-    // with the mapping gone its key is gone: what the build left behind cannot be read by anyone
-    let _ = dm(DM_DEV_REMOVE, DM_NAME, &[]);
     let finished = finish_on(&ThisPc, target, ok, note);
     match first_error {
         Some(e) => Err(e),
@@ -891,14 +1002,39 @@ pub fn finish(target: &Target, ok: bool, note: Note) -> Result<(), String> {
     }
 }
 
-/// The build area's blocks are handed back to the drive (TRIM): an SSD gets its spare room back, and what was there is gone
-/// for good. A drive that cannot do this says so and nothing is lost by it.
-fn give_back(dev: &File, build: &gpt::Entry, note: Note) {
+/// These bytes are handed back to the drive (TRIM), a gigabyte at a time: an SSD gets its spare room back, and what was
+/// there is gone for good. A drive that cannot do this says so and nothing is lost by it.
+fn give_back(dev: &File, (start, len): (u64, u64), note: Note) {
     const BLKDISCARD: libc::c_ulong = 0x1277;
-    let range = [build.first * SECTOR, (build.last + 1 - build.first) * SECTOR];
-    if unsafe { libc::ioctl(dev.as_raw_fd(), BLKDISCARD as libc::Ioctl, &range) } == 0 {
-        note("the build area was given back to the drive");
+    let mut done = 0;
+    while done < len {
+        let range = [start + done, GIB.min(len - done)];
+        if unsafe { libc::ioctl(dev.as_raw_fd(), BLKDISCARD as libc::Ioctl, &range) } != 0 {
+            return;
+        }
+        done += range[1];
     }
+    note(&format!("{} were given back to the drive", human_size(len)));
+}
+
+/// The table as it is once the installation is finished: the same partitions with the same ids, now as what they are, and
+/// macOS with the build area as its free space (the volume was made for the space of both).
+fn final_table(target: &Target, now: &Table) -> Result<Table, String> {
+    let ours = |i: usize| now.used().into_iter().find(|e| e.unique == target.unique[i]);
+    let (Some(esp), Some(mac), Some(build)) = (ours(0), ours(1), ours(2)) else {
+        return Err("the boot, macOS or build partition is not in the table any more".into());
+    };
+    let mut t = now.clone();
+    t.retype(target.unique[0], ESP_GUID);
+    t.retype(target.unique[1], APFS_GUID);
+    if !t.absorb(target.unique[1], target.unique[2]) {
+        return Err("the build area does not follow the macOS partition any more".into());
+    }
+    // only our three entries may differ from what was there: on a drive that keeps other systems, those are what matters
+    if !gpt::others_unchanged(now, &t, &[esp.number, mac.number, build.number], &[]) {
+        return Err("finishing would change a partition that is not ours, so the table was not written".into());
+    }
+    Ok(t)
 }
 
 /// The part of `finish` that writes to the drive. Since `prepare` the drive was let go of and hours have passed: it is
@@ -912,47 +1048,48 @@ fn finish_on(drives: &dyn Drives, target: &Target, ok: bool, note: Note) -> Resu
     };
     let dev = open_drive(drives, &target.disk, OpenOptions::new().read(true).write(true)).map_err(|e| format!("the drive changed while it was being installed to: {e}"))?;
     let sectors = target.disk.size / SECTOR;
-    let (mut table, _) = read_table_repairing(&dev, sectors).map_err(|e| e.text)?;
-    let ours = |t: &Table, i: usize| t.used().into_iter().find(|e| e.unique == target.unique[i]);
-    let Some(build) = ours(&table, 2) else {
-        return Err("the build area's partition is not in the table any more".into());
-    };
+    let (before, _) = read_table_repairing(&dev, sectors).map_err(|e| e.text)?;
+    let ours = |i: usize| before.used().into_iter().find(|e| e.unique == target.unique[i]);
+    let (start, len) = target.build;
+    let record = (start + len - record::AREA, record::AREA);
     if !ok {
-        give_back(&dev, &build, note);
+        if ours(2).is_none() {
+            return Err("the build area's partition is not in the table any more".into());
+        }
+        give_back(&dev, target.build, note);
+        // nothing there looks like a file system or an installation that could be carried on
+        keep(zero(&dev, start, 4 * MIB).and_then(|_| zero(&dev, record.0, record.1)).and_then(|_| dev.sync_all().map_err(err("flushing"))));
     } else {
         note("marking the drive bootable");
-        let before = table.clone();
-        let (Some(esp), Some(mac)) = (ours(&table, 0), ours(&table, 1)) else {
+        let (Some(esp), Some(mac)) = (ours(0), ours(1)) else {
             return Err("the boot or macOS partition is not in the table any more".into());
         };
-        // the same partitions with the same ids, now as what they are; the build area is not among them
-        table.retype(target.unique[0], ESP_GUID);
-        table.retype(target.unique[1], APFS_GUID);
-        // the volume was made for the space of both: macOS takes over the build area as its free space
-        if !table.absorb(target.unique[1], target.unique[2]) {
-            return Err("the build area does not follow the macOS partition any more".into());
-        }
-        // only our three entries may differ from what was there: on a drive that keeps other systems, those are
-        // what matters
-        if !gpt::others_unchanged(&before, &table, &[esp.number, mac.number, build.number], &[]) {
-            return Err("finishing would change a partition that is not ours, so the table was not written".into());
-        }
-        let written = write_table(&dev, &table).and_then(|_| {
-            let after = read_table(&dev, sectors)?;
-            if gpt::others_unchanged(&before, &after, &[esp.number, mac.number, build.number], &[]) { Ok(()) } else { Err("another partition changed while finishing".to_string()) }
-        });
+        let written = if ours(2).is_none() && esp.kind == ESP_GUID && mac.kind == APFS_GUID && (mac.last + 1) * SECTOR == start + len {
+            // carried on after a cut that came later than this
+            Ok(())
+        } else {
+            let table = final_table(target, &before)?;
+            write_table(&dev, &table).and_then(|_| {
+                let after = read_table(&dev, sectors)?;
+                if gpt::others_unchanged(&before, &after, &target.numbers, &[]) { Ok(()) } else { Err("another partition changed while finishing".to_string()) }
+            })
+        };
         let _ = dev.sync_all();
         unsafe { libc::sync() };
         // The build area is emptied only now that nothing needs it any more. Before this was the other way round: a cut (or
         // a table that could not be written) between the two left neither the build area nor a drive that starts.
         if written.is_ok() {
-            give_back(&dev, &build, note);
+            // (all but the record at its end: while it is there, a cut from here on can still be mended)
+            give_back(&dev, (start, len - record::AREA), note);
             // a few megabytes at the front, so nothing there looks like a file system
-            keep(zero(&dev, build.first * SECTOR, 4 * MIB).and_then(|_| dev.sync_all().map_err(err("flushing"))));
+            keep(zero(&dev, start, 4 * MIB).and_then(|_| dev.sync_all().map_err(err("flushing"))));
         }
         // only a drive whose final table is written and flushed gets a loader a firmware can find
         let named = if written.is_ok() { name_loader(drives, target, note) } else { Ok(()) };
         let loader_in_place = written.is_ok() && named.is_ok();
+        if loader_in_place {
+            keep(zero(&dev, record.0, record.1).and_then(|_| dev.sync_all().map_err(err("flushing"))));
+        }
         keep(written);
         keep(named);
         // the boot entry comes last, and only for a drive that can start: it is the one thing outside this drive
@@ -1171,6 +1308,11 @@ mod tests {
     }
 
     const UNIQUE: [[u8; 16]; 3] = [[1; 16], [2; 16], [3; 16]];
+    fn build_of(l: &Layout) -> (u64, u64) {
+        let p = &layout_parts(SIZE / SECTOR, l, UNIQUE, false)[2];
+        (p.first * SECTOR, (p.last + 1 - p.first) * SECTOR)
+    }
+
     fn small() -> Layout {
         layout_with(SIZE, Some(MACOS_MIN)).unwrap()
     }
@@ -1293,7 +1435,7 @@ mod tests {
     #[test]
     fn a_drive_swapped_between_building_and_finishing_is_not_written_to() {
         // the other drive has a table with the same ids, as a copy of the drive would: only the kernel's answer differs
-        let target = |disk: &Disk| Target { disk: disk.clone(), layout: small(), work: "/nonexistent".into(), esp_dev: "/nonexistent/1".into(), macos_dev: "/nonexistent/2".into(), place: Place::Whole, numbers: [1, 2, 3], unique: UNIQUE };
+        let target = |disk: &Disk| Target { disk: disk.clone(), layout: small(), work: "/nonexistent".into(), esp_dev: "/nonexistent/1".into(), macos_dev: "/nonexistent/2".into(), place: Place::Whole, numbers: [1, 2, 3], unique: UNIQUE, build: build_of(&small()), tables: Default::default() };
         for (name, other) in OTHERS {
             for ok in [true, false] {
                 let disk = chosen();
@@ -1315,7 +1457,7 @@ mod tests {
     /// cut before it) must leave it as it is, so that the installation can still be finished.
     #[test]
     fn the_build_area_is_emptied_only_after_the_final_table_is_written() {
-        let target = |disk: &Disk| Target { disk: disk.clone(), layout: small(), work: "/nonexistent".into(), esp_dev: "/nonexistent/1".into(), macos_dev: "/nonexistent/2".into(), place: Place::Whole, numbers: [1, 2, 3], unique: UNIQUE };
+        let target = |disk: &Disk| Target { disk: disk.clone(), layout: small(), work: "/nonexistent".into(), esp_dev: "/nonexistent/1".into(), macos_dev: "/nonexistent/2".into(), place: Place::Whole, numbers: [1, 2, 3], unique: UNIQUE, build: build_of(&small()), tables: Default::default() };
         let sectors = SIZE / SECTOR;
         let l = small();
         let good = layout_parts(sectors, &l, UNIQUE, false);
@@ -1333,12 +1475,40 @@ mod tests {
             f.write_all_at(&back, (sectors - 33) * SECTOR).unwrap();
             let at = good[2].first * SECTOR + MIB;
             f.write_all_at(b"the installation", at).unwrap();
+            let mut target = target(&disk);
+            if final_table_works {
+                let now = read_table(&f, sectors).unwrap();
+                target.tables = [record::table_sum(&now), record::table_sum(&final_table(&target, &now).unwrap())];
+            }
+            let rec = Record { format: record::FORMAT, installer: "i".into(), macos_build: BUILD.into(), serial: disk.serial.clone(), model: disk.model.clone(), size: SIZE, tables: target.tables.to_vec(), unique: UNIQUE, numbers: [1, 2, 3], layout: l, place: Place::Whole, license: String::new(), keyboard: String::new(), user: String::new(), full_name: String::new(), account: false, done: vec![], at: "write".into(), tries: 1, finishing: true };
+            write_record_on(&b, &target, &rec, 1).unwrap();
             // (there is no boot partition to mount here, so it always ends with an error)
-            finish_on(&b, &target(&disk), true, &|_| {}).unwrap_err();
+            let e = finish_on(&b, &target, true, &|_| {}).unwrap_err();
             let mut got = [0u8; 16];
             f.read_exact_at(&mut got, at).unwrap();
             assert_eq!(read_table(&f, sectors).unwrap().used().len(), if final_table_works { 2 } else { 3 });
             assert_eq!(&got == b"the installation", !final_table_works);
+            // The loader has no name yet: the record is still there, passes with the table as it is now, and the same step
+            // can be done again, although the build area's partition is gone.
+            let part = |number: u32, p: &GptPart, kind: &str, pending: bool| Part { number, start: p.first * SECTOR, size: (p.last + 1 - p.first) * SECTOR, kind: kind.into(), name: p.name.into(), fs: String::new(), label: String::new(), reserved: false, blank: false, pending };
+            let mut listed = disk.clone();
+            listed.table = "GPT".into();
+            listed.parts = if final_table_works {
+                let p = layout_parts(sectors, &l, UNIQUE, true);
+                let mut v = vec![part(1, &p[0], "EFI system", true), part(2, &p[1], "APFS", false)];
+                v[0].fs = "FAT32".into();
+                v
+            } else {
+                parts.iter().zip(1..).map(|(p, n)| part(n, p, "Linux filesystem", false)).collect()
+            };
+            let (found, counter, table) = record_on(&f, &listed).unwrap();
+            assert_eq!((&found, counter), (&rec, 1));
+            if final_table_works {
+                assert_eq!(found.check(&disk, &table, "i", BUILD), Ok(()));
+                let again = target_of(&disk, &found, &table).unwrap();
+                assert_eq!((again.build, &again.tables[1]), (target.build, &target.tables[1]));
+                assert_eq!([finish_on(&b, &again, true, &|_| {}).unwrap_err(), e].map(|e| e.ends_with("1 did not appear")), [true; 2], "only the loader is missing");
+            }
         }
     }
 

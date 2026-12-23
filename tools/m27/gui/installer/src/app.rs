@@ -350,7 +350,12 @@ impl App {
             }
             Act::SubmitAccount => self.submit_account(),
             Act::AskStop => self.open(Dialog::Stop, now),
-            Act::Retry => self.backend.send(Cmd::InstallRetry),
+            Act::Retry => {
+                if self.snap.install.failure.as_ref().is_some_and(|f| f.code == "account") {
+                    self.account_sent = false;
+                }
+                self.backend.send(Cmd::InstallRetry)
+            }
             Act::Restart => self.backend.send(Cmd::Power { off: false }),
             Act::PowerOff => self.backend.send(Cmd::Power { off: true }),
             Act::TryAnyway => {
@@ -941,6 +946,7 @@ impl App {
                     let sha = self.agreed_sha256.clone().unwrap_or_default();
                     self.backend.log("info", format!("erasing {} ({}) was confirmed on the screen", disk.model, human_size(disk.size)));
                     let macos = self.chosen_layout().map(|l| l.macos);
+                    self.account_sent = false; // the password of an earlier attempt is gone
                     self.backend.send(Cmd::InstallStart { disk: *disk, licence_sha256: sha, macos, place: Place::Whole });
                     self.dialog = Dialog::None;
                     self.go(Screen::Account);
@@ -998,6 +1004,7 @@ impl App {
                     let sha = self.agreed_sha256.clone().unwrap_or_default();
                     self.backend.log("info", format!("installing beside what is on {} ({}), into {} at byte {}, was confirmed on the screen", disk.model, human_size(disk.size), human_size(region.size), region.start));
                     let macos = layout.map(|l| l.macos);
+                    self.account_sent = false; // the password of an earlier attempt is gone
                     self.backend.send(Cmd::InstallStart { disk: *disk, licence_sha256: sha, macos, place: Place::Beside(region) });
                     self.dialog = Dialog::None;
                     self.go(Screen::Account);

@@ -142,6 +142,8 @@ pub struct Sim {
     pub saved_logs: Mutex<Vec<(String, String)>>,
     /// the share of its speed the processor was last allowed (percent)
     pub speed: std::sync::atomic::AtomicUsize,
+    /// the record on the simulated drive
+    pub record: Mutex<Option<(Record, u64)>>,
 }
 
 impl Sim {
@@ -150,7 +152,7 @@ impl Sim {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("anathema-installer-sim-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::create_dir_all(&dir);
-        Sim { sc, wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), beside: std::sync::atomic::AtomicUsize::new(0), unfinished_erased: std::sync::atomic::AtomicUsize::new(0), saved_logs: Mutex::new(Vec::new()), speed: std::sync::atomic::AtomicUsize::new(100) }
+        Sim { sc, wifi_joined: AtomicBool::new(false), b43_fetched: AtomicBool::new(false), static_ok: AtomicBool::new(false), dir, power: Mutex::new(None), swapped: AtomicBool::new(false), erased: std::sync::atomic::AtomicUsize::new(0), beside: std::sync::atomic::AtomicUsize::new(0), unfinished_erased: std::sync::atomic::AtomicUsize::new(0), saved_logs: Mutex::new(Vec::new()), speed: std::sync::atomic::AtomicUsize::new(100), record: Mutex::new(None) }
     }
     fn pause(&self, secs: f64) {
         // the UI's waiting states should be seen, but tests should not crawl
@@ -159,6 +161,9 @@ impl Sim {
     /// Pretends the first disk was pulled and another put in its place: same name, another serial.
     pub fn swap_disk(&self) {
         self.swapped.store(true, Ordering::SeqCst);
+    }
+    pub fn work_dir(&self) -> PathBuf {
+        self.dir.join("work")
     }
     /// Whether the simulated build area still holds what the engine put there.
     pub fn build_area_is_there(&self) -> bool {
@@ -381,6 +386,15 @@ impl Platform for Sim {
             d[2].systems = vec![UNFINISHED.to_string()];
             debug_assert!(d[2].is_unfinished());
         }
+        if let Some((r, _)) = &*self.record.lock().unwrap() {
+            if let Some(d) = d.iter_mut().find(|d| d.serial == r.serial && r.place == Place::Whole) {
+                let ours = |n, start_mib, size_mib, kind: &str, name: &str, fs: &str| part(n, start_mib, size_mib, kind, name, fs, "");
+                d.table = "GPT".into();
+                d.parts = vec![ours(1, 1, 512, "Linux filesystem", "Anathema EFI", "FAT32"), ours(2, 513, 61_440, "Linux filesystem", "Anathema macOS", ""), ours(3, 61_953, 30_000, "Linux filesystem", "Anathema build", "ext4")];
+                d.systems = vec![UNFINISHED.to_string()];
+                debug_assert!(d.is_unfinished());
+            }
+        }
         if self.sc.damaged {
             d[2].table = "GPT".into();
             d[2].parts = vec![part(1, 1, 200, "EFI system", "Anathema EFI", "", ""), part(2, 201, 61_440, "APFS", "Anathema macOS", "APFS", "")];
@@ -508,7 +522,7 @@ impl Platform for Sim {
         self.pause(1.0);
         let work = self.dir.join("work");
         std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-        Ok(Target { disk: disk.clone(), layout, work, esp_dev: "/dev/sim-esp".into(), macos_dev: "/dev/sim-macos".into(), place: place.clone(), numbers: [1, 2, 3], unique: [[1; 16], [2; 16], [3; 16]] })
+        Ok(Target { disk: disk.clone(), layout, work, esp_dev: "/dev/sim-esp".into(), macos_dev: "/dev/sim-macos".into(), place: place.clone(), numbers: [1, 2, 3], unique: [[1; 16], [2; 16], [3; 16]], build: (0, layout.scratch), tables: ["now".into(), "final".into()] })
     }
     fn scratch_used(&self, _target: &Target) -> u64 {
         41 * GIB
@@ -534,6 +548,7 @@ impl Platform for Sim {
         note("erasing the unfinished installation");
         self.pause(1.0);
         self.unfinished_erased.fetch_add(1, Ordering::SeqCst);
+        *self.record.lock().unwrap() = None;
         Ok(())
     }
     fn save_log(&self, reason: &str, text: &str) -> Result<String, String> {
@@ -554,7 +569,32 @@ impl Platform for Sim {
         note("removing the build area");
         self.pause(0.6);
         let _ = std::fs::remove_dir_all(&target.work);
+        *self.record.lock().unwrap() = None;
         Ok(())
+    }
+    fn unfinished(&self, disk: &Disk) -> Result<(Record, u64), Why> {
+        let held = self.record.lock().unwrap().clone().ok_or(Why::NoRecord)?;
+        if held.0.installer != self.versions().id() {
+            return Err(Why::OtherInstaller);
+        }
+        if held.0.serial != disk.serial { Err(Why::OtherDrive) } else { Ok(held) }
+    }
+    fn write_record(&self, _target: &Target, record: &Record, counter: u64) -> Result<(), String> {
+        // through its bytes, as on a drive
+        *self.record.lock().unwrap() = Record::read(&{
+            let (at, bytes) = record.slot(counter)?;
+            let mut area = vec![0u8; 2 * crate::record::SLOT];
+            area[at as usize..][..bytes.len()].copy_from_slice(&bytes);
+            area
+        });
+        Ok(())
+    }
+    fn reopen_target(&self, disk: &Disk, r: &Record, note: Note) -> Result<Target, String> {
+        self.pause(1.0);
+        note("the build area is mounted again");
+        let work = self.dir.join("work");
+        std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        Ok(Target { disk: disk.clone(), layout: r.layout, work, esp_dev: "/dev/sim-esp".into(), macos_dev: "/dev/sim-macos".into(), place: r.place.clone(), numbers: r.numbers, unique: r.unique, build: (0, r.layout.scratch), tables: ["now".into(), "final".into()] })
     }
 
     fn let_go(&self, _target: &Target, note: Note) {

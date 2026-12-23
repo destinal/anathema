@@ -172,12 +172,17 @@ fn volume_opts(account_stamp: &str, deterministic: bool, size: u64) -> apfs_tree
     }
 }
 
-/// `account --out DIR --user NAME [--full-name TEXT] --password-stdin`: see [`payload::credentials`]; `build --account-ready` then needs no password.
+/// `--account FILE`: where the login account is kept instead of OUT/account (the installer keeps it in RAM).
+fn account_file(a: &Args, out: &Path) -> PathBuf {
+    a.path("account").unwrap_or_else(|| out.join(payload::ACCOUNT))
+}
+
+/// `account --out DIR [--account FILE] --user NAME [--full-name TEXT] --password-stdin`: see [`payload::credentials`]; `build --account-ready` then needs no password.
 pub fn account(a: &Args) -> Result<()> {
     let out = a.path("out").context("--out is required")?;
     let mut password = String::new();
     std::io::stdin().read_line(&mut password).context("reading the password")?;
-    match payload::credentials(&out.join(payload::ACCOUNT), a.opt("user").unwrap_or("anathema"), a.opt("full-name").unwrap_or(""), password.trim_end_matches(['\r', '\n']), false) {
+    match payload::credentials(&account_file(a, &out), a.opt("user").unwrap_or("anathema"), a.opt("full-name").unwrap_or(""), password.trim_end_matches(['\r', '\n']), false) {
         Ok(_) => Ok(()),
         Err(e) => fail("args", format!("{e:#}"), ""),
     }
@@ -290,12 +295,12 @@ pub fn run(a: &Args) -> Result<()> {
     }
     let password = password.trim_end_matches(['\r', '\n']);
     let user = a.opt("user").unwrap_or("anathema");
-    let account_file = ctx.out.join(payload::ACCOUNT);
+    let account_file = account_file(a, &ctx.out);
     // --full-name: what the login window and the system call the person ("Ada Lovelace"); default: the account name
     // --account-ready: `account` made it earlier, nobody has the password any more
     let stored = || match payload::stored_account(&account_file) {
         Some(a) => Ok(a),
-        None => fail("account", "the account in the build folder is missing or damaged", "enter the account again"),
+        None => fail("account", "the stored account is missing or damaged", "enter the account again"),
     };
     if ready {
         // said now, not after the hours before it is needed

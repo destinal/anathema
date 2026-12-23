@@ -1,5 +1,6 @@
 //! What an unfinished installation writes down about itself, so that it can be carried on after the PC was off: which
-//! drive, which table, which installer, what was chosen and how far it got. Never the password.
+//! drive, which table, which installer, what was chosen and how far it got. Never a password, nor
+//! anything made from one.
 //!
 //! It lies in the last megabyte of the build area, behind the file system in it: reading it needs no mount and writes
 //! nothing. Two slots are written in turn, each with its own checksum, so a write that is cut short leaves the one before.
@@ -40,7 +41,7 @@ pub struct Record {
     pub keyboard: String,
     pub user: String,
     pub full_name: String,
-    /// the account is stored in the build area, in the form macOS keeps it
+    /// the account was entered: its names are above, its password is asked for again
     pub account: bool,
     /// the finished stages and the seconds each took
     pub done: Vec<(String, f64)>,

@@ -33,8 +33,8 @@ const USAGE: &str = "usage: anathema-core <command>
   check
   disks
   fetch --accept-license [--license-sha256 HEX] [--cache DIR] [--full] [--lazy] [--media PATH]
-  account --out DIR --user NAME [--full-name TEXT] --password-stdin   (then: build --account-ready, without the password)
-  build --cache DIR --out DIR --password-stdin|--account-ready [--assets DIR] [--source PKG|URL] [--aot all|minimal|none] [--aot-backend cranelift|c] [--aot-glue clang|cranelift] [--aot-from DIR] [--jobs N] [--size BYTES] [--user NAME] [--full-name TEXT] [--test-autologin] [--allow-dev-rt] [--installed] [--keep-store] [--aot-during-extract] [--target PARTITION [--target-reserve BYTES] [--store target]] [--gpu]
+  account --out DIR [--account FILE] --user NAME [--full-name TEXT] --password-stdin   (then: build --account-ready, without the password)
+  build --cache DIR --out DIR --password-stdin|--account-ready [--account FILE] [--assets DIR] [--source PKG|URL] [--aot all|minimal|none] [--aot-backend cranelift|c] [--aot-glue clang|cranelift] [--aot-from DIR] [--jobs N] [--size BYTES] [--user NAME] [--full-name TEXT] [--test-autologin] [--allow-dev-rt] [--installed] [--keep-store] [--aot-during-extract] [--target PARTITION [--target-reserve BYTES] [--store target]] [--gpu]
   write-stick --disk image:PATH --confirm image:PATH --out DIR
   report [--out DIR] [--esp MOUNTPOINT] [--zip FILE]
   licenses                the third party notices (ship them as LICENSES/THIRD_PARTY.txt with this program)

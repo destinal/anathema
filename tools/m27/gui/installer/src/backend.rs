@@ -3,6 +3,7 @@
 
 use crate::core::{self, CoreEvent, Running};
 use crate::eta::{self, Estimator};
+use crate::record::{Record, FORMAT};
 use crate::model::*;
 use crate::platform::{DriveError, JoinError, Platform, Target};
 use sha2::{Digest, Sha256};
@@ -30,8 +31,32 @@ pub enum Cmd {
     InstallAccount(Account),
     /// after a failure: carry on from the stage that failed
     InstallRetry,
+    /// Carry on with the unfinished installation on this drive (`State::unfinished` has its record). The account's password
+    /// is asked for once more: nothing of it is on the drive.
+    CarryOn(Disk, String),
     InstallStop,
     Power { off: bool },
+}
+
+/// The account on its way into the build area.
+#[derive(Default)]
+enum Given {
+    #[default]
+    Nothing,
+    /// typed, and the build area is not there yet
+    Typed(Account),
+    Storing,
+    /// as macOS stores it; nobody has the password any more
+    Stored,
+    Failed(String),
+}
+
+/// How an installation begins.
+enum Start {
+    New(Disk),
+    /// after a failure in this run of the installer
+    Again,
+    CarryOn(Disk, Record, u64),
 }
 
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -41,12 +66,16 @@ pub struct Shared {
     pub platform: Arc<dyn Platform>,
     wake: Waker,
     t0: Instant,
-    account: Mutex<Option<Account>>,
+    account: Mutex<Given>,
     account_cv: Condvar,
     stop: AtomicBool,
     /// the PC is being switched off or restarted: what is under way ends, and the drive keeps what is on it
     leaving: AtomicBool,
     core: Running,
+    /// the engine while it stores the account, beside the download
+    storing: Running,
+    /// what the installation under way has written down about itself, and the counter of that write
+    record: Mutex<Option<(Record, u64)>>,
     target: Mutex<Option<Target>>,
     licence_sha: Mutex<String>,
     macos_size: Mutex<Option<u64>>,
@@ -132,11 +161,13 @@ impl Backend {
             platform,
             wake,
             t0: Instant::now(),
-            account: Mutex::new(None),
+            account: Mutex::default(),
             account_cv: Condvar::new(),
             stop: AtomicBool::new(false),
             leaving: AtomicBool::new(false),
             core: Running::default(),
+            storing: Running::default(),
+            record: Mutex::new(None),
             target: Mutex::new(None),
             licence_sha: Mutex::new(String::new()),
             macos_size: Mutex::new(None),
@@ -179,7 +210,7 @@ impl Backend {
             for cmd in rx {
                 let sh = s2.clone();
                 let name = match &cmd {
-                    Cmd::InstallStart { .. } | Cmd::InstallRetry => "install",
+                    Cmd::InstallStart { .. } | Cmd::InstallRetry | Cmd::CarryOn(..) => "install",
                     _ => "worker",
                 };
                 let _ = std::thread::Builder::new().name(name.into()).spawn(move || run(&sh, cmd));
@@ -237,32 +268,33 @@ fn run(sh: &Arc<Shared>, cmd: Cmd) {
         Cmd::HwCheck => guarded(&sh.busy_hw, || hw_check(sh)),
         Cmd::LicenceFetch => guarded(&sh.busy_licence, || licence_fetch(sh)),
         Cmd::Disks => {
-            let d = sh.platform.disks();
-            sh.set(|s| {
-                s.disks = d;
-                s.disks_loaded = true;
-            });
+            look_at_disks(sh);
         }
         Cmd::InstallStart { disk, licence_sha256, macos, place } => guarded(&sh.busy_install, || {
             *sh.licence_sha.lock().unwrap() = licence_sha256;
             *sh.macos_size.lock().unwrap() = macos;
             sh.set(|s| s.install.place = place);
-            install(sh, Some(disk));
+            install(sh, Start::New(disk));
         }),
+        Cmd::CarryOn(disk, password) => {
+            sh.secret(&password);
+            guarded(&sh.busy_install, || carry_on(sh, disk, password))
+        }
         Cmd::EraseUnfinished(disk) => guarded(&sh.busy_install, || erase_unfinished(sh, disk)),
-        Cmd::InstallRetry => guarded(&sh.busy_install, || install(sh, None)),
+        Cmd::InstallRetry => guarded(&sh.busy_install, || install(sh, Start::Again)),
         Cmd::InstallAccount(a) => {
             sh.secret(&a.password);
             sh.set(|s| {
                 s.install.user = a.user.clone();
                 s.install.full_name = a.full_name.clone();
             });
-            *sh.account.lock().unwrap() = Some(a);
-            sh.account_cv.notify_all();
+            *sh.account.lock().unwrap() = Given::Typed(a);
+            store_account(sh);
         }
         Cmd::InstallStop => {
             sh.stop.store(true, Ordering::SeqCst);
             sh.core.stop();
+            sh.storing.stop();
             sh.account_cv.notify_all();
             // nothing is running (a failure is on the screen): tear down here
             if !sh.busy_install.load(Ordering::SeqCst) {
@@ -276,6 +308,7 @@ fn run(sh: &Arc<Shared>, cmd: Cmd) {
             sh.leaving.store(true, Ordering::SeqCst);
             sh.stop.store(true, Ordering::SeqCst);
             sh.core.stop();
+            sh.storing.stop();
             sh.account_cv.notify_all();
             let t = Instant::now();
             while sh.busy_install.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(60) {
@@ -289,6 +322,84 @@ fn run(sh: &Arc<Shared>, cmd: Cmd) {
                 save_log(sh, "poweroff");
             }
             sh.platform.power(off);
+        }
+    }
+}
+
+/// The drives, and what the unfinished installations among them say about themselves.
+fn look_at_disks(sh: &Shared) {
+    let d = sh.platform.disks();
+    let found: Vec<_> = d.iter().filter(|d| d.unfinished_parts().is_some() && matches!(d.refusal, None | Some(Refusal::InUse))).map(|d| (d.key(), sh.platform.unfinished(d).map(|r| r.0))).collect();
+    let news = sh.set(|s| {
+        s.disks = d;
+        s.disks_loaded = true;
+        let news = s.unfinished != found;
+        s.unfinished = found.clone();
+        news
+    });
+    for (_, r) in found.iter().filter(|_| news) {
+        match r {
+            Ok(r) => sh.log("info", format!("an unfinished installation on {} can be carried on: at \"{}\", attempt {}, {} stages done", r.model, r.at, r.tries, r.done.len())),
+            Err(w) => sh.log("info", format!("an unfinished installation cannot be carried on: {w:?}")),
+        }
+    }
+}
+
+/// The account as macOS stores it: in RAM, never on the drive. An unfinished drive must hold nothing a password could be
+/// tried against.
+fn account_file(sh: &Shared) -> String {
+    sh.platform.temp_dir().join("account/account.json").display().to_string()
+}
+
+/// The password becomes what macOS stores, in the engine, and is forgotten here.
+fn store_account(sh: &Arc<Shared>) {
+    let Some(target) = sh.target.lock().unwrap().clone() else { return };
+    let a = {
+        let mut g = sh.account.lock().unwrap();
+        match std::mem::replace(&mut *g, Given::Storing) {
+            Given::Typed(a) => a,
+            other => {
+                *g = other;
+                return;
+            }
+        }
+    };
+    let args = ["account", "--out", &target.work.join("out").display().to_string(), "--account", &account_file(sh), "--user", &a.user, "--full-name", &a.full_name, "--password-stdin"].map(String::from);
+    let mut error = None;
+    let r = core::run(&sh.platform.core(), &args, Some(&a.password), &sh.storing, &|l| sh.raw_event(l), &mut |e| match e {
+        CoreEvent::Error { text, .. } => error = Some(text),
+        CoreEvent::Log { text, .. } | CoreEvent::Text(text) => sh.core_log("info", text),
+        _ => {}
+    });
+    let done = match (r, error) {
+        (Ok(0), _) => {
+            sh.log("info", "the account is kept in RAM in the form macOS stores it; the password was dropped");
+            keep_record(sh, |r| {
+                (r.user, r.full_name, r.keyboard, r.account) = (a.user.clone(), a.full_name.clone(), a.keyboard.clone(), true);
+            });
+            Given::Stored
+        }
+        (_, Some(e)) | (Err(e), None) => Given::Failed(e),
+        (Ok(c), None) => Given::Failed(format!("the engine stopped with exit code {c}")),
+    };
+    *sh.account.lock().unwrap() = done;
+    // from here on it is nowhere, so there is nothing left to cut out of the log either
+    sh.secrets.lock().unwrap().retain(|s| *s != a.password);
+    sh.account_cv.notify_all();
+}
+
+/// Changes the record of the installation under way and puts it on the drive. Without it the installation still goes
+/// on; it only could not be carried on after a cut.
+fn keep_record(sh: &Shared, change: impl FnOnce(&mut Record)) {
+    let Some(target) = sh.target.lock().unwrap().clone() else { return };
+    let mut held = sh.record.lock().unwrap();
+    let Some((r, counter)) = held.as_mut() else { return };
+    let before = r.clone();
+    change(r);
+    if *r != before || *counter == 0 {
+        *counter += 1;
+        if let Err(e) = sh.platform.write_record(&target, r, *counter) {
+            sh.log("warn", format!("how far the installation got could not be written down: {e}"));
         }
     }
 }
@@ -764,6 +875,7 @@ impl Run<'_> {
                 self.started.lock().unwrap()[i] = Some(self.sh.work_time());
             }
         });
+        keep_record(self.sh, |r| r.reached(id));
     }
     fn end(&self, id: &str) {
         let i = Self::index(id);
@@ -782,6 +894,12 @@ impl Run<'_> {
             Some(st.secs)
         });
         if let Some(secs) = secs {
+            // (the last stage is over when its partition table is written: then there is nothing to carry on)
+            keep_record(self.sh, |r| {
+                if !r.done.iter().any(|d| d.0 == id) {
+                    r.done.push((id.to_string(), secs));
+                }
+            });
             self.est.lock().unwrap().finished(i, secs);
             self.sh.log("info", format!("stage done: {} in {}", eta::STAGES[i].title, exact_duration(secs)));
         }
@@ -923,11 +1041,57 @@ fn fresh_stages(from_drive: bool) -> Vec<Stage> {
     eta::STAGES.iter().map(|s| Stage { id: s.id, title: title(s), state: StageState::Pending, done: 0, total: 0, unit: String::new(), rate: None, secs: 0.0, left: 0.0, note: String::new() }).collect()
 }
 
-/// `disk` is Some for a new installation and None to carry on after a failure.
-fn install(sh: &Arc<Shared>, disk: Option<Disk>) {
+/// Takes up what `State::unfinished` offers. The record is read once more: what is on the screen may be old.
+fn carry_on(sh: &Arc<Shared>, disk: Disk, password: String) {
+    match sh.platform.unfinished(&disk) {
+        Ok((r, counter)) => {
+            *sh.account.lock().unwrap() = if r.account { Given::Typed(Account { user: r.user.clone(), full_name: r.full_name.clone(), password, keyboard: r.keyboard.clone() }) } else { Given::Nothing };
+            install(sh, Start::CarryOn(disk, r, counter))
+        }
+        Err(w) => {
+            sh.log("warn", format!("the unfinished installation cannot be carried on: {w:?}"));
+            look_at_disks(sh);
+        }
+    }
+}
+
+fn install(sh: &Arc<Shared>, start: Start) {
     sh.stop.store(false, Ordering::SeqCst);
-    let resume = disk.is_none() && sh.target.lock().unwrap().is_some();
-    let Some(disk) = disk.or_else(|| sh.state.lock().unwrap().install.disk.clone()) else { return };
+    let known = sh.state.lock().unwrap().install.disk.clone();
+    // An installation that exists is never begun anew by "Try again": without its target it is carried on from the drive.
+    let start = match (start, known) {
+        (Start::Again, Some(d)) if sh.target.lock().unwrap().is_none() => match sh.record.lock().unwrap().clone() {
+            Some((r, counter)) => Start::CarryOn(d, r, counter),
+            None => Start::New(d),
+        },
+        (s, _) => s,
+    };
+    let disk = match &start {
+        Start::New(d) | Start::CarryOn(d, ..) => Some(d.clone()),
+        Start::Again => sh.state.lock().unwrap().install.disk.clone(),
+    };
+    let Some(disk) = disk else { return };
+    let resume = matches!(start, Start::Again);
+    match &start {
+        Start::New(_) => {
+            *sh.record.lock().unwrap() = None;
+            let mut a = sh.account.lock().unwrap();
+            if !matches!(*a, Given::Typed(_)) {
+                *a = Given::Nothing;
+            }
+        }
+        Start::Again => {
+            keep_record(sh, Record::again);
+            let mut a = sh.account.lock().unwrap();
+            if matches!(*a, Given::Failed(_)) {
+                *a = Given::Nothing;
+            }
+        }
+        Start::CarryOn(_, r, counter) => {
+            *sh.record.lock().unwrap() = Some((r.clone(), *counter));
+            *sh.licence_sha.lock().unwrap() = r.license.clone();
+        }
+    }
     let (_, cpus, _) = sh.platform.machine();
     sh.set(|s| {
         let from_drive = s.media.is_some();
@@ -941,6 +1105,15 @@ fn install(sh: &Arc<Shared>, disk: Option<Disk>) {
             i.elapsed = 0.0;
             i.fraction = 0.0;
         }
+        if let Start::CarryOn(_, r, _) = &start {
+            (i.place, i.user, i.full_name) = (r.place.clone(), r.user.clone(), r.full_name.clone());
+            for (id, secs) in &r.done {
+                if let Some(st) = i.stages.iter_mut().find(|st| st.id == id) {
+                    (st.state, st.secs) = (StageState::Done, *secs);
+                    i.elapsed += secs;
+                }
+            }
+        }
         i.phase = Phase::Running;
         i.failure = None;
         i.disk = Some(disk.clone());
@@ -951,7 +1124,7 @@ fn install(sh: &Arc<Shared>, disk: Option<Disk>) {
     let result = std::thread::scope(|scope| {
         scope.spawn(|| ticker(&run, &done));
         scope.spawn(|| keep_log(sh, &done));
-        let r = install_steps(&run, &disk, resume);
+        let r = install_steps(&run, &start, &disk);
         done.store(true, Ordering::SeqCst);
         r
     });
@@ -976,12 +1149,14 @@ fn install(sh: &Arc<Shared>, disk: Option<Disk>) {
         Err(stage) => {
             let (code, text, hint) = run.last_error.lock().unwrap().take().unwrap_or_else(|| ("unknown".into(), "the installation stopped".into(), String::new()));
             sh.log("error", format!("installation failed in \"{stage}\": {text}"));
+            let keeps_failing = sh.record.lock().unwrap().as_ref().is_some_and(|r| r.0.keeps_failing());
             sh.set(|s| {
                 let erased = s.written.contains(&disk.key());
                 for st in s.install.stages.iter_mut().filter(|st| st.state == StageState::Active) {
                     st.state = StageState::Failed;
                 }
                 s.install.phase = Phase::Failed;
+                s.install.keeps_failing = keeps_failing;
                 s.install.waiting_for_account = false;
                 s.install.failure = Some(Failure { stage, code, text, hint, disk_erased: erased });
             });
@@ -1007,7 +1182,7 @@ fn writing<T>(sh: &Arc<Shared>, disk: &Disk, f: impl FnOnce() -> Result<T, Drive
     r
 }
 
-fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
+fn install_steps(run: &Run, start: &Start, disk: &Disk) -> Result<(), String> {
     let sh = run.sh;
     let stopped = || sh.stop.load(Ordering::SeqCst);
     let fail = |stage: &str, text: String, hint: &str| -> String {
@@ -1017,8 +1192,20 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
     let note = |t: &str| sh.log("info", t.to_string());
 
     // 1. the disk. It is looked at again here, at the last moment: it must still be the one that was chosen.
-    let target = if resume {
+    let target = if let Start::Again = start {
         sh.target.lock().unwrap().clone().unwrap()
+    } else if let Start::CarryOn(_, r, _) = start {
+        for (id, secs) in &r.done {
+            if let Some(i) = eta::STAGES.iter().position(|s| s.id == id) {
+                run.est.lock().unwrap().finished(i, *secs);
+            }
+        }
+        sh.log("info", format!("carrying on with the unfinished installation on {} at \"{}\"", disk.model, r.at));
+        let t = sh.platform.reopen_target(disk, r, &note).map_err(|e| fail("carry-on", format!("The unfinished installation could not be opened: {e}."), "Nothing on the drive was changed."))?;
+        *sh.target.lock().unwrap() = Some(t.clone());
+        keep_record(sh, Record::again);
+        store_account(sh);
+        t
     } else {
         run.begin("prepare");
         let now = sh.platform.disks();
@@ -1047,11 +1234,20 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
             fail("prepare", format!("The drive could not be prepared: {}.", e.text), if written { "The drive may already have been erased." } else { "" })
         })?;
         *sh.target.lock().unwrap() = Some(t.clone());
+        let v = sh.platform.versions();
+        let license = sh.licence_sha.lock().unwrap().clone();
+        *sh.record.lock().unwrap() = Some((Record { format: FORMAT, installer: v.id(), macos_build: BUILD.into(), serial: disk.serial.clone(), model: disk.model.clone(), size: disk.size, tables: vec![t.tables[0].clone()], unique: t.unique, numbers: t.numbers, layout, place, license, keyboard: String::new(), user: String::new(), full_name: String::new(), account: false, done: vec![], at: "prepare".into(), tries: 1, finishing: false }, 0));
         run.end("prepare");
+        store_account(sh);
         t
     };
     if stopped() {
         return Err("prepare".into());
+    }
+    if sh.record.lock().unwrap().as_ref().is_some_and(|r| r.0.finishing) {
+        // everything is on the drive and was checked: only the last step is missing
+        run.begin("write");
+        return finish(run, &target, &fail);
     }
     let cache = target.work.join("cache").display().to_string();
     let out = target.work.join("out");
@@ -1066,21 +1262,22 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
     }
 
     // 3. the account
-    let account = {
+    {
         let mut a = sh.account.lock().unwrap();
-        if a.is_none() {
+        if matches!(*a, Given::Nothing) {
             sh.set(|s| s.install.waiting_for_account = true);
             sh.log("info", "macOS is here; waiting for the account details");
         }
-        while a.is_none() && !stopped() {
+        while matches!(*a, Given::Nothing | Given::Typed(_) | Given::Storing) && !stopped() {
             a = sh.account_cv.wait_timeout(a, Duration::from_millis(500)).unwrap().0;
         }
         sh.set(|s| s.install.waiting_for_account = false);
-        match a.clone() {
-            Some(a) => a,
-            None => return Err("account".into()),
+        match &*a {
+            Given::Stored => {}
+            Given::Failed(e) => return Err(fail("account", format!("The account could not be stored: {e}."), "Try again, and enter the account once more.")),
+            _ => return Err("account".into()),
         }
-    };
+    }
 
     // 4. the build
     let (_, cpus, _) = sh.platform.machine();
@@ -1111,18 +1308,16 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
         Some(dev) => build.extend(["--target".to_string(), dev.display().to_string(), "--store".into(), "target".into(), "--target-reserve".into(), target.layout.scratch.to_string()]),
         None => build.extend(["--size".to_string(), target.layout.macos.to_string()]),
     }
-    build.extend(["--installed".to_string(), "--aot".into(), "all".into(), "--jobs".into(), jobs.to_string(), "--user".into(), account.user.clone(), "--password-stdin".into()]);
+    build.extend(["--installed".to_string(), "--aot".into(), "all".into(), "--jobs".into(), jobs.to_string(), "--account-ready".into(), "--account".into(), account_file(sh)]);
     if !cmd.build_flags.is_empty() {
         sh.log("warn", format!("test image: the core is run with {}", cmd.build_flags.join(" ")));
         build.extend(cmd.build_flags.iter().cloned());
     }
-    if !account.full_name.is_empty() {
-        build.extend(["--full-name".to_string(), account.full_name.clone()]);
+    let keyboard = sh.record.lock().unwrap().as_ref().map(|r| r.0.keyboard.clone()).unwrap_or_default();
+    if !keyboard.is_empty() {
+        build.extend(["--keyboard".to_string(), keyboard]);
     }
-    if !account.keyboard.is_empty() {
-        build.extend(["--keyboard".to_string(), account.keyboard.clone()]);
-    }
-    run.core(build, Some(&account.password), "unpack").map_err(|()| {
+    run.core(build, None, "unpack").map_err(|()| {
         sh.state.lock().unwrap().install.stages.iter().find(|s| s.state == StageState::Active).map(|s| s.id.to_string()).unwrap_or_else(|| "build".into())
     })?;
     if stopped() {
@@ -1132,7 +1327,16 @@ fn install_steps(run: &Run, disk: &Disk, resume: bool) -> Result<(), String> {
     // 5. onto the disk
     run.begin("write");
     sh.platform.write_system(&target, &out, &|done, total| run.progress("write", done, total, "bytes"), &note).map_err(|e| fail("write", format!("Writing macOS to the drive failed: {e}."), "The drive may be faulty."))?;
-    teardown_ok(sh, &target).map_err(|e| fail("write", format!("The drive could not be finished: {e}."), ""))?;
+    // from here on neither the account nor who it is for is needed
+    keep_record(sh, |r| {
+        (r.finishing, r.tables) = (true, target.tables.to_vec());
+        (r.user, r.full_name, r.account) = (String::new(), String::new(), false);
+    });
+    finish(run, &target, &fail)
+}
+
+fn finish(run: &Run, target: &Target, fail: &dyn Fn(&str, String, &str) -> String) -> Result<(), String> {
+    teardown_ok(run.sh, target).map_err(|e| fail("write", format!("The drive could not be finished: {e}."), ""))?;
     run.end("write");
     Ok(())
 }
@@ -1168,19 +1372,13 @@ fn erase_unfinished(sh: &Arc<Shared>, disk: Disk) {
     let note = |t: &str| sh.log("info", t.to_string());
     match writing(sh, &disk, || sh.platform.erase_unfinished(&disk, &note)).map_err(|e| e.text) {
         Ok(()) => {
-            let d = sh.platform.disks();
-            sh.set(|s| {
-                s.disks = d;
-                s.start_over = StartOver::Done(disk.id.clone());
-            });
+            look_at_disks(sh);
+            sh.set(|s| s.start_over = StartOver::Done(disk.id.clone()));
         }
         Err(e) => {
             sh.log("error", format!("erasing the unfinished installation failed: {e}"));
-            let d = sh.platform.disks();
-            sh.set(|s| {
-                s.disks = d;
-                s.start_over = StartOver::Failed(disk.id.clone(), e);
-            });
+            look_at_disks(sh);
+            sh.set(|s| s.start_over = StartOver::Failed(disk.id.clone(), e));
         }
     }
 }
@@ -1190,7 +1388,12 @@ fn teardown_ok(sh: &Arc<Shared>, target: &Target) -> Result<(), String> {
     let r = sh.platform.finish_target(target, true, &note);
     let entry = sh.platform.boot_entry();
     sh.set(|s| s.install.boot_entry = entry);
-    *sh.target.lock().unwrap() = None;
+    // after a failure here everything is still on the drive: "Try again" does only this step again
+    if r.is_ok() {
+        *sh.target.lock().unwrap() = None;
+        *sh.record.lock().unwrap() = None;
+        let _ = std::fs::remove_file(account_file(sh));
+    }
     r
 }
 
@@ -1198,6 +1401,8 @@ fn teardown_ok(sh: &Arc<Shared>, target: &Target) -> Result<(), String> {
 /// stays erased and unbootable.
 fn teardown(sh: &Arc<Shared>, ok: bool) {
     let Some(t) = sh.target.lock().unwrap().take() else { return };
+    *sh.record.lock().unwrap() = None;
+    let _ = std::fs::remove_file(account_file(sh));
     let note = |t: &str| sh.log("info", t.to_string());
     if let Err(e) = sh.platform.finish_target(&t, ok, &note) {
         sh.log("warn", format!("cleaning up the disk: {e}"));

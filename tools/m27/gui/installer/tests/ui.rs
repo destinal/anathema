@@ -178,6 +178,76 @@ fn switching_the_pc_off_keeps_an_unfinished_installation_and_stop_does_not() {
     }
 }
 
+/// The PC goes off in the middle of the build, is started again, and the installation goes on: nothing is erased a second
+/// time, nothing is asked, and the password was never kept.
+#[test]
+fn an_unfinished_installation_is_carried_on_after_the_pc_was_off() {
+    let mut st = stage("speed=60");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    st.wait("the unpacking", |s| s.install.stages.iter().any(|x| x.id == "unpack" && x.state == StageState::Active)).unwrap();
+    st.app.backend.send(Cmd::Power { off: true });
+    for _ in 0..600 {
+        if st.sim.power_request().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // nothing on the drive says what the password is, nor could one be tried against it
+    let mut files = vec![st.sim.work_dir()];
+    let mut seen = 0;
+    while let Some(p) = files.pop() {
+        if p.is_dir() {
+            files.extend(std::fs::read_dir(&p).unwrap().flatten().map(|e| e.path()));
+        } else {
+            let text = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned();
+            assert!(!text.contains("FAKEHASH") && !text.contains(PASSWORD), "{p:?}");
+            seen += 1;
+        }
+    }
+    let kept = serde_json::to_string(&st.sim.record.lock().unwrap().as_ref().unwrap().0).unwrap();
+    assert!(kept.contains("\"user\"") && !kept.contains(PASSWORD) && !kept.contains("FAKEHASH"), "{seen} files, {kept}");
+    // the next start: another installer on the same PC
+    let again = anathema_installer::backend::Backend::new(st.sim.clone(), std::sync::Arc::new(|| {}));
+    let wait = |what: &str, f: &dyn Fn(&State) -> bool| {
+        for _ in 0..1200 {
+            if again.state(f) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("{what}: {:?}", again.state(|s| (s.unfinished.clone(), s.install.phase, s.install.failure.clone())));
+    };
+    again.send(Cmd::Disks);
+    wait("the record", &|s| s.unfinished.len() == 1);
+    let (disk, r) = again.state(|s| (s.disks.iter().find(|d| d.key() == s.unfinished[0].0).unwrap().clone(), s.unfinished[0].1.clone().unwrap()));
+    assert!(r.account && !r.finishing && r.tries == 1 && r.at == "unpack", "{r:?}");
+    assert_eq!(r.done.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["prepare", "download"]);
+    again.send(Cmd::CarryOn(disk, PASSWORD.into()));
+    wait("the end", &|s| s.install.phase != Phase::Idle && s.install.phase != Phase::Running);
+    again.state(|s| {
+        assert_eq!(s.install.phase, Phase::Done, "{:?}", s.install.failure);
+        assert!(s.install.stages.iter().all(|x| x.state == StageState::Done));
+    });
+    assert_eq!(st.sim.erased.load(Ordering::SeqCst), 1);
+    assert!(st.sim.record.lock().unwrap().is_none() && !st.sim.build_area_is_there());
+}
+
+/// The third failure in the same stage changes what is suggested; "Try again" never erases the drive a second time.
+#[test]
+fn three_failures_in_the_same_stage_suggest_starting_over() {
+    let mut st = stage("speed=900,fail=aot");
+    to_disk_screen(&mut st);
+    confirm_and_fill_account(&mut st);
+    for attempt in 1..=3 {
+        st.wait("the failure", |s| s.install.phase == Phase::Failed).unwrap();
+        assert_eq!(st.app.backend.state(|s| s.install.keeps_failing), attempt == 3, "attempt {attempt}");
+        st.app.backend.send(Cmd::InstallRetry);
+        st.wait("the next attempt", |s| s.install.phase == Phase::Running).unwrap();
+    }
+    assert_eq!(st.sim.erased.load(Ordering::SeqCst), 1);
+}
+
 /// Everything the installer says about whether the drive was erased, on every screen that says it.
 fn said_about_the_drive(st: &Stage) -> Vec<String> {
     let f = st.app.snap.install.failure.clone();

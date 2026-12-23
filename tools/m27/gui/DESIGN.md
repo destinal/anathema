@@ -169,7 +169,7 @@ Kept from the text installer:
 - The licence is shown in full and accepted by the user's own click; its SHA-256 is passed to the download
   (`--license-sha256`), which refuses a licence that changed. Nothing accepts it for them: in automated tests
   the debug client clicks Agree only when the digest equals the one the owner accepted for 26C62.
-- The build area is encrypted with a key that is destroyed at the end.
+- The build area is not encrypted, so an interrupted installation can be carried on. Nothing personal goes into it: the account’s password and its hash stay in RAM, and “Carry on” asks for the password once more.
 
 Changed, as the owner asked:
 

@@ -266,8 +266,8 @@ fn dict<const N: usize>(kv: [(&str, Value); N]) -> Value {
     Value::Dictionary(kv.into_iter().map(|(k, v)| (k.to_string(), v)).collect::<Dictionary>())
 }
 
-/// Where a build folder keeps the login account: one small file of its own that nothing else is copied from or into, so
-/// it is the only thing to overwrite when an installation is over. Only the steps that put the account into the system read it.
+/// Where a build folder keeps the login account: one small file of its own that nothing else is copied from or into, and
+/// `--account` puts it elsewhere. Only the steps that put the account into the system read it.
 pub const ACCOUNT: &str = "account/account.json";
 
 /// Writes the login account into `file`: the name, the PBKDF2 blob loginwindow checks the password against and, only

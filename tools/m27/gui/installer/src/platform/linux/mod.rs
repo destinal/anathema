@@ -265,6 +265,17 @@ impl Platform for Linux {
     fn erase_unfinished(&self, disk: &Disk, note: Note) -> Result<(), DriveError> {
         target::erase_unfinished(disk, note)
     }
+    fn unfinished(&self, disk: &Disk) -> Result<(Record, u64), Why> {
+        let (r, counter, table) = target::read_record(disk).ok_or(Why::NoRecord)?;
+        r.check(disk, &table, &self.versions().id(), BUILD)?;
+        Ok((r, counter))
+    }
+    fn write_record(&self, target: &Target, record: &Record, counter: u64) -> Result<(), String> {
+        target::write_record(target, record, counter)
+    }
+    fn reopen_target(&self, disk: &Disk, record: &Record, note: Note) -> Result<Target, String> {
+        target::reopen(disk, record, &self.versions().id(), note)
+    }
     fn save_log(&self, reason: &str, text: &str) -> Result<String, String> {
         target::save_log(reason, text)
     }

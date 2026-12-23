@@ -944,7 +944,8 @@ impl App {
         }
         if !self.account_sent {
             self.account_sent = true;
-            self.backend.send(Cmd::InstallAccount(Account { full_name: self.full_name.trim().to_string(), user: self.user.clone(), password: self.password.clone(), keyboard: self.layout_id.clone() }));
+            self.backend.send(Cmd::InstallAccount(Account { full_name: self.full_name.trim().to_string(), user: self.user.clone(), password: std::mem::take(&mut self.password), keyboard: self.layout_id.clone() }));
+            self.password2.clear();
         }
         self.go(Screen::Install);
     }
