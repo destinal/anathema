@@ -178,6 +178,96 @@ static id<MTLTexture> mipped(MTLTextureType type, NSUInteger d, NSUInteger layer
 	return t;
 }
 
+// ASTC: random blocks (legal ones and error blocks) and one-colour ones, by the CPU, by blits from every kind of buffer, mip levels
+// whose size is no multiple of the block, parts of a texture. Read texel by texel
+static void astcBlocks(uint8_t *p, int n, uint32_t seed)
+{
+	uint32_t *w = (uint32_t *)p;
+	for (int i = 0; i < n * 4; i++) w[i] = seed = seed * 1664525u + 1013904223u, w[i] ^= w[i] >> 15;
+	for (int i = 0; i < n; i++) {
+		if (i % 4 == 1) w[i * 4] &= ~0x1800u; // one partition
+		if (i % 8 == 2) w[i * 4] = 0xfffffdfc, w[i * 4 + 1] = 0xffffffff; // one colour
+	}
+}
+static void astcRead(const char *part, id<MTLTexture> a, NSUInteger level, NSUInteger slice)
+{
+	id<MTLTexture> v = [a newTextureViewWithPixelFormat:a.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(level, 1) slices:NSMakeRange(slice, 1)];
+	id<MTLBuffer> o = buf(NULL, v.width * v.height * 16);
+	if (run1(kern(@"#include <metal_stdlib>\nusing namespace metal;\nkernel void f(texture2d<float> t [[texture(0)]], device float4 *o [[buffer(0)]], uint2 p "
+	              "[[thread_position_in_grid]]) { o[p.y * t.get_width() + p.x] = t.read(p); }", @"f"), MTLSizeMake(v.width, v.height, 1), @[ v ], @[], @[ o ]))
+		emit(part, "f32:0.002", o.contents, v.width * v.height * 16);
+}
+static void astcCases(void)
+{
+	static const struct { const char *n; MTLPixelFormat f; int w, h; } A[] = {
+		{"8x8", MTLPixelFormatASTC_8x8_LDR, 8, 8}, {"8x8.srgb", MTLPixelFormatASTC_8x8_sRGB, 8, 8}, {"4x4", MTLPixelFormatASTC_4x4_LDR, 4, 4}, {"4x4.srgb", MTLPixelFormatASTC_4x4_sRGB, 4, 4},
+		{"6x5", MTLPixelFormatASTC_6x5_LDR, 6, 5}, {"10x8", MTLPixelFormatASTC_10x8_LDR, 10, 8}, {"12x12.srgb", MTLPixelFormatASTC_12x12_sRGB, 12, 12}};
+	uint8_t bl[64 * 16];
+	for (int k = 0; k < 7; k++) {
+		if (!begin("astc.%s", A[k].n)) continue;
+		id<MTLTexture> a = tex(MTLTextureType2D, A[k].f, 4 * A[k].w, 4 * A[k].h, 1, 1, 1, 1, MTLTextureUsageShaderRead);
+		if (!a) { note(@"no texture"); continue; }
+		astcBlocks(bl, 16, 7 + k);
+		[a replaceRegion:MTLRegionMake2D(0, 0, a.width, a.height) mipmapLevel:0 withBytes:bl bytesPerRow:64];
+		astcRead("", a, 0, 0);
+	}
+	if (begin("astc.part")) { // two blocks in the middle, and the edge of a texture that ends inside a block
+		id<MTLTexture> a = tex(MTLTextureType2D, MTLPixelFormatASTC_8x8_LDR, 29, 21, 1, 1, 1, 1, MTLTextureUsageShaderRead);
+		if (a) {
+			astcBlocks(bl, 64, 99);
+			[a replaceRegion:MTLRegionMake2D(0, 0, 29, 21) mipmapLevel:0 withBytes:bl bytesPerRow:64];
+			[a replaceRegion:MTLRegionMake2D(8, 8, 16, 8) mipmapLevel:0 withBytes:bl + 512 bytesPerRow:32];
+			[a replaceRegion:MTLRegionMake2D(24, 16, 5, 5) mipmapLevel:0 withBytes:bl + 640 bytesPerRow:16];
+			astcRead("", a, 0, 0);
+		} else note(@"no texture");
+	}
+	for (int k = 0; k < 4; k++) { // from a shared, a private and a buffer a kernel writes, levels and cube faces; a copy of the texture
+		static const char *N[] = {"shared", "private", "gpu", "copy"};
+		if (!begin("astc.blit.%s", N[k])) continue;
+		id<MTLTexture> a = tex(MTLTextureTypeCube, MTLPixelFormatASTC_8x8_sRGB, 26, 26, 1, 1, 4, 1, MTLTextureUsageShaderRead), a2 = nil;
+		if (!a) { note(@"no texture"); continue; }
+		astcBlocks(bl, 64, 1234 + k);
+		id<MTLBuffer> src = buf(bl, sizeof bl), b = src;
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		if (k == 2) {
+			b = buf(NULL, sizeof bl);
+			id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+			[e setComputePipelineState:kern(@"#include <metal_stdlib>\nusing namespace metal;\nkernel void f(device const uint4 *a [[buffer(0)]], device uint4 *b [[buffer(1)]], uint i "
+			                                 "[[thread_position_in_grid]]) { b[i] = a[i]; }", @"f")];
+			[e setBuffer:src offset:0 atIndex:0];
+			[e setBuffer:b offset:0 atIndex:1];
+			[e dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+			[e endEncoding];
+		}
+		id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+		if (k == 1) {
+			b = [dev newBufferWithLength:sizeof bl options:MTLResourceStorageModePrivate];
+			[e copyFromBuffer:src sourceOffset:0 toBuffer:b destinationOffset:0 size:sizeof bl];
+		}
+		NSUInteger off = 0;
+		for (NSUInteger l = 0; l < 4; l++) { // 26, 13, 6, 3 texels: 4, 2, 1, 1 blocks a side
+			NSUInteger w = 26 >> l, n = (w + 7) / 8;
+			for (NSUInteger s = 0; s < 6; s += 5) {
+				[e copyFromBuffer:b sourceOffset:off sourceBytesPerRow:n * 16 sourceBytesPerImage:n * n * 16 sourceSize:MTLSizeMake(w, w, 1) toTexture:a destinationSlice:s destinationLevel:l
+				    destinationOrigin:MTLOriginMake(0, 0, 0)];
+				off += n * n * 16;
+			}
+		}
+		if (k == 3) {
+			a2 = tex(MTLTextureTypeCube, MTLPixelFormatASTC_8x8_sRGB, 26, 26, 1, 1, 4, 1, MTLTextureUsageShaderRead);
+			for (NSUInteger s = 0; s < 6; s += 5)
+				[e copyFromTexture:a sourceSlice:s sourceLevel:0 toTexture:a2 destinationSlice:s destinationLevel:0 sliceCount:1 levelCount:4];
+		}
+		[e endEncoding];
+		if (!finish(cb)) continue;
+		for (NSUInteger l = 0; l < 4; l++) {
+			char p[16];
+			snprintf(p, sizeof p, "0.%lu", (unsigned long)l), astcRead(p, a2 ?: a, l, 0);
+			snprintf(p, sizeof p, "5.%lu", (unsigned long)l), astcRead(p, a2 ?: a, l, 5);
+		}
+	}
+}
+
 static void samplers(void)
 {
 	id<MTLTexture> t = mipped(MTLTextureType2D, 1, 1);
@@ -250,22 +340,7 @@ static void samplers(void)
 			if (run1(kern(kSrc, g ? @"ga_f" : @"sm_off"), MTLSizeMake(64, 1, 1), @[ one ], @[ s ], @[ o, buf(pc, sizeof pc) ]))
 				emit("", g ? "f32:1e-4" : fl ? "f32:40" : "f32:0.05", o.contents, g ? 64 * 64 : 1024);
 		}
-	for (int k = 0; k < 3; k++) { // ASTC: blocks of one colour (void extent), where the device has it (not on Intel Macs)
-		static const struct { const char *n; MTLPixelFormat f; int w; } A[] = {{"8x8", MTLPixelFormatASTC_8x8_LDR, 8}, {"8x8.srgb", MTLPixelFormatASTC_8x8_sRGB, 8}, {"4x4", MTLPixelFormatASTC_4x4_LDR, 4}};
-		if (!begin("astc.%s", A[k].n)) continue;
-		if (![dev supportsFamily:MTLGPUFamilyApple2]) { note(@"no ASTC"); continue; }
-		id<MTLTexture> a = [dev newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:A[k].f width:2 * A[k].w height:2 * A[k].w mipmapped:NO]];
-		if (!a) { note(@"no texture"); continue; }
-		uint8_t bl[64];
-		for (int i = 0; i < 4; i++) {
-			uint16_t col[4] = {(uint16_t)(i * 0x5555), 0x4000, (uint16_t)(0xffff - i * 0x3333), (uint16_t)(0xffff - i * 0x1111)};
-			memset(bl + i * 16, 0xff, 8);
-			bl[i * 16] = 0xfc, bl[i * 16 + 1] = 0xfd;
-			memcpy(bl + i * 16 + 8, col, 8);
-		}
-		[a replaceRegion:MTLRegionMake2D(0, 0, 2 * A[k].w, 2 * A[k].w) mipmapLevel:0 withBytes:bl bytesPerRow:32];
-		if (run1(kern(kSrc, @"rd_f"), MTLSizeMake(8, 8, 1), @[ a ], @[], @[ o ])) emit("", "f32:0.005", o.contents, 1024);
-	}
+	astcCases();
 	for (int k = 0; k < 3; k++) { // an offset that is only known at run time (MPS's Lanczos)
 		if (!begin("samp.dynoffset.%s", k == 0 ? "near" : k == 1 ? "lin" : "pixel")) continue;
 		id<MTLTexture> one = [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];

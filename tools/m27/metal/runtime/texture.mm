@@ -5,6 +5,7 @@
 // contents go up before the first use after they changed (seed), and the image comes back into the surface when a
 // command buffer that wrote it completes, before its completed handlers (R4.11.3; no host-pointer import on Venus).
 #import "texture.h"
+#include "astc.h"
 #import "encoders.h"
 #include "twin.h"
 #include "calltimes.h"
@@ -193,6 +194,27 @@ static void zeroBlocks(AnaVk *vk, VkCommandBuffer cb, const AnaImage *im)
 	vk->vkCmdCopyBufferToImage(cb, zero.buf, im->image, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)regions.size(), regions.data());
 }
 
+// sizes of blocks may reach past the edge of a level that is no multiple of the block; Vulkan wants the texels that exist
+MTLSize anaBlockClamp(AnaTexture *t, NSUInteger level, MTLOrigin o, MTLSize s)
+{
+	const NSUInteger w = MAX(1, t.width >> level), h = MAX(1, t.height >> level);
+	return MTLSizeMake(o.x < w ? MIN(s.width, w - o.x) : 0, o.y < h ? MIN(s.height, h - o.y) : 0, s.depth);
+}
+
+void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t w, size_t h, uint8_t *dst)
+{
+	const int bw = f->blockW, bh = f->blockH;
+	const bool srgb = f->srgb;
+	const size_t rows = (h + bh - 1) / bh, part = std::max<size_t>(1, 32768 / (w * bh)); // block rows of about 32K texels
+	auto some = ^(size_t i) {
+		const size_t a = i * part, b = std::min(rows, a + part);
+		anaAstcImage(src + a * srcRow, srcRow, w, std::min(h, b * bh) - a * bh, bw, bh, srgb, dst + a * bh * w * 4, w * 4);
+	};
+	const size_t n = (rows + part - 1) / part;
+	if (n > 1) dispatch_apply(n, DISPATCH_APPLY_AUTO, some);
+	else some(0);
+}
+
 @implementation AnaTexture {
 	std::shared_ptr<AnaImage> _img;
 	MTLTextureType _type;
@@ -234,7 +256,11 @@ static void zeroBlocks(AnaVk *vk, VkCommandBuffer cb, const AnaImage *im)
 		anaLog("newTexture: pixel format %lu is not supported (%s)", (unsigned long)_pf, getprogname());
 		return nil;
 	}
-	if (_fmt->blockW > 1 && !vk->features.textureCompressionBC) {
+	if (_fmt->astc && surf) {
+		anaLog("newTexture: no ASTC over an IOSurface (%lu)", (unsigned long)_pf);
+		return nil;
+	}
+	if (_fmt->blockW > 1 && !_fmt->astc && !vk->features.textureCompressionBC) {
 		anaLog("newTexture: no block-compressed formats on this device (%lu)", (unsigned long)_pf);
 		return nil;
 	}
@@ -305,7 +331,7 @@ static void zeroBlocks(AnaVk *vk, VkCommandBuffer cb, const AnaImage *im)
 		if (sf != VK_FORMAT_UNDEFINED) u |= VK_IMAGE_USAGE_STORAGE_BIT;
 		otherStore = sf != VK_FORMAT_UNDEFINED && sf != _fmt->vk ? sf : VK_FORMAT_UNDEFINED;
 	}
-	if (wantAll || (_usage & MTLTextureUsageRenderTarget)) {
+	if ((wantAll || (_usage & MTLTextureUsageRenderTarget)) && !_fmt->astc) {
 		if ((_fmt->depth || _fmt->stencil) && (ff & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
 			u |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 		else if (!_fmt->depth && !_fmt->stencil && (ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
@@ -455,7 +481,7 @@ static void zeroBlocks(AnaVk *vk, VkCommandBuffer cb, const AnaImage *im)
 		b.subresourceRange = {asp, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
 		vk->vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
 		VkImageSubresourceRange r{asp, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
-		if (img->fmt->blockW > 1)
+		if (img->fmt->blockW > 1 && !img->fmt->astc)
 			zeroBlocks(vk, cb, img.get());
 		else if (asp & VK_IMAGE_ASPECT_COLOR_BIT) {
 			VkClearColorValue z{};
@@ -714,20 +740,30 @@ static void zeroBlocks(AnaVk *vk, VkCommandBuffer cb, const AnaImage *im)
        bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi toImage:(BOOL)up
 {
 	AnaVk *vk = self.anaDevice.vk;
+	const bool astc = _fmt->astc;
+	if (astc && !up) { // the image holds the decoded colours only
+		anaLog("getBytes of an ASTC texture (%lu): its blocks are not kept", (unsigned long)_pf);
+		return NO;
+	}
+	if (_fmt->blockW > 1) region.size = anaBlockClamp(self, level, region.origin, region.size);
 	NSUInteger tb = _fmt->bytes;
 	NSUInteger rows = (region.size.height + _fmt->blockH - 1) / _fmt->blockH; // of texels, or of blocks
 	NSUInteger rowBytes = (region.size.width + _fmt->blockW - 1) / _fmt->blockW * tb;
+	if (!bpi)
+		bpi = bpr * rows;
+	if (astc) rows = region.size.height, rowBytes = region.size.width * 4;
 	NSUInteger tight = rowBytes * rows * region.size.depth;
 	if (!tight)
 		return YES;
-	if (!bpi)
-		bpi = bpr * rows;
 	AnaAlloc st;
 	if (!vk->alloc(tight, true, st)) {
 		anaLog("texture copy: no staging memory");
 		return NO;
 	}
-	if (up)
+	if (astc)
+		for (NSUInteger z = 0; z < region.size.depth; z++)
+			anaAstcDecode(_fmt, (const uint8_t *)bytes + z * bpi, bpr, region.size.width, region.size.height, (uint8_t *)st.map + z * rows * rowBytes);
+	else if (up)
 		for (NSUInteger z = 0; z < region.size.depth; z++)
 			for (NSUInteger y = 0; y < rows; y++)
 				memcpy((uint8_t *)st.map + (z * rows + y) * rowBytes, (const uint8_t *)bytes + z * bpi + y * bpr, rowBytes);
