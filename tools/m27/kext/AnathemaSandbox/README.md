@@ -56,6 +56,7 @@ here. What is asked, and about what:
 | IOKit set properties | iokit-set-properties | once for each property: iokit-property and the entry's class |
 | mmap of a file with PROT_EXEC (every dylib) | file-map-executable | the file. Making an existing mapping executable is not asked |
 | mmap with MAP_JIT | dynamic-code-generation | no subject; the caller sees EINVAL, as there. Other executable anonymous memory is not asked |
+| stat (not fstat) | file-read-metadata | the file |
 
 `sysctl security.mac.sandbox.ops` counts, per operation, how often it was asked, how often the profile allows it whatever
 it is about (then nothing is fetched), how often the answer was no, and the time the asking took.

@@ -685,8 +685,9 @@ static int anx_vtype(struct vnode *vp) {
     return t >= 1 && t <= 7 ? t : 0; /* xnu's VREG..VFIFO are spec/14's 1..7 */
 }
 
-/* The file hooks: operations op[0..n) on vp's path (+ "/name"), for the current process. The first denial wins. */
-static int anx_file(const int *ops, int nops, struct vnode *vp, const char *name, int nlen, int vtype) {
+/* The file hooks: operations op[0..n) on vp's path (+ "/name"), for the current process. The first denial wins.
+ * xattr: the extended attribute it is about, or NULL */
+static int anx_file_x(const int *ops, int nops, struct vnode *vp, const char *name, int nlen, int vtype, const char *xattr) {
     struct proc *p = current_proc();
     struct anx_ctr *c;
     struct anx_prof *f = anx_prof_get_for(p, &c, ops, nops);
@@ -700,6 +701,7 @@ static int anx_file(const int *ops, int nops, struct vnode *vp, const char *name
     struct anx_sbq q = { 0 };
     q.file = 1;
     q.vtype = name ? vtype : anx_vtype(vp);
+    if (xattr) q.name = xattr, q.name_id = ANX_F_XATTR, q.nlen = (uint32_t)strlen(xattr);
     if (n < 0) {
         /* a path filter on the walk then denies with this errno (F.0) */
         anx_inc(no_path);
@@ -717,6 +719,12 @@ static int anx_file(const int *ops, int nops, struct vnode *vp, const char *name
     anx_opc_add(ops[0], ns, mach_absolute_time() - t0);
     return e;
 }
+
+static int anx_file(const int *ops, int nops, struct vnode *vp, const char *name, int nlen, int vtype) {
+    return anx_file_x(ops, nops, vp, name, nlen, vtype, 0);
+}
+/* one operation on a file that is there */
+static int anx_file1(int op, struct vnode *vp) { return vp ? anx_file_x(&op, 1, vp, 0, 0, 0, 0) : 0; }
 
 #define ANX_FREAD 0x1
 #define ANX_FWRITE 0x2
@@ -882,6 +890,7 @@ static int anx_v_truncate(kauth_cred_t active, kauth_cred_t file, struct vnode *
 #include "tasks.h"
 #include "iokit.h"
 #include "memory.h"
+#include "files.h"
 
 /* ---- call 0: load a profile ---- */
 static struct anx_prof *anx_last; /* the last profile loaded, for sysctl security.mac.sandbox.profile */
@@ -2011,6 +2020,7 @@ static const void *const anx_ops[512] = {
     [310] = (const void *)anx_i_set,
     [36] = (const void *)anx_f_mmap,
     [315] = (const void *)anx_p_map_anon,
+    [281] = (const void *)anx_v_stat,
 #pragma clang diagnostic pop
 };
 static struct anx_policy_conf anx_conf = { "Sandbox", "AnathemaSandbox (containers; profiles evaluated, report-only by default)", 0, 0,
