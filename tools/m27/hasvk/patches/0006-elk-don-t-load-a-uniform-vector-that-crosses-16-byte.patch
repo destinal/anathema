@@ -6,8 +6,14 @@ Subject: [PATCH] elk: don't load a uniform vector that crosses 16 bytes with a
 
 With scalar block layout a vector may start anywhere.  For a constant offset
 the vec4 backend loads the 16 bytes around it and shifts the swizzle, which
-overflows if the vector goes on in the next 16 bytes.  Load from the offset
-itself then, as for offsets that aren't constant.
+overflows if the vector goes on in the next 16 bytes.  A vec3 at byte 28 was
+
+   mov(8)          g32<1>.xyzUD    g1.4<0>.wxzzUD
+
+Load from the offset itself then, as for offsets that aren't constant.
+
+dEQP-VK.ubo.*.scalar.vec3.vertex has such vectors but passes without this, as
+it compares zeros with zeros.
 ---
  src/intel/compiler/elk/elk_vec4_nir.cpp | 15 +++++++++++++--
  1 file changed, 13 insertions(+), 2 deletions(-)

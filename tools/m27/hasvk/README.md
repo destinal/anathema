@@ -5,7 +5,7 @@ Mesa's Vulkan driver for Intel's Gen7.5 (HD 4600) on our kernel part AnathemaHSW
 | Patches | What | Of use to Mesa itself |
 |---|---|---|
 | 0001-0004 | bugs on Haswell: writes to 64 and 128-bit storage images lost; `vkCmdDispatch` without groups hung the chip; one sample without attachments; 16-bit float comparisons that Gen7 doesn't have | yes |
-| 0005-0006 | bugs in vertex, tessellation and geometry shaders: reading a storage image aborted; a uniform vector across 16 bytes (scalar layout) got the wrong components (from reading, not yet seen on the chip) | yes |
+| 0005-0006 | bugs in vertex, tessellation and geometry shaders: reading a storage image aborted; a uniform vector across 16 bytes (scalar layout) got the wrong components (seen in the code that is generated: Arch's 26.3.3 reads `.wxzz` for a vec3 at byte 28; the conformance test compares zeros and passes; `vertimage uniform` checks real values) | yes |
 | 0007-0008 | full state pools fail with an error; fixed addresses below 2 GiB in place of relocations | perhaps |
 | 0009-0011 | buffer device addresses through one raw surface; 8, 16 and 64-bit integers in all stages (our Metal layer needs them) | perhaps |
 | 0012-0015 | macOS: device info by PCI ID, syncs without libdrm, the kernel's L3 split, the `AnathemaGPU` user client | no |
@@ -26,12 +26,17 @@ The rest of `some` is not supported, but for one case (first gap below); i915 ha
 `max_concurrent.device` wants 32 devices and a program gets 16 channels, two fail on i915, too (`create_instance_layer_name_abuse`, `device_memory_budget_multi_instance`), one is fixed since (`instance_extension_dependencies`).
 Two conformance runs side by side while a third program was killed 25 times in the middle of drawing: the same results. 362,518 jobs in that boot: no batch refused, no hang, no DMA fault.
 
-Known gaps: tessellation, geometry shaders, transform feedback and
-conditional rendering have not run in the conformance tests; views of blocks of compressed 3D images; events set by the CPU while a command buffer waits (hasvk has no event waits on gfx7); NaN in `sign`,
+Known gaps: views of blocks of compressed 3D images; events set by the CPU while a command buffer waits (hasvk has no event waits on gfx7); NaN in `sign`,
 subnormal halves; no IOSurface or host memory import, so no windows; bit-6 swizzling of tiled memory must be off (AnathemaHSW turns it off) or reported by parameter 0x10b.
 
-The numbers above are from before 0005, 0006 and 0010. Those three have run on Mesa's fake device only (no chip, so nothing about right results): 82,184 conformance cases with small types or
-with vertex, tessellation and geometry shaders, 24,765 of them supported, and none aborts in the compiler; before, 133 of 27,413 did. `elk_test_nir_lower_small_types.cpp` compares every
+The numbers above are from before 0005, 0006 and 0010. With them, on Linux's i915 (the chip, 2026-12-23): of 27,413 cases sampled from the whole conformance suite 11,276 are supported and 11,106 of them passed in one run
+with three programs side by side. Nine fail alone, too, and the same nine with Arch's hasvk 26.3.3: precision of `sin` (2), border colours with a swizzle (4), random descriptor sets (2), a timestamp (1). Some `max_in_out`
+cases of tessellation run out of registers, with Arch's driver as well. `test/vertimage` reads storage images of nine kinds in a vertex shader: all right. In macOS these have not run yet.
+
+**Open:** side by side on i915, ours has rare lost devices and whole runs of wrong pictures (2 of 3 tries, never alone; Arch's driver 0 of 3). i915 has one address space for all programs on this chip, and 0008 fixes the
+addresses, so they probably collide there; not proven. In macOS each program has an address space of its own.
+
+Without the chip, on Mesa's fake device: 82,184 more cases with small types or with vertex, tessellation and geometry shaders, none aborts in the compiler. `elk_test_nir_lower_small_types.cpp` compares every
 lowered operation with NIR's own constant folding.
 
 ## Tests

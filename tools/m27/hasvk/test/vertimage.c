@@ -1,4 +1,4 @@
-/* vertimage: storage images read in a vertex shader (patch 0005), uniform vectors across 16 bytes (patch 0006): formats, a mip level, a layer, 3D, cube, buffer and 1D, each filled twice with
+/* vertimage [PART OF A NAME]: storage images read in a vertex shader (patch 0005), uniform vectors across 16 bytes (patch 0006): formats, a mip level, a layer, 3D, cube, buffer and 1D, each filled twice with
  * other contents, so that a texture cache left as it was shows. One line a case; ends with the number of wrong pixels. SPDX-License-Identifier: MIT */
 #include <math.h>
 #include <stdint.h>
@@ -47,7 +47,7 @@ static int texel(int enc, int n, int c, int r, uint8_t *p, float *want)
     default: { uint16_t v = (n + c & 1) << 15 | (10 + k % 9) << 10 | k * 7 % 1024; memcpy(p, &v, 2); *want = ldexpf(1024 + k * 7 % 1024, (int)(10 + k % 9) - 25) * (n + c & 1 ? -1 : 1); return 2; }
     }
 }
-int main(void)
+int main(int argc, char **argv)
 {
     VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3}; VkInstanceCreateInfo ic = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
     VkInstance in; CK(vkCreateInstance(&ic, 0, &in)); uint32_t one = 1; VkPhysicalDevice pd; VkResult er = vkEnumeratePhysicalDevices(in, &one, &pd); if (er < 0 || !one) { fprintf(stderr, "vertimage: no device\n"); return 3; }
@@ -62,6 +62,7 @@ int main(void)
     VkShaderModuleCreateInfo sm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, 0, 0, sizeof fs, fs}; VkShaderModule fm; CK(vkCreateShaderModule(d, &sm, 0, &fm));
     VkCommandPoolCreateInfo cp = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; VkCommandPool pool; CK(vkCreateCommandPool(d, &cp, 0, &pool)); int bad = 0;
     for (size_t k = 0; k < sizeof cases / sizeof *cases; k++) {
+        if (argc > 1 && !strstr(cases[k].name, argv[1])) continue;
         const int ubo = cases[k].layers < 0, isb = cases[k].layers <= 0, mip = cases[k].mip, n = cases[k].w * cases[k].h * cases[k].z * (isb ? 1 : cases[k].layers); const VkDescriptorType dt = ubo ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : isb ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         VkImage im = 0; VkImageView iv = 0; VkBuffer sb = 0; VkBufferView bv = 0;
         if (ubo) sb = buf(8 + n * 12, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0);
