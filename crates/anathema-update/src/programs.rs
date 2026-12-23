@@ -110,6 +110,66 @@ fn sync_dir(p: &Path) -> Result<(), String> {
     fs::File::open(p).and_then(|d| d.sync_all()).map_err(|e| format!("{}: {e}", p.display()))
 }
 
+/// Whether `new` can take the place of `old` and still get at what `old` saved in the keychain.
+fn fits(old: &Signed, new: &Signed) -> Result<(), &'static str> {
+    if !new.verified || !new.adhoc || new.cms || new.slices != 1 {
+        return Err("the new one is not a whole program of ours");
+    }
+    if old.ident != new.ident {
+        return Err("the new one has another signing identifier, so its saved passwords would be lost");
+    }
+    if old.requirement.is_none() || old.requirement != new.requirement {
+        return Err("the new one has another designated requirement, so its saved passwords would be lost");
+    }
+    Ok(())
+}
+
+/// For a release: the tar with every file under `new` (laid out as on the volume), checked against the tree of the
+/// version before, `old`, as the helper will check it against the Mac. Returns the paths.
+pub fn pack(new: &Path, old: &Path, out: &Path) -> Result<Vec<String>, String> {
+    let (mut dirs, mut paths) = (vec![String::new()], Vec::new());
+    while let Some(d) = dirs.pop() {
+        for e in fs::read_dir(new.join(d.trim_start_matches('/'))).map_err(fe)? {
+            let e = e.map_err(fe)?;
+            let p = format!("{d}/{}", e.file_name().to_str().ok_or("a name is not text")?);
+            match e.file_type().map_err(fe)? {
+                t if t.is_dir() => dirs.push(p),
+                t if t.is_file() && path_ok(&p) => paths.push(p),
+                _ => return Err(format!("{p} is not a system program")),
+            }
+        }
+    }
+    paths.sort();
+    if paths.is_empty() {
+        return Err("no programs".into());
+    }
+    let (mut index, mut files, mut watched) = (Vec::new(), Vec::new(), BTreeSet::new());
+    for p in &paths {
+        let why = |w: &str| format!("{p}: {w}");
+        let data = fs::read(new.join(&p[1..])).map_err(fe)?;
+        let was = signed(&old.join(&p[1..])).ok_or_else(|| why("not in the version before, or not signed there"))?;
+        let now = macho::read(&mut Cursor::new(&data), true).ok_or_else(|| why("the new one is not signed"))?;
+        fits(&was, &now).map_err(why)?;
+        watched.extend(was.hashes.iter().map(|(h, _)| *h).filter(|h| !now.has(h)));
+        index.push(serde_json::json!({"path": p, "file": files.len().to_string(), "cdhash": hex(&now.hashes[0].0)}));
+        files.push(data);
+    }
+    if let Some(p) = also_at(old, &watched, &paths.iter().map(String::as_str).collect()) {
+        return Err(format!("{p} is the same program as one that is replaced, so it has to be in the update too"));
+    }
+    let mut tar = tar::Builder::new(fs::File::create(out).map_err(fe)?);
+    let index = serde_json::to_vec(&serde_json::json!({"format": 1, "programs": index})).map_err(fe)?;
+    for (name, data) in std::iter::once((INDEX.to_string(), &index)).chain(files.iter().enumerate().map(|(i, d)| (i.to_string(), d))) {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        tar.append_data(&mut h, name, &data[..]).map_err(fe)?;
+    }
+    tar.into_inner().and_then(|f| f.sync_all()).map_err(fe)?;
+    Ok(paths)
+}
+
 /// The programs in the update's tar: their index, and each file by name.
 fn unpack(tar: &Path) -> Result<Vec<(Named, Vec<u8>)>, String> {
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -237,9 +297,6 @@ impl Updater<'_> {
             }
             let old = signed(&at).ok_or_else(|| why("not signed"))?;
             let new = macho::read(&mut Cursor::new(&data), true).ok_or_else(|| why("the new one is not signed"))?;
-            if !new.verified || !new.adhoc || new.cms || new.slices != 1 {
-                return Err(why("the new one is not a whole program of ours"));
-            }
             if !unhex(&p.cdhash).is_some_and(|h| new.has(&h)) {
                 return Err(why("the new one has another cdhash than the update says"));
             }
@@ -247,12 +304,7 @@ impl Updater<'_> {
             if listed.is_empty() {
                 return Err(why("not on this Mac's list of system programs"));
             }
-            if old.ident != new.ident {
-                return Err(why("the new one has another signing identifier, so its saved passwords would be lost"));
-            }
-            if old.requirement.is_none() || old.requirement != new.requirement {
-                return Err(why("the new one has another designated requirement, so its saved passwords would be lost"));
-            }
+            fits(&old, &new).map_err(why)?;
             if new.hashes == old.hashes {
                 continue;
             }
@@ -282,36 +334,12 @@ impl Updater<'_> {
             watched.remove(&h);
         }
         let replaced: BTreeSet<&str> = record.programs.iter().map(|p| p.path.as_str()).collect();
-        if let Some(p) = self.also_at(&watched, &replaced) {
+        if let Some(p) = also_at(&self.paths.system("/"), &watched, &replaced) {
             return Err(format!("{p} is the same program as one that is replaced, and would stay behind without a place on the list"));
         }
         // the earlier collection has to take the list too
         trustlist::put(&mut installed.to_vec(), &list)?;
         Ok(Some(Plan { list, record }))
-    }
-
-    /// A program outside `replaced` with one of these hashes. Only signatures are read, and only of executable files.
-    fn also_at(&self, watched: &BTreeSet<CdHash>, replaced: &BTreeSet<&str>) -> Option<String> {
-        if watched.is_empty() {
-            return None;
-        }
-        let mut dirs: Vec<String> = PLACES.iter().map(|p| p.to_string()).collect();
-        while let Some(d) = dirs.pop() {
-            for e in fs::read_dir(self.paths.system(&d)).into_iter().flatten().flatten() {
-                let (Ok(t), Some(name)) = (e.file_type(), e.file_name().to_str().map(String::from)) else { continue };
-                let p = format!("{d}/{name}");
-                if t.is_dir() {
-                    if p != "/System/Volumes" {
-                        dirs.push(p);
-                    }
-                } else if t.is_file() && !replaced.contains(p.as_str()) && e.metadata().is_ok_and(|m| executable(&m)) {
-                    if signed(&e.path()).is_some_and(|s| watched.iter().any(|h| s.has(h))) {
-                        return Some(p);
-                    }
-                }
-            }
-        }
-        None
     }
 
     fn write_synced(&self, p: &Path, data: &[u8]) -> Result<(), String> {
@@ -507,6 +535,30 @@ impl Updater<'_> {
         }
         Ok(())
     }
+}
+
+/// A program outside `replaced` with one of these hashes. Only signatures are read, and only of executable files.
+fn also_at(root: &Path, watched: &BTreeSet<CdHash>, replaced: &BTreeSet<&str>) -> Option<String> {
+    if watched.is_empty() {
+        return None;
+    }
+    let mut dirs: Vec<String> = PLACES.iter().map(|p| p.to_string()).collect();
+    while let Some(d) = dirs.pop() {
+        for e in fs::read_dir(root.join(&d[1..])).into_iter().flatten().flatten() {
+            let (Ok(t), Some(name)) = (e.file_type(), e.file_name().to_str().map(String::from)) else { continue };
+            let p = format!("{d}/{name}");
+            if t.is_dir() {
+                if p != "/System/Volumes" {
+                    dirs.push(p);
+                }
+            } else if t.is_file() && !replaced.contains(p.as_str()) && e.metadata().is_ok_and(|m| executable(&m)) {
+                if signed(&e.path()).is_some_and(|s| watched.iter().any(|h| s.has(h))) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn beside(at: &Path) -> PathBuf {

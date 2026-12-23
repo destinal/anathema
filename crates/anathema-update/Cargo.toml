@@ -13,6 +13,11 @@ path = "src/lib.rs"
 name = "anathema-update-helper"
 path = "src/main.rs"
 
+# for releases only (tools/release/system-update.sh)
+[[bin]]
+name = "pack-programs"
+path = "src/bin/pack-programs.rs"
+
 [dependencies]
 # the loader's own rules for which file on the boot partition is ours
 anathema-xboot = { path = "../anathema-xboot" }
@@ -33,4 +38,5 @@ libc = "0.2"
 core-foundation = "0.10"
 
 [dev-dependencies]
+ed25519-dalek = { version = "2", features = ["pkcs8", "pem"] }
 tempfile = "3"

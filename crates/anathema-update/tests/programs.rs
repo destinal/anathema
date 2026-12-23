@@ -349,6 +349,9 @@ fn the_list_goes_first_then_the_programs_and_the_next_update_drops_the_old_ones(
     let both = hs(&[&a(0), &a(1), &b(0), &b(1), &c()]);
     assert_eq!(listed(&m.kc()), both);
     assert_eq!((m.on_disk(A), m.on_disk(B)), (a(0), b(0)), "no program changes before the new list has started");
+    // the helper runs again whenever the app asks something, and the kernel still has the earlier list
+    m.with(isize::MAX, |u| u.process_queue());
+    assert_eq!((m.on_disk(A), m.on_disk(B)), (a(0), b(0)), "nor before the restart");
     m.boot(true);
     assert_eq!((m.on_disk(A), m.on_disk(B)), (a(1), b(1)));
     assert_eq!(m.message(), "Update 0.2.0 started fine.");
@@ -555,4 +558,40 @@ fn a_program_that_cannot_be_put_in_place_takes_the_others_back() {
     assert!(m.message().contains("the earlier ones stay"), "{}", m.message());
     m.boot(true);
     m.no_leftovers();
+}
+
+#[test]
+fn the_release_script_checks_the_same_and_its_update_goes_in() {
+    if !std::process::Command::new("openssl").arg("version").output().is_ok_and(|o| o.stdout.starts_with(b"OpenSSL 3") || o.stdout.starts_with(b"OpenSSL 4")) {
+        eprintln!("skipped: no OpenSSL 3");
+        return;
+    }
+    use ed25519_dalek::pkcs8::{spki::der::pem::LineEnding, EncodePrivateKey};
+    let mut m = Mac::new();
+    let d = m.env.dir.path().to_path_buf();
+    std::fs::write(d.join("key.pem"), key().to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes()).unwrap();
+    std::fs::write(d.join("xkc.bin"), collection(12, &[])).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/release/system-update.sh");
+    let run = |new: &str, out: &str| {
+        std::process::Command::new("bash").arg(&script).env("PACK_PROGRAMS", env!("CARGO_BIN_EXE_pack-programs"))
+            .arg("--programs").arg(d.join(new)).arg(m.env.root()).arg("0.3.0").arg(d.join(out)).arg(d.join("key.pem"))
+            .arg(format!("{}=esp:anathema/xkc.bin:kexts", d.join("xkc.bin").display())).output().unwrap()
+    };
+    put(&d.join("other"), A, &program("com.apple.sharingd", 1, "anchor apple x"));
+    let o = run("other", "o1");
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(A), "{o:?}");
+    assert!(!d.join("o1/manifest.json.sig").exists(), "nothing is signed");
+    put(&d.join("new"), A, &a(1));
+    put(&m.env.root(), "/usr/libexec/copy", &a(0));
+    let o = run("new", "o2");
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("/usr/libexec/copy"), "{o:?}");
+    std::fs::remove_file(m.env.root().join("usr/libexec/copy")).unwrap();
+    let o = run("new", "o3");
+    assert!(o.status.success(), "{o:?}");
+    let s = d.join("o3");
+    write_revoked(&s, &revoked_json(1, &[], &[]));
+    m.env.write_install(&json!({"system": "0.2.0", "components": {}, "previous": null}));
+    assert_eq!(m.with(isize::MAX, |u| u.apply(s.to_str().unwrap())), Some(Outcome::Done), "{}", m.message());
+    m.boot(true);
+    assert_eq!(m.on_disk(A), a(1));
 }
