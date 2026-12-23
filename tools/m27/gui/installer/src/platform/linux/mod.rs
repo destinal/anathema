@@ -95,6 +95,9 @@ impl Platform for Linux {
     fn dhcp(&self, iface: &str, wait: Duration) -> Result<Ipv4, String> {
         self.net.dhcp(iface, wait)
     }
+    fn lease(&self, iface: &str) -> Option<Ipv4> {
+        self.net.lease(iface)
+    }
     fn apply_static(&self, iface: &str, ip: &Ipv4) -> Result<(), String> {
         self.net.apply_static(iface, ip)
     }

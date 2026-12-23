@@ -33,7 +33,7 @@ const USAGE: &str = "usage: anathema-core <command>
   check
   disks
   fetch --accept-license [--license-sha256 HEX] [--cache DIR] [--full] [--lazy] [--media PATH]
-  build --cache DIR --out DIR --password-stdin [--assets DIR] [--source PKG|URL] [--aot all|minimal|none] [--aot-backend cranelift|c] [--aot-glue clang|cranelift] [--aot-from DIR] [--jobs N] [--size BYTES] [--user NAME] [--test-autologin] [--allow-dev-rt] [--installed] [--keep-store] [--target PARTITION [--target-reserve BYTES]]
+  build --cache DIR --out DIR --password-stdin [--assets DIR] [--source PKG|URL] [--aot all|minimal|none] [--aot-backend cranelift|c] [--aot-glue clang|cranelift] [--aot-from DIR] [--jobs N] [--size BYTES] [--user NAME] [--full-name TEXT] [--keyboard LAYOUT] [--test-autologin] [--allow-dev-rt] [--installed] [--keep-store] [--target PARTITION [--target-reserve BYTES]]
   write-stick --disk image:PATH --confirm image:PATH --out DIR
   report [--out DIR] [--esp MOUNTPOINT] [--zip FILE]
   licenses                the third party notices (ship them as LICENSES/THIRD_PARTY.txt with this program)
@@ -161,6 +161,7 @@ pub fn run_cli(argv: &[String]) -> i32 {
         Err(e) => {
             match e.downcast_ref::<Fail>() {
                 Some(f) => ev::error(f.code, &f.text, &f.hint),
+                None if anathema_media::http::is_network(&e) => ev::error("fetch", &format!("{e:#}"), "check the network connection and try again; what was downloaded is kept"),
                 None => ev::error("failed", &format!("{e:#}"), ""),
             }
             1

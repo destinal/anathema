@@ -282,6 +282,8 @@ pub enum Refusal {
     NoSerial,
     /// a USB drive whose serial number another attached drive has too
     SameSerial,
+    /// one member of a RAID, a cache or a volume that goes on on other drives (`group.rs`): erasing it destroys those too
+    Group,
     /// a USB drive that already holds something: only an empty one is offered as a target
     UsbNotEmpty,
 }
@@ -306,6 +308,14 @@ pub struct Disk {
     pub loader: bool,
     /// no partitions, but not zeros either: a whole-drive encrypted volume, or a drive whose start was damaged
     pub unrecognised: bool,
+    /// the drive's own id in its table (GPT) or its signature (MBR), empty without one: two drives with the same one are
+    /// copies of each other
+    pub guid: String,
+}
+
+/// The other drives here that are a copy of this one, or that it is a copy of.
+pub fn copies<'a>(all: &'a [Disk], d: &Disk) -> Vec<&'a Disk> {
+    all.iter().filter(|o| o.id != d.id && !d.guid.is_empty() && o.guid == d.guid).collect()
 }
 
 /// What the PC's firmware was told about the new system when the installation ended.
@@ -319,13 +329,20 @@ pub enum BootEntry {
     None { why: String },
 }
 
+/// The installer only asks for one start of macOS (BootNext), but the drive now has a start-up file of its own, so a
+/// firmware that puts this drive ahead may open macOS from then on. Said after a whole-drive installation, where the
+/// other system is on another drive, and after one beside it on the same drive.
+pub const AFTER_WHOLE: &str = "After this, your PC may start macOS first. To keep your other system as the default, put its drive first in the BIOS boot order.";
+pub const AFTER_BESIDE: &str = "After this, your PC may start macOS first. To keep your other system as the default, put it first in the BIOS boot order.";
+
 /// What the Done screen says after an installation beside another system: only what the firmware really took.
 pub fn after_beside_text(entry: Option<&BootEntry>) -> String {
     let kept = "Everything else on the drive was left as it was.";
+    let first = AFTER_BESIDE;
     match entry {
-        Some(BootEntry::Listed { .. }) => format!("{kept} macOS starts now. Later, pick it in your PC’s boot menu. The PC keeps starting what it always did."),
-        Some(BootEntry::OnceOnly { .. }) => format!("{kept} macOS starts now, this one time. After that the PC starts what it always did. The installer couldn’t safely add macOS to this PC’s boot menu, so it may be missing there: press the boot-menu key as the PC starts (F12 on most PCs) and choose “Anathema” if it is listed. If it isn’t, add a boot entry for this drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord."),
-        _ => format!("{kept} The installer couldn’t tell this PC to open macOS, so it starts what it always did. To open macOS, press the boot-menu key as the PC starts (F12 on most PCs) and look for this drive; if that opens the other system, add a boot entry for the drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord."),
+        Some(BootEntry::Listed { .. }) => format!("{kept} macOS starts now. Later, pick it in your PC’s boot menu (F12 on most PCs). {first}"),
+        Some(BootEntry::OnceOnly { .. }) => format!("{kept} macOS starts now, this one time. The installer couldn’t safely add macOS to this PC’s boot menu, so it may be missing there: press the boot-menu key as the PC starts (F12 on most PCs) and choose “Anathema” if it is listed. If it isn’t, add a boot entry for this drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord. {first}"),
+        _ => format!("{kept} The installer couldn’t tell this PC to open macOS. To open macOS, press the boot-menu key as the PC starts (F12 on most PCs) and look for this drive; if that opens the other system, add a boot entry for the drive’s “Anathema EFI” partition in the PC’s firmware setup, or ask in the Anathema Discord. {first}"),
     }
 }
 
@@ -682,6 +699,7 @@ pub struct Stage {
     pub secs: f64,
     /// seconds it is still expected to take
     pub left: f64,
+    /// what holds this stage up (`backend::NO_NET`), empty when nothing does
     pub note: String,
 }
 
@@ -713,6 +731,8 @@ pub struct Install {
     pub eta: Option<f64>,
     /// true while the estimate rests on typical numbers rather than this PC's
     pub eta_rough: bool,
+    /// What the screen says about the time left in the running step, when there is something sure to say.
+    pub step_time: Option<String>,
     pub fraction: f32,
     /// the download is done (or far enough) and the account is still missing
     pub waiting_for_account: bool,
@@ -737,7 +757,7 @@ pub struct Install {
 
 impl Default for Install {
     fn default() -> Self {
-        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), full_name: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None, place: Place::Whole, log_copy: None, boot_entry: None }
+        Install { phase: Phase::Idle, stages: vec![], elapsed: 0.0, eta: None, eta_rough: true, step_time: None, fraction: 0.0, waiting_for_account: false, failure: None, disk: None, user: String::new(), full_name: String::new(), peak_ram_mib: 0, peak_scratch_mib: 0, cooling: crate::cooling::Cooling::default(), hottest: None, place: Place::Whole, log_copy: None, boot_entry: None }
     }
 }
 
@@ -1030,7 +1050,7 @@ mod place_tests {
     use super::*;
 
     fn gpt_disk(parts: Vec<Part>, size: u64) -> Disk {
-        Disk { id: "nvme0n1".into(), model: "Test".into(), serial: "S1".into(), size, bus: Bus::Nvme, rotational: false, table: "GPT".into(), parts, systems: vec![], refusal: None, generation: "1".into(), loader: false, unrecognised: false }
+        Disk { id: "nvme0n1".into(), model: "Test".into(), serial: "S1".into(), size, bus: Bus::Nvme, rotational: false, table: "GPT".into(), parts, systems: vec![], refusal: None, generation: "1".into(), loader: false, unrecognised: false, guid: String::new() }
     }
     fn part(number: u32, start_gib: u64, gib: u64, kind: &str, name: &str, fs: &str) -> Part {
         Part { number, start: start_gib * GIB, size: gib * GIB, kind: kind.into(), name: name.into(), fs: fs.into(), label: String::new(), reserved: kind == "EFI system" || kind == "Microsoft reserved" || kind == "Windows recovery", blank: false, pending: false }
@@ -1078,7 +1098,7 @@ mod place_tests {
         let mut d = gpt_disk(base.clone(), 600 * GIB);
         d.bus = Bus::Virtual;
         assert!(d.regions().is_empty(), "the text installer takes nvme and sata only");
-        for r in [Refusal::BootMedium, Refusal::External, Refusal::ReadOnly, Refusal::Sector(4096), Refusal::InUse, Refusal::NoSerial, Refusal::SameSerial] {
+        for r in [Refusal::BootMedium, Refusal::External, Refusal::ReadOnly, Refusal::Sector(4096), Refusal::InUse, Refusal::NoSerial, Refusal::SameSerial, Refusal::Group] {
             let mut d = gpt_disk(base.clone(), 600 * GIB);
             d.refusal = Some(r.clone());
             assert!(d.regions().is_empty(), "{r:?}");

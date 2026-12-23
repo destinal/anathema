@@ -270,6 +270,11 @@ impl App {
         }
     }
 
+    /// The network page is also reached from an installation that lost its connection, and leads back there.
+    fn after_network(&self, otherwise: Screen) -> Screen {
+        if matches!(self.snap.install.phase, Phase::Running | Phase::Failed) { Screen::Install } else { otherwise }
+    }
+
     pub fn go(&mut self, s: Screen) {
         if s == self.screen {
             return;
@@ -301,7 +306,7 @@ impl App {
                     self.go(Screen::Network)
                 }
             }
-            Screen::Network => self.go(Screen::ThisPc),
+            Screen::Network => self.go(self.after_network(Screen::ThisPc)),
             Screen::ThisPc => self.go(Screen::Licence),
             Screen::Licence => self.go(Screen::Disk),
             Screen::Disk => self.go(Screen::Account),
@@ -317,7 +322,7 @@ impl App {
                 self.net_view = NetView::Main;
                 return;
             }
-            Screen::Network => Screen::Welcome,
+            Screen::Network => self.after_network(Screen::Welcome),
             Screen::ThisPc => Screen::Network,
             Screen::Licence => Screen::ThisPc,
             Screen::Disk => Screen::Licence,
@@ -374,6 +379,8 @@ impl App {
             Act::About => self.open(Dialog::About, now),
             Act::ChooseAgain => {
                 self.backend.send(Cmd::InstallStop);
+                // a new installation asks for its login again, and what is typed then counts
+                self.account_sent = false;
                 self.go(Screen::Disk);
             }
         }
@@ -693,7 +700,7 @@ impl App {
                     // let "Connected" be seen for a moment, then carry on
                     if now - self.entered > 0.9 {
                         self.net_waiting = false;
-                        self.go(Screen::ThisPc);
+                        self.go(self.after_network(Screen::ThisPc));
                     }
                 } else if self.snap.net.phase == NetPhase::Offline || !matches!(self.snap.net.apple, Reach::Unknown | Reach::Checking | Reach::Ok) {
                     self.net_waiting = false;
@@ -860,7 +867,7 @@ impl App {
                         row(ui, "Remote help", "On", &format!("debug port {port}, asked for when this PC was started"));
                     }
                     ui.add_space(S8);
-                    w::para(ui, Type::Small, MUTED, "The installed system does not record which Anathema put it there yet. Note the lines above if you report a problem.");
+                    w::para(ui, Type::Small, INK2, "The installed system does not record which Anathema put it there yet. Note the lines above if you report a problem.");
                     buttons(ui, &mut |ui| {
                         let r = w::button(ui, Btn::Primary, "Close", true);
                         if self.take_focus("Close") {
@@ -923,6 +930,7 @@ impl App {
                         w::para(ui, Type::Body, INK, format!("Remember: {} The drive is erased all the same.", warn.short));
                     }
                     w::para(ui, Type::Body, INK2, "This can’t be undone, and it starts as soon as you confirm. No other drive is touched.");
+                    w::para(ui, Type::Body, INK2, crate::model::AFTER_WHOLE);
                     buttons(ui, &mut |ui| {
                         // the safe choice is the default and sits on the right (5.13)
                         let r = w::button(ui, Btn::Primary, "Cancel", true);
@@ -977,7 +985,7 @@ impl App {
                         Some(l) => w::para(ui, Type::Body, INK2, format!("macOS goes into {} of {what}: {} for macOS{}.", human_size(region.size), human_size(l.macos), if region.size - l.esp - l.macos >= GIB { ", and the rest stays free" } else { "" })),
                         None => w::para(ui, Type::Body, INK2, format!("macOS goes into {} of {what}.", human_size(region.size))),
                     };
-                    w::para(ui, Type::Body, INK2, "macOS starts now, once, when this is done. Later, pick it in your PC’s boot menu (F12 on most PCs). The PC keeps starting what it always did.");
+                    w::para(ui, Type::Body, INK2, format!("macOS starts now, once, when this is done. Later, pick it in your PC’s boot menu (F12 on most PCs). {}", crate::model::AFTER_BESIDE));
                     if let Some(warn) = self.wont_start() {
                         w::para(ui, Type::Body, INK, format!("Remember: {} The installation goes ahead all the same.", warn.short));
                     }

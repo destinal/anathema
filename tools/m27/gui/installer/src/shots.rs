@@ -332,6 +332,14 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         st.app.password2 = "analytical".into();
         st.wait("the download to show", |s| s.install.stages.get(1).is_some_and(|d| d.total > 0 && d.done > d.total / 4))
     })?;
+    shot("22b-account-other-keys", "speed=4", &|st| {
+        start_install(st, false)?;
+        st.app.screen = Screen::Account;
+        st.app.layout_id = "de".into();
+        st.app.password = "a<b>c^".into();
+        st.app.password2 = "a<b>c^".into();
+        st.wait("the download to show", |s| s.install.stages.get(1).is_some_and(|d| d.total > 0 && d.done > d.total / 4))
+    })?;
     shot("23-account-errors", "speed=4", &|st| {
         start_install(st, false)?;
         st.app.screen = Screen::Account;
@@ -357,6 +365,13 @@ pub fn run(dir: &str, sz: &str, only: Option<&str>) -> Result<usize, String> {
         start_install(st, true)?;
         st.app.screen = Screen::Install;
         st.wait("the cooling", |s| s.install.cooling.active() && s.install.stages.get(1).is_some_and(|d| d.done > 0))
+    })?;
+    shot("25c-install-no-internet", "speed=30", &|st| {
+        start_install(st, true)?;
+        st.app.screen = Screen::Install;
+        st.wait("the download", |s| s.install.stages.get(1).is_some_and(|d| d.total > 0 && d.done > d.total / 3))?;
+        st.sim.set_internet(false);
+        st.wait("the wait", |s| s.install.stages.get(1).is_some_and(|d| d.note == crate::backend::NO_NET))
     })?;
     shot("26-install-details", "speed=30", &|st| {
         start_install(st, true)?;

@@ -117,8 +117,11 @@ pub trait Platform: Send + Sync {
     // ---- network
     fn ifaces(&self) -> Vec<Iface>;
     fn link_up(&self, iface: &str);
-    /// Asks the network for an address and applies it. Blocks for at most `wait`.
+    /// Asks the network for an address and applies it. Blocks for at most `wait`; without an answer it goes on asking,
+    /// until `release`, another `dhcp` or `apply_static` on that interface.
     fn dhcp(&self, iface: &str, wait: Duration) -> Result<Ipv4, String>;
+    /// The address `dhcp` got on this interface, also when it came after the wait. Does not block.
+    fn lease(&self, iface: &str) -> Option<Ipv4>;
     fn apply_static(&self, iface: &str, ip: &Ipv4) -> Result<(), String>;
     /// Drops the interface's address (before another interface takes over).
     fn release(&self, iface: &str);
