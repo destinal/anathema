@@ -657,6 +657,141 @@ pub fn headless(t: &mut Tree, adbd: Option<(&Path, &[String])>) -> Result<()> {
     Ok(())
 }
 
+// ------------------------------------------------------------------------------------------------ profiles
+/// One line of the profile list (tools/m27/r273/lite/lite.list; the format is in its header).
+#[derive(Clone, Debug)]
+pub enum ProfileItem {
+    /// a launchd job off: `system` = the system domain (disabled.plist), else the user's (disabled.<uid>.plist)
+    Off { system: bool, label: String },
+    /// a preference: `system` = /Library/Preferences/DOMAIN.plist, else the user's ~/Library/Preferences
+    Pref { system: bool, domain: String, key: String, val: Value },
+}
+
+/// The light profiles. `Test` changes nothing a test could notice; `Lite` is every line and relaxes security checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Profile {
+    Test,
+    Lite,
+}
+
+impl std::str::FromStr for Profile {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "lite-test" => Ok(Profile::Test),
+            "lite" => Ok(Profile::Lite),
+            _ => bail!("profile {s:?}: lite-test or lite"),
+        }
+    }
+}
+
+/// Jobs a `test` line may never name, whatever its group says: without them a test on lite-test would pass where the
+/// standard image fails.
+const TEST_KEEPS: &[&str] = &[
+    "com.apple.WindowServer", "com.apple.loginwindow", "com.apple.Dock.agent", "com.apple.Finder", "com.apple.controlcenter",
+    "com.apple.SystemUIServer.agent", "com.apple.MobileFileIntegrity", "com.apple.sandboxd", "com.apple.security.syspolicy",
+    "com.apple.taskgated", "com.apple.securityd", "com.apple.securityd.system", "com.apple.secd", "com.apple.trustd", "com.apple.trustd.agent",
+    "com.apple.tccd", "com.apple.tccd.system", "com.apple.opendirectoryd", "com.apple.security.xprotectd", "com.apple.endpointsecurity.endpointsecurityd",
+    "com.apple.alf", "com.apple.ReportCrash", "com.apple.ReportCrash.Root", "com.apple.osanalytics.osanalyticshelper", "com.apple.coresymbolicationd",
+    "com.apple.spindump", "com.apple.containermanagerd", "com.apple.containermanagerd.system", "com.apple.notificationcenterui.agent",
+];
+
+fn profile_name_ok(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with("..") && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// The lines of a profile list that apply in `want`. Everything after `#` is a comment, but its `[group]` counts: a
+/// `test` line of the groups security and diag is an error. The whole list is checked, also what `want` leaves out.
+pub fn parse_profile(text: &str, want: Profile) -> Result<Vec<ProfileItem>> {
+    let mut out = vec![];
+    for (n, line) in text.lines().enumerate() {
+        let (code, note) = line.split_once('#').unwrap_or((line, ""));
+        let f: Vec<&str> = code.split_whitespace().collect();
+        if f.is_empty() {
+            continue;
+        }
+        let at = || format!("profile line {}: {line:?}", n + 1);
+        let from = match f[0] {
+            "test" => Profile::Test,
+            "lite" => Profile::Lite,
+            _ => bail!("{}: the first word is test or lite", at()),
+        };
+        let system = match f.get(2) {
+            Some(&"system") => true,
+            Some(&"user") => false,
+            _ => bail!("{}: the third field is system or user", at()),
+        };
+        let item = match (f[1], f.len()) {
+            ("off", 4) => {
+                ensure!(profile_name_ok(f[3]), "{}: bad label", at());
+                let guarded = TEST_KEEPS.contains(&f[3]) || note.contains("[security]") || note.contains("[diag]");
+                ensure!(from == Profile::Lite || !guarded, "{}: a test must see this job, so only lite may switch it off", at());
+                ProfileItem::Off { system, label: f[3].into() }
+            }
+            ("pref", 7) => {
+                ensure!(profile_name_ok(f[3]) && profile_name_ok(f[4]), "{}: bad domain or key", at());
+                let val = match f[5] {
+                    "bool" => Value::Bool(match f[6] {
+                        "true" => true,
+                        "false" => false,
+                        v => bail!("{}: bool {v:?}", at()),
+                    }),
+                    "int" => Value::Int(f[6].parse().with_context(at)?),
+                    "float" => Value::Real(f[6].parse().with_context(at)?),
+                    "string" => Value::Str(f[6].into()),
+                    // "empty", or strings joined by commas
+                    "array" if f[6] == "empty" => Value::Array(vec![]),
+                    "array" => Value::Array(f[6].split(',').map(|x| Value::Str(x.into())).collect()),
+                    t => bail!("{}: type {t:?} (bool, int, float, string, array)", at()),
+                };
+                ProfileItem::Pref { system, domain: f[3].into(), key: f[4].into(), val }
+            }
+            _ => bail!("{}: off system|user LABEL, or pref system|user DOMAIN KEY TYPE VALUE", at()),
+        };
+        if from <= want {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
+/// `m27-profile`: switch the list's jobs off in launchd's override files and write its preferences. Nothing is removed:
+/// `launchctl enable` brings a job back. `home` = the user's folder in the tree (Users/NAME), who owns the files there.
+pub fn profile(t: &mut Tree, items: &[ProfileItem], uid: u32, home: &str) -> Result<()> {
+    const D: &str = "private/var/db/com.apple.xpc.launchd";
+    let user_disabled = format!("{D}/disabled.{uid}.plist");
+    let (mut jobs, mut prefs) = (0, 0);
+    for i in items {
+        match i {
+            ProfileItem::Off { system, label } => {
+                let f = if *system { format!("{D}/disabled.plist") } else { user_disabled.clone() };
+                t.defaults_write(&f, label, Value::Bool(true), 0o644)?;
+                t.set(&f, Some(0), Some(0), None);
+                jobs += 1;
+            }
+            ProfileItem::Pref { system: true, domain, key, val } => {
+                t.defaults_write(&format!("Library/Preferences/{domain}.plist"), key, val.clone(), 0o644)?;
+                prefs += 1;
+            }
+            ProfileItem::Pref { system: false, domain, key, val } => {
+                for d in ["Library", "Library/Preferences"] {
+                    let rel = format!("{home}/{d}");
+                    if !t.exists(&rel) {
+                        t.mkdir(&rel)?;
+                        t.set(&rel, Some(uid), Some(20), Some(0o700));
+                    }
+                }
+                let f = format!("{home}/Library/Preferences/{domain}.plist");
+                t.defaults_write(&f, key, val.clone(), 0o600)?;
+                t.set(&f, Some(uid), Some(20), None);
+                prefs += 1;
+            }
+        }
+    }
+    t.say(format!("== profile: {jobs} launchd jobs off, {prefs} preferences ({home}, uid {uid})"));
+    Ok(())
+}
+
 /// The part of [`system_fixes`] that has to be done on the running system. launchd runs it at boot and again
 /// whenever loginwindow's preferences change. Every part checks first and does nothing when it is already done.
 pub const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-bootfix.sh");
@@ -1537,5 +1672,58 @@ mod tests {
         assert!(matches!(p.get("ProcessType"), Some(Value::Str(s)) if s == "Interactive"));
         assert_eq!(fs::read(r.join("usr/local/sbin/nocry-adbd")).unwrap(), b"\xcf\xfa\xed\xfe");
         assert!(pl("Library/LaunchDaemons/com.anathema.bootmark.plist").get("RunAtLoad").is_some());
+    }
+
+    const LITE_LIST: &str = include_str!("../../../tools/m27/r273/lite/lite.list");
+
+    #[test]
+    fn lite_test_leaves_what_a_test_must_see() {
+        let labels = |p| -> Vec<String> {
+            parse_profile(LITE_LIST, p).unwrap().into_iter().filter_map(|i| match i { ProfileItem::Off { label, .. } => Some(label), _ => None }).collect()
+        };
+        let (test, lite) = (labels(Profile::Test), labels(Profile::Lite));
+        assert!(test.len() > 100 && test.iter().all(|l| lite.contains(l)) && lite.len() > test.len() + 30, "{} {}", test.len(), lite.len());
+        assert!(test.iter().any(|l| l == "com.apple.metadata.mds"));
+        for keep in TEST_KEEPS {
+            assert!(!test.iter().any(|l| l == keep), "{keep}");
+        }
+        // the desktop looks as in the standard image, so screenshots compare
+        assert!(parse_profile(LITE_LIST, Profile::Test).unwrap().iter().all(|i| matches!(i, ProfileItem::Off { .. })));
+        // lite never switches off what checks signatures, sandboxes, permissions and passwords
+        for keep in ["com.apple.WindowServer", "com.apple.loginwindow", "com.apple.MobileFileIntegrity", "com.apple.sandboxd", "com.apple.security.syspolicy",
+                     "com.apple.tccd", "com.apple.tccd.system", "com.apple.securityd", "com.apple.securityd.system", "com.apple.trustd", "com.apple.opendirectoryd"] {
+            assert!(!lite.iter().any(|l| l == keep), "{keep}");
+        }
+        // a wrong mark is refused, whichever profile is asked for
+        for bad in ["test off user com.apple.ReportCrash", "test off system com.apple.x # [security] y", "test off system com.apple.x # [diag] y"] {
+            assert!(parse_profile(bad, Profile::Lite).is_err(), "{bad} parsed");
+        }
+        assert!(parse_profile("lite off user com.apple.ReportCrash # [diag] x", Profile::Test).unwrap().is_empty());
+    }
+
+    #[test]
+    fn profile_applies() {
+        let tmp = Tmp::new("profile");
+        let mut t = Tree::new(&tmp.0);
+        t.defaults_write("private/var/db/com.apple.xpc.launchd/disabled.plist", "com.apple.ftpd", Value::Bool(true), 0o644).unwrap();
+        let small = "test off system com.apple.metadata.mds # x | y\nlite off user com.apple.Siri.agent\n\n# c\n\
+                     lite pref user com.apple.dock launchanim bool false\nlite pref system com.apple.test n int 3 # z\n\
+                     lite pref user com.apple.dock persistent-apps array empty\nlite pref system com.apple.test l array a,b\n";
+        profile(&mut t, &parse_profile(small, Profile::Lite).unwrap(), 501, "Users/ada").unwrap();
+        let d = t.read_plist("private/var/db/com.apple.xpc.launchd/disabled.plist").unwrap().0;
+        assert!(matches!(d.get("com.apple.metadata.mds"), Some(Value::Bool(true))) && matches!(d.get("com.apple.ftpd"), Some(Value::Bool(true))));
+        let u = t.read_plist("private/var/db/com.apple.xpc.launchd/disabled.501.plist").unwrap().0;
+        assert!(matches!(u.get("com.apple.Siri.agent"), Some(Value::Bool(true))));
+        let f = "Users/ada/Library/Preferences/com.apple.dock.plist";
+        assert!(matches!(t.read_plist(f).unwrap().0.get("launchanim"), Some(Value::Bool(false))));
+        assert!(matches!(t.read_plist(f).unwrap().0.get("persistent-apps"), Some(Value::Array(v)) if v.is_empty()));
+        assert_eq!((&t.meta[f]["uid"], &t.meta[f]["mode"]), (&501.into(), &0o600.into()));
+        assert_eq!(t.meta["Users/ada/Library/Preferences"]["uid"], 501);
+        let tp = t.read_plist("Library/Preferences/com.apple.test.plist").unwrap().0;
+        assert!(matches!(tp.get("n"), Some(Value::Int(3))));
+        assert!(matches!(tp.get("l"), Some(Value::Array(v)) if v.len() == 2 && v[1].as_str() == Some("b")));
+        for bad in ["off system x", "test off sys x", "lite off system", "lite pref user d k bool maybe", "lite pref user d k list 1", "test off system ../x", "test frob system x"] {
+            assert!(parse_profile(bad, Profile::Lite).is_err(), "{bad} parsed");
+        }
     }
 }

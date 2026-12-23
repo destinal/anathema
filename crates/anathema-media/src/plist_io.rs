@@ -1,6 +1,6 @@
 //! Binary plist (bplist00) reader/writer and an XML writer for [`crate::plist::Value`], so the host can do what
 //! `plutil`, `defaults` and `PlistBuddy` did in the install guest. No dependency: only the types the target's
-//! property lists use (dict, array, string, int, real, bool, data). `date` is read, not written.
+//! property lists use (dict, array, string, int, real, bool, data, and the date of a binary file).
 use crate::plist::Value;
 use anyhow::{bail, ensure, Result};
 
@@ -45,8 +45,11 @@ pub fn parse_binary(b: &[u8]) -> Result<Value> {
             },
             1 => {
                 let w = 1usize << (m & 0xF);
-                ensure!(w <= 8 && p + w <= b.len(), "bad int");
-                Value::Int(if w == 8 { be(&b[p..p + 8]) as i64 } else { be(&b[p..p + w]) as i64 })
+                ensure!(w <= 16 && p + w <= b.len(), "bad int");
+                // cfprefsd writes some small numbers in 16 bytes (AKLastIDMSEnvironment in a user's .GlobalPreferences)
+                let v = be(&b[p + w.saturating_sub(8)..p + w]) as i64;
+                ensure!(w < 16 || be(&b[p..p + 8]) as i64 == v >> 63, "int beyond 64 bits");
+                Value::Int(v)
             }
             2 => {
                 let w = 1usize << (m & 0xF);
@@ -133,7 +136,12 @@ pub fn to_binary(v: &Value) -> Result<Vec<u8>> {
                 marker(&mut o, 6, u.len());
                 u.iter().for_each(|c| o.extend_from_slice(&c.to_be_bytes()));
             }
-            Value::Date(_) => bail!("writing dates to a bplist is not supported"),
+            // as parse_binary leaves it: seconds since 2001, whose shortest text reads back as the same number
+            Value::Date(d) => {
+                let secs: f64 = d.parse().map_err(|_| anyhow::anyhow!("date {d:?} is not from a binary plist: writing it is not supported"))?;
+                o.push(0x33);
+                o.extend_from_slice(&secs.to_bits().to_be_bytes());
+            }
             Value::Array(a) => {
                 marker(&mut o, 0xA, a.len());
                 for x in a {
@@ -282,6 +290,33 @@ mod tests {
         let v = sample();
         let b = to_binary(&v).unwrap();
         assert_eq!(normalize(&parse_binary(&b).unwrap()), normalize(&v));
+    }
+
+    /// What a user's .GlobalPreferences.plist of 27.3 holds: a 16-byte int and dates. Both must survive an edit.
+    #[test]
+    fn bplist_wide_int_and_date() {
+        let file = |hi: u64, lo: i64| {
+            let mut b = b"bplist00".to_vec();
+            b.extend_from_slice(&[0xA2, 1, 2, 0x14]);
+            b.extend_from_slice(&hi.to_be_bytes());
+            b.extend_from_slice(&lo.to_be_bytes());
+            b.push(0x33);
+            b.extend_from_slice(&820_160_508.587_852_f64.to_bits().to_be_bytes());
+            let tab = b.len() as u64;
+            b.extend_from_slice(&[8, 11, 28, 0, 0, 0, 0, 0, 0, 1, 1]);
+            for v in [3, 0, tab] {
+                b.extend_from_slice(&u64::to_be_bytes(v));
+            }
+            b
+        };
+        for (hi, lo) in [(0, 0), (0, 7), (u64::MAX, -5)] {
+            let v = parse_binary(&file(hi, lo)).unwrap();
+            let Value::Array(a) = &v else { panic!() };
+            assert!(matches!(a[0], Value::Int(i) if i == lo) && matches!(&a[1], Value::Date(d) if d.parse() == Ok(820_160_508.587_852_f64)));
+            assert_eq!(normalize(&parse_binary(&to_binary(&v).unwrap()).unwrap()), normalize(&v));
+        }
+        assert!(parse_binary(&file(1, 0)).is_err());
+        assert!(to_binary(&Value::Date("2026-12-23T14:21:48Z".into())).is_err());
     }
 
     #[test]
