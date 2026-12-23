@@ -58,3 +58,16 @@ static int anx_i_open_service(kauth_cred_t cred, void *service, unsigned int typ
     if (!anx_eval_on) return anx_h_iokit_check_open_service((uint64_t)cred, (uint64_t)service, (uint64_t)type, 0, 0, 0);
     return anx_iokit(ANX_OP_IOKIT_OPEN_SERVICE, service, type, 0, 0);
 }
+static int anx_i_get(kauth_cred_t cred, void *entry, const char *name) {
+    if (!anx_eval_on) return anx_h_iokit_check_get_property((uint64_t)cred, (uint64_t)entry, (uint64_t)name, 0, 0, 0);
+    return anx_iokit(ANX_OP_IOKIT_GET_PROPERTIES, entry, -1, name, 0);
+}
+/* all properties at once: 1 = the kernel asks the hook above about each and leaves the refused ones out */
+static int anx_i_filter(kauth_cred_t cred, void *entry) {
+    if (!anx_eval_on) return anx_h_iokit_check_filter_properties((uint64_t)cred, (uint64_t)entry, 0, 0, 0, 0);
+    static const int op = ANX_OP_IOKIT_GET_PROPERTIES;
+    struct anx_ctr *c;
+    struct anx_prof *f = anx_prof_get_for(current_proc(), &c, &op, 1);
+    if (f) anx_prof_put(f, c);
+    return f != 0;
+}
