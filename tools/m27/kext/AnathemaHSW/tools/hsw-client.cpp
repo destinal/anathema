@@ -3,6 +3,7 @@
 // hsw-client kill TIMES how    programs that are killed (how = kill) or exit without freeing anything (exit) while their shader runs without an end
 // hsw-client spin TURNS GROUPS TIMES   shaders that only turn; TURNS 0: without an end
 // hsw-client wait              one thread waits for what another signals after mapping a buffer; a connection closed under a waiting thread
+// hsw-client frames SECONDS    60 small jobs a second, as a desktop would send them: how many came late, and the longest wait
 // hsw-client many              how many connections one process gets
 // hsw-client on NAME wait      the same with another driver's service, as NVCleanGPU, also one with a mock card, which has no memory
 // hsw-client as UID ...        the same as another real user (still privileged)
@@ -156,6 +157,20 @@ static int spin(uint32_t turns, uint32_t groups, int times)
 	uint32_t w = e ? 0 : wait(30); printf("spin %u turns, %u groups, %d times: submit 0x%x, wait 0x%x after %.0f ms\n", turns, groups, times, e, w, (now() - t) * 1e3);
 	return w || e;
 }
+static int frames(double seconds)
+{
+	if (int e = begin()) return e;
+	const double t0 = now(); double worst = 0, sum = 0; int n = 0, late = 0, over100 = 0;
+	for (;; n++) {
+		const double due = t0 + n / 60.0; double t = now(); if (t - t0 > seconds) break;
+		if (t < due) usleep((unsigned)((due - t) * 1e6));
+		t = now(); if (spinJob(100, 1400) || wait(30)) { printf("frame %d failed\n", n); return 1; }
+		t = now() - t; sum += t; if (t > worst) worst = t; late += t > 1 / 60.0; over100 += t > 0.1;
+		while (now() > t0 + (n + 1) / 60.0 + 1 / 60.0) n++;                 // those it has missed
+	}
+	printf("frames: %d due in %.0f s, mean %.2f ms, %d later than 16.7 ms, %d later than 100 ms, longest %.0f ms\n", n, seconds, sum / (n + !n) * 1e3, late, over100, worst * 1e3);
+	return 0;
+}
 static int killed(int times, bool byKill)
 {
 	int bad = 0; double t0 = now(), worst = 0;
@@ -249,6 +264,7 @@ int main(int argc, char **argv)
 	if (argc > 2 && !strcmp(argv[1], "on")) { service = argv[2]; argc -= 2; argv += 2; }
 	if (argc > 2 && !strcmp(argv[1], "as")) { if (setreuid((uid_t)atoi(argv[2]), 0)) { printf("setreuid failed\n"); return 1; } argc -= 2; argv += 2; }
 	if (argc > 1 && !strcmp(argv[1], "wait")) { int r = waits(); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
+	if (argc > 1 && !strcmp(argv[1], "frames")) return frames(arg(2, 20));
 	if (argc > 1 && !strcmp(argv[1], "many")) { int n = 0; while (n < 200 && !begin()) n++; printf("%d connections\n%s\n", n, n == 8 ? "PASSED" : "FAILED"); return n != 8; }
 	if (argc > 1 && !strcmp(argv[1], "race")) { int r = race(arg(2, 5)); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
 	if (argc > 1 && !strcmp(argv[1], "edge")) { int r = edge(); printf("%s\n", r ? "FAILED" : "PASSED"); return r; }
