@@ -150,6 +150,18 @@ fn hex(b: &[u8]) -> String {
 }
 
 pub fn run(a: &Args) -> Result<i32> {
+    let code = fetch(a)?;
+    if code == 0 && a.flag("accept-license") {
+        // what the build would download later, so that it needs no network. Without it the build asks for it itself.
+        let cache = a.path("cache").unwrap_or_else(default_cache);
+        if let Err(e) = crate::kc::prefetch(&cache) {
+            ev::warn(format!("the kernel is not downloaded yet, the build will do it: {e:#}"));
+        }
+    }
+    Ok(code)
+}
+
+fn fetch(a: &Args) -> Result<i32> {
     let cache = a.path("cache").unwrap_or_else(default_cache);
     std::fs::create_dir_all(&cache).with_context(|| format!("creating {}", cache.display()))?;
     if durable::restarted(&cache) {
@@ -163,6 +175,7 @@ pub fn run(a: &Args) -> Result<i32> {
                 durable::remove(&cache.join(FETCHED))?;
             }
         }
+        crate::kc::recheck(&cache)?;
         // a whole package has no list of what was flushed
         durable::remove(&cache.join("InstallAssistant.sha256"))?;
     }

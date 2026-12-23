@@ -722,7 +722,7 @@ fn after_a_restart(out: &Path, cache: &Path) -> Result<()> {
         drop_dir(cache.join("work").join(fetch::BUILD))?;
     }
     if !out.join(".done/kernel").exists() {
-        drop_dir(cache.join("kdk"))?;
+        kc::recheck(cache)?;
     }
     Ok(())
 }
@@ -794,7 +794,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         let (out, cache) = (d.join("out"), d.join("cache"));
         let work = cache.join("work").join(fetch::BUILD);
-        for p in [out.join(".done"), work.clone(), cache.join("kdk/x")] {
+        let kit = cache.join("kdk").join(anathema_media::kdk::pin::KDK_27.build);
+        for p in [out.join(".done"), work.clone(), kit.clone()] {
             std::fs::create_dir_all(p).unwrap();
         }
         let runs = std::cell::Cell::new(0);
@@ -815,7 +816,15 @@ mod tests {
         std::fs::write(out.join(".boot"), "an earlier start").unwrap();
         if durable::restarted(&out) {
             after_a_restart(&out, &cache).unwrap();
-            assert!(!work.exists() && cache.join("kdk/x").exists(), "the kernel step was finished, the extraction was not");
+            assert!(!work.exists() && kit.exists(), "the kernel step was finished, the extraction was not");
+            // and with the kernel step unfinished the half-unpacked kit goes, and so does the word that it was downloaded
+            std::fs::write(cache.join("kdk/fetched"), "x").unwrap();
+            std::fs::remove_file(out.join(".done/kernel")).unwrap();
+            std::fs::write(out.join(".boot"), "an earlier start").unwrap();
+            after_a_restart(&out, &cache).unwrap();
+            assert!(!kit.exists() && !cache.join("kdk/fetched").exists());
+            steps("a", true).unwrap();
+            runs.set(1);
         }
         // a step that is cut while it is made again for other parameters doesn't pass for the old one
         assert!(steps("b", false).is_err());
