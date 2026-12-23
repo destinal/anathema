@@ -205,6 +205,10 @@ static VkFormat anaStorageFormat(AnaVk *vk, VkFormat f)
 		anaLog("newTexture: pixel format %lu is not supported (%s)", (unsigned long)_pf, getprogname());
 		return nil;
 	}
+	if (_fmt->blockW > 1 && !vk->features.textureCompressionBC) {
+		anaLog("newTexture: no block-compressed formats on this device (%lu)", (unsigned long)_pf);
+		return nil;
+	}
 	_width = desc.width;
 	_height = desc.height;
 	_depth = desc.depth;

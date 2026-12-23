@@ -88,7 +88,7 @@ static void formats(void)
 		NSUInteger row = bc ? 2 * f->bytes : 8 * f->bytes;
 		fillFmt(f, raw, bc ? 4 : 64, 7 + k);
 		put(t, 0, 0, raw, row, 0);
-		const char *rt = isInt(f->kind) ? "u32" : strstr(f->name, "sRGB") ? "f32:0.002" : bc ? "f32:0.009:0.009" : "f32:1e-6:1e-6";
+		const char *rt = isInt(f->kind) ? "u32" : bc ? "f32:0.009:0.009" : strstr(f->name, "sRGB") ? "f32:0.002" : "f32:1e-6:1e-6";
 		id<MTLBuffer> o = buf(NULL, 64 * 16);
 		if (run1(kern(kSrc, [NSString stringWithFormat:@"rd_%c", s]), MTLSizeMake(8, 8, 1), @[ t ], @[], @[ o ])) emit("read", rt, o.contents, 1024);
 		if (s == 'f' && run1(kern(kSrc, @"rd_h"), MTLSizeMake(8, 8, 1), @[ t ], @[], @[ o ])) emit("readhalf", bc ? "f32:0.009:0.009" : "f32:0.002:0.001", o.contents, 1024);
