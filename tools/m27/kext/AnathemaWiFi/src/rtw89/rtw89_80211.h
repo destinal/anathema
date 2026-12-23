@@ -146,8 +146,10 @@ struct ieee80211_eht_mcs_nss_supp_bw { union { struct { u8 rx_tx_mcs9_max_nss, r
 struct ieee80211_eht_mcs_nss_supp { union { struct ieee80211_eht_mcs_nss_supp_20mhz_only only_20mhz; struct { struct ieee80211_eht_mcs_nss_supp_bw _80, _160, _320; } bw; }; };
 struct ieee80211_sta_eht_cap { bool has_eht; struct ieee80211_eht_cap_elem_fixed eht_cap_elem; struct ieee80211_eht_mcs_nss_supp eht_mcs_nss_supp; u8 eht_ppe_thres[32]; };
 /* HE MAC and PHY Capabilities Information, 9.4.2.248: field X at bit N of the element is in octet N / 8.
- * Checked 2026-12-23 against two other BSD-licensed readings of the standard: every HE name against FreeBSD's
- * sys/net80211/ieee80211.h, HT and VHT against that and hostap's ieee802_11_defs.h (test/rtw89 has the numbers) */
+ * Checked 2026-12-23: the HE MAC and PHY bits, HE Operation and the 6 GHz capability against FreeBSD's
+ * sys/net80211/ieee80211.h, HT and VHT against that and hostap's ieee802_11_defs.h (both BSD, both written from the
+ * standard). Not found there, so still from memory: the PPE threshold and HE-MCS field values, triggers, most of EHT.
+ * The standard's own tables weren't at hand. test/rtw89 looks at the finished elements */
 #define IEEE80211_HE_MAC_CAP0_HTC_HE 0x01
 #define IEEE80211_HE_MAC_CAP1_TF_MAC_PAD_DUR_16US 0x08
 #define IEEE80211_HE_MAC_CAP2_ALL_ACK 0x02

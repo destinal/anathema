@@ -29,3 +29,5 @@ clang $CF src/iwl/amrr.c test/test_amrr.c -o "$t/test_amrr"
 # MediaTek; MT76_FW="patch.bin ram.bin ..." also checks the real firmware files
 clang $CF src/mt76/mt76_fw.c src/mt76/mt76_air.c src/mt76/test_fw.c -o "$t/test_mt76_fw"
 "$t/test_mt76_fw" ${MT76_FW:-}
+# Realtek; RTW89_FW=directory with rtw8852c_fw-2.bin runs the driver's own code too (test/rtw89/run.sh)
+bash test/rtw89/run.sh

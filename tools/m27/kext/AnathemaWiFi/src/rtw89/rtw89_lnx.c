@@ -133,9 +133,10 @@ void *rtw_kzalloc(size_t n)
 
 void kfree(const void *p)
 {
-	struct mem *m = (struct mem *)(uintptr_t)p - 1;
+	struct mem *m;
 	if (!p)
 		return;
+	m = (struct mem *)(uintptr_t)p - 1;
 	if (m->magic != MEM_MAGIC) {
 		rtw_os_log("rtw89: freeing %p, which isn't allocated\n", p);	/* leak it: better than a damaged heap */
 		return;
@@ -171,10 +172,11 @@ void *rtw_devm(struct device *d, const void *copy, size_t n)
 
 void devm_kfree(struct device *d, const void *p)
 {
-	struct devm *m = (struct devm *)(uintptr_t)p - 1;
+	struct devm *m;
 	(void)d;
 	if (!p)
 		return;
+	m = (struct devm *)(uintptr_t)p - 1;
 	list_del(&m->l);
 	kfree(m);
 }

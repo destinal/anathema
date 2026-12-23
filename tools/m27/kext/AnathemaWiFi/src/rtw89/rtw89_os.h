@@ -44,6 +44,7 @@ typedef __PTRDIFF_TYPE__ rtw_ssize_t;
 #define __printf(a, b) __attribute__((format(printf, a, b)))
 #define noinline_for_stack __attribute__((noinline))
 #define noinline __attribute__((noinline))
+#undef __always_inline
 #define __always_inline inline __attribute__((always_inline))
 #define __counted_by(m)
 #define __counted_by_le(m)
