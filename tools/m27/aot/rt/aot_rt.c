@@ -854,7 +854,7 @@ static __attribute__((noinline)) void enter_signal(cpu_t *c, eframe *f) {
 }
 
 /* Called from aot_enter. */
-void (*aot_sw_door)(cpu_t *c, eframe *f);
+__attribute__((weak, visibility("hidden"))) void (*aot_sw_door)(cpu_t *c, eframe *f); /* set by aot_swhook.c, when that is linked in */
 void aot_enter_arm(cpu_t *c, eframe *f) { enter_arm(c, f); }
 void aot_enter_c(eframe *f) {
     cpu_t *c = aot_cpu_fast();
