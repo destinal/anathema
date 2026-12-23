@@ -13,7 +13,8 @@ F=/var/run/anathema-metal.status
 s=$(cat $F 2>/dev/null) || {
 	/usr/local/sbin/anathema-metalcheck
 	s=$?
-	[ "$(id -u)" != 0 ] || echo $s > $F
+	# only an answer is kept: after a check that failed, the login asks again
+	case "$(id -u) $s" in "0 0" | "0 1") echo $s > $F ;; esac
 }
 [ "$s" = 1 ] || exit 0
 # An app's own XPC services (com.apple.WebKit.GPU draws Safari's pages) get nothing of launchd's environment; libxpc hands

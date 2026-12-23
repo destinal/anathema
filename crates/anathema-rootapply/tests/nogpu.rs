@@ -88,8 +88,16 @@ fn a_check_that_fails_changes_nothing() {
     for (name, check) in [("unasked", "exit 2"), ("missing", "exit 127"), ("refused", "exit 126"), ("crash", "kill -SEGV $$")] {
         let m = Mac::new(name, check);
         assert_eq!(m.run("bootfix", 0).0, "", "{name}");
-        assert_eq!(m.run("anathema-nogpu", 501), ("".into(), false), "{name}");
+        assert_eq!(m.run("anathema-nogpu", 501), ("".into(), true), "{name}");
     }
+}
+
+#[test]
+fn after_a_check_that_failed_at_boot_the_login_asks_again() {
+    // seen with Venus on the host's lavapipe: too slow during the boot, no device at the login
+    let m = Mac::new("slow", "[ \"$(id -u)\" = 0 ] && exit 2; exit 1");
+    assert_eq!(m.run("bootfix", 0), ("".into(), true));
+    assert_eq!(m.run("anathema-nogpu", 501), (SET.into(), true));
 }
 
 #[test]

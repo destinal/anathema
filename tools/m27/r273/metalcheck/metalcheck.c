@@ -19,7 +19,7 @@ static void late(int s) { (void)s; _exit(2); }
 
 int main(void) {
 	signal(ALRM, late);
-	alarm(20);
+	alarm(60); // a busy boot: 20 s were too few for a Venus device on the host's CPU
 	setenv("ANATHEMA_METAL_ASK", "1", 1);
 	// Metal names a default device only in a process that has CoreGraphics loaded
 	void *cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", NOW);
