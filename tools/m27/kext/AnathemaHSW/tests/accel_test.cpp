@@ -12,7 +12,7 @@ void hswLock() { if (locked++) { printf("FAIL: the lock is taken twice\n"); abor
 void hswUnlock() { locked--; }
 void hswWork() { if (pump && h) { hswLock(); hgtPump(h); hswUnlock(); } }
 void hswSleepMs(uint32_t) { hswLock(); hgtPump(h); sim->t += 1000000; hswUnlock(); }
-HgtOwner hswSelf() { return {}; }
+static HgtOwner self; HgtOwner hswSelf() { return self; }
 static int leavingNow; int hswLeaving() { return leavingNow; }
 void *hswAlloc(size_t n) { return calloc(1, n); }
 void hswFree(void *p, size_t) { free(p); }
@@ -63,6 +63,8 @@ int main()
 		h->unchecked = true; CHECK(!nvc_accel_chan_push(b.ch, &loop, 1, &b.seq) && b.seq == before + 1); h->unchecked = false;
 		CHECK(!a.store(11)); a.wait(); b.wait();
 		CHECK(a.p()[1024] == 11 && nvc_accel_chan_error(b.ch) && !nvc_accel_chan_error(a.ch) && nvc_accel_chan_completed(b.ch) == before);
+		// a program that is out is told so, others aren't
+		{ self = {77, 501, {7}}; const HgtOwner me = self; CHECK(!hswRefused()); h->bad[5] = HgtBad{me, false, 20, h->ops.now(h->ops.ctx), h->ops.now(h->ops.ctx) + 1000000000}; CHECK(hswRefused()); nvc_accel_conn *c; CHECK(nvc_accel_open(&c) == AGPU_ENODEV); self = {78, 501, {8}}; CHECK(!hswRefused()); self = {}; h->bad[5] = HgtBad{}; }
 		// the driver stops while both are connected
 		hswLock(); hswAccelUse(nullptr, 0); hgtStop(h); hswUnlock(); h = nullptr;
 		CHECK(a.store(12) == AGPU_ENODEV && nvc_accel_chan_error(a.ch) && !nvc_accel_keep_pages());

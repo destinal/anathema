@@ -502,10 +502,12 @@ bool enter(Hgt *h, HgtSpace *s)
 	if (!waitCrumb(h, h->crumb, 50000) || hws(h, HGT_HWS_DIR) != ppDir(s)) {
 		LOG(h, "client %u: directory %x instead of %x, head %x tail %x ipehr %x", s->idx, hws(h, HGT_HWS_DIR), ppDir(s), rd(h, RING_HEAD), h->tail, rd(h, RING_IPEHR));
 		h->st.badDir++;
-		s->dead = true;
+		if (h->twice == s) s->dead = true;                  // its image is as it was, and it has done nothing wrong: once more, from a reset
+		h->twice = s;
 		if (reset(h) && !s->idx) lose(h);
 		return false;
 	}
+	h->twice = nullptr;
 	part(h, 6);
 	h->st.switches++;
 	h->sliceNs = h->ops.now(h->ops.ctx);
@@ -599,12 +601,29 @@ bool charge(Hgt *h, const HgtOwner &o, bool user, uint32_t points)
 	return true;
 }
 
+HgtKnown *known(Hgt *h, const HgtOwner &o)
+{
+	for (HgtKnown &k : h->known) if (k.who.pid && k.who.uid == o.uid && !__builtin_memcmp(k.who.code, o.code, sizeof o.code)) return &k;
+	return nullptr;
+}
+void works(Hgt *h, const HgtOwner &o)                       // one of its jobs has ended well
+{
+	if (!o.pid) return;
+	const HgtBad *b = bad(h, o, false);
+	if (b && b->points) return;
+	HgtKnown *k = known(h, o);
+	if (!k) for (HgtKnown &x : h->known) if (!k || (k->who.pid && (!x.who.pid || x.at < k->at))) k = &x;    // the one not seen for longest makes room
+	*k = HgtKnown{o, h->ops.now(h->ops.ctx)};
+}
+// Was a job of it stopped lately? Nobody's programs (pid 0) count as such
+bool suspect(Hgt *h, const HgtOwner &o) { const HgtBad *b = o.pid ? bad(h, o, false) : nullptr; return !o.pid || (b && b->points); }
+
 // A job of this program was stopped
 void strike(Hgt *h, const HgtOwner &o, uint32_t points)
 {
 	if (!o.pid) return;
-	const HgtBad *was = bad(h, o, false);
-	if (!was || h->ops.now(h->ops.ctx) >= was->until) if (charge(h, o, true, points)) { h->st.userBans++; LOG(h, "user %u: too many jobs stopped, of several programs: no new connections for a while", o.uid); }
+	if (HgtKnown *k = known(h, o)) *k = HgtKnown{};
+	if (!bad(h, o, false) && charge(h, o, true, points)) { h->st.userBans++; LOG(h, "user %u: jobs of one new program after another stopped: for %u s only its programs that have worked before get new connections", o.uid, (unsigned)(HGT_BAN_USER_NS / 1000000000)); }
 	if (charge(h, o, false, points)) { h->st.bans++; LOG(h, "program %u, code %02x%02x%02x%02x.. of user %u: too many jobs stopped: it gets no more of the engine", o.pid, o.code[0], o.code[1], o.code[2], o.code[3], o.uid); }
 	if (hgtBanned(h, o)) for (HgtSpace &s : h->space) if (s.open && s.owner.pid == o.pid) s.dead = true;     // its other connections; other processes with this code keep theirs until they hang too
 }
@@ -815,6 +834,7 @@ static void retire(Hgt *h)
 		h->done++;
 		const uint64_t t = h->ops.now(h->ops.ctx), took = t - h->startNs;
 		if (j.s && j.seq > j.s->good) j.s->good = j.seq;
+		if (j.s && j.s->prog && !j.s->prog->ran) works(h, j.s->owner);
 		ranFor(h, j.s, t, took);
 		finish(h, j);
 		h->st.jobs++;
@@ -834,7 +854,7 @@ static void retire(Hgt *h)
 			if (t - from > (gone ? h->leaveMs : alone) * 1000000ull) return true;
 			return h->waitNs && t - (from > h->waitNs ? from : h->waitNs) > ms * 1000000ull;
 		};
-		if (over(h->moveNs, h->hangMs, h->hangAloneMs)) hang(h, "no progress");
+		if ((gone || !h->cur || suspect(h, h->cur->owner)) && over(h->moveNs, h->hangMs, h->hangAloneMs)) hang(h, "no progress");
 		else if (over(h->startNs, h->jobMs, h->jobAloneMs)) hang(h, gone ? "its program is gone" : "it ran too long");
 	} else h->waitNs = 0;
 }
@@ -873,7 +893,7 @@ void hgtPump(Hgt *h)
 bool hgtBanned(Hgt *h, const HgtOwner &owner)
 {
 	const uint64_t t = h->ops.now(h->ops.ctx);
-	for (const HgtBad &b : h->bad) if (owner.pid && t < b.until && same(b, owner, b.user)) return true;
+	for (const HgtBad &b : h->bad) if (owner.pid && t < b.until && same(b, owner, b.user) && !(b.user && known(h, owner))) return true;
 	return false;
 }
 

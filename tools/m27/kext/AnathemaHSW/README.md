@@ -27,9 +27,10 @@ Every client has its own page directory, scratch page and register image. One cl
 4. restore the new client's registers, let the chip store which directory it uses, and compare: nothing of the client runs before that is right.
 
 ## Known gaps
+- Once in 14 million changes of client the chip named the new directory with bit 0 set (2026-12-23, cause unknown). Nothing runs then: the engine is reset and the client tries once more.
 - The engine's clock stays at its fastest non-turbo step while the driver runs, also when idle.
 - Interrupts come only through AnathemaFB when it sets modes (`anfb=33`); else the worker looks every millisecond.
-- A running shader can't be interrupted: whoever waits, waits until it ends or until the limit (0.5 s without progress, 3 s in all).
+- A running shader can't be interrupted: whoever waits, waits until it ends or until the limit (3 s).
 
 ## Seam with AnathemaFB (same PCI device)
 AnathemaFB has the GGTT entries below the length of BAR 2 and the display registers; AnathemaHSW the entries above it, except the first 128, and
@@ -43,18 +44,20 @@ runs the copy, still without privilege. Anything not on the list, a register out
 Copying and checking runs at about 1.3 GB/s for short commands (host), without the driver's lock, and the time counts as the program's.
 
 ## Jobs that don't end
-Looked at in `hgtPump`. Stopped are jobs without progress for 0.5 s, or running for 3 s in all, counted from when somebody else began to wait; 2 s and 10 s
-when nobody does; 0.2 s when the program is gone. Progress: the ring's position and the chip's counts of vertices, pixels, primitives and threads started.
+Looked at in `hgtPump`. Stopped are jobs that run for 3 s in all, counted from when somebody else began to wait; 10 s when nobody does; 0.2 s when the program is gone. If a job of the
+same program was stopped in the last two minutes, already after 0.5 s (2 s alone) without progress: the ring's position and the chip's counts of vertices, pixels, primitives and threads
+started. For others that says nothing, since a thread that works long shows none (a correct test, `t1_15_atomics`, was stopped for it when others waited).
 The engine is reset, that client's connection is dead, nobody else had work on the ring. The engine is shared by time used, and no more than about 4 ms of work or two jobs lie on the ring.
 macOS, 2026-12-23: 50 programs killed and 50 that left while their shader turned for ever: no memory, no GGTT entry and no connection left over.
 
 ## Who gets no more connections
-A stopped job gives 8 points, one whose program left or was killed while others waited 1; a point wears off in 15 s. They count for the program, which is its
-real user and the hash of its signed code (unsigned: its file), so starting again under another process number changes nothing. More than 16: no new connection
-for ten minutes, and this process's other connections end. Other processes with the same code keep theirs until they hang too.
-A program that changes its code each time is caught by its user's points: more than 63 (eight hangs, of three programs at least), and that user gets no new connection
-for two minutes. What is open goes on, other users never notice, and a program that is out no longer counts for its user. So another user's program can't be
-locked out, and one program alone can't lock out its user's others; a user's own programs that work together against that user can, for two minutes at a time.
+First the program: a stopped job gives it 8 points, one whose program left or was killed while others waited 1; a point wears off in 15 s. A program is its real user and the hash of its
+signed code (unsigned: its file), so starting again under another process number changes nothing. More than 16: no new connection for ten minutes, and this process's other connections end.
+Other processes with the same code keep theirs until they hang too.
+Its user only for a new program each time: only the FIRST stop of each program counts for the user. More than 127 (sixteen such programs in a short time): for two minutes only programs that
+have worked before (a job done, not stopped since; the last 64) get new connections. What is open goes on; other users, WindowServer among them, never notice.
+Who is refused gets kIOReturnNotPermitted (0xe00002e2), which means nothing else here.
+The rule before counted every stop for the user. In a mixed run of two hours two bad programs, 38 stops in the first hour, locked out everything else of that user again and again.
 
 ## What one program may take
 A process gets 8 connections, 64 jobs and 9 MB of batch copies at a time, the processes of one user together three quarters of what there is (127 connections, 256

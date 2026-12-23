@@ -248,9 +248,11 @@ int main(int argc, char **)
 		CHECK(!may(who(10, 501, 1)) && e == HGT_ELOST && !may(who(14, 501, 1)) && may(who(14, 502, 1)) && may(who(14, 0, 1)) && may(who(14, 501, 2)) && may(who(12, 501, 2)));
 		CHECK(spins(twin) && !may(who(14, 501, 1)) && may(who(6, 501, 2)));         // the rest of its processes hang too: that isn't its user's other programs' fault
 		r.s.t += 601ull * 1000000000; CHECK(may(who(10, 501, 1)) && h->st.bans == 1);
-		// a new code each time: its user is out for two minutes, not longer, nobody else, and what the user has open goes on
-		int n = 0; for (uint8_t k = 10; k < 40 && hangs(who(100u + k, 501, k)); k++) n++;
-		CHECK(n >= 7 && n <= 10 && h->st.userBans == 1 && !may(who(90, 501, 3)) && may(who(90, 502, 3)) && may(who(90, 88, 1)) && !otherCode->dead);
+		// a new code each time: its user gets no connections for new programs for two minutes, not longer; for those that have worked it does, nobody else notices, and what the user has open goes on
+		auto good = [&](const HgtOwner &o) { uint64_t q; HgtSpace *a = open(o); if (!a) return false; { Buf c(r, a, 0x10000, 1); c.store(0x10800, 5); c.go(&q); r.run(); CHECK(c.p()[512] == 5); } hgtClose(h, a); return true; };
+		CHECK(good(who(80, 501, 60)));
+		int n = 0; for (uint8_t k = 10; k < 50 && hangs(who(100u + k, 501, k)); k++) n++;
+		CHECK(n >= 15 && n <= 19 && h->st.userBans == 1 && !may(who(90, 501, 3)) && good(who(81, 501, 60)) && may(who(90, 502, 3)) && may(who(90, 88, 1)) && !otherCode->dead);
 		{ uint64_t q; Buf ca(r, otherCode, 0x10000, 1); ca.store(0x10800, 77); CHECK(!ca.go(&q)); r.run(); CHECK(ca.p()[512] == 77); }
 		r.s.t += 121ull * 1000000000; CHECK(may(who(90, 501, 3)));
 		// gone in the middle of a job: only while others wait, and only again and again
@@ -420,6 +422,49 @@ int main(int argc, char **)
 			  CHECK(r.s.t - t0 < (desk ? 20000000u : 530000000u)); r.run(); }
 			for (HgtSpace *x : {a, s, w}) hgtClose(h, x);
 			hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+		}
+	}
+	{   // a thread that works long shows no progress: the job of a program that never was stopped may take its 3 s while others wait; after a stop it has half a second
+		Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; HgtSpace *a = hgtOpen(h, &e, {10, 501, {1}}), *b = hgtOpen(h, &e, {11, 501, {2}});
+		for (int stopped = 0; stopped < 2; stopped++) {
+			{ Buf ca(r, a, 0x10000, 1), ka(r, a, 0x20000, 1), cb(r, b, 0x10000, 1); auto go = [&](uint32_t us) { spinPage(ka.p(), us); ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); CHECK(!ca.go(&q)); hgtPump(h); };
+			  go(2500000); cb.store(0x10800, 1); CHECK(!cb.go(&q)); const uint64_t t0 = r.s.t; r.run(); CHECK(a->dead == !!stopped && (r.s.t - t0 < 1000000000) == !!stopped);
+			  if (!stopped) { r.s.t += 1000000000; go(0); CHECK(h->cur == a); cb.at = 0; cb.store(0x10800, 1); CHECK(!cb.go(&q)); const uint64_t t1 = r.s.t; r.run(); CHECK(a->dead && r.s.t - t1 < 3300000000ull); } }
+			hgtClose(h, a); a = hgtOpen(h, &e, {12, 501, {1}}); CHECK(a);
+		}
+		hgtClose(h, a); hgtClose(h, b); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+	}
+	{   // the chip once says another directory than the one loaded (bit 0 set, once in 10 million changes, x2): nothing has run, the engine is reset and the client goes on. Twice in a row: it is out
+		for (int times = 1; times < 3; times++) {
+			Rig r(v); Hgt *h = r.h.get(); uint64_t q; HgtSpace *a = open(r), *b = open(r); static int left; r.s.verbose = false;
+			{ Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1); ca.store(0x10800, 1); ca.go(&q); r.run(); cb.store(0x10800, 1); cb.go(&q); r.run(); const uint64_t resets = h->st.resets; left = times;
+			  auto delay = h->ops.delay; static void (*real)(void *, uint32_t); real = delay; static Hgt *hh; hh = h; static uint32_t want; want = a->pdPage * 4 << 10;
+			  h->ops.delay = [](void *c, uint32_t us) { real(c, us); volatile uint32_t *d = (volatile uint32_t *)hh->hws.cpu + HGT_HWS_DIR; if (left && *d == want && ((volatile uint32_t *)hh->hws.cpu)[HGT_HWS_CRUMB] == hh->crumb) { *d |= 1; left--; } };
+			  ca.at = 0; ca.store(0x10800, 7); ca.go(&q); r.run(); h->ops.delay = delay;
+			  CHECK(!left && h->st.badDir == (uint64_t)times && h->st.resets == resets + (uint64_t)times && a->dead == (times == 2) && ca.p()[512] == (times == 2 ? 1u : 7u));
+			  cb.at = 0; cb.store(0x10800, 9); cb.go(&q); r.run(); CHECK(cb.p()[512] == 9 && !b->dead); }
+			hgtClose(h, a); hgtClose(h, b); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+		}
+	}
+	{   // the mixed run x2 of 2026-12-23, two hours in: a program with endless shaders every 150 s, another stopped every 270 s, both the same user's, whose other programs come and go. None of those is ever
+		// refused, nor WindowServer. Then ten bad programs, each starting again as soon as it can, for ten minutes: the same. Then somebody with a new program each time, for ten minutes
+		static const char *name[] = {"two bad programs, two hours", "ten bad programs, ten minutes", "a new program each time, ten minutes"};
+		for (int kind = 0; kind < 3; kind++) {
+			Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; r.s.verbose = false; h->unchecked = false; uint32_t pid = 1000, refused = 0, desk = 0, fresh = 0, n = 0; uint64_t worst = 0, lost = 0;
+			auto one = [&](uint32_t uid, uint8_t c0, uint8_t c1, uint32_t us, HgtSpace *wait, bool *in) { HgtSpace *a = hgtOpen(h, &e, {++pid, uid, {c0, c1}}); *in = a; if (!a) return; const uint64_t t0 = r.s.t;
+				{ Buf c(r, a, 0x10000, 1), k(r, a, 0x20000, 1), w(r, wait, 0x30000, 1); spinPage(k.p(), us); c.at = (uint32_t)(copyGroups(c.p(), 0x20000, 0, 140) - c.p()); c.go(&q); hgtPump(h);
+				  if (us == ~0u) { w.store(0x30800, 1); w.go(&q); const uint64_t t1 = r.s.t; while (wait->submitted != wait->completed) { hgtPump(h); r.s.t += 1000000; } if (r.s.t - t1 > worst) worst = r.s.t - t1; lost += r.s.t - t0; } r.run(); }
+				hgtClose(h, a); };
+			HgtSpace *ws = hgtOpen(h, &e, {88, 88, {88}}); bool in;
+			for (uint8_t k = 0; k < 4; k++) one(501, 1, k, 1000, ws, &in);         // programs of the user's that have worked
+			const uint64_t start = r.s.t, end = start + (kind ? 600ull : 7200ull) * 1000000000; uint64_t due[10] = {}, step = 0;
+			while (r.s.t < end) {
+				for (uint8_t k = 0; k < (kind == 0 ? 2 : kind == 1 ? 10 : 1); k++) if (r.s.t >= due[k]) { const uint32_t c = kind == 2 ? fresh + 10 : k; one(501, (uint8_t)(2 + (c >> 8)), (uint8_t)c, ~0u, ws, &in); if (in) { n++; fresh++; } due[k] = r.s.t + (kind == 0 ? k ? 270ull : 150ull : 1ull) * 1000000000; }
+				one(501, 1, (uint8_t)(step % 4), 1000, ws, &in); refused += !in; one(88, 88, 1, 1000, ws, &in); desk += !in; step++; r.s.t += 1000000000;
+			}
+			if (v) printf("  %s: %u jobs stopped, %.1f %% of the time lost, the longest wait of WindowServer %lu ms; the user's other programs refused %u of %lu times, WindowServer's %u; the user out %lu times\n", name[kind], n, 100.0 * (double)lost / (double)(r.s.t - start), worst / 1000000, refused, step, desk, h->st.userBans);
+			CHECK(!refused && !desk && worst < 3300000000ull && (kind == 2) == !!h->st.userBans && lost * 8 < r.s.t - start && !ws->dead);
+			hgtClose(h, ws); CHECK(!hgtLeftovers(h)); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 		}
 	}
 	{   // checking outside the lock: a client whose batch is being read keeps its pages, others go on; its time is charged, also when the job is refused

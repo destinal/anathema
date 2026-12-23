@@ -96,11 +96,14 @@ struct HgtSpace {
 	uint64_t good;                      // the last one that the chip finished
 };
 
-// Points for time taken from others, counted for a program (user and code) and for a user. They wear off one by one. More than the limit: no new
-// connection for a while. A program counts for its user only until it is out itself, so one program alone never shuts its user's others out.
-enum { HGT_SIGNS = 12, HGT_BAD = 64, HGT_PT_HANG = 8, HGT_PT_LEFT = 1, HGT_PT_PROGRAM = 16, HGT_PT_USER = 63 };     // three hangs within two minutes; eight of a user's programs together
+// Points for time taken from others, counted for a program (user and code). They wear off one by one. More than the limit: no new connection for a while.
+// A user gets them only for the FIRST stop of each program: what counts there is new programs again and again, not one or ten that keep hanging, which are
+// out by themselves. A user over the limit gets new connections only for programs that have worked before.
+enum { HGT_SIGNS = 12, HGT_BAD = 64, HGT_KNOWN = 64, HGT_PT_HANG = 8, HGT_PT_LEFT = 1, HGT_PT_PROGRAM = 16, HGT_PT_USER = 127 };     // three hangs within two minutes; sixteen programs that nobody had seen hang
 static const uint64_t HGT_PT_NS = 15ull * 1000000000, HGT_BAN_NS = 600ull * 1000000000, HGT_BAN_USER_NS = 120ull * 1000000000;
 struct HgtBad { HgtOwner who; bool user; uint32_t points; uint64_t at, until; };       // user: every program of this user. at: points are right for this time. until: out until then
+
+struct HgtKnown { HgtOwner who; uint64_t at; };         // a program that had a job done and wasn't stopped since; at: last seen
 
 struct HgtBatch { uint32_t va, bytes; };
 struct HgtJob {
@@ -161,13 +164,16 @@ struct Hgt {
 	HgtJob job[HGT_JOBS];
 	uint8_t order[HGT_JOBS];            // which job is where in the queue: [done, put) in order; [done, issued) are on the hardware
 	uint32_t done, issued, put;
-	// When a job is stopped: no sign of progress for so long, or running for so long in all. The first two count from when somebody else
+	// When a job is stopped: running for so long in all; and if its program was stopped lately, already without a sign of progress for so long: a
+	// thread that works long shows none, so for the others that says nothing (t1_15_atomics was stopped for it). The first two count from when somebody else
 	// began to wait; the Alone ones hold when nobody does; leaveMs is for a client that is gone.
 	uint32_t hangMs, jobMs, hangAloneMs, jobAloneMs, leaveMs;
 	uint64_t startNs, moveNs, waitNs;   // of the oldest job on the ring; of the last sign of life; since when somebody else waits (0: nobody)
 	uint32_t lastSign[HGT_SIGNS];
 	uint64_t usedFloor;                 // HgtUser.used of whoever had the engine last: nobody saves up time while idle
 	HgtBad bad[HGT_BAD];                // programs whose jobs were stopped, and their users
+	HgtKnown known[HGT_KNOWN];
+	HgtSpace *twice;                    // its directory wasn't loaded right: it gets one more try
 	HgtSpace *residue;                  // whose data may still be in the execution units; HGT_NOBODY: of someone who is gone
 	bool keepResidue;                   // tests only: shows that there is something to clear
 	uint32_t mark, looks, rest;         // of the clearing job
