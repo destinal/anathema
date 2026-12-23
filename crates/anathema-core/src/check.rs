@@ -48,6 +48,11 @@ fn judge(rules: &Value, kind: &str, facts: &Value) -> (String, String) {
     ("unknown".into(), "not tried yet".into())
 }
 
+/// (vendor, device) of every PCI function of the PC this runs on, None where this system can't be asked.
+pub fn pci() -> Option<Vec<(u16, u16)>> {
+    Some(probe().ok()?.pci.iter().map(|p| (p.vendor, p.device)).collect())
+}
+
 pub fn run() -> Result<()> {
     let hw = probe()?;
     let rules: Value = serde_json::from_str(COMPAT).context("compat.json")?;

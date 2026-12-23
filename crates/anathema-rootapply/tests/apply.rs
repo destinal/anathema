@@ -358,6 +358,8 @@ fn metal_layer_in_every_build_fix39_only_without_gpu() {
     put(&pay, "creds/shd.b64", b"AQID\nBA==\n");
     put(&pay, "Index.plist", b"idx");
 
+    put(&pay, "firmware/dir", b"/private/var/db/anathema/firmware");
+    put(&pay, "firmware/files/iwlwifi-cc-a0-77.ucode", b"intel");
     let cd = "Library/Preferences/com.apple.CoreDisplay.plist";
     for gpu in [false, true] {
         if gpu {
@@ -383,6 +385,11 @@ fn metal_layer_in_every_build_fix39_only_without_gpu() {
         assert_eq!((e("/Library/Anathema/Vulkan/lib/libvulkan.1.dylib")["uid"].as_u64(), e("/Library/Anathema/Vulkan/lib/libvulkan.1.dylib")["mode"].as_u64().map(|m| m & 0o7777)), (Some(0), Some(0o755)));
         assert_eq!(e("/usr/local/share/vulkan/icd.d/anathema_venus_icd.x86_64.json")["uid"].as_u64(), Some(0));
         assert_eq!(e("/System/Library/Extensions/AnathemaMetal.bundle/Contents/MacOS/AnathemaMetal")["mode"].as_u64().map(|m| m & 0o7777), Some(0o755));
+        let fw = "/private/var/db/anathema/firmware";
+        assert_eq!(fs::read(tree.join("private/var/db/anathema/firmware/iwlwifi-cc-a0-77.ucode")).unwrap(), b"intel");
+        for (p, mode) in [(fw.to_string(), 0o755), (format!("{fw}/iwlwifi-cc-a0-77.ucode"), 0o644)] {
+            assert_eq!((e(&p)["uid"].as_u64(), e(&p)["mode"].as_u64().map(|m| m & 0o7777)), (Some(0), Some(mode)), "only root writes there: {p}");
+        }
         // the package's own /Library entry (0700 here) does not change the system's folder
         if let Some(l) = m.get("/Library") {
             assert_eq!((l["gid"].as_u64(), l["mode"].as_u64().map(|m| m & 0o7777)), (Some(80), Some(0o755)), "/Library changed: {l}");

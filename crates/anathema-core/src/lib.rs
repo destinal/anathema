@@ -12,6 +12,7 @@ mod compare;
 mod disks;
 mod ev;
 mod fetch;
+mod firmware;
 mod importcheck;
 mod inputs;
 mod direct;
@@ -31,6 +32,8 @@ const USAGE: &str = "usage: anathema-core <command>
   check
   disks
   fetch --accept-license [--license-sha256 HEX] [--cache DIR] [--full] [--lazy]
+  firmware [--cache DIR] [--all] [--accept-licence SHA256[,SHA256]]    the Wi-Fi firmware this PC's cards need (--all: every card's), from
+                          linux-firmware into CACHE/firmware; shows each licence, fetches only under the accepted ones
   build --cache DIR --out DIR --password-stdin [--assets DIR] [--source PKG|URL] [--aot all|minimal|none] [--aot-backend cranelift|c] [--aot-glue clang|cranelift] [--aot-from DIR] [--jobs N] [--size BYTES] [--user NAME] [--full-name TEXT] [--test-autologin] [--allow-dev-rt] [--installed] [--keep-store] [--aot-during-extract] [--target PARTITION [--target-reserve BYTES] [--store target]] [--gpu]
   write-stick --disk image:PATH --confirm image:PATH --out DIR
   report [--out DIR] [--esp MOUNTPOINT] [--zip FILE]
@@ -125,11 +128,12 @@ pub fn default_cache() -> PathBuf {
 
 fn run(argv: &[String]) -> Result<i32> {
     let Some(cmd) = argv.first() else { bail!("{USAGE}") };
-    let a = Args::parse(&argv[1..], &["accept-license", "allow-fixed", "password-stdin", "test-autologin", "allow-dev-rt", "no-compress", "deterministic", "keep", "carry-meta", "test-vm", "installed", "full", "lazy", "keep-store", "aot-during-extract", "gpu"])?;
+    let a = Args::parse(&argv[1..], &["accept-license", "allow-fixed", "password-stdin", "test-autologin", "allow-dev-rt", "no-compress", "deterministic", "keep", "carry-meta", "test-vm", "installed", "full", "lazy", "keep-store", "aot-during-extract", "gpu", "all"])?;
     match cmd.as_str() {
         "check" => check::run()?,
         "disks" => disks::run()?,
         "fetch" => return fetch::run(&a),
+        "firmware" => return firmware::run(&a),
         "build" => build::run(&a)?,
         "write-stick" => stick::run(&a)?,
         "report" => report::run(&a)?,

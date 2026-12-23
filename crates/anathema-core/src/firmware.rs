@@ -1,0 +1,304 @@
+//! `firmware`: the files a Wi-Fi card needs and nobody else may hand out for us without its licence: this PC fetches
+//! them from linux-firmware, after the person has read and accepted the licence of each maker. data/firmware.json has
+//! names, sizes, hashes and cards; the kexts are built with the same list (tools/m27/kext/shared) and take nothing else.
+//!
+//! Wi-Fi firmware cannot be fetched over the Wi-Fi it is for, so a front end calls this while it has another network:
+//! when the stick is made, or in the installer before the volume is written. `build` then puts what lies in
+//! CACHE/firmware onto the volume.
+
+use crate::{default_cache, ev, fail, Args};
+use anathema_media::{hash, http};
+use anyhow::{anyhow, Context, Result};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const LIST: &str = include_str!("../data/firmware.json");
+
+struct List(Value);
+
+impl List {
+    fn ours() -> Self {
+        List(serde_json::from_str(LIST).expect("data/firmware.json, checked by the tests"))
+    }
+    fn rows(&self, k: &str) -> impl Iterator<Item = &Value> {
+        self.0[k].as_array().into_iter().flatten()
+    }
+    fn file(&self, name: &str) -> &Value {
+        self.rows("files").find(|f| f["file"] == name).expect("checked by the tests")
+    }
+    fn dir(&self) -> &str {
+        s(&self.0, "dir")
+    }
+}
+
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or_default()
+}
+
+/// One maker's licence and the files under it that are wanted.
+struct Want<'a> {
+    licence: &'a Value,
+    files: Vec<&'a Value>,
+    cards: Vec<String>,
+}
+
+/// What the cards need, by licence. None: a PC that can't be asked, or a stick for another one: every card.
+fn wanted<'a>(l: &'a List, pci: Option<&[(u16, u16)]>) -> Vec<Want<'a>> {
+    let mut names = BTreeSet::new();
+    let mut cards = Vec::new();
+    for c in l.rows("cards") {
+        let ids: Vec<&str> = c["pci"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let here: Vec<String> = match pci {
+            Some(p) => p.iter().map(|(v, d)| format!("{v:04x}:{d:04x}")).filter(|i| ids.contains(&i.as_str())).collect(),
+            None => ids.iter().map(|i| i.to_string()).collect(),
+        };
+        if !here.is_empty() {
+            let files: Vec<&str> = c["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            names.extend(files.iter().copied());
+            cards.push((here, files));
+        }
+    }
+    l.rows("licences")
+        .filter_map(|licence| {
+            let files: Vec<&Value> = names.iter().map(|n| l.file(n)).filter(|f| f["licence"] == licence["name"]).collect();
+            let mine = cards.iter().filter(|(_, fs)| fs.iter().any(|n| files.iter().any(|f| f["file"] == **n)));
+            let cards = mine.flat_map(|(ids, _)| ids.clone()).collect();
+            (!files.is_empty()).then_some(Want { licence, files, cards })
+        })
+        .collect()
+}
+
+pub fn dir(cache: &Path) -> PathBuf {
+    cache.join("firmware")
+}
+
+/// linux-firmware's file `path`, from the first place that has it with the right hash. The largest is 7.5 MB: whole or not
+/// at all, no part files.
+fn get(l: &List, path: &str, target: &Path, sha256: &str) -> Result<()> {
+    if target.is_file() && hash::sha256(&fs::read(target)?) == sha256 {
+        return Ok(());
+    }
+    let client = http::client()?;
+    let mut last = anyhow!("no source in the list");
+    for base in l.rows("sources").filter_map(Value::as_str) {
+        let url = base.replace("%s", path);
+        match http::get_bytes(&client, &url) {
+            Ok(b) if hash::sha256(&b) == sha256 => {
+                let part = target.with_extension("part");
+                fs::write(&part, b).and_then(|()| fs::rename(&part, target)).with_context(|| target.display().to_string())?;
+                return Ok(());
+            }
+            Ok(_) => last = anyhow!("{url} is not the file this version was made with"),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn accepted_mark(d: &Path, licence: &Value) -> PathBuf {
+    d.join(format!("accepted-{}.txt", s(licence, "name")))
+}
+
+pub fn run(a: &Args) -> Result<i32> {
+    let d = dir(&a.path("cache").unwrap_or_else(default_cache));
+    let pci = if a.flag("all") { None } else { Some(crate::check::pci().context("this system can't list its PCI cards: --all takes the firmware of every card")?) };
+    let accepted: Vec<&str> = a.opt("accept-licence").map(|v| v.split(',').collect()).unwrap_or_default();
+    fetch(&List::ours(), &d, pci.as_deref(), &accepted)
+}
+
+fn fetch(l: &List, d: &Path, pci: Option<&[(u16, u16)]>, accepted: &[&str]) -> Result<i32> {
+    let want = wanted(l, pci);
+    if want.is_empty() {
+        ev::log("no card of this PC needs a firmware file");
+        return Ok(0);
+    }
+    fs::create_dir_all(d)?;
+    let mut left = 0;
+    for w in &want {
+        let (name, sha) = (s(w.licence, "name"), s(w.licence, "sha256"));
+        let file = d.join(name);
+        get(l, s(w.licence, "path"), &file, sha).with_context(|| format!("the licence {name}"))?;
+        let bytes: u64 = w.files.iter().filter_map(|f| f["size"].as_u64()).sum();
+        let names: Vec<&str> = w.files.iter().map(|f| s(f, "file")).collect();
+        ev::emit(json!({"event": "firmware-licence", "name": name, "sha256": sha, "text": fs::read_to_string(&file)?, "files": names, "bytes": bytes, "cards": w.cards}));
+        if !accepted.contains(&sha) {
+            left += 1;
+            continue;
+        }
+        fs::write(accepted_mark(d, w.licence), format!("sha256 {sha}\n"))?;
+        for n in w.licence["notices"].as_array().into_iter().flatten() {
+            // the notice of a chip lies beside its files
+            let folder = |p: &str| p.rsplit_once('/').map(|x| x.0.to_string());
+            if w.files.iter().any(|f| folder(s(f, "path")) == folder(s(n, "path"))) {
+                let t = d.join(s(n, "path").replace('/', "-"));
+                get(l, s(n, "path"), &t, s(n, "sha256"))?;
+            }
+        }
+        let (mut prog, mut done) = (ev::Progress::new("bytes"), 0);
+        for f in &w.files {
+            get(l, s(f, "path"), &d.join(s(f, "file")), s(f, "sha256")).with_context(|| format!("the firmware {}", s(f, "file")))?;
+            done += f["size"].as_u64().unwrap_or(0);
+            prog.at(done, bytes);
+        }
+        ev::log(format!("{} firmware files of {name} are here", w.files.len()));
+    }
+    if left > 0 {
+        return fail("licence", format!("{left} of {} firmware licences not accepted: those cards stay without a driver", want.len()), "show each text, then run again with --accept-licence and the sha256 of the accepted ones, with commas between them").map(|()| 1);
+    }
+    Ok(0)
+}
+
+/// The files in CACHE/firmware that go onto the volume: right by size and hash, and under a licence that was accepted.
+fn ready(cache: &Path) -> Vec<PathBuf> {
+    ready_in(&List::ours(), &dir(cache))
+}
+
+fn ready_in(l: &List, d: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for licence in l.rows("licences").filter(|x| accepted_mark(d, x).is_file()) {
+        let good = |f: &Path, sha: &str| fs::read(f).is_ok_and(|b| hash::sha256(&b) == sha);
+        let files: Vec<PathBuf> = l.rows("files").filter(|f| f["licence"] == licence["name"]).map(|f| (d.join(s(f, "file")), s(f, "sha256"))).filter(|(p, h)| good(p, h)).map(|x| x.0).collect();
+        if files.is_empty() {
+            continue;
+        }
+        out.extend(files);
+        let text = d.join(s(licence, "name"));
+        if good(&text, s(licence, "sha256")) {
+            out.push(text);
+        }
+        for n in licence["notices"].as_array().into_iter().flatten() {
+            let t = d.join(s(n, "path").replace('/', "-"));
+            if good(&t, s(n, "sha256")) {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
+/// For the stamp of the step that makes the volume's files.
+pub fn stamp(cache: &Path) -> String {
+    ready(cache).iter().filter_map(|p| p.file_name()).map(|n| format!(" {}", n.to_string_lossy())).collect()
+}
+
+/// For root-apply: PAY/firmware/files, and the folder they go to in PAY/firmware/dir.
+pub fn payload(pay: &Path, cache: &Path) -> Result<()> {
+    let f = pay.join("firmware");
+    let _ = fs::remove_dir_all(&f);
+    let files = ready(cache);
+    if files.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(f.join("files"))?;
+    fs::write(f.join("dir"), List::ours().dir())?;
+    for p in &files {
+        fs::copy(p, f.join("files").join(p.file_name().context("no name")?)).with_context(|| p.display().to_string())?;
+    }
+    ev::log(format!("{} files of Wi-Fi firmware and licences go onto the volume", files.len()));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(w: &[Want]) -> Vec<String> {
+        w.iter().flat_map(|w| w.files.iter().map(|f| s(f, "file").to_string())).collect()
+    }
+
+    #[test]
+    fn a_pc_gets_the_files_of_its_own_cards() {
+        let l = List::ours();
+        assert!(wanted(&l, Some(&[(0x8086, 0x15bc), (0x10ec, 0x8168)])).is_empty());
+        let w = wanted(&l, Some(&[(0x8086, 0x15bc), (0x8086, 0x2723)]));
+        assert_eq!(names(&w), ["iwlwifi-cc-a0-77.ucode"]);
+        assert_eq!((s(w[0].licence, "name"), w[0].cards.as_slice()), ("LICENCE.iwlwifi_firmware", &["8086:2723".to_string()][..]));
+        let two = wanted(&l, Some(&[(0x14c3, 0x0616), (0x17cb, 0x1103)]));
+        assert_eq!(two.len(), 2, "two makers, two licences");
+        assert_eq!(names(&wanted(&l, None)).len(), l.rows("files").count(), "an unknown PC gets them all");
+    }
+
+    #[test]
+    fn the_list_is_whole() {
+        let l = List::ours();
+        for c in l.rows("cards") {
+            for f in c["files"].as_array().unwrap() {
+                l.file(f.as_str().unwrap());
+            }
+        }
+        for f in l.rows("files") {
+            assert!(l.rows("licences").any(|x| x["name"] == f["licence"]), "{f}");
+            assert!(f["size"].as_u64().is_some_and(|n| n > 0) && s(f, "sha256").len() == 64 && !s(f, "file").contains('/'), "{f}");
+        }
+        assert!(l.dir().starts_with("/private/var/"), "on the Data volume");
+    }
+
+    /// Nothing gets onto the volume without the accepted licence, and nothing with a wrong byte.
+    #[test]
+    fn only_accepted_and_whole_files_reach_the_volume() {
+        let cache = std::env::temp_dir().join(format!("anathema-fw-{}", std::process::id()));
+        let d = dir(&cache);
+        fs::create_dir_all(&d).unwrap();
+        let l = List::ours();
+        let licence = l.rows("licences").next().unwrap();
+        fs::write(d.join("iwlwifi-cc-a0-77.ucode"), b"not Intel's file").unwrap();
+        assert!(ready(&cache).is_empty(), "no licence accepted");
+        fs::write(accepted_mark(&d, licence), "").unwrap();
+        assert!(ready(&cache).is_empty(), "the file is not the pinned one");
+        payload(&cache.join("pay"), &cache).unwrap();
+        assert!(!cache.join("pay/firmware").exists());
+        fs::remove_dir_all(&cache).unwrap();
+    }
+
+    /// Two makers' files from a server of our own: only the accepted licence's come, and a changed file is not taken.
+    #[test]
+    fn fetches_only_under_an_accepted_licence_and_only_the_pinned_bytes() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::{Arc, Mutex};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = server.local_addr().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for c in server.incoming().flatten() {
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                let (mut first, mut line) = (String::new(), String::new());
+                r.read_line(&mut first).unwrap();
+                while r.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                let path = first.split(' ').nth(1).unwrap_or("/").trim_start_matches('/').to_string();
+                // "bad.bin" comes with other bytes than its name's hash says
+                let body = if path == "bad.bin" { "tampered".to_string() } else { format!("bytes of {path}") };
+                log.lock().unwrap().push(path);
+                let _ = write!(&c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        let sha = |p: &str| hash::sha256(format!("bytes of {p}").as_bytes());
+        let file = |p: &str, l: &str| json!({"file": p, "path": p, "size": format!("bytes of {p}").len(), "sha256": sha(p), "licence": l});
+        let l = List(json!({
+            "dir": "/private/var/x", "sources": [format!("http://{at}/%s")],
+            "licences": [{"name": "A", "path": "a.txt", "sha256": sha("a.txt")}, {"name": "B", "path": "b.txt", "sha256": sha("b.txt")}],
+            "files": [file("one.bin", "A"), file("two.bin", "B"), file("bad.bin", "B")],
+            "cards": [{"pci": ["8086:0001"], "files": ["one.bin"]}, {"pci": ["17cb:0002"], "files": ["two.bin"]}, {"pci": ["17cb:0003"], "files": ["bad.bin"]}],
+        }));
+        let d = std::env::temp_dir().join(format!("anathema-fwget-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let pc = [(0x8086, 1), (0x17cb, 2)];
+        let bins = || asked.lock().unwrap().iter().filter(|p| p.ends_with(".bin")).cloned().collect::<Vec<_>>();
+        // the texts only
+        let _ = fetch(&l, &d, Some(&pc), &[]);
+        assert!(bins().is_empty() && ready_in(&l, &d).is_empty(), "{:?}", bins());
+        let _ = fetch(&l, &d, Some(&pc), &[&sha("a.txt")]);
+        assert_eq!(bins(), ["one.bin"]);
+        assert_eq!(ready_in(&l, &d), [d.join("one.bin"), d.join("A")]);
+        assert_eq!(fetch(&l, &d, Some(&pc), &[&sha("a.txt"), &sha("b.txt")]).unwrap(), 0);
+        assert_eq!(bins(), ["one.bin", "two.bin"], "what is there already is not fetched again");
+        assert_eq!(ready_in(&l, &d).len(), 4);
+        assert!(fetch(&l, &d, Some(&[(0x17cb, 3)]), &[&sha("b.txt")]).is_err(), "the wrong bytes");
+        assert!(!d.join("bad.bin").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+}
