@@ -119,3 +119,10 @@ static int anx_v_link(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct
     if (!e && cnp) e = anx_file(to, 2, dvp, cnp->cn_nameptr, cnp->cn_namelen, anx_vtype(vp));
     return e || !cnp ? e : anx_widens(anx_widen_link, ANX_N(anx_widen_link), vp, dvp, cnp);
 }
+static int anx_v_clone(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct vnode *vp, void *label, struct componentname *cnp) {
+    if (!anx_eval_on) return anx_h_vnode_check_clone((uint64_t)cred, (uint64_t)dvp, (uint64_t)dlabel, (uint64_t)vp, (uint64_t)label, (uint64_t)cnp);
+    static const int from[] = { ANX_OP_FILE_CLONE, ANX_OP_FILE_READ_DATA }, to[] = { ANX_OP_FILE_WRITE_CREATE };
+    int e = anx_file(from, 2, vp, 0, 0, 0);
+    if (!e && cnp) e = anx_file(to, 1, dvp, cnp->cn_nameptr, cnp->cn_namelen, anx_vtype(vp));
+    return e || !cnp ? e : anx_widens(anx_widen_clone, ANX_N(anx_widen_clone), vp, dvp, cnp);
+}
