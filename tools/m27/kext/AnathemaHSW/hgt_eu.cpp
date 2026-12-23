@@ -37,7 +37,7 @@ uint32_t hgtEUJob(uint32_t *b, uint32_t va, const HgtEU *p)
 	*at(TABLE1) = SURF1 - STATE;
 	*at(TABLE2) = SURF2 - STATE;
 	uint32_t *s = at(SURF1);                                // 2D, B8G8R8A8, render cache read and write
-	s[0] = 1u << 29 | 0xc0 << 18 | 1 << 8; s[1] = va + EU_SURFACE; s[2] = (EU_SURFACE_HEIGHT / 4 - 1) << 16 | (EU_SURFACE_WIDTH / 4 - 1); s[3] = EU_SURFACE_WIDTH;
+	s[0] = 1u << 29 | 0xc0 << 18 | 1 << 8; s[1] = va + EU_SURFACE; s[2] = (EU_SURFACE_HEIGHT - 1) << 16 | (EU_SURFACE_WIDTH / 4 - 1); s[3] = EU_SURFACE_WIDTH - 1;
 	s[7] = 4 << 25 | 5 << 22 | 6 << 19 | 7 << 16;
 	s = at(SURF2);                                          // a buffer of 4096 raw bytes
 	s[0] = 4u << 29 | 0x1ff << 18; s[1] = va + EU_MARKS; s[2] = (4095 >> 7) << 16 | (4095 & 0x7f);
