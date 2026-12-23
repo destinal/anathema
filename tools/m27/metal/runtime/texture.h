@@ -80,6 +80,7 @@ NSArray *anaConstSamplers(AnaDevice *d, const air2spv::KernelInfo &info, std::ve
 @property(nonatomic, readonly) BOOL depthWrite;
 @property(nonatomic, readonly) MTLCompareFunction depthCompare;
 @property(nonatomic, readonly) MTLStencilDescriptor *front, *back; // nil: stencil off on that side
+- (const struct AnaStencilFace &)face:(int)back; // the same as Vulkan wants it
 @end
 
 struct AnaRenderVariantKey {
@@ -102,7 +103,8 @@ struct AnaRenderVariantKey {
 - (VkPipeline)variant:(const AnaRenderVariantKey &)key;
 @property(nonatomic, readonly) air2spv::KernelInfo vsInfo, fsInfo;
 - (uint64_t)constAddr:(int)stage; // of the function's constant data; 0: none
-- (uint32_t)usedBuffers:(int)stage; // the [[buffer(n)]] (bit n) the vertex (0) / fragment (1) function has
+- (uint32_t)argLines:(int)stage; // the 64-byte lines (bit n) of its argument block the vertex (0) / fragment (1) function reads
+- (uint32_t)usedBuffers:(int)stage; // its [[buffer(n)]] (bit n)
 - (const std::vector<uint32_t> &)sampledIndices:(int)stage; // the texture indices the vertex (0) / fragment (1) function has
 - (uint32_t)fetchedTargets; // [[color(n)]] the fragment function reads (bit n)
 - (BOOL)dynamicStrides;      // vertex layouts with MTLBufferLayoutStrideDynamic: strides bound per draw

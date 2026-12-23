@@ -18,6 +18,36 @@ bool anaDumpWanted(AnaTexture *t);
 - (void)releaseSlot;
 @end
 
+// What a VkCommandBuffer has been told so far. Vulkan's state goes on from one rendering to the next, so an encoder sends
+// only what differs: WindowServer makes 30 passes of 3 or 4 draws in a command buffer. Whoever records state past this
+// (compute: push constants) says so with a reset
+struct AnaStencilFace {
+	uint32_t fail = VK_STENCIL_OP_KEEP, pass = VK_STENCIL_OP_KEEP, depthFail = VK_STENCIL_OP_KEEP, compare = VK_COMPARE_OP_ALWAYS;
+	uint32_t readMask = 0xff, writeMask = 0;
+	bool operator==(const AnaStencilFace &o) const { return !memcmp(this, &o, sizeof o); }
+};
+struct AnaDynamicState {
+	uint32_t cull = 0, front = 0, depthTest = 0, depthWrite = 0, depthCompare = 0, stencilTest = 0;
+	AnaStencilFace stencil[2];
+	uint32_t stencilRef[2] = {0, 0};
+	uint32_t biasOn = 0;
+	float bias[3] = {0, 0, 0}, blend[4] = {0, 0, 0, 0};
+};
+struct AnaBoundState {
+	VkCommandBuffer cb = VK_NULL_HANDLE; // whose state this is; none: nothing is known
+	VkPipeline pipe = VK_NULL_HANDLE;
+	struct { VkBuffer buf; uint64_t off; uint32_t stride; } vertex[31] = {};
+	struct { VkBuffer buf; uint64_t off; int type; } index = {};
+	int prim = 0;              // 1 + the primitive type, 0: none yet
+	uint64_t pushed[2] = {};   // the push constants: the two stages' argument blocks
+	int loop = -1;             // the attachment feedback loop, -1: not set yet
+	bool set0 = false, haveDynamic = false;
+	AnaDynamicState dynamic;
+	uint32_t views = 0;        // how many viewports and scissors, 0: none yet
+	VkViewport view[16];
+	VkRect2D scissor[16];
+};
+
 struct AnaSegment {
 	VkCommandBuffer cb = VK_NULL_HANDLE;
 	std::vector<std::pair<AnaSharedEvent *, uint64_t>> waitsBefore, signalsAfter;
@@ -28,6 +58,8 @@ struct AnaSegment {
 @interface AnaCommandBuffer : AnaObject <MTLCommandBuffer>
 - (instancetype)initWithQueue:(AnaCommandQueue *)q retained:(BOOL)retained errorOptions:(MTLCommandBufferErrorOption)eo;
 - (VkCommandBuffer)vkcb;
+- (AnaBoundState &)bound; // of vkcb as it is now
+- (void *)encoderMemory:(size_t)n; // for the open encoder: one block a command buffer, not new pages for every pass
 - (void)hostStep:(dispatch_block_t)b newPart:(BOOL)fresh; // see AnaSegment.hostBefore; fresh: in a part that begins here, else in the open one's
 - (uint64_t)upload:(const void *)data length:(size_t)n;
 - (uint64_t)upload:(const void *)data length:(size_t)n buffer:(VkBuffer *)vb offset:(uint64_t *)off;

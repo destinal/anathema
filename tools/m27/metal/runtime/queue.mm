@@ -201,6 +201,7 @@ struct AnaSlot {
 	VkCommandBuffer cb = [_cb vkcb];
 	if (p != _bound) {
 		_vk->vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+		[_cb bound].pushed[0] = 0; // the push constants are this kernel's from here
 		_bound = p;
 	}
 	if (!_setBound && _vk->descSet) {
@@ -369,6 +370,7 @@ struct AnaSlot {
 		struct { uint64_t addr; uint32_t count, value; } pc{b.gpuAddress + from, (uint32_t)(to - from), value};
 		_vk->vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, fill);
 		_vk->vkCmdPushConstants(cb, fillLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc);
+		[_cb bound].pushed[0] = 0;
 		_vk->vkCmdDispatch(cb, 1, 1, 1);
 	};
 	edge(lo, std::min(alo, hi));
@@ -661,6 +663,8 @@ static FrameTimes *frameTimes(AnaVk *vk)
 	uint64_t _uploadUsed;
 	std::vector<AnaMemRef> _keep;
 	const void *_lately[64]; // see keptLately:
+	AnaBoundState _bound;
+	std::vector<uint64_t> _encoderMemory;
 	NSMutableArray *_objects;
 	NSMutableSet *_noCopy;
 	NSMutableArray *_scheduledHandlers, *_completedHandlers;
@@ -774,6 +778,22 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		}
 	}
 	return _segs.back().cb;
+}
+
+- (AnaBoundState &)bound
+{
+	VkCommandBuffer cb = [self vkcb];
+	if (_bound.cb != cb) {
+		_bound = AnaBoundState();
+		_bound.cb = cb;
+	}
+	return _bound;
+}
+
+- (void *)encoderMemory:(size_t)n
+{
+	if (_encoderMemory.size() * 8 < n) _encoderMemory.resize((n + 7) / 8);
+	return _encoderMemory.data();
 }
 
 - (void)endSegment
@@ -899,9 +919,11 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 
 - (void *)uploadPointerFor:(uint64_t)addr
 {
-	for (auto &u : _uploads)
+	for (size_t i = _uploads.size(); i--;) { // the newest one is asked for most
+		const AnaAlloc &u = _uploads[i];
 		if (addr >= u.addr && addr < u.addr + u.size)
 			return (uint8_t *)u.map + (addr - u.addr);
+	}
 	return nullptr;
 }
 
