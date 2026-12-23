@@ -1576,6 +1576,14 @@ mod tests {
     use super::*;
     use crate::login;
 
+    /// `place_loader` on a boot partition that is mounted already. For test-loader-cuts.py, which repeats it from what a cut
+    /// after every single write leaves on the drive.
+    #[test]
+    #[ignore = "needs a mounted boot partition: test-loader-cuts.py"]
+    fn place_loader_here() {
+        place_loader(Path::new(&std::env::var("ANATHEMA_TEST_ESP").unwrap())).unwrap();
+    }
+
     /// A cut while the loader gets its name leaves the waiting copy, and a part of the new one: both files are whole in
     /// the end, also when the cut came after it.
     #[test]

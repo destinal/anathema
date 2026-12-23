@@ -430,8 +430,9 @@ impl App {
             Act::About => self.open(Dialog::About, now),
             Act::ChooseAgain => {
                 self.backend.send(Cmd::InstallStop);
-                // a new installation asks for its login again, and what is typed then counts
-                self.account_sent = false;
+                // a new installation asks for its login again, and what is typed then counts. The password was dropped when
+                // it was sent, so its fields are empty: that is not a mistake to point out before "Install" is clicked
+                (self.account_sent, self.account_tried) = (false, false);
                 // an installation that was carried on: the questions before the drive were not asked yet
                 self.go(if self.agreed_sha256.is_some() { Screen::Disk } else { Screen::Welcome });
                 self.disks_asked = None;

@@ -317,6 +317,13 @@ def cut_while(a, drives, stage, password):
     try:
         run.to_disk_screen()
         choose_beside(run)
+        if stage == "login":
+            # nobody has typed a login yet, and the download is under way
+            run.d.wait(test=lambda s: s["install"]["failure"] or any(x["id"] == "download" and x["done"] > 500_000_000 for x in s["install"]["stages"]), timeout=1800)
+            run.shot("before-the-cut")
+            run.proc.kill()
+            run.proc.wait()
+            return
         run.account(password)
         run.d.wait(test=lambda s: s["install"]["failure"] or any(x["id"] == stage and x["state"] == "Active" for x in s["install"]["stages"]), timeout=7200)
         time.sleep(30)
@@ -709,7 +716,7 @@ def main():
     ap.add_argument("--boot-smp", type=int, default=4)
     ap.add_argument("--seconds", type=int, default=900)
     ap.add_argument("--port", type=int, default=47411)
-    ap.add_argument("--cut-first", metavar="STAGE", help="beside: cut the power in this stage first (extract, translate, volume), then \"Start over\" and install into the same space")
+    ap.add_argument("--cut-first", metavar="STAGE", help="beside: cut the power in this stage first (login: before the login is typed; extract, translate, volume), then \"Start over\" and install into the same space")
     ap.add_argument("--carry-on", action="store_true", help="with --cut-first: carry on instead of starting over")
     ap.add_argument("--damage", action="store_true", help="with --cut-first extract --carry-on: change a few bytes of the download on the drive in between")
     ap.add_argument("--slow", action="store_true", help="the installer's drives are as slow as a hard disk (100 MB/s, 200 operations a second)")
