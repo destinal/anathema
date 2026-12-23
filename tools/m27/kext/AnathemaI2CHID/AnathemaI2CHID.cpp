@@ -16,6 +16,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/hid/IOHIDDeviceKeys.h>
+#include "../shared/pci_quiet.h"
 #include "i2chid.h"
 
 enum { kPollMs = 8, kMaxDevices = 4, kMaxInput = 1024 };
@@ -76,6 +77,13 @@ public:
     uint8_t address;
     uint8_t buffer[kMaxInput];
     IOInterruptEventSource *interrupt;      // none: polled
+    IOService *driver;              // held: it owns the controller this talks to
+
+    void free() override {
+        OSSafeReleaseNULL(node);
+        OSSafeReleaseNULL(driver);
+        IOHIDDevice::free();
+    }
 
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
         IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withCapacity(hid.report_desc_length, kIODirectionOut);
@@ -129,7 +137,7 @@ class AnathemaI2CHID : public IOService {
     IOTimerEventSource *timer;
     AnathemaI2CDevice *devices[kMaxDevices];
     int count;
-    bool polled, asleep;
+    bool polled, asleep, ended;
     IOPCIDevice *pci;
     IORegistryEntry *node;          // the controller in the ACPI plane
 
@@ -234,6 +242,7 @@ class AnathemaI2CHID : public IOService {
         AnathemaI2CDevice *h = OSTypeAlloc(AnathemaI2CDevice);
         if (!h) return;
         h->controller = &c;
+        retain(); h->driver = this;
         h->address = address;
         if (!readRegister(&c, address, reg, raw, sizeof(raw)) || !hid_descriptor(raw, &h->hid)) {
             IOLog("AnathemaI2CHID: no HID descriptor at address 0x%x register 0x%x\n", address, reg);
@@ -407,30 +416,75 @@ class AnathemaI2CHID : public IOService {
     }
 
     void poll() {
-        if (asleep) return;         // setPowerState starts the timer again
+        if (asleep || ended) return;        // setPowerState starts the timer again
         for (int i = 0; i < count; i++) if (!devices[i]->interrupt) devices[i]->poll();
         timer->setTimeoutMS(kPollMs);
     }
     // on the work loop's thread; a device with more to say keeps the line up and this runs again
     static void raised(OSObject *owner, IOInterruptEventSource *source, int) {
         AnathemaI2CHID *self = (AnathemaI2CHID *)owner;
-        if (self->asleep) return;
+        if (self->asleep || self->ended) return;
         for (int i = 0; i < self->count; i++) if (self->devices[i]->interrupt == source) self->devices[i]->poll();
     }
     static void fired(OSObject *owner, IOTimerEventSource *) { ((AnathemaI2CHID *)owner)->poll(); }
 
+    /* on the work loop, before the HID children are stopped: no report is sent to them after this */
+    static IOReturn endGated(OSObject *owner, void *, void *, void *, void *) {
+        AnathemaI2CHID *self = (AnathemaI2CHID *)owner;
+        self->ended = true;
+        if (self->timer) self->timer->cancelTimeout();
+        for (int i = 0; i < self->count; i++) if (self->devices[i]->interrupt) self->devices[i]->interrupt->disable();
+        return kIOReturnSuccess;
+    }
+    void drop(IOEventSource *source) {
+        if (!source) return;
+        source->disable();
+        loop->removeEventSource(source);
+        source->release();
+    }
+    /* everything start() made but what the children still use: that goes in free(), each of them holds this object */
+    void tearDown() {
+        if (loop) {
+            // before the child it belongs to: the source gives its interrupt back to it
+            for (int i = 0; i < count; i++) { drop(devices[i]->interrupt); devices[i]->interrupt = nullptr; }
+            drop(timer); timer = nullptr;
+            OSSafeReleaseNULL(loop);
+        }
+        while (count) devices[--count]->release();
+        anaPCIQuiet(pci);
+    }
+
 public:
+    void free() override {
+        OSSafeReleaseNULL(map);
+        OSSafeReleaseNULL(node);
+        if (c.lock) IOLockFree(c.lock);
+        IOService::free();
+    }
+    bool willTerminate(IOService *provider, IOOptionBits options) override {
+        if (loop) loop->runAction(endGated, this);
+        return IOService::willTerminate(provider, options);
+    }
+    void stop(IOService *provider) override {
+        PMstop();
+        tearDown();
+        IOService::stop(provider);
+    }
+
     bool start(IOService *provider) override {
         waitForNamespace();
         if (!IOService::start(provider)) return false;
         node = acpiNode(provider);
         const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
-        if (!node || !plane) { OSSafeReleaseNULL(node); return false; }
+        if (!node || !plane) { IOService::stop(provider); return false; }
         run(node, "_PS0");
         c.bus = {mmioRead, mmioWrite, mmioDelay, &c};
         c.lock = IOLockAlloc();
         loop = IOWorkLoop::workLoop();
-        bool ready = c.lock && loop && mapRegisters(provider) && mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC;
+        timer = loop ? IOTimerEventSource::timerEventSource(this, fired) : nullptr;
+        if (timer && loop->addEventSource(timer) != kIOReturnSuccess) OSSafeReleaseNULL(timer);
+        // nothing fails once a child is published
+        bool ready = c.lock && timer && mapRegisters(provider) && mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC;
         OSIterator *it = ready ? node->getChildIterator(plane) : nullptr;
         if (it) readTiming(node, it);
         while (it) {
@@ -439,12 +493,8 @@ public:
             addDevice(child);
         }
         OSSafeReleaseNULL(it);
-        if (!count) return false;
-        if (polled) {
-            timer = IOTimerEventSource::timerEventSource(this, fired);
-            if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) return false;
-            timer->setTimeoutMS(kPollMs);
-        }
+        if (!count) { tearDown(); IOService::stop(provider); return false; }
+        if (polled) timer->setTimeoutMS(kPollMs);
         static IOPMPowerState states[2] = {
             {kIOPMPowerStateVersion1, 0, 0, 0},
             {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
@@ -463,7 +513,7 @@ public:
         if (!state) {
             asleep = true;
             for (int i = 0; i < count; i++) if (devices[i]->interrupt) devices[i]->interrupt->disable();
-            if (timer) timer->cancelTimeout();
+            timer->cancelTimeout();
             return IOPMAckImplied;
         }
         run(node, "_PS0");
@@ -473,8 +523,9 @@ public:
         IOSleep(60);
         for (int i = 0; i < count; i++) devices[i]->startUp();
         asleep = false;
+        if (ended) return IOPMAckImplied;
         for (int i = 0; i < count; i++) if (devices[i]->interrupt) devices[i]->interrupt->enable();
-        if (timer) timer->setTimeoutMS(kPollMs);
+        if (polled) timer->setTimeoutMS(kPollMs);
         IOLog("AnathemaI2CHID: wake: controller %s, %d device%s set up again\n",
               mmioRead(&c, DW_COMP_TYPE) == DW_MAGIC ? "back" : "NOT back", count, count == 1 ? "" : "s");
         return IOPMAckImplied;
