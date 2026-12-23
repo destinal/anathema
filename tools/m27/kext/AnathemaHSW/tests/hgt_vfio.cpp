@@ -538,9 +538,9 @@ static void irq()
 // Does a thread that a shader starts itself outlive the job? It counts in memory; its code and what it writes stay mapped at the same places in
 // every space, as a thread whose code goes away would run zeros, which the manual warns of. Another program's job (adds up numbers) may wait right
 // behind: is its result right, does the counting go on while it runs or after, does the clearing miss a thread?
-struct ChildRun { bool hung, early, stuck, foreign; uint32_t at; double ms; uint64_t missed; };
+struct ChildRun { bool hung, early, stuck, foreign, lost; uint32_t at; double ms; uint64_t missed; };
 static const char *childName[] = {"the counting program itself", "one that says it is done and goes on", "compute", "media", "pixel", "vertex"};
-static ChildRun childRun(ChildFrom from, bool spawn, uint32_t steps, uint32_t links, bool behind)
+static ChildRun childRun(ChildFrom from, bool spawn, uint32_t steps, uint32_t links, bool behind, uint32_t rest = 1, uint32_t place = 0)
 {
 	ChildRun r = {};
 	const uint32_t want = !spawn && from > CF_EARLY ? 0 : links ? links : steps;
@@ -548,21 +548,30 @@ static ChildRun childRun(ChildFrom from, bool spawn, uint32_t steps, uint32_t li
 	HgtSpace *a = space(), *b = space();
 	{ Buf ca(a, 0x10000, 2), ta(a, 0x20000, 1), da(a, 0x400000, 1), im(a, CJ_IMAGE, 4), cb(b, 0x10000, 1), tb(b, 0x30000, 1), nb(b, 0x600000, 8);
 	  for (HgtSpace *s : {&h.space[0], b}) if (hgtMap(&h, s, 0x20000, ta.m.bus, 1) || hgtMap(&h, s, 0x400000, da.m.bus, 1)) die("map");
-	  uint32_t *p = (uint32_t *)ca.m.cpu; ca.at = (uint32_t)(childJob(p, (uint32_t *)ta.m.cpu, from, spawn, steps, links) - p);
+	  uint32_t *p = (uint32_t *)ca.m.cpu; ca.at = (uint32_t)(childJob(p, (uint32_t *)ta.m.cpu, from, spawn, steps, links, rest, place) - p);
 	  volatile uint32_t *count = da.p() + (CJ_COUNT & 0xfff) / 4, *end = da.p() + (CJ_DONE & 0xfff) / 4;
 	  uint32_t sum = 0; for (uint32_t i = 0; i < 4096; i++) sum += nb.p()[i] = i * 7 + (uint32_t)h.st.jobs;
 	  copyPair((uint32_t *)tb.m.cpu, 0, 0x600000, 0x604000, true); copyPair((uint32_t *)tb.m.cpu, 1, 0x604000, 0x605000, true); copyPair((uint32_t *)tb.m.cpu, 2, 0x605000, 0x606000, true);
 	  uint32_t *q = (uint32_t *)cb.m.cpu; q = copyGroups(q, 0x30000, 0, 256); q = copyGroups(q, 0x30000, 1, 16); q = copyGroups(q, 0x30000, 2, 1); cb.at = (uint32_t)(q - (uint32_t *)cb.m.cpu);
-	  const double t0 = secs(); uint32_t sc = 0, row = 0, inst = 0;
+	  if (getenv("CHILD_WARM")) { Buf w(a, 0x40000, 1); w.store(0x40800, 1); w.go(); run(); usleep((unsigned)atoi(getenv("CHILD_WARM"))); }       // the program has the engine already, and so long nothing runs
+	  const uint64_t before = a->completed; const double t0 = secs(); uint32_t sc = 0, row = 0, inst = 0;
 	  CHECK_QUIET(!ca.go()); if (behind) CHECK_QUIET(!cb.go());
-	  while (a->completed < 1) { hgtPump(&h); if (!inst && secs() - t0 > 0.4 && h.cur == a) { sc = reg(0x7100); row = reg(0xe164); inst = reg(RING_INSTDONE); } }
+	  while (a->completed == before) { hgtPump(&h); if (!inst && secs() - t0 > 0.4 && h.cur == a) { sc = reg(0x7100); row = reg(0xe164); inst = reg(RING_INSTDONE); } }
 	  r.ms = (secs() - t0) * 1e3; r.at = *count; const bool ended = *end == 0xd0d0;
 	  r.hung = h.st.hangs != hangs;
 	  while (!hgtIdle(&h)) hgtPump(&h);
 	  const uint32_t then = *count;
 	  for (int i = 0; i < 300 && !r.hung && want && *end != 0xd0d0; i++) usleep(1000);
 	  usleep(want ? 3000 : 0);
-	  r.early = !r.hung && want && (r.at != want || !ended || *count != r.at);
+	  r.early = !r.hung && want && (!ended || *count != r.at);       // it ended, or wrote, after its job
+	  r.lost = !r.hung && !r.early && r.at != want;         // the job waited for it, but its counting isn't where it belongs
+	  if (r.lost) {
+		printf("    waited for, but counted to %u, not %u, after %.1f ms; its last number is found at", r.at, want, r.ms);
+		struct { const char *name; Buf *b; } all[] = {{"batch", &ca}, {"programs", &ta}, {"data", &da}, {"image", &im}, {"the other's data", &nb}}; int n = 0;
+		for (auto &x : all) for (uint32_t i = 0; i < x.b->m.pages * 1024; i++) if (x.b->p()[i] == want && n < 6) { printf(" %s+%x", x.name, i * 4); n++; }
+		for (HgtSpace *s : {a, b, &h.space[0]}) for (uint32_t i = 0; i < 1024; i++) if (((uint32_t *)s->scratch.cpu)[i]) { printf(" scratch%u+%x=%x", s->idx, i * 4, ((uint32_t *)s->scratch.cpu)[i]); break; }
+		puts(n ? "" : " no place of its own");
+	  }
 	  r.stuck = r.early && *end != 0xd0d0;
 	  r.foreign = behind && (b->dead || nb.p()[0x6000 / 4] != sum);
 	  r.missed = h.st.reclears - again;
@@ -576,26 +585,44 @@ static ChildRun childRun(ChildFrom from, bool spawn, uint32_t steps, uint32_t li
 }
 static void child(int times)
 {
-	struct Kind { bool spawn; uint32_t steps, links; bool behind; } kind[] = {{false, 1000, 0, true}, {true, 1000, 0, false}, {true, 3000, 0, false}, {true, 3000, 0, true}, {true, 1000, 100, false}, {true, 1000, 100, true}, {true, 1, 100, true}, {true, 1, 1000, true}};
+	struct Kind { bool spawn; uint32_t steps, links; bool behind; } kind[] = {{false, 1000, 0, true}, {true, 1000, 0, false}, {true, 3000, 0, true}, {true, 1000, 100, true}, {true, 300, 1000, true}, {true, 1, 1000, true}};
+	static const struct { const char *name; uint32_t rest, place; } way[] = {{"as it is", 1, 0}, {"the parent stays 1 ms", 33000, 0}, {"a place of its own in the URB", 1, 0x300}, {"both", 33000, 0x300}};
 	h.unchecked = true;                                     // the parser refuses the media pipeline
 	const uint32_t alone = h.hangAloneMs; h.hangAloneMs = 1000;
 	for (ChildFrom f : {CF_ALONE, CF_EARLY}) { ChildRun r = childRun(f, false, 3000, 0, true); printf("  %s: %.1f ms, counted to %u\n", childName[f], r.ms, r.at); CHECK(!r.hung && !r.early && !r.foreign); }
+	if (getenv("CHILD_REST")) {                             // only children that outlive a parent which stays for so many turns: how often does that go without a hang?
+		const uint32_t rest = (uint32_t)atoi(getenv("CHILD_REST")), chain = getenv("CHILD_LINKS") ? (uint32_t)atoi(getenv("CHILD_LINKS")) : 1000;       // links of a relay, 90 ms in all
+		for (ChildFrom f : {CF_COMPUTE, CF_PIXEL, CF_VERTEX}) for (int links = 0; links < 2; links++) {
+			if (links) printf("  (%u links) ", chain); int clean = 0, hang = 0, early = 0, lost = 0, foreign = 0; uint64_t missed = 0; double least = 1e9, most = 0;
+			for (int i = 0; i < times && !stop && !h.lost; i++) { ChildRun r = childRun(f, true, links ? 3000000 / chain : 3000, links ? chain : 0, true, rest); hang += r.hung; early += r.early; lost += r.lost; foreign += r.foreign; missed += r.missed; clean += !r.hung && !r.early && !r.lost; if (!r.hung) { if (r.ms < least) least = r.ms; if (r.ms > most) most = r.ms; } }
+			printf("  %s, %s, the parent stays %.1f ms, another's job right behind: %d waited for, %d waited for with writes astray (%.1f to %.1f ms), %d hung, %d NOT waited for, others' sums wrong %d, threads missed %lu\n", childName[f], links ? "a relay" : "a child", rest * 30e-6, clean, lost, clean + lost + early ? least : 0, most, hang, early, foreign, missed); fflush(stdout);
+			CHECK(!early && !foreign && !missed);
+		}
+		h.hangAloneMs = alone; h.unchecked = false;
+		return;
+	}
 	for (ChildFrom f : {CF_MEDIA, CF_COMPUTE, CF_PIXEL, CF_VERTEX}) {
+		int total = 0, totalHung = 0;
+		for (auto &w : way) {
 		int all = 0, hung = 0;
 		for (const Kind &k : kind) {
+			if (!k.spawn && &w != way) continue;
 			int clean = 0, hang = 0, early = 0, foreign = 0; uint64_t missed = 0; double least = 1e9, most = 0;
 			for (int i = 0; i < times && !stop && !h.lost; i++) {
-				ChildRun r = childRun(f, k.spawn, k.steps, k.links, k.behind);
-				hang += r.hung; early += r.early; foreign += r.foreign; missed += r.missed; clean += !r.hung && !r.early;
+				ChildRun r = childRun(f, k.spawn, k.steps, k.links, k.behind, w.rest, w.place);
+				hang += r.hung; early += r.early; foreign += r.foreign; missed += r.missed; clean += !r.hung && !r.early;       // with r.lost, which it says itself
 				if (!r.hung) { if (r.ms < least) least = r.ms; if (r.ms > most) most = r.ms; }
 			}
+			if (w.rest > 1 && k.steps == 1) printf("  (these end before their parent) ");
 			printf("  %s, %s%s", childName[f], !k.spawn ? "no request" : k.links ? "a relay" : "a child", k.behind ? ", another program's job right behind" : "");
 			if (k.links) printf(", %u links, %u turns of rest", k.links, k.steps); else printf(", %u steps", k.steps);
 			printf(": %d waited for (%.1f to %.1f ms), %d hung, %d NOT waited for, others' sums wrong %d, threads missed by the clearing %lu\n", clean, clean || early ? least : 0, most, hang, early, foreign, missed); fflush(stdout);
 			CHECK(!early && !foreign && !missed && (k.spawn || !hang));
 			if (k.spawn) all += clean, hung += hang;
 		}
-		printf("  == %s, all requests: %d ran and were waited for, %d hung\n", childName[f], all, hung);
+		printf("  == %s, %s: %d ran and were waited for, %d hung\n", childName[f], w.name, all, hung); total += all; totalHung += hung;
+		}
+		printf("  ==== %s, all requests: %d ran and were waited for, %d hung\n", childName[f], total, totalHung);
 	}
 	h.hangAloneMs = alone;
 	h.unchecked = false;

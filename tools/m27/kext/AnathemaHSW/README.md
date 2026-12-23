@@ -79,11 +79,18 @@ Before it, what runs is finished or stopped, the clients' registers are saved, t
 set anew and the waiting jobs run; programs notice nothing but the time. Seen in a VM (the chip loses everything there too): 4 sleeps, 3 under three working clients.
 
 ## Threads that outlive their job
-The manual says that the thread spawner keeps no books of child threads, so this was tried on the chip (`hgt_vfio child`). Compute, media, pixel and vertex shaders
-can start a child thread, and such a request often hangs the engine. Runs so far that ended, and that hung: media 4 and 0, compute 1 and 2, vertex 1 and 1, pixel 0 and 2.
-In the six that ended, the job was over only when the child was, about 95 ms later if it counted that long, also when the client's batch had no flush at the end: the ring's own
-flush waits for it. For pixel shaders that has not been seen, as both runs hung. The same holds for a thread that tells the spawner it is done and goes on. A hung job is stopped
-and counted like any other. The clearing above is the second net.
+The manual says that the thread spawner keeps no books of child threads, so this was tried on the chip (`hgt_vfio child`, 2026-12-23), also with another program's job right behind. In no run did a job end before its last child had. Requests that ran, and that hung the engine:
+
+| from | one child | a relay: each child asks for the next and ends at once |
+|---|---|---|
+| media pipeline (refused by the parser) | 29, 0 | 32, 0 (also 1,000 links) |
+| compute | 37, 35 | 0, 76 |
+| pixel | 34, 37 | 0, 76 |
+| vertex | 34, 37 | 0, 76 |
+
+Whether a single child runs depends on what was before: right after other work it nearly always hangs, after 100 ms of idling 47 of 48 ran. A relay from the last three hangs at its first or second link, even with
+two links, so it has not been seen what the ring's flush would do between two of them. In three runs the job waited for the child, but the child's counting never reached memory; its last write did. A hung job is stopped and
+counted like any other; the other program's job behind it was right every time, and the clearing never missed a thread. The clearing is the second net.
 
 ## What a change of client costs (HD 4600, `hgt_vfio cost`)
 About 95 us, 56 of them clearing. The 4.5 ms before were mostly the clock: the engine ignores a clock request while RP_CONTROL is off and ran at 200 MHz.
