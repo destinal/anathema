@@ -61,6 +61,7 @@ here. What is asked, and about what:
 | getattrlist | file-read-metadata | the file; the files of a getattrlistbulk are not asked about (the directory's open was) |
 | access, attribute "user access" | file-read-data for R_OK, file-write-data for W_OK, process-exec* for X_OK on a file | the file. Nothing for F_OK, X_OK on a directory and the extended bits |
 | getxattr; listxattr | file-read-xattr; file-read-metadata | the file, and xattr = the name (getxattr) |
+| setxattr, removexattr | file-write-xattr | the file, and xattr = the name; also for com.apple.FinderInfo |
 
 `sysctl security.mac.sandbox.ops` counts, per operation, how often it was asked, how often the profile allows it whatever
 it is about (then nothing is fetched), how often the answer was no, and the time the asking took.

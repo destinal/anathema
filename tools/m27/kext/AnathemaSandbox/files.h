@@ -34,3 +34,13 @@ static int anx_v_listxattr(kauth_cred_t cred, struct vnode *vp, void *label) {
     if (!anx_eval_on) return anx_h_vnode_check_listextattr((uint64_t)cred, (uint64_t)vp, (uint64_t)label, 0, 0, 0);
     return anx_file1(ANX_OP_FILE_READ_METADATA, vp);
 }
+static int anx_v_setxattr(kauth_cred_t cred, struct vnode *vp, void *label, const char *name, void *uio) {
+    if (!anx_eval_on) return anx_h_vnode_check_setextattr((uint64_t)cred, (uint64_t)vp, (uint64_t)label, (uint64_t)name, (uint64_t)uio, 0);
+    static const int ops[] = { ANX_OP_FILE_WRITE_XATTR };
+    return anx_file_x(ops, 1, vp, 0, 0, 0, name);
+}
+static int anx_v_rmxattr(kauth_cred_t cred, struct vnode *vp, void *label, const char *name) {
+    if (!anx_eval_on) return anx_h_vnode_check_deleteextattr((uint64_t)cred, (uint64_t)vp, (uint64_t)label, (uint64_t)name, 0, 0);
+    static const int ops[] = { ANX_OP_FILE_WRITE_XATTR };
+    return anx_file_x(ops, 1, vp, 0, 0, 0, name);
+}
