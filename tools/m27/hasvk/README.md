@@ -16,8 +16,9 @@ Mesa's Vulkan driver for Intel's Gen7.5 (HD 4600), changed in two ways, as one p
 | `test/fulltest` (address space and state pools full) | right | right |
 
 `standin/` answers the Anathema backend's IOKit calls on i915, with every bound buffer pinned at its address, and refuses batches that AnathemaHSW's parser would (`checkbatch.h`).
-Of 2,204 conformance cases on it 1,348 passed, 843 are not supported, 13 did not pass; ten of those are cases that submit several command buffers with timeline semaphores, for which there is a
-fix in the patch that has not been run. Conformance cases with host-set events in command buffers hang or fail (hasvk has no event waits on gfx7) and are left out of `cts/some.txt`.
+Of 2,204 conformance cases on it 1,348 passed, 843 are not supported, 13 did not pass. Eleven of those are timeline semaphore cases (`synchronization*.implicit`): the stand-in refused a batch with a
+jump between command buffers in one of them, which the patch no longer makes. That fix is built but has not been run, and that it cures all eleven is a guess. The table's runs are from before the last changes, too
+(device info, swizzling, smaller binding table blocks). Conformance cases with host-set events in command buffers hang or fail (hasvk has no event waits on gfx7) and are left out of `cts/some.txt`.
 
 Known gaps: storage images read in vertex shaders (Mesa's vec4 backend); NaN in `sign`, `fract`, `step` and subnormal halves; no IOSurface or host memory import (the kernel part
 has none yet); bit-6 swizzling of tiled memory must be off or reported by parameter 0x10b, else storage images show wrong pixels.
