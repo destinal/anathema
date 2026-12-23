@@ -122,7 +122,8 @@ KEXT_HOW="a Mac-built one, or M27_KEXT_LINUX=1 to build it here (needs tools/m27
 # kext_build NAME: build kext/NAME in a copy (the repo stays clean) and put NAME.kext in $S/ext_ana
 kext_build() {
   local src=$S/${1}_src
-  rm -rf "$src"; cp -R "$M27T/kext/$1" "$src"
+  rm -rf "$src" "$S/shared"; cp -R "$M27T/kext/$1" "$src"
+  cp -R "$M27T/kext/shared" "$S/shared" # some sources include ../shared/*.h
   if [ "$KEXT_BUILD" = native ]; then (cd "$src" && bash ./build.sh) >"$S/${1}_build.log" 2>&1
   else SDK=$KEXT_SDK bash "$M27T/kext/portable/build.sh" "$src" >"$S/${1}_build.log" 2>&1; fi ||
     { grep -m10 -E 'error|anathema-kextld' "$S/${1}_build.log" >&2; die "$1 build failed (log: $S/${1}_build.log)"; }
@@ -460,6 +461,9 @@ PY
 # boot_data.rs amfi_pairing, the same text): a stick with one would never start macOS, so none is made
 grep -aqF "AnathemaAMFI: takes over the AMFI interface" "$S/xkc.bin" ||
   die "the kext collection has no AnathemaAMFI that takes over the AMFI interface: the loader would refuse this stick"
+# the same for the sandbox: xcp3.bin has no stand-in for it any more (boot_data.rs sandbox_pairing, the same text)
+grep -aqF 'AnathemaSandbox: policy "Sandbox"' "$S/xkc.bin" ||
+  die "the kext collection has no AnathemaSandbox: the loader would refuse this stick"
 
 # ---- 5. UEFI loader
 if [ -n "$LOADER" ]; then

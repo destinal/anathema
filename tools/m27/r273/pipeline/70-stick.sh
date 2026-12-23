@@ -51,7 +51,8 @@ python3 -I "$P/gen_ahci_override.py" "$S/ext_ovr/AppleAHCIPort.kext" "$KDK273/Ex
 
 # ---- 3. AnathemaAccel (built in a copy so the repo stays clean)
 log "AnathemaAccel"
-rm -rf "$S/accel_src" "$S/ext_ana"
+rm -rf "$S/accel_src" "$S/ext_ana" "$S/shared"
+cp -R "$M27T/kext/shared" "$S/shared" # some kexts' sources include ../shared/*.h
 cp -R "$M27T/kext/AnathemaAccel" "$S/accel_src"
 (cd "$S/accel_src" && bash ./build.sh) >"$S/accel_build.log" 2>&1 || { tail -20 "$S/accel_build.log" >&2; die "AnathemaAccel build failed (log: $S/accel_build.log)"; }
 mkdir -p "$S/ext_ana"
@@ -216,6 +217,16 @@ rm -rf "$S/amfi_src"
 cp -R "$M27T/kext/AnathemaAMFI" "$S/amfi_src"
 (cd "$S/amfi_src" && ANX_TRUST_CACHE=$TC bash ./build.sh) >"$S/amfi_build.log" 2>&1 || { tail -20 "$S/amfi_build.log" >&2; die "AnathemaAMFI build failed (log: $S/amfi_build.log)"; }
 cp -R "$S/amfi_src/AnathemaAMFI.kext" "$S/ext_ana/"
+# AnathemaSandbox (kext/AnathemaSandbox, bundle id com.apple.security.sandbox), as in 70-stick-portable.sh: 27.3 ships
+# Sandbox.kext for arm64 only, and Apple's x86_64 Quarantine.kext links against it. $S/ext_ana comes before the KDK in
+# kcbuild's search path, so ours is the one taken and the real Quarantine.kext loads from the KDK. xcp3 no longer registers
+# a sandbox stand-in and AnathemaAMFI no longer has the quarantine one, so without these two the system has neither policy.
+SBX_ROOTS="com.apple.security.sandbox com.apple.security.quarantine"
+log "AnathemaSandbox + Apple's Quarantine.kext"
+rm -rf "$S/sbx_src"
+cp -R "$M27T/kext/AnathemaSandbox" "$S/sbx_src"
+(cd "$S/sbx_src" && bash ./build.sh) >"$S/sbx_build.log" 2>&1 || { tail -20 "$S/sbx_build.log" >&2; die "AnathemaSandbox build failed (log: $S/sbx_build.log)"; }
+cp -R "$S/sbx_src/AnathemaSandbox.kext" "$S/ext_ana/"
 
 log "kcbuild (a few minutes)"
 O=$S/ext_ovr
@@ -233,7 +244,7 @@ python3 "$REPO/tools/kcbuild.py" --kernel "$KDK273/Kernels/kernel" \
   --drop-lib com.apple.driver.AppleEFINVRAM --drop-lib com.apple.driver.AppleBusPowerController \
   --codeless com.apple.driver.AppleMobileFileIntegrity --base 0xffffff8002000000 --out "$S/xkc_raw.bin" \
   $(cat "$REPO/tools/kc-roots.txt") com.apple.iokit.IOSurface com.apple.iokit.IOAcceleratorFamily2 com.apple.AppleGPUWrangler \
-  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel net.summyt.anathema.usbmap net.summyt.anathema.amfi $NET_ROOTS $FB_ROOTS >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
+  com.apple.AppleGraphicsDeviceControl net.summyt.anathema.accel net.summyt.anathema.usbmap net.summyt.anathema.amfi $SBX_ROOTS $NET_ROOTS $FB_ROOTS >"$S/kcbuild.log" 2>&1 || { tail -20 "$S/kcbuild.log" >&2; die "kcbuild failed (log: $S/kcbuild.log)"; }
 python3 -I - "$S/xkc_raw.bin" "$S/xkc.bin" <<'PY'
 import sys
 d = bytearray(open(sys.argv[1], 'rb').read())
@@ -248,6 +259,9 @@ PY
 # boot_data.rs amfi_pairing, the same text): a stick with one would never start macOS, so none is made
 grep -aqF "AnathemaAMFI: takes over the AMFI interface" "$S/xkc.bin" ||
   die "the kext collection has no AnathemaAMFI that takes over the AMFI interface: the loader would refuse this stick"
+# the same for the sandbox: xcp3.bin has no stand-in for it any more (boot_data.rs sandbox_pairing, the same text)
+grep -aqF 'AnathemaSandbox: policy "Sandbox"' "$S/xkc.bin" ||
+  die "the kext collection has no AnathemaSandbox: the loader would refuse this stick"
 
 # ---- 5. UEFI loader
 log "anathema-xboot loader"
