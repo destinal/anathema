@@ -724,7 +724,7 @@ impl App {
             w::notice(ui, Tone::Note, "No drives found.", "This PC shows no internal drive. If it has one, its storage may be set to RAID in the PC’s setup screen (BIOS): switch that to AHCI and start again, or choose Look again.", |_| {});
             return;
         }
-        w::para(ui, Type::Title, INK, format!("Choose where macOS goes: a whole drive of {} or more, which is erased, or {} of free space on a drive that has another system, which keeps everything else. Nothing changes until you confirm.", human_size(space_needed(true)), human_size(space_needed(false))));
+        w::para(ui, Type::Title, INK, format!("Choose where macOS goes: a whole drive of {} or more, which is erased, or {} of free space on a drive that has another system, which keeps everything else. Nothing changes until you confirm.", room_text(true), room_text(false)));
         if usable == 1 && self.disk_choice.is_none() {
             // with one candidate there is nothing to choose; installing still takes the confirmation
             if let Some(d) = disks.iter().find(|d| offered(d)) {
@@ -785,6 +785,9 @@ impl App {
                 // what a card cannot hold, because a card is one big button: the choices under the chosen drive
                 if let Some(note) = copy_note(&disks, d).filter(|_| selected) {
                     w::notice(ui, Tone::Note, "There are two of this drive.", &note, |_| {});
+                }
+                if let Some(text) = d.too_little_free().filter(|_| selected) {
+                    w::text(ui, Type::Small, INK2, text);
                 }
                 if selected && !regions.is_empty() {
                     ui.horizontal(|ui| {
@@ -1391,7 +1394,7 @@ fn refusal_text(r: &Refusal) -> String {
         Refusal::BootMedium => "This is the installer’s own USB drive.".into(),
         Refusal::External => "This is a removable drive. macOS goes on an internal drive, or on an empty USB drive.".into(),
         Refusal::UsbNotEmpty => "This USB drive isn’t empty. The easiest way is to use a new, empty one. To use this one, first save what you need from it, then overwrite the whole drive with zeros on another computer. Deleting the files or formatting it isn’t enough.".into(),
-        Refusal::TooSmall { need } => format!("Use a drive of {} or larger.", human_size(*need)),
+        Refusal::TooSmall { .. } => format!("Use a drive of {} or larger.", room_text(true)),
         Refusal::ReadOnly => "This drive can’t be written to right now. It may be read-only.".into(),
         Refusal::Sector(_) => "This drive uses a sector size the installer can’t write.".into(),
         Refusal::InUse => "This drive is in use.".into(),

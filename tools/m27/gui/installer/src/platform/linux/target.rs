@@ -388,7 +388,7 @@ fn prepare_on(drives: &dyn Drives, disk: &Disk, layout: Layout, place: &Place, n
     };
     let laid_out = layout.esp + layout.macos + if *place == Place::Whole { 4 * MIB } else { 0 };
     if room < need || room < laid_out || layout.macos < MACOS_MIN || layout.scratch < SCRATCH_MIN {
-        return Err(DriveError::nothing_written(format!("there is not enough room: macOS needs {}, and there are {}. Nothing was changed", human_size(need), human_size(room))));
+        return Err(DriveError::nothing_written(format!("there is not enough room: macOS needs {}, and there are {}. Nothing was changed", room_text(*place == Place::Whole), human_size(room))));
     }
     let (cur, dev) = open_chosen(drives, disk, place).map_err(DriveError::nothing_written)?;
     let r = random(64).map_err(DriveError::nothing_written)?;
