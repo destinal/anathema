@@ -523,6 +523,7 @@ drivers are built but their adapters will not start (listed as known gaps by the
 OpenBSD's copy (openbsd/src f7752989, `sys/dev/pci/drm/i915`). Files used: `gt/intel_ring_submission.c`, `gt/gen6_ppgtt.c`,
 `gt/gen6_engine_cs.c`, `gt/intel_engine_cs.c`, `gt/intel_ggtt.c`, `gt/intel_gtt.h`, `gt/intel_gt.c`, `gt/intel_reset.c`,
 `gt/intel_workarounds.c`, `gt/intel_engine_regs.h`, `gt/intel_gt_regs.h`, `gt/intel_gpu_commands.h`, `intel_clock_gating.c`,
-`intel_uncore.c` and `i915_reg.h`. Licence: MIT, Copyright (c) 2003-2023 Intel Corporation; `i915_reg.h` also Copyright 2003
+`intel_uncore.c`, `gt/intel_rps.c` (clock) and `i915_reg.h`; `hgt_parse.cpp` follows `i915_cmd_parser.c` (Copyright (c) 2013 Intel
+Corporation) and takes command lengths from Mesa's `src/intel/genxml` (MIT, Copyright (C) 2016 Intel Corporation). Licence: MIT, Copyright (c) 2003-2023 Intel Corporation; `i915_reg.h` also Copyright 2003
 Tungsten Graphics, Inc. Each file's own header was checked; the notice is at the
 top of `hgt.cpp`. Nothing was taken from `i915_module.c` or the GVT files.

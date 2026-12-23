@@ -128,7 +128,7 @@ void hgtParseBegin(HgtParse *p)
 int hgtParseBatch(HgtParse *p, uint32_t va, uint32_t bytes)
 {
 	Src stack[HP_DEPTH], s = {va, bytes / 4};
-	uint32_t depth = 0, d[260];
+	uint32_t depth = 0, own[260];
 	int e;
 	if (va & 3 || va >= 0x80000000u) return no(p, va, 0, "address of a batch");
 	for (;;) {
@@ -156,8 +156,14 @@ int hgtParseBatch(HgtParse *p, uint32_t va, uint32_t bytes)
 			if (h & 0xffff & ~low) return no(p, from, h, "flags not allowed");
 		} else return no(p, from, h, "command not allowed");
 		if (n > 1 && op != OP_BATCH_START && n != (h & (h >> 16 == 0x7917 ? 0x1ff : op == 0x1a ? 0x3f : 0xff)) + 2) return no(p, from, h, "length");
-		d[0] = h;
-		for (uint32_t i = 1; i < n; i++) if ((e = get(p, &s, &d[i]))) { p->badCmd = h; return e; }
+		const uint32_t *d = own;                            // the command, in the kernel's memory
+		if ((from & 0xfff) + n * 4 <= 4096 && s.left >= n - 1 && h == p->page[(from & 0xfff) / 4]) {       // as a rule it lies in one page: used where it is
+			d = p->page + (from & 0xfff) / 4;
+			s.va += (n - 1) * 4; s.left -= n - 1;
+		} else {
+			own[0] = h;
+			for (uint32_t i = 1; i < n; i++) if ((e = get(p, &s, &own[i]))) { p->badCmd = h; return e; }
+		}
 
 		if (load) {
 			if ((e = cut(p))) return e;
@@ -194,7 +200,11 @@ int hgtParseBatch(HgtParse *p, uint32_t va, uint32_t bytes)
 		case GPGPU_WALKER >> 16: if (!(h & 1 << 10) && (!d[4] || !d[6] || !d[8])) return no(p, from, h, "a dispatch of nothing hangs the engine"); break;
 		case MEDIA_VFE_STATE >> 16: if (d[2] & 3 << 3) return no(p, from, h, "shaders with access to registers"); break;
 		}
-		for (uint32_t i = 0; i < n; i++) if (!put(p, d[i])) return no(p, from, h, "copy too long", HP_LONG);
+		if (p->out && p->at / HP_CHUNK == p->outChunk && p->at % HP_CHUNK + n <= HP_CHUNK && p->at + n <= p->limit) {
+			uint32_t *o = p->out + p->at % HP_CHUNK;
+			for (uint32_t i = 0; i < n; i++) o[i] = d[i];
+			p->at += n;
+		} else for (uint32_t i = 0; i < n; i++) if (!put(p, d[i])) return no(p, from, h, "copy too long", HP_LONG);
 	}
 }
 

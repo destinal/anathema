@@ -548,7 +548,7 @@ int main(int argc, char **argv)
 	if (e) return 1;
 	for (int i = first; i < argc && !h.lost && !stop; i++) {
 		printf("== %s\n", argv[i]);
-		h.unchecked = !strcmp(argv[i], "priv") || !strcmp(argv[i], "hang") || !strcmp(argv[i], "busy") || getenv("UNCHECKED");      // what the parser refuses
+		h.unchecked = !strcmp(argv[i], "priv") || !strcmp(argv[i], "hang") || !strcmp(argv[i], "busy") || !strcmp(argv[i], "residue") || getenv("UNCHECKED");      // what the parser refuses
 		if (!strcmp(argv[i], "store")) store();
 		else if (!strcmp(argv[i], "priv")) priv();
 		else if (!strcmp(argv[i], "hang")) hang();

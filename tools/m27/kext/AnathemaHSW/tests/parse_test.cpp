@@ -170,6 +170,9 @@ int main(int argc, char **argv)
 		c.seed = rnd() % 3 ? 0 : rnd(); c.wrap = rnd() % 8 == 0; moved += c.seed != 0;
 		runs++; through += !check(c, VA, rnd() % 4 ? PAGES * 4096 : rnd() % 4096); c.seed = 0; c.wrap = false;
 	}
+	std::fill(c.mem.begin(), c.mem.end(), 0); for (uint32_t i = 0; i + 4 <= c.mem.size(); i += 4) { c.mem[i] = MI(OP_STORE_DW, 2); c.mem[i + 2] = A; } c.mem[c.mem.size() - 4] = MI(OP_BATCH_END, 0);
+	t0 = std::chrono::steady_clock::now(); uint64_t bytes = 0; for (int i = 0; i < 2000; i++) { fails += c.run() != 0; bytes += c.p.at * 4; }
+	printf("  %.2f GB/s with short commands\n", bytes / std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count());
 	printf("parser: %s; %lu random batches, %lu went through, %lu with memory that changed meanwhile\n", fails ? "FAILED" : "all passed", runs, through, moved);
 	return fails != 0;
 }
