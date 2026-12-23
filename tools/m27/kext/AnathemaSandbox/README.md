@@ -65,6 +65,7 @@ here. What is asked, and about what:
 | chmod | file-write-mode | the file. file-write-setugid is not asked: 27.3 does not refuse chmod 4755 for it |
 | chflags, and attribute "flags" | file-write-flags | the file |
 | utimes | file-write-times | the file (utimensat goes through setattrlist) |
+| chown | file-write-owner | the file |
 
 `sysctl security.mac.sandbox.ops` counts, per operation, how often it was asked, how often the profile allows it whatever
 it is about (then nothing is fetched), how often the answer was no, and the time the asking took.

@@ -56,3 +56,7 @@ static int anx_v_utimes(kauth_cred_t cred, struct vnode *vp, void *label) {
     if (!anx_eval_on) return anx_h_vnode_check_setutimes((uint64_t)cred, (uint64_t)vp, (uint64_t)label, 0, 0, 0);
     return anx_file1(ANX_OP_FILE_WRITE_TIMES, vp);
 }
+static int anx_v_chown(kauth_cred_t cred, struct vnode *vp, void *label) {
+    if (!anx_eval_on) return anx_h_vnode_check_setowner((uint64_t)cred, (uint64_t)vp, (uint64_t)label, 0, 0, 0);
+    return anx_file1(ANX_OP_FILE_WRITE_OWNER, vp);
+}
