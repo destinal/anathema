@@ -92,6 +92,10 @@ static int runCase(id<MTLDevice> dev, id<MTLCommandQueue> q, const char *path, i
 		[cb commit];
 		[cb waitUntilCompleted];
 		double t = now() - t0;
+		if (cb.status != MTLCommandBufferStatusCompleted) { // ended by the watchdog: the time would be the watchdog's
+			printf("FAIL %s: %d dispatches: command buffer status %ld %s\n", m.kernel, iters, (long)cb.status, cb.error.localizedDescription.UTF8String ?: "");
+			return 1;
+		}
 		printf("time %s: %.3f us per dispatch (%d dispatches)\n", m.kernel, t / iters * 1e6, iters);
 	}
 	return bad ? 1 : 0;
