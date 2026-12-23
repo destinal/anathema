@@ -65,7 +65,7 @@ pub struct Pbzx {
     window: Arc<Window>,
 }
 
-fn decode(usize_: u64, data: Vec<u8>) -> std::result::Result<Vec<u8>, String> {
+pub(crate) fn decode(usize_: u64, data: Vec<u8>) -> std::result::Result<Vec<u8>, String> {
     if data.len() as u64 == usize_ {
         return Ok(data);
     }

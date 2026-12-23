@@ -1,0 +1,302 @@
+//! Single files of the system volume out of Apple's installer, without the other ten gigabytes. The volume is one
+//! Apple Archive, cut into independently compressed chunks of 16 MB. An index says in which chunks a file's bytes are,
+//! so an update can ask Apple's server for just those chunks. Facts about Apple's files (names, offsets, lengths,
+//! hashes), no Apple bytes. Made once per pinned build by `anathema-media system-index`.
+//!
+//! Format: `key value` lines, `chunks N` and that many lines `member head stored len at sha256`, then `files N` and
+//! that many lines `at size sha256 path` (tab separated). `head` is the offset of the chunk's 16 byte header in the
+//! inflated zip member, `at` the offset in the decoded archive, `sha256` that of the stored chunk or of the file's contents.
+
+use crate::hash::hex;
+use crate::kdk::pbzx;
+use crate::m27::{AssetLayout, Src};
+use crate::{aa, zip};
+use anyhow::{ensure, Context, Result};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+const PREFIX: &str = "AssetData/payloadv2/payload.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chunk {
+    pub member: u32,
+    pub head: u64,
+    pub stored: u64,
+    pub len: u64,
+    pub at: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub at: u64,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Index {
+    pub build: String,
+    /// Only the chunks some file of the index is in, by `at`.
+    pub chunks: Vec<Chunk>,
+    pub files: BTreeMap<String, Place>,
+}
+
+struct Counted<R>(R, Arc<AtomicU64>);
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(b)?;
+        self.1.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+fn payloads(l: &AssetLayout) -> Result<Vec<&zip::Entry>> {
+    let mut v: Vec<(u32, &zip::Entry)> = l.entries.iter().filter_map(|e| Some((e.name.strip_prefix(PREFIX)?.parse().ok()?, e))).collect();
+    v.sort_by_key(|p| p.0);
+    ensure!(!v.is_empty() && v.iter().enumerate().all(|(i, p)| p.0 as usize == i), "the system's payload members are not numbered from 0");
+    Ok(v.into_iter().map(|p| p.1).collect())
+}
+
+/// A payload member from its start. Apple's zip deflates about half of them, although they hold compressed chunks already:
+/// those can only be read from the front.
+fn member(l: &AssetLayout, e: &zip::Entry) -> Result<Box<dyn Read + Send>> {
+    let start = l.data_offset(e)?;
+    let raw = io::BufReader::with_capacity(4 << 20, crate::tahoe::ArcCursor { r: l.zip_file(), pos: start, end: start + e.csize });
+    Ok(match e.method {
+        0 => Box::new(raw),
+        8 => Box::new(flate2::read::DeflateDecoder::new(raw)),
+        m => anyhow::bail!("unsupported zip method {m} for {}", e.name),
+    })
+}
+
+/// Reads the whole system payload of `src` and says where the files are that `want` names.
+pub fn make(src: Src, build: &str, want: &dyn Fn(&aa::Entry) -> bool) -> Result<Index> {
+    let l = AssetLayout::open(src)?;
+    let (mut chunks, mut at) = (Vec::new(), 0u64);
+    let mut pending = std::collections::VecDeque::new();
+    for (m, e) in payloads(&l)?.into_iter().enumerate() {
+        let mut r = member(&l, e)?;
+        r.read_exact(&mut [0u8; 12])?;
+        let mut head = 12u64;
+        while head < e.size {
+            let mut h = [0u8; 16];
+            r.read_exact(&mut h)?;
+            let word = |i: usize| u64::from_be_bytes(h[i..i + 8].try_into().unwrap());
+            let (len, stored) = (word(0), word(8));
+            ensure!(stored <= 1 << 30 && len <= 1 << 30, "{}: implausible chunk", e.name);
+            let mut b = vec![0u8; stored as usize];
+            r.read_exact(&mut b)?;
+            chunks.push(Chunk { member: m as u32, head, stored, len, at, sha256: hex(&Sha256::digest(&b)) });
+            (head, at) = (head + 16 + stored, at + len);
+        }
+        ensure!(head == e.size, "{}: the chunks do not fill it", e.name);
+        let r = member(&l, e)?;
+        pending.push_back((e.name.clone(), r));
+    }
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+    let pos = Arc::new(AtomicU64::new(0));
+    let mut r = aa::Reader::new(Counted(io::BufReader::with_capacity(1 << 20, crate::tahoe::Chain::new(pending, threads)), pos.clone()));
+    let mut files = BTreeMap::new();
+    while let Some(e) = r.next_entry()? {
+        if e.kind != aa::Kind::File || !want(&e) {
+            continue;
+        }
+        let start = pos.load(Ordering::Relaxed);
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut size = 0u64;
+        loop {
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+            size += n as u64;
+        }
+        files.insert(e.path.trim_start_matches('/').to_string(), Place { at: start, size, sha256: hex(&h.finalize()) });
+    }
+    let used: BTreeSet<usize> = files.values().flat_map(|p| spans(&chunks, p)).collect();
+    let kept = used.into_iter().map(|i| chunks[i].clone()).collect();
+    Ok(Index { build: build.into(), chunks: kept, files })
+}
+
+/// The chunks (sorted by `at`) a file has bytes in.
+fn spans(chunks: &[Chunk], p: &Place) -> std::ops::Range<usize> {
+    if p.size == 0 {
+        return 0..0;
+    }
+    chunks.partition_point(|c| c.at + c.len <= p.at)..chunks.partition_point(|c| c.at < p.at + p.size)
+}
+
+impl Index {
+    pub fn format(&self) -> String {
+        let mut t = format!("anathema file index 1\nbuild {}\nchunks {}\n", self.build, self.chunks.len());
+        for c in &self.chunks {
+            t += &format!("{}\t{}\t{}\t{}\t{}\t{}\n", c.member, c.head, c.stored, c.len, c.at, c.sha256);
+        }
+        t += &format!("files {}\n", self.files.len());
+        for (path, p) in &self.files {
+            t += &format!("{}\t{}\t{}\t{path}\n", p.at, p.size, p.sha256);
+        }
+        t
+    }
+
+    pub fn parse(t: &str) -> Result<Index> {
+        let mut l = t.lines();
+        ensure!(l.next() == Some("anathema file index 1"), "not a file index");
+        let mut key = |k: &str| -> Result<(String, Vec<Vec<String>>)> {
+            let v = l.next().and_then(|x| x.strip_prefix(k)).with_context(|| format!("no line {k:?}"))?.to_string();
+            let n = if k == "build " { 0 } else { v.parse::<usize>()? };
+            let rows = (0..n).map(|_| l.next().map(|x| x.splitn(if k == "files " { 4 } else { 6 }, '\t').map(str::to_string).collect()).context("cut short"));
+            Ok((v, rows.collect::<Result<_>>()?))
+        };
+        let build = key("build ")?.0;
+        let sha = |s: &str| -> Result<String> {
+            ensure!(s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()), "bad sha256 {s:?}");
+            Ok(s.to_string())
+        };
+        let mut chunks: Vec<Chunk> = Vec::new();
+        for r in key("chunks ")?.1 {
+            let [m, h, s, n, a, x] = &r[..] else { anyhow::bail!("bad chunk line") };
+            let c = Chunk { member: m.parse()?, head: h.parse()?, stored: s.parse()?, len: n.parse()?, at: a.parse()?, sha256: sha(x)? };
+            ensure!(c.stored <= 1 << 30 && c.len <= 1 << 30 && c.at < 1 << 50 && c.head < 1 << 50, "implausible chunk");
+            ensure!(chunks.last().is_none_or(|p| p.at + p.len <= c.at), "chunks out of order");
+            chunks.push(c);
+        }
+        let mut files = BTreeMap::new();
+        for r in key("files ")?.1 {
+            let [a, n, x, path] = &r[..] else { anyhow::bail!("bad file line") };
+            let p = Place { at: a.parse()?, size: n.parse()?, sha256: sha(x)? };
+            ensure!(p.at < 1 << 50 && p.size < 1 << 40, "implausible file");
+            ensure!(!path.starts_with('/') && path.split('/').all(|c| !c.is_empty() && c != "." && c != ".."), "bad path {path:?}");
+            ensure!(files.insert(path.clone(), p).is_none(), "{path} is there twice");
+        }
+        ensure!(l.next().is_none(), "something after the files");
+        Ok(Index { build, chunks, files })
+    }
+
+    /// The chunks these files need.
+    pub fn needed<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Result<BTreeSet<usize>> {
+        let mut all = BTreeSet::new();
+        for path in paths {
+            all.extend(spans(&self.chunks, self.files.get(path).with_context(|| format!("{path} is not in the index"))?));
+        }
+        Ok(all)
+    }
+}
+
+/// Single files out of an installer source by an index. Chunks are fetched once each and checked, files too.
+pub struct Files<'a> {
+    index: &'a Index,
+    layout: AssetLayout,
+    /// the deflated member being read, how far, and by number
+    front: std::cell::RefCell<Option<(u32, u64, Box<dyn Read + Send>)>>,
+}
+
+impl<'a> Files<'a> {
+    pub fn open(src: Src, index: &'a Index) -> Result<Self> {
+        let layout = AssetLayout::open(src)?;
+        payloads(&layout)?;
+        Ok(Files { index, layout, front: Default::default() })
+    }
+
+    /// Bytes of the package that reading `chunks` takes.
+    pub fn cost(&self, chunks: &BTreeSet<usize>) -> Result<u64> {
+        let members = payloads(&self.layout)?;
+        let mut ends: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut n = 0;
+        for c in chunks.iter().map(|&i| &self.index.chunks[i]) {
+            match members.get(c.member as usize).context("the package has fewer payload members than the index")?.method {
+                0 => n += c.stored + 16,
+                _ => {
+                    let e = ends.entry(c.member).or_default();
+                    *e = (*e).max(c.head + 16 + c.stored);
+                }
+            }
+        }
+        Ok(n + ends.values().sum::<u64>())
+    }
+
+    fn chunk(&self, i: usize) -> Result<Vec<u8>> {
+        let c = &self.index.chunks[i];
+        let members = payloads(&self.layout)?;
+        let e = members.get(c.member as usize).context("the package has fewer payload members than the index")?;
+        let mut b = vec![0u8; c.stored as usize];
+        if e.method == 0 {
+            self.layout.member_file(e)?.read_exact_at(c.head + 16, &mut b)?;
+        } else {
+            let mut front = self.front.borrow_mut();
+            if !front.as_ref().is_some_and(|f| f.0 == c.member && f.1 <= c.head + 16) {
+                *front = Some((c.member, 0, member(&self.layout, e)?));
+            }
+            let (_, at, r) = front.as_mut().unwrap();
+            io::copy(&mut r.by_ref().take(c.head + 16 - *at), &mut io::sink())?;
+            r.read_exact(&mut b)?;
+            *at = c.head + 16 + c.stored;
+        }
+        ensure!(hex(&Sha256::digest(&b)) == c.sha256, "chunk {} of payload {} is not the one the index names", c.head, c.member);
+        pbzx::decode(c.len, b).map_err(|e| anyhow::anyhow!(e))
+    }
+
+    /// Calls `put` with each file's contents, in the order of the package, holding at most the chunks one file spans.
+    pub fn read<'b>(&self, paths: impl IntoIterator<Item = &'b str>, put: &mut dyn FnMut(&str, Vec<u8>) -> Result<()>) -> Result<()> {
+        let mut list: Vec<(&str, &Place)> = Vec::new();
+        for path in paths {
+            list.push((path, self.index.files.get(path).with_context(|| format!("{path} is not in the index"))?));
+        }
+        list.sort_by_key(|p| p.1.at);
+        let mut held: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+        for (path, p) in list {
+            let span = spans(&self.index.chunks, p);
+            held.retain(|i, _| *i >= span.start);
+            let mut out = Vec::with_capacity(p.size as usize);
+            for i in span {
+                if !held.contains_key(&i) {
+                    held.insert(i, self.chunk(i)?);
+                }
+                let (c, b) = (&self.index.chunks[i], &held[&i]);
+                let (from, to) = (p.at.max(c.at) - c.at, (p.at + p.size).min(c.at + c.len) - c.at);
+                out.write_all(b.get(from as usize..to as usize).context("a chunk is shorter than the index says")?)?;
+            }
+            ensure!(out.len() as u64 == p.size && hex(&Sha256::digest(&out)) == p.sha256, "{path} did not come out as Apple's file");
+            put(path, out)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index() -> Index {
+        let c = |m, at, len| Chunk { member: m, head: 12, stored: len, len, at, sha256: "ab".repeat(32) };
+        let f = |at, size| Place { at, size, sha256: "cd".repeat(32) };
+        let files = [("usr/bin/a", f(5, 10)), ("usr/bin/a b", f(15, 1)), ("usr/bin/c", f(12, 30)), ("usr/bin/empty", f(20, 0))];
+        Index { build: "26C62".into(), chunks: vec![c(0, 0, 16), c(0, 16, 16), c(1, 40, 16)], files: files.into_iter().map(|(p, f)| (p.to_string(), f)).collect() }
+    }
+
+    #[test]
+    fn text_and_back() {
+        let i = index();
+        assert_eq!(Index::parse(&i.format()).unwrap(), i);
+        for (from, to) in [("usr/bin/a\n", "/usr/bin/a\n"), ("usr/bin/a\n", "usr/../a\n"), ("chunks 3", "chunks 2"), ("files 4", "files 5"), ("abab", "abxb")] {
+            assert!(Index::parse(&i.format().replacen(from, to, 1)).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn a_file_names_the_chunks_it_touches() {
+        let i = index();
+        let need = |p: &[&str]| i.needed(p.iter().copied()).unwrap().into_iter().collect::<Vec<_>>();
+        assert_eq!(need(&["usr/bin/a"]), [0]);
+        assert_eq!(need(&["usr/bin/a b"]), [0]);
+        assert_eq!(need(&["usr/bin/c"]), [0, 1, 2]);
+        assert_eq!(need(&["usr/bin/empty"]), [] as [usize; 0]);
+        assert!(i.needed(["usr/bin/x"]).is_err());
+    }
+}
