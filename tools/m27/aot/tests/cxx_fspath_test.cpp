@@ -5,6 +5,7 @@
 // Also the other libc++ exports that take a string (system_error, random_device, ofstream::open) and wstring.
 // Build: clang++ -target arm64-apple-macos14 -O1 -std=c++17 tests/cxx_fspath_test.cpp -o cxx_fspath_test
 // (on Linux add -isysroot <MacOSX.sdk> -fuse-ld=lld). The translation's output has to match cxx_fspath_test.expected.
+#include <unistd.h>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -35,7 +36,8 @@ int main() {
   }
 
   std::error_code ec;
-  fs::path base = fs::temp_directory_path() / "m27aot-fspath-test";
+  // a folder of its own: two runs at the same time deleted each other's files
+  fs::path own = fs::temp_directory_path() / ("m27aot-" + std::to_string(getpid())), base = own / "m27aot-fspath-test";
   fs::remove_all(base, ec);
   printf("3 %d %d\n", (int)fs::create_directories(base / LONG / "sub" / LONG), (int)fs::is_directory(base / LONG / "sub"));
   fs::current_path(base);
@@ -117,5 +119,6 @@ int main() {
 
   fs::current_path("..");
   printf("23 %d\n", (int)fs::remove(base));
+  fs::remove(own, ec);
   return 0;
 }

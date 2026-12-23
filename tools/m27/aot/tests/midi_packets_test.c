@@ -5,6 +5,7 @@
 #include <dispatch/dispatch.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static const Byte ev[][3] = {{0x90, 0x3c, 0x40}, {0xc0, 0x05}, {0xf8}, {0x80, 0x3c, 0x00}, {0xb0, 0x07}};
 static const int evlen[] = {3, 2, 1, 3, 2};
@@ -95,10 +96,15 @@ int main(void) {
   printf("guard %s\n", guard ? "ok" : "OVERWRITTEN");
 
   build(pl, sizeof buf.list, 0);
+  // the system ends its MIDI server when nobody uses it; on a busy Mac the first call can fail while it starts again
   MIDIClientRef client;
-  if (MIDIClientCreate(CFSTR("m27aot midi test"), NULL, NULL, &client)) {
-    printf("no MIDI server\n");
-    return 0;
+  int tries = 0;
+  while (MIDIClientCreate(CFSTR("m27aot midi test"), NULL, NULL, &client)) {
+    if (++tries == 20) {
+      printf("no MIDI server\n");
+      return 0;
+    }
+    usleep(500000);
   }
   // MIDISend to a virtual destination with a read proc, then one with a block
   sink s1 = {.done = dispatch_semaphore_create(0)}, s2 = {.done = dispatch_semaphore_create(0)};
