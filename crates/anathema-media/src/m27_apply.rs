@@ -664,8 +664,8 @@ pub const BOOTFIX_SH: &str = include_str!("../../../tools/m27/r273/pipeline/gues
 /// Mounts the Data stand-in volume, from [`FEATUREFLAGS`] before any daemon starts and from [`BOOTFIX_SH`] if that failed.
 pub const DATAVOL_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-datavol.sh");
 
-/// Without a Metal device, leaves a launchd job that gives every login what QuartzCore needs to draw right on the
-/// processor. Run at boot by [`BOOTFIX_SH`].
+/// Without a Metal device, leaves a launchd job that gives every login the setting that keeps QuartzCore from
+/// losing transparency layers on the processor (not a full cure, see the script). Run at boot by [`BOOTFIX_SH`].
 pub const NOGPU_SH: &str = include_str!("../../../tools/m27/r273/pipeline/guest/anathema-nogpu.sh");
 
 /// Asked by [`NOGPU_SH`]: has a process a Metal device (exit status 0 yes, 1 no)? Source and build: tools/m27/r273/metalcheck.

@@ -1,11 +1,15 @@
 #!/bin/sh
-# anathema-nogpu: right drawing without a Metal device. Run by anathema-bootfix (root), once per boot, before anybody can
+# anathema-nogpu: less broken drawing without a Metal device. Run by anathema-bootfix (root), once per boot, before anybody can
 # log in.
 #
 # Without a Metal device QuartzCore draws IOSurface contexts on the processor, and that path puts two or more
 # transparency layers drawn in one batch in the wrong place: they vanish (text or images in opacity groups on every web
 # page in Safari). An Intel Mac always has Metal, so it never takes that path. CA_DISABLE_ASYNC=1 sends each drawing
 # operation alone. It costs speed, so only where Metal itself says there is no device: status 1, not a failed check.
+#
+# Not a full cure: a layer then gets the size of the first thing drawn into it, stretched over the whole layer. One that
+# starts with its background, one image or one line of text is right; several lines of text, or an icon with a label,
+# come out stretched and cut off. The real fix belongs in CoreGraphics' processor path.
 #
 # The variable has to be there before a login's first program starts, or Finder, the Dock and a reopened Safari miss it.
 # No program can do that: launchd starts nothing in a login of its own until that login is complete, and a login takes
