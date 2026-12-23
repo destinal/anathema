@@ -21,6 +21,10 @@ static NSString *const kVote = @
 "  r[0] = simd_all(b); r[1] = simd_any(b); r[2] = simd_is_first(); r[3] = uint(simd_vote::vote_t(simd_active_threads_mask())); r[4] = uint(simd_vote::vote_t(simd_ballot(b))); r[5] = quad_all(b); r[6] = quad_any(b); r[7] = quad_is_first();\n"
 "  if (b) { r[8] = uint(simd_vote::vote_t(simd_active_threads_mask())); r[9] = simd_is_first(); r[10] = simd_all(l > 3); } r[11] = simd_all(a[0] == a[0]); r[12] = simd_any(l == 40); }\n";
 
+// a vector indexed by a comparison: the compiler leaves a one-bit index (Weather's sky)
+static NSString *const kPick = @
+"kernel void pick(const device float *a [[buffer(0)]], device float *o [[buffer(1)]], uint i [[thread_position_in_grid]]) { half4 v = half4(a[i], a[i] * 2, 3, 4); bool b = abs(a[i]) > 7.5; o[i * 2] = v[b]; v[b] = 9; o[i * 2 + 1] = v.x + v.y * 100; }\n";
+
 static NSString *const kFast = @
 "kernel void fm(const device float *a [[buffer(0)]], const device float *b [[buffer(1)]], device T *o [[buffer(2)]], uint i [[thread_position_in_grid]]) { T x = T(a[i]), y = T(b[i]), p = abs(x) + T(.01); device T *r = o + i * 32;\n"
 "  using namespace metal::fast; r[0] = fast::sin(x); r[1] = fast::cos(x); r[2] = fast::tan(x * T(.3)); r[3] = fast::exp(x); r[4] = fast::exp2(x); r[5] = fast::log(p); r[6] = fast::log2(p); r[7] = fast::pow(p, y); r[8] = fast::sqrt(p);\n"
@@ -83,6 +87,12 @@ static void simd(void)
 			id<MTLBuffer> o = buf(NULL, 64 * 16 * T[k].b);
 			if (run1(kern(src, fn[op]), MTLSizeMake(64, 1, 1), @[], @[], @[ buf(in, sizeof in), o ])) emit("", T[k].e, o.contents, o.length);
 		}
+	if (begin("vec.boolindex")) {
+		float a[32];
+		for (int i = 0; i < 32; i++) a[i] = i * .5f;
+		id<MTLBuffer> o = buf(NULL, 256);
+		if (run1(kern(kPick, @"pick"), MTLSizeMake(32, 1, 1), @[], @[], @[ buf(a, 128), o ])) emit("", "f32", o.contents, o.length);
+	}
 	if (begin("simd.vote")) {
 		uint32_t a[64];
 		for (int i = 0; i < 64; i++) a[i] = (uint32_t)(i * i + i / 32);
