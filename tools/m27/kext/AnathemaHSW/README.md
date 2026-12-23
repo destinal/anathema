@@ -68,9 +68,10 @@ set anew and the waiting jobs run; programs notice nothing but the time. Seen in
 
 ## Threads that outlive their job
 The manual says that the thread spawner keeps no books of child threads, so this was tried on the chip (`hgt_vfio child`). Compute, media, pixel and vertex shaders
-can start a child thread. In every run the job ended only when the child had, 95 ms later if it counted that long, also when the client's batch had no flush at the end: the ring's
-own flush waits for it. The same for a thread that tells the spawner it is done and goes on. About half of the requests from compute, pixel and vertex shaders hang the
-engine instead; that job is stopped and counted like any other. The clearing above is the second net.
+can start a child thread, and such a request often hangs the engine. Runs so far that ended, and that hung: media 4 and 0, compute 1 and 2, vertex 1 and 1, pixel 0 and 2.
+In the six that ended, the job was over only when the child was, about 95 ms later if it counted that long, also when the client's batch had no flush at the end: the ring's own
+flush waits for it. For pixel shaders that has not been seen, as both runs hung. The same holds for a thread that tells the spawner it is done and goes on. A hung job is stopped
+and counted like any other. The clearing above is the second net.
 
 ## What a change of client costs (HD 4600, `hgt_vfio cost`)
 About 95 us, 56 of them clearing. The 4.5 ms before were mostly the clock: the engine ignores a clock request while RP_CONTROL is off and ran at 200 MHz.
