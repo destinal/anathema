@@ -44,3 +44,7 @@ static int anx_v_rmxattr(kauth_cred_t cred, struct vnode *vp, void *label, const
     static const int ops[] = { ANX_OP_FILE_WRITE_XATTR };
     return anx_file_x(ops, 1, vp, 0, 0, 0, name);
 }
+static int anx_v_chmod(kauth_cred_t cred, struct vnode *vp, void *label, int mode) {
+    if (!anx_eval_on) return anx_h_vnode_check_setmode((uint64_t)cred, (uint64_t)vp, (uint64_t)label, (uint64_t)mode, 0, 0);
+    return anx_file1(ANX_OP_FILE_WRITE_MODE, vp);
+}

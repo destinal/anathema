@@ -62,6 +62,7 @@ here. What is asked, and about what:
 | access, attribute "user access" | file-read-data for R_OK, file-write-data for W_OK, process-exec* for X_OK on a file | the file. Nothing for F_OK, X_OK on a directory and the extended bits |
 | getxattr; listxattr | file-read-xattr; file-read-metadata | the file, and xattr = the name (getxattr) |
 | setxattr, removexattr | file-write-xattr | the file, and xattr = the name; also for com.apple.FinderInfo |
+| chmod | file-write-mode | the file. file-write-setugid is not asked: 27.3 does not refuse chmod 4755 for it |
 
 `sysctl security.mac.sandbox.ops` counts, per operation, how often it was asked, how often the profile allows it whatever
 it is about (then nothing is fetched), how often the answer was no, and the time the asking took.
