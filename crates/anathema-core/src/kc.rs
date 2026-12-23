@@ -95,6 +95,12 @@ const NET_ROOTS: [&str; 5] = [
     "com.apple.driver.AppleVirtIO",
 ];
 const NET_UNDEFER: [&str; 2] = ["com.apple.driver.usb.cdc", "com.apple.driver.usb.cdc.ecm"];
+/// The PCI devices Apple's VirtIO driver may take: 0x1000-0x100f and 0x1040-0x107f of vendor 0x1af4 (the VirtIO
+/// specification's transitional and modern ids) without the random number device, 0x1005 and 0x1044. Its own match is
+/// the whole vendor, and on QEMU's virtio-rng its start never returns: one processor busy for good, about 80 MB of
+/// kernel memory more every minute, and a device tree that stays busy. The kernel does not need that device, it has RDRAND.
+const VIRTIO_PCI_MATCH: &str = "0x10001af4&0xfffcffff 0x10041af4 0x10061af4&0xfffeffff 0x10081af4&0xfff8ffff \
+     0x10401af4&0xfffcffff 0x10451af4 0x10461af4&0xfffeffff 0x10481af4&0xfff8ffff 0x10501af4&0xfff0ffff 0x10601af4&0xffe0ffff";
 const AUDIO_ROOT: &str = "com.apple.iokit.IOAudioFamily";
 const AHCI: &str = "com.apple.driver.AppleAHCIPort";
 
@@ -391,6 +397,12 @@ pub fn build(ctx: &Ctx, out: &Path) -> Result<()> {
         ]
         .map(|(b, p)| (b.to_string(), p.to_string()))
         .to_vec(),
+        personality_string: vec![(
+            "com.apple.driver.AppleVirtIO".into(),
+            "AppleVirtIOPCITransport".into(),
+            "IOPCIPrimaryMatch".into(),
+            VIRTIO_PCI_MATCH.into(),
+        )],
         codeless: vec!["com.apple.driver.AppleMobileFileIntegrity".into()],
         undefer,
         ..Default::default()
@@ -434,6 +446,17 @@ fn put_trust_cache(list: &[u8], kext: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A second copy of the kext collection, where an update would leave the one it replaced, with the record the loader
+/// needs to use it (anathema-xboot update.rs, `undo_damaged`). The collection carries this volume's own list of system
+/// programs, so no other installation and no download has a replacement: without a copy, a fresh installation whose
+/// file goes bad could only be installed again. The first update that brings a collection replaces the spare.
+fn spare_collection(a: &Path) -> Result<()> {
+    fs::copy(a.join("xkc.bin"), a.join("xkc.bin.prev"))?;
+    let v = anathema_rootapply::SYSTEM_VERSION;
+    fs::write(a.join("update-undo"), format!("version={v}\nprevious={v}\ntries=0\ntarget=anathema/xkc.bin\nend\n"))?;
+    Ok(())
+}
+
 /// Lays out the EFI partition's files under `esp`.
 pub fn esp(ctx: &Ctx, kernel: &Path, esp: &Path, volume_uuid: &str) -> Result<()> {
     let a = esp.join("anathema");
@@ -443,6 +466,7 @@ pub fn esp(ctx: &Ctx, kernel: &Path, esp: &Path, volume_uuid: &str) -> Result<()
     for f in ["xkernel", "xkc.bin"] {
         fs::copy(kernel.join(f), a.join(f))?;
     }
+    spare_collection(&a)?;
     for (name, data) in [("xcp.bin", XCP), ("xcp2.bin", XCP2), ("xcp3.bin", XCP3), ("xmark.bin", XMARK)] {
         fs::write(a.join(name), data)?;
     }
@@ -468,6 +492,42 @@ pub fn esp(ctx: &Ctx, kernel: &Path, esp: &Path, volume_uuid: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Dir(std::path::PathBuf);
+    impl anathema_xboot::update::Esp for Dir {
+        fn read(&mut self, p: &str) -> Option<Vec<u8>> {
+            fs::read(self.0.join(p)).ok()
+        }
+        fn exists(&mut self, p: &str) -> Option<bool> {
+            Some(self.0.join(p).exists())
+        }
+        fn write(&mut self, p: &str, data: &[u8]) -> bool {
+            fs::write(self.0.join(p), data).is_ok()
+        }
+        fn remove(&mut self, p: &str) -> bool {
+            fs::remove_file(self.0.join(p)).is_ok()
+        }
+        fn rename(&mut self, from: &str, to: &str) -> bool {
+            fs::rename(self.0.join(from), self.0.join(to)).is_ok()
+        }
+    }
+
+    /// A fresh installation has a spare kext collection, and the loader takes it when the first one is damaged
+    #[test]
+    fn the_loader_uses_the_spare_collection_of_a_fresh_install() {
+        use anathema_xboot::update::{undo_damaged, Outcome};
+        let d = std::env::temp_dir().join(format!("anx-spare-{}", std::process::id()));
+        let a = d.join("anathema");
+        fs::create_dir_all(&a).unwrap();
+        fs::write(a.join("xkc.bin"), b"good").unwrap();
+        spare_collection(&a).unwrap();
+        fs::write(a.join("xkc.bin"), b"damaged").unwrap();
+        let mut log = String::new();
+        assert_eq!(undo_damaged(&mut Dir(d.clone()), |kc| kc == b"good", &mut log), Outcome::RolledBack, "{log}");
+        assert_eq!(fs::read(a.join("xkc.bin")).unwrap(), b"good");
+        assert!(!a.join("xkc.bin.prev").exists() && !a.join("update-undo").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     /// AppleKeyStore is linked, and a link that would send its entitlement question to the stub stops the build
     #[test]
@@ -516,6 +576,25 @@ mod tests {
         assert!(put(Some(&[entry(1, tc::FLAG_M27AOT), entry(2, tc::FLAG_NO_PLATFORM)])).is_ok());
         assert_ne!(fs::read(&kext).unwrap(), image, "the list went in");
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// IOPCIFamily's rule: each word is VALUE or VALUE&MASK, compared with device id << 16 | vendor id
+    fn pci_match(rule: &str, device: u32, vendor: u32) -> bool {
+        let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+        rule.split_whitespace().any(|w| {
+            let (v, m) = w.split_once('&').map_or_else(|| (hex(w), u32::MAX), |(v, m)| (hex(v), hex(m)));
+            (device << 16 | vendor) & m == v & m
+        })
+    }
+
+    #[test]
+    fn virtio_driver_leaves_the_random_number_device_alone() {
+        assert!(pci_match("0x00001af4&0x0000FFFF", 0x1005, 0x1af4), "the driver's own rule takes it");
+        for d in 0..=0xffff {
+            let virtio = (0x1000..=0x100f).contains(&d) || (0x1040..=0x107f).contains(&d);
+            assert_eq!(pci_match(VIRTIO_PCI_MATCH, d, 0x1af4), virtio && d != 0x1005 && d != 0x1044, "{d:#x}");
+        }
+        assert!(!pci_match(VIRTIO_PCI_MATCH, 0x1000, 0x8086));
     }
 
     /// IOHIDFamily goes in as Apple built it: a renamed entitlement check let every program read the keyboard
