@@ -196,7 +196,8 @@ with its disclaimer, is in each file.)
 Anathema, taken from OpenBSD's copy (revision f775298, `sys/dev/pci/drm/i915`). Files used, all under `display/` unless
 noted: `intel_dpll_mgr.c`, `intel_ddi.c`, `intel_ddi_buf_trans.c`, `intel_display.c`, `intel_dp_link_training.c`,
 `i9xx_wm.c`, `intel_display_irq.c`, `intel_hotplug_irq.c`, `intel_pfit.c`, `intel_cdclk.c`, the register headers
-`*_regs.h`, and `i915_reg.h`.
+`*_regs.h`, and `i915_reg.h`. `hw_intel.cpp` takes the guard page counts from `i9xx_plane.c` and `intel_cursor.c`, the test
+harness (`harness/idisp_vfio.cpp`) the checksum registers from `intel_pipe_crc.c`.
 Licence: MIT, Copyright (c) 2006-2024 Intel Corporation; `i915_reg.h` also Copyright 2003 Tungsten Graphics, Inc. Each
 file's own header was checked; the notice is kept at the top of `idisp.cpp`. Nothing was taken from `i915_module.c`, the
 GVT files or the DRM core. `idisp_test.cpp` compares with values that i915 programmed on a real PC.
