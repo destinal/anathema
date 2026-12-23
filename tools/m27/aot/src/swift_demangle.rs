@@ -176,7 +176,8 @@ impl D<'_> {
                 }
                 self.st.push(n);
             } else if c == b'_' {
-                return self.subst.get(repeat? + 27).cloned().or(None);
+                // A_ is the 27th part, A0_ the one after it
+                return self.subst.get(repeat.map_or(26, |n: usize| n + 27)).cloned();
             } else {
                 self.at -= 1;
                 repeat = Some(self.natural()?);

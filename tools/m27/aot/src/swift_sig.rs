@@ -319,6 +319,22 @@ pub fn signature(name: &str) -> Option<Sig> {
     Some(Sig { args, tail: 4 + thunk + throws + (*generic).min(16) as u16 })
 }
 
+/// The most stack words a call of `name` can have, 0 for what isn't a plain Swift function.
+pub fn most_words(name: &str) -> u32 {
+    if !name.trim_start_matches('_').starts_with("$s") {
+        return 0;
+    }
+    signature(name).map_or(0, |s| {
+        let most = |a: &Arg| match a {
+            Arg::Is(_) | Arg::Address(_) => 1,
+            Arg::OneOf(v) => v.iter().map(|v| v.len()).max().unwrap_or(0),
+            // more than four pieces and it goes by address
+            Arg::Unknown(_) => 4,
+        };
+        (s.args.iter().map(most).sum::<usize>() + s.tail as usize).saturating_sub(8) as u32
+    })
+}
+
 /// A store into the outgoing area before a call.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Store {
@@ -620,6 +636,19 @@ mod tests {
         let s = signature("$s2PS3ownyySi_S2iAA4PairVAA3BigVAA5ThreeVADSbs6UInt16Vs5Int32VSSSbtF").unwrap();
         let Answer::Packed(l) = from_calls(&s, &[st(&[(0, 1), (2, 2), (4, 4), (8, 8), (16, 8), (24, 1)])]) else { panic!() };
         assert_eq!(l[2..8], [(2, 0, 1), (3, 2, 2), (4, 4, 4), (5, 8, 8), (6, 16, 8), (7, 24, 1)]);
+    }
+
+    /// modelmanagerd. Names long enough to refer to their 27th part (`A_`). RequestMetadata.init: three Bools and a UInt32
+    /// packed in 12 bytes; copied as words, it crashed at every request. AppleIntelligenceInferenceEvent.init: up to 40
+    /// words, and its calls only show the stores of three.
+    #[test]
+    fn model_manager() {
+        let s = signature("$s20ModelManagerServices15RequestMetadataV17loggingIdentifier10clientData4UUID9sessionID16requiredAssetIDs21excludedResourceTypes11isInference0S6Stream0s5InputU0010subrequestL003allV8Streamed07useCaseL022priorityOverrideReasonACSS_AA06ClientI0V10FoundationAFVAA14UUIDIdentifierVyAA7SessionCGShySSGSgA_S3bs6UInt32VSbSSAA0D22PriorityOverrideReasonOSgtcfC").unwrap();
+        let Answer::Packed(l) = from_calls(&s, &[st(&[(0, 1), (1, 1), (4, 4), (8, 1), (16, 8), (24, 8), (32, 8), (224, 8), (232, 8)])]) else { panic!() };
+        assert_eq!(l[2..9], [(2, 0, 1), (3, 1, 1), (4, 4, 4), (5, 8, 1), (6, 16, 8), (7, 24, 8), (8, 32, 8)]);
+        let n = "$s26AppleIntelligenceReporting0aB14InferenceEventV9subsystem17sessionIdentifier04stepH0017invocationRequestH006clientkH0012modelManagerkH06errors07useCaseH0013additionalUseQ11Identifiers015requestorBundleH0010onBehalfOfvH0017inferenceProviderH015requestPriority05assetvH06assets8metadata11spanContext9timestamp18monotonicTimestampACSS_10Foundation4UUIDVSgSSSgAA14UUIDIdentifierVSgA2ZSayAA0aB5Error_pGAA0absQ0VSgSayA6_GA_A_A_AA0K8PriorityOSgA_SayAA0aB5AssetVGAA0abC8MetadataOSgAA0abC11SpanContextVSgAW4DateVSg0B15PlatformLibrary18MonotonicTimestampVSgtcfC";
+        assert!(most_words(n) > crate::bridge::STACK_WORDS);
+        assert_eq!(most_words("_swift_retain"), 0);
     }
 
     /// Two calls that say different things settle nothing.
