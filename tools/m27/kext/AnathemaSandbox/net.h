@@ -139,3 +139,14 @@ static int anx_s_send(kauth_cred_t cred, socket_t so, void *label, const struct 
     if (!anx_eval_on) return anx_h_socket_check_send((uint64_t)cred, (uint64_t)so, (uint64_t)label, (uint64_t)to, 0, 0);
     return to ? anx_net(ANX_OP_NETWORK_OUTBOUND, so, 0, 0, 0, 0, to) : 0; /* sendfile: a connected socket, asked at connect */
 }
+/* Network.framework's flows through the user-space stack have no socket: the kernel says the address, type and protocol.
+ * The other side is not known, so a rule about it does not match (27.3: a connection to 192.0.2.1 passes
+ * (deny network-outbound (local ip))). */
+static int anx_w_connect(kauth_cred_t cred, void *flow, const struct sockaddr *to, int type, int protocol) {
+    if (!anx_eval_on) return anx_h_skywalk_flow_check_connect((uint64_t)cred, (uint64_t)flow, (uint64_t)to, (uint64_t)type, (uint64_t)protocol, 0);
+    return anx_net(ANX_OP_NETWORK_OUTBOUND, 0, to ? to->sa_family : -1, type, protocol, 0, to);
+}
+static int anx_w_listen(kauth_cred_t cred, void *flow, const struct sockaddr *at, int type, int protocol) {
+    if (!anx_eval_on) return anx_h_skywalk_flow_check_listen((uint64_t)cred, (uint64_t)flow, (uint64_t)at, (uint64_t)type, (uint64_t)protocol, 0);
+    return anx_net(ANX_OP_NETWORK_INBOUND, 0, at ? at->sa_family : -1, type, protocol, at, 0);
+}
