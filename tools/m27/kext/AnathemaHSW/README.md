@@ -75,8 +75,15 @@ one is out too, as nobody can trust its memory any more. What remains:
 - A register that changes after the first look and changes back before the second goes unnoticed.
 - The register is what the chip says it uses. Whether its own copy of the directory is the same, no register tells; the evidence is `hgt_vfio spaces` and the mixed runs, 0 wrong words.
 Seen on the chip twice, at the check before the first job (once in 14 and once in 1.9 million changes): bit 0 set beside the right address, nothing had run, and the second time the register itself was right a
-moment later. Around a job such a reading is logged with its values and counted; it fails the job only if the address differs or the register still says it when asked. From Linux it came six times in 1.8 million jobs (15:01 to 15:07),
-before or after a job, with the register right each time and 0 wrong words: counted as a fault it would have ended an honest program's connection every half minute.
+moment later. Around a job such a reading is logged with its values and counted; it fails the job only if the address differs or the register still says it when asked. Measured 2026-12-23, two readings a job:
+
+| run | jobs | bit 0 before the job | after it | register right when asked | wrong words |
+|---|---|---|---|---|---|
+| Linux, `spaces` 90 s | 688,695 | 4 | 13 | 17 of 17 | 0 |
+| Linux, `spaces` 150 s | 1,080,165 | 2 | 3 | 5 of 5 | 0 |
+| macOS, checks with four sleeps | 1,108,641 | 0 | 11 | 11 of 11 | 0 sums |
+
+We take it for a value read while it changes; what changes there isn't known. Never another bit, never another address. Counted as a fault it would have ended an honest program's connection every ten seconds or so in the two Linux runs.
 
 ## What one program may take
 A process gets 8 connections, 64 jobs and 9 MB of batch copies at a time, the processes of one user together three quarters of what there is (127 connections, 256

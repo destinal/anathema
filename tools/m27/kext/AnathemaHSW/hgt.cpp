@@ -666,7 +666,8 @@ bool ranAtHome(Hgt *h, const HgtJob &j)
 {
 	const uint32_t want = ppDir(h->cur), before = stored(h, j.dirs), after = stored(h, j.dirs + 1);
 	if (before == want && after == want) return true;
-	// Seen twice in some 20 million reads after a change (2026-12-23): the right address, but bit 0 set, and the register right a moment later. The address names the space: such a job was at home
+	// Read while it changes: the right address, but bit 0 set, and the register right when asked a moment later. 33 times in 5.8 million readings around jobs, no wrong word (2026-12-23, README).
+	// The address names the space: such a job was at home
 	if (!(((before ^ want) | (after ^ want)) & 0xffff0000) && rd(h, PP_DIR_BASE) == want) {
 		if (h->st.oddDir++ < 50) LOG(h, "client %u: directory read as %x before its job and %x after it, %x is right, and what the register says now", h->cur->idx, before, after, want);
 		return true;
