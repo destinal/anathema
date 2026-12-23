@@ -32,6 +32,10 @@ enum {
     ANX_OP_FILE_WRITE_DATA = 37,
     ANX_OP_FILE_WRITE_UNLINK = 44,
     ANX_OP_MACH_LOOKUP = 100,
+    ANX_OP_MACH_PRIV_TASK_PORT = 103,
+    ANX_OP_MACH_TASK_INSPECT = 107,
+    ANX_OP_MACH_TASK_NAME = 108,
+    ANX_OP_MACH_TASK_READ = 109,
     ANX_OP_NETWORK_INBOUND = 115,
     ANX_OP_NETWORK_BIND = 116,
     ANX_OP_NETWORK_OUTBOUND = 117,
@@ -883,6 +887,27 @@ ask:
 #define ANX_TGT_SELF(is_init) (uint8_t)((1u << 1) | (1u << 2) | (1u << 5) | ((is_init) ? 1u << 6 : 0))
 
 /* the errno a return node's modifiers give a plain deny (§2.3), or 0 for none */
+/* How another process relates to the acting one, as filter target (0x0e) sees it. Observed on 27.3 with task ports and
+ * profiles that deny one relation at a time: "pgrp" is the acting process's group, "others" a process outside it,
+ * "children" are direct children only, "same-sandbox" is the same sandbox (a fork child's), not merely an equal profile. */
+struct anx_rel {
+    uint64_t uid, box; /* the unique id; the sandbox it is in (procs.h), 0 none */
+    int pid, ppid, pgid, init;
+};
+static inline uint8_t anx_target_rel(const struct anx_rel *me, const struct anx_rel *t) {
+    if (me->uid == t->uid) return ANX_TGT_SELF(t->init);
+    return (uint8_t)((me->pgid == t->pgid ? 1u << 2 : 1u << 3) | (t->ppid == me->pid ? 1u << 4 : 0) |
+                     (me->box && me->box == t->box ? 1u << 5 : 0) | (t->init ? 1u << 6 : 0));
+}
+static inline int anx_rel_is_self(uint8_t rel) { return rel >> 1 & 1; }
+
+/* the operation a task port of flavor f asks (mach/task.h: control 0, read 1, inspect 2, name 3), -1: none. A process
+ * is not asked about its own read, inspect and name port, but about its control port (27.3) */
+static inline int anx_task_op(int f, int self) {
+    static const int op[] = { ANX_OP_MACH_PRIV_TASK_PORT, ANX_OP_MACH_TASK_READ, ANX_OP_MACH_TASK_INSPECT, ANX_OP_MACH_TASK_NAME };
+    return f < 0 || f > 3 || (self && f) ? -1 : op[f];
+}
+
 static inline int anx_sb_mod_errno(const struct anx_sbp *p, const uint8_t *n, uint32_t fl) {
     static const uint16_t ok[] = { 1, 2, 3, 13, 78, 80, 93, 107 };
     const uint8_t *d;

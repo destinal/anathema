@@ -54,6 +54,8 @@ extern struct proc *proc_find(int pid);
 extern int proc_rele(struct proc *p);
 extern int proc_pid(struct proc *p);
 extern int proc_selfpid(void);
+extern int proc_ppid(struct proc *p);
+extern int proc_pgrpid(struct proc *p);
 extern void proc_selfname(char *buf, int size);
 extern uint64_t proc_uniqueid(struct proc *p);
 extern int proc_pidversion(struct proc *p);
@@ -877,6 +879,7 @@ static int anx_v_truncate(kauth_cred_t active, kauth_cred_t file, struct vnode *
 }
 
 #include "net.h"
+#include "tasks.h"
 
 /* ---- call 0: load a profile ---- */
 static struct anx_prof *anx_last; /* the last profile loaded, for sysctl security.mac.sandbox.profile */
@@ -991,7 +994,7 @@ static int anx_sbx_record(struct proc *p) {
     lck_mtx_lock(anx_Pl);
     struct anx_proc *e = anx_proc_get(&anx_P, proc_uniqueid(p));
     int r = e ? 0 : (e = anx_proc_add(&anx_P, proc_uniqueid(p), proc_pid(p))) ? 1 : -1;
-    if (e) e->sbx = 1;
+    if (e && !e->sbx) e->box = proc_uniqueid(p), e->sbx = 1;
     lck_mtx_unlock(anx_Pl);
     return r;
 }
@@ -1997,6 +2000,8 @@ static const void *const anx_ops[512] = {
     [139] = (const void *)anx_w_listen,
     [306] = (const void *)anx_u_connect,
     [305] = (const void *)anx_u_bind,
+    [98] = (const void *)anx_p_task,
+    [97] = (const void *)anx_p_expose,
 #pragma clang diagnostic pop
 };
 static struct anx_policy_conf anx_conf = { "Sandbox", "AnathemaSandbox (containers; profiles evaluated, report-only by default)", 0, 0,

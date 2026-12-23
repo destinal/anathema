@@ -10,7 +10,33 @@ static void anx_mem_free(void *p, size_t n) { (void)n; live--; free(p); }
 #include "../calls.h"
 static int out(const void *k, uint64_t u, unsigned long n) { memcpy((void *)(uintptr_t)u, k, n); return 0; }
 
+/* filter target's relations, and which sandbox a process is in */
+static void relations(void) {
+    static struct anx_procs t;
+    int w;
+    struct anx_prof *f = calloc(1, sizeof *f);
+    f->refs = 9;
+    assert(!anx_proc_apply(&t, 1, 1, f, 1, &w) && !anx_proc_apply(&t, 2, 2, f, 1, &w));
+    assert(!anx_proc_fork(&t, 1, 3, 3) && !anx_proc_fork(&t, 3, 4, 4));
+    uint64_t b1 = anx_proc_get(&t, 1)->box, b2 = anx_proc_get(&t, 2)->box, b4 = anx_proc_get(&t, 4)->box;
+    assert(b1 && b2 && b1 != b2 && b4 == b1); /* the same profile twice is two sandboxes; a grandchild is in its own */
+    struct anx_rel me = { 1, b1, 10, 5, 10, 0 }, child = { 3, b1, 11, 10, 10, 0 }, own = { 3, b1, 11, 10, 11, 0 },
+                   grand = { 4, b1, 12, 11, 11, 0 }, parent = { 5, 0, 5, 1, 10, 0 }, out = { 6, 0, 6, 5, 6, 0 }, init = { 7, 0, 1, 0, 1, 1 };
+    enum { SELF = 2, PGRP = 4, OTHERS = 8, CHILD = 16, SAME = 32, INIT = 64 };
+    assert(anx_rel_is_self(anx_target_rel(&me, &me)) && !anx_rel_is_self(anx_target_rel(&me, &child)));
+    assert(anx_target_rel(&me, &me) == (SELF | PGRP | SAME));
+    assert(anx_target_rel(&me, &child) == (PGRP | CHILD | SAME) && anx_target_rel(&me, &own) == (OTHERS | CHILD | SAME));
+    assert(anx_target_rel(&me, &grand) == (OTHERS | SAME) && anx_target_rel(&me, &parent) == PGRP);
+    assert(anx_target_rel(&me, &out) == OTHERS && anx_target_rel(&me, &init) == (OTHERS | INIT));
+    for (int i = 1; i < 5; i++) anx_proc_del(&t, i);
+    assert(f->refs == 9 && !t.with_prof);
+    free(f);
+    assert(anx_task_op(3, 0) == 108 && anx_task_op(3, 1) == -1 && anx_task_op(0, 1) == 103 && anx_task_op(0, 0) == 103);
+    assert(anx_task_op(1, 0) == 109 && anx_task_op(2, 0) == 107 && anx_task_op(4, 0) == -1);
+}
+
 int main(void) {
+    relations();
     static struct anx_procs t;
     const char *path = "/Users/a/Library/Containers/com.example.app";
     struct anx_proc *p = anx_proc_add(&t, 100, 7);

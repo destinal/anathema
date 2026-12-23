@@ -43,6 +43,7 @@ struct anx_proc {
     int pid;
     struct anx_ctr *ctr; /* NULL: no container */
     struct anx_prof *prof; /* the profile it runs (call 0), NULL: none evaluated */
+    uint64_t box;          /* which sandbox: the unique id of the process that entered it; a fork child has its parent's */
     uint8_t sbx;           /* it has a sandbox: call 0 or 1, or a sandboxed parent */
     struct anx_exts ext;   /* the extensions it consumed (spec/14 §3.3): shared after a fork until one changes, kept over exec */
     /* the exec's "Sandbox" attribute for an app-sandboxed process (spec/17 §1.3 c): the profile name and container id
@@ -237,6 +238,7 @@ static int anx_proc_fork(struct anx_procs *t, uint64_t parent, uint64_t child, i
         c->prof->refs++;
         anx_procs_marked(t, child, 1);
     }
+    if (!c->sbx) c->box = p->box;
     c->sbx |= p->sbx;
     if (!c->ext.s) anx_ext_share(&c->ext, &p->ext);
     return 0;
@@ -258,6 +260,7 @@ static inline int anx_proc_apply(struct anx_procs *t, uint64_t uid, int pid, str
     }
     *what = e->sbx ? ANX_APPLY_REINIT : ANX_APPLY_NEW;
     if (e->sbx && enforce) return 1;
+    if (!e->sbx) e->box = uid;
     e->sbx = 1;
     if (prof && !e->prof) {
         e->prof = prof;
