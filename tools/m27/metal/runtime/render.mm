@@ -691,7 +691,7 @@ struct AnaStage {
 	AnaDepthStencilState *_dss;
 	uint32_t _stencilRef[2];
 	float _blend[4];
-	BOOL _dirty, _hasDepth, _hasStencil;
+	BOOL _dirty, _dirtyView, _hasDepth, _hasStencil; // _dirtyView: viewports and scissors; _dirty: the other dynamic state
 	NSMutableArray<AnaTexture *> *_written; // attachments and resolve targets: IOSurface write-back at the end
 	VkImageView _colorViews[8];             // the pass's colour attachments, for framebuffer fetch (set 1)
 	AnaRenderVariantKey _passKey;           // its attachment formats
@@ -836,7 +836,7 @@ struct AnaStage {
 	_winding = MTLWindingClockwise;
 	_fill = MTLTriangleFillModeFill;
 	_depthClip = MTLDepthClipModeClip;
-	_dirty = YES;
+	_dirty = _dirtyView = YES;
 
 	cb.inRenderPass = NO;
 	_vkcb = [cb vkcb]; // after the attachments' uploads (prologue)
@@ -1026,24 +1026,27 @@ struct AnaStage {
 - (void)setViewport:(MTLViewport)v { [self setViewports:&v count:1]; }
 - (void)setViewports:(const MTLViewport *)v count:(NSUInteger)n
 {
-	if (!n) return;
-	_viewports.assign(v, v + std::min<NSUInteger>(n, kMaxViewports));
-	_dirty = YES;
+	n = std::min<NSUInteger>(n, kMaxViewports);
+	if (!n || (_viewports.size() == n && !memcmp(_viewports.data(), v, n * sizeof *v))) return;
+	_viewports.assign(v, v + n);
+	_dirtyView = YES;
 }
 - (void)setScissorRect:(MTLScissorRect)r { [self setScissorRects:&r count:1]; }
 - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n
 {
-	if (!n) return;
-	_scissors.assign(r, r + std::min<NSUInteger>(n, kMaxViewports));
-	_dirty = YES;
+	n = std::min<NSUInteger>(n, kMaxViewports);
+	if (!n || (_scissors.size() == n && !memcmp(_scissors.data(), r, n * sizeof *r))) return;
+	_scissors.assign(r, r + n);
+	_dirtyView = YES;
 }
-- (void)setCullMode:(MTLCullMode)c { _cull = c; _dirty = YES; }
-- (void)setFrontFacingWinding:(MTLWinding)w { _winding = w; _dirty = YES; }
+- (void)setCullMode:(MTLCullMode)c { if (_cull != c) { _cull = c; _dirty = YES; } }
+- (void)setFrontFacingWinding:(MTLWinding)w { if (_winding != w) { _winding = w; _dirty = YES; } }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)f { _fill = f; }
 - (void)setDepthClipMode:(MTLDepthClipMode)m { _depthClip = m; }
 - (void)setDepthBias:(float)b slopeScale:(float)s clamp:(float)c { _bias[0] = b; _bias[1] = s; _bias[2] = c; _dirty = YES; }
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)s
 {
+	if (_dss == (AnaDepthStencilState *)s) return;
 	_dss = (AnaDepthStencilState *)s;
 	if (s) [_cb keepObject:s];
 	_dirty = YES;
@@ -1118,7 +1121,7 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 - (void)flushState:(MTLPrimitiveType)prim
 {
 	VkCommandBuffer cb = _vkcb;
-	if (_dirty) {
+	if (_dirtyView) {
 		// Metal viewport (x, y, w, h) -> Vulkan (x, y + h, w, -h): y up in clip space (03 §15); one per
 		// [[viewport_array_index]], and as many scissors (rectangles not set are the whole target)
 		VkViewport vv[kMaxViewports];
@@ -1141,6 +1144,9 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 		}
 		_vk->vkCmdSetViewportWithCount(cb, nv, vv);
 		_vk->vkCmdSetScissorWithCount(cb, nv, vs);
+		_dirtyView = NO;
+	}
+	if (_dirty) {
 		_vk->vkCmdSetCullMode(cb, (VkCullModeFlags)_cull);
 		_vk->vkCmdSetFrontFace(cb, _winding == MTLWindingClockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE);
 		bool depthTest = _hasDepth && _dss && (_dss.depthCompare != MTLCompareFunctionAlways || _dss.depthWrite);
@@ -1350,6 +1356,8 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 	if (p != _bound) {
 		_vk->vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
 		_bound = p;
+		if (_pipe.dynamicStrides) // a pipeline with strides of its own in between has overwritten the dynamic ones
+			memset(_boundVertex, 0, sizeof _boundVertex);
 	}
 	[self flushState:prim];
 	if (_pipe.fetchedTargets && ![self prepareFetch])
@@ -1415,8 +1423,11 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 	if (!n || !ic || !ib || ![self prepareDraw:t]) return;
 	AnaBuffer *b = (AnaBuffer *)ib;
 	[_cb keepBuffer:b];
-	[self bindIndex:b.mem->a.buf offset:off type:it];
-	_vk->vkCmdDrawIndexed(_vkcb, (uint32_t)n, (uint32_t)ic, 0, (int32_t)bv, (uint32_t)bi);
+	// one binding for draws from different places of a buffer
+	const uint32_t size = it == MTLIndexTypeUInt16 ? 2 : 4;
+	const bool whole = off % size == 0 && off / size <= INT32_MAX;
+	[self bindIndex:b.mem->a.buf offset:whole ? 0 : off type:it];
+	_vk->vkCmdDrawIndexed(_vkcb, (uint32_t)n, (uint32_t)ic, whole ? (uint32_t)(off / size) : 0, (int32_t)bv, (uint32_t)bi);
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)it indexBuffer:(id<MTLBuffer>)ib
             indexBufferOffset:(NSUInteger)off instanceCount:(NSUInteger)ic
@@ -1443,7 +1454,7 @@ static void stencilFace(AnaVk *vk, VkCommandBuffer cb, VkStencilFaceFlags face, 
 	AnaBuffer *b = (AnaBuffer *)buf, *x = (AnaBuffer *)ib;
 	[_cb keepBuffer:b];
 	[_cb keepBuffer:x];
-	_vk->vkCmdBindIndexBuffer(_vkcb, x.mem->a.buf, off, it == MTLIndexTypeUInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+	[self bindIndex:x.mem->a.buf offset:off type:it];
 	_vk->vkCmdDrawIndexedIndirect(_vkcb, b.mem->a.buf, ioff, 1, 20);
 }
 
