@@ -7,20 +7,22 @@
 //! the others with, leaves the counter alone (AMD APM volume 2, table 14-1; the same in Intel's SDM), so what the
 //! loader sets here is what the kernel sees.
 //!
-//! Counters that agree within the kernel's own limit are never written.
+//! Counters that agree are never written.
 
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
 
-/// xnu's TSC_sync_margin (osfmk/i386/mp.c): a larger difference is what it reports as unsynchronized.
-pub const LIMIT: i64 = 0xfff;
+/// Counters this close are left alone. xnu reports a difference only from 0xfff ticks on (TSC_sync_margin,
+/// osfmk/i386/mp.c), but it panicked in QEMU with one of 4,600 ticks: a thread needs less than a microsecond from one
+/// processor to the next. Processors in step differ by far less than this, and the measuring error comes on top.
+pub const LIMIT: i64 = 500;
 /// The boot processor and this many others.
 pub const MAX_OTHERS: usize = 511;
 /// Exchanges per processor; the quickest one counts.
 const ROUNDS: u32 = 64;
 /// How often the moved counters are measured again and corrected.
-const REFINE: u32 = 4;
+const REFINE: u32 = 12;
 
 /// The processor this runs on. Host tests put a simulated counter behind it.
 pub trait Cpu {
@@ -132,14 +134,27 @@ pub fn plan(cpus: &[Reading]) -> Vec<i64> {
     cpus.iter().map(|c| if behind(c) { aim - c.offset } else { 0 }).collect()
 }
 
-/// Corrections for the counters that moved, against those that did not: writing a counter takes time itself. A
-/// difference within the measuring error is left.
-pub fn refine(cpus: &[Reading], moved: &[bool]) -> Vec<i64> {
+/// Corrections for the counters that moved, against those that did not. Reading a counter and writing it back takes time
+/// that is then missing (thousands of ticks in a VM), and the correction would lose the same again: `lost` learns it per
+/// processor and is added on. A difference within the measuring error is left.
+pub fn refine(cpus: &[Reading], moved: &[bool], lost: &mut [i64]) -> Vec<i64> {
     let still = || cpus.iter().zip(moved).filter(|(_, m)| !**m).map(|(c, _)| c.offset);
     let (Some(low), Some(high)) = (still().min(), still().max()) else { return alloc::vec![0; cpus.len()] };
     let aim = low + (high - low) / 2;
-    let fix = |c: &Reading| if (aim - c.offset).abs() > c.unsure { aim - c.offset } else { 0 };
-    cpus.iter().zip(moved).map(|(c, m)| if *m { fix(c) } else { 0 }).collect()
+    // the boot processor is what the others are measured against, so its own error is theirs
+    let sure = cpus.iter().zip(moved).filter(|(_, m)| !**m).map(|(c, _)| c.unsure).min().unwrap_or(0);
+    cpus.iter()
+        .zip(moved)
+        .zip(lost)
+        .map(|((c, m), lost)| {
+            let missing = aim - c.offset;
+            if !*m || missing.abs() <= c.unsure.max(sure) {
+                return 0;
+            }
+            *lost += missing;
+            missing + *lost
+        })
+        .collect()
 }
 
 /// The boot processor's side.
@@ -240,6 +255,7 @@ impl<'a, C: Cpu> Sync<'a, C> {
             }
             let _ = if *d == 0 { writeln!(note) } else { writeln!(note, ", moved by {:+}", d) };
         }
+        let mut lost = alloc::vec![0; first.len()];
         let mut last = first;
         for _ in 0..REFINE {
             let Some(now) = self.shift(&moves).and_then(|_| self.measure_all(others)) else {
@@ -247,7 +263,7 @@ impl<'a, C: Cpu> Sync<'a, C> {
                 return note;
             };
             last = now;
-            moves = refine(&last, &moved);
+            moves = refine(&last, &moved, &mut lost);
             if moves.iter().all(|d| *d == 0) {
                 break;
             }
