@@ -107,6 +107,9 @@ public:
 	std::string driverName;
 
 	bool alloc(uint64_t size, bool host, AnaAlloc &out, std::string *why = nullptr);
+	// n bytes out of mapped memory that the GPU wrote. In a virtual machine that memory can be write-combined, where
+	// ordinary loads take 40 ms for a 1080p picture and streaming ones 3; from cached memory both take the same
+	static void readMapped(void *to, const void *from, size_t n);
 	// small buffers share 8 MiB blocks of device memory (one vkAllocateMemory + one map per block instead of per
 	// buffer: on Venus each is a host round trip, host-visible ones a blob as well; spec 04 B5). Each buffer keeps
 	// its own VkBuffer bound at its offset, so its device address and offset-0 uses are unchanged.

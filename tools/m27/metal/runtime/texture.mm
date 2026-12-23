@@ -194,7 +194,7 @@ static void untwin(AnaImage *im, const char *why)
 		uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(im->surface, im->plane);
 		size_t pitch = IOSurfaceGetBytesPerRowOfPlane(im->surface, im->plane);
 		for (uint32_t y = 0; base && y < h; y++)
-			memcpy(base + y * pitch, (const uint8_t *)im->readback.map + y * row, row);
+			AnaVk::readMapped(base + y * pitch, (const uint8_t *)im->readback.map + y * row, row);
 		IOSurfaceUnlock(im->surface, 0, nullptr);
 		im->lastSeed = IOSurfaceGetSeed(im->surface);
 	}
@@ -900,7 +900,7 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 	if (ok && !up)
 		for (NSUInteger z = 0; z < region.size.depth; z++)
 			for (NSUInteger y = 0; y < rows; y++)
-				memcpy((uint8_t *)bytes + z * bpi + y * bpr, (const uint8_t *)st.map + (z * rows + y) * rowBytes, rowBytes);
+				AnaVk::readMapped((uint8_t *)bytes + z * bpi + y * bpr, (const uint8_t *)st.map + (z * rows + y) * rowBytes, rowBytes);
 	return ok;
 }
 
@@ -972,6 +972,10 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 	}
 	if (!im->surface)
 		return;
+	// The pages are being filled from this image right now: they have nothing it lacks. Waiting for the lock cost
+	// WindowServer 1 ms in every frame of several windows.
+	if (im->writingBack)
+		return;
 	std::lock_guard<std::mutex> g(im->surfaceLock);
 	uint32_t seed = IOSurfaceGetSeed(im->surface);
 	if (seed == im->lastSeed)
@@ -1013,6 +1017,13 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 	c.imageExtent = {w, h, 1};
 	vk->vkCmdCopyBufferToImage(cb, vb, im->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
 	im->lastSeed = seed;
+}
+
+- (uint64_t)lastWriteBack { return _img->wbSeq; }
+- (void)displayWaitsFor:(uint64_t)writeBack
+{
+	uint64_t was = _img->wbHeld;
+	while (was < writeBack && !_img->wbHeld.compare_exchange_weak(was, writeBack)) {}
 }
 
 // after a command buffer wrote the texture: the image into the readback buffer (recorded in cb); returns the block
@@ -1060,6 +1071,7 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 	c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 	c.imageExtent = {w, h, 1};
 	vk->vkCmdCopyImageToBuffer(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, im->readback.buf, 1, &c);
+	const uint64_t mine = ++im->wbSeq;
 	return ^{
 		if (tellTwin) {
 			bool first = false;
@@ -1073,6 +1085,15 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 				keepTwinned(keep);
 			}
 		}
+		// WindowServer draws a frame in several command buffers into one surface. The display shows it when the last of
+		// them is done, and that one fills the pages: until then nobody looks at them.
+		if (keep->wbHeld > mine && !tellTwin && !keep->twinLost)
+			return;
+		struct Busy {
+			std::atomic<uint32_t> &n;
+			explicit Busy(std::atomic<uint32_t> &a) : n(a) { ++n; }
+			~Busy() { --n; }
+		} busy(keep->writingBack);
 		std::lock_guard<std::mutex> g(keep->surfaceLock);
 		uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		IOSurfaceLock(keep->surface, 0, nullptr);
@@ -1081,7 +1102,7 @@ void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t
 		size_t pitch = IOSurfaceGetBytesPerRowOfPlane(keep->surface, keep->plane);
 		if (base)
 			for (uint32_t y = 0; y < h; y++)
-				memcpy(base + y * pitch, (const uint8_t *)keep->readback.map + y * row, row);
+				AnaVk::readMapped(base + y * pitch, (const uint8_t *)keep->readback.map + y * row, row);
 		uint64_t t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		IOSurfaceUnlock(keep->surface, 0, nullptr);
 		uint64_t t3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);

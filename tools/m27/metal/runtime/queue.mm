@@ -691,6 +691,7 @@ static FrameTimes *frameTimes(AnaVk *vk)
 	// ...unless the display driver holds frames of these surfaces back until complete: says idle (twin.h
 	// anaSurfaceBusy), and "scheduled" comes at submission, as on a Mac
 	std::vector<uint32_t> _busySids;
+	std::vector<uint64_t> _writeBacks; // of _writtenSurfaces, in its order
 	uint64_t _busySeq;       // their marks' submission number: the display waits only for work submitted before a frame
 	BOOL _inRenderPass;
 }
@@ -1174,6 +1175,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		for (AnaTexture *t in _writtenSurfaces) {
 			dispatch_block_t back = [t readbackSurfaceIn:cb];
 			if (back) [self onComplete:back];
+			_writeBacks.push_back([t lastWriteBack]);
 		}
 		if (_ftSlot) {
 			fullBarrier(_vk, cb);
@@ -1252,8 +1254,11 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	bool early = _writtenSurfaces.count && !failed && anaSurfaceBusyUsable();
 	static std::atomic<uint64_t> gBusySeq{0};
 	if (early) _busySeq = ++gBusySeq;
+	size_t nth = 0;
 	if (early)
 		for (AnaTexture *t in _writtenSurfaces) {
+			const uint64_t writeBack = nth < _writeBacks.size() ? _writeBacks[nth] : 0;
+			nth++;
 			IOSurfaceRef sf = t.iosurface;   // (a texture over a buffer: written back at completion, nothing to show)
 			if (!sf) continue;
 			if (!anaSurfaceBusy(IOSurfaceGetID(sf), _busySeq, true)) {
@@ -1261,6 +1266,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 				break;
 			}
 			_busySids.push_back(IOSurfaceGetID(sf));
+			[t displayWaitsFor:writeBack];
 		}
 	{
 		std::lock_guard<std::mutex> g(_hlock);
@@ -1408,7 +1414,7 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 				[sig.first raiseTo:sig.second];
 	}
 	for (AnaBuffer *b in _noCopy)
-		memcpy(b.clientBytes, b.mem->a.map, b.length);
+		AnaVk::readMapped(b.clientBytes, b.mem->a.map, b.length);
 	if (!failed)
 		for (dispatch_block_t blk in _onComplete) // IOSurface write-back before anyone is told (R4.11.3)
 			blk();

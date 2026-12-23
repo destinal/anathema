@@ -2129,6 +2129,48 @@ int main(int argc, char **argv)
 			       dirty, wrong, took * 1e3);
 		}
 
+		if (want(only, @"writeback")) { // a surface used again while its last picture is still on the way into its pages: nobody waits, and no picture is lost
+			const int W = 4096, H = 4096;
+			IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth : @(W), (id)kIOSurfaceHeight : @(H), (id)kIOSurfaceBytesPerElement : @4,
+			                                                             (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA') });
+			MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+			td.usage = MTLTextureUsageRenderTarget;
+			id<MTLTexture> t = [dev newTextureWithDescriptor:td iosurface:s plane:0];
+			CFTimeInterval longest = 0, whole = 0;
+			int wrong = 0, uses = 0, seen = -1;
+			for (int k = 1; k <= 6; k++) @autoreleasepool {
+				MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+				rp.colorAttachments[0].texture = t;
+				rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+				rp.colorAttachments[0].clearColor = MTLClearColorMake(k * 20 / 255., k * 20 / 255., k * 20 / 255., 1);
+				rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+				id<MTLCommandBuffer> cb = [queue commandBuffer];
+				[[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+				CFTimeInterval c0 = CACurrentMediaTime();
+				[cb commit];
+				MTLRenderPassDescriptor *load = [MTLRenderPassDescriptor renderPassDescriptor];
+				load.colorAttachments[0].texture = t;
+				load.colorAttachments[0].loadAction = MTLLoadActionLoad;
+				load.colorAttachments[0].storeAction = MTLStoreActionStore;
+				while (cb.status < MTLCommandBufferStatusCompleted) @autoreleasepool { // recorded only, never committed
+					id<MTLCommandBuffer> c2 = [queue commandBuffer];
+					CFTimeInterval t0 = CACurrentMediaTime();
+					[[c2 renderCommandEncoderWithDescriptor:load] endEncoding];
+					longest = MAX(longest, CACurrentMediaTime() - t0);
+					uses++;
+					usleep(200);
+				}
+				whole = MAX(whole, CACurrentMediaTime() - c0);
+				if (cb.error) NSLog(@"writeback: %@", cb.error);
+				IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
+				const uint8_t *q = IOSurfaceGetBaseAddress(s);
+				for (int y = 0; y < H; y += 511) if (q[y * IOSurfaceGetBytesPerRow(s) + 4 * (y % W)] != k * 20) wrong++, seen = q[y * IOSurfaceGetBytesPerRow(s) + 4 * (y % W)] * 1000 + k;
+				IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+			}
+			CFRelease(s);
+			result("writeback", t && uses > 6 && !wrong && longest < 0.003, @"the longest of %d uses meanwhile took %.2f ms (the picture itself up to %.0f ms); %d of 54 places wrong (the last: %d in round %d)", uses, longest * 1e3, whole * 1e3, wrong, seen / 1000, seen % 1000);
+		}
+
 		if (want(only, @"stagein")) { // vertex descriptor fetch + a constant buffer
 			MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
 			vd.attributes[0].format = MTLVertexFormatFloat2;

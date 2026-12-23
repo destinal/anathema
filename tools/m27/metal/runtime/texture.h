@@ -24,6 +24,10 @@ struct AnaImage {
 	uint32_t plane = 0, lastSeed = 0;
 	AnaAlloc readback;
 	std::mutex surfaceLock;
+	// write-backs into the surface's pages: recorded so far; the last one whose command buffer the display waits for (it
+	// has marked the surface busy); how many are at it now
+	std::atomic<uint64_t> wbSeq{0}, wbHeld{0};
+	std::atomic<uint32_t> writingBack{0};
 	// the picture's linear copy in video memory, which the display shows instead of the surface's pages (twin.h). While
 	// twinSet the pages are stale. noTwin: somebody else reads the pages
 	AnaAlloc twin;
@@ -54,6 +58,8 @@ struct AnaImage {
 // from the buffer before each command buffer that uses it and copied back after one that writes it (hasSurface)
 - (void)setLinearBuffer:(AnaBuffer *)b offset:(NSUInteger)off bytesPerRow:(NSUInteger)bpr;
 - (dispatch_block_t)readbackSurfaceIn:(VkCommandBuffer)cb;
+- (uint64_t)lastWriteBack;                 // the number of the last one recorded
+- (void)displayWaitsFor:(uint64_t)writeBack; // its command buffer is submitted and has marked the surface busy
 @end
 
 // a texture buffer (MTLTextureTypeTextureBuffer): a VkBufferView over an MTLBuffer's memory, read through binding 3

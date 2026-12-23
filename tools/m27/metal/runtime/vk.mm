@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <deque>
 #include <errno.h>
+#include <immintrin.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/acl.h>
@@ -767,6 +768,23 @@ VkResult AnaVk::compile(const std::function<VkResult()> &create, const char *nam
 	c->work.notify_one();
 	c->done.wait(g, [&] { return finished; });
 	return r;
+}
+
+__attribute__((target("sse4.1"))) void AnaVk::readMapped(void *to, const void *from, size_t n)
+{
+	uint8_t *d = (uint8_t *)to;
+	const uint8_t *s = (const uint8_t *)from;
+	const size_t head = std::min(n, (size_t)(-(uintptr_t)s & 63));
+	memcpy(d, s, head);
+	d += head, s += head, n -= head;
+	_mm_mfence(); // a line fetched before the GPU's work was seen as done must not answer
+	for (; n >= 64; n -= 64, s += 64, d += 64) {
+		__m128i a = _mm_stream_load_si128((__m128i *)s), b = _mm_stream_load_si128((__m128i *)(s + 16)),
+		        c = _mm_stream_load_si128((__m128i *)(s + 32)), e = _mm_stream_load_si128((__m128i *)(s + 48));
+		_mm_storeu_si128((__m128i *)d, a), _mm_storeu_si128((__m128i *)(d + 16), b);
+		_mm_storeu_si128((__m128i *)(d + 32), c), _mm_storeu_si128((__m128i *)(d + 48), e);
+	}
+	memcpy(d, s, n);
 }
 
 uint64_t AnaVk::zeroAddr()
