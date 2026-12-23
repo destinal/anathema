@@ -228,6 +228,40 @@ static void net_test(void) {
     assert(!net1(9, 0, REC(IP, 0, 0), 0) && !net1(0x0b, 0, 0, 0, 0, 0)); /* no socket in the question: no match */
 }
 
+/* the path a lookup is asked for: path filters match it, filters about a vnode do not, not even "no such type" */
+static void lookup_test(void) {
+    static struct pb x;
+    const uint8_t lit[] = { 0x43, '/', 't', 'm', 'p', 0x0f, 0x00, 0x0f, 0x0a };
+    for (int k = 0; k < 3; k++) {
+        uint32_t len;
+        struct anx_sbp p;
+        struct anx_sbp_why w;
+        struct anx_sbr r;
+        struct anx_sbq q = { 0 };
+        pb_init(&x, 0);
+        if (k == 0) pb_filter(&x, 0, ANX_F_PATH, pb_obj(&x, lit, sizeof lit, 1), 1, 2);
+        else pb_filter(&x, 0, k == 1 ? ANX_F_VNODE_TYPE : 0x39, 1, 1, 2);
+        pb_ret(&x, 1, ANX_A_DENY, 0);
+        pb_ret(&x, 2, 0, 0);
+        uint8_t *b = pb_link(&x, &len);
+        assert(!anx_sbp_parse(&p, b, len, &w));
+        q.op = ANX_OP_FILE_TEST_EXISTENCE, q.file = q.lookup = 1, q.path = "/tmp", q.plen = 4, q.vtype = 0;
+        assert(anx_sb_check(0, &p, &q, &r) == (k == 0) && !r.unsure);
+    }
+}
+
+/* the directories a path passes through and leaves with ".." */
+static void left_test(void) {
+    static const struct { const char *path, *left; } c[] = { { "/D/dd/../f", "/D/dd/" }, { "/D/dd/e/../../f", "/D/dd/e/" }, { "/D/dd/../dd/../f", "/D/dd/ /D/dd/../dd/" }, { "/D/dd/..", "/D/dd/" },
+        { "/D/e/./..//../f", "/D/e/./" }, { "/D/f", "" }, { "/../f", "" }, { "/D/..f/...", "" }, { "/D//x/../y/../..", "/D//x/ /D//x/../y/" } };
+    for (unsigned k = 0; k < sizeof c / sizeof c[0]; k++) {
+        char got[128] = "";
+        uint32_t i = 0, l, n = (uint32_t)strlen(c[k].path);
+        while ((l = anx_path_left(c[k].path, n, i, &i))) snprintf(got + strlen(got), sizeof got - strlen(got), "%s%.*s", *got ? " " : "", (int)l, c[k].path);
+        if (strcmp(got, c[k].left)) printf("left: %s: %s\n", c[k].path, got), assert(0);
+    }
+}
+
 /* a subject with several names: any one with the filter's id matches */
 static void names_test(void) {
     static struct pb x;
@@ -259,6 +293,8 @@ static void names_test(void) {
 int main(void) {
     net_test();
     names_test();
+    lookup_test();
+    left_test();
     static struct pb b;
     const char *why;
     /* ---- profile A ---- */

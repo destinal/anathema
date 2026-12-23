@@ -138,3 +138,39 @@ static int anx_f_lock(kauth_cred_t cred, struct fileglob *fg, void *label, int o
     if (!anx_eval_on) return anx_h_file_check_lock((uint64_t)cred, (uint64_t)fg, (uint64_t)label, (uint64_t)op, (uint64_t)fl, 0);
     return op == 7 /* F_GETLK */ || op == 92 /* F_OFD_GETLK */ || !fg ? 0 : anx_file1(ANX_OP_FILE_LOCK, fg_get_vnode(fg));
 }
+/* Every path lookup, before it, and again after each symlink: is there such a file? The subject is the path as the
+ * caller gave it, made absolute and simplified as text (27.3: "/tmp/x", not "/private/tmp/x"; "a/../b" is "b"), so no
+ * vnode filter matches. The kernel hands over the rest of the path, NUL-terminated (vfs_lookup.c); its length argument
+ * is not set yet the first time. */
+static int anx_v_preflight(kauth_cred_t cred, struct vnode *dvp, void *dlabel, const char *path, size_t len) {
+    if (!anx_eval_on) return anx_h_vnode_check_lookup_preflight((uint64_t)cred, (uint64_t)dvp, (uint64_t)dlabel, (uint64_t)path, (uint64_t)len, 0);
+    static const int op = ANX_OP_FILE_TEST_EXISTENCE;
+    struct proc *p = current_proc();
+    struct anx_ctr *c;
+    struct anx_prof *f = path && *path ? anx_prof_get_for(p, &c, &op, 1) : 0;
+    if (!f) return 0;
+    uint64_t t0 = mach_absolute_time();
+    int e = 0, at = 0, dd = 0, n = -1;
+    char *raw = IOMallocData_external(2 * ANX_PATH_MAX + ANX_DPATH_MAX), *simple = raw + ANX_PATH_MAX, who[20];
+    struct anx_sbq q = { 0 };
+    q.op = op, q.lookup = q.file = 1;
+    if (raw && (*path == '/' || (at = anx_path_of(dvp, raw, 0, 0)) >= 0)) {
+        if (*path != '/' && at < ANX_PATH_MAX - 1) raw[at++] = '/';
+        while (*path && at < ANX_PATH_MAX) raw[at++] = *path++;
+        if (at < ANX_PATH_MAX) raw[at] = 0, n = anx_path_simplify(raw, (uint32_t)at, simple, ANX_PATH_MAX, &dd);
+    }
+    if (n >= 0) q.path = simple + ANX_PATH_MAX, q.plen = anx_fold_as_is(simple, (uint32_t)n, simple + ANX_PATH_MAX);
+    else q.path_err = raw ? ENOENT : ENOMEM, anx_inc(no_path);
+    proc_selfname(who, sizeof who);
+    e = anx_decide(p, who, f, c, &q, q.path ? q.path : "(no path)", 0, 0, 0, 0);
+    if (n >= 0 && dd) /* and the directories it only passes through */
+        for (uint32_t i = 0, l; !e && (l = anx_path_left(raw, (uint32_t)at, i, &i));) {
+            if ((n = anx_path_simplify(raw, l, simple, ANX_PATH_MAX, &dd)) < 0) break;
+            q.plen = anx_fold_as_is(simple, (uint32_t)n, simple + ANX_PATH_MAX);
+            e = anx_decide(p, who, f, c, &q, q.path, 0, 0, 0, 0);
+        }
+    if (raw) IOFreeData(raw, 2 * ANX_PATH_MAX + ANX_DPATH_MAX);
+    anx_prof_put(f, c);
+    anx_opc_add(op, ns, mach_absolute_time() - t0);
+    return e;
+}

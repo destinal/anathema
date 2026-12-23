@@ -350,9 +350,8 @@ static int anx_ent_string(struct proc *p, const char *name, char *buf, size_t ca
 
 /* the R.4 subject of string s (n bytes, may be changed): data volume prefix removed, case-folded NFD (EILSEQ: as is).
  * out holds ANX_DPATH_MAX bytes. Its length. */
-static uint32_t anx_fold(char *s, uint32_t n, char *out) {
+static uint32_t anx_fold_as_is(const char *s, uint32_t n, char *out) {
     size_t ol = 0;
-    n = anx_path_strip_data(s, n);
     if (utf8_normalizeOptCaseFoldToUTF8ForPath(s, n, 0, out, ANX_DPATH_MAX - 1, &ol) || ol >= ANX_DPATH_MAX) {
         for (uint32_t i = 0; i < n; i++) out[i] = s[i];
         ol = n;
@@ -360,6 +359,7 @@ static uint32_t anx_fold(char *s, uint32_t n, char *out) {
     out[ol] = 0;
     return (uint32_t)ol;
 }
+static uint32_t anx_fold(char *s, uint32_t n, char *out) { return anx_fold_as_is(s, anx_path_strip_data(s, n), out); }
 
 /* string s against a filter's pattern program or regex (types 5-7): 1, 0, ANX_FERR. The workspace and the steps left are
  * the question's: the walk runs one filter at a time. */
@@ -2042,6 +2042,7 @@ static const void *const anx_ops[512] = {
     [248] = (const void *)anx_v_clone,
     [78] = (const void *)anx_v_swap,
     [34] = (const void *)anx_f_lock,
+    [323] = (const void *)anx_v_preflight,
 #pragma clang diagnostic pop
 };
 static struct anx_policy_conf anx_conf = { "Sandbox", "AnathemaSandbox (containers; profiles evaluated, report-only by default)", 0, 0,

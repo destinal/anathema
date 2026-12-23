@@ -72,6 +72,7 @@ here. What is asked, and about what:
 | clonefile | file-clone, file-read-data (the file), file-write-create (the copy) | and as link, for file-read-data, -metadata and -xattr |
 | rename with RENAME_SWAP | file-write-unlink and file-write-create | both files |
 | flock, fcntl locks, O_SHLOCK, O_EXLOCK | file-lock | the file; not for F_GETLK |
+| every path lookup | file-test-existence | the path as text, made absolute, "." and ".." removed, and each directory a ".." leaves; links not followed (asked again for what a link says); vnode filters do not match |
 
 `sysctl security.mac.sandbox.ops` counts, per operation, how often it was asked, how often the profile allows it whatever
 it is about (then nothing is fetched), how often the answer was no, and the time the asking took.

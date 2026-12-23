@@ -162,6 +162,7 @@ struct anx_sbq {
     const char *path; /* file subject: the normalized path (NULL: none) */
     uint32_t plen;
     int vtype;        /* vnode type 1..7 as §1.7's constants (= xnu's enum vtype), 0: not known */
+    int lookup;       /* path is what a lookup was asked for, before it: no vnode, so no filter about one matches */
     int file;         /* the question is about a file (a path alone implies it) */
     int path_err;     /* a file whose path could not be derived: path filters deny with this errno (F.0) */
     int name_id;      /* name subject: the filter id it answers (global-name 6, preference-domain 0x1c, ...) */
@@ -863,7 +864,7 @@ static inline int anx_sb_filter(const struct anx_sbp *p, const struct anx_sbq *q
     int t = anx_sb_type(id);
     char k = anx_sb_subject(id);
     /* a filter about a subject this question does not carry answers false (F.0) */
-    if (k == 'V' && !q->path && !q->file) return 0;
+    if (k == 'V' && ((!q->path && !q->file) || (q->lookup && id != ANX_F_PATH && id != 0x38))) return 0;
     if (k == 'V' && !q->path && (id == 1 || id == 2 || id == 0x38 || id == 0x5b))
         return ANX_FERR(q->path_err ? q->path_err : 2);
     if (id == ANX_F_TARGET && q->target_rel) {
@@ -1078,6 +1079,26 @@ static inline int anx_path_simplify(const char *in, uint32_t n, char *out, uint3
     if (!o) out[o++] = '/';
     out[o] = 0;
     return (int)o;
+}
+
+/* The next place at or after i in absolute path s where ".." leaves a directory: the length of the path up to it, with
+ * *next where to go on, or 0. 27.3 asks about that directory too ("dd/e/../../f" tells whether dd/e is there): once for
+ * a run of "..". */
+static inline uint32_t anx_path_left(const char *s, uint32_t n, uint32_t i, uint32_t *next) {
+    int up = i > 0; /* going on after a ".." */
+    while (i < n) {
+        uint32_t b;
+        while (i < n && s[i] == '/') i++;
+        for (b = i; i < n && s[i] != '/';) i++;
+        if (i - b == 2 && s[b] == '.' && s[b + 1] == '.') {
+            if (!up && b > 1) {
+                *next = i;
+                return b;
+            }
+            up = 1;
+        } else if (i > b && !(i - b == 1 && s[b] == '.')) up = 0;
+    }
+    return 0;
 }
 
 /* root translation: a leading /System/Volumes/Data (any case) is removed, in place; the bare prefix becomes "/".
