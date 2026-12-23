@@ -344,6 +344,14 @@ int main(int argc, char **)
 			hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 		}
 	}
+	{   // bit 0 of the directory read as set around a job, once before it and once after it: the address is right and the register too when it's asked, so the job counts. If the register keeps saying it, it doesn't
+		for (int stays = 0; stays < 2; stays++) for (uint32_t n = 1; n < 3; n++) {
+			Rig r(v); Hgt *h = r.h.get(); uint64_t q; r.s.verbose = false; HgtSpace *a = open(r);
+			{ Buf ca(r, a, 0x10000, 1); ca.store(0x10800, 1); ca.go(&q); r.run(); r.s.odd = n; r.s.oddStays = stays; ca.at = 0; ca.store(0x10800, 2); ca.go(&q); r.run();
+			  CHECK(!r.s.odd && ca.p()[512] == 2 && a->dead == !!stays && a->good == (stays ? 1u : 2u) && h->st.oddDir == (stays ? 0u : 1u) && h->st.wrongRuns == (stays ? 1u : 0u)); }
+			hgtClose(h, a); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+		}
+	}
 	{   // the chip's word on the directory comes late, after the breadcrumb: waited for. And an old one of the same client from before doesn't pass for a new one
 		Rig r(v); Hgt *h = r.h.get(); uint64_t q; r.s.verbose = false; HgtSpace *a = open(r), *b = open(r); static Hgt *H; static bool never; static uint32_t keep, polls; H = h;
 		{ Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1); ca.store(0x10800, 1); ca.go(&q); r.run(); cb.store(0x10800, 1); cb.go(&q); r.run(); const uint64_t dirs = h->st.badDir;

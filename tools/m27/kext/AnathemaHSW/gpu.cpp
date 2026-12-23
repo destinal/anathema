@@ -1,6 +1,7 @@
 // AnathemaHSW's AnathemaGPU interface: NVClean's user client (NVClean/src/kext/gpuclient.cpp, with its limits, sync objects and
 // surface fences, built unchanged under other class names: build.sh) on accel_hsw.cpp.
-// For our own test programs only: root, and boot arguments anhsw=1 anhswclient=1, until it is decided otherwise.
+// For our own test programs only: root, and boot arguments anhsw=1 anhswclient=1, until it is decided otherwise. anhswclient=2, for our test VM: WindowServer's
+// user as well.
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOUserClient.h>
 #include <sys/kauth.h>
@@ -48,7 +49,8 @@ class AnathemaHSWGPU : public HSWGpuBase {
 public:
 	IOReturn newUserClient(task_t task, void *id, UInt32 type, OSDictionary *p, IOUserClient **out) override
 	{
-		if (kauth_cred_getuid(kauth_cred_get()) != 0) return kIOReturnNotPrivileged;
+		const kauth_cred_t c = kauth_cred_get();
+		if (!hswMayOpen(mk_boot_arg("anhswclient", 0), kauth_cred_getuid(c), kauth_cred_getruid(c))) return kIOReturnNotPrivileged;
 		return HSWGpuBase::newUserClient(task, id, type, p, out);
 	}
 };
@@ -64,7 +66,8 @@ IOService *hswGpuPublish(IOService *owner)
 	g->begin(nullptr, nullptr);
 	g->setProperty(AGPU_SERVICE_PROPERTY, AGPU_ABI_MAJOR, 32);
 	g->registerService();
-	mk_log("user client for our own tests, root only (anhswclient=1). Batches are copied and checked");
+	if (mk_boot_arg("anhswclient", 0) == HSW_CLIENT_DESKTOP) mk_log("user client for our own tests, open to root AND WindowServer's user 88 (anhswclient=2): a relaxed check, for a test VM only. Batches are copied and checked");
+	else mk_log("user client for our own tests, root only (anhswclient=1). Batches are copied and checked");
 	return g;
 }
 void hswGpuGone(IOService *g) { if (g) { ((AnathemaHSWGPU *)g)->end(); g->terminate(); g->release(); } }

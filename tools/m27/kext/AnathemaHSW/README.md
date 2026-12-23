@@ -5,7 +5,8 @@ natively. Off unless booted with `anhsw=1`.
 - One hour of clients in turn from Linux: 726,529 changes of client, no wrong word, no hang, no IOMMU fault.
 - macOS: eight programs at once at the same addresses, each adding numbers with the execution units and drawing filled rectangles with the 3D pipeline, all right.
 
-**The user client is for our own test programs only**: root, and `anhsw=1 anhswclient=1`. Batches are copied and checked since 2026-12-23
+**The user client is for our own test programs only**: root, and `anhsw=1 anhswclient=1`. `anhswclient=2` RELAXES that check, for our test VM only: WindowServer's
+user (88) may open it too, no other user. It is set by hand in that VM's boot arguments, never by the installer or the loader, and the log says so at start. Batches are copied and checked since 2026-12-23
 (below), on the chip from Linux and in macOS; opening it to other programs is a decision still to be made.
 
 - `hgt.h`, `hgt.cpp`, `hgt_regs.h`: portable core (bring-up, page tables, ring, change of client, hang detection, reset)
@@ -72,7 +73,8 @@ one is out too, as nobody can trust its memory any more. What remains:
 - What the job wrote into another program's memory is written, and what it read is in the reader's memory. That can only be noticed, not undone.
 - A register that changes after the first look and changes back before the second goes unnoticed.
 - The register is what the chip says it uses. Whether its own copy of the directory is the same, no register tells; the evidence is `hgt_vfio spaces` and the mixed runs, 0 wrong words.
-Not seen on the chip so far, except once in 14 million changes at the check before the first job, where nothing had run.
+Seen on the chip twice, at the check before the first job (once in 14 and once in 1.9 million changes): bit 0 set beside the right address, nothing had run, and the second time the register itself was right a
+moment later. Around a job such a reading is logged with its values and counted; it fails the job only if the address differs or the register still says it when asked.
 
 ## What one program may take
 A process gets 8 connections, 64 jobs and 9 MB of batch copies at a time, the processes of one user together three quarters of what there is (127 connections, 256

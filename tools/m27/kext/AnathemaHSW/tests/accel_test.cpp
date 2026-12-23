@@ -73,6 +73,9 @@ int main()
 		  auto put = [&](uint32_t v) { const uint32_t d[] = {MI(OP_STORE_DW, 2), 0, 0x10000000, v, MI(OP_BATCH_END, 0), 0}; memcpy(a.p(), d, sizeof d); agpu_exec_push x = {0x10000, sizeof d, 0}; CHECK(!nvc_accel_chan_push(a.ch, &x, 1, &a.seq)); a.wait(); return a.p()[1024]; };
 		  h->ops.alloc = [](void *x, uint32_t n, HgtMem *m) { return left-- > 0 && real(x, n, m); }; a.p()[1024] = 5; CHECK(nvc_accel_map(a.c, big, 0, 0x10000000, 40960 * 4096ull, 0) == AGPU_ENOMEM); h->ops.alloc = real; CHECK(put(77) == 5);
 		  locks = 0; CHECK(!nvc_accel_map(a.c, big, 0, 0x10000000, 40960 * 4096ull, 0) && locks == 5 && put(78) == 78); CHECK(!nvc_accel_unmap(a.c, 0x10000000, 40960 * 4096ull)); nvc_accel_bo_free(a.c, big); }
+		// who may open it: root; at level 2 also WindowServer's user, not a program that only borrows its rights or lends them; an ordinary user never, and at any other number root only
+		for (uint64_t level : {0ull, 1ull, 2ull, 3ull, 1ull << 32}) for (uint32_t uid : {0u, 88u, 89u, 501u}) for (uint32_t real : {0u, 88u, 501u}) CHECK(hswMayOpen(level, uid, real) == (level && (!uid || (level == 2 && uid == 88 && real == 88))));
+		CHECK(hswMayOpen(1, 0, 0) && !hswMayOpen(1, 88, 88) && !hswMayOpen(1, 501, 501) && hswMayOpen(2, 88, 88) && !hswMayOpen(2, 501, 501) && !hswMayOpen(0, 0, 0));
 		// the driver stops while both are connected
 		hswLock(); hswAccelUse(nullptr, 0); hgtStop(h); hswUnlock(); h = nullptr;
 		CHECK(a.store(12) == AGPU_ENODEV && nvc_accel_chan_error(a.ch) && !nvc_accel_keep_pages());
