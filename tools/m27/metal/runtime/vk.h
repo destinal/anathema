@@ -144,6 +144,11 @@ public:
 	// submissions: every one signals the next value of the device timeline; completion = value reached
 	uint64_t submit(VkCommandBuffer cb); // 0 on failure (device lost)
 	bool wait(uint64_t value, uint64_t timeoutNs = UINT64_MAX);
+	uint64_t lastSubmitted()
+	{
+		std::lock_guard<std::mutex> g(submitLock);
+		return timelineNext;
+	}
 	uint64_t completed();
 	// waits for a submission: Done; Lost (the driver said so); Stuck: the whole timeline made no progress for limitNs.
 	// Work still moving, even other queues' ahead of it, is never Stuck.

@@ -5,8 +5,10 @@
 
 #define F(m, v, b, k, ...) {MTLPixelFormat##m, VK_FORMAT_##v, b, 1, 1, k, __VA_ARGS__}
 #define C(m, v, b, s, ...) {MTLPixelFormat##m, VK_FORMAT_##v, b, 4, 4, 'f', false, false, s, __VA_ARGS__}
-// ASTC is left out on purpose: uploading it through Venus hung the GPU of an Intel UHD 630 (i915 resets, 2026-12-22), and
-// NVIDIA and AMD cards do not have it. Weather brings ASTC 8x8: it needs decoding on the CPU.
+// ASTC, decoded to RGBA8 on every device: NVIDIA and AMD cards do not have it, and uploading it through Venus hung the GPU of an
+// Intel UHD 630 that does (i915 resets, 2026-12-22). The HDR profile's formats (222 to 235) are refused
+#define A(w, h) {MTLPixelFormatASTC_##w##x##h##_LDR, VK_FORMAT_R8G8B8A8_UNORM, 16, w, h, 'f', false, false, false, true, MTLPixelFormatASTC_##w##x##h##_sRGB, true}, \
+	{MTLPixelFormatASTC_##w##x##h##_sRGB, VK_FORMAT_R8G8B8A8_SRGB, 16, w, h, 'f', false, false, true, true, MTLPixelFormatASTC_##w##x##h##_LDR, true}
 static const AnaFormat kFormats[] = {
 	F(A8Unorm, R8_UNORM, 1, 'f', false, false, false, true), // stored as R8: alpha swizzle on reads, .aaaa on writes
 	F(R8Unorm, R8_UNORM, 1, 'f', false, false, false, false, MTLPixelFormatR8Unorm_sRGB),
@@ -75,9 +77,11 @@ static const AnaFormat kFormats[] = {
 	C(BC6H_RGBUfloat, BC6H_UFLOAT_BLOCK, 16, false, false),
 	C(BC7_RGBAUnorm, BC7_UNORM_BLOCK, 16, false, true, MTLPixelFormatBC7_RGBAUnorm_sRGB),
 	C(BC7_RGBAUnorm_sRGB, BC7_SRGB_BLOCK, 16, true, true, MTLPixelFormatBC7_RGBAUnorm),
+	A(4, 4), A(5, 4), A(5, 5), A(6, 5), A(6, 6), A(8, 5), A(8, 6), A(8, 8), A(10, 5), A(10, 6), A(10, 8), A(10, 10), A(12, 10), A(12, 12),
 };
 #undef F
 #undef C
+#undef A
 
 const AnaFormat *anaFormat(MTLPixelFormat f)
 {

@@ -21,12 +21,14 @@ bool anaDumpWanted(AnaTexture *t);
 struct AnaSegment {
 	VkCommandBuffer cb = VK_NULL_HANDLE;
 	std::vector<std::pair<AnaSharedEvent *, uint64_t>> waitsBefore, signalsAfter;
+	std::vector<dispatch_block_t> hostBefore; // CPU work before this part, once all GPU work submitted earlier is done
 	uint64_t value = 0;
 };
 
 @interface AnaCommandBuffer : AnaObject <MTLCommandBuffer>
 - (instancetype)initWithQueue:(AnaCommandQueue *)q retained:(BOOL)retained errorOptions:(MTLCommandBufferErrorOption)eo;
 - (VkCommandBuffer)vkcb;
+- (void)hostStep:(dispatch_block_t)b newPart:(BOOL)fresh; // see AnaSegment.hostBefore; fresh: in a part that begins here, else in the open one's
 - (uint64_t)upload:(const void *)data length:(size_t)n;
 - (uint64_t)upload:(const void *)data length:(size_t)n buffer:(VkBuffer *)vb offset:(uint64_t *)off;
 - (void *)uploadPointerFor:(uint64_t)addr; // the CPU address of upload memory (valid until the command buffer goes)

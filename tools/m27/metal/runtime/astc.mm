@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// astc.cpp: a decoder for ASTC's LDR profile, written from the Khronos Data Format Specification 1.3, chapter 23 (the
+// astc.mm: a decoder for ASTC's LDR profile, written from the Khronos Data Format Specification 1.3, chapter 23 (the
 // section numbers below are that chapter's). Only what 2D LDR textures need; HDR endpoints decode to the error colour.
 #include "astc.h"
 #include <algorithm>

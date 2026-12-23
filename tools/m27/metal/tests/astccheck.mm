@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// astccheck.mm: our ASTC decoder (runtime/astc.cpp) against an Apple GPU's, block by block. On an Apple silicon Mac:
-//   clang++ -std=c++17 -O2 -fobjc-arc tests/astccheck.mm runtime/astc.cpp -framework Foundation -framework Metal -o astccheck
+// astccheck.mm: our ASTC decoder (runtime/astc.mm) against an Apple GPU's, block by block. On an Apple silicon Mac:
+//   clang++ -std=c++17 -O2 -fobjc-arc tests/astccheck.mm runtime/astc.mm -framework Foundation -framework Metal -o astccheck
 //   ./astccheck [ROUNDS]     (4096 random blocks a round for each of the 14 block sizes, linear and sRGB)
 // Prints a line per format and the first differing blocks; exit status 1 when any texel differs by more than one step.
 #import <Foundation/Foundation.h>

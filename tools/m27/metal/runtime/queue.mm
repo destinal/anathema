@@ -293,6 +293,7 @@ struct AnaSlot {
 	__weak AnaCommandBuffer *_cb;
 	AnaVk *_vk;
 	BOOL _ended;
+	BOOL _hostStep; // the open part of the command buffer began with this encoder's ASTC uploads, and no buffer was written in it
 }
 
 - (instancetype)initWithCommandBuffer:(AnaCommandBuffer *)cb
@@ -313,6 +314,7 @@ struct AnaSlot {
 	}
 	[_cb keepBuffer:s];
 	[_cb keepBuffer:t];
+	_hostStep = NO;
 	VkBufferCopy c{so, d, n};
 	_vk->vkCmdCopyBuffer([_cb vkcb], s.mem->a.buf, t.mem->a.buf, 1, &c);
 	fullBarrier(_vk, [_cb vkcb]); // later blits see earlier ones' writes
@@ -326,6 +328,7 @@ struct AnaSlot {
 	[_cb keepBuffer:b];
 	VkCommandBuffer cb = [_cb vkcb];
 	uint64_t lo = range.location, hi = range.location + range.length;
+	_hostStep = NO;
 	uint64_t alo = (lo + 3) & ~3ull, ahi = hi & ~3ull;
 	if (alo < ahi) {
 		_vk->vkCmdFillBuffer(cb, b.mem->a.buf, alo, ahi - alo, value * 0x01010101u);
@@ -388,6 +391,52 @@ static VkImageAspectFlags copyAspects(AnaTexture *t, MTLBlitOption o)
 		if (w) [_cb wroteTexture:t];
 	}
 }
+// ASTC blocks from a buffer: decoded by the CPU between two parts of the command buffer, when all GPU work before it is done, for
+// that may be what writes the blocks. Uploads in a row share one such step
+- (void)astc:(AnaBuffer *)b offset:(NSUInteger)off bpr:(NSUInteger)bpr texture:(AnaTexture *)t slice:(NSUInteger)slice
+       level:(NSUInteger)level origin:(MTLOrigin)o size:(MTLSize)sz toImage:(BOOL)up
+{
+	const AnaFormat *f = t.format;
+	if (!up) {
+		anaLog("copyFromTexture:toBuffer: of an ASTC texture (%lu): its blocks are not kept", (unsigned long)t.pixelFormat);
+		return;
+	}
+	if (!sz.width || !sz.height) return;
+	const size_t blocks = (sz.width + f->blockW - 1) / f->blockW, rows = (sz.height + f->blockH - 1) / f->blockH, w = sz.width, h = sz.height;
+	if (!bpr) bpr = blocks * 16;
+	const size_t n = (rows - 1) * bpr + blocks * 16;
+	if (off + n > b.length) {
+		anaLog("copyFromBuffer:toTexture: out of range");
+		return;
+	}
+	[_cb keepBuffer:b];
+	[self useTex:t written:YES];
+	const uint8_t *src = (const uint8_t *)b.mem->a.map;
+	if (src) src += off;
+	else { // a private buffer: its blocks go to memory the CPU sees
+		VkBuffer vb;
+		uint64_t at;
+		uint64_t addr = [_cb upload:nullptr length:n buffer:&vb offset:&at];
+		if (!addr) return;
+		VkBufferCopy c{off, at, n};
+		_vk->vkCmdCopyBuffer([_cb vkcb], b.mem->a.buf, vb, 1, &c);
+		fullBarrier(_vk, [_cb vkcb]);
+		src = (const uint8_t *)[_cb uploadPointerFor:addr];
+		_hostStep = NO;
+	}
+	VkBufferImageCopy c{};
+	VkBuffer vb;
+	uint64_t addr = [_cb upload:nullptr length:w * h * 4 buffer:&vb offset:&c.bufferOffset];
+	if (!addr) return;
+	uint8_t *dst = (uint8_t *)[_cb uploadPointerFor:addr];
+	[_cb hostStep:^{ anaAstcDecode(f, src, bpr, w, h, dst); } newPart:!_hostStep];
+	_hostStep = YES;
+	c.imageSubresource = subres(t, slice, level, VK_IMAGE_ASPECT_COLOR_BIT);
+	c.imageOffset = {(int32_t)o.x, (int32_t)o.y, 0};
+	c.imageExtent = {(uint32_t)w, (uint32_t)h, 1};
+	_vk->vkCmdCopyBufferToImage([_cb vkcb], vb, t.img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+	fullBarrier(_vk, [_cb vkcb]);
+}
 - (void)bufferImage:(AnaBuffer *)b offset:(NSUInteger)off bpr:(NSUInteger)bpr bpi:(NSUInteger)bpi texture:(AnaTexture *)t slice:(NSUInteger)slice
               level:(NSUInteger)level origin:(MTLOrigin)o size:(MTLSize)sz options:(MTLBlitOption)opt toImage:(BOOL)up
 {
@@ -396,6 +445,11 @@ static VkImageAspectFlags copyAspects(AnaTexture *t, MTLBlitOption o)
 	if (!b || !t || !t.img || !sz.width || !sz.height || !sz.depth) return; // (texture buffers: through their MTLBuffer)
 	const AnaFormat *f = t.format;
 	VkImageAspectFlags asp = copyAspects(t, opt);
+	if (f->blockW > 1) sz = anaBlockClamp(t, level, o, sz);
+	if (f->astc) {
+		[self astc:b offset:off bpr:bpr texture:t slice:slice level:level origin:o size:sz toImage:up];
+		return;
+	}
 	uint32_t texelBytes = asp == VK_IMAGE_ASPECT_STENCIL_BIT ? 1 : asp == VK_IMAGE_ASPECT_DEPTH_BIT && f->stencil ? 4 : f->bytes;
 	[_cb keepBuffer:b];
 	[self useTex:t written:up];
@@ -412,8 +466,10 @@ static VkImageAspectFlags copyAspects(AnaTexture *t, MTLBlitOption o)
 	VkCommandBuffer cb = [_cb vkcb];
 	if (up)
 		_vk->vkCmdCopyBufferToImage(cb, b.mem->a.buf, t.img->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
-	else
+	else {
+		_hostStep = NO;
 		_vk->vkCmdCopyImageToBuffer(cb, t.img->image, VK_IMAGE_LAYOUT_GENERAL, b.mem->a.buf, 1, &c);
+	}
 	fullBarrier(_vk, cb);
 }
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr sourceBytesPerImage:(NSUInteger)bpi
@@ -447,6 +503,15 @@ destinationBytesPerImage:(NSUInteger)bpi
 	if (gTraceRes) anaTraceRes("blit tex %s (%ld,%ld %lux%lu) -> tex %s (%ld,%ld)", anaTexDesc(s), (long)so.x, (long)so.y, (unsigned long)sz.width,
 	                           (unsigned long)sz.height, anaTexDesc(t), (long)dorg.x, (long)dorg.y);
 	if (!s || !t || !s.img || !t.img || !sz.width || !sz.height || !sz.depth) return;
+	if (s.format->astc != t.format->astc) {
+		anaLog("copyFromTexture:toTexture: from pixel format %lu to %lu: ASTC blocks are not kept", (unsigned long)s.pixelFormat, (unsigned long)t.pixelFormat);
+		return;
+	}
+	if (s.format->blockW > 1 && t.format->blockW > 1) {
+		sz = anaBlockClamp(s, sl, so, sz);
+		sz = anaBlockClamp(t, dl, dorg, sz);
+		if (!sz.width || !sz.height) return;
+	}
 	[self useTex:s written:NO];
 	[self useTex:t written:YES];
 	VkImageCopy c{};
@@ -709,6 +774,15 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 		_vk->vkEndCommandBuffer(_segs.back().cb);
 	}
 	_needSegment = YES;
+}
+
+- (void)hostStep:(dispatch_block_t)b newPart:(BOOL)fresh
+{
+	if (fresh || _segs.empty()) {
+		[self endSegment];
+		_segs.push_back(AnaSegment()); // the next commands go into it
+	}
+	_segs.back().hostBefore.push_back(b);
 }
 
 - (uint64_t)upload:(const void *)data length:(size_t)n { return [self upload:data length:n buffer:nullptr offset:nullptr]; }
@@ -1116,6 +1190,10 @@ static std::atomic<long> gLiveCommandBuffers{0}, gMadeCommandBuffers{0};
 	for (auto &s : _segs) {
 		for (auto &w : s.waitsBefore)
 			[w.first waitFor:w.second timeoutMS:UINT64_MAX]; // host-side wait (R4.10.21)
+		if (!s.hostBefore.empty()) {
+			_vk->wait(_vk->lastSubmitted());
+			for (dispatch_block_t b : s.hostBefore) b();
+		}
 		s.value = _vk->submit(s.cb);
 		if (!s.value) {
 			failed = true;

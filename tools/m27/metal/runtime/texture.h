@@ -69,6 +69,10 @@ struct AnaImage {
 - (uint32_t)slotWithLodMin:(float)lo max:(float)hi; // per-binding LOD clamps (setSamplerState:lodMinClamp:lodMaxClamp:)
 @end
 
+MTLSize anaBlockClamp(AnaTexture *t, NSUInteger level, MTLOrigin o, MTLSize s); // a copy's size cut to the level's texels
+// w * h texels of ASTC blocks into tight RGBA8 rows, on several threads when that pays
+void anaAstcDecode(const AnaFormat *f, const uint8_t *src, size_t srcRow, size_t w, size_t h, uint8_t *dst);
+
 NSArray *anaConstSamplers(AnaDevice *d, const air2spv::KernelInfo &info, std::vector<uint32_t> &slots); // render.mm
 
 @interface AnaDepthStencilState : AnaObject <MTLDepthStencilState>
