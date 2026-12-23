@@ -50,11 +50,36 @@ struct Intel {
 	uint64_t fwSurf, fwMax;                // its surface in the aperture
 	uint32_t fwStride;
 	bool ours;                             // our memory is on screen
+	IOSimpleLock *lock;                    // around every register access, and around the whole interrupt
+	thread_t owner;                        // who holds it: the interrupt's own accesses don't take it again
 };
 Intel *I(FBHW *h) { return (Intel *)h->intel; }
 
-uint32_t ioRd(void *c, uint32_t r) { return rd32((FBHW *)c, r); }
-void ioWr(void *c, uint32_t r, uint32_t v) { wr32((FBHW *)c, r, v); }
+// Gen7 hangs the machine when two CPUs access registers of one cache line at the same moment (i915: intel_uncore.h,
+// intel_de.h). The cursor, a mode set and the interrupt run on different CPUs, so one lock serializes them all.
+struct RegLock {
+	Intel *in;
+	IOInterruptState st;
+	bool took;
+	explicit RegLock(FBHW *h) : in(I(h)), st(0), took(false)
+	{
+		if (!in || !in->lock || in->owner == current_thread()) return;
+		st = IOSimpleLockLockDisableInterrupt(in->lock);
+		in->owner = current_thread();
+		took = true;
+	}
+	~RegLock()
+	{
+		if (!took) return;
+		in->owner = nullptr;
+		IOSimpleLockUnlockEnableInterrupt(in->lock, st);
+	}
+};
+uint32_t iRd(FBHW *h, uint32_t r) { RegLock l(h); return rd32(h, r); }
+void iWr(FBHW *h, uint32_t r, uint32_t v) { RegLock l(h); wr32(h, r, v); }
+
+uint32_t ioRd(void *c, uint32_t r) { return iRd((FBHW *)c, r); }
+void ioWr(void *c, uint32_t r, uint32_t v) { iWr((FBHW *)c, r, v); }
 void ioDelay(void *, uint32_t us) { if (us >= 2000) IOSleep((us + 999) / 1000); else IODelay(us); }
 void __attribute__((format(printf, 2, 3))) ioLog(void *, const char *fmt, ...)
 {
@@ -79,18 +104,18 @@ uint64_t gSavedPTE[CUR_PAGES + 2 * CUR_GUARD];
 void ggttWrite(FBHW *h, uint32_t page, uint64_t pte)
 {
 	if (h->kind == kFBIntelHSW) {
-		wr32(h, 0x200000 + page * 4, (uint32_t)pte);
+		iWr(h, 0x200000 + page * 4, (uint32_t)pte);
 	} else {
-		wr32(h, (uint32_t)(h->mmioLen / 2) + page * 8, (uint32_t)pte);
-		wr32(h, (uint32_t)(h->mmioLen / 2) + page * 8 + 4, (uint32_t)(pte >> 32));
+		iWr(h, (uint32_t)(h->mmioLen / 2) + page * 8, (uint32_t)pte);
+		iWr(h, (uint32_t)(h->mmioLen / 2) + page * 8 + 4, (uint32_t)(pte >> 32));
 	}
 }
 
 uint64_t ggttRead(FBHW *h, uint32_t page)
 {
-	if (h->kind == kFBIntelHSW) return rd32(h, 0x200000 + page * 4);
+	if (h->kind == kFBIntelHSW) return iRd(h, 0x200000 + page * 4);
 	uint32_t off = (uint32_t)(h->mmioLen / 2) + page * 8;
-	return rd32(h, off) | ((uint64_t)rd32(h, off + 4) << 32);
+	return iRd(h, off) | ((uint64_t)iRd(h, off + 4) << 32);
 }
 
 bool ggttBind(FBHW *h, uint32_t ggtt, IOMemoryDescriptor *md, uint32_t pages, uint32_t guard)
@@ -104,14 +129,14 @@ bool ggttBind(FBHW *h, uint32_t ggtt, IOMemoryDescriptor *md, uint32_t pages, ui
 		ggttWrite(h, first + i, h->kind == kFBIntelHSW ? (uint32_t)pa | ((pa >> 28) & 0x7f0) | 1 : pa | 3);
 	}
 	(void)ggttRead(h, first + pages + 2 * guard - 1);
-	wr32(h, GFX_FLSH_CNTL, 1);
+	iWr(h, GFX_FLSH_CNTL, 1);
 	return true;
 }
 
 void ggttUnbind(FBHW *h, uint32_t ggtt, uint32_t pages, uint32_t guard)
 {
 	for (uint32_t i = 0; i < pages + 2 * guard; i++) ggttWrite(h, ggtt / 4096 - guard + i, 0);
-	wr32(h, GFX_FLSH_CNTL, 1);
+	iWr(h, GFX_FLSH_CNTL, 1);
 }
 
 uint32_t curGuard(FBHW *h) { return I(h)->setsModes ? CUR_GUARD : 0; }
@@ -128,7 +153,7 @@ void ggttUnbindCursor(FBHW *h)
 {
 	uint32_t g = curGuard(h);
 	for (uint32_t i = 0; i < CUR_PAGES + 2 * g; i++) ggttWrite(h, h->curGGTT / 4096 - g + i, gSavedPTE[i]);
-	wr32(h, GFX_FLSH_CNTL, 1);
+	iWr(h, GFX_FLSH_CNTL, 1);
 }
 
 // LP watermarks let the memory controller sleep between FIFO refills; after we add a cursor or a scaler the
@@ -136,11 +161,11 @@ void ggttUnbindCursor(FBHW *h)
 void hswSafeWatermarks(FBHW *h)
 {
 	for (int i = 0; i < 3; i++) {
-		uint32_t v = rd32(h, WM_LP[i]);
-		if (v & ENABLE) wr32(h, WM_LP[i], v & ~ENABLE);
+		uint32_t v = iRd(h, WM_LP[i]);
+		if (v & ENABLE) iWr(h, WM_LP[i], v & ~ENABLE);
 	}
-	uint32_t w = rd32(h, WM_PIPE[h->pipe]);
-	if (!(w & 0x3f)) wr32(h, WM_PIPE[h->pipe], w | 8);
+	uint32_t w = iRd(h, WM_PIPE[h->pipe]);
+	if (!(w & 0x3f)) iWr(h, WM_PIPE[h->pipe], w | 8);
 }
 
 } // namespace
@@ -170,6 +195,7 @@ bool intelProbe(FBHW *h)
 	if (!in) return false;
 	bzero(in, sizeof(*in));
 	h->intel = in;
+	if (!(in->lock = IOSimpleLockAlloc())) return false;
 	in->d.io = IDIO{h, ioRd, ioWr, ioDelay, ioLog};
 	in->d.gen = h->kind == kFBIntelHSW ? kIDHaswell : kIDGen9;
 	in->d.ultULX = h->kind == kFBIntelHSW && (h->deviceID & 0xff00) == 0x0a00;
@@ -185,8 +211,8 @@ bool intelProbe(FBHW *h)
 	h->ddiMode = in->d.link;
 
 	uint32_t to = transOff(h->trans), po = pipeOff(h->pipe);
-	uint32_t ht = rd32(h, HTOTAL + to), hb = rd32(h, HBLANK + to), hs = rd32(h, HSYNC + to);
-	uint32_t vt = rd32(h, VTOTAL + to), vb = rd32(h, VBLANK + to), vs = rd32(h, VSYNC + to);
+	uint32_t ht = iRd(h, HTOTAL + to), hb = iRd(h, HBLANK + to), hs = iRd(h, HSYNC + to);
+	uint32_t vt = iRd(h, VTOTAL + to), vb = iRd(h, VBLANK + to), vs = iRd(h, VSYNC + to);
 	(void)hb; (void)vb;
 	FBMode m = {};
 	m.hActive = (uint16_t)((ht & 0x1fff) + 1);
@@ -200,28 +226,28 @@ bool intelProbe(FBHW *h)
 	m.pclkKHz = (uint32_t)((uint64_t)(m.hActive + m.hBlank) * (m.vActive + m.vBlank) * 60 / 1000);  // EDID refines
 	m.preferred = 1;
 
-	uint32_t src = rd32(h, PIPESRC + po);
+	uint32_t src = iRd(h, PIPESRC + po);
 	m.srcW = ((src >> 16) & 0x1fff) + 1;
 	m.srcH = (src & 0x1fff) + 1;
 	m.scaled = (m.srcW != m.hActive || m.srcH != m.vActive);
 
-	uint32_t cntl = rd32(h, PLANE_CTL + po);
-	uint32_t surf = rd32(h, PLANE_SURF + po) & ~0xfffu;
+	uint32_t cntl = iRd(h, PLANE_CTL + po);
+	uint32_t surf = iRd(h, PLANE_SURF + po) & ~0xfffu;
 	if (h->kind == kFBIntelHSW) {
 		uint32_t fmt = (cntl >> 26) & 0xf;
 		if (fmt != 6 || (cntl & (1u << 10))) {   // BGRX8888, linear
 			FB_LOG("intel: firmware plane is not linear 32 bpp (ctl 0x%x)", cntl);
 			return false;
 		}
-		h->stride = rd32(h, PLANE_STRIDE + po) & 0xffc0;
-		h->surfOffset = (uint64_t)surf + rd32(h, PLANE_LINOFF + po);
+		h->stride = iRd(h, PLANE_STRIDE + po) & 0xffc0;
+		h->surfOffset = (uint64_t)surf + iRd(h, PLANE_LINOFF + po);
 	} else {
 		uint32_t fmt = (cntl >> 24) & 0xf;
 		if (fmt != 4 || ((cntl >> 10) & 7)) {    // XRGB8888, linear
 			FB_LOG("intel: firmware plane is not linear 32 bpp (ctl 0x%x)", cntl);
 			return false;
 		}
-		h->stride = (rd32(h, PLANE_STRIDE + po) & 0x3ff) * 64;
+		h->stride = (iRd(h, PLANE_STRIDE + po) & 0x3ff) * 64;
 		h->surfOffset = surf;
 	}
 	if (!h->stride || h->surfOffset + (uint64_t)h->stride * m.srcH > h->apertureLen) {
@@ -421,7 +447,14 @@ void intelIrqEnable(FBHW *h, bool on)
 	else idIrqDisable(&I(h)->d);
 }
 
-uint32_t intelIrq(FBHW *h) { return idIrq(&I(h)->d); }     // interrupt context
+uint32_t intelIrq(FBHW *h) { RegLock l(h); return idIrq(&I(h)->d); }     // interrupt context
+
+// the 3D driver's share of the device's one interrupt (callPlatformFunction "AnathemaIntelGTInterrupt")
+void intelGTInterrupt(FBHW *h, void (*fn)(void *), void *ctx)
+{
+	RegLock l(h);
+	idIrqGT(&I(h)->d, fn, ctx);
+}
 
 // after a hot plug event has settled. 0: nothing to do, 1: unplugged, 2: the same monitor is back, 3: another monitor,
 // the mode list is new
@@ -463,21 +496,21 @@ bool intelSetMode(FBHW *h, uint32_t idx)
 	if (scale && h->kind == kFBIntelHSW) hswSafeWatermarks(h);
 
 	fbClearSurface(h, (uint64_t)stride * m.srcH);
-	wr32(h, PIPESRC + po, ((m.srcW - 1) << 16) | (m.srcH - 1));
+	iWr(h, PIPESRC + po, ((m.srcW - 1) << 16) | (m.srcH - 1));
 	if (h->kind == kFBIntelHSW) {
-		wr32(h, PLANE_STRIDE + po, stride);
-		wr32(h, PF_CTL + pf, scale ? ENABLE | (1u << 23) | ((uint32_t)h->pipe << 29) : 0);
-		wr32(h, PF_WIN_POS + pf, 0);
-		wr32(h, PF_WIN_SZ + pf, scale ? ((uint32_t)m.hActive << 16) | m.vActive : 0);   // arms the fitter
-		wr32(h, PLANE_SURF + po, rd32(h, PLANE_SURF + po));                              // arms the plane
+		iWr(h, PLANE_STRIDE + po, stride);
+		iWr(h, PF_CTL + pf, scale ? ENABLE | (1u << 23) | ((uint32_t)h->pipe << 29) : 0);
+		iWr(h, PF_WIN_POS + pf, 0);
+		iWr(h, PF_WIN_SZ + pf, scale ? ((uint32_t)m.hActive << 16) | m.vActive : 0);   // arms the fitter
+		iWr(h, PLANE_SURF + po, iRd(h, PLANE_SURF + po));                              // arms the plane
 	} else {
-		wr32(h, PLANE_STRIDE + po, stride / 64);
-		wr32(h, PLANE_POS + po, 0);
-		wr32(h, PLANE_SIZE + po, ((m.srcH - 1) << 16) | (m.srcW - 1));
-		wr32(h, PS_CTRL + pf, scale ? ENABLE : 0);                                       // scaler 1, pipe bound
-		wr32(h, PS_WIN_POS + pf, 0);
-		wr32(h, PS_WIN_SZ + pf, scale ? ((uint32_t)m.hActive << 16) | m.vActive : 0);    // arms the scaler
-		wr32(h, PLANE_SURF + po, rd32(h, PLANE_SURF + po));
+		iWr(h, PLANE_STRIDE + po, stride / 64);
+		iWr(h, PLANE_POS + po, 0);
+		iWr(h, PLANE_SIZE + po, ((m.srcH - 1) << 16) | (m.srcW - 1));
+		iWr(h, PS_CTRL + pf, scale ? ENABLE : 0);                                       // scaler 1, pipe bound
+		iWr(h, PS_WIN_POS + pf, 0);
+		iWr(h, PS_WIN_SZ + pf, scale ? ((uint32_t)m.hActive << 16) | m.vActive : 0);    // arms the scaler
+		iWr(h, PLANE_SURF + po, iRd(h, PLANE_SURF + po));
 	}
 	h->stride = stride;
 	h->curMode = idx;
@@ -496,15 +529,15 @@ void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible)
 {
 	if (!h->hwCursor) return;
 	Intel *in = I(h);
-	if (in->setsModes && !in->d.on) return;         // monitor off: the pipe has no clock
+	if (in->setsModes && (!in->d.on || !idClockOn(&in->d))) return;         // monitor off: the pipe has no clock
 	uint32_t po = pipeOff(h->pipe);
 	if (visible && !h->curVisible && !in->ours) hswSafeWatermarks(h);     // ours count the cursor in
 	uint32_t pos = 0;
 	pos |= x < 0 ? 0x8000u | ((uint32_t)-x & 0x7fff) : (uint32_t)x & 0x7fff;
 	pos |= (y < 0 ? 0x8000u | ((uint32_t)-y & 0x7fff) : (uint32_t)y & 0x7fff) << 16;
-	wr32(h, CUR_CTL + po, visible ? 0x27 : 0);       // 64x64 ARGB
-	wr32(h, CUR_POS + po, pos);
-	wr32(h, CUR_BASE + po, h->curGGTT);              // arms the update
+	iWr(h, CUR_CTL + po, visible ? 0x27 : 0);       // 64x64 ARGB
+	iWr(h, CUR_POS + po, pos);
+	iWr(h, CUR_BASE + po, h->curGGTT);              // arms the update
 	h->curVisible = visible;
 }
 
@@ -531,6 +564,8 @@ void intelStop(FBHW *h)
 
 void intelFree(FBHW *h)
 {
-	if (h->intel) IODelete(I(h), Intel, 1);
+	if (!h->intel) return;
+	if (I(h)->lock) IOSimpleLockFree(I(h)->lock);
+	IODelete(I(h), Intel, 1);
 	h->intel = nullptr;
 }

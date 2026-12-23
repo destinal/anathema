@@ -54,6 +54,7 @@ const uint32_t TP_ENHANCED = 1u << 18, TP_PAT1 = 0, TP_PAT2 = 1u << 8, TP_IDLE =
 // interrupts
 const uint32_t DEIMR = 0x44004, DEIIR = 0x44008, DEIER = 0x4400C, ERR_INT = 0x44040;
 const uint32_t SDEISR = 0xC4000, SDEIMR = 0xC4004, SDEIIR = 0xC4008, SDEIER = 0xC400C, SHOTPLUG = 0xC4030;
+const uint32_t GTIMR = 0x44014, GTIER = 0x4401C, GT_RENDER_USER = 1;
 const uint32_t DE_MASTER = 1u << 31, DE_PCH = 1u << 28;
 
 inline uint32_t rd(const IDisp *d, uint32_t r) { return d->io.rd(d->io.ctx, r); }
@@ -378,6 +379,33 @@ bool dpTrain(IDisp *d, const IDState *s)
 	return eq;
 }
 
+// ---- the clock
+// The display PLL and the port's own, from registers that need neither. Haswell's WRPLL has no lock bit, only the
+// enable bit; the display PLL, its reference, has one. DisplayPort takes its clock from the display PLL directly.
+bool clockFor(const IDisp *d, uint32_t clkSel)
+{
+	if ((rd(d, LCPLL) & (3u << 30 | 1u << 21)) != 1u << 30) return false;
+	uint32_t sel = clkSel >> 29;
+	return sel <= 2 || ((sel == 4 || sel == 5) && rd(d, WRPLL[sel - 4]) & ON);
+}
+
+// before an output that is said to run is touched. A PLL that went off gets one try to come back
+bool clockSafe(IDisp *d)
+{
+	if (d->dead) return false;
+	if (idClockOn(d)) return true;
+	uint32_t sel = d->cur.clkSel >> 29;
+	if ((sel == 4 || sel == 5) && d->cur.pll & ON && rd(d, PORT_CLK_SEL + 4 * d->ddi) == d->cur.clkSel) {
+		wr(d, WRPLL[sel - 4], d->cur.pll);
+		usleep_(d, 20);
+		if (idClockOn(d)) { LOG(d, "PLL %u was off under the running pipe, on again", sel - 3); return true; }
+	}
+	d->dead = true;
+	LOG(d, "the clock went off under the running pipe (LCPLL %08x, port clock %08x): the display is left alone from here on",
+	    rd(d, LCPLL), rd(d, PORT_CLK_SEL + 4 * d->ddi));
+	return false;
+}
+
 // ---- off and on
 void linkOff(IDisp *d)
 {
@@ -394,23 +422,26 @@ void linkOff(IDisp *d)
 void outputOff(IDisp *d)
 {
 	uint32_t t = T(d), p = P(d);
-	// self refresh off before anything that changes what the pipe needs
-	for (int i = 2; i >= 0; i--) {
-		uint32_t v = rd(d, WM_LP[i]);
-		if (v & ON) wr(d, WM_LP[i], v & ~ON);
+	if (d->on) {
+		if (!clockSafe(d)) return;
+		// self refresh off before anything that changes what the pipe needs
+		for (int i = 2; i >= 0; i--) {
+			uint32_t v = rd(d, WM_LP[i]);
+			if (v & ON) wr(d, WM_LP[i], v & ~ON);
+		}
+		if (rd(d, FBC_CTL) & ON) rmw(d, FBC_CTL, ON, 0);
+		wr(d, CURCNTR + p, 0);
+		wr(d, CURBASE + p, 0);
+		if (rd(d, SPR_CTL + p) & ON) { wr(d, SPR_CTL + p, 0); wr(d, SPR_SURF + p, 0); }
+		rmw(d, PLANE_CTL + p, ON, 0);
+		wr(d, PLANE_SURF + p, rd(d, PLANE_SURF + p));      // latches at the next vblank
+		usleep_(d, 45000);                                 // one frame at 24 Hz: the plane is off before the pipe is
+		rmw(d, CONF + t, ON, 0);
+		if (!wait(d, CONF + t, 1u << 30, 0, 100000)) LOG(d, "pipe %c doesn't stop", 'A' + d->pipe);
+		rmw(d, FUNC_CTL + t, ON | (7u << 28) | (7u << 24), 0);
+		wr(d, PF_CTL + PF(d), 0);
+		wr(d, PF_SIZE + PF(d), 0);
 	}
-	if (rd(d, FBC_CTL) & ON) rmw(d, FBC_CTL, ON, 0);
-	wr(d, CURCNTR + p, 0);
-	wr(d, CURBASE + p, 0);
-	if (rd(d, SPR_CTL + p) & ON) { wr(d, SPR_CTL + p, 0); wr(d, SPR_SURF + p, 0); }
-	rmw(d, PLANE_CTL + p, ON, 0);
-	wr(d, PLANE_SURF + p, rd(d, PLANE_SURF + p));      // latches at the next vblank
-	usleep_(d, 45000);                                 // one frame at 24 Hz: the plane is off before the pipe is
-	rmw(d, CONF + t, ON, 0);
-	if (!wait(d, CONF + t, 1u << 30, 0, 100000)) LOG(d, "pipe %c doesn't stop", 'A' + d->pipe);
-	rmw(d, FUNC_CTL + t, ON | (7u << 28) | (7u << 24), 0);
-	wr(d, PF_CTL + PF(d), 0);
-	wr(d, PF_SIZE + PF(d), 0);
 	if (isDP(d)) dpcdWr(d, 0x600, 2);                  // before the port goes off, or the monitor reports a lost link
 	else wr(d, DIP_CTL + t, 0);
 	linkOff(d);
@@ -427,8 +458,16 @@ bool outputOn(IDisp *d, IDState *s)
 
 	if (sel == 4 || sel == 5) {
 		wr(d, WRPLL[sel - 4], s->pll);
-		post(d, WRPLL[sel - 4]);
 		usleep_(d, 20);
+		// a pipe or port that is switched on without a clock may never answer a register read again, and the CPU that
+		// reads hangs with it: no frame counter to watch then. So the PLL is checked before anything uses it
+		if (!(s->pll & ON) || rd(d, WRPLL[sel - 4]) != s->pll || !clockFor(d, s->clkSel)) {
+			LOG(d, "PLL %u holds %08x, not %08x: the pipe stays off", sel - 3, rd(d, WRPLL[sel - 4]), s->pll);
+			return false;
+		}
+	} else if (!clockFor(d, s->clkSel)) {
+		LOG(d, "no clock for port %c (%08x): the pipe stays off", 'A' + d->ddi, s->clkSel);
+		return false;
 	}
 	for (int i = 0; i < 20; i++) wr(d, BUF_TRANS + 0x60 * d->ddi + 4 * i, s->trans[i]);
 	wr(d, PORT_CLK_SEL + 4 * d->ddi, s->clkSel);
@@ -465,6 +504,7 @@ bool outputOn(IDisp *d, IDState *s)
 	wr(d, WM_PIPE[d->pipe], s->wmPipe);
 
 	wr(d, ERR_INT, 1u << (3 * d->pipe));               // forget old underruns
+	d->on = true;                                      // from here on the pipe needs its clock, also on the way out
 	wr(d, FUNC_CTL + t, s->funcCtl | ON);
 	wr(d, CONF + t, s->conf | ON);
 	post(d, CONF + t);
@@ -861,13 +901,20 @@ bool idCompute(const IDisp *d, const FBMode &m, const IDSurface &surf, IDState *
 	return true;
 }
 
+bool idClockOn(IDisp *d)
+{
+	return !d->dead && clockFor(d, rd(d, PORT_CLK_SEL + 4 * d->ddi));
+}
+
 bool idRunning(IDisp *d, uint32_t *milliHz)
 {
+	if (!idClockOn(d)) return false;
 	uint32_t p = P(d), n = rd(d, FRMCNT + p);
 	uint32_t n0 = 0, t0 = 0;
 	bool first = false;
 	for (uint32_t us = 0; us < 250000; us += 100) {
 		usleep_(d, 100);
+		if (!idClockOn(d)) return false;
 		uint32_t c = rd(d, FRMCNT + p);
 		if (c == n) continue;
 		uint32_t t = rd(d, FRMSTAMP + p);          // microseconds, taken at the vblank
@@ -886,11 +933,13 @@ bool idSetMode(IDisp *d, IDState *s)
 	uint32_t irq = d->irqBits, hpd = d->irqHpd;
 	if (irq) idIrqDisable(d);
 	if (d->on) outputOff(d);
-	d->cur = *s;
-	bool ok = outputOn(d, &d->cur);
-	d->on = true;
+	bool ok = !d->dead;
+	if (ok) {
+		d->cur = *s;
+		ok = outputOn(d, &d->cur);
+	}
 	if (ok) *s = d->cur;
-	else {
+	else if (!d->dead) {
 		LOG(d, "the mode didn't come up, back to the firmware's");
 		idRestoreFirmware(d);
 	}
@@ -902,18 +951,18 @@ bool idRestoreFirmware(IDisp *d)
 {
 	if (!idCanSetModes(d)) return true;            // never changed
 	outputOff(d);
-	if (d->cold) return false;
+	if (d->cold || d->dead) return false;
 	d->cur = d->fw;
 	bool ok = outputOn(d, &d->fw);
-	d->on = true;
 	if (!ok) LOG(d, "the firmware's mode doesn't come back either");
 	return ok;
 }
 
 bool idSetPower(IDisp *d, bool on)
 {
+	if (d->dead) return false;
 	if (!idCanSetModes(d) || on == d->on) return true;
-	if (!on) { outputOff(d); return true; }
+	if (!on) { outputOff(d); return !d->dead; }
 	IDState s = d->cur;
 	return idSetMode(d, &s);
 }
@@ -924,6 +973,8 @@ bool idConnected(IDisp *d)
 	if (d->gen != kIDHaswell || d->ddi < 1 || d->ddi > 3) return true;
 	return rd(d, SDEISR) & (1u << (20 + d->ddi));
 }
+
+static uint32_t gtMaster(const IDisp *d) { return d->gt ? DE_MASTER : 0; }
 
 void idIrqEnable(IDisp *d, bool vblank, bool hotplug)
 {
@@ -940,7 +991,7 @@ void idIrqEnable(IDisp *d, bool vblank, bool hotplug)
 	wr(d, SDEIER, sde);
 	d->irqBits = de ? de | DE_MASTER : 0;
 	d->irqHpd = sde;
-	wr(d, DEIER, d->irqBits);
+	wr(d, DEIER, d->irqBits | gtMaster(d));
 	post(d, DEIER);
 }
 
@@ -953,11 +1004,30 @@ void idIrqDisable(IDisp *d)
 	wr(d, DEIMR, ~0u);
 	wr(d, SDEIMR, ~0u);
 	d->irqBits = d->irqHpd = 0;
+	wr(d, DEIER, gtMaster(d));                     // the 3D driver's interrupts go on
+}
+
+void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx)
+{
+	if (d->gen != kIDHaswell) return;
+	wr(d, DEIER, 0);
+	post(d, DEIER);
+	d->gt = fn;
+	d->gtCtx = ctx;
+	if (fn) {
+		wr(d, GTIMR, rd(d, GTIMR) & ~GT_RENDER_USER);
+		wr(d, GTIER, rd(d, GTIER) | GT_RENDER_USER);
+	} else {
+		wr(d, GTIER, rd(d, GTIER) & ~GT_RENDER_USER);
+		wr(d, GTIMR, rd(d, GTIMR) | GT_RENDER_USER);
+	}
+	wr(d, DEIER, d->irqBits | gtMaster(d));
+	post(d, DEIER);
 }
 
 uint32_t idIrq(IDisp *d)
 {
-	uint32_t ev = 0, ier = d->irqBits;
+	uint32_t ev = 0, ier = d->irqBits | gtMaster(d);
 	if (!ier) return 0;
 	wr(d, DEIER, ier & ~DE_MASTER);
 	post(d, DEIER);
@@ -976,6 +1046,7 @@ uint32_t idIrq(IDisp *d)
 		wr(d, DEIIR, iir);
 		if (iir & (1u << (5 * d->pipe))) ev |= kIDEvVblank;
 	}
+	if (d->gt) d->gt(d->gtCtx);
 	wr(d, DEIER, ier);
 	post(d, DEIER);
 	if (d->irqHpd) wr(d, SDEIER, d->irqHpd);

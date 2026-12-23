@@ -70,7 +70,9 @@ struct Sim {
 	uint32_t maxRate = 540000, dpFailRate = 0;
 	uint8_t dpcd[0x700] = {};
 	std::string log;
-	int badOrder = 0;
+	int badOrder = 0, hung = 0;
+	bool pllStuck = false;                 // the PLLs don't take a new value
+	int unclocked = 0;                     // pipe, transcoder or port switched on without a clock: hangs a real machine
 	uint32_t edidPin = 0, edidAt = 0;      // the DDC pins the monitor answers on, 0: none
 
 	uint32_t get(uint32_t a) { auto i = r.find(a); return i == r.end() ? 0 : i->second; }
@@ -95,6 +97,10 @@ struct Sim {
 	}
 	uint32_t rd(uint32_t a)
 	{
+		// a pipe that is on without its PLL: reading its registers may hang the machine
+		uint32_t cs = get(0x46104) >> 29;
+		if (a >= 0x60000 && a < 0x74000 && !(a >= 0x64000 && a < 0x65000) && get(0x70008) >> 31 && (cs == 4 || cs == 5) &&
+		    !(get(cs == 4 ? 0x46040 : 0x46060) >> 31)) hung++;
 		switch (a) {
 		case 0x45404: return get(a) >> 31 ? 0xC0000000 : 0x40000000;
 		case 0x70008: return (get(a) & ~(1u << 30)) | (get(a) >> 31 << 30);
@@ -139,6 +145,9 @@ struct Sim {
 		if (a == 0x44008 || a == 0xC4008 || a == 0x44040) { r[a] = get(a) & ~v; return; }
 		if (a == 0xC4030) { r[a] = (v & ~3u) | (get(a) & 3 & ~v); return; }
 		if (a == 0xC5104) edidAt = 0;
+		if (pllStuck && (a == 0x46040 || a == 0x46060)) return;
+		uint32_t cs = get(0x46104) >> 29;
+		if ((a == 0x70008 || a == 0x60400 || a == 0x64100) && v >> 31 && (cs == 7 || ((cs == 4 || cs == 5) && !(get(cs == 4 ? 0x46040 : 0x46060) >> 31)))) unclocked++;
 		r[a] = v;
 		if (a == 0xE4110 && v >> 31) aux();
 	}
@@ -318,6 +327,35 @@ static void testWatchdog(const FBMode *m, uint32_t n)
 	before[0x46040] = s.r[0x46040];
 	for (auto &e : kI915) CHECK(s.rd(e.reg) == before[e.reg], "%s: %08x, before %08x", e.name, s.rd(e.reg), before[e.reg]);
 	CHECK(s.r[0x7019C] == 0x40000 && s.r[0x46060] == before[0x46060] && s.r[0x64100] == before[0x64100], "firmware state");
+	// a PLL that isn't on, or no clock chosen: nothing is ever switched on with it
+	IDState off = st;
+	off.pll &= ~(1u << 31);
+	s.unclocked = 0;
+	CHECK(!idSetMode(&d, &off) && s.runs() && d.on, "%s", s.log.c_str());
+	off = st;
+	off.clkSel = 7u << 29;
+	CHECK(!idSetMode(&d, &off) && s.runs() && d.on, "%s", s.log.c_str());
+	CHECK(s.unclocked == 0, "%d times a pipe or port was on without a clock", s.unclocked);
+}
+
+// the PLL goes off under the running pipe: it is switched on again, and if that fails nothing of the pipe is read
+static void testClockLoss(const FBMode *m, uint32_t n)
+{
+	Sim s;
+	IDisp d;
+	setup(&d, &s, false);
+	IDState st;
+	CHECK(idCompute(&d, pick(m, n, 1440, 60), IDSurface{0x8000000, 5760}, &st) && idSetMode(&d, &st), "refused");
+	uint32_t pll = st.clkSel >> 29 == 4 ? 0x46040 : 0x46060;
+	s.r[pll] &= ~(1u << 31);
+	CHECK(!idClockOn(&d) && !idRunning(&d, nullptr) && !s.hung, "%d reads", s.hung);
+	CHECK(idSetPower(&d, false) && !s.runs() && !(s.get(0x70008) >> 31) && !d.dead && !s.hung, "%d reads: %s", s.hung, s.log.c_str());
+	CHECK(idSetPower(&d, true) && s.runs(), "%s", s.log.c_str());
+	s.r[pll] &= ~(1u << 31);
+	s.pllStuck = true;
+	std::map<uint32_t, uint32_t> before = s.r;
+	CHECK(!idSetPower(&d, false) && d.dead && !idSetMode(&d, &st) && !idSetPower(&d, true) && !idRestoreFirmware(&d), "went on");
+	CHECK(!s.hung && s.r[0x70008] == before[0x70008] && s.r[0x64100] == before[0x64100], "%d reads", s.hung);
 }
 
 static void testDP(const FBMode *m, uint32_t n)
@@ -424,8 +462,18 @@ static void testIrq()
 	CHECK(idIrq(&d) == kIDEvVblank && s.r[0x44008] == 0 && s.r[0x4400C] >> 31, "vblank");
 	s.r[0x44008] = 1u << 28; s.r[0xC4008] = 1u << 21; s.r[0xC4030] = 0x12;
 	CHECK(idIrq(&d) == kIDEvHotplug && !s.r[0xC4008] && s.r[0xC4030] == 0x10 && s.r[0xC400C] == 1u << 21, "hot plug");
+	// the 3D driver's part: called with the master bit off, also when only it wants interrupts
+	static uint32_t inGT, masterThen;
+	static Sim *sim;
+	sim = &s;
+	s.r[0x44014] = ~0u;
+	idIrqGT(&d, [](void *) { inGT++; masterThen = sim->r[0x4400C] >> 31; }, nullptr);
+	CHECK(s.r[0x44014] == ~1u && s.r[0x4401C] == 1 && s.r[0x4400C] == 0x90000001, "%08x", s.r[0x4400C]);
 	idIrqDisable(&d);
-	CHECK(s.r[0x4400C] == 0 && s.r[0x44004] == ~0u, "still on");
+	CHECK(s.r[0x4400C] == 1u << 31 && s.r[0x44004] == ~0u, "the 3D driver's interrupt went with the display's");
+	CHECK(idIrq(&d) == 0 && inGT == 1 && !masterThen && s.r[0x4400C] == 1u << 31, "%u calls", inGT);
+	idIrqGT(&d, nullptr, nullptr);
+	CHECK(s.r[0x4400C] == 0 && s.r[0x4401C] == 0 && s.r[0x44014] == ~0u && idIrq(&d) == 0 && inGT == 1, "still on");
 }
 
 // Gen9's PLL maths only (i915's values; no hardware has run them), and that Gen9 is refused mode sets
@@ -452,6 +500,7 @@ int main()
 	testEdid(m, &n);
 	testModes(m, n);
 	testWatchdog(m, n);
+	testClockLoss(m, n);
 	testDP(m, n);
 	testCold(m, n);
 	testHalfDead(m, n);

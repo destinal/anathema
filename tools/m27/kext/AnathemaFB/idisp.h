@@ -73,9 +73,12 @@ struct IDisp {
 	IDSink sink;
 	bool on;
 	bool underrun;                    // the FIFO ran empty in the frames after the last mode set
+	bool dead;                        // the clock went away under a running pipe and doesn't come back: hands off
 	bool cold;                        // nothing was running: no firmware mode to go back to
 	bool cursor;                      // watermarks cover a 64 pixel cursor
 	uint32_t irqBits, irqHpd;         // enabled interrupt bits: DEIMR, SDEIMR
+	void (*gt)(void *ctx);            // the 3D driver's part of the interrupt: idIrq() calls it with the master bit off
+	void *gtCtx;
 };
 
 enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvUnderrun = 4 };
@@ -111,6 +114,9 @@ bool idRestoreFirmware(IDisp *d);
 bool idRunning(IDisp *d, uint32_t *milliHz);   // the frame counter moves; measures the refresh rate
 bool idSetPower(IDisp *d, bool on);         // false: came back with the firmware's mode and surface
 bool idConnected(IDisp *d);
+bool idClockOn(IDisp *d);                  // the running output's clock is on. Without it a read of a pipe's register may never
+                                           // return: ask before touching one
 void idIrqEnable(IDisp *d, bool vblank, bool hotplug);
 void idIrqDisable(IDisp *d);
+void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx);    // the render engine's user interrupt on for fn; nullptr: off
 uint32_t idIrq(IDisp *d);                  // acknowledges, returns kIDEv*; 0: not ours

@@ -132,6 +132,7 @@ bool intelSetsModes(FBHW *h);      // real mode sets, power and interrupts (Hasw
 bool intelPower(FBHW *h, bool on);
 void intelIrqEnable(FBHW *h, bool on);
 uint32_t intelIrq(FBHW *h);        // interrupt context; kIDEv* (idisp.h)
+void intelGTInterrupt(FBHW *h, void (*fn)(void *), void *ctx);
 int intelReplug(FBHW *h);
 
 // shared helpers (AnathemaFB.cpp)

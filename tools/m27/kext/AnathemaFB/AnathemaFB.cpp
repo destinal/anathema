@@ -151,6 +151,7 @@ public:
 	                                  void **interruptRef) override;
 	IOReturn unregisterInterrupt(void *interruptRef) override;
 	IOReturn setInterruptState(void *interruptRef, UInt32 state) override;
+	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 	IOReturn setCursorImage(void *cursorImage) override;
 	IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override;
 	bool isConsoleDevice() override;
@@ -406,6 +407,17 @@ IOReturn AnathemaFB::setInterruptState(void *interruptRef, UInt32 state)
 	for (IrqClient &c : irqClient)
 		if (interruptRef == &c) { c.on = state != 0; return kIOReturnSuccess; }
 	return IOFramebuffer::setInterruptState(interruptRef, state);
+}
+
+// The 3D driver of the same chip shares its one interrupt: "AnathemaIntelGTInterrupt" (fn, ctx) has fn(ctx) called in
+// the interrupt filter, with the chip's master bit off and our register lock held; fn = NULL ends it. Only while real
+// mode sets run here: otherwise this driver takes no interrupt and the other may have it.
+IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+	if (!name || !name->isEqualTo("AnathemaIntelGTInterrupt")) return IOFramebuffer::callPlatformFunction(name, wait, p1, p2, p3, p4);
+	if (!irqSource) return kIOReturnUnsupported;
+	intelGTInterrupt(&hw, (void (*)(void *))p1, p2);
+	return kIOReturnSuccess;
 }
 
 void AnathemaFB::free()
