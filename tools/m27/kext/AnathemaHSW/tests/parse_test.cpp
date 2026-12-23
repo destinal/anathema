@@ -122,7 +122,7 @@ int main(int argc, char **argv)
 	// what hasvk sends
 	YES(0); YES(MI(OP_STORE_DW, 2), 0, A, 1); YES(MI(OP_SRM, 1), 0x2358, A); YES(MI(OP_LRM, 1), 0x243c, A); YES(MI(0x2a, 1), 0x2678, 0x2400); YES(MI(OP_LRI, 3), 0x2408, 0, 0x240c, 0);
 	YES(MI(0xc, 0x82)); YES(MI(0x1a, 3), 0x081u << 20 | 0x20 << 10, 0x481u << 20 | 0x21 << 10, 0x100u << 20, 0x180u << 20 | 2 << 10 | 0x31);
-	YES(PIPE_CONTROL | 1, 3 << 14 | PC_CS_STALL, A, 0, 0); YES(0x7b000405, 4, 0, 0, 0, 0, 0); YES(GPGPU_WALKER | 0x509, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+	YES(PIPE_CONTROL | 1, 3 << 14 | PC_CS_STALL, A, 0, 0); YES(0x7b000405, 4, 0, 0, 0, 0, 0); YES(GPGPU_WALKER | 0x509, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); YES(GPGPU_WALKER | 9, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0); NO(GPGPU_WALKER | 9, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0);
 	// an indirect draw: five loads, one piece before, one after
 	c.run({MI(OP_STORE_DW, 2), 0, A, 1, MI(OP_LRM, 1), 0x2430, A, MI(OP_LRM, 1), 0x2434, A + 4, MI(OP_LRI, 1), 0x243c, 0, 0x7b000405, 4, 0, 0, 0, 0, 0});
 	if (c.p.progLen != 2 + 3 + 3 + 3 + 2 || c.prog[2] != MI(OP_LRM, 1) || c.prog[12] != GG + 6 * 4) { puts("FAIL indirect draw"); fails++; }

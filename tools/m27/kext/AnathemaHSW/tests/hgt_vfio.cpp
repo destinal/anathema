@@ -410,6 +410,16 @@ static void rect()
 		printf("%s rectangle %u,%u to %u,%u in %ux%u: %u pixels wrong, %.0f us%s\n", bad ? "FAIL" : "ok  ", j[i].x0, j[i].y0, j[i].x1, j[i].y1, j[i].width, j[i].height, bad, (secs() - t0) * 1e6, h.st.hangs != hangs ? " (stopped as hung)" : "");
 		fails += bad != 0; if (s->dead) return;
 	  }
+	  if (!h.unchecked) {                                     // a draw and a dispatch whose numbers the ring loads between two pieces
+		RectJob x = j[1]; x.indirect = true; memset((void *)px.m.cpu, 0, 256 * 4096); uint32_t *b = (uint32_t *)c.m.cpu;
+		c.at = (uint32_t)(rectJob(b, (uint32_t *)t.m.cpu, 0x20000, x) - b); int e = c.go(); run(); uint32_t bad = rectWrong(px.p(), x, colour[1]);
+		num.p()[0x1c00] = 16; num.p()[0x1c01] = num.p()[0x1c02] = 1; for (uint32_t i = 0; i < 256; i++) num.p()[i] = i + 5;
+		copyPair((uint32_t *)k.m.cpu, 0, 0x800000, 0x801000, true); c.at = (uint32_t)(copyGroups(b, 0x30000, 0, 0, 0x807000) - b); int e2 = c.go(); run();
+		uint32_t wrong = 0; for (uint32_t g = 0; g < 17; g++) { uint32_t w = 0; for (uint32_t i = 0; i < 16; i++) w += g * 16 + i + 5; wrong += num.p()[1024 + g] != (g < 16 ? w : 0); }
+		printf("  indirect: draw %d, %u pixels wrong; dispatch %d, %u of 17 sums wrong\n", e, bad, e2, wrong); CHECK(!e && !e2 && !bad && !wrong && !s->dead);
+		uint64_t c0 = h.st.copied, n0 = h.st.parseNs; Buf big(s, 0x1000000, 1024); for (uint32_t i = 0; i + 4 <= 1024 * 1024 - 8; i += 4) big.store(0x808000 - 4096, i); double t0 = secs(); e = big.go(); double t1 = secs(); run();
+		printf("  a batch of 4 MB: %d, copied and checked in %.0f us (%.2f GB/s); a submit %.0f us in all\n", e, (h.st.parseNs - n0) / 1e3, (double)(h.st.copied - c0) / (h.st.parseNs - n0), (t1 - t0) * 1e6); CHECK(!e);
+	  }
 	  uint32_t want = 0; for (uint32_t i = 0; i < 4096; i++) want += num.p()[i] = i * 77777;
 	  uint32_t *kp = (uint32_t *)k.m.cpu, *b = (uint32_t *)c.m.cpu, *q = b;
 	  copyPair(kp, 0, 0x800000, 0x804000, true); copyPair(kp, 1, 0x804000, 0x805000, true); copyPair(kp, 2, 0x805000, 0x806000, true);

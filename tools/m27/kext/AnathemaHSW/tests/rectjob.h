@@ -2,7 +2,7 @@
 // The commands' layouts are from Mesa's genxml/gen75.xml (MIT, Copyright (C) 2016 Intel Corporation). SPDX-License-Identifier: MIT
 #pragma once
 #include "copyjob.h"
-struct RectJob { uint32_t image, width, height, pitch, x0, y0, x1, y1; float red, green, blue, alpha; bool keep = false; };       // keep: blended so that the image stays as it is
+struct RectJob { uint32_t image, width, height, pitch, x0, y0, x1, y1; float red, green, blue, alpha; bool keep = false, indirect = false; };       // keep: blended so that the image stays as it is; indirect: the numbers of the draw come from memory
 enum { RECT_DW = 220 };
 // page: 4 KB of zeroed memory that the client has at va, for the state. Returns the end of the commands written to p
 static inline uint32_t *rectJob(uint32_t *p, uint32_t *page, uint32_t va, const RectJob &r)
@@ -44,7 +44,11 @@ static inline uint32_t *rectJob(uint32_t *p, uint32_t *page, uint32_t va, const 
 	cmd(0x7900, 4, 0, (r.height - 1) << 16 | (r.width - 1));
 	cmd(0x7808, 5, 1 << 14 | 8, va + VERTS, va + VERTS + 23, 0);
 	cmd(0x7809, 5, 1 << 25 | 0x85 << 16, 0x22220000, 1 << 25 | 0x85 << 16, 0x11230000);               // a header of zeros, then x, y, 0, 1 (R32G32_FLOAT)
-	cmd(0x7b00, 7, 15, 3, 0, 1);
+	if (r.indirect) {
+		const uint32_t n[5] = {0, 3, 1, 0, 0};              // first vertex, vertices, instances, first instance, base vertex
+		for (uint32_t i = 0; i < 5; i++) { page[0x3c0 / 4 + i] = n[i]; put(MI(OP_LRM, 1)); put(0x2430 + i * 4); put(va + 0x3c0 + i * 4); }
+		put(0x7b00 << 16 | 1 << 10 | 5); put(15); for (int i = 0; i < 5; i++) put(0);
+	} else cmd(0x7b00, 7, 15, 3, 0, 1);
 	pipe(PC_RT_FLUSH | PC_CS_STALL);
 	return p;
 }

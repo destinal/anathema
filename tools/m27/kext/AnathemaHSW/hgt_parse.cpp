@@ -191,6 +191,7 @@ int hgtParseBatch(HgtParse *p, uint32_t va, uint32_t bytes)
 			if (d[1] & ~PC_OK) return no(p, from, h, "PIPE_CONTROL: flags not allowed");
 			if (d[1] >> 14 & 3 ? (d[2] & 7 || !address(d[2])) : d[2] != 0) return no(p, from, h, "PIPE_CONTROL: address");
 			break;
+		case GPGPU_WALKER >> 16: if (!(h & 1 << 10) && (!d[4] || !d[6] || !d[8])) return no(p, from, h, "a dispatch of nothing hangs the engine"); break;
 		case MEDIA_VFE_STATE >> 16: if (d[2] & 3 << 3) return no(p, from, h, "shaders with access to registers"); break;
 		}
 		for (uint32_t i = 0; i < n; i++) if (!put(p, d[i])) return no(p, from, h, "copy too long", HP_LONG);

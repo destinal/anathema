@@ -23,7 +23,7 @@ static inline void copyPair(uint32_t *page, uint32_t which, uint32_t from, uint3
 	}
 }
 // Runs groups of a pair. copyPages: copies the first 256 bytes of each of n pages, with what copyPair wrote at va. Returns the end of what it wrote
-static inline uint32_t *copyGroups(uint32_t *p, uint32_t va, uint32_t which, uint32_t groups)
+static inline uint32_t *copyGroups(uint32_t *p, uint32_t va, uint32_t which, uint32_t groups, uint32_t indirect = 0)       // indirect: address of the three numbers
 {
 	auto put = [&](uint32_t v) { *p++ = v; };
 	auto pipe = [&](uint32_t f) { put(PIPE_CONTROL); put(f); put(0); put(0); };
@@ -35,7 +35,8 @@ static inline uint32_t *copyGroups(uint32_t *p, uint32_t va, uint32_t which, uin
 	put(MEDIA_VFE_STATE | 6); put(0); put((EU_THREADS - 1) << 16 | 1 << 7 | 1 << 6 | 1 << 2); put(0); put(2); put(0); put(0); put(0);
 	put(MEDIA_CURBE_LOAD | 2); put(0); put(64); put(COPY_CURBE);
 	put(MEDIA_INTERFACE_DESCRIPTOR_LOAD | 2); put(0); put(32); put(COPY_FIRST + which * COPY_STEP + 0x80);
-	put(GPGPU_WALKER | 9); put(0); put(1 << 30); put(0); put(groups); put(0); put(1); put(0); put(1); put(0xffff); put(0xffffffff);
+	if (indirect) for (uint32_t i = 0; i < 3; i++) { put(MI(OP_LRM, 1)); put(0x2500 + i * 4); put(indirect + i * 4); }
+	put(GPGPU_WALKER | 9 | (indirect ? 1 << 10 : 0)); put(0); put(1 << 30); put(0); put(groups); put(0); put(1); put(0); put(1); put(0xffff); put(0xffffffff);
 	put(MEDIA_STATE_FLUSH); put(0);
 	pipe(PC_DC_FLUSH | PC_CS_STALL);
 	return p;
