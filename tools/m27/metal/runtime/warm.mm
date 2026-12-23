@@ -18,12 +18,12 @@ static std::string recipe(MTLRenderPipelineDescriptor *d)
 {
 	std::ostringstream o;
 	o << d.vertexFunction.name.UTF8String << ' ' << (d.fragmentFunction ? d.fragmentFunction.name.UTF8String : "-") << ' ' << d.rasterSampleCount << ' '
-	  << d.inputPrimitiveTopology << ' ' << d.rasterizationEnabled << ' ' << d.alphaToCoverageEnabled << ' ' << d.alphaToOneEnabled << ' '
+	  << d.inputPrimitiveTopology << ' ' << (int)d.rasterizationEnabled << ' ' << (int)d.alphaToCoverageEnabled << ' ' << (int)d.alphaToOneEnabled << ' '
 	  << d.depthAttachmentPixelFormat << ' ' << d.stencilAttachmentPixelFormat;
 	for (NSUInteger i = 0; i < 8; i++) {
 		MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[i];
 		if (c.pixelFormat == MTLPixelFormatInvalid) continue;
-		o << " c " << i << ' ' << c.pixelFormat << ' ' << c.blendingEnabled << ' ' << c.rgbBlendOperation << ' ' << c.alphaBlendOperation << ' '
+		o << " c " << i << ' ' << c.pixelFormat << ' ' << (int)c.blendingEnabled << ' ' << c.rgbBlendOperation << ' ' << c.alphaBlendOperation << ' '
 		  << c.sourceRGBBlendFactor << ' ' << c.destinationRGBBlendFactor << ' ' << c.sourceAlphaBlendFactor << ' ' << c.destinationAlphaBlendFactor << ' '
 		  << c.writeMask;
 	}
@@ -138,7 +138,7 @@ void anaWarmPipelines(AnaDevice *dev)
 			for (const char *line : kWarmList) @autoreleasepool {
 				MTLRenderPipelineDescriptor *d = descriptorOf(line, find);
 				if (d && [dev newRenderPipelineStateWithDescriptor:d error:nil]) made++;
-				else unknown++;
+				else if (unknown++ < 8) anaLog("not made ahead: %s", line);
 			}
 			dev.vk->compileHere(false);
 			dev.vk->warmed = anaWarmListId();
