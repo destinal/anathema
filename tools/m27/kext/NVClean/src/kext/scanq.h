@@ -82,6 +82,15 @@ static inline uint32_t scan_window(uint64_t off, uint32_t px, uint32_t stride, u
     return (uint32_t)n;
 }
 
+// Row y of the lit surface that is shown: the first, or the second one second bytes behind it.
+static inline uint8_t *scan_out(uint8_t *va, uint64_t second, uint32_t pitch, uint32_t y) { return va + second + (uint64_t)y * pitch; }
+
+// Rows from to h of that surface black: what a frame with fewer rows does not cover.
+static inline void scan_black(uint8_t *va, uint64_t second, uint32_t pitch, uint32_t w, uint32_t from, uint32_t h)
+{
+    for (uint32_t y = from; y < h; y++) __builtin_memset(scan_out(va, second, pitch, y), 0, (uint64_t)w * 4);
+}
+
 static inline void scan_line(uint32_t *out, const uint32_t *in, uint32_t px, bool ten)
 {
     if (!ten) { __builtin_memcpy(out, in, (uint64_t)px * 4); return; }

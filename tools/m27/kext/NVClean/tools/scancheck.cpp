@@ -63,6 +63,18 @@ int main()
     CHECK(scan_format('BGRA') && scan_format('BGRX') && scan_format(0) && scan_format('l10r') && scan_format('w30r'));
     CHECK(!scan_format('RGhA') && scan_ten('l10r') && !scan_ten('BGRA'));
 
+    // the rows below a short frame go black in the surface that is shown, not in the other one, nor between the rows
+    for (uint64_t second : { 0ULL, 48ULL }) {
+        uint8_t lit[96];
+        for (uint8_t &b : lit) b = 0xaa;
+        scan_black(lit, second, 16, 3, 1, 3);
+        for (uint32_t i = 0; i < 96; i++) {
+            const bool black = i >= second + 16 && i < second + 48 && i % 16 < 12;
+            CHECK(lit[i] == (black ? 0 : 0xaa));
+        }
+        CHECK(scan_out(lit, second, 16, 2) == lit + second + 32);
+    }
+
     if (!fails) puts("scancheck: ok");
     return fails != 0;
 }

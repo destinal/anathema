@@ -114,7 +114,7 @@ static bool copy(ScanPipe *p, const AnaScanoutFrame &f)
         const uint64_t t1 = mk_now_ns();
         const uint8_t *src = (const uint8_t *)map->getVirtualAddress() + (off - start);
         for (uint32_t k = 0; k < n; k++, y++) {
-            uint8_t *out = p->va + (p->atSecond ? p->second : 0) + (size_t)y * p->pitch;
+            uint8_t *out = scan_out(p->va, p->atSecond ? p->second : 0, p->pitch, y);
             scan_line((uint32_t *)out, (const uint32_t *)(src + (size_t)k * f.stride), px, ten);
             if (px < p->w) bzero(out + (size_t)px * 4, (size_t)(p->w - px) * 4);
         }
@@ -122,7 +122,7 @@ static bool copy(ScanPipe *p, const AnaScanoutFrame &f)
         map->release();
         p->mapNs += t1 - t0 + (mk_now_ns() - t2);
     }
-    for (uint32_t y = rows; y < p->h; y++) bzero(p->va + (size_t)y * p->pitch, (size_t)p->w * 4);
+    scan_black(p->va, p->atSecond ? p->second : 0, p->pitch, p->w, rows, p->h);
     __asm__ volatile("sfence" ::: "memory");
     return true;
 }
