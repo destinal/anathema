@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/acl.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -120,6 +121,8 @@ bool AnaVk::init(std::string &why)
 	ici.ppEnabledExtensionNames = exts.data();
 	if (havePortEnum)
 		ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+	// one cache on disk, ours (loadPipelineCache), not Mesa's own as well
+	setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
 	VkResult r = createInstance(&ici, nullptr, &instance);
 	if (r != VK_SUCCESS) {
 		why = "vkCreateInstance failed (" + std::to_string(r) + ")";
@@ -544,8 +547,8 @@ bool AnaVk::init(std::string &why)
 // ---- pipeline compilation ----
 
 // The cache file: <the user's cache folder, confstr(_CS_DARWIN_USER_CACHE_DIR)>/net.summyt.anathema.metal/
-// <process>-<pipelineCacheUUID>.vkcache, mode 0600 in a folder of mode 0700. Only that user (and root) can write it, and
-// only the process's own name is read: WindowServer's is _windowserver's. Missing, foreign or damaged = an empty cache.
+// <process>-<pipelineCacheUUID>.vkcache, mode 0600 in a folder of mode 0700. Owner, mode, access list and links of both are
+// checked (cacheDir, loadPipelineCache). Missing, foreign or damaged = an empty cache.
 struct AnaCacheHeader {
 	char magic[8];
 	uint64_t size;
@@ -553,15 +556,9 @@ struct AnaCacheHeader {
 };
 static const char kCacheMagic[8] = {'a', 'n', 'a', 'v', 'k', 'p', 'c', '1'};
 
-static std::string pipelineCachePath(AnaVk *vk)
+static std::string pipelineCacheName(AnaVk *vk)
 {
-	char dir[1024];
-	size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, dir, sizeof dir);
-	if (!n || n > sizeof dir)
-		return "";
-	std::string p = std::string(dir) + "net.summyt.anathema.metal";
-	mkdir(p.c_str(), 0700);
-	p += "/" + std::string(getprogname()) + "-";
+	std::string p = std::string(getprogname()) + "-";
 	char hex[3];
 	for (uint8_t b : vk->props.pipelineCacheUUID) {
 		snprintf(hex, sizeof hex, "%02x", b);
@@ -570,18 +567,77 @@ static std::string pipelineCachePath(AnaVk *vk)
 	return p + ".vkcache";
 }
 
+// Which programs keep a cache on disk: WindowServer, root's, and those without the hardened runtime. The others (hardened
+// runtime, library validation, restricted, Apple's own) compile again at each start.
+extern "C" int csops(pid_t pid, unsigned int ops, void *addr, size_t size);
+static bool cacheIsOurs()
+{
+	if (geteuid() == 88 || geteuid() == 0)
+		return true;
+	uint32_t f = 0;
+	if (csops(getpid(), 0 /* CS_OPS_STATUS */, &f, sizeof f))
+		return false;
+	return !(f & (0x800 /* CS_RESTRICT */ | 0x2000 /* CS_REQUIRE_LV */ | 0x10000 /* CS_RUNTIME */ | 0x4000000 /* CS_PLATFORM_BINARY */));
+}
+
+static bool hasAcl(int fd)
+{
+	acl_t a = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+	acl_entry_t e;
+	bool some = a && !acl_get_entry(a, ACL_FIRST_ENTRY, &e);
+	if (a) acl_free(a);
+	return some;
+}
+
+// The folder, or -1. One that is there already may be anybody's work: it has to be a real folder of our own user, and
+// if others may enter or write it, that is taken away. All files are then named from this descriptor.
+static int cacheDir(std::string &path)
+{
+	char dir[1024];
+	size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, dir, sizeof dir);
+	if (getenv("ANATHEMA_METAL_NO_PIPELINE_CACHE") || !n || n > sizeof dir)
+		return -1;
+	path = std::string(dir) + "net.summyt.anathema.metal";
+	if (!cacheIsOurs()) {
+		path = "none for this program";
+		return -1;
+	}
+	mkdir(path.c_str(), 0700);
+	int fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	struct stat st;
+	if (fd >= 0 && !fstat(fd, &st) && st.st_uid == geteuid()) {
+		bool ok = !(st.st_mode & 077) || !fchmod(fd, 0700);
+		if (ok && hasAcl(fd)) {
+			acl_t none = acl_init(0);
+			ok = none && !acl_set_fd_np(fd, none, ACL_TYPE_EXTENDED) && !hasAcl(fd);
+			if (none) acl_free(none);
+		}
+		if (ok)
+			return fd;
+	}
+	if (fd >= 0) close(fd);
+	path += ": not a folder of our own";
+	return -1;
+}
+
 void AnaVk::loadPipelineCache()
 {
 	std::vector<char> data;
-	std::string path = pipelineCachePath(this);
-	// only a file of our own user that nobody else may write: its contents go to the driver
-	int fd = path.empty() || getenv("ANATHEMA_METAL_NO_PIPELINE_CACHE") ? -1 : open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	std::string path, name = pipelineCacheName(this);
+	int dir = cacheDir(path);
+	// only a file of our own user that nobody else can get at, under this one name (O_NONBLOCK: a pipe must not hold us up)
+	int fd = dir < 0 ? -1 : openat(dir, name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 	struct stat st;
-	if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 022) && st.st_size > 32 && st.st_size < (256 << 20)) {
+	if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 077) && st.st_nlink == 1 &&
+	    !hasAcl(fd) && st.st_size > 32 && st.st_size < (256 << 20)) {
 		data.resize((size_t)st.st_size);
 		if (read(fd, data.data(), data.size()) != (ssize_t)data.size()) data.clear();
 	}
 	if (fd >= 0) close(fd);
+	if (dir >= 0) {
+		close(dir);
+		path += "/" + name;
+	}
 	// the driver only checks its own header: a damaged or cut-off file must not get that far
 	if (!data.empty()) {
 		AnaCacheHeader h;
@@ -608,14 +664,13 @@ void AnaVk::loadPipelineCache()
 		ci.pInitialData = nullptr;
 		r = vkCreatePipelineCache(dev, &ci, nullptr, &pipelineCache);
 	}
-	anaLog("pipeline cache: %zu KiB from the last run (%s)", data.size() / 1024, path.c_str());
+	anaLog("pipeline cache: %zu bytes from the last run (%s)", data.size(), path.c_str());
 }
 
 void AnaVk::savePipelineCache()
 {
-	std::string path = pipelineCachePath(this);
 	size_t n = 0;
-	if (path.empty() || getenv("ANATHEMA_METAL_NO_PIPELINE_CACHE") || !pipelineCache || lost ||
+	if (!pipelineCache || lost ||
 	    vkGetPipelineCacheData(dev, pipelineCache, &n, nullptr) != VK_SUCCESS || !n)
 		return;
 	std::vector<char> data(n);
@@ -623,10 +678,15 @@ void AnaVk::savePipelineCache()
 		return;
 	static std::mutex one; // compiler threads may finish together
 	std::lock_guard<std::mutex> g(one);
-	std::string tmp = path + "." + std::to_string(getpid());
-	int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+	std::string path, name = pipelineCacheName(this), tmp = name + "." + std::to_string(getpid());
+	int dir = cacheDir(path);
+	if (dir < 0)
+		return;
+	unlinkat(dir, tmp.c_str(), 0); // left by an earlier process of this number
+	int fd = openat(dir, tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (fd < 0) {
-		anaLog("pipeline cache not saved: %s: %s", tmp.c_str(), strerror(errno));
+		anaLog("pipeline cache not saved: %s/%s: %s", path.c_str(), tmp.c_str(), strerror(errno));
+		close(dir);
 		return;
 	}
 	AnaCacheHeader h;
@@ -635,10 +695,11 @@ void AnaVk::savePipelineCache()
 	CC_SHA256(data.data(), (CC_LONG)n, h.sha256);
 	bool ok = write(fd, &h, sizeof h) == (ssize_t)sizeof h && write(fd, data.data(), n) == (ssize_t)n;
 	close(fd);
-	if (!ok || rename(tmp.c_str(), path.c_str()))
-		unlink(tmp.c_str());
+	if (!ok || renameat(dir, tmp.c_str(), dir, name.c_str()))
+		unlinkat(dir, tmp.c_str(), 0);
 	else
-		anaLog("pipeline cache saved: %zu KiB", n / 1024);
+		anaLog("pipeline cache saved: %zu bytes", n);
+	close(dir);
 }
 
 struct AnaCompiler { // never destroyed: its threads wait for work as long as the process lives
