@@ -972,7 +972,9 @@ static const swl_type *type_of(swl_env *e, const void *md, frame *up) {
         return blob(0);
     }
     swl_type *n = (swl_type *)build(e, md, &f);
-    vwt_t w = witness(md);
+    // an Objective-C class as such, not wrapped in Swift metadata, has no witness table
+    int bare = (u64)at_ptr(md, 0) > 0x7ff && !((uintptr_t)at_ptr(md, 32) & 3);
+    vwt_t w = bare ? (vwt_t){8, 8, VW_NONPOD, xi_count(n, SWL_X86)} : witness(md);
     if (n->kind != K_BAD && (n->size != w.size || (n->xmode != X_HIDDEN && xi_count(n, SWL_X86) != w.xi))) { if (e->odd) e->odd(md, n); n = bad(SWL_WITNESS); }
     // C code laid out a C struct, the same way on both sides, and its unions and bit fields aren't among its Swift fields.
     if (n->kind == K_BAD && (u64)at_ptr(md, 0) == MD_STRUCT && !(w.flags & VW_NONPOD) && c_struct(at_ptr(md, 8)))
