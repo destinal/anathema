@@ -44,19 +44,25 @@ impl Mac {
         fs::write(m.dir.join("ioreg"), all).unwrap();
         fs::write(m.dir.join("added"), ioreg("disk3s5", "CCCC-5", "AnxData")).unwrap();
         fs::write(m.dir.join("added-index"), ioreg("disk3s6", "CCCC-6", "AnxIndex")).unwrap();
+        m.drives(&(drive("disk1s1", "External", "No") + &drive("disk2s1", "External", "No") + &drive("disk3s1", "Internal", "No")));
         let d = m.dir.display();
         for (tool, body) in [
-            ("ioreg", format!("cat {d}/ioreg")),
+            ("ioreg", format!("case \"$*\" in *IOBlockStorageDevice*) cat {d}/drives;; *) cat {d}/ioreg;; esac")),
             ("mount", format!("cat {d}/mounts")),
             ("sysctl", format!("cat {d}/bootuuid; [ -s {d}/bootuuid ]")),
-            ("diskutil", format!("[ \"$1\" = list ] && exit 0; echo \"diskutil $*\" >> {d}/calls; cat {d}/added >> {d}/ioreg")),
+            (
+                "diskutil",
+                format!("[ \"$1\" = list ] && exit 0; echo \"diskutil $*\" >> {d}/calls; case $2 in deleteVolume) [ ! -e {d}/no-delete ] || exit 1; cp {d}/ioreg-without {d}/ioreg;; *) cat {d}/added >> {d}/ioreg;; esac"),
+            ),
+            ("chflags", "exit 0".into()),
+            ("timeout", "shift; exec \"$@\"".into()),
+            ("fsck_apfs", format!("echo \"fsck_apfs $*\" >> {d}/calls; rm -f {d}/damaged")),
             ("chown", "exit 0".into()),
-            ("mount_tmpfs", format!("[ ! -e {d}/no-tmpfs ] || exit 1; shift 4; echo \"mount_tmpfs $*\" >> {d}/calls; echo \"tmpfs on $1 (tmpfs, local, nobrowse)\" >> {d}/mounts")),
-            ("mount_apfs", format!("echo \"mount_apfs $*\" >> {d}/calls; [ \"$1\" != -o ] || shift 2; case $2 in */spot) [ ! -e {d}/no-index ] || exit 1;; esac; echo \"$1 on $2 (apfs, local, journaled)\" >> {d}/mounts")),
+            ("mount_apfs", format!("echo \"mount_apfs $*\" >> {d}/calls; [ \"$1\" != -o ] || shift 2; case $2 in */spot) [ ! -e {d}/no-index ] || exit 1;; *.mnt) [ ! -e {d}/damaged ] || exit 1; mv {d}/vol/Store-V2 $2/;; esac; echo \"$1 on $2 (apfs, local, journaled)\" >> {d}/mounts")),
             ("newfs_apfs", format!("echo \"newfs_apfs $*\" >> {d}/calls; case \"$*\" in *AnxIndex*) f=added-index;; *) f=added;; esac; [ ! -e {d}/full ] || exit 1; cat {d}/$f >> {d}/ioreg; [ ! -e {d}/hang ] || exec /bin/sleep 60")),
             (
                 "umount",
-                format!("echo \"umount $*\" >> {d}/calls; [ ! -d {d}/spot/.anx ] || rmdir {d}/spot/.anx; [ -e {d}/busy ] && exit 1; grep -v -e \"^$1 on \" -e \" on $1 (\" {d}/mounts > {d}/m2; mv {d}/m2 {d}/mounts"),
+                format!("echo \"umount $*\" >> {d}/calls; [ \"$1\" != -f ] || shift; case $1 in *.mnt) [ ! -d $1/Store-V2 ] || mv $1/Store-V2 {d}/vol/;; esac; [ -e {d}/busy ] && exit 1; grep -v -e \"^$1 on \" -e \" on $1 (\" {d}/mounts > {d}/m2; mv {d}/m2 {d}/mounts"),
             ),
             ("defaults", "exit 1".into()),
             ("pmset", "exit 0".into()),
@@ -69,6 +75,10 @@ impl Mac {
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
         m
+    }
+
+    fn drives(&self, text: &str) {
+        fs::write(self.dir.join("drives"), text).unwrap();
     }
 
     fn run(&self) -> Ran {
@@ -84,6 +94,7 @@ impl Mac {
                 .replace("> /dev/console", &format!(">> {d}/log"))
                 .replace("/etc/fstab", &format!("{d}/fstab"))
                 .replace("/var/run/", &format!("{d}/"))
+                .replace("/var/db/", &format!("{d}/"))
                 .replace("L=/System/", &format!("L={d}/System/"))
                 .replace("/usr/local/sbin/anathema-datavol", &format!("/bin/sh {d}/datavol"))
                 .replace("/.Spotlight-V100", &format!("{d}/spot"))
@@ -109,6 +120,19 @@ fn ioreg(dev: &str, uuid: &str, name: &str) -> String {
     format!(
         "+-o {name}@5  <class AppleAPFSVolume, id 0x1000004c1, registered, matched, active, busy 0 (0 ms), retain 12>\n    \
          {{\n      \"FullName\" = \"{name}\"\n      \"BSD Name\" = \"{dev}\"\n      \"Role\" = (\"None\")\n      \"UUID\" = \"{uuid}\"\n    }}\n    \n"
+    )
+}
+
+/// What `ioreg -r -c IOBlockStorageDevice -l -w 0` says of a drive with an APFS volume, shortened.
+fn drive(volume: &str, location: &str, removable: &str) -> String {
+    format!(
+        "+-o IONVMeBlockStorageDevice@1  <class IONVMeBlockStorageDevice, id 0x10000018c, registered, matched, active, busy 0 (389 ms), retain 11>\n  \
+         | {{\n  |   \"Protocol Characteristics\" = {{\"Physical Interconnect\"=\"PCI-Express\",\"Physical Interconnect Location\"=\"{location}\"}}\n  | }}\n  | \n  \
+         +-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x10000018e, registered, matched, active, busy 0 (388 ms), retain 8>\n    \
+         +-o QEMU NVMe Ctrl Media  <class IOMedia, id 0x100000190, registered, matched, active, busy 0 (388 ms), retain 11>\n      \
+         | {{\n      |   \"Removable\" = {removable}\n      |   \"BSD Name\" = \"disk9\"\n      |   \"Ejectable\" = No\n      | }}\n                \
+         +-o M27@1  <class AppleAPFSVolume, id 0x1000001c5, registered, matched, active, busy 0 (4 ms), retain 11>\n                \
+         | | {{\n                | |   \"Removable\" = No\n                | |   \"BSD Name\" = \"{volume}\"\n                | | }}\n                | | \n"
     )
 }
 
@@ -224,9 +248,8 @@ fn spotlights_index_gets_a_volume_of_its_own() {
     fs::create_dir_all(dir.join("spot/Store-V2/OLD")).unwrap();
     assert!(m.command("datavol", &["early"]).status().unwrap().success());
     let calls = fs::read_to_string(dir.join("calls")).unwrap();
-    assert_eq!(calls, format!("mount_apfs /dev/disk3s5 {DATA}\nnewfs_apfs -A -v AnxIndex /dev/disk3\nmount_apfs -o nobrowse /dev/disk3s6 {d}/spot\nmount_tmpfs {d}/spot/.anx\n"));
+    assert_eq!(calls, format!("mount_apfs /dev/disk3s5 {DATA}\nnewfs_apfs -A -v AnxIndex /dev/disk3\nmount_apfs -o nobrowse /dev/disk3s6 {d}/spot\n"));
     assert!(dir.join("spot.old/Store-V2/OLD").exists() && !dir.join("spot/Store-V2").exists());
-    // never in /Volumes, where everybody could read it
     assert_eq!(fs::read_to_string(dir.join("fstab")).unwrap(), "UUID=CCCC-6 none apfs rw,noauto\n");
     // later in the same start: nothing more to mount, the old indexes go
     assert!(m.command("bootfix", &[]).status().unwrap().success());
@@ -241,14 +264,14 @@ fn spotlights_index_gets_a_volume_of_its_own() {
     let d = r.dir.display().to_string();
     let r = r.start("datavol", &["early"]);
     assert_eq!(r.fstab, line);
-    assert_eq!(r.calls, format!("mount_apfs /dev/disk3s5 {DATA}\nmount_apfs -o nobrowse /dev/disk3s6 {d}/spot\nmount_tmpfs {d}/spot/.anx\n"));
+    assert_eq!(r.calls, format!("mount_apfs /dev/disk3s5 {DATA}\nmount_apfs -o nobrowse /dev/disk3s6 {d}/spot\n"));
 }
 
 /// Without that volume a start goes on as it did before there was one.
 #[test]
 fn no_volume_for_the_index_is_no_reason_to_stop() {
     let two = [("disk3s6", "CCCC-6", "AnxIndex"), ("disk3s7", "CCCC-7", "AnxIndex")];
-    for (flag, more, said) in [("full", &[][..], "left it on /"), ("no-index", &[], "could not mount"), ("no-tmpfs", &[], "could not mount"), ("two", &two[..], "left it on /")] {
+    for (flag, more, said) in [("full", &[][..], "left it on /"), ("no-index", &[], "could not mount"), ("two", &two[..], "left it on /")] {
         let vols = [&with_root(&[("disk3s5", "CCCC-5", "AnxData")])[..], more].concat();
         let m = Mac::new(&format!("index-{flag}"), &vols, ROOT, "", "CCCC-1");
         fs::write(m.dir.join(flag), "").unwrap();
@@ -260,6 +283,91 @@ fn no_volume_for_the_index_is_no_reason_to_stop() {
         assert!(get("log").contains(said), "{flag}: {}", get("log"));
         fs::remove_dir_all(&m.dir).unwrap();
     }
+}
+
+/// Only a start drive that the kernel calls internal keeps the index on a volume: on any other one a plain user at the
+/// screen can mount that volume without owners and read it.
+#[test]
+fn no_index_volume_on_an_external_start_drive() {
+    let (ext, int) = (drive("disk3s1", "External", "No"), drive("disk3s1", "Internal", "No"));
+    let beside = drive("disk1s1", "Internal", "No");
+    for (name, drives) in [
+        ("external", format!("{beside}{ext}")),
+        ("removable", format!("{beside}{}", drive("disk3s1", "Internal", "Yes"))),
+        ("file", drive("disk3s1", "File", "No")),
+        ("no-location", ext.replace(",\"Physical Interconnect Location\"=\"External\"", "")),
+        ("below-only", ext.replace("No\n                | |   \"BSD", "No\n                | |   \"Protocol Characteristics\" = {\"Physical Interconnect Location\"=\"Internal\"}\n                | |   \"BSD")),
+        ("not-listed", beside.clone()),
+        ("other-number", drive("disk3s10", "Internal", "No")),
+        ("two-answers", format!("{int}{ext}")),
+        ("empty", String::new()),
+    ] {
+        let m = Mac::new(&format!("ext-{name}"), &with_root(&[("disk3s5", "CCCC-5", "AnxData")]), ROOT, "", "CCCC-1");
+        m.drives(&drives);
+        fs::create_dir_all(m.dir.join("spot/Store-V2/OLD")).unwrap();
+        assert!(m.command("datavol", &["early"]).status().unwrap().success(), "{name}");
+        assert!(m.dir.join("spot/Store-V2/OLD").exists(), "{name}");
+        let r = m.start("datavol", &["early"]);
+        assert_eq!(r.calls, format!("mount_apfs /dev/disk3s5 {DATA}\n"), "{name}");
+        assert_eq!(r.fstab, "", "{name}");
+        assert!(r.log.contains("left Spotlight's index on /"), "{name}: {}", r.log);
+    }
+}
+
+/// The volume an internal start left is empty before the first daemon of an external one, and goes when diskutil works.
+#[test]
+fn a_left_index_volume_is_emptied_then_deleted() {
+    let line = "UUID=CCCC-6 none apfs rw,noauto\n";
+    for flag in ["", "damaged", "no-delete", "renamed", "no-bootuuid", "two-data", "early-never-ran"] {
+        let name = if flag == "renamed" { "My Disk" } else { "AnxIndex" };
+        let mut own = with_root(&[("disk3s5", "CCCC-5", "AnxData")]);
+        if flag == "two-data" {
+            own.push(("disk3s7", "CCCC-7", "AnxData"));
+        }
+        let vols = [&own[..], &[("disk2s6", "BBBB-6", "AnxIndex"), ("disk3s6", "CCCC-6", name)]].concat();
+        let m = Mac::new(&format!("left-{flag}"), &vols, ROOT, &format!("{line}UUID=DDDD-1 /x apfs rw\n"), if flag == "no-bootuuid" { "" } else { "CCCC-1" });
+        m.drives(&drive("disk3s1", "External", "No"));
+        let get = |f: &str| fs::read_to_string(m.dir.join(f)).unwrap();
+        if ["damaged", "no-delete"].contains(&flag) {
+            fs::write(m.dir.join(flag), "").unwrap();
+        }
+        fs::write(m.dir.join("anathema-index"), "CCCC-6\n").unwrap();
+        fs::write(m.dir.join("ioreg-without"), own.iter().map(|(d, u, n)| ioreg(d, u, n)).collect::<String>()).unwrap();
+        fs::create_dir_all(m.dir.join("vol/Store-V2/OLD")).unwrap();
+        fs::write(m.dir.join("vol/Store-V2/OLD/0.indexPostings"), "quokkasecret").unwrap();
+        fs::create_dir_all(m.dir.join("spot")).unwrap();
+        if flag != "early-never-ran" {
+            let _ = m.command("datavol", &["early"]).status().unwrap();
+            assert!(!m.dir.join("vol/Store-V2").exists(), "{flag}: still there after the boot task: {}", get("log"));
+            assert!(get("log").contains("emptied Spotlight's index volume disk3s6"), "{flag}: {}", get("log"));
+            assert!(!m.dir.join("spot").exists() && !get("mounts").contains("mnt"), "{flag}");
+            assert!(!get("calls").contains("diskutil") && get("fstab").contains(line), "{flag}");
+        }
+        assert!(m.command("bootfix", &[]).status().unwrap().success());
+        assert!(!m.dir.join("vol/Store-V2").exists(), "{flag}");
+        let calls = get("calls");
+        assert!(calls.contains("diskutil apfs deleteVolume disk3s6\n"), "{flag}: {calls}");
+        assert!(!calls.contains("disk2s6"), "another drive's: {calls}");
+        let kept = flag == "no-delete";
+        assert_eq!(get("fstab").contains(line), kept, "{flag}");
+        assert!(get("fstab").contains("UUID=DDDD-1 /x"));
+        assert_eq!(m.dir.join("anathema-index").exists(), kept, "{flag}");
+        assert!(get("log").contains(if kept { "could not delete" } else { "deleted Spotlight's index volume" }), "{flag}: {}", get("log"));
+        fs::remove_dir_all(&m.dir).unwrap();
+    }
+}
+
+/// A volume that cannot be emptied is reported, and still deleted.
+#[test]
+fn a_left_index_volume_that_does_not_mount_is_reported() {
+    let vols = with_root(&[("disk3s5", "CCCC-5", "AnxData"), ("disk3s6", "CCCC-6", "AnxIndex")]);
+    let m = Mac::new("left-dead", &vols, ROOT, "", "CCCC-1");
+    m.drives(&drive("disk3s1", "External", "No"));
+    fs::write(m.dir.join("bin/mount_apfs"), "#!/bin/sh\nexit 1\n").unwrap();
+    fs::write(m.dir.join("ioreg-without"), "").unwrap();
+    let r = m.run();
+    assert!(r.log.contains("WARNING") && r.log.contains("could not be emptied"), "{}", r.log);
+    assert!(r.calls.contains("fsck_apfs -y /dev/rdisk3s6\n") && r.calls.contains("deleteVolume disk3s6"), "{}", r.calls);
 }
 
 /// apply.sh over a system that has an older wrapper: new text, and Apple's program stays what .real is.
