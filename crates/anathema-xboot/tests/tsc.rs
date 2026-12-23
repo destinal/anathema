@@ -43,14 +43,14 @@ fn whoever_is_behind_moves_never_whoever_is_ahead() {
 #[test]
 fn a_moved_counter_is_corrected_down_to_the_measuring_error() {
     // a write that loses 720 ticks: the correction asks for them twice, once for the write to come
-    let (moved, mut lost) = ([true, false, false], [0; 3]);
+    let (moved, mut lost) = ([true, false, false], vec![vec![]; 3]);
     assert_eq!(refine(&[at(0), at(700), at(740)], &moved, &mut lost), [1440, 0, 0]);
-    assert_eq!(lost, [720, 0, 0]);
+    assert_eq!(lost[0], [720]);
     assert_eq!(refine(&[at(0), at(50), at(70)], &moved, &mut lost), [0, 0, 0]);
-    // the next one lost 200 less
-    assert_eq!(refine(&[at(0), at(-200), at(-200)], &moved, &mut lost), [320, 0, 0]);
+    // one that lost 5000 more, then the usual again: the odd one out doesn't count
+    assert_eq!(refine(&[at(0), at(700), at(700)], &moved, &mut vec![vec![710, 720, 5720], vec![], vec![]]), [700 + 720, 0, 0]);
     let moved = [false, true, false];
-    assert_eq!(refine(&[at(0), at(-900), at(20)], &moved, &mut [0; 3]), [0, 1820, 0]);
+    assert_eq!(refine(&[at(0), at(-900), at(20)], &moved, &mut vec![vec![]; 3]), [0, 1820, 0]);
 }
 
 struct Fake<'a> {
@@ -58,7 +58,7 @@ struct Fake<'a> {
     offset: AtomicI64,
     shifts: &'a AtomicU32,
     id: u32,
-    slow: i64, // what one write of the counter loses
+    slow: i64, // what one write of the counter loses, and every third one twice that
 }
 
 impl Cpu for Fake<'_> {
@@ -66,8 +66,8 @@ impl Cpu for Fake<'_> {
         (1i64 << 40).wrapping_add(self.base.elapsed().as_nanos() as i64).wrapping_add(self.offset.load(SeqCst)) as u64
     }
     fn shift(&self, d: i64) {
-        self.offset.fetch_add(d - self.slow, SeqCst);
-        self.shifts.fetch_add(1, SeqCst);
+        let n = self.shifts.fetch_add(1, SeqCst) as i64;
+        self.offset.fetch_add(d - self.slow * (1 + (n % 3 == 0) as i64), SeqCst);
     }
     fn adjust_msr(&self) -> Option<u64> {
         None
