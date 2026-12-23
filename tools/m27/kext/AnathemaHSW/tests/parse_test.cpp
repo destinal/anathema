@@ -136,6 +136,12 @@ int main(int argc, char **argv)
 	NO(MEDIA_VFE_STATE | 6, 0, 0, 0, 0, 0, 0, 0); NO(PIPELINE_SELECT | 1); c.compute = false; NO(GPGPU_WALKER | 9, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0); YES(MEDIA_VFE_STATE | 6, 0, 1 << 2, 0, 0, 0, 0, 0, GPGPU_WALKER | 9, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0); c.compute = true;      // no media pipeline, no dispatch before the compute one is set up
 	NO(MEDIA_VFE_STATE | 6, 0, 1 << 3, 0, 0, 0, 0, 0); NO(MEDIA_VFE_STATE | 6, 0, 1 << 4, 0, 0, 0, 0, 0); NO(MEDIA_VFE_STATE | 5, 0, 0, 0, 0, 0, 0);
 	for (uint32_t r : {(uint32_t)GTIMR, (uint32_t)PP_DIR_BASE, 0x44040u, 0x60000u, 0x70008u, (uint32_t)L3SQCREG1, (uint32_t)L3CNTLREG2, (uint32_t)SCRATCH1, (uint32_t)ROW_CHICKEN3, 0x2214u, 0x2601u, 0x2680u, 0x9000u, (uint32_t)RPNSWREQ}) { NO(MI(OP_SRM, 1), r, A); NO(MI(OP_LRI, 1), r, 0); NO(MI(OP_LRM, 1), r, A); NO(MI(0x2a, 1), r, 0x2600); NO(MI(0x2a, 1), 0x2600, r); NO(MI(OP_LRI, 3), 0x2600, 0, r, 0); }
+	// how the level 3 cache is split and whether atomics run there is the kernel's alone (atomics without a part for data can take the whole PC down): of all registers there are, no kind of load reaches others than those on the list
+	for (uint32_t r = 0; r < 0x200000; r += 4) for (int how = 0; how < 4; how++) {
+		const uint32_t cmd[4][6] = {{MI(OP_LRI, 1), r, 0, MI(OP_BATCH_END, 0)}, {MI(OP_LRI, 3), 0x2600, 0, r, 0, MI(OP_BATCH_END, 0)}, {MI(OP_LRM, 1), r, A, MI(OP_BATCH_END, 0)}, {MI(0x2a, 1), 0x2600, r, MI(OP_BATCH_END, 0)}};
+		memcpy(c.mem.data(), cmd[how], sizeof cmd[how]); const bool through = !c.run(VA, 24), l3 = (r >= 0xb000 && r < 0xb200) || r == ROW_CHICKEN3 || r == SQ_CHICKEN_MBC;
+		if (through != okReg(r, true) || (through && l3)) { printf("FAIL load %d of register %x %s\n", how, r, through ? "went through" : "refused"); fails++; }
+	}
 	NO(MI(OP_LRI, 1), 0x2358, 0); NO(MI(OP_LRI, 1) | 1 << 8, 0x2600, 0); NO(MI(OP_LRI, 2), 0x2600, 0, 0); NO(MI(OP_LRM, 1), 0x2430, A | 1); NO(MI(OP_LRM, 1), 0x2430, 0x80000000); NO(MI(OP_LRM, 2), 0x2430, A, 0);
 	NO(MI(0x1a, 0), 0x181u << 20); NO(MI(0x1a, 0), 0x180u << 20 | 0x20 << 10 | 0x31);
 	NO(0x7b000004, 4, 0, 0, 0, 0); NO(0x7b000006, 4, 0, 0, 0, 0, 0, 0, 0); NO(0x78340000, 0); NO(0x79190001, 0, 0); NO(MEDIA_OBJECT | 4, 0, 0, 0, 0, 0); NO(2u << 29); NO(7u << 29); NO(0x54000000 | 1, 0, 0);

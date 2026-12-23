@@ -452,6 +452,16 @@ int main(int argc, char **)
 			CHECK(on()); static bool lie; lie = bad;
 			h->ops.rd = [](void *c, uint32_t reg) { uint32_t x = ((Sim *)c)->rd(reg); return lie && reg == L3CNTLREG2 ? x & ~(0x3fu << 21) : x; };
 			r.s.reg[SCRATCH1] = 0; r.s.reg[ROW_CHICKEN3] = 0; CHECK(hgtReset(h) && on() == !bad); hgtSleep(h); CHECK(!hgtWake(h) && on() == !bad);
+			lie = false; CHECK(hgtReset(h) && on() == !bad);        // refused once: off for good
+			// two clients in turn try every way to change the split or the switch, with the parser and without it (then the chip ignores them); the simulated chip complains if a batch starts with atomics on and no part for data
+			HgtSpace *a = open(r), *b = open(r); uint64_t q; const uint32_t before[] = {r.s.reg[L3SQCREG1], r.s.reg[L3CNTLREG2], r.s.reg[L3CNTLREG3], r.s.reg[SCRATCH1], r.s.reg[ROW_CHICKEN3], r.s.reg[SQ_CHICKEN_MBC]};
+			{ Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1);
+			  for (int parser = 0; parser < 2; parser++) { h->unchecked = !parser; for (uint32_t reg : {L3SQCREG1, L3CNTLREG2, L3CNTLREG3, SCRATCH1, ROW_CHICKEN3, SQ_CHICKEN_MBC}) for (int how = 0; how < 3; how++) for (Buf *x : {&ca, &cb}) {
+				if (how == 0) x->put({MI(OP_LRI, 1), reg, reg == ROW_CHICKEN3 ? 1u << 22 : 0}); else if (how == 1) x->put({MI(OP_LRM, 1), reg, 0x10ff0}); else x->put({MI(0x2a, 1), 0x2600, reg});
+				CHECK(x->go(&q) == (parser ? HGT_EREFUSED : HGT_OK)); r.run(); } }
+			  h->unchecked = false; ca.store(0x10800, 5); CHECK(!ca.go(&q)); r.run(); CHECK(ca.p()[512] == 5); }
+			{ int i = 0; for (uint32_t reg : {L3SQCREG1, L3CNTLREG2, L3CNTLREG3, SCRATCH1, ROW_CHICKEN3, SQ_CHICKEN_MBC}) CHECK(r.s.reg[reg] == before[i++]); }
+			hgtClose(h, a); hgtClose(h, b);
 			hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 		}
 	}

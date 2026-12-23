@@ -156,6 +156,7 @@ struct Hgt {
 	uint32_t ringDone;                  // the chip has read up to here
 	HgtMem chunk[HGT_COPY_PAGES / 256];                 // copies of batches
 	uint8_t copyUsed[HGT_COPY_PAGES];
+	bool noSplit;                       // the level 3 cache didn't take its split: atomics stay out of it
 	bool irq;                           // the engine says when a job is done: set with hgtIrq
 	bool unchecked;                     // tests only: clients' batches run as they are
 	uint32_t crumb;                     // last breadcrumb handed out

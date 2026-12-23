@@ -141,6 +141,7 @@ struct Sim {
 				if (left && left != reg[PP_DIR_BASE]) bad("a client finds what another left in the execution units");
 				left = reg[PP_DIR_BASE];
 			}
+			if ((!(reg[SCRATCH1] & SCRATCH1_L3_ATOMICS_DISABLE) || !(reg[ROW_CHICKEN3] & ROW3_L3_ATOMICS_DISABLE)) && !(reg[L3CNTLREG2] >> 21 & 0x3f)) bad("atomics in a level 3 cache without a part for data");
 			inBatch = true; break;
 		case OP_LRI: for (uint32_t n = ((c & 0xff) + 1) / 2; n--;) { r = next(); v = next(); if (user) privileged++; else if (r >= 0x2600 && r < 0x2640) gpr[(r - 0x2600) / 4] = v; else reg[r] = v; } break;
 		case OP_STORE_DW: next(); a = next(); v = next(); if (c & MI_GLOBAL_GTT) { if (user) { privileged++; break; } *gg(a) = v; } else *pp(a) = v; break;
@@ -178,7 +179,7 @@ struct Sim {
 		if (r == GDRST) {
 			if (v & ~GRDOM_RENDER) bad("reset of more than the render engine");
 			if (!resetWorks) { reg[r] = v; resetting = true; return; }
-			reg[RING_CTL] = reg[RING_HEAD] = reg[RING_TAIL] = reg[RING_MI_MODE] = 0; ctx = 0; inBatch = dead = false; busyUntil = 0; tlb.clear(); memset(gpr, 0, sizeof gpr); return;
+			reg[RING_CTL] = reg[RING_HEAD] = reg[RING_TAIL] = reg[RING_MI_MODE] = 0; reg[SCRATCH1] = reg[ROW_CHICKEN3] = reg[L3SQCREG1] = reg[L3CNTLREG2] = reg[L3CNTLREG3] = 0; ctx = 0; inBatch = dead = false; busyUntil = 0; tlb.clear(); memset(gpr, 0, sizeof gpr); return;
 		}
 		if (r == GFX_FLSH_CNTL) gtlb.clear();
 		bool masked = r == RING_MI_MODE || r == RING_INSTPM || r == GFX_MODE || r == ARB_MODE || r == GT_MODE || r == CACHE_MODE_0 || r == ROW_CHICKEN3 || r == HALF_SLICE_CHICKEN3;
