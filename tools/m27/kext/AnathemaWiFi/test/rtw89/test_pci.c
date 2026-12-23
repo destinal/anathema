@@ -38,7 +38,7 @@ static struct { u32 fw_bytes, fw_gaps, downloads, h2c, frames, kicks, rx_full, i
 static const u8 *fwpos; static bool fw_header;
 static int fw_fault;					/* 1: no path for commands, 2: bad checksum, 3: silent mailbox */
 static bool hold;					/* releases wait */
-static bool hung;					/* the firmware fetches no command any more */
+static bool hung;					/* the firmware answers nothing any more */
 static struct { u16 seq; u8 qsel, macid; } rel[8192]; static u32 nrel, relout;
 static struct { u8 ch, qsel; u32 len, w[14]; u8 d[1700]; } sent[2048]; static u32 nsent;
 
@@ -117,6 +117,10 @@ static void card_command(const u8 *b, u32 len)
 		FAULT("a command without firmware");
 	if (type == 13 && (R(0x1e0) >> 5 & 7) == 7) {
 		n.h2c++;
+		if (!hung && get_unaligned_le32(b + 4) >> 14 & 1) {	/* "received", with the command's first word */
+			u32 c[3] = { 1, 12, get_unaligned_le32(b) };
+			card_rx(0, 10, 0, 0, c, 12);
+		}
 		if (trace) trace_command(b, len);
 		if ((get_unaligned_le32(b + 4) & 0x3fff) != len)
 			FAULT("command header: %u bytes of %u", get_unaligned_le32(b + 4) & 0x3fff, len);
@@ -162,7 +166,7 @@ static void card_tx(int ch)
 		FAULT("channel %d started while transmission is off", ch);
 		return;
 	}
-	while (txhw[ch] != host && !(ch == 12 && hung)) {
+	while (txhw[ch] != host) {
 		const u8 *bd = host_dma((u64)R(txr[ch].base + 4) << 32 | (R(txr[ch].base) + txhw[ch] * 8), 8), *b;
 		u16 len = bd ? get_unaligned_le16(bd) : 0, opt = bd ? get_unaligned_le16(bd + 2) : 0;
 		u32 size, off, np, got = 0;
@@ -471,18 +475,17 @@ static void test_commands(void)
 	}
 	host_quiet = 0;
 	OK(sent_ok == 1500 && n.h2c == before + 1500);			/* six times round the ring */
-	/* the watch: quiet with nothing to do, and while commands go through however many wait each time it looks; loud once none does */
-	for (int i = 0; i < 12; i++) {
-		rtw_os_lock(); hung = i & 1; rtw_os_delay_us(1000000);
-		for (int k = 0; k < 3; k++) one_command();
-		rtw_os_unlock();
-		if (i < 6) rtw_sta_poll();
+	/* the watch: quiet while the firmware answers, and with nothing to do; loud after 16 commands and 8 seconds without a word */
+	for (int i = 0; i < 20; i++) {
+		rtw_os_lock(); for (int k = 0; k < 7 && i < 10; k++) one_command(); rtw_os_delay_us(1000000); rtw_os_unlock();
+		usleep(3000); rtw_sta_poll();
 	}
-	rtw_os_lock(); hung = false; one_command(); rtw_os_unlock();
-	rtw_sta_poll(); OK(!died);
-	rtw_os_lock(); hung = true; one_command(); rtw_os_unlock();
-	for (int i = 0; i < 5; i++) { rtw_sta_poll(); OK(!died); rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); }
-	rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); rtw_sta_poll(); OK(died == 1);
+	OK(!died);
+	hung = true;
+	for (int i = 0; i < 12 && !died; i++) {
+		rtw_os_lock(); one_command(); one_command(); rtw_os_delay_us(1000000); rtw_os_unlock();
+		rtw_sta_poll(); OK(!died == (i < 8));
+	}
 	rtw_sta_poll(); OK(died == 1);					/* said once */
 	hung = false;
 }

@@ -9102,8 +9102,10 @@ static bool rtw89_fw_c2h_chk_atomic(struct rtw89_dev *rtwdev,
 	}
 }
 
+void rtw_firmware_spoke(struct rtw89_dev *rtwdev);	/* ANX: rtw89_watch.c */
 void rtw89_fw_c2h_irqsafe(struct rtw89_dev *rtwdev, struct sk_buff *c2h)
 {
+	rtw_firmware_spoke(rtwdev);	/* ANX */
 	rtw89_fw_c2h_parse_attr(c2h);
 	if (!rtw89_fw_c2h_chk_atomic(rtwdev, c2h))
 		goto enqueue;
