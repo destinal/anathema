@@ -33,6 +33,24 @@ class Kext:
             if c == 0x1b: self.uuid = img[o + 8:o + 24].hex()
             o += s
 
+    syms = ()      # [(address in the slot, name)], sorted: symbols(PATH) reads them from the built kext, the collection has none
+
+    def symbols(self, exe):
+        b = open(exe, "rb").read(); n, = struct.unpack_from("<I", b, 16); o = 32; out = []
+        for _ in range(n):
+            c, s = struct.unpack_from("<II", b, o)
+            if c == 2:
+                so, ns, st, _ = struct.unpack_from("<4I", b, o + 8)
+                for i in range(ns):
+                    x, t, _, _, v = struct.unpack_from("<IBBHQ", b, so + 16 * i)
+                    if t & 0xe == 0xe and not t & 0xe0: out.append((self.va + v, b[st + x:b.index(b"\0", st + x)].decode()))
+            o += s
+        self.syms = sorted(out); return self
+
+    def name(self, va):
+        hit = [s for s in self.syms if s[0] <= va]
+        return f"{hit[-1][1]}+{va - hit[-1][0]:#x}" if hit else f"+{va - self.va:#x}"
+
     def mutable(self): return [s for s in self.segs if s[3] & 2 and s[0] not in ("__DATA_CONST", "__LINKEDIT")]
     def seg_bytes(self, s): return self.img[s[1] - self.va:s[1] - self.va + s[2]]
 
